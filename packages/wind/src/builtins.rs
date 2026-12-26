@@ -285,25 +285,52 @@ pub(crate) fn make_array(vm: &mut Vm, values: &[Value]) -> R<Value> {
     make_array_owned(vm, values.to_vec())
 }
 
-pub(crate) fn array_with_len_proto(vm: &mut Vm, len: u32, proto: Option<ObjectId>) -> Value {
+pub(crate) fn alloc_dense_values(len: usize) -> R<Vec<Value>> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len)
+        .map_err(|_| err(ErrorKind::RangeError, "Array allocation failed"))?;
+    values.resize(len, Value::EMPTY);
+    Ok(values)
+}
+
+pub(crate) fn grow_dense_values(values: &mut Vec<Value>, len: usize) -> R<()> {
+    if len > values.len() {
+        values
+            .try_reserve_exact(len - values.len())
+            .map_err(|_| err(ErrorKind::RangeError, "Array allocation failed"))?;
+    }
+    values.resize(len, Value::EMPTY);
+    Ok(())
+}
+
+pub(crate) fn charge_dense_growth(vm: &mut Vm, delta: u64) -> R<()> {
+    if delta > 1024 {
+        vm.charge_work(delta)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn array_with_len_proto(vm: &mut Vm, len: u32, proto: Option<ObjectId>) -> R<Value> {
     if len == 0 {
-        return new_dense_array(vm, proto, None);
+        return Ok(new_dense_array(vm, proto, None));
     }
     let kind = if len > MAX_DENSE_ARRAY_LEN {
         ElementsKind::Sparse(Box::new(SparseElements::with_len(len)))
     } else {
+        charge_dense_growth(vm, u64::from(len))?;
         let bytes = (len as usize).saturating_mul(core::mem::size_of::<Value>());
         if bytes >= 128 * 1024 {
             vm.heap.ensure_room_below(bytes);
         }
-        ElementsKind::PackedValues(vec![Value::EMPTY; len as usize])
+        ElementsKind::PackedValues(alloc_dense_values(len as usize)?)
     };
     let elements = vm.heap.alloc_elements(kind);
-    new_dense_array(vm, proto, Some(elements))
+    Ok(new_dense_array(vm, proto, Some(elements)))
 }
 
 pub(crate) fn array_with_len(vm: &mut Vm, len: u32) -> R<Value> {
-    Ok(array_with_len_proto(vm, len, vm.intrinsics.array_proto))
+    array_with_len_proto(vm, len, vm.intrinsics.array_proto)
 }
 
 /// Builds a dense array with its final prototype and elements in one header write.

@@ -12,6 +12,7 @@ use crate::value::{ObjectId, StringId, Value};
 use crate::vm::name_lists::JsonPlainLayout;
 
 const CHUNK_BYTES: usize = 512 * 1024;
+const MAX_JSON_OUTPUT_BYTES: usize = 64 * 1024 * 1024;
 const INLINE_COPY_MAX: usize = 8;
 const NO_BULK_COPY_MAX: usize = 64;
 
@@ -22,6 +23,8 @@ pub(super) struct JsonBuf {
     chunks: Option<Box<Vec<Vec<u8>>>>,
     wide: Option<Vec<u16>>,
     ascii: bool,
+    flushed: usize,
+    failed: bool,
 }
 
 impl Default for JsonBuf {
@@ -38,7 +41,19 @@ impl JsonBuf {
             chunks: None,
             wide: None,
             ascii: true,
+            flushed: 0,
+            failed: false,
         }
+    }
+
+    pub(super) fn check(&self) -> Result<(), super::stringify::FastError> {
+        if self.failed {
+            return Err(super::stringify::FastError::Error(crate::builtins::err(
+                crate::error::ErrorKind::RangeError,
+                "JSON output exceeds the 64 MiB limit",
+            )));
+        }
+        Ok(())
     }
 
     pub(super) fn into_reusable_buf(self) -> Option<Vec<u8>> {
@@ -67,7 +82,7 @@ impl JsonBuf {
 
     #[inline]
     pub(super) fn ensure_ascii_room(&mut self, need: usize) -> Option<(&mut [u8], usize)> {
-        if self.is_wide() || need > CHUNK_BYTES {
+        if self.failed || self.is_wide() || need > CHUNK_BYTES {
             return None;
         }
         if self.pos.saturating_add(need) > CHUNK_BYTES {
@@ -199,13 +214,25 @@ impl JsonBuf {
     #[cold]
     #[inline(never)]
     fn flush_chunk(&mut self) {
-        if self.pos == 0 {
+        if self.pos == 0 || self.failed {
+            return;
+        }
+        if self.flushed.saturating_add(self.pos) > MAX_JSON_OUTPUT_BYTES {
+            self.failed = true;
+            self.cur.truncate(self.pos);
             return;
         }
         self.cur.truncate(self.pos);
-        // Pre-sizing the next chunk to `CHUNK_BYTES` avoids 256->512 KiB doubling peaks
-        // while prior chunks are live, matching `string/chunks.rs`.
-        let fresh = vec![0u8; CHUNK_BYTES];
+        let remaining = MAX_JSON_OUTPUT_BYTES - self.flushed - self.pos;
+        let next_len = CHUNK_BYTES.min(remaining);
+        let mut fresh = Vec::new();
+        if fresh.try_reserve_exact(next_len).is_err() {
+            self.failed = true;
+            self.cur.truncate(self.pos);
+            return;
+        }
+        fresh.resize(next_len, 0);
+        self.flushed += self.pos;
         let full = core::mem::replace(&mut self.cur, fresh);
         self.pos = 0;
         self.chunks
@@ -216,13 +243,27 @@ impl JsonBuf {
     #[cold]
     #[inline(never)]
     fn reserve_cur(&mut self, extra: usize) {
-        let needed = self.pos + extra;
+        if self.failed {
+            return;
+        }
+        let needed = self.pos.saturating_add(extra);
+        let limit = MAX_JSON_OUTPUT_BYTES.saturating_sub(self.flushed);
+        if needed > limit {
+            self.failed = true;
+            self.cur.truncate(self.pos);
+            return;
+        }
         let target = needed
             .max(self.cur.len().saturating_mul(2))
-            .clamp(256, CHUNK_BYTES);
+            .clamp(256, CHUNK_BYTES)
+            .min(limit);
         if target > self.cur.len() {
-            if target > self.cur.capacity() {
-                self.cur.reserve_exact(target - self.cur.len());
+            if target > self.cur.capacity()
+                && self.cur.try_reserve_exact(target - self.cur.len()).is_err()
+            {
+                self.failed = true;
+                self.cur.truncate(self.pos);
+                return;
             }
             self.cur.resize(target, 0);
         }
@@ -240,6 +281,9 @@ impl JsonBuf {
         }
         if self.pos == self.cur.len() {
             self.reserve_cur(1);
+        }
+        if self.failed {
+            return;
         }
         self.cur[self.pos] = byte;
         self.pos += 1;
@@ -269,6 +313,9 @@ impl JsonBuf {
             let want = bytes.len().min(room);
             if self.cur.len() - self.pos < want {
                 self.reserve_cur(want);
+            }
+            if self.failed {
+                return;
             }
             let take = want.min(self.cur.len() - self.pos);
             let end = self.pos + take;

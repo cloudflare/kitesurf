@@ -30,9 +30,9 @@ use super::array_ops;
 use super::meta::{MethodImpl, MethodSpec, define_method_native, install_methods};
 use super::object::{define_accessor, define_data};
 use super::{
-    FALSE, Host, MAX_ARRAY_MATERIALIZE_LEN, MAX_DENSE_ARRAY_LEN, R, TRUE, alloc_proto, arg,
-    array_len, ctor, ensure_elements, err, fresh_object, make_array_owned, method, to_bool, to_num,
-    with_roots,
+    FALSE, Host, MAX_ARRAY_MATERIALIZE_LEN, MAX_DENSE_ARRAY_LEN, R, TRUE, alloc_dense_values,
+    alloc_proto, arg, array_len, charge_dense_growth, ctor, ensure_elements, err, fresh_object,
+    grow_dense_values, make_array_owned, method, to_bool, to_num, with_roots,
 };
 use crate::atom::Atom;
 use crate::builtins::symbol::{
@@ -438,19 +438,26 @@ pub(super) fn write_length(
             return Err(err(ErrorKind::RangeError, "Invalid array length"));
         }
         let length = length as u32;
+        let existing = vm
+            .heap
+            .own_elements(id)
+            .map_or(0, |e| vm.heap.elements.len(e));
+        if length <= MAX_DENSE_ARRAY_LEN && length > existing {
+            charge_dense_growth(vm, u64::from(length - existing))?;
+        }
         let needs_elements = match vm
             .heap
             .own_elements(id)
             .and_then(|elements| vm.heap.elements.get_mut(elements))
         {
-            Some(mut kind) => resize_array_kind(&mut kind, length),
+            Some(mut kind) => resize_array_kind(&mut kind, length)?,
             None => length > 0,
         };
         if needs_elements {
             let kind = if length > MAX_DENSE_ARRAY_LEN {
                 ElementsKind::Sparse(Box::new(SparseElements::with_len(length)))
             } else {
-                ElementsKind::PackedValues(vec![Value::EMPTY; length as usize])
+                ElementsKind::PackedValues(alloc_dense_values(length as usize)?)
             };
             let holes = vm.heap.alloc_elements(kind);
             let mut header = vm.heap.header(id);
@@ -474,10 +481,10 @@ pub(super) fn write_length(
     Err(err(ErrorKind::TypeError, "cannot set array length"))
 }
 
-fn resize_array_kind(kind: &mut ElementsKind, length: u32) -> bool {
+fn resize_array_kind(kind: &mut ElementsKind, length: u32) -> R<bool> {
     if length > MAX_DENSE_ARRAY_LEN {
         kind.make_sparse(length);
-        return false;
+        return Ok(false);
     }
     let len = length as usize;
     if matches!(
@@ -491,36 +498,37 @@ fn resize_array_kind(kind: &mut ElementsKind, length: u32) -> bool {
             if len <= data.len() {
                 data.truncate(len);
             } else {
-                grow_dense(kind, len);
+                grow_dense(kind, len)?;
             }
-            false
+            Ok(false)
         }
         ElementsKind::PackedF64(data) => {
             if len <= data.len() {
                 data.truncate(len);
             } else {
-                grow_dense(kind, len);
+                grow_dense(kind, len)?;
             }
-            false
+            Ok(false)
         }
         ElementsKind::PackedValues(data) => {
-            data.resize(len, Value::EMPTY);
-            false
+            grow_dense_values(data, len)?;
+            Ok(false)
         }
         ElementsKind::Sparse(map) => {
             map.shrink(length);
-            false
+            Ok(false)
         }
-        ElementsKind::Empty => length > 0,
+        ElementsKind::Empty => Ok(length > 0),
         ElementsKind::InlineI32 { .. } | ElementsKind::InlineValue(_) => unreachable!(),
     }
 }
 
-fn grow_dense(kind: &mut ElementsKind, len: usize) {
+fn grow_dense(kind: &mut ElementsKind, len: usize) -> R<()> {
     kind.promote_to_values();
     if let ElementsKind::PackedValues(values) = kind {
-        values.resize(len, Value::EMPTY);
+        grow_dense_values(values, len)?;
     }
+    Ok(())
 }
 
 pub(super) fn get_at(

@@ -362,4 +362,11 @@ mod tests {
             ErrorKind::TypeError
         );
     }
+
+    #[test]
+    fn plain_date_from_rejects_out_of_range_bc_era_year() {
+        let source = "Temporal.PlainDate.from({calendar:\"gregory\", era:\"bc\", \
+                      eraYear:-2147483648, month:1, day:1})";
+        assert_eq!(eval_err(source), ErrorKind::RangeError);
+    }
 }

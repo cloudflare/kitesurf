@@ -9,7 +9,7 @@ use smallvec::SmallVec;
 
 use super::buf::JsonBuf;
 use super::members::needs_lookup;
-use super::{Ctx, is_callable};
+use super::{Ctx, JsonWork, is_callable};
 use crate::atom::{Atom, AtomTable};
 use crate::error::JsError;
 use crate::heap::{ElementsKind, FLAG_CALLABLE, Heap, ObjHeader, ObjectKind};
@@ -109,6 +109,7 @@ pub(crate) fn json_stringify_direct(
     } else {
         None
     };
+    let work = JsonWork::from_vm(vm);
     let (heap, atoms, layouts, scratch) = vm.json_stringify_parts();
     let mut serializer = Serializer {
         out: JsonBuf::from_scratch(scratch),
@@ -129,11 +130,12 @@ pub(crate) fn json_stringify_direct(
         let ctx = Ctx {
             heap: &*heap,
             atoms: &*atoms,
+            work: Some(&work),
         };
         serializer.write_root_direct(value, &ctx, layouts)
     };
     let out = serializer.out;
-    match result {
+    let outcome = match result {
         Ok(true) => {
             let (id, scratch) = out.finish(&mut heap.strings);
             vm.return_json_buf(scratch);
@@ -157,7 +159,9 @@ pub(crate) fn json_stringify_direct(
             }
             Err(error)
         }
-    }
+    };
+    work.restore(vm);
+    outcome
 }
 
 /// Serializes `value` as JSON, returning `None` for top-level omitted values.
@@ -183,7 +187,11 @@ pub fn json_stringify_value(
         stack: SmallVec::new(),
         mode: Mode::Raw,
     };
-    let ctx = Ctx { heap, atoms };
+    let ctx = Ctx {
+        heap,
+        atoms,
+        work: None,
+    };
     match serializer.write_value(value, &ctx, 0, None) {
         Ok(true) => Ok(Some(serializer.out.into_lossy_string())),
         Ok(false) => Ok(None),
@@ -266,6 +274,18 @@ impl Serializer<'_> {
         depth: usize,
         layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
     ) -> Result<bool, FastError> {
+        let written = self.write_value_body(value, ctx, depth, layouts)?;
+        self.out.check()?;
+        Ok(written)
+    }
+
+    fn write_value_body(
+        &mut self,
+        value: Value,
+        ctx: &Ctx<'_>,
+        depth: usize,
+        layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
+    ) -> Result<bool, FastError> {
         crate::builtins::check_json_depth(depth).map_err(FastError::Error)?;
         if value.is_undefined() || value.is_symbol() {
             return Ok(false);
@@ -299,7 +319,10 @@ impl Serializer<'_> {
             return self.bigint_error();
         }
         match value.as_object() {
-            Some(id) => self.write_object(id, ctx, depth, layouts),
+            Some(id) => {
+                ctx.charge_work(1).map_err(FastError::Error)?;
+                self.write_object(id, ctx, depth, layouts)
+            }
             None => Ok(false),
         }
     }
@@ -709,6 +732,8 @@ impl Serializer<'_> {
         let length = kind.len();
         self.out.push_ascii_byte(b'[');
         for index in 0..length {
+            ctx.charge_work(1).map_err(FastError::Error)?;
+            self.out.check()?;
             self.write_array_separator(index as usize, depth);
             let value = kind.get(index);
             if let Some(value) = value

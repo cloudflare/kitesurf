@@ -10,7 +10,7 @@ use super::stringify::{
     DirectResult, FastError, Mode, Serializer, has_own, is_exotic, is_latin1_key, write_json_key,
     write_string,
 };
-use super::{Ctx, is_callable};
+use super::{Ctx, JsonWork, is_callable};
 use crate::atom::Atom;
 use crate::error::JsError;
 use crate::heap::{ElementsKind, FLAG_CALLABLE, ObjHeader, ObjectKind};
@@ -225,6 +225,7 @@ pub(crate) fn json_stringify_picked_direct(
         last_slots: SmallVec::new(),
         other_plain_protos: SmallVec::new(),
     };
+    let work = JsonWork::from_vm(vm);
     let (heap, atoms, _layouts, scratch) = vm.json_stringify_parts();
     let mut serializer = Serializer {
         out: JsonBuf::from_scratch(scratch),
@@ -237,11 +238,12 @@ pub(crate) fn json_stringify_picked_direct(
         let ctx = Ctx {
             heap: &*heap,
             atoms: &*atoms,
+            work: Some(&work),
         };
         serializer.write_value(value, &ctx, 0, None)
     };
     let out = serializer.out;
-    match result {
+    let outcome = match result {
         Ok(true) => {
             let (id, scratch) = out.finish(&mut heap.strings);
             vm.return_json_buf(scratch);
@@ -265,7 +267,9 @@ pub(crate) fn json_stringify_picked_direct(
             }
             Err(error)
         }
-    }
+    };
+    work.restore(vm);
+    outcome
 }
 
 impl Serializer<'_> {

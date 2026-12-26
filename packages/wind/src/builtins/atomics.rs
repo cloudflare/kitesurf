@@ -32,40 +32,64 @@ const WAIT_HELPER_GLOBAL: &str = "__ks_atomics_wait_helpers";
 /// Where the install-time `queueMicrotask` waits for the first `waitAsync` call.
 const WAIT_HELPER_CAPTURED: &str = "\0ks_atomics_wait_microtask";
 const WAIT_HELPER_PRELUDE: &str = r#"(function(__windQueueMicrotask) {
-  var waiters = [];
-  function settle(waiter, outcome) {
+  var MAX_WAITERS = 65536;
+  var buckets = new WeakMap();
+  var liveCount = 0;
+  function remove(waiter) {
+    var bucket = waiter.bucket;
+    if (!bucket) { return; }
+    var list = bucket.list;
+    var last = list.pop();
+    if (last !== waiter) { list[waiter.pos] = last; last.pos = waiter.pos; }
+    waiter.bucket = null;
+    liveCount--;
+    if (list.length === 0) {
+      bucket.map.delete(bucket.index);
+      if (bucket.map.size === 0) { buckets.delete(bucket.buffer); }
+    }
+  }
+  function finish(waiter, outcome) {
     if (waiter.done) { return false; }
     waiter.done = true;
     waiter.resolve(outcome);
+    remove(waiter);
     return true;
-  }
-  function compact() {
-    waiters = waiters.filter(function(waiter) { return !waiter.done; });
   }
   return {
     create: function(buffer, index, timeout) {
+      if (liveCount >= MAX_WAITERS) {
+        throw new RangeError("Too many Atomics.waitAsync waiters");
+      }
+      var map = buckets.get(buffer);
+      if (!map) { map = new Map(); buckets.set(buffer, map); }
+      var bucket = map.get(index);
+      if (!bucket) {
+        bucket = { buffer: buffer, index: index, map: map, list: [] };
+        map.set(index, bucket);
+      }
       var cap = Promise.withResolvers();
-      var waiter = { buffer: buffer, index: index, done: false, resolve: cap.resolve };
-      waiters.push(waiter);
+      var waiter = { done: false, resolve: cap.resolve, bucket: bucket, pos: bucket.list.length };
+      bucket.list.push(waiter);
+      liveCount++;
       if (timeout !== Infinity) {
         __windQueueMicrotask(function() {
-          if (settle(waiter, "timed-out")) { compact(); }
+          finish(waiter, "timed-out");
         });
       }
       return cap.promise;
     },
     notify: function(buffer, index, count) {
+      var map = buckets.get(buffer);
+      if (!map) { return 0; }
+      var bucket = map.get(index);
+      if (!bucket) { return 0; }
       var woken = 0;
-      for (var i = 0; i < waiters.length && woken < count; i++) {
-        var waiter = waiters[i];
-        if (!waiter.done && waiter.buffer === buffer && waiter.index === index) {
-          if (settle(waiter, "ok")) { woken++; }
-        }
+      while (bucket.list.length > 0 && woken < count) {
+        if (finish(bucket.list[bucket.list.length - 1], "ok")) { woken++; }
       }
-      if (woken > 0) { compact(); }
       return woken;
     },
-    count: function() { return waiters.length; }
+    count: function() { return liveCount; }
   };
 })"#;
 

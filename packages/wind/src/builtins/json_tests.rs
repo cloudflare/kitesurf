@@ -615,3 +615,15 @@ fn bench_double_parse_json() {
         nested.len()
     );
 }
+#[test]
+fn stringify_large_sparse_and_dag_use_fuel() {
+    for source in [
+        "JSON.stringify(new Array(4294967295))",
+        "let a=[]; for(let i=0;i<30;i++) a=[a,a]; JSON.stringify(a)",
+    ] {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.reset_fuel(1_000);
+        let error = engine.eval_script(source).expect_err(source);
+        assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE, "{source}");
+    }
+}

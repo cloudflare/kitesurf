@@ -782,8 +782,10 @@ fn construct_any(
                 .and_then(|v| v.as_i32())
                 .and_then(|n| u32::try_from(n).ok())
         };
-        if let Some(len) = len {
-            let value = crate::builtins::array_with_len_proto(vm, len, vm.intrinsics.array_proto);
+        if let Some(len) = len
+            && let Ok(value) =
+                crate::builtins::array_with_len_proto(vm, len, vm.intrinsics.array_proto)
+        {
             set_reg(vm, slot, value);
             return Ran::Done;
         }

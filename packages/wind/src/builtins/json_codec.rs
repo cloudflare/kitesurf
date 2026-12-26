@@ -3,8 +3,11 @@
 // https://opensource.org/licenses/Apache-2.0
 //! Direct-to-heap JSON parsing and SWAR/SIMD-escaped JSON serialization.
 
+use core::cell::Cell;
+
 use crate::atom::{Atom, AtomTable};
 use crate::error::{ErrorKind, JsError, push_i64};
+use crate::vm::Vm;
 
 use super::json_errors::{fault, unexpected_token};
 use crate::heap::{ElementsKind, FLAG_CALLABLE, Heap, ObjHeader, ObjectKind, SlabClass};
@@ -958,9 +961,50 @@ fn parse_bytes_impl<'a, 'b>(
     if cfg!(feature = "gc_zeal") { parser.heap.roots.pop_frame(base); }
     result
 }
+pub(super) struct JsonWork(Cell<(u64, u64)>);
+
+impl JsonWork {
+    pub(super) fn from_vm(vm: &Vm) -> Self {
+        Self(Cell::new((vm.fuel, vm.work_remainder)))
+    }
+    fn charge(&self, units: u64) -> Result<(), JsError> {
+        let (fuel, remainder) = self.0.get();
+        if units == 0 || fuel == u64::MAX {
+            return Ok(());
+        }
+        let total = remainder.saturating_add(units);
+        let steps = total / crate::vm::NATIVE_WORK_PER_STEP;
+        self.0.set((
+            fuel.saturating_sub(steps),
+            total % crate::vm::NATIVE_WORK_PER_STEP,
+        ));
+        if fuel <= steps {
+            let message = crate::vm::FUEL_EXHAUSTED_MESSAGE;
+            let error = crate::error::error(ErrorKind::InternalError, message);
+            return Err(error);
+        }
+        Ok(())
+    }
+    pub(super) fn restore(self, vm: &mut Vm) {
+        let (fuel, remainder) = self.0.get();
+        vm.fuel = fuel;
+        vm.work_remainder = remainder;
+    }
+}
+
 struct Ctx<'a> {
     heap: &'a Heap,
     atoms: &'a AtomTable,
+    work: Option<&'a JsonWork>,
+}
+
+impl Ctx<'_> {
+    pub(super) fn charge_work(&self, units: u64) -> Result<(), JsError> {
+        match self.work {
+            Some(work) => work.charge(units),
+            None => Ok(()),
+        }
+    }
 }
 #[optimize(size)]
 #[rustfmt::skip]

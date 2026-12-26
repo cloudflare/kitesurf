@@ -192,7 +192,11 @@ fn run_job_inner(vm: &mut Vm, host: Host<'_>, job: Job, guarded: bool) -> R<()> 
 pub fn run_job(vm: &mut Vm, host: Host<'_>, job: Job) -> R<()> {
     let prev = vm.active_job;
     let prev_skip = vm.skip_host_microtask;
-    let guard = ActiveJobGuard { vm, prev, prev_skip };
+    let guard = ActiveJobGuard {
+        vm,
+        prev,
+        prev_skip,
+    };
     guard.vm.active_job = Some(job);
     with_roots(guard.vm, |vm| run_job_inner(vm, host, job, false))
 }
@@ -589,7 +593,11 @@ pub fn drain_microtasks(vm: &mut Vm, host: Host<'_>, max_steps: usize) -> R<usiz
         let prev = vm.active_job;
         let prev_skip = vm.skip_host_microtask;
         vm.skip_host_microtask = !host.queues_microtasks();
-        let guard = ActiveJobGuard { vm, prev, prev_skip };
+        let guard = ActiveJobGuard {
+            vm,
+            prev,
+            prev_skip,
+        };
         if guarded && core::ptr::eq(guard.vm, crate::vm::slot::addr()) {
             drain_slot(guard.vm, host, max_steps)
         } else {

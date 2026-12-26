@@ -668,11 +668,13 @@ fn room_checks_move_cells_for_large_arrays_and_json_dicts() {
     let mut engine = Engine::new().expect("engine");
     engine.eval_script("var b = [], c = [1]; 0").expect("init");
     let before = engine.realm().vm.heap.cells.as_ptr();
-    let _ = crate::builtins::array_with_len_proto(&mut engine.realm_mut().vm, 100, None);
+    let vm = &mut engine.realm_mut().vm;
+    let _ = crate::builtins::array_with_len_proto(vm, 100, None).expect("array");
     assert_eq!(engine.realm().vm.heap.cells.as_ptr(), before);
 
     let before = engine.realm().vm.heap.cells.as_ptr();
-    let _ = crate::builtins::array_with_len_proto(&mut engine.realm_mut().vm, 20_000, None);
+    let vm = &mut engine.realm_mut().vm;
+    let _ = crate::builtins::array_with_len_proto(vm, 20_000, None).expect("array");
     assert_ne!(engine.realm().vm.heap.cells.as_ptr(), before);
 
     let before = engine.realm().vm.heap.cells.as_ptr();

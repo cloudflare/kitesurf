@@ -547,6 +547,7 @@ impl StringifyState {
         let length = length_of(vm, host, value)?;
         self.out.push('[');
         for index in 0..length {
+            vm.charge_work(1)?;
             member_separator(&mut self.out, &self.gap, index == 0, depth);
             let mut buf = [0u8; 20];
             let key = sval(vm, format_u64(index, &mut buf));

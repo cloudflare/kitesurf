@@ -874,14 +874,14 @@ pub(super) fn define_values(
 
 pub(super) fn array_from_args(vm: &mut Vm, args: &[Value], proto: Option<ObjectId>) -> R<Value> {
     if args.is_empty() {
-        return Ok(array_with_len_proto(vm, 0, proto));
+        return array_with_len_proto(vm, 0, proto);
     }
     if args.len() == 1 {
         if let Some(len) = args[0].as_i32() {
             if len < 0 {
                 return Err(err(ErrorKind::RangeError, "Invalid array length"));
             }
-            return Ok(array_with_len_proto(vm, len as u32, proto));
+            return array_with_len_proto(vm, len as u32, proto);
         }
         if let Some(number) = args[0].as_f64() {
             if !number.is_finite()
@@ -891,7 +891,7 @@ pub(super) fn array_from_args(vm: &mut Vm, args: &[Value], proto: Option<ObjectI
             {
                 return Err(err(ErrorKind::RangeError, "Invalid array length"));
             }
-            return Ok(array_with_len_proto(vm, number as u32, proto));
+            return array_with_len_proto(vm, number as u32, proto);
         }
     }
     make_array_owned_proto(vm, args.to_vec(), proto)

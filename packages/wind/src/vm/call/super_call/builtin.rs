@@ -228,7 +228,7 @@ fn construct_array(
         let arg0 = *vm.regs.get(first)?;
         if let Some(n) = arg0.as_i32() {
             let len = u32::try_from(n).ok()?;
-            return Some(crate::builtins::array_with_len_proto(vm, len, proto));
+            return crate::builtins::array_with_len_proto(vm, len, proto).ok();
         }
         if !arg0.is_number() {
             return crate::builtins::make_array_owned_proto(vm, vec![arg0], proto).ok();

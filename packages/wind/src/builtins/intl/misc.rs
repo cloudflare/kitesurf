@@ -144,6 +144,15 @@ mod tests {
         assert_eq!(catches("Intl.supportedValuesOf('units')"), "RangeError");
     }
     #[test]
+    fn canonical_locales_length_uses_fuel() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine.realm_mut().vm.reset_fuel(1_000);
+        let error = engine
+            .eval_script("Intl.getCanonicalLocales({length: 4294967295})")
+            .expect_err("length fuel");
+        assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+    }
+    #[test]
     fn locale_object_behavior() {
         assert_eq!(
             eval(
