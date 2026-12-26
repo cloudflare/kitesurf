@@ -8,7 +8,7 @@ use super::array_ops::{DenseHit, IndexEqMode};
 use super::sort_host::{collect_sortable, sort_defined_values, sort_generic};
 use super::*;
 use super::join::{self, COMMA};
-use crate::builtins::{Host, err, fresh_object, make_array, to_str, to_text};
+use crate::builtins::{Host, err, fresh_object, make_array, to_str};
 use crate::heap::{ElementsKind, ObjectKind, SlabClass};
 use crate::string::{Text, TextBuilder};
 use crate::value::{ShapeId, StringId, Value};
@@ -22,11 +22,7 @@ pub(super) fn to_string_id_value(
     if let Some(id) = value.as_string() {
         return Ok(id);
     }
-    if value.is_number() || value.is_bool() || value.is_nullish() || value.is_bigint() {
-        return to_str(vm, host, value);
-    }
-    let text = to_rust_string(vm, host, value)?;
-    Ok(vm.heap.strings.intern_str(&text))
+    to_str(vm, host, value)
 }
 
 pub(super) fn join_to_value(
@@ -155,59 +151,18 @@ pub(super) fn append_join_element(
         return Ok(());
     }
     if let Some(object_id) = value.as_object() {
-        if vm.heap.kind_of(object_id) == ObjectKind::Array {
+        let header = vm.heap.header(object_id);
+        if header.kind == ObjectKind::Array
+            && header.shape == ShapeId::DENSE_ARRAY
+            && header.proto == vm.intrinsics.array_proto
+            && crate::vm::name_lists::clean_to_primitive_protos(vm)
+        {
             return join_into(vm, host, value, out);
         }
-        return append_object_text(vm, host, value, out);
     }
-    let text = ops::to_string_value_with_host(vm, host, value)?;
-    let Some(id) = text.as_string() else {
-        return Err(err(ErrorKind::TypeError, "string conversion failed"));
-    };
+    let id = to_str(vm, host, value)?;
     out.push_string(&vm.heap.strings, id);
     Ok(())
-}
-
-fn append_object_text(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-    out: &mut TextBuilder,
-) -> R<()> {
-    for atom in [Atom::TO_STRING, Atom::VALUE_OF] {
-        let method = get_property(vm, host, value, atom)?;
-        if !is_callable(vm, method) {
-            continue;
-        }
-        let result = vm.call_value(method, value, &[], host)?;
-        if result.is_object() {
-            continue;
-        }
-        return append_join_element(vm, host, result, out);
-    }
-    Err(err(
-        ErrorKind::TypeError,
-        "cannot convert object to a string",
-    ))
-}
-
-pub(super) fn to_rust_string(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<String> {
-    if let Some(id) = value.as_object() {
-        let mut out = TextBuilder::default();
-        if vm.heap.kind_of(id) == ObjectKind::Array {
-            join_into(vm, host, value, &mut out)?;
-        } else {
-            append_object_text(vm, host, value, &mut out)?;
-        }
-        return Ok(out.into_lossy_string());
-    }
-    if value.is_symbol() {
-        return Err(err(
-            ErrorKind::TypeError,
-            "Cannot convert a Symbol value to a string",
-        ));
-    }
-    to_text(vm, host, value)
 }
 
 pub(super) fn splice(

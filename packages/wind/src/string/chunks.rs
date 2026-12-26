@@ -722,16 +722,3 @@ fn join_balanced(strings: &mut StringArena, ids: &[StringId]) -> StringId {
         }
     }
 }
-
-#[allow(clippy::boxed_local)]
-#[optimize(size)]
-#[cold]
-#[inline(never)]
-pub(super) fn chunks_to_lossy_string(state: Box<Latin1Chunks>, cur: Vec<u8>) -> String {
-    let mut out = String::with_capacity(state.prefix + cur.len());
-    for chunk in state.chunks {
-        out.extend(chunk.iter().map(|&byte| char::from(byte)));
-    }
-    out.extend(cur.iter().map(|&byte| char::from(byte)));
-    out
-}
