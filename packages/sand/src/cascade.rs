@@ -243,6 +243,8 @@ fn resolve_env<M: MediaEnv, F: FontMetrics>(media: &M, fonts: &F) -> ResolveEnv 
         viewport_height: media.viewport_height(),
         container_width: media.viewport_width(),
         container_height: media.viewport_height(),
+        sibling_index: 1,
+        sibling_count: 1,
         dark_mode: media.prefers_dark_color_scheme(),
         root_font_size: fonts.root_font_size(),
         ch_ratio: fonts.ch_ratio(),
@@ -603,8 +605,25 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
     }
 
-    fn env_with_container(&self, _node: NodeId) -> ResolveEnv {
+    fn env_with_container(&self, node: NodeId) -> ResolveEnv {
         let mut env = self.env;
+        let (mut before, mut after) = (0u32, 0u32);
+        let mut cur = self.dom.prev_sibling(node);
+        while let Some(prev) = cur {
+            if self.dom.is_element(prev) {
+                before = before.saturating_add(1);
+            }
+            cur = self.dom.prev_sibling(prev);
+        }
+        let mut cur = self.dom.next_sibling(node);
+        while let Some(next) = cur {
+            if self.dom.is_element(next) {
+                after = after.saturating_add(1);
+            }
+            cur = self.dom.next_sibling(next);
+        }
+        env.sibling_index = before.saturating_add(1);
+        env.sibling_count = env.sibling_index.saturating_add(after);
         if let Some(entry) = self
             .container_stack
             .iter()

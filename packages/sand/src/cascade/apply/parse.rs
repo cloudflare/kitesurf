@@ -1491,13 +1491,6 @@ pub(super) fn parse_integer(v: &str, ctx: &EvalContext, limits: &StyleLimits) ->
     Some(rounded.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
 }
 
-pub(super) fn parse_text_decoration_style(v: &str) -> bool {
-    let trimmed = v.trim_ascii();
-    ["solid", "double", "dotted", "dashed", "wavy"]
-        .iter()
-        .any(|keyword| trimmed.eq_ignore_ascii_case(keyword))
-}
-
 pub(super) fn parse_list_style_position(v: &str) -> bool {
     let trimmed = v.trim_ascii();
     trimmed.eq_ignore_ascii_case("inside") || trimmed.eq_ignore_ascii_case("outside")

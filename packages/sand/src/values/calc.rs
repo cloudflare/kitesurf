@@ -74,6 +74,8 @@ pub struct EvalContext {
     pub container_width: f32,
     pub container_height: f32,
     pub line_height: f32,
+    pub sibling_index: u32,
+    pub sibling_count: u32,
     pub ch_ratio: f32,
     pub ex_ratio: f32,
     pub ic_ratio: f32,
@@ -91,6 +93,8 @@ impl Default for EvalContext {
             container_width: 1280.0,
             container_height: 720.0,
             line_height: 19.2,
+            sibling_index: 1,
+            sibling_count: 1,
             ch_ratio: 0.5,
             ex_ratio: 0.5,
             ic_ratio: 1.0,
@@ -684,6 +688,7 @@ fn unit_px(unit: LengthUnit, ctx: &EvalContext) -> f64 {
 enum FuncKind {
     Calc, Min, Max, Clamp, Round, Mod, Rem, Hypot, Log, Abs, Sign, CalcSize,
     Sin, Cos, Tan, Asin, Acos, Atan, Atan2, Pow, Sqrt, Exp, Anchor, AnchorSize,
+    SiblingIndex, SiblingCount,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -738,14 +743,15 @@ fn parse_keyword_tok(name: &str) -> Option<Tok> {
 }
 
 #[rustfmt::skip]
-const FUNC_NAMES: [(&str, FuncKind); 24] = [
+const FUNC_NAMES: [(&str, FuncKind); 26] = [
     ("calc", FuncKind::Calc), ("min", FuncKind::Min), ("max", FuncKind::Max), ("clamp", FuncKind::Clamp),
     ("round", FuncKind::Round), ("mod", FuncKind::Mod), ("rem", FuncKind::Rem), ("sin", FuncKind::Sin),
     ("cos", FuncKind::Cos), ("tan", FuncKind::Tan), ("asin", FuncKind::Asin), ("acos", FuncKind::Acos),
     ("atan", FuncKind::Atan), ("atan2", FuncKind::Atan2), ("pow", FuncKind::Pow), ("sqrt", FuncKind::Sqrt),
     ("hypot", FuncKind::Hypot), ("log", FuncKind::Log), ("exp", FuncKind::Exp), ("abs", FuncKind::Abs),
     ("sign", FuncKind::Sign), ("calc-size", FuncKind::CalcSize), ("anchor", FuncKind::Anchor),
-    ("anchor-size", FuncKind::AnchorSize),
+    ("anchor-size", FuncKind::AnchorSize), ("sibling-index", FuncKind::SiblingIndex),
+    ("sibling-count", FuncKind::SiblingCount),
 ];
 
 fn parse_func_name(name: &str) -> Option<FuncKind> {
@@ -1666,6 +1672,14 @@ impl Parser<'_> {
                 return None;
             }
             return self.call_anchor_size(depth);
+        }
+        if kind == FuncKind::SiblingIndex {
+            self.eat(b')')?;
+            return Some(Quantity::Num(f64::from(self.ctx.sibling_index)));
+        }
+        if kind == FuncKind::SiblingCount {
+            self.eat(b')')?;
+            return Some(Quantity::Num(f64::from(self.ctx.sibling_count)));
         }
         if kind == FuncKind::CalcSize {
             if !self.calc_size_allowed {

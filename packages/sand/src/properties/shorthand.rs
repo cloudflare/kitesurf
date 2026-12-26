@@ -856,6 +856,30 @@ fn split_pos_layer(toks: &[&str], limits: &StyleLimits) -> Option<(String, Strin
                 Some((a.to_owned(), format!("{b} {c}")))
             } else if is_pos_y_kw(a) && is_pos_x_kw(b) && !is_pos_x_kw(c) && !is_pos_y_kw(c) {
                 Some((format!("{b} {c}"), a.to_owned()))
+            } else if a.eq_ignore_ascii_case("center")
+                && is_pos_x_kw(b)
+                && !is_pos_x_kw(c)
+                && !is_pos_y_kw(c)
+            {
+                Some((format!("{b} {c}"), "center".to_owned()))
+            } else if a.eq_ignore_ascii_case("center")
+                && is_pos_y_kw(b)
+                && !is_pos_x_kw(c)
+                && !is_pos_y_kw(c)
+            {
+                Some(("center".to_owned(), format!("{b} {c}")))
+            } else if is_pos_x_kw(a)
+                && !is_pos_x_kw(b)
+                && !is_pos_y_kw(b)
+                && c.eq_ignore_ascii_case("center")
+            {
+                Some((format!("{a} {b}"), "center".to_owned()))
+            } else if is_pos_y_kw(a)
+                && !is_pos_x_kw(b)
+                && !is_pos_y_kw(b)
+                && c.eq_ignore_ascii_case("center")
+            {
+                Some(("center".to_owned(), format!("{a} {b}")))
             } else {
                 None
             }

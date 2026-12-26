@@ -437,6 +437,11 @@ pub static ROWS: &[ExtRow] = &[
         syntax: &Syntax::Keywords(&["none", "trim-start", "trim-end", "trim-both"]),
     },
     ExtRow {
+        id: PropertyId::TextDecorationStyle,
+        initial: "solid",
+        syntax: &Syntax::Keywords(&["solid", "double", "dotted", "dashed", "wavy"]),
+    },
+    ExtRow {
         id: PropertyId::TextDecorationThickness,
         initial: "auto",
         syntax: &Syntax::OneOf(&[

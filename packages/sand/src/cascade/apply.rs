@@ -61,6 +61,8 @@ pub struct ResolveEnv {
     pub viewport_height: f32,
     pub container_width: f32,
     pub container_height: f32,
+    pub sibling_index: u32,
+    pub sibling_count: u32,
     pub dark_mode: bool,
     pub root_font_size: f32,
     pub ch_ratio: f32,
@@ -410,6 +412,8 @@ impl<'s> ApplyState<'s> {
             viewport_height: env.viewport_height,
             container_width: env.container_width,
             container_height: env.container_height,
+            sibling_index: env.sibling_index,
+            sibling_count: env.sibling_count,
             line_height: self.box_style.line_height_px().unwrap_or(font_size * 1.2),
             ch_ratio: env.ch_ratio,
             ex_ratio: env.ex_ratio,
@@ -3393,7 +3397,7 @@ fn apply_paint(
             v,
             env.dark_mode,
         ),
-        TextDecorationStyle => parse::parse_text_decoration_style(v),
+
         TextDecorationThickness => {
             v.trim_ascii().eq_ignore_ascii_case("from-font")
                 || parse::parse_length_pct_auto(v, ctx, limits, pool, prop).is_some()
@@ -3693,6 +3697,8 @@ pub(crate) fn longhand_accepts(prop: PropertyId, value: &str, limits: &StyleLimi
         viewport_height: 720.0,
         container_width: 1280.0,
         container_height: 720.0,
+        sibling_index: 1,
+        sibling_count: 1,
         dark_mode: false,
         root_font_size: 16.0,
         ch_ratio: 0.5,

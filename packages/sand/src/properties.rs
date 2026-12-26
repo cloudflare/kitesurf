@@ -370,7 +370,7 @@ properties! {
     TextDecorationInset "text-decoration-inset" false Ext;
     TextDecorationLine "text-decoration-line" false Keyword;
     TextDecorationSkipInk "text-decoration-skip-ink" true Ext;
-    TextDecorationStyle "text-decoration-style" false Keyword;
+    TextDecorationStyle "text-decoration-style" false Ext;
     TextDecorationThickness "text-decoration-thickness" false Ext;
     TextEmphasisColor "text-emphasis-color" true Ext;
     TextEmphasisPosition "text-emphasis-position" true Ext;

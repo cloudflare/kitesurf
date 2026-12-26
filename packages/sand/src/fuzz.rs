@@ -498,6 +498,8 @@ pub fn structured_css_fuzz(seed: u64) {
         viewport_height: 720.0,
         container_width: 1280.0,
         container_height: 720.0,
+        sibling_index: 1,
+        sibling_count: 1,
         dark_mode: false,
         root_font_size: 16.0,
         ch_ratio: 0.5,

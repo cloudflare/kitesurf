@@ -551,6 +551,15 @@ fn parse_image_fn(args: &str, env: &Env) -> Option<BgImage> {
             return None;
         }
     }
+    let last = parts.last().copied()?.trim_ascii();
+    if parts.len() == 1 {
+        if let Some(ColorValue::Rgba(c)) = parse_color(last, env.1) {
+            return Some(BgImage::Raw(format!(
+                "image({})",
+                crate::computed::serialize::fmt_color(crate::computed::Rgba8(c))
+            )));
+        }
+    }
     Some(BgImage::Raw(format!("image({})", args.trim_ascii())))
 }
 
