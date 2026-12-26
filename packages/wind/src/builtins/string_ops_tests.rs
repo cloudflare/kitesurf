@@ -293,6 +293,60 @@ fn repeat_and_pad_use_the_shared_string_limit() {
     }
 }
 #[test]
+fn pad_with_empty_fill_returns_receiver_for_any_target_length() {
+    let mut heap = Heap::new();
+    let abc = s(&mut heap, "abc");
+    assert_eq!(pad_start(&mut heap, abc, i64::MAX, EMPTY).unwrap(), abc);
+    assert_eq!(pad_end(&mut heap, abc, i64::MAX, EMPTY).unwrap(), abc);
+
+    let cases: &[(&str, &str)] = &[
+        (
+            r#"(() => {
+                var calls = 0;
+                var emptyObj = { toString() { calls++; return ''; } };
+                var out = [
+                    'abc'.padStart(Infinity, ''),
+                    'abc'.padEnd(Infinity, ''),
+                    'abc'.padStart(0x7fffffff, ''),
+                    'abc'.padEnd(0x7fffffff, ''),
+                    'abc'.padStart(Number.MAX_SAFE_INTEGER, ''),
+                    'abc'.padEnd(Number.MAX_SAFE_INTEGER, ''),
+                    'abc'.padStart(2 ** 30, emptyObj),
+                    'abc'.padEnd(2 ** 30, emptyObj),
+                    ''.padStart(Infinity, ''),
+                    ''.padEnd(Infinity, ''),
+                ];
+                return out.join('|') + '#' + calls;
+            })()"#,
+            "abc|abc|abc|abc|abc|abc|abc|abc||#2",
+        ),
+        (
+            r#"(() => {
+                var out = [];
+                for (var f of [
+                    () => 'abc'.padStart(Infinity, ' '),
+                    () => 'abc'.padEnd(Infinity, ' '),
+                    () => 'abc'.padStart(2 ** 30),
+                    () => 'abc'.padEnd(2 ** 30),
+                    () => 'abc'.padStart(Infinity, Symbol()),
+                    () => 'abc'.padEnd(Infinity, Symbol()),
+                ]) {
+                    try { out.push(f()); } catch (e) { out.push(e.name); }
+                }
+                return out.join('|');
+            })()"#,
+            "RangeError|RangeError|RangeError|RangeError|TypeError|TypeError",
+        ),
+    ];
+    for (source, expected) in cases {
+        assert_eq!(
+            crate::eval_fresh(source).unwrap_or_else(|e| panic!("{source}: {e}")),
+            *expected,
+            "{source}"
+        );
+    }
+}
+#[test]
 fn slicing_and_split_follow_ecmascript_rules() {
     let mut heap = Heap::new();
     let abc = s(&mut heap, "abc");
