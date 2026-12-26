@@ -17,6 +17,7 @@ use crate::vm::dispatch_cold::Pin;
 use crate::vm::ic;
 
 mod fast;
+mod intact;
 mod unpack;
 
 #[cfg(test)]
@@ -34,8 +35,26 @@ pub(in crate::vm) use fast::{
     open_array_fast, open_async_iter_fast, skip_close_array_fast, step_array_iter,
     unpack_array_fast,
 };
-pub(super) use fast::step_cursor_iter;
 pub(in crate::vm) use unpack::unpack_array_builtin;
+
+pub(crate) use intact::{
+    ARRAY_CONCAT_INTACT, ARRAY_SPECIES_INTACT, KnownIteration, array_concat_intact,
+    array_species_intact, is_intact, iterator_ids, map_is_intact, plain_array_like_len,
+    plain_typed_array, regexp_iter_self_intact, set_is_intact, string_is_intact,
+};
+pub(super) use intact::{
+    ARRAY_ITER_SELF_INTACT, ARRAY_METHODS_INTACT, ASYNC_GENERATOR_INTACT, GENERATOR_RETURN_INTACT,
+    MAP_ITER_SELF_INTACT, MAP_METHODS_INTACT, REGEXP_ITER_SELF_INTACT, SET_ITER_SELF_INTACT,
+    SET_METHODS_INTACT, TYPED_ARRAY_INTACT, array_iter_self_intact, is_plain_array,
+    map_iter_self_intact, plain_generator_next, set_iter_self_intact,
+};
+#[cfg(test)]
+pub(super) use intact::{ARRAY_INTACT, GENERATOR_INTACT, MAP_INTACT, SET_INTACT, STRING_INTACT};
+pub(in crate::vm::iter) use intact::typed_array_is_intact;
+use intact::{
+    creates_iterators, has_no_return, inherits_no_return, iteration_flags,
+    plain_generator_next_header,
+};
 
 /// Registers of an iterator instruction. `iter` holds the iterator or a position, the next one
 /// its `next` method or the array, and the one after that whether it is done.
@@ -178,29 +197,8 @@ fn open_collection(
     plain
 }
 
-pub(super) const ARRAY_INTACT: u32 = 1;
-pub(super) const MAP_INTACT: u32 = 2;
-pub(crate) const ARRAY_SPECIES_INTACT: u32 = 4;
-pub(crate) const ARRAY_CONCAT_INTACT: u32 = 8;
-pub(super) const GENERATOR_INTACT: u32 = 16;
-pub(super) const ASYNC_GENERATOR_INTACT: u32 = 32;
-pub(super) const GENERATOR_RETURN_INTACT: u32 = 64;
-pub(super) const SET_INTACT: u32 = 128;
-pub(super) const STRING_INTACT: u32 = 256;
-pub(super) const ARRAY_ITER_SELF_INTACT: u32 = 512;
-pub(super) const MAP_ITER_SELF_INTACT: u32 = 1024;
-pub(super) const SET_ITER_SELF_INTACT: u32 = 2048;
-pub(super) const TYPED_ARRAY_INTACT: u32 = 4096;
-pub(super) const ARRAY_METHODS_INTACT: u32 = 8192;
-pub(super) const MAP_METHODS_INTACT: u32 = 16384;
-pub(super) const SET_METHODS_INTACT: u32 = 32768;
-pub(super) const REGEXP_ITER_SELF_INTACT: u32 = 65536;
-
-/// Cached epoch and bitmask for unchanged built-in iteration prototypes. Any write to a
-/// watched prototype bumps the epoch and invalidates this entry.
-pub(crate) type KnownIteration = Option<(u64, ObjectId, u32)>;
-
 pub(super) const CURSOR_MASK: u32 = 0x0FFF_FFFF;
+pub(super) const KEPT_ARGS_TAG: u8 = 4;
 const WIDE_TAG_SHIFT: u32 = 40;
 
 /// Encodes a `Map` or `Set` sequence cursor as a negative number so `Array` positions (`>= 0`)
@@ -238,397 +236,6 @@ fn decode_tagged_cursor(value: Value) -> Option<(u8, u64)> {
 #[inline(always)]
 fn decode_collection_cursor(value: Value) -> Option<u64> {
     decode_tagged_cursor(value).and_then(|(tag, cursor)| (tag == 0).then_some(cursor))
-}
-
-pub(super) fn plain_generator_next(vm: &mut Vm, id: ObjectId) -> Option<Value> {
-    let header = vm.heap.header(id);
-    plain_generator_next_header(vm, header)
-}
-
-fn plain_generator_next_header(vm: &mut Vm, header: ObjHeader) -> Option<Value> {
-    if header.kind != ObjectKind::Generator
-        || header.shape != ShapeId::EMPTY
-        || iteration_flags(vm) & GENERATOR_INTACT == 0
-    {
-        return None;
-    }
-    let gen_proto = vm.intrinsics.generator.proto?;
-    let plain = match header.proto {
-        Some(proto) if proto == gen_proto => true,
-        Some(proto) => {
-            let proto_header = vm.heap.header(proto);
-            proto_header.kind == ObjectKind::Ordinary
-                && proto_header.shape == ShapeId::EMPTY
-                && proto_header.proto == Some(gen_proto)
-        }
-        None => false,
-    };
-    if !plain {
-        return None;
-    }
-    Some(Value::from_object(vm.intrinsics.generator.next?))
-}
-
-/// Whether nothing has changed how `id` iterates: a page may replace the method that creates
-/// the iterator, on the array or its prototype, or the `next` method of all array iterators.
-pub(super) fn is_plain_array(vm: &mut Vm, id: ObjectId) -> bool {
-    let header = vm.heap.header(id);
-    header.kind == ObjectKind::Array
-        && header.proto == vm.intrinsics.array_proto
-        && (header.shape == ShapeId::DENSE_ARRAY || own_entry(vm, id, iterator_atom()).is_none())
-        && (is_intact(vm) || creates_iterators(vm))
-}
-
-/// Whether leaving a loop over an array early calls nothing. Array iterators inherit no
-/// `return` method unless a page adds one.
-fn has_no_return(vm: &mut Vm) -> bool {
-    let start = vm.intrinsics.array_iterator.proto;
-    is_intact(vm) || inherits_no_return(vm, start)
-}
-
-/// Whether built-in iteration prototypes are unchanged since the last check. Returns a
-/// `u32` bitmask so the cold check stays in one Wasm register without a stack slot.
-#[inline]
-fn iteration_flags(vm: &mut Vm) -> u32 {
-    let epoch = vm.heap.shapes.global_proto_epoch();
-    match vm.array_iteration {
-        Some((seen, proto, flags)) if seen == epoch && Some(proto) == vm.intrinsics.array_proto => {
-            flags
-        }
-        _ => check(vm),
-    }
-}
-
-#[inline]
-pub(crate) fn is_intact(vm: &mut Vm) -> bool {
-    iteration_flags(vm) & ARRAY_INTACT != 0
-}
-
-#[inline]
-pub(crate) fn map_is_intact(vm: &mut Vm) -> bool {
-    iteration_flags(vm) & MAP_INTACT != 0
-}
-
-#[inline]
-pub(crate) fn set_is_intact(vm: &mut Vm) -> bool {
-    iteration_flags(vm) & SET_INTACT != 0
-}
-
-#[inline]
-pub(super) fn array_iter_self_intact(vm: &mut Vm) -> bool {
-    iteration_flags(vm) & ARRAY_ITER_SELF_INTACT != 0
-}
-
-#[inline]
-pub(super) fn map_iter_self_intact(vm: &mut Vm) -> bool {
-    iteration_flags(vm) & MAP_ITER_SELF_INTACT != 0
-}
-
-#[inline]
-pub(super) fn set_iter_self_intact(vm: &mut Vm) -> bool {
-    iteration_flags(vm) & SET_ITER_SELF_INTACT != 0
-}
-
-#[inline]
-pub(crate) fn regexp_iter_self_intact(vm: &mut Vm) -> bool {
-    iteration_flags(vm) & REGEXP_ITER_SELF_INTACT != 0
-}
-
-/// Whether strings still iterate the built-in way, with no `return` to call on an early end.
-#[inline]
-pub(crate) fn string_is_intact(vm: &mut Vm) -> bool {
-    iteration_flags(vm) & STRING_INTACT != 0
-}
-
-#[inline]
-pub(crate) fn array_species_intact(vm: &mut Vm) -> bool {
-    iteration_flags(vm) & ARRAY_SPECIES_INTACT != 0
-}
-
-#[inline]
-pub(crate) fn array_concat_intact(vm: &mut Vm) -> bool {
-    iteration_flags(vm) & ARRAY_CONCAT_INTACT != 0
-}
-
-/// Whether `String.prototype[Symbol.iterator]` and the `next` of string iterators are still
-/// the ones the realm installed, found through the globals that installation recorded.
-fn creates_string_iterators(vm: &mut Vm, iter_proto: Option<ObjectId>) -> bool {
-    let (Some(string_proto), Some(iter_proto)) = (vm.intrinsics.string_proto, iter_proto) else {
-        return false;
-    };
-    let iter_fn = super::gen_impl::hidden_global(vm, "__ks_string_iter_fn");
-    let iter_next = super::gen_impl::hidden_global(vm, "__ks_string_iter_next");
-    holds_method(
-        vm,
-        string_proto,
-        iterator_atom(),
-        iter_fn.and_then(Value::as_object),
-    ) && holds_method(
-        vm,
-        iter_proto,
-        Atom::NEXT,
-        iter_next.and_then(Value::as_object),
-    )
-}
-
-#[inline(never)]
-#[rustfmt::skip]
-fn check(vm: &mut Vm) -> u32 {
-    let (Some(arrays), Some(array_iter)) = (
-        vm.intrinsics.array_proto,
-        vm.intrinsics.array_iterator.proto,
-    ) else {
-        return 0;
-    };
-    let mut flags = 0u32;
-    if creates_iterators(vm) && inherits_no_return(vm, Some(array_iter)) {
-        flags |= ARRAY_INTACT;
-    }
-    if flags & ARRAY_INTACT != 0 {
-        if inherits_iterator_self(vm, array_iter) {
-            flags |= ARRAY_ITER_SELF_INTACT;
-        }
-        if typed_arrays_intact(vm) {
-            flags |= TYPED_ARRAY_INTACT;
-        }
-    }
-    if flags & ARRAY_ITER_SELF_INTACT != 0 && holds_native(vm, arrays, Atom::KEYS, array::keys)
-        && holds_method(vm, arrays, Atom::VALUES, vm.intrinsics.array_values)
-        && holds_native(vm, arrays, Atom::ENTRIES, array::entries) {
-        flags |= ARRAY_METHODS_INTACT;
-    }
-    let map_iter = vm.intrinsics.map_iterator.proto;
-    if creates_map_iterators(vm) && inherits_no_return(vm, map_iter) {
-        flags |= MAP_INTACT;
-    }
-    if flags & MAP_INTACT != 0 && map_iter.is_some_and(|it| inherits_iterator_self(vm, it)) {
-        flags |= MAP_ITER_SELF_INTACT;
-    }
-    if flags & MAP_ITER_SELF_INTACT != 0 && let Some(mp) = vm.intrinsics.map_proto
-        && holds_native(vm, mp, Atom::KEYS, collections::map_keys)
-        && holds_native(vm, mp, Atom::VALUES, collections::map_values)
-        && holds_method(vm, mp, Atom::ENTRIES, vm.intrinsics.map_entries) {
-        flags |= MAP_METHODS_INTACT;
-    }
-    let set_iter = vm.intrinsics.set_iterator.proto;
-    if creates_set_iterators(vm) && inherits_no_return(vm, set_iter) {
-        flags |= SET_INTACT;
-    }
-    if flags & SET_INTACT != 0 && set_iter.is_some_and(|it| inherits_iterator_self(vm, it)) {
-        flags |= SET_ITER_SELF_INTACT;
-    }
-    if flags & SET_ITER_SELF_INTACT != 0 && let Some(sp) = vm.intrinsics.set_proto
-        && holds_method(vm, sp, Atom::KEYS, vm.intrinsics.set_values)
-        && holds_method(vm, sp, Atom::VALUES, vm.intrinsics.set_values)
-        && holds_native(vm, sp, Atom::ENTRIES, collections::set_entries) {
-        flags |= SET_METHODS_INTACT;
-    }
-    let string_iter =
-        super::gen_impl::hidden_global(vm, "__ks_string_iter_proto").and_then(Value::as_object);
-    if creates_string_iterators(vm, string_iter) && inherits_no_return(vm, string_iter) {
-        flags |= STRING_INTACT;
-    }
-    let (species_flags, array_ctor) = array::check_array_protocol_flags(vm, arrays);
-    flags |= species_flags;
-    if species_flags & ARRAY_CONCAT_INTACT != 0 {
-        ic::watch(vm, arrays, None);
-    } else {
-        ic::watch(vm, arrays, Some(arrays));
-    }
-    if let Some(ctor) = array_ctor {
-        ic::watch(vm, ctor, Some(ctor));
-    }
-    ic::watch(vm, array_iter, None);
-    if let Some(map_proto) = vm.intrinsics.map_proto {
-        ic::watch(vm, map_proto, Some(map_proto));
-    }
-    if let Some(iter) = map_iter {
-        ic::watch(vm, iter, None);
-    }
-    if let Some(set_proto) = vm.intrinsics.set_proto {
-        ic::watch(vm, set_proto, Some(set_proto));
-    }
-    if let Some(iter) = set_iter {
-        ic::watch(vm, iter, None);
-    }
-    if let Some(string_proto) = vm.intrinsics.string_proto {
-        ic::watch(vm, string_proto, None);
-    }
-    if let Some(iter) = string_iter {
-        ic::watch(vm, iter, None);
-    }
-    if let Some(ta_proto) = vm.intrinsics.typed_array_proto {
-        ic::watch(vm, ta_proto, None);
-    }
-    for sub in vm.intrinsics.typed_array_protos.into_iter().flatten() {
-        ic::watch(vm, sub, Some(sub));
-    }
-    if let Some(gen_proto) = vm.intrinsics.generator.proto {
-        if generators_intact(vm, gen_proto) {
-            flags |= GENERATOR_INTACT;
-            if holds_method(vm, gen_proto, Atom::RETURN, vm.intrinsics.generator_return) {
-                flags |= GENERATOR_RETURN_INTACT;
-            }
-        }
-        ic::watch(vm, gen_proto, None);
-    }
-    if let Some(async_gen_proto) = vm.intrinsics.async_generator.proto {
-        if async_generators_intact(vm, async_gen_proto) {
-            flags |= ASYNC_GENERATOR_INTACT;
-        }
-        ic::watch(vm, async_gen_proto, None);
-    }
-    if let Some(regexp_iter) = vm.intrinsics.regexp_iterator.proto {
-        if holds_method(
-            vm,
-            regexp_iter,
-            Atom::NEXT,
-            vm.intrinsics.regexp_iterator.next,
-        ) && inherits_iterator_self(vm, regexp_iter)
-            && inherits_no_return(vm, Some(regexp_iter))
-        {
-            flags |= REGEXP_ITER_SELF_INTACT;
-        }
-        ic::watch(vm, regexp_iter, None);
-    }
-    let epoch = vm.heap.shapes.global_proto_epoch();
-    vm.array_iteration = Some((epoch, arrays, flags));
-    flags
-}
-
-fn holds_method(vm: &Vm, owner: ObjectId, name: Atom, expected: Option<ObjectId>) -> bool {
-    own_entry(vm, owner, name).is_some_and(|entry| {
-        !entry.flags.is_accessor() && entry.value.is_object() && entry.value.as_object() == expected
-    })
-}
-
-#[rustfmt::skip]
-fn holds_native(vm: &Vm, owner: ObjectId, name: Atom, func: crate::vm::NativeFnPtr) -> bool {
-    own_entry(vm, owner, name).is_some_and(|entry| {
-        !entry.flags.is_accessor() && entry.value.as_object().is_some_and(|id| {
-            let header = vm.heap.header(id);
-            header.kind == ObjectKind::NativeFn
-                && vm.natives.get(header.aux_u32 as usize)
-                    .is_some_and(|native| core::ptr::fn_addr_eq(native.func, func))
-        })
-    })
-}
-
-fn generators_intact(vm: &Vm, gen_proto: ObjectId) -> bool {
-    let header = vm.heap.header(gen_proto);
-    let Some(iter_proto) = header.proto else {
-        return false;
-    };
-    header.kind == ObjectKind::Ordinary
-        && holds_method(vm, gen_proto, Atom::NEXT, vm.intrinsics.generator.next)
-        && own_entry(vm, gen_proto, iterator_atom()).is_none()
-        && vm.heap.header(iter_proto).kind == ObjectKind::Ordinary
-        && holds_method(vm, iter_proto, iterator_atom(), vm.intrinsics.iterator_self)
-}
-
-fn async_generators_intact(vm: &Vm, async_gen_proto: ObjectId) -> bool {
-    let header = vm.heap.header(async_gen_proto);
-    let Some(async_iter_proto) = header.proto else {
-        return false;
-    };
-    let async_iter = Atom::from_symbol(SYMBOL_ASYNC_ITERATOR);
-    header.kind == ObjectKind::Ordinary
-        && holds_method(
-            vm,
-            async_gen_proto,
-            Atom::NEXT,
-            vm.intrinsics.async_generator.next,
-        )
-        && own_entry(vm, async_gen_proto, async_iter).is_none()
-        && vm.heap.header(async_iter_proto).kind == ObjectKind::Ordinary
-        && holds_method(
-            vm,
-            async_iter_proto,
-            async_iter,
-            vm.intrinsics.async_iterator_self,
-        )
-}
-
-fn creates_iterators(vm: &Vm) -> bool {
-    let Some(array_proto) = vm.intrinsics.array_proto else {
-        return false;
-    };
-    let IteratorIds { proto, next } = vm.intrinsics.array_iterator;
-    holds_method(vm, array_proto, iterator_atom(), vm.intrinsics.array_values)
-        && proto.is_some_and(|proto| holds_method(vm, proto, Atom::NEXT, next))
-}
-
-fn creates_map_iterators(vm: &Vm) -> bool {
-    let Some(map_proto) = vm.intrinsics.map_proto else {
-        return false;
-    };
-    holds_method(vm, map_proto, iterator_atom(), vm.intrinsics.map_entries)
-        && vm.intrinsics.map_iterator.proto.is_some_and(|proto| {
-            holds_method(vm, proto, Atom::NEXT, vm.intrinsics.map_iterator.next)
-        })
-}
-
-fn creates_set_iterators(vm: &Vm) -> bool {
-    let Some(set_proto) = vm.intrinsics.set_proto else {
-        return false;
-    };
-    holds_method(vm, set_proto, iterator_atom(), vm.intrinsics.set_values)
-        && vm.intrinsics.set_iterator.proto.is_some_and(|proto| {
-            holds_method(vm, proto, Atom::NEXT, vm.intrinsics.set_iterator.next)
-        })
-}
-
-fn inherits_iterator_self(vm: &Vm, iter_proto: ObjectId) -> bool {
-    let header = vm.heap.header(iter_proto);
-    if header.kind != ObjectKind::Ordinary {
-        return false;
-    }
-    if let Some(entry) = own_entry(vm, iter_proto, iterator_atom()) {
-        return !entry.flags.is_accessor()
-            && entry.value.is_object()
-            && entry.value.as_object() == vm.intrinsics.iterator_self;
-    }
-    let Some(base) = header.proto else {
-        return false;
-    };
-    vm.heap.header(base).kind == ObjectKind::Ordinary
-        && holds_method(vm, base, iterator_atom(), vm.intrinsics.iterator_self)
-}
-
-fn typed_arrays_intact(vm: &Vm) -> bool {
-    let Some(ta_proto) = vm.intrinsics.typed_array_proto else {
-        return false;
-    };
-    if !holds_method(
-        vm,
-        ta_proto,
-        iterator_atom(),
-        vm.intrinsics.typed_array_values,
-    ) {
-        return false;
-    }
-    vm.intrinsics
-        .typed_array_protos
-        .iter()
-        .flatten()
-        .all(|&sub| {
-            let header = vm.heap.header(sub);
-            header.kind == ObjectKind::Ordinary
-                && header.proto == Some(ta_proto)
-                && own_entry(vm, sub, iterator_atom()).is_none()
-        })
-}
-
-fn inherits_no_return(vm: &Vm, start: Option<ObjectId>) -> bool {
-    let mut current = start;
-    while let Some(id) = current {
-        let header = vm.heap.header(id);
-        if header.kind != ObjectKind::Ordinary || own_entry(vm, id, Atom::RETURN).is_some() {
-            return false;
-        }
-        current = header.proto;
-    }
-    true
 }
 
 /// Steps a register-backed `Map` or `Map.prototype.entries()` iterator into `(k, v)`.
@@ -710,6 +317,14 @@ pub(crate) fn step_pair(vm: &mut Vm, regs: BuiltinIter) -> bool {
 #[rustfmt::skip]
 fn step_collection_cursor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, iter_slot: usize,
     source: Value, tag: u8, mut cursor: u64) -> Result<Option<Value>, JsError> {
+    if tag == KEPT_ARGS_TAG {
+        let argc = source.as_i32().unwrap_or(0).max(0) as u64;
+        if cursor >= argc {
+            return Ok(None);
+        }
+        write(vm, iter_slot, encode_tagged_cursor(KEPT_ARGS_TAG, cursor + 1));
+        return Ok(Some(read(vm, vm.top_reg_base() + 1 + cursor as usize)));
+    }
     let Some(id) = source.as_object() else { return Ok(None); };
     let (kind, payload) = vm.heap.kind_payload_of(id);
     match kind {
@@ -853,25 +468,32 @@ pub(super) fn typed_array_item(
 
 #[inline]
 pub(in crate::vm::iter) fn pair_array(vm: &mut Vm, a: Value, b: Value) -> Value {
-    let base = vm.enter_roots();
-    if a.is_gc_managed() {
-        vm.root_temp(a);
+    #[cfg(not(feature = "gc_zeal"))]
+    {
+        vm.heap.alloc_pair_array(a, b, vm.intrinsics.array_proto)
     }
-    if b.is_gc_managed() {
-        vm.root_temp(b);
-    }
-    let kind = if a.is_i32() && b.is_i32() {
-        ElementsKind::InlineI32 {
-            len: 2,
-            data: [a.as_i32_unchecked(), b.as_i32_unchecked(), 0],
+    #[cfg(feature = "gc_zeal")]
+    {
+        let base = vm.enter_roots();
+        if a.is_gc_managed() {
+            vm.root_temp(a);
         }
-    } else {
-        let items = vec![a, b];
-        ElementsKind::PackedValues(items)
-    };
-    let array = new_array(vm, kind);
-    vm.exit_roots(base);
-    array
+        if b.is_gc_managed() {
+            vm.root_temp(b);
+        }
+        let kind = if a.is_i32() && b.is_i32() {
+            ElementsKind::InlineI32 {
+                len: 2,
+                data: [a.as_i32_unchecked(), b.as_i32_unchecked(), 0],
+            }
+        } else {
+            let items = vec![a, b];
+            ElementsKind::PackedValues(items)
+        };
+        let array = new_array(vm, kind);
+        vm.exit_roots(base);
+        array
+    }
 }
 
 /// A `return` method that appeared during the loop has to run on a real iterator, which then
@@ -906,6 +528,22 @@ fn skip_close(
 fn skip_close_collection(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, raw: Value,
     regs: BuiltinIter) -> Result<bool, JsError> {
     let Some((tag, cursor)) = decode_tagged_cursor(raw) else { return Ok(false); };
+    if tag == KEPT_ARGS_TAG {
+        if is_intact(vm) || inherits_no_return(vm, vm.intrinsics.array_iterator.proto) {
+            return Ok(true);
+        }
+        let Some(frame) = vm.frames.last().copied() else { return Ok(false); };
+        let base = vm.enter_roots();
+        let outcome = crate::vm::arguments::create(vm, host, frame.reg_base() as usize, frame, 0)
+            .and_then(|args_obj| {
+                vm.root_temp(args_obj);
+                array::iterator_at(vm, host, args_obj, cursor as i32)
+            });
+        vm.exit_roots(base);
+        let iterator = outcome?;
+        write(vm, regs.iter, iterator);
+        return Ok(false);
+    }
     let source = read(vm, regs.iter + 1);
     let Some(id) = source.as_object() else { return Ok(false); };
     let kind = vm.heap.kind_of(id);
@@ -935,64 +573,4 @@ fn skip_close_collection(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, raw: Value,
     };
     write(vm, regs.iter, iterator);
     Ok(false)
-}
-
-/// Remembers an iterator prototype while its `next` method is still the original.
-pub(crate) fn iterator_ids(vm: &Vm, proto: ObjectId) -> IteratorIds {
-    let next = own_entry(vm, proto, Atom::NEXT).and_then(|entry| entry.value.as_object());
-    IteratorIds {
-        proto: Some(proto),
-        next,
-    }
-}
-
-/// Whether a typed array with no own `Symbol.iterator` still iterates the way arrays do.
-pub(crate) fn plain_typed_array(vm: &mut Vm, id: ObjectId) -> bool {
-    let header = vm.heap.header(id);
-    if header.kind != ObjectKind::TypedArray
-        || (header.shape != ShapeId::EMPTY && own_entry(vm, id, iterator_atom()).is_some())
-        || !is_intact(vm)
-    {
-        return false;
-    }
-    let (Some(proto), Some(shared)) = (header.proto, vm.intrinsics.typed_array_proto) else {
-        return false;
-    };
-    vm.intrinsics.typed_array_protos.contains(&Some(proto))
-        && holds_method(
-            vm,
-            shared,
-            iterator_atom(),
-            vm.intrinsics.typed_array_values,
-        )
-}
-
-/// The length of a plain object that iterates its dense elements as `arguments` does: it has
-/// the built-in array iterator as an own property and a `length` that matches its elements.
-pub(crate) fn plain_array_like_len(vm: &mut Vm, id: ObjectId) -> Option<u32> {
-    let header = vm.heap.header(id);
-    // A mapped arguments object keeps its live values in upvalue cells, so its elements are
-    // stale; nothing that reads the elements directly may take it.
-    let mapped = header.kind != ObjectKind::Ordinary || crate::vm::arguments::has_mapping(vm, id);
-    if mapped || header.proto != vm.intrinsics.object_proto {
-        return None;
-    }
-    let (iter, length) = (
-        own_entry(vm, id, iterator_atom())?,
-        own_entry(vm, id, Atom::LENGTH)?,
-    );
-    let plain = !iter.flags.is_accessor() && !length.flags.is_accessor();
-    if !plain || iter.value.as_object() != vm.intrinsics.array_values || !is_intact(vm) {
-        return None;
-    }
-    let len = u32::try_from(length.value.as_i32()?).ok()?;
-    let elements = vm.heap.elements_of(id)?;
-    // Every index must hold an own element, or a hole could read one from a prototype.
-    let present = (0..len).all(|i| {
-        vm.heap
-            .elements
-            .get_elem(elements, i)
-            .is_some_and(|value| !value.is_empty())
-    });
-    (present && vm.heap.elements.len(elements) == len).then_some(len)
 }

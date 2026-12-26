@@ -61,6 +61,28 @@ impl Heap {
         self.allocs_since_gc[0] = self.allocs_since_gc[0].saturating_add(total as u32);
     }
 
+    /// Allocates a dense `[a, b]` array using `InlineI32` or a pooled pair buffer.
+    /// Never runs GC on non-zeal builds, so callers skip temporary root scopes.
+    #[inline(never)]
+    pub(crate) fn alloc_pair_array(
+        &mut self,
+        a: Value,
+        b: Value,
+        proto: Option<ObjectId>,
+    ) -> Value {
+        let elem_raw = if a.is_i32() && b.is_i32() {
+            self.alloc_inline_i32_slot(2, a.as_i32_unchecked(), b.as_i32_unchecked(), 0)
+        } else {
+            let pair_vec = self.elements.spares.take_pair_with(a, b);
+            let raw = self.alloc_packed_values_slot(pair_vec);
+            if self.elements.slots.has_grown() {
+                self.ask_for_look();
+            }
+            raw
+        };
+        self.alloc_dense_array_cell_raw(elem_raw, proto)
+    }
+
     /// Allocates `[key, val]` pair arrays and their outer array directly as `Class0` cells.
     /// Uses pooled pre-sized buffers and direct slot writes to avoid allocator and unwind churn.
     pub(crate) fn alloc_entry_arrays(

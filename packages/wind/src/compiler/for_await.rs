@@ -9,7 +9,7 @@ use crate::builtins::symbol::{SYMBOL_ASYNC_ITERATOR, SYMBOL_ITERATOR};
 use crate::compiler::bytecode::*;
 use crate::compiler::emit::Compiler;
 use crate::compiler::expr::unwrap_paren;
-use crate::compiler::scope::{pattern_names, NameList};
+use crate::compiler::scope::{BindingKind, pattern_names, NameList};
 use crate::error::Span;
 use crate::parser::PError as JsError;
 use crate::parser::ast::{
@@ -46,6 +46,8 @@ impl<'a> Compiler<'a> {
             None
         };
         let rhs = method.map_or(right, |(recv, _, _)| recv);
+        let kept_args =
+            kind == IterKind::Sync && method.is_none() && self.kept_arguments_reg(right).is_some();
         self.compile_for_rhs(left, rhs, obj, span)?;
         let (scope_exit, resets) = self.enter_for_head_scope(left, span)?;
         let per_iteration = scope_exit
@@ -56,6 +58,7 @@ impl<'a> Compiler<'a> {
             left,
             (obj, self.arena.expr(right).span),
             method.map(|(_, atom, mode)| (atom, mode)),
+            kept_args,
             body,
             labels,
             span,
@@ -118,6 +121,7 @@ impl<'a> Compiler<'a> {
         left: &ForHead,
         (obj, obj_span): (u8, Span),
         method: Option<(Atom, u8)>,
+        kept_args: bool,
         body: StmtId,
         labels: &[Atom],
         span: Span,
@@ -142,7 +146,10 @@ impl<'a> Compiler<'a> {
                 Some((atom, mode)) => {
                     self.emit_sync_iter_open_method(obj, iter, next, atom, mode, obj_span)?;
                 }
-                None => self.emit_sync_iter_open(obj, iter, next, obj_span)?,
+                None => {
+                    let mode = if kept_args { 4 } else { 0 };
+                    self.emit_sync_iter_open_with_mode(obj, iter, next, mode, obj_span)?;
+                }
             },
             IterKind::Await => {
                 let mark = self.temp_mark();
@@ -456,6 +463,21 @@ impl<'a> Compiler<'a> {
         Ok(false)
     }
 
+    fn kept_arguments_reg(&self, right: ExprId) -> Option<u8> {
+        if self.ctx().kept_arguments == 0 {
+            return None;
+        }
+        let inner = unwrap_paren(self.arena, right);
+        let is_args = matches!(
+            self.arena.expr(inner).kind,
+            ExprKind::Identifier(atom) if atom == self.atom_arguments
+        );
+        let binding = self
+            .local_binding(self.atom_arguments)
+            .filter(|_| is_args)?;
+        (binding.kind == BindingKind::Arguments).then_some(binding.reg)
+    }
+
     fn iter_method_call(&self, right: ExprId) -> Option<(ExprId, Atom, u8)> {
         let id = unwrap_paren(self.arena, right);
         let ExprKind::Call {
@@ -501,8 +523,24 @@ impl<'a> Compiler<'a> {
         next: u8,
         span: Span,
     ) -> Result<(), JsError> {
+        self.emit_sync_iter_open_with_mode(obj, iter, next, 0, span)
+    }
+
+    #[optimize(size)]
+    fn emit_sync_iter_open_with_mode(
+        &mut self,
+        obj: u8,
+        iter: u8,
+        next: u8,
+        mode: u8,
+        span: Span,
+    ) -> Result<(), JsError> {
         let ready = self.new_label();
+        let open_pc = self.ctx().code.len();
         self.emit_iter_jump(ExtOp::IterOpen, obj, iter, ready, span);
+        if mode != 0 {
+            self.ctx_mut().code[open_pc + 1] |= u32::from(mode) << 24;
+        }
         let mark = self.temp_mark();
         let method = self.alloc_temp(span)?;
         self.emit_symbol_prop(method, obj, SYMBOL_ITERATOR, span)?;

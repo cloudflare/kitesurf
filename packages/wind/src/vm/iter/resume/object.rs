@@ -47,10 +47,7 @@ pub(crate) fn step_object_iter(vm: &mut Vm, word: u32, payload: u32, instr_pc: u
         }
         return 2;
     }
-    match iterator.as_i32().filter(|&p| p < 0) {
-        Some(pos) => builtin::step_cursor_iter(vm, base, iter, arg0, payload, next, (!pos) as u32),
-        None => -1,
-    }
+    -1
 }
 
 /// Steps an unchanged array iterator over a dense array or typed array from the loop.
