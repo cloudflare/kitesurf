@@ -185,30 +185,6 @@ pub(super) fn f32_sort_key(v: f32) -> u32 {
     b ^ mask
 }
 
-/// Counts one 8-bit digit slice of the packed sort keys into `counts`.
-pub(super) fn radix_histogram(src: &[u64], counts: &mut [u32], shift: u32) {
-    for &e in src {
-        let digit = (((e >> 32) as u32) >> shift) & 0xFF;
-        if let Some(slot) = counts.get_mut(digit as usize) {
-            *slot += 1;
-        }
-    }
-}
-
-/// Scatters packed sort keys into `to` by one 8-bit digit slice using `counts` cursors.
-pub(super) fn radix_scatter(from: &[u64], to: &mut [u64], counts: &mut [u32], shift: u32) {
-    for &e in from {
-        let digit = (((e >> 32) as u32) >> shift) & 0xFF;
-        if let Some(slot) = counts.get_mut(digit as usize) {
-            let at = *slot as usize;
-            *slot += 1;
-            if let Some(dst) = to.get_mut(at) {
-                *dst = e;
-            }
-        }
-    }
-}
-
 /// Adds one to the bin count of every tile in `[tx0, tx1] x [ty0, ty1]`.
 #[inline(never)]
 pub(super) fn count_tri_bins(
@@ -455,10 +431,11 @@ impl Binner<'_> {
     }
 
     fn reserve_tris(&mut self, need: usize) -> bool {
-        if need <= self.tris.capacity() {
+        if need <= self.tris.capacity() && need <= self.tri_z_keys.capacity() {
             return true;
         }
-        reserve_within(self.tris, need, self.tris_budget_cap())
+        let cap = self.tris_budget_cap();
+        reserve_within(self.tris, need, cap) && reserve_within(self.tri_z_keys, need, cap)
     }
 
     fn reserve_tiles(&mut self, need: usize) -> bool {
@@ -1228,6 +1205,8 @@ impl Binner<'_> {
             Some(tri.pos)
         };
         self.tris.push(tri);
+        self.tri_z_keys
+            .push(f32_sort_key(tri.z[0].min(tri.z[1]).min(tri.z[2])));
         let (tx0, tx1) = ((x0 - clip.x) / TILE_SIZE, (x1 - 1 - clip.x) / TILE_SIZE);
         let (ty0, ty1) = ((y0 - clip.y) / TILE_SIZE, (y1 - 1 - clip.y) / TILE_SIZE);
         let range = TileRange::new(tx0, ty0, tx1, ty1, [clip.x, clip.y], pos);

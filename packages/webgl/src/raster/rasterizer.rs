@@ -34,10 +34,9 @@ impl Rasterizer {
             bin_cursor: Vec::new(),
             bin_tris: Vec::new(),
             tri_tiles: Vec::new(),
+            tri_z_keys: Vec::new(),
             sort_a: Vec::new(),
-            sort_b: Vec::new(),
             sort_active: false,
-            radix_counts: Box::new([0u32; 256]),
             clip_scratch: Box::default(),
             proj_verts: Vec::new(),
             cache: TileCache {
@@ -880,6 +879,7 @@ impl Rasterizer {
                 let tiles_y = (clip.h + TILE_SIZE - 1) / TILE_SIZE;
                 tile_count = (tiles_x * tiles_y).max(0) as usize;
                 self.tris.clear();
+                self.tri_z_keys.clear();
                 self.sort_active = false;
                 self.vary.clear();
                 self.tri_tiles.clear();
@@ -929,6 +929,7 @@ impl Rasterizer {
                     let mut binner = Binner {
                         ctx: ctx_ref,
                         tris: &mut self.tris,
+                        tri_z_keys: &mut self.tri_z_keys,
                         vary: &mut self.vary,
                         bin_counts: &mut self.bin_counts[..tile_count],
                         tri_tiles: &mut self.tri_tiles,
@@ -1102,103 +1103,28 @@ impl Rasterizer {
             return;
         }
         let n = self.tris.len();
+        debug_assert_eq!(self.tri_z_keys.len(), n);
         self.sort_a.clear();
-        self.sort_b.clear();
-        if self.sort_a.try_reserve_exact(n).is_err() || self.sort_b.try_reserve_exact(n).is_err() {
+        if self.sort_a.try_reserve_exact(n).is_err() {
             self.sort_active = false;
             return;
         }
-        let mut first_key = 0u32;
         let mut prev_key = 0u32;
-        let mut key_diff = 0u32;
         let mut already_sorted = true;
-        for (idx, tri) in self.tris.iter().enumerate() {
-            let key = f32_sort_key(tri.z[0].min(tri.z[1]).min(tri.z[2]));
-            if idx == 0 {
-                first_key = key;
-                prev_key = key;
-            } else {
-                key_diff |= key ^ first_key;
-                if key < prev_key {
-                    already_sorted = false;
-                }
-                prev_key = key;
+        for (idx, key) in self.tri_z_keys.iter().copied().enumerate() {
+            if idx > 0 && key < prev_key {
+                already_sorted = false;
             }
+            prev_key = key;
             self.sort_a.push(((key as u64) << 32) | idx as u64);
         }
         if already_sorted {
             self.sort_a.clear();
-            self.sort_b.clear();
             self.sort_active = false;
             return;
         }
-        if n <= SORT_INSERTION_MAX {
-            for i in 1..n {
-                let Some(&cur) = self.sort_a.get(i) else {
-                    continue;
-                };
-                let key = (cur >> 32) as u32;
-                let mut j = i;
-                while j > 0 {
-                    let Some(&prev) = self.sort_a.get(j - 1) else {
-                        break;
-                    };
-                    if (prev >> 32) as u32 <= key {
-                        break;
-                    }
-                    if let Some(dst) = self.sort_a.get_mut(j) {
-                        *dst = prev;
-                    }
-                    j -= 1;
-                }
-                if let Some(dst) = self.sort_a.get_mut(j) {
-                    *dst = cur;
-                }
-            }
-            self.sort_active = true;
-            return;
-        }
-        self.sort_b.resize(n, 0);
-        let mut src_is_a = true;
-        let mut passes = 0u32;
-        for shift in [0u32, 8, 16, 24] {
-            if (key_diff >> shift) & 0xFF == 0 {
-                continue;
-            }
-            self.radix_counts.fill(0);
-            if src_is_a {
-                radix_histogram(&self.sort_a, &mut self.radix_counts[..], shift);
-            } else {
-                radix_histogram(&self.sort_b, &mut self.radix_counts[..], shift);
-            }
-            let mut sum = 0u32;
-            for slot in self.radix_counts.iter_mut() {
-                let count = *slot;
-                *slot = sum;
-                sum += count;
-            }
-            if src_is_a {
-                radix_scatter(
-                    &self.sort_a,
-                    &mut self.sort_b,
-                    &mut self.radix_counts[..],
-                    shift,
-                );
-            } else {
-                radix_scatter(
-                    &self.sort_b,
-                    &mut self.sort_a,
-                    &mut self.radix_counts[..],
-                    shift,
-                );
-            }
-            src_is_a = !src_is_a;
-            passes += 1;
-        }
-        if passes % 2 == 1 {
-            core::mem::swap(&mut self.sort_a, &mut self.sort_b);
-        }
-        self.sort_b.clear();
+        // The low 32 bits hold the unique index, so equal keys keep their original order.
+        self.sort_a.sort_unstable();
         self.sort_active = true;
     }
 
@@ -1284,10 +1210,10 @@ impl Rasterizer {
                 .sort_a
                 .capacity()
                 .checked_mul(core::mem::size_of::<u64>())?;
-            let sort_b = self
-                .sort_b
+            let z_keys = self
+                .tri_z_keys
                 .capacity()
-                .checked_mul(core::mem::size_of::<u64>())?;
+                .checked_mul(core::mem::size_of::<u32>())?;
             let proj = self
                 .proj_verts
                 .capacity()
@@ -1297,7 +1223,7 @@ impl Rasterizer {
                 .checked_add(counts)?
                 .checked_add(bins)?
                 .checked_add(sort_a)?
-                .checked_add(sort_b)?
+                .checked_add(z_keys)?
                 .checked_add(proj)
         })();
         matches!(bytes, Some(bytes) if bytes <= self.max_scratch_bytes)
@@ -2051,7 +1977,7 @@ void main() {
             + 4 * core::mem::size_of::<u32>()
             + total * core::mem::size_of::<u32>()
             + fresh.sort_a.capacity() * core::mem::size_of::<u64>()
-            + fresh.sort_b.capacity() * core::mem::size_of::<u64>()
+            + fresh.tri_z_keys.capacity() * core::mem::size_of::<u32>()
             + fresh.proj_verts.capacity() * core::mem::size_of::<ProjectedVert>();
         let budget = live + fresh.tris.len() * SORT_BYTES_PER_TRI;
 

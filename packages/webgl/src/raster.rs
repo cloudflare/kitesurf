@@ -110,9 +110,7 @@ const FRAG_COORD_XY_MASK: u16 = (1 << builtin_id::FRAG_COORD_X) | (1 << builtin_
 const FRAG_COORD_W_MASK: u16 = 1 << builtin_id::FRAG_COORD_W;
 /// Relative edge margin proving a tile corner is strictly inside despite f32 rounding.
 const EDGE_INTERIOR_MARGIN: f32 = 1e-4;
-/// Largest triangle count sorted with insertion sort; larger sets use 4-pass radix sort.
-const SORT_INSERTION_MAX: usize = 48;
-/// Per-triangle sort scratch bytes: one `u64` entry in each ping-pong buffer.
+/// Per-triangle sort scratch bytes: one `u64` sort entry and one `u32` z key, with slack.
 const SORT_BYTES_PER_TRI: usize = 2 * core::mem::size_of::<u64>();
 
 /// Which planes one tile borrows from the target, so untouched pixels survive.
@@ -381,14 +379,12 @@ pub struct Rasterizer {
     bin_tris: Vec<u32>,
     /// Tile footprint and rejection data per prepared triangle.
     tri_tiles: Vec<TileRange>,
+    /// `f32_sort_key` of each prepared triangle's minimum depth, parallel to `tris`.
+    tri_z_keys: Vec<u32>,
     /// Packed `(f32_sort_key(z_min) << 32) | tri_index` entries, sorted when active.
     sort_a: Vec<u64>,
-    /// Ping-pong buffer for the LSD radix sort passes.
-    sort_b: Vec<u64>,
     /// True when `sort_a` holds the front-to-back triangle order for `build_bins`.
     sort_active: bool,
-    /// Per-digit histograms for one radix pass, boxed to keep `Rasterizer` small.
-    radix_counts: Box<[u32; 256]>,
     clip_scratch: Box<ClipScratch>,
     /// Pre-projected unique vertices for the indexed triangle fast path.
     proj_verts: Vec<ProjectedVert>,
@@ -472,6 +468,7 @@ pub struct Rasterizer {
 struct Binner<'a> {
     ctx: &'a DrawCtx<'a>,
     tris: &'a mut Vec<PreparedTri>,
+    tri_z_keys: &'a mut Vec<u32>,
     vary: &'a mut Vec<f32>,
     bin_counts: &'a mut [u32],
     tri_tiles: &'a mut Vec<TileRange>,

@@ -759,7 +759,7 @@ pub(super) fn scratch_budget_rejects_oversized_batch() {
         + raster.bin_counts.capacity() * core::mem::size_of::<u32>()
         + raster.bin_tris.capacity() * core::mem::size_of::<u32>()
         + raster.sort_a.capacity() * core::mem::size_of::<u64>()
-        + raster.sort_b.capacity() * core::mem::size_of::<u64>();
+        + raster.tri_z_keys.capacity() * core::mem::size_of::<u32>();
     assert!(
         allocated <= budget,
         "scratch allocated {allocated} B over {budget} B"
