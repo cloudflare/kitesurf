@@ -75,6 +75,7 @@ impl super::Heap {
             + self.dicts.held_bytes()
             + self.closures.held_bytes()
             + self.upvalues.held_bytes()
+            + self.upval_lists.held_bytes()
             + self.array_buffers.held_bytes()
             + self.typed_arrays.held_bytes()
             + self.maps.held_bytes()
@@ -107,6 +108,12 @@ impl super::Heap {
         counts.push(("external", external.bytes(), external.recompute_bytes()));
         let text = self.strings.dynamic.recompute_bytes();
         counts.push(("strings", self.strings.live_bytes(), text));
+        let upval_held: usize = self
+            .closures
+            .iter_live()
+            .map(|(_, c)| size_of_val(self.upval_lists.slice(c.upvalues)))
+            .sum();
+        counts.push(("upval_lists", self.upval_lists.held_bytes(), upval_held));
         counts.retain(|(_, counted, held)| counted != held);
         counts
     }

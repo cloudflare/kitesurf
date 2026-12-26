@@ -12,8 +12,10 @@ use smallvec::SmallVec;
 
 use crate::heap::{
     Arena, ClosureData, Edges, ElementsKind, FLAG_CLEAN, FLAG_EXOTIC, FLAG_SHARED_ELEMENTS,
-    FLAG_TRACE, GeneratorData, Heap, ObjHeader, ObjectKind, PromiseData, Trace, payload_index,
+    FLAG_TRACE, GeneratorData, Heap, ObjHeader, ObjectKind, PromiseData, Trace, UpvalueCell,
+    payload_index,
 };
+use crate::heap::upval_slab::UpvalSlab;
 use crate::heap::promise::{
     PROMISE_INLINE_ADOPT, PROMISE_INLINE_FULFILLED, PROMISE_INLINE_THEN_FULFILL, PROMISE_SPILLED,
 };
@@ -322,6 +324,8 @@ fn drain_in(heap: &mut Heap, work: &mut Work) {
                 promises,
                 closures,
                 generators,
+                upvalues,
+                upval_lists,
                 ..
             } = heap;
             let (str_clean, str_compound) = strings.mark_parts();
@@ -338,6 +342,8 @@ fn drain_in(heap: &mut Heap, work: &mut Work) {
                 promises,
                 closures,
                 generators,
+                upvalues,
+                upval_lists,
                 work,
             )
         };
@@ -481,7 +487,7 @@ pub(super) fn push_slot_words(
 }
 
 #[inline(always)]
-fn mark_proto_words(
+pub(super) fn mark_proto_words(
     marks: &mut [u64],
     gray: &mut Vec<u32>,
     next: &mut u32,
@@ -506,7 +512,7 @@ fn mark_proto_words(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn scan_plain_fast(
+pub(super) fn scan_plain_fast(
     cells: &[[u64; 2]],
     marks: &mut [u64],
     str_clean: &mut [u64],
@@ -691,46 +697,6 @@ fn scan_promise_fast(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[inline(never)]
-fn scan_closure_fast(
-    cells: &[[u64; 2]],
-    marks: &mut [u64],
-    str_clean: &mut [u64],
-    str_compound: &[u64],
-    closures: &mut Arena<ClosureData>,
-    work: &mut Work,
-    next: &mut u32,
-    index: usize,
-    word0: u64,
-    word3: u64,
-    payload: u64,
-) {
-    let mut cached = work.last[3];
-    scan_plain_fast(
-        cells,
-        marks,
-        str_clean,
-        str_compound,
-        work,
-        next,
-        &mut cached,
-        index,
-        word0,
-        word3,
-    );
-    work.last[3] = cached;
-    if let Some(raw) = core::num::NonZeroU32::new((payload >> 32) as u32) {
-        work.code(ChunkId::new(raw));
-    }
-    let slot = payload as u32;
-    if slot != 0
-        && let Some(closure) = closures.settle(slot)
-    {
-        closure.trace(work);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn scan_marked_object(
     cells: &mut [[u64; 2]],
@@ -744,6 +710,8 @@ fn scan_marked_object(
     promises: &mut Arena<PromiseData>,
     closures: &mut Arena<ClosureData>,
     generators: &mut Arena<GeneratorData>,
+    upvalues: &mut Arena<UpvalueCell>,
+    upval_lists: &UpvalSlab,
     work: &mut Work,
     raw: u32,
     last_proto: &mut u32,
@@ -829,12 +797,14 @@ fn scan_marked_object(
     if word1 == 0 && (word3 & PLAIN_MASK) == PLAIN_CLOSURE {
         let payload = second[0];
         *visited += 1;
-        scan_closure_fast(
+        filtered::scan_closure_fast(
             cells,
             marks,
             str_clean,
             str_compound,
             closures,
+            upvalues,
+            upval_lists,
             work,
             next,
             index,
@@ -891,6 +861,8 @@ fn drain_fast(
     promises: &mut Arena<PromiseData>,
     closures: &mut Arena<ClosureData>,
     generators: &mut Arena<GeneratorData>,
+    upvalues: &mut Arena<UpvalueCell>,
+    upval_lists: &UpvalSlab,
     work: &mut Work,
 ) -> (i64, usize, Option<Pending>) {
     let mut newly_old = 0i64;
@@ -932,6 +904,8 @@ fn drain_fast(
             promises,
             closures,
             generators,
+            upvalues,
+            upval_lists,
             work,
             raw,
             &mut last_proto,

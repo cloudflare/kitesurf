@@ -20,6 +20,7 @@ use crate::vm::{
     NativeFn, Vm, bound_function, closure_payload, encode_ext, get_property, is_bound_value,
     object_with, unwind_bound_chain,
 };
+use smallvec::SmallVec;
 
 mod instance_of;
 pub(crate) use instance_of::instance_of_operator;
@@ -459,11 +460,8 @@ fn install_bound_template(vm: &mut Vm) -> R<Value> {
         let mut header = ObjHeader::new(ObjectKind::Closure);
         header.flags |= CLOSURE_META_FLAG | FLAG_BOUND;
         let object = vm.rooted_alloc_object(SlabClass::Class1, header);
-        let upvalues = [helper, Value::UNDEFINED, Value::NULL]
-            .map(|value| closed_cell(vm, value))
-            .into_iter()
-            .collect();
-        set_bound_data(vm, object, chunk, (None, None), upvalues);
+        let upvalues = [helper, Value::UNDEFINED, Value::NULL].map(|value| closed_cell(vm, value));
+        set_bound_data(vm, object, chunk, (None, None), &upvalues);
         Ok(Value::from_object(object))
     })?;
     vm.native_objects.push(template);
@@ -478,7 +476,7 @@ fn bound_template_parts(vm: &Vm) -> Option<(ChunkId, UpvalId, UpvalId, UpvalId)>
     let template = vm.intrinsics.bound_template?;
     let header = vm.heap.header(template);
     let data = vm.heap.closures.get_raw(header.payload as u32)?;
-    let &[helper, undef, null] = data.upvalues.as_slice() else {
+    let &[helper, undef, null] = vm.heap.upval_lists.slice(data.upvalues) else {
         return None;
     };
     Some((
@@ -507,18 +505,27 @@ fn bound_this_cell(
     (home, cell)
 }
 
+#[inline(always)]
 fn set_bound_data(
     vm: &mut Vm,
     object: ObjectId,
     chunk: ChunkId,
     (env, home): (Option<ObjectId>, Option<ObjectId>),
-    upvalues: Vec<UpvalId>,
+    upvalues: &[UpvalId],
 ) {
-    let index = vm.heap.alloc_closure(ClosureData {
+    let upvalues = vm.heap.upval_lists.alloc_slice(upvalues);
+    let data = ClosureData {
         env,
         upvalues,
         home,
-    });
+    };
+    #[cfg(not(feature = "gc_zeal"))]
+    let index = match vm.heap.closures.alloc_free_zero_bytes(|| data) {
+        Some(raw) => raw,
+        None => vm.heap.alloc_closure(data),
+    };
+    #[cfg(feature = "gc_zeal")]
+    let index = vm.heap.alloc_closure(data);
     vm.heap
         .set_payload(object, closure_payload(index, Some(chunk)));
 }
@@ -555,14 +562,14 @@ fn alloc_bound_closure(
         }
     };
     // Nothing can collect from here on, as a collection would free cells without a closure.
-    let mut upvalues = vm.heap.spare_lists.take(BOUND_CELLS + args.len());
+    let mut upvalues = SmallVec::<[UpvalId; 5]>::new();
     let (home, this_cell) = bound_this_cell(vm, this, undef, null);
     upvalues.push(helper);
     upvalues.push(this_cell);
     for &value in args {
         upvalues.push(closed_cell(vm, value));
     }
-    set_bound_data(vm, object, chunk, (target.as_object(), home), upvalues);
+    set_bound_data(vm, object, chunk, (target.as_object(), home), &upvalues);
     Ok(Value::from_object(object))
 }
 
@@ -605,25 +612,57 @@ pub(crate) fn bind_plain_closure(
     header.flags |= FLAG_CALLABLE | FLAG_BOUND;
     header.aux_u32 = target_len.saturating_sub(bound_count) as u32;
     let object = vm.rooted_alloc_object(SlabClass::Class0, header);
-    let mut upvalues = vm.heap.spare_lists.take(BOUND_CELLS + bound_count);
     let (home, this_cell) = bound_this_cell(vm, this_arg, undef, null);
+    match bound_count {
+        0 => set_bound_data(
+            vm,
+            object,
+            chunk,
+            (Some(target_id), home),
+            &[helper, this_cell],
+        ),
+        1 => {
+            let arg0 = closed_cell(vm, first_bound);
+            set_bound_data(
+                vm,
+                object,
+                chunk,
+                (Some(target_id), home),
+                &[helper, this_cell, arg0],
+            );
+        }
+        _ => bind_plain_many(
+            vm,
+            object,
+            chunk,
+            (target_id, home),
+            (helper, this_cell, first_bound),
+            (window + 4, bound_count - 1),
+        ),
+    }
+    Value::from_object(object)
+}
+
+#[cold]
+#[inline(never)]
+fn bind_plain_many(
+    vm: &mut Vm,
+    object: ObjectId,
+    chunk: ChunkId,
+    (target_id, home): (ObjectId, Option<ObjectId>),
+    (helper, this_cell, first_bound): (UpvalId, UpvalId, Value),
+    (start, count): (usize, usize),
+) {
+    let mut upvalues = SmallVec::<[UpvalId; 5]>::new();
     upvalues.push(helper);
     upvalues.push(this_cell);
-    match bound_count {
-        0 => {}
-        1 => upvalues.push(closed_cell(vm, first_bound)),
-        _ => {
-            upvalues.push(closed_cell(vm, first_bound));
-            let start = window + 4;
-            let end = start + (bound_count - 1);
-            for slot in start..end {
-                let value = vm.regs.get(slot).copied().unwrap_or_default();
-                upvalues.push(closed_cell(vm, value));
-            }
-        }
+    upvalues.push(closed_cell(vm, first_bound));
+    let end = start + count;
+    for slot in start..end {
+        let value = vm.regs.get(slot).copied().unwrap_or_default();
+        upvalues.push(closed_cell(vm, value));
     }
-    set_bound_data(vm, object, chunk, (Some(target_id), home), upvalues);
-    Value::from_object(object)
+    set_bound_data(vm, object, chunk, (Some(target_id), home), &upvalues);
 }
 
 /// Reads a plain property that a function has itself, which is where `length` and `name` are

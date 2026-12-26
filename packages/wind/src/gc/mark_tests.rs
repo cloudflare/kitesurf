@@ -570,9 +570,10 @@ fn plain_closure_upvalue_batch_and_overflow_object_fast_paths() {
             value: Value::from_string(u_str),
             open: false,
         });
+        let upvalues = scope.heap_mut().upval_lists.alloc_slice(&[u0, u1, u2, u3]);
         let closure_index = scope.heap_mut().alloc_closure(ClosureData {
             env: Some(env_obj),
-            upvalues: vec![u0, u1, u2, u3],
+            upvalues,
             home: Some(home_obj),
         });
         scope

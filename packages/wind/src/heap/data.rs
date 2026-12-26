@@ -22,92 +22,19 @@ pub struct SymbolData {
 }
 
 /// Closure data stored in the closure arena.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct ClosureData {
     /// Captured environment object.
     pub env: Option<ObjectId>,
-    /// Captured upvalue cells.
-    pub upvalues: Vec<UpvalId>,
     /// `[[HomeObject]]` of a method; arrow and eval closures copy their creator's, as
     /// `super` resolves through the nearest non-arrow function.
     pub home: Option<ObjectId>,
+    /// Handle into `Heap::upval_lists` for captured upvalue cells.
+    pub upvalues: super::upval_slab::UpvalListId,
 }
 
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<Option<ClosureData>>() == 20);
-
-/// Room in a list that can be used again. Most closures capture fewer variables, and those
-/// that capture more are created too rarely for the extra memory to pay off.
-const LIST_ROOM: usize = 4;
-/// About as many small closures as a program creates between two collections. A burst of more
-/// must not keep its memory afterwards.
-const MAX_SPARE_LISTS: usize = 8192;
-
-/// The lists of captured variables that dead closures leave behind. Code that keeps creating
-/// closures would otherwise spend more time in `malloc` and `free` than on the closures.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct SpareLists(Vec<Vec<UpvalId>>);
-
-impl SpareLists {
-    /// Returns an empty list for `count` captured variables. It stays where it is while the
-    /// arena grows, which the interpreter relies on for the function it runs.
-    #[inline]
-    pub(crate) fn take(&mut self, count: usize) -> Vec<UpvalId> {
-        if count == 0 {
-            return Vec::new();
-        }
-        if count <= LIST_ROOM
-            && let Some(list) = self.0.pop()
-        {
-            return list;
-        }
-        Self::alloc_many_cold(count)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn alloc_many_cold(count: usize) -> Vec<UpvalId> {
-        Vec::with_capacity(count.max(LIST_ROOM))
-    }
-
-    /// Pops a spare list only when it already has room for at least one more upvalue.
-    /// Avoids returning `Vec` from cold helpers, which would spill to the Wasm shadow stack.
-    #[cfg(not(feature = "gc_zeal"))]
-    #[inline(always)]
-    pub(crate) fn pop_with_room(&mut self) -> Option<Vec<UpvalId>> {
-        let has_room = self
-            .0
-            .last()
-            .is_some_and(|list| list.len() < list.capacity());
-        if has_room {
-            return self.0.pop();
-        }
-        None
-    }
-
-    /// Takes back the list of a closure that was freed. All spare lists have the same room,
-    /// so that `take` never has to look for one that is large enough.
-    #[inline]
-    pub(crate) fn keep(&mut self, mut list: Vec<UpvalId>) {
-        if list.capacity() == LIST_ROOM && self.0.len() < MAX_SPARE_LISTS {
-            list.clear();
-            self.0.push(list);
-        }
-    }
-
-    /// Between two full collections there are several young ones, which bring new lists. So this
-    /// one can leave less behind when the program has stopped creating closures.
-    pub(super) fn trim(&mut self) {
-        self.0.truncate(MAX_SPARE_LISTS / 8);
-        self.0.shrink_to_fit();
-    }
-
-    #[cfg(test)]
-    pub(super) fn capacity_bytes(&self) -> usize {
-        let lists = self.0.len() * LIST_ROOM * size_of::<UpvalId>();
-        self.0.capacity() * size_of::<Vec<UpvalId>>() + lists
-    }
-}
+const _: () = assert!(core::mem::size_of::<Option<ClosureData>>() == 12);
 
 /// Closed upvalue cell.
 #[derive(Clone, Copy, Debug, Default)]
@@ -595,11 +522,7 @@ pub enum StackTraceData {
 
 impl super::arena::BufferBytes for SymbolData {}
 
-impl super::arena::BufferBytes for ClosureData {
-    fn buffer_bytes(&self) -> usize {
-        self.upvalues.capacity() * core::mem::size_of::<UpvalId>()
-    }
-}
+impl super::arena::BufferBytes for ClosureData {}
 
 impl super::arena::BufferBytes for UpvalueCell {}
 

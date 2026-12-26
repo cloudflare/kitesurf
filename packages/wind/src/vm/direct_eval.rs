@@ -614,6 +614,7 @@ fn make_eval_closure(
     let index = if env.is_none() && upvalues.is_empty() && home.is_none() {
         0
     } else {
+        let upvalues = vm.heap.upval_lists.alloc_slice(&upvalues);
         vm.heap.alloc_closure(ClosureData {
             env,
             upvalues,

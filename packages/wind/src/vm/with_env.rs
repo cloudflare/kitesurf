@@ -138,7 +138,7 @@ pub(super) fn capture_closure_env(
     if index == 0 {
         let new_index = vm.heap.alloc_closure(crate::heap::ClosureData {
             env: Some(env),
-            upvalues: Vec::new(),
+            upvalues: crate::heap::UpvalListId::EMPTY,
             home: None,
         });
         let chunk = super::upvalue::closure_chunk(header);
