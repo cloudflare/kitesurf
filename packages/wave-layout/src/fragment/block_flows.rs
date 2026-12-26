@@ -18,7 +18,7 @@ impl FragmentTree {
     /// is would make every space a different one.
     pub(crate) fn keep_flow(&mut self, id: FragmentId, space: &ConstraintSpace, ends: FlowEnds) {
         let flow = BlockFlow {
-            space: self.spaces.share(space.without_place()),
+            space: self.spaces.share_without_place(space),
             offset: space.fragmentainer_offset,
             top_strut: space.top_strut,
             ends,

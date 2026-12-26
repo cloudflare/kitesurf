@@ -137,6 +137,13 @@ pub fn flat_parent(doc: &Document, node: NodeId) -> Option<NodeId> {
     if !doc.has_shadow_roots() {
         return doc.links(node)?.parent;
     }
+    flat_parent_with_shadows(doc, node)
+}
+
+/// `flat_parent` for a document with shadow roots, outlined so the plain tree stays small.
+#[cold]
+#[inline(never)]
+fn flat_parent_with_shadows(doc: &Document, node: NodeId) -> Option<NodeId> {
     if let Some(&slot) = doc.assigned_slot.get(&node) {
         return Some(slot);
     }

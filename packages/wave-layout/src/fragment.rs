@@ -1401,7 +1401,7 @@ impl FragmentTree {
         lines_end: f32,
     ) {
         let layout = EvictedLayout {
-            space: self.spaces.share(space.without_position()),
+            space: self.spaces.share_without_position(space),
             lines_end,
             shift: (0.0, 0.0),
             partial: None,
