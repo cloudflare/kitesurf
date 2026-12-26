@@ -11,7 +11,6 @@ mod buffer_arena;
 pub mod data;
 mod clone;
 mod elements;
-#[cfg(not(feature = "gc_zeal"))]
 mod entry_arrays;
 pub(crate) mod external;
 pub(crate) mod header;

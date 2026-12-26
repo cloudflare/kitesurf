@@ -469,32 +469,8 @@ pub(super) fn typed_array_item(
 
 #[inline]
 pub(in crate::vm::iter) fn pair_array(vm: &mut Vm, a: Value, b: Value) -> Value {
-    #[cfg(not(feature = "gc_zeal"))]
-    {
-        vm.heap.alloc_pair_array(a, b, vm.intrinsics.array_proto)
-    }
-    #[cfg(feature = "gc_zeal")]
-    {
-        let base = vm.enter_roots();
-        if a.is_gc_managed() {
-            vm.root_temp(a);
-        }
-        if b.is_gc_managed() {
-            vm.root_temp(b);
-        }
-        let kind = if a.is_i32() && b.is_i32() {
-            ElementsKind::InlineI32 {
-                len: 2,
-                data: [a.as_i32_unchecked(), b.as_i32_unchecked(), 0],
-            }
-        } else {
-            let items = vec![a, b];
-            ElementsKind::PackedValues(items)
-        };
-        let array = new_array(vm, kind);
-        vm.exit_roots(base);
-        array
-    }
+    vm.zeal_collect_with(&[a, b]);
+    vm.heap.alloc_pair_array(a, b, vm.intrinsics.array_proto)
 }
 
 /// A `return` method that appeared during the loop has to run on a real iterator, which then

@@ -264,4 +264,99 @@ impl Vm {
         self.visit_roots(&mut |value| roots.push(value));
         roots
     }
+
+    #[cfg(feature = "gc_zeal")]
+    fn root_zeal_slice(&mut self, extra: &[Value]) {
+        for &value in extra {
+            if value.is_gc_managed() {
+                self.root_temp(value);
+            }
+        }
+    }
+
+    /// Opens a `gc_zeal` root frame with `extra` rooted; returns `0` in shipped builds.
+    /// Valid only where shipped builds cannot collect (pure allocations with no safe points).
+    #[inline(always)]
+    pub(crate) fn enter_zeal_roots(&mut self, extra: &[Value]) -> usize {
+        #[cfg(feature = "gc_zeal")]
+        {
+            let base = self.enter_roots();
+            self.root_zeal_slice(extra);
+            base
+        }
+        #[cfg(not(feature = "gc_zeal"))]
+        {
+            let _ = extra;
+            0
+        }
+    }
+
+    /// Closes a `gc_zeal` root frame opened by `enter_zeal_roots`; empty in shipped builds.
+    /// Keeps `gc_zeal` and shipped builds on one function body without changing shipped codegen.
+    #[inline(always)]
+    pub(crate) fn exit_zeal_roots(&mut self, base: usize) {
+        #[cfg(feature = "gc_zeal")]
+        self.exit_roots(base);
+        #[cfg(not(feature = "gc_zeal"))]
+        let _ = base;
+    }
+
+    /// Runs `f` with VM state and `extra` rooted under `gc_zeal`; runs `f(self)` otherwise.
+    /// Valid only where shipped builds cannot collect so `?` exits cannot leak root frames.
+    #[inline(always)]
+    pub(crate) fn with_zeal_roots<R>(
+        &mut self,
+        extra: &[Value],
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        #[cfg(feature = "gc_zeal")]
+        {
+            let base = self.enter_zeal_roots(extra);
+            let result = f(self);
+            self.exit_roots(base);
+            result
+        }
+        #[cfg(not(feature = "gc_zeal"))]
+        {
+            let _ = extra;
+            f(self)
+        }
+    }
+
+    /// Runs one `gc_zeal` collection with VM state and `extra` rooted; empty in shipped builds.
+    /// Lets fast allocators that bypass `Heap::alloc_object` still stress GC before allocating.
+    #[inline(always)]
+    pub(crate) fn zeal_collect_with(&mut self, extra: &[Value]) {
+        #[cfg(feature = "gc_zeal")]
+        {
+            let base = self.enter_zeal_roots(extra);
+            crate::gc::collect_before_allocation(&mut self.heap);
+            self.exit_roots(base);
+        }
+        #[cfg(not(feature = "gc_zeal"))]
+        let _ = extra;
+    }
+
+    /// Collects under `gc_zeal` and keeps VM state and `extra` rooted across `f`; no-op otherwise.
+    /// Covers fast allocators whose slow fallback calls `Heap::alloc_object` under stress.
+    #[inline(always)]
+    pub(crate) fn with_zeal_collect<R>(
+        &mut self,
+        extra: &[Value],
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        #[cfg(feature = "gc_zeal")]
+        {
+            let base = self.enter_zeal_roots(extra);
+            crate::gc::collect_before_allocation(&mut self.heap);
+            let result = f(self);
+            self.exit_roots(base);
+            result
+        }
+        #[cfg(not(feature = "gc_zeal"))]
+        {
+            let _ = extra;
+            f(self)
+        }
+    }
 }

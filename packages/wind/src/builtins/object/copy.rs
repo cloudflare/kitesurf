@@ -112,30 +112,15 @@ fn resolve_dict_key_id(
 
 #[inline(always)]
 fn finish_keys_array(vm: &mut Vm, out: Vec<Value>) -> Value {
-    #[cfg(feature = "gc_zeal")]
-    {
-        let base = vm.enter_roots();
-        for &value in &out {
-            vm.root_temp(value);
-        }
-        let kind = if out.len() == 1 {
-            ElementsKind::InlineValue(out[0])
-        } else {
-            ElementsKind::PackedValues(out)
-        };
-        let array = new_array(vm, kind);
-        vm.exit_roots(base);
-        return array;
-    }
-    #[cfg(not(feature = "gc_zeal"))]
-    {
-        let kind = if out.len() == 1 {
-            ElementsKind::InlineValue(out[0])
-        } else {
-            ElementsKind::PackedValues(out)
-        };
-        new_array(vm, kind)
-    }
+    let base = vm.enter_zeal_roots(&out);
+    let kind = if out.len() == 1 {
+        ElementsKind::InlineValue(out[0])
+    } else {
+        ElementsKind::PackedValues(out)
+    };
+    let array = new_array(vm, kind);
+    vm.exit_zeal_roots(base);
+    array
 }
 
 /// Lists own enumerable string keys of a plain `ShapeId::DICT` object in insertion order.
@@ -181,19 +166,11 @@ fn collect_dict_keys_shortcut(vm: &mut Vm, aux: u32) -> Value {
     finish_keys_array(vm, out)
 }
 
-#[cfg(feature = "gc_zeal")]
-#[inline(never)]
-pub(crate) fn entries_shortcut(_vm: &mut Vm, _id: ObjectId) -> Value {
-    Value::EMPTY
-}
-
-#[cfg(not(feature = "gc_zeal"))]
 #[inline(never)]
 pub(crate) fn entries_shortcut(vm: &mut Vm, id: ObjectId) -> Value {
     entries_fast(vm, id).unwrap_or(Value::EMPTY)
 }
 
-#[cfg(not(feature = "gc_zeal"))]
 #[inline(always)]
 fn entries_fast(vm: &mut Vm, id: ObjectId) -> Option<Value> {
     if vm.global_object == Some(id) {
@@ -215,7 +192,8 @@ fn entries_fast(vm: &mut Vm, id: ObjectId) -> Option<Value> {
     if len > 8 {
         return None;
     }
-    let (_, key_elems) = find_own_keys(vm, shape)?;
+    let (cached, key_elems) = find_own_keys(vm, shape)?;
+    vm.zeal_collect_with(&[Value::from_object(id), Value::from_object(cached)]);
     let inline_cap = ((word3 >> 24) & 0xFF) as usize;
     if len <= inline_cap {
         if len == 3 {
@@ -230,7 +208,6 @@ fn entries_fast(vm: &mut Vm, id: ObjectId) -> Option<Value> {
     entries_fast_overflow(vm, id, key_elems, len)
 }
 
-#[cfg(not(feature = "gc_zeal"))]
 #[cold]
 #[inline(never)]
 fn entries_fast_overflow(
@@ -445,19 +422,9 @@ fn alloc_shaped_from_entries(
 ) -> Option<Value> {
     let len = pairs.len();
     let class = SlabClass::for_prop_count(len as u16);
-    #[cfg(feature = "gc_zeal")]
-    let result_id = {
-        let base = vm.enter_roots();
-        vm.root_temp(iterable);
-        let id = vm.alloc_ordinary_empty(class, vm.intrinsics.object_proto);
-        vm.exit_roots(base);
-        id
-    };
-    #[cfg(not(feature = "gc_zeal"))]
-    let result_id = {
-        let _ = iterable;
+    let result_id = vm.with_zeal_roots(&[iterable], |vm| {
         vm.alloc_ordinary_empty(class, vm.intrinsics.object_proto)
-    };
+    });
     let inline_cap = usize::from(class.inline_slots());
     for (slot, &(_, value)) in pairs.iter().take(inline_cap).enumerate() {
         vm.heap.set_inline_fresh(result_id, slot as u8, value);

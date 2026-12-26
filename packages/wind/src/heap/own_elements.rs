@@ -7,9 +7,7 @@
 use super::arena::BufferBytes;
 use super::elements::{ElementsArena, ElementsKind};
 use crate::value::{ElementsId, Value};
-#[cfg(not(feature = "gc_zeal"))]
 use super::{FLAG_EXTENSIBLE, ObjectKind, SlabClass};
-#[cfg(not(feature = "gc_zeal"))]
 use crate::value::{ObjectId, ShapeId};
 const SPARE_PAIR_CAP: usize = 2;
 const SPARE_QUAD_CAP: usize = 4;
@@ -37,7 +35,6 @@ impl Clone for SpareElements {
         Self::default()
     }
 }
-#[cfg(not(feature = "gc_zeal"))]
 #[inline(always)]
 fn copy_small_i32(dst: &mut [i32], src: &[i32]) {
     match (dst, src) {
@@ -49,7 +46,6 @@ fn copy_small_i32(dst: &mut [i32], src: &[i32]) {
     }
 }
 impl SpareElements {
-    #[cfg(not(feature = "gc_zeal"))]
     #[inline(always)]
     pub(super) fn take_pair_with(&mut self, first: Value, second: Value) -> Vec<Value> {
         self.pairs_taken = self.pairs_taken.saturating_add(1);
@@ -63,7 +59,6 @@ impl SpareElements {
         }
         Self::alloc_pair_cold(first, second)
     }
-    #[cfg(not(feature = "gc_zeal"))]
     #[cold]
     #[inline(never)]
     fn refill_pair_cold(mut list: Vec<Value>, first: Value, second: Value) -> Vec<Value> {
@@ -72,13 +67,11 @@ impl SpareElements {
         list.push(second);
         list
     }
-    #[cfg(not(feature = "gc_zeal"))]
     #[cold]
     #[inline(never)]
     fn alloc_pair_cold(first: Value, second: Value) -> Vec<Value> {
         vec![first, second]
     }
-    #[cfg(not(feature = "gc_zeal"))]
     #[inline(always)]
     pub(super) fn take_values_from(&mut self, src: &[Value]) -> Vec<Value> {
         if src.len() == SPARE_PAIR_CAP {
@@ -98,7 +91,6 @@ impl SpareElements {
         }
         Self::alloc_values_cold(src)
     }
-    #[cfg(not(feature = "gc_zeal"))]
     #[cold]
     #[inline(never)]
     fn refill_values_cold(mut list: Vec<Value>, src: &[Value]) -> Vec<Value> {
@@ -106,7 +98,6 @@ impl SpareElements {
         list.extend_from_slice(src);
         list
     }
-    #[cfg(not(feature = "gc_zeal"))]
     #[cold]
     #[inline(never)]
     fn alloc_quad_cold(src: &[Value]) -> Vec<Value> {
@@ -114,13 +105,11 @@ impl SpareElements {
         v.extend_from_slice(src);
         v
     }
-    #[cfg(not(feature = "gc_zeal"))]
     #[cold]
     #[inline(never)]
     fn alloc_values_cold(src: &[Value]) -> Vec<Value> {
         src.to_vec()
     }
-    #[cfg(not(feature = "gc_zeal"))]
     #[inline(always)]
     pub(super) fn take_i32_slice(&mut self, src: &[i32]) -> Vec<i32> {
         if src.len() <= SPARE_I32_CAP {
@@ -137,7 +126,6 @@ impl SpareElements {
         }
         Self::alloc_i32_large_cold(src)
     }
-    #[cfg(not(feature = "gc_zeal"))]
     #[cold]
     #[inline(never)]
     fn refill_i32_slice_cold(mut list: Vec<i32>, src: &[i32]) -> Vec<i32> {
@@ -145,7 +133,6 @@ impl SpareElements {
         list.extend_from_slice(src);
         list
     }
-    #[cfg(not(feature = "gc_zeal"))]
     #[cold]
     #[inline(never)]
     fn alloc_i32_slice_cold(src: &[i32]) -> Vec<i32> {
@@ -153,13 +140,11 @@ impl SpareElements {
         v.extend_from_slice(src);
         v
     }
-    #[cfg(not(feature = "gc_zeal"))]
     #[cold]
     #[inline(never)]
     fn alloc_i32_large_cold(src: &[i32]) -> Vec<i32> {
         src.to_vec()
     }
-    #[cfg(not(feature = "gc_zeal"))]
     #[inline(always)]
     pub(super) fn take_i32_concat(&mut self, left: &[i32], right: &[i32]) -> Vec<i32> {
         let total = left.len() + right.len();
@@ -179,7 +164,6 @@ impl SpareElements {
         }
         Self::alloc_i32_concat_cold(left, right, total)
     }
-    #[cfg(not(feature = "gc_zeal"))]
     #[cold]
     #[inline(never)]
     fn refill_i32_concat_cold(mut list: Vec<i32>, left: &[i32], right: &[i32]) -> Vec<i32> {
@@ -188,7 +172,6 @@ impl SpareElements {
         list.extend_from_slice(right);
         list
     }
-    #[cfg(not(feature = "gc_zeal"))]
     #[cold]
     #[inline(never)]
     fn alloc_i32_concat_cold(left: &[i32], right: &[i32], cap: usize) -> Vec<i32> {
@@ -325,7 +308,6 @@ impl SpareElements {
             + self.i32s.len() * SPARE_I32_CAP * size_of::<i32>()
     }
 }
-#[cfg(not(feature = "gc_zeal"))]
 #[inline(always)]
 fn packed_i32_slice(kind: Option<&ElementsKind>) -> Option<&[i32]> {
     match kind {
@@ -567,7 +549,6 @@ impl super::Heap {
 
     /// Allocates a plain dense `Class0` array cell directly without encoding `ObjHeader`.
     /// Keeps `new_array` off the general 4-class `alloc_object` path on non-zeal builds.
-    #[cfg(not(feature = "gc_zeal"))]
     #[inline(always)]
     pub(crate) fn alloc_dense_array_cell(
         &mut self,
@@ -579,7 +560,6 @@ impl super::Heap {
 
     /// Allocates a plain dense `Class0` array cell directly from `free_heads[0]` when available.
     /// Uses one 2-granule slice lookup for both free-list pop and header writes, avoiding panics.
-    #[cfg(not(feature = "gc_zeal"))]
     #[inline(always)]
     pub(crate) fn alloc_dense_array_cell_raw(
         &mut self,
@@ -605,7 +585,6 @@ impl super::Heap {
         self.alloc_dense_array_cell_slow(elem_raw, word0, word3)
     }
 
-    #[cfg(not(feature = "gc_zeal"))]
     #[cold]
     #[inline(never)]
     fn alloc_dense_array_cell_slow(&mut self, elem_raw: u32, word0: u64, word3: u64) -> Value {
@@ -621,7 +600,6 @@ impl super::Heap {
 
     /// Allocates an `InlineI32` elements slot without `ElementsKind` shadow-stack copies or `Drop`.
     /// Keeps `has_values` and `has_grown` accounting identical to `Heap::alloc_elements`.
-    #[cfg(not(feature = "gc_zeal"))]
     #[inline(always)]
     pub(crate) fn alloc_inline_i32_slot(&mut self, len: u8, d0: i32, d1: i32, d2: i32) -> u32 {
         if let Some(raw) = self
@@ -641,7 +619,6 @@ impl super::Heap {
         }
     }
 
-    #[cfg(not(feature = "gc_zeal"))]
     #[cold]
     #[inline(never)]
     fn alloc_inline_i32_slot_slow(&mut self, len: u8, d0: i32, d1: i32, d2: i32) -> u32 {
@@ -664,7 +641,6 @@ impl super::Heap {
         raw
     }
 
-    #[cfg(not(feature = "gc_zeal"))]
     #[inline(always)]
     pub(super) fn alloc_inline_value_slot(&mut self, value: Value) -> u32 {
         if let Some(raw) = self
@@ -683,7 +659,6 @@ impl super::Heap {
 
     /// Allocates a single-value `InlineValue` array out of line to keep `loop_ops::run` small.
     /// Caller must ensure `value` is not `Value::EMPTY` (not an array hole).
-    #[cfg(not(feature = "gc_zeal"))]
     #[inline(never)]
     pub(crate) fn alloc_inline_value_array(
         &mut self,
@@ -695,7 +670,6 @@ impl super::Heap {
         self.alloc_dense_array_cell_raw(elem_raw, proto)
     }
 
-    #[cfg(not(feature = "gc_zeal"))]
     #[cold]
     #[inline(never)]
     fn alloc_inline_value_slot_slow(&mut self, value: Value) -> u32 {
@@ -715,7 +689,6 @@ impl super::Heap {
         raw
     }
 
-    #[cfg(not(feature = "gc_zeal"))]
     #[inline(always)]
     pub(super) fn alloc_packed_values_slot(&mut self, data: Vec<Value>) -> u32 {
         let bytes = data.capacity() * size_of::<Value>();
@@ -731,7 +704,6 @@ impl super::Heap {
         }
     }
 
-    #[cfg(not(feature = "gc_zeal"))]
     #[cold]
     #[inline(never)]
     fn alloc_packed_values_slot_slow(&mut self, kind: ElementsKind, bytes: usize) -> u32 {
@@ -745,7 +717,6 @@ impl super::Heap {
         raw
     }
 
-    #[cfg(not(feature = "gc_zeal"))]
     #[inline(always)]
     pub(super) fn alloc_packed_i32_slot(&mut self, data: Vec<i32>) -> u32 {
         let bytes = data.capacity() * size_of::<i32>();
@@ -761,7 +732,6 @@ impl super::Heap {
         }
     }
 
-    #[cfg(not(feature = "gc_zeal"))]
     #[cold]
     #[inline(never)]
     fn alloc_packed_i32_slot_slow(&mut self, kind: ElementsKind, bytes: usize) -> u32 {
@@ -778,7 +748,6 @@ impl super::Heap {
         raw
     }
 
-    #[cfg(not(feature = "gc_zeal"))]
     #[inline(never)]
     pub(crate) fn alloc_sliced_i32_slot(&mut self, id: ElementsId, lo: usize, hi: usize) -> u32 {
         let out = {
@@ -800,14 +769,12 @@ impl super::Heap {
     }
 }
 
-#[cfg(not(feature = "gc_zeal"))]
 enum ConcatI32 {
     Inline(u8, [i32; 3]),
     Packed(Vec<i32>),
     OutOfFuel,
 }
 
-#[cfg(not(feature = "gc_zeal"))]
 #[inline(always)]
 fn build_concat_i32(
     spares: &mut SpareElements,
@@ -829,7 +796,6 @@ fn build_concat_i32(
 impl crate::vm::Vm {
     /// Joins two dense `i32` element lists into a fresh array with one arena lookup each.
     /// Returns `None` for non-`i32` or empty inputs, and `Some(Value::EMPTY)` on fuel exhaustion.
-    #[cfg(not(feature = "gc_zeal"))]
     #[inline(always)]
     pub(crate) fn concat_i32_arrays_vm(
         &mut self,
@@ -868,10 +834,13 @@ impl crate::vm::Vm {
                 let _ = self.exhaust_fuel();
                 return Some(Value::EMPTY);
             }
-            ConcatI32::Inline(len, data) => self
-                .heap
-                .alloc_inline_i32_slot(len, data[0], data[1], data[2]),
+            ConcatI32::Inline(len, data) => {
+                self.zeal_collect_with(&[]);
+                self.heap
+                    .alloc_inline_i32_slot(len, data[0], data[1], data[2])
+            }
             ConcatI32::Packed(out) => {
+                self.zeal_collect_with(&[]);
                 let large = out.capacity() > SPARE_I32_CAP;
                 let raw = self.heap.alloc_packed_i32_slot(out);
                 if large && self.heap.elements.slots.has_grown() {
@@ -991,5 +960,40 @@ mod tests {
         let err = engine.eval_script("big.concat(big)").unwrap_err();
         assert_eq!(err.kind, crate::error::ErrorKind::InternalError);
         assert_eq!(engine.realm().vm.fuel, 0);
+    }
+
+    #[test]
+    fn fast_element_array_and_spread_paths_survive_gc() {
+        let mut engine = crate::Engine::new().expect("engine");
+        let out = engine
+            .eval_script(
+                "(() => {
+    const k = \"v\" + 1, o0 = {}, o1 = { a: k };
+    const o2 = { a: 1, b: { t: k } }, o3 = { a: 1, b: k, c: { t: 3 } };
+    const o4 = { a: 1, b: 2, c: 3, d: k }, s1 = { ...o1 }, s2 = { ...o2 };
+    const s3 = { ...o3 }, s4 = { ...o4 }, s0 = { ...o0 }, sn = { ...null };
+    const a0 = [], a1i = [7], a1v = [o1], a2 = [1, 2], a3 = [1, 2, 3];
+    const j3 = JSON.parse(\"[4,5,6]\"), sl = [10, 20, 30, 40, 50].slice(1, 5);
+    const cc = [1, 2, 3, 4].concat([5, 6]);
+    const m = new Map([[o1, k], [2, 3]]), mp = [];
+    for (const pair of m) mp.push(pair[1]);
+    return [Object.entries(o0).length, Object.entries(o1)[0][1],
+        Object.entries(o2)[1][1].t, Object.entries(o3)[2][1].t,
+        Object.entries(o4)[3][1], s1.a, s2.b.t, s3.c.t, s4.d,
+        Object.keys(s0).length, Object.keys(sn).length,
+        a0.length, a1i[0], a1v[0].a, a2[1], a3[2],
+        j3.join(\",\"), sl.join(\",\"), cc.join(\",\"), mp.join(\",\")].join(\"|\");
+})()",
+            )
+            .expect("fast paths");
+        assert_eq!(
+            out,
+            "0|v1|v1|3|v1|v1|v1|3|v1|0|0|0|7|v1|2|3|4,5,6|20,30,40,50|1,2,3,4,5,6|v1,3"
+        );
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        assert!(engine.realm().vm.heap.miscounted().is_empty());
     }
 }

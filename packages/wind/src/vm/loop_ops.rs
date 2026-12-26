@@ -217,26 +217,26 @@ fn get_super_prop_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> Opt
 fn new_array_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> NonZeroI32 {
     let first = payload as u8;
     let count = (payload >> 8) as u8;
-    #[cfg(not(feature = "gc_zeal"))]
     let result = new_array_fast(vm, pin, first, count);
-    #[cfg(feature = "gc_zeal")]
-    let result = new_array_slow(vm, first, count);
     pin.set_reg(usize::from(decode_bx(word) as u8), result);
     STEP_TWO
 }
 
-#[cfg(not(feature = "gc_zeal"))]
 #[inline(always)]
 fn new_array_fast(vm: &mut Vm, pin: Pin, first: u8, count: u8) -> Value {
     let start = usize::from(first);
     let proto = vm.intrinsics.array_proto;
     let elem_raw = if count == 0 {
+        vm.zeal_collect_with(&[]);
         0
     } else if count <= 3 {
         let v0 = pin.reg(start);
         let (d0, d1, d2) = match count {
             1 if v0.is_i32() => (v0.as_i32_unchecked(), 0, 0),
-            1 if !v0.is_empty() => return vm.heap.alloc_inline_value_array(v0, proto),
+            1 if !v0.is_empty() => {
+                vm.zeal_collect_with(&[]);
+                return vm.heap.alloc_inline_value_array(v0, proto);
+            }
             2 => {
                 let v1 = pin.reg(start + 1);
                 if !v0.is_i32() || !v1.is_i32() {
@@ -258,6 +258,7 @@ fn new_array_fast(vm: &mut Vm, pin: Pin, first: u8, count: u8) -> Value {
             }
             _ => return new_array_slow(vm, first, count),
         };
+        vm.zeal_collect_with(&[]);
         vm.heap.alloc_inline_i32_slot(count, d0, d1, d2)
     } else {
         return new_array_slow(vm, first, count);
@@ -450,23 +451,15 @@ fn copy_data_props_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> bo
     let mode = (bx >> 8) as u8;
     let source = pin.reg(usize::from(payload as u8));
     if mode != 0 {
-        #[cfg(feature = "gc_zeal")]
-        {
-            let _ = (dst_reg, source);
+        let Some(class) = crate::heap::SlabClass::from_u8(mode - 1) else {
+            return false;
+        };
+        let result = super::property::spread::alloc_spread_plain_fast(vm, class, source);
+        if result.is_empty() {
             return false;
         }
-        #[cfg(not(feature = "gc_zeal"))]
-        {
-            let Some(class) = crate::heap::SlabClass::from_u8(mode - 1) else {
-                return false;
-            };
-            let result = super::property::spread::alloc_spread_plain_fast(vm, class, source);
-            if result.is_empty() {
-                return false;
-            }
-            pin.set_reg(dst_reg, result);
-            return true;
-        }
+        pin.set_reg(dst_reg, result);
+        return true;
     }
     if (payload >> 8) as u8 != 0 {
         return false;

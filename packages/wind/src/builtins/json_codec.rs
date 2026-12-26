@@ -747,10 +747,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         if self.peek() == Some(b']') {
             self.pos += 1; let id = self.alloc_object(SlabClass::Class0, true);
             return Ok(Value::from_object(id)); }
-        // gc_zeal collects inside alloc_object and would sweep an unattached ElementsId
-        // allocated beforehand, so keep the array object alive before packing elements.
-        let prealloc = self.sources.is_some() || cfg!(feature = "gc_zeal");
-        let id = prealloc.then(|| self.alloc_object(SlabClass::Class0, true));
+        let id = self.sources.is_some().then(|| self.alloc_object(SlabClass::Class0, true));
         let (base, mut all_i32, mut all_number, mut hint) =
             (self.array_values.len(), true, true, ShapeHint::NONE);
         let (mut i0, mut i1, mut i2) = (0i32, 0i32, 0i32);
@@ -796,10 +793,13 @@ impl<'a, 'b> Parser<'a, 'b> {
                     self.input_str(), "Expected ',' or ']' after array element", self.pos)),
             }
         }
-        #[cfg(not(feature = "gc_zeal"))]
         if !spilled && id.is_none() {
+            #[cfg(feature = "gc_zeal")]
+            crate::gc::collect_before_allocation(self.heap);
             let elem_raw = self.heap.alloc_inline_i32_slot(inline_len, i0, i1, i2);
-            return Ok(self.heap.alloc_dense_array_cell_raw(elem_raw, self.proto_arr));
+            let array = self.heap.alloc_dense_array_cell_raw(elem_raw, self.proto_arr);
+            self.root_value(array);
+            return Ok(array);
         }
         let elements = if spilled {
             let packed = pack_array(&self.array_values[base..], all_i32, all_number);

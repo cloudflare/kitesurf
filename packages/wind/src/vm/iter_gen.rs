@@ -746,24 +746,14 @@ pub(crate) fn array_from_registers(vm: &mut Vm, range: Range<usize>) -> Value {
 /// Creates an array of `kind`. Something else must keep the values alive until this returns,
 /// because the array is allocated after its elements.
 pub(crate) fn new_array(vm: &mut Vm, kind: ElementsKind) -> Value {
+    vm.zeal_collect_with(&[]);
     let elements = if matches!(kind, ElementsKind::Empty) {
         None
     } else {
         Some(vm.heap.alloc_elements(kind))
     };
-    #[cfg(not(feature = "gc_zeal"))]
-    {
-        vm.heap
-            .alloc_dense_array_cell(elements, vm.intrinsics.array_proto)
-    }
-    #[cfg(feature = "gc_zeal")]
-    {
-        let mut header = ObjHeader::new(ObjectKind::Array);
-        header.shape = ShapeId::DENSE_ARRAY;
-        header.proto = vm.intrinsics.array_proto;
-        header.elements = elements;
-        Value::from_object(vm.rooted_alloc_object(SlabClass::Class0, header))
-    }
+    vm.heap
+        .alloc_dense_array_cell(elements, vm.intrinsics.array_proto)
 }
 
 /// Joins the parts of a template that are all text or numbers and short, as most are.

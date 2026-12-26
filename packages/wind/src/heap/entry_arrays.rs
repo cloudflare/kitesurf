@@ -382,7 +382,6 @@ impl Heap {
 
     /// Allocates a fresh cell of `class` with `shape` and `inline` slots copied from `source`.
     /// Writes the final header and slots in one lookup, skipping `ShapeId::EMPTY` and `undefined`.
-    #[cfg(not(feature = "gc_zeal"))]
     #[inline(always)]
     pub(crate) fn alloc_cloned_inline_fast(
         &mut self,
@@ -439,7 +438,6 @@ impl Heap {
         self.alloc_cloned_inline_slow(class, proto, source, inline, shape)
     }
 
-    #[cfg(not(feature = "gc_zeal"))]
     #[cold]
     #[inline(never)]
     fn alloc_cloned_inline_slow(

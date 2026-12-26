@@ -464,7 +464,6 @@ impl<T: BufferBytes> Arena<T> {
 
     /// Writes a zero-buffer value into a `None` free-list slot without `buffer_bytes` or `Drop`.
     /// Returns `None` when the free list is empty so callers route growth to a cold helper.
-    #[cfg(not(feature = "gc_zeal"))]
     #[inline(always)]
     pub(crate) fn alloc_free_zero_bytes(&mut self, build: impl FnOnce() -> T) -> Option<u32> {
         let last = self.meta.unused.checked_sub(1)?;
@@ -481,7 +480,6 @@ impl<T: BufferBytes> Arena<T> {
 
     /// Writes a value with known `bytes` into a `None` free-list slot without `Drop` glue.
     /// Returns `Err(value)` when the free list is empty so callers route growth to a cold helper.
-    #[cfg(not(feature = "gc_zeal"))]
     #[inline(always)]
     pub(crate) fn try_alloc_free_with_bytes(&mut self, value: T, bytes: usize) -> Result<u32, T> {
         let Some(last) = self.meta.unused.checked_sub(1) else {

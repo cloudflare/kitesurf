@@ -60,7 +60,22 @@ pub(crate) fn copy_plain_fast(vm: &mut Vm, dest: ObjectId, source: ObjectId) -> 
     copy_plain_overflow(vm, dest, source, count, src_shape, dst_cap)
 }
 
-#[cfg(not(feature = "gc_zeal"))]
+#[inline(always)]
+fn alloc_empty_ordinary_spread(
+    vm: &mut Vm,
+    class: crate::heap::SlabClass,
+    proto: Option<ObjectId>,
+) -> Value {
+    #[cfg(not(feature = "gc_zeal"))]
+    {
+        Value::from_object(vm.heap.alloc_ordinary_empty_fast(class, proto))
+    }
+    #[cfg(feature = "gc_zeal")]
+    {
+        Value::from_object(vm.alloc_ordinary_empty(class, proto))
+    }
+}
+
 #[inline(always)]
 pub(crate) fn alloc_spread_plain_fast(
     vm: &mut Vm,
@@ -72,7 +87,7 @@ pub(crate) fn alloc_spread_plain_fast(
         if source.is_string() {
             return Value::EMPTY;
         }
-        return Value::from_object(vm.heap.alloc_ordinary_empty_fast(class, proto));
+        return alloc_empty_ordinary_spread(vm, class, proto);
     };
     if vm.global_object == Some(src_id) {
         return Value::EMPTY;
@@ -87,7 +102,7 @@ pub(crate) fn alloc_spread_plain_fast(
     }
     let src_shape = ShapeId(src_w0 as u32);
     if src_shape == ShapeId::EMPTY {
-        return Value::from_object(vm.heap.alloc_ordinary_empty_fast(class, proto));
+        return alloc_empty_ordinary_spread(vm, class, proto);
     }
     let Some(count) = vm.heap.shapes.plain_spread_count(src_shape) else {
         return Value::EMPTY;
@@ -102,8 +117,10 @@ pub(crate) fn alloc_spread_plain_fast(
     } else {
         crate::heap::SlabClass::for_prop_count(count)
     };
-    vm.heap
-        .alloc_cloned_inline_fast(class, proto, src_id, count, src_shape)
+    vm.with_zeal_collect(&[source], |vm| {
+        vm.heap
+            .alloc_cloned_inline_fast(class, proto, src_id, count, src_shape)
+    })
 }
 
 #[cold]

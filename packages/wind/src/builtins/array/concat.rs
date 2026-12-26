@@ -339,7 +339,6 @@ fn join_two_kinds(lk: &ElementsKind, rk: &ElementsKind, len: usize) -> Option<El
     }
 }
 
-#[cfg(not(feature = "gc_zeal"))]
 #[inline(always)]
 fn charge_work_ok(vm: &mut Vm, units: u64) -> bool {
     let fuel = vm.fuel;
@@ -356,7 +355,6 @@ fn charge_work_ok(vm: &mut Vm, units: u64) -> bool {
     charge_work_exhaust(vm, units)
 }
 
-#[cfg(not(feature = "gc_zeal"))]
 #[cold]
 #[inline(never)]
 fn charge_work_exhaust(vm: &mut Vm, units: u64) -> bool {
@@ -378,9 +376,8 @@ pub(crate) fn slice_fast(vm: &mut Vm, this: Value, start_arg: Value, end_arg: Va
     if !array_species_is_default(vm) {
         return Value::EMPTY;
     }
-    #[cfg(not(feature = "gc_zeal"))]
     if let Some(id) = elements
-        && let Some(out) = slice_i32_fast(vm, id, start_arg, end_arg, proto)
+        && let Some(out) = slice_i32_fast(vm, this, id, start_arg, end_arg, proto)
     {
         return out;
     }
@@ -422,10 +419,10 @@ fn slice_fast_other(
     }
 }
 
-#[cfg(not(feature = "gc_zeal"))]
 #[inline(always)]
 fn slice_i32_fast(
     vm: &mut Vm,
+    this: Value,
     id: ElementsId,
     start_arg: Value,
     end_arg: Value,
@@ -459,6 +456,7 @@ fn slice_i32_fast(
     if !charge_work_ok(vm, count as u64) {
         return Some(Value::EMPTY);
     }
+    vm.zeal_collect_with(&[this]);
     let elem_raw = if count == 0 {
         0
     } else if count <= 3 {
@@ -488,7 +486,6 @@ pub(crate) fn concat_fast(vm: &mut Vm, this: Value, other: Value) -> Value {
         };
         re
     };
-    #[cfg(not(feature = "gc_zeal"))]
     if let (Some(le_id), Some(re_id)) = (le, re)
         && let Some(out) = vm.concat_i32_arrays_vm(le_id, re_id, Some(proto))
     {
