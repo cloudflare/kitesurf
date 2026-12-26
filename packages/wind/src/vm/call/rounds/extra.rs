@@ -46,12 +46,27 @@ pub(super) fn start_entries(
     if found_kind != kind {
         return EntryStart::Fallback;
     }
+    if payload == 0 {
+        return EntryStart::Empty;
+    }
     let empty = if entries {
-        vm.heap.maps.get_raw(payload).is_none_or(|t| t.is_empty())
+        match vm.heap.maps.slot_mut(payload) {
+            Some(t) if !t.is_empty() => {
+                t.mark_iterated();
+                false
+            }
+            _ => true,
+        }
     } else {
-        vm.heap.sets.get_raw(payload).is_none_or(|t| t.is_empty())
+        match vm.heap.sets.slot_mut(payload) {
+            Some(t) if !t.is_empty() => {
+                t.mark_iterated();
+                false
+            }
+            _ => true,
+        }
     };
-    if payload == 0 || empty {
+    if empty {
         return EntryStart::Empty;
     }
     EntryStart::Run(
