@@ -764,7 +764,7 @@ globalThis.__module_result = r + ',' + read();";
 }
 
 #[test]
-fn large_source_64_byte_threshold_preparses_64_to_255_byte_bodies() {
+fn large_source_preparses_bodies_from_32_bytes() {
     assert_eq!(super::effective_min_bytes(256, 1000, false), 0);
     assert_eq!(super::effective_min_bytes(256, 1000, true), 0);
     assert_eq!(
@@ -773,11 +773,11 @@ fn large_source_64_byte_threshold_preparses_64_to_255_byte_bodies() {
     );
     assert_eq!(
         super::effective_min_bytes(256, super::MIN_PREPARSE_INDIRECT_EVAL_SOURCE, true),
-        64
+        32
     );
     assert_eq!(
         super::effective_min_bytes(256, super::MIN_PREPARSE_SOURCE, false),
-        64
+        32
     );
     assert_eq!(super::effective_min_bytes(1, 10, false), 1);
     assert_eq!(

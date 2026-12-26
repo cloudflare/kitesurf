@@ -16,7 +16,7 @@ use crate::error::Span;
 
 pub(crate) const MIN_PREPARSE_SOURCE: usize = 98_304;
 pub(super) const MIN_PREPARSE_INDIRECT_EVAL_SOURCE: usize = 8_192;
-const LARGE_PREPARSE_MIN_BYTES: u32 = 64;
+const LARGE_PREPARSE_MIN_BYTES: u32 = 32;
 
 #[inline]
 pub(crate) fn effective_min_bytes(min: u32, source_len: usize, in_indirect_eval: bool) -> u32 {
@@ -43,7 +43,7 @@ pub(crate) fn rules_min_bytes(rules: &super::EvalRules, source_len: usize) -> u3
     }
 }
 
-/// Preserves `policy.min_bytes` for nested deferred entries instead of clamping to 64 bytes,
+/// Preserves `policy.min_bytes` for nested deferred entries instead of clamping to 32 bytes,
 /// so small helpers inside large deferred wrappers do not allocate `LazyCompilerSnapshot`s.
 #[inline]
 pub(crate) fn entry_min_bytes(
