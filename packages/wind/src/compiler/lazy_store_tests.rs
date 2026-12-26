@@ -835,3 +835,114 @@ fn lazy_store_trim_compacts_dead_plans_and_reuses_slots() {
     store.trim();
     assert_eq!(store.live_bytes(), 0);
 }
+
+#[test]
+fn large_script_defers_only_snapshot_free_short_functions() {
+    let prefix = " ".repeat(crate::parser::preparse::MIN_PREPARSE_SOURCE);
+    let body = "\
+        function shortPlain(x) { return x + 1; }\n\
+        const shortArrow = (x) => x * 2;\n\
+        const o = { _v: 5, get v() { return this._v; }, set v(x) { this._v = x; } };\n\
+        let captured = 10;\n\
+        const makeCap = (function () {\n\
+            let local = 3;\n\
+            return {\n\
+                cap() { return local + captured; },\n\
+                free() { return this._k; },\n\
+            };\n\
+        })();\n\
+        makeCap._k = 9;\n\
+        0";
+    let large = format!("{prefix}\n{body}");
+    let mut engine = crate::Engine::new().expect("engine");
+    engine
+        .realm_mut()
+        .vm
+        .enable_lazy_compilation(crate::vm::Vm::DEFAULT_LAZY_MIN_BYTES);
+    engine.eval_script(&large).expect("large setup");
+    let chunk_of = |engine: &mut crate::Engine, expr: &str| {
+        let id = engine
+            .eval_value(expr)
+            .expect(expr)
+            .as_object()
+            .expect(expr);
+        crate::vm::upvalue::closure_chunk_of_id(&engine.realm().vm, id).expect(expr)
+    };
+    let lazy_chunks = [
+        chunk_of(&mut engine, "shortPlain"),
+        chunk_of(&mut engine, "shortArrow"),
+        chunk_of(&mut engine, "makeCap.free"),
+        chunk_of(&mut engine, "Object.getOwnPropertyDescriptor(o, 'v').get"),
+        chunk_of(&mut engine, "Object.getOwnPropertyDescriptor(o, 'v').set"),
+    ];
+    for chunk in lazy_chunks {
+        let vm = &engine.realm().vm;
+        let crate::compiler::bytecode::ChunkStorage::Lazy(lazy_id) =
+            &vm.chunks.get(chunk).expect("chunk").storage
+        else {
+            panic!("expected short snapshot-free function to be lazy");
+        };
+        if !cfg!(feature = "preparse_all") {
+            let entry = vm.lazy_store.entry(*lazy_id).expect("lazy entry");
+            assert!(entry.compiler.is_none());
+            assert_eq!(entry.plan_len, 0);
+        }
+    }
+    if !cfg!(feature = "preparse_all") {
+        let cap_chunk = chunk_of(&mut engine, "makeCap.cap");
+        assert!(matches!(
+            engine
+                .realm()
+                .vm
+                .chunks
+                .get(cap_chunk)
+                .expect("cap")
+                .storage,
+            crate::compiler::bytecode::ChunkStorage::Resident(_)
+        ));
+        let mut small_engine = crate::Engine::new().expect("small");
+        small_engine
+            .realm_mut()
+            .vm
+            .enable_lazy_compilation(crate::vm::Vm::DEFAULT_LAZY_MIN_BYTES);
+        small_engine.eval_script(body).expect("small setup");
+        let small_chunk = chunk_of(&mut small_engine, "shortPlain");
+        assert!(matches!(
+            small_engine
+                .realm()
+                .vm
+                .chunks
+                .get(small_chunk)
+                .expect("small chunk")
+                .storage,
+            crate::compiler::bytecode::ChunkStorage::Resident(_)
+        ));
+        let mut high_engine = crate::Engine::new().expect("high");
+        high_engine.realm_mut().vm.enable_lazy_compilation(1000);
+        high_engine.eval_script(&large).expect("high setup");
+        let high_chunk = chunk_of(&mut high_engine, "shortPlain");
+        assert!(matches!(
+            high_engine
+                .realm()
+                .vm
+                .chunks
+                .get(high_chunk)
+                .expect("high chunk")
+                .storage,
+            crate::compiler::bytecode::ChunkStorage::Resident(_)
+        ));
+    }
+    let out = engine
+        .eval_script(concat!(
+            "o.v = 11; [shortPlain(4), shortArrow(6), o.v, ",
+            "makeCap.cap(), makeCap.free()].join(',')"
+        ))
+        .expect("run");
+    assert_eq!(out, "5,12,11,13,9");
+    for chunk in lazy_chunks {
+        assert!(matches!(
+            engine.realm().vm.chunks.get(chunk).expect("chunk").storage,
+            crate::compiler::bytecode::ChunkStorage::Resident(_)
+        ));
+    }
+}

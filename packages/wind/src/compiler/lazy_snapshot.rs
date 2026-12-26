@@ -150,7 +150,7 @@ impl<'a> Compiler<'a> {
         Cow::Owned(out)
     }
 
-    fn can_omit_snapshot(&self, parent: usize, refs: &[Atom], is_arrow: bool) -> bool {
+    pub(crate) fn can_omit_snapshot(&self, parent: usize, refs: &[Atom], is_arrow: bool) -> bool {
         if self.private_scopes.iter().any(|frame| !frame.is_empty())
             || refs.iter().any(|atom| self.const_atoms.contains(atom))
         {

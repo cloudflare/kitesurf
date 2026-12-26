@@ -14,7 +14,7 @@ use super::{FuncContext, PError, PResult, Parser};
 use crate::atom::{Atom, AtomTable};
 use crate::error::Span;
 
-pub(super) const MIN_PREPARSE_SOURCE: usize = 98_304;
+pub(crate) const MIN_PREPARSE_SOURCE: usize = 98_304;
 pub(super) const MIN_PREPARSE_INDIRECT_EVAL_SOURCE: usize = 8_192;
 const LARGE_PREPARSE_MIN_BYTES: u32 = 64;
 
