@@ -27,6 +27,19 @@ pub struct InvalidationSet {
     pub attrs: Vec<String>,
 }
 
+/// Cap on invalidation entries across the feature set's maps and nested sets.
+const MAX_INVALIDATION_ENTRIES: usize = 65_536;
+
+/// Full invalidation scope used once the entry cap is reached.
+const fn full_scope() -> InvalidationScope {
+    InvalidationScope {
+        self_dirty: true,
+        descendants: true,
+        siblings: true,
+        document: true,
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RuleFeatureSet {
     pub classes: FxHashMap<String, InvalidationSet>,
@@ -35,6 +48,9 @@ pub struct RuleFeatureSet {
     pub state_mask: ElementState,
     pub has_structural: bool,
     pub has_has: bool,
+    /// Set once the entry cap was hit; queries then invalidate conservatively.
+    pub overflowed: bool,
+    entry_count: usize,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -113,10 +129,13 @@ impl RuleFeatureSet {
     }
 
     fn collect_one<'a>(&mut self, sel: &'a CompiledSelector, names: &mut FeatureNames<'a>) {
-        collect_selector_names(&sel.ops, names);
         self.state_mask = self.state_mask.union(sel.flags.states);
         self.has_structural |= sel.flags.uses_structural;
         self.has_has |= sel.flags.uses_has;
+        if self.overflowed {
+            return;
+        }
+        collect_selector_names(&sel.ops, names);
         self.collect_ops(&sel.ops, Relation::SelfNode, names);
     }
 
@@ -133,20 +152,29 @@ impl RuleFeatureSet {
     }
 
     pub fn depends_on_state(&self, state: ElementState) -> bool {
-        (self.state_mask.0 & state.0) != 0
+        self.overflowed || (self.state_mask.0 & state.0) != 0
     }
 
     pub fn scope_for_class(&self, name: &str) -> InvalidationScope {
+        if self.overflowed {
+            return full_scope();
+        }
         self.invalidation_for_class(name)
             .map_or_else(InvalidationScope::default, |set| set.scope)
     }
 
     pub fn scope_for_id(&self, name: &str) -> InvalidationScope {
+        if self.overflowed {
+            return full_scope();
+        }
         self.invalidation_for_id(name)
             .map_or_else(InvalidationScope::default, |set| set.scope)
     }
 
     pub fn scope_for_attr(&self, name: &str) -> InvalidationScope {
+        if self.overflowed {
+            return full_scope();
+        }
         let key = name.to_ascii_lowercase();
         self.invalidation_for_attr(&key)
             .map_or_else(InvalidationScope::default, |set| set.scope)
@@ -157,9 +185,9 @@ impl RuleFeatureSet {
         for op in ops {
             match op {
                 SelectorOp::Combinator(comb) => relation = Relation::from_combinator(*comb),
-                SelectorOp::Class(name) => self.record_class(name, relation, names),
-                SelectorOp::Id(name) => self.record_id(name, relation, names),
-                SelectorOp::Attr(attr) => self.record_attr(&attr.name, relation, names),
+                SelectorOp::Class(name) => self.record(KeyKind::Class, name, relation, names),
+                SelectorOp::Id(name) => self.record(KeyKind::Id, name, relation, names),
+                SelectorOp::Attr(attr) => self.record(KeyKind::Attr, &attr.name, relation, names),
                 SelectorOp::Is(list) | SelectorOp::Not(list) | SelectorOp::Has(list) => {
                     self.collect_list(list, relation, names);
                 }
@@ -186,19 +214,38 @@ impl RuleFeatureSet {
         }
     }
 
-    fn record_class(&mut self, name: &str, relation: Relation, names: &FeatureNames<'_>) {
-        let map = &mut self.classes;
-        record_key(map, name, KeyKind::Class, relation.scope(), names);
-    }
-
-    fn record_id(&mut self, name: &str, relation: Relation, names: &FeatureNames<'_>) {
-        let map = &mut self.ids;
-        record_key(map, name, KeyKind::Id, relation.scope(), names);
-    }
-
-    fn record_attr(&mut self, name: &str, relation: Relation, names: &FeatureNames<'_>) {
-        let map = &mut self.attrs;
-        record_key(map, name, KeyKind::Attr, relation.scope(), names);
+    fn record(&mut self, kind: KeyKind, name: &str, relation: Relation, names: &FeatureNames<'_>) {
+        if self.overflowed {
+            return;
+        }
+        let Self {
+            classes,
+            ids,
+            attrs,
+            has_structural,
+            has_has,
+            overflowed,
+            entry_count,
+            ..
+        } = self;
+        let map = match kind {
+            KeyKind::Class => classes,
+            KeyKind::Id => ids,
+            KeyKind::Attr => attrs,
+        };
+        record_key(
+            map,
+            name,
+            kind,
+            relation.scope(),
+            names,
+            entry_count,
+            overflowed,
+        );
+        if *overflowed {
+            *has_structural = true;
+            *has_has = true;
+        }
     }
 }
 
@@ -211,31 +258,71 @@ fn merge_scope(left: InvalidationScope, right: InvalidationScope) -> Invalidatio
     }
 }
 
+fn reserve_entry(entry_count: &mut usize, overflowed: &mut bool) -> bool {
+    if *entry_count >= MAX_INVALIDATION_ENTRIES {
+        *overflowed = true;
+        return false;
+    }
+    *entry_count += 1;
+    true
+}
+
 fn record_key(
     map: &mut FxHashMap<String, InvalidationSet>,
     key: &str,
     kind: KeyKind,
     scope: InvalidationScope,
     names: &FeatureNames<'_>,
+    entry_count: &mut usize,
+    overflowed: &mut bool,
 ) {
     let set = match map.get_mut(key) {
         Some(set) => set,
-        None => map.entry(key.to_owned()).or_default(),
+        None => {
+            if !reserve_entry(entry_count, overflowed) {
+                return;
+            }
+            map.entry(key.to_owned()).or_default()
+        }
     };
     set.scope = merge_scope(set.scope, scope);
     let skip_class = (kind == KeyKind::Class).then_some(key);
-    extend_unique(&mut set.classes, &names.classes, skip_class);
+    extend_unique(
+        &mut set.classes,
+        &names.classes,
+        skip_class,
+        entry_count,
+        overflowed,
+    );
     let skip_id = (kind == KeyKind::Id).then_some(key);
-    extend_unique(&mut set.ids, &names.ids, skip_id);
+    extend_unique(&mut set.ids, &names.ids, skip_id, entry_count, overflowed);
     let skip_attr = (kind == KeyKind::Attr).then_some(key);
-    extend_unique(&mut set.attrs, &names.attrs, skip_attr);
-    extend_unique(&mut set.tags, &names.tags, None);
+    extend_unique(
+        &mut set.attrs,
+        &names.attrs,
+        skip_attr,
+        entry_count,
+        overflowed,
+    );
+    extend_unique(&mut set.tags, &names.tags, None, entry_count, overflowed);
 }
 
-fn extend_unique(target: &mut Vec<String>, source: &[&str], skip: Option<&str>) {
+fn extend_unique(
+    target: &mut Vec<String>,
+    source: &[&str],
+    skip: Option<&str>,
+    entry_count: &mut usize,
+    overflowed: &mut bool,
+) {
     for &name in source {
+        if *overflowed {
+            return;
+        }
         if skip == Some(name) || target.iter().any(|existing| existing.as_str() == name) {
             continue;
+        }
+        if !reserve_entry(entry_count, overflowed) {
+            return;
         }
         target.push(name.to_owned());
     }
@@ -274,5 +361,67 @@ fn collect_selector_names<'a>(ops: &'a [SelectorOp], names: &mut FeatureNames<'a
 fn collect_list_names<'a>(list: &'a [CompiledSelector], names: &mut FeatureNames<'a>) {
     for selector in list {
         collect_selector_names(&selector.ops, names);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::limits::StyleLimits;
+    use crate::selectors::parse_selector_list;
+
+    fn parse_one(input: &str) -> CompiledSelector {
+        let mut list = parse_selector_list(input, &StyleLimits::default()).unwrap();
+        assert_eq!(list.selectors.len(), 1);
+        list.selectors.remove(0)
+    }
+
+    fn stored_entries(features: &RuleFeatureSet) -> usize {
+        features
+            .classes
+            .values()
+            .map(|set| 1 + set.classes.len() + set.ids.len() + set.attrs.len() + set.tags.len())
+            .sum()
+    }
+
+    #[test]
+    fn entry_cap_bounds_memory_and_invalidates_conservatively() {
+        let count = 400usize;
+        let text = (0..count)
+            .map(|i| format!(".c{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut features = RuleFeatureSet::default();
+        features.collect_selector(&parse_one(&text));
+        assert!(features.overflowed);
+        assert_eq!(features.entry_count, MAX_INVALIDATION_ENTRIES);
+        assert_eq!(stored_entries(&features), MAX_INVALIDATION_ENTRIES);
+        assert!(features.classes.len() < count);
+        let full = InvalidationScope {
+            self_dirty: true,
+            descendants: true,
+            siblings: true,
+            document: true,
+        };
+        assert_eq!(features.scope_for_class("never-seen"), full);
+        assert_eq!(features.scope_for_id("never-seen"), full);
+        assert_eq!(features.scope_for_attr("never-seen"), full);
+        assert!(features.depends_on_state(ElementState::ACTIVE));
+        assert!(features.has_structural);
+        assert!(features.has_has);
+    }
+
+    #[test]
+    fn under_cap_keeps_exact_scopes() {
+        let mut features = RuleFeatureSet::default();
+        features.collect_selector(&parse_one(".anc .child"));
+        assert!(!features.overflowed);
+        assert_eq!(stored_entries(&features), 4);
+        assert_eq!(
+            features.scope_for_class("missing"),
+            InvalidationScope::default()
+        );
+        assert!(features.scope_for_class("anc").descendants);
+        assert!(!features.depends_on_state(ElementState::ACTIVE));
     }
 }

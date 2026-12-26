@@ -39,7 +39,7 @@ struct Attempt {
 /// Match results that stay valid while neither the document nor the rules change.
 #[derive(Default)]
 pub struct MatchCache {
-    has: rustc_hash::FxHashMap<(u32, usize), bool>,
+    has: rustc_hash::FxHashMap<(u32, usize, Option<NodeId>), bool>,
     facts: Vec<Fact>,
     attempts: Vec<Attempt>,
     attempt_epoch: u32,
@@ -49,6 +49,16 @@ pub struct MatchCache {
 }
 
 impl MatchCache {
+    /// Drops every memoized result so the cache can be reused on a new document or rule set.
+    pub fn clear(&mut self) {
+        self.has.clear();
+        self.facts.clear();
+        self.attempts.clear();
+        self.attempt_epoch = 0;
+        self.attempt_count = 0;
+        self.memo_enabled = false;
+    }
+
     fn begin_match(&mut self, needs_memo: bool) {
         self.memo_enabled = needs_memo;
         self.attempt_count = 0;
@@ -412,7 +422,11 @@ fn match_has<D: DomView>(
             .iter()
             .any(|rel| match_relative(dom, node, rel, ctx, None));
     };
-    let key = (node.as_usize() as u32, list.as_ptr() as usize);
+    let key = (
+        node.as_usize() as u32,
+        list.as_ptr() as usize,
+        ctx.scope_root,
+    );
     if let Some(&hit) = cache.has.get(&key) {
         return hit;
     }
@@ -1344,5 +1358,50 @@ mod tests {
         assert!(hit_match);
         let miss_match = matches_selector_with_has_cache(&dom, miss, &selector, &ctx, &mut cache);
         assert!(!miss_match);
+    }
+
+    #[test]
+    fn has_cache_keys_include_scope_root_and_clear_resets_entries() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let outer = dom.create_element("div");
+        dom.append_child(root, outer);
+        let hit = dom.create_element("span");
+        dom.set_attr(hit, "class", "hit");
+        dom.append_child(outer, hit);
+        let selector = parse("div:has(.hit)");
+        let list = selector
+            .ops
+            .iter()
+            .find_map(|op| match op {
+                SelectorOp::Has(list) => Some(list.as_slice()),
+                _ => None,
+            })
+            .expect("has list");
+        let scope_a = Ctx {
+            scope_root: Some(outer),
+            ..Ctx::default()
+        };
+        let scope_b = Ctx {
+            scope_root: Some(hit),
+            ..Ctx::default()
+        };
+        let mut cache = MatchCache::default();
+        let key_a = (outer.0, list.as_ptr() as usize, Some(outer));
+        let key_b = (outer.0, list.as_ptr() as usize, Some(hit));
+        cache.has.insert(key_a, false);
+        let matched = matches_selector_with_has_cache(&dom, outer, &selector, &scope_b, &mut cache);
+        assert!(matched, "scope_b must not reuse scope_a's :has() result");
+        assert_eq!(cache.has.get(&key_a), Some(&false));
+        assert_eq!(cache.has.get(&key_b), Some(&true));
+        let matched_a =
+            matches_selector_with_has_cache(&dom, outer, &selector, &scope_a, &mut cache);
+        assert!(!matched_a, "scope_a still sees its poisoned entry");
+        cache.clear();
+        assert!(cache.has.is_empty() && cache.facts.is_empty() && cache.attempts.is_empty());
+        assert_eq!(cache.attempt_epoch, 0);
+        let matched_after_clear =
+            matches_selector_with_has_cache(&dom, outer, &selector, &scope_a, &mut cache);
+        assert!(matched_after_clear, "clear() drops the poisoned entry");
     }
 }

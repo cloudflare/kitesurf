@@ -20,8 +20,8 @@ use crate::cascade::apply::{
 pub use crate::cascade::rule_index::{build_rule_index, build_rule_index_with_presence};
 use crate::cascade::rule_index::{
     expand_raw_decl, with_ascii_lower, AttrTests, CascadeKey, CompiledValue, CustomNameSink,
-    CustomNames, IndexedDecl, IndexedRule, Origin, RuleBuckets, RuleFilter, RuleIndex, ScopeDef,
-    TextSpan,
+    CustomNames, IndexedDecl, IndexedRule, Origin, RuleBuckets, RuleFilter, RuleIndex, RuleMeta,
+    ScopeDef, TextSpan,
 };
 use crate::computed::{ComputedBox, DisplayMode, FontFamilyId, StyleId, StylePool};
 use crate::cssom::container::{
@@ -662,11 +662,14 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let Some(rule) = index.rules.get(rule_idx) else {
             return;
         };
-        let base = rule_decl_src_base(rule, &self.lazy_ranges, rule_idx);
+        let Some(meta) = index.rule_meta.get(rule_idx) else {
+            return;
+        };
+        let base = rule_decl_src_base(meta, &self.lazy_ranges, rule_idx);
         let ranges = &self.lazy_ranges;
-        let decls = rule_decl_slice_for(index, rule, &self.lazy_decls, ranges, rule_idx);
+        let decls = rule_decl_slice_for(index, meta, &self.lazy_decls, ranges, rule_idx);
         for (i, decl) in decls.iter().enumerate() {
-            let key = rule_key(rule, decl, hops);
+            let key = rule_key(rule, meta, decl, hops);
             push_winner(&mut self.winners, key, base.wrapping_add(i as u32), decl);
         }
     }
@@ -681,9 +684,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
         let Some(raw) = self
             .index
-            .rules
+            .rule_meta
             .get(rule_idx)
-            .and_then(|rule| rule.raw_decl)
+            .and_then(|meta| meta.raw_decl)
         else {
             return;
         };
@@ -1486,19 +1489,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
         self.doc_bloom.is_none_or(|bloom| bloom.matches_mask(mask))
     }
 
-    fn rule_passes_presence(
-        &self,
-        rule: &IndexedRule,
-        node_state: ElementState,
-        require_content: bool,
-    ) -> bool {
-        rule_passes_presence_with(
-            rule,
-            node_state,
-            require_content,
-            self.doc_state_mask,
-            self.doc_bloom,
-        )
+    fn rule_passes_presence(&self, rule: &IndexedRule, node_state: ElementState) -> bool {
+        rule_passes_presence_with(rule, node_state, self.doc_state_mask, self.doc_bloom)
     }
 
     #[inline(never)]
@@ -1516,6 +1508,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let dom = self.dom;
         let index = self.index;
         let rules = index.rules.as_slice();
+        let rule_meta = index.rule_meta.as_slice();
         let rule_filters = index.rule_filters.as_slice();
         let doc_filtered = index.doc_presence_filtered;
         let doc_state_mask = self.doc_state_mask;
@@ -1567,7 +1560,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 let Some(rule) = rules.get(idx as usize) else {
                     continue;
                 };
-                if !rule_passes_presence_with(rule, node_state, false, doc_state_mask, doc_bloom) {
+                if !rule_passes_presence_with(rule, node_state, doc_state_mask, doc_bloom) {
                     continue;
                 }
             }
@@ -1578,13 +1571,19 @@ impl<'a, D: DomView> Resolver<'a, D> {
             let Some(rule) = rules.get(idx as usize) else {
                 continue;
             };
-            if rule_filter.flags & RuleFilter::CONTAINER != 0
-                && !self.container_matches(rule, parent_style, pool)
-            {
-                continue;
+            if rule_filter.flags & RuleFilter::CONTAINER != 0 {
+                let Some(meta) = rule_meta.get(idx as usize) else {
+                    continue;
+                };
+                if !self.container_matches(meta, parent_style, pool) {
+                    continue;
+                }
             }
             let hops = if rule_filter.flags & RuleFilter::SCOPED != 0 {
-                match self.match_rule_selector(node, rule, &ctx) {
+                let Some(meta) = rule_meta.get(idx as usize) else {
+                    continue;
+                };
+                match self.match_rule_selector(node, rule, meta, &ctx) {
                     Some(hops) => hops,
                     None => continue,
                 }
@@ -1776,9 +1775,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
         &mut self,
         node: NodeId,
         rule: &IndexedRule,
+        meta: &RuleMeta,
         ctx: &MatchContext,
     ) -> Option<u16> {
-        if let Some(sid) = rule.scope_id {
+        if let Some(sid) = meta.scope_id {
             let stack = self
                 .scope_stacks
                 .get(sid as usize)
@@ -1819,13 +1819,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
 
     #[cold]
     #[inline(never)]
-    fn container_matches(
-        &self,
-        rule: &IndexedRule,
-        parent_style: StyleId,
-        pool: &StylePool,
-    ) -> bool {
-        let Some(query) = rule.container_query.as_ref() else {
+    fn container_matches(&self, meta: &RuleMeta, parent_style: StyleId, pool: &StylePool) -> bool {
+        let Some(query) = meta.container_query.as_ref() else {
             return true;
         };
         let selected = select_container(
@@ -1923,10 +1918,14 @@ impl<'a, D: DomView> Resolver<'a, D> {
             &mut self.seen_gen,
         );
         self.pseudo_candidates.iter().any(|&idx| {
-            index.rules.get(idx as usize).is_some_and(|rule| {
-                (!require_content || rule.has_content_decl)
-                    && self.rule_passes_presence(rule, node_state, false)
-            })
+            let Some(rule) = index.rules.get(idx as usize) else {
+                return false;
+            };
+            let has_content = index
+                .rule_meta
+                .get(idx as usize)
+                .is_some_and(|meta| meta.has_content_decl);
+            (!require_content || has_content) && self.rule_passes_presence(rule, node_state)
         })
     }
 
@@ -1963,15 +1962,18 @@ impl<'a, D: DomView> Resolver<'a, D> {
             let Some(rule) = index.rules.get(idx as usize) else {
                 continue;
             };
-            if !self.rule_passes_presence(rule, node_state, false) {
+            let Some(meta) = index.rule_meta.get(idx as usize) else {
+                continue;
+            };
+            if !self.rule_passes_presence(rule, node_state) {
                 continue;
             }
-            if rule.container_query.is_some()
-                && !self.container_matches(rule, parent_style, &styles.pool)
+            if meta.container_query.is_some()
+                && !self.container_matches(meta, parent_style, &styles.pool)
             {
                 continue;
             }
-            let Some(hops) = self.match_rule_selector(node, rule, &ctx) else {
+            let Some(hops) = self.match_rule_selector(node, rule, meta, &ctx) else {
                 continue;
             };
             matched.push((idx, hops));
@@ -1979,9 +1981,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
         canonical_matched(&mut matched);
         let has_content = matched.iter().any(|&(idx, _)| {
             index
-                .rules
+                .rule_meta
                 .get(idx as usize)
-                .is_some_and(|rule| rule.has_content_decl)
+                .is_some_and(|meta| meta.has_content_decl)
         });
         if matched.is_empty() || (require_content && !has_content) {
             drop_pseudo_style(styles, node, pseudo, self.is_restyle);
@@ -2225,9 +2227,9 @@ fn index_resolver_flags(index: &RuleIndex) -> (bool, usize, bool) {
         || index.has_structural_ancestor_exact
         || !index.scopes.is_empty()
         || !index.normal.universal_anc_rules().is_empty();
-    for rule in &index.rules {
-        has_lazy_rules |= rule.raw_decl.is_some();
-        if rule.origin == Origin::Author && author_rules <= SIMPLE_AUTHOR_RULES {
+    for (rule, meta) in index.rules.iter().zip(index.rule_meta.iter()) {
+        has_lazy_rules |= meta.raw_decl.is_some();
+        if meta.origin == Origin::Author && author_rules <= SIMPLE_AUTHOR_RULES {
             author_rules += 1;
         }
         if !track_ancestor_filter && selector_has_ancestor_mask(&rule.selector) {
@@ -2394,14 +2396,14 @@ fn drop_pseudo_style(
     }
 }
 
-fn rule_key(rule: &IndexedRule, decl: &IndexedDecl, hops: u16) -> CascadeKey {
+fn rule_key(rule: &IndexedRule, meta: &RuleMeta, decl: &IndexedDecl, hops: u16) -> CascadeKey {
     CascadeKey::new(
-        rule.origin,
+        meta.origin,
         decl.important,
-        rule.layer_rank,
+        meta.layer_rank,
         hops,
         rule.selector.specificity,
-        rule.source_order,
+        meta.source_order,
     )
 }
 
@@ -2419,24 +2421,20 @@ fn push_winner(out: &mut Vec<WinnerEntry>, key: CascadeKey, src: u32, decl: &Ind
 }
 
 /// Encoded `WinnerEntry::src` base for a rule's declarations; mirrors `rule_decl_slice_for`.
-fn rule_decl_src_base(rule: &IndexedRule, lazy_ranges: &[(u32, u32)], rule_idx: usize) -> u32 {
+fn rule_decl_src_base(meta: &RuleMeta, lazy_ranges: &[(u32, u32)], rule_idx: usize) -> u32 {
     let lazy = lazy_ranges.get(rule_idx).filter(|r| r.0 != u32::MAX);
     match lazy {
         Some(&(start, _)) => src_handle(SRC_LAZY, start),
-        None => src_handle(SRC_EAGER, rule.decl_start),
+        None => src_handle(SRC_EAGER, meta.decl_start),
     }
 }
 
 fn rule_passes_presence_with(
     rule: &IndexedRule,
     node_state: ElementState,
-    require_content: bool,
     doc_state_mask: ElementState,
     doc_bloom: Option<AncestorFilter>,
 ) -> bool {
-    if require_content && !rule.has_content_decl {
-        return false;
-    }
     if (node_state.0 & rule.requires_state.0) != rule.requires_state.0 {
         return false;
     }
@@ -2449,7 +2447,7 @@ fn rule_passes_presence_with(
 
 fn rule_decl_slice_for<'a>(
     index: &'a RuleIndex,
-    rule: &IndexedRule,
+    meta: &RuleMeta,
     lazy_decls: &'a [IndexedDecl],
     lazy_ranges: &[(u32, u32)],
     rule_idx: usize,
@@ -2461,8 +2459,8 @@ fn rule_decl_slice_for<'a>(
         let end = (start as usize).saturating_add(len as usize);
         return lazy_decls.get(start as usize..end).unwrap_or(&[]);
     }
-    let start = rule.decl_start as usize;
-    let end = start.saturating_add(rule.decl_len as usize);
+    let start = meta.decl_start as usize;
+    let end = start.saturating_add(meta.decl_len as usize);
     index.decls.get(start..end).unwrap_or(&[])
 }
 

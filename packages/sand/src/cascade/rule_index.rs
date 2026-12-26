@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
+use std::sync::OnceLock;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -30,8 +31,9 @@ use crate::selectors::{
     RightmostKeyRef, RuleFeatureSet, SelectorList, SelectorOp, Specificity,
 };
 use crate::syntax::{
-    parse_stylesheet, scan_leading_namespaces, scan_stylesheet_fast_streaming_filtered, AtRule,
-    FastRule, RawDecl, Rule, Span, StyleRule, Token,
+    parse_stylesheet, scan_leading_namespaces, scan_stylesheet_fast,
+    scan_stylesheet_fast_streaming_filtered, AtRule, FastRule, RawDecl, Rule, Span, StyleRule,
+    Token,
 };
 
 #[path = "compiled_val.rs"]
@@ -233,9 +235,16 @@ pub struct ScopeDef {
     pub limit_bloom_mask: [u64; 2],
 }
 
+/// Hot per-rule match fields; kept compact so candidate filtering stays in cache.
 #[derive(Clone, Debug)]
 pub struct IndexedRule {
     pub selector: CompiledSelector,
+    pub requires_state: ElementState,
+}
+
+/// Cold per-rule metadata kept parallel to `RuleIndex::rules`.
+#[derive(Clone, Debug)]
+pub struct RuleMeta {
     pub origin: Origin,
     pub layer_rank: u16,
     pub source_order: u32,
@@ -247,7 +256,6 @@ pub struct IndexedRule {
     pub has_content_decl: bool,
     pub container_query: Option<CompiledContainerQuery>,
     pub is_trivial_single: bool,
-    pub requires_state: ElementState,
 }
 
 /// Compact per-rule presence data tested before touching the larger rule record.
@@ -266,12 +274,15 @@ impl IndexedRule {
         range: (u32, u32),
         has_content: bool,
         raw: Option<(u16, u32, u32)>,
-    ) -> Self {
+    ) -> (Self, RuleMeta) {
         let bloom_safe = !selector.flags.has_attrs && ctx.scope_id.is_none();
         let is_trivial_single = selector_is_trivial_single(&selector, ctx);
         let requires_state = rightmost_compound_state(&selector.ops);
-        Self {
+        let rule = Self {
             selector,
+            requires_state,
+        };
+        let meta = RuleMeta {
             origin: ctx.origin,
             layer_rank: ctx.layer_rank,
             source_order: order,
@@ -286,8 +297,8 @@ impl IndexedRule {
                 .as_ref()
                 .map(|query| query.compiled.clone()),
             is_trivial_single,
-            requires_state,
-        }
+        };
+        (rule, meta)
     }
 }
 
@@ -297,19 +308,19 @@ impl RuleFilter {
     pub const ANCESTOR: u8 = 1 << 2;
     pub const SCOPED: u8 = 1 << 3;
 
-    fn from_rule(rule: &IndexedRule) -> Self {
+    fn from_parts(rule: &IndexedRule, meta: &RuleMeta) -> Self {
         let ancestor_mask = rule.selector.ancestor_hash_mask;
         let mut flags = 0u8;
-        if rule.is_trivial_single {
+        if meta.is_trivial_single {
             flags |= Self::TRIVIAL;
         }
-        if rule.container_query.is_some() {
+        if meta.container_query.is_some() {
             flags |= Self::CONTAINER;
         }
         if ancestor_mask != [0, 0] {
             flags |= Self::ANCESTOR;
         }
-        if rule.scope_id.is_some() {
+        if meta.scope_id.is_some() {
             flags |= Self::SCOPED;
         }
         Self {
@@ -518,6 +529,7 @@ impl StructuralCond {
 #[derive(Clone, Debug, Default)]
 pub struct RuleIndex {
     pub rules: Vec<IndexedRule>,
+    pub(crate) rule_meta: Vec<RuleMeta>,
     pub(crate) rule_filters: Vec<RuleFilter>,
     pub(crate) doc_presence_filtered: bool,
     pub decls: Vec<IndexedDecl>,
@@ -1388,6 +1400,22 @@ fn lower_at_name(raw: &str) -> String {
     trim_css(raw).trim_start_matches('@').to_ascii_lowercase()
 }
 
+static DEFAULT_UA_SCAN: OnceLock<Vec<FastRule>> = OnceLock::new();
+
+/// Cached scan of the default UA sheet when `limits` cannot truncate it.
+fn default_ua_rules(limits: &StyleLimits) -> Option<&'static [FastRule]> {
+    let src = crate::ua_defaults::DEFAULT_HTML_UA_CSS;
+    if limits.max_nesting_depth == 0 || limits.max_tokens < src.len() {
+        return None;
+    }
+    let rules = DEFAULT_UA_SCAN.get_or_init(|| {
+        let defaults = StyleLimits::default();
+        let mut keep_at = |_: &str, _: &str| true;
+        scan_stylesheet_fast(src, &defaults, &mut keep_at)
+    });
+    Some(rules.as_slice())
+}
+
 impl Builder<'_> {
     fn add_sheet(&mut self, src: &str, origin: Origin) {
         let media = self.media;
@@ -1397,12 +1425,33 @@ impl Builder<'_> {
         for prelude in scan_leading_namespaces(src, limits) {
             self.namespaces.declare(prelude.slice(src));
         }
+        let hint = (src.len() / 64).min(4096);
+        self.index.rules.reserve(hint);
+        self.index.rule_meta.reserve(hint);
+        self.index.rule_filters.reserve(hint);
         let ctx = RuleCtx::new(origin, u16::MAX, None, None, None);
-        scan_stylesheet_fast_streaming_filtered(src, limits, &mut keep_at, |rule| {
-            if !self.try_add_property_rule(&rule, src) {
-                self.add_fast_rule(&rule, src, &ctx);
+        let ua = crate::ua_defaults::DEFAULT_HTML_UA_CSS;
+        let is_default_ua = src.len() == ua.len() && src.as_ptr() == ua.as_ptr();
+        let cached = if is_default_ua {
+            default_ua_rules(limits)
+        } else {
+            None
+        };
+        if let Some(rules) = cached {
+            for rule in rules {
+                self.add_fast_rule_checked(rule, src, &ctx);
             }
+            return;
+        }
+        scan_stylesheet_fast_streaming_filtered(src, limits, &mut keep_at, |rule| {
+            self.add_fast_rule_checked(&rule, src, &ctx);
         });
+    }
+
+    fn add_fast_rule_checked(&mut self, rule: &FastRule, src: &str, ctx: &RuleCtx<'_>) {
+        if !self.try_add_property_rule(rule, src) {
+            self.add_fast_rule(rule, src, ctx);
+        }
     }
 
     #[inline(never)]
@@ -1930,23 +1979,24 @@ impl Builder<'_> {
             return;
         }
         self.index.rules.reserve(list.len());
+        self.index.rule_meta.reserve(list.len());
         self.normal_buckets.reserve_rules(list.len());
         let order = self.source_order;
         self.source_order = self.source_order.wrapping_add(1);
         for selector in list {
-            let rule = IndexedRule::new(selector, ctx, order, range, content, raw);
-            self.bucket(rule);
+            let (rule, meta) = IndexedRule::new(selector, ctx, order, range, content, raw);
+            self.bucket(rule, meta);
         }
     }
 
     #[inline(never)]
-    fn bucket(&mut self, rule: IndexedRule) {
+    fn bucket(&mut self, rule: IndexedRule, meta: RuleMeta) {
         let idx = self.index.rules.len() as u32;
         let has_attrs = rule.selector.flags.has_attrs;
         self.index.has_structural_rules |=
             rule.selector.flags.uses_structural || rule.selector.flags.uses_has;
-        self.index.has_scope_rules |= rule.scope_id.is_some();
-        self.index.has_container_rules |= rule.container_query.is_some();
+        self.index.has_scope_rules |= meta.scope_id.is_some();
+        self.index.has_container_rules |= meta.container_query.is_some();
         self.record_referenced_names(&rule.selector);
         self.classify_structural(&rule.selector);
         self.record_ancestor_keys(&rule.selector.ops, false);
@@ -1954,8 +2004,8 @@ impl Builder<'_> {
         let pseudo_slot = pseudo_slot_for(rule.selector.pseudo_element);
         let ancestor_mask = rule.selector.ancestor_hash_mask;
         let root_only = is_root_or_host_only(&rule.selector);
-        if pseudo_slot.is_some() || root_only || is_unconditional_universal(&rule) {
-            self.bucket_special(idx, &rule, pseudo_slot, ancestor_mask, root_only);
+        if pseudo_slot.is_some() || root_only || is_unconditional_universal(&rule, &meta) {
+            self.bucket_special(idx, &rule, &meta, pseudo_slot, ancestor_mask, root_only);
         } else {
             let presence = self.presence;
             let Self {
@@ -1970,6 +2020,7 @@ impl Builder<'_> {
             index.has_attr_rules |= has_attrs || !normal_buckets.by_attr.is_empty();
         }
         self.index.rules.push(rule);
+        self.index.rule_meta.push(meta);
     }
 
     #[inline(never)]
@@ -1997,12 +2048,13 @@ impl Builder<'_> {
         &mut self,
         idx: u32,
         rule: &IndexedRule,
+        meta: &RuleMeta,
         pseudo_slot: Option<usize>,
         ancestor_mask: [u64; 2],
         root_only: bool,
     ) {
         if let Some(slot) = pseudo_slot {
-            if rule.has_content_decl {
+            if meta.has_content_decl {
                 if let Some(flag) = self.index.pseudo_has_content.get_mut(slot) {
                     *flag = true;
                 }
@@ -2010,7 +2062,7 @@ impl Builder<'_> {
         }
         let presence = self.presence;
         let has_attrs = rule.selector.flags.has_attrs;
-        let unconditional_universal = is_unconditional_universal(rule);
+        let unconditional_universal = is_unconditional_universal(rule, meta);
         let Self {
             index,
             atoms,
@@ -2432,10 +2484,10 @@ impl Builder<'_> {
         } = self;
         index.atoms = atoms;
         assign_layer_ranks(&mut layers, &layer_roots);
-        for rule in &mut index.rules {
-            if rule.layer_rank != NO_LAYER {
-                rule.layer_rank = layers
-                    .get(rule.layer_rank as usize)
+        for meta in &mut index.rule_meta {
+            if meta.layer_rank != NO_LAYER {
+                meta.layer_rank = layers
+                    .get(meta.layer_rank as usize)
                     .map_or(NO_LAYER, |node| node.rank);
             }
         }
@@ -2449,7 +2501,12 @@ impl Builder<'_> {
         }
         index.has_pseudo_rules = index.pseudo_buckets.iter().any(|bucket| !bucket.is_empty());
         index.has_unscoped_structural = index.has_unscoped_nth_or_sib;
-        index.rule_filters = index.rules.iter().map(RuleFilter::from_rule).collect();
+        index.rule_filters = index
+            .rules
+            .iter()
+            .zip(index.rule_meta.iter())
+            .map(|(rule, meta)| RuleFilter::from_parts(rule, meta))
+            .collect();
         index.doc_presence_filtered = presence.is_some();
         index.feature_set_enabled = presence.is_none();
     }
@@ -2555,9 +2612,9 @@ fn pseudo_slot_for(pseudo: Option<PseudoElement>) -> Option<usize> {
     }
 }
 
-fn is_unconditional_universal(rule: &IndexedRule) -> bool {
-    rule.scope_id.is_none()
-        && rule.container_query.is_none()
+fn is_unconditional_universal(rule: &IndexedRule, meta: &RuleMeta) -> bool {
+    meta.scope_id.is_none()
+        && meta.container_query.is_none()
         && rule.requires_state.is_empty()
         && rule.selector.ops.len() == 1
         && matches!(rule.selector.ops.first(), Some(SelectorOp::Universal))
@@ -3180,9 +3237,9 @@ mod tests {
         let css = ".a { content: \"a;b\"; width: calc(1px + 2px) } .b { color: rgb(1, 2, 3) }";
         let index = index_for(css);
         let raws: Vec<(u16, u32, u32)> = index
-            .rules
+            .rule_meta
             .iter()
-            .filter_map(|rule| rule.raw_decl)
+            .filter_map(|meta| meta.raw_decl)
             .collect();
         assert_eq!(raws.len(), 2);
         let first = lazy_decls(&index, raws[0]);
@@ -3404,13 +3461,13 @@ mod tests {
                    @layer b { div { color: blue } }";
         let index = index_for(css);
         assert_eq!(index.rules.len(), 2);
-        assert!(index.rules[0].layer_rank < index.rules[1].layer_rank);
+        assert!(index.rule_meta[0].layer_rank < index.rule_meta[1].layer_rank);
         let nested = index_for("@layer a { @layer s { div { color: red } } div { color: blue } }");
         assert_eq!(nested.rules.len(), 2);
-        assert!(nested.rules[0].layer_rank < nested.rules[1].layer_rank);
+        assert!(nested.rule_meta[0].layer_rank < nested.rule_meta[1].layer_rank);
         let sibling = index_for("@layer a { div { color: blue } } @layer b { div { color: red } }");
         assert_eq!(sibling.rules.len(), 2);
-        assert!(sibling.rules[0].layer_rank < sibling.rules[1].layer_rank);
+        assert!(sibling.rule_meta[0].layer_rank < sibling.rule_meta[1].layer_rank);
     }
 
     #[test]
@@ -3614,13 +3671,13 @@ mod tests {
         let index = index_for(&css);
         for class in ["x", "y"] {
             for &rule in index.rules_for_class(class) {
-                assert_eq!(index.rules[rule as usize].layer_rank, NO_LAYER);
+                assert_eq!(index.rule_meta[rule as usize].layer_rank, NO_LAYER);
             }
         }
         let ordered =
             index_for("@layer a, b; @layer a { .a { color: red } } @layer b { .b { color: red } }");
         let a = ordered.rules_for_class("a")[0] as usize;
         let b = ordered.rules_for_class("b")[0] as usize;
-        assert!(ordered.rules[a].layer_rank < ordered.rules[b].layer_rank);
+        assert!(ordered.rule_meta[a].layer_rank < ordered.rule_meta[b].layer_rank);
     }
 }

@@ -35,6 +35,9 @@ const CHECKPOINT_WALK_STEPS: usize = 32;
 /// Deep walks a chain head needs before its checkpoint map is built.
 const CHECKPOINT_HOT_WALKS: u8 = 2;
 
+/// Total checkpoint entries kept across all heads before checkpoints stop growing.
+const MAX_CHECKPOINT_ENTRIES: usize = 65_536;
+
 trait PoolIndex: Copy {
     fn from_index(index: usize) -> Self;
     fn index(self) -> usize;
@@ -395,6 +398,8 @@ impl ColdPools {
 struct CustomPropIndex {
     checkpoints: FxHashMap<CustomPropsId, FxHashMap<AtomId, CustomPropsId>>,
     deep_walks: Vec<u8>,
+    checkpoint_entries: usize,
+    checkpoints_frozen: bool,
 }
 
 /// Per-document style pool; every interned index 0 is the CSS initial value.
@@ -622,9 +627,12 @@ impl StylePool {
         self.paints.release_lookup();
         self.custom_props.release_lookup();
         let index = self.custom_prop_index.get_mut();
+        index.checkpoints_frozen = true;
         index.checkpoints.clear();
         index.checkpoints.shrink_to_fit();
         index.deep_walks.clear();
+        index.deep_walks.shrink_to_fit();
+        index.checkpoint_entries = 0;
         self.custom_prop_view = CustomPropView::default();
         self.custom_prop_cache.clear();
         self.custom_prop_cache.shrink_to_fit();
@@ -832,8 +840,10 @@ impl StylePool {
         let mut current = id;
         let mut steps = 0usize;
         let mut hit_deep = false;
+        let frozen;
         {
             let index = self.custom_prop_index.borrow();
+            frozen = index.checkpoints_frozen;
             let has_cp = !index.checkpoints.is_empty();
             while current.0 != 0 && steps < MAX_CUSTOM_PROP_WALK {
                 if has_cp {
@@ -849,14 +859,13 @@ impl StylePool {
                 }
                 current = entry.parent;
                 steps += 1;
-                if steps == CHECKPOINT_WALK_STEPS {
+                if steps == CHECKPOINT_WALK_STEPS && !frozen {
                     hit_deep = true;
                     break;
                 }
             }
         }
-        if hit_deep && self.note_deep_walk(id) {
-            self.build_prop_checkpoint(id);
+        if hit_deep && self.note_deep_walk(id) && self.build_prop_checkpoint(id) {
             return self.checkpoint_atom(id, name);
         }
         while current.0 != 0 && steps < MAX_CUSTOM_PROP_WALK {
@@ -881,6 +890,9 @@ impl StylePool {
     fn note_deep_walk(&self, id: CustomPropsId) -> bool {
         let position = id.index();
         let mut state = self.custom_prop_index.borrow_mut();
+        if state.checkpoints_frozen {
+            return false;
+        }
         if state.deep_walks.len() <= position {
             state.deep_walks.resize(position + 1, 0);
         }
@@ -893,8 +905,11 @@ impl StylePool {
 
     #[cold]
     #[inline(never)]
-    fn build_prop_checkpoint(&self, id: CustomPropsId) {
+    fn build_prop_checkpoint(&self, id: CustomPropsId) -> bool {
         let mut state = self.custom_prop_index.borrow_mut();
+        if state.checkpoints_frozen || state.checkpoint_entries >= MAX_CHECKPOINT_ENTRIES {
+            return false;
+        }
         let mut trail = Vec::new();
         let mut current = id;
         let mut base = None;
@@ -912,7 +927,17 @@ impl StylePool {
             let entry = self.custom_props.get(link);
             map.insert(entry.name, link);
         }
+        let replaced = state.checkpoints.get(&id).map_or(0, |old| old.len());
+        let next = state
+            .checkpoint_entries
+            .saturating_sub(replaced)
+            .saturating_add(map.len());
+        if next > MAX_CHECKPOINT_ENTRIES {
+            return false;
+        }
+        state.checkpoint_entries = next;
         state.checkpoints.insert(id, map);
+        true
     }
 
     pub fn inherit_from(&self, parent: StyleId) -> ComputedBox {
@@ -1446,5 +1471,89 @@ mod tests {
         let custom2 = pool.set_custom_prop(CustomPropsId(0), accent, "blue");
         assert_ne!(custom2, custom);
         assert_eq!(pool.get_custom_prop(custom2, accent), Some("blue"));
+    }
+
+    fn deep_chain(pool: &mut StylePool, len: usize) -> (CustomPropsId, Vec<AtomId>) {
+        let names: Vec<AtomId> = (0..len)
+            .map(|i| pool.intern_atom(&format!("--chain-{i}")))
+            .collect();
+        let mut head = CustomPropsId(0);
+        for (i, &name) in names.iter().enumerate() {
+            head = pool.set_custom_prop(head, name, format!("v{i}"));
+        }
+        (head, names)
+    }
+
+    #[test]
+    fn checkpoints_stop_growing_at_the_entry_cap() {
+        let mut pool = StylePool::new();
+        let (base, chain) = deep_chain(&mut pool, 64);
+        let probe = pool.intern_atom("--absent");
+        let mut heads = Vec::new();
+        for i in 0..1200 {
+            let name = pool.intern_atom(&format!("--head-{i}"));
+            let head = pool.set_custom_prop(base, name, format!("h{i}"));
+            assert_eq!(pool.get_custom_prop(head, probe), None);
+            assert_eq!(pool.get_custom_prop(head, probe), None);
+            heads.push((head, name, i));
+        }
+        let (capped_len, capped_entries) = {
+            let index = pool.custom_prop_index.borrow();
+            assert!(!index.checkpoints.is_empty());
+            assert!(index.checkpoint_entries <= MAX_CHECKPOINT_ENTRIES);
+            (index.checkpoints.len(), index.checkpoint_entries)
+        };
+        assert!(capped_len < heads.len());
+        for i in 0..64 {
+            let name = pool.intern_atom(&format!("--head-{i}"));
+            let head = pool.set_custom_prop(base, name, format!("h{i}"));
+            assert_eq!(pool.get_custom_prop(head, probe), None);
+            assert_eq!(pool.get_custom_prop(head, probe), None);
+        }
+        {
+            let index = pool.custom_prop_index.borrow();
+            assert_eq!(index.checkpoints.len(), capped_len);
+            assert_eq!(index.checkpoint_entries, capped_entries);
+        }
+        for &(head, name, i) in &heads {
+            assert_eq!(pool.get_custom_prop(head, chain[0]), Some("v0"));
+            assert_eq!(
+                pool.get_custom_prop(head, name),
+                Some(format!("h{i}").as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn release_lookup_tables_freezes_checkpoint_growth() {
+        let mut pool = StylePool::new();
+        let (base, chain) = deep_chain(&mut pool, 64);
+        let probe = pool.intern_atom("--absent");
+        let head_name = pool.intern_atom("--head");
+        let head = pool.set_custom_prop(base, head_name, "hv");
+        assert_eq!(pool.get_custom_prop(head, probe), None);
+        assert_eq!(pool.get_custom_prop(head, probe), None);
+        assert!(!pool.custom_prop_index.borrow().checkpoints.is_empty());
+        pool.release_lookup_tables();
+        {
+            let index = pool.custom_prop_index.borrow();
+            assert!(index.checkpoints_frozen);
+            assert!(index.checkpoints.is_empty());
+            assert!(index.deep_walks.is_empty());
+            assert_eq!(index.checkpoint_entries, 0);
+            assert_eq!(index.checkpoints.capacity(), 0);
+            assert_eq!(index.deep_walks.capacity(), 0);
+        }
+        assert_eq!(pool.inherited_custom_cache.capacity(), 0);
+        for _ in 0..4 {
+            assert_eq!(pool.get_custom_prop(head, chain[0]), Some("v0"));
+            assert_eq!(pool.get_custom_prop(head, probe), None);
+        }
+        let index = pool.custom_prop_index.borrow();
+        assert!(index.checkpoints.is_empty());
+        assert_eq!(index.checkpoints.capacity(), 0);
+        assert!(index.deep_walks.is_empty());
+        assert_eq!(index.deep_walks.capacity(), 0);
+        assert_eq!(index.checkpoint_entries, 0);
     }
 }
