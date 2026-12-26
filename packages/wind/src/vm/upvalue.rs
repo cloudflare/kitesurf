@@ -322,6 +322,45 @@ fn close_scope_upvalues_body(vm: &mut Vm, reg_base: u32, start: u8, wide_start: 
     close_scope_upvalues_rest(vm, reg_base, down_to, wide_start);
 }
 
+fn count_open_in_range(open_for_slot: &[Option<UpvalId>], start: u32, end: u32, top: u32) -> usize {
+    let lo = start as usize;
+    let hi = (end.min(top) as usize).min(open_for_slot.len());
+    let Some(slice) = open_for_slot.get(lo..hi) else {
+        return 0;
+    };
+    let mut count = 0usize;
+    for slot in slice {
+        count += usize::from(slot.is_some());
+    }
+    count
+}
+
+// `max_top` is a prefix maximum over `open_upvals`, so entries before the cut stay below the
+// wide threshold while `fast_remaining` guarantees no closable fast slot lies earlier.
+fn scope_scan_start(
+    open_upvals: &[OpenUpvalue],
+    down_to: u32,
+    fast_end: u32,
+    wide_from: u32,
+    mut fast_remaining: usize,
+) -> usize {
+    let mut scan = open_upvals.len();
+    if wide_from <= fast_end {
+        while scan > 0 && open_upvals[scan - 1].max_top > down_to {
+            scan -= 1;
+        }
+        return scan;
+    }
+    while scan > 0 && (fast_remaining > 0 || open_upvals[scan - 1].max_top > wide_from) {
+        scan -= 1;
+        let slot = open_upvals[scan].slot;
+        if fast_remaining > 0 && slot >= down_to && slot < fast_end {
+            fast_remaining -= 1;
+        }
+    }
+    scan
+}
+
 #[cold]
 #[inline(never)]
 fn close_scope_upvalues_rest(vm: &mut Vm, reg_base: u32, down_to: u32, wide_start: u32) {
@@ -330,21 +369,27 @@ fn close_scope_upvalues_rest(vm: &mut Vm, reg_base: u32, down_to: u32, wide_star
         0 => down_to,
         wide => reg_base.saturating_add(wide),
     };
+    let fast_remaining = if wide_from > fast_end {
+        let count = count_open_in_range(&vm.open_for_slot, down_to, fast_end, vm.open_upvals_top);
+        if count == 0 && vm.open_upvals_top <= wide_from {
+            return;
+        }
+        count
+    } else {
+        0
+    };
     let open_upvals = &mut vm.open_upvals;
     let open_for_slot = &mut vm.open_for_slot;
     let regs = vm.regs.as_slice();
     let upvalues = &mut vm.heap.upvalues;
-    let mut frame_start = open_upvals.len();
-    while frame_start > 0 && open_upvals[frame_start - 1].slot >= reg_base {
-        frame_start -= 1;
-    }
-    let mut top = if frame_start == 0 {
+    let scan_start = scope_scan_start(open_upvals, down_to, fast_end, wide_from, fast_remaining);
+    let mut top = if scan_start == 0 {
         0
     } else {
-        open_upvals[frame_start - 1].max_top
+        open_upvals[scan_start - 1].max_top
     };
-    let mut write = frame_start;
-    for read in frame_start..open_upvals.len() {
+    let mut write = scan_start;
+    for read in scan_start..open_upvals.len() {
         let mut entry = open_upvals[read];
         let close = entry.slot >= down_to && !(entry.slot >= fast_end && entry.slot < wide_from);
         if close {
