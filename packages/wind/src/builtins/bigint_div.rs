@@ -294,15 +294,19 @@ fn reciprocal_u64(d: u64) -> u64 {
 }
 
 /// Moller and Granlund algorithm 4: divides `(u1, u0)` by normalized `d >= 2^63` with `u1 < d`,
-/// using `v = floor((2^128 - 1) / d) - 2^64`.
+/// using `v = floor((2^128 - 1) / d) - 2^64` and zero-overflow 32-bit-half accumulation.
 #[inline(always)]
 fn div_by_reciprocal_u64(u1: u64, u0: u64, d: u64, v: u64) -> (u64, u64) {
-    let (p_hi, p_lo) = mul_wide(v, u1);
-    let (q0, carry) = p_lo.overflowing_add(u0);
-    let mut q1 = p_hi
-        .wrapping_add(u1)
-        .wrapping_add(u64::from(carry))
-        .wrapping_add(1);
+    let v_lo = v & 0xffff_ffff;
+    let v_hi = v >> 32;
+    let u_lo = u1 & 0xffff_ffff;
+    let u_hi = u1 >> 32;
+    let t0 = v_lo * u_lo + (u0 & 0xffff_ffff);
+    let m1 = (t0 >> 32) + (u0 >> 32) + v_lo * u_hi;
+    let m2 = (m1 & 0xffff_ffff) + v_hi * u_lo;
+    let q0 = (t0 & 0xffff_ffff) | (m2 << 32);
+    let p_hi_c = v_hi * u_hi + (m1 >> 32) + (m2 >> 32);
+    let mut q1 = p_hi_c.wrapping_add(u1).wrapping_add(1);
     let mut r = u0.wrapping_sub(q1.wrapping_mul(d));
     if r > q0 {
         q1 = q1.wrapping_sub(1);
@@ -620,19 +624,23 @@ fn load_dividend_inverted(x_digits: &[u64], shift: u32, out: &mut [u64]) {
     out[len] = !carry;
 }
 
-#[inline(always)]
-fn refine_quotient(u1: u64, u0: u64, w2: u64, d_top: u64, d_next: u64, reciprocal: u64) -> u64 {
-    let (mut q, r, overflow) = if u1 < d_top {
-        let (q, r) = div_by_reciprocal_u64(u1, u0, d_top, reciprocal);
-        (q, r, false)
-    } else {
-        let (r, overflow) = u0.overflowing_add(d_top);
-        (u64::MAX, r, overflow)
-    };
-    if overflow {
+#[cold]
+#[inline(never)]
+fn refine_quotient_exact(
+    mut q: u64,
+    r: u64,
+    w2: u64,
+    d_top: u64,
+    d_next: u64,
+    after_one: bool,
+) -> u64 {
+    let (p_hi, p_lo) = mul_wide(q, d_next);
+    if after_one {
+        if p_hi > r || (p_hi == r && p_lo > w2) {
+            q -= 1;
+        }
         return q;
     }
-    let (p_hi, p_lo) = mul_wide(q, d_next);
     if p_hi < r || (p_hi == r && p_lo <= w2) {
         return q;
     }
@@ -649,6 +657,55 @@ fn refine_quotient(u1: u64, u0: u64, w2: u64, d_top: u64, d_next: u64, reciproca
     q
 }
 
+/// Bounds `floor(q * d_next / 2^64)` within `[p11, p11 + q_hi + dn_hi]` using one `imulq` so the
+/// exact 4-mul check and `!rem[w2_idx]` load run only on the <1-in-2^30 boundary case.
+#[inline(always)]
+fn refine_quotient(
+    u1: u64,
+    u0: u64,
+    rem: &[u64],
+    w2_idx: usize,
+    d_top: u64,
+    d_next: u64,
+    reciprocal: u64,
+) -> u64 {
+    let (mut q, r, overflow) = if u1 < d_top {
+        let (q, r) = div_by_reciprocal_u64(u1, u0, d_top, reciprocal);
+        (q, r, false)
+    } else {
+        let (r, overflow) = u0.overflowing_add(d_top);
+        (u64::MAX, r, overflow)
+    };
+    if overflow {
+        return q;
+    }
+    let q_hi = q >> 32;
+    let dn_hi = d_next >> 32;
+    let p11 = q_hi * dn_hi;
+    if p11 + q_hi + dn_hi < r {
+        return q;
+    }
+    if p11 > r {
+        q -= 1;
+        let (r2, wrapped) = r.overflowing_add(d_top);
+        if wrapped {
+            return q;
+        }
+        let q_hi2 = q >> 32;
+        let p11_2 = q_hi2 * dn_hi;
+        if p11_2 + q_hi2 + dn_hi < r2 {
+            return q;
+        }
+        if p11_2 > r2 {
+            return q - 1;
+        }
+        return refine_quotient_exact(q, r2, !rem[w2_idx], d_top, d_next, true);
+    }
+    refine_quotient_exact(q, r, !rem[w2_idx], d_top, d_next, false)
+}
+
+/// Accumulates `lower[i] + divisor[i] * q + borrow` in 32-bit halves so every intermediate sum
+/// stays within `u64::MAX`, eliminating dual `overflowing_add` carry checks and register spills.
 #[inline(never)]
 fn sub_mul_inverted(lower: &mut [u64], divisor: &[u64], q: u64) -> u64 {
     let q_lo = q & 0xffff_ffff;
@@ -657,18 +714,12 @@ fn sub_mul_inverted(lower: &mut [u64], divisor: &[u64], q: u64) -> u64 {
     for (slot, &digit) in lower.iter_mut().zip(divisor.iter()) {
         let d_lo = digit & 0xffff_ffff;
         let d_hi = digit >> 32;
-        let p00 = q_lo * d_lo;
-        let p01 = q_lo * d_hi;
-        let p10 = q_hi * d_lo;
-        let p11 = q_hi * d_hi;
-        let mid = (p00 >> 32) + (p01 & 0xffff_ffff) + (p10 & 0xffff_ffff);
-        let prod_lo = (p00 & 0xffff_ffff) | (mid << 32);
-        let prod_hi = p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
-        let (sum_lo, c1) = prod_lo.overflowing_add(*slot);
-        let sum_hi = prod_hi + u64::from(c1);
-        let (res_lo, c2) = sum_lo.overflowing_add(borrow);
-        *slot = res_lo;
-        borrow = sum_hi + u64::from(c2);
+        let s = *slot;
+        let t0 = d_lo * q_lo + (s & 0xffff_ffff) + (borrow & 0xffff_ffff);
+        let m1 = (t0 >> 32) + (s >> 32) + d_lo * q_hi;
+        let m2 = (m1 & 0xffff_ffff) + (borrow >> 32) + d_hi * q_lo;
+        *slot = (t0 & 0xffff_ffff) | (m2 << 32);
+        borrow = d_hi * q_hi + (m1 >> 32) + (m2 >> 32);
     }
     borrow
 }
@@ -700,8 +751,7 @@ fn rem_reduce(dividend: &mut [u64], divisor: &[u64], reciprocal: u64) {
         let start = hi - n;
         let u1 = !rem[hi];
         let u0 = !rem[hi - 1];
-        let w2 = !rem[hi - 2];
-        let q = refine_quotient(u1, u0, w2, d_top, d_next, reciprocal);
+        let q = refine_quotient(u1, u0, rem, hi - 2, d_top, d_next, reciprocal);
         if q != 0 {
             let lower = &mut rem[start..hi];
             let borrow = sub_mul_inverted(lower, divisor, q);
@@ -803,8 +853,7 @@ fn div_long(
         let window = &mut dividend[j..=j + n];
         let u1 = !window[n];
         let u0 = !window[n - 1];
-        let w2 = !window[n - 2];
-        let mut q = refine_quotient(u1, u0, w2, d_top, d_next, reciprocal);
+        let mut q = refine_quotient(u1, u0, window, n - 2, d_top, d_next, reciprocal);
         if q != 0 {
             let borrow = sub_mul_inverted(&mut window[..n], divisor, q);
             if u1 < borrow {
