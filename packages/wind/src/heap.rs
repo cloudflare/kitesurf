@@ -70,9 +70,7 @@ use crate::shape::{DictObject, ShapeTable};
 use crate::string::StringArena;
 #[cfg(test)]
 use room::growth;
-use crate::value::{
-    BigIntId, DictId, ElementsId, ObjectId, ShapeId, StringId, SymbolId, UpvalId, Value,
-};
+use crate::value::{BigIntId, DictId, ElementsId, ObjectId, ShapeId, StringId, SymbolId, Value};
 
 /// Bytes in one 16-byte memory granule.
 pub const GRANULE_BYTES: usize = 16;
@@ -788,16 +786,6 @@ impl Heap {
         }
     }
 
-    /// Allocates an elements buffer.
-    #[inline]
-    pub fn alloc_elements(&mut self, kind: ElementsKind) -> ElementsId {
-        let id = self.elements.alloc(kind);
-        if self.elements.slots.has_grown() {
-            self.ask_for_look();
-        }
-        id
-    }
-
     /// Allocates a dictionary object.
     pub fn alloc_dict(&mut self, dict: DictObject) -> DictId {
         let raw = self.dicts.alloc_id(dict);
@@ -856,11 +844,6 @@ impl Heap {
     /// Allocates a closure data slot.
     pub fn alloc_closure(&mut self, data: ClosureData) -> u32 {
         self.closures.alloc_raw(data)
-    }
-
-    /// Allocates an upvalue cell.
-    pub fn alloc_upvalue(&mut self, cell: UpvalueCell) -> UpvalId {
-        UpvalId::new(self.upvalues.alloc_id(cell))
     }
 
     /// Allocates mapping cells for a mapped `arguments` object.

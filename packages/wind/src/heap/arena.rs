@@ -398,6 +398,31 @@ impl<T: BufferBytes> Arena<T> {
         (new_bytes >= ROOM_MIN_BYTES).then_some((ptr, old_bytes, new_bytes))
     }
 
+    #[inline(always)]
+    pub(crate) fn at_capacity_for_room(&self) -> bool {
+        self.meta.unused == 0
+            && self.slots.len() == self.slots.capacity()
+            && self.slots.capacity().saturating_mul(Self::SLOT_BYTES) >= ROOM_MIN_BYTES / 2
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn exact_growth_request(&self) -> Option<(usize, usize, usize)> {
+        let cap = self.slots.capacity();
+        let old_bytes = cap.saturating_mul(Self::SLOT_BYTES);
+        let add = if old_bytes >= QUARTER_GROW_BYTES {
+            (cap / 4).max(1)
+        } else {
+            cap.max(4)
+        };
+        let new_bytes = cap.saturating_add(add).saturating_mul(Self::SLOT_BYTES);
+        (new_bytes >= ROOM_MIN_BYTES).then_some((
+            self.slots.as_ptr() as usize,
+            old_bytes,
+            new_bytes,
+        ))
+    }
+
     /// Grows `slots` by a quarter once large so multi-megabyte arenas do not double into holes.
     /// Kept out of line so the common append path only checks `len == capacity`.
     #[cold]

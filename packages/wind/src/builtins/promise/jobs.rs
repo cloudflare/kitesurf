@@ -91,7 +91,23 @@ impl Job {
 
 pub(super) fn enqueue(vm: &mut Vm, host: Host<'_>, job: Job) {
     if host.queue_microtask(vm, job).is_none() {
+        if vm.microtasks.len() == vm.microtasks.capacity() {
+            reserve_microtask_room(vm);
+        }
         vm.microtasks.push_back(job);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn reserve_microtask_room(vm: &mut Vm) {
+    let cap = vm.microtasks.capacity();
+    let new_bytes = cap
+        .saturating_add(1)
+        .next_power_of_two()
+        .saturating_mul(size_of::<Job>());
+    if new_bytes >= 128 * 1024 {
+        vm.heap.ensure_room_below(new_bytes);
     }
 }
 
