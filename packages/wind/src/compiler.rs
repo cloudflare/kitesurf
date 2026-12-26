@@ -460,8 +460,7 @@ pub(crate) fn compile_function_chunk(
     let (arena, strings) = (&program.arena, &program.arena.strings);
     spill::compile_or_spill(heap, atoms, chunks, |heap, atoms, chunks, spill| {
         let mut compiler = Compiler::new(arena, strings, heap, atoms, chunks, spill);
-        compiler.push_func(None, false, false, crate::atom::Atom::INVALID);
-        compiler.compile_child_function(fn_id, 0, 0)
+        compiler.compile_root_function(fn_id)
     })
     .map_err(PError::into_inner)
 }

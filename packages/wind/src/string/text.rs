@@ -830,7 +830,7 @@ impl StringArena {
 
     /// Returns `None` for text that is stored as UTF-16.
     /// Equal halves are copied once: doubling a string can stack thousands of them.
-    pub(super) fn push_latin1_into(&self, id: StringId, out: &mut Vec<u8>) -> bool {
+    pub(crate) fn push_latin1_into(&self, id: StringId, out: &mut Vec<u8>) -> bool {
         let mut stack: SmallVec<[Piece; 16]> = smallvec![Piece::Text(id)];
         while let Some(piece) = stack.pop() {
             let current = match piece {

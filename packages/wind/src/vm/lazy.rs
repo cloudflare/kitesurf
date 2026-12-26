@@ -180,6 +180,7 @@ fn compile_script_eager(
         crate::parser::EvalRules {
             proposals: vm.proposals,
             skip_lazy_blocks: true,
+            skip_lazy_refs: true,
             source_text,
             ..Default::default()
         },

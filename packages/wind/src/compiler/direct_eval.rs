@@ -223,7 +223,11 @@ impl Program {
                 {
                     start -= 1;
                 }
-                c.push_scope_frame(0);
+                if frame_depths.is_empty() {
+                    c.init_root_scope(0);
+                } else {
+                    c.push_scope_frame(0);
+                }
                 let frame_idx = c.funcs[0].scopes.len() - 1;
                 c.funcs[0].scopes[frame_idx].own_vars = own;
                 for binding in &bindings[start..end] {
@@ -248,15 +252,29 @@ impl Program {
         c.ctx_mut().name = c.atom_eval;
         c.ctx_mut().eval.eval_script = Some(scope.script);
         c.ctx_mut().flags = if strict { ChunkFlags::STRICT } else { 0 };
-        let eval_frame = c.push_scope_frame(0);
+        let eval_frame = c.init_root_scope(0);
         c.ctx_mut().func_scope = eval_frame;
         let span = Span::default();
         // Only an indirect eval has no caller whose `this` it sees. It is called with its own.
         if !bindings.iter().any(|binding| binding.atom == c.atom_this) {
             c.bind_local(c.atom_this, BindingKind::Param, 0, 0, false, false)?;
         }
+        let expr_only = stmts.iter().all(|&id| {
+            matches!(
+                arena.stmt(id).kind,
+                StmtKind::Expr { .. } | StmtKind::Empty | StmtKind::Debugger
+            )
+        });
+        if expr_only {
+            c.compile_completion_body(stmts)?;
+            return c.finalize_current();
+        }
         let all = collect_function_vars(arena, stmts, sloppy);
-        let real = collect_function_vars(arena, stmts, false);
+        let real = if !strict && !all.is_empty() && !bindings.is_empty() {
+            collect_function_vars(arena, stmts, false)
+        } else {
+            SmallVec::new()
+        };
         if strict {
             for &(atom, kind) in &all {
                 if c.local_binding(atom).is_some() {
@@ -306,8 +324,9 @@ impl Program {
         }
         let mut resets: SmallVec<[(u8, Option<u16>); 4]> = SmallVec::new();
         let mut lexicals = collect_block_lexicals(arena, stmts);
-        let eval_atom = c.atom_eval;
-        analyze_lexicals(arena, stmts, &mut lexicals, eval_atom);
+        if !lexicals.is_empty() {
+            analyze_lexicals(arena, stmts, &mut lexicals, c.atom_eval);
+        }
         for decl in lexicals {
             if decl.kind == BindingKind::Function || c.local_binding(decl.atom).is_some() {
                 continue;

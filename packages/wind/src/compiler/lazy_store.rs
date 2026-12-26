@@ -229,6 +229,7 @@ pub(crate) fn compile_lazy_entry(
         decode_surrogates: false,
         proposals,
         skip_lazy_blocks: false,
+        skip_lazy_refs: false,
         preparse_min_bytes,
         in_direct_eval: false,
         in_indirect_eval: false,

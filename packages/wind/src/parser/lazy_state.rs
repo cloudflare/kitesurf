@@ -89,9 +89,10 @@ pub(crate) fn parse_script_rules_with_scratch(
     parser.decode_surrogates = rules.decode_surrogates;
     parser.proposals = rules.proposals;
     parser.skip_lazy_blocks = rules.skip_lazy_blocks;
+    parser.skip_lazy_refs = rules.skip_lazy_refs;
     parser.in_direct_eval = rules.in_direct_eval;
-    let result = parser.parse_script_program();
-    *lazy_refs = parser.lazy_refs.take();
+    let (result, refs) = parser.into_script_program();
+    *lazy_refs = refs;
     result.map_err(PError::into_inner)
 }
 
@@ -100,6 +101,7 @@ pub(crate) fn parse_dynamic_function_with_scratch(
     atoms: &mut AtomTable,
     proposals: bool,
     expected_body_open: u32,
+    skip_lazy_refs: bool,
     arena: Option<AstArena>,
     lazy_refs: &mut Option<Box<LazyRefs>>,
 ) -> Result<(Program, FnId), JsError> {
@@ -107,8 +109,10 @@ pub(crate) fn parse_dynamic_function_with_scratch(
     let mut parser = Parser::new_with_scratch(source, atoms, false, false, arena, lazy_refs.take())
         .map_err(PError::into_inner)?;
     parser.proposals = proposals;
-    let result = parser.parse_dynamic_function_program(expected_body_open);
-    *lazy_refs = parser.lazy_refs.take();
+    parser.skip_lazy_refs = skip_lazy_refs;
+    parser.skip_lazy_blocks = skip_lazy_refs;
+    let (result, refs) = parser.into_dynamic_function_program(expected_body_open);
+    *lazy_refs = refs;
     result.map_err(PError::into_inner)
 }
 
@@ -180,6 +184,7 @@ impl<'a> Parser<'a> {
             decode_surrogates: false,
             proposals: false,
             skip_lazy_blocks: false,
+            skip_lazy_refs: false,
             preparse_min_bytes: 0,
             preparse_nested_only: false,
             in_direct_eval: false,
@@ -198,6 +203,9 @@ impl<'a> Parser<'a> {
     }
 
     pub(crate) fn enter_lazy_scope(&mut self) {
+        if self.skip_lazy_refs {
+            return;
+        }
         self.lazy_depth = self.lazy_depth.saturating_add(1);
         let atoms = &mut *self.atoms;
         let state = self.lazy_refs.get_or_insert_with(|| {
@@ -480,6 +488,9 @@ impl<'a> Parser<'a> {
         own_name: Option<Atom>,
         is_arrow: bool,
     ) -> Range {
+        if self.skip_lazy_refs {
+            return Range::EMPTY;
+        }
         let has_block_fn = self
             .lazy_refs
             .as_ref()

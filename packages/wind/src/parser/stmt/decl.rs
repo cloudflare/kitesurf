@@ -91,6 +91,9 @@ impl Parser<'_> {
                 lazy.set(LazyBits::NO_REFS);
             }
         } else {
+            if self.skip_lazy_refs {
+                lazy.set(LazyBits::NO_REFS);
+            }
             // Look ahead past grouping so member and sequence callees are marked immediate too.
             if matches!(spec.kind, FunctionKind::Expression | FunctionKind::Arrow)
                 && is_immediately_invoked(self.source, spec.span.end as usize)

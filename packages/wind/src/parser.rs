@@ -259,6 +259,7 @@ pub(crate) struct Parser<'a> {
     pub(crate) decode_surrogates: bool,
     pub(crate) proposals: bool,
     pub(crate) skip_lazy_blocks: bool,
+    pub(crate) skip_lazy_refs: bool,
     pub(crate) preparse_min_bytes: u32,
     pub(crate) preparse_nested_only: bool,
     pub(crate) in_direct_eval: bool,
@@ -328,6 +329,7 @@ pub(crate) struct EvalRules {
     pub(crate) yield_reserved: bool,
     pub(crate) proposals: bool,
     pub(crate) skip_lazy_blocks: bool,
+    pub(crate) skip_lazy_refs: bool,
     pub(crate) preparse_min_bytes: u32,
     pub(crate) in_direct_eval: bool,
     pub(crate) in_indirect_eval: bool,
@@ -370,8 +372,11 @@ pub(super) fn parse_script_inner(
     parser.decode_surrogates = rules.decode_surrogates;
     parser.proposals = rules.proposals;
     parser.skip_lazy_blocks = rules.skip_lazy_blocks;
+    parser.skip_lazy_refs = rules.skip_lazy_refs;
     parser.in_direct_eval = rules.in_direct_eval;
-    parser.parse_script_program()
+    let (result, lazy_refs) = parser.into_script_program();
+    drop(lazy_refs);
+    result
 }
 
 /// Parses the text of an expression that compiled before, to name it in an error message.
@@ -404,7 +409,7 @@ fn parse_module_inner(source: &str, atoms: &mut AtomTable, proposals: bool) -> P
     let _nesting = crate::nesting::start();
     let mut parser = Parser::new(source, atoms, true, true)?;
     parser.proposals = proposals;
-    parser.parse_module_program()
+    parser.into_module_program()
 }
 
 /// Parses `(function (<params>\n) {\n<body>\n})` for `new Function` in one pass.
@@ -419,9 +424,9 @@ pub(crate) fn parse_dynamic_function(
     let _nesting = crate::nesting::start();
     let mut parser = Parser::new(source, atoms, false, false).map_err(PError::into_inner)?;
     parser.proposals = proposals;
-    parser
-        .parse_dynamic_function_program(expected_body_open)
-        .map_err(PError::into_inner)
+    let (result, lazy_refs) = parser.into_dynamic_function_program(expected_body_open);
+    drop(lazy_refs);
+    result.map_err(PError::into_inner)
 }
 
 impl<'a> Parser<'a> {
@@ -434,7 +439,7 @@ impl<'a> Parser<'a> {
         Self::new_with_scratch(source, atoms, strict, is_module, None, None)
     }
 
-    fn parse_script_program(&mut self) -> PResult<Program> {
+    fn parse_script_body(&mut self) -> PResult<Range> {
         self.var_scopes.push();
         let (stmts, _) = self.parse_statement_list(false)?;
         let single_expr = match stmts.as_slice() {
@@ -452,19 +457,31 @@ impl<'a> Parser<'a> {
         let body = self.arena.append_stmts(&stmts);
         let expr_error = self.take_pending_expr_error(&self.eval_privates);
         self.check_top_level_scope(&stmts, expr_error)?;
-        Ok(Program {
-            arena: std::mem::take(&mut self.arena),
+        Ok(body)
+    }
+
+    fn into_script_program(mut self) -> (PResult<Program>, Option<Box<LazyRefs>>) {
+        let body = match self.parse_script_body() {
+            Ok(body) => body,
+            Err(err) => return (Err(err), self.lazy_refs),
+        };
+        let Self {
+            arena,
+            lazy_refs,
+            strict,
+            ..
+        } = self;
+        let program = Program {
+            arena,
             body,
             module_body: Range::EMPTY,
             is_module: false,
-            strict: self.strict,
-        })
+            strict,
+        };
+        (Ok(program), lazy_refs)
     }
 
-    fn parse_dynamic_function_program(
-        &mut self,
-        expected_body_open: u32,
-    ) -> PResult<(Program, FnId)> {
+    fn parse_dynamic_function_body(&mut self, expected_body_open: u32) -> PResult<(Range, FnId)> {
         let invalid = |span| PError::syntax("invalid function constructor source", span);
         let open_paren = self.expect_punct(Punct::LParen)?;
         let fn_start = self.expect_kw(Kw::Function)?.start;
@@ -515,24 +532,39 @@ impl<'a> Parser<'a> {
         let body = self.arena.append_stmts(&stmts);
         let expr_error = self.take_pending_expr_error(&[]);
         self.check_top_level_scope(&stmts, expr_error)?;
+        Ok((body, func))
+    }
+
+    fn into_dynamic_function_program(
+        mut self,
+        expected_body_open: u32,
+    ) -> (PResult<(Program, FnId)>, Option<Box<LazyRefs>>) {
+        let (body, func) = match self.parse_dynamic_function_body(expected_body_open) {
+            Ok(parsed) => parsed,
+            Err(err) => return (Err(err), self.lazy_refs),
+        };
+        let Self {
+            arena, lazy_refs, ..
+        } = self;
         let program = Program {
-            arena: std::mem::take(&mut self.arena),
+            arena,
             body,
             module_body: Range::EMPTY,
             is_module: false,
             strict: false,
         };
-        Ok((program, func))
+        (Ok((program, func)), lazy_refs)
     }
 
-    fn parse_module_program(&mut self) -> PResult<Program> {
+    fn into_module_program(mut self) -> PResult<Program> {
         self.var_scopes.push();
         let items = self.parse_module_statement_list()?;
         let module_body = self.arena.append_module_items(&items);
         let expr_error = self.take_pending_expr_error(&[]);
         self.check_module_scope(&items, expr_error)?;
+        let Self { arena, .. } = self;
         Ok(Program {
-            arena: std::mem::take(&mut self.arena),
+            arena,
             body: Range::EMPTY,
             module_body,
             is_module: true,

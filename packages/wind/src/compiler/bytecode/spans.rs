@@ -388,22 +388,32 @@ impl SpanWriter {
         if self.cur_len == 0 {
             return;
         }
-        if self.run_count > 0 && self.run_count.is_multiple_of(INDEXED_RUNS) {
+        if self.run_count > 0 && (self.run_count & (INDEXED_RUNS - 1)) == 0 {
             self.state.byte = self.runs.len() as u32;
             self.index.push(self.state);
         }
         let span = self.cur_span;
-        let count = u64::from(self.cur_len);
+        let count = self.cur_len;
         let start_here = span.start.wrapping_sub(self.origin);
         let moved = zigzag(start_here.wrapping_sub(self.state.start) as i32);
-        let short_count = (count - 1).min(MANY_WORDS);
-        let head = (u64::from(moved) << 2) | short_count;
-        let span_len = u64::from(span.end.wrapping_sub(span.start));
-        write_varint_vec(&mut self.runs, head);
-        if short_count == MANY_WORDS {
-            write_varint_vec(&mut self.runs, count);
+        let span_len = span.end.wrapping_sub(span.start);
+        if count <= 3 && moved < 32 && span_len < 128 {
+            if self.runs.capacity() == 0 {
+                self.runs.reserve(64);
+            }
+            self.runs
+                .extend_from_slice(&[((moved << 2) | (count - 1)) as u8, span_len as u8]);
+        } else {
+            let count = u64::from(count);
+            let short_count = (count - 1).min(MANY_WORDS);
+            let head = (u64::from(moved) << 2) | short_count;
+            let span_len = u64::from(span_len);
+            write_varint_vec(&mut self.runs, head);
+            if short_count == MANY_WORDS {
+                write_varint_vec(&mut self.runs, count);
+            }
+            write_varint_vec(&mut self.runs, span_len);
         }
-        write_varint_vec(&mut self.runs, span_len);
         self.state.start = start_here;
         self.state.word += self.cur_len;
         self.words += self.cur_len;
@@ -568,7 +578,7 @@ impl SpanReader<'_> {
 }
 
 #[inline(always)]
-fn write_varint_buf(buf: &mut [u8; 256], pos: &mut usize, mut value: u64) {
+fn write_varint_buf(buf: &mut [u8], pos: &mut usize, mut value: u64) {
     if value < 0x80 {
         buf[*pos] = value as u8;
         *pos += 1;

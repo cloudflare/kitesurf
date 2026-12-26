@@ -5,10 +5,11 @@
 //! Verifier and swap edge cases that reject malformed chunks without panicking.
 
 use crate::compiler::bytecode::{
-    ChunkBody, ExtOp, InlineCache, Opcode, PrimKind, RETURN_ITER_RESULT, encode_abc, encode_abci,
-    encode_abx, encode_sjx,
+    BinaryConstOp, ChunkBody, ExceptionHandler, ExtOp, InlineCache, Opcode, PrimKind,
+    RETURN_ITER_RESULT, encode_abc, encode_abci, encode_abx, encode_sjx,
 };
 use crate::compiler::{deserialize_chunk, serialize_chunk, verify_chunk};
+use crate::value::Value;
 
 fn returning(code: Vec<u32>) -> ChunkBody {
     ChunkBody {
@@ -324,4 +325,75 @@ fn copy_data_props_verifies_fused_modes_and_rejects_invalid() {
         assert!(verify_chunk(&make(mode, 2)).is_err(), "mode {mode} excl");
     }
     assert!(verify_chunk(&make(6, 0)).is_err());
+}
+
+#[test]
+fn verify_split_handles_63_64_and_512_word_boundaries_and_damage() {
+    let make = |len: usize| {
+        let mut code = vec![encode_abx(Opcode::LoadSmi, 0, 0); len - 1];
+        code.push(encode_abx(Opcode::Return, 0, 0));
+        ChunkBody {
+            max_regs: 1,
+            code: code.into_boxed_slice(),
+            ..ChunkBody::default()
+        }
+    };
+    for len in [63usize, 64, 512] {
+        assert!(verify_chunk(&make(len)).is_ok(), "len {len}");
+    }
+    for len in [63usize, 64] {
+        let binary = |payload: u32, sub: u8, consts: Vec<Value>| {
+            let mut code = vec![encode_abx(Opcode::LoadSmi, 0, 0); len - 3];
+            code.push(encode_abc(Opcode::BinaryConst, 0, 0, sub));
+            code.push(payload);
+            code.push(encode_abx(Opcode::Return, 0, 0));
+            ChunkBody {
+                max_regs: 1,
+                code: code.into_boxed_slice(),
+                consts,
+                ..ChunkBody::default()
+            }
+        };
+        let ok = binary(0, BinaryConstOp::Add as u8, vec![Value::from_i32(1)]);
+        assert!(verify_chunk(&ok).is_ok(), "valid binary len {len}");
+        let mut jump_payload = binary(0, BinaryConstOp::Add as u8, vec![Value::from_i32(1)]);
+        let mut code = jump_payload.code.into_vec();
+        code[0] = encode_sjx(Opcode::Jmp, (len as i32 - 2) - 1);
+        jump_payload.code = code.into_boxed_slice();
+        assert!(
+            verify_chunk(&jump_payload).is_err(),
+            "jump payload len {len}"
+        );
+        let mut jump_oob = make(len);
+        let mut code = jump_oob.code.into_vec();
+        code[0] = encode_sjx(Opcode::Jmp, len as i32);
+        jump_oob.code = code.into_boxed_slice();
+        assert!(verify_chunk(&jump_oob).is_err(), "jump oob len {len}");
+        let mut truncated = make(len);
+        let mut code = truncated.code.into_vec();
+        code[len - 1] = encode_abc(Opcode::BinaryConst, 0, 0, BinaryConstOp::Add as u8);
+        truncated.code = code.into_boxed_slice();
+        assert!(verify_chunk(&truncated).is_err(), "truncated len {len}");
+        let invalid_sub = binary(0, 0x7F, vec![Value::from_i32(1)]);
+        assert!(verify_chunk(&invalid_sub).is_err(), "invalid sub len {len}");
+        let oob_const = binary(0, BinaryConstOp::Add as u8, Vec::new());
+        assert!(verify_chunk(&oob_const).is_err(), "const index len {len}");
+        let mut new_object = make(len);
+        let mut code = new_object.code.into_vec();
+        code[0] = encode_abx(Opcode::NewObject, 0, 5 << 13);
+        new_object.code = code.into_boxed_slice();
+        assert!(verify_chunk(&new_object).is_err(), "new object len {len}");
+        let mut body_start = binary(0, BinaryConstOp::Add as u8, vec![Value::from_i32(1)]);
+        body_start.set_body_start((len - 2) as u32);
+        assert!(verify_chunk(&body_start).is_err(), "body start len {len}");
+        let mut handler = binary(0, BinaryConstOp::Add as u8, vec![Value::from_i32(1)]);
+        handler.set_handlers(Box::from([ExceptionHandler {
+            try_start: (len - 2) as u32,
+            try_end: (len - 1) as u32,
+            handler_pc: (len - 1) as u32,
+            catch_reg: 0,
+            is_finally: false,
+        }]));
+        assert!(verify_chunk(&handler).is_err(), "handler len {len}");
+    }
 }

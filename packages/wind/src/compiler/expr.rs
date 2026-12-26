@@ -755,17 +755,17 @@ impl<'a> Compiler<'a> {
         if op == BinaryOp::Mod && self.emit_mul_mod(dst, left, right, span)? {
             return Ok(());
         }
-        if let Some(imm) = self.add_imm(op, right) {
-            let mark = self.temp_mark();
-            let lreg = self.binary_left_operand(left, right, dst, span)?;
-            self.emit_abci(Opcode::AddIntImm, dst, lreg, imm, span);
-            self.free_temps(mark);
-            return Ok(());
-        }
         if let Some(spec) = binary_const_op(op) {
             if let Some(value) = self.const_expr_value(right) {
                 let mark = self.temp_mark();
                 let lreg = self.binary_left_operand(left, right, dst, span)?;
+                if op == BinaryOp::Add
+                    && let Some(imm) = value.as_i32().and_then(|v| i8::try_from(v).ok())
+                {
+                    self.emit_abci(Opcode::AddIntImm, dst, lreg, imm, span);
+                    self.free_temps(mark);
+                    return Ok(());
+                }
                 let result = self.emit_binary_const(dst, spec, lreg, value, false, span);
                 self.free_temps(mark);
                 return result;

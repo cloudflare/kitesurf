@@ -331,7 +331,7 @@ impl Parser<'_> {
         if no_sub {
             self.bump()?;
         }
-        let mut parts: SmallVec<[TemplatePart; 4]> = SmallVec::new();
+        let mut parts: SmallVec<[TemplatePart; 8]> = SmallVec::new();
         let head = if no_sub { first.span } else { self.bump()? };
         parts.push(TemplatePart::Quasi(self.decode_quasi(head, tagged)?));
         if no_sub {

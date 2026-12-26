@@ -34,6 +34,36 @@ enum ParenArrow {
     Definite,
 }
 
+enum CommentAfterParen {
+    Done(usize),
+    No,
+    Maybe,
+}
+
+#[optimize(size)]
+fn skip_after_paren_comment(bytes: &[u8], pos: usize) -> CommentAfterParen {
+    match bytes.get(pos + 1) {
+        Some(&b'/') => CommentAfterParen::No,
+        Some(&b'*') => {
+            let mut i = pos + 2;
+            while let Some(&c) = bytes.get(i) {
+                if c == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    return CommentAfterParen::Done(i + 2);
+                }
+                if c == b'\n' || c == b'\r' {
+                    return CommentAfterParen::No;
+                }
+                if c >= 0x80 {
+                    return CommentAfterParen::Maybe;
+                }
+                i += 1;
+            }
+            CommentAfterParen::No
+        }
+        _ => CommentAfterParen::No,
+    }
+}
+
 #[optimize(size)]
 fn after_paren_arrow_possible(bytes: &[u8], mut pos: usize) -> ParenArrow {
     while let Some(&w) = bytes.get(pos) {
@@ -47,7 +77,13 @@ fn after_paren_arrow_possible(bytes: &[u8], mut pos: usize) -> ParenArrow {
                     ParenArrow::No
                 };
             }
-            b'/' | b'"' | b'\'' | b'`' | b'\\' | b'#' => return ParenArrow::Maybe,
+            b'/' => match skip_after_paren_comment(bytes, pos) {
+                CommentAfterParen::Done(next) => pos = next,
+                CommentAfterParen::No => return ParenArrow::No,
+                CommentAfterParen::Maybe => return ParenArrow::Maybe,
+            },
+            b'\\' => return ParenArrow::Maybe,
+            b'"' | b'\'' | b'`' | b'#' => return ParenArrow::No,
             w if w >= 0x80 => return ParenArrow::Maybe,
             _ => return ParenArrow::No,
         }
@@ -108,9 +144,12 @@ fn cannot_start_paren_arrow(bytes: &[u8], open: usize) -> bool {
     };
     if matches!(
         first,
-        b'0'..=b'9' | b'"' | b'\'' | b'`' | b'!' | b'~' | b'+' | b'-'
+        b'(' | b'0'..=b'9' | b'"' | b'\'' | b'`' | b'!' | b'~' | b'+' | b'-'
     ) {
         return true;
+    }
+    if !matches!(first, b'f' | b'c' | b'n' | b't' | b'v' | b'd' | b's') {
+        return false;
     }
     let rest = &bytes[pos..];
     for word in PAREN_ARROW_RESERVED {
@@ -446,12 +485,11 @@ mod tests {
     fn nested_paren_arrow_guard_matches_arrows() {
         assert_eq!(possible_at_opens(b"((((x))))"), vec![false; 4]);
         let mut no_arrow = (0, 0);
-        assert!(!paren_arrow_possible(b"((((x))))", 0, &mut no_arrow));
-        assert_eq!(no_arrow, (0, 8));
+        assert!(!paren_arrow_possible(b"(a + (b + (c)))", 0, &mut no_arrow));
+        assert_eq!(no_arrow, (0, 14));
         assert_eq!(possible_at_opens(b"(((a) => a))"), vec![false, false, true]);
         let mut no_arrow = (0, 0);
-        assert!(!paren_arrow_possible(b"((x)) => 1", 1, &mut no_arrow));
-        assert!(paren_arrow_possible(b"((x)) => 1", 0, &mut no_arrow));
+        assert!(!paren_arrow_possible(b"((x)) => 1", 0, &mut no_arrow));
     }
 
     #[test]
@@ -478,6 +516,7 @@ mod tests {
             b"(!x)",
             b"(true)",
             b"(null)",
+            b"((x)) => 1",
         ];
         for source in rejected {
             let mut no_arrow = (0, 0);
@@ -492,7 +531,6 @@ mod tests {
             b"(true$) => 1",
             b"(function\\u0061) => 1",
             b"(/*c*/ a) => 1",
-            b"((x)) => 1",
         ];
         for source in accepted {
             let mut no_arrow = (0, 0);
@@ -514,6 +552,24 @@ mod tests {
         let mut no_arrow = (0, 0);
         assert_eq!(
             paren_arrow_scan(b"(/*c*/ x) => x", 0, &mut no_arrow),
+            ParenArrow::Maybe
+        );
+        for source in [&b"(x) // c\n => 1"[..], b"(x) /*\n*/ => 1"] {
+            let mut no_arrow = (0, 0);
+            assert_eq!(
+                paren_arrow_scan(source, 0, &mut no_arrow),
+                ParenArrow::No,
+                "{source:?}"
+            );
+        }
+        let mut no_arrow = (0, 0);
+        assert_eq!(
+            paren_arrow_scan(b"(x) /* ok */ => 1", 0, &mut no_arrow),
+            ParenArrow::Definite
+        );
+        let mut no_arrow = (0, 0);
+        assert_eq!(
+            paren_arrow_scan(b"(x) /* caf\xc3\xa9 */ => 1", 0, &mut no_arrow),
             ParenArrow::Maybe
         );
         for source in [&b"(x + 1)"[..], b"(function () {})()"] {

@@ -510,8 +510,8 @@ impl<'a> Compiler<'a> {
             ExprKind::Paren { inner } => self.fold_expr_depth(*inner, depth + 1),
             ExprKind::Unary { op, arg } => self.fold_unary(*op, *arg, depth),
             ExprKind::Binary { op, left, right } => {
-                let b = self.fold_expr_depth(*right, depth + 1)?;
                 let a = self.fold_expr_depth(*left, depth + 1)?;
+                let b = self.fold_expr_depth(*right, depth + 1)?;
                 apply_binary_const(*op, &a, &b)
             }
             _ => None,

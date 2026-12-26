@@ -84,7 +84,7 @@ struct Ctx {
 }
 
 #[optimize(size)]
-fn stmt_terminates(a: &AstArena, s: StmtId) -> bool {
+pub(super) fn stmt_terminates(a: &AstArena, s: StmtId) -> bool {
     if s.is_none() {
         return false;
     }

@@ -7,18 +7,22 @@
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::{ExtOp, Opcode, PrimKind, SCOPE_FROM_CLOSURE};
+use crate::compiler::buffers::PendingChunk;
+use crate::compiler::bytecode::{ChunkFlags, ExtOp, Opcode, PrimKind, SCOPE_FROM_CLOSURE};
 use crate::compiler::emit::{Compiler, VirtualRest};
 use crate::compiler::function::{ParamKind, ParamPlan};
+use crate::compiler::module::ModulePart;
 use crate::compiler::scope::{
-    BindingKind, LexDecls, NameList, TRACKED, analyze_params, declare_param_names, early_reads,
-    pattern_names,
+    BindingKind, LexDecls, NameList, TRACKED, analyze_params, collect_block_lexicals,
+    collect_function_vars, declare_param_names, early_reads, pattern_names,
 };
-use crate::error::Span;
+use crate::error::{ErrorKind, Span};
 use crate::parser::PError as JsError;
 use crate::parser::ast::{
     ExprId, ExprKind, FnId, FunctionAst, FunctionBody, LazyBits, MemberProp, PatId, PatKind,
+    Program, StmtKind,
 };
+use crate::value::ChunkId;
 
 /// Every call of the function clears these registers, so there should not be many of them.
 /// Longer argument lists are rare, and still work with an object.
@@ -661,6 +665,125 @@ impl<'a> Compiler<'a> {
 
     fn param_uses_slot(&self, pat: PatId, moved: bool) -> bool {
         !moved && matches!(self.arena.pat(pat).kind, PatKind::Ident(_))
+    }
+    fn compile_root_body(
+        &mut self,
+        program: &Program,
+        module: Option<ModulePart>,
+        strict: bool,
+    ) -> Result<(), JsError> {
+        let name = self.atoms.intern(match module {
+            Some(_) => "module",
+            None => "script",
+        });
+        let strict_flag = strict || program.strict;
+        self.push_func(None, strict_flag, false, name);
+        self.ctx_mut().source_span = Span::new(0, u32::MAX);
+        let mut flags = 0u16;
+        if strict_flag {
+            flags |= ChunkFlags::STRICT;
+        }
+        self.ctx_mut().flags = flags;
+        let scope_idx = self.init_root_scope(0);
+        self.ctx_mut().func_scope = scope_idx;
+        self.bind_local(self.atom_this, BindingKind::Param, 0, 0, false, false)?;
+        if let Some(part) = module {
+            self.compile_module_root(program, part)?;
+        } else {
+            self.compile_script_root(program)?;
+        }
+        Ok(())
+    }
+
+    /// Compiles the root script or module chunk.
+    #[inline(always)]
+    pub(crate) fn compile_root(
+        &mut self,
+        program: &Program,
+        module: Option<ModulePart>,
+        strict: bool,
+    ) -> Result<ChunkId, JsError> {
+        self.compile_root_body(program, module, strict)?;
+        self.finalize_current()
+    }
+
+    #[inline(never)]
+    #[optimize(size)]
+    pub(crate) fn compile_root_pending(
+        &mut self,
+        program: &Program,
+        module: Option<ModulePart>,
+        strict: bool,
+    ) -> Result<Box<PendingChunk>, JsError> {
+        self.compile_root_body(program, module, strict)?;
+        let func = self.funcs.pop().ok_or_else(|| {
+            JsError::new(ErrorKind::InternalError, "missing active compiler frame")
+        })?;
+        self.snapshot_cache.truncate(self.funcs.len());
+        self.cur = func.parent.unwrap_or(0);
+        Ok(Box::new(PendingChunk {
+            func,
+            length: None,
+            pre_ptrs: (0, 0, 0),
+        }))
+    }
+
+    #[inline(always)]
+    fn compile_script_root(&mut self, program: &Program) -> Result<(), JsError> {
+        let arena = self.arena;
+        let stmts = program.statements();
+        let span = Span::new(0, 0);
+        let sloppy = !self.ctx().strict;
+        let hoisted = collect_function_vars(arena, stmts, sloppy);
+        for (atom, kind) in hoisted {
+            if self.local_binding(atom).is_some() {
+                continue;
+            }
+            self.bind_local(atom, kind, 0, 0, false, true)?;
+            let idx = self.chunk_atom_idx(atom)?;
+            let function = u16::from(kind == BindingKind::Function);
+            self.emit_ext(ExtOp::DeclareGlobalVar, function, idx as u32, span);
+        }
+        let lexicals = collect_block_lexicals(arena, stmts);
+        for decl in lexicals {
+            if decl.kind == BindingKind::Function || self.local_binding(decl.atom).is_some() {
+                continue;
+            }
+            self.bind_local(decl.atom, decl.kind, 0, decl.init_pos, false, true)?;
+            let idx = self.chunk_atom_idx(decl.atom)?;
+            let constant = u16::from(decl.kind == BindingKind::Const);
+            self.emit_ext(ExtOp::DeclareGlobalLex, constant, idx as u32, span);
+        }
+        let mut func_decls: SmallVec<[(Atom, FnId); 8]> = SmallVec::new();
+        for &stmt in stmts.iter().rev() {
+            if let StmtKind::FunctionDecl { func } = &arena.stmt(stmt).kind {
+                let node = &arena.functions[func.0 as usize];
+                if let Some(atom) = node.name
+                    && !func_decls.iter().any(|&(name, _)| name == atom)
+                {
+                    func_decls.push((atom, *func));
+                }
+            }
+        }
+        for (atom, func_id) in func_decls.into_iter().rev() {
+            self.emit_hoisted_global_function(atom, func_id, span)?;
+        }
+        self.compile_completion_body(stmts)
+    }
+
+    fn emit_hoisted_global_function(
+        &mut self,
+        atom: Atom,
+        func_id: FnId,
+        span: Span,
+    ) -> Result<(), JsError> {
+        let mark = self.temp_mark();
+        let tmp = self.alloc_temp(span)?;
+        self.compile_closure_into(func_id, tmp, span)?;
+        let idx = self.chunk_atom_idx(atom)?;
+        self.emit_ext(ExtOp::SetGlobalIc, tmp as u16, idx as u32, span);
+        self.free_temps(mark);
+        Ok(())
     }
 }
 
