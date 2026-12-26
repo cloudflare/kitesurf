@@ -29,18 +29,6 @@ pub(super) enum FastError {
     Error(JsError),
 }
 
-pub(super) const DIGITS2: &[u8; 200] = b"\
-00010203040506070809\
-10111213141516171819\
-20212223242526272829\
-30313233343536373839\
-40414243444546474849\
-50515253545556575859\
-60616263646566676869\
-70717273747576777879\
-80818283848586878889\
-90919293949596979899";
-
 pub(super) struct AsciiIndent {
     pub(super) gap_len: u8,
     pub(super) buf: [u8; 64],
@@ -327,54 +315,16 @@ impl Serializer<'_> {
         }
     }
 
-    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[inline]
     pub(super) fn push_i32(&mut self, value: i32) {
-        if (0..10).contains(&value) {
-            self.out.push_ascii_byte(b'0' + value as u8);
+        if let Some((cur, pos)) = self.out.ensure_ascii_room(12) {
+            let end = super::buf::write_i32_to_buf(cur, pos, value);
+            self.out.set_pos(end);
             return;
         }
-        if (10..100).contains(&value) {
-            let index = (value as usize) * 2;
-            self.out.push_ascii(&DIGITS2[index..index + 2]);
-            return;
-        }
-        if (100..1000).contains(&value) {
-            let hi = (value / 100) as u8;
-            let rest = (value % 100) as usize * 2;
-            let bytes = [b'0' + hi, DIGITS2[rest], DIGITS2[rest + 1]];
-            self.out.push_ascii(&bytes);
-            return;
-        }
-        self.push_i32_rest(value);
-    }
-
-    #[inline(never)]
-    fn push_i32_rest(&mut self, value: i32) {
-        let mut buf = [0u8; 12];
-        let negative = value < 0;
-        let mut n = value.unsigned_abs();
-        let mut pos = buf.len();
-        while n >= 100 {
-            let rem = (n % 100) as usize * 2;
-            pos -= 2;
-            buf[pos] = DIGITS2[rem];
-            buf[pos + 1] = DIGITS2[rem + 1];
-            n /= 100;
-        }
-        if n >= 10 {
-            let rem = n as usize * 2;
-            pos -= 2;
-            buf[pos] = DIGITS2[rem];
-            buf[pos + 1] = DIGITS2[rem + 1];
-        } else {
-            pos -= 1;
-            buf[pos] = b'0' + n as u8;
-        }
-        if negative {
-            pos -= 1;
-            buf[pos] = b'-';
-        }
-        self.out.push_ascii(&buf[pos..]);
+        let mut buffer = [0u8; 12];
+        let end = super::buf::write_i32_to_buf(&mut buffer, 0, value);
+        self.out.push_ascii(&buffer[..end]);
     }
 
     #[inline]

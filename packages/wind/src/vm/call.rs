@@ -17,6 +17,7 @@ mod spread;
 mod super_call;
 mod trap;
 pub(crate) use cache::{CallCache, PairPtr};
+pub(crate) use spread::copy_elements_to_regs;
 use smallvec::SmallVec;
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
 use crate::compiler::bytecode::{

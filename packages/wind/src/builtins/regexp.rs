@@ -103,7 +103,7 @@ fn data_prop(vm: &mut Vm, host: H<'_>, target: V, name: &str, value: V) -> R<()>
     Ok(())
 }
 #[rustfmt::skip]
-fn is_regexp(vm: &mut Vm, host: H<'_>, value: V) -> R<bool> {
+pub(crate) fn is_regexp(vm: &mut Vm, host: H<'_>, value: V) -> R<bool> {
     let Some(id) = value.as_object() else { return Ok(false); };
     let matcher = sym_prop(vm, host, value, SYMBOL_MATCH)?;
     if !matcher.is_undefined() { return Ok(to_bool(vm, matcher)); }

@@ -221,20 +221,34 @@ pub(crate) fn sign_extend_24(value: u32) -> i64 {
 #[inline(never)]
 pub(crate) fn new_object(vm: &mut Vm, bx: u16) -> Value {
     let class = SlabClass::from_u8((bx >> 13) as u8).unwrap_or(SlabClass::Class0);
-    let shape = ShapeId(u32::from(bx & 0x0FFF));
-    if shape == ShapeId::EMPTY {
+    let low = bx & crate::heap::NEW_OBJECT_LOW_MASK;
+    let presized = bx & crate::heap::NEW_OBJECT_LEARN != 0;
+    let shape = if presized {
+        ShapeId::EMPTY
+    } else {
+        ShapeId(u32::from(low))
+    };
+    let id = if shape == ShapeId::EMPTY {
         #[cfg(not(feature = "gc_zeal"))]
-        return Value::from_object(
-            vm.heap
-                .alloc_ordinary_empty_fast(class, vm.intrinsics.object_proto),
-        );
+        let id = vm
+            .heap
+            .alloc_ordinary_empty_fast(class, vm.intrinsics.object_proto);
         #[cfg(feature = "gc_zeal")]
-        return Value::from_object(vm.alloc_ordinary_empty(class, vm.intrinsics.object_proto));
+        let id = vm.alloc_ordinary_empty(class, vm.intrinsics.object_proto);
+        id
+    } else {
+        let mut header = ObjHeader::new(ObjectKind::Ordinary);
+        header.shape = shape;
+        header.proto = vm.intrinsics.object_proto;
+        vm.rooted_alloc_object(class, header)
+    };
+    if presized {
+        let inline = usize::from(vm.heap.inline_cap(id));
+        if usize::from(low) > inline {
+            let _ = vm.heap.reserve_outside_exact(id, usize::from(low) - inline);
+        }
     }
-    let mut header = ObjHeader::new(ObjectKind::Ordinary);
-    header.shape = shape;
-    header.proto = vm.intrinsics.object_proto;
-    Value::from_object(vm.rooted_alloc_object(class, header))
+    Value::from_object(id)
 }
 
 /// Result of one `run_u32` invocation.
@@ -410,6 +424,8 @@ pub struct Vm {
     pub tier_up_yields: u32,
     pub(crate) iterators: Vec<Option<iter::IteratorState>>,
     pub(crate) proto_cache: ic::ProtoCache,
+    /// Direct-mapped megamorphic own-data-slot cache: `(shape, atom, slot + 1)`.
+    pub(crate) read_cache: Option<Box<[(u32, u32, u32); 256]>>,
     name_lists: name_lists::NameLists,
     constructor_shapes: instance_of::ConstructorShapes,
     pub(crate) type_names: [Option<Value>; ops::TYPE_NAMES.len()],
@@ -500,6 +516,7 @@ impl Vm {
             tier_up_yields: 0,
             iterators: Vec::new(),
             proto_cache: ic::ProtoCache::new(),
+            read_cache: None,
             name_lists: name_lists::NameLists::new(),
             constructor_shapes: instance_of::ConstructorShapes::default(),
             type_names: [None; ops::TYPE_NAMES.len()],

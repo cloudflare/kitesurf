@@ -372,6 +372,13 @@ pub(super) fn run_shortcut(
         let resume_pc = (site_bits >> 32) as u32;
         return call_next_packed(vm, host, window, argc, resume_pc);
     }
+    if Shortcut::is_map(shortcut.0) {
+        let packed_sc = u32::from(argc) | (shortcut.0 << 8);
+        let val = super::call_map_slot(vm, arg_window as u32, packed_sc);
+        if !val.is_empty() {
+            return val.to_bits();
+        }
+    }
     if shortcut.0 >= Shortcut::BIND.0 && shortcut.0 & SHORTCUT_DIRECT == 0 {
         if shortcut == Shortcut::OBJECT_GET_PROTOTYPE_OF {
             return get_prototype_of_shortcut(vm, first).to_bits();

@@ -50,6 +50,31 @@ fn fill_undefined(vm: &mut Vm, dst: usize, count: usize) {
     }
 }
 
+fn fill_unpacked<T>(
+    vm: &mut Vm,
+    dst: usize,
+    count: usize,
+    mut next: impl FnMut(&mut Vm, usize) -> Result<Option<T>, JsError>,
+    mut map: impl FnMut(&mut Vm, T) -> Value,
+) -> Result<bool, JsError> {
+    let mut exhausted = false;
+    for i in 0..count {
+        let value = if exhausted {
+            Value::UNDEFINED
+        } else {
+            match next(vm, i)? {
+                Some(item) => map(vm, item),
+                None => {
+                    exhausted = true;
+                    Value::UNDEFINED
+                }
+            }
+        };
+        vm.regs[dst + i] = value;
+    }
+    Ok(exhausted)
+}
+
 fn unpack_string(vm: &mut Vm, source: Value, id: StringId, dst: usize, count: usize) -> bool {
     if !string_is_intact(vm) {
         return false;
@@ -108,22 +133,19 @@ fn unpack_map(
     with_roots(vm, |vm| {
         vm.root_temp(source);
         let mut cursor = 0u64;
-        let mut exhausted = false;
-        for i in 0..count {
-            let entry = if exhausted {
-                None
-            } else {
-                collections::keyed::next_entry::<(Value, Value)>(vm, payload, &mut cursor)
-            };
-            let value = match entry {
-                Some((key, val)) => pair_array(vm, key, val),
-                None => {
-                    exhausted = true;
-                    Value::UNDEFINED
-                }
-            };
-            vm.regs[dst + i] = value;
-        }
+        fill_unpacked(
+            vm,
+            dst,
+            count,
+            |vm, _| {
+                Ok::<_, JsError>(collections::keyed::next_entry::<(Value, Value)>(
+                    vm,
+                    payload,
+                    &mut cursor,
+                ))
+            },
+            |vm, (key, val)| pair_array(vm, key, val),
+        )?;
         Ok(true)
     })
 }
@@ -156,21 +178,13 @@ fn unpack_typed_array(
     }
     with_roots(vm, |vm| {
         vm.root_temp(source);
-        let mut exhausted = false;
-        for i in 0..count {
-            let value = if exhausted {
-                Value::UNDEFINED
-            } else {
-                match typed_array_item(vm, source, i as i32)? {
-                    Some(value) => value,
-                    None => {
-                        exhausted = true;
-                        Value::UNDEFINED
-                    }
-                }
-            };
-            vm.regs[dst + i] = value;
-        }
+        fill_unpacked(
+            vm,
+            dst,
+            count,
+            |vm, i| typed_array_item(vm, source, i as i32),
+            |_vm, value| value,
+        )?;
         Ok(true)
     })
 }
@@ -213,21 +227,13 @@ fn unpack_array(
     }
     with_roots(vm, |vm| {
         vm.root_temp(source);
-        let mut exhausted = false;
-        for i in 0..count {
-            let value = if exhausted {
-                Value::UNDEFINED
-            } else {
-                match array_item(vm, host, source, i as i32)? {
-                    Some(value) => value,
-                    None => {
-                        exhausted = true;
-                        Value::UNDEFINED
-                    }
-                }
-            };
-            vm.regs[dst + i] = value;
-        }
+        fill_unpacked(
+            vm,
+            dst,
+            count,
+            |vm, i| array_item(vm, host, source, i as i32),
+            |_vm, value| value,
+        )?;
         Ok(true)
     })
 }
@@ -372,22 +378,19 @@ fn unpack_map_iterator(
     let payload = vm.heap.header(target).payload as u32;
     with_roots(vm, |vm| {
         vm.root_temp(source);
-        let mut exhausted = false;
-        for i in 0..count {
-            let entry = if exhausted {
-                None
-            } else {
-                collections::keyed::next_entry::<(Value, Value)>(vm, payload, &mut cursor)
-            };
-            let value = match entry {
-                Some((key, val)) => map_item(vm, kind, key, val),
-                None => {
-                    exhausted = true;
-                    Value::UNDEFINED
-                }
-            };
-            vm.regs[dst + i] = value;
-        }
+        let exhausted = fill_unpacked(
+            vm,
+            dst,
+            count,
+            |vm, _| {
+                Ok::<_, JsError>(collections::keyed::next_entry::<(Value, Value)>(
+                    vm,
+                    payload,
+                    &mut cursor,
+                ))
+            },
+            |vm, (key, val)| map_item(vm, kind, key, val),
+        )?;
         let next = if exhausted {
             Value::UNDEFINED
         } else {
@@ -430,22 +433,19 @@ fn unpack_set_iterator(
     let payload = vm.heap.header(target).payload as u32;
     with_roots(vm, |vm| {
         vm.root_temp(source);
-        let mut exhausted = false;
-        for i in 0..count {
-            let entry = if exhausted {
-                None
-            } else {
-                collections::keyed::next_entry::<Value>(vm, payload, &mut cursor)
-            };
-            let value = match entry {
-                Some(item) => set_item(vm, kind, item),
-                None => {
-                    exhausted = true;
-                    Value::UNDEFINED
-                }
-            };
-            vm.regs[dst + i] = value;
-        }
+        let exhausted = fill_unpacked(
+            vm,
+            dst,
+            count,
+            |vm, _| {
+                Ok::<_, JsError>(collections::keyed::next_entry::<Value>(
+                    vm,
+                    payload,
+                    &mut cursor,
+                ))
+            },
+            |vm, item| set_item(vm, kind, item),
+        )?;
         let next = if exhausted {
             Value::UNDEFINED
         } else {
@@ -501,15 +501,16 @@ fn unpack_array_iterator(
     };
     with_roots(vm, |vm| {
         vm.root_temp(source);
-        for i in 0..count {
-            let pos = index as usize + i;
-            let value = if pos >= len {
-                Value::UNDEFINED
-            } else {
-                array_iter_item(vm, target_id, target_header.kind, kind, pos)
-            };
-            vm.regs[dst + i] = value;
-        }
+        fill_unpacked(
+            vm,
+            dst,
+            count,
+            |_vm, i| {
+                let pos = index as usize + i;
+                Ok::<_, JsError>((pos < len).then_some(pos))
+            },
+            |vm, pos| array_iter_item(vm, target_id, target_header.kind, kind, pos),
+        )?;
         let new_index = index + count as i32;
         vm.heap
             .set_inline_primitive(id, 1, Value::from_i32(new_index));

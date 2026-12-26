@@ -8,7 +8,7 @@ use core::cmp::Ordering;
 
 use super::*;
 use crate::builtins::convert::to_string_value;
-use crate::builtins::sort::{power_sort_steps, power_sort_values};
+use crate::builtins::sort::{OrderStep, power_sort_values};
 use crate::value::StringId;
 
 pub(super) fn sort_generic(
@@ -188,20 +188,21 @@ pub(super) fn sort_defined_values(
 fn sort_with_callback_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    values: &mut [Value],
+    values: &mut Vec<Value>,
     comparator: Value,
 ) -> R<()> {
     let this = Value::UNDEFINED;
     with_callback(vm, host, comparator, this, |vm, host, comparator| {
         let mut error = None;
-        let sorted = power_sort_steps(values, |left, right| {
-            comparator.order_step(vm, host, left, right, &mut error)
-        });
-        if sorted {
-            Ok(())
-        } else {
-            Err(error.unwrap_or_else(|| err(ErrorKind::InternalError, "sort comparator failed")))
-        }
+        power_sort_values(values, |left, right| {
+            match comparator.order_step(vm, host, left, right, &mut error) {
+                OrderStep::Less => Ok(Ordering::Less),
+                OrderStep::NotLess => Ok(Ordering::Greater),
+                OrderStep::Error => Err(error
+                    .take()
+                    .unwrap_or_else(|| err(ErrorKind::InternalError, "sort comparator failed"))),
+            }
+        })
     })
 }
 

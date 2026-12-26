@@ -18,6 +18,30 @@ use super::{header_word, proto_cache};
 
 const FAST_NATIVE_GETTER: u32 = 1;
 const FAST_DV_BYTE_LENGTH: u32 = 2;
+const READ_CACHE_LEN: usize = 256;
+
+#[inline(always)]
+fn read_cache_index(shape: ShapeId, atom: Atom) -> usize {
+    ((shape.0 ^ atom.0.wrapping_mul(0x9E37_79B1)) as usize) & (READ_CACHE_LEN - 1)
+}
+
+/// Probes the direct-mapped own-data-slot cache. Shapes live forever, so a hit stays valid.
+#[inline(always)]
+fn probe_read_cache(vm: &Vm, shape: ShapeId, atom: Atom) -> Option<u16> {
+    let entries = vm.read_cache.as_deref()?;
+    let (cached_shape, cached_atom, slot) = entries[read_cache_index(shape, atom)];
+    if cached_shape != shape.0 || cached_atom != atom.0 || slot == 0 {
+        return None;
+    }
+    u16::try_from(slot - 1).ok()
+}
+
+fn remember_read_cache(vm: &mut Vm, shape: ShapeId, atom: Atom, slot: u16) {
+    let entries = vm
+        .read_cache
+        .get_or_insert_with(|| Box::new([(0, 0, 0); READ_CACHE_LEN]));
+    entries[read_cache_index(shape, atom)] = (shape.0, atom.0, u32::from(slot) + 1);
+}
 
 /// Every typed array has its length in its view when its lookup reaches the original getter.
 /// Callers have checked its shape, which would show a property of that name.
@@ -234,9 +258,15 @@ pub(super) fn find_by_name(vm: &mut Vm, cells: *mut u64, id: ObjectId, atom: Ato
         return Value::EMPTY;
     }
     if shape.is_dynamic() && atom != vm.atom_prototype {
+        if let Some(slot) = probe_read_cache(vm, shape, atom) {
+            return super::own_value(vm, cells, id, word3, u32::from(slot));
+        }
         if let Some(slot) = proto_cache::place_inline(vm, shape, atom) {
             if slot.flags.is_accessor() {
                 return Value::EMPTY;
+            }
+            if kind_raw == ObjectKind::Ordinary as u64 {
+                remember_read_cache(vm, shape, atom, slot.offset);
             }
             let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
             return super::own_value(vm, cells, id, word3, u32::from(slot.offset));

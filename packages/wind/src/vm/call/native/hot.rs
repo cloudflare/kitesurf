@@ -7,7 +7,7 @@
 
 use crate::builtins::array_ops::{IndexEqMode, search_shortcut_fwd};
 use crate::builtins::collections::{keyed, weak};
-use crate::builtins::{date_math, math_ops};
+use crate::builtins::{date_math, math_ops, number_ops};
 use crate::heap::ObjectKind;
 use crate::host::HostHooks;
 use crate::string::{BUFFER_PARENT, JsStringData};
@@ -442,16 +442,22 @@ fn call_forward_hot(vm: &mut Vm, callee: Value, window: usize, argc: u8) -> Opti
 }
 
 #[inline(always)]
-fn global_num_pred(is_nan: bool, first: Value) -> HotOutcome {
-    let result = if first.is_undefined() {
-        is_nan
+fn global_num_pred(vm: &Vm, is_nan: bool, first: Value) -> HotOutcome {
+    let number = if first.is_undefined() {
+        f64::NAN
     } else if first.is_i32() || first.is_bool() || first.is_null() {
-        !is_nan
+        0.0
     } else if first.is_f64() {
-        let n = first.as_f64_unchecked();
-        if is_nan { n.is_nan() } else { n.is_finite() }
+        first.as_f64_unchecked()
+    } else if let Some(id) = first.as_string() {
+        vm.heap.strings.with_text(id, number_ops::string_to_number)
     } else {
         return HotOutcome::Fallback;
+    };
+    let result = if is_nan {
+        number.is_nan()
+    } else {
+        number.is_finite()
     };
     HotOutcome::Done(Packed::from_bits(bool_value(result).to_bits()))
 }
@@ -602,8 +608,8 @@ pub(in crate::vm::call) fn run_hot(
                 IndexEqMode::SameValueZero,
             ))
         }
-        Shortcut::GLOBAL_IS_NAN => global_num_pred(true, arg_or_undef(vm, window, argc)),
-        Shortcut::GLOBAL_IS_FINITE => global_num_pred(false, arg_or_undef(vm, window, argc)),
+        Shortcut::GLOBAL_IS_NAN => global_num_pred(vm, true, arg_or_undef(vm, window, argc)),
+        Shortcut::GLOBAL_IS_FINITE => global_num_pred(vm, false, arg_or_undef(vm, window, argc)),
         Shortcut::PARSE_INT => {
             let Some(first) = read_arg1(vm, window, argc) else {
                 return HotOutcome::Done(Packed::from_bits(Value::from_f64(f64::NAN).to_bits()));

@@ -949,11 +949,7 @@ impl<'a> Compiler<'a> {
         if !derived && !fields.is_empty() {
             self.emit_instance_fields(fields, span)?;
         }
-        let mark = self.temp_mark();
-        let dst = self.alloc_temp(span)?;
-        self.emit_undefined(dst, span);
-        self.emit_abx(Opcode::Return, dst, 0, span);
-        self.free_temps(mark);
+        self.emit_abx(Opcode::Return, 0, RETURN_UNDEFINED, span);
         self.finalize_current()
     }
 

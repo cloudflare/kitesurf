@@ -11,9 +11,12 @@ use super::{Heap, SLAB_CLASSES, SlabClass};
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 use crate::vm::CallFrame;
 
-/// Marks a `NewObject` operand whose literal site is still sampling final sizes.
-/// Cleared when the instruction is patched in place to its learned slab class.
+/// Marks a `NewObject` operand that samples final sizes, or presizes a literal when the
+/// low 12 bits hold a property count. Cleared when the instruction is patched in place.
 pub(crate) const NEW_OBJECT_LEARN: u16 = 1 << 12;
+
+/// Low 12 bits of `NewObject`: template shape, or property count with `NEW_OBJECT_LEARN`.
+pub(crate) const NEW_OBJECT_LOW_MASK: u16 = 0x0FFF;
 
 const SAMPLES: u8 = 8;
 const MAX_SITES: usize = 2048;
@@ -307,6 +310,22 @@ mod tests {
         assert_eq!(decode_bx(word) & NEW_OBJECT_LEARN, 0);
         assert_eq!(decode_bx(word) >> 13, 0);
         assert!(engine.realm().vm.heap.literal_sites.is_none());
+    }
+
+    #[test]
+    fn large_literal_presizes_outside_buffer_once() {
+        let mut engine = Engine::new().expect("engine");
+        let props = (0..30)
+            .map(|i| format!("p{i}:{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        engine
+            .eval_script(&format!("globalThis.big = {{{props}}};"))
+            .expect("script");
+        let id = object(&mut engine, "big");
+        let heap = &engine.realm().vm.heap;
+        assert_eq!(heap.inline_cap(id), 8);
+        assert_eq!(heap.outside_room(id), 24);
     }
 
     #[test]

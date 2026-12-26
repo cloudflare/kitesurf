@@ -12,6 +12,7 @@ impl Clone for Vm {
     fn clone(&self) -> Self {
         Self {
             call_cache: self.call_cache.clone(),
+            read_cache: None,
             heap: self.heap.clone(),
             atoms: self.atoms.clone(),
             pinned_atoms_end: self.pinned_atoms_end,

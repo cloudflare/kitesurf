@@ -127,7 +127,7 @@ fn unit_index(this: Value, args: &[Value]) -> Option<(StringId, u32)> {
     Some((this.as_string()?, arg(args, 0).as_i32()? as u32))
 }
 fn reject_regexp(vm: &mut Vm, host: Host<'_>, value: Value) -> R<()> {
-    if extra::is_regexp(vm, host, value)? {
+    if super::regexp::is_regexp(vm, host, value)? {
         return Err(err(ErrorKind::TypeError, "argument must not be a RegExp"));
     }
     Ok(())

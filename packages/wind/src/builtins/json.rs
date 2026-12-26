@@ -155,11 +155,6 @@ pub(crate) fn delete_json_property(
 }
 
 #[optimize(size)]
-fn validate_raw_json(text: &str) -> R<()> {
-    validate_json_primitive(text)
-}
-
-#[optimize(size)]
 fn raw_json_native(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -167,7 +162,7 @@ fn raw_json_native(
     args: &[Value],
 ) -> R<Value> {
     let text_id = to_str(vm, host, arg(args, 0))?;
-    validate_raw_json(&vm.heap.strings.to_rust_string_lossy(text_id))?;
+    validate_json_primitive(&vm.heap.strings.to_rust_string_lossy(text_id))?;
     let text_value = Value::from_string(text_id);
     with_roots(vm, |vm| {
         vm.root_temp(text_value);

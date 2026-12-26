@@ -896,6 +896,25 @@ pub(super) fn exec_ascii_cached(
             entry.used = *tick;
         }
         let (fuel_val, rem_val) = (*fuel, *rem);
+        if let Some(fast) = entry.compiled.fast_ascii()
+            && fast.supports_capture_free()
+        {
+            let bytes = text.as_bytes();
+            let from = start as usize;
+            let scanned = bytes.len().saturating_sub(from);
+            if fuel_val != u64::MAX
+                && !crate::vm::apply_regex_fuel(fuel, rem, fuel_val, rem_val, scanned.max(1) as u64)
+            {
+                return ASCII_EXHAUSTED;
+            }
+            if !scratch.captures().is_empty() {
+                *scratch = regress::MatchScratch::default();
+            }
+            let Some(range) = fast.find_first(bytes, from) else {
+                return ASCII_NO_MATCH;
+            };
+            return (range.start as u64) | ((range.end as u64) << 32);
+        }
         let limit = crate::vm::regex_budget_of(fuel_val, rem_val);
         let (found, used, exhausted) = entry
             .compiled

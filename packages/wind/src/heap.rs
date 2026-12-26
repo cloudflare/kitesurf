@@ -53,7 +53,7 @@ pub use room::{
 pub(crate) use room::try_alloc_zeroed_bytes;
 pub(crate) use trace::{Edges, Trace};
 pub(crate) use trim::{trim_list, trim_map};
-pub(crate) use literal_sites::NEW_OBJECT_LEARN;
+pub(crate) use literal_sites::{NEW_OBJECT_LEARN, NEW_OBJECT_LOW_MASK};
 pub use header::{
     FLAG_CALLABLE, FLAG_CTOR, FLAG_DYNAMIC_CTOR, FLAG_ERROR, FLAG_EXOTIC, FLAG_EXTENSIBLE,
     FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, FLAG_TRACE, ObjHeader, ObjectKind,

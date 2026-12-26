@@ -51,11 +51,7 @@ impl<'a> Compiler<'a> {
             let items = self.collect_module_items(program);
             self.compile_module_items_with_using(&items, default_atom)?;
         }
-        let mark = self.temp_mark();
-        let dst = self.alloc_temp(span)?;
-        self.emit_undefined(dst, span);
-        self.emit_abx(Opcode::Return, dst, 0, span);
-        self.free_temps(mark);
+        self.emit_abx(Opcode::Return, 0, RETURN_UNDEFINED, span);
         Ok(())
     }
 
@@ -691,8 +687,15 @@ impl<'a> Compiler<'a> {
             self.free_temps(mark);
             rest
         } else {
+            let presize = (9..=0x0FFF).contains(&key_count);
+            let count = if presize { key_count as u16 } else { 0 };
             let learn = u16::from(key_count <= 2) * crate::heap::NEW_OBJECT_LEARN;
-            self.emit_abx(Opcode::NewObject, dst, (class << 13) | learn, span);
+            let flag = if presize {
+                crate::heap::NEW_OBJECT_LEARN
+            } else {
+                learn
+            };
+            self.emit_abx(Opcode::NewObject, dst, (class << 13) | flag | count, span);
             entries
         };
         for &prop_id in entries {
@@ -741,7 +744,7 @@ impl<'a> Compiler<'a> {
         key: PropKey,
         kind: MethodKind,
     ) -> Result<Option<Atom>, JsError> {
-        let Some(atom) = self.prop_key_atom(key)? else {
+        let Some(atom) = self.pat_key_atom(key)? else {
             return Ok(None);
         };
         let name = match kind {
@@ -790,22 +793,6 @@ impl<'a> Compiler<'a> {
                 result
             }
         }
-    }
-
-    #[optimize(size)]
-    fn prop_key_atom(&mut self, key: PropKey) -> Result<Option<Atom>, JsError> {
-        Ok(match key {
-            PropKey::Ident(atom) | PropKey::Private(atom) => Some(atom),
-            PropKey::String(id) => {
-                let text = self.strings.name(id);
-                Some(self.atoms.intern(&text))
-            }
-            PropKey::Number(n) => {
-                let text = crate::builtins::number_ops::number_to_string(n, 10);
-                Some(self.atoms.intern(&text))
-            }
-            PropKey::Computed(_) => None,
-        })
     }
 
     #[optimize(size)]
@@ -859,7 +846,7 @@ impl<'a> Compiler<'a> {
             return Ok(());
         }
         let atom = self
-            .prop_key_atom(key)?
+            .pat_key_atom(key)?
             .ok_or_else(|| JsError::new(crate::error::ErrorKind::InternalError, "computed key"))?;
         let mark = self.temp_mark();
         let is_proto = !shorthand && self.atoms.resolve(atom) == Some("__proto__");
@@ -933,7 +920,7 @@ impl<'a> Compiler<'a> {
             return result;
         }
         let atom = self
-            .prop_key_atom(key)?
+            .pat_key_atom(key)?
             .ok_or_else(|| JsError::new(crate::error::ErrorKind::InternalError, "computed key"))?;
         let op = match kind {
             MethodKind::Get => ExtOp::DefineGetter,

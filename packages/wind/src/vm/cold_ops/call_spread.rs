@@ -4,7 +4,7 @@
 
 //! Spread and holder-array calls.
 
-use super::super::call::{call_ic, construct_ic};
+use super::super::call::{call_ic, construct_ic, copy_elements_to_regs};
 use super::super::{ExtOutcome, iter};
 use super::{ExtArgs, Step, holder_array_values, read_reg, set_dest};
 use crate::compiler::bytecode::{SPREAD_REST_MODE, SPREAD_TAIL_MODE};
@@ -74,7 +74,9 @@ fn call_spread_tail(
         if first + total <= usize::from(u8::MAX) {
             iter::charge_dense_spread(vm, total)?;
             vm.claim_registers(base + first + total);
-            if len > 0 {
+            if len > 0
+                && let Some(elements) = elements
+            {
                 copy_elements_to_regs(vm, elements, base + first + prefix, len as usize);
             }
             return Ok(dispatch_window(
@@ -360,7 +362,9 @@ fn try_spread_plain(
     let mut cursor = first;
     for (elements, len) in parts.into_iter().take(count) {
         if len > 0 {
-            copy_elements_to_regs(vm, elements, base + cursor, len as usize);
+            if let Some(elements) = elements {
+                copy_elements_to_regs(vm, elements, base + cursor, len as usize);
+            }
             cursor += len as usize;
         }
     }
@@ -373,49 +377,6 @@ fn try_spread_plain(
         construct,
         instr_pc,
     )))
-}
-
-fn copy_elements_to_regs(vm: &mut Vm, elements: Option<ElementsId>, dst: usize, len: usize) {
-    let Some(elements) = elements else {
-        return;
-    };
-    let Some(kind) = vm.heap.elements.get(elements) else {
-        return;
-    };
-    let Some(slots) = vm.regs.get_mut(dst..dst + len) else {
-        return;
-    };
-    match kind {
-        ElementsKind::PackedI32(items) => {
-            for (slot, &item) in slots.iter_mut().zip(items.iter()) {
-                *slot = Value::from_i32(item);
-            }
-        }
-        ElementsKind::PackedF64(items) => {
-            for (slot, &item) in slots.iter_mut().zip(items.iter()) {
-                *slot = Value::from_f64(item);
-            }
-        }
-        ElementsKind::PackedValues(items) => {
-            for (slot, &item) in slots.iter_mut().zip(items.iter()) {
-                *slot = item;
-            }
-        }
-        ElementsKind::InlineI32 { len, data } => {
-            for (slot, &item) in slots
-                .iter_mut()
-                .zip(ElementsKind::inline_i32_slice(*len, data))
-            {
-                *slot = Value::from_i32(item);
-            }
-        }
-        ElementsKind::InlineValue(item) => {
-            if let Some(slot) = slots.first_mut() {
-                *slot = *item;
-            }
-        }
-        ElementsKind::Empty | ElementsKind::Sparse(_) => {}
-    }
 }
 
 #[cfg(test)]

@@ -4,7 +4,9 @@
 
 use smallvec::SmallVec;
 
-use super::stringify::{DIGITS2, push_ascii_escape, push_control_escape};
+use super::stringify::{push_ascii_escape, push_control_escape};
+
+const DIGITS2: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
 use super::{Ctx, scan_ascii_stop_ascii, short_ascii_clean};
 use crate::heap::{FLAG_CALLABLE, ObjHeader, ObjectKind};
 use crate::string::{StringArena, copy_slice_no_bulk, copy_up_to_8};

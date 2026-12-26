@@ -21,7 +21,7 @@ use super::meta::{
 };
 use super::object::{b, define_data};
 use super::symbol::{SYMBOL_ITERATOR, SYMBOL_TO_STRING_TAG};
-use super::typed_array_ops::TypedArrayKind as Kind;
+use super::typed_array_ops::{KIND_TABLE, TypedArrayKind as Kind};
 use crate::atom::Atom;
 use crate::shape::PropertyFlags;
 use crate::builtins::{R, arg, ctor, method, set_prop, sval, to_bool, to_text, with_roots};
@@ -41,29 +41,6 @@ const METHOD_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags:
 
 const DETACHED: &str = "detached ArrayBuffer";
 
-/// Constructor name and kind for each typed array, in installation order.
-const KIND_SPECS: [(&str, Kind); 12] = [
-    ("Int8Array", Kind::Int8),
-    ("Uint8Array", Kind::Uint8),
-    ("Uint8ClampedArray", Kind::Uint8Clamped),
-    ("Int16Array", Kind::Int16),
-    ("Uint16Array", Kind::Uint16),
-    ("Int32Array", Kind::Int32),
-    ("Uint32Array", Kind::Uint32),
-    ("Float16Array", Kind::Float16),
-    ("Float32Array", Kind::Float32),
-    ("Float64Array", Kind::Float64),
-    ("BigInt64Array", Kind::BigInt64),
-    ("BigUint64Array", Kind::BigUint64),
-];
-
-fn kind_name(kind: Kind) -> &'static str {
-    KIND_SPECS
-        .iter()
-        .find(|spec| spec.1 == kind)
-        .map_or("", |spec| spec.0)
-}
-
 fn ta_intrinsic_ctor(_vm: &mut Vm, _: HostRef<'_>, _: Value, _: &[Value]) -> R<Value> {
     Err(te("%TypedArray% is not directly constructible"))
 }
@@ -80,7 +57,7 @@ fn ta_to_string_tag(vm: &mut Vm, _: HostRef<'_>, this: Value, _: &[Value]) -> R<
         return Ok(Value::UNDEFINED);
     };
     match Kind::from_code(view.kind) {
-        Some(kind) => Ok(sval(vm, kind_name(kind))),
+        Some(kind) => Ok(sval(vm, kind.name())),
         None => Ok(Value::UNDEFINED),
     }
 }
@@ -602,10 +579,10 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
 
     let mut protos = [None; 12];
     let mut ctors = [None; 12];
-    for (name, kind) in KIND_SPECS {
-        let (proto, ctor) = install_ta_ctor(vm, &mut host, name, kind, ta_proto, ta_ctor);
-        protos[kind.code() as usize] = Some(proto);
-        ctors[kind.code() as usize] = ctor;
+    for meta in KIND_TABLE {
+        let (proto, ctor) = install_ta_ctor(vm, &mut host, meta.name, meta.kind, ta_proto, ta_ctor);
+        protos[meta.kind.code() as usize] = Some(proto);
+        ctors[meta.kind.code() as usize] = ctor;
     }
 
     let dv_proto = install_data_view(vm, &mut host, object_proto);

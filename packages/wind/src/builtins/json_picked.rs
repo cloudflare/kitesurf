@@ -5,7 +5,7 @@
 use smallvec::SmallVec;
 
 use super::buf::JsonBuf;
-use super::members::read_plain_property_fast;
+use super::members::{push_key_latin1, read_plain_property_fast};
 use super::stringify::{
     DirectResult, FastError, Mode, Serializer, has_own, is_exotic, is_latin1_key, write_json_key,
     write_string,
@@ -85,45 +85,6 @@ fn intern_picked_item(vm: &mut Vm, item: Value) -> Option<Option<Atom>> {
     Some(None)
 }
 
-fn push_picked_key_byte(bytes: &mut SmallVec<[u8; 64]>, byte: u8) {
-    match byte {
-        b'"' => bytes.extend_from_slice(b"\\\""),
-        b'\\' => bytes.extend_from_slice(b"\\\\"),
-        0..=0x1F => {
-            let (escape, len) = super::stringify::control_escape(byte);
-            bytes.extend_from_slice(&escape[..len]);
-        }
-        _ => bytes.push(byte),
-    }
-}
-
-fn push_picked_key_latin1(bytes: &mut SmallVec<[u8; 64]>, key: &str) {
-    bytes.push(b',');
-    bytes.push(b'"');
-    if key.is_ascii() {
-        let mut index = 0;
-        let raw = key.as_bytes();
-        while index < raw.len() {
-            let run = super::scan_ascii_stop::<false>(&raw[index..]);
-            if run > 0 {
-                bytes.extend_from_slice(&raw[index..index + run]);
-                index += run;
-            }
-            if index >= raw.len() {
-                break;
-            }
-            push_picked_key_byte(bytes, raw[index]);
-            index += 1;
-        }
-    } else {
-        for character in key.chars() {
-            push_picked_key_byte(bytes, character as u8);
-        }
-    }
-    bytes.push(b'"');
-    bytes.push(b':');
-}
-
 fn push_picked_key(
     vm: &mut Vm,
     object_proto: Option<ObjectId>,
@@ -140,7 +101,7 @@ fn push_picked_key(
     let (start, end, ascii) = match vm.atoms.resolve(atom) {
         Some(key) if is_latin1_key(key) => {
             let start = list.bytes.len() as u32;
-            push_picked_key_latin1(&mut list.bytes, key);
+            push_key_latin1(&mut list.bytes, key);
             let end = list.bytes.len() as u32;
             (start, end, key.is_ascii())
         }

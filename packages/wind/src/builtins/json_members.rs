@@ -220,7 +220,7 @@ impl Serializer<'_> {
         mut layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
     ) -> Result<(), FastError> {
         for &(atom, offset) in slots {
-            let value = read_plain_property(ctx.heap, id, header, offset);
+            let value = read_plain_property_fast(ctx.heap, id, header, offset);
             if self.is_omitted_property(value, ctx)? {
                 continue;
             }
@@ -521,7 +521,7 @@ impl Serializer<'_> {
         let slots = collect_shape_slots(ctx.heap, header.shape, direct)?;
         Ok(slots
             .into_iter()
-            .map(|(atom, offset)| (atom, read_plain_property(ctx.heap, id, header, offset)))
+            .map(|(atom, offset)| (atom, read_plain_property_fast(ctx.heap, id, header, offset)))
             .collect())
     }
 
@@ -612,9 +612,8 @@ pub(super) fn build_shape_plan(shape: ShapeId, ctx: &Ctx<'_>, direct: bool) -> J
     }))
 }
 
-fn push_key_latin1(bytes: &mut Vec<u8>, key: &str) {
-    bytes.push(b',');
-    bytes.push(b'"');
+pub(super) fn push_key_latin1<E: Extend<u8>>(bytes: &mut E, key: &str) {
+    extend_bytes(bytes, b",\"");
     if key.is_ascii() {
         push_latin1_json_bytes(bytes, key.as_bytes());
     } else {
@@ -622,16 +621,15 @@ fn push_key_latin1(bytes: &mut Vec<u8>, key: &str) {
             push_key_byte(bytes, character as u8);
         }
     }
-    bytes.push(b'"');
-    bytes.push(b':');
+    extend_bytes(bytes, b"\":");
 }
 
-fn push_latin1_json_bytes(bytes: &mut Vec<u8>, raw: &[u8]) {
+fn push_latin1_json_bytes<E: Extend<u8>>(bytes: &mut E, raw: &[u8]) {
     let mut index = 0;
     while index < raw.len() {
         let run = super::scan_ascii_stop::<false>(&raw[index..]);
         if run > 0 {
-            bytes.extend_from_slice(&raw[index..index + run]);
+            extend_bytes(bytes, &raw[index..index + run]);
             index += run;
         }
         if index >= raw.len() {
@@ -642,16 +640,20 @@ fn push_latin1_json_bytes(bytes: &mut Vec<u8>, raw: &[u8]) {
     }
 }
 
-fn push_key_byte(bytes: &mut Vec<u8>, byte: u8) {
+fn push_key_byte<E: Extend<u8>>(bytes: &mut E, byte: u8) {
     match byte {
-        b'"' => bytes.extend_from_slice(b"\\\""),
-        b'\\' => bytes.extend_from_slice(b"\\\\"),
+        b'"' => extend_bytes(bytes, b"\\\""),
+        b'\\' => extend_bytes(bytes, b"\\\\"),
         0..=0x1F => {
             let (escape, len) = control_escape(byte);
-            bytes.extend_from_slice(&escape[..len]);
+            extend_bytes(bytes, &escape[..len]);
         }
-        _ => bytes.push(byte),
+        _ => bytes.extend([byte]),
     }
+}
+
+fn extend_bytes<E: Extend<u8>>(bytes: &mut E, raw: &[u8]) {
+    bytes.extend(raw.iter().copied());
 }
 
 // A typed array keeps its elements outside the object, and dictionary arrays can hold elements
@@ -702,20 +704,6 @@ fn indexed_members(
     members = order.iter().map(|&index| members[index]).collect();
     members.dedup_by_key(|&mut (index, _)| index);
     members
-}
-
-pub(crate) fn read_plain_property(
-    heap: &Heap,
-    id: ObjectId,
-    header: &ObjHeader,
-    offset: u16,
-) -> Value {
-    if offset < u16::from(header.inline_cap) {
-        let inline = heap.get_inline(id, offset as u8);
-        return inline.unwrap_or(Value::UNDEFINED);
-    }
-    let index = u32::from(offset) - u32::from(header.inline_cap);
-    heap.outside_value(id, index).unwrap_or(Value::UNDEFINED)
 }
 
 #[inline]

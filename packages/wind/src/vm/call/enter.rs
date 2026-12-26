@@ -551,50 +551,9 @@ pub(super) fn write_apply_args(vm: &mut Vm, first: usize, args: ApplyArgs) {
                 dst[2] = v2;
             }
         }
-        ApplyArgs::More(elements, count) => copy_apply_more(vm, elements, first, count),
-    }
-}
-
-/// Copies 3..=8 validated dense elements after `push` has sized the callee frame.
-/// Kept out of line so 0..=2 argument `apply` calls stay branch-light.
-#[inline(never)]
-fn copy_apply_more(vm: &mut Vm, elements: ElementsId, first: usize, count: usize) {
-    let Some(kind) = vm.heap.elements.get(elements) else {
-        return;
-    };
-    let Some(slots) = vm.regs.get_mut(first..first + count) else {
-        return;
-    };
-    match kind {
-        ElementsKind::PackedI32(items) => {
-            for (slot, &item) in slots.iter_mut().zip(items.iter()) {
-                *slot = Value::from_i32(item);
-            }
+        ApplyArgs::More(elements, count) => {
+            super::copy_elements_to_regs(vm, elements, first, count);
         }
-        ElementsKind::PackedF64(items) => {
-            for (slot, &item) in slots.iter_mut().zip(items.iter()) {
-                *slot = Value::from_f64(item);
-            }
-        }
-        ElementsKind::PackedValues(items) => {
-            for (slot, &item) in slots.iter_mut().zip(items.iter()) {
-                *slot = item;
-            }
-        }
-        ElementsKind::InlineI32 { len, data } => {
-            for (slot, &item) in slots
-                .iter_mut()
-                .zip(ElementsKind::inline_i32_slice(*len, data))
-            {
-                *slot = Value::from_i32(item);
-            }
-        }
-        ElementsKind::InlineValue(item) => {
-            if let Some(slot) = slots.first_mut() {
-                *slot = *item;
-            }
-        }
-        ElementsKind::Empty | ElementsKind::Sparse(_) => {}
     }
 }
 

@@ -305,14 +305,47 @@ pub(super) fn drain(heap: &mut Heap, work: &mut Work) {
     });
 }
 
-#[inline(always)]
-fn drain_in(heap: &mut Heap, work: &mut Work) {
+fn drain_prepare(work: &mut Work) {
     if work.values.capacity() == 0 {
         work.values.reserve(256);
     }
     if work.gray.capacity() == 0 {
         work.gray.reserve(256);
     }
+}
+
+/// Returns false when both worklists are empty and the caller should stop draining.
+fn drain_after_batch(
+    heap: &mut Heap,
+    work: &mut Work,
+    newly_old: i64,
+    visited: usize,
+    pending: Option<Pending>,
+) -> bool {
+    heap.became_old += newly_old;
+    work.visited += visited;
+    if let Some(pending) = pending {
+        match pending {
+            Pending::Scan(id) => {
+                let mut header = heap.read_header_raw(id.raw());
+                scan(heap, work, id, &mut header);
+            }
+            Pending::String(id) => mark_string_fast(&mut heap.strings, work, id),
+            Pending::Other(value) => mark_other(heap, work, value),
+        }
+        return true;
+    }
+    while let Some(id) = work.upvalues.pop() {
+        if let Some(cell) = heap.upvalues.settle(id.raw()) {
+            cell.trace(work);
+        }
+    }
+    !(work.values.is_empty() && work.gray.is_empty())
+}
+
+#[inline(always)]
+fn drain_in(heap: &mut Heap, work: &mut Work) {
+    drain_prepare(work);
     loop {
         let (newly_old, visited, pending) = {
             let Heap {
@@ -347,25 +380,7 @@ fn drain_in(heap: &mut Heap, work: &mut Work) {
                 work,
             )
         };
-        heap.became_old += newly_old;
-        work.visited += visited;
-        if let Some(pending) = pending {
-            match pending {
-                Pending::Scan(id) => {
-                    let mut header = heap.read_header_raw(id.raw());
-                    scan(heap, work, id, &mut header);
-                }
-                Pending::String(id) => mark_string_fast(&mut heap.strings, work, id),
-                Pending::Other(value) => mark_other(heap, work, value),
-            }
-            continue;
-        }
-        while let Some(id) = work.upvalues.pop() {
-            if let Some(cell) = heap.upvalues.settle(id.raw()) {
-                cell.trace(work);
-            }
-        }
-        if work.values.is_empty() && work.gray.is_empty() {
+        if !drain_after_batch(heap, work, newly_old, visited, pending) {
             return;
         }
     }

@@ -25,7 +25,7 @@ use super::view::{
     buffer_ref, buffer_state, ctor_proto, re, resolve_ta, sync_external_buffer, sync_view_buffer,
     te, to_index, to_typed_array_length,
 };
-use super::{DETACHED, kind_name};
+use super::DETACHED;
 
 #[derive(Clone, Copy)]
 enum ProtoSource {
@@ -83,97 +83,27 @@ fn f64_le_bytes(value: f64) -> [u8; 8] {
     bits.to_le_bytes()
 }
 
-fn encode_f64_into(kind: Kind, items: &[f64], bytes: &mut [u8]) {
+fn encode_into<T: Copy>(kind: Kind, items: &[T], bytes: &mut [u8], to_f64: impl Fn(T) -> f64) {
     match kind {
         Kind::Float32 => {
-            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(4)) {
-                chunk.copy_from_slice(&(value as f32).to_bits().to_le_bytes());
+            for (&item, chunk) in items.iter().zip(bytes.chunks_exact_mut(4)) {
+                chunk.copy_from_slice(&(to_f64(item) as f32).to_bits().to_le_bytes());
             }
         }
         Kind::Float64 => {
-            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(8)) {
-                chunk.copy_from_slice(&f64_le_bytes(value));
+            for (&item, chunk) in items.iter().zip(bytes.chunks_exact_mut(8)) {
+                chunk.copy_from_slice(&f64_le_bytes(to_f64(item)));
             }
         }
         Kind::Uint16 | Kind::Int16 => {
-            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(2)) {
-                chunk.copy_from_slice(&(to_int32(value) as u16).to_le_bytes());
+            for (&item, chunk) in items.iter().zip(bytes.chunks_exact_mut(2)) {
+                chunk.copy_from_slice(&(to_int32(to_f64(item)) as u16).to_le_bytes());
             }
         }
         _ => {
             let size = kind.elem_size() as usize;
-            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(size)) {
-                write_le(chunk, number_bits(kind, value).unwrap_or(0));
-            }
-        }
-    }
-}
-
-fn encode_i32_into(kind: Kind, items: &[i32], bytes: &mut [u8]) {
-    match kind {
-        Kind::Float32 => {
-            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(4)) {
-                chunk.copy_from_slice(&(f64::from(value) as f32).to_bits().to_le_bytes());
-            }
-        }
-        Kind::Uint16 | Kind::Int16 => {
-            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(2)) {
-                chunk.copy_from_slice(&(value as u16).to_le_bytes());
-            }
-        }
-        Kind::Int32 | Kind::Uint32 => {
-            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(4)) {
-                chunk.copy_from_slice(&(value as u32).to_le_bytes());
-            }
-        }
-        Kind::Int8 | Kind::Uint8 => {
-            for (&value, slot) in items.iter().zip(bytes.iter_mut()) {
-                *slot = value as u8;
-            }
-        }
-        Kind::Uint8Clamped => {
-            for (&value, slot) in items.iter().zip(bytes.iter_mut()) {
-                *slot = value.clamp(0, 255) as u8;
-            }
-        }
-        Kind::Float64 => {
-            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(8)) {
-                chunk.copy_from_slice(&f64::from(value).to_bits().to_le_bytes());
-            }
-        }
-        _ => {
-            let size = kind.elem_size() as usize;
-            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(size)) {
-                write_le(chunk, number_bits(kind, f64::from(value)).unwrap_or(0));
-            }
-        }
-    }
-}
-
-fn encode_values_into(kind: Kind, items: &[Value], bytes: &mut [u8]) {
-    match kind {
-        Kind::Float32 => {
-            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(4)) {
-                let raw = (value.as_number_unchecked() as f32).to_bits();
-                chunk.copy_from_slice(&raw.to_le_bytes());
-            }
-        }
-        Kind::Float64 => {
-            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(8)) {
-                chunk.copy_from_slice(&f64_le_bytes(value.as_number_unchecked()));
-            }
-        }
-        Kind::Uint16 | Kind::Int16 => {
-            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(2)) {
-                let raw = to_int32(value.as_number_unchecked()) as u16;
-                chunk.copy_from_slice(&raw.to_le_bytes());
-            }
-        }
-        _ => {
-            let size = kind.elem_size() as usize;
-            for (&value, chunk) in items.iter().zip(bytes.chunks_exact_mut(size)) {
-                let raw = number_bits(kind, value.as_number_unchecked()).unwrap_or(0);
-                write_le(chunk, raw);
+            for (&item, chunk) in items.iter().zip(bytes.chunks_exact_mut(size)) {
+                write_le(chunk, number_bits(kind, to_f64(item)).unwrap_or(0));
             }
         }
     }
@@ -209,15 +139,19 @@ fn plain_numeric_array_bytes(vm: &mut Vm, id: ObjectId, kind: Kind) -> Option<R<
     bytes.resize(byte_len, 0);
     match elems {
         ElementsKind::Empty => {}
-        ElementsKind::PackedI32(items) => encode_i32_into(kind, items, &mut bytes),
-        ElementsKind::PackedF64(items) => encode_f64_into(kind, items, &mut bytes),
+        ElementsKind::PackedI32(items) => encode_into(kind, items, &mut bytes, f64::from),
+        ElementsKind::PackedF64(items) => encode_into(kind, items, &mut bytes, |value| value),
         ElementsKind::InlineI32 { len, data } => {
-            encode_i32_into(kind, ElementsKind::inline_i32_slice(*len, data), &mut bytes);
+            let items = ElementsKind::inline_i32_slice(*len, data);
+            encode_into(kind, items, &mut bytes, f64::from);
         }
         ElementsKind::InlineValue(value) => {
-            encode_f64_into(kind, &[value.as_number_unchecked()], &mut bytes);
+            let items = [value.as_number_unchecked()];
+            encode_into(kind, &items, &mut bytes, |value| value);
         }
-        ElementsKind::PackedValues(items) => encode_values_into(kind, items, &mut bytes),
+        ElementsKind::PackedValues(items) => {
+            encode_into(kind, items, &mut bytes, |value| value.as_number_unchecked());
+        }
         ElementsKind::Sparse(_) => unreachable!(),
     }
     Some(Ok(bytes))
@@ -285,7 +219,7 @@ fn make_typed_array_with(
                 if offset % size != 0 {
                     return Err(re(&format!(
                         "start offset of {} should be a multiple of {}",
-                        kind_name(kind),
+                        kind.name(),
                         size
                     )));
                 }
@@ -317,7 +251,7 @@ fn make_typed_array_with(
                         if !tracking && !total.is_multiple_of(size) {
                             return Err(re(&format!(
                                 "byte length of {} should be a multiple of {}",
-                                kind_name(kind),
+                                kind.name(),
                                 size
                             )));
                         }

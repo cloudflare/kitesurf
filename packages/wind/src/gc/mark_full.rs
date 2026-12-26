@@ -7,7 +7,7 @@
 
 use crate::heap::{
     Arena, ClosureData, ElementsKind, FLAG_CLEAN, FLAG_SHARED_ELEMENTS, Heap, ObjectKind,
-    PromiseData, Trace, UpvalueCell,
+    PromiseData, UpvalueCell,
 };
 use crate::heap::upval_slab::UpvalSlab;
 use crate::value::{ObjectId, ShapeId, Value};
@@ -16,8 +16,8 @@ use super::filtered::scan_closure_fast;
 use super::{
     PLAIN_ARRAY, PLAIN_ARRAY_MASK, PLAIN_CLOSURE, PLAIN_MASK, PLAIN_ORDINARY, PLAIN_PROMISE,
     Pending, PopOutcome, Work, mark_other, mark_proto_words, mark_shared_owner_slow,
-    mark_string_fast, pop_value_to_mark, push_slot_words, scan, scan_array_fast,
-    scan_overflow_cold, scan_promise_fast,
+    drain_after_batch, drain_prepare, mark_string_fast, pop_value_to_mark, push_slot_words, scan,
+    scan_array_fast, scan_overflow_cold, scan_promise_fast,
 };
 
 const BATCH_LEN: usize = 8;
@@ -304,12 +304,7 @@ fn drain_fast_full(
 
 #[inline(never)]
 pub(super) fn drain_full_in(heap: &mut Heap, work: &mut Work) {
-    if work.values.capacity() == 0 {
-        work.values.reserve(256);
-    }
-    if work.gray.capacity() == 0 {
-        work.gray.reserve(256);
-    }
+    drain_prepare(work);
     loop {
         let (newly_old, visited, pending) = {
             let Heap {
@@ -342,25 +337,7 @@ pub(super) fn drain_full_in(heap: &mut Heap, work: &mut Work) {
                 work,
             )
         };
-        heap.became_old += newly_old;
-        work.visited += visited;
-        if let Some(pending) = pending {
-            match pending {
-                Pending::Scan(id) => {
-                    let mut header = heap.read_header_raw(id.raw());
-                    scan(heap, work, id, &mut header);
-                }
-                Pending::String(id) => mark_string_fast(&mut heap.strings, work, id),
-                Pending::Other(value) => mark_other(heap, work, value),
-            }
-            continue;
-        }
-        while let Some(id) = work.upvalues.pop() {
-            if let Some(cell) = heap.upvalues.settle(id.raw()) {
-                cell.trace(work);
-            }
-        }
-        if work.values.is_empty() && work.gray.is_empty() {
+        if !drain_after_batch(heap, work, newly_old, visited, pending) {
             return;
         }
     }

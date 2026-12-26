@@ -44,6 +44,7 @@ pub enum TypedArrayKind {
 #[derive(Clone, Copy)]
 pub(crate) struct KindMeta {
     pub(crate) kind: TypedArrayKind,
+    pub(crate) name: &'static str,
     size: u32,
     bigint: bool,
 }
@@ -52,61 +53,73 @@ pub(crate) struct KindMeta {
 pub(crate) const KIND_TABLE: [KindMeta; 12] = [
     KindMeta {
         kind: TypedArrayKind::Int8,
+        name: "Int8Array",
         size: 1,
         bigint: false,
     },
     KindMeta {
         kind: TypedArrayKind::Uint8,
+        name: "Uint8Array",
         size: 1,
         bigint: false,
     },
     KindMeta {
         kind: TypedArrayKind::Uint8Clamped,
+        name: "Uint8ClampedArray",
         size: 1,
         bigint: false,
     },
     KindMeta {
         kind: TypedArrayKind::Int16,
+        name: "Int16Array",
         size: 2,
         bigint: false,
     },
     KindMeta {
         kind: TypedArrayKind::Uint16,
+        name: "Uint16Array",
         size: 2,
         bigint: false,
     },
     KindMeta {
         kind: TypedArrayKind::Int32,
+        name: "Int32Array",
         size: 4,
         bigint: false,
     },
     KindMeta {
         kind: TypedArrayKind::Uint32,
+        name: "Uint32Array",
         size: 4,
         bigint: false,
     },
     KindMeta {
         kind: TypedArrayKind::Float32,
+        name: "Float32Array",
         size: 4,
         bigint: false,
     },
     KindMeta {
         kind: TypedArrayKind::Float64,
+        name: "Float64Array",
         size: 8,
         bigint: false,
     },
     KindMeta {
         kind: TypedArrayKind::Float16,
+        name: "Float16Array",
         size: 2,
         bigint: false,
     },
     KindMeta {
         kind: TypedArrayKind::BigInt64,
+        name: "BigInt64Array",
         size: 8,
         bigint: true,
     },
     KindMeta {
         kind: TypedArrayKind::BigUint64,
+        name: "BigUint64Array",
         size: 8,
         bigint: true,
     },
@@ -125,6 +138,11 @@ impl TypedArrayKind {
     /// Returns the stable kind code stored in `TypedArrayData::kind`.
     pub const fn code(self) -> u8 {
         self as u8
+    }
+
+    /// Returns the constructor name for this kind.
+    pub const fn name(self) -> &'static str {
+        KIND_TABLE[self as usize].name
     }
 
     /// Returns the element size in bytes.

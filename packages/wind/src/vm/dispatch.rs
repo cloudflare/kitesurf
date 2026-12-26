@@ -733,10 +733,12 @@ impl Vm {
                     // An allocation can collect garbage, but only calls make room for registers. So
                     // these are still where they were, and there is no need to look.
                     let bx = decode_bx(word);
-                    let object = if bx & crate::heap::NEW_OBJECT_LEARN == 0 {
-                        super::new_object(self, bx)
-                    } else {
+                    let learn = bx & crate::heap::NEW_OBJECT_LEARN != 0
+                        && bx & crate::heap::NEW_OBJECT_LOW_MASK == 0;
+                    let object = if learn {
                         super::call::instance::new_object_learn(self, word, pin.index(ipc))
+                    } else {
+                        super::new_object(self, bx)
                     };
                     pin.set_reg(usize::from(decode_a(word)), object);
                 }

@@ -296,10 +296,10 @@ fn copy_rest_regs(vm: &mut Vm, src: usize, dst: usize, count: usize) {
     }
 }
 
-/// Copies two or more dense elements after `push` has sized the callee window and spilled any
-/// parked generator, keeping 0- and 1-element spreads out of the copy loop.
+/// Copies validated dense elements into `regs[dst..dst + len]`, kept out of line so
+/// callers stay branch-light.
 #[inline(never)]
-fn copy_elements_to_regs(vm: &mut Vm, elements: ElementsId, dst: usize, len: usize) {
+pub(crate) fn copy_elements_to_regs(vm: &mut Vm, elements: ElementsId, dst: usize, len: usize) {
     let Some(kind) = vm.heap.elements.get(elements) else {
         return;
     };
@@ -317,7 +317,11 @@ fn copy_elements_to_regs(vm: &mut Vm, elements: ElementsId, dst: usize, len: usi
                 *slot = Value::from_f64(item);
             }
         }
-        ElementsKind::PackedValues(items) => slots.copy_from_slice(&items[..len]),
+        ElementsKind::PackedValues(items) => {
+            for (slot, &item) in slots.iter_mut().zip(items.iter()) {
+                *slot = item;
+            }
+        }
         ElementsKind::InlineI32 { len: n, data } => {
             for (slot, &item) in slots
                 .iter_mut()

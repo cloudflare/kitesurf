@@ -173,6 +173,7 @@ impl Drop for SwapGuard<'_> {
 fn empty_placeholder() -> Vm {
     Vm {
         call_cache: super::call::CallCache::empty_placeholder(),
+        read_cache: None,
         heap: Heap::empty_placeholder(),
         atoms: AtomTable::new(),
         pinned_atoms_end: 0,

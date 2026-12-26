@@ -256,13 +256,18 @@ fn exec_shortcut_slow(
     tracked: bool,
     is_test: bool,
     intrinsic_proto: bool,
-) -> R<V> {
+    pcs: u64,
+) -> u64 {
     let data = vm.heap.header(id).regexp_data();
     if start > vm.heap.strings.len(input) {
         if tracked {
             plain::store_inline_li(vm, id, raw_li, 0);
         }
-        return Ok(if is_test { FALSE } else { V::NULL });
+        return if is_test {
+            FALSE.to_bits()
+        } else {
+            V::NULL.to_bits()
+        };
     }
     let out =
         engine::exec_simple_cached(vm, id, &data, flags, input, start, |vm, range, captures| {
@@ -287,37 +292,9 @@ fn exec_shortcut_slow(
                     ))
                 }
             }
-        })?;
-    Ok(out.unwrap_or(V::EMPTY))
-}
-
-#[cold]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn exec_shortcut_slow_packed(
-    vm: &mut Vm,
-    id: Oid,
-    input: Sid,
-    flags: Flags,
-    raw_li: V,
-    start: u32,
-    tracked: bool,
-    is_test: bool,
-    intrinsic_proto: bool,
-    pcs: u64,
-) -> u64 {
-    match exec_shortcut_slow(
-        vm,
-        id,
-        input,
-        flags,
-        raw_li,
-        start,
-        tracked,
-        is_test,
-        intrinsic_proto,
-    ) {
-        Ok(value) => value.to_bits(),
+        });
+    match out {
+        Ok(value) => value.unwrap_or(V::EMPTY).to_bits(),
         Err(error) => crate::vm::raise_regexp_error(vm, pcs, error),
     }
 }
@@ -360,7 +337,7 @@ pub(crate) fn exec_or_test_shortcut(
         head.intrinsic_proto,
     );
     let Some(text) = vm.heap.strings.fast_ascii_bytes(input) else {
-        return exec_shortcut_slow_packed(
+        return exec_shortcut_slow(
             vm,
             id,
             input,

@@ -561,11 +561,7 @@ impl<'a> Compiler<'a> {
 
     #[optimize(size)]
     fn finish_synthetic(&mut self, span: Span) -> Result<ChunkId, JsError> {
-        let mark = self.temp_mark();
-        let dst = self.alloc_temp(span)?;
-        self.emit_undefined(dst, span);
-        self.emit_abx(Opcode::Return, dst, 0, span);
-        self.free_temps(mark);
+        self.emit_abx(Opcode::Return, 0, RETURN_UNDEFINED, span);
         self.finalize_current()
     }
 

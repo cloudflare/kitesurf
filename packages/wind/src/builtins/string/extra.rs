@@ -12,7 +12,9 @@ mod collator;
 use crate::atom::Atom;
 use crate::builtins::object::{define_data, get_global, own_entry, set_function_meta};
 use crate::builtins::proxy::is_callable_value as is_callable;
-use crate::builtins::regexp::{match_all_text, match_text, replace_text, search_text, split_text};
+use crate::builtins::regexp::{
+    is_regexp, match_all_text, match_text, replace_text, search_text, split_text,
+};
 use crate::builtins::symbol::{
     SYMBOL_MATCH, SYMBOL_MATCH_ALL, SYMBOL_REPLACE, SYMBOL_SEARCH, SYMBOL_SPLIT,
 };
@@ -29,8 +31,8 @@ use super::string_ops;
 use super::{SYMBOL_ITERATOR, require_coercible};
 use crate::builtins::shared::{alloc_shared_array, alloc_shared_owner_empty, finish_split_array};
 use crate::builtins::{
-    Host, R, arg, err, fresh_object, global_fn, make_array_owned, method, sval, to_bool, to_num,
-    to_str, with_roots,
+    Host, R, arg, err, fresh_object, global_fn, make_array_owned, method, sval, to_num, to_str,
+    with_roots,
 };
 use crate::vm::name_lists::{find_split, insert_split, mark_split_seen};
 
@@ -44,17 +46,6 @@ fn sv(id: StringId) -> Value {
 fn symbol_property(vm: &mut Vm, host: Host<'_>, target: Value, symbol: SymbolId) -> R<Value> {
     let key = Atom::from_symbol(symbol);
     crate::vm::get_property(vm, host, target, key)
-}
-
-pub(super) fn is_regexp(vm: &mut Vm, host: Host<'_>, value: Value) -> R<bool> {
-    let Some(id) = value.as_object() else {
-        return Ok(false);
-    };
-    let matcher = symbol_property(vm, host, value, SYMBOL_MATCH)?;
-    if !matcher.is_nullish() {
-        return Ok(to_bool(vm, matcher));
-    }
-    Ok(vm.heap.kind_of(id) == ObjectKind::RegExp)
 }
 
 fn regexp_create(vm: &mut Vm, host: Host<'_>, pattern: Value, flags: Value) -> R<Value> {
