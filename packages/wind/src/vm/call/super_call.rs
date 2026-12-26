@@ -30,6 +30,7 @@ use super::{CallSite, instance, is_default_derived_ctor};
 mod builtin;
 mod bound;
 pub(super) use bound::construct_bound_slow;
+pub(in crate::vm::call) use builtin::alloc_class0_payload;
 pub(crate) use builtin::construct_native_with_shim;
 
 /// What a constructor starts with. Its arguments are still in the registers of the caller.
@@ -243,6 +244,16 @@ fn push_construct_miss_slot(vm: &mut Vm, callee: ObjectId, site: u64) -> PackedR
         }
         if Some(callee) == vm.intrinsics.array_ctor && argc <= 1 {
             return construct_array_fast(vm, a, argc, resume_pc);
+        }
+        if (word3 >> 16) & 0xFF == ObjectKind::NativeFn as u64
+            && let Some(code) = g1[0].checked_sub(crate::builtins::typed_array::view::TAG_TA)
+            && code < 12
+            && argc <= 1
+            && vm.intrinsics.typed_array_ctors[code as usize] == Some(callee)
+            && vm.fuel > 1
+            && vm.heap.call_limit() != 0
+        {
+            return builtin::construct_typed_array_fast(vm, a, argc, resume_pc, code as u8);
         }
         if argc == 1
             && Some(callee) == vm.intrinsics.date_ctor

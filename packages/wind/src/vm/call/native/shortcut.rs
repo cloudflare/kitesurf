@@ -132,6 +132,20 @@ impl Shortcut {
     pub(in crate::vm::call) const GET_OWN_PROPERTY_SYMBOLS: Self = Self(0x102);
     pub(in crate::vm::call) const OBJECT_CREATE: Self = Self(0x103);
     pub(in crate::vm::call) const OBJECT_DEFINE_PROPERTIES: Self = Self(0x104);
+    pub(in crate::vm::call) const TA_SUBARRAY: Self = Self(0x118);
+    pub(in crate::vm::call) const TA_SET: Self = Self(0x119);
+    pub(in crate::vm::call) const TA_FILL: Self = Self(0x11A);
+    pub(in crate::vm::call) const DV_GET_INT8: Self = Self(0x11B);
+    pub(in crate::vm::call) const DV_GET_UINT8: Self = Self(0x11C);
+    pub(in crate::vm::call) const DV_SET_8: Self = Self(0x11D);
+    pub(in crate::vm::call) const DV_GET_INT16: Self = Self(0x11E);
+    pub(in crate::vm::call) const DV_GET_UINT16: Self = Self(0x11F);
+    pub(in crate::vm::call) const DV_SET_16: Self = Self(0x120);
+    pub(in crate::vm::call) const DV_GET_INT32: Self = Self(0x121);
+    pub(in crate::vm::call) const DV_GET_UINT32: Self = Self(0x122);
+    pub(in crate::vm::call) const DV_SET_32: Self = Self(0x123);
+    pub(in crate::vm::call) const DV_GET_F32: Self = Self(0x124);
+    pub(in crate::vm::call) const DV_SET_F32: Self = Self(0x125);
 
     pub(in crate::vm::call) const FLOOR: Self = Self(0x80);
     pub(in crate::vm::call) const CEIL: Self = Self(0x81);

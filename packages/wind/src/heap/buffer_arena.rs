@@ -112,6 +112,63 @@ impl BufferArena {
             .map(|slot| &mut *slot.bytes)
     }
 
+    /// Copies `len` bytes between two owned buffer slots without a temporary allocation.
+    /// Uses `copy_within` on a single slot so overlapping ranges match a temporary copy.
+    #[inline]
+    pub(crate) fn copy_bytes_raw(
+        &mut self,
+        src_slot: u32,
+        src_start: usize,
+        dst_slot: u32,
+        dst_start: usize,
+        len: usize,
+    ) -> bool {
+        let src_idx = src_slot as usize;
+        let dst_idx = dst_slot as usize;
+        if src_idx == dst_idx {
+            let Some(bytes) = self.slots.get_mut(dst_idx).and_then(|s| s.owned_mut()) else {
+                return false;
+            };
+            let (Some(src_end), Some(dst_end)) =
+                (src_start.checked_add(len), dst_start.checked_add(len))
+            else {
+                return false;
+            };
+            if src_end > bytes.len() || dst_end > bytes.len() {
+                return false;
+            }
+            bytes.copy_within(src_start..src_end, dst_start);
+            return true;
+        }
+        if src_idx >= self.slots.len() || dst_idx >= self.slots.len() {
+            return false;
+        }
+        let (src, dst) = if src_idx < dst_idx {
+            let (lo, hi) = self.slots.split_at_mut(dst_idx);
+            (&lo[src_idx], &mut hi[0])
+        } else {
+            let (lo, hi) = self.slots.split_at_mut(src_idx);
+            (&hi[0], &mut lo[dst_idx])
+        };
+        let (Some(src_bytes), Some(dst_bytes)) = (src.owned(), dst.owned_mut()) else {
+            return false;
+        };
+        let Some(src_slice) = src_start
+            .checked_add(len)
+            .and_then(|end| src_bytes.get(src_start..end))
+        else {
+            return false;
+        };
+        let Some(dst_slice) = dst_start
+            .checked_add(len)
+            .and_then(|end| dst_bytes.get_mut(dst_start..end))
+        else {
+            return false;
+        };
+        dst_slice.copy_from_slice(src_slice);
+        true
+    }
+
     #[inline]
     pub fn get_raw(&self, raw: u32) -> Option<&ArrayBufferData> {
         if !self.occupied.contains(raw) {

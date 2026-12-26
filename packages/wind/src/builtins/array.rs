@@ -186,6 +186,12 @@ fn array_species_getter(
     Ok(this)
 }
 
+/// Reports whether `value` is the intrinsic `get [Symbol.species]` getter.
+/// Shared by `Array` and `%TypedArray%` epoch-cached species intactness checks.
+pub(crate) fn is_default_species_getter(vm: &Vm, value: Value) -> bool {
+    super::number::is_construct_call(vm, value, array_species_getter)
+}
+
 /// Installs the built-in `[Symbol.species]` getter on a constructor.
 #[optimize(size)]
 pub(super) fn install_species_getter(

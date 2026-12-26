@@ -466,6 +466,66 @@ pub(super) fn run_shortcut(
             vm, host, shortcut, arg_window, argc, this, first, second,
         );
     }
+    if shortcut.0 >= Shortcut::TA_SUBARRAY.0 && shortcut.0 <= Shortcut::DV_SET_F32.0 {
+        return match shortcut {
+            Shortcut::TA_SUBARRAY => typed_array::subarray(vm, argc, this, first, second),
+            Shortcut::TA_SET => typed_array::set(vm, argc, this, first, second),
+            Shortcut::TA_FILL => typed_array::fill(vm, arg_window, argc, this, first, second),
+            Shortcut::DV_GET_INT8 => {
+                data_view::dv_get_small(vm, data_view::DV_I8, this, first, second, argc)
+            }
+            Shortcut::DV_GET_UINT8 => {
+                data_view::dv_get_small(vm, data_view::DV_U8, this, first, second, argc)
+            }
+            Shortcut::DV_SET_8 => {
+                data_view::dv_set_small(vm, data_view::DV_W8, arg_window, this, first, second, argc)
+            }
+            Shortcut::DV_GET_INT16 => {
+                data_view::dv_get_small(vm, data_view::DV_I16, this, first, second, argc)
+            }
+            Shortcut::DV_GET_UINT16 => {
+                data_view::dv_get_small(vm, data_view::DV_U16, this, first, second, argc)
+            }
+            Shortcut::DV_SET_16 => data_view::dv_set_small(
+                vm,
+                data_view::DV_W16,
+                arg_window,
+                this,
+                first,
+                second,
+                argc,
+            ),
+            Shortcut::DV_GET_INT32 => {
+                data_view::dv_get_small(vm, data_view::DV_I32, this, first, second, argc)
+            }
+            Shortcut::DV_GET_UINT32 => {
+                data_view::dv_get_small(vm, data_view::DV_U32, this, first, second, argc)
+            }
+            Shortcut::DV_SET_32 => data_view::dv_set_small(
+                vm,
+                data_view::DV_W32,
+                arg_window,
+                this,
+                first,
+                second,
+                argc,
+            ),
+            Shortcut::DV_GET_F32 => {
+                data_view::dv_get_small(vm, data_view::DV_F32, this, first, second, argc)
+            }
+            Shortcut::DV_SET_F32 => data_view::dv_set_small(
+                vm,
+                data_view::DV_WF32,
+                arg_window,
+                this,
+                first,
+                second,
+                argc,
+            ),
+            _ => Value::EMPTY,
+        }
+        .to_bits();
+    }
     if shortcut == Shortcut::REFLECT_GET {
         let a = site_bits as u8;
         let resume_pc = (site_bits >> 32) as u32;
@@ -689,6 +749,7 @@ fn number(value: f64) -> Value {
 
 mod data_view;
 mod date_string;
+mod typed_array;
 mod hot;
 mod marks;
 mod parse;
