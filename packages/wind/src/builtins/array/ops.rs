@@ -833,15 +833,6 @@ pub(super) fn entries(
     make_array_iterator(vm, host, this, 2)
 }
 
-pub(crate) fn iter_self(
-    _vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
-) -> R<Value> {
-    Ok(this)
-}
-
 pub(super) fn iter_next(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

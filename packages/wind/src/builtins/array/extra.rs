@@ -78,15 +78,6 @@ pub(super) fn install_extra(
         PropertyFlags::CONFIGURABLE,
     );
     crate::builtins::object::add_method(vm, iterator_proto_value, "next", ops::iter_next, 0);
-    let self_fn = vm.register_native(iterator_atom, ops::iter_self);
-    crate::builtins::object::set_function_meta(vm, self_fn, "[Symbol.iterator]", 0);
-    let _ = crate::builtins::object::define_data(
-        vm,
-        iterator_proto,
-        iterator_atom,
-        self_fn,
-        PropertyFlags::WRITABLE | PropertyFlags::CONFIGURABLE,
-    );
     let proto_slot = Atom::ARRAY_ITER_PROTO;
     let _ = crate::builtins::object::define_data(
         vm,
