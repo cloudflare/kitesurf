@@ -399,7 +399,7 @@ fn with_elements(vm: &mut Vm, elements: ElementsId, names: Value) -> Option<Valu
         kind => (0..kind.len()).filter(present).collect(),
     };
     if matches!(stored, ElementsKind::Sparse(_)) {
-        indices.sort_unstable();
+        crate::cold_sort::cold_sort_u32(&mut indices, &mut |left, right| left.cmp(&right));
     }
     let fast = *shape != NO_SHAPE;
     let mut items = Vec::with_capacity(1 + indices.len() * if fast { 2 } else { 1 } + names.len());

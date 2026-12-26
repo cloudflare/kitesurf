@@ -671,14 +671,26 @@ impl StringArena {
         })
     }
 
-    #[cold]
-    #[inline(never)]
+    #[inline(always)]
     pub(crate) fn with_view_slow<T>(
         &mut self,
         id: StringId,
         wide: bool,
         read: &mut dyn FnMut(TextView<'_>) -> T,
     ) -> T {
+        let mut slot = None;
+        self.with_view_slow_dyn(id, wide, &mut |view| slot = Some(read(view)));
+        slot.expect("with_view_slow calls once")
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn with_view_slow_dyn(
+        &mut self,
+        id: StringId,
+        wide: bool,
+        read: &mut dyn FnMut(TextView<'_>),
+    ) {
         let widened = self.view.id == id;
         let bytes = match self.stored(id) {
             Stored::Ascii(text) if !wide => return read(TextView::Ascii(text)),

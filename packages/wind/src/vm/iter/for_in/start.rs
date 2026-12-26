@@ -44,7 +44,7 @@ fn inspect_elements(vm: &Vm, elems_id: ElementsId) -> StartElements {
                 .filter(|(_, v)| !v.is_empty())
                 .map(|(&i, _)| i)
                 .collect();
-            indices.sort_unstable();
+            crate::cold_sort::cold_sort_u32(&mut indices, &mut |left, right| left.cmp(&right));
             StartElements::Present(indices)
         }
     }

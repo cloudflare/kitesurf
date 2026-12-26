@@ -23,6 +23,20 @@ pub(crate) fn cold_sort_u32(slice: &mut [u32], cmp: &mut dyn FnMut(u32, u32) -> 
     heapsort(slice, cmp);
 }
 
+/// Sorts `(u32, u32)` pairs ascending with the same heap sort.
+#[cold]
+#[optimize(size)]
+pub(crate) fn cold_sort_u32_pairs(slice: &mut [(u32, u32)]) {
+    heapsort(slice, &mut |left, right| left.cmp(&right));
+}
+
+/// Sorts `(page, class)` entries by page descending with the same heap sort.
+#[cold]
+#[optimize(size)]
+pub(crate) fn cold_sort_pages_desc(slice: &mut [(u32, u8)]) {
+    heapsort(slice, &mut |left, right| right.0.cmp(&left.0));
+}
+
 fn heapsort<T: Copy>(slice: &mut [T], cmp: &mut dyn FnMut(T, T) -> Ordering) {
     let len = slice.len();
     for root in (0..len / 2).rev() {

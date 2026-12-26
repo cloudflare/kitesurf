@@ -733,9 +733,7 @@ impl Heap {
     /// tell. The lowest pages are filled first, so a burst of garbage is mostly behind it.
     pub(super) fn trim_pages(&mut self, at_once: bool) {
         if self.pages.empty.len() > 1 {
-            self.pages
-                .empty
-                .sort_unstable_by_key(|&(page, _)| core::cmp::Reverse(page));
+            crate::cold_sort::cold_sort_pages_desc(&mut self.pages.empty);
         }
         let needed = core::mem::take(&mut self.pages.needed);
         let bytes = self.cells.capacity() * GRANULE_BYTES;
