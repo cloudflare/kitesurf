@@ -350,7 +350,7 @@ fn forward_bound(vm: &mut Vm, index: u32, site: CallSite) -> Option<(Target, Cal
     let own = upvals.len().checked_sub(BOUND_CELLS)?;
     let this = match data.home {
         Some(object) => Value::from_object(object),
-        None => vm.heap.upvalues.get_raw(upvals.get(1)?.raw())?.value,
+        None => vm.heap.upvalues.get_raw(upvals.get(1)?.raw())?.value(),
     };
     let target = target_of_id(vm, target_id)?;
     if own > 0 {
@@ -376,7 +376,7 @@ fn insert_arguments(vm: &mut Vm, index: u32, site: CallSite, own: usize) -> Opti
         .upval_lists
         .slice(vm.heap.closures.get_raw(index)?.upvalues);
     for (at, cell) in cells.iter().skip(BOUND_CELLS).enumerate() {
-        vm.regs[given + at] = vm.heap.upvalues.get_raw(cell.raw())?.value;
+        vm.regs[given + at] = vm.heap.upvalues.get_raw(cell.raw())?.value();
     }
     Some(())
 }
@@ -700,7 +700,7 @@ pub(crate) fn bound_function(vm: &mut Vm, callee: ObjectId) -> Option<BoundFunct
     }
     let data = vm.heap.closures.get_raw(index)?;
     let target = Value::from_object(data.env?);
-    let read = |cell: &UpvalId| Some(vm.heap.upvalues.get_raw(cell.raw())?.value);
+    let read = |cell: &UpvalId| Some(vm.heap.upvalues.get_raw(cell.raw())?.value());
     let upvals = vm.heap.upval_lists.slice(data.upvalues);
     let this = match data.home {
         Some(object) => Value::from_object(object),

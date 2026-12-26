@@ -31,10 +31,9 @@ fn plain_generator_fast_mark_keeps_saved_values_upvalues_and_microtasks() {
             .heap_mut()
             .alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Generator));
         scope.root_obj(gen1);
-        let upval = scope.heap_mut().alloc_upvalue(UpvalueCell {
-            value: Value::from_object(upval_obj),
-            open: false,
-        });
+        let upval = scope
+            .heap_mut()
+            .alloc_upvalue(UpvalueCell::closed(Value::from_object(upval_obj)));
         let index = scope.heap_mut().generators.alloc_raw(GeneratorData {
             closure: Some(closure),
             saved: vec![Value::from_object(saved_obj), Value::from_string(saved_str)],
