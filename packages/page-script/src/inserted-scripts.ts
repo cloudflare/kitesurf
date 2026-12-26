@@ -66,6 +66,15 @@ async function runBaked(module: string): Promise<void> {
   await run.call(globalThis);
 }
 
+function urlHasCredentials(href: string): boolean {
+  try {
+    const parsed = new URL(href);
+    return parsed.username !== "" || parsed.password !== "";
+  } catch {
+    return false;
+  }
+}
+
 function resolveUrl(src: string): string | null {
   try {
     return new URL(src, getDocumentBaseUrl() || undefined).toString();
@@ -524,6 +533,9 @@ export function runInsertedExternalScript(info: InsertedScriptInfo): void {
   const body = async () => {
     let outcome: "load" | "error" | "silent" = "error";
     try {
+      // Chrome refuses a classic script URL with credentials (a credentialed <base href> gives
+      // one): no request, an error event. Module scripts load with the credentials stripped.
+      if (urlHasCredentials(url)) throw new Error("script URL includes credentials");
       const pre = await insertedScriptAllowed(meta);
       reportOnly(pre);
       if (!pre.allowed) {

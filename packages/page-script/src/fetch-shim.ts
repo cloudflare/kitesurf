@@ -1386,7 +1386,7 @@ function requestReferrerState(input: unknown, init: unknown): RequestReferrerSta
     } else {
       let parsed: URL;
       try {
-        parsed = new URL(value, state.pageUrl || undefined);
+        parsed = new URL(value, getDocumentBaseUrl() || undefined);
       } catch {
         throw new TypeError(
           `Failed to construct 'Request': Referrer '${value}' is not a valid URL.`,
@@ -2397,19 +2397,22 @@ function resolveRequestReferrer(
     initPolicy !== undefined ||
     inputState?.explicitReferrer === true ||
     inputState?.explicitPolicy === true;
+  // The client's URL is the committed document's: a pending cross-document navigation has
+  // already advanced state.pageUrl.
+  const clientUrl = state.documentUrl || state.pageUrl;
   if (raw === undefined || raw === null) {
-    return { source: state.pageUrl, policy, redirectPolicy: "", none: false, explicit };
+    return { source: clientUrl, policy, redirectPolicy: "", none: false, explicit };
   }
   const value = String(raw);
   if (value === "") return { source: "", policy, redirectPolicy: "", none: true, explicit };
   let parsed: URL;
   try {
-    parsed = new URL(value, state.pageUrl || undefined);
+    parsed = new URL(value, getDocumentBaseUrl() || undefined);
   } catch {
-    return { source: state.pageUrl, policy, redirectPolicy: "", none: false, explicit };
+    return { source: clientUrl, policy, redirectPolicy: "", none: false, explicit };
   }
   if (parsed.href === "about:client" || pageOrigin === "" || parsed.origin !== pageOrigin) {
-    return { source: state.pageUrl, policy, redirectPolicy: "", none: false, explicit };
+    return { source: clientUrl, policy, redirectPolicy: "", none: false, explicit };
   }
   return { source: parsed.href, policy, redirectPolicy: "", none: false, explicit };
 }
@@ -2704,6 +2707,11 @@ export function installFetchShim(): void {
         const baseUrl = getDocumentBaseUrl();
         resolved = (baseUrl ? new URL(text, baseUrl).toString() : text) as typeof input;
       }
+    }
+    if (requestUrlHasCredentials(resolved)) {
+      throw new TypeError(
+        "Failed to execute 'fetch': Request cannot be constructed from a URL that includes credentials.",
+      );
     }
     const inputRequest =
       typeof EngineRequest === "function" && input instanceof EngineRequest

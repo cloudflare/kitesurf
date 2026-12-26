@@ -89,6 +89,57 @@ describe("fetch shim <base href> resolution", () => {
     expect(() => new Request("api/items")).toThrow(TypeError);
   });
 
+  it("rejects fetch when <base href> contains credentials", async () => {
+    state.document = { baseURI: "https://user:pass@origin.test/app/" };
+    const seenUrls: string[] = [];
+    installed = async (request) => {
+      seenUrls.push(request.url);
+      return new Response("ok", { status: 200 });
+    };
+    setSessionOutbound(installed);
+
+    await expect(fetch("api/items")).rejects.toThrow(TypeError);
+    await expect(fetch("https://user:pass@origin.test/app/api/items")).rejects.toThrow(TypeError);
+    expect(seenUrls).toEqual([]);
+  });
+
+  it("resolves an explicit relative referrer against document.baseURI", async () => {
+    const carriers: Array<string | undefined> = [];
+    installed = async (request) => {
+      const header = request.headers.find(([k]) => k.toLowerCase() === "x-kitesurf-referrer");
+      carriers.push(header?.[1]);
+      return new Response("ok", { status: 200 });
+    };
+    setSessionOutbound(installed);
+
+    // Workers' RequestInit omits referrer, but page code passes it and the shim reads it.
+    const init = { method: "GET", referrer: "sub/ref" };
+    await fetch("api/items", init);
+    await fetch(new Request("api/items", init));
+    expect(carriers).toEqual([
+      "https://origin.test/app/sub/ref",
+      "https://origin.test/app/sub/ref",
+    ]);
+  });
+
+  it("keeps the committed document as the referrer while a navigation is pending", async () => {
+    state.pageUrl = "https://other.test/login";
+    const carriers: Array<string | undefined> = [];
+    installed = async (request) => {
+      const header = request.headers.find(([k]) => k.toLowerCase() === "x-kitesurf-referrer");
+      carriers.push(header?.[1]);
+      return new Response("ok", { status: 200 });
+    };
+    setSessionOutbound(installed);
+
+    const init: RequestInit & { referrerPolicy: string } = {
+      method: "GET",
+      referrerPolicy: "unsafe-url",
+    };
+    await fetch("api/items", init);
+    expect(carriers).toEqual([PAGE_URL]);
+  });
+
   it("keeps document origin checks when <base href> is cross-origin", async () => {
     state.document = { baseURI: CROSS_ORIGIN_BASE };
 

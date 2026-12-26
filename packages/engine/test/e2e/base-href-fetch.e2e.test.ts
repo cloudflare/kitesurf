@@ -248,3 +248,30 @@ test("import() syntax in evaluated and inserted inline scripts resolves against 
   expect(requests).toContain(`${ORIGIN}/__fixtures/inserted-module/dep.js?via=evaluate`);
   expect(requests).toContain(`${ORIGIN}/__fixtures/inserted-module/dep.js?via=inline`);
 }, 60_000);
+
+test("a runtime-inserted classic script under a credentialed <base href> fires error without a request", async ({
+  page,
+}) => {
+  const requests = recordRequests(page);
+  await page.goto(docUrl(`<base href="https://user:pass@ks.invalid/__fixtures/">`), {
+    waitUntil: "load",
+  });
+
+  const observed = await page.evaluate(async () => {
+    const event = await new Promise<string>((resolve) => {
+      const script = document.createElement("script");
+      script.src = "policy-script.js?tag=credentialed-base";
+      script.addEventListener("load", () => resolve("load"));
+      script.addEventListener("error", () => resolve("error"));
+      document.head.appendChild(script);
+    });
+    const fetchOutcome = await fetch("echo-headers.json").then(
+      () => "resolved",
+      (err) => (err instanceof Error ? err.name : String(err)),
+    );
+    return { event, ran: Reflect.get(globalThis, "__ksRan") ?? [], fetchOutcome };
+  });
+
+  expect(observed).toEqual({ event: "error", ran: [], fetchOutcome: "TypeError" });
+  expect(requests.some((url) => url.includes("credentialed-base"))).toBe(false);
+}, 60_000);
