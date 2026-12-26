@@ -743,11 +743,7 @@ mod tests {
         assert!(ctx.vm().chunks.len() > before);
         for index in before..ctx.vm().chunks.len() {
             let id = ChunkId::new(std::num::NonZeroU32::new((index + 1) as u32).unwrap());
-            assert!(ctx
-                .vm()
-                .chunks
-                .get(id)
-                .is_none_or(|chunk| chunk.text.is_none()));
+            assert!(ctx.vm().chunk_script_source(id).is_none());
         }
         let mut src_fn = format!("function keep() {{ return 1; }}\n{pad}null.x;");
         src_fn.shrink_to_fit();
@@ -773,10 +769,10 @@ mod tests {
         assert!(ctx.vm().chunks.len() > before_fn);
         for index in before_fn..ctx.vm().chunks.len() {
             let id = ChunkId::new(std::num::NonZeroU32::new((index + 1) as u32).unwrap());
-            assert!(ctx.vm().chunks.get(id).is_none_or(|chunk| chunk
-                .text
-                .as_ref()
-                .is_some_and(|(text, _)| text.as_ptr() == ptr)));
+            assert!(ctx
+                .vm()
+                .chunk_script_source(id)
+                .is_some_and(|text| text.as_ptr() == ptr));
         }
     }
 }

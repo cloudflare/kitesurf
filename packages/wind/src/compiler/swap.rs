@@ -393,6 +393,7 @@ fn read_body(body_bytes: &[u8]) -> Result<ChunkBody, JsError> {
         cold,
         expected_slots,
         ctor_samples,
+        source_id: 0,
     })
 }
 
@@ -466,6 +467,10 @@ pub fn evict_chunk(
     store: &dyn CodeStore,
 ) -> Result<bool, JsError> {
     chunks.drop_unwanted(store);
+    let source_id = chunks
+        .get(id)
+        .and_then(Chunk::as_resident)
+        .map_or(0, |body| chunks.source_id_of_body(id, body));
     let Some(chunk) = chunks.get_mut(id) else {
         return Err(corrupt("unknown chunk id for eviction"));
     };
@@ -508,7 +513,10 @@ pub fn evict_chunk(
         inferred_name: body.inferred_name,
         length: body.length,
         flags: body.flags.0,
+        source_id,
+        source_span: body.source_span,
     }));
+    chunks.clear_overflow_source(id);
     chunks.note_eviction();
     Ok(true)
 }
@@ -579,14 +587,22 @@ pub fn restore_chunk(
     store: &dyn CodeStore,
 ) -> Result<(), JsError> {
     chunks.drop_unwanted(store);
-    let Some(chunk) = chunks.get_mut(id) else {
-        return Err(corrupt("unknown chunk id for restore"));
-    };
-    let (key, byte_len, expected_crc, roots) = match &chunk.storage {
-        ChunkStorage::Resident(_) => return Ok(()),
-        ChunkStorage::Swapped(meta) => (meta.key, meta.byte_len, meta.crc32, meta.roots.to_vec()),
-        ChunkStorage::Lazy(_) => return Err(corrupt("chunk is lazy")),
-        ChunkStorage::Freed(_) => return Err(corrupt("the chunk was freed")),
+    let (key, byte_len, expected_crc, roots, source_id) = {
+        let Some(chunk) = chunks.get_mut(id) else {
+            return Err(corrupt("unknown chunk id for restore"));
+        };
+        match &chunk.storage {
+            ChunkStorage::Resident(_) => return Ok(()),
+            ChunkStorage::Swapped(meta) => (
+                meta.key,
+                meta.byte_len,
+                meta.crc32,
+                meta.roots.to_vec(),
+                meta.source_id,
+            ),
+            ChunkStorage::Lazy(_) => return Err(corrupt("chunk is lazy")),
+            ChunkStorage::Freed(_) => return Err(corrupt("the chunk was freed")),
+        }
     };
     let key32 = u32::try_from(key).map_err(|_| corrupt("swapped chunk key out of range"))?;
     let mut bytes = Vec::with_capacity(byte_len as usize);
@@ -599,9 +615,13 @@ pub fn restore_chunk(
     let body = deserialize_chunk(&bytes)?;
     verify_chunk(&body).map_err(|_| corrupt("swapped chunk failed verification"))?;
     verify_restored_constants(&body, &roots)?;
+    let Some(chunk) = chunks.get_mut(id) else {
+        return Err(corrupt("unknown chunk id for restore"));
+    };
     chunk.storage = ChunkStorage::Resident(Box::new(body));
     chunk.entry = Entry::default();
-    chunk.spare_rounds = SPARE_ROUNDS;
+    chunks.set_chunk_source_id(id, source_id);
+    chunks.set_spare_rounds(id, SPARE_ROUNDS);
     store.release(key32, byte_len as usize);
     Ok(())
 }
@@ -613,10 +633,7 @@ pub fn evict_chunk_round(
     id: ChunkId,
     store: &dyn CodeStore,
 ) -> Result<bool, JsError> {
-    if let Some(chunk) = chunks.get_mut(id)
-        && chunk.spare_rounds > 0
-    {
-        chunk.spare_rounds -= 1;
+    if chunks.consume_spare_round(id) {
         return Ok(false);
     }
     evict_chunk(chunks, frames, id, store)

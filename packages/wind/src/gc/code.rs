@@ -146,7 +146,7 @@ impl ReachedCode {
             for &value in chunk.constants() {
                 work.value(value);
             }
-            chunk.parts().for_each(|part| self.reach(part));
+            chunks.parts(id).for_each(|part| self.reach(part));
         }
     }
 }

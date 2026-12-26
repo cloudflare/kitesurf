@@ -481,7 +481,7 @@ impl<'a> Compiler<'a> {
         {
             debug_assert!(!empty_derived);
             if let Some(entry) = self.lazy_store.as_mut().and_then(|s| s.entry_mut(*lazy_id)) {
-                entry.ctx_bits |= crate::compiler::lazy_table::CTX_PATCH_FIELDS;
+                entry.set_ctx_flag(crate::compiler::lazy_table::CTX_PATCH_FIELDS);
             }
             return Ok(());
         }

@@ -89,10 +89,7 @@ impl Vm {
         id: ChunkId,
         store: &dyn CodeStore,
     ) -> Result<bool, JsError> {
-        if let Some(chunk) = self.chunks.get_mut(id)
-            && chunk.spare_rounds > 0
-        {
-            chunk.spare_rounds -= 1;
+        if self.chunks.consume_spare_round(id) {
             return Ok(false);
         }
         self.evict_chunk(id, store)

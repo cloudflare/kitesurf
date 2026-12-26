@@ -239,15 +239,15 @@ fn function_ctor(
         let (program, fn_id) = parsed?;
         let chunk = compile_dynamic_function(vm, program, fn_id, &source)?;
         let anonymous = vm.atoms.known_or_intern(Atom::ANONYMOUS, "anonymous");
+        vm.chunks.set_anonymous_source(chunk);
         if let Some(entry) = vm.chunks.get_mut(chunk) {
-            entry.anonymous_source = true;
             match &mut entry.storage {
                 crate::compiler::bytecode::ChunkStorage::Resident(body) => {
                     body.inferred_name = anonymous;
                 }
                 crate::compiler::bytecode::ChunkStorage::Lazy(id) => {
                     if let Some(lazy) = vm.lazy_store.entry_mut(*id) {
-                        lazy.inferred_name = anonymous;
+                        lazy.set_inferred_name(anonymous);
                     }
                 }
                 crate::compiler::bytecode::ChunkStorage::Swapped(_)
@@ -827,25 +827,22 @@ fn function_to_string(
         return Ok(source);
     }
     let header = vm.heap.header(id);
-    if header.kind == ObjectKind::Closure {
-        let entry =
-            crate::vm::upvalue::closure_chunk(header).and_then(|chunk| vm.chunks.get(chunk));
-        if let Some(entry) = entry
-            && let Some(text) = entry.source_text()
+    if header.kind == ObjectKind::Closure
+        && let Some(chunk) = crate::vm::upvalue::closure_chunk(header)
+        && let Some(text) = vm.chunks.source_text(&vm.lazy_store, chunk)
+    {
+        if vm.chunks.is_anonymous_source(chunk)
+            && let Some(rest) = text.strip_prefix("function ")
         {
-            if entry.anonymous_source
-                && let Some(rest) = text.strip_prefix("function ")
-            {
-                let formatted = format!("function anonymous{rest}");
-                return Ok(sval(vm, &formatted));
-            }
-            let id = if text.is_ascii() {
-                vm.heap.strings.intern_latin1(text.as_bytes())
-            } else {
-                vm.heap.strings.intern_str(text)
-            };
-            return Ok(Value::from_string(id));
+            let formatted = format!("function anonymous{rest}");
+            return Ok(sval(vm, &formatted));
         }
+        let id = if text.is_ascii() {
+            vm.heap.strings.intern_latin1(text.as_bytes())
+        } else {
+            vm.heap.strings.intern_str(text)
+        };
+        return Ok(Value::from_string(id));
     }
     let name = match header.kind {
         ObjectKind::Closure => crate::vm::upvalue::closure_chunk(header)

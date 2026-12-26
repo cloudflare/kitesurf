@@ -83,13 +83,16 @@ fn eval(engine: &mut Engine, source: &str) -> String {
 
 fn compiler_of(vm: &Vm, name: &str) -> Arc<LazyCompilerSnapshot> {
     let atom = vm.atoms.find(name).expect("atom");
-    let entry = vm
+    let (id, entry) = vm
         .lazy_store
         .entries
         .iter()
-        .find(|entry| entry.is_live() && entry.name == atom)
+        .enumerate()
+        .find_map(|(index, entry)| {
+            (entry.is_live() && entry.name() == atom).then_some((index as u32, *entry))
+        })
         .expect("entry");
-    Arc::clone(entry.compiler.as_ref().expect("snapshot"))
+    Arc::clone(vm.lazy_store.snapshot_of(id, &entry).expect("snapshot"))
 }
 
 #[test]

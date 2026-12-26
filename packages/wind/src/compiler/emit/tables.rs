@@ -424,6 +424,7 @@ impl super::Compiler<'_> {
             cold,
             expected_slots: f.expected_slots,
             ctor_samples: f.ctor_samples,
+            source_id: 0,
         };
         if f.steps_before_jump {
             crate::compiler::verify::fuse_superinstructions(&mut body, &mut self.scratch_jump);

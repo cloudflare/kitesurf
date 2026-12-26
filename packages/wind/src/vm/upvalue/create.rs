@@ -541,11 +541,7 @@ fn chunk_closure_meta<'a>(
         )),
         crate::compiler::bytecode::ChunkStorage::Lazy(id) => {
             let entry = lazy.entry(*id)?;
-            Some((
-                ChunkFlags(entry.chunk_flags),
-                false,
-                lazy.plan_descs_of(entry),
-            ))
+            Some((ChunkFlags(entry.chunk_flags()), false, lazy.plan_descs(*id)))
         }
         crate::compiler::bytecode::ChunkStorage::Swapped(_)
         | crate::compiler::bytecode::ChunkStorage::Freed(_) => None,

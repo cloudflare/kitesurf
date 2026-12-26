@@ -89,12 +89,10 @@ fn lazy_snapshot(engine: &mut Engine, expr: &str) -> Arc<LazyCompilerSnapshot> {
     let ChunkStorage::Lazy(lazy_id) = &chunk.storage else {
         panic!("{expr} is not lazy");
     };
+    let entry = vm.lazy_store.entry(*lazy_id).expect("lazy entry");
     Arc::clone(
         vm.lazy_store
-            .entry(*lazy_id)
-            .expect("lazy entry")
-            .compiler
-            .as_ref()
+            .snapshot_of(*lazy_id, entry)
             .expect("compiler snapshot"),
     )
 }

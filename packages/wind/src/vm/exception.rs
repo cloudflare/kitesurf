@@ -813,12 +813,11 @@ mod tests {
         for index in before..realm.vm.chunks.len() {
             let id =
                 crate::value::ChunkId::new(std::num::NonZeroU32::new((index + 1) as u32).unwrap());
-            if realm.vm.chunks.get(id).is_some_and(|chunk| {
-                chunk
-                    .text
-                    .as_ref()
-                    .is_some_and(|(text, _)| text.as_ptr() == input_ptr)
-            }) {
+            if realm
+                .vm
+                .chunk_script_source(id)
+                .is_some_and(|text| text.as_ptr() == input_ptr)
+            {
                 reused = true;
             }
         }

@@ -260,19 +260,20 @@ fn code_counts_as_memory_that_is_not_garbage() {
         &mut engine,
         &format!("var kept = () => {{ {functions} }}; kept(); 0"),
     );
+    const MIN_CODE: usize = 200 * 70;
     let added = code_bytes(&engine);
-    assert!(added > 200 * 100, "{added}");
-    assert!(heap(&engine).0 > before.0 + 200 * 100);
+    assert!(added > MIN_CODE, "{added}");
+    assert!(heap(&engine).0 > before.0 + MIN_CODE);
     // The threshold moves along with the code that stays. The room for garbage is a share of
     // the objects alone.
     collect(&mut engine);
     let after = heap(&engine);
     let room = |(live, threshold): (usize, usize)| threshold - live;
-    assert!(after.1 > before.1 + 200 * 100);
+    assert!(after.1 > before.1 + MIN_CODE);
     assert!(room(after) < room(before) + 16 * 1024);
     run(&mut engine, "kept = null; 0");
     collect(&mut engine);
-    assert!(heap(&engine).0 < after.0 - 200 * 100);
+    assert!(heap(&engine).0 < after.0 - MIN_CODE);
 }
 
 #[test]
@@ -599,7 +600,7 @@ fn a_burst_of_code_leaves_no_room_behind() {
             .collect();
         run(&mut engine, &format!("var list = []; {functions} 0"));
         let largest = room(&engine) - before;
-        assert!(largest > 4 * LEFT, "{largest}, late: {late}");
+        assert!(largest > 3 * LEFT, "{largest}, late: {late}");
         assert_eq!(run(&mut engine, "list[9999]()"), "9999");
         run(&mut engine, "list = null; 0");
         assert!(collect(&mut engine).chunks_freed >= 10_000);

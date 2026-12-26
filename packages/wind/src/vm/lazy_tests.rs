@@ -3,9 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! VM first-call compilation, lifetime rules, and hookup tests.
-
 use std::cell::RefCell;
-
 use super::*;
 use crate::compiler::bytecode::{ChunkFlags, ChunkStorage, Entry};
 use crate::compiler::{evict_chunk, restore_chunk};
@@ -16,42 +14,35 @@ use crate::realm::Realm;
 use crate::value::{ChunkId, ShapeId, Value};
 use crate::vm::NativeFnPtr;
 use crate::{DefaultHost, Engine};
-
 fn lazy_engine() -> Engine {
     let mut engine = Engine::new().expect("engine");
     engine.realm_mut().vm.enable_lazy_compilation_forced();
     engine
 }
-
 fn lazy_realm() -> Realm {
     let mut realm = Realm::new().expect("realm");
     realm.vm.enable_lazy_compilation_forced();
     realm
 }
-
 fn value_text(vm: &mut Vm, value: Value) -> String {
     let text =
         crate::vm::ops::to_string_value_with_host(vm, &mut DefaultHost, value).expect("stringify");
     let id = text.as_string().expect("string");
     vm.heap.strings.to_rust_string_lossy(id)
 }
-
 #[derive(Default)]
 struct MemStore {
     entries: RefCell<Vec<Option<Vec<u8>>>>,
 }
-
 impl SwapStore for MemStore {
     fn min_bytes(&self) -> usize {
         1
     }
-
     fn put(&self, bytes: &[u8]) -> Option<u32> {
         let mut entries = self.entries.borrow_mut();
         entries.push(Some(bytes.to_vec()));
         Some(entries.len() as u32)
     }
-
     fn read(&self, key: u32, offset: usize, len: usize, out: &mut Vec<u8>) -> bool {
         let entries = self.entries.borrow();
         let Some(Some(bytes)) = entries.get((key as usize).saturating_sub(1)) else {
@@ -64,10 +55,8 @@ impl SwapStore for MemStore {
         out.extend_from_slice(&bytes[offset..offset + len]);
         true
     }
-
     fn release(&self, _key: u32, _len: usize) {}
 }
-
 fn stub_chunk(vm: &Vm) -> ChunkId {
     for raw in 1..=vm.chunks.len() as u32 {
         let id = ChunkId(core::num::NonZeroU32::new(raw).expect("chunk"));
@@ -81,24 +70,24 @@ fn stub_chunk(vm: &Vm) -> ChunkId {
     }
     panic!("missing lazy stub chunk");
 }
-
 /// The deferred function that captures a variable. Tests give it a wrong plan, which is the
 /// only way to make the compilation of parsed code fail.
 fn capturing_entry(vm: &Vm) -> u32 {
     vm.lazy_store
         .entries
         .iter()
-        .position(|entry| entry.is_live() && entry.plan_len > 0)
+        .enumerate()
+        .position(|(index, entry)| {
+            entry.is_live() && vm.lazy_store.plan_len_of(index as u32, entry) > 0
+        })
         .expect("holder entry") as u32
 }
-
 fn declare_native(engine: &mut Engine, name: &str, function: NativeFnPtr) {
     let vm = &mut engine.realm_mut().vm;
     let atom = vm.intern(name);
     let value = vm.register_native(atom, function);
     vm.declare_global(atom, value, true);
 }
-
 /// Each case has an engine to itself, because the first call of its functions is the one that
 /// matters.
 fn check(natives: &[(&str, NativeFnPtr)], cases: &[(&str, &str)]) {
@@ -115,20 +104,23 @@ fn check(natives: &[(&str, NativeFnPtr)], cases: &[(&str, &str)]) {
         }
     }
 }
-
 /// Makes the first call of the function that captures a variable fail, and returns its script.
 /// The chunks that this call has added until then are dropped.
 fn break_plan(vm: &mut Vm) -> u32 {
-    let entry = vm
+    let (id, script) = vm
         .lazy_store
         .entries
-        .iter_mut()
-        .find(|entry| entry.is_live() && entry.plan_len > 0)
+        .iter()
+        .enumerate()
+        .find_map(|(index, entry)| {
+            let id = index as u32;
+            (entry.is_live() && vm.lazy_store.plan_len_of(id, entry) > 0)
+                .then(|| (id, vm.lazy_store.script_of(id, entry)))
+        })
         .expect("entry");
-    entry.plan_len = 0;
-    entry.script
+    vm.lazy_store.set_plan_len(id, 0);
+    script
 }
-
 /// Runs `source` with an object `o` that a script uses as a map. Such an object has no shape,
 /// so nothing keeps the name of a property that was deleted.
 fn lazy_engine_with_map(source: &str) -> Engine {
@@ -139,7 +131,6 @@ fn lazy_engine_with_map(source: &str) -> Engine {
         .expect("setup");
     engine
 }
-
 /// Frees the names that nothing mentions, and gives the place of `name` to another one. A
 /// string that still trusted its old atom would then find the wrong property.
 fn recycle(engine: &mut Engine, name: &str) {
@@ -160,7 +151,6 @@ fn recycle(engine: &mut Engine, name: &str) {
         "{taken:?}"
     );
 }
-
 #[test]
 fn first_call_paths_compile_once() {
     let mut engine = lazy_engine();
@@ -183,7 +173,6 @@ fn first_call_paths_compile_once() {
     assert_eq!(engine.eval_script("f(10)").expect("second call"), "11");
     let (_, compiled_after, _) = engine.realm().vm.lazy_run_stats();
     assert_eq!(compiled_after, compiled);
-
     let mut realm = lazy_realm();
     let value = realm
         .vm
@@ -206,7 +195,6 @@ fn first_call_paths_compile_once() {
     let (_, compiled, _) = realm.vm.lazy_run_stats();
     assert!(compiled >= 1);
 }
-
 #[test]
 fn arguments_and_registers_match_eager() {
     let mut engine = lazy_engine();
@@ -219,7 +207,6 @@ fn arguments_and_registers_match_eager() {
         "1,2,3,4"
     );
 }
-
 #[test]
 fn compile_error_repeats_and_keeps_source() {
     let mut engine = lazy_engine();
@@ -231,7 +218,6 @@ fn compile_error_repeats_and_keeps_source() {
         )
         .expect("setup");
     let script = break_plan(&mut engine.realm_mut().vm);
-
     let error = engine
         .realm_mut()
         .vm
@@ -240,14 +226,12 @@ fn compile_error_repeats_and_keeps_source() {
     assert_eq!(error.message, "lazy upvalue plan missed capture");
     let vm = &mut engine.realm_mut().vm;
     assert!(vm.lazy_store.script_source(script).is_some());
-
     let caught = engine
         .eval_script("try { holder() } catch (e) { e.message }")
         .expect("caught");
     assert_eq!(caught, "lazy upvalue plan missed capture");
     assert_eq!(engine.eval_script("1 + 1").expect("recovers"), "2");
 }
-
 #[test]
 fn reclaim_atoms_keeps_deferred_binding_atoms() {
     let mut engine = lazy_engine();
@@ -261,7 +245,6 @@ fn reclaim_atoms_keeps_deferred_binding_atoms() {
     assert!(reclaimed > 0, "expected atoms to be reclaimed");
     assert_eq!(engine.eval_script("fn()").expect("call"), "42");
 }
-
 #[test]
 fn a_first_call_and_a_string_agree_on_a_name_that_was_freed() {
     let mut engine = lazy_engine_with_map(
@@ -275,7 +258,6 @@ fn a_first_call_and_a_string_agree_on_a_name_that_was_freed() {
         "undefined,false,undefined,3,3,3"
     );
 }
-
 #[test]
 fn an_evicted_chunk_and_a_string_agree_on_a_name() {
     let mut engine = lazy_engine_with_map(
@@ -303,7 +285,6 @@ fn an_evicted_chunk_and_a_string_agree_on_a_name() {
     let source = "[read(o), o[key], o[gone], o.other_name].join()";
     assert_eq!(engine.eval_script(source).expect("read"), "7,7,8,8");
 }
-
 #[test]
 fn a_string_forgets_a_name_that_only_a_dropped_chunk_mentioned() {
     let mut engine = lazy_engine_with_map(
@@ -321,7 +302,6 @@ fn a_string_forgets_a_name_that_only_a_dropped_chunk_mentioned() {
     let source = "o[key] = 3; [o[key], o.dropped_name, key in o].join()";
     assert_eq!(engine.eval_script(source).expect("read"), "3,3,true");
 }
-
 #[test]
 fn source_url_reaches_compiled_and_nested_chunks() {
     let source = "function outer() { return function inner() { throw new Error('boom') } } \
@@ -343,7 +323,6 @@ fn source_url_reaches_compiled_and_nested_chunks() {
     assert_eq!(actual, expected);
     assert!(actual.contains(url), "lazy stack: {actual}");
 }
-
 #[test]
 fn swap_skips_stubs_and_evicts_compiled_chunks() {
     let mut engine = lazy_engine();
@@ -360,7 +339,6 @@ fn swap_skips_stubs_and_evicts_compiled_chunks() {
     restore_chunk(&mut vm.chunks, stub, &store).expect("restore");
     assert_eq!(engine.eval_script("f()").expect("again"), "7");
 }
-
 #[test]
 fn metadata_and_stacks_match_eager() {
     let cases = [
@@ -388,7 +366,6 @@ fn metadata_and_stacks_match_eager() {
     assert_eq!(lazy_error.message, eager_error.message);
     assert_eq!(lazy_error.span, eager_error.span);
 }
-
 #[test]
 fn deep_recursion_first_call_uses_normal_stack_error() {
     let source = "function f(n) { if (n === 0) return 0; return f(n - 1) } f(20000)";
@@ -401,7 +378,6 @@ fn deep_recursion_first_call_uses_normal_stack_error() {
     assert_eq!(lazy_error.message, eager_error.message);
     assert_eq!(lazy.eval_script("1 + 1").expect("recovers"), "2");
 }
-
 #[test]
 fn long_sums_and_chains_do_not_exhaust_the_stack() {
     let sum = "+x".repeat(30_000);
@@ -423,7 +399,6 @@ fn long_sums_and_chains_do_not_exhaust_the_stack() {
     let result = thread.spawn(run).expect("spawn").join().expect("join");
     assert_eq!(result, ("30000,200".to_owned(), true));
 }
-
 #[test]
 fn finalization_callback_first_call_runs() {
     let mut engine = lazy_engine();
@@ -438,7 +413,6 @@ fn finalization_callback_first_call_runs() {
     engine.eval_script("0").expect("checkpoint");
     assert_eq!(engine.eval_script("log.join()").expect("log"), "cleanup");
 }
-
 #[test]
 fn generator_new_getter_to_primitive_and_promise_calls_run_stubs() {
     let mut engine = lazy_engine();
@@ -480,11 +454,9 @@ fn generator_new_getter_to_primitive_and_promise_calls_run_stubs() {
         .expect("promise");
     assert_eq!(engine.eval_script("out").expect("settled"), "2");
 }
-
 fn padding() -> String {
     "var padding = 1; ".repeat(40)
 }
-
 #[test]
 fn indirect_eval_lazy_function_captures_eval_scope() {
     let pad = padding();
@@ -492,7 +464,6 @@ fn indirect_eval_lazy_function_captures_eval_scope() {
     let mut engine = Engine::new().expect("engine");
     assert_eq!(engine.eval_script(&source).expect("indirect eval"), "4");
 }
-
 #[test]
 fn lazy_function_caller_matches_sloppy_and_strict_rules() {
     let pad = padding();
@@ -507,7 +478,6 @@ fn lazy_function_caller_matches_sloppy_and_strict_rules() {
         "TypeError"
     );
 }
-
 #[test]
 fn lazy_function_with_three_hundred_locals_sums() {
     let mut decls = String::new();
@@ -526,7 +496,6 @@ fn lazy_function_with_three_hundred_locals_sums() {
         "44850"
     );
 }
-
 #[test]
 fn immediate_call_arguments_and_single_function_scripts_compile_at_once() {
     let mut engine = Engine::new().expect("engine");
@@ -541,7 +510,6 @@ fn immediate_call_arguments_and_single_function_scripts_compile_at_once() {
     );
     let (created, compiled, _) = engine.realm().vm.lazy_run_stats();
     assert!(cfg!(feature = "preparse_all") || (created, compiled) == (0, 0));
-
     let mut realm = Realm::new().expect("realm");
     realm.vm.enable_lazy_compilation(0);
     let value = realm
@@ -562,7 +530,6 @@ fn immediate_call_arguments_and_single_function_scripts_compile_at_once() {
     let (created, compiled, _) = realm.vm.lazy_run_stats();
     assert_eq!((created, compiled), (0, 0));
 }
-
 #[test]
 fn functions_in_array_named_and_constructed_arguments_stay_deferred() {
     for source in [
@@ -578,7 +545,6 @@ fn functions_in_array_named_and_constructed_arguments_stay_deferred() {
         assert_eq!(compiled, 0, "source {source}");
     }
 }
-
 #[test]
 fn immediate_marked_functions_keep_metadata() {
     let cases = [
@@ -594,7 +560,6 @@ fn immediate_marked_functions_keep_metadata() {
         assert_eq!(actual, expected, "source {source}");
     }
 }
-
 #[test]
 fn a_function_inside_a_late_one_has_its_own_text() {
     let source = "/* first */ function outer() { function inner() { return () => 1 } return inner }
@@ -603,7 +568,6 @@ fn a_function_inside_a_late_one_has_its_own_text() {
     let expected = "function inner() { return () => 1 }|() => 1";
     assert_eq!(text.as_deref(), Ok(expected));
 }
-
 #[test]
 fn first_calls_keep_all_arguments_and_clear_the_missing_ones() {
     check(
@@ -638,7 +602,6 @@ fn first_calls_keep_all_arguments_and_clear_the_missing_ones() {
         ],
     );
 }
-
 #[test]
 fn functions_compile_whichever_way_they_are_first_called() {
     const BASE: &str = "function P(...a) { this.a = a.join(''); this.t = new.target } ";
@@ -720,7 +683,6 @@ fn functions_compile_whichever_way_they_are_first_called() {
         ],
     );
 }
-
 /// The caches of these reads, writes and calls are filled by the first function. The next ones
 /// then have their first call in the fast path, which has looked at nothing but the stub.
 #[test]
@@ -829,7 +791,6 @@ fn callers_with_many_locals_can_make_the_first_call() {
     let once = "123undefined,298,3,5,299";
     check(&[], &[(&source, &format!("{once};{once}"))]);
 }
-
 fn collect(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -868,7 +829,6 @@ fn a_collection_in_the_first_call_sees_all_registers() {
         ],
     );
 }
-
 /// Describes the frame of the function that calls it.
 fn frame_shape(
     vm: &mut Vm,
@@ -931,15 +891,16 @@ fn a_stub_promises_what_the_function_keeps() {
         let chunk = vm.chunks.get_mut(chunk_id).expect("chunk");
         assert!(matches!(chunk.storage, ChunkStorage::Lazy(_)), "{function}");
         assert!(chunk.enter(Entry::RUNS).is_none(), "{function}");
-        let ChunkStorage::Lazy(lazy_id) = &chunk.storage else {
+        let ChunkStorage::Lazy(lazy_id) = chunk.storage else {
             unreachable!();
         };
-        let lazy = vm.lazy_store.entry(*lazy_id).expect("lazy");
+        let lazy = vm.lazy_store.entry(lazy_id).expect("lazy");
+        let plan_len = vm.lazy_store.plan_len_of(lazy_id, lazy) as usize;
         let before = (
             vm.chunk_flags(chunk_id),
             vm.chunk_length(chunk_id),
             vm.chunk_property_name(chunk_id),
-            lazy.plan_len as usize,
+            plan_len,
         );
         engine.eval_script("f({}, []); 0").expect(function);
         let vm = &mut engine.realm_mut().vm;
@@ -968,9 +929,10 @@ fn a_failed_first_call_leaves_nothing_behind_and_can_be_repeated() {
     engine.eval_script(setup).expect("setup");
     let vm = &mut engine.realm_mut().vm;
     let id = capturing_entry(vm) as usize;
-    let entry = &mut vm.lazy_store.entries[id];
-    let saved = entry.plan_len;
-    entry.plan_len = 0;
+    let saved = vm
+        .lazy_store
+        .plan_len_of(id as u32, &vm.lazy_store.entries[id]);
+    vm.lazy_store.set_plan_len(id as u32, 0);
     let compiled = vm.lazy_run_stats().1;
     for call in [
         "holder(1, 2, 3)",
@@ -992,7 +954,7 @@ fn a_failed_first_call_leaves_nothing_behind_and_can_be_repeated() {
     }
     let vm = &mut engine.realm_mut().vm;
     assert_eq!(vm.lazy_run_stats().1, compiled);
-    vm.lazy_store.entries[id].plan_len = saved;
+    vm.lazy_store.set_plan_len(id as u32, saved);
     let first = engine.eval_script("holder(1, 2, 3)").expect("compiles");
     assert_eq!(first, "41,true,3");
 }
