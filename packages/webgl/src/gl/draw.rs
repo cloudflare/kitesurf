@@ -3049,8 +3049,10 @@ impl GlContext {
         let base_state = self.draw_state;
         let state = &base_state;
         let mut need_default_resolve = false;
-        let mut tf_staged_clip: Vec<f32> = Vec::new();
-        let mut tf_staged_groups: Vec<(usize, usize, usize, usize)> = Vec::new();
+        if tf_capture {
+            self.tf_staged_clip.clear();
+            self.tf_staged_groups.clear();
+        }
         if cache_hit {
             // A clip-cache hit replays one static instance from the stored stream.
             let (vertices, stride) = match cached_stream {
@@ -3287,9 +3289,10 @@ impl GlContext {
                     }
                 }
                 if tf_capture {
-                    let start = tf_staged_clip.len();
-                    tf_staged_clip.extend_from_slice(self.clip_verts.flat());
-                    tf_staged_groups.push((
+                    let start = self.tf_staged_clip.len();
+                    self.tf_staged_clip
+                        .extend_from_slice(self.clip_verts.flat());
+                    self.tf_staged_groups.push((
                         start,
                         indices.len(),
                         group as usize,
@@ -3453,8 +3456,10 @@ impl GlContext {
                 .and_then(|tf| self.programs.get(&tf.program))
                 .and_then(|program| program.tf_layout.clone());
             if let Some(layout) = layout {
-                for (start, vertex_count, instance_count, stride) in tf_staged_groups {
-                    let stream = tf_staged_clip.get(start..).unwrap_or(&[]);
+                for group_index in 0..self.tf_staged_groups.len() {
+                    let (start, vertex_count, instance_count, stride) =
+                        self.tf_staged_groups[group_index];
+                    let stream = self.tf_staged_clip.get(start..).unwrap_or(&[]);
                     let Some(tf) = self.transform_feedbacks.get_mut(&bound) else {
                         break;
                     };
@@ -3531,6 +3536,8 @@ impl GlContext {
         }
         trim_clip_verts(&mut self.clip_verts);
         trim_clip_verts(&mut self.unique_verts);
+        trim_scratch(&mut self.tf_staged_clip);
+        trim_scratch(&mut self.tf_staged_groups);
         trim_scratch(&mut self.remap);
         trim_scratch(&mut self.remap_stamp);
         trim_scratch(&mut self.used_verts);

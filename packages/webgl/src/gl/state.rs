@@ -105,6 +105,10 @@ pub struct GlContext {
     pub(super) tf_primitives_written_counter: u64,
     pub(super) tf_query_active: bool,
     pub(super) tf_query_result: u64,
+    /// Staged clip stream of the current draw's transform-feedback capture, reused across draws.
+    pub(super) tf_staged_clip: Vec<f32>,
+    /// `(start, vertex_count, instance_count, stride)` groups inside `tf_staged_clip`.
+    pub(super) tf_staged_groups: Vec<(usize, usize, usize, usize)>,
     pub(super) samples_passed_counter: u64,
     pub(super) occlusion_query_active: bool,
     pub(super) occlusion_query_target: u32,
@@ -367,6 +371,8 @@ impl GlContext {
             tf_primitives_written_counter: 0,
             tf_query_active: false,
             tf_query_result: 0,
+            tf_staged_clip: Vec::new(),
+            tf_staged_groups: Vec::new(),
             samples_passed_counter: 0,
             occlusion_query_active: false,
             occlusion_query_target: 0,
