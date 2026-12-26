@@ -224,28 +224,6 @@ pub(super) fn to_fixed_short(vm: &mut Vm, this: Value, digits: Value) -> Value {
 }
 
 #[inline(always)]
-pub(super) fn split_shortcut(vm: &mut Vm, this: Value, first: Value, second: Value) -> Value {
-    let Some(input) = this.as_string() else {
-        return Value::EMPTY;
-    };
-    let Some(sep) = first.as_string() else {
-        return Value::EMPTY;
-    };
-    let lim = if second.is_undefined() {
-        u32::MAX
-    } else {
-        let Some(int) = second.as_i32() else {
-            return Value::EMPTY;
-        };
-        int as u32
-    };
-    if lim == 0 {
-        return Value::EMPTY;
-    }
-    crate::builtins::string::extra::split_shortcut_fast(vm, input, sep, lim)
-}
-
-#[inline(always)]
 fn find_short_bytes(hay: &[u8], pat: &[u8]) -> Option<usize> {
     let m = pat.len();
     if m == 0 {
@@ -473,16 +451,6 @@ pub(super) fn extended_shortcut(
     first: Value,
     second: Value,
 ) -> u64 {
-    if shortcut.0 >= Shortcut::PROMISE_THEN.0 && shortcut.0 <= Shortcut::PROMISE_RESOLVE.0 {
-        return crate::builtins::promise::call_shortcut(
-            vm,
-            host,
-            shortcut.0 - Shortcut::PROMISE_THEN.0,
-            this,
-            first,
-            second,
-        );
-    }
     if shortcut == Shortcut::PROMISE_RESOLVING_RESOLVE
         || shortcut == Shortcut::PROMISE_RESOLVING_REJECT
     {
@@ -508,13 +476,6 @@ pub(super) fn extended_shortcut(
             vm, window, argc, this, first, second,
         )
         .to_bits();
-    }
-    if shortcut == Shortcut::OBJECT_ENTRIES {
-        return first
-            .as_object()
-            .and_then(|id| crate::builtins::object::copy::entries_fast(vm, id))
-            .unwrap_or(Value::EMPTY)
-            .to_bits();
     }
     if shortcut == Shortcut::OBJECT_DEFINE_PROPERTY {
         if argc >= 3

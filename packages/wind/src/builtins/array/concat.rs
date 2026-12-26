@@ -356,7 +356,7 @@ fn charge_work_exhaust(vm: &mut Vm, units: u64) -> bool {
 }
 
 #[inline(never)]
-fn slice_fast(vm: &mut Vm, this: Value, start_arg: Value, end_arg: Value) -> Value {
+pub(crate) fn slice_fast(vm: &mut Vm, this: Value, start_arg: Value, end_arg: Value) -> Value {
     let Some(elements) = slice_source_elements(vm, this) else {
         return Value::EMPTY;
     };
@@ -460,8 +460,8 @@ fn slice_i32_fast(vm: &mut Vm, id: ElementsId, start_arg: Value, end_arg: Value)
 }
 
 #[inline(never)]
-fn concat_fast(vm: &mut Vm, this: Value, other: Value, argc: u8) -> Value {
-    if argc != 1 || !this.is_object() || !array_concat_is_default(vm) {
+pub(crate) fn concat_fast(vm: &mut Vm, this: Value, other: Value) -> Value {
+    if !this.is_object() || !array_concat_is_default(vm) {
         return Value::EMPTY;
     }
     let (Some(le), Some(re)) = (
@@ -555,32 +555,13 @@ fn concat_i32_fast(vm: &mut Vm, left_id: ElementsId, right_id: ElementsId) -> Op
     )
 }
 
-/// Direct shortcut entry for plain `Array.prototype.slice` and single-arg `concat`.
-/// Returns `Value::EMPTY` on any exotic array, hole, or fuel exhaustion for full fallback.
-#[inline(never)]
-pub(crate) fn array_copy_shortcut(
-    vm: &mut Vm,
-    is_slice: bool,
-    argc: u8,
-    this: Value,
-    first: Value,
-    second: Value,
-) -> u64 {
-    let value = if is_slice {
-        slice_fast(vm, this, first, second)
-    } else {
-        concat_fast(vm, this, first, argc)
-    };
-    value.to_bits()
-}
-
 /// Only accepts `i32`/`undefined` bounds and hole-free dense arrays, so user conversions or
 /// prototype index lookups cannot run on this path.
 pub(super) fn slice_plain(vm: &mut Vm, this: Value, args: &[Value]) -> Option<R<Value>> {
     let start_arg = args.first().copied().unwrap_or(Value::UNDEFINED);
     let end_arg = args.get(1).copied().unwrap_or(Value::UNDEFINED);
     let had_fuel = vm.fuel > 0;
-    let out = Value(array_copy_shortcut(vm, true, 2, this, start_arg, end_arg));
+    let out = slice_fast(vm, this, start_arg, end_arg);
     if !out.is_empty() {
         return Some(Ok(out));
     }
@@ -592,14 +573,7 @@ pub(super) fn slice_plain(vm: &mut Vm, this: Value, args: &[Value]) -> Option<R<
 
 fn concat_two_arrays(vm: &mut Vm, this: Value, other: Value) -> Option<R<Value>> {
     let had_fuel = vm.fuel > 0;
-    let out = Value(array_copy_shortcut(
-        vm,
-        false,
-        1,
-        this,
-        other,
-        Value::UNDEFINED,
-    ));
+    let out = concat_fast(vm, this, other);
     if !out.is_empty() {
         return Some(Ok(out));
     }

@@ -522,10 +522,45 @@ fn split_single_byte_inner(
     array
 }
 
+/// Direct `run_map` entry for `String.prototype.split` on plain string receivers.
+/// Reads the caller's window once and returns `Value::EMPTY` on zero limit or miss.
+#[inline(never)]
+pub(crate) fn split_shortcut_window(vm: &mut Vm, window: usize, argc: u8) -> Value {
+    if argc == 0 {
+        return Value::EMPTY;
+    }
+    let (this, first, lim) = if argc == 1 {
+        let Some(&[this, first]) = vm.regs.get(window + 1..window + 3) else {
+            return Value::EMPTY;
+        };
+        (this, first, u32::MAX)
+    } else {
+        let Some(&[this, first, second]) = vm.regs.get(window + 1..window + 4) else {
+            return Value::EMPTY;
+        };
+        let lim = if second.is_undefined() {
+            u32::MAX
+        } else {
+            let Some(int) = second.as_i32() else {
+                return Value::EMPTY;
+            };
+            int as u32
+        };
+        if lim == 0 {
+            return Value::EMPTY;
+        }
+        (this, first, lim)
+    };
+    let (Some(input), Some(sep)) = (this.as_string(), first.as_string()) else {
+        return Value::EMPTY;
+    };
+    split_shortcut_fast(vm, input, sep, lim)
+}
+
 /// Serves cached splits and uncached single-byte ASCII splits directly from the call shortcut.
 /// Ropes, UTF-16 inputs, and multi-byte or non-ASCII separators return `Value::EMPTY`.
-#[inline(never)]
-pub(crate) fn split_shortcut_fast(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> Value {
+#[inline(always)]
+fn split_shortcut_fast(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> Value {
     if let Some((owner, elements)) = find_split(vm, input, sep, lim) {
         return alloc_shared_array(vm, owner, elements);
     }
