@@ -4,6 +4,8 @@
 
 //! Post-layout fragment rounding to a pixel or character-cell grid.
 
+use rustc_hash::FxHashMap;
+
 use crate::box_tree::{BoxKind, BoxTree};
 use crate::fragment::{FragmentPayload, FragmentTree, LineBox, LineItem};
 use crate::geometry::{round_away, PhysicalEdges, PhysicalRect};
@@ -96,7 +98,8 @@ pub(crate) struct RoundBackup {
     rects: Vec<PhysicalRect>,
     /// Ids owning each slot of `rects`.
     ids: Vec<FragmentId>,
-    cells: Vec<Option<CellBackup>>,
+    /// Cell-grid backups of the ids whose edges and payload rounding moved, by fragment id.
+    cells: FxHashMap<FragmentId, CellBackup>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -104,20 +107,6 @@ struct CellBackup {
     border: PhysicalEdges,
     padding: PhysicalEdges,
     payload: FragmentPayload,
-}
-
-fn save<T>(slots: &mut Vec<Option<T>>, id: FragmentId, value: T) {
-    let index = id.index() as usize;
-    if index >= slots.len() {
-        slots.resize_with(index + 1, || None);
-    }
-    slots[index] = Some(value);
-}
-
-fn saved<T: Copy>(slots: &[Option<T>]) -> impl Iterator<Item = (FragmentId, T)> + '_ {
-    (0u32..)
-        .zip(slots)
-        .filter_map(|(index, slot)| FragmentId::from_index(index).zip(*slot))
 }
 
 impl RoundBackup {
@@ -164,7 +153,7 @@ impl RoundBackup {
                 fragment.border_rect = rect;
             }
         }
-        for (id, backup) in saved(&self.cells) {
+        for (&id, backup) in &self.cells {
             if let Some(fragment) = tree.get_mut(id) {
                 fragment.set_payload(backup.payload);
             }
@@ -189,14 +178,13 @@ impl RoundBackup {
     /// Payload before rounding to a grid of cells. That can move the lines of a fragment, and then
     /// both the old and the new ones are in use.
     pub(crate) fn payload(&self, id: FragmentId) -> Option<FragmentPayload> {
-        let cell = self.cells.get(id.index() as usize)?;
-        cell.map(|cell| cell.payload)
+        self.cells.get(&id).map(|cell| cell.payload)
     }
 
     /// Follow lines that moved or went away. The next pass restores this payload, and would point
     /// the fragment at the lines of another one.
     pub(crate) fn set_payload(&mut self, id: FragmentId, payload: FragmentPayload) {
-        if let Some(Some(cell)) = self.cells.get_mut(id.index() as usize) {
+        if let Some(cell) = self.cells.get_mut(&id) {
             cell.payload = payload;
         }
     }
@@ -213,9 +201,7 @@ impl RoundBackup {
                 self.remove_slot(at);
             }
         }
-        if let Some(cell) = self.cells.get_mut(index) {
-            *cell = None;
-        }
+        self.cells.remove(&id);
     }
 
     /// Record the unrounded rect of `id`, comparing with what rounding left in the tree. A rect
@@ -276,7 +262,7 @@ impl RoundBackup {
 
     /// Unrounded border and padding edges recorded for `id`.
     pub(crate) fn unrounded_edges(&self, id: FragmentId) -> Option<(PhysicalEdges, PhysicalEdges)> {
-        let cell = self.cells.get(id.index() as usize).copied().flatten()?;
+        let cell = self.cells.get(&id)?;
         Some((cell.border, cell.padding))
     }
 }
@@ -495,7 +481,7 @@ fn round_fragment(
             padding,
             payload,
         };
-        save(&mut backup.cells, id, cell);
+        backup.cells.insert(id, cell);
         apply_cell_grid(tree, id, pos, far, steps, border, padding);
     }
     if let Some(target) = tree.get_mut(id) {

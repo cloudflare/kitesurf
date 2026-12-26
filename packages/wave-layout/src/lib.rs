@@ -683,6 +683,9 @@ const GIANT_MIN_LINES: usize = 256;
 
 /// Dead line bytes that print eviction lets pile up before compacting line storage.
 const PRINT_COMPACT_BYTES: usize = 4 * 1024 * 1024;
+/// Small pages keep the old fragments for reuse on a width change: laying them out again costs
+/// more than their memory, which is not what sets the peak.
+const WIDTH_DROP_MIN_FRAGMENTS: usize = 4096;
 
 /// A cache needs this many queries and entries before sorting and band search beat a linear scan.
 const BAND_QUERY_MIN: u8 = 2;
@@ -1075,7 +1078,18 @@ impl LayoutEngine {
         }
         let mut prev_fragments = Box::<FragmentTree>::default();
         std::mem::swap(&mut *prev_fragments, &mut self.fragments);
-        self.round_backup.restore(&mut prev_fragments);
+        let width_changed = viewport_size_changed && self.last_viewport.0 != viewport_key.0;
+        if reuse_allowed && width_changed && prev_fragments.len() >= WIDTH_DROP_MIN_FRAGMENTS {
+            // A width change gives width-dependent boxes new constraints, so the old fragments
+            // cannot be copied. Drop the tree, its layouts and its rounding state before the new
+            // tree takes their memory.
+            prev_fragments.clear();
+            self.round_backup.clear();
+            self.cache.drop_layouts();
+            reuse_allowed = false;
+        } else {
+            self.round_backup.restore(&mut prev_fragments);
+        }
         if style_epoch_changed || font_generation_changed {
             self.cache.clear();
         }

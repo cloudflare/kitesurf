@@ -230,6 +230,15 @@ impl LayoutCache {
         self.trial_copies.clear();
     }
 
+    /// Drop the layouts of the last pass, keeping what was measured and prepared. A width change
+    /// gives width-dependent boxes new constraints and frees their old fragments with them.
+    pub(crate) fn drop_layouts(&mut self) {
+        self.last = LayoutTable::default();
+        self.current = LayoutTable::default();
+        self.laid_out = Vec::new();
+        self.trial_copies = Vec::new();
+    }
+
     /// Keep a layout for other constraints, which come to the same.
     /// The caller has to know that nothing in the box reads the difference.
     pub(crate) fn rekey_layout(&mut self, box_id: BoxId, constraint_hash: u64) {

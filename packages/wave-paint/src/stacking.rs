@@ -623,6 +623,10 @@ struct FrameNode {
 
 const ORIGIN_SET: u8 = 8;
 
+/// Slots in one page of the fragment table. A page is allocated when a fragment on it is
+/// written, so painting a viewport pays only for the pages it reaches.
+const SLOT_PAGE_LEN: usize = 64;
+
 #[derive(Clone, Copy, Default)]
 struct FragmentSlot {
     stamp: u32,
@@ -638,8 +642,9 @@ struct FragmentSlot {
 
 #[derive(Default)]
 struct FragmentState {
-    /// One record per fragment, valid only when its stamp is the current frame's epoch.
-    slots: Vec<FragmentSlot>,
+    /// Pages of fragment records, allocated on first write. A record is valid only when its
+    /// stamp is the current frame's epoch.
+    pages: Vec<Option<Box<[FragmentSlot]>>>,
     epoch: u32,
     clip_infos: Vec<ClipInfo>,
     legacy_rects: FxHashMap<Piece, PhysicalRect>,
@@ -664,7 +669,7 @@ impl FragmentState {
     fn begin(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         if self.epoch == 0 {
-            self.slots.clear();
+            self.pages.clear();
             self.epoch = 1;
         }
         self.clip_infos.clear();
@@ -676,7 +681,25 @@ impl FragmentState {
     }
 
     fn trim(&mut self) {
-        trim_vec(&mut self.slots);
+        let mut live_pages = 0usize;
+        for page in &mut self.pages {
+            if page
+                .as_ref()
+                .is_some_and(|slots| slots.iter().any(|slot| slot.stamp == self.epoch))
+            {
+                live_pages += 1;
+            } else {
+                *page = None;
+            }
+        }
+        while self.pages.last().is_some_and(Option::is_none) {
+            self.pages.pop();
+        }
+        if live_pages * SLOT_PAGE_LEN > PLAN_SCRATCH_KEEP
+            || self.pages.capacity() > PLAN_SCRATCH_KEEP
+        {
+            self.pages = Vec::new();
+        }
         trim_vec(&mut self.clip_infos);
         trim_vec(&mut self.frame_nodes);
         if self.legacy_rects.capacity() > PLAN_SCRATCH_KEEP {
@@ -709,16 +732,21 @@ impl FragmentState {
     }
 
     fn get(&self, id: Piece) -> Option<&FragmentSlot> {
-        let slot = self.slots.get(id.index() as usize)?;
+        let index = id.index() as usize;
+        let page = self.pages.get(index / SLOT_PAGE_LEN)?.as_deref()?;
+        let slot = page.get(index % SLOT_PAGE_LEN)?;
         (slot.stamp == self.epoch).then_some(slot)
     }
 
     fn slot(&mut self, id: Piece) -> &mut FragmentSlot {
         let index = id.index() as usize;
-        if self.slots.len() <= index {
-            self.slots.resize(index + 1, FragmentSlot::default());
+        let page_index = index / SLOT_PAGE_LEN;
+        if self.pages.len() <= page_index {
+            self.pages.resize_with(page_index + 1, || None);
         }
-        let slot = &mut self.slots[index];
+        let page = self.pages[page_index]
+            .get_or_insert_with(|| vec![FragmentSlot::default(); SLOT_PAGE_LEN].into_boxed_slice());
+        let slot = &mut page[index % SLOT_PAGE_LEN];
         if slot.stamp != self.epoch {
             *slot = FragmentSlot {
                 stamp: self.epoch,
@@ -3030,7 +3058,7 @@ mod tests {
         assert!(plan.scope_markers.iter().any(|marker| matches!(
             marker.kind,
             ScopeMarkerKind::BeginClip { piece, radii: marker_radii, .. }
-                if FragmentId::from(*piece) == clipper && marker_radii == radii
+                if FragmentId::from(piece) == clipper && marker_radii == radii
         )));
     }
 

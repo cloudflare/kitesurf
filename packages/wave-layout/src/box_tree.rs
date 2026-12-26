@@ -291,56 +291,66 @@ fn shrink_string(string: &mut String) {
     }
 }
 
-/// Room a fresh arena starts with, and the size below which it doubles. A larger arena adds a
-/// quarter of what it holds instead, so its spare room stays a small share of the page, and an
-/// eighth past `ARENA_FRACTION_UNDER` boxes, where a quarter is already a megabyte of slack.
-const ARENA_MIN_ROOM: usize = 64;
-const ARENA_DOUBLE_UNDER: usize = 8 * 1024;
-const ARENA_FRACTION_UNDER: usize = 32 * 1024;
+/// Boxes in one arena chunk. A chunk is one 8 KiB allocation, so growing the arena never copies
+/// the boxes that came before it and never holds the old and the new room at the same time.
+const BOX_CHUNK_LEN: usize = 256;
 
-/// Boxes in allocation order. Nothing is freed before the tree is rebuilt, so a flat vector
-/// gives one lookup per access and no per-chunk allocation.
+/// Boxes in allocation order, in fixed chunks. Nothing is freed before the tree is rebuilt, so
+/// every box is one division and one slice lookup away and no chunk ever moves.
 #[derive(Debug, Default)]
-struct BoxArena(Vec<BoxNode>);
+struct BoxArena {
+    chunks: Vec<Vec<BoxNode>>,
+    len: usize,
+}
 
 impl BoxArena {
     #[inline]
     fn alloc(&mut self, node: BoxNode) -> BoxId {
-        let index = u32::try_from(self.0.len()).expect("box arena index space is exhausted");
+        let index = u32::try_from(self.len).expect("box arena index space is exhausted");
         let id = BoxId::from_index(index).expect("box arena index must fit in BoxId");
-        if self.0.len() == self.0.capacity() {
-            self.grow();
+        let offset = index as usize % BOX_CHUNK_LEN;
+        if offset == 0 {
+            self.chunks.push(Vec::with_capacity(BOX_CHUNK_LEN));
         }
-        self.0.push(node);
+        let chunk = self
+            .chunks
+            .last_mut()
+            .expect("a chunk exists for every offset");
+        if chunk.len() == chunk.capacity() {
+            chunk.reserve_exact(BOX_CHUNK_LEN - offset);
+        }
+        chunk.push(node);
+        self.len += 1;
         id
-    }
-
-    /// Double the room while the arena is small, then add a quarter of its capacity, or an eighth
-    /// once it is large: the room a grow adds stays live through the layout.
-    #[cold]
-    #[inline(never)]
-    fn grow(&mut self) {
-        let capacity = self.0.capacity();
-        let room = if capacity < ARENA_DOUBLE_UNDER {
-            capacity.max(ARENA_MIN_ROOM)
-        } else if capacity < ARENA_FRACTION_UNDER {
-            capacity / 4
-        } else {
-            capacity / 8
-        };
-        self.0.reserve_exact(room);
     }
     #[inline]
     fn get(&self, index: u32) -> Option<&BoxNode> {
-        self.0.get(index as usize)
+        let index = index as usize;
+        self.chunks
+            .get(index / BOX_CHUNK_LEN)?
+            .get(index % BOX_CHUNK_LEN)
     }
     #[inline]
     fn get_mut(&mut self, index: u32) -> Option<&mut BoxNode> {
-        self.0.get_mut(index as usize)
+        let index = index as usize;
+        self.chunks
+            .get_mut(index / BOX_CHUNK_LEN)?
+            .get_mut(index % BOX_CHUNK_LEN)
     }
     #[inline]
     fn len(&self) -> usize {
-        self.0.len()
+        self.len
+    }
+    /// Give back the spare room of the last chunk and of the chunk list. Every other chunk is full.
+    fn shrink_to_fit(&mut self) {
+        let last = self
+            .chunks
+            .last_mut()
+            .filter(|last| last.len() < last.capacity());
+        if let Some(last) = last {
+            last.shrink_to_fit();
+        }
+        self.chunks.shrink_to_fit();
     }
 }
 
@@ -393,7 +403,7 @@ impl BoxTree {
 
     /// Give back spare room that the tree's vectors and maps grew for a larger page.
     pub fn shrink_to_fit(&mut self) {
-        self.boxes.0.shrink_to_fit();
+        self.boxes.shrink_to_fit();
         self.styles.shrink();
         self.style_is_ruby.shrink_to_fit();
         self.computed_style_ids.shrink_to_fit();
