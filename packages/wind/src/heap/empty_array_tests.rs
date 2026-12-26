@@ -616,3 +616,106 @@ fn room_checks_move_cells_for_microtasks_upvalues_elements_and_begin_collection(
 
     room::set_force_move_cells(false);
 }
+
+#[test]
+fn large_new_array_and_set_length_preserve_holes_and_entries() {
+    let mut engine = Engine::new().expect("engine");
+    let out = engine
+        .eval_script(
+            "const a = new Array(20000); \
+             a[0] = 7; \
+             a[19999] = 42; \
+             const b = []; \
+             b.length = 20000; \
+             b[19999] = 99; \
+             const c = [1, 2, 3]; \
+             c.length = 20000; \
+             const cGrow = [c.length, c[2], 3 in c].join(','); \
+             c.length = 17000; \
+             const cShrink = [c.length, c[0] + c[1] + c[2], 16999 in c].join(','); \
+             const parts = []; \
+             for (let i = 0; i < 100; i++) parts.push('\"k' + i + '\":' + i); \
+             parts.push('\"k5\":555'); \
+             const o = JSON.parse('{' + parts.join(',') + '}'); \
+             const keys = Object.keys(o); \
+             [a.length, 0 in a, 1 in a, 19999 in a, a[0] + a[19999], \
+              b.length, 0 in b, 19999 in b, b[19999], \
+              cGrow, cShrink, \
+              keys.length, keys[5], o.k5, keys[99], o.k99].join('|')",
+        )
+        .expect("eval");
+    assert_eq!(
+        out,
+        "20000|true|false|true|49|20000|false|true|99|20000,3,false|17000,6,false|100|k5|555|k99|99"
+    );
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[test]
+fn room_checks_move_cells_for_large_arrays_and_json_dicts() {
+    use core::fmt::Write;
+
+    room::set_force_move_cells(true);
+
+    let mut heap = Heap::new();
+    let b0 = heap.cells.as_ptr();
+    heap.ensure_growth_room_below(0x1000, 64 * 1024, 128 * 1024);
+    let b1 = heap.cells.as_ptr();
+    assert_ne!(b1, b0);
+    heap.ensure_growth_room_below(0x1000, 64 * 1024, 128 * 1024);
+    assert_ne!(heap.cells.as_ptr(), b1);
+
+    let mut engine = Engine::new().expect("engine");
+    engine.eval_script("var b = [], c = [1]; 0").expect("init");
+    let before = engine.realm().vm.heap.cells.as_ptr();
+    let _ = crate::builtins::array_with_len_proto(&mut engine.realm_mut().vm, 100, None);
+    assert_eq!(engine.realm().vm.heap.cells.as_ptr(), before);
+
+    let before = engine.realm().vm.heap.cells.as_ptr();
+    let _ = crate::builtins::array_with_len_proto(&mut engine.realm_mut().vm, 20_000, None);
+    assert_ne!(engine.realm().vm.heap.cells.as_ptr(), before);
+
+    let before = engine.realm().vm.heap.cells.as_ptr();
+    engine.eval_script("b.length = 20000; 0").expect("attach");
+    assert_ne!(engine.realm().vm.heap.cells.as_ptr(), before);
+
+    let before = engine.realm().vm.heap.cells.as_ptr();
+    engine.eval_script("c.length = 20000; 0").expect("grow");
+    assert_ne!(engine.realm().vm.heap.cells.as_ptr(), before);
+
+    let before = engine.realm().vm.heap.cells.as_ptr();
+    engine.eval_script("c.length = 17000; 0").expect("shrink");
+    assert_eq!(engine.realm().vm.heap.cells.as_ptr(), before);
+
+    let mut heap = Heap::new();
+    let mut atoms = crate::atom::AtomTable::new();
+    let mut json = String::from("{");
+    for i in 0..8500 {
+        if i > 0 {
+            json.push(',');
+        }
+        let _ = write!(json, "\"k{i}\":{i}");
+    }
+    json.push_str(",\"k7\":777}");
+    let before = heap.cells.as_ptr();
+    let val =
+        crate::builtins::json_codec::json_parse_into_heap(&json, &mut heap, &mut atoms, None, None)
+            .expect("parse large dict");
+    assert_ne!(heap.cells.as_ptr(), before);
+    let obj = val.as_object().expect("object");
+    let header = heap.header(obj);
+    assert_eq!(header.shape, crate::value::ShapeId::DICT);
+    let dict = heap.dicts.get_raw(header.aux).expect("dict");
+    assert_eq!(dict.len(), 8500);
+    let k0 = atoms.intern("k0");
+    let k7 = atoms.intern("k7");
+    let klast = atoms.intern("k8499");
+    assert_eq!(dict.get(k0).map(|e| e.value), Some(Value::from_i32(0)));
+    assert_eq!(dict.get(k7).map(|e| e.value), Some(Value::from_i32(777)));
+    assert_eq!(
+        dict.get(klast).map(|e| e.value),
+        Some(Value::from_i32(8499))
+    );
+
+    room::set_force_move_cells(false);
+}

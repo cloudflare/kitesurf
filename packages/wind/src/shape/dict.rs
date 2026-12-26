@@ -294,6 +294,46 @@ impl DictObject {
         }
     }
 
+    /// Returns the backing bytes `with_indexed_capacity(count)` allocates for entries and index.
+    /// Callers use this to reserve room below `Heap::cells` before building a large dict.
+    pub(crate) fn bytes_for_indexed_capacity(count: usize) -> usize {
+        let entry_bytes = count.saturating_mul(core::mem::size_of::<DictEntry>());
+        let index_bytes = if count > DICT_SCAN_MAX {
+            let cap = target_cap(count);
+            let slot_bytes = if count >= COMPACT_POS_MAX {
+                core::mem::size_of::<u64>()
+            } else {
+                core::mem::size_of::<u32>()
+            };
+            cap.saturating_mul(slot_bytes)
+        } else {
+            0
+        };
+        entry_bytes.saturating_add(index_bytes)
+    }
+
+    /// Allocates an empty dictionary with pre-sized entries and hash index for `count` keys.
+    /// Used by bulk JSON object loads to avoid repeated doubling and index rebuilds.
+    pub(crate) fn with_indexed_capacity(count: usize) -> Self {
+        let index = if count > DICT_SCAN_MAX {
+            let cap = target_cap(count);
+            if count >= COMPACT_POS_MAX {
+                DictIndex::Wide(vec![EMPTY_SLOT; cap].into_boxed_slice())
+            } else {
+                DictIndex::Compact(vec![EMPTY_U32; cap].into_boxed_slice())
+            }
+        } else {
+            DictIndex::Empty
+        };
+        Self {
+            entries: Vec::with_capacity(count),
+            index,
+            used: 0,
+            live: 0,
+            layout_epoch: 0,
+        }
+    }
+
     /// Returns the number of properties.
     #[inline]
     pub fn len(&self) -> usize {
@@ -831,6 +871,79 @@ mod tests {
         assert_eq!(
             wide.get(atom(65543)).and_then(|entry| entry.value.as_i32()),
             Some(65543)
+        );
+    }
+
+    #[test]
+    fn with_indexed_capacity_covers_scan_compact_wide_and_duplicates() {
+        use crate::heap::arena::BufferBytes;
+
+        let flags = PropertyFlags::DEFAULT;
+        let mut small = DictObject::with_indexed_capacity(4);
+        assert!(matches!(small.index, DictIndex::Empty));
+        assert_eq!(
+            DictObject::bytes_for_indexed_capacity(4),
+            small.buffer_bytes()
+        );
+        for i in 1..=4u32 {
+            assert!(
+                small
+                    .insert(atom(i), flags, Value::from_i32(i as i32), Value::UNDEFINED)
+                    .is_none()
+            );
+        }
+        let prev = small.insert(atom(2), flags, Value::from_i32(20), Value::UNDEFINED);
+        assert_eq!(prev.map(|e| e.value), Some(Value::from_i32(2)));
+        assert_eq!(small.len(), 4);
+
+        let mut compact = DictObject::with_indexed_capacity(128);
+        assert!(matches!(compact.index, DictIndex::Compact(_)));
+        assert_eq!(
+            DictObject::bytes_for_indexed_capacity(128),
+            compact.buffer_bytes()
+        );
+        let entries_ptr = compact.entries.as_ptr();
+        for i in 1..=128u32 {
+            assert!(
+                compact
+                    .insert(atom(i), flags, Value::from_i32(i as i32), Value::UNDEFINED)
+                    .is_none()
+            );
+        }
+        assert_eq!(compact.entries.as_ptr(), entries_ptr);
+        let prev = compact.insert(atom(64), flags, Value::from_i32(640), Value::UNDEFINED);
+        assert_eq!(prev.map(|e| e.value), Some(Value::from_i32(64)));
+        assert_eq!(compact.len(), 128);
+        assert_eq!(
+            compact.get(atom(64)).map(|e| e.value),
+            Some(Value::from_i32(640))
+        );
+
+        let mut wide = DictObject::with_indexed_capacity(COMPACT_POS_MAX);
+        assert!(matches!(wide.index, DictIndex::Wide(_)));
+        assert_eq!(
+            DictObject::bytes_for_indexed_capacity(COMPACT_POS_MAX),
+            wide.buffer_bytes()
+        );
+        let wide_ptr = wide.entries.as_ptr();
+        for i in 1..=(COMPACT_POS_MAX as u32) {
+            wide.insert(atom(i), flags, Value::from_i32(i as i32), Value::UNDEFINED);
+        }
+        assert_eq!(wide.entries.as_ptr(), wide_ptr);
+        let prev = wide.insert(
+            atom(COMPACT_POS_MAX as u32),
+            flags,
+            Value::from_i32(-1),
+            Value::UNDEFINED,
+        );
+        assert_eq!(
+            prev.map(|e| e.value),
+            Some(Value::from_i32(COMPACT_POS_MAX as i32))
+        );
+        assert_eq!(wide.len(), COMPACT_POS_MAX);
+        assert_eq!(
+            wide.get(atom(COMPACT_POS_MAX as u32)).map(|e| e.value),
+            Some(Value::from_i32(-1))
         );
     }
 }

@@ -23,6 +23,10 @@ fn attach_hole_elements(vm: &mut Vm, id: ObjectId, length: u32) {
     let kind = if length > MAX_DENSE_ARRAY_LEN {
         ElementsKind::Sparse(Box::new(SparseElements::with_len(length)))
     } else {
+        let bytes = (length as usize).saturating_mul(core::mem::size_of::<Value>());
+        if bytes >= 128 * 1024 {
+            vm.heap.ensure_room_below(bytes);
+        }
         ElementsKind::PackedValues(vec![Value::EMPTY; length as usize])
     };
     let holes = vm.heap.alloc_elements(kind);
@@ -168,6 +172,12 @@ pub(super) fn set_array_length(
         bump_proto_if_needed(vm, id);
         return Ok(!blocked);
     };
+    if final_len <= MAX_DENSE_ARRAY_LEN && final_len > vm.heap.elements.len(elements_id) {
+        let bytes = (final_len as usize).saturating_mul(core::mem::size_of::<Value>());
+        if bytes >= 128 * 1024 {
+            vm.heap.ensure_room_below(bytes);
+        }
+    }
     let Some(mut kind) = vm.heap.elements.get_mut(elements_id) else {
         return Ok(!blocked);
     };
