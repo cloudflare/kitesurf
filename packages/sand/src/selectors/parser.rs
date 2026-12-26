@@ -265,7 +265,7 @@ fn try_parse_simple_selector(
 
 #[inline(never)]
 fn build_ops(
-    compounds: &mut SmallVec<[ParsedCompound; 4]>,
+    compounds: &mut [ParsedCompound],
     combs: &[Combinator],
     leading: Option<Combinator>,
 ) -> (Vec<SelectorOp>, Specificity, Option<PseudoElement>) {
@@ -290,11 +290,11 @@ fn build_ops(
 
 #[inline(never)]
 fn finish_selector(
-    mut compounds: SmallVec<[ParsedCompound; 4]>,
+    compounds: &mut [ParsedCompound],
     combs: &[Combinator],
     leading: Option<Combinator>,
 ) -> CompiledSelector {
-    let (ops, specificity, pseudo_element) = build_ops(&mut compounds, combs, leading);
+    let (ops, specificity, pseudo_element) = build_ops(compounds, combs, leading);
     let mut flags = SelectorFeatureFlags::default();
     collect_feature_flags(&ops, &mut flags);
     let (required_states, doc_bloom_mask) = selector_requirements(&ops);
@@ -326,10 +326,10 @@ fn try_parse_simple_complex(
         if compounds.len() == SIMPLE_MAX_COMPOUNDS {
             return None;
         }
-        let mut compound = ParsedCompound::new();
-        parse_simple_compound(input, &mut pos, &mut compound, default_ns)?;
+        compounds.push(ParsedCompound::new());
+        let compound = compounds.last_mut()?;
+        parse_simple_compound(input, &mut pos, compound, default_ns)?;
         let has_pseudo_element = compound.pseudo_element.is_some();
-        compounds.push(compound);
         let ws_start = pos;
         pos = skip_ascii_ws(bytes, pos);
         if pos == bytes.len() {
@@ -353,7 +353,11 @@ fn try_parse_simple_complex(
     if compounds.is_empty() {
         return None;
     }
-    Some(finish_selector(compounds, combs.as_slice(), None))
+    Some(finish_selector(
+        compounds.as_mut_slice(),
+        combs.as_slice(),
+        None,
+    ))
 }
 
 #[cold]
@@ -1037,13 +1041,13 @@ impl<'a> Parser<'a> {
         let mut compounds: SmallVec<[ParsedCompound; 4]> = SmallVec::new();
         let mut combinators: SmallVec<[Combinator; 8]> = SmallVec::new();
         loop {
-            let mut compound = ParsedCompound::new();
-            self.parse_compound(&mut compound)?;
+            compounds.push(ParsedCompound::new());
+            let compound = compounds.last_mut().ok_or(UnexpectedToken)?;
+            self.parse_compound(compound)?;
             if compound.ops.is_empty() && compound.pseudo_element.is_none() {
                 return Err(UnexpectedToken);
             }
             let has_pseudo_element = compound.pseudo_element.is_some();
-            compounds.push(compound);
             let had_ws = self.skip_ws();
             let Some(byte) = self.peek() else {
                 break;
@@ -1070,7 +1074,11 @@ impl<'a> Parser<'a> {
         if self.pos < self.src.len() {
             return Err(UnexpectedToken);
         }
-        Ok(finish_selector(compounds, combinators.as_slice(), leading))
+        Ok(finish_selector(
+            compounds.as_mut_slice(),
+            combinators.as_slice(),
+            leading,
+        ))
     }
 }
 

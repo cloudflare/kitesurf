@@ -367,6 +367,10 @@ struct Frame {
     anc_structural: bool,
     parent_structural: bool,
     table_has_cellpadding: bool,
+    /// One-based index of `next` among its element siblings; zero means unknown.
+    elem_index: u32,
+    /// Element child count of the frame's parent; zero means unknown.
+    elem_count: u32,
 }
 
 impl Frame {
@@ -385,6 +389,8 @@ impl Frame {
             anc_structural: false,
             parent_structural: false,
             table_has_cellpadding: false,
+            elem_index: 0,
+            elem_count: 0,
         }
     }
 }
@@ -404,6 +410,7 @@ fn push_frame(
     anc_structural: bool,
     table_has_cellpadding: bool,
     parent_structural: bool,
+    elem_count: u32,
 ) {
     let mut frame = Frame::new(node);
     frame.parent_style = parent_style;
@@ -416,6 +423,7 @@ fn push_frame(
     frame.anc_structural = anc_structural;
     frame.table_has_cellpadding = table_has_cellpadding;
     frame.parent_structural = parent_structural;
+    frame.elem_count = elem_count;
     stack.push(frame);
 }
 
@@ -522,9 +530,11 @@ struct Resolver<'a, D: DomView> {
     share_mask: usize,
     post_cache: Box<[Option<PostMatchEntry>]>,
     post_mask: usize,
+    post_cache_dirty: bool,
     post_arena: Vec<(u32, u16)>,
     pseudo_cache: Box<[Option<PseudoMatchEntry>]>,
     pseudo_mask: usize,
+    pseudo_cache_dirty: bool,
     pseudo_arena: Vec<(u32, u16)>,
     match_cache: MatchCache,
     inline_cache: FxHashMap<String, Vec<IndexedDecl>>,
@@ -585,9 +595,11 @@ impl<'a, D: DomView> Resolver<'a, D> {
             share_mask: caps.share - 1,
             post_cache: vec![None; caps.post].into_boxed_slice(),
             post_mask: caps.post - 1,
+            post_cache_dirty: false,
             post_arena: Vec::new(),
             pseudo_cache: vec![None; caps.pseudo].into_boxed_slice(),
             pseudo_mask: caps.pseudo.saturating_sub(1),
+            pseudo_cache_dirty: false,
             pseudo_arena: Vec::new(),
             match_cache: MatchCache::default(),
             inline_cache: FxHashMap::default(),
@@ -607,25 +619,30 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
     }
 
-    fn env_with_container(&self, node: NodeId) -> ResolveEnv {
+    fn env_with_container(&self, node: NodeId, known_siblings: Option<(u32, u32)>) -> ResolveEnv {
         let mut env = self.env;
-        let (mut before, mut after) = (0u32, 0u32);
-        let mut cur = self.dom.prev_sibling(node);
-        while let Some(prev) = cur {
-            if self.dom.is_element(prev) {
-                before = before.saturating_add(1);
+        if let Some((index, count)) = known_siblings {
+            env.sibling_index = index;
+            env.sibling_count = count;
+        } else {
+            let (mut before, mut after) = (0u32, 0u32);
+            let mut cur = self.dom.prev_sibling(node);
+            while let Some(prev) = cur {
+                if self.dom.is_element(prev) {
+                    before = before.saturating_add(1);
+                }
+                cur = self.dom.prev_sibling(prev);
             }
-            cur = self.dom.prev_sibling(prev);
-        }
-        let mut cur = self.dom.next_sibling(node);
-        while let Some(next) = cur {
-            if self.dom.is_element(next) {
-                after = after.saturating_add(1);
+            let mut cur = self.dom.next_sibling(node);
+            while let Some(next) = cur {
+                if self.dom.is_element(next) {
+                    after = after.saturating_add(1);
+                }
+                cur = self.dom.next_sibling(next);
             }
-            cur = self.dom.next_sibling(next);
+            env.sibling_index = before.saturating_add(1);
+            env.sibling_count = env.sibling_index.saturating_add(after);
         }
-        env.sibling_index = before.saturating_add(1);
-        env.sibling_count = env.sibling_index.saturating_add(after);
         let size = self
             .container_stack
             .iter()
@@ -747,11 +764,16 @@ impl<'a, D: DomView> Resolver<'a, D> {
             }
             self.pop_containers_to(frame.container_undo_len);
             frame.container_undo_len = self.container_stack.len();
+            let is_element = self.dom.is_element(node);
+            if is_element {
+                frame.elem_index = frame.elem_index.saturating_add(1);
+            }
             let (depth, filter, sibling_bloom) = (frame.depth, frame.filter, frame.sibling_bloom);
-            let pushed =
-                has_scopes && self.dom.is_element(node) && self.enter_scopes(node, depth, filter);
+            let known_siblings =
+                (frame.elem_count > 0).then_some((frame.elem_index, frame.elem_count));
+            let pushed = has_scopes && is_element && self.enter_scopes(node, depth, filter);
             let frame_index = stack.len() - 1;
-            let bloom = self.visit_node(node, stack, styles, pushed, sibling_bloom);
+            let bloom = self.visit_node(node, stack, styles, pushed, sibling_bloom, known_siblings);
             let dom = self.dom;
             if let Some(frame) = stack.get_mut(frame_index) {
                 if has_sibling_cond {
@@ -840,8 +862,17 @@ impl<'a, D: DomView> Resolver<'a, D> {
             anc_structural,
             parent_structural,
             table_has_cellpadding,
+            elem_index: 0,
+            elem_count: 0,
         }];
-        self.visit_node(root, &mut stack, styles, root_pushed, AncestorFilter::new());
+        self.visit_node(
+            root,
+            &mut stack,
+            styles,
+            root_pushed,
+            AncestorFilter::new(),
+            None,
+        );
         1 + self.walk_stack(&mut stack, styles)
     }
 
@@ -852,6 +883,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         styles: &mut DocumentStyles,
         node_pushed_scope: bool,
         sib_bloom: AncestorFilter,
+        known_siblings: Option<(u32, u32)>,
     ) -> AncestorFilter {
         let Some(frame) = stack.last() else {
             return AncestorFilter::new();
@@ -893,6 +925,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     anc_structural,
                     table_has_cellpadding,
                     false,
+                    count_element_siblings(self.dom, child),
                 );
             }
             return AncestorFilter::new();
@@ -979,7 +1012,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 attr_scan.has_hints,
                 first_child.is_some(),
             );
-            let packed = self.resolve_node_miss(node, styles, &key, filter, flags);
+            let packed = self.resolve_node_miss(node, styles, &key, filter, flags, known_siblings);
             (StyleId(packed as u32), (packed >> 32) as u32)
         };
         if let Some(slot) = styles.node_styles.get_mut(node.as_usize()) {
@@ -1012,6 +1045,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 child_anc_structural,
                 child_table_has_cellpadding,
                 class_scan.triggers_parent_structural,
+                count_element_siblings(self.dom, child),
             );
         }
         class_scan.bloom
@@ -1025,6 +1059,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         key: &ShareKey,
         filter: AncestorFilter,
         flags: MissFlags,
+        known_siblings: Option<(u32, u32)>,
     ) -> u64 {
         self.hints.clear();
         if flags.has(MissFlags::HAS_HINTS) {
@@ -1037,6 +1072,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             filter,
             key.inline_hash,
             key.parent_flex_grid,
+            known_siblings,
             &mut styles.pool,
         );
         if flags.has(MissFlags::IS_DOCUMENT_ROOT) {
@@ -1075,8 +1111,14 @@ impl<'a, D: DomView> Resolver<'a, D> {
     #[inline(never)]
     fn reset_root_caches(&mut self, styles: &DocumentStyles, style: StyleId) {
         self.env.root_font_size = styles.pool.get(style).font_size;
-        self.post_cache.fill(None);
-        self.pseudo_cache.fill(None);
+        if self.post_cache_dirty {
+            self.post_cache.fill(None);
+            self.post_cache_dirty = false;
+        }
+        if self.pseudo_cache_dirty {
+            self.pseudo_cache.fill(None);
+            self.pseudo_cache_dirty = false;
+        }
     }
 
     #[inline(never)]
@@ -1503,6 +1545,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         filter: AncestorFilter,
         inline_hash: u64,
         parent_flex_grid: bool,
+        known_siblings: Option<(u32, u32)>,
         pool: &mut StylePool,
     ) -> StyleId {
         let dom = self.dom;
@@ -1626,7 +1669,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 return style;
             }
         }
-        let resolved = self.resolve_matched(node, parent_style, parent_flex_grid, pool);
+        let resolved =
+            self.resolve_matched(node, parent_style, parent_flex_grid, pool, known_siblings);
         if post_cacheable && self.post_arena.len() + self.matched.len() <= ARENA_CAP {
             let match_start = self.post_arena.len() as u32;
             let match_len = self.matched.len() as u16;
@@ -1643,6 +1687,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     match_len,
                     style: resolved,
                 });
+                self.post_cache_dirty = true;
             }
         }
         resolved
@@ -1655,6 +1700,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         parent_style: StyleId,
         parent_flex_grid: bool,
         pool: &mut StylePool,
+        known_siblings: Option<(u32, u32)>,
     ) -> StyleId {
         let index = self.index;
         let dom = self.dom;
@@ -1669,7 +1715,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 self.ensure_rule_decls(idx as usize);
             }
         }
-        let (env, limits) = (self.env_with_container(node), self.limits);
+        let (env, limits) = (self.env_with_container(node, known_siblings), self.limits);
         self.winners.clear();
         let mut pos = 0;
         while pos < match_count {
@@ -2022,7 +2068,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             drop_pseudo_style(styles, node, pseudo, self.is_restyle);
             return;
         }
-        let (env, limits) = (self.env_with_container(node), self.limits);
+        let (env, limits) = (self.env_with_container(node, None), self.limits);
         let sources = WinnerSources {
             eager: &index.decls,
             lazy: &self.lazy_decls,
@@ -2077,6 +2123,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 match_len,
                 style: pseudo_id,
             });
+            self.pseudo_cache_dirty = true;
         }
     }
 
@@ -2653,6 +2700,19 @@ fn extend_bucket(out: &mut Candidates, bucket: &[u32]) {
         return;
     }
     out.extend_from_slice(bucket);
+}
+
+/// Counts element children starting at `first_child`, in one pass.
+fn count_element_siblings<D: DomView>(dom: &D, first_child: NodeId) -> u32 {
+    let mut count = 0u32;
+    let mut current = Some(first_child);
+    while let Some(node) = current {
+        if dom.is_element(node) {
+            count = count.saturating_add(1);
+        }
+        current = dom.next_sibling(node);
+    }
+    count
 }
 
 fn has_element_sibling<D: DomView>(dom: &D, node: NodeId, forward: bool) -> bool {
@@ -4105,5 +4165,82 @@ mod tests {
             );
             assert_eq!(color_of(&via_index, node), color_of(&hovered, node));
         }
+    }
+
+    #[test]
+    fn sibling_index_and_count_skip_text_nodes() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = element(&mut dom, root, "div", &[]);
+        let lead = dom.create_text("lead");
+        dom.append_child(parent, lead);
+        let first = element(&mut dom, parent, "span", &[("class", "a")]);
+        let second = element(&mut dom, parent, "span", &[("class", "b")]);
+        let mid = dom.create_text("mid");
+        dom.append_child(parent, mid);
+        let third = element(&mut dom, parent, "span", &[("class", "c")]);
+        let css = "span { width: calc(10px * sibling-index()); \
+                   height: calc(10px * sibling-count()); } \
+                   .a { z-index: 1; } .b { z-index: 2; } .c { z-index: 3; }";
+        let styles = resolve(&dom, "", &[css]);
+        for (node, px) in [(first, 10.0), (second, 20.0), (third, 30.0)] {
+            assert_eq!(computed(&styles, node).width, LengthPctAuto::Px(px));
+            assert_eq!(computed(&styles, node).height, LengthPctAuto::Px(30.0));
+        }
+    }
+
+    #[test]
+    fn restyle_from_non_first_sibling_keeps_sibling_index() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = element(&mut dom, root, "div", &[]);
+        let lead = dom.create_text("lead");
+        dom.append_child(parent, lead);
+        element(&mut dom, parent, "span", &[]);
+        let second = element(&mut dom, parent, "span", &[("class", "target")]);
+        let tail = dom.create_text("tail");
+        dom.append_child(parent, tail);
+        element(&mut dom, parent, "span", &[]);
+        let css = "span { width: calc(10px * sibling-index()); \
+                   height: calc(10px * sibling-count()); } \
+                   span:nth-child(2) { color: rgb(7, 7, 7); }";
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let config = SandConfig::default();
+        let mut styles = resolve_document(&dom, &media, &fonts, &config, &[css]);
+        restyle_subtree(&dom, second, &mut styles, &media, &fonts, &config, &[css]);
+        let fresh = resolve_document(&dom, &media, &fonts, &config, &[css]);
+        assert_eq!(computed(&styles, second).width, LengthPctAuto::Px(20.0));
+        assert_eq!(computed(&styles, second).height, LengthPctAuto::Px(30.0));
+        assert_eq!(
+            computed(&styles, second).width,
+            computed(&fresh, second).width
+        );
+        assert_eq!(
+            computed(&styles, second).height,
+            computed(&fresh, second).height
+        );
+    }
+
+    #[test]
+    fn root_font_size_change_invalidates_post_cache() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let html = element(&mut dom, root, "html", &[]);
+        let div = element(&mut dom, html, "div", &[]);
+        let first = element(&mut dom, div, "span", &[]);
+        let body = element(&mut dom, root, "body", &[]);
+        let body_div = element(&mut dom, body, "div", &[]);
+        let second = element(&mut dom, body_div, "span", &[]);
+        let css = "html { font-size: 10px; } body { font-size: 40px; } \
+                   div { font-size: 12px; line-height: 20px; color: rgb(1, 2, 3); } \
+                   span { width: 2rem; } span:nth-child(2) { color: rgb(7, 7, 7); }";
+        let styles = resolve(&dom, "", &[css]);
+        assert_eq!(
+            styles.style_for(div.as_usize()),
+            styles.style_for(body_div.as_usize())
+        );
+        assert_eq!(computed(&styles, first).width, LengthPctAuto::Px(20.0));
+        assert_eq!(computed(&styles, second).width, LengthPctAuto::Px(80.0));
     }
 }

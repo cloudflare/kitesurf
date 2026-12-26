@@ -1320,6 +1320,13 @@ impl BucketBuilder {
     fn reserve_rules(&mut self, rules: usize) {
         self.links.reserve(rules);
         self.by_attr.reserve(rules);
+        let hint = self.links.len().saturating_add(rules).min(64);
+        if hint >= 8 {
+            self.ids.reserve(hint);
+            self.classes.reserve(hint);
+            self.tags.reserve(hint);
+            self.attrs.reserve(hint);
+        }
     }
 
     fn push(
@@ -1985,13 +1992,26 @@ impl Builder<'_> {
         self.source_order = self.source_order.wrapping_add(1);
         for selector in list {
             let (rule, meta) = IndexedRule::new(selector, ctx, order, range, content, raw);
-            self.bucket(rule, meta);
+            let idx = self.index.rules.len() as u32;
+            self.index.rules.push(rule);
+            self.index.rule_meta.push(meta);
+            self.bucket_at(idx);
         }
     }
 
     #[inline(never)]
-    fn bucket(&mut self, rule: IndexedRule, meta: RuleMeta) {
-        let idx = self.index.rules.len() as u32;
+    fn bucket_at(&mut self, idx: u32) {
+        let rules = std::mem::take(&mut self.index.rules);
+        let metas = std::mem::take(&mut self.index.rule_meta);
+        self.bucket_indexed(idx, &rules, &metas);
+        self.index.rules = rules;
+        self.index.rule_meta = metas;
+    }
+
+    fn bucket_indexed(&mut self, idx: u32, rules: &[IndexedRule], metas: &[RuleMeta]) {
+        let (Some(rule), Some(meta)) = (rules.get(idx as usize), metas.get(idx as usize)) else {
+            return;
+        };
         let has_attrs = rule.selector.flags.has_attrs;
         self.index.has_structural_rules |=
             rule.selector.flags.uses_structural || rule.selector.flags.uses_has;
@@ -2004,8 +2024,8 @@ impl Builder<'_> {
         let pseudo_slot = pseudo_slot_for(rule.selector.pseudo_element);
         let ancestor_mask = rule.selector.ancestor_hash_mask;
         let root_only = is_root_or_host_only(&rule.selector);
-        if pseudo_slot.is_some() || root_only || is_unconditional_universal(&rule, &meta) {
-            self.bucket_special(idx, &rule, &meta, pseudo_slot, ancestor_mask, root_only);
+        if pseudo_slot.is_some() || root_only || is_unconditional_universal(rule, meta) {
+            self.bucket_special(idx, rule, meta, pseudo_slot, ancestor_mask, root_only);
         } else {
             let presence = self.presence;
             let Self {
@@ -2019,20 +2039,20 @@ impl Builder<'_> {
             });
             index.has_attr_rules |= has_attrs || !normal_buckets.by_attr.is_empty();
         }
-        self.index.rules.push(rule);
-        self.index.rule_meta.push(meta);
     }
 
     #[inline(never)]
     fn record_referenced_names(&mut self, selector: &CompiledSelector) {
         let Self { index, atoms, .. } = self;
-        selector.for_each_attr_name(&mut |attr| {
-            with_ascii_lower(attr, |lower| {
-                if !index.referenced_attrs.contains(lower) {
-                    index.referenced_attrs.insert(lower.to_owned());
-                }
+        if selector.flags.has_attrs {
+            selector.for_each_attr_name(&mut |attr| {
+                with_ascii_lower(attr, |lower| {
+                    if !index.referenced_attrs.contains(lower) {
+                        index.referenced_attrs.insert(lower.to_owned());
+                    }
+                });
             });
-        });
+        }
         selector.for_each_id_name(&mut |id| {
             index.referenced_ids.insert(atoms.intern(id));
             if id.bytes().any(|b| b.is_ascii_uppercase()) {

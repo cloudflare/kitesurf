@@ -34,27 +34,44 @@ macro_rules! lookup_table {
     };
 }
 
-#[inline(never)]
-fn find_ci_idx(names: &[&str], name: &str) -> Option<usize> {
-    let nb = name.as_bytes();
-    let len = nb.len();
-    let head = match nb.first() {
-        Some(&b) => b.to_ascii_lowercase(),
-        None => return names.iter().position(|&w| w.is_empty()),
-    };
-    for (i, &w) in names.iter().enumerate() {
-        let wb = w.as_bytes();
-        if wb.len() != len {
-            continue;
-        }
-        if wb.first().map(|&b| b.to_ascii_lowercase()) != Some(head) {
-            continue;
-        }
-        if wb.eq_ignore_ascii_case(nb) {
-            return Some(i);
-        }
+const fn pack_ci_u64(bytes: &[u8]) -> u64 {
+    let len = bytes.len();
+    if len == 0 || len > 8 {
+        return 0;
     }
-    None
+    let mut out = 0u64;
+    let mut i = 0;
+    while i < len {
+        let b = bytes[i];
+        if b == 0 {
+            return 0;
+        }
+        let lower = if b.is_ascii_uppercase() { b + 32 } else { b };
+        out |= (lower as u64) << (i * 8);
+        i += 1;
+    }
+    out
+}
+
+fn ci_eq_any<'a>(name: &str, names: &[&'a str]) -> Option<&'a str> {
+    names.iter().copied().find(|n| name.eq_ignore_ascii_case(n))
+}
+
+macro_rules! ci_lookup {
+    ($name:ident, $cases:ident -> $ret:ty, [$($c:ident = $lit:literal => $val:expr),* $(,)?] $(; $fallback:expr)?) => {
+        fn $name(s: &str) -> Option<$ret> {
+            $(const $c: u64 = pack_ci_u64($lit.as_bytes());)*
+            match pack_ci_u64(s.as_bytes()) {
+                $($c => Some($val),)*
+                $(0 => $fallback(s),)?
+                _ => None,
+            }
+        }
+        #[cfg(test)]
+        fn $cases() -> &'static [(&'static str, $ret)] {
+            &[$(($lit, $val)),*]
+        }
+    };
 }
 
 /// CSS length units supported by the engine.
@@ -184,10 +201,23 @@ impl AnchorSideKeyword {
         ]
     );
 
-    fn parse(word: &str) -> Option<Self> {
-        let idx = find_ci_idx(Self::NAMES, word)?;
-        Self::VALUES.get(idx).copied()
-    }
+    ci_lookup!(
+        parse,
+        anchor_side_keyword_cases -> Self,
+        [
+            INSIDE = "inside" => Self::Inside,
+            OUTSIDE = "outside" => Self::Outside,
+            TOP = "top" => Self::Top,
+            LEFT = "left" => Self::Left,
+            RIGHT = "right" => Self::Right,
+            BOTTOM = "bottom" => Self::Bottom,
+            START = "start" => Self::Start,
+            END = "end" => Self::End,
+            SELF_END = "self-end" => Self::SelfEnd,
+            CENTER = "center" => Self::Center,
+        ];
+        |name| ci_eq_any(name, &["self-start"]).map(|_| Self::SelfStart)
+    );
 
     pub fn as_str(self) -> &'static str {
         let idx = Self::VALUES.iter().position(|&v| v == self).unwrap();
@@ -251,10 +281,21 @@ impl AnchorSizeKeyword {
         ]
     );
 
-    fn parse(word: &str) -> Option<Self> {
-        let idx = find_ci_idx(Self::NAMES, word)?;
-        Self::VALUES.get(idx).copied()
-    }
+    ci_lookup!(
+        parse,
+        anchor_size_keyword_cases -> Self,
+        [
+            WIDTH = "width" => Self::Width,
+            HEIGHT = "height" => Self::Height,
+            BLOCK = "block" => Self::Block,
+            INLINE = "inline" => Self::Inline,
+        ];
+        |name| match ci_eq_any(name, &["self-block", "self-inline"]) {
+            Some("self-block") => Some(Self::SelfBlock),
+            Some("self-inline") => Some(Self::SelfInline),
+            _ => None,
+        }
+    );
 
     pub fn as_str(self) -> &'static str {
         let idx = Self::VALUES.iter().position(|&v| v == self).unwrap();
@@ -621,49 +662,43 @@ fn eval_quantity_with(
     Some(value)
 }
 
-lookup_table!(
-    UNIT_NAMES,
-    UNIT_VALUES,
-    LengthUnit,
+ci_lookup!(
+    parse_unit,
+    unit_cases -> LengthUnit,
     [
-        ("px", Px),
-        ("em", Em),
-        ("rem", Rem),
-        ("vw", Vw),
-        ("vh", Vh),
-        ("vmin", Vmin),
-        ("vmax", Vmax),
-        ("svw", Svw),
-        ("svh", Svh),
-        ("lvw", Lvw),
-        ("lvh", Lvh),
-        ("dvw", Dvw),
-        ("dvh", Dvh),
-        ("cm", Cm),
-        ("mm", Mm),
-        ("q", Q),
-        ("in", In),
-        ("pt", Pt),
-        ("pc", Pc),
-        ("ch", Ch),
-        ("ex", Ex),
-        ("ic", Ic),
-        ("cap", Cap),
-        ("lh", Lh),
-        ("rlh", Rlh),
-        ("cqw", Cqw),
-        ("cqh", Cqh),
-        ("cqi", Cqi),
-        ("cqb", Cqb),
-        ("cqmin", Cqmin),
-        ("cqmax", Cqmax),
+        PX = "px" => Px,
+        EM = "em" => Em,
+        REM = "rem" => Rem,
+        VW = "vw" => Vw,
+        VH = "vh" => Vh,
+        VMIN = "vmin" => Vmin,
+        VMAX = "vmax" => Vmax,
+        SVW = "svw" => Svw,
+        SVH = "svh" => Svh,
+        LVW = "lvw" => Lvw,
+        LVH = "lvh" => Lvh,
+        DVW = "dvw" => Dvw,
+        DVH = "dvh" => Dvh,
+        CM = "cm" => Cm,
+        MM = "mm" => Mm,
+        Q_UNIT = "q" => Q,
+        IN = "in" => In,
+        PT = "pt" => Pt,
+        PC = "pc" => Pc,
+        CH = "ch" => Ch,
+        EX = "ex" => Ex,
+        IC = "ic" => Ic,
+        CAP = "cap" => Cap,
+        LH = "lh" => Lh,
+        RLH = "rlh" => Rlh,
+        CQW = "cqw" => Cqw,
+        CQH = "cqh" => Cqh,
+        CQI = "cqi" => Cqi,
+        CQB = "cqb" => Cqb,
+        CQMIN = "cqmin" => Cqmin,
+        CQMAX = "cqmax" => Cqmax,
     ]
 );
-
-fn parse_unit(unit: &str) -> Option<LengthUnit> {
-    let idx = find_ci_idx(UNIT_NAMES, unit)?;
-    UNIT_VALUES.get(idx).copied()
-}
 
 fn unit_px(unit: LengthUnit, ctx: &EvalContext) -> f64 {
     let vw = f64::from(ctx.viewport_width) / 100.0;
@@ -713,113 +748,111 @@ enum Tok {
     Func(FuncKind), Kw(&'static str), Sym(u8), Dashed(u32, u32),
 }
 
-lookup_table!(
-    ANGLE_NAMES,
-    ANGLE_VALUES,
-    f64,
+ci_lookup!(
+    parse_angle,
+    angle_cases -> f64,
     [
-        ("deg", 1.0),
-        ("rad", 180.0 / std::f64::consts::PI),
-        ("grad", 0.9),
-        ("turn", 360.0),
+        DEG = "deg" => 1.0,
+        RAD = "rad" => 180.0 / std::f64::consts::PI,
+        GRAD = "grad" => 0.9,
+        TURN = "turn" => 360.0,
     ]
 );
 
-fn parse_angle(unit: &str) -> Option<f64> {
-    let idx = find_ci_idx(ANGLE_NAMES, unit)?;
-    ANGLE_VALUES.get(idx).copied()
-}
-
-lookup_table!(TIME_NAMES, TIME_VALUES, f64, [("s", 1.0), ("ms", 0.001)]);
-
-fn parse_time(unit: &str) -> Option<f64> {
-    let idx = find_ci_idx(TIME_NAMES, unit)?;
-    TIME_VALUES.get(idx).copied()
-}
-
-lookup_table!(
-    KEYWORD_NAMES,
-    KEYWORD_VALUES,
-    Tok,
+ci_lookup!(
+    parse_time,
+    time_cases -> f64,
     [
-        ("pi", Tok::Num(std::f64::consts::PI, None)),
-        ("e", Tok::Num(std::f64::consts::E, None)),
-        ("nan", Tok::Num(f64::NAN, None)),
-        ("infinity", Tok::Num(f64::INFINITY, None)),
-        ("nearest", Tok::Kw("nearest")),
-        ("up", Tok::Kw("up")),
-        ("down", Tok::Kw("down")),
-        ("to-zero", Tok::Kw("to-zero")),
-        ("auto", Tok::Kw("auto")),
-        ("fit-content", Tok::Kw("fit-content")),
-        ("min-content", Tok::Kw("min-content")),
-        ("max-content", Tok::Kw("max-content")),
-        ("size", Tok::Kw("size")),
-        ("none", Tok::Kw("none")),
-        ("stretch", Tok::Kw("stretch")),
-        ("inside", Tok::Kw("inside")),
-        ("outside", Tok::Kw("outside")),
-        ("top", Tok::Kw("top")),
-        ("left", Tok::Kw("left")),
-        ("right", Tok::Kw("right")),
-        ("bottom", Tok::Kw("bottom")),
-        ("start", Tok::Kw("start")),
-        ("end", Tok::Kw("end")),
-        ("self-start", Tok::Kw("self-start")),
-        ("self-end", Tok::Kw("self-end")),
-        ("center", Tok::Kw("center")),
-        ("width", Tok::Kw("width")),
-        ("height", Tok::Kw("height")),
-        ("block", Tok::Kw("block")),
-        ("inline", Tok::Kw("inline")),
-        ("self-block", Tok::Kw("self-block")),
-        ("self-inline", Tok::Kw("self-inline")),
+        S = "s" => 1.0,
+        MS = "ms" => 0.001,
     ]
 );
 
-fn parse_keyword_tok(name: &str) -> Option<Tok> {
-    let idx = find_ci_idx(KEYWORD_NAMES, name)?;
-    KEYWORD_VALUES.get(idx).copied()
-}
-
-lookup_table!(
-    FUNC_NAMES,
-    FUNC_VALUES,
-    FuncKind,
+ci_lookup!(
+    parse_keyword_tok,
+    keyword_cases -> Tok,
     [
-        ("calc", FuncKind::Calc),
-        ("min", FuncKind::Min),
-        ("max", FuncKind::Max),
-        ("clamp", FuncKind::Clamp),
-        ("round", FuncKind::Round),
-        ("mod", FuncKind::Mod),
-        ("rem", FuncKind::Rem),
-        ("sin", FuncKind::Sin),
-        ("cos", FuncKind::Cos),
-        ("tan", FuncKind::Tan),
-        ("asin", FuncKind::Asin),
-        ("acos", FuncKind::Acos),
-        ("atan", FuncKind::Atan),
-        ("atan2", FuncKind::Atan2),
-        ("pow", FuncKind::Pow),
-        ("sqrt", FuncKind::Sqrt),
-        ("hypot", FuncKind::Hypot),
-        ("log", FuncKind::Log),
-        ("exp", FuncKind::Exp),
-        ("abs", FuncKind::Abs),
-        ("sign", FuncKind::Sign),
-        ("calc-size", FuncKind::CalcSize),
-        ("anchor", FuncKind::Anchor),
-        ("anchor-size", FuncKind::AnchorSize),
-        ("sibling-index", FuncKind::SiblingIndex),
-        ("sibling-count", FuncKind::SiblingCount),
-    ]
+        PI = "pi" => Tok::Num(std::f64::consts::PI, None),
+        E = "e" => Tok::Num(std::f64::consts::E, None),
+        NAN = "nan" => Tok::Num(f64::NAN, None),
+        INFINITY = "infinity" => Tok::Num(f64::INFINITY, None),
+        NEAREST = "nearest" => Tok::Kw("nearest"),
+        UP = "up" => Tok::Kw("up"),
+        DOWN = "down" => Tok::Kw("down"),
+        TO_ZERO = "to-zero" => Tok::Kw("to-zero"),
+        AUTO = "auto" => Tok::Kw("auto"),
+        SIZE = "size" => Tok::Kw("size"),
+        NONE = "none" => Tok::Kw("none"),
+        STRETCH = "stretch" => Tok::Kw("stretch"),
+        INSIDE = "inside" => Tok::Kw("inside"),
+        OUTSIDE = "outside" => Tok::Kw("outside"),
+        TOP = "top" => Tok::Kw("top"),
+        LEFT = "left" => Tok::Kw("left"),
+        RIGHT = "right" => Tok::Kw("right"),
+        BOTTOM = "bottom" => Tok::Kw("bottom"),
+        START = "start" => Tok::Kw("start"),
+        END = "end" => Tok::Kw("end"),
+        SELF_END = "self-end" => Tok::Kw("self-end"),
+        CENTER = "center" => Tok::Kw("center"),
+        WIDTH = "width" => Tok::Kw("width"),
+        HEIGHT = "height" => Tok::Kw("height"),
+        BLOCK = "block" => Tok::Kw("block"),
+        INLINE = "inline" => Tok::Kw("inline"),
+    ];
+    |name| {
+        ci_eq_any(
+            name,
+            &[
+                "fit-content",
+                "min-content",
+                "max-content",
+                "self-start",
+                "self-block",
+                "self-inline",
+            ],
+        )
+        .map(Tok::Kw)
+    }
 );
 
-fn parse_func_name(name: &str) -> Option<FuncKind> {
-    let idx = find_ci_idx(FUNC_NAMES, name)?;
-    FUNC_VALUES.get(idx).copied()
-}
+ci_lookup!(
+    parse_func_name,
+    func_cases -> FuncKind,
+    [
+        CALC = "calc" => FuncKind::Calc,
+        MIN = "min" => FuncKind::Min,
+        MAX = "max" => FuncKind::Max,
+        CLAMP = "clamp" => FuncKind::Clamp,
+        ROUND = "round" => FuncKind::Round,
+        MOD = "mod" => FuncKind::Mod,
+        REM = "rem" => FuncKind::Rem,
+        SIN = "sin" => FuncKind::Sin,
+        COS = "cos" => FuncKind::Cos,
+        TAN = "tan" => FuncKind::Tan,
+        ASIN = "asin" => FuncKind::Asin,
+        ACOS = "acos" => FuncKind::Acos,
+        ATAN = "atan" => FuncKind::Atan,
+        ATAN2 = "atan2" => FuncKind::Atan2,
+        POW = "pow" => FuncKind::Pow,
+        SQRT = "sqrt" => FuncKind::Sqrt,
+        HYPOT = "hypot" => FuncKind::Hypot,
+        LOG = "log" => FuncKind::Log,
+        EXP = "exp" => FuncKind::Exp,
+        ABS = "abs" => FuncKind::Abs,
+        SIGN = "sign" => FuncKind::Sign,
+        ANCHOR = "anchor" => FuncKind::Anchor,
+    ];
+    |name| match ci_eq_any(
+        name,
+        &["calc-size", "anchor-size", "sibling-index", "sibling-count"],
+    ) {
+        Some("calc-size") => Some(FuncKind::CalcSize),
+        Some("anchor-size") => Some(FuncKind::AnchorSize),
+        Some("sibling-index") => Some(FuncKind::SiblingIndex),
+        Some("sibling-count") => Some(FuncKind::SiblingCount),
+        _ => None,
+    }
+);
 
 fn split_number_unit(s: &str) -> Option<(f64, &str)> {
     let bytes = s.as_bytes();
@@ -827,18 +860,25 @@ fn split_number_unit(s: &str) -> Option<(f64, &str)> {
     if matches!(bytes.first().copied(), Some(b'+' | b'-')) {
         i += 1;
     }
+    let count_digits = |start: usize| {
+        bytes
+            .get(start..)
+            .unwrap_or(&[])
+            .iter()
+            .copied()
+            .take_while(u8::is_ascii_digit)
+            .count()
+    };
     let mut digits = 0;
-    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-        i += 1;
-        digits += 1;
-    }
+    let n = count_digits(i);
+    i += n;
+    digits += n;
     if bytes.get(i) == Some(&b'.') {
         i += 1;
         let frac_start = i;
-        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-            i += 1;
-            digits += 1;
-        }
+        let n = count_digits(i);
+        i += n;
+        digits += n;
         if i == frac_start {
             return None;
         }
@@ -853,9 +893,7 @@ fn split_number_unit(s: &str) -> Option<(f64, &str)> {
             i += 1;
         }
         let exp_start = i;
-        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-            i += 1;
-        }
+        i += count_digits(i);
         if i == exp_start {
             i = save;
         }
@@ -2211,5 +2249,130 @@ mod tests {
             anchor_node("anchor-size(--foo width, anchor(--bar top))", size_only),
             None
         );
+    }
+
+    fn ci_variants(name: &str) -> [String; 3] {
+        let mixed: String = name
+            .chars()
+            .enumerate()
+            .map(|(i, c)| {
+                if i % 2 == 0 {
+                    c.to_ascii_uppercase()
+                } else {
+                    c
+                }
+            })
+            .collect();
+        [name.to_string(), name.to_ascii_uppercase(), mixed]
+    }
+
+    fn check_cases<T: Copy + std::fmt::Debug + PartialEq>(
+        parse: fn(&str) -> Option<T>,
+        cases: &[(&str, T)],
+    ) {
+        for &(name, expected) in cases {
+            for input in ci_variants(name) {
+                assert_eq!(parse(&input), Some(expected), "{input}");
+            }
+        }
+    }
+
+    #[test]
+    fn pack_ci_u64_rejects_and_packs_little_endian() {
+        assert_eq!(pack_ci_u64(b""), 0);
+        assert_eq!(pack_ci_u64(b"\0"), 0);
+        assert_eq!(pack_ci_u64(b"px\0"), 0);
+        assert_eq!(pack_ci_u64(b"123456789"), 0);
+        assert_eq!(pack_ci_u64(b"pX"), u64::from(b'p') | (u64::from(b'x') << 8));
+        assert_eq!(pack_ci_u64(b"px"), pack_ci_u64(b"PX"));
+        assert_ne!(pack_ci_u64(b"px"), pack_ci_u64(b"p"));
+    }
+
+    #[test]
+    fn ci_tables_match_any_case() {
+        check_cases(parse_unit, unit_cases());
+        check_cases(parse_angle, angle_cases());
+        check_cases(parse_time, time_cases());
+        check_cases(parse_func_name, func_cases());
+        check_cases(
+            AnchorSideKeyword::parse,
+            AnchorSideKeyword::anchor_side_keyword_cases(),
+        );
+        check_cases(
+            AnchorSizeKeyword::parse,
+            AnchorSizeKeyword::anchor_size_keyword_cases(),
+        );
+        for &(name, expected) in keyword_cases() {
+            if name == "nan" {
+                for input in ci_variants(name) {
+                    assert!(
+                        matches!(parse_keyword_tok(&input), Some(Tok::Num(n, None)) if n.is_nan()),
+                        "{input}"
+                    );
+                }
+                continue;
+            }
+            for input in ci_variants(name) {
+                assert_eq!(parse_keyword_tok(&input), Some(expected), "{input}");
+            }
+        }
+        for (name, expected) in [
+            ("calc-size", FuncKind::CalcSize),
+            ("anchor-size", FuncKind::AnchorSize),
+            ("sibling-index", FuncKind::SiblingIndex),
+            ("sibling-count", FuncKind::SiblingCount),
+        ] {
+            for input in ci_variants(name) {
+                assert_eq!(parse_func_name(&input), Some(expected), "{input}");
+            }
+        }
+        for name in [
+            "fit-content",
+            "min-content",
+            "max-content",
+            "self-start",
+            "self-block",
+            "self-inline",
+        ] {
+            for input in ci_variants(name) {
+                assert_eq!(parse_keyword_tok(&input), Some(Tok::Kw(name)), "{input}");
+            }
+        }
+        for input in ci_variants("self-start") {
+            assert_eq!(
+                AnchorSideKeyword::parse(&input),
+                Some(AnchorSideKeyword::SelfStart),
+                "{input}"
+            );
+        }
+        for (name, expected) in [
+            ("self-block", AnchorSizeKeyword::SelfBlock),
+            ("self-inline", AnchorSizeKeyword::SelfInline),
+        ] {
+            for input in ci_variants(name) {
+                assert_eq!(AnchorSizeKeyword::parse(&input), Some(expected), "{input}");
+            }
+        }
+    }
+
+    #[test]
+    fn ci_tables_reject_invalid_inputs() {
+        for input in [
+            "",
+            "\0",
+            "px\0",
+            "pxx",
+            "pixels",
+            "123456789",
+            "self-blocked",
+        ] {
+            assert_eq!(parse_unit(input), None, "{input:?}");
+            assert_eq!(parse_angle(input), None, "{input:?}");
+            assert_eq!(parse_time(input), None, "{input:?}");
+            assert_eq!(parse_func_name(input), None, "{input:?}");
+            assert_eq!(parse_keyword_tok(input), None, "{input:?}");
+            assert_eq!(AnchorSideKeyword::parse(input), None, "{input:?}");
+            assert_eq!(AnchorSizeKeyword::parse(input), None, "{input:?}");
+        }
     }
 }
