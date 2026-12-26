@@ -102,6 +102,9 @@ impl Shortcut {
     pub(in crate::vm::call) const FROM_CODE_POINT: Self = Self(119);
     pub(in crate::vm::call) const ARRAY_AT: Self = Self(120);
     pub(in crate::vm::call) const REFLECT_CONSTRUCT: Self = Self(121);
+    /// New numbers go on from here. From 0x80 to 0xFF the number itself sends a call straight into
+    /// the loop, where a built-in it does not know would answer with a wrong value.
+    pub(in crate::vm::call) const SYMBOL_FOR: Self = Self(0x100);
 
     pub(in crate::vm::call) const FLOOR: Self = Self(0x80);
     pub(in crate::vm::call) const CEIL: Self = Self(0x81);

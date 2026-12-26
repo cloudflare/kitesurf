@@ -20,7 +20,7 @@ pub(super) enum Owner {
 }
 
 #[rustfmt::skip]
-pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 24] = [
+pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 25] = [
     (
         Owner::Global,
         &[
@@ -249,6 +249,7 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 24] = [
     (Owner::Prototype("Promise"),
         &[("then", Shortcut::PROMISE_THEN), ("catch", Shortcut::PROMISE_CATCH)]),
     (Owner::Object("Promise"), &[("resolve", Shortcut::PROMISE_RESOLVE)]),
+    (Owner::Object("Symbol"), &[("for", Shortcut::SYMBOL_FOR)]),
 ];
 
 /// Marks the built-ins of a new realm. This has to happen before a script can run, because the

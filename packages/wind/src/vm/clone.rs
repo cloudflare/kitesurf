@@ -43,6 +43,7 @@ impl Clone for Vm {
             kept_targets: self.kept_targets.clone(),
             job_epoch: self.job_epoch,
             global_object: self.global_object,
+            symbol_registry: self.symbol_registry,
             globals: self.globals.clone(),
             global_index: self.global_index.clone(),
             hidden_globals: self.hidden_globals.clone(),

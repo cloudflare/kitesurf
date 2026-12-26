@@ -371,7 +371,7 @@ pub(super) fn run_shortcut(
         let resume_pc = (site_bits >> 32) as u32;
         return call_next_packed(vm, host, window, argc, resume_pc);
     }
-    if shortcut.0 >= Shortcut::BIND.0 && shortcut.0 < SHORTCUT_DIRECT {
+    if shortcut.0 >= Shortcut::BIND.0 && shortcut.0 & SHORTCUT_DIRECT == 0 {
         if shortcut == Shortcut::OBJECT_KEYS {
             return first
                 .as_object()
@@ -433,6 +433,9 @@ pub(super) fn run_shortcut(
             return super::super_call::reflect_construct_packed(
                 vm, window, site_bits, first, second,
             );
+        }
+        if shortcut == Shortcut::SYMBOL_FOR {
+            return crate::builtins::symbol::symbol_for_shortcut(vm, argc, first).to_bits();
         }
         return date_string::extended_shortcut(
             vm, host, shortcut, arg_window, argc, this, first, second,

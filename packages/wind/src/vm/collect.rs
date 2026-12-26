@@ -214,6 +214,9 @@ impl Vm {
         if let Some(global) = self.global_object {
             visit(Value::from_object(global));
         }
+        if let Some(registry) = self.symbol_registry {
+            visit(Value::from_object(registry));
+        }
         for binding in &self.globals {
             visit(binding.value);
         }
