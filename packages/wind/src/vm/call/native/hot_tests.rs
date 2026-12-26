@@ -696,3 +696,119 @@ fn unary_math_shortcuts_take_no_builtin_call() {
     assert_eq!(fb, "1");
     assert!(total(Event::BuiltinCall) > fb_before);
 }
+
+#[test]
+fn direct_map_copy_and_split_shortcuts_match_v8_across_edge_cases() {
+    let source = r#"(() => {
+      const errName = (fn) => { try { fn(); return "ok"; } catch (e) { return e.name; } };
+      let sp = [];
+      for (let i = 0; i < 400; i++) sp = "a,b,c,d".split(",");
+      sp.push("x");
+      const sp2 = "a,b,c,d".split(",");
+      const spZero = "a,b".split(",", 0);
+      const spNone = "a,b".split();
+      const spLim = "a,b,c".split(",", 2, 99);
+      const spUndef = "a,b".split(",", undefined);
+      const spCall = String.prototype.split.call("a,b", ",");
+      const spApply = String.prototype.split.apply("a,b", [","]);
+      const spNum = String.prototype.split.call(123, "2");
+      const o3 = { a: 1, b: 2, c: 3 };
+      let ks = [];
+      for (let i = 0; i < 400; i++) ks = Object.keys(o3);
+      ks.push("z");
+      const ks2 = Object.keys(o3);
+      const ok = Object.keys;
+      const ksDet = ok(o3);
+      const ksCall = Object.keys.call(Object, o3);
+      const ksApply = Object.keys.apply(Object, [o3]);
+      const ksExtra = Object.keys(o3, 123);
+      const ksEmpty = Object.keys({});
+      let en = [];
+      for (let i = 0; i < 1000; i++) en = Object.entries(o3);
+      en[0][1] = 999;
+      en.push(["z", 0]);
+      const en2 = Object.entries(o3);
+      const oe = Object.entries;
+      const enDet = oe(o3);
+      const enCall = Object.entries.call(Object, o3);
+      const en2p = Object.entries({ x: 10, y: 20 });
+      const en4p = Object.entries({ a: 1, b: 2, c: 3, d: 4 });
+      const enGet = Object.entries({ get a() { return 42; } });
+      const a4 = [1, 2, 3, 4];
+      let sl = [];
+      for (let i = 0; i < 400; i++) sl = a4.slice(1);
+      const slAll = a4.slice();
+      const slMid = a4.slice(1, 3, 99);
+      const slRev = a4.slice(3, 1);
+      const slNeg = a4.slice(-2);
+      const slOob = a4.slice(-100, -50);
+      const slHi = a4.slice(10);
+      const slCopy4 = a4.slice(0);
+      const slStr = a4.slice("1");
+      const slCall = Array.prototype.slice.call(a4, 1);
+      const slInl = [7, 8].slice(1);
+      const slArgs = (function() { return Array.prototype.slice.call(arguments, 1); })(10, 20, 30);
+      let cc = [];
+      for (let i = 0; i < 400; i++) cc = a4.concat(a4);
+      const ccInl = [1, 2].concat([3]);
+      const cc5 = [1, 2, 3].concat([4, 5]);
+      const cc2args = [1].concat([2], [3]);
+      const cc0args = [1, 2].concat();
+      const ccPrim = [1, 2].concat(3);
+      const ccCall = Array.prototype.concat.call([1, 2], [3, 4]);
+      const ccApply = Array.prototype.concat.apply([1, 2], [[3, 4]]);
+      const out = [
+        sp2.join("-"), spZero.length, spNone.join("-"), spLim.join("-"), spUndef.join("-"),
+        spCall.join("-"), spApply.join("-"), spNum.join("-"),
+        ks2.join("-"), ksDet.join("-"), ksCall.join("-"), ksApply.join("-"), ksExtra.join("-"),
+        ksEmpty.length, errName(() => Object.keys()), errName(() => Object.keys(null)),
+        en2.map(p => p.join(":")).join(","), enDet.length, enCall.length,
+        en2p.map(p => p.join(":")).join(","), en4p.length, enGet[0].join(":"),
+        errName(() => Object.entries()),
+        sl.join("-"), slAll.join("-"), slMid.join("-"), slRev.length, slNeg.join("-"),
+        slOob.length, slHi.length, slCopy4.join("-"), slStr.join("-"), slCall.join("-"),
+        slInl.join("-"), slArgs.join("-"),
+        cc.join("-"), ccInl.join("-"), cc5.join("-"), cc2args.join("-"), cc0args.join("-"),
+        ccPrim.join("-"), ccCall.join("-"), ccApply.join("-"),
+      ];
+      return out.join("|");
+    })()"#;
+    assert_eq!(
+        eval(source),
+        "a-b-c-d|0|a,b|a-b|a-b|a-b|a-b|1-3|a-b-c|a-b-c|a-b-c|a-b-c|a-b-c|0|\
+         TypeError|TypeError|a:1,b:2,c:3|3|3|x:10,y:20|4|a:42|TypeError|\
+         2-3-4|1-2-3-4|2-3|0|3-4|0|0|1-2-3-4|2-3-4|2-3-4|8|20-30|\
+         1-2-3-4-1-2-3-4|1-2-3|1-2-3-4-5|1-2-3|1-2|1-2-3|1-2-3-4|1-2-3-4"
+    );
+}
+
+#[test]
+fn direct_map_copy_and_split_shortcuts_take_no_builtin_calls() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            r#"
+            const o = { a: 1, b: 2, c: 3 };
+            const a = [1, 2, 3, 4];
+            function spin(n) {
+              let s = 0;
+              for (let i = 0; i < n; i++) {
+                s += "a,b,c,d".split(",").length;
+                s += Object.keys(o).length;
+                s += Object.entries(o).length;
+                s += a.slice(1).length;
+                s += a.concat(a).length;
+              }
+              return s;
+            }
+            spin(20);
+            "#,
+        )
+        .expect("warm");
+    if !cfg!(feature = "gc_zeal") {
+        let before = total(Event::BuiltinCall);
+        assert_eq!(engine.eval_script("spin(400)").expect("spin"), "8400");
+        assert_eq!(total(Event::BuiltinCall) - before, 0);
+    }
+    assert!(engine.realm().vm.heap.miscounted().is_empty());
+}
