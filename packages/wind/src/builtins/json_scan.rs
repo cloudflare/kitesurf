@@ -52,14 +52,20 @@ pub(super) fn scan_ascii_stop<const HIGH: bool>(bytes: &[u8]) -> usize {
     }
     offset
 }
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn swar_stop_ascii(word: u64) -> u64 {
+    let q = word ^ (u64::from(b'"') * SWAR_ONES);
+    let b = word ^ (u64::from(b'\\') * SWAR_ONES);
+    let stop = (q.wrapping_sub(SWAR_ONES) & !q) | (b.wrapping_sub(SWAR_ONES) & !b);
+    (stop | word.wrapping_sub(0x2020_2020_2020_2020)) & SWAR_H
+}
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 #[rustfmt::skip]
 pub(crate) fn scan_ascii_stop_ascii(bytes: &[u8]) -> usize {
     let mut offset = 0;
     for chunk in bytes.chunks_exact(8) {
-        let word = load_u64(chunk);
-        let q = word ^ (u64::from(b'"') * SWAR_ONES); let b = word ^ (u64::from(b'\\') * SWAR_ONES);
-        let stop = (q.wrapping_sub(SWAR_ONES) & !q) | (b.wrapping_sub(SWAR_ONES) & !b);
-        let stop = (stop | word.wrapping_sub(0x2020_2020_2020_2020)) & SWAR_H;
+        let stop = swar_stop_ascii(load_u64(chunk));
         if stop != 0 { return offset + (stop.trailing_zeros() / 8) as usize; }
         offset += 8;
     }
@@ -68,6 +74,63 @@ pub(crate) fn scan_ascii_stop_ascii(bytes: &[u8]) -> usize {
         offset += 1;
     }
     offset
+}
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[rustfmt::skip]
+pub(crate) fn scan_ascii_stop_ascii(bytes: &[u8]) -> usize {
+    use core::arch::wasm32::{
+        i8x16_bitmask, i8x16_eq, u8x16_lt, u8x16_splat, u64x2, v128_any_true, v128_or,
+    };
+    let splat_20 = u8x16_splat(0x20);
+    let splat_q = u8x16_splat(b'"');
+    let splat_b = u8x16_splat(b'\\');
+    let (chunks, tail) = bytes.as_chunks::<16>();
+    let mut offset = 0;
+    for chunk in chunks {
+        let lo = u64::from_le_bytes([
+            chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+        ]);
+        let hi = u64::from_le_bytes([
+            chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14], chunk[15],
+        ]);
+        let v = u64x2(lo, hi);
+        let bad = v128_or(
+            u8x16_lt(v, splat_20),
+            v128_or(i8x16_eq(v, splat_q), i8x16_eq(v, splat_b)),
+        );
+        if v128_any_true(bad) {
+            return offset + i8x16_bitmask(bad).trailing_zeros() as usize;
+        }
+        offset += 16;
+    }
+    for &byte in tail {
+        if byte == b'"' || byte == b'\\' || byte < 0x20 { break; }
+        offset += 1;
+    }
+    offset
+}
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+#[rustfmt::skip]
+pub(super) fn short_ascii_clean(w0: u64, w1: u64, len: u8) -> bool {
+    use core::arch::wasm32::{i8x16_bitmask, i8x16_eq, u8x16_lt, u8x16_splat, u64x2, v128_or};
+    let v = u64x2(w0, w1);
+    let bad = v128_or(
+        u8x16_lt(v, u8x16_splat(0x20)),
+        v128_or(i8x16_eq(v, u8x16_splat(b'"')), i8x16_eq(v, u8x16_splat(b'\\'))),
+    );
+    (u32::from(i8x16_bitmask(bad)) & ((1u32 << len) - 1)) == 0
+}
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+#[rustfmt::skip]
+pub(super) fn short_ascii_clean(w0: u64, w1: u64, len: u8) -> bool {
+    let pad = |w: u64, n: u8| -> u64 {
+        if n >= 8 { w } else { w | (0x2020_2020_2020_2020u64 << (u32::from(n) * 8)) }
+    };
+    let m0 = swar_stop_ascii(pad(w0, len));
+    let m1 = if len > 8 { swar_stop_ascii(pad(w1, len - 8)) } else { 0 };
+    (m0 | m1) == 0
 }
 #[optimize(size)]
 #[rustfmt::skip]

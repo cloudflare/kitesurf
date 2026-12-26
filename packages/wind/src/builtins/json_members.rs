@@ -9,6 +9,9 @@ use std::sync::Arc;
 
 use smallvec::SmallVec;
 
+use super::buf::{
+    inline_value_ok, is_plain_ordinary, write_i32_to_buf, write_quoted_words_cur, write_scalar_cur,
+};
 use super::stringify::{
     FastError, Mode, Serializer, control_escape, has_own, is_exotic, is_latin1_key, write_json_key,
     write_string, write_utf16_json,
@@ -22,7 +25,7 @@ use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::name_lists::{JsonLayoutEntry, JsonPlainLayout, JsonShapePlan};
 use crate::vm::name_lists::{NameLists, JSON_LAYOUTS};
 
-enum ShapeWalk {
+pub(super) enum ShapeWalk {
     Inline(SmallVec<[(Atom, u16); 16]>),
     Indexed,
 }
@@ -119,93 +122,67 @@ impl Serializer<'_> {
                 JsonShapePlan::Indexed | JsonShapePlan::Empty => route = 2,
             }
         }
-        if route != 0 {
-            let owned = if route == 1 {
-                layouts.as_deref().and_then(|arr| match &arr[slot].plan {
-                    JsonShapePlan::Plain(layout) => Some(Arc::clone(layout)),
-                    _ => None,
-                })
-            } else {
-                None
+        if route == 0 {
+            let Some(arr) = layouts.as_deref_mut() else {
+                return Ok(());
             };
-            if !already_stacked {
-                self.push_stack(id)?;
-            }
-            let result = if route == 2 {
-                self.write_indexed_object(id, header, ctx, depth, first, layouts)
-            } else if let Some(owned) = owned {
-                if self.gap.is_empty() {
-                    self.write_layout(id, header, ctx, depth, first, &owned, layouts)
-                } else {
-                    self.write_layout_formatted(id, header, ctx, depth, first, &owned, layouts)
-                }
-            } else {
-                Ok(())
-            };
-            if !already_stacked {
-                self.pop_stack();
-            }
-            return result;
-        }
-        let mut start = 0usize;
-        let mut owned: Option<Arc<JsonPlainLayout>> = None;
-        let mut stacked = already_stacked;
-        let mut result = Ok(());
-        loop {
-            let paused = if let Some(layout) = owned.as_deref() {
-                self.write_ascii_entries(id, header, ctx, depth, first, layout, start)
-            } else {
-                let Some(arr) = layouts.as_deref() else {
-                    break;
-                };
-                let JsonShapePlan::Plain(layout) = &arr[slot].plan else {
-                    break;
-                };
-                match self.write_ascii_entries(id, header, ctx, depth, first, layout, start) {
-                    Ok(None) => break,
-                    Ok(Some((idx, obj_id, obj_header))) => {
-                        if idx + 1 < layout.entries.len() {
-                            owned = Some(Arc::clone(layout));
-                        }
-                        Ok(Some((idx, obj_id, obj_header)))
-                    }
-                    Err(err) => Err(err),
-                }
-            };
-            let (idx, obj_id, obj_header) = match paused {
-                Ok(Some(hit)) => hit,
-                Ok(None) => break,
-                Err(err) => {
-                    result = Err(err);
-                    break;
-                }
-            };
-            if !stacked {
-                if let Err(err) = self.push_stack(id) {
-                    result = Err(err);
-                    break;
-                }
-                stacked = true;
-            }
-            if let Err(err) = self.write_object_with_header(
-                obj_id,
-                &obj_header,
+            return self.write_planned_fast(
+                id,
+                header,
                 ctx,
-                depth + 1,
-                layouts.as_deref_mut(),
-            ) {
-                result = Err(err);
-                break;
-            }
-            start = idx + 1;
-            if owned.is_none() {
-                break;
-            }
+                depth,
+                first,
+                arr,
+                slot,
+                already_stacked,
+            );
         }
-        if stacked && !already_stacked {
+        let owned = if route == 1 {
+            layouts.as_deref().and_then(|arr| match &arr[slot].plan {
+                JsonShapePlan::Plain(layout) => Some(Arc::clone(layout)),
+                _ => None,
+            })
+        } else {
+            None
+        };
+        if !already_stacked {
+            self.push_stack(id)?;
+        }
+        let result = if route == 2 {
+            self.write_indexed_object(id, header, ctx, depth, first, layouts)
+        } else if let Some(owned) = owned {
+            if self.gap.is_empty() {
+                self.write_layout(id, header, ctx, depth, first, &owned, layouts)
+            } else {
+                self.write_layout_formatted(id, header, ctx, depth, first, &owned, layouts)
+            }
+        } else {
+            Ok(())
+        };
+        if !already_stacked {
             self.pop_stack();
         }
         result
+    }
+
+    pub(super) fn array_needs_pause(
+        &self,
+        items: &[Value],
+        ctx: &Ctx<'_>,
+        ls: &[JsonLayoutEntry; JSON_LAYOUTS],
+    ) -> bool {
+        let Some(obj_id) = items.iter().find_map(|v| v.as_object()) else {
+            return false;
+        };
+        let h = ctx.heap.header(obj_id);
+        let (op, ap, opp, app) = self.direct_protos();
+        if h.kind == ObjectKind::Array && h.shape == ShapeId::DENSE_ARRAY && h.proto == ap && app {
+            return true;
+        }
+        if !is_plain_ordinary(&h, op, opp) {
+            return false;
+        }
+        ls[NameLists::json_layout_slot(h.shape)].shape != h.shape
     }
 
     fn finish_object(&mut self, first: bool, depth: usize) {
@@ -215,7 +192,11 @@ impl Serializer<'_> {
         self.out.push_ascii_byte(b'}');
     }
 
-    fn walk_shape_direct(&self, shape: ShapeId, ctx: &Ctx<'_>) -> Result<ShapeWalk, FastError> {
+    pub(super) fn walk_shape_direct(
+        &self,
+        shape: ShapeId,
+        ctx: &Ctx<'_>,
+    ) -> Result<ShapeWalk, FastError> {
         let slots = collect_shape_slots(ctx.heap, shape, self.mode.is_direct())?;
         for &(atom, _) in &slots {
             if let Some(key) = ctx.atoms.resolve(atom)
@@ -257,7 +238,7 @@ impl Serializer<'_> {
 
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    fn write_ascii_entries(
+    pub(super) fn write_ascii_entries(
         &mut self,
         id: ObjectId,
         header: &ObjHeader,
@@ -355,114 +336,91 @@ impl Serializer<'_> {
         Ok(None)
     }
 
-    #[cold]
-    #[inline(never)]
+    #[rustfmt::skip]
+    #[cold] #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn write_layout(
-        &mut self,
-        id: ObjectId,
-        header: &ObjHeader,
-        ctx: &Ctx<'_>,
-        depth: usize,
-        first: &mut bool,
-        layout: &JsonPlainLayout,
-        mut layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
-    ) -> Result<(), FastError> {
+    fn write_layout(&mut self, id: ObjectId, header: &ObjHeader, ctx: &Ctx<'_>, depth: usize,
+        first: &mut bool, layout: &JsonPlainLayout,
+        mut layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>) -> Result<(), FastError> {
         if !self.gap.is_empty() {
             return self.write_layout_formatted(id, header, ctx, depth, first, layout, layouts);
         }
         for &(start, end, offset) in layout.entries.iter() {
-            let value = if offset < u16::from(header.inline_cap) {
-                ctx.heap.inline_value(id, offset as u8)
-            } else {
-                let slot = u32::from(offset) - u32::from(header.inline_cap);
-                ctx.heap.outside_value(id, slot).unwrap_or(Value::UNDEFINED)
-            };
-            if value.is_undefined() || value.is_symbol() {
-                continue;
-            }
+            let value = read_plain_property_fast(ctx.heap, id, header, offset);
+            if value.is_undefined() || value.is_symbol() { continue; }
             if let Some(obj_id) = value.as_object() {
-                let obj_header = ctx.heap.header(obj_id);
-                if is_callable(&obj_header) {
-                    if self.mode.is_direct()
-                        && (is_exotic(&obj_header)
-                            || has_own(ctx.heap, &obj_header, Atom::TO_JSON)
-                            || !self.is_plain_proto(ctx.heap, obj_header.proto))
-                    {
+                let oh = ctx.heap.header(obj_id);
+                if is_callable(&oh) {
+                    if self.mode.is_direct() && (is_exotic(&oh)
+                        || has_own(ctx.heap, &oh, Atom::TO_JSON)
+                        || !self.is_plain_proto(ctx.heap, oh.proto)) {
                         return Err(FastError::Fallback);
                     }
                     continue;
                 }
                 let key = &layout.bytes[start as usize + usize::from(*first)..end as usize];
-                if layout.ascii {
-                    self.out.push_ascii(key);
-                } else {
-                    self.out.push_latin1(key);
-                }
+                if layout.ascii { self.out.push_ascii(key); } else { self.out.push_latin1(key); }
                 *first = false;
-                self.write_object_with_header(
-                    obj_id,
-                    &obj_header,
-                    ctx,
-                    depth + 1,
-                    layouts.as_deref_mut(),
-                )?;
+                self.write_object_with_header(obj_id, &oh, ctx, depth + 1, layouts.as_deref_mut())?;
                 continue;
             }
             let key = &layout.bytes[start as usize + usize::from(*first)..end as usize];
-            if layout.ascii {
-                self.out.push_ascii(key);
-            } else {
-                self.out.push_latin1(key);
-            }
+            if layout.ascii { self.out.push_ascii(key); } else { self.out.push_latin1(key); }
             *first = false;
-            if value.is_i32() {
-                self.push_i32(value.as_i32_unchecked());
-            } else if let Some(text) = value.as_string() {
+            if value.is_i32() { self.push_i32(value.as_i32_unchecked()); }
+            else if let Some(text) = value.as_string() {
                 write_string(&mut self.out, text, ctx.heap);
-            } else if value.is_f64() {
-                self.push_f64(value.as_f64_unchecked());
-            } else if let Some(flag) = value.as_bool() {
-                self.out.push_ascii(if flag { b"true" } else { b"false" });
-            } else if value.is_null() {
-                self.out.push_ascii(b"null");
-            } else if value.is_bigint() {
-                self.bigint_error::<()>()?;
-            } else {
-                self.write_value(value, ctx, depth + 1, None)?;
             }
+            else if value.is_f64() { self.push_f64(value.as_f64_unchecked()); }
+            else if let Some(flag) = value.as_bool() {
+                self.out.push_ascii(if flag { b"true" } else { b"false" });
+            } else if value.is_null() { self.out.push_ascii(b"null"); }
+            else if value.is_bigint() { self.bigint_error::<()>()?; }
+            else { self.write_value(value, ctx, depth + 1, None)?; }
         }
         Ok(())
     }
 
-    #[cold]
+    #[rustfmt::skip]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn write_layout_formatted(
-        &mut self,
-        id: ObjectId,
-        header: &ObjHeader,
-        ctx: &Ctx<'_>,
-        depth: usize,
-        first: &mut bool,
-        layout: &JsonPlainLayout,
-        mut layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
-    ) -> Result<(), FastError> {
+    fn write_layout_formatted(&mut self, id: ObjectId, header: &ObjHeader, ctx: &Ctx<'_>,
+        depth: usize, first: &mut bool, layout: &JsonPlainLayout,
+        mut layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>) -> Result<(), FastError> {
         for &(start, end, offset) in layout.entries.iter() {
-            let value = read_plain_property(ctx.heap, id, header, offset);
-            if self.is_omitted_property(value, ctx)? {
+            let value = read_plain_property_fast(ctx.heap, id, header, offset);
+            if value.is_undefined() || value.is_symbol() { continue; }
+            if let Some(obj_id) = value.as_object() {
+                let oh = ctx.heap.header(obj_id);
+                if is_callable(&oh) {
+                    if self.mode.is_direct() && (is_exotic(&oh)
+                        || has_own(ctx.heap, &oh, Atom::TO_JSON)
+                        || !self.is_plain_proto(ctx.heap, oh.proto)) {
+                        return Err(FastError::Fallback);
+                    }
+                    continue;
+                }
+                self.write_member_separator(*first, depth); *first = false;
+                let key = &layout.bytes[start as usize + 1..end as usize];
+                if layout.ascii { self.out.push_ascii(key); } else { self.out.push_latin1(key); }
+                self.out.push_byte(b' ');
+                self.write_object_with_header(obj_id, &oh, ctx, depth + 1, layouts.as_deref_mut())?;
                 continue;
             }
-            self.write_member_separator(*first, depth);
-            *first = false;
+            self.write_member_separator(*first, depth); *first = false;
             let key = &layout.bytes[start as usize + 1..end as usize];
-            if layout.ascii {
-                self.out.push_ascii(key);
-            } else {
-                self.out.push_latin1(key);
-            }
+            if layout.ascii { self.out.push_ascii(key); } else { self.out.push_latin1(key); }
             self.out.push_byte(b' ');
-            self.write_value(value, ctx, depth + 1, layouts.as_deref_mut())?;
+            if value.is_i32() { self.push_i32(value.as_i32_unchecked()); }
+            else if let Some(text) = value.as_string() {
+                write_string(&mut self.out, text, ctx.heap);
+            }
+            else if value.is_f64() { self.push_f64(value.as_f64_unchecked()); }
+            else if let Some(flag) = value.as_bool() {
+                self.out.push_ascii(if flag { b"true" } else { b"false" });
+            } else if value.is_null() { self.out.push_ascii(b"null"); }
+            else if value.is_bigint() { self.bigint_error::<()>()?; }
+            else { self.write_value(value, ctx, depth + 1, layouts.as_deref_mut())?; }
         }
         Ok(())
     }
@@ -620,7 +578,7 @@ fn collect_shape_slots(
     Ok(slots)
 }
 
-fn build_shape_plan(shape: ShapeId, ctx: &Ctx<'_>, direct: bool) -> JsonShapePlan {
+pub(super) fn build_shape_plan(shape: ShapeId, ctx: &Ctx<'_>, direct: bool) -> JsonShapePlan {
     let Ok(slots) = collect_shape_slots(ctx.heap, shape, direct) else {
         return JsonShapePlan::Fallback;
     };
@@ -643,9 +601,12 @@ fn build_shape_plan(shape: ShapeId, ctx: &Ctx<'_>, direct: bool) -> JsonShapePla
         entries.push((start, end, offset));
     }
     let max_offset = entries.iter().map(|entry| entry.2).max().unwrap_or(0);
+    let key_bytes_len = bytes.len() as u32;
+    bytes.resize(bytes.len() + 16, 0);
     JsonShapePlan::Plain(Arc::new(JsonPlainLayout {
         bytes: bytes.into_boxed_slice(),
         entries: entries.into_boxed_slice(),
+        key_bytes_len,
         ascii,
         max_offset,
     }))
@@ -769,6 +730,104 @@ pub(super) fn read_plain_property_fast(
     }
     let slot = u32::from(offset) - u32::from(header.inline_cap);
     heap.outside_value(id, slot).unwrap_or(Value::UNDEFINED)
+}
+
+pub(super) fn try_inline_values_cur(
+    cur: &mut [u8],
+    pos: usize,
+    items: &[Value],
+    ctx: &Ctx<'_>,
+    depth: usize,
+    rem_budget: usize,
+) -> Result<Option<usize>, FastError> {
+    if items.len() > 4 || !items.iter().all(|&v| inline_value_ok(v, ctx)) {
+        return Ok(None);
+    }
+    if cur.len() - pos < items.len() * 16 + 2 + rem_budget {
+        return Ok(None);
+    }
+    crate::builtins::check_json_depth(depth + 1).map_err(FastError::Error)?;
+    cur[pos] = b'[';
+    let mut at = pos + 1;
+    for (index, &value) in items.iter().enumerate() {
+        if index > 0 {
+            cur[at] = b',';
+            at += 1;
+        }
+        if let Some(next) = write_scalar_cur(cur, at, value, ctx) {
+            at = next;
+            continue;
+        }
+        if value.is_null() || value.is_undefined() || value.is_symbol() {
+            cur[at..at + 4].copy_from_slice(b"null");
+            at += 4;
+            continue;
+        }
+        let Some(sid) = value.as_string() else {
+            return Ok(None);
+        };
+        let Some((w0, w1, len)) = ctx.heap.strings.get(sid).and_then(|d| d.short_words()) else {
+            return Ok(None);
+        };
+        at = write_quoted_words_cur(cur, at, w0, w1, usize::from(len));
+    }
+    cur[at] = b']';
+    Ok(Some(at + 1))
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_inline_array_cur(
+    cur: &mut [u8],
+    pos: usize,
+    header: &ObjHeader,
+    ctx: &Ctx<'_>,
+    depth: usize,
+    ap: Option<ObjectId>,
+    app: bool,
+    rem_budget: usize,
+) -> Result<Option<usize>, FastError> {
+    if header.kind != ObjectKind::Array
+        || header.shape != ShapeId::DENSE_ARRAY
+        || header.proto != ap
+        || !app
+    {
+        return Ok(None);
+    }
+    let kind = header.elements.and_then(|eid| ctx.heap.elements.get(eid));
+    match kind {
+        None | Some(ElementsKind::Empty) => {
+            crate::builtins::check_json_depth(depth + 1).map_err(FastError::Error)?;
+            cur[pos] = b'[';
+            cur[pos + 1] = b']';
+            Ok(Some(pos + 2))
+        }
+        Some(ElementsKind::InlineI32 { len, data }) => {
+            crate::builtins::check_json_depth(depth + 1).map_err(FastError::Error)?;
+            let items = ElementsKind::inline_i32_slice(*len, data);
+            if cur.len() - pos < usize::from(*len) * 12 + 2 + rem_budget {
+                return Ok(None);
+            }
+            cur[pos] = b'[';
+            let mut at = pos + 1;
+            for (index, &item) in items.iter().enumerate() {
+                if index > 0 {
+                    cur[at] = b',';
+                    at += 1;
+                }
+                at = write_i32_to_buf(cur, at, item);
+            }
+            cur[at] = b']';
+            Ok(Some(at + 1))
+        }
+        Some(ElementsKind::PackedValues(items)) => {
+            try_inline_values_cur(cur, pos, items, ctx, depth, rem_budget)
+        }
+        Some(ElementsKind::InlineValue(v)) => {
+            try_inline_values_cur(cur, pos, core::slice::from_ref(v), ctx, depth, rem_budget)
+        }
+        _ => Ok(None),
+    }
 }
 
 #[cfg(test)]
