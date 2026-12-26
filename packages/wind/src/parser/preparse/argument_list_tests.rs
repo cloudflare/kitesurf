@@ -308,6 +308,126 @@ fn walk_function_rejects_preparsed_functions_in_debug_builds() {
     );
 }
 
+#[test]
+fn preparsed_class_constructors_in_large_script_match_chrome() {
+    let prefix = " ".repeat(crate::parser::preparse::MIN_PREPARSE_SOURCE);
+    let pad = format!("/* {} */", "p".repeat(64));
+    let script = format!(
+        "{prefix}\n\
+         var out = [];\n\
+         (function (...v) {{\n\
+             class RestCapture {{ constructor() {{ {pad} out.push(v.join()); }} }}\n\
+             new RestCapture();\n\
+         }})('R', 1, 214);\n\
+         (function (a) {{\n\
+             class ArgWrite {{ constructor() {{ {pad} a = 42; }} }}\n\
+             new ArgWrite();\n\
+             out.push(arguments[0] + ',' + a);\n\
+         }})(4);\n\
+         class Base {{\n\
+             bField = 10;\n\
+             #bp = 5;\n\
+             constructor(a, b = 1, ...rest) {{\n\
+                 {pad}\n\
+                 this.baseVal = a + this.bField + this.#bp;\n\
+                 this.nt = new.target.name;\n\
+                 this.extra = b + rest.length;\n\
+             }}\n\
+             tag() {{ return 'base'; }}\n\
+         }}\n\
+         class Sub extends Base {{\n\
+             sField = this.baseVal + 1;\n\
+             #sp = 7;\n\
+             constructor(a, ...rest) {{\n\
+                 {pad}\n\
+                 super(a, ...rest);\n\
+                 this.tagVal = super.tag();\n\
+                 this.privSum = this.sField + this.#sp;\n\
+                 this.pmVal = this.#pm();\n\
+             }}\n\
+             #pm() {{ return this.sField + 1; }}\n\
+             tag() {{ return 'sub'; }}\n\
+         }}\n\
+         class SubNoPrivInCtor extends Base {{\n\
+             sField = 100;\n\
+             #sp = 8;\n\
+             constructor(a) {{\n\
+                 {pad}\n\
+                 super(a);\n\
+                 this.tagVal = super.tag();\n\
+             }}\n\
+             readP() {{ return this.#sp; }}\n\
+         }}\n\
+         const metaBefore = [Base.name, Base.length, Sub.name, Sub.length,\n\
+             Object.getPrototypeOf(Sub) === Base,\n\
+             Sub.prototype.constructor === Sub].join('|');\n\
+         out.push(metaBefore);\n\
+         out.join(' :: ')"
+    );
+    let mut engine = crate::Engine::new().expect("engine");
+    engine.realm_mut().vm.enable_lazy_compilation(256);
+    let first = engine.eval_script(&script).expect("setup");
+    assert_eq!(first, "R,1,214 :: 42,42 :: Base|1|Sub|1|true|true");
+    let class = engine
+        .eval_value("SubNoPrivInCtor")
+        .expect("class")
+        .as_object()
+        .expect("class object");
+    let vm = &engine.realm().vm;
+    let chunk_id = crate::vm::upvalue::closure_chunk_of_id(vm, class).expect("ctor chunk");
+    assert!(matches!(
+        vm.chunks.get(chunk_id).expect("chunk").storage,
+        crate::compiler::bytecode::ChunkStorage::Lazy(_)
+    ));
+    let second = engine
+        .eval_script(
+            "(() => {\n\
+             const s = new Sub(4, 5, 6);\n\
+             const n = new SubNoPrivInCtor(4);\n\
+             return [\n\
+                 s.baseVal, s.nt, s.sField, s.tagVal, s.privSum, s.pmVal,\n\
+                 n.nt, n.tagVal, n.sField, n.readP(),\n\
+                 Object.getPrototypeOf(n) === SubNoPrivInCtor.prototype,\n\
+             ].join(',');\n\
+             })()",
+        )
+        .expect("constructors");
+    let vm = &engine.realm().vm;
+    assert!(matches!(
+        vm.chunks.get(chunk_id).expect("chunk").storage,
+        crate::compiler::bytecode::ChunkStorage::Resident(_)
+    ));
+    assert_eq!(
+        format!("{first} :: {second}"),
+        concat!(
+            "R,1,214 :: 42,42 :: Base|1|Sub|1|true|true :: ",
+            "19,Sub,20,base,27,21,SubNoPrivInCtor,base,100,8,true"
+        )
+    );
+    let tdz = format!(
+        "{prefix}\n\
+         class Tdz {{ constructor() {{ {pad} return x; }} }}\n\
+         let seen = 'none';\n\
+         try {{ new Tdz(); }} catch (e) {{ seen = e.name; }}\n\
+         let x = 1;\n\
+         seen"
+    );
+    let mut tdz_engine = crate::Engine::new().expect("tdz engine");
+    tdz_engine.realm_mut().vm.enable_lazy_compilation(256);
+    assert_eq!(tdz_engine.eval_script(&tdz).expect("tdz"), "ReferenceError");
+    let syntax = format!(
+        "{prefix}\n\
+         class Base {{ constructor() {{ {pad} super(); }} }}\n\
+         0"
+    );
+    let mut syntax_engine = crate::Engine::new().expect("syntax engine");
+    syntax_engine.realm_mut().vm.enable_lazy_compilation(256);
+    let error = syntax_engine
+        .eval_script(&syntax)
+        .expect_err("constructor super in base class");
+    assert_eq!(error.kind, crate::error::ErrorKind::SyntaxError);
+}
+
 #[cfg(feature = "preparse_all")]
 #[test]
 fn preparse_all_keeps_iifes_eager_and_defers_small_scripts_evals_and_nested() {

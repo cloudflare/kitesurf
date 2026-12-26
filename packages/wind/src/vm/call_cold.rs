@@ -264,8 +264,15 @@ pub(crate) fn create_class(
     // A constructor that the class does not have itself was compiled with the span of the class,
     // and that is also the span of this instruction.
     let ctor_chunk = upvalue::closure_chunk(vm.heap.header(ctor));
-    let ctor_span =
-        ctor_chunk.and_then(|chunk| vm.chunk_body(chunk).ok().map(|body| body.source_span));
+    let ctor_span = ctor_chunk.and_then(|chunk| {
+        if matches!(
+            vm.chunks.get(chunk)?.storage,
+            crate::compiler::bytecode::ChunkStorage::Lazy(_)
+        ) {
+            return None;
+        }
+        vm.chunk_body(chunk).ok().map(|body| body.source_span)
+    });
     let implicit = ctor_span.is_some_and(|span| {
         vm.frames
             .last()

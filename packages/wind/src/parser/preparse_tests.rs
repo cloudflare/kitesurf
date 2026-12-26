@@ -330,16 +330,17 @@ fn preparse_skips_class_and_object_methods_and_runs_lazily() {
         assert_eq!(free_names(&prog, f, &atoms), ["ext"], "method {i}");
     }
     let ctor = &prog.arena.functions[2];
-    assert!(!ctor.lazy.has(LazyBits::PREPARSED));
-    assert!(!ctor.body.is_empty());
+    assert!(ctor.lazy.has(LazyBits::PREPARSED));
+    assert!(!ctor.lazy.has(LazyBits::NO_REFS));
+    assert!(ctor.body.is_empty());
     let mut engine = crate::Engine::new().expect("engine");
     engine.realm_mut().vm.enable_lazy_compilation_forced();
     let out = engine
         .eval_script(
-            "let ext = 10; class C { m(x) { return x + ext; } get g() { return ext + 1; } } const o = { fn(x) { return x + ext; } }; [new C().m(2), new C().g, o.fn(3)].join()",
+            "let ext = 10; class C { constructor() { this.v = 5; } m(x) { return x + ext; } get g() { return ext + 1; } } const o = { fn(x) { return x + ext; } }; [new C().m(2), new C().g, new C().v, o.fn(3)].join()",
         )
         .expect("run");
-    assert_eq!(out, "12,11,13");
+    assert_eq!(out, "12,11,5,13");
 }
 
 #[test]
@@ -519,14 +520,8 @@ fn preceded_by_webpack_prop_colon_handles_comments_quotes_and_bounds() {
 fn super_call_records_new_target_in_both_full_and_preparsed_arrows() {
     let src = "class B {} class C extends B { constructor() { const init = () => { super(); return 1; }; init(); } }";
     let (full, fa) = parse_lazy(src, 0).expect("full");
-    let (prep, pa) = parse_lazy(src, 1).expect("preparse");
+    let (prep, _) = parse_lazy(src, 1).expect("preparse");
     let ff = full
-        .arena
-        .functions
-        .iter()
-        .find(|f| f.is_arrow)
-        .expect("arrow");
-    let pf = prep
         .arena
         .functions
         .iter()
@@ -535,18 +530,31 @@ fn super_call_records_new_target_in_both_full_and_preparsed_arrows() {
     let full_names = free_names(&full, ff, &fa);
     assert!(full_names.contains(&"new.target".to_owned()));
     assert!(full_names.contains(&"this".to_owned()));
-    assert!(pf.lazy.has(LazyBits::PREPARSED));
-    let prep_names = free_names(&prep, pf, &pa);
-    assert!(prep_names.contains(&"new.target".to_owned()));
-    assert!(prep_names.contains(&"this".to_owned()));
+    assert_eq!(prep.arena.functions.len(), 1);
+    let ctor = &prep.arena.functions[0];
+    assert!(ctor.lazy.has(LazyBits::PREPARSED));
+    assert!(ctor.mentions_super);
+    assert!(ctor.body.is_empty());
     let mut engine = crate::Engine::new().expect("engine");
     engine.realm_mut().vm.enable_lazy_compilation_forced();
     let out = engine
         .eval_script(
-            "class B { constructor() { this.nt = new.target.name; } } class C extends B { constructor() { const init = () => { super(); }; init(); } } new C().nt",
+            "class B { constructor() { this.nt = new.target.name; } } class C extends B { constructor() { const init = () => { super(); }; init(); } } [new C().nt, new (class D extends C {})().nt].join()",
         )
         .expect("super");
-    assert_eq!(out, "C");
+    assert_eq!(out, "C,D");
+}
+
+#[test]
+fn preparsed_constructor_early_syntax_errors() {
+    for src in [
+        "class Base { constructor() { super(); } }",
+        "class Sub extends Object { constructor() { function f() { super(); } } }",
+        "class Sub extends Object { constructor() { return { m() { super(); } }; } }",
+        "class Base { constructor() { let x = ; } }",
+    ] {
+        assert!(parse_lazy(src, 1).is_err(), "should reject: {src}");
+    }
 }
 
 #[test]

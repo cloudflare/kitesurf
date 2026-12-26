@@ -14,7 +14,7 @@ use crate::compiler::emit::Compiler;
 use crate::compiler::lazy::{find_function_id, method_params_offset, shift_chunk_spans, wrapper_offset};
 use crate::compiler::lazy_table::{
     CTX_ALLOW_NEW_TARGET, CTX_ALLOW_SUPER, CTX_ALLOW_SUPER_CALL, CTX_AWAIT_RESERVED,
-    CTX_CLASS_INIT, CTX_IS_MODULE, CTX_PROPOSALS, CTX_YIELD_RESERVED, kind_code,
+    CTX_CLASS_INIT, CTX_IS_MODULE, CTX_PATCH_FIELDS, CTX_PROPOSALS, CTX_YIELD_RESERVED, kind_code,
 };
 use crate::error::{ErrorKind, JsError, Span};
 use crate::heap::Heap;
@@ -193,6 +193,7 @@ pub(crate) fn compile_lazy_entry(
     let await_reserved = entry.ctx_flag(CTX_AWAIT_RESERVED);
     let yield_reserved = entry.ctx_flag(CTX_YIELD_RESERVED);
     let proposals = entry.ctx_flag(CTX_PROPOSALS);
+    let patch_fields = entry.ctx_flag(CTX_PATCH_FIELDS);
     let privates = store.privates_of(entry).to_vec();
     let compiler_snapshot = entry.compiler.as_deref();
     let plan = store.plan_for(entry);
@@ -233,19 +234,35 @@ pub(crate) fn compile_lazy_entry(
         in_indirect_eval: false,
         source_text: None,
     };
+    let is_ctor = chunk_flags & (ChunkFlags::CONSTRUCTOR | ChunkFlags::DERIVED_CTOR) != 0;
     let (parsed, delta) = match kind {
         FunctionKind::Method => {
             let params_off = method_params_offset(source)
                 .filter(|&offset| offset > 0)
                 .ok_or_else(|| internal("lazy method header has no parameter list"))?;
-            // Pad the synthetic key so every wrapped span maps to the original source bytes.
-            let key = "m".repeat(params_off);
-            let wrapped = format!("({{{key}{}}})", &source[params_off..]);
-            let delta = i64::from(start_u32) - 2;
-            let parsed =
-                crate::parser::preparse::parse_lazy_entry_rules(&wrapped, atoms, strict, rules)
-                    .map_err(|error| shift_error(error, delta))?;
-            (parsed, delta)
+            if is_ctor {
+                let prefix = if chunk_flags & ChunkFlags::DERIVED_CTOR != 0 {
+                    "(class extends 0{constructor"
+                } else {
+                    "(class{constructor"
+                };
+                let wrapped = format!("{prefix}{}}})", &source[params_off..]);
+                let delta =
+                    i64::from(start_u32) + i64::from(params_off as u32) - prefix.len() as i64;
+                let parsed =
+                    crate::parser::preparse::parse_lazy_entry_rules(&wrapped, atoms, strict, rules)
+                        .map_err(|error| shift_error(error, delta))?;
+                (parsed, delta)
+            } else {
+                // Pad the synthetic key so every wrapped span maps to the original source bytes.
+                let key = "m".repeat(params_off);
+                let wrapped = format!("({{{key}{}}})", &source[params_off..]);
+                let delta = i64::from(start_u32) - 2;
+                let parsed =
+                    crate::parser::preparse::parse_lazy_entry_rules(&wrapped, atoms, strict, rules)
+                        .map_err(|error| shift_error(error, delta))?;
+                (parsed, delta)
+            }
         }
         _ => {
             let origin_offset = match kind {
@@ -302,7 +319,8 @@ pub(crate) fn compile_lazy_entry(
                 }
             };
             compiler.lazy_store = Some(std::mem::take(store));
-            let extra_flags = chunk_flags & ChunkFlags::METHOD;
+            let extra_flags = chunk_flags
+                & (ChunkFlags::METHOD | ChunkFlags::CONSTRUCTOR | ChunkFlags::DERIVED_CTOR);
             let pre_ptrs = if let Some(pre) = prealloc.take() {
                 let ptrs = pre.ptrs;
                 compiler.buffers.preload_next(pre);
@@ -330,7 +348,19 @@ pub(crate) fn compile_lazy_entry(
         body.param_count = param_count;
     }
     shift_chunk_spans(chunks, first_id, delta).map_err(PError::into_inner)?;
-    if kind == FunctionKind::Method {
+    if patch_fields {
+        crate::compiler::class_fields::patch_constructor_fields_chunk(
+            chunks,
+            chunk_id,
+            false,
+            Span::new(start_u32, end_u32),
+        )
+        .map_err(PError::into_inner)?;
+        if let Some(body) = chunks.get(chunk_id).and_then(|c| c.as_resident()) {
+            crate::compiler::verify::verify_chunk_inner(body).map_err(PError::into_inner)?;
+        }
+    }
+    if kind == FunctionKind::Method && !is_ctor {
         chunks.set_text_span(chunk_id, Span::new(start_u32, end_u32));
     }
     Ok(chunk_id)
@@ -445,11 +475,13 @@ impl<'a> Compiler<'a> {
         };
         let func = &self.arena.functions[fn_id.0 as usize];
         let bits = func.lazy;
+        const ALLOWED_EXTRA: u16 =
+            ChunkFlags::METHOD | ChunkFlags::CONSTRUCTOR | ChunkFlags::DERIVED_CTOR;
         if !bits.has(LazyBits::ALLOWED)
             || bits.has(LazyBits::DYNAMIC)
             || func.is_generator
             || func.is_async
-            || (extra_flags & !ChunkFlags::METHOD) != 0
+            || (extra_flags & !ALLOWED_EXTRA) != 0
         {
             return false;
         }

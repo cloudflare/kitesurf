@@ -852,7 +852,10 @@ fn working_constructor(vm: &mut Vm, mut callee: ObjectId) -> Found {
             return Found::Target(target);
         }
         if marks & FLAG_CTOR == 0 || !is_default_derived_ctor(vm, callee, chunk) {
-            return Found::None;
+            return match find(vm, callee, index, chunk, ways) {
+                Some(target) => Found::Target(target),
+                None => Found::None,
+            };
         }
         if vm.fuel != u64::MAX && charge_ctor_hop(vm) {
             return Found::OutOfFuel;

@@ -9,7 +9,7 @@ pub mod bytecode;
 
 pub(crate) mod case_table;
 mod class;
-pub(crate) use class::private_atom;
+pub(crate) use class::{class_fields, private_atom};
 mod const_fold;
 mod dynamic_scope;
 mod emit;

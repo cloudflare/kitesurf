@@ -5,7 +5,7 @@
 //! Class declaration and expression codegen using `CreateClass` and property ops.
 
 #[path = "class_fields.rs"]
-mod class_fields;
+pub(crate) mod class_fields;
 
 #[path = "class_fields_patch.rs"]
 mod class_fields_patch;

@@ -310,6 +310,75 @@ fn lazy_parents_first_called_through_super_keep_new_target() {
 }
 
 #[test]
+fn unusual_parents_work_before_and_after_parent_compiled() {
+    let mut engine = Engine::new().expect("engine");
+    engine.realm_mut().vm.enable_lazy_compilation_forced();
+    engine
+        .eval_script(
+            "class Arr extends Array { constructor(...a) { super(...a); this.tag = 1 } }
+             function Base(x, y) { this.x = x; this.y = y }
+             const Bound = Base.bind(null, 7);
+             Bound.prototype = Base.prototype;
+             class BoundSub extends Bound { constructor(y) { super(y); this.own = y + 10 } }
+             function Target(x) { this.x = x }
+             const Px = new Proxy(Target, {});
+             class ProxySub extends Px { constructor(x) { super(x); this.z = 2 } }
+             const rev = Proxy.revocable(Target, {});
+             class RevSub extends rev.proxy { constructor(x) { super(x); this.r = 3 } }
+             globalThis.run = (tag) => {
+                 const a = new Arr(tag, tag + 1), b = new BoundSub(tag), p = new ProxySub(tag);
+                 return [Array.isArray(a), a.length, a[0], a.tag, b.x, b.y, b.own,
+                     p.x, p.z, a instanceof Arr, b instanceof BoundSub,
+                     p instanceof ProxySub].join();
+             };
+             globalThis.runRev = (tag) => {
+                 try { const r = new RevSub(tag); return r.x + ',' + r.r; }
+                 catch (e) { return e.name; }
+             };",
+        )
+        .expect("setup");
+    let chunk_of = |engine: &mut Engine, name: &str| {
+        let value = engine.eval_value(name).expect("binding");
+        let id = value.as_object().expect("object");
+        crate::vm::upvalue::closure_chunk_of_id(&engine.realm().vm, id).expect("chunk")
+    };
+    let base_chunk = chunk_of(&mut engine, "Base");
+    let target_chunk = chunk_of(&mut engine, "Target");
+    for chunk in [base_chunk, target_chunk] {
+        let chunk = engine.realm().vm.chunks.get(chunk).expect("chunk");
+        assert!(matches!(
+            chunk.storage,
+            crate::compiler::bytecode::ChunkStorage::Lazy(_)
+        ));
+    }
+    assert_eq!(
+        engine.eval_script("run(1)").expect("before compile"),
+        "true,2,1,1,7,1,11,1,2,true,true,true"
+    );
+    assert_eq!(engine.eval_script("runRev(4)").expect("rev ok"), "4,3");
+    for chunk in [base_chunk, target_chunk] {
+        let chunk = engine.realm().vm.chunks.get(chunk).expect("chunk");
+        assert!(matches!(
+            chunk.storage,
+            crate::compiler::bytecode::ChunkStorage::Resident(_)
+        ));
+    }
+    engine
+        .eval_script("new Base(0, 0); new Target(0);")
+        .expect("compile parents");
+    assert_eq!(
+        engine.eval_script("run(2)").expect("after compile"),
+        "true,2,2,1,7,2,12,2,2,true,true,true"
+    );
+    assert_eq!(
+        engine
+            .eval_script("rev.revoke(); runRev(5)")
+            .expect("revoked"),
+        "TypeError"
+    );
+}
+
+#[test]
 fn native_and_unusual_parents_keep_their_own_path() {
     for source in [
             "class L extends Array { constructor(...a) { super(...a); this.tag = 1 } } class M extends Map { constructor(e) { super(e) } } const l = new L(1, 2, 3), m = new M([[1, 2]]);
