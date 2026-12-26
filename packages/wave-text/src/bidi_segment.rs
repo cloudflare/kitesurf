@@ -98,7 +98,7 @@ pub fn collapse_whitespace_into_ascii_flag(
     let start_len = out_text.len();
     collapse_no_map(input, mode, trim_leading_space, out_text);
     let slice = &out_text[start_len..];
-    if slice.is_ascii() {
+    if is_ascii_bytes(slice.as_bytes()) {
         (false, true)
     } else {
         (is_bidi_control_only(slice), false)
@@ -253,6 +253,37 @@ fn load_v128(chunk: &[u8; 16]) -> core::arch::wasm32::v128 {
     core::arch::wasm32::u64x2(lo, hi)
 }
 
+/// True when every byte is ASCII (`< 0x80`).
+#[inline]
+fn is_ascii_bytes(bytes: &[u8]) -> bool {
+    let len = bytes.len();
+    let mut i = 0usize;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::i8x16_bitmask;
+        while i + 16 <= len {
+            let Ok(chunk) = <&[u8; 16]>::try_from(&bytes[i..i + 16]) else {
+                break;
+            };
+            if i8x16_bitmask(load_v128(chunk)) != 0 {
+                return false;
+            }
+            i += 16;
+        }
+    }
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    while i + 8 <= len {
+        let Ok(chunk) = <&[u8; 8]>::try_from(&bytes[i..i + 8]) else {
+            break;
+        };
+        if u64::from_le_bytes(*chunk) & HIGH_BITS != 0 {
+            return false;
+        }
+        i += 8;
+    }
+    bytes[i..].iter().all(|&byte| byte < 0x80)
+}
+
 /// Find the first whitespace byte that is not a lone space inside a word.
 /// Returns `bytes.len()` when the remaining slice needs no collapsing.
 #[inline]
@@ -288,9 +319,11 @@ fn find_next_collapse_point(bytes: &[u8], start: usize) -> usize {
     }
     const LOW_BITS: u64 = 0x0101_0101_0101_0101;
     const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    const LOW7_BITS: u64 = 0x7F7F_7F7F_7F7F_7F7F;
     let has_byte = |word: u64, byte: u8| -> u64 {
         let x = word ^ (u64::from(byte) * LOW_BITS);
-        x.wrapping_sub(LOW_BITS) & !x & HIGH_BITS
+        let nonzero = ((x & LOW7_BITS) + LOW7_BITS) | x;
+        !nonzero & HIGH_BITS
     };
     while offset + 8 <= rest.len() {
         let Ok(chunk) = <&[u8; 8]>::try_from(&rest[offset..offset + 8]) else {
@@ -328,17 +361,68 @@ fn find_next_collapse_point(bytes: &[u8], start: usize) -> usize {
 #[inline]
 fn scan_collapse_point(bytes: &[u8], start: usize) -> usize {
     let len = bytes.len();
-    let mut k = start;
-    while k < len {
-        let b = bytes[k];
-        let next = bytes.get(k + 1).copied().unwrap_or(0);
+    let mut pos = start;
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{u8x16_bitmask, u8x16_eq, u8x16_splat};
+        let tab = u8x16_splat(b'\t');
+        let newline = u8x16_splat(b'\n');
+        let cr = u8x16_splat(b'\r');
+        let space = u8x16_splat(b' ');
+        while pos + 16 <= len {
+            let Ok(chunk) = <&[u8; 16]>::try_from(&bytes[pos..pos + 16]) else {
+                break;
+            };
+            let value = load_v128(chunk);
+            let ctrl_mask = u32::from(u8x16_bitmask(u8x16_eq(value, tab)))
+                | u32::from(u8x16_bitmask(u8x16_eq(value, newline)))
+                | u32::from(u8x16_bitmask(u8x16_eq(value, cr)));
+            let space_mask = u32::from(u8x16_bitmask(u8x16_eq(value, space)));
+            let boundary = pos + 16 == len || is_ascii_whitespace_byte(bytes[pos + 16]);
+            let next_ws_mask = ((space_mask | ctrl_mask) >> 1) | (u32::from(boundary) << 15);
+            let hit_mask = ctrl_mask | (space_mask & next_ws_mask);
+            if hit_mask != 0 {
+                return pos + hit_mask.trailing_zeros() as usize;
+            }
+            pos += 16;
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        const LOW_BITS: u64 = 0x0101_0101_0101_0101;
+        const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+        const LOW7_BITS: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+        let eq = |word: u64, byte: u8| -> u64 {
+            let x = word ^ (u64::from(byte) * LOW_BITS);
+            let nonzero = ((x & LOW7_BITS) + LOW7_BITS) | x;
+            !nonzero & HIGH_BITS
+        };
+        while pos + 8 <= len {
+            let Ok(chunk) = <&[u8; 8]>::try_from(&bytes[pos..pos + 8]) else {
+                break;
+            };
+            let word = u64::from_le_bytes(*chunk);
+            let ctrl = eq(word, b'\t') | eq(word, b'\n') | eq(word, b'\r');
+            let space = eq(word, b' ');
+            let boundary = pos + 8 == len || is_ascii_whitespace_byte(bytes[pos + 8]);
+            let next_ws = ((space | ctrl) >> 8) | if boundary { 0x80u64 << 56 } else { 0 };
+            let hit = ctrl | (space & next_ws);
+            if hit != 0 {
+                return pos + (hit.trailing_zeros() as usize) / 8;
+            }
+            pos += 8;
+        }
+    }
+    while pos < len {
+        let b = bytes[pos];
+        let next = bytes.get(pos + 1).copied().unwrap_or(0);
         let ctrl = u8::from(matches!(b, b'\t' | b'\n' | b'\r'));
         let space = u8::from(b == b' ');
-        let next_ws = u8::from(k + 1 == len) | u8::from(is_ascii_whitespace_byte(next));
+        let next_ws = u8::from(pos + 1 == len) | u8::from(is_ascii_whitespace_byte(next));
         if (ctrl | (space & next_ws)) != 0 {
-            return k;
+            return pos;
         }
-        k += 1;
+        pos += 1;
     }
     len
 }
@@ -494,7 +578,7 @@ impl BidiRun {
 
 /// Resolve UAX #9 bidi runs into a caller-owned scratch buffer.
 pub fn resolve_bidi_runs_into(text: &str, base_rtl: bool, out: &mut Vec<BidiRun>) {
-    resolve_bidi_runs_known_ascii(text, base_rtl, text.is_ascii(), out);
+    resolve_bidi_runs_known_ascii(text, base_rtl, is_ascii_bytes(text.as_bytes()), out);
 }
 
 /// Resolve UAX #9 bidi runs when the caller already knows whether `text` is ASCII.
@@ -538,7 +622,7 @@ fn resolve_bidi_slow(text: &str, base_rtl: bool, out: &mut Vec<BidiRun>) {
 /// True when every scalar has an LTR-neutral or LTR bidi class under level 0.
 #[cfg(test)]
 fn is_trivially_ltr(text: &str) -> bool {
-    is_trivially_ltr_known_ascii(text, text.is_ascii())
+    is_trivially_ltr_known_ascii(text, is_ascii_bytes(text.as_bytes()))
 }
 
 fn is_trivially_ltr_known_ascii(text: &str, is_ascii: bool) -> bool {
@@ -673,7 +757,7 @@ fn apply_l1_ranges(
         if slice.is_empty() {
             continue;
         }
-        if slice.is_ascii() {
+        if is_ascii_bytes(slice.as_bytes()) {
             let bytes = slice.as_bytes();
             let all_resettable = bytes.iter().all(|&b| b <= 0x20 || b == 0x7f);
             if !all_resettable {
@@ -828,7 +912,7 @@ impl BreakOpportunity {
 
 /// Find UAX #14 line break opportunities into a caller-owned scratch buffer.
 pub fn line_break_opportunities_into(text: &str, out: &mut Vec<BreakOpportunity>) {
-    line_break_opportunities_known_ascii(text, text.is_ascii(), out);
+    line_break_opportunities_known_ascii(text, is_ascii_bytes(text.as_bytes()), out);
 }
 
 /// Find UAX #14 line breaks when the caller already knows whether `text` is ASCII.
@@ -1422,12 +1506,13 @@ mod tests {
         apply_bidi_l1_to_line_levels, ascii_line_breaks, char_is_trivial_rtl,
         char_may_trigger_bidi, collapse_whitespace, collapse_whitespace_into,
         collapse_whitespace_into_ascii_flag, find_next_collapse_point, grapheme_boundaries,
-        is_trivially_ltr, is_trivially_rtl, line_break_opportunities,
+        is_ascii_bytes, is_trivially_ltr, is_trivially_rtl, line_break_opportunities,
         line_break_opportunities_configured, line_break_opportunities_known_ascii, next_tab_stop,
         reset_trailing_line_ws_levels, resolve_bidi_runs, resolve_bidi_runs_into,
-        resolve_bidi_runs_known_ascii, runs_from_levels_into, utf16_to_utf8_offset,
-        utf8_to_utf16_offset, visual_reorder_levels, BidiRun, BreakOpportunity, LineBreakConfig,
-        LineBreakStrictnessMode, OverflowWrap, WhiteSpaceMode, WordBreak,
+        resolve_bidi_runs_known_ascii, runs_from_levels_into, scan_collapse_point,
+        utf16_to_utf8_offset, utf8_to_utf16_offset, visual_reorder_levels, BidiRun,
+        BreakOpportunity, LineBreakConfig, LineBreakStrictnessMode, OverflowWrap, WhiteSpaceMode,
+        WordBreak,
     };
     use std::mem::size_of;
     use unicode_bidi::{bidi_class, BidiClass, BidiInfo, Level};
@@ -1855,6 +1940,101 @@ mod tests {
                         );
                     }
                     bytes[pos] = b'a';
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn scan_collapse_point_matches_scalar_at_every_offset() {
+        let pairs: &[&[u8]] = &[b" ", b"  ", b" \n", b" \t", b" \r", b"\t", b"\n", b"\r"];
+        for offset in 0..34usize {
+            for pair in pairs {
+                let mut bytes = vec![b'a'; 40];
+                bytes[offset..offset + pair.len()].copy_from_slice(pair);
+                for start in 0..=offset + pair.len() {
+                    assert_eq!(
+                        scan_collapse_point(&bytes, start),
+                        scalar_collapse_point(&bytes, start),
+                        "offset={offset} pair={pair:?} start={start}"
+                    );
+                }
+            }
+        }
+        for len in 0..=33usize {
+            let mut trailing = vec![b'a'; len];
+            if len > 0 {
+                trailing[len - 1] = b' ';
+            }
+            for start in 0..=len {
+                assert_eq!(
+                    scan_collapse_point(&trailing, start),
+                    scalar_collapse_point(&trailing, start),
+                    "trailing len={len} start={start}"
+                );
+            }
+        }
+        for offset in 0..34usize {
+            let mut bytes = vec![b'a'; 34];
+            bytes[offset] = 0xC3;
+            for start in 0..=bytes.len() {
+                assert_eq!(
+                    scan_collapse_point(&bytes, start),
+                    scalar_collapse_point(&bytes, start),
+                    "non-ascii offset={offset} start={start}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ascii_scan_matches_reference_at_every_offset() {
+        assert!(is_ascii_bytes(b""));
+        assert!(is_ascii_bytes(b"hello world, ascii only"));
+        assert!(!is_ascii_bytes(b"caf\xC3\xA9"));
+        for len in 0..=33usize {
+            let bytes = vec![b'a'; len];
+            assert!(is_ascii_bytes(&bytes), "len={len}");
+            for offset in 0..=len {
+                let mut with = bytes.clone();
+                with.insert(offset, 0xC3);
+                assert!(!is_ascii_bytes(&with), "len={len} offset={offset}");
+            }
+            for offset in 0..len {
+                let mut with = bytes.clone();
+                with[offset] = 0x80;
+                assert!(!is_ascii_bytes(&with), "len={len} offset={offset}");
+            }
+        }
+        for offset in 0..34usize {
+            let mut input = "a".repeat(40);
+            input.insert(offset, 'é');
+            let mut out = String::new();
+            let (_, ascii) = collapse_whitespace_into_ascii_flag(
+                &input,
+                WhiteSpaceMode::Normal,
+                false,
+                &mut out,
+            );
+            assert!(!ascii, "offset={offset}");
+            assert_eq!(out, input, "offset={offset}");
+        }
+    }
+
+    #[test]
+    fn collapse_point_ignores_lone_space_before_punctuation() {
+        for pattern in [" !", " !!!", " a!"] {
+            for len in [8usize, 16, 17, 24, 32, 33] {
+                for pos in 0..=len {
+                    let mut bytes = vec![b'a'; len + pattern.len()];
+                    bytes[pos..pos + pattern.len()].copy_from_slice(pattern.as_bytes());
+                    for start in 0..=bytes.len() {
+                        assert_eq!(
+                            find_next_collapse_point(&bytes, start),
+                            scalar_collapse_point(&bytes, start),
+                            "len={len} pattern={pattern:?} pos={pos} start={start}"
+                        );
+                    }
                 }
             }
         }
