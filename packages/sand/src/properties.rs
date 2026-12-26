@@ -649,21 +649,134 @@ fn property_buckets() -> &'static [(usize, usize); 26] {
     })
 }
 
+static WEBKIT_ALIAS_BASES: &[&str] = &[
+    "align-content",
+    "align-items",
+    "align-self",
+    "animation",
+    "animation-delay",
+    "animation-direction",
+    "animation-duration",
+    "animation-fill-mode",
+    "animation-iteration-count",
+    "animation-name",
+    "animation-play-state",
+    "animation-timing-function",
+    "appearance",
+    "backface-visibility",
+    "background-clip",
+    "background-origin",
+    "background-size",
+    "border-bottom-left-radius",
+    "border-bottom-right-radius",
+    "border-image",
+    "border-radius",
+    "border-top-left-radius",
+    "border-top-right-radius",
+    "box-shadow",
+    "box-sizing",
+    "clip-path",
+    "filter",
+    "flex",
+    "flex-basis",
+    "flex-direction",
+    "flex-flow",
+    "flex-grow",
+    "flex-shrink",
+    "flex-wrap",
+    "font-feature-settings",
+    "justify-content",
+    "mask",
+    "mask-clip",
+    "mask-composite",
+    "mask-image",
+    "mask-origin",
+    "mask-position",
+    "mask-position-x",
+    "mask-position-y",
+    "mask-repeat",
+    "mask-size",
+    "order",
+    "perspective-origin",
+    "transform-origin",
+    "transform-style",
+    "transition",
+    "transition-delay",
+    "transition-duration",
+    "transition-property",
+    "transition-timing-function",
+    "user-select",
+];
+
+static MOZ_ALIAS_BASES: &[&str] = &[
+    "animation",
+    "animation-delay",
+    "animation-direction",
+    "animation-duration",
+    "animation-fill-mode",
+    "animation-iteration-count",
+    "animation-name",
+    "animation-play-state",
+    "animation-timing-function",
+    "backface-visibility",
+    "border-image",
+    "box-sizing",
+    "font-feature-settings",
+    "font-language-override",
+    "hyphens",
+    "perspective",
+    "perspective-origin",
+    "transform",
+    "transform-origin",
+    "transform-style",
+    "transition",
+    "transition-delay",
+    "transition-duration",
+    "transition-property",
+    "transition-timing-function",
+    "user-select",
+];
+
+fn is_known(id: PropertyId) -> bool {
+    property_meta(id).grammar != ValueGrammar::Pending
+}
+
+fn prefixed_alias_base<'a>(lower: &'a str, prefix: &str, bases: &[&str]) -> Option<&'a str> {
+    let base = lower.strip_prefix(prefix)?;
+    bases.binary_search(&base).ok().map(|_| base)
+}
+
+fn alias_property_id(lower: &str) -> Option<PropertyId> {
+    if let Some(base) = prefixed_alias_base(lower, "-webkit-", WEBKIT_ALIAS_BASES)
+        .or_else(|| prefixed_alias_base(lower, "-moz-", MOZ_ALIAS_BASES))
+    {
+        return property_id_for_lower(base).filter(|id| is_known(*id));
+    }
+    let id = match lower {
+        "-webkit-box-orient" | "-moz-box-orient" => BoxOrient,
+        "-webkit-line-clamp" => LineClamp,
+        "-webkit-perspective" => Perspective,
+        "-webkit-text-fill-color" => WebkitTextFillColor,
+        "-webkit-text-security" => WebkitTextSecurity,
+        "-webkit-transform" => Transform,
+        _ => return None,
+    };
+    Some(id).filter(|id| is_known(*id))
+}
+
 fn property_id_for_lower(lower: &str) -> Option<PropertyId> {
+    if lower.starts_with('-') {
+        return alias_property_id(lower);
+    }
     match lower {
         "word-wrap" => return Some(OverflowWrap),
-        "-webkit-box-orient" | "-moz-box-orient" => return Some(BoxOrient),
-        "-webkit-line-clamp" | "line-clamp" => return Some(LineClamp),
+        "line-clamp" => return Some(LineClamp),
+        "font-stretch" => return Some(FontWidth).filter(|id| is_known(*id)),
         "grid-column-gap" => return Some(ColumnGap),
         "grid-row-gap" => return Some(RowGap),
         _ => {}
     }
-    let known = |id: PropertyId| property_meta(id).grammar != ValueGrammar::Pending;
-    match lower {
-        "-webkit-text-fill-color" => return Some(WebkitTextFillColor).filter(|id| known(*id)),
-        "-webkit-text-security" => return Some(WebkitTextSecurity).filter(|id| known(*id)),
-        _ => {}
-    }
+    let known = is_known;
     let first = *lower.as_bytes().first()?;
     if !first.is_ascii_lowercase() {
         return None;
@@ -704,12 +817,23 @@ pub fn lookup_property(name: &str) -> Option<PropertyId> {
     lower_ascii(trimmed, &mut buf).and_then(property_id_for_lower)
 }
 
+fn alias_shorthand(lower: &str) -> Option<ShorthandId> {
+    let base = prefixed_alias_base(lower, "-webkit-", WEBKIT_ALIAS_BASES)
+        .or_else(|| prefixed_alias_base(lower, "-moz-", MOZ_ALIAS_BASES))?;
+    lookup_shorthand(base)
+}
+
 /// Look up a shorthand property name.
 pub fn lookup_shorthand(name: &str) -> Option<ShorthandId> {
     let trimmed = name.trim_ascii();
     let bytes = trimmed.as_bytes();
     if !(3..=30).contains(&bytes.len()) {
         return None;
+    }
+    if bytes[0] == b'-' {
+        let mut buf = [0u8; MAX_STACK_PROPERTY_LEN];
+        let lower = lower_ascii(trimmed, &mut buf)?;
+        return alias_shorthand(lower);
     }
     let candidates: &[(&str, ShorthandId)] = match (bytes.len(), bytes[0].to_ascii_lowercase()) {
         (3, b'a') => &[("all", All)],
@@ -890,6 +1014,32 @@ mod tests {
         }
         assert_eq!(lookup_property("--BRAND"), Some(Custom));
         assert_eq!(lookup_property("--"), Some(Custom));
+    }
+
+    #[test]
+    fn prefixed_aliases_resolve_and_unknown_prefix_fails() {
+        assert_eq!(
+            lookup_property("-webkit-transform-style"),
+            Some(TransformStyle)
+        );
+        assert_eq!(
+            lookup_property("-moz-transform-style"),
+            Some(TransformStyle)
+        );
+        assert_eq!(lookup_property("-webkit-box-shadow"), Some(BoxShadow));
+        assert_eq!(lookup_property("-webkit-user-select"), Some(UserSelect));
+        assert_eq!(lookup_property("-webkit-background-clip"), None);
+        assert_eq!(lookup_property("-webkit-mask-image"), None);
+        assert_eq!(lookup_property("-webkit-transform"), Some(Transform));
+        assert_eq!(lookup_property("-ms-transform"), None);
+        assert_eq!(lookup_property("-o-transform"), None);
+        assert_eq!(lookup_property("-webkit-unknown"), None);
+        assert_eq!(lookup_shorthand("-webkit-flex"), Some(ShorthandId::Flex));
+        assert_eq!(
+            lookup_shorthand("-webkit-border-radius"),
+            Some(ShorthandId::BorderRadius)
+        );
+        assert_eq!(lookup_shorthand("-ms-flex"), None);
     }
 
     #[test]
