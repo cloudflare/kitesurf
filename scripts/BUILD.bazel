@@ -550,6 +550,36 @@ js_test(
     exec_properties = for_test(WPT),
 )
 
+node_test(
+    name = "webidl_rust_codegen_test",
+    args = ["webidl-rust-codegen.test.mjs"],
+    data = [
+        "webidl-rust-codegen.mjs",
+        "webidl-rust-codegen.test.mjs",
+        "//bazel:wpt_idl",
+        "//:node_modules/webidl2",
+        "//:wpt_revision",
+        "//packages/wave-wind:webidl_rust_generated",
+    ],
+    env = {"KITESURF_WPT_IDL": "$(rlocationpath //bazel:wpt_idl)"},
+    exec_properties = for_test(WPT),
+)
+
+js_test(
+    name = "webidl_rust_check",
+    size = "small",
+    args = ["--check"],
+    data = [
+        "//bazel:wpt_idl",
+        "//:node_modules/webidl2",
+        "//:wpt_revision",
+        "//packages/wave-wind:webidl_rust_generated",
+    ],
+    entry_point = "webidl-rust-codegen.mjs",
+    env = {"KITESURF_WPT_IDL": "$(rlocationpath //bazel:wpt_idl)"},
+    exec_properties = for_test(WPT),
+)
+
 _PW_RESULTS = ["//tests/pw:%s/results.json" % spec for spec in PW_SPECS]
 
 _PW_GATE_ARGS = [

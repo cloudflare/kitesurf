@@ -116,15 +116,35 @@ pub(super) fn element_get_attribute(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let raw = str_of(vm, host, arg(args, 0));
-    let found = with_state(|s| {
+    let arg_val = arg(args, 0);
+    let raw = str_of(vm, host, arg_val);
+    let found = with_state_mut(|s| {
         let wanted = wanted_plain_attr_name(&s.page, node, &raw);
-        find_first_attr_for_qname(&s.page, node, &wanted)
+        let el = s.page.doc.element(node)?;
+        let pool = s.page.doc.attr_pool();
+        let attrs = el.attrs(pool);
+        let has_colon = wanted.contains(':');
+        let mut qname = String::new();
+        let mut hit = None;
+        for (rel, entry) in attrs.iter().enumerate() {
+            let slot = el.attr_start + rel as u32;
+            let prefix = pool.prefix(slot);
+            let matched = if !has_colon && prefix.is_none() {
+                let local: &str = entry.local.as_ref();
+                local == wanted
+            } else {
+                attr_qualified_name(prefix, &entry.local, &mut qname) == wanted
+            };
+            if matched {
+                hit = Some(entry.value);
+                break;
+            }
+        }
+        let val_id = hit?;
+        let text = s.page.doc.strings().get(val_id);
+        Some(s.strings.js_for_wave_interned(vm, val_id.index(), text))
     });
-    match found {
-        Some(attr) => Ok(str_value(vm, &attr.value)),
-        None => Ok(Value::NULL),
-    }
+    Ok(found.unwrap_or(Value::NULL))
 }
 
 pub(super) fn element_set_attribute(

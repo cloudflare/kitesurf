@@ -16,9 +16,34 @@ use wind::host::{HostHooks, PropDesc};
 use wind::value::{ObjectId, Value};
 use wind::vm::{Vm, define_own_property, get_own_property_desc, get_property, is_callable};
 
+use std::cell::RefCell;
+
 use crate::binding_macros::{FromJs, IntoJs, js_to_f64};
 use crate::state::install_data;
 use crate::strings::intern_js_str;
+
+/// Borrowed VM and host pair carried by generated WebIDL trait bindings for one native call.
+pub struct BindingContext<'a> {
+    vm: RefCell<&'a mut Vm>,
+    host: RefCell<&'a mut dyn HostHooks<Vm>>,
+}
+
+impl<'a> BindingContext<'a> {
+    /// Binds the active VM and host for one callback invocation.
+    pub fn new(vm: &'a mut Vm, host: &'a mut dyn HostHooks<Vm>) -> Self {
+        Self {
+            vm: RefCell::new(vm),
+            host: RefCell::new(host),
+        }
+    }
+
+    /// Runs `f` with exclusive access to the bound VM and host.
+    pub fn with<R>(&self, f: impl FnOnce(&mut Vm, &mut dyn HostHooks<Vm>) -> R) -> R {
+        let mut vm = self.vm.borrow_mut();
+        let mut host = self.host.borrow_mut();
+        f(&mut vm, &mut **host)
+    }
+}
 
 /// Numeric or boolean WebIDL interface constant.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -526,5 +551,128 @@ impl IntoJs for f32 {
     #[inline]
     fn into_js(self, _vm: &mut Vm, _host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
         Ok(Value::from_number(f64::from(self)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use wind::error::ErrorKind;
+    use wind::value::Value;
+
+    use super::{lookup_interface, types};
+    use crate::WaveWindEngine;
+    use crate::binding_macros::FromJs;
+    use crate::state::{StateGuard, WaveWindHost};
+    use crate::strings::intern_js_str;
+
+    #[test]
+    fn lookup_interface_finds_key_webidl_entries() {
+        for name in ["Element", "URL", "CanvasRenderingContext2D", "Observable"] {
+            let meta = lookup_interface(name).expect(name);
+            assert_eq!(meta.name, name);
+        }
+        assert_eq!(lookup_interface("Element").unwrap().parent, Some("Node"));
+        assert!(lookup_interface("URL").unwrap().constructible);
+        assert!(lookup_interface("DefinitelyNotAnInterface").is_none());
+    }
+
+    #[test]
+    fn scroll_behavior_from_js_accepts_idl_values_and_rejects_unknown() {
+        let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+        let mut host = WaveWindHost::new(Rc::clone(&engine.state));
+        let _guard = StateGuard::enter(&engine.state);
+        for (text, expected) in [
+            ("auto", types::ScrollBehavior::Auto),
+            ("instant", types::ScrollBehavior::Instant),
+            ("smooth", types::ScrollBehavior::Smooth),
+        ] {
+            let value = intern_js_str(&mut engine.realm.vm, text);
+            let parsed = types::ScrollBehavior::from_js(&mut engine.realm.vm, &mut host, value)
+                .expect("valid ScrollBehavior");
+            assert_eq!(parsed, expected);
+            assert_eq!(parsed.as_idl_str(), text);
+        }
+        let invalid = intern_js_str(&mut engine.realm.vm, "bogus");
+        let error = types::ScrollBehavior::from_js(&mut engine.realm.vm, &mut host, invalid)
+            .expect_err("unknown ScrollBehavior must fail");
+        assert_eq!(error.kind, ErrorKind::TypeError);
+    }
+
+    #[test]
+    fn scroll_to_options_from_js_preserves_getters_and_defaults() {
+        let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+        engine
+            .eval_js(
+                r#"(function(){
+                    window.__scrollCalls = [];
+                    window.__scrollOptions = {
+                        get behavior(){ window.__scrollCalls.push("behavior"); return "smooth"; },
+                        get left(){ window.__scrollCalls.push("left"); return 12.5; },
+                        get top(){ window.__scrollCalls.push("top"); return -4; }
+                    };
+                    return "ok";
+                })()"#,
+            )
+            .expect("install options");
+        let mut host = WaveWindHost::new(Rc::clone(&engine.state));
+        let options = {
+            let _guard = StateGuard::enter(&engine.state);
+            let global = engine.realm.vm.global_object.expect("global");
+            let atom = engine.realm.vm.intern("__scrollOptions");
+            let raw = wind::vm::get_property(
+                &mut engine.realm.vm,
+                &mut host,
+                Value::from_object(global),
+                atom,
+            )
+            .expect("options value");
+            let base = engine.realm.vm.enter_roots();
+            engine.realm.vm.root_temp(raw);
+            let parsed = types::ScrollToOptions::from_js(&mut engine.realm.vm, &mut host, raw);
+            engine.realm.vm.exit_roots(base);
+            parsed.expect("scroll options")
+        };
+        assert_eq!(options.behavior, types::ScrollBehavior::Smooth);
+        assert_eq!(options.left, Some(12.5));
+        assert_eq!(options.top, Some(-4.0));
+        let calls = engine
+            .eval_js("window.__scrollCalls.join(',')")
+            .expect("calls");
+        assert_eq!(calls, "behavior,left,top");
+        let defaults = {
+            let _guard = StateGuard::enter(&engine.state);
+            types::ScrollToOptions::from_js(&mut engine.realm.vm, &mut host, Value::UNDEFINED)
+                .expect("default options")
+        };
+        assert_eq!(defaults.behavior, types::ScrollBehavior::Auto);
+        assert_eq!(defaults.left, None);
+        assert_eq!(defaults.top, None);
+    }
+
+    #[test]
+    fn apply_webidl_metadata_enforces_dom_shape() {
+        let mut engine = WaveWindEngine::new(800.0, 600.0).expect("engine");
+        let result = engine
+            .eval_js(
+                r#"(function(){
+                    var out = [];
+                    if (Blob.prototype[Symbol.toStringTag] !== "Blob") out.push("tag");
+                    var unscopables = Element.prototype[Symbol.unscopables];
+                    if (!unscopables || unscopables.slot !== true) out.push("unscopables");
+                    if (Node.prototype.insertBefore.length !== 2) {
+                        out.push("length:" + Node.prototype.insertBefore.length);
+                    }
+                    if (Node.ELEMENT_NODE !== 1) out.push("const");
+                    if (WebKitCSSMatrix !== DOMMatrix) out.push("alias");
+                    if (typeof window.scroll !== "function") out.push("scroll");
+                    if (window.scroll.length !== 0) out.push("scrollLen");
+                    if (window.scroll.name !== "scroll") out.push("scrollName");
+                    return out.length === 0 ? "ok" : out.join(",");
+                })()"#,
+            )
+            .expect("metadata");
+        assert_eq!(result, "ok");
     }
 }

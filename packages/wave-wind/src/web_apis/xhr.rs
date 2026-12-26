@@ -100,6 +100,184 @@ fn charset_from_content_type(content_type: &str) -> Option<String> {
     None
 }
 
+fn is_http_ws(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r' | ' ')
+}
+
+fn is_http_token_char(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || matches!(
+            c,
+            '!' | '#'
+                | '$'
+                | '%'
+                | '&'
+                | '\''
+                | '*'
+                | '+'
+                | '-'
+                | '.'
+                | '^'
+                | '_'
+                | '`'
+                | '|'
+                | '~'
+        )
+}
+
+fn is_http_quoted_string_char(c: char) -> bool {
+    c == '\t' || (('\u{20}'..='\u{7e}').contains(&c)) || (('\u{80}'..='\u{ff}').contains(&c))
+}
+
+struct ParsedMime {
+    essence: String,
+    parameters: Vec<(String, String)>,
+}
+
+fn read_quoted_mime_param(value: &[char], position: &mut usize) -> String {
+    let mut quoted = String::new();
+    while *position < value.len() {
+        let ch = value[*position];
+        if ch == '"' {
+            *position += 1;
+            break;
+        }
+        if ch == '\\' {
+            *position += 1;
+            if *position >= value.len() {
+                quoted.push('\\');
+                break;
+            }
+        }
+        quoted.push(value[*position]);
+        *position += 1;
+    }
+    while *position < value.len() && value[*position] != ';' {
+        *position += 1;
+    }
+    quoted
+}
+
+fn parse_mime_type(input: &str) -> Option<ParsedMime> {
+    let chars: Vec<char> = input.chars().collect();
+    let mut start = 0;
+    let mut end = chars.len();
+    while start < end && is_http_ws(chars[start]) {
+        start += 1;
+    }
+    while end > start && is_http_ws(chars[end - 1]) {
+        end -= 1;
+    }
+    let value = &chars[start..end];
+    let slash = value.iter().position(|&c| c == '/')?;
+    if slash == 0 || !value[..slash].iter().all(|&c| is_http_token_char(c)) {
+        return None;
+    }
+    let mime_type: String = value[..slash].iter().collect();
+    let mut position = slash + 1;
+    let semicolon = value[position..]
+        .iter()
+        .position(|&c| c == ';')
+        .map_or(value.len(), |i| position + i);
+    let mut subtype_end = semicolon;
+    while subtype_end > position && is_http_ws(value[subtype_end - 1]) {
+        subtype_end -= 1;
+    }
+    if subtype_end == position
+        || !value[position..subtype_end]
+            .iter()
+            .all(|&c| is_http_token_char(c))
+    {
+        return None;
+    }
+    let subtype: String = value[position..subtype_end].iter().collect();
+    let mut parameters: Vec<(String, String)> = Vec::new();
+    position = semicolon;
+    while position < value.len() {
+        position += 1;
+        while position < value.len() && is_http_ws(value[position]) {
+            position += 1;
+        }
+        let name_start = position;
+        while position < value.len() && value[position] != ';' && value[position] != '=' {
+            position += 1;
+        }
+        let name: String = value[name_start..position]
+            .iter()
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if position < value.len() && value[position] == ';' {
+            continue;
+        }
+        position += 1;
+        if position >= value.len() {
+            break;
+        }
+        let parameter_value;
+        if value[position] == '"' {
+            position += 1;
+            parameter_value = read_quoted_mime_param(value, &mut position);
+        } else {
+            let value_start = position;
+            while position < value.len() && value[position] != ';' {
+                position += 1;
+            }
+            let mut value_end = position;
+            while value_end > value_start && is_http_ws(value[value_end - 1]) {
+                value_end -= 1;
+            }
+            parameter_value = value[value_start..value_end].iter().collect::<String>();
+            if parameter_value.is_empty() {
+                continue;
+            }
+        }
+        if !name.is_empty()
+            && name.chars().all(is_http_token_char)
+            && parameter_value.chars().all(is_http_quoted_string_char)
+            && !parameters.iter().any(|(existing, _)| existing == &name)
+        {
+            parameters.push((name, parameter_value));
+        }
+    }
+    Some(ParsedMime {
+        essence: format!(
+            "{}/{}",
+            mime_type.to_ascii_lowercase(),
+            subtype.to_ascii_lowercase()
+        ),
+        parameters,
+    })
+}
+
+fn serialize_parameter_value(value: &str) -> String {
+    if !value.is_empty() && value.chars().all(is_http_token_char) {
+        return value.to_owned();
+    }
+    let escaped = value.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("\"{escaped}\"")
+}
+
+fn serialize_mime_type(parsed: &ParsedMime) -> String {
+    let mut out = parsed.essence.clone();
+    for (name, value) in &parsed.parameters {
+        out.push(';');
+        out.push_str(name);
+        out.push('=');
+        out.push_str(&serialize_parameter_value(value));
+    }
+    out
+}
+
+fn final_mime_type(override_mime: Option<&str>, header: &str) -> String {
+    let raw = override_mime.unwrap_or(header);
+    match parse_mime_type(raw) {
+        Some(parsed) => serialize_mime_type(&parsed),
+        None => override_mime
+            .map(|_| "application/octet-stream".to_owned())
+            .unwrap_or_else(|| "text/xml".to_owned()),
+    }
+}
+
 fn ascii_prefix(bytes: &[u8]) -> String {
     bytes
         .iter()
@@ -270,17 +448,28 @@ fn xhr_apply_fields(
 ) -> Result<(), JsError> {
     let this = Value::from_object(obj);
     let override_mime = get_hidden_string(vm, host, obj, "__ks_mime")?.unwrap_or_default();
+    let override_set = get_hidden(vm, host, obj, "__ks_mime_set")
+        .map(|value| to_bool(vm, value))
+        .unwrap_or(false);
     let header_type = reply
         .headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
         .map(|(_, v)| v.clone())
         .unwrap_or_default();
-    let content_type = if override_mime.trim().is_empty() {
-        header_type
+    let content_type = if !override_set || override_mime.trim().is_empty() {
+        header_type.clone()
     } else {
-        override_mime
+        override_mime.clone()
     };
+    let blob_type = final_mime_type(
+        if override_set {
+            Some(override_mime.as_str())
+        } else {
+            None
+        },
+        &header_type,
+    );
     let content_type_val = str_value(vm, &content_type);
     set_hidden(vm, host, obj, "__ks_content_type", content_type_val)?;
     let body_bytes = bytes_to_js_array(vm, host, reply.body);
@@ -307,7 +496,7 @@ fn xhr_apply_fields(
             set_hidden(vm, host, obj, "__ks_response", buffer)?;
         }
         "blob" => {
-            let blob = new_blob_object(vm, host, reply.body, &content_type)?;
+            let blob = new_blob_object(vm, host, reply.body, &blob_type)?;
             set_hidden(vm, host, obj, "__ks_response", Value::from_object(blob))?;
         }
         "document" => {
@@ -581,6 +770,7 @@ pub(super) fn xhr_ctor(
     define_hidden_str(vm, host, obj, "__ks_response_text", "");
     define_hidden_str(vm, host, obj, "__ks_content_type", "");
     define_hidden_str(vm, host, obj, "__ks_mime", "");
+    define_hidden(vm, host, obj, "__ks_mime_set", Value::FALSE);
     define_hidden(vm, host, obj, "__ks_response", Value::NULL);
     define_hidden(vm, host, obj, "__ks_xml_ready", Value::FALSE);
     define_hidden(vm, host, obj, "__ks_xml_doc", Value::NULL);
@@ -654,6 +844,8 @@ pub(super) fn xhr_open(
     set_hidden(vm, host, obj, "__ks_response_text", empty)?;
     set_hidden(vm, host, obj, "__ks_response", Value::NULL)?;
     set_hidden(vm, host, obj, "__ks_content_type", empty)?;
+    set_hidden(vm, host, obj, "__ks_mime", empty)?;
+    set_hidden(vm, host, obj, "__ks_mime_set", Value::FALSE)?;
     let empty_body = make_js_array(vm, host, &[], None);
     set_hidden(vm, host, obj, "__ks_body_bytes", empty_body)?;
     reset_xml_cache(vm, host, obj);
@@ -901,6 +1093,7 @@ pub(super) fn xhr_override_mime_type(
     let mime = arg_string(vm, host, args, 0)?;
     let value = str_value(vm, &mime);
     set_hidden(vm, host, obj, "__ks_mime", value)?;
+    set_hidden(vm, host, obj, "__ks_mime_set", Value::TRUE)?;
     reset_xml_cache(vm, host, obj);
     Ok(Value::UNDEFINED)
 }
@@ -923,6 +1116,13 @@ pub(super) fn xhr_response_type_setter(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
+    let value = arg_string(vm, host, args, 0)?;
+    if !matches!(
+        value.as_str(),
+        "" | "arraybuffer" | "blob" | "document" | "json" | "text"
+    ) {
+        return Ok(Value::UNDEFINED);
+    }
     let ready = xhr_ready_state(vm, host, this);
     if ready == 3 || ready == 4 {
         return Err(throw_dom_exception(
@@ -932,12 +1132,16 @@ pub(super) fn xhr_response_type_setter(
             "Invalid state",
         ));
     }
-    let value = arg_string(vm, host, args, 0)?;
-    if !matches!(
-        value.as_str(),
-        "" | "arraybuffer" | "blob" | "document" | "json" | "text"
-    ) {
-        return Ok(Value::UNDEFINED);
+    let is_async = get_hidden(vm, host, obj, "__ks_async")
+        .map(|value| to_bool(vm, value))
+        .unwrap_or(true);
+    if !is_async {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidAccessError",
+            "Synchronous XMLHttpRequest cannot set responseType",
+        ));
     }
     let text = str_value(vm, &value);
     set_hidden(vm, host, obj, "__ks_response_type", text)?;

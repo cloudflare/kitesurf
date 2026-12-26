@@ -10,7 +10,7 @@
 use crate::binding_macros::{FromJs, IntoJs};
 use crate::idl::{
     dict_prop, dict_prop_nullable, dict_prop_opt, dict_prop_opt_nullish, dict_prop_required,
-    dict_prop_with, dict_prop_with_str, empty_array_value, empty_object_value,
+    dict_prop_with, dict_prop_with_str, empty_array_value,
 };
 use wind::error::JsError;
 use wind::host::HostHooks;
@@ -831,6 +831,53 @@ impl FromJs for CanvasTextRendering {
 }
 
 impl IntoJs for CanvasTextRendering {
+    fn into_js(self, vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
+        self.as_idl_str().into_js(vm, host)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CanvasToneMappingMode {
+    Standard,
+    Extended,
+}
+
+impl Default for CanvasToneMappingMode {
+    fn default() -> Self {
+        Self::Standard
+    }
+}
+
+impl CanvasToneMappingMode {
+    pub fn from_idl_str(s: &str) -> Option<Self> {
+        match s {
+            "standard" => Some(Self::Standard),
+            "extended" => Some(Self::Extended),
+            _ => None,
+        }
+    }
+
+    pub const fn as_idl_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Extended => "extended",
+        }
+    }
+}
+
+impl FromJs for CanvasToneMappingMode {
+    fn from_js(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Result<Self, JsError> {
+        let text = crate::binding_macros::js_to_string(vm, host, value)?;
+        match Self::from_idl_str(&text) {
+            Some(value) => Ok(value),
+            None => Err(crate::state::type_error(
+                "invalid CanvasToneMappingMode value",
+            )),
+        }
+    }
+}
+
+impl IntoJs for CanvasToneMappingMode {
     fn into_js(self, vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
         self.as_idl_str().into_js(vm, host)
     }
@@ -3195,6 +3242,7 @@ pub struct CanvasRenderingContext2DSettings {
     pub alpha: bool,
     pub desynchronized: bool,
     pub colorSpace: PredefinedColorSpace,
+    pub toneMapping: CanvasToneMapping,
     pub colorType: CanvasColorType,
     pub willReadFrequently: bool,
 }
@@ -3216,6 +3264,13 @@ impl FromJs for CanvasRenderingContext2DSettings {
                 "colorSpace",
                 PredefinedColorSpace::Srgb,
             )?,
+            toneMapping: dict_prop::<CanvasToneMapping>(
+                vm,
+                host,
+                value,
+                "toneMapping",
+                CanvasToneMapping::default(),
+            )?,
             colorType: dict_prop::<CanvasColorType>(
                 vm,
                 host,
@@ -3224,6 +3279,30 @@ impl FromJs for CanvasRenderingContext2DSettings {
                 CanvasColorType::Unorm8,
             )?,
             willReadFrequently: dict_prop::<bool>(vm, host, value, "willReadFrequently", false)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CanvasToneMapping {
+    pub mode: CanvasToneMappingMode,
+}
+
+impl FromJs for CanvasToneMapping {
+    fn from_js(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Result<Self, JsError> {
+        if !value.is_object() && !value.is_nullish() {
+            return Err(crate::state::type_error(
+                "dictionary value is not an object",
+            ));
+        }
+        Ok(Self {
+            mode: dict_prop::<CanvasToneMappingMode>(
+                vm,
+                host,
+                value,
+                "mode",
+                CanvasToneMappingMode::Standard,
+            )?,
         })
     }
 }
@@ -5036,7 +5115,7 @@ impl FromJs for PageTransitionEventInit {
 
 #[derive(Clone, Debug, Default)]
 pub struct ParseHTMLUnsafeOptions {
-    pub sanitizer: Value,
+    pub sanitizer: Option<Value>,
 }
 
 impl FromJs for ParseHTMLUnsafeOptions {
@@ -5047,7 +5126,7 @@ impl FromJs for ParseHTMLUnsafeOptions {
             ));
         }
         Ok(Self {
-            sanitizer: dict_prop_with(vm, host, value, "sanitizer", empty_object_value)?,
+            sanitizer: dict_prop_opt::<Value>(vm, host, value, "sanitizer")?,
         })
     }
 }
@@ -5553,6 +5632,7 @@ pub struct SanitizerConfig {
     pub removeAttributes: Option<Value>,
     pub comments: Option<bool>,
     pub dataAttributes: Option<bool>,
+    pub javascriptURLs: Option<bool>,
 }
 
 impl FromJs for SanitizerConfig {
@@ -5587,6 +5667,7 @@ impl FromJs for SanitizerConfig {
             removeAttributes: dict_prop_opt::<Value>(vm, host, value, "removeAttributes")?,
             comments: dict_prop_opt::<bool>(vm, host, value, "comments")?,
             dataAttributes: dict_prop_opt::<bool>(vm, host, value, "dataAttributes")?,
+            javascriptURLs: dict_prop_opt::<bool>(vm, host, value, "javascriptURLs")?,
         })
     }
 }
@@ -5738,6 +5819,24 @@ impl FromJs for ScrollOptions {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct ScrollResult {
+    pub interrupted: bool,
+}
+
+impl FromJs for ScrollResult {
+    fn from_js(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Result<Self, JsError> {
+        if !value.is_object() && !value.is_nullish() {
+            return Err(crate::state::type_error(
+                "dictionary value is not an object",
+            ));
+        }
+        Ok(Self {
+            interrupted: dict_prop_required::<bool>(vm, host, value, "interrupted")?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct ScrollToOptions {
     pub behavior: ScrollBehavior,
     pub left: Option<f64>,
@@ -5785,7 +5884,7 @@ impl FromJs for SetHTMLOptions {
 
 #[derive(Clone, Debug, Default)]
 pub struct SetHTMLUnsafeOptions {
-    pub sanitizer: Value,
+    pub sanitizer: Option<Value>,
     pub runScripts: bool,
 }
 
@@ -5797,7 +5896,7 @@ impl FromJs for SetHTMLUnsafeOptions {
             ));
         }
         Ok(Self {
-            sanitizer: dict_prop_with(vm, host, value, "sanitizer", empty_object_value)?,
+            sanitizer: dict_prop_opt::<Value>(vm, host, value, "sanitizer")?,
             runScripts: dict_prop::<bool>(vm, host, value, "runScripts", false)?,
         })
     }
@@ -5807,9 +5906,9 @@ impl FromJs for SetHTMLUnsafeOptions {
 pub struct ShadowRootInit {
     pub mode: ShadowRootMode,
     pub delegatesFocus: bool,
+    pub serializable: bool,
     pub slotAssignment: SlotAssignmentMode,
     pub clonable: bool,
-    pub serializable: bool,
     pub customElementRegistry: Option<Value>,
 }
 
@@ -5823,6 +5922,7 @@ impl FromJs for ShadowRootInit {
         Ok(Self {
             mode: dict_prop_required::<ShadowRootMode>(vm, host, value, "mode")?,
             delegatesFocus: dict_prop::<bool>(vm, host, value, "delegatesFocus", false)?,
+            serializable: dict_prop::<bool>(vm, host, value, "serializable", false)?,
             slotAssignment: dict_prop::<SlotAssignmentMode>(
                 vm,
                 host,
@@ -5831,7 +5931,6 @@ impl FromJs for ShadowRootInit {
                 SlotAssignmentMode::Named,
             )?,
             clonable: dict_prop::<bool>(vm, host, value, "clonable", false)?,
-            serializable: dict_prop::<bool>(vm, host, value, "serializable", false)?,
             customElementRegistry: dict_prop_opt_nullish::<Value>(
                 vm,
                 host,
@@ -6840,11 +6939,17 @@ pub trait ElementIdl {
     ) -> Result<Option<Value>, JsError>;
     fn insertAdjacentText(&self, r#where: String, data: String) -> Result<(), JsError>;
     fn setHTML(&self, html: String, options: Option<SetHTMLOptions>) -> Result<(), JsError>;
-    fn setHTMLUnsafe(
-        &self,
-        html: Value,
-        options: Option<SetHTMLUnsafeOptions>,
-    ) -> Result<(), JsError>;
+    fn appendHTML(&self, html: String, options: Option<SetHTMLOptions>) -> Result<(), JsError>;
+    fn prependHTML(&self, html: String, options: Option<SetHTMLOptions>) -> Result<(), JsError>;
+    fn streamHTML(&self, options: Option<SetHTMLOptions>) -> Result<Value, JsError>;
+    fn streamAppendHTML(&self, options: Option<SetHTMLOptions>) -> Result<Value, JsError>;
+    fn streamPrependHTML(&self, options: Option<SetHTMLOptions>) -> Result<Value, JsError>;
+    fn setHTMLUnsafe(&self, html: Value, options: Option<Value>) -> Result<(), JsError>;
+    fn appendHTMLUnsafe(&self, html: Value, options: Option<Value>) -> Result<(), JsError>;
+    fn prependHTMLUnsafe(&self, html: Value, options: Option<Value>) -> Result<(), JsError>;
+    fn streamHTMLUnsafe(&self, options: Option<Value>) -> Result<Value, JsError>;
+    fn streamAppendHTMLUnsafe(&self, options: Option<Value>) -> Result<Value, JsError>;
+    fn streamPrependHTMLUnsafe(&self, options: Option<Value>) -> Result<Value, JsError>;
     fn getHTML(&self, options: Option<GetHTMLOptions>) -> Result<String, JsError>;
     fn innerHTML(&self) -> Result<Value, JsError>;
     fn set_innerHTML(&self, value: Value) -> Result<(), JsError>;
@@ -6884,6 +6989,19 @@ pub trait ElementIdl {
     fn querySelectorAll(&self, selectors: String) -> Result<Value, JsError>;
     fn previousElementSibling(&self) -> Result<Option<Value>, JsError>;
     fn nextElementSibling(&self) -> Result<Option<Value>, JsError>;
+    fn beforeHTML(&self, html: String, options: Option<SetHTMLOptions>) -> Result<(), JsError>;
+    fn afterHTML(&self, html: String, options: Option<SetHTMLOptions>) -> Result<(), JsError>;
+    fn replaceWithHTML(&self, html: String, options: Option<SetHTMLOptions>)
+    -> Result<(), JsError>;
+    fn streamBeforeHTML(&self, options: Option<SetHTMLOptions>) -> Result<Value, JsError>;
+    fn streamAfterHTML(&self, options: Option<SetHTMLOptions>) -> Result<Value, JsError>;
+    fn streamReplaceWithHTML(&self, options: Option<SetHTMLOptions>) -> Result<Value, JsError>;
+    fn beforeHTMLUnsafe(&self, html: Value, options: Option<Value>) -> Result<(), JsError>;
+    fn afterHTMLUnsafe(&self, html: Value, options: Option<Value>) -> Result<(), JsError>;
+    fn replaceWithHTMLUnsafe(&self, html: Value, options: Option<Value>) -> Result<(), JsError>;
+    fn streamBeforeHTMLUnsafe(&self, options: Option<Value>) -> Result<Value, JsError>;
+    fn streamAfterHTMLUnsafe(&self, options: Option<Value>) -> Result<Value, JsError>;
+    fn streamReplaceWithHTMLUnsafe(&self, options: Option<Value>) -> Result<Value, JsError>;
     fn before(&self, nodes: &[Value]) -> Result<(), JsError>;
     fn after(&self, nodes: &[Value]) -> Result<(), JsError>;
     fn replaceWith(&self, nodes: &[Value]) -> Result<(), JsError>;
@@ -7073,10 +7191,7 @@ pub trait DocumentIdl {
         whatToShow: Option<u32>,
         filter: Option<Value>,
     ) -> Result<Value, JsError>;
-    fn static_parseHTMLUnsafe(
-        html: Value,
-        options: Option<ParseHTMLUnsafeOptions>,
-    ) -> Result<Value, JsError>;
+    fn static_parseHTMLUnsafe(html: Value, options: Option<Value>) -> Result<Value, JsError>;
     fn static_parseHTML(html: String, options: Option<SetHTMLOptions>) -> Result<Value, JsError>;
     fn location(&self) -> Result<Option<Value>, JsError>;
     fn domain(&self) -> Result<String, JsError>;

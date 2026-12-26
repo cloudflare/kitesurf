@@ -11,15 +11,20 @@ use wave_dom::{NodeId, NodeKind};
 use wind::atom::Atom;
 use wind::error::JsError;
 use wind::host::{HostHooks, PropDesc};
-use wind::value::{ObjectId, Value};
+use wind::value::Value;
 use wind::vm::{NativeFnPtr, Vm};
 use crate::state::{
     WaveWindState, install_accessor, install_data, install_method, make_js_array, type_error,
     with_state, with_state_mut,
 };
+use crate::strings::with_js_str;
 use crate::traits::{WaveCharacterData, WaveDocument, WaveElement, WaveNode};
 
-use super::character_data::{is_char_data_node, pi_data_value, value_to_utf16, write_char_data_units};
+use super::character_data::{
+    char_data_append_data, char_data_delete_data, char_data_get, char_data_insert_data,
+    char_data_replace_data, char_data_set, is_char_data_node, pi_data_value, value_to_utf16,
+    write_char_data_units,
+};
 use super::collections::{bump_dom_epoch, current_dom_epoch, node_child_nodes_live};
 use super::document_nodes::stamp_cdata;
 use super::helpers::{
@@ -271,12 +276,8 @@ pub(super) fn node_text_content_set(
         if changed {
             ext_notify_child_list(node, &new_children, &old_children, None, None);
         }
-        for child in new_children {
-            on_subtree_connected(vm, child);
-        }
-        invalidate_style_sheet_if_style(vm, host, node);
-        queue_script_parent_if_needed(vm, node);
-        crate::run_sync_scripts(vm, host);
+        // textContent only inserts Text nodes, which never carry script/style hooks.
+        sync_after_child_change(vm, host, node);
         return Ok(Value::UNDEFINED);
     }
     let added: Vec<NodeId> = new_children
@@ -293,12 +294,43 @@ pub(super) fn node_text_content_set(
         ext_notify_child_list(node, &added, &removed, None, None);
     }
     for child in new_children {
-        on_subtree_connected(vm, child);
+        if node_kind(vm, child) == Some(NodeKind::Element) {
+            on_subtree_connected(vm, child);
+        }
     }
-    invalidate_style_sheet_if_style(vm, host, node);
-    queue_script_parent_if_needed(vm, node);
-    crate::run_sync_scripts(vm, host);
+    sync_after_child_change(vm, host, node);
     Ok(Value::UNDEFINED)
+}
+
+/// Returns `(is_style, is_script, has_pending_scripts)` for an HTML parent in one state borrow.
+fn html_style_script_flags(node: NodeId) -> (bool, bool, bool) {
+    with_state(|s| {
+        let is_html = s.page.namespace(node).is_some_and(|ns| ns.is_html());
+        let (is_style, is_script) = if is_html {
+            match s.page.local_name(node) {
+                Some(name) => {
+                    let text: &str = name.as_ref();
+                    (text == "style", text == "script")
+                }
+                None => (false, false),
+            }
+        } else {
+            (false, false)
+        };
+        (is_style, is_script, !s.pending_scripts.is_empty())
+    })
+}
+
+/// Runs style/script side effects after mutating `node`'s children with one state borrow.
+fn sync_after_child_change(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId) {
+    let (is_style, is_script, pending) = html_style_script_flags(node);
+    if is_style {
+        invalidate_style_for_node(vm, host, node);
+    }
+    let queued = is_script && queue_script_node(vm, node);
+    if queued || pending {
+        crate::run_sync_scripts(vm, host);
+    }
 }
 
 pub(super) fn invalidate_style_sheet_if_style(
@@ -313,9 +345,12 @@ pub(super) fn invalidate_style_sheet_if_style(
                 s == "style"
             })
     });
-    if !is_style {
-        return;
+    if is_style {
+        invalidate_style_for_node(vm, host, node);
     }
+}
+
+fn invalidate_style_for_node(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, node: NodeId) {
     let Some(global) = vm.global_object else {
         return;
     };
@@ -337,14 +372,22 @@ pub(super) fn queue_script_parent_if_needed(vm: &mut Vm, parent: NodeId) {
                 s == "script"
             })
     });
-    if !is_script || !is_connected(vm, parent) {
-        return;
+    if is_script {
+        let _ = queue_script_node(vm, parent);
+    }
+}
+
+fn queue_script_node(vm: &mut Vm, parent: NodeId) -> bool {
+    if !is_connected(vm, parent) {
+        return false;
     }
     with_state_mut(|s| {
-        if !s.pending_scripts.contains(&parent) {
-            s.pending_scripts.push(parent);
+        if s.pending_scripts.contains(&parent) {
+            return false;
         }
-    });
+        s.pending_scripts.push(parent);
+        true
+    })
 }
 
 pub(super) fn node_node_value(
@@ -519,8 +562,31 @@ pub(super) fn pre_insert_validity(
     node: NodeId,
     reference: Option<NodeId>,
 ) -> Result<(), JsError> {
+    let (parent_kind, contains, reference_ok, kind, is_fragment_node, parent_is_doc) =
+        with_state(|s| {
+            let parent_kind = s.page.doc.links(parent).map(|l| l.kind);
+            let kind = s.page.doc.links(node).map(|l| l.kind);
+            let contains = node == parent
+                || (s.page.first_child(node).is_some() && s.page.contains(node, parent));
+            let reference_ok = match reference {
+                Some(reference) => s.page.parent_node(reference) == Some(parent),
+                None => true,
+            };
+            let is_fragment_node = kind == Some(NodeKind::ShadowRoot)
+                || (kind == Some(NodeKind::Document) && s.page.is_fragment(node));
+            let parent_is_doc =
+                parent_kind == Some(NodeKind::Document) && !s.page.is_fragment(parent);
+            (
+                parent_kind,
+                contains,
+                reference_ok,
+                kind,
+                is_fragment_node,
+                parent_is_doc,
+            )
+        });
     if !matches!(
-        node_kind(vm, parent),
+        parent_kind,
         Some(NodeKind::Element | NodeKind::Document | NodeKind::ShadowRoot)
     ) {
         return Err(hierarchy_error(
@@ -529,16 +595,14 @@ pub(super) fn pre_insert_validity(
             "Node can only have children if it is a Document, DocumentFragment, or Element.",
         ));
     }
-    if with_state(|s| s.page.contains(node, parent)) {
+    if contains {
         return Err(hierarchy_error(
             vm,
             host,
             "The new child is an ancestor of the parent node.",
         ));
     }
-    if let Some(reference) = reference
-        && parent_of(vm, reference) != Some(parent)
-    {
+    if !reference_ok {
         return Err(throw_dom_exception(
             vm,
             host,
@@ -546,9 +610,6 @@ pub(super) fn pre_insert_validity(
             "The reference child is not a child of this node.",
         ));
     }
-    let kind = node_kind(vm, node);
-    let is_fragment_node = kind == Some(NodeKind::ShadowRoot)
-        || (kind == Some(NodeKind::Document) && is_fragment(vm, node));
     let allowed = is_fragment_node
         || matches!(
             kind,
@@ -567,8 +628,6 @@ pub(super) fn pre_insert_validity(
             "The node cannot be inserted in this parent node.",
         ));
     }
-    let parent_is_doc =
-        node_kind(vm, parent) == Some(NodeKind::Document) && !is_fragment(vm, parent);
     if kind == Some(NodeKind::Text) && parent_is_doc {
         return Err(hierarchy_error(
             vm,
@@ -603,18 +662,18 @@ pub(super) fn node_append_child(
         ));
     };
     pre_insert_validity(vm, host, parent, child, None)?;
-    let fragment_children = if is_fragment(vm, child) {
-        node_children(vm, child)
-    } else {
-        Vec::new()
-    };
+    let fragment_children = with_state(|s| {
+        if s.page.is_fragment(child) {
+            s.page.child_nodes(child)
+        } else {
+            Vec::new()
+        }
+    });
     dom_insert_before(vm, host, parent, child, None)?;
     if !fragment_children.is_empty() {
         ext_notify_child_list(child, &[], &fragment_children, None, None);
     }
-    invalidate_style_sheet_if_style(vm, host, parent);
-    queue_script_parent_if_needed(vm, parent);
-    crate::run_sync_scripts(vm, host);
+    sync_after_child_change(vm, host, parent);
     Ok(child_val)
 }
 
@@ -646,18 +705,18 @@ pub(super) fn node_insert_before(
         }
     };
     pre_insert_validity(vm, host, parent, child, reference)?;
-    let fragment_children = if is_fragment(vm, child) {
-        node_children(vm, child)
-    } else {
-        Vec::new()
-    };
+    let fragment_children = with_state(|s| {
+        if s.page.is_fragment(child) {
+            s.page.child_nodes(child)
+        } else {
+            Vec::new()
+        }
+    });
     dom_insert_before(vm, host, parent, child, reference)?;
     if !fragment_children.is_empty() {
         ext_notify_child_list(child, &[], &fragment_children, None, None);
     }
-    invalidate_style_sheet_if_style(vm, host, parent);
-    queue_script_parent_if_needed(vm, parent);
-    crate::run_sync_scripts(vm, host);
+    sync_after_child_change(vm, host, parent);
     Ok(child_val)
 }
 
@@ -714,11 +773,13 @@ pub(super) fn node_replace_child(
         });
         ext_notify_child_list(old_parent, &[], &[new_child], prev, next);
     }
-    let fragment_children = if is_fragment(vm, new_child) {
-        node_children(vm, new_child)
-    } else {
-        Vec::new()
-    };
+    let fragment_children = with_state(|s| {
+        if s.page.is_fragment(new_child) {
+            s.page.child_nodes(new_child)
+        } else {
+            Vec::new()
+        }
+    });
     if !fragment_children.is_empty() {
         let prev = prev_sibling_of(vm, old_child);
         let next = next_sibling_of(vm, old_child);
@@ -751,9 +812,7 @@ pub(super) fn node_replace_child(
         super::named_props::unregister_named_subtree(vm, host, old_child);
         super::named_props::register_named_subtree(vm, host, new_child);
     }
-    invalidate_style_sheet_if_style(vm, host, parent);
-    queue_script_parent_if_needed(vm, parent);
-    crate::run_sync_scripts(vm, host);
+    sync_after_child_change(vm, host, parent);
     Ok(old_val)
 }
 
@@ -1334,18 +1393,51 @@ fn element_class_list_set(
 const HC_PREFIX: &str = "__ks_hc_";
 
 fn hc_parse_index(name: &str) -> Option<u32> {
-    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 10 || !bytes.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if bytes.len() > 1 && bytes[0] == b'0' {
         return None;
     }
     let n = name.parse::<u64>().ok()?;
-    if n >= u64::from(u32::MAX) || n.to_string() != name {
+    if n >= u64::from(u32::MAX) {
         return None;
     }
     Some(n as u32)
 }
 
-fn hc_is_internal_key(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: Value) -> bool {
-    key.is_string() && str_of(vm, host, key).starts_with(HC_PREFIX)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HcKey {
+    Internal,
+    Target,
+    Length,
+    Index(u32),
+    Other,
+}
+
+/// Classifies a proxy key without allocating for internal, `length`, target and index keys.
+fn hc_key_info(vm: &Vm, key: Value) -> HcKey {
+    if !key.is_string() {
+        return HcKey::Other;
+    }
+    with_js_str(vm, key, |text| {
+        if text.starts_with(HC_PREFIX) {
+            HcKey::Internal
+        } else if text == "__ks_col_target" {
+            HcKey::Target
+        } else if text == "length" {
+            HcKey::Length
+        } else if let Some(idx) = hc_parse_index(text) {
+            HcKey::Index(idx)
+        } else {
+            HcKey::Other
+        }
+    })
+}
+
+fn hc_is_internal_key(vm: &Vm, key: Value) -> bool {
+    key.is_string() && with_js_str(vm, key, |s| s.starts_with(HC_PREFIX))
 }
 
 fn hc_get_prop(
@@ -1367,7 +1459,7 @@ fn hc_get_prop(
 }
 
 fn hc_has_own(target: Value, vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: Value) -> bool {
-    if hc_is_internal_key(vm, host, key) {
+    if hc_is_internal_key(vm, key) {
         return false;
     }
     wind::vm::get_own_property_desc(vm, host, target, key)
@@ -1377,15 +1469,7 @@ fn hc_has_own(target: Value, vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: Val
 }
 
 fn hc_items_len(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> u32 {
-    let Some(items) = get_internal(vm, host, target, "__ks_hc_items") else {
-        return 0;
-    };
-    if !items.is_object() {
-        return 0;
-    }
-    let len_atom = vm.intern("length");
-    wind::vm::get_property(vm, host, items, len_atom)
-        .ok()
+    get_internal(vm, host, target, "__ks_hc_len")
         .and_then(|v| v.as_f64())
         .map(|n| n.max(0.0) as u32)
         .unwrap_or(0)
@@ -1427,33 +1511,33 @@ fn hc_collect_nodes(kind: &str, root: NodeId, arg: &str) -> Vec<NodeId> {
                 return all;
             }
             let lower = arg.to_ascii_lowercase();
-            let is_xml = with_state(|s| s.page.doc.is_xml());
-            all.into_iter()
-                .filter(|&node| {
-                    let info = with_state(|s| {
-                        let el = s.page.doc.element(node)?;
-                        let local_str: &str = el.local_name.as_ref();
-                        let local: String = local_str.to_owned();
+            with_state(|s| {
+                let is_xml = s.page.doc.is_xml();
+                all.into_iter()
+                    .filter(|&node| {
+                        let Some(el) = s.page.doc.element(node) else {
+                            return false;
+                        };
+                        let local: &str = el.local_name.as_ref();
                         let prefix = el.prefix().filter(|p| !p.is_empty()).map(|p| {
-                            let s: &str = p.as_ref();
-                            s.to_owned()
+                            let text: &str = p.as_ref();
+                            text
                         });
-                        Some((local, prefix, el.ns.is_html()))
-                    });
-                    let Some((local, prefix, is_html_ns)) = info else {
-                        return false;
-                    };
-                    let qname = match prefix {
-                        Some(prefix) => format!("{prefix}:{local}"),
-                        None => local,
-                    };
-                    if is_html_ns && !is_xml {
-                        qname == lower
-                    } else {
-                        qname == arg
-                    }
-                })
-                .collect()
+                        let wanted = if el.ns.is_html() && !is_xml {
+                            lower.as_str()
+                        } else {
+                            arg
+                        };
+                        match prefix {
+                            Some(prefix) => match wanted.split_once(':') {
+                                Some((p, l)) => p == prefix && l == local,
+                                None => false,
+                            },
+                            None => wanted == local,
+                        }
+                    })
+                    .collect()
+            })
         }
         "table_bodies" => with_state(|s| {
             s.page
@@ -1522,50 +1606,58 @@ fn hc_named_pairs(
     _host: &mut dyn HostHooks<Vm>,
     nodes: &[NodeId],
 ) -> Vec<(String, Value)> {
+    let id_key = LocalName::from("id");
+    let name_key = LocalName::from("name");
     let mut out: Vec<(String, Value)> = Vec::new();
     for &node in nodes {
-        let is_html = with_state(|s| s.page.namespace(node).is_some_and(|ns| ns.is_html()));
-        let mut candidates = Vec::new();
-        let id = with_state(|s| {
-            s.page
-                .get_attribute(node, &LocalName::from("id"))
+        let (id, name) = with_state(|s| {
+            let id = s
+                .page
+                .get_attribute(node, &id_key)
                 .map(|(_, v)| v.to_owned())
-        });
-        if let Some(id) = id.filter(|s| !s.is_empty()) {
-            candidates.push(id);
-        }
-        if is_html {
-            let name = with_state(|s| {
+                .filter(|v| !v.is_empty());
+            let is_html = s.page.namespace(node).is_some_and(|ns| ns.is_html());
+            let name = if is_html {
                 s.page
-                    .get_attribute(node, &LocalName::from("name"))
+                    .get_attribute(node, &name_key)
                     .map(|(_, v)| v.to_owned())
-            });
-            if let Some(name) = name.filter(|s| !s.is_empty()) {
-                candidates.push(name);
-            }
+                    .filter(|v| !v.is_empty())
+            } else {
+                None
+            };
+            (id, name)
+        });
+        if let Some(id) = id
+            && hc_parse_index(&id).is_none()
+            && !out.iter().any(|(n, _)| *n == id)
+        {
+            let value = wrap_node(vm, node);
+            out.push((id, value));
         }
-        for name in candidates {
-            if hc_parse_index(&name).is_some() || out.iter().any(|(n, _)| *n == name) {
-                continue;
-            }
-            out.push((name, wrap_node(vm, node)));
+        if let Some(name) = name
+            && hc_parse_index(&name).is_none()
+            && !out.iter().any(|(n, _)| *n == name)
+        {
+            let value = wrap_node(vm, node);
+            out.push((name, value));
         }
     }
     out
 }
 
 fn hc_refresh(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> Result<(), JsError> {
+    let Some(stored) = get_internal(vm, host, target, "__ks_hc_epoch") else {
+        return Ok(());
+    };
+    let stored = stored.as_f64().unwrap_or(-1.0);
+    let current = current_dom_epoch() as f64;
+    if stored == current {
+        return Ok(());
+    }
     let Some(kind_val) = get_internal(vm, host, target, "__ks_hc_kind") else {
         return Ok(());
     };
     if !kind_val.is_string() {
-        return Ok(());
-    }
-    let stored = get_internal(vm, host, target, "__ks_hc_epoch")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(-1.0);
-    let current = current_dom_epoch() as f64;
-    if stored == current {
         return Ok(());
     }
     let kind = str_of(vm, host, kind_val);
@@ -1583,13 +1675,25 @@ fn hc_refresh(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> Resul
     }
     let items_arr = make_js_array(vm, host, &items, None);
     set_internal(vm, host, target, "__ks_hc_items", items_arr);
+    set_internal(
+        vm,
+        host,
+        target,
+        "__ks_hc_len",
+        Value::from_u32(nodes.len() as u32),
+    );
     let pairs = hc_named_pairs(vm, host, &nodes);
-    let names: Vec<Value> = pairs.iter().map(|(n, _)| str_value(vm, n)).collect();
-    let vals: Vec<Value> = pairs.iter().map(|(_, v)| *v).collect();
-    let names_arr = make_js_array(vm, host, &names, None);
-    set_internal(vm, host, target, "__ks_hc_names", names_arr);
-    let vals_arr = make_js_array(vm, host, &vals, None);
-    set_internal(vm, host, target, "__ks_hc_vals", vals_arr);
+    if pairs.is_empty() {
+        set_internal(vm, host, target, "__ks_hc_names", Value::NULL);
+        set_internal(vm, host, target, "__ks_hc_vals", Value::NULL);
+    } else {
+        let names: Vec<Value> = pairs.iter().map(|(n, _)| str_value(vm, n)).collect();
+        let vals: Vec<Value> = pairs.iter().map(|(_, v)| *v).collect();
+        let names_arr = make_js_array(vm, host, &names, None);
+        set_internal(vm, host, target, "__ks_hc_names", names_arr);
+        let vals_arr = make_js_array(vm, host, &vals, None);
+        set_internal(vm, host, target, "__ks_hc_vals", vals_arr);
+    }
     set_internal(
         vm,
         host,
@@ -1606,12 +1710,12 @@ fn hc_item_at(
     target: Value,
     idx: u32,
 ) -> Result<Value, JsError> {
-    if idx >= hc_items_len(vm, host, target) {
-        return Ok(Value::UNDEFINED);
-    }
     let Some(items) = get_internal(vm, host, target, "__ks_hc_items") else {
         return Ok(Value::UNDEFINED);
     };
+    if !items.is_object() {
+        return Ok(Value::UNDEFINED);
+    }
     wind::vm::get_element(vm, host, items, Value::from_u32(idx))
 }
 
@@ -1725,7 +1829,6 @@ fn hc_new_collection(
     }
     let proxy = vm.construct_value_with_target(host, proxy_ctor, &[target, handler], proxy_ctor)?;
     set_internal(vm, host, target, "__ks_hc_proxy", proxy);
-    hc_refresh(vm, host, target)?;
     Ok(proxy)
 }
 
@@ -1737,12 +1840,9 @@ fn hc_item_method(
 ) -> Result<Value, JsError> {
     let target = get_prop(vm, host, this, "__ks_col_target")?;
     if get_internal(vm, host, target, "__ks_hc_kind").is_none() {
-        let original = original_hidden(vm, "__ks_hc_orig_hc_item");
-        if wind::vm::is_callable(vm, original) {
-            return vm.call_value(original, this, args, host);
-        }
-        return Ok(Value::NULL);
+        return super::collections::list_item(vm, host, this, args);
     }
+    hc_refresh(vm, host, target)?;
     let index_value = super::helpers::arg_webidl_u32(vm, host, args, 0);
     let item = hc_item_at(vm, host, target, index_value)?;
     if item.is_undefined() {
@@ -1760,11 +1860,7 @@ fn hc_named_item_method(
 ) -> Result<Value, JsError> {
     let target = get_prop(vm, host, this, "__ks_col_target")?;
     if get_internal(vm, host, target, "__ks_hc_kind").is_none() {
-        let original = original_hidden(vm, "__ks_hc_orig_hc_named_item");
-        if wind::vm::is_callable(vm, original) {
-            return vm.call_value(original, this, args, host);
-        }
-        return Ok(Value::NULL);
+        return super::collections::list_named_item(vm, host, this, args);
     }
     let name = arg_str(vm, host, args, 0);
     if name.is_empty() {
@@ -1785,25 +1881,26 @@ fn hc_trap_get(
     if key.is_symbol() {
         return hc_get_prop(vm, host, target, key);
     }
-    let Some(text) = key.is_string().then(|| str_of(vm, host, key)) else {
-        return Ok(Value::UNDEFINED);
-    };
-    if text.starts_with(HC_PREFIX) {
-        return Ok(Value::UNDEFINED);
-    }
-    if text == "__ks_col_target" {
-        return Ok(target);
+    match hc_key_info(vm, key) {
+        HcKey::Target => return Ok(target),
+        HcKey::Internal => return Ok(Value::UNDEFINED),
+        HcKey::Length => {
+            hc_refresh(vm, host, target)?;
+            return Ok(Value::from_u32(hc_items_len(vm, host, target)));
+        }
+        HcKey::Index(idx) => {
+            hc_refresh(vm, host, target)?;
+            return hc_item_at(vm, host, target, idx);
+        }
+        HcKey::Other => {}
     }
     if hc_has_own(target, vm, host, key) {
         return hc_get_prop(vm, host, target, key);
     }
     hc_refresh(vm, host, target)?;
-    if text == "length" {
-        return Ok(Value::from_u32(hc_items_len(vm, host, target)));
-    }
-    if let Some(idx) = hc_parse_index(&text) {
-        return hc_item_at(vm, host, target, idx);
-    }
+    let Some(text) = key.is_string().then(|| str_of(vm, host, key)) else {
+        return Ok(Value::UNDEFINED);
+    };
     if let Some(value) = hc_named_lookup(vm, host, target, &text) {
         return Ok(value);
     }
@@ -1840,12 +1937,13 @@ fn hc_trap_set(
         )?;
         return Ok(if ok { Value::TRUE } else { Value::FALSE });
     }
+    match hc_key_info(vm, key) {
+        HcKey::Internal | HcKey::Length | HcKey::Index(_) => return Ok(Value::FALSE),
+        HcKey::Target | HcKey::Other => {}
+    }
     let Some(text) = key.is_string().then(|| str_of(vm, host, key)) else {
         return Ok(Value::FALSE);
     };
-    if text.starts_with(HC_PREFIX) || text == "length" {
-        return Ok(Value::FALSE);
-    }
     hc_refresh(vm, host, target)?;
     if hc_has_own(target, vm, host, key) {
         let atom = vm.intern(&text);
@@ -1877,20 +1975,23 @@ fn hc_trap_has(
         )?;
         return Ok(if present { Value::TRUE } else { Value::FALSE });
     }
+    match hc_key_info(vm, key) {
+        HcKey::Internal | HcKey::Target => return Ok(Value::FALSE),
+        HcKey::Length => return Ok(Value::TRUE),
+        HcKey::Index(idx) => {
+            hc_refresh(vm, host, target)?;
+            return Ok(if idx < hc_items_len(vm, host, target) {
+                Value::TRUE
+            } else {
+                Value::FALSE
+            });
+        }
+        HcKey::Other => {}
+    }
     let Some(text) = key.is_string().then(|| str_of(vm, host, key)) else {
         return Ok(Value::FALSE);
     };
-    if text.starts_with(HC_PREFIX) {
-        return Ok(Value::FALSE);
-    }
     hc_refresh(vm, host, target)?;
-    if let Some(idx) = hc_parse_index(&text) {
-        return Ok(if idx < hc_items_len(vm, host, target) {
-            Value::TRUE
-        } else {
-            Value::FALSE
-        });
-    }
     if hc_named_lookup(vm, host, target, &text).is_some() {
         return Ok(Value::TRUE);
     }
@@ -1911,20 +2012,26 @@ fn hc_trap_delete(
         let ok = wind::vm::delete_element(vm, host, target, key)?;
         return Ok(if ok { Value::TRUE } else { Value::FALSE });
     }
+    match hc_key_info(vm, key) {
+        HcKey::Internal => return Ok(Value::FALSE),
+        HcKey::Target | HcKey::Length => return Ok(Value::TRUE),
+        HcKey::Index(idx) => {
+            hc_refresh(vm, host, target)?;
+            return Ok(if idx < hc_items_len(vm, host, target) {
+                Value::FALSE
+            } else {
+                Value::TRUE
+            });
+        }
+        HcKey::Other => {}
+    }
     let Some(text) = key.is_string().then(|| str_of(vm, host, key)) else {
         return Ok(Value::TRUE);
     };
-    if text.starts_with(HC_PREFIX) {
-        return Ok(Value::FALSE);
-    }
     hc_refresh(vm, host, target)?;
     if hc_has_own(target, vm, host, key) {
         let ok = wind::vm::delete_element(vm, host, target, key)?;
         return Ok(if ok { Value::TRUE } else { Value::FALSE });
-    }
-    if let Some(idx) = hc_parse_index(&text) {
-        let in_range = idx < hc_items_len(vm, host, target);
-        return Ok(if in_range { Value::FALSE } else { Value::TRUE });
     }
     if hc_named_lookup(vm, host, target, &text).is_some() {
         return Ok(Value::FALSE);
@@ -1945,8 +2052,8 @@ fn hc_trap_own_keys(
     let mut seen: Vec<String> = Vec::new();
     for i in 0..len {
         let text = i.to_string();
+        keys.push(str_value(vm, &text));
         seen.push(text);
-        keys.push(str_value(vm, &i.to_string()));
     }
     if let Some(names) = get_internal(vm, host, target, "__ks_hc_names")
         && names.is_object()
@@ -2216,16 +2323,21 @@ pub(super) fn element_local_name_fixed(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let local = with_state(|s| {
-        s.page
-            .local_name(node)
-            .map(|n| {
-                let text: &str = n.as_ref();
-                text.rsplit(':').next().unwrap_or(text).to_owned()
-            })
-            .unwrap_or_default()
+    let Some(local) = with_state(|s| s.page.local_name(node).cloned()) else {
+        return Ok(with_state(|s| s.strings.empty_str));
+    };
+    {
+        let text: &str = local.as_ref();
+        if text.contains(':') {
+            let short = text.rsplit(':').next().unwrap_or(text);
+            return Ok(str_value(vm, short));
+        }
+    }
+    let value = with_state_mut(|s| {
+        let id = s.strings.intern_local_name(vm, local);
+        s.strings.lower_js(id)
     });
-    Ok(str_value(vm, &local))
+    Ok(value)
 }
 
 fn create_ns_element(
@@ -2241,14 +2353,18 @@ fn create_ns_element(
         Some(str_of(vm, host, ns_uri))
     };
     let qualified = str_of(vm, host, arg(args, 1));
-    let (prefix, local) = match qualified.split_once(':') {
-        Some((p, l)) => (Some(Prefix::from(p)), l.to_owned()),
-        None => (None, qualified.clone()),
+    let (prefix, local) = match qualified.find(':') {
+        Some(pos) => (
+            Some(Prefix::from(&qualified[..pos])),
+            qualified[pos + 1..].to_owned(),
+        ),
+        None => (None, qualified),
     };
     let ns_id = super::element_attrs::ns_id_from_uri(ns_uri.as_deref());
+    let is_template = local.as_str().eq_ignore_ascii_case("template");
     let node = with_state_mut(|s| {
         let local = LocalName::from(local.as_str());
-        let node = s.page.doc.create_element(local.clone(), ns_id, prefix);
+        let node = s.page.doc.create_element(local, ns_id, prefix);
         if ns_id == NamespaceId::Custom
             && let Some(uri) = &ns_uri
         {
@@ -2256,8 +2372,7 @@ fn create_ns_element(
                 .doc
                 .set_element_custom_namespace(node, Namespace::from(uri.as_str()));
         }
-        let local_str: &str = local.as_ref();
-        if local_str.eq_ignore_ascii_case("template") {
+        if is_template {
             let frag = s.page.create_document_fragment();
             s.page.doc.set_template_contents(node, Some(frag));
         }
@@ -2286,66 +2401,6 @@ fn original_hidden(vm: &mut Vm, name: &str) -> Value {
     vm.global_binding(atom)
         .map(|b| b.value)
         .unwrap_or(Value::UNDEFINED)
-}
-
-fn node_insert_before_fixed(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let parent = this_node(vm, this)?;
-    let child_val = arg(args, 0);
-    let Some(child) = WaveWindState::unwrap_node(vm, child_val) else {
-        return Err(type_error(
-            "Failed to execute 'insertBefore': parameter 1 is not of type 'Node'.",
-        ));
-    };
-    if args.len() < 2 {
-        return Err(type_error(
-            "Failed to execute 'insertBefore': 2 arguments required.",
-        ));
-    }
-    let ref_val = arg(args, 1);
-    let reference = if ref_val.is_nullish() {
-        None
-    } else {
-        match WaveWindState::unwrap_node(vm, ref_val) {
-            Some(r) => Some(r),
-            None => return Err(type_error("insertBefore reference is not a Node")),
-        }
-    };
-    pre_insert_validity(vm, host, parent, child, reference)?;
-    let original = original_hidden(vm, "__ks_hc_orig_insert_before");
-    if wind::vm::is_callable(vm, original) {
-        return vm.call_value(original, this, args, host);
-    }
-    node_insert_before(vm, host, this, args)
-}
-
-fn install_method_with_length(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    proto: ObjectId,
-    name: &str,
-    func: NativeFnPtr,
-    length: i32,
-) {
-    install_method(vm, host, proto, name, func);
-    if let Ok(callable) = get_prop(vm, host, Value::from_object(proto), name)
-        && let Some(func_id) = callable.as_object()
-    {
-        install_data(
-            vm,
-            host,
-            func_id,
-            "length",
-            Value::from_i32(length),
-            false,
-            false,
-            true,
-        );
-    }
 }
 
 struct AttrItemInfo {
@@ -2500,6 +2555,8 @@ fn patch_attr_item(
     host: &mut dyn HostHooks<Vm>,
     item: Value,
     node: NodeId,
+    get: Value,
+    set: Value,
 ) -> Result<(), JsError> {
     let Some(obj) = item.as_object() else {
         return Ok(());
@@ -2533,8 +2590,6 @@ fn patch_attr_item(
         None => Value::NULL,
     };
     set_internal(vm, host, item, "__ks_attr_ns_uri", ns_val);
-    let get = attr_accessor_value(vm, host, "__ks_attr_value_get", attr_value_getter);
-    let set = attr_accessor_value(vm, host, "__ks_attr_value_set", attr_value_setter);
     for prop in ["value", "nodeValue", "textContent"] {
         let key = crate::strings::intern_js_str(vm, prop);
         let desc = PropDesc {
@@ -2560,10 +2615,44 @@ pub(super) fn element_attributes_fixed(
     let proxy = super::collections::element_attributes_collection(vm, host, this, args)?;
     let length_value = get_prop(vm, host, proxy, "length")?;
     let len = length_value.as_f64().unwrap_or(0.0).max(0.0) as u32;
-    for i in 0..len {
-        let item = wind::vm::get_element(vm, host, proxy, Value::from_u32(i))?;
-        if item.is_object() {
-            patch_attr_item(vm, host, item, node)?;
+    let target = get_prop(vm, host, proxy, "__ks_col_target").unwrap_or(Value::UNDEFINED);
+    if target.is_object() {
+        let epoch = current_dom_epoch() as f64;
+        if get_internal(vm, host, target, "__ks_col_attrs_epoch").and_then(|v| v.as_f64())
+            == Some(epoch)
+        {
+            return Ok(proxy);
+        }
+        if len > 0 {
+            let get = attr_accessor_value(vm, host, "__ks_attr_value_get", attr_value_getter);
+            let set = attr_accessor_value(vm, host, "__ks_attr_value_set", attr_value_setter);
+            let container = get_internal(vm, host, target, "__ks_col_items")
+                .filter(|items| items.is_object())
+                .unwrap_or(proxy);
+            for i in 0..len {
+                let item = wind::vm::get_element(vm, host, container, Value::from_u32(i))?;
+                if item.is_object() {
+                    patch_attr_item(vm, host, item, node, get, set)?;
+                }
+            }
+        }
+        set_internal(
+            vm,
+            host,
+            target,
+            "__ks_col_attrs_epoch",
+            Value::from_number(epoch),
+        );
+        return Ok(proxy);
+    }
+    if len > 0 {
+        let get = attr_accessor_value(vm, host, "__ks_attr_value_get", attr_value_getter);
+        let set = attr_accessor_value(vm, host, "__ks_attr_value_set", attr_value_setter);
+        for i in 0..len {
+            let item = wind::vm::get_element(vm, host, proxy, Value::from_u32(i))?;
+            if item.is_object() {
+                patch_attr_item(vm, host, item, node, get, set)?;
+            }
         }
     }
     Ok(proxy)
@@ -2941,19 +3030,6 @@ fn pi_store_data(
     crate::observers::notify_character_data(node, Some(old));
 }
 
-fn char_data_data_get_wrap(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let original = original_hidden(vm, "__ks_hc_orig_cd_data_get");
-    if wind::vm::is_callable(vm, original) {
-        return vm.call_value(original, this, args, host);
-    }
-    Ok(Value::UNDEFINED)
-}
-
 fn char_data_data_set_wrap(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -2966,11 +3042,7 @@ fn char_data_data_set_wrap(
         pi_store_data(vm, host, this, node, old, new);
         return Ok(Value::UNDEFINED);
     }
-    let original = original_hidden(vm, "__ks_hc_orig_cd_data_set");
-    if wind::vm::is_callable(vm, original) {
-        return vm.call_value(original, this, args, host);
-    }
-    Ok(Value::UNDEFINED)
+    char_data_set(vm, host, this, args)
 }
 
 fn char_data_append_wrap(
@@ -2986,11 +3058,7 @@ fn char_data_append_wrap(
         pi_store_data(vm, host, this, node, old, new);
         return Ok(Value::UNDEFINED);
     }
-    let original = original_hidden(vm, "__ks_hc_orig_cd_append");
-    if wind::vm::is_callable(vm, original) {
-        return vm.call_value(original, this, args, host);
-    }
-    Ok(Value::UNDEFINED)
+    char_data_append_data(vm, host, this, args)
 }
 
 fn char_data_insert_wrap(
@@ -3011,11 +3079,7 @@ fn char_data_insert_wrap(
         pi_store_data(vm, host, this, node, old, out);
         return Ok(Value::UNDEFINED);
     }
-    let original = original_hidden(vm, "__ks_hc_orig_cd_insert");
-    if wind::vm::is_callable(vm, original) {
-        return vm.call_value(original, this, args, host);
-    }
-    Ok(Value::UNDEFINED)
+    char_data_insert_data(vm, host, this, args)
 }
 
 fn char_data_delete_wrap(
@@ -3036,11 +3100,7 @@ fn char_data_delete_wrap(
         pi_store_data(vm, host, this, node, old, out);
         return Ok(Value::UNDEFINED);
     }
-    let original = original_hidden(vm, "__ks_hc_orig_cd_delete");
-    if wind::vm::is_callable(vm, original) {
-        return vm.call_value(original, this, args, host);
-    }
-    Ok(Value::UNDEFINED)
+    char_data_delete_data(vm, host, this, args)
 }
 
 fn char_data_replace_wrap(
@@ -3063,11 +3123,7 @@ fn char_data_replace_wrap(
         pi_store_data(vm, host, this, node, old, out);
         return Ok(Value::UNDEFINED);
     }
-    let original = original_hidden(vm, "__ks_hc_orig_cd_replace");
-    if wind::vm::is_callable(vm, original) {
-        return vm.call_value(original, this, args, host);
-    }
-    Ok(Value::UNDEFINED)
+    char_data_replace_data(vm, host, this, args)
 }
 
 fn node_replace_child_fixed(
@@ -3151,13 +3207,6 @@ fn install_late_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
             "webkitMatchesSelector",
             super::element_ops::element_matches,
         );
-        install_method(
-            vm,
-            host,
-            element,
-            "setAttributeNS",
-            super::element_attrs::element_set_attribute_ns,
-        );
     }
     if let Some(document) = global_proto(vm, host, "Document") {
         install_method(
@@ -3170,22 +3219,10 @@ fn install_late_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         install_method(vm, host, document, "createElementNS", create_ns_element);
     }
     if let Some(collection) = global_proto(vm, host, "HTMLCollection") {
-        for (method, key, wrapper) in [
-            (
-                "item",
-                "__ks_hc_orig_hc_item",
-                hc_item_method as NativeFnPtr,
-            ),
-            (
-                "namedItem",
-                "__ks_hc_orig_hc_named_item",
-                hc_named_item_method as NativeFnPtr,
-            ),
+        for (method, wrapper) in [
+            ("item", hc_item_method as NativeFnPtr),
+            ("namedItem", hc_named_item_method as NativeFnPtr),
         ] {
-            if let Ok(existing) = get_prop(vm, host, Value::from_object(collection), method) {
-                let atom = vm.intern(key);
-                vm.declare_global(atom, existing, true);
-            }
             install_method(vm, host, collection, method, wrapper);
         }
     }
@@ -3207,95 +3244,45 @@ fn install_late_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         install_accessor(vm, host, row, "cells", Some(table_row_cells_get), None);
     }
     if let Some(node_proto) = with_state(|s| s.protos.node) {
-        if let Ok(existing) = get_prop(vm, host, Value::from_object(node_proto), "insertBefore") {
-            let atom = vm.intern("__ks_hc_orig_insert_before");
-            vm.declare_global(atom, existing, true);
-        }
         if let Ok(existing) = get_prop(vm, host, Value::from_object(node_proto), "replaceChild") {
             let atom = vm.intern("__ks_hc_orig_replace_child");
             vm.declare_global(atom, existing, true);
         }
-        install_method_with_length(
-            vm,
-            host,
-            node_proto,
-            "insertBefore",
-            node_insert_before_fixed,
-            2,
-        );
-        install_method_with_length(
+        install_method(
             vm,
             host,
             node_proto,
             "replaceChild",
             node_replace_child_fixed,
-            2,
         );
-        for (name, length) in [("appendChild", 1), ("removeChild", 1), ("cloneNode", 1)] {
-            if let Ok(callable) = get_prop(vm, host, Value::from_object(node_proto), name)
-                && let Some(func_id) = callable.as_object()
-            {
-                install_data(
-                    vm,
-                    host,
-                    func_id,
-                    "length",
-                    Value::from_i32(length),
-                    false,
-                    false,
-                    true,
-                );
-            }
-        }
     }
     if let Some(cd) = global_proto(vm, host, "CharacterData") {
         let key = crate::strings::intern_js_str(vm, "data");
         if let Ok(Some(desc)) =
             wind::vm::get_own_property_desc(vm, host, Value::from_object(cd), key)
         {
-            if let Some(get) = desc.get {
-                let atom = vm.intern("__ks_hc_orig_cd_data_get");
-                vm.declare_global(atom, get, true);
-            }
-            if let Some(set) = desc.set {
-                let atom = vm.intern("__ks_hc_orig_cd_data_set");
-                vm.declare_global(atom, set, true);
-            }
-            install_accessor(
-                vm,
-                host,
-                cd,
-                "data",
-                Some(char_data_data_get_wrap),
-                Some(char_data_data_set_wrap),
-            );
+            let atom = vm.intern("data");
+            let getter = match desc.get {
+                Some(getter) => getter,
+                None => vm.register_native(atom, char_data_get),
+            };
+            let setter = vm.register_native(atom, char_data_data_set_wrap);
+            let next = PropDesc {
+                value: None,
+                writable: None,
+                get: Some(getter),
+                set: Some(setter),
+                enumerable: Some(true),
+                configurable: Some(true),
+            };
+            let _ = wind::vm::define_own_property(vm, host, Value::from_object(cd), key, &next);
         }
-        for (method, key, wrapper) in [
-            (
-                "appendData",
-                "__ks_hc_orig_cd_append",
-                char_data_append_wrap as NativeFnPtr,
-            ),
-            (
-                "insertData",
-                "__ks_hc_orig_cd_insert",
-                char_data_insert_wrap as NativeFnPtr,
-            ),
-            (
-                "deleteData",
-                "__ks_hc_orig_cd_delete",
-                char_data_delete_wrap as NativeFnPtr,
-            ),
-            (
-                "replaceData",
-                "__ks_hc_orig_cd_replace",
-                char_data_replace_wrap as NativeFnPtr,
-            ),
+        for (method, wrapper) in [
+            ("appendData", char_data_append_wrap as NativeFnPtr),
+            ("insertData", char_data_insert_wrap as NativeFnPtr),
+            ("deleteData", char_data_delete_wrap as NativeFnPtr),
+            ("replaceData", char_data_replace_wrap as NativeFnPtr),
         ] {
-            if let Ok(existing) = get_prop(vm, host, Value::from_object(cd), method) {
-                let atom = vm.intern(key);
-                vm.declare_global(atom, existing, true);
-            }
             install_method(vm, host, cd, method, wrapper);
         }
     }
@@ -3329,38 +3316,6 @@ fn install_late_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
             install_method(vm, host, range, method, wrapper);
         }
     }
-    install_unscopables(vm, host);
-}
-
-fn install_unscopables(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
-    let symbol_atom = vm.intern("Symbol");
-    let Some(binding) = vm.global_binding(symbol_atom) else {
-        return;
-    };
-    let symbol_ctor = binding.value;
-    let Ok(unscopables) = get_prop(vm, host, symbol_ctor, "unscopables") else {
-        return;
-    };
-    let proto = with_state(|s| s.protos.element);
-    let Some(proto) = proto else {
-        return;
-    };
-    let obj = super::helpers::make_plain_object(vm, host, &[]);
-    let Some(obj_id) = obj.as_object() else {
-        return;
-    };
-    for name in [
-        "before",
-        "after",
-        "replaceWith",
-        "remove",
-        "prepend",
-        "append",
-    ] {
-        install_data(vm, host, obj_id, name, Value::TRUE, true, false, true);
-    }
-    let desc = PropDesc::data(obj, false, false, true);
-    let _ = wind::vm::define_own_property(vm, host, Value::from_object(proto), unscopables, &desc);
 }
 
 pub(super) fn install_post_install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
@@ -3385,19 +3340,5 @@ pub(super) fn install_post_install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     }
     if let Some(node_proto) = with_state(|s| s.protos.node) {
         install_accessor(vm, host, node_proto, "baseURI", Some(node_base_uri), None);
-        if let Ok(func) = get_prop(vm, host, Value::from_object(node_proto), "insertBefore")
-            && let Some(func_id) = func.as_object()
-        {
-            install_data(
-                vm,
-                host,
-                func_id,
-                "length",
-                Value::from_i32(2),
-                false,
-                false,
-                true,
-            );
-        }
     }
 }

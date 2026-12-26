@@ -9,7 +9,13 @@ use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
 use wind::vm::{NativeFnPtr, Vm, is_callable, set_property};
 
+use crate::binding_macros::{FromJs, IntoJs};
 use crate::events::TargetKey;
+use crate::idl::BindingContext;
+use crate::idl::types::{
+    DeferredRequestInit, RequestInit, ScrollBehavior, ScrollToOptions, StructuredSerializeOptions,
+    WindowScrollIdl,
+};
 use crate::state::{install_accessor, install_data, install_method, with_state, with_state_mut};
 use crate::traits::WaveDocument;
 
@@ -220,35 +226,25 @@ pub(super) fn apply_window_scroll(
         if first.is_nullish() {
             return promise_resolve(vm, host, Value::UNDEFINED);
         }
-        if !first.is_object() {
-            return scroll_rejected(
-                vm,
-                host,
-                "The provided value is not of type 'ScrollToOptions'.",
-            );
-        }
-        if let Ok(behavior) = get_prop_named(vm, host, first, "behavior")
-            && !behavior.is_undefined()
-        {
-            let text = value_to_string(vm, host, behavior).unwrap_or_default();
-            if !matches!(text.as_str(), "auto" | "instant" | "smooth") {
-                return scroll_rejected(
-                    vm,
-                    host,
-                    "The provided value is not of type 'ScrollBehavior'.",
-                );
+        let options = match ScrollToOptions::from_js(vm, host, first) {
+            Ok(options) => options,
+            Err(error) => {
+                let message = if error.message.as_str() == "invalid ScrollBehavior value" {
+                    "The provided value is not of type 'ScrollBehavior'."
+                } else {
+                    "The provided value is not of type 'ScrollToOptions'."
+                };
+                return scroll_rejected(vm, host, message);
             }
-        }
-        if let Ok(left) = get_prop_named(vm, host, first, "left")
-            && !left.is_undefined()
-        {
-            let n = finite_or_zero(value_to_number(vm, host, left).unwrap_or(f64::NAN));
+        };
+        // The engine commits scroll offsets immediately for every ScrollBehavior variant.
+        let _behavior: ScrollBehavior = options.behavior;
+        if let Some(left) = options.left {
+            let n = finite_or_zero(left);
             x = if relative { x + n } else { n };
         }
-        if let Ok(top) = get_prop_named(vm, host, first, "top")
-            && !top.is_undefined()
-        {
-            let n = finite_or_zero(value_to_number(vm, host, top).unwrap_or(f64::NAN));
+        if let Some(top) = options.top {
+            let n = finite_or_zero(top);
             y = if relative { y + n } else { n };
         }
     } else {
@@ -265,13 +261,21 @@ pub(super) fn apply_window_scroll(
 }
 
 fn prime_initial_style_for_load() {
-    let needs = with_state(|s| s.ready_state != "complete" && s.page.layout_runs == 0);
+    let needs = with_state(|s| {
+        if s.ready_state == "complete" || s.page.layout_runs != 0 {
+            return false;
+        }
+        let Some(el) = s.page.document_element() else {
+            return false;
+        };
+        s.page.doc.with_computed_style(el, |_| ()).is_none()
+    });
     if !needs {
         return;
     }
     let has_sheets = with_state_mut(|s| {
         s.page.doc.settle_style_elements();
-        s.page.doc.has_style_elements() || s.page.doc.author_stylesheets().next().is_some()
+        s.page.doc.has_style_elements()
     });
     if has_sheets {
         with_state_mut(|s| s.page.doc.resolve_styles());
@@ -284,7 +288,8 @@ pub(super) fn window_scroll_to(
     _this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    apply_window_scroll(vm, host, args, false)
+    let binding = WindowScrollBinding::new(vm, host);
+    <WindowScrollBinding as WindowScrollIdl>::scrollTo(&binding, args)
 }
 
 pub(super) fn window_scroll_by(
@@ -293,7 +298,8 @@ pub(super) fn window_scroll_by(
     _this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    apply_window_scroll(vm, host, args, true)
+    let binding = WindowScrollBinding::new(vm, host);
+    <WindowScrollBinding as WindowScrollIdl>::scrollBy(&binding, args)
 }
 
 pub(super) fn window_add_event_listener(
@@ -812,4 +818,761 @@ pub(super) fn install_window(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_method(vm, host, global, "btoa", btoa_native);
     install_method(vm, host, global, "atob", atob_native);
     install_method(vm, host, global, "structuredClone", structured_clone_native);
+}
+
+// ---------------------------------------------------------------------------
+// Generated `WindowScrollIdl` trait binding
+// ---------------------------------------------------------------------------
+
+struct WindowScrollBinding<'a> {
+    ctx: BindingContext<'a>,
+}
+
+impl<'a> WindowScrollBinding<'a> {
+    fn new(vm: &'a mut Vm, host: &'a mut dyn HostHooks<Vm>) -> Self {
+        Self {
+            ctx: BindingContext::new(vm, host),
+        }
+    }
+
+    fn get_global(&self, name: &str) -> Result<Value, JsError> {
+        self.ctx.with(|vm, host| get_global_prop(vm, host, name))
+    }
+
+    fn get_global_typed<T: FromJs>(&self, name: &str) -> Result<T, JsError> {
+        self.ctx.with(|vm, host| {
+            let value = get_global_prop(vm, host, name)?;
+            T::from_js(vm, host, value)
+        })
+    }
+
+    fn set_global(&self, name: &str, value: Value) -> Result<(), JsError> {
+        self.ctx.with(|vm, host| {
+            let global = global_object_value(vm);
+            let atom = vm.intern(name);
+            let _ = set_property(vm, host, global, atom, value, false)?;
+            Ok(())
+        })
+    }
+
+    fn call_global(&self, name: &str, args: &[Value]) -> Result<Value, JsError> {
+        self.ctx.with(|vm, host| {
+            let global = global_object_value(vm);
+            let func = get_prop_named(vm, host, global, name)?;
+            if !is_callable(vm, func) {
+                return Ok(Value::UNDEFINED);
+            }
+            vm.call_value(func, global, args, host)
+        })
+    }
+
+    fn value_of<T: IntoJs>(&self, value: T) -> Result<Value, JsError> {
+        self.ctx.with(|vm, host| value.into_js(vm, host))
+    }
+
+    fn decode_js_value<T: FromJs>(&self, value: Value) -> Result<T, JsError> {
+        self.ctx.with(|vm, host| T::from_js(vm, host, value))
+    }
+
+    fn optional_string_value(&self, value: Option<String>) -> Result<Value, JsError> {
+        match value {
+            Some(text) => self.value_of(text),
+            None => Ok(Value::UNDEFINED),
+        }
+    }
+
+    fn inline_handler(&self, event: &str) -> Result<Option<Value>, JsError> {
+        self.ctx.with(|vm, _host| {
+            let atom = vm.intern(event);
+            let value = with_state(|s| s.events.get_inline_handler(TargetKey::Window, atom));
+            Ok(optional_value(value))
+        })
+    }
+
+    fn set_inline_handler(&self, event: &str, value: Option<Value>) -> Result<(), JsError> {
+        self.ctx.with(|vm, _host| {
+            let atom = vm.intern(event);
+            let handler = value.unwrap_or(Value::NULL);
+            with_state_mut(|s| {
+                s.events
+                    .set_inline_handler(TargetKey::Window, atom, handler);
+            });
+            Ok(())
+        })
+    }
+}
+
+fn optional_value(value: Value) -> Option<Value> {
+    if value.is_nullish() {
+        None
+    } else {
+        Some(value)
+    }
+}
+
+fn request_init_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    init: &RequestInit,
+) -> Result<Value, JsError> {
+    let obj = new_object_with_proto(vm, None);
+    let value = Value::from_object(obj);
+    if let Some(method) = init.method.as_deref() {
+        let method_value = str_value(vm, method);
+        set_prop_named(vm, host, value, "method", method_value)?;
+    }
+    if let Some(headers) = init.headers {
+        set_prop_named(vm, host, value, "headers", headers)?;
+    }
+    if let Some(body) = init.body {
+        set_prop_named(vm, host, value, "body", body)?;
+    }
+    if let Some(referrer) = init.referrer.as_deref() {
+        let referrer_value = str_value(vm, referrer);
+        set_prop_named(vm, host, value, "referrer", referrer_value)?;
+    }
+    if let Some(referrer_policy) = init.referrerPolicy {
+        set_prop_named(vm, host, value, "referrerPolicy", referrer_policy)?;
+    }
+    if let Some(mode) = init.mode {
+        let js = mode.into_js(vm, host)?;
+        set_prop_named(vm, host, value, "mode", js)?;
+    }
+    if let Some(credentials) = init.credentials {
+        let js = credentials.into_js(vm, host)?;
+        set_prop_named(vm, host, value, "credentials", js)?;
+    }
+    if let Some(cache) = init.cache {
+        let js = cache.into_js(vm, host)?;
+        set_prop_named(vm, host, value, "cache", js)?;
+    }
+    if let Some(redirect) = init.redirect {
+        let js = redirect.into_js(vm, host)?;
+        set_prop_named(vm, host, value, "redirect", js)?;
+    }
+    if let Some(integrity) = init.integrity.as_deref() {
+        let integrity_value = str_value(vm, integrity);
+        set_prop_named(vm, host, value, "integrity", integrity_value)?;
+    }
+    if let Some(keepalive) = init.keepalive {
+        let js = if keepalive { Value::TRUE } else { Value::FALSE };
+        set_prop_named(vm, host, value, "keepalive", js)?;
+    }
+    if let Some(signal) = init.signal {
+        set_prop_named(vm, host, value, "signal", signal)?;
+    }
+    if let Some(duplex) = init.duplex {
+        let js = duplex.into_js(vm, host)?;
+        set_prop_named(vm, host, value, "duplex", js)?;
+    }
+    if let Some(priority) = init.priority {
+        let js = priority.into_js(vm, host)?;
+        set_prop_named(vm, host, value, "priority", js)?;
+    }
+    if let Some(window) = init.window {
+        set_prop_named(vm, host, value, "window", window)?;
+    }
+    Ok(value)
+}
+
+macro_rules! window_idl_handlers {
+    ($($getter:ident => $setter:ident => $event:literal),* $(,)?) => {
+        $(
+            fn $getter(&self) -> Result<Option<Value>, JsError> {
+                self.inline_handler($event)
+            }
+
+            fn $setter(&self, value: Option<Value>) -> Result<(), JsError> {
+                self.set_inline_handler($event, value)
+            }
+        )*
+    };
+}
+
+#[allow(non_snake_case)]
+impl WindowScrollIdl for WindowScrollBinding<'_> {
+    fn window(&self) -> Result<Value, JsError> {
+        self.get_global("window")
+    }
+
+    fn self_(&self) -> Result<Value, JsError> {
+        self.get_global("self")
+    }
+
+    fn document(&self) -> Result<Value, JsError> {
+        self.get_global("document")
+    }
+
+    fn name(&self) -> Result<String, JsError> {
+        self.get_global_typed("name")
+    }
+
+    fn set_name(&self, value: String) -> Result<(), JsError> {
+        let value = self.value_of(value)?;
+        self.set_global("name", value)
+    }
+
+    fn location(&self) -> Result<Value, JsError> {
+        self.get_global("location")
+    }
+
+    fn history(&self) -> Result<Value, JsError> {
+        self.get_global("history")
+    }
+
+    fn navigation(&self) -> Result<Value, JsError> {
+        self.get_global("navigation")
+    }
+
+    fn customElements(&self) -> Result<Value, JsError> {
+        self.get_global("customElements")
+    }
+
+    fn locationbar(&self) -> Result<Value, JsError> {
+        self.get_global("locationbar")
+    }
+
+    fn menubar(&self) -> Result<Value, JsError> {
+        self.get_global("menubar")
+    }
+
+    fn personalbar(&self) -> Result<Value, JsError> {
+        self.get_global("personalbar")
+    }
+
+    fn scrollbars(&self) -> Result<Value, JsError> {
+        self.get_global("scrollbars")
+    }
+
+    fn statusbar(&self) -> Result<Value, JsError> {
+        self.get_global("statusbar")
+    }
+
+    fn toolbar(&self) -> Result<Value, JsError> {
+        self.get_global("toolbar")
+    }
+
+    fn status(&self) -> Result<String, JsError> {
+        let value = self.get_global("status")?;
+        if value.is_undefined() {
+            return Ok(String::new());
+        }
+        self.decode_js_value(value)
+    }
+
+    fn set_status(&self, value: String) -> Result<(), JsError> {
+        let value = self.value_of(value)?;
+        self.set_global("status", value)
+    }
+
+    fn close(&self) -> Result<(), JsError> {
+        self.call_global("close", &[]).map(|_| ())
+    }
+
+    fn closed(&self) -> Result<bool, JsError> {
+        self.get_global_typed("closed")
+    }
+
+    fn stop(&self) -> Result<(), JsError> {
+        self.call_global("stop", &[]).map(|_| ())
+    }
+
+    fn focus(&self) -> Result<(), JsError> {
+        self.call_global("focus", &[]).map(|_| ())
+    }
+
+    fn blur(&self) -> Result<(), JsError> {
+        self.call_global("blur", &[]).map(|_| ())
+    }
+
+    fn frames(&self) -> Result<Value, JsError> {
+        self.get_global("frames")
+    }
+
+    fn length(&self) -> Result<u32, JsError> {
+        self.get_global_typed("length")
+    }
+
+    fn top(&self) -> Result<Option<Value>, JsError> {
+        Ok(optional_value(self.get_global("top")?))
+    }
+
+    fn opener(&self) -> Result<Value, JsError> {
+        self.get_global("opener")
+    }
+
+    fn set_opener(&self, value: Value) -> Result<(), JsError> {
+        self.set_global("opener", value)
+    }
+
+    fn parent(&self) -> Result<Option<Value>, JsError> {
+        Ok(optional_value(self.get_global("parent")?))
+    }
+
+    fn frameElement(&self) -> Result<Option<Value>, JsError> {
+        Ok(optional_value(self.get_global("frameElement")?))
+    }
+
+    fn open(
+        &self,
+        url: Option<String>,
+        target: Option<String>,
+        features: Option<String>,
+    ) -> Result<Option<Value>, JsError> {
+        let args = [
+            self.optional_string_value(url)?,
+            self.optional_string_value(target)?,
+            self.optional_string_value(features)?,
+        ];
+        let value = self.call_global("open", &args)?;
+        Ok(optional_value(value))
+    }
+
+    fn navigator(&self) -> Result<Value, JsError> {
+        self.get_global("navigator")
+    }
+
+    fn clientInformation(&self) -> Result<Value, JsError> {
+        let value = self.get_global("clientInformation")?;
+        if value.is_undefined() {
+            self.get_global("navigator")
+        } else {
+            Ok(value)
+        }
+    }
+
+    fn originAgentCluster(&self) -> Result<bool, JsError> {
+        self.get_global_typed("originAgentCluster")
+    }
+
+    fn alert(&self, args: &[Value]) -> Result<Value, JsError> {
+        self.call_global("alert", args)
+    }
+
+    fn confirm(&self, message: Option<String>) -> Result<bool, JsError> {
+        let arg = self.optional_string_value(message)?;
+        let value = self.call_global("confirm", &[arg])?;
+        self.decode_js_value(value)
+    }
+
+    fn prompt(
+        &self,
+        message: Option<String>,
+        r#default: Option<String>,
+    ) -> Result<Option<String>, JsError> {
+        let args = [
+            self.optional_string_value(message)?,
+            self.optional_string_value(r#default)?,
+        ];
+        let value = self.call_global("prompt", &args)?;
+        self.decode_js_value(value)
+    }
+
+    fn print(&self) -> Result<(), JsError> {
+        self.call_global("print", &[]).map(|_| ())
+    }
+
+    fn postMessage(&self, args: &[Value]) -> Result<Value, JsError> {
+        self.call_global("postMessage", args)
+    }
+
+    fn event(&self) -> Result<Value, JsError> {
+        self.get_global("event")
+    }
+
+    fn captureEvents(&self) -> Result<(), JsError> {
+        self.call_global("captureEvents", &[]).map(|_| ())
+    }
+
+    fn releaseEvents(&self) -> Result<(), JsError> {
+        self.call_global("releaseEvents", &[]).map(|_| ())
+    }
+
+    fn external(&self) -> Result<Value, JsError> {
+        self.get_global("external")
+    }
+
+    fn getComputedStyle(&self, elt: Value, pseudoElt: Option<String>) -> Result<Value, JsError> {
+        let pseudo = self.optional_string_value(pseudoElt)?;
+        self.call_global("getComputedStyle", &[elt, pseudo])
+    }
+
+    fn matchMedia(&self, query: String) -> Result<Value, JsError> {
+        let query = self.value_of(query)?;
+        self.call_global("matchMedia", &[query])
+    }
+
+    fn screen(&self) -> Result<Value, JsError> {
+        self.get_global("screen")
+    }
+
+    fn visualViewport(&self) -> Result<Option<Value>, JsError> {
+        Ok(optional_value(self.get_global("visualViewport")?))
+    }
+
+    fn moveTo(&self, x: i32, y: i32) -> Result<(), JsError> {
+        self.call_global("moveTo", &[Value::from_i32(x), Value::from_i32(y)])
+            .map(|_| ())
+    }
+
+    fn moveBy(&self, x: i32, y: i32) -> Result<(), JsError> {
+        self.call_global("moveBy", &[Value::from_i32(x), Value::from_i32(y)])
+            .map(|_| ())
+    }
+
+    fn resizeTo(&self, width: i32, height: i32) -> Result<(), JsError> {
+        self.call_global(
+            "resizeTo",
+            &[Value::from_i32(width), Value::from_i32(height)],
+        )
+        .map(|_| ())
+    }
+
+    fn resizeBy(&self, x: i32, y: i32) -> Result<(), JsError> {
+        self.call_global("resizeBy", &[Value::from_i32(x), Value::from_i32(y)])
+            .map(|_| ())
+    }
+
+    fn innerWidth(&self) -> Result<i32, JsError> {
+        self.get_global_typed("innerWidth")
+    }
+
+    fn innerHeight(&self) -> Result<i32, JsError> {
+        self.get_global_typed("innerHeight")
+    }
+
+    fn scrollX(&self) -> Result<f64, JsError> {
+        self.get_global_typed("scrollX")
+    }
+
+    fn pageXOffset(&self) -> Result<f64, JsError> {
+        self.get_global_typed("pageXOffset")
+    }
+
+    fn scrollY(&self) -> Result<f64, JsError> {
+        self.get_global_typed("scrollY")
+    }
+
+    fn pageYOffset(&self) -> Result<f64, JsError> {
+        self.get_global_typed("pageYOffset")
+    }
+
+    fn scroll(&self, args: &[Value]) -> Result<Value, JsError> {
+        self.ctx
+            .with(|vm, host| apply_window_scroll(vm, host, args, false))
+    }
+
+    fn scrollTo(&self, args: &[Value]) -> Result<Value, JsError> {
+        self.ctx
+            .with(|vm, host| apply_window_scroll(vm, host, args, false))
+    }
+
+    fn scrollBy(&self, args: &[Value]) -> Result<Value, JsError> {
+        self.ctx
+            .with(|vm, host| apply_window_scroll(vm, host, args, true))
+    }
+
+    fn screenX(&self) -> Result<i32, JsError> {
+        self.get_global_typed("screenX")
+    }
+
+    fn screenLeft(&self) -> Result<i32, JsError> {
+        self.get_global_typed("screenLeft")
+    }
+
+    fn screenY(&self) -> Result<i32, JsError> {
+        self.get_global_typed("screenY")
+    }
+
+    fn screenTop(&self) -> Result<i32, JsError> {
+        self.get_global_typed("screenTop")
+    }
+
+    fn outerWidth(&self) -> Result<i32, JsError> {
+        self.get_global_typed("outerWidth")
+    }
+
+    fn outerHeight(&self) -> Result<i32, JsError> {
+        self.get_global_typed("outerHeight")
+    }
+
+    fn devicePixelRatio(&self) -> Result<f64, JsError> {
+        self.get_global_typed("devicePixelRatio")
+    }
+
+    fn getSelection(&self) -> Result<Option<Value>, JsError> {
+        let value = self.call_global("getSelection", &[])?;
+        Ok(optional_value(value))
+    }
+
+    fn fetchLater(
+        &self,
+        input: Value,
+        _init: Option<DeferredRequestInit>,
+    ) -> Result<Value, JsError> {
+        self.call_global("fetchLater", &[input])
+    }
+
+    window_idl_handlers! {
+        onabort => set_onabort => "abort",
+        onauxclick => set_onauxclick => "auxclick",
+        onbeforeinput => set_onbeforeinput => "beforeinput",
+        onbeforematch => set_onbeforematch => "beforematch",
+        onbeforetoggle => set_onbeforetoggle => "beforetoggle",
+        onblur => set_onblur => "blur",
+        oncancel => set_oncancel => "cancel",
+        oncanplay => set_oncanplay => "canplay",
+        oncanplaythrough => set_oncanplaythrough => "canplaythrough",
+        onchange => set_onchange => "change",
+        onclick => set_onclick => "click",
+        onclose => set_onclose => "close",
+        oncommand => set_oncommand => "command",
+        oncontextlost => set_oncontextlost => "contextlost",
+        oncontextmenu => set_oncontextmenu => "contextmenu",
+        oncontextrestored => set_oncontextrestored => "contextrestored",
+        oncopy => set_oncopy => "copy",
+        oncuechange => set_oncuechange => "cuechange",
+        oncut => set_oncut => "cut",
+        ondblclick => set_ondblclick => "dblclick",
+        ondrag => set_ondrag => "drag",
+        ondragend => set_ondragend => "dragend",
+        ondragenter => set_ondragenter => "dragenter",
+        ondragleave => set_ondragleave => "dragleave",
+        ondragover => set_ondragover => "dragover",
+        ondragstart => set_ondragstart => "dragstart",
+        ondrop => set_ondrop => "drop",
+        ondurationchange => set_ondurationchange => "durationchange",
+        onemptied => set_onemptied => "emptied",
+        onended => set_onended => "ended",
+        onerror => set_onerror => "error",
+        onfocus => set_onfocus => "focus",
+        onformdata => set_onformdata => "formdata",
+        oninput => set_oninput => "input",
+        oninvalid => set_oninvalid => "invalid",
+        onkeydown => set_onkeydown => "keydown",
+        onkeypress => set_onkeypress => "keypress",
+        onkeyup => set_onkeyup => "keyup",
+        onload => set_onload => "load",
+        onloadeddata => set_onloadeddata => "loadeddata",
+        onloadedmetadata => set_onloadedmetadata => "loadedmetadata",
+        onloadstart => set_onloadstart => "loadstart",
+        onmousedown => set_onmousedown => "mousedown",
+        onmouseenter => set_onmouseenter => "mouseenter",
+        onmouseleave => set_onmouseleave => "mouseleave",
+        onmousemove => set_onmousemove => "mousemove",
+        onmouseout => set_onmouseout => "mouseout",
+        onmouseover => set_onmouseover => "mouseover",
+        onmouseup => set_onmouseup => "mouseup",
+        onpaste => set_onpaste => "paste",
+        onpause => set_onpause => "pause",
+        onplay => set_onplay => "play",
+        onplaying => set_onplaying => "playing",
+        onprogress => set_onprogress => "progress",
+        onratechange => set_onratechange => "ratechange",
+        onreset => set_onreset => "reset",
+        onresize => set_onresize => "resize",
+        onscroll => set_onscroll => "scroll",
+        onscrollend => set_onscrollend => "scrollend",
+        onsecuritypolicyviolation => set_onsecuritypolicyviolation => "securitypolicyviolation",
+        onseeked => set_onseeked => "seeked",
+        onseeking => set_onseeking => "seeking",
+        onselect => set_onselect => "select",
+        onslotchange => set_onslotchange => "slotchange",
+        onstalled => set_onstalled => "stalled",
+        onsubmit => set_onsubmit => "submit",
+        onsuspend => set_onsuspend => "suspend",
+        ontimeupdate => set_ontimeupdate => "timeupdate",
+        ontoggle => set_ontoggle => "toggle",
+        onvolumechange => set_onvolumechange => "volumechange",
+        onwaiting => set_onwaiting => "waiting",
+        onwebkitanimationend => set_onwebkitanimationend => "webkitanimationend",
+        onwebkitanimationiteration => set_onwebkitanimationiteration => "webkitanimationiteration",
+        onwebkitanimationstart => set_onwebkitanimationstart => "webkitanimationstart",
+        onwebkittransitionend => set_onwebkittransitionend => "webkittransitionend",
+        onwheel => set_onwheel => "wheel",
+        ontransitionrun => set_ontransitionrun => "transitionrun",
+        ontransitionstart => set_ontransitionstart => "transitionstart",
+        ontransitionend => set_ontransitionend => "transitionend",
+        ontransitioncancel => set_ontransitioncancel => "transitioncancel",
+        onanimationstart => set_onanimationstart => "animationstart",
+        onanimationiteration => set_onanimationiteration => "animationiteration",
+        onanimationend => set_onanimationend => "animationend",
+        onanimationcancel => set_onanimationcancel => "animationcancel",
+        onpointerover => set_onpointerover => "pointerover",
+        onpointerenter => set_onpointerenter => "pointerenter",
+        onpointerdown => set_onpointerdown => "pointerdown",
+        onpointermove => set_onpointermove => "pointermove",
+        onpointerrawupdate => set_onpointerrawupdate => "pointerrawupdate",
+        onpointerup => set_onpointerup => "pointerup",
+        onpointercancel => set_onpointercancel => "pointercancel",
+        onpointerout => set_onpointerout => "pointerout",
+        onpointerleave => set_onpointerleave => "pointerleave",
+        ongotpointercapture => set_ongotpointercapture => "gotpointercapture",
+        onlostpointercapture => set_onlostpointercapture => "lostpointercapture",
+        onselectstart => set_onselectstart => "selectstart",
+        onselectionchange => set_onselectionchange => "selectionchange",
+        onafterprint => set_onafterprint => "afterprint",
+        onbeforeprint => set_onbeforeprint => "beforeprint",
+        onbeforeunload => set_onbeforeunload => "beforeunload",
+        onhashchange => set_onhashchange => "hashchange",
+        onlanguagechange => set_onlanguagechange => "languagechange",
+        onmessage => set_onmessage => "message",
+        onmessageerror => set_onmessageerror => "messageerror",
+        onoffline => set_onoffline => "offline",
+        ononline => set_ononline => "online",
+        onpagehide => set_onpagehide => "pagehide",
+        onpagereveal => set_onpagereveal => "pagereveal",
+        onpageshow => set_onpageshow => "pageshow",
+        onpageswap => set_onpageswap => "pageswap",
+        onpopstate => set_onpopstate => "popstate",
+        onrejectionhandled => set_onrejectionhandled => "rejectionhandled",
+        onstorage => set_onstorage => "storage",
+        onunhandledrejection => set_onunhandledrejection => "unhandledrejection",
+        onunload => set_onunload => "unload",
+    }
+
+    fn origin(&self) -> Result<String, JsError> {
+        self.get_global_typed("origin")
+    }
+
+    fn isSecureContext(&self) -> Result<bool, JsError> {
+        self.get_global_typed("isSecureContext")
+    }
+
+    fn crossOriginIsolated(&self) -> Result<bool, JsError> {
+        self.get_global_typed("crossOriginIsolated")
+    }
+
+    fn reportError(&self, e: Value) -> Result<(), JsError> {
+        self.call_global("reportError", &[e]).map(|_| ())
+    }
+
+    fn btoa(&self, data: String) -> Result<String, JsError> {
+        self.ctx.with(|vm, host| {
+            let input = crate::strings::intern_js_str(vm, &data);
+            let value = btoa_native(vm, host, Value::UNDEFINED, &[input])?;
+            String::from_js(vm, host, value)
+        })
+    }
+
+    fn atob(&self, data: String) -> Result<String, JsError> {
+        self.ctx.with(|vm, host| {
+            let input = crate::strings::intern_js_str(vm, &data);
+            let value = atob_native(vm, host, Value::UNDEFINED, &[input])?;
+            String::from_js(vm, host, value)
+        })
+    }
+
+    fn setTimeout(
+        &self,
+        handler: Value,
+        timeout: Option<i32>,
+        arguments: &[Value],
+    ) -> Result<i32, JsError> {
+        let timeout = match timeout {
+            Some(ms) => Value::from_i32(ms),
+            None => Value::UNDEFINED,
+        };
+        let mut args = Vec::with_capacity(arguments.len() + 2);
+        args.push(handler);
+        args.push(timeout);
+        args.extend_from_slice(arguments);
+        let value = self
+            .ctx
+            .with(|vm, host| set_timeout(vm, host, Value::UNDEFINED, &args))?;
+        self.decode_js_value(value)
+    }
+
+    fn clearTimeout(&self, id: Option<i32>) -> Result<(), JsError> {
+        let id = match id {
+            Some(id) => Value::from_i32(id),
+            None => Value::UNDEFINED,
+        };
+        self.ctx
+            .with(|vm, host| clear_timer(vm, host, Value::UNDEFINED, &[id]))
+            .map(|_| ())
+    }
+
+    fn setInterval(
+        &self,
+        handler: Value,
+        timeout: Option<i32>,
+        arguments: &[Value],
+    ) -> Result<i32, JsError> {
+        let timeout = match timeout {
+            Some(ms) => Value::from_i32(ms),
+            None => Value::UNDEFINED,
+        };
+        let mut args = Vec::with_capacity(arguments.len() + 2);
+        args.push(handler);
+        args.push(timeout);
+        args.extend_from_slice(arguments);
+        let value = self
+            .ctx
+            .with(|vm, host| set_interval(vm, host, Value::UNDEFINED, &args))?;
+        self.decode_js_value(value)
+    }
+
+    fn clearInterval(&self, id: Option<i32>) -> Result<(), JsError> {
+        let id = match id {
+            Some(id) => Value::from_i32(id),
+            None => Value::UNDEFINED,
+        };
+        self.ctx
+            .with(|vm, host| clear_timer(vm, host, Value::UNDEFINED, &[id]))
+            .map(|_| ())
+    }
+
+    fn queueMicrotask(&self, callback: Value) -> Result<(), JsError> {
+        self.ctx
+            .with(|vm, host| queue_microtask_native(vm, host, Value::UNDEFINED, &[callback]))
+            .map(|_| ())
+    }
+
+    fn createImageBitmap(&self, args: &[Value]) -> Result<Value, JsError> {
+        self.call_global("createImageBitmap", args)
+    }
+
+    fn structuredClone(
+        &self,
+        value: Value,
+        _options: Option<StructuredSerializeOptions>,
+    ) -> Result<Value, JsError> {
+        self.ctx
+            .with(|vm, host| structured_clone_native(vm, host, Value::UNDEFINED, &[value]))
+    }
+
+    fn fetch(&self, input: Value, init: Option<RequestInit>) -> Result<Value, JsError> {
+        match init {
+            Some(init) => {
+                let init_value = self
+                    .ctx
+                    .with(|vm, host| request_init_value(vm, host, &init))?;
+                self.call_global("fetch", &[input, init_value])
+            }
+            None => self.call_global("fetch", &[input]),
+        }
+    }
+
+    fn requestAnimationFrame(&self, callback: Value) -> Result<u32, JsError> {
+        let value = self
+            .ctx
+            .with(|vm, host| request_animation_frame(vm, host, Value::UNDEFINED, &[callback]))?;
+        self.decode_js_value(value)
+    }
+
+    fn cancelAnimationFrame(&self, handle: u32) -> Result<(), JsError> {
+        let arg = Value::from_u32(handle);
+        self.ctx
+            .with(|vm, host| cancel_animation_frame(vm, host, Value::UNDEFINED, &[arg]))
+            .map(|_| ())
+    }
+
+    fn sessionStorage(&self) -> Result<Value, JsError> {
+        self.get_global("sessionStorage")
+    }
+
+    fn localStorage(&self) -> Result<Value, JsError> {
+        self.get_global("localStorage")
+    }
 }

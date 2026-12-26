@@ -10,18 +10,19 @@ use wind::error::JsError;
 use wind::heap::ObjectKind;
 use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
-use wind::vm::{Vm, get_element};
+use wind::vm::{Vm, get_element, get_own_property_desc, is_callable};
 
+use crate::binding_macros::{FromJs, IntoJs};
+use crate::idl::BindingContext;
+use crate::idl::types::{BlobIdl, BlobPropertyBag, EndingType, FilePropertyBag};
 use crate::state::{install_method, make_proto, type_error, with_state, with_state_mut};
 use crate::wind_interface;
 
 use super::helpers::{
-    arg, arg_string, array_len, define_hidden, define_prop, define_str_prop, get_hidden,
-    get_prop_named, get_prop_str, global_value, is_array_value, new_object_with_proto, opt_string,
-    promise_resolve, proto_of_global, set_prop_named, str_value, this_obj, value_to_number,
-    value_to_string,
+    arg, arg_string, array_len, define_hidden, define_prop, define_str_prop, get_global_prop,
+    get_hidden, get_prop_named, get_prop_str, global_value, is_array_value, new_object_with_proto,
+    promise_resolve, proto_of_global, set_prop_named, str_value, this_obj, value_to_string,
 };
-use super::event_init::{init_number, init_string};
 use super::encoding::{base64_encode, make_uint8_array, read_bytes_value};
 use super::headers::{body_to_bytes, bytes_to_js_array, js_array_to_bytes};
 use super::xhr::xhr_dispatch;
@@ -166,11 +167,20 @@ pub(super) fn new_blob_object(
     let proto = proto_of_global(vm, host, "Blob")?;
     let obj = new_object_with_proto(vm, proto);
     let type_text = sanitize_blob_type(content_type);
-    define_str_prop(vm, host, obj, "type", &type_text);
-    define_prop(vm, host, obj, "size", Value::from_u32(bytes.len() as u32));
+    let type_value = str_value(vm, &type_text);
+    define_hidden(vm, host, obj, "__ks_blob_type", type_value);
     let data = bytes_to_js_array(vm, host, bytes);
     define_hidden(vm, host, obj, "__ks_blob_bytes", data);
     Ok(obj)
+}
+
+fn blob_property_bag(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    options: Value,
+) -> Result<(String, EndingType), JsError> {
+    let bag = BlobPropertyBag::from_js(vm, host, options)?;
+    Ok((bag.r#type, bag.endings))
 }
 
 pub(super) fn blob_ctor(
@@ -182,8 +192,7 @@ pub(super) fn blob_ctor(
     let parts = arg(args, 0);
     let options = arg(args, 1);
     let bytes = collect_blob_parts(vm, host, parts)?;
-    let content_type = init_string(vm, host, options, "type", "")?;
-    let content_type_text = value_to_string(vm, host, content_type)?;
+    let (content_type_text, _endings) = blob_property_bag(vm, host, options)?;
     let obj = new_blob_object(vm, host, &bytes, &content_type_text)?;
     Ok(Value::from_object(obj))
 }
@@ -196,15 +205,14 @@ pub(super) fn file_ctor(
 ) -> Result<Value, JsError> {
     let parts = arg(args, 0);
     let name = arg_string(vm, host, args, 1)?;
-    let options = arg(args, 2);
+    let options_value = arg(args, 2);
     let bytes = collect_blob_parts(vm, host, parts)?;
-    let content_type = init_string(vm, host, options, "type", "")?;
-    let content_type_text = value_to_string(vm, host, content_type)?;
-    let last_modified = init_number(vm, host, options, "lastModified", 0.0)?;
+    let options = FilePropertyBag::from_js(vm, host, options_value)?;
     let proto = proto_of_global(vm, host, "File")?;
     let obj = new_object_with_proto(vm, proto);
-    let type_text = sanitize_blob_type(&content_type_text);
+    let type_text = sanitize_blob_type(&options.r#type);
     define_str_prop(vm, host, obj, "name", &name);
+    let last_modified = options.lastModified.unwrap_or(0) as f64;
     define_prop(
         vm,
         host,
@@ -212,8 +220,8 @@ pub(super) fn file_ctor(
         "lastModified",
         Value::from_number(last_modified),
     );
-    define_str_prop(vm, host, obj, "type", &type_text);
-    define_prop(vm, host, obj, "size", Value::from_u32(bytes.len() as u32));
+    let type_value = str_value(vm, &type_text);
+    define_hidden(vm, host, obj, "__ks_blob_type", type_value);
     let data = bytes_to_js_array(vm, host, &bytes);
     define_hidden(vm, host, obj, "__ks_blob_bytes", data);
     Ok(Value::from_object(obj))
@@ -229,21 +237,175 @@ pub(super) fn blob_bytes_of(
     js_array_to_bytes(vm, host, value)
 }
 
+fn blob_stream_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    helper: &str,
+) -> Result<Value, JsError> {
+    let bytes = blob_bytes_of(vm, host, this)?;
+    let maker = get_global_prop(vm, host, helper)?;
+    if !is_callable(vm, maker) {
+        return Err(type_error("ReadableStream is not supported"));
+    }
+    let array = bytes_to_js_array(vm, host, &bytes);
+    vm.call_value(maker, Value::UNDEFINED, &[array], host)
+}
+
+/// Zero-heap receiver for the generated `BlobIdl` trait.
+struct BlobBinding<'a> {
+    ctx: BindingContext<'a>,
+    this: Value,
+}
+
+impl<'a> BlobBinding<'a> {
+    fn new(vm: &'a mut Vm, host: &'a mut dyn HostHooks<Vm>, this: Value) -> Self {
+        Self {
+            ctx: BindingContext::new(vm, host),
+            this,
+        }
+    }
+}
+
+#[allow(non_snake_case)]
+impl BlobIdl for BlobBinding<'_> {
+    fn size(&self) -> Result<u64, JsError> {
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            let bytes = get_hidden(vm, host, obj, "__ks_blob_bytes")?;
+            if !bytes.is_object() {
+                return Err(type_error("Illegal invocation"));
+            }
+            Ok(js_array_to_bytes(vm, host, bytes)?.len() as u64)
+        })
+    }
+
+    fn r#type(&self) -> Result<String, JsError> {
+        self.ctx.with(|vm, host| {
+            let key = crate::strings::intern_js_str(vm, "type");
+            if let Some(desc) = get_own_property_desc(vm, host, self.this, key)?
+                && let Some(value) = desc.value
+            {
+                return value_to_string(vm, host, value);
+            }
+            let obj = this_obj(self.this)?;
+            let value = get_hidden(vm, host, obj, "__ks_blob_type")?;
+            if value.is_undefined() {
+                return Err(type_error("Illegal invocation"));
+            }
+            value_to_string(vm, host, value)
+        })
+    }
+
+    fn slice(
+        &self,
+        start: Option<i64>,
+        end: Option<i64>,
+        contentType: Option<String>,
+    ) -> Result<Value, JsError> {
+        self.ctx.with(|vm, host| {
+            let bytes = blob_bytes_of(vm, host, self.this)?;
+            let len = bytes.len() as i64;
+            let mut start = start.unwrap_or(0);
+            let mut end = end.unwrap_or(len);
+            if start < 0 {
+                start = (len + start).max(0);
+            }
+            if end < 0 {
+                end = (len + end).max(0);
+            }
+            let start = start.clamp(0, len) as usize;
+            let end = end.clamp(0, len) as usize;
+            let slice: &[u8] = if start <= end {
+                &bytes[start..end]
+            } else {
+                &[]
+            };
+            let content_type = contentType.unwrap_or_default();
+            let blob = new_blob_object(vm, host, slice, &content_type)?;
+            Ok(Value::from_object(blob))
+        })
+    }
+
+    fn stream(&self) -> Result<Value, JsError> {
+        self.ctx
+            .with(|vm, host| blob_stream_value(vm, host, self.this, "__ks_makeByteStream"))
+    }
+
+    fn text(&self) -> Result<Value, JsError> {
+        self.ctx.with(|vm, host| {
+            let bytes = blob_bytes_of(vm, host, self.this)?;
+            let body: &[u8] = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                &bytes[3..]
+            } else {
+                &bytes
+            };
+            let text = String::from_utf8_lossy(body).into_owned();
+            let value = str_value(vm, &text);
+            promise_resolve(vm, host, value)
+        })
+    }
+
+    fn arrayBuffer(&self) -> Result<Value, JsError> {
+        self.ctx.with(|vm, host| {
+            let bytes = blob_bytes_of(vm, host, self.this)?;
+            let view = make_uint8_array(vm, host, &bytes)?;
+            let buffer = get_prop_named(vm, host, view, "buffer")?;
+            promise_resolve(vm, host, buffer)
+        })
+    }
+
+    fn textStream(&self) -> Result<Value, JsError> {
+        self.ctx
+            .with(|vm, host| blob_stream_value(vm, host, self.this, "__ks_makeTextStream"))
+    }
+
+    fn bytes(&self) -> Result<Value, JsError> {
+        self.ctx.with(|vm, host| {
+            let bytes = blob_bytes_of(vm, host, self.this)?;
+            let view = make_uint8_array(vm, host, &bytes)?;
+            promise_resolve(vm, host, view)
+        })
+    }
+}
+
+fn blob_size_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let value = {
+        let binding = BlobBinding::new(vm, host, this);
+        <BlobBinding as BlobIdl>::size(&binding)?
+    };
+    value.into_js(vm, host)
+}
+
+fn blob_type_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let value = {
+        let binding = BlobBinding::new(vm, host, this);
+        <BlobBinding as BlobIdl>::r#type(&binding)?
+    };
+    value.into_js(vm, host)
+}
+
 pub(super) fn blob_text(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let bytes = blob_bytes_of(vm, host, this)?;
-    let body: &[u8] = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        &bytes[3..]
-    } else {
-        &bytes
+    let value = {
+        let binding = BlobBinding::new(vm, host, this);
+        <BlobBinding as BlobIdl>::text(&binding)?
     };
-    let text = String::from_utf8_lossy(body).into_owned();
-    let value = str_value(vm, &text);
-    promise_resolve(vm, host, value)
+    value.into_js(vm, host)
 }
 
 pub(super) fn blob_array_buffer(
@@ -252,10 +414,11 @@ pub(super) fn blob_array_buffer(
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let bytes = blob_bytes_of(vm, host, this)?;
-    let view = make_uint8_array(vm, host, &bytes)?;
-    let buffer = get_prop_named(vm, host, view, "buffer")?;
-    promise_resolve(vm, host, buffer)
+    let value = {
+        let binding = BlobBinding::new(vm, host, this);
+        <BlobBinding as BlobIdl>::arrayBuffer(&binding)?
+    };
+    value.into_js(vm, host)
 }
 
 pub(super) fn blob_bytes(
@@ -264,9 +427,11 @@ pub(super) fn blob_bytes(
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let bytes = blob_bytes_of(vm, host, this)?;
-    let view = make_uint8_array(vm, host, &bytes)?;
-    promise_resolve(vm, host, view)
+    let value = {
+        let binding = BlobBinding::new(vm, host, this);
+        <BlobBinding as BlobIdl>::bytes(&binding)?
+    };
+    value.into_js(vm, host)
 }
 
 pub(super) fn blob_slice(
@@ -275,45 +440,61 @@ pub(super) fn blob_slice(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let bytes = blob_bytes_of(vm, host, this)?;
-    let len = bytes.len() as i64;
-    let start_raw = if arg(args, 0).is_undefined() {
-        0.0
+    let start = if arg(args, 0).is_undefined() {
+        None
     } else {
-        value_to_number(vm, host, arg(args, 0)).unwrap_or(0.0)
+        Some(i64::from_js(vm, host, arg(args, 0))?)
     };
-    let end_raw = if arg(args, 1).is_undefined() {
-        len as f64
+    let end = if arg(args, 1).is_undefined() {
+        None
     } else {
-        value_to_number(vm, host, arg(args, 1)).unwrap_or(len as f64)
+        Some(i64::from_js(vm, host, arg(args, 1))?)
     };
-    let mut start = start_raw as i64;
-    let mut end = end_raw as i64;
-    if start < 0 {
-        start = (len + start).max(0);
-    }
-    if end < 0 {
-        end = (len + end).max(0);
-    }
-    let start = start.clamp(0, len) as usize;
-    let end = end.clamp(0, len) as usize;
-    let slice: &[u8] = if start <= end {
-        &bytes[start..end]
-    } else {
-        &[]
+    let content_type = Option::<String>::from_js(vm, host, arg(args, 2))?;
+    let value = {
+        let binding = BlobBinding::new(vm, host, this);
+        <BlobBinding as BlobIdl>::slice(&binding, start, end, content_type)?
     };
-    let content_type = opt_string(vm, host, args, 2)?.unwrap_or_default();
-    let blob = new_blob_object(vm, host, slice, &content_type)?;
-    Ok(Value::from_object(blob))
+    value.into_js(vm, host)
+}
+
+fn blob_stream(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let value = {
+        let binding = BlobBinding::new(vm, host, this);
+        <BlobBinding as BlobIdl>::stream(&binding)?
+    };
+    value.into_js(vm, host)
+}
+
+fn blob_text_stream(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let value = {
+        let binding = BlobBinding::new(vm, host, this);
+        <BlobBinding as BlobIdl>::textStream(&binding)?
+    };
+    value.into_js(vm, host)
 }
 
 wind_interface! {
     fn install_blob_proto(vm, host, proto) {
         ctor "Blob" => blob_ctor;
+        readonly "size" => blob_size_get;
+        readonly "type" => blob_type_get;
         method "text" => blob_text;
         method "arrayBuffer" => blob_array_buffer;
         method "bytes" => blob_bytes;
         method "slice" => blob_slice;
+        method "stream" => blob_stream;
+        method "textStream" => blob_text_stream;
     }
 }
 
@@ -323,11 +504,21 @@ wind_interface! {
     }
 }
 
+const BLOB_STREAM_HELPERS_JS: &str = r#"(function(g){
+g.__ks_makeTextStream=function(bytes){
+var text=new TextDecoder().decode(new Uint8Array(bytes));
+return new g.ReadableStream({start:function(c){
+if(text.length>0){c.enqueue(text);}
+c.close();
+}});};
+})(globalThis);"#;
+
 pub(super) fn install_blob(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let blob_proto = make_proto(vm, None);
     install_blob_proto(vm, host, blob_proto);
     let file_proto = make_proto(vm, Some(blob_proto));
     install_file_proto(vm, host, file_proto);
+    let _ = vm.eval_source(BLOB_STREAM_HELPERS_JS, host);
     if let Some(url_ctor) = global_value(vm, "URL").as_object() {
         install_method(
             vm,

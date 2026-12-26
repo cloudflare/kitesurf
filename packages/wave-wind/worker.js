@@ -258,7 +258,6 @@ const REGEX_KEYWORDS = new Set([
   "delete",
   "void",
   "in",
-  "of",
   "new",
   "throw",
   "else",
@@ -834,11 +833,46 @@ function looksLikeSvgBytes(bytes) {
   return false;
 }
 
+function imageUrlPathname(url) {
+  const raw = String(url || "").trim();
+  if (!raw) return "";
+  try {
+    return new URL(raw).pathname.toLowerCase();
+  } catch {}
+  return raw.split(/[?#]/, 1)[0].toLowerCase();
+}
+
+function sniffImageContentType(bytes) {
+  if (!bytes || bytes.length < 4) return "";
+  if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+    return "image/png";
+  }
+  if (bytes[0] === 0xff && bytes[1] === 0xd8) return "image/jpeg";
+  if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) return "image/gif";
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  if (bytes[0] === 0x42 && bytes[1] === 0x4d) return "image/bmp";
+  return "";
+}
+
 function normalizeImageContentType(url, contentType, bytes) {
   const raw = String(contentType || "").trim();
   const essence = raw.split(";")[0].trim().toLowerCase();
-  if (essence === "image/svg+xml" || essence.startsWith("image/")) return raw;
-  if (/\.svg(?:[?#]|$)/i.test(String(url || "")) || looksLikeSvgBytes(bytes)) {
+  if (essence.startsWith("image/")) return raw;
+  const sniffed = sniffImageContentType(bytes);
+  if (sniffed) return sniffed;
+  if (imageUrlPathname(url).endsWith(".svg") || looksLikeSvgBytes(bytes)) {
     return "image/svg+xml";
   }
   return raw || "application/octet-stream";
@@ -881,7 +915,6 @@ function transformModuleSource(source, moduleUrl, options) {
     "delete",
     "void",
     "in",
-    "of",
     "new",
     "throw",
     "else",
@@ -1146,20 +1179,26 @@ function transformModuleSource(source, moduleUrl, options) {
       const part = raw.trim();
       if (!part) continue;
       const m =
-        /^(?:([A-Za-z_$][\w$]*)|("(?:[^"\\]|\\.)*")|('(?:[^'\\]|\\.)*'))(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(
+        /^(?:([A-Za-z_$][\w$]*)|("(?:[^"\\]|\\.)*")|('(?:[^'\\]|\\.)*'))(?:\s+as\s+(?:([A-Za-z_$][\w$]*)|("(?:[^"\\]|\\.)*")|('(?:[^'\\]|\\.)*')))?$/.exec(
           part,
         );
       if (!m) continue;
       let imported = "";
+      let importedLiteral = false;
       if (m[1]) imported = m[1];
       else {
         const lit = m[2] || m[3] || "";
         imported = decodeRaw(lit.slice(1, -1));
+        importedLiteral = true;
       }
-      entries.push({
-        imported,
-        alias: m[4] || (m[1] || ""),
-      });
+      let alias = "";
+      let aliasLiteral = false;
+      if (m[4]) alias = m[4];
+      else if (m[5] || m[6]) {
+        alias = decodeRaw((m[5] || m[6] || "").slice(1, -1));
+        aliasLiteral = true;
+      } else if (!importedLiteral) alias = m[1] || "";
+      entries.push({ imported, importedLiteral, alias, aliasLiteral });
     }
     return entries;
   };
@@ -1396,7 +1435,8 @@ function transformModuleSource(source, moduleUrl, options) {
     if (named !== null) {
       for (const entry of parseSpecifierParts(named)) {
         const local = entry.alias;
-        if (!local) continue;
+        if (!local || entry.aliasLiteral) continue;
+        if (!/^[A-Za-z_$][\w$]*$/.test(local)) continue;
         text += `var ${local} = ${req}[${JSON.stringify(entry.imported)}];\n`;
       }
     }
@@ -1516,6 +1556,7 @@ function transformModuleSource(source, moduleUrl, options) {
               }
             }
             for (const entry of entries) {
+              if (entry.importedLiteral) continue;
               if (!/^[A-Za-z_$][\w$]*$/.test(entry.imported)) continue;
               const exported = entry.alias || entry.imported;
               deferredExports.push([entry.imported, exported]);
@@ -1529,15 +1570,22 @@ function transformModuleSource(source, moduleUrl, options) {
           let alias = "";
           const asWord = readWordAt(pos);
           if (asWord && asWord.word === "as") {
-            const id = readWordAt(skipTriviaAt(asWord.end));
-            if (!id) {
-              emit("export");
-              i = end;
-              lastSig = "a";
-              continue;
+            const aliasPos = skipTriviaAt(asWord.end);
+            if (code[aliasPos] === '"' || code[aliasPos] === "'") {
+              const lit = readStringAt(aliasPos);
+              alias = lit.value;
+              pos = skipTriviaAt(lit.end);
+            } else {
+              const id = readWordAt(aliasPos);
+              if (!id) {
+                emit("export");
+                i = end;
+                lastSig = "a";
+                continue;
+              }
+              alias = id.word;
+              pos = skipTriviaAt(id.end);
             }
-            alias = id.word;
-            pos = skipTriviaAt(id.end);
           }
           const fromWord = readWordAt(pos);
           if (fromWord && fromWord.word === "from") {
@@ -3157,6 +3205,7 @@ class RetainedPageScriptSession extends RpcTarget {
       const delay = Math.min(waitMs, 50);
       await new Promise((resolve) => setTimeout(resolve, delay));
       const pumped = this.ksCall("__ks.pumpTimers", { advanceMs: waitMs }) || {};
+      this.timerClockAt = Date.now();
       remainingMs -= waitMs;
       const fired = typeof pumped.fired === "number" ? pumped.fired : 0;
       if (fired <= 0) break;
@@ -3878,6 +3927,7 @@ class RetainedPageScriptSession extends RpcTarget {
       true,
     );
     this.pageLoaded = true;
+    this.timerClockAt = Date.now();
     this.wasm.cdp("Runtime.evaluate", {
       expression:
         `(function(){try{var ev;try{ev=new PageTransitionEvent("pageshow",{persisted:false});}` +
@@ -4828,8 +4878,16 @@ class RetainedPageScriptSession extends RpcTarget {
       case "hasPendingCriticalResources":
         return { pending: false };
       case "pumpTasks": {
+        const now = Date.now();
+        const elapsed = Math.max(0, now - this.timerClockAt);
+        this.timerClockAt = now;
+        let fired = 0;
+        if (elapsed > 0) {
+          const advanced = this.ksCall("__ks.pumpTimers", { advanceMs: elapsed }) || {};
+          if (typeof advanced.fired === "number") fired += advanced.fired;
+        }
         const flushed = await this.flushHostEvents({ pumpAsync: true, maxTimerWaitMs: 16 });
-        const fired = typeof flushed.fired === "number" ? flushed.fired : 0;
+        if (typeof flushed.fired === "number") fired += flushed.fired;
         if (fired > 0) this.seq += 1;
         return { seq: this.seq, animating: fired > 0, pumped: fired, idle: fired === 0 };
       }

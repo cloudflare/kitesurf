@@ -9,6 +9,7 @@ use std::rc::Rc;
 
 use markup5ever::LocalName;
 use style::properties::{PropertyDeclarationId, PropertyId};
+use wave_dom::flat_tree::flat_parent;
 use wave_dom::{NodeId, Viewport};
 use wave_layout::geometry::{PhysicalPoint, PhysicalRect};
 use wind::error::JsError;
@@ -18,8 +19,8 @@ use wind::vm::Vm;
 
 use crate::events::TargetKey;
 use crate::state::{
-    StateGuard, WaveWindHost, WaveWindState, install_accessor, make_js_array, with_state,
-    with_state_mut,
+    StateGuard, WaveWindHost, WaveWindState, install_accessor, install_method, make_js_array,
+    with_state, with_state_mut,
 };
 use crate::traits::{WaveDocument, WaveElement, WaveGeometry, WaveNode, WavePage};
 
@@ -170,13 +171,14 @@ const COMPAT_SCRIPT: &str = r#"(function () {
       var ready = !g.document || g.document.readyState === "complete";
       if (typeof fn !== "function" || ms <= 1000 || !ready) return origSet.apply(null, arguments);
       var id = -(++seq);
-      var token = { cancelled: false, timer: 0, remaining: ms, fn: fn, args: [] };
+      var steps = Math.max(1, Math.ceil(ms / 1000) * 8);
+      var token = { cancelled: false, timer: 0, steps: steps, fn: fn, args: [] };
       for (var i = 2; i < arguments.length; i++) token.args.push(arguments[i]);
       tokens[id] = token;
       var step = function () {
         if (token.cancelled) return;
-        token.remaining -= 1000;
-        if (token.remaining <= 0) {
+        token.steps -= 1;
+        if (token.steps <= 0) {
           delete tokens[id];
           token.fn.apply(g, token.args);
         } else {
@@ -417,6 +419,118 @@ fn compat_document_active_element_get(
     })
 }
 
+fn compat_shadow_parent_null(
+    _vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    Ok(Value::NULL)
+}
+
+/// Walks the flat tree from a hit node to the deepest element in `scope`'s tree.
+fn scoped_hit_element(page: &WavePage, mut node: NodeId, scope: Option<NodeId>) -> Option<NodeId> {
+    loop {
+        if page.node_type(node) == 1 {
+            let is_slot = page.local_name(node).is_some_and(|name| {
+                let tag: &str = name.as_ref();
+                tag == "slot"
+            });
+            let in_scope = match scope {
+                Some(root) => page.doc.containing_shadow_root_id(node) == Some(root),
+                None => page.doc.containing_shadow_root_id(node).is_none(),
+            };
+            if in_scope {
+                if is_slot && let Some(parent) = flat_parent(&page.doc, node) {
+                    node = parent;
+                    continue;
+                }
+                return Some(node);
+            }
+        }
+        node = flat_parent(&page.doc, node)?;
+    }
+}
+
+fn shadow_root_scope(vm: &Vm, this: Value) -> Option<NodeId> {
+    let root = WaveWindState::unwrap_node(vm, this)?;
+    let is_shadow = with_state(|s| s.page.doc.shadow_root_data(root).is_some());
+    is_shadow.then_some(root)
+}
+
+fn compat_shadow_element_from_point(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(scope) = shadow_root_scope(vm, this) else {
+        return Ok(Value::NULL);
+    };
+    let x = args
+        .first()
+        .copied()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0) as f32;
+    let y = args.get(1).copied().and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+    let found = with_state_mut(|s| {
+        s.page.doc.flush_slot_assignments();
+        s.page.ensure_layout();
+        let hits = s.page.layout.hit_test_stack(PhysicalPoint { x, y });
+        for hit in hits {
+            let Some(node) = hit.node_id else {
+                continue;
+            };
+            return scoped_hit_element(&s.page, node, Some(scope));
+        }
+        None
+    });
+    Ok(match found {
+        Some(node) => with_state_mut(|s| s.wrap_node(vm, node)),
+        None => Value::NULL,
+    })
+}
+
+fn compat_shadow_elements_from_point(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(scope) = shadow_root_scope(vm, this) else {
+        let items: Vec<Value> = Vec::new();
+        return Ok(make_js_array(vm, host, &items, None));
+    };
+    let x = args
+        .first()
+        .copied()
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0) as f32;
+    let y = args.get(1).copied().and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+    let nodes = with_state_mut(|s| {
+        s.page.doc.flush_slot_assignments();
+        s.page.ensure_layout();
+        let mut out = Vec::new();
+        let hits = s.page.layout.hit_test_stack(PhysicalPoint { x, y });
+        for hit in hits {
+            let Some(start) = hit.node_id else {
+                continue;
+            };
+            if let Some(node) = scoped_hit_element(&s.page, start, Some(scope))
+                && !out.contains(&node)
+            {
+                out.push(node);
+            }
+        }
+        out
+    });
+    let items: Vec<Value> = nodes
+        .into_iter()
+        .map(|node| with_state_mut(|s| s.wrap_node(vm, node)))
+        .collect();
+    Ok(make_js_array(vm, host, &items, None))
+}
+
 fn install_labels_accessor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, proto: Option<ObjectId>) {
     if let Some(proto) = proto {
         install_accessor(vm, host, proto, "labels", Some(compat_labels_get), None);
@@ -479,6 +593,36 @@ fn install_compat_accessors(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
             "activeElement",
             Some(compat_shadow_active_element_get),
             None,
+        );
+        install_accessor(
+            vm,
+            host,
+            proto,
+            "parentNode",
+            Some(compat_shadow_parent_null),
+            None,
+        );
+        install_accessor(
+            vm,
+            host,
+            proto,
+            "parentElement",
+            Some(compat_shadow_parent_null),
+            None,
+        );
+        install_method(
+            vm,
+            host,
+            proto,
+            "elementFromPoint",
+            compat_shadow_element_from_point,
+        );
+        install_method(
+            vm,
+            host,
+            proto,
+            "elementsFromPoint",
+            compat_shadow_elements_from_point,
         );
     }
 }
@@ -790,13 +934,16 @@ fn append_iframe_fields(
     let Some(record) = super::frames::lookup_owner_in(page, node.raw()) else {
         return;
     };
-    fields.push(("frameId", Json::String(record.frame_id.clone())));
-    if record.cross_origin || (depth == 0 && !pierce) {
+    if record.cross_origin {
         return;
     }
     let Some(doc_root) = record.content_doc_root else {
         return;
     };
+    fields.push(("frameId", Json::String(record.frame_id.clone())));
+    if depth == 0 && !pierce {
+        return;
+    }
     let child_depth = if depth < 0 { -1 } else { depth - 1 };
     let content_doc = serialize_node(page, doc_root, child_depth, Some(&record.url), pierce);
     fields.push(("contentDocument", content_doc));

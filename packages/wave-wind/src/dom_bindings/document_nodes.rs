@@ -6,6 +6,7 @@
 
 use markup5ever::LocalName;
 use wave_dom::element::NamespaceId;
+use wave_dom::flat_tree::flat_parent;
 use wave_dom::{NodeId, NodeKind};
 use wave_layout::geometry::PhysicalPoint;
 use wind::error::JsError;
@@ -14,7 +15,7 @@ use wind::value::Value;
 use wind::vm::Vm;
 use crate::state::{WaveWindState, make_js_array, type_error, with_state, with_state_mut};
 use crate::strings::with_js_str;
-use crate::traits::{WaveDocument, WaveElement, WaveGeometry, WaveNode};
+use crate::traits::{WaveDocument, WaveElement, WaveNode, WavePage};
 
 use super::collections::bump_dom_epoch;
 use super::document::{doc_live_collection, doc_root_for_this, is_main_doc_this};
@@ -388,6 +389,46 @@ pub(super) fn doc_adopt_node(
     set_owner_document_recursive(vm, host, node, this);
     Ok(value)
 }
+/// Walks the flat tree from a hit node to the deepest element in `scope`'s tree.
+fn scoped_hit_element(page: &WavePage, mut node: NodeId, scope: Option<NodeId>) -> Option<NodeId> {
+    loop {
+        if page.node_type(node) == 1 {
+            let is_slot = page.local_name(node).is_some_and(|name| {
+                let tag: &str = name.as_ref();
+                tag == "slot"
+            });
+            let in_scope = match scope {
+                Some(root) => page.doc.containing_shadow_root_id(node) == Some(root),
+                None => page.doc.containing_shadow_root_id(node).is_none(),
+            };
+            if in_scope {
+                if is_slot && let Some(parent) = flat_parent(&page.doc, node) {
+                    node = parent;
+                    continue;
+                }
+                return Some(node);
+            }
+        }
+        node = flat_parent(&page.doc, node)?;
+    }
+}
+
+/// Drops listeners, cached node objects and pending state tied to the replaced document.
+fn purge_document_state(s: &mut WaveWindState) {
+    let root = s.page.document_root();
+    let mut nodes = s.page.get_elements_by_tag_name(root, "*");
+    nodes.push(root);
+    for node in nodes {
+        s.events.remove_all_for_node(node);
+    }
+    s.host_objs.clear_node_caches();
+    s.timers.entries.clear();
+    s.observers = Default::default();
+    s.text_drag_selection = None;
+    s.scroll_x = 0.0;
+    s.scroll_y = 0.0;
+}
+
 pub(super) fn doc_element_from_point(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -397,14 +438,18 @@ pub(super) fn doc_element_from_point(
     let x = arg_f64(vm, host, args, 0) as f32;
     let y = arg_f64(vm, host, args, 1) as f32;
     let found = with_state_mut(|s| {
-        let mut element = s.page.element_from_point(x, y)?;
-        while let Some(shadow) = s.page.doc.containing_shadow_root_id(element) {
-            let Some(host) = s.page.doc.shadow_root_data(shadow).map(|data| data.host) else {
-                break;
+        s.page.doc.flush_slot_assignments();
+        s.page.ensure_layout();
+        let hits = s.page.layout.hit_test_stack(PhysicalPoint { x, y });
+        for hit in hits {
+            let Some(node) = hit.node_id else {
+                continue;
             };
-            element = host;
+            if let Some(element) = scoped_hit_element(&s.page, node, None) {
+                return Some(element);
+            }
         }
-        Some(element)
+        None
     });
     Ok(wrap_opt(vm, found))
 }
@@ -417,18 +462,18 @@ pub(super) fn doc_elements_from_point(
     let x = arg_f64(vm, host, args, 0) as f32;
     let y = arg_f64(vm, host, args, 1) as f32;
     let nodes = with_state_mut(|s| {
+        s.page.doc.flush_slot_assignments();
         s.page.ensure_layout();
         let mut out = Vec::new();
-        for hit in s.page.layout.hit_test_stack(PhysicalPoint { x, y }) {
-            let mut cur = hit.node_id;
-            while let Some(node) = cur {
-                if s.page.doc.is_element(node) {
-                    if !out.contains(&node) {
-                        out.push(node);
-                    }
-                    break;
-                }
-                cur = s.page.parent_node(node);
+        let hits = s.page.layout.hit_test_stack(PhysicalPoint { x, y });
+        for hit in hits {
+            let Some(start) = hit.node_id else {
+                continue;
+            };
+            if let Some(node) = scoped_hit_element(&s.page, start, None)
+                && !out.contains(&node)
+            {
+                out.push(node);
             }
         }
         out
@@ -471,6 +516,7 @@ pub(super) fn doc_open(
     }
     let url = with_state(|s| s.url.to_string());
     with_state_mut(|s| {
+        purge_document_state(s);
         s.page.load_html("", &url);
         s.strings.clear_interned_cache();
         let root = s.page.document_root();
@@ -534,6 +580,7 @@ pub(super) fn doc_write_impl(
         buf.push_str(&html);
         let url = with_state(|s| s.url.to_string());
         with_state_mut(|s| {
+            purge_document_state(s);
             s.page.load_html(&buf, &url);
             s.strings.clear_interned_cache();
             let root = s.page.document_root();
@@ -729,6 +776,7 @@ pub(super) fn doc_close(
         if !buf.is_empty() && !flushed {
             let url = with_state(|s| s.url.to_string());
             with_state_mut(|s| {
+                purge_document_state(s);
                 s.page.load_html(&buf, &url);
                 s.strings.clear_interned_cache();
                 let root = s.page.document_root();

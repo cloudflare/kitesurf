@@ -1,3 +1,4 @@
+load("@aspect_rules_js//js:defs.bzl", "js_library")
 load("@rules_rust//rust:defs.bzl", "rust_library", "rust_shared_library", "rust_test")
 load("//bazel:executors.bzl", "RUST", "RUST_LTO")
 load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_nesting_test")
@@ -170,7 +171,7 @@ filegroup(
     visibility = ["//visibility:public"],
 )
 
-filegroup(
+js_library(
     name = "webidl_rust_generated",
     srcs = [
         "src/idl/gaps.json",

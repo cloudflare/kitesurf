@@ -4,6 +4,7 @@
 
 //! Canvas 2D vector surface: state stack, paths, gradients, replay and bindings.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::f64::consts::{PI, TAU};
 use std::rc::Rc;
@@ -15,9 +16,9 @@ use wave_dom::{Damage, NodeId};
 use wave_layout::geometry::PhysicalRect;
 use wave_paint::{ClipShape, GradientStop, PaintSink, Rgba8};
 use wind::error::JsError;
-use wind::host::HostHooks;
-use wind::value::Value;
-use wind::vm::{NativeFnPtr, Vm, get_element, set_element};
+use wind::host::{HostHooks, PropDesc};
+use wind::value::{ObjectId, Value};
+use wind::vm::{Vm, get_element, set_element};
 
 use crate::dom_bindings::helpers::{
     arg, arg_f64, arg_str, ctor_illegal, declare_hidden_proto, element_tag, f64_of, get_internal,
@@ -25,8 +26,8 @@ use crate::dom_bindings::helpers::{
     make_plain_object_with_proto, set_internal, str_of, str_value, throw_dom_exception,
 };
 use crate::state::{
-    WaveWindState, install_accessor, install_ctor, install_method, make_js_array, make_proto,
-    type_error, with_state, with_state_mut,
+    WaveWindState, install_ctor, install_method, make_js_array, make_proto, type_error, with_state,
+    with_state_mut,
 };
 use crate::traits::WaveElement;
 use crate::wind_interface;
@@ -518,25 +519,25 @@ struct DrawState {
     line_dash: Vec<f64>,
     line_dash_offset: f64,
     global_alpha: f64,
-    global_composite_operation: String,
-    font: String,
-    text_align: String,
-    text_baseline: String,
-    direction: String,
+    global_composite_operation: Cow<'static, str>,
+    font: Cow<'static, str>,
+    text_align: Cow<'static, str>,
+    text_baseline: Cow<'static, str>,
+    direction: Cow<'static, str>,
     shadow_blur: f64,
-    shadow_color: String,
+    shadow_color: Cow<'static, str>,
     shadow_offset_x: f64,
     shadow_offset_y: f64,
     image_smoothing_enabled: bool,
-    image_smoothing_quality: String,
-    filter: String,
-    letter_spacing: String,
-    word_spacing: String,
-    font_kerning: String,
-    font_stretch: String,
-    font_variant_caps: String,
-    text_rendering: String,
-    lang: String,
+    image_smoothing_quality: Cow<'static, str>,
+    filter: Cow<'static, str>,
+    letter_spacing: Cow<'static, str>,
+    word_spacing: Cow<'static, str>,
+    font_kerning: Cow<'static, str>,
+    font_stretch: Cow<'static, str>,
+    font_variant_caps: Cow<'static, str>,
+    text_rendering: Cow<'static, str>,
+    lang: Cow<'static, str>,
     transform: [f64; 6],
     clip_depth: usize,
 }
@@ -553,25 +554,25 @@ impl Default for DrawState {
             line_dash: Vec::new(),
             line_dash_offset: 0.0,
             global_alpha: 1.0,
-            global_composite_operation: "source-over".to_owned(),
-            font: "10px sans-serif".to_owned(),
-            text_align: "start".to_owned(),
-            text_baseline: "alphabetic".to_owned(),
-            direction: "ltr".to_owned(),
+            global_composite_operation: Cow::Borrowed("source-over"),
+            font: Cow::Borrowed("10px sans-serif"),
+            text_align: Cow::Borrowed("start"),
+            text_baseline: Cow::Borrowed("alphabetic"),
+            direction: Cow::Borrowed("ltr"),
             shadow_blur: 0.0,
-            shadow_color: "rgba(0, 0, 0, 0)".to_owned(),
+            shadow_color: Cow::Borrowed("rgba(0, 0, 0, 0)"),
             shadow_offset_x: 0.0,
             shadow_offset_y: 0.0,
             image_smoothing_enabled: true,
-            image_smoothing_quality: "low".to_owned(),
-            filter: "none".to_owned(),
-            letter_spacing: "0px".to_owned(),
-            word_spacing: "0px".to_owned(),
-            font_kerning: "auto".to_owned(),
-            font_stretch: "normal".to_owned(),
-            font_variant_caps: "normal".to_owned(),
-            text_rendering: "auto".to_owned(),
-            lang: String::new(),
+            image_smoothing_quality: Cow::Borrowed("low"),
+            filter: Cow::Borrowed("none"),
+            letter_spacing: Cow::Borrowed("0px"),
+            word_spacing: Cow::Borrowed("0px"),
+            font_kerning: Cow::Borrowed("auto"),
+            font_stretch: Cow::Borrowed("normal"),
+            font_variant_caps: Cow::Borrowed("normal"),
+            text_rendering: Cow::Borrowed("auto"),
+            lang: Cow::Borrowed(""),
             transform: IDENTITY,
             clip_depth: 0,
         }
@@ -3381,11 +3382,11 @@ macro_rules! ctx_str_prop {
             let raw = read_context_raw(vm, host, this)?;
             let value = CANVAS_STORE.with(|cell| {
                 cell.borrow().get(&raw).map_or_else(
-                    || $default.to_owned(),
+                    || Cow::Borrowed($default),
                     |surface| surface.state.$field.clone(),
                 )
             });
-            Ok(str_value(vm, &value))
+            Ok(str_value(vm, value.as_ref()))
         }
         fn $set(
             vm: &mut Vm,
@@ -3395,7 +3396,7 @@ macro_rules! ctx_str_prop {
         ) -> Result<Value, JsError> {
             let raw = read_context_raw(vm, host, this)?;
             let value = str_of(vm, host, arg(args, 0));
-            with_surface_mut(raw, |surface| surface.state.$field = value);
+            with_surface_mut(raw, |surface| surface.state.$field = Cow::Owned(value));
             Ok(Value::UNDEFINED)
         }
     };
@@ -3412,11 +3413,11 @@ macro_rules! ctx_enum_prop {
             let raw = read_context_raw(vm, host, this)?;
             let value = CANVAS_STORE.with(|cell| {
                 cell.borrow().get(&raw).map_or_else(
-                    || $default.to_owned(),
+                    || Cow::Borrowed($default),
                     |surface| surface.state.$field.clone(),
                 )
             });
-            Ok(str_value(vm, &value))
+            Ok(str_value(vm, value.as_ref()))
         }
         fn $set(
             vm: &mut Vm,
@@ -3427,8 +3428,9 @@ macro_rules! ctx_enum_prop {
             let raw = read_context_raw(vm, host, this)?;
             let value = str_of(vm, host, arg(args, 0)).to_ascii_lowercase();
             if let Some(normalized) = ($normalize)(value) {
+                let normalized: &'static str = normalized;
                 with_surface_mut(raw, |surface| {
-                    surface.state.$field = normalized.to_owned();
+                    surface.state.$field = Cow::Borrowed(normalized);
                 });
             }
             Ok(Value::UNDEFINED)
@@ -4762,13 +4764,13 @@ fn draw_canvas_text(
         return Ok(Value::UNDEFINED);
     }
     let state = surface_state(raw);
-    let size = parse_font_size(&state.font);
-    let letter = parse_css_px(&state.letter_spacing);
-    let word = parse_css_px(&state.word_spacing);
+    let size = parse_font_size(state.font.as_ref());
+    let letter = parse_css_px(state.letter_spacing.as_ref());
+    let word = parse_css_px(state.word_spacing.as_ref());
     let width = measure_text_width(&text, size, letter, word);
-    let rtl = state.direction == "rtl";
-    let tx = x + text_align_shift(&state.text_align, width, rtl);
-    let ty = y + text_baseline_shift(&state.text_baseline, size);
+    let rtl = state.direction.as_ref() == "rtl";
+    let tx = x + text_align_shift(state.text_align.as_ref(), width, rtl);
+    let ty = y + text_baseline_shift(state.text_baseline.as_ref(), size);
     let style = if stroke {
         &state.stroke_style
     } else {
@@ -4830,9 +4832,9 @@ fn context_measure_text(
     let raw = read_context_raw(vm, host, this)?;
     let text = arg_str(vm, host, args, 0);
     let state = surface_state(raw);
-    let size = parse_font_size(&state.font);
-    let letter = parse_css_px(&state.letter_spacing);
-    let word = parse_css_px(&state.word_spacing);
+    let size = parse_font_size(state.font.as_ref());
+    let letter = parse_css_px(state.letter_spacing.as_ref());
+    let word = parse_css_px(state.word_spacing.as_ref());
     let width = measure_text_width(&text, size, letter, word);
     let ascent = size * 0.8;
     let descent = size * 0.2;
@@ -5763,94 +5765,50 @@ imagedata_getter!(imagedata_color_space_get, "colorSpace");
 // DOMMatrix / DOMMatrixReadOnly bindings
 // ---------------------------------------------------------------------------
 
-macro_rules! matrix_getter {
-    ($fn_name:ident, $value:expr) => {
-        fn $fn_name(
-            vm: &mut Vm,
-            host: &mut dyn HostHooks<Vm>,
-            this: Value,
-            _args: &[Value],
-        ) -> Result<Value, JsError> {
-            let m = matrix_this(vm, host, this)?;
-            let getter: fn([f64; 6]) -> f64 = $value;
-            Ok(Value::from_number(getter(m)))
-        }
-    };
-}
-
-macro_rules! matrix_setter {
-    ($fn_name:ident, $index:expr) => {
-        fn $fn_name(
-            vm: &mut Vm,
-            host: &mut dyn HostHooks<Vm>,
-            this: Value,
-            args: &[Value],
-        ) -> Result<Value, JsError> {
-            let mut m = matrix_this(vm, host, this)?;
-            let value = arg_f64(vm, host, args, 0);
-            if value.is_finite() {
-                m[$index] = value;
-                write_matrix_this(vm, host, this, m);
-            }
-            Ok(Value::UNDEFINED)
-        }
-    };
-}
-
-matrix_getter!(matrix_get_a, |m| m[0]);
-matrix_getter!(matrix_get_b, |m| m[1]);
-matrix_getter!(matrix_get_c, |m| m[2]);
-matrix_getter!(matrix_get_d, |m| m[3]);
-matrix_getter!(matrix_get_e, |m| m[4]);
-matrix_getter!(matrix_get_f, |m| m[5]);
-matrix_getter!(matrix_get_m11, |m| m[0]);
-matrix_getter!(matrix_get_m12, |m| m[1]);
-matrix_getter!(matrix_get_m13, |_| 0.0);
-matrix_getter!(matrix_get_m14, |_| 0.0);
-matrix_getter!(matrix_get_m21, |m| m[2]);
-matrix_getter!(matrix_get_m22, |m| m[3]);
-matrix_getter!(matrix_get_m23, |_| 0.0);
-matrix_getter!(matrix_get_m24, |_| 0.0);
-matrix_getter!(matrix_get_m31, |_| 0.0);
-matrix_getter!(matrix_get_m32, |_| 0.0);
-matrix_getter!(matrix_get_m33, |_| 1.0);
-matrix_getter!(matrix_get_m34, |_| 0.0);
-matrix_getter!(matrix_get_m41, |m| m[4]);
-matrix_getter!(matrix_get_m42, |m| m[5]);
-matrix_getter!(matrix_get_m43, |_| 0.0);
-matrix_getter!(matrix_get_m44, |_| 1.0);
-matrix_setter!(matrix_set_a, 0);
-matrix_setter!(matrix_set_b, 1);
-matrix_setter!(matrix_set_c, 2);
-matrix_setter!(matrix_set_d, 3);
-matrix_setter!(matrix_set_e, 4);
-matrix_setter!(matrix_set_f, 5);
-matrix_setter!(matrix_set_m11, 0);
-matrix_setter!(matrix_set_m12, 1);
-matrix_setter!(matrix_set_m21, 2);
-matrix_setter!(matrix_set_m22, 3);
-matrix_setter!(matrix_set_m41, 4);
-matrix_setter!(matrix_set_m42, 5);
-
-fn matrix_is2d_get(
-    _vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    _args: &[Value],
-) -> Result<Value, JsError> {
-    Ok(Value::TRUE)
-}
-
-fn matrix_is_identity_get(
+fn matrix_axis_get(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
     _args: &[Value],
+    magic: u16,
 ) -> Result<Value, JsError> {
+    if magic == 22 {
+        return Ok(Value::TRUE);
+    }
     let m = matrix_this(vm, host, this)?;
-    let identity =
-        m[0] == 1.0 && m[1] == 0.0 && m[2] == 0.0 && m[3] == 1.0 && m[4] == 0.0 && m[5] == 0.0;
-    Ok(if identity { Value::TRUE } else { Value::FALSE })
+    if magic == 23 {
+        let identity =
+            m[0] == 1.0 && m[1] == 0.0 && m[2] == 0.0 && m[3] == 1.0 && m[4] == 0.0 && m[5] == 0.0;
+        return Ok(if identity { Value::TRUE } else { Value::FALSE });
+    }
+    let value = match magic {
+        0 | 6 => m[0],
+        1 | 7 => m[1],
+        2 | 10 => m[2],
+        3 | 11 => m[3],
+        4 | 18 => m[4],
+        5 | 19 => m[5],
+        16 | 21 => 1.0,
+        _ => 0.0,
+    };
+    Ok(Value::from_number(value))
+}
+
+fn matrix_axis_set(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    magic: u16,
+) -> Result<Value, JsError> {
+    let slot = usize::from(magic).min(5);
+    let mut m = matrix_this(vm, host, this)?;
+    let value = arg_f64(vm, host, args, 0);
+    if value.is_finite() {
+        m[slot] = value;
+        write_matrix_this(vm, host, this, m);
+    }
+    Ok(Value::UNDEFINED)
 }
 
 fn opt_arg_f64(
@@ -6387,6 +6345,26 @@ fn install_pattern_proto(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_pattern_proto_entries(vm, host, proto);
 }
 
+fn install_matrix_axis_prop(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: ObjectId,
+    name: &str,
+    get: Value,
+    set: Option<Value>,
+) {
+    let key = crate::strings::intern_js_str(vm, name);
+    let desc = PropDesc {
+        value: None,
+        writable: None,
+        get: Some(get),
+        set,
+        enumerable: Some(true),
+        configurable: Some(true),
+    };
+    let _ = wind::vm::define_own_property(vm, host, Value::from_object(target), key, &desc);
+}
+
 fn install_matrix_protos(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let readonly = make_proto(vm, None);
     let mutable = make_proto(vm, Some(readonly));
@@ -6394,51 +6372,58 @@ fn install_matrix_protos(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     declare_hidden_proto(vm, "__ks_dommatrix_proto", mutable);
     install_to_string_tag(vm, host, readonly, "DOMMatrixReadOnly");
     install_to_string_tag(vm, host, mutable, "DOMMatrix");
-    let readonly_axes: &[(&str, NativeFnPtr)] = &[
-        ("a", matrix_get_a),
-        ("b", matrix_get_b),
-        ("c", matrix_get_c),
-        ("d", matrix_get_d),
-        ("e", matrix_get_e),
-        ("f", matrix_get_f),
-        ("m11", matrix_get_m11),
-        ("m12", matrix_get_m12),
-        ("m13", matrix_get_m13),
-        ("m14", matrix_get_m14),
-        ("m21", matrix_get_m21),
-        ("m22", matrix_get_m22),
-        ("m23", matrix_get_m23),
-        ("m24", matrix_get_m24),
-        ("m31", matrix_get_m31),
-        ("m32", matrix_get_m32),
-        ("m33", matrix_get_m33),
-        ("m34", matrix_get_m34),
-        ("m41", matrix_get_m41),
-        ("m42", matrix_get_m42),
-        ("m43", matrix_get_m43),
-        ("m44", matrix_get_m44),
-        ("is2D", matrix_is2d_get),
-        ("isIdentity", matrix_is_identity_get),
+    let readonly_axes: &[(&str, u16)] = &[
+        ("a", 0),
+        ("b", 1),
+        ("c", 2),
+        ("d", 3),
+        ("e", 4),
+        ("f", 5),
+        ("m11", 6),
+        ("m12", 7),
+        ("m13", 8),
+        ("m14", 9),
+        ("m21", 10),
+        ("m22", 11),
+        ("m23", 12),
+        ("m24", 13),
+        ("m31", 14),
+        ("m32", 15),
+        ("m33", 16),
+        ("m34", 17),
+        ("m41", 18),
+        ("m42", 19),
+        ("m43", 20),
+        ("m44", 21),
+        ("is2D", 22),
+        ("isIdentity", 23),
     ];
-    for &(name, getter) in readonly_axes {
-        install_accessor(vm, host, readonly, name, Some(getter), None);
+    let mut axis_getters: Vec<Value> = Vec::with_capacity(readonly_axes.len());
+    for &(name, axis) in readonly_axes {
+        let atom = vm.intern(name);
+        let getter = vm.register_magic_native(atom, matrix_axis_get, axis);
+        install_matrix_axis_prop(vm, host, readonly, name, getter, None);
+        axis_getters.push(getter);
     }
-    let mutable_axes: &[(&str, NativeFnPtr, NativeFnPtr)] = &[
-        ("a", matrix_get_a, matrix_set_a),
-        ("b", matrix_get_b, matrix_set_b),
-        ("c", matrix_get_c, matrix_set_c),
-        ("d", matrix_get_d, matrix_set_d),
-        ("e", matrix_get_e, matrix_set_e),
-        ("f", matrix_get_f, matrix_set_f),
-        ("m11", matrix_get_m11, matrix_set_m11),
-        ("m12", matrix_get_m12, matrix_set_m12),
-        ("m21", matrix_get_m21, matrix_set_m21),
-        ("m22", matrix_get_m22, matrix_set_m22),
-        ("m41", matrix_get_m41, matrix_set_m41),
-        ("m42", matrix_get_m42, matrix_set_m42),
+    let mutable_axes: &[(&str, u16, u16)] = &[
+        ("a", 0, 0),
+        ("b", 1, 1),
+        ("c", 2, 2),
+        ("d", 3, 3),
+        ("e", 4, 4),
+        ("f", 5, 5),
+        ("m11", 6, 0),
+        ("m12", 7, 1),
+        ("m21", 10, 2),
+        ("m22", 11, 3),
+        ("m41", 18, 4),
+        ("m42", 19, 5),
     ];
-    for &(name, getter, setter) in mutable_axes {
-        install_accessor(vm, host, mutable, name, Some(getter), Some(setter));
+    for &(name, axis, slot) in mutable_axes {
+        let getter = axis_getters[usize::from(axis)];
+        let atom = vm.intern(name);
+        let setter = vm.register_magic_native(atom, matrix_axis_set, slot);
+        install_matrix_axis_prop(vm, host, mutable, name, getter, Some(setter));
     }
     install_dommatrix_readonly_entries(vm, host, readonly);
     install_dommatrix_entries(vm, host, mutable);

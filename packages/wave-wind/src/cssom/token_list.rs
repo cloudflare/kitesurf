@@ -14,12 +14,15 @@ use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::Vm;
 
+use crate::binding_macros::{FromJs, IntoJs, from_js_arg};
+use crate::idl::BindingContext;
+use crate::idl::types::DomTokenListIdl;
 use crate::state::{WaveWindState, type_error, with_state, with_state_mut};
-use crate::strings::{intern_js_str, with_js_str};
+use crate::strings::intern_js_str;
 use crate::traits::WaveElement;
 use crate::wind_interface;
 
-use super::helpers::{REL_TOKENS, arg_i32, arg_str, is_truthy, throw_dom_exception, token_target};
+use super::helpers::{REL_TOKENS, throw_dom_exception, token_target};
 
 fn parse_token_list_value(value: &str) -> Vec<String> {
     let mut tokens = Vec::new();
@@ -134,6 +137,163 @@ fn token_list_update(node: NodeId, attr: &'static str, tokens: &[String]) {
     });
     crate::observers::notify_attribute(node, attr, old);
 }
+
+/// Zero-heap receiver for the generated `DOMTokenListIdl` trait.
+struct DomTokenListBinding<'a> {
+    ctx: BindingContext<'a>,
+    node: NodeId,
+    attr: &'static str,
+}
+
+#[allow(non_snake_case)]
+impl DomTokenListIdl for DomTokenListBinding<'_> {
+    fn length(&self) -> Result<u32, JsError> {
+        Ok(token_list_read(self.node, self.attr).len() as u32)
+    }
+
+    fn item(&self, index: u32) -> Result<Option<String>, JsError> {
+        Ok(token_list_read(self.node, self.attr)
+            .get(index as usize)
+            .cloned())
+    }
+
+    fn contains(&self, token: String) -> Result<bool, JsError> {
+        Ok(token_list_read(self.node, self.attr)
+            .iter()
+            .any(|t| t == &token))
+    }
+
+    fn add(&self, tokens: &[String]) -> Result<(), JsError> {
+        self.ctx.with(|vm, host| {
+            for token in tokens {
+                validate_token(vm, host, token)?;
+            }
+            let mut existing = token_list_read(self.node, self.attr);
+            for token in tokens {
+                if !existing.iter().any(|t| t == token) {
+                    existing.push(token.clone());
+                }
+            }
+            token_list_update(self.node, self.attr, &existing);
+            Ok(())
+        })
+    }
+
+    fn remove(&self, tokens: &[String]) -> Result<(), JsError> {
+        self.ctx.with(|vm, host| {
+            for token in tokens {
+                validate_token(vm, host, token)?;
+            }
+            let attr_present = with_state(|s| {
+                s.page
+                    .get_attribute(self.node, &LocalName::from(self.attr))
+                    .is_some()
+            });
+            let existing = token_list_read(self.node, self.attr);
+            let next: Vec<String> = existing
+                .into_iter()
+                .filter(|token| !tokens.iter().any(|r| r == token))
+                .collect();
+            if attr_present || !next.is_empty() {
+                token_list_update(self.node, self.attr, &next);
+            }
+            Ok(())
+        })
+    }
+
+    fn toggle(&self, token: String, force: Option<bool>) -> Result<bool, JsError> {
+        self.ctx.with(|vm, host| {
+            validate_token(vm, host, &token)?;
+            let mut tokens = token_list_read(self.node, self.attr);
+            let present = tokens.contains(&token);
+            let result = match force {
+                Some(force) => {
+                    if force {
+                        if !present {
+                            tokens.push(token);
+                            token_list_update(self.node, self.attr, &tokens);
+                        }
+                        true
+                    } else {
+                        if present {
+                            tokens.retain(|t| t != &token);
+                            token_list_update(self.node, self.attr, &tokens);
+                        }
+                        false
+                    }
+                }
+                None => {
+                    if present {
+                        tokens.retain(|t| t != &token);
+                        token_list_update(self.node, self.attr, &tokens);
+                        false
+                    } else {
+                        tokens.push(token);
+                        token_list_update(self.node, self.attr, &tokens);
+                        true
+                    }
+                }
+            };
+            Ok(result)
+        })
+    }
+
+    fn replace(&self, token: String, newToken: String) -> Result<bool, JsError> {
+        self.ctx.with(|vm, host| {
+            validate_replace_tokens(vm, host, &token, &newToken)?;
+            let mut tokens = token_list_read(self.node, self.attr);
+            let Some(position) = tokens.iter().position(|t| t == &token) else {
+                return Ok(false);
+            };
+            // `replace` moves `old_token` to `new_token` only when `new_token` is absent; an
+            // existing `new_token` keeps its earlier position and `old_token` is removed.
+            if tokens.iter().any(|t| t == &newToken) {
+                tokens.remove(position);
+            } else {
+                tokens[position] = newToken;
+            }
+            token_list_update(self.node, self.attr, &tokens);
+            Ok(true)
+        })
+    }
+
+    fn supports(&self, token: String) -> Result<bool, JsError> {
+        if self.attr == "class" {
+            return Err(type_error("DOMTokenList has no supported tokens."));
+        }
+        let token = token.to_ascii_lowercase();
+        Ok(REL_TOKENS.iter().any(|known| *known == token))
+    }
+
+    fn value(&self) -> Result<String, JsError> {
+        Ok(with_state(|s| {
+            s.page
+                .get_attribute(self.node, &LocalName::from(self.attr))
+                .map(|(_, value)| value.to_owned())
+                .unwrap_or_default()
+        }))
+    }
+
+    fn set_value(&self, value: String) -> Result<(), JsError> {
+        let old = with_state(|s| {
+            s.page
+                .get_attribute(self.node, &LocalName::from(self.attr))
+                .map(|(_, value)| value.to_owned())
+        });
+        with_state_mut(|s| {
+            let _ = s
+                .page
+                .set_attribute(self.node, LocalName::from(self.attr), &value);
+        });
+        crate::observers::notify_attribute(self.node, self.attr, old);
+        Ok(())
+    }
+
+    fn toString(&self) -> Result<String, JsError> {
+        self.value()
+    }
+}
+
 fn js_dom_token_list_ctor(
     _vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -145,81 +305,95 @@ fn js_dom_token_list_ctor(
 
 fn js_token_list_value_get(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let (node, attr) = token_target(vm, this)?;
-    let value = with_state(|s| {
-        s.page
-            .get_attribute(node, &LocalName::from(attr))
-            .map(|(_, value)| value.to_owned())
-            .unwrap_or_default()
-    });
-    Ok(intern_js_str(vm, &value))
+    let value = {
+        let binding = DomTokenListBinding {
+            ctx: BindingContext::new(vm, host),
+            node,
+            attr,
+        };
+        <DomTokenListBinding as DomTokenListIdl>::value(&binding)?
+    };
+    value.into_js(vm, host)
 }
 
 fn js_token_list_value_set(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
     let (node, attr) = token_target(vm, this)?;
-    let value = arg_str(vm, args, 0);
-    let old = with_state(|s| {
-        s.page
-            .get_attribute(node, &LocalName::from(attr))
-            .map(|(_, value)| value.to_owned())
-    });
-    with_state_mut(|s| {
-        let _ = s.page.set_attribute(node, LocalName::from(attr), &value);
-    });
-    crate::observers::notify_attribute(node, attr, old);
+    let value: String = from_js_arg(vm, host, args, 0)?;
+    {
+        let binding = DomTokenListBinding {
+            ctx: BindingContext::new(vm, host),
+            node,
+            attr,
+        };
+        <DomTokenListBinding as DomTokenListIdl>::set_value(&binding, value)?;
+    }
     Ok(Value::UNDEFINED)
 }
 
 fn js_token_list_length_get(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let (node, attr) = token_target(vm, this)?;
-    let len = token_list_read(node, attr).len();
-    Ok(Value::from_i32(len as i32))
+    let length = {
+        let binding = DomTokenListBinding {
+            ctx: BindingContext::new(vm, host),
+            node,
+            attr,
+        };
+        <DomTokenListBinding as DomTokenListIdl>::length(&binding)?
+    };
+    length.into_js(vm, host)
 }
 
 fn js_token_list_item(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
     let (node, attr) = token_target(vm, this)?;
-    let index = arg_i32(vm, args, 0, 0);
-    if index < 0 {
-        return Ok(Value::NULL);
-    }
-    let tokens = token_list_read(node, attr);
-    Ok(match tokens.get(index as usize) {
-        Some(token) => intern_js_str(vm, token),
-        None => Value::NULL,
-    })
+    let index: u32 = from_js_arg(vm, host, args, 0)?;
+    let value = {
+        let binding = DomTokenListBinding {
+            ctx: BindingContext::new(vm, host),
+            node,
+            attr,
+        };
+        <DomTokenListBinding as DomTokenListIdl>::item(&binding, index)?
+    };
+    value.into_js(vm, host)
 }
 
 fn js_token_list_contains(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
     let (node, attr) = token_target(vm, this)?;
-    let token = arg_str(vm, args, 0);
-    let contains = token_list_read(node, attr)
-        .iter()
-        .any(|t| t == token.as_str());
-    Ok(if contains { Value::TRUE } else { Value::FALSE })
+    let token: String = from_js_arg(vm, host, args, 0)?;
+    let contains = {
+        let binding = DomTokenListBinding {
+            ctx: BindingContext::new(vm, host),
+            node,
+            attr,
+        };
+        <DomTokenListBinding as DomTokenListIdl>::contains(&binding, token)?
+    };
+    contains.into_js(vm, host)
 }
 
 fn js_token_list_add(
@@ -229,15 +403,18 @@ fn js_token_list_add(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let (node, attr) = token_target(vm, this)?;
-    let mut tokens = token_list_read(node, attr);
-    for value in args {
-        let token = with_js_str(vm, *value, |s| s.to_owned());
-        validate_token(vm, host, &token)?;
-        if !tokens.iter().any(|t| t == &token) {
-            tokens.push(token);
-        }
+    let tokens = args
+        .iter()
+        .map(|value| String::from_js(vm, host, *value))
+        .collect::<Result<Vec<_>, _>>()?;
+    {
+        let binding = DomTokenListBinding {
+            ctx: BindingContext::new(vm, host),
+            node,
+            attr,
+        };
+        <DomTokenListBinding as DomTokenListIdl>::add(&binding, &tokens)?;
     }
-    token_list_update(node, attr, &tokens);
     Ok(Value::UNDEFINED)
 }
 
@@ -248,20 +425,17 @@ fn js_token_list_remove(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let (node, attr) = token_target(vm, this)?;
-    let mut requested = Vec::with_capacity(args.len());
-    for value in args {
-        let token = with_js_str(vm, *value, |s| s.to_owned());
-        validate_token(vm, host, &token)?;
-        requested.push(token);
-    }
-    let attr_present = with_state(|s| s.page.get_attribute(node, &LocalName::from(attr)).is_some());
-    let tokens = token_list_read(node, attr);
-    let next: Vec<String> = tokens
-        .into_iter()
-        .filter(|token| !requested.iter().any(|r| r == token))
-        .collect();
-    if attr_present || !next.is_empty() {
-        token_list_update(node, attr, &next);
+    let tokens = args
+        .iter()
+        .map(|value| String::from_js(vm, host, *value))
+        .collect::<Result<Vec<_>, _>>()?;
+    {
+        let binding = DomTokenListBinding {
+            ctx: BindingContext::new(vm, host),
+            node,
+            attr,
+        };
+        <DomTokenListBinding as DomTokenListIdl>::remove(&binding, &tokens)?;
     }
     Ok(Value::UNDEFINED)
 }
@@ -273,41 +447,20 @@ fn js_token_list_toggle(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let (node, attr) = token_target(vm, this)?;
-    let token = arg_str(vm, args, 0);
-    validate_token(vm, host, &token)?;
-    let force = args.get(1).copied().filter(|value| !value.is_undefined());
-    let mut tokens = token_list_read(node, attr);
-    let present = tokens.contains(&token);
-    let result = match force {
-        Some(value) => {
-            let force = is_truthy(value);
-            if force {
-                if !present {
-                    tokens.push(token);
-                    token_list_update(node, attr, &tokens);
-                }
-                true
-            } else {
-                if present {
-                    tokens.retain(|t| *t != token);
-                    token_list_update(node, attr, &tokens);
-                }
-                false
-            }
-        }
-        None => {
-            if present {
-                tokens.retain(|t| *t != token);
-                token_list_update(node, attr, &tokens);
-                false
-            } else {
-                tokens.push(token);
-                token_list_update(node, attr, &tokens);
-                true
-            }
-        }
+    let token: String = from_js_arg(vm, host, args, 0)?;
+    let force = match args.get(1).copied() {
+        Some(value) if !value.is_undefined() => Some(bool::from_js(vm, host, value)?),
+        _ => None,
     };
-    Ok(if result { Value::TRUE } else { Value::FALSE })
+    let toggled = {
+        let binding = DomTokenListBinding {
+            ctx: BindingContext::new(vm, host),
+            node,
+            attr,
+        };
+        <DomTokenListBinding as DomTokenListIdl>::toggle(&binding, token, force)?
+    };
+    toggled.into_js(vm, host)
 }
 
 fn js_token_list_replace(
@@ -317,37 +470,36 @@ fn js_token_list_replace(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let (node, attr) = token_target(vm, this)?;
-    let old_token = arg_str(vm, args, 0);
-    let new_token = arg_str(vm, args, 1);
-    validate_replace_tokens(vm, host, &old_token, &new_token)?;
-    let mut tokens = token_list_read(node, attr);
-    let Some(position) = tokens.iter().position(|t| *t == old_token) else {
-        return Ok(Value::FALSE);
+    let old_token: String = from_js_arg(vm, host, args, 0)?;
+    let new_token: String = from_js_arg(vm, host, args, 1)?;
+    let replaced = {
+        let binding = DomTokenListBinding {
+            ctx: BindingContext::new(vm, host),
+            node,
+            attr,
+        };
+        <DomTokenListBinding as DomTokenListIdl>::replace(&binding, old_token, new_token)?
     };
-    // `replace` moves `old_token` to `new_token` only when `new_token` is absent; an existing
-    // `new_token` keeps its earlier position and `old_token` is removed.
-    if tokens.iter().any(|t| t == &new_token) {
-        tokens.remove(position);
-    } else {
-        tokens[position] = new_token;
-    }
-    token_list_update(node, attr, &tokens);
-    Ok(Value::TRUE)
+    replaced.into_js(vm, host)
 }
 
 fn js_token_list_supports(
     vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
+    host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let (_node, attr) = token_target(vm, this)?;
-    if attr == "class" {
-        return Err(type_error("DOMTokenList has no supported tokens."));
-    }
-    let token = arg_str(vm, args, 0).to_ascii_lowercase();
-    let supported = REL_TOKENS.iter().any(|known| *known == token);
-    Ok(if supported { Value::TRUE } else { Value::FALSE })
+    let (node, attr) = token_target(vm, this)?;
+    let token: String = from_js_arg(vm, host, args, 0)?;
+    let supported = {
+        let binding = DomTokenListBinding {
+            ctx: BindingContext::new(vm, host),
+            node,
+            attr,
+        };
+        <DomTokenListBinding as DomTokenListIdl>::supports(&binding, token)?
+    };
+    supported.into_js(vm, host)
 }
 
 fn js_token_list_for_each(
@@ -381,7 +533,16 @@ fn js_token_list_to_string(
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    js_token_list_value_get(vm, host, this, &[])
+    let (node, attr) = token_target(vm, this)?;
+    let value = {
+        let binding = DomTokenListBinding {
+            ctx: BindingContext::new(vm, host),
+            node,
+            attr,
+        };
+        <DomTokenListBinding as DomTokenListIdl>::toString(&binding)?
+    };
+    value.into_js(vm, host)
 }
 
 wind_interface! {

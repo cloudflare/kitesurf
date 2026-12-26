@@ -1693,6 +1693,9 @@ fn ensure_saved_global(
     }
 }
 
+/// Per-call Wind fuel budget: ample for page scripts, finite enough to unwind runaway loops.
+const EVAL_FUEL: u64 = 250_000_000;
+
 pub(super) fn cdp_runtime_evaluate(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
     let expression = require_str(params, "expression")?;
     let return_by_value = opt_bool(params, "returnByValue").unwrap_or(false);
@@ -1701,9 +1704,11 @@ pub(super) fn cdp_runtime_evaluate(engine: &mut crate::WaveWindEngine, params: &
     let _guard = StateGuard::enter(&engine.state);
     let vm = &mut engine.realm.vm;
     ensure_node_global(vm, &mut host);
+    vm.reset_fuel(EVAL_FUEL);
     let value = match vm.eval_source(expression, &mut host) {
         Ok(value) => value,
         Err(err) => {
+            vm.reset_fuel(u64::MAX);
             let response = exception_from_error(vm, &err);
             flush_pending_resources(engine, &mut host);
             return Ok(response);
@@ -1730,6 +1735,7 @@ pub(super) fn cdp_runtime_evaluate(engine: &mut crate::WaveWindEngine, params: &
             Err(failure) => Ok(await_exception(vm, &mut host, failure)),
         }
     });
+    vm.reset_fuel(u64::MAX);
     flush_pending_resources(engine, &mut host);
     outcome
 }
@@ -1750,12 +1756,17 @@ pub(super) fn cdp_runtime_call_function_on(
     let _guard = StateGuard::enter(&engine.state);
     let vm = &mut engine.realm.vm;
     ensure_node_global(vm, &mut host);
+    vm.reset_fuel(EVAL_FUEL);
     let wrapped = format!("({function_declaration})");
     let func = match vm.eval_source(&wrapped, &mut host) {
         Ok(value) => value,
-        Err(err) => return Ok(exception_from_error(vm, &err)),
+        Err(err) => {
+            vm.reset_fuel(u64::MAX);
+            return Ok(exception_from_error(vm, &err));
+        }
     };
     if !is_callable(&*vm, func) {
+        vm.reset_fuel(u64::MAX);
         return Ok(exception_result(
             "Function declaration did not evaluate to a function",
         ));
@@ -1808,6 +1819,7 @@ pub(super) fn cdp_runtime_call_function_on(
             Err(failure) => Ok(await_exception(vm, &mut host, failure)),
         }
     });
+    vm.reset_fuel(u64::MAX);
     flush_pending_resources(engine, &mut host);
     outcome
 }

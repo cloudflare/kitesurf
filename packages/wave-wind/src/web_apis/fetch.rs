@@ -296,54 +296,6 @@ fn hidden_bool(
     Ok(to_bool(vm, value))
 }
 
-fn is_cors_safelisted_response_header(name: &str) -> bool {
-    matches!(
-        name,
-        "cache-control"
-            | "content-language"
-            | "content-length"
-            | "content-type"
-            | "expires"
-            | "last-modified"
-            | "pragma"
-    )
-}
-
-fn cors_header_allowed(name: &str, tokens: &[String], expose_all: bool) -> bool {
-    if name == "set-cookie" || name == "set-cookie2" {
-        return false;
-    }
-    if expose_all || is_cors_safelisted_response_header(name) {
-        return true;
-    }
-    tokens.iter().any(|token| token == name)
-}
-
-fn filter_cors_pairs(
-    pairs: Vec<(String, String)>,
-    credentials_include: bool,
-) -> Vec<(String, String)> {
-    let expose = pairs
-        .iter()
-        .filter(|(k, _)| k.eq_ignore_ascii_case("access-control-expose-headers"))
-        .map(|(_, v)| v.clone())
-        .collect::<Vec<_>>()
-        .join(",");
-    let tokens: Vec<String> = expose
-        .split(',')
-        .map(|t| t.trim().to_ascii_lowercase())
-        .filter(|t| !t.is_empty())
-        .collect();
-    let expose_all = !credentials_include && tokens.iter().any(|t| t == "*");
-    pairs
-        .into_iter()
-        .filter(|(name, _)| {
-            let lower = name.to_ascii_lowercase();
-            cors_header_allowed(&lower, &tokens, expose_all)
-        })
-        .collect()
-}
-
 // Body helpers shared with XMLHttpRequest.
 
 const FORM_BOUNDARY: &str = "----kitesurfFormBoundary7MA4YWxkTrZu0gW";
@@ -1551,6 +1503,7 @@ fn finalize_opaque_response(
     define_prop(vm, host, obj, "status", Value::from_u32(0));
     define_str_prop(vm, host, obj, "statusText", "");
     define_prop(vm, host, obj, "ok", Value::FALSE);
+    define_str_prop(vm, host, obj, "url", "");
     let headers = new_headers_object(vm, host, &[])?;
     define_prop(vm, host, obj, "headers", Value::from_object(headers));
     define_prop(vm, host, obj, "redirected", Value::FALSE);
@@ -1558,23 +1511,6 @@ fn finalize_opaque_response(
     define_hidden(vm, host, obj, "__ks_body_bytes", empty);
     define_hidden(vm, host, obj, "__ks_body_null", Value::TRUE);
     Ok(Value::from_object(obj))
-}
-
-fn filter_response_cors_headers(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    obj: ObjectId,
-    credentials_include: bool,
-) -> Result<(), JsError> {
-    let headers_val = get_prop_named(vm, host, Value::from_object(obj), "headers")?;
-    let Some(headers_id) = headers_val.as_object() else {
-        return Ok(());
-    };
-    let pairs = headers_entries(vm, host, headers_id)?;
-    let filtered = filter_cors_pairs(pairs, credentials_include);
-    let new_headers = new_headers_object(vm, host, &filtered)?;
-    define_prop(vm, host, obj, "headers", Value::from_object(new_headers));
-    Ok(())
 }
 
 fn fetch_finalize_response(
@@ -1589,7 +1525,6 @@ fn fetch_finalize_response(
     };
     let response_type = arg_string(vm, host, args, 1)?;
     let fallback_url = arg_string(vm, host, args, 2)?;
-    let credentials_include = to_bool(vm, arg(args, 3));
     let method = arg_string(vm, host, args, 4)?;
     let existing_url = get_prop_str(vm, host, response, "url");
     let url = if existing_url.is_empty() {
@@ -1601,9 +1536,6 @@ fn fetch_finalize_response(
     define_str_prop(vm, host, obj, "type", &response_type);
     if response_type == "opaque" {
         return finalize_opaque_response(vm, host, obj);
-    }
-    if response_type == "cors" {
-        filter_response_cors_headers(vm, host, obj, credentials_include)?;
     }
     let status = get_prop_named(vm, host, response, "status")
         .ok()
@@ -1743,6 +1675,49 @@ fn fetch_init_string(
         return None;
     }
     value_to_string(vm, host, value).ok()
+}
+
+fn percent_decode_data_url(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(hi), Some(lo)) = (hi, lo) {
+                out.push((hi * 16 + lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+pub(super) fn data_url_response(resolved: &str) -> Option<(String, Vec<u8>)> {
+    let rest = resolved.strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    let mut mime = meta.to_owned();
+    let base64 = mime.to_ascii_lowercase().ends_with(";base64");
+    if base64 {
+        mime.truncate(mime.len() - ";base64".len());
+    }
+    if mime.is_empty() {
+        mime = "text/plain;charset=US-ASCII".to_owned();
+    } else if mime.starts_with(';') {
+        mime = format!("text/plain{mime}");
+    }
+    let decoded = percent_decode_data_url(payload);
+    let body = if base64 {
+        let text = String::from_utf8_lossy(&decoded);
+        crate::state::base64_decode(&text)
+    } else {
+        decoded
+    };
+    Some((mime, body))
 }
 
 fn fetch_blob_url(
@@ -1942,6 +1917,24 @@ pub(super) fn fetch_native(
             }
         }
     };
+    if resolved.starts_with("data:") {
+        let Some((content_type, bytes)) = data_url_response(&resolved) else {
+            let reason = type_error_value(vm, host, "Failed to fetch")?;
+            return promise_reject(vm, host, reason);
+        };
+        let null_body = method == "HEAD";
+        let headers = vec![("content-type".to_owned(), content_type)];
+        let meta = ResponseMeta {
+            url: clean_url(&resolved),
+            status: 200,
+            status_text: "OK",
+            response_type: "basic",
+            null_body,
+        };
+        let body = if null_body { Vec::new() } else { bytes };
+        let obj = new_response_object(vm, host, &meta, &headers, &body)?;
+        return promise_resolve(vm, host, Value::from_object(obj));
+    }
     if resolved.starts_with("blob:") {
         return fetch_blob_url(vm, host, &method, &resolved);
     }
@@ -1990,13 +1983,14 @@ pub(super) fn fetch_native(
         header_pairs.clear();
         body.clear();
     }
-    if response_type == "cors" {
-        header_pairs = filter_cors_pairs(header_pairs, credentials == "include");
-    }
     if null_body {
         body.clear();
     }
-    let response_url = clean_url(&resolved).to_owned();
+    let response_url = if response_type == "opaque" {
+        String::new()
+    } else {
+        clean_url(&resolved).to_owned()
+    };
     let meta = ResponseMeta {
         url: &response_url,
         status,
