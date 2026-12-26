@@ -348,22 +348,10 @@ pub(super) fn flush_mrt_rgba8_partial(
     }
 }
 
-/// Stores one `Rgba32F` pixel directly, adding the destination for additive blends.
-/// The `[f32; 4]` assignment lowers to one `v128.load`/`v128.store` pair on wasm.
+/// Writes one already-bounds-checked `Rgba32F` pixel chunk, adding the destination for
+/// additive blends. The `[f32; 4]` assignment lowers to one `v128.load`/`v128.store` pair.
 #[inline(always)]
-pub(super) fn store_f32_pixel(
-    floats: &mut [f32],
-    base: usize,
-    src: [f32; 4],
-    additive: bool,
-    force: bool,
-) {
-    let Some(dst) = floats.get_mut(base..base + 4) else {
-        return;
-    };
-    let Ok(dst) = <&mut [f32; 4]>::try_from(dst) else {
-        return;
-    };
+fn store_f32_chunk(dst: &mut [f32; 4], src: [f32; 4], additive: bool, force: bool) {
     let mut out = if additive {
         let cur = *dst;
         [
@@ -379,6 +367,24 @@ pub(super) fn store_f32_pixel(
         out[3] = 1.0;
     }
     *dst = out;
+}
+
+/// Stores one `Rgba32F` pixel directly, adding the destination for additive blends.
+#[inline(always)]
+pub(super) fn store_f32_pixel(
+    floats: &mut [f32],
+    base: usize,
+    src: [f32; 4],
+    additive: bool,
+    force: bool,
+) {
+    let Some(dst) = floats.get_mut(base..base + 4) else {
+        return;
+    };
+    let Ok(dst) = <&mut [f32; 4]>::try_from(dst) else {
+        return;
+    };
+    store_f32_chunk(dst, src, additive, force);
 }
 
 /// MRT untiled commit: reads the lane's outputs from the batch, outlined for clean codegen.
@@ -415,9 +421,10 @@ pub(super) fn write_pixel_mrt(
 
 impl<'a> Raster<'a> {
     /// Batched single-attachment `Rgba32F` flush: writes four pixels per quad straight
-    /// into the float plane, adding the destination for additive blends.
+    /// into the float plane, adding the destination for additive blends. Opaque and
+    /// additive blends are separate monomorphizations so the fast path stays branch-free.
     #[inline(never)]
-    pub(super) fn flush_f32_target_quads(&mut self, write_mask: u32, additive: bool) {
+    pub(super) fn flush_f32_target_quads<const ADDITIVE: bool>(&mut self, write_mask: u32) {
         if write_mask != 0 {
             self.target.samples_passed = true;
         }
@@ -444,6 +451,19 @@ impl<'a> Raster<'a> {
         {
             self.f32_fast_flushes += 1;
         }
+        let cap = width * height;
+        let (pixels, _) = floats.as_chunks_mut::<4>();
+        debug_assert_eq!(pixels.len(), cap, "float plane must match target size");
+        let Some(pixels) = pixels.get_mut(..cap) else {
+            return;
+        };
+        let mut depth_px: Option<&mut [f32]> = if write_depth {
+            let d = depth.as_deref_mut().and_then(|b| b.get_mut(..cap));
+            debug_assert!(d.is_some(), "depth plane must match target size");
+            d
+        } else {
+            None
+        };
         let batch = &*self.batch;
         for q in 0..batch.quads {
             let ql = q & QUAD_MASK;
@@ -468,39 +488,52 @@ impl<'a> Raster<'a> {
                 && (px0 as usize) + 1 < width
                 && (py0 as usize) + 1 < height
             {
-                let (pixels, _) = floats.as_chunks_mut::<4>();
                 let top = py0 as usize * width + px0 as usize;
                 let bot = top + width;
                 let [c0, c1, c2, c3] = Lane4::transpose4([sr, sg, sb, sa]);
-                if additive {
-                    if let Some([d0, d1]) = pixels.get_mut(top..top + 2) {
-                        let mut a = c0
-                            .add(Lane4::from_f32s(d0[0], d0[1], d0[2], d0[3]))
-                            .to_f32s();
-                        let mut b = c1
-                            .add(Lane4::from_f32s(d1[0], d1[1], d1[2], d1[3]))
-                            .to_f32s();
-                        if force {
-                            a[3] = 1.0;
-                            b[3] = 1.0;
-                        }
-                        *d0 = a;
-                        *d1 = b;
+                if ADDITIVE {
+                    let mut a = c0
+                        .add(Lane4::from_f32s(
+                            pixels[top][0],
+                            pixels[top][1],
+                            pixels[top][2],
+                            pixels[top][3],
+                        ))
+                        .to_f32s();
+                    let mut b = c1
+                        .add(Lane4::from_f32s(
+                            pixels[top + 1][0],
+                            pixels[top + 1][1],
+                            pixels[top + 1][2],
+                            pixels[top + 1][3],
+                        ))
+                        .to_f32s();
+                    let mut c = c2
+                        .add(Lane4::from_f32s(
+                            pixels[bot][0],
+                            pixels[bot][1],
+                            pixels[bot][2],
+                            pixels[bot][3],
+                        ))
+                        .to_f32s();
+                    let mut d = c3
+                        .add(Lane4::from_f32s(
+                            pixels[bot + 1][0],
+                            pixels[bot + 1][1],
+                            pixels[bot + 1][2],
+                            pixels[bot + 1][3],
+                        ))
+                        .to_f32s();
+                    if force {
+                        a[3] = 1.0;
+                        b[3] = 1.0;
+                        c[3] = 1.0;
+                        d[3] = 1.0;
                     }
-                    if let Some([d0, d1]) = pixels.get_mut(bot..bot + 2) {
-                        let mut a = c2
-                            .add(Lane4::from_f32s(d0[0], d0[1], d0[2], d0[3]))
-                            .to_f32s();
-                        let mut b = c3
-                            .add(Lane4::from_f32s(d1[0], d1[1], d1[2], d1[3]))
-                            .to_f32s();
-                        if force {
-                            a[3] = 1.0;
-                            b[3] = 1.0;
-                        }
-                        *d0 = a;
-                        *d1 = b;
-                    }
+                    pixels[top] = a;
+                    pixels[top + 1] = b;
+                    pixels[bot] = c;
+                    pixels[bot + 1] = d;
                 } else {
                     let mut p0 = c0.to_f32s();
                     let mut p1 = c1.to_f32s();
@@ -512,26 +545,16 @@ impl<'a> Raster<'a> {
                         p2[3] = 1.0;
                         p3[3] = 1.0;
                     }
-                    if let Some([d0, d1]) = pixels.get_mut(top..top + 2) {
-                        *d0 = p0;
-                        *d1 = p1;
-                    }
-                    if let Some([d0, d1]) = pixels.get_mut(bot..bot + 2) {
-                        *d0 = p2;
-                        *d1 = p3;
-                    }
+                    pixels[top] = p0;
+                    pixels[top + 1] = p1;
+                    pixels[bot] = p2;
+                    pixels[bot + 1] = p3;
                 }
-                if write_depth {
-                    if let Some(buf) = depth.as_mut() {
-                        if let Some([d0, d1]) = buf.get_mut(top..top + 2) {
-                            *d0 = zs[0];
-                            *d1 = zs[1];
-                        }
-                        if let Some([d0, d1]) = buf.get_mut(bot..bot + 2) {
-                            *d0 = zs[2];
-                            *d1 = zs[3];
-                        }
-                    }
+                if let Some(buf) = depth_px.as_deref_mut() {
+                    buf[top] = zs[0];
+                    buf[top + 1] = zs[1];
+                    buf[bot] = zs[2];
+                    buf[bot + 1] = zs[3];
                 }
                 continue;
             }
@@ -551,12 +574,12 @@ impl<'a> Raster<'a> {
                     lane_of(sb, li),
                     lane_of(sa, li),
                 ];
-                store_f32_pixel(floats, idx * 4, src, additive, force);
-                if write_depth {
-                    if let Some(buf) = depth.as_mut() {
-                        if let Some(slot) = buf.get_mut(idx) {
-                            *slot = *z;
-                        }
+                if let Some(dst) = pixels.get_mut(idx) {
+                    store_f32_chunk(dst, src, ADDITIVE, force);
+                }
+                if let Some(buf) = depth_px.as_deref_mut() {
+                    if let Some(slot) = buf.get_mut(idx) {
+                        *slot = *z;
                     }
                 }
             }

@@ -126,11 +126,11 @@ pub(super) fn cold_flush_mrt_frag_depth(r: &mut Raster<'_>, alive: u32, _early: 
 }
 
 pub(super) fn cold_flush_f32_opaque(r: &mut Raster<'_>, alive: u32, early: u32, _front: bool) {
-    r.flush_f32_target_quads(alive & early, false);
+    r.flush_f32_target_quads::<false>(alive & early);
 }
 
 pub(super) fn cold_flush_f32_additive(r: &mut Raster<'_>, alive: u32, early: u32, _front: bool) {
-    r.flush_f32_target_quads(alive & early, true);
+    r.flush_f32_target_quads::<true>(alive & early);
 }
 
 /// `0` = opaque, `1` = additive.
