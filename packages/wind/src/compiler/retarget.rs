@@ -59,6 +59,9 @@ impl FuncCtx {
             return true;
         }
         let numeric = op as u8;
+        let sub_imm = op == Opcode::UpdateNumeric
+            && (decode_imm8(word).unsigned_abs() >= 2
+                || (decode_imm8(word) != 0 && decode_b(word) != to));
         let allowed = numeric <= Opcode::Le as u8
             || matches!(
                 op,
@@ -70,7 +73,8 @@ impl FuncCtx {
                     | Opcode::GetElemAt
                     | Opcode::AddWrap
             )
-            || (Opcode::BitAndImm as u8..=Opcode::BinaryConst as u8).contains(&numeric);
+            || (Opcode::BitAndImm as u8..=Opcode::BinaryConst as u8).contains(&numeric)
+            || sub_imm;
         if !allowed || decode_a(word) != from {
             return false;
         }

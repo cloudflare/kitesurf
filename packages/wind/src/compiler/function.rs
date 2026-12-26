@@ -824,18 +824,7 @@ impl<'a> Compiler<'a> {
     #[inline(never)]
     #[optimize(size)]
     fn compile_expr_body_raw(&mut self, expr_body: ExprId, span: Span) -> Result<(), JsError> {
-        let mark = self.temp_mark();
-        if !self.try_compile_return_iter_result(expr_body, span)? {
-            if let Some(reg) = self.try_direct_local(expr_body)? {
-                self.emit_abx(Opcode::Return, reg, 0, span);
-            } else {
-                let dst = self.alloc_temp(span)?;
-                self.compile_expr_to(expr_body, dst)?;
-                self.emit_abx(Opcode::Return, dst, 0, span);
-            }
-        }
-        self.free_temps(mark);
-        Ok(())
+        self.compile_return_expr(expr_body, span)
     }
 
     #[inline(never)]

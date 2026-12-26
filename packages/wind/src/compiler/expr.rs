@@ -759,10 +759,7 @@ impl<'a> Compiler<'a> {
             if let Some(value) = self.const_expr_value(right) {
                 let mark = self.temp_mark();
                 let lreg = self.binary_left_operand(left, right, dst, span)?;
-                if op == BinaryOp::Add
-                    && let Some(imm) = value.as_i32().and_then(|v| i8::try_from(v).ok())
-                {
-                    self.emit_abci(Opcode::AddIntImm, dst, lreg, imm, span);
+                if self.emit_add_sub_imm(dst, op, lreg, value, span) {
                     self.free_temps(mark);
                     return Ok(());
                 }

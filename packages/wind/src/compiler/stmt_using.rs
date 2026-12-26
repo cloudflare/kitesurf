@@ -615,29 +615,20 @@ impl<'a> Compiler<'a> {
             self.emit_abx(Opcode::Return, 0, RETURN_UNDEFINED, span);
             return Ok(());
         }
-        if !arg.is_none()
-            && finalized.is_none()
-            && self.try_compile_return_iter_result(arg, span)?
-        {
-            return Ok(());
+        let async_gen = self.ctx().flags & (ChunkFlags::GENERATOR | ChunkFlags::ASYNC)
+            == (ChunkFlags::GENERATOR | ChunkFlags::ASYNC);
+        if !arg.is_none() && finalized.is_none() && !async_gen {
+            return self.compile_return_expr(arg, span);
         }
         let mark = self.temp_mark();
         let reg = match finalized {
             Some(reg) => reg,
             None => self.alloc_temp(span)?,
         };
-        let async_gen = self.ctx().flags & (ChunkFlags::GENERATOR | ChunkFlags::ASYNC)
-            == (ChunkFlags::GENERATOR | ChunkFlags::ASYNC);
         if arg.is_none() {
             self.emit_undefined(reg, span);
         } else if !async_gen && let Some(local) = self.try_direct_local(arg)? {
-            if finalized.is_some() {
-                self.emit_mov(reg, local, span);
-            } else {
-                self.emit_abx(Opcode::Return, local, 0, span);
-                self.free_temps(mark);
-                return Ok(());
-            }
+            self.emit_mov(reg, local, span);
         } else {
             self.compile_expr_to(arg, reg)?;
             if async_gen {

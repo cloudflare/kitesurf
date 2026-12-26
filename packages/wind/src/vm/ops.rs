@@ -656,7 +656,7 @@ pub(crate) fn add_imm_slow(
     pc: u32,
 ) -> Op {
     if matches!(op, Opcode::UpdateNumeric | Opcode::UpdateNumericJmp) {
-        return numeric_sub_slow(vm, host, source, Value::from_i32(-imm), pc);
+        return super::bigint_fast::update_or_sub_slow(vm, host, source, imm, pc);
     }
     add_slow(vm, host, source, Value::from_i32(imm), pc)
 }

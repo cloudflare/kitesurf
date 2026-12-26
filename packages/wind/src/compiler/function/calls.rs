@@ -78,6 +78,59 @@ impl<'a> Compiler<'a> {
         matches!(arena.expr(callee).kind, ExprKind::Super)
     }
 
+    /// Compiles a returned expression, pushing `Return` into conditional arms so short branches
+    /// avoid a move and jump. Caps nested consequent recursion so Wasm stack depth stays bounded.
+    #[optimize(size)]
+    pub(crate) fn compile_return_expr(&mut self, expr: ExprId, span: Span) -> Result<(), JsError> {
+        self.compile_return_conditional(expr, span, 0)
+    }
+
+    #[optimize(size)]
+    fn compile_return_conditional(
+        &mut self,
+        mut expr: ExprId,
+        span: Span,
+        depth: u8,
+    ) -> Result<(), JsError> {
+        loop {
+            let id = crate::compiler::expr::unwrap_paren(self.arena, expr);
+            let ExprKind::Conditional {
+                test,
+                consequent,
+                alternate,
+            } = self.arena.expr(id).kind
+            else {
+                return self.compile_return_leaf(expr, span);
+            };
+            if depth >= 8 {
+                return self.compile_return_leaf(expr, span);
+            }
+            let else_label = self.new_label();
+            self.emit_branch_false(test, else_label, span)?;
+            self.compile_return_conditional(consequent, span, depth + 1)?;
+            self.bind_label(else_label);
+            expr = alternate;
+        }
+    }
+
+    fn compile_return_leaf(&mut self, expr: ExprId, span: Span) -> Result<(), JsError> {
+        if self.try_compile_return_iter_result(expr, span)? {
+            return Ok(());
+        }
+        if let Some(local) = self.try_direct_local(expr)? {
+            self.emit_abx(Opcode::Return, local, 0, span);
+            return Ok(());
+        }
+        let mark = self.temp_mark();
+        let dst = self.alloc_temp(span)?;
+        let result = self.compile_expr_to(expr, dst);
+        if result.is_ok() {
+            self.emit_abx(Opcode::Return, dst, 0, span);
+        }
+        self.free_temps(mark);
+        result
+    }
+
     #[optimize(size)]
     pub(crate) fn emit_call_into(
         &mut self,

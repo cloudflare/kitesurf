@@ -102,9 +102,9 @@ fn destination_driven_assignment_emits_zero_movs() {
 #[test]
 fn updates_and_constants_keep_distinct_immediate_operations() {
     let (chunks, atoms) =
-        compile_chunks("function f(i) { i++; i--; ++i; let x = i + 1; let y = x - 2; return y; }");
+        compile_chunks("function f(i){i++;i--;++i;let x=i+1;let y=x-2;let z=y-200;return z;}");
     let f = body_named(&chunks, &atoms, "f");
-    assert_eq!(count_op(f, Opcode::UpdateNumeric), 3, "code={:?}", f.code);
+    assert_eq!(count_op(f, Opcode::UpdateNumeric), 4, "code={:?}", f.code);
     assert_eq!(count_op(f, Opcode::AddIntImm), 1, "code={:?}", f.code);
     assert_eq!(count_op(f, Opcode::BinaryConst), 1, "code={:?}", f.code);
     assert!(!has_op(f, Opcode::Add), "constant add should fuse");

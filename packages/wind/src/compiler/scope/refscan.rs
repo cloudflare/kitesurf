@@ -227,10 +227,11 @@ pub(crate) fn analyze_lexicals(
         return;
     }
     for &stmt in stmts {
-        if let StmtKind::VarDecl { decls: list, .. } = arena.stmt(stmt).kind {
+        if let StmtKind::VarDecl { kind, decls: list } = arena.stmt(stmt).kind {
+            let plain_lex = matches!(kind, VarKind::Let | VarKind::Const);
             for decl in arena.declarators(list) {
                 let pattern = (decl.pat, decl.init);
-                drop_needless_checks(arena, pattern, &lexical, decls, eval_atom);
+                drop_needless_checks(arena, pattern, plain_lex, &lexical, decls, eval_atom);
             }
         }
     }
@@ -319,7 +320,7 @@ pub(crate) fn analyze_params(
     mark_tdz(decls, &tracker);
     for param in params {
         let pattern = (param, ExprId::NONE);
-        drop_needless_checks(arena, pattern, &tracker, decls, eval_atom);
+        drop_needless_checks(arena, pattern, false, &tracker, decls, eval_atom);
     }
 }
 
@@ -347,6 +348,6 @@ pub(crate) fn analyze_for_decl_lexicals(
     mark_tdz(out, &tracker);
     for decl in arena.declarators(decls) {
         let pattern = (decl.pat, decl.init);
-        drop_needless_checks(arena, pattern, &tracker, out, eval_atom);
+        drop_needless_checks(arena, pattern, false, &tracker, out, eval_atom);
     }
 }

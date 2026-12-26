@@ -10,6 +10,8 @@ use super::{compile_source, instruction_words};
 use crate::compiler::bytecode::{
     ChunkBody, ExtOp, Opcode, decode_a, decode_b, decode_bx, decode_c, decode_op,
 };
+use crate::eval_fresh;
+use crate::value::ChunkId;
 
 fn function(source: &str) -> ChunkBody {
     let source = format!("[...[]]; {source}");
@@ -83,9 +85,12 @@ fn counted_loops_have_nothing_but_their_body_and_two_instructions() {
         );
         assert_round(&source, &around(expected));
     }
-    // An inner function could change `s` during the call, so the sum keeps the old value apart.
-    // That copy was always there.
-    let shared = "function f(o, n) { const g = () => 0; let s = 0;
+    // An inner function that does not mention `s` cannot change it during the call.
+    // Only a closure referencing `s` keeps the extra copy of the old sum.
+    let uncaptured = "function f(o, n) { const g = () => 0; let s = 0;
+        for (let i = 0; i < n; i++) s += o.get(i); return s }";
+    assert_round(uncaptured, &around(&[Mov, Mov, CallMethodIc, Add]));
+    let shared = "function f(o, n) { const g = () => (s = 1); let s = 0;
         for (let i = 0; i < n; i++) s += o.get(i); return s }";
     assert_round(shared, &around(&[Mov, Mov, Mov, CallMethodIc, Add]));
 }
@@ -160,5 +165,192 @@ fn short_methods_do_only_what_they_say() {
         let body = function(&format!("function f{source}"));
         let ops = ops_in(&body, 0..body.code.len());
         assert!(!ALL_ON || ops == expected, "{source}: {}", listing(&body));
+    }
+}
+
+#[test]
+fn recursive_arrow_and_function_bindings_skip_tdz_and_keep_real_tdz() {
+    use Opcode::*;
+    let source = "[...[]]; (() => { const fib = (n) => \
+        (n < 2 ? n : fib(n - 1) + fib(n - 2)); return fib; })()";
+    let (chunks, atoms, _) = compile_source(source).expect("compile");
+    let fib = (1..=chunks.len() as u32)
+        .filter_map(|raw| Some(ChunkId::new(core::num::NonZeroU32::new(raw)?)))
+        .filter_map(|id| chunks.get(id)?.as_resident())
+        .find(|body| atoms.resolve(body.property_name()) == Some("fib"))
+        .expect("fib chunk");
+    let ops = ops_in(fib, 0..fib.code.len());
+    let expected = vec![
+        LtJmpFalseImm,
+        Return,
+        GetUpval,
+        UpdateNumeric,
+        Call,
+        GetUpval,
+        UpdateNumeric,
+        Call,
+        Add,
+        Return,
+    ];
+    assert!(!ALL_ON || ops == expected, "fib ops: {ops:?}");
+    let cases = [
+        (
+            "(() => { const fib = (n) => \
+             (n < 2 ? n : fib(n - 1) + fib(n - 2)); return fib(10); })()",
+            "55",
+        ),
+        (
+            "(() => { let f = function (n) { return n < 2 ? n : \
+             f(n - 1) + f(n - 2); }; return f(10); })()",
+            "55",
+        ),
+        (
+            "(() => { const f = (x = f) => x; return f() === f; })()",
+            "true",
+        ),
+        (
+            "(() => { try { const f = () => g(), x = f(), g = () => f(); \
+             return 'ok'; } catch (e) { return e.name; } })()",
+            "ReferenceError",
+        ),
+        (
+            "(() => { try { const x = f(); const f = () => f; return 'ok'; } \
+             catch (e) { return e.name; } })()",
+            "ReferenceError",
+        ),
+        (
+            "(() => { try { return evil(); function evil() { return f; } \
+             const f = () => f; } catch (e) { return e.name; } })()",
+            "ReferenceError",
+        ),
+        (
+            "(() => { try { const f = (() => f)(); return 'ok'; } \
+             catch (e) { return e.name; } })()",
+            "ReferenceError",
+        ),
+        (
+            "(() => { Object.defineProperty(Function.prototype, Symbol.dispose, { \
+             configurable: true, get() { return this(); } }); try { \
+             { using f = () => f; } return 'ok'; } catch (e) { return e.name; } \
+             finally { delete Function.prototype[Symbol.dispose]; } })()",
+            "ReferenceError",
+        ),
+    ];
+    for (source, expected) in cases {
+        let got = eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(got, expected, "{source}");
+    }
+}
+
+#[test]
+fn conditional_returns_preserve_finally_and_iter_results() {
+    let cases = [
+        (
+            "(() => { let log = ''; function f(x) { try { return x ? 1 : 2; } \
+             finally { log += 'F'; } } \
+             return f(true) + ':' + f(false) + ':' + log; })()",
+            "1:2:FF",
+        ),
+        (
+            "(() => { function chain(n) { return n === 0 ? 0 : n === 1 ? 1 : \
+             n === 2 ? 2 : n === 3 ? 3 : 9; } \
+             return [0, 1, 2, 3, 4].map(chain).join(','); })()",
+            "0,1,2,3,9",
+        ),
+        (
+            "(() => { function left(a, b) { return a ? (b ? 1 : 2) : 3; } \
+             return [left(1, 1), left(1, 0), left(0, 1)].join(','); })()",
+            "1,2,3",
+        ),
+        (
+            "(() => { const it = { [Symbol.iterator]() { let i = 0; \
+             return { next() { return i >= 3 ? { value: undefined, done: true } : \
+             { value: i++, done: false }; } }; } }; return [...it].join(','); })()",
+            "0,1,2",
+        ),
+    ];
+    for (source, expected) in cases {
+        let got = eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(got, expected, "{source}");
+    }
+}
+
+#[test]
+fn immediate_subtraction_separates_bigint_updates_from_sub() {
+    let cases = [
+        (
+            "(() => { let x = 10n; try { return x - 1; } \
+             catch (e) { return e.name; } })()",
+            "TypeError",
+        ),
+        (
+            "(() => { let x = 10n; try { return x - 2; } \
+             catch (e) { return e.name; } })()",
+            "TypeError",
+        ),
+        (
+            "(() => { let x = 10n; try { x = x - 1; return x; } \
+             catch (e) { return e.name; } })()",
+            "TypeError",
+        ),
+        (
+            "(() => { let x = 10n; try { x -= 2; return x; } \
+             catch (e) { return e.name; } })()",
+            "TypeError",
+        ),
+        (
+            "(() => { let x = 10n; let y = x--; return y + ':' + x; })()",
+            "10:9",
+        ),
+        (
+            "(() => { let s = 0n; for (let i = 0n; i < 4n; i++) s += i; \
+             return String(s); })()",
+            "6",
+        ),
+        (
+            "(() => { let x = { valueOf() { return 10n; } }; \
+             try { return x - 1; } catch (e) { return e.name; } })()",
+            "TypeError",
+        ),
+        (
+            "(() => { let x = { valueOf() { return '10'; } }; \
+             return (x - 1) + ':' + (x - 2) + ':' + (x - 128) + ':' + (x - (-127)); })()",
+            "9:8:-118:137",
+        ),
+        (
+            "(() => { let x = -2147483648; let y = 2147483647; \
+             return (x - 1) + ':' + (y - (-1)) + ':' + Object.is(-0 - 0, -0); })()",
+            "-2147483649:2147483648:true",
+        ),
+        (
+            "(() => { let x = 10n; for (let i = 0; i < 1; i++) { \
+             try { let y = x - 1; return y; } catch (e) { return e.name; } } })()",
+            "TypeError",
+        ),
+    ];
+    for (source, expected) in cases {
+        let got = eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(got, expected, "{source}");
+    }
+}
+
+#[test]
+fn per_local_privacy_keeps_save_when_later_closure_or_class_field_mutates_local() {
+    let cases = [
+        (
+            "(() => { let s = 0, g; const o = { get(i) { return g ? g() : i; } }; \
+             for (let i = 0; i < 3; i++) { s += o.get(i); \
+             if (!g) g = () => { s = 100; return 1; }; } return s; })()",
+            "2",
+        ),
+        (
+            "(() => { let s = 1; class C { x = (s = 10, 2); } \
+             s += new C().x; return s; })()",
+            "3",
+        ),
+    ];
+    for (source, expected) in cases {
+        let got = eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(got, expected, "{source}");
     }
 }
