@@ -1316,14 +1316,18 @@ interface SelectorCanonicalizer {
   canonicalizeSelector(selector: string): string | undefined;
   canonicalizeSelectorNs?(selector: string, prefixes: Record<string, string>): string | undefined;
 }
+// An escaped paren (`a\)b`) is text, inside a string or not.
 function matchingSupportsParen(raw: string, open: number): number {
   let depth = 0;
   let quote: string | null = null;
   for (let i = open; i < raw.length; i++) {
     const c = raw[i];
+    if (c === "\\") {
+      i++;
+      continue;
+    }
     if (quote) {
-      if (c === "\\") i++;
-      else if (c === quote) quote = null;
+      if (c === quote) quote = null;
       continue;
     }
     if (c === '"' || c === "'") {
@@ -1343,9 +1347,12 @@ function extractImportSupports(raw: string): { rest: string; supportsText: strin
   let quote: string | null = null;
   for (let i = 0; i < raw.length; i++) {
     const c = raw[i];
+    if (c === "\\") {
+      i++;
+      continue;
+    }
     if (quote) {
-      if (c === "\\") i++;
-      else if (c === quote) quote = null;
+      if (c === quote) quote = null;
       continue;
     }
     if (c === '"' || c === "'") {
@@ -2274,8 +2281,9 @@ function serializeCssIdent(s: string): string {
   }
   return out;
 }
-// The code points of an identifier that isCssIdent accepted, with each escape decoded.
-function decodeCssIdent(s: string): string {
+// The code points of an identifier, string body or url, with each escape decoded. A `\\` before
+// a line break (a string's line continuation) or at the end is dropped.
+function decodeCssEscapes(s: string): string {
   let out = "";
   for (let i = 0; i < s.length;) {
     if (s[i] !== "\\") {
@@ -2287,7 +2295,7 @@ function decodeCssIdent(s: string): string {
       const cp = parseInt(s.slice(i + 1, i + len).trim(), 16);
       const bad = cp === 0 || (cp >= 0xd800 && cp <= 0xdfff) || cp > 0x10ffff;
       out += bad ? "\ufffd" : String.fromCodePoint(cp);
-    } else out += s[i + 1];
+    } else if (i + 1 < s.length && !isStringBreak(s[i + 1])) out += s[i + 1];
     i += len;
   }
   return out;
@@ -3377,7 +3385,7 @@ function constructRule(
     if (preludeClosers(raw, true, true) !== "") return null;
     const sup = extractImportSupports(raw);
     const m = sup.rest.match(
-      /^@import\s+(?:url\(\s*(?:"([^"]*)"|'([^']*)'|([^)"']*))\s*\)|"([^"]*)"|'([^']*)')\s*(layer(?:\(([^)]*)\))?)?\s*(?:supports\(([\s\S]*?)\))?\s*([^;]*);?\s*$/i,
+      /^@import\s+(?:url\(\s*(?:"((?:[^"\\]|\\[\s\S])*)"|'((?:[^'\\]|\\[\s\S])*)'|((?:[^)"'\\]|\\[\s\S])*))\s*\)|"((?:[^"\\]|\\[\s\S])*)"|'((?:[^'\\]|\\[\s\S])*)')\s*(layer(?:\(((?:[^)\\]|\\[\s\S])*)\))?)?\s*(?:supports\(([\s\S]*?)\))?\s*([^;]*);?\s*$/i,
     );
     const mediaAt = m && m[9] ? sup.rest.lastIndexOf(m[9]) : sup.rest.length;
     if (!isClosedPrelude(sup.rest.slice(0, mediaAt))) return null;
@@ -3387,8 +3395,10 @@ function constructRule(
     const st = sup.supportsText;
     if (st != null && (st === "" || !isClosedPrelude("(" + st + ")"))) return null;
     if (m) {
-      const href =
-        m[1] ?? m[2] ?? (m[3] !== undefined ? m[3].trim() : undefined) ?? m[4] ?? m[5] ?? "";
+      // The url text is held decoded (`a\\)b.css` is `a)b.css`), as in Chrome.
+      const href = decodeCssEscapes(
+        m[1] ?? m[2] ?? (m[3] !== undefined ? trimCssSpace(m[3]) : undefined) ?? m[4] ?? m[5] ?? "",
+      );
       const layerName = m[6] ? (m[7] !== undefined ? m[7].trim() : "") : null;
       const supportsText = sup.supportsText ?? (m[8] !== undefined ? m[8].trim() : null);
       const media = makeMediaList((m[9] || "").trim(), onMutate);
@@ -3527,7 +3537,7 @@ function constructRule(
         const raw = trimCss(decl.slice(0, colon));
         if (!isCssIdent(raw)) continue;
         // Store the name decoded, as Chrome does (`fam\69 ly` is `family`).
-        const name = decodeCssIdent(raw);
+        const name = decodeCssEscapes(raw);
         const nums = decl
           .slice(colon + 1)
           .trim()

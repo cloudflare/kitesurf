@@ -587,7 +587,7 @@ test("a brace in at-rule names does not unbalance the mirror", async ({ browser 
     ["@font-palette-values --p} #t{margin-left:3px}", [], "0px"],
     // A bad string inside supports() drops the @import (checked in Chrome): one that runs to
     // the end of the text, and two that line breaks end before the clause's `)`. So do an
-    // escaped `)` that leaves the clause open, and an empty clause.
+    // empty clause and an escaped `)` that leaves the clause open to the end of the sheet.
     [
       '@import "x.css" supports(display:"a\n) all; #t{margin-left:3px}',
       ["#t { margin-left: 3px; }"],
@@ -598,8 +598,8 @@ test("a brace in at-rule names does not unbalance the mirror", async ({ browser 
       ["#t { margin-left: 3px; }"],
       "3px",
     ],
-    ['@import "x.css" supports(a\\)); #t{margin-left:3px}', ["#t { margin-left: 3px; }"], "3px"],
     ['@import "x.css" supports(); #t{margin-left:3px}', ["#t { margin-left: 3px; }"], "3px"],
+    ['@import "x.css" supports(display:a\\); #t{margin-left:3px}', [], "0px"],
     // A bad string ends the prelude's string at the line break, so Chrome drops the rule.
     ['@import "a\n; #t{margin-left:3px}', ["#t { margin-left: 3px; }"], "3px"],
     [
@@ -822,6 +822,38 @@ test("a bad string or stray brace in an at-rule prelude drops the rule", async (
         margin: "3px",
         padding: "4px",
         inserted: "SyntaxError",
+      });
+    } finally {
+      await page.close();
+    }
+  }
+}, 60_000);
+
+// An escaped `)` or quote is text inside an @import url, layer() or supports(), so the
+// @import is kept and its url is held decoded. Checked in Chrome.
+test("escapes in @import clauses keep the rule", async ({ browser }) => {
+  for (const [css, text] of [
+    ["@import url(a\\)b.css) all;", '@import url("a)b.css") all;'],
+    ['@import "x.css" supports(--x: a\\)b) all;', '@import url("x.css") supports(--x: a\\)b) all;'],
+    ["@import url(a.b.css) layer(foo\\)) all;", '@import url("a.b.css") layer(foo\\)) all;'],
+    ['@import "a\\"b.css";', '@import url("a\\"b.css");'],
+    ["@import url(a\\62.css);", '@import url("ab.css");'],
+  ]) {
+    const page = await browser.newPage();
+    try {
+      await setContent(page, `<style id=s></style><p id=t>x</p>`);
+      const result = await page.evaluate(`(() => {
+        const s = document.getElementById("s");
+        s.textContent = ${JSON.stringify(css + " #t{margin-left:3px}")};
+        const rules = Array.from(s.sheet.cssRules, (r) => r.cssText);
+        s.sheet.insertRule("#t{padding-right:4px}", s.sheet.cssRules.length);
+        const t = getComputedStyle(document.getElementById("t"));
+        return { rules, margin: t.marginLeft, padding: t.paddingRight };
+      })()`);
+      expect(result, css).toEqual({
+        rules: [text, "#t { margin-left: 3px; }"],
+        margin: "3px",
+        padding: "4px",
       });
     } finally {
       await page.close();
