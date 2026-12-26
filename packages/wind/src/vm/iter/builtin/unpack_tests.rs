@@ -6,8 +6,9 @@ use crate::atom::AtomTable;
 use crate::compiler::bytecode::{ChunkArena, ExtOp, ITER_STEP_SKIP_DONE, Opcode, decode_a, decode_op};
 use crate::compiler::{compile_script, instruction_words};
 use crate::heap::Heap;
-use crate::parser::parse_script;
+use crate::parser::{EvalRules, parse_direct_eval, parse_script};
 use crate::value::ChunkId;
+use crate::vm::eval_scope::EvalScope;
 
 #[test]
 fn unpack_array_and_iter_step_cover_dense_holes_and_fallbacks() {
@@ -227,20 +228,200 @@ fn unpack_array_slow_path_matches_iterator_protocol_and_emits_compact_code() {
         .filter_map(|raw| chunks.get(ChunkId::new(raw))?.as_resident())
         .find(|body| atoms.resolve(body.name) == Some("g"))
         .expect("g chunk");
-    assert!(g.code.len() <= 10, "g code has {} words", g.code.len());
-    assert!(g.handlers().is_empty());
-    let mut found = false;
+    let mut delta = None;
     let mut pc = 0;
     while let Some(&word) = g.code.get(pc) {
         if decode_op(word) == Opcode::Ext {
             let op = decode_a(word);
             let payload = g.code.get(pc + 1).copied().expect("ext payload");
             if op == ExtOp::UnpackArray as u8 {
-                assert_eq!(payload & 0x00FF_FFFF, 0);
-                found = true;
+                delta = Some(payload & 0x00FF_FFFF);
             }
         }
         pc += instruction_words(word);
     }
-    assert!(found, "g should emit UnpackArray");
+    let delta = delta.expect("g should emit UnpackArray");
+    assert_ne!(delta, 0, "general function needs the inline fallback");
+
+    let eval_source = "(({ a, b: [c] = [1] }) => c)({ a: 1 })";
+    let mut atoms = AtomTable::new();
+    let mut program = parse_direct_eval(eval_source, &mut atoms, false, EvalRules::default())
+        .expect("parse eval");
+    let mut heap = Heap::new();
+    let mut chunks = ChunkArena::new();
+    let scope = EvalScope {
+        script: true,
+        ..Default::default()
+    };
+    program
+        .compile_direct_eval(&mut heap, &mut atoms, &mut chunks, &scope, false, None)
+        .map_err(crate::parser::PError::into_inner)
+        .expect("compile eval");
+    let mut eval_unpack = None;
+    for raw in 1..=chunks.len() as u32 {
+        let Some(body) = core::num::NonZeroU32::new(raw)
+            .and_then(|raw| chunks.get(ChunkId::new(raw)))
+            .and_then(|chunk| chunk.as_resident())
+        else {
+            continue;
+        };
+        let mut pc = 0;
+        while let Some(&word) = body.code.get(pc) {
+            if decode_op(word) == Opcode::Ext {
+                let op = decode_a(word);
+                let payload = body.code.get(pc + 1).copied().expect("ext payload");
+                if op == ExtOp::UnpackArray as u8 {
+                    eval_unpack = Some((payload & 0x00FF_FFFF, body));
+                }
+            }
+            pc += instruction_words(word);
+        }
+    }
+    let (delta, body) = eval_unpack.expect("eval arrow should emit UnpackArray");
+    assert_eq!(delta, 0, "one-shot eval destructuring stays self-contained");
+    assert!(body.handlers().is_empty());
+    assert!(
+        body.code.len() <= 20,
+        "eval code has {} words",
+        body.code.len()
+    );
+}
+
+#[test]
+fn unpack_array_builtin_covers_collections_iterators_subclasses_and_deep_recursion() {
+    let depth = if cfg!(feature = "gc_zeal") { 120 } else { 1500 };
+    let source = r#"(() => {
+      const depth = __DEPTH__;
+      const out = [];
+      {
+        const [a, b] = new Set([10, 20, 30]);
+        out.push(`${a},${b}`);
+      }
+      const map = new Map([["k", 7], ["m", 8]]);
+      {
+        const [[k, v]] = map;
+        out.push(`${k}=${v}`);
+      }
+      {
+        const [a, b] = map.keys();
+        out.push(`${a},${b}`);
+      }
+      {
+        const [a, b] = map.values();
+        out.push(`${a},${b}`);
+      }
+      {
+        const [a, b] = new Int32Array([3, 4, 5]);
+        out.push(`${a},${b}`);
+      }
+      {
+        const [a, b] = new BigInt64Array([1n, -2n]);
+        out.push(`${a},${b}`);
+      }
+      {
+        const buffer = new ArrayBuffer(2);
+        const view = new Uint8Array(buffer);
+        buffer.transfer();
+        try {
+          const [a] = view;
+          out.push("no");
+        } catch (e) {
+          out.push(e.name);
+        }
+      }
+      {
+        const [a, b, c] = "a\uD83D\uDE00b";
+        out.push(`${a},${b.codePointAt(0)},${c}`);
+      }
+      {
+        class Sub extends Array {}
+        const [a, b] = new Sub(5, 6);
+        out.push(`${a},${b}`);
+      }
+      {
+        const array = [1, 2];
+        const it = array.values();
+        const [a, b] = it;
+        array.push(3);
+        const next = it.next();
+        const done = it.next();
+        out.push(`${a},${b},${next.value},${next.done},${done.done}`);
+      }
+      {
+        const set = new Set([1, 2]);
+        const it = set.values();
+        const [a, b] = it;
+        set.add(3);
+        const next = it.next();
+        const done = it.next();
+        out.push(`${a},${b},${next.value},${next.done},${done.done}`);
+      }
+      {
+        const keys = new Map([["a", 1], ["b", 2]]);
+        const it = keys.keys();
+        const [a, b] = it;
+        keys.set("c", 3);
+        const next = it.next();
+        const done = it.next();
+        out.push(`${a},${b},${next.done},${done.done}`);
+      }
+      {
+        const array = [1];
+        const it = array.values();
+        const [a, b] = it;
+        array.push(2);
+        const next = it.next();
+        out.push(`${a},${b},${next.done}`);
+      }
+      const rec = (n) => {
+        if (n === 0) return 0;
+        const iterable = {
+          [Symbol.iterator]() {
+            let first = true;
+            return {
+              next() {
+                if (!first) return { value: undefined, done: true };
+                first = false;
+                return { value: n - 1, done: false };
+              },
+            };
+          },
+        };
+        const [v] = iterable;
+        return rec(v) + 1;
+      };
+      out.push(rec(depth));
+      function* g(n) {
+        if (n === 0) {
+          yield 0;
+          return;
+        }
+        const [v] = g(n - 1);
+        yield v + 1;
+      }
+      {
+        const [v] = g(depth);
+        out.push(v);
+      }
+      {
+        const set = new Set([1, 2]);
+        set[Symbol.iterator] = function*() {
+          yield 9;
+          yield 8;
+        };
+        const [a, b] = set;
+        out.push(`${a},${b}`);
+      }
+      return out.join("|");
+    })()"#
+        .replace("__DEPTH__", &depth.to_string());
+    let expected = format!(
+        "10,20|k=7|k,m|7,8|3,4|1,-2|TypeError|a,128512,b|5,6|\
+         1,2,3,false,true|1,2,3,false,true|a,b,false,true|1,undefined,true|\
+         {depth}|{depth}|9,8"
+    );
+    assert_eq!(
+        crate::eval_fresh(&source).expect("unpack builtin"),
+        expected
+    );
 }

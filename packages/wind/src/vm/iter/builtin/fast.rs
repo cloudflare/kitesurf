@@ -532,21 +532,39 @@ pub(in crate::vm) fn unpack_array_fast(
     payload: u32,
 ) -> Option<NonZeroI32> {
     let delta = crate::vm::sign_extend_24(payload) as i32;
-    let miss = (delta != 0).then(|| NonZeroI32::new(2).unwrap());
+    let fallthrough = NonZeroI32::new(2);
     let arg0 = decode_bx(word);
     let source = pin.reg(usize::from(arg0 as u8));
     let Some(id) = source.as_object() else {
-        return miss;
+        if source.as_string().is_some() || delta == 0 {
+            return None;
+        }
+        return fallthrough;
     };
     let Some((word0, word1, word3)) = vm.heap.array_header_words(id) else {
-        return miss;
+        return if delta != 0 { fallthrough } else { None };
     };
-    if ((word3 >> 16) & 0xFF) as u8 != ObjectKind::Array as u8
+    let kind = ((word3 >> 16) & 0xFF) as u8;
+    if kind != ObjectKind::Array as u8
         || ShapeId(word0 as u32) != ShapeId::DENSE_ARRAY
         || ObjectId::from_raw((word0 >> 32) as u32) != vm.intrinsics.array_proto
         || !is_intact(vm)
     {
-        return miss;
+        if delta != 0 {
+            if kind == ObjectKind::Generator as u8 {
+                return fallthrough;
+            }
+            if kind == ObjectKind::Ordinary as u8 {
+                let proto = ObjectId::from_raw((word0 >> 32) as u32);
+                let builtin_iter = proto == vm.intrinsics.array_iterator.proto
+                    || proto == vm.intrinsics.map_iterator.proto
+                    || proto == vm.intrinsics.set_iterator.proto;
+                if !builtin_iter && !is_sloppy_arguments_shape(vm, ShapeId(word0 as u32)) {
+                    return fallthrough;
+                }
+            }
+        }
+        return None;
     }
     let count = (payload >> 24) as usize;
     let dst = usize::from(arg0 >> 8);
@@ -566,7 +584,7 @@ pub(in crate::vm) fn unpack_array_fast(
         }
         Some(ElementsKind::InlineValue(value)) => {
             if value.is_empty() {
-                return miss;
+                return None;
             }
             for i in 0..count {
                 let value = if i == 0 { *value } else { Value::UNDEFINED };
@@ -592,7 +610,7 @@ pub(in crate::vm) fn unpack_array_fast(
         Some(ElementsKind::PackedValues(data)) => {
             let end = count.min(data.len());
             if data[..end].iter().any(|v| v.is_empty()) {
-                return miss;
+                return None;
             }
             for i in 0..count {
                 let value = data.get(i).copied().unwrap_or(Value::UNDEFINED);
@@ -604,7 +622,7 @@ pub(in crate::vm) fn unpack_array_fast(
                 pin.set_reg(dst + i, Value::UNDEFINED);
             }
         }
-        Some(ElementsKind::Sparse(_)) => return miss,
+        Some(ElementsKind::Sparse(_)) => return None,
     }
     Some(NonZeroI32::new(2 + delta).unwrap_or_else(|| NonZeroI32::new(2).unwrap()))
 }

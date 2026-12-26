@@ -17,6 +17,7 @@ use crate::vm::dispatch_cold::Pin;
 use crate::vm::ic;
 
 mod fast;
+mod unpack;
 
 #[cfg(test)]
 mod tests;
@@ -32,6 +33,7 @@ pub(in crate::vm) use fast::{
     unpack_array_fast,
 };
 pub(super) use fast::step_cursor_iter;
+pub(in crate::vm) use unpack::unpack_array_builtin;
 
 /// Registers of an iterator instruction. `iter` holds the iterator or a position, the next one
 /// its `next` method or the array, and the one after that whether it is done.
@@ -778,7 +780,11 @@ pub(super) fn array_item(
 
 /// Returns the next value of a typed array cursor at `position`, or `None` at its end.
 /// A detached buffer throws before the caller advances the cursor.
-fn typed_array_item(vm: &mut Vm, source: Value, position: i32) -> Result<Option<Value>, JsError> {
+pub(super) fn typed_array_item(
+    vm: &mut Vm,
+    source: Value,
+    position: i32,
+) -> Result<Option<Value>, JsError> {
     let Some(id) = source.as_object() else {
         return Ok(None);
     };
