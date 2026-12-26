@@ -818,16 +818,16 @@ fn restore_entry(
     };
 }
 
-fn remove_last<A>(lists: &mut FxHashMap<NodeId, SmallVec<A>>, node: NodeId)
+fn remove_last<A>(lists: &mut FxHashMap<NodeId, SmallVec<A>>, node: NodeId) -> Option<FragmentId>
 where
     A: smallvec::Array<Item = FragmentId>,
 {
-    if let Some(list) = lists.get_mut(&node) {
-        list.pop();
-        if list.is_empty() {
-            lists.remove(&node);
-        }
+    let list = lists.get_mut(&node)?;
+    let removed = list.pop();
+    if list.is_empty() {
+        lists.remove(&node);
     }
+    removed
 }
 
 /// The kept rows of a text whose other lines were dropped, in its own block axis.
@@ -905,6 +905,7 @@ pub struct FragmentTree {
     node_extra_fragments: FxHashMap<NodeId, SmallVec<[FragmentId; 2]>>,
     inline_node_fragment: FxHashMap<NodeId, FragmentId>,
     inline_node_extra: FxHashMap<NodeId, SmallVec<[FragmentId; 2]>>,
+    inline_extra_seen: FxHashSet<(NodeId, FragmentId)>,
     inline_log: Vec<InlineChange>,
     /// Fragments of floated first letters, by the text node they start. The rest of that text
     /// has its own fragment in `inline_node_fragment`, which holds one per node.
@@ -973,6 +974,7 @@ impl FragmentTree {
         }
         self.inline_node_fragment.shrink_to_fit();
         self.inline_node_extra.shrink_to_fit();
+        self.inline_extra_seen.shrink_to_fit();
         for ids in self.inline_node_extra.values_mut() {
             ids.shrink_to_fit();
         }
@@ -1455,11 +1457,15 @@ impl FragmentTree {
         if first == fragment {
             return;
         }
-        let list = self.inline_node_extra.entry(node).or_default();
-        if !list.contains(&fragment) {
-            list.push(fragment);
-            self.inline_log.push(InlineChange::Extra(node));
+        if self.inline_extra_seen.contains(&(node, fragment)) {
+            return;
         }
+        self.inline_node_extra
+            .entry(node)
+            .or_default()
+            .push(fragment);
+        self.inline_extra_seen.insert((node, fragment));
+        self.inline_log.push(InlineChange::Extra(node));
     }
 
     pub fn register_letter_node(&mut self, node: NodeId, fragment: FragmentId) {
@@ -1717,8 +1723,14 @@ impl FragmentTree {
             InlineChange::Letter(node, before) => {
                 restore_entry(&mut self.letter_fragments, node, before);
             }
-            InlineChange::Extra(node) => remove_last(&mut self.inline_node_extra, node),
-            InlineChange::SplitPart(node, None) => remove_last(&mut self.split_parts, node),
+            InlineChange::Extra(node) => {
+                if let Some(id) = remove_last(&mut self.inline_node_extra, node) {
+                    self.inline_extra_seen.remove(&(node, id));
+                }
+            }
+            InlineChange::SplitPart(node, None) => {
+                remove_last(&mut self.split_parts, node);
+            }
             InlineChange::SplitPart(node, Some(before)) => {
                 self.put_split_part(node, before);
             }
@@ -2421,6 +2433,79 @@ impl FragmentTree {
             return &[];
         };
         self.line_items.get(start..end).unwrap_or(&[])
+    }
+    /// Copy the items of `line` to the item table, moved by `(dx, dy)`.
+    pub fn copy_line_items_shifted(&mut self, line: &LineBox, dx: f32, dy: f32) -> (u32, u32) {
+        let src_start = line.item_start as usize;
+        let src_len = line.item_len as usize;
+        let start = self.line_items.len();
+        if src_start
+            .checked_add(src_len)
+            .is_some_and(|end| end <= self.line_items.len())
+        {
+            grow_text(&mut self.line_items, src_len);
+            self.line_items
+                .extend_from_within(src_start..src_start + src_len);
+            for item in &mut self.line_items[start..] {
+                shift_line_item(item, dx, dy);
+            }
+        }
+        (u32_len(start), u32_len(self.line_items.len() - start))
+    }
+    /// Move the lines of a range and their items in place by `(dx, dy)`.
+    pub fn shift_line_range(&mut self, start: u32, len: u32, dx: f32, dy: f32) {
+        let start = start as usize;
+        let Some(end) = start.checked_add(len as usize) else {
+            return;
+        };
+        let Some(lines) = self.lines.get_mut(start..end) else {
+            return;
+        };
+        let items = &mut self.line_items;
+        for line in lines {
+            line.rect.x += dx;
+            line.rect.y += dy;
+            let item_start = line.item_start as usize;
+            let Some(item_end) = item_start.checked_add(line.item_len as usize) else {
+                continue;
+            };
+            let Some(items) = items.get_mut(item_start..item_end) else {
+                continue;
+            };
+            for item in items {
+                shift_line_item(item, dx, dy);
+            }
+        }
+    }
+    /// Record the extra inline fragments of the lines in a range for `fragment`.
+    pub fn register_inline_extras_in_lines(&mut self, start: u32, len: u32, fragment: FragmentId) {
+        let start = start as usize;
+        let Some(end) = start.checked_add(len as usize) else {
+            return;
+        };
+        for index in start..end {
+            let Some(line) = self.lines.get(index).copied() else {
+                continue;
+            };
+            let item_start = line.item_start as usize;
+            let Some(item_end) = item_start.checked_add(line.item_len as usize) else {
+                continue;
+            };
+            for item_index in item_start..item_end {
+                let node = match self.line_items.get(item_index) {
+                    Some(LineItem::TextRun {
+                        node_id: Some(node),
+                        ..
+                    })
+                    | Some(LineItem::InlineBoxDecoration {
+                        node_id: Some(node),
+                        ..
+                    }) => *node,
+                    _ => continue,
+                };
+                self.register_inline_node_extra(node, fragment);
+            }
+        }
     }
     pub fn push_lines(&mut self, lines: impl IntoIterator<Item = LineBox>) -> (u32, u32) {
         let start_index = self.lines.len();

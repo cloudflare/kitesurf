@@ -4,16 +4,12 @@
 
 //! Break collection and fragment slicing for multi-column layout.
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::box_tree::{BoxKind, BoxTree};
-use crate::fragment::{
-    ColumnInfo, Fragment, FragmentInit, FragmentPayload, FragmentTree, LineBox, LineItem,
-};
+use crate::fragment::{ColumnInfo, Fragment, FragmentInit, FragmentPayload, FragmentTree, LineBox};
 use crate::geometry::{ceil_to_layout_unit, Direction, PhysicalEdges, PhysicalRect, WritingMode};
-use crate::style_extract::{
-    BoxSizing, BoxStyle, BreakValue, DisplayMode, OverflowMode, PositionKind,
-};
+use crate::style_extract::{BoxSizing, BoxStyle, BreakValue, DisplayMode, OverflowMode, PositionKind};
 use crate::sort::stable_by;
 use crate::FragmentId;
 
@@ -128,7 +124,10 @@ struct Cut {
 
 /// The cuts of the boxes in some columns, by the piece before the cut.
 #[derive(Default)]
-pub(super) struct Cuts(FxHashMap<FragmentId, Cut>);
+pub(super) struct Cuts {
+    cuts: FxHashMap<FragmentId, Cut>,
+    fresh: FxHashSet<FragmentId>,
+}
 
 impl Cuts {
     /// The piece that has the place `point` of a box, and the place in that piece.
@@ -138,7 +137,7 @@ impl Cuts {
         mut point: (f32, f32),
         axis: BlockAxis,
     ) -> (FragmentId, (f32, f32)) {
-        while let Some(cut) = self.0.get(&piece) {
+        while let Some(cut) = self.cuts.get(&piece) {
             let place = if axis.vertical {
                 &mut point.0
             } else {
@@ -342,7 +341,11 @@ impl Breaks {
     pub(super) fn shortage(&self, mut start: f32, height: f32, count: usize) -> Option<f32> {
         let mut least: Option<f32> = None;
         // With edges that come back, the columns that are too many count as well.
-        let columns = if self.clones.is_empty() { count } else { MAX_COLUMNS };
+        let columns = if self.clones.is_empty() {
+            count
+        } else {
+            MAX_COLUMNS
+        };
         for _ in 0..columns {
             let bottom = start - self.lead(start) + height;
             let end = self.room(start, height).last;
@@ -383,7 +386,9 @@ impl Breaks {
 
 fn has_position(sorted: &[f32], y: f32) -> bool {
     let next = sorted.partition_point(|&position| position < y - EPS);
-    sorted.get(next).is_some_and(|&position| position <= y + EPS)
+    sorted
+        .get(next)
+        .is_some_and(|&position| position <= y + EPS)
 }
 
 /// How a box takes part in the margins between its siblings.
@@ -486,7 +491,9 @@ fn note_row_spacing(
 ) -> Option<f32> {
     let mut spans = Vec::new();
     row_spans(boxes, tree, id, top, axis, &mut spans);
-    stable_by(&mut spans, &mut |a: &(f32, f32), b: &(f32, f32)| a.0.total_cmp(&b.0));
+    stable_by(&mut spans, &mut |a: &(f32, f32), b: &(f32, f32)| {
+        a.0.total_cmp(&b.0)
+    });
     let (first, last) = (spans.first()?.0, spans.last()?.1);
     if first > top + EPS {
         breaks.edges.push((top, first));
@@ -570,7 +577,9 @@ fn note_rows(
             }
         }
     }
-    stable_by(&mut spans, &mut |a: &(f32, f32), b: &(f32, f32)| a.0.total_cmp(&b.0));
+    stable_by(&mut spans, &mut |a: &(f32, f32), b: &(f32, f32)| {
+        a.0.total_cmp(&b.0)
+    });
     let &(first, mut last) = spans.first()?;
     for &(start, end) in &spans {
         breaks.note_margin(Some(last), start);
@@ -594,7 +603,10 @@ fn visit_breaks(
     let bottom = top + height;
     if let FragmentPayload::Columns(index) = fragment.payload() {
         breaks.holds_columns = true;
-        if tree.column_info(index).is_some_and(|info| info.starts_next_column) {
+        if tree
+            .column_info(index)
+            .is_some_and(|info| info.starts_next_column)
+        {
             breaks.forced.push(top);
         }
     }
@@ -1023,47 +1035,64 @@ fn slice_edges(
     logical.to_physical(mode, dir)
 }
 
-fn shift_item_block(item: &mut LineItem, delta: f32, axis: BlockAxis) {
+fn axis_offset(axis: BlockAxis, delta: f32) -> (f32, f32) {
     if axis.vertical {
-        match item {
-            LineItem::TextRun { x, .. } => *x += delta,
-            LineItem::AtomicBox { x, .. } => *x += delta,
-            LineItem::InlineBoxDecoration { rect, .. } => rect.x += delta,
-        }
+        (delta, 0.0)
     } else {
-        match item {
-            LineItem::TextRun { y, .. } => *y += delta,
-            LineItem::AtomicBox { y, .. } => *y += delta,
-            LineItem::InlineBoxDecoration { rect, .. } => rect.y += delta,
+        (0.0, delta)
+    }
+}
+
+fn line_payload(start: u32, len: u32) -> FragmentPayload {
+    if len == 0 {
+        return FragmentPayload::None;
+    }
+    FragmentPayload::LineRange { start, len }
+}
+
+/// Count the lines above the cut, or `None` if they are not a prefix.
+fn split_line_index(
+    lines: &[LineBox],
+    old_extent: f32,
+    cut_local: f32,
+    axis: BlockAxis,
+) -> Option<usize> {
+    let mut top = 0usize;
+    let mut seen_bottom = false;
+    for (index, line) in lines.iter().enumerate() {
+        let line_top = axis.child_offset(old_extent, line.rect);
+        let line_bottom = line_top + axis.extent(line.rect);
+        if line_bottom <= cut_local + EPS {
+            if seen_bottom {
+                return None;
+            }
+            top = index + 1;
+        } else {
+            seen_bottom = true;
         }
     }
+    Some(top)
 }
 
 fn push_lines(
     tree: &mut FragmentTree,
-    lines: &[(LineBox, Vec<LineItem>)],
+    lines: &[LineBox],
     delta: f32,
     axis: BlockAxis,
 ) -> FragmentPayload {
+    if lines.is_empty() {
+        return FragmentPayload::None;
+    }
+    let (dx, dy) = axis_offset(axis, delta);
     let mut copied_lines = Vec::with_capacity(lines.len());
-    for (line, items) in lines {
-        let mut items = items.clone();
-        for item in &mut items {
-            shift_item_block(item, delta, axis);
-        }
-        let (item_start, item_len) = tree.push_line_items(&items);
+    for line in lines {
+        let (item_start, item_len) = tree.copy_line_items_shifted(line, dx, dy);
         let mut copied = *line;
-        if axis.vertical {
-            copied.rect.x += delta;
-        } else {
-            copied.rect.y += delta;
-        }
+        copied.rect.x += dx;
+        copied.rect.y += dy;
         copied.item_start = item_start;
         copied.item_len = item_len;
         copied_lines.push(copied);
-    }
-    if copied_lines.is_empty() {
-        return FragmentPayload::None;
     }
     let (start, len) = tree.push_lines(copied_lines);
     FragmentPayload::LineRange { start, len }
@@ -1158,7 +1187,10 @@ pub(super) fn end_with_column(
         let child_top = top + axis.child_offset(extent, rect);
         end_with_column(boxes, tree, child, child_top, cut, axis);
         // Positions count from the left edge, which moves with lines from right to left.
-        if let Some(child) = tree.get_mut(child).filter(|_| axis.vertical && axis.reversed) {
+        if let Some(child) = tree
+            .get_mut(child)
+            .filter(|_| axis.vertical && axis.reversed)
+        {
             child.border_rect.x += shorter - extent;
         }
     }
@@ -1393,7 +1425,11 @@ pub(super) fn split_fragment(
     let end_edge = logical_padding.block_end + logical_border.block_end;
     let comes_back =
         cut_local < old_extent - EPS && style.is_some_and(|style| style.clones_decoration());
-    let (cloned_start, cloned_end) = if comes_back { (start_edge, end_edge) } else { (0.0, 0.0) };
+    let (cloned_start, cloned_end) = if comes_back {
+        (start_edge, end_edge)
+    } else {
+        (0.0, 0.0)
+    };
     // Where the box goes on, with the edges that come back before its content.
     let rest_at = cut_local - cut.lead;
     let inner_cut = ColumnCut {
@@ -1401,20 +1437,35 @@ pub(super) fn split_fragment(
         lead: (cut.lead - cloned_start).max(0.0),
         ..cut
     };
-    let lines: Vec<(LineBox, Vec<LineItem>)> = tree
-        .lines_for(&fragment)
-        .iter()
-        .map(|line| (*line, tree.line_items(line).to_vec()))
-        .collect();
+    let line_range = match fragment.payload() {
+        FragmentPayload::LineRange { start, len } if start.checked_add(len).is_some() => {
+            Some((start, len))
+        }
+        _ => None,
+    };
+    let source_lines = tree.lines_for(&fragment);
+    let split = match line_range {
+        Some((_, len)) if len as usize == source_lines.len() => {
+            split_line_index(source_lines, old_extent, cut_local, axis)
+        }
+        _ => None,
+    };
+    let reuse = line_range
+        .zip(split)
+        .filter(|_| made.fresh.contains(&frag_id))
+        .map(|((start, len), top_count)| (start, len, top_count));
     let mut top_lines = Vec::new();
     let mut bottom_lines = Vec::new();
-    for (line, items) in lines {
-        let line_top = axis.child_offset(old_extent, line.rect);
-        let line_bottom = line_top + axis.extent(line.rect);
-        if line_bottom <= cut_local + EPS {
-            top_lines.push((line, items));
-        } else {
-            bottom_lines.push((line, items));
+    if reuse.is_none() {
+        for line in source_lines {
+            let line = *line;
+            let line_top = axis.child_offset(old_extent, line.rect);
+            let line_bottom = line_top + axis.extent(line.rect);
+            if line_bottom <= cut_local + EPS {
+                top_lines.push(line);
+            } else {
+                bottom_lines.push(line);
+            }
         }
     }
     let children: Vec<FragmentId> = tree.children(frag_id).collect();
@@ -1520,7 +1571,7 @@ pub(super) fn split_fragment(
         old_extent,
         first_extent: top_extent,
     };
-    made.0.insert(frag_id, made_cut);
+    made.cuts.insert(frag_id, made_cut);
     if let Some(&deepest) = overflow.0.get(&frag_id) {
         overflow.0.insert(bottom_id, deepest);
     }
@@ -1538,16 +1589,41 @@ pub(super) fn split_fragment(
             }
         }
     }
-    let mut top_payload = match evicted {
-        Some(line_count) => FragmentPayload::EvictedInline { line_count },
-        None => push_lines(tree, &top_lines, top_shift, axis),
+    let (mut top_payload, mut bottom_payload) = match evicted {
+        Some(line_count) => (
+            FragmentPayload::EvictedInline { line_count },
+            FragmentPayload::EvictedInline { line_count },
+        ),
+        None => match reuse {
+            Some((start, len, top_count)) => {
+                let top_len = top_count as u32;
+                let bottom_len = len - top_len;
+                let bottom_start = start + top_len;
+                let (top_dx, top_dy) = axis_offset(axis, top_shift);
+                let (bottom_dx, bottom_dy) = axis_offset(axis, bottom_shift);
+                if top_shift != 0.0 {
+                    tree.shift_line_range(start, top_len, top_dx, top_dy);
+                }
+                if bottom_shift != 0.0 {
+                    tree.shift_line_range(bottom_start, bottom_len, bottom_dx, bottom_dy);
+                }
+                (
+                    line_payload(start, top_len),
+                    line_payload(bottom_start, bottom_len),
+                )
+            }
+            None => (
+                push_lines(tree, &top_lines, top_shift, axis),
+                push_lines(tree, &bottom_lines, bottom_shift, axis),
+            ),
+        },
     };
-    let mut bottom_payload = match evicted {
-        Some(line_count) => FragmentPayload::EvictedInline { line_count },
-        None => push_lines(tree, &bottom_lines, bottom_shift, axis),
-    };
+    let no_lines = reuse.map_or(
+        top_lines.is_empty() && bottom_lines.is_empty(),
+        |(_, len, _)| len == 0,
+    );
     if let FragmentPayload::Columns(index) = fragment.payload() {
-        if top_lines.is_empty() && bottom_lines.is_empty() {
+        if no_lines {
             let start = content_edge(fragment.border_rect, border, padding, axis, dir, mode);
             let mut payload = |children: &[FragmentId]| {
                 let info = columns_of_piece(tree, index, children, start, axis.vertical);
@@ -1573,20 +1649,11 @@ pub(super) fn split_fragment(
     if let Some(bottom) = tree.get_mut(bottom_id) {
         bottom.set_payload(bottom_payload);
     }
-    for (_, items) in &bottom_lines {
-        for item in items {
-            match item {
-                LineItem::TextRun {
-                    node_id: Some(node),
-                    ..
-                } => tree.register_inline_node_extra(*node, bottom_id),
-                LineItem::InlineBoxDecoration {
-                    node_id: Some(node),
-                    ..
-                } => tree.register_inline_node_extra(*node, bottom_id),
-                _ => {}
-            }
-        }
+    if matches!(bottom_payload, FragmentPayload::LineRange { .. }) {
+        made.fresh.insert(bottom_id);
+    }
+    if let FragmentPayload::LineRange { start, len } = bottom_payload {
+        tree.register_inline_extras_in_lines(start, len, bottom_id);
     }
     tree.set_children(frag_id, &top_children);
     tree.set_children(bottom_id, &bottom_children);

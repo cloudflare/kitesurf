@@ -308,6 +308,12 @@ impl FragmentTree {
             ids.retain(settle);
             !ids.is_empty()
         });
+        self.inline_extra_seen.clear();
+        for (&node, ids) in &self.inline_node_extra {
+            for &id in ids {
+                self.inline_extra_seen.insert((node, id));
+            }
+        }
         self.split_parts.retain(|_, ids| {
             ids.retain(settle);
             !ids.is_empty()
