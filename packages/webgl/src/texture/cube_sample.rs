@@ -7,10 +7,9 @@
 
 use super::*;
 
-/// Our storage face order is `[+X, -X, +Y, -Y, +Z, -Z]`, while the canonical remap table uses
-/// `[-X, +X, -Y, +Y, -Z, +Z]`. The permutation swaps each pair, so mapping in either
-/// direction is the same table.
-const FACE_SWAP: [usize; 6] = [1, 0, 3, 2, 5, 4];
+// Our storage face order is `[+X, -X, +Y, -Y, +Z, -Z]`, while the canonical remap table uses
+// `[-X, +X, -Y, +Y, -Z, +Z]`. `face ^ 1` swaps opposite faces 0<->1, 2<->3, 4<->5, so mapping
+// in either direction is the same operation.
 
 /// Projects one direction onto face-local `(sc, tc, ma)` for `face`, with no zero terms.
 /// Face order matches `cube_face`: `+X, -X, +Y, -Y, +Z, -Z`.
@@ -169,7 +168,7 @@ fn remap_cube_tap(face: usize, x: i32, y: i32, size: i32) -> Option<(usize, i32,
     // Canonical 3D texel coordinates. CLAMP_TO_BORDER clamps to `[-1, size]`.
     let cx = x.clamp(-1, size);
     let cy = y.clamp(-1, size);
-    let tface = FACE_SWAP[face];
+    let tface = face ^ 1;
     let (c0, c1, c2) = match tface {
         0 => (0, size - 1 - cy, cx),
         1 => (size - 1, size - 1 - cy, size - 1 - cx),
@@ -193,7 +192,7 @@ fn remap_cube_tap(face: usize, x: i32, y: i32, size: i32) -> Option<(usize, i32,
     } else {
         return None;
     };
-    Some((FACE_SWAP[tface], s, t))
+    Some((tface ^ 1, s, t))
 }
 
 /// Reads one texel from `face` at a GL-oriented texel coordinate, applying sRGB decoding and
@@ -381,14 +380,13 @@ pub(super) fn sample_cube_level_lod(
                 ];
                 read_cube_level_taps(level_ref, indices)
             } else {
-                let taps = [(x0, y0), (x0 + 1, y0), (x0, y0 + 1), (x0 + 1, y0 + 1)];
                 let mut colors = [[0.0f32; 4]; 4];
                 let mut missing = None;
-                for (i, (x, y)) in taps.into_iter().enumerate() {
+                for i in 0..4usize {
+                    let x = x0 + (i & 1) as i32;
+                    let y = y0 + (i >> 1) as i32;
                     match remap_cube_tap(face, x, y, size) {
-                        Some((f, sx, sy)) => {
-                            colors[i] = fetch_face_texel(tex, level, f, sx, sy);
-                        }
+                        Some((f, sx, sy)) => colors[i] = fetch_face_texel(tex, level, f, sx, sy),
                         None => missing = Some(i),
                     }
                 }
@@ -402,8 +400,8 @@ pub(super) fn sample_cube_level_lod(
                             sum[ch] += c[ch];
                         }
                     }
-                    for ch in 0..4 {
-                        colors[missing][ch] = sum[ch] / 3.0;
+                    if let Some(slot) = colors.get_mut(missing) {
+                        *slot = [sum[0] / 3.0, sum[1] / 3.0, sum[2] / 3.0, sum[3] / 3.0];
                     }
                 }
                 colors
