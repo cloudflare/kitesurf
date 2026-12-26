@@ -32,6 +32,16 @@ impl Parser<'_> {
         }
     }
 
+    // Bail to the full parser on missing semicolons so `unfinished_statement` keeps
+    // its context-specific diagnostics (such as `await` outside async functions).
+    #[inline]
+    pub(super) fn pp_expect_semicolon(&mut self, pp: &mut PpState) -> bool {
+        if self.at_punct(Punct::Semicolon) {
+            return self.pp_bump(pp);
+        }
+        matches!(self.cur.kind, Punct::RBrace | TokenKind::Eof) || self.cur.line_terminator_before
+    }
+
     #[cold]
     #[inline(never)]
     fn pp_unexpected(&mut self, pp: &mut PpState) -> bool {
@@ -44,7 +54,7 @@ impl Parser<'_> {
         match self.cur.kind {
             Punct::LParen => true,
             TokenKind::Ident | TokenKind::IdentEsc => {
-                pp_guard!(self.ctx.in_generator || self.at_async_keyword(), true);
+                pp_guard!(self.ctx.in_generator, true);
                 let end = self.cur.span.end as usize;
                 let Some(&next) = self.source.as_bytes().get(end) else {
                     return false;
@@ -52,6 +62,7 @@ impl Parser<'_> {
                 if next > b' ' && next < 0x80 {
                     (next == b'=' && self.source.as_bytes().get(end + 1) == Some(&b'>'))
                         || next == b'/'
+                        || (next == b'(' && self.at_async_keyword())
                 } else {
                     next != b'\n' && next != b'\r'
                 }
@@ -238,7 +249,7 @@ impl Parser<'_> {
         Some(if was_cond { Lhs::Other } else { lhs })
     }
 
-    #[inline]
+    #[inline(always)]
     fn pp_binary(&mut self, pp: &mut PpState, allow_in: bool) -> Option<Lhs> {
         let (lhs, unary) = self.pp_unary(pp).into_lhs()?;
         pp_guard!(!is_binary_op(self.cur.kind, allow_in), Some(lhs));
@@ -278,7 +289,7 @@ impl Parser<'_> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn pp_unary(&mut self, pp: &mut PpState) -> PpUnary {
         match self.cur.kind {
             Punct::Plus
@@ -385,13 +396,13 @@ impl Parser<'_> {
         loop {
             match self.cur.kind {
                 Punct::Dot => {
-                    match self.lexer.skip_dot_chain_into(&mut self.cur) {
-                        Ok(true) => {
-                            lhs = Lhs::Member;
-                            continue;
-                        }
-                        Ok(false) => {}
-                        Err(err) => return pp.fail_none(err),
+                    let before = self.lexer.pos;
+                    if let Err(err) = self.lexer.skip_dot_chain_into(&mut self.cur) {
+                        return pp.fail_none(err);
+                    }
+                    if self.lexer.pos != before {
+                        lhs = Lhs::Member;
+                        continue;
                     }
                     pp_guard!(!self.pp_bump(pp), None);
                     if !self.cur.kind.is_ident_or_keyword() {
@@ -476,35 +487,74 @@ impl Parser<'_> {
     #[inline(always)]
     fn pp_primary(&mut self, pp: &mut PpState) -> Option<Lhs> {
         match self.cur.kind {
-            TokenKind::Ident if !self.at_async_keyword() => {
+            TokenKind::Ident => {
                 let sp = self.cur.span;
-                pp_guard!(!self.pp_bump(pp), None);
-                let first = self.source.as_bytes()[sp.start as usize];
+                let bytes = self.source.as_bytes();
+                let end = sp.end as usize;
+                let next = bytes.get(end).copied().unwrap_or(0);
+                if (next <= b' ' || next == b'/' || next >= 0x80) && self.at_async_keyword() {
+                    return self.pp_primary_rare(pp);
+                }
+                let first = bytes[sp.start as usize];
                 let user = self.lazy_user;
-                if user == 0
-                    && sp.end - sp.start >= 3
-                    && matches!(first, b'e' | b'a' | b'y' | b'l' | b'p' | b's' | b'i')
-                {
-                    return self.pp_check_fast_ident(pp, sp);
-                }
-                if user == 0 {
-                    return Some(Lhs::Ident);
-                }
-                if sp.end - sp.start == 1
+                let lhs = if user == 0 {
+                    if sp.end - sp.start >= 3
+                        && matches!(first, b'e' | b'a' | b'y' | b'l' | b'p' | b's' | b'i')
+                    {
+                        self.pp_check_fast_ident(pp, sp)?
+                    } else {
+                        Lhs::Ident
+                    }
+                } else if sp.end - sp.start == 1
                     && let Some(atom) = self.atoms.ascii_byte_atom(first)
                 {
                     if !self.atoms.last_user_eq(atom, user) {
                         self.note_lazy_ref_slow(atom, user);
                     }
-                    return Some(Lhs::Ident);
+                    Lhs::Ident
+                } else {
+                    self.pp_ident_lazy(pp, sp, first)?
+                };
+                if next == b'.'
+                    && bytes
+                        .get(end + 1)
+                        .is_some_and(|&b| super::super::lexer::is_ascii_ident_start(b))
+                {
+                    let dot_after = (end + 1) as u32;
+                    self.lexer.pos = dot_after;
+                    if let Err(err) = self.lexer.skip_dot_chain_into(&mut self.cur) {
+                        return pp.fail_none(err);
+                    }
+                    if self.lexer.pos != dot_after {
+                        return Some(Lhs::Member);
+                    }
+                    self.lexer.pos = end as u32;
                 }
-                self.pp_ident_lazy(pp, sp, first)
+                pp_guard!(!self.pp_bump(pp), None);
+                Some(lhs)
             }
             TokenKind::Number | TokenKind::BigInt | Kw::True | Kw::False | Kw::Null => {
                 pp_guard!(!self.pp_bump(pp), None);
                 Some(Lhs::Other)
             }
             Kw::This if self.lazy_user == 0 || (!self.ctx.in_arrow && !self.ctx.class_init) => {
+                let bytes = self.source.as_bytes();
+                let end = self.cur.span.end as usize;
+                if bytes.get(end) == Some(&b'.')
+                    && bytes
+                        .get(end + 1)
+                        .is_some_and(|&b| super::super::lexer::is_ascii_ident_start(b))
+                {
+                    let dot_after = (end + 1) as u32;
+                    self.lexer.pos = dot_after;
+                    if let Err(err) = self.lexer.skip_dot_chain_into(&mut self.cur) {
+                        return pp.fail_none(err);
+                    }
+                    if self.lexer.pos != dot_after {
+                        return Some(Lhs::Member);
+                    }
+                    self.lexer.pos = end as u32;
+                }
                 pp_guard!(!self.pp_bump(pp), None);
                 Some(Lhs::Other)
             }
@@ -632,10 +682,7 @@ impl Parser<'_> {
                 Ok(res) => res,
                 Err(err) => pp.fail_none(err),
             },
-            Kw::Class => match self.pp_class(pp, None) {
-                Ok(ok) => ok.then_some(Lhs::Other),
-                Err(err) => pp.fail_none(err),
-            },
+            Kw::Class => self.pp_class(pp, None).then_some(Lhs::Other),
             Punct::LBracket => self.pp_array(pp),
             Punct::LBrace => self.pp_object(pp),
             _ => None,

@@ -42,8 +42,6 @@ pub(crate) struct LazyRefs {
     scopes: Vec<LazyScope>,
     scratch_free: Vec<Atom>,
     own_names: [Atom; 3],
-    decl_marks: Vec<u32>,
-    decl_gen: u32,
 }
 
 impl LazyRefs {
@@ -61,16 +59,6 @@ impl LazyRefs {
         clear_bounded(&mut self.var_pool);
         clear_bounded(&mut self.scopes);
         clear_bounded(&mut self.scratch_free);
-        clear_bounded(&mut self.decl_marks);
-    }
-
-    fn next_decl_gen(&mut self) -> u32 {
-        self.decl_gen = self.decl_gen.wrapping_add(1);
-        if self.decl_gen == 0 {
-            self.decl_marks.fill(0);
-            self.decl_gen = 1;
-        }
-        self.decl_gen
     }
 }
 
@@ -231,8 +219,6 @@ impl<'a> Parser<'a> {
                     atoms.known_or_intern(Atom::ARGUMENTS, "arguments"),
                     atoms.known_or_intern(Atom::NEW_TARGET, "new.target"),
                 ],
-                decl_marks: Vec::new(),
-                decl_gen: 0,
             })
         });
         let user = atoms.new_user();
@@ -518,7 +504,7 @@ impl<'a> Parser<'a> {
             let vars = &state.var_pool[scope.var_start..];
             state.declared_pool.extend_from_slice(vars);
         }
-        if !self.skip_lazy_blocks {
+        if !self.skip_lazy_blocks && body.len != 0 {
             if sloppy && has_block_fn {
                 let extra = collect_function_vars(&self.arena, self.arena.stmt_items(body), true);
                 if let Some(state) = self.lazy_refs.as_deref_mut() {
@@ -668,6 +654,58 @@ impl<'a> Parser<'a> {
         }
         self.lazy_depth = depth;
         self.lazy_user = if depth == 0 { 0 } else { user };
+    }
+
+    #[inline(always)]
+    pub(crate) fn lazy_refs_len(&self) -> usize {
+        self.lazy_refs
+            .as_deref()
+            .map_or(0, |state| state.refs.len())
+    }
+
+    #[inline(never)]
+    pub(crate) fn filter_block_lazy_refs(&mut self, refs_start: usize, lex: &[(Atom, Span)]) {
+        let user = self.lazy_user;
+        if user == 0 || lex.is_empty() {
+            return;
+        }
+        let Some(state) = self.lazy_refs.as_deref_mut() else {
+            return;
+        };
+        if state.refs.len() <= refs_start {
+            return;
+        }
+        let marked_user = user | AtomTable::USER_DECL_BIT;
+        let last_users = self.atoms.last_users_mut();
+        for &(atom, _) in lex {
+            if let Some(slot) = last_users.get_mut(atom.0 as usize)
+                && *slot == user
+            {
+                *slot = marked_user;
+            }
+        }
+        let mut kept = refs_start;
+        let refs_len = state.refs.len();
+        for i in refs_start..refs_len {
+            let (atom, before) = state.refs[i];
+            let Some(slot) = last_users.get_mut(atom.0 as usize) else {
+                continue;
+            };
+            if *slot == marked_user {
+                *slot = before;
+                continue;
+            }
+            state.refs[kept] = (atom, before);
+            kept += 1;
+        }
+        state.refs.truncate(kept);
+        for &(atom, _) in lex {
+            if let Some(slot) = last_users.get_mut(atom.0 as usize)
+                && *slot == marked_user
+            {
+                *slot = user;
+            }
+        }
     }
 
     pub(crate) fn mark_immediate_function(&mut self, mut expr: ExprId) -> bool {
@@ -889,43 +927,33 @@ fn pop_lazy_frame_in_place(
         }
         return;
     }
-    let mark_gen = if declared_len > 3 {
-        let generation = state.next_decl_gen();
-        let atom_count = atoms.len();
-        if state.decl_marks.len() < atom_count {
-            state.decl_marks.resize(atom_count, 0);
-        }
-        for atom in &state.declared_pool[frame.declared_start..] {
-            state.decl_marks[atom.0 as usize] = generation;
-        }
-        Some(generation)
-    } else {
-        None
-    };
+    let frame_user = frame.user;
+    let marked_user = frame_user | AtomTable::USER_DECL_BIT;
     let parent_user = state.scopes.last().map(|scope| scope.user);
     let LazyRefs {
         refs,
         declared_pool,
         var_pool,
-        decl_marks,
         scratch_free,
         own_names,
         ..
     } = state;
-    let declared = &declared_pool[frame.declared_start..];
     let last_users = atoms.last_users_mut();
+    for &atom in &declared_pool[frame.declared_start..] {
+        if let Some(slot) = last_users.get_mut(atom.0 as usize)
+            && *slot == frame_user
+        {
+            *slot = marked_user;
+        }
+    }
     let mut kept = start;
     let refs_len = refs.len();
     for i in start..refs_len {
         let (atom, before) = refs[i];
-        let bound = match mark_gen {
-            Some(generation) => decl_marks.get(atom.0 as usize).copied() == Some(generation),
-            None => !declared.is_empty() && declared.contains(&atom),
-        };
         let Some(slot) = last_users.get_mut(atom.0 as usize) else {
             continue;
         };
-        if bound {
+        if *slot == marked_user {
             *slot = before;
             continue;
         }

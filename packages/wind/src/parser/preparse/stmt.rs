@@ -44,11 +44,16 @@ impl Parser<'_> {
                 }
             }
             in_prologue = false;
-            if !self.pp_stmt(pp, &mut lex, true, false)? {
+            if !self.pp_stmt(pp, &mut lex, true, false) {
                 return Ok(None);
             }
         }
         check_lex(self.atoms, &lex, &pp.vars[var_start..], params)?;
+        if self.lazy_depth != 0 {
+            for &(atom, _) in &lex {
+                self.declare_lazy_name(atom);
+            }
+        }
         Ok(Some(had_use_strict))
     }
 
@@ -75,29 +80,24 @@ impl Parser<'_> {
         lex: &mut SmallVec<[BoundName; 8]>,
         top: bool,
         single: bool,
-    ) -> PResult<bool> {
+    ) -> bool {
         if !self.pp_enter(pp, 1) {
-            return self.pp_stmt_bail();
+            return false;
         }
         let res = self.pp_stmt_inner(pp, lex, top, single);
         self.pop_depth();
         res
     }
 
-    #[cold]
-    #[inline(never)]
-    #[optimize(size)]
-    fn pp_stmt_bail(&self) -> PResult<bool> {
-        Ok(false)
-    }
-
-    fn pp_paren_expr(&mut self, pp: &mut PpState) -> PResult<bool> {
-        self.expect_punct(Punct::LParen)?;
-        let ok = self.pp_expr(pp, true).is_some();
-        if ok {
-            self.expect_punct(Punct::RParen)?;
+    fn pp_paren_expr(&mut self, pp: &mut PpState) -> bool {
+        if !self.pp_expect_punct(pp, Punct::LParen) {
+            return false;
         }
-        Ok(ok)
+        let ok = self.pp_expr(pp, true).is_some();
+        if ok && !self.pp_expect_punct(pp, Punct::RParen) {
+            return false;
+        }
+        ok
     }
 
     #[optimize(size)]
@@ -107,12 +107,9 @@ impl Parser<'_> {
         lex: &mut SmallVec<[BoundName; 8]>,
         top: bool,
         single: bool,
-    ) -> PResult<bool> {
+    ) -> bool {
         match self.cur.kind {
-            Punct::Semicolon => {
-                self.bump()?;
-                Ok(true)
-            }
+            Punct::Semicolon => self.pp_bump(pp),
             Punct::LBrace => self.pp_block(pp, &[]),
             Kw::Var => self.pp_var_stmt(pp, lex, BindMode::Var),
             Kw::Const if !single => self.pp_var_stmt(pp, lex, BindMode::Const),
@@ -128,9 +125,10 @@ impl Parser<'_> {
             Kw::Throw => self.pp_return_throw(pp, true),
             k @ (Kw::Break | Kw::Continue) => self.pp_break_continue(pp, k == Kw::Continue),
             Kw::Debugger => {
-                self.bump()?;
-                self.expect_semicolon()?;
-                Ok(true)
+                if !self.pp_bump(pp) {
+                    return false;
+                }
+                self.pp_expect_semicolon(pp)
             }
             Kw::With
             | Kw::Import
@@ -138,14 +136,13 @@ impl Parser<'_> {
             | Kw::Const
             | Kw::Class
             | Kw::Function
-            | Kw::Return => self.pp_stmt_bail(),
+            | Kw::Return => false,
             TokenKind::Ident | TokenKind::IdentEsc => self.pp_ident_stmt(pp, lex, top, single),
             _ => {
                 if self.pp_expr(pp, true).is_none() {
-                    return Ok(false);
+                    return false;
                 }
-                self.expect_semicolon()?;
-                Ok(true)
+                self.pp_expect_semicolon(pp)
             }
         }
     }
@@ -157,39 +154,57 @@ impl Parser<'_> {
         pp: &mut PpState,
         lex: &mut SmallVec<[BoundName; 8]>,
         mode: BindMode,
-    ) -> PResult<bool> {
-        self.bump()?;
+    ) -> bool {
+        if !self.pp_bump(pp) {
+            return false;
+        }
         if mode == BindMode::Var {
             self.has_var = true;
         }
-        pp!(self.pp_var_decls(pp, lex, mode, false).map(|r| r.0));
-        self.expect_semicolon()?;
-        Ok(true)
+        if !self.pp_var_decls(pp, lex, mode, false).0 {
+            return false;
+        }
+        self.pp_expect_semicolon(pp)
     }
 
     #[inline(never)]
     #[optimize(size)]
-    fn pp_if(&mut self, pp: &mut PpState, lex: &mut SmallVec<[BoundName; 8]>) -> PResult<bool> {
+    fn pp_if(&mut self, pp: &mut PpState, lex: &mut SmallVec<[BoundName; 8]>) -> bool {
         loop {
-            self.bump()?;
-            pp!(self.pp_paren_expr(pp));
-            pp!(self.pp_stmt(pp, lex, false, true));
-            if !self.eat_kw(Kw::Else)? {
+            if !self.pp_bump(pp) {
+                return false;
+            }
+            if !self.pp_paren_expr(pp) {
+                return false;
+            }
+            if !self.pp_stmt(pp, lex, false, true) {
+                return false;
+            }
+            if !self.at_kw(Kw::Else) {
                 break;
             }
+            if !self.pp_bump(pp) {
+                return false;
+            }
             if !self.at_kw(Kw::If) {
-                pp!(self.pp_stmt(pp, lex, false, true));
+                if !self.pp_stmt(pp, lex, false, true) {
+                    return false;
+                }
                 break;
             }
         }
-        Ok(true)
+        true
     }
 
     #[inline(never)]
     #[optimize(size)]
-    fn pp_while(&mut self, pp: &mut PpState, lex: &mut SmallVec<[BoundName; 8]>) -> PResult<bool> {
-        self.bump()?;
-        pp!(self.pp_paren_expr(pp));
+    fn pp_while(&mut self, pp: &mut PpState, lex: &mut SmallVec<[BoundName; 8]>) -> bool {
+        if !self.pp_bump(pp) {
+            return false;
+        }
+        if !self.pp_paren_expr(pp) {
+            return false;
+        }
         self.ctx.in_loop += 1;
         let r = self.pp_stmt(pp, lex, false, true);
         self.ctx.in_loop -= 1;
@@ -198,29 +213,37 @@ impl Parser<'_> {
 
     #[inline(never)]
     #[optimize(size)]
-    fn pp_do_while(
-        &mut self,
-        pp: &mut PpState,
-        lex: &mut SmallVec<[BoundName; 8]>,
-    ) -> PResult<bool> {
-        self.bump()?;
+    fn pp_do_while(&mut self, pp: &mut PpState, lex: &mut SmallVec<[BoundName; 8]>) -> bool {
+        if !self.pp_bump(pp) {
+            return false;
+        }
         self.ctx.in_loop += 1;
         let r = self.pp_stmt(pp, lex, false, true);
         self.ctx.in_loop -= 1;
-        pp!(r);
-        self.expect_kw(Kw::While)?;
-        pp!(self.pp_paren_expr(pp));
-        let _ = self.eat_punct(Punct::Semicolon)?;
-        Ok(true)
+        if !r {
+            return false;
+        }
+        if !self.at_kw(Kw::While) || !self.pp_bump(pp) {
+            return false;
+        }
+        if !self.pp_paren_expr(pp) {
+            return false;
+        }
+        if self.at_punct(Punct::Semicolon) {
+            return self.pp_bump(pp);
+        }
+        true
     }
 
     #[inline(never)]
     #[optimize(size)]
-    fn pp_return_throw(&mut self, pp: &mut PpState, is_throw: bool) -> PResult<bool> {
-        self.bump()?;
+    fn pp_return_throw(&mut self, pp: &mut PpState, is_throw: bool) -> bool {
+        if !self.pp_bump(pp) {
+            return false;
+        }
         if is_throw {
             if self.cur.line_terminator_before || self.pp_expr(pp, true).is_none() {
-                return Ok(false);
+                return false;
             }
         } else if !matches!(
             self.cur.kind,
@@ -228,15 +251,22 @@ impl Parser<'_> {
         ) && !self.cur.line_terminator_before
             && self.pp_expr(pp, true).is_none()
         {
-            return Ok(false);
+            return false;
         }
-        self.expect_semicolon()?;
-        Ok(true)
+        self.pp_expect_semicolon(pp)
     }
 
     #[inline(never)]
     #[optimize(size)]
-    fn pp_break_continue(&mut self, pp: &mut PpState, cont: bool) -> PResult<bool> {
+    fn pp_break_continue(&mut self, pp: &mut PpState, cont: bool) -> bool {
+        match self.pp_break_continue_inner(pp, cont) {
+            Ok(ok) => ok,
+            Err(err) => pp.fail_false(err),
+        }
+    }
+
+    #[optimize(size)]
+    fn pp_break_continue_inner(&mut self, pp: &mut PpState, cont: bool) -> PResult<bool> {
         self.bump()?;
         if !self.cur.line_terminator_before && self.at_ident() {
             let token = self.cur;
@@ -274,12 +304,18 @@ impl Parser<'_> {
         lex: &mut SmallVec<[BoundName; 8]>,
         top: bool,
         single: bool,
-    ) -> PResult<bool> {
-        if self.at_contextual("let") && self.let_starts_declaration()? {
-            if single {
-                return Ok(false);
+    ) -> bool {
+        if self.at_contextual("let") {
+            let starts = match self.let_starts_declaration() {
+                Ok(starts) => starts,
+                Err(err) => return pp.fail_false(err),
+            };
+            if starts {
+                if single {
+                    return false;
+                }
+                return self.pp_var_stmt(pp, lex, BindMode::Let);
             }
-            return self.pp_var_stmt(pp, lex, BindMode::Let);
         }
         let colon = ident_followed_by_colon(self.source.as_bytes(), self.cur.span.end as usize);
         if colon == Some(true) {
@@ -288,7 +324,10 @@ impl Parser<'_> {
         let contextual =
             self.at_async_keyword() || self.at_contextual("using") || self.at_contextual("await");
         if colon.is_none() || contextual {
-            let next = self.peek()?;
+            let next = match self.peek() {
+                Ok(next) => next,
+                Err(err) => return pp.fail_false(err),
+            };
             if matches!(next.kind, Punct::Colon) {
                 return self.pp_labeled(pp, lex);
             }
@@ -297,9 +336,11 @@ impl Parser<'_> {
                 && matches!(next.kind, Kw::Function)
             {
                 if single {
-                    return Ok(false);
+                    return false;
                 }
-                self.bump()?;
+                if !self.pp_bump(pp) {
+                    return false;
+                }
                 return self.pp_fn_decl(pp, lex, top, true);
             }
             if self.at_contextual("using")
@@ -308,19 +349,26 @@ impl Parser<'_> {
                     && matches!(next.kind, TokenKind::Ident)
                     && self.slice(next.span) == "using")
             {
-                return Ok(false);
+                return false;
             }
         }
         if self.pp_expr(pp, true).is_none() {
-            return Ok(false);
+            return false;
         }
-        self.expect_semicolon()?;
-        Ok(true)
+        self.pp_expect_semicolon(pp)
     }
 
     #[inline(never)]
     #[optimize(size)]
-    fn pp_labeled(
+    fn pp_labeled(&mut self, pp: &mut PpState, lex: &mut SmallVec<[BoundName; 8]>) -> bool {
+        match self.pp_labeled_inner(pp, lex) {
+            Ok(ok) => ok,
+            Err(err) => pp.fail_false(err),
+        }
+    }
+
+    #[optimize(size)]
+    fn pp_labeled_inner(
         &mut self,
         pp: &mut PpState,
         lex: &mut SmallVec<[BoundName; 8]>,
@@ -355,74 +403,100 @@ impl Parser<'_> {
         }
         let ok = self.pp_stmt(pp, lex, false, true);
         pp.labels.truncate(label_base);
-        ok
+        Ok(ok)
     }
 
-    fn pp_block(&mut self, pp: &mut PpState, extra: &[BoundName]) -> PResult<bool> {
-        self.expect_punct(Punct::LBrace)?;
-        let scope = self.push_lazy_scope();
+    fn pp_block(&mut self, pp: &mut PpState, extra: &[BoundName]) -> bool {
+        if !self.pp_expect_punct(pp, Punct::LBrace) {
+            return false;
+        }
+        let refs_mark = self.lazy_refs_len();
         let var_start = pp.vars.len();
         let mut lex: SmallVec<[BoundName; 8]> = SmallVec::new();
         while !self.at_eof() && !self.at_punct(Punct::RBrace) {
-            if !self.pp_stmt(pp, &mut lex, false, false)? {
-                self.pop_lazy_scope(scope);
-                return Ok(false);
+            if !self.pp_stmt(pp, &mut lex, false, false) {
+                return false;
             }
         }
-        self.expect_punct(Punct::RBrace)?;
-        check_lex(self.atoms, &lex, &pp.vars[var_start..], extra)?;
-        self.pop_lazy_scope(scope);
-        Ok(true)
+        if !self.pp_expect_punct(pp, Punct::RBrace) {
+            return false;
+        }
+        if let Err(err) = check_lex(self.atoms, &lex, &pp.vars[var_start..], extra) {
+            return pp.fail_false(err);
+        }
+        if !lex.is_empty() {
+            self.filter_block_lazy_refs(refs_mark, &lex);
+        }
+        true
     }
 
     #[inline(never)]
     #[optimize(size)]
-    fn pp_for(&mut self, pp: &mut PpState) -> PResult<bool> {
-        self.bump()?;
+    fn pp_for(&mut self, pp: &mut PpState) -> bool {
+        if !self.pp_bump(pp) {
+            return false;
+        }
         let for_await = if self.at_contextual("await") {
             if !self.ctx.allow_await {
-                return Ok(false);
+                return false;
             }
-            self.bump()?;
+            if !self.pp_bump(pp) {
+                return false;
+            }
             true
         } else {
             false
         };
-        self.expect_punct(Punct::LParen)?;
-        let scope = self.push_lazy_scope();
+        if !self.pp_expect_punct(pp, Punct::LParen) {
+            return false;
+        }
+        let refs_mark = self.lazy_refs_len();
         let mut hlex: SmallVec<[BoundName; 8]> = SmallVec::new();
-        let mode = if self.eat_kw(Kw::Var)? {
+        let mode = if self.at_kw(Kw::Var) {
+            if !self.pp_bump(pp) {
+                return false;
+            }
             self.has_var = true;
             Some(BindMode::Var)
-        } else if self.eat_kw(Kw::Const)? {
+        } else if self.at_kw(Kw::Const) {
+            if !self.pp_bump(pp) {
+                return false;
+            }
             Some(BindMode::Const)
-        } else if self.at_contextual("let") && self.let_starts_declaration()? {
-            self.bump()?;
-            Some(BindMode::Let)
+        } else if self.at_contextual("let") {
+            let starts = match self.let_starts_declaration() {
+                Ok(starts) => starts,
+                Err(err) => return pp.fail_false(err),
+            };
+            if starts {
+                if !self.pp_bump(pp) {
+                    return false;
+                }
+                Some(BindMode::Let)
+            } else {
+                None
+            }
         } else {
             None
         };
         let (mut count, mut init, mut lhs) = (0u32, false, Lhs::Other);
         let head_start = self.cur.span;
         if let Some(m) = mode {
-            let (ok, c, hi) = self.pp_var_decls(pp, &mut hlex, m, true)?;
+            let (ok, c, hi) = self.pp_var_decls(pp, &mut hlex, m, true);
             if !ok {
-                self.pop_lazy_scope(scope);
-                return Ok(false);
+                return false;
             }
             count = c;
             init = hi;
         } else if !self.at_punct(Punct::Semicolon) {
             let Some(l) = self.pp_expr(pp, false) else {
-                self.pop_lazy_scope(scope);
-                return Ok(false);
+                return false;
             };
             lhs = l;
         }
         let (is_in, is_of) = (self.at_kw(Kw::In), self.at_contextual("of"));
         if for_await && !is_of {
-            self.pop_lazy_scope(scope);
-            return Ok(false);
+            return false;
         }
         if is_in || is_of {
             let bad_async_of =
@@ -432,116 +506,169 @@ impl Parser<'_> {
                 || (mode.is_none()
                     && !(is_assignable_lhs(lhs, self.strict) || lhs == Lhs::Destruct))
             {
-                self.pop_lazy_scope(scope);
-                return Ok(false);
+                return false;
             }
-            self.bump()?;
+            if !self.pp_bump(pp) {
+                return false;
+            }
             let ok = if is_of {
                 self.pp_assign(pp, true).is_some()
             } else {
                 self.pp_expr(pp, true).is_some()
             };
             if !ok {
-                self.pop_lazy_scope(scope);
-                return Ok(false);
+                return false;
             }
         } else {
             if mode == Some(BindMode::Const) && !init {
-                self.pop_lazy_scope(scope);
-                return Ok(false);
+                return false;
             }
-            self.expect_punct(Punct::Semicolon)?;
+            if !self.pp_expect_punct(pp, Punct::Semicolon) {
+                return false;
+            }
             if !self.at_punct(Punct::Semicolon) && self.pp_expr(pp, true).is_none() {
-                self.pop_lazy_scope(scope);
-                return Ok(false);
+                return false;
             }
-            self.expect_punct(Punct::Semicolon)?;
+            if !self.pp_expect_punct(pp, Punct::Semicolon) {
+                return false;
+            }
             if !self.at_punct(Punct::RParen) && self.pp_expr(pp, true).is_none() {
-                self.pop_lazy_scope(scope);
-                return Ok(false);
+                return false;
             }
         }
-        self.expect_punct(Punct::RParen)?;
+        if !self.pp_expect_punct(pp, Punct::RParen) {
+            return false;
+        }
         let var_start = pp.vars.len();
         self.ctx.in_loop += 1;
         let ok = self.pp_stmt(pp, &mut SmallVec::new(), false, true);
         self.ctx.in_loop -= 1;
-        if !ok? {
-            self.pop_lazy_scope(scope);
-            return Ok(false);
+        if !ok {
+            return false;
         }
-        check_lex(self.atoms, &hlex, &pp.vars[var_start..], &[])?;
-        self.pop_lazy_scope(scope);
-        Ok(true)
+        if let Err(err) = check_lex(self.atoms, &hlex, &pp.vars[var_start..], &[]) {
+            return pp.fail_false(err);
+        }
+        if !hlex.is_empty() {
+            self.filter_block_lazy_refs(refs_mark, &hlex);
+        }
+        true
     }
 
     #[inline(never)]
     #[optimize(size)]
-    fn pp_switch(&mut self, pp: &mut PpState) -> PResult<bool> {
-        self.bump()?;
-        pp!(self.pp_paren_expr(pp));
-        self.expect_punct(Punct::LBrace)?;
-        let scope = self.push_lazy_scope();
+    fn pp_switch(&mut self, pp: &mut PpState) -> bool {
+        if !self.pp_bump(pp) {
+            return false;
+        }
+        if !self.pp_paren_expr(pp) {
+            return false;
+        }
+        if !self.pp_expect_punct(pp, Punct::LBrace) {
+            return false;
+        }
+        let refs_mark = self.lazy_refs_len();
         let var_start = pp.vars.len();
         let (mut lex, mut saw_def, mut ok) = (SmallVec::new(), false, true);
         self.ctx.in_switch += 1;
         while !self.at_eof() && !self.at_punct(Punct::RBrace) {
-            if self.eat_kw(Kw::Case)? {
+            if self.at_kw(Kw::Case) {
+                if !self.pp_bump(pp) {
+                    ok = false;
+                    break;
+                }
                 if self.pp_expr(pp, true).is_none() {
                     ok = false;
                     break;
                 }
-                self.expect_punct(Punct::Colon)?;
-            } else if self.eat_kw(Kw::Default)? {
+                if !self.pp_expect_punct(pp, Punct::Colon) {
+                    ok = false;
+                    break;
+                }
+            } else if self.at_kw(Kw::Default) {
+                if !self.pp_bump(pp) {
+                    ok = false;
+                    break;
+                }
                 if saw_def {
                     ok = false;
                     break;
                 }
                 saw_def = true;
-                self.expect_punct(Punct::Colon)?;
-            } else if !self.pp_stmt(pp, &mut lex, false, false)? {
+                if !self.pp_expect_punct(pp, Punct::Colon) {
+                    ok = false;
+                    break;
+                }
+            } else if !self.pp_stmt(pp, &mut lex, false, false) {
                 ok = false;
                 break;
             }
         }
         self.ctx.in_switch -= 1;
         if ok {
-            self.expect_punct(Punct::RBrace)?;
-            check_lex(self.atoms, &lex, &pp.vars[var_start..], &[])?;
+            if !self.pp_expect_punct(pp, Punct::RBrace) {
+                return false;
+            }
+            if let Err(err) = check_lex(self.atoms, &lex, &pp.vars[var_start..], &[]) {
+                return pp.fail_false(err);
+            }
+            if !lex.is_empty() {
+                self.filter_block_lazy_refs(refs_mark, &lex);
+            }
         }
-        self.pop_lazy_scope(scope);
-        Ok(ok)
+        ok
     }
 
     #[inline(never)]
     #[optimize(size)]
-    fn pp_try(&mut self, pp: &mut PpState) -> PResult<bool> {
-        self.bump()?;
-        pp!(self.pp_block(pp, &[]));
+    fn pp_try(&mut self, pp: &mut PpState) -> bool {
+        if !self.pp_bump(pp) {
+            return false;
+        }
+        if !self.pp_block(pp, &[]) {
+            return false;
+        }
         let mut tail = false;
-        if self.eat_kw(Kw::Catch)? {
-            tail = true;
-            let scope = self.push_lazy_scope();
-            let mut param: SmallVec<[BoundName; 1]> = SmallVec::new();
-            if self.eat_punct(Punct::LParen)? {
-                if !self.at_ident() {
-                    self.pop_lazy_scope(scope);
-                    return Ok(false);
-                }
-                let pair = self.parse_binding_identifier(false)?;
-                self.declare_lazy_name(pair.0);
-                param.push(pair);
-                self.expect_punct(Punct::RParen)?;
+        if self.at_kw(Kw::Catch) {
+            if !self.pp_bump(pp) {
+                return false;
             }
-            let ok = self.pp_block(pp, &param);
-            self.pop_lazy_scope(scope);
-            pp!(ok);
-        }
-        if self.eat_kw(Kw::Finally)? {
             tail = true;
-            pp!(self.pp_block(pp, &[]));
+            let refs_mark = self.lazy_refs_len();
+            let mut param: SmallVec<[BoundName; 1]> = SmallVec::new();
+            if self.at_punct(Punct::LParen) {
+                if !self.pp_bump(pp) {
+                    return false;
+                }
+                if !self.at_ident() {
+                    return false;
+                }
+                let pair = match self.parse_binding_identifier(false) {
+                    Ok(pair) => pair,
+                    Err(err) => return pp.fail_false(err),
+                };
+                param.push(pair);
+                if !self.pp_expect_punct(pp, Punct::RParen) {
+                    return false;
+                }
+            }
+            if !self.pp_block(pp, &param) {
+                return false;
+            }
+            if !param.is_empty() {
+                self.filter_block_lazy_refs(refs_mark, &param);
+            }
         }
-        Ok(tail)
+        if self.at_kw(Kw::Finally) {
+            if !self.pp_bump(pp) {
+                return false;
+            }
+            tail = true;
+            if !self.pp_block(pp, &[]) {
+                return false;
+            }
+        }
+        tail
     }
 
     fn pp_var_decls(
@@ -550,29 +677,40 @@ impl Parser<'_> {
         lex: &mut SmallVec<[BoundName; 8]>,
         mode: BindMode,
         in_for: bool,
-    ) -> PResult<(bool, u32, bool)> {
+    ) -> (bool, u32, bool) {
         let (mut count, mut init) = (0u32, false);
         loop {
             count += 1;
             let is_pat = !self.at_ident();
-            if !self.pp_pat(pp, lex, mode)? {
-                return Ok((false, count, init));
+            match self.pp_pat(pp, lex, mode) {
+                Ok(true) => {}
+                Ok(false) => return (false, count, init),
+                Err(err) => {
+                    pp.fail_false(err);
+                    return (false, count, init);
+                }
             }
-            if self.eat_punct(Punct::Assign)? {
+            if self.at_punct(Punct::Assign) {
+                if !self.pp_bump(pp) {
+                    return (false, count, init);
+                }
                 init = true;
                 if self.pp_assign(pp, !in_for).is_none() {
-                    return Ok((false, count, init));
+                    return (false, count, init);
                 }
             } else if (is_pat || mode == BindMode::Const)
                 && !(in_for && (self.at_kw(Kw::In) || self.at_contextual("of")))
             {
-                return Ok((false, count, init));
+                return (false, count, init);
             }
-            if !self.eat_punct(Punct::Comma)? {
+            if !self.at_punct(Punct::Comma) {
                 break;
             }
+            if !self.pp_bump(pp) {
+                return (false, count, init);
+            }
         }
-        Ok((true, count, init))
+        (true, count, init)
     }
 
     #[optimize(size)]
@@ -605,7 +743,9 @@ impl Parser<'_> {
                     self.declare_lazy_var(atom);
                     pp.vars.push(atom);
                 } else {
-                    self.declare_lazy_name(atom);
+                    if mode == BindMode::Param {
+                        self.declare_lazy_name(atom);
+                    }
                     lex.push((atom, span));
                 }
                 Ok(true)

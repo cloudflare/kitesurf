@@ -11,7 +11,7 @@ use crate::error::Span;
 use crate::parser::PError as JsError;
 
 #[inline]
-pub(super) fn is_ascii_ident_start(b: u8) -> bool {
+pub(crate) fn is_ascii_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b == b'$'
 }
 

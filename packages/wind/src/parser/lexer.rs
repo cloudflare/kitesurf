@@ -41,6 +41,7 @@ const fn trivia_lut() -> [u8; 256] {
 static TRIVIA_START: [u8; 256] = trivia_lut();
 
 pub(crate) use ident::decode_identifier;
+pub(crate) use ident::is_ascii_ident_start;
 pub(crate) use strings::{decode_string, decode_template_quasi};
 pub(crate) use swar::{swar_prescan_skip, swar_string_stop_len};
 

@@ -19,6 +19,18 @@ impl Parser<'_> {
         &mut self,
         pp: &mut PpState,
         decl_lex: Option<&mut SmallVec<[BoundName; 8]>>,
+    ) -> bool {
+        match self.pp_class_inner(pp, decl_lex) {
+            Ok(ok) => ok,
+            Err(err) => pp.fail_false(err),
+        }
+    }
+
+    #[optimize(size)]
+    fn pp_class_inner(
+        &mut self,
+        pp: &mut PpState,
+        decl_lex: Option<&mut SmallVec<[BoundName; 8]>>,
     ) -> PResult<bool> {
         if !self.pp_enter(pp, 1) {
             return Ok(false);
@@ -40,7 +52,6 @@ impl Parser<'_> {
         let name = if self.at_ident() {
             let pair = self.parse_binding_identifier(false)?;
             if let Some(lex) = decl_lex {
-                self.declare_lazy_name(pair.0);
                 lex.push(pair);
             }
             Some(pair)
@@ -235,7 +246,7 @@ impl Parser<'_> {
         let mut lex: SmallVec<[BoundName; 8]> = SmallVec::new();
         let mut ok = true;
         while !self.at_eof() && !self.at_punct(Punct::RBrace) {
-            if !self.pp_stmt(pp, &mut lex, true, false)? {
+            if !self.pp_stmt(pp, &mut lex, true, false) {
                 ok = false;
                 break;
             }
@@ -243,6 +254,11 @@ impl Parser<'_> {
         if ok {
             self.expect_punct(Punct::RBrace)?;
             check_lex(self.atoms, &lex, &pp.vars[var_start..], &[])?;
+            if self.lazy_depth != 0 {
+                for &(atom, _) in &lex {
+                    self.declare_lazy_name(atom);
+                }
+            }
         }
         for &a in &pp.vars[var_start..] {
             self.declare_lazy_name(a);
