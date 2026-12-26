@@ -818,3 +818,176 @@ fn class0_es5_ctor_cache_and_instanceof_with_overflow_prototype() {
     vm.collect_garbage(&mut DefaultHost);
     assert!(vm.heap.miscounted().is_empty());
 }
+
+#[test]
+fn close_scope_preserves_wide_outer_upvalues_across_blocks_loops_eval_and_throws() {
+    let mut source = String::from("(() => {\n");
+    for i in 0..180 {
+        source.push_str(&format!("let v{i} = {i};\n"));
+    }
+    source.push_str("const keep = [");
+    for i in 0..180 {
+        if i > 0 {
+            source.push(',');
+        }
+        source.push_str(&format!("() => v{i}"));
+    }
+    source.push_str(
+        r#"];
+        class C { static self() { return C; } static outer() { return v0 + v175; } }
+        class D { static outer() { return v1 + v176; } }
+        let f1, f2;
+        {
+            let inner = 10;
+            f1 = () => inner + v177;
+            f2 = () => v2 + inner;
+            inner = 25;
+        }
+        const loops = [];
+        for (let i = 0; i < 4; i++) {
+            loops.push(() => i * 10 + v178);
+        }
+        let fromTry;
+        try {
+            {
+                let a = 7;
+                {
+                    let b = 9;
+                    fromTry = () => a + b + v179;
+                    a = 17;
+                    throw 1;
+                }
+            }
+        } catch (_) {}
+        let fromEval;
+        {
+            let ev = 33;
+            fromEval = eval('() => ev + v174');
+            ev = 44;
+        }
+        v0 = 1000; v1 = 1001; v2 = 1002;
+        v174 = 2004; v175 = 2005; v176 = 2006; v177 = 2007; v178 = 2008; v179 = 2009;
+        return [
+            C.self() === C, C.outer(), D.outer(), f1(), f2(),
+            loops.map(f => f()).join(','), fromTry(), fromEval(),
+            keep[0]() + keep[179](),
+        ].join('|');
+    })()"#,
+    );
+    check(
+        &source,
+        "true|3005|3007|2032|1027|2008,2018,2028,2038|2035|2048|3009",
+    );
+}
+
+#[test]
+fn close_scope_in_wide_generator_survives_suspend_resume() {
+    let mut source = String::from("(() => {\nfunction* gen() {\n");
+    for i in 0..175 {
+        source.push_str(&format!("let g{i} = {i};\n"));
+    }
+    source.push_str("const keep = [");
+    for i in 0..175 {
+        if i > 0 {
+            source.push(',');
+        }
+        source.push_str(&format!("() => g{i}"));
+    }
+    source.push_str(
+        r#"];
+        const fns = [];
+        for (let k = 0; k < 3; k++) {
+            let blk = k + 1;
+            fns.push(() => k * 100 + blk + g174);
+            yield fns[k]();
+            blk += 10;
+            g174 += 1;
+        }
+        yield fns.map(f => f()).join(',') + ':' + (keep[0]() + keep[174]());
+    }
+    function stepDeep(it, depth) {
+        return depth > 0 ? stepDeep(it, depth - 1) : it.next().value;
+    }
+    const it = gen();
+    return [it.next().value, stepDeep(it, 3), stepDeep(it, 6), it.next().value].join('|');
+    })()"#,
+    );
+    check(&source, "175|277|379|188,289,390:177");
+}
+
+#[test]
+fn scope_close_rest_invariants_for_mixed_fast_wide_and_out_of_order_slots() {
+    use crate::value::Value;
+    let mut engine = Engine::new().expect("engine");
+    let vm = &mut engine.realm_mut().vm;
+    vm.regs.clear();
+    for slot in 0..400i32 {
+        vm.regs.push(Value::from_i32(slot * 10));
+    }
+    let u_caller = super::capture_upvalue(vm, 2);
+    let u_outer_fast = super::capture_upvalue(vm, 12);
+    let u_outer_wide1 = super::capture_upvalue(vm, 270);
+    let u_outer_wide2 = super::capture_upvalue(vm, 280);
+
+    super::close_scope_upvalues(vm, 10, 5, 290);
+    assert_eq!(vm.open_upvals.len(), 4);
+    assert_eq!(vm.open_upvals_top, 281);
+
+    let u_inner_fast = super::capture_upvalue(vm, 20);
+    let u_inner_wide = super::capture_upvalue(vm, 305);
+    let u_outer_fast2 = super::capture_upvalue(vm, 13);
+    let u_outer_wide3 = super::capture_upvalue(vm, 275);
+    vm.regs[20] = Value::from_i32(201);
+    vm.regs[305] = Value::from_i32(3051);
+    vm.regs[13] = Value::from_i32(131);
+    vm.regs[275] = Value::from_i32(2751);
+
+    super::close_scope_upvalues(vm, 10, 5, 290);
+    vm.regs[20] = Value::from_i32(-1);
+    vm.regs[305] = Value::from_i32(-1);
+    vm.regs[2] = Value::from_i32(29);
+    vm.regs[12] = Value::from_i32(129);
+    vm.regs[13] = Value::from_i32(139);
+    vm.regs[270] = Value::from_i32(2709);
+    vm.regs[275] = Value::from_i32(2759);
+    vm.regs[280] = Value::from_i32(2809);
+
+    assert_eq!(super::read_cell(vm, u_inner_fast), Value::from_i32(201));
+    assert_eq!(super::read_cell(vm, u_inner_wide), Value::from_i32(3051));
+    assert_eq!(super::read_cell(vm, u_caller), Value::from_i32(29));
+    assert_eq!(super::read_cell(vm, u_outer_fast), Value::from_i32(129));
+    assert_eq!(super::read_cell(vm, u_outer_fast2), Value::from_i32(139));
+    assert_eq!(super::read_cell(vm, u_outer_wide1), Value::from_i32(2709));
+    assert_eq!(super::read_cell(vm, u_outer_wide2), Value::from_i32(2809));
+    assert_eq!(super::read_cell(vm, u_outer_wide3), Value::from_i32(2759));
+    assert_eq!(vm.open_upvals.len(), 6);
+    assert_eq!(vm.open_upvals_top, 281);
+    assert!(vm.open_for_slot[20].is_none());
+    assert!(vm.open_for_slot[305].is_none());
+    assert_eq!(vm.open_for_slot[13], Some(u_outer_fast2));
+    assert_eq!(vm.open_for_slot[275], Some(u_outer_wide3));
+    let mut prefix = 0u32;
+    for entry in &vm.open_upvals {
+        prefix = prefix.max(entry.slot + 1);
+        assert_eq!(entry.max_top, prefix);
+    }
+
+    super::close_scope_upvalues(vm, 10, 3, 0);
+    for slot in [13usize, 270, 275, 280] {
+        vm.regs[slot] = Value::from_i32(-1);
+    }
+    vm.regs[2] = Value::from_i32(30);
+    vm.regs[12] = Value::from_i32(130);
+    assert_eq!(vm.open_upvals.len(), 2);
+    assert_eq!(vm.open_upvals_top, 13);
+    assert_eq!(super::read_cell(vm, u_caller), Value::from_i32(30));
+    assert_eq!(super::read_cell(vm, u_outer_fast), Value::from_i32(130));
+    assert_eq!(super::read_cell(vm, u_outer_fast2), Value::from_i32(139));
+    assert_eq!(super::read_cell(vm, u_outer_wide1), Value::from_i32(2709));
+    assert_eq!(super::read_cell(vm, u_outer_wide2), Value::from_i32(2809));
+    assert_eq!(super::read_cell(vm, u_outer_wide3), Value::from_i32(2759));
+
+    super::close_upvalues(vm, 0);
+    assert!(vm.open_upvals.is_empty());
+    assert_eq!(vm.open_upvals_top, 0);
+}
