@@ -28,7 +28,6 @@ use crate::atom::{Atom, AtomTable};
 use crate::error::{JsError, Span};
 use crate::string::StringArena;
 use crate::value::StringId;
-pub(crate) use ident_cache::{IDENT_CACHE_LEN, IDENT_CACHE_MIN_SOURCE, IdentCacheEntry};
 pub(crate) use lazy_state::{
     LazyRefs, parse_dynamic_function_with_scratch, parse_script_rules_with_scratch,
 };
@@ -266,7 +265,7 @@ pub(crate) struct Parser<'a> {
     pub(crate) lazy_refs: Option<Box<LazyRefs>>,
     pub(crate) lazy_depth: u32,
     pub(crate) lazy_user: u32,
-    pub(crate) ident_cache: Vec<IdentCacheEntry>,
+    pub(crate) ident_cache_epoch: u16,
     pub(crate) has_dynamic: bool,
     pub(crate) has_with: bool,
     pub(crate) has_private: bool,

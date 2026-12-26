@@ -2,28 +2,64 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use core::cell::RefCell;
+
 use crate::atom::Atom;
 use crate::error::Span;
 use crate::parser::Parser;
 
-pub(crate) const IDENT_CACHE_LEN: usize = 512;
-pub(crate) const IDENT_CACHE_MIN_SOURCE: usize = 2048;
+const IDENT_CACHE_LEN: usize = 512;
 
 #[derive(Clone, Copy)]
-pub(crate) struct IdentCacheEntry {
+struct IdentCacheEntry {
     start: u32,
-    len: u32,
     head: u32,
     atom: Atom,
+    len: u16,
+    epoch: u16,
 }
 
 impl IdentCacheEntry {
-    pub(crate) const EMPTY: Self = Self {
+    const EMPTY: Self = Self {
         start: 0,
-        len: 0,
         head: 0,
-        atom: Atom::INVALID,
+        atom: Atom(0),
+        len: 0,
+        epoch: 0,
     };
+}
+
+struct IdentCache {
+    entries: [IdentCacheEntry; IDENT_CACHE_LEN],
+    epoch: u16,
+}
+
+impl IdentCache {
+    const fn new() -> Self {
+        Self {
+            entries: [IdentCacheEntry::EMPTY; IDENT_CACHE_LEN],
+            epoch: 0,
+        }
+    }
+
+    fn next_epoch(&mut self) -> u16 {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.entries.fill(IdentCacheEntry::EMPTY);
+            self.epoch = 1;
+        }
+        self.epoch
+    }
+}
+
+// Static BSS storage keeps per-parse intern caching out of `TalcHeap`, so parsing
+// never fragments or pins the main heap below the growing object cell table.
+thread_local! {
+    static IDENT_CACHE: RefCell<IdentCache> = const { RefCell::new(IdentCache::new()) };
+}
+
+pub(crate) fn next_ident_cache_epoch() -> u16 {
+    IDENT_CACHE.with(|cell| cell.try_borrow_mut().map_or(0, |mut c| c.next_epoch()))
 }
 
 #[inline(always)]
@@ -42,6 +78,43 @@ fn ident_head_u32(bytes: &[u8], start: usize, len: u32) -> u32 {
         0
     };
     b0 | (b1 << 8) | (b2 << 16)
+}
+
+#[inline(always)]
+fn lookup_ident_cache(
+    bytes: &[u8],
+    start: usize,
+    end: usize,
+    len: u32,
+    head: u32,
+    slot: usize,
+    epoch: u16,
+) -> Option<Atom> {
+    IDENT_CACHE.with(|cell| {
+        let Ok(cache) = cell.try_borrow() else {
+            return None;
+        };
+        let entry = cache.entries[slot];
+        if entry.epoch != epoch || u32::from(entry.len) != len || entry.head != head {
+            return None;
+        }
+        if len <= 4 {
+            return Some(entry.atom);
+        }
+        let es = entry.start as usize;
+        let a = bytes.get(es + 4..es + len as usize)?;
+        let b = bytes.get(start + 4..end)?;
+        crate::atom::bytes_equal(a, b).then_some(entry.atom)
+    })
+}
+
+#[inline(always)]
+fn store_ident_cache(slot: usize, entry: IdentCacheEntry) {
+    IDENT_CACHE.with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            cache.entries[slot] = entry;
+        }
+    });
 }
 
 impl Parser<'_> {
@@ -64,7 +137,8 @@ impl Parser<'_> {
     #[inline(never)]
     pub(crate) fn intern_ident_multi(&mut self, span: Span) -> Atom {
         let len = span.end - span.start;
-        if self.ident_cache.len() == IDENT_CACHE_LEN {
+        let epoch = self.ident_cache_epoch;
+        if epoch != 0 && len <= u32::from(u16::MAX) {
             let bytes = self.source.as_bytes();
             let start = span.start as usize;
             let end = span.end as usize;
@@ -73,27 +147,20 @@ impl Parser<'_> {
             let hash =
                 (head ^ (last << 24) ^ len.wrapping_mul(0x9E37_79B1)).wrapping_mul(0x85EB_CA6B);
             let slot = (hash >> 23) as usize;
-            let entry = self.ident_cache[slot];
-            if entry.len == len && entry.head == head {
-                if len <= 4 {
-                    return entry.atom;
-                }
-                let es = entry.start as usize;
-                if let (Some(a), Some(b)) = (
-                    bytes.get(es + 4..es + len as usize),
-                    bytes.get(start + 4..end),
-                ) && crate::atom::bytes_equal(a, b)
-                {
-                    return entry.atom;
-                }
+            if let Some(atom) = lookup_ident_cache(bytes, start, end, len, head, slot, epoch) {
+                return atom;
             }
             let atom = self.atoms.intern_multi(self.slice(span));
-            self.ident_cache[slot] = IdentCacheEntry {
-                start: span.start,
-                len,
-                head,
-                atom,
-            };
+            store_ident_cache(
+                slot,
+                IdentCacheEntry {
+                    start: span.start,
+                    head,
+                    atom,
+                    len: len as u16,
+                    epoch,
+                },
+            );
             return atom;
         }
         self.atoms.intern_multi(self.slice(span))
@@ -102,6 +169,8 @@ impl Parser<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::{IdentCache, IdentCacheEntry};
+    use crate::atom::Atom;
     use crate::atom::AtomTable;
     use crate::parser::ast::{FunctionAst, LazyBits, Program};
     use crate::parser::{parse_script, parse_script_with_lazy};
@@ -223,5 +292,67 @@ mod tests {
             forced_engine().eval_script(src).expect("lazy"),
             "209,109,80,15,27,20"
         );
+    }
+
+    #[test]
+    fn ident_cache_epoch_wraparound_and_cross_table_isolation() {
+        let mut cache = IdentCache::new();
+        cache.entries[0] = IdentCacheEntry {
+            start: 0,
+            head: 1,
+            atom: Atom(7),
+            len: 4,
+            epoch: u16::MAX,
+        };
+        cache.epoch = u16::MAX;
+        assert_eq!(cache.next_epoch(), 1);
+        assert_eq!(cache.entries[0].epoch, 0);
+
+        let src = "function f() { return sharedName + sharedName; }";
+        let mut t1 = AtomTable::with_known_names();
+        let p1 = parse_script(src, &mut t1, false).expect("parse t1");
+        let mut t2 = AtomTable::new();
+        let p2 = parse_script(src, &mut t2, false).expect("parse t2");
+        assert_ne!(t1.lookup("sharedName"), t2.lookup("sharedName"));
+        assert_eq!(fn_free_names(&p1, &t1, "f").1, &["sharedName"][..]);
+        assert_eq!(fn_free_names(&p2, &t2, "f").1, &["sharedName"][..]);
+    }
+
+    #[test]
+    fn decl_mark_in_place_preserves_outer_users_and_leaves_no_sentinel() {
+        let src = "(function() {
+            let outerA = 1, outerB = 2, outerC = 3, outerD = 4, outerE = 5, d4 = 6;
+            function outer() {
+                let before = outerA + outerB + outerC + outerD + outerE + d4;
+                function inner() {
+                    var d1 = 10, d2 = 20, d3 = 30, d4 = 999, outerA = 40;
+                    var outerA = 50;
+                    return d1 + d2 + d3 + outerA + outerB;
+                }
+                let after = outerA + d4;
+                return before + inner() + after;
+            }
+            return outer();
+        })()";
+        let expected_outer = &["d4", "outerA", "outerB", "outerC", "outerD", "outerE"][..];
+        let mut full_atoms = AtomTable::new();
+        let full = parse_script_with_lazy(src, &mut full_atoms, false, true, 0).expect("full");
+        assert_eq!(
+            fn_free_names(&full, &full_atoms, "inner").1,
+            &["outerB"][..]
+        );
+        assert_eq!(fn_free_names(&full, &full_atoms, "outer").1, expected_outer);
+        assert!(!full_atoms.last_users_mut().contains(&u32::MAX));
+
+        let mut prep_atoms = AtomTable::new();
+        let prep = parse_script_with_lazy(src, &mut prep_atoms, false, true, 1).expect("prep");
+        let (pf, prep_outer) = fn_free_names(&prep, &prep_atoms, "outer");
+        assert!(pf.lazy.has(LazyBits::PREPARSED));
+        assert!(!pf.lazy.has(LazyBits::NO_REFS));
+        assert_eq!(prep_outer, expected_outer);
+        assert!(!prep_atoms.last_users_mut().contains(&u32::MAX));
+
+        assert_eq!(crate::eval_fresh(src).expect("eager"), "140");
+        assert_eq!(forced_engine().eval_script(src).expect("lazy"), "140");
     }
 }

@@ -15,10 +15,7 @@ use crate::parser::ast::{
     Range, StmtId, StmtKind, SwitchCase, VarKind,
 };
 use crate::parser::lexer::Lexer;
-use crate::parser::{
-    EvalRules, FuncContext, IDENT_CACHE_LEN, IDENT_CACHE_MIN_SOURCE, IdentCacheEntry, PError,
-    PResult, Parser, decl_scope, preparse,
-};
+use crate::parser::{EvalRules, FuncContext, PError, PResult, Parser, decl_scope, preparse};
 
 /// One open scope of the free-reference stack. `start`, `declared_start` and `var_start` are
 /// offsets into the pools on `LazyRefs`.
@@ -42,8 +39,6 @@ pub(crate) struct LazyRefs {
     scopes: Vec<LazyScope>,
     scratch_free: Vec<Atom>,
     own_names: [Atom; 3],
-    decl_marks: Vec<u32>,
-    decl_gen: u32,
 }
 
 impl LazyRefs {
@@ -61,16 +56,6 @@ impl LazyRefs {
         clear_bounded(&mut self.var_pool);
         clear_bounded(&mut self.scopes);
         clear_bounded(&mut self.scratch_free);
-        clear_bounded(&mut self.decl_marks);
-    }
-
-    fn next_decl_gen(&mut self) -> u32 {
-        self.decl_gen = self.decl_gen.wrapping_add(1);
-        if self.decl_gen == 0 {
-            self.decl_marks.fill(0);
-            self.decl_gen = 1;
-        }
-        self.decl_gen
     }
 }
 
@@ -201,11 +186,7 @@ impl<'a> Parser<'a> {
             lazy_refs,
             lazy_depth: 0,
             lazy_user: 0,
-            ident_cache: if source.len() >= IDENT_CACHE_MIN_SOURCE {
-                vec![IdentCacheEntry::EMPTY; IDENT_CACHE_LEN]
-            } else {
-                Vec::new()
-            },
+            ident_cache_epoch: crate::parser::ident_cache::next_ident_cache_epoch(),
             has_dynamic: false,
             has_with: false,
             has_private: false,
@@ -231,8 +212,6 @@ impl<'a> Parser<'a> {
                     atoms.known_or_intern(Atom::ARGUMENTS, "arguments"),
                     atoms.known_or_intern(Atom::NEW_TARGET, "new.target"),
                 ],
-                decl_marks: Vec::new(),
-                decl_gen: 0,
             })
         });
         let user = atoms.new_user();
@@ -889,41 +868,40 @@ fn pop_lazy_frame_in_place(
         }
         return;
     }
-    let mark_gen = if declared_len > 3 {
-        let generation = state.next_decl_gen();
-        let atom_count = atoms.len();
-        if state.decl_marks.len() < atom_count {
-            state.decl_marks.resize(atom_count, 0);
-        }
-        for atom in &state.declared_pool[frame.declared_start..] {
-            state.decl_marks[atom.0 as usize] = generation;
-        }
-        Some(generation)
-    } else {
-        None
-    };
+    const DECL_MARK: u32 = u32::MAX;
     let parent_user = state.scopes.last().map(|scope| scope.user);
     let LazyRefs {
         refs,
         declared_pool,
         var_pool,
-        decl_marks,
         scratch_free,
         own_names,
         ..
     } = state;
     let declared = &declared_pool[frame.declared_start..];
     let last_users = atoms.last_users_mut();
+    let use_mark = declared.len() > 3;
+    if use_mark {
+        let frame_user = frame.user;
+        for &atom in declared {
+            if let Some(slot) = last_users.get_mut(atom.0 as usize)
+                && *slot == frame_user
+            {
+                *slot = DECL_MARK;
+            }
+        }
+    }
     let mut kept = start;
     let refs_len = refs.len();
     for i in start..refs_len {
         let (atom, before) = refs[i];
-        let bound = match mark_gen {
-            Some(generation) => decl_marks.get(atom.0 as usize).copied() == Some(generation),
-            None => !declared.is_empty() && declared.contains(&atom),
-        };
         let Some(slot) = last_users.get_mut(atom.0 as usize) else {
             continue;
+        };
+        let bound = if use_mark {
+            *slot == DECL_MARK
+        } else {
+            !declared.is_empty() && declared.contains(&atom)
         };
         if bound {
             *slot = before;
