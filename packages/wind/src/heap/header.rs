@@ -86,6 +86,8 @@ pub enum ObjectKind {
     Arguments,
     /// `String` object that has not stored its characters as properties.
     BoxedString,
+    /// Internal 32-byte cell packing `(getter_id, setter_id)` in `payload`.
+    AccessorPair,
 }
 
 impl ObjectKind {
@@ -119,6 +121,7 @@ impl ObjectKind {
             19 => Self::TypedArray,
             20 => Self::Arguments,
             21 => Self::BoxedString,
+            22 => Self::AccessorPair,
             _ => Self::Free,
         }
     }

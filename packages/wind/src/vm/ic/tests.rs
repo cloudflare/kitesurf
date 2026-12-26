@@ -681,3 +681,223 @@ fn own_shortcut_direct_calls_gc_invalidation_and_demotion() {
         assert_eq!(total(Event::BuiltinCall), builtin_before);
     }
 }
+
+#[test]
+fn shaped_accessor_pairs_cover_reads_writes_redefines_order_integrity_and_gc() {
+    let source = r#"(() => {
+        "use strict";
+        const sections = [];
+        let out = [];
+        const push = (...xs) => out.push(...xs.map(String));
+        const end = () => { sections.push(out.join(':')); out = []; };
+        {
+            const o = {
+                n: 0,
+                get value() { return this.n; },
+                set value(v) { this.n = v; },
+                tail: 9,
+            };
+            o.value = 5;
+            const d = Object.getOwnPropertyDescriptor(o, 'value');
+            push(o.value, Object.keys(o).join(','), typeof d.get, typeof d.set,
+                d.enumerable, d.configurable);
+        }
+        end();
+        {
+            const o = { a: 1, b: 2, c: 3 };
+            let a = 1;
+            Object.defineProperty(o, 'a', {
+                get() { return a; },
+                set(v) { a = v; },
+                enumerable: true,
+                configurable: true,
+            });
+            push(Object.keys(o).join(','));
+            o.a = 23;
+            push(o.a);
+            Object.defineProperty(o, 'a', {
+                get() { return a; },
+                set(v) { a = v + 47; },
+                enumerable: true,
+                configurable: true,
+            });
+            o.a = 23;
+            push(o.a);
+            Object.defineProperty(o, 'a', {
+                value: 99, writable: true, enumerable: true, configurable: true,
+            });
+            push(o.a);
+            let pairValue = 99;
+            Object.defineProperty(o, 'a', {
+                get() { return pairValue; },
+                set(v) { pairValue = v; },
+                enumerable: true,
+                configurable: true,
+            });
+            push(o.a);
+            push(delete o.b);
+            o.a = 41;
+            push(o.a);
+            push(o.b);
+            push(Object.keys(o).join(','));
+        }
+        end();
+        {
+            let setOnly = 0;
+            const so = {};
+            Object.defineProperty(so, 'x', {
+                set(v) { setOnly = v; },
+                enumerable: true,
+                configurable: true,
+            });
+            push(so.x);
+            so.x = 13;
+            push(setOnly);
+            let frozenVal = 0;
+            const fr = {};
+            Object.defineProperty(fr, 'x', {
+                get() { return frozenVal; },
+                set(v) { frozenVal = v; },
+                enumerable: true,
+                configurable: true,
+            });
+            Object.freeze(fr);
+            fr.x = 12;
+            push(frozenVal === 12 ? 'ok' : 'bad');
+            let err = '';
+            try { Object.defineProperty(fr, 'x', { value: 1 }); } catch (e) { err = e.name; }
+            push(err);
+            let sealVal = 0;
+            const sealed = {};
+            Object.defineProperty(sealed, 'x', {
+                get() { return sealVal; },
+                set(v) { sealVal = v; },
+                enumerable: true,
+                configurable: true,
+            });
+            Object.seal(sealed);
+            sealed.x = 12;
+            push(sealVal);
+            push(Object.isSealed(sealed));
+            let neVal = 1;
+            const ne = {};
+            Object.defineProperty(ne, 'x', {
+                get() { return neVal; },
+                set(v) { neVal = v; },
+                enumerable: true,
+                configurable: true,
+            });
+            Object.preventExtensions(ne);
+            push(!Object.isExtensible(ne));
+            Object.defineProperty(ne, 'x', {
+                get() { return 2; },
+                set(v) { neVal = v; },
+                enumerable: true,
+                configurable: true,
+            });
+            push(ne.x);
+        }
+        end();
+        {
+            let tag = 't0';
+            class Base {
+                constructor() { this._a = 1; }
+                get a() { return this._a; }
+                set a(v) { this._a = v; }
+                static get tag() { return tag; }
+                static set tag(v) { tag = v; }
+            }
+            class Sub extends Base {}
+            const sub = new Sub();
+            sub.a = 13;
+            push(sub.a);
+            Base.tag = 't3';
+            push(Base.tag);
+            push(Sub.tag);
+            push(Object.getOwnPropertyNames(Base).join(','));
+        }
+        end();
+        {
+            const ten = {};
+            let sum = 0;
+            for (let i = 1; i <= 10; i++) {
+                let v = i;
+                Object.defineProperty(ten, 'p' + i, {
+                    get() { return v; },
+                    set(nv) { v = nv; },
+                    enumerable: true,
+                    configurable: true,
+                });
+                sum += ten['p' + i];
+            }
+            push(Object.keys(ten).length);
+            push(sum);
+        }
+        end();
+        return sections.join('|');
+    })()"#;
+    assert_eq!(
+        crate::eval_fresh(source).expect("shaped accessor pairs"),
+        concat!(
+            "5:n,value,tail:function:function:true:true|",
+            "a,b,c:23:70:99:99:true:41:undefined:a,c|",
+            "undefined:13:ok:TypeError:12:true:true:2|",
+            "13:t3:t3:length,name,prototype,tag|10:55"
+        )
+    );
+
+    let mut engine = Engine::new().expect("engine");
+    run(
+        &mut engine,
+        "var ten = {}; for (let i = 1; i <= 10; i++) { let v = i;
+             Object.defineProperty(ten, 'p' + i, { get() { return v },
+                 set(nv) { v = nv }, enumerable: true, configurable: true }) }",
+    );
+    let vm = &mut engine.realm_mut().vm;
+    let ten_atom = vm.atoms.intern("ten");
+    let ten_id = vm
+        .global_binding(ten_atom)
+        .expect("ten")
+        .value
+        .as_object()
+        .expect("ten object");
+    assert!(vm.heap.shape_of(ten_id).is_dynamic());
+
+    run(
+        &mut engine,
+        "var gcState = { n: 0 }, gcObj = {};
+         (function () {
+             const getter = function () { return gcState.n };
+             const setter = function (v) { gcState.n = v };
+             Object.defineProperty(gcObj, 'x', {
+                 get: getter, set: setter, configurable: true });
+         })();",
+    );
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    assert_eq!(run(&mut engine, "gcObj.x = 7; gcObj.x"), "7");
+
+    if !cfg!(feature = "gc_zeal") {
+        let mut engine = Engine::new().expect("engine");
+        run(
+            &mut engine,
+            r#"var pairObj = { n: 0, get value() { return this.n }, set value(v) { this.n = v } };
+               class C { static get tag() { return 2 } }
+               function warmPairs(n) {
+                   let sum = 0;
+                   for (let i = 0; i < n; i++) {
+                       pairObj.value = i;
+                       sum += pairObj.value;
+                       sum += C.tag;
+                   }
+                   return sum;
+               }
+               warmPairs(4);"#,
+        );
+        let nested_before = total(Event::NestedRun);
+        assert_eq!(run(&mut engine, "warmPairs(8)"), "44");
+        assert_eq!(total(Event::NestedRun) - nested_before, 1);
+    }
+}

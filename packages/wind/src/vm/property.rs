@@ -14,7 +14,8 @@ pub(super) mod array_set_length;
 pub(super) mod spread;
 mod store;
 pub(crate) use store::{
-    add_computed, add_property, change_attributes, close_gap, read_shaped_accessor, store_in_shape,
+    add_computed, add_property, alloc_accessor_pair, change_attributes, close_gap,
+    pack_accessor_pair, read_shaped_accessor, store_in_shape,
 };
 #[cfg(test)]
 mod assignment_tests;
@@ -188,7 +189,15 @@ fn own_read_only(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
     vm.heap
         .shapes
         .lookup(header.shape, atom)
-        .is_some_and(|slot| !slot.flags.is_accessor_pair() && !slot.flags.is_writable())
+        .is_some_and(|slot| {
+            if slot.flags.is_accessor() {
+                let raw = read_own_slot(vm, id, header, slot.offset);
+                let (_, setter) = read_shaped_accessor(vm, slot.flags, raw);
+                !is_callable(vm, setter)
+            } else {
+                !slot.flags.is_writable()
+            }
+        })
 }
 /// Writes an own data property at `offset` and makes room for it if there is none yet. That can
 /// move the cells, so whoever points at them has to look again.

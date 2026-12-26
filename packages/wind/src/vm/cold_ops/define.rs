@@ -7,7 +7,7 @@
 use super::*;
 
 use crate::builtins::object::CLOSURE_META_FLAG;
-use crate::compiler::bytecode::DEFINE_OWN;
+use crate::compiler::bytecode::{DEFINE_OWN, DEFINE_SETTER};
 use crate::heap::ObjHeader;
 use crate::value::{ObjectId, ShapeId};
 use crate::vm::string_key::string_to_atom;
@@ -66,7 +66,9 @@ pub(super) fn define_computed_prop(
     let key = read_reg(vm, base, args.b1());
     let value = read_reg(vm, base, args.b2());
     if args.b3() & DEFINE_OWN != 0 {
-        if !define_closure_meta_member(vm, target, key, value, args.b3()) {
+        if !define_closure_meta_member(vm, target, key, value, args.b3())
+            && !define_class_accessor_fast(vm, target, key, value, args.b3())
+        {
             crate::vm::reflect_api::define_member(vm, host, target, key, value, args.b3())?;
         }
         return Ok(ExtOutcome::Continue);
@@ -94,6 +96,59 @@ pub(super) fn define_computed_prop(
         return Err(property::type_error("cannot redefine property").into());
     }
     Ok(ExtOutcome::Continue)
+}
+
+/// Defines a class accessor directly in a shape slot, merging into an existing configurable slot.
+/// Other targets, attributes, or existing slots fall back to the general descriptor path.
+fn define_class_accessor_fast(
+    vm: &mut Vm,
+    target: Value,
+    key: Value,
+    value: Value,
+    attributes: u8,
+) -> bool {
+    if attributes & PropertyFlags::ACCESSOR.0 == 0 {
+        return false;
+    }
+    let Some(id) = target.as_object() else {
+        return false;
+    };
+    let Some(key_id) = key.as_string() else {
+        return false;
+    };
+    let atom = string_to_atom(vm, key_id);
+    let header = vm.heap.header(id);
+    let closure_ok = header.kind == ObjectKind::Closure
+        && header.flags & CLOSURE_META_FLAG != 0
+        && atom != Atom::LENGTH
+        && atom != Atom::NAME
+        && atom != vm.atom_prototype;
+    if (header.kind != ObjectKind::Ordinary && !closure_ok)
+        || matches!(header.shape, ShapeId::DICT | ShapeId::PROXY)
+        || crate::vm::property_cold::atom_index(vm, atom).is_some()
+        || crate::vm::call_cold::is_private_atom(atom)
+    {
+        return false;
+    }
+    let setter = attributes & DEFINE_SETTER != 0;
+    let (get, set) = if let Some(slot) = vm.heap.shapes.lookup(header.shape, atom) {
+        if !slot.flags.is_accessor() || !slot.flags.contains(PropertyFlags::CONFIGURABLE) {
+            return false;
+        }
+        let raw = property::read_own_slot(vm, id, header, slot.offset);
+        let (old_get, old_set) = property::read_shaped_accessor(vm, slot.flags, raw);
+        if setter {
+            (old_get, value)
+        } else {
+            (value, old_set)
+        }
+    } else if setter {
+        (Value::UNDEFINED, value)
+    } else {
+        (value, Value::UNDEFINED)
+    };
+    let flags = PropertyFlags(attributes & !(DEFINE_OWN | DEFINE_SETTER));
+    crate::builtins::object::store_accessor_in_shape(vm, id, atom, flags, get, set)
 }
 
 /// Adds a literal data property with one shape lookup and one transition lookup. Existing

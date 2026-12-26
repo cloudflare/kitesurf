@@ -15,6 +15,7 @@ use super::may_have_accessor;
 use super::proto_cache::{self, Accessor, GetterEntry};
 
 pub(crate) const ACCESSOR_TRIVIAL_BIT: u32 = 1 << 8;
+pub(crate) const OWN_ACCESSOR_PAIR_BIT: u32 = 1 << 8;
 const ACCESSOR_AUX_MASK: u64 = !((ACCESSOR_TRIVIAL_BIT as u64) << 32);
 
 /// Side-effect-free 1-to-4-word getter patterns evaluated without pushing a call frame.
@@ -420,11 +421,32 @@ fn eval_own(
     word3: u64,
     id: ObjectId,
     slot: u32,
+    is_pair: bool,
 ) -> Value {
-    let getter = super::own_value(vm, cells, id, word3, slot);
-    if getter.is_empty() {
+    let raw = super::own_value(vm, cells, id, word3, slot);
+    if raw.is_empty() {
         return Value::EMPTY;
     }
+    let getter = if is_pair {
+        let Some(pair) = raw.as_object() else {
+            return Value::EMPTY;
+        };
+        let payload = vm
+            .heap
+            .cells
+            .get(pair.raw() as usize + 1)
+            .map_or(0, |cell| cell[0]);
+        let get_raw = payload as u32;
+        if get_raw == 0 || get_raw == (payload >> 32) as u32 {
+            return Value::EMPTY;
+        }
+        let Some(getter_id) = ObjectId::from_raw(get_raw) else {
+            return Value::EMPTY;
+        };
+        Value::from_object(getter_id)
+    } else {
+        raw
+    };
     let bits = getter.to_bits();
     let idx = ((bits as usize) >> 1) & proto_cache::GETTERS_MASK;
     let cached = {
@@ -538,11 +560,20 @@ pub(super) fn eval_accessor_fast(
         return Value::EMPTY;
     }
     let kind = (word3 >> 16) & 0xFF;
-    if (slot_aux as u32) == IcKind::OwnAccessor as u32 {
-        if kind != ObjectKind::Ordinary as u64 {
+    let aux = slot_aux as u32;
+    if (aux & 0xFF) == IcKind::OwnAccessor as u32 {
+        if !proto_kind_ok(vm, kind, cache.atom) {
             return Value::EMPTY;
         }
-        eval_own(vm, cells, word0, word3, id, (slot_aux >> 32) as u32)
+        eval_own(
+            vm,
+            cells,
+            word0,
+            word3,
+            id,
+            (slot_aux >> 32) as u32,
+            aux & OWN_ACCESSOR_PAIR_BIT != 0,
+        )
     } else if proto_kind_ok(vm, kind, cache.atom) {
         eval_proto(
             vm,
@@ -559,20 +590,21 @@ pub(super) fn eval_accessor_fast(
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn eval_own_pic(
     vm: &mut Vm,
     cells: *mut u64,
     word0: u64,
     word3: u64,
+    atom: Atom,
     id: ObjectId,
     slot: u32,
+    is_pair: bool,
 ) -> Value {
-    if ((word3 >> 16) & 0xFF) != ObjectKind::Ordinary as u64
-        || vm.frames.len() >= vm.heap.call_limit()
-    {
+    if !proto_kind_ok(vm, (word3 >> 16) & 0xFF, atom) || vm.frames.len() >= vm.heap.call_limit() {
         return Value::EMPTY;
     }
-    eval_own(vm, cells, word0, word3, id, slot)
+    eval_own(vm, cells, word0, word3, id, slot, is_pair)
 }
 
 #[inline(always)]
@@ -594,9 +626,20 @@ pub(super) fn eval_proto_pic(
 /// Polymorphic getter match returned to `enter_prop_get_fast` from a single PIC scan.
 /// Separates own shape-slot offsets from `ProtoCache::getters` indices.
 #[derive(Clone, Copy)]
+#[allow(clippy::enum_variant_names)]
 pub(crate) enum PicGetAccessor {
     OwnSlot(u32),
+    OwnPairSlot(u32),
     ProtoSlot(u32),
+}
+
+#[inline(always)]
+fn own_pic_accessor(shape_aux: u64, slot: u32) -> PicGetAccessor {
+    if ((shape_aux >> 32) as u32) & OWN_ACCESSOR_PAIR_BIT != 0 {
+        PicGetAccessor::OwnPairSlot(slot)
+    } else {
+        PicGetAccessor::OwnSlot(slot)
+    }
 }
 
 /// Finds an `IcKind::OwnAccessor` or `IcKind::Accessor` PIC entry in one pass.
@@ -609,15 +652,15 @@ pub(crate) fn pic_get_accessor(pic_index: u32, shape: ShapeId) -> Option<PicGetA
     let want_own = u64::from(shape.0) | (u64::from(IcKind::OwnAccessor as u32) << 32);
     let want_acc = u64::from(shape.0) | (u64::from(IcKind::Accessor as u32) << 32);
     let s0 = table.shape_aux[0];
-    if s0 == want_own {
-        return Some(PicGetAccessor::OwnSlot(table.slot_or_target[0]));
+    if (s0 & ACCESSOR_AUX_MASK) == want_own {
+        return Some(own_pic_accessor(s0, table.slot_or_target[0]));
     }
     if (s0 & ACCESSOR_AUX_MASK) == want_acc {
         return Some(PicGetAccessor::ProtoSlot(table.slot_or_target[0]));
     }
     let s1 = table.shape_aux[1];
-    if s1 == want_own {
-        return Some(PicGetAccessor::OwnSlot(table.slot_or_target[1]));
+    if (s1 & ACCESSOR_AUX_MASK) == want_own {
+        return Some(own_pic_accessor(s1, table.slot_or_target[1]));
     }
     if (s1 & ACCESSOR_AUX_MASK) == want_acc {
         return Some(PicGetAccessor::ProtoSlot(table.slot_or_target[1]));
@@ -627,11 +670,62 @@ pub(crate) fn pic_get_accessor(pic_index: u32, shape: ShapeId) -> Option<PicGetA
     }
     for index in 2..table.shape_aux.len() {
         let sa = table.shape_aux[index];
-        if sa == want_own {
-            return Some(PicGetAccessor::OwnSlot(table.slot_or_target[index]));
+        if (sa & ACCESSOR_AUX_MASK) == want_own {
+            return Some(own_pic_accessor(sa, table.slot_or_target[index]));
         }
         if (sa & ACCESSOR_AUX_MASK) == want_acc {
             return Some(PicGetAccessor::ProtoSlot(table.slot_or_target[index]));
+        }
+        if sa == PicEntry::EMPTY_SHAPE_AUX {
+            break;
+        }
+    }
+    None
+}
+
+/// Polymorphic setter match returned to `enter_prop_set_fast` from a single PIC scan.
+/// Separates own pair slots from `ProtoCache::getters` indices.
+#[derive(Clone, Copy)]
+#[allow(clippy::enum_variant_names)]
+pub(crate) enum PicSetAccessor {
+    OwnPairSlot(u32),
+    ProtoSlot(u32),
+}
+
+/// Finds an `IcKind::OwnAccessor` pair or `IcKind::Accessor` PIC entry in one pass.
+/// Own pair entries need the packed setter slot; proto entries use the getters index.
+#[inline(always)]
+pub(crate) fn pic_set_accessor(pic_index: u32, shape: ShapeId) -> Option<PicSetAccessor> {
+    let table = crate::vm::dispatch_cold::active_chunk_body()
+        .pics
+        .get(pic_index as usize)?;
+    let want_own_pair =
+        u64::from(shape.0) | (u64::from(IcKind::OwnAccessor as u32 | OWN_ACCESSOR_PAIR_BIT) << 32);
+    let want_acc = u64::from(shape.0) | (u64::from(IcKind::Accessor as u32) << 32);
+    let s0 = table.shape_aux[0];
+    if s0 == want_own_pair {
+        return Some(PicSetAccessor::OwnPairSlot(table.slot_or_target[0]));
+    }
+    if (s0 & ACCESSOR_AUX_MASK) == want_acc {
+        return Some(PicSetAccessor::ProtoSlot(table.slot_or_target[0]));
+    }
+    let s1 = table.shape_aux[1];
+    if s1 == want_own_pair {
+        return Some(PicSetAccessor::OwnPairSlot(table.slot_or_target[1]));
+    }
+    if (s1 & ACCESSOR_AUX_MASK) == want_acc {
+        return Some(PicSetAccessor::ProtoSlot(table.slot_or_target[1]));
+    }
+    if s1 == PicEntry::EMPTY_SHAPE_AUX {
+        return None;
+    }
+    for index in 2..table.shape_aux.len() {
+        let sa = table.shape_aux[index];
+        if sa == want_own_pair {
+            return Some(PicSetAccessor::OwnPairSlot(table.slot_or_target[index]));
+        }
+        if (sa & ACCESSOR_AUX_MASK) == want_acc {
+            return Some(PicSetAccessor::ProtoSlot(table.slot_or_target[index]));
         }
         if sa == PicEntry::EMPTY_SHAPE_AUX {
             break;

@@ -17,7 +17,9 @@ use crate::string::JsStringData;
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::name_lists::has_no_desc_fields;
 use crate::vm::ops::string_to_atom;
-use crate::vm::property::{read_own_slot, write_own_slot};
+use crate::vm::property::{
+    alloc_accessor_pair, change_attributes, pack_accessor_pair, read_own_slot, write_own_slot,
+};
 use crate::vm::{Vm, get_property, has_property, object_with, plain_object};
 
 use crate::builtins::proxy;
@@ -281,8 +283,8 @@ fn define_plain_new(vm: &mut Vm, id: ObjectId, key: KeyKind, desc: &Desc) -> Opt
     Some(Ok(true))
 }
 
-/// Stores a new getter-only accessor in a shape slot. A setter needs dictionary storage,
-/// where writes are cached; everything a shape cannot describe returns false for a dictionary.
+/// Stores or updates an accessor in a shape slot on an ordinary object or materialized closure.
+/// Shapes that cannot describe the result return false for the caller to use a dictionary.
 #[optimize(size)]
 pub(crate) fn store_accessor_in_shape(
     vm: &mut Vm,
@@ -293,18 +295,35 @@ pub(crate) fn store_accessor_in_shape(
     setter: Value,
 ) -> bool {
     let header = vm.heap.header(id);
-    let suited = header.kind == ObjectKind::Ordinary;
+    let closure_ok = header.kind == ObjectKind::Closure
+        && header.flags & crate::builtins::object::CLOSURE_META_FLAG != 0
+        && atom != Atom::LENGTH
+        && atom != Atom::NAME
+        && atom != vm.atom_prototype;
+    let suited = header.kind == ObjectKind::Ordinary || closure_ok;
+    let valid_halves = (getter.is_undefined() || getter.is_object())
+        && (setter.is_undefined() || setter.is_object());
     if !suited
-        || !setter.is_undefined()
+        || !valid_halves
         || matches!(header.shape, ShapeId::DICT | ShapeId::PROXY)
         || vm.global_object == Some(id)
-        || header.flags & FLAG_EXTENSIBLE == 0
         || crate::vm::property_cold::atom_index(vm, atom).is_some()
-        || vm.heap.shapes.lookup(header.shape, atom).is_some()
     {
         return false;
     }
-    let stored = flags.without_accessor_pair();
+    if let Some(existing) = vm.heap.shapes.lookup(header.shape, atom) {
+        return update_existing_accessor_in_shape(
+            vm, id, header, existing, atom, flags, getter, setter,
+        );
+    }
+    if header.flags & FLAG_EXTENSIBLE == 0 {
+        return false;
+    }
+    let stored = if setter.is_undefined() {
+        flags.without_accessor_pair()
+    } else {
+        flags.union(PropertyFlags::ACCESSOR_PAIR)
+    };
     let next = vm
         .heap
         .shapes
@@ -318,12 +337,21 @@ pub(crate) fn store_accessor_in_shape(
     let base = vm.enter_roots();
     vm.root_temp(Value::from_object(id));
     vm.root_temp(getter);
+    vm.root_temp(setter);
+    let slot_val = if setter.is_undefined() {
+        getter
+    } else {
+        let pair = alloc_accessor_pair(vm, getter, setter);
+        let pair_val = Value::from_object(pair);
+        vm.root_temp(pair_val);
+        pair_val
+    };
     vm.heap.set_shape(id, next);
     let ok = if offset < u16::from(header.inline_cap) {
-        vm.heap.set_inline_value(id, offset as u8, getter);
+        vm.heap.set_inline_value(id, offset as u8, slot_val);
         true
     } else {
-        write_own_slot(vm, id, offset, getter).is_ok()
+        write_own_slot(vm, id, offset, slot_val).is_ok()
     };
     if !ok {
         vm.heap.set_shape(id, header.shape);
@@ -336,6 +364,92 @@ pub(crate) fn store_accessor_in_shape(
         }
     }
     ok
+}
+
+/// Updates an existing accessor or data slot in place, upgrading it to a pair when needed.
+/// Keeping the slot avoids a dictionary conversion when a getter and setter are defined apart.
+#[optimize(size)]
+#[allow(clippy::too_many_arguments)]
+fn update_existing_accessor_in_shape(
+    vm: &mut Vm,
+    id: ObjectId,
+    header: ObjHeader,
+    existing: PropSlot,
+    atom: Atom,
+    flags: PropertyFlags,
+    getter: Value,
+    setter: Value,
+) -> bool {
+    let keep_pair = existing.flags.is_accessor_pair() || !setter.is_undefined();
+    let want_flags = if keep_pair {
+        flags.union(PropertyFlags::ACCESSOR_PAIR)
+    } else {
+        flags.without_accessor_pair()
+    };
+    if existing.flags.is_accessor_pair() {
+        let Some(pair) = read_own_slot(vm, id, header, existing.offset).as_object() else {
+            return false;
+        };
+        if existing.flags != want_flags
+            && !change_attributes(
+                vm,
+                id,
+                |name, old| {
+                    if name == atom { want_flags } else { old }
+                },
+            )
+        {
+            return false;
+        }
+        vm.heap
+            .set_payload(pair, pack_accessor_pair(getter, setter));
+    } else if !keep_pair {
+        if existing.flags != want_flags
+            && !change_attributes(
+                vm,
+                id,
+                |name, old| {
+                    if name == atom { want_flags } else { old }
+                },
+            )
+        {
+            return false;
+        }
+        if write_own_slot(vm, id, existing.offset, getter).is_err() {
+            return false;
+        }
+    } else {
+        let base = vm.enter_roots();
+        vm.root_temp(Value::from_object(id));
+        vm.root_temp(getter);
+        vm.root_temp(setter);
+        let pair = alloc_accessor_pair(vm, getter, setter);
+        let pair_val = Value::from_object(pair);
+        vm.root_temp(pair_val);
+        if !change_attributes(
+            vm,
+            id,
+            |name, old| {
+                if name == atom { want_flags } else { old }
+            },
+        ) {
+            vm.exit_roots(base);
+            return false;
+        }
+        let ok = write_own_slot(vm, id, existing.offset, pair_val).is_ok();
+        if !ok {
+            vm.heap.set_shape(id, header.shape);
+        }
+        vm.exit_roots(base);
+        if !ok {
+            return false;
+        }
+    }
+    vm.heap.shapes.bump_own_accessor_epoch();
+    if header.flags & FLAG_IS_PROTO != 0 {
+        vm.heap.shapes.bump_proto_for_object(id);
+    }
+    true
 }
 
 #[inline(always)]

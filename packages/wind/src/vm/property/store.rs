@@ -126,14 +126,46 @@ pub(crate) fn close_gap(
     Ok(())
 }
 
+/// Packs `(getter, setter)` object ids (`0` for `undefined`) into one 64-bit payload.
+/// Accessor descriptors only accept callable objects or `undefined`, so 32 bits each suffices.
+#[inline(always)]
+pub(crate) fn pack_accessor_pair(getter: Value, setter: Value) -> u64 {
+    let g = getter.as_object().map_or(0, ObjectId::raw);
+    let s = setter.as_object().map_or(0, ObjectId::raw);
+    u64::from(g) | (u64::from(s) << 32)
+}
+
+/// Unpacks `(getter, setter)` from an `ObjectKind::AccessorPair` 64-bit payload.
+/// Zero halves decode to `Value::UNDEFINED`.
+#[inline(always)]
+pub(crate) fn unpack_accessor_pair(payload: u64) -> (Value, Value) {
+    let g = ObjectId::from_raw(payload as u32).map_or(Value::UNDEFINED, Value::from_object);
+    let s = ObjectId::from_raw((payload >> 32) as u32).map_or(Value::UNDEFINED, Value::from_object);
+    (g, s)
+}
+
+/// Allocates a 32-byte `Class0` `AccessorPair` cell holding packed `(getter, setter)` ids.
+/// Keeps 10-pair objects smaller than a dictionary while letting GC trace both halves.
+pub(crate) fn alloc_accessor_pair(vm: &mut Vm, getter: Value, setter: Value) -> ObjectId {
+    let mut header = ObjHeader::new(ObjectKind::AccessorPair);
+    header.flags = 0;
+    header.payload = pack_accessor_pair(getter, setter);
+    vm.rooted_alloc_object(crate::heap::SlabClass::Class0, header)
+}
+
 /// Unpacks `(getter, setter)` from a shaped accessor slot.
-/// Getter-only accessors hold the getter directly; pair accessors hold a 2-slot cell.
+/// Getter-only accessors hold the getter directly; pair accessors hold a 32-byte pair cell.
 #[inline(always)]
 pub(crate) fn read_shaped_accessor(vm: &Vm, flags: PropertyFlags, raw: Value) -> (Value, Value) {
     if flags.is_accessor_pair()
         && let Some(pair) = raw.as_object()
     {
-        return (vm.heap.inline_value(pair, 0), vm.heap.inline_value(pair, 1));
+        let payload = vm
+            .heap
+            .cells
+            .get(pair.raw() as usize + 1)
+            .map_or(0, |cell| cell[0]);
+        return unpack_accessor_pair(payload);
     }
     (raw, Value::UNDEFINED)
 }
@@ -159,12 +191,7 @@ fn store_accessor_in_shape(
     let (stored_flags, slot_val) = if setter.is_undefined() {
         (flags.without_accessor_pair(), getter)
     } else {
-        let pair = vm.rooted_alloc_object(
-            crate::heap::SlabClass::Class1,
-            ObjHeader::new(ObjectKind::Ordinary),
-        );
-        vm.heap.set_inline_value(pair, 0, getter);
-        vm.heap.set_inline_value(pair, 1, setter);
+        let pair = alloc_accessor_pair(vm, getter, setter);
         let pair_val = Value::from_object(pair);
         vm.root_temp(pair_val);
         (flags.union(PropertyFlags::ACCESSOR_PAIR), pair_val)

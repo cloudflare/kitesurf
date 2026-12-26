@@ -161,7 +161,7 @@ fn convert_to_dict_does_not_retain_overwritten_inline_properties() {
              var refA = new WeakRef(holder.a);
              var refB = new WeakRef(holder.b);
              var refKeep = new WeakRef(holder.keep);
-             Object.defineProperty(holder, 'c', { get() { return 1; }, set(v) {} });
+             Object.defineProperty(holder, '5', { value: 1 });
              delete holder.b;
              holder.a = null;"#,
         )

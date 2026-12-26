@@ -414,6 +414,14 @@ impl Heap {
         if header.kind == ObjectKind::RegExp {
             edges.value(Value::from_string(StringId(header.payload as u32)));
         }
+        if header.kind == ObjectKind::AccessorPair {
+            if let Some(get) = ObjectId::from_raw(header.payload as u32) {
+                edges.value(Value::from_object(get));
+            }
+            if let Some(set) = ObjectId::from_raw((header.payload >> 32) as u32) {
+                edges.value(Value::from_object(set));
+            }
+        }
         if header.kind == ObjectKind::Closure
             && let Some(raw) = core::num::NonZeroU32::new((header.payload >> 32) as u32)
         {
@@ -426,6 +434,7 @@ impl Heap {
     pub(crate) fn is_plain_inline(header: &ObjHeader) -> bool {
         let inline_kind = header.kind == ObjectKind::Ordinary
             || header.kind == ObjectKind::RegExp
+            || header.kind == ObjectKind::AccessorPair
             || (header.kind == ObjectKind::Promise && header.aux_u32 != PROMISE_SPILLED)
             || (header.kind == ObjectKind::Closure && header.payload as u32 == 0);
         inline_kind

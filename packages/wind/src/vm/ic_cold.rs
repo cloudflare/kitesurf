@@ -220,20 +220,26 @@ fn describe_get(
         let aux = pack_kind(kind) | (u32::from(writable) << 8);
         return Some(make_entry(header.shape, slot, aux));
     }
-    if header.kind == ObjectKind::Ordinary
+    let own_acc_kind = header.kind == ObjectKind::Ordinary
+        || (header.kind == ObjectKind::Closure
+            && atom != Atom::LENGTH
+            && atom != Atom::NAME
+            && atom != vm.atom_prototype);
+    if own_acc_kind
         && header.shape.is_dynamic()
         && vm.global_object != Some(id)
         && atom != vm.atom_prototype
         && !is_private_atom(atom)
         && let Some(slot) = vm.heap.shapes.lookup(header.shape, atom)
         && slot.flags.is_accessor()
-        && !slot.flags.is_accessor_pair()
     {
-        return Some(make_entry(
-            header.shape,
-            u32::from(slot.offset),
-            pack_kind(IcKind::OwnAccessor),
-        ));
+        let aux = pack_kind(IcKind::OwnAccessor)
+            | if slot.flags.is_accessor_pair() {
+                super::ic::OWN_ACCESSOR_PAIR_BIT
+            } else {
+                0
+            };
+        return Some(make_entry(header.shape, u32::from(slot.offset), aux));
     }
     if header.kind == ObjectKind::Array && header.shape != ShapeId::DICT && atom == Atom::LENGTH {
         let aux = pack_kind(IcKind::ArrayLength);
@@ -410,8 +416,11 @@ fn populate_set_ic(
     if !stored
         && atom != Atom::LENGTH
         && vm.global_object != Some(id)
-        && let Some(entry) =
-            describe_get(vm, id, header, atom).filter(|entry| entry_kind(entry) == IcKind::Accessor)
+        && let Some(entry) = describe_get(vm, id, header, atom).filter(|entry| {
+            entry_kind(entry) == IcKind::Accessor
+                || (entry_kind(entry) == IcKind::OwnAccessor
+                    && entry.aux() & super::ic::OWN_ACCESSOR_PAIR_BIT != 0)
+        })
     {
         let next = add_pic_entry(vm, chunk, cache, entry);
         return store_next(vm, chunk, ic_index, next);
