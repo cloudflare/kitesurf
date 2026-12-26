@@ -806,7 +806,7 @@ pub(super) fn make_array_iterator(
     })
 }
 
-pub(super) fn keys(
+pub(crate) fn keys(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
@@ -824,7 +824,7 @@ pub(super) fn values(
     make_array_iterator(vm, host, this, 1)
 }
 
-pub(super) fn entries(
+pub(crate) fn entries(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
@@ -850,7 +850,17 @@ pub(crate) fn iterator_at(
     array: Value,
     position: i32,
 ) -> R<Value> {
-    let iterator = make_array_iterator(vm, host, array, 1)?;
+    iterator_at_kind(vm, host, array, position, 1)
+}
+
+pub(crate) fn iterator_at_kind(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    array: Value,
+    position: i32,
+    kind: i32,
+) -> R<Value> {
+    let iterator = make_array_iterator(vm, host, array, kind)?;
     let slot = Atom::ARRAY_ITER_INDEX;
     set_property(vm, host, iterator, slot, Value::from_i32(position), false)?;
     Ok(iterator)

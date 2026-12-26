@@ -26,6 +26,9 @@ pub(super) fn iterator_op(
         iter: base + usize::from(args.arg0 >> 8),
     };
     if op == ExtOp::IterOpen {
+        if args.payload >> 24 != 0 {
+            return ExtOutcome::Continue;
+        }
         let source = read_reg(vm, base, args.reg0());
         if source.is_nullish() {
             let error = known_error::not_iterable(vm, instr_pc, source);
