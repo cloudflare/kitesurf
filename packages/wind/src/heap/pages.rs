@@ -18,6 +18,9 @@ use crate::value::{DEAD_POISON_BITS, ElementsId, ObjectId, ShapeId, Value};
 use super::{FLAG_CALLABLE, FLAG_EXTENSIBLE};
 
 const PAGE_WORDS: usize = PAGE_GRANULES as usize / 64;
+// Sentinel in `page_class` for a swept object page with zero live cells.
+// Distinct from `SlabClass` and `PAGE_OF_BUFFERS`, so `is_live` and sweeps skip it.
+const PAGE_EMPTY: u8 = 0xFD;
 const PLAIN_SWEEP_MASK: u64 = (0xFF << 16) | (FLAG_EXOTIC as u64) | (FLAG_TRACE as u64);
 const PLAIN_ORDINARY: u64 = (ObjectKind::Ordinary as u64) << 16;
 const PLAIN_CLOSURE: u64 = (ObjectKind::Closure as u64) << 16;
@@ -133,6 +136,7 @@ fn sweep_word_fast(
 pub(crate) struct Pages {
     free: [Vec<u32>; SLAB_CLASSES],
     used: Vec<u32>,
+    pub(super) empty: Vec<(u32, u8)>,
     /// The most bytes of cells there were at the start of a collection since the last full one.
     pub(super) needed: usize,
 }
@@ -579,6 +583,9 @@ impl Heap {
             self.free_heads[index] = self.cells[head as usize][0] as u32;
             return head;
         }
+        if let Some(start) = self.take_empty_page_for_class(class) {
+            return start;
+        }
         let start = self.cells.len() as u32;
         self.reserve_granules(PAGE_GRANULES as usize);
         self.cells
@@ -589,6 +596,49 @@ impl Heap {
         self.bump_next[index] = start + stride;
         self.bump_end[index] = start + PAGE_GRANULES / stride * stride;
         start
+    }
+
+    pub(super) fn page_has_no_marks(&self, page: u32) -> bool {
+        let base = page as usize * PAGE_WORDS;
+        (0..PAGE_WORDS).all(|at| self.marks.word(base + at) == 0)
+    }
+
+    fn push_empty_page(&mut self, page: u32, prev_class: u8) {
+        self.page_class[page as usize] = PAGE_EMPTY;
+        self.pages.empty.push((page, prev_class));
+    }
+
+    pub(super) fn take_empty_page(&mut self, next_class: u8) -> Option<(u32, u8)> {
+        if self.pages.empty.is_empty() && self.unswept.is_some() {
+            self.sweep_empty_unswept_page();
+        }
+        let popped = self.pages.empty.pop()?;
+        self.page_class[popped.0 as usize] = next_class;
+        Some(popped)
+    }
+
+    // Links recycled empty pages into `free_heads` so `alloc_ordinary_empty_fast` and
+    // `alloc_empty_class0_fast` stay on their inline fast paths instead of bumping cold.
+    pub(super) fn take_empty_page_for_class(&mut self, class: SlabClass) -> Option<u32> {
+        let (page, prev) = self.take_empty_page(class as u8)?;
+        let index = class.index();
+        let start = page << PAGE_SHIFT;
+        let stride = class.granules_per_cell();
+        if prev != class as u8 {
+            let at = start as usize;
+            self.cells[at..at + PAGE_GRANULES as usize].fill([0u64; 2]);
+            let end = start + PAGE_GRANULES / stride * stride;
+            let mut g = start + stride;
+            while g + stride < end {
+                self.cells[g as usize][0] = u64::from(g + stride);
+                g += stride;
+            }
+            self.free_heads[index] = start + stride;
+        } else {
+            self.free_heads[index] = self.cells[start as usize][0] as u32;
+        }
+        self.pages.used.push(page);
+        Some(start)
     }
 
     /// Takes all pages out of use that have to be swept, which puts them back into the lists.
@@ -622,8 +672,10 @@ impl Heap {
         let page_base = page << PAGE_SHIFT;
         let mark_base = page as usize * PAGE_WORDS;
         let mut head = 0u32;
+        let mut any_marked = 0u64;
         for at in (0..PAGE_WORDS).rev() {
             let marks = self.marks.word(mark_base + at);
+            any_marked |= marks;
             let mut absent = starts[at] & !marks;
             let word_base = page_base + at as u32 * 64;
             while absent != 0 {
@@ -653,7 +705,9 @@ impl Heap {
                 swept.freed += 1;
             }
         }
-        if head != 0 {
+        if any_marked == 0 {
+            self.push_empty_page(page, class as u8);
+        } else if head != 0 {
             self.pages.free[class.index()].push(head);
         }
         let bytes = swept.freed * class.cell_bytes() as usize;
@@ -678,6 +732,11 @@ impl Heap {
     /// Drops the pages behind the last live object, which only the marks of a full collection can
     /// tell. The lowest pages are filled first, so a burst of garbage is mostly behind it.
     pub(super) fn trim_pages(&mut self, at_once: bool) {
+        if self.pages.empty.len() > 1 {
+            self.pages
+                .empty
+                .sort_unstable_by_key(|&(page, _)| core::cmp::Reverse(page));
+        }
         let needed = core::mem::take(&mut self.pages.needed);
         let bytes = self.cells.capacity() * GRANULE_BYTES;
         if bytes < MIN_TRIM_BYTES || (!at_once && needed * 2 > bytes) {
@@ -703,6 +762,7 @@ impl Heap {
         for heads in &mut self.pages.free {
             heads.retain(|head| head >> PAGE_SHIFT <= last);
         }
+        self.pages.empty.retain(|&(page, _)| page <= last);
     }
 
     #[inline(always)]
@@ -720,3 +780,7 @@ impl Heap {
 #[cfg(test)]
 #[path = "pages_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "page_pool_tests.rs"]
+mod pool_tests;
