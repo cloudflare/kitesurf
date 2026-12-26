@@ -57,7 +57,8 @@ const IN_LOOP_HI: u64 = (1 << (ExtOp::IterOpen as u32 - 64))
     | (1 << (ExtOp::AppendLocal as u32 - 64))
     | (1 << (ExtOp::SealTail as u32 - 64))
     | (1 << (ExtOp::IterStepPair as u32 - 64))
-    | (1 << (ExtOp::UnpackArray as u32 - 64));
+    | (1 << (ExtOp::UnpackArray as u32 - 64))
+    | (1 << (ExtOp::HasPrivateKey as u32 - 64));
 
 /// Whether `run` knows this instruction. The loop asks for every one behind `Ext`, and a set
 /// takes the same code there however many it has.
@@ -94,6 +95,9 @@ pub(super) fn run(
             return super::ic_cold::in_symbol_in_loop(vm, pin, word, payload);
         }
         return super::keyed::in_op_in_loop(vm, pin, word, payload);
+    }
+    if op == ExtOp::HasPrivateKey as u8 {
+        return super::private_ops::has_private_in_loop(vm, pin, word, payload);
     }
     if op == ExtOp::DeleteElem as u8 {
         return delete_elem_in_loop(vm, pin, word, payload);

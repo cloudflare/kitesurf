@@ -379,6 +379,52 @@ pub(super) fn exec(
     Ok(ExtOutcome::Continue)
 }
 
+#[cold]
+#[inline(never)]
+fn has_private_pic(pin: super::dispatch_cold::Pin, slot: u32, raw: u32) -> bool {
+    let Some(pic) = pin.body().pics.get(slot as usize) else {
+        return false;
+    };
+    pic.shape_aux.iter().any(|&sa| {
+        let kind = ((sa >> 32) & 0xFF) as u8;
+        sa as u32 == raw && (kind == IcKind::OwnInline as u8 || kind == IcKind::OwnOverflow as u8)
+    })
+}
+
+/// Answers `#x in obj` in the interpreter loop when the private IC holds a matching shape.
+/// Misses, non-objects, repeated class evaluations, and uncached forms fall back to `exec_ext`.
+#[inline(never)]
+pub(super) fn has_private_in_loop(
+    vm: &Vm,
+    pin: super::dispatch_cold::Pin,
+    word: u32,
+    payload: u32,
+) -> Option<core::num::NonZeroI32> {
+    if (payload >> 24) as u8 != HAS_THROUGH_CACHE {
+        return None;
+    }
+    let id = pin.reg(usize::from(payload as u8)).as_object()?;
+    let cache = pin.body().ics.get(usize::from((payload >> 8) as u8))?;
+    cache.private_place()?;
+    let shape = vm.heap.shape_of(id);
+    let kind = cache.kind();
+    let hit = if matches!(kind, IcKind::OwnInline | IcKind::OwnOverflow) {
+        shape == cache.shape
+    } else if kind == IcKind::Polymorphic {
+        has_private_pic(pin, cache.slot_or_pic(), shape.0)
+    } else {
+        false
+    };
+    if !hit {
+        return None;
+    }
+    pin.set_reg(
+        usize::from(crate::compiler::bytecode::decode_bx(word) as u8),
+        Value::TRUE,
+    );
+    core::num::NonZeroI32::new(2)
+}
+
 #[optimize(size)]
 fn with_key(
     vm: &mut Vm,
