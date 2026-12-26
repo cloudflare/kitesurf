@@ -16,7 +16,7 @@ use crate::value::{ObjectId, ShapeId, Value};
 
 use super::Vm;
 use super::call_cold::{is_private_atom, private_raw_atom};
-use super::ic::{inherited, may_add, place, probe_place};
+use super::ic::{inherited, may_add, place, probe_has_on_proto, probe_place};
 use super::property::{add_property, close_gap, own_private, read_own_slot, write_own_slot};
 use super::property_cold::convert_to_dict;
 
@@ -367,29 +367,27 @@ fn has_dense_array(vm: &Vm, header: ObjHeader, atom: Atom) -> bool {
 
 /// Reports whether `id` or its prototypes own `atom` without calling traps, distinguishing
 /// an existing `undefined` property from a missing one. `None` leaves it to the slow path.
-pub(crate) fn has_cached(vm: &Vm, id: ObjectId, atom: Atom) -> Option<bool> {
+pub(crate) fn has_cached(vm: &mut Vm, id: ObjectId, atom: Atom) -> Option<bool> {
     if is_private_atom(atom) {
         return None;
     }
-    let mut current = Some(id);
-    while let Some(id) = current {
-        let header = vm.heap.header(id);
-        if header.kind == ObjectKind::Array && header.shape == ShapeId::DENSE_ARRAY {
-            if has_dense_array(vm, header, atom) {
-                return Some(true);
-            }
-            current = header.proto;
-            continue;
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Array && header.shape == ShapeId::DENSE_ARRAY {
+        if has_dense_array(vm, header, atom) {
+            return Some(true);
         }
+    } else {
         if !holds_by_name(vm, header, atom) {
             return None;
         }
-        if let Some((_, value)) = own_with_header(vm, id, header, atom) {
+        if let Some((_, value)) = own_with_header_cached(vm, id, header, atom) {
             return (!value.is_empty()).then_some(true);
         }
-        current = header.proto;
     }
-    Some(false)
+    let Some(proto) = header.proto else {
+        return Some(false);
+    };
+    probe_has_on_proto(vm, proto, atom)
 }
 
 /// Looks up own property flags through the shape slot cache without reading the slot value.
