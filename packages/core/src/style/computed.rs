@@ -737,10 +737,8 @@ impl DomHandle {
                 )
             };
             let stored = if use_eager {
-                doc.element(node).and_then(|el| {
-                    let data = el.stylo_data.borrow();
-                    data.styles.pseudos.get(&pseudo_enum).cloned()
-                })
+                doc.stylo_data(node)
+                    .and_then(|data| data.borrow().styles.pseudos.get(&pseudo_enum).cloned())
             } else {
                 None
             };

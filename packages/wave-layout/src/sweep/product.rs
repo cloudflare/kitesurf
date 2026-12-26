@@ -1953,7 +1953,7 @@ fn build_leaf_boxes(
         let Some(el) = doc.element(node) else {
             continue;
         };
-        let Some(style_id) = styles.of(el) else {
+        let Some(style_id) = styles.of(node) else {
             continue;
         };
         let (role, pseudos) = {
@@ -2015,7 +2015,7 @@ fn leaf_candidate(
     node: NodeId,
     inline_memo: &mut InlineMemo,
 ) -> bool {
-    let Some(style_id) = styles.of(el) else {
+    let Some(style_id) = styles.of(node) else {
         return false;
     };
     let (role, flags, display, pseudos, flat) = {
@@ -2077,7 +2077,7 @@ fn subtree_has_inline_content(
                 }
             }
             NodeKind::Element => {
-                let Some(style_id) = doc.element(id).and_then(|el| styles.of(el)) else {
+                let Some(style_id) = styles.of(id) else {
                     found = true;
                     break;
                 };
@@ -2140,7 +2140,7 @@ fn block_above(doc: &Document, styles: &mut Styles<'_>, node: NodeId) -> Option<
     let mut in_inline = false;
     let mut current = flat_parent(doc, node);
     while let Some(id) = current {
-        let style_id = styles.of(doc.element(id)?)?;
+        let style_id = styles.of(id)?;
         match styles.get(style_id).role {
             Role::Block => return Some((id, in_inline)),
             Role::Inline => {
@@ -2179,10 +2179,8 @@ fn fill_missing_styles(
             fill_generated_style(boxes, box_of, missing, id, block, anonymous);
             continue;
         }
-        if let Some(el) = el {
-            if let Some(style) = styles.of(el) {
-                missing[id as usize] = Some(styles.get(style).style.clone());
-            }
+        if let Some(style) = styles.of(block.node) {
+            missing[id as usize] = Some(styles.get(style).style.clone());
         }
     }
 }

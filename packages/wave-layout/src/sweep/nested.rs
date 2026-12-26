@@ -302,7 +302,7 @@ impl Sweep<'_, '_> {
     }
 
     pub(in crate::sweep) fn outer(&mut self, parent: u32, node: NodeId, old: &Island) {
-        let Some(style) = self.doc.element(node).and_then(|el| self.styles.of(el)) else {
+        let Some(style) = self.styles.of(node) else {
             self.push_island_at(parent, node, old);
             return;
         };
@@ -1234,8 +1234,8 @@ impl<'a> Sweep<'a, '_> {
                     _ => Err("anonymous".to_string()),
                 };
             };
-            let el = self.doc.element(node).ok_or("text")?;
-            let style = self.styles.of(el).ok_or("unstyled")?;
+            self.doc.element(node).ok_or("text")?;
+            let style = self.styles.of(node).ok_or("unstyled")?;
             match child.node.kind {
                 BoxKind::Block | BoxKind::TableCell => {
                     if child.node.kind == BoxKind::TableCell {
@@ -1339,11 +1339,7 @@ impl<'a> Sweep<'a, '_> {
             }
             last = node;
         }
-        let base = self
-            .doc
-            .element(container)
-            .and_then(|el| self.styles.of(el))
-            .ok_or_else(refused)?;
+        let base = self.styles.of(container).ok_or_else(refused)?;
         if self.styles.get(base).flat || super::flat::is_closed(self.doc, container) {
             return Err(refused());
         }
@@ -1449,11 +1445,7 @@ impl<'a> Sweep<'a, '_> {
             last = Some(text);
         }
         let container = self.records.blocks.get(parent).ok_or("anonymous")?.node;
-        let base = self
-            .doc
-            .element(container)
-            .and_then(|el| self.styles.of(el))
-            .ok_or("anonymous")?;
+        let base = self.styles.of(container).ok_or("anonymous")?;
         if self.styles.get(base).flat {
             return Err("anonymous".to_string());
         }

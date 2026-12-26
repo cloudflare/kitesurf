@@ -445,6 +445,11 @@ impl<'a> WaveNode<'a> {
         self.doc().element(self.node_id())
     }
 
+    #[inline(always)]
+    fn stylo_data(&self) -> Option<&'a style::data::ElementDataWrapper> {
+        self.doc().stylo_data(self.node_id())
+    }
+
     fn or_selector_flags(&self, flags: ElementSelectorFlags) {
         let doc = self.doc();
         if let Some(el) = doc.element(self.node_id()) {
@@ -1836,26 +1841,26 @@ impl<'doc> TElement for WaveNode<'doc> {
     #[inline]
     #[allow(unsafe_code)]
     unsafe fn ensure_data(&self) -> ElementDataMut<'_> {
-        self.element().expect("ensure_data on non-element").stylo_data.borrow_mut()
+        self.stylo_data().expect("ensure_data on non-element").borrow_mut()
     }
     #[allow(unsafe_code)]
     unsafe fn clear_data(&self) {
-        if let Some(el) = self.element() {
-            *el.stylo_data.borrow_mut() = style::data::ElementData::default();
+        if let Some(data) = self.stylo_data() {
+            *data.borrow_mut() = style::data::ElementData::default();
         }
     }
     #[inline] fn has_data(&self) -> bool {
-        self.element().is_some_and(|el| el.stylo_data.borrow().has_styles())
+        self.stylo_data().is_some_and(|data| data.borrow().has_styles())
     }
     #[inline] fn borrow_data(&self) -> Option<ElementDataRef<'_>> {
-        Some(self.element()?.stylo_data.borrow())
+        Some(self.stylo_data()?.borrow())
     }
     #[inline] fn mutate_data(&self) -> Option<ElementDataMut<'_>> {
-        let el = self.element()?;
-        if !el.stylo_data.borrow().has_styles() {
+        let data = self.stylo_data()?;
+        if !data.borrow().has_styles() {
             return None;
         }
-        Some(el.stylo_data.borrow_mut())
+        Some(data.borrow_mut())
     }
     fn skip_item_display_fixup(&self) -> bool { false }
     #[inline] fn has_non_document_style_data(&self) -> bool {
@@ -2587,11 +2592,8 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
                 continue;
             };
             if set.needs_animation_ticks() {
-                if let Some(el) = doc.element(node_id) {
-                    el.stylo_data
-                        .borrow_mut()
-                        .hint
-                        .insert(RestyleHint::RESTYLE_SELF);
+                if let Some(data) = doc.stylo_data(node_id) {
+                    data.borrow_mut().hint.insert(RestyleHint::RESTYLE_SELF);
                 }
                 doc.mark_node_dirty(node_id, true, false);
             }
@@ -2620,11 +2622,8 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     } else {
         dirty_elements = doc.collect_style_dirty_elements();
         for &id in &dirty_elements {
-            if let Some(el) = doc.element(id) {
-                el.stylo_data
-                    .borrow_mut()
-                    .hint
-                    .insert(RestyleHint::RESTYLE_SELF);
+            if let Some(data) = doc.stylo_data(id) {
+                data.borrow_mut().hint.insert(RestyleHint::RESTYLE_SELF);
             }
         }
     }
@@ -2667,8 +2666,8 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
                 & (NODE_STYLE_DIRTY | NODE_STYLE_DESCENDANT_DIRTY | crate::NODE_STYLE_SUBTREE_DIRTY)
                 != 0
         }) || doc
-            .element(root_id)
-            .is_some_and(|el| !el.stylo_data.borrow().hint.is_empty());
+            .stylo_data(root_id)
+            .is_some_and(|data| !data.borrow().hint.is_empty());
         should_traverse |= root_dirty_after;
         style_snapshots
     } else {
@@ -2687,9 +2686,8 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
         let guards = StylesheetGuards::same(&guard);
         let root = handle(root_id);
         if full_restyle {
-            if let Some(el) = doc_ref.element(root_id) {
-                el.stylo_data
-                    .borrow_mut()
+            if let Some(data) = doc_ref.stylo_data(root_id) {
+                data.borrow_mut()
                     .hint
                     .insert(RestyleHint::restyle_subtree());
             }
@@ -2849,12 +2847,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
 /// Return the resolved computed style for `node`.
 #[inline]
 pub fn computed_style(doc: &Document, node: NodeId) -> Option<ServoArc<ComputedValues>> {
-    doc.element(node)?
-        .stylo_data
-        .borrow()
-        .styles
-        .get_primary()
-        .cloned()
+    doc.stylo_data(node)?.borrow().styles.get_primary().cloned()
 }
 
 /// Inspect the resolved computed style for `node` without cloning its `Arc`.
@@ -2864,7 +2857,7 @@ pub fn with_computed_style<R>(
     node: NodeId,
     f: impl FnOnce(&ComputedValues) -> R,
 ) -> Option<R> {
-    let data = doc.element(node)?.stylo_data.borrow();
+    let data = doc.stylo_data(node)?.borrow();
     let style = data.styles.get_primary()?;
     Some(f(style))
 }

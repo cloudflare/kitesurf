@@ -276,8 +276,8 @@ impl<'a> Styles<'a> {
         };
         let computed = self
             .doc
-            .element(node)
-            .and_then(|el| el.stylo_data.borrow().styles.pseudos.get(&pseudo).cloned())?;
+            .stylo_data(node)
+            .and_then(|data| data.borrow().styles.pseudos.get(&pseudo).cloned())?;
         let doc = self.doc;
         let generated = self
             .generated
@@ -315,8 +315,10 @@ impl<'a> Styles<'a> {
     }
 
     /// The style of an element. `None` is for one that was never styled.
-    pub(super) fn of(&mut self, el: &ElementData) -> Option<u32> {
-        let data = el.stylo_data.borrow();
+    pub(super) fn of(&mut self, node: NodeId) -> Option<u32> {
+        let doc = self.doc;
+        let el = doc.element(node)?;
+        let data = doc.stylo_data(node)?.borrow();
         let computed = data.styles.get_primary()?;
         let address = &**computed as *const ComputedValues as usize;
         let slot = (address.wrapping_mul(0x9E37_79B9) >> (usize::BITS - 6)) & (SLOTS - 1);
@@ -434,8 +436,8 @@ impl<'a> Styles<'a> {
 
     /// Whether `::first-line` or `::first-letter` changes the first line in an element.
     pub(super) fn has_first_styles(&self, node: NodeId) -> bool {
-        self.doc.element(node).is_some_and(|el| {
-            let data = el.stylo_data.borrow();
+        self.doc.stylo_data(node).is_some_and(|wrapper| {
+            let data = wrapper.borrow();
             let pseudos = &data.styles.pseudos;
             pseudos.get(&PseudoElement::FirstLine).is_some()
                 || pseudos.get(&PseudoElement::FirstLetter).is_some()
@@ -476,8 +478,7 @@ impl<'a> Styles<'a> {
     }
 
     fn pseudo_info(&mut self, node: NodeId, pseudo: PseudoElement) -> Option<PseudoInfo> {
-        let el = self.doc.element(node)?;
-        let data = el.stylo_data.borrow();
+        let data = self.doc.stylo_data(node)?.borrow();
         let computed = data.styles.pseudos.get(&pseudo)?;
         let key: *const ComputedValues = &**computed;
         let seen = self.cache.seen;

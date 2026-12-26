@@ -701,9 +701,7 @@ fn pseudo_style(
     node: NodeId,
     pseudo: PseudoElement,
 ) -> Option<style::servo_arc::Arc<ComputedValues>> {
-    let element = doc.element(node)?;
-    element
-        .stylo_data
+    doc.stylo_data(node)?
         .borrow()
         .styles
         .pseudos

@@ -39,8 +39,7 @@ impl Sweep<'_, '_> {
             if parent == container {
                 break;
             }
-            let el = doc.element(parent).ok_or(())?;
-            let id = self.styles.of(el).ok_or(())?;
+            let id = self.styles.of(parent).ok_or(())?;
             let (role, bad) = {
                 let entry = self.styles.get(id);
                 let own = &entry.style;

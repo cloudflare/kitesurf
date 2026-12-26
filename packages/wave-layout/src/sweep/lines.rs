@@ -280,8 +280,7 @@ pub(super) fn shape_paragraph(
         .get(paragraph.block)
         .copied()
         .ok_or(Refusal::Missing)?;
-    let el = doc.element(block.node).ok_or(Refusal::Missing)?;
-    let style_id = styles.of(el).ok_or(Refusal::Missing)?;
+    let style_id = styles.of(block.node).ok_or(Refusal::Missing)?;
     let style = &styles.get(style_id).style;
     if style.display == DisplayMode::ListItem && style.list_style_inside() {
         return Err(Refusal::ListItem);
@@ -423,10 +422,7 @@ fn collect_pieces(
     node: NodeId,
     out: &mut SmallVec<[Piece; 2]>,
 ) {
-    let Some(el) = doc.element(node) else {
-        return;
-    };
-    let Some(style) = styles.of(el) else {
+    let Some(style) = styles.of(node) else {
         return;
     };
     let role = styles.get(style).role;
@@ -480,9 +476,8 @@ fn paragraph_nodes(
         match links.kind {
             NodeKind::Text => nodes.push(node),
             NodeKind::Element => {
-                let role = doc
-                    .element(node)
-                    .and_then(|el| styles.of(el))
+                let role = styles
+                    .of(node)
                     .map_or(Role::None, |style| styles.get(style).role);
                 match role {
                     Role::Inline | Role::None => nodes.push(node),

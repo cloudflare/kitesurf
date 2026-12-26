@@ -231,7 +231,7 @@ fn media_and_type_changes_join_the_pending_parse() {
         set(&mut doc, style, "media", "print");
         assert_eq!(color(&mut doc, "a"), initial);
     });
-    assert_eq!(count, 1);
+    assert_eq!(count, 0);
     let count = parses(|| {
         set(&mut doc, style, "media", "screen");
         append(&mut doc, text, "p { color: rgb(2, 2, 2) }");

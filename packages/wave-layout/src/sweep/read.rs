@@ -9,7 +9,6 @@ use std::sync::Arc;
 
 use smallvec::SmallVec;
 use style::selector_parser::PseudoElement;
-use wave_dom::element::ElementData;
 use wave_dom::{Document, NodeId};
 
 use super::flow::resolve_in;
@@ -232,10 +231,8 @@ impl ReadStyles {
         if block.flags & RECORD_DEAD != 0 {
             return None;
         }
-        if let Some(el) = doc.element(block.node) {
-            if let Some(style) = element_style(el) {
-                return Some(style);
-            }
+        if let Some(style) = element_style(doc, block.node) {
+            return Some(style);
         }
         if block.flags & (RECORD_BEFORE | RECORD_AFTER) != 0 {
             let pseudo = if block.flags & RECORD_BEFORE != 0 {
@@ -287,8 +284,9 @@ impl ReadStyles {
 }
 
 /// The sweep's style of one element, extracted the way the layout table makes it.
-fn element_style(el: &ElementData) -> Option<Arc<BoxStyle>> {
-    let data = el.stylo_data.borrow();
+fn element_style(doc: &Document, node: NodeId) -> Option<Arc<BoxStyle>> {
+    let el = doc.element(node)?;
+    let data = doc.stylo_data(node)?.borrow();
     let computed = data.styles.get_primary()?;
     let mut style = Arc::new(extract_box_style(computed));
     let flows = !matches!(

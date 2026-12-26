@@ -426,8 +426,7 @@ impl Sweep<'_, '_> {
         is_fixed: bool,
     ) -> Option<(PhysicalRect, WritingMode, Direction, wave_dom::NodeId)> {
         let block = *self.records.blocks.get(cb_record)?;
-        let el = self.doc.element(block.node)?;
-        let style_id = self.styles.of(el)?;
+        let style_id = self.styles.of(block.node)?;
         let entry = self.styles.get(style_id);
         let style = &entry.style;
         let establishes = is_cb_style(style, is_fixed);
@@ -465,10 +464,7 @@ impl Sweep<'_, '_> {
     #[cold]
     #[inline(never)]
     fn cb_establishes(&mut self, node: NodeId, is_fixed: bool) -> bool {
-        let Some(el) = self.doc.element(node) else {
-            return false;
-        };
-        let Some(id) = self.styles.of(el) else {
+        let Some(id) = self.styles.of(node) else {
             return false;
         };
         let style = &self.styles.get(id).style;
@@ -485,25 +481,21 @@ impl Sweep<'_, '_> {
         let mut first = true;
         let mut current = Some(node);
         while let Some(ancestor) = current {
-            if let Some(el) = self.doc.element(ancestor) {
-                if let Some(id) = self.styles.of(el) {
-                    let entry = self.styles.get(id);
-                    if !matches!(entry.role, Role::Contents | Role::None)
-                        && entry.style.is_multicol()
-                    {
-                        multicol = true;
-                    }
-                    if !first
-                        && !past_cb
-                        && ancestor != cb_node
-                        && !matches!(
-                            entry.style.display,
-                            DisplayMode::None | DisplayMode::Contents
-                        )
-                        && is_cb_style(&entry.style, is_fixed)
-                    {
-                        inline_cb = true;
-                    }
+            if let Some(id) = self.styles.of(ancestor) {
+                let entry = self.styles.get(id);
+                if !matches!(entry.role, Role::Contents | Role::None) && entry.style.is_multicol() {
+                    multicol = true;
+                }
+                if !first
+                    && !past_cb
+                    && ancestor != cb_node
+                    && !matches!(
+                        entry.style.display,
+                        DisplayMode::None | DisplayMode::Contents
+                    )
+                    && is_cb_style(&entry.style, is_fixed)
+                {
+                    inline_cb = true;
                 }
             }
             if !first && ancestor == cb_node {
@@ -547,14 +539,10 @@ impl Sweep<'_, '_> {
             });
         }
         let origin_block = *self.records.blocks.get(position.origin)?;
-        let origin_style = self
-            .doc
-            .element(origin_block.node)
-            .and_then(|el| self.styles.of(el))
-            .map(|id| {
-                let entry = self.styles.get(id);
-                (entry.style.writing_mode, entry.style.direction)
-            });
+        let origin_style = self.styles.of(origin_block.node).map(|id| {
+            let entry = self.styles.get(id);
+            (entry.style.writing_mode, entry.style.direction)
+        });
         let (mode, dir) = origin_style.unwrap_or((WritingMode::HorizontalTb, Direction::Ltr));
         let point = LogicalPoint {
             inline: stored.x,
@@ -579,7 +567,7 @@ impl Sweep<'_, '_> {
     #[inline(never)]
     fn place_one(&mut self, cb_record: u32, position: PositionedRecord) {
         let node = position.node;
-        let Some(style_id) = self.doc.element(node).and_then(|el| self.styles.of(el)) else {
+        let Some(style_id) = self.styles.of(node) else {
             self.refuse(cb_record, node, "missing", None);
             return;
         };

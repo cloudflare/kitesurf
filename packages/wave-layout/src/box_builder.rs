@@ -1666,10 +1666,10 @@ impl Builder<'_> {
     }
 
     fn has_generated_pseudo(&self, node: NodeId) -> bool {
-        let Some(el) = self.doc.element(node) else {
+        let Some(data) = self.doc.stylo_data(node) else {
             return false;
         };
-        let data = el.stylo_data.borrow();
+        let data = data.borrow();
         let pseudos = &data.styles.pseudos;
         if pseudos.is_empty() {
             return false;
@@ -1682,8 +1682,7 @@ impl Builder<'_> {
         if !pseudo.is_eager() {
             return None;
         }
-        let el = self.doc.element(node)?;
-        let data = el.stylo_data.borrow();
+        let data = self.doc.stylo_data(node)?.borrow();
         if data.styles.pseudos.is_empty() {
             return None;
         }
@@ -1697,17 +1696,18 @@ impl Builder<'_> {
         let Some(el) = self.doc.element(node) else {
             return false;
         };
-        el.ns == NamespaceId::MathMl
-            && !matches!(&*el.local_name, "mi" | "mn" | "mo" | "ms" | "mtext")
-            && el
-                .stylo_data
-                .borrow()
-                .styles
-                .get_primary()
-                .is_some_and(|style| {
-                    let display = *style.get_box().get_display();
-                    display == StyloDisplay::Inline || display.inside() == DisplayInside::Math
-                })
+        if el.ns != NamespaceId::MathMl
+            || matches!(&*el.local_name, "mi" | "mn" | "mo" | "ms" | "mtext")
+        {
+            return false;
+        }
+        let Some(data) = self.doc.stylo_data(node) else {
+            return false;
+        };
+        data.borrow().styles.get_primary().is_some_and(|style| {
+            let display = *style.get_box().get_display();
+            display == StyloDisplay::Inline || display.inside() == DisplayInside::Math
+        })
     }
 
     #[inline(never)]
@@ -1809,10 +1809,10 @@ impl Builder<'_> {
     }
 
     fn pseudo_counter_ops(&self, node: NodeId, pseudo: PseudoElement) -> Vec<CounterOp> {
-        let Some(el) = self.doc.element(node) else {
+        let Some(data) = self.doc.stylo_data(node) else {
             return Vec::new();
         };
-        let data = el.stylo_data.borrow();
+        let data = data.borrow();
         let Some(cv) = data.styles.pseudos.get(&pseudo) else {
             return Vec::new();
         };
@@ -1820,10 +1820,10 @@ impl Builder<'_> {
     }
 
     fn pseudo_quotes(&self, node: NodeId, pseudo: PseudoElement) -> Quotes {
-        let Some(el) = self.doc.element(node) else {
+        let Some(wrapper) = self.doc.stylo_data(node) else {
             return Quotes::Auto;
         };
-        let data = el.stylo_data.borrow();
+        let data = wrapper.borrow();
         let eager = data.styles.pseudos.get(&pseudo);
         let quotes = eager.map(|cv| cv.get_quotes().clone());
         drop(data);

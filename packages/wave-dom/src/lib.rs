@@ -65,6 +65,7 @@ use selectors::matching::ElementSelectorFlags;
 use style::animation::DocumentAnimationSet;
 use style::computed_value_flags::ComputedValueFlags;
 use style::context::QuirksMode;
+use style::data::ElementDataWrapper;
 use style::device::Device;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::media_queries::{MediaList, MediaType};
@@ -121,7 +122,7 @@ const _: () = assert!(size_of::<Option<NodeId>>() == 4);
 const _: () = assert!(size_of::<TreeLinks>() == 24);
 const _: () = assert!(ChunkedArena::<ElementData>::SLOT_BYTES <= 64);
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(ChunkedArena::<ElementData>::SLOT_BYTES == 40);
+const _: () = assert!(ChunkedArena::<ElementData>::SLOT_BYTES <= 40);
 
 /// Growth below which a pool is left alone. A joined text reserves a whole chunk, so a smaller
 /// limit would compact a small document on nearly every append.
@@ -555,6 +556,8 @@ pub(crate) struct RareDocumentData {
     pub base_epoch: u32,
     pub style_text_epoch: u32,
     pub pending_style_elements: Vec<NodeId>,
+    /// `<style>` elements whose static media type does not match; they hold an empty sheet.
+    pub deferred_media_style_elements: Vec<NodeId>,
     pub linked_stylesheet_urls: FxHashMap<NodeId, String>,
     pub linked_loads: u32,
     pub edited_links: FxHashMap<NodeId, Vec<String>>,
@@ -640,6 +643,7 @@ impl Default for RareDocumentData {
             base_epoch: 0,
             style_text_epoch: 0,
             pending_style_elements: Vec::new(),
+            deferred_media_style_elements: Vec::new(),
             linked_stylesheet_urls: FxHashMap::default(),
             linked_loads: 0,
             edited_links: FxHashMap::default(),
@@ -736,6 +740,8 @@ pub struct Document {
     // Element and shadow slots carry no generation: every access starts from a live node
     // whose generation `links()` checks, and iterators skip vacant slots.
     pub(crate) elements: ChunkedArena<ElementData>,
+    // Stylo's per-element data lives beside `elements`, at the same payload index.
+    pub(crate) element_styles: Box<ChunkedArena<ElementDataWrapper>>,
     pub(crate) shadows: ChunkedArena<ShadowRootData>,
     pub(crate) attr_pool: Box<AttrPool>,
     pub(crate) text_buf: TextBuffer,
@@ -829,6 +835,7 @@ impl Document {
         Self {
             nodes,
             elements: ChunkedArena::new(),
+            element_styles: Box::new(ChunkedArena::new()),
             shadows: ChunkedArena::new(),
             attr_pool: Box::new(AttrPool::new()),
             text_buf: TextBuffer::new(),
@@ -984,6 +991,7 @@ impl Document {
             return;
         }
         self.rare_doc_mut().print_media = print;
+        self.reparse_deferred_media_styles();
         self.rebuild_device_and_dirty_styles();
     }
 
@@ -1143,9 +1151,8 @@ impl Document {
             .intersects(ComputedValueFlags::USES_COLOR_SCHEME)
         {
             self.stylist.rebuild_initial_values_for_custom_properties();
-            if let Some(el) = self.element(root) {
-                el.stylo_data
-                    .borrow_mut()
+            if let Some(data) = self.stylo_data(root) {
+                data.borrow_mut()
                     .hint
                     .insert(RestyleHint::recascade_subtree());
             }
@@ -1153,8 +1160,8 @@ impl Document {
             return;
         }
         let uses_scheme = |id: NodeId| {
-            self.element(id).is_some_and(|el| {
-                let data = el.stylo_data.borrow();
+            self.stylo_data(id).is_some_and(|wrapper| {
+                let data = wrapper.borrow();
                 let style_uses = |style: &style::properties::ComputedValues| {
                     style
                         .flags
@@ -1179,11 +1186,8 @@ impl Document {
             crate::flat_tree::for_each_flat_child(self, id, |child| stack.push(child));
         }
         for id in flagged {
-            if let Some(el) = self.element(id) {
-                el.stylo_data
-                    .borrow_mut()
-                    .hint
-                    .insert(RestyleHint::RECASCADE_SELF);
+            if let Some(data) = self.stylo_data(id) {
+                data.borrow_mut().hint.insert(RestyleHint::RECASCADE_SELF);
             }
             self.mark_node_dirty(id, true, false);
         }
@@ -1240,9 +1244,8 @@ impl Document {
             }
         }
         let marked = |id: NodeId| {
-            let has_hint = self.element(id).is_some_and(|el| {
-                el.stylo_data
-                    .borrow()
+            let has_hint = self.stylo_data(id).is_some_and(|data| {
+                data.borrow()
                     .hint
                     .intersects(RestyleHint::RESTYLE_SELF | RestyleHint::RECASCADE_SELF)
             });
@@ -1325,10 +1328,10 @@ impl Document {
         node: NodeId,
         hint: style::invalidation::element::restyle_hints::RestyleHint,
     ) {
-        let Some(el) = self.element(node) else {
+        let Some(data) = self.stylo_data(node) else {
             return;
         };
-        el.stylo_data.borrow_mut().hint.insert(hint);
+        data.borrow_mut().hint.insert(hint);
         self.mark_node_dirty(node, true, true);
         self.mark_style_change_at(node);
         self.damage.insert(Damage::STYLE | Damage::LAYOUT);
@@ -1903,6 +1906,12 @@ impl Document {
         let payload_idx = self
             .elements
             .alloc(ElementData::new(local_name, ns, prefix));
+<<<<<<< HEAD
+=======
+        self.attr_pool.reset_bloom(payload_idx);
+        let styles_idx = self.element_styles.alloc(ElementDataWrapper::default());
+        debug_assert_eq!(payload_idx, styles_idx);
+>>>>>>> 97e9ba3cd (wave-dom, wave-layout, core: move ElementData::stylo_data to parallel SoA table and lazy <style media> parsing)
         let mut links = TreeLinks::new(NodeKind::Element);
         links.set_payload_idx(payload_idx);
         let id = self.alloc_node(links);
@@ -2370,8 +2379,8 @@ impl Document {
     }
 
     fn apply_restyle_hint(&mut self, node: NodeId, hint: RestyleHint) {
-        if let Some(el) = self.element(node) {
-            el.stylo_data.borrow_mut().hint.insert(hint);
+        if let Some(data) = self.stylo_data(node) {
+            data.borrow_mut().hint.insert(hint);
         }
         self.mark_node_dirty(node, true, true);
     }
@@ -2674,6 +2683,12 @@ impl Document {
     pub fn element_mut(&mut self, node: NodeId) -> Option<&mut ElementData> {
         let idx = self.element_payload_idx(node)?;
         self.elements.get_mut(idx)
+    }
+
+    /// Borrow the Stylo element data stored beside the element at the same slot.
+    #[inline]
+    pub fn stylo_data(&self, node: NodeId) -> Option<&ElementDataWrapper> {
+        self.element_styles.get(self.element_payload_idx(node)?)
     }
 
     fn element_payload_idx(&self, node: NodeId) -> Option<u32> {
@@ -6041,10 +6056,11 @@ impl Document {
     /// Remove every stylesheet owned by `node` from the document or its shadow root.
     pub fn remove_stylesheet_for_node(&mut self, node: NodeId) -> bool {
         let was_pending = self.forget_pending_style(node);
+        let was_deferred = self.forget_deferred_style(node);
         if let Some(rare) = self.rare_doc.as_mut() {
             rare.edited_links.remove(&node);
         }
-        self.remove_parsed_stylesheet(node) || was_pending
+        self.remove_parsed_stylesheet(node) || was_pending || was_deferred
     }
 
     fn remove_parsed_stylesheet(&mut self, node: NodeId) -> bool {
@@ -6320,9 +6336,146 @@ impl Document {
         self.rare_doc_mut().pending_style_elements.reverse();
         while let Some(node) = self.rare_doc_mut().pending_style_elements.pop() {
             if self.linked_sheet(node).is_some() || self.style_element_applies(node) {
-                self.parse_owned_sheet(node);
+                if self.style_media_is_deferred(node) {
+                    self.defer_media_style_element(node);
+                } else {
+                    self.forget_deferred_style(node);
+                    self.parse_owned_sheet(node, false);
+                }
             }
         }
+    }
+
+    /// Whether a `<style>` has a static media type that cannot match the current device.
+    fn style_media_is_deferred(&self, node: NodeId) -> bool {
+        self.is_style_element(node)
+            && self.linked_sheet(node).is_none()
+            && self.containing_shadow_root_for(node).is_none()
+            && self.media_attr_excludes_current_media(self.attr(node, &local_name!("media")))
+    }
+
+    /// Whether every media query of a static `media` attribute is a known media type that fails.
+    fn media_attr_excludes_current_media(&self, media: Option<&str>) -> bool {
+        let Some(media) = media else {
+            return false;
+        };
+        let print = self.is_print_media();
+        let mut any = false;
+        for query in media.split(',') {
+            let mut words = query.split_ascii_whitespace();
+            let Some(first) = words.next() else {
+                return false;
+            };
+            let (negated, kind) = if first.eq_ignore_ascii_case("not") {
+                let Some(kind) = words.next() else {
+                    return false;
+                };
+                (true, kind)
+            } else if first.eq_ignore_ascii_case("only") {
+                let Some(kind) = words.next() else {
+                    return false;
+                };
+                (false, kind)
+            } else {
+                (false, first)
+            };
+            if words.next().is_some() {
+                return false;
+            }
+            let matches = if kind.eq_ignore_ascii_case("all") {
+                true
+            } else if kind.eq_ignore_ascii_case("print") {
+                print
+            } else if kind.eq_ignore_ascii_case("screen") {
+                !print
+            } else if kind.eq_ignore_ascii_case("speech") {
+                false
+            } else {
+                return false;
+            };
+            if matches != negated {
+                return false;
+            }
+            any = true;
+        }
+        any
+    }
+
+    /// Give a deferred `<style>` an empty sheet at its place, keeping its media and state.
+    fn defer_media_style_element(&mut self, node: NodeId) {
+        let media = self.attr(node, &local_name!("media")).map(str::to_owned);
+        let disabled = self.starts_disabled(node);
+        let sheet = self.placeholder_media_sheet(media.as_deref(), disabled);
+        self.remove_parsed_stylesheet(node);
+        let entry = AuthorSheetEntry {
+            sheet,
+            owner: Some(node),
+            media,
+            disabled,
+            has_has_selector: false,
+            has_sibling_selector: false,
+            rule_texts: None,
+            load: 0,
+        };
+        let len = self.author_stylesheets.len();
+        let insert_at =
+            self.sheet_insert_index(node, len, |index| self.author_stylesheets[index].owner);
+        self.insert_parsed_stylesheet(node, entry, insert_at);
+        let deferred = &mut self.rare_doc_mut().deferred_media_style_elements;
+        if !deferred.contains(&node) {
+            deferred.push(node);
+        }
+        self.restyle_for_new_sheet();
+    }
+
+    fn placeholder_media_sheet(&self, media: Option<&str>, disabled: bool) -> ServoArc<Stylesheet> {
+        let contents = style::stylesheets::StylesheetContents::from_str(
+            "",
+            self.url_extra_data.clone(),
+            Origin::Author,
+            &self.shared_lock,
+            None,
+            None,
+            self.quirks_mode,
+            AllowImportRules::No,
+            None,
+        );
+        ServoArc::new(Stylesheet {
+            contents: self.shared_lock.wrap(contents),
+            shared_lock: self.shared_lock.clone(),
+            media: self.parse_media_list(media),
+            disabled: AtomicBool::new(disabled),
+        })
+    }
+
+    /// Parse the deferred `<style>` sheets that the new media type now lets match.
+    fn reparse_deferred_media_styles(&mut self) {
+        let deferred = std::mem::take(&mut self.rare_doc_mut().deferred_media_style_elements);
+        for node in deferred {
+            if self.is_style_pending(node) {
+                self.rare_doc_mut().deferred_media_style_elements.push(node);
+                continue;
+            }
+            let excludes =
+                self.media_attr_excludes_current_media(self.attr(node, &local_name!("media")));
+            if excludes {
+                self.rare_doc_mut().deferred_media_style_elements.push(node);
+            } else if self.is_style_element(node) && self.style_element_applies(node) {
+                self.parse_owned_sheet(node, true);
+            }
+        }
+    }
+
+    fn forget_deferred_style(&mut self, node: NodeId) -> bool {
+        let Some(rare) = self.rare_doc.as_mut() else {
+            return false;
+        };
+        let deferred = &mut rare.deferred_media_style_elements;
+        let Some(index) = deferred.iter().position(|&id| id == node) else {
+            return false;
+        };
+        deferred.remove(index);
+        true
     }
 
     fn has_pending_style_elements(&self) -> bool {
@@ -6378,8 +6531,15 @@ impl Document {
         }
     }
 
-    fn parse_owned_sheet(&mut self, node: NodeId) {
-        let starts_disabled = self.linked_sheet(node).is_none() && self.starts_disabled(node);
+    fn parse_owned_sheet(&mut self, node: NodeId, keep_disabled: bool) {
+        let starts_disabled = if keep_disabled {
+            self.author_stylesheets
+                .iter()
+                .find(|entry| entry.owner == Some(node))
+                .is_some_and(|entry| entry.disabled)
+        } else {
+            self.linked_sheet(node).is_none() && self.starts_disabled(node)
+        };
         self.buffer_style_text(node);
         let source = self.sheet_source(node);
         if let Some(change) = self.rule_change(node, &source) {
@@ -7613,7 +7773,7 @@ impl Document {
         pseudo: PseudoElement,
     ) -> Option<ServoArc<style::properties::ComputedValues>> {
         if pseudo.is_eager() {
-            let data = self.element(node)?.stylo_data.borrow();
+            let data = self.stylo_data(node)?.borrow();
             return data.styles.pseudos.get(&pseudo).cloned();
         }
         if pseudo.is_marker() {
@@ -8476,6 +8636,7 @@ impl Document {
         match links.kind {
             NodeKind::Element => {
                 if let Some(el) = self.elements.free(links.payload_idx()) {
+                    let _ = self.element_styles.free(links.payload_idx());
                     for attr in el.attrs(&self.attr_pool) {
                         self.strings.forget_deferred(attr.value);
                     }
@@ -11346,7 +11507,7 @@ mod tests {
             size_of::<Document>()
         );
         #[cfg(all(not(debug_assertions), target_pointer_width = "64"))]
-        assert_eq!(size_of::<crate::element::ElementData>(), 64);
+        assert!(size_of::<crate::element::ElementData>() <= 48);
         #[cfg(all(not(debug_assertions), target_pointer_width = "32"))]
         assert!(size_of::<crate::element::ElementData>() <= 56);
     }

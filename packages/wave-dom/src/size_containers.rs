@@ -230,11 +230,11 @@ impl Document {
 
     /// Match the rules for one element again. What inherits from it follows if it changes.
     fn restyle_element(&mut self, node: NodeId) {
-        let Some(el) = self.element(node) else {
+        let Some(data) = self.stylo_data(node) else {
             return;
         };
         let hint = RestyleHint::RESTYLE_SELF | RestyleHint::RESTYLE_PSEUDOS;
-        el.stylo_data.borrow_mut().hint.insert(hint);
+        data.borrow_mut().hint.insert(hint);
         self.mark_node_dirty(node, true, false);
         self.mark_damage(Damage::STYLE);
     }

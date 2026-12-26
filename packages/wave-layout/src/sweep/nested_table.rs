@@ -442,7 +442,7 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
                     used.width = content;
                     used.set_block(block);
                     used.set_cell_edges(p, b);
-                    let style_id = sweep.doc.element(node).and_then(|el| sweep.styles.of(el));
+                    let style_id = sweep.styles.of(node);
                     let start = sweep.records.mark();
                     let record = style_id
                         .and_then(|style_id| sweep.plain_cell(node, style_id, parent, used, line));

@@ -144,8 +144,11 @@ pub(crate) fn parse_integer(raw: &str) -> Option<i32> {
     i32::try_from(signed).ok()
 }
 
-fn pseudo_is_item(el: &ElementData, pseudo: PseudoElement) -> bool {
-    let data = el.stylo_data.borrow();
+fn pseudo_is_item(doc: &Document, node: NodeId, pseudo: PseudoElement) -> bool {
+    let Some(data) = doc.stylo_data(node) else {
+        return false;
+    };
+    let data = data.borrow();
     let Some(cv) = data.styles.pseudos.get(&pseudo) else {
         return false;
     };
@@ -157,11 +160,9 @@ fn pseudo_is_item(el: &ElementData, pseudo: PseudoElement) -> bool {
 
 pub(crate) fn count_items(doc: &Document, list: NodeId, budget: &mut usize) -> i32 {
     let mut count = 0i32;
-    if let Some(el) = doc.element(list) {
-        for pseudo in [PseudoElement::Before, PseudoElement::After] {
-            if pseudo_is_item(el, pseudo) {
-                count = count.saturating_add(1);
-            }
+    for pseudo in [PseudoElement::Before, PseudoElement::After] {
+        if pseudo_is_item(doc, list, pseudo) {
+            count = count.saturating_add(1);
         }
     }
     let mut stack: Vec<NodeId> = flat_children(doc, list);
@@ -183,7 +184,7 @@ pub(crate) fn count_items(doc: &Document, list: NodeId, budget: &mut usize) -> i
             count = count.saturating_add(1);
         }
         for pseudo in [PseudoElement::Before, PseudoElement::After] {
-            if pseudo_is_item(el, pseudo) {
+            if pseudo_is_item(doc, node, pseudo) {
                 count = count.saturating_add(1);
             }
         }

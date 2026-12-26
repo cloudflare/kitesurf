@@ -235,7 +235,7 @@ fn chain_infos<'d>(
     for (position, &id) in chain.iter().enumerate() {
         let block = *records.blocks.get(id).ok_or("records")?;
         let el = doc.element(block.node).ok_or("block")?;
-        let style_id = styles.of(el).ok_or("style")?;
+        let style_id = styles.of(block.node).ok_or("style")?;
         let (dir, align) = match parent_style {
             None => (styles.get(style_id).style.direction, None),
             Some(pid) => {
@@ -422,8 +422,8 @@ impl Replay<'_, '_> {
                 current = flat::after(self.doc, self.info.node, node, false);
                 continue;
             }
-            if let Some(el) = self.doc.element(node) {
-                let style_id = self.styles.of(el).ok_or("style")?;
+            if self.doc.element(node).is_some() {
+                let style_id = self.styles.of(node).ok_or("style")?;
                 let role = self.styles.get(style_id).role;
                 if role == Role::Contents {
                     return Err("contents");
@@ -509,8 +509,8 @@ impl Replay<'_, '_> {
                 if !simple {
                     return Err("positioned");
                 }
-                let el = self.doc.element(node).ok_or("positioned")?;
-                let style_id = self.styles.of(el).ok_or("style")?;
+                self.doc.element(node).ok_or("positioned")?;
+                let style_id = self.styles.of(node).ok_or("style")?;
                 if matches!(
                     self.styles.get(style_id).style.inset()[0],
                     LengthPctAuto::Auto
@@ -557,8 +557,8 @@ impl Replay<'_, '_> {
                 if old_rec.flags & RECORD_THROUGH != 0 {
                     return Err("through");
                 }
-                let el = self.doc.element(old_rec.node).ok_or("block")?;
-                let style_id = self.styles.of(el).ok_or("style")?;
+                self.doc.element(old_rec.node).ok_or("block")?;
+                let style_id = self.styles.of(old_rec.node).ok_or("style")?;
                 let style = &self.styles.get(style_id).style;
                 let width = self.info.used.width.max(0.0);
                 let shift = resolve_in(
@@ -819,8 +819,8 @@ impl Replay<'_, '_> {
         let shift = if next.is_some_and(|info| info.id == index) {
             next.map_or(0.0, |info| info.used.shift.1)
         } else {
-            let el = self.doc.element(old_rec.node).ok_or("block")?;
-            let style_id = self.styles.of(el).ok_or("style")?;
+            self.doc.element(old_rec.node).ok_or("block")?;
+            let style_id = self.styles.of(old_rec.node).ok_or("style")?;
             resolve_in(
                 &self.styles.get(style_id).style,
                 self.info.used.width.max(0.0),
@@ -842,8 +842,8 @@ impl Replay<'_, '_> {
             return Ok(info.hides);
         }
         let block = self.records.blocks.get(index).ok_or("records")?;
-        let el = self.doc.element(block.node).ok_or("block")?;
-        let style_id = self.styles.of(el).ok_or("style")?;
+        self.doc.element(block.node).ok_or("block")?;
+        let style_id = self.styles.of(block.node).ok_or("style")?;
         Ok(self.styles.get(style_id).style.hides_baselines())
     }
 
@@ -1006,8 +1006,7 @@ fn through_strut(
     {
         return None;
     }
-    let el = doc.element(node)?;
-    let style_id = styles.of(el)?;
+    let style_id = styles.of(node)?;
     let (child_dir, child_align, used) = {
         let entry = styles.get(style_id);
         let style = &entry.style;
@@ -1044,8 +1043,7 @@ fn through_strut(
         if doc.text(id).is_some() {
             return None;
         }
-        let child_el = doc.element(id)?;
-        let child_style = styles.of(child_el)?;
+        let child_style = styles.of(id)?;
         let child_role = styles.get(child_style).role;
         match child_role {
             Role::None | Role::OutOfFlow => {}

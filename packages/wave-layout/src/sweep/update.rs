@@ -203,8 +203,8 @@ pub(super) fn flow_parent(
         if record.flags != 0 {
             return Err("flags");
         }
-        let el = doc.element(record.node).ok_or("block")?;
-        let style_id = styles.of(el).ok_or("style")?;
+        doc.element(record.node).ok_or("block")?;
+        let style_id = styles.of(record.node).ok_or("style")?;
         let role = styles.get(style_id).role;
         let display = styles.get(style_id).style.display;
         let container = matches!(
@@ -272,8 +272,7 @@ pub(super) fn positioned_checks(
     let establishes = records
         .blocks
         .get(id)
-        .and_then(|block| doc.element(block.node))
-        .and_then(|el| styles.of(el))
+        .and_then(|block| styles.of(block.node))
         .is_some_and(|style_id| styles.get(style_id).style.is_abs_cb());
     for (index, record) in records.positioned.iter().enumerate() {
         if record.origin == id {
@@ -286,8 +285,8 @@ pub(super) fn positioned_checks(
         if record.block != id {
             continue;
         }
-        let el = doc.element(record.node).ok_or("positioned")?;
-        let style_id = styles.of(el).ok_or("style")?;
+        doc.element(record.node).ok_or("positioned")?;
+        let style_id = styles.of(record.node).ok_or("style")?;
         let style = &styles.get(style_id).style;
         if matches!(style.inset()[0], LengthPctAuto::Auto) {
             info.auto_top.push((index, record.origin));
@@ -759,7 +758,7 @@ fn prepare_block(
     if needs_flat(doc, node, el) {
         return Err("flat");
     }
-    let style = styles.of(el).ok_or("block")?;
+    let style = styles.of(node).ok_or("block")?;
     let entry = styles.get(style);
     if entry.role != Role::Block {
         return Err("block");
@@ -833,7 +832,7 @@ pub(super) fn check_ancestors(
             if needs_flat(doc, parent, el) {
                 return Err("flat");
             }
-            if let Some(style) = styles.of(el) {
+            if let Some(style) = styles.of(parent) {
                 check_style(styles, parent, style)?;
             }
         }
@@ -886,8 +885,7 @@ pub(super) fn content_width(
     let mut flex_parent: Option<u32> = None;
     for &id in chain.iter().rev() {
         let record = records.blocks.get(id).ok_or("records")?;
-        let el = doc.element(record.node).ok_or("records")?;
-        let style = styles.of(el).ok_or("records")?;
+        let style = styles.of(record.node).ok_or("records")?;
         let mut used = resolve_in(
             &styles.get(style).style,
             basis.max(0.0),
@@ -1109,7 +1107,7 @@ fn collect_run(
             return Err("run");
         }
         if let Some(el) = doc.element(node) {
-            let style = styles.of(el);
+            let style = styles.of(node);
             let role = style.map_or(Role::None, |id| styles.get(id).role);
             match role {
                 Role::Inline => {
@@ -1162,7 +1160,7 @@ fn validate_inline(
     let mut next = doc.links(node).and_then(|links| links.first_child());
     while let Some(child) = next {
         if let Some(child_el) = doc.element(child) {
-            let child_style = styles.of(child_el);
+            let child_style = styles.of(child);
             let role = child_style.map_or(Role::None, |id| styles.get(id).role);
             match role {
                 Role::Inline => {

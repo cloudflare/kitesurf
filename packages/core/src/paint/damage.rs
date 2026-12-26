@@ -173,9 +173,10 @@ pub(crate) fn placed_outside(dom: &Document, node: NodeId) -> Option<Vec<NodeId>
     let mut pending = vec![(node, false)];
     while let Some((id, is_contained)) = pending.pop() {
         count_visits(1);
-        let Some(data) = dom.element(id).map(|element| element.stylo_data.borrow()) else {
+        let Some(wrapper) = dom.stylo_data(id) else {
             continue;
         };
+        let data = wrapper.borrow();
         let Some(primary) = data.styles.get_primary() else {
             continue;
         };
@@ -668,7 +669,7 @@ impl<'a> InkWalk<'a> {
         if let Some(styles) = self.replaced.get(&node) {
             return Some(read(styles));
         }
-        let data = self.doc.dom.element(node)?.stylo_data.borrow();
+        let data = self.doc.dom.stylo_data(node)?.borrow();
         Some(read(&data.styles))
     }
 

@@ -396,7 +396,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
         // The state must not depend on what the last sweep looked up.
         let mut inherited_first = false;
         for frame in &mut state.frames {
-            let style = doc.element(frame.node).and_then(|el| styles.of(el));
+            let style = styles.of(frame.node);
             frame.style = style.unwrap_or(frame.style);
             let entry = styles.get(frame.style);
             let first = inherited_first || entry.flags & STYLE_FIRST != 0;
@@ -468,8 +468,8 @@ impl<'a, 'r> Sweep<'a, 'r> {
         let doc = self.doc;
         let mut child = self.first_child(doc.root(), false);
         while let Some(node) = child {
-            if let Some(el) = doc.element(node) {
-                if let Some(style) = self.styles.of(el) {
+            if doc.element(node).is_some() {
+                if let Some(style) = self.styles.of(node) {
                     self.open(node, style, true, None);
                 }
                 return;
@@ -490,11 +490,11 @@ impl<'a, 'r> Sweep<'a, 'r> {
     fn visit(&mut self, node: NodeId) {
         let top = self.state.frames.len() - 1;
         let container = self.state.frames[top].node;
-        let Some(el) = self.doc.element(node) else {
+        if self.doc.element(node).is_none() {
             self.lines(top, Some(node), false);
             return;
-        };
-        let style = self.styles.of(el);
+        }
+        let style = self.styles.of(node);
         let (role, flat) = style.map_or((Role::None, false), |style| {
             let entry = self.styles.get(style);
             (entry.role, entry.flat)
@@ -1500,7 +1500,7 @@ impl<'a, 'r> Sweep<'a, 'r> {
         if self.depth != 0 {
             return self.refuse_marker();
         }
-        let Some(style) = self.doc.element(node).and_then(|el| self.styles.of(el)) else {
+        let Some(style) = self.styles.of(node) else {
             return self.refuse_marker();
         };
         let Some(old) = self.live_block(index, node, style, "marker") else {

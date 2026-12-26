@@ -1834,13 +1834,13 @@ fn clear_unstyled_cascade(doc: &mut crate::wave_doc::WaveDoc) -> u32 {
     let mut count = 0u32;
     for id in nodes {
         let unstyled = doc
-            .element(id)
-            .is_some_and(|element| element.stylo_data.borrow().styles.primary.is_none());
+            .stylo_data(id)
+            .is_some_and(|data| data.borrow().styles.primary.is_none());
         if !unstyled {
             continue;
         }
-        if let Some(element) = doc.element_mut(id) {
-            *element.stylo_data.borrow_mut() = Default::default();
+        if let Some(data) = doc.stylo_data(id) {
+            *data.borrow_mut() = Default::default();
         }
         doc.mark_node_dirty(id, true, true);
         count = count.saturating_add(1);

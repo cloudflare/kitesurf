@@ -1075,7 +1075,10 @@ impl WaveDoc {
                 && (el.local_name == local_name!("select")
                     || el.local_name == local_name!("input"));
             let unstored_part = may_have_part && self.dom.has_unstored_part(id);
-            let data = el.stylo_data.borrow();
+            let Some(wrapper) = self.dom.stylo_data(id) else {
+                continue;
+            };
+            let data = wrapper.borrow();
             let new_all = &data.styles;
             let Some(new) = new_all.get_primary() else {
                 drop(data);
@@ -3388,10 +3391,10 @@ impl WaveDoc {
         // style says so, instead of walking the images of every element that has it.
         let mut bare: FxHashSet<*const ComputedValues> = FxHashSet::default();
         for (id, old_all) in restyled {
-            let Some(el) = self.dom.element(*id) else {
+            let Some(wrapper) = self.dom.stylo_data(*id) else {
                 continue;
             };
-            let data = el.stylo_data.borrow();
+            let data = wrapper.borrow();
             let styles = &data.styles;
             let no_pseudos = old_all.pseudos.is_empty() && styles.pseudos.is_empty();
             let same_images = no_pseudos
@@ -4752,8 +4755,7 @@ fn may_load(dom: &Document, id: NodeId) -> bool {
 }
 
 fn element_styles(dom: &Document, id: NodeId) -> Option<ElementStyles> {
-    let element = dom.element(id)?;
-    let data = element.stylo_data.borrow();
+    let data = dom.stylo_data(id)?.borrow();
     Some(data.styles.clone())
 }
 

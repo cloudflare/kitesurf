@@ -385,7 +385,7 @@ pub(super) fn build(
                 pending.push((node, TEXT));
             }
         } else {
-            let style = doc.element(node).and_then(|element| styles.of(element));
+            let style = styles.of(node);
             let changed = match (record_of(&found, &lookup, node), style) {
                 (Some(index), Some(style_id)) => {
                     let hash = styles.get(style_id).hash;

@@ -233,7 +233,7 @@ pub(super) fn cell_widths<'a>(
     if is_replaced_tag(el) {
         return Err(Reason::Replaced);
     }
-    let style_id = styles.of(el).ok_or(Reason::Missing)?;
+    let style_id = styles.of(node).ok_or(Reason::Missing)?;
     special_child(styles, node, style_id, el)?;
     let (display, mode, width, bounds, flat, aspect, contain) = {
         let entry = styles.get(style_id);
@@ -288,7 +288,7 @@ pub(super) fn cell_widths<'a>(
         if is_replaced_tag(child_el) {
             return Err(Reason::Replaced);
         }
-        let child_id = styles.of(child_el).ok_or(Reason::Missing)?;
+        let child_id = styles.of(child).ok_or(Reason::Missing)?;
         special_child(styles, child, child_id, child_el)?;
         let entry = styles.get(child_id);
         if entry.flat {
@@ -416,7 +416,7 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         }
         let doc = self.doc;
         let el = doc.element(node);
-        let style_id = el.and_then(|el| self.styles.of(el));
+        let style_id = self.styles.of(node);
         let style_hash = style_id.map(|id| self.styles.get(id).hash);
         if let Some(style_hash) = style_hash {
             let free = width_store::own_key(node, space, style_hash, false);
@@ -577,10 +577,10 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         let mut next = flat::first_child(self.doc, node, flat);
         while let Some(child) = next {
             next = flat::after(self.doc, node, child, flat);
-            let Some(el) = self.doc.element(child) else {
+            if self.doc.element(child).is_none() {
                 continue;
-            };
-            let child_id = self.styles.of(el).ok_or(Reason::Missing)?;
+            }
+            let child_id = self.styles.of(child).ok_or(Reason::Missing)?;
             self.collect_inline_element(child, child_id, pieces)?;
         }
         if display == DisplayMode::Inline {
@@ -690,7 +690,7 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
             let Some(el) = self.doc.element(node) else {
                 continue;
             };
-            let style_id = self.styles.of(el).ok_or(Reason::Missing)?;
+            let style_id = self.styles.of(node).ok_or(Reason::Missing)?;
             let display = self.styles.get(style_id).style.display;
             if display == DisplayMode::None {
                 continue;
@@ -725,7 +725,7 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
                 let Some(el) = self.doc.element(current) else {
                     continue;
                 };
-                let style_id = self.styles.of(el).ok_or(Reason::Missing)?;
+                let style_id = self.styles.of(current).ok_or(Reason::Missing)?;
                 let (display, oof) = {
                     let style = &self.styles.get(style_id).style;
                     (style.display, is_oof(style))
@@ -826,10 +826,10 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
         }
         pieces.extend_from_slice(start);
         for &node in nodes.iter() {
-            let Some(el) = self.doc.element(node) else {
+            if self.doc.element(node).is_none() {
                 continue;
-            };
-            let style_id = self.styles.of(el).ok_or(Reason::Missing)?;
+            }
+            let style_id = self.styles.of(node).ok_or(Reason::Missing)?;
             self.collect_inline_element(node, style_id, pieces)?;
         }
         pieces.extend_from_slice(end);
@@ -924,7 +924,7 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
             let Some(el) = self.doc.element(child) else {
                 continue;
             };
-            let child_id = self.styles.of(el).ok_or(Reason::Missing)?;
+            let child_id = self.styles.of(child).ok_or(Reason::Missing)?;
             special_child(&mut self.styles, child, child_id, el)?;
             if self.alt_refused(child, el) {
                 return Err(Reason::Replaced);
@@ -1124,7 +1124,7 @@ impl<'a, 's, 'f, 'c, 'd> Walk<'a, 's, 'f, 'c, 'd> {
                 let Some(el) = self.doc.element(child) else {
                     continue;
                 };
-                let child_id = self.styles.of(el).ok_or(Reason::Missing)?;
+                let child_id = self.styles.of(child).ok_or(Reason::Missing)?;
                 special_child(&mut self.styles, child, child_id, el)?;
                 if self.alt_refused(child, el) {
                     return Err(Reason::Replaced);

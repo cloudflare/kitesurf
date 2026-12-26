@@ -473,10 +473,7 @@ impl Sweep<'_, '_> {
     /// Record the out-of-flow boxes of a run until their containing block has its size.
     fn position_run(&mut self, run: &Run, paragraph: u32, oofs: &[LineOof]) {
         for &node in &run.positioned {
-            let Some(el) = self.doc.element(node) else {
-                continue;
-            };
-            let Some(style) = self.styles.of(el) else {
+            let Some(style) = self.styles.of(node) else {
                 continue;
             };
             let line = oofs
@@ -762,10 +759,8 @@ impl Sweep<'_, '_> {
                     break;
                 }
                 let mut is_oof = false;
-                if let Some(el) = self.doc.element(node) {
-                    if let Some(style) = self.styles.of(el) {
-                        is_oof = self.styles.get(style).role == Role::OutOfFlow;
-                    }
+                if let Some(style) = self.styles.of(node) {
+                    is_oof = self.styles.get(style).role == Role::OutOfFlow;
                 }
                 if !is_oof || (has_positioned && run.positioned.contains(&node)) {
                     self.nodes.push(node);
@@ -1149,8 +1144,8 @@ impl Sweep<'_, '_> {
                         run.joins = true;
                     }
                 }
-            } else if let Some(el) = self.doc.element(node) {
-                let style = self.styles.of(el);
+            } else if self.doc.element(node).is_some() {
+                let style = self.styles.of(node);
                 let role = style.map_or(Role::None, |style| self.styles.get(style).role);
                 if role == Role::Inline {
                     run.has_content = true;
@@ -1321,7 +1316,7 @@ impl Sweep<'_, '_> {
             let mut goes_inside = false;
             let mut child_flat = false;
             if let Some(el) = self.doc.element(node) {
-                let style = self.styles.of(el);
+                let style = self.styles.of(node);
                 let (role, child_display) = match style {
                     Some(id) => {
                         let entry = self.styles.get(id);
@@ -1527,7 +1522,7 @@ impl Sweep<'_, '_> {
     }
 
     pub(super) fn float(&mut self, index: usize, node: NodeId) {
-        let Some(style_id) = self.doc.element(node).and_then(|el| self.styles.of(el)) else {
+        let Some(style_id) = self.styles.of(node) else {
             return;
         };
         let (vertical, is_float) = {

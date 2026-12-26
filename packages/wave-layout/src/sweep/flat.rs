@@ -131,10 +131,7 @@ fn makes_box(doc: &Document, styles: &mut Styles<'_>, node: NodeId) -> bool {
     match links.kind {
         NodeKind::Text => doc.text(node).is_some_and(|text| !text.is_empty()),
         NodeKind::Element => {
-            let display = doc
-                .element(node)
-                .and_then(|el| styles.of(el))
-                .map(|id| styles.get(id).style.display);
+            let display = styles.of(node).map(|id| styles.get(id).style.display);
             match display {
                 Some(DisplayMode::None) => false,
                 Some(DisplayMode::Contents) => {

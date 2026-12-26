@@ -107,11 +107,7 @@ impl Sweep<'_, '_> {
                 {
                     continue;
                 }
-                let Some(style_id) = self
-                    .doc
-                    .element(child.node)
-                    .and_then(|el| self.styles.of(el))
-                else {
+                let Some(style_id) = self.styles.of(child.node) else {
                     continue;
                 };
                 let style = &self.styles.get(style_id).style;

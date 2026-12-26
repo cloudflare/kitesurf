@@ -11,7 +11,6 @@ use markup5ever::{local_name, ns, LocalName, Namespace, Prefix};
 use rustc_hash::FxHashMap;
 use selectors::matching::ElementSelectorFlags;
 use servo_arc::Arc;
-use style::data::ElementDataWrapper;
 use style::properties::PropertyDeclarationBlock;
 use style::shared_lock::Locked;
 use style::stylesheet_set::AuthorStylesheetSet;
@@ -26,9 +25,9 @@ use crate::NodeId;
 const _: () = assert!(size_of::<NamespaceId>() == 1);
 const _: () = assert!(size_of::<AttrEntry>() <= 16);
 #[cfg(all(not(debug_assertions), target_pointer_width = "64"))]
-const _: () = assert!(size_of::<ElementData>() <= 64);
+const _: () = assert!(size_of::<ElementData>() <= 48);
 #[cfg(all(not(debug_assertions), target_pointer_width = "32"))]
-const _: () = assert!(size_of::<ElementData>() == 40);
+const _: () = assert!(size_of::<ElementData>() <= 32);
 
 /// Bits Wave ever sets on `ElementState`; the packed field maps exactly these into 21 bits.
 const WAVE_STATE_MASK: u64 = ElementState::ACTIVE.bits()
@@ -497,10 +496,9 @@ pub struct RareElementData {
     pub class_len_overflow: u16,
 }
 
-/// Compact element data (40 B on wasm32) backed by [`AttrPool`] and cold [`RareElementData`].
+/// Compact element data backed by [`AttrPool`] and cold [`RareElementData`].
 pub struct ElementData {
     pub local_name: LocalName,
-    pub stylo_data: ElementDataWrapper,
     state_flags: Cell<u32>,
     pub rare: OnceCell<Box<RareElementData>>,
     pub attr_start: u32,
@@ -523,7 +521,6 @@ impl ElementData {
         }
         Self {
             local_name,
-            stylo_data: ElementDataWrapper::default(),
             state_flags: Cell::new(0),
             rare,
             attr_start: 0,

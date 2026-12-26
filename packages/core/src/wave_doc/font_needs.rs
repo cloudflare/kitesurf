@@ -162,12 +162,12 @@ impl<'a> Reader<'a> {
                 }
                 continue;
             };
-            let is_hidden = element
-                .stylo_data
-                .borrow()
-                .styles
-                .get_primary()
-                .is_some_and(|style| is_display_none(style));
+            let is_hidden = dom.stylo_data(id).is_some_and(|data| {
+                data.borrow()
+                    .styles
+                    .get_primary()
+                    .is_some_and(|style| is_display_none(style))
+            });
             if is_hidden {
                 continue;
             }
@@ -203,7 +203,11 @@ impl<'a> Reader<'a> {
         if !shows_text_element(element) {
             return false;
         }
-        let data = element.stylo_data.borrow();
+        let dom = self.dom;
+        let Some(wrapper) = dom.stylo_data(id) else {
+            return false;
+        };
+        let data = wrapper.borrow();
         let is_shown = |style: &ComputedValues| !is_display_none(style);
         let Some(new) = data.styles.get_primary().filter(|style| is_shown(style)) else {
             return false;

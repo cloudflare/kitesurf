@@ -109,8 +109,8 @@ impl Document {
     }
 
     pub(crate) fn has_computed_style(&self, node: NodeId) -> bool {
-        self.element(node)
-            .is_some_and(|el| el.stylo_data.borrow().styles.get_primary().is_some())
+        self.stylo_data(node)
+            .is_some_and(|data| data.borrow().styles.get_primary().is_some())
     }
 
     /// Whether a sheet anywhere can have a `:nth-child(… of …)`. A sibling combinator sets the

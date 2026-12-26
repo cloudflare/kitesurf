@@ -509,9 +509,9 @@ impl Document {
             let mut names = style.get_ui().animation_name_iter();
             names.any(|name| name.as_atom().is_some_and(|name| keyframes.contains(name)))
         };
-        let mut elements = self.iter_nodes().filter_map(|(id, _)| self.element(id));
-        elements.any(|element| {
-            let data = element.stylo_data.borrow();
+        let mut elements = self.iter_nodes().filter_map(|(id, _)| self.stylo_data(id));
+        elements.any(|wrapper| {
+            let data = wrapper.borrow();
             let pseudos = BOX_PSEUDOS
                 .iter()
                 .filter_map(|pseudo| data.styles.pseudos.get(pseudo));

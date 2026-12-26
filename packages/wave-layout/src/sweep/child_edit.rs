@@ -61,12 +61,11 @@ pub(super) fn apply<'a>(
     }
 }
 
-fn island_parent(records: &Records, doc: &Document, styles: &mut Styles<'_>, parent: u32) -> bool {
+fn island_parent(records: &Records, styles: &mut Styles<'_>, parent: u32) -> bool {
     let id = records
         .blocks
         .get(parent)
-        .and_then(|block| doc.element(block.node))
-        .and_then(|el| styles.of(el));
+        .and_then(|block| styles.of(block.node));
     id.is_some_and(|id| {
         matches!(
             styles.get(id).style.display,
@@ -159,16 +158,13 @@ fn run<'a>(
             && records.blocks.get(candidate).is_some_and(|block| {
                 block.flags & RECORD_POSITIONED != 0
                     && block.end == candidate + 1
-                    && doc
-                        .element(block.node)
-                        .and_then(|el| styles.of(el))
-                        .is_some_and(|new_id| {
-                            let new: &BoxStyle = &styles.get(new_id).style;
-                            layout
-                                .box_id(block.node)
-                                .and_then(|id| layout.boxes.style(id))
-                                .is_some_and(|old| old.with_opacity_of(new) == *new)
-                        })
+                    && styles.of(block.node).is_some_and(|new_id| {
+                        let new: &BoxStyle = &styles.get(new_id).style;
+                        layout
+                            .box_id(block.node)
+                            .and_then(|id| layout.boxes.style(id))
+                            .is_some_and(|old| old.with_opacity_of(new) == *new)
+                    })
             });
         if paint {
             continue;
@@ -280,11 +276,11 @@ fn affects_root_runs(
         if steps > 4096 {
             return false;
         }
-        let Some(el) = doc.element(id) else {
+        if doc.element(id).is_none() {
             current = flat_parent(doc, id);
             continue;
-        };
-        let Some(style) = styles.of(el) else {
+        }
+        let Some(style) = styles.of(id) else {
             return false;
         };
         match styles.get(style).role {
@@ -299,10 +295,10 @@ fn safe_sibling(doc: &Document, styles: &mut Styles<'_>, node: NodeId) -> bool {
     if let Some(text) = doc.text(node) {
         return text.is_empty() || text_is_blank(text);
     }
-    let Some(el) = doc.element(node) else {
+    if doc.element(node).is_none() {
         return true;
-    };
-    let Some(style) = styles.of(el) else {
+    }
+    let Some(style) = styles.of(node) else {
         return false;
     };
     matches!(
@@ -356,10 +352,7 @@ fn root_runs_unchanged(
                 if flat_parent(doc, node) != Some(block.node) {
                     return false;
                 }
-                let Some(el) = doc.element(node) else {
-                    return false;
-                };
-                let Some(child_style) = styles.of(el) else {
+                let Some(child_style) = styles.of(node) else {
                     return false;
                 };
                 if !matches!(
@@ -429,9 +422,8 @@ fn root_matches_dom(
     let mut child = flat::first_child(doc, block.node, false);
     while let Some(node) = child {
         child = flat::after(doc, block.node, node, false);
-        let is_block = doc
-            .element(node)
-            .and_then(|el| styles.of(el))
+        let is_block = styles
+            .of(node)
             .is_some_and(|style| matches!(styles.get(style).role, Role::Block | Role::Island));
         if is_block && old.next() != Some(node) {
             return false;
@@ -455,7 +447,7 @@ fn attempt<'a>(
     if update::needs_flat(doc, block.node, el) {
         return Err("flat");
     }
-    let style = styles.of(el).ok_or("block")?;
+    let style = styles.of(block.node).ok_or("block")?;
     if matches!(
         styles.get(style).style.position,
         PositionKind::Absolute | PositionKind::Fixed
@@ -479,7 +471,7 @@ fn attempt<'a>(
     };
     update::check_style(styles, block.node, style)?;
     update::check_ancestors(doc, styles, block.node)?;
-    if parent.is_none() && island_parent(records, doc, styles, block.parent) {
+    if parent.is_none() && island_parent(records, styles, block.parent) {
         return Ok(Attempt::Lift);
     }
     if parent.is_none() {
@@ -603,7 +595,7 @@ fn attempt<'a>(
     let patches = if moved {
         if block.parent == NO_RECORD {
             None
-        } else if island_parent(records, doc, styles, block.parent) {
+        } else if island_parent(records, styles, block.parent) {
             return Ok(Attempt::Lift);
         } else {
             Some(shift::propagate_block(
@@ -636,8 +628,8 @@ fn outside_positioned(
         if position.block != 0 {
             continue;
         }
-        let el = doc.element(position.node).ok_or("positioned")?;
-        let style_id = styles.of(el).ok_or("style")?;
+        doc.element(position.node).ok_or("positioned")?;
+        let style_id = styles.of(position.node).ok_or("style")?;
         let fixed = styles.get(style_id).style.position == PositionKind::Fixed;
         let mut ancestor = flat_parent(doc, position.node);
         let mut passed_root = false;
@@ -645,8 +637,8 @@ fn outside_positioned(
             let Some(id) = ancestor else {
                 break true;
             };
-            if let Some(el) = doc.element(id) {
-                let establishes = styles.of(el).is_some_and(|style_id| {
+            if doc.element(id).is_some() {
+                let establishes = styles.of(id).is_some_and(|style_id| {
                     let entry = styles.get(style_id);
                     !matches!(
                         entry.style.display,
@@ -842,7 +834,7 @@ fn append_last<'a>(
         return Err("children");
     }
     let el = doc.element(node).ok_or("child")?;
-    let child_style = styles.of(el).ok_or("child")?;
+    let child_style = styles.of(node).ok_or("child")?;
     let entry = styles.get(child_style);
     let positioned = !matches!(
         entry.style.position,
@@ -972,9 +964,8 @@ fn remove_last<'a>(
     let mut child = flat::first_child(doc, block.node, false);
     while let Some(node) = child {
         child = flat::after(doc, block.node, node, false);
-        let is_block = doc
-            .element(node)
-            .and_then(|el| styles.of(el))
+        let is_block = styles
+            .of(node)
             .is_some_and(|style| matches!(styles.get(style).role, Role::Block | Role::Island));
         if is_block {
             if expect.get(at).copied() != Some(node) {

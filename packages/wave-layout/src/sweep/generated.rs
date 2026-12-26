@@ -197,8 +197,12 @@ impl<'a> Walker<'a> {
     /// Enter an element in document order. The returned flags say what it can generate.
     #[inline(never)]
     pub(crate) fn enter(&mut self, node: NodeId, el: &ElementData) -> u8 {
+        let doc = self.doc;
+        let Some(wrapper) = doc.stylo_data(node) else {
+            return 0;
+        };
         let (flags, bits) = {
-            let data = el.stylo_data.borrow();
+            let data = wrapper.borrow();
             let pseudos = &data.styles.pseudos;
             let flags = super::styles::pseudo_bits(pseudos) & (HAS_BEFORE | HAS_AFTER);
             match data.styles.get_primary() {

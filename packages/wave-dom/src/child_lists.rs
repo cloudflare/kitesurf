@@ -211,8 +211,8 @@ impl Document {
     }
 
     fn restyle_for_position(&mut self, node: NodeId, states: TSStateForInvalidation) {
-        if let Some(el) = self.element(node) {
-            let mut data = el.stylo_data.borrow_mut();
+        if let Some(wrapper) = self.stylo_data(node) {
+            let mut data = wrapper.borrow_mut();
             data.hint.insert(RestyleHint::restyle_subtree());
         }
         self.mark_node_dirty(node, true, false);
@@ -432,10 +432,10 @@ impl Document {
             return;
         }
         for id in self.elements_from(self.first_child_of(parent)) {
-            let Some(el) = self.element(id) else {
+            let Some(wrapper) = self.stylo_data(id) else {
                 continue;
             };
-            let mut data = el.stylo_data.borrow_mut();
+            let mut data = wrapper.borrow_mut();
             let primary = data.styles.get_primary();
             if !primary.is_some_and(|style| style.get_ui().specifies_animations()) {
                 continue;

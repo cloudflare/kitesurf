@@ -279,8 +279,7 @@ fn pseudo_outset_reach(
     node_id: NodeId,
     pseudo: ::style::selector_parser::PseudoElement,
 ) -> Option<Option<f64>> {
-    let element = doc.dom.element(node_id)?;
-    let data = element.stylo_data.borrow();
+    let data = doc.dom.stylo_data(node_id)?.borrow();
     let style = data.styles.pseudos.get(&pseudo)?;
     Some(outset_reach(style))
 }
@@ -578,10 +577,10 @@ fn pinned_candidates(doc: &WaveDoc) -> Option<Rc<[NodeId]>> {
 fn has_pinned_pseudo(doc: &WaveDoc, id: NodeId) -> bool {
     use ::style::properties::generated::longhands::background_attachment::single_value::computed_value::T as Attachment;
     use ::style::properties::generated::longhands::position::computed_value::T as Position;
-    let Some(element) = doc.dom.element(id) else {
+    let Some(wrapper) = doc.dom.stylo_data(id) else {
         return false;
     };
-    let data = element.stylo_data.borrow();
+    let data = wrapper.borrow();
     BOX_PSEUDOS
         .iter()
         .filter_map(|pseudo| data.styles.pseudos.get(pseudo))

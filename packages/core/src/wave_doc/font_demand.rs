@@ -155,12 +155,12 @@ fn hidden_by_itself(dom: &Document, id: NodeId) -> u8 {
     let Some(el) = dom.element(id) else {
         return 0;
     };
-    let no_box = el
-        .stylo_data
-        .borrow()
-        .styles
-        .get_primary()
-        .is_some_and(|style| is_display_none(style));
+    let no_box = dom.stylo_data(id).is_some_and(|data| {
+        data.borrow()
+            .styles
+            .get_primary()
+            .is_some_and(|style| is_display_none(style))
+    });
     let no_text = !shows_text_element(el);
     (if no_box { NO_BOX } else { 0 }) | (if no_text { NO_TEXT } else { 0 })
 }
@@ -357,8 +357,8 @@ impl WaveDoc {
                 } else if links.kind == NodeKind::Element {
                     if let Some(element) = dom.element(id) {
                         shadow = element.shadow_root();
-                        let data = element.stylo_data.borrow();
-                        let primary = data.styles.get_primary();
+                        let data = dom.stylo_data(id).map(|data| data.borrow());
+                        let primary = data.as_ref().and_then(|data| data.styles.get_primary());
                         let no_box = primary.is_some_and(|style| is_display_none(style));
                         let no_text = !shows_text_element(element);
                         let flags = inherited
@@ -370,7 +370,10 @@ impl WaveDoc {
                                 demands.add_cv(cv);
                             }
                             for pseudo in BOX_PSEUDOS {
-                                let Some(pseudo_style) = data.styles.pseudos.get(&pseudo) else {
+                                let Some(pseudo_style) = data
+                                    .as_ref()
+                                    .and_then(|data| data.styles.pseudos.get(&pseudo))
+                                else {
                                     continue;
                                 };
                                 if for_pseudo_text(&pseudo, pseudo_style, |value| {
