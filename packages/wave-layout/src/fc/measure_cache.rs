@@ -105,6 +105,12 @@ impl<T: Copy> StampMap<T> {
             .collect();
     }
 
+    /// Drop the entries whose box was invalidated since they were made, without copying the map.
+    fn drop_stale(&mut self, valid_from: &[u32]) {
+        self.entries
+            .retain(|&(box_id, _), entry| entry.measured >= valid_from_at(valid_from, box_id));
+    }
+
     fn shrink(&mut self) {
         shrink_map(&mut self.entries);
     }
@@ -252,6 +258,15 @@ impl MeasureCache {
             self.valid_from.resize(index + 1, 0);
         }
         self.valid_from[index] = self.pass + 1;
+    }
+
+    /// Drop the measurements of boxes that were invalidated since, keeping the maps in place.
+    pub(crate) fn drop_stale(&mut self) {
+        let valid_from = std::mem::take(&mut self.valid_from);
+        self.intrinsic.drop_stale(&valid_from);
+        self.probed.drop_stale(&valid_from);
+        self.intrinsic.shrink();
+        self.probed.shrink();
     }
 
     /// Move the measurements of boxes to their new ids and drop the others.

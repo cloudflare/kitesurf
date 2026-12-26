@@ -1284,7 +1284,7 @@ impl LayoutEngine {
         prev_fragments.clear();
         self.cache.prepared.end_pass();
         if !self.has_laid_out || self.boxes.len() > PREPARED_CACHE_BOXES {
-            self.cache.keep_boxes(|id| Some(id));
+            self.cache.drop_prepared();
         }
         text.shaper.release_spare();
         self.fragments.drop_undo_log();

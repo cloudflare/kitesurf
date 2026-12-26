@@ -740,6 +740,16 @@ impl WordAdvanceCache {
         self.entries = FxHashMap::default();
         self.word_buf = String::new();
     }
+
+    /// Give back the room that nothing uses, keeping the cached entries.
+    fn release_spare(&mut self) {
+        if self.word_buf.capacity() > self.word_buf.len() * 2 {
+            self.word_buf.shrink_to_fit();
+        }
+        if self.entries.capacity() > self.entries.len() * 4 {
+            self.entries.shrink_to_fit();
+        }
+    }
 }
 
 struct BaseFontEntry {
@@ -813,9 +823,12 @@ impl Shaper {
         }
     }
 
-    /// Give back the memory that the cache of words does not use. Call it after a layout.
+    /// Give back the memory that the caches and shaping buffer do not use. Call it after a layout.
     pub fn release_spare(&mut self) {
         self.cache.release_spare();
+        self.advance_cache.release_spare();
+        self.buffer = Buffer::new();
+        self.context_text = String::new();
     }
 
     /// Shape one run and append its glyphs and run record to `out`.

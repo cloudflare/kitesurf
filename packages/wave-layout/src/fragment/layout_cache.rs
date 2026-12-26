@@ -290,6 +290,14 @@ impl LayoutCache {
         }
     }
 
+    /// Drop the prepared inline content and stale measurements, keeping the layouts in place.
+    /// An identity remap would copy every table for nothing.
+    pub(crate) fn drop_prepared(&mut self) {
+        self.measures.drop_stale();
+        self.prepared = PreparedInlines::default();
+        self.quick.begin_pass();
+    }
+
     /// Move the layouts of boxes to their new ids and drop the others. The ids are places in the
     /// table, so nothing is searched or hashed.
     pub(crate) fn keep_boxes(&mut self, new_id: impl Fn(BoxId) -> Option<BoxId>) {

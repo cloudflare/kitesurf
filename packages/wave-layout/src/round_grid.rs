@@ -18,6 +18,9 @@ pub(crate) const LAYOUT_UNIT: (f32, f32) = (1.0 / 64.0, 1.0 / 64.0);
 /// Words per growth block of the id bitset.
 const BLOCK_WORDS: usize = 8;
 
+/// Differing rects kept as a packed list; beyond this many a dense slot table pays off.
+const SPARSE_RECTS: usize = 32;
+
 /// A bit per fragment id, sized to the ids given out so far.
 #[derive(Debug, Default)]
 struct IdBits {
@@ -93,6 +96,7 @@ pub(crate) struct RoundBackup {
     /// Ids that were rounded in the last pass. A freed id has no bit, so it gives `None`.
     present: IdBits,
     /// One more than the slot in `rects` for ids whose unrounded rect differs, or zero.
+    /// Empty while `ids` is short enough to search, and grown on demand.
     slots: Vec<u32>,
     /// Unrounded rects of the differing ids, packed in slot order.
     rects: Vec<PhysicalRect>,
@@ -118,18 +122,53 @@ impl RoundBackup {
         }
     }
 
+    /// One more than the slot of `id` in `rects`, or zero when it has none.
+    fn slot_of(&self, id: FragmentId) -> u32 {
+        if self.slots.is_empty() {
+            return match self.ids.iter().position(|&other| other == id) {
+                Some(at) => at as u32 + 1,
+                None => 0,
+            };
+        }
+        self.slots.get(id.index() as usize).copied().unwrap_or(0)
+    }
+
+    /// Build the dense slot table once the differing rects outnumber a short search.
+    fn build_slots(&mut self) {
+        let last = self
+            .ids
+            .iter()
+            .map(|id| id.index() as usize + 1)
+            .max()
+            .unwrap_or(0);
+        self.slots = Vec::new();
+        self.grow_slots(last);
+        for (at, &id) in self.ids.iter().enumerate() {
+            self.slots[id.index() as usize] = at as u32 + 1;
+        }
+    }
+
     /// Give back room when there is much of it. Each list moves for that, and grows by an eighth.
     fn trim(&mut self) {
         if self.rects.capacity() - self.rects.len() > self.rects.len() / 4 {
             self.rects.shrink_to_fit();
             self.ids.shrink_to_fit();
         }
-        let live = self.present.last_set();
-        if self.slots.len() > live + live / 2 + 64 {
-            self.slots.truncate(live);
-            self.slots.shrink_to_fit();
+        if self.ids.len() <= SPARSE_RECTS {
+            self.slots = Vec::new();
+        } else {
+            let last = self
+                .ids
+                .iter()
+                .map(|id| id.index() as usize + 1)
+                .max()
+                .unwrap_or(0);
+            if self.slots.len() > last + last / 2 + 64 {
+                self.slots.truncate(last);
+                self.slots.shrink_to_fit();
+            }
         }
-        self.present.trim_to(live);
+        self.present.trim_to(self.present.last_set());
     }
 
     fn remove_slot(&mut self, at: usize) {
@@ -140,7 +179,9 @@ impl RoundBackup {
         if at < self.rects.len() {
             self.rects[at] = last_rect;
             self.ids[at] = last_id;
-            self.slots[last_id.index() as usize] = at as u32 + 1;
+            if !self.slots.is_empty() {
+                self.slots[last_id.index() as usize] = at as u32 + 1;
+            }
         }
     }
 
@@ -171,6 +212,7 @@ impl RoundBackup {
                 *slot = 0;
             }
         }
+        self.slots = Vec::new();
         self.rects.clear();
         self.cells.clear();
     }
@@ -199,12 +241,12 @@ impl RoundBackup {
     pub(crate) fn forget(&mut self, id: FragmentId) {
         let index = id.index() as usize;
         self.present.clear_bit(id.index());
-        if let Some(slot) = self.slots.get_mut(index) {
-            if *slot != 0 {
-                let at = (*slot - 1) as usize;
-                *slot = 0;
-                self.remove_slot(at);
+        let slot = self.slot_of(id);
+        if slot != 0 {
+            if let Some(entry) = self.slots.get_mut(index) {
+                *entry = 0;
             }
+            self.remove_slot((slot - 1) as usize);
         }
         self.cells.remove(&id);
     }
@@ -223,13 +265,11 @@ impl RoundBackup {
     fn save_rounded(&mut self, id: FragmentId, rect: PhysicalRect, rounded: PhysicalRect) {
         let index = id.index();
         self.present.set(index);
-        let slot = self.slots.get(index as usize).copied().unwrap_or(0);
+        let slot = self.slot_of(id);
         if !same_bits(rounded, rect) {
             if slot != 0 {
                 self.rects[(slot - 1) as usize] = rect;
             } else {
-                self.grow_slots(index as usize + 1);
-                self.slots[index as usize] = self.rects.len() as u32 + 1;
                 if self.rects.len() == self.rects.capacity() {
                     let extra = (self.rects.len() / 8).max(16);
                     self.rects.reserve_exact(extra);
@@ -237,9 +277,19 @@ impl RoundBackup {
                 }
                 self.rects.push(rect);
                 self.ids.push(id);
+                if !self.slots.is_empty() {
+                    if self.slots.len() <= index as usize {
+                        self.grow_slots(index as usize + 1);
+                    }
+                    self.slots[index as usize] = self.rects.len() as u32;
+                } else if self.ids.len() > SPARSE_RECTS {
+                    self.build_slots();
+                }
             }
         } else if slot != 0 {
-            self.slots[index as usize] = 0;
+            if let Some(entry) = self.slots.get_mut(index as usize) {
+                *entry = 0;
+            }
             self.remove_slot((slot - 1) as usize);
         }
     }
@@ -257,7 +307,7 @@ impl RoundBackup {
         if !self.present.contains(index) {
             return None;
         }
-        let slot = self.slots.get(index as usize).copied().unwrap_or(0);
+        let slot = self.slot_of(id);
         if slot != 0 {
             Some(self.rects[(slot - 1) as usize])
         } else {
