@@ -107,6 +107,8 @@ impl Shortcut {
     pub(in crate::vm::call) const SYMBOL_FOR: Self = Self(0x100);
     pub(in crate::vm::call) const IS_PROTOTYPE_OF: Self = Self(0x101);
     pub(in crate::vm::call) const GET_OWN_PROPERTY_SYMBOLS: Self = Self(0x102);
+    pub(in crate::vm::call) const OBJECT_CREATE: Self = Self(0x103);
+    pub(in crate::vm::call) const OBJECT_DEFINE_PROPERTIES: Self = Self(0x104);
 
     pub(in crate::vm::call) const FLOOR: Self = Self(0x80);
     pub(in crate::vm::call) const CEIL: Self = Self(0x81);
