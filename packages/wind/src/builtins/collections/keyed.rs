@@ -72,9 +72,7 @@ pub(crate) fn map_get(vm: &mut Vm, payload: u32, key: Value) -> Value {
         return map_get_scan(table, key, strings, bigints);
     }
     let hash = hash_parts(key, strings, bigints);
-    match table.probe_entry(hash, |stored| {
-        same_value_zero_hashed(stored, key, strings, bigints)
-    }) {
+    match table.probe_entry(hash, key, strings, bigints) {
         Some((_, value)) => value,
         None => Value::UNDEFINED,
     }
@@ -104,11 +102,7 @@ fn has_in<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> bool {
         return scan_has(table, key, strings, bigints);
     }
     let hash = hash_parts(key, strings, bigints);
-    table
-        .probe(hash, |stored| {
-            same_value_zero_hashed(stored, key, strings, bigints)
-        })
-        .is_some()
+    table.probe_has(hash, key, strings, bigints)
 }
 
 #[cold]
@@ -347,11 +341,7 @@ pub(crate) fn try_map_update_indexed(vm: &mut Vm, payload: u32, key: Value, valu
         canonical_key(key)
     };
     let hash = hash_parts(key, strings, bigints);
-    let Some(at) = table.probe_update_indexed(
-        hash,
-        |stored| same_value_zero_hashed(stored, key, strings, bigints),
-        (key, value),
-    ) else {
+    let Some(at) = table.probe_update_indexed(hash, key, (key, value), strings, bigints) else {
         return false;
     };
     if value.is_gc_managed() {

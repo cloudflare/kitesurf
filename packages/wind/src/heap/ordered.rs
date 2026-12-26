@@ -136,13 +136,37 @@ impl Slot {
         ((self.0 >> 32) as u32) - 1
     }
 }
-
+enum ProbeFast {
+    Hit(usize),
+    Empty,
+    Rest(usize),
+}
+#[inline(always)]
+fn check_slot<E: Entry>(
+    entries: &[E],
+    slot: Slot,
+    idx: usize,
+    hash: u32,
+    key: Value,
+) -> Option<ProbeFast> {
+    if slot.is_empty() {
+        return Some(ProbeFast::Empty);
+    }
+    if slot.hash() != hash {
+        return None;
+    }
+    let at = slot.at() as usize;
+    let stored = entries[at].key();
+    if stored.to_bits() == key.to_bits() {
+        return Some(ProbeFast::Hit(at));
+    }
+    (!Value::both_i32(stored, key)).then_some(ProbeFast::Rest(idx))
+}
 #[derive(Clone, Debug, Default)]
 struct IterState {
     base: u64,
     seqs: Vec<u64>,
 }
-
 /// `base + at` is the sequence number of the entry at `at`, except that `seqs` lists the
 /// leading ones when a compaction left gaps. `first` skips the holes a queue leaves in front.
 #[derive(Clone, Debug, Default)]
@@ -242,42 +266,40 @@ impl<E: Entry> OrderedTable<E> {
         }
     }
 
-    /// Probes an already-indexed table and returns the matching entry.
-    /// Callers must check `is_indexed()` first so the mask and slices stay hoisted.
+    /// Checks the first two buckets of an indexed table for a bitwise match on `key`.
+    /// Returns `Rest(idx)` for probe 2+ or a hash match needing full `SameValueZero`.
     #[inline(always)]
-    pub(crate) fn probe_entry(&self, hash: u32, same: impl Fn(Value) -> bool) -> Option<E> {
+    fn probe_two(&self, hash: u32, key: Value) -> ProbeFast {
+        let buckets = &*self.buckets;
+        let mask = buckets.len().wrapping_sub(1);
+        let idx0 = (hash as usize) & mask;
+        let slot0 = buckets[idx0];
+        if slot0.is_empty() {
+            return ProbeFast::Empty;
+        }
+        let entries = self.entries.as_slice();
+        if let Some(found) = check_slot(entries, slot0, idx0, hash, key) {
+            return found;
+        }
+        let idx1 = (idx0 + 1) & mask;
+        if let Some(found) = check_slot(entries, buckets[idx1], idx1, hash, key) {
+            return found;
+        }
+        ProbeFast::Rest((idx1 + 1) & mask)
+    }
+
+    #[inline(never)]
+    fn probe_rest_at(
+        &self,
+        mut idx: usize,
+        hash: u32,
+        key: Value,
+        strings: &crate::string::StringArena,
+        bigints: &Arena<crate::bigint::BigInt>,
+    ) -> Option<usize> {
         let buckets = &*self.buckets;
         let entries = self.entries.as_slice();
         let mask = buckets.len().wrapping_sub(1);
-        let mut idx = (hash as usize) & mask;
-        loop {
-            let slot = buckets[idx];
-            if slot.is_empty() {
-                return None;
-            }
-            if slot.hash() == hash {
-                let entry = entries[slot.at() as usize];
-                if same(entry.key()) {
-                    return Some(entry);
-                }
-            }
-            idx = (idx + 1) & mask;
-        }
-    }
-
-    /// Updates the matching entry of an indexed table in place, indexing `entries` once.
-    /// Callers must check `is_indexed()` first; returns `None` when the key is absent.
-    #[inline(always)]
-    pub(crate) fn probe_update_indexed(
-        &mut self,
-        hash: u32,
-        same: impl Fn(Value) -> bool,
-        entry: E,
-    ) -> Option<usize> {
-        let buckets = &*self.buckets;
-        let entries = self.entries.as_mut_slice();
-        let mask = buckets.len().wrapping_sub(1);
-        let mut idx = (hash as usize) & mask;
         loop {
             let slot = buckets[idx];
             if slot.is_empty() {
@@ -285,13 +307,89 @@ impl<E: Entry> OrderedTable<E> {
             }
             if slot.hash() == hash {
                 let at = slot.at() as usize;
-                let existing = &mut entries[at];
-                if same(existing.key()) {
-                    existing.update(entry);
+                if crate::builtins::collections_ops::same_value_zero_hashed(
+                    entries[at].key(),
+                    key,
+                    strings,
+                    bigints,
+                ) {
                     return Some(at);
                 }
             }
             idx = (idx + 1) & mask;
+        }
+    }
+
+    /// Probes an already-indexed table and returns the matching entry without an inline loop.
+    /// Callers must check `is_indexed()` first; collisions beyond two slots run out of line.
+    #[inline(always)]
+    pub(crate) fn probe_entry(
+        &self,
+        hash: u32,
+        key: Value,
+        strings: &crate::string::StringArena,
+        bigints: &Arena<crate::bigint::BigInt>,
+    ) -> Option<E> {
+        match self.probe_two(hash, key) {
+            ProbeFast::Hit(at) => {
+                #[cfg(test)]
+                crate::builtins::collections_ops::count_comparison();
+                Some(self.entries[at])
+            }
+            ProbeFast::Empty => None,
+            ProbeFast::Rest(idx) => {
+                Some(self.entries[self.probe_rest_at(idx, hash, key, strings, bigints)?])
+            }
+        }
+    }
+
+    /// Reports whether an already-indexed table contains `key` without an inline loop.
+    /// Callers must check `is_indexed()` first; collisions beyond two slots run out of line.
+    #[inline(always)]
+    pub(crate) fn probe_has(
+        &self,
+        hash: u32,
+        key: Value,
+        strings: &crate::string::StringArena,
+        bigints: &Arena<crate::bigint::BigInt>,
+    ) -> bool {
+        match self.probe_two(hash, key) {
+            ProbeFast::Hit(_) => {
+                #[cfg(test)]
+                crate::builtins::collections_ops::count_comparison();
+                true
+            }
+            ProbeFast::Empty => false,
+            ProbeFast::Rest(idx) => self
+                .probe_rest_at(idx, hash, key, strings, bigints)
+                .is_some(),
+        }
+    }
+
+    /// Updates the matching entry of an indexed table in place without an inline loop.
+    /// Callers must check `is_indexed()` first; returns `None` when `key` is absent.
+    #[inline(always)]
+    pub(crate) fn probe_update_indexed(
+        &mut self,
+        hash: u32,
+        key: Value,
+        entry: E,
+        strings: &crate::string::StringArena,
+        bigints: &Arena<crate::bigint::BigInt>,
+    ) -> Option<usize> {
+        match self.probe_two(hash, key) {
+            ProbeFast::Hit(at) => {
+                #[cfg(test)]
+                crate::builtins::collections_ops::count_comparison();
+                self.entries[at].update(entry);
+                Some(at)
+            }
+            ProbeFast::Empty => None,
+            ProbeFast::Rest(idx) => {
+                let at = self.probe_rest_at(idx, hash, key, strings, bigints)?;
+                self.entries[at].update(entry);
+                Some(at)
+            }
         }
     }
 
@@ -728,22 +826,18 @@ fn remove_slot_at(buckets: &mut [Slot], mut hole: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     fn int(value: i32) -> Value {
         Value::from_i32(value)
     }
-
     struct Model {
         table: SetData,
         hash: fn(Value) -> u32,
     }
-
     impl Model {
         fn new(hash: fn(Value) -> u32) -> Self {
             let table = SetData::default();
             Self { table, hash }
         }
-
         fn locate(&self, key: Value) -> (Option<usize>, Option<u32>) {
             if !self.table.is_indexed() {
                 return (self.table.scan(|stored| stored == key), None);
@@ -751,7 +845,6 @@ mod tests {
             let hash = (self.hash)(key);
             (self.table.probe(hash, |stored| stored == key), Some(hash))
         }
-
         fn add(&mut self, key: i32) {
             let (at, mut hash) = self.locate(int(key));
             assert_eq!(at, None, "{key} is present");
@@ -761,23 +854,19 @@ mod tests {
             }
             self.table.push(int(key), hash);
         }
-
         fn remove(&mut self, key: i32) {
             let (at, hash) = self.locate(int(key));
             self.table.remove(at.expect("present"), hash);
         }
-
         fn rest(&self, cursor: &mut u64) -> Vec<i32> {
             core::iter::from_fn(|| self.table.next_live(cursor))
                 .map(|value| value.as_i32().expect("integer"))
                 .collect()
         }
     }
-
     fn low_bits(value: Value) -> u32 {
         value.to_bits() as u32
     }
-
     #[test]
     fn small_tables_stay_small_through_churn() {
         let mut model = Model::new(low_bits);
@@ -800,13 +889,10 @@ mod tests {
         assert_eq!(model.table.entries.len(), 0);
         assert!(model.table.entries.capacity() <= 2 * SCAN_LIMIT);
     }
-
     #[test]
     fn queues_reuse_their_storage_and_find_their_head_at_once() {
         let mut model = Model::new(low_bits);
-        for key in 0..100 {
-            model.add(key);
-        }
+        (0..100).for_each(|key| model.add(key));
         for key in 100..5000 {
             let head = model.table.entries[model.table.first as usize];
             assert_eq!(head, int(key - 100));
@@ -818,21 +904,15 @@ mod tests {
         }
         assert_eq!(model.rest(&mut 0), (4900..5000).collect::<Vec<_>>());
     }
-
     #[test]
     fn colliding_hashes_still_find_and_remove_the_right_entry() {
         let mut model = Model::new(|_| 7);
-        for key in 0..40 {
-            model.add(key);
-        }
-        for key in (0..40).step_by(3) {
-            model.remove(key);
-        }
+        (0..40).for_each(|key| model.add(key));
+        (0..40).step_by(3).for_each(|key| model.remove(key));
         for key in 0..40 {
             assert_eq!(model.locate(int(key)).0.is_some(), key % 3 != 0, "{key}");
         }
     }
-
     #[test]
     fn walks_continue_across_uneven_compaction_and_clear() {
         let mut model = Model::new(low_bits);
@@ -853,11 +933,10 @@ mod tests {
         }
         model.table.clear();
         model.add(5);
-        for cursor in &mut cursors {
-            assert_eq!(model.rest(cursor), [5]);
-        }
+        cursors
+            .iter_mut()
+            .for_each(|c| assert_eq!(model.rest(c), [5]));
     }
-
     #[test]
     fn backward_shift_deletion_preserves_wrap_around_chains() {
         fn near_end(value: Value) -> u32 {
@@ -870,9 +949,7 @@ mod tests {
         }
         let keys = [7, 0, 1, 2, 4, 5, 8, 9, 10, 11, 12];
         let mut model = Model::new(near_end);
-        for &key in &keys {
-            model.add(key);
-        }
+        keys.iter().for_each(|&key| model.add(key));
         assert!(model.table.is_indexed());
         assert_eq!(model.table.buckets.len(), MIN_BUCKETS);
         let mut gone = Vec::new();
@@ -888,21 +965,15 @@ mod tests {
             }
         }
     }
-
     #[test]
     fn drained_tables_give_their_memory_back() {
         let mut model = Model::new(low_bits);
-        for key in 0..10_000 {
-            model.add(key);
-        }
-        for key in 3..10_000 {
-            model.remove(key);
-        }
+        (0..10_000).for_each(|key| model.add(key));
+        (3..10_000).for_each(|key| model.remove(key));
         assert!(!model.table.is_indexed());
         assert!(model.table.entries.capacity() <= 64);
         assert_eq!(model.rest(&mut 0), [0, 1, 2]);
     }
-
     #[test]
     fn first_entries_grow_from_one_to_two_to_four() {
         let mut table = OrderedTable::with_first((int(1), int(10)));

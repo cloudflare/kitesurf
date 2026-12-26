@@ -882,3 +882,119 @@ fn shortcuts_keep_exact_accounting_and_young_gc_barriers() {
     assert_eq!(engine.eval_script(drain).expect("drain"), "0|0|0|0");
     assert!(engine.realm().vm.heap.miscounted().is_empty());
 }
+
+#[test]
+fn indexed_map_get_set_shortcut_handles_updates_collisions_and_edge_keys() {
+    let source = r#"(() => {
+        const m = new Map();
+        for (let i = 0; i < 120; i++) m.set(i, i * 2);
+        for (let i = 0; i < 120; i++) m.set(i, i * 3);
+        let sum = 0;
+        for (let i = 0; i < 120; i++) sum += m.get(i);
+        let nz = -0;
+        m.set(nz, 777);
+        const negZeroKey = [...m.keys()][0];
+        m.set(NaN, 11);
+        m.set(NaN, 22);
+        let part = "pre_";
+        const sKey = part + "fix";
+        m.set("pre_fix", 100);
+        m.set(sKey, 200);
+        let one = 1n;
+        const two = one + one;
+        m.set(two, 300);
+        m.set(2n, 400);
+        m.set(undefined, 500); m.set();
+        const undefAfterEmptySet = m.get();
+        m.set(1);
+        const oneAfterOneArg = m.get(1);
+        let badGet = "", badSet = "";
+        try { Map.prototype.get.call({}, 1); } catch (e) { badGet = e.name; }
+        try { Map.prototype.set.call(new WeakMap(), {}, 1); } catch (e) { badSet = e.name; }
+        return [
+            sum, m.size, m.get(0), m.get(nz), Object.is(negZeroKey, 0),
+            m.get(NaN), m.get(part + "fix"), m.get(2n),
+            undefAfterEmptySet === undefined, oneAfterOneArg === undefined,
+            m.has(119), m.has(120), badGet, badSet,
+        ].join("|");
+    })()"#;
+    assert_eq!(
+        run(source),
+        "21420|124|777|777|true|22|200|400|true|true|true|false|TypeError|TypeError"
+    );
+    if !cfg!(feature = "gc_zeal") {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_value(
+                "const m = new Map();
+                 for (let i = 0; i < 120; i++) m.set(i, i);
+                 function spin(n) {
+                     let s = 0;
+                     for (let i = 0; i < n; i++) {
+                         m.set(i % 100, i);
+                         s += m.get(i % 100);
+                     }
+                     return s;
+                 }
+                 spin(10);",
+            )
+            .expect("warm");
+        let before = crate::counters::total(crate::counters::Event::BuiltinCall);
+        assert_eq!(engine.eval_script("spin(200)").expect("spin"), "19900");
+        assert_eq!(
+            crate::counters::total(crate::counters::Event::BuiltinCall) - before,
+            0
+        );
+    }
+}
+
+#[test]
+fn ordered_table_hash_zero_and_probe_update_collisions() {
+    let heap = Heap::new();
+    let mut table = MapData::default();
+    for k in 0..10 {
+        let key = Value::from_i32(k);
+        let val = Value::from_i32(k * 10);
+        if table.needs_index() {
+            table.build_index(|_| 0);
+        }
+        let hash = table.is_indexed().then_some(0);
+        table.push((key, val), hash);
+    }
+    for k in 0..10 {
+        let key = Value::from_i32(k);
+        assert!(table.probe_has(0, key, &heap.strings, &heap.bigints));
+        let got = table.probe_entry(0, key, &heap.strings, &heap.bigints);
+        assert_eq!(got.map(|(_, v)| v.as_i32()), Some(Some(k * 10)));
+        let updated = table.probe_update_indexed(
+            0,
+            key,
+            (key, Value::from_i32(k * 100)),
+            &heap.strings,
+            &heap.bigints,
+        );
+        assert_eq!(updated, Some(k as usize));
+    }
+    for k in 0..10 {
+        let key = Value::from_i32(k);
+        let got = table.probe_entry(0, key, &heap.strings, &heap.bigints);
+        assert_eq!(got.map(|(_, v)| v.as_i32()), Some(Some(k * 100)));
+    }
+    let missing = Value::from_i32(99);
+    assert!(
+        table
+            .probe_entry(0, missing, &heap.strings, &heap.bigints)
+            .is_none()
+    );
+    assert!(!table.probe_has(0, missing, &heap.strings, &heap.bigints));
+    assert_eq!(
+        table.probe_update_indexed(
+            0,
+            missing,
+            (missing, Value::from_i32(1)),
+            &heap.strings,
+            &heap.bigints,
+        ),
+        None
+    );
+}

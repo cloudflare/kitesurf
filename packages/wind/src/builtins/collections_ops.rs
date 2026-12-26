@@ -21,6 +21,11 @@ thread_local! {
     pub(crate) static COMPARISONS: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+pub(crate) fn count_comparison() {
+    COMPARISONS.set(COMPARISONS.get() + 1);
+}
+
 /// Every pair that `same_value_zero` accepts must hash alike, whatever its representation.
 /// Objects and symbols hash their id, which is stable because the collector never moves them.
 pub fn hash_value(value: Value, heap: &mut Heap) -> u32 {
