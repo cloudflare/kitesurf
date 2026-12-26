@@ -100,6 +100,29 @@ pub fn tokenize_into(src: &str, limits: &StyleLimits, out: &mut Vec<Token>) -> b
     }
 }
 
+thread_local! {
+    static TOKEN_ARENA: std::cell::RefCell<Vec<Token>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Tokenize `src` into a reusable thread-local scratch buffer (re-entrant safe).
+pub fn with_tokens<R>(src: &str, limits: &StyleLimits, f: impl FnOnce(&[Token], bool) -> R) -> R {
+    TOKEN_ARENA.with(|cell| {
+        if let Ok(mut buf) = cell.try_borrow_mut() {
+            let truncated = tokenize_into(src, limits, &mut buf);
+            let res = f(&buf, truncated);
+            buf.clear();
+            if buf.capacity() > 4096 {
+                buf.shrink_to(4096);
+            }
+            return res;
+        }
+        let mut local = Vec::new();
+        let truncated = tokenize_into(src, limits, &mut local);
+        f(&local, truncated)
+    })
+}
+
 /// Tokenize `src`; the bool reports truncation at `limits.max_tokens` (no Eof pushed then).
 pub fn tokenize(src: &str, limits: &StyleLimits) -> (Vec<Token>, bool) {
     let mut tokens = Vec::new();

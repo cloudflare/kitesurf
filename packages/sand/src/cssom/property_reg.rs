@@ -10,7 +10,8 @@ use rustc_hash::FxHashMap;
 
 use crate::limits::StyleLimits;
 use crate::properties::parse_css_wide;
-use crate::syntax::{parse_stylesheet, tokenize, AtRule, Rule, Stylesheet};
+use crate::syntax::tokenizer::with_tokens;
+use crate::syntax::{parse_stylesheet, AtRule, Rule, Stylesheet};
 use crate::values::{parse_color, parse_length_or_pct, EvalContext, ResolvedLengthPct};
 
 /// Supported @property syntax families.
@@ -84,23 +85,24 @@ impl PropertyRegistry {
 
     pub fn validate_value(syntax: PropertySyntax, value: &str, limits: &StyleLimits) -> bool {
         let value = value.trim();
-        let (tokens, truncated) = tokenize(value, limits);
-        if truncated || tokens.len() <= 1 {
-            return false;
-        }
-        match syntax {
-            PropertySyntax::Universal => true,
-            PropertySyntax::Length => valid_length(value, limits, false),
-            PropertySyntax::Number => parse_number(value).is_some(),
-            PropertySyntax::Percentage => value
-                .strip_suffix('%')
-                .is_some_and(|number| parse_number(number.trim()).is_some()),
-            PropertySyntax::LengthPercentage => valid_length(value, limits, true),
-            PropertySyntax::Color => parse_color(value, false).is_some(),
-            PropertySyntax::Integer => value.parse::<i64>().is_ok(),
-            PropertySyntax::Angle => valid_angle(value),
-            PropertySyntax::CustomIdent => valid_custom_ident(value),
-        }
+        with_tokens(value, limits, |tokens, truncated| {
+            if truncated || tokens.len() <= 1 {
+                return false;
+            }
+            match syntax {
+                PropertySyntax::Universal => true,
+                PropertySyntax::Length => valid_length(value, limits, false),
+                PropertySyntax::Number => parse_number(value).is_some(),
+                PropertySyntax::Percentage => value
+                    .strip_suffix('%')
+                    .is_some_and(|number| parse_number(number.trim()).is_some()),
+                PropertySyntax::LengthPercentage => valid_length(value, limits, true),
+                PropertySyntax::Color => parse_color(value, false).is_some(),
+                PropertySyntax::Integer => value.parse::<i64>().is_ok(),
+                PropertySyntax::Angle => valid_angle(value),
+                PropertySyntax::CustomIdent => valid_custom_ident(value),
+            }
+        })
     }
 }
 

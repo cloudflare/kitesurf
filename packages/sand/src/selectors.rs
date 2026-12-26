@@ -191,6 +191,7 @@ impl AncestorFilter {
 const HASH64_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const HASH64_PRIME: u64 = 0x517c_c1b7_2722_0a95;
 
+#[inline(never)]
 pub fn hash_ascii_lower_64(s: &str) -> u64 {
     let mut rest = s.as_bytes();
     let mut hash = HASH64_OFFSET_BASIS;

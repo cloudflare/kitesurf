@@ -14,7 +14,8 @@ use rustc_hash::FxHashMap;
 use crate::computed::types::canon_f32;
 use crate::computed::LengthPct;
 use crate::limits::{StyleLimits, MAX_GRID_TRACKS};
-use crate::syntax::{tokenize, unescape_css, Token, TokenKind};
+use crate::syntax::tokenizer::with_tokens;
+use crate::syntax::{unescape_css, Token, TokenKind};
 use crate::values::calc::eval_number;
 use crate::values::{parse_length_or_pct, EvalContext, ResolvedLengthPct};
 
@@ -624,18 +625,19 @@ pub fn parse_track_list(
     ctx: &EvalContext,
     limits: &StyleLimits,
 ) -> Option<GridTrackList> {
-    let (tokens, truncated) = tokenize(input, limits);
-    (!truncated).then_some(())?;
-    let mut value = Value::new(input, &tokens);
-    (!value.done()).then_some(())?;
-    if value.eat_keyword("none") {
-        return value.done().then_some(GridTrackList::None);
-    }
-    if value.eat_keyword("subgrid") {
-        parse_subgrid_names(&mut value, ctx, limits)?;
-        return Some(GridTrackList::Subgrid);
-    }
-    parse_track_items(&mut value, ctx, limits)
+    with_tokens(input, limits, |tokens, truncated| {
+        (!truncated).then_some(())?;
+        let mut value = Value::new(input, tokens);
+        (!value.done()).then_some(())?;
+        if value.eat_keyword("none") {
+            return value.done().then_some(GridTrackList::None);
+        }
+        if value.eat_keyword("subgrid") {
+            parse_subgrid_names(&mut value, ctx, limits)?;
+            return Some(GridTrackList::Subgrid);
+        }
+        parse_track_items(&mut value, ctx, limits)
+    })
 }
 
 /// Parse `grid-auto-columns` / `grid-auto-rows`: one or more track sizes.
@@ -646,17 +648,18 @@ pub fn parse_implicit_tracks(
     ctx: &EvalContext,
     limits: &StyleLimits,
 ) -> Option<Vec<TrackSize>> {
-    let (tokens, truncated) = tokenize(input, limits);
-    (!truncated).then_some(())?;
-    let mut value = Value::new(input, &tokens);
-    let mut tracks: Vec<TrackSize> = Vec::new();
-    while !value.done() {
-        tracks.push(value.parse_track_size(ctx, limits)?);
-    }
-    if tracks.as_slice() == [TrackSize::Single(GridTrackBreadth::Auto)] {
-        return Some(Vec::new());
-    }
-    (!tracks.is_empty()).then_some(tracks)
+    with_tokens(input, limits, |tokens, truncated| {
+        (!truncated).then_some(())?;
+        let mut value = Value::new(input, tokens);
+        let mut tracks: Vec<TrackSize> = Vec::new();
+        while !value.done() {
+            tracks.push(value.parse_track_size(ctx, limits)?);
+        }
+        if tracks.as_slice() == [TrackSize::Single(GridTrackBreadth::Auto)] {
+            return Some(Vec::new());
+        }
+        (!tracks.is_empty()).then_some(tracks)
+    })
 }
 
 #[inline(never)]
@@ -748,10 +751,11 @@ pub fn parse_grid_line_with(
         max_tokens: limits.max_tokens.min(256),
         ..*limits
     };
-    let (tokens, truncated) = tokenize(input, &small);
-    (!truncated).then_some(())?;
-    let mut value = Value::new(input, &tokens);
-    parse_grid_line_value(&mut value, ctx, &small)
+    with_tokens(input, &small, |tokens, truncated| {
+        (!truncated).then_some(())?;
+        let mut value = Value::new(input, tokens);
+        parse_grid_line_value(&mut value, ctx, &small)
+    })
 }
 
 #[cold]
@@ -889,31 +893,32 @@ pub fn parse_grid_template_areas(input: &str) -> Option<Vec<GridTemplateArea>> {
         max_tokens: 65_536,
         ..StyleLimits::default()
     };
-    let (tokens, truncated) = tokenize(input, &limits);
-    (!truncated).then_some(())?;
-    let mut value = Value::new(input, &tokens);
-    if value.eat_keyword("none") {
-        return value.done().then_some(Vec::new());
-    }
-    let mut rows: Vec<String> = Vec::new();
-    while !value.done() {
-        value.skip_ws();
-        let token = value.token_at(value.pos)?;
-        value.pos += 1;
-        if !matches!(token.kind, TokenKind::String) {
-            return None;
+    with_tokens(input, &limits, |tokens, truncated| {
+        (!truncated).then_some(())?;
+        let mut value = Value::new(input, tokens);
+        if value.eat_keyword("none") {
+            return value.done().then_some(Vec::new());
         }
-        let raw = value.text(token);
-        let quote = *raw.as_bytes().first()?;
-        (raw.len() >= 2 && raw.as_bytes().last() == Some(&quote)).then_some(())?;
-        let inner = raw.get(1..raw.len() - 1)?;
-        rows.push(unescape_css(inner).into_owned());
-        if rows.len() >= usize::from(u16::MAX) {
-            return None;
+        let mut rows: Vec<String> = Vec::new();
+        while !value.done() {
+            value.skip_ws();
+            let token = value.token_at(value.pos)?;
+            value.pos += 1;
+            if !matches!(token.kind, TokenKind::String) {
+                return None;
+            }
+            let raw = value.text(token);
+            let quote = *raw.as_bytes().first()?;
+            (raw.len() >= 2 && raw.as_bytes().last() == Some(&quote)).then_some(())?;
+            let inner = raw.get(1..raw.len() - 1)?;
+            rows.push(unescape_css(inner).into_owned());
+            if rows.len() >= usize::from(u16::MAX) {
+                return None;
+            }
         }
-    }
-    (!rows.is_empty()).then_some(())?;
-    build_areas(&rows)
+        (!rows.is_empty()).then_some(())?;
+        build_areas(&rows)
+    })
 }
 
 #[cfg(test)]

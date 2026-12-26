@@ -1012,6 +1012,9 @@ pub fn build_rule_index_with_presence<M: MediaEnv>(
         source_order: 0,
         scratch_shorthand: Vec::new(),
         sel_scratch: String::new(),
+        sel_flat: String::new(),
+        decl_tokens: Vec::new(),
+        at_scratch: String::new(),
         namespaces: NamespaceMap::default(),
     };
     builder.add_sheet(ua_css, Origin::UserAgent);
@@ -1265,6 +1268,9 @@ struct Builder<'a> {
     source_order: u32,
     scratch_shorthand: Vec<ExpandedDecl>,
     sel_scratch: String,
+    sel_flat: String,
+    decl_tokens: Vec<Token>,
+    at_scratch: String,
     namespaces: NamespaceMap,
 }
 
@@ -1424,11 +1430,16 @@ impl Builder<'_> {
             return false;
         }
         let at_prelude = trim_css(prelude.slice(src));
-        let text = format!("@property {at_prelude} {{{}}}", block.slice(src));
-        let sheet = parse_stylesheet(&text, self.limits);
+        self.at_scratch.clear();
+        self.at_scratch.push_str("@property ");
+        self.at_scratch.push_str(at_prelude);
+        self.at_scratch.push_str(" {");
+        self.at_scratch.push_str(block.slice(src));
+        self.at_scratch.push('}');
+        let sheet = parse_stylesheet(&self.at_scratch, self.limits);
         self.index
             .properties
-            .register_from_stylesheet(&text, &sheet);
+            .register_from_stylesheet(&self.at_scratch, &sheet);
         true
     }
 
@@ -1501,14 +1512,16 @@ impl Builder<'_> {
     fn add_leaf_style(&mut self, selector: Span, decls: Span, src: &str, ctx: &RuleCtx<'_>) {
         let raw_sel = trim_css(selector.slice(src));
         let flattened = match ctx.parent {
-            Some(parent) => match flatten_nested_selector(parent, raw_sel) {
-                Some(text) => Some(text),
-                None => return,
-            },
+            Some(parent) => {
+                if !flatten_nested_selector_into(parent, raw_sel, &mut self.sel_flat) {
+                    return;
+                }
+                Some(self.sel_flat.as_str())
+            }
             None => None,
         };
         if raw_sel.as_bytes().contains(&b'|') {
-            let raw_text = flattened.as_deref().unwrap_or(raw_sel);
+            let raw_text = flattened.unwrap_or(raw_sel);
             let prepared = prepare_selector(Cow::Borrowed(raw_text), ctx.scope_id.is_some());
             if parse_selector_list_with_namespaces(&prepared, self.limits, &self.namespaces)
                 .is_err()
@@ -1517,7 +1530,7 @@ impl Builder<'_> {
             }
         }
         let selector_text: Cow<'_, str> = if let Some(text) = flattened {
-            Cow::Owned(text)
+            Cow::Borrowed(text)
         } else if let Some(presence) = self.presence {
             self.sel_scratch.clear();
             match filter_selector_list_text(raw_sel, presence, &mut self.sel_scratch) {
@@ -1690,13 +1703,19 @@ impl Builder<'_> {
         has_content: bool,
     ) {
         let start = self.index.decls.len() as u32;
-        let limits = self.limits;
-        let scratch = &mut self.scratch_shorthand;
-        let mut custom =
-            CustomNameSink::new(&mut self.index.custom_names, 0, &mut self.index.decl_arena);
-        let out = &mut self.index.decls;
-        let mut tokens = Vec::new();
-        parse_declarations_fast(decl_text, limits, &mut tokens, scratch, out, &mut custom);
+        {
+            let limits = self.limits;
+            let scratch = &mut self.scratch_shorthand;
+            let tokens = &mut self.decl_tokens;
+            let mut custom =
+                CustomNameSink::new(&mut self.index.custom_names, 0, &mut self.index.decl_arena);
+            let out = &mut self.index.decls;
+            parse_declarations_fast(decl_text, limits, tokens, scratch, out, &mut custom);
+            tokens.clear();
+            if tokens.capacity() > MAX_LAZY_TOKENS {
+                tokens.shrink_to(MAX_LAZY_TOKENS);
+            }
+        }
         let len = (self.index.decls.len() as u32).saturating_sub(start);
         if len > 0 {
             self.push_rules(ctx, selectors, (start, len), has_content, None);
@@ -1907,6 +1926,8 @@ impl Builder<'_> {
         if list.is_empty() {
             return;
         }
+        self.index.rules.reserve(list.len());
+        self.normal_buckets.reserve_rules(list.len());
         let order = self.source_order;
         self.source_order = self.source_order.wrapping_add(1);
         for selector in list {
@@ -1952,9 +1973,11 @@ impl Builder<'_> {
     fn record_referenced_names(&mut self, selector: &CompiledSelector) {
         let Self { index, atoms, .. } = self;
         selector.for_each_attr_name(&mut |attr| {
-            if !index.referenced_attrs.contains(attr) {
-                index.referenced_attrs.insert(attr.to_ascii_lowercase());
-            }
+            with_ascii_lower(attr, |lower| {
+                if !index.referenced_attrs.contains(lower) {
+                    index.referenced_attrs.insert(lower.to_owned());
+                }
+            });
         });
         selector.for_each_id_name(&mut |id| {
             index.referenced_ids.insert(atoms.intern(id));
@@ -2879,6 +2902,14 @@ fn rewrite_nesting(part: &str) -> (String, bool) {
 }
 
 fn flatten_nested_selector(parent: &str, child: &str) -> Option<String> {
+    let mut out = String::new();
+    if !flatten_nested_selector_into(parent, child, &mut out) {
+        return None;
+    }
+    Some(out)
+}
+
+fn flatten_nested_selector_into(parent: &str, child: &str, out: &mut String) -> bool {
     let (parents, children) = (split_commas(parent), split_commas(child));
     let mut total = 0usize;
     let mut parts = 0usize;
@@ -2897,12 +2928,13 @@ fn flatten_nested_selector(parent: &str, child: &str) -> Option<String> {
                 p.len() + 1 + c.len()
             };
             if total > MAX_FLATTENED_SELECTOR_BYTES {
-                return None;
+                return false;
             }
             parts += 1;
         }
     }
-    let mut out = String::with_capacity(total);
+    out.clear();
+    out.reserve(total);
     let mut parts = 0usize;
     for p in &parents {
         for c in &children {
@@ -2923,7 +2955,7 @@ fn flatten_nested_selector(parent: &str, child: &str) -> Option<String> {
             parts += 1;
         }
     }
-    Some(out)
+    true
 }
 
 // Copies strings, escapes and comments verbatim and replaces bare `&` with `parent`.

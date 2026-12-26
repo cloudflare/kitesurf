@@ -14,7 +14,8 @@ pub use property_reg::{PropertyRegistration, PropertyRegistry, PropertySyntax};
 
 use crate::limits::StyleLimits;
 use crate::properties::lookup_property;
-use crate::syntax::{parse_declaration_list, parse_stylesheet, tokenize, Rule, Stylesheet};
+use crate::syntax::tokenizer::with_tokens;
+use crate::syntax::{parse_declaration_list, parse_stylesheet, Rule, Stylesheet};
 
 /// Error returned by stylesheet mutation operations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -197,8 +198,9 @@ fn canonical_name(name: &str) -> String {
 
 fn valid_declaration(name: &str, value: &str, limits: &StyleLimits) -> bool {
     let valid_name = name != "--" && !value.is_empty() && lookup_property(name).is_some();
-    let (tokens, truncated) = tokenize(value, limits);
-    valid_name && !truncated && tokens.len() > 1
+    with_tokens(value, limits, |tokens, truncated| {
+        valid_name && !truncated && tokens.len() > 1
+    })
 }
 
 #[cfg(test)]

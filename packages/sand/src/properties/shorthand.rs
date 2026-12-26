@@ -15,6 +15,7 @@ use crate::computed::grid::{self, GridLine, GridTrackList, TrackListItem};
 use crate::computed::shapes::{split_tokens, Sep};
 use crate::limits::StyleLimits;
 use crate::values::EvalContext;
+use smallvec::SmallVec;
 
 /// Expand a shorthand declaration into its longhand declarations.
 pub fn expand_shorthand(
@@ -881,10 +882,8 @@ fn expand_pos_shorthand(
 ) -> Option<()> {
     let joined = tokens.join(" ");
     let layers = comma_layers(&joined, limits)?;
-    let (mut xs, mut ys) = (
-        Vec::with_capacity(layers.len()),
-        Vec::with_capacity(layers.len()),
-    );
+    let mut xs: SmallVec<[String; 4]> = SmallVec::new();
+    let mut ys: SmallVec<[String; 4]> = SmallVec::new();
     for layer in layers {
         let toks = ws_tokens(layer, limits)?;
         let (x, y) = split_pos_layer(&toks, allow_three, limits)?;
@@ -894,8 +893,8 @@ fn expand_pos_shorthand(
         xs.push(x);
         ys.push(y);
     }
-    push_joined(out, prop_x, &xs);
-    push_joined(out, prop_y, &ys);
+    push_joined(out, prop_x, &xs[..]);
+    push_joined(out, prop_y, &ys[..]);
     Some(())
 }
 
@@ -1014,13 +1013,13 @@ fn expand_transition(
 ) -> Option<()> {
     let joined = tokens.join(" ");
     let raw_layers = comma_layers(&joined, limits)?;
-    let mut layers = Vec::with_capacity(raw_layers.len());
+    let mut layers: SmallVec<[[&str; 5]; 1]> = SmallVec::new();
     for raw in raw_layers {
         layers.push(parse_transition_layer(raw, limits)?);
     }
     push_layers(
         out,
-        &layers,
+        &layers[..],
         [
             TransitionProperty,
             TransitionDuration,
@@ -1205,13 +1204,13 @@ fn expand_animation(
 ) -> Option<()> {
     let joined = tokens.join(" ");
     let raw_layers = comma_layers(&joined, limits)?;
-    let mut layers = Vec::with_capacity(raw_layers.len());
+    let mut layers: SmallVec<[[&str; 8]; 1]> = SmallVec::new();
     for raw in raw_layers {
         layers.push(parse_animation_layer(raw, limits)?);
     }
     push_layers(
         out,
-        &layers,
+        &layers[..],
         [
             AnimationName,
             AnimationDuration,
@@ -1584,6 +1583,31 @@ fn is_mask_box(tok: &str) -> bool {
     )
 }
 
+const MASK_MODE_KW: [&str; 3] = ["alpha", "luminance", "match-source"];
+const MASK_COMPOSITE_KW: [&str; 4] = ["add", "subtract", "intersect", "exclude"];
+const MASK_REPEAT_KW: [&str; 6] = [
+    "repeat-x",
+    "repeat-y",
+    "repeat",
+    "space",
+    "round",
+    "no-repeat",
+];
+const MASK_REPEAT_PAIR_KW: [&str; 4] = ["repeat", "space", "round", "no-repeat"];
+
+/// Sub-properties collected from one `mask` layer before they are joined.
+#[derive(Default)]
+struct MaskLayer<'a> {
+    mode: Option<&'a str>,
+    composite: Option<&'a str>,
+    image: Option<&'a str>,
+    no_clip: bool,
+    repeat: SmallVec<[&'a str; 2]>,
+    boxes: SmallVec<[&'a str; 2]>,
+    pos: SmallVec<[&'a str; 4]>,
+    size: SmallVec<[&'a str; 2]>,
+}
+
 #[cold]
 #[inline(never)]
 fn parse_mask_layer(layer: &str, limits: &StyleLimits) -> Option<[String; 9]> {
@@ -1591,139 +1615,184 @@ fn parse_mask_layer(layer: &str, limits: &StyleLimits) -> Option<[String; 9]> {
     if toks.is_empty() {
         return None;
     }
-    let mut mode: Option<&str> = None;
-    let mut repeat: Vec<&str> = Vec::new();
-    let mut boxes: Vec<&str> = Vec::new();
-    let mut no_clip = false;
-    let mut composite: Option<&str> = None;
-    let mut pos: Vec<&str> = Vec::new();
-    let mut size: Vec<&str> = Vec::new();
-    let mut image: Option<&str> = None;
+    let mut parts = MaskLayer::default();
     let mut i = 0;
     while i < toks.len() {
-        let tok = toks[i];
-        if tok == "/" {
-            if pos.is_empty() || !size.is_empty() || i + 1 >= toks.len() {
-                return None;
-            }
-            i += 1;
-            let s1 = toks[i];
-            if !longhand_accepts(MaskSize, s1, limits) {
-                return None;
-            }
-            size.push(s1);
-            if i + 1 < toks.len()
-                && !s1.eq_ignore_ascii_case("cover")
-                && !s1.eq_ignore_ascii_case("contain")
-            {
-                let pair = join2(s1, toks[i + 1]);
-                if longhand_accepts(MaskSize, &pair, limits) {
-                    size.push(toks[i + 1]);
-                    i += 1;
-                }
-            }
-            i += 1;
-            continue;
-        }
-        if mode.is_none() && keyword_in(tok, &["alpha", "luminance", "match-source"]) {
-            mode = Some(tok);
-        } else if composite.is_none()
-            && keyword_in(tok, &["add", "subtract", "intersect", "exclude"])
-        {
-            composite = Some(tok);
-        } else if repeat.is_empty()
-            && keyword_in(
-                tok,
-                &[
-                    "repeat-x",
-                    "repeat-y",
-                    "repeat",
-                    "space",
-                    "round",
-                    "no-repeat",
-                ],
-            )
-        {
-            repeat.push(tok);
-            if i + 1 < toks.len()
-                && !tok.eq_ignore_ascii_case("repeat-x")
-                && !tok.eq_ignore_ascii_case("repeat-y")
-                && keyword_in(toks[i + 1], &["repeat", "space", "round", "no-repeat"])
-            {
-                repeat.push(toks[i + 1]);
-                i += 1;
-            }
-        } else if is_mask_box(tok) {
-            if boxes.len() >= 2 || (boxes.len() == 1 && no_clip) {
-                return None;
-            }
-            boxes.push(tok);
-        } else if tok.eq_ignore_ascii_case("no-clip") {
-            if no_clip || boxes.len() >= 2 {
-                return None;
-            }
-            no_clip = true;
-        } else if image.is_none() && longhand_accepts(MaskImage, tok, limits) {
-            image = Some(tok);
-        } else if pos.is_empty() && is_pos_token(tok, limits) {
-            pos.push(tok);
-            while pos.len() < 4 && i + 1 < toks.len() && is_pos_token(toks[i + 1], limits) {
-                if is_mask_box(toks[i + 1]) || toks[i + 1].eq_ignore_ascii_case("none") {
-                    break;
-                }
-                i += 1;
-                pos.push(toks[i]);
-            }
-        } else {
+        i += mask_layer_step(&mut parts, &toks[..], i, limits)?;
+    }
+    mask_layer_finish(&parts, limits)
+}
+
+/// Consume the tokens one `mask` sub-property owns, returning how many it took.
+#[cold]
+#[inline(never)]
+fn mask_layer_step<'a>(
+    parts: &mut MaskLayer<'a>,
+    toks: &[&'a str],
+    i: usize,
+    limits: &StyleLimits,
+) -> Option<usize> {
+    let tok = toks[i];
+    if tok == "/" {
+        return mask_take_size(parts, toks, i, limits);
+    }
+    if parts.mode.is_none() && keyword_in(tok, &MASK_MODE_KW) {
+        parts.mode = Some(tok);
+        return Some(1);
+    }
+    if parts.composite.is_none() && keyword_in(tok, &MASK_COMPOSITE_KW) {
+        parts.composite = Some(tok);
+        return Some(1);
+    }
+    if parts.repeat.is_empty() && keyword_in(tok, &MASK_REPEAT_KW) {
+        return mask_take_repeat(parts, toks, i);
+    }
+    if is_mask_box(tok) {
+        if parts.boxes.len() >= 2 || (parts.boxes.len() == 1 && parts.no_clip) {
             return None;
         }
-        i += 1;
+        parts.boxes.push(tok);
+        return Some(1);
     }
-    let (pos_x, pos_y) = if pos.is_empty() {
+    if tok.eq_ignore_ascii_case("no-clip") {
+        if parts.no_clip || parts.boxes.len() >= 2 {
+            return None;
+        }
+        parts.no_clip = true;
+        return Some(1);
+    }
+    if parts.image.is_none() && longhand_accepts(MaskImage, tok, limits) {
+        parts.image = Some(tok);
+        return Some(1);
+    }
+    if parts.pos.is_empty() && is_pos_token(tok, limits) {
+        return mask_take_pos(parts, toks, i, limits);
+    }
+    None
+}
+
+/// Take the `/` and the one or two size tokens that follow a position.
+#[cold]
+#[inline(never)]
+fn mask_take_size<'a>(
+    parts: &mut MaskLayer<'a>,
+    toks: &[&'a str],
+    i: usize,
+    limits: &StyleLimits,
+) -> Option<usize> {
+    if parts.pos.is_empty() || !parts.size.is_empty() || i + 1 >= toks.len() {
+        return None;
+    }
+    let s1 = toks[i + 1];
+    if !longhand_accepts(MaskSize, s1, limits) {
+        return None;
+    }
+    parts.size.push(s1);
+    if i + 2 < toks.len()
+        && !s1.eq_ignore_ascii_case("cover")
+        && !s1.eq_ignore_ascii_case("contain")
+        && longhand_accepts(MaskSize, &join2(s1, toks[i + 2]), limits)
+    {
+        parts.size.push(toks[i + 2]);
+        return Some(3);
+    }
+    Some(2)
+}
+
+/// Take one repeat keyword and, unless it is an axis pair, its second keyword.
+#[cold]
+#[inline(never)]
+fn mask_take_repeat<'a>(parts: &mut MaskLayer<'a>, toks: &[&'a str], i: usize) -> Option<usize> {
+    let tok = toks[i];
+    parts.repeat.push(tok);
+    if i + 1 < toks.len()
+        && !tok.eq_ignore_ascii_case("repeat-x")
+        && !tok.eq_ignore_ascii_case("repeat-y")
+        && keyword_in(toks[i + 1], &MASK_REPEAT_PAIR_KW)
+    {
+        parts.repeat.push(toks[i + 1]);
+        return Some(2);
+    }
+    Some(1)
+}
+
+/// Take a position token and up to three more tokens that continue it.
+#[cold]
+#[inline(never)]
+fn mask_take_pos<'a>(
+    parts: &mut MaskLayer<'a>,
+    toks: &[&'a str],
+    i: usize,
+    limits: &StyleLimits,
+) -> Option<usize> {
+    parts.pos.push(toks[i]);
+    let mut j = i;
+    while parts.pos.len() < 4 && j + 1 < toks.len() && is_pos_token(toks[j + 1], limits) {
+        if is_mask_box(toks[j + 1]) || toks[j + 1].eq_ignore_ascii_case("none") {
+            break;
+        }
+        j += 1;
+        parts.pos.push(toks[j]);
+    }
+    Some(j - i + 1)
+}
+
+#[cold]
+#[inline(never)]
+fn mask_layer_finish(parts: &MaskLayer<'_>, limits: &StyleLimits) -> Option<[String; 9]> {
+    let (pos_x, pos_y) = if parts.pos.is_empty() {
         ("0%".to_owned(), "0%".to_owned())
     } else {
-        split_pos_layer(&pos, true, limits)?
+        split_pos_layer(&parts.pos[..], true, limits)?
     };
-    let (origin, clip) = match (boxes.as_slice(), no_clip) {
-        ([], false) => ("border-box", "border-box"),
-        ([], true) => ("border-box", "no-clip"),
-        ([b], false) => (*b, *b),
-        ([b], true) => (*b, "no-clip"),
-        ([o, c], false) => (*o, *c),
-        _ => return None,
-    };
+    let (origin, clip) = mask_boxes(&parts.boxes[..], parts.no_clip)?;
     Some([
-        mode.unwrap_or("match-source").to_owned(),
-        if repeat.is_empty() {
-            "repeat".to_owned()
-        } else {
-            repeat.join(" ")
-        },
+        parts.mode.unwrap_or("match-source").to_owned(),
+        mask_joined(&parts.repeat, "repeat"),
         clip.to_owned(),
         origin.to_owned(),
-        composite.unwrap_or("add").to_owned(),
+        parts.composite.unwrap_or("add").to_owned(),
         pos_x,
         pos_y,
-        if size.is_empty() {
-            "auto".to_owned()
-        } else {
-            size.join(" ")
-        },
-        image.unwrap_or("none").to_owned(),
+        mask_joined(&parts.size, "auto"),
+        parts.image.unwrap_or("none").to_owned(),
     ])
+}
+
+/// Join collected keywords with a space, or answer the default when there are none.
+#[inline(never)]
+fn mask_joined(parts: &[&str], default: &str) -> String {
+    if parts.is_empty() {
+        default.to_owned()
+    } else {
+        parts.join(" ")
+    }
+}
+
+/// Resolve the mask origin and clip boxes from the collected box keywords.
+#[inline(never)]
+fn mask_boxes<'a>(boxes: &[&'a str], no_clip: bool) -> Option<(&'a str, &'a str)> {
+    match (boxes, no_clip) {
+        ([], false) => Some(("border-box", "border-box")),
+        ([], true) => Some(("border-box", "no-clip")),
+        ([b], false) => Some((*b, *b)),
+        ([b], true) => Some((*b, "no-clip")),
+        ([o, c], false) => Some((*o, *c)),
+        _ => None,
+    }
 }
 
 #[inline(never)]
 fn expand_mask(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let joined = tokens.join(" ");
     let raw_layers = comma_layers(&joined, limits)?;
-    let mut layers = Vec::with_capacity(raw_layers.len());
+    let mut layers: SmallVec<[[String; 9]; 1]> = SmallVec::new();
     for raw in raw_layers {
         layers.push(parse_mask_layer(raw, limits)?);
     }
     push_layers(
         out,
-        &layers,
+        &layers[..],
         [
             MaskMode,
             MaskRepeat,

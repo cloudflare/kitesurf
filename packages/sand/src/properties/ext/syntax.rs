@@ -15,7 +15,7 @@ use crate::computed::WritingMode;
 use crate::computed::StylePool;
 use crate::limits::StyleLimits;
 use crate::properties::parse_css_wide;
-use crate::syntax::tokenizer::{tokenize, unescape_css};
+use crate::syntax::tokenizer::{tokenize_into, unescape_css, with_tokens};
 use crate::syntax::{Token, TokenKind};
 use crate::values::calc::{
     eval_angle, eval_number, eval_time, parse_length_or_pct_tree, CalcLength, EvalContext,
@@ -136,6 +136,44 @@ impl<'a> Component<'a> {
     }
 }
 
+thread_local! {
+    static TOKEN_POOL: std::cell::RefCell<Vec<Vec<Token>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Take a recycled token buffer, or a fresh one when the pool is empty.
+fn take_token_buf() -> Vec<Token> {
+    TOKEN_POOL
+        .with(|pool| pool.try_borrow_mut().ok().and_then(|mut pool| pool.pop()))
+        .unwrap_or_default()
+}
+
+/// Return a token buffer to the pool, keeping its allocation bounded.
+fn recycle_token_buf(mut tokens: Vec<Token>) {
+    tokens.clear();
+    if tokens.capacity() > 4096 {
+        tokens.shrink_to(4096);
+    }
+    TOKEN_POOL.with(|pool| {
+        let Ok(mut pool) = pool.try_borrow_mut() else {
+            return;
+        };
+        if pool.len() < 32 {
+            pool.push(tokens);
+        }
+    });
+}
+
+/// Tokenize `text` into a pooled buffer; refuses truncated input.
+fn tokenize_buf(text: &str, limits: &StyleLimits) -> Option<Vec<Token>> {
+    let mut tokens = take_token_buf();
+    if tokenize_into(text, limits, &mut tokens) {
+        recycle_token_buf(tokens);
+        return None;
+    }
+    Some(tokens)
+}
+
 /// Cursor over the component values of one value text.
 pub struct Input<'a> {
     src: &'a str,
@@ -146,16 +184,18 @@ pub struct Input<'a> {
     steps: Rc<Cell<usize>>,
 }
 
+impl Drop for Input<'_> {
+    fn drop(&mut self) {
+        recycle_token_buf(std::mem::take(&mut self.tokens));
+    }
+}
+
 impl<'a> Input<'a> {
     /// Tokenize `text` into a fresh cursor; refuses truncated input.
     pub fn new(text: &'a str, limits: &'a StyleLimits) -> Option<Self> {
-        let (tokens, truncated) = tokenize(text, limits);
-        if truncated {
-            return None;
-        }
         Some(Self {
             src: text,
-            tokens,
+            tokens: tokenize_buf(text, limits)?,
             pos: 0,
             limits,
             depth: 0,
@@ -202,13 +242,9 @@ impl<'a> Input<'a> {
         if depth > self.limits.max_nesting_depth {
             return None;
         }
-        let (tokens, truncated) = tokenize(component.inner(), self.limits);
-        if truncated {
-            return None;
-        }
         Some(Input {
             src: component.inner(),
-            tokens,
+            tokens: tokenize_buf(component.inner(), self.limits)?,
             pos: 0,
             limits: self.limits,
             depth,
@@ -842,28 +878,30 @@ pub fn parse_part(
 }
 
 fn close_open_blocks<'a>(text: &'a str, limits: &StyleLimits) -> Option<Cow<'a, str>> {
-    let (tokens, truncated) = tokenize(text, limits);
-    if truncated {
-        return None;
-    }
-    let mut stack: Vec<u8> = Vec::new();
-    for token in &tokens {
-        match token.kind {
-            TokenKind::Function | TokenKind::LParen => stack.push(b')'),
-            TokenKind::LBracket => stack.push(b']'),
-            TokenKind::LBrace => stack.push(b'}'),
-            TokenKind::RParen if stack.last() == Some(&b')') => {
-                stack.pop();
-            }
-            TokenKind::RBracket if stack.last() == Some(&b']') => {
-                stack.pop();
-            }
-            TokenKind::RBrace if stack.last() == Some(&b'}') => {
-                stack.pop();
-            }
-            _ => {}
+    let stack = with_tokens(text, limits, |tokens, truncated| {
+        if truncated {
+            return None;
         }
-    }
+        let mut stack: Vec<u8> = Vec::new();
+        for token in tokens {
+            match token.kind {
+                TokenKind::Function | TokenKind::LParen => stack.push(b')'),
+                TokenKind::LBracket => stack.push(b']'),
+                TokenKind::LBrace => stack.push(b'}'),
+                TokenKind::RParen if stack.last() == Some(&b')') => {
+                    stack.pop();
+                }
+                TokenKind::RBracket if stack.last() == Some(&b']') => {
+                    stack.pop();
+                }
+                TokenKind::RBrace if stack.last() == Some(&b'}') => {
+                    stack.pop();
+                }
+                _ => {}
+            }
+        }
+        Some(stack)
+    })?;
     if stack.is_empty() {
         return Some(Cow::Borrowed(text));
     }

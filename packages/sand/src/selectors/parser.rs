@@ -275,7 +275,7 @@ fn build_ops(
     let mut specificity = Specificity::ZERO;
     let pseudo_element = compounds.last().and_then(|c| c.pseudo_element);
     for (index, compound) in compounds.iter_mut().enumerate().rev() {
-        ops.extend(compound.ops.drain(..));
+        ops.extend(std::mem::take(&mut compound.ops));
         specificity = specificity.add(compound.specificity);
         if let Some(comb) = index.checked_sub(1).and_then(|at| combs.get(at).copied()) {
             ops.push(SelectorOp::Combinator(comb));
@@ -326,14 +326,16 @@ fn try_parse_simple_complex(
         if compounds.len() == SIMPLE_MAX_COMPOUNDS {
             return None;
         }
-        compounds.push(ParsedCompound::new());
-        parse_simple_compound(input, &mut pos, compounds.last_mut()?, default_ns)?;
+        let mut compound = ParsedCompound::new();
+        parse_simple_compound(input, &mut pos, &mut compound, default_ns)?;
+        let has_pseudo_element = compound.pseudo_element.is_some();
+        compounds.push(compound);
         let ws_start = pos;
         pos = skip_ascii_ws(bytes, pos);
         if pos == bytes.len() {
             break;
         }
-        if compounds.last().is_some_and(|c| c.pseudo_element.is_some()) {
+        if has_pseudo_element {
             return None;
         }
         if bytes.get(pos) == Some(&b'>') {
@@ -1035,14 +1037,13 @@ impl<'a> Parser<'a> {
         let mut compounds: SmallVec<[ParsedCompound; 4]> = SmallVec::new();
         let mut combinators: SmallVec<[Combinator; 8]> = SmallVec::new();
         loop {
-            compounds.push(ParsedCompound::new());
-            let Some(compound) = compounds.last_mut() else {
-                return Err(UnexpectedToken);
-            };
-            self.parse_compound(compound)?;
+            let mut compound = ParsedCompound::new();
+            self.parse_compound(&mut compound)?;
             if compound.ops.is_empty() && compound.pseudo_element.is_none() {
                 return Err(UnexpectedToken);
             }
+            let has_pseudo_element = compound.pseudo_element.is_some();
+            compounds.push(compound);
             let had_ws = self.skip_ws();
             let Some(byte) = self.peek() else {
                 break;
@@ -1055,7 +1056,7 @@ impl<'a> Parser<'a> {
                 _ if had_ws => Combinator::Descendant,
                 _ => return Err(UnexpectedToken),
             };
-            if compounds.last().is_some_and(|c| c.pseudo_element.is_some()) {
+            if has_pseudo_element {
                 return Err(UnexpectedToken);
             }
             if self.ops >= self.limits.max_selector_ops {
@@ -1349,6 +1350,13 @@ fn is_ident_continue(ch: char) -> bool {
 
 fn is_ident_start_byte(byte: u8) -> bool {
     is_ident_start(char::from(byte))
+}
+
+fn set_mask_bit(mask: &mut [u64; 2], hash: u32) {
+    let word = ((hash >> 6) & 1) as usize;
+    if let Some(slot) = mask.get_mut(word) {
+        *slot |= 1u64 << (hash & 63);
+    }
 }
 
 fn rightmost_op_index(ops: &[SelectorOp]) -> u32 {

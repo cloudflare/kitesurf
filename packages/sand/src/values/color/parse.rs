@@ -10,7 +10,8 @@ use super::mix::{mix_many, HueMethod, Interpolation, NORMALIZE_WEIGHTS, RESULT_M
 use super::super::named_colors::NAMED_COLORS;
 use super::{Channel, Color, ColorSpace, SpecifiedColor, MAX_COLOR_DEPTH};
 use crate::limits::StyleLimits;
-use crate::syntax::{tokenize, unescape_css, Span, Token, TokenKind};
+use crate::syntax::tokenizer::with_tokens;
+use crate::syntax::{unescape_css, Span, Token, TokenKind};
 use crate::values::calc::{
     eval_angle, eval_number, parse_length_or_pct, EvalContext, ResolvedLengthPct,
 };
@@ -154,18 +155,19 @@ pub fn parse_specified_color(
     eval: &EvalContext,
     limits: &StyleLimits,
 ) -> Option<SpecifiedColor> {
-    let (tokens, truncated) = tokenize(input, limits);
-    if truncated {
-        return None;
-    }
-    let ctx = Ctx {
-        dark_mode,
-        eval,
-        limits,
-    };
-    let mut stream = Stream::new(input, &tokens);
-    let color = parse_color(&mut stream, &ctx, 0)?;
-    stream.at_end().then_some(color)
+    with_tokens(input, limits, |tokens, truncated| {
+        if truncated {
+            return None;
+        }
+        let ctx = Ctx {
+            dark_mode,
+            eval,
+            limits,
+        };
+        let mut stream = Stream::new(input, tokens);
+        let color = parse_color(&mut stream, &ctx, 0)?;
+        stream.at_end().then_some(color)
+    })
 }
 fn parse_color(stream: &mut Stream, ctx: &Ctx, depth: u8) -> Option<SpecifiedColor> {
     if depth > MAX_COLOR_DEPTH {
@@ -688,31 +690,36 @@ fn calc_number(value: f32) -> String {
     }
 }
 fn eval_calc_expr(text: &str, kind: ArgKind, channels: &CalcChannels) -> Option<Val> {
-    let (tokens, truncated) = tokenize(text, channels.limits);
-    if truncated {
-        return None;
-    }
-    let mut substituted = String::with_capacity(text.len());
-    let mut end = 0usize;
-    for token in tokens.iter().filter(|t| t.kind != TokenKind::Eof) {
-        let start = token.span.start as usize;
-        let stop = token.span.end as usize;
-        substituted.push_str(text.get(end..start)?);
-        let raw = token.span.slice(text);
-        let replacement = if token.kind == TokenKind::Ident {
-            if let Some(ch) = Channel::from_ident(&unescape_css(raw)) {
-                let value = (channels.get)(ch)?;
-                Some(value.map_or_else(|| "(0)".to_string(), |v| format!("({})", calc_number(v))))
+    let substituted = with_tokens(text, channels.limits, |tokens, truncated| {
+        if truncated {
+            return None;
+        }
+        let mut substituted = String::with_capacity(text.len());
+        let mut end = 0usize;
+        for token in tokens.iter().filter(|t| t.kind != TokenKind::Eof) {
+            let start = token.span.start as usize;
+            let stop = token.span.end as usize;
+            substituted.push_str(text.get(end..start)?);
+            let raw = token.span.slice(text);
+            let replacement = if token.kind == TokenKind::Ident {
+                if let Some(ch) = Channel::from_ident(&unescape_css(raw)) {
+                    let value = (channels.get)(ch)?;
+                    Some(
+                        value
+                            .map_or_else(|| "(0)".to_string(), |v| format!("({})", calc_number(v))),
+                    )
+                } else {
+                    None
+                }
             } else {
                 None
-            }
-        } else {
-            None
-        };
-        substituted.push_str(replacement.as_deref().unwrap_or(raw));
-        end = stop;
-    }
-    substituted.push_str(text.get(end..)?);
+            };
+            substituted.push_str(replacement.as_deref().unwrap_or(raw));
+            end = stop;
+        }
+        substituted.push_str(text.get(end..)?);
+        Some(substituted)
+    })?;
     let trimmed = substituted.trim();
     if trimmed.eq_ignore_ascii_case("calc(infinity)") {
         return Some(Val::Number(f32::INFINITY));

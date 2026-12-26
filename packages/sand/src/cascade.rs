@@ -510,6 +510,7 @@ struct Resolver<'a, D: DomView> {
     /// Shared text arena for lazy and inline declaration values and custom names.
     decl_arena: String,
     winners: Vec<WinnerEntry>,
+    matched: SmallVec<[(u32, u16); 16]>,
     custom_atoms: CustomAtoms,
     scratch_shorthand: Vec<ExpandedDecl>,
     tag_buf: String,
@@ -570,11 +571,12 @@ impl<'a, D: DomView> Resolver<'a, D> {
             lazy_ranges: Vec::new(),
             lazy_custom_names: Vec::new(),
             decl_arena: String::new(),
-            winners: Vec::new(),
+            winners: Vec::with_capacity(WINNERS_INITIAL_CAP),
+            matched: SmallVec::with_capacity(16),
             custom_atoms: CustomAtoms::default(),
             scratch_shorthand: Vec::new(),
             tag_buf: String::new(),
-            hints: Vec::new(),
+            hints: Vec::with_capacity(8),
             equiv_cache: vec![None; caps.equiv].into_boxed_slice(),
             cold_apply: Box::default(),
             share_cache: vec![None; caps.share].into_boxed_slice(),
@@ -868,7 +870,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
             frame.table_has_cellpadding,
         );
         if !self.dom.is_element(node) {
-            styles.node_styles[node.as_usize()] = StyleId::INITIAL;
+            if let Some(slot) = styles.node_styles.get_mut(node.as_usize()) {
+                *slot = StyleId::INITIAL;
+            }
             if let Some(child) = self.dom.first_child(node) {
                 let undo_len = self.scope_undo.len();
                 push_frame(
@@ -1393,7 +1397,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
         if self.node_path.len() <= index {
             self.node_path.resize(index + 1, node);
         }
-        self.node_path[index] = node;
+        if let Some(slot) = self.node_path.get_mut(index) {
+            *slot = node;
+        }
     }
 
     fn pop_scopes_to(&mut self, target: usize) {
@@ -1535,7 +1541,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             doc_bloom,
             ..MatchContext::default()
         };
-        let mut matched: SmallVec<[(u32, u16); 16]> = SmallVec::new();
+        self.matched.clear();
         let candidate_count = self.candidates.len();
         let mut pos = 0;
         while pos < candidate_count {
@@ -1563,7 +1569,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 }
             }
             if rule_filter.flags & RuleFilter::TRIVIAL != 0 && !quirks {
-                matched.push((idx, UNSCOPED_HOPS));
+                self.matched.push((idx, UNSCOPED_HOPS));
                 continue;
             }
             let Some(rule) = rules.get(idx as usize) else {
@@ -1591,17 +1597,17 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 }
                 UNSCOPED_HOPS
             };
-            matched.push((idx, hops));
+            self.matched.push((idx, hops));
         }
-        canonical_matched(&mut matched);
+        canonical_matched(&mut self.matched);
         let container_chain = self.container_chain_id;
-        let post_cacheable = self.hints.is_empty() && matched.len() <= 64;
+        let post_cacheable = self.hints.is_empty() && self.matched.len() <= 64;
         let post_hash = post_match_hash(
             parent_style,
             parent_flex_grid,
             inline_hash,
             container_chain,
-            &matched,
+            &self.matched,
         ) as u32;
         let post_slot = (post_hash as usize) & self.post_mask;
         if post_cacheable {
@@ -1612,16 +1618,17 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 inline_hash,
                 container_chain,
                 node,
-                &matched,
+                &self.matched,
             );
             if let Some(style) = hit {
                 return style;
             }
         }
-        let resolved = self.resolve_matched(node, parent_style, parent_flex_grid, &matched, pool);
-        if post_cacheable && self.post_arena.len() + matched.len() <= ARENA_CAP {
+        let resolved = self.resolve_matched(node, parent_style, parent_flex_grid, pool);
+        if post_cacheable && self.post_arena.len() + self.matched.len() <= ARENA_CAP {
             let match_start = self.post_arena.len() as u32;
-            self.post_arena.extend_from_slice(&matched);
+            let match_len = self.matched.len() as u16;
+            self.post_arena.extend_from_slice(&self.matched);
             if let Some(slot) = self.post_cache.get_mut(post_slot) {
                 *slot = Some(PostMatchEntry {
                     hash: post_hash,
@@ -1631,7 +1638,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     container_chain,
                     node,
                     match_start,
-                    match_len: matched.len() as u16,
+                    match_len,
                     style: resolved,
                 });
             }
@@ -1645,19 +1652,29 @@ impl<'a, D: DomView> Resolver<'a, D> {
         node: NodeId,
         parent_style: StyleId,
         parent_flex_grid: bool,
-        matched: &[(u32, u16)],
         pool: &mut StylePool,
     ) -> StyleId {
         let index = self.index;
         let dom = self.dom;
+        let match_count = self.matched.len();
         if self.has_lazy_rules {
-            for &(idx, _) in matched {
+            let mut pos = 0;
+            while pos < match_count {
+                let Some(&(idx, _)) = self.matched.get(pos) else {
+                    break;
+                };
+                pos += 1;
                 self.ensure_rule_decls(idx as usize);
             }
         }
         let (env, limits) = (self.env_with_container(node), self.limits);
         self.winners.clear();
-        for &(idx, hops) in matched {
+        let mut pos = 0;
+        while pos < match_count {
+            let Some(&(idx, hops)) = self.matched.get(pos) else {
+                break;
+            };
+            pos += 1;
             self.push_rule_winners(index, idx as usize, hops);
         }
         for (order, (property, _)) in self.hints.iter().enumerate() {
@@ -1715,7 +1732,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             &mut self.custom_atoms,
         );
         if self.winners.capacity() > WINNERS_CAP {
-            self.winners = Vec::new();
+            self.winners = Vec::with_capacity(WINNERS_INITIAL_CAP);
         }
         if self.expanded.capacity() > 256 {
             self.expanded = Vec::new();
@@ -2028,7 +2045,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             &mut self.custom_atoms,
         );
         if self.winners.capacity() > WINNERS_CAP {
-            self.winners = Vec::new();
+            self.winners = Vec::with_capacity(WINNERS_INITIAL_CAP);
         }
         styles
             .pseudo_styles
@@ -2102,6 +2119,9 @@ fn disabled_scope_roots(stack: &[u32]) -> SmallVec<[u32; 4]> {
 
 /// Winner buffer capacity kept between elements; one huge element frees the rest.
 const WINNERS_CAP: usize = 512;
+
+/// Winner buffer capacity pre-reserved once per resolver for typical elements.
+const WINNERS_INITIAL_CAP: usize = 64;
 
 const PSEUDO_CACHE_SLOTS: usize = 128;
 const ARENA_CAP: usize = 32_768;

@@ -4,7 +4,8 @@
 
 //! Stylesheet and declaration-list parser with bounded recursion and recovery.
 
-use super::{tokenize, AtRule, RawDecl, Rule, Span, StyleRule, Stylesheet, Token, TokenKind};
+use super::tokenizer::with_tokens;
+use super::{AtRule, RawDecl, Rule, Span, StyleRule, Stylesheet, Token, TokenKind};
 use crate::limits::StyleLimits;
 
 const DECL_AT_RULES: [&str; 6] = [
@@ -89,17 +90,18 @@ fn trimmed_span_in(tokens: &[Token], lo: usize, hi: usize) -> Span {
 
 /// Strip a trailing important marker from a value and refuse any other top-level bang.
 pub(crate) fn strip_important_value<'a>(src: &'a str, limits: &StyleLimits) -> Option<&'a str> {
-    let mut tokens = Vec::new();
-    if super::tokenizer::tokenize_into(src, limits, &mut tokens) {
-        return None;
-    }
-    let hi = tokens.len().checked_sub(1)?;
-    let (end, _) = strip_important_in(src, &tokens, 0, hi);
-    if has_top_level_bang_in(&tokens, 0, end) {
-        return None;
-    }
-    let value = trimmed_span_in(&tokens, 0, end).slice(src);
-    (!value.is_empty()).then_some(value)
+    with_tokens(src, limits, |tokens, truncated| {
+        if truncated {
+            return None;
+        }
+        let hi = tokens.len().checked_sub(1)?;
+        let (end, _) = strip_important_in(src, tokens, 0, hi);
+        if has_top_level_bang_in(tokens, 0, end) {
+            return None;
+        }
+        let value = trimmed_span_in(tokens, 0, end).slice(src);
+        (!value.is_empty()).then_some(value)
+    })
 }
 
 pub fn parse_stylesheet(src: &str, limits: &StyleLimits) -> Stylesheet {
@@ -111,27 +113,45 @@ pub fn parse_stylesheet_filtered(
     limits: &StyleLimits,
     keep_at: &mut dyn FnMut(&str, &str) -> bool,
 ) -> Stylesheet {
-    let (tokens, truncated) = tokenize(src, limits);
+    with_tokens(src, limits, |tokens, truncated| {
+        let mut parser = Parser {
+            src,
+            tokens,
+            limits,
+            keep_at,
+            decls: Vec::with_capacity((tokens.len() / 8).min(4096)),
+            pos: 0,
+            decl_scratch: Vec::new(),
+        };
+        let mut rules = Vec::with_capacity((tokens.len() / 16).min(1024));
+        parser.parse_rule_list(&mut rules, 0, None, false);
+        Stylesheet {
+            rules,
+            decls: parser.decls,
+            truncated,
+        }
+    })
+}
+
+fn parse_declaration_list_slice(src: &str, limits: &StyleLimits, tokens: &[Token]) -> Vec<RawDecl> {
+    let mut keep_all = |_: &str, _: &str| true;
     let mut parser = Parser {
         src,
-        tokens: &tokens,
+        tokens,
         limits,
-        keep_at,
+        keep_at: &mut keep_all,
         decls: Vec::with_capacity((tokens.len() / 8).min(4096)),
         pos: 0,
+        decl_scratch: Vec::new(),
     };
-    let mut rules = Vec::with_capacity((tokens.len() / 16).min(1024));
-    parser.parse_rule_list(&mut rules, 0, None, false);
-    Stylesheet {
-        rules,
-        decls: parser.decls,
-        truncated,
-    }
+    parser.parse_decl_block(false);
+    parser.decls
 }
 
 pub fn parse_declaration_list(src: &str, limits: &StyleLimits) -> Vec<RawDecl> {
-    let mut tokens = Vec::new();
-    parse_declaration_list_into(src, limits, &mut tokens)
+    with_tokens(src, limits, |tokens, _| {
+        parse_declaration_list_slice(src, limits, tokens)
+    })
 }
 
 /// Same as `parse_declaration_list`, reusing `tokens` as the token buffer.
@@ -141,17 +161,7 @@ pub fn parse_declaration_list_into(
     tokens: &mut Vec<Token>,
 ) -> Vec<RawDecl> {
     let _ = super::tokenizer::tokenize_into(src, limits, tokens);
-    let mut keep_all = |_: &str, _: &str| true;
-    let mut parser = Parser {
-        src,
-        tokens: tokens.as_slice(),
-        limits,
-        keep_at: &mut keep_all,
-        decls: Vec::with_capacity((tokens.len() / 8).min(4096)),
-        pos: 0,
-    };
-    parser.parse_decl_block(false);
-    parser.decls
+    parse_declaration_list_slice(src, limits, tokens.as_slice())
 }
 
 struct Parser<'a> {
@@ -160,6 +170,7 @@ struct Parser<'a> {
     limits: &'a StyleLimits,
     keep_at: &'a mut dyn FnMut(&str, &str) -> bool,
     decls: Vec<RawDecl>,
+    decl_scratch: Vec<Vec<RawDecl>>,
     pos: usize,
 }
 
@@ -414,13 +425,16 @@ impl<'a> Parser<'a> {
             self.skip_empty_style_block();
             return None;
         }
-        let mut own_decls = Vec::new();
+        let mut own_decls = self.decl_scratch.pop().unwrap_or_default();
+        own_decls.clear();
         let mut nested = Vec::new();
         self.parse_style_body(&mut nested, Some(&mut own_decls), depth.saturating_add(1));
         let _ = self.consume_rbrace();
         let decl_start = self.decls.len() as u32;
         let decl_len = own_decls.len() as u32;
-        self.decls.extend(own_decls);
+        self.decls.extend_from_slice(&own_decls);
+        own_decls.clear();
+        self.decl_scratch.push(own_decls);
         Some(Rule::Style(StyleRule {
             selector_span: Span::new(start, end),
             decl_start,
