@@ -78,6 +78,8 @@ pub fn split_str(heap: &mut Heap, id: StringId, sep: Option<StringId>, limit: us
     parts
 }
 
+const SHORT_CACHE_MAX: u8 = 7;
+
 enum SplitPiece {
     Static(StringId),
     Short([u8; SHORT_ASCII], u8),
@@ -169,7 +171,16 @@ pub fn split_flat_byte(heap: &mut Heap, id: StringId, needle: u8, limit: usize) 
     for piece in staged {
         let part = match piece {
             SplitPiece::Static(static_id) => static_id,
-            SplitPiece::Short(buf, len) => heap.strings.alloc_short_ascii(buf, len),
+            SplitPiece::Short(buf, len) => {
+                if len <= SHORT_CACHE_MAX {
+                    let key = u64::from_le_bytes([
+                        len, buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6],
+                    ]);
+                    heap.strings.intern_short_key(key)
+                } else {
+                    heap.strings.alloc_short_ascii(buf, len)
+                }
+            }
             SplitPiece::Slice(start, len) => heap.strings.slice(id, start, len),
         };
         parts.push(Value::from_string(part));

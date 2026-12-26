@@ -626,3 +626,113 @@ fn keyed_write_fast_path_preserves_gc_barrier_and_proto_epoch() {
     assert!(after_bump > after_same);
     assert_eq!(engine.eval_script("read(c)").expect("read c"), "42");
 }
+
+#[test]
+fn dict_keyed_write_barriers_flags_and_split_proto_guards() {
+    let out = eval(
+        r#"(() => {
+            "use strict";
+            const d = {};
+            for (let i = 0; i < 75; i++) d["row" + i] = i;
+            const k0 = "row0", k1 = "row1", k2 = "row2";
+            d[k0] = { v: 123 };
+            d[k1] = 1;
+            d[k2] = 0;
+            d[k2] = -0;
+            const negZero = Object.is(d[k2], -0);
+            Object.defineProperty(d, "ro", { value: 5, writable: false });
+            let roErr = "";
+            try { d["ro"] = 6; } catch (e) { roErr = e.name; }
+            let accVal = 0;
+            Object.defineProperty(d, "acc", { set(v) { accVal = v; } });
+            d["acc"] = 88;
+            const ne = {};
+            for (let i = 0; i < 75; i++) ne["n" + i] = i;
+            Object.preventExtensions(ne);
+            ne["n0"] = 42;
+            let neErr = "";
+            try { ne["brand_new"] = 1; } catch (e) { neErr = e.name; }
+            const parse = (s) => s.split("&").reduce((o, p) => {
+                const [k, v] = p.split("=");
+                o[k] = v;
+                return o;
+            }, {});
+            const r1 = parse("utm_source=mail&id=42&q=ok");
+            let setterVal = "";
+            Object.defineProperty(Object.prototype, "id", {
+                configurable: true,
+                set(v) { setterVal = v; },
+            });
+            const r2 = parse("utm_source=mail&id=99&q=ok");
+            delete Object.prototype.id;
+            Object.defineProperty(Object.prototype, "utm_source", {
+                configurable: true,
+                value: "fixed",
+                writable: false,
+            });
+            let roProtoErr = "";
+            try { parse("utm_source=mail&id=42&q=ok"); } catch (e) { roProtoErr = e.name; }
+            delete Object.prototype.utm_source;
+            const p = {};
+            Object.defineProperty(p, "0", { value: 1, writable: false });
+            const c = Object.create(p);
+            let idxErr = "";
+            try { c["0"] = 2; } catch (e) { idxErr = e.name; }
+            c["01"] = 7;
+            return [
+                d[k0].v, negZero, roErr, d.ro, accVal, ne.n0, neErr,
+                r1.utm_source + ":" + r1.id + ":" + r1.q,
+                setterVal + ":" + Object.hasOwn(r2, "id"),
+                roProtoErr, idxErr, c["01"],
+            ].join("|");
+        })()"#,
+    );
+    assert_eq!(
+        out,
+        "123|true|TypeError|5|88|42|TypeError|mail:42:ok|99:false|TypeError|TypeError|7"
+    );
+}
+
+#[test]
+fn dict_keyed_write_preserves_gc_barrier_and_proto_epoch() {
+    let mut engine = Engine::new().expect("engine");
+    let setup = r#"
+        var d = {}, dp = {};
+        for (var i = 0; i < 75; i++) { d["row" + i] = i; dp["row" + i] = i; }
+        var child = Object.create(dp);
+        function read(x) { return x.row0; }
+        read(child); read(child);
+        var k0 = "row0", k1 = "row1";
+        ""
+    "#;
+    engine.eval_script(setup).expect("setup");
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    engine
+        .eval_script(r#"d[k0] = { v: 321 }; d[k1] = 1; "a=1&id=2".split("&"); ''"#)
+        .expect("write");
+    engine.realm_mut().vm.collect_young(&mut crate::DefaultHost);
+    assert_eq!(
+        engine.eval_script("d[k0].v + ':' + d[k1]").expect("read d"),
+        "321:1"
+    );
+    let before_same = engine.realm().vm.heap.shapes.global_proto_epoch();
+    engine.eval_script("dp[k0] = 0; ''").expect("same proto");
+    let after_same = engine.realm().vm.heap.shapes.global_proto_epoch();
+    if !cfg!(feature = "gc_zeal") {
+        assert_eq!(after_same, before_same);
+    }
+    engine.eval_script("dp[k0] = 99; ''").expect("bump proto");
+    let after_bump = engine.realm().vm.heap.shapes.global_proto_epoch();
+    assert!(after_bump > after_same);
+    assert_eq!(engine.eval_script("read(child)").expect("read c"), "99");
+    engine
+        .eval_script("var nf = 'added_key'; dp[nf] = 55; ''")
+        .expect("add proto");
+    assert_eq!(
+        engine.eval_script("child.added_key").expect("read added"),
+        "55"
+    );
+}

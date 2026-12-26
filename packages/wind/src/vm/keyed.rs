@@ -10,7 +10,7 @@ use core::num::NonZeroI32;
 use super::Vm;
 use super::call_cold::is_private_atom;
 use super::dispatch_cold::Pin;
-use super::ic::{element_value_to_index, place};
+use super::ic::{element_value_to_index, may_add, place};
 use super::plain_object;
 use super::property::{add_computed, own_private, read_own_slot, store_element, write_own_slot};
 use super::property_cold::remove_dense_element;
@@ -309,14 +309,8 @@ pub(super) fn has(vm: &mut Vm, object: ObjectId, key: Value) -> Option<bool> {
 /// Writes an own data slot using the already-loaded inline capacity, skipping the write barrier
 /// for non-GC primitives that cannot create an old-to-young reference.
 #[inline(always)]
-fn write_slot_fast(
-    vm: &mut Vm,
-    id: ObjectId,
-    header: ObjHeader,
-    offset: u16,
-    value: Value,
-) -> bool {
-    if offset < u16::from(header.inline_cap) {
+fn write_slot_cap(vm: &mut Vm, id: ObjectId, inline_cap: u16, offset: u16, value: Value) -> bool {
+    if offset < inline_cap {
         if value.is_gc_managed() {
             vm.heap.set_inline_value(id, offset as u8, value);
         } else {
@@ -327,33 +321,57 @@ fn write_slot_fast(
     write_own_slot(vm, id, offset, value).is_ok()
 }
 
-/// Assigns `object[key] = value` if that calls nothing and is allowed. Otherwise this returns
-/// false and has changed nothing. The caller has made sure that it is not the global object.
 #[inline(always)]
-pub(super) fn write(vm: &mut Vm, object: ObjectId, key: Value, value: Value) -> bool {
-    let header = vm.heap.header(object);
-    if header.kind == ObjectKind::Ordinary
-        && header.elements.is_none()
-        && header.shape.is_dynamic()
-        && let Some(text) = key.as_string()
-        && let Some(atom) = vm.heap.strings.key_atom(text)
-        && let Some(slot) = place(vm, header.shape, atom)
-    {
-        if !slot.flags.is_writable() || slot.flags.is_accessor() {
-            return false;
-        }
-        if header.flags & FLAG_IS_PROTO != 0 {
-            if read_own_slot(vm, object, header, slot.offset).to_bits() == value.to_bits() {
-                return true;
-            }
-            let written = write_slot_fast(vm, object, header, slot.offset, value);
-            if written {
-                vm.heap.shapes.bump_proto_for_object(object);
-            }
-            return written;
-        }
-        return write_slot_fast(vm, object, header, slot.offset, value);
+fn write_dynamic_slot(
+    vm: &mut Vm,
+    id: ObjectId,
+    g: usize,
+    flags: u16,
+    inline_cap: u16,
+    slot: crate::shape::PropSlot,
+    value: Value,
+) -> bool {
+    if !slot.flags.is_writable() || slot.flags.is_accessor() {
+        return false;
     }
+    if flags & FLAG_IS_PROTO != 0 {
+        if read_slot_fast(vm, id, g, inline_cap, slot.offset).to_bits() == value.to_bits() {
+            return true;
+        }
+        let written = write_slot_cap(vm, id, inline_cap, slot.offset, value);
+        if written {
+            vm.heap.shapes.bump_proto_for_object(id);
+        }
+        return written;
+    }
+    write_slot_cap(vm, id, inline_cap, slot.offset, value)
+}
+
+/// Adds a property whose atom is already known and absent on `id`, skipping `enter_string`
+/// and a second own-property lookup while checking prototype additions via `ProtoCache`.
+#[inline(never)]
+fn add_known_named(vm: &mut Vm, id: ObjectId, text: StringId, atom: Atom, value: Value) -> bool {
+    let header = vm.heap.header(id);
+    if !header.is_extensible() {
+        return false;
+    }
+    let name = Name {
+        atom: Some(atom),
+        kind: NameKind::Text(text),
+    };
+    let allowed = may_add(vm, header.proto, atom) || accept_addition(vm, header.proto, name);
+    allowed && add_computed(vm, id, header, atom, value).is_ok()
+}
+
+#[inline(never)]
+fn write_named_id(vm: &mut Vm, object: ObjectId, text: StringId, value: Value) -> bool {
+    let header = vm.heap.header(object);
+    write_named(vm, object, header, text, value)
+}
+
+#[inline(never)]
+fn write_slow(vm: &mut Vm, object: ObjectId, key: Value, value: Value) -> bool {
+    let header = vm.heap.header(object);
     if !is_plain(&header) {
         return false;
     }
@@ -363,21 +381,103 @@ pub(super) fn write(vm: &mut Vm, object: ObjectId, key: Value, value: Value) -> 
     }
 }
 
+/// Overwrites an existing dictionary entry in one arena borrow, or routes misses to addition.
+/// Keeps `keyed::write` small while avoiding `ObjHeader` decoding and repeated dict lookups.
+#[inline(never)]
+fn write_dict(
+    vm: &mut Vm,
+    object: ObjectId,
+    aux: u32,
+    flags: u16,
+    text: StringId,
+    value: Value,
+) -> bool {
+    let Some(atom) = vm.heap.strings.key_atom(text) else {
+        return write_named_id(vm, object, text, value);
+    };
+    let status = vm
+        .heap
+        .dicts
+        .get_raw_mut_storing(aux, Value::UNDEFINED)
+        .map(|mut dict| dict.overwrite_data(atom, value));
+    let Some(status) = status else {
+        return write_named_id(vm, object, text, value);
+    };
+    if status >= 0 {
+        if value.is_gc_managed() {
+            vm.heap.dicts.note_write_at(aux, status as usize);
+        }
+        if flags & FLAG_IS_PROTO != 0 {
+            vm.heap.shapes.bump_proto_for_object(object);
+        }
+        return true;
+    }
+    if status == crate::shape::DictObject::WRITE_SAME {
+        return true;
+    }
+    if status == crate::shape::DictObject::WRITE_REJECTED {
+        return false;
+    }
+    add_known_named(vm, object, text, atom, value)
+}
+
+/// Assigns `object[key] = value` if that calls nothing and is allowed. Otherwise this returns
+/// false and has changed nothing. The caller has made sure that it is not the global object.
+#[inline(always)]
+pub(super) fn write(vm: &mut Vm, object: ObjectId, key: Value, value: Value) -> bool {
+    let g = object.raw() as usize;
+    let Some(&[g0, g1]) = vm.heap.cells.get(g..).and_then(|s| s.first_chunk::<2>()) else {
+        return false;
+    };
+    let shape = ShapeId(g0[0] as u32);
+    let elements = g0[1] as u32;
+    let word3 = g1[1];
+    let kind = ((word3 >> 16) & 0xFF) as u8;
+    let flags = word3 as u16;
+    if kind == ObjectKind::Ordinary as u8
+        && elements == 0
+        && let Some(text) = key.as_string()
+    {
+        if shape == ShapeId::DICT {
+            return write_dict(vm, object, (g0[1] >> 32) as u32, flags, text, value);
+        }
+        if shape.is_dynamic()
+            && let Some(atom) = vm.heap.strings.key_atom(text)
+        {
+            if let Some(slot) = place(vm, shape, atom) {
+                let inline_cap = ((word3 >> 24) & 0xFF) as u16;
+                return write_dynamic_slot(vm, object, g, flags, inline_cap, slot, value);
+            }
+            return add_known_named(vm, object, text, atom, value);
+        }
+    }
+    write_slow(vm, object, key, value)
+}
+
 fn write_named(vm: &mut Vm, id: ObjectId, header: ObjHeader, text: StringId, value: Value) -> bool {
     if header.elements.is_some() && text_index(vm, text).is_some() {
         return false;
     }
     let (atom, is_new) = enter_string(vm, text);
+    if !is_new
+        && header.shape != ShapeId::EMPTY
+        && let Some(written) = plain_object::overwrite(vm, id, header, atom, value)
+    {
+        return written;
+    }
+    if !header.is_extensible() {
+        return false;
+    }
     let name = Name {
         atom: (!is_new).then_some(atom),
         kind: NameKind::Text(text),
     };
-    if !is_new && let Some(written) = plain_object::overwrite(vm, id, header, atom, value) {
-        return written;
-    }
-    header.is_extensible()
-        && accept_addition(vm, header.proto, name)
-        && add_computed(vm, id, header, atom, value).is_ok()
+    let allowed = if is_new {
+        accept_addition(vm, header.proto, name)
+    } else {
+        may_add(vm, header.proto, atom) || accept_addition(vm, header.proto, name)
+    };
+    allowed && add_computed(vm, id, header, atom, value).is_ok()
 }
 
 /// Stores an element. An index can also be the name of a property, and then the general path has

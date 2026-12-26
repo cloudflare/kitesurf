@@ -80,6 +80,20 @@ pub(crate) fn add_computed(
     value: Value,
 ) -> Result<(), JsError> {
     let flags = PropertyFlags::DEFAULT;
+    if header.shape == ShapeId::DICT {
+        let raw = header.aux;
+        let dicts = &mut vm.heap.dicts;
+        let end = dicts.get_raw(raw).map_or(0, |dict| dict.slots().len());
+        let mut dict = dicts
+            .get_raw_mut_at(raw, end)
+            .ok_or_else(|| type_error("invalid dict"))?;
+        dict.append(atom, flags, value);
+        drop(dict);
+        if header.flags & FLAG_IS_PROTO != 0 {
+            vm.heap.shapes.bump_proto_for_object(id);
+        }
+        return Ok(());
+    }
     let next = if vm.installing_builtins {
         vm.heap.shapes.transition(header.shape, atom, flags)
     } else if header.flags & FLAG_IS_PROTO != 0 {
@@ -89,10 +103,43 @@ pub(crate) fn add_computed(
     };
     if next == ShapeId::DICT {
         dict_to_extend(vm, id)?.append(atom, flags, value);
-        bump_proto_if_needed(vm, id);
+        if header.flags & FLAG_IS_PROTO != 0 {
+            vm.heap.shapes.bump_proto_for_object(id);
+        }
         return Ok(());
     }
-    enter_shape(vm, id, next, value)
+    enter_shape_known(vm, id, header, next, value)
+}
+
+/// Stores a new property in `next`'s slot using the already-loaded header capacity and flags.
+/// Avoids re-reading the header in `write_own_slot` and `bump_proto_if_needed` on inline adds.
+#[inline(always)]
+fn enter_shape_known(
+    vm: &mut Vm,
+    id: ObjectId,
+    header: ObjHeader,
+    next: ShapeId,
+    value: Value,
+) -> Result<(), JsError> {
+    let offset = vm
+        .heap
+        .shapes
+        .shape(next)
+        .map_or(0, |shape| shape.last_slot().offset);
+    vm.heap.set_shape(id, next);
+    if offset < u16::from(header.inline_cap) {
+        if value.is_gc_managed() {
+            vm.heap.set_inline_value(id, offset as u8, value);
+        } else {
+            vm.heap.set_inline_primitive(id, offset as u8, value);
+        }
+    } else {
+        write_own_slot(vm, id, offset, value)?;
+    }
+    if header.flags & FLAG_IS_PROTO != 0 {
+        vm.heap.shapes.bump_proto_for_object(id);
+    }
+    Ok(())
 }
 
 /// Stores a new property in the slot that `next` has added for it.
