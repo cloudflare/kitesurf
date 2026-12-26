@@ -417,8 +417,10 @@ pub fn extract_box_shadows(
         radii_xy[index * 2] = radius.rx.max(0.0);
         radii_xy[index * 2 + 1] = radius.ry.max(0.0);
     }
+    let max = crate::DEFAULT_MAX_LAYERS as usize;
     shadows
         .iter()
+        .take(max)
         .map(|shadow: &BoxShadow| BoxShadowParams {
             rect: border_rect,
             radii: circular,
@@ -659,10 +661,17 @@ fn extract_backdrop_filters(cv: &ComputedValues, doc: &Document) -> Vec<FilterOp
 
 fn lower_filter_list(filters: &[Filter], cv: &ComputedValues, doc: &Document) -> Vec<FilterOp> {
     let current = current_color(cv);
-    let mut ops = Vec::with_capacity(filters.len());
+    let max = crate::DEFAULT_MAX_LAYERS as usize;
+    let mut ops = Vec::with_capacity(filters.len().min(max));
     for filter in filters {
+        if ops.len() >= max {
+            break;
+        }
         match filter {
-            Filter::Url(url) => push_reference_filter(url, doc, &mut ops),
+            Filter::Url(url) => {
+                push_reference_filter(url, doc, &mut ops);
+                ops.truncate(max);
+            }
             _ => ops.extend(convert_filters(filter, &current)),
         }
     }
@@ -901,35 +910,57 @@ fn split_simple_cycles(points: Vec<Point>) -> Vec<Vec<Point>> {
     cycles
 }
 
+const MAX_CLIP_PATH_POINTS: usize = 2048;
+
 fn normalize_evenodd(path: &mut BezPath) {
     let mut subpaths: Vec<Vec<Point>> = Vec::new();
     let mut current: Vec<Point> = Vec::new();
-    kurbo::flatten(path.elements().iter().copied(), 0.25, |el| match el {
-        PathEl::MoveTo(point) => {
-            if current.len() >= 3 {
-                subpaths.push(std::mem::take(&mut current));
-            } else {
-                current.clear();
-            }
-            current.push(point);
+    let mut total_points = 0usize;
+    let mut overflow = false;
+    kurbo::flatten(path.elements().iter().copied(), 0.25, |el| {
+        if overflow {
+            return;
         }
-        PathEl::LineTo(point) => {
-            let duplicate = current.last().is_some_and(|last| {
-                (last.x - point.x).abs() < 1e-9 && (last.y - point.y).abs() < 1e-9
-            });
-            if !duplicate {
+        match el {
+            PathEl::MoveTo(point) => {
+                if current.len() >= 3 {
+                    subpaths.push(std::mem::take(&mut current));
+                } else {
+                    current.clear();
+                }
+                if total_points >= MAX_CLIP_PATH_POINTS {
+                    overflow = true;
+                    return;
+                }
                 current.push(point);
+                total_points += 1;
             }
-        }
-        PathEl::ClosePath => {
-            if current.len() >= 3 {
-                subpaths.push(std::mem::take(&mut current));
-            } else {
-                current.clear();
+            PathEl::LineTo(point) => {
+                let duplicate = current.last().is_some_and(|last| {
+                    (last.x - point.x).abs() < 1e-9 && (last.y - point.y).abs() < 1e-9
+                });
+                if !duplicate {
+                    if total_points >= MAX_CLIP_PATH_POINTS {
+                        overflow = true;
+                        return;
+                    }
+                    current.push(point);
+                    total_points += 1;
+                }
             }
+            PathEl::ClosePath => {
+                if current.len() >= 3 {
+                    subpaths.push(std::mem::take(&mut current));
+                } else {
+                    current.clear();
+                }
+            }
+            _ => {}
         }
-        _ => {}
     });
+    if overflow {
+        return;
+    }
     if current.len() >= 3 {
         subpaths.push(current);
     }
@@ -2642,8 +2673,10 @@ pub fn extract_text_shadows(cv: &ComputedValues) -> Vec<TextShadowSpec> {
         return Vec::new();
     }
     let current = current_color(cv);
+    let max = crate::DEFAULT_MAX_LAYERS as usize;
     shadows
         .iter()
+        .take(max)
         .map(|shadow| TextShadowSpec {
             dx: shadow.horizontal.px(),
             dy: shadow.vertical.px(),
@@ -3468,5 +3501,78 @@ mod tests {
         assert_eq!(caret, Rgba8::new(255, 0, 0, 255));
         assert_close(metrics.0, 16.0);
         assert_close(metrics.1, 24.0);
+    }
+
+    #[test]
+    fn effect_and_shadow_lists_cap_at_default_max_layers() {
+        let cap = crate::DEFAULT_MAX_LAYERS as usize;
+        let filter_css = format!("filter: {};", vec!["blur(1px)"; cap + 32].join(" "));
+        let (doc, node) = style_of(&filter_css);
+        let filters = doc
+            .with_computed_style(node, |cv| extract_filters(cv, &doc))
+            .expect("computed style");
+        assert_eq!(filters.len(), cap);
+
+        let box_css = format!("box-shadow: {};", vec!["0 0 red"; cap + 32].join(", "));
+        let (doc, node) = style_of(&box_css);
+        let shadows = doc
+            .with_computed_style(node, |cv| {
+                extract_box_shadows(cv, PhysicalRect::default(), [CornerRadius::ZERO; 4])
+            })
+            .expect("computed style");
+        assert_eq!(shadows.len(), cap);
+
+        let text_css = format!("text-shadow: {};", vec!["0 0 red"; cap + 32].join(", "));
+        let (doc, node) = style_of(&text_css);
+        let text = doc
+            .with_computed_style(node, |cv| extract_text_shadows(cv))
+            .expect("computed style");
+        assert_eq!(text.len(), cap);
+
+        let mask_css = format!(
+            "mask-image: {};",
+            vec!["linear-gradient(red, blue)"; cap + 32].join(", ")
+        );
+        let (doc, node) = style_of(&mask_css);
+        let mask = doc
+            .with_computed_style(node, |cv| {
+                crate::effects_replaced::extract_mask_spec(
+                    cv,
+                    None,
+                    PhysicalRect::default(),
+                    PhysicalRect::default(),
+                    PhysicalRect::default(),
+                    [CornerRadius::ZERO; 4],
+                    PhysicalEdges::default(),
+                    PhysicalEdges::default(),
+                    None,
+                )
+            })
+            .expect("computed style");
+        assert_eq!(mask.expect("mask").layers.len(), cap);
+    }
+
+    #[test]
+    fn normalize_evenodd_caps_flattened_points() {
+        let mut simple = BezPath::new();
+        simple.move_to(Point::new(0.0, 0.0));
+        simple.line_to(Point::new(10.0, 0.0));
+        simple.line_to(Point::new(0.0, 10.0));
+        simple.close_path();
+        normalize_evenodd(&mut simple);
+        assert!(simple.elements().len() >= 4);
+        assert_eq!(simple.elements().last(), Some(&PathEl::ClosePath));
+
+        let mut large = BezPath::new();
+        large.move_to(Point::new(0.0, 0.0));
+        for index in 1..=MAX_CLIP_PATH_POINTS + 512 {
+            let x = (index % 97) as f64;
+            let y = (index % 53) as f64;
+            large.line_to(Point::new(x, y));
+        }
+        large.close_path();
+        let before = large.elements().len();
+        normalize_evenodd(&mut large);
+        assert_eq!(large.elements().len(), before);
     }
 }

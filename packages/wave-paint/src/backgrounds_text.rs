@@ -1616,6 +1616,33 @@ fn inline_effect_step(
     })
 }
 
+fn cached_inline_effect_step(
+    cache: &mut LineInlineCache,
+    doc: &Document,
+    id: NodeId,
+    candidate_rect: PhysicalRect,
+) -> Option<InlineEffectStep> {
+    if let Some(found) = cache
+        .terminal_steps
+        .get(&id)
+        .or_else(|| cache.steps.get(&id))
+    {
+        return Some(found.clone());
+    }
+    let step = inline_effect_step(doc, id, candidate_rect);
+    if let Some(found) = step.as_ref() {
+        match found {
+            InlineEffectStep::Apply(_) => {
+                cache.steps.insert(id, found.clone());
+            }
+            _ => {
+                cache.terminal_steps.insert(id, found.clone());
+            }
+        }
+    }
+    step
+}
+
 fn inline_effect_specs(
     ctx: &LinePaintContext<'_>,
     start_node: NodeId,
@@ -1658,26 +1685,7 @@ fn inline_effect_specs(
         let fixed =
             own.is_none() && (cache.decorations.contains_key(&id) || cache.line_rect.is_some());
         let step = if fixed {
-            if let Some(found) = cache
-                .terminal_steps
-                .get(&id)
-                .or_else(|| cache.steps.get(&id))
-            {
-                Some(found.clone())
-            } else {
-                let step = inline_effect_step(doc, id, candidate_rect);
-                if let Some(found) = step.as_ref() {
-                    match found {
-                        InlineEffectStep::Apply(_) => {
-                            cache.steps.insert(id, found.clone());
-                        }
-                        _ => {
-                            cache.terminal_steps.insert(id, found.clone());
-                        }
-                    }
-                }
-                step
-            }
+            cached_inline_effect_step(cache, doc, id, candidate_rect)
         } else {
             inline_effect_step(doc, id, candidate_rect)
         };
@@ -2806,10 +2814,10 @@ fn paint_text_run<S: PaintSink>(
                 // A skipped block's last cluster ends as a right-to-left run's chain ends it.
                 if rtl {
                     let cluster = glyph_at(block_end - 1).cluster;
-                    let mut first = block_end - 1;
-                    while first > 0 && glyph_at(first - 1).cluster == cluster {
-                        first -= 1;
-                    }
+                    let first = (0..block_end - 1)
+                        .rev()
+                        .find(|&i| glyph_at(i).cluster != cluster)
+                        .map_or(0, |i| i + 1);
                     let before = first.checked_sub(1).map(|i| glyph_at(i).cluster);
                     let end = before.filter(|&next| next > cluster).unwrap_or(se);
                     prev = Some((cluster, end.max(cluster)));
@@ -2908,7 +2916,8 @@ fn paint_text_run<S: PaintSink>(
     }
     if !style.shadows.is_empty() {
         let mut shadow_glyphs: Vec<PaintGlyph> = Vec::with_capacity(glyph_scratch.len());
-        for shadow in style.shadows.iter().rev() {
+        let shadow_count = style.shadows.len().min(crate::DEFAULT_MAX_LAYERS as usize);
+        for shadow in style.shadows[..shadow_count].iter().rev() {
             let color = shadow.color.with_opacity(style.opacity);
             if color.is_transparent() {
                 continue;

@@ -183,8 +183,16 @@ fn source_from_layer(layer: BackgroundLayer) -> Option<Source> {
     }
 }
 
+fn non_positive(value: f32) -> bool {
+    !value.is_finite() || value <= 0.0
+}
+
+fn valid_rect(rect: PhysicalRect) -> bool {
+    rect.width.is_finite() && rect.height.is_finite() && rect.width > 0.0 && rect.height > 0.0
+}
+
 fn paint_sub<S: PaintSink>(sink: &mut S, source: &Source, src: PhysicalRect, dst: PhysicalRect) {
-    if src.width <= 0.0 || src.height <= 0.0 || dst.width <= 0.0 || dst.height <= 0.0 {
+    if !valid_rect(src) || !valid_rect(dst) {
         return;
     }
     let sx = dst.width / src.width;
@@ -279,7 +287,7 @@ impl Tiles {
 }
 
 fn tile_axis(mode: RepeatMode, start: f32, length: f32, natural: f32) -> Tiles {
-    if length <= 0.0 {
+    if non_positive(length) {
         return Tiles {
             start,
             step: 0.0,
@@ -287,7 +295,7 @@ fn tile_axis(mode: RepeatMode, start: f32, length: f32, natural: f32) -> Tiles {
             count: 0,
         };
     }
-    if natural <= 0.0 {
+    if non_positive(natural) {
         return Tiles::single(start, length);
     }
     match mode {
@@ -337,7 +345,7 @@ fn paint_piece<S: PaintSink>(
     modes: [RepeatMode; 2],
     scale: [f32; 2],
 ) {
-    if src.width <= 0.0 || src.height <= 0.0 || dst.width <= 0.0 || dst.height <= 0.0 {
+    if !valid_rect(src) || !valid_rect(dst) {
         return;
     }
     let natural = [src.width * scale[0], src.height * scale[1]];
@@ -393,7 +401,7 @@ pub fn paint_border_image<S: PaintSink>(
         bounds.width + out_left + out_right,
         bounds.height + out_top + out_bottom,
     );
-    if area.width <= 0.0 || area.height <= 0.0 {
+    if !valid_rect(area) {
         return false;
     }
     let current = crate::style_extract::current_color(cv);
@@ -406,7 +414,7 @@ pub fn paint_border_image<S: PaintSink>(
             else {
                 return false;
             };
-            if natural_width <= 0.0 || natural_height <= 0.0 {
+            if non_positive(natural_width) || non_positive(natural_height) {
                 return false;
             }
             (
@@ -557,8 +565,16 @@ fn paint_slices<S: PaintSink>(
             (sy1 - sb) - (sy0 + st),
         );
         let center_dst = rect(dxl, dyt, dxr - dxl, dyb - dyt);
-        let scale_x = if sl > 0.0 { wl / sl } else { ratio(wr, sr) };
-        let scale_y = if st > 0.0 { wt / st } else { ratio(wb, sb) };
+        let scale_x = if sl.is_finite() && sl > 0.0 {
+            wl / sl
+        } else {
+            ratio(wr, sr)
+        };
+        let scale_y = if st.is_finite() && st > 0.0 {
+            wt / st
+        } else {
+            ratio(wb, sb)
+        };
         paint_piece(
             sink,
             source,
@@ -567,5 +583,21 @@ fn paint_slices<S: PaintSink>(
             repeat,
             [scale_x, scale_y],
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{non_positive, tile_axis, RepeatMode};
+
+    #[test]
+    fn non_finite_axis_and_rects_are_rejected() {
+        assert!(non_positive(f32::NAN));
+        assert!(non_positive(f32::INFINITY));
+        assert!(non_positive(0.0));
+        assert!(!non_positive(1.0));
+        assert_eq!(tile_axis(RepeatMode::Repeat, 0.0, f32::NAN, 10.0).count, 0);
+        assert_eq!(tile_axis(RepeatMode::Repeat, 0.0, 100.0, f32::NAN).count, 1);
+        assert_eq!(tile_axis(RepeatMode::Repeat, 0.0, 100.0, 10.0).count, 10);
     }
 }

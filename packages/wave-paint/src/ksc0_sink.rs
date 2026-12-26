@@ -19,6 +19,26 @@ pub const HEADER_SIZE: usize = 40;
 
 const HEADER_MAGIC: [u8; 4] = *b"KSC0";
 const LAYER_CLIP_BOUND: f32 = 1.0e5;
+const MAX_KSC0_BYTES: usize = 64 * 1024 * 1024;
+const MAX_FILTER_BYTES: usize = 255 * 82 + 128;
+const MAX_GRADIENT_OP_BYTES: usize = 8192;
+
+macro_rules! require_room {
+    ($sink:ident, $bytes:expr) => {
+        if !$sink.has_room($bytes) {
+            return;
+        }
+    };
+}
+
+macro_rules! require_layer_room {
+    ($sink:ident, $bytes:expr) => {
+        if !$sink.has_room($bytes) {
+            $sink.skipped_layers += 1;
+            return;
+        }
+    };
+}
 const FORM_CONTROL_FONT_ID: u32 = 0;
 const ZERO_GRADIENT_STOP: GradientStop = GradientStop {
     offset: 0.0,
@@ -112,6 +132,7 @@ pub struct Ksc0Sink {
     resources: Vec<ResourceEntry>,
     resources_appended: bool,
     layer_depth: i32,
+    skipped_layers: i32,
     emit_parts: bool,
     transform_stack: Vec<[f64; 6]>,
     path_scratch: BezPath,
@@ -142,6 +163,7 @@ impl Ksc0Sink {
             resources: Vec::new(),
             resources_appended: false,
             layer_depth: 0,
+            skipped_layers: 0,
             emit_parts,
             transform_stack: Vec::with_capacity(8),
             path_scratch: BezPath::new(),
@@ -251,6 +273,7 @@ impl Ksc0Sink {
         self.resources.clear();
         self.resources_appended = false;
         self.layer_depth = 0;
+        self.skipped_layers = 0;
         self.emit_parts = emit_parts;
         self.transform_stack.clear();
         self.path_scratch.truncate(0);
@@ -287,8 +310,13 @@ impl Ksc0Sink {
             self.scene_flags |= SCENE_FLAG_UNBALANCED;
         }
         if !self.resources.is_empty() && !self.resources_appended {
-            self.resource_offset = self.buf.len() as u32;
-            self.append_resources();
+            let estimate = self.resources.iter().fold(4usize, |sum, entry| {
+                sum.saturating_add(24).saturating_add(entry.data.len())
+            });
+            if self.has_room(estimate) {
+                self.resource_offset = self.buf.len() as u32;
+                self.append_resources();
+            }
             self.resources_appended = true;
         }
         self.patch_u32(4, WIRE_VERSION);
@@ -338,6 +366,10 @@ impl Ksc0Sink {
         }
     }
 
+    fn has_room(&self, bytes: usize) -> bool {
+        fits_cap(self.buf.len(), bytes)
+    }
+
     fn init_buffer(&mut self) {
         self.buf.extend_from_slice(&HEADER_MAGIC);
         self.buf.resize(HEADER_SIZE, 0);
@@ -374,17 +406,18 @@ impl Ksc0Sink {
     }
 
     fn push_f32(&mut self, value: f32) {
-        self.buf.extend_from_slice(&value.to_le_bytes());
+        self.buf
+            .extend_from_slice(&sanitize_f32(value).to_le_bytes());
     }
 
     fn write_transform(&mut self, m: [f64; 6]) {
         let cur = [
-            m[0] as f32,
-            m[1] as f32,
-            m[2] as f32,
-            m[3] as f32,
-            m[4] as f32,
-            m[5] as f32,
+            sanitize_f32(m[0] as f32),
+            sanitize_f32(m[1] as f32),
+            sanitize_f32(m[2] as f32),
+            sanitize_f32(m[3] as f32),
+            sanitize_f32(m[4] as f32),
+            sanitize_f32(m[5] as f32),
         ];
         if cur == [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] {
             self.last_emitted_transform = Some(cur);
@@ -557,6 +590,7 @@ impl Ksc0Sink {
         stops: &[GradientStop],
         repeating: bool,
     ) {
+        require_room!(self, MAX_GRADIENT_OP_BYTES);
         let mut buffer = [ZERO_GRADIENT_STOP; MAX_GRADIENT_STOPS];
         let plan = plan_gradient_stops(stops, &mut buffer);
         let (draw_start, draw_end, stop_len) = match plan {
@@ -610,6 +644,7 @@ impl Ksc0Sink {
         stops: &[GradientStop],
         repeating: bool,
     ) {
+        require_room!(self, MAX_GRADIENT_OP_BYTES);
         let rx = radii[0].max(0.0);
         let ry = radii[1].max(0.0);
         let elliptical = rx > 0.0 && ry > 0.0 && (rx - ry).abs() > f32::EPSILON;
@@ -703,6 +738,7 @@ impl Ksc0Sink {
         stops: &[GradientStop],
         repeating: bool,
     ) {
+        require_room!(self, MAX_GRADIENT_OP_BYTES);
         let base = angle_deg.to_radians() - core::f32::consts::FRAC_PI_2;
         let mut buffer = [ZERO_GRADIENT_STOP; MAX_GRADIENT_STOPS];
         let (start_angle, end_angle, stop_len) = if repeating {
@@ -1050,7 +1086,15 @@ impl Ksc0Sink {
 
 impl PaintSink for Ksc0Sink {
     fn push_transform(&mut self, matrix: [f64; 6]) {
-        let next = multiply_affine(self.current_transform(), matrix);
+        let current = self.current_transform();
+        let multiplied = multiply_affine(current, matrix);
+        let next = if matrix.iter().all(|value| value.is_finite())
+            && multiplied.iter().all(|value| value.is_finite())
+        {
+            multiplied
+        } else {
+            current
+        };
         self.transform_stack.push(next);
     }
 
@@ -1059,6 +1103,7 @@ impl PaintSink for Ksc0Sink {
     }
 
     fn push_clip(&mut self, clip: ClipShape) {
+        require_layer_room!(self, 128);
         if matches!(clip, ClipShape::Rect(_)) {
             self.buf.push(TAG_RECT_CLIP);
         }
@@ -1071,6 +1116,10 @@ impl PaintSink for Ksc0Sink {
     }
 
     fn pop_clip(&mut self) {
+        if self.skipped_layers > 0 {
+            self.skipped_layers -= 1;
+            return;
+        }
         self.buf.push(TAG_POP_LAYER);
         self.op_count = self.op_count.saturating_add(1);
         self.layer_depth -= 1;
@@ -1089,7 +1138,7 @@ impl PaintSink for Ksc0Sink {
     }
 
     fn push_layer_filter(&mut self, filters: &[FilterOp]) {
-        if filters.is_empty() {
+        if filters.is_empty() || !self.has_room(MAX_FILTER_BYTES) {
             return;
         }
         self.scene_flags |= SCENE_FLAG_HAS_FILTER;
@@ -1098,6 +1147,7 @@ impl PaintSink for Ksc0Sink {
     }
 
     fn push_layer(&mut self, blend: BlendModeKind, alpha: f32, clip: Option<ClipShape>) {
+        require_layer_room!(self, 128);
         if blend != BlendModeKind::Normal {
             self.scene_flags |= SCENE_FLAG_NON_SOURCE_OVER;
         }
@@ -1121,12 +1171,17 @@ impl PaintSink for Ksc0Sink {
     }
 
     fn pop_layer(&mut self) {
+        if self.skipped_layers > 0 {
+            self.skipped_layers -= 1;
+            return;
+        }
         self.buf.push(TAG_POP_LAYER);
         self.op_count = self.op_count.saturating_add(1);
         self.layer_depth -= 1;
     }
 
     fn push_backdrop_filter(&mut self, clip: ClipShape, filters: &[FilterOp]) {
+        require_layer_room!(self, MAX_FILTER_BYTES);
         if !filters.is_empty() {
             self.scene_flags |= SCENE_FLAG_HAS_FILTER;
             self.buf.push(TAG_BACKDROP_FILTER);
@@ -1152,6 +1207,7 @@ impl PaintSink for Ksc0Sink {
     }
 
     fn fill_rect(&mut self, rect: PhysicalRect, color: Rgba8) {
+        require_room!(self, 128);
         let m = self.current_transform();
         self.buf.push(TAG_FILL);
         self.buf.push(0);
@@ -1168,6 +1224,7 @@ impl PaintSink for Ksc0Sink {
             self.fill_rect(rect, color);
             return;
         }
+        require_room!(self, 128);
         self.write_rounded_path(rect, radii);
         self.begin_fill(color);
         write_path(&mut self.buf, &self.path_scratch);
@@ -1175,6 +1232,7 @@ impl PaintSink for Ksc0Sink {
     }
 
     fn stroke_rect(&mut self, rect: PhysicalRect, width: f32, color: Rgba8) {
+        require_room!(self, 128);
         let m = self.current_transform();
         self.buf.push(TAG_STROKE);
         self.push_f32(width);
@@ -1191,12 +1249,14 @@ impl PaintSink for Ksc0Sink {
     }
 
     fn fill_path(&mut self, path: &BezPath, color: Rgba8) {
+        require_room!(self, 128);
         self.begin_fill(color);
         write_path(&mut self.buf, path);
         self.op_count = self.op_count.saturating_add(1);
     }
 
     fn stroke_path(&mut self, path: &BezPath, width: f32, color: Rgba8) {
+        require_room!(self, 128);
         let m = self.current_transform();
         self.buf.push(TAG_STROKE);
         self.push_f32(width);
@@ -1213,6 +1273,7 @@ impl PaintSink for Ksc0Sink {
     }
 
     fn draw_box_shadow(&mut self, shadow: BoxShadowParams) {
+        require_room!(self, 256);
         let m = self.current_transform();
         self.buf.push(TAG_BOX_SHADOW);
         self.write_transform(m);
@@ -1250,6 +1311,11 @@ impl PaintSink for Ksc0Sink {
             .glyphs
             .iter()
             .all(|g| g.glyph_id <= u16::MAX as u32 && (g.y - run.baseline_y).abs() <= 1e-3);
+        let glyph_bytes = if can_compact { 6 } else { 12 };
+        require_room!(
+            self,
+            64usize.saturating_add(run.glyphs.len().saturating_mul(glyph_bytes))
+        );
         if can_compact {
             self.buf.push(TAG_GLYPH_RUN_COMPACT);
             self.push_u32(run.font_id);
@@ -1300,6 +1366,7 @@ impl PaintSink for Ksc0Sink {
         if self.draw_form_control_glyphs(text, x, baseline_y, height, color) {
             return;
         }
+        require_room!(self, 128usize.saturating_add(bytes.len()));
         let m = self.current_transform();
         self.buf.push(TAG_TEXT_RUN);
         self.push_u32(FORM_CONTROL_FONT_ID);
@@ -1377,6 +1444,7 @@ impl PaintSink for Ksc0Sink {
     }
 
     fn draw_image_ref(&mut self, rect: PhysicalRect, image_hash: u64) {
+        require_room!(self, 128);
         let m = self.current_transform();
         self.buf.push(TAG_FILL);
         self.buf.push(0);
@@ -1391,6 +1459,10 @@ impl PaintSink for Ksc0Sink {
 
     fn begin_part(&mut self, node: NodeId, part: PaintPartKind) {
         if !self.emit_parts {
+            return;
+        }
+        if !self.has_room(34) {
+            self.part_markers.push(false);
             return;
         }
         let Some(code) = part_kind_to_scene_code(part) else {
@@ -1489,35 +1561,59 @@ fn to_q3(value: f32) -> i16 {
     (value * Q3_SCALE).round() as i16
 }
 
+fn fits_cap(len: usize, extra: usize) -> bool {
+    len.saturating_add(extra) <= MAX_KSC0_BYTES
+}
+
+fn sanitize_f32(value: f32) -> f32 {
+    if value.is_finite() {
+        value
+    } else {
+        0.0
+    }
+}
+
+fn push_path_point(buf: &mut Vec<u8>, x: f64, y: f64) {
+    buf.extend_from_slice(&sanitize_f32(x as f32).to_le_bytes());
+    buf.extend_from_slice(&sanitize_f32(y as f32).to_le_bytes());
+}
+
 fn write_path(buf: &mut Vec<u8>, path: &BezPath) {
+    if buf.len().saturating_add(2) > MAX_KSC0_BYTES {
+        return;
+    }
     buf.push(PATH_PREC_F32);
+    let mut remaining = MAX_KSC0_BYTES.saturating_sub(buf.len()).saturating_sub(1);
     for el in path.elements() {
+        let needed = match *el {
+            PathEl::MoveTo(_) | PathEl::LineTo(_) => 9,
+            PathEl::QuadTo(_, _) => 17,
+            PathEl::CurveTo(_, _, _) => 25,
+            PathEl::ClosePath => 1,
+        };
+        if needed > remaining {
+            break;
+        }
+        remaining -= needed;
         match *el {
             PathEl::MoveTo(p) => {
                 buf.push(PATH_MOVE);
-                buf.extend_from_slice(&(p.x as f32).to_le_bytes());
-                buf.extend_from_slice(&(p.y as f32).to_le_bytes());
+                push_path_point(buf, p.x, p.y);
             }
             PathEl::LineTo(p) => {
                 buf.push(PATH_LINE);
-                buf.extend_from_slice(&(p.x as f32).to_le_bytes());
-                buf.extend_from_slice(&(p.y as f32).to_le_bytes());
+                push_path_point(buf, p.x, p.y);
             }
             PathEl::QuadTo(p1, p2) => {
                 buf.push(PATH_QUAD);
-                buf.extend_from_slice(&(p1.x as f32).to_le_bytes());
-                buf.extend_from_slice(&(p1.y as f32).to_le_bytes());
-                buf.extend_from_slice(&(p2.x as f32).to_le_bytes());
-                buf.extend_from_slice(&(p2.y as f32).to_le_bytes());
+                push_path_point(buf, p1.x, p1.y);
+                push_path_point(buf, p2.x, p2.y);
             }
             PathEl::CurveTo(p1, p2, p3) => {
                 buf.push(PATH_CURVE);
-                buf.extend_from_slice(&(p1.x as f32).to_le_bytes());
-                buf.extend_from_slice(&(p1.y as f32).to_le_bytes());
-                buf.extend_from_slice(&(p2.x as f32).to_le_bytes());
-                buf.extend_from_slice(&(p2.y as f32).to_le_bytes());
-                buf.extend_from_slice(&(p3.x as f32).to_le_bytes());
-                buf.extend_from_slice(&(p3.y as f32).to_le_bytes());
+                push_path_point(buf, p1.x, p1.y);
+                push_path_point(buf, p2.x, p2.y);
+                push_path_point(buf, p3.x, p3.y);
             }
             PathEl::ClosePath => buf.push(PATH_CLOSE),
         }
@@ -2267,5 +2363,41 @@ mod tests {
         sink.reset(320, 240, false);
         assert_eq!(sink.buf.capacity(), cap);
         assert_eq!(sink.op_count(), 0);
+    }
+
+    #[test]
+    fn non_finite_floats_are_sanitized_before_encoding() {
+        let mut sink = Ksc0Sink::new(100, 100, false);
+        sink.push_f32(f32::NAN);
+        sink.push_f32(f32::INFINITY);
+        sink.push_f32(f32::NEG_INFINITY);
+        assert_eq!(&sink.buf[sink.buf.len() - 12..], &[0u8; 12]);
+        let mut path = BezPath::new();
+        path.move_to((f64::NAN, f64::INFINITY));
+        path.line_to((4.0, 5.0));
+        let mut out = Vec::new();
+        write_path(&mut out, &path);
+        assert_eq!(out[0], PATH_PREC_F32);
+        assert_eq!(out[1], PATH_MOVE);
+        assert_eq!(&out[2..10], &[0u8; 8]);
+        assert_eq!(out[10], PATH_LINE);
+        assert_eq!(f32::from_le_bytes(out[11..15].try_into().unwrap()), 4.0);
+        assert_eq!(f32::from_le_bytes(out[15..19].try_into().unwrap()), 5.0);
+        assert_eq!(out[19], PATH_END);
+        sink.push_transform([f64::NAN, 0.0, 0.0, 1.0, f64::INFINITY, 0.0]);
+        assert!(sink
+            .current_transform()
+            .iter()
+            .all(|value| value.is_finite()));
+        let bytes = sink.finish();
+        assert!(bytes.len() <= MAX_KSC0_BYTES);
+    }
+
+    #[test]
+    fn buffer_cap_guard_rejects_growth_past_limit() {
+        assert!(fits_cap(MAX_KSC0_BYTES - 1, 1));
+        assert!(!fits_cap(MAX_KSC0_BYTES, 1));
+        assert!(!fits_cap(MAX_KSC0_BYTES - 10, 11));
+        assert!(!fits_cap(usize::MAX, 1));
     }
 }

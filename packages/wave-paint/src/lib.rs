@@ -1496,13 +1496,14 @@ fn paint_fragment_entry<S: PaintSink>(
             borders_shadows::OutsetShadowClip::ToBorderShape
         };
         let outset: Vec<_> = shadows.iter().copied().filter(|s| !s.inset).collect();
-        borders_shadows::paint_box_shadows(
+        borders_shadows::paint_box_shadows_with_budget(
             sink,
             bounds,
             circular_radii,
             corner_shapes,
             &outset,
             outset_shadow_clip,
+            work_budget,
         );
     }
     if let Some(cv) = style.filter(|cv| !suppress_empty_table && style_extract::has_background(cv))
@@ -1607,13 +1608,14 @@ fn paint_fragment_entry<S: PaintSink>(
         for shadow in &mut inset {
             shadow.radii_xy = radii_xy;
         }
-        borders_shadows::paint_box_shadows(
+        borders_shadows::paint_box_shadows_with_budget(
             sink,
             padding_abs,
             padding_circular,
             corner_shapes,
             &inset,
             borders_shadows::OutsetShadowClip::ToBorderShape,
+            work_budget,
         );
     }
     let grid_piece = grid_child_id.unwrap_or(fragment);
@@ -1695,10 +1697,10 @@ fn paint_fragment_entry<S: PaintSink>(
                     );
                     area.extend(hole.reverse_subpaths().elements().iter().copied());
                     sink.push_clip(ClipShape::Path(area));
-                    borders_shadows::paint_borders(sink, bounds, &spec);
+                    borders_shadows::paint_borders_with_budget(sink, bounds, &spec, work_budget);
                     sink.pop_clip();
                 } else {
-                    borders_shadows::paint_borders(sink, bounds, &spec);
+                    borders_shadows::paint_borders_with_budget(sink, bounds, &spec, work_budget);
                 }
                 if node.is_some() {
                     sink.end_part();

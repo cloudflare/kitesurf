@@ -499,7 +499,7 @@ const LUMINANCE_TO_ALPHA: [f32; 20] = [
 
 /// Paint a resolved CSS mask over the element content already in `sink`.
 pub fn paint_mask_layers<S: MaskPaintSink>(sink: &mut S, mask: &MaskSpec) {
-    let count = mask.layers.len();
+    let count = mask.layers.len().min(crate::DEFAULT_MAX_LAYERS as usize);
     if count == 0 {
         return;
     }
@@ -587,8 +587,11 @@ fn extract_mask_layers(
 ) -> Option<MaskSpec> {
     let svg = cv.get_svg();
     let current = cv.get_inherited_text().color;
-    let mut layers = Vec::with_capacity(svg.mask_image.0.len());
-    for (index, image) in svg.mask_image.0.iter().enumerate() {
+    let max_layers = crate::DEFAULT_MAX_LAYERS as usize;
+    let images = &svg.mask_image.0;
+    let count = images.len().min(max_layers);
+    let mut layers = Vec::with_capacity(count);
+    for (index, image) in images.iter().take(count).enumerate() {
         let natural = mask_image_natural(image, node, provider);
         let geometry = mask_layer_geometry(
             cv,
@@ -1275,6 +1278,7 @@ mod tests {
             s.layer_clips.push(clip);
         };
         pop_layer() => |s| { s.ops.push("/layer"); };
+        push_layer_filter(_filters: &[FilterOp]) => |s| { s.ops.push("filter"); };
         push_backdrop_filter(_clip: ClipShape, _filters: &[FilterOp]) => |s| {
             s.ops.push("backdrop");
         };
@@ -1410,6 +1414,7 @@ mod tests {
             [
                 "transform",
                 "clip",
+                "filter",
                 "layer",
                 "backdrop",
                 "/backdrop",
@@ -1438,7 +1443,7 @@ mod tests {
         let mut sink = RecordingSink::default();
         let mut budget = 4;
         push_effects(&mut sink, &spec, &mut budget);
-        assert_eq!(sink.ops, ["layer"]);
+        assert_eq!(sink.ops, ["filter", "layer"]);
         assert_eq!(sink.layer, Some((BlendModeKind::Multiply, 0.5)));
     }
 
@@ -1456,12 +1461,12 @@ mod tests {
         assert_eq!(sink.layer, Some((BlendModeKind::Normal, 0.25)));
         let inner = push_effects(&mut sink, &spec, &mut budget);
         assert_eq!(budget, 0);
-        assert_eq!(sink.ops, ["layer"]);
+        assert_eq!(sink.ops, ["filter", "layer"]);
         pop_effects(&mut sink, inner, &mut budget);
         assert_eq!(budget, 0);
         pop_effects(&mut sink, outer, &mut budget);
         assert_eq!(budget, 1);
-        assert_eq!(sink.ops, ["layer", "/layer"]);
+        assert_eq!(sink.ops, ["filter", "layer", "/layer"]);
 
         let identity_filter_spec = EffectLayerSpec {
             filters: vec![FilterOp::ColorMatrix(identity_color_matrix())],
@@ -1767,12 +1772,38 @@ mod tests {
             [
                 "mask-alpha",
                 "mask-add",
+                "filter",
                 "layer",
                 "/layer",
                 "/layer",
                 "/clip"
             ]
         );
+    }
+
+    #[test]
+    fn paint_mask_layers_caps_layer_count() {
+        let clip = ClipShape::Rect(rect(0.0, 0.0, 10.0, 10.0));
+        let layer = MaskLayerSpec {
+            clip: clip.clone(),
+            clip_rect: rect(0.0, 0.0, 10.0, 10.0),
+            mode: MaskModeKind::Alpha,
+            composite: MaskCompositeKind::Add,
+            source: None,
+        };
+        let mask = MaskSpec {
+            clip,
+            border_rect: rect(0.0, 0.0, 10.0, 10.0),
+            layers: vec![layer; crate::DEFAULT_MAX_LAYERS as usize + 32],
+        };
+        let mut sink = RecordingSink::default();
+        paint_mask_layers(&mut sink, &mask);
+        let capped = crate::DEFAULT_MAX_LAYERS as usize;
+        assert_eq!(
+            sink.ops.iter().filter(|op| **op == "mask-add").count(),
+            capped
+        );
+        assert_eq!(sink.ops.len(), capped * 2 + 2);
     }
 
     #[test]
