@@ -11,6 +11,8 @@ pub mod basic;
 pub mod containment;
 pub mod fonts;
 pub mod interface;
+pub mod motion;
+pub mod shapes;
 pub mod svg;
 pub mod syntax;
 pub mod text;
@@ -63,6 +65,8 @@ pub static FAMILIES: &[&[ExtRow]] = &[
     containment::ROWS,
     fonts::ROWS,
     interface::ROWS,
+    motion::ROWS,
+    shapes::ROWS,
     svg::ROWS,
     text::ROWS,
     transforms::ROWS,

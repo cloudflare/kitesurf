@@ -7,6 +7,7 @@
 use super::syntax::{ComponentKind, ExtCtx, Input, Syntax};
 use super::value::{ExtValue, Sep};
 use super::{parse_part, ExtRow, LENGTH_PCT};
+use crate::computed::shapes::parse_d_path;
 use crate::computed::StylePool;
 use crate::properties::PropertyId;
 use crate::syntax::tokenizer::unescape_css;
@@ -15,6 +16,31 @@ const NONNEG_LENGTH_PCT: Syntax = Syntax::LengthPct { min: 0.0 };
 const FILL_RULE: Syntax = Syntax::Keywords(&["nonzero", "evenodd"]);
 const COLOR_INTERPOLATION: Syntax = Syntax::Keywords(&["auto", "srgb", "linearrgb"]);
 const URL_OR_NONE: Syntax = Syntax::OneOf(&[Syntax::Keywords(&["none"]), Syntax::Url]);
+const STRING: Syntax = Syntax::Str;
+static D_PATH: Syntax = Syntax::Custom(parse_d);
+
+fn parse_d(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
+    let component = input.next_component()?;
+    if component.kind() == ComponentKind::Ident
+        && unescape_css(component.text()).eq_ignore_ascii_case("none")
+    {
+        return Some(ExtValue::Keyword("none"));
+    }
+    if component.kind() != ComponentKind::Function
+        || !unescape_css(component.name()).eq_ignore_ascii_case("path")
+    {
+        return None;
+    }
+    let mut inner = input.enter(component)?;
+    let ExtValue::Str(text) = parse_part(&STRING, &mut inner, pool, ctx)? else {
+        return None;
+    };
+    if inner.peek().is_some() {
+        return None;
+    }
+    let commands = parse_d_path(&text, ctx.limits.max_tokens.min(4096))?;
+    Some(ExtValue::DPath(commands.into_boxed_slice()))
+}
 
 /// `Opacity` parses a number or percentage; computed value is clamped to [0, 1].
 fn opacity_number(value: ExtValue) -> Option<ExtValue> {
@@ -176,6 +202,11 @@ pub static ROWS: &[ExtRow] = &[
         id: PropertyId::Cx,
         initial: "0px",
         syntax: &LENGTH_PCT,
+    },
+    ExtRow {
+        id: PropertyId::D,
+        initial: "none",
+        syntax: &D_PATH,
     },
     ExtRow {
         id: PropertyId::Cy,

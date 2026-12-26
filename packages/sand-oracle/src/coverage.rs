@@ -434,7 +434,7 @@ mod tests {
     fn classifies_each_property_status() {
         assert_eq!(
             run(
-                r#"{"file":"a","kind":"valid","property":"shape-outside","value":"margin-box","body":"<div>x</div>"}"#
+                r#"{"file":"a","kind":"valid","property":"alignment-baseline","value":"middle","body":"<div>x</div>"}"#
             ),
             Status::Missing
         );

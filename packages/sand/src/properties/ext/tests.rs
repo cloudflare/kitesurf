@@ -301,3 +301,132 @@ fn equal_values_hash_equal_with_canonical_zero() {
     }
     assert_ne!(list0(Sep::Comma), list0(Sep::Space));
 }
+
+fn row_syntax(id: crate::properties::PropertyId) -> &'static Syntax {
+    super::row(id).expect("ext row").syntax
+}
+
+#[test]
+fn shape_outside_matches_stylo_and_wpt() {
+    // Stylo values/generics/basic_shape.rs GenericShapeOutside ToCss and WPT
+    // css-shapes/parsing/shape-outside-computed.html, shape-outside-valid-position.html.
+    let syntax = row_syntax(crate::properties::PropertyId::ShapeOutside);
+    let cases = [
+        ("none", "none"),
+        ("padding-box", "padding-box"),
+        ("circle() margin-box", "circle()"),
+        ("circle(1px) border-box", "circle(1px) border-box"),
+        ("circle(4% at top right)", "circle(4% at 100% 0%)"),
+        ("circle(at 10%)", "circle(at 10% 50%)"),
+        (
+            "ellipse(farthest-side 20px at center top)",
+            "ellipse(farthest-side 20px at 50% 0%)",
+        ),
+        ("inset(0px round 0 1px)", "inset(0px round 0px 1px)"),
+        (
+            "rect(0 100% 200px 4em)",
+            "inset(0px 0% calc(100% - 200px) 64px)",
+        ),
+        ("path('M0,0L100,0Z')", "path(\"M 0 0 L 100 0 Z\")"),
+        ("image(red)", "image(rgb(255, 0, 0))"),
+        (
+            "linear-gradient(45deg, red calc(25% + 10px), blue 80%)",
+            "linear-gradient(45deg, rgb(255, 0, 0) calc(25% + 10px), rgb(0, 0, 255) 80%)",
+        ),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(
+            write_text(syntax, input).as_deref(),
+            Some(expected),
+            "{input}"
+        );
+    }
+    // Stylo AllowedBasicShapes::SHAPE_OUTSIDE excludes shape(); ShapeBox has no fill-box.
+    for input in [
+        "shape(from 0px 0px, line to 10px 10px)",
+        "fill-box",
+        "circle(1px) margin-box padding-box",
+    ] {
+        assert_eq!(value(syntax, input), None, "{input}");
+    }
+}
+
+#[test]
+fn offset_path_matches_stylo_and_wpt() {
+    // Stylo values/generics/motion.rs OffsetPath and RayFunction ToCss, WPT
+    // css-motion/parsing/offset-path-computed.html and shape-outside-computed.html.
+    let syntax = row_syntax(crate::properties::PropertyId::OffsetPath);
+    let cases = [
+        ("none", "none"),
+        ("border-box", "border-box"),
+        (
+            "circle(4% at top right) border-box",
+            "circle(4% at 100% 0%)",
+        ),
+        ("circle(closest-side)", "circle()"),
+        (
+            "content-box ellipse(50% 60% at 50% 50%)",
+            "ellipse(50% 60% at 50% 50%) content-box",
+        ),
+        (
+            "ray(0.25turn closest-corner contain)",
+            "ray(90deg closest-corner contain)",
+        ),
+        (
+            "ray(0deg at center center contain)",
+            "ray(0deg contain at 50% 50%)",
+        ),
+        ("ray(200grad farthest-side)", "ray(180deg farthest-side)"),
+        ("ray(-720deg sides)", "ray(-720deg sides)"),
+        ("ray(0rad closest-side)", "ray(0deg)"),
+        ("rect(0px 100% auto 4em round 0)", "inset(0px 0% 0% 64px)"),
+        (
+            "xywh(0 1% 2px 3em)",
+            "inset(1% calc(100% - 2px) calc(99% - 48px) 0px)",
+        ),
+        (
+            "path(\"m 10 20 l 20 30 Z l 50 60 Z\")",
+            "path(\"m 10 20 l 20 30 Z l 50 60 Z\")",
+        ),
+        (
+            "shape(from 0px 0px, line to 10px 10px)",
+            "shape(from 0px 0px, line to 10px 10px)",
+        ),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(
+            write_text(syntax, input).as_deref(),
+            Some(expected),
+            "{input}"
+        );
+    }
+    // CoordBox excludes margin-box; ShapeType::Outline rejects fill-rule.
+    for input in ["margin-box", "path(evenodd, 'M0,0L1,1')", "none circle()"] {
+        assert_eq!(value(syntax, input), None, "{input}");
+    }
+}
+
+#[test]
+fn d_property_matches_stylo() {
+    // Stylo values/specified/svg.rs DProperty and svg_path.rs SVGPathData ToCss.
+    let syntax = row_syntax(crate::properties::PropertyId::D);
+    let cases = [
+        ("none", "none"),
+        ("path('M0,0L100,0Z')", "path(\"M 0 0 L 100 0 Z\")"),
+        ("path('')", "path(\"\")"),
+        (
+            "path('m10,10h80v80h-80z')",
+            "path(\"m 10 10 h 80 v 80 h -80 Z\")",
+        ),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(
+            write_text(syntax, input).as_deref(),
+            Some(expected),
+            "{input}"
+        );
+    }
+    for input in ["'M0,0L100,0Z'", "path('M0,0L')", "path('L0,0')"] {
+        assert_eq!(value(syntax, input), None, "{input}");
+    }
+}

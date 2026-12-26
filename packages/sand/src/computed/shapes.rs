@@ -4,10 +4,12 @@
 
 //! Basic shapes, positions, clip-path, shape() and path() parsing and writing.
 
+use std::hash::{Hash, Hasher};
+
 use smallvec::SmallVec;
 use super::serialize::{fmt_num, write_length};
 use super::svg_path::{parse_svg_path, write_svg_path};
-use crate::computed::types::LengthPct;
+use crate::computed::types::{FieldOps, LengthPct};
 use crate::computed::StylePool;
 use crate::limits::StyleLimits;
 use crate::values::calc::{
@@ -193,6 +195,36 @@ pub enum ClipPathSpec {
     Box(GeometryBox), Url(String),
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShapeOutsideShape {
+    pub shape: ClipPathSpec,
+    pub box_: GeometryBox,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RayValue {
+    pub angle: f32,
+    pub size: RaySize,
+    pub contain: bool,
+    pub position: Option<(LengthPct, LengthPct)>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RaySize {
+    ClosestSide,
+    ClosestCorner,
+    FarthestSide,
+    FarthestCorner,
+    Sides,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum OffsetPathValue {
+    Ray(RayValue, GeometryBox),
+    Shape(ClipPathSpec, GeometryBox),
+    Url(String, GeometryBox),
+}
+
 #[derive(Clone, Copy)]
 struct Env<'a>(&'a EvalContext, &'a StyleLimits);
 
@@ -215,7 +247,12 @@ fn hundred_minus(values: &[LengthPct], pool: &mut StylePool) -> LengthPct {
             }
         }
     }
-    if exprs.is_empty() { return simplify_length(px, pct); }
+    if exprs.is_empty() {
+        if px == 0.0 && pct == 0.0 && values.iter().any(|v| matches!(v, LengthPct::Pct(_) | LengthPct::Calc { .. })) {
+            return LengthPct::Pct(0.0);
+        }
+        return simplify_length(px, pct);
+    }
     let mut parts = vec![CalcNode::Linear { px, pct }];
     parts.extend(exprs);
     LengthPct::Expr(pool.intern_calc_expr(CalcNode::Sum(parts)))
@@ -281,12 +318,33 @@ pub fn parse_geometry_box(input: &str) -> Option<GeometryBox> {
 }
 
 #[rustfmt::skip]
-pub fn write_geometry_box(value: GeometryBox, out: &mut String) {
-    out.push_str(match value {
+pub fn geometry_box_keyword(value: GeometryBox) -> &'static str {
+    match value {
         GeometryBox::FillBox => "fill-box", GeometryBox::StrokeBox => "stroke-box", GeometryBox::ViewBox => "view-box",
         GeometryBox::MarginBox => "margin-box", GeometryBox::BorderBox => "border-box",
         GeometryBox::PaddingBox => "padding-box", GeometryBox::ContentBox => "content-box",
-    });
+    }
+}
+
+#[rustfmt::skip]
+pub fn write_geometry_box(value: GeometryBox, out: &mut String) {
+    out.push_str(geometry_box_keyword(value));
+}
+
+#[rustfmt::skip]
+pub fn parse_shape_box(token: &str) -> Option<GeometryBox> {
+    match parse_geometry_box(token)? {
+        b @ (GeometryBox::MarginBox | GeometryBox::BorderBox | GeometryBox::PaddingBox | GeometryBox::ContentBox) => Some(b),
+        _ => None,
+    }
+}
+
+#[rustfmt::skip]
+pub fn parse_coord_box(token: &str) -> Option<GeometryBox> {
+    match parse_geometry_box(token)? {
+        GeometryBox::MarginBox => None,
+        other => Some(other),
+    }
 }
 
 #[rustfmt::skip]
@@ -331,8 +389,25 @@ pub fn parse_basic_shape(input: &str, ctx: &EvalContext, limits: &StyleLimits, p
 type ShapeParser = fn(&str, &Env, &mut StylePool) -> Option<ClipPathSpec>;
 
 #[rustfmt::skip]
+fn has_fill_rule_prefix(args: &str) -> bool {
+    let trimmed = args.trim_ascii_start();
+    ["evenodd", "nonzero"].into_iter().any(|word| {
+        trimmed.get(..word.len()).is_some_and(|head| head.eq_ignore_ascii_case(word))
+            && trimmed.as_bytes().get(word.len()).is_some_and(|b| b.is_ascii_whitespace() || *b == b',')
+    })
+}
+
+#[rustfmt::skip]
 fn parse_basic_shape_token(token: &str, env: &Env, pool: &mut StylePool) -> Option<ClipPathSpec> {
+    parse_basic_shape_token_mode(token, env, pool, true, false)
+}
+
+#[rustfmt::skip]
+fn parse_basic_shape_token_mode(token: &str, env: &Env, pool: &mut StylePool, allow_shape: bool, outline: bool) -> Option<ClipPathSpec> {
     let (name, args) = function(token)?;
+    if !allow_shape && name.eq_ignore_ascii_case("shape") { return None; }
+    let fill_rule = name.eq_ignore_ascii_case("polygon") || name.eq_ignore_ascii_case("path") || name.eq_ignore_ascii_case("shape");
+    if outline && fill_rule && has_fill_rule_prefix(args) { return None; }
     let parsers: [(&str, ShapeParser); 8] = [
         ("inset", inset), ("xywh", xywh), ("rect", rect), ("circle", circle),
         ("ellipse", ellipse), ("polygon", polygon), ("path", path_shape), ("shape", shape),
@@ -341,6 +416,95 @@ fn parse_basic_shape_token(token: &str, env: &Env, pool: &mut StylePool) -> Opti
         if name.eq_ignore_ascii_case(word) { return parser(args, env, pool); }
     }
     None
+}
+
+#[rustfmt::skip]
+pub fn parse_shape_outside_shape(input: &str, ctx: &EvalContext, limits: &StyleLimits, pool: &mut StylePool) -> Option<ShapeOutsideShape> {
+    let env = Env(ctx, limits);
+    let (mut shape, mut box_) = (None, None);
+    for token in clip_tokens(input.trim_ascii(), limits)? {
+        if shape.is_none() {
+            if let Some(spec) = parse_basic_shape_token_mode(token, &env, pool, false, false) { shape = Some(spec); continue; }
+        }
+        if box_.is_none() {
+            if let Some(value) = parse_shape_box(token) { box_ = Some(value); continue; }
+        }
+        return None;
+    }
+    Some(ShapeOutsideShape { shape: shape?, box_: box_.unwrap_or(GeometryBox::MarginBox) })
+}
+
+#[rustfmt::skip]
+pub fn parse_d_path(input: &str, limit: usize) -> Option<Vec<ShapeCommand>> {
+    parse_svg_path(input, limit)
+}
+
+enum OffsetPathFunction {
+    Ray(RayValue),
+    Shape(ClipPathSpec),
+    Url(String),
+}
+
+#[rustfmt::skip]
+fn parse_ray_size(token: &str) -> Option<RaySize> {
+    [("closest-side", RaySize::ClosestSide), ("closest-corner", RaySize::ClosestCorner),
+     ("farthest-side", RaySize::FarthestSide), ("farthest-corner", RaySize::FarthestCorner),
+     ("sides", RaySize::Sides)]
+        .into_iter().find_map(|(name, value)| token.eq_ignore_ascii_case(name).then_some(value))
+}
+
+#[rustfmt::skip]
+fn parse_ray(args: &str, env: &Env, pool: &mut StylePool) -> Option<RayValue> {
+    let tokens = clip_tokens(args, env.1)?;
+    let (mut angle, mut size, mut contain, mut position, mut idx) = (None, None, false, None, 0usize);
+    while idx < tokens.len() {
+        let start = idx;
+        if angle.is_none() {
+            if let Some(value) = parse_angle_deg(tokens[idx], env.0, env.1) { angle = Some(value); idx += 1; }
+        }
+        if size.is_none() && idx < tokens.len() {
+            if let Some(value) = parse_ray_size(tokens[idx]) { size = Some(value); idx += 1; continue; }
+        }
+        if !contain && idx < tokens.len() && tokens[idx].eq_ignore_ascii_case("contain") {
+            contain = true; idx += 1; continue;
+        }
+        if position.is_none() && idx < tokens.len() && tokens[idx].eq_ignore_ascii_case("at") {
+            let (x, y, used) = parse_position_used(&tokens[idx + 1..], env, pool)?;
+            position = Some((x, y)); idx += 1 + used; continue;
+        }
+        if idx == start { return None; }
+    }
+    Some(RayValue { angle: angle?, size: size.unwrap_or(RaySize::ClosestSide), contain, position })
+}
+
+#[rustfmt::skip]
+fn parse_offset_path_function(token: &str, env: &Env, pool: &mut StylePool) -> Option<OffsetPathFunction> {
+    if let Some((name, args)) = function(token) {
+        if name.eq_ignore_ascii_case("ray") { return Some(OffsetPathFunction::Ray(parse_ray(args, env, pool)?)); }
+    }
+    if let Some(url) = parse_url(token) { return Some(OffsetPathFunction::Url(url)); }
+    parse_basic_shape_token_mode(token, env, pool, true, true).map(OffsetPathFunction::Shape)
+}
+
+#[rustfmt::skip]
+pub fn parse_offset_path_value(input: &str, ctx: &EvalContext, limits: &StyleLimits, pool: &mut StylePool) -> Option<OffsetPathValue> {
+    let env = Env(ctx, limits);
+    let (mut path, mut box_) = (None, None);
+    for token in clip_tokens(input.trim_ascii(), limits)? {
+        if path.is_none() {
+            if let Some(value) = parse_offset_path_function(token, &env, pool) { path = Some(value); continue; }
+        }
+        if box_.is_none() {
+            if let Some(value) = parse_coord_box(token) { box_ = Some(value); continue; }
+        }
+        return None;
+    }
+    let box_ = box_.unwrap_or(GeometryBox::BorderBox);
+    Some(match path? {
+        OffsetPathFunction::Ray(ray) => OffsetPathValue::Ray(ray, box_),
+        OffsetPathFunction::Shape(shape) => OffsetPathValue::Shape(shape, box_),
+        OffsetPathFunction::Url(url) => OffsetPathValue::Url(url, box_),
+    })
 }
 
 #[rustfmt::skip]
@@ -873,6 +1037,107 @@ pub fn write_basic_shape(pool: &StylePool, spec: &ClipPathSpec, out: &mut String
 }
 
 #[rustfmt::skip]
+pub fn write_shape_outside(pool: &StylePool, value: &ShapeOutsideShape, out: &mut String) {
+    write_basic_shape(pool, &value.shape, out);
+    if value.box_ != GeometryBox::MarginBox { out.push(' '); write_geometry_box(value.box_, out); }
+}
+
+#[rustfmt::skip]
+fn ray_size_keyword(size: RaySize) -> &'static str {
+    match size {
+        RaySize::ClosestSide => "closest-side", RaySize::ClosestCorner => "closest-corner",
+        RaySize::FarthestSide => "farthest-side", RaySize::FarthestCorner => "farthest-corner",
+        RaySize::Sides => "sides",
+    }
+}
+
+#[rustfmt::skip]
+fn write_url(url: &str, out: &mut String) {
+    out.push_str(&format!("url(\"{}\")", url.replace('\\', "\\\\").replace('"', "\\\"")));
+}
+
+#[rustfmt::skip]
+fn write_ray(value: &RayValue, pool: &StylePool, out: &mut String) {
+    out.push_str("ray(");
+    out.push_str(&fmt_num(value.angle)); out.push_str("deg");
+    if value.size != RaySize::ClosestSide { out.push(' '); out.push_str(ray_size_keyword(value.size)); }
+    if value.contain { out.push_str(" contain"); }
+    if let Some(position) = value.position { out.push_str(" at "); write_position(pool, position, out); }
+    out.push(')');
+}
+
+#[rustfmt::skip]
+pub fn write_offset_path(pool: &StylePool, value: &OffsetPathValue, out: &mut String) {
+    let box_ = match value {
+        OffsetPathValue::Ray(_, b) | OffsetPathValue::Shape(_, b) | OffsetPathValue::Url(_, b) => *b,
+    };
+    match value {
+        OffsetPathValue::Ray(ray, _) => write_ray(ray, pool, out),
+        OffsetPathValue::Shape(shape, _) => { write_basic_shape(pool, shape, out); }
+        OffsetPathValue::Url(url, _) => write_url(url, out),
+    }
+    if box_ != GeometryBox::BorderBox { out.push(' '); write_geometry_box(box_, out); }
+}
+
+#[rustfmt::skip]
+pub fn write_d_path(commands: &[ShapeCommand], out: &mut String) {
+    out.push_str("path(\""); write_svg_path(commands, out); out.push_str("\")");
+}
+
+#[rustfmt::skip]
+fn hash_opt_box<H: Hasher>(value: Option<GeometryBox>, state: &mut H) {
+    value.map(|b| b as u8).hash(state);
+}
+
+#[rustfmt::skip]
+fn hash_radius<H: Hasher>(value: ShapeRadius, state: &mut H) {
+    match value {
+        ShapeRadius::ClosestSide => 0u8.hash(state), ShapeRadius::FarthestSide => 1u8.hash(state),
+        ShapeRadius::ClosestCorner => 2u8.hash(state), ShapeRadius::FarthestCorner => 3u8.hash(state),
+        ShapeRadius::Length(lp) => { 4u8.hash(state); lp.hash_field(state); }
+    }
+}
+
+#[rustfmt::skip]
+pub fn hash_shape_commands<H: Hasher>(commands: &[ShapeCommand], state: &mut H) {
+    commands.len().hash(state);
+}
+
+#[rustfmt::skip]
+pub fn hash_clip_path<H: Hasher>(spec: &ClipPathSpec, state: &mut H) {
+    match spec {
+        ClipPathSpec::None => 0u8.hash(state),
+        ClipPathSpec::Url(url) => { 1u8.hash(state); url.hash(state); }
+        ClipPathSpec::Box(b) => { 2u8.hash(state); (*b as u8).hash(state); }
+        ClipPathSpec::Inset { edges, box_, .. } => { 3u8.hash(state); edges[0].hash_field(state); hash_opt_box(*box_, state); }
+        ClipPathSpec::Circle { radius, box_, .. } => { 4u8.hash(state); hash_radius(*radius, state); hash_opt_box(*box_, state); }
+        ClipPathSpec::Ellipse { rx, box_, .. } => { 5u8.hash(state); hash_radius(*rx, state); hash_opt_box(*box_, state); }
+        ClipPathSpec::Polygon { points, box_, .. } => { 6u8.hash(state); points.len().hash(state); hash_opt_box(*box_, state); }
+        ClipPathSpec::Path { commands, box_, .. } => { 7u8.hash(state); commands.len().hash(state); hash_opt_box(*box_, state); }
+        ClipPathSpec::Shape { commands, box_, .. } => { 8u8.hash(state); commands.len().hash(state); hash_opt_box(*box_, state); }
+    }
+}
+
+#[rustfmt::skip]
+pub fn hash_shape_outside<H: Hasher>(value: &ShapeOutsideShape, state: &mut H) {
+    hash_clip_path(&value.shape, state);
+    (value.box_ as u8).hash(state);
+}
+
+#[rustfmt::skip]
+pub fn hash_offset_path<H: Hasher>(value: &OffsetPathValue, state: &mut H) {
+    match value {
+        OffsetPathValue::Ray(ray, box_) => {
+            0u8.hash(state); ray.angle.hash_field(state); (ray.size as u8).hash(state); (*box_ as u8).hash(state);
+        }
+        OffsetPathValue::Shape(shape, box_) => {
+            1u8.hash(state); hash_clip_path(shape, state); (*box_ as u8).hash(state);
+        }
+        OffsetPathValue::Url(url, box_) => { 2u8.hash(state); url.hash(state); (*box_ as u8).hash(state); }
+    }
+}
+
+#[rustfmt::skip]
 fn shape_box(spec: &ClipPathSpec) -> Option<GeometryBox> {
     match spec {
         ClipPathSpec::Inset { box_, .. } | ClipPathSpec::Circle { box_, .. } | ClipPathSpec::Ellipse { box_, .. }
@@ -887,7 +1152,7 @@ pub fn write_clip_path(pool: &StylePool, spec: Option<&ClipPathSpec>) -> String 
     let mut out = String::new();
     match spec {
         ClipPathSpec::None => return "none".to_owned(),
-        ClipPathSpec::Url(url) => out.push_str(&format!("url(\"{}\")", url.replace('\\', "\\\\").replace('"', "\\\""))),
+        ClipPathSpec::Url(url) => write_url(url, &mut out),
         ClipPathSpec::Box(box_) => write_geometry_box(*box_, &mut out),
         _ => {
             write_basic_shape(pool, spec, &mut out);

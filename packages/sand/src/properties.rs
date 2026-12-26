@@ -171,7 +171,7 @@ properties! {
     Cursor "cursor" true Ext;
     Cx "cx" false Ext;
     Cy "cy" false Ext;
-    D "d" false Pending;
+    D "d" false Ext;
     Direction "direction" true Keyword;
     Display "display" false Keyword;
     DominantBaseline "dominant-baseline" true Ext;
@@ -284,7 +284,7 @@ properties! {
     MixBlendMode "mix-blend-mode" false Keyword;
     ObjectFit "object-fit" false Ext;
     ObjectPosition "object-position" false Ext;
-    OffsetPath "offset-path" false Pending;
+    OffsetPath "offset-path" false Ext;
     Opacity "opacity" false Number;
     Order "order" false Integer;
     Orphans "orphans" true Integer;
@@ -341,7 +341,7 @@ properties! {
     ScrollbarWidth "scrollbar-width" false Ext;
     ShapeImageThreshold "shape-image-threshold" false Ext;
     ShapeMargin "shape-margin" false Ext;
-    ShapeOutside "shape-outside" false Pending;
+    ShapeOutside "shape-outside" false Ext;
     ShapeRendering "shape-rendering" true Ext;
     Size "size" false Pending;
     StopColor "stop-color" false Ext;

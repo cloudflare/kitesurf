@@ -176,6 +176,20 @@ impl<'a> Input<'a> {
         self.peek().is_none()
     }
 
+    /// Source text from the next component to the end of the input.
+    pub fn remaining_text(&self) -> Option<&'a str> {
+        let token = self.tokens.get(self.skip_ws_index(self.pos))?;
+        if matches!(token.kind, TokenKind::Eof) {
+            return None;
+        }
+        self.src.get(token.span.start as usize..)
+    }
+
+    /// Consume every remaining component value.
+    pub fn consume_all(&mut self) {
+        while self.next_component().is_some() {}
+    }
+
     pub fn next_component(&mut self) -> Option<Component<'a>> {
         let component = self.component_at(self.skip_ws_index(self.pos))?;
         self.pos = component.next;
