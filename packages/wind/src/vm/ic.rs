@@ -34,8 +34,8 @@ pub(super) use proto_cache::NO_HOLDER;
 pub(crate) use proto_cache::{
     Found, GETTER_SLOTS, ProtoCache, accessor as proto_accessor, accessor_target_at,
     accessor_target_ordinary, answered_by_kind, describe, find, inherited, is_absent_in_shape,
-    lookup, note_getter_miss, place, probe_ordinary_getter_set, probe_place, record_accessor,
-    watch,
+    lookup, note_getter_miss, place, place_inline, probe_or_search, probe_ordinary_getter_set,
+    probe_place, record_accessor, watch,
 };
 pub(super) use typed_length::{fast_native_getter_tag, typed_length_fill};
 use typed_length::{pic_typed_length, view_elsewhere};
