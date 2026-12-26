@@ -777,10 +777,6 @@ impl<'a> Raster<'a> {
             cache.reset_dirty();
         }
         self.hiz_track = false;
-        if mode.has(TileMode::HIZ_TRACK) {
-            self.hiz.written = [0; 16];
-            self.hiz.written_z = [0.0; 16];
-        }
         self.hiz.tri_blocks = 0;
         self.hiz.tainted = false;
         // Only the rows any binned triangle touches need loading and storing.
@@ -855,6 +851,11 @@ impl<'a> Raster<'a> {
         } else if let Some(cache) = self.cache.as_mut() {
             // The full-tile overwrite writes every row, so no color load is needed.
             cache.loaded_color = u32::MAX;
+        }
+        if mode.has(TileMode::HIZ_TRACK) && self.cache.as_ref().is_some_and(|cache| cache.hiz_valid)
+        {
+            self.hiz.written = [0; 16];
+            self.hiz.written_z = [0.0; 16];
         }
         if sample_shifted {
             // Multisample draws evaluate coverage and depth at the sample offset and

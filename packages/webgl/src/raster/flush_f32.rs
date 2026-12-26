@@ -482,14 +482,18 @@ impl<'a> Raster<'a> {
             } else {
                 [0.0; 4]
             };
+            let top = (py0.max(0) as usize)
+                .saturating_mul(width)
+                .saturating_add(px0.max(0) as usize);
+            let bot = top.saturating_add(width);
             if qm == 0xF
                 && px0 >= 0
                 && py0 >= 0
                 && (px0 as usize) + 1 < width
                 && (py0 as usize) + 1 < height
+                && top < bot
+                && bot + 1 < pixels.len()
             {
-                let top = py0 as usize * width + px0 as usize;
-                let bot = top + width;
                 let [c0, c1, c2, c3] = Lane4::transpose4([sr, sg, sb, sa]);
                 if ADDITIVE {
                     let mut a = c0
@@ -551,10 +555,12 @@ impl<'a> Raster<'a> {
                     pixels[bot + 1] = p3;
                 }
                 if let Some(buf) = depth_px.as_deref_mut() {
-                    buf[top] = zs[0];
-                    buf[top + 1] = zs[1];
-                    buf[bot] = zs[2];
-                    buf[bot + 1] = zs[3];
+                    if bot + 1 < buf.len() {
+                        buf[top] = zs[0];
+                        buf[top + 1] = zs[1];
+                        buf[bot] = zs[2];
+                        buf[bot + 1] = zs[3];
+                    }
                 }
                 continue;
             }
