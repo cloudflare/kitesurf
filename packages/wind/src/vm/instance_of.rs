@@ -384,11 +384,19 @@ fn dict_ctor_proto_matches(
             .is_some_and(|slot| slot.value.to_bits() == proto_bits)
 }
 
-/// Clears cached constructor layouts when an outgrown prototype changes its slab class.
-/// Entries are rebuilt lazily by the next settled `new` miss for each constructor.
-pub(crate) fn clear_ctor_cache(vm: &mut Vm) {
-    if let Some(table) = vm.constructor_shapes.ctor_cache.as_deref_mut() {
-        table.fill(CtorEntry::EMPTY);
+/// Drops cached constructor entries for `proto` when an outgrown instance widens its slab class.
+/// Other constructors stay cached, and matching entries rebuild on the next settled `new` miss.
+#[cold]
+#[inline(never)]
+pub(crate) fn invalidate_ctor_proto(vm: &mut Vm, proto: ObjectId) {
+    let Some(table) = vm.constructor_shapes.ctor_cache.as_deref_mut() else {
+        return;
+    };
+    let proto_bits = Value::from_object(proto).to_bits();
+    for entry in table.iter_mut() {
+        if entry.proto_bits == proto_bits {
+            entry.callee_code = 0;
+        }
     }
 }
 

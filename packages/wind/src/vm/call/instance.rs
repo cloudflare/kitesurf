@@ -232,11 +232,22 @@ pub(crate) fn outgrown(vm: &mut Vm, id: ObjectId, count: u16) -> (u16, bool) {
     let first = vm.heap.outside_room(id) == 0;
     let known = if first { count.max(need) } else { count };
     if first {
-        keep_need(vm, proto, header, u32::from(count));
-        crate::vm::instance_of::clear_ctor_cache(vm);
+        let new_need = need.max(count.min(0xFF));
+        if new_need != need || word == 0 {
+            keep_need(vm, proto, header, u32::from(count));
+            if settled
+                && SlabClass::for_prop_count(new_need.max(1))
+                    != SlabClass::for_prop_count(need.max(1))
+            {
+                crate::vm::instance_of::invalidate_ctor_proto(vm, proto);
+            }
+        }
     } else {
-        header.aux_u32 = (word & !0xFF) | u32::from(late.max(count.min(0xFF))) | RECORD;
-        vm.heap.set_header(proto, &header);
+        let new_late = late.max(count.min(0xFF));
+        if new_late != late || word == 0 {
+            header.aux_u32 = (word & !0xFF) | u32::from(new_late) | RECORD;
+            vm.heap.set_header(proto, &header);
+        }
     }
     // Shared prototypes can mix small and large object kinds, so an outlier's late count only
     // applies once a doubling buffer for this object would reach the same size class.
@@ -774,5 +785,133 @@ mod tests {
             actual,
             "4|late|early|TypeError|TypeError|ReferenceError|TypeError|1|plain|1|1"
         );
+    }
+
+    fn ctor_id(engine: &mut Engine, name: &str) -> crate::value::ObjectId {
+        let vm = &mut engine.realm_mut().vm;
+        let atom = vm.atoms.intern(name);
+        vm.global_binding(atom)
+            .expect(name)
+            .value
+            .as_object()
+            .expect("ctor")
+    }
+
+    #[test]
+    fn outgrown_keeps_ctor_cache_when_class_does_not_change() {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "function Keep(a) { this.a = a; }
+                 function Big() {
+                     this.p0 = 0; this.p1 = 1; this.p2 = 2; this.p3 = 3;
+                     this.p4 = 4; this.p5 = 5; this.p6 = 6; this.p7 = 7;
+                 }
+                 function Fresh(a) { this.a = a; }
+                 for (var i = 0; i < 12; i++) new Big();
+                 globalThis.big1 = new Big();
+                 globalThis.big2 = new Big();
+                 globalThis.freshObj = new Fresh(1);
+                 for (var i = 0; i < 12; i++) new Keep(i);
+                 0",
+            )
+            .expect("setup");
+        let big_id = ctor_id(&mut engine, "Big");
+        let keep_id = ctor_id(&mut engine, "Keep");
+        if !cfg!(feature = "gc_zeal") {
+            let vm = &engine.realm().vm;
+            assert!(crate::vm::instance_of::cached_ctor_slot(vm, big_id).is_some());
+            assert!(crate::vm::instance_of::cached_ctor_slot(vm, keep_id).is_some());
+        }
+        assert_eq!(
+            engine
+                .eval_script("big1.p8 = 8; big1.p8 === 8")
+                .expect("same class grow"),
+            "true"
+        );
+        if !cfg!(feature = "gc_zeal") {
+            let vm = &engine.realm().vm;
+            assert!(crate::vm::instance_of::cached_ctor_slot(vm, big_id).is_some());
+            assert!(crate::vm::instance_of::cached_ctor_slot(vm, keep_id).is_some());
+        }
+        assert_eq!(
+            engine
+                .eval_script("big2.p8 = 8; big2.p8 === 8")
+                .expect("same need"),
+            "true"
+        );
+        if !cfg!(feature = "gc_zeal") {
+            let vm = &engine.realm().vm;
+            assert!(crate::vm::instance_of::cached_ctor_slot(vm, big_id).is_some());
+            assert!(crate::vm::instance_of::cached_ctor_slot(vm, keep_id).is_some());
+        }
+        assert_eq!(
+            engine
+                .eval_script(
+                    "freshObj.p1 = 1; freshObj.p2 = 2; freshObj.p3 = 3; freshObj.p4 = 4;
+                     freshObj.p5 = 5; freshObj.p6 = 6; freshObj.p7 = 7; freshObj.p8 = 8;
+                     freshObj.p8 === 8"
+                )
+                .expect("unsettled overflow"),
+            "true"
+        );
+        if !cfg!(feature = "gc_zeal") {
+            let vm = &engine.realm().vm;
+            assert!(crate::vm::instance_of::cached_ctor_slot(vm, big_id).is_some());
+            assert!(crate::vm::instance_of::cached_ctor_slot(vm, keep_id).is_some());
+        }
+        assert_eq!(
+            engine
+                .eval_script("big1.p9 = 9; big1.p10 = 10; big1.p10 === 10")
+                .expect("late overflow"),
+            "true"
+        );
+        if !cfg!(feature = "gc_zeal") {
+            let vm = &engine.realm().vm;
+            assert!(crate::vm::instance_of::cached_ctor_slot(vm, big_id).is_some());
+            assert!(crate::vm::instance_of::cached_ctor_slot(vm, keep_id).is_some());
+        }
+        assert_eq!(room(&mut engine, "new Big()"), 8);
+        assert_eq!(room(&mut engine, "new Keep(1)"), 2);
+    }
+
+    #[test]
+    fn outgrown_class_change_invalidates_only_matching_proto() {
+        let mut engine = Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "function A(x) { this.x = x; }
+                 function B(x) { this.x = x; }
+                 function Keep(x) { this.x = x; }
+                 B.prototype = A.prototype;
+                 for (var i = 0; i < 12; i++) { new A(i); new B(i); new Keep(i); }
+                 globalThis.growA = new A(1);
+                 0",
+            )
+            .expect("setup");
+        let a_id = ctor_id(&mut engine, "A");
+        let b_id = ctor_id(&mut engine, "B");
+        let keep_id = ctor_id(&mut engine, "Keep");
+        if !cfg!(feature = "gc_zeal") {
+            let vm = &engine.realm().vm;
+            assert!(crate::vm::instance_of::cached_ctor_slot(vm, a_id).is_some());
+            assert!(crate::vm::instance_of::cached_ctor_slot(vm, b_id).is_some());
+            assert!(crate::vm::instance_of::cached_ctor_slot(vm, keep_id).is_some());
+        }
+        assert_eq!(
+            engine
+                .eval_script("growA.y = 2; growA.z = 3; growA.z === 3")
+                .expect("grow"),
+            "true"
+        );
+        if !cfg!(feature = "gc_zeal") {
+            let vm = &engine.realm().vm;
+            assert!(crate::vm::instance_of::cached_ctor_slot(vm, a_id).is_none());
+            assert!(crate::vm::instance_of::cached_ctor_slot(vm, b_id).is_none());
+            assert!(crate::vm::instance_of::cached_ctor_slot(vm, keep_id).is_some());
+        }
+        assert_eq!(room(&mut engine, "new A(2)"), 4);
+        assert_eq!(room(&mut engine, "new B(2)"), 4);
+        assert_eq!(room(&mut engine, "new Keep(2)"), 2);
     }
 }
