@@ -261,9 +261,10 @@ test("a runtime-inserted classic script under a credentialed <base href> fires e
     const event = await new Promise<string>((resolve) => {
       const script = document.createElement("script");
       script.src = "policy-script.js?tag=credentialed-base";
+      document.head.appendChild(script);
+      // Listeners added after insertion still see the event: it fires on a later task.
       script.addEventListener("load", () => resolve("load"));
       script.addEventListener("error", () => resolve("error"));
-      document.head.appendChild(script);
     });
     const fetchOutcome = await fetch("echo-headers.json").then(
       () => "resolved",

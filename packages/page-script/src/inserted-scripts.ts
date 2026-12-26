@@ -535,7 +535,13 @@ export function runInsertedExternalScript(info: InsertedScriptInfo): void {
     try {
       // Chrome refuses a classic script URL with credentials (a credentialed <base href> gives
       // one): no request, an error event. Module scripts load with the credentials stripped.
-      if (urlHasCredentials(url)) throw new Error("script URL includes credentials");
+      // The error still fires on a later task, not inside the insertion call.
+      if (urlHasCredentials(url)) {
+        await new Promise<void>((resolve) => {
+          nativeSetTimeout(resolve, 0);
+        });
+        throw new Error("script URL includes credentials");
+      }
       const pre = await insertedScriptAllowed(meta);
       reportOnly(pre);
       if (!pre.allowed) {
