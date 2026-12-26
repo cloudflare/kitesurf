@@ -80,6 +80,7 @@ impl FieldOps for f32 {
     fn is_canonical(&self) -> bool {
         is_canonical_f32(*self)
     }
+    #[inline(never)]
     fn hash_field<H: Hasher>(&self, state: &mut H) {
         state.write_u32(canon_f32(*self).to_bits());
     }
@@ -170,6 +171,7 @@ impl Default for LengthPct {
     }
 }
 
+#[inline(never)]
 fn hash_length<H: Hasher>(state: &mut H, tag: u8, px: f32, pct: f32) {
     state.write_u8(tag);
     state.write_u32(canon_f32(px).to_bits());
@@ -195,18 +197,17 @@ impl FieldOps for LengthPct {
             Self::Expr(_) => true,
         }
     }
+    #[inline(never)]
     fn hash_field<H: Hasher>(&self, state: &mut H) {
-        let (tag, px, pct) = match self.canon_field() {
-            Self::Px(px) => (0, px, 0.0),
-            Self::Pct(pct) => (1, 0.0, pct),
-            Self::Calc { px, pct } => (2, px, pct),
+        match *self {
+            Self::Px(px) => hash_length(state, 0, px, 0.0),
+            Self::Pct(pct) => hash_length(state, 1, 0.0, pct),
+            Self::Calc { px, pct } => hash_length(state, 2, px, pct),
             Self::Expr(id) => {
                 state.write_u8(3);
                 state.write_u32(id.0);
-                return;
             }
-        };
-        hash_length(state, tag, px, pct);
+        }
     }
 }
 
@@ -257,29 +258,27 @@ impl FieldOps for LengthPctAuto {
             | Self::Content => true,
         }
     }
+    #[inline(never)]
     fn hash_field<H: Hasher>(&self, state: &mut H) {
-        let (tag, px, pct) = match self.canon_field() {
-            Self::Auto => (0, 0.0, 0.0),
-            Self::Px(px) => (1, px, 0.0),
-            Self::Pct(pct) => (2, 0.0, pct),
-            Self::Calc { px, pct } => (3, px, pct),
+        match *self {
+            Self::Auto => hash_length(state, 0, 0.0, 0.0),
+            Self::Px(px) => hash_length(state, 1, px, 0.0),
+            Self::Pct(pct) => hash_length(state, 2, 0.0, pct),
+            Self::Calc { px, pct } => hash_length(state, 3, px, pct),
             Self::Expr(id) => {
                 state.write_u8(7);
                 state.write_u32(id.0);
-                return;
             }
-            Self::MinContent => (4, 0.0, 0.0),
-            Self::MaxContent => (5, 0.0, 0.0),
-            Self::FitContent => (6, 0.0, 0.0),
+            Self::MinContent => hash_length(state, 4, 0.0, 0.0),
+            Self::MaxContent => hash_length(state, 5, 0.0, 0.0),
+            Self::FitContent => hash_length(state, 6, 0.0, 0.0),
             Self::FitContentLimit(lp) => {
                 state.write_u8(8);
                 lp.hash_field(state);
-                return;
             }
-            Self::Stretch => (9, 0.0, 0.0),
-            Self::Content => (10, 0.0, 0.0),
-        };
-        hash_length(state, tag, px, pct);
+            Self::Stretch => hash_length(state, 9, 0.0, 0.0),
+            Self::Content => hash_length(state, 10, 0.0, 0.0),
+        }
     }
 }
 
@@ -347,7 +346,7 @@ impl FieldOps for LineHeightValue {
 }
 
 /// Computed font-style in Stylo's fixed-point degrees, with its sentinels.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct FontStyle {
     fixed: i16,
 }
@@ -414,18 +413,6 @@ impl FontStyle {
     }
 }
 
-impl Default for FontStyle {
-    fn default() -> Self {
-        Self::Normal
-    }
-}
-
-impl FieldOps for FontStyle {
-    fn hash_field<H: Hasher>(&self, state: &mut H) {
-        self.hash(state);
-    }
-}
-
 /// Computed aspect-ratio: optional auto keyword plus raw ratio components.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AspectRatio {
@@ -464,11 +451,7 @@ impl FieldOps for AspectRatio {
         state.write_u8(u8::from(self.auto));
         match self.ratio {
             None => state.write_u8(0),
-            Some((w, h)) => {
-                state.write_u8(1);
-                state.write_u32(canon_f32(w).to_bits());
-                state.write_u32(canon_f32(h).to_bits());
-            }
+            Some((w, h)) => hash_length(state, 1, w, h),
         }
     }
 }
@@ -499,16 +482,12 @@ impl FieldOps for TabSize {
         }
     }
     fn hash_field<H: Hasher>(&self, state: &mut H) {
-        match self.canon_field() {
-            Self::Number(v) => {
-                state.write_u8(0);
-                state.write_u32(v.to_bits());
-            }
-            Self::Length(v) => {
-                state.write_u8(1);
-                state.write_u32(v.to_bits());
-            }
-        }
+        let (tag, value) = match *self {
+            Self::Number(v) => (0, v),
+            Self::Length(v) => (1, v),
+        };
+        state.write_u8(tag);
+        state.write_u32(canon_f32(value).to_bits());
     }
 }
 
@@ -534,7 +513,7 @@ impl FieldOps for GapValue {
         }
     }
     fn hash_field<H: Hasher>(&self, state: &mut H) {
-        match self.canon_field() {
+        match *self {
             Self::Normal => state.write_u8(0),
             Self::Length(v) => {
                 state.write_u8(1);
@@ -593,17 +572,7 @@ impl OutlineStyle {
     }
 }
 
-impl FieldOps for OutlineStyle {
-    fn hash_field<H: Hasher>(&self, state: &mut H) {
-        self.hash(state);
-    }
-}
-
-impl FieldOps for String {
-    fn hash_field<H: Hasher>(&self, state: &mut H) {
-        self.hash(state);
-    }
-}
+identity_ops!(FontStyle, OutlineStyle, String);
 
 impl<T: FieldOps> FieldOps for Vec<T> {
     fn canon_field(&self) -> Self {
@@ -620,6 +589,7 @@ impl<T: FieldOps> FieldOps for Vec<T> {
 macro_rules! field_hash {
     (struct $ty:ty; $pat:pat => [$($field:ident),*]) => {
         impl FieldOps for $ty {
+            #[inline(never)]
             fn hash_field<H: Hasher>(&self, state: &mut H) {
                 let $pat = self;
                 $( $field.hash_field(state); )*
@@ -628,6 +598,7 @@ macro_rules! field_hash {
     };
     ($ty:ty; $($pat:pat => [$($field:ident),*]),* $(,)?) => {
         impl FieldOps for $ty {
+            #[inline(never)]
             fn hash_field<H: Hasher>(&self, state: &mut H) {
                 std::mem::discriminant(self).hash(state);
                 match self {
@@ -638,19 +609,11 @@ macro_rules! field_hash {
     };
 }
 
-field_hash!(StopPos;
-    StopPos::Lp(v) => [v],
-    StopPos::Angle(v) => [v],
-);
-field_hash!(GradientStop;
-    GradientStop::Hint(position) => [position],
-    GradientStop::Stop { color, position } => [color, position],
-);
+field_hash!(StopPos; StopPos::Lp(v) => [v], StopPos::Angle(v) => [v]);
+field_hash!(GradientStop; GradientStop::Hint(position) => [position],
+    GradientStop::Stop { color, position } => [color, position]);
 field_hash!(struct InterpMethod; InterpMethod { space, hue } => [space, hue]);
-field_hash!(LineDir;
-    LineDir::Angle(v) => [v],
-    LineDir::Side(v) => [v],
-);
+field_hash!(LineDir; LineDir::Angle(v) => [v], LineDir::Side(v) => [v]);
 field_hash!(struct BoxShadow; BoxShadow { offset_x, offset_y, blur, spread, color, inset } =>
     [offset_x, offset_y, blur, spread, color, inset]);
 field_hash!(struct TextShadow; TextShadow { offset_x, offset_y, blur, color } =>
@@ -659,13 +622,12 @@ field_hash!(TransformOp;
     TransformOp::Translate(x, y) => [x, y],
     TransformOp::TranslateX(v) | TransformOp::TranslateY(v) => [v],
     TransformOp::Translate3D(x, y, z) => [x, y, z],
+    TransformOp::Scale3D(x, y, z) => [x, y, z],
     TransformOp::Scale(x, y) | TransformOp::Skew(x, y) => [x, y],
     TransformOp::TranslateZ(v) | TransformOp::ScaleX(v) | TransformOp::ScaleY(v)
         | TransformOp::ScaleZ(v) | TransformOp::Rotate(v) | TransformOp::RotateX(v)
-        | TransformOp::RotateY(v)
-        | TransformOp::RotateZ(v) | TransformOp::SkewX(v) | TransformOp::SkewY(v)
-        | TransformOp::Perspective(v) => [v],
-    TransformOp::Scale3D(x, y, z) => [x, y, z],
+        | TransformOp::RotateY(v) | TransformOp::RotateZ(v) | TransformOp::SkewX(v)
+        | TransformOp::SkewY(v) | TransformOp::Perspective(v) => [v],
     TransformOp::Rotate3D(x, y, z, a) => [x, y, z, a],
     TransformOp::Matrix(m) => [m],
     TransformOp::Matrix3D(m) => [m],
@@ -678,11 +640,8 @@ field_hash!(FilterOp;
     FilterOp::Url(url) => [url],
 );
 field_hash!(BgImage;
-    BgImage::None => [],
-    BgImage::Url(url) => [url],
-    BgImage::Raw(raw) => [raw],
-    BgImage::LinearGradient { dir, stops, repeating, interp } =>
-        [dir, stops, repeating, interp],
+    BgImage::None => [], BgImage::Url(url) => [url], BgImage::Raw(raw) => [raw],
+    BgImage::LinearGradient { dir, stops, repeating, interp } => [dir, stops, repeating, interp],
     BgImage::ConicGradient { from_deg, pos, stops, repeating, interp } =>
         [from_deg, pos, stops, repeating, interp],
     BgImage::RadialGradient { prelude, stops, repeating, interp } =>
@@ -690,18 +649,16 @@ field_hash!(BgImage;
 );
 field_hash!(FillRule; FillRule::Nonzero => [], FillRule::Evenodd => []);
 field_hash!(GeometryBox;
-    GeometryBox::FillBox | GeometryBox::StrokeBox | GeometryBox::ViewBox
-        | GeometryBox::MarginBox | GeometryBox::BorderBox | GeometryBox::PaddingBox
-        | GeometryBox::ContentBox => [],
+    GeometryBox::FillBox | GeometryBox::StrokeBox | GeometryBox::ViewBox | GeometryBox::MarginBox
+        | GeometryBox::BorderBox | GeometryBox::PaddingBox | GeometryBox::ContentBox => [],
 );
 field_hash!(ControlReference;
     ControlReference::Start | ControlReference::End | ControlReference::Origin => [],
 );
 field_hash!(ShapeRadius;
-    ShapeRadius::ClosestSide | ShapeRadius::FarthestSide
-        | ShapeRadius::ClosestCorner | ShapeRadius::FarthestCorner => [],
-    ShapeRadius::Length(v) => [v],
-);
+    ShapeRadius::ClosestSide | ShapeRadius::FarthestSide | ShapeRadius::ClosestCorner
+        | ShapeRadius::FarthestCorner => [],
+    ShapeRadius::Length(v) => [v]);
 field_hash!(struct BorderRadius; BorderRadius { widths, heights } => [widths, heights]);
 field_hash!(ShapeControl;
     ShapeControl::Absolute(x, y) => [x, y],
@@ -725,8 +682,7 @@ field_hash!(ClipPathSpec;
     ClipPathSpec::Polygon { fill, points, box_ } => [fill, points, box_],
     ClipPathSpec::Path { fill, commands, box_ } => [fill, commands, box_],
     ClipPathSpec::Shape { fill, commands, box_ } => [fill, commands, box_],
-    ClipPathSpec::Box(box_) => [box_],
-    ClipPathSpec::Url(url) => [url],
+    ClipPathSpec::Box(box_) => [box_], ClipPathSpec::Url(url) => [url],
 );
 
 macro_rules! css_enums {
@@ -755,7 +711,7 @@ macro_rules! css_enums {
             }
 
             impl $name {
-                #[inline]
+                #[inline(never)]
                 pub const fn as_str(self) -> &'static str {
                     match self {
                         $(Self::$variant => $text),*

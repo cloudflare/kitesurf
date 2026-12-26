@@ -156,10 +156,16 @@ fn passes_doc_presence(sel: &Sel, ctx: &Ctx) -> bool {
 }
 
 #[inline]
+fn passes_ancestor_filter(sel: &Sel, ctx: &Ctx) -> bool {
+    ctx.ancestor_filter
+        .as_ref()
+        .is_none_or(|filter| filter.matches_mask(sel.ancestor_hash_mask))
+}
+
+#[inline]
 pub fn matches_selector<D: DomView>(dom: &D, node: NodeId, sel: &Sel, ctx: &Ctx) -> bool {
     let mut cache = MatchCache::default();
-    cache.begin_match(sel.flags.needs_memo);
-    matches_selector_inner(dom, node, sel, ctx, Some(&mut cache))
+    matches_selector_with_has_cache(dom, node, sel, ctx, &mut cache)
 }
 
 pub fn matches_selector_with_has_cache<D: DomView>(
@@ -203,15 +209,9 @@ fn matches_selector_ready<D: DomView>(
     ctx: &Ctx,
     cache: Option<&mut MatchCache>,
 ) -> bool {
-    if !dom.is_element(node) {
-        return false;
-    }
-    if let Some(filter) = ctx.ancestor_filter.as_ref() {
-        if !filter.matches_mask(sel.ancestor_hash_mask) {
-            return false;
-        }
-    }
-    match_ops_element(dom, node, &sel.ops, ctx, cache)
+    dom.is_element(node)
+        && passes_ancestor_filter(sel, ctx)
+        && match_ops_element(dom, node, &sel.ops, ctx, cache)
 }
 
 pub fn matches_selector_list<D: DomView>(
@@ -247,6 +247,10 @@ fn match_ops<D: DomView>(
     dom.is_element(node) && match_ops_element(dom, node, ops, ctx, cache)
 }
 
+fn is_combinator(op: &SelectorOp) -> bool {
+    matches!(op, SelectorOp::Combinator(_))
+}
+
 /// Matching for a node the caller already knows is an element.
 fn match_ops_element<D: DomView>(
     dom: &D,
@@ -255,38 +259,7 @@ fn match_ops_element<D: DomView>(
     ctx: &Ctx,
     mut cache: Option<&mut MatchCache>,
 ) -> bool {
-    match ops {
-        [op] if !matches!(op, SelectorOp::Combinator(_)) => {
-            return match_op(dom, node, op, ctx, cache.as_deref_mut());
-        }
-        [first, second]
-            if !matches!(first, SelectorOp::Combinator(_))
-                && !matches!(second, SelectorOp::Combinator(_)) =>
-        {
-            return match_op(dom, node, first, ctx, cache.as_deref_mut())
-                && match_op(dom, node, second, ctx, cache.as_deref_mut());
-        }
-        [first, SelectorOp::Combinator(comb), last]
-            if matches!(comb, Combinator::Child | Combinator::Descendant)
-                && !matches!(first, SelectorOp::Combinator(_))
-                && !matches!(last, SelectorOp::Combinator(_)) =>
-        {
-            if !match_op(dom, node, first, ctx, cache.as_deref_mut()) {
-                return false;
-            }
-            if matches!(comb, Combinator::Child) {
-                return tree_parent(dom, node).is_some_and(|parent| {
-                    dom.is_element(parent) && match_op(dom, parent, last, ctx, cache.as_deref_mut())
-                });
-            }
-            return match_chain(dom, node, &ops[2..], ctx, cache, tree_parent::<D>);
-        }
-        _ => {}
-    }
-    let Some(split) = ops
-        .iter()
-        .position(|op| matches!(op, SelectorOp::Combinator(_)))
-    else {
+    let Some(split) = ops.iter().position(is_combinator) else {
         return match_compound(dom, node, ops, ctx, cache.as_deref_mut());
     };
     let Some((prefix, tail)) = ops.split_at_checked(split) else {
@@ -311,14 +284,7 @@ fn match_ops_element<D: DomView>(
 }
 
 fn prev_element_sibling<D: DomView>(dom: &D, node: NodeId) -> Option<NodeId> {
-    let mut current = dom.prev_sibling(node);
-    while let Some(sibling) = current {
-        if dom.is_element(sibling) {
-            return Some(sibling);
-        }
-        current = dom.prev_sibling(sibling);
-    }
-    None
+    element_sibling(dom, node, false)
 }
 
 /// Looks for a match of `rest` along `step`, reusing what an earlier element found from there on.
@@ -459,6 +425,7 @@ fn match_has<D: DomView>(
     result
 }
 
+#[inline]
 fn match_tag<D: DomView>(dom: &D, node: NodeId, name: &str, ns: NamespaceMatch) -> bool {
     let ns_ok = match ns {
         NamespaceMatch::Any | NamespaceMatch::Unprefixed => true,
@@ -498,13 +465,10 @@ fn match_single_branch<D: DomView>(
     ctx: &Ctx,
     cache: Option<&mut MatchCache>,
 ) -> bool {
-    let allowed = ctx
-        .ancestor_filter
-        .as_ref()
-        .is_none_or(|filter| filter.matches_mask(sel.ancestor_hash_mask));
-    allowed && match_ops_element(dom, node, &sel.ops, ctx, cache)
+    passes_ancestor_filter(sel, ctx) && match_ops_element(dom, node, &sel.ops, ctx, cache)
 }
 
+#[inline(never)]
 fn matches_any<D: DomView>(
     dom: &D,
     node: NodeId,
@@ -512,22 +476,12 @@ fn matches_any<D: DomView>(
     ctx: &Ctx,
     mut cache: Option<&mut MatchCache>,
 ) -> bool {
-    if !dom.is_element(node) {
-        return false;
-    }
-    for sel in list {
-        if !passes_doc_presence(sel, ctx) {
-            continue;
-        }
-        let allowed = ctx
-            .ancestor_filter
-            .as_ref()
-            .is_none_or(|filter| filter.matches_mask(sel.ancestor_hash_mask));
-        if allowed && match_ops_element(dom, node, &sel.ops, ctx, cache.as_deref_mut()) {
-            return true;
-        }
-    }
-    false
+    dom.is_element(node)
+        && list.iter().any(|sel| {
+            passes_doc_presence(sel, ctx)
+                && passes_ancestor_filter(sel, ctx)
+                && match_ops_element(dom, node, &sel.ops, ctx, cache.as_deref_mut())
+        })
 }
 
 fn relative_combinator(rel: &Sel) -> Combinator {
@@ -554,6 +508,7 @@ fn push_element_children<D: DomView>(dom: &D, parent: NodeId, stack: &mut NodeSt
     }
 }
 
+#[inline(never)]
 fn match_relative<D: DomView>(
     dom: &D,
     anchor: NodeId,
@@ -570,27 +525,13 @@ fn match_relative<D: DomView>(
     let comb = relative_combinator(rel);
     let inner_end = rel.ops.len().saturating_sub(2);
     let inner_ops = rel.ops.get(..inner_end).unwrap_or(&[]);
-    let inner = inner_ops
-        .iter()
-        .any(|op| matches!(op, SelectorOp::Combinator(_)));
+    let inner = inner_ops.iter().any(is_combinator);
     let sibling_inner = inner_ops.iter().any(|op| {
         matches!(
             op,
             SelectorOp::Combinator(Combinator::NextSibling | Combinator::SubsequentSibling)
         )
     });
-    if comb == Combinator::Child && !inner {
-        let mut child = dom.first_child(anchor);
-        while let Some(current) = child {
-            if dom.is_element(current)
-                && matches_selector_inner(dom, current, rel, &sub, cache.as_deref_mut())
-            {
-                return true;
-            }
-            child = dom.next_sibling(current);
-        }
-        return false;
-    }
     if comb == Combinator::NextSibling && !inner {
         return element_sibling(dom, anchor, true).is_some_and(|sibling| {
             matches_selector_inner(dom, sibling, rel, &sub, cache.as_deref_mut())
@@ -684,27 +625,36 @@ fn is_root<D: DomView>(dom: &D, node: NodeId) -> bool {
         .is_none_or(|parent| !dom.is_element(parent))
 }
 
-fn element_sibling<D: DomView>(dom: &D, node: NodeId, forward: bool) -> Option<NodeId> {
-    let mut current = if forward {
+#[inline]
+fn sibling_step<D: DomView>(dom: &D, node: NodeId, forward: bool) -> Option<NodeId> {
+    if forward {
         dom.next_sibling(node)
     } else {
         dom.prev_sibling(node)
-    };
+    }
+}
+
+fn element_sibling<D: DomView>(dom: &D, node: NodeId, forward: bool) -> Option<NodeId> {
+    let mut current = sibling_step(dom, node, forward);
     while let Some(sibling) = current {
         if dom.is_element(sibling) {
             return Some(sibling);
         }
-        current = if forward {
-            dom.next_sibling(sibling)
-        } else {
-            dom.prev_sibling(sibling)
-        };
+        current = sibling_step(dom, sibling, forward);
     }
     None
 }
 
-fn same_type<D: DomView>(dom: &D, sibling: NodeId, node: NodeId, tag: Option<&str>) -> bool {
-    dom.namespace(sibling) == dom.namespace(node) && dom.tag_name(sibling) == tag
+fn sibling_counts<D: DomView>(
+    dom: &D,
+    sibling: NodeId,
+    node: NodeId,
+    by_type: bool,
+    tag: Option<&str>,
+) -> bool {
+    dom.is_element(sibling)
+        && (!by_type
+            || (dom.namespace(sibling) == dom.namespace(node) && dom.tag_name(sibling) == tag))
 }
 
 #[cold]
@@ -715,7 +665,7 @@ fn has_sibling_of_type<D: DomView>(dom: &D, node: NodeId, forward: bool) -> bool
     };
     let mut current = element_sibling(dom, node, forward);
     while let Some(sibling) = current {
-        if same_type(dom, sibling, node, Some(tag)) {
+        if sibling_counts(dom, sibling, node, true, Some(tag)) {
             return true;
         }
         current = element_sibling(dom, sibling, forward);
@@ -802,9 +752,7 @@ fn nth_position<D: DomView>(
     let from_start = matches!(kind, NthKind::Child | NthKind::OfType);
     let by_type = matches!(kind, NthKind::OfType | NthKind::LastOfType);
     let tag = dom.tag_name(node);
-    let counts = |sibling: NodeId| {
-        dom.is_element(sibling) && (!by_type || same_type(dom, sibling, node, tag))
-    };
+    let counts = |sibling: NodeId| sibling_counts(dom, sibling, node, by_type, tag);
     let known = |sibling: NodeId| cache.as_deref().and_then(|cache| cache.fact(sibling, key));
     if let Some(position) = known(node) {
         return position;
@@ -837,6 +785,8 @@ fn nth_position<D: DomView>(
     position
 }
 
+#[cold]
+#[inline(never)]
 fn match_of<D: DomView>(
     dom: &D,
     node: NodeId,
@@ -881,25 +831,14 @@ fn match_nth<D: DomView>(
     let by_type = matches!(kind, NthKind::OfType | NthKind::LastOfType);
     let tag = dom.tag_name(node);
     let mut index = 1i32;
-    let mut current = if forward {
-        dom.prev_sibling(node)
-    } else {
-        dom.next_sibling(node)
-    };
+    let mut current = sibling_step(dom, node, !forward);
     while let Some(sibling) = current {
-        let mut counts =
-            dom.is_element(sibling) && (!by_type || same_type(dom, sibling, node, tag));
-        if counts {
-            counts = of.is_none_or(|list| match_of(dom, sibling, list, ctx, cache.as_deref_mut()));
-        }
-        if counts {
+        if sibling_counts(dom, sibling, node, by_type, tag)
+            && of.is_none_or(|list| match_of(dom, sibling, list, ctx, cache.as_deref_mut()))
+        {
             index += 1;
         }
-        current = if forward {
-            dom.prev_sibling(sibling)
-        } else {
-            dom.next_sibling(sibling)
-        };
+        current = sibling_step(dom, sibling, !forward);
     }
     anb.matches(index)
 }
@@ -911,6 +850,7 @@ fn str_eq(actual: &str, expected: &str) -> bool {
     actual.len() == expected.len() && actual.first() == expected.first() && actual == expected
 }
 
+#[inline]
 fn eq(actual: &str, expected: &str, ci: bool) -> bool {
     if ci {
         actual.eq_ignore_ascii_case(expected)
@@ -1035,6 +975,7 @@ pub(crate) fn eval_attr_matcher(
     }
 }
 
+#[inline(never)]
 fn match_attr<D: DomView>(dom: &D, node: NodeId, attr: &AttrSelector) -> bool {
     let Some(actual) = dom.attr_value(node, attr.name.as_str()) else {
         return false;

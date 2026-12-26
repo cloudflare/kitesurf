@@ -23,6 +23,21 @@ const NON_NEGATIVE_NUMBER: Syntax = Syntax::Number {
     min: 0.0,
     max: f32::MAX,
 };
+static AUTO_NONE: Syntax = Syntax::Keywords(&["auto", "none"]);
+static KERNING: Syntax = Syntax::Keywords(&["auto", "none", "normal"]);
+static SYNTHESIS_STYLE: Syntax = Syntax::Keywords(&["auto", "none", "oblique-only"]);
+static VARIANT_CAPS: Syntax = Syntax::Keywords(&[
+    "normal",
+    "small-caps",
+    "all-small-caps",
+    "petite-caps",
+    "all-petite-caps",
+    "unicase",
+    "titling-caps",
+]);
+static VARIANT_EMOJI: Syntax = Syntax::Keywords(&["normal", "text", "emoji", "unicode"]);
+static VARIANT_POSITION: Syntax = Syntax::Keywords(&["normal", "sub", "super"]);
+static MATH_STYLE: Syntax = Syntax::Keywords(&["normal", "compact"]);
 const TAG: Syntax = Syntax::Map(&Syntax::Str, font_tag);
 const FEATURE_VALUE: Syntax = Syntax::OneOf(&[
     Syntax::Integer {
@@ -141,115 +156,37 @@ const ALTERNATE_NAMES: [&str; 7] = [
     "annotation",
 ];
 
+macro_rules! row {
+    ($id:ident, $initial:literal, $syntax:expr) => {
+        ExtRow {
+            id: PropertyId::$id,
+            initial: $initial,
+            syntax: $syntax,
+        }
+    };
+}
+
 pub static ROWS: &[ExtRow] = &[
-    ExtRow {
-        id: PropertyId::FontFeatureSettings,
-        initial: "normal",
-        syntax: &FEATURE_SETTINGS,
-    },
-    ExtRow {
-        id: PropertyId::FontKerning,
-        initial: "auto",
-        syntax: &Syntax::Keywords(&["auto", "none", "normal"]),
-    },
-    ExtRow {
-        id: PropertyId::FontLanguageOverride,
-        initial: "normal",
-        syntax: &LANGUAGE_OVERRIDE,
-    },
-    ExtRow {
-        id: PropertyId::FontOpticalSizing,
-        initial: "auto",
-        syntax: &Syntax::Keywords(&["auto", "none"]),
-    },
-    ExtRow {
-        id: PropertyId::FontPalette,
-        initial: "normal",
-        syntax: &FONT_PALETTE,
-    },
-    ExtRow {
-        id: PropertyId::FontSizeAdjust,
-        initial: "none",
-        syntax: &FONT_SIZE_ADJUST,
-    },
-    ExtRow {
-        id: PropertyId::FontSynthesisPosition,
-        initial: "auto",
-        syntax: &Syntax::Keywords(&["auto", "none"]),
-    },
-    ExtRow {
-        id: PropertyId::FontSynthesisSmallCaps,
-        initial: "auto",
-        syntax: &Syntax::Keywords(&["auto", "none"]),
-    },
-    ExtRow {
-        id: PropertyId::FontSynthesisStyle,
-        initial: "auto",
-        syntax: &Syntax::Keywords(&["auto", "none", "oblique-only"]),
-    },
-    ExtRow {
-        id: PropertyId::FontSynthesisWeight,
-        initial: "auto",
-        syntax: &Syntax::Keywords(&["auto", "none"]),
-    },
-    ExtRow {
-        id: PropertyId::FontVariantAlternates,
-        initial: "normal",
-        syntax: &VARIANT_ALTERNATES,
-    },
-    ExtRow {
-        id: PropertyId::FontVariantCaps,
-        initial: "normal",
-        syntax: &Syntax::Keywords(&[
-            "normal",
-            "small-caps",
-            "all-small-caps",
-            "petite-caps",
-            "all-petite-caps",
-            "unicase",
-            "titling-caps",
-        ]),
-    },
-    ExtRow {
-        id: PropertyId::FontVariantEastAsian,
-        initial: "normal",
-        syntax: &EAST_ASIAN,
-    },
-    ExtRow {
-        id: PropertyId::FontVariantEmoji,
-        initial: "normal",
-        syntax: &Syntax::Keywords(&["normal", "text", "emoji", "unicode"]),
-    },
-    ExtRow {
-        id: PropertyId::FontVariantLigatures,
-        initial: "normal",
-        syntax: &LIGATURES,
-    },
-    ExtRow {
-        id: PropertyId::FontVariantNumeric,
-        initial: "normal",
-        syntax: &NUMERIC,
-    },
-    ExtRow {
-        id: PropertyId::FontVariantPosition,
-        initial: "normal",
-        syntax: &Syntax::Keywords(&["normal", "sub", "super"]),
-    },
-    ExtRow {
-        id: PropertyId::FontVariationSettings,
-        initial: "normal",
-        syntax: &VARIATION_SETTINGS,
-    },
-    ExtRow {
-        id: PropertyId::FontWidth,
-        initial: "100%",
-        syntax: &FONT_WIDTH,
-    },
-    ExtRow {
-        id: PropertyId::MathStyle,
-        initial: "normal",
-        syntax: &Syntax::Keywords(&["normal", "compact"]),
-    },
+    row!(FontFeatureSettings, "normal", &FEATURE_SETTINGS),
+    row!(FontKerning, "auto", &KERNING),
+    row!(FontLanguageOverride, "normal", &LANGUAGE_OVERRIDE),
+    row!(FontOpticalSizing, "auto", &AUTO_NONE),
+    row!(FontPalette, "normal", &FONT_PALETTE),
+    row!(FontSizeAdjust, "none", &FONT_SIZE_ADJUST),
+    row!(FontSynthesisPosition, "auto", &AUTO_NONE),
+    row!(FontSynthesisSmallCaps, "auto", &AUTO_NONE),
+    row!(FontSynthesisStyle, "auto", &SYNTHESIS_STYLE),
+    row!(FontSynthesisWeight, "auto", &AUTO_NONE),
+    row!(FontVariantAlternates, "normal", &VARIANT_ALTERNATES),
+    row!(FontVariantCaps, "normal", &VARIANT_CAPS),
+    row!(FontVariantEastAsian, "normal", &EAST_ASIAN),
+    row!(FontVariantEmoji, "normal", &VARIANT_EMOJI),
+    row!(FontVariantLigatures, "normal", &LIGATURES),
+    row!(FontVariantNumeric, "normal", &NUMERIC),
+    row!(FontVariantPosition, "normal", &VARIANT_POSITION),
+    row!(FontVariationSettings, "normal", &VARIATION_SETTINGS),
+    row!(FontWidth, "100%", &FONT_WIDTH),
+    row!(MathStyle, "normal", &MATH_STYLE),
 ];
 
 /// Keep a 4-character printable-ASCII font tag (FontTag::parse).
@@ -284,8 +221,9 @@ fn dedup_settings(entries: Vec<(Box<str>, ExtValue)>) -> Vec<(Box<str>, ExtValue
     out
 }
 
-/// Computed font-feature-settings: sorted, deduplicated, value 1 left out.
-fn feature_settings(value: ExtValue) -> Option<ExtValue> {
+/// Parse a settings list, sort and dedupe it, and serialize the result.
+#[inline(never)]
+fn settings_output(value: ExtValue, default_one: bool, omit_one: bool) -> Option<ExtValue> {
     let ExtValue::List { items, .. } = value else {
         return None;
     };
@@ -297,14 +235,15 @@ fn feature_settings(value: ExtValue) -> Option<ExtValue> {
         let parts = parts.into_vec();
         let (tag, value) = match parts.as_slice() {
             [ExtValue::Str(tag), value] => (tag.clone(), value.clone()),
-            [ExtValue::Str(tag)] => (tag.clone(), ExtValue::Integer(1)),
+            [ExtValue::Str(tag)] if default_one => (tag.clone(), ExtValue::Integer(1)),
             _ => return None,
         };
         entries.push((tag, value));
     }
+    let entries = dedup_settings(entries);
     let mut out = Vec::with_capacity(entries.len());
-    for (tag, value) in dedup_settings(entries) {
-        if value == ExtValue::Integer(1) {
+    for (tag, value) in entries {
+        if omit_one && value == ExtValue::Integer(1) {
             out.push(ExtValue::Str(tag));
         } else {
             out.push(ExtValue::List {
@@ -319,37 +258,18 @@ fn feature_settings(value: ExtValue) -> Option<ExtValue> {
     })
 }
 
+/// Computed font-feature-settings: sorted, deduplicated, value 1 left out.
+fn feature_settings(value: ExtValue) -> Option<ExtValue> {
+    settings_output(value, true, true)
+}
+
 /// Computed font-variation-settings: sorted and deduplicated, value always kept.
 fn variation_settings(value: ExtValue) -> Option<ExtValue> {
-    let ExtValue::List { items, .. } = value else {
-        return None;
-    };
-    let mut entries: Vec<(Box<str>, ExtValue)> = Vec::with_capacity(items.len());
-    for item in items.into_vec() {
-        let ExtValue::List { items: parts, .. } = item else {
-            return None;
-        };
-        let parts = parts.into_vec();
-        let (tag, value) = match parts.as_slice() {
-            [ExtValue::Str(tag), value] => (tag.clone(), value.clone()),
-            _ => return None,
-        };
-        entries.push((tag, value));
-    }
-    let mut out = Vec::with_capacity(entries.len());
-    for (tag, value) in dedup_settings(entries) {
-        out.push(ExtValue::List {
-            sep: Sep::Space,
-            items: vec![ExtValue::Str(tag), value].into_boxed_slice(),
-        });
-    }
-    Some(ExtValue::List {
-        sep: Sep::Comma,
-        items: out.into_boxed_slice(),
-    })
+    settings_output(value, false, false)
 }
 
 /// Keep a 1-to-4-byte ASCII language tag, trailing whitespace trimmed (FontLanguageOverride).
+#[inline(never)]
 fn language_tag(value: ExtValue) -> Option<ExtValue> {
     let ExtValue::Str(raw) = value else {
         return None;
@@ -361,6 +281,7 @@ fn language_tag(value: ExtValue) -> Option<ExtValue> {
 }
 
 /// Parse normal, light, dark or a dashed ident (FontPalette::parse).
+#[inline(never)]
 fn font_palette(
     input: &mut Input<'_>,
     _pool: &mut StylePool,
@@ -383,6 +304,7 @@ fn font_palette(
 }
 
 /// Parse font-size-adjust, resolving from-font from the font metric ratios.
+#[inline(never)]
 fn font_size_adjust(
     input: &mut Input<'_>,
     pool: &mut StylePool,
@@ -448,6 +370,7 @@ fn basis_value(prefix: Option<&'static str>, value: f32) -> ExtValue {
 }
 
 /// Resolve a font-width keyword or percentage to the 1/64 percent fixed point.
+#[inline(never)]
 fn font_width(value: ExtValue) -> Option<ExtValue> {
     let percent = match value {
         ExtValue::Keyword("ultra-condensed") => 50.0,
@@ -480,6 +403,7 @@ fn alternate_slot(name: &str) -> Option<(usize, bool)> {
 }
 
 /// Parse font-variant-alternates, one of each part in Stylo's output order.
+#[inline(never)]
 fn variant_alternates(
     input: &mut Input<'_>,
     pool: &mut StylePool,
@@ -492,13 +416,8 @@ fn variant_alternates(
         input.next_component()?;
         return Some(ExtValue::Keyword("normal"));
     }
-    let mut slots: Vec<Option<ExtValue>> = vec![None; 7];
-    let mut count = 0usize;
+    let mut slots: [Option<ExtValue>; 7] = std::array::from_fn(|_| None);
     while input.peek().is_some() {
-        count += 1;
-        if count > 7 {
-            return None;
-        }
         let component = input.next_component()?;
         if component.kind() == ComponentKind::Ident {
             if !unescape_css(component.text()).eq_ignore_ascii_case("historical-forms") {
@@ -548,6 +467,7 @@ fn exclusive(bits: u16, pairs: &[(u16, u16)]) -> bool {
 }
 
 /// Parse a bitflags value: a single keyword alone, or mixed keywords in any order.
+#[inline(never)]
 fn parse_flags(
     input: &mut Input<'_>,
     singles: &[(&'static str, u16)],

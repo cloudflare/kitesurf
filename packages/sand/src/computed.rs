@@ -161,12 +161,7 @@ struct Interner<T, Id> {
 
 impl<T: Clone + Eq + Hash, Id: PoolIndex> Interner<T, Id> {
     fn with_initial(initial: T) -> Self {
-        let mut interner = Self {
-            initial: initial.clone(),
-            items: vec![initial],
-            slots: Vec::new(),
-            _id: std::marker::PhantomData,
-        };
+        let mut interner = Self::with_initial_lazy(initial);
         interner.ensure_slots();
         interner
     }
@@ -193,10 +188,7 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> Interner<T, Id> {
         self.push_new(value, hash)
     }
 
-    fn intern_ref(&mut self, value: &T) -> Id
-    where
-        T: Clone,
-    {
+    fn intern_ref(&mut self, value: &T) -> Id {
         if self.slots.is_empty() && self.items.first() == Some(value) {
             return Id::from_index(0);
         }
@@ -241,6 +233,8 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> Interner<T, Id> {
         id
     }
 
+    #[cold]
+    #[inline(never)]
     fn place(slots: &mut [(u32, u32)], hash: u32, stored: u32) {
         let Some(mask) = slots.len().checked_sub(1) else {
             return;
@@ -303,7 +297,7 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> InheritedInterner<T, Id> {
         }
     }
 
-    fn intern<F: Fn(T) -> T>(&mut self, value: T, project: F) -> Id {
+    fn intern(&mut self, value: T, project: fn(T) -> T) -> Id {
         self.inner.ensure_slots();
         let hash = hash_item(&value);
         if let Some(id) = self.inner.lookup_id(hash, &value) {
@@ -314,7 +308,7 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> InheritedInterner<T, Id> {
 
     #[cold]
     #[inline(never)]
-    fn intern_new<F: Fn(T) -> T>(&mut self, value: T, hash: u32, project: F) -> Id {
+    fn intern_new(&mut self, value: T, hash: u32, project: fn(T) -> T) -> Id {
         let projection = project(value.clone());
         let inherited = if projection == value {
             None
@@ -347,6 +341,7 @@ static INITIAL_EXT: OnceLock<ExtStyle> = OnceLock::new();
 static INITIAL_GRID: OnceLock<grid::GridStyle> = OnceLock::new();
 static INITIAL_EFFECTS: OnceLock<EffectsStyle> = OnceLock::new();
 const INITIAL_FONT_FAMILY: &[String] = &[];
+static INITIAL_CALC: CalcNode = CalcNode::Linear { px: 0.0, pct: 0.0 };
 
 fn initial_ext() -> &'static ExtStyle {
     INITIAL_EXT.get_or_init(ExtStyle::default)
@@ -393,16 +388,6 @@ impl ColdPools {
     }
 }
 
-/// Result of consulting a custom property chain checkpoint.
-enum CheckpointHit {
-    /// The chain node has no checkpoint yet.
-    Miss,
-    /// The checkpoint resolves the name to an entry link.
-    Found(CustomPropsId),
-    /// The checkpoint proves the name is absent from the chain.
-    Absent,
-}
-
 /// Lazily built custom property chain checkpoints and deep-walk counters.
 #[derive(Clone, Debug, Default)]
 struct CustomPropIndex {
@@ -436,6 +421,20 @@ impl Default for StylePool {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Define `StylePool` getters that read a cold interner, falling back to its initial value.
+macro_rules! cold_getter {
+    ($($vis:vis fn $name:ident($idty:ty) -> $out:ty = $field:ident, $fallback:expr;)*) => {
+        $(
+            $vis fn $name(&self, id: $idty) -> &$out {
+                match &self.cold {
+                    Some(cold) => cold.$field.get(id),
+                    None => $fallback,
+                }
+            }
+        )*
+    };
 }
 
 impl StylePool {
@@ -482,11 +481,8 @@ impl StylePool {
         self.paints.get(id)
     }
 
-    pub fn ext_style(&self, id: ExtId) -> &ExtStyle {
-        match &self.cold {
-            Some(cold) => cold.exts.get(id),
-            None => initial_ext(),
-        }
+    cold_getter! {
+        pub fn ext_style(ExtId) -> ExtStyle = exts, initial_ext();
     }
 
     pub fn ext_value(&self, id: ExtId, prop: PropertyId) -> Option<&ExtValue> {
@@ -506,25 +502,10 @@ impl StylePool {
         self.ext_initials.borrow_mut().insert(id, value);
     }
 
-    pub fn font_families(&self, id: FontFamilyId) -> &[String] {
-        match &self.cold {
-            Some(cold) => cold.font_families.get(id).as_slice(),
-            None => INITIAL_FONT_FAMILY,
-        }
-    }
-
-    pub fn grid(&self, id: GridStyleId) -> &grid::GridStyle {
-        match &self.cold {
-            Some(cold) => cold.grids.get(id),
-            None => initial_grid(),
-        }
-    }
-
-    pub fn effects(&self, id: EffectsStyleId) -> &EffectsStyle {
-        match &self.cold {
-            Some(cold) => cold.effects.get(id),
-            None => initial_effects(),
-        }
+    cold_getter! {
+        pub fn font_families(FontFamilyId) -> [String] = font_families, INITIAL_FONT_FAMILY;
+        pub fn grid(GridStyleId) -> grid::GridStyle = grids, initial_grid();
+        pub fn effects(EffectsStyleId) -> EffectsStyle = effects, initial_effects();
     }
 
     pub fn intern_box(&mut self, style: ComputedBox) -> StyleId {
@@ -597,12 +578,8 @@ impl StylePool {
         }
     }
 
-    pub(crate) fn calc_expr(&self, id: CalcExprId) -> &CalcNode {
-        static INITIAL: CalcNode = CalcNode::Linear { px: 0.0, pct: 0.0 };
-        match &self.cold {
-            Some(cold) => cold.calc_exprs.get(id),
-            None => &INITIAL,
-        }
+    cold_getter! {
+        pub(crate) fn calc_expr(CalcExprId) -> CalcNode = calc_exprs, &INITIAL_CALC;
     }
 
     #[cold]
@@ -625,6 +602,8 @@ impl StylePool {
     }
 
     /// Drop lookup indexes and spare capacity for read-only use after styling.
+    #[cold]
+    #[inline(never)]
     pub fn release_lookup_tables(&mut self) {
         self.boxes.release_lookup();
         self.rares.release_lookup();
@@ -735,15 +714,24 @@ impl StylePool {
         if viewed.is_none() && self.custom_prop_atom(parent, name) == Some(value_id) {
             return parent;
         }
-        let key = (parent, custom_prop_key(name, Some(value_id)));
+        self.push_custom_prop(parent, name, Some(value_id))
+    }
+
+    /// Intern a new custom property link, cache it, and advance the view.
+    fn push_custom_prop(
+        &mut self,
+        parent: CustomPropsId,
+        name: AtomId,
+        value: Option<AtomId>,
+    ) -> CustomPropsId {
+        let key = (parent, custom_prop_key(name, value));
         let id = self.custom_props.intern(CustomPropsEntry {
             parent,
             name,
-            value: Some(value_id),
+            value,
         });
         self.custom_prop_cache.insert(key, id);
-        self.custom_prop_view
-            .advance(parent, id, name, Some(value_id));
+        self.custom_prop_view.advance(parent, id, name, value);
         id
     }
 
@@ -756,15 +744,7 @@ impl StylePool {
         if self.custom_prop_atom(parent, name).is_none() {
             return parent;
         }
-        let key = (parent, custom_prop_key(name, None));
-        let id = self.custom_props.intern(CustomPropsEntry {
-            parent,
-            name,
-            value: None,
-        });
-        self.custom_prop_cache.insert(key, id);
-        self.custom_prop_view.advance(parent, id, name, None);
-        id
+        self.push_custom_prop(parent, name, None)
     }
 
     /// Prepare for setting many properties on `id`, so that each one does not walk the chain.
@@ -870,24 +850,14 @@ impl StylePool {
         None
     }
 
-    fn lookup_checkpoint(&self, id: CustomPropsId, name: AtomId) -> CheckpointHit {
-        let index = self.custom_prop_index.borrow();
-        let Some(map) = index.checkpoints.get(&id) else {
-            return CheckpointHit::Miss;
-        };
-        match map.get(&name) {
-            Some(&entry_id) => CheckpointHit::Found(entry_id),
-            None => CheckpointHit::Absent,
-        }
-    }
-
     fn checkpoint_atom(&self, id: CustomPropsId, name: AtomId) -> Option<AtomId> {
-        match self.lookup_checkpoint(id, name) {
-            CheckpointHit::Found(entry_id) => self.custom_props.get(entry_id).value,
-            CheckpointHit::Absent | CheckpointHit::Miss => None,
-        }
+        let index = self.custom_prop_index.borrow();
+        let entry_id = *index.checkpoints.get(&id)?.get(&name)?;
+        self.custom_props.get(entry_id).value
     }
 
+    #[cold]
+    #[inline(never)]
     fn note_deep_walk(&self, id: CustomPropsId) -> bool {
         let position = id.index();
         let mut state = self.custom_prop_index.borrow_mut();
@@ -901,6 +871,8 @@ impl StylePool {
         *count >= CHECKPOINT_HOT_WALKS
     }
 
+    #[cold]
+    #[inline(never)]
     fn build_prop_checkpoint(&self, id: CustomPropsId) {
         let mut state = self.custom_prop_index.borrow_mut();
         let mut trail = Vec::new();
@@ -1320,65 +1292,29 @@ mod tests {
     fn serializes_standard_and_custom_properties() {
         let mut pool = StylePool::new();
         let initial = StyleId::INITIAL;
-        assert_eq!(
-            pool.serialize_property(initial, "display").as_deref(),
-            Some("inline")
-        );
-        assert_eq!(
-            pool.serialize_property(initial, "width").as_deref(),
-            Some("auto")
-        );
-        assert_eq!(
-            pool.serialize_property(initial, "font-size").as_deref(),
-            Some("16px")
-        );
-        assert_eq!(
-            pool.serialize_property(initial, "line-height").as_deref(),
-            Some("normal")
-        );
-        assert_eq!(
-            pool.serialize_property(initial, "z-index").as_deref(),
-            Some("auto")
-        );
-        assert_eq!(
-            pool.serialize_property(initial, "color").as_deref(),
-            Some("rgb(0, 0, 0)")
-        );
-        assert_eq!(
-            pool.serialize_property(initial, "background-color")
-                .as_deref(),
-            Some("rgba(0, 0, 0, 0)")
-        );
-        assert_eq!(
-            pool.serialize_property(initial, "opacity").as_deref(),
-            Some("1")
-        );
-        assert_eq!(
-            pool.serialize_property(initial, "visibility").as_deref(),
-            Some("visible")
-        );
-        assert_eq!(
-            pool.serialize_property(initial, "flex-direction")
-                .as_deref(),
-            Some("row")
-        );
-        assert_eq!(
-            pool.serialize_property(initial, "overflow-x").as_deref(),
-            Some("visible")
-        );
-        assert_eq!(
-            pool.serialize_property(initial, "margin-top").as_deref(),
-            Some("0px")
-        );
-        assert_eq!(
-            pool.serialize_property(initial, "border-top-style")
-                .as_deref(),
-            Some("none")
-        );
-        assert_eq!(
-            pool.serialize_property(initial, "outline-color").as_deref(),
-            Some("currentcolor")
-        );
+        let cases = [
+            ("display", "inline"),
+            ("width", "auto"),
+            ("font-size", "16px"),
+            ("line-height", "normal"),
+            ("z-index", "auto"),
+            ("color", "rgb(0, 0, 0)"),
+            ("background-color", "rgba(0, 0, 0, 0)"),
+            ("opacity", "1"),
+            ("visibility", "visible"),
+            ("flex-direction", "row"),
+            ("overflow-x", "visible"),
+            ("margin-top", "0px"),
+            ("border-top-style", "none"),
+            ("outline-color", "currentcolor"),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(
+                pool.serialize_property(initial, name).as_deref(),
+                Some(expected),
+                "{name}"
+            );
+        }
         assert_eq!(pool.serialize_property(initial, "unknown-prop"), None);
 
         let mut style = pool.inherit_from(initial);
@@ -1394,26 +1330,20 @@ mod tests {
             ..PaintStyle::default()
         });
         let id = pool.intern_box(style);
-        assert_eq!(
-            pool.serialize_property(id, "display").as_deref(),
-            Some("flex")
-        );
-        assert_eq!(
-            pool.serialize_property(id, "width").as_deref(),
-            Some("calc(50% + 10px)")
-        );
-        assert_eq!(
-            pool.serialize_property(id, "color").as_deref(),
-            Some("rgba(255, 0, 0, 0.5)")
-        );
-        assert_eq!(
-            pool.serialize_property(id, "--accent").as_deref(),
-            Some("rebeccapurple")
-        );
-        assert_eq!(
-            pool.serialize_property(id, "DISPLAY").as_deref(),
-            Some("flex")
-        );
+        let cases = [
+            ("display", "flex"),
+            ("width", "calc(50% + 10px)"),
+            ("color", "rgba(255, 0, 0, 0.5)"),
+            ("--accent", "rebeccapurple"),
+            ("DISPLAY", "flex"),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(
+                pool.serialize_property(id, name).as_deref(),
+                Some(expected),
+                "{name}"
+            );
+        }
     }
 
     #[test]

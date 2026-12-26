@@ -196,9 +196,7 @@ pub fn hash_ascii_lower_64(s: &str) -> u64 {
     let mut hash = HASH64_OFFSET_BASIS;
     let mut chunks = bytes.chunks_exact(4);
     for chunk in &mut chunks {
-        let Ok(word) = <[u8; 4]>::try_from(chunk) else {
-            break;
-        };
+        let word = [chunk[0], chunk[1], chunk[2], chunk[3]];
         let lower = swar_lower_u32(u32::from_le_bytes(word));
         hash = (hash ^ u64::from(lower)).wrapping_mul(HASH64_PRIME);
     }
@@ -261,16 +259,12 @@ impl DocBloom {
     }
 
     pub fn insert_str(&mut self, s: &str) {
-        self.insert_hash(doc_bloom_hash64(s));
+        self.insert_hash(hash_ascii_lower_64(s));
     }
 
     pub fn contains_str(&self, s: &str) -> bool {
-        self.contains_hash(doc_bloom_hash64(s))
+        self.contains_hash(hash_ascii_lower_64(s))
     }
-}
-
-fn doc_bloom_hash64(s: &str) -> u64 {
-    hash_ascii_lower_64(s)
 }
 
 #[inline]
@@ -283,10 +277,11 @@ const fn swar_lower_u32(word: u32) -> u32 {
     word | (upper >> 2)
 }
 
-fn insert_presence(bloom: &mut AncestorFilter, doc_bloom: &mut DocBloom, s: &str) {
+fn insert_presence(bloom: &mut AncestorFilter, doc_bloom: &mut DocBloom, s: &str) -> u32 {
     let hash = hash_ascii_lower_64(s);
     set_mask_bit(&mut bloom.0, hash as u32);
     doc_bloom.insert_hash(hash);
+    hash as u32
 }
 
 #[derive(Clone, Debug)]
@@ -304,6 +299,7 @@ impl DocPresence {
     }
 }
 
+#[inline(never)]
 pub fn scan_doc_presence<D: crate::dom::DomView>(dom: &D) -> DocPresence {
     let mut state_mask = ElementState::EMPTY;
     let mut bloom = AncestorFilter::new();
@@ -321,8 +317,7 @@ pub fn scan_doc_presence<D: crate::dom::DomView>(dom: &D) -> DocPresence {
                 insert_presence(&mut bloom, &mut doc_bloom, id);
             }
             dom.for_each_class(node, &mut |class| {
-                insert_presence(&mut bloom, &mut doc_bloom, class);
-                let slot = (hash_str(class) as usize) & 2047;
+                let slot = (insert_presence(&mut bloom, &mut doc_bloom, class) as usize) & 2047;
                 class_freq[slot] = class_freq[slot].saturating_add(1);
             });
             bloom_ok = bloom_ok
@@ -330,18 +325,11 @@ pub fn scan_doc_presence<D: crate::dom::DomView>(dom: &D) -> DocPresence {
                     insert_presence(&mut bloom, &mut doc_bloom, attr);
                 });
         }
-        if let Some(child) = dom.first_child(node) {
-            stack.push(child);
-        }
-        if let Some(sibling) = dom.next_sibling(node) {
-            stack.push(sibling);
-        }
+        stack.extend(dom.first_child(node));
+        stack.extend(dom.next_sibling(node));
     }
-    let (bloom, doc_bloom) = if bloom_ok {
-        (Some(bloom), Some(doc_bloom))
-    } else {
-        (None, None)
-    };
+    let bloom = bloom_ok.then_some(bloom);
+    let doc_bloom = bloom_ok.then_some(doc_bloom);
     DocPresence {
         state_mask,
         bloom,
@@ -363,16 +351,11 @@ pub(crate) fn selector_passes_presence(sel: &CompiledSelector, presence: &DocPre
     let Some(doc_bloom) = &presence.doc_bloom else {
         return true;
     };
-    sel.ops.iter().all(|op| op_passes_doc_bloom(op, doc_bloom))
-}
-
-fn op_passes_doc_bloom(op: &SelectorOp, doc_bloom: &DocBloom) -> bool {
-    match op {
-        SelectorOp::Id(id) => doc_bloom.contains_str(id),
-        SelectorOp::Class(class) => doc_bloom.contains_str(class),
+    sel.ops.iter().all(|op| match op {
+        SelectorOp::Id(id) | SelectorOp::Class(id) => doc_bloom.contains_str(id),
         SelectorOp::Tag { name, .. } if !name.is_empty() => doc_bloom.contains_str(name),
         _ => true,
-    }
+    })
 }
 
 pub(crate) fn set_mask_bit(mask: &mut [u64; 2], hash: u32) {
@@ -484,6 +467,7 @@ impl CompiledSelector {
         }
     }
 
+    #[inline(never)]
     pub fn extract_features(&self) -> InvalidationFeatures {
         let mut features = InvalidationFeatures::default();
         walk_nested_ops(&self.ops, &mut |op| match op {
@@ -506,7 +490,7 @@ impl CompiledSelector {
         features
     }
 
-    pub fn for_each_attr_name(&self, f: &mut impl FnMut(&str)) {
+    pub fn for_each_attr_name(&self, f: &mut dyn FnMut(&str)) {
         walk_nested_ops(&self.ops, &mut |op| {
             if let SelectorOp::Attr(attr) = op {
                 f(&attr.name);
@@ -514,7 +498,7 @@ impl CompiledSelector {
         });
     }
 
-    pub fn for_each_id_name(&self, f: &mut impl FnMut(&str)) {
+    pub fn for_each_id_name(&self, f: &mut dyn FnMut(&str)) {
         walk_nested_ops(&self.ops, &mut |op| {
             if let SelectorOp::Id(id) = op {
                 f(id);
@@ -522,7 +506,7 @@ impl CompiledSelector {
         });
     }
 
-    pub fn for_each_class_name(&self, f: &mut impl FnMut(&str)) {
+    pub fn for_each_class_name(&self, f: &mut dyn FnMut(&str)) {
         walk_nested_ops(&self.ops, &mut |op| {
             if let SelectorOp::Class(class) = op {
                 f(class);
@@ -531,28 +515,25 @@ impl CompiledSelector {
     }
 }
 
-fn walk_nested_ops(ops: &[SelectorOp], visit: &mut impl FnMut(&SelectorOp)) {
-    for op in ops {
-        visit(op);
-        match op {
-            SelectorOp::Is(list) | SelectorOp::Not(list) | SelectorOp::Has(list) => {
-                walk_selector_ops(list, visit);
-            }
-            SelectorOp::Pseudo(PseudoClass::Nth { of: Some(list), .. }) => {
-                walk_selector_ops(list, visit);
-            }
-            SelectorOp::Pseudo(PseudoClass::Host(Some(list)))
-            | SelectorOp::Pseudo(PseudoClass::HostContext(list)) => {
-                walk_selector_ops(list, visit);
-            }
-            _ => {}
-        }
+fn nested_selector_list(op: &SelectorOp) -> Option<&[CompiledSelector]> {
+    match op {
+        SelectorOp::Is(list) | SelectorOp::Not(list) | SelectorOp::Has(list) => Some(list),
+        SelectorOp::Pseudo(PseudoClass::Nth { of: Some(list), .. }) => Some(list),
+        SelectorOp::Pseudo(PseudoClass::Host(Some(list)))
+        | SelectorOp::Pseudo(PseudoClass::HostContext(list)) => Some(list),
+        _ => None,
     }
 }
 
-fn walk_selector_ops(list: &[CompiledSelector], visit: &mut impl FnMut(&SelectorOp)) {
-    for selector in list {
-        walk_nested_ops(&selector.ops, visit);
+#[inline(never)]
+fn walk_nested_ops(ops: &[SelectorOp], visit: &mut dyn FnMut(&SelectorOp)) {
+    for op in ops {
+        visit(op);
+        if let Some(list) = nested_selector_list(op) {
+            for selector in list {
+                walk_nested_ops(&selector.ops, visit);
+            }
+        }
     }
 }
 
@@ -647,6 +628,7 @@ fn rarest_rightmost_class<'a>(ops: &'a [SelectorOp], presence: &DocPresence) -> 
     best.map(|(class, _)| class)
 }
 
+#[inline(never)]
 fn collect_rightmost_refs<'a>(
     sel: &'a CompiledSelector,
     presence: Option<&DocPresence>,
@@ -719,20 +701,21 @@ pub enum SelectorParseError {
 }
 
 #[cfg(test)]
+fn parse_one(input: &str) -> CompiledSelector {
+    use crate::limits::StyleLimits;
+    let mut list = parse_selector_list(input, &StyleLimits::default()).expect("parse");
+    assert_eq!(list.selectors.len(), 1);
+    list.selectors.remove(0)
+}
+
+#[cfg(test)]
 mod presence_tests {
     use super::*;
     use crate::dom::{DomView, TestDom};
-    use crate::limits::StyleLimits;
-
-    fn compile(input: &str) -> CompiledSelector {
-        let mut list = parse_selector_list(input, &StyleLimits::default()).expect("parse");
-        assert_eq!(list.selectors.len(), 1);
-        list.selectors.remove(0)
-    }
 
     fn passes(dom: &TestDom, input: &str) -> bool {
         let presence = scan_doc_presence(dom);
-        selector_passes_presence(&compile(input), &presence)
+        selector_passes_presence(&parse_one(input), &presence)
     }
 
     fn doc() -> TestDom {
@@ -783,12 +766,9 @@ mod presence_tests {
 mod rightmost_ref_tests {
     use super::*;
     use crate::dom::TestDom;
-    use crate::limits::StyleLimits;
 
-    fn parse_one(input: &str) -> CompiledSelector {
-        let mut list = parse_selector_list(input, &StyleLimits::default()).expect("parse");
-        assert_eq!(list.selectors.len(), 1);
-        list.selectors.remove(0)
+    fn assert_key(input: &str, expected: RightmostKeyRef<'_>) {
+        assert_eq!(parse_one(input).rightmost_key(), expected, "{input}");
     }
 
     #[test]
@@ -808,16 +788,15 @@ mod rightmost_ref_tests {
     #[test]
     fn wide_where_list_keeps_all_tag_keys() {
         let selector = parse_one(":where(h1, h2, h3, h4, h5, h6, p, ul, ol, li, pre, code)");
-        let tags: Vec<String> = extract_rightmost_keys(&selector)
-            .into_iter()
-            .map(|key| match key {
-                RightmostKey::Tag(name) => name,
-                other => panic!("expected tag key, got {other:?}"),
-            })
-            .collect();
+        let expected: Vec<RightmostKey> = [
+            "h1", "h2", "h3", "h4", "h5", "h6", "p", "ul", "ol", "li", "pre", "code",
+        ]
+        .into_iter()
+        .map(|tag| RightmostKey::Tag(tag.to_owned()))
+        .collect();
         assert_eq!(
-            tags,
-            ["h1", "h2", "h3", "h4", "h5", "h6", "p", "ul", "ol", "li", "pre", "code"]
+            extract_rightmost_keys(&selector).as_slice(),
+            expected.as_slice()
         );
     }
 
@@ -854,41 +833,19 @@ mod rightmost_ref_tests {
 
     #[test]
     fn rightmost_ranking_prefers_id_class_attr_tag() {
-        assert_eq!(
-            parse_one("div.cls[data-x]#id").rightmost_key(),
-            RightmostKeyRef::Id("id")
-        );
-        assert_eq!(
-            parse_one("div[data-x].cls").rightmost_key(),
-            RightmostKeyRef::Class("cls")
-        );
-        assert_eq!(
-            parse_one("div[data-x]").rightmost_key(),
-            RightmostKeyRef::Attr("data-x")
-        );
-        assert_eq!(
-            parse_one("div").rightmost_key(),
-            RightmostKeyRef::Tag("div")
-        );
+        assert_key("div.cls[data-x]#id", RightmostKeyRef::Id("id"));
+        assert_key("div[data-x].cls", RightmostKeyRef::Class("cls"));
+        assert_key("div[data-x]", RightmostKeyRef::Attr("data-x"));
+        assert_key("div", RightmostKeyRef::Tag("div"));
     }
 
     #[test]
     fn rightmost_first_wins_ties_and_stops_at_combinator() {
-        assert_eq!(
-            parse_one(".a.b").rightmost_key(),
-            RightmostKeyRef::Class("a")
-        );
-        assert_eq!(parse_one("#a#b").rightmost_key(), RightmostKeyRef::Id("a"));
-        assert_eq!(
-            parse_one("div.foo span").rightmost_key(),
-            RightmostKeyRef::Tag("span")
-        );
+        assert_key(".a.b", RightmostKeyRef::Class("a"));
+        assert_key("#a#b", RightmostKeyRef::Id("a"));
+        assert_key("div.foo span", RightmostKeyRef::Tag("span"));
         for input in ["*", ".anc *", ":hover", ":is(.a, .b)"] {
-            assert_eq!(
-                parse_one(input).rightmost_key(),
-                RightmostKeyRef::Universal,
-                "{input}"
-            );
+            assert_key(input, RightmostKeyRef::Universal);
         }
     }
 
@@ -903,9 +860,7 @@ mod rightmost_ref_tests {
                 SelectorOp::Tag { name, .. } => Some(name.as_str()),
                 _ => None,
             });
-            let Some(op_str) = op_str else {
-                panic!("{input}: expected a keyed op")
-            };
+            let op_str = op_str.unwrap_or_else(|| panic!("{input}: expected a keyed op"));
             let borrowed = match selector.rightmost_key() {
                 RightmostKeyRef::Id(value)
                 | RightmostKeyRef::Class(value)

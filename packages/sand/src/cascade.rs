@@ -25,7 +25,8 @@ use crate::cascade::rule_index::{
 };
 use crate::computed::{ComputedBox, DisplayMode, FontFamilyId, StyleId, StylePool};
 use crate::cssom::container::{
-    eval_compiled_container_condition, ContainerMetrics, ContainerRequirement,
+    eval_compiled_container_condition, CompiledContainerQuery, ContainerMetrics,
+    ContainerRequirement,
 };
 use crate::dom::{DomView, ElementState, FontMetrics, MediaEnv, NodeId};
 use crate::hints::{collect_presentational_hints_into, is_presentational_hint_attr};
@@ -113,12 +114,12 @@ impl DocumentStyles {
         scope: InvalidationScope,
     ) -> usize {
         self.pool.reset_pass_counters();
-        let no_match =
-            !scope.self_dirty && !scope.descendants && !scope.siblings && !scope.document;
-        if no_match {
+        if !scope.self_dirty && !scope.descendants && !scope.siblings && !scope.document {
             return 0;
         }
-        let mut resolver = Resolver::new(dom, index, limits, env, dom.is_quirks_mode());
+        let presence = scan_doc_presence(dom);
+        let mut resolver =
+            Resolver::new_with_presence(dom, index, limits, env, dom.is_quirks_mode(), presence);
         if scope.document {
             return resolver.restyle_from(dom.root(), self);
         }
@@ -159,23 +160,7 @@ pub fn resolve_document<D: DomView, M: MediaEnv, F: FontMetrics>(
         config.quirks_mode,
         presence,
     );
-    let mut styles = DocumentStyles {
-        node_styles: vec![StyleId::INITIAL; dom.node_count()],
-        ..DocumentStyles::default()
-    };
-    styles.pool.reset_pass_counters();
-    let start = Frame::new(
-        StyleId::INITIAL,
-        1,
-        false,
-        AncestorFilter::new(),
-        dom.root(),
-        1,
-        0,
-        false,
-    );
-    resolver.walk_subtree(start, &mut styles);
-    styles
+    resolver.resolve_whole_document(dom.node_count(), dom.root())
 }
 
 /// Resolve styles for all elements in `dom` using a pre-built `RuleIndex`.
@@ -186,30 +171,15 @@ pub fn resolve_document_with_index<D: DomView, M: MediaEnv, F: FontMetrics>(
     fonts: &F,
     config: &SandConfig,
 ) -> DocumentStyles {
-    let mut resolver = Resolver::new(
+    let mut resolver = Resolver::new_with_presence(
         dom,
         index,
         &config.limits,
         resolve_env(media, fonts),
         config.quirks_mode,
+        scan_doc_presence(dom),
     );
-    let mut styles = DocumentStyles {
-        node_styles: vec![StyleId::INITIAL; dom.node_count()],
-        ..DocumentStyles::default()
-    };
-    styles.pool.reset_pass_counters();
-    let start = Frame::new(
-        StyleId::INITIAL,
-        1,
-        false,
-        AncestorFilter::new(),
-        dom.root(),
-        1,
-        0,
-        false,
-    );
-    resolver.walk_subtree(start, &mut styles);
-    styles
+    resolver.resolve_whole_document(dom.node_count(), dom.root())
 }
 
 pub fn restyle_subtree<D: DomView, M: MediaEnv, F: FontMetrics>(
@@ -223,12 +193,13 @@ pub fn restyle_subtree<D: DomView, M: MediaEnv, F: FontMetrics>(
 ) {
     styles.pool.reset_pass_counters();
     let index = build_rule_index(&config.ua_stylesheet, author_sheets, media, &config.limits);
-    let mut resolver = Resolver::new(
+    let mut resolver = Resolver::new_with_presence(
         dom,
         &index,
         &config.limits,
         resolve_env(media, fonts),
         config.quirks_mode,
+        scan_doc_presence(dom),
     );
     resolver.restyle_from(root, styles);
 }
@@ -292,22 +263,11 @@ impl MissFlags {
         has_hints: bool,
         has_children: bool,
     ) -> Self {
-        let mut bits = 0u8;
-        if is_document_root {
-            bits |= Self::IS_DOCUMENT_ROOT;
-        }
-        if equiv_shareable {
-            bits |= Self::EQUIV_SHAREABLE;
-        }
-        if shareable {
-            bits |= Self::SHAREABLE;
-        }
-        if has_hints {
-            bits |= Self::HAS_HINTS;
-        }
-        if has_children {
-            bits |= Self::HAS_CHILDREN;
-        }
+        let bits = u8::from(is_document_root)
+            | (u8::from(equiv_shareable) << 1)
+            | (u8::from(shareable) << 2)
+            | (u8::from(has_hints) << 3)
+            | (u8::from(has_children) << 4);
         Self(bits)
     }
 
@@ -410,28 +370,19 @@ struct Frame {
 }
 
 impl Frame {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        parent_style: StyleId,
-        parent_equiv: u32,
-        parent_flex_grid: bool,
-        filter: AncestorFilter,
-        node: NodeId,
-        depth: u32,
-        scope_undo_len: usize,
-        anc_structural: bool,
-    ) -> Self {
+    /// Frame for a node with document-root defaults: initial parent style, depth one.
+    fn new(node: NodeId) -> Self {
         Self {
-            parent_style,
-            parent_equiv,
-            parent_flex_grid,
-            filter,
+            parent_style: StyleId::INITIAL,
+            parent_equiv: 1,
+            parent_flex_grid: false,
+            filter: AncestorFilter::new(),
             sibling_bloom: AncestorFilter::new(),
             next: Some(node),
-            depth,
-            scope_undo_len,
+            depth: 1,
+            scope_undo_len: 0,
             container_undo_len: 0,
-            anc_structural,
+            anc_structural: false,
             parent_structural: false,
             table_has_cellpadding: false,
         }
@@ -454,20 +405,28 @@ fn push_frame(
     table_has_cellpadding: bool,
     parent_structural: bool,
 ) {
-    stack.push(Frame {
-        parent_style,
-        parent_equiv,
-        parent_flex_grid,
-        filter,
-        sibling_bloom: AncestorFilter::new(),
-        next: Some(node),
-        depth,
-        scope_undo_len,
-        container_undo_len,
-        anc_structural,
-        parent_structural,
-        table_has_cellpadding,
-    });
+    let mut frame = Frame::new(node);
+    frame.parent_style = parent_style;
+    frame.parent_equiv = parent_equiv;
+    frame.parent_flex_grid = parent_flex_grid;
+    frame.filter = filter;
+    frame.depth = depth;
+    frame.scope_undo_len = scope_undo_len;
+    frame.container_undo_len = container_undo_len;
+    frame.anc_structural = anc_structural;
+    frame.table_has_cellpadding = table_has_cellpadding;
+    frame.parent_structural = parent_structural;
+    stack.push(frame);
+}
+
+/// A contents box passes its parent's flex/grid flag down instead of starting a new one.
+#[inline]
+fn flex_grid_for_child(pool: &StylePool, style: StyleId, parent_flex_grid: bool) -> bool {
+    let display = pool.get(style).display;
+    if display == DisplayMode::Contents {
+        return parent_flex_grid;
+    }
+    is_flex_grid(display)
 }
 
 fn container_info(pool: &StylePool, style: StyleId) -> Option<(u8, FontFamilyId)> {
@@ -480,6 +439,56 @@ fn container_info(pool: &StylePool, style: StyleId) -> Option<(u8, FontFamilyId)
 
 fn names_contain(pool: &StylePool, names: FontFamilyId, query: &str) -> bool {
     pool.font_families(names).iter().any(|name| name == query)
+}
+
+/// Ancestor container a query resolves against: outer `None` fails the query, `Some(None)`
+/// is a style query that only needed a matching container name.
+#[inline(never)]
+fn select_container(
+    stack: &[ContainerEntry],
+    pool: &StylePool,
+    requirement: ContainerRequirement,
+    query_name: Option<&str>,
+) -> Option<Option<ContainerEntry>> {
+    match requirement {
+        ContainerRequirement::StyleOnly => {
+            let named = query_name.is_none_or(|name| {
+                stack
+                    .iter()
+                    .rev()
+                    .any(|entry| names_contain(pool, entry.names, name))
+            });
+            named.then_some(None)
+        }
+        ContainerRequirement::InlineSize | ContainerRequirement::Size => stack
+            .iter()
+            .rev()
+            .find(|entry| {
+                let kind_ok = match requirement {
+                    ContainerRequirement::Size => entry.kind == CONTAINER_TYPE_SIZE,
+                    _ => entry.kind != CONTAINER_TYPE_NORMAL,
+                };
+                kind_ok && query_name.is_none_or(|name| names_contain(pool, entry.names, name))
+            })
+            .copied()
+            .map(Some),
+    }
+}
+
+/// Evaluates a container query against the ancestor metrics and the parent custom properties.
+#[inline(never)]
+fn eval_container_condition(
+    query: &CompiledContainerQuery,
+    metrics: &ContainerMetrics,
+    pool: &StylePool,
+    parent_style: StyleId,
+) -> bool {
+    let custom = pool.get(parent_style).custom_props;
+    let lookup = |name: &str| {
+        pool.lookup_atom(name.trim())
+            .and_then(|atom| pool.get_custom_prop(custom, atom))
+    };
+    eval_compiled_container_condition(query, metrics, &lookup)
 }
 
 struct Resolver<'a, D: DomView> {
@@ -534,17 +543,6 @@ struct Resolver<'a, D: DomView> {
 }
 
 impl<'a, D: DomView> Resolver<'a, D> {
-    fn new(
-        dom: &'a D,
-        index: &'a RuleIndex,
-        limits: &'a StyleLimits,
-        env: ResolveEnv,
-        quirks: bool,
-    ) -> Self {
-        let presence = scan_doc_presence(dom);
-        Self::new_with_presence(dom, index, limits, env, quirks, presence)
-    }
-
     fn new_with_presence(
         dom: &'a D,
         index: &'a RuleIndex,
@@ -624,20 +622,15 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
         env.sibling_index = before.saturating_add(1);
         env.sibling_count = env.sibling_index.saturating_add(after);
-        if let Some(entry) = self
+        let size = self
             .container_stack
             .iter()
             .rev()
             .find(|entry| entry.kind != CONTAINER_TYPE_NORMAL)
-        {
-            if let Some((width, height)) = self.dom.container_size(entry.node) {
-                env.container_width = width;
-                env.container_height = height;
-                return env;
-            }
-        }
-        env.container_width = env.viewport_width;
-        env.container_height = env.viewport_height;
+            .and_then(|entry| self.dom.container_size(entry.node));
+        let (width, height) = size.unwrap_or((env.viewport_width, env.viewport_height));
+        env.container_width = width;
+        env.container_height = height;
         env
     }
 
@@ -657,6 +650,21 @@ impl<'a, D: DomView> Resolver<'a, D> {
         self.container_stack.truncate(target);
         let innermost = self.container_stack.last();
         self.container_chain_id = innermost.map_or(0, |entry| u64::from(entry.node.0) + 1);
+    }
+
+    /// Pushes one matched rule's declarations, keyed by origin, layer, specificity and hops.
+    #[inline]
+    fn push_rule_winners(&mut self, index: &RuleIndex, rule_idx: usize, hops: u16) {
+        let Some(rule) = index.rules.get(rule_idx) else {
+            return;
+        };
+        let base = rule_decl_src_base(rule, &self.lazy_ranges, rule_idx);
+        let ranges = &self.lazy_ranges;
+        let decls = rule_decl_slice_for(index, rule, &self.lazy_decls, ranges, rule_idx);
+        for (i, decl) in decls.iter().enumerate() {
+            let key = rule_key(rule, decl, hops);
+            push_winner(&mut self.winners, key, base.wrapping_add(i as u32), decl);
+        }
     }
 
     fn ensure_rule_decls(&mut self, rule_idx: usize) {
@@ -700,6 +708,18 @@ impl<'a, D: DomView> Resolver<'a, D> {
         if let Some(range) = self.lazy_ranges.get_mut(rule_idx) {
             *range = (new_start, len);
         }
+    }
+
+    /// Allocates the styles table and walks the whole document from a root frame.
+    #[inline(never)]
+    fn resolve_whole_document(&mut self, node_count: usize, root: NodeId) -> DocumentStyles {
+        let mut styles = DocumentStyles {
+            node_styles: vec![StyleId::INITIAL; node_count],
+            ..DocumentStyles::default()
+        };
+        styles.pool.reset_pass_counters();
+        self.walk_subtree(Frame::new(root), &mut styles);
+        styles
     }
 
     fn walk_stack(&mut self, stack: &mut Vec<Frame>, styles: &mut DocumentStyles) -> usize {
@@ -937,17 +957,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             let entry_style = StyleId(hit as u32);
             let entry_equiv = (hit >> 32) as u32;
             let equiv = if first_child.is_some() && entry_equiv == 0 {
-                self.equiv_for(
-                    node,
-                    key.parent_equiv,
-                    entry_style,
-                    key.parent_flex_grid,
-                    key.state,
-                    key.attr_hash,
-                    key.lang_hash,
-                    key.pos_bits,
-                    key.container_chain,
-                )
+                self.equiv_for(node, &key, entry_style)
             } else {
                 entry_equiv
             };
@@ -979,12 +989,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 table_has_cellpadding
             };
             let undo_len = self.scope_undo.len();
-            let display = styles.pool.get(style).display;
-            let child_flex_grid = if display == DisplayMode::Contents {
-                parent_flex_grid
-            } else {
-                is_flex_grid(display)
-            };
+            let child_flex_grid = flex_grid_for_child(&styles.pool, style, parent_flex_grid);
             push_frame(
                 stack,
                 style,
@@ -1028,12 +1033,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         if flags.has(MissFlags::IS_DOCUMENT_ROOT) {
             self.reset_root_caches(styles, style);
         }
-        let display = styles.pool.get(style).display;
-        let child_flex_grid = if display == DisplayMode::Contents {
-            key.parent_flex_grid
-        } else {
-            is_flex_grid(display)
-        };
+        let child_flex_grid = flex_grid_for_child(&styles.pool, style, key.parent_flex_grid);
         if self.index.has_pseudo_rules {
             let before = self.container_stack.len();
             self.push_container(node, &styles.pool, style);
@@ -1043,17 +1043,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let my_equiv = if !flags.has(MissFlags::HAS_CHILDREN) {
             0
         } else if flags.has(MissFlags::EQUIV_SHAREABLE) {
-            self.equiv_for(
-                node,
-                key.parent_equiv,
-                style,
-                key.parent_flex_grid,
-                key.state,
-                key.attr_hash,
-                key.lang_hash,
-                key.pos_bits,
-                key.container_chain,
-            )
+            self.equiv_for(node, key, style)
         } else {
             self.alloc_equiv()
         };
@@ -1271,7 +1261,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     node,
                     &mut self.class_buf_a,
                     &mut self.class_buf_b,
-                    |_| true,
+                    None,
                 )
                 && self.same_hashed_attrs(key.attr_hash, entry.node, node);
             if same {
@@ -1305,48 +1295,26 @@ impl<'a, D: DomView> Resolver<'a, D> {
     }
 
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn equiv_for(
-        &mut self,
-        node: NodeId,
-        parent_equiv: u32,
-        style: StyleId,
-        parent_flex_grid: bool,
-        state: ElementState,
-        attr_hash: u64,
-        lang_hash: u64,
-        pos_bits: u8,
-        container_chain: u64,
-    ) -> u32 {
-        let hash = self.equiv_hash(
-            node,
-            parent_equiv,
-            style,
-            parent_flex_grid,
-            state,
-            attr_hash,
-            lang_hash,
-            pos_bits,
-            container_chain,
-        );
+    fn equiv_for(&mut self, node: NodeId, key: &ShareKey, style: StyleId) -> u32 {
+        let hash = self.equiv_hash(node, key, style);
         let slot = (hash as usize) & (self.equiv_cache.len() - 1);
         let cached = self.equiv_cache.get(slot).copied().flatten();
         let hit = match cached {
             Some(entry)
                 if entry.hash == hash
-                    && entry.parent_equiv == parent_equiv
+                    && entry.parent_equiv == key.parent_equiv
                     && entry.style == style
-                    && entry.parent_flex_grid == parent_flex_grid
-                    && entry.state == state
-                    && entry.attr_hash == attr_hash
+                    && entry.parent_flex_grid == key.parent_flex_grid
+                    && entry.state == key.state
+                    && entry.attr_hash == key.attr_hash
                     && (!self.index.has_lang_rules
-                        || (entry.lang_hash == lang_hash
-                            && (lang_hash == 0
+                        || (entry.lang_hash == key.lang_hash
+                            && (key.lang_hash == 0
                                 || self.dom.lang_value(entry.node)
                                     == self.dom.lang_value(node))))
-                    && entry.pos_bits == pos_bits
-                    && entry.container_chain == container_chain
-                    && self.same_hashed_attrs(attr_hash, entry.node, node)
+                    && entry.pos_bits == key.pos_bits
+                    && entry.container_chain == key.container_chain
+                    && self.same_hashed_attrs(key.attr_hash, entry.node, node)
                     && self.same_equiv_features(entry.node, node) =>
             {
                 Some(entry.equiv_id)
@@ -1360,14 +1328,14 @@ impl<'a, D: DomView> Resolver<'a, D> {
         if let Some(slot_ref) = self.equiv_cache.get_mut(slot) {
             *slot_ref = Some(EquivEntry {
                 hash,
-                parent_equiv,
+                parent_equiv: key.parent_equiv,
                 style,
-                parent_flex_grid,
-                state,
-                lang_hash,
-                attr_hash,
-                pos_bits,
-                container_chain,
+                parent_flex_grid: key.parent_flex_grid,
+                state: key.state,
+                lang_hash: key.lang_hash,
+                attr_hash: key.attr_hash,
+                pos_bits: key.pos_bits,
+                container_chain: key.container_chain,
                 node,
                 equiv_id,
             });
@@ -1375,27 +1343,16 @@ impl<'a, D: DomView> Resolver<'a, D> {
         equiv_id
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn equiv_hash(
-        &self,
-        node: NodeId,
-        parent_equiv: u32,
-        style: StyleId,
-        parent_flex_grid: bool,
-        state: ElementState,
-        attr_hash: u64,
-        lang_hash: u64,
-        pos_bits: u8,
-        container_chain: u64,
-    ) -> u32 {
-        let mut hash = u64::from(parent_equiv).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    fn equiv_hash(&self, node: NodeId, key: &ShareKey, style: StyleId) -> u32 {
+        let mut hash = u64::from(key.parent_equiv).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         hash ^= u64::from(style.0).rotate_left(32);
-        hash ^= u64::from(parent_flex_grid) << 63;
-        hash = (hash ^ u64::from(state.0)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        hash ^=
-            attr_hash.rotate_left(23) ^ lang_hash.rotate_left(29) ^ container_chain.rotate_left(37);
+        hash ^= u64::from(key.parent_flex_grid) << 63;
+        hash = (hash ^ u64::from(key.state.0)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        hash ^= key.attr_hash.rotate_left(23)
+            ^ key.lang_hash.rotate_left(29)
+            ^ key.container_chain.rotate_left(37);
         if self.index.has_universal_pos_pseudo || self.index.has_namespace_rules {
-            hash ^= u64::from(pos_bits) << 56;
+            hash ^= u64::from(key.pos_bits) << 56;
         }
         if !self.index.ancestor_tags.is_empty() {
             let tag = self.dom.tag_name(node).unwrap_or_default();
@@ -1420,7 +1377,6 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let tag_same =
             self.index.ancestor_tags.is_empty() || self.dom.tag_name(a) == self.dom.tag_name(b);
         let index = self.index;
-        let keep = |class: &str| is_ancestor_class(index, class);
         tag_same
             && same_classes_filtered(
                 self.dom,
@@ -1428,7 +1384,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 b,
                 &mut self.class_buf_a,
                 &mut self.class_buf_b,
-                keep,
+                Some(index),
             )
     }
 
@@ -1451,6 +1407,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
     }
 
+    #[inline(never)]
     fn enter_scopes(&mut self, node: NodeId, depth: u32, filter: AncestorFilter) -> bool {
         if self.scope_stacks.is_empty() {
             return false;
@@ -1464,12 +1421,11 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 .scope_stacks
                 .get(sid)
                 .map_or(&[][..], |stack| stack.as_slice());
-            let mut disabled: SmallVec<[u32; 4]> = SmallVec::new();
+            let disabled = disabled_scope_roots(stack);
             let mut limited_roots: SmallVec<[u32; 4]> = SmallVec::new();
             for &entry in stack.iter().rev() {
-                if entry & SCOPE_LIMITED != 0 {
-                    disabled.push(entry & !SCOPE_LIMITED);
-                } else if !disabled.contains(&entry)
+                if entry & SCOPE_LIMITED == 0
+                    && !disabled.contains(&entry)
                     && self.scope_limit_matches_at(node, scope, filter, entry)
                 {
                     limited_roots.push(entry);
@@ -1491,6 +1447,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
         pushed
     }
 
+    #[cold]
+    #[inline(never)]
     fn scope_limit_matches_at(
         &self,
         node: NodeId,
@@ -1507,7 +1465,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         if !self.scope_bloom_may_match(scope.limit_bloom_mask) {
             return false;
         }
-        if !selector_list_uses_scope(limit) {
+        if !selectors_use_scope(&limit.selectors) {
             return scope.limit_matcher.as_ref().is_some_and(|matcher| {
                 self.index
                     .matches_scope_matcher(self.dom, node, matcher, filter, self.quirks)
@@ -1617,7 +1575,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 continue;
             }
             let hops = if rule_filter.flags & RuleFilter::SCOPED != 0 {
-                match self.match_rule(node, rule, &ctx) {
+                match self.match_rule_selector(node, rule, &ctx) {
                     Some(hops) => hops,
                     None => continue,
                 }
@@ -1698,6 +1656,19 @@ impl<'a, D: DomView> Resolver<'a, D> {
             }
         }
         let (env, limits) = (self.env_with_container(node), self.limits);
+        self.winners.clear();
+        for &(idx, hops) in matched {
+            self.push_rule_winners(index, idx as usize, hops);
+        }
+        for (order, (property, _)) in self.hints.iter().enumerate() {
+            let key = simple_key(Origin::PresentationalHint, false, order as u32);
+            self.winners.push(WinnerEntry {
+                key,
+                compiled: CompiledValue::Raw,
+                src: src_handle(SRC_HINT, order as u32),
+                property: *property,
+            });
+        }
         let inline = dom.inline_style(node).map(|style_text| {
             inline_decls(
                 style_text,
@@ -1709,41 +1680,6 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 index.custom_names.len() as u32,
             )
         });
-        self.winners.clear();
-        let lazy_decls: &[IndexedDecl] = &self.lazy_decls;
-        let lazy_ranges: &[(u32, u32)] = &self.lazy_ranges;
-        let rules = index.rules.as_slice();
-        for &(idx, hops) in matched {
-            let Some(rule) = rules.get(idx as usize) else {
-                continue;
-            };
-            let origin = rule.origin;
-            let layer_rank = rule.layer_rank;
-            let specificity = rule.selector.specificity;
-            let source_order = rule.source_order;
-            let base = rule_decl_src_base(rule, lazy_ranges, idx as usize);
-            let decls = rule_decl_slice_for(index, rule, lazy_decls, lazy_ranges, idx as usize);
-            for (i, decl) in decls.iter().enumerate() {
-                let key = CascadeKey::new(
-                    origin,
-                    decl.important,
-                    layer_rank,
-                    hops,
-                    specificity,
-                    source_order,
-                );
-                push_winner(&mut self.winners, key, base.wrapping_add(i as u32), decl);
-            }
-        }
-        for (order, (property, _)) in self.hints.iter().enumerate() {
-            let key = simple_key(Origin::PresentationalHint, false, order as u32);
-            self.winners.push(WinnerEntry {
-                key,
-                compiled: CompiledValue::Raw,
-                src: src_handle(SRC_HINT, order as u32),
-                property: *property,
-            });
-        }
         if let Some(decls) = inline {
             for (order, decl) in decls.iter().enumerate() {
                 let key = simple_key(Origin::Inline, decl.important, order as u32);
@@ -1753,7 +1689,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         }
         let sources = WinnerSources {
             eager: &index.decls,
-            lazy: lazy_decls,
+            lazy: &self.lazy_decls,
             hints: &self.hints,
             inline: inline.unwrap_or(&[]),
             eager_arena: &index.decl_arena,
@@ -1814,10 +1750,6 @@ impl<'a, D: DomView> Resolver<'a, D> {
         same.then_some(entry.style)
     }
 
-    fn match_rule(&mut self, node: NodeId, rule: &IndexedRule, ctx: &MatchContext) -> Option<u16> {
-        self.match_rule_selector(node, rule, ctx)
-    }
-
     /// `rule_passes_presence` already checked this rule against the same document masks.
     #[inline(never)]
     fn match_rule_selector(
@@ -1827,24 +1759,13 @@ impl<'a, D: DomView> Resolver<'a, D> {
         ctx: &MatchContext,
     ) -> Option<u16> {
         if let Some(sid) = rule.scope_id {
-            let stack_len = self
+            let stack = self
                 .scope_stacks
                 .get(sid as usize)
-                .map_or(0, |stack| stack.len());
-            let mut disabled: SmallVec<[u32; 4]> = SmallVec::new();
-            for pos in (0..stack_len).rev() {
-                let Some(&entry) = self
-                    .scope_stacks
-                    .get(sid as usize)
-                    .and_then(|stack| stack.get(pos))
-                else {
-                    continue;
-                };
-                if entry & SCOPE_LIMITED != 0 {
-                    disabled.push(entry & !SCOPE_LIMITED);
-                    continue;
-                }
-                if disabled.contains(&entry) {
+                .map_or(&[][..], |stack| stack.as_slice());
+            let disabled = disabled_scope_roots(stack);
+            for &entry in stack.iter().rev() {
+                if entry & SCOPE_LIMITED != 0 || disabled.contains(&entry) {
                     continue;
                 }
                 let root_depth = entry;
@@ -1887,36 +1808,16 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let Some(query) = rule.container_query.as_ref() else {
             return true;
         };
-        let requirement = query.type_requirement();
-        let query_name = query.name.as_deref();
-        let selected = match requirement {
-            ContainerRequirement::StyleOnly => {
-                let named = query_name.is_none_or(|name| {
-                    self.container_stack
-                        .iter()
-                        .rev()
-                        .any(|entry| names_contain(pool, entry.names, name))
-                });
-                if !named {
-                    return false;
-                }
-                None
-            }
-            ContainerRequirement::InlineSize | ContainerRequirement::Size => {
-                let found = self.container_stack.iter().rev().find(|entry| {
-                    let kind_ok = match requirement {
-                        ContainerRequirement::Size => entry.kind == CONTAINER_TYPE_SIZE,
-                        _ => entry.kind != CONTAINER_TYPE_NORMAL,
-                    };
-                    kind_ok && query_name.is_none_or(|name| names_contain(pool, entry.names, name))
-                });
-                let Some(entry) = found else {
-                    return false;
-                };
-                Some(entry)
-            }
+        let selected = select_container(
+            &self.container_stack,
+            pool,
+            query.type_requirement(),
+            query.name.as_deref(),
+        );
+        let Some(entry) = selected else {
+            return false;
         };
-        let metrics = selected.map_or_else(ContainerMetrics::default, |entry| {
+        let metrics = entry.map_or_else(ContainerMetrics::default, |entry| {
             let (width, height) = self.dom.container_size(entry.node).unwrap_or((0.0, 0.0));
             ContainerMetrics {
                 name: None,
@@ -1926,14 +1827,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 block_size: Some(height),
             }
         });
-        let custom = pool.get(parent_style).custom_props;
-        let lookup = |name: &str| {
-            pool.lookup_atom(name.trim())
-                .and_then(|atom| pool.get_custom_prop(custom, atom))
-        };
-        eval_compiled_container_condition(query, &metrics, &lookup)
+        eval_container_condition(query, &metrics, pool, parent_style)
     }
 
+    #[cold]
     #[inline(never)]
     fn resolve_pseudo_styles(
         &mut self,
@@ -1967,14 +1864,13 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     require_content,
                     parent_flex_grid,
                 );
-            } else if self.is_restyle {
-                styles
-                    .pseudo_styles
-                    .remove(&(node.as_usize() as u32, pseudo));
+            } else {
+                drop_pseudo_style(styles, node, pseudo, self.is_restyle);
             }
         }
     }
 
+    #[cold]
     #[inline(never)]
     fn gather_pseudo_candidates(
         &mut self,
@@ -2013,6 +1909,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         })
     }
 
+    #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn resolve_pseudo_style(
@@ -2066,11 +1963,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 .is_some_and(|rule| rule.has_content_decl)
         });
         if matched.is_empty() || (require_content && !has_content) {
-            if self.is_restyle {
-                styles
-                    .pseudo_styles
-                    .remove(&(node.as_usize() as u32, pseudo));
-            }
+            drop_pseudo_style(styles, node, pseudo, self.is_restyle);
             return;
         }
         let pseudo_slot = pseudo as u8;
@@ -2099,31 +1992,17 @@ impl<'a, D: DomView> Resolver<'a, D> {
             }
         }
         self.winners.clear();
-        let lazy_decls: &[IndexedDecl] = &self.lazy_decls;
-        let lazy_ranges: &[(u32, u32)] = &self.lazy_ranges;
         for &(idx, hops) in &matched {
-            let Some(rule) = index.rules.get(idx as usize) else {
-                continue;
-            };
-            let base = rule_decl_src_base(rule, lazy_ranges, idx as usize);
-            let decls = rule_decl_slice(index, lazy_decls, lazy_ranges, idx as usize);
-            for (i, decl) in decls.iter().enumerate() {
-                let key = rule_key(rule, decl, hops);
-                push_winner(&mut self.winners, key, base.wrapping_add(i as u32), decl);
-            }
+            self.push_rule_winners(index, idx as usize, hops);
         }
         if self.winners.is_empty() {
-            if self.is_restyle {
-                styles
-                    .pseudo_styles
-                    .remove(&(node.as_usize() as u32, pseudo));
-            }
+            drop_pseudo_style(styles, node, pseudo, self.is_restyle);
             return;
         }
         let (env, limits) = (self.env_with_container(node), self.limits);
         let sources = WinnerSources {
             eager: &index.decls,
-            lazy: lazy_decls,
+            lazy: &self.lazy_decls,
             hints: &[],
             inline: &[],
             eager_arena: &index.decl_arena,
@@ -2154,24 +2033,27 @@ impl<'a, D: DomView> Resolver<'a, D> {
         styles
             .pseudo_styles
             .insert((node.as_usize() as u32, pseudo), pseudo_id);
+        let Ok(match_len) = u16::try_from(matched.len()) else {
+            return;
+        };
+        let arena_len = self.pseudo_arena.len();
+        if arena_len + matched.len() > ARENA_CAP {
+            return;
+        }
+        let match_start = arena_len as u32;
+        self.pseudo_arena.extend_from_slice(&matched);
         let cache_slot = (pseudo_hash as usize) & self.pseudo_mask;
-        if let Ok(match_len) = u16::try_from(matched.len()) {
-            if self.pseudo_arena.len() + matched.len() <= ARENA_CAP {
-                let match_start = self.pseudo_arena.len() as u32;
-                self.pseudo_arena.extend_from_slice(&matched);
-                if let Some(slot) = self.pseudo_cache.get_mut(cache_slot) {
-                    *slot = Some(PseudoMatchEntry {
-                        hash: pseudo_hash,
-                        parent_style,
-                        parent_flex_grid,
-                        container_chain,
-                        pseudo: pseudo_slot,
-                        match_start,
-                        match_len,
-                        style: pseudo_id,
-                    });
-                }
-            }
+        if let Some(slot) = self.pseudo_cache.get_mut(cache_slot) {
+            *slot = Some(PseudoMatchEntry {
+                hash: pseudo_hash,
+                parent_style,
+                parent_flex_grid,
+                container_chain,
+                pseudo: pseudo_slot,
+                match_start,
+                match_len,
+                style: pseudo_id,
+            });
         }
     }
 
@@ -2206,6 +2088,18 @@ const UNSCOPED_HOPS: u16 = u16::MAX;
 /// High bit marks a scope-stack entry that disables the root at the stored depth.
 const SCOPE_LIMITED: u32 = 1 << 31;
 
+/// Roots on a scope stack that a limit already disabled, stripped of the marker bit.
+#[inline(never)]
+fn disabled_scope_roots(stack: &[u32]) -> SmallVec<[u32; 4]> {
+    let mut out = SmallVec::new();
+    for &entry in stack.iter().rev() {
+        if entry & SCOPE_LIMITED != 0 {
+            out.push(entry & !SCOPE_LIMITED);
+        }
+    }
+    out
+}
+
 /// Winner buffer capacity kept between elements; one huge element frees the rest.
 const WINNERS_CAP: usize = 512;
 
@@ -2228,30 +2122,55 @@ fn sized(simple: bool, small: usize, large: usize) -> usize {
     }
 }
 
+/// Picks the small/large pair of the first tier whose exclusive upper bound exceeds the count.
+#[inline(never)]
+fn tier(node_count: usize, simple: bool, tiers: &[(usize, usize, usize)]) -> usize {
+    let mut chosen = tiers[tiers.len() - 1];
+    for &entry in tiers {
+        if node_count < entry.0 {
+            chosen = entry;
+            break;
+        }
+    }
+    sized(simple, chosen.1, chosen.2)
+}
+
 fn cache_caps(node_count: usize, author_rules: usize, has_pseudo_rules: bool) -> CacheCaps {
     let simple = author_rules <= SIMPLE_AUTHOR_RULES;
-    let share = match node_count {
-        0..64 => 16,
-        64..256 => 32,
-        256..512 => 64,
-        512..4096 => sized(simple, 128, 1024),
-        _ => sized(simple, 256, 2048),
-    };
-    let equiv = match node_count {
-        0..64 => 32,
-        64..256 => sized(simple, 32, 128),
-        256..1024 => sized(simple, 64, 256),
-        1024..4096 => sized(simple, 128, 1024),
-        _ => sized(simple, 256, 2048),
-    };
-    let post = match node_count {
-        0..64 => 32,
-        64..256 => 64,
-        256..512 => 128,
-        512..2048 => sized(simple, 128, 512),
-        2048..8192 => sized(simple, 256, 1024),
-        _ => sized(simple, 256, 2048),
-    };
+    let share = tier(
+        node_count,
+        simple,
+        &[
+            (64, 16, 16),
+            (256, 32, 32),
+            (512, 64, 64),
+            (4096, 128, 1024),
+            (usize::MAX, 256, 2048),
+        ],
+    );
+    let equiv = tier(
+        node_count,
+        simple,
+        &[
+            (64, 32, 32),
+            (256, 32, 128),
+            (1024, 64, 256),
+            (4096, 128, 1024),
+            (usize::MAX, 256, 2048),
+        ],
+    );
+    let post = tier(
+        node_count,
+        simple,
+        &[
+            (64, 32, 32),
+            (256, 64, 64),
+            (512, 128, 128),
+            (2048, 128, 512),
+            (8192, 256, 1024),
+            (usize::MAX, 256, 2048),
+        ],
+    );
     let pseudo = if !has_pseudo_rules {
         0
     } else if node_count < 256 {
@@ -2431,12 +2350,23 @@ fn apply_shared_pseudos(
             Some(id) => {
                 styles.pseudo_styles.insert(key, id);
             }
-            None => {
-                if is_restyle {
-                    styles.pseudo_styles.remove(&key);
-                }
-            }
+            None => drop_pseudo_style(styles, node, pseudo, is_restyle),
         }
+    }
+}
+
+/// Removes a pseudo style left over from an earlier pass when a restyle no longer matches it.
+#[inline]
+fn drop_pseudo_style(
+    styles: &mut DocumentStyles,
+    node: NodeId,
+    pseudo: PseudoElement,
+    is_restyle: bool,
+) {
+    if is_restyle {
+        styles
+            .pseudo_styles
+            .remove(&(node.as_usize() as u32, pseudo));
     }
 }
 
@@ -2491,18 +2421,6 @@ fn rule_passes_presence_with(
         return false;
     }
     doc_bloom.is_none_or(|bloom| bloom.matches_mask(rule.selector.doc_bloom_mask))
-}
-
-fn rule_decl_slice<'a>(
-    index: &'a RuleIndex,
-    lazy_decls: &'a [IndexedDecl],
-    lazy_ranges: &[(u32, u32)],
-    rule_idx: usize,
-) -> &'a [IndexedDecl] {
-    let Some(rule) = index.rules.get(rule_idx) else {
-        return &[];
-    };
-    rule_decl_slice_for(index, rule, lazy_decls, lazy_ranges, rule_idx)
 }
 
 fn rule_decl_slice_for<'a>(
@@ -2720,10 +2638,6 @@ fn matches_scope_list<D: DomView>(
     matches_selector_list(dom, node, list, &ctx).is_some()
 }
 
-fn selector_list_uses_scope(list: &SelectorList) -> bool {
-    selectors_use_scope(&list.selectors)
-}
-
 fn selectors_use_scope(selectors: &[CompiledSelector]) -> bool {
     selectors
         .iter()
@@ -2774,15 +2688,16 @@ fn is_ancestor_class(index: &RuleIndex, class: &str) -> bool {
         .is_some_and(|atom| index.ancestor_classes.contains(&atom))
 }
 
+/// Appends the class tokens a sharing check compares; `index` limits them to ancestor classes.
 fn fill_classes_filtered<D: DomView>(
     dom: &D,
     node: NodeId,
     buf: &mut String,
-    keep: impl Fn(&str) -> bool,
+    index: Option<&RuleIndex>,
 ) {
     buf.clear();
     dom.for_each_class(node, &mut |class| {
-        if !keep(class) {
+        if index.is_some_and(|index| !is_ancestor_class(index, class)) {
             return;
         }
         buf.push_str(class);
@@ -2796,10 +2711,10 @@ fn same_classes_filtered<D: DomView>(
     b: NodeId,
     buf_a: &mut String,
     buf_b: &mut String,
-    keep: impl Fn(&str) -> bool,
+    index: Option<&RuleIndex>,
 ) -> bool {
-    fill_classes_filtered(dom, a, buf_a, &keep);
-    fill_classes_filtered(dom, b, buf_b, keep);
+    fill_classes_filtered(dom, a, buf_a, index);
+    fill_classes_filtered(dom, b, buf_b, index);
     buf_a == buf_b
 }
 
@@ -2898,6 +2813,10 @@ fn join_attr_keys(index: &RuleIndex, key: u64, other: u64) -> u64 {
     key | other
 }
 
+fn is_cell_tag(tag: &str) -> bool {
+    tag.eq_ignore_ascii_case("td") || tag.eq_ignore_ascii_case("th")
+}
+
 #[inline(never)]
 fn scan_node_attrs<'a, D: DomView>(
     memo: &mut AttrMemo<'a>,
@@ -2909,22 +2828,17 @@ fn scan_node_attrs<'a, D: DomView>(
 ) -> NodeAttrScan {
     let fast = index.attr_predicates.is_empty() && index.structural_attrs.is_empty();
     if fast {
-        let cell_hint = table_has_cellpadding
-            && dom.tag_name(node).is_some_and(|tag| {
-                tag.eq_ignore_ascii_case("td") || tag.eq_ignore_ascii_case("th")
-            });
+        let cell_hint = table_has_cellpadding && dom.tag_name(node).is_some_and(is_cell_tag);
         let has_hints = cell_hint || dom.has_any_attr_matching(node, is_presentational_hint_attr);
         let has_cellpadding = is_table && dom.attr_value(node, "cellpadding").is_some();
         return NodeAttrScan {
-            inline_hash: hash_optional_text(dom.inline_style(node)),
+            inline_hash: inline_style_hash(dom, node),
             attr_key: Some(0),
             has_hints,
             has_cellpadding,
         };
     }
-    let is_cell = dom
-        .tag_name(node)
-        .is_some_and(|tag| tag.eq_ignore_ascii_case("td") || tag.eq_ignore_ascii_case("th"));
+    let is_cell = dom.tag_name(node).is_some_and(is_cell_tag);
     let mut has_hints = is_cell && table_has_cellpadding;
     let mut has_cellpadding = false;
     let mut has_style = false;
