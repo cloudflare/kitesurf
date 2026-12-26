@@ -53,7 +53,6 @@ fn source_slot_atom(vm: &mut Vm) -> Atom {
     let raw = vm.atoms.intern(SOURCE_SLOT);
     Atom::from_symbol(crate::value::SymbolId(raw.0 | PRIVATE_SYMBOL_BIT))
 }
-
 /// Records the exact source text shown by `Function.prototype.toString`.
 pub(crate) fn set_function_source(
     vm: &mut Vm,
@@ -79,12 +78,10 @@ pub(crate) fn set_function_source(
         )
     });
 }
-
 /// The code of `id` when it is a closure, also when its code is not resident.
 pub(crate) fn closure_chunk_of(vm: &Vm, id: ObjectId) -> Option<ChunkId> {
     crate::vm::upvalue::closure_chunk_of_id(vm, id)
 }
-
 fn bound_target(vm: &Vm, value: Value) -> Option<Value> {
     let id = value.as_object()?;
     let header = vm.heap.header(id);
@@ -95,13 +92,12 @@ fn bound_target(vm: &Vm, value: Value) -> Option<Value> {
     data.env.map(Value::from_object)
 }
 
-fn push_source_escape(out: &mut String, unit: u16) {
+fn push_source_escape(out: &mut Vec<u8>, unit: u16) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    out.push('\\');
-    out.push('u');
+    out.extend_from_slice(b"\\u");
     for shift in (0..4u32).rev() {
         let nibble = ((u32::from(unit) >> (shift * 4)) & 0xF) as usize;
-        out.push(char::from(HEX[nibble]));
+        out.push(HEX[nibble]);
     }
 }
 
@@ -109,27 +105,30 @@ fn push_function_source_arg(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     value: Value,
-    out: &mut String,
+    out: &mut Vec<u8>,
 ) -> R<()> {
     let id = to_str(vm, host, value)?;
     if let Some(ascii) = vm.heap.strings.ascii_text(id) {
-        out.push_str(ascii);
+        out.extend_from_slice(ascii.as_bytes());
         return Ok(());
     }
     if vm.heap.strings.is_ascii(id) {
-        out.push_str(&vm.heap.strings.to_rust_string_lossy(id));
-        return Ok(());
+        let start = out.len();
+        if vm.heap.strings.push_latin1_into(id, out) {
+            return Ok(());
+        }
+        out.truncate(start);
     }
     let (source, has_surrogates) = crate::parser::string_source(&vm.heap.strings, id);
     if !has_surrogates {
-        out.push_str(&source);
+        out.extend_from_slice(source.as_bytes());
         return Ok(());
     }
     for ch in source.chars() {
         if let Some(unit) = crate::parser::surrogate_placeholder_unit(ch) {
             push_source_escape(out, unit);
         } else {
-            out.push(ch);
+            out.extend_from_slice(ch.encode_utf8(&mut [0u8; 4]).as_bytes());
         }
     }
     Ok(())
@@ -146,30 +145,28 @@ fn build_function_source(
         .map(|id| vm.heap.strings.len(id) as usize)
         .sum();
     let commas = args.len().saturating_sub(2);
-    let mut out = String::with_capacity(sum_lens.saturating_add(commas).saturating_add(19));
-    out.push_str("(function (");
+    let mut out = Vec::with_capacity(sum_lens.saturating_add(commas).saturating_add(19));
+    out.extend_from_slice(b"(function (");
     let count = args.len();
     for (index, &value) in args.iter().take(count.saturating_sub(1)).enumerate() {
         if index > 0 {
-            out.push(',');
+            out.push(b',');
         }
         push_function_source_arg(vm, host, value, &mut out)?;
     }
-    let body_open = out
-        .len()
-        .checked_add(3)
-        .and_then(|offset| u32::try_from(offset).ok())
-        .ok_or_else(|| {
-            err(
-                ErrorKind::SyntaxError,
-                "Source exceeds maximum parser input size",
-            )
-        })?;
-    out.push_str("\n) {\n");
+    let body_open = u32::try_from(out.len() + 3).map_err(|_| {
+        err(
+            ErrorKind::SyntaxError,
+            "Source exceeds maximum parser input size",
+        )
+    })?;
+    out.extend_from_slice(b"\n) {\n");
     if let Some(&body) = args.last() {
         push_function_source_arg(vm, host, body, &mut out)?;
     }
-    out.push_str("\n})");
+    out.extend_from_slice(b"\n})");
+    let out = String::from_utf8(out)
+        .map_err(|_| err(ErrorKind::InternalError, "invalid function source text"))?;
     Ok((out, body_open))
 }
 
@@ -226,16 +223,26 @@ fn function_ctor(
         // Omit the name from the wrapper so the body never sees an inner `anonymous` binding.
         // `anonymous_source` and `inferred_name` supply `toString` and `name` lazily instead.
         let source = crate::compiler::bytecode::source_text_from_string(raw_source);
-        let (arena, mut lazy_refs) = vm.chunks.take_parser_scratch(source.len());
+        let lazy = vm.lazy_enabled
+            && !vm.installing_builtins
+            && source.len() >= crate::compiler::lazy_store::MIN_LAZY_EVAL_SOURCE;
+        let (arena, mut lazy_refs) = if lazy {
+            vm.chunks.take_parser_scratch(source.len())
+        } else {
+            (vm.chunks.take_ast_arena(source.len()), None)
+        };
         let parsed = crate::parser::parse_dynamic_function_with_scratch(
             &source,
             &mut vm.atoms,
             vm.proposals,
             body_open,
+            !lazy,
             arena,
             &mut lazy_refs,
         );
-        vm.chunks.return_lazy_refs(lazy_refs);
+        if lazy {
+            vm.chunks.return_lazy_refs(lazy_refs);
+        }
         let (program, fn_id) = parsed?;
         let chunk = compile_dynamic_function(vm, program, fn_id, &source)?;
         let anonymous = vm.atoms.known_or_intern(Atom::ANONYMOUS, "anonymous");

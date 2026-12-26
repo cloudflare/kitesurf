@@ -51,10 +51,7 @@ fn ascii_eq_units(bytes: &[u8], units: &[u16]) -> bool {
 impl StringPool {
     pub(super) fn new() -> Self {
         Self {
-            strs: vec![StrSpan {
-                start: 0,
-                kind_len: STR_ASCII,
-            }],
+            strs: Vec::new(),
             ascii: Vec::new(),
             utf16: Vec::new(),
             source: None,
@@ -87,21 +84,22 @@ impl StringPool {
     /// entry can point into it.
     pub(super) fn clear_for_reuse(&mut self) -> usize {
         self.source = None;
-        let bytes = reset_vec(&mut self.strs, 32 * 1024)
+        reset_vec(&mut self.strs, 32 * 1024)
             + reset_vec(&mut self.ascii, 32 * 1024)
-            + reset_vec(&mut self.utf16, 32 * 1024);
-        self.strs.push(StrSpan {
-            start: 0,
-            kind_len: STR_ASCII,
-        });
-        bytes
+            + reset_vec(&mut self.utf16, 32 * 1024)
+    }
+
+    pub(super) fn drop_lists(&mut self) {
+        self.strs = Vec::new();
+        self.ascii = Vec::new();
+        self.utf16 = Vec::new();
+        self.source = None;
     }
 
     fn push_span(&mut self, start: u32, kind_len: u32) -> StrId {
         reserve_quarter_bytes(&mut self.strs, 1, STR_SPANS_QUARTER);
-        let id = StrId(self.strs.len() as u32);
         self.strs.push(StrSpan { start, kind_len });
-        id
+        StrId(self.strs.len() as u32)
     }
 
     /// Interns a slice of UTF-16 code units and returns its stable id.
@@ -153,7 +151,7 @@ impl StringPool {
     }
 
     pub(crate) fn slice(&self, id: StrId) -> PoolStr<'_> {
-        let Some(span) = self.strs.get(id.0 as usize) else {
+        let Some(span) = id.0.checked_sub(1).and_then(|i| self.strs.get(i as usize)) else {
             return PoolStr::Ascii(&[]);
         };
         let start = span.start as usize;
@@ -169,7 +167,7 @@ impl StringPool {
     }
 
     pub fn units_len(&self, id: StrId) -> usize {
-        let span = self.strs.get(id.0 as usize);
+        let span = id.0.checked_sub(1).and_then(|i| self.strs.get(i as usize));
         span.map_or(0, |s| (s.kind_len & STR_LEN_MASK) as usize)
     }
 

@@ -314,6 +314,18 @@ fn collect_direct_lexical(arena: &AstArena, stmts: &[StmtId], out: &mut SmallVec
     }
 }
 
+fn has_direct_lexical(arena: &AstArena, stmts: &[StmtId], include_functions: bool) -> bool {
+    stmts.iter().any(|&stmt| {
+        !stmt.is_none()
+            && match &arena.stmt(stmt).kind {
+                StmtKind::VarDecl { kind, .. } => *kind != VarKind::Var,
+                StmtKind::ClassDecl { .. } => true,
+                StmtKind::FunctionDecl { .. } => include_functions,
+                _ => false,
+            }
+    })
+}
+
 /// Checks one declaration list for repeated or conflicting names.
 #[allow(clippy::too_many_arguments)]
 #[optimize(size)]
@@ -327,6 +339,9 @@ pub(crate) fn check_scope_list(
     strict: bool,
     kind: ScopeKind,
 ) -> Result<(), PError> {
+    if extra_lexical.is_empty() && !has_direct_lexical(arena, stmts, kind != ScopeKind::TopLevel) {
+        return Ok(());
+    }
     let mut lexical: SmallVec<[LexName; 8]> = SmallVec::new();
     collect_direct_lexical(arena, stmts, &mut lexical);
     if kind == ScopeKind::TopLevel {

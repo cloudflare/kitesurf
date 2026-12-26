@@ -7,10 +7,7 @@
 
 #![allow(private_interfaces)]
 
-use std::{
-    mem::ManuallyDrop,
-    ops::{Deref, DerefMut},
-};
+use std::ops::{Deref, DerefMut};
 
 use super::{
     ArrayElem, ClassAst, ClassElementAst, ClassId, ExportSpecifier, Expr, ExprId, ExprKind, FnId,
@@ -26,7 +23,7 @@ use crate::error::Span;
 /// Flat arena owning every parsed AST node and pooled list.
 #[derive(Debug)]
 pub struct AstArena {
-    inner: ManuallyDrop<AstArenaInner>,
+    inner: Box<AstArenaInner>,
 }
 
 /// The fields of an arena, reached through `Deref`.
@@ -57,6 +54,8 @@ pub struct AstArenaInner {
     pub name_list: Vec<Atom>,
     pub strings: StringPool,
     source_hint: u32,
+    has_cold_lists: bool,
+    cold_cap_bytes: usize,
 }
 
 impl Deref for AstArena {
@@ -69,15 +68,6 @@ impl Deref for AstArena {
 impl DerefMut for AstArena {
     fn deref_mut(&mut self) -> &mut AstArenaInner {
         &mut self.inner
-    }
-}
-
-impl Drop for AstArena {
-    #[cold]
-    #[inline(never)]
-    fn drop(&mut self) {
-        // SAFETY: the inner fields are never moved out and drop once here.
-        unsafe { ManuallyDrop::drop(&mut self.inner) };
     }
 }
 
@@ -179,7 +169,11 @@ fn grow_arena_list<T>(list: &mut Vec<T>, quarter_at: usize) {
     }
 }
 
+#[inline(always)]
 pub(super) fn reset_vec<T>(v: &mut Vec<T>, max_bytes: usize) -> usize {
+    if v.capacity() == 0 {
+        return 0;
+    }
     let bytes = v.capacity().saturating_mul(core::mem::size_of::<T>());
     if bytes > max_bytes {
         *v = Vec::new();
@@ -219,10 +213,46 @@ impl AstArena {
             name_list: Vec::new(),
             strings: StringPool::new(),
             source_hint: 0,
+            has_cold_lists: false,
+            cold_cap_bytes: 0,
         };
         Self {
-            inner: ManuallyDrop::new(inner),
+            inner: Box::new(inner),
         }
+    }
+
+    pub(crate) fn addr(&self) -> usize {
+        &*self.inner as *const AstArenaInner as usize
+    }
+
+    pub(crate) fn drop_lists(&mut self) {
+        self.exprs = Vec::new();
+        self.expr_list = Vec::new();
+        self.stmts = Vec::new();
+        self.stmt_list = Vec::new();
+        self.pats = Vec::new();
+        self.pat_list = Vec::new();
+        self.functions = Vec::new();
+        self.classes = Vec::new();
+        self.class_elem_list = Vec::new();
+        self.props = Vec::new();
+        self.prop_list = Vec::new();
+        self.module_items = Vec::new();
+        self.module_item_list = Vec::new();
+        self.declarator_list = Vec::new();
+        self.case_list = Vec::new();
+        self.template_list = Vec::new();
+        self.array_elem_list = Vec::new();
+        self.const_arrays = Vec::new();
+        self.pat_prop_list = Vec::new();
+        self.import_spec_list = Vec::new();
+        self.export_spec_list = Vec::new();
+        self.import_attr_list = Vec::new();
+        self.name_list = Vec::new();
+        self.strings.drop_lists();
+        self.source_hint = 0;
+        self.has_cold_lists = false;
+        self.cold_cap_bytes = 0;
     }
 
     /// Creates an arena that has room for most of the tree of minified code. For other code it
@@ -237,6 +267,7 @@ impl AstArena {
         if source_len < 256 {
             return;
         }
+        self.has_cold_lists = true;
         let small = source_len.min(256 * 1024);
         let (expr_list, stmts, stmt_list, exprs) = if source_len >= ADAPTIVE_SOURCE_MIN {
             self.source_hint = source_len.min(u32::MAX as usize) as u32;
@@ -280,22 +311,29 @@ impl AstArena {
         total += reset_vec(&mut self.pats, 32 * 1024);
         total += reset_vec(&mut self.pat_list, 32 * 1024);
         total += reset_vec(&mut self.functions, 32 * 1024);
-        total += reset_vec(&mut self.classes, 32 * 1024);
-        total += reset_vec(&mut self.class_elem_list, 32 * 1024);
-        total += reset_vec(&mut self.props, 32 * 1024);
-        total += reset_vec(&mut self.prop_list, 32 * 1024);
-        total += reset_vec(&mut self.module_items, 32 * 1024);
-        total += reset_vec(&mut self.module_item_list, 32 * 1024);
-        total += reset_vec(&mut self.declarator_list, 32 * 1024);
-        total += reset_vec(&mut self.case_list, 32 * 1024);
-        total += reset_vec(&mut self.template_list, 32 * 1024);
-        total += reset_vec(&mut self.array_elem_list, 32 * 1024);
-        total += reset_vec(&mut self.const_arrays, 32 * 1024);
-        total += reset_vec(&mut self.pat_prop_list, 32 * 1024);
-        total += reset_vec(&mut self.import_spec_list, 32 * 1024);
-        total += reset_vec(&mut self.export_spec_list, 32 * 1024);
-        total += reset_vec(&mut self.import_attr_list, 32 * 1024);
-        total += reset_vec(&mut self.name_list, 32 * 1024);
+        if self.has_cold_lists {
+            let mut cold = reset_vec(&mut self.classes, 32 * 1024);
+            cold += reset_vec(&mut self.class_elem_list, 32 * 1024);
+            cold += reset_vec(&mut self.props, 32 * 1024);
+            cold += reset_vec(&mut self.prop_list, 32 * 1024);
+            cold += reset_vec(&mut self.module_items, 32 * 1024);
+            cold += reset_vec(&mut self.module_item_list, 32 * 1024);
+            cold += reset_vec(&mut self.declarator_list, 32 * 1024);
+            cold += reset_vec(&mut self.case_list, 32 * 1024);
+            cold += reset_vec(&mut self.template_list, 32 * 1024);
+            cold += reset_vec(&mut self.array_elem_list, 32 * 1024);
+            cold += reset_vec(&mut self.const_arrays, 32 * 1024);
+            cold += reset_vec(&mut self.pat_prop_list, 32 * 1024);
+            cold += reset_vec(&mut self.import_spec_list, 32 * 1024);
+            cold += reset_vec(&mut self.export_spec_list, 32 * 1024);
+            cold += reset_vec(&mut self.import_attr_list, 32 * 1024);
+            cold += reset_vec(&mut self.name_list, 32 * 1024);
+            self.cold_cap_bytes = cold;
+            self.has_cold_lists = false;
+            total += cold;
+        } else {
+            total += self.cold_cap_bytes;
+        }
         total += self.strings.clear_for_reuse();
         self.source_hint = 0;
         total <= 128 * 1024
@@ -360,6 +398,7 @@ impl AstArena {
     }
 
     pub(crate) fn push_const_array(&mut self, array: ConstArray, span: Span) -> ExprId {
+        self.has_cold_lists = true;
         let index = self.const_arrays.len() as u32;
         self.const_arrays.push(array);
         self.push_expr(ExprKind::ConstArray(index), span)
@@ -462,18 +501,21 @@ impl AstArena {
     }
 
     pub(crate) fn push_class(&mut self, class: ClassAst) -> ClassId {
+        self.has_cold_lists = true;
         let id = ClassId(self.classes.len() as u32);
         self.classes.push(class);
         id
     }
 
     pub(crate) fn push_prop(&mut self, prop: PropAst) -> PropId {
+        self.has_cold_lists = true;
         let id = PropId(self.props.len() as u32);
         self.props.push(prop);
         id
     }
 
     pub(crate) fn push_module_item(&mut self, item: ModuleItem) -> ModuleItemId {
+        self.has_cold_lists = true;
         let id = ModuleItemId(self.module_items.len() as u32);
         self.module_items.push(item);
         id
@@ -608,6 +650,7 @@ impl AstArena {
     }
 
     pub(crate) fn append_names(&mut self, items: impl IntoIterator<Item = Atom>) -> Range {
+        self.has_cold_lists = true;
         append_owned(&mut self.name_list, items)
     }
 
@@ -624,10 +667,12 @@ impl AstArena {
     }
 
     pub(crate) fn append_props(&mut self, items: &[PropId]) -> Range {
+        self.has_cold_lists = true;
         append_slice(&mut self.prop_list, items)
     }
 
     pub(crate) fn append_module_items(&mut self, items: &[ModuleItemId]) -> Range {
+        self.has_cold_lists = true;
         append_slice(&mut self.module_item_list, items)
     }
 
@@ -635,10 +680,12 @@ impl AstArena {
         &mut self,
         items: impl IntoIterator<Item = VarDeclarator>,
     ) -> Range {
+        self.has_cold_lists = true;
         append_owned(&mut self.declarator_list, items)
     }
 
     pub(crate) fn append_cases(&mut self, items: impl IntoIterator<Item = SwitchCase>) -> Range {
+        self.has_cold_lists = true;
         append_owned(&mut self.case_list, items)
     }
 
@@ -646,6 +693,7 @@ impl AstArena {
         &mut self,
         items: impl IntoIterator<Item = TemplatePart>,
     ) -> Range {
+        self.has_cold_lists = true;
         append_owned(&mut self.template_list, items)
     }
 
@@ -653,10 +701,12 @@ impl AstArena {
         &mut self,
         items: impl IntoIterator<Item = ArrayElem>,
     ) -> Range {
+        self.has_cold_lists = true;
         append_owned(&mut self.array_elem_list, items)
     }
 
     pub(crate) fn append_pat_props(&mut self, items: impl IntoIterator<Item = PatProp>) -> Range {
+        self.has_cold_lists = true;
         append_owned(&mut self.pat_prop_list, items)
     }
 
@@ -664,6 +714,7 @@ impl AstArena {
         &mut self,
         items: impl IntoIterator<Item = ClassElementAst>,
     ) -> Range {
+        self.has_cold_lists = true;
         append_owned(&mut self.class_elem_list, items)
     }
 
@@ -671,6 +722,7 @@ impl AstArena {
         &mut self,
         items: impl IntoIterator<Item = ImportSpecifier>,
     ) -> Range {
+        self.has_cold_lists = true;
         append_owned(&mut self.import_spec_list, items)
     }
 
@@ -678,6 +730,7 @@ impl AstArena {
         &mut self,
         items: impl IntoIterator<Item = ExportSpecifier>,
     ) -> Range {
+        self.has_cold_lists = true;
         append_owned(&mut self.export_spec_list, items)
     }
 
@@ -685,6 +738,7 @@ impl AstArena {
         &mut self,
         items: impl IntoIterator<Item = ImportAttrAst>,
     ) -> Range {
+        self.has_cold_lists = true;
         append_owned(&mut self.import_attr_list, items)
     }
 

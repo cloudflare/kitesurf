@@ -10,6 +10,7 @@ use crate::atom::Atom;
 use crate::compiler::buffers::BufferPool;
 use crate::compiler::bytecode::entry;
 use crate::compiler::bytecode::{ChunkBody, ChunkFlags, ExceptionHandler};
+use crate::compiler::scope::ScopeFrame;
 use crate::compiler::verify::verify_chunk_inner;
 use crate::error::ErrorKind;
 use crate::parser::LazyRefs;
@@ -20,6 +21,7 @@ use crate::value::ChunkId;
 /// Emptying a hash table takes as long as it is large. After a huge function, every small one
 /// would pay for that, so tables with more entries than this are given up.
 const MAX_KEPT: usize = 4096;
+const SPARE_FUNCS_CAP: usize = 3;
 
 impl FuncCtx {
     pub(super) fn is_worth_keeping(&self) -> bool {
@@ -35,6 +37,24 @@ impl FuncCtx {
             && self.eval.eval_vars.capacity() <= 16
     }
 
+    pub(crate) fn drop_tables(&mut self) {
+        self.const_map = Default::default();
+        self.atom_map = Default::default();
+        self.name_consts = Default::default();
+        self.ic_shared_map = Default::default();
+        self.const_regs = Default::default();
+        self.upvalue_cache = Default::default();
+        self.dynamic_scopes = Default::default();
+        self.handlers_pending = Vec::new();
+        self.yield_cleanups = Vec::new();
+        self.labels = Default::default();
+        self.fixups = Default::default();
+        self.scopes = Default::default();
+        self.eval.eval_vars = Vec::new();
+        self.break_stack = Default::default();
+        self.break_depths = Default::default();
+    }
+
     pub(super) fn clear_for_reuse(&mut self) {
         if !self.const_map.is_empty() {
             self.const_map.clear();
@@ -45,16 +65,39 @@ impl FuncCtx {
         if !self.name_consts.is_empty() {
             self.name_consts.clear();
         }
-        self.upvalue_cache.clear();
-        self.dynamic_scopes.clear();
-        self.handlers_pending.clear();
-        self.yield_cleanups.clear();
-        self.labels.clear();
-        self.fixups.clear();
-        self.scopes.clear();
-        self.eval.eval_vars.clear();
-        self.break_stack.clear();
-        self.break_depths.clear();
+        if !self.upvalue_cache.is_empty() {
+            self.upvalue_cache.clear();
+        }
+        if !self.dynamic_scopes.is_empty() {
+            self.dynamic_scopes.clear();
+        }
+        if !self.handlers_pending.is_empty() {
+            self.handlers_pending.clear();
+        }
+        if !self.yield_cleanups.is_empty() {
+            self.yield_cleanups.clear();
+        }
+        if !self.labels.is_empty() {
+            self.labels.clear();
+        }
+        if !self.fixups.is_empty() {
+            self.fixups.clear();
+        }
+        if self.scopes.len() > 1 {
+            self.scopes.truncate(1);
+        }
+        if let Some(root) = self.scopes.first_mut() {
+            root.reset_for_reuse(0, crate::compiler::bytecode::WIDE_SLOT_BASE);
+        }
+        if !self.eval.eval_vars.is_empty() {
+            self.eval.eval_vars.clear();
+        }
+        if !self.break_stack.is_empty() {
+            self.break_stack.clear();
+        }
+        if !self.break_depths.is_empty() {
+            self.break_depths.clear();
+        }
         if !self.const_regs.is_empty() {
             self.const_regs.clear();
         }
@@ -130,35 +173,27 @@ impl FuncCtx {
         } = self;
         *ctx_parent = parent;
         *ctx_strict = strict;
-        debug_assert!(code.is_empty());
-        *code = Vec::new();
+        debug_assert!(code.is_empty() && code.capacity() == 0);
         debug_assert!(spans.len() == 0);
-        debug_assert!(consts.is_empty());
-        *consts = Vec::new();
+        debug_assert!(consts.is_empty() && consts.capacity() == 0);
         debug_assert!(const_map.is_empty());
-        debug_assert!(chunk_atoms.is_empty());
-        *chunk_atoms = Vec::new();
+        debug_assert!(chunk_atoms.is_empty() && chunk_atoms.capacity() == 0);
         debug_assert!(atom_map.is_empty());
         debug_assert!(name_consts.is_empty());
-        debug_assert!(ic_atoms.is_empty());
-        *ic_atoms = Vec::new();
+        debug_assert!(ic_atoms.is_empty() && ic_atoms.capacity() == 0);
         *literal_ics = [0; 4];
         *ic_shared_mask = 0;
         debug_assert!(ic_shared_map.is_empty());
         *ancestor_has_dynamic = false;
         *has_shared_scopes = false;
-        debug_assert!(upvalues.is_empty());
-        *upvalues = Vec::new();
+        debug_assert!(upvalues.is_empty() && upvalues.capacity() == 0);
         debug_assert!(upvalue_cache.is_empty());
         debug_assert!(dynamic_scopes.is_empty());
         debug_assert!(handlers_pending.is_empty());
         debug_assert!(yield_cleanups.is_empty());
-        debug_assert!(child_chunks.is_empty());
-        *child_chunks = Vec::new();
-        debug_assert!(const_arrays.is_empty());
-        *const_arrays = Vec::new();
-        debug_assert!(class_defs.is_empty());
-        *class_defs = Vec::new();
+        debug_assert!(child_chunks.is_empty() && child_chunks.capacity() == 0);
+        debug_assert!(const_arrays.is_empty() && const_arrays.capacity() == 0);
+        debug_assert!(class_defs.is_empty() && class_defs.capacity() == 0);
         debug_assert!(labels.is_empty());
         *last_op = None;
         *last_label = None;
@@ -167,7 +202,7 @@ impl FuncCtx {
         *wide_locals_next = crate::compiler::bytecode::WIDE_SLOT_BASE;
         *temp_live = 0;
         *max_regs = 1;
-        debug_assert!(scopes.is_empty());
+        debug_assert!(scopes.len() <= 1 && scopes.first().is_none_or(|s| s.is_empty()));
         *func_scope = 0;
         *locals = Default::default();
         *ctx_name = name;
@@ -335,6 +370,30 @@ pub(crate) struct CompilerScratch {
     pub(crate) lazy_refs: Option<Box<LazyRefs>>,
 }
 
+impl CompilerScratch {
+    pub(crate) fn seed_low_heap(&mut self) {
+        let mut shells = Vec::with_capacity(3);
+        for _ in 0..3 {
+            shells.push(Box::new(FuncCtx::new(None, false, false, Atom::INVALID)));
+        }
+        self.spare_funcs = shells;
+        self.ast_arena = Some(AstArena::new());
+    }
+
+    pub(crate) fn clear_on_sweep(&mut self) {
+        self.funcs.clear();
+        self.buffers = BufferPool::default();
+        self.scratch_jump.clear();
+        if let Some(arena) = self.ast_arena.as_mut() {
+            arena.drop_lists();
+        }
+        self.lazy_refs = None;
+        for ctx in &mut self.spare_funcs {
+            ctx.drop_tables();
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ScratchSlot(pub(crate) Option<Box<CompilerScratch>>);
 
@@ -352,8 +411,25 @@ impl core::fmt::Debug for ScratchSlot {
 
 impl Drop for super::Compiler<'_> {
     fn drop(&mut self) {
+        let hint = crate::heap::cell_table_hint();
         while let Some(mut ctx) = self.funcs.pop() {
             self.buffers.take_back(&mut ctx);
+            if self.spare_funcs.len() < SPARE_FUNCS_CAP
+                && (hint == 0 || (&*ctx as *const FuncCtx as usize) < hint)
+                && ctx.is_worth_keeping()
+            {
+                ctx.consts = Vec::new();
+                ctx.chunk_atoms = Vec::new();
+                ctx.upvalues = Vec::new();
+                ctx.child_chunks = Vec::new();
+                ctx.const_arrays = Vec::new();
+                ctx.class_defs = Vec::new();
+                ctx.clear_for_reuse();
+                if self.spare_funcs.capacity() == 0 {
+                    self.spare_funcs.reserve_exact(SPARE_FUNCS_CAP);
+                }
+                self.spare_funcs.push(ctx);
+            }
         }
         let funcs = core::mem::take(&mut self.funcs);
         let buffers = core::mem::take(&mut self.buffers);
@@ -365,6 +441,18 @@ impl Drop for super::Compiler<'_> {
 }
 
 impl super::Compiler<'_> {
+    pub(crate) fn init_root_scope(&mut self, start_reg: u8) -> usize {
+        self.invalidate_snapshot(self.cur);
+        let f = self.ctx_mut();
+        let wide = f.wide_locals_next;
+        if let Some(root) = f.scopes.first_mut() {
+            root.reset_for_reuse(start_reg, wide);
+        } else {
+            f.scopes.push(ScopeFrame::new(start_reg, wide));
+        }
+        0
+    }
+
     /// Compiles a script body starting from a global/root chunk.
     #[optimize(size)]
     pub(crate) fn finalize_current(&mut self) -> Result<ChunkId, JsError> {
@@ -376,19 +464,6 @@ impl super::Compiler<'_> {
             crate::compiler::resolve_jumps(&mut f)?;
         }
         let max_regs = f.max_regs.max(1);
-        let mut handlers = Vec::with_capacity(f.handlers_pending.len());
-        for pending in &f.handlers_pending {
-            let try_start = crate::compiler::label_pos(&f, pending.try_start)? as u32;
-            let try_end = crate::compiler::label_pos(&f, pending.try_end)? as u32;
-            let handler_pc = crate::compiler::label_pos(&f, pending.handler)? as u32;
-            handlers.push(ExceptionHandler {
-                try_start,
-                try_end,
-                handler_pc,
-                catch_reg: pending.catch_reg,
-                is_finally: pending.is_finally,
-            });
-        }
         let body_start = match f.body_label {
             Some(label) => crate::compiler::label_pos(&f, label)? as u32,
             None => 0,
@@ -400,14 +475,37 @@ impl super::Compiler<'_> {
         let child_chunks = core::mem::take(&mut f.child_chunks);
         let const_arrays = core::mem::take(&mut f.const_arrays);
         let class_defs = core::mem::take(&mut f.class_defs);
-        let cold = ChunkBody::pack_cold(
-            chunk_atoms,
-            handlers.into_boxed_slice(),
-            child_chunks,
-            const_arrays.into_boxed_slice(),
-            finished.span_index,
-            body_start,
-        );
+        let cold = if !chunk_atoms.is_empty()
+            || !f.handlers_pending.is_empty()
+            || !child_chunks.is_empty()
+            || !const_arrays.is_empty()
+            || !finished.span_index.is_empty()
+            || body_start != 0
+        {
+            let mut handlers = Vec::with_capacity(f.handlers_pending.len());
+            for pending in &f.handlers_pending {
+                let try_start = crate::compiler::label_pos(&f, pending.try_start)? as u32;
+                let try_end = crate::compiler::label_pos(&f, pending.try_end)? as u32;
+                let handler_pc = crate::compiler::label_pos(&f, pending.handler)? as u32;
+                handlers.push(ExceptionHandler {
+                    try_start,
+                    try_end,
+                    handler_pc,
+                    catch_reg: pending.catch_reg,
+                    is_finally: pending.is_finally,
+                });
+            }
+            ChunkBody::pack_cold(
+                chunk_atoms,
+                handlers.into_boxed_slice(),
+                child_chunks,
+                const_arrays.into_boxed_slice(),
+                finished.span_index,
+                body_start,
+            )
+        } else {
+            None
+        };
         let mut body = ChunkBody {
             name: f.name,
             inferred_name: Atom::INVALID,
@@ -428,7 +526,9 @@ impl super::Compiler<'_> {
             ctor_samples: f.ctor_samples,
             source_id: 0,
         };
-        body.set_class_defs(class_defs.into_boxed_slice());
+        if !class_defs.is_empty() {
+            body.set_class_defs(class_defs.into_boxed_slice());
+        }
         if f.steps_before_jump {
             crate::compiler::verify::fuse_superinstructions(&mut body, &mut self.scratch_jump);
         }
@@ -436,10 +536,14 @@ impl super::Compiler<'_> {
         debug_assert_eq!(entry::scan_code(&body.code), Some(f.scan_bits));
         body.flags.0 |= entry::flags_from_scan(f.scan_bits);
         let parent = f.parent;
-        if self.spare_funcs.len() < 2 && f.is_worth_keeping() {
+        let hint = crate::heap::cell_table_hint();
+        if self.spare_funcs.len() < SPARE_FUNCS_CAP
+            && (hint == 0 || (&*f as *const FuncCtx as usize) < hint)
+            && f.is_worth_keeping()
+        {
             f.clear_for_reuse();
             if self.spare_funcs.capacity() == 0 {
-                self.spare_funcs.reserve_exact(2);
+                self.spare_funcs.reserve_exact(SPARE_FUNCS_CAP);
             }
             self.spare_funcs.push(f);
         }

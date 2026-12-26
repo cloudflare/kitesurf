@@ -114,7 +114,7 @@ impl ChunkArena {
     ) {
         funcs.trim_for_reuse();
         buffers.trim_for_reuse();
-        spare_funcs.truncate(2);
+        spare_funcs.truncate(3);
         if spare_funcs.capacity() > 4 {
             spare_funcs = Vec::new();
         }
@@ -143,6 +143,17 @@ impl ChunkArena {
         (arena, lazy_refs)
     }
 
+    pub(crate) fn take_ast_arena(&mut self, source_len: usize) -> Option<AstArena> {
+        let mut arena = match self.scratch.0.as_deref_mut() {
+            Some(scratch) => scratch.ast_arena.take(),
+            None => None,
+        };
+        if let Some(arena) = arena.as_mut() {
+            arena.reserve_for_source(source_len);
+        }
+        arena
+    }
+
     pub(crate) fn return_lazy_refs(&mut self, lazy_refs: Option<Box<LazyRefs>>) {
         if let Some(mut lazy_refs) = lazy_refs {
             lazy_refs.clear_for_reuse();
@@ -152,7 +163,8 @@ impl ChunkArena {
     }
 
     pub(crate) fn return_ast_arena(&mut self, mut arena: AstArena) {
-        if arena.clear_for_reuse() {
+        let hint = crate::heap::cell_table_hint();
+        if (hint == 0 || arena.addr() < hint) && arena.clear_for_reuse() {
             let scratch = self.scratch.0.get_or_insert_with(Default::default);
             scratch.ast_arena = Some(arena);
         }
@@ -309,7 +321,9 @@ impl ChunkArena {
     #[optimize(size)]
     pub(crate) fn sweep(&mut self, reached: &ReachedCode, lazy: &mut LazyStore) -> usize {
         self.free.clear();
-        self.scratch.0 = None;
+        if let Some(scratch) = self.scratch.0.as_deref_mut() {
+            scratch.clear_on_sweep();
+        }
         // This is only needed while something is being compiled, and it never is during a
         // collection. The first compilation of a page would leave a lot of memory in it.
         self.constants_are_marked();
@@ -486,6 +500,10 @@ impl ChunkArena {
         self.body_bytes = 0;
         self.text_bytes = 0;
         self.counted_texts.clear();
+        self.scratch
+            .0
+            .get_or_insert_with(Default::default)
+            .seed_low_heap();
     }
 
     /// Marks the chunks added after `mark` as engine code that a page needed only now.

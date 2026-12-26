@@ -136,6 +136,25 @@ impl ScopeFrame {
         }
     }
 
+    pub(crate) fn reset_for_reuse(&mut self, start_reg: u8, wide_start: u16) {
+        self.bindings.clear();
+        self.atoms.clear();
+        self.atom_mask = 0;
+        if self.index.is_some() {
+            self.index = None;
+        }
+        if self.ids.is_some() {
+            self.ids = None;
+        }
+        if self.cache.is_some() {
+            self.cache = None;
+        }
+        self.start_reg = start_reg;
+        self.wide_start = wide_start;
+        self.simple_catch = false;
+        self.own_vars = false;
+    }
+
     #[inline(always)]
     pub(crate) fn push_binding(&mut self, binding: Binding) {
         assert!(!self.is_shared(), "cannot mutate shared restored scope");

@@ -11,19 +11,17 @@ use crate::compiler::bytecode::{
     ITER_STEP_SKIP_DONE, InlineCache, JUMP_WHEN_TRUE, Opcode, PRIM_NULLISH, PRIM_STRICT_NULLISH,
     PRIM_TYPE, PRIM_TYPE_LAST, PicEntry, PrimKind, REGEXP_REPLACE_LIT, REGEXP_TEST_LIT,
     RETURN_ITER_RESULT, RETURN_UNDEFINED, SCOPE_FROM_CLOSURE, SPREAD_REST_MODE, SPREAD_TAIL_MODE,
-    TYPEOF_SWITCH_TABLE, WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a, decode_b, decode_bx,
-    decode_c, decode_imm8, decode_op, decode_sbx, decode_sjx,
+    WIDE_SLOT_BASE, YIELD_RETURN_PATH, decode_a, decode_b, decode_bx, decode_c, decode_imm8,
+    decode_op, decode_sbx, decode_sjx,
 };
-use crate::compiler::case_table::strict_key;
 use crate::error::{ErrorKind, JsError as CoreError, push_u64};
 use crate::parser::PError as JsError;
 use crate::tuning;
-use crate::value::Value;
 
 mod const_arrays;
 mod fuse;
 pub(crate) use fuse::fuse_superinstructions;
-use const_arrays::{verify_class_defs, verify_const_arrays};
+use const_arrays::{is_strict_key, verify_class_defs, verify_const_arrays, verify_switch};
 
 #[optimize(size)]
 pub(crate) fn instruction_words(word: u32) -> usize {
@@ -49,7 +47,6 @@ pub(crate) fn instruction_words(word: u32) -> usize {
         _ => 1,
     }
 }
-
 #[optimize(size)]
 fn ext_jumps(raw: u8) -> bool {
     matches!(
@@ -69,12 +66,10 @@ fn ext_jumps(raw: u8) -> bool {
         )
     )
 }
-
 #[optimize(size)]
 fn invalid(message: impl Into<String>) -> JsError {
     JsError::new(ErrorKind::InternalError, message)
 }
-
 #[inline(always)]
 fn check_reg(reg: u8, max_regs: u16) -> Result<(), JsError> {
     if u16::from(reg) < max_regs {
@@ -82,7 +77,6 @@ fn check_reg(reg: u8, max_regs: u16) -> Result<(), JsError> {
     }
     Err(reg_oob_error(&[reg], max_regs))
 }
-
 #[inline(always)]
 fn check_reg2(a: u8, b: u8, max_regs: u16) -> Result<(), JsError> {
     if u16::from(a.max(b)) < max_regs {
@@ -90,7 +84,6 @@ fn check_reg2(a: u8, b: u8, max_regs: u16) -> Result<(), JsError> {
     }
     Err(reg_oob_error(&[a, b], max_regs))
 }
-
 #[inline(always)]
 fn check_reg3(a: u8, b: u8, c: u8, max_regs: u16) -> Result<(), JsError> {
     if u16::from(a.max(b).max(c)) < max_regs {
@@ -556,15 +549,6 @@ fn verify_instruction_slow(
     let b = decode_b(word);
     let c = decode_c(word);
     match op {
-        Opcode::BinaryConst => {
-            let payload = second_word(body, pc, "truncated BinaryConst instruction")?;
-            check_reg2(a, b, max)?;
-            if BinaryConstOp::from_u8(c & !BINARY_CONST_LEFT).is_none() {
-                return Err(invalid("invalid BinaryConst sub-opcode"));
-            }
-            check_index(payload, body.consts.len(), "const")?;
-            return Ok(pc + 2);
-        }
         // Stored code can come from a build that has this instruction. The interpreter loop would
         // end there without an error.
         Opcode::GetElemAt | Opcode::SetElemAt | Opcode::AddWrap => {
@@ -584,12 +568,6 @@ fn verify_instruction_slow(
         Opcode::ApplyArguments => {
             check_window(a, 4, max)?;
             check_reg(b, max)?;
-        }
-        Opcode::NewObject => {
-            check_reg(a, max)?;
-            if decode_bx(word) >> 13 > 4 {
-                return Err(invalid("invalid NewObject slab class"));
-            }
         }
         Opcode::LtJmpFalseImm | Opcode::LeJmpFalseImm | Opcode::EqJmpFalseImm => {
             let payload = second_word(body, pc, "truncated fused immediate compare")?;
@@ -670,68 +648,6 @@ fn verify_instruction_slow(
     Ok(pc + 1)
 }
 
-/// The interpreter reads one of the constants and then one of the jumps without another check.
-/// The jumps are ordinary instructions, whose targets are checked like those of all others.
-#[optimize(size)]
-fn switch_table_error(pc: usize) -> JsError {
-    let mut message = String::with_capacity(40);
-    message.push_str("invalid switch table at pc ");
-    push_u64(&mut message, pc as u64);
-    invalid(message)
-}
-
-#[optimize(size)]
-fn verify_switch(
-    body: &ChunkBody,
-    pc: usize,
-    slots: usize,
-    jumps_list: &mut SmallVec<[(usize, i64); 8]>,
-) -> Result<(), JsError> {
-    let first = body.code.get(pc + 1).copied();
-    let is_typeof = first == Some(TYPEOF_SWITCH_TABLE);
-    let table_end = pc + 2 + slots + usize::from(!is_typeof);
-    let Some(table) = body.code.get(pc + 2..table_end) else {
-        return Err(switch_table_error(pc));
-    };
-    let jumps_ok = table.iter().all(|&word| decode_op(word) == Opcode::Jmp);
-    let valid = if is_typeof {
-        slots == 8 && jumps_ok
-    } else {
-        let cases = first.and_then(|start| {
-            let start = start as usize;
-            body.consts.get(start..start.checked_add(slots)?)
-        });
-        slots.is_power_of_two()
-            && cases.is_some_and(|cases| cases.iter().all(|&case| is_strict_key(case)))
-            && jumps_ok
-    };
-    if !valid {
-        return Err(switch_table_error(pc));
-    }
-    for (offset, &word) in table.iter().enumerate() {
-        let jump_pc = pc + 2 + offset;
-        let target = (jump_pc as i64) + 1 + i64::from(decode_sjx(word));
-        if target < 0 {
-            let mut message = String::with_capacity(64);
-            message.push_str("switch jump at pc ");
-            push_u64(&mut message, jump_pc as u64);
-            message.push_str(" targets ");
-            message.push('-');
-            push_u64(&mut message, target.unsigned_abs());
-            return Err(invalid(message));
-        }
-        jumps_list.push((jump_pc, target));
-    }
-    Ok(())
-}
-
-/// The interpreter takes equal bits for equal values, which is wrong for NaN. It also does not
-/// compare the integer 0 with a constant that has other bits, although -0 would be equal to it.
-#[optimize(size)]
-fn is_strict_key(constant: Value) -> bool {
-    strict_key(constant) == Some(constant)
-}
-
 /// Verifies one compiled chunk's registers, indices, jumps, and handler ranges.
 pub fn verify_chunk(body: &ChunkBody) -> Result<(), CoreError> {
     verify_chunk_checked(body, true).map_err(JsError::into_inner)
@@ -774,29 +690,12 @@ fn handler_error(index: usize, suffix: &str) -> JsError {
     invalid(message)
 }
 
-#[inline(never)]
-fn verify_chunk_checked(body: &ChunkBody, check_spans: bool) -> Result<(), JsError> {
-    if body.max_regs == 0 {
-        let mut message = String::with_capacity(48);
-        message.push_str("invalid max_regs ");
-        push_u64(&mut message, u64::from(body.max_regs));
-        message.push_str(" (expected 1..=65535)");
-        return Err(invalid(message));
-    }
-    if !body.spans.is_empty() && body.spans.len() != body.code.len() {
-        return Err(invalid("span table length does not match code length"));
-    }
-    if check_spans {
-        body.spans
-            .verify_indexed(body.span_index())
-            .map_err(invalid)?;
-    } else {
-        debug_assert!(body.spans.verify_indexed(body.span_index()).is_ok());
-    }
-    if !body.const_arrays().is_empty() || !body.class_defs().is_empty() {
-        verify_const_arrays(body)?;
-        verify_class_defs(body)?;
-    }
+#[inline(always)]
+fn verify_instructions(
+    body: &ChunkBody,
+    jumps: &mut SmallVec<[(usize, i64); 8]>,
+    mut mark: impl FnMut(usize),
+) -> Result<(), JsError> {
     let code = &*body.code;
     let code_len = code.len();
     let max = body.max_regs;
@@ -804,20 +703,10 @@ fn verify_chunk_checked(body: &ChunkBody, check_spans: bool) -> Result<(), JsErr
     let ic_count = body.ic_count();
     let upvalues_len = body.upvalues.len();
     let atoms_len = body.atoms().len();
-    let words = code_len.div_ceil(64) + 1;
-    let mut small_bounds = [0u64; 8];
-    let mut heap_bounds = Vec::new();
-    let boundaries: &mut [u64] = if words <= 8 {
-        &mut small_bounds[..words]
-    } else {
-        heap_bounds.resize(words, 0);
-        &mut heap_bounds
-    };
-    let mut jumps: SmallVec<[(usize, i64); 8]> = SmallVec::new();
     let mut last = None;
     let mut pc = 0usize;
     while pc < code_len {
-        boundaries[pc >> 6] |= 1u64 << (pc & 63);
+        mark(pc);
         let word = code[pc];
         last = Some((pc, word));
         let op = decode_op(word);
@@ -914,8 +803,24 @@ fn verify_chunk_checked(body: &ChunkBody, check_spans: bool) -> Result<(), JsErr
                 }
             }
             Opcode::Construct => check_window(a, u16::from(b) + 1, max)?,
+            Opcode::BinaryConst => {
+                let payload = second_word(body, pc, "truncated BinaryConst instruction")?;
+                check_reg2(a, b, max)?;
+                if BinaryConstOp::from_u8(c & !BINARY_CONST_LEFT).is_none() {
+                    return Err(invalid("invalid BinaryConst sub-opcode"));
+                }
+                check_index(payload, body.consts.len(), "const")?;
+                pc += 2;
+                continue;
+            }
+            Opcode::NewObject => {
+                check_reg(a, max)?;
+                if decode_bx(word) >> 13 > 4 {
+                    return Err(invalid("invalid NewObject slab class"));
+                }
+            }
             _ => {
-                pc = verify_instruction_slow(body, pc, word, &mut jumps)?;
+                pc = verify_instruction_slow(body, pc, word, &mut *jumps)?;
                 continue;
             }
         }
@@ -932,8 +837,19 @@ fn verify_chunk_checked(body: &ChunkBody, check_spans: bool) -> Result<(), JsErr
     if !ends_safely {
         return Err(invalid("code does not end with a return or throw"));
     }
-    boundaries[code_len >> 6] |= 1u64 << (code_len & 63);
-    let is_boundary = |pc: usize| boundaries[pc >> 6] & (1u64 << (pc & 63)) != 0;
+    Ok(())
+}
+
+#[inline(always)]
+fn verify_tail(
+    body: &ChunkBody,
+    jumps: &[(usize, i64)],
+    is_boundary: impl Fn(usize) -> bool,
+) -> Result<(), JsError> {
+    let code_len = body.code.len();
+    let max = body.max_regs;
+    let ic_count = body.ic_count();
+    let upvalues_len = body.upvalues.len();
     let body_start = body.body_start() as usize;
     if body_start >= code_len || !is_boundary(body_start) {
         let mut message = String::with_capacity(40);
@@ -941,7 +857,7 @@ fn verify_chunk_checked(body: &ChunkBody, check_spans: bool) -> Result<(), JsErr
         push_u64(&mut message, body_start as u64);
         return Err(invalid(message));
     }
-    for (pc, target) in jumps {
+    for &(pc, target) in jumps {
         if target < 0 || target >= code_len as i64 {
             return Err(jump_error(pc, target, false));
         }
@@ -996,4 +912,59 @@ fn verify_chunk_checked(body: &ChunkBody, check_spans: bool) -> Result<(), JsErr
         }
     }
     Ok(())
+}
+
+#[inline(never)]
+fn verify_chunk_checked(body: &ChunkBody, check_spans: bool) -> Result<(), JsError> {
+    if body.max_regs == 0 {
+        let mut message = String::with_capacity(48);
+        message.push_str("invalid max_regs ");
+        push_u64(&mut message, u64::from(body.max_regs));
+        message.push_str(" (expected 1..=65535)");
+        return Err(invalid(message));
+    }
+    if !body.spans.is_empty() && body.spans.len() != body.code.len() {
+        return Err(invalid("span table length does not match code length"));
+    }
+    if check_spans {
+        body.spans
+            .verify_indexed(body.span_index())
+            .map_err(invalid)?;
+    } else {
+        debug_assert!(body.spans.verify_indexed(body.span_index()).is_ok());
+    }
+    if !body.const_arrays().is_empty() || !body.class_defs().is_empty() {
+        verify_const_arrays(body)?;
+        verify_class_defs(body)?;
+    }
+    if body.code.len() < 64 {
+        let mut bound0 = 0u64;
+        let mut jumps = SmallVec::new();
+        verify_instructions(body, &mut jumps, |pc| bound0 |= 1u64 << pc)?;
+        bound0 |= 1u64 << body.code.len();
+        return verify_tail(body, &jumps, |pc| bound0 & (1u64 << pc) != 0);
+    }
+    verify_chunk_large(body)
+}
+
+#[inline(never)]
+fn verify_chunk_large(body: &ChunkBody) -> Result<(), JsError> {
+    let code_len = body.code.len();
+    let words = code_len.div_ceil(64) + 1;
+    let mut small_bounds = [0u64; 8];
+    let mut heap_bounds = Vec::new();
+    let boundaries: &mut [u64] = if words <= 8 {
+        &mut small_bounds[..words]
+    } else {
+        heap_bounds.resize(words, 0);
+        &mut heap_bounds
+    };
+    let mut jumps = SmallVec::new();
+    verify_instructions(body, &mut jumps, |pc| {
+        boundaries[pc >> 6] |= 1u64 << (pc & 63);
+    })?;
+    boundaries[code_len >> 6] |= 1u64 << (code_len & 63);
+    verify_tail(body, &jumps, |pc| {
+        boundaries[pc >> 6] & (1u64 << (pc & 63)) != 0
+    })
 }

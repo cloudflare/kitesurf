@@ -307,6 +307,17 @@ fn is_intrinsic_eval(vm: &Vm, value: Value) -> bool {
         .is_some_and(|native| vm.atoms.resolve(native.name) == Some("eval"))
 }
 
+fn has_no_eval_decls(program: &Program) -> bool {
+    program.statements().iter().all(|&id| {
+        matches!(
+            program.arena.stmt(id).kind,
+            crate::parser::ast::StmtKind::Expr { .. }
+                | crate::parser::ast::StmtKind::Empty
+                | crate::parser::ast::StmtKind::Debugger
+        )
+    })
+}
+
 /// Checks the names that sloppy eval code adds to the globals and creates its functions.
 #[optimize(size)]
 fn declare_eval_functions(
@@ -314,7 +325,7 @@ fn declare_eval_functions(
     host: &mut dyn HostHooks<Vm>,
     program: &Program,
 ) -> Result<(), JsError> {
-    if program.strict {
+    if program.strict || has_no_eval_decls(program) {
         return Ok(());
     }
     let functions = top_function_names(program);
@@ -522,6 +533,8 @@ pub(crate) fn indirect_eval(
     let rules = crate::parser::EvalRules {
         decode_surrogates,
         proposals: vm.proposals,
+        skip_lazy_blocks: !lazy,
+        skip_lazy_refs: !lazy,
         preparse_min_bytes,
         in_indirect_eval: true,
         source_text: match &source {
@@ -530,7 +543,11 @@ pub(crate) fn indirect_eval(
         },
         ..Default::default()
     };
-    let (arena, mut lazy_refs) = vm.chunks.take_parser_scratch(source.as_str().len());
+    let (arena, mut lazy_refs) = if lazy {
+        vm.chunks.take_parser_scratch(source.as_str().len())
+    } else {
+        (vm.chunks.take_ast_arena(source.as_str().len()), None)
+    };
     let parsed = crate::parser::parse_script_rules_with_scratch(
         source.as_str(),
         &mut vm.atoms,
@@ -539,7 +556,9 @@ pub(crate) fn indirect_eval(
         arena,
         &mut lazy_refs,
     );
-    vm.chunks.return_lazy_refs(lazy_refs);
+    if lazy {
+        vm.chunks.return_lazy_refs(lazy_refs);
+    }
     let mut program = parsed?;
     declare_eval_functions(vm, host, &program)?;
     let first = vm.chunks.mark();
@@ -563,17 +582,21 @@ pub(crate) fn indirect_eval(
     let chunk = compile_eval_program(&mut program, vm, &scope, false, script)?;
     vm.chunks.return_ast_arena(program.arena);
     if !decode_surrogates {
-        match (&source, arc) {
-            (EvalSource::Shared(arc), _) => vm.chunks.set_source_text(first, arc),
+        match (source, arc) {
+            (EvalSource::Shared(arc), _) => vm.chunks.set_source_text(first, &arc),
             (EvalSource::Owned(_), Some(arc)) => {
                 vm.chunks.add_source(first, &arc);
                 let bytes = vm.chunks.page_bytes();
                 vm.heap.external.set_code_bytes(bytes);
             }
-            (EvalSource::Owned(text), None) => vm.attach_source(first, text),
+            (EvalSource::Owned(text), None) => {
+                let arc = crate::compiler::bytecode::source_text_from_string(text);
+                vm.attach_source_shared(first, &arc);
+            }
         }
+    } else {
+        drop(source);
     }
-    drop(source);
     let base = vm.enter_roots();
     let closure = crate::builtins::install::alloc_script_closure(vm, chunk);
     vm.root_temp(closure);
@@ -739,6 +762,7 @@ fn prepare_direct_eval(
         yield_reserved: false,
         proposals: vm.proposals,
         skip_lazy_blocks: !lazy,
+        skip_lazy_refs: !lazy,
         preparse_min_bytes,
         in_direct_eval: true,
         in_indirect_eval: false,

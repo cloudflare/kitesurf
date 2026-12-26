@@ -20,17 +20,26 @@ pub(super) fn may_start_const_number_array(bytes: &[u8], pos: usize) -> Option<u
 }
 
 enum NumBuf {
+    Small { buf: [i32; 8], len: usize },
     I32(Vec<i32>),
     F64(Vec<f64>),
 }
 
 impl NumBuf {
     fn with_capacity(cap: usize) -> Self {
-        Self::I32(Vec::with_capacity(cap))
+        if cap <= 8 {
+            Self::Small {
+                buf: [0; 8],
+                len: 0,
+            }
+        } else {
+            Self::I32(Vec::with_capacity(cap))
+        }
     }
 
     fn len(&self) -> usize {
         match self {
+            Self::Small { len, .. } => *len,
             Self::I32(values) => values.len(),
             Self::F64(values) => values.len(),
         }
@@ -38,6 +47,17 @@ impl NumBuf {
 
     fn push_i32(&mut self, value: i32) {
         match self {
+            Self::Small { buf, len } => {
+                if *len < 8 {
+                    buf[*len] = value;
+                    *len += 1;
+                } else {
+                    let mut values = Vec::with_capacity(16);
+                    values.extend_from_slice(&buf[..*len]);
+                    values.push(value);
+                    *self = Self::I32(values);
+                }
+            }
             Self::I32(values) => values.push(value),
             Self::F64(values) => values.push(f64::from(value)),
         }
@@ -45,6 +65,12 @@ impl NumBuf {
 
     fn push_f64(&mut self, value: f64) {
         match self {
+            Self::Small { buf, len } => {
+                let mut promoted = Vec::with_capacity(16);
+                promoted.extend(buf[..*len].iter().copied().map(f64::from));
+                promoted.push(value);
+                *self = Self::F64(promoted);
+            }
             Self::I32(values) => {
                 let mut promoted = Vec::with_capacity(values.capacity().max(values.len() + 1));
                 promoted.extend(values.iter().copied().map(f64::from));
@@ -66,6 +92,7 @@ impl NumBuf {
 
     fn into_const_array(self) -> ConstArray {
         match self {
+            Self::Small { buf, len } => ConstArray::I32(Box::from(&buf[..len])),
             Self::I32(values) => ConstArray::I32(values.into_boxed_slice()),
             Self::F64(values) => ConstArray::F64(values.into_boxed_slice()),
         }

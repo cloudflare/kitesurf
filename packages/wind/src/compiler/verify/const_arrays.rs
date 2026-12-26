@@ -4,8 +4,15 @@
 
 //! Constant-array checks for bytecode verification.
 
-use crate::compiler::bytecode::{ChunkBody, ClassMember, ClassMemberKind};
+use smallvec::SmallVec;
+
+use crate::compiler::bytecode::{
+    ChunkBody, ClassMember, ClassMemberKind, Opcode, TYPEOF_SWITCH_TABLE, decode_op, decode_sjx,
+};
+use crate::compiler::case_table::strict_key;
+use crate::error::push_u64;
 use crate::parser::PError as JsError;
+use crate::value::Value;
 
 use super::invalid;
 
@@ -105,4 +112,66 @@ fn check_class_child(index: u16, children: usize) -> Result<(), JsError> {
         return Err(invalid("class member child out of range"));
     }
     Ok(())
+}
+
+/// The interpreter reads one of the constants and then one of the jumps without another check.
+/// The jumps are ordinary instructions, whose targets are checked like those of all others.
+#[optimize(size)]
+fn switch_table_error(pc: usize) -> JsError {
+    let mut message = String::with_capacity(40);
+    message.push_str("invalid switch table at pc ");
+    push_u64(&mut message, pc as u64);
+    invalid(message)
+}
+
+#[optimize(size)]
+pub(super) fn verify_switch(
+    body: &ChunkBody,
+    pc: usize,
+    slots: usize,
+    jumps_list: &mut SmallVec<[(usize, i64); 8]>,
+) -> Result<(), JsError> {
+    let first = body.code.get(pc + 1).copied();
+    let is_typeof = first == Some(TYPEOF_SWITCH_TABLE);
+    let table_end = pc + 2 + slots + usize::from(!is_typeof);
+    let Some(table) = body.code.get(pc + 2..table_end) else {
+        return Err(switch_table_error(pc));
+    };
+    let jumps_ok = table.iter().all(|&word| decode_op(word) == Opcode::Jmp);
+    let valid = if is_typeof {
+        slots == 8 && jumps_ok
+    } else {
+        let cases = first.and_then(|start| {
+            let start = start as usize;
+            body.consts.get(start..start.checked_add(slots)?)
+        });
+        slots.is_power_of_two()
+            && cases.is_some_and(|cases| cases.iter().all(|&case| is_strict_key(case)))
+            && jumps_ok
+    };
+    if !valid {
+        return Err(switch_table_error(pc));
+    }
+    for (offset, &word) in table.iter().enumerate() {
+        let jump_pc = pc + 2 + offset;
+        let target = (jump_pc as i64) + 1 + i64::from(decode_sjx(word));
+        if target < 0 {
+            let mut message = String::with_capacity(64);
+            message.push_str("switch jump at pc ");
+            push_u64(&mut message, jump_pc as u64);
+            message.push_str(" targets ");
+            message.push('-');
+            push_u64(&mut message, target.unsigned_abs());
+            return Err(invalid(message));
+        }
+        jumps_list.push((jump_pc, target));
+    }
+    Ok(())
+}
+
+/// The interpreter takes equal bits for equal values, which is wrong for NaN. It also does not
+/// compare the integer 0 with a constant that has other bits, although -0 would be equal to it.
+#[optimize(size)]
+pub(super) fn is_strict_key(constant: Value) -> bool {
+    strict_key(constant) == Some(constant)
 }

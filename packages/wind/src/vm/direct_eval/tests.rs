@@ -756,3 +756,50 @@ fn top_level_with_direct_eval_vars_and_functions_search_with_scope() {
         );
     }
 }
+
+#[test]
+fn small_eval_tdz_scope_and_dynamic_function_paths() {
+    let cases: &[(&str, &str)] = &[
+        (
+            r#"eval("(function() { function f() { return x; } try { f(); return 'no'; } catch (e) { return e.name; } let x = 1; })()")"#,
+            "ReferenceError",
+        ),
+        (
+            r#"eval("(function() { var a = 1; function f(x) { return x + a; } return f(2); })()")"#,
+            "3",
+        ),
+        (r#"eval("((a = 1, b = a + 2) => a * 10 + b)()")"#, "13"),
+        (
+            r#"eval("(({ a, b: [c] = [1] }) => `${a}-${c}`)({ a: 5 })")"#,
+            "5-1",
+        ),
+        (r#"eval("((a = 1) => { var a = 2; return a; })()")"#, "2"),
+        (
+            r#"eval("((a = 1) => { let b = a + 3; return b; })()")"#,
+            "4",
+        ),
+        (r#"eval("(function(a, a) { return a; })(1, 2)")"#, "2"),
+        (r#"eval("((x) /* ok */ => x + 1)(4)")"#, "5"),
+        (r#"eval("((a) /* caf\u{00e9} */ => a + 1)(4)")"#, "5"),
+        (
+            r#"eval("new Function('a', 'return \"\\u00e9\" + a')('!')")"#,
+            "\u{00e9}!",
+        ),
+        (
+            r#"eval("var s = 'return a + b + ' + 10; new Function('a', 'b', s)(1, 2)")"#,
+            "13",
+        ),
+        (
+            r#"eval("(() => { try { eval('((a)) => a'); return 'ok'; } catch (e) { return e.name; } })()")"#,
+            "SyntaxError",
+        ),
+        (
+            r#"eval("(() => { try { eval('(a) /*\\n*/ => a'); return 'ok'; } catch (e) { return e.name; } })()")"#,
+            "SyntaxError",
+        ),
+    ];
+    for &(source, expected) in cases {
+        let got = eval_fresh(source).unwrap_or_else(|error| panic!("{source}: {error}"));
+        assert_eq!(got, expected, "{source}");
+    }
+}
