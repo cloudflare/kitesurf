@@ -31,12 +31,14 @@ fn modulo(n: f64, d: f64) -> f64 {
     n - (n / d).floor() * d
 }
 /// Applies ECMAScript `TimeClip`: truncates toward zero and rejects out-of-range times.
+#[inline]
 pub fn time_clip(time: f64) -> f64 {
     let clipped = time.trunc();
-    if !time.is_finite() || clipped.abs() > MAX_TIME_VALUE {
-        return f64::NAN;
+    if clipped.abs() <= MAX_TIME_VALUE {
+        if clipped == 0.0 { 0.0 } else { clipped }
+    } else {
+        f64::NAN
     }
-    if clipped == 0.0 { 0.0 } else { clipped }
 }
 /// ECMAScript `Day(t)`: number of whole days since the epoch.
 pub fn day(t: f64) -> f64 {
