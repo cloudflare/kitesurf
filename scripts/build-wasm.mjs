@@ -222,6 +222,8 @@ if (memprof) {
       [
         "-O3",
         "-g",
+        // Pack the data segments: drops alignment padding and dead gaps in `.rodata`.
+        "--memory-packing",
         // Unlimited single-caller inlining merged cold helpers (`Realm::create`, `host_trap_get`,
         // `next_no_skip`) into hot Boa functions; 150 cut cold/parse CPU for +1.9 KB gzip-9.
         "--one-caller-inline-max-function-size=150",

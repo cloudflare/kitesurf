@@ -58,8 +58,9 @@ platform(
         platform = platform,
         proc_macro_deps = all_crate_deps(proc_macro = True),
         rustc_env_files = [":cargo_env"],
-        # Temporary: LLVM WebAssemblyCFGStackify::placeMarkers SIGSEGV at -O3 on one core fn.
-        rustc_flags = ["--crate-type=rlib", "-Copt-level=2"] + (["--cfg=" + cfg] if cfg else []),
+        # The catch_unwind wrappers are #[inline(never)] so -O3 keeps each EH region in its
+        # own fn; merging them made LLVM WebAssemblyCFGStackify::placeMarkers SIGSEGV.
+        rustc_flags = ["--crate-type=rlib", "-Copt-level=3"] + (["--cfg=" + cfg] if cfg else []),
         tags = ["manual"],
         visibility = ["//packages/core/pkg:__pkg__"],
         deps = all_crate_deps(normal = True) + _WAVE_DEPS + (["//scripts/hotpath:wasm_backend"] if cfg == "hotpath_wasm" else []),

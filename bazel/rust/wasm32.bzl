@@ -9,7 +9,8 @@ HOSTS = {
     "macos_aarch64": ("aarch64-apple-darwin", ["@platforms//cpu:aarch64", "@platforms//os:macos"]),
 }
 
-def wasm32_rust(name, constraint, rust_std, rustflags, codegen_units = 1):
+# `flags` are Bazel flags for the target platform, such as per-crate rustc flags.
+def wasm32_rust(name, constraint, rust_std, rustflags, codegen_units = 1, flags = []):
     native.platform(
         name = name,
         constraint_values = [
@@ -17,6 +18,7 @@ def wasm32_rust(name, constraint, rust_std, rustflags, codegen_units = 1):
             "@platforms//os:none",
             constraint,
         ],
+        flags = flags,
         visibility = ["//visibility:public"],
     )
     for host, (exec_triple, exec_constraints) in HOSTS.items():
@@ -38,6 +40,7 @@ def wasm32_rust(name, constraint, rust_std, rustflags, codegen_units = 1):
             linker = tools + "rust-lld",
             linker_type = "direct",
             lto = ":lto_manual",
+            # Every mode pins -O3 so the hot crates (wave-*, kitesurf_core) never drop to -O0.
             opt_level = {"dbg": "3", "fastbuild": "3", "opt": "3"},
             rust_doc = tools + "rustdoc",
             rust_std = rust_std,

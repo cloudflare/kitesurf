@@ -556,6 +556,7 @@ fn read_with<T>(
 }
 
 impl DomHandle {
+    #[inline(never)]
     fn read_svg_once<T>(
         &self,
         node_id: u32,

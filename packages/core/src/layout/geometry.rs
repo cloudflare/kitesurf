@@ -185,6 +185,7 @@ pub(super) fn rect_from_viewport(rect: PhysicalRect, page: PhysicalPoint) -> Rec
 
 /// Run `read` on a mutable document after ensuring layout. `None` when layout is off, the
 /// document is borrowed, or `read` panics.
+#[inline(never)]
 pub(super) fn with_layout_doc<T>(
     handle: &DomHandle,
     read: impl FnOnce(&DomHandle, &mut WaveDoc) -> T,
