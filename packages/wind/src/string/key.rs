@@ -11,8 +11,26 @@ use crate::atom::Atom;
 use crate::value::{StringId, Value};
 
 impl StringArena {
-    /// Joins empty or inline `AsciiShort` pairs with `u64` shifts or a fast rope, avoiding `u128`
-    /// shadow-stack spills. Returns `None` for static 1-byte or non-inline inputs.
+    /// Loads a static 1-byte or inline `AsciiShort` string into two `u64` words and its length.
+    /// Callers handle `StringId::EMPTY` first so static ids always map to a single ASCII byte.
+    #[inline(always)]
+    fn short_ascii_words(&self, id: StringId) -> Option<(u64, u64, usize)> {
+        if !id.is_gc_managed() {
+            debug_assert!(id.0 != 0);
+            return Some((u64::from((id.0 - 1) as u8), 0, 1));
+        }
+        let Some(JsStringData::AsciiShort { hi, bytes, .. }) = self.get(id) else {
+            return None;
+        };
+        let w0 = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let w1 = u64::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11], 0, 0, 0, 0]);
+        Some((w0, w1, usize::from(*hi >> 4)))
+    }
+
+    /// Joins empty, static 1-byte, or inline `AsciiShort` pairs with `u64` shifts or a fast rope,
+    /// avoiding `u128` shadow-stack spills and `TextBuilder` fallbacks.
     #[inline(always)]
     pub(crate) fn concat_short_ascii(
         &mut self,
@@ -25,19 +43,8 @@ impl StringArena {
         if right == StringId::EMPTY {
             return Some(left);
         }
-        let (
-            Some(JsStringData::AsciiShort {
-                hi: ah, bytes: ab, ..
-            }),
-            Some(JsStringData::AsciiShort {
-                hi: bh, bytes: bb, ..
-            }),
-        ) = (self.get(left), self.get(right))
-        else {
-            return None;
-        };
-        let la = usize::from(*ah >> 4);
-        let lb = usize::from(*bh >> 4);
+        let (a0, a1, la) = self.short_ascii_words(left)?;
+        let (b0, b1, lb) = self.short_ascii_words(right)?;
         let total = la + lb;
         if total > super::ascii::SHORT {
             return Some(self.alloc_data(JsStringData::rope(
@@ -48,10 +55,6 @@ impl StringArena {
                 false,
             )));
         }
-        let a0 = u64::from_le_bytes([ab[0], ab[1], ab[2], ab[3], ab[4], ab[5], ab[6], ab[7]]);
-        let a1 = u64::from_le_bytes([ab[8], ab[9], ab[10], ab[11], 0, 0, 0, 0]);
-        let b0 = u64::from_le_bytes([bb[0], bb[1], bb[2], bb[3], bb[4], bb[5], bb[6], bb[7]]);
-        let b1 = u64::from_le_bytes([bb[8], bb[9], bb[10], bb[11], 0, 0, 0, 0]);
         let (w0, w1) = if la == 0 {
             (b0, b1)
         } else if la < 8 {
@@ -212,6 +215,54 @@ impl StringArena {
 mod tests {
     use super::super::JsStringData;
     use super::*;
+
+    #[test]
+    fn short_ascii_slices_use_short_cache_and_preserve_boundaries() {
+        let mut arena = StringArena::new();
+        let word = arena.intern_str("alpha");
+        assert_eq!(arena.slice(word, 0, 5), word);
+        let tail1 = arena.slice(word, 1, 4);
+        assert_eq!(arena.to_rust_string_lossy(tail1), "lpha");
+        assert!(matches!(
+            arena.get(tail1),
+            Some(JsStringData::AsciiShort { .. })
+        ));
+        let before = arena.iter_dynamic().count();
+        assert_eq!(arena.slice(word, 1, 4), tail1);
+        assert_eq!(arena.iter_dynamic().count(), before);
+        assert_eq!(arena.slice(word, 4, 10), StringId(u32::from(b'a') + 1));
+
+        let twelve = arena.intern_str("0123456789ab");
+        let cross1 = arena.slice(twelve, 6, 5);
+        assert_eq!(arena.to_rust_string_lossy(cross1), "6789a");
+        assert!(matches!(
+            arena.get(cross1),
+            Some(JsStringData::AsciiShort { .. })
+        ));
+        assert_eq!(arena.slice(twelve, 6, 5), cross1);
+        assert_eq!(arena.slice(twelve, 11, 5), StringId(u32::from(b'b') + 1));
+        let eight = arena.slice(twelve, 2, 8);
+        assert_eq!(arena.to_rust_string_lossy(eight), "23456789");
+        assert!(matches!(arena.get(eight), Some(JsStringData::Slice { .. })));
+
+        let long = arena.intern_str("abcdefghijklmnopqrstuvwxyz");
+        let lcut = arena.slice(long, 3, 6);
+        assert_eq!(arena.to_rust_string_lossy(lcut), "defghi");
+        assert!(matches!(
+            arena.get(lcut),
+            Some(JsStringData::AsciiShort { .. })
+        ));
+        assert_eq!(arena.slice(long, 3, 6), lcut);
+
+        let nul = arena.intern_latin1(b"a\0bc\0");
+        let ncut = arena.slice(nul, 1, 3);
+        assert_eq!(arena.code_units(ncut), vec![0, 98, 99]);
+        assert_eq!(arena.slice(nul, 1, 3), ncut);
+
+        let lat = arena.intern_latin1(b"caf\xe9");
+        let lsub = arena.slice(lat, 1, 3);
+        assert_eq!(arena.code_units(lsub), vec![97, 102, 0xe9]);
+    }
 
     #[test]
     fn remembering_a_key_takes_no_memory() {

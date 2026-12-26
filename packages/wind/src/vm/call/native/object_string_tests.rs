@@ -137,3 +137,52 @@ fn object_and_string_shortcuts_avoid_builtin_calls() {
     assert_eq!(out, "480");
     assert_eq!(total(Event::BuiltinCall) - before, 0);
 }
+
+#[test]
+fn capitalize_and_single_byte_case_shortcut() {
+    let source = r#"
+        (() => {
+          const cap = (w) => w.charAt(0).toUpperCase() + w.slice(1);
+          const nul = cap("\x00abc");
+          const words = ["alpha", "beta", "a", "", "1abc", "0123456789ab", "\u00e9clair", "\ud83d\ude00a"];
+          const c1 = words.map(cap).join("|");
+          const c2 = [
+            nul.length, nul.charCodeAt(0), nul.slice(1),
+            "".toUpperCase(), "".toLowerCase(),
+            "a".toUpperCase(), "Z".toLowerCase(),
+            "@".toUpperCase(), "{".toUpperCase(),
+            "a".toUpperCase(1, 2),
+            String.prototype.toUpperCase.call("b"),
+            String.prototype.toLowerCase.call("B"),
+            String.prototype.toUpperCase.call(42),
+            "\x00".toUpperCase().charCodeAt(0),
+          ].join("|");
+          return c1 + "||" + c2;
+        })()
+    "#;
+    assert_eq!(
+        eval(source),
+        "Alpha|Beta|A||1abc|0123456789ab|Éclair|😀a||4|0|abc|||A|z|@|{|A|B|b|42|0"
+    );
+    if cfg!(feature = "gc_zeal") {
+        return;
+    }
+    let mut engine = Engine::new().expect("engine");
+    let before = total(Event::BuiltinCall);
+    let out = engine
+        .eval_script(
+            "(function() { \
+                 const cap = (w) => w.charAt(0).toUpperCase() + w.slice(1); \
+                 const words = ['alpha', 'beta', 'gamma', 'delta']; \
+                 let out = ''; \
+                 for (let i = 0; i < 10; i++) { \
+                     for (let j = 0; j < words.length; j++) out = cap(words[j]); \
+                     out += '|' + 'Z'.toLowerCase(); \
+                 } \
+                 return out; \
+             })()",
+        )
+        .expect("loop");
+    assert_eq!(out, "Delta|z");
+    assert_eq!(total(Event::BuiltinCall) - before, 0);
+}

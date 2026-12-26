@@ -310,9 +310,9 @@ mod tests {
         let mut arena = StringArena::new();
         let src_a = "abcdefghijkl";
         let src_b = "0123456789xy";
-        for la in 2..=12 {
+        for la in 1..=12 {
             let a = arena.intern_latin1(&src_a.as_bytes()[..la]);
-            for lb in 2..=12 {
+            for lb in 1..=12 {
                 let b = arena.intern_latin1(&src_b.as_bytes()[..lb]);
                 let id = arena.concat_short_ascii(a, b).expect("short concat");
                 let expected = format!("{}{}", &src_a[..la], &src_b[..lb]);
@@ -326,11 +326,19 @@ mod tests {
         let nul_b = arena.intern_latin1(b"b\0");
         let nul_id = arena.concat_short_ascii(nul_a, nul_b).expect("nul concat");
         assert_eq!(arena.code_units(nul_id), vec![97, 0, 98, 0]);
-        let one = arena.intern_latin1(b"x");
+        let nul_one = StringId(1);
+        let nul_ab = arena.concat_short_ascii(nul_one, ab).expect("nul left");
+        assert_eq!(arena.code_units(nul_ab), vec![0, 97, 98]);
+        let ab_nul = arena.concat_short_ascii(ab, nul_one).expect("nul right");
+        assert_eq!(arena.code_units(ab_nul), vec![97, 98, 0]);
+        let nul_pair = arena
+            .concat_short_ascii(nul_one, nul_one)
+            .expect("nul pair");
+        assert_eq!(arena.code_units(nul_pair), vec![0, 0]);
         let long = arena.intern_latin1(b"0123456789abc");
         let wide = arena.intern_utf16(&[0x03B1, 0x03B2]);
-        assert_eq!(arena.concat_short_ascii(one, ab), None);
         assert_eq!(arena.concat_short_ascii(long, ab), None);
+        assert_eq!(arena.concat_short_ascii(ab, long), None);
         assert_eq!(arena.concat_short_ascii(wide, ab), None);
     }
 }

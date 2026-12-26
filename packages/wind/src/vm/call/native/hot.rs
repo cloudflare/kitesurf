@@ -630,6 +630,29 @@ pub(in crate::vm::call) fn run_hot(
             );
             done_or_fallback(Value(bits))
         }
+        Shortcut::TO_LOWER_CASE | Shortcut::TO_UPPER_CASE => {
+            let Some(&this) = vm.regs.get(window + 1) else {
+                return HotOutcome::Rest;
+            };
+            if let Some(id) = this.as_string()
+                && !id.is_gc_managed()
+            {
+                if id.0 == 0 {
+                    return HotOutcome::Done(Packed::from_bits(this.to_bits()));
+                }
+                if vm.try_charge_work(1) {
+                    let b = (id.0 - 1) as u8;
+                    let mapped = if sc == Shortcut::TO_UPPER_CASE.0 {
+                        b.to_ascii_uppercase()
+                    } else {
+                        b.to_ascii_lowercase()
+                    };
+                    let out = Value::from_string(StringId(u32::from(mapped) + 1));
+                    return HotOutcome::Done(Packed::from_bits(out.to_bits()));
+                }
+            }
+            HotOutcome::Rest
+        }
         _ => HotOutcome::Rest,
     }
 }

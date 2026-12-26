@@ -390,8 +390,8 @@ impl StringArena {
         stored.unwrap_or(Stored::Ascii(AsciiSlice(&[])))
     }
 
-    /// Fast path for slicing a flat string into a slice view or inline short ASCII copy.
-    /// Returns `None` for ropes, nested slices, full-string slices, or larger copies.
+    /// Fast path for slicing a flat string into a cached short ASCII string or a slice view.
+    /// Returns `None` for ropes, nested slices, or larger copies handled by `slice_within`.
     #[inline(always)]
     pub(super) fn fast_flat_slice(
         &mut self,
@@ -408,17 +408,44 @@ impl StringArena {
             return None;
         }
         let clamped = len.min(parent_len - start);
+        if start == 0 && clamped == parent_len {
+            return Some(parent);
+        }
+        if clamped as usize <= super::short_cache::MAX_LEN {
+            if let JsStringData::AsciiShort { bytes, .. } = data
+                && start + clamped <= 8
+            {
+                let w0 = u64::from_le_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ]);
+                if clamped == 1 {
+                    return Some(StringId(((w0 >> (start * 8)) & 0xFF) as u32 + 1));
+                }
+                let mask = (1u64 << (clamped * 8)) - 1;
+                let key = (((w0 >> (start * 8)) & mask) << 8) | u64::from(clamped);
+                return Some(self.intern_short_key(key));
+            }
+            if let Some(bytes) = data.ascii_bytes()
+                && let Some(sub) = bytes.get(start as usize..start as usize + clamped as usize)
+            {
+                if clamped == 1 {
+                    return Some(StringId(u32::from(sub[0]) + 1));
+                }
+                let mut buf = [0u8; super::build::SHORT_JOIN_MAX];
+                super::copy_up_to_8(&mut buf[..sub.len()], sub);
+                return Some(self.intern_short_cached(&buf, clamped as usize));
+            }
+        }
         let small = !matches!(data, JsStringData::Utf16 { .. })
             && parent_len > 64
             && (clamped < 64 || (clamped as usize) * 16 < parent_len as usize);
-        if !small && !(start == 0 && clamped == parent_len) {
+        if !small {
             let ascii = data.is_ascii();
             let wide = data.is_wide_flag();
             let slice = JsStringData::slice(parent, start, clamped, ascii, wide);
             return Some(self.alloc_data(slice));
         }
-        if small
-            && clamped > 1
+        if clamped > 1
             && clamped as usize <= ascii::SHORT
             && let Some(bytes) = data.ascii_bytes()
             && let Some(bytes) = bytes.get(start as usize..start as usize + clamped as usize)
