@@ -396,11 +396,9 @@ impl AtomTable {
             buf,
             offsets,
             table,
-            last_users,
             ..
         } = self;
         offsets.reserve(extra);
-        last_users.reserve(extra);
         buf.reserve(extra.saturating_mul(8));
         table.reserve(extra, table_hasher(&|&id| hash_entry(buf, offsets, id)));
     }
@@ -490,7 +488,6 @@ impl AtomTable {
             table,
             free,
             live_count,
-            last_users,
             ..
         } = self;
         let offset = buf.len() as u32;
@@ -500,7 +497,6 @@ impl AtomTable {
         } else {
             let id = offsets.len() as u32;
             offsets.push((offset, bytes.len() as u32));
-            last_users.push(0);
             id
         };
         buf.push_str(s);
@@ -515,7 +511,7 @@ impl AtomTable {
 
     pub(crate) fn new_user(&mut self) -> u32 {
         self.users = self.users.wrapping_add(1);
-        if self.users == 0 {
+        if self.users == 0 || self.users == u32::MAX {
             self.last_users.fill(0);
             self.users = 1;
         }
