@@ -421,3 +421,66 @@ fn join_and_to_locale_string_share_cycle_detection_across_js_calls() {
         assert_eq!(eval(&call), *expected, "{source}");
     }
 }
+
+#[test]
+fn join_and_to_locale_string_respect_to_primitive_and_array_overrides() {
+    let rows: &[(&str, &str)] = &[
+        (
+            "var a = [1, 2]; a.toString = function() { return 'X'; }; \
+             var b = [1, 2]; b.join = function() { return 'J'; }; \
+             var c = [1, 2]; c[Symbol.toPrimitive] = function(h) { return 'P:' + h; }; \
+             return [a, b, c].join('|')",
+            "X|J|P:string",
+        ),
+        (
+            "var o = { [Symbol.toPrimitive]: function(h) { return 'prim:' + h; }, \
+                       toString: function() { return 'ts'; } }; \
+             var sep = { [Symbol.toPrimitive]: function(h) { return ':' + h + ':'; }, \
+                         toString: function() { return 'ts'; } }; \
+             return [o, 2].join(sep)",
+            "prim:string:string:2",
+        ),
+        (
+            "return [{ toLocaleString: function() { \
+               return { [Symbol.toPrimitive]: function(h) { return 'R:' + h; } }; \
+             } }].toLocaleString()",
+            "R:string",
+        ),
+        (
+            "var a = [1]; a.toString = function() { return 'CUSTOM'; }; \
+             a.push({ toLocaleString: function() { return a; } }); \
+             return a.toLocaleString()",
+            "1,CUSTOM",
+        ),
+        (
+            "var saved = Array.prototype.join; \
+             Array.prototype.join = function() { return 'PROTO'; }; \
+             try { return saved.call([[1, 2]], ','); } \
+             finally { Array.prototype.join = saved; }",
+            "PROTO",
+        ),
+        (
+            "var saved = Array.prototype.toString; \
+             Array.prototype.toString = function() { return 'PTS'; }; \
+             try { return [[1, 2]].join(','); } \
+             finally { Array.prototype.toString = saved; }",
+            "PTS",
+        ),
+        (
+            "var bad = { [Symbol.toPrimitive]: function() { return {}; } }; \
+             var out = []; \
+             for (var f of [ \
+               function() { return [bad].join(','); }, \
+               function() { return [1, 2].join(bad); }, \
+               function() { return [Symbol()].join(','); }, \
+               function() { return [[Symbol()]].join(','); }, \
+             ]) { try { out.push(f()); } catch (e) { out.push(e.name); } } \
+             return out.join('|')",
+            "TypeError|TypeError|TypeError|TypeError",
+        ),
+    ];
+    for (source, expected) in rows {
+        let call = format!("(function(){{{source}}})()");
+        assert_eq!(eval(&call), *expected, "{source}");
+    }
+}
