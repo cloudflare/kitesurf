@@ -251,4 +251,244 @@ mod tests {
         let error = engine.eval_script(endless).expect_err("endless generator");
         assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
     }
+
+    #[test]
+    fn spread_and_from_own_js_iterators_match_v8() {
+        let script = r#"
+(() => {
+  const out = [];
+  const o = {
+    [Symbol.iterator]() {
+      let k = 0;
+      return { next: () => ({ value: k, done: k++ >= 4 }) };
+    },
+  };
+  out.push([...o].join(",") + ";" + Array.from(o).join(","));
+  const range = {
+    [Symbol.iterator]() {
+      let k = 0;
+      return {
+        next() {
+          return k < 5
+            ? { value: k++, done: false }
+            : { value: undefined, done: true };
+        },
+      };
+    },
+  };
+  out.push(
+    [...range].join(",") + ";" + Array.from(range).join(",") + ";" +
+      Object.keys(range[Symbol.iterator]().next()).join(",")
+  );
+  const rev = {
+    [Symbol.iterator]() {
+      let k = 0;
+      return { next() { return { done: k >= 3, value: k++ }; } };
+    },
+  };
+  out.push(
+    [...rev].join(",") + ";" + Array.from(rev).join(",") + ";" +
+      Object.keys(rev[Symbol.iterator]().next()).join(",")
+  );
+  const nonBool = {
+    [Symbol.iterator]() {
+      const steps = [0, "", null, undefined, NaN, "yes"];
+      let i = 0;
+      return { next() { return { value: i, done: steps[i++] }; } };
+    },
+  };
+  out.push([...nonBool].join(",") + ";" + Array.from(nonBool).join(","));
+  const log = [];
+  const getterIt = {
+    [Symbol.iterator]() {
+      let i = 0;
+      return {
+        next() {
+          if (i === 2) {
+            return {
+              get done() { log.push("d2"); return true; },
+              get value() { log.push("v2"); return 99; },
+            };
+          }
+          const n = i++;
+          return {
+            get done() { log.push("d" + n); return false; },
+            get value() { log.push("v" + n); return n === 0 ? 0 : 10; },
+          };
+        },
+      };
+    },
+  };
+  out.push([...getterIt].join(",") + ";" + log.join(","));
+  const helperIt = {
+    [Symbol.iterator]() {
+      let k = 0;
+      function pair(v, d) { return { value: v, done: d }; }
+      return {
+        next() {
+          if (k > 4) return pair(undefined, true);
+          const v = k;
+          k += 2;
+          return pair(v, false);
+        },
+      };
+    },
+  };
+  out.push([...helperIt].join(",") + ";" + Array.from(helperIt).join(","));
+  const nested = {
+    [Symbol.iterator]() {
+      let i = 0;
+      return {
+        next() {
+          if (i >= 2) return { value: undefined, done: true };
+          const v = i + ":" + [...o].length;
+          i++;
+          return { value: v, done: false };
+        },
+      };
+    },
+  };
+  out.push([...nested].join(",") + ";" + Array.from(nested).join(","));
+  const cap = {
+    [Symbol.iterator]() {
+      let i = 0;
+      return {
+        next() {
+          let v = i++;
+          const f = () => v;
+          return { value: f(), done: i > 3 };
+        },
+      };
+    },
+  };
+  out.push([...cap].join(",") + ";" + Array.from(cap).join(","));
+  const withParam = {
+    [Symbol.iterator]() {
+      let i = 0;
+      return {
+        next(a = 10) {
+          return i < 2
+            ? { value: a + i++, done: false }
+            : { value: undefined, done: true };
+        },
+      };
+    },
+  };
+  out.push([...withParam].join(",") + ";" + Array.from(withParam).join(","));
+  const bad = { [Symbol.iterator]() { return { next() { return 42; } }; } };
+  let badSpread = "";
+  try { [...bad]; } catch (e) { badSpread = e.name; }
+  let badFrom = "";
+  try { Array.from(bad); } catch (e) { badFrom = e.name; }
+  const throws = {
+    [Symbol.iterator]() {
+      let i = 0;
+      return {
+        next() {
+          if (i++ === 1) throw new RangeError("stop");
+          return { value: i, done: false };
+        },
+      };
+    },
+  };
+  let thrown = "";
+  try { [...throws]; } catch (e) { thrown = e.name + ":" + e.message; }
+  const big = {
+    [Symbol.iterator]() {
+      let k = 0;
+      return {
+        next() {
+          return k < 5000
+            ? { value: k++, done: false }
+            : { value: undefined, done: true };
+        },
+      };
+    },
+  };
+  const spreadBig = [...big];
+  const fromBig = Array.from(big);
+  out.push([
+    badSpread,
+    badFrom,
+    thrown,
+    spreadBig.length,
+    spreadBig[4999],
+    fromBig.length,
+    fromBig[4999],
+  ].join(","));
+  return out.join(" | ");
+})()
+"#;
+        assert_eq!(
+            crate::eval_fresh(script).expect("own js iterators"),
+            concat!(
+                "0,1,2,3;0,1,2,3 | 0,1,2,3,4;0,1,2,3,4;value,done | ",
+                "0,1,2;0,1,2;done,value | 0,1,2,3,4;0,1,2,3,4 | ",
+                "0,10;d0,v0,d1,v1,d2 | 0,2,4;0,2,4 | 0:4,1:4;0:4,1:4 | ",
+                "0,1,2;0,1,2 | 10,11;10,11 | ",
+                "TypeError,TypeError,RangeError:stop,5000,4999,5000,4999"
+            )
+        );
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "const throws = {
+                   [Symbol.iterator]() {
+                     let i = 0;
+                     return { next() { if (i++ === 1) throw new RangeError('stop');
+                       return { value: i, done: false }; } };
+                   },
+                 };
+                 try { [...throws]; } catch (e) {}",
+            )
+            .expect("throwing iterator");
+        assert!(engine.realm().vm.handle_stack.is_empty());
+        for source in [
+            concat!(
+                "Array.from({ [Symbol.iterator]() { return { next() { ",
+                "return { value: 1, done: false }; } }; } })"
+            ),
+            concat!(
+                "[...{ [Symbol.iterator]() { return { next() { ",
+                "return { value: 1, done: false }; } }; } }]"
+            ),
+        ] {
+            let mut engine = crate::Engine::new().expect("engine");
+            engine.realm_mut().vm.reset_fuel(1_000);
+            let error = engine.eval_script(source).expect_err("infinite iterator");
+            assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE, "{source}");
+        }
+    }
+
+    #[test]
+    fn collect_js_iterator_avoids_result_objects_past_tier_up() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script(
+                "const big = { [Symbol.iterator]() { let i = 0;
+                   return { next() {
+                     return i < 5000 ? { value: i++, done: false }
+                       : { value: undefined, done: true };
+                   } };
+                 } };",
+            )
+            .expect("setup");
+        assert_eq!(engine.eval_script("[...big].length").expect("warm"), "5000");
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        let live = engine.realm().vm.heap.live_bytes();
+        assert_eq!(
+            engine
+                .eval_script("Array.from(big).length")
+                .expect("collect"),
+            "5000"
+        );
+        assert!(engine.realm().vm.handle_stack.is_empty());
+        if !cfg!(feature = "gc_zeal") {
+            let grown = engine.realm().vm.heap.live_bytes().saturating_sub(live);
+            assert!(grown < 50_000, "allocated {grown} bytes for 5000 steps");
+        }
+    }
 }

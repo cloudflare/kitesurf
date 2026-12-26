@@ -355,21 +355,13 @@ impl<'a> Compiler<'a> {
         (plain && v_bind.reg == k_bind.reg.checked_add(1)?).then_some(k_bind.reg)
     }
 
-    #[optimize(size)]
-    pub(in crate::compiler) fn try_compile_return_iter_result(
-        &mut self,
-        expr: ExprId,
-        span: Span,
-    ) -> Result<bool, JsError> {
-        if self.ctx().flags & (ChunkFlags::GENERATOR | ChunkFlags::ASYNC) != 0 {
-            return Ok(false);
-        }
+    fn iter_result_object_props(&self, expr: ExprId) -> Option<(ExprId, ExprId)> {
         let id = unwrap_paren(self.arena, expr);
         let ExprKind::Object { props } = self.arena.expr(id).kind else {
-            return Ok(false);
+            return None;
         };
         let &[p0, p1] = self.arena.prop_items(props) else {
-            return Ok(false);
+            return None;
         };
         let (val_expr, val_shorthand) = match &self.arena.props[p0.0 as usize] {
             PropAst::Init {
@@ -377,7 +369,7 @@ impl<'a> Compiler<'a> {
                 value,
                 shorthand,
             } => (*value, *shorthand),
-            _ => return Ok(false),
+            _ => return None,
         };
         let (done_expr, done_shorthand) = match &self.arena.props[p1.0 as usize] {
             PropAst::Init {
@@ -385,13 +377,19 @@ impl<'a> Compiler<'a> {
                 value,
                 shorthand,
             } => (*value, *shorthand),
-            _ => return Ok(false),
+            _ => return None,
         };
-        if (!val_shorthand && self.is_anonymous_function_definition(val_expr))
-            || (!done_shorthand && self.is_anonymous_function_definition(done_expr))
-        {
-            return Ok(false);
-        }
+        let anonymous = (!val_shorthand && self.is_anonymous_function_definition(val_expr))
+            || (!done_shorthand && self.is_anonymous_function_definition(done_expr));
+        (!anonymous).then_some((val_expr, done_expr))
+    }
+
+    fn compile_return_iter_object(
+        &mut self,
+        val_expr: ExprId,
+        done_expr: ExprId,
+        span: Span,
+    ) -> Result<(), JsError> {
         let mark = self.temp_mark();
         let val_reg = self.alloc_temp(span)?;
         self.compile_expr_to(val_expr, val_reg)?;
@@ -404,7 +402,43 @@ impl<'a> Compiler<'a> {
         };
         self.emit_abc(Opcode::Return, val_reg, done_reg, RETURN_ITER_RESULT, span);
         self.free_temps(mark);
-        Ok(true)
+        Ok(())
+    }
+
+    #[optimize(size)]
+    pub(in crate::compiler) fn try_compile_return_iter_result(
+        &mut self,
+        expr: ExprId,
+        span: Span,
+    ) -> Result<bool, JsError> {
+        if self.ctx().flags & (ChunkFlags::GENERATOR | ChunkFlags::ASYNC) != 0 {
+            return Ok(false);
+        }
+        if let Some((val_expr, done_expr)) = self.iter_result_object_props(expr) {
+            self.compile_return_iter_object(val_expr, done_expr, span)?;
+            return Ok(true);
+        }
+        let id = unwrap_paren(self.arena, expr);
+        if let ExprKind::Conditional {
+            test,
+            consequent,
+            alternate,
+        } = self.arena.expr(id).kind
+            && let Some((cv, cd)) = self.iter_result_object_props(consequent)
+            && let Some((av, ad)) = self.iter_result_object_props(alternate)
+        {
+            let mark = self.temp_mark();
+            let cond = self.alloc_temp(span)?;
+            self.compile_expr_to(test, cond)?;
+            let alt_label = self.new_label();
+            self.emit_jmp_if_false_label(cond, alt_label, span);
+            self.free_temps(mark);
+            self.compile_return_iter_object(cv, cd, span)?;
+            self.bind_label(alt_label);
+            self.compile_return_iter_object(av, ad, span)?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     #[optimize(size)]
