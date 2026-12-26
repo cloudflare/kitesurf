@@ -444,3 +444,133 @@ fn js_bigint_1_to_80_limbs_matches_v8() {
     );
     assert_eq!(crate::eval_fresh(&script).expect("bigint v8"), expected);
 }
+
+#[test]
+fn sub_mul_inverted_matches_u128_for_1_to_70_limbs() {
+    fn ref_sub_mul(lower: &mut [u64], divisor: &[u64], q: u64) -> u64 {
+        let mut borrow = 0u64;
+        for (slot, &digit) in lower.iter_mut().zip(divisor) {
+            let sum = u128::from(*slot) + u128::from(digit) * u128::from(q) + u128::from(borrow);
+            *slot = sum as u64;
+            borrow = (sum >> 64) as u64;
+        }
+        borrow
+    }
+
+    fn pattern(kind: usize, len: usize, rng: &mut XorShift) -> Vec<u64> {
+        match kind {
+            0 => vec![0u64; len],
+            1 => vec![u64::MAX; len],
+            2 => (0..len)
+                .map(|i| if i % 2 == 0 { 0 } else { u64::MAX })
+                .collect(),
+            _ => (0..len).map(|_| rng.limb()).collect(),
+        }
+    }
+
+    let mut rng = XorShift(0x9e37_79b9_7f4a_7c15);
+    for len in 1usize..=70 {
+        for kind in 0..4 {
+            let divisor = pattern(kind, len, &mut rng);
+            let base_lower = pattern(kind, len, &mut rng);
+            let qs = [
+                0,
+                1,
+                u64::from(u32::MAX),
+                1u64 << 32,
+                u64::MAX - 1,
+                u64::MAX,
+                rng.next(),
+            ];
+            for &q in &qs {
+                let mut lower = base_lower.clone();
+                let mut expected_lower = base_lower.clone();
+                let expected_borrow = ref_sub_mul(&mut expected_lower, &divisor, q);
+                let borrow = sub_mul_inverted(&mut lower, &divisor, q);
+                assert_eq!(lower, expected_lower, "len={len} kind={kind} q={q}");
+                assert_eq!(borrow, expected_borrow, "len={len} kind={kind} q={q}");
+            }
+        }
+    }
+}
+
+#[test]
+fn refine_quotient_fast_and_exact_paths_match_u128() {
+    fn ref_refine(u1: u64, u0: u64, w2: u64, d_top: u64, d_next: u64) -> u64 {
+        let (mut q, r, overflow) = if u1 < d_top {
+            let numerator = (u128::from(u1) << 64) | u128::from(u0);
+            (
+                (numerator / u128::from(d_top)) as u64,
+                (numerator % u128::from(d_top)) as u64,
+                false,
+            )
+        } else {
+            let sum = u128::from(u0) + u128::from(d_top);
+            (u64::MAX, sum as u64, sum >> 64 != 0)
+        };
+        if overflow {
+            return q;
+        }
+        let prod = u128::from(q) * u128::from(d_next);
+        let rhs = (u128::from(r) << 64) | u128::from(w2);
+        if prod <= rhs {
+            return q;
+        }
+        q -= 1;
+        let (r2, wrapped) = r.overflowing_add(d_top);
+        if wrapped {
+            return q;
+        }
+        let prod2 = prod - u128::from(d_next);
+        let rhs2 = (u128::from(r2) << 64) | u128::from(w2);
+        if prod2 > rhs2 {
+            q -= 1;
+        }
+        q
+    }
+
+    let d_tops = [1u64 << 63, (1u64 << 63) + 1, u64::MAX - 1, u64::MAX];
+    let d_nexts = [
+        0,
+        1,
+        u64::from(u32::MAX),
+        1u64 << 32,
+        1u64 << 63,
+        u64::MAX - 1,
+        u64::MAX,
+    ];
+    let u0s = [0, 1, u64::from(u32::MAX), 1u64 << 63, u64::MAX];
+    let w2s = [0, 1, u64::MAX];
+    let mut tails = Vec::new();
+    for &u0 in &u0s {
+        for &w2 in &w2s {
+            tails.push((u0, w2));
+        }
+    }
+    for &d_top in &d_tops {
+        let reciprocal = reciprocal_u64(d_top);
+        let u1s = [0, 1, d_top - 1, d_top];
+        for &d_next in &d_nexts {
+            for &u1 in &u1s {
+                for &(u0, w2) in &tails {
+                    let rem = [!w2, !u0, !u1];
+                    let got = refine_quotient(u1, u0, &rem, 0, d_top, d_next, reciprocal);
+                    let expected = ref_refine(u1, u0, w2, d_top, d_next);
+                    assert_eq!(got, expected, "{u1} {u0} {w2} {d_top} {d_next}");
+                }
+            }
+        }
+    }
+    let mut rng = XorShift(0x243f_6a88_85a3_08d3);
+    for _ in 0..2_000 {
+        let d_top = rng.next() | (1u64 << 63);
+        let d_next = rng.next();
+        let u1 = rng.next();
+        let u0 = rng.next();
+        let w2 = rng.next();
+        let rem = [!w2, !u0, !u1];
+        let got = refine_quotient(u1, u0, &rem, 0, d_top, d_next, reciprocal_u64(d_top));
+        let expected = ref_refine(u1, u0, w2, d_top, d_next);
+        assert_eq!(got, expected, "{u1} {u0} {w2} {d_top} {d_next}");
+    }
+}
