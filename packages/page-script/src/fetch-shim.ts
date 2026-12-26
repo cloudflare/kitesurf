@@ -28,7 +28,7 @@ import {
   streamCancel,
   streamGetReader,
 } from "./native-http.ts";
-import { ksGlobal, ksGlobalByKey, state } from "./state.ts";
+import { getDocumentBaseUrl, ksGlobal, ksGlobalByKey, state } from "./state.ts";
 import { takeTrustedRequestMeta } from "./trusted-fetch.ts";
 import { routeViaSession } from "./session-outbound.ts";
 import { extractMimeType, serializeMimeType, setBlobMimeType } from "./mime-type.ts";
@@ -762,9 +762,10 @@ function resolveRequestInput(input: unknown): unknown {
   if (isObjectLike(input) && isRequestInstance(input)) return input;
   if (typeof input === "string" || isObjectLike(input)) {
     const text = String(input);
-    if (state.pageUrl) {
+    const baseUrl = getDocumentBaseUrl();
+    if (baseUrl) {
       try {
-        return new URL(text, state.pageUrl).toString();
+        return new URL(text, baseUrl).toString();
       } catch {
         return text;
       }
@@ -778,7 +779,7 @@ function requestUrlHasCredentials(resolvedInput: unknown): boolean {
   if (typeof resolvedInput !== "string" && !(resolvedInput instanceof URL)) return false;
   let url: URL;
   try {
-    url = new URL(String(resolvedInput), state.pageUrl || undefined);
+    url = new URL(String(resolvedInput), getDocumentBaseUrl() || undefined);
   } catch {
     // The native constructor reports a URL it cannot parse.
     return false;
@@ -1385,7 +1386,7 @@ function requestReferrerState(input: unknown, init: unknown): RequestReferrerSta
     } else {
       let parsed: URL;
       try {
-        parsed = new URL(value, state.pageUrl || undefined);
+        parsed = new URL(value, getDocumentBaseUrl() || undefined);
       } catch {
         throw new TypeError(
           `Failed to construct 'Request': Referrer '${value}' is not a valid URL.`,
@@ -1539,8 +1540,7 @@ function wrapResponseStatics(target: object, RealResponse: typeof Response): voi
         // Fetch resolves the URL against the document's base URL; the native static does not.
         let resolvedUrl: string | URL = url;
         try {
-          resolvedUrl = new URL(String(url), state.document?.baseURI || state.pageUrl || undefined)
-            .href;
+          resolvedUrl = new URL(String(url), getDocumentBaseUrl() || undefined).href;
         } catch {}
         const response = nativeReflectApply(realRedirect, RealResponse, [
           resolvedUrl,
@@ -2397,19 +2397,22 @@ function resolveRequestReferrer(
     initPolicy !== undefined ||
     inputState?.explicitReferrer === true ||
     inputState?.explicitPolicy === true;
+  // The client's URL is the committed document's: a pending cross-document navigation has
+  // already advanced state.pageUrl.
+  const clientUrl = state.documentUrl || state.pageUrl;
   if (raw === undefined || raw === null) {
-    return { source: state.pageUrl, policy, redirectPolicy: "", none: false, explicit };
+    return { source: clientUrl, policy, redirectPolicy: "", none: false, explicit };
   }
   const value = String(raw);
   if (value === "") return { source: "", policy, redirectPolicy: "", none: true, explicit };
   let parsed: URL;
   try {
-    parsed = new URL(value, state.pageUrl || undefined);
+    parsed = new URL(value, getDocumentBaseUrl() || undefined);
   } catch {
-    return { source: state.pageUrl, policy, redirectPolicy: "", none: false, explicit };
+    return { source: clientUrl, policy, redirectPolicy: "", none: false, explicit };
   }
   if (parsed.href === "about:client" || pageOrigin === "" || parsed.origin !== pageOrigin) {
-    return { source: state.pageUrl, policy, redirectPolicy: "", none: false, explicit };
+    return { source: clientUrl, policy, redirectPolicy: "", none: false, explicit };
   }
   return { source: parsed.href, policy, redirectPolicy: "", none: false, explicit };
 }
@@ -2701,8 +2704,14 @@ export function installFetchShim(): void {
     if (!(isObjectLike(input) && isRequestInstance(input))) {
       if (typeof input === "string" || isObjectLike(input)) {
         const text = String(input);
-        resolved = (state.pageUrl ? new URL(text, state.pageUrl).toString() : text) as typeof input;
+        const baseUrl = getDocumentBaseUrl();
+        resolved = (baseUrl ? new URL(text, baseUrl).toString() : text) as typeof input;
       }
+    }
+    if (requestUrlHasCredentials(resolved)) {
+      throw new TypeError(
+        "Failed to execute 'fetch': Request cannot be constructed from a URL that includes credentials.",
+      );
     }
     const inputRequest =
       typeof EngineRequest === "function" && input instanceof EngineRequest

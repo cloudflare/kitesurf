@@ -36,7 +36,7 @@ import {
   reportBlocked,
   reportOnly,
 } from "./script-policy.ts";
-import { state } from "./state.ts";
+import { getDocumentBaseUrl, state } from "./state.ts";
 
 // Bound Boa parse input by bytes, and fetches by a count far past any chunk graph (large
 // apps insert ~70): the byte budget only applies after a fetch, and every element gets its
@@ -66,9 +66,18 @@ async function runBaked(module: string): Promise<void> {
   await run.call(globalThis);
 }
 
+function urlHasCredentials(href: string): boolean {
+  try {
+    const parsed = new URL(href);
+    return parsed.username !== "" || parsed.password !== "";
+  } catch {
+    return false;
+  }
+}
+
 function resolveUrl(src: string): string | null {
   try {
-    return new URL(src, state.documentUrl || state.pageUrl || undefined).toString();
+    return new URL(src, getDocumentBaseUrl() || undefined).toString();
   } catch {
     return null;
   }
@@ -471,7 +480,7 @@ function runInsertedModuleScript(info: InsertedScriptInfo): void {
         parser: false,
       });
       holdsAttributes = true;
-      await ks_import(url, state.pageUrl || "about:blank");
+      await ks_import(url, getDocumentBaseUrl() || "about:blank");
       ok = true;
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
@@ -524,6 +533,15 @@ export function runInsertedExternalScript(info: InsertedScriptInfo): void {
   const body = async () => {
     let outcome: "load" | "error" | "silent" = "error";
     try {
+      // Chrome refuses a classic script URL with credentials (a credentialed <base href> gives
+      // one): no request, an error event. Module scripts load with the credentials stripped.
+      // The error still fires on a later task, not inside the insertion call.
+      if (urlHasCredentials(url)) {
+        await new Promise<void>((resolve) => {
+          nativeSetTimeout(resolve, 0);
+        });
+        throw new Error("script URL includes credentials");
+      }
       const pre = await insertedScriptAllowed(meta);
       reportOnly(pre);
       if (!pre.allowed) {
