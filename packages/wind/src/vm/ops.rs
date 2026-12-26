@@ -356,8 +356,8 @@ fn bigint_order(vm: &mut Vm, host: Host<'_>, left: Value, right: Value) -> Res<O
     let invalid = || type_error("invalid BigInt operand");
     let order = if let Some(id) = other.as_string() {
         let text = vm.heap.strings.to_rust_string_lossy(id);
+        let parsed = bigint_ops::from_str_ecma_checked(vm, &text)?;
         let big = bigint_value(&vm.heap, big).ok_or_else(invalid)?;
-        let parsed = bigint_ops::from_str_ecma_checked(&text)?;
         parsed.map(|parsed| big.cmp(&parsed))
     } else if let Some(other) = bigint_value(&vm.heap, other) {
         Some(bigint_value(&vm.heap, big).ok_or_else(invalid)?.cmp(other))

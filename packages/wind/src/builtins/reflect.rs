@@ -329,7 +329,7 @@ pub(crate) fn object_own_keys(
     if is_proxy(vm, id) {
         return proxy::proxy_own_keys(vm, host, id);
     }
-    crate::vm::materialize_closure_meta(vm, id);
+    crate::vm::materialize_closure_meta(vm, id)?;
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host {
         return host.host_own_keys(vm, header.host_handle());

@@ -85,7 +85,7 @@ fn delete_own_key(
     id: ObjectId,
     atom: Atom,
 ) -> Result<bool, JsError> {
-    let header = super::super::observe_closure_meta(vm, id, vm.heap.header(id), atom);
+    let header = super::super::observe_closure_meta(vm, id, vm.heap.header(id), atom)?;
     if header.kind == ObjectKind::Array && atom == Atom::LENGTH {
         return Ok(false);
     }

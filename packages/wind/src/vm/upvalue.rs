@@ -575,10 +575,11 @@ pub(super) fn record_closure_name(vm: &mut Vm, id: ObjectId, name: Atom) -> bool
 
 /// Creates a closure's own `length`, `name` and `prototype` once something observes one of them,
 /// or the characters of a boxed string. Most of these objects are never asked for any.
-pub(crate) fn materialize_closure_meta(vm: &mut Vm, id: ObjectId) {
-    if !materialize_named_closure(vm, id, None) {
-        crate::builtins::boxed_string::store_characters(vm, id);
+pub(crate) fn materialize_closure_meta(vm: &mut Vm, id: ObjectId) -> Result<(), JsError> {
+    if materialize_named_closure(vm, id, None) {
+        return Ok(());
     }
+    crate::builtins::boxed_string::store_characters(vm, id)
 }
 
 /// Gives a function the name of its binding. Creating the pair with it keeps the closure on
@@ -781,12 +782,12 @@ pub(crate) fn observe_closure_meta(
     id: ObjectId,
     header: ObjHeader,
     atom: Atom,
-) -> ObjHeader {
+) -> Result<ObjHeader, JsError> {
     if !creates_on_first_use(vm, header, atom) {
-        return header;
+        return Ok(header);
     }
-    materialize_closure_meta(vm, id);
-    vm.heap.header(id)
+    materialize_closure_meta(vm, id)?;
+    Ok(vm.heap.header(id))
 }
 
 /// Until something looks for one of these names, the object only seems to lack it. An answer

@@ -14,8 +14,8 @@ use crate::vm::{NativeFnPtr, Vm, get_property, set_element, set_property};
 use std::borrow::Cow;
 
 use super::{
-    FALSE, R, TRUE, arg, array_len, ctor, err, fresh_object, make_array_owned, proxy, sval,
-    with_roots,
+    FALSE, MAX_ARRAY_MATERIALIZE_LEN, R, TRUE, arg, array_len, ctor, err, fresh_object,
+    make_array_owned, proxy, sval, with_roots,
 };
 
 // Once a closure has real length and name properties, a missing one was deleted.
@@ -72,7 +72,7 @@ pub(super) fn convert_dict(vm: &mut Vm, id: ObjectId) -> R<()> { crate::builtins
 pub(crate) fn bump_proto(vm: &mut Vm, id: ObjectId) { if vm.heap.header(id).flags & crate::heap::FLAG_IS_PROTO != 0 { vm.heap.shapes.bump_proto_for_object(id); } }
 /// Adds the properties that the object has had all along, but that nothing has looked for yet.
 /// Closures and boxed strings only get some of theirs when that happens.
-pub(super) fn complete(vm: &mut Vm, id: ObjectId) { crate::vm::materialize_closure_meta(vm, id); }
+pub(super) fn complete(vm: &mut Vm, id: ObjectId) -> R<()> { crate::vm::materialize_closure_meta(vm, id) }
 /// Reads one own property entry without consulting the prototype chain.
 pub(crate) fn own_entry(vm: &Vm, id: ObjectId, atom: Atom) -> Option<OwnEntry> {
     let h = vm.heap.header(id);
@@ -307,7 +307,7 @@ fn sync_array_length(vm: &mut Vm, id: ObjectId, len: u32) {
     if let Some(mut dict) = vm.heap.dicts.get_raw_mut(h.aux) && let Some(e) = dict.get_mut(atom) { e.value = Value::from_number(f64::from(len)); }
 }
 fn define_atom(vm: &mut Vm, id: ObjectId, atom: Atom, desc: &Desc) -> R<bool> {
-    complete(vm, id);
+    complete(vm, id)?;
     if let Some(index) = crate::vm::property_cold::atom_index(vm, atom) {
         if crate::vm::arguments::is_mapped(vm, id, index) {
             return define_mapped_index(vm, id, index, desc);
@@ -368,7 +368,7 @@ pub(crate) fn define_own(vm: &mut Vm, host: Host<'_>, id: ObjectId, key: KeyKind
         let atom = key_atom(vm, key); let prop_desc = prop_desc(desc);
         if let Some(defined) = crate::vm::define_on_window(vm, host, id, atom, &prop_desc)? { return Ok(defined); }
     }
-    complete(vm, id); let header = vm.heap.header(id);
+    complete(vm, id)?; let header = vm.heap.header(id);
     if is_proxy_header(header) || header.kind == ObjectKind::Host {
         let atom = key_atom(vm, key); let prop_desc = prop_desc(desc); let is_proxy = is_proxy_header(header);
         return with_roots(vm, |vm| {
@@ -501,7 +501,7 @@ pub(super) fn own_lookup(vm: &mut Vm, host: Host<'_>, target: Value, key: KeyKin
         return Ok(own_entry(vm, id, atom));
     }
     if !is_proxy_header(header) && header.kind != ObjectKind::Host && header.kind != ObjectKind::TypedArray && matches!(key, KeyKind::Index(_)) && vm.global_object != Some(id) {
-        if matches!(header.kind, ObjectKind::Closure | ObjectKind::BoxedString) { complete(vm, id); }
+        if matches!(header.kind, ObjectKind::Closure | ObjectKind::BoxedString) { complete(vm, id)?; }
         return Ok(own_key_entry(vm, id, key));
     }
     let atom = key_atom(vm, key);
@@ -522,7 +522,16 @@ pub(super) fn own_key_list(vm: &mut Vm, host: Host<'_>, target: Value) -> R<Vec<
     let target = nn(target)?;
     let Some(id) = target.as_object() else {
         let Some(string_id) = target.as_string() else { return Ok(Vec::new()) };
-        let mut keys: Vec<KeyKind> = (0..vm.heap.strings.len(string_id)).map(KeyKind::Index).collect();
+        let len = vm.heap.strings.len(string_id);
+        if u64::from(len) > MAX_ARRAY_MATERIALIZE_LEN {
+            return Err(err(ErrorKind::RangeError, "Invalid array length"));
+        }
+        vm.charge_work(u64::from(len))?;
+        let mut keys = Vec::new();
+        if keys.try_reserve_exact(len as usize + 1).is_err() {
+            return Err(err(ErrorKind::RangeError, "Invalid array length"));
+        }
+        keys.extend((0..len).map(KeyKind::Index));
         keys.push(KeyKind::Atom(Atom::LENGTH));
         return Ok(keys);
     };

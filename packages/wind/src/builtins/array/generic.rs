@@ -89,7 +89,7 @@ pub(super) fn to_object(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value)
     if let Some(id) = object.as_object()
         && vm.heap.kind_of(id) == ObjectKind::BoxedString
     {
-        boxed_string::store_characters(vm, id);
+        boxed_string::store_characters(vm, id)?;
     }
     Ok(object)
 }

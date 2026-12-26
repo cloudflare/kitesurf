@@ -13,6 +13,7 @@ use super::number_ops::{
 };
 use crate::builtins::bigint_div::{self, DivisionScratch};
 use crate::error::{ErrorKind, JsError};
+use crate::vm::Vm;
 
 const MAX_BIGINT_MESSAGE: &str = "Maximum BigInt size exceeded";
 
@@ -233,8 +234,47 @@ fn twos_complement(digits: &mut [u64], bits: u32) {
     }
 }
 
-/// Parses a `StringToBigInt` literal; `Ok(None)` is a syntax error.
-pub fn from_str_ecma_checked(raw: &str) -> Result<Option<BigInt>, JsError> {
+/// Digits per limb-multiply chunk for the radix conversion loops.
+fn chunk_digits(radix: u8) -> u64 {
+    let mut base = 1u32;
+    let mut digits = 0u64;
+    while let Some(next) = base.checked_mul(u32::from(radix)) {
+        base = next;
+        digits += 1;
+    }
+    digits.max(1)
+}
+
+/// Upper bound on the limb-times-chunk work of formatting `value` in `radix`.
+pub(crate) fn format_work(value: &BigInt, radix: u8) -> u64 {
+    if !(2..=36).contains(&radix) || radix.is_power_of_two() {
+        return 0;
+    }
+    let bits = value.bits();
+    if bits == 0 {
+        return 0;
+    }
+    let limbs = bits.div_ceil(64);
+    let chunks = bits.div_ceil(chunk_digits(radix));
+    limbs.saturating_mul(chunks)
+}
+
+/// Upper bound on the limb-times-chunk work of parsing `len` digits in `radix`.
+fn parse_work(len: usize, radix: u8) -> u64 {
+    if !(2..=36).contains(&radix) || radix.is_power_of_two() || (radix == 10 && len <= 18) {
+        return 0;
+    }
+    let len = len as u64;
+    let bits_per_digit = u64::from(32 - u32::from(radix - 1).leading_zeros());
+    let limbs = len.saturating_mul(bits_per_digit).div_ceil(64).max(1);
+    let chunks = len.div_ceil(chunk_digits(radix)).max(1);
+    limbs.saturating_mul(chunks)
+}
+
+fn parse_ecma(
+    raw: &str,
+    charge: impl FnOnce(u64) -> Result<(), JsError>,
+) -> Result<Option<BigInt>, JsError> {
     let trimmed = raw.trim_matches(is_js_whitespace);
     if trimmed.is_empty() {
         return Ok(Some(BigInt::ZERO));
@@ -249,6 +289,7 @@ pub fn from_str_ecma_checked(raw: &str) -> Result<Option<BigInt>, JsError> {
         Some(prefix) => prefix,
         None => (10, rest),
     };
+    charge(parse_work(digits.len(), radix))?;
     let parsed = parse_bigint_digits(digits, radix).map_err(|_| overflow_error())?;
     let Some(magnitude) = parsed else {
         return Ok(None);
@@ -256,9 +297,14 @@ pub fn from_str_ecma_checked(raw: &str) -> Result<Option<BigInt>, JsError> {
     Ok(Some(if negative { -magnitude } else { magnitude }))
 }
 
+/// Parses a `StringToBigInt` literal, charging the fuel its quadratic parse needs first.
+pub fn from_str_ecma_checked(vm: &mut Vm, raw: &str) -> Result<Option<BigInt>, JsError> {
+    parse_ecma(raw, |work| vm.charge_work(work))
+}
+
 /// Parses a `StringToBigInt` literal, returning `None` on syntax or size errors.
 pub fn from_str_ecma(raw: &str) -> Option<BigInt> {
-    from_str_ecma_checked(raw).ok().flatten()
+    parse_ecma(raw, |_| Ok(())).ok().flatten()
 }
 
 /// Formats a BigInt using lowercase digits in the given radix.

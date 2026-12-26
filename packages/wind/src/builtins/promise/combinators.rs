@@ -8,7 +8,9 @@
 use crate::atom::Atom;
 use crate::builtins::object::{Desc, define_data, define_own, key_kind, property_key_atom};
 use crate::builtins::reflect::{object_get_own_descriptor, object_own_keys};
-use crate::builtins::{Host, R, arg, err, error, fresh_object, sval, with_roots};
+use crate::builtins::{
+    Host, MAX_ARRAY_MATERIALIZE_LEN, R, arg, err, error, fresh_object, sval, with_roots,
+};
 use crate::error::ErrorKind;
 use crate::heap::{
     CombinatorKind, ElementOutcome, ElementsKind, NativeSlots, ObjHeader, ObjectKind, PromiseState,
@@ -376,6 +378,13 @@ fn add_place(vm: &mut Vm, combinator: ObjectId) -> u32 {
 
 #[optimize(size)]
 fn add_item(vm: &mut Vm, host: Host<'_>, combination: &Combination, item: Value) -> R<()> {
+    if let Some((combinator, _)) = combination.record
+        && let Some(NativeSlots::Combinator { values, .. }) = functions::slots(vm, combinator)
+        && let Some(elements) = vm.heap.elements_of(values)
+        && u64::from(vm.heap.elements.len(elements)) >= MAX_ARRAY_MATERIALIZE_LEN
+    {
+        return Err(err(ErrorKind::RangeError, "Invalid array length"));
+    }
     with_roots(vm, |vm| {
         vm.root_temp(item);
         let Combination {

@@ -488,7 +488,7 @@ fn get_on_object_with(
         let unit = boxed_string::character(vm, id, index);
         return Ok(Some((unit, header.proto)));
     }
-    let header = super::observe_closure_meta(vm, id, header, atom);
+    let header = super::observe_closure_meta(vm, id, header, atom)?;
     if header.kind == ObjectKind::TypedArray
         && is_integer_indexed(vm, id)
         && let Some(index) = canonical_numeric_index(vm, atom)
@@ -723,7 +723,7 @@ pub(crate) fn own_descriptor_atom(
     atom: Atom,
 ) -> Result<Option<PropDesc>, JsError> {
     let header = vm.heap.header(id);
-    let header = super::observe_closure_meta(vm, id, header, atom);
+    let header = super::observe_closure_meta(vm, id, header, atom)?;
     if header.kind == ObjectKind::TypedArray
         && is_integer_indexed(vm, id)
         && let Some(index) = canonical_numeric_index(vm, atom)

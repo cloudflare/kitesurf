@@ -114,7 +114,10 @@ pub(crate) fn replace_first(
         buf[at + with.len()..out_len].copy_from_slice(&input[tail..]);
         return Some((strings.alloc_short_ascii(buf, out_len as u8), work));
     }
-    let mut out = Vec::with_capacity(out_len);
+    let mut out = Vec::new();
+    if out.try_reserve_exact(out_len).is_err() {
+        return None;
+    }
     out.extend_from_slice(&input[..at]);
     out.extend_from_slice(with);
     out.extend_from_slice(&input[tail..]);

@@ -7,8 +7,9 @@
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
-use crate::builtins::{Host, R, arg, make_array_owned, with_roots};
+use crate::builtins::{Host, MAX_ARRAY_MATERIALIZE_LEN, R, arg, err, make_array_owned, with_roots};
 use crate::cold_sort::cold_sort_u32;
+use crate::error::ErrorKind;
 use crate::heap::{ElementsKind, ObjHeader, ObjectKind};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, SymbolId, Value};
@@ -339,9 +340,9 @@ fn own_keys_into_sink(
     out: &mut OwnKeySink<'_>,
 ) -> R<()> {
     if !enumerable {
-        complete(vm, id);
+        complete(vm, id)?;
     } else if vm.heap.kind_of(id) == ObjectKind::BoxedString {
-        crate::builtins::boxed_string::store_characters(vm, id);
+        crate::builtins::boxed_string::store_characters(vm, id)?;
     }
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host {
@@ -487,8 +488,15 @@ fn string_primitive_names(vm: &mut Vm, target: Value) -> R<Value> {
         return make_array_owned(vm, Vec::new());
     };
     let len = vm.heap.strings.len(string_id);
+    if u64::from(len) > MAX_ARRAY_MATERIALIZE_LEN {
+        return Err(err(ErrorKind::RangeError, "Invalid array length"));
+    }
+    vm.charge_work(u64::from(len))?;
     with_roots(vm, |vm| {
-        let mut values = Vec::with_capacity(len as usize + 1);
+        let mut values = Vec::new();
+        if values.try_reserve_exact(len as usize + 1).is_err() {
+            return Err(err(ErrorKind::RangeError, "Invalid array length"));
+        }
         for index in 0..len {
             let value = key_value(vm, KeyKind::Index(index));
             vm.root_temp(value);
@@ -519,7 +527,7 @@ fn own_name_values(vm: &mut Vm, host: Host<'_>, target: Value) -> R<Value> {
 }
 
 fn collect_symbol_values(vm: &mut Vm, id: ObjectId, values: &mut Vec<Value>) -> R<()> {
-    complete(vm, id);
+    complete(vm, id)?;
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host {
         return Ok(());

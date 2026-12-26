@@ -39,7 +39,7 @@ fn bigint_from_f64(number: f64) -> R<BigInt> {
 }
 
 /// Converts a primitive to a BigInt, accepting BigInts, booleans and strings.
-fn to_bigint_primitive(vm: &Vm, value: Value) -> R<BigInt> {
+fn to_bigint_primitive(vm: &mut Vm, value: Value) -> R<BigInt> {
     if let Some(id) = value.as_bigint() {
         return vm
             .heap
@@ -53,7 +53,7 @@ fn to_bigint_primitive(vm: &Vm, value: Value) -> R<BigInt> {
     }
     if let Some(id) = value.as_string() {
         let text = vm.heap.strings.to_rust_string_lossy(id);
-        return bigint_ops::from_str_ecma_checked(&text)?.ok_or_else(|| {
+        return bigint_ops::from_str_ecma_checked(vm, &text)?.ok_or_else(|| {
             err(
                 ErrorKind::SyntaxError,
                 &format!("Cannot convert {text} to a BigInt"),
@@ -154,6 +154,7 @@ fn bigint_to_string_method(
 ) -> R<Value> {
     let value = this_bigint(vm, this)?;
     let radix = to_radix_arg(vm, host, arg(args, 0))?;
+    vm.charge_work(bigint_ops::format_work(&value, radix))?;
     let text = bigint_ops::to_string_radix(&value, radix)?;
     Ok(sval(vm, &text))
 }
@@ -384,5 +385,25 @@ mod tests {
             "120"
         );
         expect_error("1n + 1", ErrorKind::TypeError);
+    }
+
+    #[test]
+    fn bigint_to_string_charges_quadratic_work_before_converting() {
+        let mut engine = crate::Engine::new().expect("engine");
+        engine
+            .eval_script("var big = (1n << 65536n) - 1n; 0")
+            .expect("setup");
+        engine.realm_mut().vm.reset_fuel(1_000);
+        let error = engine.eval_script("big.toString(3)").expect_err("fuel");
+        assert_eq!(error.kind, ErrorKind::InternalError);
+        assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+        assert_eq!(engine.realm().vm.fuel, 0);
+        engine.realm_mut().vm.reset_fuel(u64::MAX);
+        assert_eq!(eval("(1n << 64n).toString(3).length > 0"), "true");
+        assert_eq!(eval("(255n).toString(16)"), "ff");
+        assert_eq!(
+            eval("(12345678901234567890n).toString(10)"),
+            "12345678901234567890"
+        );
     }
 }

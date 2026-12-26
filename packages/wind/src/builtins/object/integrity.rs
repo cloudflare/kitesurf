@@ -189,7 +189,7 @@ fn set_integrity(vm: &mut Vm, host: Host<'_>, target: Value, freeze: bool, seal:
         return Ok(target);
     }
     if freeze || seal {
-        complete(vm, id);
+        complete(vm, id)?;
         let synthetic: &[&str] = match vm.heap.header(id).kind {
             ObjectKind::RegExp => &["lastIndex"],
             _ => &[],
