@@ -13,6 +13,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
+use crate::branchless::branchless_lower_bound;
 use crate::compiler::buffers::BufferPool;
 use crate::compiler::bytecode::*;
 use crate::compiler::bytecode::entry;
@@ -33,16 +34,21 @@ pub(crate) use tables::{CompilerScratch, FuncStack, ScratchSlot};
 
 /// Returns the constant value in `regs` for register `reg`.
 pub(crate) fn const_reg(regs: &[(u8, Value)], reg: u8) -> Option<Value> {
-    regs.binary_search_by_key(&reg, |&(r, _)| r)
-        .ok()
-        .map(|i| regs[i].1)
+    let index = branchless_lower_bound(regs, reg, |&(r, _)| r);
+    match regs.get(index) {
+        Some(&(r, value)) if r == reg => Some(value),
+        _ => None,
+    }
 }
 
 /// Stores `value` as the constant in `regs` for register `reg`, keeping `regs` sorted.
 pub(crate) fn set_const_reg(regs: &mut Vec<(u8, Value)>, reg: u8, value: Value) {
-    match regs.binary_search_by_key(&reg, |&(r, _)| r) {
-        Ok(i) => regs[i].1 = value,
-        Err(i) => regs.insert(i, (reg, value)),
+    let index = branchless_lower_bound(regs, reg, |&(r, _)| r);
+    let present = matches!(regs.get(index), Some(&(r, _)) if r == reg);
+    if present {
+        regs[index].1 = value;
+    } else {
+        regs.insert(index, (reg, value));
     }
 }
 

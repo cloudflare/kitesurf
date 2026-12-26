@@ -44,6 +44,7 @@ pub use swap::{
 pub(crate) use verify::{instruction_words, jump_target};
 
 use crate::atom::AtomTable;
+use crate::branchless::branchless_lower_bound;
 use crate::cold_sort::cold_sort_indices;
 use crate::compiler::bytecode::{ChunkArena, ChunkFlags};
 use crate::compiler::emit::Compiler;
@@ -117,8 +118,12 @@ fn jump_behind(f: &emit::FuncCtx, label: usize) -> Option<usize> {
     if bytecode::decode_op(*f.code.get(at)?) != bytecode::Opcode::Jmp {
         return None;
     }
-    let index = f.fixups.binary_search_by_key(&at, |fixup| fixup.pc).ok()?;
-    Some(f.fixups[index].label)
+    let index = branchless_lower_bound(&f.fixups, at, |fixup| fixup.pc);
+    let fixup = f.fixups.get(index)?;
+    if fixup.pc != at {
+        return None;
+    }
+    Some(fixup.label)
 }
 
 struct PendingExpansion {

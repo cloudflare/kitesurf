@@ -6,6 +6,7 @@
 
 use smallvec::SmallVec;
 
+use crate::branchless::branchless_lower_bound;
 use crate::compiler::bytecode::{
     ChunkBody, ExtOp, Opcode, RETURN_ITER_RESULT, TYPEOF_SWITCH_TABLE, decode_a, decode_b,
     decode_bx, decode_c, decode_op,
@@ -105,10 +106,11 @@ pub fn emit_ir(body: &ChunkBody, sink: &mut impl IrSink) {
     while pc < code.len() {
         if next_start < starts.len() && starts[next_start] as usize == pc {
             let start_pc = pc as u32;
+            let index = branchless_lower_bound(&headers, start_pc, |&h| h);
             sink.on_block(IrBlock {
                 id: block_id,
                 start_pc,
-                is_loop_header: headers.binary_search(&start_pc).is_ok(),
+                is_loop_header: headers.get(index) == Some(&start_pc),
             });
             block_id += 1;
             next_start += 1;

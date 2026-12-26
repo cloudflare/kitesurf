@@ -6,6 +6,7 @@
 //! work list, which would otherwise fill with old values in young collections.
 
 use super::{Work, bit_contains};
+use crate::heap::bits::MarkWords;
 use crate::heap::{Edges, FLAG_INLINE_UPVALS, UpvalListId};
 use crate::string::StringArena;
 use crate::value::{ChunkId, UpvalId, Value};
@@ -47,7 +48,7 @@ fn push_filtered_value(marks: &[u64], strings: &StringArena, work: &mut Work, va
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(super) fn scan_generator_fast(
-    marks: &mut [u64],
+    marks: &mut MarkWords,
     str_clean: &mut [u64],
     str_compound: &[u64],
     generators: &mut crate::heap::Arena<crate::heap::GeneratorData>,
@@ -78,7 +79,7 @@ pub(super) fn scan_generator_fast(
 #[inline(never)]
 pub(super) fn scan_closure_fast(
     cells: &[[u64; 2]],
-    marks: &mut [u64],
+    marks: &mut MarkWords,
     str_clean: &mut [u64],
     str_compound: &[u64],
     closures: &mut crate::heap::Arena<crate::heap::ClosureData>,

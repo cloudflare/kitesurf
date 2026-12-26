@@ -6,6 +6,7 @@ use std::collections::VecDeque;
 use super::arena::PIECE;
 use super::pages::Swept;
 use super::{Heap, PAGE_SHIFT, SLAB_CLASSES, SlabClass};
+use crate::branchless::branchless_lower_bound;
 use crate::value::ObjectId;
 const MIN_OBJECTS: usize = if cfg!(feature = "lazy_sweep_zeal") {
     1
@@ -340,7 +341,17 @@ impl Heap {
         let page = id.raw() >> PAGE_SHIFT;
         let byte = self.page_class.get(page as usize).copied();
         let class = byte.and_then(SlabClass::from_u8);
-        class.is_some_and(|c| u.pages[c.index()].binary_search(&page).is_ok())
+        class.is_some_and(|c| {
+            let (front, back) = u.pages[c.index()].as_slices();
+            let index = branchless_lower_bound(front, page, |&p| p);
+            if front.get(index) == Some(&page) {
+                return true;
+            }
+            index == front.len() && {
+                let back_index = branchless_lower_bound(back, page, |&p| p);
+                back.get(back_index) == Some(&page)
+            }
+        })
     }
 }
 

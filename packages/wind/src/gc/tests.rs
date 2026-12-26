@@ -11,6 +11,7 @@ use crate::heap::{
     ObjectKind, Phase, PromiseData, Reaction, SlabClass, SparseElements, UpvalueCell, WeakMapData,
     WeakRefData, PAGE_GRANULES,
 };
+use crate::heap::bits::MarkWords;
 use crate::heap::promise::Reactions;
 use crate::host::{HostHandle, HostHooks, NoopHostHooks};
 use crate::value::{ObjectId, SymbolId, Value};
@@ -957,6 +958,48 @@ fn plain_objects_and_arrays_mark_prototypes_slots_and_elements() {
     assert!(!heap.is_live(dead_obj));
     assert!(!heap.is_live(dead_array));
     assert!(heap.miscounted().is_empty());
+}
+
+fn assert_mark_summary(heap: &Heap) {
+    let words = heap.marks.words();
+    let blocks = words.len().div_ceil(64);
+    for index in 0..blocks * 64 {
+        let expected = words.get(index).is_some_and(|&word| word != 0);
+        let actual = (heap.marks.summary_word(index >> 6) >> (index & 63)) & 1 != 0;
+        assert_eq!(actual, expected, "word {index}");
+    }
+    for extra in blocks..blocks + 2 {
+        assert_eq!(heap.marks.summary_word(extra), 0, "extra {extra}");
+    }
+}
+
+#[test]
+fn mark_summary_tracks_sparse_full_empty_and_cloned_bits() {
+    let mut heap = Heap::new();
+    heap.marks.resize(PAGE_GRANULES as usize * 4);
+    assert_mark_summary(&heap);
+    {
+        let mut marks = MarkWords(&mut heap.marks);
+        for index in [0, 63, 64, 1000, 2048, 4095] {
+            assert!(marks.mark(index));
+        }
+    }
+    assert_mark_summary(&heap);
+    heap.marks.remove(1000);
+    assert_mark_summary(&heap);
+    {
+        let mut marks = MarkWords(&mut heap.marks);
+        for index in 1024..2048 {
+            marks.mark(index);
+        }
+    }
+    assert_mark_summary(&heap);
+    let cloned = heap.clone();
+    assert_mark_summary(&cloned);
+    assert_eq!(cloned.marks.words(), heap.marks.words());
+    heap.marks.clear();
+    assert_mark_summary(&heap);
+    assert_eq!(heap.marks.count(), 0);
 }
 
 #[test]

@@ -600,7 +600,8 @@ impl Heap {
 
     pub(super) fn page_has_no_marks(&self, page: u32) -> bool {
         let base = page as usize * PAGE_WORDS;
-        (0..PAGE_WORDS).all(|at| self.marks.word(base + at) == 0)
+        let summary = self.marks.summary_word(base >> 6) >> (base & 63);
+        summary & ((1u64 << PAGE_WORDS) - 1) == 0
     }
 
     fn push_empty_page(&mut self, page: u32, prev_class: u8) {
@@ -671,10 +672,16 @@ impl Heap {
         let starts = &CELL_STARTS[class.index()];
         let page_base = page << PAGE_SHIFT;
         let mark_base = page as usize * PAGE_WORDS;
+        let summary = self.marks.summary_word(mark_base >> 6) >> (mark_base & 63);
+        let page_summary = summary & ((1u64 << PAGE_WORDS) - 1);
         let mut head = 0u32;
         let mut any_marked = 0u64;
         for at in (0..PAGE_WORDS).rev() {
-            let marks = self.marks.word(mark_base + at);
+            let marks = if page_summary & (1u64 << at) == 0 {
+                0
+            } else {
+                self.marks.word(mark_base + at)
+            };
             any_marked |= marks;
             let mut absent = starts[at] & !marks;
             let word_base = page_base + at as u32 * 64;

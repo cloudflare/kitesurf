@@ -699,3 +699,103 @@ fn fast_proxy_nested_revoked_and_deep_recursion() {
         )
     );
 }
+
+#[test]
+fn proxy_traps_on_handler_prototype_cache_and_invalidate() {
+    let source = "var log = []; \
+        var proto = { \
+            get: function (t, k) { log.push('g:' + k); return 'proto:' + k; }, \
+            set: function (t, k, v) { log.push('s:' + k); t[k] = v; return true; }, \
+            has: function (t, k) { log.push('h:' + k); return k === 'a'; } \
+        }; \
+        var handler = Object.create(proto); \
+        var target = { a: 1 }; \
+        var p = new Proxy(target, handler); \
+        var r = []; \
+        r.push(p.a, p.a, 'a' in p, p.a); \
+        proto.get = function () { return 'changed'; }; \
+        r.push(p.a); \
+        delete proto.get; \
+        r.push(p.a); \
+        handler.get = function () { return 'shadow'; }; \
+        r.push(p.a); \
+        delete handler.get; \
+        r.push(p.a); \
+        proto.get = function (t, k) { return 'back:' + k; }; \
+        r.push(p.a); \
+        p.a = 5; \
+        r.push(target.a); \
+        proto.set = function (t, k, v) { t[k] = v * 2; return true; }; \
+        p.a = 3; \
+        r.push(target.a); \
+        proto.has = function () { return false; }; \
+        r.push('a' in p); \
+        Object.setPrototypeOf(handler, { \
+            get: function (t, k) { return 'replaced:' + k; }, \
+            has: function () { return true; } \
+        }); \
+        r.push(p.a, 'a' in p, target.a, log.join(',')); \
+        r.join('|')";
+    assert_eq!(
+        eval(source),
+        "proto:a|proto:a|true|proto:a|changed|1|shadow|1|back:a|5|6|false|replaced:a|true|6|g:a,g:a,h:a,g:a,s:a"
+    );
+}
+
+#[test]
+fn proxy_trap_cache_preserves_revoked_invariants_and_nested_proxies() {
+    let source = "var attempt = function (fn) { \
+            try { return 'ok:' + fn(); } catch (e) { return e.name + ':' + e.message; } }; \
+        var t = {}; \
+        Object.defineProperty(t, 'x', { value: 1, writable: false, configurable: false }); \
+        var handler = Object.create({ \
+            get: function () { return 2; }, \
+            set: function () { return true; }, \
+            has: function () { return false; } \
+        }); \
+        var p = new Proxy(t, handler); \
+        var get1 = attempt(function () { return Reflect.get(p, 'x'); }); \
+        var get2 = attempt(function () { return Reflect.get(p, 'x'); }); \
+        var set1 = attempt(function () { return Reflect.set(p, 'x', 2); }); \
+        var set2 = attempt(function () { return Reflect.set(p, 'x', 2); }); \
+        var has1 = attempt(function () { return Reflect.has(p, 'x'); }); \
+        var has2 = attempt(function () { return Reflect.has(p, 'x'); }); \
+        var rev = Proxy.revocable({ y: 1 }, Object.create({ get: function () { return 2; } })); \
+        var before = rev.proxy.y; \
+        rev.revoke(); \
+        var revGet = attempt(function () { return rev.proxy.y; }); \
+        var revSet = attempt(function () { rev.proxy.y = 2; return true; }); \
+        var revHas = attempt(function () { return 'y' in rev.proxy; }); \
+        var inner = new Proxy({ z: 1 }, Object.create({ \
+            get: function (t, k) { return 'inner:' + k; } \
+        })); \
+        var outer = new Proxy(inner, Object.create({ \
+            get: function (t, k) { return t[k]; } \
+        })); \
+        var nested = [outer.z, outer.z, Reflect.get(outer, 'z')].join(','); \
+        [get1, get2, set1, set2, has1, has2, before, revGet, revSet, revHas, nested].join('|')";
+    assert_eq!(
+        eval(source),
+        concat!(
+            "TypeError:'get' on proxy: property 'x' is a read-only and non-configurable data ",
+            "property on the proxy target but the proxy did not return its actual value ",
+            "(expected '1' but got '2')|",
+            "TypeError:'get' on proxy: property 'x' is a read-only and non-configurable data ",
+            "property on the proxy target but the proxy did not return its actual value ",
+            "(expected '1' but got '2')|",
+            "TypeError:'set' on proxy: trap returned truish for property 'x' which exists in ",
+            "the proxy target as a non-configurable and non-writable data property with a ",
+            "different value|",
+            "TypeError:'set' on proxy: trap returned truish for property 'x' which exists in ",
+            "the proxy target as a non-configurable and non-writable data property with a ",
+            "different value|",
+            "TypeError:'has' on proxy: trap returned falsish for property 'x' which exists in ",
+            "the proxy target as non-configurable|",
+            "TypeError:'has' on proxy: trap returned falsish for property 'x' which exists in ",
+            "the proxy target as non-configurable|",
+            "2|TypeError:Cannot perform operation on a revoked proxy|",
+            "TypeError:Cannot perform operation on a revoked proxy|",
+            "TypeError:Cannot perform operation on a revoked proxy|inner:z,inner:z,inner:z"
+        )
+    );
+}

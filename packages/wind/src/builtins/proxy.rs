@@ -34,6 +34,69 @@ pub(crate) use checks::{
 };
 pub(crate) use array_like::stored_length;
 const CTOR_FLAGS: u16 = FLAG_CTOR | FLAG_NON_CONSTRUCTIBLE;
+pub(crate) const PROXY_TRAP_SLOTS: usize = 16;
+
+/// One direct-mapped cached handler trap. `shape_proto` matches `ObjHeader`'s first u64
+/// (handler shape + `[[Prototype]]`), and `epoch` guards mutations on the prototype chain.
+#[derive(Clone, Copy)]
+pub(crate) struct ProxyTrapEntry {
+    pub(crate) key: u64,
+    pub(crate) shape_proto: u64,
+    pub(crate) epoch: u64,
+    pub(crate) trap: Value,
+}
+
+impl ProxyTrapEntry {
+    pub(crate) const EMPTY: Self = Self {
+        key: 0,
+        shape_proto: 0,
+        epoch: 0,
+        trap: Value::UNDEFINED,
+    };
+}
+
+#[inline(always)]
+fn trap_cache_slot(handler: u32, idx: usize) -> usize {
+    let mixed = handler.wrapping_mul(0x9E37_79B1) ^ (idx as u32).wrapping_mul(0x85EB_CA6B);
+    ((mixed >> 16) as usize) & (PROXY_TRAP_SLOTS - 1)
+}
+
+#[inline(always)]
+pub(crate) fn probe_cached_trap(
+    vm: &Vm,
+    handler: u32,
+    idx: usize,
+    shape_proto: u64,
+) -> Option<Option<Value>> {
+    let table = vm.proto_cache.proxy_traps.as_deref()?;
+    let entry = &table[trap_cache_slot(handler, idx)];
+    let key = u64::from(handler) | ((idx as u64) << 32);
+    if entry.key != key
+        || entry.shape_proto != shape_proto
+        || entry.epoch != vm.heap.shapes.global_proto_epoch()
+    {
+        return None;
+    }
+    let trap = entry.trap;
+    Some((!trap.is_nullish()).then_some(trap))
+}
+
+/// Caches a trap read from the handler's prototype chain, guarded by the handler's
+/// shape+prototype word and the global prototype epoch.
+pub(crate) fn cache_trap(vm: &mut Vm, handler: u32, idx: usize, shape_proto: u64, trap: Value) {
+    let key = u64::from(handler) | ((idx as u64) << 32);
+    let epoch = vm.heap.shapes.global_proto_epoch();
+    let table = vm
+        .proto_cache
+        .proxy_traps
+        .get_or_insert_with(|| Box::new([ProxyTrapEntry::EMPTY; PROXY_TRAP_SLOTS]));
+    table[trap_cache_slot(handler, idx)] = ProxyTrapEntry {
+        key,
+        shape_proto,
+        epoch,
+        trap,
+    };
+}
 fn type_error(message: &str) -> JsError {
     err(ErrorKind::TypeError, message)
 }

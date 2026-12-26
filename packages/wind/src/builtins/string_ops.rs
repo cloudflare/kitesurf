@@ -109,6 +109,43 @@ pub fn rfind_byte(haystack: &[u8], needle: u8) -> Option<usize> {
     }
     memchr::memrchr(needle, haystack)
 }
+/// SWAR first-and-last-byte substring filter (Wojciech Mula's 8-way scan).
+fn find_bytes_swar(hay: &[u8], needle: &[u8], start: usize) -> Option<usize> {
+    let n = needle.len();
+    if n == 0 {
+        return Some(start.min(hay.len()));
+    }
+    if n == 1 {
+        return find_byte_swar(hay.get(start..)?, needle[0]).map(|rel| start + rel);
+    }
+    let max_start = hay.len().checked_sub(n)?;
+    if start > max_start {
+        return None;
+    }
+    let (first, last) = (needle[0], needle[n - 1]);
+    let mid = &needle[1..n - 1];
+    let mut i = start;
+    while i + WORD_BYTES - 1 <= max_start {
+        let w_first = load_u64(&hay[i..i + WORD_BYTES]);
+        let w_last = load_u64(&hay[i + n - 1..i + n - 1 + WORD_BYTES]);
+        let mut m = eq_mask(w_first, first) & eq_mask(w_last, last);
+        while m != 0 {
+            let lane = (m.trailing_zeros() >> 3) as usize;
+            if &hay[i + lane + 1..i + lane + n - 1] == mid {
+                return Some(i + lane);
+            }
+            m &= !(0x80u64 << (lane * 8));
+        }
+        i += WORD_BYTES;
+    }
+    while i <= max_start {
+        if hay[i] == first && hay[i + n - 1] == last && &hay[i + 1..i + n - 1] == mid {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
 pub fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     match needle {
         [] => Some(0),
@@ -491,7 +528,7 @@ pub fn index_of(heap: &mut Heap, hay: StringId, needle: StringId, pos: i64) -> O
         heap,
         hay,
         needle,
-        |hay, pat| find_bytes(&hay[start..], pat).map(|rel| start + rel),
+        |hay, pat| find_bytes_swar(hay, pat, start),
         |wide, pat| wide.find_latin1(start, pat),
         |hay, pat| find_units(&hay[start..], pat).map(|rel| start + rel),
     )

@@ -8,6 +8,7 @@
 
 pub mod atom;
 pub(crate) mod bigint;
+pub(crate) mod branchless;
 #[cfg(test)]
 mod browser_parity_tests;
 pub mod builtins;

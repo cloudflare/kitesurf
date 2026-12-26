@@ -8,6 +8,7 @@
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
+use crate::builtins::proxy::{cache_trap, probe_cached_trap};
 use crate::heap::{
     FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, ObjHeader, ObjectKind, ProxyData,
 };
@@ -221,18 +222,22 @@ fn read_trap_slot(
     let handler_id = data.handler.as_object()?;
     let slot = data.trap_slot(idx);
     let g = handler_id.raw() as usize;
-    if slot < TRAP_NO_DEFINE
-        && let Some(&[hg0, hg1]) = vm.heap.cells.get(g..).and_then(|s| s.first_chunk::<2>())
-        && hg0[0] as u32 == data.handler_shape.0
+    if let Some(&[hg0, hg1]) = vm.heap.cells.get(g..).and_then(|s| s.first_chunk::<2>())
         && ((hg1[1] >> 16) & 0xFF) == ObjectKind::Ordinary as u64
     {
-        let slot = usize::from(slot);
-        let trap = vm
-            .heap
-            .cells
-            .get(g + 2 + (slot >> 1))
-            .map(|cell| Value::from_bits(cell[slot & 1]))?;
-        return Some((!trap.is_nullish()).then_some(trap));
+        let shape = ShapeId(hg0[0] as u32);
+        if slot < TRAP_NO_DEFINE && shape.0 == data.handler_shape.0 {
+            let slot = usize::from(slot);
+            let trap = vm
+                .heap
+                .cells
+                .get(g + 2 + (slot >> 1))
+                .map(|cell| Value::from_bits(cell[slot & 1]))?;
+            return Some((!trap.is_nullish()).then_some(trap));
+        }
+        if let Some(trap) = probe_cached_trap(vm, handler_id.raw(), idx, hg0[0]) {
+            return Some(trap);
+        }
     }
     read_trap_slow(vm, payload, handler_id, idx, atom)
 }
@@ -248,22 +253,30 @@ fn read_trap_slow(
 ) -> Option<Option<Value>> {
     let hh = vm.heap.header(handler_id);
     if hh.kind == ObjectKind::Ordinary
-        && hh.shape.is_dynamic()
+        && (hh.shape == ShapeId::EMPTY || hh.shape.is_dynamic())
         && hh.elements.is_none()
-        && let Some(slot) = vm.heap.shapes.lookup(hh.shape, atom)
-        && !slot.flags.is_accessor()
-        && slot.offset < u16::from(hh.inline_cap)
-        && slot.offset < u16::from(TRAP_NO_DEFINE)
     {
-        if let Some(mut entry) = vm.heap.proxies.get_raw_mut_same_bytes(payload) {
-            if entry.handler_shape != hh.shape {
-                entry.trap_slots = [0xFF; 3];
-                entry.handler_shape = hh.shape;
+        if let Some(slot) = vm.heap.shapes.lookup(hh.shape, atom) {
+            if !slot.flags.is_accessor()
+                && slot.offset < u16::from(hh.inline_cap)
+                && slot.offset < u16::from(TRAP_NO_DEFINE)
+            {
+                if let Some(mut entry) = vm.heap.proxies.get_raw_mut_same_bytes(payload) {
+                    if entry.handler_shape != hh.shape {
+                        entry.trap_slots = [0xFF; 3];
+                        entry.handler_shape = hh.shape;
+                    }
+                    entry.set_trap_slot(idx, slot.offset as u8);
+                }
+                let trap = vm.heap.inline_value(handler_id, slot.offset as u8);
+                return Some((!trap.is_nullish()).then_some(trap));
             }
-            entry.set_trap_slot(idx, slot.offset as u8);
+        } else if let Some(trap) = read_cached(vm, handler_id, atom) {
+            let shape_proto =
+                u64::from(hh.shape.0) | (u64::from(hh.proto.map_or(0, ObjectId::raw)) << 32);
+            cache_trap(vm, handler_id.raw(), idx, shape_proto, trap);
+            return Some((!trap.is_nullish()).then_some(trap));
         }
-        let trap = vm.heap.inline_value(handler_id, slot.offset as u8);
-        return Some((!trap.is_nullish()).then_some(trap));
     }
     let trap = read_cached(vm, handler_id, atom)?;
     Some((!trap.is_nullish()).then_some(trap))

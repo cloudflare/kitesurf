@@ -543,3 +543,41 @@ fn huge_non_ascii_rope_normalize_reports_range_error() {
         Some(crate::string::JsStringData::Rope { .. })
     ));
 }
+
+fn swar_parity(hay: &[u8], needle: &[u8]) {
+    for start in 0..=hay.len() + 1 {
+        let tail = hay.get(start..).unwrap_or(&[]);
+        let want = needle.is_empty().then(|| start.min(hay.len())).or_else(|| {
+            tail.windows(needle.len())
+                .position(|w| w == needle)
+                .map(|r| start + r)
+        });
+        assert_eq!(find_bytes_swar(hay, needle, start), want);
+    }
+}
+
+#[test]
+fn swar_find_bytes_matches_windows_and_latin1() {
+    for offset in 0..8usize {
+        let mut hay = vec![b'x'; offset + 40];
+        for len in [2usize, 7, 8, 9, 15, 16, 17] {
+            let pat = [vec![b'a'; len - 1], vec![b'b']].concat();
+            hay.extend_from_slice(&pat);
+            swar_parity(&hay, &pat);
+        }
+        for pat in [&b""[..], b"x", b"a", b"xy"] {
+            swar_parity(&hay, pat);
+        }
+    }
+    for b in 0x80u8..=0xFF {
+        let hay = [vec![b'q'; 17], vec![b, 0x7F, b, b], vec![b; 20]].concat();
+        for pat in [vec![b], vec![b, 0x7F, b, b], vec![b; 16]] {
+            swar_parity(&hay, &pat);
+        }
+    }
+    let mut hay = vec![b'a'; 128];
+    hay.push(b'b');
+    for len in [2usize, 8, 9, 17] {
+        swar_parity(&hay, &[vec![b'a'; len - 1], vec![b'b']].concat());
+    }
+}

@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use crate::heap::bits::MarkWords;
 
 #[test]
 fn cell_starts_agree_with_the_layout_of_a_page() {
@@ -217,6 +218,48 @@ fn sweep_page_fast_path_frees_dead_inline_and_spilled_promises() {
     }
     assert!(heap.promises.get_raw(prom_raw).is_none());
     assert!(heap.miscounted().is_empty());
+}
+
+fn assert_mark_summary(heap: &Heap) {
+    let words = heap.marks.words();
+    let blocks = words.len().div_ceil(64);
+    for index in 0..blocks * 64 {
+        let expected = words.get(index).is_some_and(|&word| word != 0);
+        let actual = (heap.marks.summary_word(index >> 6) >> (index & 63)) & 1 != 0;
+        assert_eq!(actual, expected, "word {index}");
+    }
+    for extra in blocks..blocks + 2 {
+        assert_eq!(heap.marks.summary_word(extra), 0, "extra {extra}");
+    }
+}
+
+#[test]
+fn page_summary_and_sweep_keep_mark_words_consistent() {
+    let mut heap = Heap::new();
+    let ids: Vec<_> = (0..8)
+        .map(|_| heap.alloc_object(SlabClass::Class0, ObjHeader::new(ObjectKind::Ordinary)))
+        .collect();
+    let page = ids[0].raw() >> PAGE_SHIFT;
+    assert!(heap.page_has_no_marks(page));
+    assert_mark_summary(&heap);
+    {
+        heap.marks.resize(heap.cells.len());
+        let mut marks = MarkWords(&mut heap.marks);
+        assert!(marks.mark(ids[0].raw()));
+        assert!(marks.mark(ids[3].raw()));
+    }
+    assert!(!heap.page_has_no_marks(page));
+    assert_mark_summary(&heap);
+    let swept = heap.sweep_page(page, &mut |_, _, _| {});
+    assert!(swept.freed > 0);
+    assert_eq!(heap.kind_of(ids[0]), ObjectKind::Ordinary);
+    assert_eq!(heap.kind_of(ids[1]), ObjectKind::Free);
+    assert_mark_summary(&heap);
+    let cloned = heap.clone();
+    assert_mark_summary(&cloned);
+    heap.marks.clear();
+    assert_mark_summary(&heap);
+    assert!(heap.page_has_no_marks(page));
 }
 
 #[test]

@@ -158,6 +158,9 @@ pub(crate) struct ProtoCache {
     pub(super) indices: [Indices; INDEX_CHAINS],
     pub(super) dv_byte_length_epoch: u64,
     pub(crate) proxy_define_clear_epoch: u64,
+    pub(crate) proxy_traps: Option<
+        Box<[crate::builtins::proxy::ProxyTrapEntry; crate::builtins::proxy::PROXY_TRAP_SLOTS]>,
+    >,
     pub(crate) key_cache_gc: u64,
     pub(crate) key_cache: [u64; 16],
     pub(super) getters: Option<Box<[GetterEntry; GETTERS]>>,
@@ -195,6 +198,7 @@ impl ProtoCache {
             indices: [Indices::EMPTY; INDEX_CHAINS],
             dv_byte_length_epoch: u64::MAX,
             proxy_define_clear_epoch: u64::MAX,
+            proxy_traps: None,
             key_cache_gc: u64::MAX,
             key_cache: [0; 16],
             getters: None,
@@ -219,6 +223,10 @@ impl ProtoCache {
         self.indices.fill(Indices::EMPTY);
         self.dv_byte_length_epoch = u64::MAX;
         self.proxy_define_clear_epoch = u64::MAX;
+        clear_table(
+            &mut self.proxy_traps,
+            crate::builtins::proxy::ProxyTrapEntry::EMPTY,
+        );
         self.key_cache_gc = u64::MAX;
         self.key_cache.fill(0);
         clear_table(&mut self.getters, GetterEntry::EMPTY);
