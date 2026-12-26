@@ -483,6 +483,17 @@ pub(super) fn extended_shortcut(
             second,
         );
     }
+    if shortcut == Shortcut::PROMISE_RESOLVING_RESOLVE
+        || shortcut == Shortcut::PROMISE_RESOLVING_REJECT
+    {
+        return crate::builtins::promise::call_resolving_shortcut(
+            vm,
+            host,
+            window,
+            first,
+            shortcut == Shortcut::PROMISE_RESOLVING_REJECT,
+        );
+    }
     if shortcut.0 >= Shortcut::JSON_PARSE.0 && shortcut.0 <= Shortcut::JSON_STRINGIFY.0 {
         return crate::builtins::json::json_shortcut(
             vm,

@@ -10,6 +10,7 @@ use core::ops::Range;
 use crate::bigint::BigInt;
 
 use super::arena::{Arena, BufferBytes};
+use super::header::FLAG_INLINE_RESOLVING;
 use super::parts::clip;
 use super::{
     ArgumentsData, ClosureData, ElementsKind, FLAG_EXOTIC, FLAG_INLINE_UPVALS,
@@ -427,6 +428,12 @@ impl Heap {
         if header.kind == ObjectKind::Promise && header.aux_u32 != PROMISE_SPILLED {
             trace_inline_promise(header.aux_u32, header.payload, edges);
         }
+        if header.kind == ObjectKind::NativeFn
+            && header.flags & FLAG_INLINE_RESOLVING != 0
+            && let Some(promise) = ObjectId::from_raw(header.payload as u32)
+        {
+            edges.value(Value::from_object(promise));
+        }
         if header.kind == ObjectKind::RegExp {
             edges.value(Value::from_string(StringId(header.payload as u32)));
         }
@@ -458,6 +465,7 @@ impl Heap {
         let inline_kind = header.kind == ObjectKind::Ordinary
             || header.kind == ObjectKind::RegExp
             || header.kind == ObjectKind::AccessorPair
+            || header.kind == ObjectKind::NativeFn
             || (header.kind == ObjectKind::Promise && header.aux_u32 != PROMISE_SPILLED)
             || (header.kind == ObjectKind::Closure && header.payload as u32 == 0);
         inline_kind

@@ -10,9 +10,9 @@ use core::num::NonZeroU32;
 use crate::atom::Atom;
 use crate::compiler::bytecode::{ChunkBody, ChunkFlags, UpvalueDesc, decode_bx};
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{ClosureData, FLAG_INLINE_UPVALS, SlabClass, UpvalListId};
+use crate::heap::{ClosureData, FLAG_INLINE_UPVALS, ObjectKind, SlabClass, UpvalListId};
 #[cfg(feature = "gc_zeal")]
-use crate::heap::{ObjectKind, ObjHeader};
+use crate::heap::ObjHeader;
 use crate::value::{ChunkId, ObjectId, UpvalId, Value};
 
 use super::{OpenUpvalue, capture_upvalue_in, closure_home};
@@ -518,6 +518,9 @@ fn resolve_descriptors_each(
         } else {
             let slice = *parent_upvals.get_or_insert_with(|| {
                 let &[payload, word] = cells.get(parent_closure.raw() as usize + 1)?;
+                if (word >> 16) & 0xFF != ObjectKind::Closure as u64 {
+                    return None;
+                }
                 let raw = payload as u32;
                 let list_id = if (word as u16) & FLAG_INLINE_UPVALS != 0 {
                     UpvalListId::from_raw(raw)?

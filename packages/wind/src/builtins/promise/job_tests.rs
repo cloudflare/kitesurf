@@ -71,7 +71,8 @@ fn promise_costs_are_records_and_jobs_not_closures() {
         objects,
         jobs,
     };
-    let setup = "const done = Promise.resolve(1), f = v => v, start = () => {}; \
+    let setup = "const done = Promise.resolve(1), f = v => v, start = () => {}, \
+                 one = r => r(1), two = (r, j) => r(1); \
                  async function leaf() { return 1; } async function waits() { await 1; }";
     let rows = [
         ("await done;", cost(0, 0, 0, 1)),
@@ -80,7 +81,9 @@ fn promise_costs_are_records_and_jobs_not_closures() {
         ("done.catch(f);", cost(0, 0, 1, 1)),
         ("await done.then(f);", cost(0, 0, 1, 2)),
         ("Promise.resolve(i);", cost(0, 0, 1, 0)),
-        ("new Promise(start);", cost(0, 2, 3, 0)),
+        ("new Promise(start);", cost(0, 0, 1, 0)),
+        ("new Promise(one);", cost(0, 1, 2, 0)),
+        ("new Promise(two);", cost(0, 2, 3, 0)),
         ("leaf();", cost(0, 0, 1, 0)),
         ("await leaf();", cost(0, 0, 0, 1)),
         ("waits();", cost(0, 0, 2, 1)),

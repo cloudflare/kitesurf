@@ -154,6 +154,10 @@ impl Shortcut {
     pub(in crate::vm::call) const fn is_map(id: u32) -> bool {
         (id & (SHORTCUT_DIRECT | SHORTCUT_MAP)) == (SHORTCUT_DIRECT | SHORTCUT_MAP)
     }
+    pub(in crate::vm::call) const PROMISE_RESOLVING_RESOLVE: Self =
+        Self(crate::heap::promise::SHORTCUT_PROMISE_RESOLVE);
+    pub(in crate::vm::call) const PROMISE_RESOLVING_REJECT: Self =
+        Self(crate::heap::promise::SHORTCUT_PROMISE_REJECT);
 
     /// Built-ins that call a function for each element. They push frames too, one after another,
     /// and `call::rounds` numbers them after all others.

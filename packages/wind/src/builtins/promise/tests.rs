@@ -373,3 +373,206 @@ fn new_promise_takes_its_prototype_from_the_new_target() {
         eval_drain(&mut realm, &mut host, "[value, ownProto, threw].join('|')").expect("text");
     assert_eq!(text, "4|true|TypeError");
 }
+
+#[test]
+fn in_loop_promise_ctor_and_inline_resolving_match_v8() {
+    let mut realm = make_realm();
+    let mut host = RecordingHost::default();
+    let setup = r#"
+        var out = [];
+        var r0, j0;
+        new Promise((r, j) => { r0 = r; j0 = j; });
+        var ctorErr = "";
+        try { new r0(); } catch (e) { ctorErr = e.name; }
+        out.push("meta:" + r0.length + ":" + r0.name + ":" + ("prototype" in r0) +
+          ":" + j0.length + ":" + ctorErr);
+        var p0 = new Promise(() => ({ x: 1 }));
+        out.push("p0:" + (p0 instanceof Promise));
+        new Promise((r) => { r("one"); r("dup"); return { x: 2 }; })
+          .then(v => out.push("one:" + v));
+        new Promise((r) => { r("ok"); throw "swallowed"; }).then(v => out.push("sw:" + v));
+        new Promise(() => { throw "thrown"; }).catch(e => out.push("th:" + e));
+        new Promise((r, j) => { j("rej"); r("late"); throw "sw2"; })
+          .catch(e => out.push("rj:" + e));
+        new Promise((r) => { try { throw "x"; } finally { r("finR"); return 1; } })
+          .then(v => out.push("fr:" + v));
+        new Promise(() => { try { return 1; } finally { throw "finT"; } })
+          .catch(e => out.push("ft:" + e));
+        new Promise((...a) => { out.push("rest:" + a.length); a[0]("r"); })
+          .then(v => out.push("rv:" + v));
+        new Promise((r = 1, j = 2) => {
+          out.push("def:" + typeof r + ":" + typeof j); r("d");
+        }).then(v => out.push("dv:" + v));
+        new Promise(function (r) {
+          "use strict"; out.push("sa:" + arguments.length + ":" + (this === undefined));
+          r("s");
+        }).then(v => out.push("sv:" + v));
+        new Promise(function (r) {
+          out.push("sl:" + arguments.length + ":" + (this === globalThis)); r("l");
+        }).then(v => out.push("lv:" + v));
+        new Promise(function (r) {
+          "use strict"; out.push("ev:" + eval("arguments.length")); r("e");
+        }).then(v => out.push("evv:" + v));
+        class Cls {}
+        new Promise(Cls).catch(e => out.push("cls:" + e.name));
+        new Promise((r, j) => {
+          r({ get then() { j("inner"); return undefined; } });
+        }).then(v => out.push("re:" + typeof v));
+        var selfR;
+        var pSelf = new Promise((r) => { selfR = r; });
+        selfR(pSelf);
+        pSelf.catch(e => out.push("cyc:" + e.name));
+        var th2 = { then(r, j) { out.push("t2"); r("deep"); j("no"); } };
+        var th1 = { then(r, j) { out.push("t1"); r(th2); throw "no"; } };
+        new Promise((r, j) => { r(th1); j("no"); throw "no"; })
+          .then(v => out.push("dp:" + v));
+        new Promise((r) => r.call(null, "c")).then(v => out.push("c:" + v));
+        new Promise((r) => Reflect.apply(r, null, ["ra"]))
+          .then(v => out.push("ra:" + v));
+        new Promise((r) => r()).then(v => out.push("z:" + String(v)));
+        function NT() {}
+        NT.prototype = { mark: 9 };
+        var rc = Reflect.construct(Promise, [(r) => r("rc")], NT);
+        out.push("rc:" + (Object.getPrototypeOf(rc) === NT.prototype) + ":" + rc.mark);
+        Promise.prototype.then.call(rc, v => out.push("rcv:" + v));
+        "ok";
+    "#;
+    assert_eq!(
+        eval_drain(&mut realm, &mut host, setup).expect("setup"),
+        "ok"
+    );
+    let out = eval_drain(&mut realm, &mut host, "out.join('|')").expect("out");
+    assert_eq!(
+        out,
+        concat!(
+            "meta:1::false:1:TypeError|p0:true|rest:2|def:function:function|sa:2:true|",
+            "sl:2:true|ev:2|rc:true:9|one:one|sw:ok|th:thrown|rj:rej|fr:finR|ft:finT|",
+            "rv:r|dv:d|sv:s|lv:l|evv:e|cls:TypeError|re:object|cyc:TypeError|t1|c:c|",
+            "ra:ra|z:undefined|rcv:rc|t2|dp:deep"
+        )
+    );
+    assert!(host.events.is_empty());
+}
+
+#[test]
+fn inline_resolving_keeps_promise_alive_across_gc_and_reports_executor_throw() {
+    let mut realm = make_realm();
+    let mut host = RecordingHost::default();
+    assert_eq!(
+        eval_drain(
+            &mut realm,
+            &mut host,
+            "var saved, seen = ''; { const p = new Promise(r => { saved = r; }); \
+             p.then(v => { seen = v.tag; }); } 'ok'"
+        )
+        .expect("setup"),
+        "ok"
+    );
+    realm.vm.collect_garbage(&mut host);
+    assert_eq!(
+        eval_drain(
+            &mut realm,
+            &mut host,
+            "saved({ tag: 'young' }); saved({ tag: 'ignored' }); 'ok'"
+        )
+        .expect("resolve"),
+        "ok"
+    );
+    realm.vm.collect_garbage(&mut host);
+    assert_eq!(
+        eval_drain(
+            &mut realm,
+            &mut host,
+            "var gcRes = ''; new Promise(r => { const a = []; \
+             for (let i = 0; i < 4000; i++) a.push({ i }); r('afterGc'); }) \
+             .then(v => { gcRes = v; }); 'ok'"
+        )
+        .expect("gc"),
+        "ok"
+    );
+    assert_eq!(
+        eval_drain(
+            &mut realm,
+            &mut host,
+            "new Promise(() => { throw 'boom'; }); 'ok'"
+        )
+        .expect("throw"),
+        "ok"
+    );
+    assert_eq!(
+        eval_drain(&mut realm, &mut host, "seen + '|' + gcRes").expect("values"),
+        "young|afterGc"
+    );
+    assert_eq!(host.events.len(), 1);
+    assert_eq!(host.events[0].1, RejectionOp::Reject);
+}
+
+#[test]
+fn resolving_functions_work_in_every_closure_position_and_survive_gc() {
+    let mut realm = make_realm();
+    let mut host = RecordingHost::default();
+    let setup = r#"
+        var out = [];
+        function capture(label) {
+          var resolve;
+          var p = new Promise(function(r) { resolve = r; });
+          p.then(function(v) { out.push(label + ":" + String(v)); });
+          return resolve;
+        }
+        var getResolve = capture("getter");
+        var getterObject = {};
+        Object.defineProperty(getterObject, "value", {
+          get: getResolve, configurable: true
+        });
+        var getterValue = getterObject.value;
+        var iteratorResolve = capture("iterator");
+        var iteratorObject = {};
+        iteratorObject[Symbol.iterator] = iteratorResolve;
+        var iteratorValue = iteratorObject[Symbol.iterator]();
+        var bindResolve = capture("bind");
+        var boundResolve = bindResolve.bind(null, "bound");
+        var boundValue = boundResolve();
+        var forEachResolve = capture("forEach");
+        ["fe1", "fe2"].forEach(forEachResolve);
+        var sortResolve = capture("sort");
+        [2, 1].sort(sortResolve);
+        var proxyResolve = capture("proxy");
+        var proxyFunction = new Proxy(proxyResolve, {});
+        var proxyValue = proxyFunction("proxy");
+        var toStringResolve = capture("toString");
+        var toStringValue = Function.prototype.toString.call(toStringResolve);
+        var keptResolve = capture("kept");
+        var holders = [getResolve, iteratorResolve, bindResolve, forEachResolve,
+          sortResolve, proxyResolve, toStringResolve, keptResolve, getterObject,
+          iteratorObject, boundResolve, proxyFunction, toStringValue];
+        "ok";
+    "#;
+    assert_eq!(
+        eval_drain(&mut realm, &mut host, setup).expect("setup"),
+        "ok"
+    );
+    realm.vm.collect_garbage(&mut host);
+    realm.vm.collect_garbage(&mut host);
+    assert_eq!(
+        eval_drain(&mut realm, &mut host, "keptResolve('afterGc'); 'ok'").expect("kept"),
+        "ok"
+    );
+    let summary = eval_drain(
+        &mut realm,
+        &mut host,
+        r#"[out.filter(v => !v.startsWith("sort:")).join("|"),
+            (out.indexOf("sort:1") >= 0 || out.indexOf("sort:2") >= 0),
+            toStringValue === "function () { [native code] }",
+            getterValue === undefined && iteratorValue === undefined &&
+              boundValue === undefined && proxyValue === undefined].join("|")"#,
+    )
+    .expect("summary");
+    assert_eq!(
+        summary,
+        concat!(
+            "getter:undefined|iterator:undefined|bind:bound|forEach:fe1|proxy:proxy|",
+            "kept:afterGc|true|true|true"
+        )
+    );
+    assert!(host.events.is_empty());
+}

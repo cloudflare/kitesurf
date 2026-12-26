@@ -174,6 +174,9 @@ fn write_closed(vm: &mut Vm, raw: u32, value: Value) -> bool {
 fn closure_upvalue(vm: &Vm, frame_index: usize, index: usize) -> Option<UpvalId> {
     let frame = vm.frames.get(frame_index)?;
     let header = vm.heap.header(frame.closure());
+    if header.kind != ObjectKind::Closure {
+        return None;
+    }
     let raw = header.payload as u32;
     let list_id = if header.flags & FLAG_INLINE_UPVALS != 0 {
         UpvalListId::from_raw(raw)?

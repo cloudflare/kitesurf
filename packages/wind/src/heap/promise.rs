@@ -22,6 +22,8 @@ pub(crate) const PROMISE_INLINE_ELEMENT: u32 = 5;
 pub(crate) const PROMISE_INLINE_THEN_FULFILL: u32 = 6;
 pub(crate) const PROMISE_INLINE_THEN_REJECT: u32 = 7;
 pub(crate) const PROMISE_INLINE_AWAIT: u32 = 8;
+pub(crate) const SHORTCUT_PROMISE_RESOLVE: u32 = 0x108;
+pub(crate) const SHORTCUT_PROMISE_REJECT: u32 = 0x109;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum PromiseState {

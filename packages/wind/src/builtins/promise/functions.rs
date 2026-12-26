@@ -7,9 +7,10 @@
 
 use crate::builtins::{FLAG_NON_CONSTRUCTIBLE, Host, R, arg, err, sval, with_roots};
 use crate::error::ErrorKind;
+use crate::heap::promise::{SHORTCUT_PROMISE_REJECT, SHORTCUT_PROMISE_RESOLVE};
 use crate::heap::{
     ArenaMutFixed, FLAG_CALLABLE, FLAG_EXOTIC, NativeSlots, ObjHeader, ObjectKind, Reaction,
-    ReactionTarget, SlabClass, payload_index,
+    ReactionTarget, SlabClass, header::FLAG_INLINE_RESOLVING, payload_index,
 };
 use crate::value::{ObjectId, StringId, Value};
 use crate::vm::ops::to_string_value_with_host;
@@ -41,6 +42,42 @@ pub(super) fn alloc(vm: &mut Vm, slots: NativeSlots, length: i32) -> Value {
     Value::from_object(id)
 }
 
+pub(crate) fn alloc_resolving_inline(vm: &mut Vm, promise: ObjectId, rejects: bool) -> Value {
+    #[cfg(test)]
+    crate::counters::count(crate::counters::Event::StatefulFunction);
+    let shortcut = if rejects {
+        SHORTCUT_PROMISE_REJECT
+    } else {
+        SHORTCUT_PROMISE_RESOLVE
+    };
+    #[cfg(not(feature = "gc_zeal"))]
+    {
+        if let Some(shape) = vm.intrinsics.promise.function_shape {
+            let id = vm.heap.alloc_resolving_fn_fast(
+                shape,
+                vm.intrinsics.function_proto,
+                vm.intrinsics.promise.function_index,
+                promise,
+                shortcut,
+            );
+            return Value::from_object(id);
+        }
+    }
+    let mut header = ObjHeader::new(ObjectKind::NativeFn);
+    if let Some(shape) = vm.intrinsics.promise.function_shape {
+        header.shape = shape;
+    }
+    header.payload = u64::from(promise.raw()) | (u64::from(shortcut) << 32);
+    header.proto = vm.intrinsics.function_proto;
+    header.aux_u32 = vm.intrinsics.promise.function_index;
+    header.flags |= FLAG_CALLABLE | FLAG_NON_CONSTRUCTIBLE | FLAG_INLINE_RESOLVING;
+    let id = vm.rooted_alloc_object(SlabClass::Class1, header);
+    vm.heap.set_inline_primitive(id, 0, Value::from_i32(1));
+    vm.heap
+        .set_inline_value(id, 1, Value::from_string(StringId::EMPTY));
+    Value::from_object(id)
+}
+
 pub(super) fn slots_index(vm: &Vm, function: ObjectId) -> Option<u32> {
     let header = vm.heap.header(function);
     let stateful = header.kind == ObjectKind::NativeFn && header.flags & FLAG_EXOTIC != 0;
@@ -56,8 +93,19 @@ pub(super) fn slots(vm: &Vm, function: ObjectId) -> Option<NativeSlots> {
 /// other variants make much larger than these three fields.
 #[inline(always)]
 fn resolving_slots(vm: &Vm, function: ObjectId) -> Option<(ObjectId, u32, bool)> {
-    let index = slots_index(vm, function)?;
-    match vm.heap.native_slots.get_raw(index)? {
+    let &[payload, word] = vm.heap.cells.get(function.raw() as usize + 1)?;
+    if (word >> 16) & 0xFF != ObjectKind::NativeFn as u64 {
+        return None;
+    }
+    if (word as u16) & FLAG_INLINE_RESOLVING != 0 {
+        let promise = ObjectId::from_raw(payload as u32)?;
+        let rejects = (payload >> 32) as u32 == SHORTCUT_PROMISE_REJECT;
+        return Some((promise, 0, rejects));
+    }
+    if (word as u16) & FLAG_EXOTIC == 0 {
+        return None;
+    }
+    match vm.heap.native_slots.get_raw(payload as u32)? {
         NativeSlots::Resolving {
             promise,
             uses,
@@ -88,6 +136,9 @@ fn call_resolving(
     rejects: bool,
     value: Value,
 ) -> R<Value> {
+    if !rejects && uses == 0 && state::try_resolve_inline_fast(vm, host, promise, value) {
+        return Ok(Value::UNDEFINED);
+    }
     if !state::use_resolving_functions(vm, promise, uses) {
         return Ok(Value::UNDEFINED);
     }
@@ -97,6 +148,44 @@ fn call_resolving(
         state::resolve_promise(vm, host, promise, value);
     }
     Ok(Value::UNDEFINED)
+}
+
+/// Resolves an inline resolving function directly from `call_known_slot`.
+/// Returns `Value::EMPTY` for `reject`, thenables, proxies, or getters to run the full path.
+#[inline(never)]
+pub(crate) fn call_resolving_shortcut(
+    vm: &mut Vm,
+    host: Host<'_>,
+    arg_window: usize,
+    value: Value,
+    rejects: bool,
+) -> u64 {
+    let Some(callee) = vm.regs.get(arg_window).copied().and_then(Value::as_object) else {
+        return Value::EMPTY.to_bits();
+    };
+    let Some(&[payload, word]) = vm.heap.cells.get(callee.raw() as usize + 1) else {
+        return Value::EMPTY.to_bits();
+    };
+    if (word >> 16) & 0xFF != ObjectKind::NativeFn as u64
+        || (word as u16) & FLAG_INLINE_RESOLVING == 0
+    {
+        return Value::EMPTY.to_bits();
+    }
+    let Some(promise) = ObjectId::from_raw(payload as u32) else {
+        return Value::EMPTY.to_bits();
+    };
+    if rejects {
+        return if state::is_already_resolved_at_zero(vm, promise) {
+            Value::UNDEFINED.to_bits()
+        } else {
+            Value::EMPTY.to_bits()
+        };
+    }
+    if state::try_resolve_inline_fast(vm, host, promise, value) {
+        Value::UNDEFINED.to_bits()
+    } else {
+        Value::EMPTY.to_bits()
+    }
 }
 
 pub(crate) fn call(vm: &mut Vm, host: Host<'_>, function: ObjectId, args: &[Value]) -> R<Value> {
