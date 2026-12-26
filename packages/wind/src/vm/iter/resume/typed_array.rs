@@ -3,14 +3,18 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! In-loop `ArrayIterator` step for dense local fixed-length `TypedArray`s.
-//! Falls back to `exec_ext` on detach, resize, external buffers, or exhaustion.
+//! Falls back to `exec_ext` on detach, resize, external buffers, or bad iterator state.
 
 use crate::heap::ObjectKind;
 use crate::value::{ObjectId, Value};
 use crate::vm::{Vm, sign_extend_24};
 
 #[inline(always)]
-fn read_dense_typed_elem(bytes: &[u8], kind: u8, index: usize) -> Option<Value> {
+pub(in crate::vm::iter) fn read_dense_typed_elem(
+    bytes: &[u8],
+    kind: u8,
+    index: usize,
+) -> Option<Value> {
     match kind {
         crate::realm::TYPED_UINT8 | crate::realm::TYPED_UINT8_CLAMPED => {
             bytes.get(index).map(|&b| Value::from_i32(i32::from(b)))
@@ -53,9 +57,16 @@ fn read_dense_typed_elem(bytes: &[u8], kind: u8, index: usize) -> Option<Value> 
 }
 
 /// Steps an untouched value `ArrayIterator` over a dense local fixed-length `TypedArray`.
-/// Detached, resized, external, BigInt, non-value, or exhausted iterators return `-1`.
+/// Detached, resized, external, BigInt, or non-value iterators return `-1`.
 #[inline(never)]
-pub(super) fn step(vm: &mut Vm, base: usize, iter_id: ObjectId, val_reg: u8, payload: u32) -> i32 {
+pub(super) fn step(
+    vm: &mut Vm,
+    base: usize,
+    iter: usize,
+    iter_id: ObjectId,
+    val_reg: u8,
+    payload: u32,
+) -> i32 {
     if Some(vm.heap.header(iter_id).shape) != vm.intrinsics.array_iterator_shape {
         return -1;
     }
@@ -74,26 +85,35 @@ pub(super) fn step(vm: &mut Vm, base: usize, iter_id: ObjectId, val_reg: u8, pay
         return -1;
     }
     let fast = (header.payload >> 32) as u32;
-    if fast == 0 {
+    if fast == 0 || (fast & 0xF) as u8 > crate::realm::TYPED_FLOAT64 {
         return -1;
     }
     let Some(bytes) = vm.heap.array_buffers.bytes_raw(fast >> 4) else {
         return -1;
     };
-    let Some(value) = read_dense_typed_elem(bytes, (fast & 0xF) as u8, index as usize) else {
-        return -1;
-    };
-    let step = 2 + sign_extend_24(payload) as i32 + ((payload >> 24) & 1) as i32;
-    if step <= 0 {
+    let base_delta = 2 + sign_extend_24(payload) as i32;
+    let val_slot = base + usize::from(val_reg);
+    if base_delta <= 0 || iter + 2 >= vm.regs.len() || val_slot >= vm.regs.len() {
         return -1;
     }
-    let Some(slot) = vm.regs.get_mut(base + usize::from(val_reg)) else {
-        return -1;
-    };
-    vm.heap
-        .set_inline_value(iter_id, 1, Value::from_i32(index + 1));
-    *slot = value;
-    step
+    match read_dense_typed_elem(bytes, (fast & 0xF) as u8, index as usize) {
+        Some(value) => {
+            let step = base_delta + ((payload >> 24) & 1) as i32;
+            if step <= 0 {
+                return -1;
+            }
+            vm.heap
+                .set_inline_primitive(iter_id, 1, Value::from_i32(index + 1));
+            vm.regs[val_slot] = value;
+            step
+        }
+        None => {
+            vm.heap.set_inline_primitive(iter_id, 0, Value::UNDEFINED);
+            vm.regs[val_slot] = Value::UNDEFINED;
+            vm.regs[iter + 2] = Value::TRUE;
+            base_delta
+        }
+    }
 }
 
 #[cfg(test)]

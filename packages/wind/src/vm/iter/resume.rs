@@ -20,7 +20,7 @@ use crate::vm::{
 
 mod object;
 mod parked;
-mod typed_array;
+pub(super) mod typed_array;
 use object::save_values;
 pub(crate) use object::step_object_iter;
 pub(crate) use parked::{

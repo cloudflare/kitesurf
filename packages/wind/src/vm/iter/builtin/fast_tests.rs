@@ -2,7 +2,10 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use super::{GENERATOR_RETURN_INTACT, STRING_INTACT};
+use super::{
+    ARRAY_ITER_SELF_INTACT, GENERATOR_RETURN_INTACT, MAP_ITER_SELF_INTACT, SET_ITER_SELF_INTACT,
+    STRING_INTACT, TYPED_ARRAY_INTACT,
+};
 use crate::{DefaultHost, Engine, eval_fresh};
 
 #[test]
@@ -321,5 +324,452 @@ fn loops_over_array_iterators_walk_each_kind_and_holes() {
     assert_eq!(
         eval_fresh(script).expect("array iterators"),
         "0a1b2c|1021|012:abc|1NaN5|1:b|0a!1b!2c!"
+    );
+}
+
+#[test]
+fn builtin_iterator_loops_and_flag_invalidation() {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "for (const x of [1].values()) {} \
+             for (const x of new Map([[1, 2]]).keys()) {} \
+             for (const x of new Set([1]).values()) {} \
+             for (const x of new Uint8Array([1])) {}",
+        )
+        .expect("warm iterator flags");
+    let all =
+        ARRAY_ITER_SELF_INTACT | MAP_ITER_SELF_INTACT | SET_ITER_SELF_INTACT | TYPED_ARRAY_INTACT;
+    let flags = |engine: &Engine| {
+        engine
+            .realm()
+            .vm
+            .array_iteration
+            .map(|(.., flags)| flags)
+            .unwrap_or(0)
+    };
+    assert_eq!(flags(&engine) & all, all);
+    let script = r#"
+(() => {
+  const out = [];
+  const list = ["a", "b", "c"];
+  const keys = []; for (const k of list.keys()) keys.push(k);
+  const vals = []; for (const v of list.values()) vals.push(v);
+  const ents = []; for (const [i, v] of list.entries()) ents.push(i + ":" + v);
+  out.push(keys.join(",") + ";" + vals.join(",") + ";" + ents.join(","));
+  const hole = new Array(3);
+  hole[1] = "mid";
+  const hkeys = []; for (const k of hole.keys()) hkeys.push(k);
+  const hvals = []; for (const v of hole.values()) hvals.push(String(v));
+  out.push(hkeys.join(",") + ";" + hvals.join(","));
+  const shrink = [10, 20, 30];
+  const shrunk = [];
+  for (const v of shrink.values()) {
+    shrunk.push(v);
+    if (v === 10) shrink.length = 2;
+  }
+  const ex = [1, 2].values();
+  const exFirst = []; for (const v of ex) exFirst.push(v);
+  const exSecond = []; for (const v of ex) exSecond.push(v);
+  out.push(shrunk.join(",") + ";" + exFirst.join(",") + ";" + exSecond.join(","));
+  const map = new Map([["x", 1], ["y", 2], ["z", 3]]);
+  const direct = [];
+  for (const [k, v] of map) direct.push(k + "=" + v);
+  const mkeys = []; for (const k of map.keys()) mkeys.push(k);
+  const mvals = []; for (const v of map.values()) mvals.push(v);
+  const ments = []; for (const [k, v] of map.entries()) ments.push(k + ":" + v);
+  const mid = [];
+  for (const [k, v] of map) {
+    mid.push(k);
+    if (k === "x") { map.delete("y"); map.set("w", 4); }
+  }
+  const mk = map.keys();
+  const mkFirst = []; for (const k of mk) mkFirst.push(k);
+  const mkSecond = []; for (const k of mk) mkSecond.push(k);
+  out.push([direct.join(","), mkeys.join(","), mvals.join(","), ments.join(","),
+    mid.join(","), mkFirst.join(","), mkSecond.join(",")].join(";"));
+  const set = new Set(["p", "q", "r"]);
+  const svals = []; for (const v of set.values()) svals.push(v);
+  const sents = []; for (const [a, b] of set.entries()) sents.push(a + ":" + b);
+  const smid = [];
+  for (const v of set.values()) {
+    smid.push(v);
+    if (v === "p") { set.delete("q"); set.add("t"); }
+  }
+  const sv = set.values();
+  const svFirst = []; for (const v of sv) svFirst.push(v);
+  const svSecond = []; for (const v of sv) svSecond.push(v);
+  out.push([svals.join(","), sents.join(","), smid.join(","),
+    svFirst.join(","), svSecond.join(",")].join(";"));
+  const ownMap = map.keys();
+  let ownMapCalls = 0;
+  ownMap.next = () => ownMapCalls++ < 1
+    ? { value: "own0", done: false }
+    : { value: undefined, done: true };
+  const om = []; for (const v of ownMap) om.push(v);
+  const ownSet = set.values();
+  let ownSetCalls = 0;
+  ownSet.next = () => ownSetCalls++ < 1
+    ? { value: "sown0", done: false }
+    : { value: undefined, done: true };
+  const os = []; for (const v of ownSet) os.push(v);
+  let mapErr = "";
+  try {
+    Object.getPrototypeOf(new Map().keys()).next.call([1]);
+  } catch (e) { mapErr = e.name; }
+  let setErr = "";
+  try {
+    Object.getPrototypeOf(new Set().values()).next.call([1]);
+  } catch (e) { setErr = e.name; }
+  out.push([om.join(","), os.join(","), mapErr, setErr].join(";"));
+  return out.join(" | ");
+})()
+"#;
+    assert_eq!(
+        eval_fresh(script).expect("builtin iterator loops"),
+        "0,1,2;a,b,c;0:a,1:b,2:c | 0,1,2;undefined,mid,undefined | 10,20;1,2; | \
+         x=1,y=2,z=3;x,y,z;1,2,3;x:1,y:2,z:3;x,z,w;x,z,w; | \
+         p,q,r;p:p,q:q,r:r;p,r,t;p,r,t; | own0;sown0;TypeError;TypeError"
+    );
+    engine
+        .eval_script(
+            "var arrIterProto = Object.getPrototypeOf([].values()); \
+             var savedArrIterSelf = arrIterProto[Symbol.iterator]; \
+             arrIterProto[Symbol.iterator] = function () { \
+               let i = 0; \
+               return { next() { return i < 1 \
+                 ? { value: 'ai' + i++, done: false } \
+                 : { value: undefined, done: true }; } }; \
+             };",
+        )
+        .expect("patch array iterator self");
+    assert_eq!(
+        engine
+            .eval_script(
+                "(() => { let r = ''; for (const x of [1, 2].values()) r += x; return r })()",
+            )
+            .expect("array iterator self loop"),
+        "ai0"
+    );
+    assert_eq!(flags(&engine) & ARRAY_ITER_SELF_INTACT, 0);
+    engine
+        .eval_script("arrIterProto[Symbol.iterator] = savedArrIterSelf;")
+        .expect("restore array iterator self");
+    assert_eq!(
+        engine
+            .eval_script(
+                "(() => { let r = ''; for (const x of [1, 2].values()) r += x; return r })()",
+            )
+            .expect("array iterator restored loop"),
+        "12"
+    );
+    assert_ne!(flags(&engine) & ARRAY_ITER_SELF_INTACT, 0);
+    engine
+        .eval_script(
+            "Uint8Array.prototype[Symbol.iterator] = function () { \
+               let i = 0; \
+               return { next() { return i++ < 1 \
+                 ? { value: 77, done: false } \
+                 : { value: undefined, done: true }; } }; \
+             };",
+        )
+        .expect("patch typed array iterator");
+    assert_eq!(
+        engine
+            .eval_script(
+                "(() => { let r = ''; for (const x of new Uint8Array([1, 2])) r += x; return r })()",
+            )
+            .expect("typed array patched loop"),
+        "77"
+    );
+    assert_eq!(flags(&engine) & TYPED_ARRAY_INTACT, 0);
+    engine
+        .eval_script("delete Uint8Array.prototype[Symbol.iterator];")
+        .expect("restore typed array iterator");
+    assert_eq!(
+        engine
+            .eval_script(
+                "(() => { let r = ''; for (const x of new Uint8Array([1, 2])) r += x; return r })()",
+            )
+            .expect("typed array restored loop"),
+        "12"
+    );
+    assert_ne!(flags(&engine) & TYPED_ARRAY_INTACT, 0);
+    engine
+        .eval_script(
+            "var mapIterProto = Object.getPrototypeOf(new Map().keys()); \
+             var savedMapNext = mapIterProto.next; \
+             mapIterProto.next = function () { return { value: undefined, done: true }; };",
+        )
+        .expect("patch map iterator next");
+    assert_eq!(
+        engine
+            .eval_script(
+                "(() => { let n = 0; for (const x of new Map([[1, 2]]).keys()) n++; return String(n) })()",
+            )
+            .expect("map iterator next loop"),
+        "0"
+    );
+    assert_eq!(flags(&engine) & MAP_ITER_SELF_INTACT, 0);
+    engine
+        .eval_script("mapIterProto.next = savedMapNext;")
+        .expect("restore map iterator next");
+    assert_eq!(
+        engine
+            .eval_script(
+                "(() => { let r = ''; for (const x of new Map([[1, 2]]).keys()) r += x; return r })()",
+            )
+            .expect("map iterator restored loop"),
+        "1"
+    );
+    assert_ne!(flags(&engine) & MAP_ITER_SELF_INTACT, 0);
+    engine
+        .eval_script(
+            "var setIterProto = Object.getPrototypeOf(new Set().values()); \
+             var savedSetNext = setIterProto.next; \
+             setIterProto.next = function () { return { value: undefined, done: true }; };",
+        )
+        .expect("patch set iterator next");
+    assert_eq!(
+        engine
+            .eval_script(
+                "(() => { let n = 0; for (const x of new Set([1]).values()) n++; return String(n) })()",
+            )
+            .expect("set iterator next loop"),
+        "0"
+    );
+    assert_eq!(flags(&engine) & SET_ITER_SELF_INTACT, 0);
+    engine
+        .eval_script("setIterProto.next = savedSetNext;")
+        .expect("restore set iterator next");
+    assert_eq!(
+        engine
+            .eval_script(
+                "(() => { let r = ''; for (const x of new Set([1]).values()) r += x; return r })()",
+            )
+            .expect("set iterator restored loop"),
+        "1"
+    );
+    assert_ne!(flags(&engine) & SET_ITER_SELF_INTACT, 0);
+    engine
+        .eval_script(
+            "var iterProto = Object.getPrototypeOf(Object.getPrototypeOf(new Map().keys())); \
+             var savedIterSelf = iterProto[Symbol.iterator]; \
+             iterProto[Symbol.iterator] = function () { \
+               let i = 0; \
+               return { next() { return i < 1 \
+                 ? { value: 'it' + i++, done: false } \
+                 : { value: undefined, done: true }; } }; \
+             };",
+        )
+        .expect("patch iterator prototype self");
+    assert_eq!(
+        engine
+            .eval_script(
+                "(() => { let a = ''; for (const x of new Map([[1, 2]]).keys()) a += x; \
+                 let b = ''; for (const x of new Set([1]).values()) b += x; \
+                 return a + '|' + b })()",
+            )
+            .expect("iterator prototype self loops"),
+        "it0|it0"
+    );
+    let both = MAP_ITER_SELF_INTACT | SET_ITER_SELF_INTACT;
+    assert_eq!(flags(&engine) & both, 0);
+    engine
+        .eval_script("iterProto[Symbol.iterator] = savedIterSelf;")
+        .expect("restore iterator prototype self");
+    assert_eq!(
+        engine
+            .eval_script(
+                "(() => { let a = ''; for (const x of new Map([[1, 2]]).keys()) a += x; \
+                 let b = ''; for (const x of new Set([1]).values()) b += x; \
+                 return a + '|' + b })()",
+            )
+            .expect("iterator prototype restored loops"),
+        "1|1"
+    );
+    assert_eq!(flags(&engine) & both, both);
+}
+
+#[test]
+fn typed_array_cursor_detach_and_early_close() {
+    let script = r#"
+(() => {
+  const out = [];
+  const vals = [];
+  const arrays = [
+    new Uint8Array([3, 7, 11]),
+    new Int16Array([-5, 12]),
+    new Float64Array([-0, 2.5]),
+    new Uint8Array(0),
+    new Uint8Array([1, 2, 3, 4]).subarray(1, 3),
+  ];
+  for (const ta of arrays) {
+    for (const v of ta) vals.push(Object.is(v, -0) ? "-0" : String(v));
+  }
+  let dvErr = "";
+  try {
+    for (const v of new DataView(new ArrayBuffer(4))) {}
+  } catch (e) { dvErr = e.name; }
+  out.push(vals.join(",") + ";" + dvErr);
+  const buf1 = new ArrayBuffer(4);
+  const u1 = new Uint8Array(buf1);
+  u1.set([1, 2, 3, 4]);
+  buf1.transfer();
+  let before = 0;
+  let beforeErr = "";
+  try {
+    for (const x of u1) before++;
+  } catch (e) { beforeErr = e.name; }
+  if (before !== 0) throw new Error("iterated detached");
+  const buf2 = new ArrayBuffer(4);
+  const u2 = new Uint8Array(buf2);
+  u2.set([10, 20, 30, 40]);
+  const last = [];
+  let lastErr = "";
+  try {
+    for (const x of u2) {
+      last.push(x);
+      if (x === 40) buf2.transfer();
+    }
+  } catch (e) { lastErr = e.name; }
+  out.push(beforeErr + ";" + last.join(",") + "," + lastErr);
+  const u3 = new Uint8Array([1, 2]);
+  const proto = Object.getPrototypeOf([].values());
+  const saved = proto.return;
+  let closed = 0;
+  const got = [];
+  try {
+    for (const x of u3) {
+      got.push(x);
+      if (x === 2) {
+        proto.return = function () { closed++; return {}; };
+        break;
+      }
+    }
+  } finally {
+    if (saved === undefined) delete proto.return;
+    else proto.return = saved;
+  }
+  out.push(got.join(",") + ":" + closed);
+  return out.join(" | ");
+})()
+"#;
+    assert_eq!(
+        eval_fresh(script).expect("typed array cursor"),
+        "3,7,11,-5,12,-0,2.5,2,3;TypeError | \
+         TypeError;10,20,30,40,TypeError | 1,2:1"
+    );
+}
+
+#[test]
+fn arguments_cursor_mutations_getters_and_fallbacks() {
+    let script = r#"
+(() => {
+  const out = [];
+  function sum() {
+    let s = 0;
+    for (const x of arguments) s += x;
+    return s;
+  }
+  out.push([sum(), sum(1, 2, 3, 4)].join(","));
+  function shrink() {
+    const r = [];
+    for (const x of arguments) {
+      r.push(x);
+      if (x === 2) arguments.length = 2;
+    }
+    return r.join(",");
+  }
+  out.push(shrink(1, 2, 3, 4));
+  function del() {
+    const r = [];
+    for (const x of arguments) {
+      r.push(x === undefined ? "undefined" : String(x));
+      if (r.length === 2) delete arguments[2];
+    }
+    return r.join(",");
+  }
+  out.push(del(1, 2, 3, 4));
+  function lenGetter() {
+    let gets = 0;
+    const r = [];
+    for (const x of arguments) {
+      r.push(x);
+      if (x === 2) {
+        Object.defineProperty(arguments, "length", { get() { gets++; return 2; } });
+      }
+    }
+    if (gets < 1) throw new Error("length getter not called");
+    return r.join(",") + ":" + arguments.length;
+  }
+  out.push(lenGetter(1, 2, 3, 4));
+  function idxGetter() {
+    const r = [];
+    for (const x of arguments) {
+      r.push(x);
+      if (x === 2) {
+        Object.defineProperty(arguments, "2", { get() { return 99; } });
+      }
+    }
+    return r.join(",");
+  }
+  out.push(idxGetter(1, 2, 3, 4));
+  function replaceIter() {
+    arguments[Symbol.iterator] = function* () { yield 50; yield 51; };
+    const r = [];
+    for (const x of arguments) r.push(x);
+    return r.join(",");
+  }
+  out.push(replaceIter(1, 2));
+  function closeArgs() {
+    const proto = Object.getPrototypeOf([].values());
+    const saved = proto.return;
+    let closed = 0;
+    const r = [];
+    try {
+      for (const x of arguments) {
+        r.push(x);
+        if (x === 2) {
+          proto.return = function () { closed++; return {}; };
+          break;
+        }
+      }
+    } finally {
+      if (saved === undefined) delete proto.return;
+      else proto.return = saved;
+    }
+    return r.join(",") + ":" + closed;
+  }
+  out.push(closeArgs(1, 2, 3));
+  function mapped(a, b) {
+    a = 70;
+    const r = [];
+    for (const x of arguments) r.push(x);
+    return r.join(",");
+  }
+  out.push(mapped(1, 2));
+  function strictArgs(a, b, c) {
+    "use strict";
+    const r = [];
+    for (const x of arguments) r.push(x);
+    return r.join(",");
+  }
+  out.push(strictArgs(5, 6, 7));
+  const tricky = {
+    length: 2,
+    get 0() { return 88; },
+    [Symbol.iterator]: Array.prototype.values,
+  };
+  tricky[1] = 44;
+  const tr = [];
+  for (const x of tricky) tr.push(x);
+  out.push(tr.join(","));
+  return out.join(" | ");
+})()
+"#;
+    assert_eq!(
+        eval_fresh(script).expect("arguments cursor"),
+        "0,10 | 1,2 | 1,2,undefined,4 | 1,2:2 | 1,2,99,4 | 50,51 | 1,2:1 | 70,2 | 5,6,7 | 88,44"
     );
 }

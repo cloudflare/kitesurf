@@ -42,8 +42,8 @@ pub(super) const ACCESSOR_FLAGS: PropertyFlags =
 pub(crate) const MAP_KEYS: u32 = 0x4b53_6301;
 pub(crate) const MAP_VALUES: u32 = 0x4b53_6302;
 pub(crate) const MAP_ENTRIES: u32 = 0x4b53_6303;
-pub(super) const SET_VALUES: u32 = 0x4b53_6304;
-pub(super) const SET_ENTRIES: u32 = 0x4b53_6305;
+pub(crate) const SET_VALUES: u32 = 0x4b53_6304;
+pub(crate) const SET_ENTRIES: u32 = 0x4b53_6305;
 
 pub(super) fn bool_value(flag: bool) -> Value {
     if flag { TRUE } else { FALSE }

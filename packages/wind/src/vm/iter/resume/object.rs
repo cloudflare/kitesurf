@@ -2,12 +2,13 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use super::super::array_from_values;
 use super::super::builtin;
 use super::*;
 use super::parked;
 use super::parked::loop_consumer;
 use super::typed_array;
+use crate::builtins::collections;
+use crate::builtins::collections::weak;
 
 #[inline(never)]
 pub(crate) fn step_object_iter(vm: &mut Vm, word: u32, payload: u32, instr_pc: u32) -> i32 {
@@ -33,70 +34,210 @@ pub(crate) fn step_object_iter(vm: &mut Vm, word: u32, payload: u32, instr_pc: u
             return -1;
         }
         if next_id.is_some() && next_id == vm.intrinsics.array_iterator.next {
-            if let Some(step) = step_array_iterator(vm, id, base, arg0, payload) {
-                return step;
-            }
-            return typed_array::step(vm, base, id, arg0 as u8, payload);
+            return step_array_iter_obj(vm, id, base, iter, arg0, payload);
         }
-        return if !is_builtin_next(vm, next_id) { 2 } else { -1 };
+        if next_id.is_some() && next_id == vm.intrinsics.map_iterator.next {
+            return step_collection_iterator(vm, id, base, iter, arg0, payload, true);
+        }
+        if next_id.is_some() && next_id == vm.intrinsics.set_iterator.next {
+            return step_collection_iterator(vm, id, base, iter, arg0, payload, false);
+        }
+        return 2;
     }
     match iterator.as_i32().filter(|&p| p < 0) {
-        Some(pos) => builtin::step_set_iter(vm, base, iter, arg0, payload, next, (!pos) as u64),
+        Some(pos) => builtin::step_cursor_iter(vm, base, iter, arg0, payload, next, (!pos) as u64),
         None => -1,
     }
 }
 
-/// Steps an unchanged array iterator over a dense array from the loop, without `exec_ext`.
-/// Returns `None` for any other iterator, a hole, or an end that needs the general path.
+/// Steps an unchanged array iterator over a dense array or typed array from the loop.
+/// Returns `-1` for any other iterator, a hole, or an end that needs the general path.
 #[inline(never)]
-fn step_array_iterator(
+fn step_array_iter_obj(
     vm: &mut Vm,
     id: ObjectId,
     base: usize,
+    iter: usize,
     arg0: u16,
     payload: u32,
-) -> Option<i32> {
+) -> i32 {
     if Some(vm.heap.header(id).shape) != vm.intrinsics.array_iterator_shape {
-        return None;
+        return -1;
     }
-    // The three fields of an array iterator: target, index and kind.
-    let target = vm.heap.inline_value(id, 0).as_object()?;
-    let index = vm.heap.inline_value(id, 1).as_i32()?;
-    let kind = vm.heap.inline_value(id, 2).as_i32()?;
     let val_slot = base + usize::from(arg0 as u8);
-    let step = 2 + crate::vm::sign_extend_24(payload) as i32 + ((payload >> 24) & 1) as i32;
-    if index == i32::MAX
-        || vm.heap.kind_of(target) != ObjectKind::Array
-        || val_slot >= vm.regs.len()
-        || step <= 0
-    {
-        return None;
+    let base_delta = 2 + crate::vm::sign_extend_24(payload) as i32;
+    if base_delta <= 0 || iter + 2 >= vm.regs.len() || val_slot >= vm.regs.len() {
+        return -1;
     }
-    let element = vm
-        .heap
-        .elements_of(target)
-        .and_then(|elements| vm.heap.elements.get_elem(elements, index as u32))
-        .filter(|value| !value.is_empty())?;
-    let item = match kind {
-        0 => Value::from_i32(index),
-        1 => element,
-        _ => array_from_values(vm, &[Value::from_i32(index), element]),
+    let target = vm.heap.inline_value(id, 0);
+    if target.is_undefined() {
+        vm.regs[val_slot] = Value::UNDEFINED;
+        vm.regs[iter + 2] = Value::TRUE;
+        return base_delta;
+    }
+    let Some(target_id) = target.as_object() else {
+        return -1;
     };
-    vm.heap.set_inline_value(id, 1, Value::from_i32(index + 1));
-    vm.regs[val_slot] = item;
-    Some(step)
+    match vm.heap.kind_of(target_id) {
+        ObjectKind::Array => {
+            step_dense_array_iterator(vm, id, target_id, iter, val_slot, base_delta, payload)
+        }
+        ObjectKind::TypedArray => typed_array::step(vm, base, iter, id, arg0 as u8, payload),
+        _ => -1,
+    }
 }
 
 #[inline(always)]
-fn is_builtin_next(vm: &Vm, next: Option<ObjectId>) -> bool {
-    let Some(id) = next else {
-        return false;
+fn step_dense_array_iterator(
+    vm: &mut Vm,
+    id: ObjectId,
+    target_id: ObjectId,
+    iter: usize,
+    val_slot: usize,
+    base_delta: i32,
+    payload: u32,
+) -> i32 {
+    let Some(index) = vm.heap.inline_value(id, 1).as_i32() else {
+        return -1;
     };
-    let intrinsics = &vm.intrinsics;
-    Some(id) == intrinsics.array_iterator.next
-        || Some(id) == intrinsics.map_iterator.next
-        || Some(id) == intrinsics.set_iterator.next
-        || Some(id) == intrinsics.generator.next
+    let Some(kind) = vm.heap.inline_value(id, 2).as_i32() else {
+        return -1;
+    };
+    if index < 0 || index == i32::MAX {
+        return -1;
+    }
+    let header = vm.heap.header(target_id);
+    if header.shape != ShapeId::DENSE_ARRAY {
+        return -1;
+    }
+    let elements = match header.elements {
+        Some(eid) => vm.heap.elements.get(eid),
+        None => None,
+    };
+    let (element, len) = match elements {
+        Some(ElementsKind::PackedI32(data)) => {
+            let item = data.get(index as usize).map(|&v| Value::from_i32(v));
+            (item, data.len() as u32)
+        }
+        Some(ElementsKind::PackedF64(data)) => {
+            let item = data.get(index as usize).map(|&v| Value::from_f64(v));
+            (item, data.len() as u32)
+        }
+        Some(ElementsKind::PackedValues(data)) => {
+            let item = data.get(index as usize).copied().filter(|v| !v.is_empty());
+            (item, data.len() as u32)
+        }
+        Some(ElementsKind::InlineI32 { len, data }) => {
+            let item = ElementsKind::inline_i32_slice(*len, data)
+                .get(index as usize)
+                .map(|&v| Value::from_i32(v));
+            (item, u32::from(*len))
+        }
+        Some(ElementsKind::InlineValue(value)) => {
+            let item = (index == 0 && !value.is_empty()).then_some(*value);
+            (item, 1)
+        }
+        Some(ElementsKind::Sparse(_)) => return -1,
+        Some(ElementsKind::Empty) | None => (None, 0),
+    };
+    if index as u32 >= len {
+        vm.heap.set_inline_primitive(id, 0, Value::UNDEFINED);
+        vm.regs[val_slot] = Value::UNDEFINED;
+        vm.regs[iter + 2] = Value::TRUE;
+        return base_delta;
+    }
+    let item = match kind {
+        0 => Value::from_i32(index),
+        1 => match element {
+            Some(value) => value,
+            None => return -1,
+        },
+        2 => match element {
+            Some(value) => builtin::pair_array(vm, Value::from_i32(index), value),
+            None => return -1,
+        },
+        _ => return -1,
+    };
+    let step = base_delta + ((payload >> 24) & 1) as i32;
+    if step <= 0 {
+        return -1;
+    }
+    vm.heap
+        .set_inline_primitive(id, 1, Value::from_i32(index + 1));
+    vm.regs[val_slot] = item;
+    step
+}
+
+#[inline(never)]
+fn step_collection_iterator(
+    vm: &mut Vm,
+    id: ObjectId,
+    base: usize,
+    iter: usize,
+    arg0: u16,
+    payload: u32,
+    is_map: bool,
+) -> i32 {
+    let header = vm.heap.header(id);
+    if header.kind != ObjectKind::Ordinary {
+        return -1;
+    }
+    let kind = header.aux_u32;
+    let in_range = if is_map {
+        (weak::MAP_KEYS..=weak::MAP_ENTRIES).contains(&kind)
+    } else {
+        (weak::SET_VALUES..=weak::SET_ENTRIES).contains(&kind)
+    };
+    if !in_range {
+        return -1;
+    }
+    let val_slot = base + usize::from(arg0 as u8);
+    let base_delta = 2 + crate::vm::sign_extend_24(payload) as i32;
+    if base_delta <= 0 || iter + 2 >= vm.regs.len() || val_slot >= vm.regs.len() {
+        return -1;
+    }
+    let position = vm.heap.inline_value(id, 1);
+    let mut cursor = if let Some(i) = position.as_i32() {
+        i as u64
+    } else if position.is_f64() {
+        position.as_f64_unchecked() as u64
+    } else {
+        vm.regs[val_slot] = Value::UNDEFINED;
+        vm.regs[iter + 2] = Value::TRUE;
+        return base_delta;
+    };
+    let Some(target) = vm.heap.inline_value(id, 0).as_object() else {
+        return -1;
+    };
+    let table_payload = vm.heap.header(target).payload as u32;
+    let item = if is_map {
+        collections::keyed::next_entry::<(Value, Value)>(vm, table_payload, &mut cursor).map(
+            |(key, val)| match kind {
+                weak::MAP_KEYS => key,
+                weak::MAP_VALUES => val,
+                _ => builtin::pair_array(vm, key, val),
+            },
+        )
+    } else {
+        collections::keyed::next_entry::<Value>(vm, table_payload, &mut cursor).map(|val| {
+            if kind == weak::SET_VALUES {
+                val
+            } else {
+                builtin::pair_array(vm, val, val)
+            }
+        })
+    };
+    let Some(item) = item else {
+        vm.heap.set_inline_primitive(id, 1, Value::UNDEFINED);
+        vm.regs[val_slot] = Value::UNDEFINED;
+        vm.regs[iter + 2] = Value::TRUE;
+        return base_delta;
+    };
+    let next_pos =
+        i32::try_from(cursor).map_or_else(|_| Value::from_f64(cursor as f64), Value::from_i32);
+    vm.heap.set_inline_primitive(id, 1, next_pos);
+    vm.regs[val_slot] = item;
+    base_delta + ((payload >> 24) & 1) as i32
 }
 
 /// Copies registers into `saved` while checking for GC-managed tags so LLVM keeps an inline
