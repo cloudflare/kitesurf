@@ -311,7 +311,7 @@ properties! {
     PaddingRight "padding-right" false LengthPct;
     PaddingTop "padding-top" false LengthPct;
     Page "page" false Ext;
-    PageOrientation "page-orientation" false Ext;
+    PageOrientation "page-orientation" false Pending;
     PaintOrder "paint-order" true Ext;
     Perspective "perspective" false Ext;
     PerspectiveOrigin "perspective-origin" false Ext;
@@ -343,7 +343,7 @@ properties! {
     ShapeMargin "shape-margin" false Ext;
     ShapeOutside "shape-outside" false Pending;
     ShapeRendering "shape-rendering" true Ext;
-    Size "size" false Ext;
+    Size "size" false Pending;
     StopColor "stop-color" false Ext;
     StopOpacity "stop-opacity" false Ext;
     Stroke "stroke" true Ext;
@@ -361,8 +361,8 @@ properties! {
     TextAlignLast "text-align-last" true Ext;
     TextAnchor "text-anchor" true Ext;
     TextAutospace "text-autospace" true Ext;
-    TextBoxEdge "text-box-edge" true Ext;
-    TextBoxTrim "text-box-trim" false Ext;
+    TextBoxEdge "text-box-edge" true Pending;
+    TextBoxTrim "text-box-trim" false Pending;
     TextCombineUpright "text-combine-upright" true Ext;
     TextDecorationColor "text-decoration-color" false Color;
     TextDecorationInset "text-decoration-inset" false Ext;

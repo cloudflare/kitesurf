@@ -14,26 +14,6 @@ use crate::properties::PropertyId;
 /// Maximum items in one space-separated list value.
 const MAX_ITEMS: usize = 64;
 
-/// PaperSize names and edges from values/generics/page.rs.
-const PAPER_NAMES: &[&str] = &[
-    "a5", "a4", "a3", "b5", "b4", "jis-b5", "jis-b4", "letter", "legal", "ledger",
-];
-const ORIENTATION_NAMES: &[&str] = &["portrait", "landscape"];
-const PX_PER_IN: f32 = 96.0;
-const PX_PER_MM: f32 = PX_PER_IN / 25.4;
-const PAPER_EDGES: &[(&str, f32, f32)] = &[
-    ("a5", 210.0 * PX_PER_MM, 148.0 * PX_PER_MM),
-    ("a4", 297.0 * PX_PER_MM, 210.0 * PX_PER_MM),
-    ("a3", 420.0 * PX_PER_MM, 297.0 * PX_PER_MM),
-    ("b5", 250.0 * PX_PER_MM, 176.0 * PX_PER_MM),
-    ("b4", 353.0 * PX_PER_MM, 250.0 * PX_PER_MM),
-    ("jis-b5", 257.0 * PX_PER_MM, 182.0 * PX_PER_MM),
-    ("jis-b4", 364.0 * PX_PER_MM, 257.0 * PX_PER_MM),
-    ("letter", 11.0 * PX_PER_IN, 8.5 * PX_PER_IN),
-    ("legal", 14.0 * PX_PER_IN, 8.5 * PX_PER_IN),
-    ("ledger", 17.0 * PX_PER_IN, 11.0 * PX_PER_IN),
-];
-
 /// BreakBetween and BreakWithin keywords (values/specified/box.rs).
 static BREAK_BETWEEN: Syntax = Syntax::Keywords(&[
     "always",
@@ -139,39 +119,6 @@ static QUOTES: Syntax = Syntax::OneOf(&[
     },
 ]);
 
-/// PageSize lengths: one or two non-negative lengths.
-static PAGE_SIZE_LENGTHS: Syntax = Syntax::Repeat {
-    item: &Syntax::Length { min: 0.0 },
-    sep: Sep::Space,
-    min: 1,
-    max: 2,
-};
-static PAGE_SIZE: Syntax = Syntax::OneOf(&[
-    Syntax::Keywords(&["auto"]),
-    Syntax::Map(
-        &Syntax::Seq(
-            Sep::Space,
-            &[
-                Syntax::Keywords(PAPER_NAMES),
-                Syntax::Opt(&Syntax::Keywords(ORIENTATION_NAMES)),
-            ],
-        ),
-        paper_px,
-    ),
-    Syntax::Map(
-        &Syntax::Seq(
-            Sep::Space,
-            &[
-                Syntax::Keywords(ORIENTATION_NAMES),
-                Syntax::Keywords(PAPER_NAMES),
-            ],
-        ),
-        paper_px,
-    ),
-    Syntax::Keywords(ORIENTATION_NAMES),
-    Syntax::Map(&PAGE_SIZE_LENGTHS, size_2d),
-]);
-
 pub static ROWS: &[ExtRow] = &[
     ExtRow {
         id: PropertyId::BlockStepAlign,
@@ -275,11 +222,6 @@ pub static ROWS: &[ExtRow] = &[
         syntax: &PAGE,
     },
     ExtRow {
-        id: PropertyId::PageOrientation,
-        initial: "upright",
-        syntax: &Syntax::Keywords(&["upright", "rotate-left", "rotate-right"]),
-    },
-    ExtRow {
         id: PropertyId::Quotes,
         initial: "auto",
         syntax: &QUOTES,
@@ -304,11 +246,6 @@ pub static ROWS: &[ExtRow] = &[
             min: i32::MIN,
             max: i32::MAX,
         },
-    },
-    ExtRow {
-        id: PropertyId::Size,
-        initial: "auto",
-        syntax: &PAGE_SIZE,
     },
 ];
 
@@ -460,57 +397,6 @@ fn next_counter_value(
         return i32::MIN;
     }
     kind.default_value()
-}
-
-/// Map a paper size and optional orientation to its two px edges.
-fn paper_px(value: ExtValue) -> Option<ExtValue> {
-    let ExtValue::List { items, .. } = value else {
-        return None;
-    };
-    let mut paper = None;
-    let mut landscape = false;
-    for item in items.iter() {
-        let ExtValue::Keyword(name) = item else {
-            continue;
-        };
-        if *name == "landscape" {
-            landscape = true;
-            continue;
-        }
-        if let Some(&(_, long, short)) = PAPER_EDGES.iter().find(|row| row.0 == *name) {
-            paper = Some((long, short));
-        }
-    }
-    let (long, short) = paper?;
-    let (width, height) = if landscape {
-        (long, short)
-    } else {
-        (short, long)
-    };
-    Some(space_px(width, height))
-}
-
-/// Map one or two lengths to a Size2D text, dropping an equal height.
-fn size_2d(value: ExtValue) -> Option<ExtValue> {
-    let ExtValue::List { items, .. } = value else {
-        return None;
-    };
-    match items.as_ref() {
-        [ExtValue::Px(width), ExtValue::Px(height)] => Some(space_px(*width, *height)),
-        [ExtValue::Px(width)] => Some(space_px(*width, *width)),
-        _ => None,
-    }
-}
-
-fn space_px(width: f32, height: f32) -> ExtValue {
-    let mut items = vec![ExtValue::Px(width)];
-    if width != height {
-        items.push(ExtValue::Px(height));
-    }
-    ExtValue::List {
-        sep: Sep::Space,
-        items: items.into_boxed_slice(),
-    }
 }
 
 #[cfg(test)]
@@ -735,11 +621,6 @@ mod tests {
             ("page", "initial", None),
             ("page", "10px", None),
             ("page", "auto table", None),
-            ("page-orientation", "upright", Some("upright")),
-            ("page-orientation", "rotate-left", Some("rotate-left")),
-            ("page-orientation", "rotate-right", Some("rotate-right")),
-            ("page-orientation", "landscape", None),
-            ("page-orientation", "upright rotate-left", None),
             ("quotes", "auto", Some("auto")),
             ("quotes", "none", Some("none")),
             ("quotes", "NONE", Some("none")),
@@ -767,18 +648,6 @@ mod tests {
             ("reading-order", "-45", Some("-45")),
             ("reading-order", "1.5", None),
             ("reading-order", "auto", None),
-            ("size", "auto", Some("auto")),
-            ("size", "portrait", Some("portrait")),
-            ("size", "landscape", Some("landscape")),
-            ("size", "a4", Some("793.701px 1122.52px")),
-            ("size", "a4 landscape", Some("1122.52px 793.701px")),
-            ("size", "portrait letter", Some("816px 1056px")),
-            ("size", "10px", Some("10px")),
-            ("size", "10px 20px", Some("10px 20px")),
-            ("size", "10px 10px", Some("10px")),
-            ("size", "20em", Some("320px")),
-            ("size", "-5px", None),
-            ("size", "10px 20px 30px", None),
         ];
         for (property, input, expected) in cases {
             assert_eq!(

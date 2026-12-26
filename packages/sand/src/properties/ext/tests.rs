@@ -7,10 +7,11 @@ use std::hash::{Hash, Hasher};
 
 use super::syntax::{parse, ComponentKind, ExtCtx, Input, Syntax};
 use super::value::{ExtValue, Sep};
-use crate::computed::types::{LengthPct, Rgba8};
+use crate::computed::types::LengthPct;
 use crate::computed::StylePool;
 use crate::limits::StyleLimits;
 use crate::values::calc::EvalContext;
+use crate::values::color::Color;
 
 fn leak(syntax: Syntax) -> &'static Syntax {
     Box::leak(Box::new(syntax))
@@ -122,7 +123,7 @@ fn combinators_accept_and_refuse() {
     let color = leak(Syntax::Color);
     assert_eq!(
         value(color, "red"),
-        Some(ExtValue::Color(Some(Rgba8::rgba(255, 0, 0, 255))))
+        Some(ExtValue::Color(Some(Color::from_rgba8([255, 0, 0, 255]))))
     );
     assert_eq!(value(color, "currentColor"), Some(ExtValue::Color(None)));
     assert_eq!(value(color, "notacolor"), None);

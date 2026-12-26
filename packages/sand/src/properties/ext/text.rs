@@ -12,14 +12,6 @@ use crate::properties::PropertyId;
 static AUTO: Syntax = Syntax::Keywords(&["auto"]);
 static ALTERNATE: Syntax = Syntax::Keywords(&["alternate"]);
 static OVER_UNDER: Syntax = Syntax::Keywords(&["over", "under"]);
-static TEXT_EDGE: Syntax = Syntax::Keywords(&[
-    "text",
-    "ideographic",
-    "ideographic-ink",
-    "cap",
-    "ex",
-    "alphabetic",
-]);
 static AUTOSPACE_MIXED: Syntax = Syntax::Keywords(&[
     "ideograph-alpha",
     "ideograph-numeric",
@@ -171,59 +163,6 @@ fn parse_text_autospace(
         .map(|&(_, name)| ExtValue::Keyword(name))
         .collect();
     Some(space_list(items))
-}
-
-fn edge_valid_over(name: &str) -> bool {
-    matches!(
-        name,
-        "text" | "ideographic" | "ideographic-ink" | "cap" | "ex"
-    )
-}
-
-fn edge_valid_under(name: &str) -> bool {
-    matches!(
-        name,
-        "text" | "ideographic" | "ideographic-ink" | "alphabetic"
-    )
-}
-
-// Stylo TextEdge ToCss: a single edge when the pair allows it, else both.
-fn edge_value(over: &'static str, under: &'static str) -> ExtValue {
-    if under == "text" && matches!(over, "cap" | "ex") {
-        return ExtValue::Keyword(over);
-    }
-    if over == "text" && under == "alphabetic" {
-        return ExtValue::Keyword(under);
-    }
-    if over == under {
-        return ExtValue::Keyword(over);
-    }
-    space_list(vec![ExtValue::Keyword(over), ExtValue::Keyword(under)])
-}
-
-// Stylo TextEdge::parse: over and under, with the missing one inferred.
-fn parse_text_box_edge(
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-) -> Option<ExtValue> {
-    let first = parse_keyword(&TEXT_EDGE, input, pool, ctx)?;
-    let second = parse_keyword(&TEXT_EDGE, input, pool, ctx);
-    let (over, under) = match second {
-        Some(under) => {
-            if !edge_valid_over(first) || !edge_valid_under(under) {
-                return None;
-            }
-            (first, under)
-        }
-        None => match (edge_valid_over(first), edge_valid_under(first)) {
-            (true, true) => (first, first),
-            (true, false) => (first, "text"),
-            (false, true) => ("text", first),
-            (false, false) => return None,
-        },
-    };
-    Some(edge_value(over, under))
 }
 
 // Stylo GenericTextDecorationInset ToCss: one endpoint when both are equal.
@@ -401,19 +340,6 @@ pub static ROWS: &[ExtRow] = &[
             Syntax::Keywords(&["normal", "auto", "no-autospace"]),
             Syntax::Custom(parse_text_autospace),
         ]),
-    },
-    ExtRow {
-        id: PropertyId::TextBoxEdge,
-        initial: "auto",
-        syntax: &Syntax::OneOf(&[
-            Syntax::Keywords(&["auto"]),
-            Syntax::Custom(parse_text_box_edge),
-        ]),
-    },
-    ExtRow {
-        id: PropertyId::TextBoxTrim,
-        initial: "none",
-        syntax: &Syntax::Keywords(&["none", "trim-start", "trim-end", "trim-both"]),
     },
     ExtRow {
         id: PropertyId::TextCombineUpright,
@@ -657,39 +583,6 @@ mod tests {
             (PropertyId::TextAutospace, "insert punctuation normal", None),
             (PropertyId::TextAutospace, "punctuation punctuation", None),
             (PropertyId::TextAutospace, "insert replace", None),
-            (PropertyId::TextBoxEdge, "auto", Some("auto")),
-            (PropertyId::TextBoxEdge, "text", Some("text")),
-            (
-                PropertyId::TextBoxEdge,
-                "ideographic-ink",
-                Some("ideographic-ink"),
-            ),
-            (PropertyId::TextBoxEdge, "text text", Some("text")),
-            (PropertyId::TextBoxEdge, "cap text", Some("cap")),
-            (
-                PropertyId::TextBoxEdge,
-                "text alphabetic",
-                Some("alphabetic"),
-            ),
-            (
-                PropertyId::TextBoxEdge,
-                "cap alphabetic",
-                Some("cap alphabetic"),
-            ),
-            (
-                PropertyId::TextBoxEdge,
-                "ideographic text",
-                Some("ideographic text"),
-            ),
-            (PropertyId::TextBoxEdge, "auto auto", None),
-            (PropertyId::TextBoxEdge, "text cap", None),
-            (PropertyId::TextBoxEdge, "cap cap", None),
-            (PropertyId::TextBoxTrim, "none", Some("none")),
-            (PropertyId::TextBoxTrim, "trim-start", Some("trim-start")),
-            (PropertyId::TextBoxTrim, "trim-end", Some("trim-end")),
-            (PropertyId::TextBoxTrim, "trim-both", Some("trim-both")),
-            (PropertyId::TextBoxTrim, "auto", None),
-            (PropertyId::TextBoxTrim, "trim-start trim-end", None),
             (PropertyId::TextCombineUpright, "none", Some("none")),
             (PropertyId::TextCombineUpright, "all", Some("all")),
             (PropertyId::TextCombineUpright, "ALL", Some("all")),
