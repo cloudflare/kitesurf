@@ -239,11 +239,24 @@ impl<'a> Compiler<'a> {
     ) -> Result<(), JsError> {
         let arena = self.arena;
         let items = arena.pat_items(elems);
-        if let Some((first_reg, count)) = self.try_unpack_array_target(items)? {
+        let unpack_after = if let Some((first_reg, count)) = self.try_unpack_array_target(items)? {
             let arg0 = u16::from(value_reg) | (u16::from(first_reg) << 8);
+            let one_shot_eval = count == 1
+                && self.funcs.iter().any(|f| f.eval.eval_script.is_some())
+                && (self.ctx().flags & (ChunkFlags::GENERATOR | ChunkFlags::ASYNC)) == 0
+                && self.ctx().name.is_invalid();
+            if one_shot_eval {
+                self.emit_ext(ExtOp::UnpackArray, arg0, u32::from(count) << 24, span);
+                return Ok(());
+            }
+            let after = self.new_label();
+            let pc = self.ctx().code.len();
             self.emit_ext(ExtOp::UnpackArray, arg0, u32::from(count) << 24, span);
-            return Ok(());
-        }
+            self.add_fixup(pc, after, crate::compiler::emit::FixupKind::ExtRel24);
+            Some(after)
+        } else {
+            None
+        };
         let iter = self.emit_get_iterator(value_reg, span)?;
         let handler = self.emit_iter_open(span)?;
         let saved_locals = self.ctx().locals_next;
@@ -276,6 +289,9 @@ impl<'a> Compiler<'a> {
             self.free_temps(mark);
         }
         self.emit_iter_guard(&iter, handler, span)?;
+        if let Some(after) = unpack_after {
+            self.bind_label(after);
+        }
         Ok(())
     }
 

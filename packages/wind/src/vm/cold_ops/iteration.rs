@@ -45,6 +45,36 @@ pub(super) fn iterator_op(
 }
 
 #[inline(never)]
+pub(super) fn unpack_array_op(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    args: ExtArgs,
+    instr_pc: u32,
+    pc: &mut u32,
+    base: usize,
+) -> ExtOutcome {
+    match iter::builtin::unpack_array_builtin(vm, host, base, args.arg0, args.payload) {
+        Ok(true) => {
+            let delta = sign_extend_24(args.payload);
+            if delta != 0 {
+                *pc = (i64::from(instr_pc) + 2 + delta) as u32;
+            }
+            ExtOutcome::Continue
+        }
+        Ok(false) => {
+            if sign_extend_24(args.payload) == 0
+                && let Err(error) =
+                    iter::protocol::unpack_array_slow(vm, host, base, args.arg0, args.payload)
+            {
+                return error_outcome(vm, instr_pc, error);
+            }
+            ExtOutcome::Continue
+        }
+        Err(error) => error_outcome(vm, instr_pc, error),
+    }
+}
+
+#[inline(never)]
 pub(super) fn yield_op(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

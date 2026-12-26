@@ -27,7 +27,7 @@ mod define;
 mod globals;
 mod iteration;
 pub(super) use globals::{read_global, write_global};
-use iteration::{iterator_op, yield_op};
+use iteration::{iterator_op, unpack_array_op, yield_op};
 mod helpers;
 pub(crate) use helpers::exec_ext;
 pub(super) use helpers::{await_value, holder_array_values, set_proto, template_object};
@@ -802,10 +802,7 @@ fn run_iter(
             Ok(iterator_op(vm, host, op, args, instr_pc, pc, base))
         }
         ExtOp::AsyncIterOpen | ExtOp::AsyncIterStep => Ok(ExtOutcome::Continue),
-        ExtOp::UnpackArray => {
-            iter::protocol::unpack_array_slow(vm, host, base, args.arg0, args.payload)?;
-            Ok(ExtOutcome::Continue)
-        }
+        ExtOp::UnpackArray => Ok(unpack_array_op(vm, host, args, instr_pc, pc, base)),
         ExtOp::IterClose => {
             let token = read_reg(vm, base, reg);
             iter::iter_close(vm, token);
