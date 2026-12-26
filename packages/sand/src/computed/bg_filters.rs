@@ -407,6 +407,15 @@ fn bg_layer(layer: &str, env: &Env) -> Option<BgImage> {
 
 fn is_resolution(tok: &str) -> bool {
     let low = tok.to_ascii_lowercase();
+    if let Some(inner) = low.strip_prefix("calc(").and_then(|s| s.strip_suffix(')')) {
+        return inner.contains("dppx")
+            || inner.contains("dpi")
+            || inner.contains("dpcm")
+            || inner
+                .as_bytes()
+                .windows(2)
+                .any(|w| w[0].is_ascii_digit() && w[1] == b'x');
+    }
     for suf in ["dppx", "dpi", "dpcm", "x"] {
         if let Some(num) = low.strip_suffix(suf) {
             if let Ok(v) = num.parse::<f32>() {
@@ -417,9 +426,39 @@ fn is_resolution(tok: &str) -> bool {
     false
 }
 
-fn is_quoted_str(tok: &str) -> bool {
+fn is_single_quoted_str(tok: &str) -> bool {
     let b = tok.as_bytes();
-    b.len() >= 2 && (b[0] == b'"' || b[0] == b'\'') && b[b.len() - 1] == b[0]
+    if b.len() < 2 || (b[0] != b'"' && b[0] != b'\'') || b[b.len() - 1] != b[0] {
+        return false;
+    }
+    let q = b[0];
+    let mut i = 1;
+    while i + 1 < b.len() {
+        if b[i] == b'\\' && i + 2 < b.len() {
+            i += 2;
+            continue;
+        }
+        if b[i] == q {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn is_image_set_item_image(tok: &str, env: &Env) -> bool {
+    if is_single_quoted_str(tok) || parse_url(tok).is_some() {
+        return true;
+    }
+    if tok.eq_ignore_ascii_case("none") {
+        return false;
+    }
+    if let Some((n, _)) = function(tok) {
+        if n.eq_ignore_ascii_case("image-set") || n.eq_ignore_ascii_case("-webkit-image-set") {
+            return false;
+        }
+    }
+    bg_layer(tok, env).is_some()
 }
 
 fn parse_image_set(args: &str, env: &Env) -> Option<BgImage> {
@@ -429,31 +468,22 @@ fn parse_image_set(args: &str, env: &Env) -> Option<BgImage> {
     }
     for item in items {
         let toks = split_tokens(item, Sep::Whitespace, env.2, false)?;
-        if toks.is_empty() || toks.len() > 3 {
+        if toks.is_empty() || toks.len() > 3 || !is_image_set_item_image(toks[0], env) {
             return None;
         }
-        let (mut has_img, mut has_res, mut has_type) = (false, false, false);
-        for tok in toks {
+        let (mut has_res, mut has_type) = (false, false);
+        for &tok in &toks[1..] {
             if !has_res && is_resolution(tok) {
                 has_res = true;
             } else if !has_type
                 && function(tok).is_some_and(|(n, a)| {
-                    n.eq_ignore_ascii_case("type") && is_quoted_str(a.trim_ascii())
+                    n.eq_ignore_ascii_case("type") && is_single_quoted_str(a.trim_ascii())
                 })
             {
                 has_type = true;
-            } else if !has_img
-                && (is_quoted_str(tok)
-                    || parse_url(tok).is_some()
-                    || (!tok.eq_ignore_ascii_case("none") && bg_layer(tok, env).is_some()))
-            {
-                has_img = true;
             } else {
                 return None;
             }
-        }
-        if !has_img {
-            return None;
         }
     }
     Some(BgImage::Raw(format!("image-set({})", args.trim_ascii())))
@@ -467,7 +497,7 @@ fn parse_image_fn(args: &str, env: &Env) -> Option<BgImage> {
     for (idx, part) in parts.iter().enumerate() {
         let trimmed = part.trim_ascii();
         let is_last = idx + 1 == parts.len();
-        let ok = is_quoted_str(trimmed)
+        let ok = is_single_quoted_str(trimmed)
             || parse_url(trimmed).is_some()
             || (is_last && parse_color(trimmed, env.1).is_some());
         if !ok {

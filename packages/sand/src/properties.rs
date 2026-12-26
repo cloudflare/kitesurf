@@ -159,10 +159,10 @@ properties! {
     Content "content" false Raw;
     CornerBottomLeftShape "corner-bottom-left-shape" false Ext;
     CornerBottomRightShape "corner-bottom-right-shape" false Ext;
-    CornerEndEndShape "corner-end-end-shape" false Pending;
-    CornerEndStartShape "corner-end-start-shape" false Pending;
-    CornerStartEndShape "corner-start-end-shape" false Pending;
-    CornerStartStartShape "corner-start-start-shape" false Pending;
+    CornerEndEndShape "corner-end-end-shape" false Ext;
+    CornerEndStartShape "corner-end-start-shape" false Ext;
+    CornerStartEndShape "corner-start-end-shape" false Ext;
+    CornerStartStartShape "corner-start-start-shape" false Ext;
     CornerTopLeftShape "corner-top-left-shape" false Ext;
     CornerTopRightShape "corner-top-right-shape" false Ext;
     CounterIncrement "counter-increment" false Ext;
@@ -372,7 +372,7 @@ properties! {
     TextDecorationThickness "text-decoration-thickness" false Ext;
     TextEmphasisColor "text-emphasis-color" true Ext;
     TextEmphasisPosition "text-emphasis-position" true Ext;
-    TextEmphasisStyle "text-emphasis-style" true Pending;
+    TextEmphasisStyle "text-emphasis-style" true Ext;
     TextGroupAlign "text-group-align" true Ext;
     TextIndent "text-indent" true LengthPct;
     TextJustify "text-justify" true Ext;
@@ -517,6 +517,11 @@ pub enum ShorthandId {
     CornerRightShape,
     CornerBottomShape,
     CornerLeftShape,
+    CornerBlockStartShape,
+    CornerBlockEndShape,
+    CornerInlineStartShape,
+    CornerInlineEndShape,
+    TextEmphasis,
     All,
 }
 
@@ -916,6 +921,7 @@ pub fn lookup_shorthand(name: &str) -> Option<ShorthandId> {
             ("border-inline", BorderInline),
         ],
         (13, b'g') => &[("grid-template", GridTemplate)],
+        (13, b't') => &[("text-emphasis", TextEmphasis)],
         (13, b'm') => &[
             ("margin-inline", MarginInline),
             ("mask-position", MaskPosition),
@@ -957,7 +963,13 @@ pub fn lookup_shorthand(name: &str) -> Option<ShorthandId> {
         (26, b'b') => &[("border-inline-start-radius", BorderInlineStartRadius)],
         (19, b'c') => &[("corner-bottom-shape", CornerBottomShape)],
         (19, b'o') => &[("overscroll-behavior", OverscrollBehavior)],
-        (22, b'c') => &[("contain-intrinsic-size", ContainIntrinsicSize)],
+        (22, b'c') => &[
+            ("contain-intrinsic-size", ContainIntrinsicSize),
+            ("corner-block-end-shape", CornerBlockEndShape),
+        ],
+        (23, b'c') => &[("corner-inline-end-shape", CornerInlineEndShape)],
+        (24, b'c') => &[("corner-block-start-shape", CornerBlockStartShape)],
+        (25, b'c') => &[("corner-inline-start-shape", CornerInlineStartShape)],
         _ => return None,
     };
     candidates

@@ -273,6 +273,11 @@ longhands! {
     CornerRightShape "corner-right-shape" => [CornerTopRightShape, CornerBottomRightShape];
     CornerBottomShape "corner-bottom-shape" => [CornerBottomRightShape, CornerBottomLeftShape];
     CornerLeftShape "corner-left-shape" => [CornerBottomLeftShape, CornerTopLeftShape];
+    CornerBlockStartShape "corner-block-start-shape" => [CornerStartStartShape, CornerStartEndShape];
+    CornerBlockEndShape "corner-block-end-shape" => [CornerEndStartShape, CornerEndEndShape];
+    CornerInlineStartShape "corner-inline-start-shape" => [CornerStartStartShape, CornerEndStartShape];
+    CornerInlineEndShape "corner-inline-end-shape" => [CornerStartEndShape, CornerEndEndShape];
+    TextEmphasis "text-emphasis" => [TextEmphasisStyle, TextEmphasisColor];
 }
 
 /// Canonical lowercase name and longhands for a shorthand property name.
@@ -362,6 +367,10 @@ fn place_props(shorthand: ShorthandId) -> (PropertyId, PropertyId) {
         CornerRightShape => (CornerTopRightShape, CornerBottomRightShape),
         CornerBottomShape => (CornerBottomRightShape, CornerBottomLeftShape),
         CornerLeftShape => (CornerBottomLeftShape, CornerTopLeftShape),
+        CornerBlockStartShape => (CornerStartStartShape, CornerStartEndShape),
+        CornerBlockEndShape => (CornerEndStartShape, CornerEndEndShape),
+        CornerInlineStartShape => (CornerStartStartShape, CornerEndStartShape),
+        CornerInlineEndShape => (CornerStartEndShape, CornerEndEndShape),
         _ => (BorderInlineStartColor, BorderInlineEndColor),
     }
 }
@@ -388,10 +397,27 @@ fn expand_tokens(
             };
             expand_place_align(tokens, align, justify, limits, out)
         }
-        MarginBlock | MarginInline | PaddingBlock | PaddingInline | InsetBlock | InsetInline
-        | BorderBlockWidth | BorderInlineWidth | BorderBlockStyle | BorderInlineStyle
-        | BorderBlockColor | BorderInlineColor | OverscrollBehavior | CornerTopShape
-        | CornerRightShape | CornerBottomShape | CornerLeftShape => {
+        MarginBlock
+        | MarginInline
+        | PaddingBlock
+        | PaddingInline
+        | InsetBlock
+        | InsetInline
+        | BorderBlockWidth
+        | BorderInlineWidth
+        | BorderBlockStyle
+        | BorderInlineStyle
+        | BorderBlockColor
+        | BorderInlineColor
+        | OverscrollBehavior
+        | CornerTopShape
+        | CornerRightShape
+        | CornerBottomShape
+        | CornerLeftShape
+        | CornerBlockStartShape
+        | CornerBlockEndShape
+        | CornerInlineStartShape
+        | CornerInlineEndShape => {
             let (start, end) = place_props(shorthand);
             expand_place(tokens, start, end, out)
         }
@@ -448,6 +474,7 @@ fn expand_tokens(
             expand_two_corner_radius(tokens, BorderStartEndRadius, BorderEndEndRadius, out)
         }
         TextBox => expand_text_box(tokens, limits, out),
+        TextEmphasis => expand_text_emphasis(tokens, limits, out),
         Gap | GridGap => expand_gap(tokens, out),
         Overflow => expand_overflow(tokens, out),
         TextDecoration => expand_text_decoration(tokens, limits, out),
@@ -1243,6 +1270,37 @@ fn expand_text_box(
         return None;
     }
     out.extend([decl(TextBoxTrim, trim), decl(TextBoxEdge, &edge)]);
+    Some(())
+}
+
+fn expand_text_emphasis(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    if tokens.is_empty() || tokens.len() > 3 {
+        return None;
+    }
+    let (mut color, mut style) = (None, Vec::new());
+    for &tok in tokens {
+        if color.is_none() && longhand_accepts(TextEmphasisColor, tok, limits) {
+            color = Some(tok);
+        } else {
+            style.push(tok);
+        }
+    }
+    let style_s = if style.is_empty() {
+        "none".to_owned()
+    } else {
+        style.join(" ")
+    };
+    if !longhand_accepts(TextEmphasisStyle, &style_s, limits) {
+        return None;
+    }
+    out.extend([
+        decl(TextEmphasisStyle, &style_s),
+        decl(TextEmphasisColor, color.unwrap_or("currentcolor")),
+    ]);
     Some(())
 }
 

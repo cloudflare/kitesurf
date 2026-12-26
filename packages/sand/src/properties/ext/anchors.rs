@@ -663,6 +663,26 @@ pub static ROWS: &[ExtRow] = &[
         syntax: &CORNER_SHAPE,
     },
     ExtRow {
+        id: PropertyId::CornerStartStartShape,
+        initial: "superellipse(1)",
+        syntax: &CORNER_SHAPE,
+    },
+    ExtRow {
+        id: PropertyId::CornerStartEndShape,
+        initial: "superellipse(1)",
+        syntax: &CORNER_SHAPE,
+    },
+    ExtRow {
+        id: PropertyId::CornerEndStartShape,
+        initial: "superellipse(1)",
+        syntax: &CORNER_SHAPE,
+    },
+    ExtRow {
+        id: PropertyId::CornerEndEndShape,
+        initial: "superellipse(1)",
+        syntax: &CORNER_SHAPE,
+    },
+    ExtRow {
         id: PropertyId::ShapeImageThreshold,
         initial: "0",
         syntax: &SHAPE_IMAGE_THRESHOLD,

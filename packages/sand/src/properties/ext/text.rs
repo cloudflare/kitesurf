@@ -362,7 +362,60 @@ fn parse_text_box_edge(
     ]))
 }
 
+static EMPHASIS_FILL: Syntax = Syntax::Keywords(&["filled", "open"]);
+static EMPHASIS_SHAPE: Syntax =
+    Syntax::Keywords(&["dot", "circle", "double-circle", "triangle", "sesame"]);
+
+fn parse_text_emphasis_style(
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
+    if parse_keyword(&Syntax::Keywords(&["none"]), input, pool, ctx).is_some() {
+        return input.is_empty().then_some(ExtValue::Keyword("none"));
+    }
+    let mark = input.save();
+    if let Some(s @ ExtValue::Str(_)) = parse_part(&Syntax::Str, input, pool, ctx) {
+        return input.is_empty().then_some(s);
+    }
+    input.restore(mark);
+    let (mut fill, mut shape) = (None, None);
+    while !input.is_empty() {
+        if fill.is_none() {
+            if let Some(kw) = parse_keyword(&EMPHASIS_FILL, input, pool, ctx) {
+                fill = Some(kw);
+                continue;
+            }
+        }
+        if shape.is_none() {
+            if let Some(kw) = parse_keyword(&EMPHASIS_SHAPE, input, pool, ctx) {
+                shape = Some(kw);
+                continue;
+            }
+        }
+        return None;
+    }
+    if fill.is_none() && shape.is_none() {
+        return None;
+    }
+    let f = fill.unwrap_or("filled");
+    let sh = shape.unwrap_or("circle");
+    if f == "filled" {
+        Some(ExtValue::Keyword(sh))
+    } else {
+        Some(space_list(vec![
+            ExtValue::Keyword("open"),
+            ExtValue::Keyword(sh),
+        ]))
+    }
+}
+
 pub static ROWS: &[ExtRow] = &[
+    ExtRow {
+        id: PropertyId::TextEmphasisStyle,
+        initial: "none",
+        syntax: &Syntax::Custom(parse_text_emphasis_style),
+    },
     ExtRow {
         id: PropertyId::TextBoxEdge,
         initial: "auto",
