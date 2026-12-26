@@ -26,10 +26,6 @@ fn is_ident_start(b: u8) -> bool {
     b.is_ascii_alphabetic() || b == b'_' || b >= 0x80
 }
 
-fn is_ident_byte(b: u8) -> bool {
-    is_ident_start(b) || b.is_ascii_digit() || b == b'-'
-}
-
 // Ident continuation bytes: ASCII alphanumerics, '-', '_', and every non-ASCII
 // byte (whole UTF-8 sequences pass through).
 const IDENT_BYTE: [bool; 256] = {
@@ -53,11 +49,15 @@ fn skip_digits(bytes: &[u8], mut pos: usize) -> usize {
 }
 
 /// Decode the character at `pos`, mapping NUL and non-boundary offsets to U+FFFD.
+#[inline(never)]
 fn char_at(src: &str, pos: usize) -> (char, usize) {
-    match src.get(pos..).and_then(|rest| rest.chars().next()) {
-        Some('\0') => ('\u{FFFD}', 1),
-        Some(ch) => (ch, ch.len_utf8()),
-        None => ('\u{FFFD}', 1),
+    match src.as_bytes().get(pos) {
+        Some(&0) => ('\u{FFFD}', 1),
+        Some(&b) if b < 0x80 => (b as char, 1),
+        _ => match src.get(pos..).and_then(|rest| rest.chars().next()) {
+            Some(ch) => (ch, ch.len_utf8()),
+            None => ('\u{FFFD}', 1),
+        },
     }
 }
 
@@ -75,18 +75,21 @@ fn skip_ws_byte(bytes: &[u8], i: usize) -> usize {
 /// `limits.max_tokens` (no Eof pushed then).
 pub fn tokenize_into(src: &str, limits: &StyleLimits, out: &mut Vec<Token>) -> bool {
     out.clear();
-    let capacity = (src.len() / 4).min(limits.max_tokens).min(65536);
-    if out.capacity() < capacity {
-        *out = Vec::with_capacity(capacity);
+    let (len, max_tokens) = (src.len(), limits.max_tokens);
+    let estimate = (len / 5).min(max_tokens).min(4096);
+    if out.capacity() < estimate {
+        out.reserve_exact(estimate);
     }
     let mut scanner = Scanner::new(src);
     loop {
-        scanner.skip_comments();
-        if scanner.pos >= scanner.src.len() {
+        if scanner.bytes.get(scanner.pos) == Some(&b'/') {
+            scanner.skip_comments();
+        }
+        if scanner.pos >= len {
             out.push(token(TokenKind::Eof, scanner.pos, scanner.pos));
             return false;
         }
-        if out.len() >= limits.max_tokens {
+        if out.len() >= max_tokens {
             return true;
         }
         let start = scanner.pos;
@@ -110,7 +113,7 @@ pub fn unescape_css(raw: &str) -> Cow<'_, str> {
     let mut out = String::with_capacity(raw.len());
     let mut i = 0;
     while i < raw.len() {
-        if raw.as_bytes()[i] == b'\\' {
+        if raw.as_bytes().get(i) == Some(&b'\\') {
             i = push_escape(raw, i + 1, &mut out);
         } else {
             let (ch, len) = char_at(raw, i);
@@ -183,20 +186,21 @@ impl<'a> Scanner<'a> {
         kind
     }
 
+    #[inline(never)]
     fn skip_whitespace(&mut self) {
         let bytes = self.bytes;
         let mut pos = self.pos;
-        while pos < bytes.len() && is_whitespace(bytes[pos]) {
+        while bytes.get(pos).is_some_and(|&b| is_whitespace(b)) {
             pos += 1;
         }
         self.pos = pos;
     }
 
+    #[inline(never)]
     fn skip_comments(&mut self) {
-        while self.peek(0) == Some(b'/') && self.starts_with(b"/*") {
+        while self.bytes.get(self.pos) == Some(&b'/') && self.starts_with(b"/*") {
             self.pos += 2;
-            let rest = self.src.get(self.pos..).unwrap_or("");
-            let close = rest.find("*/");
+            let close = self.src.get(self.pos..).unwrap_or("").find("*/");
             self.pos += close.map_or(self.bytes.len() - self.pos, |at| at + 2);
         }
     }
@@ -257,19 +261,21 @@ impl<'a> Scanner<'a> {
             b'0'..=b'9' => self.consume_numeric(),
             _ if is_ident_start(b) => self.consume_ident_like(start),
             _ => {
-                self.advance_char();
-                TokenKind::Delim(char_at(self.src, start).0)
+                let (ch, len) = char_at(self.src, start);
+                self.pos = (start + len).min(self.bytes.len());
+                TokenKind::Delim(ch)
             }
         }
     }
 
+    #[inline(never)]
     fn consume_ident_sequence(&mut self) {
         let bytes = self.bytes;
         let mut pos = self.pos;
         while let Some(&b) = bytes.get(pos) {
             if IDENT_BYTE[b as usize] {
                 pos += 1;
-            } else if b == b'\\' && self.valid_escape_at(pos) {
+            } else if b == b'\\' && self.bytes.get(pos + 1).is_some_and(|&n| !is_newline(n)) {
                 self.pos = pos + 1;
                 self.consume_escape();
                 pos = self.pos;
@@ -281,6 +287,7 @@ impl<'a> Scanner<'a> {
     }
 
     /// Consume the escape after a backslash: hex digits plus whitespace, or one character.
+    #[inline(never)]
     fn consume_escape(&mut self) {
         if self.peek(0).is_some_and(|b| b.is_ascii_hexdigit()) {
             self.pos = consume_hex_escape(self.bytes, self.pos).1;
@@ -289,17 +296,14 @@ impl<'a> Scanner<'a> {
         }
     }
 
+    #[inline(never)]
     fn consume_ident_like(&mut self, start: usize) -> TokenKind {
         self.consume_ident_sequence();
         if self.peek(0) != Some(b'(') {
             return TokenKind::Ident;
         }
         let name = self.src.get(start..self.pos).unwrap_or("");
-        let is_url = if name.contains('\\') {
-            unescape_css(name).eq_ignore_ascii_case("url")
-        } else {
-            name.eq_ignore_ascii_case("url")
-        };
+        let is_url = unescape_css(name).eq_ignore_ascii_case("url");
         self.pos += 1;
         let after_paren = self.pos;
         if is_url {
@@ -313,14 +317,12 @@ impl<'a> Scanner<'a> {
         self.consume_url()
     }
 
+    #[inline(never)]
     fn consume_hash(&mut self) -> TokenKind {
         let name_start = self.pos + 1;
         let is_id = self.starts_ident_at(name_start);
         let named = is_id
-            || self
-                .bytes
-                .get(name_start)
-                .is_some_and(|&b| is_ident_byte(b))
+            || matches!(self.bytes.get(name_start), Some(&b) if IDENT_BYTE[b as usize])
             || self.valid_escape_at(name_start);
         if !named {
             self.pos += 1;
@@ -331,6 +333,7 @@ impl<'a> Scanner<'a> {
         TokenKind::Hash { is_id }
     }
 
+    #[inline(never)]
     fn consume_string(&mut self, quote: u8) -> TokenKind {
         self.pos += 1;
         while let Some(b) = self.peek(0) {
@@ -355,23 +358,21 @@ impl<'a> Scanner<'a> {
         TokenKind::String
     }
 
+    #[inline(never)]
     fn consume_numeric(&mut self) -> TokenKind {
         let start = self.pos;
         let bytes = self.bytes;
         let mut pos = start + usize::from(matches!(bytes.get(start), Some(b'+' | b'-')));
         pos = skip_digits(bytes, pos);
-        let dot =
-            bytes.get(pos) == Some(&b'.') && bytes.get(pos + 1).is_some_and(u8::is_ascii_digit);
+        let dot = bytes.get(pos) == Some(&b'.') && matches!(bytes.get(pos + 1), Some(b'0'..=b'9'));
         if dot {
             pos = skip_digits(bytes, pos + 1);
         }
+        let sign = matches!(bytes.get(pos + 1), Some(b'+' | b'-'));
         let exp = matches!(bytes.get(pos), Some(b'e' | b'E'))
-            && (bytes.get(pos + 1).is_some_and(u8::is_ascii_digit)
-                || (matches!(bytes.get(pos + 1), Some(b'+' | b'-'))
-                    && bytes.get(pos + 2).is_some_and(u8::is_ascii_digit)));
+            && matches!(bytes.get(pos + 1 + usize::from(sign)), Some(b'0'..=b'9'));
         if exp {
-            let sign = usize::from(matches!(bytes.get(pos + 1), Some(b'+' | b'-')));
-            pos = skip_digits(bytes, pos + 1 + sign);
+            pos = skip_digits(bytes, pos + 1 + usize::from(sign));
         }
         self.pos = pos;
         let is_int = !dot && !exp;
@@ -394,6 +395,7 @@ impl<'a> Scanner<'a> {
         }
     }
 
+    #[inline(never)]
     fn consume_url(&mut self) -> TokenKind {
         let mut bad = false;
         while let Some(b) = self.peek(0) {
@@ -407,10 +409,8 @@ impl<'a> Scanner<'a> {
             } else if is_whitespace(b) {
                 self.skip_whitespace();
                 bad = bad || !matches!(self.peek(0), None | Some(b')'));
-            } else if bad || b < 0x20 || matches!(b, b'\\' | b'"' | b'\'' | b'(' | 0x7f) {
-                bad = true;
-                self.advance_char();
             } else {
+                bad = bad || b < 0x20 || matches!(b, b'\\' | b'"' | b'\'' | b'(' | 0x7f);
                 self.advance_char();
             }
         }

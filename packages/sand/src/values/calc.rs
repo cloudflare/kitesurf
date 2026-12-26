@@ -27,6 +27,7 @@ pub(crate) fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
     s.get(..start)
 }
 
+#[inline(never)]
 fn find_ci<T: Copy>(table: &[(&str, T)], name: &str) -> Option<T> {
     table
         .iter()
@@ -524,6 +525,7 @@ pub(crate) fn eval_number_constant(input: &str, limits: &StyleLimits) -> Option<
     }
     eval_number(trimmed, &EvalContext::default(), limits)
 }
+#[inline(never)]
 fn parse_simple_token(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<Quantity> {
     if limits.max_calc_nodes == 0 || input.is_empty() {
         return None;
@@ -727,14 +729,14 @@ fn split_number_unit(s: &str) -> Option<(f64, &str)> {
         i += 1;
     }
     let mut digits = 0;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
         i += 1;
         digits += 1;
     }
-    if i < bytes.len() && bytes[i] == b'.' {
+    if bytes.get(i) == Some(&b'.') {
         i += 1;
         let frac_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
             i += 1;
             digits += 1;
         }
@@ -745,14 +747,14 @@ fn split_number_unit(s: &str) -> Option<(f64, &str)> {
     if digits == 0 {
         return None;
     }
-    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+    if matches!(bytes.get(i), Some(b'e' | b'E')) {
         let save = i;
         i += 1;
-        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+        if matches!(bytes.get(i), Some(b'+' | b'-')) {
             i += 1;
         }
         let exp_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
             i += 1;
         }
         if i == exp_start {
@@ -763,13 +765,68 @@ fn split_number_unit(s: &str) -> Option<(f64, &str)> {
     num.is_finite().then_some((num, s.get(i..)?))
 }
 
-#[rustfmt::skip]
+#[inline(never)]
+fn lex_dashed(bytes: &[u8], start: usize) -> Option<(Tok, usize)> {
+    let mut i = start + 2;
+    let name_start = i;
+    while let Some(&b) = bytes.get(i) {
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
+            break;
+        }
+        i += 1;
+    }
+    if i == name_start {
+        return None;
+    }
+    Some((Tok::Dashed(start as u32, i as u32), i))
+}
+
+#[inline(never)]
+fn lex_number(input: &str, start: usize) -> Option<(Tok, usize)> {
+    let rest = input.get(start..)?;
+    let (num, after) = split_number_unit(rest)?;
+    let i = start + (rest.len() - after.len());
+    if after.starts_with('%') {
+        return Some((Tok::Pct(num), i + 1));
+    }
+    let unit_len = after.bytes().take_while(u8::is_ascii_alphabetic).count();
+    let unit_text = after.get(..unit_len)?;
+    if let Some(factor) = parse_angle(unit_text) {
+        return Some((Tok::Angle(num * factor), i + unit_len));
+    }
+    if let Some(factor) = parse_time(unit_text) {
+        return Some((Tok::Time(num * factor), i + unit_len));
+    }
+    let unit = if unit_len == 0 {
+        None
+    } else {
+        Some(parse_unit(unit_text)?)
+    };
+    Some((Tok::Num(num, unit), i + unit_len))
+}
+
+#[inline(never)]
+fn lex_ident(input: &str, start: usize) -> Option<(Tok, usize)> {
+    let bytes = input.as_bytes();
+    let mut i = start;
+    while let Some(&b) = bytes.get(i) {
+        if !(b.is_ascii_alphanumeric() || b == b'-') {
+            break;
+        }
+        i += 1;
+    }
+    let name = input.get(start..i)?;
+    if bytes.get(i) != Some(&b'(') {
+        return Some((parse_keyword_tok(name)?, i));
+    }
+    Some((Tok::Func(parse_func_name(name)?), i + 1))
+}
+
 fn lex(input: &str, limits: &StyleLimits) -> Option<SmallVec<[Tok; 8]>> {
     let bytes = input.as_bytes();
     let mut toks: SmallVec<[Tok; 8]> = SmallVec::new();
     let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i];
+    while let Some(&c) = bytes.get(i) {
         if c.is_ascii_whitespace() {
             i += 1;
             continue;
@@ -782,70 +839,19 @@ fn lex(input: &str, limits: &StyleLimits) -> Option<SmallVec<[Tok; 8]>> {
         if toks.len() > limits.max_tokens {
             return None;
         }
-        if c == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            let start = i;
-            i += 2;
-            let name_start = i;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_'))
-            {
-                i += 1;
-            }
-            if i == name_start {
-                return None;
-            }
-            toks.push(Tok::Dashed(start as u32, i as u32));
-            continue;
-        }
-        if matches!(c, b'(' | b')' | b',' | b'+' | b'-' | b'*' | b'/') {
-            toks.push(Tok::Sym(c));
-            i += 1;
-            continue;
-        }
-        if c.is_ascii_digit() || c == b'.' {
-            let rest = input.get(i..)?;
-            let (num, after) = split_number_unit(rest)?;
-            i += rest.len() - after.len();
-            if after.starts_with('%') {
-                toks.push(Tok::Pct(num));
-                i += 1;
-                continue;
-            }
-            let unit_len = after.bytes().take_while(u8::is_ascii_alphabetic).count();
-            let unit_text = after.get(..unit_len)?;
-            if let Some(factor) = parse_angle(unit_text) {
-                toks.push(Tok::Angle(num * factor));
-                i += unit_len;
-                continue;
-            }
-            if let Some(factor) = parse_time(unit_text) {
-                toks.push(Tok::Time(num * factor));
-                i += unit_len;
-                continue;
-            }
-            let unit = match unit_len {
-                0 => None,
-                _ => Some(parse_unit(unit_text)?),
-            };
-            toks.push(Tok::Num(num, unit));
-            i += unit_len;
-            continue;
-        }
-        if c.is_ascii_alphabetic() {
-            let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
-                i += 1;
-            }
-            let name = input.get(start..i)?;
-            if bytes.get(i) != Some(&b'(') {
-                toks.push(parse_keyword_tok(name)?);
-                continue;
-            }
-            i += 1;
-            toks.push(Tok::Func(parse_func_name(name)?));
-            continue;
-        }
-        return None;
+        let (tok, next) = if c == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            lex_dashed(bytes, i)?
+        } else if matches!(c, b'(' | b')' | b',' | b'+' | b'-' | b'*' | b'/') {
+            (Tok::Sym(c), i + 1)
+        } else if c.is_ascii_digit() || c == b'.' {
+            lex_number(input, i)?
+        } else if c.is_ascii_alphabetic() {
+            lex_ident(input, i)?
+        } else {
+            return None;
+        };
+        toks.push(tok);
+        i = next;
     }
     Some(toks)
 }

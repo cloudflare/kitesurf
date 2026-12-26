@@ -6,7 +6,6 @@
 
 use crate::limits::StyleLimits;
 use smallvec::SmallVec;
-use std::marker::PhantomData;
 
 /// Failure modes of var() substitution.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -227,7 +226,6 @@ where
         cycle_entry: None,
         depth: 0,
         produced: *produced,
-        _marker: PhantomData,
     };
     let result = expander.expand(input, out, false);
     *produced = expander.produced;
@@ -235,20 +233,18 @@ where
     Ok(out.as_str())
 }
 
-struct Expander<'l, 'a, 's, F> {
-    lookup: &'l F,
+struct Expander<'l, 'a, 's> {
+    lookup: &'l dyn Fn(&str) -> Option<&'a str>,
     limits: &'l StyleLimits,
     max_produced: usize,
     stack: SmallVec<[&'s str; 4]>,
     cycle_entry: Option<usize>,
     depth: usize,
     produced: usize,
-    _marker: PhantomData<&'a str>,
 }
 
-impl<'l, 'a, 's, F> Expander<'l, 'a, 's, F>
+impl<'l, 'a, 's> Expander<'l, 'a, 's>
 where
-    F: Fn(&str) -> Option<&'a str>,
     'a: 's,
 {
     fn push_str(&mut self, out: &mut String, s: &str, budgeted: bool) -> Result<(), VarError> {

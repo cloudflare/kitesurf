@@ -57,6 +57,10 @@ fn strip_comments(input: &str) -> Cow<'_, str> {
 
 /// Evaluate a comma-separated media query list against the media environment.
 pub fn eval_media_query_list<M: MediaEnv>(prelude: &str, media: &M, limits: &StyleLimits) -> bool {
+    eval_media_query_list_dyn(prelude, media, limits)
+}
+
+fn eval_media_query_list_dyn(prelude: &str, media: &dyn MediaEnv, limits: &StyleLimits) -> bool {
     let prelude = strip_comments(prelude);
     let trimmed = prelude.trim_ascii();
     if trimmed.is_empty() {
@@ -207,16 +211,16 @@ fn visit_top_level(
     true
 }
 
-fn eval_combination(s: &str, mut eval: impl FnMut(&str) -> bool) -> Option<bool> {
+fn eval_combination(s: &str, eval: &mut dyn FnMut(&str) -> bool) -> Option<bool> {
     let ors = split_top_level(s, |s, i, _| matches_keyword(s, i, "or").then_some(2));
     if ors.len() > 1 {
-        return Some(ors.into_iter().any(&mut eval));
+        return Some(ors.into_iter().any(eval));
     }
     let ands = split_top_level(s, |s, i, _| matches_keyword(s, i, "and").then_some(3));
-    (ands.len() > 1).then(|| ands.into_iter().all(&mut eval))
+    (ands.len() > 1).then(|| ands.into_iter().all(eval))
 }
 
-fn eval_media_query<M: MediaEnv>(query: &str, media: &M, limits: &StyleLimits) -> bool {
+fn eval_media_query(query: &str, media: &dyn MediaEnv, limits: &StyleLimits) -> bool {
     let mut trimmed = query.trim_ascii();
     if trimmed.is_empty() {
         return false;
@@ -235,10 +239,10 @@ fn eval_media_query<M: MediaEnv>(query: &str, media: &M, limits: &StyleLimits) -
 }
 
 #[inline(never)]
-fn eval_typed_media_query<M: MediaEnv>(
+fn eval_typed_media_query(
     rest: &str,
     negate: bool,
-    media: &M,
+    media: &dyn MediaEnv,
     limits: &StyleLimits,
 ) -> bool {
     let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
@@ -264,9 +268,9 @@ fn eval_typed_media_query<M: MediaEnv>(
 }
 
 #[inline(never)]
-fn eval_media_comb<M: MediaEnv>(
+fn eval_media_comb(
     s: &str,
-    media: &M,
+    media: &dyn MediaEnv,
     limits: &StyleLimits,
     depth: u16,
 ) -> Option<Option<bool>> {
@@ -294,9 +298,9 @@ fn eval_media_comb<M: MediaEnv>(
     None
 }
 
-fn eval_media_condition<M: MediaEnv>(
+fn eval_media_condition(
     s: &str,
-    media: &M,
+    media: &dyn MediaEnv,
     limits: &StyleLimits,
     depth: u16,
 ) -> Option<bool> {
@@ -328,10 +332,10 @@ fn eq_pair(name: &str, value: &str, expected_name: &str, expected_value: &str) -
 }
 
 #[inline(never)]
-fn eval_named_feature<M: MediaEnv>(
+fn eval_named_feature(
     name: &str,
     value: &str,
-    media: &M,
+    media: &dyn MediaEnv,
     limits: &StyleLimits,
 ) -> Option<bool> {
     if eq_pair(name, value, "orientation", "portrait") {
@@ -386,7 +390,7 @@ fn feature_bound(name: &str) -> (&str, &str) {
 }
 
 #[inline(never)]
-fn feature_actual<M: MediaEnv>(base: &str, media: &M) -> Option<f32> {
+fn feature_actual(base: &str, media: &dyn MediaEnv) -> Option<f32> {
     match canonical_feature(base)? {
         "width" => Some(media.viewport_width()),
         "height" => Some(media.viewport_height()),
@@ -404,11 +408,11 @@ fn feature_actual<M: MediaEnv>(base: &str, media: &M) -> Option<f32> {
 }
 
 #[inline(never)]
-fn compare_feature<M: MediaEnv>(
+fn compare_feature(
     base: &str,
     op: &str,
     raw: &str,
-    media: &M,
+    media: &dyn MediaEnv,
     limits: &StyleLimits,
 ) -> Option<bool> {
     let actual = feature_actual(base, media)?;
@@ -429,7 +433,7 @@ fn split_number_unit(s: &str) -> Option<(f32, &str)> {
     Some((num, s.get(end..)?))
 }
 
-fn parse_length_px<M: MediaEnv>(s: &str, media: &M, limits: &StyleLimits) -> Option<f32> {
+fn parse_length_px(s: &str, media: &dyn MediaEnv, limits: &StyleLimits) -> Option<f32> {
     let ctx = EvalContext {
         viewport_width: media.viewport_width(),
         viewport_height: media.viewport_height(),
@@ -525,7 +529,7 @@ fn valid_op(op: &str) -> bool {
 }
 
 #[inline(never)]
-fn eval_range_feature<M: MediaEnv>(inner: &str, media: &M, limits: &StyleLimits) -> Option<bool> {
+fn eval_range_feature(inner: &str, media: &dyn MediaEnv, limits: &StyleLimits) -> Option<bool> {
     let tokens = range_tokens(inner);
     match tokens.as_slice() {
         [name] => {
@@ -594,7 +598,7 @@ fn has_top_level_colon(s: &str) -> bool {
 
 #[inline(never)]
 fn eval_supports_comb(s: &str, limits: &StyleLimits, depth: u16) -> Option<bool> {
-    eval_combination(s, |part| {
+    eval_combination(s, &mut |part| {
         eval_supports(part.trim_ascii(), limits, depth + 1)
     })
 }

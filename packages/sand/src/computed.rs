@@ -67,10 +67,18 @@ pool_index!(
     CalcExprId
 );
 
+#[inline(never)]
 fn hash_item<T: Hash>(value: &T) -> u32 {
     let mut hasher = FxHasher::default();
     value.hash(&mut hasher);
     hasher.finish() as u32
+}
+
+/// Canonicalize a value on a cold path without inlining its field checks.
+#[cold]
+#[inline(never)]
+fn canonicalize<T>(value: T, canonical: fn(T) -> T) -> T {
+    canonical(value)
 }
 
 /// Current value of every custom property at one chain head, indexed by name.
@@ -160,24 +168,19 @@ struct Interner<T, Id> {
 }
 
 impl<T: Clone + Eq + Hash, Id: PoolIndex> Interner<T, Id> {
-    fn with_initial(initial: T) -> Self {
-        let mut interner = Self::with_initial_lazy(initial);
-        interner.ensure_slots();
-        interner
-    }
-
-    /// Build an interner with an initial item and no hash table until first use.
+    /// Build an interner with an initial item and no storage until first use.
     fn with_initial_lazy(initial: T) -> Self {
         Self {
-            initial: initial.clone(),
-            items: vec![initial],
+            initial,
+            items: Vec::new(),
             slots: Vec::new(),
             _id: std::marker::PhantomData,
         }
     }
 
+    #[inline(never)]
     fn intern(&mut self, value: T) -> Id {
-        if self.slots.is_empty() && self.items.first() == Some(&value) {
+        if self.slots.is_empty() && self.initial == value {
             return Id::from_index(0);
         }
         self.ensure_slots();
@@ -188,8 +191,9 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> Interner<T, Id> {
         self.push_new(value, hash)
     }
 
+    #[inline(never)]
     fn intern_ref(&mut self, value: &T) -> Id {
-        if self.slots.is_empty() && self.items.first() == Some(value) {
+        if self.slots.is_empty() && &self.initial == value {
             return Id::from_index(0);
         }
         self.ensure_slots();
@@ -211,6 +215,9 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> Interner<T, Id> {
 
     fn ensure_slots(&mut self) {
         if self.slots.is_empty() {
+            if self.items.is_empty() {
+                self.items.push(self.initial.clone());
+            }
             self.fill_slots(table_capacity(self.items.len()));
         }
     }
@@ -248,6 +255,7 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> Interner<T, Id> {
         }
     }
 
+    #[inline(never)]
     fn find_slot(&self, hash: u32, value: &T) -> Option<usize> {
         let mask = self.slots.len().checked_sub(1)?;
         let mut pos = hash as usize & mask;
@@ -283,13 +291,6 @@ struct InheritedInterner<T, Id> {
 }
 
 impl<T: Clone + Eq + Hash, Id: PoolIndex> InheritedInterner<T, Id> {
-    fn with_initial(initial: T) -> Self {
-        Self {
-            inner: Interner::with_initial(initial),
-            inherited: vec![Id::from_index(0)],
-        }
-    }
-
     fn with_initial_lazy(initial: T) -> Self {
         Self {
             inner: Interner::with_initial_lazy(initial),
@@ -297,6 +298,7 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> InheritedInterner<T, Id> {
         }
     }
 
+    #[inline(never)]
     fn intern(&mut self, value: T, project: fn(T) -> T) -> Id {
         self.inner.ensure_slots();
         let hash = hash_item(&value);
@@ -440,9 +442,9 @@ macro_rules! cold_getter {
 impl StylePool {
     pub fn new() -> Self {
         Self {
-            boxes: Interner::with_initial(ComputedBox::default()),
-            rares: InheritedInterner::with_initial(RareLayout::default()),
-            paints: InheritedInterner::with_initial(PaintStyle::default()),
+            boxes: Interner::with_initial_lazy(ComputedBox::default()),
+            rares: InheritedInterner::with_initial_lazy(RareLayout::default()),
+            paints: InheritedInterner::with_initial_lazy(PaintStyle::default()),
             custom_props: Interner::with_initial_lazy(CustomPropsEntry {
                 parent: CustomPropsId(0),
                 name: AtomId::EMPTY,
@@ -516,14 +518,15 @@ impl StylePool {
         if style.is_canonical() {
             return self.boxes.intern_ref(style);
         }
-        self.boxes.intern(style.canonical())
+        self.boxes
+            .intern(canonicalize(*style, ComputedBox::canonical))
     }
 
     pub fn intern_rare_layout(&mut self, rare: RareLayout) -> RareLayoutId {
         let rare = if rare.is_canonical() {
             rare
         } else {
-            rare.canonical()
+            canonicalize(rare, RareLayout::canonical)
         };
         self.rares.intern(rare, RareLayout::inherited_projection)
     }
@@ -532,7 +535,7 @@ impl StylePool {
         let paint = if paint.is_canonical() {
             paint
         } else {
-            paint.canonical()
+            canonicalize(paint, PaintStyle::canonical)
         };
         self.paints.intern(paint, PaintStyle::inherited_projection)
     }
@@ -773,7 +776,7 @@ impl StylePool {
     ) -> Option<CustomPropsId> {
         let key = (parent, custom_prop_key(name, value));
         let id = *self.custom_prop_cache.get(&key)?;
-        let entry = self.custom_props.items.get(id.index())?;
+        let entry = self.custom_props.get(id);
         let matches = entry.parent == parent && entry.name == name && entry.value == value;
         matches.then_some(id)
     }

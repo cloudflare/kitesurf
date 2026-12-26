@@ -1252,6 +1252,7 @@ fn invalid_custom<'a>(reg: Option<&PropertyRegistration>) -> ResolvedCustom<'a> 
     }
 }
 
+#[inline(never)]
 fn resolve_custom_value<'a, 'b, F>(
     raw: &'a str,
     reg: Option<&PropertyRegistration>,
@@ -1293,10 +1294,19 @@ where
     }
 }
 
+#[inline]
+fn set_slot<T>(slice: &mut [T], index: usize, value: T) {
+    if let Some(slot) = slice.get_mut(index) {
+        *slot = value;
+    }
+}
+
+type GraphEdges = SmallVec<[SmallVec<[usize; 2]>; 8]>;
+
+#[inline(never)]
 fn build_custom_graph<'a>(
     chosen: &[CustomChoice<'a, '_>],
-    refs: &mut Vec<&'a str>,
-) -> (FxHashMap<&'a str, usize>, Vec<SmallVec<[usize; 2]>>) {
+) -> (FxHashMap<&'a str, usize>, GraphEdges) {
     let n = chosen.len();
     let mut name_to_node: FxHashMap<&'a str, usize> = FxHashMap::default();
     for (index, choice) in chosen.iter().enumerate() {
@@ -1304,38 +1314,46 @@ fn build_custom_graph<'a>(
             name_to_node.insert(name, index);
         }
     }
-    let mut edges: Vec<SmallVec<[usize; 2]>> = vec![SmallVec::new(); n];
-    let mut last_seen = vec![0usize; n];
+    let mut edges: GraphEdges = SmallVec::from_elem(SmallVec::new(), n);
+    let mut last_seen = SmallVec::<[usize; 8]>::from_elem(0usize, n);
+    let mut refs: Vec<&'a str> = Vec::new();
     for (index, choice) in chosen.iter().enumerate() {
         let CustomChoice::Value { raw, .. } = *choice else {
             continue;
         };
         refs.clear();
-        collect_var_references(raw, refs);
+        collect_var_references(raw, &mut refs);
         let stamp = index + 1;
         for reference in refs.iter().copied() {
             let Some(&dep) = name_to_node.get(reference) else {
                 continue;
             };
-            if last_seen[dep] != stamp {
-                last_seen[dep] = stamp;
-                edges[index].push(dep);
+            let Some(seen) = last_seen.get_mut(dep) else {
+                continue;
+            };
+            if *seen != stamp {
+                *seen = stamp;
+                if let Some(edge) = edges.get_mut(index) {
+                    edge.push(dep);
+                }
             }
         }
     }
     (name_to_node, edges)
 }
 
+#[cold]
+#[inline(never)]
 fn mark_component(
     v: usize,
-    stack: &mut Vec<usize>,
+    stack: &mut SmallVec<[usize; 8]>,
     on_stack: &mut [bool],
     cyclic: &mut [bool],
     edges: &[SmallVec<[usize; 2]>],
 ) {
     let mut members: SmallVec<[usize; 4]> = SmallVec::new();
     while let Some(w) = stack.pop() {
-        on_stack[w] = false;
+        set_slot(on_stack, w, false);
         members.push(w);
         if w == v {
             break;
@@ -1343,56 +1361,64 @@ fn mark_component(
     }
     if members.len() > 1 {
         for node in members {
-            cyclic[node] = true;
+            set_slot(cyclic, node, true);
         }
-    } else if members.first() == Some(&v) && edges[v].contains(&v) {
-        cyclic[v] = true;
+    } else if members.first() == Some(&v) && edges.get(v).is_some_and(|edge| edge.contains(&v)) {
+        set_slot(cyclic, v, true);
     }
 }
 
-fn find_cyclic_components(edges: &[SmallVec<[usize; 2]>]) -> Vec<bool> {
+#[inline(never)]
+fn find_cyclic_components(edges: &[SmallVec<[usize; 2]>]) -> SmallVec<[bool; 8]> {
     let n = edges.len();
-    let mut index = vec![usize::MAX; n];
-    let mut low = vec![0usize; n];
-    let mut on_stack = vec![false; n];
-    let mut stack = Vec::new();
-    let mut call = Vec::new();
-    let mut cyclic = vec![false; n];
+    let mut index = SmallVec::<[usize; 8]>::from_elem(usize::MAX, n);
+    let mut low = SmallVec::<[usize; 8]>::from_elem(0usize, n);
+    let mut on_stack = SmallVec::<[bool; 8]>::from_elem(false, n);
+    let mut stack: SmallVec<[usize; 8]> = SmallVec::new();
+    let mut call: SmallVec<[(usize, usize); 8]> = SmallVec::new();
+    let mut cyclic = SmallVec::<[bool; 8]>::from_elem(false, n);
     let mut next = 0usize;
     for start in 0..n {
-        if index[start] != usize::MAX {
+        if index.get(start).copied() != Some(usize::MAX) {
             continue;
         }
-        index[start] = next;
-        low[start] = next;
+        set_slot(&mut index, start, next);
+        set_slot(&mut low, start, next);
         next += 1;
         stack.push(start);
-        on_stack[start] = true;
+        set_slot(&mut on_stack, start, true);
         call.push((start, 0usize));
         while let Some(&(v, pos)) = call.last() {
-            if pos < edges[v].len() {
+            let edge_len = edges.get(v).map_or(0, |edge| edge.len());
+            if pos < edge_len {
                 if let Some(top) = call.last_mut() {
                     top.1 = pos + 1;
                 }
-                let w = edges[v][pos];
-                if index[w] == usize::MAX {
-                    index[w] = next;
-                    low[w] = next;
+                let Some(&w) = edges.get(v).and_then(|edge| edge.get(pos)) else {
+                    continue;
+                };
+                let index_w = index.get(w).copied().unwrap_or(usize::MAX);
+                if index_w == usize::MAX {
+                    set_slot(&mut index, w, next);
+                    set_slot(&mut low, w, next);
                     next += 1;
                     stack.push(w);
-                    on_stack[w] = true;
+                    set_slot(&mut on_stack, w, true);
                     call.push((w, 0));
-                } else if on_stack[w] {
-                    low[v] = low[v].min(index[w]);
+                } else if on_stack.get(w).copied().unwrap_or(false) {
+                    let low_v = low.get(v).copied().unwrap_or(0);
+                    set_slot(&mut low, v, low_v.min(index_w));
                 }
                 continue;
             }
             call.pop();
-            if low[v] == index[v] {
+            let low_v = low.get(v).copied().unwrap_or(0);
+            if low_v == index.get(v).copied().unwrap_or(usize::MAX) {
                 mark_component(v, &mut stack, &mut on_stack, &mut cyclic, edges);
             }
             if let Some(&(parent, _)) = call.last() {
-                low[parent] = low[parent].min(low[v]);
+                let low_parent = low.get(parent).copied().unwrap_or(0);
+                set_slot(&mut low, parent, low_parent.min(low_v));
             }
         }
     }
@@ -1602,6 +1628,41 @@ fn apply_custom_literals<'a>(
 
 #[cold]
 #[inline(never)]
+fn seed_cyclic<'a>(
+    chosen: &[CustomChoice<'a, '_>],
+    cyclic: &[bool],
+    resolved: &mut [Option<ResolvedCustom<'a>>],
+) {
+    for ((slot, choice), &is_cyclic) in resolved.iter_mut().zip(chosen).zip(cyclic) {
+        if !is_cyclic {
+            continue;
+        }
+        if let CustomChoice::Value { reg, .. } = *choice {
+            *slot = Some(invalid_custom(reg));
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn apply_expanded_custom(
+    pool: &mut StylePool,
+    current: CustomPropsId,
+    atom: AtomId,
+    value: &str,
+    reg: Option<&PropertyRegistration>,
+) -> CustomPropsId {
+    match pool.try_set_expanded_custom_prop(current, atom, value) {
+        Some(next) => next,
+        None => match reg {
+            Some(reg) => restore_registered(reg, pool, current, atom),
+            None => pool.unset_custom_prop(current, atom),
+        },
+    }
+}
+
+#[cold]
+#[inline(never)]
 fn apply_custom_graph<'a>(
     chosen: &[CustomChoice<'a, '_>],
     base_custom: CustomPropsId,
@@ -1609,39 +1670,38 @@ fn apply_custom_graph<'a>(
     pool: &mut StylePool,
     atoms: &mut CustomAtoms,
 ) -> CustomPropsId {
-    let mut refs: Vec<&'a str> = Vec::new();
-    let (name_to_node, edges) = build_custom_graph(chosen, &mut refs);
+    let (name_to_node, edges) = build_custom_graph(chosen);
     let cyclic = find_cyclic_components(&edges);
     let n = chosen.len();
-    let mut resolved: Vec<Option<ResolvedCustom<'a>>> = (0..n).map(|_| None).collect();
-    for index in 0..n {
-        if !cyclic[index] {
+    let mut resolved: SmallVec<[Option<ResolvedCustom<'a>>; 8]> = SmallVec::new();
+    resolved.resize_with(n, || None);
+    seed_cyclic(chosen, &cyclic, &mut resolved);
+    let mut remaining = SmallVec::<[usize; 8]>::from_elem(0usize, n);
+    let mut dependents: GraphEdges = SmallVec::from_elem(SmallVec::new(), n);
+    let zipped = chosen.iter().zip(cyclic.iter()).zip(edges.iter());
+    for (index, ((choice, &is_cyclic), edge)) in zipped.enumerate() {
+        if is_cyclic || !matches!(*choice, CustomChoice::Value { .. }) {
             continue;
         }
-        let CustomChoice::Value { reg, .. } = chosen[index] else {
-            continue;
-        };
-        resolved[index] = Some(invalid_custom(reg));
-    }
-    let mut remaining = vec![0usize; n];
-    let mut dependents: Vec<SmallVec<[usize; 2]>> = vec![SmallVec::new(); n];
-    for index in 0..n {
-        if cyclic[index] || !matches!(chosen[index], CustomChoice::Value { .. }) {
-            continue;
-        }
-        for &dep in edges[index].iter() {
-            if !cyclic[dep] && matches!(chosen[dep], CustomChoice::Value { .. }) {
-                remaining[index] += 1;
-                dependents[dep].push(index);
+        let mut count = 0usize;
+        for &dep in edge {
+            if cyclic.get(dep).copied().unwrap_or(true) {
+                continue;
+            }
+            if !matches!(chosen.get(dep).copied(), Some(CustomChoice::Value { .. })) {
+                continue;
+            }
+            count += 1;
+            if let Some(list) = dependents.get_mut(dep) {
+                list.push(index);
             }
         }
+        set_slot(&mut remaining, index, count);
     }
-    let mut queue: Vec<usize> = Vec::new();
-    for index in 0..n {
-        if !cyclic[index]
-            && matches!(chosen[index], CustomChoice::Value { .. })
-            && remaining[index] == 0
-        {
+    let mut queue: SmallVec<[usize; 8]> = SmallVec::new();
+    let zipped = chosen.iter().zip(cyclic.iter()).zip(remaining.iter());
+    for (index, ((choice, &is_cyclic), &rem)) in zipped.enumerate() {
+        if !is_cyclic && matches!(*choice, CustomChoice::Value { .. }) && rem == 0 {
             queue.push(index);
         }
     }
@@ -1649,17 +1709,22 @@ fn apply_custom_graph<'a>(
     let mut head = 0usize;
     while let Some(&index) = queue.get(head) {
         head += 1;
-        let CustomChoice::Value { raw, reg, .. } = chosen[index] else {
+        let Some(&choice) = chosen.get(index) else {
+            continue;
+        };
+        let CustomChoice::Value { raw, reg, .. } = choice else {
             continue;
         };
         let (outcome, produced_text) = {
             let lookup = |lookup_name: &str| -> Option<&str> {
                 if let Some(&dep) = name_to_node.get(lookup_name) {
-                    return match resolved[dep].as_ref()? {
+                    return match resolved.get(dep)?.as_ref()? {
                         ResolvedCustom::Value(value) => Some(value.as_str()),
                         ResolvedCustom::Unset => None,
                         ResolvedCustom::RestoreRegistered => {
-                            let CustomChoice::Value { reg: Some(reg), .. } = chosen[dep] else {
+                            let CustomChoice::Value { reg: Some(reg), .. } =
+                                chosen.get(dep).copied()?
+                            else {
                                 return None;
                             };
                             registered_effective(reg)
@@ -1676,28 +1741,33 @@ fn apply_custom_graph<'a>(
         } else {
             outcome
         };
-        resolved[index] = Some(outcome);
-        for &dependent in dependents[index].iter() {
-            remaining[dependent] = remaining[dependent].saturating_sub(1);
-            if remaining[dependent] == 0 {
-                queue.push(dependent);
+        set_slot(&mut resolved, index, Some(outcome));
+        if let Some(list) = dependents.get(index) {
+            for &dependent in list {
+                let rem = remaining.get(dependent).copied().unwrap_or(0);
+                let next = rem.saturating_sub(1);
+                set_slot(&mut remaining, dependent, next);
+                if next == 0 {
+                    queue.push(dependent);
+                }
             }
         }
     }
     let mut current = base_custom;
-    for index in (0..n).rev() {
+    for (index, choice) in chosen.iter().enumerate().rev() {
         let CustomChoice::Value {
             atom,
             raw,
             memo,
             reg,
             ..
-        } = chosen[index]
+        } = *choice
         else {
             continue;
         };
-        let outcome = resolved[index]
-            .take()
+        let slot = resolved.get_mut(index);
+        let outcome = slot
+            .and_then(|slot| slot.take())
             .unwrap_or_else(|| invalid_custom(reg));
         current = match outcome {
             ResolvedCustom::Unset => pool.unset_custom_prop(current, atom),
@@ -1706,22 +1776,12 @@ fn apply_custom_graph<'a>(
                 None => pool.unset_custom_prop(current, atom),
             },
             ResolvedCustom::Value(value) => {
-                let expanded = contains_substitution(raw);
-                match (reg, expanded) {
-                    (Some(reg), true) => {
-                        match pool.try_set_expanded_custom_prop(current, atom, value.as_str()) {
-                            Some(next) => next,
-                            None => restore_registered(reg, pool, current, atom),
-                        }
-                    }
-                    (Some(_), false) => pool.set_custom_prop(current, atom, value.as_str()),
-                    (None, true) => {
-                        match pool.try_set_expanded_custom_prop(current, atom, value.as_str()) {
-                            Some(next) => next,
-                            None => pool.unset_custom_prop(current, atom),
-                        }
-                    }
-                    (None, false) => atoms.apply_value(memo, value.as_str(), current, atom, pool),
+                if contains_substitution(raw) {
+                    apply_expanded_custom(pool, current, atom, value.as_str(), reg)
+                } else if reg.is_some() {
+                    pool.set_custom_prop(current, atom, value.as_str())
+                } else {
+                    atoms.apply_value(memo, value.as_str(), current, atom, pool)
                 }
             }
         };
