@@ -234,6 +234,13 @@ fn push_construct_miss_slot(vm: &mut Vm, callee: ObjectId, site: u64) -> PackedR
     };
     let word3 = g1[1];
     if (word3 >> 16) & 0xFF != ObjectKind::Closure as u64 {
+        if Some(callee) == vm.intrinsics.promise.ctor
+            && argc >= 1
+            && vm.fuel > 1
+            && vm.heap.call_limit() != 0
+        {
+            return builtin::push_construct_promise(vm, vm.heap.call_limit(), a, resume_pc);
+        }
         if Some(callee) == vm.intrinsics.array_ctor && argc <= 1 {
             return construct_array_fast(vm, a, argc, resume_pc);
         }
@@ -561,6 +568,9 @@ pub(super) fn push_construct(
 ) -> Option<Resume> {
     if vm.frames.len() >= vm.frames.last()?.call_depth(limit) {
         return None;
+    }
+    if Some(callee) == vm.intrinsics.promise.ctor && site.argc >= 1 {
+        return builtin::push_construct_promise(vm, limit, site.a, site.resume_pc).into_option();
     }
     push_construct_checked(vm, callee, site)
 }

@@ -6,6 +6,7 @@
 //! These paths avoid building temporary `new_target_context` dictionaries on hot calls.
 
 use crate::builtins::FLAG_NON_CONSTRUCTIBLE;
+use crate::compiler::bytecode::Entry;
 use crate::error::JsError;
 use crate::heap::{FLAG_CTOR, FLAG_IS_PROTO, ObjHeader, ObjectKind};
 #[cfg(feature = "gc_zeal")]
@@ -352,6 +353,133 @@ pub(crate) fn construct_native_with_shim(
     let result = native.invoke(vm, host, shim, args);
     vm.exit_roots(base);
     Some(result)
+}
+
+/// Enters `new Promise(executor)` inside `run_u32` for plain JS closure executors.
+/// Keeps the promise in caller slot `a` and omits `reject` when the executor cannot read it.
+#[inline(never)]
+pub(super) fn push_construct_promise(
+    vm: &mut Vm,
+    limit: usize,
+    a: u8,
+    resume_pc: u32,
+) -> PackedResume {
+    let depth = vm.frames.len();
+    let Some(caller) = vm.frames.last() else {
+        return PackedResume::NONE;
+    };
+    if depth >= caller.call_depth(limit) {
+        return PackedResume::NONE;
+    }
+    let caller_base = caller.reg_base() as usize;
+    let slot = caller_base + usize::from(a);
+    let Some(callee) = vm.regs.get(slot).copied().and_then(Value::as_object) else {
+        return PackedResume::NONE;
+    };
+    if Some(callee) != vm.intrinsics.promise.ctor {
+        return PackedResume::NONE;
+    }
+    let Some(exec_id) = vm.regs.get(slot + 1).copied().and_then(Value::as_object) else {
+        return PackedResume::NONE;
+    };
+    let Some(proto) = vm.intrinsics.promise.proto else {
+        return PackedResume::NONE;
+    };
+    let Some(fn_shape) = vm.intrinsics.promise.function_shape else {
+        return PackedResume::NONE;
+    };
+    let Some(target) = super::find_plain(vm, exec_id) else {
+        return PackedResume::NONE;
+    };
+    let this = if !target.entry.has(Entry::CONVERTS_THIS) {
+        Value::UNDEFINED
+    } else {
+        vm.global_object
+            .map_or(Value::UNDEFINED, Value::from_object)
+    };
+    let can_omit = !target
+        .entry
+        .has(Entry::READS_EXTRA_ARGS | Entry::CONVERTS_THIS);
+    let write_argc = if can_omit {
+        target.entry.parameters().min(2)
+    } else {
+        2
+    };
+    let fn_proto = vm.intrinsics.function_proto;
+    let fn_index = vm.intrinsics.promise.function_index;
+    #[cfg(not(feature = "gc_zeal"))]
+    let (promise, resolve, reject) = {
+        let promise = vm.heap.alloc_inline_promise_fast(Some(proto));
+        #[cfg(test)]
+        for _ in 0..write_argc {
+            crate::counters::count(crate::counters::Event::StatefulFunction);
+        }
+        let resolve = if write_argc >= 1 {
+            Value::from_object(vm.heap.alloc_resolving_fn_fast(
+                fn_shape,
+                fn_proto,
+                fn_index,
+                promise,
+                crate::heap::promise::SHORTCUT_PROMISE_RESOLVE,
+            ))
+        } else {
+            Value::UNDEFINED
+        };
+        let reject = if write_argc >= 2 {
+            Value::from_object(vm.heap.alloc_resolving_fn_fast(
+                fn_shape,
+                fn_proto,
+                fn_index,
+                promise,
+                crate::heap::promise::SHORTCUT_PROMISE_REJECT,
+            ))
+        } else {
+            Value::UNDEFINED
+        };
+        (promise, resolve, reject)
+    };
+    #[cfg(feature = "gc_zeal")]
+    let (promise, resolve, reject, target) = {
+        let root_base = vm.enter_roots();
+        vm.root_temp(Value::from_object(exec_id));
+        let promise = crate::builtins::promise::new_promise(vm);
+        vm.root_temp(Value::from_object(promise));
+        let resolve = if write_argc >= 1 {
+            let r = crate::builtins::promise::alloc_resolving_inline(vm, promise, false);
+            vm.root_temp(r);
+            r
+        } else {
+            Value::UNDEFINED
+        };
+        let reject = if write_argc >= 2 {
+            let j = crate::builtins::promise::alloc_resolving_inline(vm, promise, true);
+            vm.root_temp(j);
+            j
+        } else {
+            Value::UNDEFINED
+        };
+        vm.exit_roots(root_base);
+        let Some(target) = super::find_plain(vm, exec_id) else {
+            return PackedResume::NONE;
+        };
+        (promise, resolve, reject, target)
+    };
+    vm.regs[slot] = Value::from_object(promise);
+    super::set_caller_pc(vm, resume_pc);
+    let base = slot + 1;
+    let place = super::Place {
+        ret_dst: crate::vm::frame::PROMISE_EXEC_DST | u16::from(a),
+        ..super::Place::new(base, write_argc)
+    };
+    let frame = super::push(vm, &target, place);
+    vm.regs[base] = this;
+    if write_argc >= 1 {
+        vm.regs[base + 1] = resolve;
+    }
+    if write_argc >= 2 {
+        vm.regs[base + 2] = reject;
+    }
+    PackedResume::some(super::Resume::at_code(vm, &frame, target.code))
 }
 
 #[cfg(test)]

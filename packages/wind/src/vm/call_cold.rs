@@ -20,7 +20,7 @@ use super::call::{
 use super::frame::{
     CLEAR_ON_RETURN, CallFrame, FRAME_IS_CONSTRUCT, FRAME_IS_GUARDED, FRAME_IS_INVOKE,
     FRAME_IS_SAMPLED, FRAME_IS_SUPER, FRAME_IS_TRAP, MAX_CALL_DEPTH, METHOD_GET_DST, NO_RESULT,
-    PendingCompletion,
+    PROMISE_EXEC_DST, PendingCompletion,
 };
 use super::indexed_ops::Ran;
 use super::Vm;
@@ -150,7 +150,7 @@ fn finish_return(vm: &mut Vm, host: Hooks<'_>, i: usize, f: CallFrame, v: Value)
                 _ => ReturnOutcome::Resumed,
             };
         }
-        if ret_dst != NO_RESULT {
+        if ret_dst != NO_RESULT && ret_dst & PROMISE_EXEC_DST == 0 {
             vm.regs[caller.reg_base() as usize + usize::from(ret_dst)] = v;
         }
         if f.has_flag(FRAME_IS_SUPER) {

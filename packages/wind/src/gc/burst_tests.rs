@@ -115,6 +115,13 @@ fn values_count_with_the_slots_they_are_in() {
         "for (let i = 0; i < 1000; i++) list[i] = new Promise(() => {}); 0",
     );
     vm.collect_garbage(&mut DefaultHost);
+    let inline_added = vm.heap.live_bytes() - bytes;
+    assert_eq!(inline_added, 1000 * 32, "{inline_added}");
+    run(
+        vm,
+        "for (let i = 0; i < 1000; i++) list[i] = Promise.reject(1); 0",
+    );
+    vm.collect_garbage(&mut DefaultHost);
     let added = vm.heap.live_bytes() - bytes;
     let each = 32 + size_of::<Option<PromiseData>>();
     assert!((1000 * each..1100 * each).contains(&added), "{added}");

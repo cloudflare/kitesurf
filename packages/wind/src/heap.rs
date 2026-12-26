@@ -14,7 +14,7 @@ mod elements;
 #[cfg(not(feature = "gc_zeal"))]
 mod entry_arrays;
 pub(crate) mod external;
-mod header;
+pub(crate) mod header;
 pub(crate) mod literal_sites;
 mod ordered;
 mod outside;

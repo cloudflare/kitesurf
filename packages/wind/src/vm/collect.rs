@@ -9,7 +9,7 @@ use super::Vm;
 use super::frame::{
     CLEAR_ON_RETURN, FRAME_IS_ASYNC, FRAME_IS_ENTRY, FRAME_IS_GENERATOR, FRAME_IS_INVOKE,
     FRAME_IS_ROUND, FRAME_IS_SUPER, FRAME_IS_TRAP, MAX_CALL_DEPTH, METHOD_GET_DST,
-    PendingCompletion,
+    PROMISE_EXEC_DST, PendingCompletion,
 };
 use crate::compiler::bytecode::{Opcode, decode_a, decode_op};
 use crate::gc::GcStats;
@@ -64,7 +64,9 @@ impl Vm {
             let caller = self.frames[idx - 1];
             let callee = self.frames[idx];
             let raw_dst = callee.ret_dst();
-            if callee.flags() & SKIP_CALLEE != 0 || raw_dst & METHOD_GET_DST != 0 {
+            if callee.flags() & SKIP_CALLEE != 0
+                || raw_dst & (METHOD_GET_DST | PROMISE_EXEC_DST) != 0
+            {
                 continue;
             }
             let dst = raw_dst & !CLEAR_ON_RETURN;

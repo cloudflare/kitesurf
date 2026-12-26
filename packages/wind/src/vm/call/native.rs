@@ -65,7 +65,8 @@ impl Native {
             callee,
             index: (word >> 32) as u32,
             shortcut: Shortcut((payload >> 32) as u32),
-            has_state: word & u64::from(FLAG_EXOTIC) != 0,
+            has_state: word & u64::from(FLAG_EXOTIC | crate::heap::header::FLAG_INLINE_RESOLVING)
+                != 0,
         })
     }
 

@@ -160,8 +160,11 @@ fn alloc_promise_with(vm: &mut Vm, proto: Option<ObjectId>, phase: Phase) -> Obj
     vm.rooted_alloc_object(SlabClass::Class0, header)
 }
 
-fn alloc_promise(vm: &mut Vm, proto: Option<ObjectId>) -> ObjectId {
-    alloc_promise_with(vm, proto, Phase::default())
+fn new_promise_with_proto(vm: &mut Vm, proto: Option<ObjectId>) -> ObjectId {
+    let mut header = ObjHeader::new(ObjectKind::Promise);
+    header.proto = proto;
+    header.aux_u32 = PROMISE_INLINE_PENDING;
+    vm.rooted_alloc_object(SlabClass::Class0, header)
 }
 
 pub(crate) fn new_promise(vm: &mut Vm) -> ObjectId {
@@ -256,38 +259,6 @@ fn spill_promise(vm: &mut Vm, promise: ObjectId, word: u64, data: PromiseData) -
         *cell = [u64::from(index), new_word];
     }
     index
-}
-
-#[cold]
-#[inline(never)]
-fn ensure_spilled(vm: &mut Vm, promise: ObjectId) -> Option<u32> {
-    let &[payload, word] = vm.heap.cells.get(promise.raw() as usize + 1)?;
-    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8() {
-        return None;
-    }
-    let tag = (word >> 32) as u32;
-    if tag == PROMISE_SPILLED {
-        return Some(payload as u32);
-    }
-    let (phase, handled) = match tag {
-        PROMISE_INLINE_FULFILLED => (Phase::Fulfilled(Value::from_bits(payload)), false),
-        PROMISE_INLINE_PENDING => (Phase::Pending(Reactions::None), false),
-        _ => (
-            Phase::Pending(Reactions::One(decode_inline_reaction(tag, payload)?)),
-            true,
-        ),
-    };
-    Some(spill_promise(
-        vm,
-        promise,
-        word,
-        PromiseData {
-            phase,
-            handled,
-            reported: false,
-            uses: 0,
-        },
-    ))
 }
 
 #[cold]
@@ -711,9 +682,18 @@ pub(super) fn note_unhandled(vm: &mut Vm, promise: ObjectId) -> bool {
 }
 
 /// The `uses` count of a promise that is about to hand out resolving functions.
-pub(super) fn resolving_uses(vm: &mut Vm, promise: ObjectId) -> u32 {
-    ensure_spilled(vm, promise)
-        .and_then(|index| vm.heap.promises.get_raw(index))
+pub(super) fn resolving_uses(vm: &Vm, promise: ObjectId) -> u32 {
+    let Some(&[payload, word]) = vm.heap.cells.get(promise.raw() as usize + 1) else {
+        return 0;
+    };
+    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8()
+        || (word >> 32) as u32 != PROMISE_SPILLED
+    {
+        return 0;
+    }
+    vm.heap
+        .promises
+        .get_raw(payload as u32)
         .map_or(0, |data| data.uses)
 }
 
@@ -727,12 +707,16 @@ pub(super) fn resolving_functions(vm: &mut Vm, promise: ObjectId) -> (Value, Val
 /// As `resolving_functions`, for a caller that has read `uses` already.
 pub(super) fn resolving_functions_at(vm: &mut Vm, promise: ObjectId, uses: u32) -> (Value, Value) {
     let [resolve, reject] = [false, true].map(|rejects| {
-        let slots = NativeSlots::Resolving {
-            promise,
-            uses,
-            rejects,
+        let function = if uses == 0 {
+            super::alloc_resolving_inline(vm, promise, rejects)
+        } else {
+            let slots = NativeSlots::Resolving {
+                promise,
+                uses,
+                rejects,
+            };
+            functions::alloc(vm, slots, 1)
         };
-        let function = functions::alloc(vm, slots, 1);
         vm.root_temp(function);
         function
     });
@@ -742,24 +726,157 @@ pub(super) fn resolving_functions_at(vm: &mut Vm, promise: ObjectId, uses: u32) 
 /// Uses up the pair that was created at `uses`. False means that one of the two already
 /// ran, so the call that asks has no effect.
 pub(super) fn use_resolving_functions(vm: &mut Vm, promise: ObjectId, uses: u32) -> bool {
-    // Only the counter changes, which the collector does not trace, so the slot is read
-    // directly and no write barrier is owed.
+    // Spilled promises only change the counter, which the collector does not trace, so the slot
+    // is read directly; inline pending promises spill through `spill_promise` and pay its barrier.
     let Some(&[payload, word]) = vm.heap.cells.get(promise.raw() as usize + 1) else {
         return false;
     };
-    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8()
-        || (word >> 32) as u32 != PROMISE_SPILLED
+    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8() {
+        return false;
+    }
+    let tag = (word >> 32) as u32;
+    if tag == PROMISE_INLINE_FULFILLED {
+        return false;
+    }
+    if tag == PROMISE_SPILLED {
+        let Some(data) = vm.heap.promises.slot_mut(payload as u32) else {
+            return false;
+        };
+        if data.uses != uses {
+            return false;
+        }
+        data.uses = uses.wrapping_add(1);
+        return true;
+    }
+    if uses != 0 {
+        return false;
+    }
+    let reaction = if tag == PROMISE_INLINE_PENDING {
+        None
+    } else {
+        match decode_inline_reaction(tag, payload) {
+            Some(reaction) => Some(reaction),
+            None => return false,
+        }
+    };
+    let (phase, handled) = match reaction {
+        None => (Phase::Pending(Reactions::None), false),
+        Some(reaction) => (Phase::Pending(Reactions::One(reaction)), true),
+    };
+    spill_promise(
+        vm,
+        promise,
+        word,
+        PromiseData {
+            phase,
+            handled,
+            reported: false,
+            uses: 1,
+        },
+    );
+    true
+}
+
+/// Whether a promise handed out resolving functions at `uses == 0` has already settled.
+pub(super) fn is_already_resolved_at_zero(vm: &Vm, promise: ObjectId) -> bool {
+    let Some(&[payload, word]) = vm.heap.cells.get(promise.raw() as usize + 1) else {
+        return false;
+    };
+    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8() {
+        return false;
+    }
+    let tag = (word >> 32) as u32;
+    if tag == PROMISE_INLINE_FULFILLED {
+        return true;
+    }
+    if tag == PROMISE_SPILLED {
+        return vm
+            .heap
+            .promises
+            .get_raw(payload as u32)
+            .is_none_or(|data| data.uses != 0);
+    }
+    false
+}
+
+/// Fulfills an inline pending promise directly when `value` cannot be a thenable.
+/// Returns `false` for anything that needs the general resolve path.
+pub(super) fn try_resolve_inline_fast(
+    vm: &mut Vm,
+    host: Host<'_>,
+    promise: ObjectId,
+    value: Value,
+) -> bool {
+    if let Some(target) = value.as_object()
+        && (target == promise
+            || !crate::vm::lookup_data(vm, target, vm.atom_then)
+                .is_some_and(|then| !then.is_object()))
     {
         return false;
     }
-    let Some(data) = vm.heap.promises.slot_mut(payload as u32) else {
+    let Some(&[p_payload, p_word]) = vm.heap.cells.get(promise.raw() as usize + 1) else {
         return false;
     };
-    if data.uses != uses {
+    if ((p_word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8() {
         return false;
     }
-    data.uses = uses.wrapping_add(1);
+    let tag = (p_word >> 32) as u32;
+    if tag == PROMISE_INLINE_FULFILLED {
+        return true;
+    }
+    if tag != PROMISE_SPILLED {
+        settle_inline_fulfilled(vm, host, promise, p_payload, p_word, value);
+        return true;
+    }
+    if use_resolving_functions(vm, promise, 0) {
+        settle_fulfilled(vm, host, promise, value);
+    }
     true
+}
+
+/// Rejects `promise` when an in-loop `new Promise(executor)` throws synchronously.
+/// Returns `true` when the caller has to report the rejection.
+pub(crate) fn reject_from_executor(vm: &mut Vm, promise: ObjectId, reason: Value) -> bool {
+    let Some(&[payload, word]) = vm.heap.cells.get(promise.raw() as usize + 1) else {
+        return false;
+    };
+    if ((word >> 16) & 0xFF) as u8 != ObjectKind::Promise.as_u8() {
+        return false;
+    }
+    let tag = (word >> 32) as u32;
+    if tag == PROMISE_INLINE_FULFILLED {
+        return false;
+    }
+    if tag != PROMISE_SPILLED {
+        spill_promise(
+            vm,
+            promise,
+            word,
+            PromiseData {
+                phase: Phase::Rejected(reason),
+                handled: false,
+                reported: false,
+                uses: 1,
+            },
+        );
+        return true;
+    }
+    let index = payload as u32;
+    let unhandled = {
+        let Some(data) = vm.heap.promises.slot_mut(index) else {
+            return false;
+        };
+        if data.uses != 0 || !matches!(data.phase, Phase::Pending(_)) {
+            return false;
+        }
+        data.uses = 1;
+        data.phase = Phase::Rejected(reason);
+        !data.handled
+    };
+    if reason.is_gc_managed() {
+        vm.heap.promises.note_write(index);
+    }
+    unhandled
 }
 
 /// Calls page code that receives resolving functions. Its error rejects the promise unless
@@ -814,7 +931,7 @@ pub(super) fn promise_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Val
         if let Some(proto) = proto {
             vm.root_temp(Value::from_object(proto));
         }
-        let promise = alloc_promise(vm, proto);
+        let promise = new_promise_with_proto(vm, proto);
         let value = Value::from_object(promise);
         vm.root_temp(value);
         call_with_resolving_functions(vm, host, promise, executor, Value::UNDEFINED);

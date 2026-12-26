@@ -88,7 +88,7 @@ pub(super) fn source_node(vm: &Vm, base: usize, source: u8) -> Option<Value> {
     if source == SCOPE_FROM_CLOSURE {
         let frame = vm.frames.last().copied()?;
         let header = vm.heap.header(frame.closure());
-        if header.flags & FLAG_INLINE_UPVALS != 0 {
+        if header.kind != ObjectKind::Closure || header.flags & FLAG_INLINE_UPVALS != 0 {
             return None;
         }
         let closure = vm.heap.closures.get_raw(header.payload as u32)?;

@@ -18,6 +18,7 @@ use super::super::frame::{
     CLEAR_ON_RETURN, FRAME_COLLECTS, FRAME_HAS_COLD, FRAME_HAS_PARKED, FRAME_IS_ASYNC,
     FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY, FRAME_IS_GENERATOR, FRAME_IS_INVOKE, FRAME_IS_ROUND,
     FRAME_IS_SAMPLED, FRAME_IS_STRICT, FRAME_IS_SUPER, FRAME_IS_TRAP, METHOD_GET_DST, NO_RESULT,
+    PROMISE_EXEC_DST,
 };
 use super::super::indexed_ops::Ran;
 use super::super::{Vm, exception, upvalue};
@@ -31,7 +32,8 @@ const LEAVES_LOOP: u16 =
 const SPECIAL_FLAGS: u32 =
     ((LEAVES_LOOP | FRAME_IS_ROUND | FRAME_IS_CONSTRUCT | FRAME_HAS_COLD | FRAME_IS_TRAP) as u32)
         << 16;
-const SPECIAL_RET_FLAGS: u32 = SPECIAL_FLAGS | (METHOD_GET_DST | CLEAR_ON_RETURN) as u32;
+const SPECIAL_RET_FLAGS: u32 =
+    SPECIAL_FLAGS | (METHOD_GET_DST | CLEAR_ON_RETURN | PROMISE_EXEC_DST) as u32;
 const SLOW_RETURN_MASK: u32 = ((LEAVES_LOOP as u32) << 16) | CLEAR_ON_RETURN as u32;
 
 /// Outcome of an in-loop return attempt. `Rewound` keeps the current `Pin` and jumps
@@ -135,8 +137,8 @@ pub(crate) fn fast_return(vm: &mut Vm, value: Value) -> FastReturn {
                 FastReturn::Slow
             };
         }
-        if ret_dst & METHOD_GET_DST != 0 {
-            return match finish_method_get_packed(vm, value, ret_dst as u8).into_option() {
+        if ret_dst & (METHOD_GET_DST | PROMISE_EXEC_DST) != 0 {
+            return match finish_special_dst_packed(vm, value, ret_dst).into_option() {
                 Some(res) => FastReturn::Resumed(res),
                 None => FastReturn::Slow,
             };
@@ -165,7 +167,27 @@ pub(crate) fn fast_return(vm: &mut Vm, value: Value) -> FastReturn {
 }
 
 #[inline(never)]
-fn finish_method_get_packed(vm: &mut Vm, value: Value, a: u8) -> PackedResume {
+fn finish_special_dst_packed(vm: &mut Vm, value: Value, ret_dst: u16) -> PackedResume {
+    if ret_dst & PROMISE_EXEC_DST != 0 {
+        let [.., caller, frame] = vm.frames.as_slice() else {
+            return PackedResume::NONE;
+        };
+        let (caller, frame) = (*caller, *frame);
+        let flags = frame.flags();
+        if flags
+            & (FRAME_HAS_COLD | FRAME_IS_CONSTRUCT | FRAME_IS_ROUND | FRAME_IS_TRAP | LEAVES_LOOP)
+            != 0
+        {
+            return PackedResume::NONE;
+        }
+        let reg_base = frame.reg_base();
+        if vm.open_upvals_top > reg_base {
+            upvalue::close_upvalues(vm, reg_base);
+        }
+        vm.frames.pop();
+        return PackedResume::some(Resume::at_regs(vm.regs.as_mut_ptr(), &caller));
+    }
+    let a = ret_dst as u8;
     let Some(callee_id) = value.as_object() else {
         return PackedResume::NONE;
     };
