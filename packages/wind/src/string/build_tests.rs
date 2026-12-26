@@ -615,9 +615,6 @@ fn chunked_text_builder_boundary_and_rope_shape() {
         arena.latin1_bytes(multi_id).as_deref(),
         Some(expected.as_slice())
     );
-    let lossy = build().into_lossy_string();
-    let expected_lossy = expected.iter().map(|&b| char::from(b)).collect::<String>();
-    assert_eq!(lossy, expected_lossy);
 }
 
 #[test]

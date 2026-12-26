@@ -409,28 +409,6 @@ impl TextBuilder {
             strings.adopt_ascii(out)
         }
     }
-
-    #[optimize(size)]
-    pub(crate) fn into_lossy_string(self) -> String {
-        let tail = if self.buf_len == UTF16_SENTINEL {
-            0
-        } else {
-            usize::from(self.buf_len)
-        };
-        match (self.units, self.chunks) {
-            (Units::Latin1(bytes), Some(state)) => {
-                let mut out = chunks::chunks_to_lossy_string(state, bytes);
-                out.extend(self.buf[..tail].iter().map(|&byte| char::from(byte)));
-                out
-            }
-            (Units::Latin1(bytes), None) => bytes
-                .iter()
-                .chain(&self.buf[..tail])
-                .map(|&byte| char::from(byte))
-                .collect(),
-            (Units::Utf16(units), _) => String::from_utf16_lossy(&units),
-        }
-    }
 }
 
 pub(crate) use chunks::{copy_slice_no_bulk, copy_up_to_8};
