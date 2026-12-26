@@ -483,9 +483,32 @@ fn lazy_span_flags(func: &crate::parser::ast::FunctionAst, strict: bool) -> u16 
 }
 
 impl<'a> Compiler<'a> {
+    fn short_needs_no_snapshot(&self, fn_id: crate::parser::ast::FnId, parent: usize) -> bool {
+        let func = &self.arena.functions[fn_id.0 as usize];
+        let no_refs = func.lazy.has(LazyBits::NO_REFS);
+        let refs = self.lazy_stub_refs(func.free_refs, parent, func.is_arrow, no_refs);
+        for &atom in refs.as_ref() {
+            if atom == Atom::INVALID {
+                continue;
+            }
+            if self
+                .lookup_binding_from(parent, atom)
+                .is_some_and(|binding| !binding.global)
+            {
+                return false;
+            }
+        }
+        self.can_omit_snapshot(parent, refs.as_ref(), func.is_arrow)
+    }
+
     #[inline(never)]
     #[optimize(size)]
-    pub(crate) fn lazy_eligible(&self, fn_id: crate::parser::ast::FnId, extra_flags: u16) -> bool {
+    pub(crate) fn lazy_eligible(
+        &self,
+        fn_id: crate::parser::ast::FnId,
+        parent: usize,
+        extra_flags: u16,
+    ) -> bool {
         let Some(store) = self.lazy_store.as_ref() else {
             return false;
         };
@@ -524,7 +547,18 @@ impl<'a> Compiler<'a> {
                 return false;
             }
         }
-        policy.force || bits.has(LazyBits::PREPARSED) || full_end - full_start >= policy.min_bytes
+        if policy.force
+            || bits.has(LazyBits::PREPARSED)
+            || full_end - full_start >= policy.min_bytes
+        {
+            return true;
+        }
+        // Short unrun functions in large scripts are smaller as 40-byte lazy stubs than compiled
+        // chunks, but only when they need neither an upvalue plan nor a compiler snapshot.
+        script.len >= crate::parser::preparse::MIN_PREPARSE_SOURCE
+            && policy.min_bytes <= crate::vm::Vm::DEFAULT_LAZY_MIN_BYTES
+            && full_end > full_start
+            && self.short_needs_no_snapshot(fn_id, parent)
     }
 
     #[cold]
@@ -547,7 +581,8 @@ impl<'a> Compiler<'a> {
         parent: usize,
         extra_flags: u16,
     ) -> Result<ChunkId, PError> {
-        let result = if self.lazy_store.is_some() && self.lazy_eligible(fn_id, extra_flags) {
+        let result = if self.lazy_store.is_some() && self.lazy_eligible(fn_id, parent, extra_flags)
+        {
             self.compile_lazy_child_function(fn_id, parent, extra_flags)
         } else {
             self.compile_function_chunk(fn_id, parent, extra_flags)
