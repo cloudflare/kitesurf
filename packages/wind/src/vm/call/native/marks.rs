@@ -17,10 +17,11 @@ pub(super) enum Owner {
     Global,
     Object(&'static str),
     Prototype(&'static str),
+    TypedArrayProto,
 }
 
 #[rustfmt::skip]
-pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 24] = [
+pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 25] = [
     (
         Owner::Global,
         &[
@@ -191,6 +192,28 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 24] = [
             ("getFloat64", Shortcut::DV_GET_F64),
             ("setFloat64", Shortcut::DV_SET_F64),
             ("byteLength", Shortcut::DV_BYTE_LENGTH),
+            ("getInt8", Shortcut::DV_GET_INT8),
+            ("setInt8", Shortcut::DV_SET_8),
+            ("getUint8", Shortcut::DV_GET_UINT8),
+            ("setUint8", Shortcut::DV_SET_8),
+            ("getInt16", Shortcut::DV_GET_INT16),
+            ("setInt16", Shortcut::DV_SET_16),
+            ("getUint16", Shortcut::DV_GET_UINT16),
+            ("setUint16", Shortcut::DV_SET_16),
+            ("getInt32", Shortcut::DV_GET_INT32),
+            ("setInt32", Shortcut::DV_SET_32),
+            ("getUint32", Shortcut::DV_GET_UINT32),
+            ("setUint32", Shortcut::DV_SET_32),
+            ("getFloat32", Shortcut::DV_GET_F32),
+            ("setFloat32", Shortcut::DV_SET_F32),
+        ],
+    ),
+    (
+        Owner::TypedArrayProto,
+        &[
+            ("subarray", Shortcut::TA_SUBARRAY),
+            ("set", Shortcut::TA_SET),
+            ("fill", Shortcut::TA_FILL),
         ],
     ),
     (Owner::Object("Date"), &[("now", Shortcut::DATE_NOW)]),
@@ -295,5 +318,6 @@ fn find_owner(vm: &mut Vm, owner: Owner) -> Option<ObjectId> {
             let prototype = own_entry(vm, constructor, vm.atom_prototype)?;
             prototype.value.as_object()
         }
+        Owner::TypedArrayProto => vm.intrinsics.typed_array_proto,
     }
 }

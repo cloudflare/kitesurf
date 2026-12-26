@@ -24,6 +24,7 @@ pub(in crate::vm::iter) const ARRAY_METHODS_INTACT: u32 = 8192;
 pub(in crate::vm::iter) const MAP_METHODS_INTACT: u32 = 16384;
 pub(in crate::vm::iter) const SET_METHODS_INTACT: u32 = 32768;
 pub(in crate::vm::iter) const REGEXP_ITER_SELF_INTACT: u32 = 65536;
+pub(crate) const TYPED_ARRAY_SPECIES_INTACT: u32 = 1 << 17;
 
 /// Cached epoch and bitmask for unchanged built-in iteration prototypes. Any write to a
 /// watched prototype bumps the epoch and invalidates this entry.
@@ -144,6 +145,50 @@ pub(in crate::vm::iter) fn typed_array_is_intact(vm: &mut Vm) -> bool {
     iteration_flags(vm) & TYPED_ARRAY_INTACT != 0
 }
 
+#[inline]
+pub(crate) fn typed_array_species_intact(vm: &mut Vm) -> bool {
+    iteration_flags(vm) & TYPED_ARRAY_SPECIES_INTACT != 0
+}
+
+fn check_typed_array_species(vm: &Vm) -> (bool, Option<ObjectId>) {
+    let Some(first_ctor) = vm.intrinsics.typed_array_ctors[0] else {
+        return (false, None);
+    };
+    let Some(ta_base) = vm.heap.proto_of(first_ctor) else {
+        return (false, None);
+    };
+    let species = Atom::from_symbol(crate::builtins::symbol::SYMBOL_SPECIES);
+    let Some(sp_entry) = own_entry(vm, ta_base, species) else {
+        return (false, Some(ta_base));
+    };
+    if !sp_entry.flags.is_accessor()
+        || !crate::builtins::array::is_default_species_getter(vm, sp_entry.value)
+    {
+        return (false, Some(ta_base));
+    }
+    for i in 0..12 {
+        let (Some(proto), Some(ctor)) = (
+            vm.intrinsics.typed_array_protos[i],
+            vm.intrinsics.typed_array_ctors[i],
+        ) else {
+            return (false, Some(ta_base));
+        };
+        if !holds_method(vm, proto, Atom::CONSTRUCTOR, Some(ctor)) {
+            return (false, Some(ta_base));
+        }
+        let header = vm.heap.header(ctor);
+        let valid_ctor = header.kind == ObjectKind::NativeFn
+            && header.flags & crate::heap::FLAG_CTOR != 0
+            && header.flags & crate::builtins::FLAG_NON_CONSTRUCTIBLE == 0
+            && header.proto == Some(ta_base)
+            && own_entry(vm, ctor, species).is_none();
+        if !valid_ctor {
+            return (false, Some(ta_base));
+        }
+    }
+    (true, Some(ta_base))
+}
+
 /// Whether `String.prototype[Symbol.iterator]` and the `next` of string iterators are still
 /// the ones the realm installed, found through the globals that installation recorded.
 fn creates_string_iterators(vm: &mut Vm, iter_proto: Option<ObjectId>) -> bool {
@@ -257,6 +302,16 @@ fn check(vm: &mut Vm) -> u32 {
     }
     for sub in vm.intrinsics.typed_array_protos.into_iter().flatten() {
         ic::watch(vm, sub, Some(sub));
+    }
+    let (ta_species_ok, ta_base) = check_typed_array_species(vm);
+    if ta_species_ok {
+        flags |= TYPED_ARRAY_SPECIES_INTACT;
+    }
+    if let Some(base) = ta_base {
+        ic::watch(vm, base, Some(base));
+    }
+    for ctor in vm.intrinsics.typed_array_ctors.into_iter().flatten() {
+        ic::watch(vm, ctor, Some(ctor));
     }
     if let Some(gen_proto) = vm.intrinsics.generator.proto {
         if generators_intact(vm, gen_proto) {

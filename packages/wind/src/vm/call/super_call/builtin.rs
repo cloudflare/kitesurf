@@ -66,6 +66,121 @@ fn alloc_empty_class0(
     vm.rooted_alloc_object(SlabClass::Class0, header)
 }
 
+/// Allocates a `Class0` cell with custom payload and `aux_u32`, keeping `gc_zeal` rooted.
+/// Callers must keep `proto` reachable when allocating on the non-`gc_zeal` fast path.
+#[inline(always)]
+pub(in crate::vm::call) fn alloc_class0_payload(
+    vm: &mut Vm,
+    kind: ObjectKind,
+    proto: Option<ObjectId>,
+    payload: u64,
+    aux_u32: u32,
+) -> ObjectId {
+    #[cfg(not(feature = "gc_zeal"))]
+    {
+        vm.heap
+            .alloc_class0_payload_fast(kind, proto, payload, aux_u32)
+    }
+    #[cfg(feature = "gc_zeal")]
+    {
+        let mut header = ObjHeader::new(kind);
+        header.proto = proto;
+        header.payload = payload;
+        header.aux_u32 = aux_u32;
+        vm.rooted_alloc_object(SlabClass::Class0, header)
+    }
+}
+
+/// Constructs `new TypedArray(n)` with non-negative `i32` or omitted length inside the loop.
+/// Non-integer arguments, OOM, and pending collections fall back to `ta_ctor`.
+#[inline(never)]
+pub(super) fn construct_typed_array_fast(
+    vm: &mut Vm,
+    a: u8,
+    argc: u8,
+    resume_pc: u32,
+    code: u8,
+) -> PackedResume {
+    let Some(caller) = vm.frames.last() else {
+        return PackedResume::NONE;
+    };
+    let caller_base = caller.reg_base() as usize;
+    let slot = caller_base + usize::from(a);
+    let len = if argc == 0 {
+        0u32
+    } else {
+        let Some(&arg0) = vm.regs.get(slot + 1) else {
+            return PackedResume::NONE;
+        };
+        if arg0.is_undefined() {
+            0u32
+        } else if let Some(n) = arg0.as_i32()
+            && n >= 0
+        {
+            n as u32
+        } else {
+            return PackedResume::NONE;
+        }
+    };
+    let Some(kind) = crate::builtins::typed_array_ops::TypedArrayKind::from_code(code) else {
+        return PackedResume::NONE;
+    };
+    let Some(byte_len) = len.checked_mul(kind.elem_size()) else {
+        return PackedResume::NONE;
+    };
+    let Some(proto) = vm.intrinsics.typed_array_protos[usize::from(code)] else {
+        return PackedResume::NONE;
+    };
+    let bytes = if byte_len == 0 {
+        Vec::new()
+    } else {
+        let Some(bytes) = crate::heap::try_alloc_zeroed_bytes(byte_len as usize) else {
+            return PackedResume::NONE;
+        };
+        bytes
+    };
+    let buf_raw = vm
+        .heap
+        .array_buffers
+        .alloc_raw(crate::heap::ArrayBufferData::new(bytes));
+    if vm.heap.array_buffers.has_grown() {
+        vm.heap.ask_for_look();
+    }
+    let ab_proto = vm.intrinsics.array_buffer_proto;
+    let buf = alloc_class0_payload(
+        vm,
+        ObjectKind::ArrayBuffer,
+        ab_proto,
+        u64::from(buf_raw),
+        byte_len,
+    );
+    let view_raw = vm.heap.typed_arrays.alloc_raw(crate::heap::TypedArrayData {
+        buffer: Some(buf),
+        byte_offset: 0,
+        length: len,
+        kind: code,
+        data: buf_raw,
+    });
+    let low = u64::from(view_raw);
+    let payload = if code <= crate::realm::TYPED_FLOAT64 && buf_raw != 0 && buf_raw < (1 << 28) {
+        let fast = (buf_raw << 4) | u32::from(code);
+        low | (u64::from(fast) << 32)
+    } else {
+        low
+    };
+    #[cfg(feature = "gc_zeal")]
+    let root_base = {
+        let base = vm.enter_roots();
+        vm.root_temp(Value::from_object(buf));
+        base
+    };
+    let view = alloc_class0_payload(vm, ObjectKind::TypedArray, Some(proto), payload, len);
+    #[cfg(feature = "gc_zeal")]
+    vm.exit_roots(root_base);
+    store_reg(vm, slot, Value::from_object(view));
+    PackedResume::same_frame(vm, caller_base, resume_pc)
+}
+
 /// Maps a cached built-in tag to its intrinsic prototype.
 /// Used when the subclass `prototype` property is not an object.
 pub(super) fn builtin_fallback_proto(vm: &Vm, tag: u8) -> Option<ObjectId> {

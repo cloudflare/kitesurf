@@ -218,4 +218,52 @@ impl super::Heap {
         header.payload = time_bits;
         self.alloc_object(super::SlabClass::Class0, header)
     }
+
+    /// Allocates a `Class0` cell with custom `payload` and `aux_u32` from `free_heads[0]`.
+    /// Callers must keep `proto` rooted because the cold fallback can grow slab pages.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(crate) fn alloc_class0_payload_fast(
+        &mut self,
+        kind: ObjectKind,
+        proto: Option<ObjectId>,
+        payload: u64,
+        aux_u32: u32,
+    ) -> ObjectId {
+        let head = self.free_heads[0];
+        if let Some(id) = ObjectId::from_raw(head)
+            && let Some([g0, g1]) = self.cells.get_mut(head as usize..head as usize + 2)
+        {
+            let word0 =
+                u64::from(ShapeId::EMPTY.0) | (u64::from(proto.map_or(0, ObjectId::raw)) << 32);
+            let word3 = u64::from(FLAG_EXTENSIBLE)
+                | (u64::from(kind.as_u8()) << 16)
+                | (u64::from(aux_u32) << 32);
+            self.free_heads[0] = g0[0] as u32;
+            *g0 = [word0, 0];
+            *g1 = [payload, word3];
+            self.live_bytes += super::SlabClass::Class0.cell_bytes() as usize;
+            self.alloc_count += 1;
+            self.allocs_since_gc[0] = self.allocs_since_gc[0].saturating_add(1);
+            return id;
+        }
+        self.alloc_c0_payload_slow(kind, proto, payload, aux_u32)
+    }
+
+    #[cfg(not(feature = "gc_zeal"))]
+    #[cold]
+    #[inline(never)]
+    fn alloc_c0_payload_slow(
+        &mut self,
+        kind: ObjectKind,
+        proto: Option<ObjectId>,
+        payload: u64,
+        aux_u32: u32,
+    ) -> ObjectId {
+        let mut header = ObjHeader::new(kind);
+        header.proto = proto;
+        header.payload = payload;
+        header.aux_u32 = aux_u32;
+        self.alloc_object(super::SlabClass::Class0, header)
+    }
 }

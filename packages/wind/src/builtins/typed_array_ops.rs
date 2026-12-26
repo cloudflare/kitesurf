@@ -199,7 +199,7 @@ pub(super) fn element_from_bits(kind: TypedArrayKind, raw: u64) -> TypedElement 
     TypedElement::Number(number)
 }
 
-pub(super) fn number_bits(kind: TypedArrayKind, value: f64) -> Res<u64> {
+pub(crate) fn number_bits(kind: TypedArrayKind, value: f64) -> Res<u64> {
     Ok(match kind {
         TypedArrayKind::Int8 | TypedArrayKind::Uint8 => u64::from(to_int32(value) as u8),
         TypedArrayKind::Uint8Clamped => u64::from(to_uint8_clamp(value)),

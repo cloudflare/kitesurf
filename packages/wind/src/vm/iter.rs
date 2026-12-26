@@ -83,7 +83,7 @@ pub(super) mod builtin;
 pub(crate) use builtin::{
     ARRAY_CONCAT_INTACT, ARRAY_SPECIES_INTACT, advance_builtin, array_concat_intact, iterator_ids,
     array_species_intact, is_intact as arrays_are_intact, regexp_iter_self_intact,
-    set_is_intact as sets_are_intact, string_is_intact,
+    set_is_intact as sets_are_intact, string_is_intact, typed_array_species_intact,
 };
 pub(super) use builtin::{Advanced, BuiltinIter, KnownIteration, run_builtin};
 mod create;

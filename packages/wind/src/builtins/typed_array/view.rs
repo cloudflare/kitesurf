@@ -30,7 +30,7 @@ pub(super) const VIEW_KIND: u8 = u8::MAX;
 /// Sits above `TYPED_FLOAT64` (`8`) so `typed_get_fast` and `typed_set_fast` ignore it.
 pub(crate) const FAST_DATA_VIEW: u32 = 0xF;
 /// NativeFn payload tag prefix for the twelve TypedArray constructors.
-pub(super) const TAG_TA: u64 = 0x100;
+pub(crate) const TAG_TA: u64 = 0x100;
 /// NativeFn payload tag for the ArrayBuffer constructor.
 pub(super) const TAG_AB: u64 = 0x201;
 /// NativeFn payload tag for the SharedArrayBuffer constructor.
@@ -38,10 +38,10 @@ pub(super) const TAG_SAB: u64 = 0x202;
 /// NativeFn payload tag for the DataView constructor.
 pub(super) const TAG_DV: u64 = 0x203;
 
-pub(super) const AB_RESIZABLE: u16 = 1 << 8;
-pub(super) const AB_SHARED: u16 = 1 << 9;
-pub(super) const AB_GROWABLE: u16 = 1 << 10;
-pub(super) const VIEW_TRACKING: u16 = 1 << 11;
+pub(crate) const AB_RESIZABLE: u16 = 1 << 8;
+pub(crate) const AB_SHARED: u16 = 1 << 9;
+pub(crate) const AB_GROWABLE: u16 = 1 << 10;
+pub(crate) const VIEW_TRACKING: u16 = 1 << 11;
 pub(crate) const VIEW_OOB: u16 = 1 << 12;
 const AB_IMMUTABLE: u16 = 1 << 13;
 

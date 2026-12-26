@@ -41,6 +41,7 @@ pub(crate) use intact::{
     ARRAY_CONCAT_INTACT, ARRAY_SPECIES_INTACT, KnownIteration, array_concat_intact,
     array_species_intact, is_intact, iterator_ids, map_is_intact, plain_array_like_len,
     plain_typed_array, regexp_iter_self_intact, set_is_intact, string_is_intact,
+    typed_array_species_intact,
 };
 pub(super) use intact::{
     ARRAY_ITER_SELF_INTACT, ARRAY_METHODS_INTACT, ASYNC_GENERATOR_INTACT, GENERATOR_RETURN_INTACT,
