@@ -289,6 +289,21 @@ pub(crate) fn set_is_intact(vm: &mut Vm) -> bool {
     iteration_flags(vm) & SET_INTACT != 0
 }
 
+#[inline]
+pub(super) fn array_iter_self_intact(vm: &mut Vm) -> bool {
+    iteration_flags(vm) & ARRAY_ITER_SELF_INTACT != 0
+}
+
+#[inline]
+pub(super) fn map_iter_self_intact(vm: &mut Vm) -> bool {
+    iteration_flags(vm) & MAP_ITER_SELF_INTACT != 0
+}
+
+#[inline]
+pub(super) fn set_iter_self_intact(vm: &mut Vm) -> bool {
+    iteration_flags(vm) & SET_ITER_SELF_INTACT != 0
+}
+
 /// Whether strings still iterate the built-in way, with no `return` to call on an early end.
 #[inline]
 pub(crate) fn string_is_intact(vm: &mut Vm) -> bool {
