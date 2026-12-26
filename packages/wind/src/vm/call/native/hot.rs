@@ -159,23 +159,6 @@ fn arg_or_undef(vm: &Vm, window: usize, argc: u8) -> Value {
 }
 
 #[inline(always)]
-fn args2_or_undef(vm: &Vm, window: usize, argc: u8) -> (Value, Value) {
-    if argc >= 2 {
-        match vm.regs.get(window + 2..window + 4) {
-            Some(&[first, second]) => (first, second),
-            _ => (Value::UNDEFINED, Value::UNDEFINED),
-        }
-    } else if argc == 1 {
-        (
-            vm.regs.get(window + 2).copied().unwrap_or(Value::UNDEFINED),
-            Value::UNDEFINED,
-        )
-    } else {
-        (Value::UNDEFINED, Value::UNDEFINED)
-    }
-}
-
-#[inline(always)]
 fn done_or_fallback(value: Value) -> HotOutcome {
     if !value.is_empty() {
         HotOutcome::Done(Packed::from_bits(value.to_bits()))
@@ -643,51 +626,51 @@ pub(in crate::vm::call) fn run_map(vm: &mut Vm, window: u32, argc_sc: u32) -> Va
     let sc = argc_sc >> 8;
     match Shortcut(sc) {
         Shortcut::MAP_GET => {
-            let Some(&this) = vm.regs.get(window + 1) else {
+            let Some((this, first)) = read_this_arg1(vm, window, argc) else {
                 return Value::EMPTY;
             };
             let Some(map) = payload_of(vm, this, ObjectKind::Map) else {
                 return Value::EMPTY;
             };
-            keyed::map_get(vm, map, arg_or_undef(vm, window, argc))
+            keyed::map_get(vm, map, first)
         }
         Shortcut::MAP_HAS => {
-            let Some(&this) = vm.regs.get(window + 1) else {
+            let Some((this, first)) = read_this_arg1(vm, window, argc) else {
                 return Value::EMPTY;
             };
             let Some(map) = payload_of(vm, this, ObjectKind::Map) else {
                 return Value::EMPTY;
             };
-            bool_value(keyed::map_has(vm, map, arg_or_undef(vm, window, argc)))
+            bool_value(keyed::map_has(vm, map, first))
         }
         Shortcut::MAP_SET => {
-            let Some(&this) = vm.regs.get(window + 1) else {
+            let Some((this, first, second)) = read_this_args2(vm, window, argc) else {
                 return Value::EMPTY;
             };
             let Some((id, map)) = object_payload_of(vm, this, ObjectKind::Map) else {
                 return Value::EMPTY;
             };
-            let (first, second) = args2_or_undef(vm, window, argc);
-            keyed::map_store_obj(vm, id, map, first, second);
+            if map == 0 || !keyed::try_map_update_indexed(vm, map, first, second) {
+                keyed::map_store_obj(vm, id, map, first, second);
+            }
             this
         }
         Shortcut::SET_HAS => {
-            let Some(&this) = vm.regs.get(window + 1) else {
+            let Some((this, first)) = read_this_arg1(vm, window, argc) else {
                 return Value::EMPTY;
             };
             let Some(set) = payload_of(vm, this, ObjectKind::Set) else {
                 return Value::EMPTY;
             };
-            bool_value(keyed::set_has(vm, set, arg_or_undef(vm, window, argc)))
+            bool_value(keyed::set_has(vm, set, first))
         }
         Shortcut::SET_ADD => {
-            let Some(&this) = vm.regs.get(window + 1) else {
+            let Some((this, first)) = read_this_arg1(vm, window, argc) else {
                 return Value::EMPTY;
             };
             let Some((id, set)) = object_payload_of(vm, this, ObjectKind::Set) else {
                 return Value::EMPTY;
             };
-            let first = arg_or_undef(vm, window, argc);
             keyed::set_add_obj(vm, id, set, first);
             this
         }

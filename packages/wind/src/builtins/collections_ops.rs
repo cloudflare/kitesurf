@@ -123,6 +123,26 @@ pub(crate) fn same_value_zero_parts(
     same_value_zero_slow(left, right, strings, bigints)
 }
 
+/// Compares a stored key with a probed key after a 32-bit hash match.
+/// Defers `is_bit_unique` to the slow path so LLVM does not hoist it before probe 0.
+#[inline(always)]
+pub(crate) fn same_value_zero_hashed(
+    left: Value,
+    right: Value,
+    strings: &crate::string::StringArena,
+    bigints: &crate::heap::Arena<crate::bigint::BigInt>,
+) -> bool {
+    #[cfg(test)]
+    COMPARISONS.set(COMPARISONS.get() + 1);
+    if left.to_bits() == right.to_bits() {
+        return true;
+    }
+    if Value::both_i32(left, right) {
+        return false;
+    }
+    same_value_zero_slow(left, right, strings, bigints)
+}
+
 #[inline(never)]
 fn same_value_zero_slow(
     left: Value,
@@ -130,6 +150,9 @@ fn same_value_zero_slow(
     strings: &crate::string::StringArena,
     bigints: &crate::heap::Arena<crate::bigint::BigInt>,
 ) -> bool {
+    if is_bit_unique(right) {
+        return false;
+    }
     if Value::both_number(left, right) {
         return Value::same_value_zero(left, right);
     }

@@ -5,7 +5,7 @@
 //! Keyed access to the `Map` and `Set` tables of a heap, by the payload index of their object.
 //! `(Value, Value)` entries select a `Map` and `Value` entries a `Set`.
 
-use crate::builtins::collections_ops::{hash_parts, same_value_zero_parts};
+use crate::builtins::collections_ops::{hash_parts, same_value_zero_hashed, same_value_zero_parts};
 use crate::heap::arena::BufferBytes;
 use crate::heap::{Arena, Entry, ObjHeader, ObjectKind, OrderedTable, SlabClass};
 use crate::shape::DictObject;
@@ -26,7 +26,7 @@ fn locate_in<E: Entry>(
     }
     let hash = hash_parts(key, strings, bigints);
     let at = table.probe(hash, |stored| {
-        same_value_zero_parts(stored, key, strings, bigints)
+        same_value_zero_hashed(stored, key, strings, bigints)
     });
     (at, Some(hash))
 }
@@ -73,7 +73,7 @@ pub(crate) fn map_get(vm: &mut Vm, payload: u32, key: Value) -> Value {
     }
     let hash = hash_parts(key, strings, bigints);
     match table.probe_entry(hash, |stored| {
-        same_value_zero_parts(stored, key, strings, bigints)
+        same_value_zero_hashed(stored, key, strings, bigints)
     }) {
         Some((_, value)) => value,
         None => Value::UNDEFINED,
@@ -106,7 +106,7 @@ fn has_in<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> bool {
     let hash = hash_parts(key, strings, bigints);
     table
         .probe(hash, |stored| {
-            same_value_zero_parts(stored, key, strings, bigints)
+            same_value_zero_hashed(stored, key, strings, bigints)
         })
         .is_some()
 }
@@ -216,7 +216,7 @@ fn store_payload<E: Entry>(vm: &mut Vm, payload: u32, entry: E) {
     let key = entry.key();
     let hash = hash_parts(key, strings, bigints);
     match table.probe_or_empty(hash, |stored| {
-        same_value_zero_parts(stored, key, strings, bigints)
+        same_value_zero_hashed(stored, key, strings, bigints)
     }) {
         Ok(at) => {
             table.update(at, entry);
@@ -252,7 +252,7 @@ pub(super) fn remove<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> bool {
         } else {
             let hash = hash_parts(key, strings, bigints);
             let Some((bucket_idx, at)) = table.probe_bucket(hash, |stored| {
-                same_value_zero_parts(stored, key, strings, bigints)
+                same_value_zero_hashed(stored, key, strings, bigints)
             }) else {
                 return (None, None);
             };
@@ -328,6 +328,36 @@ pub(crate) fn map_store(vm: &mut Vm, payload: u32, key: Value, value: Value) {
 #[cfg(test)]
 pub(crate) fn set_add_value(vm: &mut Vm, payload: u32, value: Value) {
     store_payload(vm, payload, canonical_key(value));
+}
+
+/// Updates an existing key of an indexed `Map` in place inside `call_map_slot`.
+/// Returns `false` for empty, unindexed, or absent keys so `map_store_obj` runs instead.
+#[inline(always)]
+pub(crate) fn try_map_update_indexed(vm: &mut Vm, payload: u32, key: Value, value: Value) -> bool {
+    let (arena, strings, bigints) = <(Value, Value) as Entry>::split_mut(&mut vm.heap);
+    let Some(table) = arena.slot_mut(payload) else {
+        return false;
+    };
+    if !table.is_indexed() {
+        return false;
+    }
+    let key = if key.is_i32() || key.is_object() {
+        key
+    } else {
+        canonical_key(key)
+    };
+    let hash = hash_parts(key, strings, bigints);
+    let Some(at) = table.probe_update_indexed(
+        hash,
+        |stored| same_value_zero_hashed(stored, key, strings, bigints),
+        (key, value),
+    ) else {
+        return false;
+    };
+    if value.is_gc_managed() {
+        arena.note_write_at(payload, at);
+    }
+    true
 }
 
 #[inline(never)]

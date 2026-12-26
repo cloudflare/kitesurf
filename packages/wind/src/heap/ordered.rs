@@ -107,20 +107,34 @@ impl Entry for Value {
     }
 }
 
-const EMPTY_SLOT: u32 = u32::MAX;
 const MIN_BUCKETS: usize = 16;
 
-#[derive(Clone, Copy, Debug)]
-struct Slot {
-    hash: u32,
-    at: u32,
-}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(transparent)]
+struct Slot(u64);
 
 impl Slot {
-    const EMPTY: Self = Self {
-        hash: 0,
-        at: EMPTY_SLOT,
-    };
+    const EMPTY: Self = Self(0);
+
+    #[inline(always)]
+    const fn new(hash: u32, at: u32) -> Self {
+        Self((((at + 1) as u64) << 32) | hash as u64)
+    }
+
+    #[inline(always)]
+    const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    #[inline(always)]
+    const fn hash(self) -> u32 {
+        self.0 as u32
+    }
+
+    #[inline(always)]
+    const fn at(self) -> u32 {
+        ((self.0 >> 32) as u32) - 1
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -209,41 +223,72 @@ impl<E: Entry> OrderedTable<E> {
 
     #[inline(always)]
     pub(crate) fn probe(&self, hash: u32, same: impl Fn(Value) -> bool) -> Option<usize> {
-        let len = self.buckets.len();
-        if len == 0 {
+        let buckets = &*self.buckets;
+        if buckets.is_empty() {
             return None;
         }
-        let mask = len - 1;
+        let entries = self.entries.as_slice();
+        let mask = buckets.len() - 1;
         let mut idx = (hash as usize) & mask;
         loop {
-            let slot = self.buckets[idx];
-            if slot.at == EMPTY_SLOT {
+            let slot = buckets[idx];
+            if slot.is_empty() {
                 return None;
             }
-            if slot.hash == hash && same(self.entries[slot.at as usize].key()) {
-                return Some(slot.at as usize);
+            if slot.hash() == hash && same(entries[slot.at() as usize].key()) {
+                return Some(slot.at() as usize);
             }
             idx = (idx + 1) & mask;
         }
     }
 
+    /// Probes an already-indexed table and returns the matching entry.
+    /// Callers must check `is_indexed()` first so the mask and slices stay hoisted.
     #[inline(always)]
     pub(crate) fn probe_entry(&self, hash: u32, same: impl Fn(Value) -> bool) -> Option<E> {
-        let len = self.buckets.len();
-        if len == 0 {
-            return None;
-        }
-        let mask = len - 1;
+        let buckets = &*self.buckets;
+        let entries = self.entries.as_slice();
+        let mask = buckets.len().wrapping_sub(1);
         let mut idx = (hash as usize) & mask;
         loop {
-            let slot = self.buckets[idx];
-            if slot.at == EMPTY_SLOT {
+            let slot = buckets[idx];
+            if slot.is_empty() {
                 return None;
             }
-            if slot.hash == hash {
-                let entry = self.entries[slot.at as usize];
+            if slot.hash() == hash {
+                let entry = entries[slot.at() as usize];
                 if same(entry.key()) {
                     return Some(entry);
+                }
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    /// Updates the matching entry of an indexed table in place, indexing `entries` once.
+    /// Callers must check `is_indexed()` first; returns `None` when the key is absent.
+    #[inline(always)]
+    pub(crate) fn probe_update_indexed(
+        &mut self,
+        hash: u32,
+        same: impl Fn(Value) -> bool,
+        entry: E,
+    ) -> Option<usize> {
+        let buckets = &*self.buckets;
+        let entries = self.entries.as_mut_slice();
+        let mask = buckets.len().wrapping_sub(1);
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let slot = buckets[idx];
+            if slot.is_empty() {
+                return None;
+            }
+            if slot.hash() == hash {
+                let at = slot.at() as usize;
+                let existing = &mut entries[at];
+                if same(existing.key()) {
+                    existing.update(entry);
+                    return Some(at);
                 }
             }
             idx = (idx + 1) & mask;
@@ -304,15 +349,17 @@ impl<E: Entry> OrderedTable<E> {
         hash: u32,
         same: impl Fn(Value) -> bool,
     ) -> Result<usize, usize> {
-        let mask = self.buckets.len() - 1;
+        let buckets = &*self.buckets;
+        let entries = self.entries.as_slice();
+        let mask = buckets.len() - 1;
         let mut idx = (hash as usize) & mask;
         loop {
-            let slot = self.buckets[idx];
-            if slot.at == EMPTY_SLOT {
+            let slot = buckets[idx];
+            if slot.is_empty() {
                 return Err(idx);
             }
-            if slot.hash == hash && same(self.entries[slot.at as usize].key()) {
-                return Ok(slot.at as usize);
+            if slot.hash() == hash && same(entries[slot.at() as usize].key()) {
+                return Ok(slot.at() as usize);
             }
             idx = (idx + 1) & mask;
         }
@@ -326,15 +373,17 @@ impl<E: Entry> OrderedTable<E> {
         hash: u32,
         same: impl Fn(Value) -> bool,
     ) -> Option<(usize, usize)> {
-        let mask = self.buckets.len() - 1;
+        let buckets = &*self.buckets;
+        let entries = self.entries.as_slice();
+        let mask = buckets.len() - 1;
         let mut idx = (hash as usize) & mask;
         loop {
-            let slot = self.buckets[idx];
-            if slot.at == EMPTY_SLOT {
+            let slot = buckets[idx];
+            if slot.is_empty() {
                 return None;
             }
-            if slot.hash == hash && same(self.entries[slot.at as usize].key()) {
-                return Some((idx, slot.at as usize));
+            if slot.hash() == hash && same(entries[slot.at() as usize].key()) {
+                return Some((idx, slot.at() as usize));
             }
             idx = (idx + 1) & mask;
         }
@@ -354,10 +403,7 @@ impl<E: Entry> OrderedTable<E> {
         if end == self.entries.capacity() || next_live * 4 > self.buckets.len() * 3 {
             return None;
         }
-        self.buckets[empty_bucket] = Slot {
-            hash,
-            at: end as u32,
-        };
+        self.buckets[empty_bucket] = Slot::new(hash, end as u32);
         self.entries.push(entry);
         self.live = next_live as u32;
         Some(end)
@@ -375,10 +421,7 @@ impl<E: Entry> OrderedTable<E> {
             rehash_buckets(&mut self.buckets, next);
             insert_slot(&mut self.buckets, hash, end);
         } else {
-            self.buckets[empty_bucket] = Slot {
-                hash,
-                at: end as u32,
-            };
+            self.buckets[empty_bucket] = Slot::new(hash, end as u32);
         }
         self.entries.push(entry);
         self.live = next_live as u32;
@@ -602,8 +645,8 @@ impl<E: Entry> OrderedTable<E> {
             self.buckets = Box::default();
         } else if !self.buckets.is_empty() {
             for slot in &mut self.buckets {
-                if slot.at != EMPTY_SLOT {
-                    slot.at = moved[slot.at as usize];
+                if !slot.is_empty() {
+                    *slot = Slot::new(slot.hash(), moved[slot.at() as usize]);
                 }
             }
             if oversized {
@@ -629,13 +672,10 @@ impl<E: Entry> OrderedTable<E> {
 fn insert_slot(buckets: &mut [Slot], hash: u32, at: usize) {
     let mask = buckets.len() - 1;
     let mut idx = (hash as usize) & mask;
-    while buckets[idx].at != EMPTY_SLOT {
+    while !buckets[idx].is_empty() {
         idx = (idx + 1) & mask;
     }
-    buckets[idx] = Slot {
-        hash,
-        at: at as u32,
-    };
+    buckets[idx] = Slot::new(hash, at as u32);
 }
 
 #[cold]
@@ -643,8 +683,8 @@ fn insert_slot(buckets: &mut [Slot], hash: u32, at: usize) {
 fn rehash_buckets(buckets: &mut Box<[Slot]>, new_len: usize) {
     let mut next = vec![Slot::EMPTY; new_len].into_boxed_slice();
     for slot in buckets.iter().copied() {
-        if slot.at != EMPTY_SLOT {
-            insert_slot(&mut next, slot.hash, slot.at as usize);
+        if !slot.is_empty() {
+            insert_slot(&mut next, slot.hash(), slot.at() as usize);
         }
     }
     *buckets = next;
@@ -656,10 +696,10 @@ fn remove_slot(buckets: &mut [Slot], hash: u32, at: u32) {
     let mut hole = (hash as usize) & mask;
     loop {
         let slot = buckets[hole];
-        if slot.at == EMPTY_SLOT {
+        if slot.is_empty() {
             return;
         }
-        if slot.at == at {
+        if slot.at() == at {
             break;
         }
         hole = (hole + 1) & mask;
@@ -672,11 +712,11 @@ fn remove_slot_at(buckets: &mut [Slot], mut hole: usize) {
     let mut cur = (hole + 1) & mask;
     loop {
         let next = buckets[cur];
-        if next.at == EMPTY_SLOT {
+        if next.is_empty() {
             buckets[hole] = Slot::EMPTY;
             return;
         }
-        let ideal = (next.hash as usize) & mask;
+        let ideal = (next.hash() as usize) & mask;
         if (hole.wrapping_sub(ideal) & mask) < (cur.wrapping_sub(ideal) & mask) {
             buckets[hole] = next;
             hole = cur;
