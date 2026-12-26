@@ -126,13 +126,11 @@ pub(crate) struct Slabs {
     chunk_next: *mut u8,
     chunk_end: *mut u8,
     chunk_bytes: usize,
-    next_chunk: usize,
 }
 
-/// Pages come from the heap in geometrically growing chunks: a page-aligned request costs the heap
-/// up to a page of alignment slack, which a lone page would pay every time.
-pub(crate) const CHUNK_MIN: usize = 32 * PAGE;
-pub(crate) const CHUNK_MAX: usize = 128 * PAGE;
+/// Chunks are never given back, so each must fit into a gap that freed buffers leave: larger ones
+/// go to the top and grow the memory. A lone page would pay a page of alignment slack every time.
+const CHUNK: usize = 32 * PAGE;
 
 impl Slabs {
     pub(crate) const fn new() -> Self {
@@ -143,7 +141,6 @@ impl Slabs {
             chunk_next: null_mut(),
             chunk_end: null_mut(),
             chunk_bytes: 0,
-            next_chunk: CHUNK_MIN,
         }
     }
 
@@ -272,14 +269,12 @@ impl Slabs {
             page
         } else {
             if self.chunk_next == self.chunk_end {
-                let size = self.next_chunk;
-                // SAFETY: `get_chunk` returns a live, page-aligned chunk of `size` bytes.
+                // SAFETY: `get_chunk` returns a live, page-aligned chunk of `CHUNK` bytes.
                 // The chunk is owned by these slabs until the allocator is torn down.
-                let chunk = NonNull::new(unsafe { get_chunk(size) })?;
+                let chunk = NonNull::new(unsafe { get_chunk(CHUNK) })?;
                 self.chunk_next = chunk.as_ptr();
-                self.chunk_end = unsafe { chunk.as_ptr().add(size) };
-                self.chunk_bytes += size;
-                self.next_chunk = (size * 2).min(CHUNK_MAX);
+                self.chunk_end = unsafe { chunk.as_ptr().add(CHUNK) };
+                self.chunk_bytes += CHUNK;
             }
             // SAFETY: the chunk contains a whole number of pages. Only the last
             // increment reaches the one-past pointer, which is never dereferenced.
@@ -442,9 +437,9 @@ mod tests {
         let slots = alloc_slots(
             &mut slabs,
             class,
-            slots_per_page(class) * (CHUNK_MIN / PAGE + 1),
+            slots_per_page(class) * (CHUNK / PAGE + 1),
         );
-        assert_eq!(slabs.page_bytes(), CHUNK_MIN + CHUNK_MIN * 2);
+        assert_eq!(slabs.page_bytes(), CHUNK * 2);
 
         for page in slots.chunks_exact(slots_per_page(class)) {
             unsafe {
@@ -493,7 +488,7 @@ mod tests {
         let more = alloc_slots(&mut slabs, other, slots_per_page(other) * 3);
         assert_eq!(slabs.pages, 4);
         assert_eq!(slabs.chunk_next, bump, "the three freed pages are reused");
-        assert_eq!(slabs.page_bytes(), CHUNK_MIN);
+        assert_eq!(slabs.page_bytes(), CHUNK);
         for &s in &more {
             unsafe { slabs.dealloc(s, layout(100, 4)) };
         }
@@ -517,7 +512,7 @@ mod tests {
     }
 
     #[test]
-    fn chunks_grow_from_128k_to_512k_and_keep_size_on_null() {
+    fn chunks_stay_at_128k_and_a_failed_one_counts_nothing() {
         unsafe fn null_chunk(_bytes: usize) -> *mut u8 {
             null_mut()
         }
@@ -526,17 +521,14 @@ mod tests {
         let null_slot = unsafe { slabs.alloc_with(class, null_chunk) };
         assert!(null_slot.is_null());
         assert_eq!(slabs.page_bytes(), 0);
-        assert_eq!(slabs.next_chunk, CHUNK_MIN);
 
         let per_page = slots_per_page(class);
         let mut slots = alloc_slots(&mut slabs, class, per_page * 32);
         assert_eq!(slabs.page_bytes(), 128 * 1024);
         slots.extend(alloc_slots(&mut slabs, class, 1));
-        assert_eq!(slabs.page_bytes(), 384 * 1024);
+        assert_eq!(slabs.page_bytes(), 256 * 1024);
         slots.extend(alloc_slots(&mut slabs, class, per_page * 64));
-        assert_eq!(slabs.page_bytes(), 896 * 1024);
-        slots.extend(alloc_slots(&mut slabs, class, per_page * 128));
-        assert_eq!(slabs.page_bytes(), 1408 * 1024);
+        assert_eq!(slabs.page_bytes(), 512 * 1024);
         for slot in slots {
             unsafe { slabs.dealloc(slot, layout(256, 8)) };
         }
