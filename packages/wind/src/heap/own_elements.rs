@@ -325,7 +325,6 @@ impl SpareElements {
             + self.i32s.len() * SPARE_I32_CAP * size_of::<i32>()
     }
 }
-
 #[cfg(not(feature = "gc_zeal"))]
 #[inline(always)]
 fn packed_i32_slice(kind: Option<&ElementsKind>) -> Option<&[i32]> {
@@ -337,7 +336,6 @@ fn packed_i32_slice(kind: Option<&ElementsKind>) -> Option<&[i32]> {
         _ => None,
     }
 }
-
 impl ElementsKind {
     #[inline(always)]
     pub(crate) fn may_hold_values(&self) -> bool {
@@ -347,7 +345,6 @@ impl ElementsKind {
         )
     }
 }
-
 impl ElementsArena {
     #[cold]
     #[inline(never)]
@@ -358,26 +355,22 @@ impl ElementsArena {
             self.has_values.remove(raw);
         }
     }
-
     #[inline(always)]
     pub(super) fn mark_has_values(&mut self, raw: u32) {
         if !self.has_values.contains(raw) {
             self.note_has_values(raw, true);
         }
     }
-
     #[inline(always)]
     pub(crate) fn mark_parts(&mut self) -> (&mut [u64], &[u64], &[Option<ElementsKind>]) {
         let (clean, slots) = self.slots.mark_parts();
         (clean, self.has_values.words(), slots)
     }
-
     pub(crate) fn trim_has_values(&mut self) {
         if !self.has_values.is_empty() {
             self.has_values.truncate(self.slots.slots_len() as usize);
         }
     }
-
     #[inline(always)]
     pub(super) fn free_owner_inner(&mut self, raw: u32) {
         let Self { slots, spares, .. } = self;
@@ -798,7 +791,12 @@ impl super::Heap {
             };
             spares.take_i32_slice(sub)
         };
-        self.alloc_packed_i32_slot(out)
+        let large = hi - lo > SPARE_I32_CAP;
+        let raw = self.alloc_packed_i32_slot(out);
+        if large && self.elements.slots.has_grown() {
+            self.ask_for_look();
+        }
+        raw
     }
 }
 
@@ -873,7 +871,14 @@ impl crate::vm::Vm {
             ConcatI32::Inline(len, data) => self
                 .heap
                 .alloc_inline_i32_slot(len, data[0], data[1], data[2]),
-            ConcatI32::Packed(out) => self.heap.alloc_packed_i32_slot(out),
+            ConcatI32::Packed(out) => {
+                let large = out.capacity() > SPARE_I32_CAP;
+                let raw = self.heap.alloc_packed_i32_slot(out);
+                if large && self.heap.elements.slots.has_grown() {
+                    self.heap.ask_for_look();
+                }
+                raw
+            }
         };
         Some(self.heap.alloc_dense_array_cell_raw(elem_raw, proto))
     }

@@ -746,7 +746,7 @@ pub(in crate::vm::call) fn run_map(vm: &mut Vm, window: u32, argc_sc: u32) -> Va
             let Some(id) = read_arg1(vm, window, argc).and_then(Value::as_object) else {
                 return Value::EMPTY;
             };
-            crate::builtins::object::copy::keys_shortcut(vm, id)
+            crate::builtins::object::copy::copy_cached_keys(vm, id)
         }
         Shortcut::OBJECT_ENTRIES => {
             let Some(id) = read_arg1(vm, window, argc).and_then(Value::as_object) else {

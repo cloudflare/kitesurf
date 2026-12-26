@@ -365,15 +365,22 @@ fn charge_work_exhaust(vm: &mut Vm, units: u64) -> bool {
 
 #[inline(never)]
 pub(crate) fn slice_fast(vm: &mut Vm, this: Value, start_arg: Value, end_arg: Value) -> Value {
-    let Some(elements) = slice_source_elements(vm, this) else {
+    let Some(proto) = vm.intrinsics.array_proto else {
         return Value::EMPTY;
+    };
+    let elements = match plain_array_elements_with_proto(vm, this, proto) {
+        Some(elements) => elements,
+        None => match slice_source_elements(vm, this) {
+            Some(elements) => elements,
+            None => return Value::EMPTY,
+        },
     };
     if !array_species_is_default(vm) {
         return Value::EMPTY;
     }
     #[cfg(not(feature = "gc_zeal"))]
     if let Some(id) = elements
-        && let Some(out) = slice_i32_fast(vm, id, start_arg, end_arg)
+        && let Some(out) = slice_i32_fast(vm, id, start_arg, end_arg, proto)
     {
         return out;
     }
@@ -416,16 +423,15 @@ fn slice_fast_other(
 }
 
 #[cfg(not(feature = "gc_zeal"))]
-enum SliceI32 {
-    Empty,
-    Inline(u8, i32, i32, i32),
-    Copy(usize, usize),
-}
-
-#[cfg(not(feature = "gc_zeal"))]
 #[inline(always)]
-fn slice_i32_fast(vm: &mut Vm, id: ElementsId, start_arg: Value, end_arg: Value) -> Option<Value> {
-    let (plan, count) = {
+fn slice_i32_fast(
+    vm: &mut Vm,
+    id: ElementsId,
+    start_arg: Value,
+    end_arg: Value,
+    proto: crate::value::ObjectId,
+) -> Option<Value> {
+    let (lo, hi, d0, d1, d2) = {
         let slice = match vm.heap.elements.get(id)? {
             ElementsKind::PackedI32(data) => data.as_slice(),
             ElementsKind::InlineI32 { len, data } => ElementsKind::inline_i32_slice(*len, data),
@@ -440,27 +446,27 @@ fn slice_i32_fast(vm: &mut Vm, id: ElementsId, start_arg: Value, end_arg: Value)
         };
         let lo = start as usize;
         let hi = (end as usize).max(lo);
-        let plan = match slice.get(lo..hi) {
-            None | Some([]) => SliceI32::Empty,
-            Some(&[a]) => SliceI32::Inline(1, a, 0, 0),
-            Some(&[a, b]) => SliceI32::Inline(2, a, b, 0),
-            Some(&[a, b, c]) => SliceI32::Inline(3, a, b, c),
-            Some(_) => SliceI32::Copy(lo, hi),
+        let sub = slice.get(lo..hi).unwrap_or(&[]);
+        let (d0, d1, d2) = match *sub {
+            [a, b, c] => (a, b, c),
+            [a, b] => (a, b, 0),
+            [a] => (a, 0, 0),
+            _ => (0, 0, 0),
         };
-        (plan, hi - lo)
+        (lo, hi, d0, d1, d2)
     };
+    let count = hi - lo;
     if !charge_work_ok(vm, count as u64) {
         return Some(Value::EMPTY);
     }
-    let elem_raw = match plan {
-        SliceI32::Empty => 0,
-        SliceI32::Inline(len, d0, d1, d2) => vm.heap.alloc_inline_i32_slot(len, d0, d1, d2),
-        SliceI32::Copy(lo, hi) => vm.heap.alloc_sliced_i32_slot(id, lo, hi),
+    let elem_raw = if count == 0 {
+        0
+    } else if count <= 3 {
+        vm.heap.alloc_inline_i32_slot(count as u8, d0, d1, d2)
+    } else {
+        vm.heap.alloc_sliced_i32_slot(id, lo, hi)
     };
-    Some(
-        vm.heap
-            .alloc_dense_array_cell_raw(elem_raw, vm.intrinsics.array_proto),
-    )
+    Some(vm.heap.alloc_dense_array_cell_raw(elem_raw, Some(proto)))
 }
 
 #[inline(never)]

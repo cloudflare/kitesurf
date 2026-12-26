@@ -49,8 +49,8 @@ fn alloc_empty_keys_array(vm: &mut Vm) -> Value {
     new_array(vm, ElementsKind::Empty)
 }
 
-#[inline]
-fn copy_cached_keys(vm: &mut Vm, id: ObjectId) -> Value {
+#[inline(always)]
+pub(crate) fn copy_cached_keys(vm: &mut Vm, id: ObjectId) -> Value {
     if vm.global_object == Some(id) {
         return Value::EMPTY;
     }
@@ -74,13 +74,6 @@ fn copy_cached_keys(vm: &mut Vm, id: ObjectId) -> Value {
     #[cfg(feature = "gc_zeal")]
     let list = alloc_shared_array(vm, cached, elems);
     list
-}
-
-/// Direct `run_map` entry for `Object.keys` so `call_map_slot` stays free of spills.
-/// Returns `Value::EMPTY` on cache miss, global object, or exotic receiver.
-#[inline(never)]
-pub(crate) fn keys_shortcut(vm: &mut Vm, id: ObjectId) -> Value {
-    copy_cached_keys(vm, id)
 }
 
 #[cfg(feature = "gc_zeal")]
