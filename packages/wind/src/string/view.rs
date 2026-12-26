@@ -109,13 +109,47 @@ const CACHED_LENGTH: usize = 128;
 /// Medium subjects like 512 KiB stylesheets stay cached while multi-MiB views are evicted early.
 const LARGE_VIEW_UNITS: usize = 512 * 1024;
 
-pub(super) fn alloc_shared_slot(shared: &mut Vec<Option<SourceText>>, text: SourceText) -> u32 {
-    if let Some(slot) = shared.iter().position(Option::is_none) {
-        shared[slot] = Some(text);
-        return slot as u32;
+/// Promoted `SourceText` slot table with an O(1) free list matching `alloc_buffer_slot`.
+/// Trailing empty slots still pop on free so `is_empty()` keeps the fast GC sweep path.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SharedSlots {
+    slots: Vec<Option<SourceText>>,
+    free: Vec<u32>,
+}
+
+impl SharedSlots {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.slots.is_empty()
     }
-    let slot = shared.len() as u32;
-    shared.push(Some(text));
+
+    #[inline]
+    pub(super) fn get(&self, slot: usize) -> Option<&Option<SourceText>> {
+        self.slots.get(slot)
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.slots.capacity() + self.free.capacity()
+    }
+}
+
+pub(super) fn alloc_shared_slot(shared: &mut SharedSlots, text: SourceText) -> u32 {
+    while let Some(slot) = shared.free.pop() {
+        if let Some(entry) = shared.slots.get_mut(slot as usize)
+            && entry.is_none()
+        {
+            *entry = Some(text);
+            return slot;
+        }
+    }
+    let slot = shared.slots.len() as u32;
+    shared.slots.push(Some(text));
     slot
 }
 
@@ -138,18 +172,24 @@ pub(super) fn alloc_buffer_slot(
 #[cold]
 #[inline(never)]
 pub(super) fn free_shared(
-    shared: &mut Vec<Option<SourceText>>,
+    shared: &mut SharedSlots,
     slot: u32,
     outlived: &mut dyn FnMut(SourceText),
 ) {
-    if let Some(entry) = shared.get_mut(slot as usize)
+    if let Some(entry) = shared.slots.get_mut(slot as usize)
         && let Some(text) = entry.take()
         && Arc::strong_count(&text) > 1
     {
         outlived(text);
     }
-    while shared.last().is_some_and(Option::is_none) {
-        shared.pop();
+    while shared.slots.last().is_some_and(Option::is_none) {
+        shared.slots.pop();
+    }
+    if (slot as usize) < shared.slots.len() {
+        shared.free.push(slot);
+    }
+    if shared.slots.is_empty() {
+        shared.free.clear();
     }
 }
 
@@ -178,7 +218,7 @@ impl StringArena {
         Self {
             dynamic: crate::heap::Arena::empty_placeholder(),
             compound: crate::heap::bits::BitSet::default(),
-            shared: Vec::new(),
+            shared: SharedSlots::default(),
             view: ViewCache::default(),
             literals: rustc_hash::FxHashMap::default(),
             short_cache: super::short_cache::ShortCacheSlot::default(),

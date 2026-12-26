@@ -680,6 +680,12 @@ impl ChunkFlags {
     pub const HAS_RUN: u16 = 1 << 8;
     /// Concise method or accessor: non-constructible and no own prototype.
     pub const METHOD: u16 = 1 << 9;
+    pub(crate) const SCAN_VALID: u16 = 1 << 10;
+    pub(crate) const SCAN_NEW_TARGET: u16 = 1 << 11;
+    pub(crate) const SCAN_AWAIT: u16 = 1 << 12;
+    pub(crate) const SCAN_EXTRA_ARGS: u16 = 1 << 13;
+    pub(crate) const SCAN_MASK: u16 =
+        Self::SCAN_VALID | Self::SCAN_NEW_TARGET | Self::SCAN_AWAIT | Self::SCAN_EXTRA_ARGS;
     /// Made by `bind`, or the parameters of a generator. Neither is code that a call can run.
     /// The two never meet, so they share the bit.
     pub(crate) const BOUND: u16 = 1 << 15;

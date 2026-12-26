@@ -101,46 +101,72 @@ fn push_source_escape(out: &mut String, unit: u16) {
     }
 }
 
-fn function_source_text(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<String> {
+fn push_function_source_arg(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    out: &mut String,
+) -> R<()> {
     let id = to_str(vm, host, value)?;
+    if let Some(ascii) = vm.heap.strings.ascii_text(id) {
+        out.push_str(ascii);
+        return Ok(());
+    }
     if vm.heap.strings.is_ascii(id) {
-        return Ok(vm.heap.strings.to_rust_string_lossy(id));
+        out.push_str(&vm.heap.strings.to_rust_string_lossy(id));
+        return Ok(());
     }
     let (source, has_surrogates) = crate::parser::string_source(&vm.heap.strings, id);
     if !has_surrogates {
-        return Ok(source);
+        out.push_str(&source);
+        return Ok(());
     }
-    let mut escaped = String::with_capacity(source.len() + 12);
     for ch in source.chars() {
         if let Some(unit) = crate::parser::surrogate_placeholder_unit(ch) {
-            push_source_escape(&mut escaped, unit);
+            push_source_escape(out, unit);
         } else {
-            escaped.push(ch);
+            out.push(ch);
         }
     }
-    Ok(escaped)
+    Ok(())
 }
 
-fn function_ctor_parts(
+fn build_function_source(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     args: &[Value],
-) -> R<(String, String)> {
-    let mut params = String::new();
-    let mut body = String::new();
+) -> R<(String, u32)> {
+    let sum_lens: usize = args
+        .iter()
+        .filter_map(|v| v.as_string())
+        .map(|id| vm.heap.strings.len(id) as usize)
+        .sum();
+    let commas = args.len().saturating_sub(2);
+    let mut out = String::with_capacity(sum_lens.saturating_add(commas).saturating_add(19));
+    out.push_str("(function (");
     let count = args.len();
-    for (index, &value) in args.iter().enumerate() {
-        let text = function_source_text(vm, host, value)?;
-        if index + 1 == count {
-            body = text;
-        } else {
-            if index > 0 {
-                params.push(',');
-            }
-            params.push_str(&text);
+    for (index, &value) in args.iter().take(count.saturating_sub(1)).enumerate() {
+        if index > 0 {
+            out.push(',');
         }
+        push_function_source_arg(vm, host, value, &mut out)?;
     }
-    Ok((params, body))
+    let body_open = out
+        .len()
+        .checked_add(3)
+        .and_then(|offset| u32::try_from(offset).ok())
+        .ok_or_else(|| {
+            err(
+                ErrorKind::SyntaxError,
+                "Source exceeds maximum parser input size",
+            )
+        })?;
+    out.push_str("\n) {\n");
+    if let Some(&body) = args.last() {
+        push_function_source_arg(vm, host, body, &mut out)?;
+    }
+    out.push_str("\n})");
+    Ok((out, body_open))
 }
 
 /// Compiles a parsed `new Function` body directly, keeping the 4 KB lazy deferral threshold.
@@ -191,23 +217,11 @@ fn function_ctor(
         for &value in args {
             vm.root_temp(value);
         }
-        let (params, body) = function_ctor_parts(vm, host, args)?;
-        vm.collect_if_due(host, params.len().saturating_add(body.len()));
+        let (raw_source, body_open) = build_function_source(vm, host, args)?;
+        vm.collect_if_due(host, raw_source.len());
         // Omit the name from the wrapper so the body never sees an inner `anonymous` binding.
         // `anonymous_source` and `inferred_name` supply `toString` and `name` lazily instead.
-        let source = crate::compiler::bytecode::source_text_from_string(format!(
-            "(function ({params}\n) {{\n{body}\n}})"
-        ));
-        let body_open = params
-            .len()
-            .checked_add(14)
-            .and_then(|offset| u32::try_from(offset).ok())
-            .ok_or_else(|| {
-                err(
-                    ErrorKind::SyntaxError,
-                    "Source exceeds maximum parser input size",
-                )
-            })?;
+        let source = crate::compiler::bytecode::source_text_from_string(raw_source);
         let (arena, mut lazy_refs) = vm.chunks.take_parser_scratch(source.len());
         let parsed = crate::parser::parse_dynamic_function_with_scratch(
             &source,
