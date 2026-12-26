@@ -427,6 +427,15 @@ pub(super) fn run_shortcut(
             )
             .to_bits();
         }
+        if shortcut == Shortcut::ENCODE_URI_COMPONENT || shortcut == Shortcut::ENCODE_URI {
+            return crate::builtins::uri::encode_uri_shortcut(
+                vm,
+                argc,
+                first,
+                shortcut == Shortcut::ENCODE_URI,
+            )
+            .to_bits();
+        }
         if (Shortcut::STRING_SUBSTRING.0..=Shortcut::ARRAY_AT.0).contains(&shortcut.0) {
             return text_methods::run(vm, shortcut, argc, this, first, second).to_bits();
         }

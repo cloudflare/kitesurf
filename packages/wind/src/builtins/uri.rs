@@ -14,7 +14,10 @@ use crate::error::{ErrorKind, JsError};
 #[cfg(feature = "local-uri")]
 use crate::heap::Heap;
 #[cfg(feature = "local-uri")]
-use crate::string::{MAX_STRING_UNITS, Text, check_string_limit, reserve_string_units};
+use crate::string::{
+    JsStringData, MAX_STRING_UNITS, SHORT_ASCII, Text, check_string_limit, invalid_string_length,
+    reserve_string_exact, reserve_string_units,
+};
 #[cfg(feature = "local-uri")]
 use crate::value::StringId;
 #[cfg(feature = "local-uri")]
@@ -31,7 +34,7 @@ fn uri_malformed() -> JsError {
 }
 
 #[cfg(feature = "local-uri")]
-fn is_uri_reserved(byte: u8) -> bool {
+const fn is_uri_reserved(byte: u8) -> bool {
     matches!(
         byte,
         b';' | b'/' | b'?' | b':' | b'@' | b'&' | b'=' | b'+' | b'$' | b','
@@ -39,7 +42,7 @@ fn is_uri_reserved(byte: u8) -> bool {
 }
 
 #[cfg(feature = "local-uri")]
-fn is_uri_mark(byte: u8) -> bool {
+const fn is_uri_mark(byte: u8) -> bool {
     matches!(
         byte,
         b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
@@ -47,10 +50,51 @@ fn is_uri_mark(byte: u8) -> bool {
 }
 
 #[cfg(feature = "local-uri")]
-fn is_encode_unescaped(byte: u8, include_reserved: bool) -> bool {
+const fn is_encode_unescaped(byte: u8, include_reserved: bool) -> bool {
     byte.is_ascii_alphanumeric()
         || is_uri_mark(byte)
         || (include_reserved && (is_uri_reserved(byte) || byte == b'#'))
+}
+
+#[cfg(feature = "local-uri")]
+const fn build_encode_extra(include_reserved: bool) -> [u8; 256] {
+    let mut table = [5u8; 256];
+    let mut b = 0usize;
+    while b < 128 {
+        table[b] = if is_encode_unescaped(b as u8, include_reserved) {
+            0
+        } else {
+            2
+        };
+        b += 1;
+    }
+    table
+}
+
+#[cfg(feature = "local-uri")]
+const COMP_EXTRA: [u8; 256] = build_encode_extra(false);
+#[cfg(feature = "local-uri")]
+const URI_EXTRA: [u8; 256] = build_encode_extra(true);
+
+#[cfg(feature = "local-uri")]
+const fn build_hex_pairs() -> [[u8; 2]; 256] {
+    let mut table = [[0u8; 2]; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        table[b] = [HEX[b >> 4], HEX[b & 0x0F]];
+        b += 1;
+    }
+    table
+}
+
+#[cfg(feature = "local-uri")]
+const HEX_PAIR: [[u8; 2]; 256] = build_hex_pairs();
+
+#[cfg(feature = "local-uri")]
+#[inline(always)]
+fn has_percent_u64(word: u64) -> bool {
+    let x = word ^ 0x2525_2525_2525_2525;
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080 != 0
 }
 
 #[cfg(feature = "local-uri")]
@@ -120,35 +164,87 @@ fn escape_byte(byte: u8) -> [u8; 3] {
     ]
 }
 
-/// Encodes Latin-1 text without widening it to UTF-16. A byte below 0x80 is its own UTF-8
-/// encoding, and the rest are the two UTF-8 bytes of their code point.
 #[cfg(feature = "local-uri")]
-fn encode_latin1(bytes: &[u8], include_reserved: bool, limit: usize) -> Result<Vec<u8>, JsError> {
-    let mut out = Vec::new();
-    reserve_string_units(&mut out, bytes.len().min(limit), limit)?;
-    let mut rest = bytes;
-    while let Some(&byte) = rest.first() {
-        let run = rest
-            .iter()
-            .take_while(|&&byte| byte < 0x80 && is_encode_unescaped(byte, include_reserved))
-            .count();
-        if run > 0 {
-            push_encoded(&mut out, &rest[..run], limit)?;
-            rest = &rest[run..];
-            continue;
-        }
-        rest = &rest[1..];
-        if byte < 0x80 {
-            push_encoded(&mut out, &escape_byte(byte), limit)?;
-            continue;
-        }
-        let mut pair = [0u8; 6];
-        let utf8 = [0xC0 | (byte >> 6), 0x80 | (byte & 0x3F)];
-        for (slot, &part) in pair.chunks_exact_mut(3).zip(utf8.iter()) {
-            slot.copy_from_slice(&escape_byte(part));
-        }
-        push_encoded(&mut out, &pair, limit)?;
+const ENCODE_STACK_CAP: usize = 128;
+
+#[cfg(feature = "local-uri")]
+#[inline(always)]
+fn flat_latin1_bytes(strings: &crate::string::StringArena, id: StringId) -> Option<&[u8]> {
+    match strings.get(id)? {
+        JsStringData::AsciiShort { hi, bytes, .. } => bytes.get(..usize::from(*hi >> 4)),
+        JsStringData::AsciiLong { text, .. } => Some(text.as_bytes()),
+        JsStringData::Latin1 { bytes, .. } => Some(bytes),
+        JsStringData::Slice { .. } => match strings.text(id) {
+            Some(Text::Latin1(bytes)) => Some(bytes),
+            _ => None,
+        },
+        JsStringData::Utf16 { .. } | JsStringData::Rope { .. } => None,
     }
+}
+
+/// Encodes Latin-1 bytes into `dst` in one pass with no allocations or unwind pads.
+/// Returns `None` if the encoded output does not fit in `dst`.
+#[cfg(feature = "local-uri")]
+fn encode_latin1_into_slice(
+    bytes: &[u8],
+    first: usize,
+    table: &[u8; 256],
+    dst: &mut [u8],
+) -> Option<usize> {
+    let total = dst.len();
+    if first > total {
+        return None;
+    }
+    let (head, mut rest) = dst.split_at_mut(first);
+    if first <= 8 {
+        for (slot, &byte) in head.iter_mut().zip(&bytes[..first]) {
+            *slot = byte;
+        }
+    } else {
+        head.copy_from_slice(&bytes[..first]);
+    }
+    for &byte in &bytes[first..] {
+        let extra = table[usize::from(byte)];
+        if extra == 0 {
+            let (slot, next) = rest.split_first_mut()?;
+            *slot = byte;
+            rest = next;
+        } else if extra == 2 {
+            let (slot, next) = rest.split_first_chunk_mut::<3>()?;
+            let [h0, h1] = HEX_PAIR[usize::from(byte)];
+            *slot = [b'%', h0, h1];
+            rest = next;
+        } else {
+            let (slot, next) = rest.split_first_chunk_mut::<6>()?;
+            let [a0, a1] = HEX_PAIR[usize::from(0xC0 | (byte >> 6))];
+            let [b0, b1] = HEX_PAIR[usize::from(0x80 | (byte & 0x3F))];
+            *slot = [b'%', a0, a1, b'%', b0, b1];
+            rest = next;
+        }
+    }
+    Some(total - rest.len())
+}
+
+#[cfg(feature = "local-uri")]
+#[cold]
+#[inline(never)]
+fn encode_latin1_long(
+    bytes: &[u8],
+    first: usize,
+    table: &[u8; 256],
+    limit: usize,
+) -> Result<Vec<u8>, JsError> {
+    let mut extra = 0usize;
+    for &byte in &bytes[first..] {
+        extra += usize::from(table[usize::from(byte)]);
+    }
+    let Some(out_len) = bytes.len().checked_add(extra) else {
+        return Err(invalid_string_length());
+    };
+    let mut out = Vec::new();
+    reserve_string_exact(&mut out, out_len, limit)?;
+    out.resize(out_len, 0);
+    let _ = encode_latin1_into_slice(bytes, first, table, &mut out);
     Ok(out)
 }
 
@@ -329,16 +425,128 @@ fn intern_units(heap: &mut Heap, units: &[u16]) -> Result<StringId, JsError> {
 }
 
 #[cfg(feature = "local-uri")]
-fn apply_id(heap: &mut Heap, id: StringId, include_reserved: bool) -> Result<StringId, JsError> {
+#[cold]
+#[inline(never)]
+fn encode_id_wide(
+    heap: &mut Heap,
+    id: StringId,
+    include_reserved: bool,
+) -> Result<StringId, JsError> {
     let limit = MAX_STRING_UNITS as usize;
-    let out = match heap.strings.text(id) {
-        Some(Text::Latin1(bytes)) => encode_latin1(bytes, include_reserved, limit)?,
-        _ => {
-            let units = heap.strings.code_units(id);
-            encode_impl(&units, include_reserved, limit)?
+    let table = if include_reserved {
+        &URI_EXTRA
+    } else {
+        &COMP_EXTRA
+    };
+    let out = match heap.strings.read(id) {
+        Text::Latin1(bytes) => {
+            let mut first = 0usize;
+            while first < bytes.len() && table[usize::from(bytes[first])] == 0 {
+                first += 1;
+            }
+            if first == bytes.len() {
+                None
+            } else {
+                Some(encode_latin1_long(bytes, first, table, limit)?)
+            }
+        }
+        Text::Utf16(units) => {
+            if units
+                .iter()
+                .all(|&u| u < 128 && table[usize::from(u as u8)] == 0)
+            {
+                None
+            } else {
+                Some(encode_impl(units, include_reserved, limit)?)
+            }
+        }
+        Text::Wide(wide) => {
+            let units = wide.to_vec();
+            Some(encode_impl(&units, include_reserved, limit)?)
         }
     };
-    Ok(heap.strings.adopt_latin1(out))
+    Ok(match out {
+        None => id,
+        Some(bytes) => heap.strings.adopt_latin1_chunk(bytes, true),
+    })
+}
+
+#[cfg(feature = "local-uri")]
+fn encode_id_fast(
+    heap: &mut Heap,
+    id: StringId,
+    include_reserved: bool,
+) -> Result<StringId, JsError> {
+    let table = if include_reserved {
+        &URI_EXTRA
+    } else {
+        &COMP_EXTRA
+    };
+    if !id.is_gc_managed() {
+        if id.0 == 0 {
+            return Ok(id);
+        }
+        let byte = (id.0 - 1) as u8;
+        if table[usize::from(byte)] == 0 {
+            return Ok(id);
+        }
+        let [h0, h1] = HEX_PAIR[usize::from(byte)];
+        let mut buf = [0u8; SHORT_ASCII];
+        buf[0] = b'%';
+        buf[1] = h0;
+        buf[2] = h1;
+        return Ok(heap.strings.alloc_short_ascii(buf, 3));
+    }
+    let Some(bytes) = flat_latin1_bytes(&heap.strings, id) else {
+        return encode_id_wide(heap, id, include_reserved);
+    };
+    let mut first = 0usize;
+    while first < bytes.len() && table[usize::from(bytes[first])] == 0 {
+        first += 1;
+    }
+    if first == bytes.len() {
+        return Ok(id);
+    }
+    if bytes.len() <= ENCODE_STACK_CAP {
+        let mut buf = [0u8; ENCODE_STACK_CAP];
+        if let Some(out_len) = encode_latin1_into_slice(bytes, first, table, &mut buf) {
+            return Ok(heap.strings.intern_known_ascii(&buf[..out_len]));
+        }
+    }
+    let out = encode_latin1_long(bytes, first, table, MAX_STRING_UNITS as usize)?;
+    Ok(heap.strings.adopt_latin1_chunk(out, true))
+}
+
+#[cfg(feature = "local-uri")]
+#[inline(never)]
+pub(crate) fn encode_uri_shortcut(
+    vm: &mut crate::vm::Vm,
+    argc: u8,
+    first: crate::value::Value,
+    include_reserved: bool,
+) -> crate::value::Value {
+    if argc == 0 {
+        return crate::value::Value::EMPTY;
+    }
+    let Some(id) = first.as_string() else {
+        if vm.fuel == u64::MAX
+            && (first.is_i32() || first.is_bool() || first.is_null() || first.is_undefined())
+        {
+            return vm
+                .heap
+                .strings
+                .primitive_text(first)
+                .map_or(crate::value::Value::EMPTY, crate::value::Value::from_string);
+        }
+        return crate::value::Value::EMPTY;
+    };
+    if vm.fuel != u64::MAX && vm.charge_work(u64::from(vm.heap.strings.len(id))).is_err() {
+        return crate::value::Value::EMPTY;
+    }
+    match encode_id_fast(&mut vm.heap, id, include_reserved) {
+        Ok(out) => crate::value::Value::from_string(out),
+        Err(_) => crate::value::Value::EMPTY,
+    }
 }
 
 #[cfg(feature = "local-uri")]
@@ -453,7 +661,7 @@ fn decode_long_latin1(
     let mut out = Vec::with_capacity(bytes.len());
     if let Some(all_ascii) = decode_latin1_vec(bytes, first_pct, preserve_reserved, &mut out)? {
         return Ok(if all_ascii {
-            heap.strings.adopt_ascii(out)
+            heap.strings.adopt_latin1_chunk(out, true)
         } else {
             heap.strings.adopt_latin1(out)
         });
@@ -488,8 +696,29 @@ fn decode_id_fast(
     id: StringId,
     preserve_reserved: bool,
 ) -> Result<StringId, JsError> {
-    let Some(Text::Latin1(bytes)) = heap.strings.text(id) else {
-        return decode_id_utf16(heap, id, preserve_reserved);
+    if !id.is_gc_managed() {
+        return if id.0 == u32::from(b'%') + 1 {
+            Err(uri_malformed())
+        } else {
+            Ok(id)
+        };
+    }
+    let bytes = match heap.strings.get(id) {
+        Some(data @ JsStringData::AsciiShort { hi, bytes, .. }) => {
+            if let Some((w0, w1, _)) = data.short_words()
+                && !has_percent_u64(w0)
+                && !has_percent_u64(w1)
+            {
+                return Ok(id);
+            }
+            bytes.get(..usize::from(*hi >> 4)).unwrap_or(bytes)
+        }
+        Some(JsStringData::AsciiLong { text, .. }) => text.as_bytes(),
+        Some(JsStringData::Latin1 { bytes, .. }) => bytes,
+        _ => match heap.strings.text(id) {
+            Some(Text::Latin1(bytes)) => bytes,
+            _ => return decode_id_utf16(heap, id, preserve_reserved),
+        },
     };
     if bytes.len() > 32 {
         return decode_long_latin1(heap, id, preserve_reserved);
@@ -542,7 +771,7 @@ fn decode_id_fast(
     }
     let out = &buf[..out_len];
     Ok(if non_ascii & 0x80 == 0 {
-        heap.strings.intern_ascii(out)
+        heap.strings.intern_known_ascii(out)
     } else {
         heap.strings.intern_latin1(out)
     })
@@ -574,13 +803,13 @@ pub(crate) fn decode_uri_shortcut(
 /// `encodeURI` over heap string handles.
 #[cfg(feature = "local-uri")]
 pub fn encode_uri_id(heap: &mut Heap, id: StringId) -> Result<StringId, JsError> {
-    apply_id(heap, id, true)
+    encode_id_fast(heap, id, true)
 }
 
 /// `encodeURIComponent` over heap string handles.
 #[cfg(feature = "local-uri")]
 pub fn encode_uri_component_id(heap: &mut Heap, id: StringId) -> Result<StringId, JsError> {
-    apply_id(heap, id, false)
+    encode_id_fast(heap, id, false)
 }
 
 /// `decodeURI` over heap string handles.
@@ -621,6 +850,17 @@ pub(crate) fn decode_uri_shortcut(
 }
 
 #[cfg(not(feature = "local-uri"))]
+#[inline(never)]
+pub(crate) fn encode_uri_shortcut(
+    _vm: &mut crate::vm::Vm,
+    _argc: u8,
+    _first: crate::value::Value,
+    _include_reserved: bool,
+) -> crate::value::Value {
+    crate::value::Value::EMPTY
+}
+
+#[cfg(not(feature = "local-uri"))]
 mod delegated {
     use crate::error::JsError;
     use crate::heap::Heap;
@@ -645,212 +885,5 @@ mod delegated {
 pub use delegated::*;
 
 #[cfg(all(test, feature = "local-uri"))]
-mod tests {
-    use super::*;
-
-    fn u(text: &str) -> Vec<u16> {
-        text.encode_utf16().collect()
-    }
-    fn ok(units: &[u16]) -> String {
-        String::from_utf16_lossy(units)
-    }
-    fn encoded(bytes: Vec<u8>) -> String {
-        bytes.into_iter().map(char::from).collect()
-    }
-    fn e(text: &str) -> String {
-        encoded(encode_uri(&u(text)).expect("encodeURI"))
-    }
-    fn ec(text: &str) -> String {
-        encoded(encode_uri_component(&u(text)).expect("encodeURIComponent"))
-    }
-    fn d(text: &str) -> String {
-        ok(&decode_uri(&u(text)).expect("decodeURI"))
-    }
-    fn dc(text: &str) -> String {
-        ok(&decode_uri_component(&u(text)).expect("decodeURIComponent"))
-    }
-    #[test]
-    fn encode_uri_sets_and_surrogates_are_exact() {
-        assert_eq!(e(";é#"), ";%C3%A9#");
-        assert_eq!(ec(";/é#"), "%3B%2F%C3%A9%23");
-        assert_eq!(e("😀"), "%F0%9F%98%80");
-        assert_eq!(ec("AZaz09-_.!~*'()"), "AZaz09-_.!~*'()");
-        for units in [vec![0xD800], vec![0xDC00], vec![0xD800, 0x41]] {
-            assert!(matches!(encode_uri(&units), Err(err) if err.kind == ErrorKind::UriError));
-            assert!(
-                matches!(encode_uri_component(&units), Err(err) if err.kind == ErrorKind::UriError)
-            );
-        }
-    }
-    #[test]
-    fn encode_respects_the_string_limit() {
-        let units: Vec<u16> = "\u{0800}".repeat(4).encode_utf16().collect();
-        let fitted = encode_impl(&units, true, 36).expect("fits");
-        assert_eq!(fitted.len(), 36);
-        let error = encode_impl(&units, true, 35).expect_err("too long");
-        assert_eq!(error.kind, ErrorKind::RangeError);
-        assert_eq!(error.message, "Invalid string length");
-        let ascii: Vec<u16> = "a".repeat(100).encode_utf16().collect();
-        let error = encode_impl(&ascii, false, 10).expect_err("long ascii");
-        assert_eq!(error.kind, ErrorKind::RangeError);
-        assert_eq!(error.message, "Invalid string length");
-    }
-    #[test]
-    fn decode_preserves_reserved_escapes_and_decodes_utf8() {
-        assert_eq!(d("%2F%2f%23"), "%2F%2f%23");
-        assert_eq!(dc("%2F%2f%23"), "//#");
-        assert_eq!(d("/a%20b#c"), "/a b#c");
-        assert_eq!(d("%E2%82%AC"), "€");
-        assert_eq!(dc("%F0%9F%98%80"), "😀");
-        assert_eq!(d("%25"), "%");
-        assert_eq!(decode_uri(&[0xD800]), Ok(vec![0xD800]));
-    }
-    #[test]
-    fn decode_rejects_malformed_and_invalid_utf8() {
-        let bad = [
-            "%",
-            "%2",
-            "%GG",
-            "%80",
-            "%C0%AF",
-            "%C1%BF",
-            "%E0%80%AF",
-            "%ED%A0%80",
-            "%F0%80%80%AF",
-            "%F4%90%80%80",
-            "%C2",
-            "%C2%41",
-            "%E2%82",
-            "%F0%9F%98",
-        ];
-        for input in bad {
-            let units = u(input);
-            assert!(matches!(decode_uri(&units), Err(err) if err.kind == ErrorKind::UriError));
-            assert!(
-                matches!(decode_uri_component(&units), Err(err) if err.kind == ErrorKind::UriError)
-            );
-        }
-    }
-    #[test]
-    fn escape_and_unescape_follow_annex_b() {
-        let escaped = ok(&escape(&u("abc-_.!~*()+ /@é€😀")));
-        assert_eq!(escaped, "abc-_.%21%7E*%28%29+%20/@%E9%u20AC%uD83D%uDE00");
-        assert_eq!(ok(&escape(&[0xD800])), "%uD800");
-        assert_eq!(
-            ok(&unescape(&u("%u0041%41%uD83D%uDE00%u00e9%u"))),
-            "AA😀é%u"
-        );
-        assert_eq!(ok(&unescape(&u("%U0041%u0041"))), "%U0041A");
-        assert_eq!(ok(&unescape(&u("%u12"))), "%u12");
-        let original = u("a b/é😀");
-        assert_eq!(unescape(&escape(&original)), original);
-    }
-    #[test]
-    fn decode_uri_short_medium_long_latin1_and_wide() {
-        let script = r#"
-            const s1 = decodeURIComponent("a%20b%26c%3Dd");
-            const s2 = decodeURIComponent("plain_ascii_no_pct");
-            const s3 = decodeURIComponent("caf\u00e9");
-            const s4 = decodeURIComponent("caf\u00e9%20%C3%A9%C2%A0");
-            const s5 = decodeURIComponent("x%E2%82%ACy%F0%9F%98%80z");
-            const med = "a".repeat(40) + "%20" + "b".repeat(40) + "%C3%A9";
-            const s6 = decodeURIComponent(med);
-            const lng = "k".repeat(300) + "%26" + "v".repeat(50);
-            const s7 = decodeURIComponent(lng);
-            const lngWide = "m".repeat(300) + "%E2%82%AC" + "n".repeat(10);
-            const s8 = decodeURIComponent(lngWide);
-            const s9 = decodeURI("\uD800").charCodeAt(0);
-            [s1, s2, s3, s4, s5, s6.length + ":" + s6.slice(39, 43) + ":" + s6.slice(-2), s7.length + ":" + s7.slice(299, 302), s8.length + ":" + s8.slice(299, 302), s9].join("|")
-        "#;
-        assert_eq!(
-            crate::eval_fresh(script).expect("eval"),
-            "a b&c=d|plain_ascii_no_pct|café|café é\u{00A0}|x€y😀z|82:a bb:bé|351:k&v|311:m€n|55296"
-        );
-    }
-
-    #[test]
-    fn decode_uri_preserves_reserved_case_via_shortcut() {
-        let script = r#"
-            const raw = "%2F%2f%3B%3b%23%2B%24%2C%3F%3A%40%26%3D%20%25";
-            decodeURI(raw) + "|" + decodeURIComponent(raw) + "|" + decodeURI("%2F%2f")
-        "#;
-        assert_eq!(
-            crate::eval_fresh(script).expect("eval"),
-            "%2F%2f%3B%3b%23%2B%24%2C%3F%3A%40%26%3D %|//;;#+$,?:@&= %|%2F%2f"
-        );
-    }
-
-    #[test]
-    fn decode_uri_malformed_nonstring_proxy_call_and_replaced() {
-        let script = r#"
-            const bad = ["%", "%2", "%GG", "%80", "%C0%AF", "%ED%A0%80", "%F4%90%80%80", "%E2%82", "%F0%9F%98"];
-            const errs = bad.map((s) => { try { decodeURIComponent(s); return "ok"; } catch (e) { return e.name; } });
-            const a0 = decodeURIComponent();
-            const a1 = decodeURIComponent(null);
-            const a2 = decodeURIComponent(42);
-            let calls = 0;
-            const a3 = decodeURIComponent({ toString() { calls++; return "x%20y"; } });
-            const a4 = decodeURIComponent(new Proxy({}, { get(t, k) { return k === "toString" ? () => "p%21q" : undefined; } }));
-            let symErr = "no";
-            try { decodeURIComponent(Symbol("x")); } catch (e) { symErr = e.name; }
-            const a5 = decodeURIComponent.call(null, "hi%20there");
-            const orig = globalThis.decodeURIComponent;
-            globalThis.decodeURIComponent = () => "REPLACED";
-            const a6 = decodeURIComponent("a%20b");
-            globalThis.decodeURIComponent = orig;
-            const origU = globalThis.decodeURI;
-            globalThis.decodeURI = () => "REPLACED_U";
-            const a7 = decodeURI("a%20b");
-            globalThis.decodeURI = origU;
-            [errs.every((e) => e === "URIError"), errs.length, a0, a1, a2, a3, calls, a4, symErr, a5, a6, a7].map((v) => String(v)).join("|")
-        "#;
-        assert_eq!(
-            crate::eval_fresh(script).expect("eval"),
-            "true|9|undefined|null|42|x y|1|p!q|TypeError|hi there|REPLACED|REPLACED_U"
-        );
-    }
-
-    #[test]
-    fn heap_wrappers_roundtrip_and_report_errors() {
-        let mut heap = Heap::new();
-        let units = u("a b/é😀");
-        let id = heap.strings.intern_utf16(&units);
-        let escaped = escape_id(&mut heap, id).expect("escape");
-        assert_eq!(
-            ok(&heap.strings.code_units(escaped)),
-            "a%20b/%E9%uD83D%uDE00"
-        );
-        let restored = unescape_id(&mut heap, escaped).expect("unescape");
-        assert_eq!(heap.strings.code_units(restored), units);
-        let source = heap.strings.intern_utf16(&u(";é#"));
-        let encoded = encode_uri_id(&mut heap, source).expect("encode");
-        assert_eq!(ok(&heap.strings.code_units(encoded)), ";%C3%A9#");
-        let decoded = decode_uri_id(&mut heap, encoded).expect("decode");
-        assert_eq!(ok(&heap.strings.code_units(decoded)), ";é#");
-        let component = encode_uri_component_id(&mut heap, source).expect("component");
-        assert_eq!(ok(&heap.strings.code_units(component)), "%3B%C3%A9%23");
-        let lone = heap.strings.intern_utf16(&[0xD800]);
-        assert!(
-            matches!(encode_uri_id(&mut heap, lone), Err(err) if err.kind == ErrorKind::UriError)
-        );
-    }
-    #[test]
-    fn latin1_encoding_matches_the_wide_path_and_checks_the_limit() {
-        let mut heap = Heap::new();
-        let latin = heap.strings.intern_latin1(b"a b/\xE9\xFF");
-        let wide = heap
-            .strings
-            .intern_utf16(&[0x61, 0x20, 0x62, 0x2F, 0xE9, 0xFF]);
-        let narrow = encode_uri_component_id(&mut heap, latin).expect("narrow");
-        let wide_id = encode_uri_component_id(&mut heap, wide).expect("wide");
-        assert_eq!(ok(&heap.strings.code_units(narrow)), "a%20b%2F%C3%A9%C3%BF");
-        assert_eq!(
-            heap.strings.code_units(narrow),
-            heap.strings.code_units(wide_id)
-        );
-        assert!(matches!(
-            encode_latin1(b"abc", false, 2),
-            Err(err) if err.kind == ErrorKind::RangeError
-        ));
-    }
-}
+#[path = "uri_tests.rs"]
+mod tests;

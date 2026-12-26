@@ -32,6 +32,8 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 25] = [
             ("isFinite", Shortcut::GLOBAL_IS_FINITE),
             ("decodeURIComponent", Shortcut::DECODE_URI_COMPONENT),
             ("decodeURI", Shortcut::DECODE_URI),
+            ("encodeURIComponent", Shortcut::ENCODE_URI_COMPONENT),
+            ("encodeURI", Shortcut::ENCODE_URI),
         ],
     ),
     (

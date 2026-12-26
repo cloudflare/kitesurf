@@ -78,111 +78,101 @@ pub fn split_str(heap: &mut Heap, id: StringId, sep: Option<StringId>, limit: us
     parts
 }
 
-fn count_byte(hay: &[u8], needle: u8, max: usize) -> usize {
-    if hay.len() < SIMD_THRESHOLD {
-        let mut count = 0;
-        for &byte in hay {
-            count += usize::from(byte == needle);
-        }
-        return count.min(max);
-    }
-    let mut count = 0;
-    let mut from = 0;
-    while count < max {
-        let Some(at) = find_byte(&hay[from..], needle) else {
-            break;
-        };
-        count += 1;
-        from += at + 1;
-    }
-    count
+enum SplitPiece {
+    Static(StringId),
+    Short([u8; SHORT_ASCII], u8),
+    Slice(u32, u32),
 }
 
-#[inline]
-fn find_byte_fast(hay: &[u8], needle: u8) -> usize {
-    if hay.len() < SIMD_THRESHOLD {
-        for (index, &byte) in hay.iter().enumerate() {
-            if byte == needle {
-                return index;
-            }
-        }
-        return hay.len();
-    }
-    find_byte(hay, needle).unwrap_or(hay.len())
-}
-
-#[inline]
-fn push_flat_piece(
-    parts: &mut Vec<Value>,
-    pending: &mut SmallVec<[(usize, u32, u32); 16]>,
+#[inline(always)]
+fn stage_flat_piece(
+    staged: &mut SmallVec<[SplitPiece; 8]>,
     hay: &[u8],
+    ascii: bool,
     start: usize,
     end: usize,
 ) {
     let len = end - start;
     if len == 0 {
-        parts.push(Value::from_string(StringId::EMPTY));
+        staged.push(SplitPiece::Static(StringId::EMPTY));
     } else if len == 1 && hay[start] < 128 {
-        parts.push(Value::from_string(StringId(u32::from(hay[start]) + 1)));
+        staged.push(SplitPiece::Static(StringId(u32::from(hay[start]) + 1)));
+    } else if ascii && len <= SHORT_ASCII {
+        let mut buf = [0u8; SHORT_ASCII];
+        for (dst, &byte) in buf.iter_mut().zip(hay[start..end].iter()) {
+            *dst = byte;
+        }
+        staged.push(SplitPiece::Short(buf, len as u8));
     } else {
-        pending.push((parts.len(), start as u32, len as u32));
-        parts.push(Value::UNDEFINED);
+        staged.push(SplitPiece::Slice(start as u32, len as u32));
     }
 }
 
-fn fill_split_pieces(
-    heap: &mut Heap,
-    id: StringId,
+#[inline(always)]
+fn scan_flat_byte(
+    hay: &[u8],
     ascii: bool,
-    mut parts: Vec<Value>,
-    pending: &[(usize, u32, u32)],
-) -> Vec<Value> {
-    if pending.is_empty() {
-        return parts;
-    }
-    for &(slot, start, len) in pending {
-        let piece = if ascii && (len as usize) <= SHORT_ASCII {
-            let mut buf = [0u8; SHORT_ASCII];
-            if let Some(Text::Latin1(hay)) = heap.strings.text(id) {
-                let range = start as usize..(start + len) as usize;
-                buf[..len as usize].copy_from_slice(&hay[range]);
+    needle: u8,
+    limit: usize,
+    staged: &mut SmallVec<[SplitPiece; 8]>,
+) -> bool {
+    let mut start = 0usize;
+    if hay.len() >= SIMD_THRESHOLD {
+        while staged.len() < limit {
+            let Some(rel) = find_byte(&hay[start..], needle) else {
+                break;
+            };
+            let end = start + rel;
+            stage_flat_piece(staged, hay, ascii, start, end);
+            start = end + 1;
+        }
+    } else {
+        let mut pos = 0usize;
+        while pos < hay.len() {
+            if hay[pos] == needle {
+                stage_flat_piece(staged, hay, ascii, start, pos);
+                start = pos + 1;
+                if staged.len() == limit {
+                    break;
+                }
             }
-            heap.strings.alloc_short_ascii(buf, len as u8)
-        } else {
-            heap.strings.slice(id, start, len)
-        };
-        parts[slot] = Value::from_string(piece);
+            pos += 1;
+        }
     }
-    parts
+    if staged.len() >= limit {
+        return false;
+    }
+    if staged.is_empty() {
+        return true;
+    }
+    stage_flat_piece(staged, hay, ascii, start, hay.len());
+    false
 }
 
-/// Splits flat Latin-1 `id` on one byte into an exact-sized `Vec<Value>` without `match_starts`.
-/// Empty and single ASCII pieces use static ids; short ASCII copies inline and longer views slice.
+/// Splits flat Latin-1 `id` on one byte in a single pass without re-reading `text(id)`.
+/// Static ASCII, inline short ASCII, and slice bounds are staged before allocating strings.
 pub fn split_flat_byte(heap: &mut Heap, id: StringId, needle: u8, limit: usize) -> Vec<Value> {
     if limit == 0 {
         return Vec::new();
     }
-    let mut pending: SmallVec<[(usize, u32, u32); 16]> = SmallVec::new();
-    let (parts, ascii) = {
+    let mut staged: SmallVec<[SplitPiece; 8]> = SmallVec::new();
+    let single = {
         let Some(Text::Latin1(hay)) = heap.strings.text(id) else {
             return Vec::new();
         };
-        let ascii = heap.strings.is_ascii(id);
-        let total = count_byte(hay, needle, limit - 1) + 1;
-        let mut parts = Vec::with_capacity(total);
-        let mut start = 0usize;
-        while parts.len() + 1 < total {
-            let end = start + find_byte_fast(&hay[start..], needle);
-            push_flat_piece(&mut parts, &mut pending, hay, start, end);
-            start = end + 1;
-        }
-        let tail_end = if total == limit {
-            start + find_byte_fast(&hay[start..], needle)
-        } else {
-            hay.len()
-        };
-        push_flat_piece(&mut parts, &mut pending, hay, start, tail_end);
-        (parts, ascii)
+        scan_flat_byte(hay, heap.strings.is_ascii(id), needle, limit, &mut staged)
     };
-    fill_split_pieces(heap, id, ascii, parts, &pending)
+    if single {
+        return vec![Value::from_string(id)];
+    }
+    let mut parts = Vec::with_capacity(staged.len());
+    for piece in staged {
+        let part = match piece {
+            SplitPiece::Static(static_id) => static_id,
+            SplitPiece::Short(buf, len) => heap.strings.alloc_short_ascii(buf, len),
+            SplitPiece::Slice(start, len) => heap.strings.slice(id, start, len),
+        };
+        parts.push(Value::from_string(part));
+    }
+    parts
 }
