@@ -50,7 +50,7 @@ fn alloc_empty_keys_array(vm: &mut Vm) -> Value {
 }
 
 #[inline]
-pub(crate) fn copy_cached_keys(vm: &mut Vm, id: ObjectId) -> Value {
+fn copy_cached_keys(vm: &mut Vm, id: ObjectId) -> Value {
     if vm.global_object == Some(id) {
         return Value::EMPTY;
     }
@@ -76,14 +76,28 @@ pub(crate) fn copy_cached_keys(vm: &mut Vm, id: ObjectId) -> Value {
     list
 }
 
+/// Direct `run_map` entry for `Object.keys` so `call_map_slot` stays free of spills.
+/// Returns `Value::EMPTY` on cache miss, global object, or exotic receiver.
+#[inline(never)]
+pub(crate) fn keys_shortcut(vm: &mut Vm, id: ObjectId) -> Value {
+    copy_cached_keys(vm, id)
+}
+
 #[cfg(feature = "gc_zeal")]
-pub(crate) fn entries_fast(_vm: &mut Vm, _id: ObjectId) -> Option<Value> {
-    None
+#[inline(never)]
+pub(crate) fn entries_shortcut(_vm: &mut Vm, _id: ObjectId) -> Value {
+    Value::EMPTY
 }
 
 #[cfg(not(feature = "gc_zeal"))]
-#[inline]
-pub(crate) fn entries_fast(vm: &mut Vm, id: ObjectId) -> Option<Value> {
+#[inline(never)]
+pub(crate) fn entries_shortcut(vm: &mut Vm, id: ObjectId) -> Value {
+    entries_fast(vm, id).unwrap_or(Value::EMPTY)
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[inline(always)]
+fn entries_fast(vm: &mut Vm, id: ObjectId) -> Option<Value> {
     if vm.global_object == Some(id) {
         return None;
     }

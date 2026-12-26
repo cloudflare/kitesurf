@@ -130,6 +130,26 @@ fn read_this_arg1(vm: &Vm, window: usize, argc: u8) -> Option<(Value, Value)> {
 }
 
 #[inline(always)]
+fn read_this_args2(vm: &Vm, window: usize, argc: u8) -> Option<(Value, Value, Value)> {
+    let base = window + 1;
+    match argc {
+        1 => {
+            let &[this, first] = vm.regs.get(base..base + 2)? else {
+                return None;
+            };
+            Some((this, first, Value::UNDEFINED))
+        }
+        0 => Some((*vm.regs.get(base)?, Value::UNDEFINED, Value::UNDEFINED)),
+        _ => {
+            let &[this, first, second] = vm.regs.get(base..base + 3)? else {
+                return None;
+            };
+            Some((this, first, second))
+        }
+    }
+}
+
+#[inline(always)]
 fn arg_or_undef(vm: &Vm, window: usize, argc: u8) -> Value {
     if argc >= 1 {
         vm.regs.get(window + 2).copied().unwrap_or(Value::UNDEFINED)
@@ -596,11 +616,25 @@ pub(in crate::vm::call) fn run_hot(
                 HotOutcome::Fallback
             }
         }
+        Shortcut::PROMISE_THEN | Shortcut::PROMISE_CATCH | Shortcut::PROMISE_RESOLVE => {
+            let Some((this, first, second)) = read_this_args2(vm, window, argc) else {
+                return HotOutcome::Fallback;
+            };
+            let bits = crate::builtins::promise::call_shortcut(
+                vm,
+                host,
+                sc - Shortcut::PROMISE_THEN.0,
+                this,
+                first,
+                second,
+            );
+            done_or_fallback(Value(bits))
+        }
         _ => HotOutcome::Rest,
     }
 }
 
-/// Runs mutating shortcuts `0xC0..=0xCC` without host or frame-site parameters.
+/// Runs mutating and map shortcuts `0xC0..=0xD1` without host or frame-site parameters.
 /// Keeps collection calls off `call_known_slot`'s large frame while preserving one-hop speed.
 #[inline(always)]
 pub(in crate::vm::call) fn run_map(vm: &mut Vm, window: u32, argc_sc: u32) -> Value {
@@ -704,6 +738,33 @@ pub(in crate::vm::call) fn run_map(vm: &mut Vm, window: u32, argc_sc: u32) -> Va
                 return Value::EMPTY;
             };
             plain_object::has_own(vm, first, second).map_or(Value::EMPTY, bool_value)
+        }
+        Shortcut::STRING_SPLIT => {
+            crate::builtins::string::extra::split_shortcut_window(vm, window, argc)
+        }
+        Shortcut::OBJECT_KEYS => {
+            let Some(id) = read_arg1(vm, window, argc).and_then(Value::as_object) else {
+                return Value::EMPTY;
+            };
+            crate::builtins::object::copy::keys_shortcut(vm, id)
+        }
+        Shortcut::OBJECT_ENTRIES => {
+            let Some(id) = read_arg1(vm, window, argc).and_then(Value::as_object) else {
+                return Value::EMPTY;
+            };
+            crate::builtins::object::copy::entries_shortcut(vm, id)
+        }
+        Shortcut::ARRAY_SLICE => {
+            let Some((this, first, second)) = read_this_args2(vm, window, argc) else {
+                return Value::EMPTY;
+            };
+            crate::builtins::array::concat::slice_fast(vm, this, first, second)
+        }
+        Shortcut::ARRAY_CONCAT if argc == 1 => {
+            let Some((this, other)) = read_this_arg1(vm, window, argc) else {
+                return Value::EMPTY;
+            };
+            crate::builtins::array::concat::concat_fast(vm, this, other)
         }
         _ => Value::EMPTY,
     }
