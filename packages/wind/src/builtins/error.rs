@@ -402,7 +402,6 @@ pub fn install_error_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
 }
 pub use imp::install_error_builtins;
 pub(crate) use imp::is_error_object;
-pub(crate) use imp::property_text;
 
 #[cfg(test)]
 #[rustfmt::skip]
