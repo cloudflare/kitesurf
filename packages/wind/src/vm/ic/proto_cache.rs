@@ -630,10 +630,10 @@ pub(crate) fn record_accessor(
         getters[slot ^ 1] = GetterEntry::EMPTY;
     }
     getters[slot] = GetterEntry::new(subj, epoch, vm.chunks.evictions(), flags, tag, data, target);
-    Some((
-        pair_base as u32,
-        !matches!(trivial, super::accessors::TrivialGetter::None),
-    ))
+    let is_trivial = !matches!(trivial, super::accessors::TrivialGetter::None)
+        && !(header.shape == ShapeId::DICT
+            && matches!(trivial, super::accessors::TrivialGetter::OwnField { .. }));
+    Some((pair_base as u32, is_trivial))
 }
 fn insert<T: Copy, const N: usize>(
     entries: &mut [Entry<T>],

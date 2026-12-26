@@ -469,6 +469,7 @@ fn dict_constructor_prototype_cache_tracks_mutations_compaction_and_gc() {
                  static count = 0;
                  constructor(v) { this.v = v; }
              }
+             Object.defineProperty(D, '5', { value: 1 });
              for (let i = 0; i < 12; i++) new D(i); 0",
         )
         .expect("dict class setup");

@@ -14,10 +14,10 @@ use super::super::super::call_cold::is_private_atom;
 use super::super::super::dispatch_cold::Resume;
 use super::super::super::frame::{FRAME_IS_TRAP, MAX_CALL_DEPTH, NO_RESULT};
 use super::super::super::ic::{
-    GETTER_SLOTS, PicGetAccessor, accessor_target_at, accessor_target_ordinary, is_absent_in_shape,
-    may_have_accessor, note_getter_miss, pic_accessor_slot, pic_get_accessor, place,
-    probe_ordinary_getter_set, probe_shape_getter, proto_accessor, record_accessor,
-    record_shape_getter,
+    GETTER_SLOTS, OWN_ACCESSOR_PAIR_BIT, PicGetAccessor, PicSetAccessor, accessor_target_at,
+    accessor_target_ordinary, is_absent_in_shape, may_have_accessor, note_getter_miss,
+    pic_accessor_slot, pic_get_accessor, pic_set_accessor, place, probe_ordinary_getter_set,
+    probe_shape_getter, proto_accessor, record_accessor, record_shape_getter,
 };
 use super::super::super::property::atom_key_value;
 use super::super::super::{Vm, plain_object};
@@ -52,7 +52,7 @@ pub(crate) fn enter_prop_get_fast(
         if kind == ObjectKind::Proxy as u64 {
             return enter_proxy_get(vm, obj, g1[0] as u32, cache.atom, dest, resume_pc);
         }
-        return if may_have_accessor(aux) {
+        return if may_have_accessor(aux) || (aux & 0xFF) == IcKind::OwnAccessor as u32 {
             enter_prop_other(vm, cache, id, obj, None, dest, resume_pc)
         } else {
             PackedResume::NONE
@@ -60,11 +60,19 @@ pub(crate) fn enter_prop_get_fast(
     }
     let shape = word0 as u32;
     let slot_or_pic = (slot_aux >> 32) as u32;
-    let slot = if aux == IcKind::OwnAccessor as u32 {
+    let slot = if (aux & 0xFF) == IcKind::OwnAccessor as u32 {
         if shape != cache.shape.0 {
             return PackedResume::NONE;
         }
-        return enter_own_shape_getter(vm, id, obj, slot_or_pic, dest, resume_pc);
+        return enter_own_shape_getter(
+            vm,
+            id,
+            obj,
+            slot_or_pic,
+            aux & OWN_ACCESSOR_PAIR_BIT != 0,
+            dest,
+            resume_pc,
+        );
     } else if (aux & 0xFF) == IcKind::Accessor as u32 {
         if shape != cache.shape.0 {
             return PackedResume::NONE;
@@ -73,7 +81,10 @@ pub(crate) fn enter_prop_get_fast(
     } else if aux == IcKind::Polymorphic as u32 {
         match pic_get_accessor(slot_or_pic, ShapeId(shape)) {
             Some(PicGetAccessor::OwnSlot(offset)) => {
-                return enter_own_shape_getter(vm, id, obj, offset, dest, resume_pc);
+                return enter_own_shape_getter(vm, id, obj, offset, false, dest, resume_pc);
+            }
+            Some(PicGetAccessor::OwnPairSlot(offset)) => {
+                return enter_own_shape_getter(vm, id, obj, offset, true, dest, resume_pc);
             }
             Some(PicGetAccessor::ProtoSlot(slot)) => slot,
             None => return PackedResume::NONE,
@@ -126,7 +137,7 @@ pub(crate) fn enter_prop_set_fast(
     }
     let slot_aux = cache.slot_aux;
     let aux = slot_aux as u32;
-    if !may_have_accessor(aux) {
+    if !may_have_accessor(aux) && (aux & 0xFF) != IcKind::OwnAccessor as u32 {
         return PackedResume::NONE;
     }
     let Some(cells) = vm.heap.cells.get(id.raw() as usize..) else {
@@ -141,17 +152,33 @@ pub(crate) fn enter_prop_set_fast(
         return enter_prop_other(vm, cache, id, target_val, Some(value), NO_RESULT, resume_pc);
     }
     let shape = word0 as u32;
-    if (aux & 0xFF) == IcKind::Accessor as u32 {
+    let slot_or_pic = (slot_aux >> 32) as u32;
+    if aux == (IcKind::OwnAccessor as u32 | OWN_ACCESSOR_PAIR_BIT) {
         if shape != cache.shape.0 {
             return PackedResume::NONE;
         }
-    } else if aux != IcKind::Polymorphic as u32 {
+        return enter_own_shape_setter(vm, id, target_val, value, slot_or_pic, resume_pc);
+    }
+    let slot = if (aux & 0xFF) == IcKind::Accessor as u32 {
+        if shape != cache.shape.0 {
+            return PackedResume::NONE;
+        }
+        slot_or_pic
+    } else if aux == IcKind::Polymorphic as u32 {
+        match pic_set_accessor(slot_or_pic, ShapeId(shape)) {
+            Some(PicSetAccessor::OwnPairSlot(slot)) => {
+                return enter_own_shape_setter(vm, id, target_val, value, slot, resume_pc);
+            }
+            Some(PicSetAccessor::ProtoSlot(slot)) => slot,
+            None => return PackedResume::NONE,
+        }
+    } else {
         return if aux > 0xFF {
             enter_prop_other(vm, cache, id, target_val, Some(value), NO_RESULT, resume_pc)
         } else {
             PackedResume::NONE
         };
-    }
+    };
     let limit = vm.heap.call_limit();
     let depth = vm.frames.len();
     let Some(caller) = vm.frames.last() else {
@@ -161,15 +188,6 @@ pub(crate) fn enter_prop_set_fast(
         return PackedResume::NONE;
     }
     let base = caller.reg_end() as usize;
-    let slot_or_pic = (slot_aux >> 32) as u32;
-    let slot = if (aux & 0xFF) == IcKind::Accessor as u32 {
-        slot_or_pic
-    } else {
-        let Some(slot) = pic_accessor_slot(slot_or_pic, ShapeId(shape)) else {
-            return PackedResume::NONE;
-        };
-        slot
-    };
     if slot >= GETTER_SLOTS && shape != ShapeId::DICT.0 {
         return PackedResume::NONE;
     }
@@ -250,10 +268,50 @@ fn enter_non_ordinary_accessor(
     resume_pc: u32,
 ) -> PackedResume {
     let shape = vm.heap.shape_of(id);
+    let aux = cache.aux();
+    let kind = aux & 0xFF;
     let is_setter = argument.is_some();
-    if cache.aux() & 0xFF == IcKind::Accessor as u32
-        && cache.slot_or_pic() < GETTER_SLOTS
-        && shape == cache.shape
+    if vm.heap.kind_of(id) == ObjectKind::Closure
+        && cache.atom != Atom::LENGTH
+        && cache.atom != Atom::NAME
+        && cache.atom != vm.atom_prototype
+    {
+        if let Some(value) = argument {
+            if aux == (IcKind::OwnAccessor as u32 | OWN_ACCESSOR_PAIR_BIT) && shape == cache.shape {
+                return enter_own_shape_setter(vm, id, obj, value, cache.slot_or_pic(), resume_pc);
+            }
+            if kind == IcKind::Polymorphic as u32
+                && let Some(PicSetAccessor::OwnPairSlot(slot)) =
+                    pic_set_accessor(cache.slot_or_pic(), shape)
+            {
+                return enter_own_shape_setter(vm, id, obj, value, slot, resume_pc);
+            }
+        } else {
+            if (aux & 0xFF) == IcKind::OwnAccessor as u32 && shape == cache.shape {
+                return enter_own_shape_getter(
+                    vm,
+                    id,
+                    obj,
+                    cache.slot_or_pic(),
+                    aux & OWN_ACCESSOR_PAIR_BIT != 0,
+                    dest,
+                    resume_pc,
+                );
+            }
+            if kind == IcKind::Polymorphic as u32 {
+                match pic_get_accessor(cache.slot_or_pic(), shape) {
+                    Some(PicGetAccessor::OwnSlot(slot)) => {
+                        return enter_own_shape_getter(vm, id, obj, slot, false, dest, resume_pc);
+                    }
+                    Some(PicGetAccessor::OwnPairSlot(slot)) => {
+                        return enter_own_shape_getter(vm, id, obj, slot, true, dest, resume_pc);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if kind == IcKind::Accessor as u32 && cache.slot_or_pic() < GETTER_SLOTS && shape == cache.shape
     {
         let Some(target) = accessor_target_at(
             vm,
@@ -270,7 +328,6 @@ fn enter_non_ordinary_accessor(
             vm, &target, obj, argument, dest, base, resume_pc,
         ));
     }
-    let kind = cache.aux() & 0xFF;
     if kind == IcKind::Polymorphic as u32 {
         let Some(slot) = pic_accessor_slot(cache.slot_or_pic(), shape) else {
             return PackedResume::NONE;
@@ -339,17 +396,48 @@ fn probe_ordinary_accessor(
     let Some(slot) = slot else {
         return probe_ordinary_getter_set(vm, word0, id, atom, is_setter);
     };
-    if is_setter || !slot.flags.is_accessor() || slot.flags.is_accessor_pair() {
+    if !slot.flags.is_accessor() {
         return None;
     }
-    resolve_own_shape_getter(vm, id, slot.offset)
+    resolve_own_shape_accessor(
+        vm,
+        id,
+        slot.offset,
+        slot.flags.is_accessor_pair(),
+        is_setter,
+    )
 }
 
 #[cold]
 #[inline(never)]
-fn resolve_own_shape_getter(vm: &mut Vm, id: ObjectId, offset: u16) -> Option<Target> {
+fn resolve_own_shape_accessor(
+    vm: &mut Vm,
+    id: ObjectId,
+    offset: u16,
+    is_pair: bool,
+    is_setter: bool,
+) -> Option<Target> {
     let header = vm.heap.header(id);
-    let getter = super::super::super::property::read_own_slot(vm, id, header, offset);
+    let raw = super::super::super::property::read_own_slot(vm, id, header, offset);
+    let getter = if is_pair {
+        let pair = raw.as_object()?;
+        let payload = vm
+            .heap
+            .cells
+            .get(pair.raw() as usize + 1)
+            .map_or(0, |cell| cell[0]);
+        let get_raw = payload as u32;
+        let set_raw = (payload >> 32) as u32;
+        if get_raw == set_raw {
+            return None;
+        }
+        let raw = if is_setter { set_raw } else { get_raw };
+        Value::from_object(ObjectId::from_raw(raw)?)
+    } else if is_setter {
+        return None;
+    } else {
+        raw
+    };
     if let Some(target) = probe_shape_getter(vm, getter) {
         return Some(target);
     }
@@ -489,6 +577,7 @@ fn enter_own_shape_getter(
     id: ObjectId,
     obj: Value,
     offset: u32,
+    is_pair: bool,
     dest: u16,
     resume_pc: u32,
 ) -> PackedResume {
@@ -507,7 +596,27 @@ fn enter_own_shape_getter(
         return PackedResume::NONE;
     }
     let base = caller.reg_end() as usize;
-    let getter = read_shape_slot_fast(vm, cells, g0[1], g1[1], offset);
+    let raw = read_shape_slot_fast(vm, cells, g0[1], g1[1], offset);
+    let getter = if is_pair {
+        let Some(pair) = raw.as_object() else {
+            return PackedResume::NONE;
+        };
+        let payload = vm
+            .heap
+            .cells
+            .get(pair.raw() as usize + 1)
+            .map_or(0, |cell| cell[0]);
+        let get_raw = payload as u32;
+        if get_raw == 0 || get_raw == (payload >> 32) as u32 {
+            return PackedResume::NONE;
+        }
+        let Some(getter_id) = ObjectId::from_raw(get_raw) else {
+            return PackedResume::NONE;
+        };
+        Value::from_object(getter_id)
+    } else {
+        raw
+    };
     let target = match probe_shape_getter(vm, getter) {
         Some(target) => target,
         None => {
@@ -523,6 +632,72 @@ fn enter_own_shape_getter(
     };
     PackedResume::some(push_accessor_known_at(
         vm, &target, obj, None, dest, base, depth, resume_pc,
+    ))
+}
+
+#[inline(never)]
+fn enter_own_shape_setter(
+    vm: &mut Vm,
+    id: ObjectId,
+    target_val: Value,
+    value: Value,
+    slot: u32,
+    resume_pc: u32,
+) -> PackedResume {
+    let Some(cells) = vm.heap.cells.get(id.raw() as usize..) else {
+        return PackedResume::NONE;
+    };
+    let Some(&[g0, g1]) = cells.first_chunk::<2>() else {
+        return PackedResume::NONE;
+    };
+    let limit = vm.heap.call_limit();
+    let depth = vm.frames.len();
+    let Some(caller) = vm.frames.last() else {
+        return PackedResume::NONE;
+    };
+    if depth >= caller.call_depth(limit) {
+        return PackedResume::NONE;
+    }
+    let base = caller.reg_end() as usize;
+    let raw = read_shape_slot_fast(vm, cells, g0[1], g1[1], slot);
+    let Some(pair) = raw.as_object() else {
+        return PackedResume::NONE;
+    };
+    let payload = vm
+        .heap
+        .cells
+        .get(pair.raw() as usize + 1)
+        .map_or(0, |cell| cell[0]);
+    let set_raw = (payload >> 32) as u32;
+    if set_raw == 0 || set_raw == payload as u32 {
+        return PackedResume::NONE;
+    }
+    let Some(setter_id) = ObjectId::from_raw(set_raw) else {
+        return PackedResume::NONE;
+    };
+    let setter = Value::from_object(setter_id);
+    let target = match probe_shape_getter(vm, setter) {
+        Some(target) => target,
+        None => {
+            let Some(callee) = setter.as_object() else {
+                return PackedResume::NONE;
+            };
+            let Some(target) = find_plain(vm, callee) else {
+                return PackedResume::NONE;
+            };
+            record_shape_getter(vm, setter, target);
+            target
+        }
+    };
+    PackedResume::some(push_accessor_known_at(
+        vm,
+        &target,
+        target_val,
+        Some(value),
+        NO_RESULT,
+        base,
+        depth,
+        resume_pc,
     ))
 }
 

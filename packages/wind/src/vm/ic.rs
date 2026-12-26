@@ -25,8 +25,9 @@ mod tests;
 
 use accessors::{eval_accessor_fast, eval_own_pic, eval_proto_pic};
 pub(crate) use accessors::{
-    Entered, PicGetAccessor, cached_getter, cached_setter, pic_accessor_slot, pic_get_accessor,
-    probe_shape_getter, record_shape_getter, store_accessor_slot,
+    Entered, OWN_ACCESSOR_PAIR_BIT, PicGetAccessor, PicSetAccessor, cached_getter, cached_setter,
+    pic_accessor_slot, pic_get_accessor, pic_set_accessor, probe_shape_getter, record_shape_getter,
+    store_accessor_slot,
 };
 pub(crate) use index_cache::{inherits_no_index, inherits_no_index_at, inherits_no_index_push};
 pub(super) use proto_cache::NO_HOLDER;
@@ -683,8 +684,10 @@ fn view_pic_rest(
                     cells,
                     shape_word,
                     word3,
+                    atom,
                     id,
                     table.slot_or_target[index],
+                    aux & OWN_ACCESSOR_PAIR_BIT != 0,
                 );
             }
             kind if kind == IcKind::Accessor as u32 && aux > 0xFF => {

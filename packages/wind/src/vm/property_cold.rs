@@ -254,11 +254,33 @@ pub(crate) fn define_accessor_property(
     if super::call_cold::is_user_private(vm, atom) {
         return super::private_members::def_accessor(vm, id, atom, getter, setter);
     }
-    if setter.is_undefined() {
+    let header = vm.heap.header(id);
+    if !matches!(header.shape, ShapeId::DICT | ShapeId::PROXY) {
+        let (merged_get, merged_set) = match vm.heap.shapes.lookup(header.shape, atom) {
+            Some(slot) if slot.flags.is_accessor() => {
+                let raw = read_own_slot(vm, id, header, slot.offset);
+                let (old_get, old_set) = read_shaped_accessor(vm, slot.flags, raw);
+                (
+                    if getter.is_undefined() {
+                        old_get
+                    } else {
+                        getter
+                    },
+                    if setter.is_undefined() {
+                        old_set
+                    } else {
+                        setter
+                    },
+                )
+            }
+            _ => (getter, setter),
+        };
         let flags = PropertyFlags::ENUMERABLE
             .union(PropertyFlags::CONFIGURABLE)
             .union(PropertyFlags::ACCESSOR);
-        if crate::builtins::object::store_accessor_in_shape(vm, id, atom, flags, getter, setter) {
+        if crate::builtins::object::store_accessor_in_shape(
+            vm, id, atom, flags, merged_get, merged_set,
+        ) {
             return Ok(true);
         }
     }

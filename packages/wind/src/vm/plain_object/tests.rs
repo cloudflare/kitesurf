@@ -33,7 +33,9 @@ fn definitions_that_a_shape_can_describe_keep_it() {
         "Object.defineProperty([1], 'tag', { value: 1 })",
         "Object.create({}, { a: { value: 1 } })",
         "Object.defineProperty({}, 'a', { get() {} })",
+        "Object.defineProperty({}, 'a', { get() {}, set() {} })",
         "Object.freeze({ get a() { return 1 } })",
+        "Object.freeze({ get a() { return 1 }, set a(v) {} })",
         "Object.freeze({ a: 1, b: 2 })",
         "Object.seal(Object.freeze({ a: 1 }))",
         "Object.assign({}, { a: 1, b: 2 })",
@@ -46,9 +48,7 @@ fn definitions_that_a_shape_can_describe_keep_it() {
         assert!(has_shape(&mut engine, expression), "{expression}");
     }
     for expression in [
-        "Object.defineProperty({}, 'a', { get() {}, set() {} })",
         "Object.defineProperty({}, '5', { value: 1 })",
-        "Object.freeze({ get a() { return 1 }, set a(v) {} })",
         "Object.defineProperty([1], 'length', { writable: false })",
     ] {
         assert!(!has_shape(&mut engine, expression), "{expression}");

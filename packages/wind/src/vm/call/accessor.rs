@@ -495,6 +495,7 @@ mod tests {
         engine
             .eval_script(
                 "const own = { get a() { return 11 }, set a(v) {} };
+                 Object.defineProperty(own, '0', { value: 1, writable: false, configurable: true });
                  class Base { constructor(v) { this.v = v } get x() { return this.v } }
                  class Sub extends Base {}
                  const sub = new Sub(22);

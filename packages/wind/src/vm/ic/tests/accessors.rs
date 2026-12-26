@@ -297,13 +297,19 @@ fn check_getter_cache_after_gc(own_dict: bool, full: bool) {
              function newGetter() { return 2 }
              var newDesc = { get: newGetter, set(v) {}, configurable: true };
              function makeOld() {
-                 return Object.defineProperty({}, 'a', {
+                 const o = Object.defineProperty({}, 'a', {
                      get() { state.stale++; return 1 },
                      set(v) {},
                      configurable: true,
                  });
+                 Object.defineProperty(o, '0', { value: 1, writable: false, configurable: true });
+                 return o;
              }
-             function makeNew() { return Object.defineProperty({}, 'a', newDesc) }
+             function makeNew() {
+                 const o = Object.defineProperty({}, 'a', newDesc);
+                 Object.defineProperty(o, '0', { value: 1, writable: false, configurable: true });
+                 return o;
+             }
              function createOwn() { state.cur = makeOld(); state.anchor = makeOld() }
              function createInherited() {
                  state.proto = makeOld();
@@ -816,4 +822,119 @@ fn megamorphic_thrower_and_plain_object_proxy_follow_mutations() {
             "1,2,true,false,undefined,false,42,true"
         )
     );
+}
+
+fn check_shaped_pair_setter_after_gc(full: bool) {
+    let mut engine = Engine::new().expect("engine");
+    engine
+        .eval_script(
+            "var state = {
+                 stale: 0, fresh: 0, cur: null, curSetter: null, anchor: null,
+                 keptObjs: [], keptSetters: [],
+             };
+             function read(o) { return o.a }
+             function write(o, v) { o.a = v }
+             const getOne = () => 1;
+             const getTwo = () => 2;
+             function makeOld() {
+                 const setter = function (v) { state.stale += v };
+                 state.curSetter = setter;
+                 const o = {};
+                 Object.defineProperty(o, 'a', {
+                     get: getOne, set: setter, configurable: true,
+                 });
+                 return o;
+             }
+             function makeNew() {
+                 const setter = function (v) { state.fresh += v };
+                 const o = {};
+                 Object.defineProperty(o, 'a', {
+                     get: getTwo, set: setter, configurable: true,
+                 });
+                 state.keptSetters.push(setter);
+                 state.keptObjs.push(o);
+             }
+             function createOld() { state.cur = makeOld(); state.anchor = null }
+             function warm() {
+                 let sum = 0;
+                 for (let i = 0; i < 4; i++) {
+                     sum += read(state.cur);
+                     write(state.cur, 1);
+                 }
+                 return sum;
+             }
+             function dropOld() { state.cur = null; state.curSetter = null; state.anchor = null }
+             function allocNew(n) { for (let i = 0; i < n; i++) makeNew() }
+             function getCur() { return state.cur }
+             function getCurSetter() { return state.curSetter }
+             function getKeptSetters() { return state.keptSetters }
+             function writeKept(pos, v) { write(state.keptObjs[pos], v) }
+             function readKept(pos) { return read(state.keptObjs[pos]) }
+             function resetCounts() { state.stale = 0; state.fresh = 0 }
+             function getStale() { return state.stale }
+             function getFresh() { return state.fresh }
+             makeOld(); makeNew(); dropOld(); allocNew(0);
+             getCur(); getCurSetter(); getKeptSetters();
+             writeKept(0, 0); readKept(0); resetCounts(); getStale(); getFresh();",
+        )
+        .expect("setup");
+
+    let vm = &mut engine.realm_mut().vm;
+    vm.collect_garbage(&mut crate::DefaultHost);
+    call_global(vm, "createOld", &[]);
+    let cur_id = call_global(vm, "getCur", &[])
+        .as_object()
+        .expect("cur object");
+    let old_setter_id = call_global(vm, "getCurSetter", &[])
+        .as_object()
+        .expect("old setter");
+    if full {
+        vm.collect_young(&mut crate::DefaultHost);
+        assert!(vm.heap.is_live(cur_id));
+        assert!(vm.heap.is_live(old_setter_id));
+    }
+    assert_eq!(call_global(vm, "warm", &[]), Value::from_i32(4));
+    assert!(vm.heap.shape_of(cur_id).is_dynamic());
+    let old_setter_val = Value::from_object(old_setter_id);
+    if !cfg!(feature = "gc_zeal") {
+        assert!(crate::vm::ic::probe_shape_getter(vm, old_setter_val).is_some());
+    }
+    let evictions_before = vm.chunks.evictions();
+    call_global(vm, "dropOld", &[]);
+    let stats = if full {
+        vm.collect_garbage(&mut crate::DefaultHost)
+    } else {
+        vm.collect_young(&mut crate::DefaultHost)
+    };
+    assert_eq!(stats.full, full);
+    assert_eq!(stats.chunks_freed, 0);
+    assert_eq!(vm.chunks.evictions(), evictions_before);
+    assert!(!vm.heap.is_live(old_setter_id));
+    let kept_setters_id = call_global(vm, "getKeptSetters", &[])
+        .as_object()
+        .expect("kept setters");
+    let mut pos = None;
+    for _ in 0..256 {
+        call_global(vm, "allocNew", &[Value::from_i32(16)]);
+        pos = find_index_in_array(vm, kept_setters_id, old_setter_id);
+        if pos.is_some() {
+            break;
+        }
+    }
+    let pos = pos.expect("expected setter id reuse");
+    assert_eq!(vm.chunks.evictions(), evictions_before);
+    call_global(vm, "resetCounts", &[]);
+    let pos = Value::from_i32(pos as i32);
+    call_global(vm, "writeKept", &[pos, Value::from_i32(7)]);
+    assert_eq!(call_global(vm, "readKept", &[pos]), Value::from_i32(2));
+    assert_eq!(call_global(vm, "getFresh", &[]), Value::from_i32(7));
+    assert_eq!(call_global(vm, "getStale", &[]), Value::from_i32(0));
+}
+
+#[test]
+fn shaped_pair_setter_cache_invalidates_after_gc() {
+    if !cfg!(feature = "gc_zeal") {
+        check_shaped_pair_setter_after_gc(false);
+    }
+    check_shaped_pair_setter_after_gc(true);
 }
