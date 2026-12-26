@@ -685,7 +685,7 @@ impl Vm {
     }
 }
 
-#[inline]
+#[inline(always)]
 pub(crate) fn find_own_keys(vm: &Vm, shape: ShapeId) -> Option<(ObjectId, ElementsId)> {
     let tables = vm.name_lists.tables()?;
     let entry = tables.own_keys[NameLists::shape_slot(shape)];

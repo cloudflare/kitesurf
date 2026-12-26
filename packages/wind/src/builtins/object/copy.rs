@@ -120,6 +120,11 @@ fn entries_fast(vm: &mut Vm, id: ObjectId) -> Option<Value> {
     let (_, key_elems) = find_own_keys(vm, shape)?;
     let inline_cap = ((word3 >> 24) & 0xFF) as usize;
     if len <= inline_cap {
+        if len == 3 {
+            return vm
+                .heap
+                .alloc_entry_arrays_three(id, key_elems, vm.intrinsics.array_proto);
+        }
         return vm
             .heap
             .alloc_entry_arrays_inline(id, key_elems, len, vm.intrinsics.array_proto);

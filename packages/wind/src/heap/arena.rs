@@ -132,13 +132,13 @@ impl<T: BufferBytes> Drop for ArenaMutFixed<'_, T> {
 /// The bookkeeping of an arena that does not depend on `T`. Its cold methods are compiled once
 /// and shared by every arena, so the generic code stays small.
 #[derive(Debug, Clone)]
-struct ArenaMeta {
+pub(super) struct ArenaMeta {
     // The free slots, up to `unused`. The ones after that have been handed out since the last
     // sweep, so a young sweep looks at those and at the slots from `swept_len` on.
-    free: Vec<u32>,
+    pub(super) free: Vec<u32>,
     // Handed-out free slots, copied here by `prepare_sweep` so a sweep does not allocate.
     scratch: Vec<u32>,
-    unused: usize,
+    pub(super) unused: usize,
     swept_len: usize,
     // Slots that the last collection reached and that nobody has written to since. They refer
     // to nothing young. While a collection runs, these are the slots that it has seen.
@@ -148,7 +148,7 @@ struct ArenaMeta {
     parts: Parts,
     // The buffers of all live values and the slots they are in. A promise owns no buffer and its
     // slot is twice as large as its cell, so without the slots a heap would look half empty.
-    bytes: usize,
+    pub(super) bytes: usize,
     notice_at: usize, // what `bytes` has to reach for `has_grown`
     // The most values there were at the start of a collection since the last full one.
     needed: usize,
@@ -301,8 +301,8 @@ impl ArenaMeta {
 /// One-based slot arena for GC-managed data with free-list reuse.
 #[derive(Debug)]
 pub struct Arena<T: BufferBytes> {
-    slots: Vec<Option<T>>,
-    meta: ArenaMeta,
+    pub(super) slots: Vec<Option<T>>,
+    pub(super) meta: ArenaMeta,
 }
 
 /// The copy of a buffer has no room to spare, so the total of the original is too high for it.
@@ -327,7 +327,7 @@ impl<T: BufferBytes> Default for Arena<T> {
 }
 
 impl<T: BufferBytes> Arena<T> {
-    const SLOT_BYTES: usize = size_of::<Option<T>>();
+    pub(super) const SLOT_BYTES: usize = size_of::<Option<T>>();
 
     /// Creates an arena with reserved slot zero.
     pub fn new() -> Self {
