@@ -815,7 +815,7 @@ mod tests {
                 .eval_script(
                     "class Priv { #x = 1; } \
                      var u = { id: 1, name: 'Ann', tags: [] }, arr = [1, 2], priv = new Priv(); \
-                     var delObj = { a: 1 }; const tmpSym = Symbol('t'); \
+                     var delObj = { a: 1 }; const tmpSym = Symbol.toStringTag; \
                      delObj[tmpSym] = 1; delete delObj[tmpSym]; 0;",
                 )
                 .expect("setup");

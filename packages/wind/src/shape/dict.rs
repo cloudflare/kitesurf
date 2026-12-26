@@ -72,7 +72,6 @@ impl super::ShapeTable {
             hot: Vec::new(),
             cold: Vec::new(),
             names: Vec::new(),
-            symbols: hashbrown::HashSet::with_hasher(rustc_hash::FxBuildHasher),
             proto_epochs: [0; super::PROTO_EPOCH_BUCKETS],
             global_proto_epoch: 0,
             proto_write_epoch: 0,
@@ -104,6 +103,9 @@ impl super::ShapeTable {
     /// Extends `expects_computed` with the repeat gate so slow-path `set_element` writes match
     /// `transition_computed` and keep repeated computed records out of dictionaries.
     pub(crate) fn admit_computed(&mut self, shape: ShapeId, atom: Atom) -> bool {
+        if super::collectable_symbol(atom).is_some() {
+            return false;
+        }
         if self.expects_computed(shape, atom) {
             return true;
         }

@@ -5,7 +5,6 @@
 //! Iterator protocol records and cached for-in enumerators.
 
 use crate::atom::Atom;
-use crate::builtins::array_ops::kind_from_values;
 use crate::builtins::generator::GENERATOR_PROTO_GLOBAL;
 use crate::builtins::symbol::{SYMBOL_ASYNC_ITERATOR, SYMBOL_ITERATOR};
 use crate::compiler::bytecode::{
@@ -18,7 +17,7 @@ use crate::heap::data::{
 };
 use crate::heap::{ElementsKind, GeneratorData, GeneratorState, ObjHeader, ObjectKind, SlabClass};
 use crate::host::HostHooks;
-use crate::value::{ChunkId, ObjectId, ShapeId, StringId, SymbolId, Value};
+use crate::value::{ChunkId, ObjectId, ShapeId, StringId, Value};
 
 use super::{
     call_text, known_error, CallFrame, CallFrameCold, ExtOutcome, FRAME_HAS_COLD,
@@ -35,7 +34,24 @@ pub(crate) enum IteratorState {
     String { id: StringId, index: u32 },
     Keys { keys: Vec<Value>, index: u32 },
     Protocol { iterator: Value, next: Value },
-    Done,
+}
+
+impl IteratorState {
+    pub(crate) fn visit(&self, visit: &mut impl FnMut(Value)) {
+        match self {
+            IteratorState::Array { target, .. } => visit(Value::from_object(*target)),
+            IteratorState::String { id, .. } => visit(Value::from_string(*id)),
+            IteratorState::Keys { keys, .. } => {
+                for &key in keys {
+                    visit(key);
+                }
+            }
+            IteratorState::Protocol { iterator, next } => {
+                visit(*iterator);
+                visit(*next);
+            }
+        }
+    }
 }
 
 #[rustfmt::skip]
@@ -48,35 +64,6 @@ fn stack_error() -> JsError {
 }
 #[rustfmt::skip]
 fn iterator_atom() -> Atom { Atom::from_symbol(SYMBOL_ITERATOR) }
-const ITER_ROOT_SLOT: SymbolId = SymbolId(27);
-fn root_state_values(vm: &mut Vm, state: &IteratorState) {
-    match state {
-        IteratorState::Array { target, .. } => vm.root_temp(Value::from_object(*target)),
-        IteratorState::String { id, .. } => vm.root_temp(Value::from_string(*id)),
-        IteratorState::Keys { keys, .. } => {
-            for &key in keys {
-                vm.root_temp(key);
-            }
-        }
-        IteratorState::Protocol { iterator, next } => {
-            vm.root_temp(*iterator);
-            vm.root_temp(*next);
-        }
-        IteratorState::Done => {}
-    }
-}
-
-fn state_root(vm: &mut Vm, state: &IteratorState) -> Value {
-    match state {
-        IteratorState::Array { target, .. } => Value::from_object(*target),
-        IteratorState::String { id, .. } => Value::from_string(*id),
-        IteratorState::Keys { keys, .. } => new_array(vm, kind_from_values(keys)),
-        IteratorState::Protocol { iterator, next } => {
-            new_array(vm, kind_from_values(&[*iterator, *next]))
-        }
-        IteratorState::Done => Value::UNDEFINED,
-    }
-}
 mod async_fn;
 mod async_gen;
 pub(super) mod builtin;
@@ -107,49 +94,15 @@ pub(crate) use resume::{
 mod result;
 pub(crate) use result::{iter_result_shape, make_iter_result, make_iter_result_raw};
 
-fn push_state(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    state: IteratorState,
-) -> Result<Value, JsError> {
-    let base = vm.enter_roots();
-    root_state_values(vm, &state);
-    let outcome = (|| -> Result<Value, JsError> {
-        let atom = Atom::from_symbol(ITER_ROOT_SLOT);
-        let store = match vm.global_binding(atom).map(|binding| binding.value) {
-            Some(value) if value.is_object() => value,
-            _ => {
-                let created = array_from_values(vm, &[]);
-                vm.root_temp(created);
-                vm.declare_global(atom, created, true);
-                created
-            }
-        };
-        vm.root_temp(store);
-        let payload = state_root(vm, &state);
-        vm.root_temp(payload);
-        let reused = vm.iterators.iter().position(|slot| {
-            slot.as_ref()
-                .is_none_or(|s| matches!(s, IteratorState::Done))
-        });
-        let index = reused.unwrap_or(vm.iterators.len());
-        property::set_element(
-            vm,
-            host,
-            store,
-            Value::from_i32(index as i32),
-            payload,
-            false,
-        )?;
-        if reused.is_some() {
-            vm.iterators[index] = Some(state);
-        } else {
-            vm.iterators.push(Some(state));
-        }
-        Ok(Value::from_i32(index as i32))
-    })();
-    vm.exit_roots(base);
-    outcome
+fn push_state(vm: &mut Vm, state: IteratorState) -> Value {
+    let reused = vm.iterators.iter().position(|slot| slot.is_none());
+    let index = reused.unwrap_or(vm.iterators.len());
+    if reused.is_some() {
+        vm.iterators[index] = Some(state);
+    } else {
+        vm.iterators.push(Some(state));
+    }
+    Value::from_i32(index as i32)
 }
 
 fn token_index(token: Value) -> Option<usize> {
@@ -169,38 +122,36 @@ pub(crate) fn get_iter(
     _instr_pc: u32,
 ) -> Result<Value, JsError> {
     if let Some(id) = source.as_string() {
-        return push_state(vm, host, IteratorState::String { id, index: 0 });
+        return Ok(push_state(vm, IteratorState::String { id, index: 0 }));
     }
     let Some(id) = source.as_object() else {
         return Err(known_error::value_not_iterable(vm, source));
     };
     if let Some((iterator, next)) = iterator_pair(vm, host, source)? {
-        return push_state(vm, host, IteratorState::Protocol { iterator, next });
+        return Ok(push_state(vm, IteratorState::Protocol { iterator, next }));
     }
     let next = property::get_property(vm, host, source, Atom::NEXT)?;
     if property::is_callable(vm, next) {
-        return push_state(
+        return Ok(push_state(
             vm,
-            host,
             IteratorState::Protocol {
                 iterator: source,
                 next,
             },
-        );
+        ));
     }
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Array || header.elements.is_some() {
-        return push_state(
+        return Ok(push_state(
             vm,
-            host,
             IteratorState::Array {
                 target: id,
                 index: 0,
             },
-        );
+        ));
     }
     let keys = property::own_enumerable_keys(vm, host, source)?;
-    push_state(vm, host, IteratorState::Keys { keys, index: 0 })
+    Ok(push_state(vm, IteratorState::Keys { keys, index: 0 }))
 }
 
 /// Advances an iterator, returning `(value, done)`.
@@ -212,11 +163,17 @@ pub(crate) fn iter_next(
     if token.is_null() {
         return Ok((Value::UNDEFINED, true));
     }
-    let Some(state) = state_at_mut(vm, token) else {
+    let Some(index) = token_index(token) else {
+        return Err(internal_error("invalid iterator token"));
+    };
+    let in_range = index < vm.iterators.len();
+    let Some(state) = vm.iterators.get_mut(index).and_then(Option::as_mut) else {
+        if in_range {
+            return Ok((Value::UNDEFINED, true));
+        }
         return Err(internal_error("invalid iterator token"));
     };
     match state {
-        IteratorState::Done => Ok((Value::UNDEFINED, true)),
         IteratorState::Array { target, index } => {
             let target = *target;
             let mut cursor = *index;
@@ -279,8 +236,10 @@ pub(crate) fn iter_next(
 }
 
 fn finish_state(vm: &mut Vm, token: Value) {
-    if let Some(state) = state_at_mut(vm, token) {
-        *state = IteratorState::Done;
+    if let Some(index) = token_index(token)
+        && let Some(slot) = vm.iterators.get_mut(index)
+    {
+        *slot = None;
     }
 }
 

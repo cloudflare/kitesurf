@@ -20,6 +20,7 @@ pub mod gc;
 pub mod heap;
 pub mod host;
 pub mod host_abi;
+pub mod ir;
 pub mod module;
 pub mod names;
 pub(crate) mod nesting;
@@ -206,6 +207,16 @@ mod tests {
         engine.realm_mut().vm.collect_garbage(&mut DefaultHost);
         let value = engine.eval_script("ref.deref()").expect("deref");
         assert_eq!(value, "undefined");
+    }
+
+    #[test]
+    fn keep_during_job_clears_at_the_job_boundary() {
+        let mut engine = Engine::new().expect("engine");
+        let vm = &mut engine.realm_mut().vm;
+        let value = vm.alloc_plain_object(SlabClass::Class0, ShapeId::EMPTY);
+        vm.heap.keep_alive_until_job_end(value);
+        finish_job(vm, &mut DefaultHost, Value::UNDEFINED, 64).expect("finish job");
+        assert!(vm.heap.keep_during_job.is_empty());
     }
 
     #[test]

@@ -13,6 +13,8 @@ pub(crate) mod number_format;
 mod parts;
 #[cfg(test)]
 mod reuse_tests;
+#[cfg(test)]
+mod slots_tests;
 mod tables;
 
 use std::rc::Rc;
@@ -29,11 +31,12 @@ use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, SymbolId, Value};
 use crate::vm::{NativeFnPtr, Vm, get_property};
 
-pub(super) const BRAND_SLOT: SymbolId = SymbolId(15);
-pub(super) const STATE_SLOT: SymbolId = SymbolId(16);
-pub(super) const BOUND_SLOT: SymbolId = SymbolId(17);
-const BOXED_SYMBOL_SLOT: SymbolId = SymbolId(18);
-pub(super) const INPUT_SLOT: SymbolId = SymbolId(19);
+const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
+pub(super) const BRAND_SLOT: &str = "\0ksIntlBrand";
+pub(super) const STATE_SLOT: &str = "\0ksIntlState";
+pub(super) const BOUND_SLOT: &str = "\0ksIntlBound";
+const BOXED_SYMBOL_SLOT: &str = "\0ksIntlBoxedSymbol";
+pub(super) const INPUT_SLOT: &str = "\0ksIntlInput";
 pub(super) const BRAND_LOCALE: i32 = 1;
 pub(super) const BRAND_NUMBER_FORMAT: i32 = 2;
 pub(super) const BRAND_DATE_TIME_FORMAT: i32 = 3;
@@ -46,8 +49,25 @@ pub(super) const BRAND_DISPLAY_NAMES: i32 = 9;
 pub(super) const BRAND_DURATION_FORMAT: i32 = 10;
 pub(super) type Host<'a> = &'a mut dyn HostHooks<Vm>;
 
-#[rustfmt::skip] pub(super) fn define_hidden(vm: &mut Vm, id: ObjectId, slot: SymbolId, value: Value) -> R<()> { define_data(vm, id, Atom::from_symbol(slot), value, PropertyFlags::NONE)?; Ok(()) }
-#[rustfmt::skip] pub(super) fn hidden_value(vm: &Vm, id: ObjectId, slot: SymbolId) -> Option<Value> { own_entry(vm, id, Atom::from_symbol(slot)).map(|entry| entry.value) }
+/// Returns the hidden-slot atom for a slot name, invisible to property reflection.
+fn slot_atom(vm: &mut Vm, slot: &str) -> Atom {
+    let raw = vm.atoms.intern(slot);
+    Atom::from_symbol(SymbolId(raw.0 | PRIVATE_SYMBOL_BIT))
+}
+/// Returns the hidden-slot atom when it was interned, without inserting it.
+fn known_slot_atom(vm: &Vm, slot: &str) -> Option<Atom> {
+    let raw = vm.atoms.lookup(slot)?;
+    Some(Atom::from_symbol(SymbolId(raw.0 | PRIVATE_SYMBOL_BIT)))
+}
+pub(super) fn define_hidden(vm: &mut Vm, id: ObjectId, slot: &str, value: Value) -> R<()> {
+    let atom = slot_atom(vm, slot);
+    define_data(vm, id, atom, value, PropertyFlags::NONE)?;
+    Ok(())
+}
+pub(super) fn hidden_value(vm: &Vm, id: ObjectId, slot: &str) -> Option<Value> {
+    let atom = known_slot_atom(vm, slot)?;
+    own_entry(vm, id, atom).map(|entry| entry.value)
+}
 #[rustfmt::skip] pub(super) fn object_proto(vm: &Vm) -> Option<ObjectId> { vm.intrinsics.object_proto }
 #[rustfmt::skip] pub(super) fn new_object(vm: &mut Vm, proto: Option<ObjectId>) -> ObjectId { fresh_object(vm, ObjectKind::Ordinary, SlabClass::Class3, ShapeId::EMPTY, proto) }
 #[rustfmt::skip] pub(super) fn get_prop(vm: &mut Vm, host: Host<'_>, target: Value, name: &str) -> R<Value> { let atom = vm.atoms.intern(name); get_property(vm, host, target, atom) }
@@ -325,7 +345,7 @@ impl ResolvedOptions {
         let proto = get_prop(vm, host, ctor, "prototype")?.as_object();
         let id = new_object(vm, proto); let value = Value::from_object(id); vm.root_temp(value);
         define_hidden(vm, id, BOXED_SYMBOL_SLOT, Value::from_symbol(symbol))?;
-        let method = make_native(vm, boxed_symbol_value_of, "valueOf", 0);
+        let method = shared_native(vm, boxed_symbol_value_of, "valueOf", 0);
         let atom = vm.atoms.intern("valueOf");
         define_data(vm, id, atom, method, PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE))?;
         Ok(value)

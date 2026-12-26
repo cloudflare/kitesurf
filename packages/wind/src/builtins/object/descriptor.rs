@@ -842,7 +842,7 @@ mod tests {
         if !cfg!(feature = "gc_zeal") {
             let mut engine = crate::Engine::new().expect("engine");
             engine
-                .eval_script("var dpSym = Symbol('s');")
+                .eval_script("var dpSym = Symbol.toStringTag;")
                 .expect("init symbol");
             let before = crate::counters::total(crate::counters::Event::BuiltinCall);
             let sum = engine

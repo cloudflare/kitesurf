@@ -641,8 +641,11 @@ impl Vm {
         }
     }
 
+    /// Ends one job: expires per-job roots, including `keep_during_job` values, and bumps the
+    /// epoch.
     pub(crate) fn end_job(&mut self) {
         self.kept_targets.clear();
+        self.heap.clear_keep_during_job();
         self.job_epoch = self.job_epoch.wrapping_add(1);
     }
 

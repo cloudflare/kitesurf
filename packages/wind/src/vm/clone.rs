@@ -10,6 +10,11 @@ impl Clone for Vm {
     #[inline(never)]
     #[optimize(size)]
     fn clone(&self) -> Self {
+        assert!(self.frames.is_empty(), "cannot clone Vm with active frames");
+        assert!(
+            self.parked_gen.is_none(),
+            "cannot clone Vm with a parked generator"
+        );
         Self {
             call_cache: self.call_cache.clone(),
             read_cache: None,
@@ -38,9 +43,9 @@ impl Clone for Vm {
             array_iteration: self.array_iteration,
             regs: self.regs.clone(),
             regs_limit: self.regs_limit,
-            parked_gen: self.parked_gen,
-            frames: self.frames.clone(),
-            cold_frames: self.cold_frames.clone(),
+            parked_gen: super::iter::ParkedSlot::empty(),
+            frames: Vec::new(),
+            cold_frames: Vec::new(),
             handle_stack: self.handle_stack.clone(),
             kept_targets: self.kept_targets.clone(),
             job_epoch: self.job_epoch,

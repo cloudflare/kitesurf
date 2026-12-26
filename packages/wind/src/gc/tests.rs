@@ -829,6 +829,8 @@ fn a_dictionary_lets_go_of_the_symbols_it_no_longer_has() {
     collect(&mut heap, &[Value::from_object(object)], &mut NoopHostHooks);
     assert!(heap.symbol(kept).is_some());
     assert!(heap.symbol(dropped).is_none());
+    collect(&mut heap, &[], &mut NoopHostHooks);
+    assert!(heap.symbol(kept).is_none());
 }
 
 #[test]
