@@ -30,10 +30,8 @@ impl Parser<'_> {
         while !self.at_eof() && !self.at_punct(Punct::RBrace) {
             if in_prologue && matches!(self.cur.kind, TokenKind::String) {
                 let next = self.peek()?;
-                if matches!(
-                    next.kind,
-                    TokenKind::Punct(Punct::Semicolon | Punct::RBrace) | TokenKind::Eof
-                ) || next.line_terminator_before
+                if matches!(next.kind, Punct::Semicolon | Punct::RBrace | TokenKind::Eof)
+                    || next.line_terminator_before
                 {
                     let sp = self.bump()?;
                     let _ = self.eat_punct(Punct::Semicolon)?;
@@ -111,45 +109,37 @@ impl Parser<'_> {
         single: bool,
     ) -> PResult<bool> {
         match self.cur.kind {
-            TokenKind::Punct(Punct::Semicolon) => {
+            Punct::Semicolon => {
                 self.bump()?;
                 Ok(true)
             }
-            TokenKind::Punct(Punct::LBrace) => self.pp_block(pp, &[]),
-            TokenKind::Keyword(Kw::Var) => self.pp_var_stmt(pp, lex, BindMode::Var),
-            TokenKind::Keyword(Kw::Const) if !single => self.pp_var_stmt(pp, lex, BindMode::Const),
-            TokenKind::Keyword(Kw::Function) if !single && (top || self.strict) => {
-                self.pp_fn_decl(pp, lex, top, false)
-            }
-            TokenKind::Keyword(Kw::Class) if !single => self.pp_class(pp, Some(lex)),
-            TokenKind::Keyword(Kw::If) => self.pp_if(pp, lex),
-            TokenKind::Keyword(Kw::While) => self.pp_while(pp, lex),
-            TokenKind::Keyword(Kw::Do) => self.pp_do_while(pp, lex),
-            TokenKind::Keyword(Kw::For) => self.pp_for(pp),
-            TokenKind::Keyword(Kw::Switch) => self.pp_switch(pp),
-            TokenKind::Keyword(Kw::Try) => self.pp_try(pp),
-            TokenKind::Keyword(Kw::Return) if self.ctx.allow_return => {
-                self.pp_return_throw(pp, false)
-            }
-            TokenKind::Keyword(Kw::Throw) => self.pp_return_throw(pp, true),
-            TokenKind::Keyword(k @ (Kw::Break | Kw::Continue)) => {
-                self.pp_break_continue(pp, k == Kw::Continue)
-            }
-            TokenKind::Keyword(Kw::Debugger) => {
+            Punct::LBrace => self.pp_block(pp, &[]),
+            Kw::Var => self.pp_var_stmt(pp, lex, BindMode::Var),
+            Kw::Const if !single => self.pp_var_stmt(pp, lex, BindMode::Const),
+            Kw::Function if !single && (top || self.strict) => self.pp_fn_decl(pp, lex, top, false),
+            Kw::Class if !single => self.pp_class(pp, Some(lex)),
+            Kw::If => self.pp_if(pp, lex),
+            Kw::While => self.pp_while(pp, lex),
+            Kw::Do => self.pp_do_while(pp, lex),
+            Kw::For => self.pp_for(pp),
+            Kw::Switch => self.pp_switch(pp),
+            Kw::Try => self.pp_try(pp),
+            Kw::Return if self.ctx.allow_return => self.pp_return_throw(pp, false),
+            Kw::Throw => self.pp_return_throw(pp, true),
+            k @ (Kw::Break | Kw::Continue) => self.pp_break_continue(pp, k == Kw::Continue),
+            Kw::Debugger => {
                 self.bump()?;
                 self.expect_semicolon()?;
                 Ok(true)
             }
-            TokenKind::Keyword(
-                Kw::With
-                | Kw::Import
-                | Kw::Export
-                | Kw::Const
-                | Kw::Class
-                | Kw::Function
-                | Kw::Return,
-            ) => self.pp_stmt_bail(),
-            TokenKind::Ident { .. } => self.pp_ident_stmt(pp, lex, top, single),
+            Kw::With
+            | Kw::Import
+            | Kw::Export
+            | Kw::Const
+            | Kw::Class
+            | Kw::Function
+            | Kw::Return => self.pp_stmt_bail(),
+            TokenKind::Ident | TokenKind::IdentEsc => self.pp_ident_stmt(pp, lex, top, single),
             _ => {
                 if self.pp_expr(pp, true).is_none() {
                     return Ok(false);
@@ -234,7 +224,7 @@ impl Parser<'_> {
             }
         } else if !matches!(
             self.cur.kind,
-            TokenKind::Punct(Punct::Semicolon | Punct::RBrace) | TokenKind::Eof
+            Punct::Semicolon | Punct::RBrace | TokenKind::Eof
         ) && !self.cur.line_terminator_before
             && self.pp_expr(pp, true).is_none()
         {
@@ -250,7 +240,7 @@ impl Parser<'_> {
         self.bump()?;
         if !self.cur.line_terminator_before && self.at_ident() {
             let token = self.cur;
-            let has_escape = matches!(token.kind, TokenKind::Ident { has_escape: true });
+            let has_escape = matches!(token.kind, TokenKind::IdentEsc);
             self.bump()?;
             let atom = self.intern_ident_span(token.span, has_escape)?;
             self.check_identifier_reference(atom, token.span, has_escape)?;
@@ -291,7 +281,7 @@ impl Parser<'_> {
             }
             return self.pp_var_stmt(pp, lex, BindMode::Let);
         }
-        let colon = ident_followed_by_colon(self.lexer.bytes, self.cur.span.end as usize);
+        let colon = ident_followed_by_colon(self.source.as_bytes(), self.cur.span.end as usize);
         if colon == Some(true) {
             return self.pp_labeled(pp, lex);
         }
@@ -299,12 +289,12 @@ impl Parser<'_> {
             self.at_async_keyword() || self.at_contextual("using") || self.at_contextual("await");
         if colon.is_none() || contextual {
             let next = self.peek()?;
-            if matches!(next.kind, TokenKind::Punct(Punct::Colon)) {
+            if matches!(next.kind, Punct::Colon) {
                 return self.pp_labeled(pp, lex);
             }
             if self.at_async_keyword()
                 && !next.line_terminator_before
-                && matches!(next.kind, TokenKind::Keyword(Kw::Function))
+                && matches!(next.kind, Kw::Function)
             {
                 if single {
                     return Ok(false);
@@ -315,7 +305,7 @@ impl Parser<'_> {
             if self.at_contextual("using")
                 || (self.at_contextual("await")
                     && !next.line_terminator_before
-                    && matches!(next.kind, TokenKind::Ident { has_escape: false })
+                    && matches!(next.kind, TokenKind::Ident)
                     && self.slice(next.span) == "using")
             {
                 return Ok(false);
@@ -338,7 +328,7 @@ impl Parser<'_> {
         let label_base = pp.labels.len();
         loop {
             let token = self.cur;
-            let has_escape = matches!(token.kind, TokenKind::Ident { has_escape: true });
+            let has_escape = matches!(token.kind, TokenKind::IdentEsc);
             self.bump()?;
             let atom = self.intern_ident_span(token.span, has_escape)?;
             self.check_identifier_reference(atom, token.span, has_escape)?;
@@ -352,16 +342,13 @@ impl Parser<'_> {
             }
             self.expect_punct(Punct::Colon)?;
             pp.labels.push((atom, false));
-            let next_is_label = matches!(self.cur.kind, TokenKind::Ident { .. })
-                && matches!(self.peek()?.kind, TokenKind::Punct(Punct::Colon));
+            let next_is_label = matches!(self.cur.kind, TokenKind::Ident | TokenKind::IdentEsc)
+                && matches!(self.peek()?.kind, Punct::Colon);
             if !next_is_label {
                 break;
             }
         }
-        if matches!(
-            self.cur.kind,
-            TokenKind::Keyword(Kw::For | Kw::While | Kw::Do)
-        ) {
+        if matches!(self.cur.kind, Kw::For | Kw::While | Kw::Do) {
             for entry in &mut pp.labels[label_base..] {
                 entry.1 = true;
             }
@@ -611,7 +598,7 @@ impl Parser<'_> {
         mode: BindMode,
     ) -> PResult<bool> {
         match self.cur.kind {
-            TokenKind::Ident { .. } => {
+            TokenKind::Ident | TokenKind::IdentEsc => {
                 let (atom, span) =
                     self.parse_binding_identifier(matches!(mode, BindMode::Let | BindMode::Const))?;
                 if mode == BindMode::Var {
@@ -623,7 +610,7 @@ impl Parser<'_> {
                 }
                 Ok(true)
             }
-            TokenKind::Punct(Punct::LBracket) => {
+            Punct::LBracket => {
                 self.bump()?;
                 while !self.at_punct(Punct::RBracket) && !self.at_eof() {
                     if self.eat_punct(Punct::Comma)? {
@@ -642,16 +629,14 @@ impl Parser<'_> {
                 self.expect_punct(Punct::RBracket)?;
                 Ok(true)
             }
-            TokenKind::Punct(Punct::LBrace) => {
+            Punct::LBrace => {
                 self.bump()?;
                 while !self.at_punct(Punct::RBrace) && !self.at_eof() {
                     if self.eat_punct(Punct::Ellipsis)? {
                         pp!(self.pp_pat(pp, lex, mode));
                         break;
                     }
-                    if self.at_ident()
-                        && !matches!(self.peek()?.kind, TokenKind::Punct(Punct::Colon))
-                    {
+                    if self.at_ident() && !matches!(self.peek()?.kind, Punct::Colon) {
                         pp!(self.pp_pat(pp, lex, mode));
                     } else {
                         pp!(self.pp_prop_key(pp));
@@ -674,7 +659,11 @@ impl Parser<'_> {
 
     pub(super) fn pp_prop_key(&mut self, pp: &mut PpState) -> PResult<bool> {
         match self.cur.kind {
-            TokenKind::Ident { .. } | TokenKind::Keyword(_) | TokenKind::BigInt => {
+            TokenKind::BigInt => {
+                self.bump()?;
+                Ok(true)
+            }
+            k if k.is_ident_or_keyword() => {
                 self.bump()?;
                 Ok(true)
             }
@@ -685,12 +674,13 @@ impl Parser<'_> {
                     self.strict,
                 ))
             }
-            TokenKind::Number { legacy_octal, .. } => {
+            k @ (TokenKind::Number | TokenKind::NumberLegacyOctal) => {
+                let legacy_octal = k == TokenKind::NumberLegacyOctal;
                 let s = self.bump()?;
                 self.reject_legacy_octal(legacy_octal, s)?;
                 Ok(true)
             }
-            TokenKind::Punct(Punct::LBracket) => {
+            Punct::LBracket => {
                 self.bump()?;
                 if self.pp_assign(pp, true).is_none() {
                     return Ok(false);

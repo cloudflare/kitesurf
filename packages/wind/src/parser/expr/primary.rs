@@ -16,7 +16,8 @@ use crate::error::Span;
 impl Parser<'_> {
     pub(crate) fn parse_primary_expression(&mut self) -> Result<ExprId, JsError> {
         match self.cur.kind {
-            TokenKind::Ident { has_escape } => {
+            k @ (TokenKind::Ident | TokenKind::IdentEsc) => {
+                let has_escape = k == TokenKind::IdentEsc;
                 if !has_escape
                     && self.at_async_keyword()
                     && let Some(expr) = self.try_parse_async_function()?
@@ -30,7 +31,8 @@ impl Parser<'_> {
                 self.note_lazy_ref(atom);
                 Ok(self.arena.expr_ident(atom, token.span))
             }
-            TokenKind::Number { legacy_octal } => {
+            k @ (TokenKind::Number | TokenKind::NumberLegacyOctal) => {
+                let legacy_octal = k == TokenKind::NumberLegacyOctal;
                 let value = self.lexer.number_value;
                 let span = self.bump()?;
                 self.reject_legacy_octal(legacy_octal, span)?;
@@ -42,33 +44,34 @@ impl Parser<'_> {
                 let id = self.decode_string_token(token)?;
                 Ok(self.arena.expr_string(id, token.span))
             }
-            TokenKind::Punct(Punct::LParen) => self.parse_parenthesized(),
-            TokenKind::Punct(Punct::LBracket) => self.parse_array_literal(),
-            TokenKind::Punct(Punct::LBrace) => self.parse_object_literal(),
-            TokenKind::Keyword(Kw::This) => {
+            Punct::LParen => self.parse_parenthesized(),
+            Punct::LBracket => self.parse_array_literal(),
+            Punct::LBrace => self.parse_object_literal(),
+            Kw::This => {
                 let span = self.bump()?;
-                self.note_lazy_special(0);
+                if self.ctx.in_arrow || self.ctx.class_init {
+                    self.note_lazy_special(0);
+                }
                 Ok(self.arena.push_expr(ExprKind::This, span))
             }
-            TokenKind::Keyword(k @ (Kw::True | Kw::False)) => {
+            k @ (Kw::True | Kw::False) => {
                 let span = self.bump()?;
                 Ok(self.arena.push_expr(ExprKind::Boolean(k == Kw::True), span))
             }
-            TokenKind::Keyword(Kw::Null) => {
+            Kw::Null => {
                 let span = self.bump()?;
                 Ok(self.arena.push_expr(ExprKind::Null, span))
             }
             TokenKind::TemplateNoSub | TokenKind::TemplateHead => self.parse_template_primary(),
-            TokenKind::Punct(Punct::Slash) | TokenKind::Punct(Punct::SlashAssign) => {
-                self.parse_regexp_literal()
-            }
-            TokenKind::Keyword(Kw::Super) => self.parse_super_expression(),
-            TokenKind::Keyword(Kw::Function) => self.parse_function_primary(),
-            TokenKind::Keyword(Kw::Class) => self.parse_class_primary(),
-            TokenKind::Keyword(Kw::Import) => self.parse_import_expression(),
-            TokenKind::Keyword(Kw::New) => self.parse_new_primary(),
+            Punct::Slash | Punct::SlashAssign => self.parse_regexp_literal(),
+            Kw::Super => self.parse_super_expression(),
+            Kw::Function => self.parse_function_primary(),
+            Kw::Class => self.parse_class_primary(),
+            Kw::Import => self.parse_import_expression(),
+            Kw::New => self.parse_new_primary(),
             TokenKind::BigInt => self.parse_bigint_literal(),
-            TokenKind::PrivateIdent { has_escape } => {
+            k @ (TokenKind::PrivateIdent | TokenKind::PrivateIdentEsc) => {
+                let has_escape = k == TokenKind::PrivateIdentEsc;
                 self.parse_private_name_expression(has_escape)
             }
             _ => Err(self.unexpected()),
@@ -81,7 +84,7 @@ impl Parser<'_> {
     fn try_parse_async_function(&mut self) -> Result<Option<ExprId>, JsError> {
         let start = self.cur.span.start;
         let next = self.peek()?;
-        if !matches!(next.kind, TokenKind::Keyword(Kw::Function)) || next.line_terminator_before {
+        if !matches!(next.kind, Kw::Function) || next.line_terminator_before {
             return Ok(None);
         }
         self.bump()?;

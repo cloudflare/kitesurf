@@ -87,7 +87,7 @@ impl Parser<'_> {
         let stop = |k: TokenKind| {
             matches!(
                 k,
-                TokenKind::Punct(Punct::LParen | Punct::Assign | Punct::Semicolon | Punct::RBrace)
+                Punct::LParen | Punct::Assign | Punct::Semicolon | Punct::RBrace
             )
         };
         while !self.at_punct(Punct::RBrace) && !self.at_eof() {
@@ -102,10 +102,12 @@ impl Parser<'_> {
                     continue;
                 }
             }
-            if matches!(self.cur.kind, TokenKind::PrivateIdent { .. })
-                || (self.at_contextual("accessor")
-                    && !self.peek()?.line_terminator_before
-                    && !stop(self.peek()?.kind))
+            if matches!(
+                self.cur.kind,
+                TokenKind::PrivateIdent | TokenKind::PrivateIdentEsc
+            ) || (self.at_contextual("accessor")
+                && !self.peek()?.line_terminator_before
+                && !stop(self.peek()?.kind))
             {
                 return Ok(false);
             }
@@ -134,13 +136,13 @@ impl Parser<'_> {
             if !is_async && acc == 0 && self.eat_punct(Punct::Star)? {
                 is_gen = true;
             }
-            if matches!(self.cur.kind, TokenKind::PrivateIdent { .. }) {
+            if matches!(
+                self.cur.kind,
+                TokenKind::PrivateIdent | TokenKind::PrivateIdentEsc
+            ) {
                 return Ok(false);
             }
-            let is_name_tok = matches!(
-                self.cur.kind,
-                TokenKind::Ident { has_escape: false } | TokenKind::String
-            );
+            let is_name_tok = matches!(self.cur.kind, TokenKind::Ident | TokenKind::String);
             let key_is_ctor = is_name_tok
                 && matches!(
                     self.slice(self.cur.span),

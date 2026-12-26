@@ -7,7 +7,7 @@
 use smallvec::SmallVec;
 
 use super::ast::Range;
-use super::lexer::{Kw, Punct, TokenKind};
+use super::lexer::{Punct, TokenKind};
 use super::pattern::{BoundName, FormalParams};
 use super::skip_scan::is_immediately_invoked;
 use super::{FuncContext, PError, PResult, Parser};
@@ -245,36 +245,7 @@ fn is_destruct_elem(lhs: Lhs, strict: bool) -> bool {
 
 #[inline]
 fn is_binary_op(kind: TokenKind, allow_in: bool) -> bool {
-    match kind {
-        TokenKind::Punct(
-            Punct::QuestionQuestion
-            | Punct::OrOr
-            | Punct::AndAnd
-            | Punct::BitOr
-            | Punct::BitXor
-            | Punct::BitAnd
-            | Punct::EqEq
-            | Punct::Neq
-            | Punct::EqEqEq
-            | Punct::NeqEq
-            | Punct::Lt
-            | Punct::Le
-            | Punct::Gt
-            | Punct::Ge
-            | Punct::Shl
-            | Punct::Shr
-            | Punct::Ushr
-            | Punct::Plus
-            | Punct::Minus
-            | Punct::Star
-            | Punct::Slash
-            | Punct::Percent
-            | Punct::StarStar,
-        ) => true,
-        TokenKind::Keyword(Kw::Instanceof) => true,
-        TokenKind::Keyword(Kw::In) => allow_in,
-        _ => false,
-    }
+    kind.is_binary_op(allow_in)
 }
 
 fn check_lex(
@@ -382,11 +353,14 @@ impl Parser<'_> {
             && self.lazy_depth == 2
             && self.var_scopes.depth() == 2;
         let saved_lazy_depth = self.lazy_depth;
+        let saved_lazy_user = self.lazy_user;
         if skip_refs {
             self.lazy_depth = 0;
+            self.lazy_user = 0;
         }
         let outcome = self.preparse_function_body(params, name, can_be_iife);
         self.lazy_depth = saved_lazy_depth;
+        self.lazy_user = saved_lazy_user;
         if self.safe_depth > self.floor {
             self.clamp_safe_depth();
         }

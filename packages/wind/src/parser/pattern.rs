@@ -133,7 +133,7 @@ impl Parser<'_> {
         if span.end - span.start < 3 {
             return Ok(());
         }
-        let Some(&first) = self.lexer.bytes.get(span.start as usize) else {
+        let Some(&first) = self.source.as_bytes().get(span.start as usize) else {
             return Ok(());
         };
         // Only these leading bytes can start arguments, await or a strict reserved word.
@@ -246,9 +246,10 @@ impl Parser<'_> {
         is_lexical: bool,
     ) -> Result<(Atom, Span), JsError> {
         let token = self.cur;
-        let TokenKind::Ident { has_escape } = token.kind else {
+        let k @ (TokenKind::Ident | TokenKind::IdentEsc) = token.kind else {
             return Err(self.unexpected_token(token));
         };
+        let has_escape = k == TokenKind::IdentEsc;
         self.bump()?;
         let atom = self.intern_ident_span(token.span, has_escape)?;
         self.check_binding_identifier(atom, token.span, is_lexical, has_escape)?;
@@ -259,12 +260,14 @@ impl Parser<'_> {
     pub(crate) fn parse_binding_pattern(&mut self, is_lexical: bool) -> Result<PatId, JsError> {
         self.push_depth(self.cur.span)?;
         let res = match self.cur.kind {
-            TokenKind::Ident { .. } => match self.parse_binding_identifier(is_lexical) {
-                Ok((atom, span)) => Ok(self.arena.pat_ident(atom, span)),
-                Err(error) => Err(error),
-            },
-            TokenKind::Punct(Punct::LBracket) => self.parse_array_binding(is_lexical),
-            TokenKind::Punct(Punct::LBrace) => self.parse_object_binding(is_lexical),
+            TokenKind::Ident | TokenKind::IdentEsc => {
+                match self.parse_binding_identifier(is_lexical) {
+                    Ok((atom, span)) => Ok(self.arena.pat_ident(atom, span)),
+                    Err(error) => Err(error),
+                }
+            }
+            Punct::LBracket => self.parse_array_binding(is_lexical),
+            Punct::LBrace => self.parse_object_binding(is_lexical),
             _ => Err(self.unexpected()),
         };
         self.pop_depth();

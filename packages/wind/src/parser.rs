@@ -8,6 +8,7 @@ pub mod ast;
 mod class;
 pub(crate) mod decl_scope;
 mod expr;
+mod ident_cache;
 mod import_scripts;
 mod lazy_state;
 mod lexer;
@@ -27,6 +28,7 @@ use crate::atom::{Atom, AtomTable};
 use crate::error::{JsError, Span};
 use crate::string::StringArena;
 use crate::value::StringId;
+pub(crate) use ident_cache::{IDENT_CACHE_LEN, IDENT_CACHE_MIN_SOURCE, IdentCacheEntry};
 pub(crate) use lazy_state::{
     LazyRefs, parse_dynamic_function_with_scratch, parse_script_rules_with_scratch,
 };
@@ -201,9 +203,11 @@ pub(crate) struct SavedContext {
     has_var: bool,
     inner_is_arrow: bool,
     lazy_depth: u16,
+    lazy_scopes_len: u16,
     lazy_refs_len: u32,
     lazy_declared_len: u32,
     lazy_vars_len: u32,
+    lazy_top_flags: u8,
     lazy_flags: u8,
 }
 
@@ -261,6 +265,8 @@ pub(crate) struct Parser<'a> {
     pub(crate) in_direct_eval: bool,
     pub(crate) lazy_refs: Option<Box<LazyRefs>>,
     pub(crate) lazy_depth: u32,
+    pub(crate) lazy_user: u32,
+    pub(crate) ident_cache: Vec<IdentCacheEntry>,
     pub(crate) has_dynamic: bool,
     pub(crate) has_with: bool,
     pub(crate) has_private: bool,
@@ -611,7 +617,8 @@ impl<'a> Parser<'a> {
         label_names: FxHashSet<Atom>,
         inner_is_arrow: bool,
     ) -> SavedContext {
-        let (lazy_refs_len, lazy_declared_len, lazy_vars_len) = self.lazy_lens();
+        let (lazy_scopes_len, lazy_refs_len, lazy_declared_len, lazy_vars_len, lazy_top_flags) =
+            self.lazy_lens();
         SavedContext {
             strict: self.strict,
             ctx: self.ctx,
@@ -625,14 +632,19 @@ impl<'a> Parser<'a> {
             has_var: self.has_var,
             inner_is_arrow,
             lazy_depth: self.lazy_depth as u16,
+            lazy_scopes_len,
             lazy_refs_len,
             lazy_declared_len,
             lazy_vars_len,
+            lazy_top_flags,
             lazy_flags: self.lazy_flags(),
         }
     }
     /// Restores the fields a function scope and a checkpoint share, returning the lazy state.
-    fn restore_common(&mut self, saved: SavedContext) -> (u32, (usize, usize, usize), u8) {
+    fn restore_common(
+        &mut self,
+        saved: SavedContext,
+    ) -> (u32, (usize, usize, usize, usize, u8), u8) {
         self.strict = saved.strict;
         self.ctx = saved.ctx;
         self.labels = saved.labels;
@@ -644,9 +656,11 @@ impl<'a> Parser<'a> {
         self.has_direct_eval = saved.has_direct_eval;
         self.has_var = saved.has_var;
         let lazy_lens = (
+            saved.lazy_scopes_len as usize,
             saved.lazy_refs_len as usize,
             saved.lazy_declared_len as usize,
             saved.lazy_vars_len as usize,
+            saved.lazy_top_flags,
         );
         (u32::from(saved.lazy_depth), lazy_lens, saved.lazy_flags)
     }
@@ -694,8 +708,16 @@ impl<'a> Parser<'a> {
         self.var_scopes.truncate(cp.var_scopes_len as usize);
         self.depth = cp.depth;
         self.clamp_safe_depth();
-        let (depth, (refs_len, declared_len, vars_len), flags) = self.restore_common(cp.saved);
-        self.restore_lazy_checkpoint(depth, refs_len, declared_len, vars_len);
+        let (depth, (scopes_len, refs_len, declared_len, vars_len, top_flags), flags) =
+            self.restore_common(cp.saved);
+        self.restore_lazy_checkpoint(
+            depth,
+            scopes_len,
+            refs_len,
+            declared_len,
+            vars_len,
+            top_flags,
+        );
         self.restore_checkpoint_flags(flags);
     }
     #[inline]
@@ -707,32 +729,29 @@ impl<'a> Parser<'a> {
     }
     #[inline]
     pub(crate) fn at_eof(&self) -> bool {
-        matches!(self.cur.kind, TokenKind::Eof)
+        self.cur.kind == TokenKind::Eof
     }
     #[inline]
     pub(crate) fn at_punct(&self, p: Punct) -> bool {
-        matches!(self.cur.kind, TokenKind::Punct(q) if q == p)
+        self.cur.kind == p
     }
     #[inline]
     pub(crate) fn at_kw(&self, k: Kw) -> bool {
-        matches!(self.cur.kind, TokenKind::Keyword(q) if q == k)
+        self.cur.kind == k
     }
     #[inline]
     pub(crate) fn at_ident(&self) -> bool {
-        matches!(self.cur.kind, TokenKind::Ident { .. })
+        self.cur.kind.is_ident()
     }
     pub(crate) fn at_contextual(&self, name: &str) -> bool {
-        if !matches!(self.cur.kind, TokenKind::Ident { has_escape: false }) {
-            return false;
-        }
-        self.slice(self.cur.span) == name
+        self.cur.kind == TokenKind::Ident && self.slice(self.cur.span) == name
     }
     /// Whether the current token is the contextual keyword `async`, checked without a compare.
     #[inline]
     pub(crate) fn at_async_keyword(&self) -> bool {
         let span = self.cur.span;
         span.end - span.start == 5
-            && self.lexer.bytes.get(span.start as usize) == Some(&b'a')
+            && self.source.as_bytes().get(span.start as usize) == Some(&b'a')
             && self.at_contextual("async")
     }
     #[inline(always)]
@@ -801,7 +820,7 @@ impl<'a> Parser<'a> {
     #[inline]
     pub(crate) fn intern_ident_span(&mut self, span: Span, has_escape: bool) -> PResult<Atom> {
         if !has_escape {
-            return Ok(self.atoms.intern_ident(self.slice(span)));
+            return Ok(self.intern_plain_ident(span));
         }
         self.intern_ident_escaped(span)
     }
@@ -875,6 +894,7 @@ fn kw_name(k: Kw) -> &'static str {
         Kw::Void => "void",
         Kw::While => "while",
         Kw::With => "with",
+        _ => "",
     }
 }
 fn punct_name(p: Punct) -> &'static str {
@@ -936,5 +956,6 @@ fn punct_name(p: Punct) -> &'static str {
         Punct::AndAndAssign => "&&=",
         Punct::OrOrAssign => "||=",
         Punct::NullishAssign => "??=",
+        _ => "",
     }
 }

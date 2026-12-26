@@ -138,15 +138,16 @@ impl Parser<'_> {
     }
 
     fn token_is_contextual(&self, token: &Token, name: &str) -> bool {
-        matches!(token.kind, TokenKind::Ident { has_escape: false })
-            && self.slice(token.span) == name
+        matches!(token.kind, TokenKind::Ident) && self.slice(token.span) == name
     }
 
     /// Whether a `using` declaration starts here. A `for` head rules out `using of of`.
     #[optimize(size)]
     fn using_starts_declaration(&mut self, for_head: bool) -> Result<bool, JsError> {
         let (first, second) = self.peek_after_current()?;
-        if first.line_terminator_before || !matches!(first.kind, TokenKind::Ident { .. }) {
+        if first.line_terminator_before
+            || !matches!(first.kind, TokenKind::Ident | TokenKind::IdentEsc)
+        {
             return Ok(false);
         }
         if !for_head {
@@ -167,7 +168,10 @@ impl Parser<'_> {
         {
             return Ok(false);
         }
-        Ok(matches!(second.kind, TokenKind::Ident { .. }))
+        Ok(matches!(
+            second.kind,
+            TokenKind::Ident | TokenKind::IdentEsc
+        ))
     }
 
     #[optimize(size)]
@@ -357,6 +361,7 @@ impl Parser<'_> {
         Err(JsError::syntax(message, self.arena.pat(decl.pat).span))
     }
 
+    #[inline(never)]
     #[optimize(size)]
     pub(crate) fn parse_for_statement(&mut self) -> Result<StmtId, JsError> {
         let start = self.expect_kw(Kw::For)?.start;
@@ -375,7 +380,7 @@ impl Parser<'_> {
         self.expect_punct(Punct::LParen)?;
         let scope = self.push_lazy_scope();
         let result = match self.cur.kind {
-            TokenKind::Punct(Punct::Semicolon) => {
+            Punct::Semicolon => {
                 if is_await {
                     return Err(JsError::syntax(
                         "for-await can only be used with for-of loops",
@@ -384,8 +389,8 @@ impl Parser<'_> {
                 }
                 self.finish_for_classic(start, ForInit::None)
             }
-            TokenKind::Keyword(Kw::Var | Kw::Const) => self.parse_for_head(start, is_await, true),
-            TokenKind::Ident { .. } => {
+            Kw::Var | Kw::Const => self.parse_for_head(start, is_await, true),
+            TokenKind::Ident | TokenKind::IdentEsc => {
                 let declaration = if self.at_contextual("using") {
                     self.using_starts_declaration(true)?
                 } else if self.at_contextual("await") {
@@ -701,7 +706,7 @@ impl Parser<'_> {
 
     #[optimize(size)]
     fn parse_function_name(&mut self, mode: FunctionMode) -> Result<Option<(Atom, Span)>, JsError> {
-        if matches!(self.cur.kind, TokenKind::Ident { .. }) {
+        if matches!(self.cur.kind, TokenKind::Ident | TokenKind::IdentEsc) {
             let pair = self.parse_binding_identifier(false)?;
             return Ok(Some(pair));
         }

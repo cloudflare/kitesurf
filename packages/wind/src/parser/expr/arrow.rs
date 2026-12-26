@@ -224,12 +224,11 @@ impl Parser<'_> {
 
     fn try_single_ident_arrow(&mut self) -> Result<Option<ExprId>, JsError> {
         let arrow_ahead =
-            match after_ident_arrow_possible(self.lexer.bytes, self.cur.span.end as usize) {
+            match after_ident_arrow_possible(self.source.as_bytes(), self.cur.span.end as usize) {
                 Some(ahead) => ahead,
                 None => {
                     let next = self.peek()?;
-                    matches!(next.kind, TokenKind::Punct(Punct::Arrow))
-                        && !next.line_terminator_before
+                    matches!(next.kind, Punct::Arrow) && !next.line_terminator_before
                 }
             };
         if !arrow_ahead {
@@ -249,8 +248,8 @@ impl Parser<'_> {
             return Ok(None);
         }
         match next.kind {
-            TokenKind::Punct(Punct::LParen) => self.try_paren_arrow(true),
-            TokenKind::Ident { .. } => self.try_async_ident_arrow(),
+            Punct::LParen => self.try_paren_arrow(true),
+            TokenKind::Ident | TokenKind::IdentEsc => self.try_async_ident_arrow(),
             _ => Ok(None),
         }
     }
@@ -304,7 +303,7 @@ impl Parser<'_> {
     fn try_paren_arrow(&mut self, is_async: bool) -> Result<Option<ExprId>, JsError> {
         if !is_async {
             match paren_arrow_scan(
-                self.lexer.bytes,
+                self.source.as_bytes(),
                 self.cur.span.start,
                 &mut self.no_arrow_range,
             ) {

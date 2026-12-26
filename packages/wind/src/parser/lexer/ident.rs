@@ -113,18 +113,18 @@ pub(super) fn ident_or_keyword_checked(
     let len = end - start;
     let off = first.wrapping_sub(b'a');
     if len == 1 || off >= 26 || ((KW_FIRST_MASK >> off) & 1) == 0 {
-        return TokenKind::Ident { has_escape: false };
+        return TokenKind::Ident;
     }
     if first == b't' && len == 4 && bytes.get(start..start + 4) == Some(b"this".as_slice()) {
-        return TokenKind::Keyword(Kw::This);
+        return Kw::This;
     }
     if maybe_keyword(first, len)
         && let Some(word) = bytes.get(start..end)
         && let Some(kw) = keyword_checked(word)
     {
-        return TokenKind::Keyword(kw);
+        return kw;
     }
-    TokenKind::Ident { has_escape: false }
+    TokenKind::Ident
 }
 
 /// Code points in `ID_Start`/`ID_Continue` but not in `XID_*`.
@@ -277,10 +277,15 @@ pub(super) fn lex_ident(
         }
     }
     if private {
-        return Ok((pos, TokenKind::PrivateIdent { has_escape }));
+        let kind = if has_escape {
+            TokenKind::PrivateIdentEsc
+        } else {
+            TokenKind::PrivateIdent
+        };
+        return Ok((pos, kind));
     }
     let kind = if has_escape {
-        TokenKind::Ident { has_escape: true }
+        TokenKind::IdentEsc
     } else {
         keyword_or_ident(&bytes[start..pos])
     };
@@ -585,8 +590,8 @@ pub(super) fn keyword_or_ident(bytes: &[u8]) -> TokenKind {
         && maybe_keyword(first, bytes.len())
         && let Some(kw) = keyword_checked(bytes)
     {
-        TokenKind::Keyword(kw)
+        kw
     } else {
-        TokenKind::Ident { has_escape: false }
+        TokenKind::Ident
     }
 }

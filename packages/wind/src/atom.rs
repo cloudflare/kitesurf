@@ -294,7 +294,7 @@ fn hash_bytes(bytes: &[u8]) -> u64 {
 }
 
 #[inline]
-fn bytes_equal(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn bytes_equal(a: &[u8], b: &[u8]) -> bool {
     // Comparing slices is a call to `memcmp`, which reads one byte at a time in Wasm. Most names
     // have four to eight bytes, and two words that may overlap cover those.
     if a.len() != b.len() {
@@ -390,9 +390,11 @@ impl AtomTable {
             buf,
             offsets,
             table,
+            last_users,
             ..
         } = self;
         offsets.reserve(extra);
+        last_users.reserve(extra);
         buf.reserve(extra.saturating_mul(8));
         table.reserve(extra, table_hasher(&|&id| hash_entry(buf, offsets, id)));
     }
@@ -424,18 +426,6 @@ impl AtomTable {
             Some(atom) => atom,
             None => self.add(hash, s),
         }
-    }
-
-    /// Fast-paths 0- and 1-byte ASCII identifiers inline at hot parser sites,
-    /// delegating multi-byte names to out-of-line `intern_slow`.
-    #[inline(always)]
-    pub(crate) fn intern_ident(&mut self, s: &str) -> Atom {
-        #[cfg(test)]
-        crate::counters::count(crate::counters::Event::Intern);
-        if let Some(atom) = self.static_atom(s.as_bytes()) {
-            return atom;
-        }
-        self.intern_slow(s)
     }
 
     /// Returns `known` in O(1) when the table was initialized with `KNOWN_NAMES`,
@@ -494,6 +484,7 @@ impl AtomTable {
             table,
             free,
             live_count,
+            last_users,
             ..
         } = self;
         let offset = buf.len() as u32;
@@ -503,6 +494,7 @@ impl AtomTable {
         } else {
             let id = offsets.len() as u32;
             offsets.push((offset, bytes.len() as u32));
+            last_users.push(0);
             id
         };
         buf.push_str(s);
@@ -517,7 +509,33 @@ impl AtomTable {
 
     pub(crate) fn new_user(&mut self) -> u32 {
         self.users = self.users.wrapping_add(1);
+        if self.users == 0 {
+            self.last_users.fill(0);
+            self.users = 1;
+        }
         self.users
+    }
+
+    #[inline(always)]
+    pub(crate) fn ascii_byte_atom(&self, b: u8) -> Option<Atom> {
+        (self.has_known_names && b < 0x80).then(|| Atom(Atom::FIRST_TEXT + 1 + u32::from(b)))
+    }
+
+    #[inline(always)]
+    pub(crate) fn last_user_eq(&self, atom: Atom, user: u32) -> bool {
+        self.last_users.get(atom.0 as usize).copied() == Some(user)
+    }
+
+    #[inline(always)]
+    pub(crate) fn last_users_mut(&mut self) -> &mut [u32] {
+        &mut self.last_users
+    }
+
+    #[inline(never)]
+    pub(crate) fn intern_multi(&mut self, s: &str) -> Atom {
+        #[cfg(test)]
+        crate::counters::count(crate::counters::Event::Intern);
+        self.intern_slow(s)
     }
 
     #[inline]

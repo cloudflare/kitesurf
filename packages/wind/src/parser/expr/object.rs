@@ -50,13 +50,15 @@ pub(crate) fn method_arity(kind: MethodKind) -> ParamArity {
 
 pub(crate) fn is_property_key_start(kind: TokenKind, allow_private: bool) -> bool {
     match kind {
-        TokenKind::Ident { .. }
-        | TokenKind::Keyword(_)
+        TokenKind::Ident
+        | TokenKind::IdentEsc
         | TokenKind::String
-        | TokenKind::Number { .. }
+        | TokenKind::Number
+        | TokenKind::NumberLegacyOctal
         | TokenKind::BigInt
-        | TokenKind::Punct(Punct::LBracket) => true,
-        TokenKind::PrivateIdent { .. } => allow_private,
+        | Punct::LBracket => true,
+        TokenKind::PrivateIdent | TokenKind::PrivateIdentEsc => allow_private,
+        k if k.is_keyword() => true,
         _ => false,
     }
 }
@@ -84,7 +86,7 @@ impl Parser<'_> {
             let next = self.peek()?;
             if !next.line_terminator_before
                 && (is_property_key_start(next.kind, allow_private)
-                    || matches!(next.kind, TokenKind::Punct(Punct::Star)))
+                    || matches!(next.kind, Punct::Star))
             {
                 self.bump()?;
                 modifiers.is_async = true;
@@ -117,7 +119,7 @@ impl Parser<'_> {
         let token = self.cur;
         let mut shorthand = None;
         let key = match token.kind {
-            TokenKind::Punct(Punct::LBracket) => {
+            Punct::LBracket => {
                 self.bump()?;
                 let inner = self.with_in_allowed(|p| p.parse_assignment_expression())?;
                 let _ = self.expect_punct(Punct::RBracket)?;
@@ -138,13 +140,15 @@ impl Parser<'_> {
                 };
                 PropKey::String(self.arena.intern_str(&name))
             }
-            TokenKind::Number { legacy_octal } => {
+            k @ (TokenKind::Number | TokenKind::NumberLegacyOctal) => {
+                let legacy_octal = k == TokenKind::NumberLegacyOctal;
                 let value = self.lexer.number_value;
                 self.reject_legacy_octal(legacy_octal, token.span)?;
                 self.bump()?;
                 PropKey::Number(value)
             }
-            TokenKind::Ident { has_escape } => {
+            k @ (TokenKind::Ident | TokenKind::IdentEsc) => {
+                let has_escape = k == TokenKind::IdentEsc;
                 self.bump()?;
                 let atom = self.intern_ident_span(token.span, has_escape)?;
                 shorthand = Some(ShorthandInfo {
@@ -154,7 +158,7 @@ impl Parser<'_> {
                 });
                 PropKey::Ident(atom)
             }
-            TokenKind::Keyword(_) => {
+            k if k.is_keyword() => {
                 self.bump()?;
                 PropKey::Ident(self.atoms.intern(self.slice(token.span)))
             }

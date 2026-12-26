@@ -14,7 +14,7 @@ use crate::error::Span;
 fn is_object_stop(k: TokenKind) -> bool {
     matches!(
         k,
-        TokenKind::Punct(Punct::Colon | Punct::Comma | Punct::RBrace | Punct::LParen)
+        Punct::Colon | Punct::Comma | Punct::RBrace | Punct::LParen
     )
 }
 
@@ -191,7 +191,8 @@ impl Parser<'_> {
         saw_proto: &mut bool,
         assignable: &mut bool,
     ) -> Option<()> {
-        if !has_mod && let TokenKind::Ident { has_escape } = self.cur.kind {
+        if !has_mod && let k @ (TokenKind::Ident | TokenKind::IdentEsc) = self.cur.kind {
+            let has_escape = k == TokenKind::IdentEsc;
             let next = match self.peek() {
                 Ok(next) => next,
                 Err(err) => {
@@ -199,7 +200,7 @@ impl Parser<'_> {
                     return None;
                 }
             };
-            if matches!(next.kind, TokenKind::Punct(Punct::Comma | Punct::RBrace)) {
+            if matches!(next.kind, Punct::Comma | Punct::RBrace) {
                 let sp = self.cur.span;
                 pp_guard!(!self.pp_bump(pp), None);
                 let eval_or_args = self.pp_object_eval_or_args(pp, sp, has_escape)?;
