@@ -4,6 +4,7 @@
 
 //! Mouse, pointer, hover and click dispatch.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use markup5ever::LocalName;
@@ -14,7 +15,7 @@ use wind::value::Value;
 use wind::vm::Vm;
 
 use crate::events::TargetKey;
-use crate::state::{StateGuard, TextDragSelection, WaveWindHost};
+use crate::state::{StateGuard, TextDragSelection, WaveWindHost, WaveWindState};
 use crate::traits::{WaveDocument, WaveElement, WaveGeometry, WaveNode, WavePage};
 
 use super::super::dispatch::{opt_bool, opt_f64, opt_i64, opt_str, require_str};
@@ -27,6 +28,18 @@ use super::{
     ensure_inline_handlers_for_event, input_type_of, is_disabled, is_text_input_type,
     set_event_bool, set_event_int, set_event_num, set_event_str, set_modifier_keys,
 };
+
+thread_local! {
+    static MOUSE_DOWN_TARGET: RefCell<Option<NodeId>> = const { RefCell::new(None) };
+}
+
+fn set_mouse_down_target(target: Option<NodeId>) {
+    MOUSE_DOWN_TARGET.with(|slot| *slot.borrow_mut() = target);
+}
+
+fn take_mouse_down_target() -> Option<NodeId> {
+    MOUSE_DOWN_TARGET.with(|slot| slot.borrow_mut().take())
+}
 
 fn tree_root(page: &WavePage, node: NodeId) -> NodeId {
     let mut cur = node;
@@ -157,8 +170,13 @@ fn dispatch_mouse_event_custom(
 ) -> bool {
     ensure_inline_handlers_for_event(vm, host, target, event_type);
     let target_val = crate::state::with_state_mut(|state| state.wrap_node(vm, target));
-    let event =
-        crate::web_apis::create_event_obj(vm, host, "MouseEvent", event_type, bubbles, cancelable);
+    let is_pointer = matches!(event_type, "click" | "auxclick" | "contextmenu");
+    let kind = if is_pointer {
+        "PointerEvent"
+    } else {
+        "MouseEvent"
+    };
+    let event = crate::web_apis::create_event_obj(vm, host, kind, event_type, bubbles, cancelable);
     let cx = data.x.floor();
     let cy = data.y.floor();
     set_event_num(vm, host, event, "clientX", cx);
@@ -175,6 +193,16 @@ fn dispatch_mouse_event_custom(
     set_event_int(vm, host, event, "buttons", data.buttons);
     set_event_int(vm, host, event, "detail", data.click_count);
     set_modifier_keys(vm, host, event, data.modifiers);
+    if is_pointer {
+        set_event_int(vm, host, event, "pointerId", 1);
+        set_event_str(vm, host, event, "pointerType", "mouse");
+        set_event_bool(vm, host, event, "isPrimary", true);
+        let pressure = pointer_pressure("click", data.buttons);
+        set_event_num(vm, host, event, "pressure", pressure);
+    }
+    if bubbles {
+        set_event_bool(vm, host, event, "composed", true);
+    }
     crate::dom_bindings::dispatch_event_on(vm, host, TargetKey::Node(target), target_val, event)
         .unwrap_or(true)
 }
@@ -234,6 +262,7 @@ fn dispatch_pointer_event_on(
     set_event_bool(vm, host, event, "isPrimary", true);
     let pressure = pointer_pressure(pointer_type, buttons);
     set_event_num(vm, host, event, "pressure", pressure);
+    set_event_bool(vm, host, event, "composed", true);
     crate::dom_bindings::dispatch_event_on(vm, host, TargetKey::Node(target), target_val, event)
         .unwrap_or(true)
 }
@@ -430,8 +459,7 @@ fn resolve_mouse_buttons(event_type: &str, button: i32, params: &Json) -> i32 {
     }
 }
 
-fn resolve_mouse_target(engine: &mut crate::WaveWindEngine, x: f64, y: f64) -> (NodeId, f64, f64) {
-    let mut state = engine.state.borrow_mut();
+fn hit_test_target(state: &mut WaveWindState, x: f64, y: f64) -> (NodeId, f64, f64) {
     let scroll_x = state.scroll_x as f32;
     let scroll_y = state.scroll_y as f32;
     let page = &mut state.page;
@@ -441,6 +469,78 @@ fn resolve_mouse_target(engine: &mut crate::WaveWindEngine, x: f64, y: f64) -> (
     let offset_x = x - f64::from(rect.x);
     let offset_y = y - f64::from(rect.y);
     (target, offset_x, offset_y)
+}
+
+fn resolve_mouse_target(engine: &mut crate::WaveWindEngine, x: f64, y: f64) -> (NodeId, f64, f64) {
+    let mut state = engine.state.borrow_mut();
+    hit_test_target(&mut state, x, y)
+}
+
+fn hit_test_with_host(host: &WaveWindHost, x: f64, y: f64) -> (NodeId, f64, f64) {
+    let mut state = host.state.borrow_mut();
+    hit_test_target(&mut state, x, y)
+}
+
+fn node_offsets(host: &WaveWindHost, target: NodeId, x: f64, y: f64) -> (f64, f64) {
+    let mut state = host.state.borrow_mut();
+    let rect = client_rect_for_node(&mut state.page, target);
+    (x - f64::from(rect.x), y - f64::from(rect.y))
+}
+
+fn node_connected(host: &WaveWindHost, node: NodeId) -> bool {
+    host.state.borrow().page.is_connected(node)
+}
+
+fn ancestor_chain(host: &WaveWindHost, node: NodeId) -> Vec<NodeId> {
+    let state = host.state.borrow();
+    let page = &state.page;
+    let mut chain = Vec::new();
+    let mut current = Some(node);
+    while let Some(node) = current {
+        chain.push(node);
+        current = flat_parent(&page.doc, node).or_else(|| page.parent_node(node));
+    }
+    chain
+}
+
+fn first_connected(host: &WaveWindHost, chain: &[NodeId]) -> Option<NodeId> {
+    let state = host.state.borrow();
+    chain
+        .iter()
+        .copied()
+        .find(|&node| state.page.is_connected(node))
+}
+
+fn nearest_common_ancestor(page: &WavePage, a: NodeId, b: NodeId) -> Option<NodeId> {
+    if !page.is_connected(a) || !page.is_connected(b) {
+        return None;
+    }
+    let mut ancestors = Vec::new();
+    let mut current = Some(a);
+    while let Some(node) = current {
+        ancestors.push(node);
+        current = flat_parent(&page.doc, node).or_else(|| page.parent_node(node));
+    }
+    let mut current = Some(b);
+    while let Some(node) = current {
+        if ancestors.contains(&node) {
+            return Some(node);
+        }
+        current = flat_parent(&page.doc, node).or_else(|| page.parent_node(node));
+    }
+    None
+}
+
+fn mouse_click_target(
+    host: &WaveWindHost,
+    down_target: Option<NodeId>,
+    up_target: NodeId,
+) -> NodeId {
+    let Some(down) = down_target else {
+        return up_target;
+    };
+    let state = host.state.borrow();
+    nearest_common_ancestor(&state.page, down, up_target).unwrap_or(up_target)
 }
 
 fn text_control_len(page: &mut WavePage, node: NodeId) -> Option<usize> {
@@ -637,6 +737,7 @@ fn dispatch_wheel(
     set_event_int(vm, host, event, "buttons", data.buttons);
     set_event_int(vm, host, event, "detail", data.click_count);
     set_modifier_keys(vm, host, event, data.modifiers);
+    set_event_bool(vm, host, event, "composed", true);
     let delta_x = opt_f64(params, "deltaX").unwrap_or(0.0);
     let delta_y = opt_f64(params, "deltaY").unwrap_or(0.0);
     let delta_z = opt_f64(params, "deltaZ").unwrap_or(0.0);
@@ -712,6 +813,7 @@ fn dispatch_mouse_action(
     data: &MouseEventData,
     event_type: &str,
     suppress_click: bool,
+    down_target: Option<NodeId>,
 ) -> Result<NavOutcome, CdpError> {
     let mut outcome = NavOutcome::default();
     match event_type {
@@ -720,10 +822,15 @@ fn dispatch_mouse_action(
             let _ = dispatch_mouse_event_on(vm, host, target, "mousedown", data);
         }
         "mouseReleased" => {
+            let click_node = if !suppress_click && data.button == 0 {
+                mouse_click_target(host, down_target, target)
+            } else {
+                target
+            };
             let _ = dispatch_pointer_event_on(vm, host, target, "pointerup", data);
             let _ = dispatch_mouse_event_on(vm, host, target, "mouseup", data);
             if !suppress_click && data.button == 0 {
-                outcome = click_target(vm, host, target, data);
+                outcome = click_target(vm, host, click_node, data);
             }
         }
         "mouseMoved" => {
@@ -747,6 +854,17 @@ fn dispatch_mouse_action(
     Ok(outcome)
 }
 
+fn hover_target_in_page(page: &mut WavePage, target: NodeId) -> Option<Option<NodeId>> {
+    let old = page.doc.get_hover_node_id();
+    if old == Some(target) {
+        return None;
+    }
+    let style_changed = page.doc.set_hover_node(Some(target));
+    page.layout_dirty |= style_changed;
+    page.mark_mutated();
+    Some(old)
+}
+
 fn update_hover_target(
     engine: &mut crate::WaveWindEngine,
     event_type: &str,
@@ -756,15 +874,12 @@ fn update_hover_target(
         return None;
     }
     let mut state = engine.state.borrow_mut();
-    let page = &mut state.page;
-    let old = page.doc.get_hover_node_id();
-    if old == Some(target) {
-        return None;
-    }
-    let style_changed = page.doc.set_hover_node(Some(target));
-    page.layout_dirty |= style_changed;
-    page.mark_mutated();
-    Some(old)
+    hover_target_in_page(&mut state.page, target)
+}
+
+fn update_hover_in_host(host: &WaveWindHost, target: NodeId) -> Option<Option<NodeId>> {
+    let mut state = host.state.borrow_mut();
+    hover_target_in_page(&mut state.page, target)
 }
 
 fn dispatch_hover_events(
@@ -802,11 +917,11 @@ pub(crate) fn cdp_input_dispatch_mouse_event(
     let modifiers = opt_i64(params, "modifiers").unwrap_or(0) as i32;
     let buttons = resolve_mouse_buttons(event_type, button, params);
     let suppress_click = opt_bool(params, "suppressClick").unwrap_or(false);
-    let (target, offset_x, offset_y) = resolve_mouse_target(engine, x, y);
+    let (mut target, offset_x, offset_y) = resolve_mouse_target(engine, x, y);
     let hover_transition = update_hover_target(engine, event_type, target);
     let mut host = WaveWindHost::new(Rc::clone(&engine.state));
     let _guard = StateGuard::enter(&engine.state);
-    let data = MouseEventData {
+    let mut data = MouseEventData {
         x,
         y,
         offset_x,
@@ -817,9 +932,20 @@ pub(crate) fn cdp_input_dispatch_mouse_event(
         modifiers,
     };
     if let Some(old) = hover_transition {
+        let fallback = ancestor_chain(&host, target);
         dispatch_hover_events(&mut engine.realm.vm, &mut host, old, target, &data);
+        if event_type == "mouseMoved"
+            && !node_connected(&host, target)
+            && let Some(next) = first_connected(&host, &fallback)
+        {
+            target = next;
+            let (ox, oy) = node_offsets(&host, target, x, y);
+            data.offset_x = ox;
+            data.offset_y = oy;
+        }
     }
     if event_type == "mousePressed" {
+        set_mouse_down_target((button == 0).then_some(target));
         let _ = focus_element(&mut engine.realm.vm, &mut host, target);
         if button == 0 {
             begin_text_drag(&mut host, target, x, y);
@@ -829,12 +955,36 @@ pub(crate) fn cdp_input_dispatch_mouse_event(
     } else if event_type == "mouseReleased" && button == 0 {
         end_text_drag(&mut host, x, y);
     }
+    let down_target = if event_type == "mouseReleased" {
+        take_mouse_down_target()
+    } else {
+        None
+    };
     let vm = &mut engine.realm.vm;
     let outcome = if event_type == "mouseWheel" {
         dispatch_wheel(vm, &mut host, target, &data, params)
     } else {
-        dispatch_mouse_action(vm, &mut host, target, &data, event_type, suppress_click)?
+        dispatch_mouse_action(
+            vm,
+            &mut host,
+            target,
+            &data,
+            event_type,
+            suppress_click,
+            down_target,
+        )?
     };
+    if event_type == "mousePressed" && !node_connected(&host, target) {
+        let (next_target, next_ox, next_oy) = hit_test_with_host(&host, x, y);
+        if let Some(old) = update_hover_in_host(&host, next_target) {
+            let hover_data = MouseEventData {
+                offset_x: next_ox,
+                offset_y: next_oy,
+                ..data
+            };
+            dispatch_hover_events(vm, &mut host, old, next_target, &hover_data);
+        }
+    }
     let _ = crate::web_apis::drain_timers_and_microtasks(vm, &mut host, 256, false, 0.0);
     Ok(outcome.to_json())
 }

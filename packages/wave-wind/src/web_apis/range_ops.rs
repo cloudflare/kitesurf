@@ -4,15 +4,20 @@
 
 //! `Range` constructor, boundary setters, selection helpers and cloning.
 
+use markup5ever::LocalName;
+use wave_dom::element::NamespaceId;
 use wind::error::JsError;
 use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
-use crate::state::with_state;
+use crate::state::{type_error, with_state, with_state_mut};
 use crate::traits::WaveNode;
 
-use super::helpers::{arg, bool_val, get_hidden_usize, node_child_index, set_hidden, this_obj, to_bool};
+use super::helpers::{
+    arg, arg_string, bool_val, get_hidden_usize, node_child_index, set_hidden, this_obj, to_bool,
+    wrap_node_value,
+};
 use super::range::{
     RangeNode, create_range_impl, get_hidden_range_node, light_root_node, range_arg_offset,
     range_bounds, range_common_ancestor_light, range_compare_points, range_node_length,
@@ -452,4 +457,26 @@ pub(super) fn range_clone_range(
         Value::from_u32(eo as u32),
     )?;
     Ok(Value::from_object(clone))
+}
+
+pub(super) fn range_create_contextual_fragment_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let _range = this_obj(this)?;
+    if args.is_empty() {
+        return Err(type_error("createContextualFragment requires an argument"));
+    }
+    let html = arg_string(vm, host, args, 0)?;
+    let frag = with_state_mut(|s| {
+        let frag =
+            s.page
+                .doc
+                .parse_fragment(&html, LocalName::from("body"), NamespaceId::Html, false);
+        s.page.fragments.insert(frag);
+        frag
+    });
+    Ok(wrap_node_value(vm, frag))
 }

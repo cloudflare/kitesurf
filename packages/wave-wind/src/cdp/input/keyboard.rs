@@ -33,6 +33,7 @@ use super::{
 
 thread_local! {
     static PRESSED_KEYS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    static CANCELED_KEY_DOWNS: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
 
 fn key_identity(code: &str, key: &str) -> String {
@@ -60,6 +61,27 @@ fn note_key_up(identity: &str) {
     PRESSED_KEYS.with(|pressed| {
         pressed.borrow_mut().remove(identity);
     });
+}
+
+fn note_key_down_canceled(identity: &str, canceled: bool) {
+    if identity.is_empty() {
+        return;
+    }
+    CANCELED_KEY_DOWNS.with(|canceled_keys| {
+        let mut canceled_keys = canceled_keys.borrow_mut();
+        if canceled {
+            canceled_keys.insert(identity.to_owned());
+        } else {
+            canceled_keys.remove(identity);
+        }
+    });
+}
+
+fn key_down_is_canceled(identity: &str) -> bool {
+    if identity.is_empty() {
+        return false;
+    }
+    CANCELED_KEY_DOWNS.with(|canceled_keys| canceled_keys.borrow().contains(identity))
 }
 
 fn keyboard_location(code: &str, requested: i32) -> i32 {
@@ -123,6 +145,7 @@ fn dispatch_keyboard_event_on(
         set_event_str(vm, host, event, "text", text);
     }
     set_modifier_keys(vm, host, event, data.modifiers);
+    set_event_bool(vm, host, event, "composed", true);
     crate::dom_bindings::dispatch_event_on(vm, host, TargetKey::Node(target), target_val, event)
         .unwrap_or(true)
 }
@@ -149,6 +172,24 @@ pub(super) fn dispatch_input_event(
     );
 }
 
+fn dispatch_before_input_event(
+    vm: &mut Vm,
+    host: &mut WaveWindHost,
+    target: NodeId,
+    data: &str,
+    input_type: &str,
+) -> bool {
+    ensure_inline_handlers_for_event(vm, host, target, "beforeinput");
+    let target_val = crate::state::with_state_mut(|state| state.wrap_node(vm, target));
+    let event =
+        crate::web_apis::create_event_obj(vm, host, "InputEvent", "beforeinput", true, true);
+    set_event_bool(vm, host, event, "composed", true);
+    set_event_str(vm, host, event, "data", data);
+    set_event_str(vm, host, event, "inputType", input_type);
+    crate::dom_bindings::dispatch_event_on(vm, host, TargetKey::Node(target), target_val, event)
+        .unwrap_or(true)
+}
+
 fn dispatch_text_input_event(
     vm: &mut Vm,
     host: &mut WaveWindHost,
@@ -159,6 +200,7 @@ fn dispatch_text_input_event(
     let target_val = crate::state::with_state_mut(|state| state.wrap_node(vm, target));
     let event = crate::web_apis::create_event_obj(vm, host, "TextEvent", "textInput", true, true);
     set_event_str(vm, host, event, "data", data);
+    set_event_bool(vm, host, event, "composed", true);
     crate::dom_bindings::dispatch_event_on(vm, host, TargetKey::Node(target), target_val, event)
         .unwrap_or(true)
 }
@@ -211,6 +253,9 @@ fn type_character(
         ..*data
     };
     if !dispatch_keyboard_event_on(vm, host, target, "keypress", &press) {
+        return false;
+    }
+    if !dispatch_before_input_event(vm, host, target, text, "insertText") {
         return false;
     }
     if !dispatch_text_input_event(vm, host, target, text) {
@@ -375,15 +420,21 @@ pub(crate) fn cdp_input_dispatch_key_event(
                 ..data
             };
             let not_canceled = dispatch_keyboard_event_on(vm, &mut host, target, "keydown", &down);
+            note_key_down_canceled(&identity, !not_canceled);
             if not_canceled {
                 outcome = dispatch_key_down_default(vm, &mut host, target, &data);
             } else {
                 outcome.default_prevented = true;
             }
         }
-        "char" => dispatch_char_event(vm, &mut host, target, &data),
+        "char" => {
+            if !key_down_is_canceled(&identity) {
+                dispatch_char_event(vm, &mut host, target, &data);
+            }
+        }
         "keyUp" => {
             note_key_up(&identity);
+            note_key_down_canceled(&identity, false);
             let up = KeyboardEventData {
                 text: None,
                 char_code: 0,

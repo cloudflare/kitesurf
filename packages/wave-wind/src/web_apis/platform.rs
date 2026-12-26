@@ -4,31 +4,81 @@
 
 //! `performance`, `crypto`, `console` and `customElements` bindings.
 
+use rustc_hash::FxHashMap;
 use wind::error::{ErrorKind, JsError};
-use wind::host::HostHooks;
+use wind::heap::ObjectKind;
+use wind::host::{HostHooks, PropDesc};
 use wind::value::{ObjectId, Value};
-use wind::vm::{Vm, get_element, get_property, is_callable, set_element, set_property};
+use wind::vm::{
+    NativeFnPtr, Vm, define_own_property, get_element, get_property, is_callable, set_element,
+    set_property,
+};
 
 use crate::state::{
     install_ctor, install_data, install_method, make_js_array, make_proto, type_error, with_state,
     with_state_mut,
 };
-use crate::strings::with_js_str;
+use crate::strings::{intern_js_str, with_js_str};
 use crate::traits::{WaveDocument, WaveElement, WaveNode};
 
+use super::dom_exception::throw_dom_exception;
+use super::encoding::structured_clone_inner;
 use super::helpers::{
     arg, arg_string, array_len, define_hidden, define_prop, get_hidden, get_prop_named,
-    get_prop_str, global_object_id, illegal_constructor, json_stringify, new_object_with_proto,
-    opt_string, promise_resolve, set_hidden, str_value, this_obj, to_bool, value_to_number,
-    value_to_string,
+    get_prop_str, global_object_id, global_value, illegal_constructor, json_stringify,
+    new_object_with_proto, opt_string, proto_of_global, promise_resolve, set_hidden, str_value,
+    this_obj, to_bool, value_to_number, value_to_string,
 };
 
 // ---------------------------------------------------------------------------
 // performance, crypto, console, customElements
 // ---------------------------------------------------------------------------
 
-/// Virtual high-resolution clock step, in milliseconds (5 microseconds).
-const PERF_CLOCK_STEP_MS: f64 = 0.005;
+/// Virtual high-resolution clock step in milliseconds (125 microseconds).
+pub(super) const PERF_CLOCK_STEP_MS: f64 = 0.125;
+
+const PERFORMANCE_TIMING_FIELDS: [&str; 21] = [
+    "navigationStart",
+    "unloadEventStart",
+    "unloadEventEnd",
+    "redirectStart",
+    "redirectEnd",
+    "fetchStart",
+    "domainLookupStart",
+    "domainLookupEnd",
+    "connectStart",
+    "connectEnd",
+    "secureConnectionStart",
+    "requestStart",
+    "responseStart",
+    "responseEnd",
+    "domLoading",
+    "domInteractive",
+    "domContentLoadedEventStart",
+    "domContentLoadedEventEnd",
+    "domComplete",
+    "loadEventStart",
+    "loadEventEnd",
+];
+
+// Direct navigations leave unload, redirect and secure-connection timings empty.
+const TIMING_EMPTY_AFTER_LOAD: [usize; 5] = [1, 2, 3, 4, 10];
+
+struct MeasureOptions {
+    start: Option<Value>,
+    end: Option<Value>,
+    duration: Option<Value>,
+    detail: Option<Value>,
+}
+
+impl MeasureOptions {
+    fn has_members(&self) -> bool {
+        self.start.is_some()
+            || self.end.is_some()
+            || self.duration.is_some()
+            || self.detail.is_some()
+    }
+}
 
 fn next_perf_time() -> f64 {
     with_state_mut(|s| {
@@ -47,30 +97,6 @@ fn notify_performance_entry(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, entry: Va
     }
 }
 
-pub(super) fn performance_now(
-    _vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
-    _args: &[Value],
-) -> Result<Value, JsError> {
-    Ok(Value::from_number(next_perf_time()))
-}
-
-pub(super) fn perf_entries_array(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
-    let existing = get_hidden(vm, host, obj, "__ks_entries")?;
-    if existing.is_object() {
-        return Ok(existing);
-    }
-    let array = make_js_array(vm, host, &[], None);
-    set_hidden(vm, host, obj, "__ks_entries", array)?;
-    Ok(array)
-}
-
 fn define_visible(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -81,22 +107,436 @@ fn define_visible(
     install_data(vm, host, target, name, value, true, true, true);
 }
 
-pub(super) fn make_perf_entry(
+fn define_function_meta(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    func: Value,
+    name: &str,
+    length: u32,
+) {
+    let Some(id) = func.as_object() else {
+        return;
+    };
+    let name_value = str_value(vm, name);
+    install_data(vm, host, id, "name", name_value, false, false, true);
+    install_data(
+        vm,
+        host,
+        id,
+        "length",
+        Value::from_i32(length as i32),
+        false,
+        false,
+        true,
+    );
+}
+
+fn install_perf_method(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: ObjectId,
+    name: &str,
+    length: u32,
+    func: NativeFnPtr,
+) {
+    let atom = vm.intern(name);
+    let value = vm.register_native(atom, func);
+    define_function_meta(vm, host, value, name, length);
+    install_data(vm, host, target, name, value, true, true, true);
+}
+
+fn install_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: ObjectId,
+    name: &str,
+    getter: Value,
+) {
+    let key = intern_js_str(vm, name);
+    let desc = PropDesc {
+        value: None,
+        writable: None,
+        get: Some(getter),
+        set: None,
+        enumerable: Some(true),
+        configurable: Some(true),
+    };
+    let _ = define_own_property(vm, host, Value::from_object(target), key, &desc);
+}
+
+fn require_perf(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+) -> Result<ObjectId, JsError> {
+    let obj = this_obj(this)?;
+    let marker = get_hidden(vm, host, obj, "__ks_perf")?;
+    if marker.as_bool() != Some(true) {
+        return Err(type_error("Illegal invocation"));
+    }
+    Ok(obj)
+}
+
+fn perf_entries_for(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+) -> Result<Value, JsError> {
+    let existing = get_hidden(vm, host, obj, "__ks_entries")?;
+    if existing.is_object() {
+        return Ok(existing);
+    }
+    let array = make_js_array(vm, host, &[], None);
+    set_hidden(vm, host, obj, "__ks_entries", array)?;
+    Ok(array)
+}
+
+fn perf_global_object(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Option<ObjectId> {
+    if let Some(id) = global_value(vm, "performance").as_object() {
+        return Some(id);
+    }
+    let global = Value::from_object(global_object_id(vm));
+    get_prop_named(vm, host, global, "performance")
+        .ok()
+        .and_then(|value| value.as_object())
+}
+
+fn read_date_base(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Option<f64> {
+    let global = Value::from_object(global_object_id(vm));
+    let value = get_prop_named(vm, host, global, "__ksDateBase").ok()?;
+    let number = value.as_f64().or_else(|| value.as_i32().map(f64::from))?;
+    (number.is_finite() && number > 0.0).then_some(number)
+}
+
+fn date_base_fallback(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, now: f64) -> f64 {
+    let date = global_value(vm, "Date");
+    if date.is_object()
+        && let Ok(now_fn) = get_prop_named(vm, host, date, "now")
+        && is_callable(vm, now_fn)
+        && let Ok(value) = vm.call_value(now_fn, date, &[], host)
+        && let Some(number) = value.as_f64()
+        && number.is_finite()
+        && number > now
+        && number > 0.0
+    {
+        return number - now;
+    }
+    1.0 + now
+}
+
+fn perf_time_origin(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, perf: ObjectId) -> f64 {
+    if let Ok(cached) = get_hidden(vm, host, perf, "__ks_time_origin")
+        && let Some(value) = cached.as_f64()
+        && value.is_finite()
+        && value > 0.0
+    {
+        return value;
+    }
+    let now = with_state(|s| s.timers.now_ms);
+    let base = read_date_base(vm, host).unwrap_or_else(|| date_base_fallback(vm, host, now));
+    let _ = set_hidden(vm, host, perf, "__ks_time_origin", Value::from_number(base));
+    base
+}
+
+fn perf_timing_offset(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, timing: ObjectId) -> f64 {
+    if let Ok(cached) = get_hidden(vm, host, timing, "__ks_timing_offset")
+        && let Some(value) = cached.as_f64()
+    {
+        return value;
+    }
+    let offset = with_state(|s| s.timers.now_ms).max(1.0);
+    let _ = set_hidden(
+        vm,
+        host,
+        timing,
+        "__ks_timing_offset",
+        Value::from_number(offset),
+    );
+    offset
+}
+
+fn timing_attr_value_at(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    timing: ObjectId,
+    index: usize,
+) -> f64 {
+    let base = perf_global_object(vm, host)
+        .map(|perf| perf_time_origin(vm, host, perf))
+        .unwrap_or(1.0);
+    if index == 0 {
+        return base;
+    }
+    if with_state(|s| s.ready_state) == "loading" {
+        return 0.0;
+    }
+    if TIMING_EMPTY_AFTER_LOAD.contains(&index) {
+        return 0.0;
+    }
+    base + perf_timing_offset(vm, host, timing)
+}
+
+fn timing_attr_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+    magic: u16,
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let marker = get_hidden(vm, host, obj, "__ks_perf_timing")?;
+    if marker.as_bool() != Some(true) {
+        return Err(type_error("Illegal invocation"));
+    }
+    let value = timing_attr_value_at(vm, host, obj, magic as usize);
+    Ok(Value::from_number(value))
+}
+
+fn write_timing_json(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, out: ObjectId, timing: ObjectId) {
+    for (index, name) in PERFORMANCE_TIMING_FIELDS.iter().enumerate() {
+        let value = timing_attr_value_at(vm, host, timing, index);
+        define_visible(vm, host, out, name, Value::from_number(value));
+    }
+}
+
+fn performance_timing_to_json(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let marker = get_hidden(vm, host, obj, "__ks_perf_timing")?;
+    if marker.as_bool() != Some(true) {
+        return Err(type_error("Illegal invocation"));
+    }
+    let out = new_object_with_proto(vm, None);
+    write_timing_json(vm, host, out, obj);
+    Ok(Value::from_object(out))
+}
+
+fn make_timing_object(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> ObjectId {
+    let timing = new_object_with_proto(vm, None);
+    define_hidden(vm, host, timing, "__ks_perf_timing", Value::TRUE);
+    for (index, name) in PERFORMANCE_TIMING_FIELDS.iter().enumerate() {
+        let atom = vm.intern(name);
+        let getter = vm.register_magic_native(atom, timing_attr_get, index as u16);
+        let getter_name = format!("get {name}");
+        define_function_meta(vm, host, getter, &getter_name, 0);
+        install_getter(vm, host, timing, name, getter);
+    }
+    install_perf_method(vm, host, timing, "toJSON", 0, performance_timing_to_json);
+    timing
+}
+
+fn make_navigation_json(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Value {
+    let navigation = new_object_with_proto(vm, None);
+    define_visible(vm, host, navigation, "type", Value::from_i32(0));
+    define_visible(vm, host, navigation, "redirectCount", Value::from_i32(0));
+    Value::from_object(navigation)
+}
+
+fn performance_navigation_to_json(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let marker = get_hidden(vm, host, obj, "__ks_perf_nav")?;
+    if marker.as_bool() != Some(true) {
+        return Err(type_error("Illegal invocation"));
+    }
+    Ok(make_navigation_json(vm, host))
+}
+
+fn make_navigation_object(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> ObjectId {
+    let navigation = new_object_with_proto(vm, None);
+    define_hidden(vm, host, navigation, "__ks_perf_nav", Value::TRUE);
+    define_visible(vm, host, navigation, "type", Value::from_i32(0));
+    define_visible(vm, host, navigation, "redirectCount", Value::from_i32(0));
+    install_perf_method(
+        vm,
+        host,
+        navigation,
+        "toJSON",
+        0,
+        performance_navigation_to_json,
+    );
+    navigation
+}
+
+fn performance_time_origin_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let perf = require_perf(vm, host, this)?;
+    Ok(Value::from_number(perf_time_origin(vm, host, perf)))
+}
+
+fn performance_detail_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let marker = get_hidden(vm, host, obj, "__ks_perf_entry")?;
+    if marker.as_bool() != Some(true) {
+        return Err(type_error("Illegal invocation"));
+    }
+    let detail = get_hidden(vm, host, obj, "__ks_detail")?;
+    Ok(if detail.is_undefined() {
+        Value::NULL
+    } else {
+        detail
+    })
+}
+
+fn performance_entry_to_json(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let marker = get_hidden(vm, host, obj, "__ks_perf_entry")?;
+    if marker.as_bool() != Some(true) {
+        return Err(type_error("Illegal invocation"));
+    }
+    let out = new_object_with_proto(vm, None);
+    for name in ["name", "entryType", "startTime", "duration"] {
+        let value = get_prop_named(vm, host, Value::from_object(obj), name)?;
+        define_visible(vm, host, out, name, value);
+    }
+    Ok(Value::from_object(out))
+}
+
+pub(super) fn performance_now(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    require_perf(vm, host, this)?;
+    Ok(Value::from_number(next_perf_time()))
+}
+
+fn clone_detail(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Result<Value, JsError> {
+    if value.is_undefined() || value.is_null() {
+        return Ok(Value::NULL);
+    }
+    let mut seen = FxHashMap::default();
+    structured_clone_inner(vm, host, value, &mut seen)
+}
+
+fn check_non_negative(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    message: &str,
+) -> Result<f64, JsError> {
+    let number = value_to_number(vm, host, value)?;
+    if !number.is_finite() || number < 0.0 {
+        return Err(type_error(message));
+    }
+    Ok(number)
+}
+
+fn parse_mark_options(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    opt: Value,
+) -> Result<(f64, Value), JsError> {
+    if opt.is_undefined() || opt.is_null() {
+        return Ok((next_perf_time(), Value::NULL));
+    }
+    if !opt.is_object() {
+        return Err(type_error("markOptions must be an object"));
+    }
+    let start_value = get_prop_named(vm, host, opt, "startTime")?;
+    let detail_value = get_prop_named(vm, host, opt, "detail")?;
+    let start = if start_value.is_undefined() {
+        next_perf_time()
+    } else {
+        check_non_negative(vm, host, start_value, "startTime must be non-negative")?
+    };
+    let detail = clone_detail(vm, host, detail_value)?;
+    Ok((start, detail))
+}
+
+fn make_perf_entry(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     name: &str,
     entry_type: &str,
     start_time: f64,
     duration: f64,
+    detail: Value,
 ) -> Value {
-    let obj = new_object_with_proto(vm, None);
-    let name_val = str_value(vm, name);
-    let type_val = str_value(vm, entry_type);
-    define_visible(vm, host, obj, "name", name_val);
-    define_visible(vm, host, obj, "entryType", type_val);
+    let proto_name = if entry_type == "mark" {
+        "PerformanceMark"
+    } else {
+        "PerformanceMeasure"
+    };
+    let proto = proto_of_global(vm, host, proto_name).ok().flatten();
+    let obj = new_object_with_proto(vm, proto);
+    define_hidden(vm, host, obj, "__ks_perf_entry", Value::TRUE);
+    define_hidden(vm, host, obj, "__ks_detail", detail);
+    let name_value = str_value(vm, name);
+    let type_value = str_value(vm, entry_type);
+    define_visible(vm, host, obj, "name", name_value);
+    define_visible(vm, host, obj, "entryType", type_value);
     define_visible(vm, host, obj, "startTime", Value::from_number(start_time));
     define_visible(vm, host, obj, "duration", Value::from_number(duration));
     Value::from_object(obj)
+}
+
+fn build_mark(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    name: &str,
+    opt: Value,
+) -> Result<Value, JsError> {
+    let (start, detail) = parse_mark_options(vm, host, opt)?;
+    Ok(make_perf_entry(vm, host, name, "mark", start, 0.0, detail))
+}
+
+fn performance_mark_ctor(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let constructed = this
+        .as_object()
+        .is_some_and(|id| vm.heap.kind_of(id) == ObjectKind::NativeFn);
+    if !constructed {
+        return Err(type_error(
+            "Failed to construct 'PerformanceMark': Please use the 'new' operator.",
+        ));
+    }
+    if args.is_empty() {
+        return Err(type_error(
+            "Failed to construct 'PerformanceMark': 1 argument required, but only 0 present.",
+        ));
+    }
+    let name = value_to_string(vm, host, args[0])?;
+    build_mark(vm, host, &name, arg(args, 1))
+}
+
+fn append_perf_entry(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    perf: ObjectId,
+    entry: Value,
+) -> Result<(), JsError> {
+    let entries = perf_entries_for(vm, host, perf)?;
+    let len = array_len(vm, host, entries);
+    set_element(vm, host, entries, Value::from_i32(len as i32), entry, false)?;
+    Ok(())
 }
 
 pub(super) fn performance_mark(
@@ -105,32 +545,230 @@ pub(super) fn performance_mark(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let name = arg_string(vm, host, args, 0)?;
-    let now = next_perf_time();
-    let entry = make_perf_entry(vm, host, &name, "mark", now, 0.0);
-    let entries = perf_entries_array(vm, host, this)?;
-    let len = array_len(vm, host, entries);
-    set_element(vm, host, entries, Value::from_i32(len as i32), entry, false)?;
+    let perf = require_perf(vm, host, this)?;
+    if args.is_empty() {
+        return Err(type_error(
+            "Failed to execute 'mark' on 'Performance': 1 argument required.",
+        ));
+    }
+    let name = value_to_string(vm, host, args[0])?;
+    let legacy = args.len() < 2 || args[1].is_undefined();
+    if legacy && PERFORMANCE_TIMING_FIELDS.contains(&name.as_str()) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "SyntaxError",
+            "Invalid mark name",
+        ));
+    }
+    let entry = build_mark(vm, host, &name, arg(args, 1))?;
+    append_perf_entry(vm, host, perf, entry)?;
     notify_performance_entry(vm, host, entry);
     Ok(entry)
 }
 
-pub(super) fn find_mark_time(
+fn find_mark_time(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     entries: Value,
     name: &str,
 ) -> Option<f64> {
     let len = array_len(vm, host, entries);
-    for i in 0..len {
-        let entry = get_element(vm, host, entries, Value::from_i32(i as i32)).ok()?;
-        let entry_name = get_prop_named(vm, host, entry, "name").ok()?;
-        if value_to_string(vm, host, entry_name).ok().as_deref() == Some(name) {
-            let start = get_prop_named(vm, host, entry, "startTime").ok()?;
-            return value_to_number(vm, host, start).ok();
+    for i in (0..len).rev() {
+        let Ok(entry) = get_element(vm, host, entries, Value::from_i32(i as i32)) else {
+            continue;
+        };
+        if get_prop_str(vm, host, entry, "entryType") != "mark"
+            || get_prop_str(vm, host, entry, "name") != name
+        {
+            continue;
         }
+        let start = get_prop_named(vm, host, entry, "startTime").ok()?;
+        return value_to_number(vm, host, start).ok();
     }
     None
+}
+
+fn resolve_timing_mark(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    index: usize,
+) -> Result<f64, JsError> {
+    let perf = perf_global_object(vm, host).ok_or_else(|| type_error("Illegal invocation"))?;
+    let timing_value = get_hidden(vm, host, perf, "__ks_timing")?;
+    let timing = timing_value
+        .as_object()
+        .ok_or_else(|| type_error("Illegal invocation"))?;
+    let value = timing_attr_value_at(vm, host, timing, index);
+    if value == 0.0 {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidAccessError",
+            "The timing attribute is empty",
+        ));
+    }
+    let origin = timing_attr_value_at(vm, host, timing, 0);
+    Ok(value - origin)
+}
+
+fn resolve_mark_or_timing(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    entries: Value,
+    name: &str,
+) -> Result<f64, JsError> {
+    if let Some(index) = PERFORMANCE_TIMING_FIELDS
+        .iter()
+        .position(|field| *field == name)
+    {
+        return resolve_timing_mark(vm, host, index);
+    }
+    if let Some(time) = find_mark_time(vm, host, entries, name) {
+        return Ok(time);
+    }
+    Err(throw_dom_exception(
+        vm,
+        host,
+        "SyntaxError",
+        "The mark does not exist",
+    ))
+}
+
+fn resolve_option_time(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    entries: Value,
+    value: Value,
+) -> Result<f64, JsError> {
+    if value.as_i32().is_some() || value.as_f64().is_some() {
+        return check_non_negative(vm, host, value, "timestamp must be non-negative");
+    }
+    let name = value_to_string(vm, host, value)?;
+    resolve_mark_or_timing(vm, host, entries, &name)
+}
+
+fn legacy_measure(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    entries: Value,
+    start_mark: Option<String>,
+    end_mark: Option<Value>,
+) -> Result<(f64, f64, Value), JsError> {
+    let start = match start_mark {
+        None => 0.0,
+        Some(name) => resolve_mark_or_timing(vm, host, entries, &name)?,
+    };
+    let end = match end_mark {
+        Some(value) if !value.is_null() => {
+            let name = value_to_string(vm, host, value)?;
+            resolve_mark_or_timing(vm, host, entries, &name)?
+        }
+        _ => next_perf_time(),
+    };
+    Ok((start, end - start, Value::NULL))
+}
+
+fn optional_member(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: Value,
+    name: &str,
+) -> Result<Option<Value>, JsError> {
+    let value = get_prop_named(vm, host, obj, name)?;
+    Ok((!value.is_undefined()).then_some(value))
+}
+
+fn read_measure_options(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    opt: Value,
+) -> Result<MeasureOptions, JsError> {
+    Ok(MeasureOptions {
+        start: optional_member(vm, host, opt, "start")?,
+        end: optional_member(vm, host, opt, "end")?,
+        duration: optional_member(vm, host, opt, "duration")?,
+        detail: optional_member(vm, host, opt, "detail")?,
+    })
+}
+
+fn options_measure(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    entries: Value,
+    opts: MeasureOptions,
+    end_mark_given: bool,
+) -> Result<(f64, f64, Value), JsError> {
+    if end_mark_given {
+        return Err(type_error(
+            "endMark must not be provided with PerformanceMeasureOptions",
+        ));
+    }
+    if opts.start.is_none() && opts.end.is_none() {
+        return Err(type_error(
+            "One of options.start or options.end is required",
+        ));
+    }
+    if opts.start.is_some() && opts.end.is_some() && opts.duration.is_some() {
+        return Err(type_error(
+            "start, end and duration cannot all be specified",
+        ));
+    }
+    let detail = match opts.detail {
+        Some(value) => clone_detail(vm, host, value)?,
+        None => Value::NULL,
+    };
+    let start_time = match opts.start {
+        Some(value) => Some(resolve_option_time(vm, host, entries, value)?),
+        None => None,
+    };
+    let end_time = match opts.end {
+        Some(value) => Some(resolve_option_time(vm, host, entries, value)?),
+        None => None,
+    };
+    let duration = match opts.duration {
+        Some(value) => Some(check_non_negative(
+            vm,
+            host,
+            value,
+            "duration must be non-negative",
+        )?),
+        None => None,
+    };
+    if let Some(duration) = duration {
+        let start = start_time
+            .or_else(|| end_time.map(|end| end - duration))
+            .unwrap_or(0.0);
+        return Ok((start, duration, detail));
+    }
+    let start = start_time.unwrap_or(0.0);
+    let end = match end_time {
+        Some(time) => time,
+        None => next_perf_time(),
+    };
+    Ok((start, end - start, detail))
+}
+
+fn resolve_measure(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    entries: Value,
+    args: &[Value],
+) -> Result<(f64, f64, Value), JsError> {
+    let opt = arg(args, 1);
+    let end_mark = args.get(2).copied().filter(|value| !value.is_undefined());
+    if opt.is_undefined() || opt.is_null() {
+        return legacy_measure(vm, host, entries, None, end_mark);
+    }
+    if !opt.is_object() {
+        let name = value_to_string(vm, host, opt)?;
+        return legacy_measure(vm, host, entries, Some(name), end_mark);
+    }
+    let opts = read_measure_options(vm, host, opt)?;
+    if !opts.has_members() {
+        return legacy_measure(vm, host, entries, None, end_mark);
+    }
+    options_measure(vm, host, entries, opts, end_mark.is_some())
 }
 
 pub(super) fn performance_measure(
@@ -139,33 +777,54 @@ pub(super) fn performance_measure(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let name = arg_string(vm, host, args, 0)?;
-    let entries = perf_entries_array(vm, host, this)?;
-    let now = next_perf_time();
-    let start_arg = arg(args, 1);
-    let end_arg = arg(args, 2);
-    let start = if start_arg.is_string() {
-        let text = value_to_string(vm, host, start_arg)?;
-        find_mark_time(vm, host, entries, &text).unwrap_or(0.0)
-    } else if start_arg.is_undefined() {
-        0.0
-    } else {
-        value_to_number(vm, host, start_arg).unwrap_or(0.0)
-    };
-    let end = if end_arg.is_string() {
-        let text = value_to_string(vm, host, end_arg)?;
-        find_mark_time(vm, host, entries, &text).unwrap_or(now)
-    } else if end_arg.is_undefined() {
-        now
-    } else {
-        value_to_number(vm, host, end_arg).unwrap_or(now)
-    };
-    let duration = (end - start).max(0.0);
-    let entry = make_perf_entry(vm, host, &name, "measure", start, duration);
-    let len = array_len(vm, host, entries);
-    set_element(vm, host, entries, Value::from_i32(len as i32), entry, false)?;
+    let perf = require_perf(vm, host, this)?;
+    if args.is_empty() {
+        return Err(type_error(
+            "Failed to execute 'measure' on 'Performance': 1 argument required.",
+        ));
+    }
+    let name = value_to_string(vm, host, args[0])?;
+    let entries = perf_entries_for(vm, host, perf)?;
+    let (start, duration, detail) = resolve_measure(vm, host, entries, args)?;
+    let entry = make_perf_entry(vm, host, &name, "measure", start, duration, detail);
+    append_perf_entry(vm, host, perf, entry)?;
     notify_performance_entry(vm, host, entry);
     Ok(entry)
+}
+
+fn collect_sorted_entries(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    entries: Value,
+    name: Option<&str>,
+    entry_type: Option<&str>,
+) -> Result<Vec<Value>, JsError> {
+    let len = array_len(vm, host, entries);
+    let mut items: Vec<(f64, usize, Value)> = Vec::new();
+    for i in 0..len {
+        let entry = get_element(vm, host, entries, Value::from_i32(i as i32))?;
+        if let Some(want) = name
+            && get_prop_str(vm, host, entry, "name") != want
+        {
+            continue;
+        }
+        if let Some(want) = entry_type
+            && get_prop_str(vm, host, entry, "entryType") != want
+        {
+            continue;
+        }
+        let start = get_prop_named(vm, host, entry, "startTime")
+            .ok()
+            .and_then(|value| value_to_number(vm, host, value).ok())
+            .unwrap_or(0.0);
+        items.push((start, i, entry));
+    }
+    items.sort_by(|a, b| {
+        a.0.partial_cmp(&b.0)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    Ok(items.into_iter().map(|item| item.2).collect())
 }
 
 pub(super) fn performance_get_entries(
@@ -174,35 +833,20 @@ pub(super) fn performance_get_entries(
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    perf_entries_array(vm, host, this)
+    let perf = require_perf(vm, host, this)?;
+    let entries = perf_entries_for(vm, host, perf)?;
+    let out = collect_sorted_entries(vm, host, entries, None, None)?;
+    Ok(make_js_array(vm, host, &out, None))
 }
 
-pub(super) fn filter_perf_entries(
+fn filter_perf_entries(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    name_filter: Option<String>,
-    type_filter: Option<String>,
+    entries: Value,
+    name: Option<&str>,
+    entry_type: Option<&str>,
 ) -> Result<Value, JsError> {
-    let entries = perf_entries_array(vm, host, this)?;
-    let len = array_len(vm, host, entries);
-    let mut out = Vec::new();
-    for i in 0..len {
-        let entry = get_element(vm, host, entries, Value::from_i32(i as i32))?;
-        if let Some(ref want_name) = name_filter {
-            let entry_name = get_prop_str(vm, host, entry, "name");
-            if entry_name != *want_name {
-                continue;
-            }
-        }
-        if let Some(ref want_type) = type_filter {
-            let entry_type = get_prop_str(vm, host, entry, "entryType");
-            if entry_type != *want_type {
-                continue;
-            }
-        }
-        out.push(entry);
-    }
+    let out = collect_sorted_entries(vm, host, entries, name, entry_type)?;
     Ok(make_js_array(vm, host, &out, None))
 }
 
@@ -212,9 +856,20 @@ pub(super) fn performance_get_entries_by_name(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let name = arg_string(vm, host, args, 0)?;
-    let entry_type = opt_string(vm, host, args, 1)?;
-    filter_perf_entries(vm, host, this, Some(name), entry_type)
+    if args.is_empty() {
+        return Err(type_error(
+            "Failed to execute 'getEntriesByName' on 'Performance': 1 argument required.",
+        ));
+    }
+    let name = value_to_string(vm, host, args[0])?;
+    let entry_type = if args.len() > 1 && !args[1].is_undefined() {
+        Some(value_to_string(vm, host, args[1])?)
+    } else {
+        None
+    };
+    let perf = require_perf(vm, host, this)?;
+    let entries = perf_entries_for(vm, host, perf)?;
+    filter_perf_entries(vm, host, entries, Some(&name), entry_type.as_deref())
 }
 
 pub(super) fn performance_get_entries_by_type(
@@ -223,8 +878,15 @@ pub(super) fn performance_get_entries_by_type(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let entry_type = arg_string(vm, host, args, 0)?;
-    filter_perf_entries(vm, host, this, None, Some(entry_type))
+    if args.is_empty() {
+        return Err(type_error(
+            "Failed to execute 'getEntriesByType' on 'Performance': 1 argument required.",
+        ));
+    }
+    let entry_type = value_to_string(vm, host, args[0])?;
+    let perf = require_perf(vm, host, this)?;
+    let entries = perf_entries_for(vm, host, perf)?;
+    filter_perf_entries(vm, host, entries, None, Some(&entry_type))
 }
 
 pub(super) fn performance_clear_entries(
@@ -234,9 +896,13 @@ pub(super) fn performance_clear_entries(
     args: &[Value],
     entry_type: &str,
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
-    let name_filter = opt_string(vm, host, args, 0)?;
-    let entries = perf_entries_array(vm, host, this)?;
+    let perf = require_perf(vm, host, this)?;
+    let name_filter = if args.is_empty() || args[0].is_undefined() {
+        None
+    } else {
+        Some(value_to_string(vm, host, args[0])?)
+    };
+    let entries = perf_entries_for(vm, host, perf)?;
     let len = array_len(vm, host, entries);
     let mut kept = Vec::new();
     for i in 0..len {
@@ -249,7 +915,7 @@ pub(super) fn performance_clear_entries(
         }
     }
     let array = make_js_array(vm, host, &kept, None);
-    set_hidden(vm, host, obj, "__ks_entries", array)?;
+    set_hidden(vm, host, perf, "__ks_entries", array)?;
     Ok(Value::UNDEFINED)
 }
 
@@ -280,98 +946,146 @@ pub(super) fn performance_noop(
     Ok(Value::UNDEFINED)
 }
 
-const PERFORMANCE_TIMING_FIELDS: [&str; 21] = [
-    "navigationStart",
-    "unloadEventStart",
-    "unloadEventEnd",
-    "redirectStart",
-    "redirectEnd",
-    "fetchStart",
-    "domainLookupStart",
-    "domainLookupEnd",
-    "connectStart",
-    "connectEnd",
-    "secureConnectionStart",
-    "requestStart",
-    "responseStart",
-    "responseEnd",
-    "domLoading",
-    "domInteractive",
-    "domContentLoadedEventStart",
-    "domContentLoadedEventEnd",
-    "domComplete",
-    "loadEventStart",
-    "loadEventEnd",
-];
-
-fn make_timing_json(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Value {
-    let timing = new_object_with_proto(vm, None);
-    for name in PERFORMANCE_TIMING_FIELDS {
-        define_visible(vm, host, timing, name, Value::from_i32(0));
-    }
-    Value::from_object(timing)
-}
-
 pub(super) fn performance_to_json(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
-    let time_origin = get_prop_named(vm, host, Value::from_object(obj), "timeOrigin")?;
-    let navigation = new_object_with_proto(vm, None);
-    define_visible(vm, host, navigation, "type", Value::from_i32(0));
-    define_visible(vm, host, navigation, "redirectCount", Value::from_i32(0));
-    let timing = make_timing_json(vm, host);
+    let perf = require_perf(vm, host, this)?;
+    let timing_value = get_hidden(vm, host, perf, "__ks_timing")?;
+    let timing = timing_value
+        .as_object()
+        .ok_or_else(|| type_error("Illegal invocation"))?;
     let out = new_object_with_proto(vm, None);
-    define_visible(vm, host, out, "timeOrigin", time_origin);
-    define_visible(vm, host, out, "timing", timing);
-    define_visible(vm, host, out, "navigation", Value::from_object(navigation));
+    let origin = perf_time_origin(vm, host, perf);
+    define_visible(vm, host, out, "timeOrigin", Value::from_number(origin));
+    let timing_json = new_object_with_proto(vm, None);
+    write_timing_json(vm, host, timing_json, timing);
+    define_visible(vm, host, out, "timing", Value::from_object(timing_json));
+    let navigation_json = make_navigation_json(vm, host);
+    define_visible(vm, host, out, "navigation", navigation_json);
     Ok(Value::from_object(out))
 }
 
 pub(super) fn install_performance(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let entry_proto = make_proto(vm, None);
+    let mark_proto = make_proto(vm, Some(entry_proto));
+    let measure_proto = make_proto(vm, Some(entry_proto));
+    install_perf_method(
+        vm,
+        host,
+        entry_proto,
+        "toJSON",
+        0,
+        performance_entry_to_json,
+    );
+    let entry_ctor = install_ctor(
+        vm,
+        host,
+        "PerformanceEntry",
+        entry_proto,
+        illegal_constructor,
+    );
+    define_function_meta(
+        vm,
+        host,
+        Value::from_object(entry_ctor),
+        "PerformanceEntry",
+        0,
+    );
+    let mark_ctor = install_ctor(
+        vm,
+        host,
+        "PerformanceMark",
+        mark_proto,
+        performance_mark_ctor,
+    );
+    define_function_meta(
+        vm,
+        host,
+        Value::from_object(mark_ctor),
+        "PerformanceMark",
+        1,
+    );
+    let measure_ctor = install_ctor(
+        vm,
+        host,
+        "PerformanceMeasure",
+        measure_proto,
+        illegal_constructor,
+    );
+    define_function_meta(
+        vm,
+        host,
+        Value::from_object(measure_ctor),
+        "PerformanceMeasure",
+        0,
+    );
+    set_ctor_parent(vm, mark_ctor, entry_ctor);
+    set_ctor_parent(vm, measure_ctor, entry_ctor);
+    let detail_atom = vm.intern("detail");
+    let detail_getter = vm.register_native(detail_atom, performance_detail_get);
+    define_function_meta(vm, host, detail_getter, "get detail", 0);
+    install_getter(vm, host, mark_proto, "detail", detail_getter);
+    install_getter(vm, host, measure_proto, "detail", detail_getter);
+
     let proto = make_proto(vm, None);
-    install_ctor(vm, host, "Performance", proto, illegal_constructor);
-    install_method(vm, host, proto, "now", performance_now);
-    install_method(vm, host, proto, "mark", performance_mark);
-    install_method(vm, host, proto, "measure", performance_measure);
-    install_method(vm, host, proto, "getEntries", performance_get_entries);
-    install_method(
+    let perf_ctor = install_ctor(vm, host, "Performance", proto, illegal_constructor);
+    define_function_meta(vm, host, Value::from_object(perf_ctor), "Performance", 0);
+    install_perf_method(vm, host, proto, "now", 0, performance_now);
+    install_perf_method(vm, host, proto, "mark", 1, performance_mark);
+    install_perf_method(vm, host, proto, "measure", 1, performance_measure);
+    install_perf_method(vm, host, proto, "getEntries", 0, performance_get_entries);
+    install_perf_method(
         vm,
         host,
         proto,
         "getEntriesByName",
+        1,
         performance_get_entries_by_name,
     );
-    install_method(
+    install_perf_method(
         vm,
         host,
         proto,
         "getEntriesByType",
+        1,
         performance_get_entries_by_type,
     );
-    install_method(vm, host, proto, "clearMarks", performance_clear_marks);
-    install_method(vm, host, proto, "clearMeasures", performance_clear_measures);
-    install_method(vm, host, proto, "clearResourceTimings", performance_noop);
-    install_method(
+    install_perf_method(vm, host, proto, "clearMarks", 0, performance_clear_marks);
+    install_perf_method(
+        vm,
+        host,
+        proto,
+        "clearMeasures",
+        0,
+        performance_clear_measures,
+    );
+    install_perf_method(vm, host, proto, "clearResourceTimings", 0, performance_noop);
+    install_perf_method(
         vm,
         host,
         proto,
         "setResourceTimingBufferSize",
+        1,
         performance_noop,
     );
-    install_method(vm, host, proto, "toJSON", performance_to_json);
+    install_perf_method(vm, host, proto, "toJSON", 0, performance_to_json);
+    let origin_atom = vm.intern("timeOrigin");
+    let origin_getter = vm.register_native(origin_atom, performance_time_origin_get);
+    define_function_meta(vm, host, origin_getter, "get timeOrigin", 0);
+    install_getter(vm, host, proto, "timeOrigin", origin_getter);
+
     let perf = new_object_with_proto(vm, Some(proto));
-    define_prop(vm, host, perf, "timeOrigin", Value::from_f64(0.0));
+    define_hidden(vm, host, perf, "__ks_perf", Value::TRUE);
     let entries = make_js_array(vm, host, &[], None);
     define_hidden(vm, host, perf, "__ks_entries", entries);
-    let timing = new_object_with_proto(vm, None);
-    for name in PERFORMANCE_TIMING_FIELDS {
-        define_prop(vm, host, timing, name, Value::from_i32(0));
-    }
+    let timing = make_timing_object(vm, host);
+    define_hidden(vm, host, perf, "__ks_timing", Value::from_object(timing));
     define_prop(vm, host, perf, "timing", Value::from_object(timing));
+    let navigation = make_navigation_object(vm, host);
+    define_prop(vm, host, perf, "navigation", Value::from_object(navigation));
     let global = global_object_id(vm);
     install_data(
         vm,
@@ -383,6 +1097,22 @@ pub(super) fn install_performance(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         true,
         true,
     );
+    install_data(
+        vm,
+        host,
+        global,
+        "crossOriginIsolated",
+        Value::FALSE,
+        false,
+        true,
+        true,
+    );
+}
+
+fn set_ctor_parent(vm: &mut Vm, child: ObjectId, parent: ObjectId) {
+    let mut header = vm.heap.header(child);
+    header.proto = Some(parent);
+    vm.heap.set_header(child, &header);
 }
 
 pub(super) fn crypto_get_random_values(

@@ -789,6 +789,27 @@ pub(super) fn insert_adjacent_nodes(
     Ok(true)
 }
 
+fn mark_fragment_scripts_started(nodes: &[NodeId]) {
+    let mut scripts = Vec::new();
+    with_state(|s| {
+        let mut stack: Vec<NodeId> = nodes.to_vec();
+        while let Some(node) = stack.pop() {
+            let is_script = s.page.namespace(node).is_some_and(|ns| ns.is_html())
+                && s.page.local_name(node).is_some_and(|name| {
+                    let text: &str = name.as_ref();
+                    text == "script"
+                });
+            if is_script {
+                scripts.push(node);
+            }
+            stack.extend(s.page.child_nodes(node));
+        }
+    });
+    for node in scripts {
+        crate::mark_script_started(node);
+    }
+}
+
 pub(super) fn element_insert_adjacent_html(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -797,13 +818,41 @@ pub(super) fn element_insert_adjacent_html(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let position = arg_str(vm, host, args, 0).to_ascii_lowercase();
+    if !matches!(
+        position.as_str(),
+        "beforebegin" | "afterbegin" | "beforeend" | "afterend"
+    ) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "SyntaxError",
+            "insertAdjacentHTML position is invalid.",
+        ));
+    }
     let html = arg_str(vm, host, args, 1);
     let context = if matches!(position.as_str(), "beforebegin" | "afterend") {
-        parent_of(vm, node).unwrap_or(node)
+        let Some(parent) = parent_of(vm, node) else {
+            return Err(throw_dom_exception(
+                vm,
+                host,
+                "NoModificationAllowedError",
+                "The element has no parent node.",
+            ));
+        };
+        if matches!(node_kind(vm, parent), Some(NodeKind::Document)) {
+            return Err(throw_dom_exception(
+                vm,
+                host,
+                "NoModificationAllowedError",
+                "Cannot insert relative to the document element.",
+            ));
+        }
+        parent
     } else {
         node
     };
     let nodes = parse_html_fragment_nodes(vm, context, &html);
+    mark_fragment_scripts_started(&nodes);
     insert_adjacent_nodes(vm, host, node, &position, nodes)?;
     Ok(Value::UNDEFINED)
 }

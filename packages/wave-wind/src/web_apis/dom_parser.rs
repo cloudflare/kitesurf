@@ -13,13 +13,18 @@ use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
-use crate::state::{WaveWindState, make_proto, type_error, with_state, with_state_mut};
-use crate::traits::{WaveDocument, WaveElement, WavePage};
+use crate::state::{
+    WaveWindState, install_accessor, install_method, make_proto, type_error, with_state,
+    with_state_mut,
+};
+use crate::traits::{WaveDocument, WaveElement, WaveNode, WavePage};
 use crate::wind_interface;
 
+use super::dom_exception::throw_dom_exception;
 use super::helpers::{
     arg, arg_string, define_prop, define_str_prop, get_prop_bool, get_prop_named, new_object_proto,
-    opt_string, proto_of_global, str_value, unwrap_node_arg, wrap_node_value,
+    opt_string, proto_of_global, registry_get, registry_set, str_value, unwrap_node_arg,
+    wrap_node_value,
 };
 
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
@@ -73,6 +78,7 @@ fn set_doc_metadata(
     define_str_prop(vm, host, obj, "baseURI", url);
     let mode = if quirks { "BackCompat" } else { "CSS1Compat" };
     define_str_prop(vm, host, obj, "compatMode", mode);
+    define_str_prop(vm, host, obj, "readyState", "complete");
 }
 
 fn first_element_child(doc_node: NodeId) -> Option<NodeId> {
@@ -310,6 +316,7 @@ struct XmlParser<'a> {
     open: Vec<OpenElem>,
     bindings: Vec<(String, String)>,
     root: Option<NodeId>,
+    fragment: bool,
 }
 
 fn is_name_start(c: char) -> bool {
@@ -408,6 +415,23 @@ impl<'a> XmlParser<'a> {
             open: Vec::new(),
             bindings: Vec::new(),
             root: None,
+            fragment: false,
+        }
+    }
+
+    fn new_fragment(src: &'a str, context_ns: Option<String>) -> Self {
+        let mut bindings = Vec::new();
+        if let Some(uri) = context_ns.filter(|uri| !uri.is_empty()) {
+            bindings.push((String::new(), uri));
+        }
+        Self {
+            src,
+            pos: 0,
+            entities: Vec::new(),
+            open: Vec::new(),
+            bindings,
+            root: None,
+            fragment: true,
         }
     }
 
@@ -427,6 +451,24 @@ impl<'a> XmlParser<'a> {
             return Err(());
         }
         self.root.ok_or(())
+    }
+
+    fn parse_fragment(mut self, doc: &mut Document, doc_node: NodeId) -> Result<(), ()> {
+        while self.pos < self.src.len() {
+            match self.next_tok() {
+                Tok::Comment => self.parse_comment(doc, doc_node)?,
+                Tok::Cdata => self.parse_cdata(doc, doc_node)?,
+                Tok::Pi => self.parse_pi(doc, doc_node)?,
+                Tok::Doctype => self.parse_doctype(doc, doc_node)?,
+                Tok::EndTag => self.parse_end_tag()?,
+                Tok::StartTag => self.parse_element(doc, doc_node)?,
+                Tok::Text => self.parse_text(doc, doc_node)?,
+            }
+        }
+        if !self.open.is_empty() {
+            return Err(());
+        }
+        Ok(())
     }
 
     fn next_tok(&self) -> Tok {
@@ -534,7 +576,7 @@ impl<'a> XmlParser<'a> {
             .map_or(self.src.len(), |i| self.pos + i);
         let raw = self.src[self.pos..end].to_owned();
         self.pos = end;
-        if self.open.is_empty() {
+        if self.open.is_empty() && !self.fragment {
             if raw.chars().any(|c| !is_xml_ws(c)) {
                 return Err(());
             }
@@ -833,11 +875,13 @@ impl<'a> XmlParser<'a> {
             doc.set_element_custom_namespace(el, Namespace::from(uri.as_str()));
         }
         let parent = self.current_parent(doc_node);
-        if self.open.is_empty() && self.root.is_some() {
-            return Err(());
-        }
-        if self.open.is_empty() {
-            self.root = Some(el);
+        if !self.fragment {
+            if self.open.is_empty() && self.root.is_some() {
+                return Err(());
+            }
+            if self.open.is_empty() {
+                self.root = Some(el);
+            }
         }
         doc.append_child(parent, el);
         self.apply_attrs(doc, el, &attrs)?;
@@ -971,6 +1015,243 @@ fn apply_normal_attr(
     Ok(())
 }
 
+fn element_namespace_uri(page: &WavePage, node: NodeId) -> Option<String> {
+    let el = page.doc.element(node)?;
+    match el.ns {
+        NamespaceId::Custom => el.custom_namespace().map(|ns| ns.to_string()),
+        other => standard_ns_uri(other).map(str::to_owned),
+    }
+}
+
+fn parse_xml_fragment_nodes(
+    page: &mut WavePage,
+    context: NodeId,
+    markup: &str,
+) -> Result<Vec<NodeId>, ()> {
+    let context_ns = element_namespace_uri(page, context);
+    let temp = page.doc.create_node(NodeKind::Document);
+    let result = XmlParser::new_fragment(markup, context_ns).parse_fragment(&mut page.doc, temp);
+    if result.is_err() {
+        page.doc.remove_node(temp);
+        return Err(());
+    }
+    let nodes = page.doc.children(temp);
+    for &node in &nodes {
+        page.doc.detach_node(node);
+    }
+    page.doc.remove_node(temp);
+    Ok(nodes)
+}
+
+fn is_html_tag(page: &WavePage, node: NodeId, tag: &str) -> bool {
+    page.namespace(node).is_some_and(|ns| ns.is_html())
+        && page.local_name(node).is_some_and(|name| {
+            let text: &str = name.as_ref();
+            text == tag
+        })
+}
+
+fn unwrap_body_nodes(page: &WavePage, nodes: Vec<NodeId>) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    for node in nodes {
+        if is_html_tag(page, node, "head") {
+            continue;
+        }
+        if is_html_tag(page, node, "body") {
+            out.extend(page.doc.children(node));
+            continue;
+        }
+        if !is_html_tag(page, node, "html") {
+            out.push(node);
+            continue;
+        }
+        let kids = page.doc.children(node);
+        let body = kids
+            .iter()
+            .copied()
+            .find(|child| is_html_tag(page, *child, "body"));
+        if let Some(body) = body {
+            out.extend(page.doc.children(body));
+        } else {
+            out.extend(
+                kids.into_iter()
+                    .filter(|child| !is_html_tag(page, *child, "head")),
+            );
+        }
+    }
+    out
+}
+
+fn parse_html_fragment_for_context(
+    page: &mut WavePage,
+    context: NodeId,
+    markup: &str,
+) -> Vec<NodeId> {
+    let context_local = page
+        .local_name(context)
+        .cloned()
+        .unwrap_or_else(|| LocalName::from("div"));
+    let context_ns = page.namespace(context).unwrap_or(NamespaceId::Html);
+    let frag = page
+        .doc
+        .parse_fragment(markup, context_local, context_ns, false);
+    let nodes = page.doc.children(frag);
+    for &node in &nodes {
+        page.doc.detach_node(node);
+    }
+    page.doc.remove_node(frag);
+    if is_html_tag(page, context, "body") || is_html_tag(page, context, "html") {
+        unwrap_body_nodes(page, nodes)
+    } else {
+        nodes
+    }
+}
+
+fn parse_fragment_for_context(
+    page: &mut WavePage,
+    context: NodeId,
+    markup: &str,
+    xml: bool,
+) -> Result<Vec<NodeId>, ()> {
+    if xml {
+        return parse_xml_fragment_nodes(page, context, markup);
+    }
+    Ok(parse_html_fragment_for_context(page, context, markup))
+}
+
+fn mark_subtree_scripts_started(page: &WavePage, nodes: &[NodeId]) {
+    let mut scripts = Vec::new();
+    let mut stack: Vec<NodeId> = nodes.to_vec();
+    while let Some(node) = stack.pop() {
+        if is_html_tag(page, node, "script") {
+            scripts.push(node);
+        }
+        stack.extend(page.doc.children(node));
+    }
+    for node in scripts {
+        crate::mark_script_started(node);
+    }
+}
+
+fn settle_inserted_styles(page: &mut WavePage, nodes: &[NodeId]) {
+    let mut stack: Vec<NodeId> = nodes.to_vec();
+    while let Some(node) = stack.pop() {
+        if is_html_tag(page, node, "style") {
+            page.doc.update_style_element(node);
+        }
+        stack.extend(page.doc.children(node));
+    }
+}
+
+fn is_main_attached(page: &WavePage, node: NodeId) -> bool {
+    !page.is_fragment(node) && page.get_root_node(node) == page.doc.root()
+}
+
+fn inner_html_target(page: &WavePage, node: NodeId) -> NodeId {
+    if is_html_tag(page, node, "template") {
+        return page.template_content(node).unwrap_or(node);
+    }
+    node
+}
+
+fn detach_children(page: &mut WavePage, parent: NodeId) -> Vec<NodeId> {
+    let old = page.doc.children(parent);
+    for &child in &old {
+        page.remove_child(parent, child);
+    }
+    old
+}
+
+fn node_is_xml_document(page: &WavePage, node: NodeId) -> bool {
+    if page.doc.is_xml() {
+        return true;
+    }
+    let root = page.get_root_node(node);
+    let doc_root = if page.node_type(root) == 9 {
+        root
+    } else {
+        page.doc.root()
+    };
+    let first_is_prolog = page.doc.children(doc_root).first().is_some_and(|first| {
+        page.doc
+            .links(*first)
+            .is_some_and(|links| links.kind == NodeKind::Comment)
+            && page
+                .doc
+                .text(*first)
+                .is_some_and(|text| text.trim_start().starts_with("?xml"))
+    });
+    if first_is_prolog {
+        return true;
+    }
+    let Some(el) = page.document_element_of(doc_root) else {
+        return false;
+    };
+    let non_html_ns = page
+        .namespace(el)
+        .is_some_and(|ns| !ns.is_html() && ns != NamespaceId::None);
+    if non_html_ns {
+        return true;
+    }
+    if page.namespace(el).is_none() && doc_root != page.doc.root() {
+        return true;
+    }
+    page.get_attribute(el, &LocalName::from("xmlns"))
+        .is_some_and(|(_, value)| value == HTML_NS || value == SVG_NS || value == MATHML_NS)
+}
+
+fn valid_xml_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r')
+        || (' '..='\u{D7FF}').contains(&c)
+        || ('\u{E000}'..='\u{FFFD}').contains(&c)
+        || c >= '\u{10000}'
+}
+
+fn validate_xml_subtree(doc: &Document, node: NodeId) -> bool {
+    let mut stack = vec![node];
+    while let Some(cur) = stack.pop() {
+        let Some(links) = doc.links(cur) else {
+            continue;
+        };
+        if links.kind == NodeKind::Element {
+            let Some(el) = doc.element(cur) else {
+                return false;
+            };
+            let name: &str = el.local_name.as_ref();
+            if name.contains(':') {
+                return false;
+            }
+        } else if matches!(
+            links.kind,
+            NodeKind::Text | NodeKind::Comment | NodeKind::ProcessingInstruction
+        ) {
+            let text = doc.text(cur).unwrap_or("");
+            if !text.chars().all(valid_xml_char) {
+                return false;
+            }
+        } else if links.kind == NodeKind::DocumentType {
+            continue;
+        }
+        stack.extend(doc.children(cur));
+    }
+    true
+}
+
+fn serialize_xml_children(page: &WavePage, node: NodeId) -> String {
+    let mut state = SerState::new();
+    let mut out = String::new();
+    for child in page.doc.children(node) {
+        let piece = state.serialize_node(&page.doc, page, child, None);
+        out.push_str(&piece);
+    }
+    out
+}
+
+fn serialize_xml_node(page: &WavePage, node: NodeId) -> String {
+    let mut state = SerState::new();
+    state.serialize_node(&page.doc, page, node, None)
+}
+
 // ---------------------------------------------------------------------------
 // XMLSerializer
 // ---------------------------------------------------------------------------
@@ -1077,12 +1358,10 @@ fn escape_attr(s: &str) -> String {
     out
 }
 
-fn quote_id(id: &str) -> String {
-    if id.contains('"') {
-        format!("'{id}'")
-    } else {
-        format!("\"{id}\"")
-    }
+fn push_quoted(out: &mut String, id: &str) {
+    out.push('"');
+    out.push_str(id);
+    out.push('"');
 }
 
 fn serialize_doctype(doc: &Document, node: NodeId) -> String {
@@ -1092,14 +1371,14 @@ fn serialize_doctype(doc: &Document, node: NodeId) -> String {
     let mut out = format!("<!DOCTYPE {}", info.name);
     if !info.public_id.is_empty() {
         out.push_str(" PUBLIC ");
-        out.push_str(&quote_id(&info.public_id));
+        push_quoted(&mut out, &info.public_id);
     }
     if !info.system_id.is_empty() {
         if info.public_id.is_empty() {
             out.push_str(" SYSTEM");
         }
         out.push(' ');
-        out.push_str(&quote_id(&info.system_id));
+        push_quoted(&mut out, &info.system_id);
     }
     out.push('>');
     out
@@ -1639,6 +1918,346 @@ pub(super) fn xml_serializer_to_string(
     Ok(str_value(vm, &html))
 }
 
+fn finish_replacement(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    parent: NodeId,
+    added: &[NodeId],
+    removed: &[NodeId],
+    prev: Option<NodeId>,
+    next: Option<NodeId>,
+) {
+    crate::dom_bindings::bump_dom_epoch();
+    crate::observers::notify_child_list(parent, added, removed, prev, next);
+    if with_state(|s| is_main_attached(&s.page, parent)) {
+        crate::dom_bindings::sync_named_properties(vm, host);
+    }
+    with_state_mut(|s| settle_inserted_styles(&mut s.page, added));
+}
+
+fn element_inner_html_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = unwrap_node_arg(vm, this)?;
+    if !with_state(|s| node_is_xml_document(&s.page, node)) {
+        let original = registry_get(vm, host, "origInnerHtmlGet")?;
+        return vm.call_value(original, this, args, host);
+    }
+    let target = with_state(|s| inner_html_target(&s.page, node));
+    let valid = with_state(|s| validate_xml_subtree(&s.page.doc, target));
+    if !valid {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidStateError",
+            "The node cannot be serialized as XML.",
+        ));
+    }
+    let html = with_state(|s| serialize_xml_children(&s.page, target));
+    Ok(str_value(vm, &html))
+}
+
+fn set_inner_html_xml(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+    html: &str,
+) -> Result<Value, JsError> {
+    let parsed = with_state_mut(|s| parse_xml_fragment_nodes(&mut s.page, node, html));
+    let nodes = parsed
+        .map_err(|_| throw_dom_exception(vm, host, "SyntaxError", "Invalid XML fragment."))?;
+    with_state(|s| mark_subtree_scripts_started(&s.page, &nodes));
+    let target = with_state(|s| inner_html_target(&s.page, node));
+    let old = with_state_mut(|s| detach_children(&mut s.page, target));
+    with_state_mut(|s| {
+        for &child in &nodes {
+            s.page.append_child(target, child);
+        }
+        s.page.doc.mark_node_dirty(target, true, true);
+    });
+    finish_replacement(vm, host, target, &nodes, &old, None, None);
+    Ok(Value::UNDEFINED)
+}
+
+fn element_inner_html_set_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = unwrap_node_arg(vm, this)?;
+    let value = arg(args, 0);
+    let html = if value.is_null() {
+        String::new()
+    } else {
+        arg_string(vm, host, args, 0)?
+    };
+    let (is_element, xml) = with_state(|s| {
+        (
+            s.page.node_type(node) == 1,
+            node_is_xml_document(&s.page, node),
+        )
+    });
+    if !is_element {
+        let original = registry_get(vm, host, "origInnerHtmlSet")?;
+        let html_val = str_value(vm, &html);
+        return vm.call_value(original, this, &[html_val], host);
+    }
+    if xml {
+        return set_inner_html_xml(vm, host, node, &html);
+    }
+    let target = with_state(|s| inner_html_target(&s.page, node));
+    let old = with_state_mut(|s| detach_children(&mut s.page, target));
+    if !old.is_empty() {
+        crate::observers::notify_child_list(target, &[], &old, None, None);
+    }
+    let original = registry_get(vm, host, "origInnerHtmlSet")?;
+    let html_val = str_value(vm, &html);
+    vm.call_value(original, this, &[html_val], host)?;
+    let new_children = with_state(|s| s.page.doc.children(target));
+    with_state(|s| mark_subtree_scripts_started(&s.page, &new_children));
+    let main = with_state(|s| is_main_attached(&s.page, target));
+    if main && (!old.is_empty() || !new_children.is_empty()) {
+        crate::dom_bindings::sync_named_properties(vm, host);
+    }
+    crate::dom_bindings::bump_dom_epoch();
+    with_state_mut(|s| settle_inserted_styles(&mut s.page, &new_children));
+    Ok(Value::UNDEFINED)
+}
+
+fn element_outer_html_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = unwrap_node_arg(vm, this)?;
+    if !with_state(|s| node_is_xml_document(&s.page, node)) {
+        let html = with_state(|s| s.page.outer_html(node));
+        return Ok(str_value(vm, &html));
+    }
+    let valid = with_state(|s| validate_xml_subtree(&s.page.doc, node));
+    if !valid {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidStateError",
+            "The node cannot be serialized as XML.",
+        ));
+    }
+    let html = with_state(|s| serialize_xml_node(&s.page, node));
+    Ok(str_value(vm, &html))
+}
+
+fn element_outer_html_set_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = unwrap_node_arg(vm, this)?;
+    let value = arg(args, 0);
+    let html = if value.is_null() {
+        String::new()
+    } else {
+        arg_string(vm, host, args, 0)?
+    };
+    let (parent, prev, next, xml) = with_state(|s| {
+        let parent = s.page.parent_node(node);
+        let xml = parent.is_some_and(|p| node_is_xml_document(&s.page, p));
+        (
+            parent,
+            s.page.prev_sibling(node),
+            s.page.next_sibling(node),
+            xml,
+        )
+    });
+    let Some(parent) = parent else {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "NoModificationAllowedError",
+            "The element has no parent node.",
+        ));
+    };
+    if with_state(|s| s.page.node_type(parent) == 9) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "NoModificationAllowedError",
+            "Cannot set outerHTML on the document element.",
+        ));
+    }
+    let parsed = with_state_mut(|s| parse_fragment_for_context(&mut s.page, parent, &html, xml));
+    let nodes = parsed
+        .map_err(|_| throw_dom_exception(vm, host, "SyntaxError", "Invalid XML fragment."))?;
+    with_state(|s| mark_subtree_scripts_started(&s.page, &nodes));
+    with_state_mut(|s| {
+        if s.page.remove_child(parent, node) {
+            for &child in &nodes {
+                s.page.insert_before(parent, child, next);
+            }
+        }
+    });
+    finish_replacement(vm, host, parent, &nodes, &[node], prev, next);
+    crate::run_sync_scripts(vm, host);
+    Ok(Value::UNDEFINED)
+}
+
+fn insert_adjacent_xml_nodes(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+    parent: NodeId,
+    position: &str,
+    nodes: &[NodeId],
+) -> Result<(), JsError> {
+    let (reference, prev, next) = with_state(|s| match position {
+        "beforebegin" => (Some(node), s.page.prev_sibling(node), Some(node)),
+        "afterbegin" => {
+            let first = s.page.first_child(node);
+            (first, None, first)
+        }
+        "beforeend" => (None, s.page.last_child(node), None),
+        _ => {
+            let next = s.page.next_sibling(node);
+            (next, Some(node), next)
+        }
+    });
+    with_state_mut(|s| {
+        for &child in nodes {
+            s.page.insert_before(parent, child, reference);
+        }
+        s.page.doc.mark_node_dirty(parent, true, true);
+    });
+    finish_replacement(vm, host, parent, nodes, &[], prev, next);
+    crate::run_sync_scripts(vm, host);
+    Ok(())
+}
+
+fn insert_adjacent_html_xml(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    node: NodeId,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let position = arg_string(vm, host, args, 0)?.to_ascii_lowercase();
+    if !matches!(
+        position.as_str(),
+        "beforebegin" | "afterbegin" | "beforeend" | "afterend"
+    ) {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "SyntaxError",
+            "insertAdjacentHTML position is invalid.",
+        ));
+    }
+    let html = arg_string(vm, host, args, 1)?;
+    let context = if matches!(position.as_str(), "beforebegin" | "afterend") {
+        let parent = with_state(|s| s.page.parent_node(node));
+        let Some(parent) = parent else {
+            return Err(throw_dom_exception(
+                vm,
+                host,
+                "NoModificationAllowedError",
+                "The element has no parent node.",
+            ));
+        };
+        if with_state(|s| s.page.node_type(parent) == 9) {
+            return Err(throw_dom_exception(
+                vm,
+                host,
+                "NoModificationAllowedError",
+                "Cannot insert relative to the document element.",
+            ));
+        }
+        parent
+    } else {
+        node
+    };
+    let parsed = with_state_mut(|s| parse_xml_fragment_nodes(&mut s.page, context, &html));
+    let nodes = parsed
+        .map_err(|_| throw_dom_exception(vm, host, "SyntaxError", "Invalid XML fragment."))?;
+    with_state(|s| mark_subtree_scripts_started(&s.page, &nodes));
+    insert_adjacent_xml_nodes(vm, host, node, context, &position, &nodes)?;
+    Ok(Value::UNDEFINED)
+}
+
+fn element_insert_adjacent_html_override(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let node = unwrap_node_arg(vm, this)?;
+    if !with_state(|s| node_is_xml_document(&s.page, node)) {
+        let original = registry_get(vm, host, "origInsertAdjacentHtml")?;
+        return vm.call_value(original, this, args, host);
+    }
+    insert_adjacent_html_xml(vm, host, node, args)
+}
+
+fn install_dom_parsing_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    if let Some(range) = with_state(|s| s.protos.range) {
+        install_method(
+            vm,
+            host,
+            range,
+            "createContextualFragment",
+            super::range_ops::range_create_contextual_fragment_override,
+        );
+    }
+    if let Some(element) = proto_of_global(vm, host, "Element").ok().flatten() {
+        let key = str_value(vm, "innerHTML");
+        if let Ok(Some(desc)) =
+            wind::vm::get_own_property_desc(vm, host, Value::from_object(element), key)
+        {
+            if let Some(getter) = desc.get {
+                let _ = registry_set(vm, host, "origInnerHtmlGet", getter);
+            }
+            if let Some(setter) = desc.set {
+                let _ = registry_set(vm, host, "origInnerHtmlSet", setter);
+            }
+        }
+        if let Ok(original) =
+            get_prop_named(vm, host, Value::from_object(element), "insertAdjacentHTML")
+        {
+            let _ = registry_set(vm, host, "origInsertAdjacentHtml", original);
+            install_method(
+                vm,
+                host,
+                element,
+                "insertAdjacentHTML",
+                element_insert_adjacent_html_override,
+            );
+        }
+        install_accessor(
+            vm,
+            host,
+            element,
+            "innerHTML",
+            Some(element_inner_html_override),
+            Some(element_inner_html_set_override),
+        );
+    }
+    for name in ["HTMLElement", "SVGElement", "MathMLElement"] {
+        if let Some(proto) = proto_of_global(vm, host, name).ok().flatten() {
+            install_accessor(
+                vm,
+                host,
+                proto,
+                "outerHTML",
+                Some(element_outer_html_override),
+                Some(element_outer_html_set_override),
+            );
+        }
+    }
+}
+
 wind_interface! {
     fn install_xml_serializer_proto(vm, host, proto) {
         ctor "XMLSerializer" => xml_serializer_ctor;
@@ -1667,4 +2286,5 @@ pub(super) fn install_xml_serializer(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) 
     if let Some(doc_proto) = proto_of_global(vm, host, "Document").ok().flatten() {
         install_document_ns_override(vm, host, doc_proto);
     }
+    install_dom_parsing_overrides(vm, host);
 }

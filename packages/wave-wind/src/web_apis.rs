@@ -40,6 +40,7 @@ mod xhr;
 mod worker;
 mod form_data;
 mod blob;
+mod streams;
 mod navigator_screen;
 mod window;
 mod install;

@@ -19,7 +19,8 @@ use super::helpers::{
     define_str_prop, get_hidden, get_hidden_string, get_prop_bool, get_prop_named,
     illegal_constructor, install_symbol_data, install_symbol_method, make_iterator,
     new_object_with_proto, proto_of_global, registry_get, registry_set, set_hidden, set_prop_named,
-    str_value, this_obj, to_bool, value_to_number, value_to_string,
+    str_value, this_obj, to_bool, unwrap_node_arg, value_to_number, value_to_string,
+    wrap_node_value,
 };
 use super::event_init::{
     create_event_obj, init_arg_num, init_bool, init_number, init_string, init_ui_event_fields,
@@ -32,7 +33,9 @@ use super::event_core::{
     event_stop_propagation, keyboard_event_init_keyboard_event, keyboard_get_modifier_state,
     mouse_event_init_mouse_event, mouse_get_modifier_state, ui_event_init_ui_event,
 };
-use super::event_dispatch::{dispatch_object_event, event_hidden_flag};
+use super::event_dispatch::{
+    dispatch_event_core, dispatch_object_event, event_hidden_flag, node_has_attr,
+};
 use super::dom_exception::throw_dom_exception;
 use super::headers::{headers_entries, js_array_to_bytes};
 use super::node_overrides::install_platform_event_overrides;
@@ -63,6 +66,32 @@ macro_rules! field_val {
         let __v = init_value($vm, $host, $init, $name, $default)?;
         define_prop($vm, $host, $obj, $name, __v);
     }};
+}
+
+fn init_modifier_state_fields(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    init: Value,
+    obj: ObjectId,
+) -> Result<(), JsError> {
+    for name in [
+        "modifierAltGraph",
+        "modifierCapsLock",
+        "modifierFn",
+        "modifierFnLock",
+        "modifierNumLock",
+        "modifierScrollLock",
+        "modifierSymbol",
+        "modifierSymbolLock",
+        "modifierOS",
+        "modifierSuper",
+        "modifierHyper",
+        "modifierAccel",
+    ] {
+        let value = bool_val(init_bool(vm, host, init, name, false)?);
+        define_prop(vm, host, obj, name, value);
+    }
+    Ok(())
 }
 
 macro_rules! event_ctor_fn {
@@ -119,6 +148,7 @@ event_ctor_fn!(mouse_event_ctor, "MouseEvent", |vm, host, init, obj| {
     field_bool!(vm, host, init, obj, "shiftKey", false);
     field_bool!(vm, host, init, obj, "altKey", false);
     field_bool!(vm, host, init, obj, "metaKey", false);
+    init_modifier_state_fields(vm, host, init, obj)?;
 });
 event_ctor_fn!(wheel_event_ctor, "WheelEvent", |vm, host, init, obj| {
     init_ui_event_fields(vm, host, init, obj)?;
@@ -135,6 +165,7 @@ event_ctor_fn!(wheel_event_ctor, "WheelEvent", |vm, host, init, obj| {
     field_bool!(vm, host, init, obj, "shiftKey", false);
     field_bool!(vm, host, init, obj, "altKey", false);
     field_bool!(vm, host, init, obj, "metaKey", false);
+    init_modifier_state_fields(vm, host, init, obj)?;
     field_num!(vm, host, init, obj, "deltaX", 0.0);
     field_num!(vm, host, init, obj, "deltaY", 0.0);
     field_num!(vm, host, init, obj, "deltaZ", 0.0);
@@ -155,6 +186,7 @@ event_ctor_fn!(drag_event_ctor, "DragEvent", |vm, host, init, obj| {
     field_bool!(vm, host, init, obj, "shiftKey", false);
     field_bool!(vm, host, init, obj, "altKey", false);
     field_bool!(vm, host, init, obj, "metaKey", false);
+    init_modifier_state_fields(vm, host, init, obj)?;
     field_val!(vm, host, init, obj, "dataTransfer", Value::NULL);
 });
 event_ctor_fn!(
@@ -199,6 +231,7 @@ event_ctor_fn!(pointer_event_ctor, "PointerEvent", |vm, host, init, obj| {
     field_bool!(vm, host, init, obj, "shiftKey", false);
     field_bool!(vm, host, init, obj, "altKey", false);
     field_bool!(vm, host, init, obj, "metaKey", false);
+    init_modifier_state_fields(vm, host, init, obj)?;
     field_num!(vm, host, init, obj, "pointerId", 0.0);
     field_str!(vm, host, init, obj, "pointerType", "");
     field_bool!(vm, host, init, obj, "isPrimary", false);
@@ -224,6 +257,7 @@ event_ctor_fn!(
         field_bool!(vm, host, init, obj, "shiftKey", false);
         field_bool!(vm, host, init, obj, "altKey", false);
         field_bool!(vm, host, init, obj, "metaKey", false);
+        init_modifier_state_fields(vm, host, init, obj)?;
         field_bool!(vm, host, init, obj, "repeat", false);
         field_bool!(vm, host, init, obj, "isComposing", false);
         field_num!(vm, host, init, obj, "location", 0.0);
@@ -248,6 +282,7 @@ event_ctor_fn!(touch_event_ctor, "TouchEvent", |vm, host, init, obj| {
     field_bool!(vm, host, init, obj, "shiftKey", false);
     field_bool!(vm, host, init, obj, "altKey", false);
     field_bool!(vm, host, init, obj, "metaKey", false);
+    init_modifier_state_fields(vm, host, init, obj)?;
 });
 event_ctor_fn!(
     composition_event_ctor,
@@ -1175,6 +1210,105 @@ pub(super) fn install_event_class(
     proto
 }
 
+fn modifier_state_field(key: &str) -> Option<&'static str> {
+    match key {
+        "Control" => Some("ctrlKey"),
+        "Shift" => Some("shiftKey"),
+        "Alt" => Some("altKey"),
+        "Meta" => Some("metaKey"),
+        "AltGraph" => Some("modifierAltGraph"),
+        "CapsLock" => Some("modifierCapsLock"),
+        "Fn" => Some("modifierFn"),
+        "FnLock" => Some("modifierFnLock"),
+        "NumLock" => Some("modifierNumLock"),
+        "ScrollLock" => Some("modifierScrollLock"),
+        "Symbol" => Some("modifierSymbol"),
+        "SymbolLock" => Some("modifierSymbolLock"),
+        "OS" => Some("modifierOS"),
+        "Super" => Some("modifierSuper"),
+        "Hyper" => Some("modifierHyper"),
+        "Accel" => Some("modifierAccel"),
+        _ => None,
+    }
+}
+
+fn get_modifier_state_impl(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+    base: NativeFnPtr,
+    ctor: &str,
+) -> Result<Value, JsError> {
+    if args.is_empty() {
+        return Err(type_error(&format!(
+            "Failed to execute 'getModifierState' on '{ctor}': 1 argument required, only 0 present."
+        )));
+    }
+    let key = arg_string(vm, host, args, 0)?;
+    if matches!(key.as_str(), "Control" | "Shift" | "Alt" | "Meta") {
+        return base(vm, host, this, args);
+    }
+    let Some(field) = modifier_state_field(&key) else {
+        return Ok(Value::FALSE);
+    };
+    let value = get_prop_named(vm, host, this, field)?;
+    Ok(bool_val(to_bool(vm, value)))
+}
+
+fn mouse_get_modifier_state_spec(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    get_modifier_state_impl(vm, host, this, args, mouse_get_modifier_state, "MouseEvent")
+}
+
+fn keyboard_get_modifier_state_spec(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    get_modifier_state_impl(
+        vm,
+        host,
+        this,
+        args,
+        keyboard_get_modifier_state,
+        "KeyboardEvent",
+    )
+}
+
+fn synthetic_click(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = unwrap_node_arg(vm, this)?;
+    if node_has_attr(node, "disabled") {
+        return Ok(Value::UNDEFINED);
+    }
+    let event = create_event_obj(vm, host, "PointerEvent", "click", true, true);
+    if event.is_object() {
+        let _ = set_prop_named(vm, host, event, "detail", Value::from_i32(0));
+        let _ = set_prop_named(vm, host, event, "isTrusted", Value::FALSE);
+        let _ = set_prop_named(vm, host, event, "pointerId", Value::from_i32(-1));
+        let _ = set_prop_named(vm, host, event, "composed", Value::TRUE);
+    }
+    let target_val = wrap_node_value(vm, node);
+    let _ = dispatch_event_core(
+        vm,
+        host,
+        crate::events::TargetKey::Node(node),
+        target_val,
+        event,
+    );
+    Ok(Value::UNDEFINED)
+}
+
 pub(super) fn install_events(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let event_proto = make_proto(vm, None);
     with_state_mut(|s| s.protos.event = Some(event_proto));
@@ -1272,7 +1406,7 @@ pub(super) fn install_events(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         host,
         mouse_proto,
         "getModifierState",
-        mouse_get_modifier_state,
+        mouse_get_modifier_state_spec,
     );
     install_method(
         vm,
@@ -1295,7 +1429,7 @@ pub(super) fn install_events(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         host,
         keyboard_proto,
         "getModifierState",
-        keyboard_get_modifier_state,
+        keyboard_get_modifier_state_spec,
     );
     install_method(
         vm,
@@ -1324,7 +1458,7 @@ pub(super) fn install_events(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         host,
         pointer_proto,
         "getModifierState",
-        mouse_get_modifier_state,
+        mouse_get_modifier_state_spec,
     );
     with_state_mut(|s| s.protos.pointer_event = Some(pointer_proto));
 
@@ -1509,4 +1643,7 @@ pub(super) fn install_events(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         }
     }
     install_platform_event_overrides(vm, host);
+    if let Some(html_element) = proto_of_global(vm, host, "HTMLElement").ok().flatten() {
+        install_method(vm, host, html_element, "click", synthetic_click);
+    }
 }

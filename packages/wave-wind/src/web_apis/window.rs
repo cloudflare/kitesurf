@@ -22,15 +22,14 @@ use crate::traits::WaveDocument;
 use super::helpers::{
     arg, arg_string, get_global_prop, get_prop_bool, get_prop_named, global_object_id,
     global_object_value, global_value, new_object_with_proto, promise_reject, promise_resolve,
-    registry_get, set_prop_named, str_value, to_bool, value_to_number, value_to_string,
-    viewport_size,
+    set_prop_named, str_value, to_bool, value_to_number, value_to_string, viewport_size,
 };
 use super::event_init::create_event_obj;
 use super::event_dispatch::{dispatch_event_override, dispatch_window_event_value};
+use super::messaging::post_window_message;
 use super::timers::{
     cancel_animation_frame, cancel_idle_callback, clear_timer, queue_microtask_native,
     request_animation_frame, request_idle_callback, set_immediate, set_interval, set_timeout,
-    timer_schedule,
 };
 use super::selection::get_selection;
 use super::dom_exception::throw_dom_exception;
@@ -399,15 +398,10 @@ pub(super) fn window_report_error(
 pub(super) fn window_post_message(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
-    _this: Value,
+    this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let data = arg(args, 0);
-    let origin = with_state(|s| s.url.origin().ascii_serialization());
-    let origin_val = str_value(vm, &origin);
-    let deliver = registry_get(vm, host, "windowDeliver")?;
-    let _ = timer_schedule(vm, 0.0, None, deliver, vec![data, origin_val], false);
-    Ok(Value::UNDEFINED)
+    post_window_message(vm, host, this, args)
 }
 
 pub(super) fn window_noop(

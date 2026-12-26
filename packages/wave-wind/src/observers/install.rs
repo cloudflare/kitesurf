@@ -13,11 +13,13 @@ use super::common::{
     js_undefined_getter,
 };
 use super::layout::{
-    js_empty_take_records, js_intersection_observer_disconnect, js_intersection_observer_observe,
+    js_empty_take_records, js_intersection_delay_get, js_intersection_observer_disconnect,
+    js_intersection_observer_flush, js_intersection_observer_observe,
     js_intersection_observer_take_records, js_intersection_observer_unobserve,
-    js_intersection_root_get, js_intersection_root_margin_get, js_intersection_thresholds_get,
-    js_noop_disconnect, js_noop_observe, js_resize_observer_disconnect, js_resize_observer_observe,
-    js_resize_observer_unobserve,
+    js_intersection_root_get, js_intersection_root_margin_get, js_intersection_scroll_margin_get,
+    js_intersection_thresholds_get, js_intersection_track_visibility_get, js_noop_disconnect,
+    js_noop_observe, js_resize_observer_disconnect, js_resize_observer_observe,
+    js_resize_observer_unobserve, js_svg_bounding_rect,
 };
 use super::mutation::{
     js_mutation_observer_disconnect, js_mutation_observer_observe,
@@ -26,6 +28,7 @@ use super::mutation::{
 use crate::state::{install_accessor, install_ctor, install_method, with_state_mut};
 
 pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    crate::register_late_install(install_intersection_frame_hook);
     let object_proto = vm.intrinsics.object_proto;
     let mutation_proto = alloc_ordinary(vm, object_proto);
     let resize_proto = alloc_ordinary(vm, object_proto);
@@ -121,8 +124,32 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         vm,
         host,
         intersection_proto,
+        "scrollMargin",
+        Some(js_intersection_scroll_margin_get),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        intersection_proto,
         "thresholds",
         Some(js_intersection_thresholds_get),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        intersection_proto,
+        "delay",
+        Some(js_intersection_delay_get),
+        None,
+    );
+    install_accessor(
+        vm,
+        host,
+        intersection_proto,
+        "trackVisibility",
+        Some(js_intersection_track_visibility_get),
         None,
     );
     install_method(
@@ -153,12 +180,26 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         "takeRecords",
         js_intersection_observer_take_records,
     );
-    install_ctor(
+    let intersection_ctor = install_ctor(
         vm,
         host,
         "IntersectionObserver",
         intersection_proto,
         js_intersection_observer_ctor,
+    );
+    install_method(
+        vm,
+        host,
+        intersection_ctor,
+        "__ksFlushObservers",
+        js_intersection_observer_flush,
+    );
+    install_method(
+        vm,
+        host,
+        intersection_ctor,
+        "__ksBoundingRect",
+        js_svg_bounding_rect,
     );
 
     // IntersectionObserverEntry.prototype: `intersectionRatio` and `isIntersecting` are
@@ -169,6 +210,7 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         "rootBounds",
         "intersectionRatio",
         "isIntersecting",
+        "isVisible",
         "target",
         "time",
     ] {
@@ -210,6 +252,72 @@ pub fn install(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         js_reporting_observer_ctor,
     );
 }
+
+fn install_intersection_frame_hook(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let _ = vm.eval_source(INTERSECTION_FRAME_HOOK_JS, host);
+}
+
+const INTERSECTION_FRAME_HOOK_JS: &str = r#"(function(g){
+"use strict";
+var io = g.IntersectionObserver;
+function flush() {
+  if (!io || typeof io.__ksFlushObservers !== "function") return;
+  if (!g.__ksHasIntersectionObservers) return;
+  if (g.__ksFlushingIntersection) return;
+  g.__ksFlushingIntersection = true;
+  try {
+    g.__ksHasIntersectionObservers = !!io.__ksFlushObservers();
+  } catch (e) {}
+  finally { g.__ksFlushingIntersection = false; }
+}
+var nativeRaf = g.requestAnimationFrame;
+if (typeof nativeRaf === "function") {
+  g.requestAnimationFrame = function requestAnimationFrame(callback) {
+    return nativeRaf.call(g, function(ts) {
+      flush();
+      if (typeof callback === "function") return callback.call(g, ts);
+      if (typeof callback === "string") {
+        var temp = g.setTimeout;
+        if (typeof temp === "function") return temp.call(g, callback, 0);
+      }
+      return undefined;
+    });
+  };
+}
+function wrapTimer(name) {
+  var native = g[name];
+  if (typeof native !== "function") return;
+  var wrapped = function(callback, delay) {
+    var args = Array.prototype.slice.call(arguments);
+    if (typeof callback === "function") {
+      args[0] = function() {
+        flush();
+        return callback.apply(this, arguments);
+      };
+    }
+    return native.apply(g, args);
+  };
+  try {
+    Object.defineProperty(wrapped, "name", { value: name });
+    Object.defineProperty(wrapped, "length", { value: Number(native.length) || 0 });
+  } catch (e) {}
+  g[name] = wrapped;
+}
+wrapTimer("setTimeout");
+wrapTimer("setInterval");
+var elementCtor = g.Element;
+if (elementCtor && elementCtor.prototype && io && typeof io.__ksBoundingRect === "function") {
+  var nativeRect = elementCtor.prototype.getBoundingClientRect;
+  if (typeof nativeRect === "function") {
+    elementCtor.prototype.getBoundingClientRect = function getBoundingClientRect() {
+      if (this && this.namespaceURI === "http://www.w3.org/2000/svg") {
+        return io.__ksBoundingRect(this);
+      }
+      return nativeRect.call(this);
+    };
+  }
+}
+})(globalThis);"#;
 
 const PERFORMANCE_OBSERVER_JS: &str = r#"(function(g){
 "use strict";

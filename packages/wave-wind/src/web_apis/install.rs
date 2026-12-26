@@ -42,6 +42,7 @@ use super::xhr::install_xhr;
 use super::worker::install_worker;
 use super::form_data::install_form_data;
 use super::blob::{install_blob, install_file_reader};
+use super::streams::install_streams;
 use super::navigator_screen::{install_navigator, install_screen};
 use super::window::install_window;
 
@@ -155,6 +156,7 @@ pub(super) fn install_network(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_xhr(vm, host);
     install_form_data(vm, host);
     install_blob(vm, host);
+    install_streams(vm, host);
     install_data_transfer(vm, host);
     install_event_source(vm, host);
     install_file_reader(vm, host);

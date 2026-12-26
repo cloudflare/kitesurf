@@ -17,6 +17,7 @@ use super::helpers::{
     arg, define_prop, get_prop_named, global_object_value, new_object_with_proto, promise_resolve,
     registry_get, value_to_number,
 };
+use super::platform::PERF_CLOCK_STEP_MS;
 
 // ---------------------------------------------------------------------------
 // Timers and task scheduling
@@ -318,7 +319,8 @@ pub fn drain_timers_and_microtasks(
         }
         let mut call_args = entry.args.clone();
         if entry.is_raf && call_args.is_empty() {
-            let now = with_state(|s| s.timers.now_ms);
+            let raw = with_state(|s| s.timers.now_ms);
+            let now = (raw / PERF_CLOCK_STEP_MS).round() * PERF_CLOCK_STEP_MS;
             call_args.push(Value::from_number(now));
         } else if is_idle {
             let deadline = make_idle_deadline(vm, host);

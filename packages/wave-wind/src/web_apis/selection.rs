@@ -4,26 +4,38 @@
 
 //! `Selection` implementation and prototype installer.
 
+use std::collections::HashMap;
+
+use markup5ever::LocalName;
+use style::properties::{PropertyDeclarationId, PropertyId};
+use wave_dom::NodeId;
 use wind::error::JsError;
 use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
-use wind::vm::{Vm, get_element, set_element};
+use wind::vm::{Vm, get_element, is_callable};
 
-use crate::state::{make_js_array, make_proto, type_error, with_state, with_state_mut};
+use crate::events::TargetKey;
+use crate::state::{
+    WaveWindState, install_accessor, make_js_array, make_proto, type_error, with_state,
+    with_state_mut,
+};
+use crate::traits::{WaveCharacterData, WaveDocument, WaveElement, WaveNode, WavePage};
 use crate::wind_interface;
 
+use super::dom_exception::throw_dom_exception;
+use super::event_init::create_event_obj;
 use super::helpers::{
-    arg, array_len, bool_val, define_hidden, get_hidden, get_hidden_usize, illegal_constructor,
-    install_symbol_data, new_object_with_proto, proto_of_global, set_hidden, str_value, this_obj,
+    arg, array_len, bool_val, define_hidden, get_hidden, illegal_constructor, install_symbol_data,
+    new_object_with_proto, proto_of_global, set_hidden, str_value, this_obj, to_bool,
     value_to_number,
 };
 use super::range::{
-    create_range_impl, get_hidden_range_node, range_arg_offset, range_bounds, range_compare_points,
-    range_node_length, range_node_value, range_nodes_same_root, set_hidden_range_node,
-    unwrap_range_node,
+    RangeNode, create_range_impl, is_shadow_root_node, light_parent_node, range_arg_offset,
+    range_bounds, range_common_ancestor_light, range_compare_points, range_node_length,
+    range_node_type, range_node_value, range_nodes_same_root, set_hidden_range_node,
+    unwrap_range_node, webidl_unsigned_long,
 };
 use super::range_ops::range_collapse;
-use super::range_clone::range_text_value;
 
 // Selection
 
@@ -51,6 +63,199 @@ pub(super) fn selection_set_ranges(
     set_hidden(vm, host, obj, "__ks_ranges", array)
 }
 
+fn selection_is_range(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    get_hidden(vm, host, obj, "__ks_start_container")
+        .map(|v| !v.is_undefined())
+        .unwrap_or(false)
+}
+
+fn selection_backward(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, obj: ObjectId) -> bool {
+    get_hidden(vm, host, obj, "__ks_backward")
+        .map(|v| to_bool(vm, v))
+        .unwrap_or(false)
+}
+
+fn selection_schedule_change(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, obj: ObjectId) {
+    let scheduled = get_hidden(vm, host, obj, "__ks_changeScheduled")
+        .map(|v| to_bool(vm, v))
+        .unwrap_or(false);
+    if scheduled {
+        return;
+    }
+    let _ = set_hidden(vm, host, obj, "__ks_changeScheduled", Value::TRUE);
+    let atom = vm.intern("selectionchangeFire");
+    let callback = vm.register_native(atom, selectionchange_fire);
+    let _ = super::timers::timer_schedule(vm, 0.0, None, callback, Vec::new(), false);
+}
+
+fn selectionchange_fire(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    if let Some(sel) = with_state(|s| s.selection_obj) {
+        let _ = set_hidden(vm, host, sel, "__ks_changeScheduled", Value::FALSE);
+    }
+    let root = with_state(|s| s.page.document_root());
+    let target = with_state_mut(|s| s.wrap_node(vm, root));
+    let event = create_event_obj(vm, host, "Event", "selectionchange", false, false);
+    let _ = crate::dom_bindings::dispatch_event_on(vm, host, TargetKey::Node(root), target, event);
+    Ok(Value::UNDEFINED)
+}
+
+fn selection_apply_range(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+    range: Value,
+    backward: bool,
+) -> Result<(), JsError> {
+    selection_set_ranges(vm, host, obj, vec![range])?;
+    let _ = set_hidden(vm, host, obj, "__ks_backward", bool_val(backward));
+    selection_schedule_change(vm, host, obj);
+    Ok(())
+}
+
+fn selection_clear_ranges(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+) -> Result<(), JsError> {
+    selection_set_ranges(vm, host, obj, Vec::new())?;
+    let _ = set_hidden(vm, host, obj, "__ks_backward", Value::FALSE);
+    selection_schedule_change(vm, host, obj);
+    Ok(())
+}
+
+fn selection_first_range(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+) -> Result<Option<ObjectId>, JsError> {
+    let ranges = selection_ranges_array(vm, host, obj)?;
+    if array_len(vm, host, ranges) == 0 {
+        return Ok(None);
+    }
+    let range = get_element(vm, host, ranges, Value::from_i32(0))?;
+    Ok(range.as_object())
+}
+
+type SelectionBounds = (RangeNode, usize, RangeNode, usize, bool);
+
+fn selection_first_bounds(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+) -> Result<Option<SelectionBounds>, JsError> {
+    let Some(range) = selection_first_range(vm, host, obj)? else {
+        return Ok(None);
+    };
+    let (sc, so, ec, eo) = range_bounds(vm, host, range)?;
+    let backward = selection_backward(vm, host, obj);
+    Ok(Some((sc, so, ec, eo, backward)))
+}
+
+fn range_node_in_document(node: RangeNode) -> bool {
+    let RangeNode::Node(start) = node else {
+        return false;
+    };
+    with_state(|s| {
+        let page = &s.page;
+        let doc_root = page.document_root();
+        let mut cur = start;
+        loop {
+            if cur == doc_root {
+                return true;
+            }
+            if let Some(parent) = light_parent_node(page, cur) {
+                cur = parent;
+                continue;
+            }
+            if is_shadow_root_node(page, cur)
+                && let Some(host) = page.doc.shadow_root_data(cur).map(|d| d.host)
+            {
+                cur = host;
+                continue;
+            }
+            return false;
+        }
+    })
+}
+
+fn range_child_count(node: RangeNode) -> usize {
+    match node {
+        RangeNode::Node(n) => with_state(|s| s.page.child_nodes(n).len()),
+        RangeNode::Attr(_) => 0,
+    }
+}
+
+fn selection_apply_collapsed(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+    node: RangeNode,
+    offset: usize,
+) -> Result<(), JsError> {
+    let range = create_range_impl(vm, host)?;
+    set_hidden_range_node(vm, host, range, "__ks_start_container", node)?;
+    set_hidden(
+        vm,
+        host,
+        range,
+        "__ks_start_offset",
+        Value::from_u32(offset as u32),
+    )?;
+    set_hidden_range_node(vm, host, range, "__ks_end_container", node)?;
+    set_hidden(
+        vm,
+        host,
+        range,
+        "__ks_end_offset",
+        Value::from_u32(offset as u32),
+    )?;
+    selection_apply_range(vm, host, obj, Value::from_object(range), false)
+}
+
+fn selection_apply_anchor_focus(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+    anchor: RangeNode,
+    anchor_offset: usize,
+    focus: RangeNode,
+    focus_offset: usize,
+) -> Result<(), JsError> {
+    let comparison = range_compare_points(vm, host, anchor, anchor_offset, focus, focus_offset);
+    let backward = comparison > 0;
+    let (start, start_offset, end, end_offset) = if backward {
+        (focus, focus_offset, anchor, anchor_offset)
+    } else {
+        (anchor, anchor_offset, focus, focus_offset)
+    };
+    let range = create_range_impl(vm, host)?;
+    set_hidden_range_node(vm, host, range, "__ks_start_container", start)?;
+    set_hidden(
+        vm,
+        host,
+        range,
+        "__ks_start_offset",
+        Value::from_u32(start_offset as u32),
+    )?;
+    set_hidden_range_node(vm, host, range, "__ks_end_container", end)?;
+    set_hidden(
+        vm,
+        host,
+        range,
+        "__ks_end_offset",
+        Value::from_u32(end_offset as u32),
+    )?;
+    selection_apply_range(vm, host, obj, Value::from_object(range), backward)
+}
+
 pub fn get_selection(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Value {
     if let Some(id) = with_state(|s| s.selection_obj) {
         return Value::from_object(id);
@@ -68,6 +273,8 @@ pub fn get_selection(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Value {
     let obj = new_object_with_proto(vm, proto);
     let ranges = make_js_array(vm, host, &[], None);
     define_hidden(vm, host, obj, "__ks_ranges", ranges);
+    define_hidden(vm, host, obj, "__ks_backward", Value::FALSE);
+    define_hidden(vm, host, obj, "__ks_changeScheduled", Value::FALSE);
     with_state_mut(|s| s.selection_obj = Some(obj));
     Value::from_object(obj)
 }
@@ -91,9 +298,22 @@ pub(super) fn selection_add_range(
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
     let range = arg(args, 0);
-    let ranges = selection_ranges_array(vm, host, obj)?;
-    let len = array_len(vm, host, ranges);
-    set_element(vm, host, ranges, Value::from_i32(len as i32), range, false)?;
+    if !selection_is_range(vm, host, range) {
+        return Err(type_error(
+            "Failed to execute 'addRange' on 'Selection': parameter is not of type Range.",
+        ));
+    }
+    let Some(range_id) = range.as_object() else {
+        return Err(type_error("Parameter is not of type Range."));
+    };
+    let (sc, _, _, _) = range_bounds(vm, host, range_id)?;
+    if !range_node_in_document(sc) {
+        return Ok(Value::UNDEFINED);
+    }
+    if selection_first_range(vm, host, obj)?.is_some() {
+        return Ok(Value::UNDEFINED);
+    }
+    selection_apply_range(vm, host, obj, range, false)?;
     Ok(Value::UNDEFINED)
 }
 
@@ -104,7 +324,34 @@ pub(super) fn selection_remove_all_ranges(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    selection_set_ranges(vm, host, obj, Vec::new())?;
+    selection_clear_ranges(vm, host, obj)?;
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn selection_remove_range(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let range = arg(args, 0);
+    if !selection_is_range(vm, host, range) {
+        return Err(type_error(
+            "Failed to execute 'removeRange' on 'Selection': parameter is not of type Range.",
+        ));
+    }
+    let range_id = range.as_object();
+    let current = selection_first_range(vm, host, obj)?;
+    if current.is_none() || current != range_id {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "NotFoundError",
+            "The given Range is not in the selection.",
+        ));
+    }
+    selection_clear_ranges(vm, host, obj)?;
     Ok(Value::UNDEFINED)
 }
 
@@ -115,14 +362,17 @@ pub(super) fn selection_get_range_at(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let index = value_to_number(vm, host, arg(args, 0))
-        .unwrap_or(0.0)
-        .max(0.0) as i32;
+    let index = webidl_unsigned_long(value_to_number(vm, host, arg(args, 0)).unwrap_or(0.0));
     let ranges = selection_ranges_array(vm, host, obj)?;
-    if index >= array_len(vm, host, ranges) as i32 {
-        return Err(type_error("IndexSizeError"));
+    if index != 0 || array_len(vm, host, ranges) == 0 {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "IndexSizeError",
+            "Selection.getRangeAt: index out of range.",
+        ));
     }
-    get_element(vm, host, ranges, Value::from_i32(index))
+    get_element(vm, host, ranges, Value::from_i32(0))
 }
 
 pub(super) fn selection_collapse(
@@ -134,23 +384,40 @@ pub(super) fn selection_collapse(
     let obj = this_obj(this)?;
     let node_val = arg(args, 0);
     if node_val.is_null() {
-        return selection_set_ranges(vm, host, obj, Vec::new()).map(|_| Value::UNDEFINED);
+        return selection_clear_ranges(vm, host, obj).map(|_| Value::UNDEFINED);
     }
     let node = unwrap_range_node(vm, host, node_val)?;
-    let offset = range_arg_offset(vm, host, args, 1) as u32;
-    let range = create_range_impl(vm, host)?;
-    set_hidden_range_node(vm, host, range, "__ks_start_container", node)?;
-    set_hidden(
-        vm,
-        host,
-        range,
-        "__ks_start_offset",
-        Value::from_u32(offset),
-    )?;
-    set_hidden_range_node(vm, host, range, "__ks_end_container", node)?;
-    set_hidden(vm, host, range, "__ks_end_offset", Value::from_u32(offset))?;
-    selection_set_ranges(vm, host, obj, vec![Value::from_object(range)])?;
+    let offset = range_arg_offset(vm, host, args, 1);
+    if range_node_type(vm, host, node) == 10 {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidNodeTypeError",
+            "collapsed node cannot be a doctype.",
+        ));
+    }
+    if offset > range_node_length(vm, host, node)? {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "IndexSizeError",
+            "collapse offset is out of bounds.",
+        ));
+    }
+    if !range_node_in_document(node) {
+        return Ok(Value::UNDEFINED);
+    }
+    selection_apply_collapsed(vm, host, obj, node, offset)?;
     Ok(Value::UNDEFINED)
+}
+
+pub(super) fn selection_set_position(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    selection_collapse(vm, host, this, args)
 }
 
 pub(super) fn selection_collapse_to_start(
@@ -160,23 +427,15 @@ pub(super) fn selection_collapse_to_start(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let ranges = selection_ranges_array(vm, host, obj)?;
-    if array_len(vm, host, ranges) == 0 {
-        return Ok(Value::UNDEFINED);
-    }
-    let range = get_element(vm, host, ranges, Value::from_i32(0))?;
-    let Some(range_id) = range.as_object() else {
-        return Ok(Value::UNDEFINED);
+    let Some((sc, so, _, _, _)) = selection_first_bounds(vm, host, obj)? else {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidStateError",
+            "Selection has no range.",
+        ));
     };
-    let (sc, so, _, _) = range_bounds(vm, host, range_id)?;
-    set_hidden_range_node(vm, host, range_id, "__ks_end_container", sc)?;
-    set_hidden(
-        vm,
-        host,
-        range_id,
-        "__ks_end_offset",
-        Value::from_u32(so as u32),
-    )?;
+    selection_apply_collapsed(vm, host, obj, sc, so)?;
     Ok(Value::UNDEFINED)
 }
 
@@ -187,23 +446,15 @@ pub(super) fn selection_collapse_to_end(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let ranges = selection_ranges_array(vm, host, obj)?;
-    if array_len(vm, host, ranges) == 0 {
-        return Ok(Value::UNDEFINED);
-    }
-    let range = get_element(vm, host, ranges, Value::from_i32(0))?;
-    let Some(range_id) = range.as_object() else {
-        return Ok(Value::UNDEFINED);
+    let Some((_, _, ec, eo, _)) = selection_first_bounds(vm, host, obj)? else {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidStateError",
+            "Selection has no range.",
+        ));
     };
-    let (_, _, ec, eo) = range_bounds(vm, host, range_id)?;
-    set_hidden_range_node(vm, host, range_id, "__ks_start_container", ec)?;
-    set_hidden(
-        vm,
-        host,
-        range_id,
-        "__ks_start_offset",
-        Value::from_u32(eo as u32),
-    )?;
+    selection_apply_collapsed(vm, host, obj, ec, eo)?;
     Ok(Value::UNDEFINED)
 }
 
@@ -215,35 +466,41 @@ pub(super) fn selection_extend(
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
     let node = unwrap_range_node(vm, host, arg(args, 0))?;
-    let offset = range_arg_offset(vm, host, args, 1) as u32;
-    let ranges = selection_ranges_array(vm, host, obj)?;
-    if array_len(vm, host, ranges) == 0 {
-        let range = create_range_impl(vm, host)?;
-        set_hidden_range_node(vm, host, range, "__ks_start_container", node)?;
-        set_hidden(
-            vm,
-            host,
-            range,
-            "__ks_start_offset",
-            Value::from_u32(offset),
-        )?;
-        set_hidden_range_node(vm, host, range, "__ks_end_container", node)?;
-        set_hidden(vm, host, range, "__ks_end_offset", Value::from_u32(offset))?;
-        selection_set_ranges(vm, host, obj, vec![Value::from_object(range)])?;
+    let offset = range_arg_offset(vm, host, args, 1);
+    if !range_node_in_document(node) {
         return Ok(Value::UNDEFINED);
     }
-    let range = get_element(vm, host, ranges, Value::from_i32(0))?;
-    if let Some(range_id) = range.as_object() {
-        set_hidden_range_node(vm, host, range_id, "__ks_end_container", node)?;
-        set_hidden(
+    let Some((sc, so, ec, eo, backward)) = selection_first_bounds(vm, host, obj)? else {
+        return Err(throw_dom_exception(
             vm,
             host,
-            range_id,
-            "__ks_end_offset",
-            Value::from_u32(offset),
-        )?;
+            "InvalidStateError",
+            "Selection has no range.",
+        ));
+    };
+    if range_node_type(vm, host, node) == 10 {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidNodeTypeError",
+            "extend offset node cannot be a doctype.",
+        ));
     }
-    Ok(Value::UNDEFINED)
+    if offset > range_node_length(vm, host, node)? {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "IndexSizeError",
+            "extend offset is out of bounds.",
+        ));
+    }
+    let (anchor, anchor_offset) = if backward { (ec, eo) } else { (sc, so) };
+    if !range_nodes_same_root(vm, host, anchor, node) {
+        return selection_apply_anchor_focus(vm, host, obj, node, offset, node, offset)
+            .map(|_| Value::UNDEFINED);
+    }
+    selection_apply_anchor_focus(vm, host, obj, anchor, anchor_offset, node, offset)
+        .map(|_| Value::UNDEFINED)
 }
 
 pub(super) fn selection_to_string(
@@ -253,15 +510,18 @@ pub(super) fn selection_to_string(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let ranges = selection_ranges_array(vm, host, obj)?;
-    if array_len(vm, host, ranges) == 0 {
-        return Ok(str_value(vm, ""));
-    }
-    let range = get_element(vm, host, ranges, Value::from_i32(0))?;
-    let Some(range_id) = range.as_object() else {
+    let Some(range) = selection_first_range(vm, host, obj)? else {
         return Ok(str_value(vm, ""));
     };
-    let text = range_text_value(vm, host, range_id)?;
+    let (sc, so, ec, eo) = range_bounds(vm, host, range)?;
+    let (RangeNode::Node(sn), RangeNode::Node(en)) = (sc, ec) else {
+        return Ok(str_value(vm, ""));
+    };
+    if sn == en && so == eo {
+        return Ok(str_value(vm, ""));
+    }
+    with_state_mut(|s| s.page.doc.resolve_styles());
+    let text = with_state(|s| rendered_range_text(&s.page, sn, so, en, eo));
     Ok(str_value(vm, &text))
 }
 
@@ -273,21 +533,21 @@ pub(super) fn selection_contains_node(
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
     let node = unwrap_range_node(vm, host, arg(args, 0))?;
-    let ranges = selection_ranges_array(vm, host, obj)?;
-    if array_len(vm, host, ranges) == 0 {
-        return Ok(Value::FALSE);
-    }
-    let range = get_element(vm, host, ranges, Value::from_i32(0))?;
-    let Some(range_id) = range.as_object() else {
+    let allow_partial = to_bool(vm, arg(args, 1));
+    let Some((sc, so, ec, eo, _)) = selection_first_bounds(vm, host, obj)? else {
         return Ok(Value::FALSE);
     };
-    let (sc, so, ec, eo) = range_bounds(vm, host, range_id)?;
-    if !range_nodes_same_root(vm, host, sc, node) {
+    if !range_node_in_document(node) || !range_nodes_same_root(vm, host, sc, node) {
         return Ok(Value::FALSE);
     }
     let len = range_node_length(vm, host, node)?;
-    let inside = range_compare_points(vm, host, sc, so, node, 0) <= 0
-        && range_compare_points(vm, host, node, len, ec, eo) <= 0;
+    let inside = if allow_partial {
+        range_compare_points(vm, host, node, 0, ec, eo) < 0
+            && range_compare_points(vm, host, node, len, sc, so) > 0
+    } else {
+        range_compare_points(vm, host, sc, so, node, 0) <= 0
+            && range_compare_points(vm, host, node, len, ec, eo) <= 0
+    };
     Ok(bool_val(inside))
 }
 
@@ -299,7 +559,18 @@ pub(super) fn selection_select_all_children(
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
     let node = unwrap_range_node(vm, host, arg(args, 0))?;
-    let end = range_node_length(vm, host, node)?;
+    if range_node_type(vm, host, node) == 10 {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "InvalidNodeTypeError",
+            "selectAllChildren: doctype is not a valid boundary point node.",
+        ));
+    }
+    if !range_node_in_document(node) {
+        return Ok(Value::UNDEFINED);
+    }
+    let end = range_child_count(node);
     let range = create_range_impl(vm, host)?;
     set_hidden_range_node(vm, host, range, "__ks_start_container", node)?;
     set_hidden(vm, host, range, "__ks_start_offset", Value::from_i32(0))?;
@@ -311,7 +582,7 @@ pub(super) fn selection_select_all_children(
         "__ks_end_offset",
         Value::from_u32(end as u32),
     )?;
-    selection_set_ranges(vm, host, obj, vec![Value::from_object(range)])?;
+    selection_apply_range(vm, host, obj, Value::from_object(range), false)?;
     Ok(Value::UNDEFINED)
 }
 
@@ -322,12 +593,10 @@ pub(super) fn selection_delete_from_document(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let ranges = selection_ranges_array(vm, host, obj)?;
-    if array_len(vm, host, ranges) > 0 {
-        let range = get_element(vm, host, ranges, Value::from_i32(0))?;
-        if let Some(range_id) = range.as_object() {
-            range_collapse(vm, host, Value::from_object(range_id), &[Value::TRUE])?;
-        }
+    if let Some(range) = selection_first_range(vm, host, obj)? {
+        range_collapse(vm, host, Value::from_object(range), &[Value::TRUE])?;
+        let _ = set_hidden(vm, host, obj, "__ks_backward", Value::FALSE);
+        selection_schedule_change(vm, host, obj);
     }
     Ok(Value::UNDEFINED)
 }
@@ -339,15 +608,9 @@ pub(super) fn selection_is_collapsed_getter(
     _: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let ranges = selection_ranges_array(vm, host, obj)?;
-    if array_len(vm, host, ranges) == 0 {
-        return Ok(Value::TRUE);
-    }
-    let range = get_element(vm, host, ranges, Value::from_i32(0))?;
-    let Some(range_id) = range.as_object() else {
+    let Some((sc, so, ec, eo, _)) = selection_first_bounds(vm, host, obj)? else {
         return Ok(Value::TRUE);
     };
-    let (sc, so, ec, eo) = range_bounds(vm, host, range_id)?;
     Ok(bool_val(sc == ec && so == eo))
 }
 
@@ -358,19 +621,30 @@ pub(super) fn selection_type_getter(
     _: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let ranges = selection_ranges_array(vm, host, obj)?;
-    if array_len(vm, host, ranges) == 0 {
-        return Ok(str_value(vm, "None"));
-    }
-    let range = get_element(vm, host, ranges, Value::from_i32(0))?;
-    let Some(range_id) = range.as_object() else {
+    let Some((sc, so, ec, eo, _)) = selection_first_bounds(vm, host, obj)? else {
         return Ok(str_value(vm, "None"));
     };
-    let (sc, so, ec, eo) = range_bounds(vm, host, range_id)?;
     if sc == ec && so == eo {
         Ok(str_value(vm, "Caret"))
     } else {
         Ok(str_value(vm, "Range"))
+    }
+}
+
+pub(super) fn selection_direction_getter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _: &[Value],
+) -> Result<Value, JsError> {
+    let obj = this_obj(this)?;
+    let Some((_, _, _, _, backward)) = selection_first_bounds(vm, host, obj)? else {
+        return Ok(str_value(vm, "none"));
+    };
+    if backward {
+        Ok(str_value(vm, "backward"))
+    } else {
+        Ok(str_value(vm, "forward"))
     }
 }
 
@@ -381,16 +655,10 @@ pub(super) fn selection_anchor_node_getter(
     _: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let ranges = selection_ranges_array(vm, host, obj)?;
-    if array_len(vm, host, ranges) == 0 {
-        return Ok(Value::NULL);
-    }
-    let range = get_element(vm, host, ranges, Value::from_i32(0))?;
-    let Some(range_id) = range.as_object() else {
+    let Some((sc, _, ec, _, backward)) = selection_first_bounds(vm, host, obj)? else {
         return Ok(Value::NULL);
     };
-    let node = get_hidden_range_node(vm, host, range_id, "__ks_start_container")?;
-    Ok(range_node_value(vm, node))
+    Ok(range_node_value(vm, if backward { ec } else { sc }))
 }
 
 pub(super) fn selection_anchor_offset_getter(
@@ -400,17 +668,11 @@ pub(super) fn selection_anchor_offset_getter(
     _: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let ranges = selection_ranges_array(vm, host, obj)?;
-    if array_len(vm, host, ranges) == 0 {
-        return Ok(Value::from_i32(0));
-    }
-    let range = get_element(vm, host, ranges, Value::from_i32(0))?;
-    let Some(range_id) = range.as_object() else {
+    let Some((_, so, _, eo, backward)) = selection_first_bounds(vm, host, obj)? else {
         return Ok(Value::from_i32(0));
     };
-    Ok(Value::from_u32(
-        get_hidden_usize(vm, host, range_id, "__ks_start_offset")? as u32,
-    ))
+    let offset = if backward { eo } else { so };
+    Ok(Value::from_u32(offset as u32))
 }
 
 pub(super) fn selection_focus_node_getter(
@@ -420,16 +682,10 @@ pub(super) fn selection_focus_node_getter(
     _: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let ranges = selection_ranges_array(vm, host, obj)?;
-    if array_len(vm, host, ranges) == 0 {
-        return Ok(Value::NULL);
-    }
-    let range = get_element(vm, host, ranges, Value::from_i32(0))?;
-    let Some(range_id) = range.as_object() else {
+    let Some((sc, _, ec, _, backward)) = selection_first_bounds(vm, host, obj)? else {
         return Ok(Value::NULL);
     };
-    let node = get_hidden_range_node(vm, host, range_id, "__ks_end_container")?;
-    Ok(range_node_value(vm, node))
+    Ok(range_node_value(vm, if backward { sc } else { ec }))
 }
 
 pub(super) fn selection_focus_offset_getter(
@@ -439,17 +695,11 @@ pub(super) fn selection_focus_offset_getter(
     _: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
-    let ranges = selection_ranges_array(vm, host, obj)?;
-    if array_len(vm, host, ranges) == 0 {
-        return Ok(Value::from_i32(0));
-    }
-    let range = get_element(vm, host, ranges, Value::from_i32(0))?;
-    let Some(range_id) = range.as_object() else {
+    let Some((_, so, _, eo, backward)) = selection_first_bounds(vm, host, obj)? else {
         return Ok(Value::from_i32(0));
     };
-    Ok(Value::from_u32(
-        get_hidden_usize(vm, host, range_id, "__ks_end_offset")? as u32,
-    ))
+    let offset = if backward { so } else { eo };
+    Ok(Value::from_u32(offset as u32))
 }
 
 pub(super) fn selection_set_base_and_extent(
@@ -459,34 +709,827 @@ pub(super) fn selection_set_base_and_extent(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let obj = this_obj(this)?;
+    if args.len() < 4 {
+        return Err(type_error(
+            "Failed to execute 'setBaseAndExtent' on 'Selection': 4 arguments required.",
+        ));
+    }
     let anchor = unwrap_range_node(vm, host, arg(args, 0))?;
-    let anchor_offset = range_arg_offset(vm, host, args, 1) as u32;
+    let anchor_offset = range_arg_offset(vm, host, args, 1);
     let focus = unwrap_range_node(vm, host, arg(args, 2))?;
-    let focus_offset = range_arg_offset(vm, host, args, 3) as u32;
-    let (focus, focus_offset) = if range_nodes_same_root(vm, host, anchor, focus) {
-        (focus, focus_offset)
-    } else {
-        (anchor, anchor_offset)
-    };
-    let range = create_range_impl(vm, host)?;
-    set_hidden_range_node(vm, host, range, "__ks_start_container", anchor)?;
-    set_hidden(
-        vm,
-        host,
-        range,
-        "__ks_start_offset",
-        Value::from_u32(anchor_offset),
-    )?;
-    set_hidden_range_node(vm, host, range, "__ks_end_container", focus)?;
-    set_hidden(
-        vm,
-        host,
-        range,
-        "__ks_end_offset",
-        Value::from_u32(focus_offset),
-    )?;
-    selection_set_ranges(vm, host, obj, vec![Value::from_object(range)])?;
+    let focus_offset = range_arg_offset(vm, host, args, 3);
+    let anchor_len = range_node_length(vm, host, anchor)?;
+    let focus_len = range_node_length(vm, host, focus)?;
+    if anchor_offset > anchor_len || focus_offset > focus_len {
+        return Err(throw_dom_exception(
+            vm,
+            host,
+            "IndexSizeError",
+            "setBaseAndExtent: offset is out of bounds.",
+        ));
+    }
+    if !range_node_in_document(anchor) || !range_node_in_document(focus) {
+        return Ok(Value::UNDEFINED);
+    }
+    selection_apply_anchor_focus(vm, host, obj, anchor, anchor_offset, focus, focus_offset)?;
     Ok(Value::UNDEFINED)
+}
+
+const SEL_WHITESPACE_COLLAPSE: u8 = 0;
+const SEL_WHITESPACE_PRESERVE: u8 = 1;
+const SEL_WHITESPACE_PRESERVE_BREAKS: u8 = 2;
+
+#[derive(Clone, Copy)]
+struct TextState {
+    selectable: bool,
+    visible: bool,
+    mode: u8,
+    transform: u8,
+}
+
+impl TextState {
+    fn initial() -> Self {
+        Self {
+            selectable: true,
+            visible: true,
+            mode: SEL_WHITESPACE_COLLAPSE,
+            transform: 0,
+        }
+    }
+}
+
+fn is_element(page: &WavePage, node: NodeId) -> bool {
+    page.node_type(node) == 1
+}
+
+fn is_text(page: &WavePage, node: NodeId) -> bool {
+    page.node_type(node) == 3
+}
+
+fn tag_lower(page: &WavePage, node: NodeId) -> String {
+    page.local_name(node)
+        .map(|name| name.to_string().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn is_html_space(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n' | '\u{c}' | '\r')
+}
+
+fn is_space_unit(unit: u16) -> bool {
+    matches!(unit, 0x20 | 0x09 | 0x0a | 0x0c | 0x0d)
+}
+
+fn units_to_string(units: &[u16]) -> String {
+    String::from_utf16_lossy(units)
+}
+
+fn node_text_units(page: &WavePage, node: NodeId) -> Vec<u16> {
+    page.data(node)
+        .map(|text| text.encode_utf16().collect())
+        .unwrap_or_default()
+}
+
+fn computed_property(cv: &style::properties::ComputedValues, prop: &str) -> String {
+    let Ok(id) = PropertyId::parse_enabled_for_all_content(prop) else {
+        return String::new();
+    };
+    match id.longhand_id() {
+        Some(longhand) => cv.computed_value_to_string(PropertyDeclarationId::Longhand(longhand)),
+        None => match &id {
+            PropertyId::Custom(name) => {
+                cv.computed_value_to_string(PropertyDeclarationId::Custom(name))
+            }
+            _ => String::new(),
+        },
+    }
+}
+
+fn strip_important(value: &str) -> &str {
+    let lower = value.to_ascii_lowercase();
+    if lower.ends_with("!important") {
+        return value[..value.len() - 10].trim();
+    }
+    value.trim()
+}
+
+fn inline_style_value(page: &WavePage, node: NodeId, prop: &str) -> Option<String> {
+    let style_attr = LocalName::from("style");
+    let (_, raw) = page.get_attribute(node, &style_attr)?;
+    for declaration in raw.split(';') {
+        let Some((name, value)) = declaration.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case(prop) {
+            continue;
+        }
+        let value = strip_important(value).to_ascii_lowercase();
+        if !value.is_empty() {
+            return Some(value);
+        }
+    }
+    None
+}
+
+fn style_value(page: &WavePage, node: NodeId, prop: &str) -> String {
+    if let Some(value) = inline_style_value(page, node, prop) {
+        return value;
+    }
+    page.doc
+        .with_computed_style(node, |cv| computed_property(cv, prop))
+        .map(|value| value.trim().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn display_of(page: &WavePage, node: NodeId) -> String {
+    let display = style_value(page, node, "display");
+    if !display.is_empty() {
+        return display;
+    }
+    let tag = tag_lower(page, node);
+    if matches!(
+        tag.as_str(),
+        "script"
+            | "style"
+            | "head"
+            | "template"
+            | "noscript"
+            | "title"
+            | "textarea"
+            | "select"
+            | "option"
+    ) {
+        return "none".to_owned();
+    }
+    if matches!(
+        tag.as_str(),
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "body"
+            | "dd"
+            | "details"
+            | "dialog"
+            | "div"
+            | "dl"
+            | "dt"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "li"
+            | "main"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "section"
+            | "table"
+            | "td"
+            | "th"
+            | "tr"
+            | "ul"
+    ) {
+        return "block".to_owned();
+    }
+    "inline".to_owned()
+}
+
+fn is_block_display(display: &str) -> bool {
+    if display.is_empty() || display == "none" || display == "contents" {
+        return false;
+    }
+    !matches!(
+        display,
+        "inline" | "inline-block" | "inline-flex" | "inline-grid" | "inline-table"
+    )
+}
+
+fn is_atomic_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "audio"
+            | "canvas"
+            | "embed"
+            | "iframe"
+            | "img"
+            | "input"
+            | "meter"
+            | "object"
+            | "progress"
+            | "select"
+            | "textarea"
+            | "video"
+    )
+}
+
+fn is_skipped(page: &WavePage, node: NodeId) -> bool {
+    display_of(page, node) == "none" || style_value(page, node, "content-visibility") == "hidden"
+}
+
+fn is_leaf(page: &WavePage, node: NodeId) -> bool {
+    is_element(page, node) && (is_skipped(page, node) || is_atomic_tag(&tag_lower(page, node)))
+}
+
+fn whitespace_mode(page: &WavePage, node: NodeId, inherited: u8) -> u8 {
+    let value = style_value(page, node, "white-space");
+    if value.is_empty() {
+        return inherited;
+    }
+    match value.as_str() {
+        "pre" | "pre-wrap" | "break-spaces" => SEL_WHITESPACE_PRESERVE,
+        "pre-line" => SEL_WHITESPACE_PRESERVE_BREAKS,
+        _ => SEL_WHITESPACE_COLLAPSE,
+    }
+}
+
+fn transform_flags(value: &str) -> u8 {
+    let mut flags = 0u8;
+    if value.contains("uppercase") {
+        flags |= 1;
+    }
+    if value.contains("lowercase") {
+        flags |= 2;
+    }
+    if value.contains("capitalize") {
+        flags |= 4;
+    }
+    flags
+}
+
+fn state_in_page(page: &WavePage, element: NodeId, outer: TextState) -> TextState {
+    let user_select = style_value(page, element, "user-select");
+    let user_select = if user_select == "auto" {
+        ""
+    } else {
+        user_select.as_str()
+    };
+    let opted = matches!(user_select, "text" | "all" | "contain");
+    let selectable = if user_select == "none" {
+        false
+    } else if opted {
+        true
+    } else {
+        outer.selectable
+    };
+    let visibility = style_value(page, element, "visibility");
+    let visible = visibility.is_empty() || visibility == "visible";
+    let mode = whitespace_mode(page, element, outer.mode);
+    let transform_value = style_value(page, element, "text-transform");
+    let transform = if transform_value.is_empty() {
+        outer.transform
+    } else {
+        transform_flags(&transform_value)
+    };
+    TextState {
+        selectable,
+        visible,
+        mode,
+        transform,
+    }
+}
+
+fn text_state_at(page: &WavePage, node: Option<NodeId>) -> Option<TextState> {
+    let mut ancestors = Vec::new();
+    let mut current = node;
+    while let Some(id) = current {
+        if !is_element(page, id) {
+            break;
+        }
+        ancestors.push(id);
+        current = page.parent_node(id);
+    }
+    ancestors.reverse();
+    let mut state = TextState::initial();
+    for element in ancestors {
+        if is_skipped(page, element) {
+            return None;
+        }
+        state = state_in_page(page, element, state);
+    }
+    Some(state)
+}
+
+fn transform_text(run: &str, transform: u8, before: &str) -> String {
+    if transform & 1 != 0 {
+        return run.to_uppercase();
+    }
+    if transform & 2 != 0 {
+        return run.to_lowercase();
+    }
+    if transform & 4 == 0 {
+        return run.to_owned();
+    }
+    let mut out = String::with_capacity(run.len());
+    let mut previous = before.chars().last();
+    for ch in run.chars() {
+        let word_start = ch.is_alphabetic() && !previous.is_some_and(is_word_char);
+        if word_start {
+            out.extend(ch.to_uppercase());
+        } else {
+            out.push(ch);
+        }
+        previous = Some(ch);
+    }
+    out
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '\'' || ch == '\u{2019}'
+}
+
+fn child_at(page: &WavePage, node: NodeId, index: usize) -> Option<NodeId> {
+    page.child_nodes(node).get(index).copied()
+}
+
+fn edge_child(page: &WavePage, node: NodeId, last: bool) -> Option<NodeId> {
+    if last {
+        page.last_child(node)
+    } else {
+        page.first_child(node)
+    }
+}
+
+fn path_below(page: &WavePage, outer: NodeId, node: NodeId) -> Vec<NodeId> {
+    let mut path = Vec::new();
+    let mut current = node;
+    while current != outer {
+        path.push(current);
+        let Some(parent) = page.parent_node(current) else {
+            break;
+        };
+        current = parent;
+    }
+    path.reverse();
+    path
+}
+
+fn text_beside(page: &WavePage, node: NodeId, forward: bool) -> Option<NodeId> {
+    let mut current = node;
+    loop {
+        let mut next = if forward {
+            page.next_sibling(current)
+        } else {
+            page.prev_sibling(current)
+        };
+        while let Some(candidate) = next {
+            if !is_element(page, candidate) {
+                break;
+            }
+            let display = display_of(page, candidate);
+            let tag = tag_lower(page, candidate);
+            if tag == "br" || is_block_display(&display) {
+                return None;
+            }
+            if display != "none" && is_atomic_tag(&tag) {
+                return Some(candidate);
+            }
+            let child = edge_child(page, candidate, !forward);
+            if display == "none" || child.is_none() {
+                break;
+            }
+            next = child;
+        }
+        let Some(next_node) = next else {
+            let parent = page.parent_node(current)?;
+            if !is_element(page, parent) || is_block_display(&display_of(page, parent)) {
+                return None;
+            }
+            current = parent;
+            continue;
+        };
+        if is_text(page, next_node) {
+            return Some(next_node);
+        }
+        current = next_node;
+    }
+}
+
+fn line_goes_on(page: &WavePage, from: NodeId, offset: usize, forward: bool) -> bool {
+    let mut node = from;
+    let units = node_text_units(page, from);
+    let clamped = offset.min(units.len());
+    let mut text = if forward {
+        units_to_string(&units[clamped..])
+    } else {
+        units_to_string(&units[..clamped])
+    };
+    loop {
+        if is_element(page, node) {
+            return true;
+        }
+        let parent = page.parent_node(node);
+        let mode = text_state_at(page, parent).map(|state| state.mode);
+        if forward && mode == Some(SEL_WHITESPACE_COLLAPSE) {
+            text = text
+                .trim_start_matches(|ch: char| is_html_space(ch))
+                .to_owned();
+        }
+        if forward && mode == Some(SEL_WHITESPACE_PRESERVE_BREAKS) {
+            text = text.trim_start_matches([' ', '\t']).to_owned();
+        }
+        if !text.is_empty() {
+            let ch = if forward {
+                text.chars().next().unwrap_or('\0')
+            } else {
+                text.chars().last().unwrap_or('\0')
+            };
+            let kept = mode == Some(SEL_WHITESPACE_PRESERVE) && ch != '\n';
+            return kept || !is_html_space(ch);
+        }
+        let Some(next) = text_beside(page, node, forward) else {
+            return false;
+        };
+        node = next;
+        text = units_to_string(&node_text_units(page, node));
+    }
+}
+
+struct RenderedText<'a> {
+    page: &'a WavePage,
+    out: String,
+    pending_space: bool,
+    at_line_start: bool,
+    pending_breaks: usize,
+    after_br: bool,
+    after_row: bool,
+    first_space: Option<(NodeId, usize)>,
+    last_text: Option<(NodeId, usize)>,
+    states: HashMap<NodeId, TextState>,
+    root_state: TextState,
+}
+
+impl<'a> RenderedText<'a> {
+    fn new(page: &'a WavePage) -> Self {
+        Self {
+            page,
+            out: String::new(),
+            pending_space: false,
+            at_line_start: true,
+            pending_breaks: 0,
+            after_br: false,
+            after_row: false,
+            first_space: None,
+            last_text: None,
+            states: HashMap::new(),
+            root_state: TextState::initial(),
+        }
+    }
+
+    fn flush_breaks(&mut self) {
+        if self.pending_breaks > 0 {
+            for _ in 0..self.pending_breaks {
+                self.out.push('\n');
+            }
+            self.at_line_start = true;
+        }
+        self.pending_breaks = 0;
+    }
+
+    fn starts_line(&self) -> bool {
+        if !self.out.is_empty() || self.pending_breaks > 0 {
+            return self.at_line_start || self.pending_breaks > 0;
+        }
+        match self.first_space {
+            Some((node, offset)) => !line_goes_on(self.page, node, offset, false),
+            None => true,
+        }
+    }
+
+    fn hold_space(&mut self, node: NodeId, offset: usize) {
+        if !self.pending_space {
+            self.first_space = Some((node, offset));
+        }
+        self.pending_space = true;
+    }
+
+    fn flush_space(&mut self) {
+        if self.pending_space && !self.starts_line() {
+            self.out.push(' ');
+        }
+        self.pending_space = false;
+    }
+
+    fn push(&mut self, text: &str) {
+        self.flush_breaks();
+        self.flush_space();
+        self.out.push_str(text);
+        self.at_line_start = false;
+        self.after_br = false;
+        self.after_row = false;
+    }
+
+    fn newline(&mut self) {
+        self.pending_space = false;
+        self.flush_breaks();
+        self.out.push('\n');
+        self.at_line_start = true;
+        self.after_br = false;
+    }
+
+    fn block_break(&mut self, count: usize) {
+        let had_space = self.pending_space;
+        self.pending_space = false;
+        if self.out.is_empty() && !had_space {
+            return;
+        }
+        let count = if self.after_br {
+            count.saturating_sub(1)
+        } else {
+            count
+        };
+        self.pending_breaks = self.pending_breaks.max(count);
+    }
+
+    fn row_break(&mut self) {
+        self.pending_space = false;
+        self.pending_breaks = self.pending_breaks.max(1);
+    }
+
+    fn cell_break(&mut self) {
+        self.pending_space = false;
+        self.flush_breaks();
+        self.out.push('\t');
+        self.at_line_start = true;
+    }
+
+    fn emit_spaces(&mut self, node: NodeId, offset: usize, run: &str, mode: u8) {
+        if mode == SEL_WHITESPACE_COLLAPSE {
+            self.hold_space(node, offset);
+            return;
+        }
+        let mut chars = run.chars().peekable();
+        let mut index = 0usize;
+        while let Some(ch) = chars.next() {
+            if ch == '\r' && chars.peek() == Some(&'\n') {
+                index += 1;
+                continue;
+            }
+            if ch == '\n' || ch == '\r' {
+                self.newline();
+            } else if mode == SEL_WHITESPACE_PRESERVE {
+                self.push(&ch.to_string());
+            } else {
+                self.hold_space(node, offset + index);
+            }
+            index += 1;
+        }
+    }
+
+    fn emit_text(&mut self, node: NodeId, from: usize, to: usize, state: TextState) {
+        let units = node_text_units(self.page, node);
+        let from = from.min(units.len());
+        let to = to.min(units.len()).max(from);
+        let data = &units[from..to];
+        self.last_text = Some((node, to));
+        if !state.selectable || !state.visible {
+            if !state.selectable || data.iter().any(|&unit| !is_space_unit(unit)) {
+                self.flush_space();
+            }
+            return;
+        }
+        let mut index = 0usize;
+        while index < data.len() {
+            let space = is_space_unit(data[index]);
+            let run_start = index;
+            while index < data.len() && is_space_unit(data[index]) == space {
+                index += 1;
+            }
+            let run = units_to_string(&data[run_start..index]);
+            if space {
+                self.emit_spaces(node, from + run_start, &run, state.mode);
+            } else {
+                self.flush_breaks();
+                self.flush_space();
+                let before = if self.out.is_empty() {
+                    units_to_string(&units[..from + run_start])
+                } else {
+                    self.out.clone()
+                };
+                let text = transform_text(&run, state.transform, &before);
+                self.push(&text);
+            }
+        }
+    }
+
+    fn state_in(&self, parent: Option<NodeId>) -> TextState {
+        parent
+            .and_then(|id| self.states.get(&id).copied())
+            .unwrap_or(self.root_state)
+    }
+
+    fn has_cell_before(&self, cell: NodeId) -> bool {
+        let mut current = self.page.prev_sibling(cell);
+        while let Some(node) = current {
+            if is_element(self.page, node) && display_of(self.page, node) == "table-cell" {
+                return true;
+            }
+            current = self.page.prev_sibling(node);
+        }
+        false
+    }
+
+    fn enter_block(&mut self, element: NodeId, display: &str) {
+        if !is_block_display(display) {
+            return;
+        }
+        let count = if tag_lower(self.page, element) == "pre" {
+            2
+        } else {
+            1
+        };
+        self.block_break(count);
+    }
+
+    fn enter(&mut self, element: NodeId) -> bool {
+        if is_skipped(self.page, element) {
+            return false;
+        }
+        let outer = self.state_in(self.page.parent_node(element));
+        let inner = state_in_page(self.page, element, outer);
+        self.states.insert(element, inner);
+        let tag = tag_lower(self.page, element);
+        if is_atomic_tag(&tag) {
+            if !inner.visible {
+                return false;
+            }
+            self.flush_space();
+            self.at_line_start = false;
+            return false;
+        }
+        if outer.selectable && tag == "br" {
+            self.newline();
+            self.after_br = true;
+        }
+        let display = display_of(self.page, element);
+        if display == "table-row" {
+            self.row_break();
+        } else if display != "table-cell" {
+            self.enter_block(element, &display);
+        } else if self.has_cell_before(element) {
+            self.cell_break();
+        }
+        true
+    }
+
+    fn leave(&mut self, element: NodeId) {
+        if !is_element(self.page, element) {
+            return;
+        }
+        let display = display_of(self.page, element);
+        if display == "table-row" {
+            self.row_break();
+            self.after_row = true;
+        } else if display != "table-cell" && is_block_display(&display) {
+            let tag = tag_lower(self.page, element);
+            let count = if tag == "p" || tag == "pre" { 2 } else { 1 };
+            self.block_break(count);
+        }
+    }
+
+    fn finish(mut self) -> String {
+        if self.after_row {
+            self.flush_breaks();
+        }
+        let ends = if self.pending_space && self.pending_breaks == 0 {
+            self.last_text
+        } else {
+            None
+        };
+        if let Some((node, offset)) = ends
+            && line_goes_on(self.page, node, offset, true)
+        {
+            self.flush_space();
+        }
+        self.out
+    }
+
+    fn render(mut self, sn: NodeId, so: usize, en: NodeId, eo: usize) -> String {
+        if sn == en && so == eo {
+            return String::new();
+        }
+        let Some(ca) = range_common_ancestor_light(self.page, sn, en) else {
+            return String::new();
+        };
+        let root_source = if is_text(self.page, ca) {
+            self.page.parent_node(ca)
+        } else {
+            Some(ca)
+        };
+        let Some(root_state) = text_state_at(self.page, root_source) else {
+            return String::new();
+        };
+        self.root_state = root_state;
+        if is_text(self.page, ca) {
+            self.emit_text(ca, so, eo, root_state);
+            return self.finish();
+        }
+        self.states.insert(ca, root_state);
+        let path_to_start = path_below(self.page, ca, sn);
+        let path_to_end = path_below(self.page, ca, en);
+        let start_leaf = path_to_start
+            .iter()
+            .copied()
+            .find(|&node| is_leaf(self.page, node));
+        let end_leaf = path_to_end
+            .iter()
+            .copied()
+            .find(|&node| is_leaf(self.page, node));
+        let start_child = if is_text(self.page, sn) {
+            Some(sn)
+        } else {
+            child_at(self.page, sn, so)
+        };
+        if start_leaf.is_some() && start_leaf == end_leaf {
+            return String::new();
+        }
+        if sn == ca && start_child.is_none() {
+            return String::new();
+        }
+        for &element in &path_to_start {
+            if Some(element) == start_leaf {
+                break;
+            }
+            if is_element(self.page, element) {
+                let parent = self.page.parent_node(element);
+                let outer = self.state_in(parent);
+                let state = state_in_page(self.page, element, outer);
+                self.states.insert(element, state);
+            }
+        }
+        let stop_before = end_leaf.or_else(|| {
+            if is_text(self.page, en) {
+                None
+            } else {
+                child_at(self.page, en, eo)
+            }
+        });
+        let stop_after = if en == ca { None } else { Some(en) };
+
+        let mut node = start_leaf.or(start_child).unwrap_or(sn);
+        let mut is_passed = start_leaf.is_some() || start_child.is_none();
+        loop {
+            if !is_passed {
+                if stop_before == Some(node) {
+                    break;
+                }
+                let child = if is_element(self.page, node) && self.enter(node) {
+                    edge_child(self.page, node, false)
+                } else {
+                    None
+                };
+                if let Some(child) = child {
+                    node = child;
+                    continue;
+                }
+                if is_text(self.page, node) {
+                    let to = if node == en {
+                        eo
+                    } else {
+                        node_text_units(self.page, node).len()
+                    };
+                    let from = if node == sn { so } else { 0 };
+                    let state = self.state_in(self.page.parent_node(node));
+                    self.emit_text(node, from, to, state);
+                } else if !is_leaf(self.page, node) {
+                    self.leave(node);
+                }
+            }
+            if stop_after == Some(node) {
+                break;
+            }
+            let next = self.page.next_sibling(node);
+            is_passed = next.is_none();
+            if let Some(next) = next {
+                node = next;
+                continue;
+            }
+            let Some(parent) = self.page.parent_node(node) else {
+                break;
+            };
+            if parent == ca {
+                break;
+            }
+            self.leave(parent);
+            node = parent;
+        }
+        self.finish()
+    }
+}
+
+fn rendered_range_text(page: &WavePage, sn: NodeId, so: usize, en: NodeId, eo: usize) -> String {
+    RenderedText::new(page).render(sn, so, en, eo)
 }
 
 pub(super) fn selection_modify(
@@ -495,6 +1538,44 @@ pub(super) fn selection_modify(
     _this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
+    Ok(Value::UNDEFINED)
+}
+
+fn document_onselectionchange_get(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(node) = WaveWindState::unwrap_node(vm, this) else {
+        return Ok(Value::NULL);
+    };
+    let atom = vm.intern("selectionchange");
+    Ok(with_state(|s| {
+        s.events.get_inline_handler(TargetKey::Node(node), atom)
+    }))
+}
+
+fn document_onselectionchange_set(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(node) = WaveWindState::unwrap_node(vm, this) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let value = arg(args, 0);
+    let handler = if is_callable(vm, value) {
+        value
+    } else {
+        Value::NULL
+    };
+    let atom = vm.intern("selectionchange");
+    with_state_mut(|s| {
+        s.events
+            .set_inline_handler(TargetKey::Node(node), atom, handler)
+    });
     Ok(Value::UNDEFINED)
 }
 
@@ -508,9 +1589,12 @@ wind_interface! {
     fn install_selection_proto(vm, host, proto) {
         readonly "rangeCount" => selection_range_count_getter;
         method "addRange" => selection_add_range;
+        method "removeRange" => selection_remove_range;
         method "removeAllRanges" => selection_remove_all_ranges;
+        method "empty" => selection_remove_all_ranges;
         method "getRangeAt" => selection_get_range_at;
         method "collapse" => selection_collapse;
+        method "setPosition" => selection_set_position;
         method "collapseToStart" => selection_collapse_to_start;
         method "collapseToEnd" => selection_collapse_to_end;
         method "extend" => selection_extend;
@@ -520,6 +1604,7 @@ wind_interface! {
         method "deleteFromDocument" => selection_delete_from_document;
         readonly "isCollapsed" => selection_is_collapsed_getter;
         readonly "type" => selection_type_getter;
+        readonly "direction" => selection_direction_getter;
         readonly "anchorNode" => selection_anchor_node_getter;
         readonly "anchorOffset" => selection_anchor_offset_getter;
         readonly "focusNode" => selection_focus_node_getter;
@@ -536,4 +1621,14 @@ pub(super) fn install_selection(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let tag = str_value(vm, "Selection");
     install_symbol_data(vm, host, proto, "toStringTag", tag);
     install_selection_proto(vm, host, proto);
+    if let Ok(Some(doc_proto)) = proto_of_global(vm, host, "Document") {
+        install_accessor(
+            vm,
+            host,
+            doc_proto,
+            "onselectionchange",
+            Some(document_onselectionchange_get),
+            Some(document_onselectionchange_set),
+        );
+    }
 }

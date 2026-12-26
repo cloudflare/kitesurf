@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use markup5ever::LocalName;
 use rustc_hash::FxHashMap;
+use style::properties::{PropertyDeclarationId, PropertyId};
 use wave_dom::element::ReplacedData;
 use wave_dom::{Damage, NodeId};
 use wave_layout::geometry::PhysicalRect;
@@ -23,7 +24,7 @@ use wind::vm::{Vm, get_element, set_element};
 use crate::dom_bindings::helpers::{
     arg, arg_f64, arg_str, ctor_illegal, declare_hidden_proto, element_tag, f64_of, get_internal,
     get_prop, global_value, hidden_proto, install_to_string_tag, make_plain_object,
-    make_plain_object_with_proto, set_internal, str_of, str_value, throw_dom_exception,
+    make_plain_object_with_proto, set_internal, str_of, str_value, throw_dom_exception, try_str_of,
 };
 use crate::state::{
     WaveWindState, install_ctor, install_method, make_js_array, make_proto, type_error, with_state,
@@ -288,32 +289,189 @@ fn parse_hex_color(hex: &str) -> Option<Rgba8> {
     }
 }
 
-fn parse_rgb_channel(token: &str) -> Option<f64> {
-    if let Some(percent) = token.strip_suffix('%') {
-        let value = percent.trim().parse::<f64>().ok()?;
-        return Some((value * 2.55).clamp(0.0, 255.0));
-    }
-    Some(token.parse::<f64>().ok()?.clamp(0.0, 255.0))
+#[derive(Clone, Debug)]
+struct ParsedColor {
+    r: f64,
+    g: f64,
+    b: f64,
+    a: f64,
+    color_fn: bool,
 }
 
-fn parse_alpha_token(token: &str) -> Option<f64> {
-    if let Some(percent) = token.strip_suffix('%') {
-        let value = percent.trim().parse::<f64>().ok()?;
-        return Some((value / 100.0).clamp(0.0, 1.0));
+impl ParsedColor {
+    fn black() -> Self {
+        Self {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+            color_fn: false,
+        }
     }
-    Some(token.parse::<f64>().ok()?.clamp(0.0, 1.0))
+
+    fn from_rgba8(color: Rgba8) -> Self {
+        Self {
+            r: f64::from(color.0[0]) / 255.0,
+            g: f64::from(color.0[1]) / 255.0,
+            b: f64::from(color.0[2]) / 255.0,
+            a: f64::from(color.0[3]) / 255.0,
+            color_fn: false,
+        }
+    }
+
+    fn from_srgb(r: f64, g: f64, b: f64, a: f64, color_fn: bool) -> Self {
+        Self {
+            r: r.clamp(0.0, 1.0),
+            g: g.clamp(0.0, 1.0),
+            b: b.clamp(0.0, 1.0),
+            a: a.clamp(0.0, 1.0),
+            color_fn,
+        }
+    }
+
+    fn to_rgba8(&self) -> Rgba8 {
+        let channel = |value: f64| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+        Rgba8::new(
+            channel(self.r),
+            channel(self.g),
+            channel(self.b),
+            channel(self.a),
+        )
+    }
+
+    fn serialize(&self) -> String {
+        if self.color_fn {
+            let mut out = format!(
+                "color(srgb {} {} {}",
+                format_decimal(self.r),
+                format_decimal(self.g),
+                format_decimal(self.b)
+            );
+            if self.a < 1.0 {
+                out.push_str(" / ");
+                out.push_str(&format_decimal(self.a));
+            }
+            out.push(')');
+            return out;
+        }
+        let color = self.to_rgba8();
+        if color.0[3] == 255 {
+            format!("#{:02x}{:02x}{:02x}", color.0[0], color.0[1], color.0[2])
+        } else {
+            format!(
+                "rgba({}, {}, {}, {})",
+                color.0[0],
+                color.0[1],
+                color.0[2],
+                format_legacy_alpha(color.0[3])
+            )
+        }
+    }
 }
 
-fn parse_ratio_token(token: &str) -> Option<f64> {
-    if let Some(percent) = token.strip_suffix('%') {
-        let value = percent.trim().parse::<f64>().ok()?;
-        return Some((value / 100.0).clamp(0.0, 1.0));
+fn format_decimal(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_owned();
     }
-    Some((token.parse::<f64>().ok()? / 100.0).clamp(0.0, 1.0))
+    format!("{value}")
 }
 
-fn parse_hue_token(token: &str) -> Option<f64> {
-    let lower = token.to_ascii_lowercase();
+fn format_legacy_alpha(alpha: u8) -> String {
+    for percent in 0..=100u32 {
+        let rounded = (f64::from(percent) * 2.55 + 0.5).floor() as u8;
+        if rounded != alpha {
+            continue;
+        }
+        if percent == 0 {
+            return "0".to_owned();
+        }
+        let digits = format!("{percent:02}");
+        let trimmed = digits.trim_end_matches('0');
+        return format!("0.{trimmed}");
+    }
+    let scaled = (f64::from(alpha) / 0.255 + 0.5).floor() as u32;
+    format!("0.{scaled:03}").trim_end_matches('0').to_owned()
+}
+
+fn parse_css_number(token: &str) -> Option<f64> {
+    let text = token.trim();
+    let bytes = text.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut index = 0usize;
+    if matches!(bytes[index], b'+' | b'-') {
+        index += 1;
+    }
+    let mut digits = 0usize;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        index += 1;
+        digits += 1;
+    }
+    if index < bytes.len() && bytes[index] == b'.' {
+        index += 1;
+        let frac_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+            digits += 1;
+        }
+        if index == frac_start {
+            return None;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    if index < bytes.len() && matches!(bytes[index], b'e' | b'E') {
+        index += 1;
+        if index < bytes.len() && matches!(bytes[index], b'+' | b'-') {
+            index += 1;
+        }
+        let exp_start = index;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            index += 1;
+        }
+        if index == exp_start {
+            return None;
+        }
+    }
+    if index != bytes.len() {
+        return None;
+    }
+    text.parse::<f64>().ok()
+}
+
+fn parse_number_percent(token: &str) -> Option<(f64, bool)> {
+    let text = token.trim();
+    if let Some(number) = text.strip_suffix('%') {
+        return Some((parse_css_number(number)?, true));
+    }
+    Some((parse_css_number(text)?, false))
+}
+
+fn parse_alpha_value(token: &str) -> Option<f64> {
+    let (value, percent) = parse_number_percent(token)?;
+    let normalized = if percent { value / 100.0 } else { value };
+    Some(normalized.clamp(0.0, 1.0))
+}
+
+fn parse_rgb_component(token: &str) -> Option<(f64, bool)> {
+    let (value, percent) = parse_number_percent(token)?;
+    let normalized = if percent {
+        value / 100.0
+    } else {
+        value / 255.0
+    };
+    Some((normalized, percent))
+}
+
+fn parse_color_channel(token: &str) -> Option<f64> {
+    let (value, percent) = parse_number_percent(token)?;
+    Some(if percent { value / 100.0 } else { value })
+}
+
+fn parse_hue_value(token: &str) -> Option<f64> {
+    let lower = token.trim().to_ascii_lowercase();
     let (number, factor) = if let Some(v) = lower.strip_suffix("deg") {
         (v, 1.0)
     } else if let Some(v) = lower.strip_suffix("grad") {
@@ -325,16 +483,24 @@ fn parse_hue_token(token: &str) -> Option<f64> {
     } else {
         (lower.as_str(), 1.0)
     };
-    Some(number.parse::<f64>().ok()? * factor)
+    Some(parse_css_number(number)? * factor)
 }
 
-fn hsl_to_rgb(hue: f64, sat: f64, light: f64) -> [u8; 3] {
-    let h = hue.rem_euclid(360.0) / 360.0;
+fn parse_ratio_value(token: &str) -> Option<f64> {
+    let (value, _) = parse_number_percent(token)?;
+    Some((value / 100.0).clamp(0.0, 1.0))
+}
+
+fn hsl_to_rgb(hue: f64, sat: f64, light: f64) -> [f64; 3] {
+    let h = if hue.is_finite() {
+        hue.rem_euclid(360.0) / 360.0
+    } else {
+        0.0
+    };
     let s = sat.clamp(0.0, 1.0);
     let l = light.clamp(0.0, 1.0);
     if s == 0.0 {
-        let v = (l * 255.0).round() as u8;
-        return [v, v, v];
+        return [l, l, l];
     }
     let q = if l < 0.5 {
         l * (1.0 + s)
@@ -360,10 +526,7 @@ fn hsl_to_rgb(hue: f64, sat: f64, light: f64) -> [u8; 3] {
         }
         p
     };
-    let r = (channel(h + 1.0 / 3.0) * 255.0).round() as u8;
-    let g = (channel(h) * 255.0).round() as u8;
-    let b = (channel(h - 1.0 / 3.0) * 255.0).round() as u8;
-    [r, g, b]
+    [channel(h + 1.0 / 3.0), channel(h), channel(h - 1.0 / 3.0)]
 }
 
 fn named_color(name: &str) -> Option<Rgba8> {
@@ -429,47 +592,394 @@ fn named_color(name: &str) -> Option<Rgba8> {
     }
 }
 
-fn parse_css_color(input: &str) -> Option<Rgba8> {
+fn system_color(name: &str) -> Option<Rgba8> {
+    let (r, g, b, a): (u8, u8, u8, u8) = match name {
+        "canvas" | "field" | "appworkspace" | "background" | "inactivecaption"
+        | "infobackground" | "menu" | "scrollbar" | "window" => (255, 255, 255, 255),
+        "canvastext" | "buttontext" | "buttonborder" | "fieldtext" | "highlighttext"
+        | "selecteditemtext" | "marktext" | "activeborder" | "captiontext" | "inactiveborder"
+        | "infotext" | "menutext" | "threeddarkshadow" | "threedhighlight"
+        | "threedlightshadow" | "threedshadow" | "windowframe" | "windowtext" => (0, 0, 0, 255),
+        "linktext" => (0, 0, 238, 255),
+        "visitedtext" => (85, 26, 139, 255),
+        "activetext" => (255, 0, 0, 255),
+        "buttonface" | "buttonhighlight" | "buttonshadow" | "threedface" => (239, 239, 239, 255),
+        "highlight" => (128, 188, 254, 153),
+        "selecteditem" => (179, 215, 255, 255),
+        "mark" => (255, 255, 0, 255),
+        "graytext" | "inactivecaptiontext" => (128, 128, 128, 255),
+        "accentcolor" => (0, 117, 255, 255),
+        "accentcolortext" => (255, 255, 255, 255),
+        _ => return None,
+    };
+    Some(Rgba8::new(r, g, b, a))
+}
+
+fn strip_close_paren(rest: &str) -> &str {
+    rest.strip_suffix(')').unwrap_or(rest)
+}
+
+fn split_legacy_args(inner: &str) -> Option<Vec<&str>> {
+    if inner.contains('/') {
+        return None;
+    }
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    if parts.len() != 3 && parts.len() != 4 {
+        return None;
+    }
+    if parts.iter().any(|part| part.is_empty()) {
+        return None;
+    }
+    Some(parts)
+}
+
+fn split_modern_args(inner: &str) -> Option<([&str; 3], Option<&str>)> {
+    if inner.contains(',') {
+        return None;
+    }
+    let mut parts = inner.split('/');
+    let channels = parts.next()?.trim();
+    let alpha_part = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let channel_tokens: Vec<&str> = channels.split_whitespace().collect();
+    if channel_tokens.len() != 3 {
+        return None;
+    }
+    let alpha = match alpha_part {
+        Some(part) => {
+            let token = part.trim();
+            if token.is_empty() || token.split_whitespace().count() != 1 {
+                return None;
+            }
+            Some(token)
+        }
+        None => None,
+    };
+    Some((
+        [channel_tokens[0], channel_tokens[1], channel_tokens[2]],
+        alpha,
+    ))
+}
+
+fn split_slash(input: &str) -> Option<(&str, Option<&str>)> {
+    let mut parts = input.split('/');
+    let channels = parts.next()?.trim();
+    let alpha_part = parts.next();
+    if parts.next().is_some() {
+        return None;
+    }
+    let alpha = match alpha_part {
+        Some(part) => {
+            let token = part.trim();
+            if token.is_empty() || token.split_whitespace().count() != 1 {
+                return None;
+            }
+            Some(token)
+        }
+        None => None,
+    };
+    Some((channels, alpha))
+}
+
+fn take_top_token(input: &str) -> Option<(&str, &str)> {
+    let mut depth = 0usize;
+    let mut split_at = input.len();
+    for (index, ch) in input.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            c if c.is_whitespace() && depth == 0 => {
+                split_at = index;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let token = input[..split_at].trim();
+    if token.is_empty() {
+        return None;
+    }
+    Some((token, input[split_at..].trim_start()))
+}
+
+fn split_top_level(input: &str, delimiter: char) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    for (index, ch) in input.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            c if c == delimiter && depth == 0 => {
+                out.push(&input[start..index]);
+                start = index + ch.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    out.push(&input[start..]);
+    out
+}
+
+fn parse_rgb_legacy(body: &str) -> Option<ParsedColor> {
+    let parts = split_legacy_args(body)?;
+    let mut channels = [0.0; 3];
+    let mut percent: Option<bool> = None;
+    for (index, slot) in channels.iter_mut().enumerate() {
+        let (value, is_percent) = parse_rgb_component(parts[index])?;
+        if percent.is_some_and(|kind| kind != is_percent) {
+            return None;
+        }
+        percent = Some(is_percent);
+        *slot = value;
+    }
+    let alpha = match parts.get(3) {
+        Some(token) => parse_alpha_value(token)?,
+        None => 1.0,
+    };
+    Some(ParsedColor::from_srgb(
+        channels[0],
+        channels[1],
+        channels[2],
+        alpha,
+        false,
+    ))
+}
+
+fn parse_rgb_modern(body: &str) -> Option<ParsedColor> {
+    let (tokens, alpha_token) = split_modern_args(body)?;
+    let mut channels = [0.0; 3];
+    for (index, slot) in channels.iter_mut().enumerate() {
+        let (value, _) = parse_rgb_component(tokens[index])?;
+        *slot = value;
+    }
+    let alpha = match alpha_token {
+        Some(token) => parse_alpha_value(token)?,
+        None => 1.0,
+    };
+    Some(ParsedColor::from_srgb(
+        channels[0],
+        channels[1],
+        channels[2],
+        alpha,
+        false,
+    ))
+}
+
+fn parse_relative_rgb_channel(token: &str, origin: &ParsedColor) -> Option<f64> {
+    match token {
+        "r" => return Some(origin.r),
+        "g" => return Some(origin.g),
+        "b" => return Some(origin.b),
+        "alpha" => return Some(origin.a),
+        _ => {}
+    }
+    let (value, percent) = parse_number_percent(token)?;
+    Some(if percent {
+        value / 100.0
+    } else {
+        value / 255.0
+    })
+}
+
+fn parse_relative_color_channel(token: &str, origin: &ParsedColor) -> Option<f64> {
+    match token {
+        "r" => return Some(origin.r),
+        "g" => return Some(origin.g),
+        "b" => return Some(origin.b),
+        "alpha" => return Some(origin.a),
+        _ => {}
+    }
+    parse_color_channel(token)
+}
+
+fn parse_relative_alpha(token: &str, origin: &ParsedColor) -> Option<f64> {
+    match token {
+        "alpha" => return Some(origin.a),
+        "r" => return Some(origin.r),
+        "g" => return Some(origin.g),
+        "b" => return Some(origin.b),
+        _ => {}
+    }
+    parse_alpha_value(token)
+}
+
+fn parse_rgb_relative(tail: &str, current: &ParsedColor) -> Option<ParsedColor> {
+    let (origin_token, rest) = take_top_token(tail)?;
+    let origin = parse_css_color_parsed(origin_token, current)?;
+    let (channels, alpha_token) = split_slash(rest)?;
+    let tokens: Vec<&str> = channels.split_whitespace().collect();
+    if tokens.len() != 3 {
+        return None;
+    }
+    let mut out = [0.0; 3];
+    for (index, token) in tokens.iter().enumerate() {
+        out[index] = parse_relative_rgb_channel(token, &origin)?;
+    }
+    let alpha = match alpha_token {
+        Some(token) => parse_relative_alpha(token, &origin)?,
+        None => origin.a,
+    };
+    Some(ParsedColor::from_srgb(out[0], out[1], out[2], alpha, true))
+}
+
+fn parse_rgb_color(inner: &str, current: &ParsedColor) -> Option<ParsedColor> {
+    let body = inner.trim();
+    if let Some(rest) = body.strip_prefix("from")
+        && rest.chars().next().is_some_and(char::is_whitespace)
+    {
+        return parse_rgb_relative(rest.trim_start(), current);
+    }
+    if body.contains(',') {
+        return parse_rgb_legacy(body);
+    }
+    parse_rgb_modern(body)
+}
+
+fn parse_hsl_color(inner: &str) -> Option<ParsedColor> {
+    let body = inner.trim();
+    let (hue_token, sat_token, light_token, alpha_token) = if body.contains(',') {
+        let parts = split_legacy_args(body)?;
+        (parts[0], parts[1], parts[2], parts.get(3).copied())
+    } else {
+        let (tokens, alpha) = split_modern_args(body)?;
+        (tokens[0], tokens[1], tokens[2], alpha)
+    };
+    let hue = parse_hue_value(hue_token)?;
+    let sat = parse_ratio_value(sat_token)?;
+    let light = parse_ratio_value(light_token)?;
+    let alpha = match alpha_token {
+        Some(token) => parse_alpha_value(token)?,
+        None => 1.0,
+    };
+    let [r, g, b] = hsl_to_rgb(hue, sat, light);
+    Some(ParsedColor::from_srgb(r, g, b, alpha, false))
+}
+
+fn parse_color_function(inner: &str, current: &ParsedColor) -> Option<ParsedColor> {
+    let body = inner.trim();
+    if let Some(after_from) = body.strip_prefix("from")
+        && after_from.chars().next().is_some_and(char::is_whitespace)
+    {
+        let (origin_token, rest) = take_top_token(after_from.trim_start())?;
+        let origin = parse_css_color_parsed(origin_token, current)?;
+        let (channels, alpha_token) = split_slash(rest)?;
+        let tokens: Vec<&str> = channels.split_whitespace().collect();
+        if tokens.len() != 4 || tokens[0] != "srgb" {
+            return None;
+        }
+        let mut out = [0.0; 3];
+        for (index, token) in tokens[1..].iter().enumerate() {
+            out[index] = parse_relative_color_channel(token, &origin)?;
+        }
+        let alpha = match alpha_token {
+            Some(token) => parse_relative_alpha(token, &origin)?,
+            None => origin.a,
+        };
+        return Some(ParsedColor::from_srgb(out[0], out[1], out[2], alpha, true));
+    }
+    let (channels, alpha_token) = split_slash(body)?;
+    let tokens: Vec<&str> = channels.split_whitespace().collect();
+    if tokens.len() != 4 || tokens[0] != "srgb" {
+        return None;
+    }
+    let mut out = [0.0; 3];
+    for (index, token) in tokens[1..].iter().enumerate() {
+        out[index] = parse_color_channel(token)?;
+    }
+    let alpha = match alpha_token {
+        Some(token) => parse_alpha_value(token)?,
+        None => 1.0,
+    };
+    Some(ParsedColor::from_srgb(out[0], out[1], out[2], alpha, true))
+}
+
+fn parse_color_mix_part(part: &str, current: &ParsedColor) -> Option<(ParsedColor, Option<f64>)> {
+    let (color_token, rest) = take_top_token(part.trim())?;
+    let color = parse_css_color_parsed(color_token, current)?;
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return Some((color, None));
+    }
+    let (percent_token, tail) = take_top_token(rest)?;
+    if !tail.trim().is_empty() {
+        return None;
+    }
+    let percent = percent_token.strip_suffix('%')?;
+    Some((color, Some(parse_css_number(percent)?)))
+}
+
+fn parse_color_mix(inner: &str, current: &ParsedColor) -> Option<ParsedColor> {
+    let parts = split_top_level(inner, ',');
+    if parts.len() != 3 {
+        return None;
+    }
+    let method: Vec<&str> = parts[0].split_whitespace().collect();
+    if method.len() != 2 || method[0] != "in" || method[1] != "srgb" {
+        return None;
+    }
+    let (first, first_percent) = parse_color_mix_part(parts[1], current)?;
+    let (second, second_percent) = parse_color_mix_part(parts[2], current)?;
+    let (weight_first, weight_second) = match (first_percent, second_percent) {
+        (None, None) => (0.5, 0.5),
+        (Some(percent), None) => (percent / 100.0, 1.0 - percent / 100.0),
+        (None, Some(percent)) => (1.0 - percent / 100.0, percent / 100.0),
+        (Some(a), Some(b)) => {
+            let total = a + b;
+            if total <= 0.0 {
+                return None;
+            }
+            (a / total, b / total)
+        }
+    };
+    let mix = |a: f64, b: f64| a * weight_first + b * weight_second;
+    Some(ParsedColor::from_srgb(
+        mix(first.r, second.r),
+        mix(first.g, second.g),
+        mix(first.b, second.b),
+        mix(first.a, second.a),
+        true,
+    ))
+}
+
+fn parse_css_color_parsed(input: &str, current: &ParsedColor) -> Option<ParsedColor> {
     let text = input.trim().to_ascii_lowercase();
     if text.is_empty() {
         return None;
     }
     if let Some(hex) = text.strip_prefix('#') {
-        return parse_hex_color(hex);
+        return parse_hex_color(hex).map(ParsedColor::from_rgba8);
     }
-    let (kind, inner) = if let Some(rest) = text.strip_prefix("rgba(") {
-        ("rgba", rest.strip_suffix(')')?)
-    } else if let Some(rest) = text.strip_prefix("rgb(") {
-        ("rgba", rest.strip_suffix(')')?)
-    } else if let Some(rest) = text.strip_prefix("hsla(") {
-        ("hsla", rest.strip_suffix(')')?)
-    } else if let Some(rest) = text.strip_prefix("hsl(") {
-        ("hsla", rest.strip_suffix(')')?)
-    } else {
-        return named_color(&text);
-    };
-    let tokens: Vec<&str> = inner
-        .split(|c: char| c.is_whitespace() || c == ',' || c == '/')
-        .filter(|token| !token.is_empty())
-        .collect();
-    if tokens.len() < 3 || tokens.len() > 4 {
-        return None;
+    if text == "currentcolor" {
+        return Some(current.clone());
     }
-    let alpha = match tokens.get(3) {
-        Some(token) => (parse_alpha_token(token)? * 255.0).round() as u8,
-        None => 255,
-    };
-    if kind == "rgba" {
-        let r = parse_rgb_channel(tokens[0])?.round() as u8;
-        let g = parse_rgb_channel(tokens[1])?.round() as u8;
-        let b = parse_rgb_channel(tokens[2])?.round() as u8;
-        return Some(Rgba8::new(r, g, b, alpha));
+    if let Some(color) = named_color(&text) {
+        return Some(ParsedColor::from_rgba8(color));
     }
-    let hue = parse_hue_token(tokens[0])?;
-    let sat = parse_ratio_token(tokens[1])?;
-    let light = parse_ratio_token(tokens[2])?;
-    let [r, g, b] = hsl_to_rgb(hue, sat, light);
-    Some(Rgba8::new(r, g, b, alpha))
+    if let Some(color) = system_color(&text) {
+        return Some(ParsedColor::from_rgba8(color));
+    }
+    if let Some(rest) = text.strip_prefix("rgba(") {
+        return parse_rgb_color(strip_close_paren(rest), current);
+    }
+    if let Some(rest) = text.strip_prefix("rgb(") {
+        return parse_rgb_color(strip_close_paren(rest), current);
+    }
+    if let Some(rest) = text.strip_prefix("hsla(") {
+        return parse_hsl_color(strip_close_paren(rest));
+    }
+    if let Some(rest) = text.strip_prefix("hsl(") {
+        return parse_hsl_color(strip_close_paren(rest));
+    }
+    if let Some(rest) = text.strip_prefix("color(") {
+        return parse_color_function(strip_close_paren(rest), current);
+    }
+    if let Some(rest) = text.strip_prefix("color-mix(") {
+        return parse_color_mix(strip_close_paren(rest), current);
+    }
+    None
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -647,12 +1157,18 @@ enum GradientKind {
         y1: f64,
         r1: f64,
     },
+    Conic {
+        center_x: f64,
+        center_y: f64,
+        start_angle: f64,
+    },
 }
 
 #[derive(Clone, Debug)]
 struct GradientData {
     kind: GradientKind,
     stops: Vec<GradientStop>,
+    oklab: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -677,6 +1193,7 @@ enum CanvasPaint {
         x1: f64,
         y1: f64,
         stops: Vec<GradientStop>,
+        oklab: bool,
     },
     Radial {
         x0: f64,
@@ -686,6 +1203,14 @@ enum CanvasPaint {
         y1: f64,
         r1: f64,
         stops: Vec<GradientStop>,
+        oklab: bool,
+    },
+    Conic {
+        center_x: f64,
+        center_y: f64,
+        start_angle: f64,
+        stops: Vec<GradientStop>,
+        oklab: bool,
     },
     Pattern {
         source: PatternSource,
@@ -1770,6 +2295,7 @@ fn resolve_paint(style: &StyleSpec) -> CanvasPaint {
                     x1,
                     y1,
                     stops: data.stops,
+                    oklab: data.oklab,
                 },
                 GradientKind::Radial {
                     x0,
@@ -1786,6 +2312,18 @@ fn resolve_paint(style: &StyleSpec) -> CanvasPaint {
                     y1,
                     r1,
                     stops: data.stops,
+                    oklab: data.oklab,
+                },
+                GradientKind::Conic {
+                    center_x,
+                    center_y,
+                    start_angle,
+                } => CanvasPaint::Conic {
+                    center_x,
+                    center_y,
+                    start_angle,
+                    stops: data.stops,
+                    oklab: data.oklab,
                 },
             }
         }),
@@ -2127,7 +2665,9 @@ fn bounds_rect(path: &CanvasPath) -> Option<PhysicalRect> {
 fn primary_color(paint: &CanvasPaint, alpha: f32) -> Rgba8 {
     match paint {
         CanvasPaint::Color(color) => color.with_opacity(alpha),
-        CanvasPaint::Linear { stops, .. } | CanvasPaint::Radial { stops, .. } => stops
+        CanvasPaint::Linear { stops, .. }
+        | CanvasPaint::Radial { stops, .. }
+        | CanvasPaint::Conic { stops, .. } => stops
             .first()
             .map_or(Rgba8::TRANSPARENT, |stop| stop.color.with_opacity(alpha)),
         CanvasPaint::Pattern { color, .. } => color.with_opacity(alpha),
@@ -2160,8 +2700,9 @@ fn replay_paint_fill(
             x1,
             y1,
             stops,
+            ..
         } => {
-            if stops.is_empty() {
+            if stops.is_empty() || (*x0 == *x1 && *y0 == *y1) {
                 return;
             }
             let (tx0, ty0) = apply_mat(paint_ctm, *x0, *y0);
@@ -2196,6 +2737,29 @@ fn replay_paint_fill(
                 sink.push_opacity(alpha);
             }
             sink.draw_radial_gradient(bbox, [tx as f32, ty as f32], [radius, radius], stops);
+            if layered {
+                sink.pop_opacity();
+            }
+            sink.pop_clip();
+        }
+        CanvasPaint::Conic {
+            center_x,
+            center_y,
+            start_angle,
+            stops,
+            ..
+        } => {
+            if stops.is_empty() {
+                return;
+            }
+            let (tx, ty) = apply_mat(paint_ctm, *center_x, *center_y);
+            sink.push_clip(canvas_path_to_clip(path));
+            let layered = alpha < 1.0;
+            if layered {
+                sink.push_opacity(alpha);
+            }
+            let angle_deg = start_angle.to_degrees() as f32 + 90.0;
+            sink.draw_conic_gradient(bbox, [tx as f32, ty as f32], angle_deg, stops);
             if layered {
                 sink.pop_opacity();
             }
@@ -2544,7 +3108,74 @@ fn lerp_rgba(a: Rgba8, b: Rgba8, t: f32) -> Rgba8 {
     Rgba8([ch(0), ch(1), ch(2), ch(3)])
 }
 
-fn sample_stops(stops: &[GradientStop], t: f64) -> Option<Rgba8> {
+fn srgb_to_linear(value: f64) -> f64 {
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(value: f64) -> f64 {
+    if value <= 0.0031308 {
+        value * 12.92
+    } else {
+        1.055 * value.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn rgba_to_oklab(color: Rgba8) -> [f64; 3] {
+    let r = srgb_to_linear(f64::from(color.0[0]) / 255.0);
+    let g = srgb_to_linear(f64::from(color.0[1]) / 255.0);
+    let b = srgb_to_linear(f64::from(color.0[2]) / 255.0);
+    let l = 0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b;
+    let m = 0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b;
+    let s = 0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b;
+    let l_ = l.cbrt();
+    let m_ = m.cbrt();
+    let s_ = s.cbrt();
+    [
+        0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+        1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+        0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
+    ]
+}
+
+fn oklab_to_rgba(lab: [f64; 3], alpha: u8) -> Rgba8 {
+    let l_ = lab[0] + 0.3963377774 * lab[1] + 0.2158037573 * lab[2];
+    let m_ = lab[0] - 0.1055613458 * lab[1] - 0.0638541728 * lab[2];
+    let s_ = lab[0] - 0.0894841775 * lab[1] - 1.2914855480 * lab[2];
+    let l = l_ * l_ * l_;
+    let m = m_ * m_ * m_;
+    let s = s_ * s_ * s_;
+    let r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+    let g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+    let b = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s;
+    let to_u8 = |value: f64| {
+        (linear_to_srgb(value.clamp(0.0, 1.0)) * 255.0)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Rgba8::new(to_u8(r), to_u8(g), to_u8(b), alpha)
+}
+
+fn blend_stops(left: Rgba8, right: Rgba8, frac: f64, oklab: bool) -> Rgba8 {
+    if !oklab {
+        return lerp_rgba(left, right, frac as f32);
+    }
+    let a = rgba_to_oklab(left);
+    let b = rgba_to_oklab(right);
+    let mixed = [
+        a[0] + (b[0] - a[0]) * frac,
+        a[1] + (b[1] - a[1]) * frac,
+        a[2] + (b[2] - a[2]) * frac,
+    ];
+    let alpha = (f64::from(left.0[3]) + (f64::from(right.0[3]) - f64::from(left.0[3])) * frac)
+        .round() as u8;
+    oklab_to_rgba(mixed, alpha)
+}
+
+fn sample_stops(stops: &[GradientStop], t: f64, oklab: bool) -> Option<Rgba8> {
     let first = *stops.first()?;
     if t.is_nan() || t <= f64::from(first.offset) {
         return Some(first.color);
@@ -2561,11 +3192,61 @@ fn sample_stops(stops: &[GradientStop], t: f64) -> Option<Rgba8> {
             if span <= 0.0 {
                 return Some(right.color);
             }
-            let frac = ((t - f64::from(left.offset)) / span).clamp(0.0, 1.0) as f32;
-            return Some(lerp_rgba(left.color, right.color, frac));
+            let frac = ((t - f64::from(left.offset)) / span).clamp(0.0, 1.0);
+            return Some(blend_stops(left.color, right.color, frac, oklab));
         }
     }
     Some(last.color)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn radial_gradient_t(
+    x0: f64,
+    y0: f64,
+    r0: f64,
+    x1: f64,
+    y1: f64,
+    r1: f64,
+    ux: f64,
+    uy: f64,
+) -> Option<f64> {
+    if x0 == x1 && y0 == y1 && r0 == r1 {
+        return None;
+    }
+    let dx = x1 - x0;
+    let dy = y1 - y0;
+    let dr = r1 - r0;
+    let fx = ux - x0;
+    let fy = uy - y0;
+    let a = dx * dx + dy * dy - dr * dr;
+    let b = -2.0 * (fx * dx + fy * dy + r0 * dr);
+    let c = fx * fx + fy * fy - r0 * r0;
+    if a.abs() < 1e-12 {
+        if b.abs() < 1e-12 {
+            return None;
+        }
+        let t = -c / b;
+        return (r0 + t * dr > 0.0).then_some(t);
+    }
+    let raw = b * b - 4.0 * a * c;
+    let discriminant = if raw >= 0.0 {
+        raw
+    } else if raw > -1e-9 {
+        0.0
+    } else {
+        return None;
+    };
+    let root = discriminant.sqrt();
+    let t1 = (-b + root) / (2.0 * a);
+    let t2 = (-b - root) / (2.0 * a);
+    let (high, low) = if t1 >= t2 { (t1, t2) } else { (t2, t1) };
+    if high.is_finite() && r0 + high * dr > 0.0 {
+        return Some(high);
+    }
+    if low.is_finite() && r0 + low * dr > 0.0 {
+        return Some(low);
+    }
+    None
 }
 
 fn pattern_sample_coord(value: f64, size: u32, repeat: bool) -> Option<usize> {
@@ -2636,7 +3317,11 @@ fn sample_paint_at(
             x1,
             y1,
             stops,
+            oklab,
         } => {
+            if *x0 == *x1 && *y0 == *y1 {
+                return None;
+            }
             let inv = invert_mat(paint_ctm).unwrap_or(IDENTITY);
             let (ux, uy) = apply_mat(inv, point.0, point.1);
             let (x0, y0, x1, y1) = (*x0, *y0, *x1, *y1);
@@ -2648,7 +3333,7 @@ fn sample_paint_at(
             } else {
                 0.0
             };
-            let color = sample_stops(stops, t)?;
+            let color = sample_stops(stops, t, *oklab)?;
             Some(color.with_opacity(alpha))
         }
         CanvasPaint::Radial {
@@ -2659,22 +3344,27 @@ fn sample_paint_at(
             y1,
             r1,
             stops,
+            oklab,
         } => {
             let inv = invert_mat(paint_ctm).unwrap_or(IDENTITY);
             let (ux, uy) = apply_mat(inv, point.0, point.1);
-            let (x0, y0, r0, x1, y1, r1) = (*x0, *y0, *r0, *x1, *y1, *r1);
-            let t = if (r0 <= 0.0) && (x0 == x1) && (y0 == y1) {
-                if r1 > 1e-12 {
-                    ((ux - x1).powi(2) + (uy - y1).powi(2)).sqrt() / r1
-                } else {
-                    1.0
-                }
-            } else {
-                let dist = ((ux - x1).powi(2) + (uy - y1).powi(2)).sqrt();
-                let span = (r1 - r0).abs().max(1e-9);
-                (dist - r0) / span
-            };
-            let color = sample_stops(stops, t)?;
+            let t = radial_gradient_t(*x0, *y0, *r0, *x1, *y1, *r1, ux, uy)?;
+            let color = sample_stops(stops, t, *oklab)?;
+            Some(color.with_opacity(alpha))
+        }
+        CanvasPaint::Conic {
+            center_x,
+            center_y,
+            start_angle,
+            stops,
+            oklab,
+        } => {
+            let inv = invert_mat(paint_ctm).unwrap_or(IDENTITY);
+            let (ux, uy) = apply_mat(inv, point.0, point.1);
+            let theta = (ux - *center_x).atan2(-(uy - *center_y));
+            let from = *start_angle + PI / 2.0;
+            let t = (theta - from).rem_euclid(TAU) / TAU;
+            let color = sample_stops(stops, t, *oklab)?;
             Some(color.with_opacity(alpha))
         }
         CanvasPaint::Pattern {
@@ -3111,16 +3801,53 @@ fn text_baseline_shift(baseline: &str, size: f64) -> f64 {
     }
 }
 
-fn style_from_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Option<StyleSpec> {
+fn canvas_current_color(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value) -> ParsedColor {
+    let Some(canvas) = get_internal(vm, host, this, "__ks_canvas") else {
+        return ParsedColor::black();
+    };
+    let Some(node) = WaveWindState::unwrap_node(vm, canvas) else {
+        return ParsedColor::black();
+    };
+    let text = with_state_mut(|state| {
+        state.page.doc.resolve_styles();
+        state
+            .page
+            .doc
+            .with_computed_style(node, |cv| {
+                let id = PropertyId::parse_enabled_for_all_content("color").ok()?;
+                let longhand = id.longhand_id()?;
+                Some(cv.computed_value_to_string(PropertyDeclarationId::Longhand(longhand)))
+            })
+            .flatten()
+    });
+    text.and_then(|css| parse_css_color_parsed(&css, &ParsedColor::black()))
+        .unwrap_or_else(ParsedColor::black)
+}
+
+fn style_from_value(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    value: Value,
+) -> Result<Option<StyleSpec>, JsError> {
     if let Some(id) = gradient_id_of(vm, host, value) {
-        return Some(StyleSpec::Gradient(id));
+        return Ok(Some(StyleSpec::Gradient(id)));
     }
     if let Some(id) = pattern_id_of(vm, host, value) {
-        return Some(StyleSpec::Pattern(id));
+        return Ok(Some(StyleSpec::Pattern(id)));
     }
-    let css = str_of(vm, host, value);
-    let color = parse_css_color(&css)?;
-    Some(StyleSpec::Color { css, color })
+    let css = try_str_of(vm, host, value)?;
+    let current = if css.to_ascii_lowercase().contains("currentcolor") {
+        canvas_current_color(vm, host, this)
+    } else {
+        ParsedColor::black()
+    };
+    Ok(
+        parse_css_color_parsed(&css, &current).map(|parsed| StyleSpec::Color {
+            css: parsed.serialize(),
+            color: parsed.to_rgba8(),
+        }),
+    )
 }
 
 fn style_to_value(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, style: &StyleSpec) -> Value {
@@ -3824,7 +4551,7 @@ fn ctx_fill_style_set(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let raw = read_context_raw(vm, host, this)?;
-    if let Some(style) = style_from_value(vm, host, arg(args, 0)) {
+    if let Some(style) = style_from_value(vm, host, this, arg(args, 0))? {
         with_surface_mut(raw, |surface| surface.state.fill_style = style);
     }
     Ok(Value::UNDEFINED)
@@ -3848,7 +4575,7 @@ fn ctx_stroke_style_set(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let raw = read_context_raw(vm, host, this)?;
-    if let Some(style) = style_from_value(vm, host, arg(args, 0)) {
+    if let Some(style) = style_from_value(vm, host, this, arg(args, 0))? {
         with_surface_mut(raw, |surface| surface.state.stroke_style = style);
     }
     Ok(Value::UNDEFINED)
@@ -4874,6 +5601,7 @@ fn context_create_linear_gradient(
     let data = GradientData {
         kind: GradientKind::Linear { x0, y0, x1, y1 },
         stops: Vec::new(),
+        oklab: false,
     };
     Ok(make_gradient_value(vm, host, data))
 }
@@ -4914,6 +5642,7 @@ fn context_create_radial_gradient(
             r1,
         },
         stops: Vec::new(),
+        oklab: false,
     };
     Ok(make_gradient_value(vm, host, data))
 }
@@ -4924,20 +5653,20 @@ fn context_create_conic_gradient(
     _this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let x = arg_f64(vm, host, args, 0);
-    let y = arg_f64(vm, host, args, 1);
-    let angle = arg_f64(vm, host, args, 2);
+    let angle = arg_f64(vm, host, args, 0);
+    let x = arg_f64(vm, host, args, 1);
+    let y = arg_f64(vm, host, args, 2);
     if ![x, y, angle].iter().all(|value| value.is_finite()) {
         return Err(type_error("Gradient coordinates must be finite."));
     }
     let data = GradientData {
-        kind: GradientKind::Linear {
-            x0: x,
-            y0: y,
-            x1: x + 1.0,
-            y1: y,
+        kind: GradientKind::Conic {
+            center_x: x,
+            center_y: y,
+            start_angle: angle,
         },
         stops: Vec::new(),
+        oklab: false,
     };
     Ok(make_gradient_value(vm, host, data))
 }
@@ -4950,7 +5679,10 @@ fn context_gradient_add_stop(
 ) -> Result<Value, JsError> {
     let id = gradient_id_of(vm, host, this).ok_or_else(|| type_error("Illegal invocation"))?;
     let offset = arg_f64(vm, host, args, 0);
-    if !offset.is_finite() || !(0.0..=1.0).contains(&offset) {
+    if !offset.is_finite() {
+        return Err(type_error("Color stop offset must be finite."));
+    }
+    if !(0.0..=1.0).contains(&offset) {
         return Err(throw_dom_exception(
             vm,
             host,
@@ -4959,10 +5691,13 @@ fn context_gradient_add_stop(
         ));
     }
     let css = arg_str(vm, host, args, 1);
-    let color = parse_css_color(&css)
+    let parsed = parse_css_color_parsed(&css, &ParsedColor::black())
         .ok_or_else(|| throw_dom_exception(vm, host, "SyntaxError", "Invalid color stop color."))?;
+    let color = parsed.to_rgba8();
+    let oklab = parsed.color_fn;
     GRADIENT_STORE.with(|cell| {
         if let Some(data) = cell.borrow_mut().get_mut(&id) {
+            data.oklab |= oklab;
             data.stops.push(GradientStop {
                 offset: offset as f32,
                 color,
