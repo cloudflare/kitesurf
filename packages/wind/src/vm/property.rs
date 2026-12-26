@@ -225,6 +225,20 @@ pub(crate) fn bump_proto_if_needed(vm: &mut Vm, id: ObjectId) {
         vm.heap.shapes.bump_proto_for_object(id);
     }
 }
+/// Bumps prototype caches when `id` is a prototype, and constructor caches when a
+/// watched property (`prototype` or `Symbol.hasInstance`) changes on a function.
+#[inline]
+pub(crate) fn bump_proto_or_ctor(vm: &mut Vm, id: ObjectId, atom: Atom) {
+    let header = vm.heap.header(id);
+    if header.flags & crate::heap::FLAG_IS_PROTO != 0 {
+        vm.heap.shapes.bump_proto_for_object(id);
+    }
+    if super::instance_of::is_ctor_watched_atom(atom)
+        && matches!(header.kind, ObjectKind::Closure | ObjectKind::NativeFn)
+    {
+        vm.heap.shapes.bump_ctor_proto_epoch();
+    }
+}
 pub(crate) fn shape_has_prop(vm: &Vm, shape: ShapeId, atom: Atom) -> bool {
     vm.heap.shapes.lookup(shape, atom).is_some()
 }

@@ -215,6 +215,7 @@ pub struct ShapeTable {
     proto_write_epoch: u32,
     plain_array_word0: u64,
     own_accessor_epoch: u32,
+    ctor_proto_epoch: u32,
     gc_object_epoch: u32,
     shapes_for_deletes: u16,
     extra_bytes: usize,
@@ -250,6 +251,7 @@ impl ShapeTable {
             proto_write_epoch: 0,
             plain_array_word0: INVALID_PLAIN_ARRAY_WORD0,
             own_accessor_epoch: 0,
+            ctor_proto_epoch: 0,
             gc_object_epoch: 0,
             shapes_for_deletes: MAX_SHAPES_FOR_DELETES,
             extra_bytes: 0,
@@ -832,6 +834,20 @@ impl ShapeTable {
         self.own_accessor_epoch = self.own_accessor_epoch.wrapping_add(1);
     }
 
+    /// Epoch bumped when a function's `prototype`, `Symbol.hasInstance`, or `[[Prototype]]`
+    /// changes, or GC frees objects. Lets constructor caches validate without `FLAG_IS_PROTO`.
+    #[inline(always)]
+    pub(crate) fn ctor_proto_epoch(&self) -> u32 {
+        self.ctor_proto_epoch
+    }
+
+    /// Invalidates cached constructor prototypes after a watched function mutation.
+    /// Leaves prototype epochs untouched so unrelated property caches survive.
+    #[inline]
+    pub(crate) fn bump_ctor_proto_epoch(&mut self) {
+        self.ctor_proto_epoch = self.ctor_proto_epoch.wrapping_add(1);
+    }
+
     /// Returns the prototype epoch for bucket `bucket & 15`.
     #[inline]
     pub fn proto_epoch(&self, bucket: usize) -> u32 {
@@ -868,6 +884,7 @@ impl ShapeTable {
         self.proto_write_epoch = self.proto_write_epoch.wrapping_add(1);
         self.plain_array_word0 = INVALID_PLAIN_ARRAY_WORD0;
         self.own_accessor_epoch = self.own_accessor_epoch.wrapping_add(1);
+        self.ctor_proto_epoch = self.ctor_proto_epoch.wrapping_add(1);
         self.gc_object_epoch = self.gc_object_epoch.wrapping_add(1);
     }
 
@@ -880,6 +897,7 @@ impl ShapeTable {
         self.global_proto_epoch = self.global_proto_epoch.wrapping_add(1);
         self.plain_array_word0 = INVALID_PLAIN_ARRAY_WORD0;
         self.own_accessor_epoch = self.own_accessor_epoch.wrapping_add(1);
+        self.ctor_proto_epoch = self.ctor_proto_epoch.wrapping_add(1);
         self.gc_object_epoch = self.gc_object_epoch.wrapping_add(1);
     }
 }

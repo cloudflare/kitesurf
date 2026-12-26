@@ -195,7 +195,9 @@ pub(super) fn describe_own_get(
     }
     // Global bindings mirror the global object, and only the slow path updates both. A fast
     // write would leave the binding behind.
-    let writable = slot.flags.is_writable() && vm.global_object != Some(id);
+    let writable = slot.flags.is_writable()
+        && vm.global_object != Some(id)
+        && !super::instance_of::is_ctor_watched_atom(atom);
     let inline = slot.offset < u16::from(header.inline_cap);
     if inline {
         Some((IcKind::OwnInline, u32::from(slot.offset), writable))
@@ -368,6 +370,9 @@ fn populate_set_ic(
 ) -> InlineCache {
     let header = vm.heap.header(id);
     let atom = cache.atom;
+    if super::instance_of::is_ctor_watched_atom(atom) {
+        return cache;
+    }
     // A new property of the global object is also a new binding, which only the slow path makes.
     // No other object has a shape like it, so it is enough not to remember any for this one.
     let can_add = vm.global_object != Some(id)

@@ -271,7 +271,7 @@ pub(crate) fn store_entry(vm: &mut Vm, id: ObjectId, atom: Atom, entry: OwnEntry
     if replaced.is_some_and(|old| old.flags.is_accessor()) {
         vm.heap.shapes.bump_own_accessor_epoch();
     }
-    bump_proto(vm, id);
+    crate::vm::property::bump_proto_or_ctor(vm, id, atom);
     Ok(())
 }
 /// 10.4.4.3 [[DefineOwnProperty]] for a mapped `arguments` index.

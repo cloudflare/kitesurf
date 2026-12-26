@@ -137,5 +137,8 @@ pub(crate) fn set_proto(
     if header.flags & FLAG_IS_PROTO != 0 {
         vm.heap.shapes.bump_proto_for_object(id);
     }
+    if matches!(header.kind, ObjectKind::Closure | ObjectKind::NativeFn) {
+        vm.heap.shapes.bump_ctor_proto_epoch();
+    }
     Ok(true)
 }

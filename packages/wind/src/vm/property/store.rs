@@ -13,7 +13,7 @@ use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::Vm;
 use crate::vm::property_cold::{atom_index, convert_to_dict};
 
-use super::{bump_proto_if_needed, read_own_slot, type_error, write_own_slot};
+use super::{bump_proto_if_needed, bump_proto_or_ctor, read_own_slot, type_error, write_own_slot};
 
 /// Gives up the shape of an object that a script seems to use as a map. Every key of a map would
 /// make another shape, which costs more than an entry in a dictionary and is never freed.
@@ -64,10 +64,10 @@ pub(crate) fn add_property(
                 vm.heap.shapes.bump_own_accessor_epoch();
             }
         }
-        bump_proto_if_needed(vm, id);
+        bump_proto_or_ctor(vm, id, atom);
         return Ok(());
     }
-    enter_shape(vm, id, next, value)
+    enter_shape(vm, id, next, value, atom)
 }
 
 /// The same for a key that the program has computed. An object that seems to be a map gives up
@@ -89,19 +89,25 @@ pub(crate) fn add_computed(
     };
     if next == ShapeId::DICT {
         dict_to_extend(vm, id)?.append(atom, flags, value);
-        bump_proto_if_needed(vm, id);
+        bump_proto_or_ctor(vm, id, atom);
         return Ok(());
     }
-    enter_shape(vm, id, next, value)
+    enter_shape(vm, id, next, value, atom)
 }
 
 /// Stores a new property in the slot that `next` has added for it.
-fn enter_shape(vm: &mut Vm, id: ObjectId, next: ShapeId, value: Value) -> Result<(), JsError> {
+fn enter_shape(
+    vm: &mut Vm,
+    id: ObjectId,
+    next: ShapeId,
+    value: Value,
+    atom: Atom,
+) -> Result<(), JsError> {
     let shape = vm.heap.shapes.shape(next);
     let offset = shape.map_or(0, |shape| shape.last_slot().offset);
     vm.heap.set_shape(id, next);
     write_own_slot(vm, id, offset, value)?;
-    bump_proto_if_needed(vm, id);
+    bump_proto_or_ctor(vm, id, atom);
     Ok(())
 }
 
@@ -171,7 +177,7 @@ fn store_accessor_in_shape(
     };
     let cur_shape = vm.heap.shape_of(id);
     let next = vm.heap.shapes.transition(cur_shape, atom, stored_flags);
-    let stored = next != ShapeId::DICT && enter_shape(vm, id, next, slot_val).is_ok();
+    let stored = next != ShapeId::DICT && enter_shape(vm, id, next, slot_val, atom).is_ok();
     vm.exit_roots(base);
     if stored {
         vm.heap.shapes.bump_own_accessor_epoch();
@@ -225,7 +231,7 @@ pub(crate) fn store_in_shape(
     if was_accessor {
         vm.heap.shapes.bump_own_accessor_epoch();
     }
-    bump_proto_if_needed(vm, id);
+    bump_proto_or_ctor(vm, id, atom);
     stored
 }
 

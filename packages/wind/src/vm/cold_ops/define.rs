@@ -133,7 +133,7 @@ fn define_literal_data(
         .map_or(0, |s| s.last_slot().offset);
     vm.heap.set_shape(id, next);
     property::write_own_slot(vm, id, offset, value)?;
-    property::bump_proto_if_needed(vm, id);
+    property::bump_proto_or_ctor(vm, id, atom);
     Ok(true)
 }
 
@@ -212,7 +212,7 @@ fn update_meta_data(
     {
         return false;
     }
-    property::bump_proto_if_needed(vm, id);
+    property::bump_proto_or_ctor(vm, id, atom);
     true
 }
 

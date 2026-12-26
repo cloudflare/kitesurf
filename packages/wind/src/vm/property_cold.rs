@@ -12,10 +12,10 @@ use crate::value::{ObjectId, ShapeId, Value};
 use super::Vm;
 use super::property_errors;
 use super::property::{
-    MISSING, array_length, atom_key_value, bump_proto_if_needed, current_array_length,
-    canonical_numeric_index, find_hidden, is_callable, is_integer_indexed, own_private,
-    read_own_slot, read_shaped_accessor, shape_has_prop, type_error, typed_array_get_with_host,
-    typed_numeric_index_valid, typed_view, write_own_slot,
+    MISSING, array_length, atom_key_value, bump_proto_if_needed, bump_proto_or_ctor,
+    current_array_length, canonical_numeric_index, find_hidden, is_callable, is_integer_indexed,
+    own_private, read_own_slot, read_shaped_accessor, shape_has_prop, type_error,
+    typed_array_get_with_host, typed_numeric_index_valid, typed_view, write_own_slot,
 };
 pub(crate) fn is_proxy_object(header: ObjHeader) -> bool {
     header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY
@@ -320,7 +320,7 @@ fn dict_define(
     if replaced.is_some_and(|old| old.flags.is_accessor()) {
         vm.heap.shapes.bump_own_accessor_epoch();
     }
-    bump_proto_if_needed(vm, id);
+    bump_proto_or_ctor(vm, id, atom);
     Ok(true)
 }
 fn update_existing_slot(
@@ -345,7 +345,7 @@ fn update_existing_slot(
     }
     if read_own_slot(vm, id, header, slot.offset).to_bits() != value.to_bits() {
         write_own_slot(vm, id, slot.offset, value)?;
-        bump_proto_if_needed(vm, id);
+        bump_proto_or_ctor(vm, id, atom);
     }
     Ok(true)
 }
@@ -579,7 +579,7 @@ pub(super) fn try_set_own(
         if let Some(entry) = dict.get_mut(atom) {
             entry.value = value;
             drop(dict);
-            bump_proto_if_needed(vm, id);
+            bump_proto_or_ctor(vm, id, atom);
         }
         return Ok(true);
     }
@@ -605,7 +605,7 @@ pub(super) fn try_set_own(
     }
     if read_own_slot(vm, id, header, slot.offset).to_bits() != value.to_bits() {
         write_own_slot(vm, id, slot.offset, value)?;
-        bump_proto_if_needed(vm, id);
+        bump_proto_or_ctor(vm, id, atom);
     }
     Ok(true)
 }
@@ -741,7 +741,7 @@ fn delete_own_key(
             vm.heap.set_shape(id, new_shape);
         }
     }
-    bump_proto_if_needed(vm, id);
+    bump_proto_or_ctor(vm, id, atom);
     Ok(true)
 }
 pub(crate) fn delete_property_raw(

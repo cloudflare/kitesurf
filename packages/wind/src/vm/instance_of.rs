@@ -26,14 +26,20 @@ const RESOLVED_SLOW: u32 = 0;
 const RESOLVED_FALSE: u32 = u32::MAX;
 const RESOLVED_MISS: u32 = u32::MAX - 1;
 const ENTRY_DICT_BIT: u32 = 1 << 31;
-const CTOR_DICT_BIT: u32 = 1 << 31;
 pub(super) const CTOR_KIND_NATIVE_BASE: u8 = 5;
 pub(super) const CTOR_KIND_ARRAY: u8 = 5;
 pub(super) const CTOR_KIND_MAP: u8 = 6;
 pub(super) const CTOR_KIND_SET: u8 = 7;
 pub(super) const CTOR_KIND_ERROR: u8 = 8;
 pub(super) const CTOR_KIND_OBJECT: u8 = 9;
-pub(super) const CTOR_MULTI_HOP_BIT: u32 = 1 << 23;
+pub(super) const CTOR_MULTI_HOP_BIT: u32 = 1 << 7;
+
+/// Atoms whose mutation on a function invalidates `CtorCache` and `instanceof` caches.
+/// Keeping `F.prototype` and `Symbol.hasInstance` out of writable ICs avoids `FLAG_IS_PROTO`.
+#[inline(always)]
+pub(crate) fn is_ctor_watched_atom(atom: Atom) -> bool {
+    atom == Atom::PROTOTYPE || atom == HANDLER
+}
 
 /// Cached constructor layout for plain `instanceof` without setting `FLAG_IS_PROTO` on it.
 /// Dynamic shapes read the inline slot; dict constructors check `DictObject::layout_epoch`.
@@ -91,12 +97,12 @@ impl FieldInitEntry {
 struct CtorEntry {
     callee_code: u64,
     gc_count: u64,
-    proto_bits: u64,
-    shape_slot_class: u64,
+    epoch_proto: u64,
+    chunk_tag: u64,
     entry: Entry,
     body_code: PairPtr,
     upvals: PairPtr,
-    chunk_dict: u64,
+    _pad: u64,
 }
 
 #[cfg(target_pointer_width = "32")]
@@ -106,12 +112,12 @@ impl CtorEntry {
     const EMPTY: Self = Self {
         callee_code: 0,
         gc_count: 0,
-        proto_bits: 0,
-        shape_slot_class: 0,
+        epoch_proto: 0,
+        chunk_tag: 0,
         entry: Entry::from_raw(0),
         body_code: PairPtr::EMPTY,
         upvals: PairPtr::EMPTY,
-        chunk_dict: 0,
+        _pad: 0,
     };
 }
 
@@ -223,94 +229,29 @@ pub(super) fn cache_field_init_target(vm: &mut Vm, constructor: ObjectId, target
     };
 }
 
-/// Validates a cached constructor entry without loading frame fields across allocation.
-/// Returns `(cache_slot, proto_bits, slot_class)` only when ID, epochs, and prototype match.
+/// Validates a cached constructor entry by ID, GC count, code evictions, and
+/// `ctor_proto_epoch`, returning its unpacked fields without reading `vm.heap.cells`.
 #[inline(always)]
-pub(super) fn cached_ctor_slot(vm: &Vm, callee: ObjectId) -> Option<(usize, u64, u32)> {
+pub(super) fn cached_ctor_entry(
+    vm: &Vm,
+    callee: ObjectId,
+) -> Option<(u64, u64, Entry, PairPtr, PairPtr)> {
     let table = vm.constructor_shapes.ctor_cache.as_deref()?;
-    let slot = ctor_cache_slot(callee);
-    let entry = &table[slot];
+    let entry = &table[ctor_cache_slot(callee)];
     let key = u64::from(callee.raw()) | (u64::from(vm.chunks.evictions()) << 32);
     if entry.callee_code != key || entry.gc_count != vm.heap.gc_count() {
         return None;
     }
-    let shape_slot_class = entry.shape_slot_class;
-    let proto_bits = entry.proto_bits;
-    let cells = vm.heap.cells.as_slice();
-    let raw = callee.raw() as usize;
-    let g0 = *cells.get(raw)?;
-    if g0[0] as u32 != shape_slot_class as u32 {
+    if (entry.epoch_proto as u32) != vm.heap.shapes.ctor_proto_epoch() {
         return None;
     }
-    let slot_class = (shape_slot_class >> 32) as u32;
-    let tag = ((slot_class >> 24) & 0x7F) as u8;
-    if tag >= CTOR_KIND_NATIVE_BASE {
-        if g0[0] != entry.entry.raw() {
-            return None;
-        }
-        if slot_class & CTOR_MULTI_HOP_BIT != 0
-            && vm.heap.shapes.global_proto_epoch() as u32 != entry.chunk_dict as u32
-        {
-            return None;
-        }
-    }
-    if slot_class & CTOR_DICT_BIT == 0 {
-        let prop_slot = (slot_class & 0xFFFF) as usize;
-        let cell = cells.get(raw + 2 + (prop_slot >> 1))?;
-        return (cell[prop_slot & 1] == proto_bits).then_some((slot, proto_bits, slot_class));
-    }
-    let dict_layout = (entry.chunk_dict >> 32) as u32;
-    dict_ctor_proto_matches(vm, g0[1], dict_layout, slot_class & 0xFFFF, proto_bits)
-        .then_some((slot, proto_bits, slot_class))
-}
-
-/// Reads the cached call target after instance allocation so its fields stay out of
-/// live registers across `alloc_ordinary_empty_fast`.
-#[inline(always)]
-pub(super) fn ctor_cache_target(
-    vm: &Vm,
-    slot: usize,
-) -> Option<(ChunkId, Entry, usize, usize, usize, u32)> {
-    let table = vm.constructor_shapes.ctor_cache.as_deref()?;
-    let entry = &table[slot];
-    let chunk = core::num::NonZeroU32::new(entry.chunk_dict as u32).map(ChunkId::new)?;
     Some((
-        chunk,
+        entry.epoch_proto,
+        entry.chunk_tag,
         entry.entry,
-        entry.body_code.lo(),
-        entry.body_code.hi(),
-        entry.upvals.lo(),
-        entry.upvals.hi() as u32,
+        entry.body_code,
+        entry.upvals,
     ))
-}
-
-/// Reads the cached hop count for a multi-hop built-in subclass entry.
-/// Single-hop entries always charge one hop and never read this field.
-#[inline(always)]
-pub(super) fn ctor_cache_hops(vm: &Vm, slot: usize) -> u64 {
-    vm.constructor_shapes
-        .ctor_cache
-        .as_deref()
-        .map_or(1, |table| table[slot].body_code.lo() as u64)
-}
-
-#[cold]
-#[inline(never)]
-fn dict_ctor_proto_matches(
-    vm: &Vm,
-    word1: u64,
-    dict_layout: u32,
-    pos: u32,
-    proto_bits: u64,
-) -> bool {
-    let Some(dict) = vm.heap.dicts.get_raw((word1 >> 32) as u32) else {
-        return false;
-    };
-    dict.layout_epoch() == dict_layout
-        && dict
-            .slots()
-            .get(pos as usize)
-            .is_some_and(|slot| slot.value.to_bits() == proto_bits)
 }
 
 /// Clears cached constructor layouts when an outgrown prototype changes its slab class.
@@ -318,45 +259,6 @@ fn dict_ctor_proto_matches(
 pub(crate) fn clear_ctor_cache(vm: &mut Vm) {
     if let Some(table) = vm.constructor_shapes.ctor_cache.as_deref_mut() {
         table.fill(CtorEntry::EMPTY);
-    }
-}
-
-fn ctor_proto_slot(vm: &Vm, callee: ObjectId, proto: ObjectId) -> Option<(u32, u32, u32, u64)> {
-    let raw = callee.raw() as usize;
-    let Some(&[g0, g1]) = vm.heap.cells.get(raw..raw + 2) else {
-        return None;
-    };
-    let shape = ShapeId(g0[0] as u32);
-    if shape.is_dynamic() {
-        let slot = vm.heap.shapes.lookup(shape, Atom::PROTOTYPE)?;
-        let inline_cap = ((g1[1] >> 24) & 0xFF) as u16;
-        if slot.flags.is_accessor() || slot.offset >= inline_cap {
-            return None;
-        }
-        let cell = vm.heap.cells.get(raw + 2 + ((slot.offset >> 1) as usize))?;
-        let bits = cell[(slot.offset & 1) as usize];
-        if Value(bits).as_object() != Some(proto) {
-            return None;
-        }
-        Some((shape.0, u32::from(slot.offset), 0, bits))
-    } else if shape == ShapeId::DICT {
-        let dict = vm.heap.dicts.get_raw((g0[1] >> 32) as u32)?;
-        let pos = dict.position(Atom::PROTOTYPE)?;
-        if pos > 0xFFFF {
-            return None;
-        }
-        let slot = dict.slots()[pos];
-        if slot.flags.is_accessor() || slot.value.as_object() != Some(proto) {
-            return None;
-        }
-        Some((
-            ShapeId::DICT.0,
-            CTOR_DICT_BIT | (pos as u32),
-            dict.layout_epoch(),
-            slot.value.to_bits(),
-        ))
-    } else {
-        None
     }
 }
 
@@ -377,14 +279,10 @@ pub(super) fn cache_ctor_entry(
     upvals: usize,
     upvals_len: u32,
 ) {
-    let Some((callee_shape, slot_bits, dict_layout, proto_bits)) =
-        ctor_proto_slot(vm, callee, proto)
-    else {
-        return;
-    };
-    let slot_class = slot_bits | (u32::from(class as u8) << 24);
     let gc_count = vm.heap.gc_count();
     let key = u64::from(callee.raw()) | (u64::from(vm.chunks.evictions()) << 32);
+    let epoch_proto = u64::from(vm.heap.shapes.ctor_proto_epoch()) | (u64::from(proto.raw()) << 32);
+    let chunk_tag = u64::from(chunk.0.get()) | (u64::from(class as u8) << 32);
     let table = vm
         .constructor_shapes
         .ctor_cache
@@ -392,12 +290,12 @@ pub(super) fn cache_ctor_entry(
     table[ctor_cache_slot(callee)] = CtorEntry {
         callee_code: key,
         gc_count,
-        proto_bits,
-        shape_slot_class: u64::from(callee_shape) | (u64::from(slot_class) << 32),
+        epoch_proto,
+        chunk_tag,
         entry,
         body_code: PairPtr::new(body, code),
         upvals: PairPtr::new(upvals, upvals_len as usize),
-        chunk_dict: u64::from(chunk.0.get()) | (u64::from(dict_layout) << 32),
+        _pad: 0,
     };
 }
 
@@ -414,11 +312,6 @@ pub(super) fn cache_builtin_ctor_entry(
     tag: u8,
     hops: u32,
 ) {
-    let Some((callee_shape, slot_bits, dict_layout, proto_bits)) =
-        ctor_proto_slot(vm, callee, proto)
-    else {
-        return;
-    };
     let (multi_bit, epoch) = if direct_parent != native_ctor {
         super::ic::watch(vm, direct_parent, Some(native_ctor));
         (
@@ -428,9 +321,11 @@ pub(super) fn cache_builtin_ctor_entry(
     } else {
         (0, 0)
     };
-    let slot_class = slot_bits | multi_bit | (u32::from(tag) << 24);
+    let tag_flags = multi_bit | u32::from(tag);
     let gc_count = vm.heap.gc_count();
     let key = u64::from(callee.raw()) | (u64::from(vm.chunks.evictions()) << 32);
+    let epoch_proto = u64::from(vm.heap.shapes.ctor_proto_epoch()) | (u64::from(proto.raw()) << 32);
+    let chunk_tag = u64::from(epoch) | (u64::from(tag_flags) << 32);
     let table = vm
         .constructor_shapes
         .ctor_cache
@@ -438,12 +333,12 @@ pub(super) fn cache_builtin_ctor_entry(
     table[ctor_cache_slot(callee)] = CtorEntry {
         callee_code: key,
         gc_count,
-        proto_bits,
-        shape_slot_class: u64::from(callee_shape) | (u64::from(slot_class) << 32),
-        entry: Entry::from_raw(u64::from(callee_shape) | (u64::from(direct_parent.raw()) << 32)),
+        epoch_proto,
+        chunk_tag,
+        entry: Entry::from_raw(0),
         body_code: PairPtr::new(hops as usize, 0),
         upvals: PairPtr::EMPTY,
-        chunk_dict: u64::from(epoch) | (u64::from(dict_layout) << 32),
+        _pad: 0,
     };
 }
 

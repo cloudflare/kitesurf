@@ -19,9 +19,9 @@ use super::super::frame::{
 };
 use super::super::instance_of::{
     CTOR_KIND_ARRAY, CTOR_KIND_ERROR, CTOR_KIND_MAP, CTOR_KIND_NATIVE_BASE, CTOR_KIND_OBJECT,
-    CTOR_KIND_SET, CTOR_MULTI_HOP_BIT, cache_ctor_entry, cache_field_init_target, cached_ctor_slot,
-    cached_field_init_target, constructor_prototype, constructor_prototype_with_header,
-    ctor_cache_hops, ctor_cache_target,
+    CTOR_KIND_SET, CTOR_MULTI_HOP_BIT, cache_ctor_entry, cache_field_init_target,
+    cached_ctor_entry, cached_field_init_target, constructor_prototype,
+    constructor_prototype_with_header,
 };
 use super::leave::PackedResume;
 use super::start::{Place, Target, closure_parts, find, find_plain, push, target_cached};
@@ -164,50 +164,63 @@ pub(crate) fn push_construct_fast(
 
 #[inline(never)]
 fn push_construct_fast_slot(vm: &mut Vm, callee: ObjectId, site: u64) -> PackedResume {
-    if let Some((cache_slot, proto_bits, slot_class)) = cached_ctor_slot(vm, callee) {
-        let tag = ((slot_class >> 24) & 0x7F) as u8;
+    if let Some((epoch_proto, chunk_tag, entry, body_code, upvals)) = cached_ctor_entry(vm, callee)
+    {
+        let chunk_raw = chunk_tag as u32;
+        let tag_flags = (chunk_tag >> 32) as u32;
+        let tag = (tag_flags & 0x7F) as u8;
+        let proto_raw = (epoch_proto >> 32) as u32;
         if tag >= CTOR_KIND_NATIVE_BASE {
-            let hops = if slot_class & CTOR_MULTI_HOP_BIT == 0 {
+            if tag_flags & CTOR_MULTI_HOP_BIT != 0
+                && vm.heap.shapes.global_proto_epoch() as u32 != chunk_raw
+            {
+                return push_construct_miss_slot(vm, callee, site);
+            }
+            let hops = if tag_flags & CTOR_MULTI_HOP_BIT == 0 {
                 1
             } else {
-                ctor_cache_hops(vm, cache_slot)
+                body_code.lo() as u64
             };
-            return builtin::finish_cached_builtin_ctor(vm, tag, proto_bits, site, hops);
+            return builtin::finish_cached_builtin_ctor(
+                vm,
+                tag,
+                crate::value::TAG_OBJECT | u64::from(proto_raw),
+                site,
+                hops,
+            );
         }
         let depth = vm.frames.len();
-        let Some(caller) = vm.frames.last() else {
+        let limit = vm.heap.call_limit();
+        let Some(caller) = vm.frames.last_mut() else {
             return PackedResume::NONE;
         };
-        if depth >= caller.call_depth(vm.heap.call_limit()) {
+        if depth >= caller.call_depth(limit) {
             return PackedResume::NONE;
         }
+        let Some(chunk) = core::num::NonZeroU32::new(chunk_raw).map(ChunkId::new) else {
+            return PackedResume::NONE;
+        };
         let a = site as u8;
         let argc = (site >> 8) as u8;
         let resume_pc = (site >> 32) as u32;
         let base = caller.reg_base() as usize + usize::from(a);
+        caller.set_pc_with_upvals_len(resume_pc, super::super::slot::active_upvals_len());
         let class = SlabClass::from_u8(tag).unwrap_or(SlabClass::Class4);
-        let proto = Value(proto_bits).as_object();
+        let proto = ObjectId::from_raw(proto_raw);
         #[cfg(not(feature = "gc_zeal"))]
         let inst = vm.heap.alloc_ordinary_empty_fast(class, proto);
         #[cfg(feature = "gc_zeal")]
         let inst = vm.alloc_ordinary_empty(class, proto);
-        let Some((chunk, entry, body, code, upvals, upvals_len)) =
-            ctor_cache_target(vm, cache_slot)
-        else {
-            return PackedResume::NONE;
-        };
         store_reg(vm, base, Value::from_object(inst));
-        if let Some(caller) = vm.frames.get_mut(depth - 1) {
-            caller.set_pc_with_upvals_len(resume_pc, super::super::slot::active_upvals_len());
-        }
+        let code = body_code.hi();
         let target = Target {
             chunk,
             closure: callee,
             entry,
-            body,
+            body: body_code.lo(),
             code,
-            upvals,
-            upvals_len,
+            upvals: upvals.lo(),
+            upvals_len: upvals.hi() as u32,
         };
         let place = Place {
             ret_dst: u16::from(a),
