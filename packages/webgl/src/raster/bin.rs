@@ -487,6 +487,20 @@ impl Binner<'_> {
             self.emit_mode_pairs(mode, vertices, stride, scratch);
             return;
         }
+        let est_tris = match mode {
+            PrimitiveMode::Triangles => vertices.len() / (stride * 3).max(1),
+            PrimitiveMode::TriangleStrip | PrimitiveMode::TriangleFan => {
+                (vertices.len() / stride.max(1)).saturating_sub(2)
+            }
+            _ => 0,
+        };
+        if est_tris > 0 && self.ctx.vary_stride > 0 {
+            let need = self
+                .vary
+                .len()
+                .saturating_add(est_tris.saturating_mul(self.ctx.vary_stride * 3));
+            let _ = self.reserve_vary(need);
+        }
         match mode {
             PrimitiveMode::Triangles => {
                 for tri in vertices.chunks_exact(stride * 3) {
@@ -525,6 +539,16 @@ impl Binner<'_> {
         proj_verts: &mut Vec<ProjectedVert>,
     ) {
         proj_verts.clear();
+        if self.ctx.vary_stride > 0 {
+            let est_tris = (indexed.slots.len() / 3).saturating_mul(indexed.instances);
+            if est_tris > 0 {
+                let need = self
+                    .vary
+                    .len()
+                    .saturating_add(est_tris.saturating_mul(self.ctx.vary_stride * 3));
+                let _ = self.reserve_vary(need);
+            }
+        }
         let IndexedTriangles {
             slots,
             unique_len,
