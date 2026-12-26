@@ -14,7 +14,8 @@ use super::super::packed::Packed;
 use super::super::{OpResult, Vm, iter};
 use super::native::Native;
 use super::{
-    call_known_slot, call_known_slow, call_other, enter, fail_callee_ran, forward, native, set_reg,
+    call_known_slot, call_known_slow, call_leaf_slot, call_map_slot, call_other, enter,
+    fail_callee_ran, forward, native, set_reg,
 };
 
 #[inline(always)]
@@ -36,9 +37,69 @@ fn reenter_shortcut(
     new_argc: u8,
     site_bits: u64,
 ) -> Packed {
+    if shortcut_id.wrapping_sub(2) <= 9 {
+        let packed_sc = u32::from(new_argc) | (shortcut_id << 8);
+        let value = call_leaf_slot(vm, slot as u32, packed_sc);
+        if !value.is_empty() {
+            return Packed::from_bits(value.to_bits());
+        }
+    }
+    if shortcut_id.wrapping_sub(22) <= 6 {
+        let packed_sc = u32::from(new_argc) | (shortcut_id << 8);
+        let value = call_map_slot(vm, slot as u32, packed_sc);
+        if !value.is_empty() {
+            return Packed::from_bits(value.to_bits());
+        }
+    }
     let shifted = (site_bits & !0xFF00) | (u64::from(new_argc) << 8);
     let win_sc = u64::from(slot as u32) | (u64::from(shortcut_id) << 32);
     call_known_slot(vm, host, Value::from_object(target), shifted, win_sc)
+}
+
+/// Dispatches cold `call_known` callers on the active VM slot without extra copies.
+/// Routes leaf shortcuts to `call_leaf_slot`, then all other shortcuts through `call_known_slot`.
+#[cold]
+#[inline(never)]
+pub(super) fn call_known_via_slot(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    callee: Value,
+    site_bits: u64,
+) -> Ran {
+    let Some(caller) = vm.frames.last() else {
+        return Ran::Unhandled;
+    };
+    let slot = caller.reg_base() as usize + usize::from(site_bits as u8);
+    let sc = callee
+        .as_object()
+        .and_then(|id| Native::find(vm, id))
+        .map_or(0, Native::shortcut_id);
+    if sc.wrapping_sub(2) <= 9 {
+        let argc = (site_bits >> 8) as u8;
+        let val = call_leaf_slot(vm, slot as u32, u32::from(argc) | (sc << 8));
+        if !val.is_empty() {
+            set_reg(vm, slot, val);
+            return Ran::Done;
+        }
+    }
+    if sc.wrapping_sub(22) <= 6 {
+        let argc = (site_bits >> 8) as u8;
+        let val = call_map_slot(vm, slot as u32, u32::from(argc) | (sc << 8));
+        if !val.is_empty() {
+            set_reg(vm, slot, val);
+            return Ran::Done;
+        }
+    }
+    let win_sc = u64::from(slot as u32) | (u64::from(sc) << 32);
+    let packed = call_known_slot(vm, host, callee, site_bits, win_sc);
+    if packed.is_value() {
+        set_reg(vm, slot, packed.value());
+        Ran::Done
+    } else if packed.is_caught() {
+        Ran::Caught
+    } else {
+        Ran::Unhandled
+    }
 }
 
 #[cold]

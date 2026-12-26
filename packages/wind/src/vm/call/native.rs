@@ -7,15 +7,14 @@
 
 use crate::atom::Atom;
 use crate::builtins::array::join;
-use crate::builtins::array_ops::{IndexEqMode, search_shortcut_fwd, search_shortcut_rev};
-use crate::builtins::collections::{keyed, weak};
-use crate::builtins::{date_math, math_ops};
+use crate::builtins::array_ops::search_shortcut_rev;
+use crate::builtins::collections::weak;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_EXOTIC, ObjectKind};
 use crate::host::HostHooks;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 
-use super::super::fast_ops::{pop_array_element, push_array_element, push_array_many};
+use super::super::fast_ops::{pop_array_element, push_array_many};
 use super::super::indexed_ops::Ran;
 use super::super::packed::Packed;
 use super::super::{CallOutcome, OpResult, Vm, exception, iter, ops, plain_object};
@@ -363,9 +362,6 @@ pub(super) fn run_shortcut(
     arg_window: usize,
     site_bits: u64,
 ) -> u64 {
-    if shortcut == Shortcut::DATE_NOW {
-        return number(date_math::time_clip(host.now_ms())).to_bits();
-    }
     let argc = (site_bits >> 8) as u8;
     let Some((this, first, second)) = read_operands_fast(vm, arg_window, argc) else {
         return Value::EMPTY.to_bits();
@@ -611,31 +607,6 @@ fn answer(
     window: usize,
 ) -> Value {
     match shortcut {
-        Shortcut::FLOOR => rounded(first, f64::floor).unwrap_or(Value::EMPTY),
-        Shortcut::CEIL => rounded(first, f64::ceil).unwrap_or(Value::EMPTY),
-        Shortcut::TRUNC => rounded(first, f64::trunc).unwrap_or(Value::EMPTY),
-        Shortcut::ROUND => rounded(first, math_ops::round).unwrap_or(Value::EMPTY),
-        Shortcut::ABS => match first.as_i32() {
-            Some(int) => Value::from_u32(int.unsigned_abs()),
-            None => first
-                .as_f64()
-                .map_or(Value::EMPTY, |value| number(value.abs())),
-        },
-        Shortcut::SQRT => first
-            .as_f64()
-            .map_or(Value::EMPTY, |value| number(value.sqrt())),
-        Shortcut::MIN if count == 2 => extreme(first, second, true),
-        Shortcut::MAX if count == 2 => extreme(first, second, false),
-        Shortcut::IMUL => {
-            let (a, b) = (miss!(first.as_i32()), miss!(second.as_i32()));
-            Value::from_i32(a.wrapping_mul(b))
-        }
-        Shortcut::CHAR_CODE_AT => {
-            let (id, index) = (miss!(this.as_string()), miss!(first.as_i32()));
-            let missing = Value::from_f64(f64::NAN);
-            date_string::unit_at(vm, id, index)
-                .map_or(missing, |unit| Value::from_i32(i32::from(unit)))
-        }
         Shortcut::CHAR_AT => {
             let (id, index) = (miss!(this.as_string()), miss!(first.as_i32()));
             let out = match date_string::unit_at(vm, id, index) {
@@ -660,57 +631,17 @@ fn answer(
             };
             Value::from_string(id)
         }
-        Shortcut::HAS_OWN_PROPERTY => {
-            plain_object::has_own(vm, this, first).map_or(Value::EMPTY, bool_value)
-        }
-        Shortcut::HAS_OWN => {
-            plain_object::has_own(vm, first, second).map_or(Value::EMPTY, bool_value)
-        }
         Shortcut::IS_ARRAY => is_array(vm, first),
-        Shortcut::PUSH => {
+        Shortcut::PUSH if count != 1 => {
             let array = miss!(this.as_object());
-            if count == 1 {
-                push_array_element(vm, array, first)
-            } else {
-                push_array_many(vm, array, window, count)
-            }
+            push_array_many(vm, array, window, count)
         }
         Shortcut::POP => {
             let array = miss!(this.as_object());
             pop_array_element(vm, array)
         }
-        Shortcut::INDEX_OF if count == 1 => {
-            search_shortcut_fwd(vm, this, first, IndexEqMode::StrictEq)
-        }
-        Shortcut::INCLUDES if count == 1 => {
-            search_shortcut_fwd(vm, this, first, IndexEqMode::SameValueZero)
-        }
         Shortcut::LAST_INDEX_OF if count == 1 => search_shortcut_rev(vm, this, first),
         Shortcut::JOIN => join::join_plain(vm, this, first),
-        Shortcut::MAP_GET => {
-            let map = miss!(payload_of(vm, this, ObjectKind::Map));
-            keyed::map_get(vm, map, first)
-        }
-        Shortcut::MAP_HAS => {
-            let map = miss!(payload_of(vm, this, ObjectKind::Map));
-            bool_value(keyed::map_has(vm, map, first))
-        }
-        Shortcut::MAP_SET => {
-            let (id, map) = miss!(object_payload_of(vm, this, ObjectKind::Map));
-            keyed::map_store_obj(vm, id, map, first, second);
-            this
-        }
-        Shortcut::SET_HAS => {
-            let set = miss!(payload_of(vm, this, ObjectKind::Set));
-            bool_value(keyed::set_has(vm, set, first))
-        }
-        Shortcut::SET_ADD => {
-            let (id, set) = miss!(object_payload_of(vm, this, ObjectKind::Set));
-            keyed::set_add_obj(vm, id, set, first);
-            this
-        }
-        Shortcut::WEAK_MAP_GET => weak::weak_map_shortcut(vm, this, first, false),
-        Shortcut::WEAK_MAP_HAS => weak::weak_map_shortcut(vm, this, first, true),
         Shortcut::WEAK_MAP_SET => {
             let map = miss!(payload_of(vm, this, ObjectKind::WeakMap));
             if first.as_object().is_none() {
@@ -719,7 +650,6 @@ fn answer(
             weak::weak_map_store(vm, map, first, second);
             this
         }
-        Shortcut::DATE_NOW => number(date_math::time_clip(host.now_ms())),
         Shortcut::DATE_GET_TIME => match date_string::date_time(vm, this) {
             Some(time) => number(time),
             None => Value::EMPTY,
@@ -808,33 +738,16 @@ fn number(value: f64) -> Value {
     }
 }
 
-#[inline(always)]
-fn rounded(value: Value, round: impl FnOnce(f64) -> f64) -> Option<Value> {
-    if value.is_i32() {
-        return Some(value);
-    }
-    let exact = value.is_f64().then(|| value.as_f64_unchecked())?;
-    Some(number(round(exact)))
-}
-
-#[inline(always)]
-fn extreme(first: Value, second: Value, smaller: bool) -> Value {
-    if Value::both_i32(first, second) {
-        let (a, b) = (first.as_i32_unchecked(), second.as_i32_unchecked());
-        return Value::from_i32(if smaller { a.min(b) } else { a.max(b) });
-    }
-    let (a, b) = (miss!(first.as_f64()), miss!(second.as_f64()));
-    date_string::extreme_f64(a, b, smaller)
-}
-
 mod data_view;
 mod date_string;
+mod hot;
 mod marks;
 mod parse;
 mod text_methods;
 mod to_string;
 pub(crate) use date_string::{fast_getter_kind, raise_regexp_error, run_fast_getter};
 pub(crate) use marks::mark_shortcuts;
+pub(super) use hot::{HotOutcome, run_hot, run_leaf, run_map, run_rest};
 #[cfg(test)]
 use marks::MARKS;
 

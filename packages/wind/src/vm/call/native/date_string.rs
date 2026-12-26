@@ -4,7 +4,7 @@
 
 use crate::builtins::date::cache as date_cache;
 use crate::builtins::regexp;
-use crate::builtins::{date_math, math_ops, number_ops, string_ops};
+use crate::builtins::{date_math, number_ops, string_ops};
 use crate::heap::ObjectKind;
 use crate::host::HostHooks;
 use crate::string::{BUFFER_PARENT, JsStringData};
@@ -196,16 +196,6 @@ pub(super) fn date_part(vm: &Vm, host: &dyn HostHooks<Vm>, field: u8, this: Valu
         _ => i32::from(parts.millis),
     };
     Value::from_i32(value)
-}
-
-#[inline(never)]
-pub(super) fn extreme_f64(a: f64, b: f64, smaller: bool) -> Value {
-    let pair = [a, b];
-    number(if smaller {
-        math_ops::min(&pair)
-    } else {
-        math_ops::max(&pair)
-    })
 }
 
 /// Formats primitive numbers with small integer digit counts without a full
@@ -513,15 +503,6 @@ pub(super) fn extended_shortcut(
             .and_then(|id| crate::builtins::object::copy::entries_fast(vm, id))
             .unwrap_or(Value::EMPTY)
             .to_bits();
-    }
-    if shortcut == Shortcut::OBJECT_ASSIGN {
-        if argc == 2
-            && let (Some(dest), Some(from)) = (first.as_object(), second.as_object())
-            && crate::builtins::object::copy::assign_empty_plain(vm, dest, from)
-        {
-            return first.to_bits();
-        }
-        return Value::EMPTY.to_bits();
     }
     if shortcut == Shortcut::OBJECT_DEFINE_PROPERTY {
         if argc >= 3

@@ -34,6 +34,8 @@ const NON_COLD_CALL_PATTERNS = [
   "ElementsKind>>::record_write_at$",
   "vm::ic::proto_cache::inherited$",
   "vm::call::call_known(?:_slot)?$",
+  "vm::call::call_leaf_slot$",
+  "vm::call::call_map_slot$",
   "vm::call::spread::push_apply_arguments_fast(?:_slot)?$",
   "vm::call_cold::return_value$",
   "vm::instance_of::instance_of_function$",
