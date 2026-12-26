@@ -7,9 +7,9 @@
 use wave_dom::NodeId;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
-use crate::fragment::{FragmentPayload, FragmentTree, LineItem, StickyConstraint};
+use crate::fragment::{Fragment, FragmentPayload, FragmentTree, LineItem, StickyConstraint};
 use crate::geometry::{PhysicalPoint, PhysicalRect, PhysicalSize};
-use crate::sort::{ordered_i32, sort_keyed};
+use crate::sort::stable_by;
 use crate::style_extract::{mul_mat4, translate_mat4, LengthPctAuto};
 use crate::FragmentId;
 
@@ -986,78 +986,164 @@ pub(crate) fn point_in_clipping_ancestors(
     true
 }
 
-enum ZeroEntry {
-    Stack(FragmentId),
-    Auto(Vec<FragmentId>),
+/// Blocks, floats, then inline.
+struct FlowOrder([Vec<FragmentId>; 3]);
+
+impl FlowOrder {
+    fn slot(&mut self, is_float: bool) -> &mut Vec<FragmentId> {
+        &mut self.0[if is_float { 1 } else { 2 }]
+    }
+    fn extend_into(self, out: &mut Vec<FragmentId>) {
+        for part in self.0 {
+            out.extend(part);
+        }
+    }
 }
 
-struct StackingBuckets {
-    neg: Vec<(i32, usize, FragmentId)>,
-    pos0: Vec<(usize, ZeroEntry)>,
-    pos: Vec<(i32, usize, FragmentId)>,
+enum ZeroEntry<C> {
+    Stack(FragmentId, C),
+    Auto(FlowOrder),
+}
+
+#[derive(Default)]
+struct StackingBuckets<C> {
+    neg: Vec<(i32, usize, FragmentId, C)>,
+    pos0: Vec<(usize, ZeroEntry<C>)>,
+    pos: Vec<(i32, usize, FragmentId, C)>,
+}
+
+/// How a stacking-order walk reaches its children and records them.
+pub(crate) trait StackingWalk {
+    type Context: Copy + Default;
+    fn for_children(
+        &self,
+        tree: &FragmentTree,
+        parent: FragmentId,
+        _: Self::Context,
+        visit: &mut impl FnMut(FragmentId),
+    ) {
+        for child in tree.children(parent) {
+            visit(child);
+        }
+    }
+    fn enter_child(
+        &self,
+        context: Self::Context,
+        _: FragmentId,
+        _: &Fragment,
+    ) -> (Self::Context, bool) {
+        (context, true)
+    }
+    fn order(&self, counter: usize, _: FragmentId, fragment: &Fragment) -> usize {
+        let fallback = u32::MAX as usize + counter;
+        fragment
+            .node_id
+            .map_or(fallback, |node| node.index() as usize)
+    }
+    fn splits_flow(&self, _: &Fragment) -> bool {
+        false
+    }
+    fn emit_root(&self, _: Self::Context) -> bool {
+        true
+    }
+}
+
+struct StackingRun<'a, W: StackingWalk> {
+    tree: &'a FragmentTree,
+    walk: &'a W,
+    counter: usize,
+    buckets: StackingBuckets<W::Context>,
+}
+
+impl<W: StackingWalk> StackingRun<'_, W> {
+    fn participants(&mut self, parent: FragmentId, context: W::Context, flow: &mut FlowOrder) {
+        let (tree, walk) = (self.tree, self.walk);
+        walk.for_children(tree, parent, context, &mut |child| {
+            let Some(fragment) = tree.get(child) else {
+                return;
+            };
+            let (child_context, near) = walk.enter_child(context, child, fragment);
+            let order = walk.order(self.counter, child, fragment);
+            self.counter += 1;
+            if fragment.is_stacking_context() {
+                let zval = fragment.z_index(tree).unwrap_or(0);
+                if zval < 0 {
+                    self.buckets.neg.push((zval, order, child, child_context));
+                } else if zval > 0 {
+                    self.buckets.pos.push((zval, order, child, child_context));
+                } else {
+                    let entry = ZeroEntry::Stack(child, child_context);
+                    self.buckets.pos0.push((order, entry));
+                }
+            } else {
+                let positioned = fragment.is_positioned();
+                let split = !positioned && walk.splits_flow(fragment);
+                let mut sub = FlowOrder([Vec::new(), Vec::new(), Vec::new()]);
+                if positioned {
+                    sub.0[0].extend(near.then_some(child));
+                } else if split {
+                    flow.slot(fragment.is_float()).extend(near.then_some(child));
+                } else {
+                    flow.0[0].extend(near.then_some(child));
+                }
+                let use_sub = positioned || split;
+                let child_flow = if use_sub { &mut sub } else { &mut *flow };
+                if fragment.first_child.is_some() {
+                    self.participants(child, child_context, child_flow);
+                }
+                if positioned && sub.0.iter().any(|part| !part.is_empty()) {
+                    self.buckets.pos0.push((order, ZeroEntry::Auto(sub)));
+                } else if split {
+                    sub.extend_into(flow.slot(fragment.is_float()));
+                }
+            }
+        });
+    }
+}
+
+pub(crate) fn collect_stacking_order<W: StackingWalk>(
+    tree: &FragmentTree,
+    walk: &W,
+    root: FragmentId,
+    context: W::Context,
+    out: &mut Vec<FragmentId>,
+) {
+    if walk.emit_root(context) {
+        out.push(root);
+    }
+    let mut run = StackingRun {
+        tree,
+        walk,
+        counter: 0,
+        buckets: StackingBuckets::default(),
+    };
+    let mut flow = FlowOrder([Vec::new(), Vec::new(), Vec::new()]);
+    run.participants(root, context, &mut flow);
+    let mut buckets = run.buckets;
+    stable_by(&mut buckets.neg, &mut |a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    for (_, _, id, context) in buckets.neg {
+        collect_stacking_order(tree, walk, id, context, out);
+    }
+    flow.extend_into(out);
+    buckets.pos0.sort_by_key(|(order, _)| *order);
+    for (_, entry) in buckets.pos0 {
+        match entry {
+            ZeroEntry::Stack(id, context) => collect_stacking_order(tree, walk, id, context, out),
+            ZeroEntry::Auto(flow) => flow.extend_into(out),
+        }
+    }
+    stable_by(&mut buckets.pos, &mut |a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    for (_, _, id, context) in buckets.pos {
+        collect_stacking_order(tree, walk, id, context, out);
+    }
+}
+
+impl StackingWalk for () {
+    type Context = ();
 }
 
 pub(crate) fn collect_stacking(tree: &FragmentTree, root: FragmentId, out: &mut Vec<FragmentId>) {
-    out.push(root);
-    let mut buckets = StackingBuckets {
-        neg: Vec::new(),
-        pos0: Vec::new(),
-        pos: Vec::new(),
-    };
-    let mut flow = Vec::new();
-    let mut counter = 0usize;
-    collect_participants(tree, root, &mut counter, &mut flow, &mut buckets);
-    sort_keyed(&mut buckets.neg, &mut |a| (ordered_i32(a.0), a.1));
-    for (_, _, id) in buckets.neg {
-        collect_stacking(tree, id, out);
-    }
-    out.extend(flow);
-    sort_keyed(&mut buckets.pos0, &mut |a| (a.0, 0));
-    for (_, entry) in buckets.pos0 {
-        match entry {
-            ZeroEntry::Stack(id) => collect_stacking(tree, id, out),
-            ZeroEntry::Auto(flow) => out.extend(flow),
-        }
-    }
-    sort_keyed(&mut buckets.pos, &mut |a| (ordered_i32(a.0), a.1));
-    for (_, _, id) in buckets.pos {
-        collect_stacking(tree, id, out);
-    }
-}
-
-fn collect_participants(
-    tree: &FragmentTree,
-    parent: FragmentId,
-    counter: &mut usize,
-    flow: &mut Vec<FragmentId>,
-    buckets: &mut StackingBuckets,
-) {
-    for child in tree.children(parent) {
-        let Some(fragment) = tree.get(child) else {
-            continue;
-        };
-        let order = fragment
-            .node_id
-            .map_or(u32::MAX as usize + *counter, |node| node.index() as usize);
-        *counter += 1;
-        if fragment.is_stacking_context() {
-            let zval = fragment.z_index(tree).unwrap_or(0);
-            if zval < 0 {
-                buckets.neg.push((zval, order, child));
-            } else if zval > 0 {
-                buckets.pos.push((zval, order, child));
-            } else {
-                buckets.pos0.push((order, ZeroEntry::Stack(child)));
-            }
-        } else if fragment.is_positioned() {
-            let mut local = vec![child];
-            collect_participants(tree, child, counter, &mut local, buckets);
-            buckets.pos0.push((order, ZeroEntry::Auto(local)));
-        } else {
-            flow.push(child);
-            collect_participants(tree, child, counter, flow, buckets);
-        }
-    }
+    collect_stacking_order(tree, &(), root, (), out);
 }
 
 pub(crate) fn origin(
@@ -1744,6 +1830,83 @@ mod tests {
         assert_eq!(hit(75.0, 75.0), Some(Some(node(1))));
         assert_eq!(hit(85.0, 85.0), Some(Some(node(4))));
         assert_eq!(hit(95.0, 95.0), Some(Some(node(0))));
+    }
+
+    #[test]
+    fn stacking_walk_matches_between_paint_and_hit_orders() {
+        let mut tree = FragmentTree::new();
+        let root = add(&mut tree, Some(0), rect(0.0, 0.0, 100.0, 100.0));
+        let negative = add(&mut tree, Some(1), rect(0.0, 0.0, 100.0, 100.0));
+        edit(&mut tree, negative).set_stacking_context(true);
+        tree.set_z_index(negative, Some(-1));
+        let float = add(&mut tree, Some(2), rect(0.0, 0.0, 100.0, 100.0));
+        edit(&mut tree, float).set_float(true);
+        let block = add(&mut tree, Some(3), rect(0.0, 0.0, 100.0, 100.0));
+        let zero = add(&mut tree, Some(4), rect(0.0, 0.0, 100.0, 100.0));
+        edit(&mut tree, zero).set_stacking_context(true);
+        let positioned = add(&mut tree, Some(5), rect(0.0, 0.0, 100.0, 100.0));
+        edit(&mut tree, positioned).set_positioned(true);
+        let positioned_child = add(&mut tree, Some(6), rect(0.0, 0.0, 100.0, 100.0));
+        tree.append_child(positioned, positioned_child);
+        let inline = add(&mut tree, Some(7), rect(0.0, 0.0, 100.0, 100.0));
+        edit(&mut tree, inline).set_inline_level(true);
+        let nested = add(&mut tree, Some(8), rect(0.0, 0.0, 100.0, 100.0));
+        edit(&mut tree, nested).set_stacking_context(true);
+        tree.set_z_index(nested, Some(2));
+        let nested_negative = add(&mut tree, Some(9), rect(0.0, 0.0, 100.0, 100.0));
+        edit(&mut tree, nested_negative).set_stacking_context(true);
+        tree.set_z_index(nested_negative, Some(-1));
+        tree.append_child(nested, nested_negative);
+        let sticky = add(&mut tree, Some(10), rect(0.0, 0.0, 100.0, 100.0));
+        edit(&mut tree, sticky).set_positioned(true);
+        let sticky_index = tree.push_sticky(StickyConstraint::default());
+        edit(&mut tree, sticky).set_payload(FragmentPayload::Sticky(sticky_index));
+        for child in [
+            negative, float, block, zero, positioned, inline, nested, sticky,
+        ] {
+            tree.append_child(root, child);
+        }
+        tree.set_root(root);
+        let mut paint = Vec::new();
+        collect_stacking(&tree, root, &mut paint);
+        // Paint keeps source flow order; hit order groups blocks before floats and inline.
+        assert_eq!(
+            paint,
+            [
+                root,
+                negative,
+                float,
+                block,
+                inline,
+                zero,
+                positioned,
+                positioned_child,
+                sticky,
+                nested,
+                nested_negative
+            ]
+        );
+        let scroll = ScrollState::default();
+        let hit: Vec<FragmentId> = hit_candidates(&tree, None, point(50.0, 50.0), &scroll)
+            .map(|hit| hit.fragment_id)
+            .rev()
+            .collect();
+        assert_eq!(
+            hit,
+            [
+                root,
+                negative,
+                block,
+                float,
+                inline,
+                zero,
+                positioned,
+                positioned_child,
+                sticky,
+                nested,
+                nested_negative
+            ]
+        );
     }
 
     fn layout_html(html: &str) -> (wave_dom::Document, crate::LayoutEngine) {
