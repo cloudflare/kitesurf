@@ -290,7 +290,8 @@ fn frames_look_for_text_without_lines_once_per_view() {
         page.engine.set_page_scroll(0.0, 0.0);
         page.engine.drop_far_lines();
         assert!(frame_at(&mut page, FAR).1 > 0, "lines went far away");
-        assert!(frame_at(&mut page, FAR / 2.0).0 > count, "a scroll");
+        let (steps, reshaped) = frame_at(&mut page, FAR / 2.0);
+        assert!(steps > 0 && reshaped > 0, "a scroll");
     }
 }
 

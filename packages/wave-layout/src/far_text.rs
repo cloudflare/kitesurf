@@ -9,7 +9,7 @@ use rustc_hash::FxHashSet;
 
 use crate::fragment::{Fragment, FragmentPayload};
 use crate::geometry::PhysicalPoint;
-use crate::{FragmentId, LayoutEngine};
+use crate::{BandFrame, FragmentId, FrameWalk, LayoutEngine};
 
 /// Bytes of lines and glyphs that a page can have before those far from the screen go. This is
 /// about 40 screens of dense text, and what layout keeps around the screen is 5 of them.
@@ -43,37 +43,45 @@ impl LayoutEngine {
 
     pub(crate) fn drop_far_lines(&mut self) {
         self.shaped_view = None;
-        self.evicted_inlines = None;
-        for id in self.far_text() {
+        let far = self.far_text();
+        let mut cache = self.evicted_inlines.take();
+        if let Some(cache) = cache.as_mut() {
+            let ids: FxHashSet<FragmentId> = far.iter().map(|&(id, _, _)| id).collect();
+            cache.remove_ids(&ids);
+        }
+        for &(id, _, _) in &far {
             let payload = self.fragments.evict_text(id);
             self.round_backup.set_payload(id, payload);
         }
         // The next fragments get the ids of those that this frees.
         self.places.take();
         let freed = self.fragments.compact(&mut self.round_backup);
+        if let Some(cache) = cache.as_mut() {
+            cache.remove_ids(&freed);
+            for &(id, frame, is_complex) in &far {
+                let Some(fragment) = self.fragments.get(id) else {
+                    continue;
+                };
+                let height = self.height_with_overflow(fragment);
+                let is_moving = self.frame_moves_at(id, frame, is_complex);
+                cache.insert_entry(id, frame.y, height, is_complex, is_moving, &self.fragments);
+            }
+        }
+        self.evicted_inlines = cache;
         self.cache.forget_fragments(&freed);
         self.scroll.forget(&freed);
         self.text_left = self.fragments.text_bytes();
     }
 
-    fn far_text(&self) -> Vec<FragmentId> {
+    fn far_text(&self) -> Vec<(FragmentId, BandFrame, bool)> {
         let around_scrolled = self.around_scrolled();
-        let mut far = Vec::new();
-        self.visit_frames(|id, fragment, frame| {
-            if self.has_unknown_rows(id, fragment) {
-                return false;
-            }
-            let has_lines = matches!(fragment.payload(), FragmentPayload::LineRange { .. });
-            if has_lines
-                && !self.is_near(fragment, frame)
-                && self.fragments.evicted_layout(id).is_some()
-                && !around_scrolled.contains(&id)
-            {
-                far.push(id);
-            }
-            true
-        });
-        far
+        let mut walk = FarTextWalk {
+            engine: self,
+            around_scrolled: &around_scrolled,
+            far: Vec::new(),
+        };
+        self.visit_frames_where(&mut walk);
+        walk.far
     }
 
     /// How many texts each condition of `far_text` rejects: visited, with lines, near, without a
@@ -130,5 +138,39 @@ impl LayoutEngine {
                 .transform(id)
                 .is_some_and(|matrix| !is_moved(matrix))
             || self.fragments.perspective_transform(id).is_some()
+    }
+}
+
+/// Collects the shaped text that is far from the screen, with the frame it moves in.
+struct FarTextWalk<'a> {
+    engine: &'a LayoutEngine,
+    around_scrolled: &'a FxHashSet<FragmentId>,
+    far: Vec<(FragmentId, BandFrame, bool)>,
+}
+
+impl FrameWalk for FarTextWalk<'_> {
+    fn visit(
+        &mut self,
+        id: FragmentId,
+        fragment: &Fragment,
+        frame: BandFrame,
+        complex: bool,
+    ) -> bool {
+        if self.engine.has_unknown_rows(id, fragment) {
+            return false;
+        }
+        let has_lines = matches!(fragment.payload(), FragmentPayload::LineRange { .. });
+        if has_lines
+            && !self.engine.is_near(fragment, frame)
+            && self.engine.fragments.evicted_layout(id).is_some()
+            && !self.around_scrolled.contains(&id)
+        {
+            self.far.push((id, frame, complex));
+        }
+        true
+    }
+
+    fn descend(&mut self, _: FragmentId) -> bool {
+        true
     }
 }

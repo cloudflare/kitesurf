@@ -21,6 +21,29 @@ use crate::{BoxId, FragmentId};
 
 type Replaced = FxHashMap<FragmentId, Option<FragmentId>>;
 
+/// The line, item and glyph vectors of a compacted tree, sized once so they never grow in steps.
+struct MovedLines {
+    lines: Vec<LineBox>,
+    line_items: Vec<LineItem>,
+    shaped_glyphs: Vec<FragmentGlyph>,
+}
+
+impl MovedLines {
+    fn with_capacity(counts: [usize; 3]) -> Self {
+        Self {
+            lines: Vec::with_capacity(counts[0]),
+            line_items: Vec::with_capacity(counts[1]),
+            shaped_glyphs: Vec::with_capacity(counts[2]),
+        }
+    }
+
+    fn push_glyphs(&mut self, glyphs: &[FragmentGlyph]) -> (u32, u32) {
+        let start = self.shaped_glyphs.len();
+        self.shaped_glyphs.extend_from_slice(glyphs);
+        (u32_len(start), u32_len(self.shaped_glyphs.len() - start))
+    }
+}
+
 fn inline_piece(item: &LineItem) -> Option<(NodeId, PhysicalRect)> {
     match item {
         LineItem::InlineBoxDecoration {
@@ -243,26 +266,34 @@ impl FragmentTree {
     pub(crate) fn compact(&mut self, backup: &mut RoundBackup) -> FxHashSet<FragmentId> {
         let replaced = std::mem::take(&mut self.replaced);
         self.line_epoch = self.line_epoch.wrapping_add(1);
-        // Moving the lines and the cold fields changes no child link or ink box, so the child
-        // index stays right once the slots of the freed fragments are cleared.
-        let mut index = self.child_index.take();
-        if let Some(index) = index.as_mut() {
-            index.forget(replaced.keys().copied());
-        }
-        self.settle_lookups(&replaced);
-        for &id in replaced.keys() {
-            self.free_replaced(id);
-            backup.forget(id);
-        }
-        self.alloc_order.retain(|id| !replaced.contains_key(id));
         self.drop_undo_log();
-        self.move_rare_together();
+        let freed = if replaced.is_empty() {
+            FxHashSet::default()
+        } else {
+            // Moving the lines and the cold fields changes no child link or ink box, so the child
+            // index stays right once the slots of the freed fragments are cleared.
+            let mut index = self.child_index.take();
+            if let Some(index) = index.as_mut() {
+                index.forget(replaced.keys().copied());
+            }
+            self.settle_lookups(&replaced);
+            for &id in replaced.keys() {
+                self.free_replaced(id);
+                backup.forget(id);
+            }
+            self.alloc_order.retain(|id| !replaced.contains_key(id));
+            self.move_rare_together();
+            if let Some(index) = index {
+                self.child_index = std::cell::OnceCell::from(index);
+            }
+            replaced.into_keys().collect()
+        };
         self.move_lines_together(backup);
-        self.shrink_to_fit();
-        if let Some(index) = index {
-            self.child_index = std::cell::OnceCell::from(index);
+        // Shrinking the whole tree rehashes every map, so only do it when many fragments went.
+        if freed.len() * 4 >= self.alloc_order.len().max(1) {
+            self.shrink_to_fit();
         }
-        replaced.into_keys().collect()
+        freed
     }
 
     fn settle_lookups(&mut self, replaced: &Replaced) {
@@ -311,31 +342,60 @@ impl FragmentTree {
     /// All fragments of the page have their cold fields in one list, so these move within it. A
     /// second list would add its size at the time when the least memory is left.
     fn move_rare_together(&mut self) {
-        let ids = self.alloc_order.iter();
-        let used = ids.filter_map(|&id| Some((self.get(id)?.rare_idx, id)));
-        let mut used: SmallVec<[(u32, FragmentId); 16]> =
-            used.filter(|&(slot, _)| slot != NO_RARE).collect();
-        used.sort_unstable_by_key(|&(slot, _)| slot);
-        // Fragments with the same data share a record, and have to share it afterwards too. Whoever
-        // owned a recent record can be gone, so new fragments start with records of their own.
-        let (mut len, mut last) = (0, None);
-        for &(old, id) in &used {
-            if last.replace(old) != Some(old) {
-                self.rare[len] = self.rare[old as usize];
-                len += 1;
+        let old_len = self.rare.len();
+        if old_len == 0 {
+            return;
+        }
+        let mut remap = vec![u32::MAX; old_len];
+        let mut order: Vec<u32> = Vec::new();
+        for index in 0..self.alloc_order.len() {
+            let id = self.alloc_order[index];
+            let Some(old) = self.get(id).map(|fragment| fragment.rare_idx) else {
+                continue;
+            };
+            if old == NO_RARE {
+                continue;
             }
+            let slot = remap[old as usize];
+            let new = if slot == u32::MAX {
+                let new = u32_len(order.len());
+                remap[old as usize] = new;
+                order.push(old);
+                new
+            } else {
+                slot
+            };
             if let Some(fragment) = self.get_mut(id) {
-                fragment.rare_idx = len as u32 - 1;
+                fragment.rare_idx = new;
             }
         }
-        self.rare.truncate(len);
+        // Fragments with the same data share a record, and have to share it afterwards too. Whoever
+        // owned a recent record can be gone, so new fragments start with records of their own.
+        let mut rare = Vec::with_capacity(order.len());
+        for old in order {
+            rare.push(self.rare[old as usize]);
+        }
+        self.rare = rare;
         self.recent_rare.clear();
     }
 
     /// Few lines are left when this runs, so a copy of them is small, and the old lists give back
     /// what they grew to.
     fn move_lines_together(&mut self, backup: &mut RoundBackup) {
-        let mut moved = Self::new();
+        let mut counts = [0usize; 3];
+        for index in 0..self.alloc_order.len() {
+            let id = self.alloc_order[index];
+            let Some(old) = self.get(id).map(Fragment::payload) else {
+                continue;
+            };
+            self.count_lines(old, &mut counts);
+            if let Some(unrounded) = backup.payload(id) {
+                if unrounded != old {
+                    self.count_lines(unrounded, &mut counts);
+                }
+            }
+        }
+        let mut moved = MovedLines::with_capacity(counts);
         for index in 0..self.alloc_order.len() {
             let id = self.alloc_order[index];
             let Some(old) = self.get(id).map(Fragment::payload) else {
@@ -358,7 +418,27 @@ impl FragmentTree {
         self.shaped_glyphs = moved.shaped_glyphs;
     }
 
-    fn copy_lines_to(&self, payload: FragmentPayload, to: &mut Self) -> FragmentPayload {
+    fn count_lines(&self, payload: FragmentPayload, counts: &mut [usize; 3]) {
+        let FragmentPayload::LineRange { start, len } = payload else {
+            return;
+        };
+        let range = start as usize..(start as usize).saturating_add(len as usize);
+        let Some(lines) = self.lines.get(range) else {
+            return;
+        };
+        counts[0] += lines.len();
+        for line in lines {
+            let items = self.line_items(line);
+            counts[1] += items.len();
+            for item in items {
+                if let LineItem::TextRun { glyph_len, .. } = item {
+                    counts[2] += *glyph_len as usize;
+                }
+            }
+        }
+    }
+
+    fn copy_lines_to(&self, payload: FragmentPayload, to: &mut MovedLines) -> FragmentPayload {
         let FragmentPayload::LineRange { start, len } = payload else {
             return payload;
         };
@@ -385,7 +465,7 @@ impl FragmentTree {
         }
     }
 
-    fn copy_glyphs_to(&self, item: &LineItem, to: &mut Self) -> LineItem {
+    fn copy_glyphs_to(&self, item: &LineItem, to: &mut MovedLines) -> LineItem {
         let mut item = item.clone();
         if let LineItem::TextRun {
             glyph_start,

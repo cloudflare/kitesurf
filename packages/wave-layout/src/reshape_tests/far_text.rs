@@ -202,6 +202,46 @@ fn going_back_and_forth_leaves_nothing_behind() {
     );
 }
 
+/// Dropping far lines keeps the evicted-inline cache right: later scrolls reshape the text it
+/// holds, and live text stays under the budget across more than twenty viewports.
+#[test]
+fn cached_evicted_inlines_stay_right_after_dropping_far_lines() {
+    let words = "some words that fill a line ".repeat(5);
+    let paragraph = format!("<p style='height:150px'>{words}<span>more</span></p>");
+    let paragraphs = paragraph.repeat(24 * PARAGRAPHS_PER_SCREEN);
+    let body = format!("<div style='width:400px'>{paragraphs}</div>");
+    let (mut page, mut kept) = (Page::new(&body, true), Page::new(&body, false));
+    let nodes = page.select("p");
+    let screens = nodes.chunks(PARAGRAPHS_PER_SCREEN);
+    for (screen, visible) in screens.clone().enumerate() {
+        if screen % 3 == 0 {
+            page.engine.set_page_scroll(0.0, 0.0);
+            page.engine.drop_far_lines();
+            let last = nodes[nodes.len() - 1];
+            assert!(page.is_evicted(last), "far text stays at screen {screen}");
+        }
+        let y = 5000.0 + SCREEN * screen as f32;
+        page.frame_at(y);
+        for &node in visible {
+            let lines = page.lines(node);
+            assert!(!lines.is_empty(), "no lines at screen {screen}");
+            assert_eq!(lines, kept.lines(node), "screen {screen}");
+        }
+        let (bytes, room) = page.engine.fragments().text_capacity();
+        assert!(bytes <= TEXT_BUDGET, "{bytes} bytes at screen {screen}");
+        assert!(
+            room <= bytes.saturating_mul(2) + 65536,
+            "{room} bytes of room for {bytes} at screen {screen}"
+        );
+    }
+    for (screen, visible) in screens.enumerate().rev() {
+        page.frame_at(5000.0 + SCREEN * screen as f32);
+        for &node in visible {
+            assert_eq!(page.lines(node), kept.lines(node), "up screen {screen}");
+        }
+    }
+}
+
 #[test]
 fn a_layout_after_lines_were_dropped_matches_a_page_without_eviction() {
     let body = PARAGRAPH.repeat(20);

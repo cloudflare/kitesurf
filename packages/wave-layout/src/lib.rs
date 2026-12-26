@@ -1765,13 +1765,7 @@ impl LayoutEngine {
             self.shaped_view = None;
             let (reshaped, is_valid, pending) =
                 self.reshape_candidates(doc, text, candidates, &mut cache);
-            let freed = if self.fragments.has_dead_lines() {
-                self.compact_line_storage()
-            } else {
-                FxHashSet::default()
-            };
             if is_valid && !pending {
-                cache.remove_ids(&freed);
                 self.evicted_inlines = Some(cache);
                 if !skipped {
                     self.shaped_view = Some(view);
@@ -1798,13 +1792,7 @@ impl LayoutEngine {
         self.shaped_view = None;
         let (reshaped, is_valid, pending) =
             self.reshape_candidates(doc, text, candidates, &mut cache);
-        let freed = if self.fragments.has_dead_lines() {
-            self.compact_line_storage()
-        } else {
-            FxHashSet::default()
-        };
         if is_valid && !pending {
-            cache.remove_ids(&freed);
             self.evicted_inlines = Some(cache);
             if !skipped {
                 self.shaped_view = Some(view);
@@ -2660,7 +2648,7 @@ impl LayoutEngine {
         let mut ranges = [(0usize, 0usize); 2];
         let range_count = if use_bands {
             if *unsorted {
-                entries.sort_unstable_by(|a, b| a.y.total_cmp(&b.y));
+                entries.sort_by(|a, b| a.y.total_cmp(&b.y));
                 *unsorted = false;
             }
             let mut count = 0usize;
