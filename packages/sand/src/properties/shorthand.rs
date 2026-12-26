@@ -23,7 +23,7 @@ pub fn expand_shorthand(
     raw_value: &str,
     limits: &StyleLimits,
 ) -> Option<Vec<ExpandedDecl>> {
-    let mut out = Vec::with_capacity(4);
+    let mut out = Vec::new();
     expand_shorthand_into(shorthand, raw_value, limits, &mut out);
     (!out.is_empty()).then_some(out)
 }
@@ -70,8 +70,8 @@ fn expand_raw_into(
     if let Some(count) = try_split_simple_ws(raw, &mut simple) {
         if count <= limits.max_tokens {
             let _ = expand_tokens(shorthand, &simple[..count], limits, out);
-            return;
         }
+        return;
     }
     let Some(tokens) = split_components(raw, limits) else {
         return;
@@ -130,7 +130,9 @@ fn is_hot_box(shorthand: ShorthandId, raw: &str) -> bool {
 
 fn css_wide_decls(shorthand: ShorthandId, keyword: CssWideKeyword, out: &mut Vec<ExpandedDecl>) {
     let text = css_wide_text(keyword);
-    out.extend(longhands_for(shorthand).iter().map(|&id| decl(id, text)));
+    let props = longhands_for(shorthand);
+    out.reserve(props.len());
+    out.extend(props.iter().map(|&id| decl(id, text)));
 }
 
 fn css_wide_text(keyword: CssWideKeyword) -> &'static str {
@@ -170,9 +172,31 @@ fn push_decls(out: &mut Vec<ExpandedDecl>, items: &[(PropertyId, &str)]) {
     }
 }
 
+fn joined_len<S: AsRef<str>>(parts: &[S]) -> usize {
+    let mut len = 0usize;
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            len += 2;
+        }
+        len += part.as_ref().len();
+    }
+    len
+}
+
+fn column_len<const N: usize, S: AsRef<str>>(layers: &[[S; N]], i: usize) -> usize {
+    let mut len = 0usize;
+    for (j, layer) in layers.iter().enumerate() {
+        if j > 0 {
+            len += 2;
+        }
+        len += layer[i].as_ref().len();
+    }
+    len
+}
+
 #[inline(never)]
 fn push_joined<S: AsRef<str>>(out: &mut Vec<ExpandedDecl>, property: PropertyId, parts: &[S]) {
-    let mut value = String::new();
+    let mut value = String::with_capacity(joined_len(parts));
     for (i, part) in parts.iter().enumerate() {
         if i > 0 {
             value.push_str(", ");
@@ -191,7 +215,7 @@ fn push_layers<const N: usize, S: AsRef<str>>(
 ) {
     out.reserve(N);
     for (i, &property) in props.iter().enumerate() {
-        let mut value = String::new();
+        let mut value = String::with_capacity(column_len(layers, i));
         for (j, layer) in layers.iter().enumerate() {
             if j > 0 {
                 value.push_str(", ");
@@ -537,9 +561,9 @@ fn try_split_simple_ws<'a>(raw: &'a str, buf: &mut [&'a str; 8]) -> Option<usize
 }
 
 #[cold]
-fn split_components<'a>(input: &'a str, limits: &StyleLimits) -> Option<Vec<&'a str>> {
+fn split_components<'a>(input: &'a str, limits: &StyleLimits) -> Option<SmallVec<[&'a str; 8]>> {
     let bytes = input.as_bytes();
-    let mut out = Vec::new();
+    let mut out: SmallVec<[&'a str; 8]> = SmallVec::new();
     let mut depth = 0i32;
     let mut quote = 0u8;
     let mut start: Option<usize> = None;
@@ -594,7 +618,11 @@ fn split_components<'a>(input: &'a str, limits: &StyleLimits) -> Option<Vec<&'a 
     Some(out)
 }
 
-fn push_token<'a>(out: &mut Vec<&'a str>, token: &'a str, limits: &StyleLimits) -> Option<()> {
+fn push_token<'a>(
+    out: &mut SmallVec<[&'a str; 8]>,
+    token: &'a str,
+    limits: &StyleLimits,
+) -> Option<()> {
     if out.len() >= limits.max_tokens {
         return None;
     }
@@ -650,6 +678,7 @@ fn expand_radius(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
         return None;
     }
     let vertical = box4(rest)?;
+    out.reserve(4);
     for (corner, (h, v)) in CORNERS
         .into_iter()
         .zip(horizontal.into_iter().zip(vertical))
@@ -706,6 +735,7 @@ fn expand_border_sides(
         style.unwrap_or("initial"),
         color.unwrap_or("initial"),
     ];
+    out.reserve(sides.len());
     for chunk in sides.chunks_exact(3) {
         push_decl(out, chunk[0], values[0]);
         push_decl(out, chunk[1], values[1]);
@@ -904,7 +934,7 @@ fn expand_contain_intrinsic_size(
     limits: &StyleLimits,
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
-    let mut items: Vec<String> = Vec::new();
+    let mut items: SmallVec<[String; 2]> = SmallVec::new();
     let mut i = 0;
     while i < tokens.len() {
         if tokens[i].eq_ignore_ascii_case("auto") {
@@ -926,10 +956,18 @@ fn expand_contain_intrinsic_size(
     {
         return None;
     }
-    push_decls(
-        out,
-        &[(ContainIntrinsicWidth, w), (ContainIntrinsicHeight, h)],
-    );
+    let mut iter = items.into_iter();
+    let w = iter.next()?;
+    let h = iter.next().unwrap_or_else(|| w.clone());
+    out.reserve(2);
+    out.push(ExpandedDecl {
+        property: ContainIntrinsicWidth,
+        value: w,
+    });
+    out.push(ExpandedDecl {
+        property: ContainIntrinsicHeight,
+        value: h,
+    });
     Some(())
 }
 
@@ -963,13 +1001,15 @@ fn expand_position_try(
     if !longhand_accepts(PositionTryFallbacks, &fallbacks, limits) {
         return None;
     }
-    push_decls(
-        out,
-        &[
-            (PositionTryOrder, order),
-            (PositionTryFallbacks, &fallbacks),
-        ],
-    );
+    out.reserve(2);
+    out.push(ExpandedDecl {
+        property: PositionTryOrder,
+        value: order.to_owned(),
+    });
+    out.push(ExpandedDecl {
+        property: PositionTryFallbacks,
+        value: fallbacks,
+    });
     Some(())
 }
 
@@ -1039,7 +1079,7 @@ fn collect_bi_group<'a>(
     tokens: &[&'a str],
     i: &mut usize,
     limits: &StyleLimits,
-    dst: &mut Vec<&'a str>,
+    dst: &mut SmallVec<[&'a str; 4]>,
 ) {
     while *i < tokens.len()
         && tokens[*i] != "/"
@@ -1081,9 +1121,15 @@ fn expand_two_corner_radius(
                 return None;
             }
             let (v1, v2) = (vt[0], *vt.get(1).unwrap_or(&vt[0]));
-            let c1 = join2(h1, v1);
-            let c2 = join2(h2, v2);
-            push_decls(out, &[(first, &c1), (second, &c2)]);
+            out.reserve(2);
+            out.push(ExpandedDecl {
+                property: first,
+                value: join2(h1, v1),
+            });
+            out.push(ExpandedDecl {
+                property: second,
+                value: join2(h2, v2),
+            });
         }
     }
     Some(())
@@ -1254,7 +1300,15 @@ fn expand_text_box(
     if !longhand_accepts(TextBoxEdge, &edge, limits) {
         return None;
     }
-    push_decls(out, &[(TextBoxTrim, trim), (TextBoxEdge, &edge)]);
+    out.reserve(2);
+    out.push(ExpandedDecl {
+        property: TextBoxTrim,
+        value: trim.to_owned(),
+    });
+    out.push(ExpandedDecl {
+        property: TextBoxEdge,
+        value: edge,
+    });
     Some(())
 }
 
@@ -1267,7 +1321,8 @@ fn expand_text_emphasis(
     if tokens.is_empty() || tokens.len() > 3 {
         return None;
     }
-    let (mut color, mut style) = (None, Vec::new());
+    let mut color: Option<&str> = None;
+    let mut style: SmallVec<[&str; 4]> = SmallVec::new();
     for &tok in tokens {
         if color.is_none() && longhand_accepts(TextEmphasisColor, tok, limits) {
             color = Some(tok);
@@ -1283,13 +1338,15 @@ fn expand_text_emphasis(
     if !longhand_accepts(TextEmphasisStyle, &style_s, limits) {
         return None;
     }
-    push_decls(
-        out,
-        &[
-            (TextEmphasisStyle, &style_s),
-            (TextEmphasisColor, color.unwrap_or("currentcolor")),
-        ],
-    );
+    out.reserve(2);
+    out.push(ExpandedDecl {
+        property: TextEmphasisStyle,
+        value: style_s,
+    });
+    out.push(ExpandedDecl {
+        property: TextEmphasisColor,
+        value: color.unwrap_or("currentcolor").to_owned(),
+    });
     Some(())
 }
 
@@ -1302,8 +1359,11 @@ fn expand_border_image(
     if tokens.is_empty() {
         return None;
     }
-    let (mut source, mut repeat, mut slice, mut width, mut outset) =
-        (None, Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut source: Option<&str> = None;
+    let mut repeat: SmallVec<[&str; 4]> = SmallVec::new();
+    let mut slice: SmallVec<[&str; 4]> = SmallVec::new();
+    let mut width: SmallVec<[&str; 4]> = SmallVec::new();
+    let mut outset: SmallVec<[&str; 4]> = SmallVec::new();
     let mut i = 0;
     while i < tokens.len() {
         let tok = tokens[i];
@@ -1374,16 +1434,27 @@ fn expand_border_image(
     {
         return None;
     }
-    push_decls(
-        out,
-        &[
-            (BorderImageOutset, &outset_s),
-            (BorderImageRepeat, &repeat_s),
-            (BorderImageSlice, &slice_s),
-            (BorderImageSource, source_s),
-            (BorderImageWidth, &width_s),
-        ],
-    );
+    out.reserve(5);
+    out.push(ExpandedDecl {
+        property: BorderImageOutset,
+        value: outset_s,
+    });
+    out.push(ExpandedDecl {
+        property: BorderImageRepeat,
+        value: repeat_s,
+    });
+    out.push(ExpandedDecl {
+        property: BorderImageSlice,
+        value: slice_s,
+    });
+    out.push(ExpandedDecl {
+        property: BorderImageSource,
+        value: source_s.to_owned(),
+    });
+    out.push(ExpandedDecl {
+        property: BorderImageWidth,
+        value: width_s,
+    });
     Some(())
 }
 
@@ -1497,11 +1568,11 @@ fn expand_font_variant(
     if tokens.is_empty() {
         return None;
     }
-    let mut alt: Vec<&str> = Vec::new();
+    let mut alt: SmallVec<[&str; 4]> = SmallVec::new();
     let mut caps: Option<&str> = None;
-    let mut ea: Vec<&str> = Vec::new();
-    let mut lig: Vec<&str> = Vec::new();
-    let mut num: Vec<&str> = Vec::new();
+    let mut ea: SmallVec<[&str; 4]> = SmallVec::new();
+    let mut lig: SmallVec<[&str; 4]> = SmallVec::new();
+    let mut num: SmallVec<[&str; 4]> = SmallVec::new();
     let mut pos: Option<&str> = None;
     let mut emoji: Option<&str> = None;
     for &tok in tokens {
@@ -1553,18 +1624,35 @@ fn expand_font_variant(
     {
         return None;
     }
-    push_decls(
-        out,
-        &[
-            (FontVariantAlternates, &alt_s),
-            (FontVariantCaps, caps.unwrap_or("normal")),
-            (FontVariantEastAsian, &ea_s),
-            (FontVariantLigatures, &lig_s),
-            (FontVariantNumeric, &num_s),
-            (FontVariantPosition, pos.unwrap_or("normal")),
-            (FontVariantEmoji, emoji.unwrap_or("normal")),
-        ],
-    );
+    out.reserve(7);
+    out.push(ExpandedDecl {
+        property: FontVariantAlternates,
+        value: alt_s,
+    });
+    out.push(ExpandedDecl {
+        property: FontVariantCaps,
+        value: caps.unwrap_or("normal").to_owned(),
+    });
+    out.push(ExpandedDecl {
+        property: FontVariantEastAsian,
+        value: ea_s,
+    });
+    out.push(ExpandedDecl {
+        property: FontVariantLigatures,
+        value: lig_s,
+    });
+    out.push(ExpandedDecl {
+        property: FontVariantNumeric,
+        value: num_s,
+    });
+    out.push(ExpandedDecl {
+        property: FontVariantPosition,
+        value: pos.unwrap_or("normal").to_owned(),
+    });
+    out.push(ExpandedDecl {
+        property: FontVariantEmoji,
+        value: emoji.unwrap_or("normal").to_owned(),
+    });
     Some(())
 }
 
@@ -1817,7 +1905,7 @@ fn expand_background(
     let joined = tokens.join(" ");
     let layers = comma_layers(&joined, limits)?;
     let mut final_color = None;
-    let mut images = Vec::with_capacity(layers.len());
+    let mut images: SmallVec<[&str; 4]> = SmallVec::new();
     for (idx, layer) in layers.iter().enumerate() {
         let is_last = idx + 1 == layers.len();
         let (color, image) = parse_bg_layer(layer, is_last, limits)?;
@@ -1827,14 +1915,14 @@ fn expand_background(
         images.push(image);
     }
     push_decl(out, BackgroundColor, final_color.unwrap_or("initial"));
-    push_joined(out, BackgroundImage, &images);
+    push_joined(out, BackgroundImage, &images[..]);
     Some(())
 }
 
 #[cold]
 #[inline(never)]
-fn split_slash_parts(tokens: &[&str]) -> Option<Vec<String>> {
-    let mut parts = Vec::new();
+fn split_slash_parts(tokens: &[&str]) -> Option<SmallVec<[String; 4]>> {
+    let mut parts: SmallVec<[String; 4]> = SmallVec::new();
     for group in tokens.split(|tok| *tok == "/") {
         if group.is_empty() {
             return None;
@@ -1861,8 +1949,18 @@ fn expand_container(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> 
     if none && names.contains(' ') {
         return None;
     }
-    push_decl(out, ContainerName, names);
-    push_decl(out, ContainerType, kind);
+    let mut iter = parts.into_iter();
+    let names = iter.next()?;
+    let kind = iter.next().unwrap_or_else(|| "normal".to_owned());
+    out.reserve(2);
+    out.push(ExpandedDecl {
+        property: ContainerName,
+        value: names,
+    });
+    out.push(ExpandedDecl {
+        property: ContainerType,
+        value: kind,
+    });
     Some(())
 }
 
@@ -1899,13 +1997,15 @@ fn expand_grid_line(
         Some(p) => grid::parse_grid_line(p)?,
         None => auto_line(&start),
     };
-    push_decls(
-        out,
-        &[
-            (props[0], &grid_line_text(&start)),
-            (props[1], &grid_line_text(&end)),
-        ],
-    );
+    out.reserve(2);
+    out.push(ExpandedDecl {
+        property: props[0],
+        value: grid_line_text(&start),
+    });
+    out.push(ExpandedDecl {
+        property: props[1],
+        value: grid_line_text(&end),
+    });
     Some(())
 }
 #[cold]
@@ -1946,18 +2046,22 @@ fn expand_grid_area(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> 
         grid_line_text(&re),
         grid_line_text(&ce),
     ];
+    out.reserve(4);
     for (p, v) in [GridRowStart, GridColumnStart, GridRowEnd, GridColumnEnd]
         .into_iter()
         .zip(values)
     {
-        push_decl(out, p, &v);
+        out.push(ExpandedDecl {
+            property: p,
+            value: v,
+        });
     }
     Some(())
 }
 #[cold]
 #[inline(never)]
 pub fn expand_grid_template(raw_value: &str, limits: &StyleLimits) -> Option<Vec<ExpandedDecl>> {
-    let mut out = Vec::with_capacity(3);
+    let mut out = Vec::new();
     expand_grid_template_into(raw_value, limits, &mut out)?;
     Some(out)
 }
@@ -2130,8 +2234,11 @@ fn grid_template_decls(
     out.extend(props.into_iter().zip(values).map(|(p, v)| decl(p, v)));
 }
 
-fn flatten_grid_pieces<'a>(tokens: &[&'a str], limits: &StyleLimits) -> Option<Vec<&'a str>> {
-    let mut out = Vec::new();
+fn flatten_grid_pieces<'a>(
+    tokens: &[&'a str],
+    limits: &StyleLimits,
+) -> Option<SmallVec<[&'a str; 8]>> {
+    let mut out: SmallVec<[&'a str; 8]> = SmallVec::new();
     for &t in tokens {
         for p in split_quoted_pieces(t)? {
             if out.len() >= limits.max_tokens {
@@ -2190,7 +2297,9 @@ fn parse_grid_template_pieces(pieces: &[&str], limits: &StyleLimits) -> Option<G
     }
     let start = usize::from(pieces.first().is_some_and(|p| is_line_piece(p)));
     if pieces.get(start).is_some_and(|p| is_quoted_piece(p)) {
-        let (mut i, mut areas, mut sizes) = (start, Vec::new(), Vec::new());
+        let mut i = start;
+        let mut areas: SmallVec<[&str; 4]> = SmallVec::new();
+        let mut sizes: SmallVec<[&str; 4]> = SmallVec::new();
         loop {
             let s = *pieces.get(i)?;
             if !is_quoted_piece(s) || areas.len() >= limits.max_tokens {
@@ -2256,9 +2365,9 @@ fn parse_grid_template_pieces(pieces: &[&str], limits: &StyleLimits) -> Option<G
     })
 }
 
-fn split_quoted_pieces(token: &str) -> Option<Vec<&str>> {
+fn split_quoted_pieces(token: &str) -> Option<SmallVec<[&str; 8]>> {
     let bytes = token.as_bytes();
-    let mut pieces = Vec::new();
+    let mut pieces: SmallVec<[&str; 8]> = SmallVec::new();
     let mut start = 0;
     let mut i = 0;
     while i < bytes.len() {
@@ -2591,7 +2700,15 @@ fn expand_place_align(
         return None;
     }
     let (a, j) = (normalize_alignment(a), normalize_alignment(j));
-    push_decls(out, &[(align, &a), (justify, &j)]);
+    out.reserve(2);
+    out.push(ExpandedDecl {
+        property: align,
+        value: a,
+    });
+    out.push(ExpandedDecl {
+        property: justify,
+        value: j,
+    });
     Some(())
 }
 

@@ -250,13 +250,17 @@ fn try_parse_simple_selector(
     if commas >= SIMPLE_MAX_SELECTORS {
         return None;
     }
-    let mut selectors = Vec::with_capacity(commas + 1);
+    let mut selectors = Vec::new();
     let mut total_ops = 0usize;
-    for part in input.split(',') {
+    for (index, part) in input.split(',').enumerate() {
         let selector = try_parse_simple_complex(part.trim_ascii(), default_ns)?;
         total_ops = total_ops.saturating_add(selector.ops.len());
         if total_ops > max_ops {
             return None;
+        }
+        // Reserve only after the first part parses, so a rejected list allocates nothing.
+        if index == 0 {
+            selectors.reserve_exact(commas + 1);
         }
         selectors.push(selector);
     }

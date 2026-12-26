@@ -211,12 +211,19 @@ pub trait DomView {
     fn is_text(&self, node: NodeId) -> bool;
     fn is_empty_for_pseudo(&self, node: NodeId) -> bool;
     fn tag_name(&self, node: NodeId) -> Option<&str>;
-    fn tag_atom(&self, node: NodeId) -> Option<AtomId>;
+    fn tag_atom(&self, _node: NodeId) -> Option<AtomId> {
+        None
+    }
     fn namespace(&self, node: NodeId) -> NamespaceId;
     fn id_str(&self, node: NodeId) -> Option<&str>;
-    fn id_atom(&self, node: NodeId) -> Option<AtomId>;
+    fn id_atom(&self, _node: NodeId) -> Option<AtomId> {
+        None
+    }
     fn has_class(&self, node: NodeId, class_name: &str, ascii_case_insensitive: bool) -> bool;
     fn for_each_class(&self, node: NodeId, f: &mut dyn FnMut(&str));
+    fn for_each_class_atom(&self, _node: NodeId, _f: &mut dyn FnMut(AtomId, &str)) -> bool {
+        false
+    }
     fn attr_value(&self, node: NodeId, name: &str) -> Option<&str>;
     fn has_attr(&self, node: NodeId, name: &str) -> bool {
         self.attr_value(node, name).is_some()
@@ -663,6 +670,14 @@ impl DomView for TestDom {
                 f(self.atoms.resolve(*class));
             }
         }
+    }
+    fn for_each_class_atom(&self, node: NodeId, f: &mut dyn FnMut(AtomId, &str)) -> bool {
+        if let Some(classes) = self.classes.get(node.as_usize()) {
+            for class in classes {
+                f(*class, self.atoms.resolve(*class));
+            }
+        }
+        true
     }
     fn has_any_attr_matching(&self, node: NodeId, mut pred: impl FnMut(&str) -> bool) -> bool {
         let Some(attrs) = self.attrs.get(node.as_usize()) else {

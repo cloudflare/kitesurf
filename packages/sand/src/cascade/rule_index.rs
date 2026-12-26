@@ -418,14 +418,13 @@ impl BucketRanges {
     }
 
     #[inline(always)]
-    fn probe_slot<'a>(
+    fn probe_slot_range(
         &self,
         slot_index: usize,
         hash: u32,
         atoms: &AtomTable,
         key: &str,
-        bucket_rules: &'a [u32],
-    ) -> Option<&'a [u32]> {
+    ) -> Option<(u32, u32)> {
         let slot = *self.slots.get(slot_index)?;
         if slot == 0 {
             return None;
@@ -435,12 +434,11 @@ impl BucketRanges {
         if entry.hash != hash || atoms.resolve(entry.atom) != key {
             return None;
         }
-        let start = entry.start as usize;
         let end = match self.entries.get(index + 1) {
-            Some(next) => next.start as usize,
-            None => self.end as usize,
+            Some(next) => next.start,
+            None => self.end,
         };
-        Some(bucket_rules.get(start..end).unwrap_or(&[]))
+        Some((entry.start, end))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -448,8 +446,16 @@ impl BucketRanges {
     }
 
     fn lookup<'a>(&self, atoms: &AtomTable, key: &str, bucket_rules: &'a [u32]) -> &'a [u32] {
+        let (start, end) = self.lookup_range(atoms, key);
+        bucket_rules
+            .get(start as usize..end as usize)
+            .unwrap_or(&[])
+    }
+
+    /// Returns the `(start, end)` range in `bucket_rules`, or `(0, 0)` on a miss.
+    pub fn lookup_range(&self, atoms: &AtomTable, key: &str) -> (u32, u32) {
         if self.slots.is_empty() {
-            return &[];
+            return (0, 0);
         }
         let hash = hash_str(key);
         let mask = self.slots.len() - 1;
@@ -462,12 +468,12 @@ impl BucketRanges {
                 let lane = (hits.trailing_zeros() >> 3) as usize;
                 hits &= hits - 1;
                 let slot_index = (pos + lane) & mask;
-                if let Some(range) = self.probe_slot(slot_index, hash, atoms, key, bucket_rules) {
+                if let Some(range) = self.probe_slot_range(slot_index, hash, atoms, key) {
                     return range;
                 }
             }
             if Self::match_byte(word, 0) != 0 {
-                return &[];
+                return (0, 0);
             }
             pos = (pos + 8) & mask;
         }
@@ -507,6 +513,21 @@ impl RuleBuckets {
     #[inline]
     pub fn rules_for_attr(&self, atoms: &AtomTable, attr_lower: &str) -> &[u32] {
         self.rules_for(atoms, &self.attr_ranges, attr_lower)
+    }
+
+    #[inline]
+    pub fn tag_range_for(&self, atoms: &AtomTable, tag_lower: &str) -> (u32, u32) {
+        self.tag_ranges.lookup_range(atoms, tag_lower)
+    }
+
+    #[inline]
+    pub fn class_range_for(&self, atoms: &AtomTable, class: &str) -> (u32, u32) {
+        self.class_ranges.lookup_range(atoms, class)
+    }
+
+    #[inline]
+    pub fn id_range_for(&self, atoms: &AtomTable, id: &str) -> (u32, u32) {
+        self.id_ranges.lookup_range(atoms, id)
     }
 
     pub fn universal_rules(&self) -> &[u32] {

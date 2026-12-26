@@ -297,7 +297,7 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> InheritedInterner<T, Id> {
     fn with_initial_lazy(initial: T) -> Self {
         Self {
             inner: Interner::with_initial_lazy(initial),
-            inherited: vec![Id::from_index(0)],
+            inherited: Vec::new(),
         }
     }
 
@@ -321,6 +321,9 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> InheritedInterner<T, Id> {
             Some(self.intern(projection, project))
         };
         let id = self.inner.push_new(value, hash);
+        if self.inherited.is_empty() {
+            self.inherited.push(Id::from_index(0));
+        }
         self.inherited.push(inherited.unwrap_or(id));
         id
     }
@@ -402,6 +405,44 @@ struct CustomPropIndex {
     checkpoints_frozen: bool,
 }
 
+/// Atom table built on first intern so an unused pool allocates nothing.
+/// `None` behaves exactly like a fresh table holding only the empty atom.
+#[derive(Clone, Debug, Default)]
+struct LazyAtomTable(Option<AtomTable>);
+
+impl LazyAtomTable {
+    fn get(&self, value: &str) -> Option<AtomId> {
+        match &self.0 {
+            Some(table) => table.get(value),
+            None if value.is_empty() => Some(AtomId::EMPTY),
+            None => None,
+        }
+    }
+
+    fn intern(&mut self, value: &str) -> AtomId {
+        self.0.get_or_insert_with(AtomTable::new).intern(value)
+    }
+
+    fn resolve(&self, id: AtomId) -> &str {
+        self.0.as_ref().map_or("", |table| table.resolve(id))
+    }
+
+    fn byte_len(&self) -> usize {
+        self.0.as_ref().map_or(0, AtomTable::byte_len)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.as_ref().map_or(1, AtomTable::len)
+    }
+
+    fn release_lookup(&mut self) {
+        if let Some(table) = &mut self.0 {
+            table.release_lookup();
+        }
+    }
+}
+
 /// Per-document style pool; every interned index 0 is the CSS initial value.
 #[derive(Clone, Debug)]
 pub struct StylePool {
@@ -409,7 +450,7 @@ pub struct StylePool {
     rares: InheritedInterner<RareLayout, RareLayoutId>,
     paints: InheritedInterner<PaintStyle, PaintStyleId>,
     custom_props: Interner<CustomPropsEntry, CustomPropsId>,
-    custom_prop_values: AtomTable,
+    custom_prop_values: LazyAtomTable,
     custom_prop_cache: FxHashMap<(CustomPropsId, u64), CustomPropsId>,
     custom_prop_index: RefCell<CustomPropIndex>,
     custom_prop_view: CustomPropView,
@@ -421,7 +462,7 @@ pub struct StylePool {
     inherited_custom_cache: Vec<u32>,
     ext_initials: RefCell<Vec<Option<ExtValue>>>,
     cold: Option<Box<ColdPools>>,
-    atoms: AtomTable,
+    atoms: LazyAtomTable,
 }
 
 impl Default for StylePool {
@@ -455,7 +496,7 @@ impl StylePool {
                 name: AtomId::EMPTY,
                 value: None,
             }),
-            custom_prop_values: AtomTable::new(),
+            custom_prop_values: LazyAtomTable::default(),
             custom_prop_cache: FxHashMap::default(),
             custom_prop_index: RefCell::new(CustomPropIndex::default()),
             custom_prop_view: CustomPropView::default(),
@@ -467,7 +508,7 @@ impl StylePool {
             inherited_custom_cache: Vec::new(),
             ext_initials: RefCell::new(Vec::new()),
             cold: None,
-            atoms: AtomTable::new(),
+            atoms: LazyAtomTable::default(),
         }
     }
 
@@ -1306,6 +1347,20 @@ mod tests {
         let empty = pool.set_custom_prop(head, b, "");
         assert_eq!(pool.get_custom_prop(empty, b), Some(""));
         assert_eq!(pool.get_custom_prop(empty, a), Some("red"));
+    }
+
+    #[test]
+    fn fresh_pool_matches_an_empty_atom_table() {
+        let mut pool = StylePool::new();
+        assert_eq!(pool.lookup_atom(""), Some(AtomId::EMPTY));
+        assert_eq!(pool.lookup_atom("--a"), None);
+        assert_eq!(pool.atom_text(AtomId::EMPTY), "");
+        assert_eq!(pool.atom_text(AtomId(9)), "");
+        assert_eq!(pool.custom_prop_text_bytes(), 0);
+        assert_eq!(pool.custom_prop_values.len(), 1);
+        assert_eq!(pool.intern_atom(""), AtomId::EMPTY);
+        assert_eq!(pool.intern_atom("--a"), AtomId(1));
+        assert_eq!(pool.lookup_atom("--a"), Some(AtomId(1)));
     }
 
     #[test]

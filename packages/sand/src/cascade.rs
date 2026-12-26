@@ -12,7 +12,7 @@ pub mod rule_index;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
-use crate::atom::AtomTable;
+use crate::atom::{AtomId, AtomTable};
 use crate::cascade::apply::{
     apply_declarations_with_scratch, is_flex_grid, src_handle, ColdApplyState, CustomAtoms,
     ResolveEnv, WinnerEntry, WinnerSources, SRC_EAGER, SRC_HINT, SRC_INLINE, SRC_LAZY,
@@ -523,6 +523,8 @@ struct Resolver<'a, D: DomView> {
     custom_atoms: CustomAtoms,
     scratch_shorthand: Vec<ExpandedDecl>,
     tag_buf: String,
+    tag_bucket_cache: Vec<(u32, u32)>,
+    class_bucket_cache: Vec<(u32, u32)>,
     hints: Vec<(PropertyId, String)>,
     equiv_cache: Box<[Option<EquivEntry>]>,
     cold_apply: Box<ColdApplyState>,
@@ -588,6 +590,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
             custom_atoms: CustomAtoms::default(),
             scratch_shorthand: Vec::new(),
             tag_buf: String::new(),
+            tag_bucket_cache: Vec::new(),
+            class_bucket_cache: Vec::new(),
             hints: Vec::with_capacity(8),
             equiv_cache: vec![None; caps.equiv].into_boxed_slice(),
             cold_apply: Box::default(),
@@ -685,6 +689,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let base = rule_decl_src_base(meta, &self.lazy_ranges, rule_idx);
         let ranges = &self.lazy_ranges;
         let decls = rule_decl_slice_for(index, meta, &self.lazy_decls, ranges, rule_idx);
+        self.winners.reserve(decls.len());
         for (i, decl) in decls.iter().enumerate() {
             let key = rule_key(rule, meta, decl, hops);
             push_winner(&mut self.winners, key, base.wrapping_add(i as u32), decl);
@@ -1572,6 +1577,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
             &mut self.tag_buf,
             &mut self.seen_epoch,
             &mut self.seen_gen,
+            Some(&mut self.tag_bucket_cache),
+            Some(&mut self.class_bucket_cache),
         );
         let ctx = MatchContext {
             scope_root: None,
@@ -1962,6 +1969,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
             &mut self.tag_buf,
             &mut self.seen_epoch,
             &mut self.seen_gen,
+            None,
+            None,
         );
         self.pseudo_candidates.iter().any(|&idx| {
             let Some(rule) = index.rules.get(idx as usize) else {
@@ -2520,12 +2529,111 @@ struct BucketQuery<'a, D: DomView> {
     is_root: bool,
 }
 
+const UNCACHED_BUCKET_RANGE: (u32, u32) = (u32::MAX, 0);
+
+fn cached_bucket_range(
+    cache: &mut Vec<(u32, u32)>,
+    atom: AtomId,
+    compute: impl FnOnce() -> (u32, u32),
+) -> (u32, u32) {
+    let index = atom.as_u32() as usize;
+    if cache.len() <= index {
+        cache.resize(index + 1, UNCACHED_BUCKET_RANGE);
+    }
+    let Some(slot) = cache.get_mut(index) else {
+        return compute();
+    };
+    if *slot == UNCACHED_BUCKET_RANGE {
+        *slot = compute();
+    }
+    *slot
+}
+
+fn bucket_slice(buckets: &RuleBuckets, range: (u32, u32)) -> &[u32] {
+    let start = range.0 as usize;
+    let end = range.1 as usize;
+    buckets.bucket_rules.get(start..end).unwrap_or(&[])
+}
+
+fn extend_tag_fallback<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    atoms: &AtomTable,
+    buckets: &RuleBuckets,
+    tag_buf: &mut String,
+    out: &mut Candidates,
+) {
+    let Some(tag) = dom.tag_name(node) else {
+        return;
+    };
+    let lower = if tag.bytes().any(|b| b.is_ascii_uppercase()) {
+        tag_buf.clear();
+        tag_buf.push_str(tag);
+        tag_buf.make_ascii_lowercase();
+        tag_buf.as_str()
+    } else {
+        tag
+    };
+    extend_bucket(out, buckets.rules_for_tag(atoms, lower));
+}
+
+fn collect_tag_candidates<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    atoms: &AtomTable,
+    buckets: &RuleBuckets,
+    tag_buf: &mut String,
+    out: &mut Candidates,
+    cache: Option<&mut Vec<(u32, u32)>>,
+) {
+    let Some(cache) = cache else {
+        extend_tag_fallback(dom, node, atoms, buckets, tag_buf, out);
+        return;
+    };
+    let Some(atom) = dom.tag_atom(node) else {
+        extend_tag_fallback(dom, node, atoms, buckets, tag_buf, out);
+        return;
+    };
+    let range = cached_bucket_range(cache, atom, || {
+        let Some(tag) = dom.tag_name(node) else {
+            return (0, 0);
+        };
+        with_ascii_lower(tag, |lower| buckets.tag_range_for(atoms, lower))
+    });
+    extend_bucket(out, bucket_slice(buckets, range));
+}
+
+fn collect_class_candidates<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    atoms: &AtomTable,
+    buckets: &RuleBuckets,
+    out: &mut Candidates,
+    seen: &mut SeenBuckets<'_>,
+    cache: Option<&mut Vec<(u32, u32)>>,
+) {
+    if let Some(cache) = cache {
+        let handled = dom.for_each_class_atom(node, &mut |atom, class| {
+            let range = cached_bucket_range(cache, atom, || buckets.class_range_for(atoms, class));
+            seen.add(out, bucket_slice(buckets, range));
+        });
+        if handled {
+            return;
+        }
+    }
+    dom.for_each_class(node, &mut |class| {
+        seen.add(out, buckets.rules_for_class(atoms, class));
+    });
+}
+
 fn gather_bucket_candidates<D: DomView>(
     query: &BucketQuery<'_, D>,
     out: &mut Candidates,
     tag_buf: &mut String,
     seen_epoch: &mut Vec<u32>,
     seen_gen: &mut u32,
+    tag_cache: Option<&mut Vec<(u32, u32)>>,
+    class_cache: Option<&mut Vec<(u32, u32)>>,
 ) {
     let dom = query.dom;
     let atoms = query.atoms;
@@ -2543,17 +2651,7 @@ fn gather_bucket_candidates<D: DomView>(
         extend_bucket(out, &buckets.root_rules);
     }
     if !buckets.tag_ranges.is_empty() {
-        if let Some(tag) = dom.tag_name(node) {
-            let lower = if tag.bytes().any(|b| b.is_ascii_uppercase()) {
-                tag_buf.clear();
-                tag_buf.push_str(tag);
-                tag_buf.make_ascii_lowercase();
-                tag_buf.as_str()
-            } else {
-                tag
-            };
-            extend_bucket(out, buckets.rules_for_tag(atoms, lower));
-        }
+        collect_tag_candidates(dom, node, atoms, buckets, tag_buf, out, tag_cache);
     }
     if !buckets.id_ranges.is_empty() {
         if let Some(id) = dom.id_str(node) {
@@ -2561,9 +2659,7 @@ fn gather_bucket_candidates<D: DomView>(
         }
     }
     if !buckets.class_ranges.is_empty() {
-        dom.for_each_class(node, &mut |class| {
-            seen.add(out, buckets.rules_for_class(atoms, class));
-        });
+        collect_class_candidates(dom, node, atoms, buckets, out, &mut seen, class_cache);
     }
     if !buckets.attr_ranges.is_empty() || !buckets.by_attr.is_empty() {
         let used_attr_buckets = dom.for_each_attr_name(node, |attr| {
@@ -4220,6 +4316,95 @@ mod tests {
             computed(&styles, second).height,
             computed(&fresh, second).height
         );
+    }
+
+    #[test]
+    fn atom_bucket_caches_hit_and_match_string_lookup() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let html = element(&mut dom, root, "html", &[]);
+        let body = element(&mut dom, html, "body", &[]);
+        let upper = element(&mut dom, body, "DIV", &[("class", "card hot")]);
+        let lower = element(&mut dom, body, "div", &[("class", "card")]);
+        let missing = element(&mut dom, body, "p", &[("class", "absent")]);
+        let css = "div { color: rgb(1, 2, 3); } .card { width: 10px; } \
+                   .hot { color: rgb(7, 8, 9); } p { color: rgb(10, 11, 12); }";
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let limits = StyleLimits::default();
+        let presence = scan_doc_presence(&dom);
+        let index = build_rule_index_with_presence("", &[css], &media, &limits, Some(&presence));
+        let mut resolver = Resolver::new_with_presence(
+            &dom,
+            &index,
+            &limits,
+            resolve_env(&media, &fonts),
+            false,
+            presence,
+        );
+        let styles = resolver.resolve_whole_document(dom.node_count(), dom.root());
+        assert_eq!(color_of(&styles, upper), Rgba8::rgba(7, 8, 9, 255));
+        assert_eq!(color_of(&styles, lower), Rgba8::rgba(1, 2, 3, 255));
+        assert_eq!(color_of(&styles, missing), Rgba8::rgba(10, 11, 12, 255));
+        assert_eq!(computed(&styles, lower).width, LengthPctAuto::Px(10.0));
+        let div_atom = dom.tag_atom(upper).expect("div tag atom");
+        assert_eq!(Some(div_atom), dom.tag_atom(lower));
+        let div_range = index.normal.tag_range_for(&index.atoms, "div");
+        assert_ne!(div_range, (0, 0));
+        let div_cached = resolver.tag_bucket_cache.get(div_atom.as_u32() as usize);
+        assert_eq!(div_cached.copied(), Some(div_range));
+        let class_atom = |node: NodeId, name: &str| {
+            let mut found = None;
+            dom.for_each_class_atom(node, &mut |atom, class| {
+                if class == name {
+                    found = Some(atom);
+                }
+            });
+            found.expect("class atom")
+        };
+        let card_atom = class_atom(lower, "card");
+        let card_range = index.normal.class_range_for(&index.atoms, "card");
+        assert_ne!(card_range, (0, 0));
+        let card_cached = resolver.class_bucket_cache.get(card_atom.as_u32() as usize);
+        assert_eq!(card_cached.copied(), Some(card_range));
+        let absent_atom = class_atom(missing, "absent");
+        let absent_cached = resolver
+            .class_bucket_cache
+            .get(absent_atom.as_u32() as usize)
+            .copied();
+        assert_eq!(absent_cached, Some((0, 0)));
+        let (mut tag_cache, mut class_cache) = (Vec::new(), Vec::new());
+        for node in [upper, lower, missing] {
+            let query = BucketQuery {
+                dom: &dom,
+                atoms: &index.atoms,
+                buckets: &index.normal,
+                node,
+                filter: AncestorFilter::new(),
+                is_root: false,
+            };
+            let (mut cached_out, mut uncached_out) = (Candidates::new(), Candidates::new());
+            let (mut tag_buf, mut epoch, mut gen) = (String::new(), Vec::new(), 0);
+            gather_bucket_candidates(
+                &query,
+                &mut cached_out,
+                &mut tag_buf,
+                &mut epoch,
+                &mut gen,
+                Some(&mut tag_cache),
+                Some(&mut class_cache),
+            );
+            gather_bucket_candidates(
+                &query,
+                &mut uncached_out,
+                &mut tag_buf,
+                &mut epoch,
+                &mut gen,
+                None,
+                None,
+            );
+            assert_eq!(cached_out, uncached_out);
+        }
     }
 
     #[test]
