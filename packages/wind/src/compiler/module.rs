@@ -722,7 +722,7 @@ impl<'a> Compiler<'a> {
                     if let Some(store) = self.lazy_store.as_mut()
                         && let Some(entry) = store.entry_mut(*id)
                     {
-                        entry.name = atom;
+                        entry.set_name(atom);
                     }
                 }
                 ChunkStorage::Swapped(_) | ChunkStorage::Freed(_) => {}

@@ -721,6 +721,7 @@ pub struct ChunkBody {
     pub(crate) cold: Option<Box<ChunkCold>>,
     pub expected_slots: u8,
     pub ctor_samples: u8,
+    pub(crate) source_id: u16,
 }
 
 #[cfg(target_pointer_width = "32")]
@@ -793,6 +794,7 @@ impl Default for ChunkBody {
             cold: None,
             expected_slots: 0,
             ctor_samples: 0,
+            source_id: 0,
         }
     }
 }
@@ -813,6 +815,8 @@ pub struct SwappedChunk {
     pub(crate) inferred_name: Atom,
     pub(crate) length: u16,
     pub(crate) flags: u16,
+    pub(crate) source_id: u32,
+    pub(crate) source_span: Span,
 }
 
 impl SwappedChunk {
@@ -840,25 +844,11 @@ pub enum ChunkStorage {
 #[derive(Clone, Debug)]
 pub struct Chunk {
     pub(crate) entry: Entry,
-    /// All functions of a script share it.
-    /// A bundle has tens of thousands of them.
-    pub source_url: Option<std::sync::Arc<str>>,
-    /// The script and where the text of the function is in it. It stays when the body is
-    /// stored away.
-    pub text: Option<(SourceText, Span)>,
-    pub(crate) prologue: Option<Box<Prologue>>,
-    /// Whether this is engine code that was compiled after code of the page.
-    is_late_builtin: bool,
-    /// Marks a `new Function` chunk so `toString` inserts `anonymous` into its slice.
-    /// Keeping the flag here avoids defining any property on the closure at creation.
-    pub(crate) anonymous_source: bool,
-    /// Pressure rounds that still leave this chunk alone after it was restored.
-    pub(crate) spare_rounds: u8,
     pub storage: ChunkStorage,
 }
 
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<Chunk>() == 48);
+const _: () = assert!(core::mem::size_of::<Chunk>() == 16);
 
 /// Where the body of a generator starts after the code for its parameters, and the chunk with
 /// only that code, which the first call creates.
@@ -880,12 +870,6 @@ impl Chunk {
     fn with_storage(storage: ChunkStorage) -> Self {
         Self {
             entry: Entry::default(),
-            source_url: None,
-            text: None,
-            prologue: None,
-            is_late_builtin: false,
-            anonymous_source: false,
-            spare_rounds: 0,
             storage,
         }
     }
@@ -962,16 +946,12 @@ impl Chunk {
         }
     }
 
-    /// The chunks that this one can start or create functions of. They do not know it in turn,
-    /// so a function outlives the script that created it.
-    pub(crate) fn parts(&self) -> impl Iterator<Item = ChunkId> + '_ {
-        let children: &[ChunkId] = match &self.storage {
+    pub(crate) fn child_chunks(&self) -> &[ChunkId] {
+        match &self.storage {
             ChunkStorage::Resident(body) => body.child_chunks(),
             ChunkStorage::Swapped(meta) => &meta.children,
             ChunkStorage::Lazy(_) | ChunkStorage::Freed(_) => &[],
-        };
-        let prologue = self.prologue.as_deref().and_then(|prologue| prologue.chunk);
-        children.iter().copied().chain(prologue)
+        }
     }
 
     /// Memory that this chunk's code owns, for callers outside this crate.

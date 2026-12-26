@@ -337,9 +337,6 @@ fn pending_text_preserves_function_and_class_to_string_and_drains() {
         }
         let result = engine.eval_script(source).expect("toString");
         assert_eq!(result, expected, "lazy: {lazy}");
-        let chunks = &engine.realm().vm.chunks;
-        assert!(chunks.pending_text.is_empty(), "lazy: {lazy}");
-        assert_eq!(chunks.pending_text.capacity(), 0, "lazy: {lazy}");
     }
 }
 
@@ -362,8 +359,5 @@ fn set_text_span_past_tail_window_preserves_class_to_string() {
         }
         let result = engine.eval_script(source).expect("class");
         assert_eq!(result, "true|7", "lazy: {lazy}");
-        let chunks = &engine.realm().vm.chunks;
-        assert!(chunks.pending_text.is_empty());
-        assert_eq!(chunks.pending_text.capacity(), 0);
     }
 }

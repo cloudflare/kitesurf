@@ -22,10 +22,12 @@ pub(crate) fn source_offset_at(chunks: &ChunkArena, chunk_id: ChunkId, pc: u32) 
     let Some(span) = body.span_at(pc.saturating_sub(1) as usize) else {
         return 0;
     };
-    let text = chunk.text.as_ref().and_then(|(source, _)| {
-        let range = span.start as usize..span.end as usize;
-        source.get(range)
-    });
+    let text = chunks
+        .source_text_by_id(chunks.source_id_of_body(chunk_id, body))
+        .and_then(|source| {
+            let range = span.start as usize..span.end as usize;
+            source.get(range)
+        });
     span.start + text.map_or(0, property_start) as u32
 }
 

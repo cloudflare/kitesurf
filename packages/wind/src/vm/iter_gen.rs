@@ -855,12 +855,13 @@ pub(crate) fn add_join_window(
 /// Where the body of a generator function starts, and the chunk for the code before it once a
 /// call has made that. `None` means that the code of the function is not in memory.
 pub(super) fn prologue_of(vm: &mut Vm, chunk: ChunkId) -> Option<Prologue> {
-    let entry = vm.chunks.get_mut(chunk)?;
-    if entry.prologue.is_none() {
-        let end = entry.as_resident()?.body_start();
-        entry.prologue = Some(Box::new(Prologue { end, chunk: None }));
+    if let Some(prologue) = vm.chunks.prologue(chunk) {
+        return Some(prologue);
     }
-    entry.prologue.as_deref().copied()
+    let end = vm.chunks.get(chunk)?.as_resident()?.body_start();
+    let prologue = Prologue { end, chunk: None };
+    vm.chunks.set_prologue(chunk, prologue);
+    Some(prologue)
 }
 
 fn build_prologue_chunk(
@@ -911,13 +912,12 @@ fn build_prologue_chunk(
         cold,
         expected_slots: body.expected_slots,
         ctor_samples: body.ctor_samples,
+        source_id: 0,
     };
     chunk.set_class_defs(body.class_defs().into());
-    let text = vm.chunks.get(original).and_then(|entry| entry.text.clone());
+    let sid = vm.chunks.source_id_of(original);
     let id = vm.chunks.push(chunk);
-    if let Some(entry) = vm.chunks.get_mut(id) {
-        entry.text = text;
-    }
+    vm.chunks.set_chunk_source_id(id, sid);
     Ok(id)
 }
 
@@ -932,12 +932,11 @@ pub(super) fn prologue_chunk(
         return Ok(chunk);
     }
     let built = build_prologue_chunk(vm, original, prologue.end as usize)?;
-    if let Some(entry) = vm.chunks.get_mut(original) {
-        entry.prologue = Some(Box::new(Prologue {
-            chunk: Some(built),
-            ..prologue
-        }));
-    }
+    let prologue = Prologue {
+        chunk: Some(built),
+        ..prologue
+    };
+    vm.chunks.set_prologue(original, prologue);
     Ok(built)
 }
 

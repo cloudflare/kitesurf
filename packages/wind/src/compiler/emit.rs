@@ -142,7 +142,6 @@ pub(crate) struct FuncCtx {
     /// once for each function with a constant, would take longer than compiling it.
     pub body: Range,
     pub source_span: Span,
-    pub text_span: Span,
     /// The label of `ChunkBody::body_start`.
     pub body_label: Option<usize>,
     pub expected_slots: u8,
@@ -228,7 +227,6 @@ impl FuncCtx {
             eval: Default::default(),
             body: Range::EMPTY,
             source_span: Span::default(),
-            text_span: Span::default(),
             body_label: None,
             expected_slots: 0,
             ctor_samples: 0,

@@ -111,7 +111,6 @@ impl FuncCtx {
             eval,
             body,
             source_span,
-            text_span,
             body_label,
             expected_slots,
             ctor_samples,
@@ -183,7 +182,6 @@ impl FuncCtx {
         eval.eval_script = None;
         *body = crate::parser::ast::Range::EMPTY;
         *source_span = crate::error::Span::default();
-        *text_span = crate::error::Span::default();
         *body_label = None;
         *expected_slots = 0;
         *ctor_samples = 0;
@@ -428,6 +426,7 @@ impl super::Compiler<'_> {
             cold,
             expected_slots: f.expected_slots,
             ctor_samples: f.ctor_samples,
+            source_id: 0,
         };
         body.set_class_defs(class_defs.into_boxed_slice());
         if f.steps_before_jump {
@@ -437,7 +436,6 @@ impl super::Compiler<'_> {
         debug_assert_eq!(entry::scan_code(&body.code), Some(f.scan_bits));
         body.flags.0 |= entry::flags_from_scan(f.scan_bits);
         let parent = f.parent;
-        let text_span = f.text_span;
         if self.spare_funcs.len() < 2 && f.is_worth_keeping() {
             f.clear_for_reuse();
             if self.spare_funcs.capacity() == 0 {
@@ -446,7 +444,7 @@ impl super::Compiler<'_> {
             self.spare_funcs.push(f);
         }
         self.cur = parent.unwrap_or(0);
-        Ok(self.chunks.push_with_text(body, text_span))
+        Ok(self.chunks.push(body))
     }
 }
 

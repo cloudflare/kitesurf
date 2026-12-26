@@ -30,7 +30,7 @@ pub(super) fn set_chunk_inferred_name(
         ChunkStorage::Resident(body) => body.inferred_name = name,
         ChunkStorage::Lazy(id) => {
             if let Some(entry) = lazy_store.as_mut().and_then(|s| s.entry_mut(*id)) {
-                entry.inferred_name = name;
+                entry.set_inferred_name(name);
             }
         }
         ChunkStorage::Swapped(_) | ChunkStorage::Freed(_) => {}
@@ -398,9 +398,10 @@ impl<'a> Compiler<'a> {
             cold,
             expected_slots: 0,
             ctor_samples: 0,
+            source_id: 0,
         };
         debug_assert!(crate::compiler::verify_chunk(&body).is_ok());
-        Some(self.chunks.push_with_text(body, span))
+        Some(self.chunks.push(body))
     }
 
     #[allow(clippy::too_many_arguments)]

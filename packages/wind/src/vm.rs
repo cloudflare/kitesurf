@@ -841,9 +841,7 @@ impl Vm {
     /// Returns the source URL of the innermost active frame's chunk.
     pub(crate) fn active_source_url(&self) -> Option<&str> {
         let frame = self.frames.last()?;
-        self.chunks
-            .get(frame.chunk())
-            .and_then(|chunk| chunk.source_url.as_deref())
+        self.chunk_source_url(frame.chunk())
     }
 
     /// Returns the register base of the top frame.

@@ -94,7 +94,7 @@ pub(crate) fn source_text(vm: &Vm, value: Value) -> Option<String> {
         return None;
     }
     let chunk = crate::vm::upvalue::closure_chunk(header)?;
-    Some(vm.chunks.get(chunk)?.source_text()?.to_owned())
+    Some(vm.chunk_source_text(chunk)?.to_owned())
 }
 
 #[optimize(size)]

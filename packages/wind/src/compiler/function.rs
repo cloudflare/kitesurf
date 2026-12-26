@@ -267,7 +267,6 @@ impl<'a> Compiler<'a> {
         self.push_func(Some(parent), strict, is_arrow, name);
         self.ctx_mut().body = body_range;
         self.ctx_mut().source_span = span;
-        self.ctx_mut().text_span = span;
         if self.pending_lazy_plan.is_some() {
             self.apply_pending_lazy_plan();
         }
@@ -801,9 +800,10 @@ impl<'a> Compiler<'a> {
                 cold,
                 expected_slots: 0,
                 ctor_samples: 0,
+                source_id: 0,
             };
             debug_assert!(crate::compiler::verify_chunk(&body).is_ok());
-            return Ok(self.chunks.push_with_text(body, span));
+            return Ok(self.chunks.push(body));
         }
         self.push_func(
             Some(parent),

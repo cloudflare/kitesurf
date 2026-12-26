@@ -59,7 +59,7 @@ impl Vm {
         let first = self.chunks.mark();
         let chunk = crate::compiler::lazy_store::compile_script_source(self, source)?;
         if let Some(url) = url {
-            self.chunks.set_source_url(first, url);
+            self.set_source_url(first, url);
         }
         Ok(chunk)
     }
@@ -87,7 +87,7 @@ impl Vm {
             crate::compiler::bytecode::ChunkStorage::Lazy(lazy_id) => self
                 .lazy_store
                 .entry(*lazy_id)
-                .map_or(crate::atom::Atom::INVALID, |entry| entry.name),
+                .map_or(crate::atom::Atom::INVALID, |entry| entry.name()),
             _ => chunk.name(),
         }
     }
@@ -115,7 +115,7 @@ impl Vm {
             crate::compiler::bytecode::ChunkStorage::Lazy(lazy_id) => self
                 .lazy_store
                 .entry(*lazy_id)
-                .map_or(0, |entry| entry.length),
+                .map_or(0, |entry| self.lazy_store.length_of(*lazy_id, entry)),
             _ => chunk.length(),
         }
     }
@@ -127,8 +127,72 @@ impl Vm {
             crate::compiler::bytecode::ChunkStorage::Lazy(lazy_id) => self
                 .lazy_store
                 .entry(*lazy_id)
-                .map(|entry| crate::compiler::bytecode::ChunkFlags(entry.chunk_flags)),
+                .map(|entry| crate::compiler::bytecode::ChunkFlags(entry.chunk_flags())),
             _ => chunk.flags(),
+        }
+    }
+
+    /// Assigns `url` to every chunk that was added after `mark`.
+    pub fn set_source_url(&mut self, mark: ChunkMark, url: impl Into<Arc<str>>) {
+        self.set_source_url_arc(mark, url.into());
+    }
+
+    #[optimize(size)]
+    pub fn set_source_url_arc(&mut self, mark: ChunkMark, url: Arc<str>) {
+        let sid = self.chunks.set_source_url_arc(mark, Arc::clone(&url));
+        self.lazy_store
+            .set_url_for_chunks(&self.chunks, mark, url, sid);
+    }
+
+    pub fn chunk_source_text(&self, id: ChunkId) -> Option<&str> {
+        self.chunks.source_text(&self.lazy_store, id)
+    }
+
+    #[optimize(size)]
+    pub fn chunk_script_source(&self, id: ChunkId) -> Option<SourceText> {
+        let chunk = self.chunks.get(id)?;
+        match &chunk.storage {
+            crate::compiler::bytecode::ChunkStorage::Lazy(lazy_id) => {
+                let entry = self.lazy_store.entry(*lazy_id)?;
+                let script = self.lazy_store.script_of(*lazy_id, entry);
+                self.lazy_store.script_source(script)
+            }
+            _ => self
+                .chunks
+                .source_text_by_id(self.chunks.source_id_of(id))
+                .cloned(),
+        }
+    }
+
+    #[optimize(size)]
+    pub(crate) fn chunk_source_url(&self, id: ChunkId) -> Option<&str> {
+        let chunk = self.chunks.get(id)?;
+        match &chunk.storage {
+            crate::compiler::bytecode::ChunkStorage::Lazy(lazy_id) => {
+                let entry = self.lazy_store.entry(*lazy_id)?;
+                let script = self.lazy_store.script_of(*lazy_id, entry);
+                self.lazy_store.script_url_ref(script).map(Arc::as_ref)
+            }
+            _ => self
+                .chunks
+                .source_url_by_id(self.chunks.source_id_of(id))
+                .map(Arc::as_ref),
+        }
+    }
+
+    #[optimize(size)]
+    pub(crate) fn chunk_source_url_arc(&self, id: ChunkId) -> Option<Arc<str>> {
+        let chunk = self.chunks.get(id)?;
+        match &chunk.storage {
+            crate::compiler::bytecode::ChunkStorage::Lazy(lazy_id) => {
+                let entry = self.lazy_store.entry(*lazy_id)?;
+                let script = self.lazy_store.script_of(*lazy_id, entry);
+                self.lazy_store.script_url_ref(script).cloned()
+            }
+            _ => self
+                .chunks
+                .source_url_by_id(self.chunks.source_id_of(id))
+                .cloned(),
         }
     }
 

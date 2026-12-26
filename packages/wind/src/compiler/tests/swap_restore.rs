@@ -380,6 +380,8 @@ fn swapped_meta(bytes: &[u8], roots: Vec<Value>) -> SwappedChunk {
         inferred_name: Atom::INVALID,
         length: 0,
         flags: 0,
+        source_id: 0,
+        source_span: Default::default(),
     }
 }
 

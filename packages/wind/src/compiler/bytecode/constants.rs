@@ -203,7 +203,6 @@ impl ChunkArena {
     pub(crate) fn constants_are_marked(&mut self) {
         self.recent = Vec::new();
         self.renewed = Vec::new();
-        self.pending_text = Vec::new();
     }
 
     /// Has to follow every change of the constants of a chunk that exists already.

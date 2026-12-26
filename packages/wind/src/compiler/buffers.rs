@@ -359,6 +359,7 @@ pub(crate) fn finalize_detached(
         cold,
         expected_slots: func.expected_slots,
         ctor_samples: func.ctor_samples,
+        source_id: 0,
     };
     body.set_class_defs(class_defs);
     if func.steps_before_jump {
@@ -368,7 +369,7 @@ pub(crate) fn finalize_detached(
     verify_chunk_inner(&body)?;
     debug_assert_eq!(entry::scan_code(&body.code), Some(func.scan_bits));
     body.flags.0 |= entry::flags_from_scan(func.scan_bits);
-    let id = chunks.push_with_text(body, func.text_span);
+    let id = chunks.push(body);
     heap.external.set_code_bytes(chunks.page_bytes());
     Ok(id)
 }
@@ -519,19 +520,20 @@ mod tests {
              }})();"
         );
         engine.eval_script(&source).expect("setup");
-        let broken_entry = engine
-            .realm_mut()
-            .vm
+        let vm = &mut engine.realm_mut().vm;
+        let broken_id = vm
             .lazy_store
             .entries
-            .iter_mut()
-            .find(|entry| {
-                entry.is_live()
+            .iter()
+            .enumerate()
+            .find_map(|(index, entry)| {
+                (entry.is_live()
                     && (entry.source_end - entry.source_start) as usize >= PREALLOC_MIN_SOURCE
-                    && entry.plan_len > 0
+                    && vm.lazy_store.plan_len_of(index as u32, entry) > 0)
+                    .then_some(index as u32)
             })
             .expect("deferred large closure");
-        broken_entry.plan_len = 0;
+        vm.lazy_store.set_plan_len(broken_id, 0);
         for _ in 0..2 {
             let err = engine.eval_script("fns[0]()").expect_err("plan miss");
             assert_eq!(err.kind, crate::error::ErrorKind::InternalError);

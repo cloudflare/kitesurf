@@ -1100,7 +1100,7 @@ fn module_function_to_string_returns_source() {
         .as_object()
         .and_then(|id| crate::vm::upvalue::closure_chunk(r.vm.heap.header(id)))
         .expect("a class");
-    let text = r.vm.chunks.get(id).and_then(|chunk| chunk.source_text());
+    let text = r.vm.chunk_source_text(id);
     assert_eq!(text, Some("class { x = 1 }"));
 }
 
