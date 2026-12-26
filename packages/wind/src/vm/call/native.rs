@@ -383,9 +383,6 @@ pub(super) fn run_shortcut(
         if shortcut == Shortcut::CLZ32 {
             return clz32_shortcut(first).to_bits();
         }
-        if shortcut == Shortcut::PARSE_INT {
-            return parse::parse_int_shortcut(vm, argc, first, second).to_bits();
-        }
         if let Some(method) = Method::of(shortcut.0) {
             let a = site_bits as u8;
             let resume_pc = (site_bits >> 32) as u32;

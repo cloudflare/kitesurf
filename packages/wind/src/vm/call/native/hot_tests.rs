@@ -863,3 +863,35 @@ fn direct_json_parse_shortcut_and_small_uint_paths_match_v8() {
     }
     assert!(engine.realm().vm.heap.miscounted().is_empty());
 }
+
+#[test]
+fn hot_parse_int_fast_path_and_fallbacks_match_v8() {
+    let source = r#"(() => {
+      const show = (v) => Object.is(v, -0) ? "-0" : String(v);
+      return [
+        parseInt(),
+        parseInt("42px", 10),
+        parseInt("42px"),
+        parseInt("42px", 0),
+        parseInt("42px", undefined),
+        parseInt(42),
+        parseInt(-2147483648, 10),
+        parseInt(0, 0),
+        parseInt(""),
+        parseInt("7", 10),
+        parseInt("a", 10),
+        parseInt("0x10"),
+        parseInt("0x10", 10),
+        parseInt(" -42", 10),
+        parseInt("1000000000", 10),
+        parseInt("42", -0),
+        parseInt("101", 2),
+        Number.parseInt("99px", 10),
+        parseInt.call(null, "123px", 10),
+      ].map(show).join("|");
+    })()"#;
+    assert_eq!(
+        eval(source),
+        "NaN|42|42|42|42|42|-2147483648|0|NaN|7|NaN|16|0|-42|1000000000|42|5|99|123"
+    );
+}

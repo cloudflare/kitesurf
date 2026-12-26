@@ -604,6 +604,22 @@ pub(in crate::vm::call) fn run_hot(
         }
         Shortcut::GLOBAL_IS_NAN => global_num_pred(true, arg_or_undef(vm, window, argc)),
         Shortcut::GLOBAL_IS_FINITE => global_num_pred(false, arg_or_undef(vm, window, argc)),
+        Shortcut::PARSE_INT => {
+            let Some(first) = read_arg1(vm, window, argc) else {
+                return HotOutcome::Done(Packed::from_bits(Value::from_f64(f64::NAN).to_bits()));
+            };
+            let second = if argc >= 2 {
+                vm.regs.get(window + 3).copied().unwrap_or(Value::UNDEFINED)
+            } else {
+                Value::UNDEFINED
+            };
+            let val = super::parse::parse_int_leaf(vm, argc, first, second);
+            if !val.is_empty() {
+                HotOutcome::Done(Packed::from_bits(val.to_bits()))
+            } else {
+                done_or_fallback(super::parse::parse_int_shortcut(vm, argc, first, second))
+            }
+        }
         Shortcut::OBJECT_ASSIGN if argc == 2 => {
             let Some((first, second)) = read_args2(vm, window, argc) else {
                 return HotOutcome::Fallback;
