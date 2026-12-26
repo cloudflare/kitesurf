@@ -33,6 +33,17 @@ impl SortKey {
     }
 }
 
+/// Non-generic sort core so callers share one `sort_unstable_by` instantiation.
+#[inline(never)]
+fn sort_indices_stable_dyn(
+    len: usize,
+    cmp: &mut dyn FnMut(usize, usize) -> Ordering,
+) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..len).collect();
+    order.sort_unstable_by(|&left, &right| cmp(left, right).then_with(|| left.cmp(&right)));
+    order
+}
+
 /// Returns `0..len` ordered by `cmp`, ties broken by the original index so the unstable
 /// sort matches a stable one.
 #[inline]
@@ -40,9 +51,7 @@ pub(crate) fn sort_indices_stable<F: FnMut(usize, usize) -> Ordering>(
     len: usize,
     mut cmp: F,
 ) -> Vec<usize> {
-    let mut order: Vec<usize> = (0..len).collect();
-    order.sort_unstable_by(|&left, &right| cmp(left, right).then_with(|| left.cmp(&right)));
-    order
+    sort_indices_stable_dyn(len, &mut cmp)
 }
 
 /// Orders keys that are all strings too short to charge fuel, reading each string's view once

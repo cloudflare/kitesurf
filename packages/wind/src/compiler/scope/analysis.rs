@@ -17,7 +17,9 @@ use crate::parser::ast::*;
 /// Receives what a walk over statements and expressions finds. Nested functions and classes are
 /// walked like the code around them.
 pub(crate) trait Visit {
-    const NEEDS_EXPR: bool = false;
+    fn needs_expr(&self) -> bool {
+        false
+    }
 
     fn identifier(&mut self, _: Atom, _start: u32) {}
     fn eval_call(&mut self, _start: u32) {}
@@ -84,23 +86,26 @@ fn push_template_children(arena: &AstArena, parts: Range, pending: &mut Pending)
     }
 }
 
-pub(super) struct BodyScanner<'a, V: Visit> {
-    tracker: &'a mut V,
+pub(super) struct BodyScanner<'a> {
+    tracker: &'a mut dyn Visit,
     max_pos: u32,
     eval_atom: Atom,
+    needs_expr: bool,
 }
 
-impl<'a, V: Visit> BodyScanner<'a, V> {
-    pub(super) fn new(tracker: &'a mut V, max_pos: u32, eval_atom: Atom) -> Self {
+impl<'a> BodyScanner<'a> {
+    pub(super) fn new(tracker: &'a mut dyn Visit, max_pos: u32, eval_atom: Atom) -> Self {
+        let needs_expr = tracker.needs_expr();
         Self {
             tracker,
             max_pos,
             eval_atom,
+            needs_expr,
         }
     }
 }
 
-impl<V: Visit> AstVisitor for BodyScanner<'_, V> {
+impl AstVisitor for BodyScanner<'_> {
     fn visit_stmt(&mut self, arena: &AstArena, id: StmtId) {
         if id.is_none() {
             return;
@@ -180,7 +185,7 @@ impl<V: Visit> AstVisitor for BodyScanner<'_, V> {
             if node.span.start >= self.max_pos {
                 continue;
             }
-            if V::NEEDS_EXPR {
+            if self.needs_expr {
                 self.tracker.expr(arena, id);
             }
             match &node.kind {
@@ -276,7 +281,7 @@ impl<V: Visit> AstVisitor for BodyScanner<'_, V> {
     }
 }
 
-impl<V: Visit> BodyScanner<'_, V> {
+impl BodyScanner<'_> {
     fn declarators(&mut self, arena: &AstArena, kind: VarKind, decls: Range) {
         for decl in arena.declarators(decls) {
             self.tracker.declarator(arena, kind, decl);
@@ -376,31 +381,31 @@ impl<V: Visit> BodyScanner<'_, V> {
 
 /// Shows `visitor` the parameters and the body of a function.
 /// The function itself does not count as a closure.
-pub(crate) fn visit_function<V: Visit>(
+pub(crate) fn visit_function(
     arena: &AstArena,
     id: FnId,
     eval_atom: Atom,
-    visitor: &mut V,
+    visitor: &mut dyn Visit,
 ) {
     let mut scanner = BodyScanner::new(visitor, u32::MAX, eval_atom);
     walk_function(&mut scanner, arena, id);
 }
 
-pub(crate) fn visit_expr<V: Visit>(
+pub(crate) fn visit_expr(
     arena: &AstArena,
     expr: ExprId,
     eval_atom: Atom,
-    visitor: &mut V,
+    visitor: &mut dyn Visit,
 ) {
     let mut scanner = BodyScanner::new(visitor, u32::MAX, eval_atom);
     scanner.visit_expr(arena, expr);
 }
 
-pub(crate) fn visit_stmt<V: Visit>(
+pub(crate) fn visit_stmt(
     arena: &AstArena,
     stmt: StmtId,
     eval_atom: Atom,
-    visitor: &mut V,
+    visitor: &mut dyn Visit,
 ) {
     let mut scanner = BodyScanner::new(visitor, u32::MAX, eval_atom);
     scanner.visit_stmt(arena, stmt);
@@ -487,7 +492,9 @@ impl Facts {
 }
 
 impl Visit for Facts {
-    const NEEDS_EXPR: bool = true;
+    fn needs_expr(&self) -> bool {
+        true
+    }
 
     fn identifier(&mut self, atom: Atom, _start: u32) {
         let depth = self.depth.min(8);

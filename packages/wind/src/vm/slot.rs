@@ -261,18 +261,35 @@ pub(crate) fn with_slot<R>(vm: &mut Vm, body: impl FnOnce(&mut Vm) -> R) -> R {
     with_slot_outer(vm, body)
 }
 
-/// Outlined outer swap path for `with_slot` so nested `ptr::eq` hits add no guard frame.
-/// Falls back to running directly on `vm` if another realm currently holds the slot.
+/// Non-generic outer swap path so `with_slot` callers share one `SwapGuard` frame.
 #[inline(never)]
-fn with_slot_outer<R>(vm: &mut Vm, body: impl FnOnce(&mut Vm) -> R) -> R {
+fn with_slot_outer_dyn(vm: &mut Vm, body: &mut dyn FnMut(&mut Vm)) {
     SLOT.with(|cell| {
         if let Ok(mut guard) = cell.try_borrow_mut() {
             let slot_vm = guard.get_or_insert_with(empty_placeholder);
             let lease = SwapGuard::enter(vm, slot_vm);
-            return body(lease.slot);
+            body(lease.slot);
+            return;
         }
-        body(vm)
-    })
+        body(vm);
+    });
+}
+
+/// Outlined outer swap path for `with_slot` so nested `ptr::eq` hits add no guard frame.
+/// Falls back to running directly on `vm` if another realm currently holds the slot.
+#[inline(always)]
+fn with_slot_outer<R>(vm: &mut Vm, body: impl FnOnce(&mut Vm) -> R) -> R {
+    let mut body = Some(body);
+    let mut out = None;
+    with_slot_outer_dyn(vm, &mut |vm| {
+        if let Some(f) = body.take() {
+            out = Some(f(vm));
+        }
+    });
+    match out {
+        Some(value) => value,
+        None => unreachable!(),
+    }
 }
 
 /// Swaps `vm` into the static slot for the outermost run, or falls back when busy.
