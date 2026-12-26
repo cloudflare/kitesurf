@@ -188,22 +188,7 @@ fn constructor_prototype_cache_handles_many_shapes_and_non_objects() {
 fn is_instance_of_cached(vm: &super::Vm, constructor: super::Value) -> bool {
     let key = constructor.0 ^ crate::value::TAG_OBJECT;
     let entry = vm.constructor_shapes.instance_of[super::instance_of_slot(key)];
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
-    if entry.key != key || (entry.epoch_aux >> 32) as u32 != epoch {
-        return false;
-    }
-    if vm.heap.get_word(key as u32, 0) != entry.word0 {
-        return false;
-    }
-    let aux = entry.epoch_aux as u32;
-    if aux & super::ENTRY_DICT_BIT == 0 {
-        return true;
-    }
-    let dict_id = (vm.heap.get_word(key as u32, 1) >> 32) as u32;
-    vm.heap
-        .dicts
-        .get_raw(dict_id)
-        .is_some_and(|dict| dict.layout_epoch() == entry.dict_layout)
+    entry.key == key && (entry.epoch_proto as u32) == vm.heap.shapes.instance_of_epoch()
 }
 
 #[test]

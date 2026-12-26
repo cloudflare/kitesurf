@@ -77,6 +77,7 @@ impl super::ShapeTable {
             proto_write_epoch: 0,
             own_accessor_epoch: 0,
             ctor_proto_epoch: 0,
+            instance_of_epoch: 0,
             gc_object_epoch: 0,
             shapes_for_deletes: super::MAX_SHAPES_FOR_DELETES,
             extra_bytes: 0,
@@ -365,6 +366,7 @@ impl DictObject {
 
     /// Generation bumped on key add, delete, or redefine, but not on plain value overwrites.
     /// Lets `instanceof` validate dictionary constructors without marking them `FLAG_IS_PROTO`.
+    #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn layout_epoch(&self) -> u32 {
         self.layout_epoch

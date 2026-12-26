@@ -24,8 +24,6 @@ const INSTANCE_OF_ENTRIES: usize = 32;
 const DICT_PROTO_SLOTS: usize = 32;
 const RESOLVED_SLOW: u32 = 0;
 const RESOLVED_FALSE: u32 = u32::MAX;
-const RESOLVED_MISS: u32 = u32::MAX - 1;
-const ENTRY_DICT_BIT: u32 = 1 << 31;
 pub(super) const CTOR_KIND_NATIVE_BASE: u8 = 5;
 pub(super) const CTOR_KIND_ARRAY: u8 = 5;
 pub(super) const CTOR_KIND_MAP: u8 = 6;
@@ -41,25 +39,19 @@ pub(crate) fn is_ctor_watched_atom(atom: Atom) -> bool {
     atom == Atom::PROTOTYPE || atom == HANDLER
 }
 
-/// Cached constructor layout for plain `instanceof` without setting `FLAG_IS_PROTO` on it.
-/// Dynamic shapes read the inline slot; dict constructors check `DictObject::layout_epoch`.
+/// Cached constructor prototype for plain `instanceof` without setting `FLAG_IS_PROTO`.
+/// Low 32 bits of `epoch_proto` hold `instance_of_epoch`; high 32 hold prototype raw ID.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct InstanceOfEntry {
     key: u64,
-    word0: u64,
-    epoch_aux: u64,
-    dict_layout: u32,
-    _pad: u32,
+    epoch_proto: u64,
 }
 
 impl InstanceOfEntry {
     const EMPTY: Self = Self {
         key: 0,
-        word0: 0,
-        epoch_aux: 0,
-        dict_layout: 0,
-        _pad: 0,
+        epoch_proto: 0,
     };
 }
 
@@ -348,16 +340,20 @@ pub(super) fn cache_builtin_ctor_entry(
 pub(super) fn instance_of_function(vm: &mut Vm, value: Value, constructor: Value) -> Option<bool> {
     let key = constructor.0 ^ TAG_OBJECT;
     let slot = instance_of_slot(key);
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
     let entry = &vm.constructor_shapes.instance_of[slot];
-    let epoch_aux = entry.epoch_aux;
-    let mut prototype = RESOLVED_MISS;
-    if entry.key == key && (epoch_aux >> 32) as u32 == epoch {
-        prototype = cached_prototype(vm, value, key as usize, entry, epoch_aux as u32);
+    let epoch_proto = entry.epoch_proto;
+    if entry.key == key && (epoch_proto as u32) == vm.heap.shapes.instance_of_epoch() {
+        let Some(obj) = value.as_object() else {
+            return Some(false);
+        };
+        let prototype = (epoch_proto >> 32) as u32;
+        return if prototype != 0 {
+            walk_prototype_chain(vm.heap.cells.as_slice(), obj.raw(), prototype)
+        } else {
+            None
+        };
     }
-    if prototype == RESOLVED_MISS {
-        prototype = resolve_instance_of(vm, value, constructor, slot);
-    }
+    let prototype = resolve_instance_of(vm, value, constructor, slot);
     if prototype == RESOLVED_SLOW {
         return None;
     }
@@ -370,50 +366,7 @@ pub(super) fn instance_of_function(vm: &mut Vm, value: Value, constructor: Value
     walk_prototype_chain(vm.heap.cells.as_slice(), obj.raw(), prototype)
 }
 
-#[inline(always)]
-fn cached_prototype(
-    vm: &Vm,
-    value: Value,
-    id_raw: usize,
-    entry: &InstanceOfEntry,
-    aux: u32,
-) -> u32 {
-    let cells = vm.heap.cells.as_slice();
-    let Some(g0) = cells.get(id_raw) else {
-        return RESOLVED_MISS;
-    };
-    if g0[0] != entry.word0 {
-        return RESOLVED_MISS;
-    }
-    if aux & ENTRY_DICT_BIT == 0 {
-        if !value.is_object() {
-            return RESOLVED_FALSE;
-        }
-        let word_granule = id_raw + 2 + ((aux >> 1) as usize);
-        let Some(cell) = cells.get(word_granule) else {
-            return RESOLVED_MISS;
-        };
-        return Value(cell[(aux & 1) as usize])
-            .as_object()
-            .map_or(RESOLVED_SLOW, ObjectId::raw);
-    }
-    let Some(dict) = vm.heap.dicts.get_raw((g0[1] >> 32) as u32) else {
-        return RESOLVED_MISS;
-    };
-    if dict.layout_epoch() != entry.dict_layout {
-        return RESOLVED_MISS;
-    }
-    if !value.is_object() {
-        return RESOLVED_FALSE;
-    }
-    let Some(slot_entry) = dict.slots().get((aux & !ENTRY_DICT_BIT) as usize) else {
-        return RESOLVED_MISS;
-    };
-    slot_entry
-        .value
-        .as_object()
-        .map_or(RESOLVED_SLOW, ObjectId::raw)
-}
+const _: () = assert!(ObjectKind::Proxy as u8 == ObjectKind::Host as u8 + 1);
 
 #[inline(always)]
 fn walk_prototype_chain(cells: &[[u64; 2]], mut current: u32, prototype: u32) -> Option<bool> {
@@ -422,7 +375,7 @@ fn walk_prototype_chain(cells: &[[u64; 2]], mut current: u32, prototype: u32) ->
             .get(current as usize..)
             .and_then(|s| s.first_chunk::<2>())?;
         let kind = ((pair[1][1] >> 16) & 0xFF) as u8;
-        if kind == ObjectKind::Host as u8 || kind == ObjectKind::Proxy as u8 {
+        if kind.wrapping_sub(ObjectKind::Host as u8) <= 1 {
             return None;
         }
         let next = (pair[0][0] >> 32) as u32;
@@ -462,7 +415,7 @@ fn resolve_instance_of(vm: &mut Vm, value: Value, constructor: Value, slot: usiz
     {
         return RESOLVED_SLOW;
     }
-    let (prototype, cache_aux, dict_layout) = if header.shape == ShapeId::DICT {
+    let prototype = if header.shape == ShapeId::DICT {
         let Some(dict) = vm.heap.dicts.get_raw(header.aux) else {
             return RESOLVED_SLOW;
         };
@@ -473,15 +426,12 @@ fn resolve_instance_of(vm: &mut Vm, value: Value, constructor: Value, slot: usiz
         if entry.flags.is_accessor() || dict.contains_key(HANDLER) {
             return RESOLVED_SLOW;
         }
-        let aux = (pos < ENTRY_DICT_BIT as usize).then_some(ENTRY_DICT_BIT | pos as u32);
-        (entry.value, aux, dict.layout_epoch())
+        entry.value
     } else {
         let Some(prop_slot) = prototype_slot_of(vm, header.shape) else {
             return RESOLVED_SLOW;
         };
-        let proto_val = read_own_slot(vm, id, header, prop_slot);
-        let aux = (prop_slot < u16::from(header.inline_cap)).then_some(u32::from(prop_slot));
-        (proto_val, aux, 0)
+        read_own_slot(vm, id, header, prop_slot)
     };
     // Nothing can replace `Function.prototype[Symbol.hasInstance]`, but a parent class can
     // define its own at any time.
@@ -503,26 +453,21 @@ fn resolve_instance_of(vm: &mut Vm, value: Value, constructor: Value, slot: usiz
     {
         super::ic::watch(vm, parent_id, vm.intrinsics.function_proto);
     }
-    if let Some(aux) = cache_aux {
-        let word0 = vm.heap.get_word(id.raw(), 0);
-        let epoch = vm.heap.shapes.global_proto_epoch() as u32;
-        vm.constructor_shapes.instance_of[slot] = InstanceOfEntry {
-            key: constructor.0 ^ TAG_OBJECT,
-            word0,
-            epoch_aux: (u64::from(epoch) << 32) | u64::from(aux),
-            dict_layout,
-            _pad: 0,
-        };
-    }
-    let Some(proto_id) = prototype.as_object() else {
+    let proto_raw = prototype.as_object().map_or(0, ObjectId::raw);
+    debug_assert!(proto_raw < RESOLVED_FALSE);
+    let epoch = vm.heap.shapes.instance_of_epoch();
+    vm.constructor_shapes.instance_of[slot] = InstanceOfEntry {
+        key: constructor.0 ^ TAG_OBJECT,
+        epoch_proto: u64::from(epoch) | (u64::from(proto_raw) << 32),
+    };
+    if proto_raw == 0 {
         return if value.is_object() {
             RESOLVED_SLOW
         } else {
             RESOLVED_FALSE
         };
-    };
-    debug_assert!(proto_id.raw() < RESOLVED_MISS);
-    proto_id.raw()
+    }
+    proto_raw
 }
 
 /// Reads `prototype` from a function without a `Symbol.hasInstance` of its own. Classes and
