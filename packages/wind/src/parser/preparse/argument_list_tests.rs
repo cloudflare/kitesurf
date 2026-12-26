@@ -428,6 +428,204 @@ fn preparsed_class_constructors_in_large_script_match_chrome() {
     assert_eq!(error.kind, crate::error::ErrorKind::SyntaxError);
 }
 
+#[test]
+fn preparsed_async_and_generators_in_large_script_match_chrome() {
+    let prefix = " ".repeat(crate::parser::preparse::MIN_PREPARSE_SOURCE);
+    let pad = format!("/* {} */", "p".repeat(64));
+    let script = format!(
+        "{prefix}\n{}",
+        r#"
+var out = [];
+function newErr(fn) { try { new fn(); return 'no'; } catch (e) { return e.name; } }
+function methodOk(fn, ctor, name, len, protoType) {
+    return fn instanceof ctor && typeof fn.prototype === protoType &&
+        fn.length === len && fn.name === name && newErr(fn) === 'TypeError';
+}
+(function (...v) {
+    function* g1() {
+        @PAD@ yield 'G1:' + v.length + ',' + v[1] + ':' + v[2] + ':' + v[3];
+    }
+    out.push(g1().next().value);
+})(7, 7, 7, 7, 7, 7, 7);
+class Base {
+    tag() { return 'base'; }
+    aTag() { return 'abase'; }
+    gTag() { return 'gbase'; }
+}
+class Sub extends Base {
+    async am(x) {
+        @PAD@ return await (super.aTag() + ':' + super.tag() + ':' + x + ':' + arguments[1]);
+    }
+    *gm(x, ...v) {
+        @PAD@ yield super.gTag() + '+' + super.tag() + ':' + x + ':' + v[0];
+    }
+    async *agm(x) {
+        @PAD@ yield await (super.tag() + ':' + x + ':' + arguments[1] + '+' +
+            super.tag() + ':' + (x + 1) + ':' + arguments[2]);
+    }
+    static async sm(x) {
+        @PAD@ return 'st:' + x;
+    }
+    static *sg(x) {
+        @PAD@ yield 'sg:' + x;
+    }
+}
+const sub = new Sub();
+async function plainAsync(x) {
+    @PAD@ return await x;
+}
+const plainArrow = async (...v) => {
+    @PAD@ return await v[0] + '+' + v[1];
+};
+function* plainGen(x, ...v) {
+    @PAD@ yield x; yield* v;
+}
+async function* plainAsyncGen(x) {
+    @PAD@ yield await x + 1;
+}
+const AF = Object.getPrototypeOf(plainAsync).constructor;
+const GF = Object.getPrototypeOf(plainGen).constructor;
+const AGF = Object.getPrototypeOf(plainAsyncGen).constructor;
+const meta = [
+    plainAsync instanceof AF, typeof plainAsync.prototype === 'undefined',
+    plainAsync.length, plainAsync.name, newErr(plainAsync),
+    plainGen instanceof GF, typeof plainGen.prototype,
+    plainGen.prototype instanceof Object, plainGen.length, plainGen.name, newErr(plainGen),
+    plainAsyncGen instanceof AGF, typeof plainAsyncGen.prototype,
+    plainAsyncGen.prototype instanceof Object, plainAsyncGen.length,
+    plainAsyncGen.name, newErr(plainAsyncGen),
+    methodOk(Sub.prototype.am, AF, 'am', 1, 'undefined'),
+    methodOk(Sub.prototype.gm, GF, 'gm', 1, 'object'),
+    methodOk(Sub.prototype.agm, AGF, 'agm', 1, 'object'),
+];
+out.push('M:' + meta.join(','));
+(function (a) {
+    const o = {
+        async am(x, ...v) {
+            @PAD@ return await (x + '+' + v[0]);
+        },
+        *gm(x, ...v) {
+            @PAD@ a = x; yield 'R';
+        },
+        async *agm(x, ...v) {
+            @PAD@ yield await (x + '+' + v[0]);
+        },
+    };
+    globalThis.obj = o;
+    const before = arguments[0];
+    const r = o.gm(9, 3).next().value;
+    out.push('A:' + r + ',' + a + ':' + before + '|' + arguments.length);
+})(1, 2, 3, 4);
+out.join(' :: ')
+"#
+        .replace("@PAD@", &pad)
+    );
+    let mut engine = crate::Engine::new().expect("engine");
+    engine.realm_mut().vm.enable_lazy_compilation(256);
+    let first = engine.eval_script(&script).expect("setup");
+    assert_eq!(
+        first,
+        concat!(
+            "G1:7,7:7:7 :: M:true,true,1,plainAsync,TypeError,true,object,true,1,",
+            "plainGen,TypeError,true,object,true,1,plainAsyncGen,TypeError,",
+            "true,true,true :: A:R,9:1|4"
+        )
+    );
+    let mut chunks = Vec::new();
+    for name in [
+        "plainAsync",
+        "plainGen",
+        "plainAsyncGen",
+        "Sub.prototype.am",
+        "Sub.prototype.gm",
+        "Sub.prototype.agm",
+    ] {
+        let value = engine.eval_value(name).expect(name);
+        let id = value.as_object().expect(name);
+        let vm = &engine.realm().vm;
+        let chunk = crate::vm::upvalue::closure_chunk_of_id(vm, id).expect("chunk");
+        assert!(
+            matches!(
+                vm.chunks.get(chunk).expect("chunk").storage,
+                crate::compiler::bytecode::ChunkStorage::Lazy(_)
+            ),
+            "{name}"
+        );
+        chunks.push(chunk);
+    }
+    let second = r#"(async () => {
+        const results = [];
+        results.push(await plainAsync(9));
+        results.push(await plainArrow(6, 2));
+        const gen = plainGen(7, 3);
+        results.push(gen.next().value + '+' + gen.next().value);
+        results.push(await sub.am(8, 3));
+        results.push(sub.gm(9, 3).next().value);
+        const agm = sub.agm(11, 3, 3);
+        results.push((await agm.next()).value);
+        results.push(await Sub.sm(12));
+        results.push(Sub.sg(13).next().value);
+        let sum = 0;
+        for await (const y of plainAsyncGen(23)) sum += y;
+        results.push(String(sum));
+        results.push(await obj.am(10, 15));
+        const oagm = obj.agm(16, 10);
+        results.push((await oagm.next()).value);
+        globalThis.secondOut = results.join('|');
+    })()"#;
+    engine.eval_script(second).expect("invoke");
+    assert_eq!(
+        engine.eval_script("secondOut").expect("secondOut"),
+        concat!(
+            "9|6+2|7+3|abase:base:8:3|gbase+base:9:3|",
+            "base:11:3+base:12:3|st:12|sg:13|24|10+15|16+10"
+        )
+    );
+    let vm = &engine.realm().vm;
+    for chunk in chunks {
+        assert!(matches!(
+            vm.chunks.get(chunk).expect("chunk").storage,
+            crate::compiler::bytecode::ChunkStorage::Resident(_)
+        ));
+    }
+    let am = engine.eval_script("sub.am.toString()").expect("am text");
+    assert!(am.starts_with("async am(x)"));
+    let agm = engine.eval_script("sub.agm.toString()").expect("agm text");
+    assert!(agm.starts_with("async *agm(x)"));
+    let tdz = format!(
+        "{prefix}\n{}",
+        r#"
+globalThis.tdzResult = 'none';
+async function tdz() {
+    @PAD@ return x;
+}
+tdz().catch((e) => { globalThis.tdzResult = e.name; });
+let x = 1;
+0
+"#
+        .replace("@PAD@", &pad)
+    );
+    let mut tdz_engine = crate::Engine::new().expect("tdz engine");
+    tdz_engine.realm_mut().vm.enable_lazy_compilation(256);
+    tdz_engine.eval_script(&tdz).expect("tdz");
+    assert_eq!(
+        tdz_engine.eval_script("tdzResult").expect("tdz result"),
+        "ReferenceError"
+    );
+    for source in [
+        "async function bad() {\n    @PAD@ return await;\n}",
+        "function* bad() {\n    @PAD@ var yield = 1;\n}",
+    ] {
+        let bad = format!("{prefix}\n{}", source.replace("@PAD@", &pad));
+        let mut syntax_engine = crate::Engine::new().expect("syntax engine");
+        syntax_engine.realm_mut().vm.enable_lazy_compilation(256);
+        let error = syntax_engine
+            .eval_script(&bad)
+            .expect_err("early syntax error");
+        assert_eq!(error.kind, crate::error::ErrorKind::SyntaxError);
+    }
+}
+
 #[cfg(feature = "preparse_all")]
 #[test]
 fn preparse_all_keeps_iifes_eager_and_defers_small_scripts_evals_and_nested() {

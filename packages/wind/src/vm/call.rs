@@ -258,10 +258,6 @@ fn push_js_frame(
         let error = JsError::new(ErrorKind::InternalError, "closure has no chunk");
         return fail_call(vm, instr_pc, error);
     };
-    let (strict, arrow, generator, is_async, derived) = match chunk_layout(vm, chunk) {
-        Ok(layout) => layout,
-        Err(error) => return fail_call(vm, instr_pc, error),
-    };
     if construct {
         if !super::call_cold::closure_is_constructor(vm, callee) {
             return fail_constructor(vm, instr_pc, Value::from_object(callee));
@@ -270,6 +266,10 @@ fn push_js_frame(
         let error = call_text::class_without_new(vm, callee, chunk);
         return fail_call(vm, instr_pc, error);
     }
+    let (strict, arrow, generator, is_async, derived) = match chunk_layout(vm, chunk) {
+        Ok(layout) => layout,
+        Err(error) => return fail_call(vm, instr_pc, error),
+    };
     if generator || is_async {
         if construct {
             return fail_constructor(vm, instr_pc, Value::from_object(callee));

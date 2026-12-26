@@ -73,14 +73,12 @@ fn preparsed_es6_class_inside_function_skips_class_ast() {
 
 #[test]
 fn negative_controls_do_not_preparse() {
-    // Threshold too high, paren-IIFE heuristic, immediate invoke, async/generator, dynamic.
+    // Threshold too high, paren-IIFE heuristic, immediate invoke, dynamic.
     for (src, min) in [
         ("function small(x) { return x + 1; }", 64),
         ("(function(x) { let y = x + 1; return y * 2; })(3);", 1),
         ("((x) => { let y = x + 1; return y * 2; })(3);", 1),
         ("!function(x) { let y = x + 1; return y * 2; }();", 1),
-        ("async function af(x) { return await x; }", 1),
-        ("function* gf(x) { yield x; }", 1),
         ("function hasEval(x) { return eval(x); }", 1),
         ("function hasWith(o) { with (o) { return x; } }", 1),
         (
@@ -975,4 +973,28 @@ fn preparse_postfix_update_expr_errors_and_arrows() {
         free_names(&full, &full.arena.functions[0], &fa)
     );
     assert_eq!(forced_engine().eval_script(g).expect("eval g"), "23");
+}
+
+#[test]
+fn preparsed_async_and_generator_early_syntax_errors() {
+    let ok = "async function af(x) { return await x; }|function* gf(x) { yield x; }|\
+        async function* agf(x) { yield await x; }";
+    for src in ok.split('|') {
+        let (prog, _) = parse_lazy(src, 1).expect(src);
+        let f = &prog.arena.functions[0];
+        assert!(
+            f.lazy.has(LazyBits::PREPARSED) && f.body.is_empty(),
+            "{src}"
+        );
+    }
+    let bad = "async function f() { return await; }|async function f() { var await = 1; }|\
+        async function f() { const a = (await) => 1; }|\
+        async function f() { return await 1 ** 2; }|function* g() { let yield = 1; }|\
+        function* g() { return 1 + yield 2; }|function* g() { const a = (yield) => 1; }|\
+        function f() { for await (const x of y) {} }|class C { async m() { return await; } }|\
+        class C { *g() { var yield = 1; } }|class C { async *ag() { var await = 1; } }|\
+        class C { async *ag() { var yield = 1; } }";
+    for src in bad.split('|') {
+        assert!(parse_lazy(src, 1).is_err(), "should reject: {src}");
+    }
 }
