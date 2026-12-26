@@ -525,6 +525,7 @@ pub(super) fn validate_unpack_bounds(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn decode_fast_rows(
     out: &mut TexelData,
     internal: TexFormat,
@@ -1077,27 +1078,127 @@ pub(super) fn decode_src_texels(
     } else {
         zeroed_texels_depth(width, height, depth, float_out)
     };
-    if let Some(bytes) = bytes {
-        if !integer
-            && !depth_src
-            && decode_fast_rows(
-                &mut out,
-                internal,
-                src,
-                ty,
-                bytes,
-                width as usize,
-                height as usize,
-                depth as usize,
-                skip_images as usize,
-                stride,
-                image_stride,
-                texel_bytes,
-                unpack,
-            )
-        {
+    let Some(bytes) = bytes else {
+        let rgba = if packed_depth {
+            src.expand([0.0, 0.0, 0.0, 1.0])
+        } else if packed {
+            read_packed_rgba(ty, &[], 0, integer)
+        } else {
+            src.expand([0.0; 4])
+        };
+        if rgba == [0.0, 0.0, 0.0, 0.0] {
             return Ok(out);
         }
+        if internal.is_u8_integer() {
+            if let TexelData::U8(d) = &mut out {
+                let signed = internal.is_signed_integer();
+                let px = [
+                    super::convert::lane_to_u8_int(rgba[0], signed),
+                    super::convert::lane_to_u8_int(rgba[1], signed),
+                    super::convert::lane_to_u8_int(rgba[2], signed),
+                    super::convert::lane_to_u8_int(rgba[3], signed),
+                ];
+                if px != [0, 0, 0, 0] {
+                    for s in d.chunks_exact_mut(4) {
+                        s.copy_from_slice(&px);
+                    }
+                }
+            }
+            return Ok(out);
+        }
+        match &mut out {
+            TexelData::U8(d) => {
+                let px = [
+                    to_u8(rgba[0]),
+                    to_u8(rgba[1]),
+                    to_u8(rgba[2]),
+                    to_u8(rgba[3]),
+                ];
+                if px != [0, 0, 0, 0] {
+                    for s in d.chunks_exact_mut(4) {
+                        s.copy_from_slice(&px);
+                    }
+                }
+                return Ok(out);
+            }
+            TexelData::F16(d) => {
+                let px = [
+                    f32_to_f16(rgba[0]),
+                    f32_to_f16(rgba[1]),
+                    f32_to_f16(rgba[2]),
+                    f32_to_f16(rgba[3]),
+                ];
+                if px != [0, 0, 0, 0] {
+                    for s in d.chunks_exact_mut(4) {
+                        s.copy_from_slice(&px);
+                    }
+                }
+                return Ok(out);
+            }
+            TexelData::F32(d) => {
+                for s in std::rc::Rc::make_mut(d).chunks_exact_mut(4) {
+                    s.copy_from_slice(&rgba);
+                }
+                return Ok(out);
+            }
+            TexelData::R32F(d) | TexelData::Depth(d) => {
+                if rgba[0] != 0.0 {
+                    d.fill(rgba[0]);
+                }
+                return Ok(out);
+            }
+            TexelData::Rg32F(d) => {
+                if rgba[0] != 0.0 || rgba[1] != 0.0 {
+                    for s in d.chunks_exact_mut(2) {
+                        s[0] = rgba[0];
+                        s[1] = rgba[1];
+                    }
+                }
+                return Ok(out);
+            }
+            TexelData::R8(d) => {
+                let v = to_u8(rgba[0]);
+                if v != 0 {
+                    d.fill(v);
+                }
+                return Ok(out);
+            }
+            TexelData::Rg8(d) => {
+                let px = [to_u8(rgba[0]), to_u8(rgba[1])];
+                if px != [0, 0] {
+                    for s in d.chunks_exact_mut(2) {
+                        s.copy_from_slice(&px);
+                    }
+                }
+                return Ok(out);
+            }
+            _ => {
+                for index in 0..texels {
+                    write_texel_fmt(&mut out, internal, index, rgba);
+                }
+                return Ok(out);
+            }
+        }
+    };
+    if !integer
+        && !depth_src
+        && decode_fast_rows(
+            &mut out,
+            internal,
+            src,
+            ty,
+            bytes,
+            width as usize,
+            height as usize,
+            depth as usize,
+            skip_images as usize,
+            stride,
+            image_stride,
+            texel_bytes,
+            unpack,
+        )
+    {
+        return Ok(out);
     }
     for image in 0..depth as usize {
         let src_image = skip_images as usize + image;
@@ -1121,19 +1222,19 @@ pub(super) fn decode_src_texels(
                         .saturating_mul(texel_bytes),
                 );
                 let rgba = if packed_depth {
-                    let v = read_u32(bytes.unwrap_or(&[]), offset);
+                    let v = read_u32(bytes, offset);
                     let d = (v >> 8) as f32 * (1.0 / 16_777_215.0);
                     src.expand([d, 0.0, 0.0, 1.0])
                 } else if packed {
-                    read_packed_rgba(ty, bytes.unwrap_or(&[]), offset, integer)
+                    read_packed_rgba(ty, bytes, offset, integer)
                 } else {
                     let mut c = [0.0f32; 4];
                     for (i, slot) in c.iter_mut().take(comps).enumerate() {
                         let at = offset.saturating_add(i * comp_bytes);
                         *slot = if integer {
-                            read_component_raw(bytes, at, comp_bytes, ty)
+                            read_component_raw(Some(bytes), at, comp_bytes, ty)
                         } else {
-                            read_component(bytes, at, comp_bytes, ty)
+                            read_component(Some(bytes), at, comp_bytes, ty)
                         };
                     }
                     src.expand(c)
