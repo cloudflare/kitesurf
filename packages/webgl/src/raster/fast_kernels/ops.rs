@@ -361,6 +361,28 @@ fn lane16_src(
     }
 }
 
+/// Applies one binary lane op to every lane of a run, with no opcode dispatch in the loop.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn vbin_lanes<F: Fn(Lane16, Lane16) -> Lane16>(
+    regs: &mut TapeRegs,
+    dst: usize,
+    width: usize,
+    a: u8,
+    b: u8,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+    f: F,
+) {
+    let mask = MAX_TEMPS - 1;
+    for k in 0..width {
+        let av = lane16_src(a, k, regs, inputs, uniforms, consts);
+        let bv = lane16_src(b, k, regs, inputs, uniforms, consts);
+        regs[(dst + k) & mask] = f(av, bv);
+    }
+}
+
 /// Evaluates a scalar or vector lane op across the four quads of every lane in the run.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -381,19 +403,74 @@ pub(super) fn tape_vbin(
     let kind = (head & 0x1f) as u8;
     let a = (head >> 16) as u8;
     let b = (head >> 24) as u8;
-    for k in 0..width {
-        let av = lane16_src(a, k, regs, inputs, uniforms, consts);
-        let bv = lane16_src(b, k, regs, inputs, uniforms, consts);
-        let out = &mut regs[(dst + k) & mask];
-        *out = match kind {
-            K_VADD | K_ADD => av.add(bv),
-            K_VSUB | K_SUB => av.sub(bv),
-            K_VMUL | K_MUL => av.mul(bv),
-            K_DIV => av.div(bv),
-            K_MAX => av.max(bv),
-            K_MIN => av.min(bv),
-            _ => return false,
-        };
+    match kind {
+        K_VADD | K_ADD => vbin_lanes(
+            regs,
+            dst,
+            width,
+            a,
+            b,
+            inputs,
+            uniforms,
+            consts,
+            Lane16::add,
+        ),
+        K_VSUB | K_SUB => vbin_lanes(
+            regs,
+            dst,
+            width,
+            a,
+            b,
+            inputs,
+            uniforms,
+            consts,
+            Lane16::sub,
+        ),
+        K_VMUL | K_MUL => vbin_lanes(
+            regs,
+            dst,
+            width,
+            a,
+            b,
+            inputs,
+            uniforms,
+            consts,
+            Lane16::mul,
+        ),
+        K_DIV => vbin_lanes(
+            regs,
+            dst,
+            width,
+            a,
+            b,
+            inputs,
+            uniforms,
+            consts,
+            Lane16::div,
+        ),
+        K_MAX => vbin_lanes(
+            regs,
+            dst,
+            width,
+            a,
+            b,
+            inputs,
+            uniforms,
+            consts,
+            Lane16::max,
+        ),
+        K_MIN => vbin_lanes(
+            regs,
+            dst,
+            width,
+            a,
+            b,
+            inputs,
+            uniforms,
+            consts,
+            Lane16::min,
+        ),
+        _ => return false,
     }
     true
 }
