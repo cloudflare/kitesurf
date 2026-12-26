@@ -175,6 +175,11 @@ impl RoundBackup {
         self.cells.clear();
     }
 
+    /// Release all backing buffers when the previous fragment tree is discarded.
+    pub(crate) fn release(&mut self) {
+        *self = Self::default();
+    }
+
     /// Payload before rounding to a grid of cells. That can move the lines of a fragment, and then
     /// both the old and the new ones are in use.
     pub(crate) fn payload(&self, id: FragmentId) -> Option<FragmentPayload> {

@@ -1084,12 +1084,13 @@ impl LayoutEngine {
             && width_changed
             && prev_fragments.len() >= WIDTH_DROP_MIN_FRAGMENTS
             && self.boxes.len() >= WIDTH_DROP_MIN_BOXES
+            && !self.has_grid_shell(&prev_fragments)
         {
             // A width change gives width-dependent boxes new constraints, so the old fragments
             // cannot be copied. Drop the tree, its layouts and its rounding state before the new
             // tree takes their memory.
             prev_fragments.clear();
-            self.round_backup.clear();
+            self.round_backup.release();
             self.cache.drop_layouts();
             reuse_allowed = false;
         } else {
@@ -1307,6 +1308,50 @@ impl LayoutEngine {
         self.last_quirks = quirks;
         self.shrink_layout_scratch();
         &self.fragments
+    }
+
+    /// True when a tall grid container near the root shapes the page shell, so fixed tracks
+    /// keep reusing subtrees across a viewport width change.
+    fn has_grid_shell(&self, prev: &FragmentTree) -> bool {
+        let Some(root) = prev.root() else {
+            return false;
+        };
+        let Some(root_frag) = prev.get(root) else {
+            return false;
+        };
+        let min_height = root_frag.border_rect.height * 0.25;
+        let mut stack = [(root, 0u8); 128];
+        let mut len = 1usize;
+        let mut visited = 0u32;
+        while len > 0 && visited < 128 {
+            len -= 1;
+            let (id, depth) = stack[len];
+            visited += 1;
+            let Some(frag) = prev.get(id) else {
+                continue;
+            };
+            if frag.border_rect.height < min_height {
+                continue;
+            }
+            if self
+                .boxes
+                .get(frag.box_id)
+                .is_some_and(|node| node.kind == BoxKind::Grid)
+            {
+                return true;
+            }
+            if depth >= 6 {
+                continue;
+            }
+            for child in prev.children(id) {
+                if len == stack.len() {
+                    break;
+                }
+                stack[len] = (child, depth + 1);
+                len += 1;
+            }
+        }
+        false
     }
 
     /// Build the boxes again, keeping the cached layouts of the old tree when they still hold.
