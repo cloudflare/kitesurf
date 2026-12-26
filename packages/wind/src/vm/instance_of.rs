@@ -27,6 +27,8 @@ const RESOLVED_FALSE: u32 = u32::MAX;
 const RESOLVED_MISS: u32 = u32::MAX - 1;
 const ENTRY_DICT_BIT: u32 = 1 << 31;
 const CTOR_DICT_BIT: u32 = 1 << 31;
+const ENTRY_OVERFLOW_BIT: u32 = 1 << 30;
+const CTOR_OVERFLOW_BIT: u32 = 1 << 22;
 pub(super) const CTOR_KIND_NATIVE_BASE: u8 = 5;
 pub(super) const CTOR_KIND_ARRAY: u8 = 5;
 pub(super) const CTOR_KIND_MAP: u8 = 6;
@@ -276,10 +278,18 @@ pub(super) fn cached_ctor_slot(vm: &Vm, callee: ObjectId) -> Option<(usize, u64,
             return None;
         }
     }
-    if slot_class & CTOR_DICT_BIT == 0 {
+    if slot_class & (CTOR_DICT_BIT | CTOR_OVERFLOW_BIT) == 0 {
         let prop_slot = (slot_class & 0xFFFF) as usize;
         let cell = cells.get(raw + 2 + (prop_slot >> 1))?;
         return (cell[prop_slot & 1] == proto_bits).then_some((slot, proto_bits, slot_class));
+    }
+    if slot_class & CTOR_OVERFLOW_BIT != 0 {
+        let aux = (g0[1] >> 32) as u32;
+        let ov = (slot_class & 0xFFFF) as usize;
+        let cell = (aux != 0)
+            .then(|| cells.get((aux >> 4) as usize + (ov >> 1)))
+            .flatten()?;
+        return (cell[ov & 1] == proto_bits).then_some((slot, proto_bits, slot_class));
     }
     let dict_layout = (entry.chunk_dict >> 32) as u32;
     dict_ctor_proto_matches(vm, g0[1], dict_layout, slot_class & 0xFFFF, proto_bits)
@@ -351,16 +361,24 @@ fn ctor_proto_slot(vm: &Vm, callee: ObjectId, proto: ObjectId) -> Option<(u32, u
     let shape = ShapeId(g0[0] as u32);
     if shape.is_dynamic() {
         let slot = vm.heap.shapes.lookup(shape, Atom::PROTOTYPE)?;
-        let inline_cap = ((g1[1] >> 24) & 0xFF) as u16;
-        if slot.flags.is_accessor() || slot.offset >= inline_cap {
+        if slot.flags.is_accessor() {
             return None;
         }
-        let cell = vm.heap.cells.get(raw + 2 + ((slot.offset >> 1) as usize))?;
-        let bits = cell[(slot.offset & 1) as usize];
+        let inline_cap = ((g1[1] >> 24) & 0xFF) as u16;
+        if slot.offset < inline_cap {
+            let cell = vm.heap.cells.get(raw + 2 + ((slot.offset >> 1) as usize))?;
+            let bits = cell[(slot.offset & 1) as usize];
+            if Value(bits).as_object() != Some(proto) {
+                return None;
+            }
+            return Some((shape.0, u32::from(slot.offset), 0, bits));
+        }
+        let ov = slot.offset - inline_cap;
+        let bits = vm.heap.outside_value(callee, u32::from(ov))?.to_bits();
         if Value(bits).as_object() != Some(proto) {
             return None;
         }
-        Some((shape.0, u32::from(slot.offset), 0, bits))
+        Some((shape.0, CTOR_OVERFLOW_BIT | u32::from(ov), 0, bits))
     } else if shape == ShapeId::DICT {
         let dict = vm.heap.dicts.get_raw((g0[1] >> 32) as u32)?;
         let pos = dict.position(Atom::PROTOTYPE)?;
@@ -512,7 +530,7 @@ fn cached_prototype(
     if g0[0] != entry.word0 {
         return RESOLVED_MISS;
     }
-    if aux & ENTRY_DICT_BIT == 0 {
+    if aux & (ENTRY_DICT_BIT | ENTRY_OVERFLOW_BIT) == 0 {
         if !value.is_object() {
             return RESOLVED_FALSE;
         }
@@ -521,6 +539,22 @@ fn cached_prototype(
             return RESOLVED_MISS;
         };
         return Value(cell[(aux & 1) as usize])
+            .as_object()
+            .map_or(RESOLVED_SLOW, ObjectId::raw);
+    }
+    if aux & ENTRY_OVERFLOW_BIT != 0 {
+        if !value.is_object() {
+            return RESOLVED_FALSE;
+        }
+        let buf_aux = (g0[1] >> 32) as u32;
+        let ov = (aux & 0xFFFF) as usize;
+        let Some(cell) = (buf_aux != 0)
+            .then(|| cells.get((buf_aux >> 4) as usize + (ov >> 1)))
+            .flatten()
+        else {
+            return RESOLVED_MISS;
+        };
+        return Value(cell[ov & 1])
             .as_object()
             .map_or(RESOLVED_SLOW, ObjectId::raw);
     }
@@ -600,14 +634,19 @@ fn resolve_instance_of(vm: &mut Vm, value: Value, constructor: Value, slot: usiz
         if entry.flags.is_accessor() || dict.contains_key(HANDLER) {
             return RESOLVED_SLOW;
         }
-        let aux = (pos < ENTRY_DICT_BIT as usize).then_some(ENTRY_DICT_BIT | pos as u32);
+        let aux = (pos < ENTRY_OVERFLOW_BIT as usize).then_some(ENTRY_DICT_BIT | pos as u32);
         (entry.value, aux, dict.layout_epoch())
     } else {
         let Some(prop_slot) = prototype_slot_of(vm, header.shape) else {
             return RESOLVED_SLOW;
         };
         let proto_val = read_own_slot(vm, id, header, prop_slot);
-        let aux = (prop_slot < u16::from(header.inline_cap)).then_some(u32::from(prop_slot));
+        let inline_cap = u16::from(header.inline_cap);
+        let aux = if prop_slot < inline_cap {
+            Some(u32::from(prop_slot))
+        } else {
+            Some(ENTRY_OVERFLOW_BIT | u32::from(prop_slot - inline_cap))
+        };
         (proto_val, aux, 0)
     };
     // Nothing can replace `Function.prototype[Symbol.hasInstance]`, but a parent class can

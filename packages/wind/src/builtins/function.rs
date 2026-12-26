@@ -203,7 +203,7 @@ fn alloc_dynamic_closure(vm: &mut Vm, chunk: ChunkId) -> Value {
     header.proto = vm.intrinsics.function_proto;
     header.flags |= FLAG_CALLABLE;
     header.payload = closure_payload(0, Some(chunk));
-    Value::from_object(vm.rooted_alloc_object(SlabClass::Class2, header))
+    Value::from_object(vm.rooted_alloc_object(SlabClass::Class0, header))
 }
 
 #[optimize(size)]
@@ -546,7 +546,7 @@ fn alloc_bound_closure(
                 .and_then(|id| closure_chunk_of(vm, id))
                 .map_or(0, |chunk| usize::from(vm.chunk_length(chunk)));
             header.aux_u32 = target_len.saturating_sub(args.len()) as u32;
-            vm.rooted_alloc_object(SlabClass::Class1, header)
+            vm.rooted_alloc_object(SlabClass::Class0, header)
         }
         Some([length, name]) => {
             header.flags |= CLOSURE_META_FLAG;
@@ -604,7 +604,7 @@ pub(crate) fn bind_plain_closure(
     header.proto = target_header.proto;
     header.flags |= FLAG_CALLABLE | FLAG_BOUND;
     header.aux_u32 = target_len.saturating_sub(bound_count) as u32;
-    let object = vm.rooted_alloc_object(SlabClass::Class1, header);
+    let object = vm.rooted_alloc_object(SlabClass::Class0, header);
     let mut upvalues = vm.heap.spare_lists.take(BOUND_CELLS + bound_count);
     let (home, this_cell) = bound_this_cell(vm, this_arg, undef, null);
     upvalues.push(helper);

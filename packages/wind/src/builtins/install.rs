@@ -98,7 +98,7 @@ pub(crate) fn alloc_script_closure(vm: &mut Vm, chunk: ChunkId) -> Value {
     header.proto = vm.intrinsics.function_proto;
     header.flags |= FLAG_CALLABLE;
     header.payload = crate::vm::closure_payload(0, Some(chunk));
-    let object = vm.rooted_alloc_object(SlabClass::Class2, header);
+    let object = vm.rooted_alloc_object(SlabClass::Class0, header);
     let value = Value::from_object(object);
     vm.root_temp(value);
     value

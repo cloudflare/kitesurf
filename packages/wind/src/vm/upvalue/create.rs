@@ -118,9 +118,8 @@ fn create_closure_for_body(
     parent_closure: ObjectId,
     chunk: ChunkId,
 ) -> Option<ObjectId> {
-    const WITHOUT: u16 = ChunkFlags::ARROW | ChunkFlags::ASYNC | ChunkFlags::METHOD;
-    let (flags, plan) = {
-        let (flags, upvalues) = chunk_closure_meta(&vm.chunks, &vm.lazy_store, chunk)?;
+    let (flags, has_slots, plan) = {
+        let (flags, has_slots, upvalues) = chunk_closure_meta(&vm.chunks, &vm.lazy_store, chunk)?;
         #[cfg(test)]
         crate::counters::count(crate::counters::Event::Closure);
         let plan = match upvalues {
@@ -128,7 +127,7 @@ fn create_closure_for_body(
             &[d] if d.is_local => CapturePlan::SingleLocal(d.index),
             _ => CapturePlan::Many,
         };
-        (flags, plan)
+        (flags, has_slots, plan)
     };
     let proto = if (flags.0 & (ChunkFlags::GENERATOR | ChunkFlags::ASYNC)) != 0 {
         special_proto(vm, flags).or(vm.intrinsics.function_proto)
@@ -140,13 +139,14 @@ fn create_closure_for_body(
     } else {
         None
     };
-    let is_class1 = flags.0 & WITHOUT != 0 && !flags.has(ChunkFlags::GENERATOR);
+    let needs_inline =
+        has_slots || flags.0 & (ChunkFlags::CONSTRUCTOR | ChunkFlags::DERIVED_CTOR) != 0;
     #[cfg(not(feature = "gc_zeal"))]
     {
         finish_closure_fast(
             vm,
             (reg_base, parent_closure, chunk),
-            (proto, home, is_class1),
+            (proto, home, needs_inline),
             plan,
         )
     }
@@ -155,7 +155,7 @@ fn create_closure_for_body(
         finish_closure_zeal(
             vm,
             (reg_base, parent_closure, chunk),
-            (proto, home, is_class1),
+            (proto, home, needs_inline),
             plan,
         )
     }
@@ -166,7 +166,7 @@ fn create_closure_for_body(
 fn finish_closure_fast(
     vm: &mut Vm,
     (reg_base, parent_closure, chunk): (u32, ObjectId, ChunkId),
-    (proto, home, is_class1): (Option<ObjectId>, Option<ObjectId>, bool),
+    (proto, home, needs_inline): (Option<ObjectId>, Option<ObjectId>, bool),
     plan: CapturePlan,
 ) -> Option<ObjectId> {
     let index = match plan {
@@ -191,8 +191,26 @@ fn finish_closure_fast(
     };
     // Outside `gc_zeal`, `alloc_closure_cell` never runs GC or sweeps `heap.closures`,
     // so the new `ClosureData` slot stays live until `payload` binds it to the cell.
-    vm.heap
-        .alloc_closure_cell(is_class1, proto, closure_payload(index, Some(chunk)))
+    let payload = closure_payload(index, Some(chunk));
+    if needs_inline {
+        return Some(alloc_closure_cell_class2(&mut vm.heap, proto, payload));
+    }
+    vm.heap.alloc_closure_cell(proto, payload)
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[cold]
+#[inline(never)]
+fn alloc_closure_cell_class2(
+    heap: &mut crate::heap::Heap,
+    proto: Option<ObjectId>,
+    payload: u64,
+) -> ObjectId {
+    let mut header = crate::heap::ObjHeader::new(crate::heap::ObjectKind::Closure);
+    header.proto = proto;
+    header.flags |= crate::heap::FLAG_CALLABLE;
+    header.payload = payload;
+    heap.alloc_object(crate::heap::SlabClass::Class2, header)
 }
 
 #[cfg(not(feature = "gc_zeal"))]
@@ -266,7 +284,7 @@ fn alloc_empty_home_closure(heap: &mut crate::heap::Heap, home: ObjectId) -> u32
 fn finish_closure_zeal(
     vm: &mut Vm,
     (reg_base, parent_closure, chunk): (u32, ObjectId, ChunkId),
-    (proto, home, is_class1): (Option<ObjectId>, Option<ObjectId>, bool),
+    (proto, home, needs_inline): (Option<ObjectId>, Option<ObjectId>, bool),
     plan: CapturePlan,
 ) -> Option<ObjectId> {
     let upvalues = match plan {
@@ -285,7 +303,7 @@ fn finish_closure_zeal(
             list
         }
         CapturePlan::Many => {
-            let descriptors = chunk_closure_meta(&vm.chunks, &vm.lazy_store, chunk)?.1;
+            let descriptors = chunk_closure_meta(&vm.chunks, &vm.lazy_store, chunk)?.2;
             resolve_descriptors(
                 &mut vm.heap,
                 &mut vm.open_upvals,
@@ -299,10 +317,10 @@ fn finish_closure_zeal(
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = proto;
     header.flags |= crate::heap::FLAG_CALLABLE;
-    let class = if is_class1 {
-        SlabClass::Class1
-    } else {
+    let class = if needs_inline {
         SlabClass::Class2
+    } else {
+        SlabClass::Class0
     };
     if upvalues.is_empty() && home.is_none() {
         header.payload = closure_payload(0, Some(chunk));
@@ -345,7 +363,7 @@ fn alloc_closure_data_many_body(
     chunk: ChunkId,
     home: Option<ObjectId>,
 ) -> Option<NonZeroU32> {
-    let descriptors = chunk_closure_meta(&vm.chunks, &vm.lazy_store, chunk)?.1;
+    let descriptors = chunk_closure_meta(&vm.chunks, &vm.lazy_store, chunk)?.2;
     let upvalues = resolve_descriptors(
         &mut vm.heap,
         &mut vm.open_upvals,
@@ -432,14 +450,24 @@ fn chunk_closure_meta<'a>(
     chunks: &'a crate::compiler::bytecode::ChunkArena,
     lazy: &'a crate::compiler::lazy_store::LazyStore,
     chunk: ChunkId,
-) -> Option<(ChunkFlags, &'a [crate::compiler::bytecode::UpvalueDesc])> {
+) -> Option<(
+    ChunkFlags,
+    bool,
+    &'a [crate::compiler::bytecode::UpvalueDesc],
+)> {
     match &chunks.get(chunk)?.storage {
-        crate::compiler::bytecode::ChunkStorage::Resident(body) => {
-            Some((body.flags, body.upvalues.as_slice()))
-        }
+        crate::compiler::bytecode::ChunkStorage::Resident(body) => Some((
+            body.flags,
+            body.expected_slots != 0,
+            body.upvalues.as_slice(),
+        )),
         crate::compiler::bytecode::ChunkStorage::Lazy(id) => {
             let entry = lazy.entry(*id)?;
-            Some((ChunkFlags(entry.chunk_flags), lazy.plan_descs_of(entry)))
+            Some((
+                ChunkFlags(entry.chunk_flags),
+                false,
+                lazy.plan_descs_of(entry),
+            ))
         }
         crate::compiler::bytecode::ChunkStorage::Swapped(_)
         | crate::compiler::bytecode::ChunkStorage::Freed(_) => None,

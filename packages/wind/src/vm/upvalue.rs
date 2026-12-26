@@ -744,6 +744,23 @@ fn create_function_prototype(vm: &mut Vm, closure: ObjectId) {
     define_closure_meta(vm, closure, atom, value, PropertyFlags::WRITABLE);
 }
 
+/// Marks a closure's chunk as needing inline property slots after its first property write.
+/// Later closures from the same chunk use `Class2`, keeping `prototype` and static writes inline.
+#[cold]
+#[inline(never)]
+pub(super) fn note_closure_overflow(vm: &mut Vm, id: ObjectId) {
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Closure
+        && let Some(chunk) = closure_chunk(header)
+        && let Some(body) = vm
+            .chunks
+            .get_mut(chunk)
+            .and_then(|entry| entry.as_resident_mut())
+    {
+        body.expected_slots = 4;
+    }
+}
+
 /// Materializes `length`, `name`, and `prototype = value` on an empty closure in one step.
 /// Avoids allocating a throwaway `{ constructor }` object that `fn.prototype = v` overwrites.
 pub(super) fn assign_unmaterialized_prototype(
@@ -758,7 +775,7 @@ pub(super) fn assign_unmaterialized_prototype(
         | crate::heap::FLAG_SEALED;
     if header.kind != ObjectKind::Closure
         || header.shape != ShapeId::EMPTY
-        || header.inline_cap < 3
+        || header.aux != 0
         || header.flags & BLOCKED != 0
         || !header.is_extensible()
         || !closure_has_prototype(vm, header)
@@ -781,13 +798,25 @@ pub(super) fn assign_unmaterialized_prototype(
     vm.root_temp(value);
     let text = vm.atoms.resolve(initial.name).unwrap_or("");
     let name = Value::from_string(vm.heap.strings.intern_name(text));
+    vm.root_temp(name);
+    let length = Value::from_i32(initial.length);
     let mut updated = vm.heap.header(id);
     updated.flags |= CLOSURE_META_FLAG;
     updated.shape = shape;
-    vm.heap.set_header(id, &updated);
-    let _ = super::property::write_own_slot(vm, id, 0, Value::from_i32(initial.length));
-    let _ = super::property::write_own_slot(vm, id, 1, name);
-    let _ = super::property::write_own_slot(vm, id, 2, value);
+    if updated.inline_cap == 0 {
+        let buffer = vm.heap.alloc_overflow(&[length, name, value]);
+        updated.aux = buffer.raw();
+        vm.heap.set_header(id, &updated);
+        note_closure_overflow(vm, id);
+    } else if updated.inline_cap >= 3 {
+        vm.heap.set_header(id, &updated);
+        let _ = super::property::write_own_slot(vm, id, 0, length);
+        let _ = super::property::write_own_slot(vm, id, 1, name);
+        let _ = super::property::write_own_slot(vm, id, 2, value);
+    } else {
+        vm.exit_roots(base);
+        return false;
+    }
     vm.exit_roots(base);
     true
 }
