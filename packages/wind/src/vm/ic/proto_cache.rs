@@ -255,7 +255,7 @@ pub(super) fn index_of(id: u32, atom: Atom) -> usize {
 /// Finds a property of a shape. A site that has met more shapes than it can hold asks this
 /// every time, and searching the shape itself takes several times as long.
 #[inline(always)]
-pub(super) fn place_inline(vm: &mut Vm, shape: ShapeId, atom: Atom) -> Option<PropSlot> {
+pub(crate) fn place_inline(vm: &mut Vm, shape: ShapeId, atom: Atom) -> Option<PropSlot> {
     if !shape.is_dynamic() {
         return None;
     }
@@ -618,7 +618,7 @@ pub(crate) fn inherited(vm: &mut Vm, start: ObjectId, atom: Atom) -> Value {
     probe_or_search(vm, start, atom)
 }
 #[inline(always)]
-pub(super) fn probe_or_search(vm: &mut Vm, start: ObjectId, atom: Atom) -> Value {
+pub(crate) fn probe_or_search(vm: &mut Vm, start: ObjectId, atom: Atom) -> Value {
     match probe::<Value, ENTRIES>(vm, &vm.proto_cache.entries, start, atom) {
         Some(value) => value,
         None => search_value(vm, start, atom),

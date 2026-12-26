@@ -12,8 +12,16 @@ use crate::vm::dispatch_cold::bool_value;
 #[inline(never)]
 pub(crate) fn get_elem_by_name(vm: &mut Vm, object: Value, key: Value) -> Value {
     let Some(id) = object.as_object() else {
+        if object.is_string()
+            && let Some(symbol) = key.as_symbol()
+        {
+            return super::symbol::read_string_symbol(vm, symbol);
+        }
         return crate::vm::fast_ops::string_char(vm, object, key).unwrap_or(Value::EMPTY);
     };
+    if let Some(symbol) = key.as_symbol() {
+        return super::symbol::read_symbol(vm, id, symbol);
+    }
     if key.is_number()
         && let Some(index) = crate::vm::ic::element_value_to_index(vm, key)
     {
