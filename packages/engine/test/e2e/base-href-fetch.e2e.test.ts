@@ -265,6 +265,8 @@ test("a runtime-inserted classic script under a credentialed <base href> fires e
       // Listeners added after insertion still see the event: it fires on a later task.
       script.addEventListener("load", () => resolve("load"));
       script.addEventListener("error", () => resolve("error"));
+      // An event fired synchronously would otherwise hang the test until its timeout.
+      setTimeout(() => resolve("none"), 10_000);
     });
     const fetchOutcome = await fetch("echo-headers.json").then(
       () => "resolved",
