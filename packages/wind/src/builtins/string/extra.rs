@@ -21,7 +21,7 @@ use crate::error::{ErrorKind, JsError};
 use crate::heap::{ElementsKind, FLAG_CTOR, Heap, ObjectKind, SlabClass};
 use crate::shape::PropertyFlags;
 use crate::string::Text;
-use crate::value::{ShapeId, StringId, SymbolId, Value};
+use crate::value::{ElementsId, ObjectId, ShapeId, StringId, SymbolId, Value};
 use crate::vm::{NativeFnPtr, Vm};
 
 use super::replace::{Replacement, replace, replace_all_plain, replace_first};
@@ -522,6 +522,19 @@ fn split_single_byte_inner(
     array
 }
 
+#[inline(always)]
+fn alloc_cached_split(vm: &mut Vm, owner: ObjectId, elements: ElementsId) -> Value {
+    #[cfg(not(feature = "gc_zeal"))]
+    {
+        vm.heap
+            .alloc_shared_class0(owner, elements, vm.intrinsics.array_proto)
+    }
+    #[cfg(feature = "gc_zeal")]
+    {
+        alloc_shared_array(vm, owner, elements)
+    }
+}
+
 /// Direct `run_map` entry for `String.prototype.split` on plain string receivers.
 /// Reads the caller's window once and returns `Value::EMPTY` on zero limit or miss.
 #[inline(never)]
@@ -554,16 +567,16 @@ pub(crate) fn split_shortcut_window(vm: &mut Vm, window: usize, argc: u8) -> Val
     let (Some(input), Some(sep)) = (this.as_string(), first.as_string()) else {
         return Value::EMPTY;
     };
-    split_shortcut_fast(vm, input, sep, lim)
+    if let Some((owner, elements)) = find_split(vm, input, sep, lim) {
+        return alloc_cached_split(vm, owner, elements);
+    }
+    split_shortcut_miss(vm, input, sep, lim)
 }
 
-/// Serves cached splits and uncached single-byte ASCII splits directly from the call shortcut.
+/// Serves uncached single-byte ASCII splits directly from the call shortcut.
 /// Ropes, UTF-16 inputs, and multi-byte or non-ASCII separators return `Value::EMPTY`.
-#[inline(always)]
-fn split_shortcut_fast(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> Value {
-    if let Some((owner, elements)) = find_split(vm, input, sep, lim) {
-        return alloc_shared_array(vm, owner, elements);
-    }
+#[inline(never)]
+fn split_shortcut_miss(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> Value {
     if sep.is_gc_managed() || sep.0 == 0 {
         return Value::EMPTY;
     }
@@ -588,7 +601,7 @@ fn split_cached(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> Value 
     let Some((owner, elements)) = find_split(vm, input, sep, lim) else {
         return Value::EMPTY;
     };
-    alloc_shared_array(vm, owner, elements)
+    alloc_cached_split(vm, owner, elements)
 }
 
 fn s_split(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
