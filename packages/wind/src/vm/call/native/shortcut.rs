@@ -23,9 +23,30 @@ impl Shortcut {
     /// `call` and `apply`, which only rearrange the arguments of another call. That call can
     /// then have a shortcut of its own.
     pub(in crate::vm::call) const FORWARD: Self = Self(1);
-    pub(in crate::vm::call) const INDEX_OF: Self = Self(19);
-    pub(in crate::vm::call) const INCLUDES: Self = Self(20);
-    pub(in crate::vm::call) const JOIN: Self = Self(21);
+    pub(in crate::vm::call) const MATH_ACOS: Self = Self(2);
+    pub(in crate::vm::call) const MATH_ACOSH: Self = Self(3);
+    pub(in crate::vm::call) const MATH_ASIN: Self = Self(4);
+    pub(in crate::vm::call) const MATH_ASINH: Self = Self(5);
+    pub(in crate::vm::call) const MATH_ATAN: Self = Self(6);
+    pub(in crate::vm::call) const MATH_ATANH: Self = Self(7);
+    pub(in crate::vm::call) const MATH_CBRT: Self = Self(8);
+    pub(in crate::vm::call) const MATH_COS: Self = Self(9);
+    pub(in crate::vm::call) const MATH_COSH: Self = Self(10);
+    pub(in crate::vm::call) const MATH_EXP: Self = Self(11);
+    pub(in crate::vm::call) const MATH_EXPM1: Self = Self(12);
+    pub(in crate::vm::call) const MATH_FROUND: Self = Self(13);
+    pub(in crate::vm::call) const MATH_LOG: Self = Self(14);
+    pub(in crate::vm::call) const MATH_LOG1P: Self = Self(15);
+    pub(in crate::vm::call) const MATH_LOG10: Self = Self(16);
+    pub(in crate::vm::call) const MATH_LOG2: Self = Self(17);
+    pub(in crate::vm::call) const MATH_SIN: Self = Self(18);
+    pub(in crate::vm::call) const MATH_SINH: Self = Self(19);
+    pub(in crate::vm::call) const MATH_TAN: Self = Self(20);
+    pub(in crate::vm::call) const MATH_TANH: Self = Self(21);
+    pub(in crate::vm::call) const MATH_SIGN: Self = Self(22);
+    pub(in crate::vm::call) const INDEX_OF: Self = Self(23);
+    pub(in crate::vm::call) const INCLUDES: Self = Self(24);
+    pub(in crate::vm::call) const JOIN: Self = Self(25);
     pub(in crate::vm::call) const WEAK_MAP_SET: Self = Self(29);
     pub(in crate::vm::call) const DATE_NOW: Self = Self(30);
     /// The `next` of generators, which run in the current loop, so it can push a frame. It has no

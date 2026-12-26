@@ -82,6 +82,23 @@ const UNARY_NAMES: [&str; 20] = [
     "sin", "sinh", "tan", "tanh",
 ];
 
+/// Evaluates a `math_unary` kernel by zero-based index without duplicating the table.
+/// Keeps shortcut dispatch on the exact same `math_ops` functions as `math_unary`.
+#[cfg(feature = "local-math-cold")]
+#[inline(always)]
+pub(crate) fn eval_unary_local(index: usize, value: f64) -> f64 {
+    let kernel = UNARY_KERNELS.get(index).copied().unwrap_or(math_ops::acos);
+    kernel(value)
+}
+
+/// Returns the `Math` method name for a `math_unary` index under host delegation.
+/// Keeps shortcut dispatch aligned with `UNARY_NAMES` in `math_unary`.
+#[cfg(not(feature = "local-math-cold"))]
+#[inline(always)]
+pub(crate) fn unary_name(index: usize) -> Option<&'static str> {
+    UNARY_NAMES.get(index).copied()
+}
+
 #[cfg(not(feature = "local-math-cold"))]
 fn host_math(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, name: &str, args: &[Value]) -> R<Value> {
     host.host_call_builtin(vm, "Math", name, Value::UNDEFINED, args)
