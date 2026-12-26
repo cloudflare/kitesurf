@@ -4,7 +4,9 @@
 
 //! CSSOM-style computed value serialization for StylePool entries.
 
-use crate::computed::bg_filters::{write_filter_list, BgImage};
+use crate::computed::bg_filters::{
+    write_filter_list, write_stop_color, BgImage, GradientStop, InterpMethod, StopPos,
+};
 use crate::computed::grid::{
     GridLine, GridTrackBreadth, GridTrackList, TrackListItem, TrackRepeatCount, TrackSize,
 };
@@ -601,57 +603,93 @@ fn fmt_bg_image(image: &BgImage, current: Rgba8) -> String {
             url.replace('\\', "\\\\").replace('"', "\\\"")
         ),
         BgImage::LinearGradient {
-            angle_deg,
+            dir,
             stops,
             repeating,
+            interp,
         } => {
             let prefix = if *repeating {
                 "repeating-linear-gradient"
             } else {
                 "linear-gradient"
             };
-            format!(
-                "{prefix}({}deg, {})",
-                fmt_num(*angle_deg),
-                fmt_stops(stops, current)
-            )
+            let mut head = String::new();
+            if !dir.is_default() {
+                dir.write(&mut head);
+            }
+            write_head(&mut head, interp, stops);
+            format!("{prefix}({head}{})", fmt_stops(stops, current))
         }
-        BgImage::RadialGradient { stops, repeating } => {
+        BgImage::RadialGradient {
+            stops,
+            repeating,
+            interp,
+        } => {
             let prefix = if *repeating {
                 "repeating-radial-gradient"
             } else {
                 "radial-gradient"
             };
-            format!("{prefix}({})", fmt_stops(stops, current))
+            let mut head = String::new();
+            write_head(&mut head, interp, stops);
+            format!("{prefix}({head}{})", fmt_stops(stops, current))
         }
         BgImage::ConicGradient {
             from_deg,
             stops,
             repeating,
+            interp,
         } => {
             let prefix = if *repeating {
                 "repeating-conic-gradient"
             } else {
                 "conic-gradient"
             };
-            format!(
-                "{prefix}(from {}deg, {})",
-                fmt_num(*from_deg),
-                fmt_stops(stops, current)
-            )
+            let mut head = String::new();
+            if *from_deg != 0.0 {
+                head.push_str(&format!("from {}deg", fmt_num(*from_deg)));
+            }
+            write_head(&mut head, interp, stops);
+            format!("{prefix}({head}{})", fmt_stops(stops, current))
         }
     }
 }
 
-fn fmt_stops(stops: &[crate::computed::bg_filters::GradientStop], current: Rgba8) -> String {
+fn write_head(head: &mut String, interp: &InterpMethod, stops: &[GradientStop]) {
+    if *interp != InterpMethod::default_for(stops) {
+        if !head.is_empty() {
+            head.push(' ');
+        }
+        interp.write(head);
+    }
+    if !head.is_empty() {
+        head.push_str(", ");
+    }
+}
+
+fn fmt_stop_pos(position: StopPos) -> String {
+    match position {
+        StopPos::Lp(lp) => fmt_linear_pct(lp),
+        StopPos::Angle(deg) => format!("{}deg", fmt_num(deg)),
+    }
+}
+
+fn fmt_stops(stops: &[GradientStop], current: Rgba8) -> String {
     stops
         .iter()
         .map(|stop| {
-            let color = fmt_color(stop.color.unwrap_or(current));
-            match stop.position {
-                Some(pos) => format!("{color} {}", fmt_linear_pct(pos)),
-                None => color,
+            let mut out = String::new();
+            match stop {
+                GradientStop::Hint(position) => out.push_str(&fmt_stop_pos(*position)),
+                GradientStop::Stop { color, position } => {
+                    write_stop_color(*color, Some(current), &mut out);
+                    if let Some(position) = position {
+                        out.push(' ');
+                        out.push_str(&fmt_stop_pos(*position));
+                    }
+                }
             }
+            out
         })
         .collect::<Vec<_>>()
         .join(", ")

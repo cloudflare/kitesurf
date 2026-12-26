@@ -14,7 +14,9 @@ use crate::limits::StyleLimits;
 use crate::values::calc::{
     eval_number_or_percentage, parse_length_or_pct, strip_prefix_ci, EvalContext, ResolvedLengthPct,
 };
-use crate::values::color::{parse_color, ColorValue};
+use crate::values::color::{
+    parse_color, parse_specified_color, Color, ColorSpace, ColorValue, SpecifiedColor,
+};
 
 const MAX_GRADIENT_STOPS: usize = 256;
 
@@ -41,9 +43,148 @@ pub enum FilterOp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GradientStop {
-    pub color: Option<Rgba8>,
-    pub position: Option<LengthPct>,
+pub enum StopPos {
+    Lp(LengthPct),
+    Angle(f32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum GradientStop {
+    Stop {
+        color: Option<Color>,
+        position: Option<StopPos>,
+    },
+    Hint(StopPos),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SideDir {
+    Top,
+    Right,
+    Bottom,
+    Left,
+    RightTop,
+    RightBottom,
+    LeftBottom,
+    LeftTop,
+}
+
+impl SideDir {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Top => "to top",
+            Self::Right => "to right",
+            Self::Bottom => "to bottom",
+            Self::Left => "to left",
+            Self::RightTop => "to right top",
+            Self::RightBottom => "to right bottom",
+            Self::LeftBottom => "to left bottom",
+            Self::LeftTop => "to left top",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LineDir {
+    Angle(f32),
+    Side(SideDir),
+}
+
+impl LineDir {
+    pub fn is_default(self) -> bool {
+        matches!(self, Self::Angle(angle) if angle == 180.0) || self == Self::Side(SideDir::Bottom)
+    }
+    pub fn write(self, out: &mut String) {
+        match self {
+            Self::Angle(angle) => {
+                out.push_str(&fmt_num(angle));
+                out.push_str("deg");
+            }
+            Self::Side(side) => out.push_str(side.name()),
+        }
+    }
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HueMethod {
+    Shorter,
+    Longer,
+    Increasing,
+    Decreasing,
+    Specified,
+}
+
+const HUE_NAMES: &str = "shorter longer increasing decreasing specified";
+
+impl HueMethod {
+    fn parse(s: &str) -> Option<Self> {
+        let index = HUE_NAMES
+            .split_ascii_whitespace()
+            .position(|name| s.eq_ignore_ascii_case(name))?;
+        Some(
+            [
+                Self::Shorter,
+                Self::Longer,
+                Self::Increasing,
+                Self::Decreasing,
+                Self::Specified,
+            ][index],
+        )
+    }
+    fn name(self) -> &'static str {
+        HUE_NAMES
+            .split_ascii_whitespace()
+            .nth(self as usize)
+            .unwrap_or("")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct InterpMethod {
+    pub space: ColorSpace,
+    pub hue: HueMethod,
+}
+
+impl InterpMethod {
+    pub fn default_for(stops: &[GradientStop]) -> Self {
+        let modern = stops.iter().any(|stop| match stop {
+            GradientStop::Stop {
+                color: Some(color), ..
+            } => !color.is_legacy_syntax(),
+            _ => false,
+        });
+        let space = if modern {
+            ColorSpace::Oklab
+        } else {
+            ColorSpace::Srgb
+        };
+        Self {
+            space,
+            hue: HueMethod::Shorter,
+        }
+    }
+    pub fn write(&self, out: &mut String) {
+        out.push_str("in ");
+        out.push_str(self.space.name());
+        if self.hue != HueMethod::Shorter {
+            out.push(' ');
+            out.push_str(self.hue.name());
+            out.push_str(" hue");
+        }
+    }
+}
+
+pub(crate) fn write_stop_color(color: Option<Color>, current: Option<Rgba8>, out: &mut String) {
+    match color.or_else(|| current.map(rgba_to_color)) {
+        Some(color) => color.write(out),
+        None => out.push_str("currentcolor"),
+    }
+}
+
+fn rgba_to_color(color: Rgba8) -> Color {
+    let [r, g, b, a] = color.0;
+    Color::srgb_legacy(r, g, b, f32::from(a) / 255.0)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -51,18 +192,21 @@ pub enum BgImage {
     None,
     Url(String),
     LinearGradient {
-        angle_deg: f32,
+        dir: LineDir,
         stops: Vec<GradientStop>,
         repeating: bool,
+        interp: InterpMethod,
     },
     RadialGradient {
         stops: Vec<GradientStop>,
         repeating: bool,
+        interp: InterpMethod,
     },
     ConicGradient {
         from_deg: f32,
         stops: Vec<GradientStop>,
         repeating: bool,
+        interp: InterpMethod,
     },
 }
 
@@ -267,97 +411,493 @@ fn gradient_kind(kind: &str) -> Option<GradientKind> {
 #[inline(never)]
 fn gradient(kind: &str, args: &str, repeating: bool, env: &Env) -> Option<BgImage> {
     let kind = gradient_kind(kind)?;
-    let parts = split_tokens(args, Sep::Comma, env.2, false)?;
+    let parts = split_tokens(args, Sep::Comma, env.2, true)?;
     let first = *parts.first()?;
-    let (angle_deg, rest) = match kind {
-        GradientKind::Linear => match linear_dir(first, env) {
-            Some(value) => (value, parts.get(1..)?),
-            None => (180.0, &parts[..]),
+    let (dir, from_deg, interp, rest) = match kind {
+        GradientKind::Linear => match linear_prefix(first, env) {
+            Some((dir, interp)) => (dir, 0.0, interp, parts.get(1..)?),
+            None => (LineDir::Angle(180.0), 0.0, None, &parts[..]),
         },
-        GradientKind::Radial => {
-            let rest = if stop(first, env).is_some() {
-                &parts[..]
-            } else {
-                parts.get(1..)?
-            };
-            (0.0, rest)
-        }
-        GradientKind::Conic => {
-            let tokens = split_tokens(first, Sep::Whitespace, env.2, false)?;
-            let keyword = *tokens.first()?;
-            let is_from = keyword.eq_ignore_ascii_case("from");
-            let rest = if is_from || keyword.eq_ignore_ascii_case("at") {
-                parts.get(1..)?
-            } else {
-                &parts[..]
-            };
-            let from = if is_from {
-                parse_angle_deg(tokens.get(1)?, env.0, env.2)?
-            } else {
-                0.0
-            };
-            (from, rest)
-        }
+        GradientKind::Radial => match radial_prefix(first, env) {
+            Some(interp) => (LineDir::Angle(0.0), 0.0, interp, parts.get(1..)?),
+            None => (LineDir::Angle(0.0), 0.0, None, &parts[..]),
+        },
+        GradientKind::Conic => match conic_prefix(first, env) {
+            Some((from, interp)) => (LineDir::Angle(0.0), from, interp, parts.get(1..)?),
+            None => (LineDir::Angle(0.0), 0.0, None, &parts[..]),
+        },
     };
-    (2..=MAX_GRADIENT_STOPS)
-        .contains(&rest.len())
-        .then_some(())?;
-    let stops: Vec<GradientStop> = rest
-        .iter()
-        .map(|part| stop(part, env))
-        .collect::<Option<_>>()?;
+    if rest.is_empty() || rest.len() > MAX_GRADIENT_STOPS {
+        return None;
+    }
+    let conic = matches!(kind, GradientKind::Conic);
+    let stops = gradient_items(rest, conic, env)?;
+    let interp = interp.unwrap_or_else(|| InterpMethod::default_for(&stops));
     Some(match kind {
         GradientKind::Linear => BgImage::LinearGradient {
-            angle_deg,
+            dir,
             stops,
             repeating,
+            interp,
         },
-        GradientKind::Radial => BgImage::RadialGradient { stops, repeating },
-        GradientKind::Conic => BgImage::ConicGradient {
-            from_deg: angle_deg,
+        GradientKind::Radial => BgImage::RadialGradient {
             stops,
             repeating,
+            interp,
+        },
+        GradientKind::Conic => BgImage::ConicGradient {
+            from_deg,
+            stops,
+            repeating,
+            interp,
         },
     })
 }
 
 #[cold]
 #[inline(never)]
-fn linear_dir(part: &str, env: &Env) -> Option<f32> {
-    let s = part.trim_ascii();
-    let fixed = [
-        ("to top", 0.0),
-        ("to right", 90.0),
-        ("to bottom", 180.0),
-        ("to left", 270.0),
-        ("to top right", 45.0),
-        ("to right top", 45.0),
-        ("to bottom right", 135.0),
-        ("to right bottom", 135.0),
-        ("to bottom left", 225.0),
-        ("to left bottom", 225.0),
-        ("to top left", 315.0),
-        ("to left top", 315.0),
-    ];
-    if let Some(&(_, degrees)) = fixed.iter().find(|entry| s.eq_ignore_ascii_case(entry.0)) {
-        return Some(degrees);
+fn gradient_items(parts: &[&str], conic: bool, env: &Env) -> Option<Vec<GradientStop>> {
+    let mut items = Vec::new();
+    let mut seen_stop = false;
+    for part in parts {
+        let tokens = split_tokens(part, Sep::Whitespace, env.2, false)?;
+        let first = *tokens.first()?;
+        if seen_stop && tokens.len() == 1 {
+            if let Some(position) = stop_position(first, conic, env) {
+                items.push(GradientStop::Hint(position));
+                seen_stop = false;
+                continue;
+            }
+        }
+        let color = stop_color(first, env)?;
+        let position = match tokens.len() {
+            1 => None,
+            2 => Some(stop_position(tokens[1], conic, env)?),
+            3 => {
+                let first = stop_position(tokens[1], conic, env)?;
+                let second = stop_position(tokens[2], conic, env)?;
+                items.push(GradientStop::Stop {
+                    color,
+                    position: Some(first),
+                });
+                Some(second)
+            }
+            _ => return None,
+        };
+        items.push(GradientStop::Stop { color, position });
+        seen_stop = true;
     }
-    parse_angle_deg(s, env.0, env.2)
+    (seen_stop && !items.is_empty()).then_some(items)
+}
+
+fn stop_color(token: &str, env: &Env) -> Option<Option<Color>> {
+    let eval = EvalContext::default();
+    let limits = StyleLimits::default();
+    Some(match parse_specified_color(token, env.1, &eval, &limits)? {
+        SpecifiedColor::Absolute(color) => Some(color),
+        SpecifiedColor::CurrentColor | SpecifiedColor::System(_) => None,
+        SpecifiedColor::Expr(expr) => {
+            Some(expr.resolve(Color::BLACK, &|_| Color::BLACK, &eval, &limits))
+        }
+    })
+}
+
+fn stop_position(token: &str, conic: bool, env: &Env) -> Option<StopPos> {
+    if let Some(lp) = length(token, env) {
+        return Some(StopPos::Lp(lp));
+    }
+    if !conic {
+        return None;
+    }
+    Some(StopPos::Angle(parse_angle_deg(token, env.0, env.2)?))
+}
+
+fn parse_interp(tokens: &[&str], idx: &mut usize) -> Option<InterpMethod> {
+    if !tokens.get(*idx)?.eq_ignore_ascii_case("in") {
+        return None;
+    }
+    let space = ColorSpace::parse(tokens.get(*idx + 1)?)?;
+    let mut next = *idx + 2;
+    let mut hue = HueMethod::Shorter;
+    if space.is_polar() {
+        if let Some(method) = tokens.get(next).and_then(|t| HueMethod::parse(t)) {
+            if tokens
+                .get(next + 1)
+                .is_some_and(|t| t.eq_ignore_ascii_case("hue"))
+            {
+                hue = method;
+                next += 2;
+            }
+        }
+    }
+    *idx = next;
+    Some(InterpMethod { space, hue })
+}
+
+fn interp_at(tokens: &[&str], idx: &mut usize) -> Option<InterpMethod> {
+    let start = *idx;
+    let result = parse_interp(tokens, idx);
+    if result.is_none() {
+        *idx = start;
+    }
+    result
 }
 
 #[cold]
 #[inline(never)]
-fn stop(part: &str, env: &Env) -> Option<GradientStop> {
+fn linear_prefix(part: &str, env: &Env) -> Option<(LineDir, Option<InterpMethod>)> {
     let tokens = split_tokens(part, Sep::Whitespace, env.2, false)?;
-    (1..=3).contains(&tokens.len()).then_some(())?;
-    let parsed = parse_color(tokens[0], env.1);
-    let (color, rest) = match parsed {
-        Some(ColorValue::Rgba(channels)) => (Some(Rgba8(channels)), &tokens[1..]),
-        Some(_) => (None, &tokens[1..]),
-        None => (None, &tokens[..]),
+    let mut idx = 0usize;
+    let mut interp = interp_at(&tokens, &mut idx);
+    let mut dir = None;
+    if idx < tokens.len() {
+        if let Some((value, used)) = line_direction(&tokens[idx..], env) {
+            dir = Some(value);
+            idx += used;
+        }
+    }
+    if dir.is_some() && interp.is_none() {
+        interp = interp_at(&tokens, &mut idx);
+    }
+    (idx == tokens.len() && !tokens.is_empty())
+        .then_some((dir.unwrap_or(LineDir::Angle(180.0)), interp))
+}
+
+fn line_direction(tokens: &[&str], env: &Env) -> Option<(LineDir, usize)> {
+    let first = *tokens.first()?;
+    if !first.eq_ignore_ascii_case("to") {
+        return Some((LineDir::Angle(parse_angle_deg(first, env.0, env.2)?), 1));
+    }
+    let a = *tokens.get(1)?;
+    let second = tokens.get(2).copied().filter(|token| is_side(token));
+    if let Some(b) = second {
+        return Some((LineDir::Side(corner_dir(a, b)?), 3));
+    }
+    Some((LineDir::Side(side_dir(a)?), 2))
+}
+
+fn is_side(token: &str) -> bool {
+    ["top", "right", "bottom", "left"]
+        .iter()
+        .any(|side| token.eq_ignore_ascii_case(side))
+}
+
+fn side_dir(token: &str) -> Option<SideDir> {
+    Some(match token.to_ascii_lowercase().as_str() {
+        "top" => SideDir::Top,
+        "right" => SideDir::Right,
+        "bottom" => SideDir::Bottom,
+        "left" => SideDir::Left,
+        _ => return None,
+    })
+}
+
+fn corner_dir(a: &str, b: &str) -> Option<SideDir> {
+    let pair = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
+    Some(match (pair.0.as_str(), pair.1.as_str()) {
+        ("top", "right") | ("right", "top") => SideDir::RightTop,
+        ("bottom", "right") | ("right", "bottom") => SideDir::RightBottom,
+        ("bottom", "left") | ("left", "bottom") => SideDir::LeftBottom,
+        ("top", "left") | ("left", "top") => SideDir::LeftTop,
+        _ => return None,
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn radial_prefix(part: &str, env: &Env) -> Option<Option<InterpMethod>> {
+    let tokens = split_tokens(part, Sep::Whitespace, env.2, false)?;
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut idx = 0usize;
+    let mut interp = interp_at(&tokens, &mut idx);
+    let mut has = false;
+    if let Some(next) = ending_shape_end(&tokens, idx, env) {
+        idx = next;
+        has = true;
+    }
+    if let Some(next) = at_position_end(&tokens, idx, env) {
+        idx = next;
+        has = true;
+    }
+    if has && interp.is_none() {
+        interp = interp_at(&tokens, &mut idx);
+    }
+    (idx == tokens.len()).then_some(interp)
+}
+
+#[cold]
+#[inline(never)]
+fn conic_prefix(part: &str, env: &Env) -> Option<(f32, Option<InterpMethod>)> {
+    let tokens = split_tokens(part, Sep::Whitespace, env.2, false)?;
+    if tokens.is_empty() {
+        return None;
+    }
+    let mut idx = 0usize;
+    let mut interp = interp_at(&tokens, &mut idx);
+    let mut has = false;
+    let mut from = 0.0;
+    if tokens
+        .get(idx)
+        .is_some_and(|t| t.eq_ignore_ascii_case("from"))
+    {
+        from = parse_angle_deg(tokens.get(idx + 1)?, env.0, env.2)?;
+        idx += 2;
+        has = true;
+    }
+    if let Some(next) = at_position_end(&tokens, idx, env) {
+        idx = next;
+        has = true;
+    }
+    if has && interp.is_none() {
+        interp = interp_at(&tokens, &mut idx);
+    }
+    (idx == tokens.len()).then_some((from, interp))
+}
+
+const SHAPE_EXTENTS: [&str; 4] = [
+    "closest-side",
+    "farthest-side",
+    "closest-corner",
+    "farthest-corner",
+];
+
+fn is_extent(token: &str) -> bool {
+    SHAPE_EXTENTS
+        .iter()
+        .any(|extent| token.eq_ignore_ascii_case(extent))
+}
+
+fn nonneg_lp(token: &str, env: &Env) -> Option<LengthPct> {
+    let value = length(token, env)?;
+    let negative = matches!(value, LengthPct::Px(v) | LengthPct::Pct(v) if v < 0.0);
+    (!negative || token.contains('(')).then_some(value)
+}
+
+fn ending_shape_end(tokens: &[&str], start: usize, env: &Env) -> Option<usize> {
+    let tok = *tokens.get(start)?;
+    let mut i = start;
+    if is_extent(tok) {
+        i += 1;
+        if tokens
+            .get(i)
+            .is_some_and(|t| t.eq_ignore_ascii_case("circle") || t.eq_ignore_ascii_case("ellipse"))
+        {
+            i += 1;
+        }
+        return Some(i);
+    }
+    if tok.eq_ignore_ascii_case("circle") {
+        i += 1;
+        if tokens.get(i).is_some_and(|t| is_extent(t)) {
+            return Some(i + 1);
+        }
+        if tokens
+            .get(i)
+            .is_some_and(|t| parse_px_nonneg(t, env.0, env.2).is_some())
+        {
+            return Some(i + 1);
+        }
+        return Some(i);
+    }
+    if tok.eq_ignore_ascii_case("ellipse") {
+        i += 1;
+        if tokens.get(i).is_some_and(|t| is_extent(t)) {
+            return Some(i + 1);
+        }
+        if let (Some(x), Some(y)) = (tokens.get(i), tokens.get(i + 1)) {
+            if nonneg_lp(x, env).is_some() && nonneg_lp(y, env).is_some() {
+                return Some(i + 2);
+            }
+        }
+        return Some(i);
+    }
+    if parse_px_nonneg(tok, env.0, env.2).is_some() {
+        i += 1;
+        if tokens.get(i).is_some_and(|t| nonneg_lp(t, env).is_some()) {
+            i += 1;
+            if tokens
+                .get(i)
+                .is_some_and(|t| t.eq_ignore_ascii_case("ellipse"))
+            {
+                i += 1;
+            }
+            return Some(i);
+        }
+        if tokens
+            .get(i)
+            .is_some_and(|t| t.eq_ignore_ascii_case("ellipse"))
+            && tokens
+                .get(i + 1)
+                .is_some_and(|t| nonneg_lp(t, env).is_some())
+        {
+            return Some(i + 2);
+        }
+        if tokens
+            .get(i)
+            .is_some_and(|t| t.eq_ignore_ascii_case("circle"))
+        {
+            i += 1;
+        }
+        return Some(i);
+    }
+    if !matches!(nonneg_lp(tok, env), Some(LengthPct::Pct(_))) {
+        return None;
+    }
+    i += 1;
+    let y = *tokens.get(i)?;
+    if nonneg_lp(y, env).is_some() {
+        i += 1;
+        if tokens
+            .get(i)
+            .is_some_and(|t| t.eq_ignore_ascii_case("ellipse"))
+        {
+            i += 1;
+        }
+        return Some(i);
+    }
+    if y.eq_ignore_ascii_case("ellipse") {
+        nonneg_lp(tokens.get(i + 1)?, env)?;
+        return Some(i + 2);
+    }
+    None
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum PosKind {
+    Center,
+    Len,
+    HSide,
+    VSide,
+    Other,
+}
+
+fn pos_kind(token: &str, env: &Env) -> PosKind {
+    if token.eq_ignore_ascii_case("center") {
+        return PosKind::Center;
+    }
+    if length(token, env).is_some() {
+        return PosKind::Len;
+    }
+    if ["left", "right"]
+        .iter()
+        .any(|k| token.eq_ignore_ascii_case(k))
+    {
+        return PosKind::HSide;
+    }
+    if ["top", "bottom"]
+        .iter()
+        .any(|k| token.eq_ignore_ascii_case(k))
+    {
+        return PosKind::VSide;
+    }
+    PosKind::Other
+}
+
+fn pos_component(tokens: &[&str], i: &mut usize, side: PosKind, env: &Env) -> Option<u8> {
+    let kind = pos_kind(tokens.get(*i)?, env);
+    if kind == PosKind::Center || kind == PosKind::Len {
+        *i += 1;
+        return Some(1);
+    }
+    if kind != side {
+        return None;
+    }
+    *i += 1;
+    if tokens
+        .get(*i)
+        .is_some_and(|t| pos_kind(t, env) == PosKind::Len)
+    {
+        *i += 1;
+        return Some(2);
+    }
+    Some(1)
+}
+
+fn position_counts(tokens: &[&str], i: &mut usize, env: &Env) -> Option<(u8, u8)> {
+    let start = *i;
+    let kind = pos_kind(tokens.get(start)?, env);
+    if let Some(xc) = pos_component(tokens, i, PosKind::HSide, env) {
+        if kind == PosKind::Center {
+            let after = *i;
+            if let Some(yc) = pos_component(tokens, i, PosKind::VSide, env) {
+                return Some((xc, yc));
+            }
+            *i = after;
+            if let Some(x2) = pos_component(tokens, i, PosKind::HSide, env) {
+                return Some((x2, 1));
+            }
+            *i = after;
+            return Some((xc, 1));
+        }
+        if kind == PosKind::HSide {
+            let after = *i;
+            if tokens
+                .get(after)
+                .is_some_and(|t| t.eq_ignore_ascii_case("center"))
+            {
+                *i = after + 1;
+                return Some((xc, 1));
+            }
+            if let Some(yc) = pos_component(tokens, i, PosKind::VSide, env) {
+                return Some((xc, yc));
+            }
+            *i = after;
+            return Some((1, 1));
+        }
+        let after = *i;
+        if let Some(yc) = pos_component(tokens, i, PosKind::VSide, env) {
+            return Some((xc, yc));
+        }
+        *i = after;
+        if tokens
+            .get(after)
+            .is_some_and(|t| pos_kind(t, env) == PosKind::Len)
+            || tokens
+                .get(after)
+                .is_some_and(|t| t.eq_ignore_ascii_case("center"))
+        {
+            *i = after + 1;
+        }
+        return Some((xc, 1));
+    }
+    *i = start;
+    if kind != PosKind::VSide {
+        return None;
+    }
+    let after_kw = start + 1;
+    *i = after_kw;
+    let yc = if tokens
+        .get(*i)
+        .is_some_and(|t| pos_kind(t, env) == PosKind::Len)
+    {
+        *i += 1;
+        2
+    } else {
+        1
     };
-    let position = rest.first().and_then(|token| length(token, env));
-    (parsed.is_some() || position.is_some()).then_some(GradientStop { color, position })
+    if tokens
+        .get(*i)
+        .is_some_and(|t| t.eq_ignore_ascii_case("center"))
+    {
+        *i += 1;
+        return Some((1, yc));
+    }
+    if let Some(xc) = pos_component(tokens, i, PosKind::HSide, env) {
+        return Some((xc, yc));
+    }
+    *i = after_kw;
+    Some((1, 1))
+}
+
+fn at_position_end(tokens: &[&str], start: usize, env: &Env) -> Option<usize> {
+    if !tokens.get(start)?.eq_ignore_ascii_case("at") {
+        return None;
+    }
+    let mut i = start + 1;
+    let counts = position_counts(tokens, &mut i, env)?;
+    (counts.0 == counts.1).then_some(i)
 }
 
 pub fn write_filter_list(filters: &[FilterOp], current: Rgba8) -> String {
@@ -494,8 +1034,8 @@ mod tests {
         let linear = images("linear-gradient(to right, red, blue)").unwrap();
         assert!(matches!(
             &linear[0],
-            BgImage::LinearGradient { angle_deg, stops, .. }
-                if (*angle_deg - 90.0).abs() < 1e-3 && stops.len() == 2
+            BgImage::LinearGradient { dir: LineDir::Side(SideDir::Right), stops, .. }
+                if stops.len() == 2
         ));
         let radial = images("repeating-radial-gradient(circle at center, red, blue)").unwrap();
         assert!(matches!(
@@ -514,7 +1054,7 @@ mod tests {
         assert_eq!(layers[0], BgImage::Url("a.png".to_string()));
         assert!(matches!(
             &layers[1],
-            BgImage::LinearGradient { angle_deg, .. } if (*angle_deg - 90.0).abs() < 1e-3
+            BgImage::LinearGradient { dir: LineDir::Angle(angle), .. } if (*angle - 90.0).abs() < 1e-3
         ));
     }
 

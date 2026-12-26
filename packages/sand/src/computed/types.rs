@@ -9,9 +9,11 @@ use std::hash::{Hash, Hasher};
 use crate::atom::AtomId;
 use crate::properties::ext::ExtValue;
 use crate::properties::PropertyId;
-use crate::values::color::Color;
+use crate::values::color::{Color, ColorSpace};
 
-use super::bg_filters::{BgImage, FilterOp, GradientStop};
+use super::bg_filters::{
+    BgImage, FilterOp, GradientStop, HueMethod, InterpMethod, LineDir, SideDir, StopPos,
+};
 use super::shapes::{
     BorderRadius, ClipPathSpec, ControlReference, FillRule, GeometryBox, ShapeCommand,
     ShapeControl, ShapeRadius,
@@ -69,7 +71,7 @@ macro_rules! identity_ops {
     };
 }
 
-identity_ops!(u8, u16, u32, i32, bool, Rgba8, Color);
+identity_ops!(u8, u16, u32, i32, bool, Rgba8, Color, ColorSpace, HueMethod, SideDir);
 
 impl FieldOps for f32 {
     fn canon_field(&self) -> Self {
@@ -620,7 +622,19 @@ macro_rules! field_hash {
     };
 }
 
-field_hash!(struct GradientStop; GradientStop { color, position } => [color, position]);
+field_hash!(StopPos;
+    StopPos::Lp(v) => [v],
+    StopPos::Angle(v) => [v],
+);
+field_hash!(GradientStop;
+    GradientStop::Hint(position) => [position],
+    GradientStop::Stop { color, position } => [color, position],
+);
+field_hash!(struct InterpMethod; InterpMethod { space, hue } => [space, hue]);
+field_hash!(LineDir;
+    LineDir::Angle(v) => [v],
+    LineDir::Side(v) => [v],
+);
 field_hash!(struct BoxShadow; BoxShadow { offset_x, offset_y, blur, spread, color, inset } =>
     [offset_x, offset_y, blur, spread, color, inset]);
 field_hash!(struct TextShadow; TextShadow { offset_x, offset_y, blur, color } =>
@@ -650,10 +664,11 @@ field_hash!(FilterOp;
 field_hash!(BgImage;
     BgImage::None => [],
     BgImage::Url(url) => [url],
-    BgImage::LinearGradient { angle_deg, stops, repeating }
-        | BgImage::ConicGradient { from_deg: angle_deg, stops, repeating } =>
-        [angle_deg, stops, repeating],
-    BgImage::RadialGradient { stops, repeating } => [stops, repeating],
+    BgImage::LinearGradient { dir, stops, repeating, interp } =>
+        [dir, stops, repeating, interp],
+    BgImage::ConicGradient { from_deg, stops, repeating, interp } =>
+        [from_deg, stops, repeating, interp],
+    BgImage::RadialGradient { stops, repeating, interp } => [stops, repeating, interp],
 );
 field_hash!(FillRule; FillRule::Nonzero => [], FillRule::Evenodd => []);
 field_hash!(GeometryBox;

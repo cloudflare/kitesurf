@@ -6,7 +6,7 @@
 
 use std::hash::{Hash, Hasher};
 
-use crate::computed::bg_filters::{BgImage, GradientStop};
+use crate::computed::bg_filters::{BgImage, GradientStop, InterpMethod, StopPos};
 use crate::computed::serialize::{fmt_lp, fmt_num, fmt_px};
 use crate::computed::types::{FieldOps, LengthPct};
 use crate::computed::StylePool;
@@ -205,16 +205,43 @@ fn write_color(value: Option<Color>, current: Option<Color>, out: &mut String) {
     }
 }
 
+fn write_stop_pos(position: StopPos, pool: &StylePool, out: &mut String) {
+    match position {
+        StopPos::Lp(lp) => out.push_str(&fmt_lp(pool, lp)),
+        StopPos::Angle(deg) => {
+            out.push_str(&fmt_num(deg));
+            out.push_str("deg");
+        }
+    }
+}
+
 fn write_stops(stops: &[GradientStop], pool: &StylePool, current: Option<Color>, out: &mut String) {
     for (index, stop) in stops.iter().enumerate() {
         if index > 0 {
             out.push_str(", ");
         }
-        write_color(stop.color.map(|c| Color::from_rgba8(c.0)), current, out);
-        if let Some(position) = stop.position {
-            out.push(' ');
-            out.push_str(&fmt_lp(pool, position));
+        match stop {
+            GradientStop::Hint(position) => write_stop_pos(*position, pool, out),
+            GradientStop::Stop { color, position } => {
+                write_color(*color, current, out);
+                if let Some(position) = position {
+                    out.push(' ');
+                    write_stop_pos(*position, pool, out);
+                }
+            }
         }
+    }
+}
+
+fn write_head(head: &mut String, interp: &InterpMethod, stops: &[GradientStop]) {
+    if *interp != InterpMethod::default_for(stops) {
+        if !head.is_empty() {
+            head.push(' ');
+        }
+        interp.write(head);
+    }
+    if !head.is_empty() {
+        head.push_str(", ");
     }
 }
 
@@ -227,20 +254,30 @@ fn write_image(image: &BgImage, pool: &StylePool, current: Option<Color>, out: &
             out.push(')');
         }
         BgImage::LinearGradient {
-            angle_deg,
+            dir,
             stops,
             repeating,
+            interp,
         } => {
             write_gradient_prefix("linear", *repeating, out);
-            if *angle_deg != 180.0 {
-                out.push_str(&fmt_num(*angle_deg));
-                out.push_str("deg, ");
+            let mut head = String::new();
+            if !dir.is_default() {
+                dir.write(&mut head);
             }
+            write_head(&mut head, interp, stops);
+            out.push_str(&head);
             write_stops(stops, pool, current, out);
             out.push(')');
         }
-        BgImage::RadialGradient { stops, repeating } => {
+        BgImage::RadialGradient {
+            stops,
+            repeating,
+            interp,
+        } => {
             write_gradient_prefix("radial", *repeating, out);
+            let mut head = String::new();
+            write_head(&mut head, interp, stops);
+            out.push_str(&head);
             write_stops(stops, pool, current, out);
             out.push(')');
         }
@@ -248,13 +285,17 @@ fn write_image(image: &BgImage, pool: &StylePool, current: Option<Color>, out: &
             from_deg,
             stops,
             repeating,
+            interp,
         } => {
             write_gradient_prefix("conic", *repeating, out);
+            let mut head = String::new();
             if *from_deg != 0.0 {
-                out.push_str("from ");
-                out.push_str(&fmt_num(*from_deg));
-                out.push_str("deg, ");
+                head.push_str("from ");
+                head.push_str(&fmt_num(*from_deg));
+                head.push_str("deg");
             }
+            write_head(&mut head, interp, stops);
+            out.push_str(&head);
             write_stops(stops, pool, current, out);
             out.push(')');
         }
