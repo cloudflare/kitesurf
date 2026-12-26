@@ -309,61 +309,6 @@ pub(super) fn mirror_axis_taps<const POT: bool>(size: i32, c: Lane4) -> Option<Q
     }
 }
 
-/// Gathers one NPOT quad's four corner words, zero-filling a tap past the slice so the
-/// gather needs no per-lane scalar clamp.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn row_taps_checked(
-    pixels: &[[u8; 4]],
-    w: usize,
-    x: QuadAxis,
-    y: QuadAxis,
-) -> ([u32; 4], [u32; 4], [u32; 4], [u32; 4]) {
-    let ws = i32x4_splat(w as i32);
-    let row0 = i32x4_mul(y.0, ws);
-    let row1 = i32x4_mul(y.1, ws);
-    let idx00 = tap_array(i32x4_add(row0, x.0));
-    let idx10 = tap_array(i32x4_add(row0, x.1));
-    let idx01 = tap_array(i32x4_add(row1, x.0));
-    let idx11 = tap_array(i32x4_add(row1, x.1));
-    let texel = |index: usize| {
-        let px = pixels.get(index).unwrap_or(&[0u8; 4]);
-        u32::from_le_bytes(*px)
-    };
-    let mut p00 = [0u32; 4];
-    let mut p10 = [0u32; 4];
-    let mut p01 = [0u32; 4];
-    let mut p11 = [0u32; 4];
-    for l in 0..4 {
-        p00[l] = texel(idx00[l]);
-        p10[l] = texel(idx10[l]);
-        p01[l] = texel(idx01[l]);
-        p11[l] = texel(idx11[l]);
-    }
-    (p00, p10, p01, p11)
-}
-
-/// `blend_quad_npot_into` over [`row_taps_checked`].
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn blend_quad_npot_checked_into(
-    out: &mut [Lane16; 4],
-    q: usize,
-    pixels: &[[u8; 4]],
-    w: usize,
-    x: QuadAxis,
-    y: QuadAxis,
-) {
-    let scale = Lane4::splat_f32(INV_255_65536);
-    let (p00, p10, p01, p11) = row_taps_checked(pixels, w, x, y);
-    let px = bilerp_rgba8_quad(p00, p10, p01, p11, fixed_weights4(x.2), fixed_weights4(y.2));
-    out[0].0[q] = px[0].mul(scale);
-    out[1].0[q] = px[1].mul(scale);
-    out[2].0[q] = px[2].mul(scale);
-    out[3].0[q] = px[3].mul(scale);
-}
-
 /// Both axes' NPOT mirrored taps from runtime sizes, sharing the fold constants.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
@@ -443,7 +388,7 @@ pub(super) fn sample_u8_linear_npot_4quads_mirror2<const XPOT: bool, const YPOT:
         let Some((x, y)) = taps else {
             return false;
         };
-        blend_quad_npot_checked_into(out, q, pix, row, x, y);
+        blend_quad_npot_into(out, q, pix, row, x, y);
     }
     true
 }
@@ -469,7 +414,7 @@ pub(super) fn sample_u8_linear_npot_4quads_plain<const XK: u8, const YK: u8>(
         let Some((x, y)) = fast_taps_npot_pair::<XK, YK>(x_bound, y_bound, u.0[q], v.0[q]) else {
             return false;
         };
-        blend_quad_npot_checked_into(out, q, pix, row, x, y);
+        blend_quad_npot_into(out, q, pix, row, x, y);
     }
     true
 }
