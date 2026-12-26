@@ -234,7 +234,7 @@ impl Heap {
     #[optimize(size)]
     pub(super) fn sweep_for_page(&mut self, class: SlabClass) -> bool {
         self.sweep_until(
-            |u| u.pages[class.index()].pop_front(),
+            |_, u| u.pages[class.index()].pop_front(),
             |_, swept| swept.cells > 0,
         )
     }
@@ -242,12 +242,31 @@ impl Heap {
     #[inline(never)]
     #[optimize(size)]
     pub(super) fn sweep_for_buffer(&mut self, size: usize) {
-        self.sweep_until(Unswept::highest_page, |heap, _| heap.has_free_buffer(size));
+        self.sweep_until(
+            |_, u| u.highest_page(),
+            |heap, _| heap.has_free_buffer(size),
+        );
+    }
+    // Sweeps one zero-mark unswept page from any class so cross-class reuse works during
+    // lazy sweep without growing the cell table or sweeping non-empty pages early.
+    #[cold]
+    #[inline(never)]
+    #[optimize(size)]
+    pub(super) fn sweep_empty_unswept_page(&mut self) {
+        self.sweep_until(
+            |heap, u| {
+                u.pages.iter_mut().find_map(|queue| {
+                    let pos = queue.iter().position(|&p| heap.page_has_no_marks(p))?;
+                    queue.remove(pos)
+                })
+            },
+            |heap, _| !heap.pages.empty.is_empty(),
+        );
     }
     #[optimize(size)]
     fn sweep_until(
         &mut self,
-        mut next: impl FnMut(&mut Unswept) -> Option<u32>,
+        mut next: impl FnMut(&Self, &mut Unswept) -> Option<u32>,
         mut done: impl FnMut(&Self, Swept) -> bool,
     ) -> bool {
         let taken = self.unswept.take();
@@ -256,7 +275,7 @@ impl Heap {
         };
         let (before, before_buf) = (self.live_bytes(), self.buffer_bytes());
         let mut found = false;
-        while let Some(page) = next(&mut unswept) {
+        while let Some(page) = next(self, &mut unswept) {
             let swept = self.sweep_lazy_page(page);
             unswept.left = unswept.left.saturating_sub(1 + swept.cells + swept.freed);
             if done(self, swept) {

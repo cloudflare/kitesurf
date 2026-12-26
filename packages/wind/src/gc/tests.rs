@@ -428,20 +428,25 @@ fn allocs_since_gc_resets_after_collection() {
 #[test]
 fn unrooted_handle_is_poisoned_by_gc_zeal_allocation() {
     let mut heap = Heap::new();
+    let mut outer = RootScope::new(&mut heap);
+    // Keep two Class2 objects rooted on page 1 so freeing `stale` leaves the page non-empty
+    // and keeps the final allocation on an odd count (eager young sweep in lazy_sweep_zeal).
+    for _ in 0..2 {
+        alloc_rooted(&mut outer, SlabClass::Class2, plain(ObjectKind::Ordinary));
+    }
     let stale = {
-        let mut scope = RootScope::new(&mut heap);
-        let raw = scope
-            .heap_mut()
-            .alloc_object(SlabClass::Class2, plain(ObjectKind::Ordinary));
-        let id = scope.root_obj(raw);
+        let mut scope = RootScope::new(outer.heap_mut());
+        let id = alloc_rooted(&mut scope, SlabClass::Class2, plain(ObjectKind::Ordinary));
         assert!(scope.heap_mut().set_inline(id, 0, Value::from_i32(9)));
         id
     };
-    let fresh = heap.alloc_object(SlabClass::Class0, plain(ObjectKind::Ordinary));
-    assert!(heap.is_live(fresh));
-    assert!(!heap.is_live(stale));
-    assert_eq!(heap.get_inline(stale, 0), Some(Value::DEAD_POISON));
-    assert_eq!(heap.alloc_count(), 2);
+    let fresh = outer
+        .heap_mut()
+        .alloc_object(SlabClass::Class0, plain(ObjectKind::Ordinary));
+    assert!(outer.heap().is_live(fresh));
+    assert!(!outer.heap().is_live(stale));
+    assert_eq!(outer.heap().get_inline(stale, 0), Some(Value::DEAD_POISON));
+    assert_eq!(outer.heap().alloc_count(), 4);
 }
 
 #[test]
