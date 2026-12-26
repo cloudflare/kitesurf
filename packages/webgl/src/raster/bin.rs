@@ -494,12 +494,16 @@ impl Binner<'_> {
             }
             _ => 0,
         };
-        if est_tris > 0 && self.ctx.vary_stride > 0 {
-            let need = self
-                .vary
-                .len()
-                .saturating_add(est_tris.saturating_mul(self.ctx.vary_stride * 3));
-            let _ = self.reserve_vary(need);
+        if est_tris > 0 {
+            let _ = self.reserve_tris(self.tris.len().saturating_add(est_tris));
+            let _ = self.reserve_tiles(self.tri_tiles.len().saturating_add(est_tris));
+            if self.ctx.vary_stride > 0 {
+                let need = self
+                    .vary
+                    .len()
+                    .saturating_add(est_tris.saturating_mul(self.ctx.vary_stride * 3));
+                let _ = self.reserve_vary(need);
+            }
         }
         match mode {
             PrimitiveMode::Triangles => {
@@ -539,9 +543,11 @@ impl Binner<'_> {
         proj_verts: &mut Vec<ProjectedVert>,
     ) {
         proj_verts.clear();
-        if self.ctx.vary_stride > 0 {
-            let est_tris = (indexed.slots.len() / 3).saturating_mul(indexed.instances);
-            if est_tris > 0 {
+        let est_tris = (indexed.slots.len() / 3).saturating_mul(indexed.instances);
+        if est_tris > 0 {
+            let _ = self.reserve_tris(self.tris.len().saturating_add(est_tris));
+            let _ = self.reserve_tiles(self.tri_tiles.len().saturating_add(est_tris));
+            if self.ctx.vary_stride > 0 {
                 let need = self
                     .vary
                     .len()

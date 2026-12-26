@@ -1488,18 +1488,21 @@ fn run_vertical(
     if span > 64 || cap.saturating_mul(n_samples) > (1 << 16) {
         return false;
     }
+    // Pad power-of-256 row strides by 1 Lane4 (16 B) to break 4 KiB page-offset aliasing
+    // across the 4-tap vertical gather streams.
+    let row_stride = n_samples + usize::from(n_samples.is_multiple_of(256));
     let mut cache_keys = vec![i32::MIN; cap];
-    let mut cache_data = vec![Lane4::zero(); cap * n_samples];
-    let mut row_scratch = vec![Lane4::zero(); w];
+    let mut cache_data = vec![Lane4::zero(); cap * row_stride];
+    let mut row_scratch = if identity_x {
+        Vec::new()
+    } else {
+        vec![Lane4::zero(); w]
+    };
     let mut out_row = vec![Lane4::zero(); n_samples];
     let mut terms: Vec<(i32, Lane4)> = Vec::with_capacity(taps.len() * 2);
     let mut slots: Vec<usize> = Vec::with_capacity(taps.len() * 2);
-    let rows: Vec<usize> = if vrs {
-        (y0..y1).step_by(2).collect()
-    } else {
-        (y0..y1).collect()
-    };
-    for py in rows {
+    let row_step = if vrs { 2 } else { 1 };
+    for py in (y0..y1).step_by(row_step) {
         let sy = if vrs {
             py as f32 + 1.0
         } else {
@@ -1532,7 +1535,7 @@ fn run_vertical(
             let slot = (row_i as usize) % cap;
             if cache_keys[slot] != row_i {
                 let r = row_i as usize;
-                let dst = &mut cache_data[slot * n_samples..slot * n_samples + n_samples];
+                let dst = &mut cache_data[slot * row_stride..slot * row_stride + n_samples];
                 if identity_x {
                     unpack_row(pixels, r, w, dst);
                 } else {
@@ -1556,7 +1559,7 @@ fn run_vertical(
         if terms.is_empty() {
             out_row.fill(Lane4::zero());
         } else {
-            let s0 = slots[0] * n_samples;
+            let s0 = slots[0] * row_stride;
             let w0 = terms[0].1;
             for (acc, &px) in out_row.iter_mut().zip(&cache_data[s0..s0 + n_samples]) {
                 *acc = px.mul(w0);
@@ -1567,10 +1570,10 @@ fn run_vertical(
                 let wb = terms[ti + 1].1;
                 let wc = terms[ti + 2].1;
                 let wd = terms[ti + 3].1;
-                let sa = slots[ti] * n_samples;
-                let sb = slots[ti + 1] * n_samples;
-                let sc = slots[ti + 2] * n_samples;
-                let sd = slots[ti + 3] * n_samples;
+                let sa = slots[ti] * row_stride;
+                let sb = slots[ti + 1] * row_stride;
+                let sc = slots[ti + 2] * row_stride;
+                let sd = slots[ti + 3] * row_stride;
                 let pa = &cache_data[sa..sa + n_samples];
                 let pb = &cache_data[sb..sb + n_samples];
                 let pc = &cache_data[sc..sc + n_samples];
@@ -1584,7 +1587,7 @@ fn run_vertical(
             }
             while ti < terms.len() {
                 let wk = terms[ti].1;
-                let sk = slots[ti] * n_samples;
+                let sk = slots[ti] * row_stride;
                 for (acc, &px) in out_row.iter_mut().zip(&cache_data[sk..sk + n_samples]) {
                     *acc = px.mul_add(wk, *acc);
                 }
