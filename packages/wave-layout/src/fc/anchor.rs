@@ -7,7 +7,7 @@
 
 use std::collections::VecDeque;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use style::Atom;
 use wave_dom::{Document, NodeId};
 
@@ -19,7 +19,7 @@ use crate::style_extract::{
     layout_length, AlignValue, AnchorArea, AnchorFn, AnchorFnKind, AnchorRare, AnchorSide,
     AnchorSizeKind, AreaTrack, BoxStyle, LengthPctAuto,
 };
-use crate::{BoxId, FragmentId};
+use crate::{BoxId, DenseBits, FragmentId};
 
 pub(crate) const MAX_ANCHORS_PER_NAME: usize = 4096;
 
@@ -38,9 +38,9 @@ struct AnchorEntry {
 #[derive(Default)]
 pub(crate) struct AnchorMap {
     by_name: FxHashMap<Atom, FxHashMap<Option<NodeId>, VecDeque<AnchorEntry>>>,
-    times: Vec<(u32, u32)>,   // Preorder entry and exit stamps, by box index.
-    around: FxHashSet<BoxId>, // The anchors, and all boxes with one in them.
-    is_cut: bool,             // A name has more anchors than are in here.
+    times: Vec<(u32, u32)>, // Preorder entry and exit stamps, by box index.
+    around: DenseBits,      // The anchors, and all boxes with one in them.
+    is_cut: bool,           // A name has more anchors than are in here.
 }
 
 impl AnchorMap {
@@ -51,12 +51,12 @@ impl AnchorMap {
     }
 
     pub(super) fn is_around_anchor(&self, id: BoxId) -> bool {
-        self.around.contains(&id)
+        self.around.contains(id.index())
     }
 
     fn note_around(&mut self, boxes: &BoxTree, id: BoxId) {
         let mut current = Some(id);
-        while let Some(id) = current.filter(|&id| self.around.insert(id)) {
+        while let Some(id) = current.filter(|&id| self.around.insert(id.index())) {
             current = boxes.get(id).and_then(|node| node.parent);
         }
     }
@@ -776,5 +776,24 @@ mod tests {
         assert!(map.is_descendant_or_self(&boxes, child, grandchild));
         assert!(!map.is_descendant_or_self(&boxes, grandchild, root));
         assert!(!map.is_descendant_or_self(&boxes, child, sibling));
+    }
+
+    #[test]
+    fn around_bits_track_insert_contains_and_clear() {
+        let mut bits = DenseBits::default();
+        let first = BoxId::from_index(0).expect("box id 0");
+        let far = BoxId::from_index(200).expect("box id 200");
+        let missing = BoxId::from_index(65).expect("box id 65");
+        assert!(!bits.contains(first.index()));
+        assert!(bits.insert(first.index()));
+        assert!(!bits.insert(first.index()));
+        assert!(bits.insert(far.index()));
+        assert!(bits.contains(first.index()));
+        assert!(bits.contains(far.index()));
+        assert!(!bits.contains(missing.index()));
+        assert!(!bits.contains(BoxId::NONE.index()));
+        bits.clear();
+        assert!(!bits.contains(first.index()));
+        assert!(!bits.contains(far.index()));
     }
 }

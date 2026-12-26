@@ -230,10 +230,10 @@ struct EvictedInlines {
     /// Partial texts, which only a few giant inline roots have, so they are all checked.
     partials: Vec<SimpleEvicted>,
     /// Complex fragments whose frame only an ancestor clip narrows, so a band query finds them.
-    complex_ids: FragmentBits,
+    complex_ids: DenseBits,
     /// Complex fragments whose frame scrolls past the root's, so only a walk finds them.
-    moving_ids: FragmentBits,
-    complex_subtrees: FragmentBits,
+    moving_ids: DenseBits,
+    complex_subtrees: DenseBits,
 }
 
 /// Push an entry into one banded list, keeping its max height and whether it stays sorted.
@@ -282,7 +282,7 @@ struct BandQuery<'a> {
     max_height: f32,
     use_bands: bool,
     rows: &'a [(f32, f32)],
-    complex_ids: &'a FragmentBits,
+    complex_ids: &'a DenseBits,
     root_scroll: f32,
     root_band: (f32, f32),
 }
@@ -322,7 +322,7 @@ impl EvictedInlines {
             return;
         }
         if is_complex {
-            self.complex_ids.insert(id);
+            self.complex_ids.insert(id.index());
         }
         if is_complex && is_moving {
             self.insert_moving(id, fragments);
@@ -334,10 +334,10 @@ impl EvictedInlines {
 
     /// Record a moving complex frame and the ancestors to walk to it.
     fn insert_moving(&mut self, id: FragmentId, fragments: &FragmentTree) {
-        self.moving_ids.insert(id);
+        self.moving_ids.insert(id.index());
         let mut current = Some(id);
         while let Some(step) = current {
-            if !self.complex_subtrees.insert(step) {
+            if !self.complex_subtrees.insert(step.index()) {
                 break;
             }
             current = fragments.get(step).and_then(|fragment| fragment.parent);
@@ -353,8 +353,8 @@ impl EvictedInlines {
         retain_banded(&mut self.simple, &mut self.simple_max_height, removed);
         self.partials.retain(|entry| !removed.contains(&entry.id));
         for &id in removed {
-            self.complex_ids.remove(id);
-            self.moving_ids.remove(id);
+            self.complex_ids.remove(id.index());
+            self.moving_ids.remove(id.index());
         }
     }
 
@@ -379,15 +379,15 @@ impl EvictedInlines {
     }
 }
 
-/// A dense bitset by fragment id. `slot_count` bounds every id that the tree gave out.
+/// A dense bitset by zero-based id. Empty until an id is inserted.
 #[derive(Debug, Default)]
-struct FragmentBits {
+pub(crate) struct DenseBits {
     words: Vec<u64>,
 }
 
-impl FragmentBits {
-    fn insert(&mut self, id: FragmentId) -> bool {
-        let bit = id.index() as usize;
+impl DenseBits {
+    pub(crate) fn insert(&mut self, bit: u32) -> bool {
+        let bit = bit as usize;
         let word_index = bit / 64;
         if word_index >= self.words.len() {
             self.words.resize(word_index + 1, 0);
@@ -401,30 +401,30 @@ impl FragmentBits {
         is_new
     }
 
-    fn remove(&mut self, id: FragmentId) {
-        let bit = id.index() as usize;
+    pub(crate) fn remove(&mut self, bit: u32) {
+        let bit = bit as usize;
         if let Some(word) = self.words.get_mut(bit / 64) {
             *word &= !(1u64 << (bit % 64));
         }
     }
 
-    fn contains(&self, id: FragmentId) -> bool {
-        let bit = id.index() as usize;
+    pub(crate) fn contains(&self, bit: u32) -> bool {
+        let bit = bit as usize;
         self.words
             .get(bit / 64)
             .is_some_and(|word| word & (1u64 << (bit % 64)) != 0)
     }
 
-    fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.words.iter().all(|&word| word == 0)
     }
 
     /// Forget every id, keeping the room the words grew for.
-    fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.words.clear();
     }
 
-    fn shrink(&mut self) {
+    pub(crate) fn shrink(&mut self) {
         self.words.shrink_to_fit();
     }
 }
@@ -638,8 +638,8 @@ impl FrameWalk for SubtreeEvictedWalk<'_> {
 /// Walks the cached subtrees of moving complex frames for evicted inlines that need a reshape.
 struct CachedComplexWalk<'a> {
     engine: &'a LayoutEngine,
-    moving_ids: &'a FragmentBits,
-    subtrees: &'a FragmentBits,
+    moving_ids: &'a DenseBits,
+    subtrees: &'a DenseBits,
     cut_columns: &'a mut FxHashSet<FragmentId>,
     candidates: &'a mut Vec<ReshapeCandidate>,
 }
@@ -649,7 +649,7 @@ impl FrameWalk for CachedComplexWalk<'_> {
         let is_evicted = matches!(fragment.payload(), FragmentPayload::EvictedInline { .. });
         let is_partial = self.engine.partial_lines(id, fragment).is_some();
         if (is_evicted || is_partial)
-            && self.moving_ids.contains(id)
+            && self.moving_ids.contains(id.index())
             && self.engine.is_near_candidate(id, fragment, frame)
         {
             self.engine.push_reshape_candidate(
@@ -665,7 +665,7 @@ impl FrameWalk for CachedComplexWalk<'_> {
     }
 
     fn descend(&mut self, id: FragmentId) -> bool {
-        self.subtrees.contains(id)
+        self.subtrees.contains(id.index())
     }
 }
 
@@ -2757,7 +2757,7 @@ impl LayoutEngine {
                 let Some(fragment) = self.fragments.get(entry.id) else {
                     continue;
                 };
-                let is_complex = complex_ids.contains(entry.id);
+                let is_complex = complex_ids.contains(entry.id.index());
                 let frame = if is_complex {
                     match self.frame_of(entry.id) {
                         Some((frame, _)) => frame,

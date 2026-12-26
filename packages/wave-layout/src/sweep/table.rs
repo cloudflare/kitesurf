@@ -198,6 +198,7 @@ pub(super) const REFUSALS: [(Refusal, &str); 8] = [
 ];
 
 /// The scratch of one kernel, kept between tables.
+#[derive(Default)]
 pub(super) struct TableScratch {
     columns: Columns,
     slots: Vec<Option<FixedColumn>>,
@@ -219,33 +220,6 @@ pub(super) struct TableScratch {
     row_percent: Vec<f32>,
     missing: Vec<f32>,
     pub(super) cached: Option<Columns>,
-}
-
-impl Default for TableScratch {
-    fn default() -> Self {
-        Self {
-            columns: Columns::new(0),
-            slots: Vec::new(),
-            widths: Vec::new(),
-            col_x: Vec::new(),
-            rows: Vec::new(),
-            definite: Vec::new(),
-            row_y: Vec::new(),
-            natural: Vec::new(),
-            first: Vec::new(),
-            cell_width: Vec::new(),
-            offsets: Vec::new(),
-            row_start: Vec::new(),
-            row_order: Vec::new(),
-            row_fill: Vec::new(),
-            spanning: Vec::new(),
-            singles: Vec::new(),
-            caption_rects: Vec::new(),
-            row_percent: Vec::new(),
-            missing: Vec::new(),
-            cached: None,
-        }
-    }
 }
 
 /// Lay out one table, or say why not.
