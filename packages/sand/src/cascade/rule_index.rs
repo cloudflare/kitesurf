@@ -1667,10 +1667,15 @@ impl<M: MediaEnv> Builder<'_, M> {
         }
     }
 
-    fn ensure_layer(&mut self, parent: Option<u16>, name: Option<&str>, origin: Origin) -> u16 {
+    fn ensure_layer(
+        &mut self,
+        parent: Option<u16>,
+        name: Option<&str>,
+        origin: Origin,
+    ) -> Option<u16> {
         let next = self.layers.len();
         if name.is_none() && next >= MAX_LAYER_NODES {
-            return (next - 1) as u16;
+            return None;
         }
         let segment = name.map_or_else(|| format!("#{next}"), str::to_owned);
         let path = match parent.and_then(|index| self.layers.get(index as usize)) {
@@ -1679,17 +1684,17 @@ impl<M: MediaEnv> Builder<'_, M> {
         };
         let atom = self.atoms.intern(&path);
         if let Some(&index) = self.layer_index.get(&atom) {
-            return index as u16;
+            return Some(index as u16);
         }
-        let index = self.push_layer_node(atom, parent);
+        let index = self.push_layer_node(atom, parent)?;
         self.layer_index.insert(atom, u32::from(index));
-        index
+        Some(index)
     }
 
-    fn push_layer_node(&mut self, atom: AtomId, parent: Option<u16>) -> u16 {
+    fn push_layer_node(&mut self, atom: AtomId, parent: Option<u16>) -> Option<u16> {
         let next = self.layers.len();
         if next >= MAX_LAYER_NODES {
-            return (next - 1) as u16;
+            return None;
         }
         let index = next as u32;
         self.layers.push(LayerNode {
@@ -1701,7 +1706,7 @@ impl<M: MediaEnv> Builder<'_, M> {
             Some(parent_node) => parent_node.children.push(index),
             None => self.layer_roots.push(index),
         }
-        index as u16
+        Some(index as u16)
     }
 
     #[inline(never)]
@@ -1715,15 +1720,15 @@ impl<M: MediaEnv> Builder<'_, M> {
         if !has_block {
             for name in prelude.split(',').map(trim_css) {
                 if !name.is_empty() {
-                    self.ensure_layer(parent, Some(name), ctx.origin);
+                    let _ = self.ensure_layer(parent, Some(name), ctx.origin);
                 }
             }
             return None;
         }
         let layer = if prelude.is_empty() {
-            self.ensure_layer(parent, None, ctx.origin)
+            self.ensure_layer(parent, None, ctx.origin)?
         } else {
-            self.ensure_layer(parent, Some(prelude), ctx.origin)
+            self.ensure_layer(parent, Some(prelude), ctx.origin)?
         };
         Some(RuleCtx::new(
             ctx.origin,
@@ -3453,5 +3458,28 @@ mod tests {
         assert!(index.doc_presence_filtered);
         assert_eq!(index.rules_for_class("live").len(), 2);
         assert!(index.rules_for_class("dead").is_empty());
+    }
+
+    #[test]
+    fn layer_overflow_does_not_alias_last_layer() {
+        let mut css = String::from("@layer ");
+        for i in 0..MAX_LAYER_NODES {
+            if i > 0 {
+                css.push_str(", ");
+            }
+            css.push_str(&format!("n{i}"));
+        }
+        css.push_str("; @layer overflow { .x { color: red } } @layer { .y { color: red } }");
+        let index = index_for(&css);
+        for class in ["x", "y"] {
+            for &rule in index.rules_for_class(class) {
+                assert_eq!(index.rules[rule as usize].layer_rank, NO_LAYER);
+            }
+        }
+        let ordered =
+            index_for("@layer a, b; @layer a { .a { color: red } } @layer b { .b { color: red } }");
+        let a = ordered.rules_for_class("a")[0] as usize;
+        let b = ordered.rules_for_class("b")[0] as usize;
+        assert!(ordered.rules[a].layer_rank < ordered.rules[b].layer_rank);
     }
 }

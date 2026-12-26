@@ -6,6 +6,8 @@
 
 #![forbid(unsafe_code)]
 
+use rustc_hash::FxHashMap;
+
 use crate::limits::StyleLimits;
 use crate::properties::parse_css_wide;
 use crate::syntax::{parse_stylesheet, tokenize, AtRule, Rule, Stylesheet};
@@ -38,6 +40,7 @@ pub struct PropertyRegistration {
 #[derive(Clone, Debug, Default)]
 pub struct PropertyRegistry {
     regs: Vec<PropertyRegistration>,
+    index: FxHashMap<String, usize>,
 }
 
 impl PropertyRegistry {
@@ -57,15 +60,18 @@ impl PropertyRegistry {
     }
 
     pub fn register(&mut self, reg: PropertyRegistration) {
-        match self.regs.iter_mut().find(|r| r.name == reg.name) {
-            Some(existing) => *existing = reg,
-            None => self.regs.push(reg),
+        if let Some(&slot) = self.index.get(reg.name.as_str()) {
+            self.regs[slot] = reg;
+            return;
         }
+        let slot = self.regs.len();
+        self.index.insert(reg.name.clone(), slot);
+        self.regs.push(reg);
     }
 
     pub fn get(&self, name: &str) -> Option<&PropertyRegistration> {
-        let trimmed = name.trim();
-        self.regs.iter().find(|r| r.name == trimmed)
+        let slot = *self.index.get(name.trim())?;
+        self.regs.get(slot)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -234,5 +240,33 @@ mod tests {
         from_sheet.register_from_stylesheet(src, &sheet);
         assert_eq!(from_sheet.iter().count(), 2);
         assert!(from_sheet.get("--gap").is_some());
+    }
+
+    #[test]
+    fn registers_many_properties_with_last_wins_and_trimmed_lookup() {
+        let mut registry = PropertyRegistry::default();
+        for i in 0..2_000 {
+            registry.register(PropertyRegistration {
+                name: format!("--p{i}"),
+                syntax: PropertySyntax::Number,
+                inherits: false,
+                initial_value: None,
+            });
+        }
+        assert_eq!(registry.iter().count(), 2_000);
+        registry.register(PropertyRegistration {
+            name: "--p0".into(),
+            syntax: PropertySyntax::Color,
+            inherits: true,
+            initial_value: Some("#fff".into()),
+        });
+        assert_eq!(registry.iter().count(), 2_000);
+        assert_eq!(registry.iter().next().unwrap().name, "--p0");
+        let first = registry.get("  --p0  ").unwrap();
+        assert_eq!(first.syntax, PropertySyntax::Color);
+        assert!(first.inherits);
+        assert_eq!(first.initial_value.as_deref(), Some("#fff"));
+        assert!(registry.get("--p1999").is_some());
+        assert!(registry.get("--missing").is_none());
     }
 }

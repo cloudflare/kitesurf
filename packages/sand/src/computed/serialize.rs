@@ -14,6 +14,7 @@ use crate::computed::shapes::write_clip_path;
 use crate::computed::shadows_transforms::{write_box_shadows, write_text_shadows, write_transform};
 use crate::computed::types::*;
 use crate::computed::StylePool;
+use crate::limits::MAX_GRID_TRACKS;
 use crate::properties::{
     lookup_property, property_meta, resolve_logical_property, PropertyId, ValueGrammar,
 };
@@ -582,13 +583,19 @@ fn fmt_track(track: &TrackSize, pool: &StylePool) -> String {
 }
 
 fn fmt_track_items(items: &[TrackListItem], pool: &StylePool) -> String {
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     for item in items {
         match item {
             TrackListItem::Track(size) => out.push(fmt_track(size, pool)),
             TrackListItem::Repeat(TrackRepeatCount::Count(n), sizes) => {
+                let unit: Vec<String> = sizes.iter().map(|s| fmt_track(s, pool)).collect();
+                let added = usize::from(*n).saturating_mul(unit.len());
+                if out.len().saturating_add(added) > MAX_GRID_TRACKS {
+                    out.push(format!("repeat({n}, {})", unit.join(" ")));
+                    continue;
+                }
                 for _ in 0..*n {
-                    out.extend(sizes.iter().map(|s| fmt_track(s, pool)));
+                    out.extend(unit.iter().cloned());
                 }
             }
             TrackListItem::Repeat(kind, sizes) => {
@@ -605,7 +612,7 @@ fn fmt_track_items(items: &[TrackListItem], pool: &StylePool) -> String {
     out.join(" ")
 }
 
-fn fmt_grid_tracks(pool: &StylePool, list: &GridTrackList) -> String {
+pub(crate) fn fmt_grid_tracks(pool: &StylePool, list: &GridTrackList) -> String {
     match list {
         GridTrackList::None => "none".to_owned(),
         GridTrackList::Subgrid => "subgrid".to_owned(),

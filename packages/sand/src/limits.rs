@@ -37,6 +37,8 @@ impl Default for StyleLimits {
     }
 }
 
+/// Maximum total grid tracks expanded from one grid-template list.
+pub(crate) const MAX_GRID_TRACKS: usize = 1024;
 /// Maximum bytes produced by var() across all custom properties of one element.
 pub(crate) const MAX_CUSTOM_PROP_ELEMENT_VAR_BYTES: usize = 1024 * 1024;
 /// Maximum new expanded text kept in the pool during one style pass.

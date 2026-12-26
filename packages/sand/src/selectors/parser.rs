@@ -1495,16 +1495,24 @@ fn selector_requirements(ops: &[SelectorOp]) -> (ElementState, [u64; 2]) {
 }
 
 fn collect_feature_flags(ops: &[SelectorOp], flags: &mut SelectorFeatureFlags) {
-    collect_feature_flags_in(ops, flags, false);
+    let mut chains = 0u32;
+    collect_feature_flags_in(ops, flags, false, &mut chains);
+    if chains >= 2 {
+        flags.needs_memo = true;
+    }
 }
 
-fn collect_feature_flags_in(ops: &[SelectorOp], flags: &mut SelectorFeatureFlags, in_nth_of: bool) {
-    let mut chains = 0u8;
+fn collect_feature_flags_in(
+    ops: &[SelectorOp],
+    flags: &mut SelectorFeatureFlags,
+    in_nth_of: bool,
+    chains: &mut u32,
+) {
     for op in ops {
         match op {
             SelectorOp::Combinator(
                 Combinator::Descendant | Combinator::NextSibling | Combinator::SubsequentSibling,
-            ) => chains = chains.saturating_add(1),
+            ) => *chains = chains.saturating_add(1),
             SelectorOp::Attr(_) => flags.has_attrs = true,
             SelectorOp::Pseudo(PseudoClass::State(state)) => {
                 flags.states = flags.states.union(*state);
@@ -1520,7 +1528,7 @@ fn collect_feature_flags_in(ops: &[SelectorOp], flags: &mut SelectorFeatureFlags
                         flags.needs_memo = true;
                     }
                     for selector in list {
-                        collect_feature_flags_in(&selector.ops, flags, true);
+                        collect_feature_flags_in(&selector.ops, flags, true, chains);
                     }
                 }
             }
@@ -1530,25 +1538,22 @@ fn collect_feature_flags_in(ops: &[SelectorOp], flags: &mut SelectorFeatureFlags
             SelectorOp::Pseudo(PseudoClass::Host(Some(list)))
             | SelectorOp::Pseudo(PseudoClass::HostContext(list)) => {
                 for selector in list {
-                    collect_feature_flags_in(&selector.ops, flags, in_nth_of);
+                    collect_feature_flags_in(&selector.ops, flags, in_nth_of, chains);
                 }
             }
             SelectorOp::Is(list) | SelectorOp::Not(list) => {
                 for selector in list {
-                    collect_feature_flags_in(&selector.ops, flags, in_nth_of);
+                    collect_feature_flags_in(&selector.ops, flags, in_nth_of, chains);
                 }
             }
             SelectorOp::Has(list) => {
                 flags.uses_has = true;
                 for selector in list {
-                    collect_feature_flags_in(&selector.ops, flags, in_nth_of);
+                    collect_feature_flags_in(&selector.ops, flags, in_nth_of, chains);
                 }
             }
             _ => {}
         }
-    }
-    if chains >= 2 {
-        flags.needs_memo = true;
     }
 }
 
@@ -1963,5 +1968,11 @@ mod tests {
                 case_insensitive: false,
             })]
         );
+    }
+
+    #[test]
+    fn nested_is_combinator_chains_enable_memoization() {
+        assert!(parse_one(":is(:is(.a .b) .c) .d").flags.needs_memo);
+        assert!(!parse_one(":is(.a .b)").flags.needs_memo);
     }
 }

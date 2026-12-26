@@ -13,7 +13,7 @@ use rustc_hash::FxHashMap;
 
 use crate::computed::types::canon_f32;
 use crate::computed::LengthPct;
-use crate::limits::StyleLimits;
+use crate::limits::{StyleLimits, MAX_GRID_TRACKS};
 use crate::syntax::{tokenize, unescape_css, Token, TokenKind};
 use crate::values::calc::eval_number;
 use crate::values::{parse_length_or_pct, EvalContext, ResolvedLengthPct};
@@ -483,6 +483,9 @@ fn parse_repeat_inner(
     limits: &StyleLimits,
 ) -> Option<(TrackRepeatCount, Vec<TrackSize>, RepeatKind)> {
     let count = inner.parse_repeat_count(ctx, limits)?;
+    if matches!(count, TrackRepeatCount::Count(n) if usize::from(n) > MAX_GRID_TRACKS) {
+        return None;
+    }
     inner.expect_comma()?;
     let mut tracks: Vec<TrackSize> = Vec::new();
     loop {
@@ -523,6 +526,7 @@ fn parse_track_items(
     limits: &StyleLimits,
 ) -> Option<GridTrackList> {
     let mut items: Vec<TrackListItem> = Vec::new();
+    let mut total_tracks: usize = 0;
     let mut auto_repeat = false;
     let mut not_fixed = false;
     loop {
@@ -536,6 +540,10 @@ fn parse_track_items(
                     return None;
                 }
                 not_fixed = true;
+            }
+            total_tracks = total_tracks.saturating_add(1);
+            if total_tracks > MAX_GRID_TRACKS {
+                return None;
             }
             items.push(TrackListItem::Track(size));
             continue;
@@ -556,6 +564,14 @@ fn parse_track_items(
                     not_fixed = true;
                 }
                 RepeatKind::Fixed => {}
+            }
+            let added = match count {
+                TrackRepeatCount::Count(n) => usize::from(n).saturating_mul(tracks.len()),
+                _ => tracks.len(),
+            };
+            total_tracks = total_tracks.saturating_add(added);
+            if total_tracks > MAX_GRID_TRACKS {
+                return None;
             }
             items.push(TrackListItem::Repeat(count, tracks));
             continue;
@@ -1174,15 +1190,51 @@ mod tests {
         let (c, l) = eval();
         assert_eq!(parse_track_list("repeat(1000000, 1fr)", &c, &l), None);
         assert_eq!(parse_track_list("repeat(10001, 1fr)", &c, &l), None);
+        assert_eq!(parse_track_list("repeat(10000, 1fr)", &c, &l), None);
         assert_eq!(parse_track_list("repeat(0, 1fr)", &c, &l), None);
-        let max = parse_track_list("repeat(10000, 1fr)", &c, &l);
+        let max = parse_track_list("repeat(1024, 1fr)", &c, &l);
         let expected = GridTrackList::Tracks(vec![TrackListItem::Repeat(
-            TrackRepeatCount::Count(10_000),
+            TrackRepeatCount::Count(1024),
             vec![TrackSize::Single(GridTrackBreadth::Fr(1.0))],
         )]);
         assert_eq!(max, Some(expected));
         assert_eq!(parse_track_list("repeat(2, repeat(2, 1fr))", &c, &l), None);
         assert_eq!(parse_track_list("repeat(auto-fill, 1fr", &c, &l), None);
+    }
+
+    #[test]
+    fn rejects_repeat_bomb_without_oom() {
+        let (c, l) = eval();
+        let bomb = "repeat(10000, 1px) ".repeat(200);
+        assert_eq!(parse_track_list(&bomb, &c, &l), None);
+        assert_eq!(
+            parse_track_list("repeat(600, 1px) repeat(600, 1px)", &c, &l),
+            None
+        );
+    }
+
+    #[test]
+    fn caps_total_grid_tracks_at_boundary() {
+        let (c, l) = eval();
+        assert!(parse_track_list("repeat(1024, 1px)", &c, &l).is_some());
+        assert_eq!(parse_track_list("repeat(1025, 1px)", &c, &l), None);
+        let many = vec!["1px"; MAX_GRID_TRACKS + 1].join(" ");
+        assert_eq!(parse_track_list(&many, &c, &l), None);
+    }
+
+    #[test]
+    fn repeat_serializes_expanded_under_cap() {
+        let (c, l) = eval();
+        let list = parse_track_list("repeat(3, 10px 20px)", &c, &l).unwrap();
+        let pool = crate::computed::StylePool::new();
+        let text = crate::computed::serialize::fmt_grid_tracks(&pool, &list);
+        assert_eq!(text, "10px 20px 10px 20px 10px 20px");
+        let huge = GridTrackList::Tracks(vec![TrackListItem::Repeat(
+            TrackRepeatCount::Count(10_000),
+            vec![TrackSize::Single(GridTrackBreadth::Px(1.0))],
+        )]);
+        let symbolic = crate::computed::serialize::fmt_grid_tracks(&pool, &huge);
+        assert_eq!(symbolic, "repeat(10000, 1px)");
     }
 
     #[test]

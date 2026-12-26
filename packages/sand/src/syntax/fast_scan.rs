@@ -55,12 +55,49 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 0x80
 }
 
+#[inline(always)]
+fn is_valid_escape(bytes: &[u8], i: usize, hi: usize) -> bool {
+    i + 1 < hi
+        && bytes.get(i) == Some(&b'\\')
+        && bytes
+            .get(i + 1)
+            .is_some_and(|&c| !matches!(c, b'\n' | b'\r' | 0x0c))
+}
+
+fn escape_end(bytes: &[u8], i: usize, hi: usize) -> usize {
+    if !is_valid_escape(bytes, i, hi) {
+        return (i + 1).min(hi);
+    }
+    let mut j = i + 1;
+    if !bytes.get(j).is_some_and(u8::is_ascii_hexdigit) {
+        return (j + 1).min(hi);
+    }
+    let mut n = 0usize;
+    while n < 6 && j < hi && bytes.get(j).is_some_and(u8::is_ascii_hexdigit) {
+        j += 1;
+        n += 1;
+    }
+    if bytes
+        .get(j)
+        .is_some_and(|&c| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | 0x0c))
+    {
+        j += 1;
+        if bytes.get(j - 1) == Some(&b'\r') && bytes.get(j) == Some(&b'\n') {
+            j += 1;
+        }
+    }
+    j.min(hi)
+}
+
 fn starts_ident(bytes: &[u8], i: usize, hi: usize) -> bool {
-    i < hi
-        && matches!(
-            bytes.get(i).copied(),
-            Some(b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'-' | b'\\' | 0x80..=0xFF)
-        )
+    if i >= hi {
+        return false;
+    }
+    match bytes.get(i).copied() {
+        Some(b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'-' | 0x80..=0xFF) => true,
+        Some(b'\\') => is_valid_escape(bytes, i, hi),
+        _ => false,
+    }
 }
 
 fn scan_ident(bytes: &[u8], mut i: usize, hi: usize) -> usize {
@@ -68,10 +105,13 @@ fn scan_ident(bytes: &[u8], mut i: usize, hi: usize) -> usize {
         let Some(&b) = bytes.get(i) else {
             break;
         };
-        if !(is_ident_byte(b) || b == b'\\') {
+        if is_ident_byte(b) {
+            i += 1;
+        } else if b == b'\\' && is_valid_escape(bytes, i, hi) {
+            i = escape_end(bytes, i, hi);
+        } else {
             break;
         }
-        i += if b == b'\\' { 2 } else { 1 };
     }
     i.min(hi)
 }
@@ -85,7 +125,7 @@ fn at_rule(name: Span, prelude: Span, block: Option<Span>, nested: Vec<FastRule>
 fn skip_opaque(bytes: &[u8], i: usize, hi: usize) -> Option<usize> {
     let &b = bytes.get(i)?;
     if b == b'\\' {
-        return Some((i + 2).min(hi));
+        return Some(escape_end(bytes, i, hi));
     }
     if b == b'"' || b == b'\'' {
         let mut j = i + 1;
@@ -127,15 +167,64 @@ fn skip_opaque(bytes: &[u8], i: usize, hi: usize) -> Option<usize> {
     None
 }
 
+fn ident_start_before(bytes: &[u8], open: usize, hi: usize) -> usize {
+    let mut s = open;
+    while s > 0 {
+        let b = bytes[s - 1];
+        if is_ident_byte(b) || (b == b'\\' && is_valid_escape(bytes, s - 1, hi)) {
+            s -= 1;
+            continue;
+        }
+        if !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c) {
+            break;
+        }
+        let mut ws = s - 1;
+        if b == b'\n' && ws > 0 && bytes[ws - 1] == b'\r' {
+            ws -= 1;
+        }
+        let mut p = ws;
+        let mut hex = 0usize;
+        while hex < 6 && p > 0 && bytes[p - 1].is_ascii_hexdigit() {
+            p -= 1;
+            hex += 1;
+        }
+        let bs = if hex > 0 && p > 0 && bytes[p - 1] == b'\\' {
+            p - 1
+        } else if hex == 0 && ws > 0 && bytes[ws - 1] == b'\\' {
+            ws - 1
+        } else {
+            break;
+        };
+        let mut slashes = 0usize;
+        let mut k = bs;
+        while k > 0 && bytes[k - 1] == b'\\' {
+            slashes += 1;
+            k -= 1;
+        }
+        if slashes % 2 == 1 || !is_valid_escape(bytes, bs, hi) || escape_end(bytes, bs, hi) != s {
+            break;
+        }
+        s = bs;
+    }
+    s
+}
+
+fn ident_is_url(bytes: &[u8], start: usize, open: usize) -> bool {
+    let Some(raw) = bytes
+        .get(start..open)
+        .and_then(|b| std::str::from_utf8(b).ok())
+    else {
+        return false;
+    };
+    super::tokenizer::unescape_css(raw).eq_ignore_ascii_case("url")
+}
+
 fn unquoted_url_end(bytes: &[u8], open: usize, hi: usize) -> Option<usize> {
-    if open < 3 || !bytes.get(open - 3..open)?.eq_ignore_ascii_case(b"url") {
+    let start = ident_start_before(bytes, open, hi);
+    if start >= open || !ident_is_url(bytes, start, open) {
         return None;
     }
-    if open >= 4
-        && bytes
-            .get(open - 4)
-            .is_some_and(|&b| is_ident_byte(b) || b == b'\\')
-    {
+    if start > 0 && matches!(bytes.get(start - 1), Some(b'#' | b'@')) {
         return None;
     }
     let mut j = open + 1;
@@ -146,11 +235,11 @@ fn unquoted_url_end(bytes: &[u8], open: usize, hi: usize) -> Option<usize> {
         return None;
     }
     while j < hi && bytes.get(j) != Some(&b')') {
-        let escape = bytes.get(j) == Some(&b'\\')
-            && bytes
-                .get(j + 1)
-                .is_some_and(|&b| !matches!(b, b'\n' | b'\r' | 0x0c));
-        j += if escape { 2 } else { 1 };
+        j = if is_valid_escape(bytes, j, hi) {
+            escape_end(bytes, j, hi)
+        } else {
+            j + 1
+        };
     }
     Some((j + 1).min(hi))
 }
@@ -550,5 +639,43 @@ mod tests {
         assert_eq!(selector.slice(src), ".c");
         assert_eq!(decls.slice(src), " content: \"}\"; /* { } */ color: red ");
         assert!(matches!(rules[2], FastRule::NestedStyle { .. }));
+    }
+
+    #[test]
+    fn hash_url_does_not_escape_false_at_rule() {
+        let src = "@media print { .a { x: #url(a\")\") .b {\n color: red } } .c { color: blue }";
+        let mut keep = |_: &str, _: &str| false;
+        let rules = scan_stylesheet_fast(src, &StyleLimits::default(), &mut keep);
+        assert!(rules.is_empty());
+    }
+
+    #[test]
+    fn escaped_url_ident_matches_tokenizer() {
+        let src = "@media print { .a { x: \\75 rl(a\")\") .b {\n color: red } } .c { color: blue }";
+        let mut keep = |_: &str, _: &str| false;
+        let rules = scan_stylesheet_fast(src, &StyleLimits::default(), &mut keep);
+        assert_eq!(rules.len(), 1);
+        assert_eq!(leaf(&rules[0]).0.slice(src), ".c");
+    }
+
+    #[test]
+    fn unquoted_url_and_top_level_rule_stay_exact() {
+        let src = "@media print { .a { x: url(a\\)b) } } .c { color: blue }";
+        let mut keep = |_: &str, _: &str| false;
+        let rules = scan_stylesheet_fast(src, &StyleLimits::default(), &mut keep);
+        assert_eq!(rules.len(), 1);
+        assert_eq!(leaf(&rules[0]).0.slice(src), ".c");
+    }
+
+    #[test]
+    fn backslash_newline_is_not_a_valid_escape() {
+        let bytes = b"\\\n";
+        assert!(!is_valid_escape(bytes, 0, bytes.len()));
+        assert_eq!(scan_ident(b"a\\\nb", 0, 4), 1);
+        assert_eq!(skip_opaque(b"\\\nb", 0, 3), Some(1));
+        let src = ".a { x: \\\n} .b { color: red }";
+        let rules = scan(src);
+        assert_eq!(rules.len(), 2);
+        assert_eq!(leaf(&rules[1]).0.slice(src), ".b");
     }
 }

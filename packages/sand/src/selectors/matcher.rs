@@ -652,7 +652,9 @@ fn match_pseudo<D: DomView>(
         PseudoClass::Host(list) => {
             match_host(dom, node, list.as_deref(), ctx, cache.as_deref_mut())
         }
-        PseudoClass::HostContext(list) => host_context_matches(dom, node, list, ctx),
+        PseudoClass::HostContext(list) => {
+            host_context_matches(dom, node, list, ctx, cache.as_deref_mut())
+        }
         PseudoClass::State(state) => dom.element_state(node).contains(*state),
         PseudoClass::AnyLink => {
             let mask = ElementState::LINK.0 | ElementState::VISITED.0;
@@ -723,10 +725,16 @@ fn has_sibling_of_type<D: DomView>(dom: &D, node: NodeId, forward: bool) -> bool
 
 #[cold]
 #[inline(never)]
-fn host_context_matches<D: DomView>(dom: &D, node: NodeId, list: &[Sel], ctx: &Ctx) -> bool {
+fn host_context_matches<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    list: &[Sel],
+    ctx: &Ctx,
+    mut cache: Option<&mut MatchCache>,
+) -> bool {
     let mut current = Some(node);
     while let Some(candidate) = current {
-        if matches_any(dom, candidate, list, ctx, None) {
+        if matches_any(dom, candidate, list, ctx, cache.as_deref_mut()) {
             return true;
         }
         current = tree_parent(dom, candidate);
@@ -1325,5 +1333,75 @@ mod tests {
         assert!(!check(note, "p::part(miss)") && !check(note, "div::part(label)"));
         assert!(!check(outer, ".wrap:has(> .miss)") && !check(outer, "div#mains"));
         assert!(!check(note, "span::after") && !check(note, "p + .note"));
+    }
+
+    fn chain_under(dom: &mut TestDom, parent: NodeId, depth: usize, class: &str) -> NodeId {
+        let mut cur = parent;
+        for _ in 0..depth {
+            let div = dom.create_element("div");
+            dom.set_attr(div, "class", class);
+            dom.append_child(cur, div);
+            cur = div;
+        }
+        cur
+    }
+
+    #[test]
+    fn nested_is_combinator_chains_match_deep_dom() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let top = dom.create_element("div");
+        dom.set_attr(top, "class", "a");
+        dom.append_child(root, top);
+        let hit_parent = chain_under(&mut dom, top, 40, "b c");
+        let hit = dom.create_element("div");
+        dom.set_attr(hit, "class", "d");
+        dom.append_child(hit_parent, hit);
+
+        let miss_top = dom.create_element("div");
+        dom.set_attr(miss_top, "class", "b c");
+        dom.append_child(root, miss_top);
+        let miss_parent = chain_under(&mut dom, miss_top, 40, "b c");
+        let miss = dom.create_element("div");
+        dom.set_attr(miss, "class", "d");
+        dom.append_child(miss_parent, miss);
+
+        let selector = parse(":is(:is(.a .b) .c) .d");
+        assert!(selector.flags.needs_memo);
+        let ctx = Ctx::default();
+        let mut cache = MatchCache::default();
+        let hit_match = matches_selector_with_has_cache(&dom, hit, &selector, &ctx, &mut cache);
+        assert!(hit_match);
+        let miss_match = matches_selector_with_has_cache(&dom, miss, &selector, &ctx, &mut cache);
+        assert!(!miss_match);
+    }
+
+    #[test]
+    fn host_context_reuses_cache_on_deep_dom() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let x = dom.create_element("div");
+        dom.set_attr(x, "class", "x");
+        dom.append_child(root, x);
+        let a = dom.create_element("span");
+        dom.set_attr(a, "class", "a");
+        dom.append_child(x, a);
+        let hit = chain_under(&mut dom, x, 40, "z");
+
+        let y = dom.create_element("div");
+        dom.set_attr(y, "class", "y");
+        dom.append_child(root, y);
+        let b = dom.create_element("span");
+        dom.set_attr(b, "class", "a");
+        dom.append_child(y, b);
+        let miss = chain_under(&mut dom, y, 40, "z");
+
+        let selector = parse(":host-context(.x:has(.a))");
+        let ctx = Ctx::default();
+        let mut cache = MatchCache::default();
+        let hit_match = matches_selector_with_has_cache(&dom, hit, &selector, &ctx, &mut cache);
+        assert!(hit_match);
+        let miss_match = matches_selector_with_has_cache(&dom, miss, &selector, &ctx, &mut cache);
+        assert!(!miss_match);
     }
 }

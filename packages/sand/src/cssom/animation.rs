@@ -4,14 +4,19 @@
 
 //! @keyframes and keyframe stop parsing for animation data models.
 
+use std::sync::Arc;
+
 use crate::limits::StyleLimits;
 use crate::syntax::{parse_stylesheet, AtRule, Rule, Stylesheet};
+
+/// Hard ceiling on stops parsed for one @keyframes rule.
+const MAX_KEYFRAME_STOPS: usize = 4096;
 
 /// One keyframe stop with its normalized offset and declarations.
 #[derive(Clone, Debug, PartialEq)]
 pub struct KeyframeStop {
     pub offset: f32,
-    pub decls: Vec<(String, String)>,
+    pub decls: Arc<[(String, String)]>,
 }
 
 /// Parsed @keyframes rule.
@@ -26,27 +31,37 @@ pub fn parse_keyframes(src: &str, limits: &StyleLimits) -> Vec<KeyframesRule> {
     let sheet = parse_stylesheet(src, limits);
     let rules = sheet.rules.iter().filter_map(|rule| match rule {
         Rule::At(at) if at.name_span.slice(src).eq_ignore_ascii_case("@keyframes") => {
-            parse_one_keyframes(src, &sheet, at)
+            parse_one_keyframes(src, &sheet, at, limits)
         }
         _ => None,
     });
     rules.collect()
 }
 
-fn parse_one_keyframes(src: &str, sheet: &Stylesheet, at: &AtRule) -> Option<KeyframesRule> {
+fn parse_one_keyframes(
+    src: &str,
+    sheet: &Stylesheet,
+    at: &AtRule,
+    limits: &StyleLimits,
+) -> Option<KeyframesRule> {
     let name = at.prelude_span.slice(src).trim();
     let name = (!name.is_empty()).then_some(name)?;
+    let max_stops = limits.max_tokens.min(MAX_KEYFRAME_STOPS);
     let mut stops = Vec::new();
     for rule in &at.nested_rules {
+        if stops.len() >= max_stops {
+            break;
+        }
         let Rule::Style(style) = rule else {
             continue;
         };
         let decls = collect_decls(src, sheet, style.decl_start, style.decl_len);
-        let offsets = parse_offsets(style.selector_span.slice(src));
+        let remaining = max_stops - stops.len();
+        let offsets = parse_offsets(style.selector_span.slice(src), remaining);
         for offset in offsets {
             stops.push(KeyframeStop {
                 offset,
-                decls: decls.clone(),
+                decls: Arc::clone(&decls),
             });
         }
     }
@@ -56,24 +71,27 @@ fn parse_one_keyframes(src: &str, sheet: &Stylesheet, at: &AtRule) -> Option<Key
     })
 }
 
-fn collect_decls(src: &str, sheet: &Stylesheet, start: u32, len: u32) -> Vec<(String, String)> {
+fn collect_decls(src: &str, sheet: &Stylesheet, start: u32, len: u32) -> Arc<[(String, String)]> {
     let start = start as usize;
     let end = start.saturating_add(len as usize).min(sheet.decls.len());
-    let Some(decls) = sheet.decls.get(start..end) else {
-        return Vec::new();
-    };
-    decls
+    let raw = sheet.decls.get(start..end).unwrap_or(&[]);
+    let decls: Vec<(String, String)> = raw
         .iter()
         .map(|decl| {
             let name = decl.name_span.slice(src).trim().to_owned();
             let value = decl.value_span.slice(src).trim().to_owned();
             (name, value)
         })
-        .collect()
+        .collect();
+    Arc::from(decls)
 }
 
-fn parse_offsets(selector: &str) -> Vec<f32> {
-    selector.split(',').filter_map(parse_offset).collect()
+fn parse_offsets(selector: &str, limit: usize) -> Vec<f32> {
+    selector
+        .split(',')
+        .filter_map(parse_offset)
+        .take(limit)
+        .collect()
 }
 
 fn parse_offset(token: &str) -> Option<f32> {
@@ -114,12 +132,30 @@ mod tests {
         let offsets: Vec<f32> = keyframes.stops.iter().map(|s| s.offset).collect();
         assert_eq!(offsets, vec![0.0, 0.5, 0.75, 1.0]);
         assert_eq!(
-            keyframes.stops[0].decls,
-            vec![("opacity".to_string(), "0".to_string())]
+            keyframes.stops[0].decls.as_ref(),
+            [("opacity".to_string(), "0".to_string())].as_slice()
         );
         assert_eq!(
-            keyframes.stops[3].decls,
-            vec![("opacity".to_string(), "1".to_string())]
+            keyframes.stops[3].decls.as_ref(),
+            [("opacity".to_string(), "1".to_string())].as_slice()
+        );
+    }
+
+    #[test]
+    fn caps_repeated_keyframe_offsets_and_shares_decls() {
+        let limits = StyleLimits::default();
+        let offsets = vec!["0%"; MAX_KEYFRAME_STOPS + 128].join(", ");
+        let src = format!("@keyframes dup {{ {offsets} {{ opacity: 0; }} }}");
+        let rules = parse_keyframes(&src, &limits);
+        assert_eq!(rules.len(), 1);
+        let stops = &rules[0].stops;
+        assert_eq!(stops.len(), MAX_KEYFRAME_STOPS);
+        assert!(stops.iter().all(|stop| stop.offset == 0.0));
+        let decls = &stops[0].decls;
+        assert!(stops.iter().all(|stop| Arc::ptr_eq(decls, &stop.decls)));
+        assert_eq!(
+            decls.as_ref(),
+            [("opacity".to_string(), "0".to_string())].as_slice()
         );
     }
 }

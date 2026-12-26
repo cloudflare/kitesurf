@@ -14,7 +14,7 @@ pub use property_reg::{PropertyRegistration, PropertyRegistry, PropertySyntax};
 
 use crate::limits::StyleLimits;
 use crate::properties::lookup_property;
-use crate::syntax::{parse_declaration_list, parse_stylesheet, tokenize, Rule};
+use crate::syntax::{parse_declaration_list, parse_stylesheet, tokenize, Rule, Stylesheet};
 
 /// Error returned by stylesheet mutation operations.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,10 +23,9 @@ pub enum CssomError {
     InvalidRule,
 }
 
-/// CSSStyleSheet with synchronized rule text storage.
+/// CSSStyleSheet with parsed rule text storage.
 #[derive(Clone, Debug, Default)]
 pub struct CssStyleSheet {
-    pub source: String,
     pub disabled: bool,
     rules: Vec<String>,
 }
@@ -36,15 +35,13 @@ impl CssStyleSheet {
         let source = source.into();
         let rules = extract_rules(&source, &StyleLimits::default());
         Self {
-            source,
             disabled: false,
             rules,
         }
     }
 
     pub fn replace_sync(&mut self, css: &str, limits: &StyleLimits) {
-        self.source = css.to_owned();
-        self.rules = extract_rules(&self.source, limits);
+        self.rules = extract_rules(css, limits);
     }
 
     pub fn insert_rule(
@@ -60,10 +57,10 @@ impl CssStyleSheet {
         if sheet.truncated || sheet.rules.len() != 1 {
             return Err(CssomError::InvalidRule);
         }
-        let mut parsed = extract_rules(rule_text, limits);
-        let text = parsed.pop().ok_or(CssomError::InvalidRule)?;
+        let text = extract_rules_from_sheet(rule_text, &sheet)
+            .pop()
+            .ok_or(CssomError::InvalidRule)?;
         self.rules.insert(index, text);
-        self.source = self.rules.join("\n");
         Ok(index)
     }
 
@@ -72,7 +69,6 @@ impl CssStyleSheet {
             return Err(CssomError::IndexOutOfBounds);
         }
         self.rules.remove(index);
-        self.source = self.rules.join("\n");
         Ok(())
     }
 
@@ -91,6 +87,10 @@ impl CssStyleSheet {
 
 fn extract_rules(src: &str, limits: &StyleLimits) -> Vec<String> {
     let sheet = parse_stylesheet(src, limits);
+    extract_rules_from_sheet(src, &sheet)
+}
+
+fn extract_rules_from_sheet(src: &str, sheet: &Stylesheet) -> Vec<String> {
     let starts: Vec<usize> = sheet.rules.iter().map(rule_start).collect();
     let mut rules = Vec::new();
     for (index, start) in starts.iter().enumerate() {
@@ -227,6 +227,26 @@ mod tests {
         assert!(sheet.delete_rule(5).is_err());
         assert!(sheet.to_css_text().contains(".c { top: 0; }"));
         assert_eq!(sheet.rule_css_text(9), None);
+    }
+
+    #[test]
+    fn stylesheet_rule_text_roundtrip() {
+        let limits = StyleLimits::default();
+        let mut sheet = CssStyleSheet::new("a { color: red; } .b { top: 0; }");
+        assert_eq!(sheet.rule_count(), 2);
+        assert_eq!(sheet.insert_rule(".c { left: 1px; }", 2, &limits), Ok(2));
+        assert_eq!(sheet.rule_css_text(2), Some(".c { left: 1px; }"));
+        assert_eq!(
+            sheet.to_css_text(),
+            "a { color: red; }\n.b { top: 0; }\n.c { left: 1px; }"
+        );
+        let bad = sheet.insert_rule(".d { top: 1px; } .e { top: 2px; }", 0, &limits);
+        assert_eq!(bad, Err(CssomError::InvalidRule));
+        assert_eq!(sheet.rule_count(), 3);
+        assert_eq!(sheet.delete_rule(2), Ok(()));
+        assert_eq!(sheet.to_css_text(), "a { color: red; }\n.b { top: 0; }");
+        assert_eq!(sheet.rule_css_text(2), None);
+        assert_eq!(sheet.delete_rule(2), Err(CssomError::IndexOutOfBounds));
     }
 
     #[test]
