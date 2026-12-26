@@ -1924,13 +1924,15 @@ fn apply_early_font_size(
 }
 
 /// Intern a font family list once per distinct source text.
-fn apply_font_family(state: &mut ApplyState, value: &str, pool: &mut StylePool) {
+fn apply_font_family(state: &mut ApplyState, value: &str, pool: &mut StylePool) -> bool {
     if let Some(&(id, generic)) = state.cold.font_families.get(value) {
         state.box_style.font_family = id;
         state.box_style.generic_family = generic;
-        return;
+        return true;
     }
-    let (names, generic) = parse::parse_font_family(value);
+    let Some((names, generic)) = parse::parse_font_family(value) else {
+        return false;
+    };
     let id = pool.intern_font_families(names);
     if value.len() <= FONT_FAMILY_KEY_MAX && state.cold.font_families.len() < FONT_FAMILY_CACHE_MAX
     {
@@ -1941,6 +1943,7 @@ fn apply_font_family(state: &mut ApplyState, value: &str, pool: &mut StylePool) 
     }
     state.box_style.font_family = id;
     state.box_style.generic_family = generic;
+    true
 }
 
 #[inline(never)]
@@ -1982,10 +1985,7 @@ fn apply_early_resolved(
                 None => false,
             }
         }
-        PropertyId::FontFamily => {
-            apply_font_family(state, resolved, pool);
-            true
-        }
+        PropertyId::FontFamily => apply_font_family(state, resolved, pool),
         PropertyId::ColorScheme => match parse::parse_color_scheme(resolved) {
             Some(bits) => {
                 let mask = FLAG_COLOR_SCHEME_MASK;
@@ -2997,10 +2997,7 @@ fn apply_one(
             s.box_style.line_height,
             parse::parse_line_height(v, s.box_style.font_size, ctx, limits)
         ),
-        FontFamily => {
-            apply_font_family(s, v, pool);
-            true
-        }
+        FontFamily => apply_font_family(s, v, pool),
         FontWeight => assign_some!(
             s.box_style.font_weight,
             parse::parse_font_weight_ctx(v, s.parent_box(pool).font_weight, ctx, limits)

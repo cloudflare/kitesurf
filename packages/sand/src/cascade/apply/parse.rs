@@ -234,18 +234,99 @@ fn is_valid_counter_ident(s: &str) -> bool {
         && !t.as_bytes()[0].is_ascii_digit()
 }
 
-fn is_valid_counter_fn(tok: &str, multi: bool, limits: &StyleLimits) -> bool {
+fn split_css_quoted(input: &str, sep: u8) -> Option<Vec<&str>> {
+    let bytes = input.as_bytes();
+    let (mut out, mut start, mut i, mut depth, mut quote) = (Vec::new(), 0, 0, 0u32, 0u8);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == quote {
+                quote = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' || b == b'\'' {
+            quote = b;
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            depth = depth.checked_add(1)?;
+        } else if b == b')' {
+            depth = depth.checked_sub(1)?;
+        } else if depth == 0 && ((sep == b' ' && b.is_ascii_whitespace()) || b == sep) {
+            let part = input[start..i].trim_ascii();
+            if !part.is_empty() {
+                out.push(part);
+            } else if sep == b',' {
+                return None;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if depth != 0 || quote != 0 {
+        return None;
+    }
+    let tail = input[start..].trim_ascii();
+    if !tail.is_empty() {
+        out.push(tail);
+    } else if sep == b',' && !out.is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+fn is_valid_counter_style(s: &str) -> bool {
+    let t = s.trim_ascii();
+    if is_valid_counter_ident(t) {
+        return true;
+    }
+    let Some(rest) = strip_prefix_ci(t, "symbols(").and_then(|r| r.strip_suffix(')')) else {
+        return false;
+    };
+    let Some(toks) = split_css_quoted(rest.trim_ascii(), b' ') else {
+        return false;
+    };
+    let mut iter = toks.iter().peekable();
+    let mut need_two = false;
+    if let Some(&first) = iter.peek() {
+        if !is_quoted_css_string(first) {
+            let kind_ok = first.eq_ignore_ascii_case("cyclic")
+                || first.eq_ignore_ascii_case("numeric")
+                || first.eq_ignore_ascii_case("alphabetic")
+                || first.eq_ignore_ascii_case("symbolic")
+                || first.eq_ignore_ascii_case("fixed");
+            if !kind_ok {
+                return false;
+            }
+            need_two =
+                first.eq_ignore_ascii_case("numeric") || first.eq_ignore_ascii_case("alphabetic");
+            iter.next();
+        }
+    }
+    let mut count = 0usize;
+    for &tok in iter {
+        if !is_quoted_css_string(tok) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= if need_two { 2 } else { 1 }
+}
+
+fn is_valid_counter_fn(tok: &str, multi: bool, _limits: &StyleLimits) -> bool {
     let open = tok.find('(');
     let (Some(i), true) = (open, tok.ends_with(')')) else {
         return false;
     };
     let inner = tok[i + 1..tok.len() - 1].trim_ascii();
-    let Some(parts) = crate::computed::shapes::split_tokens(
-        inner,
-        crate::computed::shapes::Sep::Comma,
-        limits,
-        false,
-    ) else {
+    let Some(parts) = split_css_quoted(inner, b',') else {
         return false;
     };
     if multi {
@@ -254,12 +335,12 @@ fn is_valid_counter_fn(tok: &str, multi: bool, limits: &StyleLimits) -> bool {
         }
         is_valid_counter_ident(parts[0])
             && is_quoted_css_string(parts[1].trim_ascii())
-            && parts.get(2).is_none_or(|st| is_valid_counter_ident(st))
+            && parts.get(2).is_none_or(|st| is_valid_counter_style(st))
     } else {
         if !(1..=2).contains(&parts.len()) {
             return false;
         }
-        is_valid_counter_ident(parts[0]) && parts.get(1).is_none_or(|st| is_valid_counter_ident(st))
+        is_valid_counter_ident(parts[0]) && parts.get(1).is_none_or(|st| is_valid_counter_style(st))
     }
 }
 
@@ -271,12 +352,7 @@ pub(super) fn is_valid_content(v: &str, ctx: &EvalContext, limits: &StyleLimits)
     if trimmed.eq_ignore_ascii_case("normal") || trimmed.eq_ignore_ascii_case("none") {
         return true;
     }
-    let Some(tokens) = crate::computed::shapes::split_tokens(
-        trimmed,
-        crate::computed::shapes::Sep::Whitespace,
-        limits,
-        false,
-    ) else {
+    let Some(tokens) = split_css_quoted(trimmed, b' ') else {
         return false;
     };
     let (mut before, mut after, mut seen_slash) = (0usize, 0usize, false);
@@ -1020,30 +1096,93 @@ fn trim_ascii_quotes(text: &str) -> &str {
     text.get(start..end).unwrap_or("")
 }
 
-pub(super) fn parse_font_family(v: &str) -> (Vec<String>, GenericFamily) {
+fn is_valid_family_ident(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    if b.is_empty() || b[0].is_ascii_digit() {
+        return false;
+    }
+    if b.len() >= 2 && b[0] == b'-' && b[1].is_ascii_digit() {
+        return false;
+    }
+    if b[0] == b'-' && b.len() == 1 {
+        return false;
+    }
+    b.iter()
+        .all(|&c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c >= 0x80)
+}
+
+fn is_forbidden_family_keyword(tok: &str) -> bool {
+    tok.eq_ignore_ascii_case("initial")
+        || tok.eq_ignore_ascii_case("inherit")
+        || tok.eq_ignore_ascii_case("unset")
+        || tok.eq_ignore_ascii_case("revert")
+        || tok.eq_ignore_ascii_case("revert-layer")
+        || tok.eq_ignore_ascii_case("default")
+}
+
+pub(super) fn parse_font_family(v: &str) -> Option<(Vec<String>, GenericFamily)> {
     let trimmed = v.trim_ascii();
+    if trimmed.is_empty() {
+        return None;
+    }
     if let Some(generic) = generic_family(trimmed) {
-        return (Vec::new(), generic);
+        return Some((Vec::new(), generic));
+    }
+    let parts = split_css_quoted(trimmed, b',')?;
+    if parts.is_empty() {
+        return None;
     }
     let mut families = Vec::new();
     let mut generic: Option<GenericFamily> = None;
-    for part in trimmed.split(',') {
-        let name = trim_ascii_quotes(part.trim_ascii()).trim_ascii();
-        if name.is_empty() {
-            continue;
+    for raw_part in parts {
+        let part = raw_part.trim_ascii();
+        if part.is_empty() {
+            return None;
         }
-        if let Some(family) = generic_family(name) {
-            if generic.is_none() {
-                generic = Some(family);
-            }
-        } else {
+        if is_quoted_css_string(part) {
+            let inner = trim_ascii_quotes(part);
             if families.capacity() == 0 {
                 families.reserve_exact(1);
             }
-            families.push(name.to_owned());
+            families.push(inner.to_owned());
+            continue;
         }
+        let words: Vec<&str> = part.split_ascii_whitespace().collect();
+        if words.is_empty() {
+            return None;
+        }
+        if words.len() == 1 {
+            let w = words[0];
+            if is_forbidden_family_keyword(w) || !is_valid_family_ident(w) {
+                return None;
+            }
+            if let Some(family) = generic_family(w) {
+                if generic.is_none() {
+                    generic = Some(family);
+                }
+                continue;
+            }
+            if families.capacity() == 0 {
+                families.reserve_exact(1);
+            }
+            families.push(w.to_owned());
+            continue;
+        }
+        if words
+            .iter()
+            .any(|w| !is_valid_family_ident(w) || is_forbidden_family_keyword(w))
+        {
+            return None;
+        }
+        if words.iter().all(|w| generic_family(w).is_some()) {
+            return None;
+        }
+        if families.capacity() == 0 {
+            families.reserve_exact(1);
+        }
+        families.push(words.join(" "));
     }
-    (families, generic.unwrap_or(GenericFamily::Serif))
+    Some((families, generic.unwrap_or(GenericFamily::Serif)))
 }
 
 pub(super) fn parse_line_height(
