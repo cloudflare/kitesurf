@@ -3306,11 +3306,14 @@ function constructRule(
 
   if (kind === "container") {
     const rule = mk(CSSContainerRuleCls);
-    const prelude = sel.replace(/^@container/i, "").trim();
+    // The prelude is pasted into the mirror: a bad string or stray brace in it would take the
+    // rules after it. Chrome drops such a rule.
+    const prelude = trimCss(sel.replace(/^@container/i, ""));
+    if (!isClosedPrelude(prelude)) return null;
     // An optional container name precedes the query, which starts with "(".
     const named = prelude.match(/^([_a-zA-Z-][\w-]*)\s+(?=\()/);
     const containerName = named ? named[1] : "";
-    const containerQuery = named ? prelude.slice(named[0].length).trim() : prelude;
+    const containerQuery = named ? trimCss(prelude.slice(named[0].length)) : prelude;
     const st: RuleState = {
       ...base,
       typeNum: 0,

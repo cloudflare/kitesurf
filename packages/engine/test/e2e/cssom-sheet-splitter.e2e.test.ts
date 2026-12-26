@@ -795,3 +795,36 @@ test("a quoted comma does not split a media query", async ({ page }) => {
   })()`);
   expect(result).toEqual({ media: 2, set: 'screen, (y: "c,d")', margin: "3px", padding: "4px" });
 }, 60_000);
+
+// An at-rule prelude is pasted into the mirror as written. A bad string or a stray `}` in it
+// would take the rules after it, so the rule is dropped and insertRule throws, as in Chrome.
+test("a bad string or stray brace in an at-rule prelude drops the rule", async ({ browser }) => {
+  for (const css of ['@container "a\n{}']) {
+    const page = await browser.newPage();
+    try {
+      await setContent(page, `<style id=s></style><p id=t>x</p>`);
+      const result = await page.evaluate(`(() => {
+        const s = document.getElementById("s");
+        s.textContent = ${JSON.stringify(css + " #t{margin-left:3px}")};
+        const rules = Array.from(s.sheet.cssRules, (r) => r.cssText);
+        s.sheet.insertRule("#t{padding-right:4px}", s.sheet.cssRules.length);
+        const t = getComputedStyle(document.getElementById("t"));
+        let inserted = "";
+        try {
+          new CSSStyleSheet().insertRule(${JSON.stringify(css)});
+        } catch (e) {
+          inserted = e.name;
+        }
+        return { rules, margin: t.marginLeft, padding: t.paddingRight, inserted };
+      })()`);
+      expect(result, css).toEqual({
+        rules: ["#t { margin-left: 3px; }"],
+        margin: "3px",
+        padding: "4px",
+        inserted: "SyntaxError",
+      });
+    } finally {
+      await page.close();
+    }
+  }
+}, 60_000);
