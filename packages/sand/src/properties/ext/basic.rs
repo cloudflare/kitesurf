@@ -229,6 +229,36 @@ mod tests {
     }
 
     #[test]
+    fn currentcolor_serializes_as_own_color_and_inherits() {
+        let (styles, parent, child) = resolve_two(
+            ".parent { color: rgb(255, 0, 0); caret-color: currentcolor; } \
+             .child { color: rgb(0, 0, 255); }",
+        );
+        assert_eq!(
+            ext_value(&styles, parent, PropertyId::CaretColor),
+            Some(&ExtValue::Color(None))
+        );
+        assert_eq!(
+            ext_value(&styles, child, PropertyId::CaretColor),
+            Some(&ExtValue::Color(None))
+        );
+        assert_eq!(
+            serialized(&styles, parent, "caret-color").as_deref(),
+            Some("rgb(255, 0, 0)")
+        );
+        assert_eq!(
+            serialized(&styles, child, "caret-color").as_deref(),
+            Some("rgb(0, 0, 255)")
+        );
+        let (styles, parent, _) =
+            resolve_two(".parent { color: rgb(0, 255, 0); caret-color: auto; }");
+        assert_eq!(
+            serialized(&styles, parent, "caret-color").as_deref(),
+            Some("rgb(0, 255, 0)")
+        );
+    }
+
+    #[test]
     fn no_ext_value_has_no_entry_and_box_stays_small() {
         let (styles, parent, _) = resolve_two(".parent { color: red; }");
         let id = styles.style_for(parent.as_usize());

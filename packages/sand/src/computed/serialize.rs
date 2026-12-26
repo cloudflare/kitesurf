@@ -6,7 +6,9 @@
 
 use crate::computed::types::*;
 use crate::computed::StylePool;
-use crate::properties::{lookup_property, property_meta, resolve_logical_property, ValueGrammar};
+use crate::properties::{
+    lookup_property, property_meta, resolve_logical_property, PropertyId, ValueGrammar,
+};
 use crate::values::calc::CalcNode;
 
 impl StylePool {
@@ -40,8 +42,15 @@ impl StylePool {
                     .ext_value(style.ext, physical)
                     .cloned()
                     .or_else(|| crate::properties::ext::initial_value(self, physical))?;
+                let current = self.paint(style.paint).color;
                 let mut out = String::new();
-                value.write(self, &mut out);
+                let is_caret_auto = physical == PropertyId::CaretColor
+                    && matches!(value, crate::properties::ext::ExtValue::Keyword("auto"));
+                if is_caret_auto {
+                    out.push_str(&fmt_color(current));
+                } else {
+                    value.write_with_current(self, current, &mut out);
+                }
                 return Some(out);
             }
         }
@@ -200,7 +209,13 @@ pub(crate) fn fmt_color(color: Rgba8) -> String {
     if a == 255 {
         return format!("rgb({r}, {g}, {b})");
     }
-    let alpha = (f32::from(a) * 1000.0 / 255.0).round() / 1000.0;
+    let exact = f32::from(a) / 255.0;
+    let two = (exact * 100.0).round() / 100.0;
+    let alpha = if (two * 255.0).round() as u8 == a {
+        two
+    } else {
+        (exact * 1000.0).round() / 1000.0
+    };
     format!("rgba({r}, {g}, {b}, {})", fmt_num(alpha))
 }
 

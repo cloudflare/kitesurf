@@ -1409,7 +1409,7 @@ mod tests {
         );
         assert_eq!(
             pool.serialize_property(id, "color").as_deref(),
-            Some("rgba(255, 0, 0, 0.502)")
+            Some("rgba(255, 0, 0, 0.5)")
         );
         assert_eq!(
             pool.serialize_property(id, "--accent").as_deref(),

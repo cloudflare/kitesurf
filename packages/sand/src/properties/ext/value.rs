@@ -7,7 +7,7 @@
 use std::hash::{Hash, Hasher};
 
 use crate::computed::bg_filters::{BgImage, GradientStop};
-use crate::computed::serialize::{fmt_lp, fmt_num, fmt_opt_color, fmt_px};
+use crate::computed::serialize::{fmt_color, fmt_lp, fmt_num, fmt_px};
 use crate::computed::types::{FieldOps, LengthPct, Rgba8};
 use crate::computed::StylePool;
 
@@ -197,12 +197,19 @@ fn write_gradient_prefix(kind: &str, repeating: bool, out: &mut String) {
     out.push_str("-gradient(");
 }
 
-fn write_stops(stops: &[GradientStop], pool: &StylePool, out: &mut String) {
+fn write_color(value: Option<Rgba8>, current: Option<Rgba8>, out: &mut String) {
+    match value.or(current) {
+        Some(color) => out.push_str(&fmt_color(color)),
+        None => out.push_str("currentcolor"),
+    }
+}
+
+fn write_stops(stops: &[GradientStop], pool: &StylePool, current: Option<Rgba8>, out: &mut String) {
     for (index, stop) in stops.iter().enumerate() {
         if index > 0 {
             out.push_str(", ");
         }
-        out.push_str(&fmt_opt_color(stop.color));
+        write_color(stop.color, current, out);
         if let Some(position) = stop.position {
             out.push(' ');
             out.push_str(&fmt_lp(pool, position));
@@ -210,7 +217,7 @@ fn write_stops(stops: &[GradientStop], pool: &StylePool, out: &mut String) {
     }
 }
 
-fn write_image(image: &BgImage, pool: &StylePool, out: &mut String) {
+fn write_image(image: &BgImage, pool: &StylePool, current: Option<Rgba8>, out: &mut String) {
     match image {
         BgImage::None => out.push_str("none"),
         BgImage::Url(url) => {
@@ -228,12 +235,12 @@ fn write_image(image: &BgImage, pool: &StylePool, out: &mut String) {
                 out.push_str(&fmt_num(*angle_deg));
                 out.push_str("deg, ");
             }
-            write_stops(stops, pool, out);
+            write_stops(stops, pool, current, out);
             out.push(')');
         }
         BgImage::RadialGradient { stops, repeating } => {
             write_gradient_prefix("radial", *repeating, out);
-            write_stops(stops, pool, out);
+            write_stops(stops, pool, current, out);
             out.push(')');
         }
         BgImage::ConicGradient {
@@ -247,7 +254,7 @@ fn write_image(image: &BgImage, pool: &StylePool, out: &mut String) {
                 out.push_str(&fmt_num(*from_deg));
                 out.push_str("deg, ");
             }
-            write_stops(stops, pool, out);
+            write_stops(stops, pool, current, out);
             out.push(')');
         }
     }
@@ -256,6 +263,15 @@ fn write_image(image: &BgImage, pool: &StylePool, out: &mut String) {
 impl ExtValue {
     /// Write the computed text, matching Stylo's `ToCss` output.
     pub fn write(&self, pool: &StylePool, out: &mut String) {
+        self.write_value(pool, None, out);
+    }
+
+    /// Write the resolved text, with `currentcolor` as `current`.
+    pub fn write_with_current(&self, pool: &StylePool, current: Rgba8, out: &mut String) {
+        self.write_value(pool, Some(current), out);
+    }
+
+    fn write_value(&self, pool: &StylePool, current: Option<Rgba8>, out: &mut String) {
         match self {
             Self::Keyword(value) => out.push_str(value),
             Self::Ident(value) => serialize_identifier(value, out),
@@ -281,8 +297,8 @@ impl ExtValue {
                 out.push_str(&fmt_num(*value));
                 out.push('s');
             }
-            Self::Color(value) => out.push_str(&fmt_opt_color(*value)),
-            Self::Image(image) => write_image(image, pool, out),
+            Self::Color(value) => write_color(*value, current, out),
+            Self::Image(image) => write_image(image, pool, current, out),
             Self::List { sep, items } => {
                 let sep = match sep {
                     Sep::Space => " ",
@@ -293,13 +309,13 @@ impl ExtValue {
                     if index > 0 {
                         out.push_str(sep);
                     }
-                    item.write(pool, out);
+                    item.write_value(pool, current, out);
                 }
             }
             Self::Func { name, args } => {
                 out.push_str(name);
                 out.push('(');
-                args.write(pool, out);
+                args.write_value(pool, current, out);
                 out.push(')');
             }
         }
