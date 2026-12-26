@@ -468,56 +468,68 @@ impl<'a> Raster<'a> {
                 && (px0 as usize) + 1 < width
                 && (py0 as usize) + 1 < height
             {
-                let top = (py0 as usize * width + px0 as usize) * 4;
-                let bot = ((py0 as usize + 1) * width + px0 as usize) * 4;
+                let (pixels, _) = floats.as_chunks_mut::<4>();
+                let top = py0 as usize * width + px0 as usize;
+                let bot = top + width;
                 let [c0, c1, c2, c3] = Lane4::transpose4([sr, sg, sb, sa]);
                 if additive {
-                    let write_row = |dst: &mut [f32], first: Lane4, second: Lane4| {
-                        let p0 = first.add(Lane4::from_f32s(dst[0], dst[1], dst[2], dst[3]));
-                        let p1 = second.add(Lane4::from_f32s(dst[4], dst[5], dst[6], dst[7]));
-                        let mut a = p0.to_f32s();
-                        let mut b = p1.to_f32s();
+                    if let Some([d0, d1]) = pixels.get_mut(top..top + 2) {
+                        let mut a = c0
+                            .add(Lane4::from_f32s(d0[0], d0[1], d0[2], d0[3]))
+                            .to_f32s();
+                        let mut b = c1
+                            .add(Lane4::from_f32s(d1[0], d1[1], d1[2], d1[3]))
+                            .to_f32s();
                         if force {
                             a[3] = 1.0;
                             b[3] = 1.0;
                         }
-                        dst[0..4].copy_from_slice(&a);
-                        dst[4..8].copy_from_slice(&b);
-                    };
-                    if let Some(dst) = floats.get_mut(top..top + 8) {
-                        write_row(dst, c0, c1);
+                        *d0 = a;
+                        *d1 = b;
                     }
-                    if let Some(dst) = floats.get_mut(bot..bot + 8) {
-                        write_row(dst, c2, c3);
+                    if let Some([d0, d1]) = pixels.get_mut(bot..bot + 2) {
+                        let mut a = c2
+                            .add(Lane4::from_f32s(d0[0], d0[1], d0[2], d0[3]))
+                            .to_f32s();
+                        let mut b = c3
+                            .add(Lane4::from_f32s(d1[0], d1[1], d1[2], d1[3]))
+                            .to_f32s();
+                        if force {
+                            a[3] = 1.0;
+                            b[3] = 1.0;
+                        }
+                        *d0 = a;
+                        *d1 = b;
                     }
                 } else {
-                    let mut px = [c0.to_f32s(), c1.to_f32s(), c2.to_f32s(), c3.to_f32s()];
+                    let mut p0 = c0.to_f32s();
+                    let mut p1 = c1.to_f32s();
+                    let mut p2 = c2.to_f32s();
+                    let mut p3 = c3.to_f32s();
                     if force {
-                        for pixel in &mut px {
-                            pixel[3] = 1.0;
-                        }
+                        p0[3] = 1.0;
+                        p1[3] = 1.0;
+                        p2[3] = 1.0;
+                        p3[3] = 1.0;
                     }
-                    if let Some(dst) = floats.get_mut(top..top + 8) {
-                        dst[0..4].copy_from_slice(&px[0]);
-                        dst[4..8].copy_from_slice(&px[1]);
+                    if let Some([d0, d1]) = pixels.get_mut(top..top + 2) {
+                        *d0 = p0;
+                        *d1 = p1;
                     }
-                    if let Some(dst) = floats.get_mut(bot..bot + 8) {
-                        dst[0..4].copy_from_slice(&px[2]);
-                        dst[4..8].copy_from_slice(&px[3]);
+                    if let Some([d0, d1]) = pixels.get_mut(bot..bot + 2) {
+                        *d0 = p2;
+                        *d1 = p3;
                     }
                 }
                 if write_depth {
                     if let Some(buf) = depth.as_mut() {
-                        let idx = py0 as usize * width + px0 as usize;
-                        for (offset, z) in [
-                            (0usize, zs[0]),
-                            (1, zs[1]),
-                            (width, zs[2]),
-                            (width + 1, zs[3]),
-                        ] {
-                            if let Some(slot) = buf.get_mut(idx + offset) {
-                                *slot = z;
-                            }
+                        if let Some([d0, d1]) = buf.get_mut(top..top + 2) {
+                            *d0 = zs[0];
+                            *d1 = zs[1];
+                        }
+                        if let Some([d0, d1]) = buf.get_mut(bot..bot + 2) {
+                            *d0 = zs[2];
+                            *d1 = zs[3];
                         }
                     }
                 }

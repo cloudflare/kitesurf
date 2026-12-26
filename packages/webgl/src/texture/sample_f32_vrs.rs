@@ -296,6 +296,15 @@ pub(super) fn sample_f32_linear_rows_4quads(
     ) else {
         return false;
     };
+    let min_len = top_row0
+        .len()
+        .min(top_row1.len())
+        .min(bot_row0.len())
+        .min(bot_row1.len());
+    if min_len == 0 {
+        return false;
+    }
+    let lim = min_len - 1;
     let top_fy = splat_lane4(fy, 0);
     let bot_fy = splat_lane4(fy, 2);
     for q in 0..4 {
@@ -310,32 +319,32 @@ pub(super) fn sample_f32_linear_rows_4quads(
             f32_bilerp_row_lane(
                 top_row0,
                 top_row1,
-                xa[0].min(max_x),
-                xb[0].min(max_x),
+                xa[0].min(lim),
+                xb[0].min(lim),
                 splat_lane4(fx, 0),
                 top_fy,
             ),
             f32_bilerp_row_lane(
                 top_row0,
                 top_row1,
-                xa[1].min(max_x),
-                xb[1].min(max_x),
+                xa[1].min(lim),
+                xb[1].min(lim),
                 splat_lane4(fx, 1),
                 top_fy,
             ),
             f32_bilerp_row_lane(
                 bot_row0,
                 bot_row1,
-                xa[2].min(max_x),
-                xb[2].min(max_x),
+                xa[2].min(lim),
+                xb[2].min(lim),
                 splat_lane4(fx, 2),
                 bot_fy,
             ),
             f32_bilerp_row_lane(
                 bot_row0,
                 bot_row1,
-                xa[3].min(max_x),
-                xb[3].min(max_x),
+                xa[3].min(lim),
+                xb[3].min(lim),
                 splat_lane4(fx, 3),
                 bot_fy,
             ),
