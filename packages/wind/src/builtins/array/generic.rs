@@ -30,10 +30,17 @@ use super::index_key;
 /// Returns the dense elements of a plain array, or of an unmapped `arguments` object, whose own
 /// data `length` matches the count in that storage. Nothing else can be read element by element
 /// without the property protocol.
+#[inline(always)]
 pub(super) fn slice_source_elements(vm: &Vm, value: Value) -> Option<Option<ElementsId>> {
     if let Some(elements) = super::concat::plain_array_elements(vm, value) {
         return Some(elements);
     }
+    slice_source_elements_other(vm, value)
+}
+
+#[cold]
+#[inline(never)]
+fn slice_source_elements_other(vm: &Vm, value: Value) -> Option<Option<ElementsId>> {
     let id = value.as_object()?;
     let header = vm.heap.header(id);
     if header.kind != ObjectKind::Ordinary

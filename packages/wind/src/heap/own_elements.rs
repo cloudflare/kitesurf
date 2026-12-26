@@ -11,7 +11,6 @@ use crate::value::{ElementsId, Value};
 use super::{FLAG_EXTENSIBLE, ObjectKind, SlabClass};
 #[cfg(not(feature = "gc_zeal"))]
 use crate::value::{ObjectId, ShapeId};
-
 const SPARE_PAIR_CAP: usize = 2;
 const SPARE_QUAD_CAP: usize = 4;
 const SPARE_I32_CAP: usize = 8;
@@ -33,13 +32,22 @@ pub(super) struct SpareElements {
     quads_limit: u32,
     i32s_limit: u32,
 }
-
 impl Clone for SpareElements {
     fn clone(&self) -> Self {
         Self::default()
     }
 }
-
+#[cfg(not(feature = "gc_zeal"))]
+#[inline(always)]
+fn copy_small_i32(dst: &mut [i32], src: &[i32]) {
+    match (dst, src) {
+        ([d0, d1, d2, d3], &[s0, s1, s2, s3]) => (*d0, *d1, *d2, *d3) = (s0, s1, s2, s3),
+        ([d0, d1, d2], &[s0, s1, s2]) => (*d0, *d1, *d2) = (s0, s1, s2),
+        ([d0, d1], &[s0, s1]) => (*d0, *d1) = (s0, s1),
+        ([d0], &[s0]) => *d0 = s0,
+        (dst, src) => dst.copy_from_slice(src),
+    }
+}
 impl SpareElements {
     #[cfg(not(feature = "gc_zeal"))]
     #[inline(always)]
@@ -55,7 +63,6 @@ impl SpareElements {
         }
         Self::alloc_pair_cold(first, second)
     }
-
     #[cfg(not(feature = "gc_zeal"))]
     #[cold]
     #[inline(never)]
@@ -65,14 +72,12 @@ impl SpareElements {
         list.push(second);
         list
     }
-
     #[cfg(not(feature = "gc_zeal"))]
     #[cold]
     #[inline(never)]
     fn alloc_pair_cold(first: Value, second: Value) -> Vec<Value> {
         vec![first, second]
     }
-
     #[cfg(not(feature = "gc_zeal"))]
     #[inline(always)]
     pub(super) fn take_values_from(&mut self, src: &[Value]) -> Vec<Value> {
@@ -93,7 +98,6 @@ impl SpareElements {
         }
         Self::alloc_values_cold(src)
     }
-
     #[cfg(not(feature = "gc_zeal"))]
     #[cold]
     #[inline(never)]
@@ -102,7 +106,6 @@ impl SpareElements {
         list.extend_from_slice(src);
         list
     }
-
     #[cfg(not(feature = "gc_zeal"))]
     #[cold]
     #[inline(never)]
@@ -111,14 +114,12 @@ impl SpareElements {
         v.extend_from_slice(src);
         v
     }
-
     #[cfg(not(feature = "gc_zeal"))]
     #[cold]
     #[inline(never)]
     fn alloc_values_cold(src: &[Value]) -> Vec<Value> {
         src.to_vec()
     }
-
     #[cfg(not(feature = "gc_zeal"))]
     #[inline(always)]
     pub(super) fn take_i32_slice(&mut self, src: &[i32]) -> Vec<i32> {
@@ -126,7 +127,7 @@ impl SpareElements {
             self.i32s_taken = self.i32s_taken.saturating_add(1);
             if let Some(mut list) = self.i32s.pop() {
                 if let Some(dst) = list.get_mut(..src.len()) {
-                    dst.copy_from_slice(src);
+                    copy_small_i32(dst, src);
                     list.truncate(src.len());
                     return list;
                 }
@@ -136,7 +137,6 @@ impl SpareElements {
         }
         Self::alloc_i32_large_cold(src)
     }
-
     #[cfg(not(feature = "gc_zeal"))]
     #[cold]
     #[inline(never)]
@@ -145,7 +145,6 @@ impl SpareElements {
         list.extend_from_slice(src);
         list
     }
-
     #[cfg(not(feature = "gc_zeal"))]
     #[cold]
     #[inline(never)]
@@ -154,14 +153,12 @@ impl SpareElements {
         v.extend_from_slice(src);
         v
     }
-
     #[cfg(not(feature = "gc_zeal"))]
     #[cold]
     #[inline(never)]
     fn alloc_i32_large_cold(src: &[i32]) -> Vec<i32> {
         src.to_vec()
     }
-
     #[cfg(not(feature = "gc_zeal"))]
     #[inline(always)]
     pub(super) fn take_i32_concat(&mut self, left: &[i32], right: &[i32]) -> Vec<i32> {
@@ -171,8 +168,8 @@ impl SpareElements {
             if let Some(mut list) = self.i32s.pop() {
                 if let Some(dst) = list.get_mut(..total) {
                     let (a, b) = dst.split_at_mut(left.len());
-                    a.copy_from_slice(left);
-                    b.copy_from_slice(right);
+                    copy_small_i32(a, left);
+                    copy_small_i32(b, right);
                     list.truncate(total);
                     return list;
                 }
@@ -182,7 +179,6 @@ impl SpareElements {
         }
         Self::alloc_i32_concat_cold(left, right, total)
     }
-
     #[cfg(not(feature = "gc_zeal"))]
     #[cold]
     #[inline(never)]
@@ -192,7 +188,6 @@ impl SpareElements {
         list.extend_from_slice(right);
         list
     }
-
     #[cfg(not(feature = "gc_zeal"))]
     #[cold]
     #[inline(never)]
@@ -202,22 +197,18 @@ impl SpareElements {
         v.extend_from_slice(right);
         v
     }
-
     #[inline(always)]
     pub(super) fn wants_pair(&self, len: usize) -> bool {
         len == SPARE_PAIR_CAP && self.pairs.len() < self.pairs_limit as usize
     }
-
     #[inline(always)]
     pub(super) fn wants_quad(&self, len: usize) -> bool {
         len >= 3 && self.quads.len() < self.quads_limit as usize
     }
-
     #[inline(always)]
     pub(super) fn wants_i32(&self, len: usize) -> bool {
         len >= 4 && self.i32s.len() < self.i32s_limit as usize
     }
-
     fn update_pool<T>(pool: &mut Vec<Vec<T>>, taken: &mut u32, limit: &mut u32, max: usize) {
         let want = (*taken as usize).min(max);
         *taken = 0;
@@ -235,7 +226,6 @@ impl SpareElements {
             pool.shrink_to_fit();
         }
     }
-
     #[inline(never)]
     pub(super) fn begin_sweep(&mut self) {
         Self::update_pool(
@@ -257,7 +247,6 @@ impl SpareElements {
             MAX_SPARE_I32S,
         );
     }
-
     #[inline(always)]
     pub(super) fn keep_pair(&mut self, list: Vec<Value>) {
         if self.pairs.len() < self.pairs.capacity() {
@@ -266,7 +255,6 @@ impl SpareElements {
         }
         self.keep_pair_grow(list);
     }
-
     #[cold]
     #[inline(never)]
     fn keep_pair_grow(&mut self, list: Vec<Value>) {
@@ -278,7 +266,6 @@ impl SpareElements {
         self.pairs.reserve_exact(next - self.pairs.len());
         self.pairs.push(list);
     }
-
     #[inline(always)]
     pub(super) fn keep_quad(&mut self, list: Vec<Value>) {
         if self.quads.len() < self.quads.capacity() {
@@ -287,7 +274,6 @@ impl SpareElements {
         }
         self.keep_quad_grow(list);
     }
-
     #[cold]
     #[inline(never)]
     fn keep_quad_grow(&mut self, list: Vec<Value>) {
@@ -299,7 +285,6 @@ impl SpareElements {
         self.quads.reserve_exact(next - self.quads.len());
         self.quads.push(list);
     }
-
     #[inline(always)]
     pub(super) fn keep_i32(&mut self, list: Vec<i32>) {
         if self.i32s.len() < self.i32s.capacity() {
@@ -308,7 +293,6 @@ impl SpareElements {
         }
         self.keep_i32_grow(list);
     }
-
     #[cold]
     #[inline(never)]
     fn keep_i32_grow(&mut self, list: Vec<i32>) {
@@ -320,7 +304,6 @@ impl SpareElements {
         self.i32s.reserve_exact(next - self.i32s.len());
         self.i32s.push(list);
     }
-
     pub(super) fn trim(&mut self) {
         let pair_keep = (self.pairs_limit as usize).min(1024);
         self.pairs.truncate(pair_keep);
@@ -332,7 +315,6 @@ impl SpareElements {
         self.i32s.truncate(i32_keep);
         self.i32s.shrink_to_fit();
     }
-
     #[cfg(test)]
     pub(super) fn capacity_bytes(&self) -> usize {
         self.pairs.capacity() * size_of::<Vec<Value>>()
@@ -346,11 +328,13 @@ impl SpareElements {
 
 #[cfg(not(feature = "gc_zeal"))]
 #[inline(always)]
-fn packed_i32_slice(kind: Option<&ElementsKind>) -> &[i32] {
+fn packed_i32_slice(kind: Option<&ElementsKind>) -> Option<&[i32]> {
     match kind {
-        Some(ElementsKind::PackedI32(data)) => data,
-        Some(ElementsKind::InlineI32 { len, data }) => ElementsKind::inline_i32_slice(*len, data),
-        _ => &[],
+        Some(ElementsKind::PackedI32(data)) => Some(data),
+        Some(ElementsKind::InlineI32 { len, data }) => {
+            Some(ElementsKind::inline_i32_slice(*len, data))
+        }
+        _ => None,
     }
 }
 
@@ -647,24 +631,21 @@ impl super::Heap {
     #[cfg(not(feature = "gc_zeal"))]
     #[inline(always)]
     pub(crate) fn alloc_inline_i32_slot(&mut self, len: u8, d0: i32, d1: i32, d2: i32) -> u32 {
-        let elem_raw = if let Some(raw) =
-            self.elements
-                .slots
-                .alloc_free_zero_bytes(|| ElementsKind::InlineI32 {
-                    len,
-                    data: [d0, d1, d2],
-                }) {
+        if let Some(raw) = self
+            .elements
+            .slots
+            .alloc_free_zero_bytes(|| ElementsKind::InlineI32 {
+                len,
+                data: [d0, d1, d2],
+            })
+        {
             if self.elements.has_values.contains(raw) {
                 self.elements.note_has_values(raw, false);
             }
             raw
         } else {
             self.alloc_inline_i32_slot_slow(len, d0, d1, d2)
-        };
-        if self.elements.slots.has_grown() {
-            self.ask_for_look();
         }
-        elem_raw
     }
 
     #[cfg(not(feature = "gc_zeal"))]
@@ -683,6 +664,9 @@ impl super::Heap {
         );
         if self.elements.has_values.contains(raw) {
             self.elements.note_has_values(raw, false);
+        }
+        if self.elements.slots.has_grown() {
+            self.ask_for_look();
         }
         raw
     }
@@ -715,9 +699,6 @@ impl super::Heap {
     ) -> Value {
         debug_assert!(!value.is_empty());
         let elem_raw = self.alloc_inline_value_slot(value);
-        if self.elements.slots.has_grown() {
-            self.ask_for_look();
-        }
         self.alloc_dense_array_cell_raw(elem_raw, proto)
     }
 
@@ -734,6 +715,9 @@ impl super::Heap {
             .alloc_raw_with_bytes(ElementsKind::InlineValue(value), 0);
         if !self.elements.has_values.contains(raw) {
             self.elements.note_has_values(raw, true);
+        }
+        if self.elements.slots.has_grown() {
+            self.ask_for_look();
         }
         raw
     }
@@ -795,20 +779,6 @@ impl super::Heap {
         if self.elements.has_values.contains(raw) {
             self.elements.note_has_values(raw, false);
         }
-        raw
-    }
-
-    #[cfg(not(feature = "gc_zeal"))]
-    pub(crate) fn alloc_sliced_i32_slot(&mut self, id: ElementsId, lo: usize, hi: usize) -> u32 {
-        let out = {
-            let ElementsArena { slots, spares, .. } = &mut self.elements;
-            let slice = packed_i32_slice(slots.get_raw(id.raw()));
-            let Some(sub) = slice.get(lo..hi) else {
-                return 0;
-            };
-            spares.take_i32_slice(sub)
-        };
-        let raw = self.alloc_packed_i32_slot(out);
         if self.elements.slots.has_grown() {
             self.ask_for_look();
         }
@@ -817,42 +787,97 @@ impl super::Heap {
 
     #[cfg(not(feature = "gc_zeal"))]
     #[inline(never)]
-    pub(crate) fn concat_i32_arrays(
-        &mut self,
-        left_id: ElementsId,
-        right_id: ElementsId,
-        proto: Option<ObjectId>,
-    ) -> Value {
-        let (total, joined) = {
+    pub(crate) fn alloc_sliced_i32_slot(&mut self, id: ElementsId, lo: usize, hi: usize) -> u32 {
+        let out = {
             let ElementsArena { slots, spares, .. } = &mut self.elements;
-            let left = packed_i32_slice(slots.get_raw(left_id.raw()));
-            let right = packed_i32_slice(slots.get_raw(right_id.raw()));
-            let total = left.len() + right.len();
-            if total <= 3 {
-                let mut data = [0i32; 3];
-                for (at, &v) in left.iter().chain(right.iter()).enumerate() {
-                    data[at] = v;
-                }
-                (total, Ok(data))
-            } else {
-                (total, Err(spares.take_i32_concat(left, right)))
-            }
+            let Some(slice) = packed_i32_slice(slots.get_raw(id.raw())) else {
+                return 0;
+            };
+            let Some(sub) = slice.get(lo..hi) else {
+                return 0;
+            };
+            spares.take_i32_slice(sub)
         };
-        let elem_raw = match joined {
-            Ok(data) => self.alloc_inline_i32_slot(total as u8, data[0], data[1], data[2]),
-            Err(out) => {
-                let raw = self.alloc_packed_i32_slot(out);
-                if self.elements.slots.has_grown() {
-                    self.ask_for_look();
-                }
-                raw
-            }
-        };
-        self.alloc_dense_array_cell_raw(elem_raw, proto)
+        self.alloc_packed_i32_slot(out)
+    }
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+enum ConcatI32 {
+    Inline(u8, [i32; 3]),
+    Packed(Vec<i32>),
+    OutOfFuel,
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[inline(always)]
+fn build_concat_i32(
+    spares: &mut SpareElements,
+    left: &[i32],
+    right: &[i32],
+    total: usize,
+) -> ConcatI32 {
+    if total <= 3 {
+        let mut data = [0i32; 3];
+        for (at, &v) in left.iter().chain(right.iter()).enumerate() {
+            data[at] = v;
+        }
+        ConcatI32::Inline(total as u8, data)
+    } else {
+        ConcatI32::Packed(spares.take_i32_concat(left, right))
     }
 }
 
 impl crate::vm::Vm {
+    /// Joins two dense `i32` element lists into a fresh array with one arena lookup each.
+    /// Returns `None` for non-`i32` or empty inputs, and `Some(Value::EMPTY)` on fuel exhaustion.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(always)]
+    pub(crate) fn concat_i32_arrays_vm(
+        &mut self,
+        left_id: ElementsId,
+        right_id: ElementsId,
+        proto: Option<ObjectId>,
+    ) -> Option<Value> {
+        let plan = {
+            let ElementsArena { slots, spares, .. } = &mut self.heap.elements;
+            let left = packed_i32_slice(slots.get_raw(left_id.raw()))?;
+            let right = if right_id == left_id {
+                left
+            } else {
+                packed_i32_slice(slots.get_raw(right_id.raw()))?
+            };
+            let total = left.len() + right.len();
+            if total == 0 || total > crate::builtins::MAX_DENSE_ARRAY_LEN as usize {
+                return None;
+            }
+            if self.fuel != u64::MAX {
+                let sum = self.work_remainder.saturating_add(total as u64);
+                let steps = sum / crate::vm::NATIVE_WORK_PER_STEP;
+                if self.fuel <= steps {
+                    ConcatI32::OutOfFuel
+                } else {
+                    self.work_remainder = sum % crate::vm::NATIVE_WORK_PER_STEP;
+                    self.fuel -= steps;
+                    build_concat_i32(spares, left, right, total)
+                }
+            } else {
+                build_concat_i32(spares, left, right, total)
+            }
+        };
+        let elem_raw = match plan {
+            ConcatI32::OutOfFuel => {
+                let _ = self.exhaust_fuel();
+                return Some(Value::EMPTY);
+            }
+            ConcatI32::Inline(len, data) => self
+                .heap
+                .alloc_inline_i32_slot(len, data[0], data[1], data[2]),
+            ConcatI32::Packed(out) => self.heap.alloc_packed_i32_slot(out),
+        };
+        Some(self.heap.alloc_dense_array_cell_raw(elem_raw, proto))
+    }
+
     /// Overwrites a dense array element, fills a `PackedValues` hole, or appends to a `PackedF64`
     /// array with spare capacity when `Array.prototype` is verified free of index names.
     #[inline(always)]
