@@ -155,6 +155,54 @@ pub fn parse_specified_color(
     eval: &EvalContext,
     limits: &StyleLimits,
 ) -> Option<SpecifiedColor> {
+    match fast_color(css_trimmed(input)) {
+        FastColor::Parsed(color) => Some(color),
+        FastColor::Rejected => None,
+        FastColor::Fallback => parse_with_tokenizer(input, dark_mode, eval, limits),
+    }
+}
+enum FastColor {
+    Parsed(SpecifiedColor),
+    Rejected,
+    Fallback,
+}
+const MAX_KEYWORD_LEN: usize = 24;
+// Plain ASCII hex colors and color keywords skip the CSS tokenizer.
+fn fast_color(trimmed: &str) -> FastColor {
+    let bytes = trimmed.as_bytes();
+    let Some(&first) = bytes.first() else {
+        return FastColor::Rejected;
+    };
+    if first == b'#' {
+        return fast_hex(trimmed);
+    }
+    let alphabetic = bytes.len() <= MAX_KEYWORD_LEN && bytes.iter().all(u8::is_ascii_alphabetic);
+    if !alphabetic {
+        return FastColor::Fallback;
+    }
+    parse_keyword(trimmed).map_or(FastColor::Rejected, FastColor::Parsed)
+}
+// A leading `#` that is not plain hex digits falls back to the tokenizer.
+fn fast_hex(trimmed: &str) -> FastColor {
+    let digits = &trimmed[1..];
+    let bytes = digits.as_bytes();
+    let clean = matches!(bytes.len(), 3 | 4 | 6 | 8) && bytes.iter().all(u8::is_ascii_hexdigit);
+    if !clean {
+        return FastColor::Fallback;
+    }
+    parse_hex(digits).map_or(FastColor::Fallback, |color| {
+        FastColor::Parsed(SpecifiedColor::Absolute(color.adjust_computed()))
+    })
+}
+fn css_trimmed(input: &str) -> &str {
+    input.trim_matches(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{0C}'))
+}
+fn parse_with_tokenizer(
+    input: &str,
+    dark_mode: bool,
+    eval: &EvalContext,
+    limits: &StyleLimits,
+) -> Option<SpecifiedColor> {
     with_tokens(input, limits, |tokens, truncated| {
         if truncated {
             return None;
@@ -267,7 +315,12 @@ fn hex_nibble(b: u8) -> Option<u8> {
     })
 }
 fn parse_keyword(name: &str) -> Option<SpecifiedColor> {
-    let lower = name.to_ascii_lowercase();
+    if name.bytes().any(|b| b.is_ascii_uppercase()) {
+        return keyword_color(&name.to_ascii_lowercase());
+    }
+    keyword_color(name)
+}
+fn keyword_color(lower: &str) -> Option<SpecifiedColor> {
     if lower == "transparent" {
         return Some(SpecifiedColor::Absolute(
             Color::TRANSPARENT_BLACK.adjust_computed(),
@@ -278,12 +331,12 @@ fn parse_keyword(name: &str) -> Option<SpecifiedColor> {
     }
     if let Some(system) = SYSTEMS
         .split_ascii_whitespace()
-        .find(|s| s.eq_ignore_ascii_case(&lower))
+        .find(|s| s.eq_ignore_ascii_case(lower))
     {
         return Some(SpecifiedColor::System(system));
     }
     let index = NAMED_COLORS
-        .binary_search_by(|(name, _)| (*name).cmp(lower.as_str()))
+        .binary_search_by(|(name, _)| (*name).cmp(lower))
         .ok()?;
     let hex = NAMED_COLORS.get(index)?.1;
     let color = Color::srgb_legacy((hex >> 16) as u8, (hex >> 8) as u8, hex as u8, 1.0);
@@ -782,4 +835,81 @@ pub(crate) fn eval_comp(
         )?),
         Comp::AlphaOmitted => Some(Val::Number(1.0)),
     })
+}
+#[cfg(test)]
+mod fast_path_tests {
+    use super::*;
+
+    fn spec(input: &str) -> Option<SpecifiedColor> {
+        let eval = EvalContext::default();
+        let limits = StyleLimits::default();
+        parse_specified_color(input, false, &eval, &limits)
+    }
+
+    fn assert_parity(input: &str) {
+        let eval = EvalContext::default();
+        let limits = StyleLimits::default();
+        let fast = parse_specified_color(input, false, &eval, &limits);
+        let slow = parse_with_tokenizer(input, false, &eval, &limits);
+        assert_eq!(format!("{fast:?}"), format!("{slow:?}"), "input: {input:?}");
+    }
+
+    #[test]
+    fn ascii_fast_path_matches_tokenizer() {
+        for input in [
+            "#f0a",
+            "#f0a8",
+            "#112233",
+            "#11223344",
+            "red",
+            "RebeccaPurple",
+            "transparent",
+            "currentColor",
+            "Canvas",
+            "CanvasText",
+            "ButtonFace",
+            "  red\t",
+            "\n#112233 ",
+            "",
+            "   ",
+            "notacolor",
+            "/*c*/red",
+            "#ff",
+            "#ggg",
+            "rgb(1 2 3)",
+            "red blue",
+            "\\72 ed",
+            "#FFF",
+            "RED",
+        ] {
+            assert_parity(input);
+        }
+    }
+
+    #[test]
+    fn ascii_fast_path_results() {
+        for input in [
+            "#f0a",
+            "#f0a8",
+            "#112233",
+            "#11223344",
+            "red",
+            "RebeccaPurple",
+            "transparent",
+            "  #112233\n",
+            "/*c*/red",
+        ] {
+            assert!(matches!(spec(input), Some(SpecifiedColor::Absolute(_))));
+        }
+        assert!(matches!(
+            spec("currentColor"),
+            Some(SpecifiedColor::CurrentColor)
+        ));
+        assert!(matches!(
+            spec("Canvas"),
+            Some(SpecifiedColor::System("canvas"))
+        ));
+        assert!(spec("notacolor").is_none());
+        assert!(spec("   ").is_none());
+    }
 }

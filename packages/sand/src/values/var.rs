@@ -16,17 +16,57 @@ pub enum VarError {
     Missing,
 }
 
-fn var_reference_at<'a>(input: &'a str, bytes: &[u8], i: usize) -> Option<&'a str> {
-    let close = find_close(bytes, i + 4)?;
-    let inner = input.get(i + 4..close)?;
-    let (name, _) = split_args(inner).ok()?;
-    validate_name(name).is_ok().then_some(name)
+fn push_var_open<T>(bytes: &[u8], open: usize, found: &mut Vec<Option<T>>) -> Option<usize> {
+    if open < 3 || !is_func_at(bytes, open - 3, b"var(") {
+        return None;
+    }
+    let slot = found.len();
+    found.push(None);
+    Some(slot)
+}
+
+fn close_var_open<'a>(
+    input: &'a str,
+    close: usize,
+    stack: &mut Vec<(usize, Option<usize>)>,
+    found: &mut [Option<&'a str>],
+) {
+    let Some((open, Some(slot))) = stack.pop() else {
+        return;
+    };
+    if let Some(inner) = input.get(open + 1..close) {
+        found[slot] = var_name_of(inner);
+    }
+}
+
+/// Read the custom property name at the start of a var() argument list.
+fn var_name_of(inner: &str) -> Option<&str> {
+    let bytes = inner.as_bytes();
+    let mut start = 0;
+    while bytes.get(start).is_some_and(u8::is_ascii_whitespace) {
+        start += 1;
+    }
+    let mut end = start;
+    while let Some(&b) = bytes.get(end) {
+        if b.is_ascii_whitespace() || b == b',' {
+            break;
+        }
+        end += 1;
+    }
+    let name = inner.get(start..end)?;
+    validate_name(name).ok()?;
+    let tail = bytes.get(end..)?;
+    let next = tail.iter().find(|b| !b.is_ascii_whitespace());
+    next.is_none_or(|&b| b == b',').then_some(name)
 }
 
 /// Collect the custom property names referenced by var() calls, including
-/// calls nested inside fallbacks.
+/// calls nested inside fallbacks. One linear pass: a paren stack matches each
+/// `var(` to its closing `)` instead of rescanning the rest of the input.
 pub fn collect_var_references<'a>(input: &'a str, out: &mut Vec<&'a str>) {
     let bytes = input.as_bytes();
+    let mut stack: Vec<(usize, Option<usize>)> = Vec::new();
+    let mut found: Vec<Option<&'a str>> = Vec::new();
     let mut i = 0;
     while let Some(&c) = bytes.get(i) {
         if c == b'"' || c == b'\'' {
@@ -37,13 +77,15 @@ pub fn collect_var_references<'a>(input: &'a str, out: &mut Vec<&'a str>) {
             i = skip_comment(bytes, i);
             continue;
         }
-        if is_func_at(bytes, i, b"var(") {
-            if let Some(name) = var_reference_at(input, bytes, i) {
-                out.push(name);
-            }
+        if c == b'(' {
+            let slot = push_var_open(bytes, i, &mut found);
+            stack.push((i, slot));
+        } else if c == b')' {
+            close_var_open(input, i, &mut stack, &mut found);
         }
         i += 1;
     }
+    out.extend(found.into_iter().flatten());
 }
 
 /// Zero-alloc ASCII byte scan for a `var(` or `env(` call window. Inputs without one
@@ -635,6 +677,27 @@ mod tests {
         assert_eq!(try_borrow_simple_var("var(-- x)", lookup), None);
         assert_eq!(try_borrow_simple_var("var(--x) solid", lookup), None);
         assert_eq!(try_borrow_simple_var("1px", lookup), None);
+    }
+
+    #[test]
+    fn collects_deeply_nested_references_linearly() {
+        let mut text = String::from("var(--a0");
+        for level in 1..200 {
+            text.push_str(&format!(", var(--a{level}"));
+        }
+        text.push_str(&")".repeat(200));
+        let mut refs = Vec::new();
+        collect_var_references(&text, &mut refs);
+        let expected: Vec<String> = (0..200).map(|n| format!("--a{n}")).collect();
+        assert_eq!(
+            refs,
+            expected.iter().map(String::as_str).collect::<Vec<_>>()
+        );
+        refs.clear();
+        collect_var_references("var(--bad", &mut refs);
+        assert!(refs.is_empty());
+        collect_var_references("var(--a, var(--b)", &mut refs);
+        assert_eq!(refs, vec!["--b"]);
     }
 
     #[test]

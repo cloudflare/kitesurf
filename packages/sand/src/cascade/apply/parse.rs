@@ -366,10 +366,10 @@ pub(super) fn is_valid_content(v: &str, ctx: &EvalContext, limits: &StyleLimits)
             || tok.eq_ignore_ascii_case("no-open-quote")
             || tok.eq_ignore_ascii_case("no-close-quote")
             || (tok.len() > 8
-                && tok[..8].eq_ignore_ascii_case("counter(")
+                && tok.as_bytes()[..8].eq_ignore_ascii_case(b"counter(")
                 && is_valid_counter_fn(tok, false, limits))
             || (tok.len() > 9
-                && tok[..9].eq_ignore_ascii_case("counters(")
+                && tok.as_bytes()[..9].eq_ignore_ascii_case(b"counters(")
                 && is_valid_counter_fn(tok, true, limits))
             || (!tok.eq_ignore_ascii_case("none")
                 && crate::computed::bg_filters::parse_background_images(tok, ctx, false, limits)
@@ -1951,5 +1951,16 @@ mod tests {
             PropertyId::Width
         )
         .is_none());
+    }
+
+    #[test]
+    fn content_counter_prefix_handles_multibyte_tokens() {
+        let c = ctx();
+        let l = limits();
+        assert!(!is_valid_content("你好世界", &c, &l));
+        assert!(!is_valid_content("🦀🦀🦀", &c, &l));
+        assert!(is_valid_content("counter(x)", &c, &l));
+        assert!(is_valid_content("counters(x, '.')", &c, &l));
+        assert!(!is_valid_content("counter(x", &c, &l));
     }
 }

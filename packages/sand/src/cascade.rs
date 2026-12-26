@@ -123,13 +123,17 @@ impl DocumentStyles {
         if scope.document {
             return resolver.restyle_from(dom.root(), self);
         }
-        let mut count = resolver.restyle_from(changed, self);
+        let known = sibling_index_and_count(dom, changed);
+        let mut count = resolver.restyle_from_with(changed, self, Some(known));
         if scope.siblings {
+            let (mut index, total) = known;
             let mut next = dom.next_sibling(changed);
             while let Some(sibling) = next {
                 next = dom.next_sibling(sibling);
                 if dom.is_element(sibling) {
-                    count += resolver.restyle_from(sibling, self);
+                    index = index.saturating_add(1);
+                    let siblings = Some((index, total));
+                    count += resolver.restyle_from_with(sibling, self, siblings);
                 }
             }
         }
@@ -641,23 +645,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
             env.sibling_index = index;
             env.sibling_count = count;
         } else {
-            let (mut before, mut after) = (0u32, 0u32);
-            let mut cur = self.dom.prev_sibling(node);
-            while let Some(prev) = cur {
-                if self.dom.is_element(prev) {
-                    before = before.saturating_add(1);
-                }
-                cur = self.dom.prev_sibling(prev);
-            }
-            let mut cur = self.dom.next_sibling(node);
-            while let Some(next) = cur {
-                if self.dom.is_element(next) {
-                    after = after.saturating_add(1);
-                }
-                cur = self.dom.next_sibling(next);
-            }
-            env.sibling_index = before.saturating_add(1);
-            env.sibling_count = env.sibling_index.saturating_add(after);
+            let (index, count) = sibling_index_and_count(self.dom, node);
+            env.sibling_index = index;
+            env.sibling_count = count;
         }
         let size = self
             .container_stack
@@ -815,6 +805,15 @@ impl<'a, D: DomView> Resolver<'a, D> {
     }
 
     fn restyle_from(&mut self, root: NodeId, styles: &mut DocumentStyles) -> usize {
+        self.restyle_from_with(root, styles, None)
+    }
+
+    fn restyle_from_with(
+        &mut self,
+        root: NodeId,
+        styles: &mut DocumentStyles,
+        known_siblings: Option<(u32, u32)>,
+    ) -> usize {
         self.is_restyle = true;
         let dom = self.dom;
         styles
@@ -894,7 +893,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             styles,
             root_pushed,
             AncestorFilter::new(),
-            None,
+            known_siblings,
         );
         1 + self.walk_stack(&mut stack, styles)
     }
@@ -1105,7 +1104,15 @@ impl<'a, D: DomView> Resolver<'a, D> {
         if self.index.has_pseudo_rules {
             let before = self.container_stack.len();
             self.push_container(node, &styles.pool, style);
-            self.resolve_pseudo_styles(node, filter, style, styles, key.state, child_flex_grid);
+            self.resolve_pseudo_styles(
+                node,
+                filter,
+                style,
+                styles,
+                key.state,
+                child_flex_grid,
+                known_siblings,
+            );
             self.pop_containers_to(before);
         }
         let my_equiv = if !flags.has(MissFlags::HAS_CHILDREN) {
@@ -1954,6 +1961,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
 
     #[cold]
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn resolve_pseudo_styles(
         &mut self,
         node: NodeId,
@@ -1962,6 +1970,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         styles: &mut DocumentStyles,
         node_state: ElementState,
         parent_flex_grid: bool,
+        known_siblings: Option<(u32, u32)>,
     ) {
         if !self.index.has_pseudo_rules {
             return;
@@ -1985,6 +1994,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                     styles,
                     require_content,
                     parent_flex_grid,
+                    known_siblings,
                 );
             } else {
                 drop_pseudo_style(styles, node, pseudo, self.is_restyle);
@@ -2050,6 +2060,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         styles: &mut DocumentStyles,
         require_content: bool,
         parent_flex_grid: bool,
+        known_siblings: Option<(u32, u32)>,
     ) {
         let node_state = self.dom.element_state(node);
         let mut matched: SmallVec<[(u32, u16); 16]> = SmallVec::new();
@@ -2131,7 +2142,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             drop_pseudo_style(styles, node, pseudo, self.is_restyle);
             return;
         }
-        let (env, limits) = (self.env_with_container(node, None), self.limits);
+        let (env, limits) = (self.env_with_container(node, known_siblings), self.limits);
         let sources = WinnerSources {
             eager: &index.decls,
             lazy: &self.lazy_decls,
@@ -2877,6 +2888,27 @@ fn extend_bucket(out: &mut Candidates, bucket: &[u32]) {
         return;
     }
     out.extend_from_slice(bucket);
+}
+
+/// One-based element sibling index of `node` and the parent's element child count.
+fn sibling_index_and_count<D: DomView>(dom: &D, node: NodeId) -> (u32, u32) {
+    let (mut before, mut after) = (0u32, 0u32);
+    let mut cur = dom.prev_sibling(node);
+    while let Some(prev) = cur {
+        if dom.is_element(prev) {
+            before = before.saturating_add(1);
+        }
+        cur = dom.prev_sibling(prev);
+    }
+    let mut cur = dom.next_sibling(node);
+    while let Some(next) = cur {
+        if dom.is_element(next) {
+            after = after.saturating_add(1);
+        }
+        cur = dom.next_sibling(next);
+    }
+    let index = before.saturating_add(1);
+    (index, index.saturating_add(after))
 }
 
 /// Counts element children starting at `first_child`, in one pass.

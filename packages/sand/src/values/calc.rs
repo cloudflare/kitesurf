@@ -968,7 +968,8 @@ fn lex_ident(input: &str, start: usize) -> Option<(Tok, usize)> {
 fn lex(input: &str, limits: &StyleLimits) -> Option<SmallVec<[Tok; 8]>> {
     let bytes = input.as_bytes();
     let len = bytes.len();
-    let mut toks: SmallVec<[Tok; 8]> = SmallVec::new();
+    let cap = (len / 2).clamp(8, limits.max_tokens.clamp(8, 4096));
+    let mut toks: SmallVec<[Tok; 8]> = SmallVec::with_capacity(cap);
     let mut i = 0;
     while i < len {
         let Some(&c) = bytes.get(i) else {
@@ -1585,6 +1586,9 @@ impl Parser<'_> {
 
     #[inline(never)]
     fn prefix(&mut self, depth: usize) -> Option<Quantity> {
+        if depth > self.max_depth {
+            return None;
+        }
         match self.peek()? {
             Tok::Sym(b'+') => {
                 self.bump()?;
@@ -1893,6 +1897,17 @@ mod tests {
         assert_eq!(parse_length_or_pct("0", &c, &l), px(0.0));
         assert_eq!(parse_length_or_pct("10", &c, &l), None);
         assert_eq!(parse_length_or_pct("10nope", &c, &l), None);
+    }
+
+    #[test]
+    fn calc_unary_prefix_depth_limit() {
+        let (c, l) = (EvalContext::default(), StyleLimits::default());
+        let deep = format!("calc({}1px)", "+".repeat(200));
+        assert_eq!(eval_calc(&deep, &c, &l), None);
+        let deep_neg = format!("calc({}1px)", "-".repeat(200));
+        assert_eq!(eval_calc(&deep_neg, &c, &l), None);
+        assert_eq!(eval_calc("calc(-10px + +5px)", &c, &l), px(-5.0));
+        assert_eq!(eval_calc("calc(+++1px)", &c, &l), px(1.0));
     }
 
     #[test]
