@@ -708,6 +708,11 @@ fn ellipse(args: &str, env: &Env, pool: &mut StylePool) -> Option<ClipPathSpec> 
     let (mut rx, mut ry, mut idx) = (ShapeRadius::ClosestSide, ShapeRadius::ClosestSide, 0);
     if let Some((first, used_first)) = try_shape_radius(&tokens, env, pool) {
         if let Some((second, used_second)) = try_shape_radius(&tokens[used_first..], env, pool) {
+            if matches!(first, ShapeRadius::ClosestCorner | ShapeRadius::FarthestCorner)
+                || matches!(second, ShapeRadius::ClosestCorner | ShapeRadius::FarthestCorner)
+            {
+                return None;
+            }
             rx = first; ry = second; idx = used_first + used_second;
         }
     }

@@ -688,11 +688,12 @@ pub(super) fn parse_container_name(v: &str) -> Option<Vec<String>> {
         .map(str::to_owned)
         .collect();
     let valid = names.iter().all(|name| {
-        is_valid_family_ident(name)
+        (is_valid_family_ident(name) || is_escaped_ident(name))
             && !name.eq_ignore_ascii_case("none")
             && !name.eq_ignore_ascii_case("and")
             && !name.eq_ignore_ascii_case("not")
             && !name.eq_ignore_ascii_case("or")
+            && !name.eq_ignore_ascii_case("default")
     });
     (valid && !names.is_empty()).then_some(names)
 }
@@ -1121,12 +1122,34 @@ fn is_valid_family_ident(tok: &str) -> bool {
         .all(|&c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c >= 0x80)
 }
 
+fn is_escaped_ident(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    if b.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            if i + 1 >= b.len() || b[i + 1] == b'\n' {
+                return false;
+            }
+            i += 2;
+        } else if b[i].is_ascii_alphanumeric() || b[i] == b'-' || b[i] == b'_' || b[i] >= 0x80 {
+            i += 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
 fn is_forbidden_family_keyword(tok: &str) -> bool {
     tok.eq_ignore_ascii_case("initial")
         || tok.eq_ignore_ascii_case("inherit")
         || tok.eq_ignore_ascii_case("unset")
         || tok.eq_ignore_ascii_case("revert")
         || tok.eq_ignore_ascii_case("revert-layer")
+        || tok.eq_ignore_ascii_case("revert-rule")
         || tok.eq_ignore_ascii_case("default")
 }
 
@@ -1489,11 +1512,6 @@ pub(super) fn parse_integer(v: &str, ctx: &EvalContext, limits: &StyleLimits) ->
     let clamped = num.clamp(f64::from(f32::MIN), f64::from(f32::MAX));
     let rounded = (clamped + 0.5).floor();
     Some(rounded.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
-}
-
-pub(super) fn parse_list_style_position(v: &str) -> bool {
-    let trimmed = v.trim_ascii();
-    trimmed.eq_ignore_ascii_case("inside") || trimmed.eq_ignore_ascii_case("outside")
 }
 
 pub(super) fn parse_border_width(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> {

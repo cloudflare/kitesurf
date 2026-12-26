@@ -515,27 +515,45 @@ fn parse_image_set(args: &str, env: &Env) -> Option<BgImage> {
     if items.is_empty() {
         return None;
     }
+    let mut out_items = Vec::with_capacity(items.len());
     for item in items {
         let toks = split_tokens(item, Sep::Whitespace, env.2, false)?;
         if toks.is_empty() || toks.len() > 3 || !is_image_set_item_image(toks[0], env) {
             return None;
         }
+        let mut parts_out = Vec::with_capacity(toks.len());
+        if is_single_quoted_str(toks[0]) {
+            parts_out.push(format!("url({})", toks[0]));
+        } else {
+            parts_out.push(toks[0].to_owned());
+        }
         let (mut has_res, mut has_type) = (false, false);
         for &tok in &toks[1..] {
             if !has_res && is_resolution(tok) {
                 has_res = true;
+                parts_out.push(canon_resolution(tok));
             } else if !has_type
                 && function(tok).is_some_and(|(n, a)| {
                     n.eq_ignore_ascii_case("type") && is_single_quoted_str(a.trim_ascii())
                 })
             {
                 has_type = true;
+                parts_out.push(tok.to_owned());
             } else {
                 return None;
             }
         }
+        out_items.push(parts_out.join(" "));
     }
-    Some(BgImage::Raw(format!("image-set({})", args.trim_ascii())))
+    Some(BgImage::Raw(format!("image-set({})", out_items.join(", "))))
+}
+
+fn canon_resolution(tok: &str) -> String {
+    let lower = tok.to_ascii_lowercase();
+    if let Some(num) = lower.strip_suffix('x').filter(|_| !lower.ends_with("dppx")) {
+        return format!("{num}dppx");
+    }
+    tok.to_owned()
 }
 
 fn parse_image_fn(args: &str, env: &Env) -> Option<BgImage> {

@@ -251,7 +251,7 @@ properties! {
     LineBreak "line-break" true Keyword;
     LineHeight "line-height" true LineHeight;
     ListStyleImage "list-style-image" true Ext;
-    ListStylePosition "list-style-position" true Keyword;
+    ListStylePosition "list-style-position" true Ext;
     ListStyleType "list-style-type" true Keyword;
     MarginBlockEnd "margin-block-end" false LengthPctAuto;
     MarginBlockStart "margin-block-start" false LengthPctAuto;
@@ -301,8 +301,8 @@ properties! {
     OverflowWrap "overflow-wrap" true Keyword;
     OverflowX "overflow-x" false Keyword;
     OverflowY "overflow-y" false Keyword;
-    OverscrollBehaviorBlock "overscroll-behavior-block" false Pending;
-    OverscrollBehaviorInline "overscroll-behavior-inline" false Pending;
+    OverscrollBehaviorBlock "overscroll-behavior-block" false Ext;
+    OverscrollBehaviorInline "overscroll-behavior-inline" false Ext;
     OverscrollBehaviorX "overscroll-behavior-x" false Ext;
     OverscrollBehaviorY "overscroll-behavior-y" false Ext;
     PaddingBlockEnd "padding-block-end" false LengthPct;

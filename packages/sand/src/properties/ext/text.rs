@@ -457,6 +457,21 @@ pub static ROWS: &[ExtRow] = &[
         syntax: &Syntax::Keywords(&["auto", "spaces", "none"]),
     },
     ExtRow {
+        id: PropertyId::OverscrollBehaviorBlock,
+        initial: "auto",
+        syntax: &Syntax::Keywords(&["auto", "contain", "none"]),
+    },
+    ExtRow {
+        id: PropertyId::OverscrollBehaviorInline,
+        initial: "auto",
+        syntax: &Syntax::Keywords(&["auto", "contain", "none"]),
+    },
+    ExtRow {
+        id: PropertyId::ListStylePosition,
+        initial: "outside",
+        syntax: &Syntax::Keywords(&["outside", "inside"]),
+    },
+    ExtRow {
         id: PropertyId::TextDecorationThickness,
         initial: "auto",
         syntax: &Syntax::OneOf(&[

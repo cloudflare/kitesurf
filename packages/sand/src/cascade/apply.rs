@@ -3402,7 +3402,7 @@ fn apply_paint(
             v.trim_ascii().eq_ignore_ascii_case("from-font")
                 || parse::parse_length_pct_auto(v, ctx, limits, pool, prop).is_some()
         }
-        ListStylePosition => parse::parse_list_style_position(v),
+
         _ => apply_extras(s, prop, v, ctx, env, limits, pool),
     }
 }
