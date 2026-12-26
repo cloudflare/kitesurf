@@ -405,6 +405,252 @@ fn parse_string_text(raw: &str) -> Option<Box<str>> {
     Some(unescape_css(body).into_owned().into_boxed_str())
 }
 
+fn bounded_f32(value: f64, min: f64, max: f64, is_math: bool) -> Option<f32> {
+    let value = bounded(value, min, max, is_math)? as f32;
+    value.is_finite().then_some(value)
+}
+
+fn next_of<'a>(input: &mut Input<'a>, kinds: &[ComponentKind]) -> Option<Component<'a>> {
+    let component = input.next_component()?;
+    kinds.contains(&component.kind()).then_some(component)
+}
+
+fn next_ident<'a>(input: &mut Input<'a>) -> Option<Cow<'a, str>> {
+    let component = next_of(input, &[ComponentKind::Ident])?;
+    Some(unescape_css(component.text()))
+}
+
+fn alias_lookup(table: &[(&'static str, &'static str)], ident: &str) -> Option<&'static str> {
+    let (_, computed) = table
+        .iter()
+        .find(|(input, _)| input.eq_ignore_ascii_case(ident))?;
+    Some(*computed)
+}
+
+#[inline(never)]
+fn parse_number<'a>(
+    min: f32,
+    max: f32,
+    input: &mut Input<'a>,
+    ctx: &ExtCtx<'_>,
+) -> Option<Option<ExtValue>> {
+    let component = input.next_component()?;
+    let (value, is_math) = match component.kind() {
+        ComponentKind::Number => {
+            let raw = f64::from(component.number());
+            (raw.clamp(f64::from(f32::MIN), f64::from(f32::MAX)), false)
+        }
+        ComponentKind::Function => (eval_number(component.text(), ctx.eval, ctx.limits)?, true),
+        _ => return None,
+    };
+    let value = bounded_f32(value, f64::from(min), f64::from(max), is_math)?;
+    Some(Some(ExtValue::Number(value)))
+}
+
+#[inline(never)]
+fn parse_length<'a>(min: f32, input: &mut Input<'a>, ctx: &ExtCtx<'_>) -> Option<Option<ExtValue>> {
+    let component = next_of(
+        input,
+        &[
+            ComponentKind::Dimension,
+            ComponentKind::Number,
+            ComponentKind::Function,
+        ],
+    )?;
+    let is_math = component.kind() == ComponentKind::Function;
+    let CalcLength::Px(px) = parse_length_or_pct_tree(component.text(), ctx.eval, ctx.limits)?
+    else {
+        return None;
+    };
+    let px = bounded_f32(f64::from(px), f64::from(min), f64::INFINITY, is_math)?;
+    Some(Some(ExtValue::Px(px)))
+}
+
+#[inline(never)]
+fn parse_length_pct<'a>(
+    min: f32,
+    input: &mut Input<'a>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<Option<ExtValue>> {
+    let component = next_of(
+        input,
+        &[
+            ComponentKind::Dimension,
+            ComponentKind::Number,
+            ComponentKind::Percentage,
+            ComponentKind::Function,
+        ],
+    )?;
+    let is_math = component.kind() == ComponentKind::Function;
+    let value = match parse_length_or_pct_tree(component.text(), ctx.eval, ctx.limits)? {
+        CalcLength::Px(px) => LengthPct::Px(bounded_f32(
+            f64::from(px),
+            f64::from(min),
+            f64::INFINITY,
+            is_math,
+        )?),
+        CalcLength::Pct(pct) => LengthPct::Pct(bounded_f32(
+            f64::from(pct),
+            f64::from(min),
+            f64::INFINITY,
+            is_math,
+        )?),
+        CalcLength::Calc { px, pct } => {
+            if !px.is_finite() || !pct.is_finite() {
+                return None;
+            }
+            LengthPct::Calc { px, pct }
+        }
+        CalcLength::Expr(node) => {
+            let node = if min == 0.0 {
+                node.non_negative()
+            } else {
+                node
+            };
+            LengthPct::Expr(pool.intern_calc_expr(node))
+        }
+    };
+    Some(Some(ExtValue::LengthPct(value)))
+}
+
+#[inline(never)]
+fn parse_seq<'a>(
+    sep: Sep,
+    items: &'static [Syntax],
+    input: &mut Input<'a>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+    depth: u16,
+) -> Option<Option<ExtValue>> {
+    let mut values = Vec::new();
+    for item in items.iter() {
+        let before_sep = input.save();
+        if !values.is_empty() && !consume_sep(input, sep) {
+            return None;
+        }
+        match parse_node(item, input, pool, ctx, depth + 1) {
+            Some(Some(value)) => values.push(value),
+            other => {
+                input.restore(before_sep);
+                other.as_ref()?;
+            }
+        }
+    }
+    Some(Some(ExtValue::List {
+        sep,
+        items: values.into_boxed_slice(),
+    }))
+}
+
+#[inline(never)]
+fn parse_any_order<'a>(
+    alternatives: &'static [Syntax],
+    input: &mut Input<'a>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+    depth: u16,
+) -> Option<Option<ExtValue>> {
+    let mut used = vec![false; alternatives.len()];
+    let mut values: Vec<Option<ExtValue>> = vec![None; alternatives.len()];
+    let mut count = 0usize;
+    loop {
+        let mark = input.save();
+        if input.peek().is_none() {
+            break;
+        }
+        let mut matched = false;
+        for (index, alternative) in alternatives.iter().enumerate() {
+            if used[index] {
+                continue;
+            }
+            input.restore(mark);
+            match parse_node(alternative, input, pool, ctx, depth + 1) {
+                Some(Some(value)) if input.save() != mark => {
+                    used[index] = true;
+                    values[index] = Some(value);
+                    count += 1;
+                    matched = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if !matched {
+            input.restore(mark);
+            break;
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let items = values.into_iter().flatten().collect::<Vec<_>>();
+    Some(Some(ExtValue::List {
+        sep: Sep::Space,
+        items: items.into_boxed_slice(),
+    }))
+}
+
+#[inline(never)]
+fn parse_repeat<'a>(
+    item: &'static Syntax,
+    sep: Sep,
+    bounds: (usize, usize),
+    input: &mut Input<'a>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+    depth: u16,
+) -> Option<Option<ExtValue>> {
+    let (min, max) = bounds;
+    let mut values = Vec::new();
+    while values.len() < max {
+        let before_sep = input.save();
+        if !values.is_empty() && !consume_sep(input, sep) {
+            break;
+        }
+        let before_item = input.save();
+        match parse_node(item, input, pool, ctx, depth + 1) {
+            Some(Some(value)) if input.save() != before_item => values.push(value),
+            _ => {
+                input.restore(before_sep);
+                break;
+            }
+        }
+    }
+    if values.len() < min {
+        return None;
+    }
+    Some(Some(ExtValue::List {
+        sep,
+        items: values.into_boxed_slice(),
+    }))
+}
+
+#[inline(never)]
+fn parse_func<'a>(
+    name: &'static str,
+    args: &'static Syntax,
+    input: &mut Input<'a>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+    depth: u16,
+) -> Option<Option<ExtValue>> {
+    let component = next_of(input, &[ComponentKind::Function])?;
+    let actual = unescape_css(component.name());
+    if !actual.eq_ignore_ascii_case(name) {
+        return None;
+    }
+    let mut inner = input.enter(component)?;
+    let value = parse_node(args, &mut inner, pool, ctx, depth + 1)??;
+    if inner.peek().is_some() {
+        return None;
+    }
+    Some(Some(ExtValue::Func {
+        name,
+        args: Box::new(value),
+    }))
+}
+
 fn parse_node<'a>(
     syntax: &'static Syntax,
     input: &mut Input<'a>,
@@ -417,11 +663,7 @@ fn parse_node<'a>(
     }
     match syntax {
         Syntax::Keywords(table) => {
-            let component = input.next_component()?;
-            if component.kind() != ComponentKind::Ident {
-                return None;
-            }
-            let ident = unescape_css(component.text());
+            let ident = next_ident(input)?;
             let keyword = table
                 .iter()
                 .copied()
@@ -429,34 +671,20 @@ fn parse_node<'a>(
             Some(Some(ExtValue::Keyword(keyword)))
         }
         Syntax::Alias(table) => {
-            let component = input.next_component()?;
-            if component.kind() != ComponentKind::Ident {
-                return None;
-            }
-            let ident = unescape_css(component.text());
-            let (_, computed) = table
-                .iter()
-                .find(|(input, _)| input.eq_ignore_ascii_case(&ident))?;
-            Some(Some(ExtValue::Keyword(computed)))
+            let ident = next_ident(input)?;
+            Some(Some(ExtValue::Keyword(alias_lookup(table, &ident)?)))
         }
         Syntax::AxisAliases {
             horizontal,
             vertical,
         } => {
-            let component = input.next_component()?;
-            if component.kind() != ComponentKind::Ident {
-                return None;
-            }
-            let ident = unescape_css(component.text());
+            let ident = next_ident(input)?;
             let table = if matches!(ctx.writing_mode, WritingMode::HorizontalTb) {
                 *horizontal
             } else {
                 *vertical
             };
-            let (_, computed) = table
-                .iter()
-                .find(|(input, _)| input.eq_ignore_ascii_case(&ident))?;
-            Some(Some(ExtValue::Keyword(computed)))
+            Some(Some(ExtValue::Keyword(alias_lookup(table, &ident)?)))
         }
         Syntax::Integer { min, max } => {
             let component = input.next_component()?;
@@ -474,31 +702,7 @@ fn parse_node<'a>(
             let value = bounded(value, f64::from(*min), f64::from(*max), is_math)? as i32;
             Some(Some(ExtValue::Integer(value)))
         }
-        Syntax::Number { min, max } => {
-            let component = input.next_component()?;
-            let (value, is_math) = match component.kind() {
-                ComponentKind::Number => {
-                    let raw = f64::from(component.number());
-                    let value = if raw == f64::INFINITY {
-                        f64::from(f32::MAX)
-                    } else if raw == f64::NEG_INFINITY {
-                        f64::from(f32::MIN)
-                    } else {
-                        raw
-                    };
-                    (value, false)
-                }
-                ComponentKind::Function => {
-                    (eval_number(component.text(), ctx.eval, ctx.limits)?, true)
-                }
-                _ => return None,
-            };
-            let value = bounded(value, f64::from(*min), f64::from(*max), is_math)? as f32;
-            if !value.is_finite() {
-                return None;
-            }
-            Some(Some(ExtValue::Number(value)))
-        }
+        Syntax::Number { min, max } => parse_number(*min, *max, input, ctx),
         Syntax::Percent { min } => {
             let component = input.next_component()?;
             let (value, is_math) = match component.kind() {
@@ -511,97 +715,18 @@ fn parse_node<'a>(
                 }
                 _ => return None,
             };
-            let value = bounded(value, f64::from(*min), f64::INFINITY, is_math)? as f32;
-            if !value.is_finite() {
-                return None;
-            }
+            let value = bounded_f32(value, f64::from(*min), f64::INFINITY, is_math)?;
             Some(Some(ExtValue::Percent(value)))
         }
-        Syntax::Length { min } => {
-            let component = input.next_component()?;
-            if !matches!(
-                component.kind(),
-                ComponentKind::Dimension | ComponentKind::Number | ComponentKind::Function
-            ) {
-                return None;
-            }
-            let is_math = component.kind() == ComponentKind::Function;
-            let CalcLength::Px(px) =
-                parse_length_or_pct_tree(component.text(), ctx.eval, ctx.limits)?
-            else {
-                return None;
-            };
-            let px = bounded(f64::from(px), f64::from(*min), f64::INFINITY, is_math)? as f32;
-            if !px.is_finite() {
-                return None;
-            }
-            Some(Some(ExtValue::Px(px)))
-        }
-        Syntax::LengthPct { min } => {
-            let component = input.next_component()?;
-            if !matches!(
-                component.kind(),
-                ComponentKind::Dimension
-                    | ComponentKind::Number
-                    | ComponentKind::Percentage
-                    | ComponentKind::Function
-            ) {
-                return None;
-            }
-            let is_math = component.kind() == ComponentKind::Function;
-            let value = match parse_length_or_pct_tree(component.text(), ctx.eval, ctx.limits)? {
-                CalcLength::Px(px) => {
-                    let px =
-                        bounded(f64::from(px), f64::from(*min), f64::INFINITY, is_math)? as f32;
-                    if !px.is_finite() {
-                        return None;
-                    }
-                    LengthPct::Px(px)
-                }
-                CalcLength::Pct(pct) => {
-                    let pct =
-                        bounded(f64::from(pct), f64::from(*min), f64::INFINITY, is_math)? as f32;
-                    if !pct.is_finite() {
-                        return None;
-                    }
-                    LengthPct::Pct(pct)
-                }
-                CalcLength::Calc { px, pct } => {
-                    if !px.is_finite() || !pct.is_finite() {
-                        return None;
-                    }
-                    LengthPct::Calc { px, pct }
-                }
-                CalcLength::Expr(node) => {
-                    let node = if *min == 0.0 {
-                        node.non_negative()
-                    } else {
-                        node
-                    };
-                    LengthPct::Expr(pool.intern_calc_expr(node))
-                }
-            };
-            Some(Some(ExtValue::LengthPct(value)))
-        }
+        Syntax::Length { min } => parse_length(*min, input, ctx),
+        Syntax::LengthPct { min } => parse_length_pct(*min, input, pool, ctx),
         Syntax::Angle => {
-            let component = input.next_component()?;
-            if !matches!(
-                component.kind(),
-                ComponentKind::Dimension | ComponentKind::Function
-            ) {
-                return None;
-            }
+            let component = next_of(input, &[ComponentKind::Dimension, ComponentKind::Function])?;
             let degrees = eval_angle(component.text(), ctx.eval, ctx.limits)? as f32;
             Some(Some(ExtValue::Angle(degrees)))
         }
         Syntax::Time { min } => {
-            let component = input.next_component()?;
-            if !matches!(
-                component.kind(),
-                ComponentKind::Dimension | ComponentKind::Function
-            ) {
-                return None;
-            }
+            let component = next_of(input, &[ComponentKind::Dimension, ComponentKind::Function])?;
             let is_math = component.kind() == ComponentKind::Function;
             let seconds = eval_time(component.text(), ctx.eval, ctx.limits)?;
             let seconds =
@@ -609,24 +734,26 @@ fn parse_node<'a>(
             Some(Some(ExtValue::Time(seconds)))
         }
         Syntax::Color => {
-            let component = input.next_component()?;
-            if !matches!(
-                component.kind(),
-                ComponentKind::Ident | ComponentKind::Hash | ComponentKind::Function
-            ) {
-                return None;
-            }
+            let component = next_of(
+                input,
+                &[
+                    ComponentKind::Ident,
+                    ComponentKind::Hash,
+                    ComponentKind::Function,
+                ],
+            )?;
             let color = parse_ext_color(component.text(), ctx.dark_mode, ctx.eval, ctx.limits)?;
             Some(Some(ExtValue::Color(color)))
         }
         Syntax::Image => {
-            let component = input.next_component()?;
-            if !matches!(
-                component.kind(),
-                ComponentKind::Ident | ComponentKind::Url | ComponentKind::Function
-            ) {
-                return None;
-            }
+            let component = next_of(
+                input,
+                &[
+                    ComponentKind::Ident,
+                    ComponentKind::Url,
+                    ComponentKind::Function,
+                ],
+            )?;
             let images =
                 parse_background_images(component.text(), ctx.eval, ctx.dark_mode, ctx.limits)?;
             if images.len() != 1 {
@@ -635,95 +762,23 @@ fn parse_node<'a>(
             Some(Some(ExtValue::Image(Box::new(images.into_iter().next()?))))
         }
         Syntax::Url => {
-            let component = input.next_component()?;
-            if !matches!(
-                component.kind(),
-                ComponentKind::Url | ComponentKind::Function
-            ) {
-                return None;
-            }
+            let component = next_of(input, &[ComponentKind::Url, ComponentKind::Function])?;
             Some(Some(ExtValue::Url(parse_url_text(component.text())?)))
         }
         Syntax::Str => {
-            let component = input.next_component()?;
-            if component.kind() != ComponentKind::String {
-                return None;
-            }
+            let component = next_of(input, &[ComponentKind::String])?;
             Some(Some(ExtValue::Str(parse_string_text(component.text())?)))
         }
         Syntax::Ident { not } => {
-            let component = input.next_component()?;
-            if component.kind() != ComponentKind::Ident {
-                return None;
-            }
-            let ident = unescape_css(component.text());
+            let ident = next_ident(input)?;
             if is_reserved_ident(&ident) || not.iter().any(|name| name.eq_ignore_ascii_case(&ident))
             {
                 return None;
             }
             Some(Some(ExtValue::Ident(ident.into_owned().into_boxed_str())))
         }
-        Syntax::Seq(sep, items) => {
-            let mut values = Vec::new();
-            for item in items.iter() {
-                let before_sep = input.save();
-                if !values.is_empty() && !consume_sep(input, *sep) {
-                    return None;
-                }
-                match parse_node(item, input, pool, ctx, depth + 1) {
-                    Some(Some(value)) => values.push(value),
-                    Some(None) => input.restore(before_sep),
-                    None => {
-                        input.restore(before_sep);
-                        return None;
-                    }
-                }
-            }
-            Some(Some(ExtValue::List {
-                sep: *sep,
-                items: values.into_boxed_slice(),
-            }))
-        }
-        Syntax::AnyOrder(alternatives) => {
-            let mut used = vec![false; alternatives.len()];
-            let mut values: Vec<Option<ExtValue>> = vec![None; alternatives.len()];
-            let mut count = 0usize;
-            loop {
-                let mark = input.save();
-                if input.peek().is_none() {
-                    break;
-                }
-                let mut matched = false;
-                for (index, alternative) in alternatives.iter().enumerate() {
-                    if used[index] {
-                        continue;
-                    }
-                    input.restore(mark);
-                    match parse_node(alternative, input, pool, ctx, depth + 1) {
-                        Some(Some(value)) if input.save() != mark => {
-                            used[index] = true;
-                            values[index] = Some(value);
-                            count += 1;
-                            matched = true;
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                if !matched {
-                    input.restore(mark);
-                    break;
-                }
-            }
-            if count == 0 {
-                return None;
-            }
-            let items = values.into_iter().flatten().collect::<Vec<_>>();
-            Some(Some(ExtValue::List {
-                sep: Sep::Space,
-                items: items.into_boxed_slice(),
-            }))
-        }
+        Syntax::Seq(sep, items) => parse_seq(*sep, items, input, pool, ctx, depth),
+        Syntax::AnyOrder(alternatives) => parse_any_order(alternatives, input, pool, ctx, depth),
         Syntax::OneOf(alternatives) => {
             let mark = input.save();
             for alternative in alternatives.iter() {
@@ -737,74 +792,30 @@ fn parse_node<'a>(
         }
         Syntax::Opt(inner) => {
             let mark = input.save();
-            match parse_node(inner, input, pool, ctx, depth + 1) {
-                Some(result) => Some(result),
-                None => {
-                    input.restore(mark);
-                    Some(None)
-                }
+            let result = parse_node(inner, input, pool, ctx, depth + 1);
+            if result.is_none() {
+                input.restore(mark);
             }
+            Some(result.flatten())
         }
         Syntax::Repeat {
             item,
             sep,
             min,
             max,
-        } => {
-            let mut values = Vec::new();
-            while values.len() < *max {
-                let before_sep = input.save();
-                if !values.is_empty() && !consume_sep(input, *sep) {
-                    break;
-                }
-                let before_item = input.save();
-                match parse_node(item, input, pool, ctx, depth + 1) {
-                    Some(Some(value)) if input.save() != before_item => values.push(value),
-                    Some(Some(_)) | Some(None) | None => {
-                        input.restore(before_sep);
-                        break;
-                    }
-                }
-            }
-            if values.len() < *min {
-                return None;
-            }
-            Some(Some(ExtValue::List {
-                sep: *sep,
-                items: values.into_boxed_slice(),
-            }))
-        }
-        Syntax::Func(name, args) => {
-            let component = input.next_component()?;
-            if component.kind() != ComponentKind::Function {
-                return None;
-            }
-            let actual = unescape_css(component.name());
-            if !actual.eq_ignore_ascii_case(name) {
-                return None;
-            }
-            let mut inner = input.enter(component)?;
-            let value = parse_node(args, &mut inner, pool, ctx, depth + 1)??;
-            if inner.peek().is_some() {
-                return None;
-            }
-            Some(Some(ExtValue::Func {
-                name,
-                args: Box::new(value),
-            }))
-        }
+        } => parse_repeat(item, *sep, (*min, *max), input, pool, ctx, depth),
+        Syntax::Func(name, args) => parse_func(name, args, input, pool, ctx, depth),
         Syntax::Map(inner, rewrite) => {
             let mark = input.save();
-            match parse_node(inner, input, pool, ctx, depth + 1) {
-                Some(Some(value)) => match (*rewrite)(value) {
+            match parse_node(inner, input, pool, ctx, depth + 1)? {
+                Some(value) => match (*rewrite)(value) {
                     Some(value) => Some(Some(value)),
                     None => {
                         input.restore(mark);
                         None
                     }
                 },
-                Some(None) => Some(None),
-                None => None,
+                None => Some(None),
             }
         }
         Syntax::Custom(custom) => {

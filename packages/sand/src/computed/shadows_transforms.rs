@@ -62,6 +62,7 @@ pub enum TransformOp {
     Perspective(f32),
 }
 
+#[inline(never)]
 fn parse_length_pct_arg(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<LengthPct> {
     Some(
         match parse_length_or_pct(input.trim_ascii(), ctx, limits)? {
@@ -82,6 +83,7 @@ fn finite_f32(value: f64) -> Option<f32> {
     narrowed.is_finite().then_some(narrowed)
 }
 
+#[inline(never)]
 fn parse_number_arg(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> {
     let s = input.trim_ascii();
     if s.contains('(') {
@@ -90,6 +92,7 @@ fn parse_number_arg(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Opt
     parse_finite(s)
 }
 
+#[inline(never)]
 fn parse_scale_factor(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> {
     let s = input.trim_ascii();
     if s.contains('(') {
@@ -105,6 +108,7 @@ fn parse_scale_factor(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> O
     parse_finite(number).map(|value| value * scale)
 }
 
+#[inline(never)]
 fn exact_args<'a, const N: usize>(args: &'a str, limits: &StyleLimits) -> Option<[&'a str; N]> {
     let parts = split_tokens(args, Sep::Comma, limits, true)?;
     if parts.len() != N {
@@ -117,6 +121,7 @@ fn exact_args<'a, const N: usize>(args: &'a str, limits: &StyleLimits) -> Option
     Some(out)
 }
 
+#[inline(never)]
 fn pair_args<'a>(args: &'a str, limits: &StyleLimits) -> Option<(&'a str, Option<&'a str>)> {
     let parts = split_tokens(args, Sep::Comma, limits, true)?;
     match parts.as_slice() {
@@ -126,6 +131,7 @@ fn pair_args<'a>(args: &'a str, limits: &StyleLimits) -> Option<(&'a str, Option
     }
 }
 
+#[inline(never)]
 fn parse_matrix<const N: usize>(
     args: &str,
     ctx: &EvalContext,
@@ -139,6 +145,7 @@ fn parse_matrix<const N: usize>(
     Some(matrix)
 }
 
+#[inline(never)]
 fn parse_scale3(args: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<(f32, f32, f32)> {
     let [x, y, z] = exact_args::<3>(args, limits)?;
     Some((
@@ -309,48 +316,35 @@ const TRANSFORM_NAMES: [&str; 21] = [
     "perspective",
 ];
 
-fn canonical_transform(name: &str) -> Option<&'static str> {
-    TRANSFORM_NAMES
-        .into_iter()
-        .find(|option| name.eq_ignore_ascii_case(option))
-}
-
-#[rustfmt::skip]
-fn single_transform(name: &str, args: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<TransformOp> {
-    type Maker = fn(f32) -> TransformOp;
-    type LengthMaker = fn(LengthPct) -> TransformOp;
+fn single_transform(
+    canonical: &str,
+    args: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+) -> Option<TransformOp> {
     let arg = single_arg(args)?;
-    let angle: [(&str, Maker); 6] = [
-        ("rotate", TransformOp::Rotate), ("rotatex", TransformOp::RotateX),
-        ("rotatey", TransformOp::RotateY), ("rotatez", TransformOp::RotateZ),
-        ("skewx", TransformOp::SkewX), ("skewy", TransformOp::SkewY),
-    ];
-    if let Some(&(_, make)) = angle.iter().find(|entry| name.eq_ignore_ascii_case(entry.0)) {
-        return Some(make(parse_angle_deg(arg, ctx, limits)?));
-    }
-    let scale: [(&str, Maker); 3] = [
-        ("scalex", TransformOp::ScaleX), ("scaley", TransformOp::ScaleY), ("scalez", TransformOp::ScaleZ),
-    ];
-    if let Some(&(_, make)) = scale.iter().find(|entry| name.eq_ignore_ascii_case(entry.0)) {
-        return Some(make(parse_scale_factor(arg, ctx, limits)?));
-    }
-    let length: [(&str, LengthMaker); 2] = [
-        ("translatex", TransformOp::TranslateX), ("translatey", TransformOp::TranslateY),
-    ];
-    if let Some(&(_, make)) = length.iter().find(|entry| name.eq_ignore_ascii_case(entry.0)) {
-        return Some(make(parse_length_pct_arg(arg, ctx, limits)?));
-    }
-    if name.eq_ignore_ascii_case("translatez") {
-        return Some(TransformOp::TranslateZ(parse_px_length(arg, ctx, limits)?));
-    }
-    None
+    Some(match canonical {
+        "rotate" => TransformOp::Rotate(parse_angle_deg(arg, ctx, limits)?),
+        "rotatex" => TransformOp::RotateX(parse_angle_deg(arg, ctx, limits)?),
+        "rotatey" => TransformOp::RotateY(parse_angle_deg(arg, ctx, limits)?),
+        "rotatez" => TransformOp::RotateZ(parse_angle_deg(arg, ctx, limits)?),
+        "skewx" => TransformOp::SkewX(parse_angle_deg(arg, ctx, limits)?),
+        "skewy" => TransformOp::SkewY(parse_angle_deg(arg, ctx, limits)?),
+        "scalex" => TransformOp::ScaleX(parse_scale_factor(arg, ctx, limits)?),
+        "scaley" => TransformOp::ScaleY(parse_scale_factor(arg, ctx, limits)?),
+        "scalez" => TransformOp::ScaleZ(parse_scale_factor(arg, ctx, limits)?),
+        "translatex" => TransformOp::TranslateX(parse_length_pct_arg(arg, ctx, limits)?),
+        "translatey" => TransformOp::TranslateY(parse_length_pct_arg(arg, ctx, limits)?),
+        "translatez" => TransformOp::TranslateZ(parse_px_length(arg, ctx, limits)?),
+        _ => return None,
+    })
 }
 
 #[rustfmt::skip]
 #[cold]
 #[inline(never)]
 fn parse_transform_op(name: &str, args: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<TransformOp> {
-    let canonical = canonical_transform(name)?;
+    let canonical = TRANSFORM_NAMES.into_iter().find(|option| name.eq_ignore_ascii_case(option))?;
     match canonical {
         "translate" => {
             let (x, y) = pair_args(args, limits)?;
@@ -384,7 +378,7 @@ fn parse_transform_op(name: &str, args: &str, ctx: &EvalContext, limits: &StyleL
             if arg.eq_ignore_ascii_case("none") { return Some(TransformOp::Perspective(f32::INFINITY)); }
             Some(TransformOp::Perspective(parse_px_nonneg(arg, ctx, limits)?))
         }
-        _ => single_transform(name, args, ctx, limits),
+        _ => single_transform(canonical, args, ctx, limits),
     }
 }
 

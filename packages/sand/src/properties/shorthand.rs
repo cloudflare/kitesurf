@@ -12,6 +12,7 @@ use super::{
 };
 use crate::cascade::apply::longhand_accepts;
 use crate::computed::grid::{self, GridLine, GridTrackList, TrackListItem};
+use crate::computed::shapes::{split_tokens, Sep};
 use crate::limits::StyleLimits;
 use crate::values::EvalContext;
 
@@ -168,6 +169,62 @@ fn push_decls(out: &mut Vec<ExpandedDecl>, items: &[(PropertyId, &str)]) {
     }
 }
 
+#[inline(never)]
+fn push_joined<S: AsRef<str>>(out: &mut Vec<ExpandedDecl>, property: PropertyId, parts: &[S]) {
+    let mut value = String::new();
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            value.push_str(", ");
+        }
+        value.push_str(part.as_ref());
+    }
+    out.push(ExpandedDecl { property, value });
+}
+
+/// Push one declaration per property, joining that property across all layers.
+#[inline(never)]
+fn push_layers<const N: usize, S: AsRef<str>>(
+    out: &mut Vec<ExpandedDecl>,
+    layers: &[[S; N]],
+    props: [PropertyId; N],
+) {
+    out.reserve(N);
+    for (i, &property) in props.iter().enumerate() {
+        let mut value = String::new();
+        for (j, layer) in layers.iter().enumerate() {
+            if j > 0 {
+                value.push_str(", ");
+            }
+            value.push_str(layer[i].as_ref());
+        }
+        out.push(ExpandedDecl { property, value });
+    }
+}
+
+/// Join two tokens with a single space.
+#[inline(never)]
+fn join2(a: &str, b: &str) -> String {
+    let mut out = String::with_capacity(a.len() + b.len() + 1);
+    out.push_str(a);
+    out.push(' ');
+    out.push_str(b);
+    out
+}
+
+#[inline(never)]
+fn ws_tokens<'a>(layer: &'a str, limits: &StyleLimits) -> Option<smallvec::SmallVec<[&'a str; 4]>> {
+    split_tokens(layer, Sep::Whitespace, limits, false)
+}
+
+#[inline(never)]
+fn comma_layers<'a>(
+    joined: &'a str,
+    limits: &StyleLimits,
+) -> Option<smallvec::SmallVec<[&'a str; 4]>> {
+    let layers = split_tokens(joined, Sep::Comma, limits, false)?;
+    (!layers.is_empty()).then_some(layers)
+}
+
 /// True when a trimmed value has the length and first byte of a CSS-wide keyword.
 fn css_wide_candidate(trimmed: &str) -> bool {
     let Some(&first) = trimmed.as_bytes().first() else {
@@ -306,92 +363,18 @@ pub fn shorthand_longhands(name: &str) -> Option<(&'static str, &'static [Proper
 }
 
 fn box_sides_props(shorthand: ShorthandId) -> [PropertyId; 4] {
-    match shorthand {
-        Margin => [MarginTop, MarginRight, MarginBottom, MarginLeft],
-        Padding => [PaddingTop, PaddingRight, PaddingBottom, PaddingLeft],
-        Inset => [Top, Right, Bottom, Left],
-        BorderWidth => [
-            BorderTopWidth,
-            BorderRightWidth,
-            BorderBottomWidth,
-            BorderLeftWidth,
-        ],
-        BorderStyle => [
-            BorderTopStyle,
-            BorderRightStyle,
-            BorderBottomStyle,
-            BorderLeftStyle,
-        ],
-        CornerShape => [
-            CornerTopLeftShape,
-            CornerTopRightShape,
-            CornerBottomRightShape,
-            CornerBottomLeftShape,
-        ],
-        _ => [
-            BorderTopColor,
-            BorderRightColor,
-            BorderBottomColor,
-            BorderLeftColor,
-        ],
-    }
+    let s = longhands_for(shorthand);
+    [s[0], s[1], s[2], s[3]]
 }
 
 fn border_side_props(shorthand: ShorthandId) -> [PropertyId; 3] {
-    match shorthand {
-        BorderTop => [BorderTopWidth, BorderTopStyle, BorderTopColor],
-        BorderRight => [BorderRightWidth, BorderRightStyle, BorderRightColor],
-        BorderBottom => [BorderBottomWidth, BorderBottomStyle, BorderBottomColor],
-        BorderLeft => [BorderLeftWidth, BorderLeftStyle, BorderLeftColor],
-        Outline => [OutlineWidth, OutlineStyle, OutlineColor],
-        ColumnRule => [ColumnRuleWidth, ColumnRuleStyle, ColumnRuleColor],
-        BorderBlockStart => [
-            BorderBlockStartWidth,
-            BorderBlockStartStyle,
-            BorderBlockStartColor,
-        ],
-        BorderBlockEnd => [
-            BorderBlockEndWidth,
-            BorderBlockEndStyle,
-            BorderBlockEndColor,
-        ],
-        BorderInlineStart => [
-            BorderInlineStartWidth,
-            BorderInlineStartStyle,
-            BorderInlineStartColor,
-        ],
-        _ => [
-            BorderInlineEndWidth,
-            BorderInlineEndStyle,
-            BorderInlineEndColor,
-        ],
-    }
+    let s = longhands_for(shorthand);
+    [s[0], s[1], s[2]]
 }
 
 fn place_props(shorthand: ShorthandId) -> (PropertyId, PropertyId) {
-    match shorthand {
-        MarginBlock => (MarginBlockStart, MarginBlockEnd),
-        MarginInline => (MarginInlineStart, MarginInlineEnd),
-        PaddingBlock => (PaddingBlockStart, PaddingBlockEnd),
-        PaddingInline => (PaddingInlineStart, PaddingInlineEnd),
-        InsetBlock => (InsetBlockStart, InsetBlockEnd),
-        InsetInline => (InsetInlineStart, InsetInlineEnd),
-        BorderBlockWidth => (BorderBlockStartWidth, BorderBlockEndWidth),
-        BorderInlineWidth => (BorderInlineStartWidth, BorderInlineEndWidth),
-        BorderBlockStyle => (BorderBlockStartStyle, BorderBlockEndStyle),
-        BorderInlineStyle => (BorderInlineStartStyle, BorderInlineEndStyle),
-        BorderBlockColor => (BorderBlockStartColor, BorderBlockEndColor),
-        OverscrollBehavior => (OverscrollBehaviorX, OverscrollBehaviorY),
-        CornerTopShape => (CornerTopLeftShape, CornerTopRightShape),
-        CornerRightShape => (CornerTopRightShape, CornerBottomRightShape),
-        CornerBottomShape => (CornerBottomRightShape, CornerBottomLeftShape),
-        CornerLeftShape => (CornerBottomLeftShape, CornerTopLeftShape),
-        CornerBlockStartShape => (CornerStartStartShape, CornerStartEndShape),
-        CornerBlockEndShape => (CornerEndStartShape, CornerEndEndShape),
-        CornerInlineStartShape => (CornerStartStartShape, CornerEndStartShape),
-        CornerInlineEndShape => (CornerStartEndShape, CornerEndEndShape),
-        _ => (BorderInlineStartColor, BorderInlineEndColor),
-    }
+    let s = longhands_for(shorthand);
+    (s[0], s[1])
 }
 
 fn expand_tokens(
@@ -409,11 +392,7 @@ fn expand_tokens(
             expand_border_side(tokens, border_side_props(shorthand), limits, out)
         }
         PlaceContent | PlaceItems | PlaceSelf => {
-            let (align, justify) = match shorthand {
-                PlaceContent => (AlignContent, JustifyContent),
-                PlaceItems => (AlignItems, JustifyItems),
-                _ => (AlignSelf, JustifySelf),
-            };
+            let (align, justify) = place_props(shorthand);
             expand_place_align(tokens, align, justify, limits, out)
         }
         MarginBlock
@@ -471,29 +450,16 @@ fn expand_tokens(
         Transition => expand_transition(tokens, limits, out),
         Animation => expand_animation(tokens, limits, out),
         Columns => expand_columns(tokens, limits, out),
-        BorderTopRadius => {
-            expand_two_corner_radius(tokens, BorderTopLeftRadius, BorderTopRightRadius, out)
-        }
-        BorderRightRadius => {
-            expand_two_corner_radius(tokens, BorderTopRightRadius, BorderBottomRightRadius, out)
-        }
-        BorderBottomRadius => {
-            expand_two_corner_radius(tokens, BorderBottomLeftRadius, BorderBottomRightRadius, out)
-        }
-        BorderLeftRadius => {
-            expand_two_corner_radius(tokens, BorderTopLeftRadius, BorderBottomLeftRadius, out)
-        }
-        BorderBlockStartRadius => {
-            expand_two_corner_radius(tokens, BorderStartStartRadius, BorderStartEndRadius, out)
-        }
-        BorderBlockEndRadius => {
-            expand_two_corner_radius(tokens, BorderEndStartRadius, BorderEndEndRadius, out)
-        }
-        BorderInlineStartRadius => {
-            expand_two_corner_radius(tokens, BorderStartStartRadius, BorderEndStartRadius, out)
-        }
-        BorderInlineEndRadius => {
-            expand_two_corner_radius(tokens, BorderStartEndRadius, BorderEndEndRadius, out)
+        BorderTopRadius
+        | BorderRightRadius
+        | BorderBottomRadius
+        | BorderLeftRadius
+        | BorderBlockStartRadius
+        | BorderBlockEndRadius
+        | BorderInlineStartRadius
+        | BorderInlineEndRadius => {
+            let (first, second) = place_props(shorthand);
+            expand_two_corner_radius(tokens, first, second, out)
         }
         TextBox => expand_text_box(tokens, limits, out),
         TextEmphasis => expand_text_emphasis(tokens, limits, out),
@@ -787,12 +753,7 @@ fn parse_bg_layer<'a>(
     allow_color: bool,
     limits: &StyleLimits,
 ) -> Option<(Option<&'a str>, &'a str)> {
-    let ltoks = crate::computed::shapes::split_tokens(
-        layer,
-        crate::computed::shapes::Sep::Whitespace,
-        limits,
-        false,
-    )?;
+    let ltoks = ws_tokens(layer, limits)?;
     if ltoks.is_empty() {
         return None;
     }
@@ -872,55 +833,44 @@ fn split_pos_layer(
                 None
             }
         }
-        3 if allow_three => {
-            let (a, b, c) = (toks[0], toks[1], toks[2]);
-            if is_pos_x_kw(a) && is_pos_y_kw(c) && !is_pos_x_kw(b) && !is_pos_y_kw(b) {
-                Some((format!("{a} {b}"), c.to_owned()))
-            } else if is_pos_y_kw(a) && is_pos_x_kw(c) && !is_pos_x_kw(b) && !is_pos_y_kw(b) {
-                Some((c.to_owned(), format!("{a} {b}")))
-            } else if is_pos_x_kw(a) && is_pos_y_kw(b) && !is_pos_x_kw(c) && !is_pos_y_kw(c) {
-                Some((a.to_owned(), format!("{b} {c}")))
-            } else if is_pos_y_kw(a) && is_pos_x_kw(b) && !is_pos_x_kw(c) && !is_pos_y_kw(c) {
-                Some((format!("{b} {c}"), a.to_owned()))
-            } else if a.eq_ignore_ascii_case("center")
-                && is_pos_x_kw(b)
-                && !is_pos_x_kw(c)
-                && !is_pos_y_kw(c)
-            {
-                Some((format!("{b} {c}"), "center".to_owned()))
-            } else if a.eq_ignore_ascii_case("center")
-                && is_pos_y_kw(b)
-                && !is_pos_x_kw(c)
-                && !is_pos_y_kw(c)
-            {
-                Some(("center".to_owned(), format!("{b} {c}")))
-            } else if is_pos_x_kw(a)
-                && !is_pos_x_kw(b)
-                && !is_pos_y_kw(b)
-                && c.eq_ignore_ascii_case("center")
-            {
-                Some((format!("{a} {b}"), "center".to_owned()))
-            } else if is_pos_y_kw(a)
-                && !is_pos_x_kw(b)
-                && !is_pos_y_kw(b)
-                && c.eq_ignore_ascii_case("center")
-            {
-                Some(("center".to_owned(), format!("{a} {b}")))
-            } else {
-                None
-            }
-        }
+        3 if allow_three => split_pos_three(toks[0], toks[1], toks[2]),
         4 => {
             let (a, b, c, d) = (toks[0], toks[1], toks[2], toks[3]);
             if is_pos_x_kw(a) && is_pos_y_kw(c) {
-                Some((format!("{a} {b}"), format!("{c} {d}")))
+                Some((join2(a, b), join2(c, d)))
             } else if is_pos_y_kw(a) && is_pos_x_kw(c) {
-                Some((format!("{c} {d}"), format!("{a} {b}")))
+                Some((join2(c, d), join2(a, b)))
             } else {
                 None
             }
         }
         _ => None,
+    }
+}
+
+fn split_pos_three(a: &str, b: &str, c: &str) -> Option<(String, String)> {
+    let plain_b = !is_pos_x_kw(b) && !is_pos_y_kw(b);
+    let plain_c = !is_pos_x_kw(c) && !is_pos_y_kw(c);
+    let center_a = a.eq_ignore_ascii_case("center");
+    let center_c = c.eq_ignore_ascii_case("center");
+    if is_pos_x_kw(a) && is_pos_y_kw(c) && plain_b {
+        Some((join2(a, b), c.to_owned()))
+    } else if is_pos_y_kw(a) && is_pos_x_kw(c) && plain_b {
+        Some((c.to_owned(), join2(a, b)))
+    } else if is_pos_x_kw(a) && is_pos_y_kw(b) && plain_c {
+        Some((a.to_owned(), join2(b, c)))
+    } else if is_pos_y_kw(a) && is_pos_x_kw(b) && plain_c {
+        Some((join2(b, c), a.to_owned()))
+    } else if center_a && is_pos_x_kw(b) && plain_c {
+        Some((join2(b, c), "center".to_owned()))
+    } else if center_a && is_pos_y_kw(b) && plain_c {
+        Some(("center".to_owned(), join2(b, c)))
+    } else if is_pos_x_kw(a) && plain_b && center_c {
+        Some((join2(a, b), "center".to_owned()))
+    } else if is_pos_y_kw(a) && plain_b && center_c {
+        Some(("center".to_owned(), join2(a, b)))
+    } else {
+        None
     }
 }
 
@@ -934,26 +884,13 @@ fn expand_pos_shorthand(
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
     let joined = tokens.join(" ");
-    let layers = crate::computed::shapes::split_tokens(
-        &joined,
-        crate::computed::shapes::Sep::Comma,
-        limits,
-        false,
-    )?;
-    if layers.is_empty() {
-        return None;
-    }
+    let layers = comma_layers(&joined, limits)?;
     let (mut xs, mut ys) = (
         Vec::with_capacity(layers.len()),
         Vec::with_capacity(layers.len()),
     );
     for layer in layers {
-        let toks = crate::computed::shapes::split_tokens(
-            layer,
-            crate::computed::shapes::Sep::Whitespace,
-            limits,
-            false,
-        )?;
+        let toks = ws_tokens(layer, limits)?;
         let (x, y) = split_pos_layer(&toks, allow_three, limits)?;
         if !longhand_accepts(prop_x, &x, limits) || !longhand_accepts(prop_y, &y, limits) {
             return None;
@@ -961,7 +898,8 @@ fn expand_pos_shorthand(
         xs.push(x);
         ys.push(y);
     }
-    push_decls(out, &[(prop_x, &xs.join(", ")), (prop_y, &ys.join(", "))]);
+    push_joined(out, prop_x, &xs);
+    push_joined(out, prop_y, &ys);
     Some(())
 }
 
@@ -976,7 +914,7 @@ fn expand_contain_intrinsic_size(
     while i < tokens.len() {
         if tokens[i].eq_ignore_ascii_case("auto") {
             let next = *tokens.get(i + 1)?;
-            items.push(format!("auto {next}"));
+            items.push(join2("auto", next));
             i += 2;
         } else {
             items.push(tokens[i].to_owned());
@@ -1040,21 +978,8 @@ fn expand_position_try(
     Some(())
 }
 
-struct TransLayer<'a> {
-    prop: &'a str,
-    dur: &'a str,
-    timing: &'a str,
-    delay: &'a str,
-    behavior: &'a str,
-}
-
-fn parse_transition_layer<'a>(layer: &'a str, limits: &StyleLimits) -> Option<TransLayer<'a>> {
-    let toks = crate::computed::shapes::split_tokens(
-        layer,
-        crate::computed::shapes::Sep::Whitespace,
-        limits,
-        false,
-    )?;
+fn parse_transition_layer<'a>(layer: &'a str, limits: &StyleLimits) -> Option<[&'a str; 5]> {
+    let toks = ws_tokens(layer, limits)?;
     if toks.is_empty() || toks.len() > 5 {
         return None;
     }
@@ -1074,13 +999,13 @@ fn parse_transition_layer<'a>(layer: &'a str, limits: &StyleLimits) -> Option<Tr
             return None;
         }
     }
-    Some(TransLayer {
-        prop: prop.unwrap_or("all"),
-        dur: dur.unwrap_or("0s"),
-        timing: timing.unwrap_or("ease"),
-        delay: delay.unwrap_or("0s"),
-        behavior: behavior.unwrap_or("normal"),
-    })
+    Some([
+        prop.unwrap_or("all"),
+        dur.unwrap_or("0s"),
+        timing.unwrap_or("ease"),
+        delay.unwrap_or("0s"),
+        behavior.unwrap_or("normal"),
+    ])
 }
 
 #[inline(never)]
@@ -1090,30 +1015,20 @@ fn expand_transition(
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
     let joined = tokens.join(" ");
-    let raw_layers = crate::computed::shapes::split_tokens(
-        &joined,
-        crate::computed::shapes::Sep::Comma,
-        limits,
-        false,
-    )?;
-    if raw_layers.is_empty() {
-        return None;
-    }
+    let raw_layers = comma_layers(&joined, limits)?;
     let mut layers = Vec::with_capacity(raw_layers.len());
     for raw in raw_layers {
         layers.push(parse_transition_layer(raw, limits)?);
     }
-    let join = |f: for<'a> fn(&TransLayer<'a>) -> &'a str| -> String {
-        layers.iter().map(f).collect::<Vec<_>>().join(", ")
-    };
-    push_decls(
+    push_layers(
         out,
-        &[
-            (TransitionProperty, &join(|l| l.prop)),
-            (TransitionDuration, &join(|l| l.dur)),
-            (TransitionTimingFunction, &join(|l| l.timing)),
-            (TransitionDelay, &join(|l| l.delay)),
-            (TransitionBehavior, &join(|l| l.behavior)),
+        &layers,
+        [
+            TransitionProperty,
+            TransitionDuration,
+            TransitionTimingFunction,
+            TransitionDelay,
+            TransitionBehavior,
         ],
     );
     Some(())
@@ -1169,8 +1084,8 @@ fn expand_two_corner_radius(
                 return None;
             }
             let (v1, v2) = (vt[0], *vt.get(1).unwrap_or(&vt[0]));
-            let c1 = format!("{h1} {v1}");
-            let c2 = format!("{h2} {v2}");
+            let c1 = join2(h1, v1);
+            let c2 = join2(h2, v2);
             push_decls(out, &[(first, &c1), (second, &c2)]);
         }
     }
@@ -1237,24 +1152,8 @@ fn expand_columns(
     Some(())
 }
 
-struct AnimLayer<'a> {
-    name: &'a str,
-    dur: &'a str,
-    timing: &'a str,
-    delay: &'a str,
-    iter: &'a str,
-    dir: &'a str,
-    fill: &'a str,
-    state: &'a str,
-}
-
-fn parse_animation_layer<'a>(layer: &'a str, limits: &StyleLimits) -> Option<AnimLayer<'a>> {
-    let toks = crate::computed::shapes::split_tokens(
-        layer,
-        crate::computed::shapes::Sep::Whitespace,
-        limits,
-        false,
-    )?;
+fn parse_animation_layer<'a>(layer: &'a str, limits: &StyleLimits) -> Option<[&'a str; 8]> {
+    let toks = ws_tokens(layer, limits)?;
     if toks.is_empty() || toks.len() > 8 {
         return None;
     }
@@ -1286,16 +1185,16 @@ fn parse_animation_layer<'a>(layer: &'a str, limits: &StyleLimits) -> Option<Ani
             return None;
         }
     }
-    Some(AnimLayer {
-        name: name.unwrap_or("none"),
-        dur: dur.unwrap_or("0s"),
-        timing: timing.unwrap_or("ease"),
-        delay: delay.unwrap_or("0s"),
-        iter: iter.unwrap_or("1"),
-        dir: dir.unwrap_or("normal"),
-        fill: fill.unwrap_or("none"),
-        state: state.unwrap_or("running"),
-    })
+    Some([
+        name.unwrap_or("none"),
+        dur.unwrap_or("0s"),
+        timing.unwrap_or("ease"),
+        delay.unwrap_or("0s"),
+        iter.unwrap_or("1"),
+        dir.unwrap_or("normal"),
+        fill.unwrap_or("none"),
+        state.unwrap_or("running"),
+    ])
 }
 
 #[inline(never)]
@@ -1305,33 +1204,23 @@ fn expand_animation(
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
     let joined = tokens.join(" ");
-    let raw_layers = crate::computed::shapes::split_tokens(
-        &joined,
-        crate::computed::shapes::Sep::Comma,
-        limits,
-        false,
-    )?;
-    if raw_layers.is_empty() {
-        return None;
-    }
+    let raw_layers = comma_layers(&joined, limits)?;
     let mut layers = Vec::with_capacity(raw_layers.len());
     for raw in raw_layers {
         layers.push(parse_animation_layer(raw, limits)?);
     }
-    let join = |f: for<'a> fn(&AnimLayer<'a>) -> &'a str| -> String {
-        layers.iter().map(f).collect::<Vec<_>>().join(", ")
-    };
-    push_decls(
+    push_layers(
         out,
-        &[
-            (AnimationName, &join(|l| l.name)),
-            (AnimationDuration, &join(|l| l.dur)),
-            (AnimationTimingFunction, &join(|l| l.timing)),
-            (AnimationDelay, &join(|l| l.delay)),
-            (AnimationIterationCount, &join(|l| l.iter)),
-            (AnimationDirection, &join(|l| l.dir)),
-            (AnimationFillMode, &join(|l| l.fill)),
-            (AnimationPlayState, &join(|l| l.state)),
+        &layers,
+        [
+            AnimationName,
+            AnimationDuration,
+            AnimationTimingFunction,
+            AnimationDelay,
+            AnimationIterationCount,
+            AnimationDirection,
+            AnimationFillMode,
+            AnimationPlayState,
         ],
     );
     Some(())
@@ -1680,18 +1569,6 @@ fn expand_font_variant(
     Some(())
 }
 
-struct MaskLayer {
-    mode: String,
-    repeat: String,
-    clip: String,
-    origin: String,
-    composite: String,
-    pos_x: String,
-    pos_y: String,
-    size: String,
-    image: String,
-}
-
 fn is_mask_box(tok: &str) -> bool {
     keyword_in(
         tok,
@@ -1706,13 +1583,8 @@ fn is_mask_box(tok: &str) -> bool {
     )
 }
 
-fn parse_mask_layer(layer: &str, limits: &StyleLimits) -> Option<MaskLayer> {
-    let toks = crate::computed::shapes::split_tokens(
-        layer,
-        crate::computed::shapes::Sep::Whitespace,
-        limits,
-        false,
-    )?;
+fn parse_mask_layer(layer: &str, limits: &StyleLimits) -> Option<[String; 9]> {
+    let toks = ws_tokens(layer, limits)?;
     if toks.is_empty() {
         return None;
     }
@@ -1741,7 +1613,7 @@ fn parse_mask_layer(layer: &str, limits: &StyleLimits) -> Option<MaskLayer> {
                 && !s1.eq_ignore_ascii_case("cover")
                 && !s1.eq_ignore_ascii_case("contain")
             {
-                let pair = format!("{s1} {}", toks[i + 1]);
+                let pair = join2(s1, toks[i + 1]);
                 if longhand_accepts(MaskSize, &pair, limits) {
                     size.push(toks[i + 1]);
                     i += 1;
@@ -1817,58 +1689,48 @@ fn parse_mask_layer(layer: &str, limits: &StyleLimits) -> Option<MaskLayer> {
         ([o, c], false) => (*o, *c),
         _ => return None,
     };
-    Some(MaskLayer {
-        mode: mode.unwrap_or("match-source").to_owned(),
-        repeat: if repeat.is_empty() {
+    Some([
+        mode.unwrap_or("match-source").to_owned(),
+        if repeat.is_empty() {
             "repeat".to_owned()
         } else {
             repeat.join(" ")
         },
-        clip: clip.to_owned(),
-        origin: origin.to_owned(),
-        composite: composite.unwrap_or("add").to_owned(),
+        clip.to_owned(),
+        origin.to_owned(),
+        composite.unwrap_or("add").to_owned(),
         pos_x,
         pos_y,
-        size: if size.is_empty() {
+        if size.is_empty() {
             "auto".to_owned()
         } else {
             size.join(" ")
         },
-        image: image.unwrap_or("none").to_owned(),
-    })
+        image.unwrap_or("none").to_owned(),
+    ])
 }
 
 #[inline(never)]
 fn expand_mask(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let joined = tokens.join(" ");
-    let raw_layers = crate::computed::shapes::split_tokens(
-        &joined,
-        crate::computed::shapes::Sep::Comma,
-        limits,
-        false,
-    )?;
-    if raw_layers.is_empty() {
-        return None;
-    }
+    let raw_layers = comma_layers(&joined, limits)?;
     let mut layers = Vec::with_capacity(raw_layers.len());
     for raw in raw_layers {
         layers.push(parse_mask_layer(raw, limits)?);
     }
-    let join = |f: fn(&MaskLayer) -> &str| -> String {
-        layers.iter().map(f).collect::<Vec<_>>().join(", ")
-    };
-    push_decls(
+    push_layers(
         out,
-        &[
-            (MaskMode, &join(|l| &l.mode)),
-            (MaskRepeat, &join(|l| &l.repeat)),
-            (MaskClip, &join(|l| &l.clip)),
-            (MaskOrigin, &join(|l| &l.origin)),
-            (MaskComposite, &join(|l| &l.composite)),
-            (MaskPositionX, &join(|l| &l.pos_x)),
-            (MaskPositionY, &join(|l| &l.pos_y)),
-            (MaskSize, &join(|l| &l.size)),
-            (MaskImage, &join(|l| &l.image)),
+        &layers,
+        [
+            MaskMode,
+            MaskRepeat,
+            MaskClip,
+            MaskOrigin,
+            MaskComposite,
+            MaskPositionX,
+            MaskPositionY,
+            MaskSize,
+            MaskImage,
         ],
     );
     Some(())
@@ -1881,15 +1743,7 @@ fn expand_background(
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
     let joined = tokens.join(" ");
-    let layers = crate::computed::shapes::split_tokens(
-        &joined,
-        crate::computed::shapes::Sep::Comma,
-        limits,
-        false,
-    )?;
-    if layers.is_empty() {
-        return None;
-    }
+    let layers = comma_layers(&joined, limits)?;
     let mut final_color = None;
     let mut images = Vec::with_capacity(layers.len());
     for (idx, layer) in layers.iter().enumerate() {
@@ -1900,14 +1754,8 @@ fn expand_background(
         }
         images.push(image);
     }
-    let image_val = images.join(", ");
-    push_decls(
-        out,
-        &[
-            (BackgroundColor, final_color.unwrap_or("initial")),
-            (BackgroundImage, &image_val),
-        ],
-    );
+    push_decl(out, BackgroundColor, final_color.unwrap_or("initial"));
+    push_joined(out, BackgroundImage, &images);
     Some(())
 }
 
@@ -2400,10 +2248,7 @@ fn expand_font(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl
                 .eq_ignore_ascii_case("oblique")
                 .then(|| tokens.get(i + 1).copied())
                 .flatten()
-                .filter(|next| {
-                    let joined = format!("{tok} {next}");
-                    longhand_accepts(FontStyle, &joined, limits)
-                });
+                .filter(|next| longhand_accepts(FontStyle, &join2(tok, next), limits));
             style = Some((tok, angle));
             i += if angle.is_some() { 2 } else { 1 };
             continue;
@@ -2454,7 +2299,7 @@ fn expand_font(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl
     }
     let family_text = family.join(" ");
     let style_text = match style {
-        Some((tok, Some(angle))) => format!("{tok} {angle}"),
+        Some((tok, Some(angle))) => join2(tok, angle),
         Some((tok, None)) => tok.to_owned(),
         None => "normal".to_owned(),
     };
@@ -2637,7 +2482,7 @@ fn normalize_alignment(value: String) -> String {
     let mut w = value.split_ascii_whitespace();
     if let (Some(pos), Some("legacy"), None) = (w.next(), w.next(), w.next()) {
         if keyword_in(pos, &["left", "right", "center"]) {
-            return format!("legacy {pos}");
+            return join2("legacy", pos);
         }
     }
     value
@@ -2701,7 +2546,7 @@ fn expand_text_decoration(
             let mut end = i + 1;
             let mut candidate = tokens[i].to_owned();
             while end < tokens.len() {
-                let next = format!("{candidate} {}", tokens[end]);
+                let next = join2(&candidate, tokens[end]);
                 if longhand_accepts(TextDecorationLine, &next, limits) {
                     candidate = next;
                     end += 1;

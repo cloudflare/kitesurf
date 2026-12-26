@@ -13,8 +13,8 @@ use crate::computed::types::{FieldOps, LengthPct};
 use crate::computed::StylePool;
 use crate::limits::StyleLimits;
 use crate::values::calc::{
-    eval_angle, parse_length_or_pct, parse_length_or_pct_tree, strip_prefix_ci, strip_suffix_ci,
-    CalcLength, CalcNode, EvalContext, ResolvedLengthPct,
+    eval_angle, parse_length_or_pct, parse_length_or_pct_tree, strip_suffix_ci, CalcLength,
+    CalcNode, EvalContext, ResolvedLengthPct,
 };
 
 #[derive(Clone, Copy)]
@@ -249,7 +249,7 @@ fn simplify_length(px: f32, pct: f32) -> LengthPct {
     if pct == 0.0 { LengthPct::Px(px) } else if px == 0.0 { LengthPct::Pct(pct) } else { LengthPct::Calc { px, pct } }
 }
 
-#[rustfmt::skip]
+#[rustfmt::skip] #[inline(never)]
 fn hundred_minus(values: &[LengthPct], pool: &mut StylePool) -> LengthPct {
     let (mut px, mut pct, mut exprs) = (0.0f32, 100.0f32, Vec::new());
     for value in values {
@@ -274,20 +274,16 @@ fn hundred_minus(values: &[LengthPct], pool: &mut StylePool) -> LengthPct {
     LengthPct::Expr(pool.intern_calc_expr(CalcNode::Sum(parts)))
 }
 
-#[rustfmt::skip]
+#[rustfmt::skip] fn clamp_nonneg(value: f32, nonneg: bool, reject_neg: bool) -> Option<f32> { if nonneg && value < 0.0 && reject_neg { return None; } Some(if nonneg { value.max(0.0) } else { value }) }
+
+#[rustfmt::skip] #[inline(never)]
 fn clip_length(token: &str, env: &Env, pool: &mut StylePool, nonneg: bool) -> Option<LengthPct> {
     let s = token.trim_ascii();
     if s == "0" || s == "-0" { return Some(LengthPct::Px(0.0)); }
     let reject_neg = !nonneg || !s.contains('(');
     match parse_length_or_pct_tree(s, env.0, env.1)? {
-        CalcLength::Px(px) if px.is_finite() => {
-            if nonneg && px < 0.0 && reject_neg { return None; }
-            Some(LengthPct::Px(if nonneg { px.max(0.0) } else { px }))
-        }
-        CalcLength::Pct(pct) if pct.is_finite() => {
-            if nonneg && pct < 0.0 && reject_neg { return None; }
-            Some(LengthPct::Pct(if nonneg { pct.max(0.0) } else { pct }))
-        }
+        CalcLength::Px(px) if px.is_finite() => Some(LengthPct::Px(clamp_nonneg(px, nonneg, reject_neg)?)),
+        CalcLength::Pct(pct) if pct.is_finite() => Some(LengthPct::Pct(clamp_nonneg(pct, nonneg, reject_neg)?)),
         CalcLength::Calc { px, pct } if px.is_finite() && pct.is_finite() => {
             if nonneg && reject_neg && (px < 0.0 || pct < 0.0) { return None; }
             if nonneg && (px < 0.0 || pct < 0.0) {
@@ -295,8 +291,7 @@ fn clip_length(token: &str, env: &Env, pool: &mut StylePool, nonneg: bool) -> Op
                 Some(LengthPct::Expr(pool.intern_calc_expr(node)))
             } else { Some(LengthPct::Calc { px, pct }) }
         }
-        CalcLength::Expr(node) if nonneg => Some(LengthPct::Expr(pool.intern_calc_expr(node.non_negative()))),
-        CalcLength::Expr(node) => Some(LengthPct::Expr(pool.intern_calc_expr(node))),
+        CalcLength::Expr(node) => Some(LengthPct::Expr(pool.intern_calc_expr(if nonneg { node.non_negative() } else { node }))),
         _ => None,
     }
 }
@@ -324,13 +319,13 @@ fn parse_border_radius(tokens: &[&str], env: &Env, pool: &mut StylePool) -> Opti
     Some(BorderRadius { widths, heights })
 }
 
+#[rustfmt::skip] fn match_keyword<T: Copy>(token: &str, words: &[(&str, T)]) -> Option<T> { words.iter().find(|(name, _)| token.eq_ignore_ascii_case(name)).map(|(_, value)| *value) }
+
 #[rustfmt::skip]
 pub fn parse_geometry_box(input: &str) -> Option<GeometryBox> {
-    let s = input.trim_ascii();
-    [("fill-box", GeometryBox::FillBox), ("stroke-box", GeometryBox::StrokeBox), ("view-box", GeometryBox::ViewBox),
-     ("margin-box", GeometryBox::MarginBox), ("border-box", GeometryBox::BorderBox),
-     ("padding-box", GeometryBox::PaddingBox), ("content-box", GeometryBox::ContentBox)]
-        .into_iter().find_map(|(name, value)| s.eq_ignore_ascii_case(name).then_some(value))
+    match_keyword(input.trim_ascii(), &[("fill-box", GeometryBox::FillBox), ("stroke-box", GeometryBox::StrokeBox),
+        ("view-box", GeometryBox::ViewBox), ("margin-box", GeometryBox::MarginBox), ("border-box", GeometryBox::BorderBox),
+        ("padding-box", GeometryBox::PaddingBox), ("content-box", GeometryBox::ContentBox)])
 }
 
 #[rustfmt::skip]
@@ -373,21 +368,27 @@ fn set_box(spec: &mut ClipPathSpec, value: Option<GeometryBox>) {
 }
 
 #[rustfmt::skip]
+fn parse_shape_and_box<T>(input: &str, limits: &StyleLimits, mut parse_shape: impl FnMut(&str) -> Option<T>, parse_box: fn(&str) -> Option<GeometryBox>) -> Option<(Option<T>, Option<GeometryBox>)> {
+    let (mut shape, mut box_) = (None, None);
+    for token in clip_tokens(input.trim_ascii(), limits)? {
+        if shape.is_none() {
+            if let Some(spec) = parse_shape(token) { shape = Some(spec); continue; }
+        }
+        if box_.is_none() {
+            if let Some(value) = parse_box(token) { box_ = Some(value); continue; }
+        }
+        return None;
+    }
+    Some((shape, box_))
+}
+
+#[rustfmt::skip] #[inline(never)]
 pub fn parse_clip_path(input: &str, ctx: &EvalContext, limits: &StyleLimits, pool: &mut StylePool) -> Option<ClipPathSpec> {
     let trimmed = input.trim_ascii();
     if trimmed.eq_ignore_ascii_case("none") { return Some(ClipPathSpec::None); }
     if let Some(url) = parse_url(trimmed) { return Some(ClipPathSpec::Url(url)); }
     let env = Env(ctx, limits);
-    let (mut shape, mut box_) = (None, None);
-    for token in clip_tokens(trimmed, limits)? {
-        if shape.is_none() {
-            if let Some(spec) = parse_basic_shape_token(token, &env, pool) { shape = Some(spec); continue; }
-        }
-        if box_.is_none() {
-            if let Some(value) = parse_geometry_box(token) { box_ = Some(value); continue; }
-        }
-        return None;
-    }
+    let (shape, box_) = parse_shape_and_box(trimmed, limits, |t| parse_basic_shape_token(t, &env, pool), parse_geometry_box)?;
     match (shape, box_) {
         (Some(mut spec), value) => { set_box(&mut spec, value); Some(spec) }
         (None, Some(value)) => Some(ClipPathSpec::Box(value)), (None, None) => None,
@@ -418,7 +419,7 @@ fn parse_basic_shape_token(token: &str, env: &Env, pool: &mut StylePool) -> Opti
     parse_basic_shape_token_mode(token, env, pool, true, false)
 }
 
-#[rustfmt::skip]
+#[rustfmt::skip] #[inline(never)]
 fn parse_basic_shape_token_mode(token: &str, env: &Env, pool: &mut StylePool, allow_shape: bool, outline: bool) -> Option<ClipPathSpec> {
     let (name, args) = function(token)?;
     if !allow_shape && name.eq_ignore_ascii_case("shape") { return None; }
@@ -428,25 +429,13 @@ fn parse_basic_shape_token_mode(token: &str, env: &Env, pool: &mut StylePool, al
         ("inset", inset), ("xywh", xywh), ("rect", rect), ("circle", circle),
         ("ellipse", ellipse), ("polygon", polygon), ("path", path_shape), ("shape", shape),
     ];
-    for (word, parser) in parsers {
-        if name.eq_ignore_ascii_case(word) { return parser(args, env, pool); }
-    }
-    None
+    parsers.into_iter().find(|(word, _)| name.eq_ignore_ascii_case(word)).and_then(|(_, parser)| parser(args, env, pool))
 }
 
-#[rustfmt::skip]
+#[rustfmt::skip] #[inline(never)]
 pub fn parse_shape_outside_shape(input: &str, ctx: &EvalContext, limits: &StyleLimits, pool: &mut StylePool) -> Option<ShapeOutsideShape> {
     let env = Env(ctx, limits);
-    let (mut shape, mut box_) = (None, None);
-    for token in clip_tokens(input.trim_ascii(), limits)? {
-        if shape.is_none() {
-            if let Some(spec) = parse_basic_shape_token_mode(token, &env, pool, false, false) { shape = Some(spec); continue; }
-        }
-        if box_.is_none() {
-            if let Some(value) = parse_shape_box(token) { box_ = Some(value); continue; }
-        }
-        return None;
-    }
+    let (shape, box_) = parse_shape_and_box(input, limits, |t| parse_basic_shape_token_mode(t, &env, pool, false, false), parse_shape_box)?;
     Some(ShapeOutsideShape { shape: shape?, box_: box_.unwrap_or(GeometryBox::MarginBox) })
 }
 
@@ -463,13 +452,11 @@ enum OffsetPathFunction {
 
 #[rustfmt::skip]
 fn parse_ray_size(token: &str) -> Option<RaySize> {
-    [("closest-side", RaySize::ClosestSide), ("closest-corner", RaySize::ClosestCorner),
-     ("farthest-side", RaySize::FarthestSide), ("farthest-corner", RaySize::FarthestCorner),
-     ("sides", RaySize::Sides)]
-        .into_iter().find_map(|(name, value)| token.eq_ignore_ascii_case(name).then_some(value))
+    match_keyword(token, &[("closest-side", RaySize::ClosestSide), ("closest-corner", RaySize::ClosestCorner),
+        ("farthest-side", RaySize::FarthestSide), ("farthest-corner", RaySize::FarthestCorner), ("sides", RaySize::Sides)])
 }
 
-#[rustfmt::skip]
+#[rustfmt::skip] #[inline(never)]
 fn parse_ray(args: &str, env: &Env, pool: &mut StylePool) -> Option<RayValue> {
     let tokens = clip_tokens(args, env.1)?;
     let (mut angle, mut size, mut contain, mut position, mut idx) = (None, None, false, None, 0usize);
@@ -493,7 +480,7 @@ fn parse_ray(args: &str, env: &Env, pool: &mut StylePool) -> Option<RayValue> {
     Some(RayValue { angle: angle?, size: size.unwrap_or(RaySize::ClosestSide), contain, position })
 }
 
-#[rustfmt::skip]
+#[rustfmt::skip] #[inline(never)]
 fn parse_offset_path_function(token: &str, env: &Env, pool: &mut StylePool) -> Option<OffsetPathFunction> {
     if let Some((name, args)) = function(token) {
         if name.eq_ignore_ascii_case("ray") { return Some(OffsetPathFunction::Ray(parse_ray(args, env, pool)?)); }
@@ -502,19 +489,10 @@ fn parse_offset_path_function(token: &str, env: &Env, pool: &mut StylePool) -> O
     parse_basic_shape_token_mode(token, env, pool, true, true).map(OffsetPathFunction::Shape)
 }
 
-#[rustfmt::skip]
+#[rustfmt::skip] #[inline(never)]
 pub fn parse_offset_path_value(input: &str, ctx: &EvalContext, limits: &StyleLimits, pool: &mut StylePool) -> Option<OffsetPathValue> {
     let env = Env(ctx, limits);
-    let (mut path, mut box_) = (None, None);
-    for token in clip_tokens(input.trim_ascii(), limits)? {
-        if path.is_none() {
-            if let Some(value) = parse_offset_path_function(token, &env, pool) { path = Some(value); continue; }
-        }
-        if box_.is_none() {
-            if let Some(value) = parse_coord_box(token) { box_ = Some(value); continue; }
-        }
-        return None;
-    }
+    let (path, box_) = parse_shape_and_box(input, limits, |t| parse_offset_path_function(t, &env, pool), parse_coord_box)?;
     let box_ = box_.unwrap_or(GeometryBox::BorderBox);
     Some(match path? {
         OffsetPathFunction::Ray(ray) => OffsetPathValue::Ray(ray, box_),
@@ -523,36 +501,32 @@ pub fn parse_offset_path_value(input: &str, ctx: &EvalContext, limits: &StyleLim
     })
 }
 
-#[rustfmt::skip]
+#[rustfmt::skip] fn split_round<'a, 'b>(tokens: &'a [&'b str]) -> (&'a [&'b str], Option<&'a [&'b str]>) { match tokens.iter().position(|t| t.eq_ignore_ascii_case("round")) { Some(i) => (&tokens[..i], Some(&tokens[i + 1..])), None => (tokens, None) } }
+#[rustfmt::skip] fn inset_round(edges: [LengthPct; 4], tail: Option<&[&str]>, env: &Env, pool: &mut StylePool) -> Option<ClipPathSpec> { let round = match tail { Some(tokens) => Some(parse_border_radius(tokens, env, pool)?), None => None }; Some(ClipPathSpec::Inset { edges, round, box_: None }) }
+
+#[rustfmt::skip] #[inline(never)]
 fn inset(args: &str, env: &Env, pool: &mut StylePool) -> Option<ClipPathSpec> {
     let tokens = clip_tokens(args, env.1)?;
-    let round = tokens.iter().position(|t| t.eq_ignore_ascii_case("round"));
-    let values: SmallVec<[LengthPct; 4]> = tokens[..round.unwrap_or(tokens.len())].iter()
-        .map(|t| clip_length(t, env, pool, false)).collect::<Option<_>>()?;
-    let edges = rect_shorthand(&values)?;
-    let round = match round { Some(i) => Some(parse_border_radius(&tokens[i + 1..], env, pool)?), None => None };
-    Some(ClipPathSpec::Inset { edges, round, box_: None })
+    let (head, tail) = split_round(&tokens);
+    let values: SmallVec<[LengthPct; 4]> = head.iter().map(|t| clip_length(t, env, pool, false)).collect::<Option<_>>()?;
+    inset_round(rect_shorthand(&values)?, tail, env, pool)
 }
 
-#[rustfmt::skip]
+#[rustfmt::skip] #[inline(never)]
 fn xywh(args: &str, env: &Env, pool: &mut StylePool) -> Option<ClipPathSpec> {
     let tokens = clip_tokens(args, env.1)?;
-    let round = tokens.iter().position(|t| t.eq_ignore_ascii_case("round"));
-    let head = &tokens[..round.unwrap_or(tokens.len())];
+    let (head, tail) = split_round(&tokens);
     if head.len() != 4 { return None; }
     let (x, y) = (clip_length(head[0], env, pool, false)?, clip_length(head[1], env, pool, false)?);
     let width = clip_length(head[2], env, pool, true)?;
     let height = clip_length(head[3], env, pool, true)?;
-    let edges = [y, hundred_minus(&[x, width], pool), hundred_minus(&[y, height], pool), x];
-    let round = match round { Some(i) => Some(parse_border_radius(&tokens[i + 1..], env, pool)?), None => None };
-    Some(ClipPathSpec::Inset { edges, round, box_: None })
+    inset_round([y, hundred_minus(&[x, width], pool), hundred_minus(&[y, height], pool), x], tail, env, pool)
 }
 
-#[rustfmt::skip]
+#[rustfmt::skip] #[inline(never)]
 fn rect(args: &str, env: &Env, pool: &mut StylePool) -> Option<ClipPathSpec> {
     let tokens = clip_tokens(args, env.1)?;
-    let round = tokens.iter().position(|t| t.eq_ignore_ascii_case("round"));
-    let head = &tokens[..round.unwrap_or(tokens.len())];
+    let (head, tail) = split_round(&tokens);
     if head.len() != 4 { return None; }
     let mut edges = [LengthPct::Px(0.0); 4];
     for (index, token) in head.iter().enumerate() {
@@ -562,8 +536,7 @@ fn rect(args: &str, env: &Env, pool: &mut StylePool) -> Option<ClipPathSpec> {
             edges[index] = if matches!(index, 0 | 3) { value } else { hundred_minus(&[value], pool) };
         }
     }
-    let round = match round { Some(i) => Some(parse_border_radius(&tokens[i + 1..], env, pool)?), None => None };
-    Some(ClipPathSpec::Inset { edges, round, box_: None })
+    inset_round(edges, tail, env, pool)
 }
 
 #[rustfmt::skip]
@@ -575,12 +548,8 @@ fn take_lp(tokens: &[&str], idx: &mut usize, env: &Env, pool: &mut StylePool) ->
 
 #[rustfmt::skip]
 fn parse_side_only(tokens: &[&str], idx: &mut usize, horizontal: bool) -> Option<bool> {
-    let token = *tokens.get(*idx)?;
-    let end = if horizontal {
-        if token.eq_ignore_ascii_case("left") { false }
-        else if token.eq_ignore_ascii_case("right") { true } else { return None; }
-    } else if token.eq_ignore_ascii_case("top") { false }
-    else if token.eq_ignore_ascii_case("bottom") { true } else { return None; };
+    let words: &[(&str, bool)] = if horizontal { &[("left", false), ("right", true)] } else { &[("top", false), ("bottom", true)] };
+    let end = match_keyword(tokens.get(*idx)?, words)?;
     *idx += 1;
     Some(end)
 }
@@ -687,14 +656,13 @@ fn parse_at_position(tokens: &[&str], env: &Env, pool: &mut StylePool) -> Option
 #[rustfmt::skip]
 fn try_shape_radius(tokens: &[&str], env: &Env, pool: &mut StylePool) -> Option<(ShapeRadius, usize)> {
     let token = *tokens.first()?;
-    for (name, value) in [("closest-side", ShapeRadius::ClosestSide), ("farthest-side", ShapeRadius::FarthestSide),
-        ("closest-corner", ShapeRadius::ClosestCorner), ("farthest-corner", ShapeRadius::FarthestCorner)] {
-        if token.eq_ignore_ascii_case(name) { return Some((value, 1)); }
-    }
+    let words = &[("closest-side", ShapeRadius::ClosestSide), ("farthest-side", ShapeRadius::FarthestSide),
+        ("closest-corner", ShapeRadius::ClosestCorner), ("farthest-corner", ShapeRadius::FarthestCorner)];
+    if let Some(value) = match_keyword(token, words) { return Some((value, 1)); }
     Some((ShapeRadius::Length(clip_length(token, env, pool, true)?), 1))
 }
 
-#[rustfmt::skip]
+#[rustfmt::skip] #[inline(never)]
 fn circle(args: &str, env: &Env, pool: &mut StylePool) -> Option<ClipPathSpec> {
     let tokens = clip_tokens(args, env.1)?;
     let (radius, idx) = try_shape_radius(&tokens, env, pool).unwrap_or((ShapeRadius::ClosestSide, 0));
@@ -702,7 +670,7 @@ fn circle(args: &str, env: &Env, pool: &mut StylePool) -> Option<ClipPathSpec> {
     Some(ClipPathSpec::Circle { radius, position, box_: None })
 }
 
-#[rustfmt::skip]
+#[rustfmt::skip] #[inline(never)]
 fn ellipse(args: &str, env: &Env, pool: &mut StylePool) -> Option<ClipPathSpec> {
     let tokens = clip_tokens(args, env.1)?;
     let (mut rx, mut ry, mut idx) = (ShapeRadius::ClosestSide, ShapeRadius::ClosestSide, 0);
@@ -720,13 +688,14 @@ fn ellipse(args: &str, env: &Env, pool: &mut StylePool) -> Option<ClipPathSpec> 
     Some(ClipPathSpec::Ellipse { rx, ry, position, box_: None })
 }
 
-#[rustfmt::skip]
+#[rustfmt::skip] fn fill_rule_word(token: &str) -> Option<FillRule> { match_keyword(token, &[("evenodd", FillRule::Evenodd), ("nonzero", FillRule::Nonzero)]) }
+
+#[rustfmt::skip] #[inline(never)]
 fn polygon(args: &str, env: &Env, pool: &mut StylePool) -> Option<ClipPathSpec> {
     let parts = split_tokens(args, Sep::Comma, env.1, false)?;
-    let first = parts.first()?.trim_ascii();
-    let (fill, skip) = if first.eq_ignore_ascii_case("evenodd") { (FillRule::Evenodd, 1) }
-        else if first.eq_ignore_ascii_case("nonzero") { (FillRule::Nonzero, 1) }
-        else { (FillRule::Nonzero, 0) };
+    let (fill, skip) = match fill_rule_word(parts.first()?.trim_ascii()) {
+        Some(fill) => (fill, 1), None => (FillRule::Nonzero, 0),
+    };
     let mut points = Vec::new();
     for part in &parts[skip..] {
         let tokens = clip_tokens(part, env.1)?;
@@ -738,15 +707,11 @@ fn polygon(args: &str, env: &Env, pool: &mut StylePool) -> Option<ClipPathSpec> 
 
 #[rustfmt::skip]
 fn parse_fill_comma(s: &str) -> (FillRule, &str) {
-    for (word, fill) in [("evenodd", FillRule::Evenodd), ("nonzero", FillRule::Nonzero)] {
-        if let Some(after) = strip_prefix_ci(s, word) {
-            if let Some(rest) = after.trim_ascii_start().strip_prefix(',') { return (fill, rest); }
-        }
-    }
-    (FillRule::Nonzero, s)
+    let Some((head, rest)) = s.split_once(',') else { return (FillRule::Nonzero, s); };
+    match fill_rule_word(head.trim_end()) { Some(fill) => (fill, rest), None => (FillRule::Nonzero, s) }
 }
 
-#[rustfmt::skip]
+#[rustfmt::skip] #[inline(never)]
 fn path_shape(args: &str, env: &Env, _pool: &mut StylePool) -> Option<ClipPathSpec> {
     let (fill, rest) = parse_fill_comma(args.trim_ascii());
     let rest = rest.trim_ascii();
@@ -757,50 +722,43 @@ fn path_shape(args: &str, env: &Env, _pool: &mut StylePool) -> Option<ClipPathSp
     (!commands.is_empty()).then_some(ClipPathSpec::Path { fill, commands, box_: None })
 }
 
+#[rustfmt::skip] fn abs_by(tokens: &[&str], idx: &mut usize) -> Option<bool> { let token = *tokens.get(*idx)?; *idx += 1; if token.eq_ignore_ascii_case("to") { Some(true) } else if token.eq_ignore_ascii_case("by") { Some(false) } else { None } }
+
 #[rustfmt::skip]
 fn parse_shape_point(tokens: &[&str], idx: &mut usize, env: &Env, pool: &mut StylePool) -> Option<(bool, LengthPct, LengthPct)> {
-    let keyword = *tokens.get(*idx)?;
-    *idx += 1;
-    if keyword.eq_ignore_ascii_case("to") {
+    let abs = abs_by(tokens, idx)?;
+    if abs {
         let (x, y, used) = parse_position_used(&tokens[*idx..], env, pool)?;
         *idx += used;
-        Some((true, x, y))
-    } else if keyword.eq_ignore_ascii_case("by") {
-        let x = clip_length(tokens.get(*idx)?, env, pool, false)?; *idx += 1;
-        let y = clip_length(tokens.get(*idx)?, env, pool, false)?; *idx += 1;
-        Some((false, x, y))
-    } else { None }
+        return Some((true, x, y));
+    }
+    let x = clip_length(tokens.get(*idx)?, env, pool, false)?; *idx += 1;
+    let y = clip_length(tokens.get(*idx)?, env, pool, false)?; *idx += 1;
+    Some((false, x, y))
 }
 
 #[rustfmt::skip]
 fn axis_keyword(token: &str, horizontal: bool) -> Option<LengthPct> {
     let words: &[(&str, f32)] = if horizontal {
         &[("left", 0.0), ("x-start", 0.0), ("center", 50.0), ("right", 100.0), ("x-end", 100.0)]
-    } else {
-        &[("top", 0.0), ("y-start", 0.0), ("center", 50.0), ("bottom", 100.0), ("y-end", 100.0)]
-    };
-    words.iter().find(|(name, _)| token.eq_ignore_ascii_case(name)).map(|(_, pct)| LengthPct::Pct(*pct))
+    } else { &[("top", 0.0), ("y-start", 0.0), ("center", 50.0), ("bottom", 100.0), ("y-end", 100.0)] };
+    match_keyword(token, words).map(LengthPct::Pct)
 }
 
 #[rustfmt::skip]
 fn parse_axis_endpoint(tokens: &[&str], idx: &mut usize, horizontal: bool, env: &Env, pool: &mut StylePool) -> Option<(bool, LengthPct)> {
-    let keyword = *tokens.get(*idx)?; *idx += 1;
-    let abs = if keyword.eq_ignore_ascii_case("to") { true } else if keyword.eq_ignore_ascii_case("by") { false } else { return None; };
+    let abs = abs_by(tokens, idx)?;
     let token = *tokens.get(*idx)?; *idx += 1;
     if !abs { return Some((false, clip_length(token, env, pool, false)?)); }
-    let value = axis_keyword(token, horizontal).or_else(|| clip_length(token, env, pool, false))?;
-    Some((true, value))
+    Some((true, axis_keyword(token, horizontal).or_else(|| clip_length(token, env, pool, false))?))
 }
 
 #[rustfmt::skip]
 fn parse_control_reference(token: &str) -> Option<ControlReference> {
-    for (name, value) in [("start", ControlReference::Start), ("end", ControlReference::End), ("origin", ControlReference::Origin)] {
-        if token.eq_ignore_ascii_case(name) { return Some(value); }
-    }
-    None
+    match_keyword(token, &[("start", ControlReference::Start), ("end", ControlReference::End), ("origin", ControlReference::Origin)])
 }
 
-#[rustfmt::skip]
+#[rustfmt::skip] #[inline(never)]
 fn parse_shape_control(tokens: &[&str], idx: &mut usize, is_abs: bool, env: &Env, pool: &mut StylePool) -> Option<ShapeControl> {
     let save = *idx;
     if let (Some(first), Some(second)) = (tokens.get(*idx), tokens.get(*idx + 1)) {
@@ -820,7 +778,7 @@ fn parse_shape_control(tokens: &[&str], idx: &mut usize, is_abs: bool, env: &Env
     Some(ShapeControl::Absolute(x, y))
 }
 
-#[rustfmt::skip]
+#[rustfmt::skip] #[inline(never)]
 fn parse_arc_flags(tokens: &[&str], idx: &mut usize, env: &Env) -> Option<(bool, bool, f32)> {
     let (mut cw, mut large, mut rotate, mut has_cw, mut has_large, mut has_rotate) = (false, false, 0.0, false, false, false);
     while let Some(token) = tokens.get(*idx).copied() {
@@ -835,7 +793,7 @@ fn parse_arc_flags(tokens: &[&str], idx: &mut usize, env: &Env) -> Option<(bool,
     Some((cw, large, rotate))
 }
 
-#[rustfmt::skip]
+#[rustfmt::skip] #[inline(never)]
 fn parse_curve(tokens: &[&str], idx: &mut usize, env: &Env, pool: &mut StylePool) -> Option<ShapeCommand> {
     let (abs, x, y) = parse_shape_point(tokens, idx, env, pool)?;
     if !tokens.get(*idx).is_some_and(|t| t.eq_ignore_ascii_case("with")) { return None; }
@@ -847,7 +805,7 @@ fn parse_curve(tokens: &[&str], idx: &mut usize, env: &Env, pool: &mut StylePool
     } else { Some(ShapeCommand::QuadCurve(abs, x, y, control1)) }
 }
 
-#[rustfmt::skip]
+#[rustfmt::skip] #[inline(never)]
 fn parse_smooth(tokens: &[&str], idx: &mut usize, env: &Env, pool: &mut StylePool) -> Option<ShapeCommand> {
     let (abs, x, y) = parse_shape_point(tokens, idx, env, pool)?;
     if tokens.get(*idx).is_some_and(|t| t.eq_ignore_ascii_case("with")) {
@@ -856,7 +814,7 @@ fn parse_smooth(tokens: &[&str], idx: &mut usize, env: &Env, pool: &mut StylePoo
     } else { Some(ShapeCommand::SmoothQuad(abs, x, y)) }
 }
 
-#[rustfmt::skip]
+#[rustfmt::skip] #[inline(never)]
 fn parse_arc(tokens: &[&str], idx: &mut usize, env: &Env, pool: &mut StylePool) -> Option<ShapeCommand> {
     let (abs, x, y) = parse_shape_point(tokens, idx, env, pool)?;
     if !tokens.get(*idx).is_some_and(|t| t.eq_ignore_ascii_case("of")) { return None; }
@@ -870,7 +828,7 @@ fn parse_arc(tokens: &[&str], idx: &mut usize, env: &Env, pool: &mut StylePool) 
     Some(ShapeCommand::Arc(abs, x, y, rx, ry, cw, large, rotate))
 }
 
-#[rustfmt::skip]
+#[rustfmt::skip] #[inline(never)]
 fn parse_shape_command(part: &str, env: &Env, pool: &mut StylePool) -> Option<ShapeCommand> {
     let tokens = clip_tokens(part, env.1)?;
     let keyword = *tokens.first()?;
@@ -890,15 +848,14 @@ fn parse_shape_command(part: &str, env: &Env, pool: &mut StylePool) -> Option<Sh
     (idx == tokens.len()).then_some(command)
 }
 
-#[rustfmt::skip]
+#[rustfmt::skip] #[inline(never)]
 fn shape(args: &str, env: &Env, pool: &mut StylePool) -> Option<ClipPathSpec> {
     let parts = split_tokens(args, Sep::Comma, env.1, false)?;
     if parts.len() < 2 { return None; }
     let tokens = clip_tokens(parts[0], env.1)?;
-    let mut idx = 0;
-    let fill = if tokens.first().is_some_and(|t| t.eq_ignore_ascii_case("evenodd")) { idx = 1; FillRule::Evenodd }
-        else if tokens.first().is_some_and(|t| t.eq_ignore_ascii_case("nonzero")) { idx = 1; FillRule::Nonzero }
-        else { FillRule::Nonzero };
+    let (fill, mut idx) = match fill_rule_word(tokens.first()?) {
+        Some(fill) => (fill, 1), None => (FillRule::Nonzero, 0),
+    };
     if !tokens.get(idx).is_some_and(|t| t.eq_ignore_ascii_case("from")) { return None; }
     idx += 1;
     let (x, y, used) = parse_position_used(&tokens[idx..], env, pool)?;
@@ -944,8 +901,10 @@ pub fn write_position(pool: &StylePool, position: (LengthPct, LengthPct), out: &
 }
 
 #[rustfmt::skip]
-fn write_at_position(position: Option<(LengthPct, LengthPct)>, pool: &StylePool, out: &mut String) {
-    if let Some(position) = position { out.push_str("at "); write_position(pool, position, out); }
+fn write_at_position(position: Option<(LengthPct, LengthPct)>, spaced: bool, pool: &StylePool, out: &mut String) {
+    let Some(position) = position else { return; };
+    if spaced { out.push(' '); }
+    out.push_str("at "); write_position(pool, position, out);
 }
 
 #[rustfmt::skip]
@@ -967,7 +926,7 @@ fn write_control(control: ShapeControl, endpoint_abs: bool, pool: &StylePool, ou
     }
 }
 
-#[rustfmt::skip]
+#[rustfmt::skip] #[inline(never)]
 fn write_shape_command(command: &ShapeCommand, pool: &StylePool, out: &mut String) {
     match *command {
         ShapeCommand::Move(abs, x, y) => { out.push_str("move "); write_point(abs, x, y, pool, out); }
@@ -996,7 +955,7 @@ fn write_shape_command(command: &ShapeCommand, pool: &StylePool, out: &mut Strin
     }
 }
 
-#[rustfmt::skip]
+#[rustfmt::skip] #[inline(never)]
 pub fn write_basic_shape(pool: &StylePool, spec: &ClipPathSpec, out: &mut String) -> bool {
     match spec {
         ClipPathSpec::Inset { edges, round, .. } => {
@@ -1008,20 +967,14 @@ pub fn write_basic_shape(pool: &StylePool, spec: &ClipPathSpec, out: &mut String
             out.push_str("circle(");
             let has_radius = *radius != ShapeRadius::ClosestSide;
             if has_radius { write_radius(*radius, pool, out); }
-            if position.is_some() {
-                if has_radius { out.push(' '); }
-                write_at_position(*position, pool, out);
-            }
+            write_at_position(*position, has_radius, pool, out);
             out.push(')');
         }
         ClipPathSpec::Ellipse { rx, ry, position, .. } => {
             out.push_str("ellipse(");
             let has_radii = *rx != ShapeRadius::ClosestSide || *ry != ShapeRadius::ClosestSide;
             if has_radii { write_radius(*rx, pool, out); out.push(' '); write_radius(*ry, pool, out); }
-            if position.is_some() {
-                if has_radii { out.push(' '); }
-                write_at_position(*position, pool, out);
-            }
+            write_at_position(*position, has_radii, pool, out);
             out.push(')');
         }
         ClipPathSpec::Polygon { fill, points, .. } => {
@@ -1124,7 +1077,7 @@ pub fn hash_shape_commands<H: Hasher>(commands: &[ShapeCommand], state: &mut H) 
     commands.len().hash(state);
 }
 
-#[rustfmt::skip]
+#[rustfmt::skip] #[inline(never)]
 pub fn hash_clip_path<H: Hasher>(spec: &ClipPathSpec, state: &mut H) {
     match spec {
         ClipPathSpec::None => 0u8.hash(state),
@@ -1167,7 +1120,7 @@ fn shape_box(spec: &ClipPathSpec) -> Option<GeometryBox> {
     }
 }
 
-#[rustfmt::skip]
+#[rustfmt::skip] #[inline(never)]
 pub fn write_clip_path(pool: &StylePool, spec: Option<&ClipPathSpec>) -> String {
     let Some(spec) = spec else { return "none".to_owned(); };
     let mut out = String::new();
