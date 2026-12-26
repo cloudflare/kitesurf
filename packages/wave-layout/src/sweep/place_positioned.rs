@@ -13,8 +13,8 @@ use super::flow::{resolve, Used};
 use super::island::Reason;
 use super::positioned::{place, Input, Refusal, Sizes};
 use super::record::{
-    BlockRecord, Origin, PositionedRecord, NO_BASELINE, NO_RECORD, RECORD_CUT, RECORD_ISLAND,
-    RECORD_POSITIONED,
+    BlockCold, BlockRecord, Origin, PositionedRecord, NO_BASELINE, NO_RECORD, RECORD_CUT,
+    RECORD_ISLAND, RECORD_POSITIONED,
 };
 use super::replaced;
 use super::styles::Role;
@@ -708,23 +708,27 @@ impl Sweep<'_, '_> {
         let (x, y) = (cb.x + output.rect.x, cb.y + output.rect.y);
         let (width, height) = (output.rect.width, output.rect.height);
         let end = self.records.blocks.len() + 1;
-        self.records.blocks.push(BlockRecord {
-            node,
-            parent: cb_record,
-            end,
-            flags,
-            x,
-            y,
-            width,
-            height,
-            first_baseline: first.unwrap_or(NO_BASELINE),
-            last_baseline: last.unwrap_or(NO_BASELINE),
-            margin_top: output.margin_top,
-            margin_bottom: output.margin_bottom,
-            reach_top: 0.0,
-            reach_bottom: height,
-            key,
-        })
+        self.records.blocks.push(
+            BlockRecord {
+                node,
+                parent: cb_record,
+                end,
+                flags,
+                x,
+                y,
+                width,
+                height,
+            },
+            BlockCold {
+                first_baseline: first.unwrap_or(NO_BASELINE),
+                last_baseline: last.unwrap_or(NO_BASELINE),
+                margin_top: output.margin_top,
+                margin_bottom: output.margin_bottom,
+                reach_top: 0.0,
+                reach_bottom: height,
+                key,
+            },
+        )
     }
 
     fn push_replaced_positioned(
@@ -772,9 +776,11 @@ impl Sweep<'_, '_> {
         if let Some(root) = self.records.blocks.get_mut(record) {
             root.x = x;
             root.y = y;
-            root.margin_top = output.margin_top;
-            root.margin_bottom = output.margin_bottom;
             root.flags |= RECORD_POSITIONED;
+        }
+        if let Some(cold) = self.records.blocks.cold_mut(record) {
+            cold.margin_top = output.margin_top;
+            cold.margin_bottom = output.margin_bottom;
         }
     }
 

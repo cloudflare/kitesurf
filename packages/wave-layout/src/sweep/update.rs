@@ -14,9 +14,9 @@ use super::dirty::{Marks, BELOW, CHILDREN, DIRTY, TEXT};
 use super::flat;
 use super::flow::{resolve_in, Strut, Used};
 use super::record::{
-    BlockRecord, ParagraphRecord, RECORD_AFTER, RECORD_ANONYMOUS, RECORD_ATOMIC, RECORD_BEFORE,
-    RECORD_CUT, RECORD_DEAD, RECORD_FLOATED, RECORD_FLOATS_IN, RECORD_ISLAND, RECORD_POSITIONED,
-    RECORD_THROUGH, NO_RECORD,
+    BlockCold, BlockRecord, ParagraphRecord, NO_RECORD, RECORD_AFTER, RECORD_ANONYMOUS,
+    RECORD_ATOMIC, RECORD_BEFORE, RECORD_CUT, RECORD_DEAD, RECORD_FLOATED, RECORD_FLOATS_IN,
+    RECORD_ISLAND, RECORD_POSITIONED, RECORD_THROUGH,
 };
 use super::shift;
 use super::styles::{is_special, Role, Styles, STYLE_BIDI, STYLE_PLACES_ITEMS};
@@ -58,14 +58,14 @@ pub(super) struct ChangedParagraph {
 /// All record writes of one update, applied only after every check passed.
 #[derive(Default)]
 pub(super) struct Patches {
-    pub(super) blocks: Vec<(u32, BlockRecord)>,
+    pub(super) blocks: Vec<(u32, BlockRecord, BlockCold)>,
     pub(super) paragraphs: Vec<(u32, f32)>,
     pub(super) positioned: Vec<(usize, f32)>,
 }
 
 impl Patches {
     pub(super) fn y_of(&self, records: &Records, index: u32) -> bool {
-        self.blocks.iter().any(|&(at, block)| {
+        self.blocks.iter().any(|&(at, block, _)| {
             at == index
                 && records
                     .blocks
@@ -510,12 +510,15 @@ fn write(
     let Some(patches) = patches else {
         return;
     };
-    for (index, block) in patches.blocks {
+    for (index, block, cold) in patches.blocks {
         if block.flags & RECORD_FLOATED != 0 {
             records.has_floats = true;
         }
         if let Some(slot) = records.blocks.get_mut(index) {
             *slot = block;
+        }
+        if let Some(slot) = records.blocks.cold_mut(index) {
+            *slot = cold;
         }
     }
     for (index, y) in patches.paragraphs {

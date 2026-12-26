@@ -251,6 +251,12 @@ impl Differ<'_> {
         ) else {
             return;
         };
+        let (Some(old_cold), Some(new_cold)) = (
+            self.old.blocks.cold(old_index).copied(),
+            self.new.blocks.cold(new_index).copied(),
+        ) else {
+            return;
+        };
         let node = old.node;
         self.u32_field(node, "node", old.node.raw(), new.node.raw());
         self.u32_field(node, "flags", old.flags, new.flags);
@@ -259,17 +265,29 @@ impl Differ<'_> {
             ("y", old.y, new.y),
             ("width", old.width, new.width),
             ("height", old.height, new.height),
-            ("first_baseline", old.first_baseline, new.first_baseline),
-            ("last_baseline", old.last_baseline, new.last_baseline),
-            ("margin_top", old.margin_top, new.margin_top),
-            ("margin_bottom", old.margin_bottom, new.margin_bottom),
-            ("reach_top", old.reach_top, new.reach_top),
-            ("reach_bottom", old.reach_bottom, new.reach_bottom),
+            (
+                "first_baseline",
+                old_cold.first_baseline,
+                new_cold.first_baseline,
+            ),
+            (
+                "last_baseline",
+                old_cold.last_baseline,
+                new_cold.last_baseline,
+            ),
+            ("margin_top", old_cold.margin_top, new_cold.margin_top),
+            (
+                "margin_bottom",
+                old_cold.margin_bottom,
+                new_cold.margin_bottom,
+            ),
+            ("reach_top", old_cold.reach_top, new_cold.reach_top),
+            ("reach_bottom", old_cold.reach_bottom, new_cold.reach_bottom),
         ] {
             self.f32_field(node, field, a, b);
         }
-        self.u32_field(node, "key0", old.key[0], new.key[0]);
-        self.u32_field(node, "key1", old.key[1], new.key[1]);
+        self.u32_field(node, "key0", old_cold.key[0], new_cold.key[0]);
+        self.u32_field(node, "key1", old_cold.key[1], new_cold.key[1]);
         self.compare_paragraphs(old_index, new_index, old.node, new.node);
         self.compare_positioned(old_index, new_index);
         let old_children = child_indices(self.old, old_index);

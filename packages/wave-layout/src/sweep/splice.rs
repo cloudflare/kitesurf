@@ -306,11 +306,15 @@ impl Records {
             } else {
                 sub(block.parent, s)?
             };
-            local.blocks.push(BlockRecord {
-                parent,
-                end: sub(block.end, s)?,
-                ..block
-            });
+            let cold = *self.blocks.cold(at).ok_or("block")?;
+            local.blocks.push(
+                BlockRecord {
+                    parent,
+                    end: sub(block.end, s)?,
+                    ..block
+                },
+                cold,
+            );
         }
         let (p_s, p_e) = find_span(
             self.paragraphs.len(),
@@ -707,11 +711,11 @@ mod tests {
     use crate::fc::inline::AtomicSpec;
     use crate::geometry::{PhysicalEdges, PhysicalSize};
     use crate::sweep::lines::AtomicRange;
-    use crate::sweep::record::{BlockRecord, ParagraphRecord};
+    use crate::sweep::record::{BlockCold, BlockRecord, ParagraphRecord};
     use wave_dom::NodeId;
 
-    fn block(node: u32, parent: u32, end: u32) -> Result<BlockRecord, &'static str> {
-        Ok(BlockRecord {
+    fn block(node: u32, parent: u32, end: u32) -> Result<(BlockRecord, BlockCold), &'static str> {
+        let hot = BlockRecord {
             node: NodeId::from_raw(node).ok_or("node")?,
             parent,
             end,
@@ -720,6 +724,8 @@ mod tests {
             y: 0.0,
             width: 0.0,
             height: 0.0,
+        };
+        let cold = BlockCold {
             first_baseline: 0.0,
             last_baseline: 0.0,
             margin_top: 0.0,
@@ -727,13 +733,15 @@ mod tests {
             reach_top: 0.0,
             reach_bottom: 0.0,
             key: [0; 2],
-        })
+        };
+        Ok((hot, cold))
     }
 
     fn records(blocks: &[(u32, u32)]) -> Result<Records, &'static str> {
         let mut records = Records::default();
         for (at, &(parent, end)) in blocks.iter().enumerate() {
-            records.blocks.push(block(100 + at as u32, parent, end)?);
+            let (hot, cold) = block(100 + at as u32, parent, end)?;
+            records.blocks.push(hot, cold);
         }
         Ok(records)
     }

@@ -23,8 +23,8 @@ use super::island::{
 use super::kept::Kept;
 use super::probe::{marked_below, NodeLookup};
 use super::record::{
-    BlockRecord, ParagraphOverflow, ParagraphRecord, NO_RECORD, RECORD_AFTER, RECORD_ANONYMOUS,
-    RECORD_ATOMIC, RECORD_BEFORE, RECORD_ISLAND, RECORD_POSITIONED,
+    BlockCold, BlockRecord, ParagraphOverflow, ParagraphRecord, NO_RECORD, RECORD_AFTER,
+    RECORD_ANONYMOUS, RECORD_ATOMIC, RECORD_BEFORE, RECORD_ISLAND, RECORD_POSITIONED,
 };
 use super::styles::{
     is_special, Role, Styles, StylesCache, STYLE_BFC, STYLE_BIDI, STYLE_FIRST, STYLE_MARKER,
@@ -352,6 +352,9 @@ impl LayoutEngine {
             ctx.cache_enabled = false;
             ctx.suppress_cache = true;
             for (id, block) in records.blocks.live() {
+                let Some(cold) = records.blocks.cold(id) else {
+                    continue;
+                };
                 if id < skip_until {
                     continue;
                 }
@@ -419,7 +422,7 @@ impl LayoutEngine {
                 if let Some(slot) = scratch.content_widths.get_mut(id as usize) {
                     *slot = content_width(&edges, block.width);
                 }
-                let margin = record_margin(style, block, cb_width);
+                let margin = record_margin(style, block, cold, cb_width);
                 let mut rect = block.rect();
                 let split_node = box_id.and_then(|id| boxes.split_block_node(id));
                 if split_node.is_some() {
@@ -455,7 +458,7 @@ impl LayoutEngine {
                     style,
                     stacking,
                     payload,
-                    block,
+                    cold,
                 );
                 if let Some(inline_node) = split_node {
                     ctx.fragments.register_split_block(inline_node, frag);
@@ -663,7 +666,7 @@ fn alloc_block_fragment(
     style: &BoxStyle,
     stacking: bool,
     payload: FragmentPayload,
-    block: &BlockRecord,
+    cold: &BlockCold,
 ) -> FragmentId {
     let init = finished_block_init(
         frag_box,
@@ -678,10 +681,7 @@ fn alloc_block_fragment(
             || style.overflow_y != OverflowMode::Visible
             || style.clips_paint_contain(),
     )
-    .baselines(
-        baseline(block.first_baseline),
-        baseline(block.last_baseline),
-    )
+    .baselines(baseline(cold.first_baseline), baseline(cold.last_baseline))
     .payload(payload);
     let frag = ctx.fragments.alloc_fragment(init);
     match box_node_id {
@@ -1538,7 +1538,12 @@ fn content_width(edges: &ResolvedEdges, border_width: f32) -> f32 {
 }
 
 #[inline(never)]
-fn record_margin(style: &BoxStyle, block: &BlockRecord, basis: f32) -> PhysicalEdges {
+fn record_margin(
+    style: &BoxStyle,
+    block: &BlockRecord,
+    cold: &BlockCold,
+    basis: f32,
+) -> PhysicalEdges {
     let mut margin = style.margin.map(|value| value.resolve(Some(basis)));
     if !style.writing_mode.is_vertical() {
         let free = basis - block.width - margin[1].unwrap_or(0.0) - margin[3].unwrap_or(0.0);
@@ -1548,9 +1553,9 @@ fn record_margin(style: &BoxStyle, block: &BlockRecord, basis: f32) -> PhysicalE
         margin[1] = Some(if rtl { start } else { end });
     }
     PhysicalEdges {
-        top: block.margin_top,
+        top: cold.margin_top,
         right: margin[1].unwrap_or(0.0),
-        bottom: block.margin_bottom,
+        bottom: cold.margin_bottom,
         left: margin[3].unwrap_or(0.0),
     }
 }

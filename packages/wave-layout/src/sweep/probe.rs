@@ -20,8 +20,8 @@ use super::flow::Frame;
 use super::island::{node_boxes, preorder, BoxIdentity, Islands, NodeBoxes, OldLayout};
 use super::kept::Kept;
 use super::record::{
-    BlockRecord, Origin, ParagraphRecord, RECORD_ANONYMOUS, RECORD_ATOMIC, RECORD_ISLAND,
-    RECORD_POSITIONED,
+    BlockCold, BlockRecord, Origin, ParagraphRecord, RECORD_ANONYMOUS, RECORD_ATOMIC,
+    RECORD_ISLAND, RECORD_POSITIONED,
 };
 use super::styles::{Styles, StylesCache};
 use super::update::{self, Outcome};
@@ -532,19 +532,22 @@ impl SweepProbe {
     pub fn result(&self) -> String {
         let mut hash = 0xcbf2_9ce4_8422_2325;
         let mut add = |values: &[u32]| hash = hash_words(hash, values);
-        for (_, block) in self.records.blocks.live() {
+        for (id, block) in self.records.blocks.live() {
+            let Some(cold) = self.records.blocks.cold(id) else {
+                continue;
+            };
             add(&[block.node.raw(), block.parent, block.end, block.flags]);
             add(&bits(block.rect()));
             let effects = [
-                block.first_baseline,
-                block.last_baseline,
-                block.margin_top,
-                block.margin_bottom,
-                block.reach_top,
-                block.reach_bottom,
+                cold.first_baseline,
+                cold.last_baseline,
+                cold.margin_top,
+                cold.margin_bottom,
+                cold.reach_top,
+                cold.reach_bottom,
             ];
             add(&effects.map(f32::to_bits));
-            add(&block.key);
+            add(&cold.key);
         }
         for paragraph in self.records.paragraphs.iter() {
             add(&[paragraph.block, paragraph.first.raw(), paragraph.lines]);
@@ -681,12 +684,13 @@ const RAW_EXACT: u16 = RAW_RECT_EXACT | RAW_BASE_EXACT | RAW_ROUNDED_SAME;
 
 struct Raw<'a> {
     block: &'a BlockRecord,
+    cold: &'a BlockCold,
     page_y: f32,
     flags: u16,
 }
 
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(size_of::<Raw<'static>>() <= 12);
+const _: () = assert!(size_of::<Raw<'static>>() <= 16);
 
 /// The wrapper fragment and parent fragment of an atomic box whose wrapper differs from the
 /// parent's own fragment.
@@ -767,6 +771,9 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
     let mut raws: Vec<Raw<'_>> = Vec::with_capacity(count);
     let mut pos = vec![usize::MAX; count];
     for (index, block) in records.blocks.live() {
+        let Some(cold) = records.blocks.cold(index) else {
+            continue;
+        };
         origins.resize(index as usize, Origin::default());
         let parent = origins.get(block.parent as usize).copied();
         let (rounded, origin) = block.rounded(parent.unwrap_or_default());
@@ -793,20 +800,18 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
         }
         let (first, last) = old_baselines(old, id);
         let rect_exact = bits(block.rect()) == bits(exact);
-        let base_exact = (block.first_baseline + 0.0).to_bits()
+        let base_exact = (cold.first_baseline + 0.0).to_bits()
             == first
-                .map_or(block.first_baseline + 0.0, |v| v + 0.0)
+                .map_or(cold.first_baseline + 0.0, |v| v + 0.0)
                 .to_bits()
-            && (block.last_baseline + 0.0).to_bits()
-                == last
-                    .map_or(block.last_baseline + 0.0, |v| v + 0.0)
-                    .to_bits();
+            && (cold.last_baseline + 0.0).to_bits()
+                == last.map_or(cold.last_baseline + 0.0, |v| v + 0.0).to_bits();
         let page_y = origin.exact.1;
         let eligible = !island && page_y > 65_536.0 && clears_or_avoids(old, records, block);
         let close_own = (!rect_exact && close_rect(block.rect(), exact))
             || (!base_exact
-                && close_baseline(block.first_baseline, first)
-                && close_baseline(block.last_baseline, last));
+                && close_baseline(cold.first_baseline, first)
+                && close_baseline(cold.last_baseline, last));
         let mut flags = bit(RAW_OWN, !island)
             | bit(RAW_RECT_EXACT, rect_exact)
             | bit(RAW_BASE_EXACT, base_exact)
@@ -820,6 +825,7 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
         pos[index as usize] = raws.len();
         raws.push(Raw {
             block,
+            cold,
             page_y,
             flags,
         });
@@ -902,6 +908,7 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
         }
         own += 1;
         let block = raw.block;
+        let cold = raw.cold;
         let name = doc.element(block.node).map_or("", |el| &*el.local_name);
         if flags & RAW_HAS_ID == 0 {
             listed.push(format!("{:?} has no old fragment", block.node));
@@ -920,8 +927,8 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
                     raw.page_y,
                     show(block.rect()),
                     show(exact_of(old, records, block, id)),
-                    block.first_baseline,
-                    block.last_baseline,
+                    cold.first_baseline,
+                    cold.last_baseline,
                     first,
                     last,
                 ));
@@ -936,8 +943,8 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
             listed.push(format!(
                 "{} baselines {} {} expected {:?} {:?}",
                 block.node.raw(),
-                block.first_baseline,
-                block.last_baseline,
+                cold.first_baseline,
+                cold.last_baseline,
                 first,
                 last,
             ));
@@ -948,8 +955,8 @@ fn compare(doc: &Document, old: OldPage<'_>, records: &Records, report: &mut Str
                 name,
                 block.node.raw(),
                 block.flags,
-                block.margin_top,
-                block.margin_bottom,
+                cold.margin_top,
+                cold.margin_bottom,
                 show(block.rect()),
                 show(exact_of(old, records, block, id)),
             ));

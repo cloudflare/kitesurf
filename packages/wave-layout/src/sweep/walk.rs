@@ -23,8 +23,9 @@ use super::island::{Islands, Reason};
 use super::kept::Kept;
 use super::lines::{AtomicRange, ExclusionRange};
 use super::record::{
-    BlockRecord, Chunks, CounterPieces, ParagraphOverflow, ParagraphRecord, PositionedRecord,
-    RecordList, NO_BASELINE, NO_RECORD, RECORD_ANONYMOUS, RECORD_FLOATS_IN, RECORD_THROUGH,
+    BlockCold, BlockRecord, BlockTable, Chunks, CounterPieces, ParagraphOverflow, ParagraphRecord,
+    PositionedRecord, RecordList, NO_BASELINE, NO_RECORD, RECORD_ANONYMOUS, RECORD_FLOATS_IN,
+    RECORD_THROUGH,
 };
 use super::styles::{
     share_strut, Role, Styles, STYLE_BFC, STYLE_BIDI, STYLE_CLEARS, STYLE_FIRST, STYLE_MARKER,
@@ -264,7 +265,7 @@ fn space_hash(space: &ConstraintSpace) -> u64 {
 /// What the sweep found out so far.
 #[derive(Debug, Default)]
 pub(crate) struct Records {
-    pub(super) blocks: Chunks<BlockRecord>,
+    pub(super) blocks: BlockTable,
     pub(super) paragraphs: Chunks<ParagraphRecord>,
     pub(super) paragraph_overflows: Vec<ParagraphOverflow>,
     pub(super) atomics: Vec<AtomicSpec>,
@@ -836,23 +837,27 @@ impl<'a, 'r> Sweep<'a, 'r> {
         }
         let left = parent.map_or(0.0, |parent| parent.used.edge_left);
         let hash = entry.hash;
-        let record = self.records.blocks.push(BlockRecord {
-            node,
-            parent: record_parent,
-            end: 0,
-            flags: 0,
-            x: left + used.margin_left + used.shift.0,
-            y: 0.0,
-            width: used.width + used.edges_x,
-            height: 0.0,
-            first_baseline: NO_BASELINE,
-            last_baseline: NO_BASELINE,
-            margin_top: used.margin_top,
-            margin_bottom: used.margin_bottom,
-            reach_top: 0.0,
-            reach_bottom: 0.0,
-            key: [hash as u32, (hash >> 32) as u32],
-        });
+        let record = self.records.blocks.push(
+            BlockRecord {
+                node,
+                parent: record_parent,
+                end: 0,
+                flags: 0,
+                x: left + used.margin_left + used.shift.0,
+                y: 0.0,
+                width: used.width + used.edges_x,
+                height: 0.0,
+            },
+            BlockCold {
+                first_baseline: NO_BASELINE,
+                last_baseline: NO_BASELINE,
+                margin_top: used.margin_top,
+                margin_bottom: used.margin_bottom,
+                reach_top: 0.0,
+                reach_bottom: 0.0,
+                key: [hash as u32, (hash >> 32) as u32],
+            },
+        );
         let flat = entry.flat;
         let page_top = parent.map_or(0.0, |parent| {
             parent.page_top + parent.used.edge_top + parent.cursor
@@ -1092,7 +1097,9 @@ impl<'a, 'r> Sweep<'a, 'r> {
         frame.page_top = page + y;
         if let Some(record) = self.records.blocks.get_mut(record) {
             record.y = y;
-            record.margin_top = margin;
+        }
+        if let Some(cold) = self.records.blocks.cold_mut(record) {
+            cold.margin_top = margin;
         }
     }
 }
@@ -1798,21 +1805,25 @@ impl<'a, 'r> Sweep<'a, 'r> {
         }
         let end = self.records.blocks.len();
         if let Some(record) = self.records.blocks.get_mut(record_id) {
-            if let Some((all, _)) = ending.through {
+            if ending.through.is_some() {
                 record.flags |= RECORD_THROUGH;
-                record.margin_top = all.sum();
             }
             record.y = y.unwrap_or(record.y);
             record.end = end;
             record.height = ending.height;
-            record.margin_bottom = ending.margin_bottom;
-            record.first_baseline = first_baseline;
-            record.last_baseline = last_baseline;
-            record.reach_top = reach.0;
-            record.reach_bottom = reach.1.max(ending.height);
             if floats_in {
                 record.flags |= RECORD_FLOATS_IN;
             }
+        }
+        if let Some(cold) = self.records.blocks.cold_mut(record_id) {
+            if let Some((all, _)) = ending.through {
+                cold.margin_top = all.sum();
+            }
+            cold.margin_bottom = ending.margin_bottom;
+            cold.first_baseline = first_baseline;
+            cold.last_baseline = last_baseline;
+            cold.reach_top = reach.0;
+            cold.reach_bottom = reach.1.max(ending.height);
         }
         if !self.records.positioned_waiting.is_empty() {
             let establishes = self.styles.get(style).style.is_abs_cb();
@@ -1872,23 +1883,27 @@ impl<'a, 'r> Sweep<'a, 'r> {
     #[inline(never)]
     fn new_split_wrapper(&mut self, host: u32, node: NodeId) -> u32 {
         let record = self.records.blocks.len() as u32;
-        self.records.blocks.push(BlockRecord {
-            node,
-            parent: host,
-            end: u32::MAX,
-            flags: RECORD_ANONYMOUS,
-            x: 0.0,
-            y: 0.0,
-            width: 0.0,
-            height: 0.0,
-            first_baseline: NO_BASELINE,
-            last_baseline: NO_BASELINE,
-            margin_top: 0.0,
-            margin_bottom: 0.0,
-            reach_top: 0.0,
-            reach_bottom: 0.0,
-            key: [0; 2],
-        });
+        self.records.blocks.push(
+            BlockRecord {
+                node,
+                parent: host,
+                end: u32::MAX,
+                flags: RECORD_ANONYMOUS,
+                x: 0.0,
+                y: 0.0,
+                width: 0.0,
+                height: 0.0,
+            },
+            BlockCold {
+                first_baseline: NO_BASELINE,
+                last_baseline: NO_BASELINE,
+                margin_top: 0.0,
+                margin_bottom: 0.0,
+                reach_top: 0.0,
+                reach_bottom: 0.0,
+                key: [0; 2],
+            },
+        );
         record
     }
 

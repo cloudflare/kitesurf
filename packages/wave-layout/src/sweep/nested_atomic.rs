@@ -15,7 +15,9 @@ use crate::geometry::{PhysicalEdges, PhysicalSize, WritingMode};
 use crate::style_extract::{BoxStyle, DisplayMode, OverflowMode};
 use crate::sweep::flow::resolve_in;
 use crate::sweep::island::{Island, Reason};
-use crate::sweep::record::{BlockRecord, NO_BASELINE, RECORD_ATOMIC, RECORD_FLOATED, RECORD_POSITIONED};
+use crate::sweep::record::{
+    BlockCold, BlockRecord, NO_BASELINE, RECORD_ATOMIC, RECORD_FLOATED, RECORD_POSITIONED,
+};
 use crate::sweep::replaced;
 
 fn margins_of(style: &BoxStyle, basis: f32) -> PhysicalEdges {
@@ -100,6 +102,7 @@ impl Sweep<'_, '_> {
             let mut found = None;
             for index in record + 1..end {
                 let child = *self.records.blocks.get(index)?;
+                let cold = *self.records.blocks.cold(index)?;
                 if child.parent != record || child.flags & (RECORD_FLOATED | RECORD_POSITIONED) != 0
                 {
                     continue;
@@ -118,11 +121,11 @@ impl Sweep<'_, '_> {
                     continue;
                 }
                 if clips(style) {
-                    found = Some((child.y + child.height + child.margin_bottom, None));
-                } else if !child.last_baseline.is_nan() {
-                    found = Some((child.y + child.last_baseline, None));
-                } else if !child.first_baseline.is_nan() {
-                    found = Some((child.y + child.first_baseline, None));
+                    found = Some((child.y + child.height + cold.margin_bottom, None));
+                } else if !cold.last_baseline.is_nan() {
+                    found = Some((child.y + cold.last_baseline, None));
+                } else if !cold.first_baseline.is_nan() {
+                    found = Some((child.y + cold.first_baseline, None));
                 }
             }
             let (offset, next) = found?;
@@ -190,23 +193,27 @@ impl Sweep<'_, '_> {
             size.height + margins.bottom
         };
         let end = self.records.blocks.len() + 1;
-        let record = self.records.blocks.push(BlockRecord {
-            node,
-            parent,
-            end,
-            flags: RECORD_ATOMIC,
-            x: 0.0,
-            y: 0.0,
-            width: size.width,
-            height: size.height,
-            first_baseline: first.unwrap_or(NO_BASELINE),
-            last_baseline: last.unwrap_or(NO_BASELINE),
-            margin_top: margins.top,
-            margin_bottom: margins.bottom,
-            reach_top: 0.0,
-            reach_bottom: size.height,
-            key: [0; 2],
-        });
+        let record = self.records.blocks.push(
+            BlockRecord {
+                node,
+                parent,
+                end,
+                flags: RECORD_ATOMIC,
+                x: 0.0,
+                y: 0.0,
+                width: size.width,
+                height: size.height,
+            },
+            BlockCold {
+                first_baseline: first.unwrap_or(NO_BASELINE),
+                last_baseline: last.unwrap_or(NO_BASELINE),
+                margin_top: margins.top,
+                margin_bottom: margins.bottom,
+                reach_top: 0.0,
+                reach_bottom: size.height,
+                key: [0; 2],
+            },
+        );
         Ok((
             record,
             AtomicSpec {
@@ -306,6 +313,7 @@ impl Sweep<'_, '_> {
         self.work.roots.pop();
         let record = laid?;
         let root = self.records.blocks.get(record).copied().ok_or("missing")?;
+        let cold = *self.records.blocks.cold(record).ok_or("missing")?;
         let want_inside = {
             let style = &self.styles.get(style_id).style;
             display == DisplayMode::InlineBlock && !clips(style) && !style.hides_baselines()
@@ -323,7 +331,7 @@ impl Sweep<'_, '_> {
         let (first, last) = if style.hides_baselines() {
             (f32::NAN, f32::NAN)
         } else {
-            (root.first_baseline, root.last_baseline)
+            (cold.first_baseline, cold.last_baseline)
         };
         let baseline = container_baseline(
             root.height,

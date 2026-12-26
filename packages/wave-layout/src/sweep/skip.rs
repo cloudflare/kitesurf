@@ -8,7 +8,7 @@ use smallvec::SmallVec;
 
 use super::{Mark, Records, Sweep, Used};
 use crate::context::ConstraintSpace;
-use crate::sweep::record::BlockRecord;
+use crate::sweep::record::{BlockCold, BlockRecord};
 use crate::BoxId;
 use wave_dom::NodeId;
 use crate::sweep::dirty::Marks;
@@ -128,17 +128,17 @@ impl Sweep<'_, '_> {
         let hides = style.style.hides_baselines();
         let parent = self.state.frames[index - 1].record;
         self.state.frames[index].flags |= crate::sweep::flow::FRAME_SAVING;
-        let block = self.replay(inputs, node, parent)?;
+        let (block, cold) = self.replay(inputs, node, parent)?;
         let frame = &mut self.state.frames[index];
-        frame.first_baseline = block.first_baseline;
-        frame.last_baseline = block.last_baseline;
-        frame.reach = (block.reach_top, block.reach_bottom);
+        frame.first_baseline = cold.first_baseline;
+        frame.last_baseline = cold.last_baseline;
+        frame.reach = (cold.reach_top, cold.reach_bottom);
         let ending = Ending {
             height: block.height,
-            margin_bottom: block.margin_bottom,
+            margin_bottom: cold.margin_bottom,
             through: None,
         };
-        frame.collapsed_top = Strut::of(block.margin_top);
+        frame.collapsed_top = Strut::of(cold.margin_top);
         let cleared_through = self.settle_ending(index, ending);
         self.finish(
             index,
@@ -184,7 +184,12 @@ impl Sweep<'_, '_> {
         result
     }
 
-    fn replay(&mut self, inputs: Inputs, node: NodeId, parent: u32) -> Option<BlockRecord> {
+    fn replay(
+        &mut self,
+        inputs: Inputs,
+        node: NodeId,
+        parent: u32,
+    ) -> Option<(BlockRecord, BlockCold)> {
         let id = inputs.start.block - 1;
         let reads = self.state.viewport_reads.get();
         let counters = self.records.counter_pieces.len();
@@ -193,6 +198,7 @@ impl Sweep<'_, '_> {
         let old = &kept.records;
         let saved = old.reuse.saved.get(id)?;
         let block = *old.blocks.get(id)?;
+        let cold = *old.blocks.cold(id)?;
         // A change outside the range can still change a list ordinal or a counter.
         if inputs != saved.inputs
             || !kept.live(id)
@@ -214,8 +220,13 @@ impl Sweep<'_, '_> {
         {
             return None;
         }
+        if let Some(root_cold) = self.records.blocks.cold(id) {
+            if root_cold.key != cold.key {
+                return None;
+            }
+        }
         if let Some(root) = self.records.blocks.get_mut(id) {
-            if root.key != block.key || root.width.to_bits() != block.width.to_bits() {
+            if root.width.to_bits() != block.width.to_bits() {
                 return None;
             }
             root.flags = block.flags;
@@ -224,7 +235,7 @@ impl Sweep<'_, '_> {
         }
         self.records.copy_range(old, saved);
         self.islands.used = saved.islands;
-        Some(block)
+        Some((block, cold))
     }
 
     pub(in crate::sweep) fn save_range(&mut self, id: u32, blocked: bool) {

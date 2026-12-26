@@ -391,8 +391,8 @@ pub(super) fn build(
                     let hash = styles.get(style_id).hash;
                     let old = records
                         .blocks
-                        .get(index)
-                        .map(|block| block.key[0] as u64 | ((block.key[1] as u64) << 32));
+                        .cold(index)
+                        .map(|cold| cold.key[0] as u64 | ((cold.key[1] as u64) << 32));
                     old != Some(hash)
                 }
                 (Some(_), None) => true,

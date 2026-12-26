@@ -14,7 +14,7 @@ use wave_dom::{Document, NodeId};
 
 use super::flow::resolve_in;
 use super::record::{
-    BlockRecord, Chunks, Origin, NO_RECORD, RECORD_AFTER, RECORD_ANONYMOUS, RECORD_ATOMIC,
+    BlockRecord, BlockTable, Origin, NO_RECORD, RECORD_AFTER, RECORD_ANONYMOUS, RECORD_ATOMIC,
     RECORD_BEFORE, RECORD_DEAD, RECORD_FLOATED, RECORD_POSITIONED,
 };
 use super::walk::Records;
@@ -47,7 +47,7 @@ pub(crate) struct Placement {
 
 /// The live children of a record, in document order.
 pub(crate) struct RecordChildren<'a> {
-    blocks: &'a Chunks<BlockRecord>,
+    blocks: &'a BlockTable,
     end: u32,
     next: u32,
     /// Out-of-flow boxes are skipped by the flow readers and kept for paint.
@@ -432,7 +432,7 @@ impl<'a> RecordView<'a> {
     }
 
     fn children_with(&self, piece: RecordPiece, skip_positioned: bool) -> RecordChildren<'a> {
-        let blocks: &'a Chunks<BlockRecord> = &self.records.blocks;
+        let blocks: &'a BlockTable = &self.records.blocks;
         let end = blocks.get(piece.0).map_or(0, |block| block.end);
         RecordChildren {
             blocks,
@@ -765,6 +765,7 @@ impl<'a> RecordView<'a> {
 
     pub(crate) fn margin(&self, piece: RecordPiece) -> Option<PhysicalEdges> {
         let block = self.block(piece)?;
+        let cold = self.records.blocks.cold(piece.0)?;
         if let Some(&margins) = self.records.margins.get(piece.0) {
             return Some(margins);
         }
@@ -828,9 +829,9 @@ impl<'a> RecordView<'a> {
             )
         };
         Some(PhysicalEdges {
-            top: block.margin_top,
+            top: cold.margin_top,
             right,
-            bottom: block.margin_bottom,
+            bottom: cold.margin_bottom,
             left,
         })
     }

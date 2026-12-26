@@ -16,7 +16,7 @@ use crate::style_extract::{
     BorderCollapse, BoxSizing, BoxStyle, LengthPctAuto, TableLayoutMode, VerticalAlign,
 };
 use crate::sort::stable_by;
-use crate::sweep::record::{BlockRecord, NO_BASELINE, RECORD_ANONYMOUS, RECORD_POSITIONED};
+use crate::sweep::record::{BlockCold, BlockRecord, NO_BASELINE, RECORD_ANONYMOUS, RECORD_POSITIONED};
 use crate::sweep::width_store;
 use crate::sweep::table::{
     ask, layout, refusal_name, Ask, ItemSize as KernelSize, ItemSizes, Kind, Refusal, TableOut,
@@ -448,12 +448,17 @@ impl ItemSizes for Questions<'_, '_, '_, '_> {
                         .and_then(|style_id| sweep.plain_cell(node, style_id, parent, used, line));
                     if let Some(record) = record {
                         let end = sweep.records.mark();
-                        let (w, h, first, last) = sweep
+                        let (w, h) = sweep
                             .records
                             .blocks
                             .get(record)
-                            .map_or((0.0, 0.0, NO_BASELINE, NO_BASELINE), |r| {
-                                (r.width, r.height, r.first_baseline, r.last_baseline)
+                            .map_or((0.0, 0.0), |r| (r.width, r.height));
+                        let (first, last) = sweep
+                            .records
+                            .blocks
+                            .cold(record)
+                            .map_or((NO_BASELINE, NO_BASELINE), |c| {
+                                (c.first_baseline, c.last_baseline)
                             });
                         let answer = Answer {
                             inline: w,
@@ -784,6 +789,8 @@ fn emit(
                 y,
                 width: rect.width,
                 height: rect.height,
+            });
+            sorted.block_cold.push(BlockCold {
                 first_baseline: NO_BASELINE,
                 last_baseline: NO_BASELINE,
                 margin_top: 0.0,
@@ -854,7 +861,9 @@ fn emit(
             root.y = rect.y - origin.y;
             root.width = rect.width;
             root.height = rect.height;
-            root.reach_bottom = root.reach_bottom.max(rect.height);
+        }
+        if let Some(cold) = sorted.block_cold.get_mut(at) {
+            cold.reach_bottom = cold.reach_bottom.max(rect.height);
         }
         if shift_y != 0.0 {
             // Only the direct children of the cell move: their y is relative to the cell.
@@ -952,6 +961,9 @@ fn cell_shifts(
         let Some(root) = records.blocks.get(live.start.block) else {
             continue;
         };
+        let Some(cold) = records.blocks.cold(live.start.block) else {
+            continue;
+        };
         let Some(plan) = laid.get(cell.item()) else {
             continue;
         };
@@ -966,7 +978,11 @@ fn cell_shifts(
         for index in live.start.block + 1..live.end.block {
             if let Some(block) = records.blocks.get(index) {
                 if block.parent == live.start.block {
-                    bottom = bottom.max(block.y + block.height + block.margin_bottom);
+                    let bottom_margin = records
+                        .blocks
+                        .cold(index)
+                        .map_or(0.0, |cold| cold.margin_bottom);
+                    bottom = bottom.max(block.y + block.height + bottom_margin);
                 }
             }
         }
@@ -987,10 +1003,10 @@ fn cell_shifts(
         } else {
             in_flow
         };
-        let baseline = if root.first_baseline.is_nan() {
+        let baseline = if cold.first_baseline.is_nan() {
             (probe - (b[2] + p[2])).max(b[0] + p[0])
         } else {
-            root.first_baseline
+            cold.first_baseline
         };
         set_at(baseline_of, cell.item(), baseline);
         let h = out.rects.get(cell.item()).map_or(0.0, |r| r.height);

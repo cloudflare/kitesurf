@@ -42,7 +42,8 @@ use crate::sweep::flex::{ItemSize, Scratch};
 use crate::sweep::flow::{resolve, resolve_in, Ending, Used, FRAME_PLACED};
 use crate::sweep::island::{apply_order, stable_order, Island, Reason};
 use crate::sweep::record::{
-    BlockRecord, ParagraphOverflow, ParagraphRecord, RecordList, RECORD_ANONYMOUS, RECORD_DEAD,
+    BlockCold, BlockRecord, ParagraphOverflow, ParagraphRecord, RecordList, RECORD_ANONYMOUS,
+    RECORD_DEAD,
 };
 use crate::sweep::styles::{inline_key, is_special, nested_key, STYLE_CLEARS};
 use crate::BoxId;
@@ -73,8 +74,15 @@ impl Replaced {
         [key as u32, (key >> 32) as u32]
     }
 
-    fn record(&self, node: NodeId, parent: u32, x: f32, end: u32, used: Used) -> BlockRecord {
-        BlockRecord {
+    fn record(
+        &self,
+        node: NodeId,
+        parent: u32,
+        x: f32,
+        end: u32,
+        used: Used,
+    ) -> (BlockRecord, BlockCold) {
+        let hot = BlockRecord {
             node,
             parent,
             end,
@@ -83,6 +91,8 @@ impl Replaced {
             y: 0.0,
             width: self.size.width,
             height: self.size.height,
+        };
+        let cold = BlockCold {
             first_baseline: self.first.unwrap_or(NO_BASELINE),
             last_baseline: self.last.unwrap_or(NO_BASELINE),
             margin_top: used.margin_top,
@@ -90,7 +100,8 @@ impl Replaced {
             reach_top: 0.0,
             reach_bottom: self.size.height,
             key: self.key(),
-        }
+        };
+        (hot, cold)
     }
 }
 
@@ -464,10 +475,8 @@ impl Sweep<'_, '_> {
         let parts = self.replaced_parts(node, style, space)?;
         let end = self.records.blocks.len() + 1;
         let x = used.margin_left + used.shift.0;
-        Ok(self
-            .records
-            .blocks
-            .push(parts.record(node, parent, x, end, used)))
+        let (hot, cold) = parts.record(node, parent, x, end, used);
+        Ok(self.records.blocks.push(hot, cold))
     }
 
     /// A replaced block in the block flow. False when the old layout has to take it.
@@ -536,10 +545,8 @@ impl Sweep<'_, '_> {
         let parent_record = frame.record;
         let end = self.records.blocks.len() + 1;
         let x = edge_left + used.margin_left + used.shift.0;
-        let record = self
-            .records
-            .blocks
-            .push(parts.record(node, parent_record, x, end, used));
+        let (hot, cold) = parts.record(node, parent_record, x, end, used);
+        let record = self.records.blocks.push(hot, cold);
         let height = parts.size.height;
         let ending = Ending {
             height,
@@ -647,6 +654,7 @@ impl Work<'_> {
 #[derive(Default)]
 struct Sorted {
     blocks: Vec<BlockRecord>,
+    block_cold: Vec<BlockCold>,
     paragraphs: Vec<ParagraphRecord>,
     paragraph_overflows: Vec<ParagraphOverflow>,
     atomics: Vec<AtomicSpec>,
@@ -662,6 +670,7 @@ struct Sorted {
 impl Sorted {
     fn clear(&mut self) {
         self.blocks.clear();
+        self.block_cold.clear();
         self.paragraphs.clear();
         self.paragraph_overflows.clear();
         self.atomics.clear();
@@ -675,8 +684,8 @@ impl Sorted {
     }
 
     fn commit(&mut self, records: &mut Records) {
-        for block in self.blocks.drain(..) {
-            records.blocks.push(block);
+        for (block, cold) in self.blocks.drain(..).zip(self.block_cold.drain(..)) {
+            records.blocks.push(block, cold);
         }
         for text in self.paragraphs.drain(..) {
             records.paragraphs.push(text);
@@ -724,11 +733,13 @@ impl Records {
         let shift = |id| base + (id - item.start.block);
         for index in item.start.block..item.end.block {
             let mut block = *self.blocks.get(index)?;
+            let cold = *self.blocks.cold(index)?;
             if index != item.start.block {
                 block.parent = shift(block.parent);
             }
             block.end = shift(block.end);
             sorted.blocks.push(block);
+            sorted.block_cold.push(cold);
         }
         for (id, margins) in self.margins.range(item.start.block, item.end.block) {
             sorted.margins.insert(shift(id), *margins);
@@ -1141,10 +1152,11 @@ impl Items<'_, '_, '_> {
         root.y = rect.y;
         root.width = rect.width;
         root.height = rect.height;
-        root.reach_bottom = root.reach_bottom.max(rect.height);
+        let cold = self.sweep.records.blocks.cold_mut(range.start.block)?;
+        cold.reach_bottom = cold.reach_bottom.max(rect.height);
         if let Some((first, last)) = baselines {
-            root.first_baseline = first.unwrap_or(NO_BASELINE);
-            root.last_baseline = last.unwrap_or(NO_BASELINE);
+            cold.first_baseline = first.unwrap_or(NO_BASELINE);
+            cold.last_baseline = last.unwrap_or(NO_BASELINE);
         }
         Some(true)
     }
@@ -1243,28 +1255,31 @@ impl<'a> Sweep<'a, '_> {
                 _ => Err("other".to_string()),
             }
         })();
-        let reason =
-            match result.and_then(|id| self.records.blocks.get(id).ok_or("missing".to_string())) {
-                Ok(root) => {
-                    let hides = child.style.hides_baselines();
-                    let baseline = |v: f32| (!hides && !v.is_nan()).then_some(v);
-                    return Answer {
-                        inline: root.width,
-                        size: ItemSize {
-                            block: root.height,
-                            first: baseline(root.first_baseline),
-                            last: baseline(root.last_baseline),
-                        },
-                        // A replaced item takes the block size its container gives it, so the
-                        // answer for one height does not serve another.
-                        reads_height: matches!(
-                            child.node.kind,
-                            BoxKind::Replaced | BoxKind::Flex | BoxKind::Grid
-                        ) || self.reads(child.id, space).own,
-                    };
-                }
-                Err(reason) => reason,
-            };
+        let reason = match result.and_then(|id| {
+            let root = self.records.blocks.get(id).ok_or("missing".to_string())?;
+            let cold = self.records.blocks.cold(id).ok_or("missing".to_string())?;
+            Ok((root, cold))
+        }) {
+            Ok((root, cold)) => {
+                let hides = child.style.hides_baselines();
+                let baseline = |v: f32| (!hides && !v.is_nan()).then_some(v);
+                return Answer {
+                    inline: root.width,
+                    size: ItemSize {
+                        block: root.height,
+                        first: baseline(cold.first_baseline),
+                        last: baseline(cold.last_baseline),
+                    },
+                    // A replaced item takes the block size its container gives it, so the
+                    // answer for one height does not serve another.
+                    reads_height: matches!(
+                        child.node.kind,
+                        BoxKind::Replaced | BoxKind::Flex | BoxKind::Grid
+                    ) || self.reads(child.id, space).own,
+                };
+            }
+            Err(reason) => reason,
+        };
         self.tally_old("item", child.id, || reason.clone());
         *self.records.stats.leaves.entry(reason).or_default() += 1;
         self.leaf(child, parent, space)
@@ -1369,23 +1384,27 @@ impl<'a> Sweep<'a, '_> {
             .min(used.max_height)
             .max(0.0);
         let height = content + used.edges_y;
-        self.records.blocks.push(BlockRecord {
-            node,
-            parent,
-            end: record + 1,
-            flags: 0,
-            x: used.margin_left + used.shift.0,
-            y: 0.0,
-            width: used.width + used.edges_x,
-            height,
-            first_baseline,
-            last_baseline,
-            margin_top: used.margin_top,
-            margin_bottom: used.margin_bottom,
-            reach_top: 0.0f32.min(y),
-            reach_bottom: (y + lines.height).max(0.0).max(height),
-            key: [hash as u32, (hash >> 32) as u32],
-        });
+        self.records.blocks.push(
+            BlockRecord {
+                node,
+                parent,
+                end: record + 1,
+                flags: 0,
+                x: used.margin_left + used.shift.0,
+                y: 0.0,
+                width: used.width + used.edges_x,
+                height,
+            },
+            BlockCold {
+                first_baseline,
+                last_baseline,
+                margin_top: used.margin_top,
+                margin_bottom: used.margin_bottom,
+                reach_top: 0.0f32.min(y),
+                reach_bottom: (y + lines.height).max(0.0).max(height),
+                key: [hash as u32, (hash >> 32) as u32],
+            },
+        );
         self.records.paragraphs.push(ParagraphRecord {
             block: record,
             first: line.first,
@@ -1467,9 +1486,10 @@ impl<'a> Sweep<'a, '_> {
         let root = self.records.blocks.get_mut(record).ok_or("anonymous")?;
         root.end = end;
         root.height = ending.height;
-        root.first_baseline = frame.first_baseline;
-        root.last_baseline = frame.last_baseline;
-        root.reach_bottom = frame.reach.1.max(ending.height);
+        let cold = self.records.blocks.cold_mut(record).ok_or("anonymous")?;
+        cold.first_baseline = frame.first_baseline;
+        cold.last_baseline = frame.last_baseline;
+        cold.reach_bottom = frame.reach.1.max(ending.height);
         Ok(record)
     }
 
@@ -1593,12 +1613,14 @@ impl<'a> Sweep<'a, '_> {
             Direction::Rtl => me,
         };
         root.x = edge_left + margin_left + used.shift.0;
+        let rect = root.rect();
+        let cold = *self.records.blocks.cold(record)?;
         let island = Island {
-            rect: root.rect(),
+            rect,
             margin_top: used.margin_top,
             margin_bottom: used.margin_bottom,
-            first_baseline: root.first_baseline,
-            last_baseline: root.last_baseline,
+            first_baseline: cold.first_baseline,
+            last_baseline: cold.last_baseline,
             through: None,
         };
         Some((record, island))
@@ -1729,11 +1751,12 @@ impl<'a> Sweep<'a, '_> {
         root.end = 0;
         root.width = chosen.unwrap_or(used.width + used.edges_x);
         root.height = size.block;
-        root.reach_bottom = size.block;
-        root.margin_top = used.margin_top;
-        root.margin_bottom = used.margin_bottom;
-        root.first_baseline = size.first.unwrap_or(NO_BASELINE);
-        root.last_baseline = size.last.unwrap_or(NO_BASELINE);
+        let cold = self.records.blocks.cold_mut(record).ok_or("missing")?;
+        cold.reach_bottom = size.block;
+        cold.margin_top = used.margin_top;
+        cold.margin_bottom = used.margin_bottom;
+        cold.first_baseline = size.first.unwrap_or(NO_BASELINE);
+        cold.last_baseline = size.last.unwrap_or(NO_BASELINE);
         self.place_in_cb(record, container_cb);
         let end = self.records.blocks.len();
         if let Some(root) = self.records.blocks.get_mut(record) {

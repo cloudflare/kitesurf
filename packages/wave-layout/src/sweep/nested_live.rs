@@ -21,8 +21,8 @@ use crate::sweep::flow::{
 use crate::sweep::intrinsic;
 use crate::sweep::island::{apply_order, stable_order, Island, Reason};
 use crate::sweep::record::{
-    BlockRecord, ParagraphRecord, NO_BASELINE, RECORD_AFTER, RECORD_ANONYMOUS, RECORD_BEFORE,
-    RECORD_ISLAND,
+    BlockCold, BlockRecord, ParagraphRecord, NO_BASELINE, RECORD_AFTER, RECORD_ANONYMOUS,
+    RECORD_BEFORE, RECORD_ISLAND,
 };
 use crate::sweep::walk::Top;
 use crate::BoxId;
@@ -306,23 +306,27 @@ impl Sweep<'_, '_> {
             frame.used.width,
         );
         let end = self.records.blocks.len() + 1;
-        Some(self.records.blocks.push(BlockRecord {
-            node: frame.node,
-            parent: record,
-            end,
-            flags: RECORD_ANONYMOUS,
-            x,
-            y,
-            width,
-            height: 0.0,
-            first_baseline: NO_BASELINE,
-            last_baseline: NO_BASELINE,
-            margin_top: 0.0,
-            margin_bottom: 0.0,
-            reach_top: 0.0,
-            reach_bottom: 0.0,
-            key: [0; 2],
-        }))
+        Some(self.records.blocks.push(
+            BlockRecord {
+                node: frame.node,
+                parent: record,
+                end,
+                flags: RECORD_ANONYMOUS,
+                x,
+                y,
+                width,
+                height: 0.0,
+            },
+            BlockCold {
+                first_baseline: NO_BASELINE,
+                last_baseline: NO_BASELINE,
+                margin_top: 0.0,
+                margin_bottom: 0.0,
+                reach_top: 0.0,
+                reach_bottom: 0.0,
+                key: [0; 2],
+            },
+        ))
     }
 
     pub(in crate::sweep) fn live_float(
@@ -924,20 +928,22 @@ impl Sweep<'_, '_> {
         self.tally_old("item", child.id, || "text".to_string());
         let answer = self.leaf(child, parent, space);
         if let Some(root) = self.records.blocks.get_mut(block) {
-            if let Some(first) = child.node.node_id {
+            if child.node.node_id.is_some() {
                 root.flags &= !RECORD_ISLAND;
-                self.records.paragraphs.push(ParagraphRecord {
-                    block,
-                    first,
-                    lines: 0,
-                    y: used.edge_top,
-                    height: (answer.size.block - used.edges_y).max(0.0),
-                    first_baseline: root.first_baseline,
-                    last_top: 0.0,
-                    last_ascent: root.last_baseline,
-                    widths: [used.width; 2],
-                });
             }
+        }
+        if let (Some(first), Some(cold)) = (child.node.node_id, self.records.blocks.cold(block)) {
+            self.records.paragraphs.push(ParagraphRecord {
+                block,
+                first,
+                lines: 0,
+                y: used.edge_top,
+                height: (answer.size.block - used.edges_y).max(0.0),
+                first_baseline: cold.first_baseline,
+                last_top: 0.0,
+                last_ascent: cold.last_baseline,
+                widths: [used.width; 2],
+            });
         }
         answer
     }

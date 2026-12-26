@@ -11,7 +11,7 @@ use wave_dom::{Document, NodeId};
 use super::flat;
 use super::flow::{resolve_in, Strut, Used};
 use super::record::{
-    BlockRecord, ParagraphRecord, NO_BASELINE, NO_RECORD, RECORD_FLOATED, RECORD_THROUGH,
+    BlockCold, BlockRecord, ParagraphRecord, NO_BASELINE, NO_RECORD, RECORD_FLOATED, RECORD_THROUGH,
 };
 use super::styles::{Role, Styles, STYLE_BFC, STYLE_PLACES_ITEMS, STYLE_SCROLLS};
 use super::update::{
@@ -36,11 +36,11 @@ struct ChainInfo {
 #[derive(Clone, Copy)]
 enum Change<'a> {
     Paragraph(&'a ChangedParagraph),
-    Block(&'a BlockRecord),
+    Block(&'a BlockRecord, &'a BlockCold),
     /// A new last child at the block record range start..end.
     List(u32, u32),
     /// A removed last child, kept for the old flow state.
-    Removed(&'a BlockRecord),
+    Removed(&'a BlockRecord, &'a BlockCold),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -82,8 +82,9 @@ pub(super) fn propagate_block<'d>(
     styles: &mut Styles<'d>,
     root: u32,
     changed: &BlockRecord,
+    cold: &BlockCold,
 ) -> Result<Patches, &'static str> {
-    propagate_change(records, doc, styles, root, Change::Block(changed))
+    propagate_change(records, doc, styles, root, Change::Block(changed, cold))
 }
 
 /// Replay one block's children in place after appending a last child at `added`.
@@ -95,7 +96,7 @@ pub(super) fn replay_children<'d>(
     used: Used,
     bfc: bool,
     added: (u32, u32),
-) -> Result<BlockRecord, &'static str> {
+) -> Result<(BlockRecord, BlockCold), &'static str> {
     replay_root(
         records,
         doc,
@@ -116,7 +117,8 @@ pub(super) fn replay_removed<'d>(
     used: Used,
     bfc: bool,
     removed: &BlockRecord,
-) -> Result<BlockRecord, &'static str> {
+    cold: &BlockCold,
+) -> Result<(BlockRecord, BlockCold), &'static str> {
     replay_root(
         records,
         doc,
@@ -124,7 +126,7 @@ pub(super) fn replay_removed<'d>(
         style,
         used,
         bfc,
-        Change::Removed(removed),
+        Change::Removed(removed, cold),
     )
 }
 
@@ -136,7 +138,7 @@ fn replay_root<'d>(
     used: Used,
     bfc: bool,
     change: Change<'_>,
-) -> Result<BlockRecord, &'static str> {
+) -> Result<(BlockRecord, BlockCold), &'static str> {
     let block = *records.blocks.get(0).ok_or("records")?;
     let entry = styles.get(style);
     let infos = [ChainInfo {
@@ -187,8 +189,8 @@ fn propagate_change<'d>(
         }
     }
     let mut patches = Patches::default();
-    let mut child: Option<BlockRecord> = None;
-    let is_block = matches!(change, Change::Block(_));
+    let mut child: Option<(BlockRecord, BlockCold)> = None;
+    let is_block = matches!(change, Change::Block(..));
     let first = if is_block {
         infos.len().checked_sub(2).ok_or("root")?
     } else {
@@ -203,7 +205,8 @@ fn propagate_change<'d>(
         let step = if is_changed {
             change
         } else {
-            Change::Block(child.as_ref().ok_or("records")?)
+            let (hot, cold) = child.as_ref().ok_or("records")?;
+            Change::Block(hot, cold)
         };
         child = Some(replay(
             records,
@@ -300,9 +303,10 @@ fn replay<'d>(
     change: Change<'_>,
     paragraphs: &[u32],
     patches: &mut Patches,
-) -> Result<BlockRecord, &'static str> {
+) -> Result<(BlockRecord, BlockCold), &'static str> {
     let info = &infos[pos];
     let block = *records.blocks.get(info.id).ok_or("records")?;
+    let cold = *records.blocks.cold(info.id).ok_or("records")?;
     let blocks = collect_children(records, info.id, block.end)?;
     let positioned = positioned_checks(records, doc, styles, info.id)?;
     let top_open = !info.bfc && !info.used.has_top_edge;
@@ -327,13 +331,14 @@ fn replay<'d>(
         new_reach: (0.0, 0.0),
         first: None,
         last: None,
-        old_first: block.first_baseline,
-        old_last: block.last_baseline,
+        old_first: cold.first_baseline,
+        old_last: cold.last_baseline,
         positioned,
         origin_seen: Vec::new(),
         changed_hit: false,
         mixed: !blocks.is_empty(),
         block,
+        block_cold: cold,
     };
     run.origin_seen = vec![false; run.positioned.origins.len()];
     run.run(&blocks, paragraphs)?;
@@ -362,13 +367,14 @@ struct Replay<'a, 'd> {
     changed_hit: bool,
     mixed: bool,
     block: BlockRecord,
+    block_cold: BlockCold,
 }
 
 impl Replay<'_, '_> {
     fn run(&mut self, blocks: &[u32], paragraphs: &[u32]) -> Result<(), &'static str> {
         self.run_children(blocks, paragraphs)?;
-        if let Change::Removed(record) = self.change {
-            self.removed_item(record)?;
+        if let Change::Removed(record, cold) = self.change {
+            self.removed_item(record, cold)?;
         }
         Ok(())
     }
@@ -452,11 +458,15 @@ impl Replay<'_, '_> {
         Ok(())
     }
 
-    fn removed_item(&mut self, old_rec: &BlockRecord) -> Result<(), &'static str> {
+    fn removed_item(
+        &mut self,
+        old_rec: &BlockRecord,
+        cold: &BlockCold,
+    ) -> Result<(), &'static str> {
         if old_rec.flags & RECORD_THROUGH != 0 {
             return Err("through");
         }
-        let old_placed = self.place(self.old, old_rec.margin_top);
+        let old_placed = self.place(self.old, cold.margin_top);
         let edge = self.info.used.edge_top;
         let shift = self.block_shift(NO_RECORD, old_rec, edge, old_placed)?;
         let old_y = (edge + old_placed) + shift;
@@ -465,11 +475,11 @@ impl Replay<'_, '_> {
         }
         self.changed_hit = true;
         self.old.cursor = old_placed + old_rec.height.max(0.0);
-        self.old.pending = Strut::of(old_rec.margin_bottom);
+        self.old.pending = Strut::of(cold.margin_bottom);
         self.old.top_open = false;
         self.old_reach = (
-            self.old_reach.0.min(old_y + old_rec.reach_top),
-            self.old_reach.1.max(old_y + old_rec.reach_bottom),
+            self.old_reach.0.min(old_y + cold.reach_top),
+            self.old_reach.1.max(old_y + cold.reach_bottom),
         );
         Ok(())
     }
@@ -534,9 +544,10 @@ impl Replay<'_, '_> {
 
     fn block_item(&mut self, index: u32) -> Result<(), &'static str> {
         let old_rec = *self.records.blocks.get(index).ok_or("records")?;
+        let old_cold = *self.records.blocks.cold(index).ok_or("records")?;
         // A float before an appended or removed last child keeps its place and the flow.
         if old_rec.flags & RECORD_FLOATED != 0 {
-            if matches!(self.change, Change::List(..) | Change::Removed(_)) {
+            if matches!(self.change, Change::List(..) | Change::Removed(..)) {
                 return Ok(());
             }
             return Err("floats");
@@ -559,7 +570,7 @@ impl Replay<'_, '_> {
                 )
                 .shift
                 .1;
-                let new_placed = self.place(self.new, old_rec.margin_top);
+                let new_placed = self.place(self.new, old_cold.margin_top);
                 let new_y = self.info.used.edge_top + new_placed + shift;
                 self.changed_hit = true;
                 self.patches.blocks.push((
@@ -568,19 +579,20 @@ impl Replay<'_, '_> {
                         y: new_y,
                         ..old_rec
                     },
+                    old_cold,
                 ));
                 self.new.cursor = new_placed + old_rec.height.max(0.0);
-                self.new.pending = Strut::of(old_rec.margin_bottom);
+                self.new.pending = Strut::of(old_cold.margin_bottom);
                 self.new.top_open = false;
                 self.new_reach = (
-                    self.new_reach.0.min(new_y + old_rec.reach_top),
-                    self.new_reach.1.max(new_y + old_rec.reach_bottom),
+                    self.new_reach.0.min(new_y + old_cold.reach_top),
+                    self.new_reach.1.max(new_y + old_cold.reach_bottom),
                 );
                 return self.note_block_baseline(
                     index,
                     new_y,
-                    old_rec.first_baseline,
-                    old_rec.last_baseline,
+                    old_cold.first_baseline,
+                    old_cold.last_baseline,
                 );
             }
         }
@@ -588,20 +600,20 @@ impl Replay<'_, '_> {
             .infos
             .get(self.pos + 1)
             .map_or(NO_RECORD, |info| info.id);
-        let changed = matches!(self.change, Change::Block(_)) && index == child;
-        let new = match self.change {
-            Change::Block(c) if index == child => *c,
-            _ => old_rec,
+        let changed = matches!(self.change, Change::Block(..)) && index == child;
+        let (new, new_cold) = match self.change {
+            Change::Block(hot, cold) if index == child => (*hot, *cold),
+            _ => (old_rec, old_cold),
         };
         if old_rec.flags & RECORD_THROUGH != 0 || new.flags & RECORD_THROUGH != 0 {
-            return self.through_item(index, old_rec, new, changed);
+            return self.through_item(index, old_rec, old_cold, new, new_cold, changed);
         }
         let (new_margin_top, new_margin_bottom) = if changed {
-            (new.margin_top, new.margin_bottom)
+            (new_cold.margin_top, new_cold.margin_bottom)
         } else {
-            (old_rec.margin_top, old_rec.margin_bottom)
+            (old_cold.margin_top, old_cold.margin_bottom)
         };
-        let old_placed = self.place(self.old, old_rec.margin_top);
+        let old_placed = self.place(self.old, old_cold.margin_top);
         let new_placed = self.place(self.new, new_margin_top);
         let edge = self.info.used.edge_top;
         let shift = self.block_shift(index, &old_rec, edge, old_placed)?;
@@ -621,21 +633,27 @@ impl Replay<'_, '_> {
                     y: new_y,
                     ..old_rec
                 },
+                old_cold,
             ));
         }
         self.old.cursor = old_placed + old_rec.height.max(0.0);
-        self.old.pending = Strut::of(old_rec.margin_bottom);
+        self.old.pending = Strut::of(old_cold.margin_bottom);
         self.old.top_open = false;
         self.new.cursor = new_placed + new.height.max(0.0);
         self.new.pending = Strut::of(new_margin_bottom);
         self.new.top_open = false;
         self.note_reach(
-            old_y + old_rec.reach_top,
-            old_y + old_rec.reach_bottom,
-            new_y + new.reach_top,
-            new_y + new.reach_bottom,
+            old_y + old_cold.reach_top,
+            old_y + old_cold.reach_bottom,
+            new_y + new_cold.reach_top,
+            new_y + new_cold.reach_bottom,
         );
-        self.note_block_baseline(index, new_y, new.first_baseline, new.last_baseline)
+        self.note_block_baseline(
+            index,
+            new_y,
+            new_cold.first_baseline,
+            new_cold.last_baseline,
+        )
     }
 
     /// Place a child whose margins collapse through it, with its collapsed struts.
@@ -643,7 +661,9 @@ impl Replay<'_, '_> {
         &mut self,
         index: u32,
         old_rec: BlockRecord,
+        old_cold: BlockCold,
         new: BlockRecord,
+        new_cold: BlockCold,
         changed: bool,
     ) -> Result<(), &'static str> {
         if changed && old_rec.flags & RECORD_THROUGH != 0 {
@@ -661,7 +681,7 @@ impl Replay<'_, '_> {
             let struts =
                 through_strut(self.doc, self.styles, node, basis, height_basis, dir, align)
                     .ok_or("through")?;
-            if !struts_match(&struts, &old_rec) {
+            if !struts_match(&struts, &old_cold) {
                 return Err("through");
             }
             let placed = if self.old.top_open {
@@ -672,9 +692,9 @@ impl Replay<'_, '_> {
             self.old.pending = self.old.pending.with(struts.0);
             placed
         } else {
-            let placed = self.place(self.old, old_rec.margin_top);
+            let placed = self.place(self.old, old_cold.margin_top);
             self.old.cursor = placed + old_rec.height.max(0.0);
-            self.old.pending = Strut::of(old_rec.margin_bottom);
+            self.old.pending = Strut::of(old_cold.margin_bottom);
             self.old.top_open = false;
             placed
         };
@@ -682,7 +702,7 @@ impl Replay<'_, '_> {
             let struts =
                 through_strut(self.doc, self.styles, node, basis, height_basis, dir, align)
                     .ok_or("through")?;
-            if !struts_match(&struts, &new) {
+            if !struts_match(&struts, &new_cold) {
                 return Err("through");
             }
             let placed = if self.new.top_open {
@@ -693,9 +713,9 @@ impl Replay<'_, '_> {
             self.new.pending = self.new.pending.with(struts.0);
             placed
         } else {
-            let placed = self.place(self.new, new.margin_top);
+            let placed = self.place(self.new, new_cold.margin_top);
             self.new.cursor = placed + new.height.max(0.0);
-            self.new.pending = Strut::of(new.margin_bottom);
+            self.new.pending = Strut::of(new_cold.margin_bottom);
             self.new.top_open = false;
             placed
         };
@@ -716,15 +736,21 @@ impl Replay<'_, '_> {
                     y: new_y,
                     ..old_rec
                 },
+                old_cold,
             ));
         }
         self.note_reach(
-            old_y + old_rec.reach_top,
-            old_y + old_rec.reach_bottom,
-            new_y + new.reach_top,
-            new_y + new.reach_bottom,
+            old_y + old_cold.reach_top,
+            old_y + old_cold.reach_bottom,
+            new_y + new_cold.reach_top,
+            new_y + new_cold.reach_bottom,
         );
-        self.note_block_baseline(index, new_y, new.first_baseline, new.last_baseline)
+        self.note_block_baseline(
+            index,
+            new_y,
+            new_cold.first_baseline,
+            new_cold.last_baseline,
+        )
     }
 
     fn paragraph_item(&mut self, index: u32) -> Result<(), &'static str> {
@@ -887,7 +913,7 @@ impl Replay<'_, '_> {
         }
     }
 
-    fn finish(mut self) -> Result<BlockRecord, &'static str> {
+    fn finish(mut self) -> Result<(BlockRecord, BlockCold), &'static str> {
         if !self.changed_hit {
             return Err("order");
         }
@@ -912,14 +938,14 @@ impl Replay<'_, '_> {
         let auto_height = used.height.is_none();
         let old = ending(used, bfc, self.old.cursor, self.old.pending);
         if old.height.to_bits() != self.block.height.to_bits()
-            || old.margin_bottom.to_bits() != self.block.margin_bottom.to_bits()
+            || old.margin_bottom.to_bits() != self.block_cold.margin_bottom.to_bits()
             || (auto_height && old.content.to_bits() != old.auto_content.to_bits())
         {
             return Err("layout");
         }
         let old_rb = self.old_reach.1.max(old.height);
-        if self.old_reach.0.to_bits() != self.block.reach_top.to_bits()
-            || old_rb.to_bits() != self.block.reach_bottom.to_bits()
+        if self.old_reach.0.to_bits() != self.block_cold.reach_top.to_bits()
+            || old_rb.to_bits() != self.block_cold.reach_bottom.to_bits()
         {
             return Err("layout");
         }
@@ -938,20 +964,25 @@ impl Replay<'_, '_> {
         )?;
         let result = BlockRecord {
             height: new.height,
+            ..self.block
+        };
+        let result_cold = BlockCold {
             margin_bottom: new.margin_bottom,
             first_baseline: first,
             last_baseline: last,
             reach_top: self.new_reach.0,
             reach_bottom: new_rb,
-            ..self.block
+            ..self.block_cold
         };
-        self.patches.blocks.push((self.info.id, result));
-        Ok(result)
+        self.patches
+            .blocks
+            .push((self.info.id, result, result_cold));
+        Ok((result, result_cold))
     }
 }
 
 /// Whether the collapsed struts of a through block match the scalar margins it recorded.
-fn struts_match(struts: &(Strut, Strut), block: &BlockRecord) -> bool {
+fn struts_match(struts: &(Strut, Strut), block: &BlockCold) -> bool {
     let sum = struts.0.sum();
     sum.to_bits() == block.margin_top.to_bits() && sum.to_bits() == block.margin_bottom.to_bits()
 }

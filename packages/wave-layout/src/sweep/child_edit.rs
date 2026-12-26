@@ -96,9 +96,12 @@ fn float_reaches(records: &Records, root: u32, child_top: f32) -> bool {
     }
     let limit = top + child_top;
     records.blocks.live().any(|(id, block)| {
+        let margin_bottom = records
+            .blocks
+            .cold(id)
+            .map_or(0.0, |cold| cold.margin_bottom);
         block.flags & RECORD_FLOATED != 0
-            && absolute(id)
-                .is_none_or(|y| y <= limit && y + block.height + block.margin_bottom > limit)
+            && absolute(id).is_none_or(|y| y <= limit && y + block.height + margin_bottom > limit)
     })
 }
 
@@ -447,6 +450,7 @@ fn attempt<'a>(
     root: u32,
 ) -> Result<Attempt, &'static str> {
     let block = *records.blocks.get(root).ok_or("records")?;
+    let block_cold = *records.blocks.cold(root).ok_or("records")?;
     let el = doc.element(block.node).ok_or("block")?;
     if update::needs_flat(doc, block.node, el) {
         return Err("flat");
@@ -501,13 +505,15 @@ fn attempt<'a>(
     if parent.is_none() {
         let entry = styles.get(style);
         let hash = entry.hash;
-        if block.key != [hash as u32, (hash >> 32) as u32]
+        if block_cold.key != [hash as u32, (hash >> 32) as u32]
             || block.width.to_bits() != (used.width + used.edges_x).to_bits()
-            || block.margin_top.to_bits() != used.margin_top.to_bits()
+            || block_cold.margin_top.to_bits() != used.margin_top.to_bits()
         {
             return Ok(Attempt::Lift);
         }
-    } else if block.key != [0; 2] || block.margin_top.to_bits() != used.margin_top.to_bits() {
+    } else if block_cold.key != [0; 2]
+        || block_cold.margin_top.to_bits() != used.margin_top.to_bits()
+    {
         return Ok(Attempt::Lift);
     }
     let old_end = block.end;
@@ -571,6 +577,7 @@ fn attempt<'a>(
         strip_outside_positioned(&mut scratch, &outside)?;
     }
     let mut new_root = *scratch.blocks.get(0).ok_or("subtree")?;
+    let new_cold = *scratch.blocks.cold(0).ok_or("subtree")?;
     if new_root.end != scratch.blocks.len() {
         return Err("subtree");
     }
@@ -581,18 +588,18 @@ fn attempt<'a>(
     }
     let same = |a: f32, b: f32| a.to_bits() == b.to_bits();
     if !same(new_root.width, block.width)
-        || !same(new_root.margin_top, block.margin_top)
+        || !same(new_cold.margin_top, block_cold.margin_top)
         || new_root.flags != block.flags
-        || new_root.key != block.key
+        || new_cold.key != block_cold.key
     {
         return Ok(Attempt::Lift);
     }
     let moved = !same(new_root.height, block.height)
-        || !same(new_root.margin_bottom, block.margin_bottom)
-        || !same(new_root.first_baseline, block.first_baseline)
-        || !same(new_root.last_baseline, block.last_baseline)
-        || !same(new_root.reach_top, block.reach_top)
-        || !same(new_root.reach_bottom, block.reach_bottom);
+        || !same(new_cold.margin_bottom, block_cold.margin_bottom)
+        || !same(new_cold.first_baseline, block_cold.first_baseline)
+        || !same(new_cold.last_baseline, block_cold.last_baseline)
+        || !same(new_cold.reach_top, block_cold.reach_top)
+        || !same(new_cold.reach_bottom, block_cold.reach_bottom);
     let patches = if moved {
         if block.parent == NO_RECORD {
             None
@@ -600,7 +607,7 @@ fn attempt<'a>(
             return Ok(Attempt::Lift);
         } else {
             Some(shift::propagate_block(
-                records, doc, styles, root, &new_root,
+                records, doc, styles, root, &new_root, &new_cold,
             )?)
         }
     } else {
@@ -901,13 +908,13 @@ fn append_last<'a>(
     child.parent = 0;
     child.x = used.edge_left + child_used.margin_left + child_used.shift.0;
     local.blocks.get_mut(0).ok_or("records")?.end = len;
-    let new_root =
+    let (new_root, new_cold) =
         shift::replay_children(&mut local, doc, styles, style, *used, bfc, (added, len))?;
     let child_top = local.blocks.get(added).ok_or("records")?.y;
     if float_reaches(records, root, child_top) {
         return Err("floats");
     }
-    let patches = shift::propagate_block(records, doc, styles, root, &new_root)?;
+    let patches = shift::propagate_block(records, doc, styles, root, &new_root, &new_cold)?;
     update::write_patches(records, patches);
     records.splice(root..old_end, local)?;
     Ok(())
@@ -981,10 +988,11 @@ fn remove_last<'a>(
     }
     let mut dead = Records::default();
     let mut record = removed;
+    let removed_cold = *local.blocks.cold(removed_at).ok_or("records")?;
     record.flags = RECORD_DEAD;
     record.parent = NO_RECORD;
     record.end = 1;
-    dead.blocks.push(record);
+    dead.blocks.push(record, removed_cold);
     dead.first_dead = Some(0);
     local.splice(removed_at..removed.end, dead)?;
     if !removed_safe(records, doc, root + removed_at, &local) {
@@ -995,8 +1003,17 @@ fn remove_last<'a>(
         .is_some_and(|el| el.ns.is_html() && &*el.local_name == "body");
     let entry = styles.get(style);
     let bfc = entry.flags & STYLE_BFC != 0 || (entry.flags & STYLE_SCROLLS != 0 && !is_body);
-    let new_root = shift::replay_removed(&mut local, doc, styles, style, *used, bfc, &removed)?;
-    let patches = shift::propagate_block(records, doc, styles, root, &new_root)?;
+    let (new_root, new_cold) = shift::replay_removed(
+        &mut local,
+        doc,
+        styles,
+        style,
+        *used,
+        bfc,
+        &removed,
+        &removed_cold,
+    )?;
+    let patches = shift::propagate_block(records, doc, styles, root, &new_root, &new_cold)?;
     update::write_patches(records, patches);
     records.splice(root..old_end, local)?;
     Ok(())

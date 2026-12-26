@@ -21,8 +21,8 @@ use super::kept::Ask;
 use super::walk::nested::Mark;
 use super::lines::{AtomicRange, ExclusionRange};
 use super::record::{
-    BlockRecord, ParagraphRecord, RECORD_CUT, RECORD_FLOATED, RECORD_FLOATS_IN, RECORD_ISLAND,
-    RECORD_THROUGH,
+    BlockCold, BlockRecord, ParagraphRecord, RECORD_CUT, RECORD_FLOATED, RECORD_FLOATS_IN,
+    RECORD_ISLAND, RECORD_THROUGH,
 };
 use super::replaced;
 use super::styles::{
@@ -1771,23 +1771,27 @@ impl Sweep<'_, '_> {
 
     pub(super) fn push_island_at(&mut self, parent: u32, node: NodeId, old: &Island) -> u32 {
         let end = self.records.blocks.len() + 1;
-        self.records.blocks.push(BlockRecord {
-            node,
-            parent,
-            end,
-            flags: RECORD_ISLAND,
-            x: old.rect.x,
-            y: old.rect.y,
-            width: old.rect.width,
-            height: old.rect.height,
-            first_baseline: old.first_baseline,
-            last_baseline: old.last_baseline,
-            margin_top: old.margin_top,
-            margin_bottom: old.margin_bottom,
-            reach_top: 0.0,
-            reach_bottom: old.rect.height,
-            key: [0; 2],
-        })
+        self.records.blocks.push(
+            BlockRecord {
+                node,
+                parent,
+                end,
+                flags: RECORD_ISLAND,
+                x: old.rect.x,
+                y: old.rect.y,
+                width: old.rect.width,
+                height: old.rect.height,
+            },
+            BlockCold {
+                first_baseline: old.first_baseline,
+                last_baseline: old.last_baseline,
+                margin_top: old.margin_top,
+                margin_bottom: old.margin_bottom,
+                reach_top: 0.0,
+                reach_bottom: old.rect.height,
+                key: [0; 2],
+            },
+        )
     }
 
     /// Lay out a block whose width sizes from its content at that width, or `None` for the old
@@ -1883,15 +1887,16 @@ impl Sweep<'_, '_> {
             root.x = edge_left + used.margin_left + used.shift.0;
         }
         let root = self.records.blocks.get(record).copied()?;
+        let cold = *self.records.blocks.cold(record)?;
         Some((
             record,
             Island {
                 rect: root.rect(),
-                margin_top: root.margin_top,
-                margin_bottom: root.margin_bottom,
+                margin_top: cold.margin_top,
+                margin_bottom: cold.margin_bottom,
                 through: None,
-                first_baseline: root.first_baseline,
-                last_baseline: root.last_baseline,
+                first_baseline: cold.first_baseline,
+                last_baseline: cold.last_baseline,
             },
         ))
     }

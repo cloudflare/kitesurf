@@ -17,8 +17,8 @@ use crate::context::FloatExclusion;
 use crate::fc::inline::AtomicSpec;
 use crate::sweep::island::{preorder, OldLayout};
 use crate::sweep::record::{
-    BlockRecord, ParagraphRecord, PositionedRecord, RECORD_AFTER, RECORD_ANONYMOUS, RECORD_BEFORE,
-    RECORD_ISLAND,
+    BlockCold, BlockRecord, ParagraphRecord, PositionedRecord, RECORD_AFTER, RECORD_ANONYMOUS,
+    RECORD_BEFORE, RECORD_ISLAND,
 };
 use crate::sweep::walk::{Records, Sweep};
 use crate::BoxId;
@@ -110,7 +110,8 @@ impl Records {
                 *tally.dropped.entry(key(block)).or_default() -= 1;
             }
         }
-        let bytes = (end.block - start.block) as usize * size_of::<BlockRecord>()
+        let block_bytes = size_of::<BlockRecord>() + size_of::<BlockCold>();
+        let bytes = (end.block - start.block) as usize * block_bytes
             + (end.paragraph - start.paragraph) as usize * size_of::<ParagraphRecord>()
             + (end.atomics - start.atomics) * size_of::<AtomicSpec>()
             + (end.exclusions - start.exclusions) * size_of::<FloatExclusion>()

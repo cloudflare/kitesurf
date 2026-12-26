@@ -227,7 +227,10 @@ impl Kept {
         let Some(block) = self.records.blocks.get(old.block) else {
             return 6;
         };
-        let key = u64::from(block.key[0]) | (u64::from(block.key[1]) << 32);
+        let Some(cold) = self.records.blocks.cold(old.block) else {
+            return 6;
+        };
+        let key = u64::from(cold.key[0]) | (u64::from(cold.key[1]) << 32);
         if block.node != ask.block || key != ask.hash || !self.live(old.block) {
             return 6;
         }
@@ -259,7 +262,8 @@ impl Kept {
         }
     }
 
-    /// The old paragraph with the same first node, from a table built on the first out-of-order ask.
+    /// The old paragraph with the same first node, from a table built on the first out-of-order
+    /// ask.
     fn find(&mut self, ask: &Ask<'_>, total: u32) -> Option<u32> {
         if self.index.is_empty() {
             self.build_index();
