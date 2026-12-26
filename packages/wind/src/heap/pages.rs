@@ -60,19 +60,6 @@ fn decode_header(word0: u64, word1: u64, word2: u64, word3: u64) -> ObjHeader {
     }
 }
 
-#[inline(always)]
-fn fresh_header_words(class: SlabClass, header: &ObjHeader) -> ([u64; 2], [u64; 2]) {
-    let proto = header.proto.map_or(0, ObjectId::raw);
-    let elements = header.elements.map_or(0, ElementsId::raw);
-    let word0 = u64::from(header.shape.0) | (u64::from(proto) << 32);
-    let word1 = u64::from(elements) | (u64::from(header.aux) << 32);
-    let word3 = u64::from(header.flags)
-        | (u64::from(header.kind.as_u8()) << 16)
-        | (u64::from(class.inline_slots()) << 24)
-        | (u64::from(header.aux_u32) << 32);
-    ([word0, word1], [header.payload, word3])
-}
-
 // Checks word 3 before words 0..2 and skips `dispose` for free, plain ordinary, plain
 // closure, plain inline promise, and plain array cells with no complex cleanup.
 #[allow(clippy::too_many_arguments)]
@@ -513,52 +500,6 @@ impl Heap {
         ObjectId::from_raw(granule)
     }
 
-    /// Allocates a `Class2` cell with all four inline slots populated directly.
-    /// Skips write barriers and redundant undefined fills for freshly born cells.
-    #[inline]
-    pub(crate) fn alloc_class2_inline4(
-        &mut self,
-        header: ObjHeader,
-        v0: Value,
-        v1: Value,
-        v2: Value,
-        v3: Value,
-    ) -> ObjectId {
-        #[cfg(feature = "gc_zeal")]
-        crate::gc::collect_before_allocation(self);
-        debug_assert_eq!(header.flags & FLAG_CLEAN, 0);
-        let granule = self.take_granule(SlabClass::Class2);
-        let (first, second) = fresh_header_words(SlabClass::Class2, &header);
-        let start = granule as usize;
-        let cells = &mut self.cells[start..start + 4];
-        cells[0] = first;
-        cells[1] = second;
-        cells[2] = [v0.0, v1.0];
-        cells[3] = [v2.0, v3.0];
-        self.live_bytes += SlabClass::Class2.cell_bytes() as usize;
-        self.alloc_count += 1;
-        self.allocs_since_gc[SlabClass::Class2.index()] =
-            self.allocs_since_gc[SlabClass::Class2.index()].saturating_add(1);
-        ObjectId::from_raw(granule).expect("granted slab granule is nonzero")
-    }
-
-    /// Reads all four inline slots of a `Class2` cell under one slice check.
-    /// Avoids separate bounds checks when stepping `for-in` state objects.
-    #[cfg(test)]
-    #[inline(always)]
-    pub(crate) fn inline_values4(&self, id: ObjectId) -> Option<(Value, Value, Value, Value)> {
-        let pair = self
-            .cells
-            .get(id.raw() as usize + 2..)?
-            .first_chunk::<2>()?;
-        Some((
-            Value(pair[0][0]),
-            Value(pair[0][1]),
-            Value(pair[1][0]),
-            Value(pair[1][1]),
-        ))
-    }
-
     /// Writes inline slot `slot` on a freshly allocated or already-dirty cell.
     /// Callers must guarantee `FLAG_CLEAN` is clear on `id`.
     #[inline(always)]
@@ -968,25 +909,9 @@ mod tests {
     }
 
     #[test]
-    fn fresh_alloc_and_write_helpers_populate_slots_and_leave_clean_clear() {
+    fn write_helpers_for_fresh_objects_leave_the_clean_mark_clear() {
         let mut heap = Heap::new();
-        let id = heap.alloc_class2_inline4(
-            ObjHeader::new(ObjectKind::Ordinary),
-            Value::from_i32(10),
-            Value::from_i32(20),
-            Value::from_i32(30),
-            Value::from_i32(40),
-        );
-        assert_eq!(
-            heap.inline_values4(id),
-            Some((
-                Value::from_i32(10),
-                Value::from_i32(20),
-                Value::from_i32(30),
-                Value::from_i32(40)
-            ))
-        );
-        assert_eq!(heap.inline_value(id, 3), Value::from_i32(40));
+        let id = heap.alloc_object(SlabClass::Class2, ObjHeader::new(ObjectKind::Ordinary));
         assert_eq!(heap.header(id).inline_cap, 4);
         assert_eq!(heap.get_word(id.raw(), 3) & u64::from(FLAG_CLEAN), 0);
         heap.set_inline_fresh(id, 2, Value::from_i32(99));

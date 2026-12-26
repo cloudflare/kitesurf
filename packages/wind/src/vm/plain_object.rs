@@ -581,9 +581,12 @@ pub(crate) fn delete(vm: &mut Vm, id: ObjectId, atom: Atom, from_source: bool) -
         if !configurable(slot.flags) {
             return Some(false);
         }
-        if let Some(next) = vm.heap.shapes.without(header.shape, atom, from_source) {
-            if from_source
-                && header.shape.is_dynamic()
+        let mut next = vm.heap.shapes.without(header.shape, atom, from_source);
+        if next.is_none() && !from_source && vm.heap.shapes.confirm_computed(header.shape, atom) {
+            next = vm.heap.shapes.without(header.shape, atom, true);
+        }
+        if let Some(next) = next {
+            if header.shape.is_dynamic()
                 && !slot.flags.invalidates_prototype_ic()
                 && let Some(shape_data) = vm.heap.shapes.shape(header.shape)
             {

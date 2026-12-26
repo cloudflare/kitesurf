@@ -91,8 +91,9 @@ pub(crate) use create::remember_generators;
 pub(crate) use create::try_call_special;
 mod delegate;
 mod for_in;
-pub(crate) use for_in::{for_in_next_fast, for_in_next_register, for_in_start, for_in_start_fast};
-use for_in::for_in_next;
+pub(crate) use for_in::{
+    for_in_next_fast, for_in_next_register, for_in_start_fast, for_in_start_register,
+};
 pub(super) mod protocol;
 use delegate::DelegatePhase;
 pub(crate) use protocol::get_iterator;
@@ -210,9 +211,6 @@ pub(crate) fn iter_next(
 ) -> Result<(Value, bool), JsError> {
     if token.is_null() {
         return Ok((Value::UNDEFINED, true));
-    }
-    if let Some(state) = token.as_object() {
-        return for_in_next(vm, host, state);
     }
     let Some(state) = state_at_mut(vm, token) else {
         return Err(internal_error("invalid iterator token"));

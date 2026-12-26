@@ -466,6 +466,7 @@ impl ElementsArena {
         if self.has_values.contains(raw) != holds {
             self.note_has_values(raw, holds);
         }
+        self.bump_layout_epoch();
         Some(out)
     }
 
@@ -486,6 +487,7 @@ impl ElementsArena {
         if self.has_values.contains(raw) != holds {
             self.note_has_values(raw, holds);
         }
+        self.bump_layout_epoch();
         Some(out)
     }
 }
@@ -835,6 +837,63 @@ impl super::Heap {
             }
         };
         self.alloc_dense_array_cell_raw(elem_raw, proto)
+    }
+}
+
+impl crate::vm::Vm {
+    /// Overwrites a dense array element, fills a `PackedValues` hole, or appends to a `PackedF64`
+    /// array with spare capacity when `Array.prototype` is verified free of index names.
+    #[inline(always)]
+    pub(crate) fn overwrite_or_fill_array_slot(
+        &mut self,
+        id: crate::value::ObjectId,
+        elements: ElementsId,
+        index: u32,
+        value: Value,
+    ) -> Option<()> {
+        self.heap.elements.assert_mutable(elements);
+        let position = index as usize;
+        let mut structural = false;
+        match self.heap.elements.slots.slot_mut(elements.raw())? {
+            ElementsKind::PackedF64(data) => {
+                let number = value.as_f64()?;
+                if let Some(slot) = data.get_mut(position) {
+                    *slot = number;
+                } else if position == data.len()
+                    && position < crate::builtins::MAX_DENSE_ARRAY_LEN as usize
+                    && Self::plain_array_hole_clear(&self.heap.cells, &self.heap.shapes, id)
+                    && data.len() < data.capacity()
+                {
+                    data.push(number);
+                    structural = true;
+                } else {
+                    return None;
+                }
+            }
+            ElementsKind::PackedI32(data) => *data.get_mut(position)? = value.as_i32()?,
+            ElementsKind::PackedValues(data) => {
+                let slot = data.get_mut(position)?;
+                let was_empty = slot.is_empty();
+                if was_empty
+                    && !Self::plain_array_hole_clear(&self.heap.cells, &self.heap.shapes, id)
+                {
+                    return None;
+                }
+                *slot = value;
+                if value.is_gc_managed() {
+                    self.heap
+                        .elements
+                        .slots
+                        .note_write_at(elements.raw(), position);
+                }
+                structural = was_empty;
+            }
+            _ => return None,
+        }
+        if structural {
+            self.heap.elements.bump_layout_epoch();
+        }
+        Some(())
     }
 }
 

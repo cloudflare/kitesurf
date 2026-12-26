@@ -78,6 +78,14 @@ pub(crate) fn is_known_empty_for_in_proto(vm: &Vm, proto: ObjectId) -> bool {
     if t.empty_enum_proto == Some((proto, epoch)) {
         return true;
     }
+    if t.empty_arr_proto == Some((proto, epoch))
+        && vm
+            .intrinsics
+            .object_proto
+            .is_none_or(|op| vm.heap.elements_of(op).is_none())
+    {
+        return true;
+    }
     t.empty_fn_proto == Some((proto, epoch))
         && vm
             .intrinsics
@@ -94,14 +102,17 @@ pub(crate) fn proto_is_empty_for_in(vm: &mut Vm, proto: Option<ObjectId>) -> boo
     }
     let is_obj = Some(proto_id) == vm.intrinsics.object_proto;
     let is_fn = !is_obj && Some(proto_id) == vm.intrinsics.function_proto;
-    if !is_obj && !is_fn {
+    let is_arr = !is_obj && !is_fn && Some(proto_id) == vm.intrinsics.array_proto;
+    if !is_obj && !is_fn && !is_arr {
         return false;
     }
     let header = vm.heap.header(proto_id);
     let ok_kind = if is_obj {
         header.kind == ObjectKind::Ordinary && header.proto.is_none()
-    } else {
+    } else if is_fn {
         header.kind == ObjectKind::NativeFn && header.proto == vm.intrinsics.object_proto
+    } else {
+        header.kind == ObjectKind::Array && header.proto == vm.intrinsics.object_proto
     };
     if !ok_kind
         || header.shape == ShapeId::PROXY
@@ -110,7 +121,7 @@ pub(crate) fn proto_is_empty_for_in(vm: &mut Vm, proto: Option<ObjectId>) -> boo
     {
         return false;
     }
-    if is_fn && !proto_is_empty_for_in(vm, header.proto) {
+    if (is_fn || is_arr) && !proto_is_empty_for_in(vm, header.proto) {
         return false;
     }
     let clean = crate::vm::plain_object::visit_names(vm, proto_id, |property| {
@@ -124,8 +135,10 @@ pub(crate) fn proto_is_empty_for_in(vm: &mut Vm, proto: Option<ObjectId>) -> boo
     let tables = vm.name_lists.tables_mut();
     if is_obj {
         tables.empty_enum_proto = Some((proto_id, epoch));
-    } else {
+    } else if is_fn {
         tables.empty_fn_proto = Some((proto_id, epoch));
+    } else {
+        tables.empty_arr_proto = Some((proto_id, epoch));
     }
     true
 }

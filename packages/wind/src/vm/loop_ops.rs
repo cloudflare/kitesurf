@@ -8,13 +8,14 @@
 use core::num::NonZeroI32;
 
 use super::dispatch_cold::Pin;
+use crate::atom::Atom;
 use super::{Vm, iter, ops, upvalue};
 use crate::compiler::bytecode::{
     ExceptionHandler, ExtOp, REGEXP_REPLACE_LIT, REGEXP_TEST_LIT, REST_LENGTH_ONLY,
     REST_MATERIALIZE, decode_a, decode_bx,
 };
 use crate::heap::{CompiledHandle, FLAG_CLEAN, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, ObjectKind};
-use crate::value::{ChunkId, ShapeId, Value};
+use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
 const STEP_TWO: NonZeroI32 = NonZeroI32::new(2).unwrap();
 
@@ -31,6 +32,8 @@ const IN_LOOP: u64 = set_of(&[
     ExtOp::ToAddPrim,
     ExtOp::ForInStart,
     ExtOp::ForInNext,
+    ExtOp::In,
+    ExtOp::DeleteElem,
     ExtOp::FindScope,
     ExtOp::DeleteProp,
     ExtOp::Throw,
@@ -85,6 +88,12 @@ pub(super) fn run(
     if op == ExtOp::ForInStart as u8 {
         return iter::for_in_start_fast(vm, pin, decode_bx(word) as u8, payload as u8)
             .then_some(STEP_TWO);
+    }
+    if op == ExtOp::In as u8 {
+        return super::keyed::in_op_in_loop(vm, pin, word, payload);
+    }
+    if op == ExtOp::DeleteElem as u8 {
+        return delete_elem_in_loop(vm, pin, word, payload);
     }
     if op == ExtOp::IterStepPair as u8 {
         return Some(iter::builtin::step_pair_fast(vm, pin, word, payload));
@@ -371,6 +380,28 @@ fn throw_in_loop(
 fn delete_prop_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> Option<NonZeroI32> {
     let target = pin.reg(usize::from(payload as u8));
     let id = target.as_object()?;
+    let atom = *pin.body().atoms().get(usize::from((payload >> 8) as u16))?;
+    delete_inline_cached(vm, pin, word, id, atom)
+}
+
+#[inline(never)]
+fn delete_elem_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> Option<NonZeroI32> {
+    let target = pin.reg(usize::from(payload as u8));
+    let key = pin.reg(usize::from((payload >> 8) as u8));
+    let id = target.as_object()?;
+    let text = key.as_string()?;
+    let atom = vm.heap.strings.key_atom(text)?;
+    delete_inline_cached(vm, pin, word, id, atom)
+}
+
+#[inline(always)]
+fn delete_inline_cached(
+    vm: &mut Vm,
+    pin: Pin,
+    word: u32,
+    id: ObjectId,
+    atom: Atom,
+) -> Option<NonZeroI32> {
     if vm.global_object == Some(id) {
         return None;
     }
@@ -389,7 +420,6 @@ fn delete_prop_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> Option
     {
         return None;
     }
-    let atom = *pin.body().atoms().get(usize::from((payload >> 8) as u16))?;
     let entry = vm.name_lists.find_delete(shape, atom)?;
     let inline_cap = ((word3 >> 24) & 0xFF) as u16;
     if entry.last >= inline_cap {
@@ -410,7 +440,6 @@ fn delete_prop_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> Option
     pin.set_reg(usize::from(decode_bx(word) as u8), Value::TRUE);
     Some(STEP_TWO)
 }
-
 #[inline(never)]
 fn copy_data_props_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> bool {
     let bx = decode_bx(word);

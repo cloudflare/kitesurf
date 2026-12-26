@@ -749,3 +749,227 @@ fn register_backed_for_in_survives_gc_and_mid_loop_shape_change() {
         "b|2|true"
     );
 }
+
+#[test]
+fn dict_for_in_cache_mutations_and_special_keys() {
+    for (source, expected) in [
+        (
+            r#"(() => { const d = {}; for (let i = 0; i < 40; i++) d["k" + i] = i;
+    d[Symbol("s")] = 999; Object.defineProperty(d, "hidden", { value: 5, enumerable: false });
+    const sum = () => { let s = 0; for (const k in d) s += d[k]; return s; };
+    return sum() + ":" + sum(); })()"#,
+            "780:780",
+        ),
+        (
+            r#"(() => { const d = {}; for (let i = 0; i < 40; i++) d["k" + i] = i;
+    d.k5 = 500; let s = 0; for (const k in d) s += d[k]; return String(s); })()"#,
+            "1275",
+        ),
+        (
+            r#"(() => { const d = {}, d2 = {}; for (let i = 0; i < 40; i++) d["r" + i] = i;
+    for (let i = 0; i < 20; i++) d2["s" + i] = i; const out = []; for (const k in d) {
+    out.push(k); if (k === "r0") { for (let i = 1; i <= 34; i++) delete d["r" + i];
+    d2.added = 1; } } return out.join(","); })()"#,
+            "r0,r35,r36,r37,r38,r39",
+        ),
+        (
+            r#"(() => { const d = {}; for (let i = 0; i < 20; i++) d["p" + i] = i;
+    Object.defineProperty(d, "3", { get() { return 30; }, enumerable: true, configurable: true,
+    }); const out = []; for (const k in d) { out.push(k + "=" + d[k]);
+    if (out.length === 3) break; } return out.join(","); })()"#,
+            "3=30,p0=0,p1=1",
+        ),
+    ] {
+        assert_eq!(eval(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn element_for_in_cache_holes_arrays_and_proto_changes() {
+    for (source, expected) in [
+        (
+            r#"(() => { const byId = {}; for (let i = 0; i < 12; i++) byId[i * 7] = i;
+    const sum = () => { let s = 0; for (const k in byId) s += byId[k]; return s; };
+    return sum() + ":" + sum(); })()"#,
+            "66:66",
+        ),
+        (
+            r#"(() => { const h = []; h[0] = 10; h[7] = 20; const first = [];
+    for (const k in h) { first.push(k + "=" + h[k]);
+    if (k === "0") { h[3] = 99; h[14] = 30; h.extra = 1; } }
+    const second = []; for (const k in h) second.push(k);
+    return first.join(",") + "|" + second.join(","); })()"#,
+            "0=10,7=20|0,3,7,14,extra",
+        ),
+        (
+            r#"(() => { const a = [10, 20, 30, 40];
+    const sum = () => { let s = 0; for (const k in a) s += a[k]; return s; };
+    const twice = sum() + ":" + sum(); const arr2 = [10, 20, 30, 40], out = [];
+    for (const k in arr2) { out.push(k);
+    if (k === "0") { delete arr2[1]; arr2.length = 3; arr2.push(5); } }
+    return twice + "|" + out.join(","); })()"#,
+            "100:100|0,2,3",
+        ),
+        (
+            r#"(() => { const arr = [10, 20]; for (const k in arr) {}
+    Array.prototype.protoProp = 7; const out = []; for (const k in arr) out.push(k);
+    delete Array.prototype.protoProp; return out.join(","); })()"#,
+            "0,1,protoProp",
+        ),
+        (
+            r#"(() => { const arr3 = [10, 20]; for (const k in arr3) arr3[k];
+    return String(arr3[""]); })()"#,
+            "undefined",
+        ),
+        (
+            r#"(() => { const big = {}; big[4294967294] = 7; big[2] = 3; const out = [];
+    for (const k in big) out.push(k + "=" + big[k]); return out.join(","); })()"#,
+            "2=3,4294967294=7",
+        ),
+    ] {
+        assert_eq!(eval(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn for_in_delete_inherited_and_non_enumerable_shadow() {
+    for (source, expected) in [
+        (
+            r#"(() => { const o = { a: 1, b: 2, c: 3 }; let first = "";
+    for (let round = 0; round < 6; round++) { const keys = [];
+    for (const k in o) { keys.push(k); delete o[k]; } if (round === 0) first = keys.join(); }
+    return first + ":" + Object.keys(o).length; })()"#,
+            "a,b,c:0",
+        ),
+        (
+            r#"(() => { const o = { a: 1, b: 2, c: 3 }, out = [];
+    for (const k in o) { out.push(k); if (k === "a") delete o.b; } return out.join(); })()"#,
+            "a,c",
+        ),
+        (
+            r#"(() => { const o = { a: 1, toString: 2, c: 3 }, out = [];
+    for (const k in o) { out.push(k); if (k === "a") delete o.toString; } return out.join();
+    })()"#,
+            "a,toString,c",
+        ),
+        (
+            r#"(() => { const p = { x: 1, y: 2, z: 3 };
+    Object.defineProperty(p, "y", { value: 2, enumerable: false });
+    const ch = Object.create(p); ch.own = 1; const names = () => {
+    const r = []; for (const k in ch) r.push(k); return r.join(); };
+    return names() + ":" + names(); })()"#,
+            "own,x,z:own,x,z",
+        ),
+        (
+            r#"(() => { const p = { p: 1, q: 2 }, ch = Object.create(p); ch.a = 1;
+    const out = []; for (const k in ch) { out.push(k); if (k === "a") delete p.p; }
+    return out.join(); })()"#,
+            "a,q",
+        ),
+        (
+            r#"(() => { const p = { p: 1, q: 2 }, ch = Object.create(p); ch.a = 1;
+    const out = []; for (const k in ch) { out.push(k);
+    if (k === "a") Object.setPrototypeOf(ch, { q: 9 }); } return out.join(); })()"#,
+            "a,q",
+        ),
+        (
+            r#"(() => { "use strict"; const frozen = Object.freeze({ a: 1 }); let name = "";
+    try { for (const k in frozen) delete frozen[k]; } catch (e) { name = e.name; } return name;
+    })()"#,
+            "TypeError",
+        ),
+    ] {
+        assert_eq!(eval(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn in_operator_fast_path_invalidation_and_exotics() {
+    for (source, expected) in [
+        (
+            r#"(() => { const user = { id: 1, undef: undefined };
+    const names = ["id", "nope_key_1", "toString", "undef"], out = [];
+    for (let i = 0; i < 8; i++) { const r = names[i & 3] in user; if (i < 4) out.push(r); }
+    return out.join(); })()"#,
+            "true,false,true,true",
+        ),
+        (
+            r#"(() => { const proto = {}, user = Object.create(proto);
+    "nope_key_1" in user; proto["nope_key_1"] = 1; return String("nope_key_1" in user); })()"#,
+            "true",
+        ),
+        (
+            r#"(() => { const o = Object.create({ m: undefined });
+    return String("m" in o) + ":" + String("m" in {}); })()"#,
+            "true:false",
+        ),
+        (
+            r#"(() => { const log = []; const direct = new Proxy({ a: 1 }, {
+    has(t, k) { log.push("has:" + String(k)); return false; }, }); const r1 = "a" in direct;
+    const child = Object.create(new Proxy({ b: 1 }, {
+    has(t, k) { log.push("has:" + String(k)); return true; }, }));
+    const r2 = "b" in child, r3 = "b" in child; return [r1, r2, r3, log.join()].join(":"); })()"#,
+            "false:true:true:has:a,has:b,has:b",
+        ),
+        (
+            r#"(() => { let name = ""; try { "a" in null; } catch (e) { name = e.name; }
+    return name; })()"#,
+            "TypeError",
+        ),
+        (
+            r#"(() => { const u = new Uint8Array([1, 2]), det = new Uint8Array([1, 2]);
+    det.buffer.transfer(); const s = new String("hi");
+    const args = (function () { return arguments; })(5); return [
+    Symbol.iterator in [], Symbol.iterator in u, 2 in u, 0 in det,
+    0 in s, 2 in s, 0 in args, 2 in args, ].join(); })()"#,
+            "true,true,false,false,true,false,true,false",
+        ),
+    ] {
+        assert_eq!(eval(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn for_in_exotics_proxy_typed_array_string_arguments_and_gc() {
+    for (source, expected) in [
+        (
+            r#"(() => { const log = [], sym = Symbol("s"); const p = new Proxy({ b: 1 }, {
+    ownKeys() { log.push("ownKeys"); return ["b", "a", sym]; }, getOwnPropertyDescriptor(t, k) {
+    log.push("desc:" + String(k));
+    return { value: 1, enumerable: k === "b", configurable: true }; }, });
+    const out = []; for (const k in p) out.push(k); return out.join() + ":" + log.join(); })()"#,
+            "b:ownKeys,desc:b,desc:a",
+        ),
+        (
+            r#"(() => { const names = (o) => {
+    const r = []; for (const k in o) r.push(k); return r.join(); };
+    const u = new Uint8Array([5, 6, 7]), det = new Uint8Array([1, 2]); det.buffer.transfer();
+    const args = (function () { return arguments; })(1, 2);
+    return [names(u), names(det), names("ab"), names(args)].join(";"); })()"#,
+            "0,1,2;;0,1;0,1",
+        ),
+    ] {
+        assert_eq!(eval(source), expected, "{source}");
+    }
+    let mut engine = Engine::new().expect("engine");
+    let setup = r#"var d = {}; for (var i = 0; i < 20; i++) d["k" + i] = i;
+    var h = {}; h[0] = 10; h[7] = 20;
+    var p = { x: 1, z: 3 }; var ch = Object.create(p); ch.own = 2;
+    function* walk(o) { for (var k in o) yield k + "=" + o[k]; }
+    var gens = [walk(d), walk(h), walk(ch)];
+    gens.map(function (g) { return g.next().value; }).join(",")"#;
+    assert_eq!(engine.eval_script(setup).expect("setup"), "k0=0,0=10,own=2");
+    let vm = &mut engine.realm_mut().vm;
+    vm.collect_young(&mut crate::DefaultHost);
+    vm.collect_garbage(&mut crate::DefaultHost);
+    let rest = r#"var out = []; for (var i = 0; i < gens.length; i++) {
+    var r; while (!(r = gens[i].next()).done) out.push(r.value); } out.join(",")"#;
+    let mut expected = Vec::new();
+    for i in 1..20 {
+        expected.push(format!("k{i}={i}"));
+    }
+    expected.push("7=20".to_string());
+    expected.push("x=1".to_string());
+    expected.push("z=3".to_string());
+    assert_eq!(engine.eval_script(rest).expect("rest"), expected.join(","));
+}
