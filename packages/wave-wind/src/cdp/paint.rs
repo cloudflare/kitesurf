@@ -133,6 +133,21 @@ fn plan_clip(
     }
 }
 
+fn prepare_visible_inline_text(page: &mut WavePage, paint_scroll: (f32, f32), rows: (f32, f32)) {
+    let keep = page.layout.inline_keep_extent();
+    page.layout.evict_far_text();
+    page.layout.set_page_scroll(paint_scroll.0, paint_scroll.1);
+    let extent = keep.map_or(rows, |k| (k.0.min(rows.0), k.1.max(rows.1)));
+    page.layout.set_inline_keep_extent(Some(extent));
+    if page.layout.auto_visibility_changed() {
+        page.layout
+            .layout_document_incremental(&mut page.doc, &mut page.text);
+    }
+    page.layout
+        .ensure_visible_inline_shaped(&page.doc, &mut page.text);
+    page.layout.set_inline_keep_extent(keep);
+}
+
 fn render_scene_frame(
     page: &mut WavePage,
     resources: &ResourceStore,
@@ -152,11 +167,21 @@ fn render_scene_frame(
             height: 0,
         };
     }
-    if document_crop {
-        page.layout.set_page_scroll(0.0, 0.0);
+    let (paint_scroll, rows) = if document_crop {
+        (
+            (0.0, 0.0),
+            (plan.clip_rect.y, plan.clip_rect.y + plan.clip_rect.height),
+        )
     } else {
-        page.layout.set_page_scroll(entry_scroll.0, entry_scroll.1);
-    }
+        (
+            entry_scroll,
+            (
+                entry_scroll.1 + plan.clip_rect.y,
+                entry_scroll.1 + plan.clip_rect.y + plan.clip_rect.height,
+            ),
+        )
+    };
+    prepare_visible_inline_text(page, paint_scroll, rows);
     let mut sink = Ksc0Sink::new(plan.out_w, plan.out_h, false);
     let offset_x = -f64::from(plan.clip_rect.x);
     let offset_y = -f64::from(plan.clip_rect.y);

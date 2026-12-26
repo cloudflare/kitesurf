@@ -216,3 +216,38 @@ test("KITESURF_DROP_V8 paints real Canvas 2D vector shapes into PNG screenshots"
     await page.close();
   }
 }, 120_000);
+
+test("KITESURF_DROP_V8 reshapes evicted offscreen table and paragraph text on scroll", async ({
+  browserFactory,
+}) => {
+  const browser = await browserFactory({ engine: env.ENGINE_DROP_V8 });
+  const page = await browser.newPage();
+  const cdp = await page.createCDPSession();
+  try {
+    await page.setViewport({ width: 320, height: 120 });
+    await setContent(
+      page,
+      `<!doctype html><html><body style="margin:0;background:#fff;color:#000;font-size:20px">
+        <div style="height:2000px">Top spacer</div>
+        <table><tr><td>Far scrolled table text</td></tr></table>
+        <p>Far scrolled paragraph text</p>
+      </body></html>`,
+    );
+    await cdp.send("Input.dispatchMouseEvent", {
+      type: "mouseWheel",
+      x: 100,
+      y: 60,
+      deltaX: 0,
+      deltaY: 2000,
+    });
+    const png = await capturePng(cdp);
+    let darkPixels = 0;
+    for (let i = 0; i < png.data.length; i += 4) {
+      if (png.data[i]! < 80 && png.data[i + 1]! < 80 && png.data[i + 2]! < 80) darkPixels++;
+    }
+    expect(darkPixels).toBeGreaterThan(150);
+  } finally {
+    await cdp.detach().catch(() => {});
+    await page.close();
+  }
+}, 120_000);

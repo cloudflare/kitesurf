@@ -854,6 +854,8 @@ pub fn paint_into_sink(
 
 pub fn render_frame(page: &mut WavePage, resources: &ResourceStore) -> Vec<u8> {
     page.ensure_layout();
+    page.layout
+        .ensure_visible_inline_shaped(&page.doc, &mut page.text);
     let vp = page.doc.viewport();
     let clip = PhysicalRect {
         x: 0.0,
@@ -872,9 +874,12 @@ pub fn render_frame(page: &mut WavePage, resources: &ResourceStore) -> Vec<u8> {
 
 pub fn render_page_ksc0(state: &mut WaveWindState) -> Vec<u8> {
     load_page_resources(state);
+    let scroll_x = state.scroll_x.max(0.0) as f32;
+    let scroll_y = state.scroll_y.max(0.0) as f32;
     let WaveWindState {
         page, resources, ..
     } = state;
+    page.layout.set_page_scroll(scroll_x, scroll_y);
     render_frame(page, resources)
 }
 
