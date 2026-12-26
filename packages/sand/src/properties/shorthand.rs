@@ -254,6 +254,18 @@ longhands! {
     PositionTry "position-try" => [PositionTryOrder, PositionTryFallbacks];
     Transition "transition" => [TransitionProperty, TransitionDuration, TransitionTimingFunction,
         TransitionDelay, TransitionBehavior];
+    Animation "animation" => [AnimationName, AnimationDuration, AnimationTimingFunction,
+        AnimationDelay, AnimationIterationCount, AnimationDirection, AnimationFillMode,
+        AnimationPlayState];
+    Columns "columns" => [ColumnWidth, ColumnCount];
+    BorderTopRadius "border-top-radius" => [BorderTopLeftRadius, BorderTopRightRadius];
+    BorderRightRadius "border-right-radius" => [BorderTopRightRadius, BorderBottomRightRadius];
+    BorderBottomRadius "border-bottom-radius" => [BorderBottomLeftRadius, BorderBottomRightRadius];
+    BorderLeftRadius "border-left-radius" => [BorderTopLeftRadius, BorderBottomLeftRadius];
+    BorderBlockStartRadius "border-block-start-radius" => [BorderStartStartRadius, BorderStartEndRadius];
+    BorderBlockEndRadius "border-block-end-radius" => [BorderEndStartRadius, BorderEndEndRadius];
+    BorderInlineStartRadius "border-inline-start-radius" => [BorderStartStartRadius, BorderEndStartRadius];
+    BorderInlineEndRadius "border-inline-end-radius" => [BorderStartEndRadius, BorderEndEndRadius];
 }
 
 /// Canonical lowercase name and longhands for a shorthand property name.
@@ -391,6 +403,32 @@ fn expand_tokens(
         ContainIntrinsicSize => expand_contain_intrinsic_size(tokens, limits, out),
         PositionTry => expand_position_try(tokens, limits, out),
         Transition => expand_transition(tokens, limits, out),
+        Animation => expand_animation(tokens, limits, out),
+        Columns => expand_columns(tokens, limits, out),
+        BorderTopRadius => {
+            expand_two_corner_radius(tokens, BorderTopLeftRadius, BorderTopRightRadius, out)
+        }
+        BorderRightRadius => {
+            expand_two_corner_radius(tokens, BorderTopRightRadius, BorderBottomRightRadius, out)
+        }
+        BorderBottomRadius => {
+            expand_two_corner_radius(tokens, BorderBottomLeftRadius, BorderBottomRightRadius, out)
+        }
+        BorderLeftRadius => {
+            expand_two_corner_radius(tokens, BorderTopLeftRadius, BorderBottomLeftRadius, out)
+        }
+        BorderBlockStartRadius => {
+            expand_two_corner_radius(tokens, BorderStartStartRadius, BorderStartEndRadius, out)
+        }
+        BorderBlockEndRadius => {
+            expand_two_corner_radius(tokens, BorderEndStartRadius, BorderEndEndRadius, out)
+        }
+        BorderInlineStartRadius => {
+            expand_two_corner_radius(tokens, BorderStartStartRadius, BorderEndStartRadius, out)
+        }
+        BorderInlineEndRadius => {
+            expand_two_corner_radius(tokens, BorderStartEndRadius, BorderEndEndRadius, out)
+        }
         Gap | GridGap => expand_gap(tokens, out),
         Overflow => expand_overflow(tokens, out),
         TextDecoration => expand_text_decoration(tokens, limits, out),
@@ -993,6 +1031,168 @@ fn collect_bi_group<'a>(
         dst.push(tokens[*i]);
         *i += 1;
     }
+}
+
+fn expand_two_corner_radius(
+    tokens: &[&str],
+    first: PropertyId,
+    second: PropertyId,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let slash = tokens.iter().position(|&t| t == "/");
+    let (h, v) = match slash {
+        Some(idx) => {
+            let right = &tokens[idx + 1..];
+            if right.is_empty() || right.contains(&"/") {
+                return None;
+            }
+            (&tokens[..idx], Some(right))
+        }
+        None => (tokens, None),
+    };
+    if !(1..=2).contains(&h.len()) {
+        return None;
+    }
+    let (h1, h2) = (h[0], *h.get(1).unwrap_or(&h[0]));
+    match v {
+        None => out.extend([decl(first, h1), decl(second, h2)]),
+        Some(vt) => {
+            if !(1..=2).contains(&vt.len()) {
+                return None;
+            }
+            let (v1, v2) = (vt[0], *vt.get(1).unwrap_or(&vt[0]));
+            let c1 = format!("{h1} {v1}");
+            let c2 = format!("{h2} {v2}");
+            out.extend([decl(first, &c1), decl(second, &c2)]);
+        }
+    }
+    Some(())
+}
+
+fn expand_columns(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    if !(1..=2).contains(&tokens.len()) {
+        return None;
+    }
+    let (mut width, mut count, mut autos) = (None, None, 0u8);
+    for &tok in tokens {
+        if tok.eq_ignore_ascii_case("auto") {
+            autos += 1;
+        } else if count.is_none() && longhand_accepts(ColumnCount, tok, limits) {
+            count = Some(tok);
+        } else if width.is_none() && longhand_accepts(ColumnWidth, tok, limits) {
+            width = Some(tok);
+        } else {
+            return None;
+        }
+    }
+    if usize::from(autos) + usize::from(width.is_some()) + usize::from(count.is_some()) > 2 {
+        return None;
+    }
+    out.extend([
+        decl(ColumnWidth, width.unwrap_or("auto")),
+        decl(ColumnCount, count.unwrap_or("auto")),
+    ]);
+    Some(())
+}
+
+struct AnimLayer<'a> {
+    name: &'a str,
+    dur: &'a str,
+    timing: &'a str,
+    delay: &'a str,
+    iter: &'a str,
+    dir: &'a str,
+    fill: &'a str,
+    state: &'a str,
+}
+
+fn parse_animation_layer<'a>(layer: &'a str, limits: &StyleLimits) -> Option<AnimLayer<'a>> {
+    let toks = crate::computed::shapes::split_tokens(
+        layer,
+        crate::computed::shapes::Sep::Whitespace,
+        limits,
+        false,
+    )?;
+    if toks.is_empty() || toks.len() > 8 {
+        return None;
+    }
+    let (mut name, mut dur, mut timing, mut delay) = (None, None, None, None);
+    let (mut iter, mut dir, mut fill, mut state) = (None, None, None, None);
+    for tok in toks {
+        if dur.is_none() && longhand_accepts(AnimationDuration, tok, limits) {
+            dur = Some(tok);
+        } else if delay.is_none() && longhand_accepts(AnimationDelay, tok, limits) {
+            delay = Some(tok);
+        } else if dir.is_none()
+            && keyword_in(
+                tok,
+                &["normal", "reverse", "alternate", "alternate-reverse"],
+            )
+        {
+            dir = Some(tok);
+        } else if fill.is_none() && keyword_in(tok, &["none", "forwards", "backwards", "both"]) {
+            fill = Some(tok);
+        } else if state.is_none() && keyword_in(tok, &["running", "paused"]) {
+            state = Some(tok);
+        } else if timing.is_none() && longhand_accepts(AnimationTimingFunction, tok, limits) {
+            timing = Some(tok);
+        } else if iter.is_none() && longhand_accepts(AnimationIterationCount, tok, limits) {
+            iter = Some(tok);
+        } else if name.is_none() && longhand_accepts(AnimationName, tok, limits) {
+            name = Some(tok);
+        } else {
+            return None;
+        }
+    }
+    Some(AnimLayer {
+        name: name.unwrap_or("none"),
+        dur: dur.unwrap_or("0s"),
+        timing: timing.unwrap_or("ease"),
+        delay: delay.unwrap_or("0s"),
+        iter: iter.unwrap_or("1"),
+        dir: dir.unwrap_or("normal"),
+        fill: fill.unwrap_or("none"),
+        state: state.unwrap_or("running"),
+    })
+}
+
+fn expand_animation(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    let joined = tokens.join(" ");
+    let raw_layers = crate::computed::shapes::split_tokens(
+        &joined,
+        crate::computed::shapes::Sep::Comma,
+        limits,
+        false,
+    )?;
+    if raw_layers.is_empty() {
+        return None;
+    }
+    let mut layers = Vec::with_capacity(raw_layers.len());
+    for raw in raw_layers {
+        layers.push(parse_animation_layer(raw, limits)?);
+    }
+    let join = |f: for<'a> fn(&AnimLayer<'a>) -> &'a str| -> String {
+        layers.iter().map(f).collect::<Vec<_>>().join(", ")
+    };
+    out.extend([
+        decl(AnimationName, &join(|l| l.name)),
+        decl(AnimationDuration, &join(|l| l.dur)),
+        decl(AnimationTimingFunction, &join(|l| l.timing)),
+        decl(AnimationDelay, &join(|l| l.delay)),
+        decl(AnimationIterationCount, &join(|l| l.iter)),
+        decl(AnimationDirection, &join(|l| l.dir)),
+        decl(AnimationFillMode, &join(|l| l.fill)),
+        decl(AnimationPlayState, &join(|l| l.state)),
+    ]);
+    Some(())
 }
 
 fn expand_border_image(

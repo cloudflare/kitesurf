@@ -172,6 +172,11 @@ fn sand_snapshot(pool: &StylePool, sid: StyleId) -> String {
     let box_style = *pool.get(sid);
     let mut rare = *pool.rare_layout(box_style.rare_layout);
     let mut paint = *pool.paint(box_style.paint);
+    for slot in &mut paint.border_color {
+        *slot = Some(slot.unwrap_or(paint.color));
+    }
+    paint.outline_color = Some(paint.outline_color.unwrap_or(paint.color));
+    paint.text_decoration_color = Some(paint.text_decoration_color.unwrap_or(paint.color));
     let grid = pool.grid(rare.grid);
     let effects = pool.effects(paint.effects);
     let ext = pool.ext_style(box_style.ext);
