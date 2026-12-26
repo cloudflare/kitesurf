@@ -3264,6 +3264,12 @@ function constructRule(
     onMutate: onMutate || null,
   };
   const mk = <T extends object>(cls: { prototype: T }): T => Object.create(cls.prototype);
+  // An at-rule prelude is pasted into the mirror as written, or ignored. A bad string or stray
+  // `}` in it would take the rules after it, and Chrome drops such a rule. MediaList makes
+  // media text safe (`not all`), and @import checks its own clauses.
+  if (kind !== "style" && kind !== "media" && kind !== "import" && !isClosedPrelude(sel || raw)) {
+    return null;
+  }
 
   if (kind === "style") {
     const rule = mk(CSSStyleRuleCls);
@@ -3320,10 +3326,7 @@ function constructRule(
 
   if (kind === "container") {
     const rule = mk(CSSContainerRuleCls);
-    // The prelude is pasted into the mirror: a bad string or stray brace in it would take the
-    // rules after it. Chrome drops such a rule.
     const prelude = trimCss(sel.replace(/^@container/i, ""));
-    if (!isClosedPrelude(prelude)) return null;
     // An optional container name precedes the query, which starts with "(".
     const named = prelude.match(/^([_a-zA-Z-][\w-]*)\s+(?=\()/);
     const containerName = named ? named[1] : "";
@@ -3524,10 +3527,7 @@ function constructRule(
   }
 
   if (kind === "font-feature-values") {
-    // The family names are pasted into the mirror as written, so a brace in them would
-    // unbalance the sheet. Chrome drops such a rule too.
     const family = trimCss(sel.replace(/^@font-feature-values/i, ""));
-    if (!isClosedPrelude(family)) return null;
     const rule = mk(CSSFontFeatureValuesRuleCls);
     const onMutateRef: { fn: (() => void) | null } = { fn: null };
     const features: Record<string, FeatureValuesMap> = {};

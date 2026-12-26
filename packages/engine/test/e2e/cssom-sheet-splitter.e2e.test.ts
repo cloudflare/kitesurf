@@ -799,7 +799,20 @@ test("a quoted comma does not split a media query", async ({ page }) => {
 // An at-rule prelude is pasted into the mirror as written. A bad string or a stray `}` in it
 // would take the rules after it, so the rule is dropped and insertRule throws, as in Chrome.
 test("a bad string or stray brace in an at-rule prelude drops the rule", async ({ browser }) => {
-  for (const css of ['@container "a\n{}']) {
+  for (const css of [
+    '@container "a\n{}',
+    "@container (min-width:1px)} {}",
+    "@supports (display:grid)} {}",
+    "@font-face} {color:red}",
+    '@font-face "a\n{font-family:x}',
+    "@keyframes x} {}",
+    "@layer a} {}",
+    "@layer a};",
+    "@page} {}",
+    "@property --x} {syntax:'*'}",
+    "@counter-style x} {}",
+    "@namespace x} url(y);",
+  ]) {
     const page = await browser.newPage();
     try {
       await setContent(page, `<style id=s></style><p id=t>x</p>`);
