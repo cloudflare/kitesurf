@@ -316,4 +316,114 @@ mod tests {
             .collect();
         assert_eq!(actual, expected);
     }
+
+    fn value_label(vm: &mut Vm, value: Value) -> String {
+        if value.is_empty() {
+            return "hole".to_owned();
+        }
+        if value.is_undefined() {
+            return "undefined".to_owned();
+        }
+        if let Some(id) = value.as_string() {
+            return format!("str:{}", vm.heap.strings.name_text(id));
+        }
+        if let Some(integer) = value.as_i32() {
+            return format!("i32:{integer}");
+        }
+        if let Some(flag) = value.as_bool() {
+            return format!("bool:{flag}");
+        }
+        if value.is_null() {
+            return "null".to_owned();
+        }
+        "other".to_owned()
+    }
+
+    fn sized_values(vm: &mut Vm, len: usize, count: usize) -> Vec<Value> {
+        (0..count)
+            .map(|index| {
+                let prefix = format!("{index:03}");
+                let text = format!("{prefix}{}", "x".repeat(len - prefix.len()));
+                Value::from_string(vm.heap.strings.intern_str(&text))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sort_with_keys_handles_empty_single_and_equal_keys_stably() {
+        let mut vm = Vm::new();
+        let mut empty = ElementsKind::PackedValues(Vec::new());
+        assert!(sort_default_lex(&mut empty, &mut vm).expect("empty"));
+        assert!(packed_values(&empty).is_empty());
+
+        let one = Value::from_i32(7);
+        let mut single = ElementsKind::PackedValues(vec![one]);
+        assert!(sort_default_lex(&mut single, &mut vm).expect("single"));
+        assert_eq!(packed_values(&single), &[one]);
+
+        let text = Value::from_string(vm.heap.strings.intern_str("1"));
+        let mut equal =
+            ElementsKind::PackedValues(vec![Value::from_i32(1), text, Value::from_i32(1), text]);
+        assert!(sort_default_lex(&mut equal, &mut vm).expect("equal"));
+        let labels: Vec<String> = packed_values(&equal)
+            .iter()
+            .map(|&value| value_label(&mut vm, value))
+            .collect();
+        assert_eq!(labels, ["i32:1", "str:1", "i32:1", "str:1"]);
+    }
+
+    #[test]
+    fn sort_with_keys_orders_mixed_primitives_undefined_and_holes() {
+        let mut vm = Vm::new();
+        let one = Value::from_string(vm.heap.strings.intern_str("1"));
+        let input = vec![
+            Value::from_i32(10),
+            Value::from_i32(9),
+            one,
+            Value::TRUE,
+            Value::NULL,
+            Value::UNDEFINED,
+            Value::EMPTY,
+        ];
+        let mut elements = ElementsKind::PackedValues(input);
+        assert!(sort_default_lex(&mut elements, &mut vm).expect("mixed"));
+        let labels: Vec<String> = packed_values(&elements)
+            .iter()
+            .map(|&value| value_label(&mut vm, value))
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "str:1",
+                "i32:10",
+                "i32:9",
+                "null",
+                "bool:true",
+                "undefined",
+                "hole"
+            ]
+        );
+    }
+
+    #[test]
+    fn sort_with_keys_charges_fuel_only_past_256_code_units() {
+        let mut vm = Vm::new();
+        let short_sorted = sized_values(&mut vm, 256, 257);
+        let mut short_input = short_sorted.clone();
+        short_input.reverse();
+        let mut elements = ElementsKind::PackedValues(short_input);
+        vm.reset_fuel(1);
+        assert!(sort_default_lex(&mut elements, &mut vm).expect("256-unit strings need no fuel"));
+        assert_eq!(packed_values(&elements), short_sorted.as_slice());
+
+        let long_sorted = sized_values(&mut vm, 257, 257);
+        let mut long_input = long_sorted;
+        long_input.reverse();
+        let mut elements = ElementsKind::PackedValues(long_input.clone());
+        vm.reset_fuel(1);
+        let error =
+            sort_default_lex(&mut elements, &mut vm).expect_err("257-unit strings charge fuel");
+        assert_eq!(error.message, FUEL_EXHAUSTED_MESSAGE);
+        assert_eq!(packed_values(&elements), long_input.as_slice());
+    }
 }
