@@ -291,6 +291,76 @@ fn loop_counter_add<const INT_COUNTER: bool>(i_val: Lane4, step: Lane4) -> Lane4
     }
 }
 
+/// Iterations that run with every lane active because the loop header's uniform condition
+/// admits inactive quad lanes at the coverage root (`loop_cond_mask`). Returns the length of
+/// that prefix, bounded by `remaining`, from the current register state.
+#[inline(never)]
+fn loop_widen_prefix<const INT_COUNTER: bool>(
+    regs: &[Lane16; FAST_REG_CAP],
+    masks: &LaneMasks,
+    head: FastOp,
+    tail: &[FastOp],
+    all_alive: bool,
+    remaining: u32,
+) -> u32 {
+    let (chain, sub_mul, masked_add_chain, _iter_add, i_step) =
+        loop_escape_ops::<INT_COUNTER>(head, tail);
+    let (rb7, rc7, cmp_code) = (chain.b(), chain.c(), chain.e());
+    let zy_reg = rb7.wrapping_add(1);
+    let re8 = sub_mul.e();
+    let op3_c = masked_add_chain.c();
+    let hi = (masked_add_chain.imm() >> 8) as u8;
+    let (i_reg, limit_reg, flag_reg) = (head.a(), head.b(), head.c());
+    let mut prefix = remaining;
+    for q in 0..4usize {
+        let q = q & 3;
+        let active = if all_alive {
+            Lane4::all_ones()
+        } else {
+            Lane4::all_ones().andnot(masks.retired.0[q])
+        };
+        let mut flag_nz = regs[usize::from(flag_reg)].0[q].ne(Lane4::zero());
+        let mut zx = regs[usize::from(rb7)].0[q];
+        let mut zy = regs[usize::from(zy_reg)].0[q];
+        let mut i_val = regs[usize::from(i_reg)].0[q];
+        let limit = regs[usize::from(limit_reg)].0[q];
+        let threshold = regs[usize::from(rc7)].0[q];
+        let scale = regs[usize::from(re8)].0[q];
+        let cx = regs[usize::from(op3_c)].0[q];
+        let cy = regs[usize::from(hi)].0[q];
+        let i_step_val = regs[usize::from(i_step)].0[q];
+        let mut used = 0u32;
+        while used < remaining {
+            let cond = loop_counter_lt::<INT_COUNTER>(i_val, limit).and(flag_nz);
+            if !cond.mask_all() {
+                break;
+            }
+            let t = zx.mul(zx);
+            let (dot, ds2) = dot_ds2(zy, t);
+            let leaving = active.and(cmp_mask4_code(cmp_code, dot, threshold));
+            flag_nz = flag_nz.andnot(leaving);
+            let cont = active.and(flag_nz);
+            let new_i = Lane4::select(
+                active,
+                loop_counter_add::<INT_COUNTER>(i_val, i_step_val),
+                i_val,
+            );
+            let t8 = t.sub(ds2);
+            let v8 = scale.mul(zx);
+            let v = t8.add(cx);
+            let v2 = v8.mul_add(zy, cy);
+            zx = Lane4::select(cont, v, zx);
+            zy = Lane4::select(cont, v2, zy);
+            i_val = new_i;
+            used += 1;
+        }
+        if used < prefix {
+            prefix = used;
+        }
+    }
+    prefix
+}
+
 /// Decodes the body ops and step register for either the 5-op float tail (`INT_COUNTER = false`)
 /// or the 10-op integer tail (`INT_COUNTER = true`).
 #[inline(always)]
@@ -348,16 +418,43 @@ fn exec_loop_escape_quads_cold<const INT_COUNTER: bool>(
         prev_i: Lane4::zero(),
         prev_flag: Lane4::zero(),
     }; 4];
+    let parent_raw = st(&masks.stack, sp);
+    let root_raw = st(&masks.stack, 0);
+    let i_lane = regs[usize::from(i_reg)];
+    let limit_lane = regs[usize::from(limit_reg)];
+    let initial_cond = Lane16(core::array::from_fn(|q| {
+        loop_counter_lt::<INT_COUNTER>(i_lane.0[q], limit_lane.0[q])
+    }))
+    .and(regs[usize::from(flag_reg)].ne(Lane16::zero()));
+    let widen_prefix = if parent_raw.mask_all() {
+        remaining
+    } else if remaining > 0
+        && parent_raw.0.map(|q| q.to_bits()) == root_raw.0.map(|q| q.to_bits())
+        && initial_cond.mask_all()
+    {
+        loop_widen_prefix::<INT_COUNTER>(regs, masks, head, tail, all_alive, remaining)
+    } else {
+        0
+    };
     for q in 0..4usize {
         let q = q & 3;
         let outer = st(&masks.stack, sp).0[q];
-        let base = if all_alive {
-            outer
+        let retired_q = if all_alive {
+            Lane4::zero()
         } else {
-            outer.andnot(masks.retired.0[q])
+            masks.retired.0[q]
+        };
+        let base_wide = Lane4::all_ones().andnot(retired_q);
+        let base_narrow = outer.andnot(retired_q);
+        let base_at = |k: u32| {
+            if k < widen_prefix {
+                base_wide
+            } else {
+                base_narrow
+            }
         };
         let initial_flag = regs[usize::from(flag_reg)].0[q];
-        let mut flag_nz = base.and(initial_flag.ne(Lane4::zero()));
+        let mut flag_nz = initial_flag.ne(Lane4::zero());
         let mut prev_flag_nz = flag_nz;
         let mut zx = regs[usize::from(rb7)].0[q];
         let mut zy = regs[usize::from(zy_reg)].0[q];
@@ -379,7 +476,9 @@ fn exec_loop_escape_quads_cold<const INT_COUNTER: bool>(
         let i_step_val = regs[usize::from(i_step)].0[q];
         let mut used = 0u32;
         let mut last_cont_any = false;
-        let mut active = loop_counter_lt::<INT_COUNTER>(i_val, limit).and(flag_nz);
+        let mut active = base_at(0)
+            .and(loop_counter_lt::<INT_COUNTER>(i_val, limit))
+            .and(flag_nz);
         if remaining > 0 && active.mask_any() {
             loop {
                 let iter_flag_nz = flag_nz;
@@ -395,7 +494,9 @@ fn exec_loop_escape_quads_cold<const INT_COUNTER: bool>(
                     loop_counter_add::<INT_COUNTER>(i_val, i_step_val),
                     i_val,
                 );
-                let active_next = loop_counter_lt::<INT_COUNTER>(new_i, limit).and(flag_nz);
+                let active_next = base_at(used + 1)
+                    .and(loop_counter_lt::<INT_COUNTER>(new_i, limit))
+                    .and(flag_nz);
                 let next_any = active_next.mask_any();
                 let ds2 = zy.mul(zy);
                 let t8 = t.sub(ds2);
@@ -424,21 +525,14 @@ fn exec_loop_escape_quads_cold<const INT_COUNTER: bool>(
                 active = active_next;
             }
         }
-        let outer_end = st(&masks.stack, sp).0[q];
-        let base_end = if all_alive {
-            outer_end
-        } else {
-            outer_end.andnot(masks.retired.0[q])
-        };
         let initial_flag_end = regs[usize::from(flag_reg)].0[q];
         let initial_nz = initial_flag_end.ne(Lane4::zero());
-        let cleared = initial_flag_end.and(flag_nz.or(base_end.not()));
-        let prev_cleared = initial_flag_end.and(prev_flag_nz.or(base_end.not()));
         regs[usize::from(rb7)].0[q] = zx;
         regs[usize::from(zy_reg)].0[q] = zy;
         regs[usize::from(iter_dst)].0[q] = iter;
         regs[usize::from(i_reg)].0[q] = i_val;
-        regs[usize::from(rd7)].0[q] = Lane4::select(initial_nz, cleared, initial_flag_end);
+        regs[usize::from(rd7)].0[q] =
+            Lane4::select(initial_nz, initial_flag_end.and(flag_nz), initial_flag_end);
         results[q] = LoopQuadResult {
             used,
             last_cont_any,
@@ -447,10 +541,91 @@ fn exec_loop_escape_quads_cold<const INT_COUNTER: bool>(
             last_t8,
             prev_t8,
             prev_i,
-            prev_flag: Lane4::select(initial_nz, prev_cleared, initial_flag_end),
+            prev_flag: Lane4::select(
+                initial_nz,
+                initial_flag_end.and(prev_flag_nz),
+                initial_flag_end,
+            ),
         };
     }
     results
+}
+
+/// `dot = zy * zy + t` and `ds2 = zy * zy`, sharing the one multiply where `mul_add` is a
+/// separate multiply and add (wasm32 without `+relaxed-simd`). Native and `+relaxed-simd` keep
+/// the fused `mul_add`, which the wide VM also uses, so parity stays bit-identical.
+#[inline(always)]
+fn dot_ds2(zy: Lane4, t: Lane4) -> (Lane4, Lane4) {
+    #[cfg(all(target_arch = "wasm32", not(target_feature = "relaxed-simd")))]
+    {
+        let ds2 = zy.mul(zy);
+        (ds2.add(t), ds2)
+    }
+    #[cfg(not(all(target_arch = "wasm32", not(target_feature = "relaxed-simd"))))]
+    {
+        (zy.mul_add(zy, t), zy.mul(zy))
+    }
+}
+
+/// Bit pattern shared by all four lanes of `v`, or `None` when the lanes differ.
+#[inline(always)]
+fn uniform_bits(v: Lane4) -> Option<u32> {
+    let b = v.to_bits();
+    if b[0] == b[1] && b[0] == b[2] && b[0] == b[3] {
+        Some(b[0])
+    } else {
+        None
+    }
+}
+
+/// Uniform scalar counter for the all-4-active Phase 1 loop and the iteration cap that leaves
+/// at least one iteration for the masked loop.
+struct Phase1Counter {
+    cap: u32,
+    i_bits: u32,
+    step_bits: u32,
+    limit_bits: u32,
+}
+
+/// Phase 1 eligibility: all four lanes active, a spare iteration for Phase 2, and a uniform
+/// counter, limit and strictly positive step that makes progress.
+#[inline(always)]
+fn phase1_eligible<const INT_COUNTER: bool>(
+    active: Lane4,
+    i_val: Lane4,
+    limit: Lane4,
+    step: Lane4,
+    remaining: u32,
+) -> Option<Phase1Counter> {
+    if remaining < 2 || !active.mask_all() {
+        return None;
+    }
+    let (i_bits, step_bits, limit_bits) = (
+        uniform_bits(i_val)?,
+        uniform_bits(step)?,
+        uniform_bits(limit)?,
+    );
+    let cap = if INT_COUNTER {
+        let (i, l, s) = (i_bits as i32, limit_bits as i32, step_bits as i32);
+        if s <= 0 || i >= l {
+            return None;
+        }
+        let steps = (i64::from(l) - i64::from(i) + i64::from(s) - 1) / i64::from(s);
+        let steps = steps.clamp(1, i64::from(u32::MAX)) as u32;
+        (remaining - 1).min(steps - 1)
+    } else {
+        let (i, s) = (f32::from_bits(i_bits), f32::from_bits(step_bits));
+        if !s.is_finite() || s <= 0.0 || i + s <= i {
+            return None;
+        }
+        remaining - 1
+    };
+    Some(Phase1Counter {
+        cap,
+        i_bits,
+        step_bits,
+        limit_bits,
+    })
 }
 
 /// Whole-loop Mandelbrot/iterative-escape fusion: runs every active iteration for all four quads
@@ -491,17 +666,44 @@ fn exec_loop_escape_chain<const INT_COUNTER: bool>(
         prev_i: Lane4::zero(),
         prev_flag: Lane4::zero(),
     }; 4];
+    let parent_raw = st(&masks.stack, sp);
+    let root_raw = st(&masks.stack, 0);
+    let i_lane = regs[usize::from(i_reg)];
+    let limit_lane = regs[usize::from(limit_reg)];
+    let initial_cond = Lane16(core::array::from_fn(|q| {
+        loop_counter_lt::<INT_COUNTER>(i_lane.0[q], limit_lane.0[q])
+    }))
+    .and(regs[usize::from(flag_reg)].ne(Lane16::zero()));
+    let widen_prefix = if parent_raw.mask_all() {
+        remaining
+    } else if remaining > 0
+        && parent_raw.0.map(|q| q.to_bits()) == root_raw.0.map(|q| q.to_bits())
+        && initial_cond.mask_all()
+    {
+        loop_widen_prefix::<INT_COUNTER>(regs, masks, head, tail, all_alive, remaining)
+    } else {
+        0
+    };
     macro_rules! quad {
         ($q:expr) => {{
             let q = $q;
             let outer = st(&masks.stack, sp).0[q];
-            let base = if all_alive {
-                outer
+            let retired_q = if all_alive {
+                Lane4::zero()
             } else {
-                outer.andnot(masks.retired.0[q])
+                masks.retired.0[q]
+            };
+            let base_wide = Lane4::all_ones().andnot(retired_q);
+            let base_narrow = outer.andnot(retired_q);
+            let base_at = |k: u32| {
+                if k < widen_prefix {
+                    base_wide
+                } else {
+                    base_narrow
+                }
             };
             let initial_flag = regs[usize::from(flag_reg)].0[q];
-            let mut flag_nz = base.and(initial_flag.ne(Lane4::zero()));
+            let mut flag_nz = initial_flag.ne(Lane4::zero());
             let mut prev_flag_nz = flag_nz;
             let mut zx = regs[usize::from(rb7)].0[q];
             let mut zy = regs[usize::from(zy_reg)].0[q];
@@ -526,13 +728,57 @@ fn exec_loop_escape_chain<const INT_COUNTER: bool>(
             // Two iterations per loop pass halve the stack and remaining-budget checks; the
             // last-iteration temp values are saved only on the exit path so they stay out of the
             // loop-carried vector set.
-            let mut active = loop_counter_lt::<INT_COUNTER>(i_val, limit).and(flag_nz);
+            let mut active = base_at(0)
+                .and(loop_counter_lt::<INT_COUNTER>(i_val, limit))
+                .and(flag_nz);
             if remaining > 0 && active.mask_any() {
+                // Phase 1: while all four lanes are active and the counter has iterations left,
+                // every lane continues, so no select, flag masking or vector counter update is
+                // needed. It stops one iteration short so the masked loop handles the final
+                // counter step and any escaping iteration.
+                if let Some(mut p1) =
+                    phase1_eligible::<INT_COUNTER>(active, i_val, limit, i_step_val, remaining)
+                {
+                    let cap = p1.cap.min(widen_prefix.saturating_sub(1));
+                    while used < cap {
+                        let t = zx.mul(zx);
+                        let (dot, ds2) = dot_ds2(zy, t);
+                        if dot.gt(threshold).mask_any() {
+                            break;
+                        }
+                        if !INT_COUNTER {
+                            let next = f32::from_bits(p1.i_bits) + f32::from_bits(p1.step_bits);
+                            let continues = next < f32::from_bits(p1.limit_bits);
+                            if !continues {
+                                break;
+                            }
+                            p1.i_bits = next.to_bits();
+                        }
+                        let t8 = t.sub(ds2);
+                        let v8 = scale.mul(zx);
+                        zx = t8.add(cx);
+                        zy = v8.mul_add(zy, cy);
+                        iter = iter.add(iter_step_val);
+                        last_t8_carried = t8;
+                        used += 1;
+                    }
+                    if used > 0 {
+                        i_val = if INT_COUNTER {
+                            let delta = (used as i32).wrapping_mul(p1.step_bits as i32);
+                            Lane4::splat_i32((p1.i_bits as i32).wrapping_add(delta))
+                        } else {
+                            Lane4::splat_bits(p1.i_bits)
+                        };
+                    }
+                }
+                active = base_at(used)
+                    .and(loop_counter_lt::<INT_COUNTER>(i_val, limit))
+                    .and(flag_nz);
                 loop {
                     let iter_flag_nz = flag_nz;
                     let iter_i = i_val;
                     let t = zx.mul(zx);
-                    let dot = zy.mul_add(zy, t);
+                    let (dot, ds2) = dot_ds2(zy, t);
                     let cmp = dot.gt(threshold);
                     let leaving = active.and(cmp);
                     flag_nz = flag_nz.andnot(leaving);
@@ -542,9 +788,10 @@ fn exec_loop_escape_chain<const INT_COUNTER: bool>(
                         loop_counter_add::<INT_COUNTER>(i_val, i_step_val),
                         i_val,
                     );
-                    let active_next = loop_counter_lt::<INT_COUNTER>(new_i, limit).and(flag_nz);
+                    let active_next = base_at(used + 1)
+                        .and(loop_counter_lt::<INT_COUNTER>(new_i, limit))
+                        .and(flag_nz);
                     let next_any = active_next.mask_any();
-                    let ds2 = zy.mul(zy);
                     let t8 = t.sub(ds2);
                     let v8 = scale.mul(zx);
                     let v = t8.add(cx);
@@ -571,7 +818,7 @@ fn exec_loop_escape_chain<const INT_COUNTER: bool>(
                     let iter_flag_nz2 = flag_nz;
                     let iter_i2 = i_val;
                     let t2 = zx.mul(zx);
-                    let dot2 = zy.mul_add(zy, t2);
+                    let (dot2, ds2_2) = dot_ds2(zy, t2);
                     let cmp2 = dot2.gt(threshold);
                     let leaving2 = active_next.and(cmp2);
                     flag_nz = flag_nz.andnot(leaving2);
@@ -581,9 +828,10 @@ fn exec_loop_escape_chain<const INT_COUNTER: bool>(
                         loop_counter_add::<INT_COUNTER>(i_val, i_step_val),
                         i_val,
                     );
-                    let active_next2 = loop_counter_lt::<INT_COUNTER>(new_i2, limit).and(flag_nz);
+                    let active_next2 = base_at(used + 1)
+                        .and(loop_counter_lt::<INT_COUNTER>(new_i2, limit))
+                        .and(flag_nz);
                     let next_any2 = active_next2.mask_any();
-                    let ds2_2 = zy.mul(zy);
                     let t8_2 = t2.sub(ds2_2);
                     let v8_2 = scale.mul(zx);
                     let v_2 = t8_2.add(cx);
@@ -610,21 +858,14 @@ fn exec_loop_escape_chain<const INT_COUNTER: bool>(
                     active = active_next2;
                 }
             }
-            let outer_end = st(&masks.stack, sp).0[q];
-            let base_end = if all_alive {
-                outer_end
-            } else {
-                outer_end.andnot(masks.retired.0[q])
-            };
             let initial_flag_end = regs[usize::from(flag_reg)].0[q];
             let initial_nz = initial_flag_end.ne(Lane4::zero());
-            let cleared = initial_flag_end.and(flag_nz.or(base_end.not()));
-            let prev_cleared = initial_flag_end.and(prev_flag_nz.or(base_end.not()));
             regs[usize::from(rb7)].0[q] = zx;
             regs[usize::from(zy_reg)].0[q] = zy;
             regs[usize::from(iter_dst)].0[q] = iter;
             regs[usize::from(i_reg)].0[q] = i_val;
-            regs[usize::from(rd7)].0[q] = Lane4::select(initial_nz, cleared, initial_flag_end);
+            regs[usize::from(rd7)].0[q] =
+                Lane4::select(initial_nz, initial_flag_end.and(flag_nz), initial_flag_end);
             results[q] = LoopQuadResult {
                 used,
                 last_cont_any,
@@ -633,7 +874,11 @@ fn exec_loop_escape_chain<const INT_COUNTER: bool>(
                 last_t8,
                 prev_t8,
                 prev_i,
-                prev_flag: Lane4::select(initial_nz, prev_cleared, initial_flag_end),
+                prev_flag: Lane4::select(
+                    initial_nz,
+                    initial_flag_end.and(prev_flag_nz),
+                    initial_flag_end,
+                ),
             };
         }};
     }
@@ -2044,6 +2289,70 @@ mod loop_escape_tests {
             *dst = 38;
         }
         assert_parity_regs(&ops, false, initial_int_regs(8));
+    }
+
+    /// Phase 1 all-active loop leaves the final counter and escaping iterations to the masked
+    /// loop: all-active, mixed escape, immediate escape, budget stop and disabled cases.
+    #[test]
+    fn phase1_all_active_fast_loop_matches_wide() {
+        let int_ops = mandel_int_ops(35, 36, 37);
+        let u32_lanes = |v: [u32; 4]| {
+            Lane16([
+                Lane4::from_bits(v),
+                Lane4::from_bits(v),
+                Lane4::from_bits(v),
+                Lane4::from_bits(v),
+            ])
+        };
+        let mut int_cases = Vec::new();
+        for (limit, threshold, step) in [
+            (32, 1e30, 1),
+            (32, 4.0, 1),
+            (8, -1.0, 1),
+            (8, 1e30, 2),
+            (8, 1e30, 0),
+            (8, 1e30, -1),
+        ] {
+            let mut regs = initial_int_regs(limit);
+            regs[9] = Lane16::splat_f32(threshold);
+            regs[12] = Lane16::splat_u32(step as u32);
+            regs[31] = Lane16::splat_f32(1.0);
+            int_cases.push(regs);
+        }
+        let mut budget = initial_int_regs((super::super::super::MAX_BACK_JUMPS + 5) as i32);
+        budget[9] = Lane16::splat_f32(1e30);
+        budget[31] = Lane16::splat_f32(1.0);
+        int_cases.push(budget);
+        // A partial initial flag mask keeps Phase 1 off; non-uniform counter, limit and step too.
+        let mut partial = initial_int_regs(8);
+        partial[9] = Lane16::splat_f32(1e30);
+        int_cases.push(partial);
+        for (reg, lanes) in [(30, [0, 1, 2, 3]), (12, [1, 2, 1, 1]), (8, [8, 9, 8, 8])] {
+            let mut regs = initial_int_regs(8);
+            regs[9] = Lane16::splat_f32(1e30);
+            regs[31] = Lane16::splat_f32(1.0);
+            regs[reg] = u32_lanes(lanes);
+            int_cases.push(regs);
+        }
+        for regs in int_cases {
+            assert_parity_regs(&int_ops, true, regs);
+        }
+        for (limit, threshold, step) in [
+            (32.0f32, 1e30, 1.0),
+            (32.0, 4.0, 1.0),
+            (8.0, -1.0, 1.0),
+            (8.0, 1e30, 0.5),
+            (8.0, 1e30, 2.0),
+            (8.0, 1e30, 0.0),
+            (8.0, 1e30, -1.0),
+        ] {
+            let mut regs = initial_regs();
+            regs[8] = Lane16::splat_f32(limit);
+            regs[9] = Lane16::splat_f32(threshold);
+            regs[11] = Lane16::splat_f32(step);
+            regs[31] = Lane16::splat_f32(1.0);
+            assert_parity_regs(&mandel_ops(), true, regs);
+        }
     }
 }
 
