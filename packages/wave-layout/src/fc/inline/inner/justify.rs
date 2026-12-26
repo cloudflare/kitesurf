@@ -79,8 +79,14 @@ impl Walk {
     }
 
     fn text(&mut self, s: &InlineScratch, item: usize, text: TextAtom, line_end: usize) {
-        let ends_line =
-            trailing_only_items(&s.items, &s.parts_pool, &s.atomics_pool, item + 1, line_end);
+        let ends_line = trailing_only_items(
+            &s.items,
+            &s.parts_pool,
+            &s.atomics_pool,
+            &s.edges_pool,
+            item + 1,
+            line_end,
+        );
         for (index, part) in text.parts(&s.parts_pool).iter().enumerate() {
             if part.bidi_only || part.soft_hyphen {
                 continue;

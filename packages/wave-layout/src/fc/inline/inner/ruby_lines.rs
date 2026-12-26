@@ -52,6 +52,7 @@ pub(super) fn finish_ruby_lines(
             if let Some(slot) = s.atomics_pool.get_mut(atom_index as usize) {
                 *slot = column;
             }
+            s.refresh_item(at);
         }
     }
 }

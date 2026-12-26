@@ -4,7 +4,7 @@
 
 //! `text-spacing-trim`: adjacent fullwidth punctuation marks share half an em.
 
-use super::{InlineScratch, Item, Part, Plan, ShapedGlyph, ShapedRun};
+use super::{Edge, InlineScratch, Item, Part, Plan, ShapedGlyph, ShapedRun};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Punct {
@@ -46,19 +46,24 @@ struct CharRef {
 }
 
 /// Trim fullwidth punctuation pairs in the shaped items of a pass.
-pub(super) fn apply(s: &mut InlineScratch) {
+pub(super) fn apply(s: &mut InlineScratch) -> bool {
     let InlineScratch {
         collapsed_buf,
         items,
         parts_pool,
+        edges_pool,
         shaped,
         ..
     } = s;
     let mut prev: Option<CharRef> = None;
+    let mut changed = false;
     for &item in items.iter() {
         match item {
-            Item::Edge(edge) => {
-                if edge.width != 0.0 || edge.margin != 0.0 {
+            Item::Edge(index) => {
+                if edges_pool
+                    .get(index as usize)
+                    .is_none_or(|edge| edge.width != 0.0 || edge.margin != 0.0)
+                {
                     prev = None;
                 }
             }
@@ -74,11 +79,13 @@ pub(super) fn apply(s: &mut InlineScratch) {
                     parts_pool.as_mut_slice(),
                     shaped.glyphs.as_mut_slice(),
                     prev,
+                    &mut changed,
                 );
             }
             _ => prev = None,
         }
     }
+    changed
 }
 
 fn scan_item(
@@ -88,6 +95,7 @@ fn scan_item(
     parts_pool: &mut [Part],
     glyphs: &mut [ShapedGlyph],
     mut prev: Option<CharRef>,
+    changed: &mut bool,
 ) -> Option<CharRef> {
     let start_part = part_start as usize;
     let end_part = start_part
@@ -140,7 +148,7 @@ fn scan_item(
                 last_in_part: offset + ch.len_utf8() == source.len(),
             };
             if let Some(previous) = prev {
-                trim_pair(parts_pool, &mut *glyphs, previous, current);
+                *changed |= trim_pair(parts_pool, &mut *glyphs, previous, current);
             }
             prev = Some(current);
         }
@@ -148,24 +156,34 @@ fn scan_item(
     prev
 }
 
-fn trim_pair(parts: &mut [Part], glyphs: &mut [ShapedGlyph], left: CharRef, right: CharRef) {
+fn trim_pair(
+    parts: &mut [Part],
+    glyphs: &mut [ShapedGlyph],
+    left: CharRef,
+    right: CharRef,
+) -> bool {
     match trimmed_mark(left.class, right.class) {
         Some(Trimmed::Left) => trim_char(parts, glyphs, left, false),
         Some(Trimmed::Right) => trim_char(parts, glyphs, right, true),
-        None => {}
+        None => false,
     }
 }
 
-fn trim_char(parts: &mut [Part], glyphs: &mut [ShapedGlyph], target: CharRef, leading: bool) {
+fn trim_char(
+    parts: &mut [Part],
+    glyphs: &mut [ShapedGlyph],
+    target: CharRef,
+    leading: bool,
+) -> bool {
     if !target.trim_allowed {
-        return;
+        return false;
     }
     let Some(part) = parts.get_mut(target.part as usize) else {
-        return;
+        return false;
     };
     let font_size = part.run.font_size_px;
     if !(font_size > 0.0) {
-        return;
+        return false;
     }
     let start = target.glyph as usize;
     let end = start.saturating_add(target.glyph_count as usize);
@@ -187,7 +205,7 @@ fn trim_char(parts: &mut [Part], glyphs: &mut [ShapedGlyph], target: CharRef, le
     };
     let amount = (font_size * 0.5).min(glyph_advance * 0.5);
     if !(amount > 0.0) {
-        return;
+        return false;
     }
     part.run.advance -= amount;
     if leading && target.first_in_part {
@@ -196,10 +214,10 @@ fn trim_char(parts: &mut [Part], glyphs: &mut [ShapedGlyph], target: CharRef, le
         part.trim_trailing += amount;
     }
     if target.glyph_count == 0 {
-        return;
+        return true;
     }
     let Some(slice) = glyphs.get_mut(start..end) else {
-        return;
+        return true;
     };
     if let Some(last) = slice.last_mut() {
         if target.vertical {
@@ -214,6 +232,7 @@ fn trim_char(parts: &mut [Part], glyphs: &mut [ShapedGlyph], target: CharRef, le
             glyph.x_offset -= amount;
         }
     }
+    true
 }
 
 fn glyph_range(
@@ -281,6 +300,7 @@ pub(super) fn restore_line_breaks(s: &mut InlineScratch) {
         collapsed_buf,
         items,
         parts_pool,
+        edges_pool,
         shaped,
         plans,
         ..
@@ -294,6 +314,7 @@ pub(super) fn restore_line_breaks(s: &mut InlineScratch) {
             collapsed_buf.as_str(),
             items.as_slice(),
             parts_pool.as_slice(),
+            edges_pool.as_slice(),
             boundary,
             true,
         );
@@ -301,6 +322,7 @@ pub(super) fn restore_line_breaks(s: &mut InlineScratch) {
             collapsed_buf.as_str(),
             items.as_slice(),
             parts_pool.as_slice(),
+            edges_pool.as_slice(),
             boundary,
             false,
         );
@@ -334,6 +356,7 @@ fn visible_char(
     collapsed_buf: &str,
     items: &[Item],
     parts: &[Part],
+    edges: &[Edge],
     boundary: usize,
     from_end: bool,
 ) -> Option<BoundaryChar> {
@@ -350,7 +373,13 @@ fn visible_char(
         };
         index = if from_end { at } else { at + 1 };
         match items[at] {
-            Item::Edge(edge) if edge.width == 0.0 && edge.margin == 0.0 => continue,
+            Item::Edge(index)
+                if edges
+                    .get(index as usize)
+                    .is_some_and(|edge| edge.width == 0.0 && edge.margin == 0.0) =>
+            {
+                continue
+            }
             Item::Edge(_) => return None,
             Item::Text(text) => {
                 if text.mandatory {

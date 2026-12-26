@@ -314,7 +314,7 @@ fn rare_triple(list: &[(u32, NodeId, u32)], at: &mut usize, index: usize) -> Opt
     Some((node, offset))
 }
 impl StoredItems {
-    fn new(items: &[Item], atomics_pool: &[Atomic]) -> Self {
+    fn new(items: &[Item], atomics_pool: &[Atomic], edges_pool: &[Edge]) -> Self {
         let mut stored = Vec::with_capacity(items.len());
         let mut atomics = Vec::with_capacity(
             items
@@ -338,14 +338,17 @@ impl StoredItems {
                     }
                     StoredItem::Text(StoredText::from_text(text))
                 }
-                Item::Edge(edge) => {
-                    if edge.base != BaselineShift::default() {
-                        edge_bases.push((index as u32, edge.base));
+                Item::Edge(edge_index) => match edges_pool.get(edge_index as usize) {
+                    Some(edge) => {
+                        if edge.base != BaselineShift::default() {
+                            edge_bases.push((index as u32, edge.base));
+                        }
+                        let at = u32::try_from(edges.len()).unwrap_or(u32::MAX);
+                        edges.push(StoredEdge::from_edge(*edge));
+                        StoredItem::Edge(at)
                     }
-                    let at = u32::try_from(edges.len()).unwrap_or(u32::MAX);
-                    edges.push(StoredEdge::from_edge(edge));
-                    StoredItem::Edge(at)
-                }
+                    None => StoredItem::Edge(u32::MAX),
+                },
                 Item::Pending(id, owner, base, offset, position) => {
                     StoredItem::Pending(id, owner, base, offset, position)
                 }
@@ -384,7 +387,12 @@ impl StoredItems {
         }
     }
 
-    fn restore(&self, out: &mut Vec<Item>, atomics_pool: &mut Vec<Atomic>) {
+    fn restore(
+        &self,
+        out: &mut Vec<Item>,
+        atomics_pool: &mut Vec<Atomic>,
+        edges_pool: &mut Vec<Edge>,
+    ) {
         out.reserve(self.items.len());
         let rare = self.rare.as_deref();
         let has_rare = rare.is_some();
@@ -405,7 +413,11 @@ impl StoredItems {
             out.push(match *item {
                 StoredItem::Text(text) => Item::Text(text.to_text(newline)),
                 StoredItem::Edge(at) => match edges.get(at as usize) {
-                    Some(edge) => Item::Edge(edge.to_edge(base)),
+                    Some(edge) => {
+                        let index = u32::try_from(edges_pool.len()).unwrap_or(u32::MAX);
+                        edges_pool.push(edge.to_edge(base));
+                        Item::Edge(index)
+                    }
                     None => continue,
                 },
                 StoredItem::Pending(id, owner, base, offset, position) => {
@@ -1225,7 +1237,7 @@ pub(super) fn prepare(
         };
         Box::new(ContentData {
             text: s.collapsed_buf.as_str().into(),
-            items: StoredItems::new(&s.items, &s.atomics_pool),
+            items: StoredItems::new(&s.items, &s.atomics_pool, &s.edges_pool),
             parts: StoredParts::new(&s.parts_pool),
             glyphs: StoredGlyphs::new(&s.shaped.glyphs),
             para_bidi,
@@ -1302,9 +1314,11 @@ fn restore(content: &Content, styles: &[BoxStyle], s: &mut InlineScratch) {
         return;
     };
     s.collapsed_buf.push_str(&data.text);
-    data.items.restore(&mut s.items, &mut s.atomics_pool);
+    data.items
+        .restore(&mut s.items, &mut s.atomics_pool, &mut s.edges_pool);
     data.parts.restore(&mut s.parts_pool);
     data.glyphs.restore(&mut s.shaped.glyphs);
+    s.sync_item_soa();
     if data.para_bidi.is_empty() {
         if !data.text.is_empty() {
             s.para_bidi.push(BidiRun {

@@ -6,8 +6,8 @@
 
 use super::super::baseline::AlignGroup;
 use super::{
-    after_end_edges, make_plans, Alignment, ExclusionSpace, Item, LineFloat, Plan, PlanInput,
-    TextWrapStyle, FIT_SLACK,
+    after_end_edges, item_width_soa, make_plans, Alignment, ExclusionSpace, LineFloat, Plan,
+    PlanInput, TextWrapStyle, FIT_SLACK,
 };
 
 const SEARCH_STEPS: u32 = 24;
@@ -83,7 +83,7 @@ fn ends_without_orphan(input: PlanInput<'_>, plans: &[Plan]) -> Option<Vec<usize
     let stops = line_stops(input, plans[first].start, end)?;
     let is_orphan = stops[..stops.len() - 1].iter().all(|stop| {
         let before = input.items.get(plans[last].start..stop.item);
-        !before.is_some_and(|items| items.iter().any(Item::visible))
+        !before.is_some_and(|items| items.iter().any(|item| item.visible(input.edges)))
     });
     if first == last || !is_orphan || stops.len() <= MIN_PRETTY_WORDS {
         return None;
@@ -163,7 +163,7 @@ impl Stop {
 
 /// The places from `start` to `end` where a line can end, or `None` when there are too many.
 fn line_stops(input: PlanInput<'_>, start: usize, end: usize) -> Option<Vec<Stop>> {
-    let (items, pool, atomics) = (input.items, input.parts_pool, input.atomics);
+    let (items, pool, atomics, edges) = (input.items, input.parts_pool, input.atomics, input.edges);
     let mut stops = vec![Stop {
         item: start,
         width: 0.0,
@@ -173,12 +173,21 @@ fn line_stops(input: PlanInput<'_>, start: usize, end: usize) -> Option<Vec<Stop
     let mut has_content = false;
     for index in start..end {
         let item = &items[index];
-        width += item.width(width, pool, atomics);
-        has_content |= item.visible();
-        if index + 1 < end && !item.break_after(input.wrap, atomics) {
+        width += item_width_soa(
+            item,
+            width,
+            pool,
+            atomics,
+            edges,
+            index,
+            input.advances,
+            input.flags,
+        );
+        has_content |= item.visible(edges);
+        if index + 1 < end && !item.break_after(input.wrap, atomics, edges) {
             continue;
         }
-        let (after, close) = after_end_edges(items, pool, index + 1);
+        let (after, close) = after_end_edges(items, pool, edges, index + 1);
         if stops.len() > MAX_PRETTY_STOPS {
             return None;
         }

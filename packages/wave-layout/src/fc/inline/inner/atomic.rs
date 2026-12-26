@@ -162,6 +162,7 @@ pub(super) fn make_atomics(
             grows: false,
         });
         s.items[index] = Item::Atomic(at);
+        s.refresh_item(index);
         atomic_nodes.push((index, node));
     }
     atomic_nodes
@@ -190,6 +191,7 @@ pub(super) fn place_atomics(
                 &s.items,
                 &s.parts_pool,
                 &s.atomics_pool,
+                &s.edges_pool,
                 &mut s.alignment,
                 plan,
                 style,
@@ -204,6 +206,7 @@ pub(super) fn place_atomics(
             &s.items,
             &s.parts_pool,
             &s.atomics_pool,
+            &s.edges_pool,
             plan,
             (&s.gaps, share),
             trims,
@@ -255,11 +258,12 @@ pub(super) fn place_atomics(
         );
         visual_reorder_levels_into(&s.levels, &mut s.order);
         if s.edge_ranges.len() != s.items.len() {
-            compute_edge_ranges(&s.items, &mut s.edge_ranges);
+            compute_edge_ranges(&s.items, &s.edges_pool, &mut s.edge_ranges);
         }
         reorder_inline_edges_for_bidi(
             &s.items,
             &s.parts_pool,
+            &s.edges_pool,
             &s.visuals,
             &mut s.order,
             (plan.start, plan.end),
