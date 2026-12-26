@@ -26,12 +26,18 @@ fn only_dashed(value: ExtValue) -> Option<ExtValue> {
 }
 
 /// Read one identifier component, unescaped; None when the next token is not one.
+#[inline(never)]
 fn next_ident(input: &mut Input<'_>) -> Option<Box<str>> {
     let component = input.next_component()?;
     if component.kind() != ComponentKind::Ident {
         return None;
     }
     Some(unescape_css(component.text()).into_owned().into_boxed_str())
+}
+
+/// First entry of a keyword table equal to `name`, ignoring ASCII case.
+fn find_ci(table: &[&'static str], name: &str) -> Option<&'static str> {
+    table.iter().copied().find(|e| e.eq_ignore_ascii_case(name))
 }
 
 static ANCHOR_NAME: Syntax = Syntax::OneOf(&[
@@ -242,6 +248,7 @@ fn lookup_area_keyword(name: &str) -> Option<AreaKw> {
 }
 
 /// The same keyword on another axis (Stylo PositionAreaKeyword::with_axis).
+#[inline(never)]
 fn with_axis(keyword: AreaKw, axis: Axis) -> Option<AreaKw> {
     AREA_KEYWORDS.iter().copied().find(|entry| {
         entry.axis == axis && entry.track == keyword.track && entry.self_wm == keyword.self_wm
@@ -278,6 +285,7 @@ fn single_type(keyword: AreaKw) -> AreaType {
 }
 
 /// Stylo PositionArea::get_type; None when the pair is not a valid <position-area>.
+#[inline(never)]
 fn pair_type(first: AreaKw, second: AreaKw) -> Option<AreaType> {
     let first_type = single_type(first);
     if first_type == AreaType::Invalid {
@@ -303,10 +311,7 @@ fn pair_type(first: AreaKw, second: AreaKw) -> Option<AreaType> {
 
 /// Stylo PositionArea::canonicalize_order.
 fn canonicalize_order(first: AreaKw, second: AreaKw) -> (AreaKw, AreaKw) {
-    if first.axis.is_canonically_first() || second == AREA_NONE {
-        return (first, second);
-    }
-    if first.axis == second.axis {
+    if first.axis.is_canonically_first() || first.axis == second.axis || second == AREA_NONE {
         return (first, second);
     }
     let swap = second.axis.is_canonically_first()
@@ -338,28 +343,19 @@ fn inferred_to(keyword: AreaKw, axis: Axis) -> Option<AreaKw> {
 
 /// The text of a computed `position-area` (Stylo PositionArea ToCss).
 fn area_value(first: AreaKw, second: AreaKw) -> ExtValue {
-    if second == AREA_NONE {
-        return ExtValue::Keyword(first.name);
+    let mut items = vec![ExtValue::Keyword(first.name)];
+    if second != AREA_NONE {
+        items.push(ExtValue::Keyword(second.name));
     }
-    let items = vec![
-        ExtValue::Keyword(first.name),
-        ExtValue::Keyword(second.name),
-    ];
-    ExtValue::List {
-        sep: Sep::Space,
-        items: items.into_boxed_slice(),
-    }
+    super::space_list(items)
 }
 
 /// Parse a <position-area>: Stylo PositionArea::parse_internal then ToComputedValue.
+#[inline(never)]
 fn parse_position_area(input: &mut Input<'_>, allow_none: bool) -> Option<ExtValue> {
     let mut first = next_area_keyword(input)?;
     if first == AREA_NONE {
-        return if allow_none {
-            Some(ExtValue::Keyword("none"))
-        } else {
-            None
-        };
+        return allow_none.then_some(ExtValue::Keyword("none"));
     }
     let mark = input.save();
     let mut second = match next_area_keyword(input) {
@@ -385,9 +381,7 @@ fn parse_position_area(input: &mut Input<'_>, allow_none: bool) -> Option<ExtVal
         if first == second {
             second = AREA_NONE;
         }
-        let (ordered_first, ordered_second) = canonicalize_order(first, second);
-        first = ordered_first;
-        second = ordered_second;
+        (first, second) = canonicalize_order(first, second);
     }
     let pair = pair_type(first, second)?;
     if matches!(pair, AreaType::Logical | AreaType::SelfLogical) {
@@ -428,18 +422,12 @@ static TRY_TACTICS: &[&str] = &[
 ];
 
 /// Up to five distinct tactic keywords; None on a duplicate or on no keyword at all.
+#[inline(never)]
 fn parse_try_tactic(input: &mut Input<'_>) -> Option<Vec<ExtValue>> {
     let mut found: Vec<&'static str> = Vec::new();
     for _ in 0..5 {
         let mark = input.save();
-        let ident = next_ident(input);
-        let name = ident.as_deref().and_then(|ident| {
-            TRY_TACTICS
-                .iter()
-                .copied()
-                .find(|t| t.eq_ignore_ascii_case(ident))
-        });
-        let Some(name) = name else {
+        let Some(name) = next_ident(input).and_then(|ident| find_ci(TRY_TACTICS, &ident)) else {
             input.restore(mark);
             break;
         };
@@ -454,11 +442,19 @@ fn parse_try_tactic(input: &mut Input<'_>) -> Option<Vec<ExtValue>> {
     Some(found.into_iter().map(ExtValue::Keyword).collect())
 }
 
+/// Collapse parsed items into a space-separated list; None when there are none.
+fn optional_space_list(items: Vec<ExtValue>) -> Option<ExtValue> {
+    if items.is_empty() {
+        return None;
+    }
+    Some(super::space_list(items))
+}
+
 /// `<dashed-ident> || <try-tactic>`, written ident first (DashedIdentAndOrTryTactic ToCss).
+#[inline(never)]
 fn parse_ident_and_tactics(input: &mut Input<'_>) -> Option<ExtValue> {
     let mut ident: Option<ExtValue> = None;
     let mut tactics: Vec<ExtValue> = Vec::new();
-    let mut has_tactic = false;
     loop {
         if ident.is_none() {
             if let Some(value) = take_dashed(input) {
@@ -466,35 +462,20 @@ fn parse_ident_and_tactics(input: &mut Input<'_>) -> Option<ExtValue> {
                 continue;
             }
         }
-        let mark = input.save();
-        let parsed = if has_tactic {
-            None
-        } else {
-            parse_try_tactic(input)
-        };
-        match parsed {
-            Some(values) => {
-                has_tactic = true;
-                tactics = values;
-                continue;
-            }
-            None => input.restore(mark),
+        if !tactics.is_empty() {
+            break;
         }
-        break;
+        let mark = input.save();
+        match parse_try_tactic(input) {
+            Some(values) => tactics = values,
+            None => {
+                input.restore(mark);
+                break;
+            }
+        }
     }
-    let mut parts: Vec<ExtValue> = Vec::new();
-    if let Some(ident) = ident {
-        parts.push(ident);
-    }
-    parts.extend(tactics);
-    match parts.len() {
-        0 => None,
-        1 => parts.pop(),
-        _ => Some(ExtValue::List {
-            sep: Sep::Space,
-            items: parts.into_boxed_slice(),
-        }),
-    }
+    let parts: Vec<ExtValue> = ident.into_iter().chain(tactics).collect();
+    optional_space_list(parts)
 }
 
 /// Read a dashed identifier and restore the cursor when the next token is not one.
@@ -510,6 +491,7 @@ fn take_dashed(input: &mut Input<'_>) -> Option<ExtValue> {
 }
 
 /// One `position-try-fallbacks` item: ident and tactic, else a <position-area>.
+#[inline(never)]
 fn parse_try_item(input: &mut Input<'_>) -> Option<ExtValue> {
     let mark = input.save();
     if let Some(item) = parse_ident_and_tactics(input) {
@@ -520,14 +502,14 @@ fn parse_try_item(input: &mut Input<'_>) -> Option<ExtValue> {
 }
 
 /// `position-try-fallbacks`: `none` or a comma list of items (PositionTryFallbacksList).
+#[inline(never)]
 fn parse_try_fallbacks(
     input: &mut Input<'_>,
     _pool: &mut StylePool,
     _ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
     let mark = input.save();
-    let is_none = next_ident(input).is_some_and(|ident| ident.eq_ignore_ascii_case("none"));
-    if is_none {
+    if next_ident(input).is_some_and(|ident| ident.eq_ignore_ascii_case("none")) {
         return Some(ExtValue::Keyword("none"));
     }
     input.restore(mark);
@@ -538,8 +520,7 @@ fn parse_try_fallbacks(
         }
         items.push(parse_try_item(input)?);
         let comma = input.save();
-        let is_comma = input.peek().map(|c| c.kind()) == Some(ComponentKind::Delim(','));
-        if !is_comma {
+        if input.peek().map(|c| c.kind()) != Some(ComponentKind::Delim(',')) {
             input.restore(comma);
             break;
         }
@@ -556,143 +537,67 @@ fn parse_try_fallbacks(
 static VISIBILITY_FLAGS: &[&str] = &["anchors-valid", "anchors-visible", "no-overflow"];
 
 /// `always`, or flags in declared order (values/specified/position.rs PositionVisibility).
+#[inline(never)]
 fn parse_position_visibility(
     input: &mut Input<'_>,
     _pool: &mut StylePool,
     _ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
-    let mut found = [false; 3];
-    let mut count = 0usize;
+    let mut found: Vec<&'static str> = Vec::new();
     loop {
         let mark = input.save();
         let Some(ident) = next_ident(input) else {
             input.restore(mark);
             break;
         };
-        if count == 0 && ident.eq_ignore_ascii_case("always") {
+        if found.is_empty() && ident.eq_ignore_ascii_case("always") {
             return Some(ExtValue::Keyword("always"));
         }
-        let index = VISIBILITY_FLAGS
-            .iter()
-            .position(|flag| flag.eq_ignore_ascii_case(&ident));
-        let Some(index) = index else {
+        let Some(flag) = find_ci(VISIBILITY_FLAGS, &ident) else {
             input.restore(mark);
             break;
         };
-        if found[index] {
+        if found.contains(&flag) {
             return None;
         }
-        found[index] = true;
-        count += 1;
+        found.push(flag);
     }
-    if count == 0 {
-        return None;
-    }
-    let mut names = VISIBILITY_FLAGS
+    let items: Vec<ExtValue> = VISIBILITY_FLAGS
         .iter()
-        .zip(found)
-        .filter_map(|(name, on)| on.then_some(*name));
-    let first = names.next()?;
-    let rest: Vec<ExtValue> = names.map(ExtValue::Keyword).collect();
-    if rest.is_empty() {
-        return Some(ExtValue::Keyword(first));
-    }
-    let mut items = vec![ExtValue::Keyword(first)];
-    items.extend(rest);
-    Some(ExtValue::List {
-        sep: Sep::Space,
-        items: items.into_boxed_slice(),
-    })
+        .copied()
+        .filter(|flag| found.contains(flag))
+        .map(ExtValue::Keyword)
+        .collect();
+    optional_space_list(items)
+}
+
+/// This family's row table, one row per line.
+macro_rules! rows {
+    ($($id:ident => $initial:literal, $syntax:ident;)*) => {
+        &[$(ExtRow { id: PropertyId::$id, initial: $initial, syntax: &$syntax },)*]
+    };
 }
 
 /// This family's rows. The logical border-radius and corner-shape rows are left out.
-pub static ROWS: &[ExtRow] = &[
-    ExtRow {
-        id: PropertyId::AnchorName,
-        initial: "none",
-        syntax: &ANCHOR_NAME,
-    },
-    ExtRow {
-        id: PropertyId::AnchorScope,
-        initial: "none",
-        syntax: &ANCHOR_SCOPE,
-    },
-    ExtRow {
-        id: PropertyId::PositionAnchor,
-        initial: "normal",
-        syntax: &POSITION_ANCHOR,
-    },
-    ExtRow {
-        id: PropertyId::PositionArea,
-        initial: "none",
-        syntax: &POSITION_AREA,
-    },
-    ExtRow {
-        id: PropertyId::PositionTryFallbacks,
-        initial: "none",
-        syntax: &POSITION_TRY_FALLBACKS,
-    },
-    ExtRow {
-        id: PropertyId::PositionTryOrder,
-        initial: "normal",
-        syntax: &POSITION_TRY_ORDER,
-    },
-    ExtRow {
-        id: PropertyId::PositionVisibility,
-        initial: "anchors-visible",
-        syntax: &POSITION_VISIBILITY,
-    },
-    ExtRow {
-        id: PropertyId::CornerTopLeftShape,
-        initial: "superellipse(1)",
-        syntax: &CORNER_SHAPE,
-    },
-    ExtRow {
-        id: PropertyId::CornerTopRightShape,
-        initial: "superellipse(1)",
-        syntax: &CORNER_SHAPE,
-    },
-    ExtRow {
-        id: PropertyId::CornerBottomLeftShape,
-        initial: "superellipse(1)",
-        syntax: &CORNER_SHAPE,
-    },
-    ExtRow {
-        id: PropertyId::CornerBottomRightShape,
-        initial: "superellipse(1)",
-        syntax: &CORNER_SHAPE,
-    },
-    ExtRow {
-        id: PropertyId::CornerStartStartShape,
-        initial: "superellipse(1)",
-        syntax: &CORNER_SHAPE,
-    },
-    ExtRow {
-        id: PropertyId::CornerStartEndShape,
-        initial: "superellipse(1)",
-        syntax: &CORNER_SHAPE,
-    },
-    ExtRow {
-        id: PropertyId::CornerEndStartShape,
-        initial: "superellipse(1)",
-        syntax: &CORNER_SHAPE,
-    },
-    ExtRow {
-        id: PropertyId::CornerEndEndShape,
-        initial: "superellipse(1)",
-        syntax: &CORNER_SHAPE,
-    },
-    ExtRow {
-        id: PropertyId::ShapeImageThreshold,
-        initial: "0",
-        syntax: &SHAPE_IMAGE_THRESHOLD,
-    },
-    ExtRow {
-        id: PropertyId::ShapeMargin,
-        initial: "0px",
-        syntax: &SHAPE_MARGIN,
-    },
-];
+pub static ROWS: &[ExtRow] = rows! {
+    AnchorName => "none", ANCHOR_NAME;
+    AnchorScope => "none", ANCHOR_SCOPE;
+    PositionAnchor => "normal", POSITION_ANCHOR;
+    PositionArea => "none", POSITION_AREA;
+    PositionTryFallbacks => "none", POSITION_TRY_FALLBACKS;
+    PositionTryOrder => "normal", POSITION_TRY_ORDER;
+    PositionVisibility => "anchors-visible", POSITION_VISIBILITY;
+    CornerTopLeftShape => "superellipse(1)", CORNER_SHAPE;
+    CornerTopRightShape => "superellipse(1)", CORNER_SHAPE;
+    CornerBottomLeftShape => "superellipse(1)", CORNER_SHAPE;
+    CornerBottomRightShape => "superellipse(1)", CORNER_SHAPE;
+    CornerStartStartShape => "superellipse(1)", CORNER_SHAPE;
+    CornerStartEndShape => "superellipse(1)", CORNER_SHAPE;
+    CornerEndStartShape => "superellipse(1)", CORNER_SHAPE;
+    CornerEndEndShape => "superellipse(1)", CORNER_SHAPE;
+    ShapeImageThreshold => "0", SHAPE_IMAGE_THRESHOLD;
+    ShapeMargin => "0px", SHAPE_MARGIN;
+};
 
 #[cfg(test)]
 mod tests {

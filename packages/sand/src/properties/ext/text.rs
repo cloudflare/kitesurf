@@ -5,7 +5,7 @@
 //! Text family: text decoration, emphasis, box edge, ruby and bidi longhands.
 
 use super::syntax::{parse_part, Input};
-use super::{space_list, ExtCtx, ExtRow, ExtValue, Sep, Syntax};
+use super::{space_list, ExtCtx, ExtRow, ExtValue, Syntax};
 use crate::computed::StylePool;
 use crate::properties::PropertyId;
 
@@ -35,7 +35,10 @@ static INSET_LENGTH: Syntax = Syntax::Length {
 };
 static OVERFLOW_SIDE: Syntax =
     Syntax::OneOf(&[Syntax::Str, Syntax::Keywords(&["clip", "ellipsis"])]);
+// At most one of the first two keywords and at most one of the last two.
+const PAIR_GROUPS: &[u32] = &[0b0011, 0b1100];
 
+#[inline(never)]
 fn parse_keyword(
     syntax: &'static Syntax,
     input: &mut Input<'_>,
@@ -52,17 +55,46 @@ fn parse_keyword(
     }
 }
 
-fn parse_limit_item(
+// Parses unique keywords from a keyword set into a bitmask; each mask in
+// `groups` allows at most one of its bits.
+#[inline(never)]
+fn parse_flags(
+    syntax: &'static Syntax,
+    groups: &[u32],
     input: &mut Input<'_>,
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
-) -> Option<ExtValue> {
-    let mark = input.save();
-    if let Some(value) = parse_part(&HYPHENATE_LIMIT, input, pool, ctx) {
-        return Some(value);
+) -> Option<u32> {
+    let Syntax::Keywords(names) = syntax else {
+        return None;
+    };
+    let mut bits = 0u32;
+    while let Some(name) = parse_keyword(syntax, input, pool, ctx) {
+        let bit = names.iter().position(|&n| n == name).map(|i| 1 << i)?;
+        if bits & bit != 0 {
+            return None;
+        }
+        bits |= bit;
     }
-    input.restore(mark);
-    None
+    if groups.iter().any(|&group| (bits & group).count_ones() > 1) {
+        return None;
+    }
+    Some(bits)
+}
+
+// Serializes the bits kept by `keep` as keywords in syntax order.
+#[inline(never)]
+fn flags_value(syntax: &'static Syntax, bits: u32, keep: u32) -> Option<ExtValue> {
+    let Syntax::Keywords(names) = syntax else {
+        return None;
+    };
+    let items = names
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| bits & keep & (1 << i) != 0)
+        .map(|(_, &name)| ExtValue::Keyword(name))
+        .collect();
+    Some(space_list(items))
 }
 
 // Stylo ToCss for GenericHyphenateLimitChars: drop pre and post when they
@@ -72,28 +104,18 @@ fn parse_hyphenate_limit_chars(
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
-    let total = parse_limit_item(input, pool, ctx)?;
-    let pre = match parse_limit_item(input, pool, ctx) {
-        Some(value) => value,
-        None => ExtValue::Keyword("auto"),
-    };
-    let post = match parse_limit_item(input, pool, ctx) {
-        Some(value) => value,
-        None => pre.clone(),
-    };
-    let pre_is_auto = pre == ExtValue::Keyword("auto");
-    let post_is_pre = post == pre;
-    if pre_is_auto && post_is_pre {
+    let total = parse_part(&HYPHENATE_LIMIT, input, pool, ctx)?;
+    let pre = parse_part(&HYPHENATE_LIMIT, input, pool, ctx).unwrap_or(ExtValue::Keyword("auto"));
+    let post = parse_part(&HYPHENATE_LIMIT, input, pool, ctx).unwrap_or_else(|| pre.clone());
+    if pre == ExtValue::Keyword("auto") && post == pre {
         return Some(total);
     }
+    let push_post = post != pre;
     let mut items = vec![total, pre];
-    if !post_is_pre {
+    if push_post {
         items.push(post);
     }
-    Some(ExtValue::List {
-        sep: Sep::Space,
-        items: items.into_boxed_slice(),
-    })
+    Some(space_list(items))
 }
 
 // Stylo RubyPosition: alternate, alternate under, over or under.
@@ -127,42 +149,11 @@ fn parse_text_autospace(
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
-    const ALPHA: u8 = 1;
-    const NUMERIC: u8 = 2;
-    const PUNCTUATION: u8 = 4;
-    const INSERT: u8 = 8;
-    const REPLACE: u8 = 16;
-    let mut bits = 0u8;
-    while let Some(name) = parse_keyword(&AUTOSPACE_MIXED, input, pool, ctx) {
-        let bit = match name {
-            "ideograph-alpha" => ALPHA,
-            "ideograph-numeric" => NUMERIC,
-            "punctuation" => PUNCTUATION,
-            "insert" => INSERT,
-            "replace" => REPLACE,
-            _ => return None,
-        };
-        if bits & bit != 0 {
-            return None;
-        }
-        bits |= bit;
-    }
-    if bits == 0 || (bits & INSERT != 0 && bits & REPLACE != 0) {
+    let bits = parse_flags(&AUTOSPACE_MIXED, &[0b11000], input, pool, ctx)?;
+    if bits == 0 {
         return None;
     }
-    let flags = [
-        (ALPHA, "ideograph-alpha"),
-        (NUMERIC, "ideograph-numeric"),
-        (PUNCTUATION, "punctuation"),
-        (INSERT, "insert"),
-        (REPLACE, "replace"),
-    ];
-    let items = flags
-        .iter()
-        .filter(|&&(bit, _)| bits & bit != 0)
-        .map(|&(_, name)| ExtValue::Keyword(name))
-        .collect();
-    Some(space_list(items))
+    flags_value(&AUTOSPACE_MIXED, bits, u32::MAX)
 }
 
 // Stylo GenericTextDecorationInset ToCss: one endpoint when both are equal.
@@ -196,34 +187,11 @@ fn parse_text_emphasis_position(
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
-    let mut over = false;
-    let mut under = false;
-    let mut left = false;
-    let mut right = false;
-    while let Some(name) = parse_keyword(&EMPHASIS_POSITION, input, pool, ctx) {
-        let seen = match name {
-            "over" => &mut over,
-            "under" => &mut under,
-            "left" => &mut left,
-            "right" => &mut right,
-            _ => return None,
-        };
-        if *seen {
-            return None;
-        }
-        *seen = true;
-    }
-    if over == under || (left && right) {
+    let bits = parse_flags(&EMPHASIS_POSITION, PAIR_GROUPS, input, pool, ctx)?;
+    if bits & 0b0011 == 0 {
         return None;
     }
-    let vertical = if over { "over" } else { "under" };
-    if left {
-        return Some(space_list(vec![
-            ExtValue::Keyword(vertical),
-            ExtValue::Keyword("left"),
-        ]));
-    }
-    Some(ExtValue::Keyword(vertical))
+    flags_value(&EMPHASIS_POSITION, bits, 0b0111)
 }
 
 // Stylo TextOverflow ToCss: one side is logical and prints as one keyword.
@@ -250,47 +218,21 @@ fn parse_text_underline_position(
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
-    let mut from_font = false;
-    let mut under = false;
-    let mut left = false;
-    let mut right = false;
-    while let Some(name) = parse_keyword(&UNDERLINE_POSITION, input, pool, ctx) {
-        let seen = match name {
-            "from-font" => &mut from_font,
-            "under" => &mut under,
-            "left" => &mut left,
-            "right" => &mut right,
-            _ => return None,
-        };
-        if *seen {
-            return None;
-        }
-        *seen = true;
-    }
-    if (from_font && under) || (left && right) {
+    let bits = parse_flags(&UNDERLINE_POSITION, PAIR_GROUPS, input, pool, ctx)?;
+    if bits == 0 {
         return None;
     }
-    if !from_font && !under && !left && !right {
-        return None;
-    }
-    let mut items = Vec::new();
-    if from_font {
-        items.push(ExtValue::Keyword("from-font"));
-    }
-    if under {
-        items.push(ExtValue::Keyword("under"));
-    }
-    if left {
-        items.push(ExtValue::Keyword("left"));
-    }
-    if right {
-        items.push(ExtValue::Keyword("right"));
-    }
-    Some(space_list(items))
+    flags_value(&UNDERLINE_POSITION, bits, u32::MAX)
 }
 
-static TEXT_TRANSFORM_CASE: Syntax = Syntax::Keywords(&["capitalize", "uppercase", "lowercase"]);
-static TEXT_TRANSFORM_MODS: Syntax = Syntax::Keywords(&["full-width", "full-size-kana"]);
+static TEXT_TRANSFORM: Syntax = Syntax::Keywords(&[
+    "capitalize",
+    "uppercase",
+    "lowercase",
+    "full-width",
+    "full-size-kana",
+]);
+static TEXT_TRANSFORM_NONE: Syntax = Syntax::Keywords(&["none", "math-auto"]);
 static TEXT_BOX_OVER: Syntax = Syntax::Keywords(&["text", "cap", "ex"]);
 static TEXT_BOX_UNDER: Syntax = Syntax::Keywords(&["text", "alphabetic"]);
 
@@ -299,41 +241,14 @@ fn parse_text_transform(
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
-    if let Some(kw) = parse_keyword(&Syntax::Keywords(&["none", "math-auto"]), input, pool, ctx) {
+    if let Some(kw) = parse_keyword(&TEXT_TRANSFORM_NONE, input, pool, ctx) {
         return input.is_empty().then_some(ExtValue::Keyword(kw));
     }
-    let (mut case_kw, mut full_width, mut full_kana) = (None, false, false);
-    while !input.is_empty() {
-        if case_kw.is_none() {
-            if let Some(kw) = parse_keyword(&TEXT_TRANSFORM_CASE, input, pool, ctx) {
-                case_kw = Some(kw);
-                continue;
-            }
-        }
-        let kw = parse_keyword(&TEXT_TRANSFORM_MODS, input, pool, ctx)?;
-        match kw {
-            "full-width" if !full_width => full_width = true,
-            "full-size-kana" if !full_kana => full_kana = true,
-            _ => return None,
-        }
-    }
-    let mut items = Vec::with_capacity(3);
-    if let Some(kw) = case_kw {
-        items.push(ExtValue::Keyword(kw));
-    }
-    if full_width {
-        items.push(ExtValue::Keyword("full-width"));
-    }
-    if full_kana {
-        items.push(ExtValue::Keyword("full-size-kana"));
-    }
-    if items.is_empty() {
+    let bits = parse_flags(&TEXT_TRANSFORM, &[0b00111], input, pool, ctx)?;
+    if bits == 0 || !input.is_empty() {
         return None;
     }
-    if items.len() == 1 {
-        return items.pop();
-    }
-    Some(space_list(items))
+    flags_value(&TEXT_TRANSFORM, bits, u32::MAX)
 }
 
 fn parse_text_box_edge(
@@ -362,16 +277,23 @@ fn parse_text_box_edge(
     ]))
 }
 
-static EMPHASIS_FILL: Syntax = Syntax::Keywords(&["filled", "open"]);
-static EMPHASIS_SHAPE: Syntax =
-    Syntax::Keywords(&["dot", "circle", "double-circle", "triangle", "sesame"]);
+static EMPHASIS_STYLE: Syntax = Syntax::Keywords(&[
+    "filled",
+    "open",
+    "dot",
+    "circle",
+    "double-circle",
+    "triangle",
+    "sesame",
+]);
+static NONE: Syntax = Syntax::Keywords(&["none"]);
 
 fn parse_text_emphasis_style(
     input: &mut Input<'_>,
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
-    if parse_keyword(&Syntax::Keywords(&["none"]), input, pool, ctx).is_some() {
+    if parse_keyword(&NONE, input, pool, ctx).is_some() {
         return input.is_empty().then_some(ExtValue::Keyword("none"));
     }
     let mark = input.save();
@@ -379,35 +301,21 @@ fn parse_text_emphasis_style(
         return input.is_empty().then_some(s);
     }
     input.restore(mark);
-    let (mut fill, mut shape) = (None, None);
-    while !input.is_empty() {
-        if fill.is_none() {
-            if let Some(kw) = parse_keyword(&EMPHASIS_FILL, input, pool, ctx) {
-                fill = Some(kw);
-                continue;
-            }
-        }
-        if shape.is_none() {
-            if let Some(kw) = parse_keyword(&EMPHASIS_SHAPE, input, pool, ctx) {
-                shape = Some(kw);
-                continue;
-            }
-        }
+    let bits = parse_flags(&EMPHASIS_STYLE, &[0b0000011, 0b1111100], input, pool, ctx)?;
+    if bits == 0 {
         return None;
     }
-    if fill.is_none() && shape.is_none() {
-        return None;
+    let shape = match flags_value(&EMPHASIS_STYLE, bits, 0b1111100) {
+        Some(ExtValue::Keyword(name)) => name,
+        _ => "circle",
+    };
+    if bits & 0b0000010 == 0 {
+        return Some(ExtValue::Keyword(shape));
     }
-    let f = fill.unwrap_or("filled");
-    let sh = shape.unwrap_or("circle");
-    if f == "filled" {
-        Some(ExtValue::Keyword(sh))
-    } else {
-        Some(space_list(vec![
-            ExtValue::Keyword("open"),
-            ExtValue::Keyword(sh),
-        ]))
-    }
+    Some(space_list(vec![
+        ExtValue::Keyword("open"),
+        ExtValue::Keyword(shape),
+    ]))
 }
 
 pub static ROWS: &[ExtRow] = &[

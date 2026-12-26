@@ -266,12 +266,14 @@ enum PosComponent {
     Side(Side, Option<LengthPct>),
 }
 
-/// `PositionComponent::parse_quirky` (values/specified/position.rs).
-fn parse_position_component(
+/// One position or origin component; `allow_offset` reads a side offset.
+#[inline(never)]
+fn parse_component(
     input: &mut Input<'_>,
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
     horizontal: bool,
+    allow_offset: bool,
 ) -> Option<PosComponent> {
     if try_part(&CENTER, input, pool, ctx).is_some() {
         return Some(PosComponent::Center);
@@ -282,23 +284,27 @@ fn parse_position_component(
     let ExtValue::Keyword(word) = try_part(side_syntax(horizontal), input, pool, ctx)? else {
         return None;
     };
-    let offset = next_length_pct(input, pool, ctx);
+    let offset = if allow_offset {
+        next_length_pct(input, pool, ctx)
+    } else {
+        None
+    };
     Some(PosComponent::Side(side_of(word), offset))
 }
 
 /// `Position::parse_three_value_quirky` with quirks off (values/specified/position.rs).
+#[inline(never)]
 fn parse_position_pair(
     input: &mut Input<'_>,
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
 ) -> Option<(PosComponent, PosComponent)> {
-    match parse_position_component(input, pool, ctx, true) {
+    match parse_component(input, pool, ctx, true, true) {
         Some(PosComponent::Center) => {
-            if let Some(y) = parse_position_component(input, pool, ctx, false) {
+            if let Some(y) = parse_component(input, pool, ctx, false, true) {
                 return Some((PosComponent::Center, y));
             }
-            let x =
-                parse_position_component(input, pool, ctx, true).unwrap_or(PosComponent::Center);
+            let x = parse_component(input, pool, ctx, true, true).unwrap_or(PosComponent::Center);
             return Some((x, PosComponent::Center));
         }
         Some(PosComponent::Side(side, offset)) => {
@@ -350,6 +356,7 @@ fn parse_position_pair(
 }
 
 /// `PositionComponent::to_computed_value` (values/specified/position.rs).
+#[inline(never)]
 fn computed_position_component(pool: &mut StylePool, component: PosComponent) -> LengthPct {
     match component {
         PosComponent::Center => LengthPct::Pct(50.0),
@@ -377,80 +384,36 @@ fn parse_position_value(
     Some(list(vec![ExtValue::LengthPct(x), ExtValue::LengthPct(y)]))
 }
 
-#[derive(Clone, Copy)]
-enum OriginComponent {
-    Center,
-    Side(Side),
-    Length(LengthPct),
-}
-
-/// `OriginComponent::parse` (values/generics/transform.rs): no offset after the keyword.
-fn parse_origin_component(
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-    horizontal: bool,
-) -> Option<OriginComponent> {
-    if try_part(&CENTER, input, pool, ctx).is_some() {
-        return Some(OriginComponent::Center);
-    }
-    if let Some(value) = next_length_pct(input, pool, ctx) {
-        return Some(OriginComponent::Length(value));
-    }
-    let ExtValue::Keyword(word) = try_part(side_syntax(horizontal), input, pool, ctx)? else {
-        return None;
-    };
-    Some(OriginComponent::Side(side_of(word)))
-}
-
 /// `TransformOrigin::parse`: two components and an optional depth.
+#[inline(never)]
 fn parse_origin_triple(
     input: &mut Input<'_>,
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
-) -> Option<(OriginComponent, OriginComponent, f32)> {
-    match parse_origin_component(input, pool, ctx, true) {
-        Some(OriginComponent::Center) => {
-            if let Some(y) = parse_origin_component(input, pool, ctx, false) {
-                return Some((OriginComponent::Center, y, next_depth(input, pool, ctx)));
-            }
+) -> Option<(PosComponent, PosComponent, f32)> {
+    if let Some(x) = parse_component(input, pool, ctx, true, false) {
+        if let Some(y) = parse_component(input, pool, ctx, false, false) {
+            return Some((x, y, next_depth(input, pool, ctx)));
+        }
+        if matches!(x, PosComponent::Center) {
             if let Some(ExtValue::Keyword(word)) = try_part(&HORIZONTAL_SIDE, input, pool, ctx) {
                 let depth = next_depth(input, pool, ctx);
-                let x = OriginComponent::Side(side_of(word));
-                return Some((x, OriginComponent::Center, depth));
+                let x = PosComponent::Side(side_of(word), None);
+                return Some((x, PosComponent::Center, depth));
             }
-            return Some((OriginComponent::Center, OriginComponent::Center, 0.0));
         }
-        Some(x) => {
-            if let Some(y) = parse_origin_component(input, pool, ctx, false) {
-                return Some((x, y, next_depth(input, pool, ctx)));
-            }
-            return Some((x, OriginComponent::Center, 0.0));
-        }
-        None => {}
+        return Some((x, PosComponent::Center, 0.0));
     }
     let ExtValue::Keyword(word) = try_part(&VERTICAL_SIDE, input, pool, ctx)? else {
         return None;
     };
-    let y = OriginComponent::Side(side_of(word));
-    if let Some(ExtValue::Keyword(word)) = try_part(&HORIZONTAL_SIDE, input, pool, ctx) {
-        let x = OriginComponent::Side(side_of(word));
-        return Some((x, y, next_depth(input, pool, ctx)));
-    }
-    if try_part(&CENTER, input, pool, ctx).is_some() {
-        return Some((OriginComponent::Center, y, next_depth(input, pool, ctx)));
-    }
-    Some((OriginComponent::Center, y, 0.0))
-}
-
-/// `OriginComponent::to_computed_value` (values/specified/transform.rs).
-fn computed_origin_component(component: OriginComponent) -> LengthPct {
-    match component {
-        OriginComponent::Center => LengthPct::Pct(50.0),
-        OriginComponent::Side(Side::Start) => LengthPct::Pct(0.0),
-        OriginComponent::Side(Side::End) => LengthPct::Pct(100.0),
-        OriginComponent::Length(value) => value,
-    }
+    let y = PosComponent::Side(side_of(word), None);
+    let x = match try_part(&HORIZONTAL_SIDE, input, pool, ctx) {
+        Some(ExtValue::Keyword(word)) => PosComponent::Side(side_of(word), None),
+        _ if try_part(&CENTER, input, pool, ctx).is_some() => PosComponent::Center,
+        _ => return Some((PosComponent::Center, y, 0.0)),
+    };
+    Some((x, y, next_depth(input, pool, ctx)))
 }
 
 /// `transform-origin`: horizontal, vertical, then the depth in pixels.
@@ -460,8 +423,8 @@ fn parse_transform_origin_value(
     ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
     let (x, y, depth) = parse_origin_triple(input, pool, ctx)?;
-    let x = computed_origin_component(x);
-    let y = computed_origin_component(y);
+    let x = computed_position_component(pool, x);
+    let y = computed_position_component(pool, y);
     Some(list(vec![
         ExtValue::LengthPct(x),
         ExtValue::LengthPct(y),
@@ -486,15 +449,22 @@ fn parallel(x: f32, y: f32, z: f32, axis: Axis) -> bool {
     square <= 1e-6
 }
 
+/// Four rotation numbers, outlined because the zero-vector case is rare.
+#[inline(never)]
+fn rotate_numbers(x: f32, y: f32, z: f32, angle: f32) -> ExtValue {
+    list(vec![
+        ExtValue::Number(x),
+        ExtValue::Number(y),
+        ExtValue::Number(z),
+        ExtValue::Angle(angle),
+    ])
+}
+
 /// `Rotate::to_css`: axis keywords, a plain angle for the z axis, else three numbers.
+#[inline(never)]
 fn rotate_3d(x: f32, y: f32, z: f32, angle: f32) -> ExtValue {
     if x == 0.0 && y == 0.0 && z == 0.0 {
-        return list(vec![
-            ExtValue::Number(x),
-            ExtValue::Number(y),
-            ExtValue::Number(z),
-            ExtValue::Angle(angle),
-        ]);
+        return rotate_numbers(x, y, z, angle);
     }
     let keyword_angle = |sign: f32| if sign < 0.0 { -angle } else { angle };
     if parallel(x, y, z, Axis::X) {
@@ -512,15 +482,11 @@ fn rotate_3d(x: f32, y: f32, z: f32, angle: f32) -> ExtValue {
     if parallel(x, y, z, Axis::Z) {
         return ExtValue::Angle(keyword_angle(z));
     }
-    list(vec![
-        ExtValue::Number(x),
-        ExtValue::Number(y),
-        ExtValue::Number(z),
-        ExtValue::Angle(angle),
-    ])
+    rotate_numbers(x, y, z, angle)
 }
 
 /// The axis of `rotate`, either a keyword or three numbers.
+#[inline(never)]
 fn parse_rotate_axis(
     input: &mut Input<'_>,
     pool: &mut StylePool,
@@ -600,10 +566,7 @@ fn parse_translate_value(
     }
     let tx = next_length_pct(input, pool, ctx)?;
     let ty = next_length_pct(input, pool, ctx);
-    let tz = match ty {
-        Some(_) => next_px(input, pool, ctx).unwrap_or(0.0),
-        None => 0.0,
-    };
+    let tz = ty.and_then(|_| next_px(input, pool, ctx)).unwrap_or(0.0);
     let ty = ty.unwrap_or(LengthPct::Px(0.0));
     let ty_is_zero = matches!(ty, LengthPct::Px(px) if px == 0.0);
     let mut items = vec![ExtValue::LengthPct(tx)];
@@ -618,22 +581,13 @@ fn parse_translate_value(
 
 /// Canonical filter function names (values/specified/effects.rs Filter::parse).
 fn filter_name(name: &str) -> Option<&'static str> {
-    const NAMES: &[&str] = &[
-        "blur",
-        "brightness",
-        "contrast",
-        "drop-shadow",
-        "grayscale",
-        "hue-rotate",
-        "invert",
-        "opacity",
-        "saturate",
-        "sepia",
-    ];
-    NAMES.iter().copied().find(|k| k.eq_ignore_ascii_case(name))
+    const NAMES: &str =
+        "blur brightness contrast drop-shadow grayscale hue-rotate invert opacity saturate sepia";
+    NAMES.split(' ').find(|k| k.eq_ignore_ascii_case(name))
 }
 
 /// A filter factor: `NonNegativeFactor`, or `ZeroToOneFactor` when clamped.
+#[inline(never)]
 fn filter_factor(
     input: &mut Input<'_>,
     pool: &mut StylePool,
@@ -652,6 +606,7 @@ fn filter_factor(
 }
 
 /// `hue-rotate`'s angle, which also accepts a unitless zero (Angle::parse_with_unitless).
+#[inline(never)]
 fn filter_angle(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
     let mark = input.save();
     if let Some(ExtValue::Number(number)) = try_part(&NUMBER_ANY, input, pool, ctx) {
@@ -664,6 +619,7 @@ fn filter_angle(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -
 }
 
 /// `drop-shadow(<color>? <length> <length> <length>?)` (SimpleShadow::parse).
+#[inline(never)]
 fn drop_shadow(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
     let color = try_part(&COLOR, input, pool, ctx);
     let horizontal = try_part(&LENGTH_ANY, input, pool, ctx)?;
@@ -675,6 +631,7 @@ fn drop_shadow(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) ->
 }
 
 /// One filter function, or a `url()` reference (Filter::parse).
+#[inline(never)]
 fn parse_filter(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
     if let Some(url) = try_part(&URL, input, pool, ctx) {
         return Some(url);

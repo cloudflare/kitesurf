@@ -27,6 +27,19 @@ pub(crate) fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
     s.get(..start)
 }
 
+fn find_ci<T: Copy>(table: &[(&str, T)], name: &str) -> Option<T> {
+    table
+        .iter()
+        .find_map(|&(w, v)| name.eq_ignore_ascii_case(w).then_some(v))
+}
+
+fn name_of<T: Copy + PartialEq>(table: &[(&'static str, T)], value: T) -> &'static str {
+    table
+        .iter()
+        .find_map(|&(name, v)| (v == value).then_some(name))
+        .unwrap()
+}
+
 /// CSS length units supported by the engine.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum LengthUnit {
@@ -135,38 +148,20 @@ pub enum AnchorSideKeyword {
 }
 
 impl AnchorSideKeyword {
+    #[rustfmt::skip]
+    const TABLE: [(&'static str, Self); 11] = [
+        ("inside", Self::Inside), ("outside", Self::Outside), ("top", Self::Top),
+        ("left", Self::Left), ("right", Self::Right), ("bottom", Self::Bottom),
+        ("start", Self::Start), ("end", Self::End), ("self-start", Self::SelfStart),
+        ("self-end", Self::SelfEnd), ("center", Self::Center),
+    ];
+
     fn parse(word: &str) -> Option<Self> {
-        let keyword = match word {
-            "inside" => Self::Inside,
-            "outside" => Self::Outside,
-            "top" => Self::Top,
-            "left" => Self::Left,
-            "right" => Self::Right,
-            "bottom" => Self::Bottom,
-            "start" => Self::Start,
-            "end" => Self::End,
-            "self-start" => Self::SelfStart,
-            "self-end" => Self::SelfEnd,
-            "center" => Self::Center,
-            _ => return None,
-        };
-        Some(keyword)
+        find_ci(&Self::TABLE, word)
     }
 
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Inside => "inside",
-            Self::Outside => "outside",
-            Self::Top => "top",
-            Self::Left => "left",
-            Self::Right => "right",
-            Self::Bottom => "bottom",
-            Self::Start => "start",
-            Self::End => "end",
-            Self::SelfStart => "self-start",
-            Self::SelfEnd => "self-end",
-            Self::Center => "center",
-        }
+        name_of(&Self::TABLE, self)
     }
 }
 
@@ -212,28 +207,19 @@ pub enum AnchorSizeKeyword {
 }
 
 impl AnchorSizeKeyword {
+    #[rustfmt::skip]
+    const TABLE: [(&'static str, Self); 6] = [
+        ("width", Self::Width), ("height", Self::Height), ("block", Self::Block),
+        ("inline", Self::Inline), ("self-block", Self::SelfBlock),
+        ("self-inline", Self::SelfInline),
+    ];
+
     fn parse(word: &str) -> Option<Self> {
-        let keyword = match word {
-            "width" => Self::Width,
-            "height" => Self::Height,
-            "block" => Self::Block,
-            "inline" => Self::Inline,
-            "self-block" => Self::SelfBlock,
-            "self-inline" => Self::SelfInline,
-            _ => return None,
-        };
-        Some(keyword)
+        find_ci(&Self::TABLE, word)
     }
 
     pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Width => "width",
-            Self::Height => "height",
-            Self::Block => "block",
-            Self::Inline => "inline",
-            Self::SelfBlock => "self-block",
-            Self::SelfInline => "self-inline",
-        }
+        name_of(&Self::TABLE, self)
     }
 }
 
@@ -288,6 +274,7 @@ impl Hash for CalcNode {
 
 impl CalcNode {
     /// Resolve against a percentage basis in pixels.
+    #[inline(never)]
     pub fn resolve(&self, basis_px: f32) -> f32 {
         match self {
             Self::Linear { px, pct } => px + pct * basis_px / 100.0,
@@ -299,14 +286,8 @@ impl CalcNode {
             }),
             Self::Sum(items) => items.iter().map(|child| child.resolve(basis_px)).sum(),
             Self::Scale { factor, child } => factor * child.resolve(basis_px),
-            Self::Anchor(anchor) => anchor
-                .fallback
-                .as_ref()
-                .map_or(0.0, |fallback| fallback.resolve(basis_px)),
-            Self::AnchorSize(anchor) => anchor
-                .fallback
-                .as_ref()
-                .map_or(0.0, |fallback| fallback.resolve(basis_px)),
+            Self::Anchor(a) => a.fallback.as_ref().map_or(0.0, |f| f.resolve(basis_px)),
+            Self::AnchorSize(a) => a.fallback.as_ref().map_or(0.0, |f| f.resolve(basis_px)),
         }
     }
 
@@ -316,6 +297,7 @@ impl CalcNode {
         Self::Max(vec![zero, self])
     }
 
+    #[inline(never)]
     fn node_count(&self) -> usize {
         match self {
             Self::Linear { .. } => 1,
@@ -323,22 +305,13 @@ impl CalcNode {
                 1 + items.iter().map(Self::node_count).sum::<usize>()
             }
             Self::Scale { child, .. } => 1 + child.node_count(),
-            Self::Anchor(anchor) => {
-                1 + anchor
-                    .fallback
-                    .as_ref()
-                    .map_or(0, |fallback| fallback.node_count())
-            }
-            Self::AnchorSize(anchor) => {
-                1 + anchor
-                    .fallback
-                    .as_ref()
-                    .map_or(0, |fallback| fallback.node_count())
-            }
+            Self::Anchor(a) => 1 + a.fallback.as_ref().map_or(0, |f| f.node_count()),
+            Self::AnchorSize(a) => 1 + a.fallback.as_ref().map_or(0, |f| f.node_count()),
         }
     }
 
     fn fits(&self, max_nodes: usize, max_depth: usize) -> bool {
+        #[inline(never)]
         fn walk(
             node: &CalcNode,
             depth: usize,
@@ -442,11 +415,7 @@ pub fn parse_length_or_pct_tree_with(
             }
             break;
         }
-        let is_calc = expr
-            .get(..5)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("calc("))
-            && expr.ends_with(')');
-        if !is_calc {
+        if !has_calc_prefix(expr) || !expr.ends_with(')') {
             break;
         }
         expr = expr[5..expr.len() - 1].trim_ascii();
@@ -467,10 +436,7 @@ fn eval_calc_tree_anchors(
 ) -> Option<CalcLength> {
     let trimmed = input.trim_ascii();
     let value = eval_quantity_with(trimmed, ctx, limits, anchors)?;
-    let plain_calc = trimmed
-        .get(..5)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("calc("));
-    if plain_calc && matches!(value, Quantity::Num(_)) {
+    if has_calc_prefix(trimmed) && matches!(value, Quantity::Num(_)) {
         return None;
     }
     into_calc_length(value)
@@ -484,6 +450,11 @@ fn is_math_function(input: &str) -> bool {
     input
         .split_once('(')
         .is_some_and(|(name, _)| parse_func_name(name.trim_ascii()).is_some())
+}
+
+fn has_calc_prefix(s: &str) -> bool {
+    s.get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("calc("))
 }
 
 pub(crate) fn parse_css_number(text: &str) -> Option<f64> {
@@ -645,9 +616,7 @@ const UNIT_NAMES: [(&str, LengthUnit); 31] = [
 ];
 
 fn parse_unit(unit: &str) -> Option<LengthUnit> {
-    UNIT_NAMES
-        .iter()
-        .find_map(|&(name, value)| unit.eq_ignore_ascii_case(name).then_some(value))
+    find_ci(&UNIT_NAMES, unit)
 }
 
 fn unit_px(unit: LengthUnit, ctx: &EvalContext) -> f64 {
@@ -705,19 +674,14 @@ const ANGLE_UNITS: [(&str, f64); 4] = [
 ];
 
 fn parse_angle(unit: &str) -> Option<f64> {
-    ANGLE_UNITS
-        .iter()
-        .find_map(|&(name, f)| unit.eq_ignore_ascii_case(name).then_some(f))
+    find_ci(&ANGLE_UNITS, unit)
 }
 
+#[rustfmt::skip]
+const TIME_UNITS: [(&str, f64); 2] = [("s", 1.0), ("ms", 0.001)];
+
 fn parse_time(unit: &str) -> Option<f64> {
-    if unit.eq_ignore_ascii_case("s") {
-        Some(1.0)
-    } else if unit.eq_ignore_ascii_case("ms") {
-        Some(0.001)
-    } else {
-        None
-    }
+    find_ci(&TIME_UNITS, unit)
 }
 
 #[rustfmt::skip]
@@ -737,9 +701,7 @@ const KEYWORDS: [(&str, Tok); 32] = [
 ];
 
 fn parse_keyword_tok(name: &str) -> Option<Tok> {
-    KEYWORDS
-        .iter()
-        .find_map(|&(word, tok)| name.eq_ignore_ascii_case(word).then_some(tok))
+    find_ci(&KEYWORDS, name)
 }
 
 #[rustfmt::skip]
@@ -755,9 +717,7 @@ const FUNC_NAMES: [(&str, FuncKind); 26] = [
 ];
 
 fn parse_func_name(name: &str) -> Option<FuncKind> {
-    FUNC_NAMES
-        .iter()
-        .find_map(|&(word, kind)| name.eq_ignore_ascii_case(word).then_some(kind))
+    find_ci(&FUNC_NAMES, name)
 }
 
 fn split_number_unit(s: &str) -> Option<(f64, &str)> {
@@ -983,6 +943,7 @@ fn combine_minmax(a: CalcNode, b: CalcNode, want_min: bool) -> Option<Quantity> 
     Some(Quantity::Expr(Box::new(node)))
 }
 
+#[inline(never)]
 fn collect_sum(
     node: CalcNode,
     parts: &mut Vec<CalcNode>,
@@ -1039,6 +1000,7 @@ fn neg_node(node: CalcNode) -> Option<CalcNode> {
     }
 }
 
+#[inline(never)]
 fn scale_node(node: CalcNode, factor: f64) -> Option<Quantity> {
     if factor == 0.0 {
         return finite_len(0.0, 0.0);
@@ -1189,22 +1151,6 @@ fn minmax(
     Some(best)
 }
 
-fn clamp_args(args: &[Quantity], nodes: &mut usize, max_nodes: usize) -> Option<Quantity> {
-    if args.len() != 3 {
-        return None;
-    }
-    let upper = compare_pick(
-        clone_quantity(args.get(1)?, nodes, max_nodes)?,
-        clone_quantity(args.get(2)?, nodes, max_nodes)?,
-        true,
-    )?;
-    compare_pick(
-        clone_quantity(args.first()?, nodes, max_nodes)?,
-        upper,
-        false,
-    )
-}
-
 fn num_arg(q: &Quantity) -> Option<f64> {
     match q {
         Quantity::Num(v) => Some(*v),
@@ -1213,13 +1159,13 @@ fn num_arg(q: &Quantity) -> Option<f64> {
 }
 
 #[rustfmt::skip]
-fn unary_num(args: &[Quantity], f: impl Fn(f64) -> f64) -> Option<Quantity> {
+fn unary_num(args: &[Quantity], f: fn(f64) -> f64) -> Option<Quantity> {
     let [q] = args else { return None; };
     finite_num(f(num_arg(q)?))
 }
 
 #[rustfmt::skip]
-fn unary_angle_num(args: &[Quantity], f: impl Fn(f64) -> f64) -> Option<Quantity> {
+fn unary_angle_num(args: &[Quantity], f: fn(f64) -> f64) -> Option<Quantity> {
     let [q] = args else { return None; };
     let radians = match q {
         Quantity::Num(v) => *v,
@@ -1241,11 +1187,12 @@ fn binary_map(a: &Quantity, b: &Quantity, f: impl Fn(f64, f64) -> Option<f64>) -
 }
 
 #[rustfmt::skip]
-fn binary_quantity(args: &[Quantity], f: impl Fn(f64, f64) -> Option<f64>) -> Option<Quantity> {
+fn binary_quantity(args: &[Quantity], f: fn(f64, f64) -> Option<f64>) -> Option<Quantity> {
     let [a, b] = args else { return None; };
     binary_map(a, b, f)
 }
 
+#[inline(never)]
 #[rustfmt::skip]
 fn eval_call(
     kind: FuncKind,
@@ -1254,14 +1201,8 @@ fn eval_call(
     max_nodes: usize,
 ) -> Option<Quantity> {
     match kind {
-        FuncKind::Calc => match args {
-            [q] => clone_quantity(q, nodes, max_nodes),
-            _ => None,
-        },
         FuncKind::Min => minmax(args, true, nodes, max_nodes),
         FuncKind::Max => minmax(args, false, nodes, max_nodes),
-        FuncKind::Clamp => clamp_args(args, nodes, max_nodes),
-        FuncKind::Round | FuncKind::CalcSize => None,
         FuncKind::Abs => match args {
             [Quantity::Num(v)] => finite_num(v.abs()),
             [Quantity::Angle(v)] => Some(Quantity::Angle(v.abs())),
@@ -1305,10 +1246,8 @@ fn eval_call(
 #[rustfmt::skip]
 fn eval_rare_call(kind: FuncKind, args: &[Quantity]) -> Option<Quantity> {
     match kind {
-        FuncKind::Mod | FuncKind::Rem => binary_quantity(args, |x, y| {
-            let v = if kind == FuncKind::Mod { x - y * (x / y).floor() } else { x % y };
-            Some(v)
-        }),
+        FuncKind::Mod => binary_quantity(args, |x, y| Some(x - y * (x / y).floor())),
+        FuncKind::Rem => binary_quantity(args, |x, y| Some(x % y)),
         FuncKind::Sin => unary_angle_num(args, f64::sin), FuncKind::Cos => unary_angle_num(args, f64::cos), FuncKind::Tan => unary_angle_num(args, f64::tan),
         FuncKind::Asin => unary_num(args, f64::asin), FuncKind::Acos => unary_num(args, f64::acos), FuncKind::Atan => unary_num(args, f64::atan),
         FuncKind::Atan2 => binary_quantity(args, |y, x| Some(y.atan2(x))),
@@ -1365,30 +1304,31 @@ pub fn eval_angle(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Optio
     }
 }
 
-fn single_calc_size(toks: &[Tok]) -> bool {
-    if !matches!(toks.first().copied(), Some(Tok::Func(FuncKind::CalcSize))) {
-        return false;
-    }
-    let mut depth = 1usize;
-    for (idx, tok) in toks.iter().enumerate().skip(1) {
+#[inline(never)]
+fn close_paren(toks: &[Tok], start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (idx, tok) in toks.iter().enumerate().skip(start) {
         match tok {
             Tok::Func(_) | Tok::Sym(b'(') => depth += 1,
-            Tok::Sym(b')') => {
-                depth -= 1;
-                if depth == 0 {
-                    return idx + 1 == toks.len();
-                }
-            }
+            Tok::Sym(b')') if depth == 0 => return Some(idx),
+            Tok::Sym(b')') => depth -= 1,
             _ => {}
         }
     }
-    false
+    None
+}
+
+#[inline(never)]
+fn single_calc_size(toks: &[Tok]) -> bool {
+    matches!(toks.first().copied(), Some(Tok::Func(FuncKind::CalcSize)))
+        && close_paren(toks, 1) == Some(toks.len() - 1)
 }
 
 fn is_absolute_length(unit: LengthUnit) -> bool {
     matches!(unit, Px | Cm | Mm | Q | In | Pt | Pc)
 }
 
+#[inline(never)]
 fn valid_calc_size_sum(toks: &[Tok]) -> bool {
     let mut i = 0;
     let mut first = true;
@@ -1451,6 +1391,12 @@ impl Parser<'_> {
         None
     }
 
+    fn bump(&mut self) -> Option<()> {
+        self.pos += 1;
+        self.count()
+    }
+
+    #[inline(never)]
     fn parse_bp(&mut self, min_bp: u8, depth: usize) -> Option<Quantity> {
         if depth > self.max_depth {
             return None;
@@ -1465,64 +1411,46 @@ impl Parser<'_> {
             if bp < min_bp {
                 break;
             }
-            self.pos += 1;
-            self.count()?;
+            self.bump()?;
             let right = self.parse_bp(bp + 1, depth)?;
             left = apply(op, left, right)?;
         }
         Some(left)
     }
 
+    #[inline(never)]
     fn prefix(&mut self, depth: usize) -> Option<Quantity> {
         match self.peek()? {
             Tok::Sym(b'+') => {
-                self.pos += 1;
-                self.count()?;
+                self.bump()?;
                 self.prefix(depth + 1)
             }
             Tok::Sym(b'-') => {
-                self.pos += 1;
-                self.count()?;
+                self.bump()?;
                 neg(self.prefix(depth + 1)?)
             }
             Tok::Sym(b'(') => {
-                self.pos += 1;
-                self.count()?;
+                self.bump()?;
                 let value = self.parse_bp(0, depth + 1)?;
                 self.eat(b')')?;
                 Some(value)
             }
             Tok::Func(kind) => {
-                self.pos += 1;
-                self.count()?;
+                self.bump()?;
                 self.call(kind, depth)
             }
             Tok::Num(n, unit) => {
-                self.pos += 1;
-                self.count()?;
+                self.bump()?;
                 match unit {
                     Some(u) => finite_len(n * unit_px(u, self.ctx), 0.0),
                     None => finite_num(n),
                 }
             }
-            Tok::Angle(deg) => {
-                self.pos += 1;
-                self.count()?;
-                Some(Quantity::Angle(deg))
-            }
-            Tok::Time(v) => {
-                self.pos += 1;
-                self.count()?;
-                finite_time(v)
-            }
-            Tok::Pct(n) => {
-                self.pos += 1;
-                self.count()?;
-                Some(Quantity::Len { px: 0.0, pct: n })
-            }
+            Tok::Angle(deg) => self.bump().map(|_| Quantity::Angle(deg)),
+            Tok::Time(v) => self.bump().and(finite_time(v)),
+            Tok::Pct(n) => self.bump().map(|_| Quantity::Len { px: 0.0, pct: n }),
             Tok::Kw("size") => {
-                self.pos += 1;
-                self.count()?;
+                self.bump()?;
                 let extra = self.size_basis.as_ref()?.calc_node_count();
                 self.nodes = self.nodes.saturating_add(extra);
                 if self.nodes > self.max_nodes {
@@ -1534,6 +1462,7 @@ impl Parser<'_> {
         }
     }
 
+    #[inline(never)]
     fn parse_args(&mut self, depth: usize) -> Option<SmallVec<[Quantity; 4]>> {
         let mut args: SmallVec<[Quantity; 4]> = SmallVec::new();
         loop {
@@ -1551,8 +1480,7 @@ impl Parser<'_> {
         let Tok::Dashed(start, end) = self.peek()? else {
             return None;
         };
-        self.pos += 1;
-        self.count()?;
+        self.bump()?;
         let name = self.input.get(start as usize..end as usize)?;
         Some(name.into())
     }
@@ -1560,8 +1488,7 @@ impl Parser<'_> {
     fn parse_anchor_side(&mut self, depth: usize) -> Option<AnchorSide> {
         if let Some(Tok::Kw(word)) = self.peek() {
             let keyword = AnchorSideKeyword::parse(word)?;
-            self.pos += 1;
-            self.count()?;
+            self.bump()?;
             return Some(AnchorSide::Keyword(keyword));
         }
         let allowed = match self.peek()? {
@@ -1594,19 +1521,23 @@ impl Parser<'_> {
         Some(Box::new(node))
     }
 
+    fn parse_anchor_tail(&mut self, depth: usize) -> Option<Option<Box<CalcNode>>> {
+        if !matches!(self.peek(), Some(Tok::Sym(b','))) {
+            return Some(None);
+        }
+        self.bump()?;
+        Some(Some(self.parse_anchor_fallback(depth)?))
+    }
+
+    #[cold]
+    #[inline(never)]
     fn call_anchor(&mut self, depth: usize) -> Option<Quantity> {
         let mut target = self.parse_dashed();
         let side = self.parse_anchor_side(depth)?;
         if target.is_none() {
             target = self.parse_dashed();
         }
-        let fallback = if matches!(self.peek(), Some(Tok::Sym(b','))) {
-            self.pos += 1;
-            self.count()?;
-            Some(self.parse_anchor_fallback(depth)?)
-        } else {
-            None
-        };
+        let fallback = self.parse_anchor_tail(depth)?;
         self.eat(b')')?;
         Some(Quantity::Expr(Box::new(CalcNode::Anchor(Box::new(
             AnchorFunction {
@@ -1622,11 +1553,12 @@ impl Parser<'_> {
             return None;
         };
         let keyword = AnchorSizeKeyword::parse(word)?;
-        self.pos += 1;
-        self.count()?;
+        self.bump()?;
         Some(keyword)
     }
 
+    #[cold]
+    #[inline(never)]
     fn call_anchor_size(&mut self, depth: usize) -> Option<Quantity> {
         let mut target = self.parse_dashed();
         let size = self.parse_anchor_size_keyword();
@@ -1634,21 +1566,14 @@ impl Parser<'_> {
             target = self.parse_dashed();
         }
         let has_header = target.is_some() || size.is_some();
-        let fallback = if !has_header {
-            if matches!(self.peek(), Some(Tok::Sym(b','))) {
-                return None;
-            }
-            if matches!(self.peek(), Some(Tok::Sym(b')'))) {
-                None
-            } else {
-                Some(self.parse_anchor_fallback(depth)?)
-            }
-        } else if matches!(self.peek(), Some(Tok::Sym(b','))) {
-            self.pos += 1;
-            self.count()?;
-            Some(self.parse_anchor_fallback(depth)?)
-        } else {
+        let fallback = if has_header {
+            self.parse_anchor_tail(depth)?
+        } else if matches!(self.peek(), Some(Tok::Sym(b')'))) {
             None
+        } else if matches!(self.peek(), Some(Tok::Sym(b','))) {
+            return None;
+        } else {
+            Some(self.parse_anchor_fallback(depth)?)
         };
         self.eat(b')')?;
         Some(Quantity::Expr(Box::new(CalcNode::AnchorSize(Box::new(
@@ -1660,45 +1585,41 @@ impl Parser<'_> {
         )))))
     }
 
+    #[inline(never)]
     fn call(&mut self, kind: FuncKind, depth: usize) -> Option<Quantity> {
-        if kind == FuncKind::Anchor {
-            if !self.anchors.anchor {
-                return None;
+        match kind {
+            FuncKind::Anchor if self.anchors.anchor => self.call_anchor(depth),
+            FuncKind::AnchorSize if self.anchors.anchor_size => self.call_anchor_size(depth),
+            FuncKind::Anchor | FuncKind::AnchorSize => None,
+            FuncKind::SiblingIndex | FuncKind::SiblingCount => {
+                self.eat(b')')?;
+                let index = if kind == FuncKind::SiblingIndex {
+                    self.ctx.sibling_index
+                } else {
+                    self.ctx.sibling_count
+                };
+                Some(Quantity::Num(f64::from(index)))
             }
-            return self.call_anchor(depth);
-        }
-        if kind == FuncKind::AnchorSize {
-            if !self.anchors.anchor_size {
-                return None;
+            FuncKind::CalcSize if self.calc_size_allowed => {
+                self.calc_size_allowed = false;
+                self.call_calc_size(depth)
             }
-            return self.call_anchor_size(depth);
-        }
-        if kind == FuncKind::SiblingIndex {
-            self.eat(b')')?;
-            return Some(Quantity::Num(f64::from(self.ctx.sibling_index)));
-        }
-        if kind == FuncKind::SiblingCount {
-            self.eat(b')')?;
-            return Some(Quantity::Num(f64::from(self.ctx.sibling_count)));
-        }
-        if kind == FuncKind::CalcSize {
-            if !self.calc_size_allowed {
-                return None;
+            FuncKind::CalcSize => None,
+            FuncKind::Clamp => self.call_clamp(depth),
+            FuncKind::Round => self.call_round(depth),
+            FuncKind::Calc => {
+                let mut args = self.parse_args(depth)?;
+                if args.len() == 1 {
+                    args.pop()
+                } else {
+                    None
+                }
             }
-            self.calc_size_allowed = false;
-            return self.call_calc_size(depth);
+            _ => {
+                let args = self.parse_args(depth)?;
+                eval_call(kind, &args, &mut self.nodes, self.max_nodes)
+            }
         }
-        if kind == FuncKind::Clamp {
-            return self.call_clamp(depth);
-        }
-        if kind == FuncKind::Round {
-            return self.call_round(depth);
-        }
-        let mut args = self.parse_args(depth)?;
-        if kind == FuncKind::Calc {
-            return if args.len() == 1 { args.pop() } else { None };
-        }
-        eval_call(kind, &args, &mut self.nodes, self.max_nodes)
     }
 
     fn call_clamp(&mut self, depth: usize) -> Option<Quantity> {
@@ -1706,8 +1627,7 @@ impl Parser<'_> {
             if !matches!(p.peek(), Some(Tok::Kw("none"))) {
                 return Some(Some(p.parse_bp(0, depth + 1)?));
             }
-            p.pos += 1;
-            p.count()?;
+            p.bump()?;
             Some(None)
         };
         let min = parse_optional(self)?;
@@ -1732,7 +1652,7 @@ impl Parser<'_> {
     #[rustfmt::skip]
     fn call_round(&mut self, depth: usize) -> Option<Quantity> {
         let kw = match self.peek()? {
-            Tok::Kw(k @ ("nearest" | "up" | "down" | "to-zero")) => { self.pos += 1; self.count()?; self.eat(b',')?; k }
+            Tok::Kw(k @ ("nearest" | "up" | "down" | "to-zero")) => { self.bump()?; self.eat(b',')?; k }
             _ => "nearest",
         };
         let args = self.parse_args(depth)?;
@@ -1746,12 +1666,13 @@ impl Parser<'_> {
         })
     }
 
+    #[cold]
+    #[inline(never)]
     #[rustfmt::skip]
     fn call_calc_size(&mut self, depth: usize) -> Option<Quantity> {
         let basis = match self.peek()? {
             Tok::Kw("auto" | "fit-content" | "min-content" | "max-content") => {
-                self.pos += 1;
-                self.count()?;
+                self.bump()?;
                 Quantity::Len { px: 0.0, pct: 0.0 }
             }
             _ => self.parse_bp(0, depth + 1)?,
@@ -1766,18 +1687,8 @@ impl Parser<'_> {
             return None;
         }
         self.eat(b',')?;
-        let mut end = self.pos;
-        let mut depth_count = 0usize;
-        while let Some(tok) = self.toks.get(end) {
-            match tok {
-                Tok::Func(_) | Tok::Sym(b'(') => depth_count += 1,
-                Tok::Sym(b')') if depth_count == 0 => break,
-                Tok::Sym(b')') => depth_count -= 1,
-                _ => {}
-            }
-            end += 1;
-        }
-        if end >= self.toks.len() || !valid_calc_size_sum(self.toks.get(self.pos..end)?) {
+        let end = close_paren(self.toks, self.pos)?;
+        if !valid_calc_size_sum(self.toks.get(self.pos..end)?) {
             return None;
         }
         let previous = self.size_basis.replace(basis);
