@@ -9,14 +9,17 @@ use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
 use wind::vm::{Vm, get_element, is_callable, own_enumerable_keys};
 
+use crate::binding_macros::IntoJs;
+use crate::idl::BindingContext;
+use crate::idl::types::UrlSearchParamsIdl;
 use crate::state::{make_js_array, make_proto, type_error, with_state_mut};
 use crate::wind_interface;
 
 use super::helpers::{
-    arg, arg_string, array_len, bool_val, define_hidden, define_prop, get_hidden,
-    get_hidden_string, get_prop_named, global_value, install_symbol_data, install_symbol_method,
-    is_array_value, iter_self, new_object_with_proto, proto_of_global, registry_get, registry_set,
-    set_hidden, str_value, this_obj, to_bool, value_to_string,
+    arg, arg_string, array_len, define_hidden, define_prop, get_hidden, get_hidden_string,
+    get_prop_named, global_value, install_symbol_data, install_symbol_method, is_array_value,
+    iter_self, new_object_with_proto, proto_of_global, registry_get, registry_set, set_hidden,
+    str_value, this_obj, to_bool, value_to_string,
 };
 use super::url::url_from_obj;
 
@@ -79,6 +82,129 @@ pub(super) fn params_store(
     let value = str_value(vm, &encoded);
     set_hidden(vm, host, obj, "__ks_params", value)?;
     sync_owner_url(vm, host, obj, &encoded)
+}
+
+struct UrlSearchParamsBinding<'a> {
+    ctx: BindingContext<'a>,
+    this: Value,
+}
+
+impl<'a> UrlSearchParamsBinding<'a> {
+    fn new(vm: &'a mut Vm, host: &'a mut dyn HostHooks<Vm>, this: Value) -> Self {
+        Self {
+            ctx: BindingContext::new(vm, host),
+            this,
+        }
+    }
+}
+
+fn set_param_pairs(pairs: Vec<(String, String)>, name: &str, value: &str) -> Vec<(String, String)> {
+    let mut replaced = false;
+    let mut out = Vec::with_capacity(pairs.len() + 1);
+    for (k, v) in pairs {
+        if k == name {
+            if !replaced {
+                out.push((name.to_owned(), value.to_owned()));
+                replaced = true;
+            }
+        } else {
+            out.push((k, v));
+        }
+    }
+    if !replaced {
+        out.push((name.to_owned(), value.to_owned()));
+    }
+    out
+}
+
+#[allow(non_snake_case)]
+impl UrlSearchParamsIdl for UrlSearchParamsBinding<'_> {
+    fn size(&self) -> Result<u32, JsError> {
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            let pairs = params_from_obj(vm, host, obj)?;
+            Ok(pairs.len() as u32)
+        })
+    }
+
+    fn append(&self, name: String, value: String) -> Result<(), JsError> {
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            let mut pairs = params_from_obj(vm, host, obj)?;
+            pairs.push((name, value));
+            params_store(vm, host, obj, &pairs)
+        })
+    }
+
+    fn delete(&self, name: String, value: Option<String>) -> Result<(), JsError> {
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            let mut pairs = params_from_obj(vm, host, obj)?;
+            pairs.retain(|(k, v)| !(*k == name && value.as_ref().is_none_or(|want| v == want)));
+            params_store(vm, host, obj, &pairs)
+        })
+    }
+
+    fn get(&self, name: String) -> Result<Option<String>, JsError> {
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            let pairs = params_from_obj(vm, host, obj)?;
+            for (k, v) in pairs {
+                if k == name {
+                    return Ok(Some(v));
+                }
+            }
+            Ok(None)
+        })
+    }
+
+    fn getAll(&self, name: String) -> Result<Vec<String>, JsError> {
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            let pairs = params_from_obj(vm, host, obj)?;
+            Ok(pairs
+                .into_iter()
+                .filter(|(k, _)| *k == name)
+                .map(|(_, v)| v)
+                .collect())
+        })
+    }
+
+    fn has(&self, name: String, value: Option<String>) -> Result<bool, JsError> {
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            let pairs = params_from_obj(vm, host, obj)?;
+            Ok(pairs
+                .iter()
+                .any(|(k, v)| *k == name && value.as_ref().is_none_or(|want| v == want)))
+        })
+    }
+
+    fn set(&self, name: String, value: String) -> Result<(), JsError> {
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            let pairs = params_from_obj(vm, host, obj)?;
+            let out = set_param_pairs(pairs, &name, &value);
+            params_store(vm, host, obj, &out)
+        })
+    }
+
+    fn sort(&self) -> Result<(), JsError> {
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            let mut pairs = params_from_obj(vm, host, obj)?;
+            pairs.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+            params_store(vm, host, obj, &pairs)
+        })
+    }
+
+    fn toString(&self) -> Result<String, JsError> {
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            let pairs = params_from_obj(vm, host, obj)?;
+            Ok(params_encode(&pairs))
+        })
+    }
 }
 
 fn sequence_values(
@@ -186,15 +312,12 @@ pub(super) fn params_get(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
     let name = arg_string(vm, host, args, 0)?;
-    let pairs = params_from_obj(vm, host, obj)?;
-    for (k, v) in pairs {
-        if k == name {
-            return Ok(str_value(vm, &v));
-        }
-    }
-    Ok(Value::NULL)
+    let value = {
+        let binding = UrlSearchParamsBinding::new(vm, host, this);
+        <UrlSearchParamsBinding as UrlSearchParamsIdl>::get(&binding, name)?
+    };
+    value.into_js(vm, host)
 }
 
 pub(super) fn params_get_all(
@@ -203,14 +326,12 @@ pub(super) fn params_get_all(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
     let name = arg_string(vm, host, args, 0)?;
-    let pairs = params_from_obj(vm, host, obj)?;
-    let items: Vec<Value> = pairs
-        .into_iter()
-        .filter(|(k, _)| *k == name)
-        .map(|(_, v)| str_value(vm, &v))
-        .collect();
+    let values = {
+        let binding = UrlSearchParamsBinding::new(vm, host, this);
+        <UrlSearchParamsBinding as UrlSearchParamsIdl>::getAll(&binding, name)?
+    };
+    let items: Vec<Value> = values.iter().map(|v| str_value(vm, v)).collect();
     Ok(make_js_array(vm, host, &items, None))
 }
 
@@ -232,14 +353,13 @@ pub(super) fn params_has(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
     let name = arg_string(vm, host, args, 0)?;
     let value_filter = optional_value_filter(vm, host, args)?;
-    let pairs = params_from_obj(vm, host, obj)?;
-    let found = pairs
-        .iter()
-        .any(|(k, v)| *k == name && value_filter.as_ref().is_none_or(|want| v == want));
-    Ok(bool_val(found))
+    let found = {
+        let binding = UrlSearchParamsBinding::new(vm, host, this);
+        <UrlSearchParamsBinding as UrlSearchParamsIdl>::has(&binding, name, value_filter)?
+    };
+    found.into_js(vm, host)
 }
 
 pub(super) fn params_append(
@@ -248,12 +368,12 @@ pub(super) fn params_append(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
     let name = arg_string(vm, host, args, 0)?;
     let value = arg_string(vm, host, args, 1)?;
-    let mut pairs = params_from_obj(vm, host, obj)?;
-    pairs.push((name, value));
-    params_store(vm, host, obj, &pairs)?;
+    {
+        let binding = UrlSearchParamsBinding::new(vm, host, this);
+        <UrlSearchParamsBinding as UrlSearchParamsIdl>::append(&binding, name, value)?;
+    }
     Ok(Value::UNDEFINED)
 }
 
@@ -263,12 +383,12 @@ pub(super) fn params_delete(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
     let name = arg_string(vm, host, args, 0)?;
     let value_filter = optional_value_filter(vm, host, args)?;
-    let mut pairs = params_from_obj(vm, host, obj)?;
-    pairs.retain(|(k, v)| !(*k == name && value_filter.as_ref().is_none_or(|want| v == want)));
-    params_store(vm, host, obj, &pairs)?;
+    {
+        let binding = UrlSearchParamsBinding::new(vm, host, this);
+        <UrlSearchParamsBinding as UrlSearchParamsIdl>::delete(&binding, name, value_filter)?;
+    }
     Ok(Value::UNDEFINED)
 }
 
@@ -278,26 +398,12 @@ pub(super) fn params_set(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
     let name = arg_string(vm, host, args, 0)?;
     let value = arg_string(vm, host, args, 1)?;
-    let mut pairs = params_from_obj(vm, host, obj)?;
-    let mut replaced = false;
-    let mut out = Vec::with_capacity(pairs.len() + 1);
-    for (k, v) in pairs.drain(..) {
-        if k == name {
-            if !replaced {
-                out.push((name.clone(), value.clone()));
-                replaced = true;
-            }
-        } else {
-            out.push((k, v));
-        }
+    {
+        let binding = UrlSearchParamsBinding::new(vm, host, this);
+        <UrlSearchParamsBinding as UrlSearchParamsIdl>::set(&binding, name, value)?;
     }
-    if !replaced {
-        out.push((name, value));
-    }
-    params_store(vm, host, obj, &out)?;
     Ok(Value::UNDEFINED)
 }
 
@@ -307,10 +413,10 @@ pub(super) fn params_sort(
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
-    let mut pairs = params_from_obj(vm, host, obj)?;
-    pairs.sort_by(|a, b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
-    params_store(vm, host, obj, &pairs)?;
+    {
+        let binding = UrlSearchParamsBinding::new(vm, host, this);
+        <UrlSearchParamsBinding as UrlSearchParamsIdl>::sort(&binding)?;
+    }
     Ok(Value::UNDEFINED)
 }
 
@@ -447,10 +553,11 @@ pub(super) fn params_to_string(
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
-    let pairs = params_from_obj(vm, host, obj)?;
-    let encoded = params_encode(&pairs);
-    Ok(str_value(vm, &encoded))
+    let value = {
+        let binding = UrlSearchParamsBinding::new(vm, host, this);
+        <UrlSearchParamsBinding as UrlSearchParamsIdl>::toString(&binding)?
+    };
+    value.into_js(vm, host)
 }
 
 pub(super) fn params_size_getter(
@@ -459,9 +566,11 @@ pub(super) fn params_size_getter(
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
-    let pairs = params_from_obj(vm, host, obj)?;
-    Ok(Value::from_u32(pairs.len() as u32))
+    let value = {
+        let binding = UrlSearchParamsBinding::new(vm, host, this);
+        <UrlSearchParamsBinding as UrlSearchParamsIdl>::size(&binding)?
+    };
+    value.into_js(vm, host)
 }
 
 wind_interface! {

@@ -19,6 +19,7 @@ pub(super) fn install_observable(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
         super::event_core::pseudo_kind_at_point,
     );
     let _ = vm.eval_source(OBSERVABLE_JS, host);
+    super::event_dispatch::install_event_listener_spec_overrides(vm, host);
 }
 
 const OBSERVABLE_JS: &str = r#"(function(g){
@@ -1136,27 +1137,6 @@ g.Subscriber = Subscriber;
   var EventTargetCtor = g.EventTarget;
   var proto = EventTargetCtor && EventTargetCtor.prototype;
   if (!proto) return;
-  var origAdd = proto.addEventListener;
-  var origRemove = proto.removeEventListener;
-  function normalizeOptions(options, captureOnly) {
-    if (options === null || typeof options !== "object") return options;
-    var capture = !!options.capture;
-    if (captureOnly) return { capture: capture };
-    var once = !!options.once;
-    var passive = !!options.passive;
-    var signal = options.signal;
-    return { capture: capture, once: once, passive: passive, signal: signal };
-  }
-  if (typeof origAdd === "function") {
-    proto.addEventListener = function addEventListener(type, callback, options) {
-      return origAdd.call(this, type, callback, normalizeOptions(options, false));
-    };
-  }
-  if (typeof origRemove === "function") {
-    proto.removeEventListener = function removeEventListener(type, callback, options) {
-      return origRemove.call(this, type, callback, normalizeOptions(options, true));
-    };
-  }
   function when(type, options) {
     var target = this;
     var capture = false;

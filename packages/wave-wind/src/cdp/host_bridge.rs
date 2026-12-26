@@ -710,14 +710,55 @@ pub(super) fn cdp_deliver_script_load(
         return ok_true();
     }
     if ok {
-        super::runtime::execute_dynamic_script(engine, &mut host, node, &source, &pending.url);
+        execute_delivered_script(
+            engine,
+            &mut host,
+            node,
+            &source,
+            &pending.url,
+            pending.is_module,
+        );
         super::runtime::dispatch_node_event(engine, &mut host, node, "load");
     } else {
+        crate::mark_script_started(node);
         super::runtime::dispatch_node_event(engine, &mut host, node, "error");
     }
     super::runtime::drain_script_jobs(engine, &mut host);
     super::runtime::flush_pending_resources(engine, &mut host);
     ok_true()
+}
+
+const DELIVERED_SCRIPT_GC_BYTES: usize = 64 * 1024;
+
+fn execute_delivered_script(
+    engine: &mut crate::WaveWindEngine,
+    host: &mut WaveWindHost,
+    node: wave_dom::NodeId,
+    code: &str,
+    name: &str,
+    is_module: bool,
+) {
+    let large = code.len() >= DELIVERED_SCRIPT_GC_BYTES;
+    crate::mark_script_started(node);
+    if !is_module {
+        engine.state.borrow_mut().current_script = Some(node);
+    }
+    if large {
+        let _ = engine.realm.vm.collect_garbage(host);
+    }
+    let result = engine.realm.vm.eval_source_named(host, code, Some(name));
+    engine.state.borrow_mut().current_script = None;
+    if let Err(err) = result {
+        engine
+            .state
+            .borrow_mut()
+            .errors
+            .push(format!("{name}: {err:?}"));
+    }
+    super::runtime::drain_script_jobs(engine, host);
+    if large {
+        let _ = engine.realm.vm.collect_garbage(host);
+    }
 }
 
 pub(super) fn cdp_deliver_style_load(
@@ -916,17 +957,22 @@ fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> 
             ("bodyBase64", Json::String(base64_encode(&pending.body))),
         ]));
     }
-    let script_load_json: Vec<Json> = s
-        .pending_script_loads
-        .iter()
-        .map(|load| {
-            json_obj(vec![
-                ("id", Json::Number(f64::from(load.id))),
-                ("url", Json::String(load.url.clone())),
-                ("isModule", Json::Bool(load.is_module)),
-            ])
-        })
-        .collect();
+    let mut script_load_json = Vec::with_capacity(s.pending_script_loads.len());
+    for load in &s.pending_script_loads {
+        let crossorigin = wave_dom::NodeId::from_raw(load.node_raw)
+            .and_then(|node| {
+                s.page
+                    .get_attribute(node, &markup5ever::LocalName::from("crossorigin"))
+            })
+            .map(|(_, value)| value.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        script_load_json.push(json_obj(vec![
+            ("id", Json::Number(f64::from(load.id))),
+            ("url", Json::String(load.url.clone())),
+            ("isModule", Json::Bool(load.is_module)),
+            ("crossOrigin", Json::String(crossorigin)),
+        ]));
+    }
     let style_load_json: Vec<Json> = s
         .pending_style_loads
         .iter()

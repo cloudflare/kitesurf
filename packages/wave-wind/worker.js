@@ -191,6 +191,111 @@ const PAGE_SHIM_SCRIPT = `(function () {
       try { HTMLFormElement.prototype.submit = submitMethod; } catch (e) {}
     }
   } catch (e) {}
+  try {
+    var ksPrev = globalThis.__ksScriptDeferral;
+    if (!ksPrev || typeof ksPrev !== "object") {
+      ksPrev = { active: false, queue: [], wrapped: false };
+      globalThis.__ksScriptDeferral = ksPrev;
+    }
+    ksPrev.active = true;
+    ksPrev.queue.length = 0;
+    var ksQueue = ksPrev.queue;
+    var ksIsExternalScript = function (node) {
+      try {
+        return !!(node && node.nodeType === 1 &&
+          String(node.tagName || "").toUpperCase() === "SCRIPT" &&
+          node.getAttribute && String(node.getAttribute("src") || "").trim());
+      } catch (e) { return false; }
+    };
+    var ksDeferScript = function (node, parent, ref) {
+      if (!ksPrev.active || !ksIsExternalScript(node)) return false;
+      for (var i = 0; i < ksQueue.length; i++) {
+        if (ksQueue[i].node === node) return true;
+      }
+      ksQueue.push({ node: node, parent: parent || null, ref: ref || null });
+      return true;
+    };
+    if (!ksPrev.wrapped) {
+      ksPrev.wrapped = true;
+      var ksWrapChild = function (proto, name) {
+        if (!proto || typeof proto[name] !== "function") return;
+        var orig = proto[name];
+        proto[name] = function () {
+          try {
+            if (ksDeferScript(arguments[0], this, null)) return arguments[0];
+          } catch (e) {}
+          return orig.apply(this, arguments);
+        };
+      };
+      var ksWrapBefore = function (proto, name) {
+        if (!proto || typeof proto[name] !== "function") return;
+        var orig = proto[name];
+        proto[name] = function () {
+          try {
+            if (ksDeferScript(arguments[0], this, arguments[1])) return arguments[0];
+          } catch (e) {}
+          return orig.apply(this, arguments);
+        };
+      };
+      var ksWrapList = function (proto, name, mode) {
+        if (!proto || typeof proto[name] !== "function") return;
+        var orig = proto[name];
+        proto[name] = function () {
+          var rest = [];
+          var parent = mode === "self" ? this : (this && this.parentNode) || null;
+          var ref = mode === "before" ? this : null;
+          try {
+            for (var i = 0; i < arguments.length; i++) {
+              if (ksDeferScript(arguments[i], parent, ref)) continue;
+              rest.push(arguments[i]);
+            }
+          } catch (e) { rest = Array.prototype.slice.call(arguments); }
+          if (rest.length !== arguments.length) {
+            if (rest.length > 0) return orig.apply(this, rest);
+            return undefined;
+          }
+          return orig.apply(this, arguments);
+        };
+      };
+      if (typeof Node !== "undefined" && Node.prototype) {
+        ksWrapChild(Node.prototype, "appendChild");
+        ksWrapBefore(Node.prototype, "insertBefore");
+      }
+      if (typeof Element !== "undefined" && Element.prototype) {
+        ksWrapList(Element.prototype, "append", "self");
+        ksWrapList(Element.prototype, "prepend", "self");
+        ksWrapList(Element.prototype, "replaceChildren", "self");
+        ksWrapList(Element.prototype, "before", "before");
+        ksWrapList(Element.prototype, "after", "after");
+        ksWrapList(Element.prototype, "replaceWith", "before");
+      }
+    }
+    globalThis.__ksFlushDeferredScripts = function () {
+      var items = ksQueue.splice(0, ksQueue.length);
+      var count = 0;
+      for (var i = 0; i < items.length; i++) {
+        var item = items[i];
+        var parent = item.parent;
+        try {
+          if (!parent || parent.isConnected === false) {
+            parent = document.body || document.head || document.documentElement;
+          }
+          if (!parent) continue;
+          if (item.ref && item.ref.parentNode === parent) {
+            parent.insertBefore(item.node, item.ref);
+          } else {
+            parent.appendChild(item.node);
+          }
+          count += 1;
+        } catch (e) {}
+      }
+      return count;
+    };
+    globalThis.__ksSetScriptDeferral = function (active) {
+      ksPrev.active = active === true;
+      return ksQueue.length;
+    };
+  } catch (e) {}
 })();`;
 
 function originOfUrl(href) {
@@ -2726,31 +2831,56 @@ class RetainedPageScriptSession extends RpcTarget {
   async deliverPendingScriptLoad(item) {
     const id = item?.id;
     const url = typeof item?.url === "string" ? item.url : "";
+    const isModule = item?.isModule === true;
+    const crossOrigin =
+      typeof item?.crossOrigin === "string" ? item.crossOrigin.trim().toLowerCase() : "";
     if (url) this.scriptLoadUrls.add(url);
+    const corsMode = isModule || crossOrigin ? "cors" : "no-cors";
+    const credentials =
+      crossOrigin === "use-credentials"
+        ? "include"
+        : corsMode === "cors"
+          ? "same-origin"
+          : "include";
     const headers = [
       ["x-kitesurf-resource-type", "Script"],
       ["x-kitesurf-allow-cross-origin", "1"],
-      ["x-kitesurf-script-cors", "no-cors"],
+      ["x-kitesurf-script-cors", corsMode],
+      ["x-kitesurf-credentials", credentials],
+      ["accept", "*/*"],
     ];
     try {
-      const followed = await this.fetchOutboundResource(url, headers, "follow");
-      const response = followed?.response;
-      if (!response || response.ok === false) {
-        try {
-          await response?.body?.cancel?.();
-        } catch {}
-        if (this.closed) return;
-        this.ksCall("__ks.deliverScriptLoad", {
-          id,
-          ok: false,
-          source: "",
-          error: `Failed to load script at ${url}`,
-        });
-        return;
+      let text = null;
+      if (/^data:/i.test(url)) {
+        const decoded = decodeDataUrl(url);
+        text = decoded ? dec.decode(decoded.bytes) : null;
+      } else if (/^blob:/i.test(url)) {
+        text = this.readPageBlobText(url);
+      } else {
+        const followed = await this.fetchOutboundResource(url, headers, "follow");
+        const response = followed?.response;
+        if (!response || response.ok === false) {
+          try {
+            await response?.body?.cancel?.();
+          } catch {}
+          if (this.closed) return;
+          this.ksCall("__ks.deliverScriptLoad", {
+            id,
+            ok: false,
+            source: "",
+            error: `Failed to load script at ${url}`,
+          });
+          return;
+        }
+        text = await this.readResponseText(response);
       }
-      const text = await this.readResponseText(response);
       if (this.closed) return;
       if (text === null) throw new TypeError(`Failed to load script at ${url}`);
+      if (isModule) {
+        try {
+          text = await this.buildModuleBundleForEntry(url, text);
+        } catch {}
+      }
       this.ksCall("__ks.deliverScriptLoad", {
         id,
         ok: true,
@@ -3148,6 +3278,20 @@ class RetainedPageScriptSession extends RpcTarget {
         }
         await this.sendUpstreamQueue();
       }
+      const pendingScriptLoads = Array.isArray(events.pendingScriptLoads)
+        ? events.pendingScriptLoads
+        : [];
+      const pendingStyleLoads = Array.isArray(events.pendingStyleLoads)
+        ? events.pendingStyleLoads
+        : [];
+      if (pendingScriptLoads.length > 0 || pendingStyleLoads.length > 0) {
+        busy = true;
+        await Promise.all([
+          ...pendingScriptLoads.map((item) => this.deliverPendingScriptLoad(item)),
+          ...pendingStyleLoads.map((item) => this.deliverPendingStyleLoad(item)),
+        ]);
+        continue;
+      }
       const pending = Array.isArray(events.pendingFetches) ? events.pendingFetches : [];
       if (pending.length > 0) {
         busy = true;
@@ -3164,20 +3308,6 @@ class RetainedPageScriptSession extends RpcTarget {
           void this.deliverPendingXhr(item).catch(() => {});
         }
         await new Promise((resolve) => setTimeout(resolve, 0));
-        continue;
-      }
-      const pendingScriptLoads = Array.isArray(events.pendingScriptLoads)
-        ? events.pendingScriptLoads
-        : [];
-      const pendingStyleLoads = Array.isArray(events.pendingStyleLoads)
-        ? events.pendingStyleLoads
-        : [];
-      if (pendingScriptLoads.length > 0 || pendingStyleLoads.length > 0) {
-        busy = true;
-        await Promise.all([
-          ...pendingScriptLoads.map((item) => this.deliverPendingScriptLoad(item)),
-          ...pendingStyleLoads.map((item) => this.deliverPendingStyleLoad(item)),
-        ]);
         continue;
       }
       const workerEvents = Array.isArray(events.workerEvents) ? events.workerEvents : [];
@@ -3760,6 +3890,15 @@ class RetainedPageScriptSession extends RpcTarget {
       let chosen = pictureSrc || src;
       if (!chosen.trim()) chosen = firstSrcsetUrl(srcset);
       if (!chosen.trim()) continue;
+      if (chosen.trim() !== src.trim()) {
+        try {
+          this.wasm.cdp("DOM.setAttributeValue", {
+            nodeId,
+            name: "src",
+            value: chosen.trim(),
+          });
+        } catch {}
+      }
       let url;
       try {
         url = new URL(chosen.trim(), baseUrl).href;
@@ -3768,11 +3907,11 @@ class RetainedPageScriptSession extends RpcTarget {
       }
       if (!/^(https?|data):/i.test(url)) continue;
       if (this.imageStates.get(nodeId) === url) continue;
-      this.imageStates.set(nodeId, url);
       if (/^data:/i.test(url)) {
         const decoded = decodeDataUrl(url);
         if (decoded) this.wasm.preload(url, 200, decoded.contentType, decoded.bytes);
         this.preloaded.add(url);
+        this.imageStates.set(nodeId, url);
         loaded.push(nodeId);
         changed = true;
         continue;
@@ -3790,7 +3929,10 @@ class RetainedPageScriptSession extends RpcTarget {
           changed = true;
           const nodes = nodesByUrl.get(url) || [];
           if (ok) {
-            for (const nodeId of nodes) loaded.push(nodeId);
+            for (const nodeId of nodes) {
+              this.imageStates.set(nodeId, url);
+              loaded.push(nodeId);
+            }
           } else {
             for (const nodeId of nodes) this.dispatchLoadEventForNode(nodeId, "error");
           }
@@ -3935,6 +4077,7 @@ class RetainedPageScriptSession extends RpcTarget {
       returnByValue: true,
       awaitPromise: false,
     });
+    this.flushDeferredDynamicScripts();
     this.initialNavigateFlush = true;
     try {
       await this.flushHostEvents({ pumpAsync: false });
@@ -4039,6 +4182,20 @@ class RetainedPageScriptSession extends RpcTarget {
       this.wasm.cdp("Runtime.callFunctionOn", {
         functionDeclaration: `function () { this.dispatchEvent(new Event('${type}')); }`,
         objectId,
+        returnByValue: true,
+        awaitPromise: false,
+      });
+    } catch {}
+  }
+
+  flushDeferredDynamicScripts() {
+    try {
+      this.wasm.cdp("Runtime.evaluate", {
+        expression:
+          `(function(){var a=globalThis.__ksSetScriptDeferral;` +
+          `if(typeof a==='function')a(false);` +
+          `var f=globalThis.__ksFlushDeferredScripts;` +
+          `if(typeof f==='function')return f();return 0;})()`,
         returnByValue: true,
         awaitPromise: false,
       });
@@ -4882,10 +5039,8 @@ class RetainedPageScriptSession extends RpcTarget {
         const elapsed = Math.max(0, now - this.timerClockAt);
         this.timerClockAt = now;
         let fired = 0;
-        if (elapsed > 0) {
-          const advanced = this.ksCall("__ks.pumpTimers", { advanceMs: elapsed }) || {};
-          if (typeof advanced.fired === "number") fired += advanced.fired;
-        }
+        const advanced = this.ksCall("__ks.pumpTimers", { advanceMs: elapsed }) || {};
+        if (typeof advanced.fired === "number") fired += advanced.fired;
         const flushed = await this.flushHostEvents({ pumpAsync: true, maxTimerWaitMs: 16 });
         if (typeof flushed.fired === "number") fired += flushed.fired;
         if (fired > 0) this.seq += 1;

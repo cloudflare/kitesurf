@@ -13,7 +13,7 @@ use wind::value::Value;
 use wind::vm::Vm;
 use crate::state::{make_js_array, with_state, with_state_mut};
 use crate::strings::with_js_str;
-use crate::traits::WaveElement;
+use crate::traits::{WaveElement, WavePage};
 
 use super::collections::bump_dom_epoch;
 use super::helpers::{
@@ -37,58 +37,68 @@ pub(super) fn attr_local_name_for(_vm: &mut Vm, _node: NodeId, raw: &str) -> Loc
 }
 
 struct FirstAttr {
-    local: LocalName,
-    ns: NamespaceId,
-    prefix: Option<Prefix>,
-    custom_ns: Option<Namespace>,
     name: String,
-    ns_uri: Option<String>,
     value: String,
 }
 
-fn attr_qualified_name(prefix: Option<&Prefix>, local: &LocalName, out: &mut String) -> String {
-    out.clear();
-    if let Some(prefix) = prefix.filter(|p| !p.is_empty()) {
-        let p: &str = prefix.as_ref();
-        out.push_str(p);
-        out.push(':');
+fn qname_matches(prefix: Option<&Prefix>, local: &LocalName, wanted: &str) -> bool {
+    let local: &str = local.as_ref();
+    match prefix.filter(|p| !p.is_empty()) {
+        Some(prefix) => {
+            let prefix: &str = prefix.as_ref();
+            let bytes = wanted.as_bytes();
+            let prefix_bytes = prefix.as_bytes();
+            let local_bytes = local.as_bytes();
+            bytes.len() == prefix_bytes.len() + 1 + local_bytes.len()
+                && bytes.starts_with(prefix_bytes)
+                && bytes[prefix_bytes.len()] == b':'
+                && &bytes[prefix_bytes.len() + 1..] == local_bytes
+        }
+        None => wanted == local,
     }
-    let l: &str = local.as_ref();
-    out.push_str(l);
-    out.clone()
 }
 
-fn find_first_attr_for_qname(
-    page: &crate::traits::WavePage,
-    node: NodeId,
-    wanted: &str,
-) -> Option<FirstAttr> {
+fn qualified_name(prefix: Option<&Prefix>, local: &LocalName) -> String {
+    match prefix.filter(|p| !p.is_empty()) {
+        Some(prefix) => {
+            let prefix: &str = prefix.as_ref();
+            let local: &str = local.as_ref();
+            let mut out = String::with_capacity(prefix.len() + 1 + local.len());
+            out.push_str(prefix);
+            out.push(':');
+            out.push_str(local);
+            out
+        }
+        None => {
+            let local: &str = local.as_ref();
+            local.to_owned()
+        }
+    }
+}
+
+fn find_first_attr_for_qname(page: &WavePage, node: NodeId, wanted: &str) -> Option<FirstAttr> {
     let el = page.doc.element(node)?;
     let pool = page.doc.attr_pool();
     let strings = page.doc.strings();
     let attrs = el.attrs(pool);
-    let mut qname = String::new();
     for (rel, entry) in attrs.iter().enumerate() {
         let slot = el.attr_start + rel as u32;
-        let name = attr_qualified_name(pool.prefix(slot), &entry.local, &mut qname);
-        if name != wanted {
+        let prefix = pool.prefix(slot);
+        if !qname_matches(prefix, &entry.local, wanted) {
             continue;
         }
-        let ns_uri = match entry.ns {
-            NamespaceId::Custom => pool.custom_attr_ns(slot).map(|n| n.to_string()),
-            other => namespace_uri_for(other),
-        };
         return Some(FirstAttr {
-            local: entry.local.clone(),
-            ns: entry.ns,
-            prefix: pool.prefix(slot).cloned(),
-            custom_ns: pool.custom_attr_ns(slot).cloned(),
-            name,
-            ns_uri,
+            name: qualified_name(prefix, &entry.local),
             value: strings.get(entry.value).to_owned(),
         });
     }
     None
+}
+
+fn lowercase_attr_name_in_place(page: &WavePage, node: NodeId, name: &mut str) {
+    if page.namespace(node).is_some_and(|ns| ns.is_html()) {
+        name.make_ascii_lowercase();
+    }
 }
 
 pub(super) fn resolve_local_name(vm: &mut Vm, node: NodeId, value: Value) -> LocalName {
@@ -101,14 +111,6 @@ pub(super) fn resolve_local_name(vm: &mut Vm, node: NodeId, value: Value) -> Loc
     LocalName::from(raw.as_str())
 }
 
-fn wanted_plain_attr_name(page: &crate::traits::WavePage, node: NodeId, raw: &str) -> String {
-    if page.namespace(node).is_some_and(|ns| ns.is_html()) {
-        raw.to_ascii_lowercase()
-    } else {
-        raw.to_owned()
-    }
-}
-
 pub(super) fn element_get_attribute(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -116,26 +118,16 @@ pub(super) fn element_get_attribute(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let arg_val = arg(args, 0);
-    let raw = str_of(vm, host, arg_val);
+    let mut raw = str_of(vm, host, arg(args, 0));
     let found = with_state_mut(|s| {
-        let wanted = wanted_plain_attr_name(&s.page, node, &raw);
+        lowercase_attr_name_in_place(&s.page, node, &mut raw);
         let el = s.page.doc.element(node)?;
         let pool = s.page.doc.attr_pool();
         let attrs = el.attrs(pool);
-        let has_colon = wanted.contains(':');
-        let mut qname = String::new();
         let mut hit = None;
         for (rel, entry) in attrs.iter().enumerate() {
             let slot = el.attr_start + rel as u32;
-            let prefix = pool.prefix(slot);
-            let matched = if !has_colon && prefix.is_none() {
-                let local: &str = entry.local.as_ref();
-                local == wanted
-            } else {
-                attr_qualified_name(prefix, &entry.local, &mut qname) == wanted
-            };
-            if matched {
+            if qname_matches(pool.prefix(slot), &entry.local, &raw) {
                 hit = Some(entry.value);
                 break;
             }
@@ -161,49 +153,77 @@ pub(super) fn element_set_attribute(
         let name: &str = local.as_ref();
         name.eq_ignore_ascii_case("id") || name.eq_ignore_ascii_case("name")
     };
-    let wanted = local.to_string();
-    let target = with_state(|s| find_first_attr_for_qname(&s.page, node, &wanted));
-    if let Some(target) = &target
-        && target.value == text
-        && with_state(|s| s.observers.mutation_observers.is_empty())
-    {
-        return Ok(Value::UNDEFINED);
-    }
-    let (old, ns_uri) = match target {
-        Some(target) => {
-            let ns = target.ns;
-            let local = target.local.clone();
-            let prefix = target.prefix.clone();
-            let custom = target.custom_ns.clone();
-            let old = target.value;
-            with_state_mut(|s| {
-                s.page.dom_ops += 1;
-                s.page.mark_mutated();
-                if ns == NamespaceId::Custom {
-                    s.page.doc.set_attr_with_custom_ns_public(
-                        node,
-                        local,
-                        ns,
-                        prefix,
-                        custom.as_ref(),
-                        &text,
-                    );
-                } else {
-                    s.page.doc.set_attr(node, local, ns, prefix, &text);
+    let outcome = with_state_mut(|s| {
+        let notify = !s.observers.mutation_observers.is_empty();
+        let wanted: &str = local.as_ref();
+        let matched = {
+            let el = s.page.doc.element(node);
+            match el {
+                Some(el) => {
+                    let pool = s.page.doc.attr_pool();
+                    let strings = s.page.doc.strings();
+                    let attrs = el.attrs(pool);
+                    let mut found = None;
+                    for (rel, entry) in attrs.iter().enumerate() {
+                        let slot = el.attr_start + rel as u32;
+                        let prefix = pool.prefix(slot);
+                        if !qname_matches(prefix, &entry.local, wanted) {
+                            continue;
+                        }
+                        let value = strings.get(entry.value);
+                        found = Some((
+                            entry.local.clone(),
+                            entry.ns,
+                            prefix.cloned(),
+                            pool.custom_attr_ns(slot).cloned(),
+                            value == text.as_str(),
+                            notify.then(|| value.to_owned()),
+                        ));
+                        break;
+                    }
+                    found
                 }
+                None => None,
+            }
+        };
+        if let Some((attr_local, ns, prefix, custom, same, old)) = matched {
+            if same && !notify {
+                return None;
+            }
+            let ns_uri = notify.then(|| match ns {
+                NamespaceId::Custom => custom.as_ref().map(|n| n.to_string()),
+                other => namespace_uri_for(other),
             });
-            (Some(old), target.ns_uri)
+            if ns == NamespaceId::Custom {
+                s.page.doc.set_attr_with_custom_ns_public(
+                    node,
+                    attr_local,
+                    ns,
+                    prefix,
+                    custom.as_ref(),
+                    &text,
+                );
+            } else {
+                s.page.doc.set_attr(node, attr_local, ns, prefix, &text);
+            }
+            s.page.dom_ops += 1;
+            s.page.mark_mutated();
+            let record_name = ns_uri
+                .as_ref()
+                .map(|uri| encode_mutation_attr_name(wanted, uri.as_deref()));
+            return Some((old, record_name));
         }
-        None => {
-            with_state_mut(|s| {
-                s.page.set_attribute(node, local.clone(), &text);
-            });
-            (None, None)
-        }
+        s.page.set_attribute(node, local.clone(), &text);
+        let record_name = notify.then(|| encode_mutation_attr_name(wanted, None));
+        Some((None, record_name))
+    });
+    let Some((old, record_name)) = outcome else {
+        return Ok(Value::UNDEFINED);
     };
     bump_dom_epoch();
-    let record_name = encode_mutation_attr_name(&wanted, ns_uri.as_deref());
-    ext_notify_attribute(node, &record_name, old);
+    if let Some(record_name) = record_name {
+        ext_notify_attribute(node, &record_name, old);
+    }
     if sync_named {
         sync_named_after_attr(vm, host, node);
     }
@@ -218,24 +238,56 @@ pub(super) fn element_remove_attribute(
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
     let local = resolve_local_name(vm, node, arg(args, 0));
-    let wanted = local.to_string();
-    let target = with_state(|s| find_first_attr_for_qname(&s.page, node, &wanted));
-    let Some(target) = target else {
-        return Ok(Value::UNDEFINED);
+    let sync_named = {
+        let name: &str = local.as_ref();
+        name.eq_ignore_ascii_case("id") || name.eq_ignore_ascii_case("name")
     };
-    let removed = with_state_mut(|s| {
-        let removed = s.page.doc.remove_attr(node, &target.local, target.ns);
+    let outcome = with_state_mut(|s| {
+        let notify = !s.observers.mutation_observers.is_empty();
+        let wanted: &str = local.as_ref();
+        let found = {
+            let el = s.page.doc.element(node)?;
+            let pool = s.page.doc.attr_pool();
+            let strings = s.page.doc.strings();
+            let attrs = el.attrs(pool);
+            let mut found = None;
+            for (rel, entry) in attrs.iter().enumerate() {
+                let slot = el.attr_start + rel as u32;
+                let prefix = pool.prefix(slot);
+                if !qname_matches(prefix, &entry.local, wanted) {
+                    continue;
+                }
+                let record_name = notify.then(|| {
+                    let ns_uri = match entry.ns {
+                        NamespaceId::Custom => pool.custom_attr_ns(slot).map(|n| n.to_string()),
+                        other => namespace_uri_for(other),
+                    };
+                    let name = qualified_name(prefix, &entry.local);
+                    encode_mutation_attr_name(&name, ns_uri.as_deref())
+                });
+                let old = notify.then(|| strings.get(entry.value).to_owned());
+                found = Some((entry.local.clone(), entry.ns, old, record_name));
+                break;
+            }
+            found
+        };
+        let (attr_local, ns, old, record_name) = found?;
+        let removed = s.page.doc.remove_attr(node, &attr_local, ns);
         if removed {
             s.page.dom_ops += 1;
             s.page.mark_mutated();
         }
-        removed
+        Some((removed, old, record_name))
     });
+    let Some((removed, old, record_name)) = outcome else {
+        return Ok(Value::UNDEFINED);
+    };
     if removed {
         bump_dom_epoch();
-        let record_name = encode_mutation_attr_name(&target.name, target.ns_uri.as_deref());
-        ext_notify_attribute(node, &record_name, Some(target.value));
-        if wanted.eq_ignore_ascii_case("id") || wanted.eq_ignore_ascii_case("name") {
+        if let Some(record_name) = record_name {
+            ext_notify_attribute(node, &record_name, old);
+        }
+        if sync_named {
             sync_named_after_attr(vm, host, node);
         }
     }
@@ -249,16 +301,19 @@ pub(super) fn element_has_attribute(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let raw = str_of(vm, host, arg(args, 0));
+    let mut raw = str_of(vm, host, arg(args, 0));
     let found = with_state(|s| {
-        let wanted = wanted_plain_attr_name(&s.page, node, &raw);
-        find_first_attr_for_qname(&s.page, node, &wanted)
+        lowercase_attr_name_in_place(&s.page, node, &mut raw);
+        let Some(el) = s.page.doc.element(node) else {
+            return false;
+        };
+        let pool = s.page.doc.attr_pool();
+        el.attrs(pool).iter().enumerate().any(|(rel, entry)| {
+            let slot = el.attr_start + rel as u32;
+            qname_matches(pool.prefix(slot), &entry.local, &raw)
+        })
     });
-    Ok(if found.is_some() {
-        Value::TRUE
-    } else {
-        Value::FALSE
-    })
+    Ok(if found { Value::TRUE } else { Value::FALSE })
 }
 
 pub(super) fn element_toggle_attribute(
@@ -342,10 +397,10 @@ pub(super) fn element_get_attribute_node(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
-    let raw = str_of(vm, host, arg(args, 0));
+    let mut raw = str_of(vm, host, arg(args, 0));
     let found = with_state(|s| {
-        let wanted = wanted_plain_attr_name(&s.page, node, &raw);
-        find_first_attr_for_qname(&s.page, node, &wanted)
+        lowercase_attr_name_in_place(&s.page, node, &mut raw);
+        find_first_attr_for_qname(&s.page, node, &raw)
     });
     match found {
         Some(attr) => {

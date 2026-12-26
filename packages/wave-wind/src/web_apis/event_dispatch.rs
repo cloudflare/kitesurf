@@ -13,13 +13,16 @@ use wind::value::{ObjectId, Value};
 use wind::vm::{Vm, get_own_property_desc, is_callable};
 
 use crate::events::{TargetKey, event_category_bit, invoke_listener};
-use crate::state::{WaveWindState, make_js_array, type_error, with_state, with_state_mut};
+use crate::state::{
+    WaveWindState, install_method, make_js_array, type_error, with_state, with_state_mut,
+};
 use crate::strings::with_js_str;
 use crate::traits::{WaveElement, WaveNode};
 
 use super::helpers::{
-    arg, bool_val, get_hidden, get_prop_bool, get_prop_named, global_object_value, set_hidden,
-    set_prop_named, str_value, to_bool, value_to_string, wrap_node_value,
+    arg, arg_string, bool_val, get_hidden, get_prop_bool, get_prop_named, global_object_value,
+    proto_of_global, set_hidden, set_prop_named, str_value, to_bool, value_to_string,
+    wrap_node_value,
 };
 use super::event_init::create_event_obj;
 use super::event_overrides::{compile_event_handler, perform_click_on_node};
@@ -106,6 +109,86 @@ pub(super) fn invoke_event_listener(
         }
         return Ok(Value::UNDEFINED);
     }
+    Ok(Value::UNDEFINED)
+}
+
+pub(super) fn install_event_listener_spec_overrides(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    if let Some(event_target) = proto_of_global(vm, host, "EventTarget").ok().flatten() {
+        install_method(
+            vm,
+            host,
+            event_target,
+            "addEventListener",
+            et_add_event_listener_spec,
+        );
+        install_method(
+            vm,
+            host,
+            event_target,
+            "removeEventListener",
+            et_remove_event_listener_spec,
+        );
+    }
+}
+
+// Reads listener options before rejecting a null callback so option getters fire per WebIDL.
+fn et_add_event_listener_spec(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(key) = target_key_for_value(vm, this) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let event_type = arg_string(vm, host, args, 0)?;
+    let callback = arg(args, 1);
+    let options = arg(args, 2);
+    let (capture, once, passive, signal) = if options.is_object() {
+        (
+            get_prop_bool(vm, host, options, "capture"),
+            get_prop_bool(vm, host, options, "once"),
+            get_prop_bool(vm, host, options, "passive"),
+            get_prop_named(vm, host, options, "signal").unwrap_or(Value::UNDEFINED),
+        )
+    } else {
+        (to_bool(vm, options), false, false, Value::UNDEFINED)
+    };
+    if callback.is_nullish() || (!callback.is_object() && !is_callable(vm, callback)) {
+        return Ok(Value::UNDEFINED);
+    }
+    if signal.is_object() && get_prop_bool(vm, host, signal, "aborted") {
+        return Ok(Value::UNDEFINED);
+    }
+    let atom = vm.intern(&event_type);
+    with_state_mut(|s| {
+        s.events
+            .add_listener(key, atom, &event_type, callback, capture, once, passive);
+    });
+    Ok(Value::UNDEFINED)
+}
+
+fn et_remove_event_listener_spec(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let Some(key) = target_key_for_value(vm, this) else {
+        return Ok(Value::UNDEFINED);
+    };
+    let event_type = arg_string(vm, host, args, 0)?;
+    let callback = arg(args, 1);
+    let options = arg(args, 2);
+    let capture = if options.is_object() {
+        get_prop_bool(vm, host, options, "capture")
+    } else {
+        to_bool(vm, options)
+    };
+    let atom = vm.intern(&event_type);
+    with_state_mut(|s| {
+        s.events.remove_listener(key, atom, callback, capture);
+    });
     Ok(Value::UNDEFINED)
 }
 

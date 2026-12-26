@@ -488,7 +488,7 @@ function scheduleMouseMove(
   }
 }
 
-async function flushPendingMove(ctx: DispatchCtx, target: TargetState): Promise<void> {
+export async function flushPendingMove(ctx: DispatchCtx, target: TargetState): Promise<void> {
   const state = target.mouseMove;
   if (!state) return;
   if (state.timerHandle) {

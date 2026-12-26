@@ -10,6 +10,9 @@ use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
 use wind::vm::Vm;
 
+use crate::binding_macros::IntoJs;
+use crate::idl::BindingContext;
+use crate::idl::types::UrlIdl;
 use crate::state::{install_ctor, make_proto, type_error, with_state, with_state_mut};
 use crate::wind_interface;
 
@@ -1279,6 +1282,273 @@ fn store_parsed_url(
     Ok(())
 }
 
+struct UrlBinding<'a> {
+    ctx: BindingContext<'a>,
+    this: Value,
+}
+
+impl<'a> UrlBinding<'a> {
+    fn new(vm: &'a mut Vm, host: &'a mut dyn HostHooks<Vm>, this: Value) -> Self {
+        Self {
+            ctx: BindingContext::new(vm, host),
+            this,
+        }
+    }
+}
+
+fn url_set_with(
+    binding: &UrlBinding<'_>,
+    value: &str,
+    f: impl FnOnce(&mut ParsedUrl, &str),
+) -> Result<(), JsError> {
+    binding.ctx.with(|vm, host| {
+        let obj = this_obj(binding.this)?;
+        let mut parsed = parse_parsed_url(vm, host, obj)?;
+        f(&mut parsed, value);
+        refresh_parsed(&mut parsed);
+        store_parsed_url(vm, host, obj, &parsed)
+    })
+}
+
+#[allow(non_snake_case)]
+impl UrlIdl for UrlBinding<'_> {
+    fn static_parse(_url: String, _base: Option<String>) -> Result<Option<Value>, JsError> {
+        // URL.parse allocates an object, so install_url_statics keeps the VM-aware handler.
+        Err(type_error("URL.parse requires the active VM binding"))
+    }
+
+    fn static_canParse(url: String, base: Option<String>) -> Result<bool, JsError> {
+        let input = normalize_url_input(&url);
+        let parsed = match base {
+            Some(base) => match parse_absolute(&normalize_url_input(&base)) {
+                Some(base) => parse_url_with_base_text(&input, Some(&base)),
+                None => None,
+            },
+            None => parse_absolute(&input),
+        };
+        Ok(parsed.is_some())
+    }
+
+    fn href(&self) -> Result<String, JsError> {
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            get_hidden_string(vm, host, obj, "__ks_url")?
+                .ok_or_else(|| type_error("Illegal invocation"))
+        })
+    }
+
+    fn set_href(&self, value: String) -> Result<(), JsError> {
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            let current = parse_parsed_url(vm, host, obj)?;
+            let input = normalize_url_input(&value);
+            let parsed = parse_url_with_base_text(&input, Some(&current))
+                .ok_or_else(|| type_error("Invalid URL"))?;
+            store_parsed_url(vm, host, obj, &parsed)
+        })
+    }
+
+    fn origin(&self) -> Result<String, JsError> {
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            Ok(parse_parsed_url(vm, host, obj)?.origin())
+        })
+    }
+
+    fn protocol(&self) -> Result<String, JsError> {
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            let parsed = parse_parsed_url(vm, host, obj)?;
+            Ok(format!("{}:", parsed.scheme()))
+        })
+    }
+
+    fn set_protocol(&self, value: String) -> Result<(), JsError> {
+        url_set_with(self, &value, apply_protocol)
+    }
+
+    fn username(&self) -> Result<String, JsError> {
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            let text = match parse_parsed_url(vm, host, obj)? {
+                ParsedUrl::Standard { url, .. } => url.username().to_owned(),
+                ParsedUrl::File(_) => String::new(),
+            };
+            Ok(text)
+        })
+    }
+
+    fn set_username(&self, value: String) -> Result<(), JsError> {
+        url_set_with(self, &value, |parsed, value| {
+            if let ParsedUrl::Standard { url, .. } = parsed {
+                let _ = url.set_username(value);
+            }
+        })
+    }
+
+    fn password(&self) -> Result<String, JsError> {
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            let text = match parse_parsed_url(vm, host, obj)? {
+                ParsedUrl::Standard { url, .. } => url.password().unwrap_or("").to_owned(),
+                ParsedUrl::File(_) => String::new(),
+            };
+            Ok(text)
+        })
+    }
+
+    fn set_password(&self, value: String) -> Result<(), JsError> {
+        url_set_with(self, &value, |parsed, value| {
+            if let ParsedUrl::Standard { url, .. } = parsed {
+                let _ = url.set_password(if value.is_empty() { None } else { Some(value) });
+            }
+        })
+    }
+
+    fn host(&self) -> Result<String, JsError> {
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            let text = match parse_parsed_url(vm, host, obj)? {
+                ParsedUrl::File(file) => file.host,
+                ParsedUrl::Standard { url, raw_host, .. } => {
+                    let hostname = raw_host.as_deref().or(url.host_str()).unwrap_or("");
+                    match url.port() {
+                        Some(port) => format!("{hostname}:{port}"),
+                        None => hostname.to_owned(),
+                    }
+                }
+            };
+            Ok(text)
+        })
+    }
+
+    fn set_host(&self, value: String) -> Result<(), JsError> {
+        url_set_with(self, &value, |parsed, value| {
+            apply_host(parsed, value, true)
+        })
+    }
+
+    fn hostname(&self) -> Result<String, JsError> {
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            let text = match parse_parsed_url(vm, host, obj)? {
+                ParsedUrl::File(file) => file.host,
+                ParsedUrl::Standard { url, raw_host, .. } => {
+                    raw_host.unwrap_or_else(|| url.host_str().unwrap_or("").to_owned())
+                }
+            };
+            Ok(text)
+        })
+    }
+
+    fn set_hostname(&self, value: String) -> Result<(), JsError> {
+        url_set_with(self, &value, |parsed, value| {
+            apply_host(parsed, value, false)
+        })
+    }
+
+    fn port(&self) -> Result<String, JsError> {
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            let text = match parse_parsed_url(vm, host, obj)? {
+                ParsedUrl::Standard { url, .. } => {
+                    url.port().map(|port| port.to_string()).unwrap_or_default()
+                }
+                ParsedUrl::File(_) => String::new(),
+            };
+            Ok(text)
+        })
+    }
+
+    fn set_port(&self, value: String) -> Result<(), JsError> {
+        url_set_with(self, &value, apply_port)
+    }
+
+    fn pathname(&self) -> Result<String, JsError> {
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            let text = match parse_parsed_url(vm, host, obj)? {
+                ParsedUrl::Standard { url, .. } => url.path().to_owned(),
+                ParsedUrl::File(file) => file.pathname(),
+            };
+            Ok(text)
+        })
+    }
+
+    fn set_pathname(&self, value: String) -> Result<(), JsError> {
+        url_set_with(self, &value, apply_pathname)
+    }
+
+    fn search(&self) -> Result<String, JsError> {
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            let parsed = parse_parsed_url(vm, host, obj)?;
+            let query = query_of(&parsed);
+            let text = if query.is_empty() {
+                String::new()
+            } else {
+                format!("?{query}")
+            };
+            Ok(text)
+        })
+    }
+
+    fn set_search(&self, value: String) -> Result<(), JsError> {
+        url_set_with(self, &value, apply_search)
+    }
+
+    fn searchParams(&self) -> Result<Value, JsError> {
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            let existing = get_hidden(vm, host, obj, "__ks_params_obj")?;
+            if let Some(id) = existing.as_object() {
+                return Ok(Value::from_object(id));
+            }
+            let parsed = parse_parsed_url(vm, host, obj)?;
+            let query = query_of(&parsed);
+            let params = url_params_object(vm, host, Some(obj), &query)?;
+            define_hidden(vm, host, obj, "__ks_params_obj", Value::from_object(params));
+            Ok(Value::from_object(params))
+        })
+    }
+
+    fn hash(&self) -> Result<String, JsError> {
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            let fragment = match parse_parsed_url(vm, host, obj)? {
+                ParsedUrl::Standard { url, .. } => url.fragment().map(str::to_owned),
+                ParsedUrl::File(file) => file.fragment,
+            };
+            let text = match fragment {
+                Some(fragment) if !fragment.is_empty() => format!("#{fragment}"),
+                _ => String::new(),
+            };
+            Ok(text)
+        })
+    }
+
+    fn set_hash(&self, value: String) -> Result<(), JsError> {
+        url_set_with(self, &value, apply_hash)
+    }
+
+    fn toJSON(&self) -> Result<String, JsError> {
+        self.href()
+    }
+
+    fn static_createObjectURL(_obj: Value) -> Result<String, JsError> {
+        let r = with_state_mut(|s| s.next_random_u64());
+        Ok(format!("blob:https://kitesurf.invalid/{r:016x}"))
+    }
+
+    fn static_revokeObjectURL(_url: String) -> Result<(), JsError> {
+        Ok(())
+    }
+
+    fn toString(&self) -> Result<String, JsError> {
+        self.href()
+    }
+}
+
 pub(super) fn url_proto(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -1415,10 +1685,11 @@ pub(super) fn url_href_getter(
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
-    let text = get_hidden_string(vm, host, obj, "__ks_url")?
-        .ok_or_else(|| type_error("Illegal invocation"))?;
-    Ok(str_value(vm, &text))
+    let value = {
+        let binding = UrlBinding::new(vm, host, this);
+        <UrlBinding as UrlIdl>::href(&binding)?
+    };
+    value.into_js(vm, host)
 }
 
 pub(super) fn url_href_setter(
@@ -1427,28 +1698,11 @@ pub(super) fn url_href_setter(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
-    let current = parse_parsed_url(vm, host, obj)?;
-    let input = normalize_url_input(&arg_string(vm, host, args, 0)?);
-    let parsed = parse_url_with_base_text(&input, Some(&current))
-        .ok_or_else(|| type_error("Invalid URL"))?;
-    store_parsed_url(vm, host, obj, &parsed)?;
-    Ok(Value::UNDEFINED)
-}
-
-fn url_mutate(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-    f: impl FnOnce(&mut ParsedUrl, &str),
-) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
-    let input = arg_string(vm, host, args, 0)?;
-    let mut parsed = parse_parsed_url(vm, host, obj)?;
-    f(&mut parsed, &input);
-    refresh_parsed(&mut parsed);
-    store_parsed_url(vm, host, obj, &parsed)?;
+    let value = arg_string(vm, host, args, 0)?;
+    {
+        let binding = UrlBinding::new(vm, host, this);
+        <UrlBinding as UrlIdl>::set_href(&binding, value)?;
+    }
     Ok(Value::UNDEFINED)
 }
 
@@ -1456,151 +1710,256 @@ pub(super) fn url_protocol_getter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
-    _: &[Value],
+    _args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
-    let parsed = parse_parsed_url(vm, host, obj)?;
-    Ok(str_value(vm, &format!("{}:", parsed.scheme())))
+    let value = {
+        let binding = UrlBinding::new(vm, host, this);
+        <UrlBinding as UrlIdl>::protocol(&binding)?
+    };
+    value.into_js(vm, host)
+}
+
+pub(super) fn url_protocol_setter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let value = arg_string(vm, host, args, 0)?;
+    {
+        let binding = UrlBinding::new(vm, host, this);
+        <UrlBinding as UrlIdl>::set_protocol(&binding, value)?;
+    }
+    Ok(Value::UNDEFINED)
 }
 
 pub(super) fn url_username_getter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
-    _: &[Value],
+    _args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
-    let text = match parse_parsed_url(vm, host, obj)? {
-        ParsedUrl::Standard { url, .. } => url.username().to_owned(),
-        ParsedUrl::File(_) => String::new(),
+    let value = {
+        let binding = UrlBinding::new(vm, host, this);
+        <UrlBinding as UrlIdl>::username(&binding)?
     };
-    Ok(str_value(vm, &text))
+    value.into_js(vm, host)
+}
+
+pub(super) fn url_username_setter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let value = arg_string(vm, host, args, 0)?;
+    {
+        let binding = UrlBinding::new(vm, host, this);
+        <UrlBinding as UrlIdl>::set_username(&binding, value)?;
+    }
+    Ok(Value::UNDEFINED)
 }
 
 pub(super) fn url_password_getter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
-    _: &[Value],
+    _args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
-    let text = match parse_parsed_url(vm, host, obj)? {
-        ParsedUrl::Standard { url, .. } => url.password().unwrap_or("").to_owned(),
-        ParsedUrl::File(_) => String::new(),
+    let value = {
+        let binding = UrlBinding::new(vm, host, this);
+        <UrlBinding as UrlIdl>::password(&binding)?
     };
-    Ok(str_value(vm, &text))
+    value.into_js(vm, host)
+}
+
+pub(super) fn url_password_setter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let value = arg_string(vm, host, args, 0)?;
+    {
+        let binding = UrlBinding::new(vm, host, this);
+        <UrlBinding as UrlIdl>::set_password(&binding, value)?;
+    }
+    Ok(Value::UNDEFINED)
 }
 
 pub(super) fn url_host_getter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
-    _: &[Value],
+    _args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
-    let text = match parse_parsed_url(vm, host, obj)? {
-        ParsedUrl::File(file) => file.host,
-        ParsedUrl::Standard { url, raw_host, .. } => {
-            let hostname = raw_host.as_deref().or(url.host_str()).unwrap_or("");
-            match url.port() {
-                Some(port) => format!("{hostname}:{port}"),
-                None => hostname.to_owned(),
-            }
-        }
+    let value = {
+        let binding = UrlBinding::new(vm, host, this);
+        <UrlBinding as UrlIdl>::host(&binding)?
     };
-    Ok(str_value(vm, &text))
+    value.into_js(vm, host)
+}
+
+pub(super) fn url_host_setter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let value = arg_string(vm, host, args, 0)?;
+    {
+        let binding = UrlBinding::new(vm, host, this);
+        <UrlBinding as UrlIdl>::set_host(&binding, value)?;
+    }
+    Ok(Value::UNDEFINED)
 }
 
 pub(super) fn url_hostname_getter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
-    _: &[Value],
+    _args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
-    let text = match parse_parsed_url(vm, host, obj)? {
-        ParsedUrl::File(file) => file.host,
-        ParsedUrl::Standard { url, raw_host, .. } => {
-            raw_host.unwrap_or_else(|| url.host_str().unwrap_or("").to_owned())
-        }
+    let value = {
+        let binding = UrlBinding::new(vm, host, this);
+        <UrlBinding as UrlIdl>::hostname(&binding)?
     };
-    Ok(str_value(vm, &text))
+    value.into_js(vm, host)
+}
+
+pub(super) fn url_hostname_setter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let value = arg_string(vm, host, args, 0)?;
+    {
+        let binding = UrlBinding::new(vm, host, this);
+        <UrlBinding as UrlIdl>::set_hostname(&binding, value)?;
+    }
+    Ok(Value::UNDEFINED)
 }
 
 pub(super) fn url_port_getter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
-    _: &[Value],
+    _args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
-    let text = match parse_parsed_url(vm, host, obj)? {
-        ParsedUrl::Standard { url, .. } => {
-            url.port().map(|port| port.to_string()).unwrap_or_default()
-        }
-        ParsedUrl::File(_) => String::new(),
+    let value = {
+        let binding = UrlBinding::new(vm, host, this);
+        <UrlBinding as UrlIdl>::port(&binding)?
     };
-    Ok(str_value(vm, &text))
+    value.into_js(vm, host)
+}
+
+pub(super) fn url_port_setter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let value = arg_string(vm, host, args, 0)?;
+    {
+        let binding = UrlBinding::new(vm, host, this);
+        <UrlBinding as UrlIdl>::set_port(&binding, value)?;
+    }
+    Ok(Value::UNDEFINED)
 }
 
 pub(super) fn url_pathname_getter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
-    _: &[Value],
+    _args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
-    let text = match parse_parsed_url(vm, host, obj)? {
-        ParsedUrl::Standard { url, .. } => url.path().to_owned(),
-        ParsedUrl::File(file) => file.pathname(),
+    let value = {
+        let binding = UrlBinding::new(vm, host, this);
+        <UrlBinding as UrlIdl>::pathname(&binding)?
     };
-    Ok(str_value(vm, &text))
+    value.into_js(vm, host)
+}
+
+pub(super) fn url_pathname_setter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let value = arg_string(vm, host, args, 0)?;
+    {
+        let binding = UrlBinding::new(vm, host, this);
+        <UrlBinding as UrlIdl>::set_pathname(&binding, value)?;
+    }
+    Ok(Value::UNDEFINED)
 }
 
 pub(super) fn url_search_getter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
-    _: &[Value],
+    _args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
-    let parsed = parse_parsed_url(vm, host, obj)?;
-    let query = query_of(&parsed);
-    let text = if query.is_empty() {
-        String::new()
-    } else {
-        format!("?{query}")
+    let value = {
+        let binding = UrlBinding::new(vm, host, this);
+        <UrlBinding as UrlIdl>::search(&binding)?
     };
-    Ok(str_value(vm, &text))
+    value.into_js(vm, host)
+}
+
+pub(super) fn url_search_setter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let value = arg_string(vm, host, args, 0)?;
+    {
+        let binding = UrlBinding::new(vm, host, this);
+        <UrlBinding as UrlIdl>::set_search(&binding, value)?;
+    }
+    Ok(Value::UNDEFINED)
 }
 
 pub(super) fn url_hash_getter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
-    _: &[Value],
+    _args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
-    let fragment = match parse_parsed_url(vm, host, obj)? {
-        ParsedUrl::Standard { url, .. } => url.fragment().map(str::to_owned),
-        ParsedUrl::File(file) => file.fragment,
+    let value = {
+        let binding = UrlBinding::new(vm, host, this);
+        <UrlBinding as UrlIdl>::hash(&binding)?
     };
-    let text = match fragment {
-        Some(fragment) if !fragment.is_empty() => format!("#{fragment}"),
-        _ => String::new(),
-    };
-    Ok(str_value(vm, &text))
+    value.into_js(vm, host)
+}
+
+pub(super) fn url_hash_setter(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let value = arg_string(vm, host, args, 0)?;
+    {
+        let binding = UrlBinding::new(vm, host, this);
+        <UrlBinding as UrlIdl>::set_hash(&binding, value)?;
+    }
+    Ok(Value::UNDEFINED)
 }
 
 pub(super) fn url_origin_getter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
-    _: &[Value],
+    _args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
-    let origin = parse_parsed_url(vm, host, obj)?.origin();
-    Ok(str_value(vm, &origin))
+    let value = {
+        let binding = UrlBinding::new(vm, host, this);
+        <UrlBinding as UrlIdl>::origin(&binding)?
+    };
+    value.into_js(vm, host)
 }
 
 pub(super) fn url_search_params_getter(
@@ -1609,16 +1968,11 @@ pub(super) fn url_search_params_getter(
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
-    let existing = get_hidden(vm, host, obj, "__ks_params_obj")?;
-    if let Some(id) = existing.as_object() {
-        return Ok(Value::from_object(id));
-    }
-    let parsed = parse_parsed_url(vm, host, obj)?;
-    let query = query_of(&parsed);
-    let params = url_params_object(vm, host, Some(obj), &query)?;
-    define_hidden(vm, host, obj, "__ks_params_obj", Value::from_object(params));
-    Ok(Value::from_object(params))
+    let value = {
+        let binding = UrlBinding::new(vm, host, this);
+        <UrlBinding as UrlIdl>::searchParams(&binding)?
+    };
+    value.into_js(vm, host)
 }
 
 pub(super) fn url_to_string(
@@ -1627,55 +1981,42 @@ pub(super) fn url_to_string(
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    url_href_getter(vm, host, this, &[])
+    let value = {
+        let binding = UrlBinding::new(vm, host, this);
+        <UrlBinding as UrlIdl>::toString(&binding)?
+    };
+    value.into_js(vm, host)
+}
+
+pub(super) fn url_to_json(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let value = {
+        let binding = UrlBinding::new(vm, host, this);
+        <UrlBinding as UrlIdl>::toJSON(&binding)?
+    };
+    value.into_js(vm, host)
 }
 
 wind_interface! {
     fn install_url_proto(vm, host, proto) {
         prop "href" => (url_href_getter, url_href_setter);
-        prop "protocol" => (url_protocol_getter, |vm, host, this, args| {
-            url_mutate(vm, host, this, args, apply_protocol)
-        });
-        prop "username" => (url_username_getter, |vm, host, this, args| {
-            url_mutate(vm, host, this, args, |parsed, value| {
-                if let ParsedUrl::Standard { url, .. } = parsed {
-                    let _ = url.set_username(value);
-                }
-            })
-        });
-        prop "password" => (url_password_getter, |vm, host, this, args| {
-            url_mutate(vm, host, this, args, |parsed, value| {
-                if let ParsedUrl::Standard { url, .. } = parsed {
-                    let _ = url.set_password(if value.is_empty() { None } else { Some(value) });
-                }
-            })
-        });
-        prop "host" => (url_host_getter, |vm, host, this, args| {
-            url_mutate(vm, host, this, args, |parsed, value| {
-                apply_host(parsed, value, true)
-            })
-        });
-        prop "hostname" => (url_hostname_getter, |vm, host, this, args| {
-            url_mutate(vm, host, this, args, |parsed, value| {
-                apply_host(parsed, value, false)
-            })
-        });
-        prop "port" => (url_port_getter, |vm, host, this, args| {
-            url_mutate(vm, host, this, args, apply_port)
-        });
-        prop "pathname" => (url_pathname_getter, |vm, host, this, args| {
-            url_mutate(vm, host, this, args, apply_pathname)
-        });
-        prop "search" => (url_search_getter, |vm, host, this, args| {
-            url_mutate(vm, host, this, args, apply_search)
-        });
-        prop "hash" => (url_hash_getter, |vm, host, this, args| {
-            url_mutate(vm, host, this, args, apply_hash)
-        });
+        prop "protocol" => (url_protocol_getter, url_protocol_setter);
+        prop "username" => (url_username_getter, url_username_setter);
+        prop "password" => (url_password_getter, url_password_setter);
+        prop "host" => (url_host_getter, url_host_setter);
+        prop "hostname" => (url_hostname_getter, url_hostname_setter);
+        prop "port" => (url_port_getter, url_port_setter);
+        prop "pathname" => (url_pathname_getter, url_pathname_setter);
+        prop "search" => (url_search_getter, url_search_setter);
+        prop "hash" => (url_hash_getter, url_hash_setter);
         readonly "origin" => url_origin_getter;
         readonly "searchParams" => url_search_params_getter;
         method "toString" => url_to_string;
-        method "toJSON" => url_to_string;
+        method "toJSON" => url_to_json;
     }
 }
 

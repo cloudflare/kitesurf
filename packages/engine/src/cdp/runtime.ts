@@ -16,6 +16,7 @@ import {
 import type { ConsoleEntry } from "@kitesurf/jsrpc-types/shared";
 import { emitScriptParsed, hasDebuggerListeners, makeCompiledScriptMeta } from "./debugger.ts";
 import { emitMutations } from "./dom.ts";
+import { flushPendingMove } from "./input.ts";
 import { sessionOf } from "./page-session.ts";
 import { heapUsage, jarForTarget, pickTarget } from "./target.ts";
 import { emitFrameDclComplete, emitFrameLoadComplete } from "./page.ts";
@@ -346,6 +347,9 @@ export const runtimeDomain = defineDomain("Runtime", {
           new Error("Runtime.evaluate requires an attached page target"),
         );
       }
+      if (!oopifStub && target?.mouseMove?.pending) {
+        await flushPendingMove(ctx, target);
+      }
       try {
         const result = await traceSpan(
           ctx.env.HOST_TRACER,
@@ -430,6 +434,9 @@ export const runtimeDomain = defineDomain("Runtime", {
       const thisObjectId = receiverStub ? objectId : undefined;
       const childFrame =
         ps === target?.pageScript ? null : (oopifFrameCfn ?? frameOfStub(target, ps));
+      if (!childFrame && target?.mouseMove?.pending) {
+        await flushPendingMove(ctx, target);
+      }
       try {
         const result = await traceSpan(
           ctx.env.HOST_TRACER,

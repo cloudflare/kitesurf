@@ -1693,8 +1693,9 @@ fn ensure_saved_global(
     }
 }
 
-/// Per-call Wind fuel budget: ample for page scripts, finite enough to unwind runaway loops.
-const EVAL_FUEL: u64 = 250_000_000;
+/// Per-call Wind fuel budget: about 2 s of a tight loop, past a 1 s Playwright timeout yet
+/// finite so a runaway loop unwinds before teardown.
+const EVAL_FUEL: u64 = 1_200_000_000;
 
 pub(super) fn cdp_runtime_evaluate(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
     let expression = require_str(params, "expression")?;

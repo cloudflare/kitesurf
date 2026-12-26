@@ -16,16 +16,21 @@ use wind::vm::{
     Vm, get_element, get_property, is_callable, own_property_keys, set_element, set_property,
 };
 
+use crate::binding_macros::{FromJs, IntoJs};
+use crate::idl::BindingContext;
+use crate::idl::types::{
+    TextDecodeOptions, TextDecoderIdl, TextDecoderOptions, TextEncoderEncodeIntoResult,
+    TextEncoderIdl,
+};
 use crate::state::{make_js_array, make_proto, type_error};
 use crate::wind_interface;
 
+use super::dom_exception::throw_dom_exception;
 use super::helpers::{
     arg, arg_string, array_len, bool_val, define_hidden, define_hidden_str, define_prop,
-    define_str_prop, get_hidden, get_hidden_string, get_prop_bool, get_prop_named, get_prop_str,
-    global_value, new_object_with_proto, proto_of_global, set_hidden, str_value, value_to_number,
+    get_hidden, get_hidden_string, get_prop_named, global_value, new_object_with_proto,
+    proto_of_global, set_hidden, str_value, this_obj, value_to_number,
 };
-use super::dom_exception::throw_dom_exception;
-use super::event_init::init_bool;
 
 // ---------------------------------------------------------------------------
 // Base64, TextEncoder, TextDecoder, structuredClone
@@ -251,8 +256,81 @@ pub(super) fn text_encoder_ctor(
 ) -> Result<Value, JsError> {
     let proto = proto_of_global(vm, host, "TextEncoder")?;
     let obj = new_object_with_proto(vm, proto);
-    define_str_prop(vm, host, obj, "encoding", "utf-8");
     Ok(Value::from_object(obj))
+}
+
+struct TextEncoderBinding<'a> {
+    ctx: BindingContext<'a>,
+}
+
+impl<'a> TextEncoderBinding<'a> {
+    fn new(vm: &'a mut Vm, host: &'a mut dyn HostHooks<Vm>) -> Self {
+        Self {
+            ctx: BindingContext::new(vm, host),
+        }
+    }
+}
+
+fn write_encoded_bytes(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    bytes: &[u8],
+    destination: Value,
+) -> Result<usize, JsError> {
+    let cap = array_len(vm, host, destination);
+    let written = bytes.len().min(cap);
+    for (i, &byte) in bytes.iter().take(written).enumerate() {
+        set_element(
+            vm,
+            host,
+            destination,
+            Value::from_i32(i as i32),
+            Value::from_i32(i32::from(byte)),
+            false,
+        )?;
+    }
+    Ok(written)
+}
+
+#[allow(non_snake_case)]
+impl TextEncoderIdl for TextEncoderBinding<'_> {
+    fn encode(&self, input: Option<String>) -> Result<Value, JsError> {
+        self.ctx.with(|vm, host| {
+            let text = input.unwrap_or_default();
+            make_uint8_array(vm, host, text.as_bytes())
+        })
+    }
+
+    fn encodeInto(
+        &self,
+        source: String,
+        destination: Value,
+    ) -> Result<TextEncoderEncodeIntoResult, JsError> {
+        self.ctx.with(|vm, host| {
+            let written = write_encoded_bytes(vm, host, source.as_bytes(), destination)?;
+            Ok(TextEncoderEncodeIntoResult {
+                read: Some(source.chars().count() as u64),
+                written: Some(written as u64),
+            })
+        })
+    }
+
+    fn encoding(&self) -> Result<String, JsError> {
+        Ok("utf-8".to_owned())
+    }
+}
+
+pub(super) fn text_encoder_encoding_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let value = {
+        let binding = TextEncoderBinding::new(vm, host);
+        <TextEncoderBinding as TextEncoderIdl>::encoding(&binding)?
+    };
+    value.into_js(vm, host)
 }
 
 pub(super) fn text_encoder_encode(
@@ -261,12 +339,16 @@ pub(super) fn text_encoder_encode(
     _this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let text = if arg(args, 0).is_undefined() {
-        String::new()
+    let input = if arg(args, 0).is_undefined() {
+        None
     } else {
-        arg_string(vm, host, args, 0)?
+        Some(arg_string(vm, host, args, 0)?)
     };
-    make_uint8_array(vm, host, text.as_bytes())
+    let value = {
+        let binding = TextEncoderBinding::new(vm, host);
+        <TextEncoderBinding as TextEncoderIdl>::encode(&binding, input)?
+    };
+    value.into_js(vm, host)
 }
 
 pub(super) fn text_encoder_encode_into(
@@ -277,29 +359,16 @@ pub(super) fn text_encoder_encode_into(
 ) -> Result<Value, JsError> {
     let text = arg_string(vm, host, args, 0)?;
     let dest = arg(args, 1);
-    let bytes = text.as_bytes();
-    let cap = array_len(vm, host, dest);
-    let written = bytes.len().min(cap);
-    for (i, &byte) in bytes.iter().take(written).enumerate() {
-        set_element(
-            vm,
-            host,
-            dest,
-            Value::from_i32(i as i32),
-            Value::from_i32(i32::from(byte)),
-            false,
-        )?;
-    }
-    let result = new_object_with_proto(vm, None);
-    define_prop(
-        vm,
-        host,
-        result,
-        "read",
-        Value::from_u32(text.chars().count() as u32),
-    );
-    define_prop(vm, host, result, "written", Value::from_u32(written as u32));
-    Ok(Value::from_object(result))
+    let result = {
+        let binding = TextEncoderBinding::new(vm, host);
+        <TextEncoderBinding as TextEncoderIdl>::encodeInto(&binding, text, dest)?
+    };
+    let obj = new_object_with_proto(vm, None);
+    let read = result.read.unwrap_or(0) as u32;
+    define_prop(vm, host, obj, "read", Value::from_u32(read));
+    let written = result.written.unwrap_or(0) as u32;
+    define_prop(vm, host, obj, "written", Value::from_u32(written));
+    Ok(Value::from_object(obj))
 }
 
 fn trim_ascii_whitespace(label: &str) -> &str {
@@ -822,16 +891,16 @@ pub(super) fn text_decoder_ctor(
     } else {
         arg_string(vm, host, args, 0)?
     };
-    let options = arg(args, 1);
-    let fatal = init_bool(vm, host, options, "fatal", false)?;
-    let ignore_bom = init_bool(vm, host, options, "ignoreBOM", false)?;
+    let options = TextDecoderOptions::from_js(vm, host, arg(args, 1))?;
+    let fatal = options.fatal;
+    let ignore_bom = options.ignoreBOM;
     let encoding = canonical_encoding(&label)
         .ok_or_else(|| JsError::new(ErrorKind::RangeError, "The encoding label is not valid"))?;
     let proto = proto_of_global(vm, host, "TextDecoder")?;
     let obj = new_object_with_proto(vm, proto);
-    define_str_prop(vm, host, obj, "encoding", encoding);
-    define_prop(vm, host, obj, "fatal", bool_val(fatal));
-    define_prop(vm, host, obj, "ignoreBOM", bool_val(ignore_bom));
+    define_hidden_str(vm, host, obj, "__ks_td_encoding", encoding);
+    define_hidden(vm, host, obj, "__ks_td_fatal", bool_val(fatal));
+    define_hidden(vm, host, obj, "__ks_td_ignore_bom", bool_val(ignore_bom));
     define_hidden(vm, host, obj, "__ks_td_stream", bool_val(false));
     define_hidden(vm, host, obj, "__ks_td_bom", bool_val(false));
     define_hidden_str(vm, host, obj, "__ks_td_pending", "");
@@ -842,24 +911,62 @@ pub(super) fn text_decoder_ctor(
     Ok(Value::from_object(obj))
 }
 
-pub(super) fn text_decoder_decode(
+struct TextDecoderBinding<'a> {
+    ctx: BindingContext<'a>,
+    this: Value,
+}
+
+impl<'a> TextDecoderBinding<'a> {
+    fn new(vm: &'a mut Vm, host: &'a mut dyn HostHooks<Vm>, this: Value) -> Self {
+        Self {
+            ctx: BindingContext::new(vm, host),
+            this,
+        }
+    }
+}
+
+fn decoder_hidden_bool(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    obj: ObjectId,
+    name: &str,
+) -> Result<bool, JsError> {
+    let value = get_hidden(vm, host, obj, name)?;
+    if value.is_undefined() {
+        return Err(type_error("Illegal invocation"));
+    }
+    Ok(value.as_bool().unwrap_or(false))
+}
+
+fn decoder_decode_impl(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
-    args: &[Value],
-) -> Result<Value, JsError> {
-    let input = arg(args, 0);
-    let bytes = if input.is_undefined() {
-        Vec::new()
-    } else {
-        read_bytes_value(vm, host, input)?
+    input: Option<Value>,
+    options: Option<TextDecodeOptions>,
+) -> Result<String, JsError> {
+    let bytes = match input {
+        Some(value) => read_bytes_value(vm, host, value)?,
+        None => Vec::new(),
     };
-    let options = arg(args, 1);
-    let stream = init_bool(vm, host, options, "stream", false)?;
-    let encoding = get_prop_str(vm, host, this, "encoding");
-    let fatal = get_prop_bool(vm, host, this, "fatal");
-    let ignore_bom = get_prop_bool(vm, host, this, "ignoreBOM");
+    let stream = options.is_some_and(|options| options.stream);
     let obj = this.as_object();
+    let encoding = match obj {
+        Some(id) => get_hidden_string(vm, host, id, "__ks_td_encoding")?.unwrap_or_default(),
+        None => String::new(),
+    };
+    let fatal = match obj {
+        Some(id) => get_hidden(vm, host, id, "__ks_td_fatal")?
+            .as_bool()
+            .unwrap_or(false),
+        None => false,
+    };
+    let ignore_bom = match obj {
+        Some(id) => get_hidden(vm, host, id, "__ks_td_ignore_bom")?
+            .as_bool()
+            .unwrap_or(false),
+        None => false,
+    };
     let mut state = match obj {
         Some(id) => load_decoder_state(vm, host, id)?,
         None => DecodeState::fresh(),
@@ -874,7 +981,7 @@ pub(super) fn text_decoder_decode(
             if let Some(id) = obj {
                 save_decoder_state(vm, host, id, &state)?;
             }
-            Ok(str_value(vm, &text))
+            Ok(text)
         }
         Err(err) => {
             if let Some(id) = obj {
@@ -885,9 +992,105 @@ pub(super) fn text_decoder_decode(
     }
 }
 
+#[allow(non_snake_case)]
+impl TextDecoderIdl for TextDecoderBinding<'_> {
+    fn decode(
+        &self,
+        input: Option<Value>,
+        options: Option<TextDecodeOptions>,
+    ) -> Result<String, JsError> {
+        self.ctx
+            .with(|vm, host| decoder_decode_impl(vm, host, self.this, input, options))
+    }
+
+    fn encoding(&self) -> Result<String, JsError> {
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            get_hidden_string(vm, host, obj, "__ks_td_encoding")?
+                .ok_or_else(|| type_error("Illegal invocation"))
+        })
+    }
+
+    fn fatal(&self) -> Result<bool, JsError> {
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            decoder_hidden_bool(vm, host, obj, "__ks_td_fatal")
+        })
+    }
+
+    fn ignoreBOM(&self) -> Result<bool, JsError> {
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            decoder_hidden_bool(vm, host, obj, "__ks_td_ignore_bom")
+        })
+    }
+}
+
+pub(super) fn text_decoder_encoding_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let value = {
+        let binding = TextDecoderBinding::new(vm, host, this);
+        <TextDecoderBinding as TextDecoderIdl>::encoding(&binding)?
+    };
+    value.into_js(vm, host)
+}
+
+pub(super) fn text_decoder_fatal_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let value = {
+        let binding = TextDecoderBinding::new(vm, host, this);
+        <TextDecoderBinding as TextDecoderIdl>::fatal(&binding)?
+    };
+    value.into_js(vm, host)
+}
+
+pub(super) fn text_decoder_ignore_bom_get(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let value = {
+        let binding = TextDecoderBinding::new(vm, host, this);
+        <TextDecoderBinding as TextDecoderIdl>::ignoreBOM(&binding)?
+    };
+    value.into_js(vm, host)
+}
+
+pub(super) fn text_decoder_decode(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let input = if arg(args, 0).is_undefined() {
+        None
+    } else {
+        Some(arg(args, 0))
+    };
+    let options = match args.get(1).copied() {
+        Some(value) if !value.is_undefined() => Some(TextDecodeOptions::from_js(vm, host, value)?),
+        _ => None,
+    };
+    let value = {
+        let binding = TextDecoderBinding::new(vm, host, this);
+        <TextDecoderBinding as TextDecoderIdl>::decode(&binding, input, options)?
+    };
+    value.into_js(vm, host)
+}
+
 wind_interface! {
     fn install_text_encoder_proto(vm, host, proto) {
         ctor "TextEncoder" => text_encoder_ctor;
+        readonly "encoding" => text_encoder_encoding_get;
         method "encode" => text_encoder_encode;
         method "encodeInto" => text_encoder_encode_into;
     }
@@ -896,6 +1099,9 @@ wind_interface! {
 wind_interface! {
     fn install_text_decoder_proto(vm, host, proto) {
         ctor "TextDecoder" => text_decoder_ctor;
+        readonly "encoding" => text_decoder_encoding_get;
+        readonly "fatal" => text_decoder_fatal_get;
+        readonly "ignoreBOM" => text_decoder_ignore_bom_get;
         method "decode" => text_decoder_decode;
     }
 }

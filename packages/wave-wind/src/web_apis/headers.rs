@@ -10,11 +10,14 @@ use wind::host::HostHooks;
 use wind::value::{ObjectId, Value};
 use wind::vm::{Vm, get_element, get_property, is_callable, own_property_keys};
 
+use crate::binding_macros::IntoJs;
+use crate::idl::BindingContext;
+use crate::idl::types::HeadersIdl;
 use crate::state::{make_js_array, make_proto, type_error, with_state_mut};
 use crate::wind_interface;
 
 use super::helpers::{
-    arg, arg_string, array_len, bool_val, get_hidden, get_hidden_string, install_symbol_method,
+    arg, arg_string, array_len, get_hidden, get_hidden_string, install_symbol_method,
     is_array_value, make_iterator, new_object_with_proto, proto_of_global, set_hidden, str_value,
     this_obj, value_to_number, value_to_string,
 };
@@ -231,18 +234,127 @@ pub(super) fn headers_ctor(
     Ok(Value::from_object(obj))
 }
 
+struct HeadersBinding<'a> {
+    ctx: BindingContext<'a>,
+    this: Value,
+}
+
+impl<'a> HeadersBinding<'a> {
+    fn new(vm: &'a mut Vm, host: &'a mut dyn HostHooks<Vm>, this: Value) -> Self {
+        Self {
+            ctx: BindingContext::new(vm, host),
+            this,
+        }
+    }
+}
+
+fn set_header_entry(
+    pairs: Vec<(String, String)>,
+    name: &str,
+    value: &str,
+) -> Vec<(String, String)> {
+    let mut inserted = false;
+    let mut out = Vec::with_capacity(pairs.len() + 1);
+    for (k, v) in pairs {
+        if k == name {
+            if !inserted {
+                out.push((name.to_owned(), value.to_owned()));
+                inserted = true;
+            }
+        } else {
+            out.push((k, v));
+        }
+    }
+    if !inserted {
+        out.push((name.to_owned(), value.to_owned()));
+    }
+    out
+}
+
+#[allow(non_snake_case)]
+impl HeadersIdl for HeadersBinding<'_> {
+    fn append(&self, name: String, value: String) -> Result<(), JsError> {
+        let name = name.trim().to_ascii_lowercase();
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            let mut pairs = headers_entries(vm, host, obj)?;
+            pairs.push((name, value));
+            headers_store(vm, host, obj, &pairs)
+        })
+    }
+
+    fn delete(&self, name: String) -> Result<(), JsError> {
+        let name = name.trim().to_ascii_lowercase();
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            let mut pairs = headers_entries(vm, host, obj)?;
+            pairs.retain(|(k, _)| *k != name);
+            headers_store(vm, host, obj, &pairs)
+        })
+    }
+
+    fn get(&self, name: String) -> Result<Option<String>, JsError> {
+        let name = name.trim().to_ascii_lowercase();
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            let pairs = headers_entries(vm, host, obj)?;
+            let values: Vec<String> = pairs
+                .into_iter()
+                .filter(|(k, _)| *k == name)
+                .map(|(_, v)| v)
+                .collect();
+            if values.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(values.join(", ")))
+            }
+        })
+    }
+
+    fn getSetCookie(&self) -> Result<Vec<String>, JsError> {
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            let pairs = headers_entries(vm, host, obj)?;
+            Ok(pairs
+                .into_iter()
+                .filter(|(k, _)| k == "set-cookie")
+                .map(|(_, v)| v)
+                .collect())
+        })
+    }
+
+    fn has(&self, name: String) -> Result<bool, JsError> {
+        let name = name.trim().to_ascii_lowercase();
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            let pairs = headers_entries(vm, host, obj)?;
+            Ok(pairs.iter().any(|(k, _)| *k == name))
+        })
+    }
+
+    fn set(&self, name: String, value: String) -> Result<(), JsError> {
+        let name = name.trim().to_ascii_lowercase();
+        self.ctx.with(|vm, host| {
+            let obj = this_obj(self.this)?;
+            let pairs = headers_entries(vm, host, obj)?;
+            let out = set_header_entry(pairs, &name, &value);
+            headers_store(vm, host, obj, &out)
+        })
+    }
+}
+
 pub(super) fn headers_append(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
-    let name = arg_string(vm, host, args, 0)?.trim().to_ascii_lowercase();
+    let name = arg_string(vm, host, args, 0)?;
     let value = arg_string(vm, host, args, 1)?;
-    let mut pairs = headers_entries(vm, host, obj)?;
-    pairs.push((name, value));
-    headers_store(vm, host, obj, &pairs)?;
+    {
+        let binding = HeadersBinding::new(vm, host, this);
+        <HeadersBinding as HeadersIdl>::append(&binding, name, value)?;
+    }
     Ok(Value::UNDEFINED)
 }
 
@@ -252,11 +364,11 @@ pub(super) fn headers_delete(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
-    let name = arg_string(vm, host, args, 0)?.trim().to_ascii_lowercase();
-    let mut pairs = headers_entries(vm, host, obj)?;
-    pairs.retain(|(k, _)| *k != name);
-    headers_store(vm, host, obj, &pairs)?;
+    let name = arg_string(vm, host, args, 0)?;
+    {
+        let binding = HeadersBinding::new(vm, host, this);
+        <HeadersBinding as HeadersIdl>::delete(&binding, name)?;
+    }
     Ok(Value::UNDEFINED)
 }
 
@@ -266,20 +378,12 @@ pub(super) fn headers_get(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
-    let name = arg_string(vm, host, args, 0)?.trim().to_ascii_lowercase();
-    let pairs = headers_entries(vm, host, obj)?;
-    let values: Vec<String> = pairs
-        .into_iter()
-        .filter(|(k, _)| *k == name)
-        .map(|(_, v)| v)
-        .collect();
-    if values.is_empty() {
-        Ok(Value::NULL)
-    } else {
-        let joined = values.join(", ");
-        Ok(str_value(vm, &joined))
-    }
+    let name = arg_string(vm, host, args, 0)?;
+    let value = {
+        let binding = HeadersBinding::new(vm, host, this);
+        <HeadersBinding as HeadersIdl>::get(&binding, name)?
+    };
+    value.into_js(vm, host)
 }
 
 pub(super) fn headers_get_set_cookie(
@@ -288,14 +392,12 @@ pub(super) fn headers_get_set_cookie(
     this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
-    let pairs = headers_entries(vm, host, obj)?;
-    let values: Vec<Value> = pairs
-        .into_iter()
-        .filter(|(k, _)| k == "set-cookie")
-        .map(|(_, v)| str_value(vm, &v))
-        .collect();
-    Ok(make_js_array(vm, host, &values, None))
+    let values = {
+        let binding = HeadersBinding::new(vm, host, this);
+        <HeadersBinding as HeadersIdl>::getSetCookie(&binding)?
+    };
+    let items: Vec<Value> = values.iter().map(|v| str_value(vm, v)).collect();
+    Ok(make_js_array(vm, host, &items, None))
 }
 
 pub(super) fn headers_has(
@@ -304,10 +406,12 @@ pub(super) fn headers_has(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
-    let name = arg_string(vm, host, args, 0)?.trim().to_ascii_lowercase();
-    let pairs = headers_entries(vm, host, obj)?;
-    Ok(bool_val(pairs.iter().any(|(k, _)| *k == name)))
+    let name = arg_string(vm, host, args, 0)?;
+    let found = {
+        let binding = HeadersBinding::new(vm, host, this);
+        <HeadersBinding as HeadersIdl>::has(&binding, name)?
+    };
+    found.into_js(vm, host)
 }
 
 pub(super) fn headers_set(
@@ -316,26 +420,12 @@ pub(super) fn headers_set(
     this: Value,
     args: &[Value],
 ) -> Result<Value, JsError> {
-    let obj = this_obj(this)?;
-    let name = arg_string(vm, host, args, 0)?.trim().to_ascii_lowercase();
+    let name = arg_string(vm, host, args, 0)?;
     let value = arg_string(vm, host, args, 1)?;
-    let mut pairs = headers_entries(vm, host, obj)?;
-    let mut out = Vec::with_capacity(pairs.len() + 1);
-    let mut inserted = false;
-    for (k, v) in pairs.drain(..) {
-        if k == name {
-            if !inserted {
-                out.push((name.clone(), value.clone()));
-                inserted = true;
-            }
-        } else {
-            out.push((k, v));
-        }
+    {
+        let binding = HeadersBinding::new(vm, host, this);
+        <HeadersBinding as HeadersIdl>::set(&binding, name, value)?;
     }
-    if !inserted {
-        out.push((name, value));
-    }
-    headers_store(vm, host, obj, &out)?;
     Ok(Value::UNDEFINED)
 }
 

@@ -21,10 +21,10 @@ pub mod traits;
 pub mod web_apis;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use markup5ever::LocalName;
+use rustc_hash::FxHashSet;
 use url::Url;
 use wave_dom::{NodeId, NodeKind};
 use wind::error::JsError;
@@ -41,8 +41,14 @@ use crate::state::{
 };
 use crate::traits::{WaveCharacterData, WaveDocument, WaveElement, WaveNode};
 
+#[derive(Default)]
+struct ScriptState {
+    started: FxHashSet<u32>,
+    deferred: FxHashSet<u32>,
+}
+
 thread_local! {
-    static STARTED_SCRIPTS: RefCell<HashSet<u32>> = RefCell::new(HashSet::new());
+    static SCRIPT_STATE: RefCell<ScriptState> = RefCell::new(ScriptState::default());
     static LATE_INSTALL_FN: Cell<Option<LateInstallFn>> = const { Cell::new(None) };
 }
 
@@ -53,17 +59,33 @@ pub(crate) fn register_late_install(f: LateInstallFn) {
 }
 
 fn script_started(node: NodeId) -> bool {
-    STARTED_SCRIPTS.with(|set| set.borrow().contains(&node.raw()))
+    SCRIPT_STATE.with(|state| state.borrow().started.contains(&node.raw()))
+}
+
+fn script_deferred(node: NodeId) -> bool {
+    SCRIPT_STATE.with(|state| state.borrow().deferred.contains(&node.raw()))
 }
 
 pub(crate) fn mark_script_started(node: NodeId) {
-    STARTED_SCRIPTS.with(|set| {
-        set.borrow_mut().insert(node.raw());
+    SCRIPT_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.deferred.remove(&node.raw());
+        state.started.insert(node.raw());
+    });
+}
+
+fn mark_script_deferred(node: NodeId) {
+    SCRIPT_STATE.with(|state| {
+        state.borrow_mut().deferred.insert(node.raw());
     });
 }
 
 fn clear_started_scripts() {
-    STARTED_SCRIPTS.with(|set| set.borrow_mut().clear());
+    SCRIPT_STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        state.started.clear();
+        state.deferred.clear();
+    });
 }
 
 enum SyncScript {
@@ -129,42 +151,78 @@ fn sync_script_info(node: NodeId) -> SyncScript {
     })
 }
 
-fn collect_doc_order(
-    page: &crate::traits::WavePage,
-    node: NodeId,
-    step: &mut u32,
-    order: &mut HashMap<NodeId, u32>,
-) {
-    order.insert(node, *step);
-    *step = step.saturating_add(1);
-    for child in page.child_nodes(node) {
-        collect_doc_order(page, child, step, order);
+fn document_order_path(page: &crate::traits::WavePage, node: NodeId) -> Vec<u32> {
+    let mut path = Vec::new();
+    let mut cur = Some(node);
+    while let Some(id) = cur {
+        let mut index = 0u32;
+        let mut sibling = page.prev_sibling(id);
+        while let Some(prev) = sibling {
+            index = index.saturating_add(1);
+            sibling = page.prev_sibling(prev);
+        }
+        path.push(index);
+        cur = page.parent_node(id);
     }
+    path.reverse();
+    path
 }
 
 fn sort_scripts_document_order(batch: &mut [NodeId]) {
     if batch.len() < 2 {
         return;
     }
-    let root = with_state(|s| s.page.get_root_node(batch[0]));
-    let mut order = HashMap::new();
-    with_state(|s| {
-        let mut step = 0u32;
-        collect_doc_order(&s.page, root, &mut step, &mut order);
+    let mut keyed: Vec<(Vec<u32>, NodeId)> = with_state(|s| {
+        batch
+            .iter()
+            .map(|&node| (document_order_path(&s.page, node), node))
+            .collect()
     });
-    batch.sort_by_key(|node| order.get(node).copied().unwrap_or(u32::MAX));
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    for (slot, (_, node)) in batch.iter_mut().zip(keyed) {
+        *slot = node;
+    }
 }
 
 /// Executes inline post-connection `<script>` elements queued by DOM insertion operations.
 pub(crate) fn run_sync_scripts(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
-    let mut batch: Vec<NodeId> = with_state_mut(|s| std::mem::take(&mut s.pending_scripts));
-    if batch.is_empty() {
+    let (has_fresh, has_started) = SCRIPT_STATE.with(|state| {
+        let state = state.borrow();
+        with_state(|s| {
+            let mut has_fresh = false;
+            let mut has_started = false;
+            for node in &s.pending_scripts {
+                let raw = node.raw();
+                if state.started.contains(&raw) {
+                    has_started = true;
+                } else if !state.deferred.contains(&raw) {
+                    has_fresh = true;
+                }
+            }
+            (has_fresh, has_started)
+        })
+    });
+    if !has_fresh {
+        if has_started {
+            SCRIPT_STATE.with(|state| {
+                let state = state.borrow();
+                with_state_mut(|s| {
+                    s.pending_scripts
+                        .retain(|node| !state.started.contains(&node.raw()));
+                });
+            });
+        }
         return;
     }
+    let mut batch: Vec<NodeId> = with_state_mut(|s| std::mem::take(&mut s.pending_scripts));
     sort_scripts_document_order(&mut batch);
     let mut deferred: Vec<NodeId> = Vec::new();
     for node in batch {
         if script_started(node) {
+            continue;
+        }
+        if script_deferred(node) {
+            deferred.push(node);
             continue;
         }
         if !with_state(|s| s.page.is_connected(node)) {
@@ -183,7 +241,10 @@ pub(crate) fn run_sync_scripts(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
                     run_sync_scripts(vm, host);
                 }
             }
-            SyncScript::External => deferred.push(node),
+            SyncScript::External => {
+                mark_script_deferred(node);
+                deferred.push(node);
+            }
             SyncScript::Empty | SyncScript::Skip => {}
         }
     }
