@@ -55,13 +55,13 @@ fn atom_key_value_slow(vm: &mut Vm, atom: Atom, slot: usize) -> Value {
         vm.proto_cache.key_cache.fill(0);
         vm.proto_cache.key_cache_gc = gc;
     }
-    let id = if let Some(&id) = vm.heap.key_strings.get(&atom) {
+    let id = if let Some(id) = crate::heap::key_string(&vm.heap.key_strings, atom) {
         id
     } else {
         let text = vm.atoms.resolve(atom).unwrap_or("");
         let id = vm.heap.strings.intern_name(text);
         vm.heap.strings.remember_key(id, atom);
-        vm.heap.key_strings.insert(atom, id);
+        crate::heap::set_key_string(&mut vm.heap.key_strings, atom, id);
         id
     };
     if id.0 != 0 {

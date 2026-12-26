@@ -69,7 +69,8 @@ impl super::ShapeTable {
     #[cold]
     pub(crate) fn empty_placeholder() -> Self {
         Self {
-            shapes: Vec::new(),
+            hot: Vec::new(),
+            cold: Vec::new(),
             names: Vec::new(),
             symbols: hashbrown::HashSet::with_hasher(rustc_hash::FxBuildHasher),
             proto_epochs: [0; super::PROTO_EPOCH_BUCKETS],
@@ -109,9 +110,12 @@ impl super::ShapeTable {
         let Some(data) = self.shape(shape) else {
             return true;
         };
+        let Some(cold) = self.cold.get(shape.0 as usize) else {
+            return true;
+        };
         if data.prop_count >= super::MAX_SHAPE_PROPS
-            || data.computed_branches >= super::MAX_REPEATED_COMPUTED_BRANCHES
-            || self.shapes.len() >= super::MAX_TOTAL_SHAPES
+            || cold.computed_branches >= super::MAX_REPEATED_COMPUTED_BRANCHES
+            || self.hot.len() >= super::MAX_TOTAL_SHAPES
         {
             return false;
         }

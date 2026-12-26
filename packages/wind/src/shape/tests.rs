@@ -326,3 +326,48 @@ fn repeated_computed_keys_promote_past_sixteen_while_unique_stay_dict() {
     assert!(!table.admit_computed(s17, slow));
     assert!(table.admit_computed(s17, slow));
 }
+
+#[test]
+fn hot_cold_soa_keeps_shape_behavior_and_clone_parity() {
+    assert!(core::mem::size_of::<ShapeHot>() <= 20);
+    let mut table = ShapeTable::new();
+    let flags = PropertyFlags::DEFAULT;
+    let mut chain = vec![ShapeId::EMPTY];
+    for name in 1..=5u32 {
+        let parent = chain[chain.len() - 1];
+        chain.push(table.transition(parent, atom(name), flags));
+    }
+    let last = chain[chain.len() - 1];
+    let branch = table.transition(chain[4], atom(9), flags);
+    assert_eq!(table.hot.len(), table.cold.len());
+    assert_eq!(table.lookup(last, atom(3)).map(|slot| slot.offset), Some(2));
+    assert_eq!(table.transition(chain[4], atom(9), flags), branch);
+    assert_eq!(table.delete_property(last, atom(5)), chain[4]);
+    assert_eq!(table.delete_property(last, atom(3)), ShapeId::DICT);
+    let mut cloned = table.clone();
+    assert_eq!(cloned.hot.len(), cloned.cold.len());
+    assert_eq!(cloned.len(), table.len());
+    assert_eq!(
+        cloned.computed_branches_in_use(),
+        table.computed_branches_in_use()
+    );
+    for &id in &chain {
+        assert_eq!(
+            cloned.shape(id).map(Shape::prop_count),
+            table.shape(id).map(Shape::prop_count)
+        );
+        assert_eq!(
+            cloned.shape(id).map(Shape::parent),
+            table.shape(id).map(Shape::parent)
+        );
+        assert_eq!(
+            cloned.shape(id).map(Shape::last_atom),
+            table.shape(id).map(Shape::last_atom)
+        );
+        for name in 1..=5u32 {
+            assert_eq!(cloned.lookup(id, atom(name)), table.lookup(id, atom(name)));
+        }
+    }
+    assert_eq!(cloned.transition(chain[4], atom(9), flags), branch);
+    assert_eq!(cloned.delete_property(last, atom(5)), chain[4]);
+}

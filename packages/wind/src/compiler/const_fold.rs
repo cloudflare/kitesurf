@@ -7,7 +7,7 @@
 use crate::builtins::number_ops::to_int32;
 use crate::atom::Atom;
 use crate::compiler::bytecode::{Opcode, PrimKind};
-use crate::compiler::emit::Compiler;
+use crate::compiler::emit::{Compiler, const_reg, set_const_reg};
 use crate::compiler::scope::BindingKind;
 use crate::error::Span;
 use crate::parser::PError as JsError;
@@ -141,7 +141,7 @@ impl<'a> Compiler<'a> {
                 return self
                     .funcs
                     .get(owner)
-                    .and_then(|ctx| ctx.const_regs.get(&binding.reg).copied());
+                    .and_then(|ctx| const_reg(&ctx.const_regs, binding.reg));
             }
             func = self.funcs.get(func)?.parent?;
         }
@@ -185,7 +185,7 @@ impl<'a> Compiler<'a> {
                     && !binding.global
                     && binding.wide_slot.is_none()
                 {
-                    self.funcs[owner].const_regs.insert(binding.reg, value);
+                    set_const_reg(&mut self.funcs[owner].const_regs, binding.reg, value);
                     self.invalidate_snapshot(owner);
                 }
             }

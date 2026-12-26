@@ -138,13 +138,13 @@ fn fast_atom_key(heap: &mut Heap, atoms: &AtomTable, atom: Atom) -> Value {
     if let Some(id) = atom.static_text() {
         return Value::from_string(id);
     }
-    if let Some(&id) = heap.key_strings.get(&atom) {
+    if let Some(id) = crate::heap::key_string(&heap.key_strings, atom) {
         return Value::from_string(id);
     }
     let text = atoms.resolve(atom).unwrap_or("");
     let id = heap.strings.intern_name(text);
     heap.strings.remember_key(id, atom);
-    heap.key_strings.insert(atom, id);
+    crate::heap::set_key_string(&mut heap.key_strings, atom, id);
     Value::from_string(id)
 }
 

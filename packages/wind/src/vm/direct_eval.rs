@@ -42,7 +42,7 @@ fn lexical_marker(atom: Atom) -> Atom {
 
 #[optimize(size)]
 pub(super) fn is_lexical_global(vm: &Vm, atom: Atom) -> bool {
-    vm.global_index.contains_key(&lexical_marker(atom))
+    vm.global_index.contains(lexical_marker(atom))
 }
 
 #[optimize(size)]

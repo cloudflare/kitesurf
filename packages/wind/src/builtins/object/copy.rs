@@ -5,7 +5,6 @@
 //! `Object.keys`, `values`, `entries` and `assign`. A plain object is listed at once, and the
 //! general path looks every key up again, because a getter or a proxy can change what follows.
 
-use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::atom::{Atom, AtomTable};
@@ -84,27 +83,27 @@ pub(crate) fn copy_cached_keys(vm: &mut Vm, id: ObjectId) -> Value {
 #[inline(never)]
 fn intern_dict_key_id(
     strings: &mut StringArena,
-    key_strings: &mut FxHashMap<Atom, StringId>,
+    key_strings: &mut Vec<StringId>,
     atom: Atom,
     text: &str,
 ) -> StringId {
     let id = strings.intern_name(text);
     strings.remember_key(id, atom);
-    key_strings.insert(atom, id);
+    crate::heap::set_key_string(key_strings, atom, id);
     id
 }
 
 #[inline(always)]
 fn resolve_dict_key_id(
     strings: &mut StringArena,
-    key_strings: &mut FxHashMap<Atom, StringId>,
+    key_strings: &mut Vec<StringId>,
     atom: Atom,
     text: &str,
 ) -> StringId {
     if let Some(static_id) = atom.static_text() {
         return static_id;
     }
-    if let Some(&cached) = key_strings.get(&atom) {
+    if let Some(cached) = crate::heap::key_string(key_strings, atom) {
         return cached;
     }
     intern_dict_key_id(strings, key_strings, atom, text)

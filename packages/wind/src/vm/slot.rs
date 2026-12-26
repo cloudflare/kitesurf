@@ -207,7 +207,7 @@ fn empty_placeholder() -> Vm {
         global_object: None,
         symbol_registry: None,
         globals: Vec::new(),
-        global_index: FxHashMap::default(),
+        global_index: super::GlobalIndex::default(),
         hidden_globals: FxHashMap::default(),
         source_tables: Default::default(),
         installing_builtins: false,

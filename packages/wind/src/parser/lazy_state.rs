@@ -172,7 +172,7 @@ impl<'a> Parser<'a> {
             floor,
             initial_safe,
             labels: Vec::new(),
-            label_names: FxHashSet::default(),
+            label_names: SmallVec::new(),
             mentions_arguments: false,
             mentions_new_target: false,
             mentions_super: false,

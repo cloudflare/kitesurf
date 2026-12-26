@@ -31,6 +31,21 @@ mod shared;
 mod tables;
 pub(crate) use tables::{CompilerScratch, FuncStack, ScratchSlot};
 
+/// Returns the constant value in `regs` for register `reg`.
+pub(crate) fn const_reg(regs: &[(u8, Value)], reg: u8) -> Option<Value> {
+    regs.binary_search_by_key(&reg, |&(r, _)| r)
+        .ok()
+        .map(|i| regs[i].1)
+}
+
+/// Stores `value` as the constant in `regs` for register `reg`, keeping `regs` sorted.
+pub(crate) fn set_const_reg(regs: &mut Vec<(u8, Value)>, reg: u8, value: Value) {
+    match regs.binary_search_by_key(&reg, |&(r, _)| r) {
+        Ok(i) => regs[i].1 = value,
+        Err(i) => regs.insert(i, (reg, value)),
+    }
+}
+
 /// Registers that an instruction can name. The last index stays free, because some operands use
 /// it to say that there is no register.
 pub(crate) const MAX_LOCAL_REG: u16 = 255;
@@ -153,7 +168,7 @@ pub(crate) struct FuncCtx {
     /// Incremented each time a binding of this function is captured by a child chunk.
     pub capture_events: u32,
     /// Leading immutable primitive constants keyed by local register.
-    pub const_regs: FxHashMap<u8, Value>,
+    pub const_regs: Vec<(u8, Value)>,
     pub const_scan_done: bool,
     /// Compiles a class field initializer or static block, or an arrow inside one.
     pub class_init: bool,
@@ -233,7 +248,7 @@ impl FuncCtx {
             break_stack: SmallVec::new(),
             break_depths: SmallVec::new(),
             capture_events: 0,
-            const_regs: FxHashMap::default(),
+            const_regs: Vec::new(),
             const_scan_done: false,
             class_init: false,
             super_call: false,

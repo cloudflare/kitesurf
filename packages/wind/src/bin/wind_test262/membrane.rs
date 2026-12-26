@@ -15,7 +15,8 @@ use wind::module::runtime::take_thrown_value;
 use wind::realm::Intrinsics;
 use wind::value::{ObjectId, Value};
 use wind::vm::{
-    GlobalBinding, NativeFnPtr, Vm, define_own_property, get_own_property_desc, own_property_keys,
+    GlobalBinding, GlobalIndex, NativeFnPtr, Vm, define_own_property, get_own_property_desc,
+    own_property_keys,
 };
 use wind::Atom;
 
@@ -25,11 +26,11 @@ use crate::realms::{
 
 #[rustfmt::skip]
 #[derive(Default)]
-pub(crate) struct RealmState { pub(crate) intrinsics: Intrinsics, globals: Vec<GlobalBinding>, global_index: FxHashMap<Atom, u32>, pub(crate) global_object: Option<ObjectId>, pub(crate) hidden_globals: FxHashMap<Atom, Value> }
+pub(crate) struct RealmState { pub(crate) intrinsics: Intrinsics, globals: Vec<GlobalBinding>, global_index: GlobalIndex, pub(crate) global_object: Option<ObjectId>, pub(crate) hidden_globals: FxHashMap<Atom, Value> }
 #[rustfmt::skip]
 impl RealmState {
-    pub(crate) fn binding(&self, atom: Atom) -> Option<GlobalBinding> { self.global_index.get(&atom).and_then(|slot| self.globals.get(*slot as usize).copied()).or_else(|| self.hidden_globals.get(&atom).map(|&value| GlobalBinding::new(atom, value, true))) }
-    pub(crate) fn declare(&mut self, atom: Atom, value: Value) { if let Some(&slot) = self.global_index.get(&atom) { let b = &mut self.globals[slot as usize]; b.value = value; b.defined = true; return; } self.globals.push(GlobalBinding::new(atom, value, true)); self.global_index.insert(atom, (self.globals.len() - 1) as u32); }
+    pub(crate) fn binding(&self, atom: Atom) -> Option<GlobalBinding> { self.global_index.get(atom).and_then(|slot| self.globals.get(slot as usize).copied()).or_else(|| self.hidden_globals.get(&atom).map(|&value| GlobalBinding::new(atom, value, true))) }
+    pub(crate) fn declare(&mut self, atom: Atom, value: Value) { if let Some(slot) = self.global_index.get(atom) { let b = &mut self.globals[slot as usize]; b.value = value; b.defined = true; return; } self.globals.push(GlobalBinding::new(atom, value, true)); self.global_index.insert(atom, (self.globals.len() - 1) as u32); }
 }
 /// The form in which other realms know a function. An `in_place` wrapper has also replaced it
 /// where its own realm finds it, so that realm has to be given the wrapper as well.

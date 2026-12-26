@@ -33,7 +33,7 @@ impl Heap {
             pages: super::pages::Pages::default(),
             allocs_since_gc: [0; super::SLAB_CLASSES],
             strings: crate::string::StringArena::empty_placeholder(),
-            key_strings: rustc_hash::FxHashMap::default(),
+            key_strings: Vec::new(),
             shapes: crate::shape::ShapeTable::empty_placeholder(),
             symbols: super::Arena::empty_placeholder(),
             bigints: super::Arena::empty_placeholder(),

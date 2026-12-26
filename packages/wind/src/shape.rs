@@ -16,6 +16,9 @@ mod dict;
 pub use dict::{DictEntry, DictObject};
 mod flags;
 pub use flags::{PropSlot, PropertyFlags, inline_slot_count, pool_for_prop_count};
+mod soa;
+pub use soa::{Shape, ShapeHot};
+use soa::ShapeCold;
 
 impl ShapeId {
     /// Empty ordinary object with no own properties.
@@ -120,93 +123,14 @@ const SHAPE_ALL_PLAIN_DATA: u8 = 1 << 3;
 const SHAPE_HAS_TO_PRIMITIVE: u8 = 1 << 4;
 const SHAPE_HAS_SYMBOL: u8 = 1 << 5;
 
-/// One node of the hidden-class transition tree.
-#[derive(Debug)]
-pub struct Shape {
-    parent: Option<ShapeId>,
-    atom: Atom,
-    slot: PropSlot,
-    flags: u8,
-    prop_count: u16,
-    computed_branches: u16,
-    transitions: Transitions,
-    lookup: Option<Box<ShapeLookup>>,
-}
-
-/// Cloned out of line so `Heap::clone` does not inline shape transition and lookup loops.
-/// Keeping those loops separate stops snapshot cloning from exhausting V8's tiering budget.
-impl Clone for Shape {
-    #[inline(never)]
-    fn clone(&self) -> Self {
-        let Self {
-            parent,
-            atom,
-            slot,
-            flags,
-            prop_count,
-            computed_branches,
-            transitions,
-            lookup,
-        } = self;
-        Self {
-            parent: *parent,
-            atom: *atom,
-            slot: *slot,
-            flags: *flags,
-            prop_count: *prop_count,
-            computed_branches: *computed_branches,
-            transitions: transitions.clone(),
-            lookup: lookup.clone(),
-        }
-    }
-}
-
-impl Shape {
-    fn reserved() -> Self {
-        Self {
-            parent: None,
-            atom: Atom::INVALID,
-            slot: PropSlot {
-                offset: 0,
-                flags: PropertyFlags::NONE,
-            },
-            flags: SHAPE_ALL_CONFIGURABLE | SHAPE_ALL_PLAIN_DATA,
-            prop_count: 0,
-            computed_branches: 0,
-            transitions: Transitions::None,
-            lookup: None,
-        }
-    }
-
-    /// Returns the parent shape this shape transitions from.
-    #[inline]
-    pub fn parent(&self) -> Option<ShapeId> {
-        self.parent
-    }
-
-    /// Returns the atom added by this transition.
-    #[inline]
-    pub fn last_atom(&self) -> Atom {
-        self.atom
-    }
-
-    /// Returns the slot added by this transition.
-    #[inline]
-    pub fn last_slot(&self) -> PropSlot {
-        self.slot
-    }
-
-    /// Returns the number of own properties described by this shape.
-    #[inline]
-    pub fn prop_count(&self) -> u16 {
-        self.prop_count
-    }
-}
+const HOT_SLOT: usize = core::mem::size_of::<ShapeHot>();
+const COLD_SLOT: usize = core::mem::size_of::<ShapeCold>();
 
 /// Shape transition tree, cached lookup maps, and prototype-epoch buckets.
 #[derive(Clone, Debug)]
 pub struct ShapeTable {
-    shapes: Vec<Shape>,
+    hot: Vec<ShapeHot>,
+    cold: Vec<ShapeCold>,
     names: Vec<HashMap<Atom, PropSlot, FxBuildHasher>>,
     /// The symbols that name a property in any shape. They live as long as the shapes do, which
     /// is forever: another symbol with the id of a freed one would find its property.
@@ -238,12 +162,15 @@ impl Default for ShapeTable {
 impl ShapeTable {
     /// Creates a shape table preloaded with the six reserved sentinel shapes.
     pub fn new() -> Self {
-        let mut shapes = Vec::with_capacity(64);
+        let mut hot = Vec::with_capacity(64);
+        let mut cold = Vec::with_capacity(64);
         for _ in 0..ShapeId::FIRST_DYNAMIC {
-            shapes.push(Shape::reserved());
+            hot.push(ShapeHot::reserved());
+            cold.push(ShapeCold::reserved());
         }
         Self {
-            shapes,
+            hot,
+            cold,
             names: Vec::new(),
             symbols: HashSet::default(),
             proto_epochs: [0; PROTO_EPOCH_BUCKETS],
@@ -262,7 +189,7 @@ impl ShapeTable {
     /// Returns a shape by id.
     #[inline]
     pub fn shape(&self, id: ShapeId) -> Option<&Shape> {
-        self.shapes.get(id.0 as usize)
+        self.hot.get(id.0 as usize)
     }
 
     /// Returns `true` when every property described by `shape` is configurable.
@@ -277,7 +204,7 @@ impl ShapeTable {
     /// Missing shapes are treated as dirty so callers take the general lookup path.
     #[inline(always)]
     pub(crate) fn has_to_string_tag(&self, shape: ShapeId) -> bool {
-        self.shapes
+        self.hot
             .get(shape.0 as usize)
             .is_none_or(|s| s.flags & SHAPE_HAS_TO_STRING_TAG != 0)
     }
@@ -286,7 +213,7 @@ impl ShapeTable {
     /// Missing shapes are treated as dirty so callers take the general lookup path.
     #[inline(always)]
     pub(crate) fn has_to_string_tag_or_callee(&self, shape: ShapeId) -> bool {
-        self.shapes
+        self.hot
             .get(shape.0 as usize)
             .is_none_or(|s| s.flags & (SHAPE_HAS_TO_STRING_TAG | SHAPE_HAS_CALLEE) != 0)
     }
@@ -296,7 +223,7 @@ impl ShapeTable {
     #[inline(always)]
     pub(crate) fn has_custom_to_primitive(&self, shape: ShapeId) -> bool {
         const MASK: u8 = SHAPE_HAS_TO_PRIMITIVE | SHAPE_HAS_TO_STRING_TAG | SHAPE_HAS_CALLEE;
-        self.shapes
+        self.hot
             .get(shape.0 as usize)
             .is_none_or(|s| s.flags & MASK != 0)
     }
@@ -305,7 +232,7 @@ impl ShapeTable {
     /// Missing shapes return `true` so callers take the general listing path.
     #[inline(always)]
     pub(crate) fn has_symbol(&self, shape: ShapeId) -> bool {
-        self.shapes
+        self.hot
             .get(shape.0 as usize)
             .is_none_or(|s| s.flags & SHAPE_HAS_SYMBOL != 0)
     }
@@ -317,20 +244,20 @@ impl ShapeTable {
         if !shape.is_dynamic() {
             return None;
         }
-        let node = self.shapes.get(shape.0 as usize)?;
+        let node = self.hot.get(shape.0 as usize)?;
         (node.flags & SHAPE_ALL_PLAIN_DATA != 0).then_some(node.prop_count)
     }
 
     /// Returns the number of shapes including reserved sentinels.
     #[inline]
     pub fn len(&self) -> usize {
-        self.shapes.len()
+        self.hot.len()
     }
 
     /// Returns `true` when only reserved shapes exist.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.shapes.len() <= ShapeId::FIRST_DYNAMIC as usize
+        self.hot.len() <= ShapeId::FIRST_DYNAMIC as usize
     }
 
     /// Returns the memory held by the shape table, leaving out fixed reserved capacity until a
@@ -338,10 +265,11 @@ impl ShapeTable {
     #[inline(always)]
     pub fn held_bytes(&self) -> usize {
         let reserved = ShapeId::FIRST_DYNAMIC as usize;
-        if self.shapes.len() <= reserved {
+        if self.hot.len() <= reserved {
             return 0;
         }
-        let shapes = (self.shapes.capacity() - reserved) * core::mem::size_of::<Shape>();
+        let shapes = self.hot.capacity().saturating_sub(reserved) * HOT_SLOT
+            + self.cold.capacity().saturating_sub(reserved) * COLD_SLOT;
         let name_map = core::mem::size_of::<HashMap<Atom, PropSlot, FxBuildHasher>>();
         shapes
             + self.names.capacity() * name_map
@@ -356,9 +284,9 @@ impl ShapeTable {
 
     /// Visits every atom referenced by the shape tree.
     pub(crate) fn for_each_atom(&self, mut f: impl FnMut(Atom)) {
-        for shape in &self.shapes {
-            f(shape.atom);
-            match &shape.transitions {
+        for (hot, cold) in self.hot.iter().zip(&self.cold) {
+            f(hot.atom);
+            match &cold.transitions {
                 Transitions::None => {}
                 Transitions::Single { atom, .. } => f(*atom),
                 Transitions::Table(table) => {
@@ -376,8 +304,8 @@ impl ShapeTable {
         atom: Atom,
         flags: PropertyFlags,
     ) -> Option<ShapeId> {
-        let shape = self.shapes.get(parent.0 as usize)?;
-        match &shape.transitions {
+        let cold = self.cold.get(parent.0 as usize)?;
+        match &cold.transitions {
             Transitions::None => None,
             Transitions::Single {
                 atom: existing_atom,
@@ -402,10 +330,10 @@ impl ShapeTable {
         next: ShapeId,
     ) {
         let mut extra = 0usize;
-        if let Some(shape) = self.shapes.get_mut(parent.0 as usize) {
-            match &mut shape.transitions {
+        if let Some(cold) = self.cold.get_mut(parent.0 as usize) {
+            match &mut cold.transitions {
                 Transitions::None => {
-                    shape.transitions = Transitions::Single { atom, flags, next };
+                    cold.transitions = Transitions::Single { atom, flags, next };
                 }
                 Transitions::Single {
                     atom: old_atom,
@@ -418,7 +346,7 @@ impl ShapeTable {
                     let entry = core::mem::size_of::<((Atom, u8), ShapeId)>() + 1;
                     extra += core::mem::size_of::<HashMap<(Atom, u8), ShapeId, FxBuildHasher>>()
                         + table.capacity() * entry;
-                    shape.transitions = Transitions::Table(Box::new(table));
+                    cold.transitions = Transitions::Table(Box::new(table));
                 }
                 Transitions::Table(table) => {
                     let before = table.capacity();
@@ -438,7 +366,11 @@ impl ShapeTable {
         slot: PropSlot,
         prop_count: u16,
     ) -> (Box<ShapeLookup>, usize) {
-        let shared = match self.shape(parent).and_then(|shape| shape.lookup.as_deref()) {
+        let shared = match self
+            .cold
+            .get(parent.0 as usize)
+            .and_then(|cold| cold.lookup.as_deref())
+        {
             Some(ShapeLookup::Shared(index)) => Some(*index),
             _ => None,
         };
@@ -458,7 +390,7 @@ impl ShapeTable {
         let mut entries = Vec::with_capacity(usize::from(prop_count));
         let mut cursor = parent;
         while cursor.is_dynamic() {
-            let Some(shape) = self.shapes.get(cursor.0 as usize) else {
+            let Some(shape) = self.hot.get(cursor.0 as usize) else {
                 break;
             };
             entries.push((shape.atom, shape.slot));
@@ -489,7 +421,7 @@ impl ShapeTable {
         if let Some(next) = self.find_transition(parent, atom, flags) {
             return next;
         }
-        match self.shapes.get(parent.0 as usize) {
+        match self.hot.get(parent.0 as usize) {
             Some(shape) if shape.prop_count < MAX_SHAPE_PROPS => {
                 self.add_transition(parent, shape.prop_count, atom, flags)
             }
@@ -511,7 +443,7 @@ impl ShapeTable {
         let count = self
             .shape(parent)
             .map_or(MAX_NAMED_SHAPE_PROPS, |shape| shape.prop_count);
-        if self.shapes.len() < MAX_TOTAL_SHAPES
+        if self.hot.len() < MAX_TOTAL_SHAPES
             && count < MAX_NAMED_SHAPE_PROPS
             && self.lookup(parent, atom).is_none()
             && self.find_transition(parent, atom, flags).is_none()
@@ -535,7 +467,7 @@ impl ShapeTable {
         let count = self
             .shape(parent)
             .map_or(MAX_NAMED_SHAPE_PROPS, |shape| shape.prop_count);
-        if self.shapes.len() < MAX_TOTAL_SHAPES
+        if self.hot.len() < MAX_TOTAL_SHAPES
             && count < MAX_NAMED_SHAPE_PROPS
             && self.lookup(parent, atom).is_none()
         {
@@ -546,8 +478,8 @@ impl ShapeTable {
 
     #[cfg(test)]
     pub(crate) fn computed_branches_in_use(&self) -> usize {
-        let used = |shape: &Shape| usize::from(shape.computed_branches);
-        self.shapes.iter().map(used).sum()
+        let used = |cold: &ShapeCold| usize::from(cold.computed_branches);
+        self.cold.iter().map(used).sum()
     }
 
     /// Whether an object with `shape` that gets the computed key `atom` should keep a shape. It
@@ -577,9 +509,12 @@ impl ShapeTable {
         if shape.prop_count < computed_limit(atom) {
             return self.transition_bounded(parent, atom, flags);
         }
+        let Some(cold) = self.cold.get(parent.0 as usize) else {
+            return ShapeId::DICT;
+        };
         if shape.prop_count >= MAX_SHAPE_PROPS
-            || shape.computed_branches >= MAX_REPEATED_COMPUTED_BRANCHES
-            || self.shapes.len() >= MAX_TOTAL_SHAPES
+            || cold.computed_branches >= MAX_REPEATED_COMPUTED_BRANCHES
+            || self.hot.len() >= MAX_TOTAL_SHAPES
             || !self.confirm_computed(parent, atom)
         {
             return ShapeId::DICT;
@@ -597,21 +532,24 @@ impl ShapeTable {
         if let Some(next) = self.find_transition(parent, atom, flags) {
             return next;
         }
-        let total = self.shapes.len();
-        let Some(shape) = self.shapes.get_mut(parent.0 as usize) else {
+        let total = self.hot.len();
+        let Some(shape) = self.hot.get(parent.0 as usize) else {
             return ShapeId::DICT;
         };
         let offset = shape.prop_count;
+        let Some(cold) = self.cold.get_mut(parent.0 as usize) else {
+            return ShapeId::DICT;
+        };
         if matches!(
             parent,
             ShapeId::DICT | ShapeId::HOST_OBJ | ShapeId::HOST_FN | ShapeId::PROXY
         ) || offset >= MAX_SHAPE_PROPS
-            || shape.computed_branches >= MAX_COMPUTED_BRANCHES
+            || cold.computed_branches >= MAX_COMPUTED_BRANCHES
             || total >= MAX_TOTAL_SHAPES
         {
             return ShapeId::DICT;
         }
-        shape.computed_branches += 1;
+        cold.computed_branches += 1;
         self.add_transition(parent, offset, atom, flags)
     }
 
@@ -643,7 +581,7 @@ impl ShapeTable {
                 Some(known) => known,
                 None if may_create
                     && self.shapes_for_deletes > 0
-                    && self.shapes.len() < MAX_TOTAL_SHAPES =>
+                    && self.hot.len() < MAX_TOTAL_SHAPES =>
                 {
                     self.shapes_for_deletes -= 1;
                     self.transition(next, atom, flags)
@@ -663,19 +601,21 @@ impl ShapeTable {
     /// Reports an imminent `shapes` growth at or above 256 KiB so `Heap::cells` can make room
     /// below itself when an object page opens before the table doubles.
     pub(crate) fn imminent_growth(&self) -> Option<(usize, usize, usize)> {
-        let cap = self.shapes.capacity();
-        let slot = core::mem::size_of::<Shape>();
-        let old_bytes = cap.saturating_mul(slot);
+        let hot_cap = self.hot.capacity();
+        let cold_cap = self.cold.capacity();
+        let old_bytes = hot_cap.saturating_mul(HOT_SLOT) + cold_cap.saturating_mul(COLD_SLOT);
         if old_bytes < 128 * 1024 {
             return None;
         }
-        let free_bytes = (cap - self.shapes.len()).saturating_mul(slot);
+        let free_bytes = (hot_cap - self.hot.len()).saturating_mul(HOT_SLOT)
+            + (cold_cap - self.cold.len()).saturating_mul(COLD_SLOT);
         let lookahead = (old_bytes / 8).min(256 * 1024);
         if free_bytes > lookahead {
             return None;
         }
-        let new_bytes = cap.max(4).saturating_mul(2).saturating_mul(slot);
-        let ptr = (self.shapes.as_ptr() as usize) | usize::from(free_bytes <= lookahead / 4);
+        let new_bytes = hot_cap.max(4).saturating_mul(2).saturating_mul(HOT_SLOT)
+            + cold_cap.max(4).saturating_mul(2).saturating_mul(COLD_SLOT);
+        let ptr = (self.hot.as_ptr() as usize) | usize::from(free_bytes <= lookahead / 4);
         (new_bytes >= 256 * 1024).then_some((ptr, old_bytes, new_bytes))
     }
 
@@ -683,11 +623,11 @@ impl ShapeTable {
     /// Callers check this before transitions that can happen without opening an object page.
     #[inline(always)]
     pub(crate) fn at_capacity_for_room(&self) -> bool {
-        self.shapes.len() == self.shapes.capacity()
-            && self
-                .shapes
-                .capacity()
-                .saturating_mul(core::mem::size_of::<Shape>())
+        let at_capacity =
+            self.hot.len() == self.hot.capacity() || self.cold.len() == self.cold.capacity();
+        at_capacity
+            && self.hot.capacity().saturating_mul(HOT_SLOT)
+                + self.cold.capacity().saturating_mul(COLD_SLOT)
                 >= 128 * 1024
     }
 
@@ -696,11 +636,12 @@ impl ShapeTable {
     #[cold]
     #[inline(never)]
     pub(crate) fn exact_growth_request(&self) -> Option<(usize, usize, usize)> {
-        let cap = self.shapes.capacity();
-        let slot = core::mem::size_of::<Shape>();
-        let old_bytes = cap.saturating_mul(slot);
-        let new_bytes = cap.max(4).saturating_mul(2).saturating_mul(slot);
-        (new_bytes >= 256 * 1024).then_some((self.shapes.as_ptr() as usize, old_bytes, new_bytes))
+        let hot_cap = self.hot.capacity();
+        let cold_cap = self.cold.capacity();
+        let old_bytes = hot_cap.saturating_mul(HOT_SLOT) + cold_cap.saturating_mul(COLD_SLOT);
+        let new_bytes = hot_cap.max(4).saturating_mul(2).saturating_mul(HOT_SLOT)
+            + cold_cap.max(4).saturating_mul(2).saturating_mul(COLD_SLOT);
+        (new_bytes >= 256 * 1024).then_some((self.hot.as_ptr() as usize, old_bytes, new_bytes))
     }
 
     fn add_transition(
@@ -750,13 +691,15 @@ impl ShapeTable {
         {
             flags_byte |= SHAPE_HAS_SYMBOL;
         }
-        let id = ShapeId(self.shapes.len() as u32);
-        self.shapes.push(Shape {
+        let id = ShapeId(self.hot.len() as u32);
+        self.hot.push(ShapeHot {
             parent: Some(parent),
             atom,
             slot,
-            flags: flags_byte,
             prop_count,
+            flags: flags_byte,
+        });
+        self.cold.push(ShapeCold {
             computed_branches: 0,
             transitions: Transitions::None,
             lookup,
@@ -775,8 +718,9 @@ impl ShapeTable {
     /// Looks up an own-property slot in `shape`.
     #[inline]
     pub fn lookup(&self, shape: ShapeId, atom: Atom) -> Option<PropSlot> {
-        let data = self.shapes.get(shape.0 as usize)?;
-        if let Some(lookup) = &data.lookup {
+        let data = self.hot.get(shape.0 as usize)?;
+        let cold = self.cold.get(shape.0 as usize)?;
+        if let Some(lookup) = &cold.lookup {
             return match &**lookup {
                 ShapeLookup::Flat(entries) => {
                     for &(key, slot) in entries.iter() {
@@ -794,7 +738,7 @@ impl ShapeTable {
         }
         let mut cursor = shape;
         while cursor.is_dynamic() {
-            let Some(current) = self.shapes.get(cursor.0 as usize) else {
+            let Some(current) = self.hot.get(cursor.0 as usize) else {
                 break;
             };
             if current.atom == atom {
@@ -824,7 +768,7 @@ impl ShapeTable {
             let flags = change(atom, old);
             next = match self.find_transition(next, atom, flags) {
                 Some(known) => known,
-                None if self.shapes.len() >= MAX_TOTAL_SHAPES => return None,
+                None if self.hot.len() >= MAX_TOTAL_SHAPES => return None,
                 None => self.transition(next, atom, flags),
             };
             if next == ShapeId::DICT {
@@ -836,7 +780,7 @@ impl ShapeTable {
 
     /// Returns the shape after deleting `atom`, falling back to `DICT` unless it is the last prop.
     pub fn delete_property(&mut self, shape: ShapeId, atom: Atom) -> ShapeId {
-        let Some(shape_data) = self.shapes.get(shape.0 as usize) else {
+        let Some(shape_data) = self.hot.get(shape.0 as usize) else {
             return ShapeId::DICT;
         };
         let last_atom = shape_data.atom;

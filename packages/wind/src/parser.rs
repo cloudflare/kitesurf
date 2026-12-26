@@ -33,6 +33,7 @@ pub(crate) use lazy_state::{
 };
 use lexer::{Kw, Lexer, LexerState, Punct, Token, TokenKind};
 use rustc_hash::FxHashSet;
+use smallvec::SmallVec;
 use stmt::FunctionSpec;
 
 /// Base of a private-use range that carries lone surrogates through parser input.
@@ -192,7 +193,7 @@ pub(crate) struct SavedContext {
     strict: bool,
     ctx: FuncContext,
     labels: Vec<(Atom, bool)>,
-    label_names: FxHashSet<Atom>,
+    label_names: SmallVec<[Atom; 4]>,
     allow_in: bool,
     module_top_level: bool,
     mentions_arguments: bool,
@@ -245,7 +246,7 @@ pub(crate) struct Parser<'a> {
     pub(crate) floor: u32,
     pub(crate) initial_safe: u32,
     pub(crate) labels: Vec<(Atom, bool)>,
-    pub(crate) label_names: FxHashSet<Atom>,
+    pub(crate) label_names: SmallVec<[Atom; 4]>,
     pub(crate) mentions_arguments: bool,
     pub(crate) mentions_new_target: bool,
     pub(crate) mentions_super: bool,
@@ -646,7 +647,7 @@ impl<'a> Parser<'a> {
     fn snapshot(
         &self,
         labels: Vec<(Atom, bool)>,
-        label_names: FxHashSet<Atom>,
+        label_names: SmallVec<[Atom; 4]>,
         inner_is_arrow: bool,
     ) -> SavedContext {
         let (lazy_scopes_len, lazy_refs_len, lazy_declared_len, lazy_vars_len, lazy_top_flags) =

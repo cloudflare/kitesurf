@@ -43,7 +43,7 @@ pub(crate) use exception::{caught_value, thrown_error};
 mod fast_ops;
 mod frame;
 mod global_cache;
-pub use global_cache::GlobalBinding;
+pub use global_cache::{GlobalBinding, GlobalIndex};
 mod host_class;
 mod host_roots;
 pub use host_roots::HostRoots;
@@ -386,7 +386,7 @@ pub struct Vm {
     pub global_object: Option<ObjectId>,
     pub(crate) symbol_registry: Option<ObjectId>,
     pub globals: Vec<GlobalBinding>,
-    pub global_index: FxHashMap<Atom, u32>,
+    pub global_index: GlobalIndex,
     /// Engine-internal globals (`__ks*`) are kept out of the global object and page lookup.
     pub(crate) hidden_globals: FxHashMap<Atom, Value>,
     pub(crate) source_tables: crate::builtins::error::stack::SourceTables,
@@ -484,7 +484,7 @@ impl Vm {
             global_object: None,
             symbol_registry: None,
             globals: Vec::new(),
-            global_index: FxHashMap::default(),
+            global_index: GlobalIndex::default(),
             hidden_globals: FxHashMap::default(),
             source_tables: Default::default(),
             installing_builtins: false,
@@ -820,7 +820,7 @@ impl Vm {
 
     /// Looks up a global binding by atom.
     pub fn global_binding(&self, atom: Atom) -> Option<GlobalBinding> {
-        if let Some(&slot) = self.global_index.get(&atom)
+        if let Some(slot) = self.global_index.get(atom)
             && let Some(binding) = self.globals.get(slot as usize)
         {
             return Some(*binding);

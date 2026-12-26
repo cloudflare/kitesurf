@@ -945,7 +945,7 @@ fn snapshot_bytes(
         }
         bytes += parent.dynamic_scopes.capacity() * 16
             + parent.eval.eval_vars.capacity() * 4
-            + parent.const_regs.capacity() * 16;
+            + parent.const_regs.capacity() * core::mem::size_of::<(u8, crate::value::Value)>();
     }
     for frame in &snapshot.private_scopes {
         bytes += frame.capacity() * 8;

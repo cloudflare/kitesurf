@@ -76,7 +76,7 @@ impl Heap {
         self.upval_lists.trim(at_once);
         self.external.trim();
         self.roots.trim();
-        trim_map(&mut self.key_strings);
+        trim_list(&mut self.key_strings);
         trim_map(&mut self.stack_trace_objects);
     }
 
@@ -90,6 +90,7 @@ impl Heap {
             + self.written.capacity() * size_of::<super::ObjectId>()
             + self.upval_lists.capacity_bytes()
             + self.stack_trace_objects.capacity() * size_of::<(super::ObjectId, u32)>()
+            + self.key_strings.capacity() * size_of::<crate::value::StringId>()
             + self.elements.spares_capacity_bytes();
         for_arenas!(self, |arena| bytes += arena.capacity_bytes());
         bytes

@@ -172,7 +172,7 @@ pub struct Heap {
     pub(crate) strings: StringArena,
     /// Strings made from property names. This does not keep them alive, so a collection drops
     /// the ones that nothing else refers to.
-    pub(crate) key_strings: FxHashMap<Atom, StringId>,
+    pub(crate) key_strings: Vec<StringId>,
     pub shapes: ShapeTable,
     pub(crate) symbols: Arena<SymbolData>,
     pub(crate) bigints: Arena<BigInt>,
@@ -213,6 +213,30 @@ pub struct Heap {
     pub(crate) unswept: Option<Box<unswept::Unswept>>,
 }
 
+/// Sentinel for an atom without a cached property-name string.
+pub(crate) const NO_KEY_STRING: StringId = StringId(u32::MAX);
+
+/// Returns the cached property-name string of `atom`, if one is alive.
+pub(crate) fn key_string(key_strings: &[StringId], atom: Atom) -> Option<StringId> {
+    if atom.is_symbol() {
+        return None;
+    }
+    let id = *key_strings.get(atom.as_u32() as usize)?;
+    (id != NO_KEY_STRING).then_some(id)
+}
+
+/// Caches the property-name string `id` for `atom`.
+pub(crate) fn set_key_string(key_strings: &mut Vec<StringId>, atom: Atom, id: StringId) {
+    if atom.is_symbol() {
+        return;
+    }
+    let index = atom.as_u32() as usize;
+    if key_strings.len() <= index {
+        key_strings.resize(index + 1, NO_KEY_STRING);
+    }
+    key_strings[index] = id;
+}
+
 impl Default for Heap {
     fn default() -> Self {
         Self::new()
@@ -235,7 +259,7 @@ impl Heap {
             pages: pages::Pages::default(),
             allocs_since_gc: [0; SLAB_CLASSES],
             strings: StringArena::new(),
-            key_strings: FxHashMap::default(),
+            key_strings: Vec::new(),
             shapes: ShapeTable::new(),
             symbols: Arena::new(),
             bigints: Arena::new(),
