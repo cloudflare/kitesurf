@@ -383,6 +383,18 @@ fn bg_layer(layer: &str, env: &Env) -> Option<BgImage> {
         return Some(BgImage::Url(url));
     }
     let (name, args) = function(s)?;
+    if name.eq_ignore_ascii_case("paint") {
+        let first = args.split(',').next()?.trim_ascii();
+        if !first.is_empty()
+            && first
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            && !first.as_bytes()[0].is_ascii_digit()
+        {
+            return Some(BgImage::Raw(format!("paint({})", args.trim_ascii())));
+        }
+        return None;
+    }
     if name.eq_ignore_ascii_case("light-dark") {
         let parts = split_tokens(args, Sep::Comma, env.2, false)?;
         if parts.len() != 2 {
@@ -418,13 +430,32 @@ fn is_calc_resolution(inner: &str) -> bool {
     if !has_res_unit(inner) {
         return false;
     }
-    for part in inner.split(" + ").flat_map(|s| s.split(" - ")) {
-        let p = part.trim_ascii();
-        if !p.is_empty() && !has_res_unit(p) {
-            return false;
+    let b = inner.as_bytes();
+    let (mut depth, mut start) = (0usize, 0usize);
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b'+' | b'-'
+                if depth == 0
+                    && i > 0
+                    && i + 1 < b.len()
+                    && b[i - 1] == b' '
+                    && b[i + 1] == b' ' =>
+            {
+                let p = inner[start..i].trim_ascii();
+                if !p.is_empty() && !has_res_unit(p) {
+                    return false;
+                }
+                start = i + 1;
+            }
+            _ => {}
         }
+        i += 1;
     }
-    true
+    let tail = inner[start..].trim_ascii();
+    tail.is_empty() || has_res_unit(tail)
 }
 
 fn is_resolution(tok: &str) -> bool {

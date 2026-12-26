@@ -2450,7 +2450,12 @@ fn set_length_pct(
         PaddingLeft => set(&mut s.rare_mut(pool).padding[3], length),
         RowGap => set(&mut s.rare_mut(pool).row_gap, GapValue::Length(length)),
         ColumnGap => set(&mut s.rare_mut(pool).column_gap, GapValue::Length(length)),
-        TextIndent => set(&mut s.rare_mut(pool).text_indent, length),
+        TextIndent => {
+            let r = s.rare_mut(pool);
+            r.text_indent = length;
+            r.text_indent_flags = 0;
+            true
+        }
         BorderTopLeftRadius => set(
             &mut s.paint_mut(pool).border_radius[0],
             CornerRadius {
@@ -2762,7 +2767,9 @@ fn copy_rare_or_paint(
             s.rare_mut(pool).word_spacing = r.word_spacing;
         }
         TextIndent => {
-            s.rare_mut(pool).text_indent = r.text_indent;
+            let dst = s.rare_mut(pool);
+            dst.text_indent = r.text_indent;
+            dst.text_indent_flags = r.text_indent_flags;
         }
         TabSize => {
             s.rare_mut(pool).tab_size = r.tab_size;
@@ -3238,10 +3245,16 @@ fn apply_cold_rare_or_paint(
             s.rare_mut(pool).word_spacing,
             parse_spacing(v, ctx, limits, pool, prop)
         ),
-        TextIndent => assign_some!(
-            s.rare_mut(pool).text_indent,
-            parse::parse_length_pct(v, ctx, limits, pool, prop)
-        ),
+        TextIndent => {
+            if let Some((lp, flags)) = parse::parse_text_indent(v, ctx, limits, pool) {
+                let r = s.rare_mut(pool);
+                r.text_indent = lp;
+                r.text_indent_flags = flags;
+                true
+            } else {
+                false
+            }
+        }
         TabSize => assign_some!(
             s.rare_mut(pool).tab_size,
             parse::parse_tab_size(v, ctx, limits)
@@ -3386,7 +3399,6 @@ fn apply_paint(
                 || parse::parse_length_pct_auto(v, ctx, limits, pool, prop).is_some()
         }
         ListStylePosition => parse::parse_list_style_position(v),
-        ListStyleImage => parse_background_images(v, ctx, env.dark_mode, limits).is_some(),
         _ => apply_extras(s, prop, v, ctx, env, limits, pool),
     }
 }

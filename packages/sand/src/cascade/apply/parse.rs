@@ -940,14 +940,20 @@ pub(super) fn parse_list_style_type(v: &str) -> Option<ListStyleType> {
     if let Some(found) = find_ci(table, ListStyleType::as_str, trimmed) {
         return Some(found);
     }
+    if trimmed.eq_ignore_ascii_case("lower-latin") {
+        return Some(ListStyleType::LowerAlpha);
+    }
+    if trimmed.eq_ignore_ascii_case("upper-latin") {
+        return Some(ListStyleType::UpperAlpha);
+    }
     let bytes = trimmed.as_bytes();
     let quoted =
         bytes.len() >= 2 && matches!(bytes[0], b'"' | b'\'') && bytes[bytes.len() - 1] == bytes[0];
-    let symbols = trimmed.len() > 9
+    if trimmed.len() > 9
         && trimmed.as_bytes()[..8].eq_ignore_ascii_case(b"symbols(")
-        && trimmed.ends_with(')');
-    if symbols {
-        return Some(ListStyleType::Other);
+        && trimmed.ends_with(')')
+    {
+        return is_valid_counter_style(trimmed).then_some(ListStyleType::Other);
     }
     let ident = !trimmed.is_empty()
         && bytes
@@ -1373,6 +1379,37 @@ fn strip_ci_func<'a>(s: &'a str, name: &str) -> Option<&'a str> {
     head.eq_ignore_ascii_case(name).then_some(body.trim_ascii())
 }
 
+pub(super) fn parse_text_indent(
+    v: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+    pool: &mut StylePool,
+) -> Option<(LengthPct, u8)> {
+    let toks = split_css_quoted(v.trim_ascii(), b' ')?;
+    if toks.is_empty() || toks.len() > 3 {
+        return None;
+    }
+    let (mut lp, mut flags) = (None, 0u8);
+    for tok in toks {
+        if tok.eq_ignore_ascii_case("hanging") && flags & 1 == 0 {
+            flags |= 1;
+        } else if tok.eq_ignore_ascii_case("each-line") && flags & 2 == 0 {
+            flags |= 2;
+        } else if lp.is_none() {
+            lp = Some(parse_length_pct(
+                tok,
+                ctx,
+                limits,
+                pool,
+                PropertyId::TextIndent,
+            )?);
+        } else {
+            return None;
+        }
+    }
+    Some((lp?, flags))
+}
+
 pub(super) fn parse_length_pct_auto(
     v: &str,
     ctx: &EvalContext,
@@ -1385,11 +1422,11 @@ pub(super) fn parse_length_pct_auto(
     let keyword =
         if trimmed.eq_ignore_ascii_case("auto") || (is_none && allows_none_length_auto(prop)) {
             Some(LengthPctAuto::Auto)
-        } else if trimmed.eq_ignore_ascii_case("min-content") {
+        } else if trimmed.eq_ignore_ascii_case("min-content") && is_sizing_prop(prop) {
             Some(LengthPctAuto::MinContent)
-        } else if trimmed.eq_ignore_ascii_case("max-content") {
+        } else if trimmed.eq_ignore_ascii_case("max-content") && is_sizing_prop(prop) {
             Some(LengthPctAuto::MaxContent)
-        } else if trimmed.eq_ignore_ascii_case("fit-content") {
+        } else if trimmed.eq_ignore_ascii_case("fit-content") && is_sizing_prop(prop) {
             Some(LengthPctAuto::FitContent)
         } else if trimmed.eq_ignore_ascii_case("stretch") && is_sizing_prop(prop) {
             Some(LengthPctAuto::Stretch)

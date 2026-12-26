@@ -249,7 +249,7 @@ properties! {
     LightingColor "lighting-color" false Ext;
     LineBreak "line-break" true Keyword;
     LineHeight "line-height" true LineHeight;
-    ListStyleImage "list-style-image" true Raw;
+    ListStyleImage "list-style-image" true Ext;
     ListStylePosition "list-style-position" true Keyword;
     ListStyleType "list-style-type" true Keyword;
     MarginBlockEnd "margin-block-end" false LengthPctAuto;

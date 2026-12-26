@@ -40,6 +40,11 @@ pub static ROWS: &[ExtRow] = &[
         syntax: &Syntax::Keywords(&["auto", "nowrap", "wrap"]),
     },
     ExtRow {
+        id: PropertyId::ListStyleImage,
+        initial: "none",
+        syntax: &Syntax::OneOf(&[Syntax::Keywords(&["none"]), Syntax::Image]),
+    },
+    ExtRow {
         id: PropertyId::ColumnSpan,
         initial: "none",
         syntax: &Syntax::Keywords(&["none", "all"]),

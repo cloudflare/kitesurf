@@ -235,7 +235,16 @@ impl StylePool {
             "table-layout" => rare.table_layout.as_str().to_owned(),
             "text-decoration-color" => fmt_opt_color(paint.text_decoration_color),
             "text-decoration-line" => fmt_text_decoration_line(paint.text_decoration_line),
-            "text-indent" => fmt_lp(self, rare.text_indent),
+            "text-indent" => {
+                let mut out = fmt_lp(self, rare.text_indent);
+                if rare.text_indent_flags & 1 != 0 {
+                    out.push_str(" hanging");
+                }
+                if rare.text_indent_flags & 2 != 0 {
+                    out.push_str(" each-line");
+                }
+                out
+            }
             "text-orientation" => style.text_orientation.as_str().to_owned(),
             "text-shadow" => write_text_shadows(&effects.text_shadows, paint.color),
             "top" => fmt_lpa(self, rare.inset[0]),
