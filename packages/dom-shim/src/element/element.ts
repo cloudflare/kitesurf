@@ -1973,12 +1973,23 @@ class Element extends NodeBase implements Idl.Element {
     const useParent = !xml && isElementNode(parent);
     const contextNs = useParent ? parent.namespaceURI : HTML_NS;
     const contextLocalName = useParent ? parent.localName || "div" : xml ? "div" : "body";
+    // A MathML <annotation-xml> with an HTML encoding is an HTML integration point, but the
+    // scratch element carries no encoding attribute, so parse it in the HTML namespace instead.
+    // https://html.spec.whatwg.org/#mathml-annotation-xml-integration-point
+    const encoding =
+      useParent && contextNs === MATHML_NS && contextLocalName === "annotation-xml"
+        ? parent.getAttribute("encoding")
+        : null;
+    const parseNs =
+      encoding !== null && /^(?:text\/html|application\/xhtml\+xml)$/i.test(encoding)
+        ? HTML_NS
+        : contextNs;
     const scriptingOff = inScriptlessDocument(this);
-    demandSvgTextOutlines(htmlText, contextNs);
+    demandSvgTextOutlines(htmlText, parseNs);
     // Verbatim keeps a colon in the local name: createElementNS would split a
     // parsed <dc:title> into local name "title", a different context element
     // (RCDATA in the HTML namespace).
-    const contextId = dom.createElementVerbatim(contextLocalName, contextNs ?? "");
+    const contextId = dom.createElementVerbatim(contextLocalName, parseNs ?? "");
     const moved: NodeBase[] = [];
     try {
       // Parse in a raw wasm context element matching parent so table/select/foreign markup

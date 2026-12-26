@@ -633,3 +633,38 @@ it("keeps the neutral HTML div context in an XML document", () => {
     contextLocalName: "div",
   });
 });
+
+it("parses in the HTML namespace inside an HTML-encoded MathML annotation-xml", () => {
+  for (const encoding of ["text/html", "Application/XHTML+XML"]) {
+    const math = page.createElementNS(MATHML_NS, "math");
+    const annotation = page.createElementNS(MATHML_NS, "annotation-xml");
+    annotation.setAttribute("encoding", encoding);
+    math.appendChild(annotation);
+    const child = page.createElementNS(MATHML_NS, "mi");
+    annotation.appendChild(child);
+
+    child.outerHTML = "<x-foo>1</x-foo>";
+
+    expect(dom.setInnerHtmlCalls.at(-1)).toMatchObject({
+      contextNs: HTML_NS,
+      contextLocalName: "annotation-xml",
+    });
+    expect(annotation.firstElementChild?.namespaceURI).toBe(HTML_NS);
+  }
+});
+
+it("keeps the MathML namespace for annotation-xml without an HTML encoding", () => {
+  const math = page.createElementNS(MATHML_NS, "math");
+  const annotation = page.createElementNS(MATHML_NS, "annotation-xml");
+  annotation.setAttribute("encoding", "application/mathml+xml");
+  math.appendChild(annotation);
+  const child = page.createElementNS(MATHML_NS, "mi");
+  annotation.appendChild(child);
+
+  child.outerHTML = "<mn>1</mn>";
+
+  expect(dom.setInnerHtmlCalls[0]).toMatchObject({
+    contextNs: MATHML_NS,
+    contextLocalName: "annotation-xml",
+  });
+});
