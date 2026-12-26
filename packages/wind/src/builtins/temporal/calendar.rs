@@ -293,7 +293,10 @@ pub(crate) fn read_year_field(
     let era_text = to_primitive_string(vm, host, era)?;
     let lower = era_text.to_ascii_lowercase();
     if matches!(lower.as_str(), "bc" | "bce") {
-        return Ok(Some(1 - year));
+        let iso_year = 1i32
+            .checked_sub(year)
+            .ok_or_else(|| err(ErrorKind::RangeError, "year is out of range"))?;
+        return Ok(Some(iso_year));
     }
     Ok(Some(year))
 }

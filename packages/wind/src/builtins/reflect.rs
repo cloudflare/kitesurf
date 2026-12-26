@@ -241,20 +241,20 @@ pub fn object_set(
     if is_proxy(vm, id) {
         return proxy::proxy_set(vm, host, id, atom, value, receiver);
     }
-    // An index belongs with the elements, where a definition puts it.
-    // Everything else ends up where an assignment to the target would put it.
-    if receiver.as_object() != Some(id)
-        && proxy::defines_on(vm, receiver, id)
-        && vm.atoms.index_of(atom).is_none()
-        && crate::vm::plain_object::assign(vm, id, atom, value)
-    {
-        return Ok(true);
-    }
     with_roots(vm, |vm| {
         vm.root_temp(target);
         vm.root_temp(value);
         vm.root_temp(receiver);
         vm.root_atom(atom);
+        // An index belongs with the elements, where a definition puts it.
+        // Everything else ends up where an assignment to the target would put it.
+        if receiver.as_object() != Some(id)
+            && proxy::defines_on(vm, receiver, id)
+            && vm.atoms.index_of(atom).is_none()
+            && crate::vm::plain_object::assign(vm, id, atom, value)
+        {
+            return Ok(true);
+        }
         if receiver.as_object() == Some(id) {
             return set_property(vm, host, target, atom, value, false);
         }

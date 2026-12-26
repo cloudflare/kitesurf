@@ -977,11 +977,11 @@ pub(crate) fn replace_in_loop(
         let mut loop_guard = LoopGuard {
             run: VmRunGuard::new(vm, callers),
             entered: true,
+            root_base: Some(base_roots),
         };
         let result = run_replace_driver(loop_guard.run.vm, host, &direct, input, ranges, callers);
         loop_guard.run.armed = false;
         drop(loop_guard);
-        vm.exit_roots(base_roots);
         result.map(Some)
     })
 }

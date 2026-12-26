@@ -264,10 +264,14 @@ fn run(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
 pub(super) struct LoopGuard<'a> {
     pub(super) run: VmRunGuard<'a>,
     pub(super) entered: bool,
+    pub(super) root_base: Option<usize>,
 }
 
 impl Drop for LoopGuard<'_> {
     fn drop(&mut self) {
+        if let Some(base) = self.root_base {
+            self.run.vm.exit_roots(base);
+        }
         if self.entered {
             self.run.vm.leave_stack_guard(1);
         }
@@ -299,11 +303,11 @@ fn with_callback_dyn(
         let mut guard = LoopGuard {
             run: VmRunGuard::new(vm, callers),
             entered,
+            root_base: Some(base),
         };
         let result = body(guard.run.vm, host, &callback);
         guard.run.armed = false;
         drop(guard);
-        vm.exit_roots(base);
         result
     })
 }
@@ -347,12 +351,12 @@ pub(crate) fn with_microtask_drain<T>(
         let mut guard = LoopGuard {
             run: VmRunGuard::new(vm, callers),
             entered: guarded,
+            root_base: Some(base),
         };
         let result =
             super::super::slot::with_active_frame_guard(|| body(guard.run.vm, host, guarded));
         guard.run.armed = false;
         drop(guard);
-        vm.exit_roots(base);
         result
     })
 }
@@ -786,11 +790,11 @@ pub(crate) fn sort_in_loop(
         let mut loop_guard = LoopGuard {
             run: VmRunGuard::new(vm, callers),
             entered: true,
+            root_base: Some(base_roots),
         };
         let result = run_sort_driver(loop_guard.run.vm, host, &direct, values, callers);
         loop_guard.run.armed = false;
         drop(loop_guard);
-        vm.exit_roots(base_roots);
         result.map(|()| true)
     })
 }
@@ -821,6 +825,7 @@ pub(crate) fn collect_js_iterator(
         let mut guard = LoopGuard {
             run: VmRunGuard::new(vm, callers),
             entered: true,
+            root_base: None,
         };
         let outcome = collect_js_loop(guard.run.vm, host, &direct, out);
         guard.run.armed = false;

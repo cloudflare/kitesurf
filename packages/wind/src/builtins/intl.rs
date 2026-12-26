@@ -526,25 +526,33 @@ pub(super) const DEFAULT_LOCALE: &str = "en-US";
     hidden_value(vm, id, STATE_SLOT).and_then(|state| state.as_string()).map(|string| vm.heap.strings.to_rust_string_lossy(string))
 }
 #[rustfmt::skip] fn has_index_key(vm: &mut Vm, host: Host<'_>, target: Value, index: u32) -> R<bool> {
-    let atom = vm.atoms.intern(&index.to_string());
-    let Some(mut id) = target.as_object() else { return crate::vm::has_property(vm, host, target, atom) };
+    let Some(mut id) = target.as_object() else {
+        let atom = vm.atoms.intern(&index.to_string());
+        return crate::vm::has_property(vm, host, target, atom);
+    };
+    let mut cached_atom: Option<Option<Atom>> = None;
     loop {
         let header = vm.heap.header(id);
-        if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY { return crate::builtins::proxy::proxy_has(vm, host, id, atom) }
-        if own_entry(vm, id, atom).is_some() { return Ok(true) }
+        if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
+            let atom = vm.atoms.intern(&index.to_string());
+            return crate::builtins::proxy::proxy_has(vm, host, id, atom);
+        }
         if let Some(elements) = header.elements && let Some(value) = vm.heap.elements.get_elem(elements, index) && !value.is_empty() { return Ok(true) }
+        let atom = *cached_atom.get_or_insert_with(|| vm.atoms.find(&index.to_string()));
+        if let Some(atom) = atom && own_entry(vm, id, atom).is_some() { return Ok(true) }
         match header.proto { Some(proto) => id = proto, None => return Ok(false) }
     }
 }
 #[rustfmt::skip] fn get_index_key(vm: &mut Vm, host: Host<'_>, target: Value, index: u32) -> R<Value> {
-    let atom = vm.atoms.intern(&index.to_string());
-    let Some(mut id) = target.as_object() else { return crate::vm::get_element(vm, host, target, Value::from_i32(index as i32)) };
+    let Some(mut id) = target.as_object() else { return crate::vm::get_element(vm, host, target, Value::from_f64(f64::from(index))) };
+    let mut cached_atom: Option<Option<Atom>> = None;
     loop {
         let header = vm.heap.header(id);
         if header.kind == ObjectKind::Proxy || header.shape == ShapeId::PROXY {
-            return crate::vm::get_element(vm, host, target, Value::from_i32(index as i32))
+            return crate::vm::get_element(vm, host, target, Value::from_f64(f64::from(index)));
         }
-        if own_entry(vm, id, atom).is_some() { return crate::vm::get_property(vm, host, target, atom) }
+        let atom = *cached_atom.get_or_insert_with(|| vm.atoms.find(&index.to_string()));
+        if let Some(atom) = atom && own_entry(vm, id, atom).is_some() { return crate::vm::get_property(vm, host, target, atom) }
         if let Some(elements) = header.elements && let Some(value) = vm.heap.elements.get_elem(elements, index) && !value.is_empty() { return Ok(value) }
         match header.proto { Some(proto) => id = proto, None => return Ok(Value::UNDEFINED) }
     }
@@ -571,14 +579,16 @@ pub(super) const DEFAULT_LOCALE: &str = "en-US";
         vm.root_temp(object);
         let length = get_prop(vm, host, object, "length")?; let len = to_length_u32(vm, host, length)?;
         let mut out: Vec<String> = Vec::new();
+        let mut seen: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
         for index in 0..len {
+            vm.charge_work(1)?;
             if !has_index_key(vm, host, object, index)? { continue }
             let element = get_index_key(vm, host, object, index)?; vm.root_temp(element);
             let tag = if let Some(tag) = locale_object_tag(vm, element) { tag }
                 else if element.is_string() || element.is_object() { to_text(vm, host, element)? }
                 else { return Err(err(ErrorKind::TypeError, "locale must be a string or object")) };
             let canonical = canonicalize_tag(&tag).ok_or_else(|| err(ErrorKind::RangeError, &format!("Invalid language tag: {tag}")))?.to_string();
-            if !out.contains(&canonical) { out.push(canonical); }
+            if seen.insert(canonical.clone()) { out.push(canonical); }
         }
         Ok(out)
     })
