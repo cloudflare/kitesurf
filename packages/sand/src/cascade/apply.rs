@@ -1303,17 +1303,48 @@ fn set_slot<T>(slice: &mut [T], index: usize, value: T) {
 
 type GraphEdges = SmallVec<[SmallVec<[usize; 2]>; 8]>;
 
-#[inline(never)]
-fn build_custom_graph<'a>(
-    chosen: &[CustomChoice<'a, '_>],
-) -> (FxHashMap<&'a str, usize>, GraphEdges) {
-    let n = chosen.len();
-    let mut name_to_node: FxHashMap<&'a str, usize> = FxHashMap::default();
-    for (index, choice) in chosen.iter().enumerate() {
-        if let CustomChoice::Value { name, .. } = *choice {
-            name_to_node.insert(name, index);
+const LINEAR_LOOKUP_MAX: usize = 16;
+
+enum NameLookup<'c, 'a, 'r> {
+    Linear(&'c [CustomChoice<'a, 'r>]),
+    Map(FxHashMap<&'a str, usize>),
+}
+
+impl NameLookup<'_, '_, '_> {
+    fn node(&self, name: &str) -> Option<usize> {
+        match self {
+            Self::Linear(chosen) => {
+                for (index, choice) in chosen.iter().enumerate().rev() {
+                    if matches!(*choice, CustomChoice::Value { name: candidate, .. }
+                        if candidate == name)
+                    {
+                        return Some(index);
+                    }
+                }
+                None
+            }
+            Self::Map(map) => map.get(name).copied(),
         }
     }
+}
+
+#[inline(never)]
+fn build_custom_graph<'c, 'a, 'r>(
+    chosen: &'c [CustomChoice<'a, 'r>],
+) -> (NameLookup<'c, 'a, 'r>, GraphEdges) {
+    let n = chosen.len();
+    let name_to_node = if n <= LINEAR_LOOKUP_MAX {
+        NameLookup::Linear(chosen)
+    } else {
+        let mut map: FxHashMap<&'a str, usize> =
+            FxHashMap::with_capacity_and_hasher(n, Default::default());
+        for (index, choice) in chosen.iter().enumerate() {
+            if let CustomChoice::Value { name, .. } = *choice {
+                map.insert(name, index);
+            }
+        }
+        NameLookup::Map(map)
+    };
     let mut edges: GraphEdges = SmallVec::from_elem(SmallVec::new(), n);
     let mut last_seen = SmallVec::<[usize; 8]>::from_elem(0usize, n);
     let mut refs: Vec<&'a str> = Vec::new();
@@ -1325,7 +1356,7 @@ fn build_custom_graph<'a>(
         collect_var_references(raw, &mut refs);
         let stamp = index + 1;
         for reference in refs.iter().copied() {
-            let Some(&dep) = name_to_node.get(reference) else {
+            let Some(dep) = name_to_node.node(reference) else {
                 continue;
             };
             let Some(seen) = last_seen.get_mut(dep) else {
@@ -1717,7 +1748,7 @@ fn apply_custom_graph<'a>(
         };
         let (outcome, produced_text) = {
             let lookup = |lookup_name: &str| -> Option<&str> {
-                if let Some(&dep) = name_to_node.get(lookup_name) {
+                if let Some(dep) = name_to_node.node(lookup_name) {
                     return match resolved.get(dep)?.as_ref()? {
                         ResolvedCustom::Value(value) => Some(value.as_str()),
                         ResolvedCustom::Unset => None,
@@ -1765,10 +1796,10 @@ fn apply_custom_graph<'a>(
         else {
             continue;
         };
-        let slot = resolved.get_mut(index);
-        let outcome = slot
-            .and_then(|slot| slot.take())
-            .unwrap_or_else(|| invalid_custom(reg));
+        let outcome = match resolved.get_mut(index).and_then(|slot| slot.take()) {
+            Some(outcome) => outcome,
+            None => invalid_custom(reg),
+        };
         current = match outcome {
             ResolvedCustom::Unset => pool.unset_custom_prop(current, atom),
             ResolvedCustom::RestoreRegistered => match reg {

@@ -4,8 +4,6 @@
 
 //! Data-driven property table, shorthand expansion, and CSS-wide keywords.
 
-use std::sync::OnceLock;
-
 pub mod ext;
 pub mod logical;
 pub mod shorthand;
@@ -636,26 +634,86 @@ static SHORTHANDS: &[(&str, ShorthandId)] = &[
     ("all", ShorthandId::All),
 ];
 
-/// Physical longhands reset by the `all` shorthand, computed once from the table.
-static ALL_RESET_PROPS: OnceLock<Vec<PropertyId>> = OnceLock::new();
-
-fn is_excluded_from_all(name: &str) -> bool {
-    name.contains("block")
-        || name.contains("inline")
-        || name == "direction"
-        || name == "unicode-bidi"
+/// Bytewise substring test, usable during const evaluation.
+const fn name_contains(name: &str, needle: &[u8]) -> bool {
+    let bytes = name.as_bytes();
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        let mut j = 0;
+        while j < needle.len() && bytes[i + j] == needle[j] {
+            j += 1;
+        }
+        if j == needle.len() {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
+
+/// Bytewise equality test, usable during const evaluation.
+const fn name_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < left.len() {
+        if left[i] != right[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn is_excluded_from_all(name: &str) -> bool {
+    name_contains(name, b"block")
+        || name_contains(name, b"inline")
+        || name_eq(name, "direction")
+        || name_eq(name, "unicode-bidi")
+}
+
+const fn is_all_reset(meta: &PropertyMeta) -> bool {
+    let pending = matches!(meta.grammar, ValueGrammar::Pending);
+    !pending && !is_excluded_from_all(meta.name)
+}
+
+const fn count_all_reset_props() -> usize {
+    let mut count = 0;
+    let mut i = 0;
+    while i < PROPERTY_TABLE.len() {
+        if is_all_reset(&PROPERTY_TABLE[i]) {
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+const fn build_all_reset_props() -> [PropertyId; ALL_RESET_PROPS_LEN] {
+    let mut props = [PropertyId::Custom; ALL_RESET_PROPS_LEN];
+    let mut next = 0;
+    let mut i = 0;
+    while i < PROPERTY_TABLE.len() {
+        let meta = PROPERTY_TABLE[i];
+        if is_all_reset(&meta) {
+            props[next] = meta.id;
+            next += 1;
+        }
+        i += 1;
+    }
+    props
+}
+
+/// Physical longhands reset by the `all` shorthand, built at compile time.
+const ALL_RESET_PROPS_LEN: usize = count_all_reset_props();
+const ALL_RESET_PROPS: [PropertyId; ALL_RESET_PROPS_LEN] = build_all_reset_props();
 
 /// Longhand properties reset by `all`, excluding logical properties and `direction`.
 pub(crate) fn all_reset_props() -> &'static [PropertyId] {
-    ALL_RESET_PROPS.get_or_init(|| {
-        PROPERTY_TABLE
-            .iter()
-            .filter(|meta| meta.grammar != ValueGrammar::Pending)
-            .filter(|meta| !is_excluded_from_all(meta.name))
-            .map(|meta| meta.id)
-            .collect()
-    })
+    &ALL_RESET_PROPS
 }
 
 const MAX_STACK_PROPERTY_LEN: usize = 64;
@@ -672,19 +730,40 @@ fn lower_ascii<'a>(input: &str, buf: &'a mut [u8; MAX_STACK_PROPERTY_LEN]) -> Op
     std::str::from_utf8(&buf[..bytes.len()]).ok()
 }
 
-static PROPERTY_BUCKETS: OnceLock<[(usize, usize); 26]> = OnceLock::new();
+/// Index where the first name byte passes `target`, exclusive or inclusive.
+const fn bucket_bound(target: u8, inclusive: bool) -> usize {
+    let mut i = 0;
+    while i < PROPERTY_TABLE.len() {
+        let first = PROPERTY_TABLE[i].name.as_bytes()[0];
+        let advance = if inclusive {
+            first <= target
+        } else {
+            first < target
+        };
+        if !advance {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+const fn build_property_buckets() -> [(usize, usize); 26] {
+    let mut buckets = [(0usize, 0usize); 26];
+    let mut letter = 0;
+    while letter < 26 {
+        let target = b'a' + letter as u8;
+        buckets[letter] = (bucket_bound(target, false), bucket_bound(target, true));
+        letter += 1;
+    }
+    buckets
+}
+
+/// Per-letter ranges into the sorted property table, built at compile time.
+const PROPERTY_BUCKETS: [(usize, usize); 26] = build_property_buckets();
 
 fn property_buckets() -> &'static [(usize, usize); 26] {
-    PROPERTY_BUCKETS.get_or_init(|| {
-        let mut buckets = [(0usize, 0usize); 26];
-        for (letter, bucket) in buckets.iter_mut().enumerate() {
-            let target = b'a' + letter as u8;
-            let start = PROPERTY_TABLE.partition_point(|m| m.name.as_bytes()[0] < target);
-            let end = PROPERTY_TABLE.partition_point(|m| m.name.as_bytes()[0] <= target);
-            *bucket = (start, end);
-        }
-        buckets
-    })
+    &PROPERTY_BUCKETS
 }
 
 static WEBKIT_ALIAS_BASES: &[&str] = &[

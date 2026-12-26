@@ -30,8 +30,8 @@ use crate::selectors::{
     RightmostKeyRef, RuleFeatureSet, SelectorList, SelectorOp, Specificity,
 };
 use crate::syntax::{
-    parse_stylesheet, scan_leading_namespaces, scan_stylesheet_fast, AtRule, FastRule, RawDecl,
-    Rule, Span, StyleRule, Token,
+    parse_stylesheet, scan_leading_namespaces, scan_stylesheet_fast_streaming_filtered, AtRule,
+    FastRule, RawDecl, Rule, Span, StyleRule, Token,
 };
 
 #[path = "compiled_val.rs"]
@@ -200,13 +200,27 @@ impl<'a> CustomNames<'a> {
     }
 }
 
+const SIMPLE_CLASS_FLAG: u8 = 1;
+const SIMPLE_TAG_FLAG: u8 = 2;
+const SIMPLE_ID_FLAG: u8 = 4;
+
 #[derive(Clone, Debug, Default)]
 pub struct ScopeMatcher {
-    pub simple_classes: FxHashSet<AtomId>,
-    pub simple_tags: FxHashSet<AtomId>,
-    pub simple_ids: FxHashSet<AtomId>,
+    pub simple_atom_flags: Vec<u8>,
     pub complex: SelectorList,
     pub bloom_mask: [u64; 2],
+}
+
+impl ScopeMatcher {
+    fn set_simple_atom(&mut self, atom: AtomId, flag: u8) {
+        let index = atom.as_u32() as usize;
+        if index >= self.simple_atom_flags.len() {
+            self.simple_atom_flags.resize(index + 1, 0);
+        }
+        if let Some(slot) = self.simple_atom_flags.get_mut(index) {
+            *slot |= flag;
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1374,44 +1388,21 @@ fn lower_at_name(raw: &str) -> String {
     trim_css(raw).trim_start_matches('@').to_ascii_lowercase()
 }
 
-/// Style rules the scanner found; a hint for reserving the index vectors.
-fn count_indexed_rules(rules: &[FastRule]) -> usize {
-    let mut count = 0;
-    for rule in rules {
-        match rule {
-            FastRule::LeafStyle { .. } | FastRule::NestedStyle { .. } => count += 1,
-            FastRule::At { nested, .. } => count += count_indexed_rules(nested),
-        }
-    }
-    count
-}
-
 impl Builder<'_> {
     fn add_sheet(&mut self, src: &str, origin: Origin) {
         let media = self.media;
         let limits = self.limits;
         let mut keep_at = |name: &str, prelude: &str| keep_at_rule(name, prelude, media, limits);
-        let fast_rules = scan_stylesheet_fast(src, limits, &mut keep_at);
-        // Presence filtering drops dead branches, so the rule count is the better hint.
-        let rule_count = count_indexed_rules(&fast_rules);
-        self.index.rules.reserve(rule_count);
-        self.normal_buckets.reserve_rules(rule_count);
-        for bucket in &mut self.pseudo_buckets {
-            bucket.reserve_rules(rule_count);
-        }
-        if self.presence.is_none() {
-            self.index.decls.reserve(rule_count);
-        }
         self.namespaces = NamespaceMap::default();
         for prelude in scan_leading_namespaces(src, limits) {
             self.namespaces.declare(prelude.slice(src));
         }
         let ctx = RuleCtx::new(origin, u16::MAX, None, None, None);
-        for rule in &fast_rules {
-            if !self.try_add_property_rule(rule, src) {
-                self.add_fast_rule(rule, src, &ctx);
+        scan_stylesheet_fast_streaming_filtered(src, limits, &mut keep_at, |rule| {
+            if !self.try_add_property_rule(&rule, src) {
+                self.add_fast_rule(&rule, src, &ctx);
             }
-        }
+        });
     }
 
     #[inline(never)]
@@ -1511,6 +1502,17 @@ impl Builder<'_> {
     #[inline(never)]
     fn add_leaf_style(&mut self, selector: Span, decls: Span, src: &str, ctx: &RuleCtx<'_>) {
         let raw_sel = trim_css(selector.slice(src));
+        if let Some(presence) = self.presence {
+            if let Some(name) = simple_class_or_id(raw_sel) {
+                if presence
+                    .doc_bloom
+                    .as_ref()
+                    .is_some_and(|bloom| !bloom.contains_str(name))
+                {
+                    return;
+                }
+            }
+        }
         let flattened = match ctx.parent {
             Some(parent) => {
                 if !flatten_nested_selector_into(parent, raw_sel, &mut self.sel_flat) {
@@ -1881,17 +1883,18 @@ impl Builder<'_> {
             let simple = selector.pseudo_element.is_none();
             match selector.ops.as_slice() {
                 [SelectorOp::Class(class)] if simple => {
-                    matcher.simple_classes.insert(self.atoms.intern(class));
+                    let atom = self.atoms.intern(class);
+                    matcher.set_simple_atom(atom, SIMPLE_CLASS_FLAG);
                 }
                 [SelectorOp::Tag { name, ns }]
                     if simple && matches!(ns, NamespaceMatch::Any | NamespaceMatch::Unprefixed) =>
                 {
-                    matcher
-                        .simple_tags
-                        .insert(self.atoms.intern_ascii_lowercase(name));
+                    let atom = self.atoms.intern_ascii_lowercase(name);
+                    matcher.set_simple_atom(atom, SIMPLE_TAG_FLAG);
                 }
                 [SelectorOp::Id(id)] if simple => {
-                    matcher.simple_ids.insert(self.atoms.intern(id));
+                    let atom = self.atoms.intern(id);
+                    matcher.set_simple_atom(atom, SIMPLE_ID_FLAG);
                 }
                 _ => matcher.complex.selectors.push(selector.clone()),
             }
@@ -2723,15 +2726,44 @@ fn decl_block_may_have_content(src: &str) -> bool {
     })
 }
 
-fn atom_in_set(atoms: &AtomTable, set: &FxHashSet<AtomId>, value: &str, quirks: bool) -> bool {
-    if set.is_empty() {
+fn simple_class_or_id(raw: &str) -> Option<&str> {
+    let bytes = raw.as_bytes();
+    let first = *bytes.first()?;
+    if first != b'.' && first != b'#' {
+        return None;
+    }
+    let name = raw.get(1..)?;
+    let mut chars = name.bytes();
+    let start = chars.next()?;
+    if !is_css_ident_byte(start) || start.is_ascii_digit() {
+        return None;
+    }
+    if !chars.all(is_css_ident_byte) {
+        return None;
+    }
+    Some(name)
+}
+
+fn is_css_ident_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte >= 0x80
+}
+
+fn atom_flag_matches(atoms: &AtomTable, flags: &[u8], flag: u8, value: &str, quirks: bool) -> bool {
+    if flags.is_empty() {
         return false;
     }
     if !quirks {
-        return atoms.get(value).is_some_and(|atom| set.contains(&atom));
+        return atoms
+            .get(value)
+            .and_then(|atom| flags.get(atom.as_u32() as usize))
+            .is_some_and(|bits| bits & flag != 0);
     }
-    set.iter()
-        .any(|&atom| atoms.resolve(atom).eq_ignore_ascii_case(value))
+    flags.iter().enumerate().any(|(index, &bits)| {
+        bits & flag != 0
+            && atoms
+                .resolve(AtomId(index as u32))
+                .eq_ignore_ascii_case(value)
+    })
 }
 
 fn scope_matcher_simple<D: DomView>(
@@ -2743,15 +2775,33 @@ fn scope_matcher_simple<D: DomView>(
 ) -> bool {
     let tag_hit = dom.tag_name(node).is_some_and(|tag| {
         with_ascii_lower(tag, |lower| {
-            atom_in_set(atoms, &matcher.simple_tags, lower, false)
+            atom_flag_matches(
+                atoms,
+                &matcher.simple_atom_flags,
+                SIMPLE_TAG_FLAG,
+                lower,
+                false,
+            )
         })
     });
-    let id_hit = dom
-        .id_str(node)
-        .is_some_and(|id| atom_in_set(atoms, &matcher.simple_ids, id, quirks));
+    let id_hit = dom.id_str(node).is_some_and(|id| {
+        atom_flag_matches(
+            atoms,
+            &matcher.simple_atom_flags,
+            SIMPLE_ID_FLAG,
+            id,
+            quirks,
+        )
+    });
     let mut class_hit = false;
     dom.for_each_class(node, &mut |class| {
-        class_hit |= atom_in_set(atoms, &matcher.simple_classes, class, quirks);
+        class_hit |= atom_flag_matches(
+            atoms,
+            &matcher.simple_atom_flags,
+            SIMPLE_CLASS_FLAG,
+            class,
+            quirks,
+        );
     });
     tag_hit || id_hit || class_hit
 }

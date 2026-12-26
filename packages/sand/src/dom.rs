@@ -5,6 +5,7 @@
 //! Host DOM, media, and font metric traits plus a standalone TestDom for tests and fuzzers.
 
 use crate::atom::{AtomId, AtomTable};
+use smallvec::SmallVec;
 
 /// Flat arena node index.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -265,36 +266,114 @@ pub trait DomView {
 #[derive(Clone, Debug)]
 pub struct TestDom {
     pub atoms: AtomTable,
-    nodes: Vec<TestNode>,
+    links: Vec<NodeLinks>,
+    hot: Vec<NodeHot>,
+    classes: Vec<ClassList>,
+    attrs: Vec<AttrList>,
+    extras: Vec<u32>,
+    cold: Vec<NodeCold>,
     container_sizes: Vec<(NodeId, f32, f32)>,
     pub quirks_mode: bool,
 }
 
-#[derive(Clone, Debug)]
-struct TestNode {
-    parent: Option<NodeId>,
-    first_child: Option<NodeId>,
-    last_child: Option<NodeId>,
-    prev_sibling: Option<NodeId>,
-    next_sibling: Option<NodeId>,
-    kind: TestNodeKind,
+/// Link slots use NO_NODE for a missing neighbor so the record stays 20 bytes.
+const NO_NODE: u32 = u32::MAX;
+/// Dense index into the cold arena when a node has no rare fields.
+const NO_COLD: u32 = u32::MAX;
+
+type ClassList = SmallVec<[AtomId; 2]>;
+type AttrList = SmallVec<[(AtomId, String); 1]>;
+type PartList = SmallVec<[AtomId; 1]>;
+
+/// Tree links for one node; three records fit in a 64-byte cacheline.
+#[derive(Clone, Copy, Debug)]
+struct NodeLinks {
+    parent: u32,
+    first_child: u32,
+    last_child: u32,
+    prev_sibling: u32,
+    next_sibling: u32,
 }
 
-#[derive(Clone, Debug)]
-enum TestNodeKind {
-    Document,
-    Text(String),
-    Element {
-        tag: String,
-        tag_atom: AtomId,
-        ns: NamespaceId,
-        id: Option<(String, AtomId)>,
-        classes: Vec<String>,
-        attrs: Vec<(String, String)>,
-        state: ElementState,
-        inline_style: Option<String>,
-        parts: Vec<String>,
-    },
+impl NodeLinks {
+    const EMPTY: Self = Self {
+        parent: NO_NODE,
+        first_child: NO_NODE,
+        last_child: NO_NODE,
+        prev_sibling: NO_NODE,
+        next_sibling: NO_NODE,
+    };
+}
+
+#[inline]
+fn node_slot(id: Option<NodeId>) -> u32 {
+    match id {
+        Some(node) => node.0,
+        None => NO_NODE,
+    }
+}
+
+#[inline]
+fn slot_node(slot: u32) -> Option<NodeId> {
+    if slot == NO_NODE {
+        None
+    } else {
+        Some(NodeId(slot))
+    }
+}
+
+/// Kind discriminator kept out of the cold data so walks read it inline.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+enum NodeKindTag {
+    Document = 0,
+    Text = 1,
+    Element = 2,
+}
+
+/// Fields touched by every selector walk; kept dense and under 24 bytes.
+#[derive(Clone, Copy, Debug)]
+struct NodeHot {
+    tag_atom: AtomId,
+    state: ElementState,
+    id_atom: Option<AtomId>,
+    kind: NodeKindTag,
+    ns: NamespaceId,
+}
+
+impl NodeHot {
+    const fn plain(kind: NodeKindTag) -> Self {
+        Self {
+            tag_atom: AtomId::EMPTY,
+            state: ElementState::EMPTY,
+            id_atom: None,
+            kind,
+            ns: NamespaceId::Html,
+        }
+    }
+
+    const fn element(tag_atom: AtomId) -> Self {
+        Self {
+            tag_atom,
+            state: ElementState::EMPTY,
+            id_atom: None,
+            kind: NodeKindTag::Element,
+            ns: NamespaceId::Html,
+        }
+    }
+
+    #[inline]
+    fn is_element(&self) -> bool {
+        matches!(self.kind, NodeKindTag::Element)
+    }
+}
+
+/// Rarely read fields stored in a sparse arena keyed by `extras`.
+#[derive(Clone, Debug, Default)]
+struct NodeCold {
+    inline_style: Option<String>,
+    parts: PartList,
+    text: String,
 }
 
 impl Default for TestDom {
@@ -305,104 +384,125 @@ impl Default for TestDom {
 
 impl TestDom {
     pub fn new() -> Self {
-        let root = TestNode {
-            parent: None,
-            first_child: None,
-            last_child: None,
-            prev_sibling: None,
-            next_sibling: None,
-            kind: TestNodeKind::Document,
-        };
-        Self {
+        let mut dom = Self {
             atoms: AtomTable::new(),
-            nodes: vec![root],
+            links: Vec::new(),
+            hot: Vec::new(),
+            classes: Vec::new(),
+            attrs: Vec::new(),
+            extras: Vec::new(),
+            cold: Vec::new(),
             container_sizes: Vec::new(),
             quirks_mode: false,
+        };
+        dom.push_node(NodeHot::plain(NodeKindTag::Document));
+        dom
+    }
+
+    fn push_node(&mut self, hot: NodeHot) -> NodeId {
+        let id = NodeId(self.links.len() as u32);
+        self.links.push(NodeLinks::EMPTY);
+        self.hot.push(hot);
+        self.classes.push(ClassList::new());
+        self.attrs.push(AttrList::new());
+        self.extras.push(NO_COLD);
+        id
+    }
+
+    fn cold_mut(&mut self, index: usize) -> &mut NodeCold {
+        let slot = self.extras[index];
+        if slot == NO_COLD {
+            self.cold.push(NodeCold::default());
+            let slot = (self.cold.len() - 1) as u32;
+            self.extras[index] = slot;
+            &mut self.cold[slot as usize]
+        } else {
+            &mut self.cold[slot as usize]
+        }
+    }
+
+    #[inline]
+    fn cold_of(&self, index: usize) -> Option<&NodeCold> {
+        let slot = *self.extras.get(index)?;
+        if slot == NO_COLD {
+            None
+        } else {
+            self.cold.get(slot as usize)
+        }
+    }
+
+    #[inline]
+    fn text_of(&self, index: usize) -> &str {
+        match self.cold_of(index) {
+            Some(cold) => cold.text.as_str(),
+            None => "",
         }
     }
 
     pub fn create_element(&mut self, tag: &str) -> NodeId {
-        let lower = tag.to_ascii_lowercase();
-        let tag_atom = self.atoms.intern(&lower);
-        let id = NodeId(self.nodes.len() as u32);
-        self.nodes.push(TestNode {
-            parent: None,
-            first_child: None,
-            last_child: None,
-            prev_sibling: None,
-            next_sibling: None,
-            kind: TestNodeKind::Element {
-                tag: lower,
-                tag_atom,
-                ns: NamespaceId::Html,
-                id: None,
-                classes: Vec::new(),
-                attrs: Vec::new(),
-                state: ElementState::EMPTY,
-                inline_style: None,
-                parts: Vec::new(),
-            },
-        });
-        id
+        let tag_atom = self.atoms.intern_ascii_lowercase(tag);
+        self.push_node(NodeHot::element(tag_atom))
     }
 
     pub fn create_text(&mut self, text: &str) -> NodeId {
-        let id = NodeId(self.nodes.len() as u32);
-        self.nodes.push(TestNode {
-            parent: None,
-            first_child: None,
-            last_child: None,
-            prev_sibling: None,
-            next_sibling: None,
-            kind: TestNodeKind::Text(text.to_owned()),
-        });
+        let id = self.push_node(NodeHot::plain(NodeKindTag::Text));
+        if !text.is_empty() {
+            self.cold_mut(id.as_usize()).text = text.to_owned();
+        }
         id
     }
 
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
-        let prev_last = self.nodes[parent.as_usize()].last_child;
-        self.nodes[child.as_usize()].parent = Some(parent);
-        self.nodes[child.as_usize()].prev_sibling = prev_last;
-        self.nodes[child.as_usize()].next_sibling = None;
-        if let Some(last) = prev_last {
-            self.nodes[last.as_usize()].next_sibling = Some(child);
-        } else {
-            self.nodes[parent.as_usize()].first_child = Some(child);
+        let parent_idx = parent.as_usize();
+        let child_idx = child.as_usize();
+        let prev_last = slot_node(self.links[parent_idx].last_child);
+        self.links[child_idx].parent = parent.0;
+        self.links[child_idx].prev_sibling = node_slot(prev_last);
+        self.links[child_idx].next_sibling = NO_NODE;
+        match prev_last {
+            Some(last) => self.links[last.as_usize()].next_sibling = child.0,
+            None => self.links[parent_idx].first_child = child.0,
         }
-        self.nodes[parent.as_usize()].last_child = Some(child);
+        self.links[parent_idx].last_child = child.0;
     }
 
     pub fn set_attr(&mut self, node: NodeId, name: &str, value: &str) {
+        let index = node.as_usize();
         let key = name.to_ascii_lowercase();
         let id_atom = if key == "id" {
             Some(self.atoms.intern(value))
         } else {
             None
         };
-        let Some(TestNodeKind::Element {
-            id,
-            classes,
-            attrs,
-            inline_style,
-            parts,
-            ..
-        }) = self.nodes.get_mut(node.as_usize()).map(|n| &mut n.kind)
-        else {
+        let Some(hot) = self.hot.get(index) else {
             return;
         };
-        if key == "id" {
-            *id = id_atom.map(|a| (value.to_owned(), a));
-        } else if key == "class" {
-            *classes = value.split_ascii_whitespace().map(str::to_owned).collect();
-        } else if key == "style" {
-            *inline_style = Some(value.to_owned());
-        } else if key == "part" {
-            *parts = value.split_ascii_whitespace().map(str::to_owned).collect();
+        if !hot.is_element() {
+            return;
         }
-        if let Some(existing) = attrs.iter_mut().find(|(k, _)| *k == key) {
+        let key_atom = self.atoms.intern(&key);
+        if key == "id" {
+            self.hot[index].id_atom = id_atom;
+        } else if key == "class" {
+            let mut classes = ClassList::new();
+            for class in value.split_ascii_whitespace() {
+                classes.push(self.atoms.intern(class));
+            }
+            self.classes[index] = classes;
+        } else if key == "style" {
+            self.cold_mut(index).inline_style = Some(value.to_owned());
+        } else if key == "part" {
+            let mut parts = PartList::new();
+            for part in value.split_ascii_whitespace() {
+                parts.push(self.atoms.intern(part));
+            }
+            self.cold_mut(index).parts = parts;
+        }
+        let attrs = &mut self.attrs[index];
+        if let Some(existing) = attrs.iter_mut().find(|(stored, _)| *stored == key_atom) {
             existing.1 = value.to_owned();
         } else {
-            attrs.push((key, value.to_owned()));
+            attrs.push((key_atom, value.to_owned()));
         }
     }
 
@@ -412,62 +512,73 @@ impl TestDom {
     }
 
     pub fn set_state(&mut self, node: NodeId, state: ElementState) {
-        if let Some(TestNodeKind::Element { state: slot, .. }) =
-            self.nodes.get_mut(node.as_usize()).map(|n| &mut n.kind)
-        {
-            *slot = state;
+        let Some(hot) = self.hot.get_mut(node.as_usize()) else {
+            return;
+        };
+        if hot.is_element() {
+            hot.state = state;
         }
     }
 
     pub fn set_namespace(&mut self, node: NodeId, ns: NamespaceId) {
-        if let Some(TestNodeKind::Element { ns: slot, .. }) =
-            self.nodes.get_mut(node.as_usize()).map(|n| &mut n.kind)
-        {
-            *slot = ns;
+        let Some(hot) = self.hot.get_mut(node.as_usize()) else {
+            return;
+        };
+        if hot.is_element() {
+            hot.ns = ns;
         }
     }
 }
 
 impl DomView for TestDom {
     fn node_count(&self) -> usize {
-        self.nodes.len()
+        self.links.len()
     }
     fn root(&self) -> NodeId {
         NodeId(0)
     }
     fn parent(&self, node: NodeId) -> Option<NodeId> {
-        self.nodes.get(node.as_usize()).and_then(|n| n.parent)
+        self.links
+            .get(node.as_usize())
+            .and_then(|links| slot_node(links.parent))
     }
     fn first_child(&self, node: NodeId) -> Option<NodeId> {
-        self.nodes.get(node.as_usize()).and_then(|n| n.first_child)
+        self.links
+            .get(node.as_usize())
+            .and_then(|links| slot_node(links.first_child))
     }
     fn last_child(&self, node: NodeId) -> Option<NodeId> {
-        self.nodes.get(node.as_usize()).and_then(|n| n.last_child)
+        self.links
+            .get(node.as_usize())
+            .and_then(|links| slot_node(links.last_child))
     }
     fn prev_sibling(&self, node: NodeId) -> Option<NodeId> {
-        self.nodes.get(node.as_usize()).and_then(|n| n.prev_sibling)
+        self.links
+            .get(node.as_usize())
+            .and_then(|links| slot_node(links.prev_sibling))
     }
     fn next_sibling(&self, node: NodeId) -> Option<NodeId> {
-        self.nodes.get(node.as_usize()).and_then(|n| n.next_sibling)
+        self.links
+            .get(node.as_usize())
+            .and_then(|links| slot_node(links.next_sibling))
     }
     fn is_element(&self, node: NodeId) -> bool {
-        matches!(
-            self.nodes.get(node.as_usize()).map(|n| &n.kind),
-            Some(TestNodeKind::Element { .. })
-        )
+        self.hot
+            .get(node.as_usize())
+            .is_some_and(NodeHot::is_element)
     }
     fn is_text(&self, node: NodeId) -> bool {
-        matches!(
-            self.nodes.get(node.as_usize()).map(|n| &n.kind),
-            Some(TestNodeKind::Text(_))
-        )
+        self.hot
+            .get(node.as_usize())
+            .is_some_and(|hot| hot.kind == NodeKindTag::Text)
     }
     fn is_empty_for_pseudo(&self, node: NodeId) -> bool {
         let mut child = self.first_child(node);
         while let Some(c) = child {
-            match &self.nodes[c.as_usize()].kind {
-                TestNodeKind::Element { .. } => return false,
-                TestNodeKind::Text(t) if !t.is_empty() => return false,
+            let index = c.as_usize();
+            match self.hot[index].kind {
+                NodeKindTag::Element => return false,
+                NodeKindTag::Text if !self.text_of(index).is_empty() => return false,
                 _ => {}
             }
             child = self.next_sibling(c);
@@ -475,100 +586,90 @@ impl DomView for TestDom {
         true
     }
     fn tag_name(&self, node: NodeId) -> Option<&str> {
-        match self.nodes.get(node.as_usize()).map(|n| &n.kind) {
-            Some(TestNodeKind::Element { tag, .. }) => Some(tag.as_str()),
-            _ => None,
+        let hot = self.hot.get(node.as_usize())?;
+        if hot.is_element() {
+            Some(self.atoms.resolve(hot.tag_atom))
+        } else {
+            None
         }
     }
     fn tag_atom(&self, node: NodeId) -> Option<AtomId> {
-        match self.nodes.get(node.as_usize()).map(|n| &n.kind) {
-            Some(TestNodeKind::Element { tag_atom, .. }) => Some(*tag_atom),
-            _ => None,
+        let hot = self.hot.get(node.as_usize())?;
+        if hot.is_element() {
+            Some(hot.tag_atom)
+        } else {
+            None
         }
     }
     fn namespace(&self, node: NodeId) -> NamespaceId {
-        match self.nodes.get(node.as_usize()).map(|n| &n.kind) {
-            Some(TestNodeKind::Element { ns, .. }) => *ns,
-            _ => NamespaceId::Html,
-        }
+        self.hot
+            .get(node.as_usize())
+            .map_or(NamespaceId::Html, |hot| hot.ns)
     }
     fn id_str(&self, node: NodeId) -> Option<&str> {
-        match self.nodes.get(node.as_usize()).map(|n| &n.kind) {
-            Some(TestNodeKind::Element {
-                id: Some((s, _)), ..
-            }) => Some(s.as_str()),
-            _ => None,
-        }
+        let atom = self.id_atom(node)?;
+        Some(self.atoms.resolve(atom))
     }
     fn id_atom(&self, node: NodeId) -> Option<AtomId> {
-        match self.nodes.get(node.as_usize()).map(|n| &n.kind) {
-            Some(TestNodeKind::Element {
-                id: Some((_, a)), ..
-            }) => Some(*a),
-            _ => None,
+        let hot = self.hot.get(node.as_usize())?;
+        if hot.is_element() {
+            hot.id_atom
+        } else {
+            None
         }
     }
     fn has_class(&self, node: NodeId, class_name: &str, ascii_case_insensitive: bool) -> bool {
-        let Some(TestNodeKind::Element { classes, .. }) =
-            self.nodes.get(node.as_usize()).map(|n| &n.kind)
-        else {
+        let Some(classes) = self.classes.get(node.as_usize()) else {
             return false;
         };
         if ascii_case_insensitive {
-            classes.iter().any(|c| c.eq_ignore_ascii_case(class_name))
+            classes
+                .iter()
+                .any(|class| self.atoms.resolve(*class).eq_ignore_ascii_case(class_name))
         } else {
-            classes.iter().any(|c| c == class_name)
+            classes
+                .iter()
+                .any(|class| self.atoms.resolve(*class) == class_name)
         }
     }
     fn for_each_class(&self, node: NodeId, f: &mut dyn FnMut(&str)) {
-        if let Some(TestNodeKind::Element { classes, .. }) =
-            self.nodes.get(node.as_usize()).map(|n| &n.kind)
-        {
-            for c in classes {
-                f(c.as_str());
+        if let Some(classes) = self.classes.get(node.as_usize()) {
+            for class in classes {
+                f(self.atoms.resolve(*class));
             }
         }
     }
     fn has_any_attr_matching(&self, node: NodeId, mut pred: impl FnMut(&str) -> bool) -> bool {
-        let Some(TestNodeKind::Element { attrs, .. }) =
-            self.nodes.get(node.as_usize()).map(|n| &n.kind)
-        else {
+        let Some(attrs) = self.attrs.get(node.as_usize()) else {
             return false;
         };
-        attrs.iter().any(|(name, _)| pred(name))
+        attrs
+            .iter()
+            .any(|(name, _)| pred(self.atoms.resolve(*name)))
     }
     fn for_each_attr_name(&self, node: NodeId, mut visit: impl FnMut(&str)) -> bool {
-        if let Some(TestNodeKind::Element { attrs, .. }) =
-            self.nodes.get(node.as_usize()).map(|n| &n.kind)
-        {
+        if let Some(attrs) = self.attrs.get(node.as_usize()) {
             for (name, _) in attrs {
-                visit(name.as_str());
+                visit(self.atoms.resolve(*name));
             }
         }
         true
     }
     fn attr_value(&self, node: NodeId, name: &str) -> Option<&str> {
-        let Some(TestNodeKind::Element { attrs, .. }) =
-            self.nodes.get(node.as_usize()).map(|n| &n.kind)
-        else {
-            return None;
-        };
+        let attrs = self.attrs.get(node.as_usize())?;
         attrs
             .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(name))
-            .map(|(_, v)| v.as_str())
+            .find(|(stored, _)| self.atoms.resolve(*stored).eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
     }
     fn element_state(&self, node: NodeId) -> ElementState {
-        match self.nodes.get(node.as_usize()).map(|n| &n.kind) {
-            Some(TestNodeKind::Element { state, .. }) => *state,
-            _ => ElementState::EMPTY,
-        }
+        self.hot
+            .get(node.as_usize())
+            .map_or(ElementState::EMPTY, |hot| hot.state)
     }
     fn inline_style(&self, node: NodeId) -> Option<&str> {
-        match self.nodes.get(node.as_usize()).map(|n| &n.kind) {
-            Some(TestNodeKind::Element { inline_style, .. }) => inline_style.as_deref(),
-            _ => None,
-        }
+        self.cold_of(node.as_usize())
+            .and_then(|cold| cold.inline_style.as_deref())
     }
     fn container_size(&self, node: NodeId) -> Option<(f32, f32)> {
         self.container_sizes
@@ -581,10 +682,12 @@ impl DomView for TestDom {
         self.quirks_mode
     }
     fn has_part(&self, node: NodeId, part: &str) -> bool {
-        match self.nodes.get(node.as_usize()).map(|n| &n.kind) {
-            Some(TestNodeKind::Element { parts, .. }) => parts.iter().any(|p| p == part),
-            _ => false,
-        }
+        let Some(cold) = self.cold_of(node.as_usize()) else {
+            return false;
+        };
+        cold.parts
+            .iter()
+            .any(|stored| self.atoms.resolve(*stored) == part)
     }
 }
 

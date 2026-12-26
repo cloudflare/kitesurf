@@ -413,8 +413,8 @@ pub struct StylePool {
     expanded_kept_limit: usize,
     var_produced_limit: usize,
     pub(crate) root_line_height: f32,
-    inherited_custom_cache: FxHashMap<CustomPropsId, CustomPropsId>,
-    ext_initials: RefCell<FxHashMap<PropertyId, ExtValue>>,
+    inherited_custom_cache: Vec<u32>,
+    ext_initials: RefCell<Vec<Option<ExtValue>>>,
     cold: Option<Box<ColdPools>>,
     atoms: AtomTable,
 }
@@ -459,8 +459,8 @@ impl StylePool {
             expanded_kept_limit: MAX_EXPANDED_TEXT_PER_PASS,
             var_produced_limit: MAX_VAR_PRODUCED_PER_PASS,
             root_line_height: 19.2,
-            inherited_custom_cache: FxHashMap::default(),
-            ext_initials: RefCell::new(FxHashMap::default()),
+            inherited_custom_cache: Vec::new(),
+            ext_initials: RefCell::new(Vec::new()),
             cold: None,
             atoms: AtomTable::new(),
         }
@@ -497,11 +497,20 @@ impl StylePool {
     }
 
     pub(crate) fn ext_initial_cached(&self, id: PropertyId) -> Option<ExtValue> {
-        self.ext_initials.borrow().get(&id).cloned()
+        self.ext_initials
+            .borrow()
+            .get(id as usize)
+            .cloned()
+            .flatten()
     }
 
     pub(crate) fn cache_ext_initial(&self, id: PropertyId, value: ExtValue) {
-        self.ext_initials.borrow_mut().insert(id, value);
+        let mut initials = self.ext_initials.borrow_mut();
+        let at = id as usize;
+        if initials.len() <= at {
+            initials.resize(at + 1, None);
+        }
+        initials[at] = Some(value);
     }
 
     cold_getter! {
@@ -620,6 +629,7 @@ impl StylePool {
         self.custom_prop_cache.clear();
         self.custom_prop_cache.shrink_to_fit();
         self.inherited_custom_cache.clear();
+        self.inherited_custom_cache.shrink_to_fit();
         if let Some(cold) = &mut self.cold {
             cold.exts.release_lookup();
             cold.font_families.release_lookup();
@@ -787,7 +797,10 @@ impl StylePool {
     }
 
     pub fn cached_inherited_custom_props(&self, parent: CustomPropsId) -> Option<CustomPropsId> {
-        self.inherited_custom_cache.get(&parent).copied()
+        match self.inherited_custom_cache.get(parent.index()) {
+            Some(&value) if value != u32::MAX => Some(CustomPropsId(value)),
+            _ => None,
+        }
     }
 
     pub fn cache_inherited_custom_props(
@@ -795,7 +808,11 @@ impl StylePool {
         parent: CustomPropsId,
         inherited: CustomPropsId,
     ) {
-        self.inherited_custom_cache.insert(parent, inherited);
+        let at = parent.index();
+        if self.inherited_custom_cache.len() <= at {
+            self.inherited_custom_cache.resize(at + 1, u32::MAX);
+        }
+        self.inherited_custom_cache[at] = inherited.0;
     }
 
     pub fn get_custom_prop(&self, id: CustomPropsId, name: AtomId) -> Option<&str> {

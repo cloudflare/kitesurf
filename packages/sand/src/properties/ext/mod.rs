@@ -25,8 +25,6 @@ mod tests;
 pub use syntax::{parse, parse_part, ExtCtx, Syntax};
 pub use value::{ExtValue, Sep};
 
-use std::sync::OnceLock;
-
 use crate::computed::StylePool;
 use crate::limits::StyleLimits;
 use crate::properties::{PropertyId, PROPERTY_ID_COUNT};
@@ -72,22 +70,31 @@ pub static FAMILIES: &[&[ExtRow]] = &[
     transforms::ROWS,
 ];
 
-static ROW_TABLE: OnceLock<Box<[Option<&'static ExtRow>]>> = OnceLock::new();
+/// Row per property id, built at compile time from every family.
+const ROW_TABLE: [Option<&'static ExtRow>; PROPERTY_ID_COUNT] = build_row_table();
+
+const fn build_row_table() -> [Option<&'static ExtRow>; PROPERTY_ID_COUNT] {
+    let mut table = [None; PROPERTY_ID_COUNT];
+    let mut family_index = 0;
+    while family_index < FAMILIES.len() {
+        let family = FAMILIES[family_index];
+        let mut i = 0;
+        while i < family.len() {
+            let entry = &family[i];
+            let index = entry.id as usize;
+            if index < PROPERTY_ID_COUNT {
+                table[index] = Some(entry);
+            }
+            i += 1;
+        }
+        family_index += 1;
+    }
+    table
+}
 
 /// Look up the row for an Ext property id in O(1).
 pub fn row(id: PropertyId) -> Option<&'static ExtRow> {
-    let table = ROW_TABLE.get_or_init(|| {
-        let mut table = vec![None; PROPERTY_ID_COUNT].into_boxed_slice();
-        for family in FAMILIES {
-            for entry in *family {
-                if let Some(slot) = table.get_mut(entry.id as usize) {
-                    *slot = Some(entry);
-                }
-            }
-        }
-        table
-    });
-    table.get(id as usize).copied().flatten()
+    ROW_TABLE.get(id as usize).copied().flatten()
 }
 
 /// Parse a row's initial text, cached once per pool.

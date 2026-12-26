@@ -9,7 +9,7 @@
 pub mod apply;
 pub mod rule_index;
 
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
 use crate::atom::AtomTable;
@@ -501,7 +501,8 @@ struct Resolver<'a, D: DomView> {
     class_buf_b: String,
     candidates: Candidates,
     pseudo_candidates: Candidates,
-    seen_buckets: FxHashSet<usize>,
+    seen_epoch: Vec<u32>,
+    seen_gen: u32,
     attr_memo: AttrMemo<'a>,
     expanded: Vec<IndexedDecl>,
     lazy_decls: Vec<IndexedDecl>,
@@ -564,7 +565,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
             class_buf_b: String::new(),
             candidates: Candidates::new(),
             pseudo_candidates: Candidates::new(),
-            seen_buckets: FxHashSet::default(),
+            seen_epoch: Vec::new(),
+            seen_gen: 0,
             attr_memo: AttrMemo::default(),
             expanded: Vec::new(),
             lazy_decls: Vec::new(),
@@ -947,7 +949,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             fingerprint: class_scan.fingerprint,
             inline_hash: attr_scan.inline_hash,
             lang_hash,
-            attr_hash: attr_scan.attr_key.unwrap_or(0),
+            attr_hash: attr_scan.attr_key.unwrap_or_default(),
             pos_bits,
             container_chain: self.container_chain_id,
         };
@@ -1532,7 +1534,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
             &query,
             &mut self.candidates,
             &mut self.tag_buf,
-            &mut self.seen_buckets,
+            &mut self.seen_epoch,
+            &mut self.seen_gen,
         );
         let ctx = MatchContext {
             scope_root: None,
@@ -1916,7 +1919,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
             &query,
             &mut self.pseudo_candidates,
             &mut self.tag_buf,
-            &mut self.seen_buckets,
+            &mut self.seen_epoch,
+            &mut self.seen_gen,
         );
         self.pseudo_candidates.iter().any(|&idx| {
             index.rules.get(idx as usize).is_some_and(|rule| {
@@ -2475,14 +2479,21 @@ fn gather_bucket_candidates<D: DomView>(
     query: &BucketQuery<'_, D>,
     out: &mut Candidates,
     tag_buf: &mut String,
-    seen_set: &mut FxHashSet<usize>,
+    seen_epoch: &mut Vec<u32>,
+    seen_gen: &mut u32,
 ) {
     let dom = query.dom;
     let atoms = query.atoms;
     let buckets = query.buckets;
     let node = query.node;
     let filter = query.filter;
-    let mut seen = SeenBuckets::new(seen_set);
+    *seen_gen = (*seen_gen).wrapping_add(1);
+    if *seen_gen == 0 {
+        seen_epoch.fill(0);
+        *seen_gen = 1;
+    }
+    let bucket_base = buckets.bucket_rules.as_ptr() as usize;
+    let mut seen = SeenBuckets::new(seen_epoch, *seen_gen, bucket_base);
     if query.is_root {
         extend_bucket(out, &buckets.root_rules);
     }
@@ -2538,28 +2549,52 @@ struct SeenBuckets<'a> {
     ptrs: [usize; SEEN_BUCKET_LIMIT],
     len: usize,
     overflow: bool,
-    set: &'a mut FxHashSet<usize>,
+    epoch: &'a mut Vec<u32>,
+    gen: u32,
+    base: usize,
 }
 
 impl<'a> SeenBuckets<'a> {
-    fn new(set: &'a mut FxHashSet<usize>) -> Self {
-        set.clear();
+    fn new(epoch: &'a mut Vec<u32>, gen: u32, base: usize) -> Self {
         Self {
             ptrs: [0; SEEN_BUCKET_LIMIT],
             len: 0,
             overflow: false,
-            set,
+            epoch,
+            gen,
+            base,
         }
     }
 
-    /// Appends a bucket once; past the fixed table a reusable set keeps it deduplicated.
+    fn mark(&mut self, key: usize) -> bool {
+        if key < self.base {
+            return true;
+        }
+        let offset = key - self.base;
+        if !offset.is_multiple_of(std::mem::size_of::<u32>()) {
+            return true;
+        }
+        let idx = offset / std::mem::size_of::<u32>();
+        if idx >= self.epoch.len() {
+            self.epoch.resize(idx + 1, 0);
+        }
+        if self.epoch.get(idx) == Some(&self.gen) {
+            return false;
+        }
+        if let Some(slot) = self.epoch.get_mut(idx) {
+            *slot = self.gen;
+        }
+        true
+    }
+
+    /// Appends a bucket once; past the fixed table the epoch array keeps it deduplicated.
     fn add(&mut self, out: &mut Candidates, bucket: &[u32]) {
         if bucket.is_empty() {
             return;
         }
         let key = bucket.as_ptr() as usize;
         if self.overflow {
-            if self.set.insert(key) {
+            if self.mark(key) {
                 out.extend_from_slice(bucket);
             }
             return;
@@ -2576,10 +2611,11 @@ impl<'a> SeenBuckets<'a> {
             return;
         }
         self.overflow = true;
-        for &known in self.ptrs.iter() {
-            self.set.insert(known);
+        let ptrs = self.ptrs;
+        for known in ptrs {
+            self.mark(known);
         }
-        self.set.insert(key);
+        self.mark(key);
         out.extend_from_slice(bucket);
     }
 }
@@ -3456,17 +3492,18 @@ mod tests {
 
     #[test]
     fn seen_buckets_dedup_repeated_buckets_past_limit() {
-        let buckets: Vec<Vec<u32>> = (0..10).map(|i| vec![i as u32, 100 + i as u32]).collect();
+        let arena: Vec<u32> = (0..10u32).flat_map(|i| [i, 100 + i]).collect();
+        let buckets: Vec<&[u32]> = (0..10).map(|i| &arena[i * 2..i * 2 + 2]).collect();
         let mut out = Candidates::new();
-        let mut set = FxHashSet::default();
-        let mut seen = SeenBuckets::new(&mut set);
-        for bucket in &buckets[..9] {
+        let mut epoch = Vec::new();
+        let mut seen = SeenBuckets::new(&mut epoch, 1, arena.as_ptr() as usize);
+        for &bucket in &buckets[..9] {
             seen.add(&mut out, bucket);
         }
         for _ in 0..1000 {
-            seen.add(&mut out, &buckets[8]);
+            seen.add(&mut out, buckets[8]);
         }
-        seen.add(&mut out, &buckets[9]);
+        seen.add(&mut out, buckets[9]);
         assert_eq!(out.len(), 20);
         assert!(seen.overflow);
     }

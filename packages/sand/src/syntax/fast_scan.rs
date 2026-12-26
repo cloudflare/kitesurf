@@ -385,17 +385,15 @@ struct Scanner<'a> {
     keep_at: &'a mut dyn FnMut(&str, &str) -> bool,
     depth: u16,
     emitted: usize,
+    truncated: bool,
 }
 
 impl Scanner<'_> {
     /// Scans the rules of a sheet or block and returns the block's closing brace, or `hi`.
-    fn scan_list(&mut self, lo: usize, hi: usize, out: &mut Vec<FastRule>) -> usize {
+    fn scan_list(&mut self, lo: usize, hi: usize, emit: &mut dyn FnMut(FastRule)) -> usize {
         let in_block = self.depth > 0;
         if self.depth >= self.limits.max_nesting_depth {
             return scan_block_has_nested_brace(self.bytes, lo, hi).0;
-        }
-        if !in_block {
-            out.reserve((hi.saturating_sub(lo) / 64).min(4096));
         }
         self.depth += 1;
         let mut pos = lo;
@@ -406,17 +404,27 @@ impl Scanner<'_> {
                 return pos;
             }
             pos = if self.bytes.get(pos) == Some(&b'@') && starts_ident(self.bytes, pos + 1, hi) {
-                self.scan_at_rule(pos, hi, out)
+                self.scan_at_rule(pos, hi, emit)
             } else {
-                self.scan_style_rule(pos, hi, out)
+                self.scan_style_rule(pos, hi, emit)
             };
+        }
+        if self.emitted >= self.limits.max_tokens && pos < hi {
+            let rest = skip_trivia(self.bytes, pos, hi);
+            let at_close = in_block && self.bytes.get(rest) == Some(&b'}');
+            self.truncated |= rest < hi && !at_close;
         }
         self.depth -= 1;
         scan_block_has_nested_brace(self.bytes, pos, hi).0
     }
 
     #[inline(never)]
-    fn scan_style_rule(&mut self, start: usize, hi: usize, out: &mut Vec<FastRule>) -> usize {
+    fn scan_style_rule(
+        &mut self,
+        start: usize,
+        hi: usize,
+        emit: &mut dyn FnMut(FastRule),
+    ) -> usize {
         let (term, kind) = scan_statement(self.bytes, start, hi, self.depth > 1);
         if kind != b'{' {
             return if kind == b';' { term + 1 } else { term };
@@ -433,20 +441,20 @@ impl Scanner<'_> {
         };
         if !selector.is_empty() {
             self.emitted += 1;
-            out.push(rule);
+            emit(rule);
         }
         next
     }
 
     #[inline(never)]
-    fn scan_at_rule(&mut self, start: usize, hi: usize, out: &mut Vec<FastRule>) -> usize {
+    fn scan_at_rule(&mut self, start: usize, hi: usize, emit: &mut dyn FnMut(FastRule)) -> usize {
         let name_end = scan_ident(self.bytes, start + 1, hi);
         let name = Span::new((start + 1) as u32, name_end as u32);
         let (term, kind) = scan_statement(self.bytes, name_end, hi, self.depth > 1);
         let prelude = trim_span(self.bytes, name_end, term);
         if kind != b'{' {
             self.emitted += 1;
-            out.push(at_rule(name, prelude, None, Vec::new()));
+            emit(at_rule(name, prelude, None, Vec::new()));
             return if kind == b';' { term + 1 } else { term };
         }
         let name_str = name.slice(self.src);
@@ -459,14 +467,40 @@ impl Scanner<'_> {
         let close = if decl_body {
             scan_block_has_nested_brace(self.bytes, term + 1, hi).0
         } else {
-            self.scan_list(term + 1, hi, &mut nested)
+            self.scan_list(term + 1, hi, &mut |rule| nested.push(rule))
         };
         let next = (close + 1).min(hi);
         let block = Some(Span::new((term + 1) as u32, close as u32));
         self.emitted += 1;
-        out.push(at_rule(name, prelude, block, nested));
+        emit(at_rule(name, prelude, block, nested));
         next
     }
+}
+
+/// Streams top-level rules to `visit`; returns false when truncated at `limits.max_tokens`.
+pub fn scan_stylesheet_fast_streaming(
+    src: &str,
+    limits: &StyleLimits,
+    visit: impl FnMut(FastRule),
+) -> bool {
+    let mut keep_at = |_: &str, _: &str| true;
+    scan_stylesheet_fast_streaming_filtered(src, limits, &mut keep_at, visit)
+}
+
+/// Streams rules with the at-rule prefilter; returns false when truncated at
+/// `limits.max_tokens`.
+pub fn scan_stylesheet_fast_streaming_filtered(
+    src: &str,
+    limits: &StyleLimits,
+    keep_at: &mut dyn FnMut(&str, &str) -> bool,
+    mut visit: impl FnMut(FastRule),
+) -> bool {
+    #[rustfmt::skip]
+    let mut scanner = Scanner {
+        src, bytes: src.as_bytes(), limits, keep_at, depth: 0, emitted: 0, truncated: false,
+    };
+    scanner.scan_list(0, src.len(), &mut visit);
+    !scanner.truncated
 }
 
 /// Scans a stylesheet in one pass without tokenizing declaration bodies.
@@ -475,10 +509,8 @@ pub fn scan_stylesheet_fast(
     limits: &StyleLimits,
     keep_at: &mut dyn FnMut(&str, &str) -> bool,
 ) -> Vec<FastRule> {
-    #[rustfmt::skip]
-    let mut scanner = Scanner { src, bytes: src.as_bytes(), limits, keep_at, depth: 0, emitted: 0 };
-    let mut out = Vec::new();
-    scanner.scan_list(0, src.len(), &mut out);
+    let mut out = Vec::with_capacity((src.len() / 64).min(4096));
+    scan_stylesheet_fast_streaming_filtered(src, limits, keep_at, |rule| out.push(rule));
     out
 }
 
