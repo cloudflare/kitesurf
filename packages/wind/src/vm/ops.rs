@@ -19,7 +19,9 @@ pub(crate) use super::string_key::{find_string_atom, string_to_atom};
 
 #[path = "to_primitive_fast.rs"]
 mod to_primitive_fast;
-pub(crate) use to_primitive_fast::to_primitive_object_fast;
+pub(crate) use to_primitive_fast::{
+    date_time_number_fast, number_or_date_pair, to_primitive_object_fast,
+};
 
 use crate::bigint::BigInt;
 use std::cmp::Ordering;
@@ -89,7 +91,9 @@ fn to_primitive(vm: &mut Vm, host: Host<'_>, value: Value, hint: Hint) -> Res<Va
     if !value.is_object() {
         return Ok(value);
     }
-    if let Some(prim) = to_primitive_fast::to_primitive_object_fast(vm, value) {
+    if let Some(prim) =
+        to_primitive_fast::to_primitive_object_fast(vm, value, hint == PrimitiveHint::Number)
+    {
         return Ok(prim);
     }
     let base = vm.enter_roots();
@@ -162,7 +166,8 @@ fn convert_operands(
 /// Converts `value` to an IEEE 754 number.
 pub(crate) fn to_number(vm: &mut Vm, host: Host<'_>, value: Value) -> Res<f64> {
     if value.is_object() {
-        return crate::builtins::to_num(vm, host, value);
+        return to_primitive_fast::date_time_number_fast(vm, value)
+            .map_or_else(|| crate::builtins::to_num(vm, host, value), Ok);
     }
     if value.is_f64() {
         return Ok(value.as_f64_unchecked());

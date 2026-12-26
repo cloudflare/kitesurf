@@ -41,7 +41,7 @@ pub(crate) fn to_primitive(
     if !value.is_object() {
         return Ok(value);
     }
-    if let Some(prim) = ops::to_primitive_object_fast(vm, value) {
+    if let Some(prim) = ops::to_primitive_object_fast(vm, value, !hint_string) {
         return Ok(prim);
     }
     let base = vm.enter_roots();

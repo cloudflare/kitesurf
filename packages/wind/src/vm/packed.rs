@@ -84,7 +84,6 @@ macro_rules! packed {
 }
 
 packed! {
-    sub_slow(left: Value, right: Value, pc: u32) in ops;
     mul_slow(left: Value, right: Value, pc: u32) in ops;
     div_slow(left: Value, right: Value, pc: u32) in ops;
     mod_slow(left: Value, right: Value, pc: u32) in ops;
@@ -98,6 +97,20 @@ packed! {
     read_global(word: u32, pc: u32) in cold_ops;
     write_global(reg: u8, name: u16, pc: u32) in cold_ops;
     keep(kept: u8, pc: u32) in arguments;
+}
+
+#[inline(never)]
+pub(super) fn sub_slow(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    left: Value,
+    right: Value,
+    pc: u32,
+) -> Packed {
+    if let Some((a, b)) = ops::number_or_date_pair(vm, left, right) {
+        return Packed::from_bits(Value::from_number(a - b).to_bits());
+    }
+    ops::sub_slow(vm, host, left, right, pc).into()
 }
 
 #[inline(always)]
@@ -209,6 +222,10 @@ pub(super) fn cold_compare(
         } else {
             ord.is_le()
         };
+        return Packed::from_bits(super::dispatch::bool_value(result).to_bits());
+    }
+    if let Some((a, b)) = ops::number_or_date_pair(vm, left, right) {
+        let result = if op == Opcode::Lt { a < b } else { a <= b };
         return Packed::from_bits(super::dispatch::bool_value(result).to_bits());
     }
     dispatch_cold::cold_compare(vm, host, op, left, right, pc).into()

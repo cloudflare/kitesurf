@@ -270,7 +270,7 @@ pub(super) fn parse_int_shortcut(vm: &mut Vm, argc: u8, first: Value, second: Va
 /// Fast path for `Number(x)` calls (never `new Number`) on primitives and flat Latin-1
 /// decimal integers. Objects, symbols, bigints, floats, and prefixes return `Value::EMPTY`.
 #[inline(never)]
-pub(super) fn number_call(vm: &Vm, first: Value, count: usize) -> Value {
+pub(super) fn number_call(vm: &mut Vm, first: Value, count: usize) -> Value {
     if count == 0 {
         return Value::from_i32(0);
     }
@@ -291,6 +291,10 @@ pub(super) fn number_call(vm: &Vm, first: Value, count: usize) -> Value {
             return Value::EMPTY;
         };
         return parse_number_bytes(bytes).unwrap_or(Value::EMPTY);
+    }
+    if first.is_object() {
+        return crate::vm::ops::date_time_number_fast(vm, first)
+            .map_or(Value::EMPTY, Value::from_number);
     }
     Value::EMPTY
 }

@@ -785,7 +785,7 @@ fn string_call_shortcut(vm: &mut Vm, count: usize, first: Value) -> Value {
         });
     }
     if first.is_object() {
-        return ops::to_primitive_object_fast(vm, first).unwrap_or(Value::EMPTY);
+        return ops::to_primitive_object_fast(vm, first, false).unwrap_or(Value::EMPTY);
     }
     vm.heap
         .strings

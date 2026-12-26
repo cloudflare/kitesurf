@@ -46,10 +46,55 @@ fn fill_undefined_text(vm: &mut Vm) -> Value {
     value
 }
 
+/// Reads the time value of an unmodified `Date` for numeric `ToPrimitive` without JS calls.
+/// Returns `None` for subclasses, cross-realm dates, own hooks, or mutated `Date.prototype`.
+#[inline(always)]
+pub(crate) fn date_time_number_fast(vm: &mut Vm, value: Value) -> Option<f64> {
+    let id = value.as_object()?;
+    let raw = id.raw() as usize;
+    let Some(&[g0, g1]) = vm.heap.cells.get(raw..raw + 2) else {
+        return None;
+    };
+    let (word0, word3, time_bits) = (g0[0], g1[1], g1[0]);
+    if ((word3 >> 16) & 0xFF) as u8 != ObjectKind::Date as u8 {
+        return None;
+    }
+    let date_proto = vm.intrinsics.date_proto?;
+    if (word0 >> 32) as u32 != date_proto.raw() {
+        return None;
+    }
+    let shape = ShapeId(word0 as u32);
+    let clean_shape = shape == ShapeId::EMPTY
+        || (shape.is_dynamic() && !vm.heap.shapes.has_custom_to_primitive(shape));
+    if !clean_shape || !crate::vm::name_lists::clean_date_to_primitive_proto(vm) {
+        return None;
+    }
+    Some(f64::from_bits(time_bits))
+}
+
+/// Extracts numeric values from a pair of numbers or unmodified `Date` instances.
+/// Skips rooting and `ToPrimitive` dispatch for Date subtraction and ordered comparisons.
+#[inline(never)]
+pub(crate) fn number_or_date_pair(vm: &mut Vm, left: Value, right: Value) -> Option<(f64, f64)> {
+    let a = match left.as_f64() {
+        Some(n) => n,
+        None => date_time_number_fast(vm, left)?,
+    };
+    let b = match right.as_f64() {
+        Some(n) => n,
+        None => date_time_number_fast(vm, right)?,
+    };
+    Some((a, b))
+}
+
 /// Converts a clean plain object or dense array to its primitive string without calls or roots.
 /// Returns `None` for any mutated prototype, custom hook, exotic object, or non-dense array.
 #[inline(never)]
-pub(crate) fn to_primitive_object_fast(vm: &mut Vm, value: Value) -> Option<Value> {
+pub(crate) fn to_primitive_object_fast(
+    vm: &mut Vm,
+    value: Value,
+    hint_number: bool,
+) -> Option<Value> {
     let id = value.as_object()?;
     let header = vm.heap.header(id);
     match header.kind {
@@ -78,6 +123,7 @@ pub(crate) fn to_primitive_object_fast(vm: &mut Vm, value: Value) -> Option<Valu
             let joined = crate::builtins::array::join::join_plain(vm, value, Value::UNDEFINED);
             (!joined.is_empty()).then_some(joined)
         }
+        ObjectKind::Date if hint_number => date_time_number_fast(vm, value).map(Value::from_number),
         _ => None,
     }
 }
@@ -90,7 +136,7 @@ pub(super) fn add_with_empty(vm: &mut Vm, other: Value) -> Option<Value> {
         return Some(other);
     }
     if other.is_object() {
-        return to_primitive_object_fast(vm, other);
+        return to_primitive_object_fast(vm, other, false);
     }
     if other.is_undefined() {
         return Some(cached_undefined_text(vm));

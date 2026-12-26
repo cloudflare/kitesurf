@@ -550,6 +550,10 @@ fn settle(vm: &mut Vm, slot: usize, outcome: CallOutcome) -> Ran {
     }
 }
 
+#[inline(always)]
+fn settle_outcome(outcome: CallOutcome, vm: &mut Vm, slot: usize) -> Ran {
+    settle(vm, slot, outcome)
+}
 #[cold]
 #[inline(never)]
 fn fail_callee_ran(vm: &mut Vm, instr_pc: u32, callee: Value) -> Ran {
@@ -749,10 +753,19 @@ pub(crate) fn construct_ic(
     resume_pc: u32,
 ) -> Ran {
     let slot = vm.top_reg_base() + usize::from(a);
-    let outcome = construct_any(vm, host, a, argc, instr_pc, resume_pc);
-    settle(vm, slot, outcome)
+    if argc == 0
+        && let Some(date_proto) = vm.intrinsics.date_proto
+        && vm.heap.call_limit() != 0
+        && vm.regs.get(slot).and_then(|v| v.as_object()) == vm.intrinsics.date_ctor
+    {
+        let time = crate::builtins::date_math::time_clip(host.now_ms());
+        let id = crate::builtins::date::alloc_date_object(vm, date_proto, time.to_bits());
+        set_reg(vm, slot, Value::from_object(id));
+        return Ran::Done;
+    }
+    construct_any(vm, host, a, argc, instr_pc, resume_pc)
 }
-#[inline(always)]
+#[inline(never)]
 fn construct_any(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -760,9 +773,9 @@ fn construct_any(
     argc: u8,
     instr_pc: u32,
     resume_pc: u32,
-) -> CallOutcome {
+) -> Ran {
     let Some((site, _)) = current_site(vm, a, argc, instr_pc, resume_pc) else {
-        return CallOutcome::Unhandled;
+        return Ran::Unhandled;
     };
     let callee_slot = site.caller_base + usize::from(a);
     let callee = vm
@@ -771,7 +784,7 @@ fn construct_any(
         .copied()
         .unwrap_or(Value::UNDEFINED);
     let Some(callee_id) = callee.as_object() else {
-        return fail_constructor(vm, instr_pc, callee);
+        return settle_outcome(fail_constructor(vm, instr_pc, callee), vm, callee_slot);
     };
     vm.safe_point(host);
     // Direct `new Array(n)` cannot throw for non-negative i32 lengths and uses the fixed
@@ -787,27 +800,30 @@ fn construct_any(
         };
         if let Some(len) = len {
             let value = crate::builtins::array_with_len_proto(vm, len, vm.intrinsics.array_proto);
-            return CallOutcome::Value(value);
+            set_reg(vm, callee_slot, value);
+            return Ran::Done;
         }
     }
     if super_call::push_construct(vm, MAX_CALL_DEPTH, callee_id, site).is_some() {
-        return CallOutcome::Pushed;
+        return Ran::Caught;
     }
     let header = vm.heap.header(callee_id);
     if header.kind == ObjectKind::Closure {
         #[cfg(test)]
         crate::counters::count(crate::counters::Event::SlowCall);
-        return push_js_frame(vm, host, callee_id, site, true);
+        let outcome = push_js_frame(vm, host, callee_id, site, true);
+        return settle_outcome(outcome, vm, callee_slot);
     }
     store_pc(vm, resume_pc);
     let args = read_call_args(vm, site.caller_base + usize::from(a) + 1, argc);
     let result = match header.kind {
         ObjectKind::NativeFn => {
             if header.flags & FLAG_CTOR == 0 || header.flags & FLAG_NON_CONSTRUCTIBLE != 0 {
-                return fail_constructor(vm, instr_pc, callee);
+                return settle_outcome(fail_constructor(vm, instr_pc, callee), vm, callee_slot);
             }
             let Some(native) = vm.natives.get(header.aux_u32 as usize).copied() else {
-                return fail_kind(vm, instr_pc, ErrorKind::InternalError, ERR_NATIVE_MISSING);
+                let outcome = fail_kind(vm, instr_pc, ErrorKind::InternalError, ERR_NATIVE_MISSING);
+                return settle_outcome(outcome, vm, callee_slot);
             };
             native.invoke(vm, host, callee, &args)
         }
@@ -817,11 +833,14 @@ fn construct_any(
         ObjectKind::Proxy => {
             crate::builtins::proxy::proxy_construct(vm, host, callee_id, &args, callee)
         }
-        _ => return fail_constructor(vm, instr_pc, callee),
+        _ => return settle_outcome(fail_constructor(vm, instr_pc, callee), vm, callee_slot),
     };
     match result {
-        Ok(value) => CallOutcome::Value(value),
-        Err(error) => fail_call(vm, instr_pc, error),
+        Ok(value) => {
+            set_reg(vm, callee_slot, value);
+            Ran::Done
+        }
+        Err(error) => settle_outcome(fail_call(vm, instr_pc, error), vm, callee_slot),
     }
 }
 /// Calls a host object method in one crossing; `None` falls back to get+call.

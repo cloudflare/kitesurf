@@ -31,6 +31,23 @@ const NOT_DATE: &str = "this is not a Date object.";
 const NOT_PRIMITIVE: &str = "cannot convert object to primitive value";
 const TO_PRIMITIVE_NAME: &str = "[Symbol.toPrimitive]";
 
+/// Allocates an empty `Date` instance with clipped millisecond bits `time_bits`.
+/// Roots `proto` under `gc_zeal` and pops directly from `free_heads[0]` otherwise.
+#[inline(always)]
+pub(crate) fn alloc_date_object(vm: &mut Vm, proto: ObjectId, time_bits: u64) -> ObjectId {
+    #[cfg(not(feature = "gc_zeal"))]
+    {
+        vm.heap.alloc_date_fast(proto, time_bits)
+    }
+    #[cfg(feature = "gc_zeal")]
+    {
+        let mut header = crate::heap::ObjHeader::new(ObjectKind::Date);
+        header.proto = Some(proto);
+        header.payload = time_bits;
+        vm.rooted_alloc_object(SlabClass::Class0, header)
+    }
+}
+
 fn require_date(vm: &Vm, this: Value) -> R<ObjectId> {
     this.as_object()
         .filter(|id| vm.heap.kind_of(*id) == ObjectKind::Date)
@@ -292,6 +309,12 @@ fn date_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Val
         },
         _ => component_time(vm, host, args, false)?,
     };
+    if this.as_object() == vm.intrinsics.date_ctor
+        && let Some(date_proto) = vm.intrinsics.date_proto
+    {
+        let id = alloc_date_object(vm, date_proto, dm::time_clip(time).to_bits());
+        return Ok(Value::from_object(id));
+    }
     let proto = match this
         .as_object()
         .and_then(|id| crate::vm::fast_prototype(vm, id, Atom::PROTOTYPE))
@@ -596,7 +619,10 @@ fn to_temporal_instant(
 
 #[optimize(size)]
 fn to_json(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Value]) -> R<Value> {
-    let primitive = to_primitive_impl(vm, host, this, Some("number"), false)?;
+    let primitive = match crate::vm::ops::date_time_number_fast(vm, this) {
+        Some(time) => Value::from_number(time),
+        None => to_primitive_impl(vm, host, this, Some("number"), false)?,
+    };
     if primitive.is_number() {
         let number = primitive.as_f64().unwrap_or(f64::NAN);
         if !number.is_finite() {
@@ -621,7 +647,7 @@ fn to_json(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Valu
 }
 
 #[optimize(size)]
-fn install_to_primitive(vm: &mut Vm, date_proto: ObjectId) {
+fn install_to_primitive(vm: &mut Vm, date_proto: ObjectId) -> Option<ObjectId> {
     let name_atom = vm.atoms.intern(TO_PRIMITIVE_NAME);
     let native = vm.register_native(name_atom, date_to_primitive);
     if let Some(id) = native.as_object() {
@@ -632,6 +658,7 @@ fn install_to_primitive(vm: &mut Vm, date_proto: ObjectId) {
     set_function_meta(vm, native, TO_PRIMITIVE_NAME, 1);
     let atom = Atom::from_symbol(SYMBOL_TO_PRIMITIVE);
     let _ = define_data(vm, date_proto, atom, native, PropertyFlags::CONFIGURABLE);
+    native.as_object()
 }
 
 const DATE_METHODS: &[MethodSpec] = &[
@@ -708,7 +735,12 @@ pub fn install_date_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         let flags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
         let _ = define_data(vm, date_proto, gmt_atom, utc, flags);
     }
-    install_to_primitive(vm, date_proto);
+    let date_to_primitive = install_to_primitive(vm, date_proto);
+    intrinsics.date_proto = Some(date_proto);
+    intrinsics.date_ctor = constructor.as_object();
+    intrinsics.date_value_of = super::object::own_entry(vm, date_proto, Atom::VALUE_OF)
+        .and_then(|entry| entry.value.as_object());
+    intrinsics.date_to_primitive = date_to_primitive;
     vm.exit_roots(base);
 }
 
