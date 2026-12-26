@@ -304,3 +304,58 @@ fn clean_date_to_primitive_proto_slow(vm: &mut Vm) -> bool {
     vm.name_lists.tables_mut().clean_date_to_primitive_proto = Some(epoch);
     true
 }
+
+/// Reports whether `proto` and its ancestors are plain ordinary objects with none of `fields`.
+/// Watched prototypes bump the global epoch on any write, invalidating the cached answer.
+pub(crate) fn has_no_desc_fields(vm: &mut Vm, proto: Option<ObjectId>, fields: &[Atom; 6]) -> bool {
+    let Some(proto) = proto else {
+        return true;
+    };
+    let header = vm.heap.header(proto);
+    if header.proto.is_none()
+        && header.kind == ObjectKind::Ordinary
+        && vm.global_object != Some(proto)
+        && (header.shape == ShapeId::EMPTY || header.shape.is_dynamic())
+    {
+        if vm.name_lists.tables().and_then(|t| t.plain_desc_root_shape) == Some(header.shape) {
+            return true;
+        }
+        if !check_no_desc_fields(vm, proto, fields) {
+            return false;
+        }
+        vm.name_lists.tables_mut().plain_desc_root_shape = Some(header.shape);
+        return true;
+    }
+    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    if vm.name_lists.tables().and_then(|t| t.plain_desc_proto) == Some((proto, epoch)) {
+        return true;
+    }
+    if !check_no_desc_fields(vm, proto, fields) {
+        return false;
+    }
+    watch(vm, proto, None);
+    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
+    vm.name_lists.tables_mut().plain_desc_proto = Some((proto, epoch));
+    true
+}
+
+fn check_no_desc_fields(vm: &Vm, start: ObjectId, fields: &[Atom; 6]) -> bool {
+    let mut current = Some(start);
+    while let Some(id) = current {
+        let header = vm.heap.header(id);
+        if header.kind != ObjectKind::Ordinary
+            || header.shape == ShapeId::PROXY
+            || vm.global_object == Some(id)
+        {
+            return false;
+        }
+        if fields
+            .iter()
+            .any(|&atom| own_private(vm, id, atom).is_some())
+        {
+            return false;
+        }
+        current = header.proto;
+    }
+    true
+}

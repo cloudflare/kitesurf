@@ -300,7 +300,7 @@ pub(crate) fn finalize_detached(
     } else {
         core::mem::take(&mut func.consts)
     };
-    let (chunk_atoms, child_chunks, upvalues, const_arrays) = if large {
+    let (chunk_atoms, child_chunks, upvalues, const_arrays, class_defs) = if large {
         let const_arrays = if func.const_arrays.is_empty() {
             Box::default()
         } else {
@@ -309,11 +309,20 @@ pub(crate) fn finalize_detached(
             func.const_arrays = Vec::new();
             moved.into_boxed_slice()
         };
+        let class_defs = if func.class_defs.is_empty() {
+            Box::default()
+        } else {
+            let mut moved = Vec::with_capacity(func.class_defs.len());
+            moved.append(&mut func.class_defs);
+            func.class_defs = Vec::new();
+            moved.into_boxed_slice()
+        };
         (
             relocate_copy_vec(&mut func.chunk_atoms),
             relocate_copy_vec(&mut func.child_chunks),
             relocate_copy_vec(&mut func.upvalues),
             const_arrays,
+            class_defs,
         )
     } else {
         (
@@ -321,6 +330,7 @@ pub(crate) fn finalize_detached(
             core::mem::take(&mut func.child_chunks),
             core::mem::take(&mut func.upvalues),
             core::mem::take(&mut func.const_arrays).into_boxed_slice(),
+            core::mem::take(&mut func.class_defs).into_boxed_slice(),
         )
     };
     let cold = ChunkBody::pack_cold(
@@ -350,6 +360,7 @@ pub(crate) fn finalize_detached(
         expected_slots: func.expected_slots,
         ctor_samples: func.ctor_samples,
     };
+    body.set_class_defs(class_defs);
     if func.steps_before_jump {
         let mut targets = Vec::new();
         fuse_superinstructions(&mut body, &mut targets);

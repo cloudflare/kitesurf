@@ -10,6 +10,9 @@ pub(crate) mod class_fields;
 #[path = "class_fields_patch.rs"]
 mod class_fields_patch;
 
+#[path = "class_def.rs"]
+mod class_def;
+
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
@@ -112,7 +115,27 @@ impl<'a> Compiler<'a> {
         let mut class_name_reg = None;
         if let Some(atom) = class_name {
             let (reg, wide) = self.alloc_local_slot(span)?;
-            let early = reads_class_name_early(arena, class_id, atom, self.atom_eval);
+            let has_computed = arena.class_elems(elems).iter().any(|elem| {
+                matches!(
+                    elem,
+                    ClassElementAst::Method {
+                        key: PropKey::Computed(_),
+                        ..
+                    } | ClassElementAst::Field {
+                        key: PropKey::Computed(_),
+                        ..
+                    }
+                )
+            });
+            let early = if !derived && !has_computed {
+                false
+            } else if !has_computed
+                && let ExprKind::Identifier(name) = &arena.expr(unwrap_paren(arena, heritage)).kind
+            {
+                *name == atom
+            } else {
+                reads_class_name_early(arena, class_id, atom, self.atom_eval)
+            };
             self.bind_local_slot(atom, BindingKind::Const, reg, wide, class_end, early, false)?;
             if early {
                 self.emit_reset_local(reg, wide, span)?;
@@ -295,6 +318,27 @@ impl<'a> Compiler<'a> {
         // A class is its constructor, so its text is the text of the whole class.
         self.chunks
             .set_text_span(ctor_chunk, self.arena.classes[class_id.0 as usize].span);
+        if let Some(folded_statics) = self.try_emit_define_class(
+            dst,
+            elems,
+            build,
+            name,
+            heritage_reg,
+            ctor_func,
+            ctor_chunk,
+            ctor_length,
+            field_chunk,
+            hidden_fields,
+            span,
+        )? {
+            if let Some((reg, wide)) = class_name_reg {
+                match wide {
+                    Some(slot) => self.emit_set_wide_local(dst, slot, span),
+                    None => self.emit_mov(reg, dst, span),
+                }
+            }
+            return self.emit_static_ops(&build.static_entries[folded_statics..], dst, span);
+        }
         let ctor_idx = self.push_child_chunk(ctor_chunk)?;
         let payload = ctor_idx as u32 | ((heritage_reg as u32) << 16);
         self.emit_ext(ExtOp::CreateClass, dst as u16, payload, span);

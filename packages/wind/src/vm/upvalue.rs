@@ -20,7 +20,7 @@ use super::call::closure_payload;
 use super::property_cold::{atom_index, closure_has_prototype};
 
 mod create;
-pub(crate) use create::create_closure;
+pub(crate) use create::{create_closure, create_closure_with};
 pub(super) use create::new_closure_in_loop;
 
 #[inline(always)]
@@ -593,14 +593,38 @@ pub(super) fn name_function(
     crate::builtins::object::define_data(vm, id, atom, name, flags)
 }
 
+fn plain_closure(vm: &Vm, header: ObjHeader, initial: &InitialMeta) -> bool {
+    if header.kind != ObjectKind::Closure
+        || header.shape != ShapeId::EMPTY
+        || header.aux != 0
+        || header.flags & CLOSURE_META_FLAG != 0
+        || !(header.inline_cap == 0 || header.inline_cap >= 3)
+        || initial.bound
+        || !closure_has_prototype(vm, header)
+    {
+        return false;
+    }
+    let Some(chunk_flags) = super::call::closure_flags(vm, header) else {
+        return false;
+    };
+    chunk_flags.0 & (ChunkFlags::CONSTRUCTOR | ChunkFlags::DERIVED_CTOR | ChunkFlags::GENERATOR)
+        == 0
+}
+
 fn materialize_named_closure(vm: &mut Vm, id: ObjectId, name: Option<Value>) -> bool {
-    let mut header = vm.heap.header(id);
+    let header = vm.heap.header(id);
     if header.kind != ObjectKind::Closure || header.flags & CLOSURE_META_FLAG != 0 {
         return false;
     }
+    let initial = InitialMeta::of(vm, header);
+    if plain_closure(vm, header, &initial)
+        && materialize_plain_closure(vm, id, &initial, name).is_some()
+    {
+        return true;
+    }
+    let mut header = header;
     header.flags |= CLOSURE_META_FLAG;
     vm.heap.set_header(id, &header);
-    let initial = InitialMeta::of(vm, header);
     let base = vm.enter_roots();
     vm.root_temp(Value::from_object(id));
     let flags = PropertyFlags::CONFIGURABLE;
@@ -621,6 +645,65 @@ fn materialize_named_closure(vm: &mut Vm, id: ObjectId, name: Option<Value>) -> 
     }
     vm.exit_roots(base);
     true
+}
+
+pub(super) fn read_unmaterialized_prototype(
+    vm: &mut Vm,
+    id: ObjectId,
+    header: ObjHeader,
+) -> Option<Value> {
+    let initial = InitialMeta::of(vm, header);
+    if !plain_closure(vm, header, &initial) {
+        return None;
+    }
+    materialize_plain_closure(vm, id, &initial, None)
+}
+
+fn materialize_plain_closure(
+    vm: &mut Vm,
+    id: ObjectId,
+    initial: &InitialMeta,
+    name: Option<Value>,
+) -> Option<Value> {
+    let proto_shape = super::instance_of::fn_proto_shape(vm);
+    let fn_shape = super::instance_of::closure_proto_shape(vm);
+    if !proto_shape.is_dynamic() || !fn_shape.is_dynamic() {
+        return None;
+    }
+    let base = vm.enter_roots();
+    vm.root_temp(Value::from_object(id));
+    let name = name.unwrap_or_else(|| {
+        let text = vm.atoms.resolve(initial.name).unwrap_or("");
+        Value::from_string(vm.heap.strings.intern_name(text))
+    });
+    vm.root_temp(name);
+    let length = Value::from_i32(initial.length);
+    let mut proto_header = ObjHeader::new(ObjectKind::Ordinary);
+    proto_header.shape = ShapeId::EMPTY;
+    proto_header.proto = vm.intrinsics.object_proto;
+    proto_header.flags |= crate::heap::FLAG_IS_PROTO;
+    let prototype = vm.rooted_alloc_object(SlabClass::Class1, proto_header);
+    vm.heap
+        .set_inline_value(prototype, 0, Value::from_object(id));
+    vm.heap.set_shape(prototype, proto_shape);
+    let proto_value = Value::from_object(prototype);
+    vm.root_temp(proto_value);
+    let mut updated = vm.heap.header(id);
+    updated.flags |= CLOSURE_META_FLAG;
+    updated.shape = fn_shape;
+    if updated.inline_cap >= 3 {
+        vm.heap.set_inline_value(id, 0, length);
+        vm.heap.set_inline_value(id, 1, name);
+        vm.heap.set_inline_value(id, 2, proto_value);
+        vm.heap.set_header(id, &updated);
+    } else {
+        let buffer = vm.heap.alloc_overflow(&[length, name, proto_value]);
+        updated.aux = buffer.raw();
+        vm.heap.set_header(id, &updated);
+        note_closure_overflow(vm, id);
+    }
+    vm.exit_roots(base);
+    Some(proto_value)
 }
 
 /// What `length` and `name` start with. A bound function without them was made while its target

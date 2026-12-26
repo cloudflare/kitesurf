@@ -43,7 +43,7 @@ mod with_env;
 
 pub(super) use with_env::skip_empty_scope_step;
 
-use define::{define_accessor_prop, define_computed_prop, define_data_prop};
+use define::{define_accessor_prop, define_class, define_computed_prop, define_data_prop};
 
 pub(super) use direct_eval::{
     GlobalLookup, clear_global_identifier, is_global_object, sync_global_write,
@@ -287,6 +287,7 @@ fn run_ext_step(
         ExtOp::NewClosure
         | ExtOp::CloseUpvals
         | ExtOp::CreateClass
+        | ExtOp::DefineClass
         | ExtOp::SetHomeObject
         | ExtOp::CreatePrivateKey
         | ExtOp::GetPrivateKey
@@ -709,6 +710,11 @@ fn run_class(
         ExtOp::CreateClass => {
             let heritage = (args.payload >> 16) as u16;
             super::call::create_class(vm, host, base, reg, args.atom16(), heritage, instr_pc)?;
+            Ok(ExtOutcome::Continue)
+        }
+        ExtOp::DefineClass => {
+            let heritage = (args.payload >> 16) as u16;
+            define_class(vm, host, base, reg, args.atom16(), heritage)?;
             Ok(ExtOutcome::Continue)
         }
         ExtOp::SetHomeObject => {

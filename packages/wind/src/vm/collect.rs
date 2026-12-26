@@ -118,12 +118,18 @@ impl Vm {
     pub(crate) fn collect_due(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
         if self.heap.unswept.is_some() {
             self.heap.sweep_step();
+            self.clear_collection_caches();
             return GcStats::default();
         }
         if !self.heap.wants_full_collection() {
             return self.collect_young(host);
         }
         self.collect_all(host, false)
+    }
+
+    pub(super) fn clear_collection_caches(&mut self) {
+        self.proto_cache.bump_root_additions();
+        self.name_lists.clear_root_shape_cache();
     }
 
     pub(crate) fn collect_young(&mut self, host: &mut dyn HostHooks<Vm>) -> GcStats {
@@ -150,6 +156,7 @@ impl Vm {
         self.chunks.constants_are_marked();
         let stats = crate::gc::collect_young(&mut self.heap, &roots, host);
         self.adopt_texts();
+        self.clear_collection_caches();
         stats
     }
 

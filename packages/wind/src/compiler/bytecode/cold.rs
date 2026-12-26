@@ -11,6 +11,10 @@ use crate::value::ChunkId;
 
 use super::{Checkpoint, ChunkBody, ConstArray, ExceptionHandler, InlineCache, SpanTable};
 
+#[path = "class_def.rs"]
+mod class_def;
+pub(crate) use class_def::*;
+
 /// Rarely-present tables stored behind `ChunkBody::cold` so small functions stay compact.
 /// Allocated only when at least one field is non-empty or `body_start` is non-zero.
 #[derive(Clone, Debug, Default)]
@@ -19,12 +23,13 @@ pub(crate) struct ChunkCold {
     pub(crate) handlers: Box<[ExceptionHandler]>,
     pub(crate) child_chunks: Vec<ChunkId>,
     pub(crate) const_arrays: Box<[ConstArray]>,
+    pub(crate) class_defs: Box<[ClassDef]>,
     pub(crate) span_index: Box<[Checkpoint]>,
     pub(crate) body_start: u32,
 }
 
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(core::mem::size_of::<ChunkCold>() == 52);
+const _: () = assert!(core::mem::size_of::<ChunkCold>() == 60);
 
 impl ChunkCold {
     pub(crate) fn is_empty(&self) -> bool {
@@ -32,6 +37,7 @@ impl ChunkCold {
             && self.handlers.is_empty()
             && self.child_chunks.is_empty()
             && self.const_arrays.is_empty()
+            && self.class_defs.is_empty()
             && self.span_index.is_empty()
             && self.body_start == 0
     }
@@ -46,6 +52,12 @@ impl ChunkCold {
                 .const_arrays
                 .iter()
                 .map(ConstArray::heap_bytes)
+                .sum::<usize>()
+            + core::mem::size_of_val(&*self.class_defs)
+            + self
+                .class_defs
+                .iter()
+                .map(ClassDef::heap_bytes)
                 .sum::<usize>()
             + core::mem::size_of_val(&*self.span_index)
     }
@@ -119,6 +131,38 @@ impl ChunkBody {
     }
 
     #[inline]
+    pub(crate) fn class_defs(&self) -> &[ClassDef] {
+        self.cold.as_deref().map_or(&[], |cold| &cold.class_defs)
+    }
+
+    #[inline]
+    pub(crate) fn class_defs_mut(&mut self) -> &mut [ClassDef] {
+        self.cold
+            .as_deref_mut()
+            .map_or(&mut [], |cold| &mut cold.class_defs)
+    }
+
+    pub(crate) fn set_class_defs(&mut self, class_defs: Box<[ClassDef]>) {
+        if !class_defs.is_empty() {
+            self.cold.get_or_insert_with(Default::default).class_defs = class_defs;
+        } else if let Some(cold) = self.cold.as_deref_mut() {
+            cold.class_defs = Box::default();
+            if cold.is_empty() {
+                self.cold = None;
+            }
+        }
+    }
+
+    pub(crate) fn referenced_atoms(&self) -> impl Iterator<Item = Atom> + '_ {
+        [self.name, self.inferred_name]
+            .into_iter()
+            .chain(self.atoms().iter().copied())
+            .chain(self.ic_atoms.iter().copied())
+            .chain(self.ics.iter().map(|ic| ic.atom))
+            .chain(self.class_defs().iter().flat_map(ClassDef::atoms))
+    }
+
+    #[inline]
     pub(crate) fn span_index(&self) -> &[Checkpoint] {
         self.cold.as_deref().map_or(&[], |cold| &cold.span_index)
     }
@@ -164,6 +208,7 @@ impl ChunkBody {
             handlers,
             child_chunks,
             const_arrays,
+            class_defs: Box::default(),
             span_index,
             body_start,
         };

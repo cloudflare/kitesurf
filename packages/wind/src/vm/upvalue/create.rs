@@ -10,9 +10,9 @@ use core::num::NonZeroU32;
 use crate::atom::Atom;
 use crate::compiler::bytecode::{ChunkBody, ChunkFlags, UpvalueDesc, decode_bx};
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{ClosureData, FLAG_INLINE_UPVALS, UpvalListId};
+use crate::heap::{ClosureData, FLAG_INLINE_UPVALS, SlabClass, UpvalListId};
 #[cfg(feature = "gc_zeal")]
-use crate::heap::{ObjectKind, ObjHeader, SlabClass};
+use crate::heap::{ObjectKind, ObjHeader};
 use crate::value::{ChunkId, ObjectId, UpvalId, Value};
 
 use super::{OpenUpvalue, capture_upvalue_in, closure_home};
@@ -92,6 +92,58 @@ pub(crate) fn create_closure(
         .ok_or_else(|| JsError::new(ErrorKind::InternalError, "chunk is not resident"))
 }
 
+pub(crate) fn create_closure_with(
+    vm: &mut Vm,
+    reg_base: u32,
+    parent_closure: ObjectId,
+    chunk: ChunkId,
+    proto_override: Option<Option<ObjectId>>,
+    home: Option<ObjectId>,
+    slab_class: SlabClass,
+) -> Result<ObjectId, JsError> {
+    if vm.chunks.get(chunk).is_some_and(|c| {
+        matches!(
+            c.storage,
+            crate::compiler::bytecode::ChunkStorage::Swapped(_)
+        )
+    }) {
+        vm.ensure_resident(chunk)?;
+    }
+    let (flags, has_slots, plan) = {
+        let (flags, has_slots, upvalues) = chunk_closure_meta(&vm.chunks, &vm.lazy_store, chunk)
+            .ok_or_else(|| JsError::new(ErrorKind::InternalError, "chunk is not resident"))?;
+        let plan = match upvalues {
+            [] => CapturePlan::Empty,
+            &[d] if d.is_local => CapturePlan::SingleLocal(d.index),
+            _ => CapturePlan::Many,
+        };
+        (flags, has_slots, plan)
+    };
+    let proto = proto_override.unwrap_or_else(|| {
+        if (flags.0 & (ChunkFlags::GENERATOR | ChunkFlags::ASYNC)) != 0 {
+            special_proto(vm, flags).or(vm.intrinsics.function_proto)
+        } else {
+            vm.intrinsics.function_proto
+        }
+    });
+    let class = if slab_class == SlabClass::Class0 && has_slots {
+        SlabClass::Class2
+    } else {
+        slab_class
+    };
+    let made = (reg_base, parent_closure, chunk);
+    #[cfg(not(feature = "gc_zeal"))]
+    let closure = finish_closure_fast(vm, made, (proto, home, class), plan);
+    #[cfg(feature = "gc_zeal")]
+    let closure = finish_closure_zeal(vm, made, (proto, home, class), plan);
+    closure.ok_or_else(closure_error)
+}
+
+#[cold]
+fn closure_error() -> JsError {
+    JsError::new(ErrorKind::InternalError, "closure allocation failed")
+}
+
 #[cold]
 #[inline(never)]
 #[optimize(size)]
@@ -139,14 +191,18 @@ fn create_closure_for_body(
     } else {
         None
     };
-    let needs_inline =
-        has_slots || flags.0 & (ChunkFlags::CONSTRUCTOR | ChunkFlags::DERIVED_CTOR) != 0;
+    let is_ctor = flags.0 & (ChunkFlags::CONSTRUCTOR | ChunkFlags::DERIVED_CTOR) != 0;
+    let class = if has_slots || is_ctor {
+        SlabClass::Class2
+    } else {
+        SlabClass::Class0
+    };
     #[cfg(not(feature = "gc_zeal"))]
     {
         finish_closure_fast(
             vm,
             (reg_base, parent_closure, chunk),
-            (proto, home, needs_inline),
+            (proto, home, class),
             plan,
         )
     }
@@ -155,7 +211,7 @@ fn create_closure_for_body(
         finish_closure_zeal(
             vm,
             (reg_base, parent_closure, chunk),
-            (proto, home, needs_inline),
+            (proto, home, class),
             plan,
         )
     }
@@ -166,14 +222,14 @@ fn create_closure_for_body(
 fn finish_closure_fast(
     vm: &mut Vm,
     (reg_base, parent_closure, chunk): (u32, ObjectId, ChunkId),
-    (proto, home, needs_inline): (Option<ObjectId>, Option<ObjectId>, bool),
+    (proto, home, class): (Option<ObjectId>, Option<ObjectId>, SlabClass),
     plan: CapturePlan,
 ) -> Option<ObjectId> {
     if home.is_some() {
         return finish_closure_with_home(
             vm,
             (reg_base, parent_closure, chunk),
-            (proto, home, needs_inline),
+            (proto, home, class),
             plan,
         );
     }
@@ -196,9 +252,10 @@ fn finish_closure_fast(
         ),
     };
     let payload = closure_payload(raw, Some(chunk));
-    if needs_inline {
-        return Some(alloc_closure_cell_class2(
+    if class != SlabClass::Class0 {
+        return Some(alloc_closure_cell_sized(
             &mut vm.heap,
+            class,
             proto,
             payload,
             inline_upvals,
@@ -213,7 +270,7 @@ fn finish_closure_fast(
 fn finish_closure_with_home(
     vm: &mut Vm,
     (reg_base, parent_closure, chunk): (u32, ObjectId, ChunkId),
-    (proto, home, needs_inline): (Option<ObjectId>, Option<ObjectId>, bool),
+    (proto, home, class): (Option<ObjectId>, Option<ObjectId>, SlabClass),
     plan: CapturePlan,
 ) -> Option<ObjectId> {
     let home = home?;
@@ -246,9 +303,10 @@ fn finish_closure_with_home(
     // Outside `gc_zeal`, `alloc_closure_cell` never runs GC or sweeps `heap.closures`,
     // so the new `ClosureData` slot stays live until `payload` binds it to the cell.
     let payload = closure_payload(index, Some(chunk));
-    if needs_inline {
-        return Some(alloc_closure_cell_class2(
+    if class != SlabClass::Class0 {
+        return Some(alloc_closure_cell_sized(
             &mut vm.heap,
+            class,
             proto,
             payload,
             false,
@@ -260,8 +318,9 @@ fn finish_closure_with_home(
 #[cfg(not(feature = "gc_zeal"))]
 #[cold]
 #[inline(never)]
-fn alloc_closure_cell_class2(
+fn alloc_closure_cell_sized(
     heap: &mut crate::heap::Heap,
+    class: SlabClass,
     proto: Option<ObjectId>,
     payload: u64,
     inline_upvals: bool,
@@ -273,7 +332,7 @@ fn alloc_closure_cell_class2(
         header.flags |= FLAG_INLINE_UPVALS;
     }
     header.payload = payload;
-    heap.alloc_object(crate::heap::SlabClass::Class2, header)
+    heap.alloc_object(class, header)
 }
 
 #[cfg(not(feature = "gc_zeal"))]
@@ -320,7 +379,7 @@ fn alloc_empty_home_closure(heap: &mut crate::heap::Heap, home: ObjectId) -> u32
 fn finish_closure_zeal(
     vm: &mut Vm,
     (reg_base, parent_closure, chunk): (u32, ObjectId, ChunkId),
-    (proto, home, needs_inline): (Option<ObjectId>, Option<ObjectId>, bool),
+    (proto, home, class): (Option<ObjectId>, Option<ObjectId>, SlabClass),
     plan: CapturePlan,
 ) -> Option<ObjectId> {
     let upvalues = match plan {
@@ -351,11 +410,6 @@ fn finish_closure_zeal(
     let mut header = ObjHeader::new(ObjectKind::Closure);
     header.proto = proto;
     header.flags |= crate::heap::FLAG_CALLABLE;
-    let class = if needs_inline {
-        SlabClass::Class2
-    } else {
-        SlabClass::Class0
-    };
     if upvalues.is_empty() && home.is_none() {
         header.payload = closure_payload(0, Some(chunk));
         return Some(vm.rooted_alloc_object(class, header));

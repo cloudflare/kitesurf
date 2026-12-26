@@ -17,8 +17,13 @@ use crate::vm::Vm;
 use crate::vm::upvalue::creates_on_first_use;
 use super::answer;
 use super::index_cache::{INDEX_CHAINS, Indices};
+
+#[path = "proto_additions.rs"]
+mod additions;
+pub(crate) use additions::inherited_allows_addition;
 const INDEX_BITS: u32 = 12;
 const ENTRIES: usize = 1 << INDEX_BITS;
+pub(super) const ROOT_ADDITIONS: usize = 64;
 const ACCESSORS: usize = ENTRIES / 4;
 const GETTERS: usize = 1024;
 pub(crate) const GETTER_SLOTS: u32 = GETTERS as u32;
@@ -80,7 +85,7 @@ pub(super) struct Entry<T> {
     value: T,
 }
 #[derive(Clone, Copy)]
-struct Addition {
+pub(super) struct Addition {
     subject: u64,
     epoch: u32,
 }
@@ -144,6 +149,8 @@ pub(crate) struct ProtoCache {
     pub(super) entries: Option<Box<[Entry<Value>]>>,
     accessors: Option<Box<[Entry<Accessor>]>>,
     additions: Option<Box<[Addition]>>,
+    pub(super) root_additions: Option<Box<[Addition]>>,
+    pub(super) root_addition_epoch: u32,
     pub(super) places: Option<Box<[Place]>>,
     pub(super) last_absent: u64,
     pub(super) indices: [Indices; INDEX_CHAINS],
@@ -170,6 +177,8 @@ impl ProtoCache {
             entries: None,
             accessors: None,
             additions: None,
+            root_additions: None,
+            root_addition_epoch: 1,
             places: None,
             last_absent: u64::MAX,
             indices: [Indices::EMPTY; INDEX_CHAINS],
@@ -189,6 +198,8 @@ impl ProtoCache {
         clear_table(&mut self.entries, Entry::<Value>::EMPTY);
         clear_table(&mut self.accessors, Entry::<Accessor>::EMPTY);
         clear_table(&mut self.additions, Addition::EMPTY);
+        clear_table(&mut self.root_additions, Addition::EMPTY);
+        self.root_addition_epoch = 1;
         clear_table(&mut self.places, Place::EMPTY);
         self.last_absent = u64::MAX;
         self.indices.fill(Indices::EMPTY);
@@ -199,11 +210,26 @@ impl ProtoCache {
         }
         self.getter_misses = 0;
     }
+    pub(crate) fn clear_additions(&mut self) {
+        clear_table(&mut self.additions, Addition::EMPTY);
+    }
+    #[inline]
+    pub(crate) fn bump_root_additions(&mut self) {
+        let next = self.root_addition_epoch.wrapping_add(1);
+        if next == 0 {
+            self.clear_additions();
+            clear_table(&mut self.root_additions, Addition::EMPTY);
+            self.root_addition_epoch = 1;
+        } else {
+            self.root_addition_epoch = next;
+        }
+    }
     #[cfg(test)]
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_none()
             && self.places.is_none()
             && self.additions.is_none()
+            && self.root_additions.is_none()
             && self.accessors.is_none()
             && self.getters.is_none()
             && self.typed_lengths.is_none()
@@ -221,19 +247,6 @@ impl Clone for ProtoCache {
 }
 /// Whether assigning `atom` to an object that lacks it, and inherits from `start`, creates an
 /// own property. A setter, a read-only value or a proxy on the chain decides otherwise.
-#[inline]
-pub(crate) fn inherited_allows_addition(vm: &mut Vm, start: ObjectId, atom: Atom) -> bool {
-    let index = index_of(start.raw(), atom);
-    if let Some(additions) = vm.proto_cache.additions.as_deref() {
-        let entry = &additions[index];
-        if entry.subject == subject(start.raw(), atom)
-            && entry.epoch == vm.heap.shapes.global_proto_epoch() as u32
-        {
-            return true;
-        }
-    }
-    check_addition(vm, start, atom, index)
-}
 #[inline]
 pub(super) fn index_of(id: u32, atom: Atom) -> usize {
     let mixed = (id ^ atom.0.rotate_left(16)).wrapping_mul(0x9E37_79B1);
@@ -324,56 +337,6 @@ pub(crate) fn probe_place(vm: &Vm, shape: ShapeId, atom: Atom) -> Option<Option<
         }
     }
     None
-}
-#[inline(never)]
-fn check_addition(vm: &mut Vm, start: ObjectId, atom: Atom, index: usize) -> bool {
-    if is_private_atom(atom) {
-        return false;
-    }
-    let is_length = match vm.atoms.resolve(atom) {
-        Some(name) => {
-            if matches!(name, "NaN" | "Infinity")
-                || name.starts_with(|first: char| first == '-' || first.is_ascii_digit())
-            {
-                return false;
-            }
-            name == "length"
-        }
-        None => false,
-    };
-    let mut owner = None;
-    let mut current = Some(start);
-    while let Some(id) = current {
-        let header = vm.heap.header(id);
-        if computes_properties(header) || vm.global_object == Some(id) {
-            return false;
-        }
-        if creates_on_first_use(vm, header, atom) {
-            return false;
-        }
-        if is_length && header.kind != ObjectKind::Ordinary {
-            return false;
-        }
-        if atom == vm.atom_prototype && header.kind == ObjectKind::Closure {
-            return false;
-        }
-        if let Some((flags, _, _)) = own_private(vm, id, atom) {
-            if flags.is_accessor() || !flags.is_writable() {
-                return false;
-            }
-            owner = Some(id);
-            break;
-        }
-        current = header.proto;
-    }
-    watch(vm, start, owner);
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
-    let additions = table::<Addition, ENTRIES>(&mut vm.proto_cache.additions, Addition::EMPTY);
-    additions[index] = Addition {
-        subject: subject(start.raw(), atom),
-        epoch,
-    };
-    true
 }
 #[inline(always)]
 pub(super) fn epoch(vm: &Vm, start: ObjectId, above: bool) -> u32 {

@@ -21,7 +21,7 @@ use super::call::{call_getter, enter_get, enter_get_direct, enter_getter, enter_
 use super::call_cold::is_private_atom;
 use super::frame::METHOD_GET_DST;
 use super::private_ops::{self, PrivateSite};
-use super::upvalue::creates_on_first_use;
+use super::upvalue::{self, creates_on_first_use};
 use super::{OpResult, Vm};
 use super::{exception, property};
 
@@ -476,6 +476,16 @@ fn prop_ic_common(
         && let Some(result) = enter_get_direct(vm, obj, payload, cache.atom, dest, instr_pc + 1)
     {
         return result;
+    }
+    if cache.atom == Atom::PROTOTYPE
+        && let Some(id) = obj.as_object()
+        && let header = vm.heap.header(id)
+        && header.kind == ObjectKind::Closure
+        && header.shape == ShapeId::EMPTY
+        && header.flags & crate::builtins::object::CLOSURE_META_FLAG == 0
+        && let Some(proto_val) = upvalue::read_unmaterialized_prototype(vm, id, header)
+    {
+        return OpResult::Value(proto_val);
     }
     let entered = if may_have_accessor(cache.aux()) {
         match enter_getter(vm, host, cache, obj, dest, instr_pc, chunk, ic_index) {

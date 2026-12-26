@@ -22,7 +22,7 @@ mod clean_protos;
 
 pub(crate) use clean_protos::{
     clean_date_to_primitive_proto, clean_to_primitive_protos, clean_to_string_protos,
-    is_known_empty_for_in_proto, json_plain_protos, proto_is_empty_for_in,
+    has_no_desc_fields, is_known_empty_for_in_proto, json_plain_protos, proto_is_empty_for_in,
 };
 
 const INDEX_BITS: u32 = 6;
@@ -317,6 +317,7 @@ struct Tables {
     const_arrays: [ConstArrayEntry; LISTS],
     deletes: [DeleteEntry; LISTS],
     plain_desc_proto: Option<(ObjectId, u32)>,
+    plain_desc_root_shape: Option<ShapeId>,
     empty_enum_proto: Option<(ObjectId, u32)>,
     empty_fn_proto: Option<(ObjectId, u32)>,
     empty_arr_proto: Option<(ObjectId, u32)>,
@@ -341,6 +342,7 @@ impl Tables {
             const_arrays: [ConstArrayEntry::EMPTY; LISTS],
             deletes: [DeleteEntry::EMPTY; LISTS],
             plain_desc_proto: None,
+            plain_desc_root_shape: None,
             empty_enum_proto: None,
             empty_fn_proto: None,
             empty_arr_proto: None,
@@ -369,6 +371,12 @@ impl NameLists {
         Self {
             tables: Some(Box::new(Tables::empty())),
             json: None,
+        }
+    }
+
+    pub(crate) fn clear_root_shape_cache(&mut self) {
+        if let Some(tables) = self.tables.as_deref_mut() {
+            tables.plain_desc_root_shape = None;
         }
     }
 
@@ -871,46 +879,6 @@ fn push_shape_key(
         atom,
         offset: slot.offset,
     });
-    true
-}
-
-/// Reports whether `proto` and its ancestors are plain ordinary objects with none of `fields`.
-/// Watched prototypes bump the global epoch on any write, invalidating the cached answer.
-pub(crate) fn has_no_desc_fields(vm: &mut Vm, proto: Option<ObjectId>, fields: &[Atom; 6]) -> bool {
-    let Some(proto) = proto else {
-        return true;
-    };
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
-    if vm.name_lists.tables().and_then(|t| t.plain_desc_proto) == Some((proto, epoch)) {
-        return true;
-    }
-    if !check_no_desc_fields(vm, proto, fields) {
-        return false;
-    }
-    watch(vm, proto, None);
-    let epoch = vm.heap.shapes.global_proto_epoch() as u32;
-    vm.name_lists.tables_mut().plain_desc_proto = Some((proto, epoch));
-    true
-}
-
-fn check_no_desc_fields(vm: &Vm, start: ObjectId, fields: &[Atom; 6]) -> bool {
-    let mut current = Some(start);
-    while let Some(id) = current {
-        let header = vm.heap.header(id);
-        if header.kind != ObjectKind::Ordinary
-            || header.shape == ShapeId::PROXY
-            || vm.global_object == Some(id)
-        {
-            return false;
-        }
-        if fields
-            .iter()
-            .any(|&atom| own_private(vm, id, atom).is_some())
-        {
-            return false;
-        }
-        current = header.proto;
-    }
     true
 }
 

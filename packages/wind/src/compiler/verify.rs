@@ -23,7 +23,7 @@ use crate::value::Value;
 mod const_arrays;
 mod fuse;
 pub(crate) use fuse::fuse_superinstructions;
-use const_arrays::verify_const_arrays;
+use const_arrays::{verify_class_defs, verify_const_arrays};
 
 #[optimize(size)]
 pub(crate) fn instruction_words(word: u32) -> usize {
@@ -426,9 +426,14 @@ fn verify_ext(
             check_window(arg0 as u8, u16::from(b0) + 2, max)?;
             check_index(payload >> 16, body.consts.len(), "const")?;
         }
-        ExtOp::CreateClass => {
+        ExtOp::CreateClass | ExtOp::DefineClass => {
             check_reg(arg0 as u8, max)?;
-            check_index(payload & 0xFFFF, body.child_chunks().len(), "child chunk")?;
+            let limit = if op == ExtOp::CreateClass {
+                body.child_chunks().len()
+            } else {
+                body.class_defs().len()
+            };
+            check_index(payload & 0xFFFF, limit, "class")?;
             let heritage = payload >> 16;
             if heritage != 0xFFFF {
                 check_reg(heritage as u8, max)?;
@@ -788,8 +793,9 @@ fn verify_chunk_checked(body: &ChunkBody, check_spans: bool) -> Result<(), JsErr
     } else {
         debug_assert!(body.spans.verify_indexed(body.span_index()).is_ok());
     }
-    if !body.const_arrays().is_empty() {
+    if !body.const_arrays().is_empty() || !body.class_defs().is_empty() {
         verify_const_arrays(body)?;
+        verify_class_defs(body)?;
     }
     let code = &*body.code;
     let code_len = code.len();

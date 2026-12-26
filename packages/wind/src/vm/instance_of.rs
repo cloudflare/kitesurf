@@ -126,6 +126,8 @@ pub(crate) struct ConstructorShapes {
     ctor_cache: Option<Box<[CtorEntry; CTOR_CACHE_ENTRIES]>>,
     native_proto_shape: Option<ShapeId>,
     closure_proto_shape: Option<ShapeId>,
+    fn_proto_shape: Option<ShapeId>,
+    class_ctor_shape: Option<ShapeId>,
     instance_of: [InstanceOfEntry; INSTANCE_OF_ENTRIES],
     dict_prototypes: [u16; DICT_PROTO_SLOTS],
 }
@@ -139,6 +141,8 @@ impl Clone for ConstructorShapes {
             ctor_cache: None,
             native_proto_shape: self.native_proto_shape,
             closure_proto_shape: self.closure_proto_shape,
+            fn_proto_shape: self.fn_proto_shape,
+            class_ctor_shape: self.class_ctor_shape,
             instance_of: [InstanceOfEntry::EMPTY; INSTANCE_OF_ENTRIES],
             dict_prototypes: [0; DICT_PROTO_SLOTS],
         }
@@ -158,6 +162,8 @@ impl Default for ConstructorShapes {
             ctor_cache: None,
             native_proto_shape: None,
             closure_proto_shape: None,
+            fn_proto_shape: None,
+            class_ctor_shape: None,
             instance_of: [InstanceOfEntry::EMPTY; INSTANCE_OF_ENTRIES],
             dict_prototypes: [0; DICT_PROTO_SLOTS],
         }
@@ -204,6 +210,39 @@ pub(super) fn closure_proto_shape(vm: &mut Vm) -> ShapeId {
         .transition(s2, Atom::PROTOTYPE, crate::shape::PropertyFlags::WRITABLE);
     if s3.is_dynamic() {
         vm.constructor_shapes.closure_proto_shape = Some(s3);
+    }
+    s3
+}
+
+pub(crate) fn fn_proto_shape(vm: &mut Vm) -> ShapeId {
+    if let Some(shape) = vm.constructor_shapes.fn_proto_shape {
+        return shape;
+    }
+    let flags =
+        crate::shape::PropertyFlags::WRITABLE.union(crate::shape::PropertyFlags::CONFIGURABLE);
+    let shape = vm
+        .heap
+        .shapes
+        .transition(ShapeId::EMPTY, Atom::CONSTRUCTOR, flags);
+    if shape.is_dynamic() {
+        vm.constructor_shapes.fn_proto_shape = Some(shape);
+    }
+    shape
+}
+
+pub(crate) fn class_ctor_shape(vm: &mut Vm) -> ShapeId {
+    if let Some(shape) = vm.constructor_shapes.class_ctor_shape {
+        return shape;
+    }
+    let cfg = crate::shape::PropertyFlags::CONFIGURABLE;
+    let s1 = vm.heap.shapes.transition(ShapeId::EMPTY, Atom::LENGTH, cfg);
+    let s2 = vm.heap.shapes.transition(s1, Atom::NAME, cfg);
+    let s3 = vm
+        .heap
+        .shapes
+        .transition(s2, Atom::PROTOTYPE, crate::shape::PropertyFlags::NONE);
+    if s3.is_dynamic() {
+        vm.constructor_shapes.class_ctor_shape = Some(s3);
     }
     s3
 }

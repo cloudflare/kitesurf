@@ -89,6 +89,7 @@ impl FuncCtx {
             yield_cleanups,
             child_chunks,
             const_arrays,
+            class_defs,
             labels,
             last_op,
             last_label,
@@ -157,6 +158,8 @@ impl FuncCtx {
         *child_chunks = Vec::new();
         debug_assert!(const_arrays.is_empty());
         *const_arrays = Vec::new();
+        debug_assert!(class_defs.is_empty());
+        *class_defs = Vec::new();
         debug_assert!(labels.is_empty());
         *last_op = None;
         *last_label = None;
@@ -398,6 +401,7 @@ impl super::Compiler<'_> {
         let upvalues = core::mem::take(&mut f.upvalues);
         let child_chunks = core::mem::take(&mut f.child_chunks);
         let const_arrays = core::mem::take(&mut f.const_arrays);
+        let class_defs = core::mem::take(&mut f.class_defs);
         let cold = ChunkBody::pack_cold(
             chunk_atoms,
             handlers.into_boxed_slice(),
@@ -425,6 +429,7 @@ impl super::Compiler<'_> {
             expected_slots: f.expected_slots,
             ctor_samples: f.ctor_samples,
         };
+        body.set_class_defs(class_defs.into_boxed_slice());
         if f.steps_before_jump {
             crate::compiler::verify::fuse_superinstructions(&mut body, &mut self.scratch_jump);
         }

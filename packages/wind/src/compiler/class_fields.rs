@@ -312,7 +312,7 @@ impl<'a> Compiler<'a> {
     }
 
     #[optimize(size)]
-    fn simple_key_atom(&mut self, key: PropKey) -> Option<Atom> {
+    pub(super) fn simple_key_atom(&mut self, key: PropKey) -> Option<Atom> {
         Some(match key {
             PropKey::Ident(atom) => atom,
             PropKey::String(id) => {
