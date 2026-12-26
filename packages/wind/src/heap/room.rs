@@ -19,9 +19,14 @@ const MAX_GROWTH_GRANULES: usize = 2 * 1024 * 1024 / GRANULE_BYTES;
 /// The base address of the cell table, or zero before its first growth. The allocator uses
 /// this hint to keep the table at the top of Wasm linear memory.
 pub static CELL_TABLE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+/// True once an embedder allocator queries the top-block hooks. Allocators without top-block
+/// support (such as dlmalloc) must skip room-request reallocs and use doubling growth instead.
+static TOP_TABLE_ALLOCATOR: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 /// Returns the cell table's last known base address, or zero before its first growth,
 /// for the Wasm allocator to recognize the block that stays at the top of memory.
 pub fn cell_table_hint() -> usize {
+    TOP_TABLE_ALLOCATOR.store(true, core::sync::atomic::Ordering::Relaxed);
     CELL_TABLE.load(core::sync::atomic::Ordering::Relaxed)
 }
 /// Clears the cell-table hint when the table is released so a reused address is not mistaken
@@ -35,6 +40,7 @@ static ROOM_NEW: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsi
 /// Returns and clears the pending `(ptr, old_bytes, new_bytes)` room request for an upcoming
 /// arena growth so the Wasm allocator can slide the cell table up only when needed.
 pub fn take_room_request() -> Option<(usize, usize, usize)> {
+    TOP_TABLE_ALLOCATOR.store(true, core::sync::atomic::Ordering::Relaxed);
     let new_bytes = ROOM_NEW.swap(0, core::sync::atomic::Ordering::Relaxed);
     if new_bytes == 0 {
         return None;
@@ -106,6 +112,9 @@ fn make_room_in_cells(
     }
     #[cfg(target_arch = "wasm32")]
     {
+        if !TOP_TABLE_ALLOCATOR.load(core::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         let Some((ptr, old_bytes, new_bytes)) = req else {
             return;
         };
@@ -132,10 +141,13 @@ fn make_room_in_cells(
     }
 }
 
-/// Doubles small slabs up to 256 KiB, then adds a page-aligned eighth clamped to 128 KiB..2 MiB.
-/// Keeping steps modest avoids reserving unused megabytes while the table grows in place.
+/// Doubles small slabs up to 256 KiB (and any slab without a top-block allocator), then adds
+/// a page-aligned eighth clamped to 128 KiB..2 MiB while growing in place at top of memory.
 pub(super) fn growth(len: usize, additional: usize) -> usize {
-    let step = if len < 2 * MIN_STEP_GRANULES {
+    let step = if len < 2 * MIN_STEP_GRANULES
+        || (cfg!(target_arch = "wasm32")
+            && !TOP_TABLE_ALLOCATOR.load(core::sync::atomic::Ordering::Relaxed))
+    {
         len
     } else {
         (len / 8)
