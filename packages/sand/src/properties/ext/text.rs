@@ -412,6 +412,16 @@ fn parse_text_emphasis_style(
 
 pub static ROWS: &[ExtRow] = &[
     ExtRow {
+        id: PropertyId::BaselineShift,
+        initial: "0px",
+        syntax: &Syntax::OneOf(&[
+            Syntax::Keywords(&["sub", "super", "top", "center", "bottom"]),
+            Syntax::LengthPct {
+                min: f32::NEG_INFINITY,
+            },
+        ]),
+    },
+    ExtRow {
         id: PropertyId::TextEmphasisStyle,
         initial: "none",
         syntax: &Syntax::Custom(parse_text_emphasis_style),

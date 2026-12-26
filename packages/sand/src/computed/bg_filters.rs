@@ -405,21 +405,37 @@ fn bg_layer(layer: &str, env: &Env) -> Option<BgImage> {
     gradient(base, args, repeating, env)
 }
 
+fn has_res_unit(s: &str) -> bool {
+    s.contains("dppx")
+        || s.contains("dpi")
+        || s.contains("dpcm")
+        || s.as_bytes()
+            .windows(2)
+            .any(|w| w[0].is_ascii_digit() && w[1] == b'x')
+}
+
+fn is_calc_resolution(inner: &str) -> bool {
+    if !has_res_unit(inner) {
+        return false;
+    }
+    for part in inner.split(" + ").flat_map(|s| s.split(" - ")) {
+        let p = part.trim_ascii();
+        if !p.is_empty() && !has_res_unit(p) {
+            return false;
+        }
+    }
+    true
+}
+
 fn is_resolution(tok: &str) -> bool {
     let low = tok.to_ascii_lowercase();
     if let Some(inner) = low.strip_prefix("calc(").and_then(|s| s.strip_suffix(')')) {
-        return inner.contains("dppx")
-            || inner.contains("dpi")
-            || inner.contains("dpcm")
-            || inner
-                .as_bytes()
-                .windows(2)
-                .any(|w| w[0].is_ascii_digit() && w[1] == b'x');
+        return is_calc_resolution(inner);
     }
     for suf in ["dppx", "dpi", "dpcm", "x"] {
         if let Some(num) = low.strip_suffix(suf) {
             if let Ok(v) = num.parse::<f32>() {
-                return v.is_finite() && v > 0.0;
+                return v.is_finite() && v >= 0.0;
             }
         }
     }

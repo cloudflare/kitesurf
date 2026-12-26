@@ -257,7 +257,7 @@ longhands! {
     Animation "animation" => [AnimationName, AnimationDuration, AnimationTimingFunction,
         AnimationDelay, AnimationIterationCount, AnimationDirection, AnimationFillMode,
         AnimationPlayState];
-    Columns "columns" => [ColumnWidth, ColumnCount];
+    Columns "columns" => [ColumnWidth, ColumnCount, ColumnHeight, ColumnWrap];
     BorderTopRadius "border-top-radius" => [BorderTopLeftRadius, BorderTopRightRadius];
     BorderRightRadius "border-right-radius" => [BorderTopRightRadius, BorderBottomRightRadius];
     BorderBottomRadius "border-bottom-radius" => [BorderBottomLeftRadius, BorderBottomRightRadius];
@@ -1120,13 +1120,36 @@ fn expand_columns(
     limits: &StyleLimits,
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
-    if !(1..=2).contains(&tokens.len()) {
+    if tokens.is_empty() || tokens.len() > 5 {
         return None;
     }
-    let (mut width, mut count, mut autos) = (None, None, 0u8);
-    for &tok in tokens {
+    let (head, height, wrap_tail) = if let Some(slash) = tokens.iter().position(|&t| t == "/") {
+        let after = &tokens[slash + 1..];
+        if slash == 0 || after.is_empty() || after.len() > 2 {
+            return None;
+        }
+        let h = after[0];
+        if !longhand_accepts(ColumnHeight, h, limits) {
+            return None;
+        }
+        (&tokens[..slash], h, after.get(1).copied())
+    } else {
+        (tokens, "auto", None)
+    };
+    let (mut width, mut count, mut wrap, mut autos) = (None, None, None, 0u8);
+    if let Some(w) = wrap_tail {
+        if !(w.eq_ignore_ascii_case("wrap") || w.eq_ignore_ascii_case("nowrap")) {
+            return None;
+        }
+        wrap = Some(w);
+    }
+    for &tok in head {
         if tok.eq_ignore_ascii_case("auto") {
             autos += 1;
+        } else if wrap.is_none()
+            && (tok.eq_ignore_ascii_case("wrap") || tok.eq_ignore_ascii_case("nowrap"))
+        {
+            wrap = Some(tok);
         } else if count.is_none() && longhand_accepts(ColumnCount, tok, limits) {
             count = Some(tok);
         } else if width.is_none() && longhand_accepts(ColumnWidth, tok, limits) {
@@ -1135,12 +1158,15 @@ fn expand_columns(
             return None;
         }
     }
-    if usize::from(autos) + usize::from(width.is_some()) + usize::from(count.is_some()) > 2 {
+    let non_wrap = usize::from(autos) + usize::from(width.is_some()) + usize::from(count.is_some());
+    if non_wrap > 2 || (non_wrap == 0 && wrap.is_none()) {
         return None;
     }
     out.extend([
         decl(ColumnWidth, width.unwrap_or("auto")),
         decl(ColumnCount, count.unwrap_or("auto")),
+        decl(ColumnHeight, height),
+        decl(ColumnWrap, wrap.unwrap_or("auto")),
     ]);
     Some(())
 }

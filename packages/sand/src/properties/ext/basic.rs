@@ -30,6 +30,16 @@ pub static ROWS: &[ExtRow] = &[
         syntax: &Syntax::Keywords(&["balance", "auto", "balance-all"]),
     },
     ExtRow {
+        id: PropertyId::ColumnHeight,
+        initial: "auto",
+        syntax: &Syntax::OneOf(&[Syntax::Keywords(&["auto"]), Syntax::Length { min: 0.0 }]),
+    },
+    ExtRow {
+        id: PropertyId::ColumnWrap,
+        initial: "auto",
+        syntax: &Syntax::Keywords(&["auto", "nowrap", "wrap"]),
+    },
+    ExtRow {
         id: PropertyId::ColumnSpan,
         initial: "none",
         syntax: &Syntax::Keywords(&["none", "all"]),

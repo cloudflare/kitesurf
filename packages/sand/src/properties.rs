@@ -73,7 +73,7 @@ properties! {
     BackgroundPositionY "background-position-y" false Ext;
     BackgroundRepeat "background-repeat" false Ext;
     BackgroundSize "background-size" false Ext;
-    BaselineShift "baseline-shift" false Pending;
+    BaselineShift "baseline-shift" false Ext;
     BaselineSource "baseline-source" false Ext;
     BlockSize "block-size" false LengthPctAuto;
     BlockStepAlign "block-step-align" false Ext;
@@ -144,11 +144,13 @@ properties! {
     ColumnCount "column-count" false Integer;
     ColumnFill "column-fill" false Ext;
     ColumnGap "column-gap" false LengthPct;
+    ColumnHeight "column-height" false Ext;
     ColumnRuleColor "column-rule-color" false Ext;
     ColumnRuleStyle "column-rule-style" false Ext;
     ColumnRuleWidth "column-rule-width" false Ext;
     ColumnSpan "column-span" false Ext;
     ColumnWidth "column-width" false LengthPct;
+    ColumnWrap "column-wrap" false Ext;
     Contain "contain" false Ext;
     ContainIntrinsicBlockSize "contain-intrinsic-block-size" false Pending;
     ContainIntrinsicHeight "contain-intrinsic-height" false Ext;
