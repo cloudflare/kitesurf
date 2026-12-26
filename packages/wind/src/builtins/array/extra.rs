@@ -743,6 +743,11 @@ fn concat_item_into(
     if u128::from(*next) + u128::from(len) > u128::from(MAX_SAFE_LENGTH_U64) {
         return Err(err(ErrorKind::TypeError, "Invalid array length"));
     }
+    // V8 skips iterating spreadable items whose length exceeds u32::MAX without advancing
+    // `next`, after the 2^53 - 1 overflow check, so match that instead of looping to OOM.
+    if len > u64::from(u32::MAX) {
+        return Ok(());
+    }
     if target.is_none()
         && let Some(kind) = dense_concat_kind(vm, item, len)
     {

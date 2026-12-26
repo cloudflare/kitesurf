@@ -325,3 +325,58 @@ fn names_that_only_look_like_indices_do_not_count_for_the_length() {
         assert_eq!(eval(&source), "2,3,3,name,2,3,3", "{name}");
     }
 }
+
+#[test]
+fn concat_skips_spreadable_items_above_u32_max() {
+    let rows: &[(&str, &str)] = &[
+        (
+            "(() => { const r = Array.prototype.concat.call(\
+             {[Symbol.isConcatSpreadable]: true, length: 2**53 - 1}, [1]); \
+             return [Array.isArray(r), r.length, r[0]].join(','); })()",
+            "true,1,1",
+        ),
+        (
+            "(() => { const log = []; const p = new Proxy(\
+             {[Symbol.isConcatSpreadable]: true, 0: 'a', length: 2**32}, { \
+             get(t, k, r) { log.push('get:' + String(k)); return Reflect.get(t, k, r); }, \
+             has(t, k) { log.push('has:' + String(k)); return Reflect.has(t, k); } }); \
+             const r = Array.prototype.concat.call(p, [1]); \
+             return JSON.stringify(r) + '|' + log.join(','); })()",
+            "[1]|get:Symbol(Symbol.isConcatSpreadable),get:length",
+        ),
+        (
+            "(() => { try { [1].concat({[Symbol.isConcatSpreadable]: true, length: 2**53 - 1}); \
+             return 'ok'; } catch (e) { return e.name; } })()",
+            "TypeError",
+        ),
+        (
+            "JSON.stringify([1].concat(\
+             {[Symbol.isConcatSpreadable]: true, 0: 'a', length: 2**53 - 2}, [2]))",
+            "[1,2]",
+        ),
+        (
+            "JSON.stringify(Array.prototype.concat.call(\
+             {[Symbol.isConcatSpreadable]: true, length: 2**53 - 1}, \
+             {[Symbol.isConcatSpreadable]: true, length: 2**53 - 1}))",
+            "[]",
+        ),
+        (
+            "(() => { function C() { return {}; } const a = []; \
+             a.constructor = { [Symbol.species]: C }; \
+             return JSON.stringify(a.concat(\
+             {[Symbol.isConcatSpreadable]: true, length: 2**53 - 1}, [1])); })()",
+            "{\"0\":1,\"length\":1}",
+        ),
+        (
+            "(() => { const p = new Proxy(\
+             {[Symbol.isConcatSpreadable]: true, length: 2**32 - 1}, \
+             { has(t, k) { throw new Error('has:' + String(k)); } }); \
+             try { Array.prototype.concat.call(p, [1]); return 'ok'; } \
+             catch (e) { return e.message; } })()",
+            "has:0",
+        ),
+    ];
+    for (source, expected) in rows {
+        assert_eq!(eval(source), *expected, "{source}");
+    }
+}
