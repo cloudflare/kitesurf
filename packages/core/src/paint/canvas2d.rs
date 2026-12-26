@@ -80,6 +80,9 @@ const MAX_SVG_BYTES_PER_FLUSH: usize = (MAX_CANVAS_DIM as usize) * (MAX_CANVAS_D
 /// Dashes a stroke hit test may expand before it falls back to a solid pen.
 const MAX_STROKE_DASHES: f64 = 50_000.0;
 
+// Adversarial save()/clip() loops must not grow the canvas state or clip stack without bound.
+const MAX_SAVE_DEPTH: usize = 256;
+
 /// An `<img>`'s bytes, shared with the document. They are straight RGBA when they fill `width`
 /// by `height`, and the encoded file otherwise.
 #[derive(Clone)]
@@ -1413,6 +1416,9 @@ impl CanvasSurface {
     }
 
     fn clip(&mut self, rule: Fill) {
+        if self.clips.len() >= MAX_SAVE_DEPTH {
+            return;
+        }
         let path = self.path.clone();
         self.rctx.set_fill_rule(rule);
         self.rctx.set_transform(Affine::IDENTITY);
@@ -1421,6 +1427,9 @@ impl CanvasSurface {
     }
 
     fn save(&mut self) {
+        if self.stack.len() >= MAX_SAVE_DEPTH {
+            return;
+        }
         let mut snap = self.state.clone();
         snap.clip_len = self.clips.len();
         self.stack.push(snap);
@@ -5134,5 +5143,37 @@ mod text_cluster_tests {
         );
         assert_eq!(starts("X\u{200D}Y"), [0, 2]);
         assert_eq!(starts("\u{1FFFD}\u{200D}\u{1FFFD}"), [0]);
+    }
+}
+
+#[cfg(test)]
+mod save_depth_tests {
+    use super::*;
+
+    #[test]
+    fn save_and_clip_stacks_are_bounded() {
+        let mut surf = CanvasSurface::new(16, 16);
+        surf.path = rect_path(0.0, 0.0, 8.0, 8.0);
+        for _ in 0..(MAX_SAVE_DEPTH * 4) {
+            surf.save();
+            surf.clip(Fill::NonZero);
+        }
+        assert_eq!(surf.stack.len(), MAX_SAVE_DEPTH);
+        assert_eq!(surf.clips.len(), MAX_SAVE_DEPTH);
+        for _ in 0..(MAX_SAVE_DEPTH * 2) {
+            surf.restore();
+        }
+        assert!(surf.stack.is_empty());
+        assert!(surf.clips.is_empty());
+    }
+
+    #[test]
+    fn save_restore_still_round_trips_within_the_cap() {
+        let mut surf = CanvasSurface::new(16, 16);
+        let before = surf.state.transform;
+        surf.save();
+        surf.state.transform = Affine::translate((3.0, 4.0));
+        surf.restore();
+        assert_eq!(surf.state.transform, before);
     }
 }

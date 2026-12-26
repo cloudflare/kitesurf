@@ -16,7 +16,6 @@ use anyrender::{
 use kurbo::{Affine, PathEl, Shape, Stroke, Vec2};
 use peniko::{color::Rgba8, BlendMode, Blob, Color, Fill as PenikoFill, StyleRef, WeakBlob};
 use rustc_hash::FxHashMap;
-use wave_paint::PaintGlyph;
 
 const OP_PUSH_LAYER: usize = 0;
 const OP_PUSH_CLIP_LAYER: usize = 1;
@@ -1719,14 +1718,14 @@ impl RecordingScene {
     }
 
     /// Record a solid glyph run straight from `PaintGlyph`s in replay mode.
-    pub(crate) fn draw_paint_glyph_run(
+    pub(crate) fn draw_paint_glyph_run<G: GlyphFields>(
         &mut self,
         font: &peniko::FontData,
         font_size: f32,
         normalized_coords: &[NormalizedCoord],
         transform: Affine,
         color: peniko::Color,
-        glyphs: &[PaintGlyph],
+        glyphs: &[G],
     ) {
         if self.emit_text_runs || self.extract_glyph_outlines {
             self.draw_paint_glyph_run_generic(
@@ -1759,19 +1758,19 @@ impl RecordingScene {
 
     #[cold]
     #[inline(never)]
-    fn draw_paint_glyph_run_generic(
+    fn draw_paint_glyph_run_generic<G: GlyphFields>(
         &mut self,
         font: &peniko::FontData,
         font_size: f32,
         normalized_coords: &[NormalizedCoord],
         transform: Affine,
         color: peniko::Color,
-        glyphs: &[PaintGlyph],
+        glyphs: &[G],
     ) {
         let glyphs = glyphs.iter().map(|g| AnyGlyph {
-            id: g.glyph_id,
-            x: g.x,
-            y: g.y,
+            id: g.id(),
+            x: g.x(),
+            y: g.y(),
         });
         self.draw_glyphs(
             font,
@@ -1925,7 +1924,7 @@ fn push_chunks<const N: usize>(buf: &mut Vec<u8>, count: usize) -> &mut [[u8; N]
 }
 
 /// The position fields of a glyph that a scene glyph run writes.
-trait GlyphFields: Copy {
+pub(crate) trait GlyphFields: Copy {
     fn id(self) -> u32;
     fn x(self) -> f32;
     fn y(self) -> f32;
@@ -1934,18 +1933,6 @@ trait GlyphFields: Copy {
 impl GlyphFields for AnyGlyph {
     fn id(self) -> u32 {
         self.id
-    }
-    fn x(self) -> f32 {
-        self.x
-    }
-    fn y(self) -> f32 {
-        self.y
-    }
-}
-
-impl GlyphFields for PaintGlyph {
-    fn id(self) -> u32 {
-        self.glyph_id
     }
     fn x(self) -> f32 {
         self.x
@@ -2830,6 +2817,7 @@ mod tests {
     use super::*;
     use anyrender::PaintScene as _;
     use kurbo::Rect;
+    use wave_paint::PaintGlyph;
 
     #[test]
     fn glyph_and_range_writers_match_a_per_glyph_writer() {

@@ -1566,6 +1566,20 @@ function buildWindow(document: DocumentImpl) {
     });
   };
   // Preserve target descriptors before global fallback to satisfy Window's Proxy invariants.
+  // Assigning "__proto__" must define a normal member instead of replacing the prototype.
+  const assignMember = (target: object, prop: PropertyKey, value: unknown): void => {
+    if (prop === "__proto__") {
+      Object.defineProperty(target, prop, {
+        value,
+        writable: true,
+        enumerable: true,
+        configurable: true,
+      });
+    } else {
+      Reflect.set(target, prop, value);
+    }
+  };
+
   const window: WindowObj = new Proxy(windowObj, {
     has(_t, prop) {
       if (prop in windowObj || prop in globalThis) return true;
@@ -1646,12 +1660,12 @@ function buildWindow(document: DocumentImpl) {
       if (typeof value === "function") pageAssigned.add(value);
       if (onWindow) {
         try {
-          windowObj[prop] = value;
+          assignMember(windowObj, prop, value);
         } catch {}
       }
       if (onGlobal || !onWindow) {
         try {
-          ksGlobalByKey[prop] = value;
+          assignMember(ksGlobalByKey, prop, value);
         } catch {}
       }
       return true;
@@ -1673,13 +1687,13 @@ function buildWindow(document: DocumentImpl) {
       if (ok && mirror) {
         try {
           if ("value" in desc) {
-            ksGlobalByKey[prop] = desc.value;
+            assignMember(ksGlobalByKey, prop, desc.value);
           } else {
             Reflect.defineProperty(ksGlobal, prop, {
               get: desc.get ? () => windowObj[prop] : undefined,
               set: desc.set
                 ? (v: unknown) => {
-                    windowObj[prop] = v;
+                    assignMember(windowObj, prop, v);
                   }
                 : undefined,
               enumerable: desc.enumerable ?? false,

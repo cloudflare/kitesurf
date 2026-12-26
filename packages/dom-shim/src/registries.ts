@@ -445,6 +445,7 @@ export function resetRegistries(): void {
   templateOfContent.clear();
   stampedPiIds.clear();
   commentData.clear();
+  linkLoadFired.clear();
   moPendingObservers.clear();
   elementScrollendSeq.clear();
   activationListenerIds.clear();

@@ -271,7 +271,7 @@ export function listModelContextTools(watchRevision: unknown): CdpTool[] {
 }
 
 function declarativeSchema(form: DeclarativeForm): Record<string, unknown> {
-  const properties: Record<string, Record<string, unknown>> = {};
+  const properties: Record<string, Record<string, unknown>> = Object.create(null);
   const required = new Set<string>();
   // Off the form behind its proxy: a control named "elements" must not hide the controls.
   const elements = form ? formBehindProxy(form).elements : undefined;

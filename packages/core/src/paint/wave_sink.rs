@@ -35,7 +35,21 @@ use wave_paint::{
 use wave_text::fonts::{FontFamilyRef, FontId, FontStyle, GenericFamily};
 use wave_text::shape::{ShapeRunOptions, ShapeRunParams, ShapedBuffer, Shaper};
 
-use crate::paint::scene_record::{mix64, remember_blob_hash, RecordingScene, ENGINE_KEY_MARKER};
+use crate::paint::scene_record::{
+    mix64, remember_blob_hash, GlyphFields, RecordingScene, ENGINE_KEY_MARKER,
+};
+
+impl GlyphFields for PaintGlyph {
+    fn id(self) -> u32 {
+        self.glyph_id
+    }
+    fn x(self) -> f32 {
+        self.x
+    }
+    fn y(self) -> f32 {
+        self.y
+    }
+}
 use crate::svg_snapshot::{decode_svg_raster, image_transform};
 use crate::wave_doc::{CoreImageData, WaveDoc};
 

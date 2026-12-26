@@ -7,10 +7,13 @@
 export const XML_NS = "http://www.w3.org/XML/1998/namespace";
 export const XMLNS_NS = "http://www.w3.org/2000/xmlns/";
 
-export const XML_NAME_RE =
-  /^[:A-Z_a-z\u00C0-\uD7FF\uE000-\uFFFF][-:A-Z_a-z\u00C0-\uD7FF\uE000-\uFFFF.0-9\u00B7<{}|^!@#$%&*()'"=?,;\/\\`~+\[\]]*$/;
+// XML 1.0 NameStartChar/NameChar restricted to the letters and marks element.ts accepts.
+const XML_NAME_START_RE = /^[\p{L}_]/u;
 
-export const XML_NCNAME_START_RE = /^[:A-Z_a-z\u00C0-\uD7FF\uE000-\uFFFF]/;
+export const XML_NAME_RE =
+  /^[\p{L}_][\p{L}\p{N}\p{Mn}\p{Mc}_.\-\u00B7\u203F\u2040]*(?::[\p{L}_][\p{L}\p{N}\p{Mn}\p{Mc}_.\-\u00B7\u203F\u2040]*)?$/u;
+
+export const XML_NCNAME_START_RE = XML_NAME_START_RE;
 
 export function validateAttrName(name: string): void {
   if (name.length === 0 || /[\u0000-\u001f\s\/<>]/.test(name)) {
@@ -19,34 +22,7 @@ export function validateAttrName(name: string): void {
 }
 
 export function isValidXmlName(s: unknown): boolean {
-  if (typeof s !== "string" || s.length === 0) return false;
-  const c0 = s.charCodeAt(0);
-  if (
-    (c0 >= 0x30 && c0 <= 0x39) ||
-    c0 === 0x2d ||
-    c0 === 0x2e ||
-    c0 === 0x3c ||
-    c0 === 0x3e ||
-    c0 === 0x7d
-  ) {
-    return false;
-  }
-  for (let i = 0; i < s.length; i++) {
-    const c = s.charCodeAt(i);
-    if (
-      c === 0x00 ||
-      c === 0x09 ||
-      c === 0x0a ||
-      c === 0x0c ||
-      c === 0x0d ||
-      c === 0x20 ||
-      c === 0x2f ||
-      c === 0x3e
-    ) {
-      return false;
-    }
-  }
-  return true;
+  return typeof s === "string" && s.length > 0 && XML_NAME_RE.test(s);
 }
 
 export function validatePIArgs(target: unknown, data: unknown): void {

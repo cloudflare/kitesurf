@@ -1940,8 +1940,13 @@ function sheetNamespacePrefixes(sheet: unknown): Record<string, string> | null {
     for (let i = 0; i < rules.length; i++) {
       const rule = rules.item(i) as { type?: number; prefix?: string; namespaceURI?: string };
       if (rule && rule.type === 10 && typeof rule.namespaceURI === "string") {
-        out = out || {};
-        out[typeof rule.prefix === "string" ? rule.prefix : ""] = rule.namespaceURI;
+        out = out || Object.create(null);
+        Object.defineProperty(out, typeof rule.prefix === "string" ? rule.prefix : "", {
+          value: rule.namespaceURI,
+          writable: true,
+          enumerable: true,
+          configurable: true,
+        });
       }
     }
     return out;

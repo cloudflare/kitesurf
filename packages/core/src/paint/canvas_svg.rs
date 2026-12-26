@@ -15,7 +15,7 @@ use wave_dom::NaturalSize;
 use wave_layout::geometry::PhysicalRect;
 
 use crate::paint::scene_record::RecordingScene;
-use crate::paint::screenshot::rasterize_recording;
+use crate::paint::screenshot::{rasterize_recording, RenderSize};
 use crate::paint::wave_sink::WaveRecordingSink;
 use crate::wave_doc::{CoreImageData, WaveDoc};
 
@@ -92,7 +92,8 @@ impl SvgSource {
             &self.image,
         );
         drop(doc);
-        let pixels = rasterize_recording(scene, view.width, view.height).ok()?;
+        let size = RenderSize::new(view.width, view.height).ok()?;
+        let pixels = rasterize_recording(scene, size).ok()?;
         Some(Pixmap::from_parts(
             pixels,
             view.width as u16,

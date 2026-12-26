@@ -534,7 +534,9 @@ export class KsKeyframeEffect extends KsAnimationEffect implements Idl.KeyframeE
         easing: f.easing,
         composite: f.composite,
       };
-      for (const [key, value] of f.props) out[key] = value;
+      for (const [key, value] of f.props) {
+        Object.defineProperty(out, key, { value, writable: true, enumerable: true, configurable: true });
+      }
       return out;
     });
   }

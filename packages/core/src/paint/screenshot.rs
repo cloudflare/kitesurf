@@ -55,6 +55,86 @@ const RGBA_BYTES_PER_PIXEL: usize = 4;
 ))]
 const RGBA_SCAN_BLOCK_BYTES: usize = 64;
 
+// One RGBA frame must stay well inside wasm32's 32-bit address space and the worker's heap.
+const MAX_RENDER_PIXELS: u64 = 16 * 1024 * 1024;
+
+#[derive(Copy, Clone)]
+pub(crate) struct RenderSize {
+    width: u32,
+    height: u32,
+    pixels: usize,
+    bytes: usize,
+}
+
+impl RenderSize {
+    pub(crate) fn new(width: u32, height: u32) -> Result<Self, String> {
+        if width == 0 || height == 0 {
+            return Err(format!("invalid render size {width}x{height}"));
+        }
+        let pixels = u64::from(width)
+            .checked_mul(u64::from(height))
+            .filter(|&p| p <= MAX_RENDER_PIXELS)
+            .ok_or_else(|| {
+                format!("render size {width}x{height} exceeds {MAX_RENDER_PIXELS} pixels")
+            })?;
+        let bytes = usize::try_from(pixels)
+            .ok()
+            .and_then(|p| p.checked_mul(4))
+            .ok_or_else(|| format!("render size {width}x{height} overflows"))?;
+        Ok(Self {
+            width,
+            height,
+            pixels: pixels as usize,
+            bytes,
+        })
+    }
+
+    pub(crate) fn width(self) -> u32 {
+        self.width
+    }
+
+    pub(crate) fn height(self) -> u32 {
+        self.height
+    }
+
+    pub(crate) fn pixels(self) -> usize {
+        self.pixels
+    }
+
+    pub(crate) fn bytes(self) -> usize {
+        self.bytes
+    }
+
+    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+    fn stride(self) -> usize {
+        self.width as usize * 4
+    }
+
+    fn jpeg_dimensions(self) -> Result<(u16, u16), String> {
+        let err = || {
+            format!(
+                "render size {}x{} exceeds JPEG limits",
+                self.width, self.height
+            )
+        };
+        let width = u16::try_from(self.width).map_err(|_| err())?;
+        let height = u16::try_from(self.height).map_err(|_| err())?;
+        Ok((width, height))
+    }
+
+    fn check_buffer(self, buffer: &[u8]) -> Result<(), String> {
+        if buffer.len() < self.bytes {
+            return Err(format!(
+                "render buffer too small: {} bytes for {}x{}",
+                buffer.len(),
+                self.width,
+                self.height
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(any(
     feature = "blitz",
     feature = "scene-rasterizer-wasm",
@@ -119,8 +199,9 @@ pub(crate) fn paint_document_to_image_scrolled(
     use crate::paint::scene_record::RecordingScene;
     use crate::wave_doc::WaveDoc;
 
-    let render_w = width;
-    let render_h = height;
+    let size = RenderSize::new(width, height)?;
+    let render_w = size.width();
+    let render_h = size.height();
     let (scroll_x, scroll_y) = scroll;
     let effective_omit_bg =
         omit_background && matches!(format, ImageFormat::Png | ImageFormat::Webp);
@@ -166,7 +247,7 @@ pub(crate) fn paint_document_to_image_scrolled(
         );
     }
 
-    let mut buffer = rasterize_recording(recording, render_w, render_h)?;
+    let mut buffer = rasterize_recording(recording, size)?;
 
     match format {
         ImageFormat::Png => encode_png(&buffer, render_w, render_h),
@@ -179,12 +260,14 @@ pub(crate) fn paint_document_to_image_scrolled(
 /// The premultiplied RGBA pixels of a scene that holds its own images.
 pub(crate) fn rasterize_recording(
     mut recording: crate::paint::scene_record::RecordingScene,
-    width: u32,
-    height: u32,
+    size: RenderSize,
 ) -> Result<Vec<u8>, String> {
     use anyrender::ImageRenderer as _;
     use anyrender_vello_cpu::VelloCpuImageRenderer;
     use kurbo::Affine;
+
+    let width = size.width();
+    let height = size.height();
 
     #[cfg(feature = "blitz")]
     let fonts = recording.drain_font_bytes();
@@ -193,7 +276,7 @@ pub(crate) fn rasterize_recording(
     let scene = build_screenshot_scene(&framed, &fonts)?;
     #[cfg(not(feature = "blitz"))]
     let scene = build_screenshot_scene(&framed)?;
-    let mut buffer = vec![0u8; (width as usize) * (height as usize) * 4];
+    let mut buffer = vec![0u8; size.bytes()];
     let mut renderer = VelloCpuImageRenderer::new(width, height);
     renderer.render(
         |painter| scene.replay(painter, Affine::IDENTITY),
@@ -581,6 +664,7 @@ fn try_render(
     format: ImageFormat,
     quality: u8,
 ) -> Result<Vec<u8>, String> {
+    let size = RenderSize::new(width, height)?;
     let resolved_base = match url::Url::parse(base_url) {
         Ok(u) if !u.cannot_be_a_base() => base_url.to_string(),
         _ => "https://kitesurf.local/".to_string(),
@@ -588,14 +672,21 @@ fn try_render(
 
     // The HTML comes from a page DOM whose scripts ran, so its <noscript> content is text
     // and must stay inert when it is parsed again here.
-    let mut document = crate::parse_html_document(html, &resolved_base, true, width, height, false);
+    let mut document = crate::parse_html_document(
+        html,
+        &resolved_base,
+        true,
+        size.width(),
+        size.height(),
+        false,
+    );
 
     document.handle_messages();
     #[cfg(test)]
     let _cascade_guard = crate::STYLE_CASCADE_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    layout_and_paint(&mut document, width, height, format, quality)
+    layout_and_paint(&mut document, size.width(), size.height(), format, quality)
 }
 
 /// Lay out a parsed document and encode one frame of it.
@@ -647,6 +738,8 @@ pub(crate) fn encode_jpeg(
     height: u32,
     quality: u8,
 ) -> Result<Vec<u8>, String> {
+    let size = RenderSize::new(width, height)?;
+    size.check_buffer(buffer)?;
     composite_rgba_over_white_in_place(buffer);
     encode_jpeg_rgba(buffer, width, height, quality)
 }
@@ -660,6 +753,8 @@ pub(crate) fn encode_jpeg_retained(
     opaque: bool,
     scratch: &mut Vec<u8>,
 ) -> Result<Vec<u8>, String> {
+    let size = RenderSize::new(width, height)?;
+    size.check_buffer(buffer)?;
     if opaque {
         return encode_jpeg_rgba(buffer, width, height, quality);
     }
@@ -706,14 +801,17 @@ pub(crate) fn encode_jpeg_rgba(
     quality: u8,
 ) -> Result<Vec<u8>, String> {
     use jpeg_encoder::{ColorType, Encoder};
+    let size = RenderSize::new(width, height)?;
+    size.check_buffer(buffer)?;
+    let (enc_w, enc_h) = size.jpeg_dimensions()?;
     let (sampling, mcu, cap_divisor) = jpeg_sampling(quality);
-    let init_cap = ((width as usize * height as usize) / cap_divisor).max(8192);
+    let init_cap = (size.pixels() / cap_divisor).max(8192);
     let mut out = Vec::with_capacity(init_cap);
     let mut encoder = Encoder::new(&mut out, quality);
     encoder.set_sampling_factor(sampling);
-    encoder.set_restart_interval(width.div_ceil(mcu) as u16);
+    encoder.set_restart_interval(size.width().div_ceil(mcu) as u16);
     encoder
-        .encode(buffer, width as u16, height as u16, ColorType::Rgba)
+        .encode(buffer, enc_w, enc_h, ColorType::Rgba)
         .map_err(|e| format!("jpeg encode: {}", e))?;
     Ok(out)
 }
@@ -739,6 +837,8 @@ impl JpegRowCache {
         opaque: bool,
         scratch: &mut Vec<u8>,
     ) -> Result<(Vec<u8>, Self), String> {
+        let size = RenderSize::new(width, height)?;
+        size.check_buffer(buffer)?;
         let jpeg = encode_jpeg_retained(buffer, width, height, quality, opaque, scratch)?;
         let (header_len, rows) = split_jpeg_rows(&jpeg)?;
         if rows.len() != height.div_ceil(jpeg_sampling(quality).1) as usize {
@@ -765,7 +865,9 @@ impl JpegRowCache {
         opaque: bool,
         scratch: &mut Vec<u8>,
     ) -> Result<Option<(Vec<u8>, Self)>, String> {
-        let hashes = row_hashes(buffer, width, quality);
+        let size = RenderSize::new(width, height)?;
+        size.check_buffer(buffer)?;
+        let hashes = row_hashes(buffer, size, quality);
         let sources: Vec<&Self> = sources
             .iter()
             .filter(|s| s.matches(width, height, quality) && s.hashes.len() == hashes.len())
@@ -786,7 +888,7 @@ impl JpegRowCache {
             return Ok(None);
         }
         let mcu = jpeg_sampling(quality).1 as usize;
-        let stride = width as usize * RGBA_BYTES_PER_PIXEL;
+        let stride = size.stride();
         let mut bands: Vec<(usize, Vec<u8>, Vec<Range<usize>>)> = Vec::new();
         let mut r = 0;
         while r < found.len() {
@@ -798,7 +900,7 @@ impl JpegRowCache {
             while r < found.len() && found[r].is_none() {
                 r += 1;
             }
-            let (py0, py1) = (r0 * mcu, (r * mcu).min(height as usize));
+            let (py0, py1) = (r0 * mcu, (r * mcu).min(size.height() as usize));
             let band = encode_jpeg_retained(
                 &mut buffer[py0 * stride..py1 * stride],
                 width,
@@ -839,7 +941,9 @@ impl JpegRowCache {
 
     pub(crate) fn hash_rows(&mut self, buffer: &[u8]) {
         if self.hashes.is_empty() {
-            self.hashes = row_hashes(buffer, self.width, self.quality);
+            if let Ok(size) = RenderSize::new(self.width, self.height) {
+                self.hashes = row_hashes(buffer, size, self.quality);
+            }
         }
     }
 
@@ -855,13 +959,15 @@ impl JpegRowCache {
         opaque: bool,
         scratch: &mut Vec<u8>,
     ) -> Result<Vec<u8>, String> {
+        let size = RenderSize::new(self.width, self.height)?;
+        size.check_buffer(buffer)?;
         let mcu = jpeg_sampling(self.quality).1;
         let r0 = (y0 / mcu) as usize;
         let r1 = (y1.min(self.height).div_ceil(mcu) as usize).min(self.rows.len());
         if r0 >= r1 {
             return Ok(self.jpeg.clone());
         }
-        let stride = self.width as usize * RGBA_BYTES_PER_PIXEL;
+        let stride = size.stride();
         let py0 = r0 * mcu as usize;
         let py1 = (r1 * mcu as usize).min(self.height as usize);
         let band = encode_jpeg_retained(
@@ -918,9 +1024,9 @@ fn assemble_rows<'a>(
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-fn row_hashes(buffer: &[u8], width: u32, quality: u8) -> Vec<u64> {
+fn row_hashes(buffer: &[u8], size: RenderSize, quality: u8) -> Vec<u64> {
     use std::hash::BuildHasher;
-    let row_bytes = width as usize * RGBA_BYTES_PER_PIXEL * jpeg_sampling(quality).1 as usize;
+    let row_bytes = size.stride() * jpeg_sampling(quality).1 as usize;
     let state = foldhash::fast::FixedState::default();
     buffer
         .chunks(row_bytes)
@@ -1196,7 +1302,10 @@ fn composite_rgba_pixel_over_white(px: &mut [u8]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{encode_jpeg, encode_jpeg_retained, encode_jpeg_rgba, JpegRowCache, RetainedJpegInput};
+    use super::{
+        encode_jpeg, encode_jpeg_retained, encode_jpeg_rgba, JpegRowCache, RenderSize,
+        RetainedJpegInput,
+    };
 
     #[test]
     fn row_cache_splice_matches_full_encode() {
@@ -1277,5 +1386,18 @@ mod tests {
 
         assert_eq!(actual, expected, "sparse alpha keeps JPEG output unchanged");
         assert_eq!(retained, original, "retained RGBA pixels are restored");
+    }
+
+    #[test]
+    fn render_size_rejects_overflowing_dimensions() {
+        assert!(RenderSize::new(65_536, 65_536).is_err());
+        assert!(RenderSize::new(0, 1).is_err());
+        assert!(RenderSize::new(1, 0).is_err());
+        let valid = RenderSize::new(2, 2).unwrap();
+        assert_eq!((valid.pixels(), valid.bytes()), (4, 16));
+        let mut pixels = vec![255u8; 16];
+        assert!(encode_jpeg_rgba(&mut pixels, 2, 2, 80).is_ok());
+        assert!(encode_jpeg_rgba(&mut vec![0u8; 65_536 * 4], 65_536, 1, 80).is_err());
+        assert!(encode_jpeg_rgba(&mut pixels, 65_536, 65_536, 80).is_err());
     }
 }

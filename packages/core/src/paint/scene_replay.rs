@@ -279,14 +279,14 @@ impl ResourceStore {
         let count = u32_le(&batch[0..RESOURCE_COUNT_BYTES]);
         i += RESOURCE_COUNT_BYTES;
         for _ in 0..count {
-            if i + RESOURCE_BATCH_ENTRY_HEADER_BYTES > batch.len() {
+            if RESOURCE_BATCH_ENTRY_HEADER_BYTES > batch.len().saturating_sub(i) {
                 break;
             }
             let kind = batch[i];
             let hash = u64_le(&batch[i + 1..i + 9]);
             let len = u32_le(&batch[i + 9..i + RESOURCE_BATCH_ENTRY_HEADER_BYTES]) as usize;
             i += RESOURCE_BATCH_ENTRY_HEADER_BYTES;
-            if i + len > batch.len() {
+            if len > batch.len().saturating_sub(i) {
                 break;
             }
             let payload = &batch[i..i + len];
@@ -591,7 +591,10 @@ pub(crate) fn decode_image_payload(
 ) -> Option<ImageData> {
     let (rgba, out_w, out_h): (Vec<u8>, u32, u32) = match format {
         0 => {
-            if bytes.len() != (w as usize) * (h as usize) * 4 {
+            let expected = u64::from(w)
+                .checked_mul(u64::from(h))
+                .and_then(|p| p.checked_mul(4));
+            if expected != Some(bytes.len() as u64) || !decoded_size_ok(w, h) {
                 return None;
             }
             (bytes.into_owned(), w, h)
@@ -6724,5 +6727,21 @@ mod tests {
             0,
             "glyph pattern tiles outside the viewport must be culled"
         );
+    }
+
+    #[test]
+    fn hostile_resource_batches_and_raw_payload_sizes_are_rejected() {
+        let mut store = ResourceStore::default();
+        let mut batch = Vec::new();
+        batch.extend_from_slice(&1u32.to_le_bytes());
+        batch.push(RBI_RESOURCE_KIND_IMAGE);
+        batch.extend_from_slice(&7u64.to_le_bytes());
+        batch.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(store.put_batch(&batch), 0);
+
+        let empty: Cow<'_, [u8]> = Cow::Borrowed(&[]);
+        assert!(decode_image_payload(65_536, 65_536, 0, (0, 0), empty).is_none());
+        let raw = [255u8; 16];
+        assert!(decode_image_payload(2, 2, 0, (0, 0), Cow::Borrowed(&raw)).is_some());
     }
 }
