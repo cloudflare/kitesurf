@@ -1572,6 +1572,7 @@ fn apply_custom_pass<'a>(
     state.box_style.custom_props = current;
 }
 
+#[inline(never)]
 fn apply_custom_literals<'a>(
     chosen: &[CustomChoice<'a, '_>],
     mut current: CustomPropsId,
@@ -1601,6 +1602,8 @@ fn apply_custom_literals<'a>(
     current
 }
 
+#[cold]
+#[inline(never)]
 fn apply_custom_graph<'a>(
     chosen: &[CustomChoice<'a, '_>],
     base_custom: CustomPropsId,
@@ -1745,6 +1748,8 @@ fn inherit_custom_prop(
     pool.set_custom_prop(current, atom, copied.as_str())
 }
 
+#[cold]
+#[inline(never)]
 fn apply_registered_props(
     state: &mut ApplyState,
     registry: &PropertyRegistry,
@@ -2666,143 +2671,55 @@ fn copy_rare_or_paint(
 ) {
     use PropertyId::*;
     match prop {
-        PaddingTop => {
-            s.rare_mut(pool).padding[0] = r.padding[0];
+        PaddingTop | PaddingRight | PaddingBottom | PaddingLeft => {
+            let i = side_idx(prop);
+            s.rare_mut(pool).padding[i] = r.padding[i];
         }
-        PaddingRight => {
-            s.rare_mut(pool).padding[1] = r.padding[1];
+        Top | Right | Bottom | Left => {
+            let i = side_idx(prop);
+            s.rare_mut(pool).inset[i] = r.inset[i];
         }
-        PaddingBottom => {
-            s.rare_mut(pool).padding[2] = r.padding[2];
-        }
-        PaddingLeft => {
-            s.rare_mut(pool).padding[3] = r.padding[3];
-        }
-        Top => {
-            s.rare_mut(pool).inset[0] = r.inset[0];
-        }
-        Right => {
-            s.rare_mut(pool).inset[1] = r.inset[1];
-        }
-        Bottom => {
-            s.rare_mut(pool).inset[2] = r.inset[2];
-        }
-        Left => {
-            s.rare_mut(pool).inset[3] = r.inset[3];
-        }
-        MinWidth => {
-            s.rare_mut(pool).min_width = r.min_width;
-        }
-        MinHeight => {
-            s.rare_mut(pool).min_height = r.min_height;
-        }
-        MaxWidth => {
-            s.rare_mut(pool).max_width = r.max_width;
-        }
-        MaxHeight => {
-            s.rare_mut(pool).max_height = r.max_height;
-        }
-        AspectRatio => {
-            s.rare_mut(pool).aspect_ratio = r.aspect_ratio;
-        }
-        ZIndex => {
-            s.rare_mut(pool).z_index = r.z_index;
-        }
-        Order => {
-            s.rare_mut(pool).order = r.order;
-        }
-        FlexDirection => {
-            s.rare_mut(pool).flex_direction = r.flex_direction;
-        }
-        FlexWrap => {
-            s.rare_mut(pool).flex_wrap = r.flex_wrap;
-        }
-        BoxOrient => {
-            s.rare_mut(pool).box_orient_vertical = r.box_orient_vertical;
-        }
-        LineClamp => {
-            s.rare_mut(pool).line_clamp = r.line_clamp;
-        }
-        FlexGrow => {
-            s.rare_mut(pool).flex_grow = r.flex_grow;
-        }
-        FlexShrink => {
-            s.rare_mut(pool).flex_shrink = r.flex_shrink;
-        }
-        FlexBasis => {
-            s.rare_mut(pool).flex_basis = r.flex_basis;
-        }
-        AlignItems => {
-            s.rare_mut(pool).align_items = r.align_items;
-        }
-        AlignSelf => {
-            s.rare_mut(pool).align_self = r.align_self;
-        }
-        AlignContent => {
-            s.rare_mut(pool).align_content = r.align_content;
-        }
-        JustifyContent => {
-            s.rare_mut(pool).justify_content = r.justify_content;
-        }
-        JustifyItems => {
-            s.rare_mut(pool).justify_items = r.justify_items;
-        }
-        JustifySelf => {
-            s.rare_mut(pool).justify_self = r.justify_self;
-        }
-        RowGap => {
-            s.rare_mut(pool).row_gap = r.row_gap;
-        }
-        ColumnGap => {
-            s.rare_mut(pool).column_gap = r.column_gap;
-        }
-        TableLayout => {
-            s.rare_mut(pool).table_layout = r.table_layout;
-        }
-        BorderCollapse => {
-            s.rare_mut(pool).border_collapse = r.border_collapse;
-        }
-        BorderSpacing => {
-            s.rare_mut(pool).border_spacing = r.border_spacing;
-        }
-        CaptionSide => {
-            s.rare_mut(pool).caption_side = r.caption_side;
-        }
-        LetterSpacing => {
-            s.rare_mut(pool).letter_spacing = r.letter_spacing;
-        }
-        WordSpacing => {
-            s.rare_mut(pool).word_spacing = r.word_spacing;
-        }
+        MinWidth => s.rare_mut(pool).min_width = r.min_width,
+        MinHeight => s.rare_mut(pool).min_height = r.min_height,
+        MaxWidth => s.rare_mut(pool).max_width = r.max_width,
+        MaxHeight => s.rare_mut(pool).max_height = r.max_height,
+        AspectRatio => s.rare_mut(pool).aspect_ratio = r.aspect_ratio,
+        ZIndex => s.rare_mut(pool).z_index = r.z_index,
+        Order => s.rare_mut(pool).order = r.order,
+        FlexDirection => s.rare_mut(pool).flex_direction = r.flex_direction,
+        FlexWrap => s.rare_mut(pool).flex_wrap = r.flex_wrap,
+        BoxOrient => s.rare_mut(pool).box_orient_vertical = r.box_orient_vertical,
+        LineClamp => s.rare_mut(pool).line_clamp = r.line_clamp,
+        FlexGrow => s.rare_mut(pool).flex_grow = r.flex_grow,
+        FlexShrink => s.rare_mut(pool).flex_shrink = r.flex_shrink,
+        FlexBasis => s.rare_mut(pool).flex_basis = r.flex_basis,
+        AlignItems => s.rare_mut(pool).align_items = r.align_items,
+        AlignSelf => s.rare_mut(pool).align_self = r.align_self,
+        AlignContent => s.rare_mut(pool).align_content = r.align_content,
+        JustifyContent => s.rare_mut(pool).justify_content = r.justify_content,
+        JustifyItems => s.rare_mut(pool).justify_items = r.justify_items,
+        JustifySelf => s.rare_mut(pool).justify_self = r.justify_self,
+        RowGap => s.rare_mut(pool).row_gap = r.row_gap,
+        ColumnGap => s.rare_mut(pool).column_gap = r.column_gap,
+        TableLayout => s.rare_mut(pool).table_layout = r.table_layout,
+        BorderCollapse => s.rare_mut(pool).border_collapse = r.border_collapse,
+        BorderSpacing => s.rare_mut(pool).border_spacing = r.border_spacing,
+        CaptionSide => s.rare_mut(pool).caption_side = r.caption_side,
+        LetterSpacing => s.rare_mut(pool).letter_spacing = r.letter_spacing,
+        WordSpacing => s.rare_mut(pool).word_spacing = r.word_spacing,
         TextIndent => {
             let dst = s.rare_mut(pool);
             dst.text_indent = r.text_indent;
             dst.text_indent_flags = r.text_indent_flags;
         }
-        TabSize => {
-            s.rare_mut(pool).tab_size = r.tab_size;
-        }
-        ListStyleType => {
-            s.rare_mut(pool).list_style_type = r.list_style_type;
-        }
-        ColumnCount => {
-            s.rare_mut(pool).column_count = r.column_count;
-        }
-        ColumnWidth => {
-            s.rare_mut(pool).column_width = r.column_width;
-        }
-        Orphans => {
-            s.rare_mut(pool).orphans = r.orphans;
-        }
-        Widows => {
-            s.rare_mut(pool).widows = r.widows;
-        }
-        ContainerType => {
-            s.rare_mut(pool).container_type = r.container_type;
-        }
-        ContainerName => {
-            s.rare_mut(pool).container_name = r.container_name;
-        }
+        TabSize => s.rare_mut(pool).tab_size = r.tab_size,
+        ListStyleType => s.rare_mut(pool).list_style_type = r.list_style_type,
+        ColumnCount => s.rare_mut(pool).column_count = r.column_count,
+        ColumnWidth => s.rare_mut(pool).column_width = r.column_width,
+        Orphans => s.rare_mut(pool).orphans = r.orphans,
+        Widows => s.rare_mut(pool).widows = r.widows,
+        ContainerType => s.rare_mut(pool).container_type = r.container_type,
+        ContainerName => s.rare_mut(pool).container_name = r.container_name,
         Color => {
             let paint = s.paint_mut(pool);
             paint.color = p.color;
@@ -2812,72 +2729,31 @@ fn copy_rare_or_paint(
             s.bg_is_current = false;
             s.paint_mut(pool).background_color = p.background_color;
         }
-        Opacity => {
-            s.paint_mut(pool).opacity = p.opacity;
+        Opacity => s.paint_mut(pool).opacity = p.opacity,
+        Visibility => s.paint_mut(pool).visibility = p.visibility,
+        MixBlendMode => s.paint_mut(pool).mix_blend_mode = p.mix_blend_mode,
+        BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor => {
+            let i = side_idx(prop);
+            s.paint_mut(pool).border_color[i] = p.border_color[i];
         }
-        Visibility => {
-            s.paint_mut(pool).visibility = p.visibility;
+        BorderTopStyle | BorderRightStyle | BorderBottomStyle | BorderLeftStyle => {
+            let i = side_idx(prop);
+            s.paint_mut(pool).border_style[i] = p.border_style[i];
         }
-        MixBlendMode => {
-            s.paint_mut(pool).mix_blend_mode = p.mix_blend_mode;
+        BorderTopLeftRadius
+        | BorderTopRightRadius
+        | BorderBottomRightRadius
+        | BorderBottomLeftRadius => {
+            let i = corner_idx(prop);
+            s.paint_mut(pool).border_radius[i] = p.border_radius[i];
         }
-        BorderTopColor => {
-            s.paint_mut(pool).border_color[0] = p.border_color[0];
-        }
-        BorderRightColor => {
-            s.paint_mut(pool).border_color[1] = p.border_color[1];
-        }
-        BorderBottomColor => {
-            s.paint_mut(pool).border_color[2] = p.border_color[2];
-        }
-        BorderLeftColor => {
-            s.paint_mut(pool).border_color[3] = p.border_color[3];
-        }
-        BorderTopStyle => {
-            s.paint_mut(pool).border_style[0] = p.border_style[0];
-        }
-        BorderRightStyle => {
-            s.paint_mut(pool).border_style[1] = p.border_style[1];
-        }
-        BorderBottomStyle => {
-            s.paint_mut(pool).border_style[2] = p.border_style[2];
-        }
-        BorderLeftStyle => {
-            s.paint_mut(pool).border_style[3] = p.border_style[3];
-        }
-        BorderTopLeftRadius => {
-            s.paint_mut(pool).border_radius[0] = p.border_radius[0];
-        }
-        BorderTopRightRadius => {
-            s.paint_mut(pool).border_radius[1] = p.border_radius[1];
-        }
-        BorderBottomRightRadius => {
-            s.paint_mut(pool).border_radius[2] = p.border_radius[2];
-        }
-        BorderBottomLeftRadius => {
-            s.paint_mut(pool).border_radius[3] = p.border_radius[3];
-        }
-        OutlineWidth => {
-            s.specified_outline_w = if use_parent { p.outline_width } else { 3.0 };
-        }
-        OutlineStyle => {
-            s.paint_mut(pool).outline_style = p.outline_style;
-        }
-        OutlineColor => {
-            s.paint_mut(pool).outline_color = p.outline_color;
-        }
-        OutlineOffset => {
-            s.paint_mut(pool).outline_offset = p.outline_offset;
-        }
-        TextDecorationLine => {
-            s.paint_mut(pool).text_decoration_line = p.text_decoration_line;
-        }
-        TextDecorationColor => {
-            s.paint_mut(pool).text_decoration_color = p.text_decoration_color;
-        }
-        Content => {
-            s.rare_mut(pool).content = r.content;
-        }
+        OutlineWidth => s.specified_outline_w = if use_parent { p.outline_width } else { 3.0 },
+        OutlineStyle => s.paint_mut(pool).outline_style = p.outline_style,
+        OutlineColor => s.paint_mut(pool).outline_color = p.outline_color,
+        OutlineOffset => s.paint_mut(pool).outline_offset = p.outline_offset,
+        TextDecorationLine => s.paint_mut(pool).text_decoration_line = p.text_decoration_line,
+        TextDecorationColor => s.paint_mut(pool).text_decoration_color = p.text_decoration_color,
+        Content => s.rare_mut(pool).content = r.content,
         _ => copy_extras(s, prop, r, p, pool),
     }
 }
@@ -3081,38 +2957,20 @@ fn apply_rare_or_paint(
 ) -> bool {
     use PropertyId::*;
     match prop {
-        PaddingTop => assign_some!(
-            s.rare_mut(pool).padding[0],
-            parse::parse_length_pct(v, ctx, limits, pool, prop)
-        ),
-        PaddingRight => assign_some!(
-            s.rare_mut(pool).padding[1],
-            parse::parse_length_pct(v, ctx, limits, pool, prop)
-        ),
-        PaddingBottom => assign_some!(
-            s.rare_mut(pool).padding[2],
-            parse::parse_length_pct(v, ctx, limits, pool, prop)
-        ),
-        PaddingLeft => assign_some!(
-            s.rare_mut(pool).padding[3],
-            parse::parse_length_pct(v, ctx, limits, pool, prop)
-        ),
-        Top => assign_some!(
-            s.rare_mut(pool).inset[0],
-            parse::parse_length_pct_auto(v, ctx, limits, pool, prop)
-        ),
-        Right => assign_some!(
-            s.rare_mut(pool).inset[1],
-            parse::parse_length_pct_auto(v, ctx, limits, pool, prop)
-        ),
-        Bottom => assign_some!(
-            s.rare_mut(pool).inset[2],
-            parse::parse_length_pct_auto(v, ctx, limits, pool, prop)
-        ),
-        Left => assign_some!(
-            s.rare_mut(pool).inset[3],
-            parse::parse_length_pct_auto(v, ctx, limits, pool, prop)
-        ),
+        PaddingTop | PaddingRight | PaddingBottom | PaddingLeft => {
+            let i = side_idx(prop);
+            assign_some!(
+                s.rare_mut(pool).padding[i],
+                parse::parse_length_pct(v, ctx, limits, pool, prop)
+            )
+        }
+        Top | Right | Bottom | Left => {
+            let i = side_idx(prop);
+            assign_some!(
+                s.rare_mut(pool).inset[i],
+                parse::parse_length_pct_auto(v, ctx, limits, pool, prop)
+            )
+        }
         MinWidth => assign_some!(
             s.rare_mut(pool).min_width,
             parse::parse_length_pct_auto(v, ctx, limits, pool, prop)
@@ -3337,48 +3195,27 @@ fn apply_paint(
         Opacity => assign_some!(s.paint_mut(pool).opacity, parse_opacity(v, ctx, limits)),
         Visibility => assign_some!(s.paint_mut(pool).visibility, parse::parse_visibility(v)),
         MixBlendMode => assign_some!(s.paint_mut(pool).mix_blend_mode, parse::parse_blend_mode(v)),
-        BorderTopColor => apply_opt_color(&mut s.paint_mut(pool).border_color[0], v, env.dark_mode),
-        BorderRightColor => {
-            apply_opt_color(&mut s.paint_mut(pool).border_color[1], v, env.dark_mode)
+        BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor => {
+            let i = side_idx(prop);
+            apply_opt_color(&mut s.paint_mut(pool).border_color[i], v, env.dark_mode)
         }
-        BorderBottomColor => {
-            apply_opt_color(&mut s.paint_mut(pool).border_color[2], v, env.dark_mode)
+        BorderTopStyle | BorderRightStyle | BorderBottomStyle | BorderLeftStyle => {
+            let i = side_idx(prop);
+            assign_some!(
+                s.paint_mut(pool).border_style[i],
+                parse::parse_border_style(v)
+            )
         }
-        BorderLeftColor => {
-            apply_opt_color(&mut s.paint_mut(pool).border_color[3], v, env.dark_mode)
+        BorderTopLeftRadius
+        | BorderTopRightRadius
+        | BorderBottomRightRadius
+        | BorderBottomLeftRadius => {
+            let i = corner_idx(prop);
+            assign_some!(
+                s.paint_mut(pool).border_radius[i],
+                parse::parse_corner_radius(v, ctx, limits, pool, prop)
+            )
         }
-        BorderTopStyle => assign_some!(
-            s.paint_mut(pool).border_style[0],
-            parse::parse_border_style(v)
-        ),
-        BorderRightStyle => assign_some!(
-            s.paint_mut(pool).border_style[1],
-            parse::parse_border_style(v)
-        ),
-        BorderBottomStyle => assign_some!(
-            s.paint_mut(pool).border_style[2],
-            parse::parse_border_style(v)
-        ),
-        BorderLeftStyle => assign_some!(
-            s.paint_mut(pool).border_style[3],
-            parse::parse_border_style(v)
-        ),
-        BorderTopLeftRadius => assign_some!(
-            s.paint_mut(pool).border_radius[0],
-            parse::parse_corner_radius(v, ctx, limits, pool, prop)
-        ),
-        BorderTopRightRadius => assign_some!(
-            s.paint_mut(pool).border_radius[1],
-            parse::parse_corner_radius(v, ctx, limits, pool, prop)
-        ),
-        BorderBottomRightRadius => assign_some!(
-            s.paint_mut(pool).border_radius[2],
-            parse::parse_corner_radius(v, ctx, limits, pool, prop)
-        ),
-        BorderBottomLeftRadius => assign_some!(
-            s.paint_mut(pool).border_radius[3],
-            parse::parse_corner_radius(v, ctx, limits, pool, prop)
-        ),
         OutlineWidth => assign_some!(
             s.specified_outline_w,
             parse::parse_border_width(v, ctx, limits)
@@ -3525,6 +3362,7 @@ fn set_grid_line(
     }
 }
 
+#[inline(never)]
 fn apply_opt_color(slot: &mut Option<Rgba8>, v: &str, dark_mode: bool) -> bool {
     match parse::resolve_color_value(v, dark_mode, Rgba8::BLACK) {
         Some(opt) => {
@@ -3532,6 +3370,33 @@ fn apply_opt_color(slot: &mut Option<Rgba8>, v: &str, dark_mode: bool) -> bool {
             true
         }
         None => false,
+    }
+}
+
+/// Side index (0 top, 1 right, 2 bottom, 3 left) for a four-side property group.
+/// Callers match the same groups, so the fallback arm is never reached.
+fn side_idx(prop: PropertyId) -> usize {
+    use PropertyId::*;
+    match prop {
+        PaddingTop | Top | BorderTopColor | BorderTopStyle | BorderTopWidth | MarginTop => 0,
+        PaddingRight | Right | BorderRightColor | BorderRightStyle | BorderRightWidth
+        | MarginRight => 1,
+        PaddingBottom | Bottom | BorderBottomColor | BorderBottomStyle | BorderBottomWidth
+        | MarginBottom => 2,
+        PaddingLeft | Left | BorderLeftColor | BorderLeftStyle | BorderLeftWidth | MarginLeft => 3,
+        _ => 0,
+    }
+}
+
+/// Corner index (0 top-left, 1 top-right, 2 bottom-right, 3 bottom-left).
+fn corner_idx(prop: PropertyId) -> usize {
+    use PropertyId::*;
+    match prop {
+        BorderTopLeftRadius => 0,
+        BorderTopRightRadius => 1,
+        BorderBottomRightRadius => 2,
+        BorderBottomLeftRadius => 3,
+        _ => 0,
     }
 }
 

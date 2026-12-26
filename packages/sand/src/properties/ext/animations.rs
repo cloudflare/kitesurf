@@ -295,6 +295,7 @@ fn enter_function<'a>(inp: &mut Input<'a>) -> Option<(Cow<'a, str>, Input<'a>)> 
     Some((name, inp.enter(component)?))
 }
 
+#[inline(never)]
 fn parse_number(inp: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<f32> {
     match parse_part(&NUMBER_ANY, inp, pool, ctx)? {
         ExtValue::Number(value) => Some(value),
@@ -463,27 +464,23 @@ fn parse_timing_function(
     Some(value)
 }
 
+#[inline(never)]
 fn parse_cubic_bezier(
     inp: &mut Input<'_>,
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
-    let x1 = parse_number(inp, pool, ctx)?;
-    expect_comma(inp)?;
-    let y1 = parse_number(inp, pool, ctx)?;
-    expect_comma(inp)?;
-    let x2 = parse_number(inp, pool, ctx)?;
-    expect_comma(inp)?;
-    let y2 = parse_number(inp, pool, ctx)?;
-    if !(0.0..=1.0).contains(&x1) || !(0.0..=1.0).contains(&x2) {
+    let mut nums = [0.0f32; 4];
+    for (i, slot) in nums.iter_mut().enumerate() {
+        if i > 0 {
+            expect_comma(inp)?;
+        }
+        *slot = parse_number(inp, pool, ctx)?;
+    }
+    if !(0.0..=1.0).contains(&nums[0]) || !(0.0..=1.0).contains(&nums[2]) {
         return None;
     }
-    let items = Box::new([
-        ExtValue::Number(x1),
-        ExtValue::Number(y1),
-        ExtValue::Number(x2),
-        ExtValue::Number(y2),
-    ]);
+    let items = Box::new(nums.map(ExtValue::Number));
     Some(ExtValue::Func {
         name: "cubic-bezier",
         args: Box::new(ExtValue::List {
@@ -513,6 +510,7 @@ fn parse_steps_count(inp: &mut Input<'_>, ctx: &ExtCtx<'_>) -> Option<i32> {
     }
 }
 
+#[inline(never)]
 fn parse_steps(inp: &mut Input<'_>, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
     let count = parse_steps_count(inp, ctx)?;
     let mut position = "end";
@@ -605,6 +603,7 @@ fn build_linear(mut stops: Vec<LinearStop>, largest: Option<f32>) -> Option<Vec<
     Some(result)
 }
 
+#[inline(never)]
 fn parse_linear(inp: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
     let mut stops: Vec<LinearStop> = Vec::new();
     let mut largest: Option<f32> = None;

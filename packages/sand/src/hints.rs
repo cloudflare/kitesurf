@@ -40,6 +40,18 @@ const BODY_MARGINS: [(&str, &[PropertyId]); 6] = [
     ("bottommargin", &[MarginBottom]),
 ];
 
+// Tags that accept the `align` presentational attribute.
+const ALIGN_TAGS: &[&str] = &[
+    "div", "p", "h1", "h2", "h3", "h4", "h5", "h6", "table", "tr", "td", "th", "thead", "tbody",
+    "tfoot", "col", "colgroup", "caption", "hr", "img", "center",
+];
+
+// Tags that accept `width` and `height` presentational hints.
+const DIMENSION_TAGS: &[&str] = &[
+    "table", "td", "th", "img", "iframe", "canvas", "video", "hr", "col", "colgroup", "embed",
+    "object", "marquee",
+];
+
 // Canonical spelling of the first `options` entry matching `value` ignoring ASCII case.
 fn ci_pick<'a>(value: &str, options: &[&'a str]) -> Option<&'a str> {
     options
@@ -182,25 +194,10 @@ fn is_image_input<D: DomView>(dom: &D, node: NodeId, tag: &str) -> bool {
             .is_some_and(|kind| kind.eq_ignore_ascii_case("image"))
 }
 
+#[inline(never)]
 fn dimensions<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
     let image_input = is_image_input(dom, node, tag);
-    let supported = image_input
-        || matches!(
-            tag,
-            "table"
-                | "td"
-                | "th"
-                | "img"
-                | "iframe"
-                | "canvas"
-                | "video"
-                | "hr"
-                | "col"
-                | "colgroup"
-                | "embed"
-                | "object"
-                | "marquee"
-        );
+    let supported = image_input || DIMENSION_TAGS.contains(&tag);
     if supported {
         push_dimension(dom, node, out, "width", &[Width]);
     }
@@ -267,6 +264,7 @@ fn validate_dimension(raw: &str) -> Option<String> {
     Some(out)
 }
 
+#[inline(never)]
 fn spacing<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
     let spaced = [
         "img", "table", "embed", "object", "iframe", "input", "marquee",
@@ -289,6 +287,7 @@ fn spacing<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
     }
 }
 
+#[inline(never)]
 fn colors<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
     let bg_tags = [
         "body", "table", "thead", "tbody", "tfoot", "tr", "td", "th", "col", "colgroup", "marquee",
@@ -337,32 +336,10 @@ fn align_value(align: &str) -> Option<&'static str> {
 }
 
 fn align_tag(tag: &str) -> bool {
-    matches!(
-        tag,
-        "div"
-            | "p"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "table"
-            | "tr"
-            | "td"
-            | "th"
-            | "thead"
-            | "tbody"
-            | "tfoot"
-            | "col"
-            | "colgroup"
-            | "caption"
-            | "hr"
-            | "img"
-            | "center"
-    )
+    ALIGN_TAGS.contains(&tag)
 }
 
+#[inline(never)]
 fn alignment<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
     let valign_tag = matches!(
         tag,
@@ -457,6 +434,7 @@ fn direction<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
     }
 }
 
+#[inline(never)]
 fn table_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
     if let Some(raw) = dom.attr_value(node, "border") {
         let width = parse_border_width(raw);
@@ -546,6 +524,7 @@ fn table_cellpadding<D: DomView>(dom: &D, node: NodeId) -> Option<&str> {
     None
 }
 
+#[inline(never)]
 fn font_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
     if let Some(color) = dom.attr_value(node, "color").and_then(validate_color) {
         out.push((Color, color));
@@ -587,6 +566,7 @@ fn font_size(raw: &str) -> Option<&'static str> {
     SIZES.get((size.clamp(1, 7) - 1) as usize).copied()
 }
 
+#[inline(never)]
 fn rule_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
     let color = dom.attr_value(node, "color").and_then(validate_color);
     let color = color.or_else(|| dom.has_attr(node, "noshade").then(|| "gray".to_owned()));
@@ -604,6 +584,7 @@ fn rule_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
     }
 }
 
+#[inline(never)]
 fn line_break_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
     let Some(raw) = dom.attr_value(node, "clear") else {
         return;
@@ -616,6 +597,7 @@ fn line_break_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
     }
 }
 
+#[inline(never)]
 fn list_hints<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
     let Some(kind) = dom.attr_value(node, "type") else {
         return;
@@ -650,6 +632,7 @@ fn iframe_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
     }
 }
 
+#[inline(never)]
 fn white_space_hints<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
     let (collapse, mode) = match tag {
         "pre" if dom.has_attr(node, "wrap") => ("preserve", "wrap"),
@@ -665,6 +648,7 @@ fn white_space_hints<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hin
     push_white_space(out, collapse, mode);
 }
 
+#[inline(never)]
 fn collect_svg_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
     let tag = dom.tag_name(node).unwrap_or("");
     if tag.eq_ignore_ascii_case("svg") {

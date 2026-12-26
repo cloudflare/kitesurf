@@ -78,6 +78,8 @@ macro_rules! keyword_props {
                 (crate::computed::$ty::$kw.as_str(), crate::computed::$ty::$kw)
             ),*];
         )*
+        #[cold]
+        #[inline(never)]
         fn compile_keyword_table(prop: PropertyId, lower: &str) -> CompiledValue {
             use PropertyId::*;
             let found = match prop {
@@ -138,9 +140,7 @@ keyword_props! {
 }
 
 fn has_ascii_upper(bytes: &[u8]) -> bool {
-    bytes
-        .iter()
-        .any(|&byte| u32::from(byte).wrapping_sub(u32::from(b'A')) < 26)
+    bytes.iter().any(u8::is_ascii_uppercase)
 }
 
 /// True when a trimmed value has the length and first byte of a CSS-wide keyword.
@@ -153,10 +153,8 @@ fn css_wide_candidate(first: u8, len: usize) -> bool {
 
 fn trim_ascii_fast(raw: &str) -> &str {
     let bytes = raw.as_bytes();
-    if let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) {
-        if first > b' ' && last > b' ' {
-            return raw;
-        }
+    if !bytes.is_empty() && bytes[0] > b' ' && bytes[bytes.len() - 1] > b' ' {
+        return raw;
     }
     raw.trim_ascii()
 }
@@ -173,11 +171,7 @@ fn with_lower_val(prop: PropertyId, trimmed: &str, grammar: ValueGrammar) -> Com
         let bytes = trimmed.as_bytes();
         let len = bytes.len();
         buf[..len].copy_from_slice(bytes);
-        for byte in &mut buf[..len] {
-            if u32::from(*byte).wrapping_sub(u32::from(b'A')) < 26 {
-                *byte |= 0x20;
-            }
-        }
+        buf[..len].make_ascii_lowercase();
         if let Ok(lower) = std::str::from_utf8(&buf[..len]) {
             return compile_grammar(prop, trimmed, lower, grammar);
         }
@@ -186,26 +180,23 @@ fn with_lower_val(prop: PropertyId, trimmed: &str, grammar: ValueGrammar) -> Com
     compile_grammar(prop, trimmed, &lower, grammar)
 }
 
+#[inline(never)]
 fn compile_grammar(
     prop: PropertyId,
     trimmed: &str,
     lower: &str,
     grammar: ValueGrammar,
 ) -> CompiledValue {
+    use ValueGrammar::*;
     match grammar {
-        ValueGrammar::Color => compile_color(lower),
-        ValueGrammar::LengthPct
-        | ValueGrammar::LengthPctAuto
-        | ValueGrammar::BorderWidth
-        | ValueGrammar::FontSize
-        | ValueGrammar::LineHeight => compile_length(prop, lower, grammar),
-        ValueGrammar::Number
-        | ValueGrammar::Integer
-        | ValueGrammar::FontWeight
-        | ValueGrammar::ZIndex => compile_number(prop, lower),
-        ValueGrammar::Keyword | ValueGrammar::FontFamily => compile_keyword(prop, lower),
-        ValueGrammar::Shadow => compile_none(lower),
-        ValueGrammar::Raw => compile_raw(prop, trimmed, lower),
+        Color => compile_color(lower),
+        LengthPct | LengthPctAuto | BorderWidth | FontSize | LineHeight => {
+            compile_length(prop, lower, grammar)
+        }
+        Number | Integer | FontWeight | ZIndex => compile_number(prop, lower),
+        Keyword | FontFamily => compile_keyword(prop, lower),
+        Shadow => compile_none(lower),
+        Raw => compile_raw(prop, trimmed, lower),
         _ => CompiledValue::Raw,
     }
 }
@@ -229,20 +220,7 @@ pub fn compile_value(prop: PropertyId, raw: &str) -> CompiledValue {
     }
     let grammar = property_meta(prop).grammar;
     let numeric_start = matches!(first, b'0'..=b'9' | b'#' | b'-' | b'.' | b'+');
-    let direct = numeric_start
-        && matches!(
-            grammar,
-            ValueGrammar::Color
-                | ValueGrammar::LengthPct
-                | ValueGrammar::LengthPctAuto
-                | ValueGrammar::BorderWidth
-                | ValueGrammar::FontSize
-                | ValueGrammar::LineHeight
-                | ValueGrammar::Number
-                | ValueGrammar::Integer
-                | ValueGrammar::FontWeight
-                | ValueGrammar::ZIndex
-        );
+    let direct = numeric_start && is_numeric_grammar(grammar);
     let compiled = if direct {
         compile_grammar(prop, trimmed, trimmed, grammar)
     } else {
@@ -254,6 +232,14 @@ pub fn compile_value(prop: PropertyId, raw: &str) -> CompiledValue {
     }
 }
 
+fn is_numeric_grammar(grammar: ValueGrammar) -> bool {
+    use ValueGrammar::*;
+    matches!(
+        grammar,
+        Color | LengthPct | LengthPctAuto | BorderWidth | FontSize | LineHeight
+    ) || matches!(grammar, Number | Integer | FontWeight | ZIndex)
+}
+
 fn compile_none(lower: &str) -> CompiledValue {
     if lower == "none" {
         CompiledValue::None
@@ -262,6 +248,8 @@ fn compile_none(lower: &str) -> CompiledValue {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn compile_raw(prop: PropertyId, trimmed: &str, lower: &str) -> CompiledValue {
     use PropertyId::*;
     match prop {
@@ -283,6 +271,8 @@ fn compile_content(trimmed: &str, lower: &str) -> CompiledValue {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn compile_color(lower: &str) -> CompiledValue {
     if !lower.starts_with('#') && lower.contains("light-dark(") {
         return CompiledValue::Raw;
@@ -302,6 +292,8 @@ fn compile_color(lower: &str) -> CompiledValue {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn compile_number(prop: PropertyId, lower: &str) -> CompiledValue {
     use PropertyId::*;
     match prop {
@@ -397,6 +389,8 @@ fn parse_finite_f32(text: &str) -> Option<f32> {
     value.is_finite().then_some(value)
 }
 
+#[cold]
+#[inline(never)]
 fn compile_length(prop: PropertyId, lower: &str, grammar: ValueGrammar) -> CompiledValue {
     let auto_keyword = grammar == ValueGrammar::LengthPctAuto || prop == PropertyId::ColumnWidth;
     if auto_keyword {
@@ -498,26 +492,19 @@ fn parse_simple_length(text: &str) -> Option<CompiledValue> {
 }
 
 fn lookup_keyword<T: Copy>(text: &str, table: &[(&str, T)]) -> Option<T> {
-    let bytes = text.as_bytes();
-    let first = *bytes.first()?;
     table
         .iter()
-        .find(|(name, _)| {
-            let name = name.as_bytes();
-            name.len() == bytes.len() && name.first() == Some(&first) && name == bytes
-        })
+        .find(|(name, _)| *name == text)
         .map(|(_, value)| *value)
 }
 
+#[cold]
+#[inline(never)]
 fn compile_keyword(prop: PropertyId, lower: &str) -> CompiledValue {
+    use PropertyId::*;
     if matches!(
         prop,
-        PropertyId::AlignContent
-            | PropertyId::AlignItems
-            | PropertyId::AlignSelf
-            | PropertyId::JustifyContent
-            | PropertyId::JustifyItems
-            | PropertyId::JustifySelf
+        AlignContent | AlignItems | AlignSelf | JustifyContent | JustifyItems | JustifySelf
     ) {
         return CompiledValue::Raw;
     }

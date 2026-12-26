@@ -187,6 +187,13 @@ fn rgba_to_color(color: Rgba8) -> Color {
     Color::srgb_legacy(r, g, b, f32::from(a) / 255.0)
 }
 
+fn rgba8_opt(value: ColorValue) -> Option<Rgba8> {
+    match value {
+        ColorValue::Rgba(channels) => Some(Rgba8(channels)),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum BgImage {
     None,
@@ -308,12 +315,10 @@ fn drop_shadow(args: &str, env: &Env) -> Option<FilterOp> {
     if tokens.is_empty() {
         return None;
     }
+    let color_of = |tok: &str| parse_color(tok, env.1).map(rgba8_opt);
     let (mut idx, mut color, mut color_set) = (0usize, None, false);
-    if let Some(value) = parse_color(tokens[0], env.1) {
-        color = match value {
-            ColorValue::Rgba(channels) => Some(Rgba8(channels)),
-            _ => None,
-        };
+    if let Some(c) = color_of(tokens[0]) {
+        color = c;
         color_set = true;
         idx = 1;
     }
@@ -321,18 +326,16 @@ fn drop_shadow(args: &str, env: &Env) -> Option<FilterOp> {
     let offset_y = parse_px_length(tokens.get(idx + 1)?, env.0, env.2)?;
     idx += 2;
     let mut blur = 0.0;
-    if let Some(token) = tokens.get(idx) {
-        if let Some(value) = parse_px_nonneg(token, env.0, env.2) {
-            blur = value;
-            idx += 1;
-        }
+    if let Some(value) = tokens
+        .get(idx)
+        .and_then(|t| parse_px_nonneg(t, env.0, env.2))
+    {
+        blur = value;
+        idx += 1;
     }
     if !color_set && idx < tokens.len() {
-        if let Some(value) = parse_color(tokens[idx], env.1) {
-            color = match value {
-                ColorValue::Rgba(channels) => Some(Rgba8(channels)),
-                _ => None,
-            };
+        if let Some(c) = color_of(tokens[idx]) {
+            color = c;
             idx += 1;
         }
     }
@@ -387,12 +390,12 @@ fn bg_layer(layer: &str, env: &Env) -> Option<BgImage> {
     let (name, args) = function(s)?;
     if name.eq_ignore_ascii_case("paint") {
         let first = args.split(',').next()?.trim_ascii();
-        if !first.is_empty()
+        let valid = !first.is_empty()
             && first
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            && !first.as_bytes()[0].is_ascii_digit()
-        {
+            && !first.as_bytes()[0].is_ascii_digit();
+        if valid {
             return Some(BgImage::Raw(format!("paint({})", args.trim_ascii())));
         }
         return None;
@@ -420,32 +423,29 @@ fn bg_layer(layer: &str, env: &Env) -> Option<BgImage> {
 }
 
 fn has_res_unit(s: &str) -> bool {
-    s.contains("dppx")
-        || s.contains("dpi")
-        || s.contains("dpcm")
+    ["dppx", "dpi", "dpcm"].iter().any(|u| s.contains(u))
         || s.as_bytes()
             .windows(2)
             .any(|w| w[0].is_ascii_digit() && w[1] == b'x')
 }
 
+fn spaced_op(b: &[u8], i: usize) -> bool {
+    i > 0 && i + 1 < b.len() && b[i - 1] == b' ' && b[i + 1] == b' '
+}
+
+#[cold]
+#[inline(never)]
 fn is_calc_resolution(inner: &str) -> bool {
     if !has_res_unit(inner) {
         return false;
     }
     let b = inner.as_bytes();
-    let (mut depth, mut start) = (0usize, 0usize);
-    let mut i = 0;
+    let (mut depth, mut start, mut i) = (0usize, 0usize, 0usize);
     while i < b.len() {
         match b[i] {
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
-            b'+' | b'-'
-                if depth == 0
-                    && i > 0
-                    && i + 1 < b.len()
-                    && b[i - 1] == b' '
-                    && b[i + 1] == b' ' =>
-            {
+            b'+' | b'-' if depth == 0 && spaced_op(b, i) => {
                 let p = inner[start..i].trim_ascii();
                 if !p.is_empty() && !has_res_unit(p) {
                     return false;
@@ -465,16 +465,15 @@ fn is_resolution(tok: &str) -> bool {
     if let Some(inner) = low.strip_prefix("calc(").and_then(|s| s.strip_suffix(')')) {
         return is_calc_resolution(inner);
     }
-    for suf in ["dppx", "dpi", "dpcm", "x"] {
-        if let Some(num) = low.strip_suffix(suf) {
-            if let Ok(v) = num.parse::<f32>() {
-                return v.is_finite() && v >= 0.0;
-            }
-        }
-    }
-    false
+    ["dppx", "dpi", "dpcm", "x"].iter().any(|suf| {
+        low.strip_suffix(suf)
+            .and_then(|num| num.parse::<f32>().ok())
+            .is_some_and(|v| v.is_finite() && v >= 0.0)
+    })
 }
 
+#[cold]
+#[inline(never)]
 fn is_single_quoted_str(tok: &str) -> bool {
     let b = tok.as_bytes();
     if b.len() < 2 || (b[0] != b'"' && b[0] != b'\'') || b[b.len() - 1] != b[0] {
@@ -510,6 +509,14 @@ fn is_image_set_item_image(tok: &str, env: &Env) -> bool {
     bg_layer(tok, env).is_some()
 }
 
+fn is_type_fn(tok: &str) -> bool {
+    function(tok).is_some_and(|(n, a)| {
+        n.eq_ignore_ascii_case("type") && is_single_quoted_str(a.trim_ascii())
+    })
+}
+
+#[cold]
+#[inline(never)]
 fn parse_image_set(args: &str, env: &Env) -> Option<BgImage> {
     let items = split_tokens(args, Sep::Comma, env.2, false)?;
     if items.is_empty() {
@@ -532,11 +539,7 @@ fn parse_image_set(args: &str, env: &Env) -> Option<BgImage> {
             if !has_res && is_resolution(tok) {
                 has_res = true;
                 parts_out.push(canon_resolution(tok));
-            } else if !has_type
-                && function(tok).is_some_and(|(n, a)| {
-                    n.eq_ignore_ascii_case("type") && is_single_quoted_str(a.trim_ascii())
-                })
-            {
+            } else if !has_type && is_type_fn(tok) {
                 has_type = true;
                 parts_out.push(tok.to_owned());
             } else {
@@ -556,6 +559,8 @@ fn canon_resolution(tok: &str) -> String {
     tok.to_owned()
 }
 
+#[cold]
+#[inline(never)]
 fn parse_image_fn(args: &str, env: &Env) -> Option<BgImage> {
     let parts = split_tokens(args, Sep::Comma, env.2, false)?;
     if parts.is_empty() {
@@ -571,13 +576,10 @@ fn parse_image_fn(args: &str, env: &Env) -> Option<BgImage> {
             return None;
         }
     }
-    let last = parts.last().copied()?.trim_ascii();
     if parts.len() == 1 {
-        if let Some(ColorValue::Rgba(c)) = parse_color(last, env.1) {
-            return Some(BgImage::Raw(format!(
-                "image({})",
-                crate::computed::serialize::fmt_color(crate::computed::Rgba8(c))
-            )));
+        if let Some(ColorValue::Rgba(c)) = parse_color(parts[0].trim_ascii(), env.1) {
+            let color = crate::computed::serialize::fmt_color(crate::computed::Rgba8(c));
+            return Some(BgImage::Raw(format!("image({color})")));
         }
     }
     Some(BgImage::Raw(format!("image({})", args.trim_ascii())))
@@ -708,6 +710,8 @@ fn stop_position(token: &str, conic: bool, env: &Env) -> Option<StopPos> {
     Some(StopPos::Angle(parse_angle_deg(token, env.0, env.2)?))
 }
 
+#[cold]
+#[inline(never)]
 fn parse_interp(tokens: &[&str], idx: &mut usize) -> Option<InterpMethod> {
     if !tokens.get(*idx)?.eq_ignore_ascii_case("in") {
         return None;
@@ -717,10 +721,7 @@ fn parse_interp(tokens: &[&str], idx: &mut usize) -> Option<InterpMethod> {
     let mut hue = HueMethod::Shorter;
     if space.is_polar() {
         if let Some(method) = tokens.get(next).and_then(|t| HueMethod::parse(t)) {
-            if tokens
-                .get(next + 1)
-                .is_some_and(|t| t.eq_ignore_ascii_case("hue"))
-            {
+            if tok_is(tokens, next + 1, "hue") {
                 hue = method;
                 next += 2;
             }
@@ -759,6 +760,7 @@ fn linear_prefix(part: &str, env: &Env) -> Option<(LineDir, Option<InterpMethod>
         .then_some((dir.unwrap_or(LineDir::Angle(180.0)), interp))
 }
 
+#[inline(never)]
 fn line_direction(tokens: &[&str], env: &Env) -> Option<(LineDir, usize)> {
     let first = *tokens.first()?;
     if !first.eq_ignore_ascii_case("to") {
@@ -773,9 +775,15 @@ fn line_direction(tokens: &[&str], env: &Env) -> Option<(LineDir, usize)> {
 }
 
 fn is_side(token: &str) -> bool {
-    ["top", "right", "bottom", "left"]
-        .iter()
-        .any(|side| token.eq_ignore_ascii_case(side))
+    is_horiz(token) || is_vert(token)
+}
+
+fn is_horiz(token: &str) -> bool {
+    token.eq_ignore_ascii_case("left") || token.eq_ignore_ascii_case("right")
+}
+
+fn is_vert(token: &str) -> bool {
+    token.eq_ignore_ascii_case("top") || token.eq_ignore_ascii_case("bottom")
 }
 
 fn side_dir(token: &str) -> Option<SideDir> {
@@ -879,32 +887,25 @@ fn fmt_resolved_lp(lp: ResolvedLengthPct, clamp_nonneg: bool) -> String {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn format_ending_shape(tokens: &[&str], env: &Env) -> String {
-    let mut shape: Option<&str> = None;
+    let mut circle = false;
     let mut extent: Option<&str> = None;
     let mut sizes: Vec<ResolvedLengthPct> = Vec::new();
     for &t in tokens {
-        if t.eq_ignore_ascii_case("circle") {
-            shape = Some("circle");
-        } else if t.eq_ignore_ascii_case("ellipse") {
-            shape = Some("ellipse");
+        if is_shape(t) {
+            circle = t.eq_ignore_ascii_case("circle");
         } else if is_extent(t) {
             extent = Some(t);
         } else if let Some(lp) = parse_length_or_pct(t, env.0, env.2) {
             sizes.push(lp);
         }
     }
-    if sizes.len() == 1 {
-        return fmt_resolved_lp(sizes[0], true);
+    if (1..=2).contains(&sizes.len()) {
+        let parts: Vec<String> = sizes.iter().map(|lp| fmt_resolved_lp(*lp, true)).collect();
+        return parts.join(" ");
     }
-    if sizes.len() == 2 {
-        return format!(
-            "{} {}",
-            fmt_resolved_lp(sizes[0], true),
-            fmt_resolved_lp(sizes[1], true)
-        );
-    }
-    let is_circle = shape == Some("circle");
     let ext = extent.and_then(|e| {
         if e.eq_ignore_ascii_case("farthest-corner") {
             None
@@ -912,7 +913,7 @@ fn format_ending_shape(tokens: &[&str], env: &Env) -> String {
             Some(e.to_ascii_lowercase())
         }
     });
-    match (is_circle, ext) {
+    match (circle, ext) {
         (true, Some(e)) => format!("circle {e}"),
         (true, None) => "circle".to_owned(),
         (false, Some(e)) => e,
@@ -936,11 +937,13 @@ fn pos_kw_or_lp(tok: &str, env: &Env) -> String {
     tok.to_ascii_lowercase()
 }
 
+#[cold]
+#[inline(never)]
 fn format_at_position(tokens: &[&str], env: &Env) -> String {
     let (x, y) = match tokens.len() {
         1 => {
             let t = tokens[0];
-            if t.eq_ignore_ascii_case("top") || t.eq_ignore_ascii_case("bottom") {
+            if is_vert(t) {
                 ("50%".to_owned(), pos_kw_or_lp(t, env))
             } else {
                 (pos_kw_or_lp(t, env), "50%".to_owned())
@@ -948,11 +951,7 @@ fn format_at_position(tokens: &[&str], env: &Env) -> String {
         }
         2 => {
             let (a, b) = (tokens[0], tokens[1]);
-            let swapped = a.eq_ignore_ascii_case("top")
-                || a.eq_ignore_ascii_case("bottom")
-                || b.eq_ignore_ascii_case("left")
-                || b.eq_ignore_ascii_case("right");
-            if swapped {
+            if is_vert(a) || is_horiz(b) {
                 (pos_kw_or_lp(b, env), pos_kw_or_lp(a, env))
             } else {
                 (pos_kw_or_lp(a, env), pos_kw_or_lp(b, env))
@@ -989,72 +988,55 @@ fn nonneg_lp(token: &str, env: &Env) -> Option<LengthPct> {
     (!negative || token.contains('(')).then_some(value)
 }
 
+fn tok_at<'a>(tokens: &[&'a str], i: usize) -> &'a str {
+    tokens.get(i).copied().unwrap_or("")
+}
+
+fn is_shape(token: &str) -> bool {
+    token.eq_ignore_ascii_case("circle") || token.eq_ignore_ascii_case("ellipse")
+}
+
+#[cold]
+#[inline(never)]
 fn ending_shape_end(tokens: &[&str], start: usize, env: &Env) -> Option<usize> {
     let tok = *tokens.get(start)?;
     let mut i = start;
     if is_extent(tok) {
         i += 1;
-        if tokens
-            .get(i)
-            .is_some_and(|t| t.eq_ignore_ascii_case("circle") || t.eq_ignore_ascii_case("ellipse"))
-        {
-            i += 1;
-        }
-        return Some(i);
+        return Some(i + usize::from(is_shape(tok_at(tokens, i))));
     }
-    if tok.eq_ignore_ascii_case("circle") {
+    if is_shape(tok) {
         i += 1;
-        if tokens.get(i).is_some_and(|t| is_extent(t)) {
+        let next = tok_at(tokens, i);
+        if is_extent(next) {
             return Some(i + 1);
         }
-        if tokens
-            .get(i)
-            .is_some_and(|t| parse_px_nonneg(t, env.0, env.2).is_some())
+        if tok.eq_ignore_ascii_case("circle") {
+            return Some(i + usize::from(parse_px_nonneg(next, env.0, env.2).is_some()));
+        }
+        if i + 1 < tokens.len()
+            && nonneg_lp(next, env).is_some()
+            && nonneg_lp(tok_at(tokens, i + 1), env).is_some()
         {
-            return Some(i + 1);
-        }
-        return Some(i);
-    }
-    if tok.eq_ignore_ascii_case("ellipse") {
-        i += 1;
-        if tokens.get(i).is_some_and(|t| is_extent(t)) {
-            return Some(i + 1);
-        }
-        if let (Some(x), Some(y)) = (tokens.get(i), tokens.get(i + 1)) {
-            if nonneg_lp(x, env).is_some() && nonneg_lp(y, env).is_some() {
-                return Some(i + 2);
-            }
+            return Some(i + 2);
         }
         return Some(i);
     }
     if parse_px_nonneg(tok, env.0, env.2).is_some() {
         i += 1;
-        if tokens.get(i).is_some_and(|t| nonneg_lp(t, env).is_some()) {
+        let next = tok_at(tokens, i);
+        if nonneg_lp(next, env).is_some() {
             i += 1;
-            if tokens
-                .get(i)
-                .is_some_and(|t| t.eq_ignore_ascii_case("ellipse"))
-            {
-                i += 1;
-            }
-            return Some(i);
+            return Some(i + usize::from(tok_at(tokens, i).eq_ignore_ascii_case("ellipse")));
         }
-        if tokens
-            .get(i)
-            .is_some_and(|t| t.eq_ignore_ascii_case("ellipse"))
+        if next.eq_ignore_ascii_case("ellipse")
             && tokens
                 .get(i + 1)
                 .is_some_and(|t| nonneg_lp(t, env).is_some())
         {
             return Some(i + 2);
         }
-        if tokens
-            .get(i)
-            .is_some_and(|t| t.eq_ignore_ascii_case("circle"))
-        {
-            i += 1;
-        }
-        return Some(i);
+        return Some(i + usize::from(next.eq_ignore_ascii_case("circle")));
     }
     if !matches!(nonneg_lp(tok, env), Some(LengthPct::Pct(_))) {
         return None;
@@ -1063,13 +1045,7 @@ fn ending_shape_end(tokens: &[&str], start: usize, env: &Env) -> Option<usize> {
     let y = *tokens.get(i)?;
     if nonneg_lp(y, env).is_some() {
         i += 1;
-        if tokens
-            .get(i)
-            .is_some_and(|t| t.eq_ignore_ascii_case("ellipse"))
-        {
-            i += 1;
-        }
-        return Some(i);
+        return Some(i + usize::from(tok_at(tokens, i).eq_ignore_ascii_case("ellipse")));
     }
     if y.eq_ignore_ascii_case("ellipse") {
         nonneg_lp(tokens.get(i + 1)?, env)?;
@@ -1087,6 +1063,7 @@ enum PosKind {
     Other,
 }
 
+#[inline(never)]
 fn pos_kind(token: &str, env: &Env) -> PosKind {
     if token.eq_ignore_ascii_case("center") {
         return PosKind::Center;
@@ -1094,21 +1071,24 @@ fn pos_kind(token: &str, env: &Env) -> PosKind {
     if length(token, env).is_some() {
         return PosKind::Len;
     }
-    if ["left", "right"]
-        .iter()
-        .any(|k| token.eq_ignore_ascii_case(k))
-    {
+    if is_horiz(token) {
         return PosKind::HSide;
     }
-    if ["top", "bottom"]
-        .iter()
-        .any(|k| token.eq_ignore_ascii_case(k))
-    {
+    if is_vert(token) {
         return PosKind::VSide;
     }
     PosKind::Other
 }
 
+fn tok_is(tokens: &[&str], i: usize, kw: &str) -> bool {
+    tokens.get(i).is_some_and(|t| t.eq_ignore_ascii_case(kw))
+}
+
+fn tok_kind(tokens: &[&str], i: usize, env: &Env) -> PosKind {
+    tokens.get(i).map_or(PosKind::Other, |t| pos_kind(t, env))
+}
+
+#[inline(never)]
 fn pos_component(tokens: &[&str], i: &mut usize, side: PosKind, env: &Env) -> Option<u8> {
     let kind = pos_kind(tokens.get(*i)?, env);
     if kind == PosKind::Center || kind == PosKind::Len {
@@ -1119,89 +1099,64 @@ fn pos_component(tokens: &[&str], i: &mut usize, side: PosKind, env: &Env) -> Op
         return None;
     }
     *i += 1;
-    if tokens
-        .get(*i)
-        .is_some_and(|t| pos_kind(t, env) == PosKind::Len)
-    {
+    if tok_kind(tokens, *i, env) == PosKind::Len {
         *i += 1;
         return Some(2);
     }
     Some(1)
 }
 
+#[cold]
+#[inline(never)]
 fn position_counts(tokens: &[&str], i: &mut usize, env: &Env) -> Option<(u8, u8)> {
     let start = *i;
     let kind = pos_kind(tokens.get(start)?, env);
     if let Some(xc) = pos_component(tokens, i, PosKind::HSide, env) {
         if kind == PosKind::Center {
-            let after = *i;
             if let Some(yc) = pos_component(tokens, i, PosKind::VSide, env) {
                 return Some((xc, yc));
             }
-            *i = after;
             if let Some(x2) = pos_component(tokens, i, PosKind::HSide, env) {
                 return Some((x2, 1));
             }
-            *i = after;
             return Some((xc, 1));
         }
         if kind == PosKind::HSide {
-            let after = *i;
-            if tokens
-                .get(after)
-                .is_some_and(|t| t.eq_ignore_ascii_case("center"))
-            {
-                *i = after + 1;
+            if tok_is(tokens, *i, "center") {
+                *i += 1;
                 return Some((xc, 1));
             }
             if let Some(yc) = pos_component(tokens, i, PosKind::VSide, env) {
                 return Some((xc, yc));
             }
-            *i = after;
             return Some((1, 1));
         }
-        let after = *i;
         if let Some(yc) = pos_component(tokens, i, PosKind::VSide, env) {
             return Some((xc, yc));
         }
-        *i = after;
-        if tokens
-            .get(after)
-            .is_some_and(|t| pos_kind(t, env) == PosKind::Len)
-            || tokens
-                .get(after)
-                .is_some_and(|t| t.eq_ignore_ascii_case("center"))
-        {
-            *i = after + 1;
+        if tok_is(tokens, *i, "center") || tok_kind(tokens, *i, env) == PosKind::Len {
+            *i += 1;
         }
         return Some((xc, 1));
     }
-    *i = start;
     if kind != PosKind::VSide {
         return None;
     }
-    let after_kw = start + 1;
-    *i = after_kw;
-    let yc = if tokens
-        .get(*i)
-        .is_some_and(|t| pos_kind(t, env) == PosKind::Len)
-    {
+    *i = start + 1;
+    let yc = if tok_kind(tokens, *i, env) == PosKind::Len {
         *i += 1;
         2
     } else {
         1
     };
-    if tokens
-        .get(*i)
-        .is_some_and(|t| t.eq_ignore_ascii_case("center"))
-    {
+    if tok_is(tokens, *i, "center") {
         *i += 1;
         return Some((1, yc));
     }
     if let Some(xc) = pos_component(tokens, i, PosKind::HSide, env) {
         return Some((xc, yc));
     }
-    *i = after_kw;
+    *i = start + 1;
     Some((1, 1))
 }
 
