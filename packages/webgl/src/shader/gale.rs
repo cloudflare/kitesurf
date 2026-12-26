@@ -8,10 +8,20 @@
 //! program digest, ABI constants, emitted Wasm module descriptor, and a safe invoker hook.
 //! The narrow `wasm32` indirect-table FFI trampoline lives in `packages/core::webgl_gale`.
 
-use crate::math::Lane16;
-use crate::raster::TapeAux;
+use crate::math::{Lane4, Lane16};
 use crate::shader::ir::TextureSampler;
 use crate::shader::CompiledProgram;
+
+/// Fragment builtins and derivative scale for a tape that reads screen-space ops.
+#[derive(Clone, Copy)]
+pub struct TapeAux<'a> {
+    /// `gl_FragCoord.x` per quad, matching the batch layout.
+    pub frag_x: &'a [Lane4; 4],
+    /// `gl_FragCoord.y` per quad, matching the batch layout.
+    pub frag_y: &'a [Lane4; 4],
+    /// Multiplier applied to `dFdx`/`dFdy`/`fwidth`; `0.5` on coarse super-quads.
+    pub deriv_scale: f32,
+}
 
 /// ABI revision of `ShaderExecCtx` and the emitted module; mixed into every digest.
 pub const COMPILED_SHADER_ABI_VERSION: u32 = 1;

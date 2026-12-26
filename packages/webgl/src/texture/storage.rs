@@ -2833,18 +2833,18 @@ impl Texture {
             TexFormat::Rgba32F | TexFormat::R32F | TexFormat::Rg32F
         ) || matches!(
             gl_ifmt,
-            crate::gl::constants::RGBA32F
-                | crate::gl::constants::RGB32F
-                | crate::gl::constants::RG32F
-                | crate::gl::constants::R32F
-        ) || (api == GlApi::WebGl1 && gl_ty == crate::gl::constants::FLOAT);
+            crate::gl_enums::RGBA32F
+                | crate::gl_enums::RGB32F
+                | crate::gl_enums::RG32F
+                | crate::gl_enums::R32F
+        ) || (api == GlApi::WebGl1 && gl_ty == crate::gl_enums::FLOAT);
         if is_float32 {
             return oes_texture_float_linear;
         }
         let is_half = first.format == TexFormat::Rgba16F
             || matches!(
                 gl_ty,
-                crate::gl::constants::HALF_FLOAT | crate::gl::constants::HALF_FLOAT_OES
+                crate::gl_enums::HALF_FLOAT | crate::gl_enums::HALF_FLOAT_OES
             );
         if is_half && api == GlApi::WebGl1 {
             return oes_texture_half_float_linear;

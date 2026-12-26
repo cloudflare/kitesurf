@@ -8,6 +8,7 @@
 //! conservative: any op outside a supported shape returns `None` and the VM runs.
 
 use crate::math::{Lane4, Lane16};
+pub use crate::shader::gale::TapeAux;
 use crate::shader::ir::TextureSampler;
 
 use self::eval::{eval_tape, eval_tape_owned};
@@ -23,17 +24,6 @@ mod specialized;
 mod tests;
 
 pub(crate) use self::recognize::{recognize, recognize_opts};
-
-/// Fragment builtins and derivative scale for a tape that reads screen-space ops.
-#[derive(Clone, Copy)]
-pub struct TapeAux<'a> {
-    /// `gl_FragCoord.x` per quad, matching the batch layout.
-    pub frag_x: &'a [Lane4; 4],
-    /// `gl_FragCoord.y` per quad, matching the batch layout.
-    pub frag_y: &'a [Lane4; 4],
-    /// Multiplier applied to `dFdx`/`dFdy`/`fwidth`; `0.5` on coarse super-quads.
-    pub deriv_scale: f32,
-}
 
 /// Where a textured kernel's modulation color comes from.
 #[derive(Clone, Copy, Debug, PartialEq)]

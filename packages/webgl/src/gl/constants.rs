@@ -4,6 +4,9 @@
 
 //! Standard WebGL 1 & WebGL 2 numeric enum values.
 
+// Format and pixel-type values shared with layers below `gl` live in `gl_enums`.
+pub use crate::gl_enums::*;
+
 // Clear and primitive modes.
 pub const DEPTH_BUFFER_BIT: u32 = 0x0000_0100;
 pub const STENCIL_BUFFER_BIT: u32 = 0x0000_0400;
@@ -266,7 +269,6 @@ pub const DEPTH_COMPONENT: u32 = 0x1902;
 pub const DEPTH_STENCIL: u32 = 0x84F9;
 pub const ALPHA: u32 = 0x1906;
 pub const RGB: u32 = 0x1907;
-pub const RGBA: u32 = 0x1908;
 pub const LUMINANCE: u32 = 0x1909;
 pub const LUMINANCE_ALPHA: u32 = 0x190A;
 pub const RED: u32 = 0x1903;
@@ -281,9 +283,6 @@ pub const SHORT: u32 = 0x1402;
 pub const UNSIGNED_SHORT: u32 = 0x1403;
 pub const INT: u32 = 0x1404;
 pub const UNSIGNED_INT: u32 = 0x1405;
-pub const FLOAT: u32 = 0x1406;
-pub const HALF_FLOAT: u32 = 0x140B;
-pub const HALF_FLOAT_OES: u32 = 0x8D61;
 pub const DOUBLE: u32 = 0x140A;
 pub const UNSIGNED_SHORT_4_4_4_4: u32 = 0x8033;
 pub const UNSIGNED_SHORT_5_5_5_1: u32 = 0x8034;
@@ -302,13 +301,9 @@ pub const RGB565: u32 = 0x8D62;
 pub const RGBA4: u32 = 0x8056;
 pub const RGB5_A1: u32 = 0x8057;
 pub const R16F: u32 = 0x822D;
-pub const R32F: u32 = 0x822E;
 pub const RG16F: u32 = 0x822F;
-pub const RG32F: u32 = 0x8230;
 pub const RGB16F: u32 = 0x881B;
-pub const RGB32F: u32 = 0x8815;
 pub const RGBA16F: u32 = 0x881A;
-pub const RGBA32F: u32 = 0x8814;
 pub const R11F_G11F_B10F: u32 = 0x8C3A;
 pub const RGB9_E5: u32 = 0x8C3D;
 pub const RGB10_A2: u32 = 0x8059;

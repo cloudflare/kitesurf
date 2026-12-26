@@ -43,7 +43,7 @@ use core::arch::wasm32::i16x8_narrow_i32x4;
 
 pub(crate) mod fast_kernels;
 
-pub use self::fast_kernels::TapeAux;
+pub use crate::shader::gale::TapeAux;
 pub(crate) use self::fast_kernels::NativeFragKernel;
 
 /// Recognizes the fragment kernel, optionally allowing a tape carrying `discard`.
