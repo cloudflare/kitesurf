@@ -1062,9 +1062,9 @@ pub(crate) fn describe_node(
     subtree: Option<Subtree>,
     node_handles: &mut NodeHandleMap,
 ) -> Option<CdpNode> {
-    let links = *doc.links(id)?;
+    let kind = doc.links(id)?.kind;
 
-    let shadow_root_type: Option<String> = if links.kind == NodeKind::ShadowRoot {
+    let shadow_root_type: Option<String> = if kind == NodeKind::ShadowRoot {
         doc.shadow_root_data(id).map(|data| match data.mode {
             ShadowRootMode::Open => "open".to_string(),
             ShadowRootMode::Closed => "closed".to_string(),
@@ -1079,7 +1079,7 @@ pub(crate) fn describe_node(
         node_value,
         namespace_uri,
     } = describe_node_identity(doc, id)?;
-    let is_doc = links.kind == NodeKind::Document;
+    let is_doc = kind == NodeKind::Document;
     let AttributeList {
         attributes,
         attribute_namespaces,

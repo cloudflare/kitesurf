@@ -1142,7 +1142,7 @@ fn attach_pending_declarative_shadows(doc: &mut Document) {
     let mut stack = vec![doc.root()];
     let mut templates = Vec::new();
     while let Some(id) = stack.pop() {
-        let Some(links) = doc.links(id).copied() else {
+        let Some(links) = doc.links(id).cloned() else {
             continue;
         };
         if links.kind == NodeKind::Element
@@ -1159,7 +1159,7 @@ fn attach_pending_declarative_shadows(doc: &mut Document) {
         }
     }
     for template in templates {
-        let Some(links) = doc.links(template).copied() else {
+        let Some(links) = doc.links(template).cloned() else {
             continue;
         };
         let Some(parent) = links.parent else {
@@ -1323,7 +1323,7 @@ impl TreeSink for WaveTreeSink {
     fn pop(&self, node: &Self::Handle) {
         let mut guard = self.doc();
         let doc = &mut **guard;
-        let Some(links) = doc.links(node.id).copied() else {
+        let Some(links) = doc.links(node.id).cloned() else {
             return;
         };
         if links.kind == NodeKind::Element && !doc.is_xml() {
@@ -1521,7 +1521,7 @@ fn on_option_closed(doc: &mut Document, option: NodeId) {
         || crate::control_disabled_by_ancestor(doc, option);
     let current = doc
         .element(select)
-        .and_then(|el| el.rare.as_deref())
+        .and_then(|el| el.rare())
         .and_then(|rare| rare.selected_option);
     let new_selected = if explicit || (current.is_none() && !disabled) {
         Some(option)
@@ -1675,8 +1675,8 @@ fn clone_node(doc: &mut Document, root: NodeId) -> Option<NodeId> {
 }
 
 fn clone_shallow(doc: &mut Document, node: NodeId) -> Option<NodeId> {
-    let links = *doc.links(node)?;
-    match links.kind {
+    let kind = doc.links(node)?.kind;
+    match kind {
         NodeKind::Text => {
             let text = doc.text(node)?.to_owned();
             Some(doc.create_text(&text))
@@ -2684,7 +2684,7 @@ mod tests {
         assert_eq!(options[0].0, outer);
         let selected = doc
             .element(select)
-            .and_then(|el| el.rare.as_deref())
+            .and_then(|el| el.rare())
             .and_then(|rare| rare.selected_option);
         assert_eq!(selected, Some(outer));
         let cloned_inner = doc
@@ -2697,7 +2697,7 @@ mod tests {
         doc.remove_node(outer);
         let selected = doc
             .element(select)
-            .and_then(|el| el.rare.as_deref())
+            .and_then(|el| el.rare())
             .and_then(|rare| rare.selected_option);
         assert_eq!(selected, None);
         assert_eq!(doc.collect_select_options(select).len(), 0);

@@ -121,7 +121,7 @@ impl Document {
         !self.full_restyle_needed
             && !self.stylist.stylesheets_have_changed()
             && self.style_snapshots.is_none()
-            && links.is_some_and(|links| links.flags & dirty == 0)
+            && links.is_some_and(|links| links.flags() & dirty == 0)
     }
 
     /// The rules that apply on only one of the devices, or `None` if they need a full restyle.

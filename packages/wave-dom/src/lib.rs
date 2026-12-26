@@ -130,7 +130,7 @@ const MIN_POOL_GROWTH: usize = 4 * TEXT_CHUNK_BYTES;
 /// Sentinel `payload_idx` for nodes without a typed side-arena payload.
 pub const NO_PAYLOAD: u32 = u32::MAX;
 
-/// Per-node incremental style and layout dirty bits stored on [`TreeLinks::flags`].
+/// Per-node incremental style and layout dirty bits stored on [`TreeLinks::flags()`].
 pub const NODE_STYLE_DIRTY: u8 = 1 << 0;
 pub const NODE_STYLE_DESCENDANT_DIRTY: u8 = 1 << 1;
 pub const NODE_LAYOUT_DIRTY: u8 = 1 << 2;
@@ -217,14 +217,14 @@ pub enum NodeKind {
 /// The first child's `prev_sibling_raw` stores the last child as a circular back-link.
 /// The 8 data bytes hold first child and payload for containers, or a text span (or up to 7 inline
 /// UTF-8 bytes) for text and comment nodes; accessors check the kind so a span is never a child.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TreeLinks {
     pub parent: Option<NodeId>,
     data: [u8; 8],
     pub(crate) prev_sibling_raw: Option<NodeId>,
     pub next_sibling: Option<NodeId>,
     pub kind: NodeKind,
-    pub flags: u8,
+    flags: Cell<u8>,
     pub generation: u8,
     pub(crate) vacant: bool,
 }
@@ -237,7 +237,7 @@ impl Default for TreeLinks {
             prev_sibling_raw: None,
             next_sibling: None,
             kind: NodeKind::Document,
-            flags: 0,
+            flags: Cell::new(0),
             generation: 1,
             vacant: false,
         }
@@ -245,6 +245,22 @@ impl Default for TreeLinks {
 }
 
 impl TreeLinks {
+    /// Node dirty and snapshot flags.
+    #[inline]
+    pub fn flags(&self) -> u8 {
+        self.flags.get()
+    }
+
+    #[inline]
+    pub fn or_flags(&self, bits: u8) {
+        self.flags.set(self.flags.get() | bits);
+    }
+
+    #[inline]
+    pub fn clear_flags(&self, bits: u8) {
+        self.flags.set(self.flags.get() & !bits);
+    }
+
     fn data_word(&self, start: usize) -> u32 {
         u32::from_le_bytes([
             self.data[start],
@@ -302,12 +318,12 @@ impl TreeLinks {
         self.data[0..2].copy_from_slice(&span.chunk.to_le_bytes());
         self.data[2..4].copy_from_slice(&span.offset.to_le_bytes());
         self.data[4..8].copy_from_slice(&span.len.to_le_bytes());
-        self.flags &= !NODE_INLINE_TEXT;
+        self.clear_flags(NODE_INLINE_TEXT);
     }
 
     #[inline]
     pub(crate) fn inline_text(&self) -> Option<&str> {
-        if self.flags & NODE_INLINE_TEXT == 0 {
+        if self.flags() & NODE_INLINE_TEXT == 0 {
             return None;
         }
         let len = self.data[7] as usize;
@@ -325,12 +341,12 @@ impl TreeLinks {
         self.data = [0; 8];
         self.data[..bytes.len()].copy_from_slice(bytes);
         self.data[7] = bytes.len() as u8;
-        self.flags |= NODE_INLINE_TEXT;
+        self.or_flags(NODE_INLINE_TEXT);
         true
     }
 
     pub(crate) fn append_inline_text(&mut self, extra: &str) -> bool {
-        if self.flags & NODE_INLINE_TEXT == 0 {
+        if self.flags() & NODE_INLINE_TEXT == 0 {
             return false;
         }
         let old_len = self.data[7] as usize;
@@ -351,7 +367,7 @@ impl TreeLinks {
 
     #[inline]
     pub(crate) fn is_inline_text(&self) -> bool {
-        self.flags & NODE_INLINE_TEXT != 0
+        self.flags() & NODE_INLINE_TEXT != 0
     }
 
     /// Incremental style dirty bit for this node.
@@ -523,7 +539,7 @@ pub(crate) struct RareDocumentData {
     pub child_list_changes: FxHashMap<NodeId, child_lists::ChildListChange>,
     pub last_indexes: FxHashMap<NodeId, child_lists::LastIndex>,
     pub attr_references: attr_references::AttrReferences,
-    pub document_selector_flags: usize,
+    pub document_selector_flags: Cell<usize>,
     pub fragment_scratch: Option<NodeId>,
     pub node_limit: u32,
     pub shadow_sheet_features: Vec<(NodeId, Option<NodeId>, bool, bool)>,
@@ -606,7 +622,7 @@ impl Default for RareDocumentData {
             child_list_changes: FxHashMap::default(),
             last_indexes: FxHashMap::default(),
             attr_references: attr_references::AttrReferences::default(),
-            document_selector_flags: 0,
+            document_selector_flags: Cell::new(0),
             fragment_scratch: None,
             node_limit: MAX_NODES,
             shadow_sheet_features: Vec::new(),
@@ -1208,7 +1224,7 @@ impl Document {
                     .intersects(RestyleHint::RESTYLE_SELF | RestyleHint::RECASCADE_SELF)
             });
             let has_dirty_descendants = self.links(id).is_some_and(|links| {
-                links.flags & (NODE_STYLE_DESCENDANT_DIRTY | NODE_STYLE_SUBTREE_DIRTY) != 0
+                links.flags() & (NODE_STYLE_DESCENDANT_DIRTY | NODE_STYLE_SUBTREE_DIRTY) != 0
             });
             (has_hint, has_hint || has_dirty_descendants)
         };
@@ -2025,9 +2041,11 @@ impl Document {
 
     /// Allocate and attach a shadow root to `host`, returning its node id.
     pub fn attach_shadow(&mut self, host: NodeId, mode: ShadowRootMode) -> Option<NodeId> {
-        let host_links = *self.links(host)?;
-        let host_payload = host_links.payload_idx();
-        if host_links.kind != NodeKind::Element || host_payload == NO_PAYLOAD {
+        let (host_kind, host_payload) = {
+            let host_links = self.links(host)?;
+            (host_links.kind, host_links.payload_idx())
+        };
+        if host_kind != NodeKind::Element || host_payload == NO_PAYLOAD {
             return None;
         }
         let host_el = self.elements.get(host_payload)?;
@@ -2052,12 +2070,12 @@ impl Document {
         Some(shadow_id)
     }
 
-    fn set_node_flags(&mut self, node: NodeId, bits: u8) {
+    fn set_node_flags(&self, node: NodeId, bits: u8) {
         if bits == 0 {
             return;
         }
-        if let Some(links) = self.links_mut(node) {
-            links.flags |= bits;
+        if let Some(links) = self.links(node) {
+            links.or_flags(bits);
         }
     }
 
@@ -2119,8 +2137,8 @@ impl Document {
         let Some(links) = self.links_mut(node) else {
             return false;
         };
-        let is_new = links.flags & needed != needed;
-        links.flags |= needed;
+        let is_new = links.flags() & needed != needed;
+        links.or_flags(needed);
         is_new
     }
 
@@ -2145,14 +2163,14 @@ impl Document {
     #[inline]
     pub fn is_layout_dirty(&self, node: NodeId) -> bool {
         self.links(node)
-            .is_some_and(|links| links.flags & NODE_LAYOUT_DIRTY != 0)
+            .is_some_and(|links| links.flags() & NODE_LAYOUT_DIRTY != 0)
     }
 
     /// Whether `node` has a layout-dirty descendant.
     #[inline]
     pub fn has_dirty_layout_descendants(&self, node: NodeId) -> bool {
         self.links(node)
-            .is_some_and(|links| links.flags & NODE_LAYOUT_DESCENDANT_DIRTY != 0)
+            .is_some_and(|links| links.flags() & NODE_LAYOUT_DESCENDANT_DIRTY != 0)
     }
 
     /// Mark `node` layout dirty and flag its ancestors.
@@ -2199,7 +2217,7 @@ impl Document {
             return;
         }
         if let Some(links) = self.links_mut(root) {
-            links.flags |= NODE_STYLE_DIRTY | NODE_STYLE_SUBTREE_DIRTY;
+            links.or_flags(NODE_STYLE_DIRTY | NODE_STYLE_SUBTREE_DIRTY);
         }
         self.propagate_descendant_flags(root, NODE_STYLE_DESCENDANT_DIRTY);
     }
@@ -2218,7 +2236,7 @@ impl Document {
             return;
         }
         if let Some(links) = self.links_mut(slot) {
-            links.flags |= NODE_STYLE_DIRTY | NODE_STYLE_DESCENDANT_DIRTY;
+            links.or_flags(NODE_STYLE_DIRTY | NODE_STYLE_DESCENDANT_DIRTY);
         }
         self.propagate_descendant_flags(slot, NODE_STYLE_DESCENDANT_DIRTY);
         if self.is_auto_dir_scope(slot) {
@@ -2306,7 +2324,7 @@ impl Document {
             return el.selector_flags();
         }
         if let Some(data) = self.shadow_root_data(node) {
-            return data.selector_flags;
+            return data.selector_flags.get();
         }
         if self
             .links(node)
@@ -2315,10 +2333,17 @@ impl Document {
             let bits = self
                 .rare_doc
                 .as_deref()
-                .map_or(0, |rare| rare.document_selector_flags);
+                .map_or(0, |rare| rare.document_selector_flags.get());
             return ElementSelectorFlags::from_bits_truncate(bits);
         }
         ElementSelectorFlags::empty()
+    }
+
+    /// OR selector flags onto the document node.
+    pub(crate) fn or_document_selector_flags(&self, flags: ElementSelectorFlags) {
+        let rare = self.rare_doc.as_deref().expect("document rare data");
+        rare.document_selector_flags
+            .set(rare.document_selector_flags.get() | flags.bits());
     }
 
     fn apply_restyle_hint(&mut self, node: NodeId, hint: RestyleHint) {
@@ -2352,7 +2377,7 @@ impl Document {
 
     /// Flag `id` as having style-dirty descendants. Stylo goes from a host straight to the content
     /// of its shadow tree, so the shadow root between them is flagged along with the host.
-    pub(crate) fn flag_style_dirty_descendants(&mut self, id: NodeId) {
+    pub(crate) fn flag_style_dirty_descendants(&self, id: NodeId) {
         self.set_node_flags(id, NODE_STYLE_DESCENDANT_DIRTY);
         if let Some(shadow) = self.element(id).and_then(|el| el.shadow_root()) {
             self.set_node_flags(shadow, NODE_STYLE_DESCENDANT_DIRTY);
@@ -2363,7 +2388,7 @@ impl Document {
         let mut child = self.links(id).and_then(|links| links.first_child());
         while let Some((child_id, links)) = child.and_then(|id| Some((id, self.links(id)?))) {
             child = links.next_sibling;
-            if links.flags & bits != 0 {
+            if links.flags() & bits != 0 {
                 stack.push(child_id);
             }
         }
@@ -2371,7 +2396,7 @@ impl Document {
         if let Some(shadow) = shadow {
             if self
                 .links(shadow)
-                .is_some_and(|links| links.flags & bits != 0)
+                .is_some_and(|links| links.flags() & bits != 0)
             {
                 stack.push(shadow);
             }
@@ -2379,7 +2404,7 @@ impl Document {
         if let Some(assigned) = self.slot_assignments.get(&id) {
             for &assigned_id in assigned {
                 let dirty = self.links(assigned_id).is_some_and(|links| {
-                    links.kind == NodeKind::Element && links.flags & bits != 0
+                    links.kind == NodeKind::Element && links.flags() & bits != 0
                 });
                 if dirty {
                     stack.push(assigned_id);
@@ -2412,13 +2437,13 @@ impl Document {
             match kind {
                 Some(NodeKind::Element) => {
                     if let Some(links) = self.links_mut(child_id) {
-                        links.flags |= NODE_STYLE_DIRTY | NODE_STYLE_SUBTREE_DIRTY;
+                        links.or_flags(NODE_STYLE_DIRTY | NODE_STYLE_SUBTREE_DIRTY);
                     }
                     stack.push(child_id);
                 }
                 Some(NodeKind::ShadowRoot) | Some(NodeKind::Document) => {
                     if let Some(links) = self.links_mut(child_id) {
-                        links.flags |= NODE_STYLE_SUBTREE_DIRTY;
+                        links.or_flags(NODE_STYLE_SUBTREE_DIRTY);
                     }
                     stack.push(child_id);
                 }
@@ -2428,7 +2453,7 @@ impl Document {
         let shadow = self.element(id).and_then(|el| el.shadow_root());
         if let Some(shadow) = shadow {
             if let Some(links) = self.links_mut(shadow) {
-                links.flags |= NODE_STYLE_SUBTREE_DIRTY;
+                links.or_flags(NODE_STYLE_SUBTREE_DIRTY);
             }
             stack.push(shadow);
         }
@@ -2440,7 +2465,7 @@ impl Document {
                     .is_some_and(|links| links.kind == NodeKind::Element)
                 {
                     if let Some(links) = self.links_mut(assigned_id) {
-                        links.flags |= NODE_STYLE_DIRTY | NODE_STYLE_SUBTREE_DIRTY;
+                        links.or_flags(NODE_STYLE_DIRTY | NODE_STYLE_SUBTREE_DIRTY);
                     }
                     stack.push(assigned_id);
                 }
@@ -2452,21 +2477,21 @@ impl Document {
         let root = self.root;
         if !self
             .links(root)
-            .is_some_and(|links| links.flags & bits != 0)
+            .is_some_and(|links| links.flags() & bits != 0)
         {
             return;
         }
         let mut stack = vec![root];
         while let Some(id) = stack.pop() {
-            let Some(links) = self.links(id).copied() else {
+            let Some(links) = self.links(id).cloned() else {
                 continue;
             };
-            if links.flags & bits == 0 {
+            if links.flags() & bits == 0 {
                 continue;
             }
-            let has_dirty_descendants = links.flags & descendant_bit != 0;
+            let has_dirty_descendants = links.flags() & descendant_bit != 0;
             if let Some(links) = self.links_mut(id) {
-                links.flags &= !bits;
+                links.clear_flags(bits);
             }
             if has_dirty_descendants {
                 self.push_dirty_children(id, bits, &mut stack);
@@ -2488,7 +2513,7 @@ impl Document {
             if has_slots && !seen.insert(id) {
                 continue;
             }
-            let flags = self.links(id).map_or(0, |links| links.flags);
+            let flags = self.links(id).map_or(0, |links| links.flags());
             if flags & NODE_LAYOUT_DIRTY != 0 {
                 dirty.push(id);
             }
@@ -2530,7 +2555,7 @@ impl Document {
         let bits = NODE_STYLE_DIRTY | NODE_STYLE_DESCENDANT_DIRTY | NODE_STYLE_SUBTREE_DIRTY;
         if !self
             .links(root)
-            .is_some_and(|links| links.flags & bits != 0)
+            .is_some_and(|links| links.flags() & bits != 0)
         {
             return Vec::new();
         }
@@ -2540,17 +2565,17 @@ impl Document {
         // would double the walk. A node is only looked at again if all below it became dirty.
         let mut walked = self.has_shadow_roots().then(FxHashSet::default);
         while let Some(id) = stack.pop() {
-            let Some(links) = self.links(id).copied() else {
+            let Some(links) = self.links(id).cloned() else {
                 continue;
             };
-            if links.flags & bits == 0 {
+            if links.flags() & bits == 0 {
                 continue;
             }
-            let is_all_dirty = links.flags & NODE_STYLE_SUBTREE_DIRTY != 0;
+            let is_all_dirty = links.flags() & NODE_STYLE_SUBTREE_DIRTY != 0;
             if let Some(walked) = walked.as_mut() {
                 if walked.contains(&(id, true)) || !walked.insert((id, is_all_dirty)) {
                     if let Some(links) = self.links_mut(id) {
-                        links.flags &= !NODE_STYLE_SUBTREE_DIRTY;
+                        links.clear_flags(NODE_STYLE_SUBTREE_DIRTY);
                     }
                     continue;
                 }
@@ -2558,12 +2583,12 @@ impl Document {
             if is_all_dirty {
                 let has_children = self.has_traversal_children(id);
                 if let Some(mut_links) = self.links_mut(id) {
-                    mut_links.flags &= !NODE_STYLE_SUBTREE_DIRTY;
+                    mut_links.clear_flags(NODE_STYLE_SUBTREE_DIRTY);
                     if mut_links.kind == NodeKind::Element {
-                        mut_links.flags |= NODE_STYLE_DIRTY;
+                        mut_links.or_flags(NODE_STYLE_DIRTY);
                     }
                     if has_children {
-                        mut_links.flags |= NODE_STYLE_DESCENDANT_DIRTY;
+                        mut_links.or_flags(NODE_STYLE_DESCENDANT_DIRTY);
                     }
                 }
                 if links.kind == NodeKind::Element {
@@ -2572,10 +2597,10 @@ impl Document {
                 self.mark_children_subtree_dirty(id, &mut stack);
                 continue;
             }
-            if links.kind == NodeKind::Element && links.flags & NODE_STYLE_DIRTY != 0 {
+            if links.kind == NodeKind::Element && links.flags() & NODE_STYLE_DIRTY != 0 {
                 dirty.push(id);
             }
-            if links.flags & NODE_STYLE_DESCENDANT_DIRTY != 0 {
+            if links.flags() & NODE_STYLE_DESCENDANT_DIRTY != 0 {
                 self.push_dirty_children(id, bits, &mut stack);
             }
         }
@@ -2637,7 +2662,7 @@ impl Document {
     }
 
     pub(crate) fn set_shadow_root_options(&mut self, shadow: NodeId, options: ShadowRootOptions) {
-        let Some(links) = self.links(shadow).copied() else {
+        let Some(links) = self.links(shadow).cloned() else {
             return;
         };
         if links.kind != NodeKind::ShadowRoot {
@@ -2958,7 +2983,7 @@ impl Document {
 
     /// Replace the text of a Text or Comment node.
     pub fn set_text(&mut self, node: NodeId, text: &str) -> bool {
-        let Some(links) = self.links(node).copied() else {
+        let Some(links) = self.links(node).cloned() else {
             return false;
         };
         if !matches!(links.kind, NodeKind::Text | NodeKind::Comment) {
@@ -3012,7 +3037,7 @@ impl Document {
 
     /// Append text to an existing text node in place when it sits at the chunk tail.
     pub fn append_text_in_place(&mut self, node: NodeId, extra: &str) -> bool {
-        let Some(links) = self.links(node).copied() else {
+        let Some(links) = self.links(node).cloned() else {
             return false;
         };
         if links.kind != NodeKind::Text {
@@ -3105,7 +3130,7 @@ impl Document {
     }
 
     pub(crate) fn append_fresh_text_in_place(&mut self, node: NodeId, extra: &str) -> bool {
-        let Some(links) = self.links(node).copied() else {
+        let Some(links) = self.links(node).cloned() else {
             return false;
         };
         if links.kind != NodeKind::Text {
@@ -5098,7 +5123,7 @@ impl Document {
 
     fn select_selected_option(&self, select: NodeId) -> Option<NodeId> {
         self.element(select)
-            .and_then(|el| el.rare.as_deref())
+            .and_then(|el| el.rare())
             .and_then(|rare| rare.selected_option)
     }
 
@@ -5227,11 +5252,9 @@ impl Document {
         let explicit = self.attr(option, &local_name!("selected")).is_some();
         if multiple {
             if explicit {
-                let already_selected = self.element(select).is_some_and(|el| {
-                    el.rare
-                        .as_deref()
-                        .is_some_and(|rare| rare.select_has_selection)
-                });
+                let already_selected = self
+                    .element(select)
+                    .is_some_and(|el| el.rare().is_some_and(|rare| rare.select_has_selection));
                 if !already_selected {
                     if let Some(el) = self.element_mut(select) {
                         el.ensure_rare().select_has_selection = true;
@@ -6447,7 +6470,7 @@ impl Document {
         let mut child = self.links(node).and_then(|links| links.first_child());
         while let Some(id) = child {
             child = self.links(id).and_then(|links| links.next_sibling);
-            let Some(links) = self.links(id).copied() else {
+            let Some(links) = self.links(id).cloned() else {
                 continue;
             };
             if links.kind != NodeKind::Text || !links.is_inline_text() {
@@ -7310,7 +7333,7 @@ impl Document {
         let mut new_text = TextBuffer::new();
         let count = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
         for index in 0..count {
-            let Some(links) = self.nodes.get(index).copied() else {
+            let Some(links) = self.nodes.get(index).cloned() else {
                 continue;
             };
             if !matches!(links.kind, NodeKind::Text | NodeKind::Comment) || links.is_inline_text() {
@@ -7913,7 +7936,7 @@ impl Document {
 
     /// Return the pseudo-element node at `index` (0 after, 1 before).
     pub fn pe_by_index(&self, node: NodeId, index: usize) -> Option<NodeId> {
-        let rare = self.element(node)?.rare.as_deref()?;
+        let rare = self.element(node)?.rare()?;
         match index {
             0 => rare.after_pseudo,
             1 => rare.before_pseudo,
@@ -7927,7 +7950,7 @@ impl Document {
         let Some(el) = self.element_mut(node) else {
             return;
         };
-        if value.is_none() && el.rare.is_none() {
+        if value.is_none() && el.rare.get().is_none() {
             return;
         }
         let rare = el.ensure_rare();
@@ -7973,8 +7996,8 @@ impl Document {
     }
 
     fn clone_node_shallow(&mut self, node: NodeId) -> Option<NodeId> {
-        let links = *self.links(node)?;
-        match links.kind {
+        let kind = self.links(node)?.kind;
+        match kind {
             NodeKind::Text => {
                 let text = self.text(node)?.to_owned();
                 Some(self.create_text(&text))
@@ -8328,7 +8351,7 @@ impl Document {
     }
 
     fn detach_links(&mut self, node: NodeId) {
-        let Some(links) = self.links(node).copied() else {
+        let Some(links) = self.links(node).cloned() else {
             return;
         };
         if let Some(parent) = links.parent {
@@ -8369,7 +8392,7 @@ impl Document {
         let mut stack = vec![root];
         let mut freed_raws: FxHashSet<usize> = FxHashSet::default();
         while let Some(node) = stack.pop() {
-            let Some(links) = self.links(node).copied() else {
+            let Some(links) = self.links(node).cloned() else {
                 continue;
             };
             if links.kind == NodeKind::Element {
@@ -8827,7 +8850,7 @@ fn option_is_selected(doc: &Document, option: NodeId) -> bool {
         return doc.attr(option, &local_name!("selected")).is_some();
     }
     doc.element(select)
-        .and_then(|el| el.rare.as_deref())
+        .and_then(|el| el.rare())
         .is_some_and(|rare| rare.selected_option == Some(option))
 }
 
@@ -9024,7 +9047,7 @@ fn static_element_state(doc: &Document, node: NodeId, el: &ElementData) -> Eleme
 fn select_value_missing(doc: &Document, select: NodeId) -> bool {
     let has_selection = doc
         .element(select)
-        .and_then(|el| el.rare.as_deref())
+        .and_then(|el| el.rare())
         .is_some_and(|rare| rare.select_has_selection);
     if !has_selection {
         return true;
@@ -10224,31 +10247,31 @@ mod tests {
             .and_then(|links| links.first_child())
             .expect("top div");
         doc.mark_style_subtree_dirty(top);
-        let top_flags = doc.links(top).expect("top").flags;
+        let top_flags = doc.links(top).expect("top").flags();
         assert_ne!(top_flags & NODE_STYLE_SUBTREE_DIRTY, 0);
         assert_ne!(top_flags & NODE_STYLE_DIRTY, 0);
         assert_ne!(
-            doc.links(doc.root()).expect("root").flags & NODE_STYLE_DESCENDANT_DIRTY,
+            doc.links(doc.root()).expect("root").flags() & NODE_STYLE_DESCENDANT_DIRTY,
             0
         );
         let deepest = *children.last().expect("deepest");
         assert_eq!(
-            doc.links(deepest).expect("deepest").flags & NODE_STYLE_DIRTY,
+            doc.links(deepest).expect("deepest").flags() & NODE_STYLE_DIRTY,
             0
         );
         let dirty = doc.collect_style_dirty_elements();
         assert_eq!(dirty.len(), 65);
         assert_ne!(
-            doc.links(deepest).expect("deepest").flags & NODE_STYLE_DIRTY,
+            doc.links(deepest).expect("deepest").flags() & NODE_STYLE_DIRTY,
             0
         );
         assert_eq!(
-            doc.links(deepest).expect("deepest").flags & NODE_STYLE_SUBTREE_DIRTY,
+            doc.links(deepest).expect("deepest").flags() & NODE_STYLE_SUBTREE_DIRTY,
             0
         );
         doc.clear_style_dirty();
         assert_eq!(
-            doc.links(deepest).expect("deepest").flags & NODE_STYLE_DIRTY,
+            doc.links(deepest).expect("deepest").flags() & NODE_STYLE_DIRTY,
             0
         );
     }
@@ -10999,7 +11022,7 @@ mod tests {
         let e = find(&doc, "e");
         let selected_of = |doc: &Document, select: NodeId| {
             doc.element(select)
-                .and_then(|el| el.rare.as_deref())
+                .and_then(|el| el.rare())
                 .and_then(|rare| rare.selected_option)
         };
         assert_eq!(selected_of(&doc, select), Some(a));
@@ -11173,7 +11196,7 @@ mod tests {
         let b = find(&doc, "b");
         let selected_of = |doc: &Document, select: NodeId| {
             doc.element(select)
-                .and_then(|el| el.rare.as_deref())
+                .and_then(|el| el.rare())
                 .and_then(|rare| rare.selected_option)
         };
         assert_eq!(selected_of(&doc, select), Some(b));

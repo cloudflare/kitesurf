@@ -937,7 +937,7 @@ impl DomHandle {
             drop(doc);
             return INSERT_FALLBACK;
         }
-        let Some(child_links) = doc.links(child).copied() else {
+        let Some(child_links) = doc.links(child).cloned() else {
             drop(doc);
             return INSERT_FALLBACK;
         };

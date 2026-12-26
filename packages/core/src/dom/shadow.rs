@@ -216,7 +216,7 @@ impl DomHandle {
                 continue;
             }
             for _ in 0..100_000 {
-                let Some(links) = doc.links(cur).copied() else {
+                let Some(links) = doc.links(cur).cloned() else {
                     break;
                 };
                 if let Some(p) = links.parent {

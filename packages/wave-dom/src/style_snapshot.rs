@@ -312,8 +312,8 @@ impl Document {
             }
         }
         if let Some(links) = self.links_mut(node) {
-            links.flags |= NODE_HAS_SNAPSHOT;
-            links.flags &= !NODE_HANDLED_SNAPSHOT;
+            links.or_flags(NODE_HAS_SNAPSHOT);
+            links.clear_flags(NODE_HANDLED_SNAPSHOT);
         }
         true
     }
@@ -407,7 +407,7 @@ impl Document {
                 continue;
             };
             if let Some(links) = self.links_mut(node) {
-                links.flags &= !(NODE_HAS_SNAPSHOT | NODE_HANDLED_SNAPSHOT);
+                links.clear_flags(NODE_HAS_SNAPSHOT | NODE_HANDLED_SNAPSHOT);
             }
         }
     }
@@ -422,8 +422,8 @@ impl Document {
         let had = self
             .links_mut(node)
             .map(|links| {
-                let had = links.flags & (NODE_HAS_SNAPSHOT | NODE_HANDLED_SNAPSHOT) != 0;
-                links.flags &= !(NODE_HAS_SNAPSHOT | NODE_HANDLED_SNAPSHOT);
+                let had = links.flags() & (NODE_HAS_SNAPSHOT | NODE_HANDLED_SNAPSHOT) != 0;
+                links.clear_flags(NODE_HAS_SNAPSHOT | NODE_HANDLED_SNAPSHOT);
                 had
             })
             .unwrap_or(false);
@@ -441,7 +441,7 @@ impl Document {
         let mut stack = Vec::new();
         let mut next = Some(root);
         while let Some(node) = next {
-            let Some(links) = self.links(node).copied() else {
+            let Some(links) = self.links(node).cloned() else {
                 next = stack.pop();
                 continue;
             };

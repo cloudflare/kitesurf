@@ -225,14 +225,6 @@ fn replace_current_doc(ptr: Option<NonNull<Document>>) -> Option<NonNull<Documen
     CURRENT_DOC.with(|cell| cell.replace(ptr))
 }
 
-/// Raw mutable view of the pinned document for Stylo's interior-mutating traits.
-#[inline(always)]
-fn current_doc_mut() -> *mut Document {
-    current_doc_ptr()
-        .expect("WaveNode used without a DocGuard")
-        .as_ptr()
-}
-
 /// Restores the previous thread-local current document on drop.
 pub struct DocGuard {
     previous: Option<NonNull<Document>>,
@@ -453,44 +445,34 @@ impl<'a> WaveNode<'a> {
         self.doc().element(self.node_id())
     }
 
-    #[allow(unsafe_code)]
     fn or_selector_flags(&self, flags: ElementSelectorFlags) {
-        let ptr = current_doc_mut();
-        // SAFETY: single-threaded style matching owns the pinned document and
-        // the write only sets selector flags on one node.
-        unsafe {
-            if let Some(el) = (*ptr).element_mut(self.node_id()) {
-                el.or_selector_flags(flags);
-            } else if let Some(payload) = (*ptr).shadow_payload_idx(self.node_id()) {
-                if let Some(data) = (*ptr).shadows.get_mut(payload) {
-                    data.selector_flags |= flags;
-                }
-            } else if (*ptr)
-                .links(self.node_id())
-                .is_some_and(|links| links.kind == NodeKind::Document)
-            {
-                (*ptr).rare_doc_mut().document_selector_flags |= flags.bits();
+        let doc = self.doc();
+        if let Some(el) = doc.element(self.node_id()) {
+            el.or_selector_flags(flags);
+        } else if let Some(payload) = doc.shadow_payload_idx(self.node_id()) {
+            if let Some(data) = doc.shadows.get(payload) {
+                data.selector_flags.set(data.selector_flags.get() | flags);
             }
+        } else if doc
+            .links(self.node_id())
+            .is_some_and(|links| links.kind == NodeKind::Document)
+        {
+            doc.or_document_selector_flags(flags);
         }
     }
 
-    #[allow(unsafe_code)]
     pub(crate) fn mark_ancestors_dirty(&self) {
-        let ptr = current_doc_mut();
-        // SAFETY: single-threaded invalidation owns the pinned document and
-        // only descendant-dirty bits are set.
-        unsafe {
-            let mut current = crate::flat_tree::flat_parent(&*ptr, self.node_id());
-            while let Some(id) = current {
-                let Some(links) = (*ptr).links(id) else {
-                    break;
-                };
-                if links.flags & NODE_STYLE_DESCENDANT_DIRTY != 0 {
-                    break;
-                }
-                (*ptr).flag_style_dirty_descendants(id);
-                current = crate::flat_tree::flat_parent(&*ptr, id);
+        let doc = self.doc();
+        let mut current = crate::flat_tree::flat_parent(doc, self.node_id());
+        while let Some(id) = current {
+            let Some(links) = doc.links(id) else {
+                break;
+            };
+            if links.flags() & NODE_STYLE_DESCENDANT_DIRTY != 0 {
+                break;
             }
+            doc.flag_style_dirty_descendants(id);
+            current = crate::flat_tree::flat_parent(doc, id);
         }
     }
 
@@ -1822,44 +1804,31 @@ impl<'doc> TElement for WaveNode<'doc> {
     }
     fn has_dirty_descendants(&self) -> bool {
         self.links().is_some_and(|links| {
-            links.flags
+            links.flags()
                 & (crate::NODE_STYLE_DESCENDANT_DIRTY | crate::NODE_STYLE_SUBTREE_DIRTY)
                 != 0
         })
     }
     fn has_snapshot(&self) -> bool {
-        self.links().is_some_and(|links| links.flags & crate::NODE_HAS_SNAPSHOT != 0)
+        self.links().is_some_and(|links| links.flags() & crate::NODE_HAS_SNAPSHOT != 0)
     }
     fn handled_snapshot(&self) -> bool {
-        self.links().is_some_and(|links| links.flags & crate::NODE_HANDLED_SNAPSHOT != 0)
+        self.links().is_some_and(|links| links.flags() & crate::NODE_HANDLED_SNAPSHOT != 0)
     }
     #[allow(unsafe_code)]
     unsafe fn set_handled_snapshot(&self) {
-        let ptr = current_doc_mut();
-        // SAFETY: single-threaded style invalidation owns the pinned document
-        // and only the snapshot-handled bit changes.
-        unsafe {
-            if let Some(links) = (*ptr).links_mut(self.node_id()) {
-                links.flags |= crate::NODE_HANDLED_SNAPSHOT;
-            }
+        if let Some(links) = self.links() {
+            links.or_flags(crate::NODE_HANDLED_SNAPSHOT);
         }
     }
     #[allow(unsafe_code)]
     unsafe fn set_dirty_descendants(&self) {
-        let ptr = current_doc_mut();
-        // SAFETY: single-threaded style invalidation owns the pinned document
-        // and only descendant-dirty bits change.
-        unsafe { (*ptr).flag_style_dirty_descendants(self.node_id()) };
+        self.doc().flag_style_dirty_descendants(self.node_id());
     }
     #[allow(unsafe_code)]
     unsafe fn unset_dirty_descendants(&self) {
-        let ptr = current_doc_mut();
-        // SAFETY: single-threaded style invalidation owns the pinned document
-        // and only the descendant-dirty bit changes.
-        unsafe {
-            if let Some(links) = (*ptr).links_mut(self.node_id()) {
-                links.flags &= !NODE_STYLE_DESCENDANT_DIRTY;
-            }
+        if let Some(links) = self.links() {
+            links.clear_flags(NODE_STYLE_DESCENDANT_DIRTY);
         }
     }
     fn store_children_to_process(&self, _n: isize) {}
@@ -1896,15 +1865,9 @@ impl<'doc> TElement for WaveNode<'doc> {
     #[inline(always)] fn may_have_animations(&self) -> bool {
         self.element().is_some_and(|el| el.may_have_animations())
     }
-    #[allow(unsafe_code)]
     fn set_may_have_animations(&self) {
-        let ptr = current_doc_mut();
-        // SAFETY: the single-threaded traversal owns the pinned document; the
-        // flag only flips once and never changes tree shape.
-        unsafe {
-            if let Some(el) = (*ptr).element_mut(self.node_id()) {
-                el.set_may_have_animations();
-            }
+        if let Some(el) = self.element() {
+            el.set_may_have_animations();
         }
     }
     fn has_animations(&self, context: &SharedStyleContext) -> bool {
@@ -2604,7 +2567,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
         rare.is_some_and(|rare| std::mem::take(&mut rare.has_new_shadow_rules));
     let had_dirty_styles = root_id.is_some_and(|id| {
         doc.links(id).is_some_and(|links| {
-            links.flags
+            links.flags()
                 & (NODE_STYLE_DIRTY | NODE_STYLE_DESCENDANT_DIRTY | crate::NODE_STYLE_SUBTREE_DIRTY)
                 != 0
         })
@@ -2667,7 +2630,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     }
     let root_dirty = root_id.is_some_and(|id| {
         doc.links(id).is_some_and(|links| {
-            links.flags
+            links.flags()
                 & (NODE_STYLE_DIRTY | NODE_STYLE_DESCENDANT_DIRTY | crate::NODE_STYLE_SUBTREE_DIRTY)
                 != 0
         })
@@ -2700,7 +2663,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
             doc.invalidate_relative_selectors(snapshots);
         }
         let root_dirty_after = doc.links(root_id).is_some_and(|links| {
-            links.flags
+            links.flags()
                 & (NODE_STYLE_DIRTY | NODE_STYLE_DESCENDANT_DIRTY | crate::NODE_STYLE_SUBTREE_DIRTY)
                 != 0
         }) || doc
@@ -2830,7 +2793,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
                 continue;
             }
             let id = u32::try_from(node.id()).ok().and_then(NodeId::from_raw);
-            if let Some(el) = id.and_then(|id| doc.element_mut(id)) {
+            if let Some(el) = id.and_then(|id| doc.element(id)) {
                 el.clear_may_have_animations();
             }
         }
@@ -2842,9 +2805,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
         // The traversal flags the elements it visits but not the document node, where clearing
         // starts. A flag left behind would hide the next change below it.
         let document = doc.root();
-        if let Some(links) = doc.links_mut(document) {
-            links.flags |= NODE_STYLE_DESCENDANT_DIRTY;
-        }
+        doc.set_node_flags(document, NODE_STYLE_DESCENDANT_DIRTY);
     }
     if needs_no_layout {
         doc.clear_all_dirty();
@@ -3570,6 +3531,7 @@ mod tests {
     use crate::element::{NamespaceId, ShadowRootMode};
     use crate::{Damage, Document, NodeId, NodeKind, Viewport};
     use markup5ever::{local_name, LocalName};
+    use selectors::matching::ElementSelectorFlags;
     use servo_arc::Arc as ServoArc;
     use style::color::AbsoluteColor;
     use style::properties::PropertyDeclarationBlock;
@@ -3591,6 +3553,72 @@ mod tests {
             doc.set_attr(id, LocalName::from(*name), NamespaceId::None, None, value);
         }
         id
+    }
+
+    #[test]
+    fn selector_flag_mutations_during_style_resolution_are_exact() {
+        let mut doc = Document::from_html(
+            "<!doctype html><html><body id=body><section id=s></section><p id=p></p>\
+             <i id=i></i><b id=b></b><div id=host></div></body></html>",
+        );
+        let body = doc.get_element_by_id("body").expect("body");
+        let section = doc.get_element_by_id("s").expect("section");
+        let empty = doc.get_element_by_id("p").expect("empty");
+        let host = doc.get_element_by_id("host").expect("host");
+        let shadow = doc
+            .attach_shadow(host, ShadowRootMode::Open)
+            .expect("shadow root");
+        let shadow_child = create(&mut doc, "span", &[]);
+        doc.append_child(shadow, shadow_child);
+        doc.add_author_stylesheet("html:first-child {} p:empty {} section:has(+ p) {} i + b {}");
+        doc.add_shadow_stylesheet(shadow, "span:first-child {}");
+        let flags_of = |doc: &Document, node: NodeId| {
+            doc.element(node).expect("element").selector_flags().bits()
+        };
+        let doc_flags = |doc: &Document| {
+            doc.rare_doc
+                .as_deref()
+                .expect("rare document data")
+                .document_selector_flags
+                .get()
+        };
+        let shadow_flags = |doc: &Document| {
+            doc.shadow_root_data(shadow)
+                .expect("shadow root data")
+                .selector_flags
+                .get()
+                .bits()
+        };
+        assert_eq!(flags_of(&doc, empty), 0);
+        assert_eq!(flags_of(&doc, section), 0);
+        assert_eq!(flags_of(&doc, body), 0);
+        assert_eq!(shadow_flags(&doc), 0);
+        assert_eq!(doc_flags(&doc), 0);
+        doc.resolve_styles();
+        assert_eq!(
+            doc_flags(&doc),
+            ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR.bits()
+        );
+        assert_eq!(
+            shadow_flags(&doc),
+            ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR.bits()
+        );
+        assert_eq!(
+            flags_of(&doc, empty),
+            (ElementSelectorFlags::HAS_EMPTY_SELECTOR
+                | ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING)
+                .bits()
+        );
+        assert_eq!(
+            flags_of(&doc, section),
+            (ElementSelectorFlags::ANCHORS_RELATIVE_SELECTOR
+                | ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING)
+                .bits()
+        );
+        assert_eq!(
+            flags_of(&doc, body),
+            ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS.bits()
+        );
     }
 
     #[test]
@@ -4329,7 +4357,7 @@ mod tests {
         let list = list.expect("list");
         let bits = NODE_STYLE_DIRTY | NODE_STYLE_DESCENDANT_DIRTY | NODE_STYLE_SUBTREE_DIRTY;
         for node in [doc.root(), body, list, host, shadow, outer, inner] {
-            let flags = doc.links(node).expect("live node").flags;
+            let flags = doc.links(node).expect("live node").flags();
             assert_eq!(flags & bits, 0, "{node:?}");
         }
     }

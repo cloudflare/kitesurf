@@ -4580,7 +4580,10 @@ fn in_id_order(nodes: impl Iterator<Item = NodeId>) -> Vec<NodeId> {
 fn collect_dirty_nodes(dom: &Document, bits: u8) -> (Vec<NodeId>, Vec<NodeId>) {
     let root = dom.root();
     let (mut style, mut layout) = (Vec::new(), Vec::new());
-    if dom.links(root).is_none_or(|links| links.flags & bits == 0) {
+    if dom
+        .links(root)
+        .is_none_or(|links| links.flags() & bits == 0)
+    {
         return (style, layout);
     }
     let has_shadow_roots = dom.has_shadow_roots();
@@ -4589,13 +4592,13 @@ fn collect_dirty_nodes(dom: &Document, bits: u8) -> (Vec<NodeId>, Vec<NodeId>) {
         let Some(links) = dom.links(id) else {
             continue;
         };
-        if !forced && links.flags & bits == 0 {
+        if !forced && links.flags() & bits == 0 {
             continue;
         }
         let descend_all = forced
             || (bits & wave_dom::NODE_STYLE_SUBTREE_DIRTY != 0
-                && links.flags & wave_dom::NODE_STYLE_SUBTREE_DIRTY != 0);
-        let marks = links.flags & bits;
+                && links.flags() & wave_dom::NODE_STYLE_SUBTREE_DIRTY != 0);
+        let marks = links.flags() & bits;
         if marks & wave_dom::NODE_STYLE_DIRTY != 0 || (descend_all && dom.element(id).is_some()) {
             style.push(id);
         }
@@ -4611,7 +4614,7 @@ fn collect_dirty_nodes(dom: &Document, bits: u8) -> (Vec<NodeId>, Vec<NodeId>) {
                 break;
             };
             let in_slot = follow_slots && dom.assigned_slot(child_id).is_some();
-            if !in_slot && (descend_all || child_links.flags & bits != 0) {
+            if !in_slot && (descend_all || child_links.flags() & bits != 0) {
                 stack.push((child_id, descend_all));
             }
             child = child_links.next_sibling;
@@ -4623,7 +4626,7 @@ fn collect_dirty_nodes(dom: &Document, bits: u8) -> (Vec<NodeId>, Vec<NodeId>) {
         if let Some(shadow) = dom.element(id).and_then(|el| el.shadow_root()) {
             let push_shadow = dom
                 .links(shadow)
-                .is_some_and(|links| descend_all || links.flags & bits != 0);
+                .is_some_and(|links| descend_all || links.flags() & bits != 0);
             if push_shadow {
                 stack.push((shadow, descend_all));
             }

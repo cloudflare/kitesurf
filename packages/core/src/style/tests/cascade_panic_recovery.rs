@@ -36,7 +36,7 @@ fn clear_style_snapshots_keeps_pending_style_dirty() {
         let doc = dom.doc_for_test().borrow();
         assert!(
             doc.links(internal)
-                .is_some_and(|links| links.flags & wave_dom::NODE_STYLE_DIRTY != 0),
+                .is_some_and(|links| links.flags() & wave_dom::NODE_STYLE_DIRTY != 0),
             "set_attribute on a styled element must mark it style dirty"
         );
     }
@@ -49,7 +49,7 @@ fn clear_style_snapshots_keeps_pending_style_dirty() {
         let doc = dom.doc_for_test().borrow();
         assert!(
             doc.links(internal)
-                .is_some_and(|links| links.flags & wave_dom::NODE_STYLE_DIRTY != 0),
+                .is_some_and(|links| links.flags() & wave_dom::NODE_STYLE_DIRTY != 0),
             "clear_style_snapshots must not drop pending style invalidation"
         );
     }

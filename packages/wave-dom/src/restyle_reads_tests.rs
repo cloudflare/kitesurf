@@ -180,7 +180,7 @@ fn a_shown_text_marks_its_field_only_if_a_style_reads_it() {
             doc.resolve_styles();
             settle(&mut doc);
             change(&mut doc, field, "value", value);
-            let flags = doc.links(field).expect("the field").flags;
+            let flags = doc.links(field).expect("the field").flags();
             let is_marked = flags & NODE_STYLE_DIRTY != 0;
             let case = format!("{rules} {shadow_rules} {style}, value: {value:?}");
             assert_eq!(is_marked, is_read, "{case}");

@@ -4,6 +4,7 @@
 
 //! Compact element storage and attribute helpers.
 
+use std::cell::{Cell, OnceCell};
 use std::mem::size_of;
 
 use markup5ever::{local_name, ns, LocalName, Namespace, Prefix};
@@ -455,7 +456,7 @@ pub struct ShadowRootData {
     pub author_stylesheets: Box<AuthorStylesheetSet<DocumentStyleSheet>>,
     pub sheet_owners: Vec<(Option<NodeId>, DocumentStyleSheet)>,
     /// How selectors matched the children of the root by their position.
-    pub selector_flags: ElementSelectorFlags,
+    pub selector_flags: Cell<ElementSelectorFlags>,
 }
 
 impl ShadowRootData {
@@ -470,7 +471,7 @@ impl ShadowRootData {
             cascade_data: Box::new(CascadeData::new()),
             author_stylesheets: Box::new(AuthorStylesheetSet::new()),
             sheet_owners: Vec::new(),
-            selector_flags: ElementSelectorFlags::empty(),
+            selector_flags: Cell::new(ElementSelectorFlags::empty()),
         }
     }
 }
@@ -490,7 +491,7 @@ pub struct RareElementData {
     pub selected_option: Option<NodeId>,
     pub is_value: Option<Box<str>>,
     pub select_has_selection: bool,
-    pub may_have_animations: bool,
+    pub may_have_animations: Cell<bool>,
     pub extra_state: u64,
     pub attr_len_overflow: u16,
     pub class_len_overflow: u16,
@@ -500,8 +501,8 @@ pub struct RareElementData {
 pub struct ElementData {
     pub local_name: LocalName,
     pub stylo_data: ElementDataWrapper,
-    state_flags: u32,
-    pub rare: Option<Box<RareElementData>>,
+    state_flags: Cell<u32>,
+    pub rare: OnceCell<Box<RareElementData>>,
     pub attr_start: u32,
     pub class_start: u32,
     attr_len: u8,
@@ -513,16 +514,17 @@ pub struct ElementData {
 impl ElementData {
     /// Create element data with no attributes or cached state.
     pub fn new(local_name: LocalName, ns: NamespaceId, prefix: Option<Prefix>) -> Self {
-        let rare = prefix.map(|p| {
-            Box::new(RareElementData {
+        let rare = OnceCell::new();
+        if let Some(p) = prefix {
+            let _ = rare.set(Box::new(RareElementData {
                 prefix: Some(p),
                 ..RareElementData::default()
-            })
-        });
+            }));
+        }
         Self {
             local_name,
             stylo_data: ElementDataWrapper::default(),
-            state_flags: 0,
+            state_flags: Cell::new(0),
             rare,
             attr_start: 0,
             class_start: 0,
@@ -536,8 +538,8 @@ impl ElementData {
     /// Element state bits Wave tracks, plus any extra bits kept in rare data.
     #[inline]
     pub fn state(&self) -> ElementState {
-        let mut state = unpack_state(self.state_flags & PACKED_STATE_MASK);
-        if let Some(rare) = self.rare.as_deref() {
+        let mut state = unpack_state(self.state_flags.get() & PACKED_STATE_MASK);
+        if let Some(rare) = self.rare() {
             if rare.extra_state != 0 {
                 state.insert(ElementState::from_bits_truncate(rare.extra_state));
             }
@@ -547,12 +549,14 @@ impl ElementData {
 
     /// Replace the element state, keeping bits outside [`WAVE_STATE_MASK`] in rare data.
     pub(crate) fn set_state(&mut self, state: ElementState) {
+        let state_flags = self.state_flags.get();
         let packed = pack_state(state);
-        self.state_flags = (self.state_flags & !PACKED_STATE_MASK) | packed;
+        self.state_flags
+            .set((state_flags & !PACKED_STATE_MASK) | packed);
         let extra = state.bits() & !WAVE_STATE_MASK;
         if extra != 0 {
             self.ensure_rare().extra_state = extra;
-        } else if let Some(rare) = self.rare.as_deref_mut() {
+        } else if let Some(rare) = self.rare.get_mut().map(|rare| &mut **rare) {
             rare.extra_state = 0;
         }
     }
@@ -560,8 +564,7 @@ impl ElementData {
     #[inline]
     pub fn attr_len(&self) -> u16 {
         if self.attr_len == COUNT_OVERFLOW {
-            self.rare
-                .as_deref()
+            self.rare()
                 .map_or(u16::from(COUNT_OVERFLOW), |rare| rare.attr_len_overflow)
         } else {
             u16::from(self.attr_len)
@@ -574,7 +577,7 @@ impl ElementData {
             self.ensure_rare().attr_len_overflow = len;
         } else {
             self.attr_len = len as u8;
-            if let Some(rare) = self.rare.as_deref_mut() {
+            if let Some(rare) = self.rare.get_mut().map(|rare| &mut **rare) {
                 rare.attr_len_overflow = 0;
             }
         }
@@ -583,8 +586,7 @@ impl ElementData {
     #[inline]
     pub fn class_len(&self) -> u16 {
         if self.class_len == COUNT_OVERFLOW {
-            self.rare
-                .as_deref()
+            self.rare()
                 .map_or(u16::from(COUNT_OVERFLOW), |rare| rare.class_len_overflow)
         } else {
             u16::from(self.class_len)
@@ -597,97 +599,113 @@ impl ElementData {
             self.ensure_rare().class_len_overflow = len;
         } else {
             self.class_len = len as u8;
-            if let Some(rare) = self.rare.as_deref_mut() {
+            if let Some(rare) = self.rare.get_mut().map(|rare| &mut **rare) {
                 rare.class_len_overflow = 0;
             }
         }
     }
 
+    /// Borrow the cold [`RareElementData`] box when allocated.
+    #[inline]
+    pub fn rare(&self) -> Option<&RareElementData> {
+        self.rare.get().map(|rare| &**rare)
+    }
+
     /// Return or allocate the cold [`RareElementData`] box.
     pub fn ensure_rare(&mut self) -> &mut RareElementData {
+        if self.rare.get().is_none() {
+            let _ = self.rare.set(Box::new(RareElementData::default()));
+        }
         self.rare
-            .get_or_insert_with(|| Box::new(RareElementData::default()))
+            .get_mut()
+            .map(|rare| &mut **rare)
+            .expect("rare element data")
     }
 
     /// Return the optional namespace prefix of this element.
     pub fn prefix(&self) -> Option<&Prefix> {
-        self.rare.as_deref().and_then(|r| r.prefix.as_ref())
+        self.rare().and_then(|r| r.prefix.as_ref())
     }
 
     /// Return the exact custom XML namespace of this element, if any.
     pub fn custom_namespace(&self) -> Option<&Namespace> {
-        self.rare.as_deref().and_then(|r| r.custom_ns.as_ref())
+        self.rare().and_then(|r| r.custom_ns.as_ref())
     }
 
     /// The custom element name that a script created this built-in element with, if any. It is no
     /// attribute, though markup shows it as one.
     pub fn is_value(&self) -> Option<&str> {
-        self.rare.as_deref().and_then(|r| r.is_value.as_deref())
+        self.rare().and_then(|r| r.is_value.as_deref())
     }
 
     /// Return the parsed inline `style=""` declaration block, if any.
     pub fn inline_style(&self) -> Option<&Arc<Locked<PropertyDeclarationBlock>>> {
-        self.rare.as_deref().and_then(|r| r.inline_style.as_ref())
+        self.rare().and_then(|r| r.inline_style.as_ref())
     }
 
     /// Set or clear the parsed inline `style=""` declaration block.
     pub fn set_inline_style(&mut self, style: Option<Arc<Locked<PropertyDeclarationBlock>>>) {
-        if style.is_some() || self.rare.is_some() {
+        if style.is_some() || self.rare.get().is_some() {
             self.ensure_rare().inline_style = style;
         }
     }
 
     /// Return the attached shadow root node id, if any.
     pub fn shadow_root(&self) -> Option<NodeId> {
-        self.rare.as_deref().and_then(|r| r.shadow_root)
+        self.rare().and_then(|r| r.shadow_root)
     }
 
     /// Return the `<template>` contents fragment node id, if any.
     pub fn template_contents(&self) -> Option<NodeId> {
-        self.rare.as_deref().and_then(|r| r.template_contents)
+        self.rare().and_then(|r| r.template_contents)
     }
 
     /// Return cold replaced-element metadata, if any.
     pub fn replaced(&self) -> Option<&ReplacedData> {
-        self.rare.as_deref().and_then(|r| r.replaced.as_deref())
+        self.rare().and_then(|r| r.replaced.as_deref())
     }
 
     /// Whether this element may have CSS animations or transitions.
     pub fn may_have_animations(&self) -> bool {
-        self.rare
-            .as_deref()
-            .is_some_and(|rare| rare.may_have_animations)
+        self.rare()
+            .is_some_and(|rare| rare.may_have_animations.get())
     }
 
     /// Record that this element may have CSS animations or transitions.
-    pub fn set_may_have_animations(&mut self) {
+    pub fn set_may_have_animations(&self) {
         if !self.may_have_animations() {
-            self.ensure_rare().may_have_animations = true;
+            self.rare
+                .get_or_init(|| Box::new(RareElementData::default()))
+                .may_have_animations
+                .set(true);
         }
     }
 
     /// Clear the may-have-animations flag after its last animation set is removed.
-    pub fn clear_may_have_animations(&mut self) {
-        if let Some(rare) = self.rare.as_deref_mut() {
-            rare.may_have_animations = false;
+    pub fn clear_may_have_animations(&self) {
+        if let Some(rare) = self.rare() {
+            rare.may_have_animations.set(false);
         }
     }
 
     /// Return the selector flags Stylo deposited on this element.
     #[inline]
     pub fn selector_flags(&self) -> ElementSelectorFlags {
-        unpack_selector_flags((self.state_flags >> SELECTOR_FLAGS_SHIFT) & SELECTOR_FLAGS_MASK)
+        unpack_selector_flags(
+            (self.state_flags.get() >> SELECTOR_FLAGS_SHIFT) & SELECTOR_FLAGS_MASK,
+        )
     }
 
     /// OR selector flags into this element's stored set.
-    pub fn or_selector_flags(&mut self, flags: ElementSelectorFlags) {
+    pub fn or_selector_flags(&self, flags: ElementSelectorFlags) {
         if flags.is_empty() {
             return;
         }
         let packed = pack_selector_flags(flags);
-        let current = (self.state_flags >> SELECTOR_FLAGS_SHIFT) & SELECTOR_FLAGS_MASK;
-        self.state_flags =
-            (self.state_flags & PACKED_STATE_MASK) | ((current | packed) << SELECTOR_FLAGS_SHIFT);
+        let state_flags = self.state_flags.get();
+        let current = (state_flags >> SELECTOR_FLAGS_SHIFT) & SELECTOR_FLAGS_MASK;
+        self.state_flags
+            .set((state_flags & PACKED_STATE_MASK) | ((current | packed) << SELECTOR_FLAGS_SHIFT));
     }
 
     /// Return attributes from `pool`.
