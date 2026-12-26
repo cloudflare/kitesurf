@@ -324,6 +324,7 @@ pub(crate) fn create_list_from_array_like(
     with_roots(vm, |vm| {
         vm.root_temp(value);
         for index in 0..count {
+            vm.charge_work(crate::vm::NATIVE_WORK_PER_STEP)?;
             let key = sval(vm, &index.to_string());
             let atom = key_to_atom(vm, host, key)?;
             let item = object_get(vm, host, value, atom, value)?;

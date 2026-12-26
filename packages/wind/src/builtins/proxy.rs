@@ -64,28 +64,26 @@ fn closure_constructible(vm: &Vm, header: ObjHeader) -> bool {
     header.flags & FLAG_NON_CONSTRUCTIBLE == 0 && flags.is_some_and(|flags| flags.0 & non_ctor == 0)
 }
 fn callable_target(vm: &Vm, value: Value, construct: bool) -> bool {
-    let mut current = value;
-    loop {
-        let Some(id) = current.as_object() else {
-            return false;
+    let current = value;
+    let Some(id) = current.as_object() else {
+        return false;
+    };
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Proxy {
+        return if construct {
+            header.flags & FLAG_CTOR != 0
+        } else {
+            header.flags & FLAG_CALLABLE != 0
         };
-        let header = vm.heap.header(id);
-        if header.kind == ObjectKind::Proxy {
-            let Some(data) = vm.heap.proxies.get_raw(header.payload as u32) else {
-                return false;
-            };
-            current = data.target;
-            continue;
+    }
+    match header.kind {
+        ObjectKind::Closure => !construct || closure_constructible(vm, header),
+        ObjectKind::NativeFn => !construct || header.flags & CTOR_FLAGS == FLAG_CTOR,
+        ObjectKind::Host => {
+            let callable = header.flags & FLAG_CALLABLE != 0;
+            callable && (!construct || header.flags & FLAG_CTOR != 0)
         }
-        return match header.kind {
-            ObjectKind::Closure => !construct || closure_constructible(vm, header),
-            ObjectKind::NativeFn => !construct || header.flags & CTOR_FLAGS == FLAG_CTOR,
-            ObjectKind::Host => {
-                let callable = header.flags & FLAG_CALLABLE != 0;
-                callable && (!construct || header.flags & FLAG_CTOR != 0)
-            }
-            _ => !construct && header.flags & FLAG_CALLABLE != 0,
-        };
+        _ => !construct && header.flags & FLAG_CALLABLE != 0,
     }
 }
 pub(crate) fn is_callable_value(vm: &Vm, value: Value) -> bool {
@@ -248,6 +246,9 @@ fn create_proxy(
         let mut header = ObjHeader::new(ObjectKind::Proxy);
         if target_has_call(vm, target) {
             header.flags |= FLAG_CALLABLE;
+        }
+        if is_constructor_value(vm, target) {
+            header.flags |= FLAG_CTOR;
         }
         header.shape = ShapeId::PROXY;
         header.payload = u64::from(raw);
@@ -937,6 +938,7 @@ pub fn proxy_own_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -
         let mut non_configurable: Vec<Value> = Vec::new();
         let mut configurable: Vec<Value> = Vec::new();
         for &key in &target_keys {
+            vm.charge_work(1)?;
             let Ok(atom) = key_to_atom(vm, host, key) else {
                 continue;
             };
@@ -952,8 +954,13 @@ pub fn proxy_own_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -
         if extensible && non_configurable.is_empty() {
             return Ok(trap_result);
         }
-        let mut unchecked = trap_result.clone();
+        let mut unchecked: Vec<Value> = Vec::new();
+        unchecked
+            .try_reserve_exact(trap_result.len())
+            .map_err(|_| err(ErrorKind::RangeError, "Proxy ownKeys result is too large"))?;
+        unchecked.extend_from_slice(&trap_result);
         for &key in &non_configurable {
+            vm.charge_work(unchecked.len().max(1) as u64)?;
             let Some(position) = key_position(vm, &unchecked, key) else {
                 let text = quoted_value(vm, key);
                 return Err(error_parts(
@@ -970,6 +977,7 @@ pub fn proxy_own_keys(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -
             return Ok(trap_result);
         }
         for &key in &configurable {
+            vm.charge_work(unchecked.len().max(1) as u64)?;
             let Some(position) = key_position(vm, &unchecked, key) else {
                 let text = quoted_value(vm, key);
                 return Err(error_parts(

@@ -4,6 +4,7 @@
 
 //! Zero-AST preparser for deferred function bodies.
 
+use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
 use super::ast::Range;
@@ -272,11 +273,20 @@ fn check_lex(
     vars: &[Atom],
     extra: &[BoundName],
 ) -> PResult<()> {
-    for (i, &(atom, span)) in lex.iter().enumerate() {
-        if lex[..i].iter().any(|&(o, _)| o == atom)
-            || extra.iter().any(|&(o, _)| o == atom)
-            || vars.contains(&atom)
-        {
+    if lex.len() <= 16 {
+        for (i, &(atom, span)) in lex.iter().enumerate() {
+            if lex[..i].iter().any(|&(o, _)| o == atom)
+                || extra.iter().any(|&(o, _)| o == atom)
+                || vars.contains(&atom)
+            {
+                return Err(super::messages::redeclared(atoms, atom, span));
+            }
+        }
+        return Ok(());
+    }
+    let mut seen: FxHashSet<Atom> = FxHashSet::default();
+    for &(atom, span) in lex {
+        if !seen.insert(atom) || extra.iter().any(|&(o, _)| o == atom) || vars.contains(&atom) {
             return Err(super::messages::redeclared(atoms, atom, span));
         }
     }

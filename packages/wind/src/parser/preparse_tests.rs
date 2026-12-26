@@ -178,6 +178,22 @@ fn early_syntax_errors_match_full_parser() {
 }
 
 #[test]
+fn duplicate_let_span_is_preserved_past_the_hash_threshold() {
+    let mut source = String::from("function f() {");
+    for i in 0..20 {
+        source.push_str(&format!(" let v{i} = {i};"));
+    }
+    source.push_str(" let v7 = 1; }");
+    let full = parse_lazy(&source, 0).expect_err("full parser must reject");
+    let prep = parse_lazy(&source, 1).expect_err("preparser must reject");
+    assert_eq!(full.kind, crate::error::ErrorKind::SyntaxError);
+    assert_eq!(prep.kind, crate::error::ErrorKind::SyntaxError);
+    assert_eq!(full.message, prep.message);
+    let duplicate = source.rfind("v7 = 1").expect("second v7") as u32;
+    assert_eq!(prep.span.map(|span| span.start), Some(duplicate));
+}
+
+#[test]
 fn preparsed_nested_function_records_free_ref_for_tdz_binding() {
     let src = "(function*(){ try{ f(); let y=1; function f(){y} yield 0}catch(e){yield e.name}})";
     let (prep, pa) = parse_lazy(src, 1).expect("preparse");

@@ -600,6 +600,71 @@ fn proxied_array_methods_traps_order_and_errors() {
 }
 
 #[test]
+fn callable_proxy_flags_and_deep_construct_chain() {
+    let rows: &[(&str, &str)] = &[
+        ("typeof new Proxy(function(){}, {})", "function"),
+        ("typeof new Proxy({}, {})", "object"),
+        (
+            "var r = Proxy.revocable(function(){}, {}); r.revoke(); typeof r.proxy",
+            "function",
+        ),
+        (
+            "var p = function(){}; for (var i = 0; i < 200; i++) p = new Proxy(p, {}); typeof p",
+            "function",
+        ),
+        (
+            "var p = function(){}; for (var i = 0; i < 100; i++) p = new Proxy(p, {}); typeof new p()",
+            "object",
+        ),
+        (
+            "var p = function(){}; for (var i = 0; i < 5000; i++) p = new Proxy(p, {}); \
+             var out; try { new p(); out = 'ok'; } catch (e) { out = e.name; } out",
+            "ok",
+        ),
+    ];
+    for (source, expected) in rows {
+        assert_eq!(eval(source), *expected, "{source}");
+    }
+}
+
+#[test]
+fn proxy_own_keys_and_array_like_charge_native_work() {
+    let mut realm = crate::Realm::new().expect("realm");
+    let mut host = crate::DefaultHost;
+    let keys: String = (0..40)
+        .map(|i| format!("k{i}:{i}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let source = format!(
+        "new Proxy({{{keys}}}, {{ ownKeys: function (t) {{ return Reflect.ownKeys(t); }} }})"
+    );
+    let proxy = realm
+        .vm
+        .eval_source_named(&mut host, &source, None)
+        .expect("proxy");
+    let id = proxy.as_object().expect("object");
+    realm.vm.fuel = 2;
+    let error =
+        super::proxy_own_keys(&mut realm.vm, &mut host, id).expect_err("ownKeys must charge fuel");
+    assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+    realm.vm.fuel = u64::MAX;
+    assert_eq!(
+        super::proxy_own_keys(&mut realm.vm, &mut host, id)
+            .expect("ownKeys")
+            .len(),
+        40
+    );
+    let array_like = realm
+        .vm
+        .eval_source_named(&mut host, "({ length: 1000 })", None)
+        .expect("array-like");
+    realm.vm.fuel = 1;
+    let error = super::create_list_from_array_like(&mut realm.vm, &mut host, array_like, false)
+        .expect_err("array-like must charge fuel");
+    assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE);
+}
+
+#[test]
 fn fast_proxy_nested_revoked_and_deep_recursion() {
     let source = r#"
 (() => {

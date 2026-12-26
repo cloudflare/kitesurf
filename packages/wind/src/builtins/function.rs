@@ -37,6 +37,7 @@ use super::{R, arg, array_get, array_len, ctor, err, sval, to_bool, to_str, with
 const METHOD_FLAGS: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
 const META_FLAGS: PropertyFlags = PropertyFlags::CONFIGURABLE;
 const SOURCE_SLOT: &str = "\0ksFunctionSource";
+const MAX_DYNAMIC_FUNCTION_SOURCE: usize = 64 * 1024 * 1024;
 const PRIVATE_SYMBOL_BIT: u32 = 0x4000_0000;
 const BOUND_CHUNK_FLAG: u16 = 1 << 15;
 /// The helper and the receiver cell. Bound arguments follow, each in a cell of its own;
@@ -142,10 +143,25 @@ fn build_function_source(
     let sum_lens: usize = args
         .iter()
         .filter_map(|v| v.as_string())
-        .map(|id| vm.heap.strings.len(id) as usize)
-        .sum();
+        .fold(0usize, |total, id| {
+            total.saturating_add(vm.heap.strings.len(id) as usize)
+        });
+    if sum_lens > MAX_DYNAMIC_FUNCTION_SOURCE {
+        return Err(err(
+            ErrorKind::RangeError,
+            "Function source exceeds maximum length",
+        ));
+    }
+    vm.charge_work(sum_lens as u64)?;
     let commas = args.len().saturating_sub(2);
-    let mut out = Vec::with_capacity(sum_lens.saturating_add(commas).saturating_add(19));
+    let capacity = sum_lens.saturating_add(commas).saturating_add(19);
+    let mut out = Vec::new();
+    out.try_reserve(capacity).map_err(|_| {
+        err(
+            ErrorKind::RangeError,
+            "Function source exceeds maximum length",
+        )
+    })?;
     out.extend_from_slice(b"(function (");
     let count = args.len();
     for (index, &value) in args.iter().take(count.saturating_sub(1)).enumerate() {
