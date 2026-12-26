@@ -8,6 +8,8 @@ use std::hash::{Hash, Hasher};
 
 use rustc_hash::FxHasher;
 
+use crate::selectors::hash_ascii_lower_64;
+
 /// Interned identifier index into an AtomTable. Zero is the empty string.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct AtomId(pub u32);
@@ -69,6 +71,7 @@ pub struct AtomTable {
     buf: String,
     offsets: Vec<u32>,
     slots: Vec<(u32, u32)>,
+    ci_hashes: Vec<u64>,
 }
 
 impl Default for AtomTable {
@@ -84,6 +87,7 @@ impl AtomTable {
             buf: String::new(),
             offsets: vec![0, 0],
             slots: Vec::new(),
+            ci_hashes: vec![hash_ascii_lower_64("")],
         };
         table.fill_slots(4);
         table
@@ -95,10 +99,13 @@ impl AtomTable {
         offsets.extend_from_slice(&[0, 0]);
         let mut slots = vec![(0u32, 0u32); table_capacity(strings.saturating_add(1))];
         Self::place(&mut slots, hash_str(""), 1);
+        let mut ci_hashes = Vec::with_capacity(strings.saturating_add(1));
+        ci_hashes.push(hash_ascii_lower_64(""));
         Self {
             buf: String::with_capacity(bytes),
             offsets,
             slots,
+            ci_hashes,
         }
     }
 
@@ -114,6 +121,7 @@ impl AtomTable {
         let id = self.count() as u32;
         self.buf.push_str(value);
         self.offsets.push(self.buf.len() as u32);
+        self.ci_hashes.push(hash_ascii_lower_64(value));
         let len = self.slots.len();
         if (id as usize + 1) * 10 > len * 7 {
             self.grow_slots(len * 2);
@@ -156,6 +164,12 @@ impl AtomTable {
     #[inline]
     pub fn get_bytes(&self, value: &[u8]) -> Option<AtomId> {
         self.get(std::str::from_utf8(value).ok()?)
+    }
+
+    /// Case-insensitive 64-bit hash of an atom, precomputed at intern time.
+    #[inline]
+    pub fn ci_hash(&self, id: AtomId) -> u64 {
+        self.ci_hashes.get(id.0 as usize).copied().unwrap_or(0)
     }
 
     /// Resolve an AtomId back to its string slice.

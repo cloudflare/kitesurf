@@ -45,6 +45,11 @@ const BALANCED: [u8; 256] = {
     table
 };
 
+// Stop bytes of the SPECIAL and BALANCED tables: the SWAR fast paths skip an
+// 8-byte chunk that holds none of them.
+const SPECIAL_STOPS: [u8; 9] = *b"{};([\"'/\\";
+const BALANCED_STOPS: [u8; 8] = *b"()[]\"'/\\";
+
 #[rustfmt::skip]
 const DECL_AT: [&str; 8] = [
     "property", "keyframes", "-webkit-keyframes", "font-face",
@@ -53,6 +58,46 @@ const DECL_AT: [&str; 8] = [
 
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b >= 0x80
+}
+
+/// Mycroft's has-zero test for byte `b`: zero guarantees no byte of `w` equals
+/// `b`; a non-zero result may be a false positive.
+#[inline(always)]
+fn has_byte(w: u64, b: u8) -> u64 {
+    let x = w ^ (0x0101_0101_0101_0101 * b as u64);
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+}
+
+/// True when no byte of `w` equals any of `stops`; a false positive just falls
+/// back to the byte loop.
+#[inline(always)]
+fn chunk_is_plain<const N: usize>(w: u64, stops: [u8; N]) -> bool {
+    let mut hit = 0u64;
+    for stop in stops {
+        hit |= has_byte(w, stop);
+    }
+    hit == 0
+}
+
+/// Advances `i` over 8-byte chunks of `bytes[i..hi]` that hold none of `stops`.
+#[inline]
+fn skip_plain_css_bytes<const N: usize>(
+    bytes: &[u8],
+    mut i: usize,
+    hi: usize,
+    stops: [u8; N],
+) -> usize {
+    let end = hi.min(bytes.len());
+    for chunk in bytes.get(i..end).unwrap_or(&[]).chunks_exact(8) {
+        let Ok(word) = <[u8; 8]>::try_from(chunk) else {
+            break;
+        };
+        if !chunk_is_plain(u64::from_ne_bytes(word), stops) {
+            break;
+        }
+        i += 8;
+    }
+    i
 }
 
 #[inline(always)]
@@ -128,6 +173,7 @@ fn skip_opaque(bytes: &[u8], i: usize, hi: usize) -> Option<usize> {
         return Some(escape_end(bytes, i, hi));
     }
     if b == b'"' || b == b'\'' {
+        let stops = [b, b'\\', b'\n', b'\r', 0x0c];
         let mut j = i + 1;
         while j < hi {
             let Some(&c) = bytes.get(j) else {
@@ -146,7 +192,8 @@ fn skip_opaque(bytes: &[u8], i: usize, hi: usize) -> Option<usize> {
             } else if matches!(c, b'\n' | b'\r' | 0x0c) {
                 return Some(j);
             } else {
-                j += 1;
+                let next = skip_plain_css_bytes(bytes, j, hi, stops);
+                j = if next > j { next } else { j + 1 };
             }
         }
         return Some(hi);
@@ -160,7 +207,8 @@ fn skip_opaque(bytes: &[u8], i: usize, hi: usize) -> Option<usize> {
             if c == b'*' && bytes.get(j + 1) == Some(&b'/') {
                 return Some(j + 2);
             }
-            j += 1;
+            let next = skip_plain_css_bytes(bytes, j, hi - 1, *b"*");
+            j = if next > j { next } else { j + 1 };
         }
         return Some(hi);
     }
@@ -253,7 +301,8 @@ fn skip_balanced(bytes: &[u8], mut i: usize, hi: usize, open: u8) -> usize {
     let (open_class, close_class) = if open == b'(' { (1u8, 2u8) } else { (3u8, 4u8) };
     let mut depth = 0u32;
     'scan: while i < hi {
-        for (off, &byte) in bytes.get(i..hi).unwrap_or(&[]).iter().enumerate() {
+        let base = skip_plain_css_bytes(bytes, i, hi, BALANCED_STOPS);
+        for (off, &byte) in bytes.get(base..hi).unwrap_or(&[]).iter().enumerate() {
             let class = BALANCED[byte as usize];
             if class == 0 {
                 continue;
@@ -263,10 +312,10 @@ fn skip_balanced(bytes: &[u8], mut i: usize, hi: usize, open: u8) -> usize {
             } else if class == close_class {
                 depth = depth.saturating_sub(1);
                 if depth == 0 {
-                    return i + off + 1;
+                    return base + off + 1;
                 }
             } else if class == 5 {
-                i = skip_opaque(bytes, i + off, hi).unwrap_or(i + off + 1);
+                i = skip_opaque(bytes, base + off, hi).unwrap_or(base + off + 1);
                 continue 'scan;
             }
         }
@@ -278,6 +327,7 @@ fn skip_balanced(bytes: &[u8], mut i: usize, hi: usize, open: u8) -> usize {
 // Finds the next byte in a SPECIAL class at or after i, below hi.
 #[inline]
 fn next_special(bytes: &[u8], i: usize, hi: usize) -> Option<(usize, u8)> {
+    let i = skip_plain_css_bytes(bytes, i, hi, SPECIAL_STOPS);
     let slice = bytes.get(i..hi).unwrap_or(&[]);
     for (off, &byte) in slice.iter().enumerate() {
         if SPECIAL[byte as usize] != 0 {
@@ -709,5 +759,28 @@ mod tests {
         let rules = scan(src);
         assert_eq!(rules.len(), 2);
         assert_eq!(leaf(&rules[1]).0.slice(src), ".b");
+    }
+
+    #[test]
+    fn swar_stop_bytes_match_the_class_tables() {
+        for byte in 0..=255u8 {
+            assert_eq!(SPECIAL[byte as usize] != 0, SPECIAL_STOPS.contains(&byte));
+            assert_eq!(BALANCED[byte as usize] != 0, BALANCED_STOPS.contains(&byte));
+        }
+    }
+
+    #[test]
+    fn long_plain_runs_stay_exact() {
+        let src = ".a { background-color: rgba(1, 2, 3, 0.5); content: \"abcdefghij\"; } \
+                   .b { margin: 0 }";
+        let rules = scan(src);
+        assert_eq!(rules.len(), 2);
+        let (selector, decls) = leaf(&rules[0]);
+        assert_eq!(selector.slice(src), ".a");
+        assert_eq!(
+            decls.slice(src),
+            " background-color: rgba(1, 2, 3, 0.5); content: \"abcdefghij\"; "
+        );
+        assert_eq!(leaf(&rules[1]).1.slice(src), " margin: 0 ");
     }
 }

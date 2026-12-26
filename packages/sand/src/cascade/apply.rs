@@ -6,6 +6,8 @@
 
 pub(crate) mod parse;
 
+use std::borrow::Cow;
+
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 
@@ -663,8 +665,7 @@ fn apply_with_state<'a>(
     let env = state.effective_env(env);
     let mut seen = [0u64; PROPERTY_ID_COUNT.div_ceil(64)];
     let mut ceilings: CeilingTable<PropertyId> = CeilingTable::new();
-    for idx in (0..set.entries.len()).rev() {
-        let entry = &set.entries[idx];
+    for entry in set.entries.iter().rev() {
         if entry.property == PropertyId::Custom || is_early_prop(entry.property) {
             continue;
         }
@@ -761,62 +762,17 @@ fn pending_expansion<'a, 'c>(
         .find(|entry| entry.property == decl.property)
 }
 
-enum ResolvedValue<'a> {
-    Borrowed(&'a str),
-    Inline([u8; 64], u8),
-    Owned(String),
-}
-
-impl ResolvedValue<'_> {
-    #[inline]
-    fn as_str(&self) -> &str {
-        match self {
-            Self::Borrowed(s) => s,
-            Self::Inline(buf, len) => {
-                let slice = buf.get(..usize::from(*len)).unwrap_or(&[]);
-                std::str::from_utf8(slice).unwrap_or("")
-            }
-            Self::Owned(s) => s.as_str(),
-        }
-    }
-}
-
-impl std::ops::Deref for ResolvedValue<'_> {
-    type Target = str;
-    #[inline]
-    fn deref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-fn copy_or_own_str<'a>(value: &str) -> ResolvedValue<'a> {
-    let bytes = value.as_bytes();
-    if bytes.len() <= 64 {
-        let mut buf = [0u8; 64];
-        buf[..bytes.len()].copy_from_slice(bytes);
-        return ResolvedValue::Inline(buf, bytes.len() as u8);
-    }
-    ResolvedValue::Owned(value.to_owned())
-}
-
-fn copy_or_scratch<'v>(value: &str, scratch: &'v mut String) -> ResolvedValue<'v> {
-    if value.len() <= 64 {
-        return copy_or_own_str(value);
-    }
-    scratch.clear();
-    scratch.push_str(value);
-    ResolvedValue::Borrowed(scratch.as_str())
-}
-
 fn resolve_winner_value<'v, 'a: 'v>(
     decl: &WinnerDecl<'a>,
     state: &ApplyState,
     limits: &StyleLimits,
     pool: &mut StylePool,
     scratch: &'v mut ApplyScratch<'a>,
-) -> Option<ResolvedValue<'v>> {
-    if decl.pending_shorthand.is_none() && matches!(decl.compiled, CompiledValue::RawNoVar) {
-        return Some(ResolvedValue::Borrowed(decl.value));
+) -> Option<Cow<'v, str>> {
+    if decl.pending_shorthand.is_none()
+        && (matches!(decl.compiled, CompiledValue::RawNoVar) || !contains_substitution(decl.value))
+    {
+        return Some(Cow::Borrowed(decl.value));
     }
     let ApplyScratch { cache, buf } = scratch;
     let custom_id = state.box_style.custom_props;
@@ -829,21 +785,22 @@ fn resolve_winner_value<'v, 'a: 'v>(
             if borrowed.trim_ascii().is_empty() {
                 return None;
             }
-            let resolved = copy_or_scratch(borrowed, buf);
-            let len = resolved.len();
+            let len = borrowed.len();
+            buf.clear();
+            buf.push_str(borrowed);
             if !pool.charge_var_produced(len) {
                 return None;
             }
-            return Some(resolved);
+            return Some(Cow::Borrowed(buf.as_str()));
         }
     }
     if decl.pending_shorthand.is_some() {
         let entry = pending_expansion(decl, custom_id, limits, pool, cache, buf)?;
         let resolved = resolve_var_or_unset(&entry.value, custom_id, limits, pool, buf)?;
-        return Some(ResolvedValue::Borrowed(resolved));
+        return Some(Cow::Borrowed(resolved));
     }
     let resolved = resolve_var_or_unset(decl.value, custom_id, limits, pool, buf)?;
-    Some(ResolvedValue::Borrowed(resolved))
+    Some(Cow::Borrowed(resolved))
 }
 
 fn rollback_ceiling(key: CascadeKey, wide: CssWideKeyword) -> (u8, u16) {
@@ -1833,8 +1790,8 @@ fn inherit_custom_prop(
     let Some(value) = inherited else {
         return pool.unset_custom_prop(current, atom);
     };
-    let copied = copy_or_own_str(value);
-    pool.set_custom_prop(current, atom, copied.as_str())
+    let copied = value.to_owned();
+    pool.set_custom_prop(current, atom, &copied)
 }
 
 #[cold]

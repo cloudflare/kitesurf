@@ -36,7 +36,25 @@ macro_rules! lookup_table {
 
 #[inline(never)]
 fn find_ci_idx(names: &[&str], name: &str) -> Option<usize> {
-    names.iter().position(|&w| name.eq_ignore_ascii_case(w))
+    let nb = name.as_bytes();
+    let len = nb.len();
+    let head = match nb.first() {
+        Some(&b) => b.to_ascii_lowercase(),
+        None => return names.iter().position(|&w| w.is_empty()),
+    };
+    for (i, &w) in names.iter().enumerate() {
+        let wb = w.as_bytes();
+        if wb.len() != len {
+            continue;
+        }
+        if wb.first().map(|&b| b.to_ascii_lowercase()) != Some(head) {
+            continue;
+        }
+        if wb.eq_ignore_ascii_case(nb) {
+            return Some(i);
+        }
+    }
+    None
 }
 
 /// CSS length units supported by the engine.

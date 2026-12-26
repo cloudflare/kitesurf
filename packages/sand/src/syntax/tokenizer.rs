@@ -41,6 +41,37 @@ const IDENT_BYTE: [bool; 256] = {
     table
 };
 
+const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+const SPACES: u64 = 0x2020_2020_2020_2020;
+
+/// Per-byte high bit set where a byte of `w` is `>= k`; `w` must be ASCII.
+#[inline]
+fn byte_ge(w: u64, k: u8) -> u64 {
+    (w | HIGH_BITS).wrapping_sub(u64::from_ne_bytes([k; 8])) & HIGH_BITS
+}
+
+/// Per-byte high bit set where a byte of `w` lies in `lo..=hi`.
+#[inline]
+fn byte_range(w: u64, lo: u8, hi: u8) -> u64 {
+    byte_ge(w, lo) & !byte_ge(w, hi + 1)
+}
+
+/// True when all eight bytes of `w` are ASCII ident bytes: a letter, digit, `-`
+/// or `_`. Non-ASCII bytes and escapes fall back to the byte loop.
+#[inline]
+fn all_ascii_ident(w: u64) -> bool {
+    if w & HIGH_BITS != 0 {
+        return false;
+    }
+    // Folding bit 5 maps A-Z onto a-z and leaves every other ASCII byte outside.
+    let alpha = byte_range(w | 0x2020_2020_2020_2020, b'a', b'z');
+    if alpha == HIGH_BITS {
+        return true;
+    }
+    let rest = byte_range(w, b'0', b'9') | byte_range(w, b'-', b'-') | byte_range(w, b'_', b'_');
+    (alpha | rest) == HIGH_BITS
+}
+
 fn skip_digits(bytes: &[u8], mut pos: usize) -> usize {
     while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
         pos += 1;
@@ -215,6 +246,16 @@ impl<'a> Scanner<'a> {
     fn skip_whitespace(&mut self) {
         let bytes = self.bytes;
         let mut pos = self.pos;
+        // Skip eight plain spaces at a time; other whitespace uses the byte loop.
+        for chunk in bytes.get(pos..).unwrap_or(&[]).chunks_exact(8) {
+            let Ok(word) = <[u8; 8]>::try_from(chunk) else {
+                break;
+            };
+            if u64::from_ne_bytes(word) != SPACES {
+                break;
+            }
+            pos += 8;
+        }
         while bytes.get(pos).is_some_and(|&b| is_whitespace(b)) {
             pos += 1;
         }
@@ -297,6 +338,17 @@ impl<'a> Scanner<'a> {
     fn consume_ident_sequence(&mut self) {
         let bytes = self.bytes;
         let mut pos = self.pos;
+        // Skip eight ASCII ident bytes at a time; escapes, non-ASCII bytes and
+        // the tail fall through to the byte loop below.
+        for chunk in bytes.get(pos..).unwrap_or(&[]).chunks_exact(8) {
+            let Ok(word) = <[u8; 8]>::try_from(chunk) else {
+                break;
+            };
+            if !all_ascii_ident(u64::from_ne_bytes(word)) {
+                break;
+            }
+            pos += 8;
+        }
         while let Some(&b) = bytes.get(pos) {
             if IDENT_BYTE[b as usize] {
                 pos += 1;
@@ -565,5 +617,19 @@ mod tests {
         let (ok, truncated) = tokenize("a", &limits(2));
         assert!(!truncated);
         assert_eq!(ok.len(), 2);
+    }
+
+    #[test]
+    fn swar_fast_paths_match_the_byte_loop() {
+        let ident = "background-color";
+        assert_eq!(kinds(ident), vec![TokenKind::Ident, TokenKind::Eof]);
+        let long = "a-very-long-ident_name9";
+        assert_eq!(kinds(long), vec![TokenKind::Ident, TokenKind::Eof]);
+        let non_ascii = "abcd\u{e9}fgh";
+        assert_eq!(kinds(non_ascii), vec![TokenKind::Ident, TokenKind::Eof]);
+        let (tokens, _) = tokenize("        a", &StyleLimits::default());
+        assert_eq!(tokens[0].kind, TokenKind::Whitespace);
+        assert_eq!(tokens[0].span, Span::new(0, 8));
+        assert_eq!(tokens[1].span, Span::new(8, 9));
     }
 }

@@ -2,6 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use std::cell::{Cell, RefCell};
+
 use crate::dom::{ElementState, NamespaceId, NodeId};
 use smallvec::SmallVec;
 
@@ -223,8 +225,6 @@ pub fn push_doc_bloom_str(filter: &mut AncestorFilter, s: &str) {
     set_mask_bit(&mut filter.0, doc_bloom_hash(s));
 }
 
-const DOC_BLOOM_MASK: usize = 16_383;
-
 #[derive(Clone, Debug)]
 pub struct DocBloom(Box<[u64; 256]>);
 
@@ -239,20 +239,22 @@ impl DocBloom {
         Self(Box::new([0u64; 256]))
     }
 
+    /// Both bits land in one word, so insert and query touch a single cacheline.
+    #[inline]
+    fn bloom_mask(h: u64) -> (usize, u64) {
+        let word_idx = (h as usize) & 255;
+        let mask = (1u64 << ((h >> 8) & 63)) | (1u64 << ((h >> 14) & 63));
+        (word_idx, mask)
+    }
+
     pub fn insert_hash(&mut self, h: u64) {
-        let words = &mut *self.0;
-        let low = (h as usize & DOC_BLOOM_MASK) >> 6;
-        let high = ((h >> 14) as usize & DOC_BLOOM_MASK) >> 6;
-        words[low & 255] |= 1u64 << (h & 63);
-        words[high & 255] |= 1u64 << ((h >> 14) & 63);
+        let (word_idx, mask) = Self::bloom_mask(h);
+        self.0[word_idx] |= mask;
     }
 
     pub fn contains_hash(&self, h: u64) -> bool {
-        let words = &*self.0;
-        let low = (h as usize & DOC_BLOOM_MASK) >> 6;
-        let high = ((h >> 14) as usize & DOC_BLOOM_MASK) >> 6;
-        (words[low & 255] & (1u64 << (h & 63))) != 0
-            && (words[high & 255] & (1u64 << ((h >> 14) & 63))) != 0
+        let (word_idx, mask) = Self::bloom_mask(h);
+        (self.0[word_idx] & mask) == mask
     }
 
     pub fn insert_str(&mut self, s: &str) {
@@ -289,19 +291,30 @@ impl PresenceScan {
         }
     }
 
+    /// Record a precomputed token hash in both bloom filters.
+    #[inline]
+    fn insert_hash(&mut self, hash: u64) -> u32 {
+        let low = hash as u32;
+        set_mask_bit(&mut self.bloom.0, low);
+        self.doc_bloom.insert_hash(hash);
+        low
+    }
+
     /// Hash one token once and record it in both bloom filters.
     #[inline]
     fn insert(&mut self, s: &str) -> u32 {
-        let hash = hash_ascii_lower_64(s);
-        set_mask_bit(&mut self.bloom.0, hash as u32);
-        self.doc_bloom.insert_hash(hash);
-        hash as u32
+        self.insert_hash(hash_ascii_lower_64(s))
+    }
+
+    #[inline]
+    fn insert_class_hash(&mut self, hash: u64) {
+        let slot = (self.insert_hash(hash) as usize) & 2047;
+        self.class_freq[slot] = self.class_freq[slot].saturating_add(1);
     }
 
     #[inline]
     fn insert_class(&mut self, class: &str) {
-        let slot = (self.insert(class) as usize) & 2047;
-        self.class_freq[slot] = self.class_freq[slot].saturating_add(1);
+        self.insert_class_hash(hash_ascii_lower_64(class));
     }
 }
 
@@ -320,10 +333,13 @@ impl DocPresence {
     }
 }
 
-#[inline(never)]
-pub fn scan_doc_presence<D: crate::dom::DomView>(dom: &D) -> DocPresence {
+/// String-walking fallback for DOMs that cannot hand out precomputed hashes.
+#[cold]
+fn scan_doc_presence_strings<D: crate::dom::DomView>(
+    dom: &D,
+    scan: &mut PresenceScan,
+) -> (ElementState, bool) {
     let mut state_mask = ElementState::EMPTY;
-    let mut scan = PresenceScan::new();
     let mut bloom_ok = true;
     // Depth-first order keeps the pending stack at tree depth, not tree width.
     let mut stack = Vec::with_capacity(dom.node_count().clamp(8, 256));
@@ -349,6 +365,31 @@ pub fn scan_doc_presence<D: crate::dom::DomView>(dom: &D) -> DocPresence {
             stack.push(child);
         }
     }
+    (state_mask, bloom_ok)
+}
+
+#[inline(never)]
+pub fn scan_doc_presence<D: crate::dom::DomView>(dom: &D) -> DocPresence {
+    let cell = RefCell::new(PresenceScan::new());
+    let state = Cell::new(ElementState::EMPTY);
+    let hashed = dom.scan_presence_hashes(
+        &mut |hash| {
+            cell.borrow_mut().insert_hash(hash);
+        },
+        &mut |hash| {
+            cell.borrow_mut().insert_class_hash(hash);
+        },
+        &mut |value| {
+            state.set(state.get().union(value));
+        },
+    );
+    let mut scan = cell.into_inner();
+    let (state_mask, bloom_ok) = if hashed {
+        (state.get(), true)
+    } else {
+        scan = PresenceScan::new();
+        scan_doc_presence_strings(dom, &mut scan)
+    };
     let bloom = bloom_ok.then_some(scan.bloom);
     let doc_bloom = bloom_ok.then_some(scan.doc_bloom);
     DocPresence {

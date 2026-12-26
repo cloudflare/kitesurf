@@ -228,6 +228,16 @@ pub trait DomView {
     fn for_each_attr_name(&self, _node: NodeId, _visit: impl FnMut(&str)) -> bool {
         false
     }
+    /// Walk the tree handing out precomputed token hashes instead of strings.
+    /// Returns `false` if unsupported, in which case nothing was recorded.
+    fn scan_presence_hashes(
+        &self,
+        _visit_token: &mut dyn FnMut(u64),
+        _visit_class: &mut dyn FnMut(u64),
+        _visit_state: &mut dyn FnMut(ElementState),
+    ) -> bool {
+        false
+    }
     fn element_state(&self, node: NodeId) -> ElementState;
     fn inline_style(&self, node: NodeId) -> Option<&str>;
     fn is_html_document(&self) -> bool {
@@ -320,6 +330,21 @@ fn slot_node(slot: u32) -> Option<NodeId> {
     } else {
         Some(NodeId(slot))
     }
+}
+
+/// Set `id` in the seen bitset; returns true when it was not seen before.
+#[inline]
+fn mark_atom_seen(seen: &mut [u64], id: AtomId) -> bool {
+    let index = id.0 as usize;
+    let Some(word) = seen.get_mut(index >> 6) else {
+        return true;
+    };
+    let mask = 1u64 << (index & 63);
+    if (*word & mask) != 0 {
+        return false;
+    }
+    *word |= mask;
+    true
 }
 
 /// Kind discriminator kept out of the cold data so walks read it inline.
@@ -680,6 +705,51 @@ impl DomView for TestDom {
     }
     fn is_quirks_mode(&self) -> bool {
         self.quirks_mode
+    }
+    fn scan_presence_hashes(
+        &self,
+        visit_token: &mut dyn FnMut(u64),
+        visit_class: &mut dyn FnMut(u64),
+        visit_state: &mut dyn FnMut(ElementState),
+    ) -> bool {
+        // Tags, ids and attribute names are deduplicated so each atom hashes once.
+        let mut seen = vec![0u64; self.atoms.len().div_ceil(64)];
+        // Depth-first order keeps the pending stack at tree depth, not tree width.
+        let mut stack = Vec::with_capacity(self.node_count().clamp(8, 256));
+        stack.push(self.root());
+        while let Some(node) = stack.pop() {
+            let index = node.as_usize();
+            if let Some(hot) = self.hot.get(index).filter(|hot| hot.is_element()) {
+                visit_state(hot.state);
+                if mark_atom_seen(&mut seen, hot.tag_atom) {
+                    visit_token(self.atoms.ci_hash(hot.tag_atom));
+                }
+                if let Some(id) = hot.id_atom {
+                    if mark_atom_seen(&mut seen, id) {
+                        visit_token(self.atoms.ci_hash(id));
+                    }
+                }
+                if let Some(classes) = self.classes.get(index) {
+                    for class in classes {
+                        visit_class(self.atoms.ci_hash(*class));
+                    }
+                }
+                for (name, _) in self.attrs.get(index).map_or(&[][..], |a| a.as_slice()) {
+                    if mark_atom_seen(&mut seen, *name) {
+                        visit_token(self.atoms.ci_hash(*name));
+                    }
+                }
+            }
+            if let Some(links) = self.links.get(index) {
+                if let Some(sibling) = slot_node(links.next_sibling) {
+                    stack.push(sibling);
+                }
+                if let Some(child) = slot_node(links.first_child) {
+                    stack.push(child);
+                }
+            }
+        }
+        true
     }
     fn has_part(&self, node: NodeId, part: &str) -> bool {
         let Some(cold) = self.cold_of(node.as_usize()) else {
