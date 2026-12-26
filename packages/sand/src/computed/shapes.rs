@@ -680,7 +680,7 @@ pub fn parse_position(input: &str, ctx: &EvalContext, limits: &StyleLimits, pool
 #[rustfmt::skip]
 fn parse_at_position(tokens: &[&str], env: &Env, pool: &mut StylePool) -> Option<Option<(LengthPct, LengthPct)>> {
     if tokens.is_empty() { return Some(None); }
-    if !tokens[0].eq_ignore_ascii_case("at") { return None; }
+    if !tokens[0].eq_ignore_ascii_case("at") || tokens.len() == 4 { return None; }
     Some(Some(parse_position_tokens(&tokens[1..], env, pool)?))
 }
 

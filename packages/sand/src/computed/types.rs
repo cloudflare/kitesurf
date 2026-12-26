@@ -225,6 +225,9 @@ pub enum LengthPctAuto {
     MinContent,
     MaxContent,
     FitContent,
+    FitContentLimit(LengthPct),
+    Stretch,
+    Content,
 }
 
 impl FieldOps for LengthPctAuto {
@@ -236,6 +239,7 @@ impl FieldOps for LengthPctAuto {
                 px: canon_f32(px),
                 pct: canon_f32(pct),
             },
+            Self::FitContentLimit(lp) => Self::FitContentLimit(lp.canon_field()),
             other => other,
         }
     }
@@ -243,9 +247,14 @@ impl FieldOps for LengthPctAuto {
         match *self {
             Self::Px(px) | Self::Pct(px) => is_canonical_f32(px),
             Self::Calc { px, pct } => is_canonical_f32(px) && is_canonical_f32(pct),
-            Self::Auto | Self::Expr(_) | Self::MinContent | Self::MaxContent | Self::FitContent => {
-                true
-            }
+            Self::FitContentLimit(lp) => lp.is_canonical(),
+            Self::Auto
+            | Self::Expr(_)
+            | Self::MinContent
+            | Self::MaxContent
+            | Self::FitContent
+            | Self::Stretch
+            | Self::Content => true,
         }
     }
     fn hash_field<H: Hasher>(&self, state: &mut H) {
@@ -262,6 +271,13 @@ impl FieldOps for LengthPctAuto {
             Self::MinContent => (4, 0.0, 0.0),
             Self::MaxContent => (5, 0.0, 0.0),
             Self::FitContent => (6, 0.0, 0.0),
+            Self::FitContentLimit(lp) => {
+                state.write_u8(8);
+                lp.hash_field(state);
+                return;
+            }
+            Self::Stretch => (9, 0.0, 0.0),
+            Self::Content => (10, 0.0, 0.0),
         };
         hash_length(state, tag, px, pct);
     }

@@ -174,6 +174,7 @@ fn map_lpa(value: SAuto) -> WAuto {
         SAuto::MinContent => WAuto::MinContent,
         SAuto::MaxContent => WAuto::MaxContent,
         SAuto::FitContent => WAuto::FitContent,
+        SAuto::FitContentLimit(_) | SAuto::Stretch | SAuto::Content => WAuto::Auto,
         // The oracle diff evaluates sand expressions directly.
         SAuto::Expr(_) => WAuto::Px(0.0),
     }

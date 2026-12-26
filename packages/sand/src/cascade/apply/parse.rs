@@ -1348,6 +1348,31 @@ pub(super) fn parse_length_pct(
     )
 }
 
+fn is_sizing_prop(prop: PropertyId) -> bool {
+    matches!(
+        prop,
+        PropertyId::Width
+            | PropertyId::Height
+            | PropertyId::MinWidth
+            | PropertyId::MinHeight
+            | PropertyId::MaxWidth
+            | PropertyId::MaxHeight
+            | PropertyId::InlineSize
+            | PropertyId::BlockSize
+            | PropertyId::MinInlineSize
+            | PropertyId::MinBlockSize
+            | PropertyId::MaxInlineSize
+            | PropertyId::MaxBlockSize
+            | PropertyId::FlexBasis
+    )
+}
+
+fn strip_ci_func<'a>(s: &'a str, name: &str) -> Option<&'a str> {
+    let rest = s.strip_suffix(')')?;
+    let (head, body) = rest.split_once('(')?;
+    head.eq_ignore_ascii_case(name).then_some(body.trim_ascii())
+}
+
 pub(super) fn parse_length_pct_auto(
     v: &str,
     ctx: &EvalContext,
@@ -1366,11 +1391,21 @@ pub(super) fn parse_length_pct_auto(
             Some(LengthPctAuto::MaxContent)
         } else if trimmed.eq_ignore_ascii_case("fit-content") {
             Some(LengthPctAuto::FitContent)
+        } else if trimmed.eq_ignore_ascii_case("stretch") && is_sizing_prop(prop) {
+            Some(LengthPctAuto::Stretch)
+        } else if trimmed.eq_ignore_ascii_case("content") && prop == PropertyId::FlexBasis {
+            Some(LengthPctAuto::Content)
         } else {
             None
         };
     if let Some(value) = keyword {
         return Some(value);
+    }
+    if is_sizing_prop(prop) {
+        if let Some(inner) = strip_ci_func(trimmed, "fit-content") {
+            let lp = parse_length_pct(inner, ctx, limits, pool, prop)?;
+            return Some(LengthPctAuto::FitContentLimit(lp));
+        }
     }
     let value = parse_length_pct(trimmed, ctx, limits, pool, prop)?;
     Some(match value {

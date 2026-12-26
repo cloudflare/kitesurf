@@ -781,6 +781,9 @@ pub(crate) fn fmt_lpa(pool: &StylePool, value: LengthPctAuto) -> String {
         LengthPctAuto::MinContent => "min-content".to_owned(),
         LengthPctAuto::MaxContent => "max-content".to_owned(),
         LengthPctAuto::FitContent => "fit-content".to_owned(),
+        LengthPctAuto::FitContentLimit(lp) => format!("fit-content({})", fmt_lp(pool, lp)),
+        LengthPctAuto::Stretch => "stretch".to_owned(),
+        LengthPctAuto::Content => "content".to_owned(),
     }
 }
 

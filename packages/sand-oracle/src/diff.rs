@@ -1339,6 +1339,8 @@ fn sa(v: LengthPctAuto, pool: &StylePool) -> Len {
         LengthPctAuto::MinContent => Len::MIN,
         LengthPctAuto::MaxContent => Len::MAX,
         LengthPctAuto::FitContent => Len::FIT,
+        LengthPctAuto::FitContentLimit(_) | LengthPctAuto::Content => Len::AUTO,
+        LengthPctAuto::Stretch => Len::BAD,
     }
 }
 
