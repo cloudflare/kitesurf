@@ -263,3 +263,73 @@ fn index_conversions_that_change_length_use_generic_paths() {
         assert_eq!(eval(&call), expected, "{name}: {source}");
     }
 }
+
+#[test]
+fn to_locale_string_breaks_cycles_like_chrome() {
+    let rows: &[(&str, &str)] = &[
+        ("var a = [1]; a.push(a); return a.toLocaleString()", "1,"),
+        ("var a = []; a.push(a); return a.toLocaleString()", ""),
+        (
+            "var a = [1]; a.push(a, a, 2); return a.toLocaleString()",
+            "1,,,2",
+        ),
+        (
+            "var a = [1], b = [2, a]; a.push(b); return a.toLocaleString()",
+            "1,2,",
+        ),
+        ("var x = [1, 2]; return [x, x].toLocaleString()", "1,2,1,2"),
+        (
+            "var o = { length: 2, 0: 1, toLocaleString: Array.prototype.toLocaleString }; \
+             o[1] = o; return o.toLocaleString()",
+            "1,",
+        ),
+        (
+            "var a = [1]; \
+             a.push({ toLocaleString: function() { return '<' + a.toLocaleString() + '>'; } }); \
+             return a.toLocaleString()",
+            "1,<>",
+        ),
+        (
+            "var fail = true; \
+             var a = [1, { toLocaleString: function() { \
+               if (fail) throw new Error('boom'); return 'ok'; \
+             } }]; \
+             try { a.toLocaleString(); } catch (e) {} \
+             fail = false; return a.toLocaleString()",
+            "1,ok",
+        ),
+        (
+            "var reads = 0; \
+             var o = { get length() { reads++; return 2; }, 0: 1, \
+                       toLocaleString: Array.prototype.toLocaleString }; \
+             o[1] = o; return o.toLocaleString() + '#' + reads",
+            "1,#2",
+        ),
+        (
+            "var first = true; \
+             var o = { get length() { if (!first) throw new RangeError('len'); \
+                                      first = false; return 1; }, \
+                       0: { toLocaleString: function() { return o.toLocaleString(); } }, \
+                       toLocaleString: Array.prototype.toLocaleString }; \
+             try { o.toLocaleString(); return 'ok'; } catch (e) { return e.name + ':' + e.message; }",
+            "RangeError:len",
+        ),
+        (
+            "var a = [1]; var p = new Proxy(a, {}); a.push(p); var r1 = p.toLocaleString(); \
+             var b = [1]; var q = new Proxy(b, {}); b.push(b); \
+             return r1 + '|' + q.toLocaleString()",
+            "1,|1,1,",
+        ),
+        (
+            "var chain = []; \
+             for (var i = 0; i < 6; i++) chain.push([i]); \
+             for (var i = 0; i < 6; i++) chain[i].push(chain[(i + 1) % 6]); \
+             return chain[0].toLocaleString() + '|' + chain[0].toLocaleString()",
+            "0,1,2,3,4,5,|0,1,2,3,4,5,",
+        ),
+    ];
+    for (source, expected) in rows {
+        let call = format!("(function(){{{source}}})()");
+        assert_eq!(eval(&call), *expected, "{source}");
+    }
+}
