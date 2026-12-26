@@ -62,6 +62,7 @@ pub(crate) fn lookup<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> Option<
     table.get(at?)
 }
 
+#[inline(always)]
 pub(crate) fn map_get(vm: &mut Vm, payload: u32, key: Value) -> Value {
     let (arena, strings, bigints) = <(Value, Value) as Entry>::split_mut(&mut vm.heap);
     let Some(table) = arena.get_raw(payload) else {
@@ -93,6 +94,7 @@ fn map_get_scan(
     }
 }
 
+#[inline(always)]
 fn has_in<E: Entry>(vm: &mut Vm, payload: u32, key: Value) -> bool {
     let (arena, strings, bigints) = E::split_mut(&mut vm.heap);
     let Some(table) = arena.get_raw(payload) else {
@@ -122,10 +124,12 @@ fn scan_has<E: Entry>(
         .is_some()
 }
 
+#[inline(always)]
 pub(crate) fn map_has(vm: &mut Vm, payload: u32, key: Value) -> bool {
     has_in::<(Value, Value)>(vm, payload, key)
 }
 
+#[inline(always)]
 pub(crate) fn set_has(vm: &mut Vm, payload: u32, key: Value) -> bool {
     has_in::<Value>(vm, payload, key)
 }
