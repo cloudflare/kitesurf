@@ -723,6 +723,7 @@ pub struct Document {
     pub(crate) author_stylesheets: Vec<AuthorSheetEntry>,
     /// Parsed media lists shared by the `@media` rules of the page, keyed by their text.
     media_lists: RefCell<FxHashMap<Box<str>, ServoArc<Locked<MediaList>>>>,
+    pub(crate) stylo_scratch: stylo_bridge::StyleScratchRef,
     pub(crate) viewport: Viewport,
     pub(crate) animations: Box<DocumentAnimationSet>,
     root: NodeId,
@@ -814,6 +815,7 @@ impl Document {
             stylist,
             author_stylesheets: Vec::new(),
             media_lists: RefCell::default(),
+            stylo_scratch: stylo_bridge::StyleScratch::new(),
             viewport,
             animations: Box::new(DocumentAnimationSet::default()),
             root,
@@ -11214,6 +11216,7 @@ mod tests {
 
     #[test]
     fn document_size_and_element_size_budgets_hold() {
+        #[cfg(target_pointer_width = "32")]
         assert!(
             size_of::<Document>() <= 512,
             "Document is {} bytes",

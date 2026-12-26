@@ -4,7 +4,7 @@
 
 //! Stylo 0.25 DOM bridge, single-threaded style resolution, and selector queries.
 
-#![allow(unsafe_code)]
+#![deny(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
 use std::fmt;
@@ -96,11 +96,6 @@ static NS_ALL: [M5Namespace; 7] = [
 ];
 
 thread_local! {
-    static HINT_BLOCKS: RefCell<Vec<ServoArc<Locked<PropertyDeclarationBlock>>>> =
-        const { RefCell::new(Vec::new()) };
-    static HINT_CACHE: RefCell<FxHashMap<Box<str>, (usize, bool)>> =
-        RefCell::new(FxHashMap::default());
-    static STYLE_PASS_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static LAST_LANG_CACHE: Cell<Option<(NodeId, Option<crate::text_buf::InternedStr>)>> =
         const { Cell::new(None) };
     static PART_COLLECTION_DEPTH: Cell<u32> = const { Cell::new(0) };
@@ -122,12 +117,36 @@ thread_local! {
         RefCell::new(FxHashMap::default());
     static AUTO_DIR_STACK: Cell<Vec<AutoFrame>> = const { Cell::new(Vec::new()) };
     static AUTO_DIR_CACHING: Cell<bool> = const { Cell::new(false) };
-    /// What the slots took that were asked for since the guard was made. There is none outside of
-    /// `handle_snapshots`, as the slots can take other nodes by then.
-    static SLOTTED_NODES: RefCell<Option<SlottedNodes>> = const { RefCell::new(None) };
 }
 
 type SlottedNodes = FxHashMap<NodeId, Box<[WaveNode<'static>]>>;
+
+/// Per-document style-pass scratch: parsed hint blocks, their cache, and slotted nodes.
+pub(crate) struct StyleScratch {
+    hint_blocks: RefCell<Vec<ServoArc<Locked<PropertyDeclarationBlock>>>>,
+    hint_cache: RefCell<FxHashMap<Box<str>, (usize, bool)>>,
+    active: Cell<bool>,
+    slotted: RefCell<Option<SlottedNodes>>,
+}
+
+/// Shared handle to a document's style scratch, cloned by pass guards.
+pub(crate) type StyleScratchRef = std::rc::Rc<StyleScratch>;
+
+impl StyleScratch {
+    /// Create empty scratch storage for a document.
+    pub(crate) fn new() -> StyleScratchRef {
+        std::rc::Rc::new(Self {
+            hint_blocks: RefCell::new(Vec::new()),
+            hint_cache: RefCell::new(FxHashMap::default()),
+            active: Cell::new(false),
+            slotted: RefCell::new(None),
+        })
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.get()
+    }
+}
 
 #[cfg(test)]
 thread_local! {
@@ -192,53 +211,48 @@ fn parse_exportparts(attr: &str) -> impl Iterator<Item = (&str, &str)> {
     })
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 thread_local! {
-    static CURRENT_DOC: Cell<*const Document> = const { Cell::new(std::ptr::null()) };
+    static CURRENT_DOC: Cell<Option<NonNull<Document>>> = const { Cell::new(None) };
 }
 
-#[cfg(target_arch = "wasm32")]
-static CURRENT_DOC: std::sync::atomic::AtomicPtr<Document> =
-    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
-
-#[cfg(target_arch = "wasm32")]
-#[inline]
-fn current_doc_ptr() -> *const Document {
-    CURRENT_DOC.load(std::sync::atomic::Ordering::Relaxed)
+#[inline(always)]
+fn current_doc_ptr() -> Option<NonNull<Document>> {
+    CURRENT_DOC.with(Cell::get)
 }
 
-#[cfg(target_arch = "wasm32")]
-#[inline]
-fn set_current_doc_ptr(ptr: *const Document) -> *const Document {
-    CURRENT_DOC.swap(ptr.cast_mut(), std::sync::atomic::Ordering::Relaxed)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[inline]
-fn current_doc_ptr() -> *const Document {
-    CURRENT_DOC.with(|cell| cell.get())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[inline]
-fn set_current_doc_ptr(ptr: *const Document) -> *const Document {
+#[inline(always)]
+fn replace_current_doc(ptr: Option<NonNull<Document>>) -> Option<NonNull<Document>> {
     CURRENT_DOC.with(|cell| cell.replace(ptr))
 }
 
+/// Raw mutable view of the pinned document for Stylo's interior-mutating traits.
+#[inline(always)]
+fn current_doc_mut() -> *mut Document {
+    current_doc_ptr()
+        .expect("WaveNode used without a DocGuard")
+        .as_ptr()
+}
+
 /// Restores the previous thread-local current document on drop.
-pub struct DocGuard(*const Document);
+pub struct DocGuard {
+    previous: Option<NonNull<Document>>,
+    _not_send: PhantomData<*mut ()>,
+}
 
 impl DocGuard {
     /// Bind `doc` as the current document for the lifetime of this guard.
     pub fn set(doc: &Document) -> Self {
-        let previous = set_current_doc_ptr(doc as *const Document);
-        Self(previous)
+        let previous = replace_current_doc(Some(NonNull::from(doc)));
+        Self {
+            previous,
+            _not_send: PhantomData,
+        }
     }
 }
 
 impl Drop for DocGuard {
     fn drop(&mut self) {
-        set_current_doc_ptr(self.0);
+        replace_current_doc(self.previous);
     }
 }
 
@@ -420,11 +434,12 @@ impl<'a> WaveNode<'a> {
     }
 
     #[inline(always)]
+    #[allow(unsafe_code)]
     fn doc(&self) -> &'a Document {
-        let ptr = current_doc_ptr();
-        // SAFETY: public entry points pin the document in CURRENT_DOC for the
-        // whole call and WaveNode handles never escape that call.
-        unsafe { &*ptr }
+        let ptr = current_doc_ptr().expect("WaveNode used without a DocGuard");
+        // SAFETY: DocGuard pins the document for the whole call and handles never
+        // escape that call, so the pointer is live for the returned lifetime.
+        unsafe { ptr.as_ref() }
     }
 
     /// Return this handle's node identifier.
@@ -438,9 +453,11 @@ impl<'a> WaveNode<'a> {
         self.doc().element(self.node_id())
     }
 
+    #[allow(unsafe_code)]
     fn or_selector_flags(&self, flags: ElementSelectorFlags) {
-        let ptr = self.doc() as *const Document as *mut Document;
-        // SAFETY: single-threaded style matching or invalidation owns the document.
+        let ptr = current_doc_mut();
+        // SAFETY: single-threaded style matching owns the pinned document and
+        // the write only sets selector flags on one node.
         unsafe {
             if let Some(el) = (*ptr).element_mut(self.node_id()) {
                 el.or_selector_flags(flags);
@@ -457,9 +474,11 @@ impl<'a> WaveNode<'a> {
         }
     }
 
+    #[allow(unsafe_code)]
     pub(crate) fn mark_ancestors_dirty(&self) {
-        let ptr = self.doc() as *const Document as *mut Document;
-        // SAFETY: single-threaded invalidation owns the document.
+        let ptr = current_doc_mut();
+        // SAFETY: single-threaded invalidation owns the pinned document and
+        // only descendant-dirty bits are set.
         unsafe {
             let mut current = crate::flat_tree::flat_parent(&*ptr, self.node_id());
             while let Some(id) = current {
@@ -496,7 +515,7 @@ impl<'a> WaveNode<'a> {
 
     fn element_lang(&self) -> Option<&'a str> {
         let doc = self.doc();
-        if STYLE_PASS_ACTIVE.get() {
+        if doc.stylo_scratch.is_active() {
             if let Some((id, cached)) = LAST_LANG_CACHE.get() {
                 if id == self.id {
                     return cached.map(|value| doc.strings.get(value));
@@ -504,7 +523,7 @@ impl<'a> WaveNode<'a> {
             }
         }
         let found = element_lang_interned(doc, self.id);
-        if STYLE_PASS_ACTIVE.get() {
+        if doc.stylo_scratch.is_active() {
             LAST_LANG_CACHE.set(Some((self.id, found)));
         }
         found.map(|value| doc.strings.get(value))
@@ -710,18 +729,19 @@ impl Drop for AutoDirCacheGuard {
     }
 }
 
-struct SlottedNodesGuard;
+struct SlottedNodesGuard(StyleScratchRef);
 
 impl SlottedNodesGuard {
-    fn enter() -> Self {
-        SLOTTED_NODES.set(Some(FxHashMap::default()));
-        Self
+    fn enter(scratch: &StyleScratchRef) -> Self {
+        let scratch = scratch.clone();
+        *scratch.slotted.borrow_mut() = Some(FxHashMap::default());
+        Self(scratch)
     }
 }
 
 impl Drop for SlottedNodesGuard {
     fn drop(&mut self) {
-        SLOTTED_NODES.set(None);
+        self.0.slotted.borrow_mut().take();
     }
 }
 
@@ -1084,22 +1104,23 @@ fn element_namespace(el: &ElementData) -> &M5Namespace {
     namespace_atom(el.ns)
 }
 
-struct HintCacheGuard;
+struct HintCacheGuard(StyleScratchRef);
 
 impl HintCacheGuard {
-    fn enter() -> Self {
-        HINT_BLOCKS.with(|blocks| blocks.borrow_mut().clear());
-        HINT_CACHE.with(|cache| cache.borrow_mut().clear());
+    fn enter(scratch: &StyleScratchRef) -> Self {
+        let scratch = scratch.clone();
+        scratch.hint_blocks.borrow_mut().clear();
+        scratch.hint_cache.borrow_mut().clear();
         LAST_LANG_CACHE.set(None);
-        STYLE_PASS_ACTIVE.set(true);
-        Self
+        scratch.active.set(true);
+        Self(scratch)
     }
 }
 
 impl Drop for HintCacheGuard {
     fn drop(&mut self) {
-        STYLE_PASS_ACTIVE.set(false);
-        HINT_CACHE.take();
+        self.0.active.set(false);
+        self.0.hint_cache.borrow_mut().clear();
     }
 }
 
@@ -1108,9 +1129,10 @@ fn cached_style_block(
     doc: &Document,
     css: &str,
 ) -> (ServoArc<Locked<PropertyDeclarationBlock>>, bool) {
-    if STYLE_PASS_ACTIVE.get() {
-        if let Some((index, empty)) = HINT_CACHE.with(|cache| cache.borrow().get(css).copied()) {
-            if let Some(arc) = HINT_BLOCKS.with(|blocks| blocks.borrow().get(index).cloned()) {
+    let scratch = &doc.stylo_scratch;
+    if scratch.is_active() {
+        if let Some((index, empty)) = scratch.hint_cache.borrow().get(css).copied() {
+            if let Some(arc) = scratch.hint_blocks.borrow().get(index).cloned() {
                 return (arc, empty);
             }
         }
@@ -1124,19 +1146,23 @@ fn cached_style_block(
     );
     let empty = block.is_empty();
     let arc = ServoArc::new(doc.shared_lock.wrap(block));
-    if STYLE_PASS_ACTIVE.get() {
-        let index = HINT_BLOCKS.with(|blocks| {
-            let mut blocks = blocks.borrow_mut();
+    if scratch.is_active() {
+        let index = {
+            let mut blocks = scratch.hint_blocks.borrow_mut();
             let index = blocks.len();
             blocks.push(arc.clone());
             index
-        });
-        HINT_CACHE.with(|cache| cache.borrow_mut().insert(Box::from(css), (index, empty)));
+        };
+        scratch
+            .hint_cache
+            .borrow_mut()
+            .insert(Box::from(css), (index, empty));
     }
     (arc, empty)
 }
 
-fn push_hint_block<'a, V>(doc: &Document, css: &str, hints: &mut V)
+#[allow(unsafe_code)]
+fn push_hint_block<'a, V>(doc: &'a Document, css: &str, hints: &mut V)
 where
     V: Push<ApplicableDeclarationBlock<'a>>,
 {
@@ -1144,13 +1170,14 @@ where
     if empty {
         return;
     }
-    if !STYLE_PASS_ACTIVE.get() {
-        HINT_BLOCKS.with(|blocks| blocks.borrow_mut().push(arc.clone()));
+    let scratch = &doc.stylo_scratch;
+    if !scratch.is_active() {
+        scratch.hint_blocks.borrow_mut().push(arc.clone());
     }
     let ptr: *const Locked<PropertyDeclarationBlock> = &*arc;
-    // SAFETY: HINT_BLOCKS owns an Arc until the next resolve_styles, which takes
-    // &mut Document and so cannot overlap a live ApplicableDeclarationBlock.
-    let borrow = unsafe { ArcBorrow::from_ref(&*ptr) };
+    // SAFETY: the document scratch owns an Arc clone until the next pass takes
+    // &mut Document or the document drops, both of which outlive 'a.
+    let borrow: ArcBorrow<'a, _> = unsafe { ArcBorrow::from_ref(&*ptr) };
     hints.push(ApplicableDeclarationBlock::from_declarations(
         StyleSourceBorrow::from_declarations(borrow),
         CascadeLevel::new(CascadeOrigin::PresHints),
@@ -1597,15 +1624,21 @@ impl<'doc> TElement for WaveNode<'doc> {
         let next = doc.links(self.node_id()).and_then(|links| links.first_child());
         LayoutIterator(TraversalChildren { doc, next, assigned: None })
     }
+    #[allow(unsafe_code)]
     fn slotted_nodes(&self) -> &[Self::ConcreteNode] {
-        let Some(assigned) = self.doc().slot_assignments.get(&self.node_id()) else { return &[] };
-        let nodes = SLOTTED_NODES.with_borrow_mut(|kept| {
-            let entry = kept.as_mut()?.entry(self.node_id());
-            let nodes = entry.or_insert_with(|| assigned.iter().map(|&id| handle(id)).collect());
-            Some(std::ptr::from_ref::<[WaveNode<'static>]>(nodes))
-        });
+        let doc = self.doc();
+        let Some(assigned) = doc.slot_assignments.get(&self.node_id()) else { return &[] };
+        let nodes = {
+            let mut kept = doc.stylo_scratch.slotted.borrow_mut();
+            kept.as_mut().map(|kept| {
+                let entry = kept.entry(self.node_id());
+                let nodes = entry.or_insert_with(|| assigned.iter().map(|&id| handle(id)).collect());
+                std::ptr::from_ref::<[WaveNode<'static>]>(nodes)
+            })
+        };
         let Some(nodes) = nodes else { return &[] };
-        // SAFETY: the box stays until the guard drops, and that outlives the pass which asks.
+        // SAFETY: the box lives in the document scratch until the guard drops,
+        // and WaveNode stores only a NodeId, so the slice outlives &self.
         unsafe { &*nodes }
     }
     fn for_each_traversal_child_element<F>(&self, mut f: F)
@@ -1800,23 +1833,29 @@ impl<'doc> TElement for WaveNode<'doc> {
     fn handled_snapshot(&self) -> bool {
         self.links().is_some_and(|links| links.flags & crate::NODE_HANDLED_SNAPSHOT != 0)
     }
+    #[allow(unsafe_code)]
     unsafe fn set_handled_snapshot(&self) {
-        let ptr = self.doc() as *const Document as *mut Document;
-        // SAFETY: single-threaded style invalidation owns the document.
+        let ptr = current_doc_mut();
+        // SAFETY: single-threaded style invalidation owns the pinned document
+        // and only the snapshot-handled bit changes.
         unsafe {
             if let Some(links) = (*ptr).links_mut(self.node_id()) {
                 links.flags |= crate::NODE_HANDLED_SNAPSHOT;
             }
         }
     }
+    #[allow(unsafe_code)]
     unsafe fn set_dirty_descendants(&self) {
-        let ptr = self.doc() as *const Document as *mut Document;
-        // SAFETY: single-threaded style invalidation owns the document.
+        let ptr = current_doc_mut();
+        // SAFETY: single-threaded style invalidation owns the pinned document
+        // and only descendant-dirty bits change.
         unsafe { (*ptr).flag_style_dirty_descendants(self.node_id()) };
     }
+    #[allow(unsafe_code)]
     unsafe fn unset_dirty_descendants(&self) {
-        let ptr = self.doc() as *const Document as *mut Document;
-        // SAFETY: single-threaded style invalidation owns the document.
+        let ptr = current_doc_mut();
+        // SAFETY: single-threaded style invalidation owns the pinned document
+        // and only the descendant-dirty bit changes.
         unsafe {
             if let Some(links) = (*ptr).links_mut(self.node_id()) {
                 links.flags &= !NODE_STYLE_DESCENDANT_DIRTY;
@@ -1825,9 +1864,12 @@ impl<'doc> TElement for WaveNode<'doc> {
     }
     fn store_children_to_process(&self, _n: isize) {}
     fn did_process_child(&self) -> isize { 0 }
-    #[inline] unsafe fn ensure_data(&self) -> ElementDataMut<'_> {
+    #[inline]
+    #[allow(unsafe_code)]
+    unsafe fn ensure_data(&self) -> ElementDataMut<'_> {
         self.element().expect("ensure_data on non-element").stylo_data.borrow_mut()
     }
+    #[allow(unsafe_code)]
     unsafe fn clear_data(&self) {
         if let Some(el) = self.element() {
             *el.stylo_data.borrow_mut() = style::data::ElementData::default();
@@ -1854,9 +1896,10 @@ impl<'doc> TElement for WaveNode<'doc> {
     #[inline(always)] fn may_have_animations(&self) -> bool {
         self.element().is_some_and(|el| el.may_have_animations())
     }
+    #[allow(unsafe_code)]
     fn set_may_have_animations(&self) {
-        let ptr = self.doc() as *const Document as *mut Document;
-        // SAFETY: the single-threaded style traversal owns the document; the
+        let ptr = current_doc_mut();
+        // SAFETY: the single-threaded traversal owns the pinned document; the
         // flag only flips once and never changes tree shape.
         unsafe {
             if let Some(el) = (*ptr).element_mut(self.node_id()) {
@@ -2142,6 +2185,7 @@ struct RecalcStyle<'a> {
 }
 
 impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
+    #[allow(unsafe_code)]
     fn process_preorder<F: FnMut(WaveNode<'a>)>(
         &self,
         context: &mut style::context::StyleContext<WaveNode<'a>>,
@@ -2341,8 +2385,8 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
 
 /// Find what the changed elements restyle before the traversal starts. That goes from slot to slot,
 /// so by the time it meets a change it may be past the slot of a sibling that depends on it.
-fn handle_snapshots(shared: &SharedStyleContext<'_>) {
-    let _guard = SlottedNodesGuard::enter();
+fn handle_snapshots(shared: &SharedStyleContext<'_>, doc: &Document) {
+    let _guard = SlottedNodesGuard::enter(&doc.stylo_scratch);
     let mut caches = SelectorCaches::default();
     for opaque in shared.snapshot_map.keys() {
         let id = u32::try_from(opaque.id()).ok().and_then(NodeId::from_raw);
@@ -2536,7 +2580,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     init_extra_style_prefs();
     let _thread_guard = ThreadStateGuard::enter_layout();
     let _auto_dir_guard = AutoDirCacheGuard::enter();
-    let _hint_cache_guard = HintCacheGuard::enter();
+    let _hint_cache_guard = HintCacheGuard::enter(&doc.stylo_scratch);
     RESTYLED_LAYOUT_DIRTY.with(|dirty| dirty.borrow_mut().clear());
     REPLACED_STYLES.with(|styles| styles.borrow_mut().clear());
     LAST_INDEXES.with_borrow_mut(Vec::clear);
@@ -2703,7 +2747,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
             registered_speculative_painters: &NO_PAINTERS,
         };
         if doc_ref.has_shadow_roots() {
-            handle_snapshots(&shared);
+            handle_snapshots(&shared, doc_ref);
         }
         let recalc = RecalcStyle {
             shared,
@@ -5904,5 +5948,87 @@ mod tests {
                 .intersects(WillChangeBits::CONTAIN),
             "will-change contain missing"
         );
+    }
+
+    #[test]
+    fn style_scratch_is_per_document_and_resets_between_passes() {
+        let mut a =
+            Document::from_html("<!doctype html><body><font id=h color=red>x</font></body>");
+        let mut b =
+            Document::from_html("<!doctype html><body><font id=h color=blue>y</font></body>");
+        let ha = a.get_element_by_id("h").expect("a hint");
+        let hb = b.get_element_by_id("h").expect("b hint");
+        a.resolve_styles();
+        assert_eq!(
+            *computed_style(&a, ha).expect("a style").get_color(),
+            AbsoluteColor::srgb_legacy(255, 0, 0, 1.0)
+        );
+        let a_blocks = a.stylo_scratch.hint_blocks.borrow().len();
+        assert!(
+            a_blocks > 0,
+            "hint block was not cached in document scratch"
+        );
+        assert!(b.stylo_scratch.hint_blocks.borrow().is_empty());
+        assert!(!a.stylo_scratch.active.get());
+        assert!(a.stylo_scratch.hint_cache.borrow().is_empty());
+        b.resolve_styles();
+        assert_eq!(
+            *computed_style(&b, hb).expect("b style").get_color(),
+            AbsoluteColor::srgb_legacy(0, 0, 255, 1.0)
+        );
+        assert!(b.stylo_scratch.hint_blocks.borrow().len() > 0);
+        assert_eq!(a.stylo_scratch.hint_blocks.borrow().len(), a_blocks);
+        a.resolve_styles();
+        assert_eq!(
+            *computed_style(&a, ha).expect("a restyle").get_color(),
+            AbsoluteColor::srgb_legacy(255, 0, 0, 1.0)
+        );
+        drop(a);
+        b.resolve_styles();
+        assert_eq!(
+            *computed_style(&b, hb)
+                .expect("b style after a drop")
+                .get_color(),
+            AbsoluteColor::srgb_legacy(0, 0, 255, 1.0)
+        );
+    }
+
+    #[test]
+    fn doc_guard_restores_nested_documents_and_clears_on_drop() {
+        assert!(super::current_doc_ptr().is_none());
+        let a = Document::new();
+        let b = Document::new();
+        let pa = &a as *const Document;
+        let pb = &b as *const Document;
+        {
+            let _ga = super::DocGuard::set(&a);
+            assert!(std::ptr::eq(
+                pa,
+                super::current_doc_ptr().expect("a pinned").as_ptr() as *const Document
+            ));
+            {
+                let _gb = super::DocGuard::set(&b);
+                assert!(std::ptr::eq(
+                    pb,
+                    super::current_doc_ptr().expect("b pinned").as_ptr() as *const Document
+                ));
+            }
+            assert!(std::ptr::eq(
+                pa,
+                super::current_doc_ptr().expect("a restored").as_ptr() as *const Document
+            ));
+        }
+        assert!(super::current_doc_ptr().is_none());
+    }
+
+    #[test]
+    fn wave_node_without_guard_panics_instead_of_dereferencing_stale_pointer() {
+        let doc = Document::new();
+        let node = super::handle(doc.root());
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = node.doc();
+        }));
+        assert!(result.is_err(), "missing DocGuard must fail closed");
+        assert!(super::current_doc_ptr().is_none());
     }
 }
