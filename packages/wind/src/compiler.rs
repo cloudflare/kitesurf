@@ -20,7 +20,7 @@ pub mod lazy;
 pub mod lazy_store;
 pub(crate) mod lazy_table;
 mod lazy_snapshot;
-mod local_facts;
+pub(crate) mod analyze;
 mod module;
 mod operand_order;
 mod pattern;

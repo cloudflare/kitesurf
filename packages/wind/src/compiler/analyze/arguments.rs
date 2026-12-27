@@ -5,8 +5,8 @@
 //! Decides how a function gets its `arguments`: from its registers, as an object, or as an object
 //! that shares its elements with the parameters.
 
-use super::ParamPlan;
-use super::ast_scan::{AstScan, walk_class, walk_expr, walk_function, walk_stmt};
+use crate::compiler::function::ParamPlan;
+use super::walk::{AstScan, scan_class, scan_expr, scan_function, scan_stmt};
 use crate::atom::Atom;
 use crate::compiler::emit::Compiler;
 use crate::compiler::expr::unwrap_paren;
@@ -15,7 +15,7 @@ use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ArgumentsUse {
+pub(crate) enum ArgumentsUse {
     /// Something may change a parameter, change the object, or keep it. A sloppy function has to
     /// connect the two.
     Mapped,
@@ -32,7 +32,7 @@ pub(super) enum ArgumentsUse {
 }
 
 impl Compiler<'_> {
-    pub(super) fn arguments_use(
+    pub(crate) fn arguments_use(
         &mut self,
         fn_id: FnId,
         plans: &[ParamPlan],
@@ -73,7 +73,7 @@ impl Compiler<'_> {
 
     /// Returns the `CreateArguments` payload of a mapped object, `(const_index << 1) | 1`, or 0
     /// when there is no parameter to map.
-    pub(super) fn arguments_map_payload(&mut self, plans: &[ParamPlan]) -> Result<u32, JsError> {
+    pub(crate) fn arguments_map_payload(&mut self, plans: &[ParamPlan]) -> Result<u32, JsError> {
         let params = simple_names(self.arena, plans).unwrap_or_default();
         let mut units: Vec<u16> = Vec::with_capacity(params.len());
         for (index, atom) in params.iter().enumerate() {
@@ -138,7 +138,7 @@ impl Scan<'_, '_> {
             self.declared_args = true;
         }
         let arena = self.arena;
-        walk_function(&mut self, arena, func, true)?;
+        scan_function(&mut self, arena, func, true)?;
         if !self.unsafe_args && !self.declared_args && !self.read && !self.applied {
             if self.length_read && !self.indexed_read && !self.iterated {
                 return Ok(ArgumentsUse::LengthOnly);
@@ -279,12 +279,12 @@ impl<'a, 'b> AstScan for Scan<'a, 'b> {
 
     fn expr(&mut self, id: ExprId, ctx: bool, write: bool) -> Result<(), JsError> {
         let arena = self.arena;
-        walk_expr(self, arena, id, ctx, write)
+        scan_expr(self, arena, id, ctx, write)
     }
 
     fn stmt(&mut self, id: StmtId, ctx: bool) -> Result<(), JsError> {
         let arena = self.arena;
-        walk_stmt(self, arena, id, ctx)
+        scan_stmt(self, arena, id, ctx)
     }
 
     fn nested_function(&mut self, id: FnId, ctx: bool) -> Result<(), JsError> {
@@ -295,14 +295,14 @@ impl<'a, 'b> AstScan for Scan<'a, 'b> {
         };
         let nested_visible = ctx && func.is_arrow;
         self.nested += 1;
-        walk_function(self, arena, func, nested_visible)?;
+        scan_function(self, arena, func, nested_visible)?;
         self.nested -= 1;
         Ok(())
     }
 
     fn class(&mut self, id: ClassId, ctx: bool) -> Result<(), JsError> {
         let arena = self.arena;
-        walk_class(self, arena, id, ctx)
+        scan_class(self, arena, id, ctx)
     }
 
     fn declare_ident(&mut self, atom: Atom, ctx: bool) {

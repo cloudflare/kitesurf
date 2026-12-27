@@ -27,24 +27,18 @@ mod direct_eval;
 #[path = "func_params.rs"]
 mod func_params;
 
-#[path = "ast_scan.rs"]
-mod ast_scan;
-#[path = "arguments_map.rs"]
-mod arguments_map;
-#[path = "rest_use.rs"]
-mod rest_use;
 mod calls;
 
-use arguments_map::ArgumentsUse;
+use crate::compiler::analyze::{ArgumentsUse, analyze_function};
 use crate::vm::arguments::RESTRICTED_CALLEE;
 
-struct ParamPlan {
-    slot: u8,
-    pat: PatId,
-    kind: ParamKind,
+pub(crate) struct ParamPlan {
+    pub(crate) slot: u8,
+    pub(crate) pat: PatId,
+    pub(crate) kind: ParamKind,
 }
 
-enum ParamKind {
+pub(crate) enum ParamKind {
     Simple,
     Default(ExprId),
     Rest(u16),
@@ -478,7 +472,9 @@ impl<'a> Compiler<'a> {
             }
         }
         let arguments_use = match h.uses_arguments {
-            true => self.arguments_use(fn_id, &plans)?,
+            true => analyze_function(self, fn_id, Some(&plans[..]), None)?
+                .arguments
+                .unwrap_or(ArgumentsUse::Object),
             false => ArgumentsUse::Object,
         };
         let kept_arguments = match arguments_use {

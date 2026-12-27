@@ -7,7 +7,7 @@
 
 use super::{LexDecl, RefTracker, expr_references_any};
 use crate::atom::Atom;
-use crate::compiler::scope::analysis::visit_expr;
+use crate::compiler::analyze::walk::visit_expr;
 use crate::parser::ast::*;
 
 /// Each name of a pattern with the position from which every reference finds its value.

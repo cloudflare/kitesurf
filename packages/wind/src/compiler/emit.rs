@@ -17,7 +17,7 @@ use crate::branchless::branchless_lower_bound;
 use crate::compiler::buffers::BufferPool;
 use crate::compiler::bytecode::*;
 use crate::compiler::bytecode::entry;
-use crate::compiler::scope::analysis::Facts;
+use crate::compiler::analyze::walk::Facts;
 use crate::compiler::scope::{Binding, BindingKind, ScopeFrame, UpvalueCache};
 use crate::parser::PError as JsError;
 use crate::error::{ErrorKind, Span};
@@ -150,7 +150,7 @@ pub(crate) struct FuncCtx {
     pub max_regs: u16,
     pub scopes: Vec<ScopeFrame>,
     pub func_scope: usize,
-    pub locals: crate::compiler::local_facts::LocalFacts,
+    pub locals: crate::compiler::analyze::value_facts::LocalFacts,
     pub name: Atom,
     pub flags: u16,
     pub scan_bits: u8,

@@ -8,7 +8,7 @@
 use super::{LValue, binary_const_op, unwrap_paren};
 use crate::compiler::bytecode::{CompareTest, ElemIndex, ExtOp, Opcode, WrapOperand};
 use crate::compiler::emit::Compiler;
-use crate::compiler::local_facts::Kind;
+use crate::compiler::analyze::value_facts::Kind;
 use crate::compiler::scope::{Resolved, expr_references_any};
 use crate::error::Span;
 use crate::parser::PError as JsError;

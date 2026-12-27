@@ -14,7 +14,7 @@ use smallvec::SmallVec;
 
 use crate::small_map::SmallMap;
 
-use super::analysis::{BodyScanner, SMALL_TRACKER, Visit, visit_expr};
+use crate::compiler::analyze::walk::{BodyScanner, SMALL_TRACKER, Visit, visit_expr};
 use super::{BindingKind, LexDecl};
 use crate::atom::Atom;
 use crate::parser::ast::visit::AstVisitor;

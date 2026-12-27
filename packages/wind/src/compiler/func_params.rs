@@ -316,9 +316,12 @@ impl<'a> Compiler<'a> {
         if func.name == Some(rest_atom) {
             return Ok(());
         }
-        match self.rest_param_use(fn_id, rest_atom) {
-            super::rest_use::RestUse::Array => Ok(()),
-            super::rest_use::RestUse::LengthOnly => {
+        match crate::compiler::analyze::analyze_function(self, fn_id, None, Some(rest_atom))?
+            .rest
+            .unwrap_or(crate::compiler::analyze::RestUse::Array)
+        {
+            crate::compiler::analyze::RestUse::Array => Ok(()),
+            crate::compiler::analyze::RestUse::LengthOnly => {
                 self.ctx_mut().virtual_rest = Some(VirtualRest {
                     atom: rest_atom,
                     leading: leading as u8,
@@ -327,7 +330,7 @@ impl<'a> Compiler<'a> {
                 });
                 Ok(())
             }
-            super::rest_use::RestUse::Kept => {
+            crate::compiler::analyze::RestUse::Kept => {
                 self.alloc_hidden_locals(KEPT_ARGUMENTS - 1, span)?;
                 let obj_reg = self.alloc_hidden_local(span)?;
                 self.bind_param_name(rest_atom, obj_reg)?;
