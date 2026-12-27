@@ -781,6 +781,11 @@ pub(super) fn sample_u8_linear_pot_4quads_plain_scaled<const XR: bool, const YR:
     }
     let mask = pix.len() - 1;
     let one = i32x4_splat(1);
+    // POT axes have `x_hi == w - 1` with `w` a power of two, so the row stride is
+    // `1 << w_shift`. Hoisting that shift out of the quad loop replaces two vector
+    // multiplies per quad with single-lane shifts, bit for bit.
+    let x_last = i32x4_extract_lane::<0>(x_hi) as u32;
+    let w_shift = x_last.wrapping_add(1).trailing_zeros();
     for q in 0..4 {
         if qm & (1 << q) == 0 {
             continue;
@@ -795,10 +800,8 @@ pub(super) fn sample_u8_linear_pot_4quads_plain_scaled<const XR: bool, const YR:
         let (y0, y1) = pot_axis_plain_pre::<YR>(fly, y_hi, one);
         let x_axis = (x0, x1, x.sub(flx));
         let y_axis = (y0, y1, y.sub(fly));
-        // POT axes have `x_hi == w - 1`, so `x_hi + one` is the row stride `w`.
-        let row_scale = i32x4_add(x_hi, one);
-        let row0 = i32x4_mul(y_axis.0, row_scale);
-        let row1 = i32x4_mul(y_axis.1, row_scale);
+        let row0 = i32x4_shl(y_axis.0, w_shift);
+        let row1 = i32x4_shl(y_axis.1, w_shift);
         blend_quad_masked_shifted_into(
             out,
             q,
