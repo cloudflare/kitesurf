@@ -333,10 +333,7 @@ impl<'a> Compiler<'a> {
             let idx = self.chunk_atom_idx(target)?;
             let (op, flag) = match kind {
                 BindingKind::Var | BindingKind::Function => (ExtOp::DeclareGlobalVar, 0),
-                _ => (
-                    ExtOp::DeclareGlobalLex,
-                    u16::from(kind == BindingKind::Const),
-                ),
+                _ => (ExtOp::DeclareGlobalLex, 0),
             };
             self.emit_ext(op, flag, idx as u32, span);
         }

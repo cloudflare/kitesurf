@@ -38,7 +38,8 @@ impl<'a> Compiler<'a> {
         name: &str,
         span: Span,
     ) -> Result<(), JsError> {
-        let atom = self.global_atom(self.atoms.intern(name));
+        let raw = self.atoms.intern(name);
+        let atom = self.global_atom(raw);
         let idx = self.chunk_atom_idx(atom)?;
         self.emit_abx(Opcode::GetGlobalIc, dst, idx, span);
         Ok(())

@@ -232,7 +232,7 @@ fn prepare_module(
         }
         (ModuleSource::Source(text), None) => {
             let program = parse_module_with_proposals(&text, &mut vm.atoms, vm.proposals)?;
-            let info = extract_module_info(&program, &mut vm.atoms)?;
+            let info = crate::module::graph::extract_module_info(&program, &mut vm.atoms)?;
             Ok((
                 info,
                 PreparedModule {
@@ -714,7 +714,7 @@ impl ModuleRuntime {
                         meta,
                     )?;
                     vm.attach_source(first, &source.source);
-                    vm.set_source_url(first, &key.0);
+                    vm.set_source_url(first, key.0.as_str());
                     vm.chunks.hold(link);
                     vm.chunks.hold(body);
                     for (global, defined) in globals {

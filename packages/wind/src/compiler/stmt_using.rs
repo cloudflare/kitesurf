@@ -404,7 +404,8 @@ impl<'a> Compiler<'a> {
         let mark = self.temp_mark();
         let base = self.alloc_temps(8, span)?;
         let (key, flag, name_reg) = (base + 5, base + 6, base + 7);
-        let object_atom = self.global_atom(self.atoms.intern("Object"));
+        let raw = self.atoms.intern("Object");
+        let object_atom = self.global_atom(raw);
         let object_idx = self.chunk_atom_idx(object_atom)?;
         self.emit_abx(Opcode::GetGlobalIc, base + 1, object_idx, span);
         let define_atom = self.atoms.intern("defineProperty");
@@ -515,7 +516,8 @@ impl<'a> Compiler<'a> {
             self.emit_jmp_label(done, span);
             self.bind_label(is_throw);
             let base = self.alloc_temps(3, span)?;
-            let atom = self.global_atom(self.atoms.intern("SuppressedError"));
+            let raw = self.atoms.intern("SuppressedError");
+            let atom = self.global_atom(raw);
             let idx = self.chunk_atom_idx(atom)?;
             self.emit_abx(Opcode::GetGlobalIc, base, idx, span);
             self.emit_mov(base + 1, error_reg, span);
