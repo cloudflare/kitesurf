@@ -334,13 +334,9 @@ impl FragmentTree {
     /// The maps must not keep anything for the id, because another fragment gets it next.
     /// Reshaping already took the fragment out of the others.
     fn free_replaced(&mut self, id: FragmentId) {
-        self.collapsed_margins.remove(&id);
-        self.subgrid_baselines.remove(&id);
-        self.ruby_extents.remove(&id);
-        self.inline_bottom_gaps.remove(&id);
+        self.drop_extras(id);
         self.pending_oofs.remove(&id);
         self.left_floats.remove(&id);
-        self.checked_columns.remove(&id);
         self.flows.remove(&id);
         self.fragments.free(id.index());
     }

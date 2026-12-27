@@ -877,6 +877,36 @@ fn grow_text<T>(buf: &mut Vec<T>, extra: usize) {
     buf.reserve_exact((buf.capacity() + step).max(need) - buf.len());
 }
 
+/// The cold fields of one fragment. A fragment keeps a record of these only when it has at least
+/// one of them, so the tree pays for a single map of them and not one map for each kind.
+#[derive(Debug, Default)]
+struct FragmentExtras {
+    perspective: Option<FragmentPerspective>,
+    /// The margins of boxes that collapse through, with and without the box's own end margin.
+    collapsed_margin: Option<(crate::context::MarginStrut, crate::context::MarginStrut)>,
+    /// Baseline records a subgrid hands to the grid that holds its shared tracks.
+    subgrid_baselines: Option<Vec<crate::fc::grid::shared_baselines::SharedBaseline>>,
+    ruby_extents: Option<RubyExtents>,
+    inline_bottom_gap: Option<f32>,
+    /// The text of each `<input>` and `<textarea>`. It is shared with the layouts that reuse it,
+    /// because a long text would cost more to copy than the page around it.
+    field_text: Option<Rc<FieldText>>,
+    /// Columns whose text was already looked at since the last layout.
+    columns_checked: bool,
+}
+
+impl FragmentExtras {
+    fn is_empty(&self) -> bool {
+        self.perspective.is_none()
+            && self.collapsed_margin.is_none()
+            && self.subgrid_baselines.is_none()
+            && self.ruby_extents.is_none()
+            && self.inline_bottom_gap.is_none()
+            && self.field_text.is_none()
+            && !self.columns_checked
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct FragmentTree {
     fragments: ChunkedArena<Fragment>,
@@ -889,17 +919,12 @@ pub struct FragmentTree {
     grid_infos: Vec<DetailedGridInfo>,
     column_infos: Vec<ColumnInfo>,
     transforms: FxHashMap<FragmentId, FragmentTransform>,
-    perspectives: FxHashMap<FragmentId, FragmentPerspective>,
+    /// The cold fields of the fragments that have any, in one record per fragment.
+    extras: FxHashMap<FragmentId, Box<FragmentExtras>>,
     has_perspective: bool,
     /// Inline elements with a child that reaches over their own box. Their rect takes it in only
     /// while they paint nothing, so of all inline elements these need a layout when that changes.
     wide_spans: rustc_hash::FxHashSet<NodeId>,
-    /// The margins of boxes that collapse through, with and without the box's own end margin.
-    collapsed_margins:
-        FxHashMap<FragmentId, (crate::context::MarginStrut, crate::context::MarginStrut)>,
-    /// Baseline records a subgrid hands to the grid that holds its shared tracks.
-    subgrid_baselines:
-        FxHashMap<FragmentId, Vec<crate::fc::grid::shared_baselines::SharedBaseline>>,
     root: Option<FragmentId>,
     viewport: PhysicalSize,
     node_first_fragment: FxHashMap<NodeId, FragmentId>,
@@ -915,11 +940,8 @@ pub struct FragmentTree {
     split_blocks: FxHashMap<FragmentId, NodeId>,
     /// Every fragment with a part of an inline element that blocks split, in tree order.
     split_parts: FxHashMap<NodeId, SmallVec<[FragmentId; 4]>>,
-    ruby_extents: FxHashMap<FragmentId, RubyExtents>,
-    inline_bottom_gaps: FxHashMap<FragmentId, f32>,
     replaced: FxHashMap<FragmentId, Option<FragmentId>>,
     has_evicted: bool,
-    checked_columns: FxHashSet<FragmentId>,
     alloc_order: Vec<FragmentId>,
     evicted_text: FxHashMap<FragmentId, EvictedText>,
     slices: FxHashMap<FragmentId, SmallVec<[(usize, NodeId); 1]>>, // With the place in the text.
@@ -930,9 +952,6 @@ pub struct FragmentTree {
     /// static positions count from fragments in it, so they stay right wherever it goes.
     pending_oofs: FxHashMap<FragmentId, Vec<OofCandidate>>,
     left_floats: FxHashMap<FragmentId, LeftFloats>,
-    /// The text of each `<input>` and `<textarea>`. It is shared with the layouts that reuse it,
-    /// because a long text would cost more to copy than the page around it.
-    field_texts: FxHashMap<FragmentId, Rc<FieldText>>,
     child_index: std::cell::OnceCell<crate::child_index::ChildIndex>,
     /// The inputs and answer of the last `has_dead_lines` scan, so a repeat asks nothing.
     dead_lines_key: std::cell::Cell<(usize, usize, usize, u32)>,
@@ -961,13 +980,13 @@ impl FragmentTree {
         self.inline_log.shrink_to_fit();
         self.alloc_order.shrink_to_fit();
         self.transforms.shrink_to_fit();
-        self.perspectives.shrink_to_fit();
-        self.wide_spans.shrink_to_fit();
-        self.collapsed_margins.shrink_to_fit();
-        self.subgrid_baselines.shrink_to_fit();
-        for baselines in self.subgrid_baselines.values_mut() {
-            baselines.shrink_to_fit();
+        self.extras.shrink_to_fit();
+        for record in self.extras.values_mut() {
+            if let Some(baselines) = record.subgrid_baselines.as_mut() {
+                baselines.shrink_to_fit();
+            }
         }
+        self.wide_spans.shrink_to_fit();
         self.node_first_fragment.shrink_to_fit();
         self.node_extra_fragments.shrink_to_fit();
         for ids in self.node_extra_fragments.values_mut() {
@@ -985,10 +1004,7 @@ impl FragmentTree {
         for parts in self.split_parts.values_mut() {
             parts.shrink_to_fit();
         }
-        self.ruby_extents.shrink_to_fit();
-        self.inline_bottom_gaps.shrink_to_fit();
         self.replaced.shrink_to_fit();
-        self.checked_columns.shrink_to_fit();
         self.evicted_text.shrink_to_fit();
         self.slices.shrink_to_fit();
         for slices in self.slices.values_mut() {
@@ -1001,7 +1017,6 @@ impl FragmentTree {
             oofs.shrink_to_fit();
         }
         self.left_floats.shrink_to_fit();
-        self.field_texts.shrink_to_fit();
         self.invalidate_child_index();
     }
     /// Make room for a tree about as large as `other`. After a small change most of it is copied,
@@ -1213,6 +1228,46 @@ impl FragmentTree {
         }
     }
 
+    /// The cold record of `id`, when it has any cold data at all.
+    fn extras_of(&self, id: FragmentId) -> Option<&FragmentExtras> {
+        self.extras.get(&id).map(|record| &**record)
+    }
+
+    /// The cold record of `id`, made when it has none yet.
+    fn extras_entry(&mut self, id: FragmentId) -> &mut FragmentExtras {
+        self.extras.entry(id).or_default()
+    }
+
+    /// Drop the cold record of `id` once nothing is left in it.
+    fn prune_extras(&mut self, id: FragmentId) {
+        if self.extras.get(&id).is_some_and(|record| record.is_empty()) {
+            self.extras.remove(&id);
+        }
+    }
+
+    /// Clear the cold fields that `clear` names, and drop the record when nothing else is left.
+    fn clear_extras(&mut self, id: FragmentId, clear: impl FnOnce(&mut FragmentExtras)) {
+        let Some(record) = self.extras.get_mut(&id) else {
+            return;
+        };
+        clear(record);
+        self.prune_extras(id);
+    }
+
+    /// Drop the whole cold record of a fragment that left the tree, and its perspective flag.
+    fn drop_extras(&mut self, id: FragmentId) {
+        let had_perspective = self
+            .extras
+            .remove(&id)
+            .is_some_and(|record| record.perspective.is_some());
+        if had_perspective {
+            self.has_perspective = self
+                .extras
+                .values()
+                .any(|record| record.perspective.is_some());
+        }
+    }
+
     pub fn set_collapsed_margin(
         &mut self,
         id: FragmentId,
@@ -1220,26 +1275,26 @@ impl FragmentTree {
         before_end: crate::context::MarginStrut,
     ) {
         if strut.is_empty() {
-            self.collapsed_margins.remove(&id);
+            self.clear_extras(id, |record| record.collapsed_margin = None);
             return;
         }
-        self.collapsed_margins.insert(id, (strut, before_end));
+        self.extras_entry(id).collapsed_margin = Some((strut, before_end));
     }
 
     pub(crate) fn clear_collapsed_margin(&mut self, id: FragmentId) {
-        self.collapsed_margins.remove(&id);
+        self.clear_extras(id, |record| record.collapsed_margin = None);
     }
 
     pub fn collapsed_margin(&self, id: FragmentId) -> crate::context::MarginStrut {
-        self.collapsed_margins
-            .get(&id)
+        self.extras_of(id)
+            .and_then(|record| record.collapsed_margin)
             .map_or_else(Default::default, |margins| margins.0)
     }
 
     /// The collapsed margin that places the box itself: its own end margin only moves what follows.
     pub fn collapsed_margin_before_end(&self, id: FragmentId) -> crate::context::MarginStrut {
-        self.collapsed_margins
-            .get(&id)
+        self.extras_of(id)
+            .and_then(|record| record.collapsed_margin)
             .map_or_else(Default::default, |margins| margins.1)
     }
 
@@ -1248,18 +1303,24 @@ impl FragmentTree {
         id: FragmentId,
         records: Vec<crate::fc::grid::shared_baselines::SharedBaseline>,
     ) {
-        self.subgrid_baselines.insert(id, records);
+        self.extras_entry(id).subgrid_baselines = Some(records);
     }
 
     pub(crate) fn take_subgrid_baselines(
         &mut self,
         id: FragmentId,
     ) -> Vec<crate::fc::grid::shared_baselines::SharedBaseline> {
-        self.subgrid_baselines.remove(&id).unwrap_or_default()
+        let records = self
+            .extras
+            .get_mut(&id)
+            .and_then(|record| record.subgrid_baselines.take());
+        self.prune_extras(id);
+        records.unwrap_or_default()
     }
 
     pub(crate) fn has_subgrid_baselines(&self, id: FragmentId) -> bool {
-        self.subgrid_baselines.contains_key(&id)
+        self.extras_of(id)
+            .is_some_and(|record| record.subgrid_baselines.is_some())
     }
 
     pub fn set_transform(
@@ -1301,8 +1362,8 @@ impl FragmentTree {
     ) {
         match matrix {
             Some(matrix) => {
-                self.perspectives
-                    .insert(id, FragmentPerspective { matrix, origin_pct });
+                let perspective = FragmentPerspective { matrix, origin_pct };
+                self.extras_entry(id).perspective = Some(perspective);
                 self.has_perspective = true;
             }
             None => self.remove_perspective(id),
@@ -1310,8 +1371,13 @@ impl FragmentTree {
     }
 
     fn remove_perspective(&mut self, id: FragmentId) {
-        if self.perspectives.remove(&id).is_some() && self.perspectives.is_empty() {
-            self.has_perspective = false;
+        let mut removed = false;
+        self.clear_extras(id, |record| removed = record.perspective.take().is_some());
+        if removed {
+            self.has_perspective = self
+                .extras
+                .values()
+                .any(|record| record.perspective.is_some());
         }
     }
 
@@ -1320,7 +1386,7 @@ impl FragmentTree {
     }
 
     pub(crate) fn perspective_transform(&self, id: FragmentId) -> Option<FragmentPerspective> {
-        self.perspectives.get(&id).copied()
+        self.extras_of(id).and_then(|record| record.perspective)
     }
 
     pub fn set_fixed_position(&mut self, id: FragmentId, value: bool) {
@@ -1373,22 +1439,22 @@ impl FragmentTree {
 
     /// Record how far the ruby column `id` reaches around its baseline.
     pub(crate) fn set_ruby_extents(&mut self, id: FragmentId, extents: RubyExtents) {
-        self.ruby_extents.insert(id, extents);
+        self.extras_entry(id).ruby_extents = Some(extents);
     }
 
     /// How far the ruby column `id` reaches around its baseline.
     pub(crate) fn ruby_extents(&self, id: FragmentId) -> Option<RubyExtents> {
-        self.ruby_extents.get(&id).copied()
+        self.extras_of(id).and_then(|record| record.ruby_extents)
     }
 
     /// Record the empty space below the last line of an inline formatting context.
     pub fn set_inline_bottom_gap(&mut self, id: FragmentId, gap: f32) {
-        self.inline_bottom_gaps.insert(id, gap);
+        self.extras_entry(id).inline_bottom_gap = Some(gap);
     }
 
     /// Empty space below the last line of `id`, when it holds lines.
     pub fn inline_bottom_gap(&self, id: FragmentId) -> Option<f32> {
-        self.inline_bottom_gaps.get(&id).copied()
+        self.extras_of(id).and_then(|record| record.inline_bottom_gap)
     }
 
     pub fn register_inline_node(&mut self, node: NodeId, fragment: FragmentId) {
@@ -1447,7 +1513,7 @@ impl FragmentTree {
     /// Returns whether `columns` were not noted before. Text in columns loses its lines only in a
     /// layout, so one look at the text in them is enough for all reads until the next one.
     pub(crate) fn note_checked_columns(&mut self, columns: FragmentId) -> bool {
-        self.checked_columns.insert(columns)
+        !std::mem::replace(&mut self.extras_entry(columns).columns_checked, true)
     }
 
     pub fn register_inline_node_extra(&mut self, node: NodeId, fragment: FragmentId) {
@@ -1693,15 +1759,12 @@ impl FragmentTree {
                     self.unregister_node(node, id);
                 }
                 self.transforms.remove(&id);
-                self.remove_perspective(id);
-                self.collapsed_margins.remove(&id);
-                self.subgrid_baselines.remove(&id);
+                self.drop_extras(id);
                 self.split_blocks.remove(&id);
                 self.evicted_layouts.remove(&id);
                 self.flows.remove(&id);
                 self.pending_oofs.remove(&id);
                 self.left_floats.remove(&id);
-                self.field_texts.remove(&id);
                 self.fragments.free(id.index());
             }
         }
@@ -1747,11 +1810,14 @@ impl FragmentTree {
         let root = self.copy_node_from(src, src_id, &mut mapping)?;
         self.copy_inline_extra_mappings(src, &mapping);
         for (old, new) in &mapping {
-            if let Some(&value) = src.ruby_extents.get(old) {
-                self.ruby_extents.insert(*new, value);
+            let Some(record) = src.extras_of(*old) else {
+                continue;
+            };
+            if let Some(extents) = record.ruby_extents {
+                self.extras_entry(*new).ruby_extents = Some(extents);
             }
-            if let Some(&value) = src.inline_bottom_gaps.get(old) {
-                self.inline_bottom_gaps.insert(*new, value);
+            if let Some(gap) = record.inline_bottom_gap {
+                self.extras_entry(*new).inline_bottom_gap = Some(gap);
             }
         }
         self.copy_left_behind(src, &mapping);
@@ -1798,29 +1864,34 @@ impl FragmentTree {
     }
 
     pub(crate) fn set_field_text(&mut self, id: FragmentId, text: Rc<FieldText>) {
-        self.field_texts.insert(id, text);
+        self.extras_entry(id).field_text = Some(text);
     }
 
     pub fn field_text(&self, id: FragmentId) -> Option<&Rc<FieldText>> {
-        self.field_texts.get(&id)
+        self.extras_of(id)
+            .and_then(|record| record.field_text.as_ref())
     }
 
     pub(crate) fn field_text_mut(&mut self, id: FragmentId) -> Option<&mut Rc<FieldText>> {
-        self.field_texts.get_mut(&id)
+        self.extras
+            .get_mut(&id)
+            .and_then(|record| record.field_text.as_mut())
     }
 
     /// The fields that can scroll down. A page has few of them, however many inputs it has.
     /// Nothing else has lines that a scroll offset can miss.
     pub(crate) fn textareas(&self) -> impl Iterator<Item = FragmentId> + '_ {
-        let fields = self.field_texts.iter();
-        fields.filter_map(|(&id, text)| text.is_multiline().then_some(id))
+        self.extras.iter().filter_map(|(&id, record)| {
+            let text = record.field_text.as_ref()?;
+            text.is_multiline().then_some(id)
+        })
     }
 
     /// The fragment of the text field `node` and the text in it.
     /// This is `None` for every other node.
     pub fn field_of(&self, node: NodeId) -> Option<(FragmentId, &Rc<FieldText>)> {
         let mut ids = self.fragments_for_node(node).iter();
-        ids.find_map(|&id| Some((id, self.field_texts.get(&id)?)))
+        ids.find_map(|&id| Some((id, self.field_text(id)?)))
     }
 
     pub(crate) fn has_left_floats(&self) -> bool {
@@ -1973,15 +2044,17 @@ impl FragmentTree {
         if let Some(transform) = src.transforms.get(&src_id).copied() {
             self.transforms.insert(new_id, transform);
         }
-        if let Some(perspective) = src.perspectives.get(&src_id).copied() {
-            self.perspectives.insert(new_id, perspective);
-            self.has_perspective = true;
-        }
-        if let Some(&margin) = src.collapsed_margins.get(&src_id) {
-            self.collapsed_margins.insert(new_id, margin);
-        }
-        if let Some(text) = src.field_texts.get(&src_id) {
-            self.field_texts.insert(new_id, Rc::clone(text));
+        if let Some(record) = src.extras_of(src_id) {
+            let copy = FragmentExtras {
+                perspective: record.perspective,
+                collapsed_margin: record.collapsed_margin,
+                field_text: record.field_text.clone(),
+                ..FragmentExtras::default()
+            };
+            self.has_perspective |= copy.perspective.is_some();
+            if !copy.is_empty() {
+                *self.extras_entry(new_id) = copy;
+            }
         }
         let split_node = src.split_block_node(src_id);
         mapping.push((src_id, new_id));
@@ -2320,7 +2393,7 @@ impl FragmentTree {
             self.split_blocks.remove(&id);
             self.evicted_layouts.remove(&id);
             self.flows.remove(&id);
-            self.field_texts.remove(&id);
+            self.clear_extras(id, |record| record.field_text = None);
             self.replaced.insert(id, None);
         }
     }
