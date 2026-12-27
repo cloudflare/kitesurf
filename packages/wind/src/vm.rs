@@ -425,7 +425,6 @@ pub struct Vm {
     pub(crate) stack_base: usize,
     pub(crate) stack_weight: u32,
     pub tier_up_yields: u32,
-    pub(crate) iterators: Vec<Option<iter::IteratorState>>,
     pub(crate) proto_cache: ic::ProtoCache,
     /// Direct-mapped megamorphic own-data-slot cache: `(shape, atom, slot + 1)`.
     pub(crate) read_cache: Option<Box<[(u32, u32, u32); 256]>>,
@@ -558,7 +557,6 @@ impl Vm {
             stack_base: 0,
             stack_weight: 0,
             tier_up_yields: 0,
-            iterators: Vec::new(),
             proto_cache: ic::ProtoCache::new(),
             read_cache: None,
             name_lists: name_lists::NameLists::new(),

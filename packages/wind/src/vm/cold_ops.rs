@@ -318,9 +318,7 @@ fn run_ext_step(
         | ExtOp::SuperConstruct
         | ExtOp::InitFields
         | ExtOp::GetNewTarget => run_family(vm, instr_pc, run_class, host, op, args, pc, base),
-        ExtOp::GetIter
-        | ExtOp::ForInStart
-        | ExtOp::IterNext
+        ExtOp::ForInStart
         | ExtOp::ForInNext
         | ExtOp::IterOpen
         | ExtOp::IterStep
@@ -329,7 +327,6 @@ fn run_ext_step(
         | ExtOp::AsyncIterOpen
         | ExtOp::AsyncIterStep
         | ExtOp::UnpackArray
-        | ExtOp::IterClose
         | ExtOp::Yield
         | ExtOp::YieldStar
         | ExtOp::Await => run_family(vm, instr_pc, run_iter, host, op, args, pc, base),
@@ -794,18 +791,12 @@ fn run_iter(
 ) -> Step {
     let reg = args.reg0();
     match op {
-        ExtOp::GetIter => {
-            let source = read_reg(vm, base, args.b0());
-            let token = iter::get_iter(vm, host, source, instr_pc)?;
-            put(vm, base, reg, token);
-            Ok(ExtOutcome::Continue)
-        }
         ExtOp::ForInStart => {
             let source = read_reg(vm, base, args.b0());
             iter::for_in_start_register(vm, host, source, base + usize::from(reg), instr_pc)?;
             Ok(ExtOutcome::Continue)
         }
-        ExtOp::IterNext | ExtOp::ForInNext => {
+        ExtOp::ForInNext => {
             let site = iter::IterSite {
                 base,
                 val_reg: reg,
@@ -813,11 +804,7 @@ fn run_iter(
                 payload: args.payload,
                 instr_pc,
             };
-            if op == ExtOp::ForInNext {
-                iter::for_in_next_register(vm, host, site, pc)?;
-            } else {
-                iter::iter_next_register(vm, host, site, pc)?;
-            }
+            iter::for_in_next_register(vm, host, site, pc)?;
             Ok(ExtOutcome::Continue)
         }
         ExtOp::IterOpen | ExtOp::IterStep | ExtOp::IterSkipClose | ExtOp::IterStepPair => {
@@ -825,11 +812,6 @@ fn run_iter(
         }
         ExtOp::AsyncIterOpen | ExtOp::AsyncIterStep => Ok(ExtOutcome::Continue),
         ExtOp::UnpackArray => Ok(unpack_array_op(vm, host, args, instr_pc, pc, base)),
-        ExtOp::IterClose => {
-            let token = read_reg(vm, base, reg);
-            iter::iter_close(vm, token);
-            Ok(put(vm, base, reg, Value::UNDEFINED))
-        }
         ExtOp::Yield | ExtOp::YieldStar | ExtOp::Await => {
             Ok(yield_op(vm, host, op, args, instr_pc, base))
         }

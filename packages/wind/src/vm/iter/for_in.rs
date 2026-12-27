@@ -763,25 +763,20 @@ pub(crate) fn for_in_next_register(
 ) -> Result<(), JsError> {
     let slot = site.base + usize::from(site.iter_reg);
     let cursor = vm.regs.get(slot + 1).copied().unwrap_or(Value::UNDEFINED);
-    let (value, done) = if let Some(pos) = cursor.as_i32() {
-        let target = vm.regs.get(slot).copied().unwrap_or(Value::UNDEFINED);
-        let list = vm.regs.get(slot + 2).copied().unwrap_or(Value::UNDEFINED);
-        let (value, done, next) = for_in_next_parts(vm, host, target, pos, list)?;
-        if done {
-            clear_for_in_regs(vm, slot);
-        } else if let Some(reg) = vm.regs.get_mut(slot + 1) {
-            *reg = Value::from_i32(next);
+    let (value, done) = match cursor.as_i32() {
+        Some(pos) => {
+            let target = vm.regs.get(slot).copied().unwrap_or(Value::UNDEFINED);
+            let list = vm.regs.get(slot + 2).copied().unwrap_or(Value::UNDEFINED);
+            let (value, done, next) = for_in_next_parts(vm, host, target, pos, list)?;
+            if !done && let Some(reg) = vm.regs.get_mut(slot + 1) {
+                *reg = Value::from_i32(next);
+            }
+            (value, done)
         }
-        (value, done)
-    } else {
-        let token = vm.regs.get(slot).copied().unwrap_or(Value::UNDEFINED);
-        let (value, done) = iter_next(vm, host, token)?;
-        if done {
-            clear_for_in_regs(vm, slot);
-        }
-        (value, done)
+        None => (Value::UNDEFINED, true),
     };
     if done {
+        clear_for_in_regs(vm, slot);
         *pc = (i64::from(site.instr_pc) + 2 + super::super::sign_extend_24(site.payload)) as u32;
     } else if let Some(reg) = vm.regs.get_mut(site.base + usize::from(site.val_reg)) {
         *reg = value;

@@ -26,34 +26,6 @@ use super::{
 };
 use super::{call::Place, dispatch_cold::Pin};
 
-/// One live iterator record identified by an internal integer token.
-#[derive(Clone)]
-#[rustfmt::skip]
-pub(crate) enum IteratorState {
-    Array { target: ObjectId, index: u32 },
-    String { id: StringId, index: u32 },
-    Keys { keys: Vec<Value>, index: u32 },
-    Protocol { iterator: Value, next: Value },
-}
-
-impl IteratorState {
-    pub(crate) fn visit(&self, visit: &mut impl FnMut(Value)) {
-        match self {
-            IteratorState::Array { target, .. } => visit(Value::from_object(*target)),
-            IteratorState::String { id, .. } => visit(Value::from_string(*id)),
-            IteratorState::Keys { keys, .. } => {
-                for &key in keys {
-                    visit(key);
-                }
-            }
-            IteratorState::Protocol { iterator, next } => {
-                visit(*iterator);
-                visit(*next);
-            }
-        }
-    }
-}
-
 #[rustfmt::skip]
 fn type_error(message: &str) -> JsError { JsError::new(ErrorKind::TypeError, message) }
 fn internal_error(message: &str) -> JsError {
@@ -84,7 +56,7 @@ pub(crate) use for_in::{
 pub(super) mod protocol;
 use delegate::DelegatePhase;
 pub(crate) use protocol::get_iterator;
-use protocol::{iterator_pair, returns_receiver};
+use protocol::returns_receiver;
 pub(crate) use protocol::{protocol_step, step_property};
 mod resume;
 pub(crate) use resume::{
@@ -93,160 +65,6 @@ pub(crate) use resume::{
 };
 mod result;
 pub(crate) use result::{iter_result_shape, make_iter_result, make_iter_result_raw};
-
-fn push_state(vm: &mut Vm, state: IteratorState) -> Value {
-    let reused = vm.iterators.iter().position(|slot| slot.is_none());
-    let index = reused.unwrap_or(vm.iterators.len());
-    if reused.is_some() {
-        vm.iterators[index] = Some(state);
-    } else {
-        vm.iterators.push(Some(state));
-    }
-    Value::from_i32(index as i32)
-}
-
-fn token_index(token: Value) -> Option<usize> {
-    token.as_i32().and_then(|index| usize::try_from(index).ok())
-}
-
-fn state_at_mut(vm: &mut Vm, token: Value) -> Option<&mut IteratorState> {
-    let index = token_index(token)?;
-    vm.iterators.get_mut(index)?.as_mut()
-}
-
-/// Creates an iterator over arrays, strings, or object keys.
-pub(crate) fn get_iter(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    source: Value,
-    _instr_pc: u32,
-) -> Result<Value, JsError> {
-    if let Some(id) = source.as_string() {
-        return Ok(push_state(vm, IteratorState::String { id, index: 0 }));
-    }
-    let Some(id) = source.as_object() else {
-        return Err(known_error::value_not_iterable(vm, source));
-    };
-    if let Some((iterator, next)) = iterator_pair(vm, host, source)? {
-        return Ok(push_state(vm, IteratorState::Protocol { iterator, next }));
-    }
-    let next = property::get_property(vm, host, source, Atom::NEXT)?;
-    if property::is_callable(vm, next) {
-        return Ok(push_state(
-            vm,
-            IteratorState::Protocol {
-                iterator: source,
-                next,
-            },
-        ));
-    }
-    let header = vm.heap.header(id);
-    if header.kind == ObjectKind::Array || header.elements.is_some() {
-        return Ok(push_state(
-            vm,
-            IteratorState::Array {
-                target: id,
-                index: 0,
-            },
-        ));
-    }
-    let keys = property::own_enumerable_keys(vm, host, source)?;
-    Ok(push_state(vm, IteratorState::Keys { keys, index: 0 }))
-}
-
-/// Advances an iterator, returning `(value, done)`.
-pub(crate) fn iter_next(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    token: Value,
-) -> Result<(Value, bool), JsError> {
-    if token.is_null() {
-        return Ok((Value::UNDEFINED, true));
-    }
-    let Some(index) = token_index(token) else {
-        return Err(internal_error("invalid iterator token"));
-    };
-    let in_range = index < vm.iterators.len();
-    let Some(state) = vm.iterators.get_mut(index).and_then(Option::as_mut) else {
-        if in_range {
-            return Ok((Value::UNDEFINED, true));
-        }
-        return Err(internal_error("invalid iterator token"));
-    };
-    match state {
-        IteratorState::Array { target, index } => {
-            let target = *target;
-            let mut cursor = *index;
-            let length = property::array_length(vm, target);
-            while cursor < length {
-                let key = Value::from_i32(cursor as i32);
-                let value = property::get_element(vm, host, Value::from_object(target), key)?;
-                cursor += 1;
-                let is_hole = !crate::vm::arguments::is_mapped(vm, target, cursor - 1)
-                    && vm
-                        .heap
-                        .header(target)
-                        .elements
-                        .and_then(|elements| vm.heap.elements.get_elem(elements, cursor - 1))
-                        .is_some_and(|value| value.is_empty());
-                if is_hole {
-                    continue;
-                }
-                if let Some(IteratorState::Array { index, .. }) = state_at_mut(vm, token) {
-                    *index = cursor;
-                }
-                return Ok((value, false));
-            }
-            finish_state(vm, token);
-            Ok((Value::UNDEFINED, true))
-        }
-        IteratorState::String { id, index } => {
-            let id = *id;
-            let cursor = *index;
-            let Some((piece, next_cursor)) = vm.heap.strings.next_code_point(id, cursor) else {
-                finish_state(vm, token);
-                return Ok((Value::UNDEFINED, true));
-            };
-            if let Some(IteratorState::String { index, .. }) = state_at_mut(vm, token) {
-                *index = next_cursor;
-            }
-            Ok((Value::from_string(piece), false))
-        }
-        IteratorState::Protocol { iterator, next } => {
-            let iterator = *iterator;
-            let next = *next;
-            let (value, done) = protocol_step(vm, host, iterator, next)?;
-            if done {
-                finish_state(vm, token);
-            }
-            Ok((value, done))
-        }
-        IteratorState::Keys { keys, index } => {
-            let cursor = *index;
-            let Some(&value) = keys.get(cursor as usize) else {
-                finish_state(vm, token);
-                return Ok((Value::UNDEFINED, true));
-            };
-            if let Some(IteratorState::Keys { index, .. }) = state_at_mut(vm, token) {
-                *index = cursor + 1;
-            }
-            Ok((value, false))
-        }
-    }
-}
-
-fn finish_state(vm: &mut Vm, token: Value) {
-    if let Some(index) = token_index(token)
-        && let Some(slot) = vm.iterators.get_mut(index)
-    {
-        *slot = None;
-    }
-}
-
-/// Marks an iterator token closed.
-pub(crate) fn iter_close(vm: &mut Vm, token: Value) {
-    finish_state(vm, token);
-}
 
 #[inline(always)]
 pub(crate) fn step_iter_fast(
@@ -277,26 +95,6 @@ pub(crate) struct IterSite {
     pub iter_reg: u8,
     pub payload: u32,
     pub instr_pc: u32,
-}
-
-pub(crate) fn iter_next_register(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    site: IterSite,
-    pc: &mut u32,
-) -> Result<(), JsError> {
-    let token = vm
-        .regs
-        .get(site.base + usize::from(site.iter_reg))
-        .copied()
-        .unwrap_or(Value::UNDEFINED);
-    let (value, done) = iter_next(vm, host, token)?;
-    if done {
-        *pc = (i64::from(site.instr_pc) + 2 + super::sign_extend_24(site.payload)) as u32;
-    } else if let Some(slot) = vm.regs.get_mut(site.base + usize::from(site.val_reg)) {
-        *slot = value;
-    }
-    Ok(())
 }
 
 #[path = "iter_gen.rs"]

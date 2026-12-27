@@ -512,7 +512,7 @@ pub(crate) fn compile_lazy_entry(
             Span::new(start_u32, end_u32),
         )
         .map_err(PError::into_inner)?;
-        #[cfg(any(debug_assertions, test))]
+        #[cfg(any(debug_assertions, test, feature = "verify-bytecode"))]
         if let Some(body) = chunks.get(chunk_id).and_then(|c| c.as_resident()) {
             crate::compiler::verify::verify_chunk_inner(body).map_err(PError::into_inner)?;
         }

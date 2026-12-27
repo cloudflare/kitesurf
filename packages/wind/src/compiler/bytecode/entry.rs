@@ -163,7 +163,7 @@ pub(crate) fn scan_code(code: &[u32]) -> Option<u8> {
     let mut bits = 0u8;
     while pc < code.len() {
         let word = code[pc];
-        let width = crate::compiler::instruction_words(word);
+        let width = crate::compiler::bytecode::decode::instruction_words(word);
         if pc + width > code.len() {
             return None;
         }

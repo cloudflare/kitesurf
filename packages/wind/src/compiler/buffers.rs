@@ -11,9 +11,9 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::{
     Checkpoint, ChunkArena, ChunkBody, ChunkFlags, ExceptionHandler, SpanTable, SpanWriter, entry,
 };
+use crate::compiler::bytecode::fuse::fuse_superinstructions;
 use crate::compiler::emit::FuncCtx;
-use crate::compiler::verify::fuse_superinstructions;
-#[cfg(any(debug_assertions, test))]
+#[cfg(any(debug_assertions, test, feature = "verify-bytecode"))]
 use crate::compiler::verify::verify_chunk_inner;
 use crate::heap::Heap;
 use crate::parser::PError;
@@ -366,7 +366,7 @@ pub(crate) fn finalize_detached(
         let mut targets = Vec::new();
         fuse_superinstructions(&mut body, &mut targets);
     }
-    #[cfg(any(debug_assertions, test))]
+    #[cfg(any(debug_assertions, test, feature = "verify-bytecode"))]
     verify_chunk_inner(&body)?;
     debug_assert_eq!(entry::scan_code(&body.code), Some(func.scan_bits));
     body.flags.0 |= entry::flags_from_scan(func.scan_bits);

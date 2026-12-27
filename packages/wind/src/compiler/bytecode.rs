@@ -31,7 +31,9 @@ use crate::tuning;
 use crate::value::{ChunkId, Value};
 
 mod cache;
+pub(crate) mod decode;
 pub(crate) mod entry;
+pub(crate) mod fuse;
 pub(crate) mod number;
 pub use cache::{IcKind, InlineCache, PicEntry, PicTable};
 pub(crate) use entry::{Entry, NO_RECEIVER, RETURN_ITER_RESULT, RETURN_UNDEFINED};
@@ -265,9 +267,6 @@ impl ExtOp {
             22 => Self::Throw,
             23 => Self::CheckTdz,
             24 => Self::CloseUpvals,
-            25 => Self::GetIter,
-            26 => Self::IterNext,
-            27 => Self::IterClose,
             28 => Self::ForInStart,
             29 => Self::ForInNext,
             30 => Self::DefineDataProp,
@@ -450,9 +449,6 @@ pub enum ExtOp {
     /// Fast registers and wide slots grow separately, so each needs its own cutoff.
     /// A zero payload preserves the single-pass compiler's contiguous range from arg0.
     CloseUpvals = 24,
-    GetIter = 25,
-    IterNext = 26,
-    IterClose = 27,
     ForInStart = 28,
     ForInNext = 29,
     DefineDataProp = 30,
@@ -804,6 +800,7 @@ impl Default for ChunkBody {
 pub struct SwappedChunk {
     pub key: u64,
     pub byte_len: u32,
+    pub(crate) digest: [u8; 16],
     // Swap bytes contain arena IDs, not copies of their referents. The collector and atom
     // reclaimer must see those IDs even when the store cannot restore the chunk yet.
     pub(crate) roots: Box<[Value]>,

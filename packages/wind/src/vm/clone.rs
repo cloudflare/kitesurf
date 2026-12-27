@@ -85,7 +85,6 @@ impl Clone for Vm {
             stack_base: self.stack_base,
             stack_weight: self.stack_weight,
             tier_up_yields: self.tier_up_yields,
-            iterators: self.iterators.clone(),
             proto_cache: self.proto_cache.clone(),
             name_lists: self.name_lists.clone(),
             constructor_shapes: self.constructor_shapes.clone(),

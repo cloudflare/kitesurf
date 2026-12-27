@@ -290,6 +290,33 @@ fn a_failed_store_read_is_catchable_and_other_functions_work() {
 }
 
 #[test]
+fn restore_rejects_tampered_store_bytes() {
+    let (mut engine, store) = engine_with_store();
+    run(&mut engine, "function tampered() { return 7 } tampered()");
+    let vm = &mut engine.realm_mut().vm;
+    let chunk = global_chunk(vm, "tampered");
+    evict(vm, chunk, store.as_ref());
+    let key = match &vm.chunks.get(chunk).expect("chunk").storage {
+        ChunkStorage::Swapped(meta) => meta.key as u32,
+        _ => panic!("chunk was not swapped"),
+    };
+    {
+        let mut entries = store.entries.lock().expect("entries");
+        let bytes = entries.get_mut(&key).expect("stored bytes");
+        if let Some(last) = bytes.last_mut() {
+            *last ^= 0xff;
+        }
+    }
+    let error = restore_chunk(&mut vm.chunks, chunk, store.as_ref()).expect_err("tampered");
+    assert_eq!(error.kind, ErrorKind::InternalError);
+    assert!(
+        error.message.contains("digest mismatch"),
+        "{}",
+        error.message
+    );
+}
+
+#[test]
 fn an_evicted_global_read_works_after_resolve_globals_by_name() {
     let (mut engine, store) = engine_with_store();
     run(
@@ -368,10 +395,11 @@ fn a_vm_without_a_store_behaves_as_before() {
     assert_eq!(run(&mut engine, "1 + 1"), "2");
 }
 
-fn swapped_meta(bytes: &[u8], roots: Vec<Value>) -> SwappedChunk {
+fn swapped_meta(key: [u64; 2], bytes: &[u8], roots: Vec<Value>) -> SwappedChunk {
     SwappedChunk {
         key: 1,
         byte_len: bytes.len() as u32,
+        digest: crate::compiler::swap::chunk_digest(key, bytes),
         roots: roots.into_boxed_slice(),
         atoms: Vec::<Atom>::new().into_boxed_slice(),
         children: Vec::<ChunkId>::new().into_boxed_slice(),
@@ -389,7 +417,7 @@ fn forged_chunk(vm: &mut Vm, bytes: Vec<u8>, roots: Vec<Value>) -> ChunkId {
         code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
         ..ChunkBody::default()
     });
-    let meta = swapped_meta(&bytes, roots);
+    let meta = swapped_meta(vm.chunks.swap_key(), &bytes, roots);
     vm.chunks.get_mut(id).expect("chunk").storage = ChunkStorage::Swapped(Box::new(meta));
     id
 }

@@ -24,6 +24,7 @@ use crate::error::{ErrorKind, Span};
 use crate::heap::Heap;
 use crate::small_map::SmallMap;
 
+#[cfg(any(debug_assertions, test, feature = "verify-bytecode"))]
 pub use crate::compiler::verify::verify_chunk;
 use crate::parser::ast::{AstArena, ExprId, FnId, PropKey, Range, StringPool};
 use crate::value::{ChunkId, Value};

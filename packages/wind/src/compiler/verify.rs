@@ -2,10 +2,11 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Verifier opcode decode tables shared with the emitter.
+//! Bytecode verifier.
 
 use smallvec::SmallVec;
 
+use crate::compiler::bytecode::decode::sign_extend_24;
 use crate::compiler::bytecode::{
     BINARY_CONST_LEFT, BinaryConstOp, ChunkBody, CompareTest, ExtOp, HAS_THROUGH_CACHE, IcKind,
     ITER_STEP_SKIP_DONE, InlineCache, JUMP_WHEN_TRUE, Opcode, PRIM_NULLISH, PRIM_STRICT_NULLISH,
@@ -19,53 +20,8 @@ use crate::parser::PError as JsError;
 use crate::tuning;
 
 mod const_arrays;
-mod fuse;
-pub(crate) use fuse::fuse_superinstructions;
 use const_arrays::{is_strict_key, verify_class_defs, verify_const_arrays, verify_switch};
 
-#[optimize(size)]
-pub(crate) fn instruction_words(word: u32) -> usize {
-    match decode_op(word) {
-        Opcode::CompileLazy
-        | Opcode::Ext
-        | Opcode::BinaryConst
-        | Opcode::LtJmpFalseImm
-        | Opcode::LeJmpFalseImm
-        | Opcode::EqJmpFalseImm
-        | Opcode::AddIntImmJmp
-        | Opcode::UpdateNumericJmp
-        | Opcode::CmpJmp
-        | Opcode::CmpImmJmp
-        | Opcode::CmpPrimJmp
-        | Opcode::GetElemAt
-        | Opcode::SetElemAt
-        | Opcode::AddWrap
-        | Opcode::CmpConstJmp
-        | Opcode::StepLtJmp
-        | Opcode::Switch
-        | Opcode::SetGlobalSlot => 2,
-        _ => 1,
-    }
-}
-#[optimize(size)]
-fn ext_jumps(raw: u8) -> bool {
-    matches!(
-        ExtOp::from_byte(raw),
-        Some(
-            ExtOp::IterNext
-                | ExtOp::ForInNext
-                | ExtOp::JmpIfNullish
-                | ExtOp::JmpIfNotNullish
-                | ExtOp::IterOpen
-                | ExtOp::IterStep
-                | ExtOp::IterSkipClose
-                | ExtOp::IterStepPair
-                | ExtOp::AsyncIterOpen
-                | ExtOp::AsyncIterStep
-                | ExtOp::UnpackArray
-        )
-    )
-}
 #[optimize(size)]
 fn invalid(message: impl Into<String>) -> JsError {
     JsError::new(ErrorKind::InternalError, message)
@@ -258,9 +214,7 @@ fn verify_ext(
         | ExtOp::ToObject
         | ExtOp::ToPropertyKey
         | ExtOp::ToAddPrim
-        | ExtOp::SetHomeObject
-        | ExtOp::GetIter
-        | ExtOp::IterClose => check_reg2(arg0 as u8, b0, max)?,
+        | ExtOp::SetHomeObject => check_reg2(arg0 as u8, b0, max)?,
         ExtOp::ForInStart => {
             check_reg(b0, max)?;
             if u16::from(arg0 as u8) + 3 >= max {
@@ -351,11 +305,6 @@ fn verify_ext(
             if payload != 0 && !wide.contains(&payload) {
                 return Err(invalid("CloseUpvals wide start out of range"));
             }
-        }
-        ExtOp::IterNext => {
-            check_reg2((arg0 & 0xFF) as u8, (arg0 >> 8) as u8, max)?;
-            let delta = sign_extend_24(payload);
-            jumps.push((pc, (pc as i64) + 2 + delta));
         }
         ExtOp::ForInNext => {
             check_reg(arg0 as u8, max)?;
@@ -490,50 +439,6 @@ fn verify_ext(
     Ok(())
 }
 
-#[optimize(size)]
-pub(crate) fn sign_extend_24(value: u32) -> i64 {
-    let raw = (value & 0x00FF_FFFF) as i32;
-    i64::from((raw << 8) >> 8)
-}
-
-/// Returns the target word of a jump instruction, or None when it does not jump.
-#[optimize(size)]
-pub(crate) fn jump_target(code: &[u32], pc: usize, word: u32) -> Option<i64> {
-    let offset = match decode_op(word) {
-        Opcode::Jmp => 1 + i64::from(decode_sjx(word)),
-        Opcode::JmpIfFalse | Opcode::JmpIfTrue => 1 + i64::from(decode_sbx(word)),
-        Opcode::LtJmpFalse | Opcode::LeJmpFalse | Opcode::EqJmpFalse => {
-            1 + i64::from(decode_imm8(word))
-        }
-        Opcode::LtJmpFalseImm
-        | Opcode::LeJmpFalseImm
-        | Opcode::EqJmpFalseImm
-        | Opcode::AddIntImmJmp
-        | Opcode::UpdateNumericJmp
-        | Opcode::CmpJmp
-        | Opcode::CmpImmJmp
-        | Opcode::CmpPrimJmp
-        | Opcode::CmpConstJmp => {
-            let payload = code.get(pc + 1).copied().unwrap_or(0);
-            2 + sign_extend_24(payload)
-        }
-        Opcode::StepLtJmp => i64::from(decode_imm8(word)),
-        Opcode::Ext if decode_a(word) == ExtOp::FindScope as u8 => {
-            let skip = (code.get(pc + 1).copied().unwrap_or(0) >> 24) as i64;
-            if skip == 0 {
-                return None;
-            }
-            2 + skip
-        }
-        Opcode::Ext if ext_jumps(decode_a(word)) => {
-            let payload = code.get(pc + 1).copied().unwrap_or(0);
-            2 + sign_extend_24(payload)
-        }
-        _ => return None,
-    };
-    Some(pc as i64 + offset)
-}
-
 #[cold]
 #[inline(never)]
 #[optimize(size)]
@@ -653,7 +558,6 @@ pub fn verify_chunk(body: &ChunkBody) -> Result<(), CoreError> {
     verify_chunk_checked(body, true).map_err(JsError::into_inner)
 }
 
-#[cfg(any(debug_assertions, test))]
 pub(crate) fn verify_chunk_inner(body: &ChunkBody) -> Result<(), JsError> {
     verify_chunk_checked(body, false)
 }

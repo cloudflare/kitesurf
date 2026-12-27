@@ -5,8 +5,9 @@
 //! Deterministic binary codec and eviction/restore for `ChunkBody` code swapping.
 
 use crate::atom::Atom;
+use crate::compiler::bytecode::decode::instruction_words;
 use crate::compiler::bytecode::*;
-use crate::compiler::instruction_words;
+#[cfg(any(debug_assertions, test, feature = "verify-bytecode"))]
 use crate::compiler::verify_chunk;
 use crate::error::{ErrorKind, JsError};
 use crate::host::CodeStore;
@@ -14,10 +15,79 @@ use crate::value::{ChunkId, ShapeId, Value};
 use crate::vm::{CallFrame, GlobalBinding};
 
 const MAGIC: &[u8; 4] = b"KSJB";
-pub(crate) const SWAP_VERSION: u16 = 26;
+pub(crate) const SWAP_VERSION: u16 = 27;
 
 fn corrupt(message: impl Into<String>) -> JsError {
     JsError::new(ErrorKind::InternalError, message)
+}
+
+#[inline(always)]
+fn sip_round(v0: &mut u64, v1: &mut u64, v2: &mut u64, v3: &mut u64) {
+    *v0 = v0.wrapping_add(*v1);
+    *v1 = v1.rotate_left(13);
+    *v1 ^= *v0;
+    *v0 = v0.rotate_left(32);
+    *v2 = v2.wrapping_add(*v3);
+    *v3 = v3.rotate_left(16);
+    *v3 ^= *v2;
+    *v0 = v0.wrapping_add(*v3);
+    *v3 = v3.rotate_left(21);
+    *v3 ^= *v0;
+    *v2 = v2.wrapping_add(*v1);
+    *v1 = v1.rotate_left(17);
+    *v1 ^= *v2;
+    *v2 = v2.rotate_left(32);
+}
+
+fn siphash24(k0: u64, k1: u64, bytes: &[u8]) -> u64 {
+    let mut v0 = k0 ^ 0x736f_6d65_7073_6575;
+    let mut v1 = k1 ^ 0x646f_7261_6e64_6f6d;
+    let mut v2 = k0 ^ 0x6c79_6765_6e65_7261;
+    let mut v3 = k1 ^ 0x7465_6462_7974_6573;
+    let (blocks, tail) = bytes.as_chunks::<8>();
+    for block in blocks {
+        let message = u64::from_le_bytes(*block);
+        v3 ^= message;
+        sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+        sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+        v0 ^= message;
+    }
+    let mut last = (bytes.len() as u64) << 56;
+    for (index, &byte) in tail.iter().enumerate() {
+        last |= u64::from(byte) << (8 * index);
+    }
+    v3 ^= last;
+    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+    v0 ^= last;
+    v2 ^= 0xff;
+    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+    sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
+    v0 ^ v1 ^ v2 ^ v3
+}
+
+/// 128-bit keyed SipHash-2-4 digest of serialized chunk bytes.
+#[optimize(size)]
+pub(crate) fn chunk_digest(key: [u64; 2], bytes: &[u8]) -> [u8; 16] {
+    const DOMAIN: u64 = 0x9e37_79b9_7f4a_7c15;
+    let first = siphash24(key[0], key[1], bytes);
+    let second = siphash24(key[0] ^ DOMAIN, key[1].rotate_left(32) ^ DOMAIN, bytes);
+    let mut digest = [0u8; 16];
+    digest[..8].copy_from_slice(&first.to_le_bytes());
+    digest[8..].copy_from_slice(&second.to_le_bytes());
+    digest
+}
+
+fn digest_matches(expected: &[u8; 16], actual: &[u8; 16]) -> bool {
+    let mut diff = 0u8;
+    let mut index = 0;
+    while index < expected.len() {
+        diff |= expected[index] ^ actual[index];
+        index += 1;
+    }
+    diff == 0
 }
 
 struct Writer {
@@ -133,7 +203,7 @@ fn read_vec<T>(
 fn write_body(body: &ChunkBody, w: &mut Writer, stored: bool, globals: Option<&[GlobalBinding]>) {
     w.u32(body.name.0);
     w.u32(body.inferred_name.0);
-    w.u16(body.flags.0);
+    w.u16(body.flags.0 & !ChunkFlags::SCAN_MASK);
     w.u16(body.param_count);
     w.u16(body.length);
     w.u16(body.max_regs);
@@ -633,6 +703,7 @@ pub(crate) fn evict_chunk_named(
     globals: Option<&[GlobalBinding]>,
 ) -> Result<bool, JsError> {
     chunks.drop_unwanted(store);
+    let swap_key = chunks.swap_key();
     let source_id = chunks
         .get(id)
         .and_then(Chunk::as_resident)
@@ -661,10 +732,12 @@ pub(crate) fn evict_chunk_named(
         return Ok(false);
     };
     clear_swap_caches(body);
+    let digest = chunk_digest(swap_key, &bytes);
     let byte_len = bytes.len() as u32;
     chunk.storage = ChunkStorage::Swapped(Box::new(SwappedChunk {
         key: u64::from(key),
         byte_len,
+        digest,
         roots: body
             .consts
             .iter()
@@ -754,15 +827,20 @@ pub fn restore_chunk(
     store: &dyn CodeStore,
 ) -> Result<(), JsError> {
     chunks.drop_unwanted(store);
-    let (key, byte_len, roots, source_id) = {
+    let swap_key = chunks.swap_key();
+    let (key, byte_len, digest, roots, source_id) = {
         let Some(chunk) = chunks.get_mut(id) else {
             return Err(corrupt("unknown chunk id for restore"));
         };
         match &chunk.storage {
             ChunkStorage::Resident(_) => return Ok(()),
-            ChunkStorage::Swapped(meta) => {
-                (meta.key, meta.byte_len, meta.roots.to_vec(), meta.source_id)
-            }
+            ChunkStorage::Swapped(meta) => (
+                meta.key,
+                meta.byte_len,
+                meta.digest,
+                meta.roots.to_vec(),
+                meta.source_id,
+            ),
             ChunkStorage::Lazy(_) => return Err(corrupt("chunk is lazy")),
             ChunkStorage::Freed(_) => return Err(corrupt("the chunk was freed")),
         }
@@ -772,7 +850,11 @@ pub fn restore_chunk(
     if !store.read(key32, 0, byte_len as usize, &mut bytes) || bytes.len() != byte_len as usize {
         return Err(corrupt("missing swapped chunk bytes"));
     }
+    if !digest_matches(&digest, &chunk_digest(swap_key, &bytes)) {
+        return Err(corrupt("swapped chunk digest mismatch"));
+    }
     let body = deserialize_chunk(&bytes)?;
+    #[cfg(any(debug_assertions, test, feature = "verify-bytecode"))]
     verify_chunk(&body).map_err(|_| corrupt("swapped chunk failed verification"))?;
     verify_restored_constants(&body, &roots)?;
     let Some(chunk) = chunks.get_mut(id) else {

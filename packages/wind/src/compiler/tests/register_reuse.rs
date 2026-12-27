@@ -313,20 +313,6 @@ fn destructuring_declarators_reuse_iterator_registers() {
     let body = function_body(&chunks, &atoms, "f");
     assert_eq!(body.max_regs, wide_regs);
     assert!(body.max_regs <= 22, "{}", body.max_regs);
-    let mut pc = 0;
-    while pc < body.code.len() {
-        let word = body.code[pc];
-        if decode_op(word) == Opcode::Ext {
-            let sub = decode_a(word);
-            assert!(
-                sub != ExtOp::GetIter as u8 && sub != ExtOp::IterNext as u8,
-                "unexpected iterator opcode"
-            );
-            pc += 2;
-        } else {
-            pc += 1;
-        }
-    }
 }
 
 #[test]

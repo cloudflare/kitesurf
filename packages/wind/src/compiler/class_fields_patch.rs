@@ -45,8 +45,8 @@ pub(super) fn insert_fields_after_super(
         map[i] = new_code.len() as u32;
         let word = old_code[i];
         let op = decode_op(word);
-        let width = crate::compiler::instruction_words(word);
-        let target = crate::compiler::jump_target(&old_code, i, word);
+        let width = crate::compiler::bytecode::decode::instruction_words(word);
+        let target = crate::compiler::bytecode::decode::jump_target(&old_code, i, word);
         let new_pc = new_code.len();
         let end = (i + width).min(old_len);
         new_code.extend_from_slice(&old_code[i..end]);
@@ -69,7 +69,8 @@ pub(super) fn insert_fields_after_super(
             .copied()
             .unwrap_or(new_code.len() as u32) as i64;
         let header = new_code[new_pc];
-        let delta = target - (new_pc as i64 + crate::compiler::instruction_words(header) as i64);
+        let delta = target
+            - (new_pc as i64 + crate::compiler::bytecode::decode::instruction_words(header) as i64);
         match decode_op(header) {
             Opcode::Jmp => new_code[new_pc] = encode_sjx(Opcode::Jmp, delta as i32),
             Opcode::JmpIfFalse | Opcode::JmpIfTrue => {
