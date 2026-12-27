@@ -242,13 +242,7 @@ fn read_trap_slot(
     read_trap_slow(vm, payload, handler_id, idx, atom)
 }
 
-fn record_handler_trap_slot(
-    vm: &mut Vm,
-    payload: u32,
-    shape: ShapeId,
-    idx: usize,
-    offset: u8,
-) {
+fn record_handler_trap_slot(vm: &mut Vm, payload: u32, shape: ShapeId, idx: usize, offset: u8) {
     let Some(mut entry) = vm.heap.proxies.get_raw_mut_same_bytes(payload) else {
         return;
     };

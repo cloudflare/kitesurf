@@ -286,7 +286,7 @@ macro_rules! chunk_or_undef {
     ($bytes:expr, $index:expr) => {
         match load_chunk($bytes, $index) {
             Some(raw) => raw,
-            None => return Value::UNDEFINED,
+            None => return Some(Value::UNDEFINED),
         }
     };
 }
@@ -299,16 +299,7 @@ fn typed_get_fast(vm: &Vm, payload_word: u64, index: u32) -> Option<Value> {
         return (!value.is_empty()).then_some(value);
     }
     let bytes = vm.heap.array_buffers.bytes_raw(fast >> 4)?;
-    let value = typed_get_kind(bytes, (fast & 0xF) as u8, index);
-    (!value.is_empty()).then_some(value)
-}
-
-/// Reads one element of a plain typed array out of line, keeping the kind switch out of
-/// `run_u32`. `EMPTY` means the kind needs the general path.
-#[inline(never)]
-#[optimize(size)]
-fn typed_get_kind(bytes: &[u8], kind: u8, index: u32) -> Value {
-    match kind {
+    Some(match (fast & 0xF) as u8 {
         realm::TYPED_INT8 => {
             Value::from_i32(i32::from(i8::from_le_bytes(chunk_or_undef!(bytes, index))))
         }
@@ -327,8 +318,8 @@ fn typed_get_kind(bytes: &[u8], kind: u8, index: u32) -> Value {
             Value::from_number(f64::from(f32::from_le_bytes(chunk_or_undef!(bytes, index))))
         }
         realm::TYPED_FLOAT64 => Value::from_f64(f64::from_le_bytes(chunk_or_undef!(bytes, index))),
-        _ => Value::EMPTY,
-    }
+        _ => return None,
+    })
 }
 
 #[inline(always)]
@@ -347,14 +338,6 @@ fn typed_set_fast(vm: &mut Vm, payload_word: u64, index: u32, value: Value) -> O
         return None;
     }
     let bytes = vm.heap.array_buffers.bytes_raw_mut(fast >> 4)?;
-    typed_set_kind(bytes, kind, index, value).then_some(true)
-}
-
-/// Writes one element of a plain typed array out of line, keeping the kind switch out of
-/// `run_u32`. Returns `false` for a kind that needs the general path.
-#[inline(never)]
-#[optimize(size)]
-fn typed_set_kind(bytes: &mut [u8], kind: u8, index: u32, value: Value) -> bool {
     match kind {
         realm::TYPED_INT8 | realm::TYPED_UINT8 => {
             store_chunk(bytes, index, (value.as_i32_unchecked() as u8).to_le_bytes());
@@ -380,9 +363,9 @@ fn typed_set_kind(bytes: &mut [u8], kind: u8, index: u32, value: Value) -> bool 
         realm::TYPED_FLOAT64 => {
             store_chunk(bytes, index, value.as_number_unchecked().to_le_bytes());
         }
-        _ => return false,
+        _ => return None,
     }
-    true
+    Some(true)
 }
 
 #[inline(always)]
