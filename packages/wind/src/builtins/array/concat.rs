@@ -12,7 +12,7 @@ use smallvec::SmallVec;
 use crate::atom::Atom;
 use crate::builtins::R;
 use crate::builtins::{MAX_DENSE_ARRAY_LEN, elements_from_owned};
-use crate::heap::{ElementsKind, ObjectKind};
+use crate::heap::{DenseView, ElementsKind, ObjectKind};
 use crate::value::{ElementsId, ShapeId, Value};
 use crate::vm::{Vm, new_array, plain_object};
 
@@ -51,12 +51,7 @@ pub(super) fn concat_plain(vm: &mut Vm, this: Value, args: &[Value]) -> Option<R
             }
             Part::All(kind) => {
                 length += kind.len() as usize;
-                integers &= matches!(
-                    kind,
-                    ElementsKind::PackedI32(_)
-                        | ElementsKind::InlineI32 { .. }
-                        | ElementsKind::Empty
-                );
+                integers &= matches!(kind.as_dense(), Some(DenseView::I32(_) | DenseView::Empty));
             }
         }
         parts.push(part);
@@ -71,11 +66,11 @@ pub(super) fn concat_plain(vm: &mut Vm, this: Value, args: &[Value]) -> Option<R
         for part in &parts {
             match part {
                 Part::One(value) => joined.extend(value.as_i32()),
-                Part::All(ElementsKind::PackedI32(data)) => joined.extend_from_slice(data),
-                Part::All(ElementsKind::InlineI32 { len, data }) => {
-                    joined.extend_from_slice(ElementsKind::inline_i32_slice(*len, data));
+                Part::All(kind) => {
+                    if let Some(DenseView::I32(data)) = kind.as_dense() {
+                        joined.extend_from_slice(data);
+                    }
                 }
-                Part::All(_) => {}
             }
         }
         ElementsKind::PackedI32(joined)
@@ -93,10 +88,7 @@ pub(super) fn concat_plain(vm: &mut Vm, this: Value, args: &[Value]) -> Option<R
     if let Err(err) = vm.charge_work(length as u64) {
         return Some(Err(err));
     }
-    if matches!(
-        kind,
-        ElementsKind::PackedValues(_) | ElementsKind::InlineValue(_)
-    ) {
+    if matches!(kind.as_dense(), Some(DenseView::Values(_))) {
         let base = vm.enter_roots();
         vm.root_temp(this);
         super::root_args(vm, args);
@@ -130,9 +122,8 @@ fn part(vm: &Vm, item: Value) -> Option<Part<'_>> {
         return Some(Part::All(&EMPTY_ELEMENTS));
     };
     let kind = vm.heap.elements.get(elements)?;
-    match kind {
-        ElementsKind::Sparse(_) => None,
-        ElementsKind::PackedValues(data) if data.iter().any(|value| value.is_empty()) => None,
+    match kind.as_dense()? {
+        DenseView::Values(data) if data.iter().any(|value| value.is_empty()) => None,
         _ => Some(Part::All(kind)),
     }
 }
@@ -204,22 +195,19 @@ fn slice_kind(
     start_arg: Value,
     end_arg: Value,
 ) -> Option<(ElementsKind, u64)> {
-    if matches!(kind, ElementsKind::Sparse(_)) {
-        return None;
-    }
-    let len = kind.len();
+    let dense = kind.as_dense()?;
+    let len = dense.len() as u32;
     let start = plain_slice_bound(start_arg, len, 0)?;
     let end = plain_slice_bound(end_arg, len, len)?;
     let lo = start as usize;
     let hi = (end as usize).max(lo);
-    match kind {
-        ElementsKind::Empty => Some((ElementsKind::Empty, 0)),
-        ElementsKind::PackedI32(data) => Some((pack_i32_slice(&data[lo..hi]), (hi - lo) as u64)),
-        ElementsKind::InlineI32 { len, data } => {
-            let sub = &ElementsKind::inline_i32_slice(*len, data)[lo..hi];
+    match dense {
+        DenseView::Empty => Some((ElementsKind::Empty, 0)),
+        DenseView::I32(data) => {
+            let sub = &data[lo..hi];
             Some((pack_i32_slice(sub), sub.len() as u64))
         }
-        ElementsKind::PackedF64(data) => {
+        DenseView::F64(data) => {
             let sliced = if lo == hi {
                 ElementsKind::Empty
             } else {
@@ -227,21 +215,13 @@ fn slice_kind(
             };
             Some((sliced, (hi - lo) as u64))
         }
-        ElementsKind::PackedValues(data) => {
+        DenseView::Values(data) => {
             let sub = &data[lo..hi];
             if sub.iter().any(|value| value.is_empty()) {
                 return None;
             }
             Some((pack_value_slice(sub), sub.len() as u64))
         }
-        ElementsKind::InlineValue(v) => {
-            if lo == hi {
-                Some((ElementsKind::Empty, 0))
-            } else {
-                Some((ElementsKind::InlineValue(*v), 1))
-            }
-        }
-        ElementsKind::Sparse(_) => unreachable!(),
     }
 }
 
@@ -301,40 +281,21 @@ fn join_values(left: &[Value], right: &[Value], len: usize) -> Option<ElementsKi
 }
 
 #[inline(always)]
-fn as_i32_slice(kind: &ElementsKind) -> Option<&[i32]> {
-    match kind {
-        ElementsKind::Empty => Some(&[]),
-        ElementsKind::PackedI32(data) => Some(data),
-        ElementsKind::InlineI32 { len, data } => Some(ElementsKind::inline_i32_slice(*len, data)),
-        _ => None,
-    }
-}
-
-#[inline(always)]
-fn as_value_slice(kind: &ElementsKind) -> Option<&[Value]> {
-    match kind {
-        ElementsKind::Empty => Some(&[]),
-        ElementsKind::PackedValues(data) => Some(data),
-        ElementsKind::InlineValue(v) => Some(core::slice::from_ref(v)),
-        _ => None,
-    }
-}
-
-#[inline(always)]
 fn join_two_kinds(lk: &ElementsKind, rk: &ElementsKind, len: usize) -> Option<ElementsKind> {
-    if matches!((lk, rk), (ElementsKind::Empty, ElementsKind::Empty)) {
-        return Some(ElementsKind::Empty);
-    }
-    if let (Some(a), Some(b)) = (as_i32_slice(lk), as_i32_slice(rk)) {
-        return Some(join_i32(a, b, len));
-    }
-    if let (Some(a), Some(b)) = (as_value_slice(lk), as_value_slice(rk)) {
-        return join_values(a, b, len);
-    }
-    match (lk, rk) {
-        (ElementsKind::PackedF64(a), ElementsKind::PackedF64(b)) => Some(join_f64(a, b, len)),
-        (ElementsKind::PackedF64(a), ElementsKind::Empty) => Some(join_f64(a, &[], len)),
-        (ElementsKind::Empty, ElementsKind::PackedF64(b)) => Some(join_f64(&[], b, len)),
+    match (lk.as_dense()?, rk.as_dense()?) {
+        (DenseView::Empty, DenseView::Empty) => Some(ElementsKind::Empty),
+        (DenseView::I32(a), DenseView::I32(b)) => Some(join_i32(a, b, len)),
+        (DenseView::I32(a), DenseView::Empty) | (DenseView::Empty, DenseView::I32(a)) => {
+            Some(join_i32(a, &[], len))
+        }
+        (DenseView::F64(a), DenseView::F64(b)) => Some(join_f64(a, b, len)),
+        (DenseView::F64(a), DenseView::Empty) | (DenseView::Empty, DenseView::F64(a)) => {
+            Some(join_f64(a, &[], len))
+        }
+        (DenseView::Values(a), DenseView::Values(b)) => join_values(a, b, len),
+        (DenseView::Values(a), DenseView::Empty) | (DenseView::Empty, DenseView::Values(a)) => {
+            join_values(a, &[], len)
+        }
         _ => None,
     }
 }
@@ -408,10 +369,7 @@ fn slice_fast_other(
     if vm.fuel != u64::MAX && vm.charge_work(work).is_err() {
         return Value::EMPTY;
     }
-    if matches!(
-        sliced,
-        ElementsKind::PackedValues(_) | ElementsKind::InlineValue(_)
-    ) {
+    if matches!(sliced.as_dense(), Some(DenseView::Values(_))) {
         let base = vm.enter_roots();
         vm.root_temp(this);
         let out = new_array(vm, sliced);
@@ -432,10 +390,8 @@ fn slice_i32_fast(
     proto: crate::value::ObjectId,
 ) -> Option<Value> {
     let (lo, hi, d0, d1, d2) = {
-        let slice = match vm.heap.elements.get(id)? {
-            ElementsKind::PackedI32(data) => data.as_slice(),
-            ElementsKind::InlineI32 { len, data } => ElementsKind::inline_i32_slice(*len, data),
-            _ => return None,
+        let Some(DenseView::I32(slice)) = vm.heap.elements.get(id)?.as_dense() else {
+            return None;
         };
         let len = slice.len() as u32;
         let Some(start) = plain_slice_bound(start_arg, len, 0) else {
@@ -529,10 +485,7 @@ fn concat_fast_other(
     if vm.fuel != u64::MAX && vm.charge_work(len).is_err() {
         return Value::EMPTY;
     }
-    if matches!(
-        kind,
-        ElementsKind::PackedValues(_) | ElementsKind::InlineValue(_)
-    ) {
+    if matches!(kind.as_dense(), Some(DenseView::Values(_))) {
         let base = vm.enter_roots();
         vm.root_temp(this);
         vm.root_temp(other);

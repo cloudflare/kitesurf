@@ -4,14 +4,12 @@
 
 //! Specialized dense-array search kernels for indexOf, includes, and lastIndexOf.
 
-use crate::heap::{ElementsKind, Heap, ObjectKind};
+use crate::heap::{DenseView, ElementsKind, Heap, ObjectKind};
 use crate::string::{DYNAMIC_ID_OFFSET, JsStringData, StringArena, Text};
-use crate::value::{BigIntId, ShapeId, StringId, Value};
+use crate::value::{BigIntId, ElementsId, ObjectId, ShapeId, StringId, Value};
 use crate::vm::Vm;
 
 use super::IndexEqMode;
-
-mod inline;
 
 /// Result of a dense search in one word: `>= 0` found index, `-1` absent, `-2` bail.
 /// Returning a single `i64` avoids shadow-stack sret spills in Wasm on short searches.
@@ -71,31 +69,20 @@ pub(crate) fn search_shortcut_fwd(
     let Some(kind) = vm.heap.elements.get(elements) else {
         return Value::EMPTY;
     };
-    let (len, hit) = match kind {
-        ElementsKind::Empty => {
+    let len = kind.len();
+    let hit = match kind.as_dense() {
+        Some(DenseView::Empty) => {
             return match mode {
                 IndexEqMode::StrictEq => Value::from_i32(-1),
                 IndexEqMode::SameValueZero => Value::FALSE,
             };
         }
-        ElementsKind::Sparse(_) => return Value::EMPTY,
-        ElementsKind::InlineI32 { len, data } => {
-            (u32::from(*len), inline::i32_fwd(*len, data, wanted, 0))
+        Some(DenseView::I32(data)) => search_i32_fwd(data, wanted, 0),
+        Some(DenseView::F64(data)) => search_f64_fwd(data, wanted, 0, mode),
+        Some(DenseView::Values(_)) => {
+            search_values_fwd(vm, elements, wanted, 0, mode, header.proto)
         }
-        ElementsKind::InlineValue(v) => (1, inline::fwd(vm, *v, wanted, 0, mode, header.proto)),
-        ElementsKind::PackedI32(data) => (data.len() as u32, search_i32_fwd(data, wanted, 0)),
-        ElementsKind::PackedF64(data) => (data.len() as u32, search_f64_fwd(data, wanted, 0, mode)),
-        ElementsKind::PackedValues(data) => {
-            let len = data.len() as u32;
-            let proto_clear = crate::vm::inherits_no_index(vm, header.proto);
-            let Some(ElementsKind::PackedValues(data)) = vm.heap.elements.get(elements) else {
-                return Value::EMPTY;
-            };
-            (
-                len,
-                search_values_fwd(&vm.heap, data, wanted, 0, mode, proto_clear),
-            )
-        }
+        None => return Value::EMPTY,
     };
     if hit.is_bail() {
         return Value::EMPTY;
@@ -131,21 +118,13 @@ pub(crate) fn search_shortcut_rev(vm: &mut Vm, array: Value, wanted: Value) -> V
         return Value::EMPTY;
     };
     let len = kind.len();
-    let hit = match kind {
-        ElementsKind::Empty => return Value::from_i32(-1),
-        ElementsKind::Sparse(_) => return Value::EMPTY,
-        ElementsKind::InlineI32 { len: n, data } => inline::i32_rev(*n, data, wanted, len - 1),
-        ElementsKind::InlineValue(v) => inline::rev(vm, *v, wanted, len - 1, header.proto),
-        _ if len == 0 => return Value::from_i32(-1),
-        ElementsKind::PackedI32(data) => search_i32_rev(data, wanted, len - 1),
-        ElementsKind::PackedF64(data) => search_f64_rev(data, wanted, len - 1),
-        ElementsKind::PackedValues(_) => {
-            let proto_clear = crate::vm::inherits_no_index(vm, header.proto);
-            let Some(ElementsKind::PackedValues(data)) = vm.heap.elements.get(elements) else {
-                return Value::EMPTY;
-            };
-            search_values_rev(&vm.heap, data, wanted, len - 1, proto_clear)
-        }
+    let end = len.saturating_sub(1);
+    let hit = match kind.as_dense() {
+        Some(DenseView::Empty) => return Value::from_i32(-1),
+        Some(DenseView::I32(data)) => search_i32_rev(data, wanted, end),
+        Some(DenseView::F64(data)) => search_f64_rev(data, wanted, end),
+        Some(DenseView::Values(_)) => search_values_rev(vm, elements, wanted, end, header.proto),
+        None => return Value::EMPTY,
     };
     if hit.is_bail() {
         return Value::EMPTY;
@@ -188,20 +167,14 @@ pub(crate) fn search_dense_fwd(
     if u64::from(kind.len()) != len {
         return DenseHit::BAIL;
     }
-    match kind {
-        ElementsKind::Empty => DenseHit::NOT_FOUND,
-        ElementsKind::Sparse(_) => DenseHit::BAIL,
-        ElementsKind::InlineI32 { len: n, data } => inline::i32_fwd(*n, data, search, from),
-        ElementsKind::InlineValue(v) => inline::dense_fwd(vm, *v, search, from, mode, header.proto),
-        ElementsKind::PackedI32(data) => search_i32_fwd(data, search, from),
-        ElementsKind::PackedF64(data) => search_f64_fwd(data, search, from, mode),
-        ElementsKind::PackedValues(_) => {
-            let proto_clear = crate::vm::inherits_no_index(vm, header.proto);
-            let Some(ElementsKind::PackedValues(data)) = vm.heap.elements.get(elements) else {
-                return DenseHit::BAIL;
-            };
-            search_values_fwd(&vm.heap, data, search, from, mode, proto_clear)
+    match kind.as_dense() {
+        Some(DenseView::Empty) => DenseHit::NOT_FOUND,
+        Some(DenseView::I32(data)) => search_i32_fwd(data, search, from),
+        Some(DenseView::F64(data)) => search_f64_fwd(data, search, from, mode),
+        Some(DenseView::Values(_)) => {
+            search_values_fwd(vm, elements, search, from, mode, header.proto)
         }
+        None => DenseHit::BAIL,
     }
 }
 
@@ -240,20 +213,12 @@ pub(crate) fn search_dense_rev(
         return DenseHit::NOT_FOUND;
     }
     let end = start.min(max - 1);
-    match kind {
-        ElementsKind::Empty => DenseHit::NOT_FOUND,
-        ElementsKind::Sparse(_) => DenseHit::BAIL,
-        ElementsKind::InlineI32 { len: n, data } => inline::i32_rev(*n, data, search, end),
-        ElementsKind::InlineValue(v) => inline::rev(vm, *v, search, end, header.proto),
-        ElementsKind::PackedI32(data) => search_i32_rev(data, search, end),
-        ElementsKind::PackedF64(data) => search_f64_rev(data, search, end),
-        ElementsKind::PackedValues(_) => {
-            let proto_clear = crate::vm::inherits_no_index(vm, header.proto);
-            let Some(ElementsKind::PackedValues(data)) = vm.heap.elements.get(elements) else {
-                return DenseHit::BAIL;
-            };
-            search_values_rev(&vm.heap, data, search, end, proto_clear)
-        }
+    match kind.as_dense() {
+        Some(DenseView::Empty) => DenseHit::NOT_FOUND,
+        Some(DenseView::I32(data)) => search_i32_rev(data, search, end),
+        Some(DenseView::F64(data)) => search_f64_rev(data, search, end),
+        Some(DenseView::Values(_)) => search_values_rev(vm, elements, search, end, header.proto),
+        None => DenseHit::BAIL,
     }
 }
 
@@ -266,24 +231,11 @@ pub(super) fn index_of_dense_pure(
     if target.is_empty() {
         return None;
     }
-    match elements {
-        ElementsKind::Empty | ElementsKind::Sparse(_) => None,
-        ElementsKind::PackedI32(data) => search_i32_fwd(data, target, from).index(),
-        ElementsKind::PackedF64(data) => search_f64_fwd(data, target, from, mode).index(),
-        ElementsKind::InlineI32 { len, data } => {
-            let data = ElementsKind::inline_i32_slice(*len, data);
-            search_i32_fwd(data, target, from).index()
-        }
-        ElementsKind::InlineValue(v) => {
-            let slice = core::slice::from_ref(v).get(from as usize..)?;
-            let found = if target.is_number() {
-                find_number_fwd(slice, target, mode)
-            } else {
-                find_u64_fwd(slice, target.to_bits())
-            };
-            found.map(|rel| from + rel as u32)
-        }
-        ElementsKind::PackedValues(data) => {
+    match elements.as_dense()? {
+        DenseView::Empty => None,
+        DenseView::I32(data) => search_i32_fwd(data, target, from).index(),
+        DenseView::F64(data) => search_f64_fwd(data, target, from, mode).index(),
+        DenseView::Values(data) => {
             let slice = data.get(from as usize..)?;
             let found = if target.is_number() {
                 find_number_fwd(slice, target, mode)
@@ -403,13 +355,22 @@ fn search_f64_rev(data: &[f64], target: Value, end: u32) -> DenseHit {
 
 #[inline(never)]
 fn search_values_fwd(
-    heap: &Heap,
-    data: &[Value],
+    vm: &mut Vm,
+    elements: ElementsId,
     target: Value,
     from: u32,
     mode: IndexEqMode,
-    proto_clear: bool,
+    proto: Option<ObjectId>,
 ) -> DenseHit {
+    let Some(DenseView::Values(data)) = vm.heap.elements.get_dense(elements) else {
+        return DenseHit::NOT_FOUND;
+    };
+    let single = data.len() == 1 && !data[0].is_empty();
+    let proto_clear = single || crate::vm::inherits_no_index(vm, proto);
+    let Some(DenseView::Values(data)) = vm.heap.elements.get_dense(elements) else {
+        return DenseHit::NOT_FOUND;
+    };
+    let heap = &vm.heap;
     let Some(slice) = data.get(from as usize..) else {
         return DenseHit::NOT_FOUND;
     };
@@ -437,12 +398,21 @@ fn search_values_fwd(
 
 #[inline(never)]
 fn search_values_rev(
-    heap: &Heap,
-    data: &[Value],
+    vm: &mut Vm,
+    elements: ElementsId,
     target: Value,
     end: u32,
-    proto_clear: bool,
+    proto: Option<ObjectId>,
 ) -> DenseHit {
+    let Some(DenseView::Values(data)) = vm.heap.elements.get_dense(elements) else {
+        return DenseHit::NOT_FOUND;
+    };
+    let single = data.len() == 1 && !data[0].is_empty();
+    let proto_clear = single || crate::vm::inherits_no_index(vm, proto);
+    let Some(DenseView::Values(data)) = vm.heap.elements.get_dense(elements) else {
+        return DenseHit::NOT_FOUND;
+    };
+    let heap = &vm.heap;
     let Some(slice) = data.get(..=end as usize) else {
         return DenseHit::NOT_FOUND;
     };

@@ -92,6 +92,31 @@ pub enum ElementsKind {
     InlineValue(Value),
 }
 
+/// Read-only dense view of an `ElementsKind`, borrowing packed storage and inline slices.
+#[derive(Clone, Copy)]
+pub enum DenseView<'a> {
+    Empty,
+    I32(&'a [i32]),
+    F64(&'a [f64]),
+    Values(&'a [Value]),
+}
+
+impl DenseView<'_> {
+    #[inline(always)]
+    pub fn len(self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::I32(data) => data.len(),
+            Self::F64(data) => data.len(),
+            Self::Values(data) => data.len(),
+        }
+    }
+    #[inline(always)]
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+}
+
 #[cfg(target_pointer_width = "32")]
 const _: () = assert!(core::mem::size_of::<Option<ElementsKind>>() == 16);
 
@@ -180,6 +205,20 @@ impl ElementsKind {
             _ => return None,
         };
         if value.is_empty() { None } else { Some(value) }
+    }
+
+    /// Borrows the dense elements as a read-only view; sparse storage has none.
+    #[inline(always)]
+    pub fn as_dense(&self) -> Option<DenseView<'_>> {
+        Some(match self {
+            Self::Sparse(_) => return None,
+            Self::Empty => DenseView::Empty,
+            Self::PackedI32(data) => DenseView::I32(data),
+            Self::InlineI32 { len, data } => DenseView::I32(Self::inline_i32_slice(*len, data)),
+            Self::PackedF64(data) => DenseView::F64(data),
+            Self::PackedValues(data) => DenseView::Values(data),
+            Self::InlineValue(v) => DenseView::Values(core::slice::from_ref(v)),
+        })
     }
 
     /// Returns the dense length or sparse entry count.
@@ -618,6 +657,12 @@ impl ElementsArena {
     #[inline(always)]
     pub fn get(&self, id: ElementsId) -> Option<&ElementsKind> {
         self.slots.get_raw(id.raw())
+    }
+
+    /// Borrows the dense view of the elements buffer at `id`; sparse buffers have none.
+    #[inline(always)]
+    pub fn get_dense(&self, id: ElementsId) -> Option<DenseView<'_>> {
+        self.get(id).and_then(ElementsKind::as_dense)
     }
 
     /// Mutably borrows the elements buffer at `id`.

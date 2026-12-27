@@ -11,7 +11,7 @@ use crate::atom::Atom;
 use crate::builtins::collections_ops::hash_parts;
 use crate::builtins::{R, err, make_array_owned};
 use crate::error::ErrorKind;
-use crate::heap::{ElementsKind, ObjectKind};
+use crate::heap::{DenseView, ElementsKind, ObjectKind};
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{Vm, get_element, get_property};
 
@@ -74,20 +74,12 @@ pub(crate) fn plain_array_values(vm: &mut Vm, source: Value) -> Option<SmallVec<
     if vm.heap.kind_of(id) != ObjectKind::Array || !array_fast_path_ok(vm, id) {
         return None;
     }
-    let values: SmallVec<[Value; 8]> = match vm.heap.elements.get(vm.heap.elements_of(id)?)? {
-        ElementsKind::PackedI32(items) => items.iter().map(|&item| Value::from_i32(item)).collect(),
-        ElementsKind::PackedF64(items) => items.iter().map(|&item| Value::from_f64(item)).collect(),
-        ElementsKind::PackedValues(items) => SmallVec::from_slice(items),
-        ElementsKind::InlineI32 { len, data } => ElementsKind::inline_i32_slice(*len, data)
-            .iter()
-            .map(|&item| Value::from_i32(item))
-            .collect(),
-        ElementsKind::InlineValue(value) => {
-            let mut out = SmallVec::new();
-            out.push(*value);
-            out
-        }
-        ElementsKind::Empty | ElementsKind::Sparse(_) => return None,
+    let dense = vm.heap.elements.get(vm.heap.elements_of(id)?)?.as_dense()?;
+    let values: SmallVec<[Value; 8]> = match dense {
+        DenseView::I32(items) => items.iter().map(|&item| Value::from_i32(item)).collect(),
+        DenseView::F64(items) => items.iter().map(|&item| Value::from_f64(item)).collect(),
+        DenseView::Values(items) => SmallVec::from_slice(items),
+        DenseView::Empty => return None,
     };
     let header = vm.heap.header(id);
     let length = crate::vm::property::current_array_length(vm, id, header, Atom::LENGTH);
@@ -206,16 +198,15 @@ fn insert_dense_array_into_set(vm: &mut Vm, set_id: ObjectId, arr_id: ObjectId) 
     let Some(kind) = elements.get(elements_id) else {
         return true;
     };
-    if matches!(kind, ElementsKind::Sparse(_))
-        || matches!(kind, ElementsKind::PackedValues(items) if items.iter().any(|value| value.is_empty()))
+    let Some(dense) = kind.as_dense() else {
+        return false;
+    };
+    if let DenseView::Values(items) = dense
+        && items.iter().any(|value| value.is_empty())
     {
         return false;
     }
-    if matches!(kind, ElementsKind::Empty)
-        || matches!(kind, ElementsKind::PackedI32(items) if items.is_empty())
-        || matches!(kind, ElementsKind::PackedF64(items) if items.is_empty())
-        || matches!(kind, ElementsKind::PackedValues(items) if items.is_empty())
-    {
+    if dense.is_empty() {
         return true;
     }
     let payload = super::keyed::ensure_slot::<Value>(vm, set_id);
@@ -244,29 +235,23 @@ fn insert_dense_array_into_set(vm: &mut Vm, set_id: ObjectId, arr_id: ObjectId) 
         );
         wrote_gc |= write.is_some();
     };
-    match kind {
-        ElementsKind::PackedI32(items) => {
+    match kind.as_dense() {
+        Some(DenseView::I32(items)) => {
             for &item in items {
                 store(Value::from_i32(item), &mut table);
             }
         }
-        ElementsKind::PackedF64(items) => {
+        Some(DenseView::F64(items)) => {
             for &item in items {
                 store(Value::from_f64(item), &mut table);
             }
         }
-        ElementsKind::PackedValues(items) => {
+        Some(DenseView::Values(items)) => {
             for &item in items {
                 store(item, &mut table);
             }
         }
-        ElementsKind::InlineI32 { len, data } => {
-            for &item in ElementsKind::inline_i32_slice(*len, data) {
-                store(Value::from_i32(item), &mut table);
-            }
-        }
-        ElementsKind::InlineValue(value) => store(*value, &mut table),
-        ElementsKind::Empty | ElementsKind::Sparse(_) => {}
+        Some(DenseView::Empty) | None => {}
     }
     drop(table);
     if wrote_gc {
@@ -380,29 +365,22 @@ fn dense_entry_pair(vm: &Vm, id: ObjectId) -> Option<(Value, Value)> {
     if header.shape != ShapeId::DENSE_ARRAY {
         return None;
     }
-    let elements = vm.heap.elements.get(header.elements?)?;
-    match elements {
-        ElementsKind::PackedI32(items) => Some((
+    let dense = vm.heap.elements.get(header.elements?)?.as_dense()?;
+    match dense {
+        DenseView::I32(items) => Some((
             Value::from_i32(*items.first()?),
             Value::from_i32(*items.get(1)?),
         )),
-        ElementsKind::PackedF64(items) => Some((
+        DenseView::F64(items) => Some((
             Value::from_f64(*items.first()?),
             Value::from_f64(*items.get(1)?),
         )),
-        ElementsKind::PackedValues(items) => {
+        DenseView::Values(items) => {
             let key = *items.first()?;
             let value = *items.get(1)?;
             (!key.is_empty() && !value.is_empty()).then_some((key, value))
         }
-        ElementsKind::InlineI32 { len, data } if *len >= 2 => {
-            let items = ElementsKind::inline_i32_slice(*len, data);
-            Some((Value::from_i32(items[0]), Value::from_i32(items[1])))
-        }
-        ElementsKind::Empty
-        | ElementsKind::InlineI32 { .. }
-        | ElementsKind::InlineValue(_)
-        | ElementsKind::Sparse(_) => None,
+        DenseView::Empty => None,
     }
 }
 
