@@ -32,7 +32,6 @@ impl Clone for Vm {
             lazy_compiled_bytes: self.lazy_compiled_bytes,
             bigint_scratch: self.bigint_scratch.clone(),
             scratch: super::ScratchPool::default(),
-            active_sort: None,
             active_joins: smallvec::SmallVec::new(),
             intrinsics: self.intrinsics,
             atom_prototype: self.atom_prototype,

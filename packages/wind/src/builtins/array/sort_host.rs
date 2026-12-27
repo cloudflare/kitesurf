@@ -140,7 +140,6 @@ pub(super) fn collect_sortable(
 }
 
 /// Sorts rooted values, none of them undefined, in the order in which V8 compares them.
-/// Plain JS comparators stay inside `run_u32` via `sort_in_loop` for both `sort` and `toSorted`.
 pub(super) fn sort_defined_values(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -151,10 +150,7 @@ pub(super) fn sort_defined_values(
         return Ok(());
     }
     if !comparator.is_undefined() {
-        if crate::vm::sort_in_loop(vm, host, values, comparator)? {
-            return Ok(());
-        }
-        return sort_with_callback_slow(vm, host, values, comparator);
+        return sort_with_callback(vm, host, values, comparator);
     }
     if values
         .iter()
@@ -167,9 +163,8 @@ pub(super) fn sort_defined_values(
     sort_primitives_by_text(vm, host, values)
 }
 
-#[cold]
 #[inline(never)]
-fn sort_with_callback_slow(
+fn sort_with_callback(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     values: &mut Vec<Value>,

@@ -28,6 +28,7 @@ use super::{
 };
 mod array_like;
 pub(crate) mod checks;
+mod fast;
 pub(crate) use checks::{
     create_list_from_array_like, from_property_descriptor, is_compatible_descriptor,
     merge_descriptor,
@@ -187,8 +188,10 @@ fn call_trap(
     handler: Value,
     args: &[Value],
 ) -> R<Value> {
-    if let Some(result) = crate::vm::call_plain_trap(vm, host, trap, handler, args) {
-        return result;
+    if let Some(id) = trap.as_object()
+        && let Some(target) = crate::vm::find_plain(vm, id)
+    {
+        return crate::vm::invoke_plain(vm, host, &target, handler, args, 2);
     }
     call_function_weighted(vm, host, trap, handler, args, 2)
 }
@@ -286,11 +289,6 @@ fn hop(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, trap: Atom) -> R
     }
 }
 
-/// Whether a definition on `receiver` goes straight to `target`. It does for a proxy that only
-/// watches reads and assignments, whose `set` trap mostly ends with `Reflect.set`.
-pub(crate) fn defines_on(vm: &mut Vm, receiver: Value, target: ObjectId) -> bool {
-    plain_object::proxy_defines_on(vm, receiver, target)
-}
 fn target_has_call(vm: &Vm, target: Value) -> bool {
     match target.as_object() {
         Some(id) if vm.heap.kind_of(id) == ObjectKind::Proxy => {
@@ -534,7 +532,7 @@ pub fn proxy_get(
     atom: Atom,
     receiver: Value,
 ) -> R<Value> {
-    if let Some(outcome) = crate::vm::fast_proxy_get(vm, host, id, atom, receiver) {
+    if let Some(outcome) = fast::fast_proxy_get(vm, host, id, atom, receiver) {
         return outcome;
     }
     proxy_get_slow(vm, host, id, atom, receiver)
@@ -573,7 +571,7 @@ pub fn proxy_set(
     value: Value,
     receiver: Value,
 ) -> R<bool> {
-    if let Some(outcome) = crate::vm::fast_proxy_set(vm, host, id, atom, value, receiver) {
+    if let Some(outcome) = fast::fast_proxy_set(vm, host, id, atom, value, receiver) {
         return outcome;
     }
     proxy_set_slow(vm, host, id, atom, value, receiver)
@@ -611,8 +609,7 @@ fn proxy_set_slow(
 }
 /// Implements the `Proxy` `[[HasProperty]]` internal method and its trap.
 pub fn proxy_has(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, atom: Atom) -> R<bool> {
-    crate::vm::fast_proxy_has(vm, host, id, atom)
-        .unwrap_or_else(|| proxy_has_slow(vm, host, id, atom))
+    fast::fast_proxy_has(vm, host, id, atom).unwrap_or_else(|| proxy_has_slow(vm, host, id, atom))
 }
 #[optimize(size)]
 #[cold]
@@ -641,7 +638,7 @@ pub fn proxy_delete_property(
     id: ObjectId,
     atom: Atom,
 ) -> R<bool> {
-    crate::vm::fast_proxy_delete(vm, host, id, atom)
+    fast::fast_proxy_delete(vm, host, id, atom)
         .unwrap_or_else(|| proxy_delete_property_slow(vm, host, id, atom))
 }
 #[optimize(size)]

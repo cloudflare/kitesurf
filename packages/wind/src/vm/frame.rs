@@ -42,10 +42,6 @@ pub const FRAME_IS_DELEGATE: u16 = 1 << 10;
 /// A generator that runs for a spread. Nothing happens there between two values, so it leaves
 /// them on the handle stack and goes on at once.
 pub const FRAME_COLLECTS: u16 = 1 << 11;
-/// Runs the trap of a proxy. Its return has to check the answer against the target first. The
-/// caller has that in its last registers, which `call::trap` adds to it for as long.
-pub const FRAME_IS_TRAP: u16 = 1 << 13;
-
 /// An async function. Its `await` ends the loop that runs it and leaves the frame in place, for
 /// the code that started the loop to put away.
 pub const FRAME_IS_ASYNC: u16 = 1 << 12;
@@ -55,7 +51,7 @@ pub const FRAME_IS_ASYNC: u16 = 1 << 12;
 pub const FRAME_IS_ROUND: u16 = 1 << 14;
 
 /// Frame flag: a `for-of` generator is parked above this frame on `vm.regs`.
-/// Keeps `fast_return` and `finish_invoked` out of the fast path so it spills first.
+/// Keeps `fast_return` out of the fast path so it spills first.
 pub const FRAME_HAS_PARKED: u16 = 1 << 15;
 
 /// Names no register, as a frame always has fewer. A setter returns to it, because assignments

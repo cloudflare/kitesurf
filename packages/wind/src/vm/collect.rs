@@ -8,8 +8,8 @@
 use super::Vm;
 use super::frame::{
     CLEAR_ON_RETURN, FRAME_IS_ASYNC, FRAME_IS_ENTRY, FRAME_IS_GENERATOR, FRAME_IS_INVOKE,
-    FRAME_IS_ROUND, FRAME_IS_SUPER, FRAME_IS_TRAP, MAX_CALL_DEPTH, METHOD_GET_DST,
-    PROMISE_EXEC_DST, PendingCompletion,
+    FRAME_IS_ROUND, FRAME_IS_SUPER, MAX_CALL_DEPTH, METHOD_GET_DST, PROMISE_EXEC_DST,
+    PendingCompletion,
 };
 use crate::compiler::bytecode::{Opcode, decode_a, decode_op};
 use crate::gc::GcStats;
@@ -54,12 +54,8 @@ impl Vm {
     /// Overwrites stale `CallMethodIc` destination registers with the active callee before GC.
     /// `push_closure_fast` skips that store on hot calls, which can otherwise pin a prior result.
     fn clear_method_call_slots(&mut self) {
-        const SKIP_CALLEE: u16 = FRAME_IS_ENTRY
-            | FRAME_IS_INVOKE
-            | FRAME_IS_ROUND
-            | FRAME_IS_GENERATOR
-            | FRAME_IS_TRAP
-            | FRAME_IS_SUPER;
+        const SKIP_CALLEE: u16 =
+            FRAME_IS_ENTRY | FRAME_IS_INVOKE | FRAME_IS_ROUND | FRAME_IS_GENERATOR | FRAME_IS_SUPER;
         for idx in 1..self.frames.len() {
             let caller = self.frames[idx - 1];
             let callee = self.frames[idx];

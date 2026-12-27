@@ -781,4 +781,121 @@ mod tests {
             "9/9/10|8/8|7/7|20,30/20,30|v:10,ret:20:false,err:boom"
         );
     }
+
+    use crate::eval_fresh;
+
+    fn check(source: &str, expected: &str) {
+        let actual = eval_fresh(source).unwrap_or_else(|error| error.to_string());
+        assert_eq!(actual, expected, "{source}");
+    }
+
+    #[test]
+    fn array_from_plain_args_and_midloop_mutations() {
+        check(
+            r#"
+        const out1 = [];
+        Array.from({ length: 4 }, function (v, k) {
+            out1.push(this.tag + ":" + v + ":" + k + ":" + arguments.length);
+        }, { tag: "T" });
+        const zero = Array.from({ length: 0 }, () => { throw new Error("no"); }).length;
+        const nullProto = Object.assign(Object.create(null), { length: 3 });
+        const even = Array.from(nullProto, (_, i) => i * 2).join(",");
+        const tagged = Array.from({ length: 3, tag: "x" }, (_, i) => i + 1).join(",");
+        [out1.join(","), zero, even, tagged].join("|")
+        "#,
+            "T:undefined:0:2,T:undefined:1:2,T:undefined:2:2,T:undefined:3:2|0|0,2,4|1,2,3",
+        );
+        check(
+            r#"
+        const obj = { length: 4 };
+        const a = Array.from(obj, function (v, k) {
+            if (k === 1) obj[2] = 99;
+            return v;
+        });
+        const obj2 = { length: 3 };
+        const b = Array.from(obj2, function (v, k) {
+            if (k === 0) Object.defineProperty(Object.prototype, "1", { value: 77, configurable: true });
+            return v;
+        });
+        delete Object.prototype[1];
+        const obj3 = { length: 3 };
+        const c = Array.from(obj3, function (v, k) {
+            if (k === 0) Object.setPrototypeOf(obj3, { 2: 55 });
+            return v;
+        });
+        const show = (list) => list.map((v) => String(v)).join(",");
+        [show(a), show(b), show(c)].join("|")
+        "#,
+            "undefined,undefined,99,undefined|undefined,77,undefined|undefined,undefined,55",
+        );
+    }
+
+    #[test]
+    fn array_from_subclass_species_setter_proxy_getter_and_errors() {
+        check(
+            r#"
+        class Sub extends Array {}
+        const sub = Sub.from({ length: 2 }, (_, i) => i + 10);
+        const first = [sub instanceof Sub, sub.join(",")].join(":");
+
+        Object.defineProperty(Array, Symbol.species, {
+            get() { throw new Error("species"); },
+            configurable: true,
+        });
+        const second = Array.from({ length: 2 }, (_, i) => i).join(",");
+
+        let setterCalls = 0;
+        Object.defineProperty(Array.prototype, "0", {
+            set() { setterCalls++; },
+            configurable: true,
+        });
+        const made = Array.from({ length: 2 }, (_, i) => i + 5);
+        const third = setterCalls + ":" + made.join(",");
+        delete Array.prototype[0];
+
+        const log = [];
+        const proxy = new Proxy({ length: 2 }, {
+            get(target, key) { log.push(String(key)); return target[key]; },
+        });
+        const fourth = Array.from(proxy, (v, i) => String(v) + i).join(",");
+
+        const getter = {
+            get length() { log.push("lenG"); return 2; },
+        };
+        const fifth = Array.from(getter, (v, i) => i).join(",");
+        const sixth = log.join(",");
+        delete Array[Symbol.species];
+
+        [first, second, third, fourth, fifth, sixth].join("|")
+        "#,
+            "true:10,11|0,1|0:5,6|undefined0,undefined1|0,1|Symbol(Symbol.iterator),length,0,1,lenG",
+        );
+        check(
+            r#"
+        Object.prototype[Symbol.iterator] = function* () { yield 10; yield 21; };
+        let iter;
+        try {
+            iter = Array.from({ length: 2 }).join(",");
+        } finally {
+            delete Object.prototype[Symbol.iterator];
+        }
+        let nonCallable;
+        try {
+            Array.from({ length: 2 }, 123);
+            nonCallable = "no";
+        } catch (e) {
+            nonCallable = e.name;
+        }
+        let thrown;
+        try {
+            Array.from({ length: 3 }, () => { throw new RangeError("stop"); });
+            thrown = "no";
+        } catch (e) {
+            thrown = e.name + ":" + e.message;
+        }
+        [iter, nonCallable, thrown].join("|")
+        "#,
+            "10,21|TypeError|RangeError:stop",
+        );
+    }
 }

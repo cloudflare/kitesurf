@@ -2,13 +2,13 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Functions that a built-in calls once per element. A typical one is so short that checking
-//! it before every call costs more than running it, so the built-in checks it once.
+//! The single way Rust calls back into JS: guarded plain-closure invocation and repeated
+//! callback sessions with shared rooting, stack and unwind protection.
 
 use smallvec::SmallVec;
 
 use crate::builtins::function::FLAG_BOUND;
-use crate::builtins::sort::{OrderStep, machine::ActiveSort};
+use crate::builtins::sort::OrderStep;
 use crate::builtins::to_num;
 use crate::compiler::bytecode::Entry;
 use crate::error::{ErrorKind, JsError};
@@ -16,16 +16,107 @@ use crate::heap::FLAG_CTOR;
 use crate::host::HostHooks;
 use crate::value::{ChunkId, ObjectId, Value};
 
-use super::super::frame::{
-    FRAME_COLLECTS, FRAME_HAS_COLD, FRAME_HAS_PARKED, FRAME_IS_CONSTRUCT, FRAME_IS_ENTRY,
-    FRAME_IS_GENERATOR, FRAME_IS_GUARDED, FRAME_IS_INVOKE, FRAME_IS_ROUND, MAX_CALL_DEPTH,
+use super::super::frame::{FRAME_COLLECTS, FRAME_IS_GUARDED, FRAME_IS_INVOKE, MAX_CALL_DEPTH};
+use super::super::{
+    ELEMENT_ACCESS_WORK, NATIVE_WORK_PER_STEP, NativeCallGuard, RunStep, Vm, VmRunGuard,
 };
-use super::super::{ELEMENT_ACCESS_WORK, NATIVE_WORK_PER_STEP, RunStep, Vm};
-use super::start::{Place, closure_parts, find_plain, pass, push, target_cached};
-use super::{ERR_MAX_STACK, ERR_NO_CHUNK, body_of, closure_chunk, forward, push_invoke_frame};
+use super::start::{Place, Target, closure_parts, find_plain, pass, push, target_cached};
+use super::{
+    ERR_MAX_STACK, ERR_NO_CHUNK, body_of, closure_chunk, forward, pop_frame_for_unwind,
+    push_invoke_frame,
+};
 
-#[path = "driver.rs"]
-mod driver;
+/// Protects all calls of a loop the way `call_value` protects a single one: a panic leaves no
+/// frame behind, and the calls count as one more level of native recursion.
+struct LoopGuard<'a> {
+    run: VmRunGuard<'a>,
+    entered: bool,
+    root_base: Option<usize>,
+}
+
+impl Drop for LoopGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(base) = self.root_base {
+            self.run.vm.exit_roots(base);
+        }
+        if self.entered {
+            self.run.vm.leave_stack_guard(1);
+        }
+    }
+}
+
+/// Pops the frames left by a driver's calls, down to those that were there before it.
+#[cold]
+#[inline(never)]
+fn pop_frames(vm: &mut Vm, callers: usize) {
+    while vm.frames.len() > callers {
+        pop_frame_for_unwind(vm);
+    }
+}
+
+/// Runs `body` under the loop guard: the unwind guard covers every frame the body pushes, and
+/// the root frame and stack-guard entry are released on every exit path.
+#[inline(always)]
+fn guarded_loop<T>(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    entered: bool,
+    root_base: Option<usize>,
+    body: impl FnOnce(&mut Vm, &mut dyn HostHooks<Vm>, usize) -> Result<T, JsError>,
+) -> Result<T, JsError> {
+    let callers = vm.frames.len();
+    let mut guard = LoopGuard {
+        run: VmRunGuard::new(vm, callers),
+        entered,
+        root_base,
+    };
+    let result = body(guard.run.vm, host, callers);
+    guard.run.armed = false;
+    drop(guard);
+    result
+}
+
+/// Runs a single plain closure frame from Rust under the shared stack, root and unwind guards.
+/// Callers resolve `target` with `find_plain` first so only plain closures use this path.
+pub(crate) fn invoke_plain(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    target: &Target,
+    this: Value,
+    args: &[Value],
+    weight: u32,
+) -> Result<Value, JsError> {
+    let Some(guard) = NativeCallGuard::enter_weighted(vm, weight) else {
+        return Err(JsError::new(ErrorKind::RangeError, ERR_MAX_STACK));
+    };
+    let vm = &mut *guard.vm;
+    if vm.frames.len() >= MAX_CALL_DEPTH {
+        return Err(JsError::new(ErrorKind::RangeError, ERR_MAX_STACK));
+    }
+    let callers = vm.frames.len();
+    let mut run_guard = VmRunGuard::new(vm, callers);
+    let base = run_guard.vm.enter_roots();
+    run_guard.vm.root_temp(Value::from_object(target.closure));
+    run_guard.vm.root_temp(this);
+    for &arg in args {
+        run_guard.vm.root_temp(arg);
+    }
+    if run_guard.vm.parked_gen.is_some() {
+        super::super::iter::spill_parked(run_guard.vm);
+    }
+    run_guard.vm.clear_pending_thrown();
+    let frame_base = run_guard.vm.register_top();
+    let place = Place {
+        flags: FRAME_IS_INVOKE | FRAME_IS_GUARDED,
+        ..Place::new(frame_base, args.len())
+    };
+    push(run_guard.vm, target, place);
+    pass(run_guard.vm, frame_base, this, args);
+    let outcome = run_guard.vm.run_top_frame(host);
+    run_guard.armed = false;
+    run_guard.vm.exit_roots(base);
+    outcome
+}
 
 /// A function together with the receiver of all its calls. Built-ins get one from
 /// `with_callback_dyn`, whose guard covers every call that is made with it.
@@ -128,7 +219,15 @@ impl Callback {
         args: &[Value],
     ) -> Result<Value, JsError> {
         vm.charge_work(NATIVE_WORK_PER_STEP)?;
-        self.invoke(vm, host, args)
+        let roots = vm.heap.roots.len();
+        for &arg in args {
+            if arg.is_gc_managed() {
+                vm.root_temp(arg);
+            }
+        }
+        let result = self.invoke(vm, host, args);
+        vm.heap.roots.truncate(roots);
+        result
     }
 
     #[inline]
@@ -249,9 +348,25 @@ fn charge_order_work(vm: &mut Vm) -> Result<(), JsError> {
 #[inline(always)]
 fn run(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
     let roots = vm.heap.roots.len();
-    let result = vm.run_top_frame(host);
+    let result = run_invoked_frame(vm, host);
     vm.heap.roots.truncate(roots);
     result
+}
+
+/// Runs the top invoke frame to completion under the caller's active-frame guard.
+#[inline(always)]
+fn run_invoked_frame(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
+    vm.safe_point(host);
+    loop {
+        let RunStep::Return(value) = vm.run_bytecode_unguarded(host) else {
+            continue;
+        };
+        if vm.pending_error.is_some() || vm.pending_throw.is_some() {
+            return Err(vm.take_failure(host));
+        }
+        vm.clear_pending_thrown();
+        return Ok(value);
+    }
 }
 
 /// Runs a loop that calls `callee` with the receiver `this`. When the stack is already full,
@@ -276,8 +391,8 @@ pub(crate) fn with_callback_dyn(
             this,
             direct,
         };
-        driver::guarded_loop(vm, host, entered, Some(base), |vm, host, _| {
-            body(vm, host, &callback)
+        guarded_loop(vm, host, entered, Some(base), |vm, host, _| {
+            super::super::slot::with_active_frame_guard(|| body(vm, host, &callback))
         })
     })
 }
@@ -293,7 +408,7 @@ pub(crate) fn with_microtask_drain<T>(
         vm.clear_pending_thrown();
         let base = vm.enter_roots();
         let guarded = vm.enter_stack_guard(1);
-        driver::guarded_loop(vm, host, guarded, Some(base), |vm, host, _| {
+        guarded_loop(vm, host, guarded, Some(base), |vm, host, _| {
             super::super::slot::with_active_frame_guard(|| body(vm, host, guarded))
         })
     })
@@ -411,7 +526,7 @@ fn settle_reaction(vm: &mut Vm, callers: usize, value: Value) -> Result<Value, V
 #[cold]
 #[inline(never)]
 fn take_reaction_error(vm: &mut Vm, callers: usize) -> Value {
-    driver::pop_frames(vm, callers);
+    pop_frames(vm, callers);
     let thrown = vm.pending_throw.take();
     if let Some(error) = vm.pending_error.take() {
         return crate::vm::caught_value(vm, &error);
@@ -430,229 +545,6 @@ fn call_reaction_slow(
 ) -> Result<Value, Value> {
     vm.call_value(Value::from_object(handler), Value::UNDEFINED, &[arg0], host)
         .map_err(|error| crate::vm::caught_value(vm, &error))
-}
-
-/// Outcome of finishing an invoked frame at `Return`. `Rewound` reuses the active
-/// comparator frame in `run_u32` and jumps straight to PC 0 without leaving the loop.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum InvokeReturn {
-    Return,
-    Rewound,
-    Slow,
-}
-
-/// Drops the frame of a function that Rust has called, unless its return needs more work.
-/// Active sort frames step their comparator machine in-loop and rewind directly to PC 0.
-#[inline(always)]
-pub(crate) fn finish_invoked(vm: &mut Vm, value: Value) -> InvokeReturn {
-    const OTHER: u16 = FRAME_IS_ENTRY
-        | FRAME_IS_GENERATOR
-        | FRAME_IS_CONSTRUCT
-        | FRAME_HAS_COLD
-        | FRAME_HAS_PARKED;
-    let Some(frame) = vm.frames.last() else {
-        return InvokeReturn::Slow;
-    };
-    let (flags, reg_base) = (frame.flags(), frame.reg_base());
-    if flags & (OTHER | FRAME_IS_INVOKE) != FRAME_IS_INVOKE || vm.open_upvals_top > reg_base {
-        return InvokeReturn::Slow;
-    }
-    if flags & FRAME_IS_ROUND == 0 {
-        vm.frames.pop();
-        return InvokeReturn::Return;
-    }
-    if step_sort_fast(vm, reg_base, value) {
-        InvokeReturn::Rewound
-    } else {
-        InvokeReturn::Return
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn clear_sort_extra(vm: &mut Vm, from: usize, to: usize) {
-    if let Some(missing) = vm.regs.get_mut(from..to) {
-        missing.fill(Value::UNDEFINED);
-    }
-}
-
-crate::vm::slot::slot_dispatch!(
-    fn step_sort_fast -> (step_sort_fast_slot, step_sort_fast_slow, step_sort_fast_body)(
-        vm: &mut Vm,
-        reg_base: u32,
-        value: Value,
-    ) -> bool
-);
-
-#[inline(always)]
-fn step_sort_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
-    let base = reg_base as usize;
-    let frames_len = vm.frames.len();
-    let sort_matches = vm
-        .active_sort
-        .as_deref()
-        .is_some_and(|sort| ((sort.frame_depth ^ frames_len) | (sort.reg_base ^ base)) == 0);
-    if !sort_matches {
-        return false;
-    }
-    let Some(less) = negative_fast(value) else {
-        return false;
-    };
-    let Some(rounds) = super::rounds::enter_fast_round(vm) else {
-        return false;
-    };
-    let fuel = vm.fuel;
-    if fuel <= 1 {
-        return false;
-    }
-    let regs_len = vm.regs.len();
-    let Some(sort) = vm.active_sort.as_deref_mut() else {
-        return false;
-    };
-    let extra = usize::from(sort.extra_params);
-    if base + 3 + extra > regs_len {
-        return false;
-    }
-    let Some(slice) = vm.regs.get_mut(base + 1..base + 3) else {
-        return false;
-    };
-    let Ok(pair) = <&mut [Value; 2]>::try_from(slice) else {
-        return false;
-    };
-    if !sort.machine.step_into(less, pair) {
-        return false;
-    }
-    vm.tier_up.rounds = rounds;
-    if fuel != u64::MAX {
-        let total = vm.work_remainder.wrapping_add(ELEMENT_ACCESS_WORK);
-        vm.fuel = fuel - (total / NATIVE_WORK_PER_STEP);
-        vm.work_remainder = total & (NATIVE_WORK_PER_STEP - 1);
-    }
-    if extra != 0 {
-        clear_sort_extra(vm, base + 3, base + 3 + extra);
-    }
-    #[cfg(test)]
-    {
-        let end = vm.frames.last().map_or(0, |frame| frame.reg_end() as usize);
-        super::rounds::poison_unwritten(&mut vm.regs, base + 3 + extra, end);
-    }
-    true
-}
-
-struct ActiveSortGuard<'a> {
-    vm: &'a mut Vm,
-    saved: Option<Box<ActiveSort>>,
-    callers: usize,
-}
-
-impl Drop for ActiveSortGuard<'_> {
-    fn drop(&mut self) {
-        driver::pop_frames(self.vm, self.callers);
-        if let Some(saved) = self.saved.take() {
-            self.vm.active_sort = Some(saved);
-        } else if let Some(slot) = self.vm.active_sort.as_deref_mut() {
-            slot.frame_depth = 0;
-            slot.machine.release_buffers();
-        }
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn classify_sort_slow(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    value: Value,
-    callers: usize,
-) -> Result<bool, JsError> {
-    if let Some(less) = negative_fast(value) {
-        return Ok(less);
-    }
-    driver::pop_frames(vm, callers);
-    let base = vm.enter_roots();
-    vm.root_temp(value);
-    let result = to_num(vm, host, value);
-    vm.exit_roots(base);
-    Ok(result? < 0.0)
-}
-
-fn run_sort_driver(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    direct: &Direct,
-    values: &mut Vec<Value>,
-    callers: usize,
-) -> Result<(), JsError> {
-    let (mut active, saved) = match vm.active_sort.take() {
-        Some(existing) if !existing.is_active() => (existing, None),
-        other => (Box::new(ActiveSort::new()), other),
-    };
-    let input = core::mem::take(values);
-    let Some((first_left, first_right)) = active.machine.start(input) else {
-        *values = active.machine.take_values();
-        vm.active_sort = saved.or(Some(active));
-        return Ok(());
-    };
-    active.extra_params = direct.params.saturating_sub(2);
-    vm.active_sort = Some(active);
-    let guard = ActiveSortGuard { vm, saved, callers };
-
-    if guard.vm.fuel != u64::MAX {
-        charge_order_work(guard.vm)?;
-    }
-    direct.push(guard.vm, &[first_left, first_right], FRAME_IS_ROUND)?;
-    driver::sync_frame(guard.vm);
-
-    let roots = guard.vm.heap.roots.len();
-    let mut on_return =
-        |vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value| -> Result<bool, JsError> {
-            if vm
-                .active_sort
-                .as_deref()
-                .is_none_or(|sort| sort.machine.is_done())
-            {
-                return Ok(true);
-            }
-            let less = classify_sort_slow(vm, host, value, callers)?;
-            driver::step_round(vm, host, false)?;
-            let mut pair = [Value::UNDEFINED; 2];
-            let has_next = vm
-                .active_sort
-                .as_deref_mut()
-                .is_some_and(|sort| sort.machine.step_into(less, &mut pair));
-            if !has_next {
-                return Ok(true);
-            }
-            let [next_left, next_right] = pair;
-            if vm.fuel != u64::MAX {
-                charge_order_work(vm)?;
-            }
-            let base = driver::next_round(vm, direct, callers, &[next_left, next_right], false)?;
-            if let Some([a, b]) = vm.regs.get_mut(base + 1..base + 3) {
-                *a = next_left;
-                *b = next_right;
-            }
-            Ok(false)
-        };
-    driver::run_loop(guard.vm, host, roots, &mut on_return)?;
-    if let Some(sort) = guard.vm.active_sort.as_deref_mut() {
-        *values = sort.machine.take_values();
-    }
-    Ok(())
-}
-
-/// Runs a plain JS sort comparator inside `run_u32` via `ActiveSort`, returning `Ok(false)`
-/// when the comparator needs the general `with_callback_dyn` path instead.
-pub(crate) fn sort_in_loop(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    values: &mut Vec<Value>,
-    comparator: Value,
-) -> Result<bool, JsError> {
-    let mut run = |vm: &mut Vm, host: &mut dyn HostHooks<Vm>, direct: &Direct, callers: usize| {
-        run_sort_driver(vm, host, direct, values, callers).map(|()| Value::UNDEFINED)
-    };
-    driver::with_direct_loop(vm, host, comparator, &[], &mut run).map(|result| result.is_some())
 }
 
 fn range_error() -> JsError {
@@ -677,8 +569,11 @@ pub(crate) fn collect_js_iterator(
             return Err(JsError::new(ErrorKind::RangeError, ERR_MAX_STACK));
         }
         vm.clear_pending_thrown();
-        driver::guarded_loop(vm, host, true, None, |vm, host, _| {
-            collect_js_loop(vm, host, &direct, out)
+        let base = vm.enter_roots();
+        vm.root_temp(Value::from_object(direct.closure));
+        vm.root_temp(direct.this);
+        guarded_loop(vm, host, true, Some(base), |vm, host, _| {
+            super::super::slot::with_active_frame_guard(|| collect_js_loop(vm, host, &direct, out))
         })
         .map(|()| true)
     })
