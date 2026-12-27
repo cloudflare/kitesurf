@@ -304,6 +304,14 @@ fn parse_function(stream: &mut Stream, ctx: &Ctx, depth: u8) -> Option<Specified
     }?;
     body.at_end().then_some(color)
 }
+const SIMPLE_COLOR_FNS: [(&str, FnKind); 5] = [
+    ("hwb", FnKind::Hwb),
+    ("lab", FnKind::Lab),
+    ("lch", FnKind::Lch),
+    ("oklab", FnKind::Oklab),
+    ("oklch", FnKind::Oklch),
+];
+
 #[cold]
 #[inline(never)]
 fn parse_cold_function(
@@ -312,12 +320,10 @@ fn parse_cold_function(
     ctx: &Ctx,
     depth: u8,
 ) -> Option<SpecifiedColor> {
+    if let Some((_, kind)) = SIMPLE_COLOR_FNS.iter().find(|(option, _)| *option == name) {
+        return parse_simple_fn(body, ctx, depth, *kind);
+    }
     match name {
-        "hwb" => parse_simple_fn(body, ctx, depth, FnKind::Hwb),
-        "lab" => parse_simple_fn(body, ctx, depth, FnKind::Lab),
-        "lch" => parse_simple_fn(body, ctx, depth, FnKind::Lch),
-        "oklab" => parse_simple_fn(body, ctx, depth, FnKind::Oklab),
-        "oklch" => parse_simple_fn(body, ctx, depth, FnKind::Oklch),
         "color" => parse_color_fn(body, ctx, depth),
         "alpha" => parse_alpha_fn(body, ctx, depth),
         "color-mix" => parse_color_mix(body, ctx, depth),
@@ -561,9 +567,7 @@ fn parse_simple_fn(
     kind: FnKind,
 ) -> Option<SpecifiedColor> {
     let origin = parse_origin(stream, ctx, depth)?;
-    let oc = origin_ctx(&origin, kind, ctx);
-    let first = parse_component(stream, kind.comp_kind(0), true, &oc)?;
-    parse_rest(stream, ctx, origin, kind, &oc, first)
+    parse_channels(stream, ctx, origin, kind)
 }
 fn parse_color_fn(stream: &mut Stream, ctx: &Ctx, depth: u8) -> Option<SpecifiedColor> {
     let origin = parse_origin(stream, ctx, depth)?;
@@ -572,9 +576,17 @@ fn parse_color_fn(stream: &mut Stream, ctx: &Ctx, depth: u8) -> Option<Specified
         return None;
     }
     let space = ColorSpace::parse_predefined(&unescape_css(stream.text(space_token)))?;
-    let kind = FnKind::Color(space);
+    parse_channels(stream, ctx, origin, FnKind::Color(space))
+}
+#[inline(never)]
+fn parse_channels(
+    stream: &mut Stream,
+    ctx: &Ctx,
+    origin: Option<SpecifiedColor>,
+    kind: FnKind,
+) -> Option<SpecifiedColor> {
     let oc = origin_ctx(&origin, kind, ctx);
-    let first = parse_component(stream, ArgKind::NumberPct, true, &oc)?;
+    let first = parse_component(stream, kind.comp_kind(0), true, &oc)?;
     parse_rest(stream, ctx, origin, kind, &oc, first)
 }
 fn parse_alpha_fn(stream: &mut Stream, ctx: &Ctx, depth: u8) -> Option<SpecifiedColor> {
@@ -649,6 +661,8 @@ fn parse_percentage(stream: &mut Stream, ctx: &Ctx) -> Option<(f32, bool)> {
         _ => None,
     }
 }
+#[cold]
+#[inline(never)]
 fn parse_color_mix(stream: &mut Stream, ctx: &Ctx, depth: u8) -> Option<SpecifiedColor> {
     let saved = stream.pos;
     let interp = parse_interpolation(stream).unwrap_or_else(|| {
@@ -711,6 +725,8 @@ fn parse_color_mix(stream: &mut Stream, ctx: &Ctx, depth: u8) -> Option<Specifie
         ))
     })
 }
+#[cold]
+#[inline(never)]
 fn parse_light_dark(stream: &mut Stream, ctx: &Ctx, depth: u8) -> Option<SpecifiedColor> {
     let light = parse_color(stream, ctx, depth + 1)?;
     if !stream.eat(|k| k == TokenKind::Comma) {
@@ -720,6 +736,8 @@ fn parse_light_dark(stream: &mut Stream, ctx: &Ctx, depth: u8) -> Option<Specifi
     let result = if ctx.dark_mode { dark } else { light };
     Some(result)
 }
+#[cold]
+#[inline(never)]
 fn parse_contrast(stream: &mut Stream, ctx: &Ctx, depth: u8) -> Option<SpecifiedColor> {
     match parse_color(stream, ctx, depth + 1)? {
         SpecifiedColor::Absolute(inner) => Some(SpecifiedColor::Absolute(resolve_contrast(&inner))),

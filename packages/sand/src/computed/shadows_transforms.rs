@@ -408,93 +408,193 @@ pub fn parse_text_shadows(
     parse_shadow_layers(input, ctx, dark_mode, limits, false, 3)
 }
 
-const TRANSFORM_NAMES: [&str; 21] = [
-    "translate",
-    "translatex",
-    "translatey",
-    "translatez",
-    "translate3d",
-    "scale",
-    "scalex",
-    "scaley",
-    "scalez",
-    "scale3d",
-    "rotate",
-    "rotatex",
-    "rotatey",
-    "rotatez",
-    "rotate3d",
-    "skew",
-    "skewx",
-    "skewy",
-    "matrix",
-    "matrix3d",
-    "perspective",
+#[derive(Clone, Copy)]
+enum OneArgOp {
+    Angle(fn(f32) -> TransformOp),
+    Scale(fn(f32) -> TransformOp),
+    LengthPct(fn(LengthPct) -> TransformOp),
+    Px(fn(f32) -> TransformOp),
+}
+
+#[derive(Clone, Copy)]
+enum MultiOp {
+    Translate,
+    Translate3D,
+    Scale,
+    Scale3D,
+    Rotate3D,
+    Skew,
+    Matrix,
+    Matrix3D,
+    Perspective,
+}
+
+#[derive(Clone, Copy)]
+enum TransformKind {
+    OneArg(OneArgOp),
+    Multi(MultiOp),
+}
+
+const TRANSFORM_TABLE: [(&str, TransformKind); 21] = [
+    ("translate", TransformKind::Multi(MultiOp::Translate)),
+    (
+        "translatex",
+        TransformKind::OneArg(OneArgOp::LengthPct(TransformOp::TranslateX)),
+    ),
+    (
+        "translatey",
+        TransformKind::OneArg(OneArgOp::LengthPct(TransformOp::TranslateY)),
+    ),
+    (
+        "translatez",
+        TransformKind::OneArg(OneArgOp::Px(TransformOp::TranslateZ)),
+    ),
+    ("translate3d", TransformKind::Multi(MultiOp::Translate3D)),
+    ("scale", TransformKind::Multi(MultiOp::Scale)),
+    (
+        "scalex",
+        TransformKind::OneArg(OneArgOp::Scale(TransformOp::ScaleX)),
+    ),
+    (
+        "scaley",
+        TransformKind::OneArg(OneArgOp::Scale(TransformOp::ScaleY)),
+    ),
+    (
+        "scalez",
+        TransformKind::OneArg(OneArgOp::Scale(TransformOp::ScaleZ)),
+    ),
+    ("scale3d", TransformKind::Multi(MultiOp::Scale3D)),
+    (
+        "rotate",
+        TransformKind::OneArg(OneArgOp::Angle(TransformOp::Rotate)),
+    ),
+    (
+        "rotatex",
+        TransformKind::OneArg(OneArgOp::Angle(TransformOp::RotateX)),
+    ),
+    (
+        "rotatey",
+        TransformKind::OneArg(OneArgOp::Angle(TransformOp::RotateY)),
+    ),
+    (
+        "rotatez",
+        TransformKind::OneArg(OneArgOp::Angle(TransformOp::RotateZ)),
+    ),
+    ("rotate3d", TransformKind::Multi(MultiOp::Rotate3D)),
+    ("skew", TransformKind::Multi(MultiOp::Skew)),
+    (
+        "skewx",
+        TransformKind::OneArg(OneArgOp::Angle(TransformOp::SkewX)),
+    ),
+    (
+        "skewy",
+        TransformKind::OneArg(OneArgOp::Angle(TransformOp::SkewY)),
+    ),
+    ("matrix", TransformKind::Multi(MultiOp::Matrix)),
+    ("matrix3d", TransformKind::Multi(MultiOp::Matrix3D)),
+    ("perspective", TransformKind::Multi(MultiOp::Perspective)),
 ];
 
-fn single_transform(
-    canonical: &str,
+#[cold]
+#[inline(never)]
+fn parse_transform_op(
+    name: &str,
+    args: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+) -> Option<TransformOp> {
+    let (_, kind) = TRANSFORM_TABLE
+        .iter()
+        .find(|(option, _)| crate::ascii::eq_ci(name, option))?;
+    match *kind {
+        TransformKind::OneArg(op) => parse_one_arg(op, args, ctx, limits),
+        TransformKind::Multi(op) => parse_multi_op(op, args, ctx, limits),
+    }
+}
+
+#[inline(never)]
+fn parse_one_arg(
+    op: OneArgOp,
     args: &str,
     ctx: &EvalContext,
     limits: &StyleLimits,
 ) -> Option<TransformOp> {
     let arg = single_arg(args)?;
-    Some(match canonical {
-        "rotate" => TransformOp::Rotate(parse_angle_deg(arg, ctx, limits)?),
-        "rotatex" => TransformOp::RotateX(parse_angle_deg(arg, ctx, limits)?),
-        "rotatey" => TransformOp::RotateY(parse_angle_deg(arg, ctx, limits)?),
-        "rotatez" => TransformOp::RotateZ(parse_angle_deg(arg, ctx, limits)?),
-        "skewx" => TransformOp::SkewX(parse_angle_deg(arg, ctx, limits)?),
-        "skewy" => TransformOp::SkewY(parse_angle_deg(arg, ctx, limits)?),
-        "scalex" => TransformOp::ScaleX(parse_scale_factor(arg, ctx, limits)?),
-        "scaley" => TransformOp::ScaleY(parse_scale_factor(arg, ctx, limits)?),
-        "scalez" => TransformOp::ScaleZ(parse_scale_factor(arg, ctx, limits)?),
-        "translatex" => TransformOp::TranslateX(parse_length_pct_arg(arg, ctx, limits)?),
-        "translatey" => TransformOp::TranslateY(parse_length_pct_arg(arg, ctx, limits)?),
-        "translatez" => TransformOp::TranslateZ(parse_px_length(arg, ctx, limits)?),
-        _ => return None,
+    Some(match op {
+        OneArgOp::Angle(ctor) => ctor(parse_angle_deg(arg, ctx, limits)?),
+        OneArgOp::Scale(ctor) => ctor(parse_scale_factor(arg, ctx, limits)?),
+        OneArgOp::LengthPct(ctor) => ctor(parse_length_pct_arg(arg, ctx, limits)?),
+        OneArgOp::Px(ctor) => ctor(parse_px_length(arg, ctx, limits)?),
     })
 }
 
-#[rustfmt::skip]
-#[cold]
 #[inline(never)]
-fn parse_transform_op(name: &str, args: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<TransformOp> {
-    let canonical = TRANSFORM_NAMES.into_iter().find(|option| crate::ascii::eq_ci(name, option))?;
-    match canonical {
-        "translate" => {
+fn parse_multi_op(
+    op: MultiOp,
+    args: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+) -> Option<TransformOp> {
+    match op {
+        MultiOp::Translate => {
             let (x, y) = pair_args(args, limits)?;
             let x = parse_length_pct_arg(x, ctx, limits)?;
-            let y = match y { Some(v) => parse_length_pct_arg(v, ctx, limits)?, None => LengthPct::Px(0.0) };
+            let y = match y {
+                Some(v) => parse_length_pct_arg(v, ctx, limits)?,
+                None => LengthPct::Px(0.0),
+            };
             Some(TransformOp::Translate(x, y))
         }
-        "translate3d" => {
+        MultiOp::Translate3D => {
             let [x, y, z] = exact_args::<3>(args, limits)?;
-            Some(TransformOp::Translate3D(parse_length_pct_arg(x, ctx, limits)?, parse_length_pct_arg(y, ctx, limits)?, parse_px_length(z, ctx, limits)?))
+            Some(TransformOp::Translate3D(
+                parse_length_pct_arg(x, ctx, limits)?,
+                parse_length_pct_arg(y, ctx, limits)?,
+                parse_px_length(z, ctx, limits)?,
+            ))
         }
-        "scale" => {
+        MultiOp::Scale => {
             let (x, y) = pair_args(args, limits)?;
             let x = parse_scale_factor(x, ctx, limits)?;
-            Some(TransformOp::Scale(x, match y { Some(v) => parse_scale_factor(v, ctx, limits)?, None => x }))
+            let y = match y {
+                Some(v) => parse_scale_factor(v, ctx, limits)?,
+                None => x,
+            };
+            Some(TransformOp::Scale(x, y))
         }
-        "scale3d" => { let (x, y, z) = parse_scale3(args, ctx, limits)?; Some(TransformOp::Scale3D(x, y, z)) }
-        "rotate3d" => {
+        MultiOp::Scale3D => {
+            let (x, y, z) = parse_scale3(args, ctx, limits)?;
+            Some(TransformOp::Scale3D(x, y, z))
+        }
+        MultiOp::Rotate3D => {
             let [x, y, z, a] = exact_args::<4>(args, limits)?;
-            Some(TransformOp::Rotate3D(parse_number_arg(x, ctx, limits)?, parse_number_arg(y, ctx, limits)?, parse_number_arg(z, ctx, limits)?, parse_angle_deg(a, ctx, limits)?))
+            Some(TransformOp::Rotate3D(
+                parse_number_arg(x, ctx, limits)?,
+                parse_number_arg(y, ctx, limits)?,
+                parse_number_arg(z, ctx, limits)?,
+                parse_angle_deg(a, ctx, limits)?,
+            ))
         }
-        "skew" => {
+        MultiOp::Skew => {
             let (x, y) = pair_args(args, limits)?;
             let x = parse_angle_deg(x, ctx, limits)?;
-            Some(TransformOp::Skew(x, match y { Some(v) => parse_angle_deg(v, ctx, limits)?, None => 0.0 }))
+            let y = match y {
+                Some(v) => parse_angle_deg(v, ctx, limits)?,
+                None => 0.0,
+            };
+            Some(TransformOp::Skew(x, y))
         }
-        "matrix" => Some(TransformOp::Matrix(parse_matrix::<6>(args, ctx, limits)?)),
-        "matrix3d" => Some(TransformOp::Matrix3D(parse_matrix::<16>(args, ctx, limits)?)),
-        "perspective" => {
+        MultiOp::Matrix => Some(TransformOp::Matrix(parse_matrix::<6>(args, ctx, limits)?)),
+        MultiOp::Matrix3D => Some(TransformOp::Matrix3D(parse_matrix::<16>(
+            args, ctx, limits,
+        )?)),
+        MultiOp::Perspective => {
             let arg = single_arg(args)?;
-            if crate::ascii::eq_ci(arg, "none") { return Some(TransformOp::Perspective(f32::INFINITY)); }
+            if crate::ascii::eq_ci(arg, "none") {
+                return Some(TransformOp::Perspective(f32::INFINITY));
+            }
             Some(TransformOp::Perspective(parse_px_nonneg(arg, ctx, limits)?))
         }
-        _ => single_transform(canonical, args, ctx, limits),
     }
 }
 

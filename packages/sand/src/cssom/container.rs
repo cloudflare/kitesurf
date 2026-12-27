@@ -157,26 +157,23 @@ pub fn eval_container_query<'a>(
     eval_compiled_container_query(&query, containers, style_lookup, limits)
 }
 
+type ConditionJoinFn = fn(Vec<ContainerCondition>) -> ContainerCondition;
+
+const CONDITION_JOINS: [(&str, ConditionJoinFn); 2] = [
+    ("or", ContainerCondition::Or),
+    ("and", ContainerCondition::And),
+];
+
 fn compile_condition(s: &str, limits: &StyleLimits, depth: u16) -> ContainerCondition {
     let trimmed = s.trim();
     if trimmed.is_empty() || depth >= limits.max_nesting_depth {
         return false_condition();
     }
-    let ors = split_top_level_keyword(trimmed, "or");
-    if ors.len() > 1 {
-        let items = ors
-            .iter()
-            .map(|part| compile_condition(part, limits, depth + 1))
-            .collect();
-        return ContainerCondition::Or(items);
-    }
-    let ands = split_top_level_keyword(trimmed, "and");
-    if ands.len() > 1 {
-        let items = ands
-            .iter()
-            .map(|part| compile_condition(part, limits, depth + 1))
-            .collect();
-        return ContainerCondition::And(items);
+    for (keyword, join) in CONDITION_JOINS {
+        let parts = split_top_level_keyword(trimmed, keyword);
+        if parts.len() > 1 {
+            return compile_join(parts, limits, depth, join);
+        }
     }
     if let Some(rest) = take_word(trimmed, "not").map(str::trim_start) {
         let inner = compile_condition(rest, limits, depth + 1);
@@ -185,24 +182,49 @@ fn compile_condition(s: &str, limits: &StyleLimits, depth: u16) -> ContainerCond
     let inner = strip_outer_parens(trimmed, limits.max_nesting_depth);
     let style = style_args(trimmed).or_else(|| inner.and_then(|text| style_args(text.trim())));
     if let Some(args) = style {
-        let (name, value) = match args.split_once(':') {
-            Some((name, expected)) => (name.trim().to_string(), Some(expected.trim().to_string())),
-            None => (args.trim().to_string(), None),
-        };
-        return ContainerCondition::StyleQuery { name, value };
+        return compile_style_query(args);
     }
     let Some(inner) = inner else {
         return false_condition();
     };
     let inner = inner.trim();
-    let grouped = inner.starts_with('(')
-        || take_word(inner, "not").is_some()
-        || split_top_level_keyword(inner, "and").len() > 1
-        || split_top_level_keyword(inner, "or").len() > 1;
-    if grouped {
+    if is_grouped_condition(inner) {
         return compile_condition(inner, limits, depth + 1);
     }
     compile_size_feature(inner, limits)
+}
+
+#[inline(never)]
+fn compile_join(
+    parts: Vec<&str>,
+    limits: &StyleLimits,
+    depth: u16,
+    join: fn(Vec<ContainerCondition>) -> ContainerCondition,
+) -> ContainerCondition {
+    let items = parts
+        .iter()
+        .map(|part| compile_condition(part, limits, depth + 1))
+        .collect();
+    join(items)
+}
+
+#[inline(never)]
+fn compile_style_query(args: &str) -> ContainerCondition {
+    let (name, value) = match args.split_once(':') {
+        Some((name, expected)) => (name.trim().to_string(), Some(expected.trim().to_string())),
+        None => (args.trim().to_string(), None),
+    };
+    ContainerCondition::StyleQuery { name, value }
+}
+
+#[inline(never)]
+fn is_grouped_condition(inner: &str) -> bool {
+    if inner.starts_with('(') || take_word(inner, "not").is_some() {
+        return true;
+    }
+    ["and", "or"]
+        .iter()
+        .any(|keyword| split_top_level_keyword(inner, keyword).len() > 1)
 }
 
 fn eval_compiled_condition<'a>(
@@ -263,6 +285,7 @@ fn style_args(s: &str) -> Option<&str> {
     head.eq_ignore_ascii_case("style").then_some(inner)
 }
 
+#[inline(never)]
 fn compile_size_feature(inner: &str, limits: &StyleLimits) -> ContainerCondition {
     if let Some((name, value)) = inner.split_once(':') {
         let lower = name.trim().to_ascii_lowercase();
@@ -289,18 +312,18 @@ fn compile_size_feature(inner: &str, limits: &StyleLimits) -> ContainerCondition
     ])
 }
 
+#[inline(never)]
 fn compile_compare(
     name: &str,
     op: &'static str,
     value: &str,
     limits: &StyleLimits,
 ) -> ContainerCondition {
-    let axis = match name.to_ascii_lowercase().as_str() {
-        "width" => "width",
-        "height" => "height",
-        "inline-size" => "inline-size",
-        "block-size" => "block-size",
-        _ => return false_condition(),
+    let axis = ["width", "height", "inline-size", "block-size"]
+        .into_iter()
+        .find(|axis| name.eq_ignore_ascii_case(axis));
+    let Some(axis) = axis else {
+        return false_condition();
     };
     let ctx = EvalContext::default();
     let target = match parse_length_or_pct(value.trim(), &ctx, limits) {
