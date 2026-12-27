@@ -30,17 +30,6 @@ fn scalar_bin_temps(regs: &mut TapeRegs, head: u32, kind: u8) -> bool {
     true
 }
 
-/// Resolves one bound 2D unit into the tape's one-slot cache; outlined so the hot loop
-/// only compares the cached sampler slot and keeps no resolve locals live.
-#[inline(never)]
-fn resolve_fast_unit<'a>(
-    cache: &mut Option<(u8, Option<Fast2DUnit<'a>>)>,
-    samplers: &'a dyn TextureSampler,
-    sampler: u8,
-) {
-    *cache = Some((sampler, samplers.fast_2d_unit(sampler)));
-}
-
 /// Resolves and returns the cached 2D unit for `sampler`; outlined so the dispatch loop
 /// carries no cache branch or resolve locals on the single-tap path.
 #[inline(never)]
@@ -107,30 +96,12 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
             let unit = if fast_2d.mask != 0 {
                 fast_2d.get(sampler)
             } else {
-                if fast_unit.as_ref().map(|(cached, _)| *cached) != Some(sampler) {
-                    resolve_fast_unit(&mut fast_unit, samplers, sampler);
-                }
-                fast_unit.as_ref().and_then(|(_, unit)| unit.as_ref())
+                cached_fast_unit(&mut fast_unit, samplers, sampler)
             };
             if kind == K_SAMPLE2D_MADD {
                 if op.kind() & 0x80 != 0 {
                     let regs = &mut *tape_regs;
-                    let run_ok = unit.is_some()
-                        && run_ctx.deltas.all_scalar
-                        && op.a() >> 6 == SRC_INPUT
-                        && op.b() >> 6 == SRC_INPUT
-                        && op.c() >= (SRC_CONST << 6);
-                    let used = if run_ok {
-                        tape_sample2d_madd_uv_run(
-                            regs,
-                            ops.get(cur_pos..).unwrap_or(&[]),
-                            tape.uv_ops.get(uv_i..).unwrap_or(&[]),
-                            &run_ctx,
-                            unit,
-                        )
-                    } else {
-                        0
-                    };
+                    let used = fused_uv_run(regs, op, ops, cur_pos, uv_i, tape, &run_ctx, unit);
                     if used != 0 {
                         uv_i += used;
                         skip_ops = used as u32 - 1;
@@ -177,6 +148,14 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
             continue;
         }
         let regs = &mut *tape_regs;
+        // Rare extended forms (`kind & 0x80`) share one outlined ladder, so the hot arms
+        // below keep only their common form.
+        if op.kind() & 0x80 != 0 && has_ext_form(kind) {
+            if !tape_ext_arm::<N>(regs, op, inputs, uniforms, consts, samplers, active, aux) {
+                return false;
+            }
+            continue;
+        }
         match kind {
             K_SAMPLE2D => {
                 let sampler = op.c();
@@ -210,40 +189,23 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                 }
             }
             K_VMULS => {
-                if op.kind() & 0x80 != 0 {
-                    if !tape_vmul_chain(regs, op, inputs, uniforms, consts) {
-                        return false;
-                    }
-                } else if !tape_vmuls(regs, op, inputs, uniforms, consts) {
+                if !tape_vmuls(regs, op, inputs, uniforms, consts) {
                     return false;
                 }
             }
             K_VADD | K_VSUB | K_VMUL => {
-                if op.kind() & 0x80 != 0 {
-                    if !tape_vmul_chain(regs, op, inputs, uniforms, consts) {
-                        return false;
-                    }
-                } else if !tape_vbin(regs, op, inputs, uniforms, consts) {
+                if !tape_vbin(regs, op, inputs, uniforms, consts) {
                     return false;
                 }
             }
             K_SUB | K_ADD | K_MUL | K_DIV | K_MAX | K_MIN => {
-                if op.kind() & 0x80 != 0 {
-                    let ok = if op.kind() & 0x1f == K_MIN {
-                        tape_vec_clamp_s(regs, op, inputs, uniforms, consts)
-                    } else {
-                        tape_smoothstep(regs, op, inputs, uniforms, consts)
-                    };
-                    if !ok {
-                        return false;
-                    }
-                } else if op.kind() & 0x60 == 0 {
-                    if !scalar_bin_temps(regs, op.head_key(), kind)
-                        && !tape_scalar_bin_head(regs, op.head_key(), inputs, uniforms, consts)
-                    {
-                        return false;
-                    }
-                } else if !tape_vbin(regs, op, inputs, uniforms, consts) {
+                let ok = if op.kind() & 0x60 == 0 {
+                    scalar_bin_temps(regs, op.head_key(), kind)
+                        || tape_scalar_bin_head(regs, op.head_key(), inputs, uniforms, consts)
+                } else {
+                    tape_vbin(regs, op, inputs, uniforms, consts)
+                };
+                if !ok {
                     return false;
                 }
             }
@@ -253,9 +215,7 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                 }
             }
             K_MULADD => {
-                if op.kind() & 0x80 != 0 {
-                    tape_sin_madd(regs, op, inputs, uniforms, consts);
-                } else if !tape_vfmadds(regs, op.head_key(), op.c(), inputs, uniforms, consts) {
+                if !tape_vfmadds(regs, op.head_key(), op.c(), inputs, uniforms, consts) {
                     return false;
                 }
             }
@@ -265,13 +225,7 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                 }
             }
             K_DOT3_MAX => {
-                if op.kind() & 0x80 != 0 {
-                    if !tape_ext_dispatch::<N>(
-                        regs, op, inputs, uniforms, consts, samplers, active, aux,
-                    ) {
-                        return false;
-                    }
-                } else if !tape_dot3_max(regs, op, inputs, uniforms, consts) {
+                if !tape_dot3_max(regs, op, inputs, uniforms, consts) {
                     return false;
                 }
             }
@@ -297,6 +251,75 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
     };
     tape_out(tape, tape_regs, inputs, uniforms, out);
     true
+}
+
+/// True for the tape kinds whose `kind & 0x80` bit selects an extended op form.
+#[inline(always)]
+fn has_ext_form(kind: u8) -> bool {
+    let vector = matches!(kind, K_VMULS | K_VADD | K_VSUB | K_VMUL);
+    let scalar = matches!(kind, K_SUB | K_ADD | K_MUL | K_DIV | K_MAX | K_MIN);
+    vector || scalar || matches!(kind, K_MULADD | K_DOT3_MAX)
+}
+
+/// Tries the multi-tap shifted-sample run for one fused UV tap; outlined so the fused
+/// dispatch keeps no run slices, delta checks or packed-uv locals live. Returns the number
+/// of ops the run consumed, or 0 when the single-tap path must run instead.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn fused_uv_run(
+    regs: &mut TapeRegs,
+    op: &MicroOp,
+    ops: &[MicroOp],
+    cur_pos: usize,
+    uv_i: usize,
+    tape: &MicroTape,
+    run_ctx: &RunCtx<'_>,
+    unit: Option<&Fast2DUnit<'_>>,
+) -> usize {
+    if unit.is_none()
+        || !run_ctx.deltas.all_scalar
+        || op.a() >> 6 != SRC_INPUT
+        || op.b() >> 6 != SRC_INPUT
+        || op.c() < (SRC_CONST << 6)
+    {
+        return 0;
+    }
+    let run = ops.get(cur_pos..).unwrap_or(&[]);
+    let uv = tape.uv_ops.get(uv_i..).unwrap_or(&[]);
+    tape_sample2d_madd_uv_run(regs, run, uv, run_ctx, unit)
+}
+
+/// Outlined ladder for the rare extended (`kind & 0x80`) op forms and the `K_DOT3_MAX`
+/// extension dispatch, so the hot arms keep only their common form.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn tape_ext_arm<const N: usize>(
+    regs: &mut TapeRegs,
+    op: &MicroOp,
+    inputs: &[Lane16],
+    uniforms: &[f32],
+    consts: &[f32; MAX_TAPE_CONSTS],
+    samplers: &dyn TextureSampler,
+    active: &Lane16,
+    aux: Option<&TapeAux<'_>>,
+) -> bool {
+    let kind = op.kind() & 0x1f;
+    match kind {
+        K_VMULS | K_VADD | K_VSUB | K_VMUL => tape_vmul_chain(regs, op, inputs, uniforms, consts),
+        K_SUB | K_ADD | K_MUL | K_DIV | K_MAX | K_MIN => {
+            if kind == K_MIN {
+                tape_vec_clamp_s(regs, op, inputs, uniforms, consts)
+            } else {
+                tape_smoothstep(regs, op, inputs, uniforms, consts)
+            }
+        }
+        K_MULADD => {
+            tape_sin_madd(regs, op, inputs, uniforms, consts);
+            true
+        }
+        _ => tape_ext_dispatch::<N>(regs, op, inputs, uniforms, consts, samplers, active, aux),
+    }
 }
 
 type TapeExtFn = fn(
