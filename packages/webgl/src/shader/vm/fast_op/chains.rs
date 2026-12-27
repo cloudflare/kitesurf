@@ -160,21 +160,15 @@ pub(super) fn exec_vec3_sub_norm3(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp)
         usize::from(dst.wrapping_add(2)),
     );
     let zreg = usize::from(base.wrapping_add(2));
-    macro_rules! quad {
-        ($q:expr) => {{
-            let q = $q;
-            let (x, y, zz) = (x0.0[q], x1.0[q], regs[zreg].0[q]);
-            let d = x.mul(x).add(y.mul(y)).add(zz.mul(zz));
-            let inv = d.max(Lane4::splat_f32(1e-8)).rsqrt();
-            regs[o0].0[q] = x.mul(inv);
-            regs[o1].0[q] = y.mul(inv);
-            regs[o2].0[q] = zz.mul(inv);
-        }};
+    for q in 0..4usize {
+        let q = q & 3;
+        let (x, y, zz) = (x0.0[q], x1.0[q], regs[zreg].0[q]);
+        let d = x.mul(x).add(y.mul(y)).add(zz.mul(zz));
+        let inv = d.max(Lane4::splat_f32(1e-8)).rsqrt();
+        regs[o0].0[q] = x.mul(inv);
+        regs[o1].0[q] = y.mul(inv);
+        regs[o2].0[q] = zz.mul(inv);
     }
-    quad!(0);
-    quad!(1);
-    quad!(2);
-    quad!(3);
 }
 
 /// Three chained `SubMulAddFast` bilinear-mix steps: the shared temporary subtract and the two
@@ -456,6 +450,17 @@ pub(super) fn exec_sub_mul_masked_add_chain(
     u64::from(target) | ((sp as u64 & 0xFF) << 32) | (u64::from(all_active) << 40)
 }
 
+/// Masked write shared by the `Masked*` arms: an all-active step stores `v` directly, otherwise
+/// the lanes outside `active` keep the destination's `old` value.
+#[inline(always)]
+fn masked_merge(active: &Lane16, all_active: bool, v: Lane16, old: Lane16) -> Lane16 {
+    if all_active {
+        v
+    } else {
+        Lane16::select(*active, v, old)
+    }
+}
+
 /// `MaskedMov`/`MaskedSub`/`MaskedMul`/`MaskedMulAdd`/`MaskedClearIf` and `Step`, outlined so the
 /// hot dispatch loop carries no masked read-modify-write body or extra live lanes.
 #[inline(never)]
@@ -477,68 +482,28 @@ pub(super) fn exec_masked_fast(
         Tag::MaskedMov => {
             let v = regs.rd(op.rb());
             let old = regs.rd(op.ra());
-            regs.wr(
-                op.ra(),
-                if all_active {
-                    v
-                } else {
-                    Lane16::select(*active, v, old)
-                },
-            );
+            regs.wr(op.ra(), masked_merge(active, all_active, v, old));
         }
         Tag::MaskedMov2 => {
-            let v1 = regs.rd(op.rb());
-            let v2 = regs.rd(op.rd());
-            let old1 = regs.rd(op.ra());
-            let old2 = regs.rd(op.rc());
-            let o1 = if all_active {
-                v1
-            } else {
-                Lane16::select(*active, v1, old1)
-            };
-            let o2 = if all_active {
-                v2
-            } else {
-                Lane16::select(*active, v2, old2)
-            };
-            regs.wr(op.ra(), o1);
-            regs.wr(op.rc(), o2);
+            let (v1, v2) = (regs.rd(op.rb()), regs.rd(op.rd()));
+            let (old1, old2) = (regs.rd(op.ra()), regs.rd(op.rc()));
+            regs.wr(op.ra(), masked_merge(active, all_active, v1, old1));
+            regs.wr(op.rc(), masked_merge(active, all_active, v2, old2));
         }
         Tag::MaskedSub => {
             let v = regs.rd(op.rb()).sub(regs.rd(op.rc()));
             let old = regs.rd(op.ra());
-            regs.wr(
-                op.ra(),
-                if all_active {
-                    v
-                } else {
-                    Lane16::select(*active, v, old)
-                },
-            );
+            regs.wr(op.ra(), masked_merge(active, all_active, v, old));
         }
         Tag::MaskedMul => {
             let v = regs.rd(op.rb()).mul(regs.rd(op.rc()));
             let old = regs.rd(op.ra());
-            regs.wr(
-                op.ra(),
-                if all_active {
-                    v
-                } else {
-                    Lane16::select(*active, v, old)
-                },
-            );
+            regs.wr(op.ra(), masked_merge(active, all_active, v, old));
         }
         Tag::MaskedMulAdd => {
             let v = regs.rd(op.rb()).mul_add(regs.rd(op.rc()), regs.rd(op.rd()));
             let old = regs.rd(op.ra());
-            regs.wr(
-                op.ra(),
-                if all_active {
-                    v
-                } else {
-                    Lane16::select(*active, v, old)
-                },
-            );
+            regs.wr(op.ra(), masked_merge(active, all_active, v, old));
         }
         Tag::MaskedClearIf => {
             let mask = (*active).and(mask_from_nonzero(regs.rd(op.rb())));
@@ -671,21 +636,15 @@ pub(super) fn exec_norm3_fast(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
         usize::from(dst.wrapping_add(1)),
         usize::from(dst.wrapping_add(2)),
     );
-    macro_rules! quad {
-        ($q:expr) => {{
-            let q = $q;
-            let (x, y, z) = (regs[s0].0[q], regs[s1].0[q], regs[s2].0[q]);
-            let d = x.mul(x).add(y.mul(y)).add(z.mul(z));
-            let inv = d.max(Lane4::splat_f32(1e-8)).rsqrt();
-            regs[o0].0[q] = x.mul(inv);
-            regs[o1].0[q] = y.mul(inv);
-            regs[o2].0[q] = z.mul(inv);
-        }};
+    for q in 0..4usize {
+        let q = q & 3;
+        let (x, y, z) = (regs[s0].0[q], regs[s1].0[q], regs[s2].0[q]);
+        let d = x.mul(x).add(y.mul(y)).add(z.mul(z));
+        let inv = d.max(Lane4::splat_f32(1e-8)).rsqrt();
+        regs[o0].0[q] = x.mul(inv);
+        regs[o1].0[q] = y.mul(inv);
+        regs[o2].0[q] = z.mul(inv);
     }
-    quad!(0);
-    quad!(1);
-    quad!(2);
-    quad!(3);
 }
 
 /// Three-lane `VecBin` add/sub followed by `Norm3`: one 2x2 quad at a time keeps the differences
@@ -852,22 +811,14 @@ pub(super) fn exec_rare_arm(
             let lo = u16::from(op.imm() as u8);
             let hi = u16::from((op.imm() >> 8) as u8);
             let v = regs.rd(op.re()).mul_add(regs.rd(lo), regs.rd(hi));
-            let out = if all_active {
-                v
-            } else {
-                Lane16::select(masks.active, v, regs.rd(op.rd()))
-            };
+            let out = masked_merge(&masks.active, all_active, v, regs.rd(op.rd()));
             regs.wr(op.rd(), out);
             None
         }
         Tag::MaskedAddMaskedMulAdd => {
             let mut regs = FastRegs(regs);
             let v = regs.rd(op.rb()).add(regs.rd(op.rc()));
-            let out = if all_active {
-                v
-            } else {
-                Lane16::select(masks.active, v, regs.rd(op.ra()))
-            };
+            let out = masked_merge(&masks.active, all_active, v, regs.rd(op.ra()));
             regs.wr(op.ra(), out);
             let lo = u16::from(op.imm() as u8);
             let hi = u16::from((op.imm() >> 8) as u8);
@@ -1092,14 +1043,7 @@ pub(super) fn exec_rare_arm(
                 let mut regs = FastRegs(regs);
                 let v = regs.rd(op.re());
                 let old = regs.rd(op.rd());
-                regs.wr(
-                    op.rd(),
-                    if all_active {
-                        v
-                    } else {
-                        Lane16::select(active, v, old)
-                    },
-                );
+                regs.wr(op.rd(), masked_merge(&active, all_active, v, old));
                 None
             }
         }
