@@ -269,7 +269,7 @@ fn parse_transition_property(
         return Some(ident_value(ident.into_owned()));
     }
     if let Some(id) = lookup_property(&ident).filter(|id| *id != PropertyId::Custom) {
-        return Some(ExtValue::Ident(property_meta(id).name.into()));
+        return Some(ExtValue::Ident(property_meta(id).name().into()));
     }
     if let Some((name, _)) = shorthand_longhands(&ident) {
         return Some(ExtValue::Ident(name.into()));

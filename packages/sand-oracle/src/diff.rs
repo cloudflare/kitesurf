@@ -241,7 +241,7 @@ fn compare_element(
     compare_effects(c, p, cv, s);
     for family in sand::properties::ext::FAMILIES {
         for row in *family {
-            let name = sand::properties::property_meta(row.id).name;
+            let name = sand::properties::property_meta(row.id).name();
             let expected = crate::coverage::stylo_property_value(cv, name).unwrap_or_default();
             let actual = s.5.serialize_property(sid, name).unwrap_or_default();
             txt(c, name, p, &expected, &actual);

@@ -457,7 +457,7 @@ mod tests {
     fn text(property: &str, input: &str) -> Option<String> {
         let Some(row) = ROWS
             .iter()
-            .find(|row| property_meta(row.id).name == property)
+            .find(|row| property_meta(row.id).name() == property)
         else {
             panic!("no row for {property}");
         };

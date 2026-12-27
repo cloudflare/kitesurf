@@ -44,7 +44,7 @@ impl StylePool {
             (prop_id, physical)
         });
         let prop = match prop_id {
-            Some((_, physical)) => property_meta(physical).name,
+            Some((_, physical)) => property_meta(physical).name(),
             None => prop,
         };
         if let Some((_, physical)) = prop_id {

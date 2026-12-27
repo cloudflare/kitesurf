@@ -303,7 +303,7 @@ mod tests {
     fn text(property: &str, input: &str) -> Option<String> {
         let row = ROWS
             .iter()
-            .find(|row| property_meta(row.id).name == property)?;
+            .find(|row| property_meta(row.id).name() == property)?;
         let eval = EvalContext::default();
         let limits = StyleLimits::default();
         let ctx = ExtCtx {

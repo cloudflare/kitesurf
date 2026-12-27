@@ -144,13 +144,17 @@ mod wiring_tests {
                 assert!(
                     parse(entry.syntax, entry.initial, &mut pool, &ctx).is_some(),
                     "initial parse failed for {}",
-                    property_meta(entry.id).name
+                    property_meta(entry.id).name()
                 );
             }
         }
         for meta in property_table() {
             if meta.grammar == crate::properties::ValueGrammar::Ext {
-                assert!(seen.contains(&meta.id), "missing ExtRow for {}", meta.name);
+                assert!(
+                    seen.contains(&meta.id),
+                    "missing ExtRow for {}",
+                    meta.name()
+                );
             }
         }
     }

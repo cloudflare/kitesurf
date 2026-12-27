@@ -15,9 +15,21 @@ pub use shorthand::{expand_shorthand, expand_shorthand_into, shorthand_longhands
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PropertyMeta {
     pub id: PropertyId,
-    pub name: &'static str,
+    name_off: u16,
+    name_len: u8,
     pub inherited: bool,
     pub grammar: ValueGrammar,
+}
+
+impl PropertyMeta {
+    #[inline]
+    pub fn name(&self) -> &'static str {
+        let names: &'static str = PROP_NAMES;
+        let start = self.name_off as usize;
+        names
+            .get(start..start + self.name_len as usize)
+            .unwrap_or("")
+    }
 }
 
 macro_rules! properties {
@@ -27,9 +39,48 @@ macro_rules! properties {
         #[repr(u16)]
         pub enum PropertyId { $($id,)* Custom }
 
-        static PROPERTY_TABLE: &[PropertyMeta] = &[
-            $(p(PropertyId::$id, $name, $inherited, ValueGrammar::$grammar),)*
-        ];
+        /// All property names concatenated, addressed by offsets in the table.
+        const PROP_NAMES: &str = concat!("--*", $($name,)*);
+
+        const PROP_CUSTOM_NAME_LEN: u8 = "--*".len() as u8;
+
+        const PROPERTY_COUNT: usize = PropertyId::Custom as usize;
+
+        const PROP_NAME_LENS: [u8; PROPERTY_COUNT] = [$($name.len() as u8,)*];
+
+        const PROP_IDS: [PropertyId; PROPERTY_COUNT] = [$(PropertyId::$id,)*];
+
+        const PROP_INHERITED: [bool; PROPERTY_COUNT] = [$($inherited,)*];
+
+        const PROP_GRAMMARS: [ValueGrammar; PROPERTY_COUNT] =
+            [$(ValueGrammar::$grammar,)*];
+
+        const fn build_property_table() -> [PropertyMeta; PROPERTY_COUNT] {
+            let mut table = [PropertyMeta {
+                id: PropertyId::Custom,
+                name_off: 0,
+                name_len: 0,
+                inherited: false,
+                grammar: ValueGrammar::Pending,
+            }; PROPERTY_COUNT];
+            let mut i = 0usize;
+            let mut off = PROP_CUSTOM_NAME_LEN as usize;
+            while i < PROPERTY_COUNT {
+                let len = PROP_NAME_LENS[i];
+                table[i] = PropertyMeta {
+                    id: PROP_IDS[i],
+                    name_off: off as u16,
+                    name_len: len,
+                    inherited: PROP_INHERITED[i],
+                    grammar: PROP_GRAMMARS[i],
+                };
+                off += len as usize;
+                i += 1;
+            }
+            table
+        }
+
+        static PROPERTY_TABLE: [PropertyMeta; PROPERTY_COUNT] = build_property_table();
     };
 }
 
@@ -423,20 +474,6 @@ properties! {
 use self::PropertyId::*;
 use self::ShorthandId::*;
 
-const fn p(
-    id: PropertyId,
-    name: &'static str,
-    inherited: bool,
-    grammar: ValueGrammar,
-) -> PropertyMeta {
-    PropertyMeta {
-        id,
-        name,
-        inherited,
-        grammar,
-    }
-}
-
 /// Identifier of every supported shorthand property.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[repr(u16)]
@@ -573,7 +610,8 @@ pub(crate) const PROPERTY_ID_COUNT: usize = PropertyId::Custom as usize + 1;
 
 static CUSTOM_META: PropertyMeta = PropertyMeta {
     id: PropertyId::Custom,
-    name: "--*",
+    name_off: 0,
+    name_len: PROP_CUSTOM_NAME_LEN,
     inherited: true,
     grammar: ValueGrammar::Raw,
 };
@@ -635,8 +673,7 @@ static SHORTHANDS: &[(&str, ShorthandId)] = &[
 ];
 
 /// Bytewise substring test, usable during const evaluation.
-const fn name_contains(name: &str, needle: &[u8]) -> bool {
-    let bytes = name.as_bytes();
+const fn name_contains(bytes: &[u8], needle: &[u8]) -> bool {
     let mut i = 0;
     while i + needle.len() <= bytes.len() {
         let mut j = 0;
@@ -652,9 +689,7 @@ const fn name_contains(name: &str, needle: &[u8]) -> bool {
 }
 
 /// Bytewise equality test, usable during const evaluation.
-const fn name_eq(left: &str, right: &str) -> bool {
-    let left = left.as_bytes();
-    let right = right.as_bytes();
+const fn name_eq(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
@@ -668,16 +703,23 @@ const fn name_eq(left: &str, right: &str) -> bool {
     true
 }
 
-const fn is_excluded_from_all(name: &str) -> bool {
+const fn meta_name_bytes(meta: &PropertyMeta) -> &'static [u8] {
+    let names: &'static str = PROP_NAMES;
+    let bytes = names.as_bytes();
+    let start = meta.name_off as usize;
+    bytes.split_at(start).1.split_at(meta.name_len as usize).0
+}
+
+const fn is_excluded_from_all(name: &[u8]) -> bool {
     name_contains(name, b"block")
         || name_contains(name, b"inline")
-        || name_eq(name, "direction")
-        || name_eq(name, "unicode-bidi")
+        || name_eq(name, b"direction")
+        || name_eq(name, b"unicode-bidi")
 }
 
 const fn is_all_reset(meta: &PropertyMeta) -> bool {
     let pending = matches!(meta.grammar, ValueGrammar::Pending);
-    !pending && !is_excluded_from_all(meta.name)
+    !pending && !is_excluded_from_all(meta_name_bytes(meta))
 }
 
 const fn count_all_reset_props() -> usize {
@@ -734,7 +776,7 @@ fn lower_ascii<'a>(input: &str, buf: &'a mut [u8; MAX_STACK_PROPERTY_LEN]) -> Op
 const fn bucket_bound(target: u8, inclusive: bool) -> usize {
     let mut i = 0;
     while i < PROPERTY_TABLE.len() {
-        let first = PROPERTY_TABLE[i].name.as_bytes()[0];
+        let first = meta_name_bytes(&PROPERTY_TABLE[i])[0];
         let advance = if inclusive {
             first <= target
         } else {
@@ -900,7 +942,9 @@ fn property_id_for_lower(lower: &str) -> Option<PropertyId> {
     }
     let (start, end) = property_buckets()[(first - b'a') as usize];
     let bucket = PROPERTY_TABLE.get(start..end)?;
-    let idx = bucket.binary_search_by(|m| cmp_name(m.name, lower)).ok()?;
+    let idx = bucket
+        .binary_search_by(|m| cmp_name(m.name(), lower))
+        .ok()?;
     bucket.get(idx).map(|m| m.id).filter(|id| known(*id))
 }
 
@@ -1065,7 +1109,7 @@ pub fn lookup_shorthand(name: &str) -> Option<ShorthandId> {
 /// All longhand metadata rows, in property id order.
 #[cfg(test)]
 pub(crate) fn property_table() -> &'static [PropertyMeta] {
-    PROPERTY_TABLE
+    &PROPERTY_TABLE
 }
 
 /// Metadata for a longhand property id.
@@ -1106,15 +1150,15 @@ mod tests {
 
     #[test]
     fn table_and_lookup() {
-        assert!(PROPERTY_TABLE.windows(2).all(|w| w[0].name < w[1].name));
+        assert!(PROPERTY_TABLE.windows(2).all(|w| w[0].name() < w[1].name()));
         for (i, meta) in PROPERTY_TABLE.iter().enumerate() {
             assert_eq!(meta.id as usize, i);
             let supported = meta.grammar != ValueGrammar::Pending;
-            assert_eq!(lookup_property(meta.name), supported.then_some(meta.id));
-            assert_eq!(property_meta(meta.id).name, meta.name);
+            assert_eq!(lookup_property(meta.name()), supported.then_some(meta.id));
+            assert_eq!(property_meta(meta.id).name(), meta.name());
         }
         assert_eq!(lookup_property("--brand"), Some(Custom));
-        assert_eq!(property_meta(Custom).name, "--*");
+        assert_eq!(property_meta(Custom).name(), "--*");
         assert_eq!(lookup_property("Color"), Some(Color));
         assert_eq!(parse_css_wide(" Inherit "), Some(CssWideKeyword::Inherit));
         assert_eq!(
@@ -1172,10 +1216,10 @@ mod tests {
 
     #[test]
     fn case_insensitive_lookup_matches_lowercase() {
-        for meta in PROPERTY_TABLE {
-            let upper = meta.name.to_ascii_uppercase();
+        for meta in &PROPERTY_TABLE {
+            let upper = meta.name().to_ascii_uppercase();
             let supported = meta.grammar != ValueGrammar::Pending;
-            assert_eq!(lookup_property(meta.name), supported.then_some(meta.id));
+            assert_eq!(lookup_property(meta.name()), supported.then_some(meta.id));
             assert_eq!(lookup_property(&upper), supported.then_some(meta.id));
         }
         for (name, id) in SHORTHANDS {

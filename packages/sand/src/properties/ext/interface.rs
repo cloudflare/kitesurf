@@ -447,7 +447,7 @@ mod tests {
                 render(id, input).as_deref(),
                 expected,
                 "{} {input:?}",
-                property_meta(id).name
+                property_meta(id).name()
             );
         }
     }
