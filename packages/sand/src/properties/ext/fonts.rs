@@ -293,7 +293,7 @@ fn font_palette(
     }
     let ident = unescape_css(component.text());
     for keyword in ["normal", "light", "dark"] {
-        if ident.eq_ignore_ascii_case(keyword) {
+        if crate::ascii::eq_ci(&ident, keyword) {
             return Some(ExtValue::Keyword(keyword));
         }
     }
@@ -346,7 +346,7 @@ fn font_size_adjust(
     if factor.kind() != ComponentKind::Ident {
         return None;
     }
-    if !unescape_css(factor.text()).eq_ignore_ascii_case("from-font") {
+    if !crate::ascii::eq_ci(&unescape_css(factor.text()), "from-font") {
         return None;
     }
     let ratio = match prefix {
@@ -411,7 +411,7 @@ fn variant_alternates(
 ) -> Option<ExtValue> {
     let first = input.peek()?;
     if first.kind() == ComponentKind::Ident
-        && unescape_css(first.text()).eq_ignore_ascii_case("normal")
+        && crate::ascii::eq_ci(&unescape_css(first.text()), "normal")
     {
         input.next_component()?;
         return Some(ExtValue::Keyword("normal"));
@@ -420,7 +420,7 @@ fn variant_alternates(
     while input.peek().is_some() {
         let component = input.next_component()?;
         if component.kind() == ComponentKind::Ident {
-            if !unescape_css(component.text()).eq_ignore_ascii_case("historical-forms") {
+            if !crate::ascii::eq_ci(&unescape_css(component.text()), "historical-forms") {
                 return None;
             }
             if slots[1].is_some() {
@@ -484,7 +484,7 @@ fn parse_flags(
         let single = if count == 0 {
             singles
                 .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(&ident))
+                .find(|(name, _)| crate::ascii::eq_ci(name, &ident))
         } else {
             None
         };
@@ -494,7 +494,7 @@ fn parse_flags(
         }
         let found = mixed
             .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(&ident));
+            .find(|(name, _)| crate::ascii::eq_ci(name, &ident));
         let &(_, bit) = found?;
         if bits & bit != 0 {
             return None;

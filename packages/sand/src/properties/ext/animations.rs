@@ -269,7 +269,7 @@ fn find_keyword(ident: &str, words: &[&'static str]) -> Option<&'static str> {
     words
         .iter()
         .copied()
-        .find(|word| ident.eq_ignore_ascii_case(word))
+        .find(|word| crate::ascii::eq_ci(ident, word))
 }
 
 fn ident_value(ident: String) -> ExtValue {
@@ -335,13 +335,13 @@ fn parse_keyframes_name(
         if text.is_empty() {
             return None;
         }
-        if is_reserved_ident(&text) || text.eq_ignore_ascii_case("none") {
+        if is_reserved_ident(&text) || crate::ascii::eq_ci(&text, "none") {
             return Some(ExtValue::Str(text));
         }
         return Some(ident_value(text.into_string()));
     }
     let ident = take_ident(inp)?;
-    if ident.eq_ignore_ascii_case("none") {
+    if crate::ascii::eq_ci(&ident, "none") {
         return Some(ExtValue::Keyword("none"));
     }
     if is_reserved_ident(&ident) {
@@ -365,7 +365,7 @@ fn parse_transition_property(
     if let Some((name, _)) = shorthand_longhands(&ident) {
         return Some(ExtValue::Ident(name.into()));
     }
-    if is_reserved_ident(&ident) || ident.eq_ignore_ascii_case("none") {
+    if is_reserved_ident(&ident) || crate::ascii::eq_ci(&ident, "none") {
         return None;
     }
     Some(ident_value(ident.into_owned()))
@@ -373,8 +373,7 @@ fn parse_transition_property(
 
 fn custom_ident_excluding(inp: &mut Input<'_>, excluded: &[&str]) -> Option<ExtValue> {
     let ident = take_ident(inp)?;
-    let banned =
-        is_reserved_ident(&ident) || excluded.iter().any(|word| ident.eq_ignore_ascii_case(word));
+    let banned = is_reserved_ident(&ident) || crate::ascii::eq_ci_any(&ident, excluded);
     if banned {
         return None;
     }
@@ -403,13 +402,13 @@ fn parse_view_transition_name(
     _ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
     let ident = take_ident(inp)?;
-    if ident.eq_ignore_ascii_case("none") {
+    if crate::ascii::eq_ci(&ident, "none") {
         return Some(ExtValue::Keyword("none"));
     }
-    if ident.eq_ignore_ascii_case("match-element") {
+    if crate::ascii::eq_ci(&ident, "match-element") {
         return Some(ExtValue::Keyword("match-element"));
     }
-    if is_reserved_ident(&ident) || ident.eq_ignore_ascii_case("auto") {
+    if is_reserved_ident(&ident) || crate::ascii::eq_ci(&ident, "auto") {
         return None;
     }
     Some(ident_value(ident.into_owned()))
@@ -440,20 +439,20 @@ fn parse_timing_function(
         if let Some(keyword) = find_keyword(&ident, TIMING_KEYWORDS) {
             return Some(ExtValue::Keyword(keyword));
         }
-        if ident.eq_ignore_ascii_case("step-start") {
+        if crate::ascii::eq_ci(&ident, "step-start") {
             return Some(steps_value(1, "start"));
         }
-        if ident.eq_ignore_ascii_case("step-end") {
+        if crate::ascii::eq_ci(&ident, "step-end") {
             return Some(steps_value(1, "end"));
         }
         return None;
     }
     let (name, mut inner) = enter_function(inp)?;
-    let value = if name.eq_ignore_ascii_case("cubic-bezier") {
+    let value = if crate::ascii::eq_ci(&name, "cubic-bezier") {
         parse_cubic_bezier(&mut inner, pool, ctx)?
-    } else if name.eq_ignore_ascii_case("steps") {
+    } else if crate::ascii::eq_ci(&name, "steps") {
         parse_steps(&mut inner, ctx)?
-    } else if name.eq_ignore_ascii_case("linear") {
+    } else if crate::ascii::eq_ci(&name, "linear") {
         parse_linear(&mut inner, pool, ctx)?
     } else {
         return None;

@@ -632,15 +632,15 @@ fn object_fit(input: &mut Input<'_>, _pool: &mut StylePool, _ctx: &ExtCtx<'_>) -
         let component = input.next_component()?;
         let ident = unescape_css(component.text());
         let word = ident.as_ref();
-        if word.eq_ignore_ascii_case("scale-down") && !scale_down {
+        if crate::ascii::eq_ci(word, "scale-down") && !scale_down {
             scale_down = true;
-        } else if fit.is_none() && !scale_down && word.eq_ignore_ascii_case("fill") {
+        } else if fit.is_none() && !scale_down && crate::ascii::eq_ci(word, "fill") {
             fit = Some("fill");
-        } else if fit.is_none() && !scale_down && word.eq_ignore_ascii_case("none") {
+        } else if fit.is_none() && !scale_down && crate::ascii::eq_ci(word, "none") {
             fit = Some("none");
-        } else if fit.is_none() && word.eq_ignore_ascii_case("contain") {
+        } else if fit.is_none() && crate::ascii::eq_ci(word, "contain") {
             fit = Some("contain");
-        } else if fit.is_none() && word.eq_ignore_ascii_case("cover") {
+        } else if fit.is_none() && crate::ascii::eq_ci(word, "cover") {
             fit = Some("cover");
         } else {
             return None;

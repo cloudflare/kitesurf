@@ -1185,7 +1185,7 @@ const STRUCTURAL: &[(&str, PseudoClass)] = &[
 fn simple_pseudo(name: &str) -> Option<SelectorOp> {
     if let Some(index) = STATE_NAMES
         .iter()
-        .position(|entry| entry.eq_ignore_ascii_case(name))
+        .position(|entry| crate::ascii::eq_ci(entry, name))
     {
         return Some(SelectorOp::Pseudo(PseudoClass::State(ElementState(
             1 << index,
@@ -1193,7 +1193,7 @@ fn simple_pseudo(name: &str) -> Option<SelectorOp> {
     }
     let (_, pseudo) = STRUCTURAL
         .iter()
-        .find(|(entry, _)| entry.eq_ignore_ascii_case(name))?;
+        .find(|(entry, _)| crate::ascii::eq_ci(entry, name))?;
     Some(SelectorOp::Pseudo((*pseudo).clone()))
 }
 
@@ -1251,13 +1251,13 @@ fn parse_nth_content(src: &str) -> R<(AnPlusB, Option<&str>)> {
         _ => 1,
     };
     let odd = pos == start
-        && bytes
+        && src
             .get(pos..pos + 3)
-            .is_some_and(|w| w.eq_ignore_ascii_case(b"odd"));
+            .is_some_and(|w| crate::ascii::eq_ci(w, "odd"));
     let even = pos == start
-        && bytes
+        && src
             .get(pos..pos + 4)
-            .is_some_and(|w| w.eq_ignore_ascii_case(b"even"));
+            .is_some_and(|w| crate::ascii::eq_ci(w, "even"));
     let (a, b, anb_end) = if odd && nth_ident_boundary(bytes, pos + 3) {
         (2, 1, pos + 3)
     } else if even && nth_ident_boundary(bytes, pos + 4) {
@@ -1308,9 +1308,9 @@ fn parse_nth_content(src: &str) -> R<(AnPlusB, Option<&str>)> {
         return Ok((AnPlusB { a, b }, None));
     }
     let is_of = after > anb_end
-        && bytes
+        && src
             .get(after..after + 2)
-            .is_some_and(|w| w.eq_ignore_ascii_case(b"of"))
+            .is_some_and(|w| crate::ascii::eq_ci(w, "of"))
         && nth_ident_boundary(bytes, after + 2);
     if !is_of {
         return Err(InvalidNth);
@@ -1346,7 +1346,7 @@ fn split_namespace_decl(text: &str) -> (Option<&str>, &str) {
     let text = text.trim_ascii();
     let url_form = text
         .get(..4)
-        .is_some_and(|head| head.eq_ignore_ascii_case("url("));
+        .is_some_and(|head| crate::ascii::eq_ci(head, "url("));
     if url_form || text.starts_with('"') || text.starts_with('\'') {
         return (None, namespace_url(text));
     }
@@ -1363,7 +1363,7 @@ fn namespace_url(text: &str) -> &str {
     let text = text.trim_ascii();
     let inner = if text
         .get(..4)
-        .is_some_and(|head| head.eq_ignore_ascii_case("url("))
+        .is_some_and(|head| crate::ascii::eq_ci(head, "url("))
     {
         let rest = text.get(4..).unwrap_or("");
         rest.strip_suffix(')').unwrap_or(rest).trim_ascii()
@@ -1382,11 +1382,11 @@ fn namespace_url(text: &str) -> &str {
 }
 
 fn namespace_id_for_url(url: &str) -> NamespaceId {
-    if url.eq_ignore_ascii_case("http://www.w3.org/1999/xhtml") {
+    if crate::ascii::eq_ci(url, "http://www.w3.org/1999/xhtml") {
         NamespaceId::Html
-    } else if url.eq_ignore_ascii_case("http://www.w3.org/2000/svg") {
+    } else if crate::ascii::eq_ci(url, "http://www.w3.org/2000/svg") {
         NamespaceId::Svg
-    } else if url.eq_ignore_ascii_case("http://www.w3.org/1998/Math/MathML") {
+    } else if crate::ascii::eq_ci(url, "http://www.w3.org/1998/Math/MathML") {
         NamespaceId::MathMl
     } else {
         NamespaceId::Other

@@ -133,7 +133,7 @@ fn strip_outer_parens(s: &str, max_depth: u16) -> Option<&str> {
 
 fn take_word<'a>(s: &'a str, word: &str) -> Option<&'a str> {
     let head = s.get(..word.len())?;
-    if !head.eq_ignore_ascii_case(word) {
+    if !crate::ascii::eq_ci(head, word) {
         return None;
     }
     let rest = s.get(word.len()..)?;
@@ -152,7 +152,7 @@ fn matches_keyword(s: &str, i: usize, kw: &str) -> bool {
         .as_bytes()
         .get(i + kw.len())
         .is_none_or(|b| !is_ident_byte(*b));
-    head.eq_ignore_ascii_case(kw) && before && after
+    crate::ascii::eq_ci(head, kw) && before && after
 }
 
 fn split_top_level(
@@ -247,11 +247,11 @@ fn eval_typed_media_query(
 ) -> bool {
     let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
     let (word, tail) = (&rest[..end], rest[end..].trim_ascii());
-    let type_ok = if word.eq_ignore_ascii_case("all") {
+    let type_ok = if crate::ascii::eq_ci(word, "all") {
         true
-    } else if word.eq_ignore_ascii_case("screen") {
+    } else if crate::ascii::eq_ci(word, "screen") {
         media.media_type() == MediaType::Screen
-    } else if word.eq_ignore_ascii_case("print") {
+    } else if crate::ascii::eq_ci(word, "print") {
         media.media_type() == MediaType::Print
     } else {
         false
@@ -328,7 +328,7 @@ fn eval_media_condition(
 }
 
 fn eq_pair(name: &str, value: &str, expected_name: &str, expected_value: &str) -> bool {
-    name.eq_ignore_ascii_case(expected_name) && value.eq_ignore_ascii_case(expected_value)
+    crate::ascii::eq_ci(name, expected_name) && crate::ascii::eq_ci(value, expected_value)
 }
 
 #[inline(never)]
@@ -366,17 +366,16 @@ fn eval_named_feature(
 // Normalize pointer/hover and their any-* variants to the base feature name.
 fn interaction_base(name: &str) -> Option<&str> {
     let base = crate::values::calc::strip_prefix_ci(name, "any-").unwrap_or(name);
-    (base.eq_ignore_ascii_case("hover") || base.eq_ignore_ascii_case("pointer")).then_some(base)
+    (crate::ascii::eq_ci(base, "hover") || crate::ascii::eq_ci(base, "pointer")).then_some(base)
 }
 
 fn eval_interaction(name: &str, value: &str) -> Option<bool> {
     let base = interaction_base(name)?;
-    let hover = base.eq_ignore_ascii_case("hover");
+    let hover = crate::ascii::eq_ci(base, "hover");
     let expected = if hover { "hover" } else { "fine" };
-    let valid = value.eq_ignore_ascii_case("none")
-        || value.eq_ignore_ascii_case(expected)
-        || (!hover && value.eq_ignore_ascii_case("coarse"));
-    valid.then(|| value.eq_ignore_ascii_case(expected))
+    let valid = crate::ascii::eq_ci_any(value, &["none", expected])
+        || (!hover && crate::ascii::eq_ci(value, "coarse"));
+    valid.then(|| crate::ascii::eq_ci(value, expected))
 }
 
 fn feature_bound(name: &str) -> (&str, &str) {
@@ -454,9 +453,9 @@ fn parse_ratio(s: &str) -> Option<f32> {
 
 fn parse_resolution(s: &str) -> Option<f32> {
     let (num, unit) = split_number_unit(s)?;
-    if unit.eq_ignore_ascii_case("dppx") || unit.eq_ignore_ascii_case("x") {
+    if crate::ascii::eq_ci(unit, "dppx") || crate::ascii::eq_ci(unit, "x") {
         Some(num)
-    } else if unit.eq_ignore_ascii_case("dpi") {
+    } else if crate::ascii::eq_ci(unit, "dpi") {
         Some(num / 96.0)
     } else {
         None
@@ -477,7 +476,7 @@ fn compare(actual: f32, op: &str, target: f32) -> bool {
 fn canonical_feature(token: &str) -> Option<&'static str> {
     ["width", "height", "aspect-ratio", "resolution"]
         .into_iter()
-        .find(|name| token.eq_ignore_ascii_case(name))
+        .find(|name| crate::ascii::eq_ci(token, name))
 }
 
 fn flip_op(op: &str) -> &str {
@@ -572,7 +571,7 @@ fn eval_selector_fn(s: &str, limits: &StyleLimits) -> Option<bool> {
     let prefix = "selector";
     let open = prefix.len();
     let valid =
-        s.get(..open)?.eq_ignore_ascii_case(prefix) && s.as_bytes().get(open) == Some(&b'(');
+        crate::ascii::eq_ci(s.get(..open)?, prefix) && s.as_bytes().get(open) == Some(&b'(');
     if !valid {
         return None;
     }

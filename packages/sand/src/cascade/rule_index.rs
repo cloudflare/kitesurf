@@ -38,6 +38,7 @@ use crate::syntax::{
     scan_stylesheet_fast_streaming_filtered, AtRule, FastRule, RawDecl, Rule, Span, StyleRule,
     Token,
 };
+use crate::values::color::serialize::push_i32;
 
 #[path = "compiled_val.rs"]
 pub mod compiled_val;
@@ -1895,7 +1896,11 @@ impl Builder<'_> {
     fn container_ctx<'a>(&self, prelude: &str, ctx: &RuleCtx<'a>) -> Option<RuleCtx<'a>> {
         let text = match ctx.container_query.as_ref().map(|q| q.prelude.as_str()) {
             Some(parent) if !parent.is_empty() && !prelude.is_empty() => {
-                format!("{parent} and {prelude}")
+                let mut joined = String::with_capacity(parent.len() + 5 + prelude.len());
+                joined.push_str(parent);
+                joined.push_str(" and ");
+                joined.push_str(prelude);
+                joined
             }
             Some(parent) if !parent.is_empty() => parent.to_owned(),
             _ => prelude.to_owned(),
@@ -1978,11 +1983,25 @@ impl Builder<'_> {
         if name.is_none() && next >= MAX_LAYER_NODES {
             return None;
         }
-        let segment = name.map_or_else(|| format!("#{next}"), str::to_owned);
-        let path = match parent.and_then(|index| self.layers.get(index as usize)) {
-            Some(node) => format!("{}.{segment}", self.atoms.resolve(node.atom)),
-            None => format!("{}.{segment}", origin as u8),
+        let segment = match name {
+            Some(name) => name.to_owned(),
+            None => {
+                let mut id = String::new();
+                id.push('#');
+                push_i32(&mut id, next as i32);
+                id
+            }
         };
+        let parent_text = parent
+            .and_then(|index| self.layers.get(index as usize))
+            .map(|node| self.atoms.resolve(node.atom));
+        let mut path = String::with_capacity(parent_text.map_or(8, str::len) + segment.len() + 1);
+        match parent_text {
+            Some(text) => path.push_str(text),
+            None => push_i32(&mut path, i32::from(origin as u8)),
+        }
+        path.push('.');
+        path.push_str(&segment);
         let atom = self.atoms.intern(&path);
         if let Some(&index) = self.layer_index.get(&atom) {
             return Some(index as u16);

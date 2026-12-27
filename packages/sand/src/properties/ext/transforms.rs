@@ -583,7 +583,7 @@ fn parse_translate_value(
 fn filter_name(name: &str) -> Option<&'static str> {
     const NAMES: &str =
         "blur brightness contrast drop-shadow grayscale hue-rotate invert opacity saturate sepia";
-    NAMES.split(' ').find(|k| k.eq_ignore_ascii_case(name))
+    NAMES.split(' ').find(|k| crate::ascii::eq_ci(k, name))
 }
 
 /// A filter factor: `NonNegativeFactor`, or `ZeroToOneFactor` when clamped.

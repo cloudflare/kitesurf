@@ -57,7 +57,7 @@ fn ci_pick<'a>(value: &str, options: &[&'a str]) -> Option<&'a str> {
     options
         .iter()
         .copied()
-        .find(|option| value.eq_ignore_ascii_case(option))
+        .find(|option| crate::ascii::eq_ci(value, option))
 }
 
 /// Whether `name_lower` is an HTML or SVG presentational hint attribute.
@@ -110,9 +110,7 @@ pub fn is_presentational_hint_attr(name_lower: &str) -> bool {
         (14, b's') => &["stroke-opacity"],
         _ => return false,
     };
-    candidates
-        .iter()
-        .any(|&candidate| name_lower.eq_ignore_ascii_case(candidate))
+    crate::ascii::eq_ci_any(name_lower, candidates)
 }
 
 /// Append the presentational hints declared by `node`'s attributes to `out`.
@@ -191,7 +189,7 @@ fn is_image_input<D: DomView>(dom: &D, node: NodeId, tag: &str) -> bool {
     tag == "input"
         && dom
             .attr_value(node, "type")
-            .is_some_and(|kind| kind.eq_ignore_ascii_case("image"))
+            .is_some_and(|kind| crate::ascii::eq_ci(kind, "image"))
 }
 
 #[inline(never)]
@@ -209,7 +207,11 @@ fn dimensions<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
         let width = dom.attr_value(node, "width").and_then(positive_integer);
         let height = dom.attr_value(node, "height").and_then(positive_integer);
         if let (Some(width), Some(height)) = (width, height) {
-            out.push((AspectRatio, format!("auto {width}/{height}")));
+            let mut value = String::from("auto ");
+            push_u32(&mut value, width);
+            value.push('/');
+            push_u32(&mut value, height);
+            out.push((AspectRatio, value));
         }
     }
 }
@@ -219,6 +221,31 @@ fn positive_integer(raw: &str) -> Option<u32> {
     let digits = !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
     let number = value.parse::<u32>().ok().filter(|n| *n > 0);
     digits.then_some(number).flatten()
+}
+
+fn push_u32(out: &mut String, value: u32) {
+    if value == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 10];
+    let mut n = value;
+    let mut i = buf.len();
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    for &b in &buf[i..] {
+        out.push(b as char);
+    }
+}
+
+fn px_u32(value: u32) -> String {
+    let mut out = String::new();
+    push_u32(&mut out, value);
+    out.push_str("px");
+    out
 }
 
 fn push_dimension<D: DomView>(
@@ -280,7 +307,7 @@ fn spacing<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
     }
     if is_image_input(dom, node, tag) || matches!(tag, "img" | "object") {
         if let Some(width) = dom.attr_value(node, "border").map(parse_leading_integer) {
-            let value = format!("{width}px");
+            let value = px_u32(width);
             push_all(out, &BORDER_WIDTHS, &value);
             push_all(out, &BORDER_STYLES, "solid");
         }
@@ -439,7 +466,7 @@ fn table_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
     if let Some(raw) = dom.attr_value(node, "border") {
         let width = parse_border_width(raw);
         if width > 0 {
-            let value = format!("{width}px");
+            let value = px_u32(width);
             push_all(out, &BORDER_WIDTHS, &value);
             push_all(out, &BORDER_STYLES, "outset");
         }
@@ -483,7 +510,7 @@ fn push_frame(out: &mut Hints, raw: &str) -> bool {
 fn is_rules_keyword_attr<D: DomView>(dom: &D, node: NodeId) -> bool {
     let keywords = ["none", "groups", "rows", "cols", "all"];
     dom.attr_value(node, "rules")
-        .is_some_and(|value| keywords.iter().any(|word| value.eq_ignore_ascii_case(word)))
+        .is_some_and(|value| crate::ascii::eq_ci_any(value, &keywords))
 }
 
 fn parse_border_width(raw: &str) -> u32 {
@@ -515,7 +542,7 @@ fn table_cellpadding<D: DomView>(dom: &D, node: NodeId) -> Option<&str> {
         let is_table = dom.namespace(id) == NamespaceId::Html
             && dom
                 .tag_name(id)
-                .is_some_and(|tag| tag.eq_ignore_ascii_case("table"));
+                .is_some_and(|tag| crate::ascii::eq_ci(tag, "table"));
         if is_table {
             return dom.attr_value(id, "cellpadding");
         }
@@ -579,7 +606,7 @@ fn rule_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
         if size <= 1 {
             push_hint(out, BorderBottomWidth, "0px");
         } else {
-            out.push((Height, format!("{}px", size - 2)));
+            out.push((Height, px_u32(size - 2)));
         }
     }
 }
@@ -612,7 +639,7 @@ fn list_hints<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hints) {
     };
     let bullet = ["disc", "circle", "square", "none"]
         .into_iter()
-        .find(|name| kind.eq_ignore_ascii_case(name));
+        .find(|name| crate::ascii::eq_ci(kind, name));
     let style = match tag {
         "ol" => numbering,
         "ul" => bullet,
@@ -639,7 +666,7 @@ fn white_space_hints<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hin
         "textarea"
             if dom
                 .attr_value(node, "wrap")
-                .is_some_and(|value| value.eq_ignore_ascii_case("off")) =>
+                .is_some_and(|value| crate::ascii::eq_ci(value, "off")) =>
         {
             ("preserve", "nowrap")
         }
@@ -651,7 +678,7 @@ fn white_space_hints<D: DomView>(dom: &D, node: NodeId, tag: &str, out: &mut Hin
 #[inline(never)]
 fn collect_svg_hints<D: DomView>(dom: &D, node: NodeId, out: &mut Hints) {
     let tag = dom.tag_name(node).unwrap_or("");
-    if tag.eq_ignore_ascii_case("svg") {
+    if crate::ascii::eq_ci(tag, "svg") {
         for (attr, prop) in [("width", Width), ("height", Height)] {
             if let Some(value) = dom.attr_value(node, attr).and_then(svg_length) {
                 out.push((prop, value));
@@ -678,7 +705,12 @@ fn svg_length(value: &str) -> Option<String> {
     let (number, unit) = value.split_at(digits);
     number.parse::<f32>().ok()?;
     match unit {
-        "" => Some(format!("{number}px")),
+        "" => {
+            let mut out = String::with_capacity(number.len() + 2);
+            out.push_str(number);
+            out.push_str("px");
+            Some(out)
+        }
         "%" => Some(value.to_owned()),
         _ if unit.bytes().all(|b| b.is_ascii_alphabetic()) => Some(value.to_owned()),
         _ => None,

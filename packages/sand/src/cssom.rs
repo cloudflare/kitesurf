@@ -180,8 +180,13 @@ impl CssStyleDeclaration {
     pub fn css_text(&self) -> String {
         let mut out = String::new();
         for entry in &self.entries {
-            let flag = if entry.important { " !important" } else { "" };
-            out.push_str(&format!("{}: {}{flag}; ", entry.name, entry.value));
+            out.push_str(&entry.name);
+            out.push_str(": ");
+            out.push_str(&entry.value);
+            if entry.important {
+                out.push_str(" !important");
+            }
+            out.push_str("; ");
         }
         out.trim_end().to_owned()
     }

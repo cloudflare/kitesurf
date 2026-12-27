@@ -33,10 +33,10 @@ fn parse_shape_outside(
 ) -> Option<ExtValue> {
     let text = input.remaining_text()?;
     let trimmed = text.trim_ascii();
-    let value = if trimmed.eq_ignore_ascii_case("none") {
+    let value = if crate::ascii::eq_ci(trimmed, "none") {
         ExtValue::Keyword("none")
     } else if let Some((_, args)) =
-        function(trimmed).filter(|(name, _)| name.eq_ignore_ascii_case("image"))
+        function(trimmed).filter(|(name, _)| crate::ascii::eq_ci(name, "image"))
     {
         let color = parse_ext_color(args.trim_ascii(), ctx.dark_mode, ctx.eval, ctx.limits)?;
         ExtValue::Func {

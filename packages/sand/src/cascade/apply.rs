@@ -2197,7 +2197,7 @@ fn apply_early_resolved(
             match parse::parse_font_size(resolved, state.parent_font_size(pool), ctx, limits) {
                 Some(px) => {
                     state.box_style.font_size = px;
-                    let default = resolved.trim_ascii().eq_ignore_ascii_case("medium");
+                    let default = crate::ascii::eq_ci(resolved.trim_ascii(), "medium");
                     state.box_style.flags = if default {
                         state.box_style.flags | FLAG_FONT_SIZE_DEFAULT
                     } else {
@@ -3245,7 +3245,7 @@ fn apply_rare_or_paint(
             parse::parse_aspect_ratio(v, ctx, limits)
         ),
         ZIndex => {
-            if v.trim_ascii().eq_ignore_ascii_case("auto") {
+            if crate::ascii::eq_ci(v.trim_ascii(), "auto") {
                 s.rare_mut(pool).z_index = None;
                 true
             } else {
@@ -3493,7 +3493,7 @@ fn apply_paint(
         ),
 
         TextDecorationThickness => {
-            v.trim_ascii().eq_ignore_ascii_case("from-font")
+            crate::ascii::eq_ci(v.trim_ascii(), "from-font")
                 || parse::parse_length_pct_auto(v, ctx, limits, pool, prop).is_some()
         }
 
@@ -3571,7 +3571,7 @@ fn apply_extras(
             parse_filter_list(v, ctx, env.dark_mode, limits)
         ),
         BackgroundImage => {
-            if v.trim_ascii().eq_ignore_ascii_case("none") {
+            if crate::ascii::eq_ci(v.trim_ascii(), "none") {
                 clear_effects(
                     s,
                     pool,
@@ -3673,7 +3673,7 @@ fn parse_spacing(
     pool: &mut StylePool,
     prop: PropertyId,
 ) -> Option<LengthPct> {
-    if v.trim_ascii().eq_ignore_ascii_case("normal") {
+    if crate::ascii::eq_ci(v.trim_ascii(), "normal") {
         return Some(LengthPct::Px(0.0));
     }
     parse::parse_length_pct(v, ctx, limits, pool, prop)
@@ -3731,7 +3731,7 @@ fn apply_column_count(
     pool: &StylePool,
 ) -> bool {
     let t = v.trim_ascii();
-    if t.eq_ignore_ascii_case("auto") {
+    if crate::ascii::eq_ci(t, "auto") {
         s.rare_mut(pool).column_count = 0;
         return true;
     }
@@ -3762,7 +3762,7 @@ fn apply_column_width(
     limits: &StyleLimits,
     pool: &StylePool,
 ) -> bool {
-    if v.trim_ascii().eq_ignore_ascii_case("auto") {
+    if crate::ascii::eq_ci(v.trim_ascii(), "auto") {
         s.rare_mut(pool).column_width = None;
         true
     } else if let Some(px) = parse::parse_px_non_neg(v, ctx, limits) {

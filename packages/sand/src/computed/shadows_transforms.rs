@@ -320,7 +320,7 @@ fn parse_shadow_layers<T: From<BoxShadow>>(
     if s.is_empty() {
         return None;
     }
-    if s.eq_ignore_ascii_case("none") {
+    if crate::ascii::eq_ci(s, "none") {
         return Some(Vec::new());
     }
     let max_depth = usize::from(limits.max_nesting_depth);
@@ -335,7 +335,7 @@ fn parse_shadow_layers<T: From<BoxShadow>>(
         let mut idx = 0;
         while idx < tokens.len() {
             let token = tokens[idx];
-            if allow_inset && !inset && token.eq_ignore_ascii_case("inset") {
+            if allow_inset && !inset && crate::ascii::eq_ci(token, "inset") {
                 inset = true;
                 idx += 1;
                 continue;
@@ -460,7 +460,7 @@ fn single_transform(
 #[cold]
 #[inline(never)]
 fn parse_transform_op(name: &str, args: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<TransformOp> {
-    let canonical = TRANSFORM_NAMES.into_iter().find(|option| name.eq_ignore_ascii_case(option))?;
+    let canonical = TRANSFORM_NAMES.into_iter().find(|option| crate::ascii::eq_ci(name, option))?;
     match canonical {
         "translate" => {
             let (x, y) = pair_args(args, limits)?;
@@ -491,7 +491,7 @@ fn parse_transform_op(name: &str, args: &str, ctx: &EvalContext, limits: &StyleL
         "matrix3d" => Some(TransformOp::Matrix3D(parse_matrix::<16>(args, ctx, limits)?)),
         "perspective" => {
             let arg = single_arg(args)?;
-            if arg.eq_ignore_ascii_case("none") { return Some(TransformOp::Perspective(f32::INFINITY)); }
+            if crate::ascii::eq_ci(arg, "none") { return Some(TransformOp::Perspective(f32::INFINITY)); }
             Some(TransformOp::Perspective(parse_px_nonneg(arg, ctx, limits)?))
         }
         _ => single_transform(canonical, args, ctx, limits),
@@ -510,7 +510,7 @@ pub fn parse_transform_list(
     if s.is_empty() {
         return None;
     }
-    if s.eq_ignore_ascii_case("none") {
+    if crate::ascii::eq_ci(s, "none") {
         return Some(SmallVec::new());
     }
     let cap = PRESIZE_CAP.min(limits.max_tokens.max(1));

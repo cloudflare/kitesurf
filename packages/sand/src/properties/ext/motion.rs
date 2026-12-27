@@ -20,7 +20,7 @@ fn parse_offset_path(
 ) -> Option<ExtValue> {
     let text = input.remaining_text()?;
     let trimmed = text.trim_ascii();
-    let value = if trimmed.eq_ignore_ascii_case("none") {
+    let value = if crate::ascii::eq_ci(trimmed, "none") {
         ExtValue::Keyword("none")
     } else if let Some(box_) = parse_coord_box(trimmed) {
         ExtValue::Keyword(geometry_box_keyword(box_))

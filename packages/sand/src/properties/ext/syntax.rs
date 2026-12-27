@@ -474,11 +474,11 @@ fn bounded(value: f64, min: f64, max: f64, is_math: bool) -> Option<f64> {
 }
 
 pub(crate) fn is_reserved_ident(text: &str) -> bool {
-    parse_css_wide(text).is_some() || text.eq_ignore_ascii_case("default")
+    parse_css_wide(text).is_some() || crate::ascii::eq_ci(text, "default")
 }
 
 fn parse_url_text(raw: &str) -> Option<Box<str>> {
-    if !raw.get(..4)?.eq_ignore_ascii_case("url(") {
+    if !crate::ascii::eq_ci(raw.get(..4)?, "url(") {
         return None;
     }
     let inner = raw.get(4..)?.strip_suffix(')')?.trim_ascii();
@@ -520,7 +520,7 @@ fn next_ident<'a>(input: &mut Input<'a>) -> Option<Cow<'a, str>> {
 fn alias_lookup(table: &[(&'static str, &'static str)], ident: &str) -> Option<&'static str> {
     let (_, computed) = table
         .iter()
-        .find(|(input, _)| input.eq_ignore_ascii_case(ident))?;
+        .find(|(input, _)| crate::ascii::eq_ci(input, ident))?;
     Some(*computed)
 }
 
@@ -734,7 +734,7 @@ fn parse_func<'a>(
 ) -> Option<Option<ExtValue>> {
     let component = next_of(input, &[ComponentKind::Function])?;
     let actual = unescape_css(component.name());
-    if !actual.eq_ignore_ascii_case(name) {
+    if !crate::ascii::eq_ci(&actual, name) {
         return None;
     }
     let mut inner = input.enter(component)?;
@@ -764,7 +764,7 @@ fn parse_node<'a>(
             let keyword = table
                 .iter()
                 .copied()
-                .find(|k| k.eq_ignore_ascii_case(&ident))?;
+                .find(|k| crate::ascii::eq_ci(k, &ident))?;
             Some(Some(ExtValue::Keyword(keyword)))
         }
         Syntax::Alias(table) => {
@@ -868,8 +868,7 @@ fn parse_node<'a>(
         }
         Syntax::Ident { not } => {
             let ident = next_ident(input)?;
-            if is_reserved_ident(&ident) || not.iter().any(|name| name.eq_ignore_ascii_case(&ident))
-            {
+            if is_reserved_ident(&ident) || crate::ascii::eq_ci_any(&ident, not) {
                 return None;
             }
             Some(Some(ExtValue::Ident(ident.into_owned().into_boxed_str())))

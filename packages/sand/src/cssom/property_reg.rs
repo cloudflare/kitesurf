@@ -128,8 +128,11 @@ fn parse_one_property(src: &str, sheet: &Stylesheet, at: &AtRule) -> Option<Prop
     let syntax = parse_syntax_value(find("syntax")?.value_span.slice(src))?;
     let inherits = parse_inherits(find("inherits")?.value_span.slice(src))?;
     let initial = find("initial-value").map(|d| d.value_span.slice(src).trim().to_owned());
+    let mut prefixed = String::with_capacity(name.len() + 2);
+    prefixed.push_str("--");
+    prefixed.push_str(name);
     Some(PropertyRegistration {
-        name: format!("--{name}"),
+        name: prefixed,
         syntax,
         inherits,
         initial_value: initial,

@@ -80,7 +80,7 @@ impl FieldOps for f32 {
     fn is_canonical(&self) -> bool {
         is_canonical_f32(*self)
     }
-    #[inline(always)]
+    #[inline(never)]
     fn hash_field<H: Hasher>(&self, state: &mut H) {
         state.write_u32(canon_f32(*self).to_bits());
     }
@@ -108,6 +108,7 @@ impl<T: FieldOps, const N: usize> FieldOps for [T; N] {
     fn is_canonical(&self) -> bool {
         self.iter().all(|item| item.is_canonical())
     }
+    #[inline(never)]
     fn hash_field<H: Hasher>(&self, state: &mut H) {
         for item in self {
             item.hash_field(state);
@@ -172,15 +173,45 @@ impl Default for LengthPct {
 }
 
 /// Writes a tag byte and one canonical f32 as a single u64 word.
-#[inline(always)]
+#[inline]
 fn hash_tag_word<H: Hasher>(state: &mut H, tag: u8, bits: u32) {
     state.write_u64(((tag as u64) << 32) | u64::from(bits));
 }
 
-#[inline(always)]
+#[inline]
 fn hash_length<H: Hasher>(state: &mut H, tag: u8, px: f32, pct: f32) {
     hash_tag_word(state, tag, canon_f32(px).to_bits());
     state.write_u32(canon_f32(pct).to_bits());
+}
+
+#[inline(always)]
+fn write_length_pct<H: Hasher>(state: &mut H, value: &LengthPct) {
+    match *value {
+        LengthPct::Px(px) => hash_tag_word(state, 0, canon_f32(px).to_bits()),
+        LengthPct::Pct(pct) => hash_tag_word(state, 1, canon_f32(pct).to_bits()),
+        LengthPct::Calc { px, pct } => hash_length(state, 2, px, pct),
+        LengthPct::Expr(id) => hash_tag_word(state, 3, id.0),
+    }
+}
+
+#[inline(always)]
+fn write_length_pct_auto<H: Hasher>(state: &mut H, value: &LengthPctAuto) {
+    match *value {
+        LengthPctAuto::Auto => hash_tag_word(state, 0, 0),
+        LengthPctAuto::Px(px) => hash_tag_word(state, 1, canon_f32(px).to_bits()),
+        LengthPctAuto::Pct(pct) => hash_tag_word(state, 2, canon_f32(pct).to_bits()),
+        LengthPctAuto::Calc { px, pct } => hash_length(state, 3, px, pct),
+        LengthPctAuto::Expr(id) => hash_tag_word(state, 7, id.0),
+        LengthPctAuto::MinContent => hash_tag_word(state, 4, 0),
+        LengthPctAuto::MaxContent => hash_tag_word(state, 5, 0),
+        LengthPctAuto::FitContent => hash_tag_word(state, 6, 0),
+        LengthPctAuto::FitContentLimit(lp) => {
+            hash_tag_word(state, 8, 0);
+            write_length_pct(state, &lp);
+        }
+        LengthPctAuto::Stretch => hash_tag_word(state, 9, 0),
+        LengthPctAuto::Content => hash_tag_word(state, 10, 0),
+    }
 }
 
 #[inline(always)]
@@ -207,14 +238,9 @@ impl FieldOps for LengthPct {
             Self::Expr(_) => true,
         }
     }
-    #[inline(always)]
+    #[inline(never)]
     fn hash_field<H: Hasher>(&self, state: &mut H) {
-        match *self {
-            Self::Px(px) => hash_tag_word(state, 0, canon_f32(px).to_bits()),
-            Self::Pct(pct) => hash_tag_word(state, 1, canon_f32(pct).to_bits()),
-            Self::Calc { px, pct } => hash_length(state, 2, px, pct),
-            Self::Expr(id) => hash_tag_word(state, 3, id.0),
-        }
+        write_length_pct(state, self);
     }
 }
 
@@ -265,24 +291,9 @@ impl FieldOps for LengthPctAuto {
             | Self::Content => true,
         }
     }
-    #[inline(always)]
+    #[inline(never)]
     fn hash_field<H: Hasher>(&self, state: &mut H) {
-        match *self {
-            Self::Auto => hash_tag_word(state, 0, 0),
-            Self::Px(px) => hash_tag_word(state, 1, canon_f32(px).to_bits()),
-            Self::Pct(pct) => hash_tag_word(state, 2, canon_f32(pct).to_bits()),
-            Self::Calc { px, pct } => hash_length(state, 3, px, pct),
-            Self::Expr(id) => hash_tag_word(state, 7, id.0),
-            Self::MinContent => hash_tag_word(state, 4, 0),
-            Self::MaxContent => hash_tag_word(state, 5, 0),
-            Self::FitContent => hash_tag_word(state, 6, 0),
-            Self::FitContentLimit(lp) => {
-                hash_tag_word(state, 8, 0);
-                lp.hash_field(state);
-            }
-            Self::Stretch => hash_tag_word(state, 9, 0),
-            Self::Content => hash_tag_word(state, 10, 0),
-        }
+        write_length_pct_auto(state, self);
     }
 }
 
@@ -323,7 +334,7 @@ impl PartialEq for LineHeightValue {
 impl Eq for LineHeightValue {}
 
 impl Hash for LineHeightValue {
-    #[inline(always)]
+    #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
         let (tag, value) = self.hash_key();
         hash_tag_word(state, tag, value.to_bits());
@@ -344,7 +355,7 @@ impl FieldOps for LineHeightValue {
             Self::Number(n) | Self::Px(n) => is_canonical_f32(n),
         }
     }
-    #[inline(always)]
+    #[inline]
     fn hash_field<H: Hasher>(&self, state: &mut H) {
         self.hash(state);
     }
@@ -926,6 +937,7 @@ macro_rules! style_struct {
         style_struct!(@common $(#[$meta])* $name { $($field: $ty = $default),* });
         style_struct!(@eq_default $name { $($field),* });
         impl Hash for $name {
+            #[inline(never)]
             fn hash<H: Hasher>(&self, state: &mut H) {
                 $(self.$field.hash_field(state);)*
             }
@@ -939,6 +951,7 @@ macro_rules! style_struct {
         style_struct!(@common $(#[$meta])* $name { $($field: $ty = $default),* });
         style_struct!(@eq_default $name { $($field),* });
         impl Hash for $name {
+            #[inline(always)]
             fn hash<H: Hasher>(&$self_id, $state_id: &mut H) $hash
         }
     };
@@ -1053,13 +1066,13 @@ style_struct! {
         state.write_u64(u64::from(self.font_family.0) | (u64::from(self.rare_layout.0) << 32));
         state.write_u64(u64::from(self.paint.0) | (u64::from(self.custom_props.0) << 32));
         state.write_u64(u64::from(self.ext.0) | (u64::from(self.flags) << 32));
-        self.width.hash_field(state);
-        self.height.hash_field(state);
+        write_length_pct_auto(state, &self.width);
+        write_length_pct_auto(state, &self.height);
         for item in &self.margin {
-            item.hash_field(state);
+            write_length_pct_auto(state, item);
         }
         for item in &self.padding {
-            item.hash_field(state);
+            write_length_pct(state, item);
         }
         let [b0, b1, b2, b3] = self.border_width;
         state.write_u64(f32_pair_bits(b0, b1));

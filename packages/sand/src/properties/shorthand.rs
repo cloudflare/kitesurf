@@ -16,6 +16,7 @@ use crate::cascade::apply::longhand_accepts;
 use crate::computed::grid::{self, GridLine, GridTrackList, TrackListItem};
 use crate::computed::shapes::{split_tokens, Sep};
 use crate::limits::StyleLimits;
+use crate::values::color::serialize::push_i32;
 use crate::values::EvalContext;
 use smallvec::SmallVec;
 
@@ -2270,11 +2271,32 @@ fn expand_container(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> 
 fn grid_line_text(line: &GridLine) -> String {
     match line {
         GridLine::Auto => "auto".into(),
-        GridLine::Number(n) => n.to_string(),
-        GridLine::Span(n) => format!("span {n}"),
+        GridLine::Number(n) => {
+            let mut out = String::new();
+            push_i32(&mut out, *n);
+            out
+        }
+        GridLine::Span(n) => {
+            let mut out = String::from("span ");
+            push_i32(&mut out, i32::from(*n));
+            out
+        }
         GridLine::Named(n, None) => n.clone(),
-        GridLine::Named(n, Some(i)) => format!("{i} {n}"),
-        GridLine::SpanNamed(n, name) => format!("span {n} {name}"),
+        GridLine::Named(n, Some(i)) => {
+            let mut out = String::with_capacity(n.len() + 12);
+            push_i32(&mut out, *i);
+            out.push(' ');
+            out.push_str(n);
+            out
+        }
+        GridLine::SpanNamed(n, name) => {
+            let mut out = String::with_capacity(name.len() + 17);
+            out.push_str("span ");
+            push_i32(&mut out, i32::from(*n));
+            out.push(' ');
+            out.push_str(name);
+            out
+        }
     }
 }
 fn auto_line(line: &GridLine) -> GridLine {

@@ -208,7 +208,7 @@ impl<'a> Value<'a> {
         self.skip_ws();
         let matched = self
             .ident_at(self.pos)
-            .is_some_and(|name| name.eq_ignore_ascii_case(word));
+            .is_some_and(|name| crate::ascii::eq_ci(&name, word));
         if matched {
             self.pos += 1;
         }
@@ -234,7 +234,7 @@ impl<'a> Value<'a> {
         self.skip_ws();
         let matched = self
             .function_name_at(self.pos)
-            .is_some_and(|name| name.eq_ignore_ascii_case(word));
+            .is_some_and(|name| crate::ascii::eq_ci(&name, word));
         if !matched {
             self.pos = save;
             return None;
@@ -358,7 +358,7 @@ impl<'a> Value<'a> {
         } = token.kind
         {
             let unit = self.src.get(unit_start as usize..unit_end as usize)?;
-            if unit.eq_ignore_ascii_case("fr") {
+            if crate::ascii::eq_ci(unit, "fr") {
                 if !value.is_finite() || !value.is_sign_positive() {
                     return None;
                 }
@@ -378,7 +378,7 @@ impl<'a> Value<'a> {
     fn parse_track_size(&mut self, ctx: &EvalContext, limits: &StyleLimits) -> Option<TrackSize> {
         self.skip_ws();
         if let Some(name) = self.function_name_at(self.pos) {
-            if name.eq_ignore_ascii_case("minmax") {
+            if crate::ascii::eq_ci(&name, "minmax") {
                 let mut inner = self.take_function()?.2;
                 let min = inner.parse_breadth(ctx, limits)?;
                 (!matches!(min, GridTrackBreadth::Fr(_))).then_some(())?;
@@ -386,7 +386,7 @@ impl<'a> Value<'a> {
                 let max = inner.parse_breadth(ctx, limits)?;
                 return inner.done().then_some(TrackSize::MinMax(min, max));
             }
-            if name.eq_ignore_ascii_case("fit-content") {
+            if crate::ascii::eq_ci(&name, "fit-content") {
                 let mut inner = self.take_function()?.2;
                 let value = inner.take_length_component(ctx, limits)?;
                 return inner.done().then_some(TrackSize::FitContent(value));
@@ -402,9 +402,9 @@ impl<'a> Value<'a> {
     ) -> Option<TrackRepeatCount> {
         self.skip_ws();
         if let Some(name) = self.ident_at(self.pos) {
-            let count = if name.eq_ignore_ascii_case("auto-fill") {
+            let count = if crate::ascii::eq_ci(&name, "auto-fill") {
                 TrackRepeatCount::AutoFill
-            } else if name.eq_ignore_ascii_case("auto-fit") {
+            } else if crate::ascii::eq_ci(&name, "auto-fit") {
                 TrackRepeatCount::AutoFit
             } else {
                 return None;
@@ -469,7 +469,7 @@ fn is_custom_ident(name: &str, excluded: &[&str]) -> bool {
     !WIDE
         .iter()
         .chain(excluded)
-        .any(|word| name.eq_ignore_ascii_case(word))
+        .any(|word| crate::ascii::eq_ci(name, word))
 }
 
 fn length_pct_from_resolved(value: ResolvedLengthPct, clamp: bool) -> Option<LengthPct> {

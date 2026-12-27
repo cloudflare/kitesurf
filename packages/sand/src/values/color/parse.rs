@@ -129,7 +129,7 @@ impl<'a> Stream<'a> {
     }
     fn try_ident_ci(&mut self, word: &str) -> bool {
         let matched = self.peek().is_some_and(|t| {
-            t.kind == TokenKind::Ident && unescape_css(self.text(t)).eq_ignore_ascii_case(word)
+            t.kind == TokenKind::Ident && crate::ascii::eq_ci(&unescape_css(self.text(t)), word)
         });
         self.pos += usize::from(matched);
         matched
@@ -366,12 +366,12 @@ fn parse_keyword(name: &str) -> Option<SpecifiedColor> {
     keyword_color(name)
 }
 fn keyword_color(name: &str) -> Option<SpecifiedColor> {
-    if name.eq_ignore_ascii_case("transparent") {
+    if crate::ascii::eq_ci(name, "transparent") {
         return Some(SpecifiedColor::Absolute(
             Color::TRANSPARENT_BLACK.adjust_computed(),
         ));
     }
-    if name.eq_ignore_ascii_case("currentcolor") {
+    if crate::ascii::eq_ci(name, "currentcolor") {
         return Some(SpecifiedColor::CurrentColor);
     }
     if let Ok(index) = NAMED_COLORS.binary_search_by(|(n, _)| cmp_ascii_lower(n, name)) {
@@ -389,7 +389,7 @@ fn keyword_color(name: &str) -> Option<SpecifiedColor> {
 fn angle_degrees(value: f32, unit: &str) -> Option<f32> {
     ANGLE_UNITS
         .iter()
-        .find_map(|&(name, factor)| unit.eq_ignore_ascii_case(name).then_some(value * factor))
+        .find_map(|&(name, factor)| crate::ascii::eq_ci(unit, name).then_some(value * factor))
 }
 fn kind_accepts(kind: ArgKind, val: Val) -> bool {
     match kind {
@@ -446,7 +446,7 @@ fn parse_component(s: &mut Stream, kind: ArgKind, none: bool, oc: &OriginCtx) ->
         TokenKind::Ident => {
             s.bump();
             let ident = unescape_css(s.text(token));
-            if ident.eq_ignore_ascii_case("none") {
+            if crate::ascii::eq_ci(&ident, "none") {
                 return none.then_some(Comp::None);
             }
             let ch = Channel::from_ident(&ident)?;
@@ -618,7 +618,7 @@ fn parse_interpolation(stream: &mut Stream) -> Option<Interpolation> {
         hue = HueMethod::parse(&unescape_css(stream.text(method_token)))?;
         let hue_token = stream.bump()?;
         let is_hue = hue_token.kind == TokenKind::Ident
-            && unescape_css(stream.text(hue_token)).eq_ignore_ascii_case("hue");
+            && crate::ascii::eq_ci(&unescape_css(stream.text(hue_token)), "hue");
         if !is_hue {
             return None;
         }
@@ -786,6 +786,15 @@ fn calc_number(value: f32) -> String {
         "infinity".to_string()
     }
 }
+
+fn push_calc_subst(out: &mut String, value: Option<f32>) {
+    out.push('(');
+    match value {
+        Some(v) => out.push_str(&calc_number(v)),
+        None => out.push('0'),
+    }
+    out.push(')');
+}
 fn eval_calc_expr(text: &str, kind: ArgKind, channels: &CalcChannels) -> Option<Val> {
     let substituted = with_tokens(text, channels.limits, |tokens, truncated| {
         if truncated {
@@ -801,10 +810,9 @@ fn eval_calc_expr(text: &str, kind: ArgKind, channels: &CalcChannels) -> Option<
             let replacement = if token.kind == TokenKind::Ident {
                 if let Some(ch) = Channel::from_ident(&unescape_css(raw)) {
                     let value = (channels.get)(ch)?;
-                    Some(
-                        value
-                            .map_or_else(|| "(0)".to_string(), |v| format!("({})", calc_number(v))),
-                    )
+                    let mut formatted = String::new();
+                    push_calc_subst(&mut formatted, value);
+                    Some(formatted)
                 } else {
                     None
                 }
@@ -818,10 +826,10 @@ fn eval_calc_expr(text: &str, kind: ArgKind, channels: &CalcChannels) -> Option<
         Some(substituted)
     })?;
     let trimmed = substituted.trim();
-    if trimmed.eq_ignore_ascii_case("calc(infinity)") {
+    if crate::ascii::eq_ci(trimmed, "calc(infinity)") {
         return Some(Val::Number(f32::INFINITY));
     }
-    if trimmed.eq_ignore_ascii_case("calc(-infinity)") {
+    if crate::ascii::eq_ci(trimmed, "calc(-infinity)") {
         return Some(Val::Number(f32::NEG_INFINITY));
     }
     match kind {

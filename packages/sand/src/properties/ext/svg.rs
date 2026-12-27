@@ -22,12 +22,12 @@ static D_PATH: Syntax = Syntax::Custom(parse_d);
 fn parse_d(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
     let component = input.next_component()?;
     if component.kind() == ComponentKind::Ident
-        && unescape_css(component.text()).eq_ignore_ascii_case("none")
+        && crate::ascii::eq_ci(&unescape_css(component.text()), "none")
     {
         return Some(ExtValue::Keyword("none"));
     }
     if component.kind() != ComponentKind::Function
-        || !unescape_css(component.name()).eq_ignore_ascii_case("path")
+        || !crate::ascii::eq_ci(&unescape_css(component.name()), "path")
     {
         return None;
     }
@@ -89,7 +89,7 @@ fn parse_dasharray(
 ) -> Option<ExtValue> {
     let first = input.peek()?;
     if first.kind() == ComponentKind::Ident
-        && unescape_css(first.text()).eq_ignore_ascii_case("none")
+        && crate::ascii::eq_ci(&unescape_css(first.text()), "none")
     {
         input.next_component()?;
         return Some(ExtValue::Keyword("none"));
@@ -131,7 +131,7 @@ fn parse_paint_order(
 ) -> Option<ExtValue> {
     let first = input.peek()?;
     if first.kind() == ComponentKind::Ident
-        && unescape_css(first.text()).eq_ignore_ascii_case("normal")
+        && crate::ascii::eq_ci(&unescape_css(first.text()), "normal")
     {
         input.next_component()?;
         return Some(ExtValue::Keyword("normal"));
@@ -145,11 +145,11 @@ fn parse_paint_order(
             break;
         }
         let ident = unescape_css(component.text());
-        let slot = if ident.eq_ignore_ascii_case("fill") {
+        let slot = if crate::ascii::eq_ci(&ident, "fill") {
             1u8
-        } else if ident.eq_ignore_ascii_case("stroke") {
+        } else if crate::ascii::eq_ci(&ident, "stroke") {
             2
-        } else if ident.eq_ignore_ascii_case("markers") {
+        } else if crate::ascii::eq_ci(&ident, "markers") {
             3
         } else {
             break;

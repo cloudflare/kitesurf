@@ -37,7 +37,7 @@ fn next_ident(input: &mut Input<'_>) -> Option<Box<str>> {
 
 /// First entry of a keyword table equal to `name`, ignoring ASCII case.
 fn find_ci(table: &[&'static str], name: &str) -> Option<&'static str> {
-    table.iter().copied().find(|e| e.eq_ignore_ascii_case(name))
+    table.iter().copied().find(|e| crate::ascii::eq_ci(e, name))
 }
 
 static ANCHOR_NAME: Syntax = Syntax::OneOf(&[
@@ -244,7 +244,7 @@ fn lookup_area_keyword(name: &str) -> Option<AreaKw> {
     AREA_KEYWORDS
         .iter()
         .copied()
-        .find(|entry| entry.name.eq_ignore_ascii_case(name))
+        .find(|entry| crate::ascii::eq_ci(entry.name, name))
 }
 
 /// The same keyword on another axis (Stylo PositionAreaKeyword::with_axis).
@@ -509,7 +509,7 @@ fn parse_try_fallbacks(
     _ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
     let mark = input.save();
-    if next_ident(input).is_some_and(|ident| ident.eq_ignore_ascii_case("none")) {
+    if next_ident(input).is_some_and(|ident| crate::ascii::eq_ci(&ident, "none")) {
         return Some(ExtValue::Keyword("none"));
     }
     input.restore(mark);
@@ -550,7 +550,7 @@ fn parse_position_visibility(
             input.restore(mark);
             break;
         };
-        if found.is_empty() && ident.eq_ignore_ascii_case("always") {
+        if found.is_empty() && crate::ascii::eq_ci(&ident, "always") {
             return Some(ExtValue::Keyword("always"));
         }
         let Some(flag) = find_ci(VISIBILITY_FLAGS, &ident) else {

@@ -264,7 +264,7 @@ fn ident_is_url(bytes: &[u8], start: usize, open: usize) -> bool {
     else {
         return false;
     };
-    super::tokenizer::unescape_css(raw).eq_ignore_ascii_case("url")
+    crate::ascii::eq_ci(&super::tokenizer::unescape_css(raw), "url")
 }
 
 fn unquoted_url_end(bytes: &[u8], open: usize, hi: usize) -> Option<usize> {
@@ -512,7 +512,7 @@ impl Scanner<'_> {
             let close = scan_block_has_nested_brace(self.bytes, term + 1, hi).0;
             return (close + 1).min(hi);
         }
-        let decl_body = DECL_AT.iter().any(|r| name_str.eq_ignore_ascii_case(r));
+        let decl_body = crate::ascii::eq_ci_any(name_str, &DECL_AT);
         let mut nested = Vec::new();
         let close = if decl_body {
             scan_block_has_nested_brace(self.bytes, term + 1, hi).0
@@ -582,12 +582,9 @@ pub fn scan_leading_namespaces(src: &str, limits: &StyleLimits) -> Vec<Span> {
             break;
         }
         let prelude = trim_span(bytes, name_end, term);
-        if name.eq_ignore_ascii_case("namespace") {
+        if crate::ascii::eq_ci(name, "namespace") {
             out.push(prelude);
-        } else if !(name.eq_ignore_ascii_case("charset")
-            || name.eq_ignore_ascii_case("import")
-            || name.eq_ignore_ascii_case("layer"))
-        {
+        } else if !crate::ascii::eq_ci_any(name, &["charset", "import", "layer"]) {
             break;
         }
         pos = if kind == b';' { term + 1 } else { term };

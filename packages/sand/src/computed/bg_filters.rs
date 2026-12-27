@@ -130,7 +130,7 @@ impl HueMethod {
     fn parse(s: &str) -> Option<Self> {
         let index = HUE_NAMES
             .split_ascii_whitespace()
-            .position(|name| s.eq_ignore_ascii_case(name))?;
+            .position(|name| crate::ascii::eq_ci(s, name))?;
         Some(
             [
                 Self::Shorter,
@@ -239,7 +239,7 @@ pub fn parse_filter_list(
 ) -> Option<Vec<FilterOp>> {
     let trimmed = input.trim_ascii();
     (!trimmed.is_empty()).then_some(())?;
-    if trimmed.eq_ignore_ascii_case("none") {
+    if crate::ascii::eq_ci(trimmed, "none") {
         return Some(Vec::new());
     }
     let env = Env(ctx, dark_mode, limits);
@@ -259,35 +259,35 @@ pub fn parse_filter_list(
 fn filter_token(token: &str, env: &Env) -> Option<FilterOp> {
     let (name, args) = function(token)?;
     let empty = args.trim_ascii().is_empty();
-    let op = if name.eq_ignore_ascii_case("blur") {
+    let op = if crate::ascii::eq_ci(name, "blur") {
         let value = if empty {
             0.0
         } else {
             parse_px_nonneg(single_arg(args)?, env.0, env.2)?
         };
         FilterOp::Blur(value)
-    } else if name.eq_ignore_ascii_case("brightness") {
+    } else if crate::ascii::eq_ci(name, "brightness") {
         FilterOp::Brightness(factor(args, env, empty, false)?)
-    } else if name.eq_ignore_ascii_case("contrast") {
+    } else if crate::ascii::eq_ci(name, "contrast") {
         FilterOp::Contrast(factor(args, env, empty, false)?)
-    } else if name.eq_ignore_ascii_case("saturate") {
+    } else if crate::ascii::eq_ci(name, "saturate") {
         FilterOp::Saturate(factor(args, env, empty, false)?)
-    } else if name.eq_ignore_ascii_case("grayscale") {
+    } else if crate::ascii::eq_ci(name, "grayscale") {
         FilterOp::Grayscale(factor(args, env, empty, true)?)
-    } else if name.eq_ignore_ascii_case("invert") {
+    } else if crate::ascii::eq_ci(name, "invert") {
         FilterOp::Invert(factor(args, env, empty, true)?)
-    } else if name.eq_ignore_ascii_case("opacity") {
+    } else if crate::ascii::eq_ci(name, "opacity") {
         FilterOp::Opacity(factor(args, env, empty, true)?)
-    } else if name.eq_ignore_ascii_case("sepia") {
+    } else if crate::ascii::eq_ci(name, "sepia") {
         FilterOp::Sepia(factor(args, env, empty, true)?)
-    } else if name.eq_ignore_ascii_case("hue-rotate") {
+    } else if crate::ascii::eq_ci(name, "hue-rotate") {
         let value = if empty {
             0.0
         } else {
             parse_angle_deg(single_arg(args)?, env.0, env.2)?
         };
         FilterOp::HueRotate(value)
-    } else if name.eq_ignore_ascii_case("drop-shadow") {
+    } else if crate::ascii::eq_ci(name, "drop-shadow") {
         drop_shadow(args, env)?
     } else {
         return None;
@@ -390,14 +390,14 @@ pub fn parse_background_images(
 #[inline(never)]
 fn bg_layer(layer: &str, env: &Env) -> Option<BgImage> {
     let s = layer.trim_ascii();
-    if s.eq_ignore_ascii_case("none") {
+    if crate::ascii::eq_ci(s, "none") {
         return Some(BgImage::None);
     }
     if let Some(url) = parse_url(s) {
         return Some(BgImage::Url(url));
     }
     let (name, args) = function(s)?;
-    if name.eq_ignore_ascii_case("paint") {
+    if crate::ascii::eq_ci(name, "paint") {
         let first = args.split(',').next()?.trim_ascii();
         let valid = !first.is_empty()
             && first
@@ -409,7 +409,7 @@ fn bg_layer(layer: &str, env: &Env) -> Option<BgImage> {
         }
         return None;
     }
-    if name.eq_ignore_ascii_case("light-dark") {
+    if crate::ascii::eq_ci(name, "light-dark") {
         let parts = split_tokens(args, Sep::Comma, env.2, false)?;
         if parts.len() != 2 {
             return None;
@@ -418,10 +418,10 @@ fn bg_layer(layer: &str, env: &Env) -> Option<BgImage> {
         let _b = bg_layer(parts[1], env)?;
         return Some(if env.1 { _b } else { a });
     }
-    if name.eq_ignore_ascii_case("image-set") || name.eq_ignore_ascii_case("-webkit-image-set") {
+    if crate::ascii::eq_ci(name, "image-set") || crate::ascii::eq_ci(name, "-webkit-image-set") {
         return parse_image_set(args, env);
     }
-    if name.eq_ignore_ascii_case("image") {
+    if crate::ascii::eq_ci(name, "image") {
         return parse_image_fn(args, env);
     }
     let (repeating, base) = match strip_prefix_ci(name, "repeating-") {
@@ -507,11 +507,11 @@ fn is_image_set_item_image(tok: &str, env: &Env) -> bool {
     if is_single_quoted_str(tok) || parse_url(tok).is_some() {
         return true;
     }
-    if tok.eq_ignore_ascii_case("none") {
+    if crate::ascii::eq_ci(tok, "none") {
         return false;
     }
     if let Some((n, _)) = function(tok) {
-        if n.eq_ignore_ascii_case("image-set") || n.eq_ignore_ascii_case("-webkit-image-set") {
+        if crate::ascii::eq_ci(n, "image-set") || crate::ascii::eq_ci(n, "-webkit-image-set") {
             return false;
         }
     }
@@ -520,7 +520,7 @@ fn is_image_set_item_image(tok: &str, env: &Env) -> bool {
 
 fn is_type_fn(tok: &str) -> bool {
     function(tok).is_some_and(|(n, a)| {
-        n.eq_ignore_ascii_case("type") && is_single_quoted_str(a.trim_ascii())
+        crate::ascii::eq_ci(n, "type") && is_single_quoted_str(a.trim_ascii())
     })
 }
 
@@ -606,14 +606,13 @@ enum GradientKind {
 }
 
 fn gradient_kind(kind: &str) -> Option<GradientKind> {
-    if kind.eq_ignore_ascii_case("linear-gradient") {
+    if crate::ascii::eq_ci(kind, "linear-gradient") {
         return Some(GradientKind::Linear);
     }
-    if kind.eq_ignore_ascii_case("radial-gradient") {
+    if crate::ascii::eq_ci(kind, "radial-gradient") {
         return Some(GradientKind::Radial);
     }
-    kind.eq_ignore_ascii_case("conic-gradient")
-        .then_some(GradientKind::Conic)
+    crate::ascii::eq_ci(kind, "conic-gradient").then_some(GradientKind::Conic)
 }
 
 #[cold]
@@ -726,7 +725,7 @@ fn stop_position(token: &str, conic: bool, env: &Env) -> Option<StopPos> {
 #[cold]
 #[inline(never)]
 fn parse_interp(tokens: &[&str], idx: &mut usize) -> Option<InterpMethod> {
-    if !tokens.get(*idx)?.eq_ignore_ascii_case("in") {
+    if !crate::ascii::eq_ci(tokens.get(*idx)?, "in") {
         return None;
     }
     let space = ColorSpace::parse(tokens.get(*idx + 1)?)?;
@@ -776,7 +775,7 @@ fn linear_prefix(part: &str, env: &Env) -> Option<(LineDir, Option<InterpMethod>
 #[inline(never)]
 fn line_direction(tokens: &[&str], env: &Env) -> Option<(LineDir, usize)> {
     let first = *tokens.first()?;
-    if !first.eq_ignore_ascii_case("to") {
+    if !crate::ascii::eq_ci(first, "to") {
         return Some((LineDir::Angle(parse_angle_deg(first, env.0, env.2)?), 1));
     }
     let a = *tokens.get(1)?;
@@ -792,11 +791,11 @@ fn is_side(token: &str) -> bool {
 }
 
 fn is_horiz(token: &str) -> bool {
-    token.eq_ignore_ascii_case("left") || token.eq_ignore_ascii_case("right")
+    crate::ascii::eq_ci(token, "left") || crate::ascii::eq_ci(token, "right")
 }
 
 fn is_vert(token: &str) -> bool {
-    token.eq_ignore_ascii_case("top") || token.eq_ignore_ascii_case("bottom")
+    crate::ascii::eq_ci(token, "top") || crate::ascii::eq_ci(token, "bottom")
 }
 
 fn side_dir(token: &str) -> Option<SideDir> {
@@ -867,7 +866,7 @@ fn conic_prefix(part: &str, env: &Env) -> Option<(f32, String, Option<InterpMeth
     let mut pos = String::new();
     if tokens
         .get(idx)
-        .is_some_and(|t| t.eq_ignore_ascii_case("from"))
+        .is_some_and(|t| crate::ascii::eq_ci(t, "from"))
     {
         from = parse_angle_deg(tokens.get(idx + 1)?, env.0, env.2)?;
         idx += 2;
@@ -937,7 +936,7 @@ fn format_ending_shape(tokens: &[&str], env: &Env) -> String {
     let mut sizes: Vec<ResolvedLengthPct> = Vec::new();
     for &t in tokens {
         if is_shape(t) {
-            circle = t.eq_ignore_ascii_case("circle");
+            circle = crate::ascii::eq_ci(t, "circle");
         } else if is_extent(t) {
             extent = Some(t);
         } else if let Some(lp) = parse_length_or_pct(t, env.0, env.2) {
@@ -949,7 +948,7 @@ fn format_ending_shape(tokens: &[&str], env: &Env) -> String {
         return parts.join(" ");
     }
     let ext = extent.and_then(|e| {
-        if e.eq_ignore_ascii_case("farthest-corner") {
+        if crate::ascii::eq_ci(e, "farthest-corner") {
             None
         } else {
             Some(e.to_ascii_lowercase())
@@ -964,13 +963,13 @@ fn format_ending_shape(tokens: &[&str], env: &Env) -> String {
 }
 
 fn pos_kw_or_lp(tok: &str, env: &Env) -> String {
-    if tok.eq_ignore_ascii_case("left") || tok.eq_ignore_ascii_case("top") {
+    if crate::ascii::eq_ci(tok, "left") || crate::ascii::eq_ci(tok, "top") {
         return "0%".to_owned();
     }
-    if tok.eq_ignore_ascii_case("center") {
+    if crate::ascii::eq_ci(tok, "center") {
         return "50%".to_owned();
     }
-    if tok.eq_ignore_ascii_case("right") || tok.eq_ignore_ascii_case("bottom") {
+    if crate::ascii::eq_ci(tok, "right") || crate::ascii::eq_ci(tok, "bottom") {
         return "100%".to_owned();
     }
     if let Some(lp) = parse_length_or_pct(tok, env.0, env.2) {
@@ -1022,7 +1021,7 @@ const SHAPE_EXTENTS: [&str; 4] = [
 fn is_extent(token: &str) -> bool {
     SHAPE_EXTENTS
         .iter()
-        .any(|extent| token.eq_ignore_ascii_case(extent))
+        .any(|extent| crate::ascii::eq_ci(token, extent))
 }
 
 fn nonneg_lp(token: &str, env: &Env) -> Option<LengthPct> {
@@ -1036,7 +1035,7 @@ fn tok_at<'a>(tokens: &[&'a str], i: usize) -> &'a str {
 }
 
 fn is_shape(token: &str) -> bool {
-    token.eq_ignore_ascii_case("circle") || token.eq_ignore_ascii_case("ellipse")
+    crate::ascii::eq_ci(token, "circle") || crate::ascii::eq_ci(token, "ellipse")
 }
 
 #[cold]
@@ -1054,7 +1053,7 @@ fn ending_shape_end(tokens: &[&str], start: usize, env: &Env) -> Option<usize> {
         if is_extent(next) {
             return Some(i + 1);
         }
-        if tok.eq_ignore_ascii_case("circle") {
+        if crate::ascii::eq_ci(tok, "circle") {
             return Some(i + usize::from(parse_px_nonneg(next, env.0, env.2).is_some()));
         }
         if i + 1 < tokens.len()
@@ -1070,16 +1069,16 @@ fn ending_shape_end(tokens: &[&str], start: usize, env: &Env) -> Option<usize> {
         let next = tok_at(tokens, i);
         if nonneg_lp(next, env).is_some() {
             i += 1;
-            return Some(i + usize::from(tok_at(tokens, i).eq_ignore_ascii_case("ellipse")));
+            return Some(i + usize::from(crate::ascii::eq_ci(tok_at(tokens, i), "ellipse")));
         }
-        if next.eq_ignore_ascii_case("ellipse")
+        if crate::ascii::eq_ci(next, "ellipse")
             && tokens
                 .get(i + 1)
                 .is_some_and(|t| nonneg_lp(t, env).is_some())
         {
             return Some(i + 2);
         }
-        return Some(i + usize::from(next.eq_ignore_ascii_case("circle")));
+        return Some(i + usize::from(crate::ascii::eq_ci(next, "circle")));
     }
     if !matches!(nonneg_lp(tok, env), Some(LengthPct::Pct(_))) {
         return None;
@@ -1088,9 +1087,9 @@ fn ending_shape_end(tokens: &[&str], start: usize, env: &Env) -> Option<usize> {
     let y = *tokens.get(i)?;
     if nonneg_lp(y, env).is_some() {
         i += 1;
-        return Some(i + usize::from(tok_at(tokens, i).eq_ignore_ascii_case("ellipse")));
+        return Some(i + usize::from(crate::ascii::eq_ci(tok_at(tokens, i), "ellipse")));
     }
-    if y.eq_ignore_ascii_case("ellipse") {
+    if crate::ascii::eq_ci(y, "ellipse") {
         nonneg_lp(tokens.get(i + 1)?, env)?;
         return Some(i + 2);
     }
@@ -1108,7 +1107,7 @@ enum PosKind {
 
 #[inline(never)]
 fn pos_kind(token: &str, env: &Env) -> PosKind {
-    if token.eq_ignore_ascii_case("center") {
+    if crate::ascii::eq_ci(token, "center") {
         return PosKind::Center;
     }
     if length(token, env).is_some() {
@@ -1124,7 +1123,7 @@ fn pos_kind(token: &str, env: &Env) -> PosKind {
 }
 
 fn tok_is(tokens: &[&str], i: usize, kw: &str) -> bool {
-    tokens.get(i).is_some_and(|t| t.eq_ignore_ascii_case(kw))
+    tokens.get(i).is_some_and(|t| crate::ascii::eq_ci(t, kw))
 }
 
 fn tok_kind(tokens: &[&str], i: usize, env: &Env) -> PosKind {
@@ -1204,7 +1203,7 @@ fn position_counts(tokens: &[&str], i: &mut usize, env: &Env) -> Option<(u8, u8)
 }
 
 fn at_position_end(tokens: &[&str], start: usize, env: &Env) -> Option<usize> {
-    if !tokens.get(start)?.eq_ignore_ascii_case("at") {
+    if !crate::ascii::eq_ci(tokens.get(start)?, "at") {
         return None;
     }
     let mut i = start + 1;
