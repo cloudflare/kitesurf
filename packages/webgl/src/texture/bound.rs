@@ -439,6 +439,7 @@ impl<'a> BoundSamplers<'a> {
     }
 
     /// The 16-wide implicit-LOD 2D sampler with an extra LOD `bias` on every bound unit.
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sample_2d_16_at(
         &self,
@@ -535,14 +536,17 @@ impl<'a> BoundSamplers<'a> {
         }
     }
 
+    #[inline]
     pub(super) fn plan(&self, unit: u8) -> Option<&Sampler2DPlan<'a>> {
         self.plan_slot(unit as usize)
     }
 
+    #[inline]
     pub(super) fn plan_slot(&self, unit: usize) -> Option<&Sampler2DPlan<'a>> {
         self.plans.get(unit).and_then(|plan| plan.as_ref())
     }
 
+    #[inline]
     pub(super) fn get(&self, unit: u8) -> Option<(&'a Texture, &SamplerState)> {
         self.units
             .get(unit as usize)
@@ -551,6 +555,7 @@ impl<'a> BoundSamplers<'a> {
     }
 
     /// Slot lookup for the wide entry points, which address units as `usize`.
+    #[inline]
     pub(super) fn get_slot(&self, unit: usize) -> Option<(&'a Texture, &SamplerState)> {
         self.units
             .get(unit)
