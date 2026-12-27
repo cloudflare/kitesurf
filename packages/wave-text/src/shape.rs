@@ -6,7 +6,7 @@
 
 use std::mem::size_of;
 
-use crate::ascii_shape::{pair_at, AsciiKey, AsciiTable, ASCII_MAX, ASCII_MIN, PAIR_NEW, PAIR_SLOW};
+use crate::ascii_shape::{AsciiKey, AsciiTable, ASCII_MAX, ASCII_MIN, PAIR_NEW, PAIR_SLOW};
 use crate::bidi_segment::grapheme_boundaries;
 use crate::set_assoc_cache::SetAssocCache;
 use harfrust::{
@@ -26,7 +26,7 @@ use unicode_segmentation::UnicodeSegmentation;
 pub const DEFAULT_MAX_CACHE_ENTRIES: usize = 8192;
 
 const PLAN_CACHE_MAX_ENTRIES: usize = 64;
-const ASCII_TABLE_CACHE_MAX: usize = 8;
+const ASCII_TABLE_CACHE_MAX: usize = 16;
 const CACHEABLE_WORD_MAX_BYTES: usize = 64;
 const ADVANCE_CACHE_MAX_ENTRIES: usize = 32_768;
 const ADVANCE_CACHE_WORD_BUF_MAX_BYTES: usize = 512 * 1024;
@@ -1862,10 +1862,9 @@ impl Shaper {
         Some(index)
     }
 
-    fn ascii_table_ready(
+    fn ascii_table_slot(
         &mut self,
         params: &ShapeRunParams<'_>,
-        features: &ShapeFeatures,
         font_key: FontKey,
     ) -> Option<usize> {
         let key = AsciiKey {
@@ -1874,61 +1873,30 @@ impl Shaper {
             face_index: params.face_index,
             variation: font_key.3,
         };
-        let slot = match self.ascii_slot_for(key) {
-            Some(slot) => slot,
-            None => {
-                let data = if params.font_bytes.is_empty() {
-                    params.font_blob.map_or(&[][..], |blob| blob.data())
-                } else {
-                    params.font_bytes
-                };
-                let table = self
-                    .font_cache
-                    .get(&font_key)
-                    .and_then(|font| AsciiTable::build(font, data, params.face_index));
-                if self.ascii_tables.len() >= ASCII_TABLE_CACHE_MAX {
-                    self.ascii_tables.clear();
-                    self.ascii_last_slot = 0;
-                }
-                let index = self.ascii_tables.len();
-                self.ascii_tables.push(AsciiSlot { key, table });
-                self.ascii_last_slot = index;
-                index
-            }
-        };
-        let Self {
-            ascii_tables,
-            font_cache,
-            buffer,
-            plan_cache,
-            ..
-        } = self;
-        let table = ascii_tables.get_mut(slot)?.table.as_mut()?;
-        let bytes = params.text.as_bytes();
-        for index in 0..bytes.len() {
-            let first = bytes[index];
-            if table.is_slow(first) {
-                return None;
-            }
-            let Some(&second) = bytes.get(index + 1) else {
-                break;
-            };
-            let mut value = table.pair(first, second);
-            if value == PAIR_SLOW {
-                return None;
-            }
-            if value == PAIR_NEW {
-                let font = font_cache.get(&font_key)?;
-                value = ascii_pair_value(
-                    font, buffer, plan_cache, params, features, font_key.3, table, index,
-                )?;
-                table.set_pair(first, second, value);
-                if value == PAIR_SLOW {
-                    return None;
-                }
-            }
+        if let Some(slot) = self.ascii_slot_for(key) {
+            return Some(slot);
         }
-        Some(slot)
+        let data = if params.font_bytes.is_empty() {
+            params.font_blob.map_or(&[][..], |blob| blob.data())
+        } else {
+            params.font_bytes
+        };
+        let table = self
+            .font_cache
+            .get(&font_key)
+            .and_then(|font| AsciiTable::build(font, data, params.face_index));
+        let slot = AsciiSlot { key, table };
+        let index = if self.ascii_tables.len() >= ASCII_TABLE_CACHE_MAX {
+            let victim = (self.ascii_last_slot + 1) % self.ascii_tables.len();
+            self.ascii_tables[victim] = slot;
+            victim
+        } else {
+            let index = self.ascii_tables.len();
+            self.ascii_tables.push(slot);
+            index
+        };
+        self.ascii_last_slot = index;
+        Some(index)
     }
 
     #[inline]
@@ -1936,7 +1904,7 @@ impl Shaper {
         &mut self,
         params: &ShapeRunParams<'_>,
         features: &ShapeFeatures,
-    ) -> Option<(usize, u16)> {
+    ) -> Option<(usize, u16, FontKey)> {
         #[cfg(test)]
         if self.ascii_disabled {
             return None;
@@ -1948,8 +1916,8 @@ impl Shaper {
         if units_per_em == 0 {
             return None;
         }
-        let slot = self.ascii_table_ready(params, features, font_key)?;
-        Some((slot, units_per_em))
+        let slot = self.ascii_table_slot(params, font_key)?;
+        Some((slot, units_per_em, font_key))
     }
 
     /// Shape a pure ASCII horizontal run, scaled and spaced unless unit_only.
@@ -1960,8 +1928,7 @@ impl Shaper {
         out: &mut ShapedBuffer,
         unit_only: bool,
     ) -> Option<f32> {
-        let (slot, units_per_em) = self.ascii_prepare(&params, features)?;
-        let table = self.ascii_tables.get(slot)?.table.as_ref()?;
+        let (slot, units_per_em, font_key) = self.ascii_prepare(&params, features)?;
         let bytes = params.text.as_bytes();
         let unit_scale = 1.0 / f32::from(units_per_em);
         let scale = if unit_only { 1.0 } else { params.font_size_px };
@@ -1972,15 +1939,54 @@ impl Shaper {
         let y_advance = 0.0_f32 * scale;
         let x_offset = 0.0_f32 * scale;
         let y_offset = -0.0_f32 * scale;
-        let kern = table.kern_slice().unwrap_or(&[]);
+        let mark = out.glyphs.len();
         reserve_glyphs(&mut out.glyphs, bytes.len());
+        let Self {
+            ascii_tables,
+            font_cache,
+            buffer,
+            plan_cache,
+            ascii_hits,
+            ..
+        } = self;
+        let table = ascii_tables.get_mut(slot)?.table.as_mut()?;
         let mut advance = 0.0;
         let mut last_cluster: Option<u32> = None;
         let mut prev_pair = 0i16;
         for (index, &byte) in bytes.iter().enumerate() {
-            let next_pair = bytes
-                .get(index + 1)
-                .map_or(0, |&next| pair_at(kern, byte, next));
+            if !(ASCII_MIN..=ASCII_MAX).contains(&byte) || table.is_slow(byte) {
+                out.glyphs.truncate(mark);
+                return None;
+            }
+            let next_pair = match bytes.get(index + 1) {
+                Some(&next) => {
+                    let mut value = table.pair(byte, next);
+                    if value == PAIR_SLOW {
+                        out.glyphs.truncate(mark);
+                        return None;
+                    }
+                    if value == PAIR_NEW {
+                        let Some(font) = font_cache.get(&font_key) else {
+                            out.glyphs.truncate(mark);
+                            return None;
+                        };
+                        let Some(learned) = ascii_pair_value(
+                            font, buffer, plan_cache, &params, features, font_key.3, &*table, index,
+                        ) else {
+                            out.glyphs.truncate(mark);
+                            return None;
+                        };
+                        value = learned;
+                        table.set_pair(byte, next, value);
+                        if value == PAIR_SLOW {
+                            out.glyphs.truncate(mark);
+                            return None;
+                        }
+                    }
+                    value
+                }
+                None => 0,
+            };
             let units = table.advance(byte) + i32::from(next_pair);
             let flags = u8::from(prev_pair != 0) * FLAG_UNSAFE_TO_BREAK;
             prev_pair = next_pair;
@@ -2017,7 +2023,7 @@ impl Shaper {
                 flags,
             });
         }
-        self.ascii_hits = self.ascii_hits.saturating_add(1);
+        *ascii_hits = ascii_hits.saturating_add(1);
         Some(advance)
     }
 
@@ -2029,10 +2035,7 @@ impl Shaper {
         trim_local_offset: usize,
         known_single_word: bool,
     ) -> Option<(f32, f32)> {
-        if params.letter_spacing != 0.0 || params.word_spacing != 0.0 {
-            return None;
-        }
-        let (slot, units_per_em) = self.ascii_prepare(params, features)?;
+        let (slot, units_per_em, font_key) = self.ascii_prepare(params, features)?;
         let unit_scale = 1.0 / f32::from(units_per_em);
         let cacheable = self.cache.max_entries != 0
             && params.text.len() <= CACHEABLE_WORD_MAX_BYTES
@@ -2040,18 +2043,34 @@ impl Shaper {
                 let body = params.text.strip_suffix(' ').unwrap_or(params.text);
                 !contains_whitespace(body)
             });
-        let measured = {
-            let table = self.ascii_tables.get(slot)?.table.as_ref()?;
-            table.measure_ascii(
-                params.text.as_bytes(),
-                params.source_offset,
-                trim_local_offset,
-                unit_scale,
-                params.font_size_px,
-                !cacheable,
-            )
-        };
-        self.ascii_hits = self.ascii_hits.saturating_add(1);
+        let spacing_active = params.letter_spacing != 0.0 || params.word_spacing != 0.0;
+        let scaled_per_glyph = !cacheable || spacing_active;
+        let Self {
+            ascii_tables,
+            font_cache,
+            buffer,
+            plan_cache,
+            ascii_hits,
+            ..
+        } = self;
+        let table = ascii_tables.get_mut(slot)?.table.as_mut()?;
+        let measured = table.measure_ascii(
+            params.text.as_bytes(),
+            params.source_offset,
+            trim_local_offset,
+            unit_scale,
+            params.font_size_px,
+            scaled_per_glyph,
+            params.letter_spacing,
+            params.word_spacing,
+            |table, index| {
+                let font = font_cache.get(&font_key)?;
+                ascii_pair_value(
+                    font, buffer, plan_cache, params, features, font_key.3, table, index,
+                )
+            },
+        )?;
+        *ascii_hits = ascii_hits.saturating_add(1);
         Some(measured)
     }
 
@@ -2573,6 +2592,10 @@ fn char_at_local(text: &str, local_cluster: usize) -> Option<char> {
     text.get(local_cluster..)
         .and_then(|rest| rest.chars().next())
 }
+fn ascii_grapheme_start(bytes: &[u8], local: usize) -> bool {
+    local <= bytes.len()
+        && (bytes.get(local) != Some(&b'\n') || local == 0 || bytes[local - 1] != b'\r')
+}
 fn is_word_space(ch: Option<char>) -> bool {
     matches!(ch, Some(' ' | '\u{00a0}'))
 }
@@ -2589,11 +2612,13 @@ fn is_spacing_skippable(ch: char) -> bool {
     )
 }
 fn scale_glyphs(glyphs: &mut [ShapedGlyph], params: ShapeRunParams<'_>) -> f32 {
-    let grapheme_starts = if params.letter_spacing != 0.0 {
+    let ascii = params.text.is_ascii();
+    let grapheme_starts = if params.letter_spacing != 0.0 && !ascii {
         Some(grapheme_boundaries(params.text))
     } else {
         None
     };
+    let bytes = params.text.as_bytes();
     let mut advance = 0.0;
     let mut last_cluster: Option<u32> = None;
     for glyph in glyphs {
@@ -2603,9 +2628,13 @@ fn scale_glyphs(glyphs: &mut [ShapedGlyph], params: ShapeRunParams<'_>) -> f32 {
         if is_new_cluster {
             last_cluster = Some(glyph.cluster);
         }
-        let is_grapheme_start = grapheme_starts
-            .as_ref()
-            .is_none_or(|starts| starts.binary_search(&local_cluster).is_ok());
+        let is_grapheme_start = if let Some(starts) = grapheme_starts.as_ref() {
+            starts.binary_search(&local_cluster).is_ok()
+        } else if params.letter_spacing != 0.0 {
+            ascii_grapheme_start(bytes, local_cluster as usize)
+        } else {
+            true
+        };
         let mut spacing = 0.0;
         if is_new_cluster && is_grapheme_start && ch.is_none_or(|c| !is_spacing_skippable(c)) {
             spacing = params.letter_spacing;
@@ -4194,7 +4223,10 @@ mod tests {
             .expect("ASCII table");
         assert!(table.kern_allocated());
         assert_eq!(table.pair(b'f', b'i'), crate::ascii_shape::PAIR_SLOW);
-        assert_eq!(table.pair(b'A', b'V'), crate::ascii_shape::PAIR_NEW);
+        let av = table.pair(b'A', b'V');
+        assert_ne!(av, crate::ascii_shape::PAIR_NEW);
+        assert_ne!(av, crate::ascii_shape::PAIR_SLOW);
+        assert_ne!(av, 0);
         let mut pair = p;
         pair.text = "AV";
         let kerned = shape_one(&mut shaper, pair);
@@ -4295,6 +4327,7 @@ mod tests {
             ("hello world", 0.0, 0.0, 0, 5, false),
             ("hello world", 0.0, 0.0, 7, 11, true),
             ("a b", 0.5, 1.25, 3, 2, false),
+            ("abc", 1.5, 0.0, 0, 3, true),
             ("The quick brown fox", 1.5, 2.0, 40, 10, false),
             ("AV", 0.0, 0.0, 0, 0, false),
         ];

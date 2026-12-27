@@ -6,19 +6,22 @@
 
 use harfrust::{Font, GlyphId, ShaperFont, Tag};
 use skrifa::raw::collections::IntSet;
-use skrifa::raw::tables::gpos::{MarkBasePos, MarkLigPos, MarkMarkPos, PairPos, PositionSubtables};
+use skrifa::raw::tables::gpos::{
+    MarkBasePos, MarkLigPos, MarkMarkPos, PairPos, PairPosFormat1, PairPosFormat2,
+    PositionSubtables, ValueFormat, ValueRecord,
+};
 use skrifa::raw::tables::gsub::{
     AlternateSubst, Ligature, LigatureSubst, SingleSubst, SubstitutionSubtables,
 };
 use skrifa::raw::tables::kern::{Kern, SubtableKind};
-use skrifa::raw::tables::layout::{CoverageTable, Intersect, ScriptList};
+use skrifa::raw::tables::layout::{CoverageTable, DeviceOrVariationIndex, Intersect, ScriptList};
 use skrifa::raw::{FontRef, TableProvider};
 
 pub(crate) const ASCII_MIN: u8 = 0x20;
 pub(crate) const ASCII_MAX: u8 = 0x7E;
 pub(crate) const PAIR_NEW: i16 = i16::MIN;
 pub(crate) const PAIR_SLOW: i16 = i16::MAX;
-const ASCII_COUNT: usize = (ASCII_MAX - ASCII_MIN + 1) as usize;
+pub(crate) const ASCII_COUNT: usize = (ASCII_MAX - ASCII_MIN + 1) as usize;
 const KERN_LEN: usize = ASCII_COUNT * ASCII_COUNT;
 
 /// Cache key for one face instance: id, generation, face index and variation.
@@ -36,12 +39,17 @@ pub(crate) struct AsciiTable {
     advances: [i16; ASCII_COUNT],
     slow: [u64; 2],
     kern: Option<Box<[i16]>>,
+    kern_ready: bool,
 }
 
 impl AsciiTable {
     /// Build a table for a face, or None when its layout rules can touch ASCII.
     pub(crate) fn build(font: &Font, bytes: &[u8], face_index: u32) -> Option<Self> {
         let shaper = ShaperFont::new(font);
+        let varied = shaper
+            .normalized_coords()
+            .iter()
+            .any(|coord| coord.to_bits() != 0);
         let mut glyphs = [0u16; ASCII_COUNT];
         let mut advances = [0i16; ASCII_COUNT];
         for byte in ASCII_MIN..=ASCII_MAX {
@@ -55,8 +63,9 @@ impl AsciiTable {
             advances,
             slow: [0u64; 2],
             kern: None,
+            kern_ready: false,
         };
-        study_ascii(bytes, face_index, &mut table)?;
+        study_ascii(bytes, face_index, varied, &mut table)?;
         Some(table)
     }
 
@@ -77,45 +86,83 @@ impl AsciiTable {
     }
 
     /// Sum the advances of the bytes, scaled once unless scaled_per_glyph, and trailing.
-    pub(crate) fn measure_ascii(
-        &self,
+    pub(crate) fn measure_ascii<F>(
+        &mut self,
         bytes: &[u8],
         source_offset: u32,
         trim_local_offset: usize,
         unit_scale: f32,
         scale: f32,
         scaled_per_glyph: bool,
-    ) -> (f32, f32) {
+        letter_spacing: f32,
+        word_spacing: f32,
+        mut resolve: F,
+    ) -> Option<(f32, f32)>
+    where
+        F: FnMut(&AsciiTable, usize) -> Option<i16>,
+    {
         let mut advance = 0.0;
         let mut trailing = 0.0;
+        let mut spacing_total = 0.0;
+        let mut spacing_trailing = 0.0;
+        let spacing_active = letter_spacing != 0.0 || word_spacing != 0.0;
         let trailing_active = trim_local_offset < bytes.len();
         let trim_abs =
             source_offset.saturating_add(u32::try_from(trim_local_offset).unwrap_or(u32::MAX));
-        let kern = self.kern_slice().unwrap_or(&[]);
         for (index, &byte) in bytes.iter().enumerate() {
+            if !(ASCII_MIN..=ASCII_MAX).contains(&byte) || self.is_slow(byte) {
+                return None;
+            }
             let mut units = self.advance(byte);
             if let Some(&next) = bytes.get(index + 1) {
-                units += i32::from(pair_at(kern, byte, next));
+                let mut value = self.pair(byte, next);
+                if value == PAIR_SLOW {
+                    return None;
+                }
+                if value == PAIR_NEW {
+                    value = resolve(&*self, index)?;
+                    self.set_pair(byte, next, value);
+                    if value == PAIR_SLOW {
+                        return None;
+                    }
+                }
+                units += i32::from(value);
             }
             let unit_advance = units as f32 * unit_scale;
-            let x_advance = if scaled_per_glyph {
+            let mut x_advance = if scaled_per_glyph {
                 unit_advance * scale
             } else {
                 unit_advance
             };
+            let spacing = if spacing_active {
+                letter_spacing + if byte == b' ' { word_spacing } else { 0.0 }
+            } else {
+                0.0
+            };
+            if scaled_per_glyph {
+                x_advance += spacing;
+            } else {
+                spacing_total += spacing;
+            }
             advance += x_advance;
             if trailing_active {
                 let cluster =
                     source_offset.saturating_add(u32::try_from(index).unwrap_or(u32::MAX));
                 if cluster >= trim_abs {
                     trailing += x_advance;
+                    if !scaled_per_glyph {
+                        spacing_trailing += spacing;
+                    }
                 }
             }
         }
         if scaled_per_glyph {
-            (advance, trailing)
+            Some((advance, trailing))
         } else {
-            (advance * scale, trailing * scale)
+            Some((
+                advance * scale + spacing_total,
+                trailing * scale + spacing_trailing,
+            ))
         }
     }
 
@@ -123,20 +170,55 @@ impl AsciiTable {
     pub(crate) fn pair(&self, first: u8, second: u8) -> i16 {
         match &self.kern {
             Some(kern) => kern[pair_index(first, second)],
+            None if self.kern_ready => 0,
             None => PAIR_NEW,
         }
     }
 
-    #[inline]
-    pub(crate) fn kern_slice(&self) -> Option<&[i16]> {
-        self.kern.as_deref()
-    }
-
     pub(crate) fn set_pair(&mut self, first: u8, second: u8, value: i16) {
+        let fill = if self.kern_ready { 0 } else { PAIR_NEW };
         let kern = self
             .kern
-            .get_or_insert_with(|| vec![PAIR_NEW; KERN_LEN].into_boxed_slice());
+            .get_or_insert_with(|| vec![fill; KERN_LEN].into_boxed_slice());
         kern[pair_index(first, second)] = value;
+    }
+
+    fn add_static_pair(&mut self, first: u8, second: u8, value: i16) {
+        let Some(kern) = self.kern.as_mut() else {
+            if value == 0 {
+                return;
+            }
+            let mut kern = vec![0i16; KERN_LEN].into_boxed_slice();
+            kern[pair_index(first, second)] = value;
+            self.kern = Some(kern);
+            return;
+        };
+        let slot = &mut kern[pair_index(first, second)];
+        if *slot == PAIR_SLOW {
+            return;
+        }
+        if value == 0 {
+            if *slot == PAIR_NEW {
+                *slot = 0;
+            }
+            return;
+        }
+        if *slot == 0 || *slot == PAIR_NEW {
+            *slot = value;
+        } else {
+            *slot = PAIR_SLOW;
+        }
+    }
+
+    fn finish_study(&mut self) {
+        if let Some(kern) = &mut self.kern {
+            for value in kern.iter_mut() {
+                if *value == PAIR_NEW {
+                    *value = 0;
+                }
+            }
+        }
+        self.kern_ready = true;
     }
 
     #[cfg(test)]
@@ -155,12 +237,12 @@ fn pair_index(first: u8, second: u8) -> usize {
     ascii_index(first) * ASCII_COUNT + ascii_index(second)
 }
 
-#[inline]
-pub(crate) fn pair_at(kern: &[i16], first: u8, second: u8) -> i16 {
-    kern[pair_index(first, second)]
-}
-
-fn study_ascii(bytes: &[u8], face_index: u32, table: &mut AsciiTable) -> Option<()> {
+fn study_ascii(
+    bytes: &[u8],
+    face_index: u32,
+    varied: bool,
+    table: &mut AsciiTable,
+) -> Option<()> {
     let font = FontRef::from_index(bytes, face_index).ok()?;
     for tag in [b"morx", b"mort", b"kerx", b"trak"] {
         if font.data_for_tag(Tag::new(tag)).is_some() {
@@ -227,9 +309,20 @@ fn study_ascii(bytes: &[u8], face_index: u32, table: &mut AsciiTable) -> Option<
             }
         }
     }
+    let mut has_gpos_kern = false;
     if let Ok(gpos) = font.gpos() {
         let mut features = gpos.collect_features(&scripts, &languages, &tags).ok()?;
         features.union(&required_features(&gpos.script_list().ok()?));
+        let feature_list = gpos.feature_list().ok()?;
+        for index in features.iter() {
+            let Ok(feature) = feature_list.get(index) else {
+                continue;
+            };
+            if feature.tag == Tag::new(b"kern") {
+                has_gpos_kern = true;
+                break;
+            }
+        }
         let lookups = gpos.collect_lookups(&features).ok()?;
         let list = gpos.lookup_list().ok()?;
         let offsets = list.lookups();
@@ -240,7 +333,7 @@ fn study_ascii(bytes: &[u8], face_index: u32, table: &mut AsciiTable) -> Option<
             if !lookup.intersects(&ascii).ok()? {
                 continue;
             }
-            check_gpos_subtables(lookup.subtables().ok()?, &glyphs)?;
+            collect_gpos_subtables(lookup.subtables().ok()?, &glyphs, table, varied)?;
         }
     }
     if let Ok(kern) = font.kern() {
@@ -256,23 +349,46 @@ fn study_ascii(bytes: &[u8], face_index: u32, table: &mut AsciiTable) -> Option<
             {
                 return None;
             }
-            if !matches!(subtable.kind().ok()?, SubtableKind::Format0(_)) {
-                return None;
+            match subtable.kind().ok()? {
+                SubtableKind::Format0(format0) if !has_gpos_kern => {
+                    for pair in format0.pairs() {
+                        let first =
+                            ascii_byte_for_glyph(&glyphs, GlyphId::new(pair.left().to_u32()));
+                        let second =
+                            ascii_byte_for_glyph(&glyphs, GlyphId::new(pair.right().to_u32()));
+                        let (Some(first), Some(second)) = (first, second) else {
+                            continue;
+                        };
+                        let value = pair.value();
+                        if value == PAIR_NEW || value == PAIR_SLOW {
+                            table.set_pair(first, second, PAIR_SLOW);
+                        } else {
+                            table.add_static_pair(first, second, value);
+                        }
+                    }
+                }
+                SubtableKind::Format0(_) => {}
+                _ => return None,
             }
         }
     }
+    table.finish_study();
     Some(())
 }
 
-fn check_gpos_subtables(
+fn collect_gpos_subtables(
     subtables: PositionSubtables<'_>,
     glyphs: &[u16; ASCII_COUNT],
+    table: &mut AsciiTable,
+    varied: bool,
 ) -> Option<()> {
     match subtables {
         PositionSubtables::Pair(tables) => {
             for sub in tables.iter() {
-                if !matches!(sub.ok()?, PairPos::Format1(_) | PairPos::Format2(_)) {
-                    return None;
+                match sub.ok()? {
+                    PairPos::Format1(inner) => collect_pair_pos1(&inner, glyphs, table, varied)?,
+                    PairPos::Format2(inner) => collect_pair_pos2(&inner, glyphs, table, varied)?,
+                    _ => return None,
                 }
             }
         }
@@ -313,6 +429,134 @@ fn check_gpos_subtables(
         _ => return None,
     }
     Some(())
+}
+
+fn collect_pair_pos1(
+    inner: &PairPosFormat1<'_>,
+    glyphs: &[u16; ASCII_COUNT],
+    table: &mut AsciiTable,
+    varied: bool,
+) -> Option<()> {
+    let coverage = inner.coverage().ok()?;
+    let sets = inner.pair_sets();
+    for (first_gid, set) in coverage.iter().zip(sets.iter()) {
+        let Some(first_byte) = ascii_byte_for_glyph(glyphs, first_gid) else {
+            continue;
+        };
+        let set = set.ok()?;
+        for record in set.pair_value_records().iter() {
+            let record = record.ok()?;
+            let second_gid = GlyphId::new(record.second_glyph().to_u32());
+            let Some(second_byte) = ascii_byte_for_glyph(glyphs, second_gid) else {
+                continue;
+            };
+            add_pair_records(
+                table,
+                first_byte,
+                second_byte,
+                record.value_record1(),
+                record.value_record2(),
+                varied,
+            );
+        }
+    }
+    Some(())
+}
+
+fn collect_pair_pos2(
+    inner: &PairPosFormat2<'_>,
+    glyphs: &[u16; ASCII_COUNT],
+    table: &mut AsciiTable,
+    varied: bool,
+) -> Option<()> {
+    let coverage = inner.coverage().ok()?;
+    let class1 = inner.class_def1().ok()?;
+    let class2 = inner.class_def2().ok()?;
+    let records = inner.class_value_records();
+    for first_gid in coverage.iter() {
+        let Some(first_byte) = ascii_byte_for_glyph(glyphs, first_gid) else {
+            continue;
+        };
+        let c1 = u16::try_from(class1.get(first_gid)).ok()?;
+        for byte in ASCII_MIN..=ASCII_MAX {
+            let second_gid = GlyphId::new(u32::from(glyphs[ascii_index(byte)]));
+            let c2 = u16::try_from(class2.get(second_gid)).ok()?;
+            let Some([r1, r2]) = records.get(c1, c2) else {
+                continue;
+            };
+            add_pair_records(table, first_byte, byte, &r1, &r2, varied);
+        }
+    }
+    Some(())
+}
+
+fn add_pair_records(
+    table: &mut AsciiTable,
+    first: u8,
+    second: u8,
+    r1: &ValueRecord<'_>,
+    r2: &ValueRecord<'_>,
+    varied: bool,
+) {
+    match pair_delta(r1, r2, varied) {
+        Some(delta) => table.add_static_pair(first, second, delta),
+        None => table.set_pair(first, second, PAIR_SLOW),
+    }
+}
+
+fn pair_delta(r1: &ValueRecord<'_>, r2: &ValueRecord<'_>, varied: bool) -> Option<i16> {
+    let mut delta = 0i16;
+    for (record, keep) in [(r1, true), (r2, false)] {
+        let format = record.format();
+        let devices = [
+            (
+                ValueFormat::X_PLACEMENT_DEVICE,
+                record.x_placement_device(),
+            ),
+            (
+                ValueFormat::Y_PLACEMENT_DEVICE,
+                record.y_placement_device(),
+            ),
+            (
+                ValueFormat::X_ADVANCE_DEVICE,
+                record.x_advance_device(),
+            ),
+            (
+                ValueFormat::Y_ADVANCE_DEVICE,
+                record.y_advance_device(),
+            ),
+        ];
+        for (bit, device) in devices {
+            if !format.contains(bit) {
+                continue;
+            }
+            match device {
+                None | Some(Ok(DeviceOrVariationIndex::Device(_))) => {}
+                Some(Ok(DeviceOrVariationIndex::VariationIndex(_))) if !varied => {}
+                Some(Ok(DeviceOrVariationIndex::VariationIndex(_))) | Some(Err(_)) => {
+                    return None;
+                }
+            }
+        }
+        if format.contains(ValueFormat::X_PLACEMENT) && record.x_placement()? != 0 {
+            return None;
+        }
+        if format.contains(ValueFormat::Y_PLACEMENT) && record.y_placement()? != 0 {
+            return None;
+        }
+        if format.contains(ValueFormat::Y_ADVANCE) && record.y_advance()? != 0 {
+            return None;
+        }
+        if format.contains(ValueFormat::X_ADVANCE) {
+            let x = record.x_advance()?;
+            if keep {
+                delta = x;
+            } else if x != 0 {
+                return None;
+            }
+        }
+    }
+    (delta != PAIR_NEW && delta != PAIR_SLOW).then_some(delta)
 }
 
 fn mark_slow_byte(table: &mut AsciiTable, byte: u8) {

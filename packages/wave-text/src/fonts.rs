@@ -22,7 +22,8 @@ use skrifa::raw::{ReadError, TableProvider};
 use skrifa::string::StringId;
 use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
 
-use self::face_memo::{FaceQuery, SharedMemo};
+use self::face_memo::{resolved_key, FaceQuery, SharedMemo};
+use crate::ascii_shape::{ASCII_COUNT, ASCII_MAX, ASCII_MIN};
 
 const _: () = assert!(size_of::<FontId>() == 4);
 const _: () = assert!(size_of::<Option<FontId>>() == 4);
@@ -191,6 +192,7 @@ struct FaceTables {
     em_ascender: i16,
     em_descender: i16,
     unit_metrics: FontMetrics,
+    ascii_advances: OnceLock<[f32; ASCII_COUNT]>,
 }
 
 impl FaceTables {
@@ -201,6 +203,7 @@ impl FaceTables {
                 em_ascender: 0,
                 em_descender: 0,
                 unit_metrics: FontRegistry::fallback_metrics(1.0),
+                ascii_advances: OnceLock::new(),
             };
         };
         let (em_ascender, em_descender) = em_box_units(&font);
@@ -209,8 +212,60 @@ impl FaceTables {
             em_ascender,
             em_descender,
             unit_metrics: unit_metrics_for(&font),
+            ascii_advances: OnceLock::new(),
         }
     }
+
+    fn advance_per_em(&self, blob: &Blob<u8>, face_index: u32, ch: char) -> Option<f32> {
+        let ascii = u8::try_from(ch)
+            .ok()
+            .filter(|byte| (ASCII_MIN..=ASCII_MAX).contains(byte));
+        let Some(byte) = ascii else {
+            return advance_per_em_from_blob(blob, face_index, ch);
+        };
+        let advances = self
+            .ascii_advances
+            .get_or_init(|| ascii_advances_for(blob, face_index));
+        let advance = advances[usize::from(byte - ASCII_MIN)];
+        (advance > 0.0).then_some(advance)
+    }
+}
+
+fn ascii_advances_for(blob: &Blob<u8>, face_index: u32) -> [f32; ASCII_COUNT] {
+    let mut advances = [0.0; ASCII_COUNT];
+    let Ok(font) = FontRef::from_index(blob.data(), face_index) else {
+        return advances;
+    };
+    let upem = Metrics::new(&font, Size::unscaled(), LocationRef::default()).units_per_em;
+    if upem == 0 {
+        return advances;
+    }
+    let metrics = GlyphMetrics::new(&font, Size::unscaled(), LocationRef::default());
+    let charmap = font.charmap();
+    for byte in ASCII_MIN..=ASCII_MAX {
+        let Some(glyph_id) = charmap.map(char::from(byte)) else {
+            continue;
+        };
+        let Some(advance) = metrics.advance_width(glyph_id) else {
+            continue;
+        };
+        if advance > 0.0 {
+            advances[usize::from(byte - ASCII_MIN)] = advance / f32::from(upem);
+        }
+    }
+    advances
+}
+
+fn advance_per_em_from_blob(blob: &Blob<u8>, face_index: u32, ch: char) -> Option<f32> {
+    let font = FontRef::from_index(blob.data(), face_index).ok()?;
+    let glyph_id = font.charmap().map(ch)?;
+    let metrics = GlyphMetrics::new(&font, Size::unscaled(), LocationRef::default());
+    let advance = metrics.advance_width(glyph_id)?;
+    let upem = Metrics::new(&font, Size::unscaled(), LocationRef::default()).units_per_em;
+    if upem == 0 || advance <= 0.0 {
+        return None;
+    }
+    Some(advance / f32::from(upem))
 }
 
 /// A font face registered in a [`FontRegistry`].
@@ -725,24 +780,16 @@ impl FontRegistry {
         let Some(face) = self.active_font(id) else {
             return 0.0;
         };
-        let Ok(font) = FontRef::from_index(face.blob.data(), face.face_index) else {
-            return 0.0;
-        };
-        mono_advance_for_font(&font).unwrap_or(0.0)
+        face.tables()
+            .advance_per_em(&face.blob, face.face_index, 'M')
+            .unwrap_or(0.0)
     }
 
     /// Return the advance of `ch` per em for a registered face.
     pub fn char_advance_per_em(&self, id: FontId, ch: char) -> Option<f32> {
         let face = self.active_font(id)?;
-        let font = FontRef::from_index(face.blob.data(), face.face_index).ok()?;
-        let glyph_id = font.charmap().map(ch)?;
-        let metrics = GlyphMetrics::new(&font, Size::unscaled(), LocationRef::default());
-        let advance = metrics.advance_width(glyph_id)?;
-        let upem = Metrics::new(&font, Size::unscaled(), LocationRef::default()).units_per_em;
-        if upem == 0 || advance <= 0.0 {
-            return None;
-        }
-        Some(advance / f32::from(upem))
+        face.tables()
+            .advance_per_em(&face.blob, face.face_index, ch)
     }
 
     /// Resolve normalized variation coordinates for weight and optical size.
@@ -942,6 +989,15 @@ impl FontRegistry {
         if count == 1 {
             return self.single_font_resolved(weight, style, ch);
         }
+        let query = FaceQuery {
+            weight,
+            style,
+            stretch,
+        };
+        let key = resolved_key(families, query, ch, options);
+        if let Some(cached) = self.cached_resolved(key, ch) {
+            return cached.and_then(|id| self.resolved_from_id(id, weight, style));
+        }
         let mut selected = None;
         if options.emoji_presentation == Some(true) {
             if let Some(name) = self.generic_families[GenericFamily::Emoji as usize].as_deref() {
@@ -964,8 +1020,9 @@ impl FontRegistry {
             }
         }
         selected = selected.or_else(|| self.implicit_fallback(ch, weight, style, stretch, options));
-        let id = selected.or_else(|| self.best_across_registered(weight, style, stretch, ch))?;
-        self.resolved_from_id(id, weight, style)
+        let face = selected.or_else(|| self.best_across_registered(weight, style, stretch, ch));
+        self.store_resolved(key, ch, face);
+        face.and_then(|id| self.resolved_from_id(id, weight, style))
     }
 
     /// Resolve an ordered family list for one grapheme cluster of `text`.
@@ -1069,6 +1126,19 @@ impl FontRegistry {
                 && face.weight_max < SYNTHETIC_BOLD_THRESHOLD,
             synthetic_oblique: synthetic_oblique_for(face, style),
         })
+    }
+
+    fn cached_resolved(&self, key: u64, ch: Option<char>) -> Option<Option<FontId>> {
+        let mut memo = self.memo.lock();
+        let memo = memo.at_generation(self.generation);
+        memo.resolved_face(key, ch)
+            .map(|face| face.and_then(FontId::from_index))
+    }
+
+    fn store_resolved(&self, key: u64, ch: Option<char>, face: Option<FontId>) {
+        let mut memo = self.memo.lock();
+        let memo = memo.at_generation(self.generation);
+        memo.store_resolved(key, ch, face.map(FontId::index));
     }
 
     fn resolved_from_id(&self, id: FontId, weight: f32, style: FontStyle) -> Option<ResolvedFont> {
@@ -1389,17 +1459,6 @@ fn normalized_location(coords: &[i16]) -> Vec<NormalizedCoord> {
         .iter()
         .map(|&bits| NormalizedCoord::from_bits(bits))
         .collect()
-}
-
-fn mono_advance_for_font(font: &FontRef<'_>) -> Option<f32> {
-    let glyph_id = font.charmap().map('M')?;
-    let metrics = GlyphMetrics::new(font, Size::unscaled(), LocationRef::default());
-    let advance = metrics.advance_width(glyph_id)?;
-    let upem = Metrics::new(font, Size::unscaled(), LocationRef::default()).units_per_em;
-    if upem == 0 || advance <= 0.0 {
-        return None;
-    }
-    Some(advance / f32::from(upem))
 }
 
 fn is_default_emoji(ch: char) -> bool {

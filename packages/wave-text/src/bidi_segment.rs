@@ -1431,6 +1431,20 @@ pub fn grapheme_boundaries(text: &str) -> Vec<u32> {
 /// Fill `out` with UAX #29 grapheme cluster byte boundaries, including both ends.
 pub fn grapheme_boundaries_into(text: &str, out: &mut Vec<u32>) {
     out.clear();
+    let bytes = text.as_bytes();
+    if bytes.is_ascii() {
+        let mut index = 0usize;
+        while index < bytes.len() {
+            out.push(saturating_u32(index));
+            index += if bytes[index] == b'\r' && bytes.get(index + 1) == Some(&b'\n') {
+                2
+            } else {
+                1
+            };
+        }
+        out.push(saturating_u32(bytes.len()));
+        return;
+    }
     out.extend(
         UnicodeSegmentation::grapheme_indices(text, true).map(|(offset, _)| saturating_u32(offset)),
     );
@@ -2387,6 +2401,7 @@ mod tests {
     fn grapheme_boundaries_uax29() {
         assert_eq!(grapheme_boundaries(""), vec![0]);
         assert_eq!(grapheme_boundaries("abc"), vec![0, 1, 2, 3]);
+        assert_eq!(grapheme_boundaries("a\r\nb"), vec![0, 1, 3, 4]);
         assert_eq!(grapheme_boundaries("a\u{0301}b"), vec![0, 3, 4]);
         let family = "👨\u{200D}👩\u{200D}👧\u{200D}👦";
         assert_eq!(grapheme_boundaries(family), vec![0, 25]);
