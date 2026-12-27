@@ -171,6 +171,8 @@ import { walkRedirects } from "../eval/redirect-walk.ts";
 import { navigationFetchMetadata } from "../fetch-metadata.ts";
 import { schemefulSite } from "../public-suffix.ts";
 import { determineReferrer, parseReferrerPolicy } from "@kitesurf/script-gate/referrer-policy";
+import { leadingDoctypeOf, needsXhtmlXmlProlog } from "@kitesurf/script-gate/doctype";
+import { mimeMediaType } from "@kitesurf/script-gate/mime";
 import { PageRendererManager, withTimeout } from "../eval/page-renderer.ts";
 import { headersToRecord, type NetworkEventTracker } from "./network-events.ts";
 import { effectiveExtraHeaders } from "./network.ts";
@@ -2125,7 +2127,7 @@ async function navigatePage(
         status: resp.status,
         statusText: resp.statusText,
         headers: headersToRecord(resp.headers),
-        mimeType: (resp.headers.get("content-type")?.split(";")[0] ?? "").trim() || "text/html",
+        mimeType: mimeMediaType(resp.headers.get("content-type")) || "text/html",
         bodyLength: 0,
         errorText: "net::ERR_ABORTED",
       });
@@ -2322,7 +2324,7 @@ async function navigatePage(
       status: resp.status,
       statusText: resp.statusText,
       headers: headersToRecord(resp.headers),
-      mimeType: (ct.split(";")[0] ?? "").trim() || "text/html",
+      mimeType: mimeMediaType(ct) || "text/html",
       bodyLength: networkBody?.length ?? pageHtml.length,
       body: networkBody?.body ?? pageHtml,
       bodyBase64Encoded: networkBody !== null,
@@ -2436,17 +2438,6 @@ function rendererFailure(failed: string, width: number, height: number): Error {
 
 function bytesToBase64(bytes: Uint8Array): string {
   return bytes.toBase64();
-}
-
-// blitz-html already routes XHTML PUBLIC/SYSTEM doctypes to its XML parser. A bare
-// `<html xmlns=...>` or a plain `<!DOCTYPE html>` before it still needs the prolog. A
-// PUBLIC/SYSTEM doctype or internal subset must keep its position: the prolog becomes a
-// synthetic empty comment before it, and the HTML doctype scan only matches `^<!doctype`.
-function needsXhtmlXmlProlog(sniffHead: string): boolean {
-  // Only an XML declaration counts as a prolog: `<?xml-stylesheet ...?>` and `<?xml-model ...?>`
-  // are processing instructions, and XHTML served without a declaration still needs one.
-  if (sniffHead.length === 0 || /^<\?xml(?:\s|\?>)/.test(sniffHead)) return false;
-  return !/^<!doctype\b[^>]*(?:public|system|\[)/i.test(sniffHead);
 }
 
 function sanitizeBaseUrl(url: string): string {
@@ -4367,8 +4358,7 @@ function readSetCookieHeaders(resp: Response): string[] {
 // A document is cross-origin isolated only with COOP: same-origin and COEP: require-corp or
 // credentialless. Any other combination, including a missing header, leaves it not isolated.
 function crossOriginIsolatedFromHeaders(headers: Headers): boolean {
-  const token = (name: string): string =>
-    ((headers.get(name) ?? "").split(";")[0] ?? "").trim().toLowerCase();
+  const token = (name: string): string => mimeMediaType(headers.get(name)).toLowerCase();
   const coop = token("cross-origin-opener-policy");
   const coep = token("cross-origin-embedder-policy");
   return coop === "same-origin" && (coep === "require-corp" || coep === "credentialless");
@@ -6364,7 +6354,7 @@ async function loadChildFrame(
       return;
     }
     {
-      const ct = contentType.split(";")[0]?.trim();
+      const ct = mimeMediaType(contentType);
       if (ct) frame.mimeType = ct;
     }
     // Read before the grandchildren below are discovered and fetched.
@@ -6511,108 +6501,6 @@ async function loadChildFrame(
 // snapshot, which drops it, and a document type's identifiers cannot be recovered from the tree.
 // A frame reused for a new document overwrites the entry, so a stale doctype never leaks.
 const childFrameDoctypes = new WeakMap<FrameState, IframeDoctype | null>();
-
-const DOCTYPE_OPEN = "<!doctype";
-
-function isHtmlSpace(char: string | undefined): boolean {
-  return char === " " || char === "\t" || char === "\n" || char === "\r" || char === "\f";
-}
-
-function skipHtmlSpace(html: string, at: number): number {
-  let i = at;
-  while (i < html.length && isHtmlSpace(html[i])) i++;
-  return i;
-}
-
-// The leading trivia is whitespace, comments and XML declarations or processing instructions. A
-// lazy regex can backtrack across many empty comments, so this scans forward once.
-function skipLeadingDoctypeTrivia(html: string): number {
-  let i = 0;
-  for (;;) {
-    i = skipHtmlSpace(html, i);
-    if (html.startsWith("<!--", i)) {
-      const end = html.indexOf("-->", i + 4);
-      if (end < 0) return html.length;
-      i = end + 3;
-    } else if (html.startsWith("<?", i)) {
-      const end = html.indexOf("?>", i + 2);
-      if (end < 0) return html.length;
-      i = end + 2;
-    } else {
-      return i;
-    }
-  }
-}
-
-function readDoctypeId(html: string, at: number): { value: string; end: number } | null {
-  const quote = html[at];
-  if (quote !== '"' && quote !== "'") return null;
-  const close = html.indexOf(quote, at + 1);
-  return close < 0 ? null : { value: html.slice(at + 1, close), end: close + 1 };
-}
-
-// Past an internal subset: `[` through its closing `]`, skipping quoted declarations. An XML
-// internal subset does not nest.
-function skipDoctypeSubset(html: string, at: number): number {
-  let quote: string | null = null;
-  for (let i = at + 1; i < html.length; i++) {
-    const char = html[i];
-    if (quote !== null) {
-      if (char === quote) quote = null;
-    } else if (char === '"' || char === "'") {
-      quote = char;
-    } else if (char === "]") {
-      return i + 1;
-    }
-  }
-  return html.length;
-}
-
-/** The leading doctype's identifiers, or null when the document opens with none. */
-function leadingDoctypeOf(html: string): IframeDoctype | null {
-  let i = skipLeadingDoctypeTrivia(html);
-  if (html.slice(i, i + DOCTYPE_OPEN.length).toLowerCase() !== DOCTYPE_OPEN) return null;
-  i += DOCTYPE_OPEN.length;
-  if (!isHtmlSpace(html[i])) return null;
-  i = skipHtmlSpace(html, i);
-
-  let nameEnd = i;
-  while (
-    nameEnd < html.length &&
-    !isHtmlSpace(html[nameEnd]) &&
-    html[nameEnd] !== ">" &&
-    html[nameEnd] !== "["
-  ) {
-    nameEnd++;
-  }
-  const name = html.slice(i, nameEnd);
-  if (!name) return null;
-  i = skipHtmlSpace(html, nameEnd);
-
-  let publicId = "";
-  let systemId = "";
-  const keyword = html.slice(i, i + 6).toLowerCase();
-  if (keyword === "public" || keyword === "system") {
-    if (!isHtmlSpace(html[i + 6])) return null;
-    i = skipHtmlSpace(html, i + 6);
-    const first = readDoctypeId(html, i);
-    if (!first) return null;
-    i = skipHtmlSpace(html, first.end);
-    if (keyword === "system") {
-      systemId = first.value;
-    } else {
-      publicId = first.value;
-      const second = readDoctypeId(html, i);
-      if (second) {
-        systemId = second.value;
-        i = skipHtmlSpace(html, second.end);
-      }
-    }
-  }
-  if (html[i] === "[") i = skipDoctypeSubset(html, i);
-  i = skipHtmlSpace(html, i);
-  return html[i] === ">" ? { name, publicId, systemId } : null;
-}
 
 function stripIframeScripts(html: string, url: string): { html: string; count: number } {
   const spans = htmlTagSpans(html, "script", true);

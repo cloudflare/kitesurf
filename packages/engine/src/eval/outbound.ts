@@ -54,7 +54,7 @@ import {
   KITESURF_NOSNIFF_HEADER,
 } from "@kitesurf/script-gate/gateway-headers";
 import { determineReferrer, parseReferrerPolicy } from "@kitesurf/script-gate/referrer-policy";
-import { hasNosniff, mimeEssence } from "@kitesurf/script-gate/mime";
+import { hasNosniff, mimeEssence, mimeMediaType } from "@kitesurf/script-gate/mime";
 import { takesFetchMetadata } from "../fetch-metadata.ts";
 import { isForbiddenRequestHeader } from "@kitesurf/script-gate/forbidden-headers";
 import { privateNetworkRefusal } from "./private-network.ts";
@@ -922,8 +922,7 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
             status: action.responseCode,
             statusText: action.responsePhrase ?? "",
             headers: headersToRecord(fulfillHeaders),
-            mimeType:
-              (fulfillHeaders.get("content-type")?.split(";")[0] ?? "").trim() || "text/plain",
+            mimeType: mimeMediaType(fulfillHeaders.get("content-type")) || "text/plain",
             bodyLength: bodyBytes.length,
             body: action.body ?? "",
             bodyBase64Encoded: true,
@@ -1404,7 +1403,7 @@ export class SandboxOutbound extends WorkerEntrypoint<SandboxOutboundEnv, Outbou
     if (requestId && tracker) {
       const mimeType = resp.headers.get("content-type") ?? "";
       const contentLength = Number(resp.headers.get("content-length") ?? "0") || 0;
-      const trimmedMime = (mimeType.split(";")[0] ?? "").trim() || "application/octet-stream";
+      const trimmedMime = mimeMediaType(mimeType) || "application/octet-stream";
       const record: CapturedTextRecord = {
         url: request.url,
         status: resp.status,

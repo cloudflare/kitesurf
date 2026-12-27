@@ -16,6 +16,7 @@ import {
 } from "./native-http.ts";
 import { ksGlobal, ksGlobalByKey, shimEventCtor } from "./state.ts";
 import { trustedFetch } from "./trusted-fetch.ts";
+import { mediaTypeEssence } from "@kitesurf/script-gate/mime";
 
 type AnyFn = (...args: unknown[]) => unknown;
 
@@ -171,13 +172,6 @@ function responseOrigin(response: Response, fallback: string): string {
   } catch {
     return fallback;
   }
-}
-
-function mimeEssence(contentType: string | null): string {
-  if (contentType === null) return "";
-  const semicolon = contentType.indexOf(";");
-  const value = semicolon === -1 ? contentType : contentType.slice(0, semicolon);
-  return value.trim().toLowerCase();
 }
 
 export function installEventSource(): void {
@@ -352,7 +346,7 @@ export function installEventSource(): void {
           }
           const contentType = responseHeaderGet(response, "content-type");
           const status = responseStatus(response);
-          if (status !== 200 || mimeEssence(contentType) !== EVENT_STREAM_MIME_TYPE) {
+          if (status !== 200 || mediaTypeEssence(contentType) !== EVENT_STREAM_MIME_TYPE) {
             cancelResponseBody(response);
             this.fail();
             return;

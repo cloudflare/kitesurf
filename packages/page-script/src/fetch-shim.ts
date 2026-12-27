@@ -31,7 +31,8 @@ import {
 import { ksGlobal, ksGlobalByKey, state } from "./state.ts";
 import { takeTrustedRequestMeta } from "./trusted-fetch.ts";
 import { routeViaSession } from "./session-outbound.ts";
-import { extractMimeType, serializeMimeType, setBlobMimeType } from "./mime-type.ts";
+import { extractMimeType, mediaTypeEssence, serializeMimeType } from "@kitesurf/script-gate/mime";
+import { setBlobMimeType } from "./mime-type.ts";
 import {
   isForbiddenRequestHeader,
   isForbiddenRequestHeaderName,
@@ -325,8 +326,8 @@ function isCorsSafelistedRequestHeader(name: string, value: string): boolean {
   if (!CORS_SAFELISTED_REQUEST_HEADER_NAMES.has(name)) return false;
   if (value.length > MAX_CORS_SAFELISTED_HEADER_VALUE_LENGTH) return false;
   if (name === "content-type") {
-    const essence = value.split(";")[0].trim().toLowerCase();
-    return CORS_SAFELISTED_CONTENT_TYPE_ESSENCES.has(essence);
+    const essence = mediaTypeEssence(value);
+    return essence !== null && CORS_SAFELISTED_CONTENT_TYPE_ESSENCES.has(essence);
   }
   return !CORS_UNSAFE_REQUEST_HEADER_BYTE.test(value);
 }
@@ -1858,7 +1859,7 @@ function patchFormDataRealmCrossing(prototype: any): void {
         : Reflect.get(this, "headers");
     if (headers instanceof Headers) {
       const contentType = hdrGet(headers, "content-type") ?? "";
-      const essence = contentType.split(";", 1)[0].trim().toLowerCase();
+      const essence = mediaTypeEssence(contentType);
       if (essence === "application/x-www-form-urlencoded") {
         const read: unknown = Reflect.get(this, "arrayBuffer");
         if (typeof read !== "function") {

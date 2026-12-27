@@ -45,6 +45,7 @@ import { schemefulSite } from "../public-suffix.ts";
 import { scanDocument } from "../wasm.ts";
 import { documentBaseUrl } from "./script-gate.ts";
 import { committedOriginOfUrl, embeddingPolicyVerdict } from "@kitesurf/script-gate";
+import { needsXhtmlXmlProlog } from "@kitesurf/script-gate/doctype";
 import { modulePreloadSeeds } from "./walk-module-graph.ts";
 
 const OOPIF_DOC_WALK_BUDGET_MS = 15_000;
@@ -361,11 +362,7 @@ export async function prespawnFrameIsolate(
       html = body.text;
       if (contentType.toLowerCase().includes("application/xhtml")) {
         const sniffHead = html.slice(0, 512).trimStart();
-        if (
-          sniffHead.length > 0 &&
-          !/^<\?xml(?:\s|\?>)/.test(sniffHead) &&
-          !/^<!doctype\b[^>]*(?:public|system|\[)/i.test(sniffHead)
-        ) {
+        if (needsXhtmlXmlProlog(sniffHead)) {
           html = `<?xml version="1.0" encoding="UTF-8"?>\n${html}`;
         }
       }

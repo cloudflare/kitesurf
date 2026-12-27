@@ -11,6 +11,7 @@ import type {
   SourceFontScan,
   SourceOutlineGroups,
 } from "@kitesurf/jsrpc-types/page-script";
+import { parseLeadingDoctype, type LeadingDoctype } from "@kitesurf/script-gate/doctype";
 
 // These BMP characters use emoji presentation by default. Most loaded fonts do not contain them.
 // U+FE0F requests emoji presentation for other characters. Keep the escapes for classRanges.
@@ -696,74 +697,9 @@ export function scanSourceFonts(html: string): SourceFontScan {
   return scan;
 }
 
-// A comment ends at its first `-->`, and a declaration at its first `?>`. Lazy matches span
-// several tokens and backtrack exponentially on repeated empty comments/declarations.
-const LEADING_COMMENTS = String.raw`(?:\s|<!--(?:(?!-->)[\s\S])*-->|<\?(?:(?!\?>)[\s\S])*\?>)*`;
-const SOURCE_DOCTYPE = new RegExp(String.raw`^(${LEADING_COMMENTS})(<!doctype\b[^>]*>)`, "i");
-
-interface ParsedSourceDoctype {
-  markup: string;
-  name: string;
-  publicId: string;
-  systemId: string;
-}
-
 /** The leading doctype, normalised, its original-case fields, and the UTF-16 offset past it. */
-export function sourceDoctypeOf(
-  html: string,
-): { markup: string; name: string; publicId: string; systemId: string; end: number } | null {
-  const match = html.match(SOURCE_DOCTYPE);
-  const raw = match?.[2];
-  if (!raw) return null;
-  const prefix = match?.[1] ?? "";
-  return { ...parseDoctype(raw), end: prefix.length + raw.length };
-}
-
-function takeQuotedDoctypeId(text: string): { value: string; rest: string } | null {
-  const match = /^\s*("([^"]*)"|'([^']*)')/.exec(text);
-  if (!match) return null;
-  return { value: match[2] ?? match[3] ?? "", rest: text.slice(match[0].length) };
-}
-
-function parseDoctypeFields(body: string): { name: string; publicId: string; systemId: string } {
-  const nameMatch = /^([^\s>]+)/.exec(body);
-  if (!nameMatch) return { name: "", publicId: "", systemId: "" };
-  const name = nameMatch[1] ?? "";
-  let rest = body.slice(nameMatch[0].length).trimStart();
-  if (rest.length === 0) return { name, publicId: "", systemId: "" };
-  const keywordMatch = /^(public|system)(?=[\s"']|$)/i.exec(rest);
-  if (!keywordMatch) return { name, publicId: "", systemId: "" };
-  const isPublic = (keywordMatch[1] ?? "").toLowerCase() === "public";
-  rest = rest.slice(keywordMatch[0].length);
-  const first = takeQuotedDoctypeId(rest);
-  if (!first) return { name, publicId: "", systemId: "" };
-  if (!isPublic) return { name, publicId: "", systemId: first.value };
-  const second = takeQuotedDoctypeId(first.rest);
-  return { name, publicId: first.value, systemId: second?.value ?? "" };
-}
-
-/** The doctype markup normalised to `<!DOCTYPE name ...>`, or `raw` when it does not parse. */
-function parseDoctype(raw: string): ParsedSourceDoctype {
-  const body = raw.slice("<!doctype".length, -1).trim();
-  const fields = parseDoctypeFields(body);
-  const parsed = body.match(
-    /^([^\s>]+)(?:\s+(PUBLIC|SYSTEM)\s*(?:"([^"]*)"|'([^']*)')(?:\s*(?:"([^"]*)"|'([^']*)'))?)?$/i,
-  );
-  if (!parsed) return { markup: raw, ...fields };
-
-  const name = parsed[1]?.toLowerCase() ?? "html";
-  const keyword = parsed[2]?.toUpperCase();
-  const firstId = parsed[3] ?? parsed[4];
-  const secondId = parsed[5] ?? parsed[6];
-  const quote = (value: string) => (value.includes('"') ? `'${value}'` : `"${value}"`);
-  if (keyword === "PUBLIC" && firstId !== undefined) {
-    const system = secondId === undefined ? "" : ` ${quote(secondId)}`;
-    return { markup: `<!DOCTYPE ${name} PUBLIC ${quote(firstId)}${system}>`, ...fields };
-  }
-  if (keyword === "SYSTEM" && firstId !== undefined) {
-    return { markup: `<!DOCTYPE ${name} SYSTEM ${quote(firstId)}>`, ...fields };
-  }
-  return { markup: `<!DOCTYPE ${name}>`, ...fields };
+export function sourceDoctypeOf(html: string): LeadingDoctype | null {
+  return parseLeadingDoctype(html);
 }
 
 /** Frees `source`'s bytes now rather than at the next GC. Its scans stay readable. */

@@ -2,7 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Classifies JavaScript and module MIME types and applies nosniff checks.
+// Parses and classifies MIME types: the WHATWG MIME type algorithm, essence and charset
+// extraction, script/module classification, and nosniff checks.
 
 const JS_MIME_ESSENCES = new Set([
   "application/ecmascript",
@@ -26,8 +27,12 @@ const JS_MIME_ESSENCES = new Set([
 // HTTP token code points (Fetch, "HTTP token code point").
 const HTTP_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
+function isHttpWhitespaceCode(codePoint: number): boolean {
+  return codePoint === 0x09 || codePoint === 0x0a || codePoint === 0x0d || codePoint === 0x20;
+}
+
 function isHttpWhitespace(char: string): boolean {
-  return char === " " || char === "\t" || char === "\n" || char === "\r";
+  return isHttpWhitespaceCode(char.charCodeAt(0));
 }
 
 function trimHttpWhitespace(value: string): string {
@@ -70,7 +75,7 @@ export function splitHeaderValues(header: string): string[] {
 /** Parses one value's essence with the WHATWG MIME parsing algorithm; null on failure or a
  * `*` wildcard. Parameters never make that algorithm fail, so they are not parsed.
  */
-function parseMimeEssence(input: string): string | null {
+export function parseMimeTypeEssence(input: string): string | null {
   const value = trimHttpWhitespace(input);
   const slash = value.indexOf("/");
   if (slash < 0) return null;
@@ -94,10 +99,245 @@ export function mimeEssence(contentType: string | null | undefined): string {
   if (!contentType) return "";
   let essence = "";
   for (const value of splitHeaderValues(contentType)) {
-    const parsed = parseMimeEssence(value);
+    const parsed = parseMimeTypeEssence(value);
     if (parsed !== null) essence = parsed;
   }
   return essence;
+}
+
+/** The media type before any `;` parameter, trimmed and case-preserved; `""` when absent. */
+export function mimeMediaType(value: string | null | undefined): string {
+  if (typeof value !== "string") return "";
+  const semicolon = value.indexOf(";");
+  const mediaType = semicolon < 0 ? value : value.slice(0, semicolon);
+  return mediaType.trim();
+}
+
+/** The lowercased media type before parameters, or null when absent or empty. */
+export function mediaTypeEssence(contentType: string | null | undefined): string | null {
+  const essence = mimeMediaType(contentType).toLowerCase();
+  return essence || null;
+}
+
+export type DomParserMime =
+  | "text/html"
+  | "application/xhtml+xml"
+  | "image/svg+xml"
+  | "application/xml";
+
+/** DOMParser's supported type for a Content-Type, defaulting to text/html. */
+export function pickDomParserMime(contentType: string | null | undefined): DomParserMime {
+  const mediaType = mediaTypeEssence(contentType);
+  if (mediaType === "text/html") return "text/html";
+  if (mediaType === "application/xhtml+xml") return "application/xhtml+xml";
+  if (mediaType === "image/svg+xml") return "image/svg+xml";
+  if (mediaType === "application/xml" || mediaType === "text/xml") return "application/xml";
+  return "text/html";
+}
+
+const CHARSET_PARAM = /;\s*charset\s*=\s*"?([^";\s]+)/i;
+
+/** The `charset` parameter of a Content-Type, or null when it has none. */
+export function mimeCharset(contentType: string | null | undefined): string | null {
+  return CHARSET_PARAM.exec(contentType || "")?.[1] ?? null;
+}
+
+function isHttpTokenCodePoint(codePoint: number): boolean {
+  return (
+    (codePoint >= 0x30 && codePoint <= 0x39) ||
+    (codePoint >= 0x41 && codePoint <= 0x5a) ||
+    (codePoint >= 0x61 && codePoint <= 0x7a) ||
+    codePoint === 0x21 ||
+    (codePoint >= 0x23 && codePoint <= 0x27) ||
+    (codePoint >= 0x2a && codePoint <= 0x2b) ||
+    (codePoint >= 0x2d && codePoint <= 0x2e) ||
+    (codePoint >= 0x5e && codePoint <= 0x60) ||
+    codePoint === 0x7c ||
+    codePoint === 0x7e
+  );
+}
+
+function codePointLength(codePoint: number): number {
+  return codePoint > 0xffff ? 2 : 1;
+}
+
+function codePointAt(value: string, position: number): number {
+  const codePoint = value.codePointAt(position);
+  if (codePoint === undefined) {
+    throw new RangeError("Code point position is out of bounds");
+  }
+  return codePoint;
+}
+
+function hasOnlyCodePoints(value: string, predicate: (codePoint: number) => boolean): boolean {
+  for (let position = 0; position < value.length;) {
+    const codePoint = codePointAt(value, position);
+    if (!predicate(codePoint)) return false;
+    position += codePointLength(codePoint);
+  }
+  return true;
+}
+
+function trimTrailingHttpWhitespace(value: string): string {
+  let end = value.length;
+  while (end > 0 && isHttpWhitespaceCode(value.charCodeAt(end - 1))) end--;
+  return value.slice(0, end);
+}
+
+function isHttpQuotedString(value: string): boolean {
+  return hasOnlyCodePoints(
+    value,
+    (codePoint) =>
+      codePoint === 0x09 ||
+      (codePoint >= 0x20 && codePoint <= 0x7e) ||
+      (codePoint >= 0x80 && codePoint <= 0xff),
+  );
+}
+
+function serializeParameterValue(value: string): string {
+  if (value !== "" && hasOnlyCodePoints(value, isHttpTokenCodePoint)) {
+    return value;
+  }
+  return `"${value.replace(/["\\]/g, "\\$&")}"`;
+}
+
+function readQuotedParameterValue(
+  input: string,
+  start: number,
+): { value: string; position: number } {
+  let position = start + 1;
+  let value = "";
+  while (position < input.length) {
+    if (input[position] === '"') {
+      position++;
+      break;
+    }
+    if (input[position] === "\\") {
+      position++;
+      if (position >= input.length) {
+        value += "\\";
+        break;
+      }
+    }
+    const codePoint = codePointAt(input, position);
+    value += String.fromCodePoint(codePoint);
+    position += codePointLength(codePoint);
+  }
+  return { value, position };
+}
+
+interface ParsedMimeType {
+  essence: string;
+  parameters: Map<string, string>;
+}
+
+function parseMimeType(input: string): ParsedMimeType | null {
+  const value = trimHttpWhitespace(input);
+  const slash = value.indexOf("/");
+  if (slash <= 0) return null;
+
+  const type = value.slice(0, slash);
+  if (!hasOnlyCodePoints(type, isHttpTokenCodePoint)) return null;
+
+  let position = slash + 1;
+  const semicolon = value.indexOf(";", position);
+  const subtypeEnd = semicolon < 0 ? value.length : semicolon;
+  const subtype = trimTrailingHttpWhitespace(value.slice(position, subtypeEnd));
+  if (subtype === "" || !hasOnlyCodePoints(subtype, isHttpTokenCodePoint)) {
+    return null;
+  }
+
+  const parameters = new Map<string, string>();
+  position = semicolon < 0 ? value.length : semicolon;
+  while (position < value.length) {
+    position++;
+    while (position < value.length) {
+      const codePoint = codePointAt(value, position);
+      if (!isHttpWhitespaceCode(codePoint)) break;
+      position += codePointLength(codePoint);
+    }
+
+    const nameStart = position;
+    while (position < value.length && value[position] !== ";" && value[position] !== "=") {
+      position += codePointLength(codePointAt(value, position));
+    }
+    const name = value.slice(nameStart, position).toLowerCase();
+    if (position < value.length && value[position] === ";") continue;
+    if (position < value.length) position++;
+    if (position >= value.length) break;
+
+    let parameterValue = "";
+    if (value[position] === '"') {
+      const quotedValue = readQuotedParameterValue(value, position);
+      parameterValue = quotedValue.value;
+      position = quotedValue.position;
+      while (position < value.length && value[position] !== ";") {
+        position += codePointLength(codePointAt(value, position));
+      }
+    } else {
+      const valueStart = position;
+      while (position < value.length && value[position] !== ";") {
+        position += codePointLength(codePointAt(value, position));
+      }
+      parameterValue = trimTrailingHttpWhitespace(value.slice(valueStart, position));
+      if (parameterValue === "") continue;
+    }
+
+    if (
+      name !== "" &&
+      hasOnlyCodePoints(name, isHttpTokenCodePoint) &&
+      isHttpQuotedString(parameterValue) &&
+      !parameters.has(name)
+    ) {
+      parameters.set(name, parameterValue);
+    }
+  }
+
+  return { essence: `${type.toLowerCase()}/${subtype.toLowerCase()}`, parameters };
+}
+
+function serializeParsedMimeType(mimeType: ParsedMimeType): string {
+  let serialized = mimeType.essence;
+  for (const [name, parameterValue] of mimeType.parameters) {
+    serialized += `;${name}=${serializeParameterValue(parameterValue)}`;
+  }
+  return serialized;
+}
+
+export function serializeMimeType(input: string): string {
+  const mimeType = parseMimeType(input);
+  return mimeType === null ? "" : serializeParsedMimeType(mimeType);
+}
+
+/** Fetch "extract a MIME type": the last parseable value wins, keeping the previous same-essence
+ * value's charset when it has none. Values arrive comma-joined from `Headers.get()`, so quoted
+ * strings must not split, and a wildcard `*` type is never usable.
+ */
+export function extractMimeType(header: string | null | undefined): string {
+  if (!header) return "";
+  let mimeType: ParsedMimeType | null = null;
+  let essence: string | null = null;
+  let charset: string | null = null;
+  for (const value of splitHeaderValues(header)) {
+    const parsed = parseMimeType(value);
+    if (parsed === null || parsed.essence === "*/*") continue;
+    if (parsed.essence !== essence) {
+      charset = parsed.parameters.get("charset") ?? null;
+      essence = parsed.essence;
+    } else if (charset !== null && !parsed.parameters.has("charset")) {
+      parsed.parameters.set("charset", charset);
+    }
+    mimeType = parsed;
+  }
+  return mimeType === null ? "" : serializeParsedMimeType(mimeType);
+}
+
+export function normalizeBlobType(input: string): string {
+  for (let index = 0; index < input.length; index++) {
+    const codePoint = input.charCodeAt(index);
+    if (codePoint < 0x20 || codePoint > 0x7e) return "";
+  }
+  return input.toLowerCase();
 }
 
 const NON_SCRIPT_MIME_PREFIXES = ["image/", "audio/", "video/"] as const;

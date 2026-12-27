@@ -100,6 +100,7 @@ import {
   clearUpstreamSender,
 } from "./internal-state.js";
 import { determineReferrer, parseReferrerPolicy } from "@kitesurf/script-gate/referrer-policy";
+import { mediaTypeEssence, pickDomParserMime } from "@kitesurf/script-gate/mime";
 import { invokeSessionMethod } from "./session-methods.ts";
 import { applyDocumentUrl, type SameDocumentUrlChange } from "./document-url.ts";
 import { webStorage } from "./storage-buckets.ts";
@@ -2306,28 +2307,6 @@ function compileEventAttribute(element: any, handlerName: string): void {
       element[handlerName] = eventHandler;
     } catch {}
   } catch {}
-}
-
-// Returns one of DOMParser's supported types, as parseFromString declares
-// them, so the return type is the inferred union of the literals below.
-function pickDomParserMime(contentType: string | null | undefined) {
-  if (typeof contentType !== "string" || contentType.length === 0) {
-    return "text/html";
-  }
-  const mediaType = contentType.split(";")[0].trim().toLowerCase();
-  if (mediaType === "text/html") return "text/html";
-  if (mediaType === "application/xhtml+xml") return "application/xhtml+xml";
-  if (mediaType === "image/svg+xml") return "image/svg+xml";
-  if (mediaType === "application/xml" || mediaType === "text/xml") return "application/xml";
-  return "text/html";
-}
-
-// The media type of a Content-Type header without parameters, lowercased, or
-// null when the header is absent or empty. `document.contentType` reports this
-// form, not the DOMParser type the tree was built with.
-function mediaTypeEssence(contentType: string | null | undefined): string | null {
-  if (typeof contentType !== "string" || contentType.trim().length === 0) return null;
-  return contentType.split(";")[0].trim().toLowerCase() || null;
 }
 
 interface DocumentDoctypeInfo {

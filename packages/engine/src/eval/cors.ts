@@ -8,6 +8,7 @@ import {
   isForbiddenRequestHeaderName,
   isForbiddenResponseHeader,
 } from "@kitesurf/script-gate/forbidden-headers";
+import { parseMimeTypeEssence } from "@kitesurf/script-gate/mime";
 
 export type CredentialsMode = "omit" | "same-origin" | "include";
 
@@ -96,19 +97,6 @@ function hasCorsUnsafeByte(value: string): boolean {
   return false;
 }
 
-function mimeEssence(input: string): string | null {
-  const s = stripHttpWhitespace(input);
-  const slash = s.indexOf("/");
-  if (slash < 0) return null;
-  const type = s.slice(0, slash);
-  if (!isHttpToken(type)) return null;
-  const rest = s.slice(slash + 1);
-  const semi = rest.indexOf(";");
-  const subtype = (semi < 0 ? rest : rest.slice(0, semi)).replace(/[\t\n\r ]+$/, "");
-  if (!isHttpToken(subtype)) return null;
-  return `${type}/${subtype}`.toLowerCase();
-}
-
 function safelistedRangeStart(value: string): number | null {
   if (!value.startsWith("bytes=")) return null;
   let i = 6;
@@ -142,7 +130,7 @@ export function isSafelistedRequestHeader(name: string, value: string): boolean 
       return /^[0-9A-Za-z *,\-.;=]*$/.test(value);
     case "content-type": {
       if (hasCorsUnsafeByte(value)) return false;
-      const essence = mimeEssence(value);
+      const essence = parseMimeTypeEssence(value);
       return (
         essence === "application/x-www-form-urlencoded" ||
         essence === "multipart/form-data" ||

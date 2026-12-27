@@ -58,7 +58,8 @@ import { getInternalState } from "./internal-state.js";
 import { indexedDbGlobals } from "./indexeddb.ts";
 import { createScheduler } from "./scheduler.ts";
 import { installIdleCallbackGlobals, installPageTaskGlobals, queuePortTask } from "./page-tasks.ts";
-import { getBlobMimeType, normalizeBlobType, setBlobMimeType } from "./mime-type.ts";
+import { mediaTypeEssence, mimeCharset, normalizeBlobType } from "@kitesurf/script-gate/mime";
+import { getBlobMimeType, setBlobMimeType } from "./mime-type.ts";
 import { ksInternals } from "./internals.ts";
 import { installPerformanceTimeline, type ResourceTimingSeed } from "./performance.ts";
 
@@ -244,9 +245,6 @@ const nativeEventTargetRemove = nativeEventTargetPrototype?.removeEventListener;
 const objectIsPrototypeOf = Object.prototype.isPrototypeOf;
 const NativeTextDecoder = ksGlobal.TextDecoder;
 
-const charsetOf = (mime: string | null | undefined): string | null =>
-  /;\s*charset\s*=\s*"?([^";\s]+)/i.exec(mime || "")?.[1] ?? null;
-
 function xhrTextResponse(
   buf: ArrayBuffer,
   responseType: string,
@@ -259,7 +257,7 @@ function xhrTextResponse(
   } else if (bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) label = "utf-8";
   else if (bytes[0] === 0xfe && bytes[1] === 0xff) label = "utf-16be";
   else if (bytes[0] === 0xff && bytes[1] === 0xfe) label = "utf-16le";
-  else label = charsetOf(overrideMime) ?? charsetOf(responseMime) ?? "utf-8";
+  else label = mimeCharset(overrideMime) ?? mimeCharset(responseMime) ?? "utf-8";
   try {
     return new NativeTextDecoder(label).decode(bytes);
   } catch {
@@ -4081,8 +4079,8 @@ export function installGlobals(
         _finalMime() {
           const override = this._overrideMimeType;
           const raw = override !== undefined ? override : (this._headerMime() ?? "");
-          const essence = raw.split(";")[0].trim().toLowerCase();
-          if (/^[^\s/]+\/[^\s/]+$/.test(essence)) return { essence, charset: charsetOf(raw) };
+          const essence = mediaTypeEssence(raw) ?? "";
+          if (/^[^\s/]+\/[^\s/]+$/.test(essence)) return { essence, charset: mimeCharset(raw) };
           const fallback = override !== undefined ? "application/octet-stream" : "text/xml";
           return { essence: fallback, charset: null };
         }

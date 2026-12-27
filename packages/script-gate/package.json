@@ -10,6 +10,7 @@
     "./sri": "./src/sri.ts",
     "./csp": "./src/csp.ts",
     "./mime": "./src/mime.ts",
+    "./doctype": "./src/doctype.ts",
     "./gate": "./src/gate.ts",
     "./gateway-headers": "./src/gateway-headers.ts",
     "./forbidden-headers": "./src/forbidden-headers.ts",

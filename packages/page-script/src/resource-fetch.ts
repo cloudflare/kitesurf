@@ -39,7 +39,7 @@ import {
 } from "./native-http.ts";
 import { state } from "./state.ts";
 import { trustedFetch } from "./trusted-fetch.ts";
-import { extractMimeType } from "./mime-type.ts";
+import { extractMimeType } from "@kitesurf/script-gate/mime";
 import {
   fontDeferActive,
   fontDemandFired,

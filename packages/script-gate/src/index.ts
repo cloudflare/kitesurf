@@ -41,13 +41,29 @@ export {
 } from "./frame-policy.ts";
 export {
   blockedByNosniff,
+  extractMimeType,
   hasNosniff,
   isJavaScriptMime,
   isJsonMime,
   isModuleMime,
+  mediaTypeEssence,
+  mimeCharset,
   mimeEssence,
+  mimeMediaType,
+  normalizeBlobType,
+  parseMimeTypeEssence,
+  pickDomParserMime,
+  serializeMimeType,
+  type DomParserMime,
   type ModuleType,
 } from "./mime.ts";
+export {
+  leadingDoctypeOf,
+  needsXhtmlXmlProlog,
+  parseLeadingDoctype,
+  type DoctypeIdentifiers,
+  type LeadingDoctype,
+} from "./doctype.ts";
 export {
   KITESURF_CORS_VERDICT_HEADER,
   KITESURF_NOSNIFF_HEADER,

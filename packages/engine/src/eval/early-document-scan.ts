@@ -6,6 +6,7 @@
 // charset is known to be UTF-8 with no BOM, so the result matches a whole-body scan.
 
 import { decodeHtmlBytes, encodingFromContentType } from "@kitesurf/dom-shim/html-encoding";
+import { mediaTypeEssence } from "@kitesurf/script-gate/mime";
 import { DocumentScanStream, type DocScan } from "../wasm.ts";
 
 // Matches META_CHARSET_SNIFF_BYTES in @kitesurf/dom-shim/html-encoding.
@@ -27,7 +28,7 @@ export class EarlyDocumentScan {
     private readonly onScanBytes?: (chunk: Uint8Array) => void,
   ) {
     this.contentType = contentType;
-    const mime = (contentType.split(";")[0] ?? "").trim().toLowerCase();
+    const mime = mediaTypeEssence(contentType);
     this.headerEncoding = encodingFromContentType(contentType);
     const canStart =
       mime === "text/html" && (this.headerEncoding === null || this.headerEncoding === "utf-8");
