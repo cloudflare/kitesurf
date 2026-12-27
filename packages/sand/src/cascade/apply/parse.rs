@@ -34,10 +34,13 @@ fn find_ci<T: Copy>(table: &[T], as_str: fn(T) -> &'static str, trimmed: &str) -
 }
 
 fn find_str<T: Copy>(table: &[(&str, T)], trimmed: &str) -> Option<T> {
+    find_str_index(table, trimmed).map(|index| table[index].1)
+}
+
+fn find_str_index<T>(table: &[(&str, T)], trimmed: &str) -> Option<usize> {
     table
         .iter()
-        .find(|(name, _)| crate::ascii::eq_ci(name, trimmed))
-        .map(|(_, value)| *value)
+        .position(|(name, _)| crate::ascii::eq_ci(name, trimmed))
 }
 
 fn eq_words_ci(left: &str, right: &str) -> bool {
@@ -52,48 +55,42 @@ fn eq_words_ci(left: &str, right: &str) -> bool {
     }
 }
 
-macro_rules! enum_parser {
-    ($name:ident, $ty:ty, [$($variant:ident),* $(,)?]) => {
-        pub(super) fn $name(v: &str) -> Option<$ty> {
-            let table: &[$ty] = &[$(<$ty>::$variant),*];
-            find_ci(table, <$ty>::as_str, v.trim_ascii())
-        }
+macro_rules! enum_parsers {
+    ($(($name:ident, $ty:ty, [$($variant:ident),* $(,)?]);)*) => {
+        $(
+            pub(crate) fn $name(v: &str) -> Option<$ty> {
+                let table: &[$ty] = &[$(<$ty>::$variant),*];
+                find_ci(table, <$ty>::as_str, v.trim_ascii())
+            }
+        )*
     };
 }
 
-enum_parser!(
-    parse_display_keyword,
-    DisplayMode,
-    [
-        None,
-        Contents,
-        Block,
-        Inline,
-        InlineBlock,
-        Flex,
-        InlineFlex,
-        Grid,
-        InlineGrid,
-        Table,
-        InlineTable,
-        TableRowGroup,
-        TableHeaderGroup,
-        TableFooterGroup,
-        TableRow,
-        TableCell,
-        TableColumn,
-        TableColumnGroup,
-        TableCaption,
-        ListItem,
-        FlowRoot,
-        Ruby,
-        BlockRuby,
-        RubyBase,
-        RubyBaseContainer,
-        RubyText,
-        RubyTextContainer,
-    ]
+enum_parsers!(
+    (parse_display_keyword, DisplayMode, [None, Contents, Block, Inline, InlineBlock, Flex, InlineFlex, Grid, InlineGrid, Table, InlineTable, TableRowGroup, TableHeaderGroup, TableFooterGroup, TableRow, TableCell, TableColumn, TableColumnGroup, TableCaption, ListItem, FlowRoot, Ruby, BlockRuby, RubyBase, RubyBaseContainer, RubyText, RubyTextContainer]);
+    (parse_position, PositionKind, [Static, Relative, Absolute, Fixed, Sticky]);
+    (parse_float_physical, FloatSide, [None, Left, Right]);
+    (parse_clear_physical, ClearSide, [None, Left, Right, Both]);
+    (parse_box_sizing, BoxSizing, [ContentBox, BorderBox]);
+    (parse_writing_mode, WritingMode, [HorizontalTb, VerticalRl, VerticalLr, SidewaysRl, SidewaysLr]);
+    (parse_text_orientation, TextOrientation, [Mixed, Upright, Sideways]);
+    (parse_direction, Direction, [Ltr, Rtl]);
+    (parse_overflow, OverflowMode, [Visible, Hidden, Clip, Scroll, Auto]);
+    (parse_white_space_collapse, WhiteSpaceCollapse, [Collapse, Preserve, PreserveBreaks, BreakSpaces, PreserveSpaces]);
+    (parse_text_wrap_mode, TextWrapMode, [Wrap, Nowrap]);
+    (parse_text_wrap, TextWrapStyle, [Auto, Stable, Balance, Pretty]);
+    (parse_word_break, WordBreak, [Normal, BreakAll, KeepAll, BreakWord]);
+    (parse_overflow_wrap, OverflowWrap, [Normal, BreakWord, Anywhere]);
+    (parse_line_break, LineBreakMode, [Auto, Loose, Normal, Strict, Anywhere]);
+    (parse_border_style, BorderStyle, [None, Hidden, Dotted, Dashed, Solid, Double, Groove, Ridge, Inset, Outset]);
+    (parse_visibility, Visibility, [Visible, Hidden, Collapse]);
+    (parse_flex_direction, FlexDirection, [Row, RowReverse, Column, ColumnReverse]);
+    (parse_table_layout, TableLayoutMode, [Auto, Fixed]);
+    (parse_border_collapse, BorderCollapse, [Separate, Collapse]);
+    (parse_caption_side, CaptionSide, [Top, Bottom]);
+    (parse_blend_mode, BlendMode, [Normal, Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight, SoftLight, Difference, Exclusion, Hue, Saturation, Color, Luminosity]);
 );
+
 fn parse_display_single(trimmed: &str) -> Option<(DisplayMode, bool)> {
     const ALIASES: &[(&str, (DisplayMode, bool))] = &[
         ("math", (DisplayMode::InlineBlock, false)),
@@ -133,20 +130,14 @@ fn parse_display_multi(trimmed: &str) -> Option<DisplayMode> {
         ("ruby", In::Ruby),
         ("math", In::Math),
     ];
+    const OUTS: &[(&str, Out)] = &[("block", Out::Block), ("inline", Out::Inline)];
     let (mut out, mut inside, mut list_item, mut count) = (None, None, false, 0u8);
     for word in trimmed.split_ascii_whitespace() {
         count += 1;
         if count > 3 {
             return None;
         }
-        let out_kind = if crate::ascii::eq_ci(word, "block") {
-            Some(Out::Block)
-        } else if crate::ascii::eq_ci(word, "inline") {
-            Some(Out::Inline)
-        } else {
-            None
-        };
-        if let Some(kind) = out_kind {
+        if let Some(kind) = find_str(OUTS, word) {
             if out.replace(kind).is_some() {
                 return None;
             }
@@ -212,8 +203,8 @@ fn is_quoted_css_string(s: &str) -> bool {
 }
 
 fn is_css_wide_word(tok: &str) -> bool {
-    const WORDS: [&str; 5] = ["initial", "inherit", "unset", "revert", "revert-layer"];
-    WORDS.iter().any(|word| crate::ascii::eq_ci(tok, word))
+    const WORDS: &[&str] = &["initial", "inherit", "unset", "revert", "revert-layer"];
+    crate::ascii::eq_ci_any(tok, WORDS)
 }
 
 fn is_valid_counter_ident(s: &str) -> bool {
@@ -288,10 +279,10 @@ fn is_valid_counter_style(s: &str) -> bool {
     };
     let mut iter = toks.iter().peekable();
     let mut need_two = false;
-    const KINDS: [&str; 5] = ["cyclic", "numeric", "alphabetic", "symbolic", "fixed"];
+    const KINDS: &[&str] = &["cyclic", "numeric", "alphabetic", "symbolic", "fixed"];
     if let Some(&first) = iter.peek() {
         if !is_quoted_css_string(first) {
-            if !KINDS.iter().any(|kind| crate::ascii::eq_ci(first, kind)) {
+            if !crate::ascii::eq_ci_any(first, KINDS) {
                 return false;
             }
             need_two =
@@ -338,7 +329,7 @@ pub(super) fn is_valid_content(v: &str, ctx: &EvalContext, limits: &StyleLimits)
     if trimmed.is_empty() {
         return false;
     }
-    if crate::ascii::eq_ci(trimmed, "normal") || crate::ascii::eq_ci(trimmed, "none") {
+    if crate::ascii::eq_ci_any(trimmed, &["normal", "none"]) {
         return true;
     }
     let Some(tokens) = split_css_quoted(trimmed, b' ') else {
@@ -386,13 +377,6 @@ pub(super) fn is_valid_content(v: &str, ctx: &EvalContext, limits: &StyleLimits)
     }
     before > 0 && (!seen_slash || after > 0)
 }
-enum_parser!(
-    parse_position,
-    PositionKind,
-    [Static, Relative, Absolute, Fixed, Sticky,]
-);
-enum_parser!(parse_float_physical, FloatSide, [None, Left, Right]);
-enum_parser!(parse_clear_physical, ClearSide, [None, Left, Right, Both]);
 
 /// True for `inline-start`, false for `inline-end`, None for other keywords.
 fn inline_side(trimmed: &str) -> Option<bool> {
@@ -437,24 +421,7 @@ pub(super) fn parse_clear(v: &str, direction: Direction) -> Option<ClearSide> {
     }
     parse_clear_physical(trimmed)
 }
-enum_parser!(parse_box_sizing, BoxSizing, [ContentBox, BorderBox]);
-enum_parser!(
-    parse_writing_mode,
-    WritingMode,
-    [HorizontalTb, VerticalRl, VerticalLr, SidewaysRl, SidewaysLr,]
-);
-enum_parser!(
-    parse_text_orientation,
-    TextOrientation,
-    [Mixed, Upright, Sideways]
-);
-enum_parser!(parse_direction, Direction, [Ltr, Rtl]);
-enum_parser!(
-    parse_overflow,
-    OverflowMode,
-    [Visible, Hidden, Clip, Scroll, Auto]
-);
-const TEXT_ALIGN_TABLE: &[(&str, TextAlign)] = &[
+const TEXT_ALIGN_ALIASES: &[(&str, TextAlign)] = &[
     ("-webkit-center", TextAlign::Center),
     ("-moz-center", TextAlign::Center),
     ("-webkit-left", TextAlign::Left),
@@ -464,6 +431,8 @@ const TEXT_ALIGN_TABLE: &[(&str, TextAlign)] = &[
     ("-webkit-auto", TextAlign::Start),
     ("-webkit-match-parent", TextAlign::Start),
     ("match-parent", TextAlign::Start),
+];
+const TEXT_ALIGN_KEYWORDS: &[(&str, TextAlign)] = &[
     ("start", TextAlign::Start),
     ("end", TextAlign::End),
     ("left", TextAlign::Left),
@@ -471,6 +440,9 @@ const TEXT_ALIGN_TABLE: &[(&str, TextAlign)] = &[
     ("center", TextAlign::Center),
     ("justify", TextAlign::Justify),
 ];
+pub(crate) fn parse_text_align_keyword(v: &str) -> Option<TextAlign> {
+    find_str(TEXT_ALIGN_KEYWORDS, v.trim_ascii())
+}
 
 pub(super) fn is_internal_center(v: &str) -> bool {
     let trimmed = v.trim_ascii();
@@ -480,40 +452,16 @@ pub(super) fn is_internal_center(v: &str) -> bool {
 
 #[inline(never)]
 pub(super) fn parse_text_align(v: &str) -> Option<TextAlign> {
-    find_str(TEXT_ALIGN_TABLE, v.trim_ascii())
+    let trimmed = v.trim_ascii();
+    find_str(TEXT_ALIGN_ALIASES, trimmed).or_else(|| parse_text_align_keyword(trimmed))
 }
-enum_parser!(
-    parse_white_space_collapse,
-    WhiteSpaceCollapse,
-    [
-        Collapse,
-        Preserve,
-        PreserveBreaks,
-        BreakSpaces,
-        PreserveSpaces,
-    ]
-);
-enum_parser!(parse_text_wrap_mode, TextWrapMode, [Wrap, Nowrap]);
-enum_parser!(
-    parse_text_wrap,
-    TextWrapStyle,
-    [Auto, Stable, Balance, Pretty]
-);
-enum_parser!(
-    parse_word_break,
-    WordBreak,
-    [Normal, BreakAll, KeepAll, BreakWord]
-);
-enum_parser!(
-    parse_overflow_wrap,
-    OverflowWrap,
-    [Normal, BreakWord, Anywhere]
-);
-enum_parser!(
-    parse_line_break,
-    LineBreakMode,
-    [Auto, Loose, Normal, Strict, Anywhere]
-);
+const FONT_STYLE_KEYWORDS: &[FontStyle] =
+    &[FontStyle::Normal, FontStyle::Italic, FontStyle::Oblique];
+
+pub(crate) fn parse_font_style_keyword(v: &str) -> Option<FontStyle> {
+    find_ci(FONT_STYLE_KEYWORDS, FontStyle::as_str, v.trim_ascii())
+}
+
 #[inline(never)]
 pub(super) fn parse_font_style_ctx(
     v: &str,
@@ -521,11 +469,8 @@ pub(super) fn parse_font_style_ctx(
     limits: &StyleLimits,
 ) -> Option<FontStyle> {
     let trimmed = v.trim_ascii();
-    if crate::ascii::eq_ci(trimmed, "normal") {
-        return Some(FontStyle::Normal);
-    }
-    if crate::ascii::eq_ci(trimmed, "italic") {
-        return Some(FontStyle::Italic);
+    if let Some(style) = parse_font_style_keyword(trimmed) {
+        return Some(style);
     }
     let rest = strip_prefix_ci(trimmed, "oblique")?;
     if rest.is_empty() {
@@ -554,17 +499,17 @@ pub(super) fn parse_outline_style(v: &str) -> Option<OutlineStyle> {
     }
     Some(OutlineStyle::Style(style))
 }
-enum_parser!(
-    parse_border_style,
-    BorderStyle,
-    [None, Hidden, Dotted, Dashed, Solid, Double, Groove, Ridge, Inset, Outset,]
-);
-enum_parser!(parse_visibility, Visibility, [Visible, Hidden, Collapse]);
-enum_parser!(
-    parse_flex_direction,
-    FlexDirection,
-    [Row, RowReverse, Column, ColumnReverse,]
-);
+pub(crate) fn parse_flex_wrap_keyword(v: &str) -> Option<FlexWrap> {
+    const KEYWORDS: &[(&str, FlexWrap)] = &[
+        ("nowrap", FlexWrap::NoWrap),
+        ("wrap", FlexWrap::Wrap),
+        ("wrap-reverse", FlexWrap::WrapReverse),
+        ("balance", FlexWrap::Balance),
+        ("wrap-reverse balance", FlexWrap::WrapReverseBalance),
+    ];
+    find_str(KEYWORDS, v.trim_ascii())
+}
+
 #[inline(never)]
 pub(super) fn parse_flex_wrap(v: &str) -> Option<FlexWrap> {
     let (mut wrap, mut reverse, mut balance, mut nowrap, mut count) =
@@ -677,9 +622,53 @@ pub(super) fn parse_container_name(v: &str) -> Option<Vec<String>> {
         .collect();
     let valid = names.iter().all(|name| {
         (is_valid_family_ident(name) || is_escaped_ident(name))
-            && !RESERVED.iter().any(|word| crate::ascii::eq_ci(name, word))
+            && !crate::ascii::eq_ci_any(name, &RESERVED)
     });
     (valid && !names.is_empty()).then_some(names)
+}
+
+const ALIGN_COMPILE_KEYWORDS: &[(&str, AlignValue)] = &[
+    ("normal", AlignValue::Normal),
+    ("auto", AlignValue::Auto),
+    ("baseline", AlignValue::Baseline),
+    ("last-baseline", AlignValue::LastBaseline),
+    ("stretch", AlignValue::Stretch),
+    ("start", AlignValue::Start),
+    ("end", AlignValue::End),
+    ("flex-start", AlignValue::FlexStart),
+    ("flex-end", AlignValue::FlexEnd),
+    ("self-start", AlignValue::SelfStart),
+    ("self-end", AlignValue::SelfEnd),
+    ("center", AlignValue::Center),
+    ("left", AlignValue::Left),
+    ("right", AlignValue::Right),
+    ("space-between", AlignValue::SpaceBetween),
+    ("space-around", AlignValue::SpaceAround),
+    ("space-evenly", AlignValue::SpaceEvenly),
+];
+const ALIGN_CONTENT_MASK: u32 = 0x1c9fd;
+const JUSTIFY_CONTENT_MASK: u32 = 0x1f9f1;
+const ALIGN_ITEMS_MASK: u32 = 0xffd;
+const ALIGN_SELF_MASK: u32 = 0xfff;
+const JUSTIFY_ITEMS_MASK: u32 = 0x3ffd;
+const JUSTIFY_SELF_MASK: u32 = 0x3fff;
+
+pub(crate) fn parse_align_compile(prop: PropertyId, v: &str) -> Option<AlignValue> {
+    use PropertyId::*;
+    let mask = match prop {
+        AlignContent => ALIGN_CONTENT_MASK,
+        AlignItems => ALIGN_ITEMS_MASK,
+        AlignSelf => ALIGN_SELF_MASK,
+        JustifyContent => JUSTIFY_CONTENT_MASK,
+        JustifyItems => JUSTIFY_ITEMS_MASK,
+        JustifySelf => JUSTIFY_SELF_MASK,
+        _ => return None,
+    };
+    let index = find_str_index(ALIGN_COMPILE_KEYWORDS, v.trim_ascii())?;
+    if mask & (1 << index) == 0 {
+        return None;
+    }
+    Some(ALIGN_COMPILE_KEYWORDS[index].1)
 }
 
 #[inline(never)]
@@ -742,7 +731,7 @@ fn parse_overflow_position(
     if words.next().is_some() {
         return None;
     }
-    if !crate::ascii::eq_ci(first, "safe") && !crate::ascii::eq_ci(first, "unsafe") {
+    if !crate::ascii::eq_ci_any(first, &["safe", "unsafe"]) {
         return None;
     }
     position(second, inline)
@@ -768,15 +757,12 @@ fn parse_content_align(trimmed: &str, inline: bool) -> Option<AlignValue> {
 }
 
 fn legacy_side(word: &str) -> Option<AlignValue> {
-    if crate::ascii::eq_ci(word, "left") {
-        Some(AlignValue::LegacyLeft)
-    } else if crate::ascii::eq_ci(word, "right") {
-        Some(AlignValue::LegacyRight)
-    } else if crate::ascii::eq_ci(word, "center") {
-        Some(AlignValue::LegacyCenter)
-    } else {
-        None
-    }
+    const SIDES: &[(&str, AlignValue)] = &[
+        ("left", AlignValue::LegacyLeft),
+        ("right", AlignValue::LegacyRight),
+        ("center", AlignValue::LegacyCenter),
+    ];
+    find_str(SIDES, word)
 }
 
 fn parse_legacy_position(trimmed: &str) -> Option<AlignValue> {
@@ -802,13 +788,11 @@ fn align_keyword(trimmed: &str) -> Option<AlignValue> {
     if let Some(found) = parse_align_baseline(trimmed) {
         return Some(found);
     }
-    if crate::ascii::eq_ci(trimmed, "normal") {
-        return Some(AlignValue::Normal);
-    }
-    if crate::ascii::eq_ci(trimmed, "stretch") {
-        return Some(AlignValue::Stretch);
-    }
-    None
+    const KEYWORDS: &[(&str, AlignValue)] = &[
+        ("normal", AlignValue::Normal),
+        ("stretch", AlignValue::Stretch),
+    ];
+    find_str(KEYWORDS, trimmed)
 }
 
 fn parse_item_placement(trimmed: &str, inline: bool) -> Option<AlignValue> {
@@ -836,46 +820,36 @@ fn parse_self_alignment(trimmed: &str, inline: bool) -> Option<AlignValue> {
 #[inline(never)]
 pub(super) fn parse_justify_items(v: &str) -> Option<AlignValue> {
     let trimmed = v.trim_ascii();
-    let words: Vec<&str> = trimmed.split_ascii_whitespace().collect();
-    match words.as_slice() {
-        [w] if crate::ascii::eq_ci(w, "legacy") => return Some(AlignValue::Legacy),
-        [a, b] if crate::ascii::eq_ci(a, "legacy") => return legacy_side(b),
-        [a, b] if crate::ascii::eq_ci(b, "legacy") => return legacy_side(a),
-        _ => {}
-    }
-    let is_safe = |w: &&str| crate::ascii::eq_ci(w, "safe") || crate::ascii::eq_ci(w, "unsafe");
-    match words.as_slice() {
-        [w, rest] if is_safe(w) => {
-            if crate::ascii::eq_ci(rest, "normal") || crate::ascii::eq_ci(rest, "stretch") {
-                return parse_justify_single(rest);
-            }
-            return parse_self_position(rest, true);
+    let mut words = trimmed.split_ascii_whitespace();
+    let first = words.next();
+    let second = words.next();
+    let extra = words.next().is_some();
+    if !extra {
+        match (first, second) {
+            (Some(w), None) if crate::ascii::eq_ci(w, "legacy") => return Some(AlignValue::Legacy),
+            (Some(a), Some(b)) if crate::ascii::eq_ci(a, "legacy") => return legacy_side(b),
+            (Some(a), Some(b)) if crate::ascii::eq_ci(b, "legacy") => return legacy_side(a),
+            _ => {}
         }
-        [w, ..] if is_safe(w) => return None,
-        _ => {}
+    }
+    if first.is_some_and(|w| crate::ascii::eq_ci_any(w, &["safe", "unsafe"])) {
+        let rest = second?;
+        if extra {
+            return None;
+        }
+        if crate::ascii::eq_ci_any(rest, &["normal", "stretch"]) {
+            return parse_justify_single(rest);
+        }
+        return parse_self_position(rest, true);
     }
     parse_justify_single(trimmed)
 }
 
 fn parse_justify_single(word: &str) -> Option<AlignValue> {
-    if let Some(found) = parse_align_baseline(word) {
-        return Some(found);
-    }
-    if crate::ascii::eq_ci(word, "normal") {
-        return Some(AlignValue::Normal);
-    }
-    if crate::ascii::eq_ci(word, "stretch") {
-        return Some(AlignValue::Stretch);
-    }
-    parse_self_position(word, true)
+    align_keyword(word).or_else(|| parse_self_position(word, true))
 }
-enum_parser!(parse_table_layout, TableLayoutMode, [Auto, Fixed]);
-enum_parser!(parse_border_collapse, BorderCollapse, [Separate, Collapse]);
-enum_parser!(parse_caption_side, CaptionSide, [Top, Bottom]);
-#[inline(never)]
-pub(super) fn parse_list_style_type(v: &str) -> Option<ListStyleType> {
-    let trimmed = v.trim_ascii();
-    let table: &[ListStyleType] = &[
+pub(crate) fn parse_list_style_keyword(v: &str) -> Option<ListStyleType> {
+    const TABLE: &[ListStyleType] = &[
         ListStyleType::None,
         ListStyleType::Disc,
         ListStyleType::Circle,
@@ -893,7 +867,13 @@ pub(super) fn parse_list_style_type(v: &str) -> Option<ListStyleType> {
         ListStyleType::DisclosureClosed,
         ListStyleType::Other,
     ];
-    if let Some(found) = find_ci(table, ListStyleType::as_str, trimmed) {
+    find_ci(TABLE, ListStyleType::as_str, v.trim_ascii())
+}
+
+#[inline(never)]
+pub(super) fn parse_list_style_type(v: &str) -> Option<ListStyleType> {
+    let trimmed = v.trim_ascii();
+    if let Some(found) = parse_list_style_keyword(trimmed) {
         return Some(found);
     }
     if crate::ascii::eq_ci(trimmed, "lower-latin") {
@@ -919,14 +899,6 @@ pub(super) fn parse_list_style_type(v: &str) -> Option<ListStyleType> {
         && parse_css_wide(trimmed).is_none();
     (quoted || ident).then_some(ListStyleType::Other)
 }
-enum_parser!(
-    parse_blend_mode,
-    BlendMode,
-    [
-        Normal, Multiply, Screen, Overlay, Darken, Lighten, ColorDodge, ColorBurn, HardLight,
-        SoftLight, Difference, Exclusion, Hue, Saturation, Color, Luminosity,
-    ]
-);
 
 const FONT_SIZE_KEYWORDS: &[(&str, f32)] = &[
     ("xx-small", 9.0),
@@ -981,6 +953,11 @@ fn parse_plain_number(text: &str) -> Option<f32> {
     num.is_finite().then_some(num)
 }
 
+pub(crate) fn font_weight_keyword(v: &str) -> Option<f32> {
+    const KEYWORDS: &[(&str, f32)] = &[("normal", 400.0), ("bold", 700.0)];
+    find_str(KEYWORDS, v.trim_ascii())
+}
+
 #[inline(never)]
 pub(super) fn parse_font_weight_ctx(
     v: &str,
@@ -988,9 +965,8 @@ pub(super) fn parse_font_weight_ctx(
     ctx: &EvalContext,
     limits: &StyleLimits,
 ) -> Option<f32> {
-    const KEYWORDS: &[(&str, f32)] = &[("normal", 400.0), ("bold", 700.0)];
     let trimmed = v.trim_ascii();
-    if let Some(weight) = find_str(KEYWORDS, trimmed) {
+    if let Some(weight) = font_weight_keyword(trimmed) {
         return Some(weight);
     }
     if crate::ascii::eq_ci(trimmed, "bolder") {
@@ -1029,7 +1005,7 @@ fn lighter_weight(parent: f32) -> f32 {
     }
 }
 
-fn generic_family(name: &str) -> Option<GenericFamily> {
+pub(crate) fn generic_family(name: &str) -> Option<GenericFamily> {
     const GENERICS: [GenericFamily; 6] = [
         GenericFamily::Serif,
         GenericFamily::SansSerif,
@@ -1332,12 +1308,14 @@ pub(super) fn parse_text_indent(
     if toks.is_empty() || toks.len() > 3 {
         return None;
     }
+    const FLAGS: &[(&str, u8)] = &[("hanging", 1), ("each-line", 2)];
     let (mut lp, mut flags) = (None, 0u8);
     for tok in toks {
-        if crate::ascii::eq_ci(tok, "hanging") && flags & 1 == 0 {
-            flags |= 1;
-        } else if crate::ascii::eq_ci(tok, "each-line") && flags & 2 == 0 {
-            flags |= 2;
+        if let Some(bit) = find_str(FLAGS, tok) {
+            if flags & bit != 0 {
+                return None;
+            }
+            flags |= bit;
         } else if lp.is_none() {
             lp = Some(parse_length_pct(
                 tok,
@@ -1363,23 +1341,24 @@ pub(super) fn parse_length_pct_auto(
 ) -> Option<LengthPctAuto> {
     let trimmed = v.trim_ascii();
     let sizing = is_sizing_prop(prop);
-    let is_none = crate::ascii::eq_ci(trimmed, "none");
-    let keyword =
-        if crate::ascii::eq_ci(trimmed, "auto") || (is_none && allows_none_length_auto(prop)) {
-            Some(LengthPctAuto::Auto)
-        } else if crate::ascii::eq_ci(trimmed, "min-content") && sizing {
-            Some(LengthPctAuto::MinContent)
-        } else if crate::ascii::eq_ci(trimmed, "max-content") && sizing {
-            Some(LengthPctAuto::MaxContent)
-        } else if crate::ascii::eq_ci(trimmed, "fit-content") && sizing {
-            Some(LengthPctAuto::FitContent)
-        } else if crate::ascii::eq_ci(trimmed, "stretch") && sizing {
-            Some(LengthPctAuto::Stretch)
-        } else if crate::ascii::eq_ci(trimmed, "content") && prop == PropertyId::FlexBasis {
-            Some(LengthPctAuto::Content)
-        } else {
-            None
-        };
+    let mut keyword = None;
+    if crate::ascii::eq_ci(trimmed, "auto")
+        || (crate::ascii::eq_ci(trimmed, "none") && allows_none_length_auto(prop))
+    {
+        keyword = Some(LengthPctAuto::Auto);
+    } else if sizing {
+        const SIZING: &[(&str, LengthPctAuto)] = &[
+            ("min-content", LengthPctAuto::MinContent),
+            ("max-content", LengthPctAuto::MaxContent),
+            ("fit-content", LengthPctAuto::FitContent),
+            ("stretch", LengthPctAuto::Stretch),
+        ];
+        keyword = find_str(SIZING, trimmed);
+    }
+    if keyword.is_none() && prop == PropertyId::FlexBasis && crate::ascii::eq_ci(trimmed, "content")
+    {
+        keyword = Some(LengthPctAuto::Content);
+    }
     if let Some(value) = keyword {
         return Some(value);
     }
@@ -1437,11 +1416,15 @@ pub(super) fn parse_integer(v: &str, ctx: &EvalContext, limits: &StyleLimits) ->
     Some(rounded.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
 }
 
+pub(crate) fn border_width_keyword(v: &str) -> Option<f32> {
+    const KEYWORDS: &[(&str, f32)] = &[("thin", 1.0), ("medium", 3.0), ("thick", 5.0)];
+    find_str(KEYWORDS, v.trim_ascii())
+}
+
 #[inline(never)]
 pub(super) fn parse_border_width(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<f32> {
-    const KEYWORDS: &[(&str, f32)] = &[("thin", 1.0), ("medium", 3.0), ("thick", 5.0)];
     let trimmed = v.trim_ascii();
-    if let Some(width) = find_str(KEYWORDS, trimmed) {
+    if let Some(width) = border_width_keyword(trimmed) {
         return Some(width);
     }
     parse_px_non_neg(trimmed, ctx, limits)

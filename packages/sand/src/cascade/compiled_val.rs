@@ -13,7 +13,7 @@ use crate::computed::{
     ListStyleType, LineBreakMode, OverflowMode, OverflowWrap, PositionKind, Rgba8, TableLayoutMode,
     TextAlign, TextOrientation, TextWrapStyle, Visibility, WhiteSpaceMode, WordBreak, WritingMode,
 };
-use crate::cascade::apply::parse::{allows_negative_length, allows_none_length_auto};
+use crate::cascade::apply::parse::{self, allows_negative_length, allows_none_length_auto};
 use crate::properties::{parse_css_wide, property_meta, CssWideKeyword, PropertyId, ValueGrammar};
 
 /// Compact pre-parsed declaration value. Anything complex stays [`CompiledValue::Raw`].
@@ -69,161 +69,51 @@ pub enum CompiledValue {
     GridAutoFlow(GridAutoFlow),
 }
 
-// Keyword tables drive both lookup and the property mapping; custom syntax
-// keeps rustfmt from exploding each table into one line per variant.
-macro_rules! keyword_props {
-    ($(($($prop:pat_param)|+) $ty:ident, $variant:ident, $table:ident : $($kw:ident)* ;)*) => {
-        $(
-            const $table: &[(&str, $ty)] = &[$(
-                (crate::computed::$ty::$kw.as_str(), crate::computed::$ty::$kw)
-            ),*];
-        )*
-        #[cold]
-        #[inline(never)]
-        fn compile_keyword_table(prop: PropertyId, lower: &str) -> CompiledValue {
-            use PropertyId::*;
-            let found = match prop {
-                $($($prop)|+ => lookup_keyword(lower, $table)
-                    .map(CompiledValue::$variant),)*
-                _ => None,
-            };
-            found.unwrap_or(CompiledValue::Raw)
-        }
+// Keyword lists live in parse.rs; this table maps each property to its parser
+// so compiled values and longhand_accepts share one source of truth.
+#[cold]
+#[inline(never)]
+fn compile_keyword_table(prop: PropertyId, text: &str) -> CompiledValue {
+    use PropertyId::*;
+    let found = match prop {
+        Display => parse::parse_display_keyword(text).map(CompiledValue::Display),
+        Position => parse::parse_position(text).map(CompiledValue::Position),
+        Float => parse::parse_float_physical(text).map(CompiledValue::Float),
+        Clear => parse::parse_clear_physical(text).map(CompiledValue::Clear),
+        BoxSizing => parse::parse_box_sizing(text).map(CompiledValue::BoxSizing),
+        WritingMode => parse::parse_writing_mode(text).map(CompiledValue::WritingMode),
+        TextOrientation => parse::parse_text_orientation(text).map(CompiledValue::TextOrientation),
+        Direction => parse::parse_direction(text).map(CompiledValue::Direction),
+        OverflowX | OverflowY => parse::parse_overflow(text).map(CompiledValue::Overflow),
+        TextAlign => parse::parse_text_align_keyword(text).map(CompiledValue::TextAlign),
+        TextWrapStyle => parse::parse_text_wrap(text).map(CompiledValue::TextWrap),
+        WordBreak => parse::parse_word_break(text).map(CompiledValue::WordBreak),
+        OverflowWrap => parse::parse_overflow_wrap(text).map(CompiledValue::OverflowWrap),
+        LineBreak => parse::parse_line_break(text).map(CompiledValue::LineBreak),
+        FontStyle => parse::parse_font_style_keyword(text).map(CompiledValue::FontStyle),
+        BorderBlockEndStyle
+        | BorderBlockStartStyle
+        | BorderBottomStyle
+        | BorderInlineEndStyle
+        | BorderInlineStartStyle
+        | BorderLeftStyle
+        | BorderRightStyle
+        | BorderTopStyle
+        | OutlineStyle => parse::parse_border_style(text).map(CompiledValue::BorderStyle),
+        Visibility => parse::parse_visibility(text).map(CompiledValue::Visibility),
+        MixBlendMode => parse::parse_blend_mode(text).map(CompiledValue::BlendMode),
+        FlexDirection => parse::parse_flex_direction(text).map(CompiledValue::FlexDirection),
+        FlexWrap => parse::parse_flex_wrap_keyword(text).map(CompiledValue::FlexWrap),
+        TableLayout => parse::parse_table_layout(text).map(CompiledValue::TableLayout),
+        BorderCollapse => parse::parse_border_collapse(text).map(CompiledValue::BorderCollapse),
+        CaptionSide => parse::parse_caption_side(text).map(CompiledValue::CaptionSide),
+        ListStyleType => parse::parse_list_style_keyword(text).map(CompiledValue::ListStyle),
+        FontFamily => parse::generic_family(text).map(CompiledValue::FontFamily),
+        _ => None,
     };
+    found.unwrap_or(CompiledValue::Raw)
 }
 
-keyword_props! {
-    (Display) DisplayMode, Display, DISPLAY_KEYWORDS: None Contents Block Inline InlineBlock Flex
-        InlineFlex Grid InlineGrid Table InlineTable TableRowGroup TableHeaderGroup
-        TableFooterGroup TableRow TableCell TableColumn TableColumnGroup TableCaption ListItem
-        FlowRoot Ruby BlockRuby RubyBase RubyBaseContainer RubyText RubyTextContainer;
-    (Position) PositionKind, Position, POSITION_KEYWORDS: Static Relative Absolute Fixed Sticky;
-    (Float) FloatSide, Float, FLOAT_KEYWORDS: None Left Right;
-    (Clear) ClearSide, Clear, CLEAR_KEYWORDS: None Left Right Both;
-    (BoxSizing) BoxSizing, BoxSizing, BOX_SIZING_KEYWORDS: ContentBox BorderBox;
-    (WritingMode) WritingMode, WritingMode, WRITING_MODE_KEYWORDS: HorizontalTb VerticalRl
-        VerticalLr SidewaysRl SidewaysLr;
-    (TextOrientation) TextOrientation, TextOrientation, TEXT_ORIENTATION_KEYWORDS: Mixed Upright
-        Sideways;
-    (Direction) Direction, Direction, DIRECTION_KEYWORDS: Ltr Rtl;
-    (OverflowX | OverflowY) OverflowMode, Overflow, OVERFLOW_KEYWORDS: Visible Hidden Clip Scroll
-        Auto;
-    (TextAlign) TextAlign, TextAlign, TEXT_ALIGN_KEYWORDS: Start End Left Right Center Justify;
-    (TextWrapStyle) TextWrapStyle, TextWrap, TEXT_WRAP_KEYWORDS: Auto Stable Balance Pretty;
-    (WordBreak) WordBreak, WordBreak, WORD_BREAK_KEYWORDS: Normal BreakAll KeepAll BreakWord;
-    (OverflowWrap) OverflowWrap, OverflowWrap, OVERFLOW_WRAP_KEYWORDS: Normal BreakWord Anywhere;
-    (LineBreak) LineBreakMode, LineBreak, LINE_BREAK_KEYWORDS: Auto Loose Normal Strict Anywhere;
-    (FontStyle) FontStyle, FontStyle, FONT_STYLE_KEYWORDS: Normal Italic Oblique;
-    (BorderBlockEndStyle | BorderBlockStartStyle | BorderBottomStyle | BorderInlineEndStyle
-        | BorderInlineStartStyle | BorderLeftStyle | BorderRightStyle | BorderTopStyle
-        | OutlineStyle) BorderStyle, BorderStyle, BORDER_STYLE_KEYWORDS: None Hidden Dotted Dashed
-        Solid Double Groove Ridge Inset Outset;
-    (Visibility) Visibility, Visibility, VISIBILITY_KEYWORDS: Visible Hidden Collapse;
-    (MixBlendMode) BlendMode, BlendMode, BLEND_MODE_KEYWORDS: Normal Multiply Screen Overlay
-        Darken Lighten ColorDodge ColorBurn HardLight SoftLight Difference Exclusion Hue
-        Saturation Color Luminosity;
-    (FlexDirection) FlexDirection, FlexDirection, FLEX_DIRECTION_KEYWORDS: Row RowReverse Column
-        ColumnReverse;
-    (FlexWrap) FlexWrap, FlexWrap, FLEX_WRAP_KEYWORDS: NoWrap Wrap WrapReverse Balance WrapReverseBalance;
-    (TableLayout) TableLayoutMode, TableLayout, TABLE_LAYOUT_KEYWORDS: Auto Fixed;
-    (BorderCollapse) BorderCollapse, BorderCollapse, BORDER_COLLAPSE_KEYWORDS: Separate Collapse;
-    (CaptionSide) CaptionSide, CaptionSide, CAPTION_SIDE_KEYWORDS: Top Bottom;
-    (ListStyleType) ListStyleType, ListStyle, LIST_STYLE_KEYWORDS: None Disc Circle Square Decimal
-        DecimalLeadingZero LowerRoman UpperRoman LowerAlpha UpperAlpha LowerGreek Armenian
-        Georgian DisclosureOpen DisclosureClosed Other;
-    (FontFamily) GenericFamily, FontFamily, FONT_FAMILY_KEYWORDS: Serif SansSerif Monospace
-        Cursive Fantasy SystemUi;
-}
-
-// Strict subsets of each property's single-keyword parser results, so compiling
-// a keyword never changes longhand_accepts or @supports. JustifyItems omits
-// "legacy" because apply.rs resolves it from the parent box.
-const ALIGN_CONTENT_KEYWORDS: &[(&str, AlignValue)] = &[
-    ("normal", AlignValue::Normal),
-    ("baseline", AlignValue::Baseline),
-    ("last-baseline", AlignValue::LastBaseline),
-    ("stretch", AlignValue::Stretch),
-    ("space-between", AlignValue::SpaceBetween),
-    ("space-around", AlignValue::SpaceAround),
-    ("space-evenly", AlignValue::SpaceEvenly),
-    ("start", AlignValue::Start),
-    ("end", AlignValue::End),
-    ("flex-start", AlignValue::FlexStart),
-    ("flex-end", AlignValue::FlexEnd),
-    ("center", AlignValue::Center),
-];
-const JUSTIFY_CONTENT_KEYWORDS: &[(&str, AlignValue)] = &[
-    ("normal", AlignValue::Normal),
-    ("stretch", AlignValue::Stretch),
-    ("space-between", AlignValue::SpaceBetween),
-    ("space-around", AlignValue::SpaceAround),
-    ("space-evenly", AlignValue::SpaceEvenly),
-    ("start", AlignValue::Start),
-    ("end", AlignValue::End),
-    ("flex-start", AlignValue::FlexStart),
-    ("flex-end", AlignValue::FlexEnd),
-    ("center", AlignValue::Center),
-    ("left", AlignValue::Left),
-    ("right", AlignValue::Right),
-];
-const ALIGN_ITEMS_KEYWORDS: &[(&str, AlignValue)] = &[
-    ("baseline", AlignValue::Baseline),
-    ("last-baseline", AlignValue::LastBaseline),
-    ("normal", AlignValue::Normal),
-    ("stretch", AlignValue::Stretch),
-    ("start", AlignValue::Start),
-    ("end", AlignValue::End),
-    ("flex-start", AlignValue::FlexStart),
-    ("flex-end", AlignValue::FlexEnd),
-    ("center", AlignValue::Center),
-    ("self-start", AlignValue::SelfStart),
-    ("self-end", AlignValue::SelfEnd),
-];
-const ALIGN_SELF_KEYWORDS: &[(&str, AlignValue)] = &[
-    ("baseline", AlignValue::Baseline),
-    ("last-baseline", AlignValue::LastBaseline),
-    ("normal", AlignValue::Normal),
-    ("stretch", AlignValue::Stretch),
-    ("auto", AlignValue::Auto),
-    ("start", AlignValue::Start),
-    ("end", AlignValue::End),
-    ("flex-start", AlignValue::FlexStart),
-    ("flex-end", AlignValue::FlexEnd),
-    ("center", AlignValue::Center),
-    ("self-start", AlignValue::SelfStart),
-    ("self-end", AlignValue::SelfEnd),
-];
-const JUSTIFY_ITEMS_KEYWORDS: &[(&str, AlignValue)] = &[
-    ("baseline", AlignValue::Baseline),
-    ("last-baseline", AlignValue::LastBaseline),
-    ("normal", AlignValue::Normal),
-    ("stretch", AlignValue::Stretch),
-    ("start", AlignValue::Start),
-    ("end", AlignValue::End),
-    ("flex-start", AlignValue::FlexStart),
-    ("flex-end", AlignValue::FlexEnd),
-    ("center", AlignValue::Center),
-    ("left", AlignValue::Left),
-    ("right", AlignValue::Right),
-    ("self-start", AlignValue::SelfStart),
-    ("self-end", AlignValue::SelfEnd),
-];
-const JUSTIFY_SELF_KEYWORDS: &[(&str, AlignValue)] = &[
-    ("baseline", AlignValue::Baseline),
-    ("last-baseline", AlignValue::LastBaseline),
-    ("normal", AlignValue::Normal),
-    ("stretch", AlignValue::Stretch),
-    ("auto", AlignValue::Auto),
-    ("start", AlignValue::Start),
-    ("end", AlignValue::End),
-    ("flex-start", AlignValue::FlexStart),
-    ("flex-end", AlignValue::FlexEnd),
-    ("center", AlignValue::Center),
-    ("left", AlignValue::Left),
-    ("right", AlignValue::Right),
-    ("self-start", AlignValue::SelfStart),
-    ("self-end", AlignValue::SelfEnd),
-];
 fn has_ascii_upper(bytes: &[u8]) -> bool {
     bytes.iter().any(u8::is_ascii_uppercase)
 }
@@ -456,11 +346,8 @@ fn compile_positive_int_or_calc(text: &str, max: u32) -> CompiledValue {
 }
 
 fn compile_font_weight(text: &str) -> CompiledValue {
-    if crate::ascii::eq_ci(text, "normal") {
-        return CompiledValue::Int(400);
-    }
-    if crate::ascii::eq_ci(text, "bold") {
-        return CompiledValue::Int(700);
+    if let Some(weight) = parse::font_weight_keyword(text) {
+        return CompiledValue::Int(weight as i32);
     }
     parse_finite_f32(text)
         .filter(|value| (1.0..=1000.0).contains(value))
@@ -497,11 +384,8 @@ fn compile_length(prop: PropertyId, lower: &str, grammar: ValueGrammar) -> Compi
         }
     }
     if grammar == ValueGrammar::BorderWidth {
-        match lower {
-            "thin" => return CompiledValue::Px(1.0),
-            "medium" => return CompiledValue::Px(3.0),
-            "thick" => return CompiledValue::Px(5.0),
-            _ => {}
+        if let Some(width) = parse::border_width_keyword(lower) {
+            return CompiledValue::Px(width);
         }
     }
     if prop == PropertyId::LineHeight {
@@ -584,30 +468,11 @@ fn parse_simple_length(text: &str) -> Option<CompiledValue> {
     })
 }
 
-fn lookup_keyword<T: Copy>(text: &str, table: &[(&str, T)]) -> Option<T> {
-    table
-        .iter()
-        .find(|(name, _)| crate::ascii::eq_ci(name, text))
-        .map(|(_, value)| *value)
-}
-
-fn align_keyword_table(prop: PropertyId) -> Option<&'static [(&'static str, AlignValue)]> {
-    use PropertyId::*;
-    match prop {
-        AlignContent => Some(ALIGN_CONTENT_KEYWORDS),
-        AlignItems => Some(ALIGN_ITEMS_KEYWORDS),
-        AlignSelf => Some(ALIGN_SELF_KEYWORDS),
-        JustifyContent => Some(JUSTIFY_CONTENT_KEYWORDS),
-        JustifyItems => Some(JUSTIFY_ITEMS_KEYWORDS),
-        JustifySelf => Some(JUSTIFY_SELF_KEYWORDS),
-        _ => None,
-    }
-}
 #[cold]
 #[inline(never)]
 fn compile_keyword(prop: PropertyId, text: &str) -> CompiledValue {
-    if let Some(table) = align_keyword_table(prop) {
-        return lookup_keyword(text, table).map_or(CompiledValue::Raw, CompiledValue::Align);
+    if let Some(align) = parse::parse_align_compile(prop, text) {
+        return CompiledValue::Align(align);
     }
     if prop == PropertyId::GridAutoFlow {
         return grid::parse_grid_auto_flow(text)
