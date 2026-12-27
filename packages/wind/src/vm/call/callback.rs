@@ -252,9 +252,26 @@ fn charge_order_work(vm: &mut Vm) -> Result<(), JsError> {
 #[inline(always)]
 fn run(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
     let roots = vm.heap.roots.len();
-    let result = vm.run_top_frame(host);
+    let result = run_invoked_frame(vm, host);
     vm.heap.roots.truncate(roots);
     result
+}
+
+/// Runs the top invoke frame to completion under the caller's active-frame guard.
+/// Avoids saving and restoring active-frame cells on every callback iteration.
+#[inline(always)]
+fn run_invoked_frame(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
+    vm.safe_point(host);
+    loop {
+        let RunStep::Return(value) = vm.run_bytecode_unguarded(host) else {
+            continue;
+        };
+        if vm.pending_error.is_some() || vm.pending_throw.is_some() {
+            return Err(vm.take_failure(host));
+        }
+        vm.clear_pending_thrown();
+        return Ok(value);
+    }
 }
 
 type CallbackBody<'a> =
@@ -283,7 +300,7 @@ pub(crate) fn with_callback_dyn(
             direct,
         };
         driver::guarded_loop(vm, host, entered, Some(base), |vm, host, _| {
-            body(vm, host, &callback)
+            super::super::slot::with_active_frame_guard(|| body(vm, host, &callback))
         })
     })
 }
@@ -694,7 +711,7 @@ pub(crate) fn collect_js_iterator(
         }
         vm.clear_pending_thrown();
         driver::guarded_loop(vm, host, true, None, |vm, host, _| {
-            collect_js_loop(vm, host, &direct, out)
+            super::super::slot::with_active_frame_guard(|| collect_js_loop(vm, host, &direct, out))
         })
         .map(|()| true)
     })

@@ -264,6 +264,30 @@ pub(super) fn array_like_undef(
         .then_some(Value::UNDEFINED)
 }
 
+/// Collects a plain built-in iterable inside the `Array.from` shortcut without falling
+/// through `call_native_slow`. Returns `EMPTY` so JS iterators and array-likes fall back.
+#[inline(always)]
+fn collect_array_from(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    items: Value,
+    instr_pc: u32,
+    resume_pc: u32,
+) -> u64 {
+    if let Some(caller) = vm.frames.last_mut() {
+        caller.set_pc(resume_pc);
+    }
+    let base = vm.enter_roots();
+    vm.root_temp(items);
+    let collected = crate::vm::collect_plain(vm, host, items);
+    vm.exit_roots(base);
+    match collected {
+        Ok(Some(array)) => array.to_bits(),
+        Ok(None) => Value::EMPTY.to_bits(),
+        Err(error) => Packed::from_call(fail_call(vm, instr_pc, error)).to_bits(),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(super) fn start_array_from(
@@ -275,25 +299,33 @@ pub(super) fn start_array_from(
     instr_pc: u32,
     resume_pc: u32,
 ) -> u64 {
+    if argc == 0 {
+        return Value::EMPTY.to_bits();
+    }
+    let this_ctor = vm.regs[window + 1];
+    if this_ctor.as_object() != vm.intrinsics.array_ctor {
+        return Value::EMPTY.to_bits();
+    }
+    let items = vm.regs[window + 2];
+    if argc == 1 || vm.regs[window + 3].is_undefined() {
+        if items.is_nullish() {
+            return Value::EMPTY.to_bits();
+        }
+        return collect_array_from(vm, host, items, instr_pc, resume_pc);
+    }
     let Some(frame) = vm.frames.last() else {
         return Value::EMPTY.to_bits();
     };
     let depth = frame.call_depth(MAX_CALL_DEPTH);
-    if argc < 2 || vm.frames.len() >= depth || usize::from(a) + STATE > usize::from(WIDE_SLOT_BASE)
-    {
+    if vm.frames.len() >= depth || usize::from(a) + STATE > usize::from(WIDE_SLOT_BASE) {
         return Value::EMPTY.to_bits();
     }
-    let this_ctor = vm.regs[window + 1];
-    let items = vm.regs[window + 2];
     let callback = vm.regs[window + 3];
     let this_arg = if argc >= 3 {
         vm.regs[window + 4]
     } else {
         Value::UNDEFINED
     };
-    if this_ctor.as_object() != vm.intrinsics.array_ctor {
-        return Value::EMPTY.to_bits();
-    }
     let Some(callback_id) = callback.as_object() else {
         return Value::EMPTY.to_bits();
     };
@@ -307,6 +339,17 @@ pub(super) fn start_array_from(
         return Value::EMPTY.to_bits();
     };
     let header = vm.heap.header(items_id);
+    if header.kind == ObjectKind::Set && crate::vm::is_plain_set(vm, items_id) {
+        if let Some(caller) = vm.frames.last_mut() {
+            caller.set_pc(resume_pc);
+        }
+        return match crate::builtins::array::from::from_plain_set_mapped(
+            vm, host, items, items_id, callback, this_arg,
+        ) {
+            Ok(array) => array.to_bits(),
+            Err(error) => Packed::from_call(fail_call(vm, instr_pc, error)).to_bits(),
+        };
+    }
     if header.kind != ObjectKind::Ordinary
         || !header.shape.is_dynamic()
         || header.elements.is_some()

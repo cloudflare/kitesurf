@@ -7,7 +7,7 @@
 pub(crate) mod concat;
 mod extra;
 mod format;
-mod from;
+pub(crate) mod from;
 mod cold_prelude;
 mod generic;
 mod iter_slots;
