@@ -241,7 +241,8 @@ pub(super) fn add_roots(heap: &mut Heap, work: &mut Work, extra_roots: &[Value])
     let symbols = &heap.symbols;
     for raw in symbols.candidates(work.full) {
         let id = SymbolId(raw + SymbolId::WELL_KNOWN_COUNT - 1);
-        if symbols.get_raw(raw).is_some_and(|symbol| symbol.pinned) {
+        if symbols.get_raw(raw).is_some_and(|symbol| symbol.pinned) || heap.shapes.names_symbol(id)
+        {
             work.value(Value::from_symbol(id));
         }
     }

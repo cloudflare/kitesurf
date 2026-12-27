@@ -141,7 +141,7 @@ fn symbol_computed_keys_keep_shapes_past_the_string_limit() {
     for index in 0..20u32 {
         parent = table.transition(parent, atom(index), flags);
     }
-    let symbol = Atom::from_symbol(SymbolId(0));
+    let symbol = Atom::from_symbol(SymbolId(100));
     assert!(table.expects_computed(parent, symbol));
     let with_symbol = table.transition_computed(parent, symbol);
     assert!(with_symbol.is_dynamic());
@@ -149,29 +149,51 @@ fn symbol_computed_keys_keep_shapes_past_the_string_limit() {
     assert!(!table.expects_computed(parent, string));
     assert_eq!(table.transition_computed(parent, string), ShapeId::DICT);
     for index in 0..MAX_COMPUTED_BRANCHES - 1 {
-        let name = Atom::from_symbol(SymbolId(0x4000_0000 | (200 + u32::from(index))));
+        let name = Atom::from_symbol(SymbolId(200 + u32::from(index)));
         assert!(table.transition_computed(parent, name).is_dynamic());
     }
-    let last = Atom::from_symbol(SymbolId(
-        0x4000_0000 | (200 + u32::from(MAX_COMPUTED_BRANCHES - 1)),
-    ));
+    let last = Atom::from_symbol(SymbolId(200 + u32::from(MAX_COMPUTED_BRANCHES - 1)));
     assert_eq!(table.transition_computed(parent, last), ShapeId::DICT);
 }
 
 #[test]
-fn local_symbol_keys_never_grow_the_shape_table() {
+fn local_symbol_shapes_are_bounded_by_max_shape_symbols() {
     let mut table = ShapeTable::new();
     let flags = PropertyFlags::DEFAULT;
     let parent = table.transition(ShapeId::EMPTY, atom(1), flags);
-    let local = Atom::from_symbol(SymbolId(100));
-    let before = table.len();
-    assert!(!table.admit_computed(parent, local));
+    for i in 0..MAX_SHAPE_SYMBOLS as u32 {
+        let sym = Atom::from_symbol(SymbolId(100 + i));
+        let next = table.transition(ShapeId::EMPTY, sym, flags);
+        assert!(next.is_dynamic());
+        assert!(table.names_symbol(SymbolId(100 + i)));
+    }
+    assert_eq!(table.symbol_count(), MAX_SHAPE_SYMBOLS);
+    let extra_id = SymbolId(100 + MAX_SHAPE_SYMBOLS as u32);
+    let extra = Atom::from_symbol(extra_id);
+    let len_before = table.len();
+    assert!(!table.expects_computed(parent, extra));
+    assert!(!table.admit_computed(parent, extra));
+    assert_eq!(table.transition(parent, extra, flags), ShapeId::DICT);
+    assert_eq!(table.transition_named(parent, extra, flags), ShapeId::DICT);
     assert_eq!(
-        table.transition_bounded(parent, local, flags),
+        table.transition_bounded(parent, extra, flags),
         ShapeId::DICT
     );
-    assert_eq!(table.transition_computed(parent, local), ShapeId::DICT);
-    assert_eq!(table.len(), before);
+    assert_eq!(table.transition_computed(parent, extra), ShapeId::DICT);
+    table.prepare_with(parent, extra, flags);
+    assert_eq!(table.len(), len_before);
+    assert!(!table.names_symbol(extra_id));
+    let first_id = SymbolId(100);
+    let first = Atom::from_symbol(first_id);
+    assert!(table.expects_computed(parent, first));
+    assert!(table.admit_computed(parent, first));
+    let reused = table.transition_computed(parent, first);
+    assert!(reused.is_dynamic());
+    assert_eq!(table.transition(parent, first, flags), reused);
+    assert_eq!(table.symbol_count(), MAX_SHAPE_SYMBOLS);
+    assert!(
+        table.held_bytes() >= table.symbols.capacity() * (core::mem::size_of::<SymbolId>() + 1)
+    );
 }
 
 #[test]

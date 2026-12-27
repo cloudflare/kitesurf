@@ -5,7 +5,7 @@
 //! Hidden classes in a transition tree, and the epochs that tell when a prototype changed.
 //! Objects that no shape can describe keep their properties in a dictionary.
 
-use hashbrown::HashMap;
+use hashbrown::{HashMap, HashSet};
 use rustc_hash::FxBuildHasher;
 use smallvec::SmallVec;
 
@@ -57,6 +57,9 @@ pub(crate) const MAX_NAMED_SHAPE_PROPS: u16 = 512;
 /// Total number of shapes one table holds, including reserved ones. New shapes past this limit
 /// fall back to dictionaries; builtin installation uses the unbounded path.
 pub const MAX_TOTAL_SHAPES: usize = 32_768;
+/// Maximum distinct collectable local symbols rooted by shapes before falling back to `DICT`.
+/// Bounds permanent symbol retention while keeping common library keys shaped.
+pub(crate) const MAX_SHAPE_SYMBOLS: usize = 1024;
 /// Number of properties from which a new computed key suggests a map. Sharing a shape is then
 /// unlikely, and named writes to a few properties still want one.
 const MAX_COMPUTED_SHAPE_PROPS: u16 = 16;
@@ -146,6 +149,9 @@ pub struct ShapeTable {
     /// Two-bit property bloom per shape, parallel to `hot`; empty for reserved shapes.
     key_bloom: Vec<u64>,
     names: Vec<HashMap<Atom, PropSlot, FxBuildHasher>>,
+    /// Local symbols that name a property in any shape, kept rooted for the collector.
+    /// Capped at `MAX_SHAPE_SYMBOLS` so unbounded local symbol keys spill to dictionaries.
+    symbols: HashSet<SymbolId, FxBuildHasher>,
     proto_epochs: [u32; PROTO_EPOCH_BUCKETS],
     global_proto_epoch: u64,
     proto_write_epoch: u32,
@@ -158,9 +164,8 @@ pub struct ShapeTable {
     pending_next: u8,
 }
 
-/// The symbol a property is named by, if the collector could free it. Shapes never cache these
-/// keys: a shape lives forever, and another symbol with the id of a freed one would find its
-/// property. Properties named by them live in a dictionary, which traces its symbol keys.
+/// The symbol a property is named by, if the collector could free it.
+/// Shapes root up to `MAX_SHAPE_SYMBOLS` of these; any further ones live in dictionaries.
 pub(crate) fn collectable_symbol(name: Atom) -> Option<SymbolId> {
     name.symbol_id()
         .filter(|id| id.is_gc_managed() && !crate::vm::is_private_atom(name))
@@ -188,6 +193,7 @@ impl ShapeTable {
             cold,
             key_bloom,
             names: Vec::new(),
+            symbols: HashSet::default(),
             proto_epochs: [0; PROTO_EPOCH_BUCKETS],
             global_proto_epoch: 0,
             proto_write_epoch: 0,
@@ -287,7 +293,16 @@ impl ShapeTable {
             + self.cold.capacity().saturating_sub(reserved) * COLD_SLOT
             + self.key_bloom.capacity().saturating_sub(reserved) * BLOOM_SLOT;
         let name_map = core::mem::size_of::<HashMap<Atom, PropSlot, FxBuildHasher>>();
-        shapes + self.names.capacity() * name_map + self.extra_bytes
+        shapes
+            + self.names.capacity() * name_map
+            + self.symbols.capacity() * (core::mem::size_of::<SymbolId>() + 1)
+            + self.extra_bytes
+    }
+
+    /// Whether `id` names a property in any shape, which makes it a root for the collector.
+    /// Kept bounded by `MAX_SHAPE_SYMBOLS` so extra local symbols are collected normally.
+    pub(crate) fn names_symbol(&self, id: SymbolId) -> bool {
+        self.symbols.contains(&id)
     }
 
     /// Visits every atom referenced by the shape tree.
@@ -450,7 +465,7 @@ impl ShapeTable {
 
     /// Adds `atom` to `parent`, reusing an existing transition when possible.
     pub fn transition(&mut self, parent: ShapeId, atom: Atom, flags: PropertyFlags) -> ShapeId {
-        if collectable_symbol(atom).is_some() {
+        if !self.symbol_allowed_in_shape(atom) {
             return ShapeId::DICT;
         }
         if matches!(
@@ -478,7 +493,7 @@ impl ShapeTable {
     /// The same for a name that gets other attributes.
     /// Those of private members are not the usual ones.
     pub(crate) fn prepare_with(&mut self, parent: ShapeId, atom: Atom, flags: PropertyFlags) {
-        if collectable_symbol(atom).is_some() {
+        if !self.symbol_allowed_in_shape(atom) {
             return;
         }
         if parent.is_reserved() && parent != ShapeId::EMPTY && parent != ShapeId::DENSE_ARRAY {
@@ -502,7 +517,7 @@ impl ShapeTable {
         atom: Atom,
         flags: PropertyFlags,
     ) -> ShapeId {
-        if collectable_symbol(atom).is_some() {
+        if !self.symbol_allowed_in_shape(atom) {
             return ShapeId::DICT;
         }
         if let Some(next) = self.find_transition(parent, atom, flags) {
@@ -532,7 +547,7 @@ impl ShapeTable {
     /// Whether an object with `shape` that gets the computed key `atom` should keep a shape. It
     /// does when it is small, and when another object took the same way before.
     pub(crate) fn expects_computed(&self, shape: ShapeId, atom: Atom) -> bool {
-        if collectable_symbol(atom).is_some() {
+        if !self.symbol_allowed_in_shape(atom) {
             return false;
         }
         self.shape(shape)
@@ -546,7 +561,7 @@ impl ShapeTable {
     /// Like `transition` for a computed key that `parent` does not have. It returns `DICT` for an
     /// object that seems to be a map, so that not every key of it gets a shape.
     pub(crate) fn transition_computed(&mut self, parent: ShapeId, atom: Atom) -> ShapeId {
-        if collectable_symbol(atom).is_some() {
+        if !self.symbol_allowed_in_shape(atom) {
             return ShapeId::DICT;
         }
         let flags = PropertyFlags::DEFAULT;
@@ -582,7 +597,7 @@ impl ShapeTable {
         atom: Atom,
         flags: PropertyFlags,
     ) -> ShapeId {
-        if collectable_symbol(atom).is_some() {
+        if !self.symbol_allowed_in_shape(atom) {
             return ShapeId::DICT;
         }
         if let Some(next) = self.find_transition(parent, atom, flags) {
@@ -724,7 +739,7 @@ impl ShapeTable {
         atom: Atom,
         flags: PropertyFlags,
     ) -> ShapeId {
-        if collectable_symbol(atom).is_some() {
+        if !self.symbol_allowed_in_shape(atom) {
             return ShapeId::DICT;
         }
         let prop_count = offset + 1;
@@ -784,6 +799,7 @@ impl ShapeTable {
         self.key_bloom.push(parent_bloom | atom_bloom_mask(atom));
         self.extra_bytes += extra;
         self.record_transition(parent, atom, flags, id);
+        self.symbols.extend(collectable_symbol(atom));
         // Nothing inherits a private member, so no cached read depends on one.
         // Classes would otherwise empty all caches when their first instance appears.
         if flags.invalidates_prototype_ic() && !crate::vm::is_private_atom(atom) {
