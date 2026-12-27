@@ -5,9 +5,10 @@
 //! What font lookups found before. Text outside ASCII picks a font for every cluster, and pages
 //! repeat the same few families and characters all the time.
 
+use std::hash::Hasher;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHasher};
 use skrifa::{FontRef, MetadataProvider};
 
 use super::{FontStyle, RegisteredFont};
@@ -16,6 +17,9 @@ const SLOTS: usize = 512;
 const SLOT_MIX: u64 = 0x517c_c1b7_2722_0a95;
 const PAGE_BITS: u32 = 8;
 const PAGE_WORDS: usize = 1 << (PAGE_BITS - 6);
+const RESULT_SLOTS: usize = 32;
+const INLINE_FAMILY_BYTES: usize = 24;
+const NO_FACE: u32 = u32::MAX;
 
 /// The style that a family is asked for.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -25,6 +29,7 @@ pub(super) struct FaceQuery {
     pub(super) stretch: f32,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct QueryKey {
     weight: u32,
     stretch: u32,
@@ -48,6 +53,21 @@ impl QueryKey {
     }
 }
 
+fn ch_key(ch: Option<char>) -> u32 {
+    ch.map_or(0, |ch| ch as u32 + 1)
+}
+
+/// A final (family, query, char) answer, so a repeated lookup skips the face scan and coverage.
+#[derive(Clone, Copy, Debug, Default)]
+struct ResultSlot {
+    family: [u8; INLINE_FAMILY_BYTES],
+    family_len: u8,
+    query: QueryKey,
+    ch: u32,
+    face: u32,
+    valid: bool,
+}
+
 #[derive(Clone, Debug)]
 struct FamilyFaces {
     query: FaceQuery,
@@ -63,7 +83,7 @@ struct CoveragePage {
     covered: [u64; PAGE_WORDS],
 }
 
-/// The memo of one registry. A lookup only borrows the registry, which has to stay `Sync`.
+/// The memo of one registry. A lookup only borrows the registry, which has to stay Sync.
 #[derive(Debug, Default)]
 pub(super) struct SharedMemo(Mutex<FaceMemo>);
 
@@ -86,6 +106,7 @@ pub(super) struct FaceMemo {
     generation: u32,
     families: Vec<Option<FamilyFaces>>,
     coverage: FxHashMap<(u32, u32), CoveragePage>,
+    results: [ResultSlot; RESULT_SLOTS],
 }
 
 impl FaceMemo {
@@ -94,12 +115,51 @@ impl FaceMemo {
             self.generation = generation;
             self.families.clear();
             self.coverage.clear();
+            self.results = [ResultSlot::default(); RESULT_SLOTS];
         }
         self
     }
 
-    /// The first of the best faces of `family` that has `ch`. `find` lists the best faces.
+    /// The first of the best faces of family that has ch. find lists the best faces.
     pub(super) fn best_face(
+        &mut self,
+        fonts: &[RegisteredFont],
+        family: &str,
+        query: FaceQuery,
+        ch: Option<char>,
+        find: impl FnOnce() -> Box<[u32]>,
+    ) -> Option<u32> {
+        let key = QueryKey::of(query);
+        let ch_key = ch_key(ch);
+        let cache_slot = result_slot_for(family, key, ch_key);
+        if let Some(slot) = cache_slot {
+            let entry = self.results[slot];
+            if entry.valid
+                && entry.family_len as usize == family.len()
+                && entry.family[..family.len()] == family.as_bytes()[..]
+                && entry.query == key
+                && entry.ch == ch_key
+            {
+                return (entry.face != NO_FACE).then_some(entry.face);
+            }
+        }
+        let face = self.find_best_face(fonts, family, query, ch, find);
+        if let Some(slot) = cache_slot {
+            let mut entry = ResultSlot {
+                family_len: family.len() as u8,
+                query: key,
+                ch: ch_key,
+                face: face.unwrap_or(NO_FACE),
+                valid: true,
+                ..ResultSlot::default()
+            };
+            entry.family[..family.len()].copy_from_slice(family.as_bytes());
+            self.results[slot] = entry;
+        }
+        face
+    }
+
+    fn find_best_face(
         &mut self,
         fonts: &[RegisteredFont],
         family: &str,
@@ -144,6 +204,20 @@ impl FaceMemo {
     pub(super) fn covers(&mut self, fonts: &[RegisteredFont], face: u32, ch: Option<char>) -> bool {
         covers(&mut self.coverage, fonts, face, ch)
     }
+}
+
+fn result_slot_for(family: &str, key: QueryKey, ch: u32) -> Option<usize> {
+    if family.len() > INLINE_FAMILY_BYTES {
+        return None;
+    }
+    let mut hasher = FxHasher::default();
+    hasher.write(family.as_bytes());
+    hasher.write_u32(key.weight);
+    hasher.write_u32(key.stretch);
+    hasher.write_u32(u32::from(key.style));
+    hasher.write_u32(key.oblique);
+    hasher.write_u32(ch);
+    Some((hasher.finish() as usize) & (RESULT_SLOTS - 1))
 }
 
 /// The family address is only a hash hint; a hit still compares the bytes.

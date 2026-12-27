@@ -958,6 +958,16 @@ impl DomParse {
     }
 }
 
+impl DomHandle {
+    pub fn new(html: &str, base_url: &str) -> DomHandle {
+        Self::build(html, base_url, false, 1280, 720)
+    }
+
+    pub fn scripted(html: &str, base_url: &str) -> DomHandle {
+        Self::build(html, base_url, true, 1280, 720)
+    }
+}
+
 #[wasm_bindgen]
 impl DomHandle {
     #[inline]
@@ -975,17 +985,16 @@ impl DomHandle {
         self.external_node_id(internal) as i32
     }
 
-    /// Parse `html` into a page document and use `base_url` for relative resources.
-    /// Invalid URLs and URLs that cannot serve as a base use `https://kitesurf.local/`.
-    #[wasm_bindgen(constructor)]
-    pub fn new(html: &str, base_url: &str) -> DomHandle {
-        Self::build(html, base_url, false, 1280, 720)
+    /// Parse owned `html` into a page document, releasing the buffer before styles settle.
+    #[wasm_bindgen(constructor, js_name = "new")]
+    pub fn new_owned(html: String, base_url: &str) -> DomHandle {
+        Self::parse_owned(html, base_url, false, 1280, 720)
     }
 
-    /// Like `new`, for a document whose scripts run: `<noscript>` content parses as text, in
-    /// fragments too, serializes unescaped and renders nothing.
-    pub fn scripted(html: &str, base_url: &str) -> DomHandle {
-        Self::build(html, base_url, true, 1280, 720)
+    /// Like `new`, for a document whose scripts run (see [`DomHandle::scripted`]).
+    #[wasm_bindgen(js_name = "scripted")]
+    pub fn scripted_owned(html: String, base_url: &str) -> DomHandle {
+        Self::parse_owned(html, base_url, true, 1280, 720)
     }
 
     fn build(
@@ -1087,6 +1096,36 @@ impl DomHandle {
             DIMS_ONLY_IMAGES.load(Ordering::Relaxed),
         );
         (doc, resolved_base, net_provider, pending_redraw)
+    }
+
+    #[cfg_attr(hotpath_wasm, hotpath::measure)]
+    fn parse_owned(
+        html: String,
+        base_url: &str,
+        scripting: bool,
+        viewport_w: u32,
+        viewport_h: u32,
+    ) -> DomHandle {
+        let html_bytes = html.len();
+        let _ks_span = tracing::info_span!("wasm.parse_document", html_bytes).entered();
+        crate::style::cssom::init_style_prefs();
+        let resolved_base = Self::resolve_base_url(base_url);
+        let net_provider = Arc::new(crate::resources::net::KitesurfNetProvider::new());
+        let pending_redraw = Arc::new(AtomicBool::new(false));
+        let fonts = crate::resources::fonts::clone_wave_font_registry();
+        let doc = crate::wave_doc::WaveDoc::parse_html_owned(
+            html,
+            &resolved_base,
+            scripting,
+            viewport_w,
+            viewport_h,
+            emulated_color_scheme(),
+            fonts,
+            net_provider.clone(),
+            pending_redraw.clone(),
+            DIMS_ONLY_IMAGES.load(Ordering::Relaxed),
+        );
+        Self::finish_build_doc(doc, resolved_base, net_provider, pending_redraw, scripting)
     }
 
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
@@ -1236,18 +1275,14 @@ impl DomHandle {
         let vh = viewport_height
             .filter(|&h| h > 0)
             .unwrap_or(DEFAULT_VIEWPORT_HEIGHT);
-        let (doc, resolved_base, net_provider, pending_redraw) = {
-            let text = simd_from_utf8_lossy(&source);
-            if insert.is_empty() || insert_at > text.len() || !text.is_char_boundary(insert_at) {
-                Self::parse_parts(&[&text], base_url, scripting, vw, vh)
-            } else {
-                let (head, tail) = text.split_at(insert_at);
-                Self::parse_parts(&[head, insert, tail], base_url, scripting, vw, vh)
-            }
-        };
-        // Release the owned UTF-8 input buffer before handle seeding so peak linear memory does
-        // not hold the raw HTML alongside the finished handle map.
-        drop(source);
+        let text = String::from_utf8(source)
+            .unwrap_or_else(|error| simd_from_utf8_lossy(error.as_bytes()).into_owned());
+        if insert.is_empty() || insert_at > text.len() || !text.is_char_boundary(insert_at) {
+            return Self::parse_owned(text, base_url, scripting, vw, vh);
+        }
+        let (head, tail) = text.split_at(insert_at);
+        let (doc, resolved_base, net_provider, pending_redraw) =
+            Self::parse_parts(&[head, insert, tail], base_url, scripting, vw, vh);
         Self::finish_build_doc(doc, resolved_base, net_provider, pending_redraw, scripting)
     }
 

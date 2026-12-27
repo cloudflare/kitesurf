@@ -7623,6 +7623,16 @@ impl Document {
         parse::parse_html_parts_deferred(parts, base_url, viewport, scripting)
     }
 
+    /// Parse an owned HTML/XHTML source, releasing it before styles settle.
+    pub fn parse_html_owned_deferred(
+        html: String,
+        base_url: Url,
+        viewport: Viewport,
+        scripting: bool,
+    ) -> Self {
+        parse::parse_html_owned_deferred(html, base_url, viewport, scripting)
+    }
+
     /// Parse an HTML fragment in the context of `context_local`/`context_ns`.
     pub fn parse_fragment(
         &mut self,

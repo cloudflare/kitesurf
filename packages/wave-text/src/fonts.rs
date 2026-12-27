@@ -2119,6 +2119,35 @@ mod tests {
     }
 
     #[test]
+    fn best_in_family_result_cache_tracks_chars_and_generation() {
+        let bytes = real_font_bytes("Arimo.ttf");
+        let mut registry = FontRegistry::new();
+        let face = registry
+            .register_font_bytes(bytes.clone(), Some("Cache"), Vec::new())
+            .expect("first registers")[0];
+        let hit = |registry: &FontRegistry, family: &str, ch: char| {
+            registry.best_in_family(family, 400.0, Normal, 100.0, Some(ch))
+        };
+        for _ in 0..3 {
+            let family = String::from("Cache");
+            assert_eq!(hit(&registry, &family, 'a'), Some(face));
+            assert_eq!(hit(&registry, &family, '\u{e9}'), Some(face));
+            assert_eq!(hit(&registry, &family, '\u{10fffd}'), None);
+        }
+        let added = registry
+            .register_font_bytes(bytes, Some("Cache"), Vec::new())
+            .expect("second registers")[0];
+        assert_eq!(hit(&registry, "Cache", 'a'), Some(added));
+        registry.register_family_alias("CacheAlias", "Cache");
+        assert_eq!(hit(&registry, "CacheAlias", 'a'), Some(added));
+        let long = "Cache Family With A Very Long Name Beyond Inline";
+        let long_face = registry
+            .register_font_bytes(real_font_bytes("Arimo.ttf"), Some(long), Vec::new())
+            .expect("long family registers")[0];
+        assert_eq!(hit(&registry, long, 'a'), Some(long_face));
+    }
+
+    #[test]
     fn descriptor_weight_and_style_overrides_win_over_font_attributes() {
         let bytes = real_font_bytes("Arimo.ttf");
         let mut registry = FontRegistry::new();

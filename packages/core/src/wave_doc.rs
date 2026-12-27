@@ -771,6 +771,55 @@ impl WaveDoc {
             hidpi_scale: 1.0,
         };
         let dom = Document::parse_html_parts_deferred(parts, resolved, viewport, scripting);
+        Self::finish_parsed_document(
+            dom,
+            dark,
+            fonts,
+            net_provider,
+            pending_redraw,
+            dims_only_images,
+        )
+    }
+
+    /// Parse one owned HTML source, releasing its buffer before styles settle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn parse_html_owned(
+        html: String,
+        base_url: &str,
+        scripting: bool,
+        width: u32,
+        height: u32,
+        dark: bool,
+        fonts: FontRegistry,
+        net_provider: Arc<KitesurfNetProvider>,
+        pending_redraw: Arc<AtomicBool>,
+        dims_only_images: bool,
+    ) -> Self {
+        let resolved = resolve_document_url(base_url);
+        let viewport = Viewport {
+            width: width.max(1) as f32,
+            height: height.max(1) as f32,
+            hidpi_scale: 1.0,
+        };
+        let dom = Document::parse_html_owned_deferred(html, resolved, viewport, scripting);
+        Self::finish_parsed_document(
+            dom,
+            dark,
+            fonts,
+            net_provider,
+            pending_redraw,
+            dims_only_images,
+        )
+    }
+
+    fn finish_parsed_document(
+        dom: Document,
+        dark: bool,
+        fonts: FontRegistry,
+        net_provider: Arc<KitesurfNetProvider>,
+        pending_redraw: Arc<AtomicBool>,
+        dims_only_images: bool,
+    ) -> Self {
         let mut doc =
             Self::from_document_with(dom, fonts, net_provider, pending_redraw, dims_only_images);
         doc.dom.set_color_scheme(dark);

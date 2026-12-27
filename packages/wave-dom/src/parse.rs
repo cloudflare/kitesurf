@@ -98,6 +98,24 @@ fn parse_html_with_scripting(
     parse_html_parts_with_scripting(&[html], base_url, viewport, scripting_enabled)
 }
 
+fn parse_html_with_scripting_owned(
+    html: String,
+    base_url: Url,
+    viewport: Viewport,
+    scripting_enabled: bool,
+) -> Document {
+    let mut doc = Document::with_base_url(base_url, viewport);
+    doc.set_scripting(scripting_enabled);
+    let sink = WaveTreeSink::new(Box::new(doc));
+    let mut opts = ParseOpts::default();
+    opts.tokenizer.discard_bom = false;
+    opts.tree_builder.scripting_enabled = scripting_enabled;
+    let mut doc = *feed_owned_html(html5ever::parse_document(sink, opts), html);
+    doc.settle_style_elements();
+    doc.sync_url_target();
+    doc
+}
+
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
 fn parse_html_parts_with_scripting(
     parts: &[&str],
@@ -131,6 +149,24 @@ fn parse_xml_with_scripting(
     parse_xml_parts_with_scripting(&[xml], base_url, viewport, scripting_enabled)
 }
 
+fn parse_xml_with_scripting_owned(
+    xml: String,
+    base_url: Url,
+    viewport: Viewport,
+    scripting_enabled: bool,
+) -> Document {
+    let mut doc = Document::with_base_url(base_url, viewport);
+    doc.set_xml(true);
+    doc.set_scripting(scripting_enabled);
+    let sink = WaveTreeSink::new(Box::new(doc));
+    let mut opts = XmlParseOpts::default();
+    opts.tokenizer.discard_bom = false;
+    let mut doc = *feed_owned_html(xml5ever::driver::parse_document(sink, opts), xml);
+    doc.settle_style_elements();
+    doc.sync_url_target();
+    doc
+}
+
 fn parse_xml_parts_with_scripting(
     parts: &[&str],
     base_url: Url,
@@ -160,6 +196,19 @@ pub fn parse_html_parts_deferred(
         parse_xml_parts_with_scripting(parts, base_url, viewport, scripting)
     } else {
         parse_html_parts_with_scripting(parts, base_url, viewport, scripting)
+    }
+}
+
+pub fn parse_html_owned_deferred(
+    html: String,
+    base_url: Url,
+    viewport: Viewport,
+    scripting: bool,
+) -> Document {
+    if is_xhtml_document(&html) {
+        parse_xml_with_scripting_owned(html, base_url, viewport, scripting)
+    } else {
+        parse_html_with_scripting_owned(html, base_url, viewport, scripting)
     }
 }
 
@@ -478,6 +527,21 @@ fn feed_str_parts<S: TendrilSink<html5ever::tendril::fmt::UTF8>>(
 ) -> S::Output {
     let mut stripped_bom = false;
     feed_parts(&mut sink, parts, &mut stripped_bom);
+    sink.finish()
+}
+
+/// Feed an owned source and finish. Tendril cannot adopt a String, so the bytes are copied
+/// once and the source is released before the parser consumes them.
+fn feed_owned_html<S: TendrilSink<html5ever::tendril::fmt::UTF8>>(
+    mut sink: S,
+    html: String,
+) -> S::Output {
+    let text = html.strip_prefix('\u{feff}').unwrap_or(html.as_str());
+    let tendril = StrTendril::from_slice(text);
+    drop(html);
+    if !tendril.is_empty() {
+        sink.process(tendril);
+    }
     sink.finish()
 }
 
