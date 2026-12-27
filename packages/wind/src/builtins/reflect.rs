@@ -411,8 +411,33 @@ const METHODS: &[MethodSpec] = &[
     MethodSpec::magic("set", reflect_method, 12),
     MethodSpec::magic("setPrototypeOf", reflect_method, 13),
 ];
+
+/// Installs the global `Reflect` object and its thirteen methods.
+pub fn install_reflect_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let base = vm.enter_roots();
+    let id = fresh_object(
+        vm,
+        ObjectKind::Ordinary,
+        SlabClass::Class3,
+        ShapeId::EMPTY,
+        vm.intrinsics.object_proto,
+    );
+    let reflect = Value::from_object(id);
+    vm.root_temp(reflect);
+    meta::install_methods(vm, host, reflect, METHODS);
+    let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
+    let tag = sval(vm, "Reflect");
+    vm.root_temp(tag);
+    let _ = super::object::define_data(vm, id, tag_atom, tag, PropertyFlags::CONFIGURABLE);
+    super::object::install_stdlib_tags(vm, host);
+    let atom = vm.atoms.intern("Reflect");
+    vm.declare_global(atom, reflect, true);
+    vm.exit_roots(base);
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "gc_zeal")]
     use super::*;
 
     #[test]
@@ -488,27 +513,4 @@ mod tests {
         assert_eq!(got_object.expect("get object"), object_value);
         vm.exit_roots(base);
     }
-}
-
-/// Installs the global `Reflect` object and its thirteen methods.
-pub fn install_reflect_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
-    let base = vm.enter_roots();
-    let id = fresh_object(
-        vm,
-        ObjectKind::Ordinary,
-        SlabClass::Class3,
-        ShapeId::EMPTY,
-        vm.intrinsics.object_proto,
-    );
-    let reflect = Value::from_object(id);
-    vm.root_temp(reflect);
-    meta::install_methods(vm, host, reflect, METHODS);
-    let tag_atom = Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
-    let tag = sval(vm, "Reflect");
-    vm.root_temp(tag);
-    let _ = super::object::define_data(vm, id, tag_atom, tag, PropertyFlags::CONFIGURABLE);
-    super::object::install_stdlib_tags(vm, host);
-    let atom = vm.atoms.intern("Reflect");
-    vm.declare_global(atom, reflect, true);
-    vm.exit_roots(base);
 }
