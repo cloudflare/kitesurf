@@ -150,6 +150,7 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 26] = [
         Owner::Object("JSON"),
         &[
             ("parse", Shortcut::JSON_PARSE),
+            ("stringify", Shortcut::JSON_STRINGIFY),
         ],
     ),
     (
