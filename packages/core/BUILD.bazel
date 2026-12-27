@@ -12,6 +12,14 @@ exports_files(
     visibility = ["//:__pkg__"],
 )
 exports_files([".cargo/config.toml"])
+exports_files(
+    [
+        "src/small_alloc.rs",
+        "src/swap_alloc.rs",
+        "src/talc_heap.rs",
+    ],
+    visibility = ["//packages/wind-bench:__pkg__"],
+)
 
 cargo_toml_env_vars(
     name = "cargo_env",
