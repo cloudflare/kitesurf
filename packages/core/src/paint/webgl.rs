@@ -17,7 +17,7 @@ use wasm_bindgen::prelude::*;
 
 use crate::paint::canvas2d::MAX_CANVAS_DIM;
 use crate::paint::scene_record::{
-    clear_presented_hash, copy_rgba_with_hash, copy_unpremul_rgba_with_hash,
+    clear_presented_hash, copy_rgba_with_hash, copy_unpremul_rgba_with_hash, image_hash_u64,
     remember_presented_hash,
 };
 use crate::DomHandle;
@@ -142,6 +142,111 @@ fn straight_framebuffer(ctx: &GlContext) -> Option<(u32, u32, Vec<u8>)> {
         unpremultiply_rgba8_in_place(&mut rgba);
     }
     Some((width, height, rgba))
+}
+
+#[cfg(test)]
+static PRESENT_COPIES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// True when unpremultiplying `plane` yields exactly `straight`, the last published frame,
+/// so a premultiplied drawing buffer is gated in place without allocating a copy.
+fn unpremul_matches(plane: &[u8], straight: &[u8]) -> bool {
+    if plane.len() != straight.len() {
+        return false;
+    }
+    plane
+        .chunks_exact(4)
+        .zip(straight.chunks_exact(4))
+        .all(|(src, dst)| {
+            let a = src[3];
+            if a == 0 || a == 255 {
+                return src == dst;
+            }
+            let a_u32 = u32::from(a);
+            dst[3] == a
+                && dst[..3].iter().zip(&src[..3]).all(|(&out, &c)| {
+                    let v = (u32::from(c) * 255 + a_u32 / 2) / a_u32;
+                    out == v.min(255) as u8
+                })
+        })
+}
+
+/// Copies the drawing buffer into straight-alpha RGBA8 once, hashing as it goes so an
+/// already-owned plane is never copied a second time.
+fn copy_present_frame(
+    ctx: &GlContext,
+    plane: &[u8],
+    expected: usize,
+    needs_unpremul: bool,
+) -> Option<(Vec<u8>, u64)> {
+    #[cfg(test)]
+    PRESENT_COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if plane.is_empty() {
+        let mut owned = ctx.copy_framebuffer_rgba8()?;
+        if owned.len() != expected {
+            return None;
+        }
+        if needs_unpremul {
+            unpremultiply_rgba8_in_place(&mut owned);
+        }
+        let hash = image_hash_u64(&owned);
+        return Some((owned, hash));
+    }
+    if plane.len() != expected {
+        return None;
+    }
+    if needs_unpremul {
+        Some(copy_unpremul_rgba_with_hash(plane))
+    } else {
+        Some(copy_rgba_with_hash(plane))
+    }
+}
+
+/// Straight-alpha pixels and hash to publish for `ctx`, or `None` when the buffer holds
+/// nothing or is byte-identical to `prev`. An unchanged frame is rejected by comparing the
+/// live plane in place, so it allocates and copies nothing.
+fn present_frame(
+    ctx: &GlContext,
+    prev: Option<&LastPresentEntry>,
+    needs_unpremul: bool,
+) -> Option<(u32, u32, u64, Vec<u8>)> {
+    let (width, height) = ctx.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    let last = prev
+        .filter(|entry| entry.0 == width && entry.1 == height)
+        .map(|entry| (entry.2, entry.3.upgrade()));
+    let plane = ctx.framebuffer_rgba8();
+    let last_frame = last
+        .as_ref()
+        .filter(|_| plane.len() == expected)
+        .and_then(|(_, frame)| frame.as_ref())
+        .map(|frame| frame.as_slice());
+    if let Some(frame) = last_frame {
+        let same = if needs_unpremul {
+            unpremul_matches(plane, frame)
+        } else {
+            rgba_slices_equal(frame, plane)
+        };
+        if same {
+            return None;
+        }
+    }
+    let (pixels, hash) = copy_present_frame(ctx, plane, expected, needs_unpremul)?;
+    let unchanged = last.as_ref().is_some_and(|(prev_hash, frame)| {
+        *prev_hash == hash
+            && match frame {
+                Some(frame) => rgba_slices_equal(frame.as_slice(), &pixels),
+                None => true,
+            }
+    });
+    if unchanged {
+        return None;
+    }
+    Some((width, height, hash, pixels))
 }
 
 /// Runs `f` on the context for `node_id`, dropping the context if the call panics so a
@@ -1264,47 +1369,9 @@ impl DomHandle {
             if !dirty && !force {
                 return None;
             }
-            let (width, height) = ctx.dimensions();
-            if width == 0 || height == 0 {
-                return None;
-            }
-            let expected = (width as usize)
-                .checked_mul(height as usize)?
-                .checked_mul(4)?;
-            let copied = if ctx.framebuffer_rgba8().is_empty() {
-                Some(ctx.copy_framebuffer_rgba8()?)
-            } else {
-                None
-            };
-            let src = match copied.as_deref() {
-                Some(bytes) => bytes,
-                None => ctx.framebuffer_rgba8(),
-            };
-            if src.len() != expected {
-                return None;
-            }
             let attrs = ctx.get_context_attributes();
             let needs_unpremul = attrs.premultiplied_alpha && attrs.alpha;
-            let (pixels, hash) = if needs_unpremul {
-                copy_unpremul_rgba_with_hash(src)
-            } else {
-                copy_rgba_with_hash(src)
-            };
-            let unchanged = prev
-                .as_ref()
-                .is_some_and(|(prev_w, prev_h, prev_hash, frame)| {
-                    *prev_w == width
-                        && *prev_h == height
-                        && hash == *prev_hash
-                        && match frame.upgrade() {
-                            Some(last) => rgba_slices_equal(last.as_slice(), &pixels),
-                            None => true,
-                        }
-                });
-            if unchanged {
-                return None;
-            }
-            Some((width, height, hash, pixels))
+            present_frame(ctx, prev.as_ref(), needs_unpremul)
         }));
         let rendered = match rendered {
             Ok(rendered) => rendered,
@@ -2781,10 +2848,16 @@ fn to_js<T: serde::Serialize>(value: &T) -> JsValue {
 #[cfg(test)]
 mod tests {
     use super::{
-        clampable_display_box, decode_transient, decoded_image, encode_wide_upload,
+        clampable_display_box, decode_transient, decoded_image, encode_wide_upload, present_frame,
         parse_html_dim_attr, quantize_rgba16_to_rgba8, rasterize_svg_image, rgba_slices_equal,
         unpremultiply_rgba8_in_place, UnpackState, MIN_DISPLAY_CLAMP_DIM,
     };
+    use std::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    use kitesurf_webgl::gl::{constants, ContextConfig, GlContext};
+    use kitesurf_webgl::shader::ir::GlApi;
+
     use crate::DomHandle;
 
     fn jpeg_with_exif_orientation(width: u16, height: u16, rgba: &[u8], tag: u8) -> Vec<u8> {
@@ -2998,6 +3071,55 @@ mod tests {
         let (w, h, pixels) = decoded_image(&zero, canvas, internal).expect("zero canvas");
         assert_eq!((w, h), (0, 0));
         assert!(pixels.as_slice().is_empty());
+    }
+
+    fn present_test_context(width: u32, height: u32, premultiplied_alpha: bool) -> GlContext {
+        GlContext::new(ContextConfig {
+            width,
+            height,
+            api: GlApi::WebGl1,
+            depth: true,
+            stencil: true,
+            alpha: true,
+            premultiplied_alpha,
+            preserve_drawing_buffer: true,
+            max_memory_bytes: 1 << 20,
+        })
+        .expect("test context")
+    }
+
+    #[test]
+    fn present_frame_skips_unchanged_buffer_and_clear_invalidates_gate() {
+        for premultiplied in [false, true] {
+            let mut ctx = present_test_context(4, 4, premultiplied);
+            let (w, h, hash, pixels) =
+                present_frame(&ctx, None, premultiplied).expect("first frame");
+            assert_eq!((w, h), (4, 4));
+            let first = Arc::new(pixels);
+            let prev = (w, h, hash, Arc::downgrade(&first));
+            let copies = super::PRESENT_COPIES.load(Ordering::Relaxed);
+            assert!(
+                present_frame(&ctx, Some(&prev), premultiplied).is_none(),
+                "an unchanged buffer must not be copied, premultiplied {premultiplied}"
+            );
+            assert_eq!(super::PRESENT_COPIES.load(Ordering::Relaxed), copies);
+
+            ctx.clear_color(0.5, 0.25, 0.125, 0.5);
+            ctx.clear(constants::COLOR_BUFFER_BIT);
+            let (_, _, next_hash, next) =
+                present_frame(&ctx, Some(&prev), premultiplied).expect("cleared frame");
+            assert_ne!(next_hash, hash, "a clear must invalidate the gate");
+            if premultiplied {
+                assert_eq!(&next[0..4], &[255, 128, 64, 128]);
+            }
+            assert!(super::PRESENT_COPIES.load(Ordering::Relaxed) > copies);
+
+            let next = Arc::new(next);
+            let prev = (w, h, next_hash, Arc::downgrade(&next));
+            let copies = super::PRESENT_COPIES.load(Ordering::Relaxed);
+            assert!(present_frame(&ctx, Some(&prev), premultiplied).is_none());
+            assert_eq!(super::PRESENT_COPIES.load(Ordering::Relaxed), copies);
+        }
     }
 
     #[test]
