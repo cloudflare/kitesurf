@@ -481,7 +481,7 @@ const NOT_NEGATIVE: u64 = 1 << 40;
 fn sort_i32_lex(data: &mut [i32]) {
     let mut keys: Vec<u64> = data.iter().map(|&value| i32_lex_key(value)).collect();
     // Only equal numbers have equal keys, so nobody can see which of them comes first.
-    crate::cold_sort::cold_sort_u64(&mut keys);
+    keys.sort_unstable();
     for (slot, key) in data.iter_mut().zip(keys) {
         *slot = i32_of_lex_key(key);
     }
