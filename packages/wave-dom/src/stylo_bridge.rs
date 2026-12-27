@@ -12,6 +12,7 @@ use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
 use std::sync::Arc;
+use std::thread::LocalKey;
 
 use markup5ever::{local_name, ns, LocalName as M5LocalName, Namespace as M5Namespace};
 use rustc_hash::FxHashMap;
@@ -98,27 +99,14 @@ static NS_ALL: [M5Namespace; 7] = [
 ];
 
 thread_local! {
-    static LAST_LANG_CACHE: Cell<Option<(NodeId, Option<crate::text_buf::InternedStr>)>> =
-        const { Cell::new(None) };
     static PART_COLLECTION_DEPTH: Cell<u32> = const { Cell::new(0) };
-    static RESTYLED_LAYOUT_DIRTY: RefCell<Vec<NodeId>> = const { RefCell::new(Vec::new()) };
-    static REPLACED_STYLES: RefCell<Vec<(NodeId, ElementStyles)>> =
-        const { RefCell::new(Vec::new()) };
-    static LAST_INDEXES: RefCell<Vec<(NodeId, LastIndex)>> = const { RefCell::new(Vec::new()) };
-    static RESTYLE_LAYOUT_CHANGED: Cell<bool> = const { Cell::new(false) };
-    static RESTYLE_CONSTRUCT_CHANGED: Cell<bool> = const { Cell::new(false) };
-    static FIRST_STYLED: Cell<bool> = const { Cell::new(false) };
-    static RESTYLE_COUNTERS_CHANGED: Cell<bool> = const { Cell::new(false) };
-    static RESTYLE_PAINT_CHANGED: Cell<bool> = const { Cell::new(false) };
     static QUERY_TEMPLATE_CONTENTS: Cell<bool> = const { Cell::new(false) };
     static QUERY_LIGHT_TREE: Cell<bool> = const { Cell::new(false) };
-    static BACKGROUND_ATTACHMENT_CHANGED: Cell<bool> = const { Cell::new(false) };
-    static RESTYLED_ITEMS: RefCell<Vec<(NodeId, Option<ServoArc<ComputedValues>>)>> =
-        const { RefCell::new(Vec::new()) };
     static AUTO_DIR_CACHE: RefCell<FxHashMap<NodeId, Option<&'static str>>> =
         RefCell::new(FxHashMap::default());
     static AUTO_DIR_STACK: Cell<Vec<AutoFrame>> = const { Cell::new(Vec::new()) };
     static AUTO_DIR_CACHING: Cell<bool> = const { Cell::new(false) };
+    static RESTYLE_REPORT: RefCell<RestyleReport> = RefCell::new(RestyleReport::default());
 }
 
 type SlottedNodes = FxHashMap<NodeId, Box<[WaveNode<'static>]>>;
@@ -150,6 +138,54 @@ impl StyleScratch {
     }
 }
 
+/// Per-pass restyle outputs, cleared on entry and drop so a panic leaks no styles.
+#[derive(Default)]
+struct RestyleReport {
+    layout_dirty: Vec<NodeId>,
+    replaced_styles: Vec<(NodeId, ElementStyles)>,
+    last_indexes: Vec<(NodeId, LastIndex)>,
+    restyled_items: Vec<(NodeId, Option<ServoArc<ComputedValues>>)>,
+    lang_cache: Option<(NodeId, Option<crate::text_buf::InternedStr>)>,
+    layout_changed: bool,
+    construct_changed: bool,
+    first_styled: bool,
+    counters_changed: bool,
+    paint_changed: bool,
+    background_attachment_changed: bool,
+}
+
+impl RestyleReport {
+    fn clear(&mut self) {
+        self.layout_dirty.clear();
+        self.replaced_styles.clear();
+        self.last_indexes.clear();
+        self.restyled_items.clear();
+        self.lang_cache = None;
+        self.layout_changed = false;
+        self.construct_changed = false;
+        self.first_styled = false;
+        self.counters_changed = false;
+        self.paint_changed = false;
+        self.background_attachment_changed = false;
+    }
+}
+
+/// Resets the per-pass restyle report on creation and drop, including on unwind.
+struct RestyleReportGuard;
+
+impl RestyleReportGuard {
+    fn enter() -> Self {
+        RESTYLE_REPORT.with(|report| report.borrow_mut().clear());
+        Self
+    }
+}
+
+impl Drop for RestyleReportGuard {
+    fn drop(&mut self) {
+        RESTYLE_REPORT.with(|report| report.borrow_mut().clear());
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     pub(crate) static MARKER_PROBES: Cell<u32> = const { Cell::new(0) };
@@ -166,18 +202,36 @@ pub(crate) fn restyle_count() -> usize {
     RESTYLE_COUNT.with(|count| count.get())
 }
 
-struct PartCollectionGuard;
+/// Sets a thread-local cell and restores its previous value on drop.
+struct CellGuard<T: Copy + 'static> {
+    cell: &'static LocalKey<Cell<T>>,
+    previous: T,
+    _not_send: PhantomData<*mut ()>,
+}
 
-impl PartCollectionGuard {
-    fn enter() -> Self {
-        PART_COLLECTION_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
-        Self
+impl<T: Copy + 'static> CellGuard<T> {
+    fn enter(cell: &'static LocalKey<Cell<T>>, value: T) -> Self {
+        Self::update(cell, |_| value)
+    }
+
+    fn update(cell: &'static LocalKey<Cell<T>>, update: impl FnOnce(T) -> T) -> Self {
+        let previous = cell.get();
+        cell.set(update(previous));
+        Self {
+            cell,
+            previous,
+            _not_send: PhantomData,
+        }
+    }
+
+    fn restore(&mut self) {
+        self.cell.set(self.previous);
     }
 }
 
-impl Drop for PartCollectionGuard {
+impl<T: Copy + 'static> Drop for CellGuard<T> {
     fn drop(&mut self) {
-        PART_COLLECTION_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+        self.restore();
     }
 }
 
@@ -222,31 +276,23 @@ fn current_doc_ptr() -> Option<NonNull<Document>> {
     CURRENT_DOC.with(Cell::get)
 }
 
-#[inline(always)]
-fn replace_current_doc(ptr: Option<NonNull<Document>>) -> Option<NonNull<Document>> {
-    CURRENT_DOC.with(|cell| cell.replace(ptr))
-}
-
 /// Restores the previous thread-local current document on drop.
 pub struct DocGuard {
-    previous: Option<NonNull<Document>>,
-    _not_send: PhantomData<*mut ()>,
+    inner: CellGuard<Option<NonNull<Document>>>,
 }
 
 impl DocGuard {
     /// Bind `doc` as the current document for the lifetime of this guard.
     pub fn set(doc: &Document) -> Self {
-        let previous = replace_current_doc(Some(NonNull::from(doc)));
         Self {
-            previous,
-            _not_send: PhantomData,
+            inner: CellGuard::enter(&CURRENT_DOC, Some(NonNull::from(doc))),
         }
     }
 }
 
 impl Drop for DocGuard {
     fn drop(&mut self) {
-        replace_current_doc(self.previous);
+        self.inner.restore();
     }
 }
 
@@ -507,7 +553,8 @@ impl<'a> WaveNode<'a> {
     fn element_lang(&self) -> Option<&'a str> {
         let doc = self.doc();
         if doc.stylo_scratch.is_active() {
-            if let Some((id, cached)) = LAST_LANG_CACHE.get() {
+            let cached = RESTYLE_REPORT.with(|report| report.borrow().lang_cache);
+            if let Some((id, cached)) = cached {
                 if id == self.id {
                     return cached.map(|value| doc.strings.get(value));
                 }
@@ -515,7 +562,7 @@ impl<'a> WaveNode<'a> {
         }
         let found = element_lang_interned(doc, self.id);
         if doc.stylo_scratch.is_active() {
-            LAST_LANG_CACHE.set(Some((self.id, found)));
+            RESTYLE_REPORT.with(|report| report.borrow_mut().lang_cache = Some((self.id, found)));
         }
         found.map(|value| doc.strings.get(value))
     }
@@ -703,19 +750,22 @@ enum AutoCacheLookup {
     Some(&'static str),
 }
 
-struct AutoDirCacheGuard;
+struct AutoDirCacheGuard {
+    caching: CellGuard<bool>,
+}
 
 impl AutoDirCacheGuard {
     fn enter() -> Self {
         AUTO_DIR_CACHE.with(|cache| cache.borrow_mut().clear());
-        AUTO_DIR_CACHING.with(|caching| caching.set(true));
-        Self
+        Self {
+            caching: CellGuard::enter(&AUTO_DIR_CACHING, true),
+        }
     }
 }
 
 impl Drop for AutoDirCacheGuard {
     fn drop(&mut self) {
-        AUTO_DIR_CACHING.with(|caching| caching.set(false));
+        self.caching.restore();
         AUTO_DIR_CACHE.with(|cache| cache.borrow_mut().clear());
     }
 }
@@ -1102,7 +1152,6 @@ impl HintCacheGuard {
         let scratch = scratch.clone();
         scratch.hint_blocks.borrow_mut().clear();
         scratch.hint_cache.borrow_mut().clear();
-        LAST_LANG_CACHE.set(None);
         scratch.active.set(true);
         Self(scratch)
     }
@@ -1782,7 +1831,9 @@ impl<'doc> TElement for WaveNode<'doc> {
         if el.flags & EL_HAS_PART == 0 { return; }
         let doc = self.doc();
         if let Some(attr) = doc.attr(self.node_id(), &local_name!("part")) {
-            let _guard = PartCollectionGuard::enter();
+            let _guard = CellGuard::update(&PART_COLLECTION_DEPTH, |depth| {
+                depth.saturating_add(1)
+            });
             for token in attr.split_ascii_whitespace() {
                 let part = AtomIdent::from(token);
                 callback(&part);
@@ -2105,7 +2156,8 @@ fn marker_damage(old: &ServoArc<ComputedValues>, new: &ServoArc<ComputedValues>)
 /// Store the `::marker` styles of the restyled list items and report which ones changed. Stylo
 /// cascades them on demand, so it does not notice a change that leaves the item itself alone.
 fn restyle_markers(doc: &mut Document) -> Vec<(NodeId, Damage)> {
-    let items = RESTYLED_ITEMS.with(|items| std::mem::take(&mut *items.borrow_mut()));
+    let items =
+        RESTYLE_REPORT.with(|report| std::mem::take(&mut report.borrow_mut().restyled_items));
     let mut changed = Vec::new();
     for (item, old_parent) in items {
         let Some(new_parent) = computed_style(doc, item) else {
@@ -2191,10 +2243,10 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         let node_id = element.node_id();
         let (old_primary, new_primary) = (old_styles.get_primary(), data.styles.get_primary());
         crate::size_containers::end_element(node_id, old_primary, new_primary);
-        let nth_index = &mut context.thread_local.selector_caches.nth_index;
-        if let Some(last) = element.doc().last_index(element.node_id(), nth_index) {
-            LAST_INDEXES.with_borrow_mut(|indexes| indexes.push(last));
-        }
+        let last_index = {
+            let nth_index = &mut context.thread_local.selector_caches.nth_index;
+            element.doc().last_index(element.node_id(), nth_index)
+        };
         let bits = data.damage.bits();
         let old_primary = old_styles.get_primary();
         let had_style = old_primary.is_some();
@@ -2302,38 +2354,44 @@ impl<'a> DomTraversal<WaveNode<'a>> for RecalcStyle<'a> {
         let is_restyled = !are_same_styles(&old_styles, &data.styles);
         data.clear_restyle_flags_and_damage();
         drop(data);
-        if layout_changed {
-            RESTYLED_LAYOUT_DIRTY.with(|dirty| dirty.borrow_mut().push(node_id));
-            RESTYLE_LAYOUT_CHANGED.with(|flag| flag.set(true));
-        } else if fragment_changed {
-            // The boxes stay, but the fragment transform and stacking order must sync.
-            RESTYLED_LAYOUT_DIRTY.with(|dirty| dirty.borrow_mut().push(node_id));
-        }
-        if first_line_changed {
-            RESTYLED_LAYOUT_DIRTY.with(|dirty| dirty.borrow_mut().push(node_id));
-            RESTYLE_LAYOUT_CHANGED.with(|flag| flag.set(true));
-        }
-        if !had_style {
-            FIRST_STYLED.set(true);
-        } else if construct_changed {
-            RESTYLE_CONSTRUCT_CHANGED.with(|flag| flag.set(true));
-        }
-        if counters_changed {
-            RESTYLE_COUNTERS_CHANGED.with(|flag| flag.set(true));
-        }
-        if paint_changed {
-            RESTYLE_PAINT_CHANGED.with(|flag| flag.set(true));
-        }
-        if fixed_bg_changed {
-            BACKGROUND_ATTACHMENT_CHANGED.with(|flag| flag.set(true));
-        }
-        if is_restyled_item {
-            let old_primary = old_styles.get_primary().cloned();
-            RESTYLED_ITEMS.with(|items| items.borrow_mut().push((node_id, old_primary)));
-        }
-        if is_restyled {
-            REPLACED_STYLES.with(|styles| styles.borrow_mut().push((node_id, old_styles)));
-        }
+        RESTYLE_REPORT.with(|report| {
+            let mut report = report.borrow_mut();
+            if let Some(last) = last_index {
+                report.last_indexes.push(last);
+            }
+            if layout_changed {
+                report.layout_dirty.push(node_id);
+                report.layout_changed = true;
+            } else if fragment_changed {
+                // The boxes stay, but the fragment transform and stacking order must sync.
+                report.layout_dirty.push(node_id);
+            }
+            if first_line_changed {
+                report.layout_dirty.push(node_id);
+                report.layout_changed = true;
+            }
+            if !had_style {
+                report.first_styled = true;
+            } else if construct_changed {
+                report.construct_changed = true;
+            }
+            if counters_changed {
+                report.counters_changed = true;
+            }
+            if paint_changed {
+                report.paint_changed = true;
+            }
+            if fixed_bg_changed {
+                report.background_attachment_changed = true;
+            }
+            if is_restyled_item {
+                let old_primary = old_styles.get_primary().cloned();
+                report.restyled_items.push((node_id, old_primary));
+            }
+            if is_restyled {
+                report.replaced_styles.push((node_id, old_styles));
+            }
+        });
     }
 
     fn needs_postorder_traversal() -> bool {
@@ -2536,17 +2594,8 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     let _thread_guard = ThreadStateGuard::enter_layout();
     let _auto_dir_guard = AutoDirCacheGuard::enter();
     let _hint_cache_guard = HintCacheGuard::enter(&doc.stylo_scratch);
-    RESTYLED_LAYOUT_DIRTY.with(|dirty| dirty.borrow_mut().clear());
-    REPLACED_STYLES.with(|styles| styles.borrow_mut().clear());
-    LAST_INDEXES.with_borrow_mut(Vec::clear);
-    RESTYLE_LAYOUT_CHANGED.with(|flag| flag.set(false));
-    RESTYLE_CONSTRUCT_CHANGED.with(|flag| flag.set(false));
-    FIRST_STYLED.set(false);
-    RESTYLE_COUNTERS_CHANGED.with(|flag| flag.set(false));
-    RESTYLE_PAINT_CHANGED.with(|flag| flag.set(false));
-    BACKGROUND_ATTACHMENT_CHANGED.with(|flag| flag.set(false));
+    let _report_guard = RestyleReportGuard::enter();
     crate::size_containers::begin_traversal();
-    RESTYLED_ITEMS.with(|items| items.borrow_mut().clear());
     prepare_inline_styles(doc);
     let root_id = document_element(doc);
     let child_changes = doc.hold_child_changes();
@@ -2715,44 +2764,58 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
         may_change_fixed_cb = recalc.may_change_fixed_cb.into_inner();
     }
     doc.finish_style_snapshots(style_snapshots);
-    doc.note_last_indexes(LAST_INDEXES.take());
+    let last_indexes =
+        RESTYLE_REPORT.with(|report| std::mem::take(&mut report.borrow_mut().last_indexes));
+    doc.note_last_indexes(last_indexes);
     let markers = restyle_markers(doc);
-    for &(item, damage) in &markers {
-        RESTYLE_PAINT_CHANGED.with(|flag| flag.set(true));
-        if damage.contains(Damage::LAYOUT) {
-            RESTYLED_LAYOUT_DIRTY.with(|dirty| dirty.borrow_mut().push(item));
-            RESTYLE_LAYOUT_CHANGED.with(|flag| flag.set(true));
+    RESTYLE_REPORT.with(|report| {
+        let mut report = report.borrow_mut();
+        for &(item, damage) in &markers {
+            report.paint_changed = true;
+            if damage.contains(Damage::LAYOUT) {
+                report.layout_dirty.push(item);
+                report.layout_changed = true;
+            }
+            if damage.contains(Damage::CONSTRUCT_BOX) {
+                report.construct_changed = true;
+            }
         }
-        if damage.contains(Damage::CONSTRUCT_BOX) {
-            RESTYLE_CONSTRUCT_CHANGED.with(|flag| flag.set(true));
-        }
-    }
+    });
     doc.note_restyled_markers(markers);
-    let replaced = REPLACED_STYLES.take();
+    let replaced =
+        RESTYLE_REPORT.with(|report| std::mem::take(&mut report.borrow_mut().replaced_styles));
     let fixed_cbs = if may_change_fixed_cb {
         changed_fixed_cbs(doc, &replaced)
     } else {
         Vec::new()
     };
     doc.note_replaced_styles(replaced);
-    let restyled = RESTYLED_LAYOUT_DIRTY.with(|dirty| std::mem::take(&mut *dirty.borrow_mut()));
+    let restyled =
+        RESTYLE_REPORT.with(|report| std::mem::take(&mut report.borrow_mut().layout_dirty));
     let had_restyled = !restyled.is_empty();
     for id in restyled {
         doc.mark_layout_dirty(id);
     }
-    let any_layout = RESTYLE_LAYOUT_CHANGED.with(|flag| flag.replace(false));
+    let (any_layout, first_styled, construct_flag, any_counters, any_paint, bg_changed) =
+        RESTYLE_REPORT.with(|report| {
+            let mut report = report.borrow_mut();
+            (
+                std::mem::take(&mut report.layout_changed),
+                std::mem::take(&mut report.first_styled),
+                std::mem::take(&mut report.construct_changed),
+                std::mem::take(&mut report.counters_changed),
+                std::mem::take(&mut report.paint_changed),
+                std::mem::take(&mut report.background_attachment_changed),
+            )
+        });
     // Overflow-only restyles keep layout dirty so wave-layout syncs the fragment style;
     // clearing here would drop that sync before layout runs.
     let is_unchanged = !any_layout && !had_restyled && !has_child_changes;
     let needs_no_layout = should_traverse && !preserve_damage && is_unchanged;
     // The layout finds the new elements in the lists of children that changed, and looks whether
     // there are any others.
-    let has_unknown_elements = FIRST_STYLED.replace(false) && !has_child_changes;
-    let any_construct =
-        RESTYLE_CONSTRUCT_CHANGED.with(|flag| flag.replace(false)) || has_unknown_elements;
-    let any_counters = RESTYLE_COUNTERS_CHANGED.with(|flag| flag.replace(false));
-    let any_paint = RESTYLE_PAINT_CHANGED.with(|flag| flag.replace(false));
-    let bg_changed = BACKGROUND_ATTACHMENT_CHANGED.with(|flag| flag.replace(false));
+    let has_unknown_elements = first_styled && !has_child_changes;
+    let any_construct = construct_flag || has_unknown_elements;
     doc.finish_container_traversal();
     {
         let mut sets = sets.write();
@@ -2902,36 +2965,6 @@ pub fn try_parse_selector_list_with_namespaces(
         .map_err(|error| format!("{error:?}"))
 }
 
-struct QueryTemplateContentsGuard(bool);
-
-struct QueryLightTreeGuard(bool);
-
-impl QueryLightTreeGuard {
-    fn enter() -> Self {
-        let previous = QUERY_LIGHT_TREE.with(|flag| flag.replace(true));
-        Self(previous)
-    }
-}
-
-impl Drop for QueryLightTreeGuard {
-    fn drop(&mut self) {
-        QUERY_LIGHT_TREE.with(|flag| flag.set(self.0));
-    }
-}
-
-impl QueryTemplateContentsGuard {
-    fn enter() -> Self {
-        let previous = QUERY_TEMPLATE_CONTENTS.with(|flag| flag.replace(true));
-        Self(previous)
-    }
-}
-
-impl Drop for QueryTemplateContentsGuard {
-    fn drop(&mut self) {
-        QUERY_TEMPLATE_CONTENTS.with(|flag| flag.set(self.0));
-    }
-}
-
 fn run_query_with_list<'a, Q: SelectorQuery<WaveNode<'a>>>(
     doc: &'a Document,
     scope: NodeId,
@@ -2939,8 +2972,8 @@ fn run_query_with_list<'a, Q: SelectorQuery<WaveNode<'a>>>(
     results: &mut Q::Output,
 ) {
     let _doc_guard = DocGuard::set(doc);
-    let _query_guard = QueryTemplateContentsGuard::enter();
-    let _light_guard = QueryLightTreeGuard::enter();
+    let _query_guard = CellGuard::enter(&QUERY_TEMPLATE_CONTENTS, true);
+    let _light_guard = CellGuard::enter(&QUERY_LIGHT_TREE, true);
     let root = handle(scope);
     stylo_query_selector::<WaveNode<'a>, Q>(root, selector_list, results, MayUseInvalidation::No);
 }
