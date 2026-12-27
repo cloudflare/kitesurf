@@ -701,15 +701,6 @@ fn stringify_native(
         if replacer_callable || replacer.is_object() {
             vm.root_temp(replacer);
         }
-        if !replacer_callable && replacer.is_object() {
-            match super::json_codec::json_stringify_picked_direct(vm, value, replacer, &gap)? {
-                super::json_codec::DirectResult::Value(id) => {
-                    return Ok(Value::from_string(id));
-                }
-                super::json_codec::DirectResult::Omitted => return Ok(Value::UNDEFINED),
-                super::json_codec::DirectResult::Fallback => {}
-            }
-        }
         let (replacer_fn, property_list) = if replacer_callable {
             (Some(replacer), None)
         } else {
@@ -769,12 +760,10 @@ pub(crate) fn json_stringify_shortcut(vm: &mut Vm, argc: u8, first: Value, secon
 
 #[inline(never)]
 fn json_stringify_2_shortcut(vm: &mut Vm, value: Value, replacer: Value) -> u64 {
-    let result = if replacer.is_object() {
-        super::json_codec::json_stringify_picked_direct(vm, value, replacer, "")
-    } else {
-        super::json_codec::json_stringify_direct(vm, value, "")
-    };
-    match result {
+    if replacer.is_object() {
+        return Value::EMPTY.to_bits();
+    }
+    match super::json_codec::json_stringify_direct(vm, value, "") {
         Ok(super::json_codec::DirectResult::Value(id)) => Value::from_string(id).to_bits(),
         Ok(super::json_codec::DirectResult::Omitted) => Value::UNDEFINED.to_bits(),
         Ok(super::json_codec::DirectResult::Fallback) | Err(_) => Value::EMPTY.to_bits(),

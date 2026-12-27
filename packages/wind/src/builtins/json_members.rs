@@ -261,7 +261,7 @@ impl Serializer<'_> {
                 array_proto_plain,
                 ..
             } => (*array_proto, *array_proto_plain),
-            Mode::Raw | Mode::Picked { .. } => (None, false),
+            Mode::Raw => (None, false),
         };
         for (idx, &(entry_start, entry_end, offset)) in layout.entries[start..].iter().enumerate() {
             let value = match inline_cells {

@@ -49,7 +49,7 @@ impl AsciiIndent {
     }
 }
 
-pub(super) enum Mode<'a> {
+pub(super) enum Mode {
     Direct {
         object_proto: Option<ObjectId>,
         array_proto: Option<ObjectId>,
@@ -59,13 +59,12 @@ pub(super) enum Mode<'a> {
         date_proto_plain: bool,
         other_plain_protos: SmallVec<[ObjectId; 8]>,
     },
-    Picked(&'a mut super::picked::PickedState<'a>),
     Raw,
 }
 
-impl Mode<'_> {
+impl Mode {
     pub(super) fn is_direct(&self) -> bool {
-        matches!(self, Self::Direct { .. } | Self::Picked(_))
+        matches!(self, Self::Direct { .. })
     }
 }
 
@@ -74,7 +73,7 @@ pub(super) struct Serializer<'a> {
     pub(super) gap: &'a str,
     pub(super) indent: Option<&'a AsciiIndent>,
     pub(super) stack: SmallVec<[ObjectId; 8]>,
-    pub(super) mode: Mode<'a>,
+    pub(super) mode: Mode,
 }
 
 pub(crate) fn json_stringify_direct(
@@ -372,7 +371,7 @@ impl Serializer<'_> {
             Mode::Direct {
                 object_proto, array_proto, object_proto_plain, array_proto_plain, ..
             } => Some((*object_proto, *array_proto, *object_proto_plain, *array_proto_plain)),
-            Mode::Raw | Mode::Picked(_) => None,
+            Mode::Raw => None,
         };
         if let Some((object_proto, array_proto, object_proto_plain, array_proto_plain)) = direct {
             let plain = header.kind == ObjectKind::Ordinary && header.aux_u32 == 0
@@ -408,16 +407,12 @@ impl Serializer<'_> {
                     date_proto_plain,
                     ..
                 } => header.proto == *date_proto && *date_proto_plain,
-                Mode::Picked(state) => header.proto == state.date_proto && state.date_proto_plain,
                 Mode::Raw => false,
             };
             if date_ok {
                 self.write_date_iso(f64::from_bits(header.payload));
                 return Ok(true);
             }
-        }
-        if matches!(&self.mode, Mode::Picked(_)) {
-            return self.write_picked_object_entry(id, header, ctx, depth);
         }
         if self.mode.is_direct()
             && (is_exotic(header)
@@ -486,16 +481,6 @@ impl Serializer<'_> {
                     *array_proto_plain,
                     other_plain_protos,
                 ),
-                Mode::Picked(state) => {
-                    let state = &mut **state;
-                    (
-                        state.object_proto,
-                        state.array_proto,
-                        state.object_proto_plain,
-                        state.array_proto_plain,
-                        &mut state.other_plain_protos,
-                    )
-                }
                 Mode::Raw => return true,
             };
         if Some(id) == object_proto {

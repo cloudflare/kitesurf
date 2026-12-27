@@ -72,9 +72,7 @@ impl Serializer<'_> {
                 *object_proto_plain,
                 *array_proto_plain,
             ),
-            super::stringify::Mode::Raw | super::stringify::Mode::Picked(_) => {
-                (None, None, false, false)
-            }
+            super::stringify::Mode::Raw => (None, None, false, false),
         }
     }
     pub(crate) fn populate_missed_shapes(
