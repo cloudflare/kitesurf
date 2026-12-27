@@ -198,12 +198,13 @@ fn feature_switch(value: ExtValue) -> Option<ExtValue> {
 }
 
 /// Sort settings by tag and keep the last value of each repeated tag.
-fn dedup_settings(entries: Vec<(Box<str>, ExtValue)>) -> Vec<(Box<str>, ExtValue)> {
+fn dedup_settings(mut entries: Vec<(Box<str>, ExtValue)>) -> Vec<(Box<str>, ExtValue)> {
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut out: Vec<(Box<str>, ExtValue)> = Vec::with_capacity(entries.len());
     for entry in entries {
-        match out.binary_search_by(|item| item.0.as_ref().cmp(entry.0.as_ref())) {
-            Ok(idx) => out[idx] = entry,
-            Err(idx) => out.insert(idx, entry),
+        match out.last_mut() {
+            Some(last) if last.0 == entry.0 => *last = entry,
+            _ => out.push(entry),
         }
     }
     out
@@ -405,10 +406,12 @@ fn variant_alternates(
             if !crate::ascii::eq_ci(&unescape_css(component.text()), "historical-forms") {
                 return None;
             }
-            if slots[1].is_some() {
+            if slots.get(1).is_some_and(|slot| slot.is_some()) {
                 return None;
             }
-            slots[1] = Some(ExtValue::Keyword("historical-forms"));
+            if let Some(entry) = slots.get_mut(1) {
+                *entry = Some(ExtValue::Keyword("historical-forms"));
+            }
             continue;
         }
         if component.kind() != ComponentKind::Function {
@@ -416,9 +419,10 @@ fn variant_alternates(
         }
         let name = unescape_css(component.name()).to_ascii_lowercase();
         let (slot, single) = alternate_slot(&name)?;
-        if slots[slot].is_some() {
+        if slots.get(slot).is_some_and(|slot| slot.is_some()) {
             return None;
         }
+        let slot_name = *ALTERNATE_NAMES.get(slot)?;
         let syntax = if single {
             &CUSTOM_IDENT
         } else {
@@ -429,10 +433,12 @@ fn variant_alternates(
         if inner.peek().is_some() {
             return None;
         }
-        slots[slot] = Some(ExtValue::Func {
-            name: ALTERNATE_NAMES[slot],
-            args: Box::new(args),
-        });
+        if let Some(entry) = slots.get_mut(slot) {
+            *entry = Some(ExtValue::Func {
+                name: slot_name,
+                args: Box::new(args),
+            });
+        }
     }
     let items: Vec<ExtValue> = slots.into_iter().flatten().collect();
     Some(ExtValue::List {

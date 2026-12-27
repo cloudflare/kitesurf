@@ -298,7 +298,9 @@ fn parse_rect(
 
 /// Expand one to four rect sides to four in CSS order.
 fn expand_rect(sides: Vec<ExtValue>) -> Vec<ExtValue> {
-    let first = &sides[0];
+    let Some(first) = sides.first() else {
+        return Vec::new();
+    };
     let second = sides.get(1).unwrap_or(first);
     let third = sides.get(2).unwrap_or(first);
     let fourth = sides.get(3).unwrap_or(second);

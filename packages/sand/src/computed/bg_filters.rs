@@ -169,13 +169,13 @@ fn drop_shadow(args: &str, env: &Env) -> Option<FilterOp> {
     if tokens.is_empty() { return None; }
     let color_of = |tok: &str| parse_color(tok, env.1).map(rgba8_opt);
     let (mut idx, mut color, mut color_set) = (0usize, None, false);
-    if let Some(c) = color_of(tokens[0]) { color = c; color_set = true; idx = 1; }
+    if let Some(c) = tokens.first().and_then(|tok| color_of(tok)) { color = c; color_set = true; idx = 1; }
     let offset_x = parse_px_length(tokens.get(idx)?, env.0, env.2)?;
     let offset_y = parse_px_length(tokens.get(idx + 1)?, env.0, env.2)?;
     idx += 2;
     let mut blur = 0.0;
     if let Some(value) = tokens.get(idx).and_then(|t| parse_px_nonneg(t, env.0, env.2)) { blur = value; idx += 1; }
-    if !color_set && idx < tokens.len() { if let Some(c) = color_of(tokens[idx]) { color = c; idx += 1; } }
+    if !color_set && idx < tokens.len() { if let Some(c) = tokens.get(idx).and_then(|tok| color_of(tok)) { color = c; idx += 1; } }
     (idx == tokens.len()).then_some(FilterOp::DropShadow { offset_x, offset_y, blur, color })
 }
 #[rustfmt::skip]
@@ -205,15 +205,16 @@ fn bg_layer(layer: &str, env: &Env) -> Option<BgImage> {
     let (name, args) = function(s)?;
     if crate::ascii::eq_ci(name, "paint") {
         let first = args.split(',').next()?.trim_ascii();
-        let valid = !first.is_empty() && first.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) && !first.as_bytes()[0].is_ascii_digit();
+        let valid = !first.is_empty() && first.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) && first.bytes().next().is_some_and(|b| !b.is_ascii_digit());
         if valid { return Some(BgImage::Raw(wrapped("paint(", args.trim_ascii(), ")"))); }
         return None;
     }
     if crate::ascii::eq_ci(name, "light-dark") {
         let parts = split_tokens(args, Sep::Comma, env.2, false)?;
         if parts.len() != 2 { return None; }
-        let a = bg_layer(parts[0], env)?;
-        let _b = bg_layer(parts[1], env)?;
+        let [a, b] = parts.as_slice() else { return None; };
+        let a = bg_layer(a, env)?;
+        let _b = bg_layer(b, env)?;
         return Some(if env.1 { _b } else { a });
     }
     if crate::ascii::eq_ci(name, "image-set") || crate::ascii::eq_ci(name, "-webkit-image-set") { return parse_image_set(args, env); }
@@ -223,20 +224,22 @@ fn bg_layer(layer: &str, env: &Env) -> Option<BgImage> {
 }
 #[rustfmt::skip]
 fn has_res_unit(s: &str) -> bool {
-    ["dppx", "dpi", "dpcm"].iter().any(|u| s.contains(u)) || s.as_bytes().windows(2).any(|w| w[0].is_ascii_digit() && w[1] == b'x')
+    ["dppx", "dpi", "dpcm"].iter().any(|u| s.contains(u)) || s.as_bytes().windows(2).any(|w| matches!(w, [a, b] if a.is_ascii_digit() && *b == b'x'))
 }
-#[rustfmt::skip] fn spaced_op(b: &[u8], i: usize) -> bool { i > 0 && i + 1 < b.len() && b[i - 1] == b' ' && b[i + 1] == b' ' }
+#[rustfmt::skip] fn spaced_op(b: &[u8], i: usize) -> bool { i > 0 && b.get(i - 1) == Some(&b' ') && b.get(i + 1) == Some(&b' ') }
 #[rustfmt::skip] #[cold] #[inline(never)]
 fn is_calc_resolution(inner: &str) -> bool {
     if !has_res_unit(inner) { return false; }
     let b = inner.as_bytes();
     let (mut depth, mut start, mut i) = (0usize, 0usize, 0usize);
     while i < b.len() {
-        match b[i] {
+        let Some(&byte) = b.get(i) else { break; };
+        match byte {
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
             b'+' | b'-' if depth == 0 && spaced_op(b, i) => {
-                let p = inner[start..i].trim_ascii();
+                let Some(p) = inner.get(start..i) else { return false; };
+                let p = p.trim_ascii();
                 if !p.is_empty() && !has_res_unit(p) { return false; }
                 start = i + 1;
             }
@@ -244,7 +247,8 @@ fn is_calc_resolution(inner: &str) -> bool {
         }
         i += 1;
     }
-    let tail = inner[start..].trim_ascii();
+    let Some(tail) = inner.get(start..) else { return false; };
+    let tail = tail.trim_ascii();
     tail.is_empty() || has_res_unit(tail)
 }
 #[rustfmt::skip]
@@ -256,11 +260,13 @@ fn is_resolution(tok: &str) -> bool {
 #[rustfmt::skip] #[cold] #[inline(never)]
 fn is_single_quoted_str(tok: &str) -> bool {
     let b = tok.as_bytes();
-    if b.len() < 2 || (b[0] != b'"' && b[0] != b'\'') || b[b.len() - 1] != b[0] { return false; }
-    let (q, mut i) = (b[0], 1);
+    let Some(&first) = b.first() else { return false; };
+    if b.len() < 2 || (first != b'"' && first != b'\'') || b.last() != Some(&first) { return false; }
+    let (q, mut i) = (first, 1);
     while i + 1 < b.len() {
-        if b[i] == b'\\' && i + 2 < b.len() { i += 2; continue; }
-        if b[i] == q { return false; }
+        let Some(&byte) = b.get(i) else { break; };
+        if byte == b'\\' && i + 2 < b.len() { i += 2; continue; }
+        if byte == q { return false; }
         i += 1;
     }
     true
@@ -279,22 +285,24 @@ fn is_image_set_item_image(tok: &str, env: &Env) -> bool {
 fn parse_image_set(args: &str, env: &Env) -> Option<BgImage> {
     let items = split_tokens(args, Sep::Comma, env.2, false)?;
     if items.is_empty() { return None; }
-    let mut out_items = Vec::with_capacity(items.len());
-    for item in items {
+    let mut out = String::with_capacity(args.len() + 16);
+    out.push_str("image-set(");
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 { out.push_str(", "); }
         let toks = split_tokens(item, Sep::Whitespace, env.2, false)?;
-        if toks.is_empty() || toks.len() > 3 || !is_image_set_item_image(toks[0], env) { return None; }
-        let mut parts_out = Vec::with_capacity(toks.len());
-        if is_single_quoted_str(toks[0]) { parts_out.push(wrapped("url(", toks[0], ")")); }
-        else { parts_out.push(toks[0].to_owned()); }
+        let &first = toks.first()?;
+        if toks.len() > 3 || !is_image_set_item_image(first, env) { return None; }
+        if is_single_quoted_str(first) { out.push_str("url("); out.push_str(first); out.push(')'); }
+        else { out.push_str(first); }
         let (mut has_res, mut has_type) = (false, false);
-        for &tok in &toks[1..] {
-            if !has_res && is_resolution(tok) { has_res = true; parts_out.push(canon_resolution(tok)); }
-            else if !has_type && is_type_fn(tok) { has_type = true; parts_out.push(tok.to_owned()); }
+        for &tok in toks.get(1..).unwrap_or(&[]) {
+            if !has_res && is_resolution(tok) { has_res = true; out.push(' '); out.push_str(&canon_resolution(tok)); }
+            else if !has_type && is_type_fn(tok) { has_type = true; out.push(' '); out.push_str(tok); }
             else { return None; }
         }
-        out_items.push(parts_out.join(" "));
     }
-    Some(BgImage::Raw(wrapped("image-set(", &out_items.join(", "), ")")))
+    out.push(')');
+    Some(BgImage::Raw(out))
 }
 #[rustfmt::skip]
 fn canon_resolution(tok: &str) -> String {
@@ -313,7 +321,7 @@ fn parse_image_fn(args: &str, env: &Env) -> Option<BgImage> {
         if !ok { return None; }
     }
     if parts.len() == 1 {
-        if let Some(ColorValue::Rgba(c)) = parse_color(parts[0].trim_ascii(), env.1) {
+        if let Some(ColorValue::Rgba(c)) = parse_color(parts.first()?.trim_ascii(), env.1) {
             let color = crate::computed::serialize::fmt_color(crate::computed::Rgba8(c));
             return Some(BgImage::Raw(wrapped("image(", &color, ")")));
         }
@@ -342,7 +350,7 @@ fn gradient(kind: &str, args: &str, repeating: bool, env: &Env) -> Option<BgImag
     let first = *parts.first()?;
     let (head, interp, rest) = match (spec.prefix)(first, env) {
         Some((head, interp)) => (head, interp, parts.get(1..)?),
-        None => (GradientHead { dir: spec.default_dir, from_deg: 0.0, prelude: String::new() }, None, &parts[..]),
+        None => (GradientHead { dir: spec.default_dir, from_deg: 0.0, prelude: String::new() }, None, parts.as_slice()),
     };
     if rest.is_empty() || rest.len() > MAX_GRADIENT_STOPS { return None; }
     let conic = matches!(spec.kind, GradientKind::Conic);
@@ -369,10 +377,10 @@ fn gradient_items(parts: &[&str], conic: bool, env: &Env) -> Option<Vec<Gradient
         let color = stop_color(first, env)?;
         let position = match tokens.len() {
             1 => None,
-            2 => Some(stop_position(tokens[1], conic, env)?),
+            2 => Some(stop_position(tokens.get(1).copied()?, conic, env)?),
             3 => {
-                let first = stop_position(tokens[1], conic, env)?;
-                let second = stop_position(tokens[2], conic, env)?;
+                let first = stop_position(tokens.get(1).copied()?, conic, env)?;
+                let second = stop_position(tokens.get(2).copied()?, conic, env)?;
                 items.push(GradientStop::Stop { color, position: Some(first) });
                 Some(second)
             }
@@ -428,7 +436,8 @@ fn finish_prefix(tokens: &[&str], mut idx: usize, mut interp: Option<InterpMetho
 #[rustfmt::skip]
 fn append_at_position(tokens: &[&str], idx: &mut usize, env: &Env, prelude: &mut String) -> bool {
     let Some(next) = at_position_end(tokens, *idx, env) else { return false; };
-    let pos = format_at_position(&tokens[*idx + 1..next], env);
+    let Some(slice) = tokens.get(*idx + 1..next) else { return false; };
+    let pos = format_at_position(slice, env);
     if !pos.is_empty() { if !prelude.is_empty() { prelude.push(' '); } prelude.push_str(&pos); }
     *idx = next;
     true
@@ -440,7 +449,7 @@ fn linear_prefix(part: &str, env: &Env) -> Option<(GradientHead, Option<InterpMe
     let interp = interp_at(&tokens, &mut idx);
     let mut dir = None;
     if idx < tokens.len() {
-        if let Some((value, used)) = line_direction(&tokens[idx..], env) { dir = Some(value); idx += used; }
+        if let Some((value, used)) = line_direction(tokens.get(idx..)?, env) { dir = Some(value); idx += used; }
     }
     let head = GradientHead { dir: dir.unwrap_or(LineDir::Angle(180.0)), from_deg: 0.0, prelude: String::new() };
     finish_prefix(&tokens, idx, interp, dir.is_some(), head)
@@ -477,7 +486,7 @@ fn radial_prefix(part: &str, env: &Env) -> Option<(GradientHead, Option<InterpMe
     let interp = interp_at(&tokens, &mut idx);
     let mut has = false;
     let mut prelude = String::new();
-    if let Some(next) = ending_shape_end(&tokens, idx, env) { prelude = format_ending_shape(&tokens[idx..next], env); idx = next; has = true; }
+    if let Some(next) = ending_shape_end(&tokens, idx, env) { prelude = format_ending_shape(tokens.get(idx..next)?, env); idx = next; has = true; }
     has |= append_at_position(&tokens, &mut idx, env, &mut prelude);
     let head = GradientHead { dir: LineDir::Angle(0.0), from_deg: 0.0, prelude };
     finish_prefix(&tokens, idx, interp, has, head)
@@ -509,15 +518,19 @@ fn push_url(out: &mut String, url: &str) {
     out.push_str("\")");
 }
 #[rustfmt::skip]
-fn fmt_resolved_lp(lp: ResolvedLengthPct, clamp_nonneg: bool) -> String {
-    let mut out = String::new();
+fn push_resolved_lp(out: &mut String, lp: ResolvedLengthPct, clamp_nonneg: bool) {
     match lp {
-        ResolvedLengthPct::Px(px) => { let v = if clamp_nonneg { px.max(0.0) } else { px }; push_num(&mut out, v); out.push_str("px"); }
-        ResolvedLengthPct::Pct(pct) => { let v = if clamp_nonneg { pct.max(0.0) } else { pct }; push_num(&mut out, v); out.push('%'); }
+        ResolvedLengthPct::Px(px) => { let v = if clamp_nonneg { px.max(0.0) } else { px }; push_num(out, v); out.push_str("px"); }
+        ResolvedLengthPct::Pct(pct) => { let v = if clamp_nonneg { pct.max(0.0) } else { pct }; push_num(out, v); out.push('%'); }
         ResolvedLengthPct::Calc { px, pct } => {
-            out.push_str("calc("); push_num(&mut out, pct); out.push_str("% + "); push_num(&mut out, px); out.push_str("px)");
+            out.push_str("calc("); push_num(out, pct); out.push_str("% + "); push_num(out, px); out.push_str("px)");
         }
     }
+}
+#[rustfmt::skip]
+fn fmt_resolved_lp(lp: ResolvedLengthPct, clamp_nonneg: bool) -> String {
+    let mut out = String::new();
+    push_resolved_lp(&mut out, lp, clamp_nonneg);
     out
 }
 #[rustfmt::skip] #[cold] #[inline(never)]
@@ -529,8 +542,12 @@ fn format_ending_shape(tokens: &[&str], env: &Env) -> String {
         else if let Some(lp) = parse_length_or_pct(t, env.0, env.2) { sizes.push(lp); }
     }
     if (1..=2).contains(&sizes.len()) {
-        let parts: Vec<String> = sizes.iter().map(|lp| fmt_resolved_lp(*lp, true)).collect();
-        return parts.join(" ");
+        let mut out = String::with_capacity(sizes.len() * 8);
+        for (index, lp) in sizes.iter().enumerate() {
+            if index > 0 { out.push(' '); }
+            push_resolved_lp(&mut out, *lp, true);
+        }
+        return out;
     }
     let ext = extent.and_then(|e| if crate::ascii::eq_ci(e, "farthest-corner") { None } else { Some(e.to_ascii_lowercase()) });
     match (circle, ext) {
@@ -549,16 +566,30 @@ fn pos_kw_or_lp(tok: &str, env: &Env) -> String {
 #[rustfmt::skip] #[cold] #[inline(never)]
 fn format_at_position(tokens: &[&str], env: &Env) -> String {
     let (x, y) = match tokens.len() {
-        1 => { let t = tokens[0]; if is_vert(t) { ("50%".to_owned(), pos_kw_or_lp(t, env)) } else { (pos_kw_or_lp(t, env), "50%".to_owned()) } }
+        1 => {
+            let Some(t) = tokens.first().copied() else { return String::new(); };
+            if is_vert(t) { ("50%".to_owned(), pos_kw_or_lp(t, env)) } else { (pos_kw_or_lp(t, env), "50%".to_owned()) }
+        }
         2 => {
-            let (a, b) = (tokens[0], tokens[1]);
+            let (Some(a), Some(b)) = (tokens.first().copied(), tokens.get(1).copied()) else { return String::new(); };
             if is_vert(a) || is_horiz(b) { (pos_kw_or_lp(b, env), pos_kw_or_lp(a, env)) }
             else { (pos_kw_or_lp(a, env), pos_kw_or_lp(b, env)) }
         }
-        _ => { let joined: Vec<String> = tokens.iter().map(|t| pos_kw_or_lp(t, env)).collect(); return wrapped("at ", &joined.join(" "), ""); }
+        _ => {
+            let mut out = String::with_capacity(tokens.len() * 6 + 3);
+            out.push_str("at ");
+            for (index, t) in tokens.iter().enumerate() {
+                if index > 0 { out.push(' '); }
+                out.push_str(&pos_kw_or_lp(t, env));
+            }
+            return out;
+        }
     };
     if x == "50%" && y == "50%" { String::new() }
-    else { let joined = [x.as_str(), y.as_str()].join(" "); wrapped("at ", &joined, "") }
+    else {
+        let mut out = String::with_capacity(x.len() + y.len() + 4);
+        out.push_str("at "); out.push_str(&x); out.push(' '); out.push_str(&y); out
+    }
 }
 #[rustfmt::skip] const SHAPE_EXTENTS: [&str; 4] = ["closest-side", "farthest-side", "closest-corner", "farthest-corner"];
 #[rustfmt::skip] fn is_extent(token: &str) -> bool { SHAPE_EXTENTS.iter().any(|extent| crate::ascii::eq_ci(token, extent)) }
@@ -659,7 +690,7 @@ fn unary_filter(op: &FilterOp) -> Option<(&'static FilterSpec, f32)> {
         FilterOp::Opacity(v) => (6, *v), FilterOp::Sepia(v) => (7, *v), FilterOp::HueRotate(v) => (8, *v),
         FilterOp::DropShadow { .. } | FilterOp::Url(_) => return None,
     };
-    Some((&FILTER_SPECS[index], value))
+    Some((FILTER_SPECS.get(index)?, value))
 }
 #[rustfmt::skip]
 pub fn write_filter_list(filters: &[FilterOp], current: Rgba8) -> String {

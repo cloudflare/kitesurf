@@ -382,7 +382,8 @@ fn parse_cubic_bezier(
         }
         *slot = parse_number(inp, pool, ctx)?;
     }
-    if !(0.0..=1.0).contains(&nums[0]) || !(0.0..=1.0).contains(&nums[2]) {
+    let [x1, _, x2, _] = nums;
+    if !(0.0..=1.0).contains(&x1) || !(0.0..=1.0).contains(&x2) {
         return None;
     }
     let items = Box::new(nums.map(ExtValue::Number));
@@ -475,11 +476,9 @@ fn parse_linear_stop(
 }
 
 fn build_linear(mut stops: Vec<LinearStop>, largest: Option<f32>) -> Option<Vec<(f32, f32)>> {
-    if stops.is_empty() {
-        return None;
-    }
+    let first = *stops.first()?;
     if stops.len() == 1 {
-        return Some(vec![(stops[0].y, 0.0)]);
+        return Some(vec![(first.y, 0.0)]);
     }
     let last_x = largest.filter(|x| *x > 1.0).unwrap_or(1.0);
     if let Some(last) = stops.last_mut() {
@@ -488,7 +487,7 @@ fn build_linear(mut stops: Vec<LinearStop>, largest: Option<f32>) -> Option<Vec<
         }
     }
     let mut result: Vec<(f32, f32)> = Vec::with_capacity(stops.len());
-    result.push((stops[0].y, stops[0].x?));
+    result.push((first.y, first.x?));
     for (i, stop) in stops.iter().enumerate().skip(1) {
         let Some(x) = stop.x else { continue };
         let divisor = i - result.len() + 1;
