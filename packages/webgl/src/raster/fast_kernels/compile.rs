@@ -75,6 +75,23 @@ impl RawOp {
     pub(super) fn c(&self) -> [RVal; 4] {
         self.c
     }
+
+    /// Builds an op whose only operand run is `a` and whose `imm` byte is set.
+    fn custom(kind: u8, width: u8, dst: u16, lanes: u8, a: [RVal; 4], imm: u8) -> Self {
+        Self {
+            kind,
+            width,
+            dst,
+            lanes,
+            a,
+            b: [RVal::Unused; 4],
+            c: [RVal::Unused; 4],
+            d: [RVal::Unused; 4],
+            du: RVal::Unused,
+            dv: RVal::Unused,
+            imm,
+        }
+    }
 }
 
 /// Marks an operand the op does not read.
@@ -116,18 +133,31 @@ fn emit_op(
         *regs.get_mut(dst as usize + k as usize)? = Some(RVal::Temp(dst + k));
     }
     raw.push(RawOp {
-        kind,
-        width,
-        dst,
-        lanes,
-        a: av,
         b: bv,
         c: cv,
-        d: [RVal::Unused; 4],
-        du: RVal::Unused,
-        dv: RVal::Unused,
-        imm: 0,
+        ..RawOp::custom(kind, width, dst, lanes, av, 0)
     });
+    Some(())
+}
+
+/// Appends one micro-op and sets its immediate byte.
+#[allow(clippy::too_many_arguments)]
+fn emit_imm_op(
+    raw: &mut Vec<RawOp>,
+    regs: &mut [Option<RVal>],
+    kind: u8,
+    width: u8,
+    dst: u16,
+    lanes: u8,
+    a: u16,
+    b: u16,
+    c: u16,
+    imm: u8,
+) -> Option<()> {
+    emit_op(raw, regs, kind, width, dst, lanes, a, b, c)?;
+    if let Some(last) = raw.last_mut() {
+        last.imm = imm;
+    }
     Some(())
 }
 
@@ -588,17 +618,9 @@ fn fuse_lit_ops(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4]) {
             let dead = (0..3).all(|r| !reg_live_after(raw, out_vals, i + 2, first.dst() + r));
             if lanes_ok && dead {
                 raw[i] = RawOp {
-                    kind: K_NORM3_BIN,
-                    width: 3,
-                    dst: second.dst(),
-                    lanes: 3,
-                    a: first.a(),
                     b: first.b(),
-                    c: [RVal::Unused; 4],
-                    d: [RVal::Unused; 4],
-                    du: RVal::Unused,
-                    dv: RVal::Unused,
                     imm: u8::from(first.kind() == K_VSUB),
+                    ..RawOp::custom(K_NORM3_BIN, 3, second.dst(), 3, first.a(), 0)
                 };
                 raw.remove(i + 1);
                 i += 1;
@@ -616,17 +638,9 @@ fn fuse_lit_ops(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4]) {
             && !reg_live_after(raw, out_vals, i + 2, first.dst())
         {
             raw[i] = RawOp {
-                kind: K_DOT3_MAX,
-                width: 3,
-                dst: second.dst(),
-                lanes: 1,
-                a: first.a(),
                 b: first.b(),
                 c: second.b(),
-                d: [RVal::Unused; 4],
-                du: RVal::Unused,
-                dv: RVal::Unused,
-                imm: 0,
+                ..RawOp::custom(K_DOT3_MAX, 3, second.dst(), 1, first.a(), 0)
             };
             raw.remove(i + 1);
             i += 1;
@@ -675,17 +689,9 @@ pub(super) fn fuse_clamp_ops(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4]) {
             continue;
         }
         raw[i] = RawOp {
-            kind: K_VCLAMPS,
-            width,
-            dst: second.dst(),
-            lanes: width,
-            a: first.a(),
             b: first.b(),
             c: second.b(),
-            d: [RVal::Unused; 4],
-            du: RVal::Unused,
-            dv: RVal::Unused,
-            imm: 0,
+            ..RawOp::custom(K_VCLAMPS, width, second.dst(), width, first.a(), 0)
         };
         raw.remove(i + 1);
         i += 1;
@@ -712,35 +718,19 @@ fn fuse_sin_ops(raw: &mut Vec<RawOp>, out_vals: &[RVal; 4]) {
         }
         let fused = if first.kind() == K_MUL {
             RawOp {
-                kind: K_EXT,
-                width: 1,
-                dst: second.dst(),
-                lanes: 1,
-                a: first.a(),
                 b: first.b(),
-                c: [RVal::Unused; 4],
-                d: [RVal::Unused; 4],
-                du: RVal::Unused,
-                dv: RVal::Unused,
                 imm: if second.imm == EXT_SIN {
                     EXT_MUL_SIN
                 } else {
                     EXT_MUL_COS
                 },
+                ..RawOp::custom(K_EXT, 1, second.dst(), 1, first.a(), 0)
             }
         } else if first.kind() == K_MULADD && second.imm == EXT_SIN {
             RawOp {
-                kind: K_MULADD_SIN,
-                width: 1,
-                dst: second.dst(),
-                lanes: 1,
-                a: first.a(),
                 b: first.b(),
                 c: first.c(),
-                d: [RVal::Unused; 4],
-                du: RVal::Unused,
-                dv: RVal::Unused,
-                imm: 0,
+                ..RawOp::custom(K_MULADD_SIN, 1, second.dst(), 1, first.a(), 0)
             }
         } else {
             i += 1;
@@ -1711,237 +1701,102 @@ fn temp_read(
     Some(())
 }
 
+/// Lane counts `[a, b, c, write]` of a micro-op's temporary runs.
+fn temp_shape(kind: u8, flag: bool, width: u8) -> Option<[u8; 4]> {
+    match kind {
+        K_MOV | K_NEG => Some([1, 0, 0, 1]),
+        K_CMP | K_AND => Some([1, 1, 0, 1]),
+        K_ADD | K_SUB | K_MUL | K_DIV | K_MAX | K_MIN => match (flag, kind, width) {
+            (true, K_MIN, _) => Some([width, 1, 1, width]),
+            (true, K_MUL | K_DIV, _) => Some([width, width, width, width]),
+            (true, _, _) => None,
+            (false, _, 1) => Some([1, 1, 0, 1]),
+            (false, _, _) => Some([width, width, 0, width]),
+        },
+        K_VADD | K_VSUB | K_VMUL | K_VMULS => match (flag, kind) {
+            (true, _) => Some([width, 1, 1, width]),
+            (false, K_VMULS) => Some([width, 1, 0, width]),
+            (false, _) => Some([width, width, 0, width]),
+        },
+        K_VFMADD => Some([width, width, width, width]),
+        K_VFMADDS => Some([width, 1, width, width]),
+        K_SELECT if flag => Some([1, width, width, width]),
+        K_SELECT => Some([1, 1, 1, 1]),
+        K_CLAMP => Some([1, 1, 1, 1]),
+        K_POW if flag => Some([width, width, 1, width]),
+        K_POW => Some([1, 1, 0, 1]),
+        K_MULADD if flag => Some([1, 1, 1, 1]),
+        K_MULADD => Some([width, 1, width, width]),
+        K_SQRT if flag => Some([1, 1, 0, 1]),
+        K_SQRT | K_RSQRT => Some([1, 0, 0, 1]),
+        K_DOT3 => Some([3, 3, 0, 1]),
+        K_NORM3 => Some([3, 0, 0, 3]),
+        K_NORM3_BIN => Some([3, 3, 0, 3]),
+        K_DOT3_MAX => Some([3, 3, 1, 1]),
+        K_SAMPLE2D => Some([1, 1, 0, 4]),
+        K_SAMPLE2D_MULS | K_SAMPLE2D_MADD => Some([1, 1, 1, width]),
+        K_LOAD => Some([0, 0, 0, width]),
+        K_DISCARD_IF => Some([1, 0, 0, 0]),
+        K_DISCARD_CMP => Some([1, 1, 0, 0]),
+        _ => None,
+    }
+}
+
+/// Lane counts for the `K_EXT` ladder selected by the `c` byte.
+fn ext_temp_shape(code: u8, width: u8) -> Option<[u8; 4]> {
+    match code {
+        EXT_REFLECT3 => Some([3, 3, 0, 3]),
+        EXT_SINCOS => Some([1, 0, 0, 2]),
+        EXT_SAMPLE2D_LOD | EXT_SAMPLE_CUBE | EXT_SAMPLE2D_SHADOW => Some([3, 0, 0, width]),
+        EXT_SAMPLE_CUBE_LOD => Some([4, 0, 0, width]),
+        EXT_MUL_SIN | EXT_MUL_COS => Some([1, 1, 0, 1]),
+        EXT_VADDS | EXT_VSUBS | EXT_VSUBR | EXT_VMAXS | EXT_VMINS | EXT_VDIVS | EXT_VSTEPS
+        | EXT_VSTEPR | EXT_VDIVR => Some([width, 1, 0, width]),
+        EXT_VNEG..=EXT_VCOS => Some([width, 0, 0, width]),
+        EXT_SIN | EXT_COS | EXT_ABS | EXT_FLOOR | EXT_FRACT | EXT_EXP | EXT_EXP2 | EXT_LOG
+        | EXT_LOG2 | EXT_DFDX | EXT_DFDY | EXT_FWIDTH => Some([1, 0, 0, 1]),
+        EXT_FRAG_X | EXT_FRAG_Y => Some([0, 0, 0, 1]),
+        _ => None,
+    }
+}
+
 /// Decodes the temporary runs one micro-op reads and writes, matching the evaluator arms.
 fn decode_op_temps(op: &MicroOp) -> Option<OpTemps> {
     let full = op.kind();
     let kind = full & 0x1f;
     let width = ((full >> 5) & 3) + 1;
     let flag = full & 0x80 != 0;
+    let lanes = if kind == K_DOT3_MAX && flag {
+        ext_temp_shape(op.c(), width)?
+    } else {
+        temp_shape(kind, flag, width)?
+    };
     let mut out = OpTemps::NONE;
     let mut count = 0usize;
+    temp_read(TempField::A, op.a(), lanes[0], &mut out.reads, &mut count)?;
+    temp_read(TempField::B, op.b(), lanes[1], &mut out.reads, &mut count)?;
+    temp_read(TempField::C, op.c(), lanes[2], &mut out.reads, &mut count)?;
+    let base = if matches!(kind, K_SAMPLE2D_MULS | K_SAMPLE2D_MADD) {
+        op.dst() & 31
+    } else {
+        op.dst()
+    };
+    if kind == K_SAMPLE2D_MADD {
+        temp_read(TempField::Dst, base, lanes[3], &mut out.reads, &mut count)?;
+    }
+    let write_lanes = lanes[3];
+    if write_lanes > 4
+        || (write_lanes != 0 && usize::from(base) + usize::from(write_lanes) > MAX_TEMPS)
     {
-        let mut push = |field: TempField, src: u8, lanes: u8| -> Option<()> {
-            temp_read(field, src, lanes, &mut out.reads, &mut count)
-        };
-        let mut write = |base: u8, lanes: u8| -> Option<()> {
-            if lanes == 0 {
-                return Some(());
-            }
-            if lanes > 4 || usize::from(base) + usize::from(lanes) > MAX_TEMPS {
-                return None;
-            }
-            out.write = Some(TempRun {
-                field: TempField::Dst,
-                base,
-                lanes,
-                events: [0; 4],
-            });
-            Some(())
-        };
-        match kind {
-            K_MOV | K_NEG => {
-                push(TempField::A, op.a(), 1)?;
-                write(op.dst(), 1)?;
-            }
-            K_CMP | K_AND => {
-                push(TempField::A, op.a(), 1)?;
-                push(TempField::B, op.b(), 1)?;
-                write(op.dst(), 1)?;
-            }
-            K_ADD | K_SUB | K_MUL | K_DIV | K_MAX | K_MIN => {
-                if flag && kind == K_MIN {
-                    push(TempField::A, op.a(), width)?;
-                    push(TempField::B, op.b(), 1)?;
-                    push(TempField::C, op.c(), 1)?;
-                    write(op.dst(), width)?;
-                } else if flag && (kind == K_MUL || kind == K_DIV) {
-                    push(TempField::A, op.a(), width)?;
-                    push(TempField::B, op.b(), width)?;
-                    push(TempField::C, op.c(), width)?;
-                    write(op.dst(), width)?;
-                } else if flag {
-                    return None;
-                } else if width == 1 {
-                    push(TempField::A, op.a(), 1)?;
-                    push(TempField::B, op.b(), 1)?;
-                    write(op.dst(), 1)?;
-                } else {
-                    push(TempField::A, op.a(), width)?;
-                    push(TempField::B, op.b(), width)?;
-                    write(op.dst(), width)?;
-                }
-            }
-            K_VADD | K_VSUB | K_VMUL | K_VMULS => {
-                if flag {
-                    push(TempField::A, op.a(), width)?;
-                    push(TempField::B, op.b(), 1)?;
-                    push(TempField::C, op.c(), 1)?;
-                    write(op.dst(), width)?;
-                } else if kind == K_VMULS {
-                    push(TempField::A, op.a(), width)?;
-                    push(TempField::B, op.b(), 1)?;
-                    write(op.dst(), width)?;
-                } else {
-                    push(TempField::A, op.a(), width)?;
-                    push(TempField::B, op.b(), width)?;
-                    write(op.dst(), width)?;
-                }
-            }
-            K_VFMADD => {
-                push(TempField::A, op.a(), width)?;
-                push(TempField::B, op.b(), width)?;
-                push(TempField::C, op.c(), width)?;
-                write(op.dst(), width)?;
-            }
-            K_VFMADDS => {
-                push(TempField::A, op.a(), width)?;
-                push(TempField::B, op.b(), 1)?;
-                push(TempField::C, op.c(), width)?;
-                write(op.dst(), width)?;
-            }
-            K_SELECT => {
-                if flag {
-                    push(TempField::A, op.a(), 1)?;
-                    push(TempField::B, op.b(), width)?;
-                    push(TempField::C, op.c(), width)?;
-                    write(op.dst(), width)?;
-                } else {
-                    push(TempField::A, op.a(), 1)?;
-                    push(TempField::B, op.b(), 1)?;
-                    push(TempField::C, op.c(), 1)?;
-                    write(op.dst(), 1)?;
-                }
-            }
-            K_CLAMP => {
-                push(TempField::A, op.a(), 1)?;
-                push(TempField::B, op.b(), 1)?;
-                push(TempField::C, op.c(), 1)?;
-                write(op.dst(), 1)?;
-            }
-            K_POW => {
-                if flag {
-                    push(TempField::A, op.a(), width)?;
-                    push(TempField::B, op.b(), width)?;
-                    push(TempField::C, op.c(), 1)?;
-                    write(op.dst(), width)?;
-                } else {
-                    push(TempField::A, op.a(), 1)?;
-                    push(TempField::B, op.b(), 1)?;
-                    write(op.dst(), 1)?;
-                }
-            }
-            K_MULADD => {
-                if flag {
-                    push(TempField::A, op.a(), 1)?;
-                    push(TempField::B, op.b(), 1)?;
-                    push(TempField::C, op.c(), 1)?;
-                    write(op.dst(), 1)?;
-                } else {
-                    push(TempField::A, op.a(), width)?;
-                    push(TempField::B, op.b(), 1)?;
-                    push(TempField::C, op.c(), width)?;
-                    write(op.dst(), width)?;
-                }
-            }
-            K_SQRT | K_RSQRT => {
-                if kind == K_SQRT && flag {
-                    push(TempField::A, op.a(), 1)?;
-                    push(TempField::B, op.b(), 1)?;
-                } else {
-                    push(TempField::A, op.a(), 1)?;
-                }
-                write(op.dst(), 1)?;
-            }
-            K_DOT3 => {
-                push(TempField::A, op.a(), 3)?;
-                push(TempField::B, op.b(), 3)?;
-                write(op.dst(), 1)?;
-            }
-            K_NORM3 => {
-                push(TempField::A, op.a(), 3)?;
-                write(op.dst(), 3)?;
-            }
-            K_NORM3_BIN => {
-                push(TempField::A, op.a(), 3)?;
-                push(TempField::B, op.b(), 3)?;
-                write(op.dst(), 3)?;
-            }
-            K_DOT3_MAX if !flag => {
-                push(TempField::A, op.a(), 3)?;
-                push(TempField::B, op.b(), 3)?;
-                push(TempField::C, op.c(), 1)?;
-                write(op.dst(), 1)?;
-            }
-            K_DOT3_MAX => match op.c() {
-                EXT_REFLECT3 => {
-                    push(TempField::A, op.a(), 3)?;
-                    push(TempField::B, op.b(), 3)?;
-                    write(op.dst(), 3)?;
-                }
-                EXT_SINCOS => {
-                    push(TempField::A, op.a(), 1)?;
-                    write(op.dst(), 2)?;
-                }
-                EXT_SAMPLE2D_LOD | EXT_SAMPLE_CUBE | EXT_SAMPLE2D_SHADOW => {
-                    push(TempField::A, op.a(), 3)?;
-                    write(op.dst(), width)?;
-                }
-                EXT_SAMPLE_CUBE_LOD => {
-                    push(TempField::A, op.a(), 4)?;
-                    write(op.dst(), width)?;
-                }
-                EXT_MUL_SIN | EXT_MUL_COS => {
-                    push(TempField::A, op.a(), 1)?;
-                    push(TempField::B, op.b(), 1)?;
-                    write(op.dst(), 1)?;
-                }
-                EXT_VADDS | EXT_VSUBS | EXT_VSUBR | EXT_VMAXS | EXT_VMINS | EXT_VDIVS
-                | EXT_VSTEPS | EXT_VSTEPR | EXT_VDIVR => {
-                    push(TempField::A, op.a(), width)?;
-                    push(TempField::B, op.b(), 1)?;
-                    write(op.dst(), width)?;
-                }
-                EXT_VNEG..=EXT_VCOS => {
-                    push(TempField::A, op.a(), width)?;
-                    write(op.dst(), width)?;
-                }
-                EXT_SIN | EXT_COS | EXT_ABS | EXT_FLOOR | EXT_FRACT | EXT_EXP | EXT_EXP2
-                | EXT_LOG | EXT_LOG2 | EXT_DFDX | EXT_DFDY | EXT_FWIDTH => {
-                    push(TempField::A, op.a(), 1)?;
-                    write(op.dst(), 1)?;
-                }
-                EXT_FRAG_X | EXT_FRAG_Y => {
-                    write(op.dst(), 1)?;
-                }
-                _ => return None,
-            },
-            K_SAMPLE2D => {
-                push(TempField::A, op.a(), 1)?;
-                push(TempField::B, op.b(), 1)?;
-                write(op.dst(), 4)?;
-            }
-            K_SAMPLE2D_MULS | K_SAMPLE2D_MADD => {
-                let base = op.dst() & 31;
-                push(TempField::A, op.a(), 1)?;
-                push(TempField::B, op.b(), 1)?;
-                push(TempField::C, op.c(), 1)?;
-                if kind == K_SAMPLE2D_MADD {
-                    push(TempField::Dst, base, width)?;
-                }
-                write(base, width)?;
-            }
-            K_LOAD => {
-                write(op.dst(), width)?;
-            }
-            K_DISCARD_IF => {
-                push(TempField::A, op.a(), 1)?;
-            }
-            K_DISCARD_CMP => {
-                push(TempField::A, op.a(), 1)?;
-                push(TempField::B, op.b(), 1)?;
-            }
-            _ => return None,
-        }
+        return None;
+    }
+    if write_lanes != 0 {
+        out.write = Some(TempRun {
+            field: TempField::Dst,
+            base,
+            lanes: write_lanes,
+            events: [0; 4],
+        });
     }
     out.read_count = count as u8;
     Some(out)
@@ -2423,40 +2278,21 @@ fn emit_ir_op(
                 *regs.get_mut(dst as usize + k as usize)? = Some(v);
             }
         }
-        Op::Neg { dst, src } => {
-            emit_op(raw, regs, K_NEG, 1, dst, 1, src, NO_REG, NO_REG)?;
-        }
-        Op::Not { dst, src } => {
-            emit_op(raw, regs, K_NOT, 1, dst, 1, src, NO_REG, NO_REG)?;
-        }
-        Op::Add { dst, a, b } => {
-            emit_op(raw, regs, K_ADD, 1, dst, 1, a, b, NO_REG)?;
-        }
-        Op::Sub { dst, a, b } => {
-            emit_op(raw, regs, K_SUB, 1, dst, 1, a, b, NO_REG)?;
-        }
-        Op::Mul { dst, a, b } => {
-            emit_op(raw, regs, K_MUL, 1, dst, 1, a, b, NO_REG)?;
-        }
-        Op::Div { dst, a, b } => {
-            emit_op(raw, regs, K_DIV, 1, dst, 1, a, b, NO_REG)?;
-        }
-        Op::MulAdd { dst, a, b, c } => {
-            emit_op(raw, regs, K_MULADD, 1, dst, 1, a, b, c)?;
-        }
-        Op::Max { dst, a, b } => {
-            emit_op(raw, regs, K_MAX, 1, dst, 1, a, b, NO_REG)?;
-        }
-        Op::Min { dst, a, b } => {
-            emit_op(raw, regs, K_MIN, 1, dst, 1, a, b, NO_REG)?;
-        }
+        Op::Neg { dst, src } => emit_op(raw, regs, K_NEG, 1, dst, 1, src, NO_REG, NO_REG)?,
+        Op::Not { dst, src } => emit_op(raw, regs, K_NOT, 1, dst, 1, src, NO_REG, NO_REG)?,
+        Op::Add { dst, a, b } => emit_op(raw, regs, K_ADD, 1, dst, 1, a, b, NO_REG)?,
+        Op::Sub { dst, a, b } => emit_op(raw, regs, K_SUB, 1, dst, 1, a, b, NO_REG)?,
+        Op::Mul { dst, a, b } => emit_op(raw, regs, K_MUL, 1, dst, 1, a, b, NO_REG)?,
+        Op::Div { dst, a, b } => emit_op(raw, regs, K_DIV, 1, dst, 1, a, b, NO_REG)?,
+        Op::MulAdd { dst, a, b, c } => emit_op(raw, regs, K_MULADD, 1, dst, 1, a, b, c)?,
+        Op::Max { dst, a, b } => emit_op(raw, regs, K_MAX, 1, dst, 1, a, b, NO_REG)?,
+        Op::Min { dst, a, b } => emit_op(raw, regs, K_MIN, 1, dst, 1, a, b, NO_REG)?,
         Op::Gt { dst, a, b }
         | Op::Lt { dst, a, b }
         | Op::Le { dst, a, b }
         | Op::Ge { dst, a, b }
         | Op::Eq { dst, a, b }
         | Op::Ne { dst, a, b } => {
-            emit_op(raw, regs, K_CMP, 1, dst, 1, a, b, NO_REG)?;
             let code = match *op {
                 Op::Gt { .. } => CmpOp::Gt as u8,
                 Op::Lt { .. } => CmpOp::Lt as u8,
@@ -2465,56 +2301,46 @@ fn emit_ir_op(
                 Op::Eq { .. } => CmpOp::Eq as u8,
                 _ => CmpOp::Ne as u8,
             };
-            if let Some(last) = raw.last_mut() {
-                last.imm = code;
-            }
+            emit_imm_op(raw, regs, K_CMP, 1, dst, 1, a, b, NO_REG, code)?;
         }
-        Op::And { dst, a, b } => {
-            emit_op(raw, regs, K_AND, 1, dst, 1, a, b, NO_REG)?;
-        }
+        Op::And { dst, a, b } => emit_op(raw, regs, K_AND, 1, dst, 1, a, b, NO_REG)?,
         Op::Step { dst, edge, x } => {
-            emit_op(raw, regs, K_EXT, 1, dst, 1, edge, x, NO_REG)?;
-            if let Some(last) = raw.last_mut() {
-                last.imm = EXT_VSTEPS;
-            }
+            emit_imm_op(raw, regs, K_EXT, 1, dst, 1, edge, x, NO_REG, EXT_VSTEPS)?;
         }
-        Op::Select { dst, cond, t, f } => {
-            emit_op(raw, regs, K_SELECT, 1, dst, 1, cond, t, f)?;
-        }
-        Op::Clamp { dst, x, lo, hi } => {
-            emit_op(raw, regs, K_CLAMP, 1, dst, 1, x, lo, hi)?;
-        }
-        Op::Pow { dst, a, b } => {
-            emit_op(raw, regs, K_POW, 1, dst, 1, a, b, NO_REG)?;
-        }
-        Op::Sqrt { dst, src } => {
-            emit_op(raw, regs, K_SQRT, 1, dst, 1, src, NO_REG, NO_REG)?;
-        }
-        Op::Rsqrt { dst, src } => {
-            emit_op(raw, regs, K_RSQRT, 1, dst, 1, src, NO_REG, NO_REG)?;
-        }
+        Op::Select { dst, cond, t, f } => emit_op(raw, regs, K_SELECT, 1, dst, 1, cond, t, f)?,
+        Op::Clamp { dst, x, lo, hi } => emit_op(raw, regs, K_CLAMP, 1, dst, 1, x, lo, hi)?,
+        Op::Pow { dst, a, b } => emit_op(raw, regs, K_POW, 1, dst, 1, a, b, NO_REG)?,
+        Op::Sqrt { dst, src } => emit_op(raw, regs, K_SQRT, 1, dst, 1, src, NO_REG, NO_REG)?,
+        Op::Rsqrt { dst, src } => emit_op(raw, regs, K_RSQRT, 1, dst, 1, src, NO_REG, NO_REG)?,
         Op::Floor { dst, src }
         | Op::Fract { dst, src }
         | Op::Exp { dst, src }
         | Op::Exp2 { dst, src }
         | Op::Log { dst, src }
-        | Op::Log2 { dst, src } => {
+        | Op::Log2 { dst, src }
+        | Op::Sin { dst, src }
+        | Op::Cos { dst, src }
+        | Op::Abs { dst, src }
+        | Op::DfDx { dst, src }
+        | Op::DfDy { dst, src }
+        | Op::Fwidth { dst, src } => {
             let code = match *op {
                 Op::Floor { .. } => EXT_FLOOR,
                 Op::Fract { .. } => EXT_FRACT,
                 Op::Exp { .. } => EXT_EXP,
                 Op::Exp2 { .. } => EXT_EXP2,
                 Op::Log { .. } => EXT_LOG,
-                _ => EXT_LOG2,
+                Op::Log2 { .. } => EXT_LOG2,
+                Op::Sin { .. } => EXT_SIN,
+                Op::Cos { .. } => EXT_COS,
+                Op::Abs { .. } => EXT_ABS,
+                Op::DfDx { .. } => EXT_DFDX,
+                Op::DfDy { .. } => EXT_DFDY,
+                _ => EXT_FWIDTH,
             };
-            emit_op(raw, regs, K_EXT, 1, dst, 1, src, NO_REG, NO_REG)?;
-            if let Some(last) = raw.last_mut() {
-                last.imm = code;
-            }
+            emit_imm_op(raw, regs, K_EXT, 1, dst, 1, src, NO_REG, NO_REG, code)?;
         }
-        Op::Dot3 { dst, a, b } => {
-            emit_op(raw, regs, K_DOT3, 3, dst, 1, a, b, NO_REG)?;
-        }
+        Op::Dot3 { dst, a, b } => emit_op(raw, regs, K_DOT3, 3, dst, 1, a, b, NO_REG)?,
         Op::Reflect3 { dst, i, n } => {
             let mut a = [RVal::Unused; 4];
             let mut b = [RVal::Unused; 4];
@@ -2522,27 +2348,13 @@ fn emit_ir_op(
                 a[k as usize] = src_of(regs, i.checked_add(k)?)?;
                 b[k as usize] = src_of(regs, n.checked_add(k)?)?;
             }
-            push_custom(
-                raw,
-                regs,
-                RawOp {
-                    kind: R_REFLECT3,
-                    width: 3,
-                    dst,
-                    lanes: 3,
-                    a,
-                    b,
-                    c: [RVal::Unused; 4],
-                    d: [RVal::Unused; 4],
-                    du: RVal::Unused,
-                    dv: RVal::Unused,
-                    imm: 0,
-                },
-            )?;
+            let op = RawOp {
+                b,
+                ..RawOp::custom(R_REFLECT3, 3, dst, 3, a, 0)
+            };
+            push_custom(raw, regs, op)?;
         }
-        Op::Norm3 { dst, src } => {
-            emit_op(raw, regs, K_NORM3, 3, dst, 3, src, NO_REG, NO_REG)?;
-        }
+        Op::Norm3 { dst, src } => emit_op(raw, regs, K_NORM3, 3, dst, 3, src, NO_REG, NO_REG)?,
         Op::VecBin {
             op,
             count,
@@ -2583,10 +2395,7 @@ fn emit_ir_op(
                 VecBinOp::Step => EXT_VSTEPS,
                 VecBinOp::StepR => EXT_VSTEPR,
             };
-            emit_op(raw, regs, K_EXT, count, dst, count, a, s, NO_REG)?;
-            if let Some(last) = raw.last_mut() {
-                last.imm = code;
-            }
+            emit_imm_op(raw, regs, K_EXT, count, dst, count, a, s, NO_REG, code)?;
         }
         Op::VecUn {
             op,
@@ -2605,10 +2414,9 @@ fn emit_ir_op(
                 VecUnOp::Sin => EXT_VSIN,
                 VecUnOp::Cos => EXT_VCOS,
             };
-            emit_op(raw, regs, K_EXT, count, dst, count, src, NO_REG, NO_REG)?;
-            if let Some(last) = raw.last_mut() {
-                last.imm = code;
-            }
+            emit_imm_op(
+                raw, regs, K_EXT, count, dst, count, src, NO_REG, NO_REG, code,
+            )?;
         }
         Op::VecSelect {
             count,
@@ -2709,16 +2517,7 @@ fn emit_ir_op(
                 builtin_id::FRAG_COORD_Y => EXT_FRAG_Y,
                 _ => return None,
             };
-            emit_op(raw, regs, K_EXT, 1, dst, 1, NO_REG, NO_REG, NO_REG)?;
-            if let Some(last) = raw.last_mut() {
-                last.imm = code;
-            }
-        }
-        Op::Sin { dst, src } => {
-            emit_op(raw, regs, K_EXT, 1, dst, 1, src, NO_REG, NO_REG)?;
-            if let Some(last) = raw.last_mut() {
-                last.imm = EXT_SIN;
-            }
+            emit_imm_op(raw, regs, K_EXT, 1, dst, 1, NO_REG, NO_REG, NO_REG, code)?;
         }
         Op::SinCos {
             dst_sin,
@@ -2726,58 +2525,18 @@ fn emit_ir_op(
             src,
         } => {
             let value = src_of(regs, src)?;
-            push_custom(
-                raw,
-                regs,
-                RawOp {
-                    kind: R_SINCOS,
-                    width: 1,
-                    dst: dst_sin,
-                    lanes: 1,
-                    a: [value, RVal::Unused, RVal::Unused, RVal::Unused],
-                    b: [RVal::Unused; 4],
-                    c: [RVal::Unused; 4],
-                    d: [
-                        RVal::Temp(dst_cos),
-                        RVal::Unused,
-                        RVal::Unused,
-                        RVal::Unused,
-                    ],
-                    du: RVal::Unused,
-                    dv: RVal::Unused,
-                    imm: 0,
-                },
-            )?;
-        }
-        Op::Cos { dst, src } => {
-            emit_op(raw, regs, K_EXT, 1, dst, 1, src, NO_REG, NO_REG)?;
-            if let Some(last) = raw.last_mut() {
-                last.imm = EXT_COS;
-            }
-        }
-        Op::Abs { dst, src } => {
-            emit_op(raw, regs, K_EXT, 1, dst, 1, src, NO_REG, NO_REG)?;
-            if let Some(last) = raw.last_mut() {
-                last.imm = EXT_ABS;
-            }
-        }
-        Op::DfDx { dst, src } => {
-            emit_op(raw, regs, K_EXT, 1, dst, 1, src, NO_REG, NO_REG)?;
-            if let Some(last) = raw.last_mut() {
-                last.imm = EXT_DFDX;
-            }
-        }
-        Op::DfDy { dst, src } => {
-            emit_op(raw, regs, K_EXT, 1, dst, 1, src, NO_REG, NO_REG)?;
-            if let Some(last) = raw.last_mut() {
-                last.imm = EXT_DFDY;
-            }
-        }
-        Op::Fwidth { dst, src } => {
-            emit_op(raw, regs, K_EXT, 1, dst, 1, src, NO_REG, NO_REG)?;
-            if let Some(last) = raw.last_mut() {
-                last.imm = EXT_FWIDTH;
-            }
+            let a = [value, RVal::Unused, RVal::Unused, RVal::Unused];
+            let d = [
+                RVal::Temp(dst_cos),
+                RVal::Unused,
+                RVal::Unused,
+                RVal::Unused,
+            ];
+            let op = RawOp {
+                d,
+                ..RawOp::custom(R_SINCOS, 1, dst_sin, 1, a, 0)
+            };
+            push_custom(raw, regs, op)?;
         }
         Op::VecFmadd {
             count,
@@ -2799,10 +2558,7 @@ fn emit_ir_op(
         }
         Op::Sample2D { dst, sampler, u, v } => {
             *samples = samples.saturating_add(1);
-            emit_op(raw, regs, K_SAMPLE2D, 4, dst, 4, u, v, NO_REG)?;
-            if let Some(last) = raw.last_mut() {
-                last.imm = sampler;
-            }
+            emit_imm_op(raw, regs, K_SAMPLE2D, 4, dst, 4, u, v, NO_REG, sampler)?;
         }
         Op::Sample2DLod {
             dst,
@@ -2821,19 +2577,7 @@ fn emit_ir_op(
             push_custom(
                 raw,
                 regs,
-                RawOp {
-                    kind: R_SAMPLE2D_LOD,
-                    width: 3,
-                    dst,
-                    lanes: 4,
-                    a,
-                    b: [RVal::Unused; 4],
-                    c: [RVal::Unused; 4],
-                    d: [RVal::Unused; 4],
-                    du: RVal::Unused,
-                    dv: RVal::Unused,
-                    imm: sampler,
-                },
+                RawOp::custom(R_SAMPLE2D_LOD, 3, dst, 4, a, sampler),
             )?;
         }
         Op::SampleCube {
@@ -2853,19 +2597,7 @@ fn emit_ir_op(
             push_custom(
                 raw,
                 regs,
-                RawOp {
-                    kind: R_SAMPLE_CUBE,
-                    width: 3,
-                    dst,
-                    lanes: 4,
-                    a,
-                    b: [RVal::Unused; 4],
-                    c: [RVal::Unused; 4],
-                    d: [RVal::Unused; 4],
-                    du: RVal::Unused,
-                    dv: RVal::Unused,
-                    imm: sampler,
-                },
+                RawOp::custom(R_SAMPLE_CUBE, 3, dst, 4, a, sampler),
             )?;
         }
         Op::SampleCubeLod {
@@ -2884,19 +2616,7 @@ fn emit_ir_op(
             push_custom(
                 raw,
                 regs,
-                RawOp {
-                    kind: R_SAMPLE_CUBE_LOD,
-                    width: 4,
-                    dst,
-                    lanes: 4,
-                    a,
-                    b: [RVal::Unused; 4],
-                    c: [RVal::Unused; 4],
-                    d: [RVal::Unused; 4],
-                    du: RVal::Unused,
-                    dv: RVal::Unused,
-                    imm: sampler,
-                },
+                RawOp::custom(R_SAMPLE_CUBE_LOD, 4, dst, 4, a, sampler),
             )?;
         }
         Op::Sample2DShadow {
@@ -2916,19 +2636,7 @@ fn emit_ir_op(
             push_custom(
                 raw,
                 regs,
-                RawOp {
-                    kind: R_SAMPLE2D_SHADOW,
-                    width: 3,
-                    dst,
-                    lanes: 1,
-                    a,
-                    b: [RVal::Unused; 4],
-                    c: [RVal::Unused; 4],
-                    d: [RVal::Unused; 4],
-                    du: RVal::Unused,
-                    dv: RVal::Unused,
-                    imm: sampler,
-                },
+                RawOp::custom(R_SAMPLE2D_SHADOW, 3, dst, 1, a, sampler),
             )?;
         }
         _ => return None,
@@ -3181,19 +2889,7 @@ fn remap_high_uniforms(
             *slot = RVal::Uniform(idx);
             mapping.push((idx, fresh16 + k as u16));
         }
-        loads.push(RawOp {
-            kind: K_LOAD,
-            width: len as u8,
-            dst: fresh16,
-            lanes: len as u8,
-            a,
-            b: [RVal::Unused; 4],
-            c: [RVal::Unused; 4],
-            d: [RVal::Unused; 4],
-            du: RVal::Unused,
-            dv: RVal::Unused,
-            imm: 0,
-        });
+        loads.push(RawOp::custom(K_LOAD, len as u8, fresh16, len as u8, a, 0));
         *num_regs = end;
         i += len;
     }
