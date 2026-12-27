@@ -556,6 +556,180 @@ fn adjust_rgba16f_slice(values: &mut [u16], gl_ifmt: u32) {
     }
 }
 
+/// Attachment point named by the `glFramebufferTexture*` and renderbuffer entry points.
+struct AttachmentSlot {
+    color_index: Option<usize>,
+    is_depth: bool,
+    is_stencil: bool,
+}
+
+/// Shared parameters of one blit; the caller only picks the source and destination targets.
+struct BlitOp {
+    src_attachment: usize,
+    src_rect: [i32; 4],
+    dst_attachments: [Option<usize>; MAX_MRT_OUTPUTS],
+    dst_rect: [i32; 4],
+    linear: bool,
+    scissor: Option<Rect>,
+    wants_color: bool,
+    wants_depth: bool,
+    wants_stencil: bool,
+    resolve_color: bool,
+    force_opaque: bool,
+    read_is_integer: bool,
+}
+
+/// Where one blit's source planes come from.
+enum BlitSrc<'a> {
+    /// The default framebuffer, whose depth plane may live in an MSAA slice.
+    Default {
+        target: &'a RenderTarget,
+        depth: &'a RenderTarget,
+    },
+    /// A framebuffer object's live target and its MSAA slices.
+    Fbo(&'a FramebufferObject),
+}
+
+/// Copies the enabled planes of `src` into `dst`, resolving a multisampled source first.
+fn blit_into_target(dst: &mut RenderTarget, src: &BlitSrc<'_>, op: &BlitOp) {
+    let (color, depth, msaa): (&RenderTarget, &RenderTarget, &[RenderTarget]) = match src {
+        BlitSrc::Default { target, depth } => (*target, *depth, &[]),
+        BlitSrc::Fbo(fbo) => (&fbo.target, &fbo.target, &fbo.msaa_slices),
+    };
+    if op.wants_color && op.resolve_color {
+        let mut slices: Vec<&RenderTarget> = Vec::with_capacity(1 + msaa.len());
+        slices.push(color);
+        slices.extend(msaa.iter());
+        for &dst_att in op.dst_attachments.iter().flatten() {
+            dst.resolve_color_from(
+                &slices,
+                op.src_attachment,
+                dst_att,
+                op.src_rect,
+                op.dst_rect,
+                op.scissor,
+                op.force_opaque,
+                op.read_is_integer,
+            );
+        }
+    } else if op.wants_color {
+        for &dst_att in op.dst_attachments.iter().flatten() {
+            dst.blit_color_from(
+                color,
+                op.src_attachment,
+                dst_att,
+                op.src_rect,
+                op.dst_rect,
+                op.linear,
+                op.scissor,
+            );
+        }
+    }
+    if op.wants_depth {
+        dst.blit_depth_from(depth, op.src_rect, op.dst_rect, op.scissor);
+    }
+    if op.wants_stencil {
+        dst.blit_stencil_from(depth, op.src_rect, op.dst_rect, op.scissor);
+    }
+}
+
+/// Blits a target's own plane through a snapshot copy; false when it exceeds `budget`.
+fn blit_own_plane(target: &mut RenderTarget, op: &BlitOp, budget: usize) -> bool {
+    if target
+        .snapshot_byte_size(op.src_attachment, op.src_rect)
+        .is_some_and(|bytes| bytes > budget)
+    {
+        return false;
+    }
+    if let Some((temp, translated)) = target.snapshot_rect(op.src_attachment, op.src_rect) {
+        for &dst_att in op.dst_attachments.iter().flatten() {
+            target.blit_color_from(
+                &temp,
+                0,
+                dst_att,
+                translated,
+                op.dst_rect,
+                op.linear,
+                op.scissor,
+            );
+        }
+    }
+    true
+}
+
+/// Non-layered texture attachment at color slot `index`: `(tex_id, face, level, plane)`.
+fn color_slot_plane(
+    fbo: &FramebufferObject,
+    index: usize,
+) -> Option<(u32, usize, usize, &ColorPlane)> {
+    let Some(Attachment::Texture {
+        id: tex_id,
+        level,
+        face,
+        layer,
+    }) = fbo.colors[index]
+    else {
+        return None;
+    };
+    if layer > 0 {
+        return None;
+    }
+    let plane = fbo.target.colors.get(index).and_then(Option::as_ref)?;
+    Some((tex_id, face, level.max(0) as usize, plane))
+}
+
+/// GL internal format recorded for a level, else the one its texel format implies.
+fn level_gl_ifmt(texture: &Texture, face: usize, level: usize) -> u32 {
+    let recorded = texture.level_gl_format(face, level).map_or(0, |(f, _)| f);
+    if recorded != 0 {
+        return recorded;
+    }
+    texture
+        .level_format(face, level)
+        .map(format_validation::gl_internal_format_for_tex_format)
+        .unwrap_or(0)
+}
+
+/// Attached texture level for a plane writeback: `(texture, level, layered)`, or `None`
+/// when the texture is gone or its level no longer matches the plane.
+fn plane_texture(
+    textures: &mut IdMap<Texture>,
+    id: u32,
+    level: i32,
+    face: usize,
+    layer: usize,
+    width: u32,
+    height: u32,
+) -> Option<(&mut Texture, usize, bool)> {
+    let texture = textures.get_mut(&id)?;
+    let level = level.max(0) as usize;
+    if texture.level_dims(face, level) != Some((width, height)) {
+        return None;
+    }
+    let layered = layer > 0
+        || matches!(
+            texture.target,
+            TextureTarget::Tex2DArray | TextureTarget::Tex3D
+        );
+    Some((texture, level, layered))
+}
+
+/// Charges a texture upload to the memory counter only when it changed the byte size.
+fn upload_texture_accounted(
+    texture: &mut Texture,
+    reuse: bool,
+    memory_bytes: &mut usize,
+    upload: impl FnOnce(&mut Texture),
+) {
+    let old_bytes = if reuse { 0 } else { texture.byte_size() };
+    upload(texture);
+    if reuse {
+        return;
+    }
+    let new_bytes = texture.byte_size();
+    replace_counter_bytes(memory_bytes, old_bytes, new_bytes);
+}
+
 impl GlContext {
     pub(super) fn fbo_for_target(&self, target_gl: u32) -> Option<u32> {
         match target_gl {
@@ -618,30 +792,22 @@ impl GlContext {
         }
     }
 
-    pub fn framebuffer_texture_2d(
-        &mut self,
-        target_gl: u32,
-        attachment: u32,
-        textarget: u32,
-        tex_id: u32,
-        level: i32,
-    ) {
+    /// Resolves `target_gl` to a bound non-zero FBO, reporting the GL error for an
+    /// invalid target or the default framebuffer.
+    fn attachment_fbo(&mut self, target_gl: u32) -> Option<u32> {
         let Some(fbo_id) = self.fbo_for_target(target_gl) else {
             self.set_error(constants::INVALID_ENUM);
-            return;
+            return None;
         };
         if fbo_id == 0 {
             self.set_error(constants::INVALID_OPERATION);
-            return;
+            return None;
         }
-        if level < 0 {
-            self.set_error(constants::INVALID_VALUE);
-            return;
-        }
-        if tex_id != 0 && !self.textures.contains_key(&tex_id) {
-            self.set_error(constants::INVALID_OPERATION);
-            return;
-        }
+        Some(fbo_id)
+    }
+
+    /// Attachment point named by `attachment`: its color slot and depth/stencil flags.
+    fn attachment_slot(&mut self, attachment: u32) -> Option<AttachmentSlot> {
         let color_index = if (constants::COLOR_ATTACHMENT0..=constants::COLOR_ATTACHMENT3)
             .contains(&attachment)
         {
@@ -659,15 +825,121 @@ impl GlContext {
         );
         if color_index.is_none() && !is_depth && !is_stencil {
             self.set_error(constants::INVALID_ENUM);
-            return;
+            return None;
         }
         if color_index.is_some_and(|index| index > 0)
             && self.api == GlApi::WebGl1
             && !self.enabled_extensions.webgl_draw_buffers
         {
             self.set_error(constants::INVALID_ENUM);
+            return None;
+        }
+        Some(AttachmentSlot {
+            color_index,
+            is_depth,
+            is_stencil,
+        })
+    }
+
+    /// True when `fbo_id` already holds `value` at every point `slot` names.
+    fn attachment_unchanged(
+        &self,
+        fbo_id: u32,
+        slot: &AttachmentSlot,
+        value: Option<Attachment>,
+    ) -> bool {
+        self.framebuffers
+            .get(&fbo_id)
+            .is_some_and(|fbo| match slot.color_index {
+                Some(index) => fbo.colors[index] == value,
+                None => {
+                    (!slot.is_depth || fbo.depth == value)
+                        && (!slot.is_stencil || fbo.stencil == value)
+                }
+            })
+    }
+
+    /// Syncs pending pixels, stores the attachment change, and rebuilds the target unless it
+    /// stayed usable. A same-shape color swap syncs only its own plane.
+    fn finish_attachment_change(
+        &mut self,
+        fbo_id: u32,
+        attachment: u32,
+        slot: &AttachmentSlot,
+        value: Option<Attachment>,
+        allow_partial_color: bool,
+    ) {
+        let unchanged = self.attachment_unchanged(fbo_id, slot, value);
+        let partial_color_sync = allow_partial_color
+            && slot.color_index.is_some_and(|index| {
+                let Some(fbo) = self.framebuffers.get(&fbo_id) else {
+                    return false;
+                };
+                match (fbo.colors[index], value) {
+                    (Some(old), Some(new)) if old != new => {
+                        self.attachment_dims(&old) == self.attachment_dims(&new)
+                            && self.attachment_color_format(&old)
+                                == self.attachment_color_format(&new)
+                    }
+                    _ => false,
+                }
+            })
+            && self.framebuffer_target_matches_attachments(fbo_id);
+        if partial_color_sync {
+            if let Some(index) = slot.color_index {
+                let bit = 1u8 << index;
+                if self
+                    .framebuffers
+                    .get(&fbo_id)
+                    .is_some_and(|fbo| fbo.fbo_dirty_mask & bit != 0)
+                {
+                    self.sync_fbo_mask(fbo_id, bit);
+                }
+            }
+        } else {
+            self.sync_framebuffer(fbo_id);
+        }
+        if let Some(index) = slot.color_index {
+            if let Some(fbo) = self.framebuffers.get_mut(&fbo_id) {
+                fbo.colors[index] = value;
+            }
+        } else {
+            self.update_depth_stencil_attachment(
+                fbo_id,
+                attachment,
+                value,
+                slot.is_depth,
+                slot.is_stencil,
+            );
+        }
+        if unchanged && self.framebuffer_target_usable(fbo_id) {
             return;
         }
+        self.refresh_after_attachment_change(fbo_id);
+    }
+
+    pub fn framebuffer_texture_2d(
+        &mut self,
+        target_gl: u32,
+        attachment: u32,
+        textarget: u32,
+        tex_id: u32,
+        level: i32,
+    ) {
+        let Some(fbo_id) = self.attachment_fbo(target_gl) else {
+            return;
+        };
+        if level < 0 {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        if tex_id != 0 && !self.textures.contains_key(&tex_id) {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        let Some(slot) = self.attachment_slot(attachment) else {
+            return;
+        };
         let (face, expected_target) = match textarget {
             constants::TEXTURE_2D => (0, TextureTarget::Tex2D),
             constants::TEXTURE_CUBE_MAP_POSITIVE_X..=constants::TEXTURE_CUBE_MAP_NEGATIVE_Z => (
@@ -688,29 +960,12 @@ impl GlContext {
                 self.set_error(constants::INVALID_VALUE);
                 return;
             }
-        }
-        if tex_id != 0 {
-            let Some(tex) = self.textures.get(&tex_id) else {
-                self.set_error(constants::INVALID_OPERATION);
-                return;
-            };
-            if !tex.ever_bound || tex.target != expected_target {
-                self.set_error(constants::INVALID_OPERATION);
-                return;
-            }
-        }
-        // `textarget` must name the bound texture's own target; a layered texture attaches
-        // through `framebufferTextureLayer` instead of a 2D face.
-        if tex_id != 0 {
-            let expected = if textarget == constants::TEXTURE_2D {
-                TextureTarget::Tex2D
-            } else {
-                TextureTarget::CubeMap
-            };
-            if self
+            // `textarget` must name the bound texture's own target; a layered texture
+            // attaches through framebufferTextureLayer instead of a 2D face.
+            if !self
                 .textures
                 .get(&tex_id)
-                .is_some_and(|t| t.target != expected)
+                .is_some_and(|tex| tex.ever_bound && tex.target == expected_target)
             {
                 self.set_error(constants::INVALID_OPERATION);
                 return;
@@ -726,59 +981,7 @@ impl GlContext {
                 layer: 0,
             })
         };
-        let unchanged = self
-            .framebuffers
-            .get(&fbo_id)
-            .is_some_and(|fbo| match color_index {
-                Some(index) => fbo.colors[index] == attachment_value,
-                None => {
-                    (!is_depth || fbo.depth == attachment_value)
-                        && (!is_stencil || fbo.stencil == attachment_value)
-                }
-            });
-        let partial_color_sync = color_index.is_some_and(|index| {
-            let Some(fbo) = self.framebuffers.get(&fbo_id) else {
-                return false;
-            };
-            match (fbo.colors[index], attachment_value) {
-                (Some(old), Some(new)) if old != new => {
-                    self.attachment_dims(&old) == self.attachment_dims(&new)
-                        && self.attachment_color_format(&old) == self.attachment_color_format(&new)
-                }
-                _ => false,
-            }
-        }) && self.framebuffer_target_matches_attachments(fbo_id);
-        if partial_color_sync {
-            if let Some(index) = color_index {
-                let bit = 1u8 << index;
-                if self
-                    .framebuffers
-                    .get(&fbo_id)
-                    .is_some_and(|fbo| fbo.fbo_dirty_mask & bit != 0)
-                {
-                    self.sync_fbo_mask(fbo_id, bit);
-                }
-            }
-        } else {
-            self.sync_framebuffer(fbo_id);
-        }
-        if let Some(index) = color_index {
-            if let Some(fbo) = self.framebuffers.get_mut(&fbo_id) {
-                fbo.colors[index] = attachment_value;
-            }
-        } else {
-            self.update_depth_stencil_attachment(
-                fbo_id,
-                attachment,
-                attachment_value,
-                is_depth,
-                is_stencil,
-            );
-        }
-        if unchanged && self.framebuffer_target_usable(fbo_id) {
-            return;
-        }
-        self.refresh_after_attachment_change(fbo_id);
+        self.finish_attachment_change(fbo_id, attachment, &slot, attachment_value, true);
     }
 
     /// True when `attachment` names a combined depth-stencil image.
@@ -904,14 +1107,9 @@ impl GlContext {
         if self.lost() {
             return;
         }
-        let Some(fbo_id) = self.fbo_for_target(target_gl) else {
-            self.set_error(constants::INVALID_ENUM);
+        let Some(fbo_id) = self.attachment_fbo(target_gl) else {
             return;
         };
-        if fbo_id == 0 {
-            self.set_error(constants::INVALID_OPERATION);
-            return;
-        }
         if level < 0 || layer < 0 {
             self.set_error(constants::INVALID_VALUE);
             return;
@@ -920,32 +1118,9 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
-        let color_index = if (constants::COLOR_ATTACHMENT0..=constants::COLOR_ATTACHMENT3)
-            .contains(&attachment)
-        {
-            Some((attachment - constants::COLOR_ATTACHMENT0) as usize)
-        } else {
-            None
+        let Some(slot) = self.attachment_slot(attachment) else {
+            return;
         };
-        let is_depth = matches!(
-            attachment,
-            constants::DEPTH_ATTACHMENT | constants::DEPTH_STENCIL_ATTACHMENT
-        );
-        let is_stencil = matches!(
-            attachment,
-            constants::STENCIL_ATTACHMENT | constants::DEPTH_STENCIL_ATTACHMENT
-        );
-        if color_index.is_none() && !is_depth && !is_stencil {
-            self.set_error(constants::INVALID_ENUM);
-            return;
-        }
-        if color_index.is_some_and(|index| index > 0)
-            && self.api == GlApi::WebGl1
-            && !self.enabled_extensions.webgl_draw_buffers
-        {
-            self.set_error(constants::INVALID_ENUM);
-            return;
-        }
         let attachment_value = if tex_id == 0 {
             None
         } else {
@@ -976,34 +1151,7 @@ impl GlContext {
                 layer: layer as usize,
             })
         };
-        let unchanged = self
-            .framebuffers
-            .get(&fbo_id)
-            .is_some_and(|fbo| match color_index {
-                Some(index) => fbo.colors[index] == attachment_value,
-                None => {
-                    (!is_depth || fbo.depth == attachment_value)
-                        && (!is_stencil || fbo.stencil == attachment_value)
-                }
-            });
-        self.sync_framebuffer(fbo_id);
-        if let Some(index) = color_index {
-            if let Some(fbo) = self.framebuffers.get_mut(&fbo_id) {
-                fbo.colors[index] = attachment_value;
-            }
-        } else {
-            self.update_depth_stencil_attachment(
-                fbo_id,
-                attachment,
-                attachment_value,
-                is_depth,
-                is_stencil,
-            );
-        }
-        if unchanged && self.framebuffer_target_usable(fbo_id) {
-            return;
-        }
-        self.refresh_after_attachment_change(fbo_id);
+        self.finish_attachment_change(fbo_id, attachment, &slot, attachment_value, false);
     }
 
     pub fn framebuffer_renderbuffer(
@@ -1017,14 +1165,9 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         }
-        let Some(fbo_id) = self.fbo_for_target(target_gl) else {
-            self.set_error(constants::INVALID_ENUM);
+        let Some(fbo_id) = self.attachment_fbo(target_gl) else {
             return;
         };
-        if fbo_id == 0 {
-            self.set_error(constants::INVALID_OPERATION);
-            return;
-        }
         if rb_id != 0 {
             let Some(rb) = self.renderbuffers.get(&rb_id) else {
                 self.set_error(constants::INVALID_OPERATION);
@@ -1035,65 +1178,15 @@ impl GlContext {
                 return;
             }
         }
-        let color_index = if (constants::COLOR_ATTACHMENT0..=constants::COLOR_ATTACHMENT3)
-            .contains(&attachment)
-        {
-            Some((attachment - constants::COLOR_ATTACHMENT0) as usize)
-        } else {
-            None
+        let Some(slot) = self.attachment_slot(attachment) else {
+            return;
         };
-        let is_depth = matches!(
-            attachment,
-            constants::DEPTH_ATTACHMENT | constants::DEPTH_STENCIL_ATTACHMENT
-        );
-        let is_stencil = matches!(
-            attachment,
-            constants::STENCIL_ATTACHMENT | constants::DEPTH_STENCIL_ATTACHMENT
-        );
-        if color_index.is_none() && !is_depth && !is_stencil {
-            self.set_error(constants::INVALID_ENUM);
-            return;
-        }
-        if color_index.is_some_and(|index| index > 0)
-            && self.api == GlApi::WebGl1
-            && !self.enabled_extensions.webgl_draw_buffers
-        {
-            self.set_error(constants::INVALID_ENUM);
-            return;
-        }
         let attachment_value = if rb_id == 0 {
             None
         } else {
             Some(Attachment::Renderbuffer { id: rb_id })
         };
-        let unchanged = self
-            .framebuffers
-            .get(&fbo_id)
-            .is_some_and(|fbo| match color_index {
-                Some(index) => fbo.colors[index] == attachment_value,
-                None => {
-                    (!is_depth || fbo.depth == attachment_value)
-                        && (!is_stencil || fbo.stencil == attachment_value)
-                }
-            });
-        self.sync_framebuffer(fbo_id);
-        if let Some(index) = color_index {
-            if let Some(fbo) = self.framebuffers.get_mut(&fbo_id) {
-                fbo.colors[index] = attachment_value;
-            }
-        } else {
-            self.update_depth_stencil_attachment(
-                fbo_id,
-                attachment,
-                attachment_value,
-                is_depth,
-                is_stencil,
-            );
-        }
-        if unchanged && self.framebuffer_target_usable(fbo_id) {
-            return;
-        }
-        self.refresh_after_attachment_change(fbo_id);
+        self.finish_attachment_change(fbo_id, attachment, &slot, attachment_value, false);
     }
 
     /// Maximum mip level count for one texture target, from the advertised size limit.
@@ -3250,19 +3343,7 @@ impl GlContext {
             if color_mask & (1u8 << index) == 0 {
                 continue;
             }
-            let Some(Attachment::Texture {
-                id: tex_id,
-                level,
-                face,
-                layer,
-            }) = fbo.colors[index]
-            else {
-                continue;
-            };
-            if layer > 0 {
-                continue;
-            }
-            let Some(plane) = fbo.target.colors.get(index).and_then(Option::as_ref) else {
+            let Some((tex_id, face, level, plane)) = color_slot_plane(fbo, index) else {
                 continue;
             };
             let Some(tex) = self.textures.get(&tex_id) else {
@@ -3271,7 +3352,6 @@ impl GlContext {
             if matches!(tex.target, TextureTarget::Tex2DArray | TextureTarget::Tex3D) {
                 continue;
             }
-            let level = level.max(0) as usize;
             let shared = match plane {
                 ColorPlane::Rgba32F(plane_rc) => tex
                     .shared_topdown_f32(face, level, fbo.target.width, fbo.target.height)
@@ -3308,29 +3388,11 @@ impl GlContext {
             if color_mask & (1u8 << index) == 0 {
                 continue;
             }
-            let Some((tex_id, face, level, plane)) =
-                self.framebuffers.get(&fbo_id).and_then(|fbo| {
-                    let Some(Attachment::Texture {
-                        id: tex_id,
-                        level,
-                        face,
-                        layer,
-                    }) = fbo.colors[index]
-                    else {
-                        return None;
-                    };
-                    if layer > 0 {
-                        return None;
-                    }
-                    let plane = fbo
-                        .target
-                        .colors
-                        .get(index)
-                        .and_then(Option::as_ref)?
-                        .clone();
-                    Some((tex_id, face, level.max(0) as usize, plane))
-                })
-            else {
+            let slot = self.framebuffers.get(&fbo_id).and_then(|fbo| {
+                let (tex_id, face, level, plane) = color_slot_plane(fbo, index)?;
+                Some((tex_id, face, level, plane.clone()))
+            });
+            let Some((tex_id, face, level, plane)) = slot else {
                 continue;
             };
             if sampled.contains(&tex_id) {
@@ -3540,30 +3602,14 @@ impl GlContext {
                 },
                 ColorPlane::Rgba8(buf),
             ) => {
-                let Some(texture) = textures.get_mut(&tex_id) else {
+                let Some((texture, level, layered)) =
+                    plane_texture(textures, tex_id, level, face, layer, width, height)
+                else {
                     return;
                 };
-                let level = level.max(0) as usize;
-                // Skip a stale-size writeback so resizing an attachment never shrinks it back.
-                if texture.level_dims(face, level) != Some((width, height)) {
-                    return;
-                }
-                let layered = layer > 0
-                    || matches!(
-                        texture.target,
-                        TextureTarget::Tex2DArray | TextureTarget::Tex3D
-                    );
                 let texels = (width as usize).saturating_mul(height as usize);
                 let format = texture.level_format(face, level);
-                let gl_ifmt = texture.level_gl_format(face, level).map_or(0, |(f, _)| f);
-                let gl_ifmt = if gl_ifmt != 0 {
-                    gl_ifmt
-                } else {
-                    format
-                        .map(format_validation::gl_internal_format_for_tex_format)
-                        .unwrap_or(0)
-                };
-                let reused_bytes;
+                let gl_ifmt = level_gl_ifmt(texture, face, level);
                 let needs_adjust = attachment_rgba8_needs_adjust(gl_ifmt);
                 let format_matches = match format {
                     Some(TexFormat::Rgba8) => !buf.srgb,
@@ -3578,15 +3624,13 @@ impl GlContext {
                     && buf.bytes.len() == texels.saturating_mul(4)
                 {
                     let reuse = texture.level_bytes(face, level) == texels.saturating_mul(4);
-                    let old_bytes = if reuse { 0 } else { texture.byte_size() };
                     let shared = Rc::clone(buf.shared_rc());
-                    texture.install_rgba8_topdown_shared(face, level, width, height, shared);
-                    if !reuse {
-                        let new_bytes = texture.byte_size();
-                        replace_counter_bytes(memory_bytes, old_bytes, new_bytes);
-                    }
+                    upload_texture_accounted(texture, reuse, memory_bytes, |texture| {
+                        texture.install_rgba8_topdown_shared(face, level, width, height, shared);
+                    });
                     return;
                 }
+                let reused_bytes;
                 let pixels: &[u8] = if needs_adjust {
                     let mut copy = buf.bytes.clone();
                     adjust_rgba8_slice(&mut copy, gl_ifmt);
@@ -3598,16 +3642,13 @@ impl GlContext {
                 let reuse = !layered
                     && (format == Some(TexFormat::Rgba8) || format.is_some_and(TexFormat::is_srgb))
                     && texture.level_bytes(face, level) == texels.saturating_mul(4);
-                let old_bytes = if reuse { 0 } else { texture.byte_size() };
-                if layered {
-                    texture.upload_layer_rgba8_flipped(level, layer, width, height, pixels);
-                } else {
-                    texture.upload_2d_flipped(face, level, width, height, pixels);
-                }
-                if !reuse {
-                    let new_bytes = texture.byte_size();
-                    replace_counter_bytes(memory_bytes, old_bytes, new_bytes);
-                }
+                upload_texture_accounted(texture, reuse, memory_bytes, |texture| {
+                    if layered {
+                        texture.upload_layer_rgba8_flipped(level, layer, width, height, pixels);
+                    } else {
+                        texture.upload_2d_flipped(face, level, width, height, pixels);
+                    }
+                });
             }
             (
                 Attachment::Texture {
@@ -3618,28 +3659,14 @@ impl GlContext {
                 },
                 ColorPlane::Rgba32F(buf),
             ) => {
-                let Some(texture) = textures.get_mut(&tex_id) else {
+                let Some((texture, level, layered)) =
+                    plane_texture(textures, tex_id, level, face, layer, width, height)
+                else {
                     return;
                 };
-                let level = level.max(0) as usize;
-                if texture.level_dims(face, level) != Some((width, height)) {
-                    return;
-                }
-                let layered = layer > 0
-                    || matches!(
-                        texture.target,
-                        TextureTarget::Tex2DArray | TextureTarget::Tex3D
-                    );
                 let format = texture.level_format(face, level);
                 let is_f16 = format == Some(TexFormat::Rgba16F);
-                let gl_ifmt = texture.level_gl_format(face, level).map_or(0, |(f, _)| f);
-                let gl_ifmt = if gl_ifmt != 0 {
-                    gl_ifmt
-                } else {
-                    format
-                        .map(format_validation::gl_internal_format_for_tex_format)
-                        .unwrap_or(0)
-                };
+                let gl_ifmt = level_gl_ifmt(texture, face, level);
                 let masked_f16_channels = if is_f16 {
                     match gl_ifmt {
                         constants::R16F => 1u8,
@@ -3654,30 +3681,27 @@ impl GlContext {
                     let texels = (width as usize).saturating_mul(height as usize);
                     let reuse =
                         !layered && texture.level_bytes(face, level) == texels.saturating_mul(8);
-                    let old_bytes = if reuse { 0 } else { texture.byte_size() };
-                    if layered {
-                        texture.upload_layer_rgba16f_flipped_masked(
-                            level,
-                            layer,
-                            width,
-                            height,
-                            buf.as_slice(),
-                            masked_f16_channels,
-                        );
-                    } else {
-                        texture.upload_rgba16f_flipped_masked(
-                            face,
-                            level,
-                            width,
-                            height,
-                            buf.as_slice(),
-                            masked_f16_channels,
-                        );
-                    }
-                    if !reuse {
-                        let new_bytes = texture.byte_size();
-                        replace_counter_bytes(memory_bytes, old_bytes, new_bytes);
-                    }
+                    upload_texture_accounted(texture, reuse, memory_bytes, |texture| {
+                        if layered {
+                            texture.upload_layer_rgba16f_flipped_masked(
+                                level,
+                                layer,
+                                width,
+                                height,
+                                buf.as_slice(),
+                                masked_f16_channels,
+                            );
+                        } else {
+                            texture.upload_rgba16f_flipped_masked(
+                                face,
+                                level,
+                                width,
+                                height,
+                                buf.as_slice(),
+                                masked_f16_channels,
+                            );
+                        }
+                    });
                     return;
                 }
                 let adjusted: Option<Vec<f32>> = if attachment_rgba8_needs_adjust(gl_ifmt) {
@@ -3689,15 +3713,15 @@ impl GlContext {
                 };
                 let floats = adjusted.as_deref().unwrap_or(buf.as_slice());
                 if let Some(fmt) = format.filter(|f| f.is_integer()) {
-                    let old_bytes = texture.byte_size();
-                    if layered {
-                        texture
-                            .upload_layer_integer_flipped(level, layer, width, height, fmt, floats);
-                    } else {
-                        texture.upload_integer_flipped(face, level, width, height, fmt, floats);
-                    }
-                    let new_bytes = texture.byte_size();
-                    replace_counter_bytes(memory_bytes, old_bytes, new_bytes);
+                    upload_texture_accounted(texture, false, memory_bytes, |texture| {
+                        if layered {
+                            texture.upload_layer_integer_flipped(
+                                level, layer, width, height, fmt, floats,
+                            );
+                        } else {
+                            texture.upload_integer_flipped(face, level, width, height, fmt, floats);
+                        }
+                    });
                     return;
                 }
                 let texels = (width as usize).saturating_mul(height as usize);
@@ -3706,15 +3730,12 @@ impl GlContext {
                         format.filter(|f| *f == TexFormat::Rgba16F || *f == TexFormat::Rgba32F)
                     {
                         let reuse = texture.level_bytes(face, level) == texels.saturating_mul(16);
-                        let old_bytes = if reuse { 0 } else { texture.byte_size() };
                         let shared = usize::from(buf.len() == texels.saturating_mul(4));
-                        INSTALL_RGBA32F_TOPDOWN[shared](
-                            texture, face, level, width, height, fmt, buf,
-                        );
-                        if !reuse {
-                            let new_bytes = texture.byte_size();
-                            replace_counter_bytes(memory_bytes, old_bytes, new_bytes);
-                        }
+                        upload_texture_accounted(texture, reuse, memory_bytes, |texture| {
+                            INSTALL_RGBA32F_TOPDOWN[shared](
+                                texture, face, level, width, height, fmt, buf,
+                            );
+                        });
                         return;
                     }
                 }
@@ -3725,17 +3746,14 @@ impl GlContext {
                         format == Some(TexFormat::Rgba32F)
                             && texture.level_bytes(face, level) == texels.saturating_mul(16)
                     };
-                let old_bytes = if reuse { 0 } else { texture.byte_size() };
                 let flipped = usize::from(is_f16);
-                if layered {
-                    UPLOAD_FLIPPED_LAYER[flipped](texture, level, layer, width, height, floats);
-                } else {
-                    UPLOAD_FLIPPED_2D[flipped](texture, face, level, width, height, floats);
-                }
-                if !reuse {
-                    let new_bytes = texture.byte_size();
-                    replace_counter_bytes(memory_bytes, old_bytes, new_bytes);
-                }
+                upload_texture_accounted(texture, reuse, memory_bytes, |texture| {
+                    if layered {
+                        UPLOAD_FLIPPED_LAYER[flipped](texture, level, layer, width, height, floats);
+                    } else {
+                        UPLOAD_FLIPPED_2D[flipped](texture, face, level, width, height, floats);
+                    }
+                });
             }
             (Attachment::Renderbuffer { id: rb_id }, ColorPlane::Rgba8(buf)) => {
                 if let Some(rb) = renderbuffers.get_mut(&rb_id) {
@@ -3759,18 +3777,11 @@ impl GlContext {
                 },
                 ColorPlane::Rgba16F(buf),
             ) => {
-                let Some(texture) = textures.get_mut(&tex_id) else {
+                let Some((texture, level, layered)) =
+                    plane_texture(textures, tex_id, level, face, layer, width, height)
+                else {
                     return;
                 };
-                let level = level.max(0) as usize;
-                if texture.level_dims(face, level) != Some((width, height)) {
-                    return;
-                }
-                let layered = layer > 0
-                    || matches!(
-                        texture.target,
-                        TextureTarget::Tex2DArray | TextureTarget::Tex3D
-                    );
                 let format = texture.level_format(face, level);
                 let gl_ifmt = texture.level_gl_format(face, level).map_or(0, |(f, _)| f);
                 let channels = match gl_ifmt {
@@ -3780,38 +3791,38 @@ impl GlContext {
                     _ => 4,
                 };
                 let fmt = format.unwrap_or(TexFormat::Rgba16F);
-                let old_bytes = texture.byte_size();
-                if layered || channels < 4 {
-                    let floats: Vec<f32> = buf.iter().map(|&h| f16_to_f32(h)).collect();
-                    if layered {
-                        texture.upload_layer_rgba16f_flipped_masked(
-                            level, layer, width, height, &floats, channels,
-                        );
+                upload_texture_accounted(texture, false, memory_bytes, |texture| {
+                    if layered || channels < 4 {
+                        let floats: Vec<f32> = buf.iter().map(|&h| f16_to_f32(h)).collect();
+                        if layered {
+                            texture.upload_layer_rgba16f_flipped_masked(
+                                level, layer, width, height, &floats, channels,
+                            );
+                        } else {
+                            texture.upload_rgba16f_flipped_masked(
+                                face, level, width, height, &floats, channels,
+                            );
+                        }
                     } else {
-                        texture.upload_rgba16f_flipped_masked(
-                            face, level, width, height, &floats, channels,
-                        );
+                        let texels = (width as usize).saturating_mul(height as usize);
+                        let share = y_flip_store
+                            && fmt == TexFormat::Rgba16F
+                            && buf.len() == texels.saturating_mul(4);
+                        if share {
+                            texture.install_rgba16f_topdown_shared(
+                                face,
+                                level,
+                                width,
+                                height,
+                                fmt,
+                                Rc::clone(buf),
+                            );
+                        } else {
+                            texture
+                                .upload_rgba16f_raw_flipped(face, level, width, height, fmt, buf);
+                        }
                     }
-                } else {
-                    let texels = (width as usize).saturating_mul(height as usize);
-                    let share = y_flip_store
-                        && fmt == TexFormat::Rgba16F
-                        && buf.len() == texels.saturating_mul(4);
-                    if share {
-                        texture.install_rgba16f_topdown_shared(
-                            face,
-                            level,
-                            width,
-                            height,
-                            fmt,
-                            Rc::clone(buf),
-                        );
-                    } else {
-                        texture.upload_rgba16f_raw_flipped(face, level, width, height, fmt, buf);
-                    }
-                }
-                let new_bytes = texture.byte_size();
-                replace_counter_bytes(memory_bytes, old_bytes, new_bytes);
+                });
             }
             (Attachment::Renderbuffer { .. }, ColorPlane::Rgba16F(_)) => {}
             (Attachment::Renderbuffer { id: rb_id }, ColorPlane::Rgba32F(buf)) => {
@@ -4687,160 +4698,53 @@ impl GlContext {
             0
         };
         self.release_stale_fbo_shared_tex(dst_id, dst_dirty_mask, &[]);
+        let op = BlitOp {
+            src_attachment,
+            src_rect,
+            dst_attachments,
+            dst_rect,
+            linear,
+            scissor,
+            wants_color,
+            wants_depth,
+            wants_stencil,
+            resolve_color: src_color_samples > 0,
+            force_opaque: dst_id == 0 && !self.alpha,
+            read_is_integer,
+        };
         match (src_id, dst_id) {
             (0, 0) => {
-                if wants_color {
-                    if let Some(bytes) = self
-                        .default_target
-                        .snapshot_byte_size(src_attachment, src_rect)
-                    {
-                        if bytes > self.max_memory_bytes {
-                            self.set_error(constants::OUT_OF_MEMORY);
-                            return;
-                        }
-                    }
-                    if let Some((temp, translated)) =
-                        self.default_target.snapshot_rect(src_attachment, src_rect)
-                    {
-                        for &dst_att in dst_attachments.iter().flatten() {
-                            self.default_target.blit_color_from(
-                                &temp, 0, dst_att, translated, dst_rect, linear, scissor,
-                            );
-                        }
-                    }
+                let budget = self.max_memory_bytes;
+                if wants_color && !blit_own_plane(&mut self.default_target, &op, budget) {
+                    self.set_error(constants::OUT_OF_MEMORY);
+                    return;
                 }
                 self.dirty = true;
             }
             (0, dst) => {
+                let depth = if self.default_msaa_slices.is_empty() {
+                    &self.default_target
+                } else {
+                    &self.default_msaa_slices[0]
+                };
+                let src = BlitSrc::Default {
+                    target: &self.default_target,
+                    depth,
+                };
                 if let Some(fbo) = self.framebuffers.get_mut(&dst) {
-                    if wants_color {
-                        for &dst_att in dst_attachments.iter().flatten() {
-                            fbo.target.blit_color_from(
-                                &self.default_target,
-                                src_attachment,
-                                dst_att,
-                                src_rect,
-                                dst_rect,
-                                linear,
-                                scissor,
-                            );
-                        }
-                    }
-                    let depth_src: &RenderTarget = if self.default_msaa_slices.is_empty() {
-                        &self.default_target
-                    } else {
-                        &self.default_msaa_slices[0]
-                    };
-                    if wants_depth {
-                        fbo.target
-                            .blit_depth_from(depth_src, src_rect, dst_rect, scissor);
-                    }
-                    if wants_stencil {
-                        fbo.target
-                            .blit_stencil_from(depth_src, src_rect, dst_rect, scissor);
-                    }
+                    blit_into_target(&mut fbo.target, &src, &op);
                 }
             }
             (src, 0) => {
                 if let Some(fbo) = self.framebuffers.get(&src) {
-                    if wants_color {
-                        if src_color_samples > 0 {
-                            let mut slices: Vec<&RenderTarget> =
-                                Vec::with_capacity(1 + fbo.msaa_slices.len());
-                            slices.push(&fbo.target);
-                            slices.extend(fbo.msaa_slices.iter());
-                            for &dst_att in dst_attachments.iter().flatten() {
-                                self.default_target.resolve_color_from(
-                                    &slices,
-                                    src_attachment,
-                                    dst_att,
-                                    src_rect,
-                                    dst_rect,
-                                    scissor,
-                                    dst_id == 0 && !self.alpha,
-                                    read_is_integer,
-                                );
-                            }
-                        } else {
-                            for &dst_att in dst_attachments.iter().flatten() {
-                                self.default_target.blit_color_from(
-                                    &fbo.target,
-                                    src_attachment,
-                                    dst_att,
-                                    src_rect,
-                                    dst_rect,
-                                    linear,
-                                    scissor,
-                                );
-                            }
-                        }
-                    }
-                    if wants_depth {
-                        self.default_target.blit_depth_from(
-                            &fbo.target,
-                            src_rect,
-                            dst_rect,
-                            scissor,
-                        );
-                    }
-                    if wants_stencil {
-                        self.default_target.blit_stencil_from(
-                            &fbo.target,
-                            src_rect,
-                            dst_rect,
-                            scissor,
-                        );
-                    }
+                    blit_into_target(&mut self.default_target, &BlitSrc::Fbo(fbo), &op);
                 }
                 self.dirty = true;
             }
             (src, dst) if src != dst => {
                 if let Some(mut fbo) = self.framebuffers.remove(&dst) {
                     if let Some(source) = self.framebuffers.get(&src) {
-                        if wants_color {
-                            if src_color_samples > 0 {
-                                let mut slices: Vec<&RenderTarget> =
-                                    Vec::with_capacity(1 + source.msaa_slices.len());
-                                slices.push(&source.target);
-                                slices.extend(source.msaa_slices.iter());
-                                for &dst_att in dst_attachments.iter().flatten() {
-                                    fbo.target.resolve_color_from(
-                                        &slices,
-                                        src_attachment,
-                                        dst_att,
-                                        src_rect,
-                                        dst_rect,
-                                        scissor,
-                                        false,
-                                        read_is_integer,
-                                    );
-                                }
-                            } else {
-                                for &dst_att in dst_attachments.iter().flatten() {
-                                    fbo.target.blit_color_from(
-                                        &source.target,
-                                        src_attachment,
-                                        dst_att,
-                                        src_rect,
-                                        dst_rect,
-                                        linear,
-                                        scissor,
-                                    );
-                                }
-                            }
-                        }
-                        if wants_depth {
-                            fbo.target
-                                .blit_depth_from(&source.target, src_rect, dst_rect, scissor);
-                        }
-                        if wants_stencil {
-                            fbo.target.blit_stencil_from(
-                                &source.target,
-                                src_rect,
-                                dst_rect,
-                                scissor,
-                            );
-                        }
+                        blit_into_target(&mut fbo.target, &BlitSrc::Fbo(source), &op);
                     }
                     self.framebuffers.insert(dst, fbo);
                 }
@@ -4848,24 +4752,13 @@ impl GlContext {
             (src, _) => {
                 // A same-FBO depth/stencil blit is left untouched: `RenderTarget` exposes no
                 // depth-plane snapshot, so copying through it would alias the source.
+                let budget = self.max_memory_bytes;
                 if wants_color {
                     if let Some(fbo) = self.framebuffers.get_mut(&src) {
-                        if let Some(bytes) = fbo.target.snapshot_byte_size(src_attachment, src_rect)
-                        {
-                            if bytes > self.max_memory_bytes {
-                                self.set_error(constants::OUT_OF_MEMORY);
-                                self.mark_fbo_dirty_mask(src, dst_dirty_mask);
-                                return;
-                            }
-                        }
-                        if let Some((temp, translated)) =
-                            fbo.target.snapshot_rect(src_attachment, src_rect)
-                        {
-                            for &dst_att in dst_attachments.iter().flatten() {
-                                fbo.target.blit_color_from(
-                                    &temp, 0, dst_att, translated, dst_rect, linear, scissor,
-                                );
-                            }
+                        if !blit_own_plane(&mut fbo.target, &op, budget) {
+                            self.set_error(constants::OUT_OF_MEMORY);
+                            self.mark_fbo_dirty_mask(src, dst_dirty_mask);
+                            return;
                         }
                     }
                 }
