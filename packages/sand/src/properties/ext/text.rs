@@ -4,16 +4,15 @@
 
 //! Text family: text decoration, emphasis, box edge, ruby and bidi longhands.
 
-use super::syntax::{
-    flag_parser, keyword_part, pair_dedup, parse_flag_set, parse_part, rows, FlagOutput, FlagSpec,
-    Input,
-};
+use super::syntax::{keyword_part, pair_dedup, parse_part, rows, FlagOutput, FlagSpec, Input};
 use super::{space_list, ExtCtx, ExtRow, ExtValue, Syntax};
 use crate::computed::StylePool;
 
 static AUTO: Syntax = Syntax::Keywords(&["auto"]);
 static ALTERNATE: Syntax = Syntax::Keywords(&["alternate"]);
 static OVER_UNDER: Syntax = Syntax::Keywords(&["over", "under"]);
+// Stylo TextAutospace bitflags: mixed keywords in any order, serialized in
+// flag order, with insert and replace mutually exclusive.
 static TEXT_AUTOSPACE: FlagSpec = FlagSpec::new(
     &[
         "ideograph-alpha",
@@ -25,11 +24,15 @@ static TEXT_AUTOSPACE: FlagSpec = FlagSpec::new(
     FlagOutput::SpaceList,
 )
 .groups(&[0b11000]);
+// Stylo TextEmphasisPosition: exactly one of over or under, optional left;
+// right is removed because it is the default horizontal side.
 static TEXT_EMPHASIS_POSITION: FlagSpec =
     FlagSpec::new(&["over", "under", "left", "right"], FlagOutput::SpaceList)
         .groups(&[0b0011, 0b1100])
         .required(0b0011)
         .keep(0b0111);
+// Stylo TextUnderlinePosition bitflags: at most one of from-font or under and
+// at most one of left or right, serialized in flag order.
 static TEXT_UNDERLINE_POSITION: FlagSpec = FlagSpec::new(
     &["from-font", "under", "left", "right"],
     FlagOutput::SpaceList,
@@ -94,27 +97,16 @@ fn parse_ruby_position(
     }))
 }
 
-// Stylo TextAutospace bitflags: mixed keywords in any order, serialized in
-// flag order, with insert and replace mutually exclusive.
-flag_parser!(parse_text_autospace, TEXT_AUTOSPACE);
-
 // Stylo GenericTextDecorationInset ToCss: one endpoint when both are equal.
 static TEXT_DECORATION_INSET: Syntax = Syntax::OneOf(&[
     Syntax::Keywords(&["auto"]),
     Syntax::PairDedup(&INSET_LENGTH),
 ]);
 
-// Stylo TextEmphasisPosition: exactly one of over or under, optional left;
-// right is removed because it is the default horizontal side.
-flag_parser!(parse_text_emphasis_position, TEXT_EMPHASIS_POSITION);
-
 // Stylo TextOverflow ToCss: one side is logical and prints as one keyword.
 static TEXT_OVERFLOW: Syntax = Syntax::Pair(&OVERFLOW_SIDE);
 
-// Stylo TextUnderlinePosition bitflags: at most one of from-font or under and
-// at most one of left or right, serialized in flag order.
-flag_parser!(parse_text_underline_position, TEXT_UNDERLINE_POSITION);
-
+// Stylo TextTransform bitflags; none and math-auto are the single keywords.
 static TEXT_TRANSFORM: FlagSpec = FlagSpec::new(
     &[
         "capitalize",
@@ -126,21 +118,12 @@ static TEXT_TRANSFORM: FlagSpec = FlagSpec::new(
     FlagOutput::SpaceList,
 )
 .groups(&[0b00111]);
-static TEXT_TRANSFORM_NONE: Syntax = Syntax::Keywords(&["none", "math-auto"]);
+static TEXT_TRANSFORM_SYNTAX: Syntax = Syntax::OneOf(&[
+    Syntax::Keywords(&["none", "math-auto"]),
+    Syntax::FlagSet(&TEXT_TRANSFORM),
+]);
 static TEXT_BOX_OVER: Syntax = Syntax::Keywords(&["text", "cap", "ex"]);
 static TEXT_BOX_UNDER: Syntax = Syntax::Keywords(&["text", "alphabetic"]);
-
-fn parse_text_transform(
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-) -> Option<ExtValue> {
-    if let Some(kw) = keyword_part(&TEXT_TRANSFORM_NONE, input, pool, ctx) {
-        return input.is_empty().then_some(ExtValue::Keyword(kw));
-    }
-    let value = parse_flag_set(&TEXT_TRANSFORM, input, pool, ctx)?;
-    input.is_empty().then_some(value)
-}
 
 fn parse_text_box_edge(
     input: &mut Input<'_>,
@@ -178,7 +161,11 @@ static EMPHASIS_STYLE: FlagSpec =
     FlagSpec::new(EMPHASIS_STYLE_NAMES, FlagOutput::Bits(emphasis_style_value))
         .groups(&[0b0000011, 0b1111100])
         .keep(0b1111100);
-static NONE: Syntax = Syntax::Keywords(&["none"]);
+static EMPHASIS_STYLE_SYNTAX: Syntax = Syntax::OneOf(&[
+    Syntax::Keywords(&["none"]),
+    Syntax::Str,
+    Syntax::FlagSet(&EMPHASIS_STYLE),
+]);
 
 fn emphasis_style_value(bits: u32) -> ExtValue {
     let shape = EMPHASIS_STYLE_NAMES
@@ -192,28 +179,12 @@ fn emphasis_style_value(bits: u32) -> ExtValue {
     space_list(vec![ExtValue::Keyword("open"), ExtValue::Keyword(shape)])
 }
 
-fn parse_text_emphasis_style(
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-) -> Option<ExtValue> {
-    if keyword_part(&NONE, input, pool, ctx).is_some() {
-        return input.is_empty().then_some(ExtValue::Keyword("none"));
-    }
-    let mark = input.save();
-    if let Some(s @ ExtValue::Str(_)) = parse_part(&Syntax::Str, input, pool, ctx) {
-        return input.is_empty().then_some(s);
-    }
-    input.restore(mark);
-    parse_flag_set(&EMPHASIS_STYLE, input, pool, ctx)
-}
-
 pub static ROWS: &[ExtRow] = rows! {
     BaselineShift => "0px", Syntax::OneOf(&[
         Syntax::Keywords(&["sub", "super", "top", "center", "bottom"]),
         Syntax::LengthPct { min: f32::NEG_INFINITY },
     ]);
-    TextEmphasisStyle => "none", Syntax::Custom(parse_text_emphasis_style);
+    TextEmphasisStyle => "none", EMPHASIS_STYLE_SYNTAX;
     TextBoxEdge => "auto", Syntax::Custom(parse_text_box_edge);
     TextBoxTrim => "none", Syntax::Keywords(&["none", "trim-start", "trim-end", "trim-both"]);
     TextDecorationStyle => "solid", Syntax::Keywords(&["solid", "double", "dotted", "dashed", "wavy"]);
@@ -227,7 +198,7 @@ pub static ROWS: &[ExtRow] = rows! {
         Syntax::Keywords(&["auto", "from-font"]),
         Syntax::LengthPct { min: f32::NEG_INFINITY },
     ]);
-    TextTransform => "none", Syntax::Custom(parse_text_transform);
+    TextTransform => "none", TEXT_TRANSFORM_SYNTAX;
     WebkitTextFillColor => "currentcolor", Syntax::Color;
     WebkitTextSecurity => "none", Syntax::Keywords(&["none", "circle", "disc", "square"]);
     HyphenateCharacter => "auto", Syntax::OneOf(&[Syntax::Keywords(&["auto"]), Syntax::Str]);
@@ -239,7 +210,7 @@ pub static ROWS: &[ExtRow] = rows! {
     ]);
     TextAutospace => "normal", Syntax::OneOf(&[
         Syntax::Keywords(&["normal", "auto", "no-autospace"]),
-        Syntax::Custom(parse_text_autospace),
+        Syntax::FlagSet(&TEXT_AUTOSPACE),
     ]);
     TextCombineUpright => "none", Syntax::Keywords(&["none", "all"]);
     TextDecorationInset => "0px", TEXT_DECORATION_INSET;
@@ -247,7 +218,7 @@ pub static ROWS: &[ExtRow] = rows! {
     TextEmphasisColor => "currentcolor", Syntax::Color;
     TextEmphasisPosition => "auto", Syntax::OneOf(&[
         Syntax::Keywords(&["auto"]),
-        Syntax::Custom(parse_text_emphasis_position),
+        Syntax::FlagSet(&TEXT_EMPHASIS_POSITION),
     ]);
     TextGroupAlign => "none", Syntax::Keywords(&["none", "start", "end", "left", "right", "center"]);
     TextJustify => "auto", Syntax::OneOf(&[
@@ -264,7 +235,7 @@ pub static ROWS: &[ExtRow] = rows! {
     ]);
     TextUnderlinePosition => "auto", Syntax::OneOf(&[
         Syntax::Keywords(&["auto"]),
-        Syntax::Custom(parse_text_underline_position),
+        Syntax::FlagSet(&TEXT_UNDERLINE_POSITION),
     ]);
     UnicodeBidi => "normal", Syntax::Keywords(&[
         "normal", "embed", "isolate", "bidi-override", "isolate-override", "plaintext",

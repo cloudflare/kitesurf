@@ -5,8 +5,8 @@
 //! Anchor positioning, corner shape and shape longhands.
 
 use super::syntax::{
-    clamp_unit, comma_repeat, find_ci, flag_parser, next_ident, parse_comma_list, parse_flag_set,
-    rows, take_keyword, ExtCtx, FlagOutput, FlagSpec, Input, Syntax,
+    clamp_unit, comma_repeat, find_ci, next_ident, parse_comma_list, rows, take_keyword, ExtCtx,
+    FlagOutput, FlagSpec, Input, Syntax,
 };
 use super::value::ExtValue;
 use super::ExtRow;
@@ -45,7 +45,7 @@ static POSITION_TRY_ORDER: Syntax = Syntax::Keywords(&[
 ]);
 static POSITION_AREA: Syntax = Syntax::Custom(parse_position_area_value);
 static POSITION_TRY_FALLBACKS: Syntax = Syntax::Custom(parse_try_fallbacks);
-static POSITION_VISIBILITY: Syntax = Syntax::Custom(parse_position_visibility);
+static POSITION_VISIBILITY: Syntax = Syntax::FlagSet(&VISIBILITY_SPEC);
 static CORNER_KEYWORD: Syntax =
     Syntax::Keywords(&["round", "scoop", "bevel", "notch", "square", "squircle"]);
 static CORNER_ARG: Syntax = Syntax::OneOf(&[
@@ -486,15 +486,13 @@ fn parse_try_fallbacks(
     parse_comma_list(parse_try_item, MAX_LIST_ITEMS, false, input, pool, ctx)
 }
 
-/// `position-visibility` flags in Stylo's declared order (values/specified/position.rs).
+/// `position-visibility` flags in Stylo's declared order (values/specified/position.rs),
+/// with `always` as the single keyword.
 static VISIBILITY_SPEC: FlagSpec = FlagSpec::new(
     &["anchors-valid", "anchors-visible", "no-overflow"],
     FlagOutput::SpaceList,
 )
 .singles(&["always"]);
-
-// `always`, or flags in declared order (values/specified/position.rs PositionVisibility).
-flag_parser!(parse_position_visibility, VISIBILITY_SPEC);
 
 /// This family's rows. The logical border-radius and corner-shape rows are left out.
 pub static ROWS: &[ExtRow] = rows! {

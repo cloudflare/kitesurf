@@ -5,8 +5,8 @@
 //! Font settings, font-variant, font-width and math-style longhands.
 
 use super::syntax::{
-    comma_repeat, find_ci, flag_parser, parse_flag_set, rows, take_keyword, ComponentKind, ExtCtx,
-    FlagOutput, FlagSpec, Input, Syntax,
+    comma_repeat, find_ci, rows, take_keyword, ComponentKind, ExtCtx, FlagOutput, FlagSpec, Input,
+    Syntax,
 };
 use super::value::{ExtValue, Sep};
 use super::{parse_part, ExtRow};
@@ -92,9 +92,9 @@ static FONT_WIDTH: Syntax = Syntax::Map(
 static VARIANT_ALTERNATES: Syntax = Syntax::Custom(variant_alternates);
 static ALTERNATE_IDENTS: Syntax = comma_repeat(&CUSTOM_IDENT, MAX_SETTINGS);
 
-static EAST_ASIAN: Syntax = Syntax::Custom(east_asian);
-static LIGATURES: Syntax = Syntax::Custom(ligatures);
-static NUMERIC: Syntax = Syntax::Custom(numeric);
+static EAST_ASIAN: Syntax = Syntax::FlagSet(&EAST_ASIAN_SPEC);
+static LIGATURES: Syntax = Syntax::FlagSet(&LIGATURE_SPEC);
+static NUMERIC: Syntax = Syntax::FlagSet(&NUMERIC_SPEC);
 
 static EAST_ASIAN_SPEC: FlagSpec = FlagSpec::new(
     &[
@@ -496,10 +496,6 @@ fn variant_alternates(
     parse_alternates(input, pool, ctx, &mut slots)?;
     Some(alternates_list(slots))
 }
-
-flag_parser!(east_asian, EAST_ASIAN_SPEC);
-flag_parser!(ligatures, LIGATURE_SPEC);
-flag_parser!(numeric, NUMERIC_SPEC);
 
 #[cfg(test)]
 mod tests {

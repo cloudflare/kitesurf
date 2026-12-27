@@ -18,7 +18,7 @@ use crate::properties::parse_css_wide;
 use crate::syntax::tokenizer::{tokenize_into, unescape_css};
 use crate::syntax::{Span, Token, TokenKind};
 use crate::values::calc::{
-    eval_angle, eval_number, eval_time, parse_length_or_pct_tree, CalcLength, EvalContext,
+    eval_angle, eval_number, eval_time, parse_length_or_pct_tree, CalcLength, CalcNode, EvalContext,
 };
 
 use super::value::{ExtValue, Sep};
@@ -34,20 +34,6 @@ macro_rules! rows {
     };
 }
 pub(super) use rows;
-
-/// Flag-set parser macro: one wrapper per flag spec.
-macro_rules! flag_parser {
-    ($name:ident, $spec:ident) => {
-        fn $name(
-            input: &mut Input<'_>,
-            pool: &mut StylePool,
-            ctx: &ExtCtx<'_>,
-        ) -> Option<ExtValue> {
-            parse_flag_set(&$spec, input, pool, ctx)
-        }
-    };
-}
-pub(super) use flag_parser;
 
 /// Evaluation context shared by every syntax node.
 pub struct ExtCtx<'a> {
@@ -108,6 +94,7 @@ pub enum Syntax {
     PairDedup(&'static Syntax),
     Func(&'static str, &'static Syntax),
     Map(&'static Syntax, fn(ExtValue) -> Option<ExtValue>),
+    FlagSet(&'static FlagSpec),
     Custom(fn(&mut Input<'_>, &mut StylePool, &ExtCtx<'_>) -> Option<ExtValue>),
 }
 
@@ -167,39 +154,10 @@ impl<'a> Component<'a> {
     }
 }
 
-thread_local! {
-    static TOKEN_POOL: std::cell::RefCell<Vec<Vec<Token>>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Take a recycled token buffer, or a fresh one when the pool is empty.
-fn take_token_buf() -> Vec<Token> {
-    TOKEN_POOL
-        .with(|pool| pool.try_borrow_mut().ok().and_then(|mut pool| pool.pop()))
-        .unwrap_or_default()
-}
-
-/// Return a token buffer to the pool, keeping its allocation bounded.
-fn recycle_token_buf(mut tokens: Vec<Token>) {
-    tokens.clear();
-    if tokens.capacity() > 4096 {
-        tokens.shrink_to(4096);
-    }
-    TOKEN_POOL.with(|pool| {
-        let Ok(mut pool) = pool.try_borrow_mut() else {
-            return;
-        };
-        if pool.len() < 32 {
-            pool.push(tokens);
-        }
-    });
-}
-
-/// Tokenize `text` into a pooled buffer; refuses truncated input.
+/// Tokenize `text` into a fresh buffer; refuses truncated input.
 fn tokenize_buf(text: &str, limits: &StyleLimits) -> Option<Vec<Token>> {
-    let mut tokens = take_token_buf();
+    let mut tokens = Vec::new();
     if tokenize_into(text, limits, &mut tokens) {
-        recycle_token_buf(tokens);
         return None;
     }
     Some(tokens)
@@ -228,12 +186,6 @@ pub struct Input<'a> {
     depth: u16,
     steps: Rc<Cell<usize>>,
     close_cache: Cell<(usize, usize)>,
-}
-
-impl Drop for Input<'_> {
-    fn drop(&mut self) {
-        recycle_token_buf(std::mem::take(&mut self.tokens));
-    }
 }
 
 impl<'a> Input<'a> {
@@ -296,11 +248,10 @@ impl<'a> Input<'a> {
         }
         let inner = component.inner();
         let base = component.inner_offset;
-        let mut tokens = take_token_buf();
         let source = self
             .tokens
             .get(component.inner_start..component.inner_end)?;
-        tokens.reserve(source.len() + 1);
+        let mut tokens = Vec::with_capacity(source.len() + 1);
         for token in source {
             let mut token = *token;
             shift_token(&mut token, base);
@@ -545,6 +496,19 @@ pub(super) fn next_ident<'a>(input: &mut Input<'a>) -> Option<Cow<'a, str>> {
     Some(unescape_css(component.text()))
 }
 
+/// Axis alias table for the current writing mode.
+fn axis_table(
+    horizontal: &'static [(&'static str, &'static str)],
+    vertical: &'static [(&'static str, &'static str)],
+    ctx: &ExtCtx<'_>,
+) -> &'static [(&'static str, &'static str)] {
+    if matches!(ctx.writing_mode, WritingMode::HorizontalTb) {
+        horizontal
+    } else {
+        vertical
+    }
+}
+
 fn alias_lookup(table: &[(&'static str, &'static str)], ident: &str) -> Option<&'static str> {
     let (_, computed) = table
         .iter()
@@ -567,7 +531,7 @@ pub(super) enum FlagOutput {
 
 /// One keyword flag set: names in emission order, first-token singles,
 /// exclusive groups, required and kept bits, and its output shape.
-pub(super) struct FlagSpec {
+pub struct FlagSpec {
     names: &'static [&'static str],
     singles: &'static [&'static str],
     groups: &'static [u32],
@@ -607,15 +571,11 @@ impl FlagSpec {
 
 /// Parse a keyword flag set, rejecting duplicates and broken exclusion groups.
 #[inline(never)]
-pub(super) fn parse_flag_set(
-    spec: &FlagSpec,
-    input: &mut Input<'_>,
-    _pool: &mut StylePool,
-    _ctx: &ExtCtx<'_>,
-) -> Option<ExtValue> {
+fn parse_flag_set(spec: &FlagSpec, input: &mut Input<'_>) -> Option<ExtValue> {
     let ordered = matches!(spec.output, FlagOutput::Ordered(_));
     let mut bits = 0u32;
-    let mut order = Vec::new();
+    let mut order = [0u8; 32];
+    let mut order_len = 0usize;
     let mut first = true;
     while let Some(component) = input.peek() {
         if component.kind() != ComponentKind::Ident {
@@ -647,7 +607,8 @@ pub(super) fn parse_flag_set(
         }
         bits |= bit;
         if ordered {
-            order.push(index as u8);
+            *order.get_mut(order_len)? = index as u8;
+            order_len += 1;
         }
         input.next_component()?;
     }
@@ -660,7 +621,7 @@ pub(super) fn parse_flag_set(
         return None;
     }
     match spec.output {
-        FlagOutput::Ordered(finish) => Some(ExtValue::Keyword(finish(&order))),
+        FlagOutput::Ordered(finish) => Some(ExtValue::Keyword(finish(order.get(..order_len)?))),
         FlagOutput::Bits(finish) => Some(finish(bits)),
         FlagOutput::SpaceList => Some(super::space_list(flag_items(spec, bits))),
         FlagOutput::List => Some(ExtValue::List {
@@ -680,6 +641,62 @@ fn flag_items(spec: &FlagSpec, bits: u32) -> Vec<ExtValue> {
         .collect()
 }
 
+/// Bounded computed <number> from a clamped raw value.
+fn number_value(raw: f64, min: f32, max: f32, is_math: bool) -> Option<ExtValue> {
+    let value = bounded_f32(raw, f64::from(min), f64::from(max), is_math)?;
+    Some(ExtValue::Number(value))
+}
+
+/// Computed px <length> from one component's text.
+fn length_value(text: &str, min: f32, is_math: bool, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
+    let CalcLength::Px(px) = parse_length_or_pct_tree(text, ctx.eval, ctx.limits)? else {
+        return None;
+    };
+    let px = bounded_f32(f64::from(px), f64::from(min), f64::INFINITY, is_math)?;
+    Some(ExtValue::Px(px))
+}
+
+/// Computed <length-percentage>; `Err` carries a node that needs the pool.
+fn length_pct_value(
+    text: &str,
+    min: f32,
+    is_math: bool,
+    ctx: &ExtCtx<'_>,
+) -> Option<Result<LengthPct, CalcNode>> {
+    let value = match parse_length_or_pct_tree(text, ctx.eval, ctx.limits)? {
+        CalcLength::Px(px) => LengthPct::Px(bounded_f32(
+            f64::from(px),
+            f64::from(min),
+            f64::INFINITY,
+            is_math,
+        )?),
+        CalcLength::Pct(pct) => LengthPct::Pct(bounded_f32(
+            f64::from(pct),
+            f64::from(min),
+            f64::INFINITY,
+            is_math,
+        )?),
+        CalcLength::Calc { px, pct } => {
+            if !px.is_finite() || !pct.is_finite() {
+                return None;
+            }
+            LengthPct::Calc { px, pct }
+        }
+        CalcLength::Expr(node) => return Some(Err(node)),
+    };
+    Some(Ok(value))
+}
+
+/// Intern a calc node that `length_pct_value` left for the pool.
+fn intern_length_pct(node: CalcNode, min: f32, pool: &mut StylePool) -> ExtValue {
+    let node = if min == 0.0 {
+        node.non_negative()
+    } else {
+        node
+    };
+    ExtValue::LengthPct(LengthPct::Expr(pool.intern_calc_expr(node)))
+}
+
 #[inline(never)]
 fn parse_number<'a>(
     min: f32,
@@ -696,8 +713,7 @@ fn parse_number<'a>(
         ComponentKind::Function => (eval_number(component.text(), ctx.eval, ctx.limits)?, true),
         _ => return None,
     };
-    let value = bounded_f32(value, f64::from(min), f64::from(max), is_math)?;
-    Some(Some(ExtValue::Number(value)))
+    Some(number_value(value, min, max, is_math))
 }
 
 #[inline(never)]
@@ -711,12 +727,7 @@ fn parse_length<'a>(min: f32, input: &mut Input<'a>, ctx: &ExtCtx<'_>) -> Option
         ],
     )?;
     let is_math = component.kind() == ComponentKind::Function;
-    let CalcLength::Px(px) = parse_length_or_pct_tree(component.text(), ctx.eval, ctx.limits)?
-    else {
-        return None;
-    };
-    let px = bounded_f32(f64::from(px), f64::from(min), f64::INFINITY, is_math)?;
-    Some(Some(ExtValue::Px(px)))
+    Some(length_value(component.text(), min, is_math, ctx))
 }
 
 #[inline(never)]
@@ -736,35 +747,12 @@ fn parse_length_pct<'a>(
         ],
     )?;
     let is_math = component.kind() == ComponentKind::Function;
-    let value = match parse_length_or_pct_tree(component.text(), ctx.eval, ctx.limits)? {
-        CalcLength::Px(px) => LengthPct::Px(bounded_f32(
-            f64::from(px),
-            f64::from(min),
-            f64::INFINITY,
-            is_math,
-        )?),
-        CalcLength::Pct(pct) => LengthPct::Pct(bounded_f32(
-            f64::from(pct),
-            f64::from(min),
-            f64::INFINITY,
-            is_math,
-        )?),
-        CalcLength::Calc { px, pct } => {
-            if !px.is_finite() || !pct.is_finite() {
-                return None;
-            }
-            LengthPct::Calc { px, pct }
-        }
-        CalcLength::Expr(node) => {
-            let node = if min == 0.0 {
-                node.non_negative()
-            } else {
-                node
-            };
-            LengthPct::Expr(pool.intern_calc_expr(node))
-        }
+    let parsed = length_pct_value(component.text(), min, is_math, ctx)?;
+    let value = match parsed {
+        Ok(value) => ExtValue::LengthPct(value),
+        Err(node) => intern_length_pct(node, min, pool),
     };
-    Some(Some(ExtValue::LengthPct(value)))
+    Some(Some(value))
 }
 
 #[inline(never)]
@@ -921,6 +909,25 @@ fn parse_alias(
     Some(Some(ExtValue::Keyword(alias_lookup(table, &ident)?)))
 }
 
+/// Bounded computed <integer> from a raw value.
+fn integer_value(value: f64, min: i32, max: i32, is_math: bool) -> Option<ExtValue> {
+    let value = bounded(value, f64::from(min), f64::from(max), is_math)? as i32;
+    Some(ExtValue::Integer(value))
+}
+
+/// Bounded computed <percentage> from a raw value.
+fn percent_value(value: f64, min: f32, is_math: bool) -> Option<ExtValue> {
+    let value = bounded_f32(value, f64::from(min), f64::INFINITY, is_math)?;
+    Some(ExtValue::Percent(value))
+}
+
+/// Computed <time> in seconds from one component's text.
+fn time_value(text: &str, min: f32, is_math: bool, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
+    let seconds = eval_time(text, ctx.eval, ctx.limits)?;
+    let seconds = bounded(f64::from(seconds), f64::from(min), f64::INFINITY, is_math)? as f32;
+    Some(ExtValue::Time(seconds))
+}
+
 #[inline(never)]
 fn parse_integer(min: i32, max: i32, input: &mut Input<'_>, ctx: &ExtCtx<'_>) -> NodeResult {
     let component = input.next_component()?;
@@ -935,8 +942,7 @@ fn parse_integer(min: i32, max: i32, input: &mut Input<'_>, ctx: &ExtCtx<'_>) ->
         }
         _ => return None,
     };
-    let value = bounded(value, f64::from(min), f64::from(max), is_math)? as i32;
-    Some(Some(ExtValue::Integer(value)))
+    Some(integer_value(value, min, max, is_math))
 }
 
 #[inline(never)]
@@ -952,8 +958,7 @@ fn parse_percent(min: f32, input: &mut Input<'_>, ctx: &ExtCtx<'_>) -> NodeResul
         }
         _ => return None,
     };
-    let value = bounded_f32(value, f64::from(min), f64::INFINITY, is_math)?;
-    Some(Some(ExtValue::Percent(value)))
+    Some(percent_value(value, min, is_math))
 }
 
 #[inline(never)]
@@ -967,9 +972,7 @@ fn parse_angle(input: &mut Input<'_>, ctx: &ExtCtx<'_>) -> NodeResult {
 fn parse_time(min: f32, input: &mut Input<'_>, ctx: &ExtCtx<'_>) -> NodeResult {
     let component = next_of(input, &[ComponentKind::Dimension, ComponentKind::Function])?;
     let is_math = component.kind() == ComponentKind::Function;
-    let seconds = eval_time(component.text(), ctx.eval, ctx.limits)?;
-    let seconds = bounded(f64::from(seconds), f64::from(min), f64::INFINITY, is_math)? as f32;
-    Some(Some(ExtValue::Time(seconds)))
+    Some(time_value(component.text(), min, is_math, ctx))
 }
 
 #[inline(never)]
@@ -1114,14 +1117,7 @@ fn parse_node(
         Syntax::AxisAliases {
             horizontal,
             vertical,
-        } => {
-            let table = if matches!(ctx.writing_mode, WritingMode::HorizontalTb) {
-                *horizontal
-            } else {
-                *vertical
-            };
-            parse_alias(table, input)
-        }
+        } => parse_alias(axis_table(horizontal, vertical, ctx), input),
         Syntax::Integer { min, max } => parse_integer(*min, *max, input, ctx),
         Syntax::Number { min, max } => parse_number(*min, *max, input, ctx),
         Syntax::Percent { min } => parse_percent(*min, input, ctx),
@@ -1148,6 +1144,7 @@ fn parse_node(
         Syntax::PairDedup(item) => parse_pair(item, true, input, pool, ctx, depth),
         Syntax::Func(name, args) => parse_func(name, args, input, pool, ctx, depth),
         Syntax::Map(inner, rewrite) => parse_map(inner, *rewrite, input, pool, ctx, depth),
+        Syntax::FlagSet(spec) => parse_flag_set(spec, input).map(Some),
         Syntax::Custom(custom) => parse_custom(*custom, input, pool, ctx),
     }
 }
@@ -1537,6 +1534,214 @@ fn close_text(text: &str, stack: &[u8]) -> String {
     closed
 }
 
+/// One whitespace-free component value, classified without tokenizing.
+struct Bare<'a> {
+    text: &'a str,
+    kind: ComponentKind,
+    number: f32,
+    is_int: bool,
+}
+
+/// Outcome of the tokenizer-free path for one bare component value.
+pub(super) enum BareParse {
+    Value(ExtValue),
+    NoMatch,
+    Bail,
+}
+
+/// Length of the ASCII identifier token at `at` when it spans to the end.
+fn bare_ident_len(bytes: &[u8], at: usize) -> Option<usize> {
+    let start = |byte: u8| byte.is_ascii_alphabetic() || byte == b'_';
+    let first = *bytes.get(at)?;
+    let opens = start(first)
+        || (first == b'-' && bytes.get(at + 1).is_some_and(|&n| start(n) || n == b'-'));
+    if !opens {
+        return None;
+    }
+    let rest = bytes.get(at..)?;
+    let len = rest
+        .iter()
+        .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        .count();
+    (at + len == bytes.len()).then_some(len)
+}
+
+/// Classify a numeric token that runs to the end of the text.
+fn bare_number<'a>(text: &'a str, bytes: &[u8], start: usize) -> Option<Bare<'a>> {
+    let digit = |at: usize| bytes.get(at).is_some_and(u8::is_ascii_digit);
+    let skip_digits = |mut pos: usize| {
+        while digit(pos) {
+            pos += 1;
+        }
+        pos
+    };
+    let mut pos = skip_digits(start);
+    let mut is_int = true;
+    if bytes.get(pos) == Some(&b'.') && digit(pos + 1) {
+        is_int = false;
+        pos = skip_digits(pos + 1);
+    }
+    if matches!(bytes.get(pos), Some(b'e' | b'E')) {
+        let end = pos + 1 + usize::from(matches!(bytes.get(pos + 1), Some(b'+' | b'-')));
+        if digit(end) {
+            is_int = false;
+            pos = skip_digits(end);
+        }
+    }
+    let number = crate::ascii::parse_css_f32(text.get(..pos)?)?;
+    let kind = match bytes.get(pos) {
+        None => ComponentKind::Number,
+        Some(b'%') if pos + 1 == bytes.len() => ComponentKind::Percentage,
+        Some(_) if bare_ident_len(bytes, pos).is_some() => ComponentKind::Dimension,
+        _ => return None,
+    };
+    Some(Bare {
+        text,
+        kind,
+        number,
+        is_int,
+    })
+}
+
+/// Classify whitespace-free text as one simple component, or refuse it.
+fn bare_component(text: &str) -> Option<Bare<'_>> {
+    let bytes = text.as_bytes();
+    let start = usize::from(matches!(bytes.first(), Some(b'+' | b'-')));
+    let digit = |at: usize| bytes.get(at).is_some_and(u8::is_ascii_digit);
+    if digit(start) || (bytes.get(start) == Some(&b'.') && digit(start + 1)) {
+        return bare_number(text, bytes, start);
+    }
+    bare_ident_len(bytes, 0)?;
+    Some(Bare {
+        text,
+        kind: ComponentKind::Ident,
+        number: 0.0,
+        is_int: false,
+    })
+}
+
+fn bare_literal(value: Option<ExtValue>) -> BareParse {
+    match value {
+        Some(value) => BareParse::Value(value),
+        None => BareParse::NoMatch,
+    }
+}
+
+/// Match one identifier-only syntax against a bare ident.
+fn bare_keyword(
+    ident: Option<&str>,
+    lookup: impl FnOnce(&str) -> Option<&'static str>,
+) -> BareParse {
+    match ident {
+        Some(name) => bare_literal(lookup(name).map(ExtValue::Keyword)),
+        None => BareParse::NoMatch,
+    }
+}
+
+/// Match a flag set against one bare ident; multi-flag values need the tokenizer.
+fn bare_flag_set(spec: &FlagSpec, ident: Option<&str>) -> BareParse {
+    let Some(name) = ident else {
+        return BareParse::NoMatch;
+    };
+    if let Some(single) = spec
+        .singles
+        .iter()
+        .copied()
+        .find(|&w| crate::ascii::eq_ci(w, name))
+    {
+        return BareParse::Value(ExtValue::Keyword(single));
+    }
+    if spec.names.iter().any(|&w| crate::ascii::eq_ci(w, name)) {
+        return BareParse::Bail;
+    }
+    BareParse::NoMatch
+}
+
+/// Match one syntax node against a bare component without tokenizing.
+fn fast_parse(syntax: &'static Syntax, bare: &Bare<'_>, ctx: &ExtCtx<'_>, depth: u16) -> BareParse {
+    if depth > ctx.limits.max_nesting_depth {
+        return BareParse::Bail;
+    }
+    let ident = match bare.kind {
+        ComponentKind::Ident => Some(bare.text),
+        _ => None,
+    };
+    match syntax {
+        Syntax::Keywords(table) => bare_keyword(ident, |name| find_ci(table, name)),
+        Syntax::Alias(table) => bare_keyword(ident, |name| alias_lookup(table, name)),
+        Syntax::AxisAliases {
+            horizontal,
+            vertical,
+        } => bare_keyword(ident, |name| {
+            alias_lookup(axis_table(horizontal, vertical, ctx), name)
+        }),
+        Syntax::Ident { not } => bare_literal(
+            ident
+                .filter(|name| !is_reserved_ident(name) && !crate::ascii::eq_ci_any(name, not))
+                .map(|name| ExtValue::Ident(name.into())),
+        ),
+        Syntax::FlagSet(spec) => bare_flag_set(spec, ident),
+        Syntax::Color => bare_literal(
+            ident
+                .and_then(|name| parse_ext_color(name, ctx.dark_mode, ctx.eval, ctx.limits))
+                .map(ExtValue::Color),
+        ),
+        Syntax::Number { min, max } if bare.kind == ComponentKind::Number => {
+            let raw = f64::from(bare.number).clamp(f64::from(f32::MIN), f64::from(f32::MAX));
+            bare_literal(number_value(raw, *min, *max, false))
+        }
+        Syntax::Integer { min, max } if bare.kind == ComponentKind::Number && bare.is_int => {
+            let value = bare.text.parse::<i32>().ok().map(f64::from);
+            bare_literal(value.and_then(|value| integer_value(value, *min, *max, false)))
+        }
+        Syntax::Percent { min } if bare.kind == ComponentKind::Percentage => {
+            bare_literal(percent_value(f64::from(bare.number), *min, false))
+        }
+        Syntax::Length { min }
+            if matches!(bare.kind, ComponentKind::Dimension | ComponentKind::Number) =>
+        {
+            bare_literal(length_value(bare.text, *min, false, ctx))
+        }
+        Syntax::LengthPct { min } if bare.kind != ComponentKind::Ident => {
+            match length_pct_value(bare.text, *min, false, ctx) {
+                Some(Ok(value)) => BareParse::Value(ExtValue::LengthPct(value)),
+                Some(Err(_)) => BareParse::Bail,
+                None => BareParse::NoMatch,
+            }
+        }
+        Syntax::Angle if bare.kind == ComponentKind::Dimension => bare_literal(
+            eval_angle(bare.text, ctx.eval, ctx.limits).map(|deg| ExtValue::Angle(deg as f32)),
+        ),
+        Syntax::Time { min } if bare.kind == ComponentKind::Dimension => {
+            bare_literal(time_value(bare.text, *min, false, ctx))
+        }
+        Syntax::OneOf(alternatives) => alternatives
+            .iter()
+            .map(|alternative| fast_parse(alternative, bare, ctx, depth + 1))
+            .find(|parsed| !matches!(parsed, BareParse::NoMatch))
+            .unwrap_or(BareParse::NoMatch),
+        Syntax::Map(inner, rewrite) => match fast_parse(inner, bare, ctx, depth + 1) {
+            BareParse::Value(value) => match rewrite(value) {
+                Some(value) => BareParse::Value(value),
+                None => BareParse::NoMatch,
+            },
+            other => other,
+        },
+        _ => BareParse::Bail,
+    }
+}
+
+/// Tokenizer-free parse of one bare component value.
+pub(super) fn parse_bare(syntax: &'static Syntax, text: &str, ctx: &ExtCtx<'_>) -> BareParse {
+    if ctx.limits.max_tokens == 0 {
+        return BareParse::Bail;
+    }
+    let Some(bare) = bare_component(text.trim_ascii()) else {
+        return BareParse::Bail;
+    };
+    fast_parse(syntax, &bare, ctx, 0)
+}
+
 /// Parse `text` completely against `syntax`.
 pub fn parse(
     syntax: &'static Syntax,
@@ -1544,6 +1749,11 @@ pub fn parse(
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
+    match parse_bare(syntax, text, ctx) {
+        BareParse::Value(value) => return Some(value),
+        BareParse::NoMatch => return None,
+        BareParse::Bail => {}
+    }
     let tokens = tokenize_buf(text, ctx.limits)?;
     let stack = unclosed_stack(&tokens);
     let closed = if stack.is_empty() {
@@ -1553,10 +1763,7 @@ pub fn parse(
     };
     let mut input = match closed.as_deref() {
         None => Input::from_tokens(text, tokens, ctx.limits),
-        Some(closed) => {
-            recycle_token_buf(tokens);
-            Input::new(closed, ctx.limits)?
-        }
+        Some(closed) => Input::new(closed, ctx.limits)?,
     };
     let value = parse_node(syntax, &mut input, pool, ctx, 0)??;
     if input.peek().is_some() {

@@ -7,9 +7,8 @@
 //! values/specified, values/computed and values/generics.
 
 use super::syntax::{
-    comma_repeat, flag_parser, keyword_part, pair_dedup, parse_comma_list, parse_flag_set,
-    parse_part, parse_pos_pair, parse_pos_part, rows, try_part, ExtCtx, FlagOutput, FlagSpec,
-    Input, PosPart, Side, Syntax,
+    comma_repeat, keyword_part, pair_dedup, parse_comma_list, parse_part, parse_pos_pair,
+    parse_pos_part, rows, try_part, ExtCtx, FlagOutput, FlagSpec, Input, PosPart, Side, Syntax,
 };
 use super::{space_list, ExtRow, ExtValue};
 use crate::computed::types::LengthPct;
@@ -118,8 +117,7 @@ static OBJECT_FIT_SPEC: FlagSpec = FlagSpec::new(
     FlagOutput::Bits(object_fit_value),
 )
 .groups(&[0b01111, 0b10011]);
-static OBJECT_FIT: Syntax = Syntax::Custom(object_fit);
-flag_parser!(object_fit, OBJECT_FIT_SPEC);
+static OBJECT_FIT: Syntax = Syntax::FlagSet(&OBJECT_FIT_SPEC);
 
 pub static ROWS: &[ExtRow] = rows! {
     BackgroundAttachment => "scroll", BACKGROUND_ATTACHMENT;

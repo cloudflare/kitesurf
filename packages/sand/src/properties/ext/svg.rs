@@ -5,8 +5,7 @@
 //! SVG paint, geometry, marker, text and rendering longhands.
 
 use super::syntax::{
-    clamp_unit, flag_parser, parse_flag_set, rows, take_keyword, ComponentKind, ExtCtx, FlagOutput,
-    FlagSpec, Input, Syntax,
+    clamp_unit, rows, take_keyword, ComponentKind, ExtCtx, FlagOutput, FlagSpec, Input, Syntax,
 };
 use super::value::{ExtValue, Sep};
 use super::{parse_part, ExtRow, LENGTH_PCT};
@@ -130,8 +129,7 @@ static PAINT_ORDER_SPEC: FlagSpec = FlagSpec::new(
     FlagOutput::Ordered(paint_order_finish),
 )
 .singles(&["normal"]);
-
-flag_parser!(parse_paint_order, PAINT_ORDER_SPEC);
+static PAINT_ORDER: Syntax = Syntax::FlagSet(&PAINT_ORDER_SPEC);
 
 pub static ROWS: &[ExtRow] = rows! {
     BaselineSource => "auto", Syntax::Keywords(&["auto", "first", "last"]);
@@ -157,7 +155,7 @@ pub static ROWS: &[ExtRow] = rows! {
     MarkerEnd => "none", URL_OR_NONE;
     MarkerMid => "none", URL_OR_NONE;
     MarkerStart => "none", URL_OR_NONE;
-    PaintOrder => "normal", Syntax::Custom(parse_paint_order);
+    PaintOrder => "normal", PAINT_ORDER;
     R => "0px", NONNEG_LENGTH_PCT;
     Rx => "auto", Syntax::OneOf(&[Syntax::Keywords(&["auto"]), NONNEG_LENGTH_PCT]);
     Ry => "auto", Syntax::OneOf(&[Syntax::Keywords(&["auto"]), NONNEG_LENGTH_PCT]);

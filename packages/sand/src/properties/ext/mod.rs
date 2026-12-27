@@ -92,12 +92,13 @@ const fn build_row_table() -> [Option<&'static ExtRow>; PROPERTY_ID_COUNT] {
     table
 }
 
-/// Look up the row for an Ext property id in O(1).
+/// Look up the row for an Ext property id in O(1); every valid id is in range.
 pub fn row(id: PropertyId) -> Option<&'static ExtRow> {
-    ROW_TABLE.get(id as usize).copied().flatten()
+    ROW_TABLE[id as usize]
 }
 
-/// Parse a row's initial text, cached once per pool.
+/// Parse a row's initial text, cached once per pool. Simple keyword and
+/// literal initials never allocate a scratch pool.
 pub fn initial_value(pool: &StylePool, id: PropertyId) -> Option<ExtValue> {
     if let Some(value) = pool.ext_initial_cached(id) {
         return Some(value);
@@ -111,8 +112,14 @@ pub fn initial_value(pool: &StylePool, id: PropertyId) -> Option<ExtValue> {
         limits: &limits,
         writing_mode: crate::computed::WritingMode::HorizontalTb,
     };
-    let mut scratch = StylePool::new();
-    let value = parse(row.syntax, row.initial, &mut scratch, &ctx)?;
+    let value = match syntax::parse_bare(row.syntax, row.initial, &ctx) {
+        syntax::BareParse::Value(value) => value,
+        syntax::BareParse::NoMatch => return None,
+        syntax::BareParse::Bail => {
+            let mut scratch = StylePool::new();
+            parse(row.syntax, row.initial, &mut scratch, &ctx)?
+        }
+    };
     pool.cache_ext_initial(id, value.clone());
     Some(value)
 }
