@@ -1566,6 +1566,8 @@ export class Path2D implements Idl.Path2D {
   }
 }
 
+Object.defineProperty(Path2D, "name", { value: "Path2D", configurable: true });
+
 const pathMethodNames = pathBuilders(() => {});
 function isPathMethod(name: string): name is keyof typeof pathMethodNames {
   return Object.hasOwn(pathMethodNames, name);
@@ -3694,6 +3696,11 @@ export async function createImageBitmap(
 
   return new ImageBitmapImpl(IMAGE_BITMAP_TOKEN, width, height, data);
 }
+
+Object.defineProperty(createImageBitmap, "name", {
+  value: "createImageBitmap",
+  configurable: true,
+});
 
 // Queue materialization: pixels become a hidden canvas once, then drawImage
 // and createPattern use it as a canvas source.

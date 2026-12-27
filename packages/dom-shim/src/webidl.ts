@@ -457,6 +457,23 @@ export function finalizeGeneratedInterfaces(
       });
     }
   }
+  // Bag constructors and functions without generated IDL metadata (Window,
+  // EventTarget, Path2D, geometry, animation events and global helpers) keep
+  // their global key as their name.
+  const pinned = new Set<Function>();
+  for (const [name, value] of Object.entries(globals)) {
+    if (typeof value !== "function" || name.startsWith("_")) continue;
+    if (pinned.has(value)) continue;
+    pinned.add(value);
+    if (Object.prototype.hasOwnProperty.call(value, FINALIZED_NAME)) continue;
+    if (Object.getOwnPropertyDescriptor(value, "name")?.value === name) continue;
+    Object.defineProperty(value, "name", {
+      value: name,
+      writable: false,
+      enumerable: false,
+      configurable: true,
+    });
+  }
 }
 
 export const CHILD_NODE_METHODS: readonly string[] = ["before", "after", "replaceWith", "remove"];

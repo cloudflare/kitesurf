@@ -660,7 +660,9 @@ finalizeInterface(TextTrack, idlInterfaceMeta("TextTrack", { parent: KsEventTarg
 finalizeInterface(TextTrackCueList, idlInterfaceMeta("TextTrackCueList"));
 finalizeInterface(TextTrackList, idlInterfaceMeta("TextTrackList", { parent: KsEventTarget }));
 finalizeInterface(TrackEvent, idlInterfaceMeta("TrackEvent", { parent: KsEvent }));
-// The pinned IDL has no VTTCue interface object, so its name is not set by finalizeInterface.
+// The pinned IDL has no VTTCue interface object, so its constructor name and
+// toStringTag are pinned here rather than by finalizeInterface.
+Object.defineProperty(VTTCue, "name", { value: "VTTCue", configurable: true });
 Object.defineProperty(VTTCue.prototype, Symbol.toStringTag, {
   value: "VTTCue",
   writable: false,

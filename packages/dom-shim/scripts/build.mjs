@@ -55,12 +55,11 @@ async function run() {
     },
   });
 
-  // Vite's own minify is disabled above so esbuild runs a single minify pass with
-  // keepNames: true, preserving WebIDL and Window constructor names.
+  // Vite's own minify is disabled above so esbuild runs a single minify pass.
+  // Interface and Window constructor names are pinned at runtime by webidl.ts.
   const raw = await readFile(BUNDLE_OUT, "utf8");
   const minified = await esbuildTransform(raw, {
     minify: true,
-    keepNames: true,
     target: "esnext",
     format: "esm",
     legalComments: "none",

@@ -208,6 +208,11 @@ function viewBoxOf(element: Element): { baseVal: object; animVal: object } {
 
 notHtml.add(SVGElement.prototype);
 
+function pinClassName(cls: object, name: string): void {
+  if (Object.getOwnPropertyDescriptor(cls, "name")?.value === name) return;
+  Object.defineProperty(cls, "name", { value: name, configurable: true });
+}
+
 function requireSvgRoot(receiver: unknown): void {
   if (!(receiver instanceof SVGSVGElement)) throw new TypeError("Illegal invocation");
 }
@@ -251,6 +256,8 @@ class SVGSVGElement extends SVGGraphicsElement {
   }
 }
 
+pinClassName(SVGSVGElement, "SVGSVGElement");
+
 type SvgElementClass = new (nodeId: number, info: WrapperInfo, token?: symbol) => SVGElement;
 
 function reflect(cls: SvgElementClass, name: string, make: (element: SVGElement) => object): void {
@@ -274,7 +281,8 @@ function defineSvgClass(
   base: SvgElementClass,
   lengths: readonly string[] = [],
 ): SvgElementClass {
-  const cls = { [name]: class extends base {} }[name];
+  const cls = class extends base {};
+  pinClassName(cls, name);
   reflectLengths(cls, lengths);
   return cls;
 }
@@ -358,6 +366,10 @@ const SVG_INTERFACES = {
   SVGAnimatedLengthList,
   SVGAnimatedTransformList,
 };
+
+for (const [name, cls] of Object.entries(SVG_INTERFACES)) {
+  pinClassName(cls, name);
+}
 
 const KNOWN_SVG_ELEMENT_TAGS: readonly string[] = Object.keys(TAG_CLASSES).sort();
 
