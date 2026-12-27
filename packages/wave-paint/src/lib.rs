@@ -12,8 +12,6 @@ pub mod borders_shadows;
 pub mod box_styles;
 pub mod effects_replaced;
 pub mod fieldset;
-#[cfg(test)]
-pub mod ksc0_sink;
 mod reference_filter;
 mod selected_text;
 pub mod stacking;
@@ -2588,7 +2586,6 @@ mod tests {
         ImageResource, NullSink, PaintGlyphRun, PaintPartKind, PaintResourceProvider, PaintSink,
         ReplacedResource, Rgba8, SvgPaintCommand, SvgResource,
     };
-    use crate::ksc0_sink::{Ksc0Sink, WIRE_VERSION};
     use kurbo::BezPath;
     use std::collections::HashMap;
     use wave_dom::element::{FormControlState, ReplacedData};
@@ -2856,48 +2853,6 @@ mod tests {
     }
 
     #[test]
-    fn end_to_end_html_paints_valid_ksc0_v19_scene() {
-        let mut doc = Document::from_html(
-            "<!doctype html><html><head><style>\
-             body { margin: 0; background: #ffffff; }\
-             #box { width: 120px; height: 40px; background: #ff3366; border: 2px solid #112233; color: #000000; }\
-             </style></head><body><div id='box'>Hello KSC0</div></body></html>",
-        );
-        doc.resolve_styles();
-        let mut text = TextContext::new();
-        let mut layout = LayoutEngine::new();
-        layout.layout_document(&doc, &mut text);
-
-        let viewport = PhysicalRect {
-            x: 0.0,
-            y: 0.0,
-            width: 800.0,
-            height: 600.0,
-        };
-        let mut builder = DisplayListBuilder::new();
-        let mut sink = Ksc0Sink::new(800, 600, true);
-        let plan = builder.paint_document(
-            &doc,
-            layout.fragments(),
-            layout.scroll(),
-            viewport,
-            &mut sink,
-        );
-        let bytes = sink.finish();
-        assert!(!plan.entries.is_empty());
-        assert_eq!(&bytes[0..4], b"KSC0");
-        assert_eq!(
-            u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            WIRE_VERSION
-        );
-        assert!(
-            bytes.len() > 28,
-            "expected encoded paint commands, got {} bytes",
-            bytes.len()
-        );
-    }
-
-    #[test]
     fn pseudo_contexts_paint_children_over_own_background() {
         let sink = paint_html(
             "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
@@ -3102,13 +3057,12 @@ mod tests {
 
     #[test]
     fn transform_filter_scroll_and_border_part() {
-        let (doc, mut layout) = layout_html(
+        let (doc, layout) = layout_html(
             "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
              <div style='width:20px;height:20px;transform:scale(2);transform-origin:50% 50%;\
              filter:blur(2px);border:1px solid rgb(0,0,0);background:rgb(255,0,0)'></div>\
              </body></html>",
         );
-        let root = layout.fragments().root().expect("root");
         let mut builder = DisplayListBuilder::new();
         let mut sink = RecordingSink::default();
         builder.paint_document(
@@ -3133,33 +3087,6 @@ mod tests {
             matches!(filters.as_slice(), [FilterOp::GaussianBlur(v)] if (*v - 2.0).abs() < 1e-5)
         }));
         assert!(sink.parts.contains(&PaintPartKind::Border));
-        layout
-            .scroll_mut()
-            .set(root, PhysicalPoint { x: 0.0, y: 30.0 });
-        let mut ksc0 = Ksc0Sink::new(200, 200, false);
-        let mut builder = DisplayListBuilder::new();
-        builder.paint_document(
-            &doc,
-            layout.fragments(),
-            layout.scroll(),
-            viewport(),
-            &mut ksc0,
-        );
-        let bytes = ksc0.finish();
-        assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 0);
-        assert_eq!(u32::from_le_bytes(bytes[20..24].try_into().unwrap()), 30);
-        let mut filter_sink = Ksc0Sink::new(200, 200, false);
-        let mut builder = DisplayListBuilder::new();
-        builder.paint_document(
-            &doc,
-            layout.fragments(),
-            &wave_layout::query::ScrollState::default(),
-            viewport(),
-            &mut filter_sink,
-        );
-        let filter_bytes = filter_sink.finish();
-        let flags = u32::from_le_bytes(filter_bytes[41..45].try_into().unwrap());
-        assert_ne!(flags & (1 << 1), 0, "filter flag must be set");
     }
 
     #[test]
@@ -4351,40 +4278,6 @@ mod tests {
             .fills
             .iter()
             .any(|(_, color)| *color == Rgba8::new(255, 0, 0, 255)));
-    }
-
-    #[test]
-    fn ksc0_scene_flags_opaque_bg_following_omit_background() {
-        let (doc, layout) = layout_html(
-            "<!doctype html><html><head><style>body{margin:0}</style></head><body>\
-             <div style='width:10px;height:10px'></div></body></html>",
-        );
-        let mut builder = DisplayListBuilder::new();
-        let mut sink = Ksc0Sink::new(200, 200, false);
-        builder.paint_document(
-            &doc,
-            layout.fragments(),
-            layout.scroll(),
-            viewport(),
-            &mut sink,
-        );
-        let bytes = sink.finish();
-        let flags = u32::from_le_bytes(bytes[41..45].try_into().unwrap());
-        assert_ne!(flags & (1 << 2), 0, "white fallback marks scene opaque");
-
-        let mut builder = DisplayListBuilder::new();
-        builder.set_omit_background(true);
-        let mut sink = Ksc0Sink::new(200, 200, false);
-        builder.paint_document(
-            &doc,
-            layout.fragments(),
-            layout.scroll(),
-            viewport(),
-            &mut sink,
-        );
-        let bytes = sink.finish();
-        let flags = u32::from_le_bytes(bytes[41..45].try_into().unwrap());
-        assert_eq!(flags & (1 << 2), 0, "omitted background stays transparent");
     }
 
     #[test]

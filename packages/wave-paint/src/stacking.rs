@@ -12,11 +12,11 @@ use style::properties::ComputedValues;
 use style::values::computed::{Display, LengthOrAuto, Overflow};
 use style::values::generics::ClipRectOrAuto;
 use wave_dom::{Document, NodeId};
-use wave_layout::fragment::{FragmentTree, LineItem};
+use wave_layout::fragment::LineItem;
 use wave_layout::geometry::{snap_to_pixel, PhysicalPoint, PhysicalRect};
 use wave_layout::query::ScrollState;
 use wave_layout::view::{LayoutView, Piece, PieceFacts, Rounded, ViewItem};
-use wave_layout::{BoxId, FragmentId};
+use wave_layout::BoxId;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use core::arch::wasm32::{f32x4_max, f32x4_min, v128};
@@ -118,81 +118,6 @@ impl StackingPlan {
     }
 }
 
-/// Build a stacking plan for `view` clipped to `viewport_clip`.
-pub fn build_stacking_plan_for_view(
-    view: LayoutView<'_>,
-    scroll: &ScrollState,
-    viewport_clip: PhysicalRect,
-) -> StackingPlan {
-    let no_radii = |_: Piece| [CornerRadius::ZERO; 4];
-    build_stacking_plan_with_context(view, scroll, viewport_clip, None, &no_radii, None)
-}
-
-/// Build a stacking plan for `tree` clipped to `viewport_clip`.
-pub fn build_stacking_plan(
-    tree: &FragmentTree,
-    scroll: &ScrollState,
-    viewport_clip: PhysicalRect,
-) -> StackingPlan {
-    build_stacking_plan_for_view(LayoutView::for_paint(tree), scroll, viewport_clip)
-}
-
-/// Build a stacking plan with per-piece circular padding-box radii for clips.
-pub fn build_stacking_plan_for_view_with_radii(
-    view: LayoutView<'_>,
-    scroll: &ScrollState,
-    viewport_clip: PhysicalRect,
-    clip_radii: &dyn Fn(Piece) -> [f32; 4],
-) -> StackingPlan {
-    let elliptical = |id: Piece| clip_radii(id).map(CornerRadius::circular);
-    build_stacking_plan_with_context(view, scroll, viewport_clip, None, &elliptical, None)
-}
-
-/// Build a stacking plan with per-fragment circular padding-box radii for clips.
-pub fn build_stacking_plan_with_radii(
-    tree: &FragmentTree,
-    scroll: &ScrollState,
-    viewport_clip: PhysicalRect,
-    clip_radii: &dyn Fn(FragmentId) -> [f32; 4],
-) -> StackingPlan {
-    let piece_radii = |piece: Piece| clip_radii(FragmentId::from(piece));
-    build_stacking_plan_for_view_with_radii(
-        LayoutView::for_paint(tree),
-        scroll,
-        viewport_clip,
-        &piece_radii,
-    )
-}
-
-/// Build a stacking plan preserving elliptical padding-box clip radii.
-pub fn build_stacking_plan_for_view_with_elliptical_radii(
-    view: LayoutView<'_>,
-    scroll: &ScrollState,
-    viewport_clip: PhysicalRect,
-    styles: Option<BoxStyles<'_>>,
-    clip_radii: &dyn Fn(Piece) -> [CornerRadius; 4],
-) -> StackingPlan {
-    build_stacking_plan_with_context(view, scroll, viewport_clip, styles, clip_radii, None)
-}
-
-/// Build a stacking plan preserving elliptical padding-box clip radii.
-pub fn build_stacking_plan_with_elliptical_radii(
-    tree: &FragmentTree,
-    scroll: &ScrollState,
-    viewport_clip: PhysicalRect,
-    styles: Option<BoxStyles<'_>>,
-    clip_radii: &dyn Fn(FragmentId) -> [CornerRadius; 4],
-) -> StackingPlan {
-    let piece_radii = |piece: Piece| clip_radii(FragmentId::from(piece));
-    build_stacking_plan_for_view_with_elliptical_radii(
-        LayoutView::for_paint(tree),
-        scroll,
-        viewport_clip,
-        styles,
-        &piece_radii,
-    )
-}
-
 /// What style facts depend on: the computed style, the fragment flags, and for a pseudo
 /// its box and origin. A reused fragment id with another key recomputes its facts.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -240,56 +165,46 @@ pub struct PlanStyleCache {
     index: Option<ChildIndex>,
 }
 
-/// Build a stacking plan while reusing style facts from earlier pages of the same layout.
-pub fn build_stacking_plan_for_view_with_elliptical_radii_cached(
-    view: LayoutView<'_>,
+/// Test-only: build a plan for `tree` with square clip corners.
+#[cfg(test)]
+fn build_stacking_plan(
+    tree: &wave_layout::fragment::FragmentTree,
     scroll: &ScrollState,
     viewport_clip: PhysicalRect,
-    styles: Option<BoxStyles<'_>>,
-    clip_radii: &dyn Fn(Piece) -> [CornerRadius; 4],
-    cache: &mut PlanStyleCache,
 ) -> StackingPlan {
-    build_stacking_plan_with_context(view, scroll, viewport_clip, styles, clip_radii, Some(cache))
+    let no_radii = |_: Piece| [CornerRadius::ZERO; 4];
+    let mut plan = StackingPlan::default();
+    build_stacking_plan_into(
+        &mut plan,
+        LayoutView::for_paint(tree),
+        scroll,
+        viewport_clip,
+        None,
+        &no_radii,
+        None,
+    );
+    plan
 }
 
-/// Build a stacking plan while reusing style facts from earlier pages of the same layout.
-pub fn build_stacking_plan_with_elliptical_radii_cached(
-    tree: &FragmentTree,
+/// Test-only: build a plan for `tree` preserving elliptical padding-box clip radii.
+#[cfg(test)]
+fn build_stacking_plan_with_elliptical_radii(
+    tree: &wave_layout::fragment::FragmentTree,
     scroll: &ScrollState,
     viewport_clip: PhysicalRect,
     styles: Option<BoxStyles<'_>>,
-    clip_radii: &dyn Fn(FragmentId) -> [CornerRadius; 4],
-    cache: &mut PlanStyleCache,
+    clip_radii: &dyn Fn(wave_layout::FragmentId) -> [CornerRadius; 4],
 ) -> StackingPlan {
-    let piece_radii = |piece: Piece| clip_radii(FragmentId::from(piece));
-    build_stacking_plan_for_view_with_elliptical_radii_cached(
+    let piece_radii = |piece: Piece| clip_radii(wave_layout::FragmentId::from(piece));
+    let mut plan = StackingPlan::default();
+    build_stacking_plan_into(
+        &mut plan,
         LayoutView::for_paint(tree),
         scroll,
         viewport_clip,
         styles,
         &piece_radii,
-        cache,
-    )
-}
-
-#[cfg_attr(hotpath_wasm, hotpath::measure)]
-fn build_stacking_plan_with_context(
-    view: LayoutView<'_>,
-    scroll: &ScrollState,
-    viewport_clip: PhysicalRect,
-    styles: Option<BoxStyles<'_>>,
-    clip_radii: &dyn Fn(Piece) -> [CornerRadius; 4],
-    cache: Option<&mut PlanStyleCache>,
-) -> StackingPlan {
-    let mut plan = StackingPlan::default();
-    build_stacking_plan_into(
-        &mut plan,
-        view,
-        scroll,
-        viewport_clip,
-        styles,
-        clip_radii,
-        cache,
+        None,
     );
     plan
 }

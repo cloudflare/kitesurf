@@ -3378,7 +3378,6 @@ mod tests {
     use super::{BackgroundLayer, FormControlPaintSpec, InlinePieceTotals, LinePaintContext, TextDecorationFlags, TextDecorationSpec, MAX_GRADIENT_TILE_STOPS, MAX_TILES_PER_AXIS, MAX_TOTAL_TILES};
     use crate::selected_text::SelectedTexts;
     use crate::borders_shadows::CornerRadius;
-    use crate::ksc0_sink::{Ksc0Sink, HEADER_SIZE};
     use crate::{BlendModeKind, ClipShape, FilterOp, GradientSpace, GradientStop, PaintGlyph, PaintGlyphRun, PaintPartKind, PaintSink, Rgba8};
     use style::selector_parser::PseudoElement;
     use wave_dom::{Document, NodeId};
@@ -3464,17 +3463,6 @@ mod tests {
     }
     fn paint_control(n: u32, control: PhysicalRect, spec: &FormControlPaintSpec) -> RecordingSink {
         let mut sink = RecordingSink::default(); paint_form_control(&mut sink, Some(node(n)), control, spec); sink
-    }
-    fn ksc0_u16(bytes: &[u8], offset: usize) -> u16 {
-        u16::from_le_bytes(bytes[offset..offset + 2].try_into().expect("u16 bytes"))
-    }
-    fn ksc0_f32(bytes: &[u8], offset: usize) -> f32 {
-        f32::from_le_bytes(bytes[offset..offset + 4].try_into().expect("f32 bytes"))
-    }
-    fn paint_ksc0(layer: BackgroundLayer, border: PhysicalRect) -> Vec<u8> {
-        let mut sink = Ksc0Sink::new(border.width as u32, border.height as u32, false);
-        paint_backgrounds(&mut sink, None, border, [CornerRadius::ZERO; 4], border, &[layer]);
-        sink.finish().to_vec()
     }
 
     #[test]
@@ -3993,42 +3981,6 @@ mod tests {
         paint_backgrounds(&mut single, Some(node(0)), border, [CornerRadius::ZERO; 4], border, &[no_repeat]);
         assert_eq!(single.gradients.len(), 1);
         assert_eq!(single.gradients[0].0, "linear");
-    }
-
-    #[test]
-    fn repeating_gradients_normalize_ksc0_period_and_extend() {
-        let border = rect(0.0, 0.0, 100.0, 100.0);
-        let stops = vec![
-            GradientStop { offset: 0.0, color: Rgba8::BLACK },
-            GradientStop { offset: 0.25, color: Rgba8::WHITE },
-        ];
-        let make_layer = |kind: u8, repeating: bool| match kind {
-            0 => BackgroundLayer::LinearGradient { rect: border, angle_deg: 90.0, stops: stops.clone(), space: GradientSpace::Srgb, repeating, repeat: [false, false], clip: None },
-            1 => BackgroundLayer::RadialGradient { rect: border, center: [50.0, 50.0], radii: [25.0, 25.0], stops: stops.clone(), space: GradientSpace::Srgb, repeating, repeat: [false, false], clip: None },
-            _ => BackgroundLayer::ConicGradient { rect: border, center: [50.0, 50.0], angle_deg: 0.0, stops: stops.clone(), space: GradientSpace::Srgb, repeating, repeat: [false, false], clip: None },
-        };
-        let cases = [(0u8, 26usize), (1, 34), (2, 26)];
-        for (kind, stop_count_offset) in cases {
-            for repeating in [false, true] {
-                let bytes = paint_ksc0(make_layer(kind, repeating), border);
-                let base = HEADER_SIZE + 5;
-                assert_eq!(bytes[base + 4], 0x01, "PAINT_GRADIENT kind {kind}");
-                assert_eq!(bytes[base + 5], kind);
-                let expected_extend = u8::from(repeating || kind == 2);
-                assert_eq!(bytes[base + 6], expected_extend, "extend kind {kind}");
-                let count_at = base + stop_count_offset;
-                let count = ksc0_u16(&bytes, count_at);
-                assert_close(ksc0_f32(&bytes, count_at + 2), 0.0);
-                if kind == 2 && !repeating {
-                    assert_eq!(count, 3, "windowed conic stops");
-                    assert_close(ksc0_f32(&bytes, count_at + 2 + 21), 0.25);
-                    assert_close(ksc0_f32(&bytes, count_at + 2 + 42), 1.0);
-                } else {
-                    assert_eq!(count, 2, "normalized period stops");
-                    assert_close(ksc0_f32(&bytes, count_at + 2 + 21), 1.0);
-                }
-            }
-        }
     }
 
     #[test]
