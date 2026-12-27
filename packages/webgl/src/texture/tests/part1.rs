@@ -2403,7 +2403,7 @@ pub(super) fn push_f16_level(tex: &mut Texture, width: u32, height: u32) {
         height,
         depth: 1,
         format: TexFormat::Rgba16F,
-        data: TexelData::F16(halves),
+        data: TexelData::F16(Rc::new(halves)),
         y_flipped: false,
         gl_internal_format: 0,
         gl_type: 0,

@@ -549,7 +549,7 @@ pub enum TexelData {
     U8(Rc<Vec<u8>>),
     F32(Rc<Vec<f32>>),
     /// Four IEEE-754 binary16 channels per texel, 8 bytes per texel for `Rgba16F`.
-    F16(Vec<u16>),
+    F16(Rc<Vec<u16>>),
     /// One `f32` depth per texel; samples as `[d, d, d, 1]` like the old `F32` depth storage.
     Depth(Rc<Vec<f32>>),
     /// One `f32` per texel for `R32F`; samples as `[r, 0, 0, 1]`.
@@ -574,7 +574,8 @@ impl TexelData {
         match self {
             Self::U8(d) => d.len(),
             Self::R8(d) | Self::Rg8(d) | Self::Rgb8(d) => d.len(),
-            Self::Rgb565(d) | Self::F16(d) => d.len() * 2,
+            Self::Rgb565(d) => d.len() * 2,
+            Self::F16(d) => d.len() * 2,
             Self::F32(d) => d.len() * 4,
             Self::Depth(d) => d.len() * 4,
             Self::R32F(d) | Self::Rg32F(d) => d.len() * 4,
@@ -715,7 +716,7 @@ impl MipLevel {
         match &mut self.data {
             TexelData::U8(d) => swap_rows(Rc::make_mut(d).as_mut_slice(), w * 4, h),
             TexelData::F32(d) => swap_rows(Rc::make_mut(d).as_mut_slice(), w * 4, h),
-            TexelData::F16(d) => swap_rows(d, w * 4, h),
+            TexelData::F16(d) => swap_rows(Rc::make_mut(d).as_mut_slice(), w * 4, h),
             TexelData::Depth(d) => swap_rows(Rc::make_mut(d).as_mut_slice(), w, h),
             TexelData::R8(d) => swap_rows(d, w, h),
             TexelData::Rg8(d) => swap_rows(d, w * 2, h),
@@ -923,7 +924,7 @@ mod wrap;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use convert::{f16_to_f32, f32_to_f16};
+pub(crate) use convert::{f16_to_f32, f32_to_f16, f32x4_to_f16x4};
 #[cfg(test)]
 pub(crate) use convert::u8_int_to_lane;
 pub use bound::{BoundSamplers, CoarseLodSampler, Grad2DLodSampler, SUPER_QUAD_LOD_BIAS};

@@ -362,7 +362,7 @@ pub(super) fn zeroed_for_format(
         return TexelData::Rg32F(vec![0.0; texels * 2]);
     }
     if format.stores_f16() {
-        return TexelData::F16(vec![0u16; texels * 4]);
+        return TexelData::F16(Rc::new(vec![0u16; texels * 4]));
     }
     if format == TexFormat::Rgba32F {
         return TexelData::U8(Rc::new(vec![0; texels * 4]));
@@ -438,7 +438,7 @@ pub(super) fn set_opaque_alpha(data: &mut TexelData, is_integer: bool) {
         }
         TexelData::F16(halves) => {
             let one = f32_to_f16(one);
-            for px in halves.chunks_exact_mut(4) {
+            for px in Rc::make_mut(halves).chunks_exact_mut(4) {
                 px[3] = one;
             }
         }
@@ -1325,6 +1325,12 @@ pub(super) fn f32_to_f16_x4(v: [f32; 4]) -> [u16; 4] {
     }
 }
 
+/// Encodes four f32 lanes held in a `Lane4` as half floats; bit-identical to `f32_to_f16`.
+#[inline(always)]
+pub(crate) fn f32x4_to_f16x4(v: Lane4) -> [u16; 4] {
+    f32_to_f16_x4(v.to_f32s())
+}
+
 /// Branchless scalar mirror of the SIMD float-to-half bit mapping.
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 pub(super) fn f32_to_f16_bits(bits: u32) -> u16 {
@@ -1437,6 +1443,48 @@ mod f16_masked_tests {
                 encode_f16_flipped_masked(&mut got, &rgba, w, h, channels);
                 let want = reference_masked(&rgba, w, h, channels);
                 assert_eq!(got, want, "channels={} w={}", channels, w);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod f32x4_to_f16_tests {
+    use super::*;
+
+    #[test]
+    fn f32x4_to_f16x4_matches_scalar_bit_for_bit() {
+        let mut values = vec![
+            0.0f32,
+            -0.0,
+            f32::from_bits(1),
+            2.0f32.powi(-24),
+            -2.0f32.powi(-25),
+            1.0 + 2.0f32.powi(-11),
+            1.0 + 3.0 * 2.0f32.powi(-11),
+            65504.0,
+            65519.0,
+            65520.0,
+            f32::MAX,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            -f32::NAN,
+        ];
+        for bits in 0..=0xffffu32 {
+            values.push(f16_to_f32(bits as u16));
+        }
+        let mut state = 0x1234_5678u32;
+        for _ in 0..4096 {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            values.push(f32::from_bits(state));
+        }
+        for chunk in values.chunks(4) {
+            let mut lanes = [0.0f32; 4];
+            lanes[..chunk.len()].copy_from_slice(chunk);
+            let got = f32x4_to_f16x4(Lane4::from_f32s(lanes[0], lanes[1], lanes[2], lanes[3]));
+            for (i, &value) in chunk.iter().enumerate() {
+                assert_eq!(got[i], f32_to_f16(value), "bits {:#010x}", value.to_bits());
             }
         }
     }

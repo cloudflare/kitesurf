@@ -1041,7 +1041,7 @@ mod tests {
             height: 4,
             depth: 1,
             format: TexFormat::Rgba16F,
-            data: TexelData::F16((0..64).map(|i| (i * 257) as u16).collect()),
+            data: TexelData::F16(Rc::new((0..64).map(|i| (i * 257) as u16).collect())),
             y_flipped: false,
             gl_internal_format: 0,
             gl_type: 0,

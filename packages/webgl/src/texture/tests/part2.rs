@@ -1308,7 +1308,7 @@ pub(super) fn flipped_rgba16f_copy_decodes_every_half_pattern() {
         height: h,
         depth: 1,
         format: TexFormat::Rgba16F,
-        data: TexelData::F16(half),
+        data: TexelData::F16(Rc::new(half)),
         y_flipped: false,
         gl_internal_format: 0,
         gl_type: 0,

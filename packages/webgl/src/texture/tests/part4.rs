@@ -249,6 +249,7 @@ pub(super) fn sample_f16_vrs_row_4quads_matches_scalar_bit_exact() {
     let mut slow = Texture::new(TextureTarget::Tex2D);
     push_f16_level(&mut slow, 4, 4);
     if let TexelData::F16(data) = &mut slow.faces[0][0].data {
+        let data = Rc::make_mut(data);
         data[0] = 0x0001;
         data[5] = 0x7c00;
     }
@@ -313,7 +314,7 @@ pub(super) fn sample_f16_plain_handles_subnormals_without_bailing() {
         height: 1,
         depth: 1,
         format: TexFormat::Rgba16F,
-        data: TexelData::F16(vec![0; 4]),
+        data: TexelData::F16(Rc::new(vec![0; 4])),
         y_flipped: false,
         gl_internal_format: 0,
         gl_type: 0,
@@ -323,7 +324,7 @@ pub(super) fn sample_f16_plain_handles_subnormals_without_bailing() {
             let TexelData::F16(data) = &mut level.data else {
                 unreachable!()
             };
-            data.fill(p);
+            Rc::make_mut(data).fill(p);
         }
         let f16 = f16_level(&level, &state).expect("f16 level");
         let mut out = [Lane16::zero(); 4];
@@ -355,7 +356,7 @@ pub(super) fn sample_f16_plain_handles_subnormals_without_bailing() {
             let TexelData::F16(data) = &mut level.data else {
                 unreachable!()
             };
-            data.fill(p);
+            Rc::make_mut(data).fill(p);
         }
         let f16 = f16_level(&level, &state).expect("f16 level");
         let mut out = [Lane16::zero(); 4];
@@ -573,6 +574,7 @@ pub(super) fn sample_2d_lod_single_level_f16_and_depth_match_scalar() {
         let mut f16_tex = Texture::new(TextureTarget::Tex2D);
         push_f16_level(&mut f16_tex, w, h);
         if let TexelData::F16(data) = &mut f16_tex.faces[0][0].data {
+            let data = Rc::make_mut(data);
             data[0] = 0x0001;
             data[1] = 0x83ff;
             data[4] = 0x8000;
@@ -581,6 +583,7 @@ pub(super) fn sample_2d_lod_single_level_f16_and_depth_match_scalar() {
         let mut special = Texture::new(TextureTarget::Tex2D);
         push_f16_level(&mut special, w, h);
         if let TexelData::F16(data) = &mut special.faces[0][0].data {
+            let data = Rc::make_mut(data);
             data.fill(0x7c00);
             data[1] = 0x7e00;
         }
@@ -974,7 +977,7 @@ pub(super) fn sample_f16_zero_fraction_matches_scalar_for_every_half_pattern() {
         height: 2,
         depth: 1,
         format: TexFormat::Rgba16F,
-        data: TexelData::F16(vec![0; 16]),
+        data: TexelData::F16(Rc::new(vec![0; 16])),
         y_flipped: false,
         gl_internal_format: 0,
         gl_type: 0,
@@ -1013,6 +1016,7 @@ pub(super) fn sample_f16_zero_fraction_matches_scalar_for_every_half_pattern() {
             let TexelData::F16(data) = &mut level.data else {
                 unreachable!()
             };
+            let data = Rc::make_mut(data);
             data.fill(0x3c00);
             data[..4].fill(p);
         }
@@ -1021,6 +1025,7 @@ pub(super) fn sample_f16_zero_fraction_matches_scalar_for_every_half_pattern() {
             let TexelData::F16(data) = &mut level.data else {
                 unreachable!()
             };
+            let data = Rc::make_mut(data);
             data.fill(0x3c00);
             for texel in 1..4 {
                 data[texel * 4..texel * 4 + 4].fill(p);
@@ -1040,6 +1045,7 @@ pub(super) fn sample_f16_zero_fraction_matches_scalar_for_every_half_pattern() {
                         let TexelData::F16(data) = &mut level.data else {
                             unreachable!()
                         };
+                        let data = Rc::make_mut(data);
                         data.fill(0x3c00);
                         data[..4].copy_from_slice(&px);
                     }
@@ -1048,6 +1054,7 @@ pub(super) fn sample_f16_zero_fraction_matches_scalar_for_every_half_pattern() {
                         let TexelData::F16(data) = &mut level.data else {
                             unreachable!()
                         };
+                        let data = Rc::make_mut(data);
                         data.fill(0x3c00);
                         for texel in 1..4 {
                             data[texel * 4..texel * 4 + 4].copy_from_slice(&px);

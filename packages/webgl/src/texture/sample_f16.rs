@@ -60,6 +60,7 @@ pub(super) struct F16Level<'a> {
     pub(super) w: u32,
     pub(super) h: u32,
     pub(super) pot: bool,
+    pub(super) y_flipped: bool,
     pub(super) ws: AxisWrap,
     pub(super) wt: AxisWrap,
 }
@@ -83,6 +84,7 @@ pub(super) fn f16_level<'a>(level: &'a MipLevel, state: &SamplerState) -> Option
         w,
         h,
         pot: w.is_power_of_two() && h.is_power_of_two(),
+        y_flipped: level.y_flipped(),
         ws: axis_wrap(w, state.wrap_s),
         wt: axis_wrap(h, state.wrap_t),
     })
@@ -161,6 +163,11 @@ pub(super) fn sample_f16_single_level_quad(
     v: Lane4,
 ) -> Option<[Lane4; 4]> {
     let f16 = f16_level(level, state)?;
+    let v = if f16.y_flipped {
+        Lane4::splat_f32(1.0).sub(v)
+    } else {
+        v
+    };
     let w = f16.w as usize;
     let count = w.saturating_mul(f16.h as usize);
     if count == 0 || f16.pixels.len() < count {
@@ -788,6 +795,13 @@ pub(super) fn sample_f16_level_4quads(
     let Some(level) = f16_level(level, state) else {
         return false;
     };
+    let v_flipped;
+    let v = if level.y_flipped {
+        v_flipped = Lane16::splat_f32(1.0).sub(*v);
+        &v_flipped
+    } else {
+        v
+    };
     let (pixels, w, pot) = (level.pixels, level.w as usize, level.pot);
     let count = w.saturating_mul(level.h as usize);
     if count == 0 || pixels.len() != count {
@@ -885,7 +899,7 @@ mod plain_tests {
             height: h,
             depth: 1,
             format: TexFormat::Rgba16F,
-            data: TexelData::F16(data),
+            data: TexelData::F16(Rc::new(data)),
             y_flipped: false,
             gl_internal_format: 0,
             gl_type: 0,
@@ -1239,6 +1253,93 @@ mod plain_tests {
                 assert!(!sample_f16_linear_plain_vrs_row_4quads(
                     f16.pixels, 4, 3, 3, false, false, &u, &v, 0xF, &mut out,
                 ));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod y_flip_tests {
+    use super::*;
+
+    fn pattern_level(flipped: bool) -> MipLevel {
+        let mut data = Vec::with_capacity(64);
+        for r in 0..4u32 {
+            let y = if flipped { 3 - r } else { r };
+            for x in 0..4u32 {
+                for c in 0..4u32 {
+                    data.push(f32_to_f16(((x * 3 + y * 5 + c * 7) % 17) as f32 / 16.0));
+                }
+            }
+        }
+        let mut level = MipLevel::new(4, 4, 1, TexFormat::Rgba16F, TexelData::F16(Rc::new(data)));
+        level.set_y_flipped(flipped);
+        level
+    }
+
+    fn assert_matches_scalar(
+        level: &MipLevel,
+        state: &SamplerState,
+        filter: FilterMode,
+        u: &Lane16,
+        v: &Lane16,
+        out: &[Lane16; 4],
+        qm: u8,
+    ) {
+        for q in 0..4 {
+            if qm & (1 << q) == 0 {
+                continue;
+            }
+            let (us, vs) = (u.0[q].to_f32s(), v.0[q].to_f32s());
+            for l in 0..4 {
+                let t = if level.y_flipped() {
+                    1.0 - vs[l]
+                } else {
+                    vs[l]
+                };
+                let want = sample_level(level, us[l], t, filter, state.wrap_s, state.wrap_t);
+                for c in 0..4 {
+                    let got = out[c].0[q].to_f32s()[l];
+                    assert_eq!(got.to_bits(), want[c].to_bits(), "q{q} l{l} c{c}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn y_flipped_f16_sampling_matches_scalar_for_both_filters() {
+        let u = Lane16([Lane4::from_f32s(0.1, 0.3, 0.6, 0.85); 4]);
+        let v = Lane16([Lane4::from_f32s(0.15, 0.35, 0.65, 0.8); 4]);
+        for filter in [FilterMode::Linear, FilterMode::Nearest] {
+            let state = SamplerState {
+                min_filter: filter,
+                mag_filter: filter,
+                mip_filter: MipFilterMode::None,
+                wrap_s: WrapMode::ClampToEdge,
+                wrap_t: WrapMode::ClampToEdge,
+                ..SamplerState::default()
+            };
+            for flipped in [false, true] {
+                let level = pattern_level(flipped);
+                let mut out = [Lane16::zero(); 4];
+                assert!(sample_f16_level_4quads(
+                    &level, &state, filter, &u, &v, 0xF, &mut out
+                ));
+                assert_matches_scalar(&level, &state, filter, &u, &v, &out, 0xF);
+                let mut cube = [Lane16::zero(); 4];
+                assert!(cube_f16_level_quad_into(
+                    &level, &state, filter, &u.0[0], &v.0[0], &mut cube, 0
+                ));
+                assert_matches_scalar(&level, &state, filter, &u, &v, &cube, 0x1);
+                if flipped {
+                    let mut wrong = level.clone();
+                    wrong.set_y_flipped(false);
+                    let mut bad = [Lane16::zero(); 4];
+                    assert!(sample_f16_level_4quads(
+                        &wrong, &state, filter, &u, &v, 0xF, &mut bad
+                    ));
+                    assert_ne!(bad[0].0[0].to_bits(), out[0].0[0].to_bits());
+                }
             }
         }
     }

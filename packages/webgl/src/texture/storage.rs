@@ -78,7 +78,7 @@ fn deferred_payload(format: TexFormat, texels: usize) -> TexelData {
         return TexelData::Rg32F(Vec::new());
     }
     if format.stores_f16() {
-        return TexelData::F16(Vec::new());
+        return TexelData::F16(Rc::new(Vec::new()));
     }
     if format == TexFormat::Rgba32F || format.is_u8_integer() {
         return TexelData::U8(Rc::new(Vec::new()));
@@ -1103,8 +1103,13 @@ impl Texture {
             return Err("face index out of range");
         };
         ensure_levels(levels, level);
-        let mut uploaded =
-            MipLevel::new(width, height, 1, TexFormat::Rgba16F, TexelData::F16(half));
+        let mut uploaded = MipLevel::new(
+            width,
+            height,
+            1,
+            TexFormat::Rgba16F,
+            TexelData::F16(Rc::new(half)),
+        );
         uploaded.gl_internal_format = prev_gl.0;
         uploaded.gl_type = prev_gl.1;
         if level < levels.len() {
@@ -1582,7 +1587,7 @@ impl Texture {
         if let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
             if let TexelData::F16(dst) = &mut l.data {
                 if dst.len() == w * h * 4 {
-                    encode_f16_flipped(dst, rgba, w, h);
+                    encode_f16_flipped(Rc::make_mut(dst).as_mut_slice(), rgba, w, h);
                     l.set_y_flipped(false);
                     self.is_float = true;
                 }
@@ -1663,7 +1668,13 @@ impl Texture {
         if let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
             if let TexelData::F16(dst) = &mut l.data {
                 if dst.len() == w * h * 4 {
-                    encode_f16_flipped_masked(dst, rgba, w, h, channels);
+                    encode_f16_flipped_masked(
+                        Rc::make_mut(dst).as_mut_slice(),
+                        rgba,
+                        w,
+                        h,
+                        channels,
+                    );
                     l.set_y_flipped(false);
                     self.is_float = true;
                 }
@@ -2043,6 +2054,180 @@ impl Texture {
         }
         *tex_rc = Rc::new(Vec::new());
         true
+    }
+
+    /// Installs a top-down RGBA16F plane as `F16` storage under `format`, sharing `buf` with
+    /// the FBO plane in O(1) with no copy or allocation. Returns false when it cannot hold it.
+    #[inline(never)]
+    pub(crate) fn install_rgba16f_topdown_shared(
+        &mut self,
+        face: usize,
+        level: usize,
+        width: u32,
+        height: u32,
+        format: TexFormat,
+        buf: Rc<Vec<u16>>,
+    ) -> bool {
+        let count = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        if width > MAX_TEXTURE_DIM
+            || height > MAX_TEXTURE_DIM
+            || level >= MAX_MIP_LEVELS
+            || face >= self.expected_faces()
+            || buf.len() != count
+        {
+            return false;
+        }
+        self.is_float = true;
+        self.ensure_faces();
+        let prev_gl = self.level_gl_format(face, level).unwrap_or((0, 0));
+        let Some(levels) = self.faces.get_mut(face) else {
+            return false;
+        };
+        if let Some(l) = levels.get_mut(level) {
+            if l.width == width && l.height == height && l.depth.max(1) == 1 && l.format == format {
+                l.data = TexelData::F16(buf);
+                l.set_y_flipped(true);
+                return true;
+            }
+        }
+        ensure_levels(levels, level);
+        let mut stored = MipLevel::new(width, height, 1, format, TexelData::F16(buf));
+        stored.gl_internal_format = prev_gl.0;
+        stored.gl_type = prev_gl.1;
+        stored.set_y_flipped(true);
+        if level < levels.len() {
+            levels[level] = stored;
+        } else {
+            levels.push(stored);
+        }
+        true
+    }
+
+    /// Shared top-down `F16` payload of a level whose dimensions and format match an FBO plane.
+    pub(crate) fn shared_topdown_f16(
+        &self,
+        face: usize,
+        level: usize,
+        width: u32,
+        height: u32,
+    ) -> Option<&Rc<Vec<u16>>> {
+        let count = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        let l = self.faces.get(face)?.get(level)?;
+        if l.width != width
+            || l.height != height
+            || l.depth.max(1) != 1
+            || !l.y_flipped()
+            || !l.format.stores_f16()
+        {
+            return None;
+        }
+        let TexelData::F16(rc) = &l.data else {
+            return None;
+        };
+        (rc.len() == count).then_some(rc)
+    }
+
+    /// Drops a level's shared `F16` payload when it is the same allocation as `plane`.
+    /// The caller marks the owning FBO dirty so the next texture read re-syncs it.
+    pub(crate) fn detach_shared_f16_level(
+        &mut self,
+        face: usize,
+        level: usize,
+        plane: &Rc<Vec<u16>>,
+    ) -> bool {
+        let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) else {
+            return false;
+        };
+        let TexelData::F16(tex_rc) = &mut l.data else {
+            return false;
+        };
+        if !Rc::ptr_eq(tex_rc, plane) {
+            return false;
+        }
+        *tex_rc = Rc::new(Vec::new());
+        true
+    }
+
+    /// Copies one level as raw RGBA16F halves in top-down FBO plane order; row `r` is level
+    /// row `h - 1 - r`. False when the level is missing, too short or not `F16` storage.
+    pub(crate) fn copy_level_rgba16f_flipped(
+        &self,
+        face: usize,
+        level: usize,
+        out: &mut [u16],
+    ) -> bool {
+        let Some(l) = self.faces.get(face).and_then(|l| l.get(level)) else {
+            return false;
+        };
+        let (w, h) = (l.width as usize, l.height as usize);
+        let count = w * h * 4;
+        let TexelData::F16(data) = &l.data else {
+            return false;
+        };
+        if out.len() < count || data.len() < count {
+            return false;
+        }
+        if count == 0 {
+            return true;
+        }
+        let dst = &mut out[..count];
+        if l.y_flipped() {
+            dst.copy_from_slice(&data[..count]);
+            return true;
+        }
+        for (dst_row, src_row) in dst
+            .chunks_exact_mut(w * 4)
+            .zip(data[..count].chunks_exact(w * 4).rev())
+        {
+            dst_row.copy_from_slice(src_row);
+        }
+        true
+    }
+
+    /// Uploads a top-down RGBA16F plane of raw halves under `format`, storing plane row `r`
+    /// as level row `h - 1 - r`.
+    pub(crate) fn upload_rgba16f_raw_flipped(
+        &mut self,
+        face: usize,
+        level: usize,
+        width: u32,
+        height: u32,
+        format: TexFormat,
+        topdown: &[u16],
+    ) {
+        let (w, h) = (width as usize, height as usize);
+        let count = w.saturating_mul(h).saturating_mul(4);
+        if width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM || topdown.len() < count {
+            return;
+        }
+        if let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
+            if l.width == width && l.height == height && l.depth.max(1) == 1 && l.format == format {
+                if let TexelData::F16(dst) = &mut l.data {
+                    if dst.len() == count {
+                        let dst = Rc::make_mut(dst);
+                        for row in 0..h {
+                            let src = (h - 1 - row) * w * 4;
+                            dst[row * w * 4..(row + 1) * w * 4]
+                                .copy_from_slice(&topdown[src..src + w * 4]);
+                        }
+                        l.set_y_flipped(false);
+                        return;
+                    }
+                }
+            }
+        }
+        let mut flipped = Vec::with_capacity(count);
+        for row in (0..h).rev() {
+            flipped.extend_from_slice(&topdown[row * w * 4..(row + 1) * w * 4]);
+        }
+        let _ = self.store_f16_level(face, level, width, height, flipped);
+        if let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
+            l.format = format;
+        }
     }
 
     /// Replaces a full RGBA8 level 0, reusing the existing `Vec<u8>` when the only level already
@@ -2683,7 +2868,14 @@ impl Texture {
                     .map(|v| f32_to_f16(*v)),
             );
         }
-        self.store_layer(level, layer, w, h, TexFormat::Rgba16F, TexelData::F16(half));
+        self.store_layer(
+            level,
+            layer,
+            w,
+            h,
+            TexFormat::Rgba16F,
+            TexelData::F16(Rc::new(half)),
+        );
     }
 
     /// Uploads a top-down RGBA16F plane into one array layer under one gl channel mask.
@@ -2702,7 +2894,14 @@ impl Texture {
         }
         let mut half = vec![0u16; count];
         encode_f16_flipped_masked(&mut half, rgba, w as usize, h as usize, channels);
-        self.store_layer(level, layer, w, h, TexFormat::Rgba16F, TexelData::F16(half));
+        self.store_layer(
+            level,
+            layer,
+            w,
+            h,
+            TexFormat::Rgba16F,
+            TexelData::F16(Rc::new(half)),
+        );
     }
 
     /// Copies one array layer's red channel as f32 depth in top-down plane order.
@@ -3337,12 +3536,12 @@ impl Texture {
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         if window.len() <= 1 && state.min_filter == state.mag_filter {
             let filter = state.min_filter;
-            let v = if first.y_flipped() {
-                Lane4::splat_f32(1.0).sub(v)
-            } else {
-                v
-            };
             if state.wrap_s == WrapMode::ClampToEdge && state.wrap_t == WrapMode::ClampToEdge {
+                let v = if first.y_flipped() {
+                    Lane4::splat_f32(1.0).sub(v)
+                } else {
+                    v
+                };
                 if let Some(color) = sample_depth_clamp_quad_4(first, filter, u, v) {
                     return color;
                 }

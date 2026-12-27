@@ -319,7 +319,7 @@ pub(super) fn decode_texels(
         } else if format == TexFormat::Rg32F {
             TexelData::Rg32F(vec![0.0; texels * 2])
         } else if format.stores_f16() {
-            TexelData::F16(vec![0; texels * 4])
+            TexelData::F16(Rc::new(vec![0; texels * 4]))
         } else if format.is_u8_integer() {
             zeroed_for_format(width, height, 1, format)
         } else {
@@ -445,12 +445,12 @@ pub(super) fn direct_upload(
     }
     Some(match texel_bytes {
         4 => TexelData::U8(Rc::new(bytes.to_vec())),
-        8 => TexelData::F16(
+        8 => TexelData::F16(Rc::new(
             bytes
                 .chunks_exact(2)
                 .map(|c| u16::from_le_bytes([c[0], c[1]]))
                 .collect(),
-        ),
+        )),
         // `Float` storage is a raw bit copy of each 32-bit component, so no decode is needed.
         _ => TexelData::F32(Rc::new(
             bytes
@@ -816,6 +816,7 @@ fn decode_fast_rows(
                     SrcFormat::Red | SrcFormat::Rg | SrcFormat::Rgb | SrcFormat::Rgba
                 ) =>
         {
+            let out_f16 = Rc::make_mut(out_f16);
             const HALF_ONE: u16 = 0x3c00;
             let row_out = width.saturating_mul(4);
             let image_out = row_out.saturating_mul(height);
@@ -1073,7 +1074,7 @@ pub(super) fn decode_src_texels(
     } else if internal == TexFormat::Rg32F {
         TexelData::Rg32F(vec![0.0; texels * 2])
     } else if internal.stores_f16() {
-        TexelData::F16(vec![0; texels * 4])
+        TexelData::F16(Rc::new(vec![0; texels * 4]))
     } else if internal.is_u8_integer() {
         zeroed_for_format(width, height, depth, internal)
     } else {
@@ -1132,7 +1133,7 @@ pub(super) fn decode_src_texels(
                     f32_to_f16(rgba[3]),
                 ];
                 if px != [0, 0, 0, 0] {
-                    for s in d.chunks_exact_mut(4) {
+                    for s in Rc::make_mut(d).chunks_exact_mut(4) {
                         s.copy_from_slice(&px);
                     }
                 }
@@ -1752,7 +1753,7 @@ pub(super) fn write_texel(data: &mut TexelData, index: usize, rgba: [f32; 4]) {
             }
         }
         TexelData::F16(d) => {
-            if let Some(s) = d.get_mut(base..base + 4) {
+            if let Some(s) = Rc::make_mut(d).get_mut(base..base + 4) {
                 for (slot, v) in s.iter_mut().zip(rgba) {
                     *slot = f32_to_f16(v);
                 }

@@ -1157,6 +1157,7 @@ pub(super) fn cube_f16_level_quad_into(
     out: &mut [Lane16; 4],
     q: usize,
 ) -> bool {
+    let ts = flip_v_lanes(level, *ts);
     let Some(level) = f16_level(level, state) else {
         return false;
     };
@@ -1170,7 +1171,7 @@ pub(super) fn cube_f16_level_quad_into(
         if let (Some((xr, xb)), Some((yr, yb))) =
             (plain_axis_wrap(level.ws), plain_axis_wrap(level.wt))
         {
-            if let Some((x, y)) = fast_taps_pot_pair_dyn(xb, yb, xr, yr, *ss, *ts) {
+            if let Some((x, y)) = fast_taps_pot_pair_dyn(xb, yb, xr, yr, *ss, ts) {
                 let wv = i32x4_splat(w as i32);
                 let p00 = i32x4_add(i32x4_mul(y.0, wv), x.0);
                 let p10 = i32x4_add(i32x4_mul(y.0, wv), x.1);
@@ -1205,7 +1206,7 @@ pub(super) fn cube_f16_level_quad_into(
         rt,
         filter,
         *ss,
-        *ts,
+        ts,
         out,
         q,
     )

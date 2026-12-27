@@ -3135,7 +3135,7 @@ void main() {
         let rgba = rgba16f_pattern(w, h);
         let tex = upload_f16(w, h, &rgba);
         let half: Vec<u16> = rgba.iter().map(|v| f32_to_f16(*v)).collect();
-        let level = MipLevel::new(w, h, 1, TexFormat::Rgba16F, TexelData::F16(half));
+        let level = MipLevel::new(w, h, 1, TexFormat::Rgba16F, TexelData::F16(Rc::new(half)));
         let sampler = linear_sampler();
         let mut bound = BoundSamplers::new();
         assert!(bound.bind(0, &tex, sampler));
@@ -3199,7 +3199,7 @@ void main() {
         let rgba = rgba16f_pattern(w, h);
         let tex = upload_f16(w, h, &rgba);
         let half: Vec<u16> = rgba.iter().map(|v| f32_to_f16(*v)).collect();
-        let level = MipLevel::new(w, h, 1, TexFormat::Rgba16F, TexelData::F16(half));
+        let level = MipLevel::new(w, h, 1, TexFormat::Rgba16F, TexelData::F16(Rc::new(half)));
         let sampler = linear_sampler();
         let mut bound = BoundSamplers::new();
         assert!(bound.bind(0, &tex, sampler));
