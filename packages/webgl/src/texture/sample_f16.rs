@@ -140,23 +140,24 @@ pub(super) fn sample_depth_clamp_quad_4(
     }
     let depth = &data[..count];
     let last = count - 1;
+    let w_row = row_width(w as usize);
     let (w_max, h_max) = ((w - 1) as i32, (h - 1) as i32);
     let one = Lane4::splat_f32(1.0);
     let color = match filter {
         FilterMode::Nearest => {
             let xs = clamp_nearest_taps(u, w_max);
             let ys = clamp_nearest_taps(v, h_max);
-            let value = depth_gather(depth, row_offset_taps(xs, ys, w as usize), last);
+            let value = depth_gather(depth, row_offset_taps_w(xs, ys, w_row), last);
             [value, value, value, one]
         }
         FilterMode::Linear => {
             let x = clamp_linear_taps(u, w_max);
             let y = clamp_linear_taps(v, h_max);
-            let d00 = depth_gather(depth, row_offset_taps(x.0, y.0, w as usize), last);
-            let d10 = depth_gather(depth, row_offset_taps(x.1, y.0, w as usize), last);
+            let d00 = depth_gather(depth, row_offset_taps_w(x.0, y.0, w_row), last);
+            let d10 = depth_gather(depth, row_offset_taps_w(x.1, y.0, w_row), last);
             let top = d00.add(d10.sub(d00).mul(x.2));
-            let d01 = depth_gather(depth, row_offset_taps(x.0, y.1, w as usize), last);
-            let d11 = depth_gather(depth, row_offset_taps(x.1, y.1, w as usize), last);
+            let d01 = depth_gather(depth, row_offset_taps_w(x.0, y.1, w_row), last);
+            let d11 = depth_gather(depth, row_offset_taps_w(x.1, y.1, w_row), last);
             let bot = d01.add(d11.sub(d01).mul(x.2));
             let value = top.add(bot.sub(top).mul(y.2));
             // The scalar reference lerps the constant alpha, so a NaN fraction stays NaN.
@@ -192,14 +193,21 @@ pub(super) fn sample_f16_single_level_quad(
     }
     let pixels = &f16.pixels[..count];
     let last = count - 1;
+    let w_row = row_width(w);
     match filter {
         FilterMode::Linear => {
             let (xr, xb) = plain_axis_wrap(f16.ws)?;
             let (yr, yb) = plain_axis_wrap(f16.wt)?;
             let x = f16_plain_axis_taps(u, xb, xr)?;
             let y = f16_plain_axis_taps(v, yb, yr)?;
-            let (p00, p10) = (row_offset_taps(x.0, y.0, w), row_offset_taps(x.1, y.0, w));
-            let (p01, p11) = (row_offset_taps(x.0, y.1, w), row_offset_taps(x.1, y.1, w));
+            let (p00, p10) = (
+                row_offset_taps_w(x.0, y.0, w_row),
+                row_offset_taps_w(x.1, y.0, w_row),
+            );
+            let (p01, p11) = (
+                row_offset_taps_w(x.0, y.1, w_row),
+                row_offset_taps_w(x.1, y.1, w_row),
+            );
             let (quad, acc) =
                 f16_linear_quad_acc(pixels, p00, p10, p01, p11, x.2, y.2, last, i32x4_splat(0));
             if f16_max_finite(acc) {

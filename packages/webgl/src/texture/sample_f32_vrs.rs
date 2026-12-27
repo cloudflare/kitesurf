@@ -121,6 +121,7 @@ pub(super) fn sample_f32_linear_general_4quads(
 
 /// Rows-strip F32 batch: the shared-mid and VRS-row shapes blend the same four taps with
 /// the same arithmetic, so they all run the general kernel.
+#[cfg(test)]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sample_f32_linear_rows_4quads(

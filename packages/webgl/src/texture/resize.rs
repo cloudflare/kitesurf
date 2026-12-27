@@ -19,9 +19,7 @@ pub(super) fn blit(
     origin: (u32, u32),
     size: (u32, u32),
 ) {
-    let (dst_format, src_format) = formats;
-    let (x0, y0) = origin;
-    let (w, h) = size;
+    let ((dst_format, src_format), (x0, y0), (w, h)) = (formats, origin, size);
     if w == 0 || h == 0 {
         return;
     }
@@ -31,8 +29,7 @@ pub(super) fn blit(
             || dst_format.is_signed_integer() == src_format.is_signed_integer());
     if let (TexelData::U8(dst_bytes), TexelData::U8(src_bytes)) = (&mut *dst, src) {
         if same_u8_kind {
-            let dw = dst_width as usize;
-            let sw = src_width as usize;
+            let (dw, sw) = (dst_width as usize, src_width as usize);
             let row_bytes = (w as usize).saturating_mul(4);
             let src_needed = (h as usize - 1)
                 .checked_mul(sw)
@@ -48,10 +45,9 @@ pub(super) fn blit(
             {
                 let dst_bytes = Rc::make_mut(dst_bytes);
                 for row in 0..h as usize {
-                    let src_start = row * sw * 4;
-                    let dst_start = ((y0 as usize + row) * dw + x0 as usize) * 4;
-                    dst_bytes[dst_start..dst_start + row_bytes]
-                        .copy_from_slice(&src_bytes[src_start..src_start + row_bytes]);
+                    let s = row * sw * 4;
+                    let d = ((y0 as usize + row) * dw + x0 as usize) * 4;
+                    dst_bytes[d..d + row_bytes].copy_from_slice(&src_bytes[s..s + row_bytes]);
                 }
                 return;
             }
@@ -62,8 +58,7 @@ pub(super) fn blit(
         for row in 0..h as usize {
             for col in 0..w as usize {
                 let rgba = read_texel_fmt(src, src_format, row * src_width as usize + col);
-                let index = (y0 as usize + row) * dst_width as usize + x0 as usize + col;
-                let base = index * 4;
+                let base = ((y0 as usize + row) * dst_width as usize + x0 as usize + col) * 4;
                 if let Some(slot) = dst_floats.get_mut(base..base + 4) {
                     slot.copy_from_slice(&rgba);
                 }
@@ -80,7 +75,7 @@ pub(super) fn blit(
     }
 }
 
-/// Zeroed output for one downsampled mip, keeping `Rgba16F` in `F16` storage.
+/// Zeroed output for one downsampled mip, keeping Rgba16F in F16 storage.
 pub(super) fn zeroed_mip_target(
     width: u32,
     height: u32,
@@ -113,7 +108,7 @@ fn even_u8_box_filter(format: TexFormat, src: &MipLevel, dw: u32, dh: u32) -> bo
         && dh.checked_mul(2) == Some(src.height)
 }
 
-/// Loads 16 bytes as one `v128`; LLVM folds the two `u64` reads into a single load.
+/// Loads 16 bytes as one v128; LLVM folds the two u64 reads into a single load.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 fn load_16(bytes: &[u8; 16]) -> v128 {
@@ -172,7 +167,7 @@ fn box_filter_1px(top: &[u8; 8], bot: &[u8; 8]) -> [u8; 4] {
     (u64x2_extract_lane::<0>(packed) as u32).to_le_bytes()
 }
 
-/// 2x2 box filter of one even-sized RGBA8 plane into `dst`.
+/// 2x2 box filter of one even-sized RGBA8 plane into dst.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 fn box_filter_rgba8_plane(src: &[u8], sw: usize, dh: usize, dst: &mut [u8]) {
     let src_row_bytes = sw * 4;
@@ -235,7 +230,7 @@ fn encode_srgb_avg(avg: &mut [f32; 4]) {
     avg[2] = linear_to_srgb_channel(avg[2]);
 }
 
-/// Decodes one `U8` texel through the sRGB LUT: RGB linear, alpha linear.
+/// Decodes one U8 texel through the sRGB LUT: RGB linear, alpha linear.
 #[inline(always)]
 fn decode_srgb_u8_pixel(px: [u8; 4]) -> [f32; 4] {
     [
@@ -257,61 +252,21 @@ fn encode_srgb_u8_pixel(avg: [f32; 4]) -> [u8; 4] {
     ]
 }
 
-/// 2x2 sRGB `U8` box filter: averages four decoded texels and re-encodes without `powf`.
+/// 2x2 (2x2x2 when sd > 1) sRGB U8 box filter: averages decoded texels, re-encodes without powf.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn downsample_srgb_u8_plane(
+fn downsample_srgb_u8(
     src: &[[u8; 4]],
-    sw: usize,
-    sh: usize,
+    (sw, sh, sd): (usize, usize, usize),
     dst: &mut [[u8; 4]],
-    dw: usize,
-    dh: usize,
+    (dw, dh, dd): (usize, usize, usize),
 ) {
-    for y in 0..dh {
-        let y0 = (y * 2).min(sh - 1);
-        let y1 = (y * 2 + 1).min(sh - 1);
-        let dst_row = &mut dst[y * dw..(y + 1) * dw];
-        for (x, out_px) in dst_row.iter_mut().enumerate() {
-            let x0 = (x * 2).min(sw - 1);
-            let x1 = (x * 2 + 1).min(sw - 1);
-            let a = decode_srgb_u8_pixel(src[y0 * sw + x0]);
-            let b = decode_srgb_u8_pixel(src[y0 * sw + x1]);
-            let c = decode_srgb_u8_pixel(src[y1 * sw + x0]);
-            let d = decode_srgb_u8_pixel(src[y1 * sw + x1]);
-            let mut avg = [0.0f32; 4];
-            for (i, slot) in avg.iter_mut().enumerate() {
-                *slot = (a[i] + b[i] + c[i] + d[i]) * 0.25;
-            }
-            *out_px = encode_srgb_u8_pixel(avg);
-        }
-    }
-}
-
-/// 2x2x2 sRGB `U8` box filter: averages eight decoded texels and re-encodes without `powf`.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn downsample_srgb_u8_3d(
-    src: &[[u8; 4]],
-    sw: usize,
-    sh: usize,
-    sd: usize,
-    dst: &mut [[u8; 4]],
-    dw: usize,
-    dh: usize,
-    dd: usize,
-) {
-    let src_layer = sw * sh;
-    let dst_layer = dw * dh;
+    let (src_layer, dst_layer) = (sw * sh, dw * dh);
     for z in 0..dd {
-        let z0 = (z * 2).min(sd - 1);
-        let z1 = (z * 2 + 1).min(sd - 1);
+        let (z0, z1) = ((z * 2).min(sd - 1), (z * 2 + 1).min(sd - 1));
         for y in 0..dh {
-            let y0 = (y * 2).min(sh - 1);
-            let y1 = (y * 2 + 1).min(sh - 1);
+            let (y0, y1) = ((y * 2).min(sh - 1), (y * 2 + 1).min(sh - 1));
             for x in 0..dw {
-                let x0 = (x * 2).min(sw - 1);
-                let x1 = (x * 2 + 1).min(sw - 1);
+                let (x0, x1) = ((x * 2).min(sw - 1), (x * 2 + 1).min(sw - 1));
                 let mut avg = [0.0f32; 4];
                 for base in [z0 * src_layer, z1 * src_layer] {
                     let a = decode_srgb_u8_pixel(src[base + y0 * sw + x0]);
@@ -328,90 +283,30 @@ fn downsample_srgb_u8_3d(
     }
 }
 
+/// Shared 2x2 box filter, and 2x2x2 when volume is set, for one downsampled mip.
 #[inline(never)]
-pub(super) fn downsample(src: &MipLevel, dw: u32, dh: u32, format: TexFormat) -> TexelData {
-    let sw = src.width as usize;
-    let sh = src.height as usize;
-    if sw == 0 || sh == 0 {
-        return zeroed_for_format(dw, dh, 1, format);
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if even_u8_box_filter(format, src, dw, dh) {
-        if let TexelData::U8(bytes) = &src.data {
-            let src_len = sw.saturating_mul(sh).saturating_mul(4);
-            if bytes.len() >= src_len {
-                let mut out = zeroed_mip_target(dw, dh, 1, format, &src.data);
-                if let TexelData::U8(dst) = &mut out {
-                    let dst = Rc::make_mut(dst);
-                    box_filter_rgba8_plane(bytes, sw, dh as usize, dst);
-                    return pack_decoded(out, format, dw, dh, 1);
-                }
-            }
-        }
-    }
-    let mut out = zeroed_mip_target(dw, dh, 1, format, &src.data);
-    if format.is_srgb() {
-        if let TexelData::U8(bytes) = &src.data {
-            if let TexelData::U8(dst) = &mut out {
-                let dst = Rc::make_mut(dst);
-                let src_count = sw.saturating_mul(sh);
-                let dst_count = (dw as usize).saturating_mul(dh as usize);
-                let (src_chunks, _) = bytes.as_chunks::<4>();
-                let (dst_chunks, _) = dst.as_chunks_mut::<4>();
-                if let (Some(src_px), Some(dst_px)) =
-                    (src_chunks.get(..src_count), dst_chunks.get_mut(..dst_count))
-                {
-                    downsample_srgb_u8_plane(src_px, sw, sh, dst_px, dw as usize, dh as usize);
-                    return pack_decoded(out, format, dw, dh, 1);
-                }
-            }
-        }
-    }
-    let srgb = format.is_srgb();
-    for y in 0..dh as usize {
-        for x in 0..dw as usize {
-            let x0 = (x * 2).min(sw - 1);
-            let x1 = (x * 2 + 1).min(sw - 1);
-            let y0 = (y * 2).min(sh - 1);
-            let y1 = (y * 2 + 1).min(sh - 1);
-            let a = read_level_srgb_texel(src, y0 * sw + x0);
-            let b = read_level_srgb_texel(src, y0 * sw + x1);
-            let c = read_level_srgb_texel(src, y1 * sw + x0);
-            let d = read_level_srgb_texel(src, y1 * sw + x1);
-            let mut avg = [0.0f32; 4];
-            for (i, slot) in avg.iter_mut().enumerate() {
-                *slot = (a[i] + b[i] + c[i] + d[i]) * 0.25;
-            }
-            if srgb {
-                encode_srgb_avg(&mut avg);
-            }
-            write_texel_fmt(&mut out, format, y * dw as usize + x, avg);
-        }
-    }
-    pack_decoded(out, format, dw, dh, 1)
-}
-
-/// 2x2 box filter of every layer independently, keeping the array layer count.
-#[inline(never)]
-pub(super) fn downsample_layers(src: &MipLevel, dw: u32, dh: u32, format: TexFormat) -> TexelData {
+fn downsample_impl(
+    src: &MipLevel,
+    (dw, dh, dd): (u32, u32, u32),
+    format: TexFormat,
+    depth: usize,
+    volume: bool,
+) -> TexelData {
     let (sw, sh) = (src.width as usize, src.height as usize);
-    let depth = src.depth.max(1) as usize;
-    if sw == 0 || sh == 0 {
-        return zeroed_for_format(dw, dh, depth as u32, format);
+    if sw == 0 || sh == 0 || depth == 0 {
+        return zeroed_for_format(dw, dh, dd, format);
     }
-    let src_layer = sw * sh;
-    let dst_layer = dw as usize * dh as usize;
+    let (src_layer, dst_layer) = (sw * sh, dw as usize * dh as usize);
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if even_u8_box_filter(format, src, dw, dh) {
+    if !volume && even_u8_box_filter(format, src, dw, dh) {
         if let TexelData::U8(bytes) = &src.data {
             let src_plane = src_layer.saturating_mul(4);
-            let needed = src_plane.saturating_mul(depth);
-            if bytes.len() >= needed {
+            if bytes.len() >= src_plane.saturating_mul(depth) {
                 let dst_plane = dst_layer.saturating_mul(4);
-                let mut out = zeroed_mip_target(dw, dh, depth as u32, format, &src.data);
+                let mut out = zeroed_mip_target(dw, dh, dd, format, &src.data);
                 if let TexelData::U8(dst) = &mut out {
                     let dst = Rc::make_mut(dst);
-                    for (z, plane) in dst.chunks_exact_mut(dst_plane).enumerate() {
+                    for (z, plane) in dst.chunks_exact_mut(dst_plane).take(depth).enumerate() {
                         let start = z * src_plane;
                         box_filter_rgba8_plane(
                             &bytes[start..start + src_plane],
@@ -420,131 +315,73 @@ pub(super) fn downsample_layers(src: &MipLevel, dw: u32, dh: u32, format: TexFor
                             plane,
                         );
                     }
-                    return pack_decoded(out, format, dw, dh, depth as u32);
-                }
-            }
-        }
-    }
-    let mut out = zeroed_mip_target(dw, dh, depth as u32, format, &src.data);
-    if format.is_srgb() {
-        if let TexelData::U8(bytes) = &src.data {
-            if let TexelData::U8(dst) = &mut out {
-                let dst = Rc::make_mut(dst);
-                let src_needed = src_layer.saturating_mul(depth);
-                let dst_needed = dst_layer.saturating_mul(depth);
-                let (src_chunks, _) = bytes.as_chunks::<4>();
-                let (dst_chunks, _) = dst.as_chunks_mut::<4>();
-                if let (Some(src_px), Some(dst_px)) = (
-                    src_chunks.get(..src_needed),
-                    dst_chunks.get_mut(..dst_needed),
-                ) {
-                    for z in 0..depth {
-                        let src_start = z * src_layer;
-                        let dst_start = z * dst_layer;
-                        downsample_srgb_u8_plane(
-                            &src_px[src_start..src_start + src_layer],
-                            sw,
-                            sh,
-                            &mut dst_px[dst_start..dst_start + dst_layer],
-                            dw as usize,
-                            dh as usize,
-                        );
-                    }
-                    return pack_decoded(out, format, dw, dh, depth as u32);
-                }
-            }
-        }
-    }
-    let srgb = format.is_srgb();
-    for z in 0..depth {
-        for y in 0..dh as usize {
-            for x in 0..dw as usize {
-                let x0 = (x * 2).min(sw - 1);
-                let x1 = (x * 2 + 1).min(sw - 1);
-                let y0 = (y * 2).min(sh - 1);
-                let y1 = (y * 2 + 1).min(sh - 1);
-                let base = z * src_layer;
-                let a = read_level_srgb_texel(src, base + y0 * sw + x0);
-                let b = read_level_srgb_texel(src, base + y0 * sw + x1);
-                let c = read_level_srgb_texel(src, base + y1 * sw + x0);
-                let d = read_level_srgb_texel(src, base + y1 * sw + x1);
-                let mut avg = [0.0f32; 4];
-                for (i, slot) in avg.iter_mut().enumerate() {
-                    *slot = (a[i] + b[i] + c[i] + d[i]) * 0.25;
-                }
-                if srgb {
-                    encode_srgb_avg(&mut avg);
-                }
-                write_texel_fmt(&mut out, format, z * dst_layer + y * dw as usize + x, avg);
-            }
-        }
-    }
-    pack_decoded(out, format, dw, dh, depth as u32)
-}
-
-/// 2x2x2 box filter across all three axes for a 3D level.
-#[inline(never)]
-pub(super) fn downsample_3d(
-    src: &MipLevel,
-    dw: u32,
-    dh: u32,
-    dd: u32,
-    format: TexFormat,
-) -> TexelData {
-    let (sw, sh) = (src.width as usize, src.height as usize);
-    let sd = src.depth.max(1) as usize;
-    if sw == 0 || sh == 0 || sd == 0 {
-        return zeroed_for_format(dw, dh, dd, format);
-    }
-    let mut out = zeroed_mip_target(dw, dh, dd, format, &src.data);
-    let src_layer = sw * sh;
-    let dst_layer = dw as usize * dh as usize;
-    if format.is_srgb() {
-        if let TexelData::U8(bytes) = &src.data {
-            if let TexelData::U8(dst) = &mut out {
-                let dst = Rc::make_mut(dst);
-                let src_needed = src_layer.saturating_mul(sd);
-                let dst_needed = dst_layer.saturating_mul(dd as usize);
-                let (src_chunks, _) = bytes.as_chunks::<4>();
-                let (dst_chunks, _) = dst.as_chunks_mut::<4>();
-                if let (Some(src_px), Some(dst_px)) = (
-                    src_chunks.get(..src_needed),
-                    dst_chunks.get_mut(..dst_needed),
-                ) {
-                    downsample_srgb_u8_3d(
-                        src_px,
-                        sw,
-                        sh,
-                        sd,
-                        dst_px,
-                        dw as usize,
-                        dh as usize,
-                        dd as usize,
-                    );
                     return pack_decoded(out, format, dw, dh, dd);
                 }
             }
         }
     }
+    let mut out = zeroed_mip_target(dw, dh, dd, format, &src.data);
+    if format.is_srgb() {
+        if let (TexelData::U8(bytes), TexelData::U8(dst)) = (&src.data, &mut out) {
+            let dst = Rc::make_mut(dst);
+            let src_needed = src_layer.saturating_mul(depth);
+            let dst_needed = dst_layer.saturating_mul(dd as usize);
+            let (src_chunks, _) = bytes.as_chunks::<4>();
+            let (dst_chunks, _) = dst.as_chunks_mut::<4>();
+            if let (Some(src_px), Some(dst_px)) = (
+                src_chunks.get(..src_needed),
+                dst_chunks.get_mut(..dst_needed),
+            ) {
+                if volume {
+                    downsample_srgb_u8(
+                        src_px,
+                        (sw, sh, depth),
+                        dst_px,
+                        (dw as usize, dh as usize, dd as usize),
+                    );
+                } else {
+                    // Array layers filter within themselves; each layer keeps its index.
+                    for z in 0..depth {
+                        let src_range = z * src_layer..(z + 1) * src_layer;
+                        let dst_range = z * dst_layer..(z + 1) * dst_layer;
+                        downsample_srgb_u8(
+                            &src_px[src_range],
+                            (sw, sh, 1),
+                            &mut dst_px[dst_range],
+                            (dw as usize, dh as usize, 1),
+                        );
+                    }
+                }
+                return pack_decoded(out, format, dw, dh, dd);
+            }
+        }
+    }
     let srgb = format.is_srgb();
+    let (weight, samples) = if volume { (0.125, 2) } else { (0.25, 1) };
     for z in 0..dd as usize {
-        let z0 = (z * 2).min(sd - 1);
-        let z1 = (z * 2 + 1).min(sd - 1);
         for y in 0..dh as usize {
+            let (y0, y1) = ((y * 2).min(sh - 1), (y * 2 + 1).min(sh - 1));
             for x in 0..dw as usize {
-                let x0 = (x * 2).min(sw - 1);
-                let x1 = (x * 2 + 1).min(sw - 1);
-                let y0 = (y * 2).min(sh - 1);
-                let y1 = (y * 2 + 1).min(sh - 1);
+                let (x0, x1) = ((x * 2).min(sw - 1), (x * 2 + 1).min(sw - 1));
                 let mut avg = [0.0f32; 4];
-                for dz in [z0, z1] {
+                for s in 0..samples {
+                    let dz = if volume {
+                        (z * 2 + s).min(depth - 1)
+                    } else {
+                        z
+                    };
                     let base = dz * src_layer;
                     let a = read_level_srgb_texel(src, base + y0 * sw + x0);
                     let b = read_level_srgb_texel(src, base + y0 * sw + x1);
                     let c = read_level_srgb_texel(src, base + y1 * sw + x0);
                     let d = read_level_srgb_texel(src, base + y1 * sw + x1);
                     for (i, slot) in avg.iter_mut().enumerate() {
-                        *slot += (a[i] + b[i] + c[i] + d[i]) * 0.125;
+                        let sum = (a[i] + b[i] + c[i] + d[i]) * weight;
+                        if volume {
+                            *slot += sum;
+                        } else {
+                            *slot = sum;
+                        }
                     }
                 }
                 if srgb {
@@ -557,49 +394,77 @@ pub(super) fn downsample_3d(
     pack_decoded(out, format, dw, dh, dd)
 }
 
+/// 2x2 box filter of one level into dw x dh.
+#[inline(never)]
+pub(super) fn downsample(src: &MipLevel, dw: u32, dh: u32, format: TexFormat) -> TexelData {
+    downsample_impl(src, (dw, dh, 1), format, 1, false)
+}
+
+/// 2x2 box filter of every layer independently, keeping the array layer count.
+#[inline(never)]
+pub(super) fn downsample_layers(src: &MipLevel, dw: u32, dh: u32, format: TexFormat) -> TexelData {
+    let depth = src.depth.max(1) as usize;
+    downsample_impl(src, (dw, dh, depth as u32), format, depth, false)
+}
+
+/// 2x2x2 box filter across all three axes for a 3D level.
+#[inline(never)]
+pub(super) fn downsample_3d(
+    src: &MipLevel,
+    dw: u32,
+    dh: u32,
+    dd: u32,
+    format: TexFormat,
+) -> TexelData {
+    let depth = src.depth.max(1) as usize;
+    downsample_impl(src, (dw, dh, dd), format, depth, true)
+}
+
+macro_rules! wrap_index_impl {
+    ($i:expr, $n:expr, $size:expr, $mode:expr) => {{
+        match $mode {
+            WrapMode::Repeat if $size.is_power_of_two() => ($i & ($n - 1)) as usize,
+            WrapMode::Repeat => $i.rem_euclid($n) as usize,
+            WrapMode::ClampToEdge => $i.clamp(0, $n - 1) as usize,
+            WrapMode::MirroredRepeat if $size.is_power_of_two() => {
+                let mask = 2 * $n - 1;
+                let p = $i & mask;
+                if p < $n {
+                    p as usize
+                } else {
+                    (mask - p) as usize
+                }
+            }
+            WrapMode::MirroredRepeat => {
+                let period = 2 * $n;
+                let m = $i.rem_euclid(period);
+                if m < $n {
+                    m as usize
+                } else {
+                    (period - 1 - m) as usize
+                }
+            }
+        }
+    }};
+}
+
 pub(super) fn wrap_index(i: i64, size: u32, mode: WrapMode) -> usize {
     if size == 0 {
         return 0;
     }
     let n = size as i64;
-    match mode {
-        WrapMode::Repeat if size.is_power_of_two() => (i & (n - 1)) as usize,
-        WrapMode::Repeat => i.rem_euclid(n) as usize,
-        WrapMode::ClampToEdge => i.clamp(0, n - 1) as usize,
-        WrapMode::MirroredRepeat => {
-            let period = 2 * n;
-            let m = i.rem_euclid(period);
-            if m < n {
-                m as usize
-            } else {
-                (period - 1 - m) as usize
-            }
-        }
-    }
+    wrap_index_impl!(i, n, size, mode)
 }
 
-/// `wrap_index` over native `i32` integers; identical results for in-range operands.
+/// wrap_index over native i32 integers; identical results for in-range operands.
 #[inline(always)]
 pub(super) fn wrap_index_i32(i: i32, size: u32, mode: WrapMode) -> usize {
     debug_assert!(size > 0, "wrap_index_i32 requires a non-zero size");
     let n = size as i32;
-    match mode {
-        WrapMode::Repeat if size.is_power_of_two() => (i & (n - 1)) as usize,
-        WrapMode::Repeat => i.rem_euclid(n) as usize,
-        WrapMode::ClampToEdge => i.clamp(0, n - 1) as usize,
-        WrapMode::MirroredRepeat => {
-            let period = 2 * n;
-            let m = i.rem_euclid(period);
-            if m < n {
-                m as usize
-            } else {
-                (period - 1 - m) as usize
-            }
-        }
-    }
+    wrap_index_impl!(i, n, size, mode)
 }
 
-/// Narrows to the `i32` fast path when both operands fit, else falls back to `wrap_index`.
+/// Narrows to the i32 fast path when both operands fit, else falls back to wrap_index.
 #[inline(always)]
 pub(super) fn wrap_index_narrow(i: i64, size: u32, mode: WrapMode) -> usize {
     if size == 0 || size > i32::MAX as u32 / 2 {
@@ -611,9 +476,9 @@ pub(super) fn wrap_index_narrow(i: i64, size: u32, mode: WrapMode) -> usize {
     }
 }
 
-/// `x - period * floor(x / period)`, the wrap every non-POT axis uses instead of `fmodf`.
-/// The two fixups absorb division rounding so the result stays in `[0, period)`, as
-/// `f32::rem_euclid` does; non-finite input stays NaN, also like `rem_euclid`.
+/// x - period * floor(x / period), the wrap every non-POT axis uses instead of fmodf.
+/// The two fixups absorb division rounding so the result stays in [0, period), as
+/// f32::rem_euclid does; non-finite input stays NaN, also like rem_euclid.
 #[inline(always)]
 pub(super) fn wrap_floor(x: f32, period: f32) -> f32 {
     let m = x - (x / period).floor() * period;
@@ -625,7 +490,7 @@ pub(super) fn wrap_floor(x: f32, period: f32) -> f32 {
     }
 }
 
-/// Continuous-axis mapping returning `(left, right, frac)` tap indices.
+/// Continuous-axis mapping returning (left, right, frac) tap indices.
 #[inline(always)]
 pub(super) fn wrap_coord(t: f32, size: u32, mode: WrapMode) -> (usize, usize, f32) {
     let n = size as f32;
@@ -633,114 +498,59 @@ pub(super) fn wrap_coord(t: f32, size: u32, mode: WrapMode) -> (usize, usize, f3
     if size == 0 || size > i32::MAX as u32 / 2 || x.is_nan() || x.abs() >= 1e9 {
         return wrap_coord_slow(t, size, mode);
     }
-    if let WrapMode::MirroredRepeat = mode {
-        let period = 2.0 * n;
-        let m = wrap_floor(x, period);
-        let xm = if m < n { m } else { period - 1.0 - m };
-        let fl = xm.floor();
-        let frac = xm - fl;
-        let i = fl as i32;
-        let (a, b) = if size.is_power_of_two() {
-            let pmask = (2 * size - 1) as i32;
-            let max = (size - 1) as i32;
-            let mirror = |p: i32| if p <= max { p } else { pmask - p };
-            (mirror(i & pmask), mirror(i.wrapping_add(1) & pmask))
-        } else {
-            let period_i = (2 * size) as i32;
-            let n_i = size as i32;
-            let wrap = |v: i32| {
-                let r = v % period_i;
-                let m = if r < 0 { r + period_i } else { r };
-                if m < n_i {
-                    m
-                } else {
-                    period_i - 1 - m
-                }
-            };
-            (wrap(i), wrap(i.wrapping_add(1)))
-        };
-        return (a as usize, b as usize, frac);
-    }
+    let x = mirror_fold(x, n, mode);
     let fl = x.floor();
     let frac = x - fl;
     let i = fl as i32;
-    match mode {
-        WrapMode::Repeat if size.is_power_of_two() => {
-            let mask = (size - 1) as i32;
-            (
-                (i & mask) as usize,
-                (i.wrapping_add(1) & mask) as usize,
-                frac,
-            )
+    (
+        wrap_index_i32(i, size, mode),
+        wrap_index_i32(i.wrapping_add(1), size, mode),
+        frac,
+    )
+}
+
+/// Mirrors a continuous coordinate into [0, n) for mirrored repeat; other modes pass through.
+#[inline(always)]
+fn mirror_fold(x: f32, n: f32, mode: WrapMode) -> f32 {
+    if let WrapMode::MirroredRepeat = mode {
+        let period = 2.0 * n;
+        let m = wrap_floor(x, period);
+        if m < n {
+            m
+        } else {
+            period - 1.0 - m
         }
-        WrapMode::Repeat => {
-            let n_i = size as i32;
-            let wrap = |v: i32| {
-                let r = v % n_i;
-                (if r < 0 { r + n_i } else { r }) as usize
-            };
-            (wrap(i), wrap(i.wrapping_add(1)), frac)
-        }
-        WrapMode::ClampToEdge => {
-            let max = (size - 1) as i32;
-            (
-                i.max(0).min(max) as usize,
-                i.wrapping_add(1).max(0).min(max) as usize,
-                frac,
-            )
-        }
-        WrapMode::MirroredRepeat => unreachable!(),
+    } else {
+        x
     }
 }
 
-/// Exact [`wrap_coord`] for zero-sized axes and coordinates past the `i32` range.
+/// Exact wrap_coord for zero-sized axes and coordinates past the i32 range.
 #[cold]
 #[inline(never)]
 pub(super) fn wrap_coord_slow(t: f32, size: u32, mode: WrapMode) -> (usize, usize, f32) {
-    wrap_coord_exact(t, size, mode)
-}
-
-/// Exact scalar axis mapping used when the fast `i32` path cannot apply.
-pub(super) fn wrap_coord_exact(t: f32, size: u32, mode: WrapMode) -> (usize, usize, f32) {
     let n = size as f32;
-    let x = t * n - 0.5;
-    match mode {
-        WrapMode::MirroredRepeat => {
-            let period = 2.0 * n;
-            let m = wrap_floor(x, period);
-            let xm = if m < n { m } else { period - 1.0 - m };
-            let i0 = xm.floor();
-            let frac = xm - i0;
-            let i0 = i0 as i64;
-            (
-                wrap_index_narrow(i0, size, mode),
-                wrap_index_narrow(i0.wrapping_add(1), size, mode),
-                frac,
-            )
-        }
-        _ => {
-            let i0 = x.floor();
-            let frac = x - i0;
-            let i0 = i0 as i64;
-            (
-                wrap_index_narrow(i0, size, mode),
-                wrap_index_narrow(i0.wrapping_add(1), size, mode),
-                frac,
-            )
-        }
-    }
+    let x = mirror_fold(t * n - 0.5, n, mode);
+    let fl = x.floor();
+    let frac = x - fl;
+    let i = fl as i64;
+    (
+        wrap_index_narrow(i, size, mode),
+        wrap_index_narrow(i.wrapping_add(1), size, mode),
+        frac,
+    )
 }
 
 /// One axis' wrap mode resolved once per quad, so each tap skips the mode dispatch.
 #[derive(Clone, Copy)]
 pub(super) enum AxisWrap {
-    /// Power-of-two repeat, holding `size - 1`: the tap is `i & mask`.
+    /// Power-of-two repeat, holding size - 1: the tap is i & mask.
     PotRepeat(i32),
-    /// Clamp to edge, holding `size - 1`: the tap is `i.clamp(0, max)`.
+    /// Clamp to edge, holding size - 1: the tap is i.clamp(0, max).
     Clamp(i32),
-    /// Non-power-of-two repeat, holding `size`: the tap is `i.rem_euclid(size)`.
+    /// Non-power-of-two repeat, holding size: the tap is i.rem_euclid(size).
     NpotRepeat(i32),
-    /// Mirrored repeat, holding `size`: mirrors in floats, so it keeps `wrap_coord`.
+    /// Mirrored repeat, holding size: mirrors in floats, so it keeps wrap_coord.
     Mirror(i32),
 }
 
@@ -755,7 +565,7 @@ impl AxisWrap {
     }
 }
 
-/// Resolves `mode` for a `size`-texel axis once per quad; `size` is at most `MAX_TEXTURE_DIM`.
+/// Resolves mode for a size-texel axis once per quad; size is at most MAX_TEXTURE_DIM.
 #[inline(always)]
 pub(super) fn axis_wrap(size: u32, mode: WrapMode) -> AxisWrap {
     let last = size.saturating_sub(1) as i32;
@@ -767,7 +577,7 @@ pub(super) fn axis_wrap(size: u32, mode: WrapMode) -> AxisWrap {
     }
 }
 
-/// Bilinear tap pair and fraction for one axis, with no `i64` and no mode re-dispatch.
+/// Bilinear tap pair and fraction for one axis, with no i64 and no mode re-dispatch.
 #[inline(always)]
 pub(super) fn axis_taps(wrap: AxisWrap, t: f32, size: u32) -> (usize, usize, f32) {
     let x = t * size as f32 - 0.5;
@@ -775,7 +585,7 @@ pub(super) fn axis_taps(wrap: AxisWrap, t: f32, size: u32) -> (usize, usize, f32
     let frac = x - floor;
     let i0 = floor as i32;
     let i1 = i0.wrapping_add(1);
-    // NaN, infinities and coordinates past `i32` keep the exact scalar mapping.
+    // NaN, infinities and coordinates past i32 keep the exact scalar mapping.
     let fast = x.abs() < 1e9;
     match wrap {
         AxisWrap::PotRepeat(mask) if fast => ((i0 & mask) as usize, (i1 & mask) as usize, frac),
@@ -790,7 +600,7 @@ pub(super) fn axis_taps(wrap: AxisWrap, t: f32, size: u32) -> (usize, usize, f32
     }
 }
 
-/// Nearest tap index for one axis, with no `i64` and no mode re-dispatch.
+/// Nearest tap index for one axis, with no i64 and no mode re-dispatch.
 #[inline(always)]
 pub(super) fn nearest_tap(wrap: AxisWrap, t: f32, size: u32) -> usize {
     let x = t * size as f32;
@@ -811,49 +621,19 @@ mod tests {
     use super::*;
 
     fn scalar_downsample(src: &MipLevel, dw: u32, dh: u32, format: TexFormat) -> TexelData {
-        let sw = src.width as usize;
-        let sh = src.height as usize;
-        if sw == 0 || sh == 0 {
-            return zeroed_for_format(dw, dh, 1, format);
-        }
-        let mut out = zeroed_mip_target(dw, dh, 1, format, &src.data);
-        let srgb = format.is_srgb();
-        for y in 0..dh as usize {
-            for x in 0..dw as usize {
-                let x0 = (x * 2).min(sw - 1);
-                let x1 = (x * 2 + 1).min(sw - 1);
-                let y0 = (y * 2).min(sh - 1);
-                let y1 = (y * 2 + 1).min(sh - 1);
-                let a = read_level_srgb_texel(src, y0 * sw + x0);
-                let b = read_level_srgb_texel(src, y0 * sw + x1);
-                let c = read_level_srgb_texel(src, y1 * sw + x0);
-                let d = read_level_srgb_texel(src, y1 * sw + x1);
-                let mut avg = [0.0f32; 4];
-                for (i, slot) in avg.iter_mut().enumerate() {
-                    *slot = (a[i] + b[i] + c[i] + d[i]) * 0.25;
-                }
-                if srgb {
-                    encode_srgb_avg(&mut avg);
-                }
-                write_texel_fmt(&mut out, format, y * dw as usize + x, avg);
-            }
-        }
-        pack_decoded(out, format, dw, dh, 1)
-    }
-
-    fn scalar_downsample_layers(src: &MipLevel, dw: u32, dh: u32, format: TexFormat) -> TexelData {
         let (sw, sh) = (src.width as usize, src.height as usize);
         let depth = src.depth.max(1) as usize;
+        if sw == 0 || sh == 0 {
+            return zeroed_for_format(dw, dh, depth as u32, format);
+        }
         let mut out = zeroed_mip_target(dw, dh, depth as u32, format, &src.data);
-        let src_layer = sw * sh;
-        let dst_layer = dw as usize * dh as usize;
+        let (src_layer, dst_layer) = (sw * sh, dw as usize * dh as usize);
+        let srgb = format.is_srgb();
         for z in 0..depth {
             for y in 0..dh as usize {
                 for x in 0..dw as usize {
-                    let x0 = (x * 2).min(sw - 1);
-                    let x1 = (x * 2 + 1).min(sw - 1);
-                    let y0 = (y * 2).min(sh - 1);
-                    let y1 = (y * 2 + 1).min(sh - 1);
+                    let (x0, x1) = ((x * 2).min(sw - 1), (x * 2 + 1).min(sw - 1));
+                    let (y0, y1) = ((y * 2).min(sh - 1), (y * 2 + 1).min(sh - 1));
                     let base = z * src_layer;
                     let a = read_level_srgb_texel(src, base + y0 * sw + x0);
                     let b = read_level_srgb_texel(src, base + y0 * sw + x1);
@@ -863,7 +643,7 @@ mod tests {
                     for (i, slot) in avg.iter_mut().enumerate() {
                         *slot = (a[i] + b[i] + c[i] + d[i]) * 0.25;
                     }
-                    if format.is_srgb() {
+                    if srgb {
                         encode_srgb_avg(&mut avg);
                     }
                     write_texel_fmt(&mut out, format, z * dst_layer + y * dw as usize + x, avg);
@@ -880,13 +660,9 @@ mod tests {
                 let base = x.wrapping_mul(37).wrapping_add(y.wrapping_mul(91));
                 for c in 0..4u32 {
                     let v = match (x, y, c) {
-                        (0, 0, 0) => 0,
-                        (1, 0, 0) => 255,
-                        (0, 1, 0) => 255,
-                        (1, 1, 0) => 0,
-                        (0, 0, 1) => 255,
+                        (0, 0, 0) | (1, 1, 0) | (0, 1, 1) => 0,
+                        (1, 0, 0) | (0, 1, 0) | (0, 0, 1) => 255,
                         (1, 0, 1) => 254,
-                        (0, 1, 1) => 0,
                         (1, 1, 1) => 1,
                         _ => ((base + c * 17 + (x ^ y) * 5 + 3) & 255) as u8,
                     };
@@ -910,26 +686,19 @@ mod tests {
         }
     }
 
+    fn assert_bits(a: &[f32], b: &[f32], label: &str) {
+        let bits = |v: &[f32]| -> Vec<u32> { v.iter().map(|x| x.to_bits()).collect() };
+        assert_eq!(bits(a), bits(b), "{label}");
+    }
+
     fn assert_same(got: &TexelData, want: &TexelData, label: &str) {
         match (got, want) {
             (TexelData::U8(a), TexelData::U8(b)) => assert_eq!(a, b, "{label}"),
             (TexelData::Rgb8(a), TexelData::Rgb8(b)) => assert_eq!(a, b, "{label}"),
             (TexelData::F16(a), TexelData::F16(b)) => assert_eq!(a, b, "{label}"),
-            (TexelData::F32(a), TexelData::F32(b)) => {
-                let ab: Vec<u32> = a.iter().map(|v| v.to_bits()).collect();
-                let bb: Vec<u32> = b.iter().map(|v| v.to_bits()).collect();
-                assert_eq!(ab, bb, "{label}");
-            }
-            (TexelData::R32F(a), TexelData::R32F(b)) => {
-                let ab: Vec<u32> = a.iter().map(|v| v.to_bits()).collect();
-                let bb: Vec<u32> = b.iter().map(|v| v.to_bits()).collect();
-                assert_eq!(ab, bb, "{label}");
-            }
-            (TexelData::Rg32F(a), TexelData::Rg32F(b)) => {
-                let ab: Vec<u32> = a.iter().map(|v| v.to_bits()).collect();
-                let bb: Vec<u32> = b.iter().map(|v| v.to_bits()).collect();
-                assert_eq!(ab, bb, "{label}");
-            }
+            (TexelData::F32(a), TexelData::F32(b)) => assert_bits(a, b, label),
+            (TexelData::R32F(a), TexelData::R32F(b)) => assert_bits(a, b, label),
+            (TexelData::Rg32F(a), TexelData::Rg32F(b)) => assert_bits(a, b, label),
             _ => panic!("unexpected texel storage for {label}"),
         }
     }
@@ -966,12 +735,8 @@ mod tests {
         }
         // Negative control: sRGB averages in linear space, so 1/4 red encodes to 137,
         // not the raw-byte average 64.
-        let src = u8_level(
-            2,
-            2,
-            TexFormat::Srgb8Alpha8,
-            vec![255, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255],
-        );
+        let red = vec![255, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255];
+        let src = u8_level(2, 2, TexFormat::Srgb8Alpha8, red);
         let got = downsample(&src, 1, 1, TexFormat::Srgb8Alpha8);
         let TexelData::U8(bytes) = got else {
             panic!("expected U8 sRGB mip");
@@ -979,13 +744,9 @@ mod tests {
         assert_eq!(bytes.as_slice(), &[137, 0, 0, 255]);
         assert_ne!(bytes[0], 64, "raw sRGB-byte averaging would give 64");
         // Alpha stays linear: averaging 1.0 and three 0.0 alphas gives byte 64.
-        let alpha = u8_level(
-            2,
-            2,
-            TexFormat::Srgb8Alpha8,
-            vec![255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        );
-        let got = downsample(&alpha, 1, 1, TexFormat::Srgb8Alpha8);
+        let alpha = vec![255, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        let src = u8_level(2, 2, TexFormat::Srgb8Alpha8, alpha);
+        let got = downsample(&src, 1, 1, TexFormat::Srgb8Alpha8);
         let TexelData::U8(bytes) = got else {
             panic!("expected U8 sRGB mip");
         };
@@ -1001,7 +762,7 @@ mod tests {
         let mut src = u8_level(w, h, TexFormat::Rgba8, bytes);
         src.depth = depth;
         let got = downsample_layers(&src, 2, 2, TexFormat::Rgba8);
-        let want = scalar_downsample_layers(&src, 2, 2, TexFormat::Rgba8);
+        let want = scalar_downsample(&src, 2, 2, TexFormat::Rgba8);
         assert_same(&got, &want, "rgba8 layers");
     }
 
@@ -1015,7 +776,7 @@ mod tests {
             let mut src = u8_level(w, h, format, bytes.clone());
             src.depth = depth;
             let got = downsample_layers(&src, 2, 2, format);
-            let want = scalar_downsample_layers(&src, 2, 2, format);
+            let want = scalar_downsample(&src, 2, 2, format);
             assert_same(&got, &want, &format!("srgb layers {format:?}"));
         }
     }

@@ -340,6 +340,17 @@ pub(super) fn zeroed_u8_integer(
     TexelData::U8(Rc::new(data))
 }
 
+/// Bytes per texel of the compact payload a large level of `format` keeps, or `None` when
+/// the level stays expanded.
+fn compact_width(format: TexFormat) -> Option<usize> {
+    match format {
+        TexFormat::R8 | TexFormat::Alpha8 | TexFormat::Luminance8 => Some(1),
+        TexFormat::Rg8 | TexFormat::LuminanceAlpha8 => Some(2),
+        TexFormat::Rgb8 | TexFormat::Srgb8 => Some(3),
+        _ => None,
+    }
+}
+
 /// Zeroed payload in the compact variant `format` packs into, matching `pack_decoded`.
 pub(super) fn zeroed_for_format(
     width: u32,
@@ -371,41 +382,25 @@ pub(super) fn zeroed_for_format(
     if format.is_u8_integer() {
         return zeroed_u8_integer(width, height, depth, format);
     }
-    if format.is_float() || format.is_integer() {
+    if format.is_integer() {
+        // Absent channels read as raw integer zero and absent alpha as raw integer one.
         let mut data = vec![0.0f32; texels * 4];
-        if matches!(
+        let has_alpha = matches!(
             format,
-            TexFormat::R8I
-                | TexFormat::R8Ui
-                | TexFormat::R16I
-                | TexFormat::R16Ui
-                | TexFormat::R32I
-                | TexFormat::R32Ui
-                | TexFormat::Rg8I
-                | TexFormat::Rg8Ui
-                | TexFormat::Rg16I
-                | TexFormat::Rg16Ui
-                | TexFormat::Rg32I
-                | TexFormat::Rg32Ui
-        ) {
-            let one = f32::from_bits(1);
+            TexFormat::Rgba16I | TexFormat::Rgba16Ui | TexFormat::Rgba32I | TexFormat::Rgba32Ui
+        );
+        if !has_alpha {
             for px in data.chunks_exact_mut(4) {
-                px[3] = one;
+                px[3] = f32::from_bits(1);
             }
         }
         return TexelData::F32(Rc::new(data));
     }
     if texels >= PACK_MIN_TEXELS {
-        match format {
-            TexFormat::R8 | TexFormat::Alpha8 | TexFormat::Luminance8 => {
-                return TexelData::R8(vec![0; texels]);
-            }
-            TexFormat::Rg8 | TexFormat::LuminanceAlpha8 => {
-                return TexelData::Rg8(vec![0; texels * 2]);
-            }
-            TexFormat::Rgb8 | TexFormat::Srgb8 => {
-                return TexelData::Rgb8(vec![0; texels * 3 + 1]);
-            }
+        match compact_width(format) {
+            Some(1) => return TexelData::R8(vec![0; texels]),
+            Some(2) => return TexelData::Rg8(vec![0; texels * 2]),
+            Some(3) => return TexelData::Rgb8(vec![0; texels * 3 + 1]),
             _ => {}
         }
     }
@@ -426,62 +421,42 @@ pub(super) fn set_opaque_alpha(data: &mut TexelData, is_integer: bool) {
     let one = if is_integer { f32::from_bits(1) } else { 1.0 };
     match data {
         TexelData::U8(bytes) => {
-            let bytes = Rc::make_mut(bytes);
             let alpha = if is_integer { 1 } else { 255 };
-            for px in bytes.chunks_exact_mut(4) {
-                px[3] = alpha;
-            }
+            fill_alpha(Rc::make_mut(bytes).as_mut_slice(), alpha)
         }
-        TexelData::F32(rc) => {
-            for px in Rc::make_mut(rc).chunks_exact_mut(4) {
-                px[3] = one;
-            }
-        }
-        TexelData::F16(halves) => {
-            let one = f32_to_f16(one);
-            for px in Rc::make_mut(halves).chunks_exact_mut(4) {
-                px[3] = one;
-            }
-        }
-        TexelData::Depth(_)
-        | TexelData::R32F(_)
-        | TexelData::Rg32F(_)
-        | TexelData::R8(_)
-        | TexelData::Rg8(_)
-        | TexelData::Rgb8(_)
-        | TexelData::Rgb565(_)
-        | TexelData::Compressed(_) => {}
+        TexelData::F32(rc) => fill_alpha(Rc::make_mut(rc).as_mut_slice(), one),
+        TexelData::F16(halves) => fill_alpha(Rc::make_mut(halves).as_mut_slice(), f32_to_f16(one)),
+        _ => {}
+    }
+}
+
+/// Sets the alpha lane of every four-lane texel of `px` to `alpha`.
+fn fill_alpha<T: Copy>(px: &mut [T], alpha: T) {
+    for p in px.chunks_exact_mut(4) {
+        p[3] = alpha;
     }
 }
 
 /// Stored bytes one level of `format` holds, matching `zeroed_for_format` and `pack_decoded`.
 pub(super) fn stored_level_bytes(format: TexFormat, texels: usize) -> usize {
-    if format.is_depth() {
+    if format.is_depth() || format == TexFormat::R32F || format.is_u8_integer() {
         return texels.saturating_mul(4);
     }
-    if format == TexFormat::R32F {
-        return texels.saturating_mul(4);
-    }
-    if format == TexFormat::Rg32F {
+    if format == TexFormat::Rg32F || format.stores_f16() {
         return texels.saturating_mul(8);
-    }
-    if format.stores_f16() {
-        return texels.saturating_mul(8);
-    }
-    if format.is_u8_integer() {
-        return texels.saturating_mul(4);
     }
     if format.is_float() || format.is_integer() {
         return texels.saturating_mul(16);
     }
     if texels >= PACK_MIN_TEXELS {
-        match format {
-            TexFormat::R8 | TexFormat::Alpha8 | TexFormat::Luminance8 => return texels,
-            TexFormat::Rg8 | TexFormat::LuminanceAlpha8 => return texels.saturating_mul(2),
-            TexFormat::Rgb8 | TexFormat::Srgb8 => {
-                return texels.saturating_mul(3).saturating_add(1);
-            }
-            _ => {}
+        if let Some(w) = compact_width(format) {
+            let bytes = texels.saturating_mul(w);
+            // An `Rgb8` payload carries one trailing zero byte so `chunks_exact(3)` stays exact.
+            return if w == 3 {
+                bytes.saturating_add(1)
+            } else {
+                bytes
+            };
         }
     }
     texels.saturating_mul(4)
@@ -536,11 +511,10 @@ pub(super) fn pack_decoded(
         let TexelData::F32(d) = &data else {
             return data;
         };
-        if d.len() < texels * 4
-            || !d
-                .chunks_exact(4)
-                .all(|px| px[0] == px[1] && px[0] == px[2] && px[3] == 1.0)
-        {
+        let packed = d.len() >= texels * 4
+            && d.chunks_exact(4)
+                .all(|px| px[0] == px[1] && px[0] == px[2] && px[3] == 1.0);
+        if !packed {
             return data;
         }
         return TexelData::Depth(Rc::new(d.chunks_exact(4).map(|px| px[0]).collect()));
@@ -549,47 +523,46 @@ pub(super) fn pack_decoded(
         return data;
     }
     let TexelData::U8(d) = &data else { return data };
-    match format {
-        TexFormat::R8 | TexFormat::Alpha8 | TexFormat::Luminance8 => {
-            let packed = match format {
-                TexFormat::Alpha8 => d
-                    .chunks_exact(4)
-                    .all(|px| px[0] == 0 && px[1] == 0 && px[2] == 0),
-                TexFormat::Luminance8 => d
-                    .chunks_exact(4)
-                    .all(|px| px[0] == px[1] && px[0] == px[2] && px[3] == 255),
-                _ => d
-                    .chunks_exact(4)
-                    .all(|px| px[1] == 0 && px[2] == 0 && px[3] == 255),
+    let w = match compact_width(format) {
+        Some(w) => w,
+        // An opaque `Rgba8`/`Srgb8Alpha8` level also packs down to `Rgb8`.
+        None if matches!(format, TexFormat::Rgba8 | TexFormat::Srgb8Alpha8) => 3,
+        None => return data,
+    };
+    match w {
+        // One channel: `Alpha8` keeps alpha, `Luminance8` needs grey and opaque alpha.
+        1 => {
+            let (channel, ok): (usize, fn(&[u8]) -> bool) = match format {
+                TexFormat::Alpha8 => (3, |px: &[u8]| px[0] == 0 && px[1] == 0 && px[2] == 0),
+                TexFormat::Luminance8 => (0, |px: &[u8]| {
+                    px[0] == px[1] && px[0] == px[2] && px[3] == 255
+                }),
+                _ => (0, |px: &[u8]| px[1] == 0 && px[2] == 0 && px[3] == 255),
             };
-            if !packed {
+            if !d.chunks_exact(4).all(ok) {
                 return data;
             }
-            let channel = if format == TexFormat::Alpha8 { 3 } else { 0 };
             TexelData::R8(d.chunks_exact(4).map(|px| px[channel]).collect())
         }
-        TexFormat::Rg8 | TexFormat::LuminanceAlpha8 => {
-            let packed = if format == TexFormat::LuminanceAlpha8 {
-                d.chunks_exact(4).all(|px| px[0] == px[1] && px[0] == px[2])
+        2 => {
+            let la = format == TexFormat::LuminanceAlpha8;
+            let ok: fn(&[u8]) -> bool = if la {
+                |px: &[u8]| px[0] == px[1] && px[0] == px[2]
             } else {
-                d.chunks_exact(4).all(|px| px[2] == 0 && px[3] == 255)
+                |px: &[u8]| px[2] == 0 && px[3] == 255
             };
-            if !packed {
+            if !d.chunks_exact(4).all(ok) {
                 return data;
             }
+            let (lo, hi) = if la { (0, 3) } else { (0, 1) };
             let mut out = Vec::with_capacity(texels * 2);
-            let luminance_alpha = format == TexFormat::LuminanceAlpha8;
             for px in d.chunks_exact(4) {
-                if luminance_alpha {
-                    out.extend_from_slice(&[px[0], px[3]]);
-                } else {
-                    out.extend_from_slice(&[px[0], px[1]]);
-                }
+                out.extend_from_slice(&[px[lo], px[hi]]);
             }
             TexelData::Rg8(out)
         }
-        TexFormat::Rgb8 | TexFormat::Srgb8 | TexFormat::Rgba8 | TexFormat::Srgb8Alpha8 => {
-            // An `Rgb8` source expands alpha to 255; an RGBA source must be verified opaque.
+        // An `Rgb8` source expands alpha to 255; an RGBA source must be verified opaque.
+        _ => {
             if !all_opaque(d) {
                 return data;
             }
@@ -600,7 +573,6 @@ pub(super) fn pack_decoded(
             out.push(0);
             TexelData::Rgb8(out)
         }
-        _ => data,
     }
 }
 
@@ -815,20 +787,22 @@ pub(super) fn pack565(r: u8, g: u8, b: u8) -> u16 {
     ((r5 << 11) | (g6 << 5) | b5) as u16
 }
 
-/// Expands a 565 field to 8 bits by bit replication, the usual hardware behaviour.
 pub(super) fn expand565_r(v: u16) -> u8 {
-    let r = ((v >> 11) & 0x1f) as u8;
-    (r << 3) | (r >> 2)
+    expand565_field(v, 11, 5)
 }
 
 pub(super) fn expand565_g(v: u16) -> u8 {
-    let g = ((v >> 5) & 0x3f) as u8;
-    (g << 2) | (g >> 4)
+    expand565_field(v, 5, 6)
 }
 
 pub(super) fn expand565_b(v: u16) -> u8 {
-    let b = (v & 0x1f) as u8;
-    (b << 3) | (b >> 2)
+    expand565_field(v, 0, 5)
+}
+
+/// Expands one `bits`-wide field at `shift` to 8 bits by bit replication.
+fn expand565_field(v: u16, shift: u32, bits: u32) -> u8 {
+    let m = ((v >> shift) & ((1u16 << bits) - 1)) as u8;
+    (m << (8 - bits)) | (m >> (2 * bits - 8))
 }
 
 /// True when a tangent-space normal map's blue channel dominates: at least 92% of sampled
@@ -867,19 +841,7 @@ pub(super) fn normal_map_stats(pixels: impl Iterator<Item = (u8, u8, u8)>) -> bo
 /// Encodes one top-down RGBA plane into an existing bottom-up F16 level in place.
 #[inline(never)]
 pub(super) fn encode_f16_flipped(dst: &mut [u16], rgba: &[f32], w: usize, h: usize) {
-    let row_floats = w * 4;
-    if row_floats == 0 || h == 0 {
-        return;
-    }
-    let count = row_floats * h;
-    let src = &rgba[..count];
-    let dst = &mut dst[..count];
-    for (dst_row, src_row) in dst
-        .chunks_exact_mut(row_floats)
-        .zip(src.chunks_exact(row_floats).rev())
-    {
-        encode_f16_row(dst_row, src_row);
-    }
+    encode_f16_flipped_masked(dst, rgba, w, h, 4);
 }
 
 /// Encodes one top-down RGBA plane into a bottom-up F16 level in place, masking channels
@@ -908,9 +870,9 @@ pub(super) fn encode_f16_flipped_masked(
     }
 }
 
-/// Cold fallback for a row block with a subnormal, overflow, infinity or NaN lane.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[cold]
+/// Scalar encoder for a row block, four lanes at a time; the cold fallback on wasm SIMD
+/// for a block holding a subnormal, overflow, infinity or NaN lane.
+#[cfg_attr(all(target_arch = "wasm32", target_feature = "simd128"), cold)]
 #[inline(never)]
 pub(super) fn encode_f16_row_slow_block(dst: &mut [u16], src: &[f32]) {
     for (out_chunk, in_chunk) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
@@ -976,10 +938,7 @@ pub(super) fn encode_f16_row(dst: &mut [u16], src: &[f32]) {
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
-        for (out_chunk, in_chunk) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-            let h4 = f32_to_f16_x4([in_chunk[0], in_chunk[1], in_chunk[2], in_chunk[3]]);
-            out_chunk.copy_from_slice(&h4);
-        }
+        encode_f16_row_slow_block(dst, src);
     }
 }
 
@@ -987,32 +946,19 @@ pub(super) fn encode_f16_row(dst: &mut [u16], src: &[f32]) {
 /// `adjust_rgba32f_slice` plus `encode_f16_flipped`; active NaNs fold to `0x7e00`.
 pub(super) fn mask_f16_row(dst: &mut [u16], channels: u8) {
     const F16_ONE: u16 = 0x3c00;
-    match channels {
-        1 => {
-            for px in dst.chunks_exact_mut(4) {
-                px[0] = canonical_f16_nan(px[0]);
-                px[1] = 0;
-                px[2] = 0;
-                px[3] = F16_ONE;
+    if channels >= 4 {
+        return;
+    }
+    for px in dst.chunks_exact_mut(4) {
+        for (i, slot) in px.iter_mut().enumerate() {
+            if i < channels as usize {
+                *slot = canonical_f16_nan(*slot);
+            } else if i == 3 {
+                *slot = F16_ONE;
+            } else {
+                *slot = 0;
             }
         }
-        2 => {
-            for px in dst.chunks_exact_mut(4) {
-                px[0] = canonical_f16_nan(px[0]);
-                px[1] = canonical_f16_nan(px[1]);
-                px[2] = 0;
-                px[3] = F16_ONE;
-            }
-        }
-        3 => {
-            for px in dst.chunks_exact_mut(4) {
-                px[0] = canonical_f16_nan(px[0]);
-                px[1] = canonical_f16_nan(px[1]);
-                px[2] = canonical_f16_nan(px[2]);
-                px[3] = F16_ONE;
-            }
-        }
-        _ => {}
     }
 }
 
@@ -1115,6 +1061,18 @@ pub(super) fn f16_to_f32_x4_bits(raw: v128) -> v128 {
     f16_to_f32_x4_bits_finite(raw)
 }
 
+/// Converts four half lane magnitudes with their sign bits into f32 lane bits, covering
+/// every finite half (normals, zero and all subnormals).
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn f16_finite_bits(abs: v128, sign: v128) -> v128 {
+    let is_sub_or_zero = i32x4_lt(abs, i32x4_splat(0x0400));
+    let normal = i32x4_add(i32x4_shl(abs, 13), i32x4_splat(0x3800_0000));
+    let sub_or_zero = f32x4_mul(f32x4_convert_i32x4(abs), f32x4_splat(1.0 / 16_777_216.0));
+    let mag = lane_select_i32(sub_or_zero, normal, is_sub_or_zero);
+    v128_or(sign, mag)
+}
+
 /// Decodes four u16-extended half lanes covering every finite half (normals, zero and all
 /// subnormals); callers reject Inf/NaN lanes first.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -1122,11 +1080,7 @@ pub(super) fn f16_to_f32_x4_bits(raw: v128) -> v128 {
 pub(super) fn f16_to_f32_x4_bits_finite(raw: v128) -> v128 {
     let abs = v128_and(raw, i32x4_splat(0x7fff));
     let sign = i32x4_shl(v128_and(raw, i32x4_splat(0x8000)), 16);
-    let is_sub_or_zero = i32x4_lt(abs, i32x4_splat(0x0400));
-    let normal = i32x4_add(i32x4_shl(abs, 13), i32x4_splat(0x3800_0000));
-    let sub_or_zero = f32x4_mul(f32x4_convert_i32x4(abs), f32x4_splat(1.0 / 16_777_216.0));
-    let mag = lane_select_i32(sub_or_zero, normal, is_sub_or_zero);
-    v128_or(sign, mag)
+    f16_finite_bits(abs, sign)
 }
 
 /// Branchless RGBA16F texel decode covering every finite half (normals, zero and all
@@ -1144,13 +1098,9 @@ pub(super) fn f16_finite_texel(h: [u16; 4], special_acc: v128) -> (Lane4, v128) 
     );
     let abs32 = v128_and(u32x4_extend_low_u16x8(raw), i32x4_splat(0x7fff));
     let sign = v128_and(i32x4_extend_low_i16x8(raw), i32x4_splat(i32::MIN));
-    let is_sub_or_zero = i32x4_lt(abs32, i32x4_splat(0x0400));
     let is_special = i32x4_ge(abs32, i32x4_splat(0x7c00));
     let special_acc = v128_or(special_acc, is_special);
-    let normal = i32x4_add(i32x4_shl(abs32, 13), i32x4_splat(0x3800_0000));
-    let sub_or_zero = f32x4_mul(f32x4_convert_i32x4(abs32), f32x4_splat(1.0 / 16_777_216.0));
-    let mag = lane_select_i32(sub_or_zero, normal, is_sub_or_zero);
-    (Lane4(v128_or(sign, mag)), special_acc)
+    (Lane4(f16_finite_bits(abs32, sign)), special_acc)
 }
 
 /// Fast RGBA16F texel at an index whose slice bound is proven by the caller.
@@ -1178,31 +1128,8 @@ pub(crate) fn f16_to_f32_x4(h: [u16; 4]) -> Lane4 {
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
-        Lane4::from_bits(h.map(f16_to_f32_bits))
-    }
-}
-
-/// Branchless scalar mirror of the SIMD half-to-float bit mapping.
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-pub(super) fn f16_to_f32_bits(h: u16) -> u32 {
-    let raw = u32::from(h);
-    let sign = (raw & 0x8000) << 16;
-    let abs = raw & 0x7fff;
-    let exp = abs >> 10;
-    let mant = raw & 0x03ff;
-    let normal = sign | ((abs << 13) + 0x3800_0000);
-    let sub = sign | ((mant as f32) * (1.0 / 16_777_216.0)).to_bits();
-    let special = if mant == 0 {
-        sign | 0x7f80_0000
-    } else {
-        0x7fc0_0000
-    };
-    if exp == 31 {
-        special
-    } else if exp == 0 {
-        sub
-    } else {
-        normal
+        let v = h.map(f16_to_f32);
+        Lane4::from_f32s(v[0], v[1], v[2], v[3])
     }
 }
 
@@ -1294,23 +1221,26 @@ pub(super) fn f32_bits_to_f16_x4(bits: v128) -> v128 {
     }
 }
 
+/// The four half lanes packed into the low half of a 64-bit word.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn low_u16x4(word: u64) -> [u16; 4] {
+    [
+        word as u16,
+        (word >> 16) as u16,
+        (word >> 32) as u16,
+        (word >> 48) as u16,
+    ]
+}
+
 /// Stores eight packed half-float lanes to a 16-byte output slice.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 pub(super) fn store_u16x8(out: &mut [u16], packed: v128) {
-    let lo = i64x2_extract_lane::<0>(packed) as u64;
-    let hi = i64x2_extract_lane::<1>(packed) as u64;
-    let halves = [
-        lo as u16,
-        (lo >> 16) as u16,
-        (lo >> 32) as u16,
-        (lo >> 48) as u16,
-        hi as u16,
-        (hi >> 16) as u16,
-        (hi >> 32) as u16,
-        (hi >> 48) as u16,
-    ];
-    out.copy_from_slice(&halves);
+    let lo = low_u16x4(i64x2_extract_lane::<0>(packed) as u64);
+    let hi = low_u16x4(i64x2_extract_lane::<1>(packed) as u64);
+    out[..4].copy_from_slice(&lo);
+    out[4..8].copy_from_slice(&hi);
 }
 
 /// Encodes four f32 lanes as half floats; bit-identical to `f32_to_f16`.
@@ -1322,7 +1252,7 @@ pub(super) fn f32_to_f16_x4(v: [f32; 4]) -> [u16; 4] {
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
-        v.map(|x| f32_to_f16_bits(x.to_bits()))
+        v.map(f32_to_f16)
     }
 }
 
@@ -1333,13 +1263,7 @@ pub(crate) fn f32x4_to_f16x4(v: Lane4) -> [u16; 4] {
     {
         let res = f32_bits_to_f16_x4(v.0);
         let packed = u16x8_narrow_i32x4(res, res);
-        let lo = i64x2_extract_lane::<0>(packed) as u64;
-        [
-            lo as u16,
-            (lo >> 16) as u16,
-            (lo >> 32) as u16,
-            (lo >> 48) as u16,
-        ]
+        low_u16x4(i64x2_extract_lane::<0>(packed) as u64)
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
@@ -1430,35 +1354,6 @@ pub(crate) fn f16x8_to_f32x4_pair(h: &[u16; 8]) -> (Lane4, Lane4) {
             f16_to_f32_x4([h[0], h[1], h[2], h[3]]),
             f16_to_f32_x4([h[4], h[5], h[6], h[7]]),
         )
-    }
-}
-
-/// Branchless scalar mirror of the SIMD float-to-half bit mapping.
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-pub(super) fn f32_to_f16_bits(bits: u32) -> u16 {
-    let sign = (bits >> 16) & 0x8000;
-    let exp = (bits >> 23) & 0xff;
-    let mant = bits & 0x007f_ffff;
-    let rebias = exp as i32 - 112;
-    let rounded = mant + 0x0fff + ((mant >> 13) & 1);
-    let half_mant = rounded >> 13;
-    let carry = (half_mant >> 10) & 1;
-    let half_exp = rebias + carry as i32;
-    let normal_raw = sign | ((half_exp as u32) << 10) | (half_mant & 0x03ff);
-    let normal = if half_exp < 0x1f {
-        normal_raw
-    } else {
-        sign | 0x7c00
-    };
-    let scaled = f32::from_bits(bits & 0x7fff_ffff) * 16_777_216.0;
-    let sub = sign | (scaled.round_ties_even() as i32 as u32);
-    let special = sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
-    if exp == 255 {
-        special as u16
-    } else if exp < 113 {
-        sub as u16
-    } else {
-        normal as u16
     }
 }
 

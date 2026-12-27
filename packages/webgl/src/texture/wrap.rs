@@ -600,6 +600,7 @@ pub(super) fn nearest_rule_4(rule: TapRule, c: Lane4) -> Option<Tap4> {
 }
 
 /// Nearest taps for the mask, clamp and POT-mirror axes, which are all `i32`-exact.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
 pub(super) fn nearest_tap4_pot(rule: TapRule, c: Lane4) -> Option<Tap4> {
     if rule.kind == TapKind::Clamp {

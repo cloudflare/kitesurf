@@ -22,29 +22,11 @@ fn level_texels(l: &MipLevel) -> usize {
 /// Bytes `zeroed_for_format` allocates for one level of `format`, which is what a deferred
 /// level will allocate when it is materialized.
 fn zeroed_payload_bytes(format: TexFormat, texels: usize) -> usize {
-    if format.is_depth() || format == TexFormat::R32F {
+    // `Rgba32F` zeroes compact `U8` texels, which `stored_level_bytes` counts as 16 B each.
+    if format == TexFormat::Rgba32F {
         return texels.saturating_mul(4);
     }
-    if format == TexFormat::Rg32F || format.stores_f16() {
-        return texels.saturating_mul(8);
-    }
-    if format == TexFormat::Rgba32F || format.is_u8_integer() {
-        return texels.saturating_mul(4);
-    }
-    if format.is_float() || format.is_integer() {
-        return texels.saturating_mul(16);
-    }
-    if texels >= PACK_MIN_TEXELS {
-        match format {
-            TexFormat::R8 | TexFormat::Alpha8 | TexFormat::Luminance8 => return texels,
-            TexFormat::Rg8 | TexFormat::LuminanceAlpha8 => return texels.saturating_mul(2),
-            TexFormat::Rgb8 | TexFormat::Srgb8 => {
-                return texels.saturating_mul(3).saturating_add(1);
-            }
-            _ => {}
-        }
-    }
-    texels.saturating_mul(4)
+    stored_level_bytes(format, texels)
 }
 
 /// Bytes a deferred level charges against the memory budget, or `0` when not deferred.
@@ -138,6 +120,60 @@ fn materialize_deferred(l: &mut MipLevel) -> bool {
     true
 }
 
+/// Halves one mip step's dimensions, keeping z for a 2D array.
+fn halve_dims(w: u32, h: u32, d: u32, is_3d: bool) -> (u32, u32, u32) {
+    let nd = if is_3d { (d / 2).max(1) } else { d };
+    ((w / 2).max(1), (h / 2).max(1), nd)
+}
+
+/// Materializes and orients a level so a partial write can reach its texels, optionally
+/// expanding compact `Rgba32F` storage to `F32`.
+fn prepare_write(dest: &mut MipLevel, promote: bool) {
+    materialize_deferred(dest);
+    dest.ensure_gl_orientation();
+    if promote {
+        dest.promote_u8_to_f32();
+    }
+    dest.ensure_writable();
+}
+
+/// Expands a compact `Rgba32F` level to `F32` texels when `src` stores floats, then makes
+/// the payload writable.
+fn promote_for_write(slot: &mut MipLevel, src: &TexelData) {
+    if slot.format == TexFormat::Rgba32F
+        && matches!(slot.data, TexelData::U8(_))
+        && !matches!(src, TexelData::U8(_))
+    {
+        slot.promote_u8_to_f32();
+    }
+    slot.ensure_writable();
+}
+
+/// Allocates `count` zeroed levels of `internal` for one face, halving z only for a 3D
+/// target: a 2D array keeps every layer at every level.
+fn allocate_face_levels(
+    face: &mut Vec<MipLevel>,
+    count: u32,
+    internal: TexFormat,
+    width: u32,
+    height: u32,
+    depth: u32,
+    is_3d: bool,
+) {
+    face.clear();
+    for level in 0..count {
+        let w = mip_dim(width, level);
+        let h = mip_dim(height, level);
+        let d = if is_3d { mip_dim(depth, level) } else { depth };
+        let mut allocated = MipLevel::new(w, h, d, internal, zeroed_for_format(w, h, d, internal));
+        if let TexFormat::Compressed(cf) = internal {
+            allocated.gl_internal_format = cf.gl_enum();
+            allocated.gl_type = 0;
+        }
+        face.push(allocated);
+    }
+}
+
 /// Places `uploaded` at `level`, keeping the slots below it empty and growing the chain.
 fn put_level(levels: &mut Vec<MipLevel>, level: usize, uploaded: MipLevel) {
     ensure_levels(levels, level);
@@ -203,6 +239,20 @@ fn flip_int_u8(values: &[f32], w: usize, h: usize, signed: bool) -> Vec<u8> {
     out
 }
 
+/// Flips a top-down integer plane bottom-up in the payload variant `format` stores.
+fn flip_int_payload(format: TexFormat, values: &[f32], w: usize, h: usize) -> TexelData {
+    if format.is_u8_integer() {
+        TexelData::U8(Rc::new(flip_int_u8(
+            values,
+            w,
+            h,
+            format.is_signed_integer(),
+        )))
+    } else {
+        TexelData::F32(Rc::new(flip_rows(values, h, w * 4)))
+    }
+}
+
 /// Decodes each row of `w` source texels into `w` RGBA lanes in top-down plane order.
 fn decode_plane_rows<T: Copy, U: Copy>(
     dst: &mut [U],
@@ -243,6 +293,48 @@ fn copy_plane_texels<T>(
     }
 }
 
+/// Dimensions and texel count of a top-down plane that fits the texture size limit and
+/// holds `per_texel` items per texel in `len` source items.
+fn plane_fits(w: u32, h: u32, len: usize, per_texel: usize) -> Option<(usize, usize, usize)> {
+    if w > MAX_TEXTURE_DIM || h > MAX_TEXTURE_DIM {
+        return None;
+    }
+    let (wu, hu) = (w as usize, h as usize);
+    let count = wu.saturating_mul(hu).saturating_mul(per_texel);
+    (len >= count).then_some((wu, hu, count))
+}
+
+/// Validates a full-plane float upload of `width x height` texels with `per_texel`
+/// channels each, returning the channel count or the error its caller reports.
+fn upload_plane_count(
+    width: u32,
+    height: u32,
+    len: usize,
+    per_texel: usize,
+    short: &'static str,
+) -> Result<usize, &'static str> {
+    if width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM {
+        return Err("texture dimensions exceed MAX_TEXTURE_DIM");
+    }
+    let count = (width as usize) * (height as usize) * per_texel;
+    if len < count {
+        return Err(short);
+    }
+    Ok(count)
+}
+
+/// Writes one RGBA texel into four `u8` slots.
+fn put_rgba_u8(slot: &mut [u8], rgba: [f32; 4]) {
+    for (dst, v) in slot.iter_mut().zip(rgba) {
+        *dst = to_u8(v);
+    }
+}
+
+/// Writes the red channel of one texel into a single f32 slot.
+fn put_depth(slot: &mut [f32], rgba: [f32; 4]) {
+    slot[0] = rgba[0];
+}
+
 /// True when a client type or internal format stores floating-point texels.
 fn upload_is_float(format: TexFormat, ty: TexDataType) -> bool {
     format.is_float()
@@ -255,6 +347,26 @@ fn upload_is_float(format: TexFormat, ty: TexDataType) -> bool {
                 | TexDataType::UnsignedInt5999Rev
                 | TexDataType::Float32UnsignedInt248Rev
         )
+}
+
+/// Writes a `width x height` block of texels into `dest`, starting `row_base` texels into
+/// the payload and `x` texels into each row of `dst_w` texels.
+#[allow(clippy::too_many_arguments)]
+fn write_block(
+    dest: &mut TexelData,
+    dst_format: TexFormat,
+    dst_w: usize,
+    row_base: usize,
+    x: usize,
+    (width, height): (usize, usize),
+    mut texel: impl FnMut(usize) -> [f32; 4],
+) {
+    for row in 0..height {
+        for col in 0..width {
+            let index = row_base + row * dst_w + x + col;
+            write_texel_fmt(dest, dst_format, index, texel(row * width + col));
+        }
+    }
 }
 
 /// Writes a `width x height` block of f32 RGBA values into `dest`, starting `row_base`
@@ -270,23 +382,15 @@ fn write_int_block(
     height: usize,
     values: &[f32],
 ) {
-    for row in 0..height {
-        for col in 0..width {
-            let src = (row * width + col) * 4;
-            let index = row_base + row * dst_w + x + col;
-            write_texel_fmt(
-                dest,
-                format,
-                index,
-                [
-                    values[src],
-                    values[src + 1],
-                    values[src + 2],
-                    values[src + 3],
-                ],
-            );
-        }
-    }
+    write_block(dest, format, dst_w, row_base, x, (width, height), |i| {
+        let src = i * 4;
+        [
+            values[src],
+            values[src + 1],
+            values[src + 2],
+            values[src + 3],
+        ]
+    });
 }
 
 impl Texture {
@@ -315,6 +419,128 @@ impl Texture {
     /// Borrows one stored mip level without copying its texels.
     pub(crate) fn level_ref(&self, face: usize, level: usize) -> Option<&MipLevel> {
         self.faces.get(face)?.get(level)
+    }
+
+    /// Borrows one stored mip level mutably without copying its texels.
+    fn level_mut(&mut self, face: usize, level: usize) -> Option<&mut MipLevel> {
+        self.faces.get_mut(face)?.get_mut(level)
+    }
+
+    /// Borrows a level whose `out` has room for `per_texel` slots per texel, with its size.
+    fn plane_out<'a, T>(
+        &'a self,
+        face: usize,
+        level: usize,
+        out: &[T],
+        per_texel: usize,
+    ) -> Option<(&'a MipLevel, usize, usize)> {
+        let l = self.level_ref(face, level)?;
+        let (w, h) = (l.width as usize, l.height as usize);
+        (out.len() >= w * h * per_texel).then_some((l, w, h))
+    }
+
+    /// Stored format of `(face, level)` when its shape matches a full-plane write.
+    fn plane_format(
+        &self,
+        face: usize,
+        level: usize,
+        width: u32,
+        height: u32,
+    ) -> Option<TexFormat> {
+        let l = self.level_ref(face, level)?;
+        let same = l.width == width && l.height == height && l.depth.max(1) == 1;
+        same.then_some(l.format)
+    }
+
+    /// Copies one level through `put` in GL row order; false when the level is missing or
+    /// `out` has fewer than `per_texel` slots per texel.
+    fn copy_level_gl_order<T>(
+        &self,
+        face: usize,
+        level: usize,
+        out: &mut [T],
+        per_texel: usize,
+        mut put: impl FnMut(&mut [T], [f32; 4]),
+    ) -> bool {
+        let Some(l) = self.level_ref(face, level) else {
+            return false;
+        };
+        let count = (l.width as usize) * (l.height as usize) * per_texel;
+        if out.len() < count {
+            return false;
+        }
+        for (i, chunk) in out[..count].chunks_exact_mut(per_texel).enumerate() {
+            put(chunk, read_level_texel(l, l.gl_index(i)));
+        }
+        true
+    }
+
+    /// Rewrites a matching `Rc`-backed payload in place through `write` and clears its
+    /// `y_flipped` flag. False when the level shape, format or payload does not match.
+    #[allow(clippy::too_many_arguments)]
+    fn reuse_rc_plane<T: Clone>(
+        &mut self,
+        face: usize,
+        level: usize,
+        width: u32,
+        height: u32,
+        len: usize,
+        format_ok: impl Fn(TexFormat) -> bool,
+        pick: fn(&mut TexelData) -> Option<&mut Rc<Vec<T>>>,
+        write: impl FnOnce(&mut [T]),
+    ) -> bool {
+        let Some(l) = self.level_mut(face, level) else {
+            return false;
+        };
+        if l.width != width || l.height != height || l.depth.max(1) != 1 || !format_ok(l.format) {
+            return false;
+        }
+        let Some(rc) = pick(&mut l.data) else {
+            return false;
+        };
+        if rc.len() != len {
+            return false;
+        }
+        if len != 0 {
+            write(Rc::make_mut(rc).as_mut_slice());
+        }
+        l.set_y_flipped(false);
+        true
+    }
+
+    /// Rewrites a matching narrow float level in place, returning false when it cannot hold
+    /// the plane. `channels` is `1` for `R32F` and `2` for `Rg32F`.
+    fn reuse_f32_channels(
+        &mut self,
+        face: usize,
+        level: usize,
+        width: u32,
+        height: u32,
+        rgba: &[f32],
+        channels: usize,
+    ) -> bool {
+        let (w, h) = (width as usize, height as usize);
+        let Some(l) = self.level_mut(face, level) else {
+            return false;
+        };
+        let fits = l.width == width && l.height == height && l.depth.max(1) == 1;
+        let reused = fits
+            && match (&mut l.data, channels) {
+                (TexelData::R32F(dst), 1) if dst.len() == w * h => {
+                    flip_channels_into(dst, rgba, w, h, 1);
+                    true
+                }
+                (TexelData::Rg32F(dst), 2) if dst.len() == w * h * 2 => {
+                    flip_channels_into(dst, rgba, w, h, 2);
+                    true
+                }
+                _ => false,
+            };
+        if reused {
+            l.set_y_flipped(false);
+            self.is_float = true;
+        }
+        reused
     }
 
     /// Installs a freshly built level at `(face, level)`, keeping the level's recorded GL
@@ -540,25 +766,13 @@ impl Texture {
         format: TexFormat,
         values: &[f32],
     ) {
-        if width > MAX_TEXTURE_DIM
-            || height > MAX_TEXTURE_DIM
-            || level >= MAX_MIP_LEVELS
-            || face >= self.expected_faces()
-        {
+        if level >= MAX_MIP_LEVELS || face >= self.expected_faces() {
             return;
         }
-        let w = width as usize;
-        let h = height as usize;
-        let count = w.saturating_mul(h).saturating_mul(4);
-        if values.len() < count {
+        let Some((w, h, _)) = plane_fits(width, height, values.len(), 4) else {
             return;
-        }
-        let data = if format.is_u8_integer() {
-            let signed = format.is_signed_integer();
-            TexelData::U8(Rc::new(flip_int_u8(values, w, h, signed)))
-        } else {
-            TexelData::F32(Rc::new(flip_rows(values, h, w * 4)))
         };
+        let data = flip_int_payload(format, values, w, h);
         let uploaded = MipLevel::new(width, height, 1, format, data);
         let _ = self.install_level(face, level, true, uploaded);
     }
@@ -575,21 +789,13 @@ impl Texture {
         format: TexFormat,
         values: &[f32],
     ) {
-        let w = width as usize;
-        let h = height as usize;
-        let count = w.saturating_mul(h).saturating_mul(4);
-        if width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM || level >= MAX_MIP_LEVELS {
+        if level >= MAX_MIP_LEVELS {
             return;
         }
-        if values.len() < count {
+        let Some((w, h, _)) = plane_fits(width, height, values.len(), 4) else {
             return;
-        }
-        let plane = if format.is_u8_integer() {
-            let signed = format.is_signed_integer();
-            TexelData::U8(Rc::new(flip_int_u8(values, w, h, signed)))
-        } else {
-            TexelData::F32(Rc::new(flip_rows(values, h, w * 4)))
         };
+        let plane = flip_int_payload(format, values, w, h);
         self.is_float = true;
         self.store_layer(level, layer, width, height, format, plane);
     }
@@ -624,10 +830,7 @@ impl Texture {
         let Some(dest) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) else {
             return Err(GL_INVALID_OPERATION);
         };
-        materialize_deferred(dest);
-        dest.ensure_gl_orientation();
-        dest.promote_u8_to_f32();
-        dest.ensure_writable();
+        prepare_write(dest, true);
         let format = dest.format;
         let (dst_w, x, y) = (dst_w as usize, x as usize, y as usize);
         let (w, h) = (width as usize, height as usize);
@@ -666,9 +869,7 @@ impl Texture {
         let Some(dest) = self.faces.first_mut().and_then(|l| l.get_mut(level)) else {
             return Err(GL_INVALID_OPERATION);
         };
-        dest.ensure_gl_orientation();
-        dest.promote_u8_to_f32();
-        dest.ensure_writable();
+        prepare_write(dest, true);
         let format = dest.format;
         let (dst_w, dst_h) = (dst_w as usize, dst_h as usize);
         let (x, y, z) = (x as usize, y as usize, z as usize);
@@ -748,11 +949,7 @@ impl Texture {
         let (mut w, mut h, mut d) = (base_level.width, base_level.height, base_level.depth.max(1));
         let mut level = base;
         while level < last && !(w <= 1 && h <= 1 && (!is_3d || d <= 1)) {
-            w = (w / 2).max(1);
-            h = (h / 2).max(1);
-            if is_3d {
-                d = (d / 2).max(1);
-            }
+            (w, h, d) = halve_dims(w, h, d, is_3d);
             level += 1;
         }
         Some(level)
@@ -792,18 +989,7 @@ impl Texture {
         self.ensure_faces();
         self.immutable_levels = Some(count as usize);
         for face in &mut self.faces {
-            face.clear();
-            for level in 0..count {
-                let w = mip_dim(width, level);
-                let h = mip_dim(height, level);
-                let mut allocated =
-                    MipLevel::new(w, h, 1, internal, zeroed_for_format(w, h, 1, internal));
-                if let TexFormat::Compressed(cf) = internal {
-                    allocated.gl_internal_format = cf.gl_enum();
-                    allocated.gl_type = 0;
-                }
-                face.push(allocated);
-            }
+            allocate_face_levels(face, count, internal, width, height, 1, false);
         }
         Ok(())
     }
@@ -1007,15 +1193,7 @@ impl Texture {
             Some(l) => l,
             None => return Err("mip level not allocated"),
         };
-        materialize_deferred(dest);
-        dest.ensure_gl_orientation();
-        if dest.format == TexFormat::Rgba32F
-            && matches!(dest.data, TexelData::U8(_))
-            && !matches!(src, TexelData::U8(_))
-        {
-            dest.promote_u8_to_f32();
-        }
-        dest.ensure_writable();
+        prepare_write(dest, !matches!(src, TexelData::U8(_)));
         let dst_format = dest.format;
         blit(
             &mut dest.data,
@@ -1061,9 +1239,7 @@ impl Texture {
                 if w <= 1 && h <= 1 && (!is_3d || d <= 1) {
                     break;
                 }
-                let nw = (w / 2).max(1);
-                let nh = (h / 2).max(1);
-                let nd = if is_3d { (d / 2).max(1) } else { d };
+                let (nw, nh, nd) = halve_dims(w, h, d, is_3d);
                 let data = match face.get(level - 1) {
                     Some(prev) if is_3d => downsample_3d(prev, nw, nh, nd, format),
                     Some(prev) if d > 1 => downsample_layers(prev, nw, nh, format),
@@ -1125,13 +1301,8 @@ impl Texture {
         height: u32,
         rgba: &[f32],
     ) -> Result<(), &'static str> {
-        if width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM {
-            return Err("texture dimensions exceed MAX_TEXTURE_DIM");
-        }
-        let count = (width as usize) * (height as usize) * 4;
-        if rgba.len() < count {
-            return Err("upload_rgba32f source too short");
-        }
+        let short = "upload_rgba32f source too short";
+        let count = upload_plane_count(width, height, rgba.len(), 4, short)?;
         self.store_float_level(face, level, width, height, rgba[..count].to_vec())
     }
 
@@ -1144,13 +1315,8 @@ impl Texture {
         height: u32,
         rgba: &[f32],
     ) -> Result<(), &'static str> {
-        if width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM {
-            return Err("texture dimensions exceed MAX_TEXTURE_DIM");
-        }
-        let count = (width as usize) * (height as usize) * 4;
-        if rgba.len() < count {
-            return Err("upload_rgba16f source too short");
-        }
+        let short = "upload_rgba16f source too short";
+        let count = upload_plane_count(width, height, rgba.len(), 4, short)?;
         let half: Vec<u16> = rgba[..count].iter().map(|v| f32_to_f16(*v)).collect();
         self.store_f16_level(face, level, width, height, half)
     }
@@ -1164,13 +1330,8 @@ impl Texture {
         height: u32,
         depth: &[f32],
     ) -> Result<(), &'static str> {
-        if width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM {
-            return Err("texture dimensions exceed MAX_TEXTURE_DIM");
-        }
-        let texels = (width as usize) * (height as usize);
-        if depth.len() < texels {
-            return Err("upload_depth_f32 source too short");
-        }
+        let short = "upload_depth_f32 source too short";
+        let texels = upload_plane_count(width, height, depth.len(), 1, short)?;
         self.store_depth_level(face, level, width, height, depth[..texels].to_vec())
     }
 
@@ -1242,62 +1403,27 @@ impl Texture {
 
     /// Copies one level as RGBA8 into `out`; false when the level or room is missing.
     pub fn copy_level_rgba8(&self, face: usize, level: usize, out: &mut [u8]) -> bool {
-        let Some(l) = self.faces.get(face).and_then(|l| l.get(level)) else {
-            return false;
-        };
-        let count = (l.width as usize) * (l.height as usize) * 4;
-        if out.len() < count {
-            return false;
-        }
-        for (i, chunk) in out[..count].chunks_exact_mut(4).enumerate() {
-            let rgba = read_level_texel(l, l.gl_index(i));
-            for (slot, v) in chunk.iter_mut().zip(rgba) {
-                *slot = to_u8(v);
-            }
-        }
-        true
+        self.copy_level_gl_order(face, level, out, 4, put_rgba_u8)
     }
 
     /// Copies one level as raw RGBA f32 into `out`; false when the level or room is missing.
     pub fn copy_level_rgba32f(&self, face: usize, level: usize, out: &mut [f32]) -> bool {
-        let Some(l) = self.faces.get(face).and_then(|l| l.get(level)) else {
-            return false;
-        };
-        let count = (l.width as usize) * (l.height as usize) * 4;
-        if out.len() < count {
-            return false;
-        }
-        for (i, chunk) in out[..count].chunks_exact_mut(4).enumerate() {
-            chunk.copy_from_slice(&read_level_texel(l, l.gl_index(i)));
-        }
-        true
+        self.copy_level_gl_order(face, level, out, 4, |slot, rgba| {
+            slot.copy_from_slice(&rgba);
+        })
     }
 
     /// Copies the red channel of one level as f32 depth; false when the level or room is missing.
     pub fn copy_level_depth_f32(&self, face: usize, level: usize, out: &mut [f32]) -> bool {
-        let Some(l) = self.faces.get(face).and_then(|l| l.get(level)) else {
-            return false;
-        };
-        let count = (l.width as usize) * (l.height as usize);
-        if out.len() < count {
-            return false;
-        }
-        for (i, slot) in out[..count].iter_mut().enumerate() {
-            *slot = read_level_texel(l, l.gl_index(i))[0];
-        }
-        true
+        self.copy_level_gl_order(face, level, out, 1, put_depth)
     }
 
     /// Copies one level as RGBA8 in top-down FBO plane order; row `r` is level row `h - 1 - r`.
     pub fn copy_level_rgba8_flipped(&self, face: usize, level: usize, out: &mut [u8]) -> bool {
-        let Some(l) = self.faces.get(face).and_then(|l| l.get(level)) else {
+        let Some((l, w, h)) = self.plane_out(face, level, out, 4) else {
             return false;
         };
-        let (w, h) = (l.width as usize, l.height as usize);
         let count = w * h * 4;
-        if out.len() < count {
-            return false;
-        }
         if count == 0 {
             return true;
         }
@@ -1307,24 +1433,16 @@ impl Texture {
                 return true;
             }
         }
-        copy_plane_texels(l, 0, out, 4, |slot, rgba| {
-            for (dst, v) in slot.iter_mut().zip(rgba) {
-                *dst = to_u8(v);
-            }
-        });
+        copy_plane_texels(l, 0, out, 4, put_rgba_u8);
         true
     }
 
     /// Copies one level as raw RGBA f32 in top-down plane order; row `r` is level row `h - 1 - r`.
     pub fn copy_level_rgba32f_flipped(&self, face: usize, level: usize, out: &mut [f32]) -> bool {
-        let Some(l) = self.faces.get(face).and_then(|l| l.get(level)) else {
+        let Some((l, w, h)) = self.plane_out(face, level, out, 4) else {
             return false;
         };
-        let (w, h) = (l.width as usize, l.height as usize);
         let count = w * h * 4;
-        if out.len() < count {
-            return false;
-        }
         if count == 0 {
             return true;
         }
@@ -1368,14 +1486,10 @@ impl Texture {
 
     /// Copies the red channel of one level as f32 depth in top-down plane order.
     pub fn copy_level_depth_f32_flipped(&self, face: usize, level: usize, out: &mut [f32]) -> bool {
-        let Some(l) = self.faces.get(face).and_then(|l| l.get(level)) else {
+        let Some((l, w, h)) = self.plane_out(face, level, out, 1) else {
             return false;
         };
-        let (w, h) = (l.width as usize, l.height as usize);
         let count = w * h;
-        if out.len() < count {
-            return false;
-        }
         if count == 0 {
             return true;
         }
@@ -1385,7 +1499,7 @@ impl Texture {
                 return true;
             }
         }
-        copy_plane_texels(l, 0, out, 1, |slot, rgba| slot[0] = rgba[0]);
+        copy_plane_texels(l, 0, out, 1, put_depth);
         true
     }
 
@@ -1398,37 +1512,24 @@ impl Texture {
         height: u32,
         rgba: &[u8],
     ) {
-        if width <= MAX_TEXTURE_DIM && height <= MAX_TEXTURE_DIM && level < MAX_MIP_LEVELS {
-            let (w, h) = (width as usize, height as usize);
-            let row_bytes = w * 4;
-            let count = row_bytes * h;
-            if rgba.len() >= count {
-                let mut reused = false;
-                if let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
-                    let format_ok = l.format == TexFormat::Rgba8 || l.format.is_srgb();
-                    if l.width == width && l.height == height && l.depth.max(1) == 1 && format_ok {
-                        if let TexelData::U8(dst) = &mut l.data {
-                            if dst.len() == count {
-                                if row_bytes != 0 {
-                                    copy_plane(
-                                        Rc::make_mut(dst).as_mut_slice(),
-                                        &rgba[..count],
-                                        row_bytes,
-                                        false,
-                                    );
-                                }
-                                reused = true;
-                            }
-                        }
-                    }
-                    if reused {
-                        l.set_y_flipped(false);
-                    }
-                }
-                if reused {
-                    self.is_float = false;
-                    return;
-                }
+        let plane = plane_fits(width, height, rgba.len(), 4).filter(|_| level < MAX_MIP_LEVELS);
+        if let Some((w, _, count)) = plane {
+            let reused = self.reuse_rc_plane(
+                face,
+                level,
+                width,
+                height,
+                count,
+                |f| f == TexFormat::Rgba8 || f.is_srgb(),
+                |data| match data {
+                    TexelData::U8(rc) => Some(rc),
+                    _ => None,
+                },
+                |dst| copy_plane(dst, &rgba[..count], w * 4, false),
+            );
+            if reused {
+                self.is_float = false;
+                return;
             }
         }
         // An FBO writeback into an sRGB level keeps its tag, or sampling skips the decode.
@@ -1449,7 +1550,7 @@ impl Texture {
         );
         self.restore_srgb_tag(face, level, tag);
         // An FBO color attachment must hold expanded RGBA8, never a packed payload.
-        if let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
+        if let Some(l) = self.level_mut(face, level) {
             l.ensure_writable();
         }
     }
@@ -1463,74 +1564,46 @@ impl Texture {
         height: u32,
         rgba: &[f32],
     ) {
-        let (w, h) = (width as usize, height as usize);
-        let count = w * h * 4;
-        if width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM || rgba.len() < count {
+        let Some((w, h, count)) = plane_fits(width, height, rgba.len(), 4) else {
+            return;
+        };
+        // A narrow float level keeps its format: `R32F` stores one channel, `Rg32F` two.
+        let narrow = match self.plane_format(face, level, width, height) {
+            Some(TexFormat::R32F) => Some((1usize, TexFormat::R32F)),
+            Some(TexFormat::Rg32F) => Some((2, TexFormat::Rg32F)),
+            _ => None,
+        };
+        if let Some((channels, format)) = narrow {
+            if self.reuse_f32_channels(face, level, width, height, rgba, channels) {
+                return;
+            }
+            let plane = match channels {
+                1 => TexelData::R32F(flip_channels(rgba, w, h, 1)),
+                _ => TexelData::Rg32F(flip_channels(rgba, w, h, 2)),
+            };
+            let uploaded = MipLevel::new(width, height, 1, format, plane);
+            self.install_f32_level(face, level, uploaded);
             return;
         }
-        let mut reused = false;
-        let mut preserved_format = None;
-        if let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
-            if l.width == width && l.height == height && l.depth.max(1) == 1 {
-                match l.format {
-                    TexFormat::Rgba32F => {
-                        if let TexelData::F32(dst) = &mut l.data {
-                            if dst.len() == count {
-                                copy_plane(
-                                    Rc::make_mut(dst).as_mut_slice(),
-                                    &rgba[..count],
-                                    w * 4,
-                                    false,
-                                );
-                                reused = true;
-                            }
-                        }
-                    }
-                    TexFormat::R32F => {
-                        preserved_format = Some(TexFormat::R32F);
-                        if let TexelData::R32F(dst) = &mut l.data {
-                            if dst.len() == w * h {
-                                flip_channels_into(dst, rgba, w, h, 1);
-                                reused = true;
-                            }
-                        }
-                    }
-                    TexFormat::Rg32F => {
-                        preserved_format = Some(TexFormat::Rg32F);
-                        if let TexelData::Rg32F(dst) = &mut l.data {
-                            if dst.len() == w * h * 2 {
-                                flip_channels_into(dst, rgba, w, h, 2);
-                                reused = true;
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if reused {
-                l.set_y_flipped(false);
-            }
-        }
+        let reused = self.reuse_rc_plane(
+            face,
+            level,
+            width,
+            height,
+            count,
+            |f| f == TexFormat::Rgba32F,
+            |data| match data {
+                TexelData::F32(rc) => Some(rc),
+                _ => None,
+            },
+            |dst| copy_plane(dst, &rgba[..count], w * 4, false),
+        );
         if reused {
             self.is_float = true;
             return;
         }
-        match preserved_format {
-            Some(TexFormat::R32F) => {
-                let plane = TexelData::R32F(flip_channels(rgba, w, h, 1));
-                let uploaded = MipLevel::new(width, height, 1, TexFormat::R32F, plane);
-                self.install_f32_level(face, level, uploaded);
-            }
-            Some(TexFormat::Rg32F) => {
-                let plane = TexelData::Rg32F(flip_channels(rgba, w, h, 2));
-                let uploaded = MipLevel::new(width, height, 1, TexFormat::Rg32F, plane);
-                self.install_f32_level(face, level, uploaded);
-            }
-            _ => {
-                let flipped = flip_rows(rgba, h, w * 4);
-                let _ = self.store_float_level(face, level, width, height, flipped);
-            }
-        }
+        let flipped = flip_rows(rgba, h, w * 4);
+        let _ = self.store_float_level(face, level, width, height, flipped);
     }
 
     /// Uploads a top-down RGBA16F plane, storing plane row `r` as level row `h - 1 - r`.
@@ -1542,33 +1615,14 @@ impl Texture {
         height: u32,
         rgba: &[f32],
     ) {
-        let (w, h) = (width as usize, height as usize);
-        let count = w * h * 4;
-        if width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM || rgba.len() < count {
+        let Some((w, h, count)) = plane_fits(width, height, rgba.len(), 4) else {
             return;
+        };
+        if self.can_reuse_f16(face, level, width, height, count) {
+            self.reuse_f16_flipped(face, level, w, h, |dst| encode_f16_flipped(dst, rgba, w, h));
+        } else {
+            self.upload_rgba16f_flipped_alloc(face, level, width, height, w, h, rgba);
         }
-        let can_reuse = self.can_reuse_f16(face, level, width, height, count);
-        type UploadF16Fn = fn(&mut Texture, usize, usize, u32, u32, usize, usize, &[f32]);
-        static UPLOAD_F16: [UploadF16Fn; 2] = [
-            Texture::upload_rgba16f_flipped_alloc,
-            Texture::upload_rgba16f_flipped_reuse,
-        ];
-        UPLOAD_F16[usize::from(can_reuse)](self, face, level, width, height, w, h, rgba);
-    }
-
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn upload_rgba16f_flipped_reuse(
-        &mut self,
-        face: usize,
-        level: usize,
-        _width: u32,
-        _height: u32,
-        w: usize,
-        h: usize,
-        rgba: &[f32],
-    ) {
-        self.reuse_f16_flipped(face, level, w, h, |dst| encode_f16_flipped(dst, rgba, w, h));
     }
 
     /// Cold first-upload path for [`upload_rgba16f_flipped`], kept out of the reuse path.
@@ -1601,38 +1655,18 @@ impl Texture {
         rgba: &[f32],
         channels: u8,
     ) {
-        let (w, h) = (width as usize, height as usize);
-        let count = w * h * 4;
-        if width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM || rgba.len() < count {
+        let Some((w, h, count)) = plane_fits(width, height, rgba.len(), 4) else {
             return;
+        };
+        if self.can_reuse_f16(face, level, width, height, count) {
+            self.reuse_f16_flipped(face, level, w, h, |dst| {
+                encode_f16_flipped_masked(dst, rgba, w, h, channels);
+            });
+        } else {
+            self.upload_rgba16f_flipped_masked_alloc(
+                face, level, width, height, w, h, rgba, channels,
+            );
         }
-        let can_reuse = self.can_reuse_f16(face, level, width, height, count);
-        type UploadF16MaskedFn = fn(&mut Texture, usize, usize, u32, u32, usize, usize, &[f32], u8);
-        static UPLOAD_F16_MASKED: [UploadF16MaskedFn; 2] = [
-            Texture::upload_rgba16f_flipped_masked_alloc,
-            Texture::upload_rgba16f_flipped_masked_reuse,
-        ];
-        UPLOAD_F16_MASKED[usize::from(can_reuse)](
-            self, face, level, width, height, w, h, rgba, channels,
-        );
-    }
-
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn upload_rgba16f_flipped_masked_reuse(
-        &mut self,
-        face: usize,
-        level: usize,
-        _width: u32,
-        _height: u32,
-        w: usize,
-        h: usize,
-        rgba: &[f32],
-        channels: u8,
-    ) {
-        self.reuse_f16_flipped(face, level, w, h, |dst| {
-            encode_f16_flipped_masked(dst, rgba, w, h, channels);
-        });
     }
 
     /// Cold first-upload path for [`upload_rgba16f_flipped_masked`], kept out of the reuse path.
@@ -1664,27 +1698,22 @@ impl Texture {
         height: u32,
         depth: &[f32],
     ) {
-        let (w, h) = (width as usize, height as usize);
-        let texels = w * h;
-        if width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM || depth.len() < texels {
+        let Some((w, h, texels)) = plane_fits(width, height, depth.len(), 1) else {
             return;
-        }
-        let mut reused = false;
-        if let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
-            if l.width == width && l.height == height && l.depth.max(1) == 1 && l.format.is_depth()
-            {
-                if let TexelData::Depth(dst) = &mut l.data {
-                    let dst = Rc::make_mut(dst);
-                    if dst.len() == texels {
-                        copy_plane(dst, &depth[..texels], w, false);
-                        reused = true;
-                    }
-                }
-            }
-            if reused {
-                l.set_y_flipped(false);
-            }
-        }
+        };
+        let reused = self.reuse_rc_plane(
+            face,
+            level,
+            width,
+            height,
+            texels,
+            |f| f.is_depth(),
+            |data| match data {
+                TexelData::Depth(rc) => Some(rc),
+                _ => None,
+            },
+            |dst| copy_plane(dst, &depth[..texels], w, false),
+        );
         if reused {
             self.is_float = true;
             return;
@@ -1705,17 +1734,12 @@ impl Texture {
         format: TexFormat,
         rgba: &[f32],
     ) {
-        let count = (width as usize)
-            .saturating_mul(height as usize)
-            .saturating_mul(4);
-        if width > MAX_TEXTURE_DIM
-            || height > MAX_TEXTURE_DIM
-            || level >= MAX_MIP_LEVELS
-            || face >= self.expected_faces()
-            || rgba.len() < count
-        {
+        if level >= MAX_MIP_LEVELS || face >= self.expected_faces() {
             return;
         }
+        let Some((_, _, count)) = plane_fits(width, height, rgba.len(), 4) else {
+            return;
+        };
         self.is_float = true;
         self.ensure_faces();
         let prev_gl = self.level_gl_format(face, level).unwrap_or((0, 0));
@@ -1850,6 +1874,32 @@ impl Texture {
         )
     }
 
+    /// Shared top-down payload of a level whose dimensions and format match an FBO plane.
+    fn shared_topdown<T>(
+        &self,
+        face: usize,
+        level: usize,
+        width: u32,
+        height: u32,
+        format_ok: impl Fn(TexFormat) -> bool,
+        pick: fn(&TexelData) -> Option<&Rc<Vec<T>>>,
+    ) -> Option<&Rc<Vec<T>>> {
+        let count = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        let l = self.level_ref(face, level)?;
+        let matches = l.width == width
+            && l.height == height
+            && l.depth.max(1) == 1
+            && l.y_flipped()
+            && format_ok(l.format);
+        if !matches {
+            return None;
+        }
+        let rc = pick(&l.data)?;
+        (rc.len() == count).then_some(rc)
+    }
+
     /// Shared top-down `F32` payload of a level whose dimensions and format match an FBO plane.
     pub(crate) fn shared_topdown_f32(
         &self,
@@ -1858,22 +1908,17 @@ impl Texture {
         width: u32,
         height: u32,
     ) -> Option<&Rc<Vec<f32>>> {
-        let count = (width as usize)
-            .checked_mul(height as usize)?
-            .checked_mul(4)?;
-        let l = self.faces.get(face)?.get(level)?;
-        if l.width != width
-            || l.height != height
-            || l.depth.max(1) != 1
-            || !l.y_flipped()
-            || !matches!(l.format, TexFormat::Rgba16F | TexFormat::Rgba32F)
-        {
-            return None;
-        }
-        let TexelData::F32(rc) = &l.data else {
-            return None;
-        };
-        (rc.len() == count).then_some(rc)
+        self.shared_topdown(
+            face,
+            level,
+            width,
+            height,
+            |f| matches!(f, TexFormat::Rgba16F | TexFormat::Rgba32F),
+            |data| match data {
+                TexelData::F32(rc) => Some(rc),
+                _ => None,
+            },
+        )
     }
 
     /// Drops a level's shared `F32` payload when it is the same allocation as `plane`.
@@ -1956,22 +2001,17 @@ impl Texture {
         width: u32,
         height: u32,
     ) -> Option<&Rc<Vec<u16>>> {
-        let count = (width as usize)
-            .checked_mul(height as usize)?
-            .checked_mul(4)?;
-        let l = self.faces.get(face)?.get(level)?;
-        if l.width != width
-            || l.height != height
-            || l.depth.max(1) != 1
-            || !l.y_flipped()
-            || !l.format.stores_f16()
-        {
-            return None;
-        }
-        let TexelData::F16(rc) = &l.data else {
-            return None;
-        };
-        (rc.len() == count).then_some(rc)
+        self.shared_topdown(
+            face,
+            level,
+            width,
+            height,
+            TexFormat::stores_f16,
+            |data| match data {
+                TexelData::F16(rc) => Some(rc),
+                _ => None,
+            },
+        )
     }
 
     /// Drops a level's shared `F16` payload when it is the same allocation as `plane`.
@@ -2025,30 +2065,28 @@ impl Texture {
         format: TexFormat,
         topdown: &[u16],
     ) {
-        let (w, h) = (width as usize, height as usize);
-        let count = w.saturating_mul(h).saturating_mul(4);
-        if width > MAX_TEXTURE_DIM || height > MAX_TEXTURE_DIM || topdown.len() < count {
+        let Some((w, h, count)) = plane_fits(width, height, topdown.len(), 4) else {
             return;
-        }
-        if let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
-            if l.width == width && l.height == height && l.depth.max(1) == 1 && l.format == format {
-                if let TexelData::F16(dst) = &mut l.data {
-                    if dst.len() == count {
-                        copy_plane(
-                            Rc::make_mut(dst).as_mut_slice(),
-                            &topdown[..count],
-                            w * 4,
-                            false,
-                        );
-                        l.set_y_flipped(false);
-                        return;
-                    }
-                }
-            }
+        };
+        let reused = self.reuse_rc_plane(
+            face,
+            level,
+            width,
+            height,
+            count,
+            |f| f == format,
+            |data| match data {
+                TexelData::F16(rc) => Some(rc),
+                _ => None,
+            },
+            |dst| copy_plane(dst, &topdown[..count], w * 4, false),
+        );
+        if reused {
+            return;
         }
         let flipped = flip_rows(&topdown[..count], h, w * 4);
         let _ = self.store_f16_level(face, level, width, height, flipped);
-        if let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) {
+        if let Some(l) = self.level_mut(face, level) {
             l.format = format;
         }
     }
@@ -2069,40 +2107,37 @@ impl Texture {
         self.immutable_levels = None;
         self.ensure_faces();
         let prev_gl = self.level_gl_format(0, 0).unwrap_or((0, 0));
-        let target_2d = self.target == TextureTarget::Tex2D;
-        if let Some(face) = self.faces.first_mut() {
-            let mut reused = false;
-            if target_2d && face.len() == 1 && src.len() >= count {
-                let l = &mut face[0];
-                if l.width == width
-                    && l.height == height
-                    && l.depth.max(1) == 1
-                    && l.format == internal
-                {
-                    if let TexelData::U8(dst) = &mut l.data {
-                        let dst = Rc::make_mut(dst);
-                        if dst.len() == count {
-                            dst.copy_from_slice(&src[..count]);
-                            reused = true;
-                        }
-                    }
-                }
-                if reused {
-                    l.set_y_flipped(false);
-                }
-            }
-            if !reused {
-                let mut data = Vec::with_capacity(count);
-                data.extend_from_slice(&src[..src.len().min(count)]);
-                data.resize(count, 0);
-                face.clear();
-                let mut level =
-                    MipLevel::new(width, height, 1, internal, TexelData::U8(Rc::new(data)));
-                level.gl_internal_format = prev_gl.0;
-                level.gl_type = prev_gl.1;
-                face.push(level);
-            }
+        let single = self.target == TextureTarget::Tex2D
+            && self.faces.first().is_some_and(|f| f.len() == 1)
+            && src.len() >= count;
+        if single
+            && self.reuse_rc_plane(
+                0,
+                0,
+                width,
+                height,
+                count,
+                |f| f == internal,
+                |data| match data {
+                    TexelData::U8(rc) => Some(rc),
+                    _ => None,
+                },
+                |dst| dst.copy_from_slice(&src[..count]),
+            )
+        {
+            return;
         }
+        let Some(face) = self.faces.first_mut() else {
+            return;
+        };
+        let mut data = Vec::with_capacity(count);
+        data.extend_from_slice(&src[..src.len().min(count)]);
+        data.resize(count, 0);
+        face.clear();
+        let mut level = MipLevel::new(width, height, 1, internal, TexelData::U8(Rc::new(data)));
+        level.gl_internal_format = prev_gl.0;
+        level.gl_type = prev_gl.1;
+        face.push(level);
     }
 
     /// Uploads one level of one face from a client pixel array, mirroring `texImage2D`.
@@ -2198,9 +2233,7 @@ impl Texture {
                 Some(l) => l,
                 None => return Err(GL_INVALID_VALUE),
             };
-            materialize_deferred(dest);
-            dest.ensure_gl_orientation();
-            dest.ensure_writable();
+            prepare_write(dest, false);
             if let TexelData::U8(dst_bytes) = &mut dest.data {
                 let dst_bytes = Rc::make_mut(dst_bytes);
                 let row_bytes = (w as usize).saturating_mul(4);
@@ -2251,15 +2284,7 @@ impl Texture {
             Some(l) => l,
             None => return Err(GL_INVALID_VALUE),
         };
-        materialize_deferred(dest);
-        dest.ensure_gl_orientation();
-        if dest.format == TexFormat::Rgba32F
-            && matches!(dest.data, TexelData::U8(_))
-            && !matches!(decoded, TexelData::U8(_))
-        {
-            dest.promote_u8_to_f32();
-        }
-        dest.ensure_writable();
+        prepare_write(dest, !matches!(decoded, TexelData::U8(_)));
         blit(
             &mut dest.data,
             dst_w,
@@ -2341,30 +2366,21 @@ impl Texture {
         let Some(l) = self.faces.first_mut().and_then(|l| l.get_mut(level)) else {
             return Err(GL_INVALID_VALUE);
         };
-        materialize_deferred(l);
-        l.ensure_gl_orientation();
-        if l.format == TexFormat::Rgba32F
-            && matches!(l.data, TexelData::U8(_))
-            && !matches!(decoded, TexelData::U8(_))
-        {
-            l.promote_u8_to_f32();
-        }
-        l.ensure_writable();
+        prepare_write(l, !matches!(decoded, TexelData::U8(_)));
         let stride = dst_w as usize;
+        let (w, h) = (w as usize, h as usize);
         for image in 0..d as usize {
-            for row in 0..h as usize {
-                for col in 0..w as usize {
-                    let rgba = read_texel_fmt(
-                        &decoded,
-                        internal,
-                        (image * h as usize + row) * w as usize + col,
-                    );
-                    let index = ((z as usize + image) * dst_h as usize + y as usize + row) * stride
-                        + x as usize
-                        + col;
-                    write_texel_fmt(&mut l.data, internal, index, rgba);
-                }
-            }
+            let row_base = ((z as usize + image) * dst_h as usize + y as usize) * stride;
+            let block = |i: usize| read_texel_fmt(&decoded, internal, image * h * w + i);
+            write_block(
+                &mut l.data,
+                internal,
+                stride,
+                row_base,
+                x as usize,
+                (w, h),
+                block,
+            );
         }
         Ok(())
     }
@@ -2399,20 +2415,7 @@ impl Texture {
         let Some(face) = self.faces.first_mut() else {
             return Err(GL_INVALID_VALUE);
         };
-        face.clear();
-        for level in 0..count {
-            let w = mip_dim(width, level);
-            let h = mip_dim(height, level);
-            // Only a 3D texture halves z; a 2D array keeps every layer at every level.
-            let d = if is_3d { mip_dim(depth, level) } else { depth };
-            let mut allocated =
-                MipLevel::new(w, h, d, internal, zeroed_for_format(w, h, d, internal));
-            if let TexFormat::Compressed(cf) = internal {
-                allocated.gl_internal_format = cf.gl_enum();
-                allocated.gl_type = 0;
-            }
-            face.push(allocated);
-        }
+        allocate_face_levels(face, count, internal, width, height, depth, is_3d);
         Ok(())
     }
 
@@ -2486,13 +2489,8 @@ impl Texture {
         ty: TexDataType,
         decoded: TexelData,
     ) -> Result<(), u32> {
-        self.is_float = upload_is_float(internal, ty);
-        self.ensure_faces();
-        let prev_gl = self.level_gl_format(face, level).unwrap_or((0, 0));
-        let Some(levels) = self.faces.get_mut(face) else {
-            return Err(GL_INVALID_VALUE);
-        };
-        ensure_levels(levels, level);
+        let is_float = upload_is_float(internal, ty);
+        self.is_float = is_float;
         // A deferred null upload carries an empty payload on purpose; packing it would turn
         // the zero-length payload into a one-texel allocation.
         let data = if decoded.byte_size() == 0 {
@@ -2500,11 +2498,9 @@ impl Texture {
         } else {
             pack_decoded(decoded, internal, width, height, depth)
         };
-        let mut uploaded = MipLevel::new(width, height, depth.max(1), internal, data);
-        uploaded.gl_internal_format = prev_gl.0;
-        uploaded.gl_type = prev_gl.1;
-        put_level(levels, level, uploaded);
-        Ok(())
+        let uploaded = MipLevel::new(width, height, depth.max(1), internal, data);
+        self.install_level(face, level, is_float, uploaded)
+            .map_err(|_| GL_INVALID_VALUE)
     }
 
     /// Copies one array layer as RGBA8 in top-down plane order.
@@ -2512,11 +2508,7 @@ impl Texture {
         let Some((l, base)) = self.layer_plane(level, layer, out.len(), 4) else {
             return false;
         };
-        copy_plane_texels(l, base, out, 4, |slot, rgba| {
-            for (dst, v) in slot.iter_mut().zip(rgba) {
-                *dst = to_u8(v);
-            }
-        });
+        copy_plane_texels(l, base, out, 4, put_rgba_u8);
         true
     }
 
@@ -2529,14 +2521,12 @@ impl Texture {
         h: u32,
         rgba: &[u8],
     ) {
-        let row_len = w as usize * 4;
-        let count = h as usize * row_len;
-        if w > MAX_TEXTURE_DIM || h > MAX_TEXTURE_DIM || rgba.len() < count {
+        let Some((wu, hu, count)) = plane_fits(w, h, rgba.len(), 4) else {
             return;
-        }
+        };
         // An FBO writeback into an sRGB level keeps its tag, or sampling skips the decode.
         let format = self.srgb_level_tag(0, level).unwrap_or(TexFormat::Rgba8);
-        let plane = TexelData::U8(Rc::new(flip_rows(&rgba[..count], h as usize, row_len)));
+        let plane = TexelData::U8(Rc::new(flip_rows(&rgba[..count], hu, wu * 4)));
         self.store_layer(level, layer, w, h, format, plane);
     }
 
@@ -2571,11 +2561,9 @@ impl Texture {
         h: u32,
         rgba: &[f32],
     ) {
-        let (wu, hu) = (w as usize, h as usize);
-        let count = wu * hu * 4;
-        if w > MAX_TEXTURE_DIM || h > MAX_TEXTURE_DIM || rgba.len() < count {
+        let Some((wu, hu, count)) = plane_fits(w, h, rgba.len(), 4) else {
             return;
-        }
+        };
         let existing = self.level_format(0, level);
         let (format, plane) = if existing == Some(TexFormat::R32F) {
             (
@@ -2603,19 +2591,11 @@ impl Texture {
         h: u32,
         rgba: &[f32],
     ) {
-        let count = (w as usize) * (h as usize) * 4;
-        if w > MAX_TEXTURE_DIM || h > MAX_TEXTURE_DIM || rgba.len() < count {
+        let Some((wu, hu, count)) = plane_fits(w, h, rgba.len(), 4) else {
             return;
-        }
-        let mut half = Vec::with_capacity(count);
-        for row in (0..h as usize).rev() {
-            let src = row * w as usize * 4;
-            half.extend(
-                rgba[src..src + w as usize * 4]
-                    .iter()
-                    .map(|v| f32_to_f16(*v)),
-            );
-        }
+        };
+        let mut half = vec![0u16; count];
+        encode_f16_flipped(&mut half, rgba, wu, hu);
         let plane = TexelData::F16(Rc::new(half));
         self.store_layer(level, layer, w, h, TexFormat::Rgba16F, plane);
     }
@@ -2630,12 +2610,11 @@ impl Texture {
         rgba: &[f32],
         channels: u8,
     ) {
-        let count = (w as usize) * (h as usize) * 4;
-        if w > MAX_TEXTURE_DIM || h > MAX_TEXTURE_DIM || rgba.len() < count {
+        let Some((wu, hu, count)) = plane_fits(w, h, rgba.len(), 4) else {
             return;
-        }
+        };
         let mut half = vec![0u16; count];
-        encode_f16_flipped_masked(&mut half, rgba, w as usize, h as usize, channels);
+        encode_f16_flipped_masked(&mut half, rgba, wu, hu, channels);
         self.store_layer(
             level,
             layer,
@@ -2656,7 +2635,7 @@ impl Texture {
         let Some((l, base)) = self.layer_plane(level, layer, out.len(), 1) else {
             return false;
         };
-        copy_plane_texels(l, base, out, 1, |slot, rgba| slot[0] = rgba[0]);
+        copy_plane_texels(l, base, out, 1, put_depth);
         true
     }
 
@@ -2669,11 +2648,10 @@ impl Texture {
         h: u32,
         depth: &[f32],
     ) {
-        let texels = (w as usize) * (h as usize);
-        if w > MAX_TEXTURE_DIM || h > MAX_TEXTURE_DIM || depth.len() < texels {
+        let Some((wu, hu, texels)) = plane_fits(w, h, depth.len(), 1) else {
             return;
-        }
-        let flipped = flip_rows(&depth[..texels], h as usize, w as usize);
+        };
+        let flipped = flip_rows(&depth[..texels], hu, wu);
         let plane = TexelData::Depth(Rc::new(flipped));
         self.store_layer(level, layer, w, h, TexFormat::Depth32F, plane);
     }
@@ -2722,13 +2700,7 @@ impl Texture {
             new_slot.gl_type = prev_gl.1;
             if old_layers != 0 {
                 // Existing array layers keep their bytes when a new layer grows the level.
-                if new_slot.format == TexFormat::Rgba32F
-                    && matches!(new_slot.data, TexelData::U8(_))
-                    && !matches!(old.data, TexelData::U8(_))
-                {
-                    new_slot.promote_u8_to_f32();
-                }
-                new_slot.ensure_writable();
+                promote_for_write(&mut new_slot, &old.data);
                 for index in 0..old_layers {
                     let texel = read_texel_fmt(&old.data, old.format, index);
                     write_texel_fmt(&mut new_slot.data, format, index, texel);
@@ -2736,13 +2708,7 @@ impl Texture {
             }
             *slot = new_slot;
         }
-        if slot.format == TexFormat::Rgba32F
-            && matches!(slot.data, TexelData::U8(_))
-            && !matches!(plane, TexelData::U8(_))
-        {
-            slot.promote_u8_to_f32();
-        }
-        slot.ensure_writable();
+        promote_for_write(slot, &plane);
         let dst_format = slot.format;
         let base = layer * (w as usize) * (h as usize);
         for i in 0..(w as usize) * (h as usize) {
@@ -2798,22 +2764,14 @@ impl Texture {
         if internal.is_depth() {
             return texels.saturating_mul(4);
         }
-        if internal == TexFormat::R32F {
+        if internal == TexFormat::Rgba32F && compact_rgba32f_source(internal, src_format, ty) {
             return texels.saturating_mul(4);
         }
-        if internal == TexFormat::Rg32F {
-            return texels.saturating_mul(8);
+        let per_texel = Self::storage_bytes_per_texel(internal, src_format, ty);
+        if per_texel == 4 {
+            return stored_level_bytes(internal, texels);
         }
-        if internal.stores_f16() {
-            return texels.saturating_mul(8);
-        }
-        if compact_rgba32f_source(internal, src_format, ty) {
-            return texels.saturating_mul(4);
-        }
-        if decode_stores_f32(internal, is_integer_client_format(src_format), ty) {
-            return texels.saturating_mul(16);
-        }
-        stored_level_bytes(internal, texels)
+        texels.saturating_mul(per_texel)
     }
 
     /// Stored bytes a zeroed level of `internal` holds, matching `allocate_storage_fmt`.
@@ -2860,11 +2818,7 @@ impl Texture {
                 if w <= 1 && h <= 1 && (!is_3d || d <= 1) {
                     break;
                 }
-                w = (w / 2).max(1);
-                h = (h / 2).max(1);
-                if is_3d {
-                    d = (d / 2).max(1);
-                }
+                (w, h, d) = halve_dims(w, h, d, is_3d);
                 visit(face_index, level, w, h, d, format);
                 level += 1;
             }
@@ -2897,15 +2851,12 @@ impl Texture {
     /// Bytes held by one level, or `0` when it is not allocated. A deferred level reports
     /// the zero payload it will allocate.
     pub fn level_bytes(&self, face: usize, level: usize) -> usize {
-        match self.faces.get(face).and_then(|l| l.get(level)) {
-            Some(l) => level_accounted_bytes(l),
-            None => 0,
-        }
+        self.level_ref(face, level).map_or(0, level_accounted_bytes)
     }
 
     /// Extra bytes a partial write would retain by expanding one level to RGBA storage.
     pub fn level_writable_extra_bytes(&self, face: usize, level: usize) -> usize {
-        let Some(l) = self.faces.get(face).and_then(|l| l.get(level)) else {
+        let Some(l) = self.level_ref(face, level) else {
             return 0;
         };
         // A deferred level already charges its zero payload, so only the expansion above
@@ -2916,35 +2867,25 @@ impl Texture {
 
     /// Float storage flag of one level, or `None` when it is not allocated.
     pub fn level_is_float(&self, face: usize, level: usize) -> Option<bool> {
-        self.faces
-            .get(face)
-            .and_then(|l| l.get(level))
-            .map(|l| l.data.stores_float())
+        self.level_ref(face, level).map(|l| l.data.stores_float())
     }
 
     /// True when one `Rgba32F` level stores normalized bytes until a float write promotes it.
     pub fn level_is_compact_u8_float(&self, face: usize, level: usize) -> bool {
-        self.faces
-            .get(face)
-            .and_then(|l| l.get(level))
+        self.level_ref(face, level)
             .is_some_and(|l| l.format == TexFormat::Rgba32F && matches!(l.data, TexelData::U8(_)))
     }
 
     /// Internal format of one allocated, non-empty level, or `None` when it has no texels.
     pub fn level_format(&self, face: usize, level: usize) -> Option<TexFormat> {
-        self.faces
-            .get(face)?
-            .get(level)
+        self.level_ref(face, level)
             .filter(|l| l.width > 0 && l.height > 0)
             .map(|l| l.format)
     }
 
     /// True when one level stores `f32` texels (16 B each) rather than `u8` texels (4 B).
     pub fn is_float_or_int_level(&self, face: usize, level: usize) -> bool {
-        self.faces
-            .get(face)
-            .and_then(|l| l.get(level))
-            .is_some_and(|l| l.data.stores_float())
+        self.level_is_float(face, level).unwrap_or(false)
     }
 
     /// True when `face` holds an allocated level at `level`.
@@ -2960,13 +2901,13 @@ impl Texture {
 
     /// Stored dimensions of `face` at `level`, or `None` when the slot is missing or empty.
     pub fn level_dims(&self, face: usize, level: usize) -> Option<(u32, u32)> {
-        let lv = self.faces.get(face)?.get(level)?;
+        let lv = self.level_ref(face, level)?;
         (lv.width > 0 && lv.height > 0).then_some((lv.width, lv.height))
     }
 
     /// Images stored by `face` at `level`: layers for a 2D array, depth for 3D, else `0`.
     pub fn level_depth(&self, face: usize, level: usize) -> u32 {
-        match self.faces.get(face).and_then(|l| l.get(level)) {
+        match self.level_ref(face, level) {
             Some(l) if l.width > 0 && l.height > 0 => l.depth.max(1),
             _ => 0,
         }
@@ -3172,23 +3113,84 @@ impl Texture {
         Some((window, (l.width, l.height)))
     }
 
+    /// Applies the WebGL 2 depth swizzle to a sampled quad.
+    fn swizzled(&self, state: &SamplerState, mut color: [Lane4; 4]) -> [Lane4; 4] {
+        swizzle_depth_lanes(&mut color, self.depth_red_only(state));
+        color
+    }
+
+    /// Face 0's reachable level window with its base dimensions, or `None` when empty.
+    fn face0_window(&self, state: &SamplerState) -> Option<(&[MipLevel], u32, u32)> {
+        let levels = self.faces.first().filter(|f| !f.is_empty())?;
+        let (base, max) = state.level_range(levels.len());
+        let window = levels.get(base..=max)?;
+        let first = window.first()?;
+        Some((window, first.width, first.height))
+    }
+
+    /// Samples one cube quad through the scalar per-lane path at per-lane LODs `ls`.
+    fn cube_lanes_sample(
+        &self,
+        state: &SamplerState,
+        x: Lane4,
+        y: Lane4,
+        z: Lane4,
+        ls: [f32; 4],
+    ) -> [Lane4; 4] {
+        let (faces, ss, ts) = cube_face_lanes(x, y, z);
+        sample_cube_lod_from_lanes(self, state, faces, ss, ts, ls)
+    }
+
+    /// Cube quad LOD: zero when only the base level is reachable, else the implicit quad LOD.
+    fn cube_quad_lod(&self, state: &SamplerState, x: Lane4, y: Lane4, z: Lane4) -> [f32; 4] {
+        if state.mip_filter == MipFilterMode::None && state.min_filter == state.mag_filter {
+            return [0.0; 4];
+        }
+        let (w, h) = self.sampled_base_dims(0, state);
+        cube_implicit_lod_quad(state, w, h, x, y, z).to_f32s()
+    }
+
+    /// Batched cube sampling of one quad through the 16-lane kernel; `lod` selects the
+    /// explicit-LOD batch. `None` when the texture is incomplete or the kernel declines.
+    fn cube_quad_batch(
+        &self,
+        state: &SamplerState,
+        (x, y, z): (Lane4, Lane4, Lane4),
+        lod: Option<Lane4>,
+    ) -> Option<[Lane4; 4]> {
+        if self.faces.len() < 6 || !self.has_base_texels() {
+            return None;
+        }
+        let zero = Lane4::zero();
+        let (x16, y16, z16) = (
+            Lane16([x, zero, zero, zero]),
+            Lane16([y, zero, zero, zero]),
+            Lane16([z, zero, zero, zero]),
+        );
+        let lod16 = Lane16([lod.unwrap_or(zero), zero, zero, zero]);
+        let mut out = [Lane16::zero(); 4];
+        let batch = if lod.is_some() { 3 } else { 1 };
+        let lod_ref = lod.map(|_| &lod16);
+        if !cube_face16::CUBE_FACE16_BATCH[batch](
+            self, state, &x16, &y16, &z16, lod_ref, 1, &mut out,
+        ) {
+            return None;
+        }
+        Some([out[0].0[0], out[1].0[0], out[2].0[0], out[3].0[0]])
+    }
+
     /// Samples face 0 with one uniform 2x2 quad LOD derived from `u`/`v` derivatives.
     #[inline(always)]
     pub fn sample_2d(&self, state: &SamplerState, u: Lane4, v: Lane4) -> [Lane4; 4] {
-        let mut color = self.sample_2d_raw(state, u, v);
-        swizzle_depth_lanes(&mut color, self.depth_red_only(state));
-        color
+        self.swizzled(state, self.sample_2d_raw(state, u, v))
     }
 
     /// Body of [`Texture::sample_2d`] before the WebGL 2 depth swizzle.
     #[inline(always)]
     fn sample_2d_raw(&self, state: &SamplerState, u: Lane4, v: Lane4) -> [Lane4; 4] {
-        let Some(levels) = self.faces.first().filter(|f| !f.is_empty()) else {
+        let Some((window, w, h)) = self.face0_window(state) else {
             return opaque_black();
         };
-        let (base, max) = state.level_range(levels.len());
-        let window = &levels[base..=max];
-        let (w, h) = (window[0].width, window[0].height);
         if w == 0 || h == 0 {
             return opaque_black();
         }
@@ -3229,9 +3231,7 @@ impl Texture {
         v: Lane4,
         lod: Lane4,
     ) -> [Lane4; 4] {
-        let mut color = self.sample_2d_lod_raw(state, u, v, lod);
-        swizzle_depth_lanes(&mut color, self.depth_red_only(state));
-        color
+        self.swizzled(state, self.sample_2d_lod_raw(state, u, v, lod))
     }
 
     /// Body of [`Texture::sample_2d_lod`] before the WebGL 2 depth swizzle.
@@ -3243,16 +3243,14 @@ impl Texture {
         v: Lane4,
         lod: Lane4,
     ) -> [Lane4; 4] {
-        let Some(levels) = self.faces.first().filter(|f| !f.is_empty()) else {
-            return opaque_black();
-        };
-        let (base, max) = state.level_range(levels.len());
-        let Some(window) = levels.get(base..=max) else {
+        let Some((window, _, _)) = self.face0_window(state) else {
             return opaque_black();
         };
         let Some(first) = window.first() else {
             return opaque_black();
         };
+        let (us, vs, ls) = (u.to_f32s(), v.to_f32s(), lod.to_f32s());
+        let lanes = || self.sample_lanes_lod(us, vs, ls, state);
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         if window.len() <= 1 && state.min_filter == state.mag_filter {
             let filter = state.min_filter;
@@ -3283,7 +3281,7 @@ impl Texture {
         }
         if m0 || m1 || m2 || m3 {
             if state.min_filter != state.mag_filter || state.mip_filter == MipFilterMode::Linear {
-                return self.sample_lanes_lod(u.to_f32s(), v.to_f32s(), lod.to_f32s(), state);
+                return lanes();
             }
             if state.mip_filter == MipFilterMode::None {
                 return sample_level_lanes(
@@ -3312,10 +3310,10 @@ impl Texture {
                 let i2 = nearest_level(c2, max_level);
                 let i3 = nearest_level(c3, max_level);
                 if i0 != i1 || i0 != i2 || i0 != i3 {
-                    return self.sample_lanes_lod(u.to_f32s(), v.to_f32s(), lod.to_f32s(), state);
+                    return lanes();
                 }
                 let Some(level) = window.get(i0) else {
-                    return self.sample_lanes_lod(u.to_f32s(), v.to_f32s(), lod.to_f32s(), state);
+                    return lanes();
                 };
                 let filter = state.min_filter;
                 sample_level_lanes(level, u, v, filter, state.wrap_s, state.wrap_t)
@@ -3326,12 +3324,12 @@ impl Texture {
                 let lo2 = (c2.floor() as usize).min(max_level);
                 let lo3 = (c3.floor() as usize).min(max_level);
                 if lo0 != lo1 || lo0 != lo2 || lo0 != lo3 {
-                    return self.sample_lanes_lod(u.to_f32s(), v.to_f32s(), lod.to_f32s(), state);
+                    return lanes();
                 }
                 let (wrap_s, wrap_t) = (state.wrap_s, state.wrap_t);
                 let filter = state.min_filter;
                 let Some(level) = window.get(lo0) else {
-                    return self.sample_lanes_lod(u.to_f32s(), v.to_f32s(), lod.to_f32s(), state);
+                    return lanes();
                 };
                 let hi = (lo0 + 1).min(max_level);
                 if hi == lo0 {
@@ -3361,32 +3359,19 @@ impl Texture {
 
     /// Samples a cube map with the GL ES 2.0 major-axis face selection table.
     pub fn sample_cube(&self, state: &SamplerState, x: Lane4, y: Lane4, z: Lane4) -> [Lane4; 4] {
-        let mut color = self.sample_cube_raw(state, x, y, z);
-        swizzle_depth_lanes(&mut color, self.depth_red_only(state));
-        color
+        self.swizzled(state, self.sample_cube_raw(state, x, y, z))
     }
 
     /// Body of [`Texture::sample_cube`] before the WebGL 2 depth swizzle.
     fn sample_cube_raw(&self, state: &SamplerState, x: Lane4, y: Lane4, z: Lane4) -> [Lane4; 4] {
+        if let Some(color) = self.cube_quad_batch(state, (x, y, z), None) {
+            return color;
+        }
         if self.faces.len() < 6 || !self.has_base_texels() {
             return opaque_black();
         }
-        let x16 = Lane16([x, Lane4::zero(), Lane4::zero(), Lane4::zero()]);
-        let y16 = Lane16([y, Lane4::zero(), Lane4::zero(), Lane4::zero()]);
-        let z16 = Lane16([z, Lane4::zero(), Lane4::zero(), Lane4::zero()]);
-        let mut out = [Lane16::zero(); 4];
-        if cube_face16::CUBE_FACE16_BATCH[1](self, state, &x16, &y16, &z16, None, 1, &mut out) {
-            return [out[0].0[0], out[1].0[0], out[2].0[0], out[3].0[0]];
-        }
-        let (faces, ss, ts) = cube_face_lanes(x, y, z);
-        let ls = if state.mip_filter == MipFilterMode::None && state.min_filter == state.mag_filter
-        {
-            [0.0; 4]
-        } else {
-            let (w, h) = self.sampled_base_dims(0, state);
-            cube_implicit_lod_quad(state, w, h, x, y, z).to_f32s()
-        };
-        sample_cube_lod_from_lanes(self, state, faces, ss, ts, ls)
+        let ls = self.cube_quad_lod(state, x, y, z);
+        self.cube_lanes_sample(state, x, y, z, ls)
     }
 
     /// Cross-face and non-POT cube quads: scalar per-lane sampling, kept out of the
@@ -3402,15 +3387,8 @@ impl Texture {
         out: &mut [Lane16; 4],
         q: usize,
     ) {
-        let (faces, ss, ts) = cube_face_lanes(x, y, z);
-        let ls = if state.mip_filter == MipFilterMode::None && state.min_filter == state.mag_filter
-        {
-            [0.0; 4]
-        } else {
-            let (w, h) = self.sampled_base_dims(0, state);
-            cube_implicit_lod_quad(state, w, h, x, y, z).to_f32s()
-        };
-        let color = sample_cube_lod_from_lanes(self, state, faces, ss, ts, ls);
+        let ls = self.cube_quad_lod(state, x, y, z);
+        let color = self.cube_lanes_sample(state, x, y, z, ls);
         write_quad_into(out, q, color);
     }
 
@@ -3430,8 +3408,8 @@ impl Texture {
         q: usize,
     ) {
         let q = q & 3;
-        let (faces, ss, ts) = cube_face_lanes(x.0[q], y.0[q], z.0[q]);
-        let color = sample_cube_lod_from_lanes(self, state, faces, ss, ts, lod.0[q].to_f32s());
+        let (qx, qy, qz) = (x.0[q], y.0[q], z.0[q]);
+        let color = self.cube_lanes_sample(state, qx, qy, qz, lod.0[q].to_f32s());
         write_quad_into(out, q, color);
     }
 
@@ -3604,9 +3582,7 @@ impl Texture {
         z: Lane4,
         lod: Lane4,
     ) -> [Lane4; 4] {
-        let mut color = self.sample_cube_lod_raw(state, x, y, z, lod);
-        swizzle_depth_lanes(&mut color, self.depth_red_only(state));
-        color
+        self.swizzled(state, self.sample_cube_lod_raw(state, x, y, z, lod))
     }
 
     /// Body of [`Texture::sample_cube_lod`] before the WebGL 2 depth swizzle.
@@ -3619,28 +3595,13 @@ impl Texture {
         z: Lane4,
         lod: Lane4,
     ) -> [Lane4; 4] {
+        if let Some(color) = self.cube_quad_batch(state, (x, y, z), Some(lod)) {
+            return color;
+        }
         if self.faces.len() < 6 || !self.has_base_texels() {
             return opaque_black();
         }
-        let x16 = Lane16([x, Lane4::zero(), Lane4::zero(), Lane4::zero()]);
-        let y16 = Lane16([y, Lane4::zero(), Lane4::zero(), Lane4::zero()]);
-        let z16 = Lane16([z, Lane4::zero(), Lane4::zero(), Lane4::zero()]);
-        let lod16 = Lane16([lod, Lane4::zero(), Lane4::zero(), Lane4::zero()]);
-        let mut out = [Lane16::zero(); 4];
-        if cube_face16::CUBE_FACE16_BATCH[3](
-            self,
-            state,
-            &x16,
-            &y16,
-            &z16,
-            Some(&lod16),
-            1,
-            &mut out,
-        ) {
-            return [out[0].0[0], out[1].0[0], out[2].0[0], out[3].0[0]];
-        }
-        let (faces, ss, ts) = cube_face_lanes(x, y, z);
-        sample_cube_lod_from_lanes(self, state, faces, ss, ts, lod.to_f32s())
+        self.cube_lanes_sample(state, x, y, z, lod.to_f32s())
     }
 }
 

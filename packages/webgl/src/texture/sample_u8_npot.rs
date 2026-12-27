@@ -18,7 +18,7 @@ pub(super) fn sample_u8_linear_npot_quad(
 ) -> [Lane4; 4] {
     let count = w.saturating_mul(height as usize);
     let taps = npot_quad_taps(ws, wt, u, v);
-    // `get` keeps a short buffer on the zero-filling path instead of a slice panic.
+    // get keeps a short buffer on the zero-filling path instead of a slice panic.
     let (Some((x, y)), Some(pix)) = (taps, pixels.get(..count).filter(|_| count != 0)) else {
         return sample_u8_general(
             pixels,
@@ -34,7 +34,7 @@ pub(super) fn sample_u8_linear_npot_quad(
     blend_quad_npot(pix, w, x, y)
 }
 
-/// `sample_u8_linear_npot_quad` writing quad `q` straight into `out`, no color array.
+/// sample_u8_linear_npot_quad writing quad q straight into out, no color array.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sample_u8_linear_npot_quad_into(
@@ -55,7 +55,7 @@ pub(super) fn sample_u8_linear_npot_quad_into(
     );
 }
 
-/// Nearest taps for one `CLAMP_TO_EDGE` axis with the bound splats hoisted out of the loop.
+/// Nearest taps for one CLAMP_TO_EDGE axis with the bound splats hoisted out of the loop.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 pub(super) fn clamp_nearest_taps_splat(c: Lane4, size_f: Lane4, max_f: Lane4, zero: Lane4) -> Tap4 {
@@ -64,7 +64,7 @@ pub(super) fn clamp_nearest_taps_splat(c: Lane4, size_f: Lane4, max_f: Lane4, ze
     crate::math::trunc_i32_bounded_v128(clamped.0)
 }
 
-/// Four RGBA8 texel words to channel-major float quads scaled by `scale`, using the
+/// Four RGBA8 texel words to channel-major float quads scaled by scale, using the
 /// caller's byte-mask splat so it is not rematerialized per quad.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
@@ -82,109 +82,40 @@ pub(super) fn rgba8_words_to_f32_mask(words: [u32; 4], mask: v128, scale: Lane4)
     ]
 }
 
-/// Writes one POT nearest quad, masking the index vector into the POT slice.
+/// Writes one nearest quad from four already-clamped texel offsets.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn write_pot_nearest_quad(
+fn write_nearest_quad(
     out: &mut [Lane16; 4],
     q: usize,
     pix: &[[u8; 4]],
-    idx: v128,
-    mask: usize,
+    offsets: [usize; 4],
     byte_mask: v128,
     scale: Lane4,
 ) {
-    let offsets = tap_array(idx).map(|i| i & mask);
-    let words = [
-        u32::from_le_bytes(pix[offsets[0]]),
-        u32::from_le_bytes(pix[offsets[1]]),
-        u32::from_le_bytes(pix[offsets[2]]),
-        u32::from_le_bytes(pix[offsets[3]]),
-    ];
+    let words = offsets.map(|i| u32::from_le_bytes(pix[i]));
     write_quad_into(out, q, rgba8_words_to_f32_mask(words, byte_mask, scale));
 }
 
-/// Writes one NPOT nearest quad, clamping the extracted index lanes to `last`.
+/// Non-mirror TapRule of an AxisWrap; None for mirrored repeat.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn write_npot_nearest_quad(
-    out: &mut [Lane16; 4],
-    q: usize,
-    pix: &[[u8; 4]],
-    idx: v128,
-    last: usize,
-    byte_mask: v128,
-    scale: Lane4,
-) {
-    let offsets = tap_array(idx);
-    let words = [
-        u32::from_le_bytes(pix[offsets[0].min(last)]),
-        u32::from_le_bytes(pix[offsets[1].min(last)]),
-        u32::from_le_bytes(pix[offsets[2].min(last)]),
-        u32::from_le_bytes(pix[offsets[3].min(last)]),
-    ];
-    write_quad_into(out, q, rgba8_words_to_f32_mask(words, byte_mask, scale));
-}
-
-/// Writes one NPOT nearest quad from pre-sliced top and bottom rows, clamping X lanes.
-/// `x_lim` is already bounded by the row length, so every gather is provably in bounds.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn write_npot_nearest_row_quad(
-    out: &mut [Lane16; 4],
-    q: usize,
-    top_row: &[[u8; 4]],
-    bot_row: &[[u8; 4]],
-    xs: Tap4,
-    x_lim: usize,
-    byte_mask: v128,
-    scale: Lane4,
-) {
-    let x0 = tap_lane::<0>(xs).min(x_lim);
-    let x1 = tap_lane::<1>(xs).min(x_lim);
-    let x2 = tap_lane::<2>(xs).min(x_lim);
-    let x3 = tap_lane::<3>(xs).min(x_lim);
-    let words = [
-        u32::from_le_bytes(top_row[x0]),
-        u32::from_le_bytes(top_row[x1]),
-        u32::from_le_bytes(bot_row[x2]),
-        u32::from_le_bytes(bot_row[x3]),
-    ];
-    write_quad_into(out, q, rgba8_words_to_f32_mask(words, byte_mask, scale));
-}
-
-/// Non-mirror axis kinds for the const-specialized NPOT linear batch.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-pub(super) const NPOT_KIND_POT_REPEAT: u8 = 0;
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-pub(super) const NPOT_KIND_CLAMP: u8 = 1;
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-pub(super) const NPOT_KIND_REPEAT: u8 = 2;
-
-/// Axis kind and bound of a non-mirror NPOT wrap; `None` for mirrored repeat.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-pub(super) fn plain_npot_rule(wrap: AxisWrap) -> Option<(u8, i32)> {
-    match wrap {
-        AxisWrap::PotRepeat(mask) => Some((NPOT_KIND_POT_REPEAT, mask)),
-        AxisWrap::Clamp(max) => Some((NPOT_KIND_CLAMP, max)),
-        AxisWrap::NpotRepeat(size) => Some((NPOT_KIND_REPEAT, size)),
-        AxisWrap::Mirror(_) => None,
-    }
-}
-
-/// Axis size in texels for a plain NPOT rule kind and bound.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-pub(super) fn npot_axis_size(kind: u8, bound: i32) -> u32 {
-    if kind == NPOT_KIND_REPEAT {
-        bound as u32
-    } else {
-        (bound + 1) as u32
-    }
+fn plain_npot_rule(wrap: AxisWrap) -> Option<TapRule> {
+    Some(match wrap {
+        AxisWrap::PotRepeat(mask) => TapRule {
+            kind: TapKind::PotRepeat,
+            bound: mask,
+        },
+        AxisWrap::Clamp(max) => TapRule {
+            kind: TapKind::Clamp,
+            bound: max,
+        },
+        AxisWrap::NpotRepeat(size) => TapRule {
+            kind: TapKind::NpotRepeat,
+            bound: size,
+        },
+        AxisWrap::Mirror(_) => return None,
+    })
 }
 
 /// Bilinear taps for one NPOT quad: plain rules share the batch's fused tap kernel, so the
@@ -192,15 +123,10 @@ pub(super) fn npot_axis_size(kind: u8, bound: i32) -> u32 {
 #[inline(always)]
 fn npot_quad_taps(ws: AxisWrap, wt: AxisWrap, u: Lane4, v: Lane4) -> Option<(QuadAxis, QuadAxis)> {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    let plain = match (plain_npot_rule(ws), plain_npot_rule(wt)) {
-        (Some((xk, xb)), Some((yk, yb))) if xk != NPOT_KIND_CLAMP || yk != NPOT_KIND_CLAMP => {
-            Some((xk, xb, yk, yb))
+    if let (Some(rx), Some(ry)) = (plain_npot_rule(ws), plain_npot_rule(wt)) {
+        if rx.kind != TapKind::Clamp || ry.kind != TapKind::Clamp {
+            return plain_npot_taps_pair(rx, ry, u, v);
         }
-        _ => None,
-    };
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if let Some((xk, xb, yk, yb)) = plain {
-        return plain_npot_taps_pair(xk, xb, yk, yb, u, v);
     }
     match (fast_taps_axis(ws, u), fast_taps_axis(wt, v)) {
         (Some(x), Some(y)) => Some((x, y)),
@@ -208,165 +134,74 @@ fn npot_quad_taps(ws: AxisWrap, wt: AxisWrap, u: Lane4, v: Lane4) -> Option<(Qua
     }
 }
 
-/// Integer taps for one NPOT-repeat axis, with `|fl| < 4n` folded without a divide.
+/// Integer taps for one axis of a plain NPOT rule, with the rule as a value.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-fn npot_repeat_axis(fl: Lane4, bound: i32) -> Option<(Tap4, Tap4)> {
-    // `|fl| < 4n` keeps the wrap to two additions and three subtractions: no divide.
-    if !fl.abs().lt(Lane4::splat_f32((4 * bound) as f32)).mask_all() {
-        return None;
+fn npot_axis_plain_dyn(rule: TapRule, fl: Lane4) -> Option<(Tap4, Tap4)> {
+    if rule.kind == TapKind::NpotRepeat {
+        return rule.npot_repeat_taps(fl);
     }
-    let zero = i32x4_splat(0);
-    let n4 = i32x4_splat(bound);
-    let two_n = i32x4_splat(2 * bound);
-    let mut i = crate::math::trunc_i32_bounded_v128(fl.0);
-    i = lane_select_i32(i32x4_add(i, two_n), i, i32x4_lt(i, zero));
-    i = lane_select_i32(i32x4_add(i, two_n), i, i32x4_lt(i, zero));
-    for _ in 0..3 {
-        i = lane_select_i32(i, i32x4_sub(i, n4), i32x4_lt(i, n4));
-    }
-    let next = i32x4_add(i, i32x4_splat(1));
-    Some((i, lane_select_i32(next, zero, i32x4_lt(next, n4))))
+    Some(pot_axis_plain_bound(
+        fl,
+        rule.bound,
+        rule.kind == TapKind::PotRepeat,
+    ))
 }
 
-/// Integer taps for one axis of a plain NPOT rule, with the kind as a value.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn npot_axis_plain_dyn(kind: u8, fl: Lane4, bound: i32) -> Option<(Tap4, Tap4)> {
-    match kind {
-        NPOT_KIND_REPEAT => npot_repeat_axis(fl, bound),
-        NPOT_KIND_POT_REPEAT => Some(pot_axis_plain::<true>(fl, i32x4_splat(bound))),
-        _ => Some(pot_axis_plain::<false>(fl, i32x4_splat(bound))),
-    }
-}
-
-/// True when every lane of both floored coordinates has `|fl| < limit`, the magnitude-bits
-/// guard `sample_u8_pot::floors_in_range` uses to keep NaN and infinity above any limit.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn npot_floors_in_range(flx: Lane4, fly: Lane4, limit: Lane4) -> bool {
-    let max_bits = i32x4_max(flx.abs().0, fly.abs().0);
-    Lane4(max_bits).lt(limit).mask_all()
-}
-
-/// Both axes' bilinear taps for one NPOT quad, one fused `mul_sub` per axis, with the wrap
-/// kinds as values.
+/// Both axes' bilinear taps for one NPOT quad, one fused mul_sub per axis.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 fn plain_npot_taps_pair(
-    xk: u8,
-    xb: i32,
-    yk: u8,
-    yb: i32,
+    rx: TapRule,
+    ry: TapRule,
     u: Lane4,
     v: Lane4,
 ) -> Option<(QuadAxis, QuadAxis)> {
-    if xk == NPOT_KIND_CLAMP && yk == NPOT_KIND_CLAMP {
-        return Some((clamp_linear_taps(u, xb), clamp_linear_taps(v, yb)));
+    if rx.kind == TapKind::Clamp && ry.kind == TapKind::Clamp {
+        return Some((
+            clamp_linear_taps(u, rx.bound),
+            clamp_linear_taps(v, ry.bound),
+        ));
     }
     let half = Lane4::splat_f32(0.5);
-    let x = u.mul_sub(Lane4::splat_f32(npot_axis_size(xk, xb) as f32), half);
-    let y = v.mul_sub(Lane4::splat_f32(npot_axis_size(yk, yb) as f32), half);
+    let x = u.mul_sub(Lane4::splat_f32(rx.size() as f32), half);
+    let y = v.mul_sub(Lane4::splat_f32(ry.size() as f32), half);
     let (flx, fly) = (x.floor(), y.floor());
-    if !npot_floors_in_range(flx, fly, Lane4::splat_f32(1e9)) {
+    let max_bits = i32x4_max(flx.abs().0, fly.abs().0);
+    if !Lane4(max_bits).lt(Lane4::splat_f32(1e9)).mask_all() {
         return None;
     }
-    let (x0, x1) = npot_axis_plain_dyn(xk, flx, xb)?;
-    let (y0, y1) = npot_axis_plain_dyn(yk, fly, yb)?;
+    let (x0, x1) = npot_axis_plain_dyn(rx, flx)?;
+    let (y0, y1) = npot_axis_plain_dyn(ry, fly)?;
     Some(((x0, x1, x.sub(flx)), (y0, y1, y.sub(fly))))
 }
 
-/// Bilinear taps for one mirrored axis, with the power-of-two rule as a value.
+/// Runs one NPOT linear quad loop over a per-axis tap closure; false past the fast range.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-pub(super) fn mirror_axis_taps(pot: bool, size: i32, c: Lane4) -> Option<QuadAxis> {
-    let half = Lane4::splat_f32(0.5);
-    let size_f = Lane4::splat_f32(size as f32);
-    if pot {
-        if !c.abs().lt(Lane4::splat_f32(1e9)).mask_all() {
-            return None;
+#[allow(clippy::too_many_arguments)]
+fn npot_linear_4quads_with<F>(
+    pix: &[[u8; 4]],
+    row: usize,
+    u: &Lane16,
+    v: &Lane16,
+    qm: u8,
+    out: &mut [Lane16; 4],
+    taps: F,
+) -> bool
+where
+    F: Fn(Lane4, Lane4) -> Option<(QuadAxis, QuadAxis)>,
+{
+    for q in 0..4 {
+        if qm & (1 << q) == 0 {
+            continue;
         }
-        let p = c.floor();
-        let f = c.sub(p);
-        let bit = v128_and(crate::math::trunc_i32_bounded_v128(p.0), i32x4_splat(1));
-        let odd = Lane4(i32x4_ne(bit, i32x4_splat(0)));
-        let one = Lane4::splat_f32(1.0);
-        let mirrored = Lane4::select(odd, one.sub(f), f);
-        let x = mirrored.mul(size_f).sub(half);
-        let fl = x.floor();
-        if !fl.abs().lt(Lane4::splat_f32(1e9)).mask_all() {
-            return None;
-        }
-        let bound = size - 1;
-        let i0 = crate::math::trunc_i32_bounded_v128(fl.0);
-        let i1 = i32x4_add(i0, i32x4_splat(1));
-        Some((mirror_taps(i0, bound), mirror_taps(i1, bound), x.sub(fl)))
-    } else {
-        let x = c.mul(size_f).sub(half);
-        let period = size_f.add(size_f);
-        if !x.abs().le(period).mask_all() {
-            return None;
-        }
-        let zero = Lane4::zero();
-        let m = x.add(period.mask_zero(x.lt(zero)));
-        let m = m.sub(period.mask_zero(m.ge(period)));
-        let period_minus_one = period.sub(Lane4::splat_f32(1.0));
-        let xm = Lane4::select(m.ge(size_f), period_minus_one.sub(m), m);
-        let fl = xm.floor();
-        let i = crate::math::trunc_i32_bounded_v128(fl.0);
-        let one_i = i32x4_splat(1);
-        let n_minus_one = i32x4_sub(crate::math::trunc_i32_bounded_v128(size_f.0), one_i);
-        let t0 = i32x4_max(i, i32x4_splat(0));
-        let t1 = i32x4_min(i32x4_add(i, one_i), n_minus_one);
-        Some((t0, t1, xm.sub(fl)))
+        let Some((x, y)) = taps(u.0[q], v.0[q]) else {
+            return false;
+        };
+        blend_quad_npot_into(out, q, pix, row, x, y);
     }
-}
-
-/// Both axes' NPOT mirrored taps from runtime sizes, sharing the fold constants.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn mirror_npot_taps_pair(
-    x_size: i32,
-    y_size: i32,
-    u: Lane4,
-    v: Lane4,
-) -> Option<(QuadAxis, QuadAxis)> {
-    let half = Lane4::splat_f32(0.5);
-    let xs = Lane4::splat_f32(x_size as f32);
-    let ys = Lane4::splat_f32(y_size as f32);
-    let x = u.mul(xs).sub(half);
-    let y = v.mul(ys).sub(half);
-    let x_period = xs.add(xs);
-    let y_period = ys.add(ys);
-    if !x.abs().le(x_period).mask_all() || !y.abs().le(y_period).mask_all() {
-        return None;
-    }
-    let zero = Lane4::zero();
-    let one_f = Lane4::splat_f32(1.0);
-    let x_one = x_period.sub(one_f);
-    let y_one = y_period.sub(one_f);
-    let xm = {
-        let m = x.add(x_period.mask_zero(x.lt(zero)));
-        let m = m.sub(x_period.mask_zero(m.ge(x_period)));
-        Lane4::select(m.ge(xs), x_one.sub(m), m)
-    };
-    let ym = {
-        let m = y.add(y_period.mask_zero(y.lt(zero)));
-        let m = m.sub(y_period.mask_zero(m.ge(y_period)));
-        Lane4::select(m.ge(ys), y_one.sub(m), m)
-    };
-    let (flx, fly) = (xm.floor(), ym.floor());
-    let one_i = i32x4_splat(1);
-    let ix = crate::math::trunc_i32_bounded_v128(flx.0);
-    let iy = crate::math::trunc_i32_bounded_v128(fly.0);
-    let x_last = i32x4_sub(crate::math::trunc_i32_bounded_v128(xs.0), one_i);
-    let y_last = i32x4_sub(crate::math::trunc_i32_bounded_v128(ys.0), one_i);
-    let zero_i = i32x4_splat(0);
-    let x_t0 = i32x4_max(ix, zero_i);
-    let y_t0 = i32x4_max(iy, zero_i);
-    let x_t1 = i32x4_min(i32x4_add(ix, one_i), x_last);
-    let y_t1 = i32x4_min(i32x4_add(iy, one_i), y_last);
-    Some(((x_t0, x_t1, xm.sub(flx)), (y_t0, y_t1, ym.sub(fly))))
+    true
 }
 
 /// Four-quad NPOT linear batch for two mirrored axes; false past the fast tap range.
@@ -377,35 +212,17 @@ pub(super) fn sample_u8_linear_npot_4quads_mirror2(
     pix: &[[u8; 4]],
     x_size: i32,
     y_size: i32,
-    xp: bool,
-    yp: bool,
     row: usize,
     u: &Lane16,
     v: &Lane16,
     qm: u8,
     out: &mut [Lane16; 4],
 ) -> bool {
-    for q in 0..4 {
-        if qm & (1 << q) == 0 {
-            continue;
-        }
-        let taps = if !xp && !yp {
-            mirror_npot_taps_pair(x_size, y_size, u.0[q], v.0[q])
-        } else {
-            match (
-                mirror_axis_taps(xp, x_size, u.0[q]),
-                mirror_axis_taps(yp, y_size, v.0[q]),
-            ) {
-                (Some(x), Some(y)) => Some((x, y)),
-                _ => None,
-            }
-        };
-        let Some((x, y)) = taps else {
-            return false;
-        };
-        blend_quad_npot_into(out, q, pix, row, x, y);
-    }
-    true
+    let rx = TapRule::from_axis(AxisWrap::Mirror(x_size));
+    let ry = TapRule::from_axis(AxisWrap::Mirror(y_size));
+    npot_linear_4quads_with(pix, row, u, v, qm, out, |uq, vq| {
+        Some((fast_taps_rule(rx, uq)?, fast_taps_rule(ry, vq)?))
+    })
 }
 
 /// Four-quad NPOT linear batch for non-mirrored wraps; false past the fast tap range.
@@ -414,26 +231,17 @@ pub(super) fn sample_u8_linear_npot_4quads_mirror2(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sample_u8_linear_npot_4quads_plain(
     pix: &[[u8; 4]],
-    xk: u8,
-    xb: i32,
-    yk: u8,
-    yb: i32,
+    rx: TapRule,
+    ry: TapRule,
     row: usize,
     u: &Lane16,
     v: &Lane16,
     qm: u8,
     out: &mut [Lane16; 4],
 ) -> bool {
-    for q in 0..4 {
-        if qm & (1 << q) == 0 {
-            continue;
-        }
-        let Some((x, y)) = plain_npot_taps_pair(xk, xb, yk, yb, u.0[q], v.0[q]) else {
-            return false;
-        };
-        blend_quad_npot_into(out, q, pix, row, x, y);
-    }
-    true
+    npot_linear_4quads_with(pix, row, u, v, qm, out, |uq, vq| {
+        plain_npot_taps_pair(rx, ry, uq, vq)
+    })
 }
 
 /// Runtime-indexed cold fallback table for the NPOT linear batch.
@@ -466,27 +274,23 @@ pub(super) fn sample_u8_linear_npot_4quads(
         return;
     };
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if let (AxisWrap::Mirror(xn), AxisWrap::Mirror(yn)) = (ws, wt) {
+    {
         let row = w as usize;
-        let xp = (xn as u32).is_power_of_two();
-        let yp = (yn as u32).is_power_of_two();
-        if sample_u8_linear_npot_4quads_mirror2(pix, xn, yn, xp, yp, row, u, v, qm, out) {
+        let fast = if let (AxisWrap::Mirror(xn), AxisWrap::Mirror(yn)) = (ws, wt) {
+            sample_u8_linear_npot_4quads_mirror2(pix, xn, yn, row, u, v, qm, out)
+        } else if let (Some(rx), Some(ry)) = (plain_npot_rule(ws), plain_npot_rule(wt)) {
+            sample_u8_linear_npot_4quads_plain(pix, rx, ry, row, u, v, qm, out)
+        } else {
+            sample_u8_linear_npot_4quads_mirror(pix, w, h, ws, wt, u, v, qm, out);
+            return;
+        };
+        if fast {
             return;
         }
         let fb = usize::from(qm & 1 != 0);
         NPOT_LINEAR_FALLBACK[fb](pixels, w, h, ws, wt, u, v, qm, out);
-        return;
     }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if let (Some((xk, xb)), Some((yk, yb))) = (plain_npot_rule(ws), plain_npot_rule(wt)) {
-        let row = w as usize;
-        if sample_u8_linear_npot_4quads_plain(pix, xk, xb, yk, yb, row, u, v, qm, out) {
-            return;
-        }
-        let fb = usize::from(qm & 1 != 0);
-        NPOT_LINEAR_FALLBACK[fb](pixels, w, h, ws, wt, u, v, qm, out);
-        return;
-    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     sample_u8_linear_npot_4quads_mirror(pix, w, h, ws, wt, u, v, qm, out);
 }
 
@@ -573,10 +377,8 @@ pub(super) fn sample_u8_nearest_npot_4quads(
         if let Some(pix) = pixels.get(..count) {
             if !pix.is_empty() {
                 if let (AxisWrap::Clamp(xm), AxisWrap::Clamp(ym)) = (ws, wt) {
-                    if qm == 0xF
-                        && v_rows_uniform(v)
-                        && npot_clamp_rows_4quads(pix, w as usize, xm, ym, u, v, out)
-                    {
+                    if qm == 0xF && v_rows_uniform(v) {
+                        nearest_clamp_fast(pix, w, xm, ym, u, v, out);
                         return;
                     }
                 }
@@ -586,59 +388,81 @@ pub(super) fn sample_u8_nearest_npot_4quads(
     sample_u8_nearest_npot_outline_impl(pixels, w, h, ws, wt, u, v, qm, out);
 }
 
-/// Row `y` of a `row`-wide level, `None` when the level is too short to hold it.
+/// Four CLAMP_TO_EDGE nearest quads, straight-line so TurboFan keeps the splats in XMMs.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn npot_row(pix: &[[u8; 4]], y: usize, row: usize) -> Option<&[[u8; 4]]> {
-    let start = y.checked_mul(row)?;
-    let end = start.checked_add(row)?;
-    pix.get(start..end)
-}
-
-/// Four `CLAMP_TO_EDGE` NPOT quads on one shared V row vector, straight-line for TurboFan.
-/// Returns false when the level is too short for the clamped rows, so the caller falls back.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn npot_clamp_rows_4quads(
+fn nearest_clamp_fast(
     pix: &[[u8; 4]],
-    row: usize,
+    w: u32,
     xm: i32,
     ym: i32,
     u: &Lane16,
     v: &Lane16,
     out: &mut [Lane16; 4],
-) -> bool {
+) {
+    let last = pix.len() - 1;
     let x_size = Lane4::splat_f32((xm + 1) as f32);
     let y_size = Lane4::splat_f32((ym + 1) as f32);
     let x_max = Lane4::splat_f32(xm as f32);
     let y_max = Lane4::splat_f32(ym as f32);
     let zero = Lane4::zero();
+    let row_v = i32x4_splat(w as i32);
     let byte_mask = i32x4_splat(0xff);
     let scale = Lane4::splat_f32(INV_255);
-    let ys = clamp_nearest_taps_splat(v.0[0], y_size, y_max, zero);
-    // `ys` is already clamped to `ym`, so both row indices are in range.
-    let y0 = tap_lane::<0>(ys);
-    let y1 = tap_lane::<2>(ys);
-    let (Some(top_row), Some(bot_row)) = (npot_row(pix, y0, row), npot_row(pix, y1, row)) else {
-        return false;
-    };
-    let Some(row_last) = top_row.len().checked_sub(1) else {
-        return false;
-    };
-    let x_lim = (xm as usize).min(row_last);
-    let xs = clamp_nearest_taps_splat(u.0[0], x_size, x_max, zero);
-    write_npot_nearest_row_quad(out, 0, top_row, bot_row, xs, x_lim, byte_mask, scale);
-    let xs = clamp_nearest_taps_splat(u.0[1], x_size, x_max, zero);
-    write_npot_nearest_row_quad(out, 1, top_row, bot_row, xs, x_lim, byte_mask, scale);
-    let xs = clamp_nearest_taps_splat(u.0[2], x_size, x_max, zero);
-    write_npot_nearest_row_quad(out, 2, top_row, bot_row, xs, x_lim, byte_mask, scale);
-    let xs = clamp_nearest_taps_splat(u.0[3], x_size, x_max, zero);
-    write_npot_nearest_row_quad(out, 3, top_row, bot_row, xs, x_lim, byte_mask, scale);
-    true
+    macro_rules! quad {
+        ($q:expr) => {{
+            let xs = clamp_nearest_taps_splat(u.0[$q], x_size, x_max, zero);
+            let ys = clamp_nearest_taps_splat(v.0[$q], y_size, y_max, zero);
+            let idx = i32x4_add(i32x4_mul(ys, row_v), xs);
+            let offsets = tap_array(idx).map(|i| i.min(last));
+            write_nearest_quad(out, $q, pix, offsets, byte_mask, scale);
+        }};
+    }
+    quad!(0);
+    quad!(1);
+    quad!(2);
+    quad!(3);
 }
 
-/// Non-row-uniform NPOT nearest batch, outlined so the hot `Clamp`/`Clamp` arm stays small.
+/// Non-hot CLAMP_TO_EDGE nearest batch, outlined so the hot arm stays small.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn nearest_clamp_outline(
+    pix: &[[u8; 4]],
+    w: u32,
+    xm: i32,
+    ym: i32,
+    u: &Lane16,
+    v: &Lane16,
+    qm: u8,
+    out: &mut [Lane16; 4],
+) {
+    let last = pix.len() - 1;
+    let x_size = Lane4::splat_f32((xm + 1) as f32);
+    let y_size = Lane4::splat_f32((ym + 1) as f32);
+    let x_max = Lane4::splat_f32(xm as f32);
+    let y_max = Lane4::splat_f32(ym as f32);
+    let zero = Lane4::zero();
+    let row_v = i32x4_splat(w as i32);
+    let byte_mask = i32x4_splat(0xff);
+    let scale = Lane4::splat_f32(INV_255);
+    let quads = 4 + (w as usize >> 13);
+    for q in 0..quads {
+        let q = q & 3;
+        if qm & (1 << q) == 0 {
+            continue;
+        }
+        let xs = clamp_nearest_taps_splat(u.0[q], x_size, x_max, zero);
+        let ys = clamp_nearest_taps_splat(v.0[q], y_size, y_max, zero);
+        let idx = i32x4_add(i32x4_mul(ys, row_v), xs);
+        let offsets = tap_array(idx).map(|i| i.min(last));
+        write_nearest_quad(out, q, pix, offsets, byte_mask, scale);
+    }
+}
+
+/// Non-row-uniform NPOT nearest batch, outlined so the hot Clamp/Clamp arm stays small.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn sample_u8_nearest_npot_outline_impl(
@@ -658,29 +482,9 @@ fn sample_u8_nearest_npot_outline_impl(
         return;
     }
     let pix = &pixels[..count];
-    let last = pix.len() - 1;
-    let row = w as usize;
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     if let (AxisWrap::Clamp(xm), AxisWrap::Clamp(ym)) = (ws, wt) {
-        let x_size = Lane4::splat_f32((xm + 1) as f32);
-        let y_size = Lane4::splat_f32((ym + 1) as f32);
-        let x_max = Lane4::splat_f32(xm as f32);
-        let y_max = Lane4::splat_f32(ym as f32);
-        let zero = Lane4::zero();
-        let row_v = i32x4_splat(row as i32);
-        let byte_mask = i32x4_splat(0xff);
-        let scale = Lane4::splat_f32(INV_255);
-        let quads = 4 + (w as usize >> 13);
-        for q in 0..quads {
-            let q = q & 3;
-            if qm & (1 << q) == 0 {
-                continue;
-            }
-            let xs = clamp_nearest_taps_splat(u.0[q], x_size, x_max, zero);
-            let ys = clamp_nearest_taps_splat(v.0[q], y_size, y_max, zero);
-            let idx = i32x4_add(i32x4_mul(ys, row_v), xs);
-            write_npot_nearest_quad(out, q, pix, idx, last, byte_mask, scale);
-        }
+        nearest_clamp_outline(pix, w, xm, ym, u, v, qm, out);
         return;
     }
     let (rs, rt) = (TapRule::from_axis(ws), TapRule::from_axis(wt));
@@ -688,6 +492,8 @@ fn sample_u8_nearest_npot_outline_impl(
         sample_u8_nearest_4quads_short(pixels, w, h, ws, wt, u, v, qm, out);
         return;
     }
+    let last = pix.len() - 1;
+    let row = w as usize;
     let scale = Lane4::splat_f32(INV_255);
     for q in 0..4 {
         if qm & (1 << q) == 0 {
@@ -745,7 +551,7 @@ pub(super) fn sample_u8_nearest_4quads_short(
     }
 }
 
-/// `(y << w_shift) | x` per lane, masked into the POT slice.
+/// (y << w_shift) | x per lane, masked into the POT slice.
 #[inline(always)]
 pub(super) fn nearest_offsets(xs: Tap4, ys: Tap4, w_shift: u32, mask: usize) -> [usize; 4] {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -758,7 +564,7 @@ pub(super) fn nearest_offsets(xs: Tap4, ys: Tap4, w_shift: u32, mask: usize) -> 
     }
 }
 
-/// Hot nearest U8 path for `Clamp`/`PotRepeat` axes: one masked gather per quad.
+/// Hot nearest U8 path for Clamp/PotRepeat axes: one masked gather per quad.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sample_u8_nearest_pot_4quads(
@@ -779,8 +585,7 @@ pub(super) fn sample_u8_nearest_pot_4quads(
             if !pix.is_empty() {
                 if let (FastWrap::Clamp(xm), FastWrap::Clamp(ym)) = (ws, wt) {
                     if qm == 0xF {
-                        let mask = pix.len() - 1;
-                        pot_clamp_4quads(pix, mask, w as usize, xm, ym, u, v, out);
+                        nearest_clamp_fast(pix, w, xm, ym, u, v, out);
                         return;
                     }
                 }
@@ -819,47 +624,7 @@ pub(super) fn sample_u8_nearest_pot_4quads(
     }
 }
 
-/// Four `CLAMP_TO_EDGE` POT quads, straight-line so TurboFan keeps the splats in XMMs.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn pot_clamp_4quads(
-    pix: &[[u8; 4]],
-    mask: usize,
-    row: usize,
-    xm: i32,
-    ym: i32,
-    u: &Lane16,
-    v: &Lane16,
-    out: &mut [Lane16; 4],
-) {
-    let x_size = Lane4::splat_f32((xm + 1) as f32);
-    let y_size = Lane4::splat_f32((ym + 1) as f32);
-    let x_max = Lane4::splat_f32(xm as f32);
-    let y_max = Lane4::splat_f32(ym as f32);
-    let zero = Lane4::zero();
-    let row_v = i32x4_splat(row as i32);
-    let byte_mask = i32x4_splat(0xff);
-    let scale = Lane4::splat_f32(INV_255);
-    let xs = clamp_nearest_taps_splat(u.0[0], x_size, x_max, zero);
-    let ys = clamp_nearest_taps_splat(v.0[0], y_size, y_max, zero);
-    let idx = i32x4_add(i32x4_mul(ys, row_v), xs);
-    write_pot_nearest_quad(out, 0, pix, idx, mask, byte_mask, scale);
-    let xs = clamp_nearest_taps_splat(u.0[1], x_size, x_max, zero);
-    let ys = clamp_nearest_taps_splat(v.0[1], y_size, y_max, zero);
-    let idx = i32x4_add(i32x4_mul(ys, row_v), xs);
-    write_pot_nearest_quad(out, 1, pix, idx, mask, byte_mask, scale);
-    let xs = clamp_nearest_taps_splat(u.0[2], x_size, x_max, zero);
-    let ys = clamp_nearest_taps_splat(v.0[2], y_size, y_max, zero);
-    let idx = i32x4_add(i32x4_mul(ys, row_v), xs);
-    write_pot_nearest_quad(out, 2, pix, idx, mask, byte_mask, scale);
-    let xs = clamp_nearest_taps_splat(u.0[3], x_size, x_max, zero);
-    let ys = clamp_nearest_taps_splat(v.0[3], y_size, y_max, zero);
-    let idx = i32x4_add(i32x4_mul(ys, row_v), xs);
-    write_pot_nearest_quad(out, 3, pix, idx, mask, byte_mask, scale);
-}
-
-/// Non-hot POT nearest batch, outlined so the hot `Clamp`/`Clamp` arm stays small.
+/// Non-hot POT nearest batch, outlined so the hot Clamp/Clamp arm stays small.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -883,57 +648,20 @@ fn sample_u8_nearest_pot_outline_impl(
     let shift = w.trailing_zeros();
     let mask = count - 1;
     if let (FastWrap::Clamp(xm), FastWrap::Clamp(ym)) = (ws, wt) {
-        let x_size = Lane4::splat_f32((xm + 1) as f32);
-        let y_size = Lane4::splat_f32((ym + 1) as f32);
-        let x_max = Lane4::splat_f32(xm as f32);
-        let y_max = Lane4::splat_f32(ym as f32);
-        let zero = Lane4::zero();
-        let row_v = i32x4_splat(w as i32);
-        let byte_mask = i32x4_splat(0xff);
-        let scale = Lane4::splat_f32(INV_255);
-        let quads = 4 + (w as usize >> 13);
-        for q in 0..quads {
-            let q = q & 3;
-            if qm & (1 << q) == 0 {
-                continue;
-            }
-            let xs = clamp_nearest_taps_splat(u.0[q], x_size, x_max, zero);
-            let ys = clamp_nearest_taps_splat(v.0[q], y_size, y_max, zero);
-            let idx = i32x4_add(i32x4_mul(ys, row_v), xs);
-            write_pot_nearest_quad(out, q, pix, idx, mask, byte_mask, scale);
-        }
+        nearest_clamp_outline(pix, w, xm, ym, u, v, qm, out);
         return;
     }
-    if let (FastWrap::PotRepeat(xm), FastWrap::PotRepeat(ym)) = (ws, wt) {
-        let x_size = Lane4::splat_f32((xm + 1) as f32);
-        let y_size = Lane4::splat_f32((ym + 1) as f32);
-        let xm_v = i32x4_splat(xm);
-        let ym_v = i32x4_splat(ym);
-        let limit = Lane4::splat_f32(1e9);
-        let byte_mask = i32x4_splat(0xff);
-        let scale = Lane4::splat_f32(INV_255);
-        for q in 0..4 {
-            if qm & (1 << q) == 0 {
-                continue;
-            }
-            let x = u.0[q].mul(x_size).floor();
-            let y = v.0[q].mul(y_size).floor();
-            if !x.abs().lt(limit).and(y.abs().lt(limit)).mask_all() {
-                sample_u8_nearest_4quads_short(pixels, w, h, ws.axis(), wt.axis(), u, v, qm, out);
-                return;
-            }
-            let xs = v128_and(crate::math::trunc_i32_bounded_v128(x.0), xm_v);
-            let ys = v128_and(crate::math::trunc_i32_bounded_v128(y.0), ym_v);
-            let idx = v128_or(i32x4_shl(ys, shift), xs);
-            write_pot_nearest_quad(out, q, pix, idx, mask, byte_mask, scale);
-        }
-        return;
-    }
-    let x_size = Lane4::splat_f32(ws.size() as f32);
-    let y_size = Lane4::splat_f32(wt.size() as f32);
     let limit = Lane4::splat_f32(1e9);
     let byte_mask = i32x4_splat(0xff);
     let scale = Lane4::splat_f32(INV_255);
+    let pot_repeat = match (ws, wt) {
+        (FastWrap::PotRepeat(xm), FastWrap::PotRepeat(ym)) => {
+            Some((i32x4_splat(xm), i32x4_splat(ym)))
+        }
+        _ => None,
+    };
+    let x_size = Lane4::splat_f32(ws.size() as f32);
+    let y_size = Lane4::splat_f32(wt.size() as f32);
     for q in 0..4 {
         if qm & (1 << q) == 0 {
             continue;
@@ -944,20 +672,24 @@ fn sample_u8_nearest_pot_outline_impl(
             sample_u8_nearest_4quads_short(pixels, w, h, ws.axis(), wt.axis(), u, v, qm, out);
             return;
         }
-        let xs = nearest_axis_fast(ws, x);
-        let ys = nearest_axis_fast(wt, y);
-        let offsets = nearest_offsets(xs, ys, shift, mask);
-        let words = [
-            u32::from_le_bytes(pix[offsets[0]]),
-            u32::from_le_bytes(pix[offsets[1]]),
-            u32::from_le_bytes(pix[offsets[2]]),
-            u32::from_le_bytes(pix[offsets[3]]),
-        ];
-        write_quad_into(out, q, rgba8_words_to_f32_mask(words, byte_mask, scale));
+        let offsets = match pot_repeat {
+            Some((xm_v, ym_v)) => {
+                let xs = v128_and(crate::math::trunc_i32_bounded_v128(x.0), xm_v);
+                let ys = v128_and(crate::math::trunc_i32_bounded_v128(y.0), ym_v);
+                tap_array(v128_or(i32x4_shl(ys, shift), xs)).map(|i| i & mask)
+            }
+            None => nearest_offsets(
+                nearest_axis_fast(ws, x),
+                nearest_axis_fast(wt, y),
+                shift,
+                mask,
+            ),
+        };
+        write_nearest_quad(out, q, pix, offsets, byte_mask, scale);
     }
 }
 
-/// Cold per-quad fallback that writes the color into `out` instead of returning an array.
+/// Cold per-quad fallback that writes the color into out instead of returning an array.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
