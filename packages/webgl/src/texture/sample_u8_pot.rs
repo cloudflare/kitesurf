@@ -637,8 +637,8 @@ fn blend_shifted_weighted_into(
     x1: v128,
     wx: Weight4,
     wy: Weight4,
+    scale: Lane4,
 ) {
-    let scale = Lane4::splat_f32(INV_255_65536);
     let (p00, p10, p01, p11) = masked_taps_shifted(pixels, mask, row0, row1, x0, x1);
     let px = bilerp_rgba8_quad(p00, p10, p01, p11, wx, wy);
     out[0].0[q] = px[0].mul(scale);
@@ -662,8 +662,8 @@ pub(super) fn blend_quad_masked_shifted_into(
     y: QuadAxis,
     weight_scale: Lane4,
     weight_half: Lane4,
+    scale: Lane4,
 ) {
-    let scale = Lane4::splat_f32(INV_255_65536);
     let (wx, wy) = (
         fixed_weights4_pre(x.2, weight_scale, weight_half),
         fixed_weights4_pre(y.2, weight_scale, weight_half),
@@ -776,11 +776,14 @@ pub(super) fn sample_u8_linear_pot_4quads_plain_scaled<const XR: bool, const YR:
     qm: u8,
     out: &mut [Lane16; 4],
 ) -> bool {
-    if pix.is_empty() {
+    // A power-of-two length proves `(index & mask) < pix.len()` for every texel
+    // gather, so LLVM drops the bounds checks and their spill burst. Empty declines.
+    if !pix.len().is_power_of_two() {
         return false;
     }
     let mask = pix.len() - 1;
     let one = i32x4_splat(1);
+    let scale = Lane4::splat_f32(INV_255_65536);
     // POT axes have `x_hi == w - 1` with `w` a power of two, so the row stride is
     // `1 << w_shift`. Hoisting that shift out of the quad loop replaces two vector
     // multiplies per quad with single-lane shifts, bit for bit.
@@ -813,6 +816,7 @@ pub(super) fn sample_u8_linear_pot_4quads_plain_scaled<const XR: bool, const YR:
             y_axis,
             weight_scale,
             weight_half,
+            scale,
         );
     }
     true
@@ -838,7 +842,7 @@ pub(super) fn sample_u8_linear_pot_rows_scaled<const XR: bool, const YR: bool>(
     qm: u8,
     out: &mut [Lane16; 4],
 ) -> bool {
-    if pix.is_empty() {
+    if !pix.len().is_power_of_two() {
         return false;
     }
     if qm & 0xF == 0 {
@@ -846,6 +850,7 @@ pub(super) fn sample_u8_linear_pot_rows_scaled<const XR: bool, const YR: bool>(
     }
     let mask = pix.len() - 1;
     let one = i32x4_splat(1);
+    let scale = Lane4::splat_f32(INV_255_65536);
     let y = v.0[0].mul_add(y_size, neg_half);
     let fly = y.floor();
     if !fly.abs().lt(limit).mask_all() {
@@ -866,7 +871,7 @@ pub(super) fn sample_u8_linear_pot_rows_scaled<const XR: bool, const YR: bool>(
         }
         let (x0, x1) = pot_axis_plain_pre::<XR>(flx, x_hi, one);
         let wx = fixed_weights4_pre(x.sub(flx), weight_scale, weight_half);
-        blend_shifted_weighted_into(out, q, pix, mask, row0, row1, x0, x1, wx, wy);
+        blend_shifted_weighted_into(out, q, pix, mask, row0, row1, x0, x1, wx, wy, scale);
     }
     true
 }
