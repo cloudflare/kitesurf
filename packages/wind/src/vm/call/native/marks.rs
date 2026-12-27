@@ -15,10 +15,11 @@ use super::Shortcut;
 pub(super) enum Owner {
     Object(&'static str),
     Prototype(&'static str),
+    TypedArrayProto,
 }
 
 #[rustfmt::skip]
-pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 20] = [
+pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 21] = [
     (
         Owner::Prototype("Function"),
         &[("call", Shortcut::FORWARD), ("apply", Shortcut::FORWARD)],
@@ -122,7 +123,36 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 20] = [
         Owner::Prototype("WeakSet"),
         &[("has", Shortcut::WEAK_SET_HAS), ("add", Shortcut::WEAK_SET_ADD)],
     ),
-    (Owner::Prototype("DataView"), &[("byteLength", Shortcut::DV_BYTE_LENGTH)]),
+    (
+        Owner::Prototype("DataView"),
+        &[
+            ("getFloat64", Shortcut::DV_GET_F64),
+            ("setFloat64", Shortcut::DV_SET_F64),
+            ("byteLength", Shortcut::DV_BYTE_LENGTH),
+            ("getInt8", Shortcut::DV_GET_INT8),
+            ("setInt8", Shortcut::DV_SET_8),
+            ("getUint8", Shortcut::DV_GET_UINT8),
+            ("setUint8", Shortcut::DV_SET_8),
+            ("getInt16", Shortcut::DV_GET_INT16),
+            ("setInt16", Shortcut::DV_SET_16),
+            ("getUint16", Shortcut::DV_GET_UINT16),
+            ("setUint16", Shortcut::DV_SET_16),
+            ("getInt32", Shortcut::DV_GET_INT32),
+            ("setInt32", Shortcut::DV_SET_32),
+            ("getUint32", Shortcut::DV_GET_UINT32),
+            ("setUint32", Shortcut::DV_SET_32),
+            ("getFloat32", Shortcut::DV_GET_F32),
+            ("setFloat32", Shortcut::DV_SET_F32),
+        ],
+    ),
+    (
+        Owner::TypedArrayProto,
+        &[
+            ("subarray", Shortcut::TA_SUBARRAY),
+            ("set", Shortcut::TA_SET),
+            ("fill", Shortcut::TA_FILL),
+        ],
+    ),
     (Owner::Object("Date"), &[("now", Shortcut::DATE_NOW)]),
     (
         Owner::Prototype("Date"),
@@ -176,5 +206,6 @@ fn find_owner(vm: &mut Vm, owner: Owner) -> Option<ObjectId> {
             let prototype = own_entry(vm, constructor, vm.atom_prototype)?;
             prototype.value.as_object()
         }
+        Owner::TypedArrayProto => vm.intrinsics.typed_array_proto,
     }
 }

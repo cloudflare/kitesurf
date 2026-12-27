@@ -35,6 +35,8 @@ impl Shortcut {
     pub(in crate::vm::call) const NEXT: Self = Self(31);
     /// Getter-only tags used by the property IC; the call path always falls through to the
     /// NativeFn implementation.
+    pub(in crate::vm::call) const DV_GET_F64: Self = Self(36);
+    pub(in crate::vm::call) const DV_SET_F64: Self = Self(37);
     pub(in crate::vm::call) const DV_BYTE_LENGTH: Self = Self(54);
     pub(in crate::vm::call) const AB_BYTE_LENGTH: Self = Self(55);
     pub(in crate::vm::call) const MAP_SIZE: Self = Self(56);
@@ -42,6 +44,20 @@ impl Shortcut {
     pub(in crate::vm::call) const PROMISE_THEN: Self = Self(84);
     pub(in crate::vm::call) const PROMISE_CATCH: Self = Self(85);
     pub(in crate::vm::call) const PROMISE_RESOLVE: Self = Self(86);
+    pub(in crate::vm::call) const TA_SUBARRAY: Self = Self(0x118);
+    pub(in crate::vm::call) const TA_SET: Self = Self(0x119);
+    pub(in crate::vm::call) const TA_FILL: Self = Self(0x11A);
+    pub(in crate::vm::call) const DV_GET_INT8: Self = Self(0x11B);
+    pub(in crate::vm::call) const DV_GET_UINT8: Self = Self(0x11C);
+    pub(in crate::vm::call) const DV_SET_8: Self = Self(0x11D);
+    pub(in crate::vm::call) const DV_GET_INT16: Self = Self(0x11E);
+    pub(in crate::vm::call) const DV_GET_UINT16: Self = Self(0x11F);
+    pub(in crate::vm::call) const DV_SET_16: Self = Self(0x120);
+    pub(in crate::vm::call) const DV_GET_INT32: Self = Self(0x121);
+    pub(in crate::vm::call) const DV_GET_UINT32: Self = Self(0x122);
+    pub(in crate::vm::call) const DV_SET_32: Self = Self(0x123);
+    pub(in crate::vm::call) const DV_GET_F32: Self = Self(0x124);
+    pub(in crate::vm::call) const DV_SET_F32: Self = Self(0x125);
 
     /// Pure leaf shortcuts answered by `run_leaf`.
     pub(in crate::vm::call) const FLOOR: Self = Self(0x80);

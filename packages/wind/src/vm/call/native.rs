@@ -19,9 +19,6 @@ use super::{CallSite, ERR_NATIVE_MISSING, fail_call, fail_kind, read_call_args, 
 mod tests;
 #[cfg(test)]
 mod object_string_tests;
-#[cfg(test)]
-#[path = "native/typed_array_tests.rs"]
-mod typed_array_tests;
 #[macro_use]
 mod shortcut;
 pub(super) use shortcut::Shortcut;
@@ -411,6 +408,7 @@ fn payload_of(vm: &Vm, this: Value, kind: ObjectKind) -> Option<u32> {
 
 mod data_view;
 mod date_string;
+mod typed_array;
 mod hot;
 mod marks;
 pub(crate) use date_string::{native_getter_magic, raise_regexp_error, run_fast_getter};

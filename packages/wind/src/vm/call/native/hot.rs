@@ -721,6 +721,26 @@ fn run_structural(
             second,
         );
     }
+    if shortcut.0 >= Shortcut::TA_SUBARRAY.0 && shortcut.0 <= Shortcut::DV_SET_F32.0 {
+        return super::typed_array::dispatch_view(
+            vm, shortcut, arg_window, argc, this, first, second,
+        )
+        .to_bits();
+    }
+    if shortcut == Shortcut::DV_GET_F64 {
+        return super::data_view::dv_get_f64(vm, this, first, second, usize::from(argc)).to_bits();
+    }
+    if shortcut == Shortcut::DV_SET_F64 {
+        return super::data_view::dv_set_f64(
+            vm,
+            arg_window,
+            this,
+            first,
+            second,
+            usize::from(argc),
+        )
+        .to_bits();
+    }
     Value::EMPTY.to_bits()
 }
 
