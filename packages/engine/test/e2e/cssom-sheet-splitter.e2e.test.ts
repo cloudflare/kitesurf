@@ -929,11 +929,10 @@ test("a comment after a hex escape at the end of a name keeps it", async ({ brow
   }
 }, 60_000);
 
-// A comment is a token boundary: `all/**/and` is not `alland`, `#u1/**/span` is not `#u1span`
-// (and is invalid), `onl\79 /**/all` is `only all`, `@media/**/all` is `@media all`, and
-// `rgb/**/(` is no function. Around a number it splits values: `1/**/.5em`, `1./**/5em` and
-// `50/**/%` are invalid, and `padding:0/**/.5em` is two lengths. `//**/*` opens no comment
-// that would take the rules after it. Checked in Chrome.
+// A comment is a token boundary, as in Chrome: `all/**/and`, `#u1/**/span`, `onl\79 /**/all`,
+// `@media/**/all` and `rgb/**/(` keep their tokens apart. Around a number it splits values
+// (`1/**/.5em`, `1./**/5em`, `50/**/%` are invalid; `padding:0/**/.5em` is two lengths), and
+// `//**/*` opens no comment that would take the rules after it.
 test("a comment keeps the tokens on each side apart", async ({ page }) => {
   await setContent(
     page,
