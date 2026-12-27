@@ -31,16 +31,14 @@ pub(crate) mod scope;
 mod segment;
 pub(crate) mod spill;
 mod stmt;
-mod swap;
+pub(crate) mod swap;
 mod tail_loop;
 mod verify;
 #[cfg(test)]
 mod tests;
 
 pub use emit::verify_chunk;
-pub use swap::{
-    crc32, deserialize_chunk, evict_chunk, evict_chunk_round, restore_chunk, serialize_chunk,
-};
+pub use swap::{deserialize_chunk, evict_chunk, evict_chunk_round, restore_chunk, serialize_chunk};
 pub(crate) use verify::{instruction_words, jump_target};
 
 use crate::atom::AtomTable;

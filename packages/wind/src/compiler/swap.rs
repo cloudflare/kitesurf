@@ -6,31 +6,18 @@
 
 use crate::atom::Atom;
 use crate::compiler::bytecode::*;
+use crate::compiler::instruction_words;
 use crate::compiler::verify_chunk;
 use crate::error::{ErrorKind, JsError};
 use crate::host::CodeStore;
 use crate::value::{ChunkId, ShapeId, Value};
-use crate::vm::CallFrame;
+use crate::vm::{CallFrame, GlobalBinding};
 
 const MAGIC: &[u8; 4] = b"KSJB";
-pub(crate) const SWAP_VERSION: u16 = 25;
+pub(crate) const SWAP_VERSION: u16 = 26;
 
 fn corrupt(message: impl Into<String>) -> JsError {
     JsError::new(ErrorKind::InternalError, message)
-}
-
-/// CRC-32 (IEEE 802.3, reflected polynomial `0xEDB88320`).
-#[optimize(size)]
-pub fn crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320u32 & mask);
-        }
-    }
-    !crc
 }
 
 struct Writer {
@@ -143,38 +130,56 @@ fn read_vec<T>(
 }
 
 #[optimize(size)]
-fn write_body(body: &ChunkBody, w: &mut Writer) {
+fn write_body(body: &ChunkBody, w: &mut Writer, stored: bool, globals: Option<&[GlobalBinding]>) {
     w.u32(body.name.0);
     w.u32(body.inferred_name.0);
     w.u16(body.flags.0);
     w.u16(body.param_count);
     w.u16(body.length);
     w.u16(body.max_regs);
-    w.list(&body.code, |w, word| w.u32(*word));
+    if stored {
+        write_stored_code(body, w, globals);
+    } else {
+        w.list(&body.code, |w, word| w.u32(*word));
+    }
     w.list(&body.consts, |w, value| w.u64(value.to_bits()));
     w.list(body.atoms(), |w, atom| w.u32(atom.0));
     w.list(&body.ic_atoms, |w, atom| w.u32(atom.0));
-    w.list(&body.ics, |w, ic| {
-        w.u32(ic.atom.0);
-        w.u32(ic.shape.0);
-        w.u32(ic.slot_or_pic());
-        w.u32(ic.aux());
-    });
-    w.list(&body.pics, |w, pic| {
-        w.u8(pic.len() as u8);
-        for index in 0..8 {
-            let entry = pic.entry(index);
-            if entry.is_empty() {
-                w.u32(0);
-                w.u32(0);
-                w.u32(0);
-            } else {
-                w.u32(entry.shape().0);
-                w.u32(entry.slot_or_target);
-                w.u32(entry.aux());
+    if stored {
+        w.list(&body.ics, |w, ic| {
+            let cache = InlineCache::new(ic.atom);
+            w.u32(cache.atom.0);
+            w.u32(cache.shape.0);
+            w.u32(cache.slot_or_pic());
+            w.u32(cache.aux());
+        });
+    } else {
+        w.list(&body.ics, |w, ic| {
+            w.u32(ic.atom.0);
+            w.u32(ic.shape.0);
+            w.u32(ic.slot_or_pic());
+            w.u32(ic.aux());
+        });
+    }
+    if stored {
+        w.u32(0);
+    } else {
+        w.list(&body.pics, |w, pic| {
+            w.u8(pic.len() as u8);
+            for index in 0..8 {
+                let entry = pic.entry(index);
+                if entry.is_empty() {
+                    w.u32(0);
+                    w.u32(0);
+                    w.u32(0);
+                } else {
+                    w.u32(entry.shape().0);
+                    w.u32(entry.slot_or_target);
+                    w.u32(entry.aux());
+                }
             }
-        }
-    });
+        });
+    }
     w.list(&body.upvalues, |w, up| {
         w.u8(u8::from(up.is_local));
         w.u16(up.index);
@@ -195,6 +200,42 @@ fn write_body(body: &ChunkBody, w: &mut Writer) {
     w.u32(body.body_start());
     w.u8(body.expected_slots);
     w.u8(body.ctor_samples);
+}
+
+#[optimize(size)]
+fn write_stored_code(body: &ChunkBody, w: &mut Writer, globals: Option<&[GlobalBinding]>) {
+    let Some(globals) = globals else {
+        w.list(&body.code, |w, word| w.u32(*word));
+        return;
+    };
+    w.u32(body.code.len() as u32);
+    let mut pc = 0;
+    while pc < body.code.len() {
+        let word = body.code[pc];
+        let words = instruction_words(word);
+        w.u32(stored_word(body, word, globals));
+        for extra in 1..words {
+            if let Some(&tail) = body.code.get(pc + extra) {
+                w.u32(tail);
+            }
+        }
+        pc += words;
+    }
+}
+
+/// The word that name_globals leaves for word, without mutating body.
+pub(crate) fn stored_word(body: &ChunkBody, word: u32, globals: &[GlobalBinding]) -> u32 {
+    let (op, reg) = (decode_op(word), decode_a(word));
+    if op == Opcode::SetGlobalSlot {
+        encode_abx(Opcode::Ext, ExtOp::SetGlobalIc as u8, u16::from(reg))
+    } else if op == Opcode::GetGlobalSlot {
+        let name = globals.get(usize::from(decode_bx(word))).map(|b| b.atom);
+        let index = body.atoms().iter().position(|&atom| Some(atom) == name);
+        let index = index.and_then(|index| u16::try_from(index).ok());
+        encode_abx(Opcode::GetGlobalIc, reg, index.unwrap_or_default())
+    } else {
+        word
+    }
 }
 
 #[optimize(size)]
@@ -389,19 +430,28 @@ fn write_spans(spans: &SpanTable, index: &[Checkpoint], w: &mut Writer) {
     });
 }
 
-/// Serializes `body` deterministically with header, length, and trailing CRC-32.
+/// Serializes `body` deterministically with header and length.
 #[optimize(size)]
 pub fn serialize_chunk(body: &ChunkBody) -> Vec<u8> {
+    serialize(body, false, None)
+}
+
+/// Serializes `body` as stored code with cleared caches and optionally named globals.
+#[optimize(size)]
+fn serialize_store(body: &ChunkBody, globals: Option<&[GlobalBinding]>) -> Vec<u8> {
+    serialize(body, true, globals)
+}
+
+#[optimize(size)]
+fn serialize(body: &ChunkBody, stored: bool, globals: Option<&[GlobalBinding]>) -> Vec<u8> {
     let mut payload = Writer::new(1024);
-    write_body(body, &mut payload);
+    write_body(body, &mut payload, stored, globals);
     let payload_bytes = payload.out;
-    let checksum = crc32(&payload_bytes);
-    let mut out = Writer::new(payload_bytes.len() + 16);
+    let mut out = Writer::new(payload_bytes.len() + 10);
     out.slice(MAGIC);
     out.u16(SWAP_VERSION);
     out.u32(payload_bytes.len() as u32);
     out.slice(&payload_bytes);
-    out.u32(checksum);
     out.out
 }
 
@@ -533,10 +583,10 @@ fn read_spans(r: &mut Reader<'_>) -> Result<(SpanTable, Box<[Checkpoint]>), JsEr
     ))
 }
 
-/// Deserializes a chunk serialized by [`serialize_chunk`], validating CRC and bounds.
+/// Deserializes a chunk serialized by [`serialize_chunk`], validating header and bounds.
 #[optimize(size)]
 pub fn deserialize_chunk(bytes: &[u8]) -> Result<ChunkBody, JsError> {
-    if bytes.len() < 14 {
+    if bytes.len() < 10 {
         return Err(corrupt("swapped chunk is shorter than header"));
     }
     let mut r = Reader::new(bytes);
@@ -552,22 +602,13 @@ pub fn deserialize_chunk(bytes: &[u8]) -> Result<ChunkBody, JsError> {
     let payload_end = payload_start
         .checked_add(payload_len)
         .ok_or_else(|| corrupt("swapped chunk length overflow"))?;
-    let total = payload_end
-        .checked_add(4)
-        .ok_or_else(|| corrupt("swapped chunk payload overflow"))?;
-    if total > bytes.len() {
+    if payload_end > bytes.len() {
         return Err(corrupt("truncated swapped chunk payload"));
     }
-    let payload = &bytes[payload_start..payload_end];
-    let mut tail = Reader::new(&bytes[payload_end..]);
-    let stored_crc = tail.u32()?;
-    if crc32(payload) != stored_crc {
-        return Err(corrupt("swapped chunk CRC mismatch"));
-    }
-    if total != bytes.len() {
+    if payload_end != bytes.len() {
         return Err(corrupt("trailing bytes after swapped chunk"));
     }
-    read_body(payload)
+    read_body(&bytes[payload_start..payload_end])
 }
 
 /// Evicts a resident chunk into `store` when it is large enough and none of `frames` runs it.
@@ -578,6 +619,18 @@ pub fn evict_chunk(
     frames: &[CallFrame],
     id: ChunkId,
     store: &dyn CodeStore,
+) -> Result<bool, JsError> {
+    evict_chunk_named(chunks, frames, id, store, None)
+}
+
+/// Evicts a resident chunk, naming globals in the stored bytes when `globals` is given.
+#[optimize(size)]
+pub(crate) fn evict_chunk_named(
+    chunks: &mut ChunkArena,
+    frames: &[CallFrame],
+    id: ChunkId,
+    store: &dyn CodeStore,
+    globals: Option<&[GlobalBinding]>,
 ) -> Result<bool, JsError> {
     chunks.drop_unwanted(store);
     let source_id = chunks
@@ -600,20 +653,18 @@ pub fn evict_chunk(
     {
         return Ok(false);
     }
-    clear_swap_caches(body);
-    let bytes = serialize_chunk(body);
+    let bytes = serialize_store(body, globals);
     if bytes.len() < store.min_bytes() {
         return Ok(false);
     }
     let Some(key) = store.put(&bytes) else {
         return Ok(false);
     };
-    let checksum = crc32(&bytes);
+    clear_swap_caches(body);
     let byte_len = bytes.len() as u32;
     chunk.storage = ChunkStorage::Swapped(Box::new(SwappedChunk {
         key: u64::from(key),
         byte_len,
-        crc32: checksum,
         roots: body
             .consts
             .iter()
@@ -703,19 +754,15 @@ pub fn restore_chunk(
     store: &dyn CodeStore,
 ) -> Result<(), JsError> {
     chunks.drop_unwanted(store);
-    let (key, byte_len, expected_crc, roots, source_id) = {
+    let (key, byte_len, roots, source_id) = {
         let Some(chunk) = chunks.get_mut(id) else {
             return Err(corrupt("unknown chunk id for restore"));
         };
         match &chunk.storage {
             ChunkStorage::Resident(_) => return Ok(()),
-            ChunkStorage::Swapped(meta) => (
-                meta.key,
-                meta.byte_len,
-                meta.crc32,
-                meta.roots.to_vec(),
-                meta.source_id,
-            ),
+            ChunkStorage::Swapped(meta) => {
+                (meta.key, meta.byte_len, meta.roots.to_vec(), meta.source_id)
+            }
             ChunkStorage::Lazy(_) => return Err(corrupt("chunk is lazy")),
             ChunkStorage::Freed(_) => return Err(corrupt("the chunk was freed")),
         }
@@ -724,9 +771,6 @@ pub fn restore_chunk(
     let mut bytes = Vec::with_capacity(byte_len as usize);
     if !store.read(key32, 0, byte_len as usize, &mut bytes) || bytes.len() != byte_len as usize {
         return Err(corrupt("missing swapped chunk bytes"));
-    }
-    if crc32(&bytes) != expected_crc {
-        return Err(corrupt("swapped chunk CRC corruption"));
     }
     let body = deserialize_chunk(&bytes)?;
     verify_chunk(&body).map_err(|_| corrupt("swapped chunk failed verification"))?;
@@ -759,6 +803,63 @@ pub fn evict_chunk_round(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct RefuseStore {
+        min: usize,
+        put_ok: bool,
+    }
+
+    impl CodeStore for RefuseStore {
+        fn min_bytes(&self) -> usize {
+            self.min
+        }
+
+        fn put(&self, _bytes: &[u8]) -> Option<u32> {
+            self.put_ok.then_some(1)
+        }
+
+        fn read(&self, _key: u32, _offset: usize, _len: usize, _out: &mut Vec<u8>) -> bool {
+            false
+        }
+
+        fn release(&self, _key: u32, _len: usize) {}
+    }
+
+    fn cached_chunk(chunks: &mut ChunkArena) -> ChunkId {
+        let mut pic = PicTable::default();
+        pic.set_entry(0, PicEntry::new(ShapeId(7), 9, 0));
+        let mut body = ChunkBody::default();
+        body.code = Box::from([encode_abx(Opcode::Return, 0, 0)]);
+        body.ics = Box::from([InlineCache::with_fields(Atom(1), ShapeId(7), 3, 0)]);
+        body.ic_atoms = Box::from([Atom(1)]);
+        body.pics = Box::from([pic]);
+        chunks.push(body)
+    }
+
+    #[test]
+    fn refused_eviction_keeps_inline_caches() {
+        let mut chunks = ChunkArena::new();
+        let id = cached_chunk(&mut chunks);
+        let below = RefuseStore {
+            min: usize::MAX,
+            put_ok: true,
+        };
+        assert!(!evict_chunk(&mut chunks, &[], id, &below).expect("refused below min"));
+        let full = RefuseStore {
+            min: 0,
+            put_ok: false,
+        };
+        assert!(!evict_chunk(&mut chunks, &[], id, &full).expect("refused by put"));
+        let body = chunks
+            .get(id)
+            .and_then(Chunk::as_resident)
+            .expect("still resident");
+        assert_eq!(body.ics[0].shape, ShapeId(7));
+        assert_eq!(body.ics[0].slot_or_pic(), 3);
+        assert_eq!(body.pics.len(), 1);
+        assert_eq!(body.pics[0].entry(0).shape(), ShapeId(7));
+        assert_eq!(body.pics[0].entry(0).slot_or_target, 9);
+    }
 
     #[test]
     fn read_const_array_rejects_oversized_and_non_canonical_payloads() {

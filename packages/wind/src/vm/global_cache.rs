@@ -9,7 +9,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::{ChunkBody, ExtOp, Opcode, decode_a, decode_bx, decode_op, encode_abx};
+use crate::compiler::bytecode::{ChunkBody, Opcode, encode_abx};
 use crate::compiler::instruction_words;
 use crate::heap::{FLAG_IS_PROTO, ObjectKind};
 use crate::value::{ShapeId, Value};
@@ -380,17 +380,8 @@ pub(super) fn name_globals(body: &mut ChunkBody, globals: &[GlobalBinding]) {
     let mut pc = 0;
     while pc < body.code.len() {
         let word = body.code[pc];
-        let (op, reg) = (decode_op(word), decode_a(word));
-        if op == Opcode::SetGlobalSlot {
-            // Resolving the name left the second word alone, so that this can be undone and the
-            // general way can find the name.
-            body.code[pc] = encode_abx(Opcode::Ext, ExtOp::SetGlobalIc as u8, u16::from(reg));
-        } else if op == Opcode::GetGlobalSlot {
-            let name = globals.get(usize::from(decode_bx(word))).map(|b| b.atom);
-            let index = body.atoms().iter().position(|&atom| Some(atom) == name);
-            let index = index.and_then(|index| u16::try_from(index).ok());
-            body.code[pc] = encode_abx(Opcode::GetGlobalIc, reg, index.unwrap_or_default());
-        }
+        let named = crate::compiler::swap::stored_word(body, word, globals);
+        body.code[pc] = named;
         pc += instruction_words(word);
     }
 }

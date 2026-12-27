@@ -804,7 +804,6 @@ impl Default for ChunkBody {
 pub struct SwappedChunk {
     pub key: u64,
     pub byte_len: u32,
-    pub crc32: u32,
     // Swap bytes contain arena IDs, not copies of their referents. The collector and atom
     // reclaimer must see those IDs even when the store cannot restore the chunk yet.
     pub(crate) roots: Box<[Value]>,

@@ -13,7 +13,7 @@ use crate::atom::Atom;
 use crate::compiler::bytecode::{
     ChunkBody, ChunkStorage, Opcode, SpanTable, SwappedChunk, decode_op, encode_abx, encode_sjx,
 };
-use crate::compiler::{crc32, deserialize_chunk, restore_chunk, serialize_chunk, verify_chunk};
+use crate::compiler::{deserialize_chunk, restore_chunk, serialize_chunk, verify_chunk};
 use crate::error::{ErrorKind, JsError};
 use crate::host::CodeStore;
 use crate::value::{ChunkId, Value};
@@ -372,7 +372,6 @@ fn swapped_meta(bytes: &[u8], roots: Vec<Value>) -> SwappedChunk {
     SwappedChunk {
         key: 1,
         byte_len: bytes.len() as u32,
-        crc32: crc32(bytes),
         roots: roots.into_boxed_slice(),
         atoms: Vec::<Atom>::new().into_boxed_slice(),
         children: Vec::<ChunkId>::new().into_boxed_slice(),

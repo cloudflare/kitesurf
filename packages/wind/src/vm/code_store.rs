@@ -74,13 +74,15 @@ impl Vm {
             .ok_or_else(|| JsError::new(ErrorKind::InternalError, "chunk is not resident"))
     }
 
-    /// Evicts a chunk into `store`, turning its resolved globals back into names first.
+    /// Evicts a chunk into `store`, naming its resolved globals in the stored bytes.
     pub fn evict_chunk(&mut self, id: ChunkId, store: &dyn CodeStore) -> Result<bool, JsError> {
-        let globals = &self.globals;
-        if let Some(body) = self.chunks.get_mut(id).and_then(Chunk::as_resident_mut) {
-            super::global_cache::name_globals(body, globals);
-        }
-        crate::compiler::evict_chunk(&mut self.chunks, &self.frames, id, store)
+        crate::compiler::swap::evict_chunk_named(
+            &mut self.chunks,
+            &self.frames,
+            id,
+            store,
+            Some(&self.globals),
+        )
     }
 
     /// One pressure round's attempt to evict `id`, sparing chunks just restored.

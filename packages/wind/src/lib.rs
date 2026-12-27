@@ -14,6 +14,7 @@ mod browser_parity_tests;
 pub mod builtins;
 pub mod compiler;
 mod cold_sort;
+pub mod cold_store;
 #[cfg(test)]
 mod counters;
 pub mod error;
