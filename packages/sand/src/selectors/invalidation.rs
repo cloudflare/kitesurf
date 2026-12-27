@@ -185,18 +185,24 @@ impl RuleFeatureSet {
         for op in ops {
             match op {
                 SelectorOp::Combinator(comb) => relation = Relation::from_combinator(*comb),
-                SelectorOp::Class(name) => self.record(KeyKind::Class, name, relation, names),
-                SelectorOp::Id(name) => self.record(KeyKind::Id, name, relation, names),
-                SelectorOp::Attr(attr) => self.record(KeyKind::Attr, &attr.name, relation, names),
+                SelectorOp::Class(name) => {
+                    self.record(KeyKind::Class, &name[..], relation, names);
+                }
+                SelectorOp::Id(name) => self.record(KeyKind::Id, &name[..], relation, names),
+                SelectorOp::Attr(attr) => {
+                    self.record(KeyKind::Attr, &attr.name[..], relation, names);
+                }
                 SelectorOp::Is(list) | SelectorOp::Not(list) | SelectorOp::Has(list) => {
                     self.collect_list(list, relation, names);
                 }
-                SelectorOp::Pseudo(PseudoClass::Nth { of: Some(list), .. }) => {
-                    self.collect_list(list, relation, names);
+                SelectorOp::Pseudo(PseudoClass::Nth(nth)) => {
+                    if let Some(list) = &nth.of {
+                        self.collect_list(list.as_slice(), relation, names);
+                    }
                 }
                 SelectorOp::Pseudo(PseudoClass::Host(Some(list)))
                 | SelectorOp::Pseudo(PseudoClass::HostContext(list)) => {
-                    self.collect_list(list, relation, names);
+                    self.collect_list(list.as_slice(), relation, names);
                 }
                 _ => {}
             }
@@ -337,21 +343,23 @@ fn push_unique<'a>(out: &mut Vec<&'a str>, name: &'a str) {
 fn collect_selector_names<'a>(ops: &'a [SelectorOp], names: &mut FeatureNames<'a>) {
     for op in ops {
         match op {
-            SelectorOp::Class(name) => push_unique(&mut names.classes, name),
-            SelectorOp::Id(name) => push_unique(&mut names.ids, name),
-            SelectorOp::Attr(attr) => push_unique(&mut names.attrs, &attr.name),
+            SelectorOp::Class(name) => push_unique(&mut names.classes, &name[..]),
+            SelectorOp::Id(name) => push_unique(&mut names.ids, &name[..]),
+            SelectorOp::Attr(attr) => push_unique(&mut names.attrs, &attr.name[..]),
             SelectorOp::Tag { name, .. } if !name.is_empty() => {
-                push_unique(&mut names.tags, name);
+                push_unique(&mut names.tags, &name[..]);
             }
             SelectorOp::Is(list) | SelectorOp::Not(list) | SelectorOp::Has(list) => {
                 collect_list_names(list, names);
             }
-            SelectorOp::Pseudo(PseudoClass::Nth { of: Some(list), .. }) => {
-                collect_list_names(list, names);
+            SelectorOp::Pseudo(PseudoClass::Nth(nth)) => {
+                if let Some(list) = &nth.of {
+                    collect_list_names(list.as_slice(), names);
+                }
             }
             SelectorOp::Pseudo(PseudoClass::Host(Some(list)))
             | SelectorOp::Pseudo(PseudoClass::HostContext(list)) => {
-                collect_list_names(list, names);
+                collect_list_names(list.as_slice(), names);
             }
             _ => {}
         }

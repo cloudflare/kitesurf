@@ -3359,11 +3359,12 @@ fn ops_use_scope(ops: &[SelectorOp]) -> bool {
         SelectorOp::Is(list) | SelectorOp::Not(list) | SelectorOp::Has(list) => {
             selectors_use_scope(list)
         }
-        SelectorOp::Pseudo(
-            PseudoClass::Host(Some(list))
-            | PseudoClass::HostContext(list)
-            | PseudoClass::Nth { of: Some(list), .. },
-        ) => selectors_use_scope(list),
+        SelectorOp::Pseudo(PseudoClass::Host(Some(list)))
+        | SelectorOp::Pseudo(PseudoClass::HostContext(list)) => selectors_use_scope(list),
+        SelectorOp::Pseudo(PseudoClass::Nth(nth)) => nth
+            .of
+            .as_deref()
+            .is_some_and(|list| selectors_use_scope(list)),
         _ => false,
     })
 }

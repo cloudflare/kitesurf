@@ -442,19 +442,17 @@ fn match_op<D: DomView>(
         }
         SelectorOp::Class(class) => dom.has_class(node, class, dom.is_quirks_mode()),
         SelectorOp::Attr(attr) => match_attr(dom, node, attr),
-        SelectorOp::Pseudo(PseudoClass::Lang(lang)) => match_lang(dom, node, lang, cache),
-        SelectorOp::Pseudo(PseudoClass::Nth {
-            kind,
-            anb,
-            of: None,
-        }) => anb.matches(nth_position(dom, node, *kind, cache)),
+        SelectorOp::Pseudo(PseudoClass::Lang(lang)) => match_lang(dom, node, lang.as_str(), cache),
+        SelectorOp::Pseudo(PseudoClass::Nth(nth)) if nth.of.is_none() => {
+            nth.anb.matches(nth_position(dom, node, nth.kind, cache))
+        }
         SelectorOp::Pseudo(pseudo) => match_pseudo(dom, node, pseudo, ctx, cache),
         SelectorOp::Part(part) => match_part(dom, node, part),
-        SelectorOp::Is(list) => match list.as_slice() {
+        SelectorOp::Is(list) => match &list[..] {
             [one] => match_single_branch(dom, node, one, ctx, cache),
             _ => matches_any(dom, node, list, ctx, cache.as_deref_mut()),
         },
-        SelectorOp::Not(list) => match list.as_slice() {
+        SelectorOp::Not(list) => match &list[..] {
             [one] => {
                 !(passes_doc_presence(one, ctx) && match_single_branch(dom, node, one, ctx, cache))
             }
@@ -667,21 +665,31 @@ fn match_pseudo<D: DomView>(
         PseudoClass::Scope => ctx
             .scope_root
             .map_or_else(|| is_root(dom, node), |scope| scope == node),
-        PseudoClass::Host(list) => {
-            match_host(dom, node, list.as_deref(), ctx, cache.as_deref_mut())
-        }
+        PseudoClass::Host(list) => match_host(
+            dom,
+            node,
+            list.as_deref().map(SelectorSlice::as_slice),
+            ctx,
+            cache.as_deref_mut(),
+        ),
         PseudoClass::HostContext(list) => {
-            host_context_matches(dom, node, list, ctx, cache.as_deref_mut())
+            host_context_matches(dom, node, list.as_slice(), ctx, cache.as_deref_mut())
         }
         PseudoClass::State(state) => dom.element_state(node).contains(*state),
         PseudoClass::AnyLink => {
             let mask = ElementState::LINK.0 | ElementState::VISITED.0;
             (dom.element_state(node).0 & mask) != 0
         }
-        PseudoClass::Lang(lang) => match_lang(dom, node, lang, cache),
-        PseudoClass::Nth { kind, anb, of } => {
-            match_nth(dom, node, *kind, *anb, of.as_deref(), ctx, cache)
-        }
+        PseudoClass::Lang(lang) => match_lang(dom, node, lang.as_str(), cache),
+        PseudoClass::Nth(nth) => match_nth(
+            dom,
+            node,
+            nth.kind,
+            nth.anb,
+            nth.of.as_deref().map(SelectorSlice::as_slice),
+            ctx,
+            cache,
+        ),
     }
 }
 
@@ -1054,10 +1062,11 @@ pub(crate) fn eval_attr_matcher(
 
 #[inline(never)]
 fn match_attr<D: DomView>(dom: &D, node: NodeId, attr: &AttrSelector) -> bool {
-    let Some(actual) = dom.attr_value(node, attr.name.as_str()) else {
+    let Some(actual) = dom.attr_value(node, &attr.name[..]) else {
         return false;
     };
-    eval_attr_matcher(attr.op, attr.value.as_str(), attr.case_insensitive, actual)
+    let expected = attr.value.as_deref().unwrap_or("");
+    eval_attr_matcher(attr.op, expected, attr.case_insensitive, actual)
 }
 
 #[cfg(test)]
@@ -1437,7 +1446,7 @@ mod tests {
             .ops
             .iter()
             .find_map(|op| match op {
-                SelectorOp::Has(list) => Some(list.as_slice()),
+                SelectorOp::Has(list) => Some(&list[..]),
                 _ => None,
             })
             .expect("has list");

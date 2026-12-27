@@ -952,16 +952,26 @@ fn collect_broad_list(set: &mut RuleFeatureSet, list: &SelectorList) {
 fn collect_nested_broad_features(set: &mut RuleFeatureSet, ops: &[SelectorOp]) {
     for op in ops {
         match op {
-            SelectorOp::Has(list)
-            | SelectorOp::Pseudo(PseudoClass::Host(Some(list)))
-            | SelectorOp::Pseudo(PseudoClass::HostContext(list))
-            | SelectorOp::Pseudo(PseudoClass::Nth { of: Some(list), .. }) => {
-                for selector in list {
+            SelectorOp::Has(list) => {
+                for selector in list.iter() {
                     collect_broad_selector(set, selector);
                 }
             }
+            SelectorOp::Pseudo(PseudoClass::Host(Some(list)))
+            | SelectorOp::Pseudo(PseudoClass::HostContext(list)) => {
+                for selector in list.iter() {
+                    collect_broad_selector(set, selector);
+                }
+            }
+            SelectorOp::Pseudo(PseudoClass::Nth(nth)) => {
+                if let Some(list) = &nth.of {
+                    for selector in list.iter() {
+                        collect_broad_selector(set, selector);
+                    }
+                }
+            }
             SelectorOp::Is(list) | SelectorOp::Not(list) => {
-                for selector in list {
+                for selector in list.iter() {
                     collect_nested_broad_features(set, &selector.ops);
                 }
             }
@@ -2217,7 +2227,7 @@ impl Builder<'_> {
         };
         for selector in &list.selectors {
             let simple = selector.pseudo_element.is_none();
-            match selector.ops.as_slice() {
+            match &selector.ops[..] {
                 [SelectorOp::Class(class)] if simple => {
                     let atom = self.atoms.intern(class);
                     matcher.set_simple_atom(atom, SIMPLE_CLASS_FLAG);
@@ -2499,11 +2509,13 @@ impl Builder<'_> {
         for op in compound {
             match op {
                 SelectorOp::Id(_) => return,
-                SelectorOp::Attr(sel) if !is_class_or_style_attr(sel.name.as_str()) => {
-                    attr = attr.or(Some(sel.name.as_str()));
+                SelectorOp::Attr(sel) if !is_class_or_style_attr(&sel.name[..]) => {
+                    attr = attr.or(Some(&sel.name[..]));
                 }
-                SelectorOp::Class(name) => class = class.or(Some(name)),
-                SelectorOp::Tag { name, .. } if !name.is_empty() => tag = tag.or(Some(name)),
+                SelectorOp::Class(name) => class = class.or(Some(&name[..])),
+                SelectorOp::Tag { name, .. } if !name.is_empty() => {
+                    tag = tag.or(Some(&name[..]));
+                }
                 _ => {}
             }
         }
@@ -2574,15 +2586,15 @@ impl Builder<'_> {
         let mut tag = None;
         for op in ops {
             match op {
-                SelectorOp::Id(value) => id = id.or(Some(value.as_str())),
+                SelectorOp::Id(value) => id = id.or(Some(&value[..])),
                 SelectorOp::Class(value) => {
                     let freq = self.presence.map_or(0, |p| p.class_frequency(value));
                     if best_class.is_none_or(|(_, best)| freq < best) {
-                        best_class = Some((value.as_str(), freq));
+                        best_class = Some((&value[..], freq));
                     }
                 }
                 SelectorOp::Tag { name, .. } if !name.is_empty() => {
-                    tag = tag.or(Some(name.as_str()));
+                    tag = tag.or(Some(&name[..]));
                 }
                 _ => {}
             }
@@ -2653,16 +2665,22 @@ impl Builder<'_> {
                 SelectorOp::Pseudo(PseudoClass::Lang(_)) => {
                     self.index.has_lang_rules = true;
                 }
-                SelectorOp::Is(list)
-                | SelectorOp::Not(list)
-                | SelectorOp::Has(list)
-                | SelectorOp::Pseudo(
-                    PseudoClass::Host(Some(list))
-                    | PseudoClass::HostContext(list)
-                    | PseudoClass::Nth { of: Some(list), .. },
-                ) => {
-                    for branch in list {
+                SelectorOp::Is(list) | SelectorOp::Not(list) | SelectorOp::Has(list) => {
+                    for branch in list.iter() {
                         self.classify_attr_sharing(&branch.ops);
+                    }
+                }
+                SelectorOp::Pseudo(PseudoClass::Host(Some(list)))
+                | SelectorOp::Pseudo(PseudoClass::HostContext(list)) => {
+                    for branch in list.iter() {
+                        self.classify_attr_sharing(&branch.ops);
+                    }
+                }
+                SelectorOp::Pseudo(PseudoClass::Nth(nth)) => {
+                    if let Some(list) = &nth.of {
+                        for branch in list.iter() {
+                            self.classify_attr_sharing(&branch.ops);
+                        }
                     }
                 }
                 _ => {}
@@ -2672,13 +2690,14 @@ impl Builder<'_> {
 
     fn record_attr_sharing(&mut self, attr: &AttrSelector) {
         let atom = self.atoms.intern_ascii_lowercase(&attr.name);
+        let value = attr.value.as_deref().unwrap_or("");
         let known = &mut self.index.attr_predicates;
         let tests = self.index.attr_tests.entry(atom).or_default();
         let duplicate = tests.preds.iter().any(|&idx| {
             known.get(idx as usize).is_some_and(|pred| {
                 pred.op == attr.op
                     && pred.case_insensitive == attr.case_insensitive
-                    && pred.value == attr.value
+                    && pred.value == value
             })
         });
         if tests.by_value || duplicate {
@@ -2692,7 +2711,7 @@ impl Builder<'_> {
         known.push(AttrPredicate {
             attr: atom,
             op: attr.op,
-            value: attr.value.clone(),
+            value: value.to_owned(),
             case_insensitive: attr.case_insensitive,
         });
         self.index.attr_key_hashed = known.len() > 64;
@@ -2710,14 +2729,14 @@ impl Builder<'_> {
                 _ if in_ancestors => self.record_ancestor_op(op),
                 // A list on the element itself can still name ancestors: ":where(.a > .b)".
                 SelectorOp::Is(list) | SelectorOp::Not(list) => {
-                    for branch in list {
+                    for branch in list.iter() {
                         self.record_ancestor_keys(&branch.ops, false);
                     }
                 }
                 SelectorOp::Pseudo(
                     PseudoClass::Host(Some(list)) | PseudoClass::HostContext(list),
                 ) => {
-                    for branch in list {
+                    for branch in list.iter() {
                         self.record_ancestor_keys(&branch.ops, true);
                     }
                 }
@@ -2740,16 +2759,21 @@ impl Builder<'_> {
             | SelectorOp::Pseudo(
                 PseudoClass::State(_) | PseudoClass::AnyLink | PseudoClass::Lang(_),
             ) => self.index.has_ancestor_attr_or_state = true,
-            SelectorOp::Is(list)
-            | SelectorOp::Not(list)
-            | SelectorOp::Has(list)
-            | SelectorOp::Pseudo(
-                PseudoClass::Host(Some(list))
-                | PseudoClass::HostContext(list)
-                | PseudoClass::Nth { of: Some(list), .. },
-            ) => {
-                for branch in list {
+            SelectorOp::Is(list) | SelectorOp::Not(list) | SelectorOp::Has(list) => {
+                for branch in list.iter() {
                     self.record_ancestor_keys(&branch.ops, true);
+                }
+            }
+            SelectorOp::Pseudo(PseudoClass::Host(Some(list)) | PseudoClass::HostContext(list)) => {
+                for branch in list.iter() {
+                    self.record_ancestor_keys(&branch.ops, true);
+                }
+            }
+            SelectorOp::Pseudo(PseudoClass::Nth(nth)) => {
+                if let Some(list) = &nth.of {
+                    for branch in list.iter() {
+                        self.record_ancestor_keys(&branch.ops, true);
+                    }
                 }
             }
             _ => {}
@@ -2895,9 +2919,10 @@ fn selector_has_ancestor_mask(selector: &CompiledSelector) -> bool {
         SelectorOp::Is(list) | SelectorOp::Not(list) | SelectorOp::Has(list) => {
             list.iter().any(selector_has_ancestor_mask)
         }
-        SelectorOp::Pseudo(PseudoClass::Nth { of: Some(list), .. }) => {
-            list.iter().any(selector_has_ancestor_mask)
-        }
+        SelectorOp::Pseudo(PseudoClass::Nth(nth)) => nth
+            .of
+            .as_deref()
+            .is_some_and(|list| list.iter().any(selector_has_ancestor_mask)),
         SelectorOp::Pseudo(PseudoClass::Host(Some(list)))
         | SelectorOp::Pseudo(PseudoClass::HostContext(list)) => {
             list.iter().any(selector_has_ancestor_mask)
@@ -2948,7 +2973,7 @@ fn has_direct_scope(op: &SelectorOp) -> bool {
     match op {
         SelectorOp::Class(_) | SelectorOp::Id(_) => true,
         SelectorOp::Tag { name, .. } => !name.is_empty(),
-        SelectorOp::Attr(attr) => !is_class_or_style_attr(attr.name.as_str()),
+        SelectorOp::Attr(attr) => !is_class_or_style_attr(&attr.name[..]),
         SelectorOp::Pseudo(PseudoClass::Root) => true,
         _ => false,
     }
@@ -3049,11 +3074,9 @@ fn is_pos_only_pseudo(pseudo: &PseudoClass) -> bool {
         | PseudoClass::OnlyChild
         | PseudoClass::Empty
         | PseudoClass::Root => true,
-        PseudoClass::Nth {
-            kind,
-            anb,
-            of: None,
-        } => is_child_nth(kind) && anb.a == 0 && anb.b == 1,
+        PseudoClass::Nth(nth) => {
+            nth.of.is_none() && is_child_nth(&nth.kind) && nth.anb.a == 0 && nth.anb.b == 1
+        }
         _ => false,
     }
 }
@@ -3061,15 +3084,11 @@ fn is_pos_only_pseudo(pseudo: &PseudoClass) -> bool {
 fn is_hard_pseudo(pseudo: &PseudoClass) -> bool {
     match pseudo {
         PseudoClass::FirstOfType | PseudoClass::LastOfType | PseudoClass::OnlyOfType => true,
-        PseudoClass::Nth {
-            kind,
-            anb,
-            of: None,
-        } => {
-            let trivial = (anb.a == 0 && anb.b == 1) || (anb.a == 1 && anb.b <= 1);
-            !(is_child_nth(kind) && trivial)
+        PseudoClass::Nth(nth) if nth.of.is_some() => true,
+        PseudoClass::Nth(nth) => {
+            let trivial = (nth.anb.a == 0 && nth.anb.b == 1) || (nth.anb.a == 1 && nth.anb.b <= 1);
+            !(is_child_nth(&nth.kind) && trivial)
         }
-        PseudoClass::Nth { .. } => true,
         _ => false,
     }
 }
@@ -3299,7 +3318,7 @@ fn selector_is_trivial_single(selector: &CompiledSelector, ctx: &RuleCtx<'_>) ->
         && ctx.container_query.is_none();
     plain
         && matches!(
-            selector.ops.as_slice(),
+            &selector.ops[..],
             [SelectorOp::Class(_)]
                 | [SelectorOp::Id(_)]
                 | [SelectorOp::Universal]

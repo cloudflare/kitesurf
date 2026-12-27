@@ -452,9 +452,9 @@ pub enum NamespaceMatch {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AttrSelector {
-    pub name: String,
+    pub name: Box<str>,
     pub op: AttrOp,
-    pub value: String,
+    pub value: Option<Box<str>>,
     pub case_insensitive: bool,
 }
 
@@ -484,6 +484,47 @@ pub enum NthKind {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SelectorSlice(Box<[CompiledSelector]>);
+
+impl SelectorSlice {
+    pub(crate) fn from_vec(selectors: Vec<CompiledSelector>) -> Self {
+        Self(selectors.into_boxed_slice())
+    }
+
+    pub fn as_slice(&self) -> &[CompiledSelector] {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for SelectorSlice {
+    type Target = [CompiledSelector];
+
+    fn deref(&self) -> &[CompiledSelector] {
+        &self.0
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LangTag(Box<str>);
+
+impl LangTag {
+    pub(crate) fn new(tag: String) -> Self {
+        Self(tag.into_boxed_str())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NthSelector {
+    pub kind: NthKind,
+    pub anb: AnPlusB,
+    pub of: Option<Box<SelectorSlice>>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PseudoClass {
     Root,
     Empty,
@@ -494,54 +535,55 @@ pub enum PseudoClass {
     LastOfType,
     OnlyOfType,
     Scope,
-    Host(Option<Vec<CompiledSelector>>),
-    HostContext(Vec<CompiledSelector>),
+    Host(Option<Box<SelectorSlice>>),
+    HostContext(Box<SelectorSlice>),
     State(ElementState),
     AnyLink,
-    Lang(String),
-    Nth {
-        kind: NthKind,
-        anb: AnPlusB,
-        of: Option<Vec<CompiledSelector>>,
-    },
+    Lang(Box<LangTag>),
+    Nth(Box<NthSelector>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SelectorOp {
     Universal,
-    Tag { name: String, ns: NamespaceMatch },
-    Id(String),
-    Class(String),
-    Attr(AttrSelector),
+    Tag { name: Box<str>, ns: NamespaceMatch },
+    Id(Box<str>),
+    Class(Box<str>),
+    Attr(Box<AttrSelector>),
     Pseudo(PseudoClass),
-    Part(String),
-    Is(Vec<CompiledSelector>),
-    Not(Vec<CompiledSelector>),
-    Has(Vec<CompiledSelector>),
+    Part(Box<str>),
+    Is(Box<[CompiledSelector]>),
+    Not(Box<[CompiledSelector]>),
+    Has(Box<[CompiledSelector]>),
     Anchor,
     Combinator(Combinator),
 }
 
+const _: () = assert!(core::mem::size_of::<SelectorOp>() <= 24);
+const _: () = assert!(core::mem::size_of::<PseudoClass>() <= 16);
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CompiledSelector {
-    pub ops: Vec<SelectorOp>,
+    pub ops: Box<[SelectorOp]>,
+    pub ancestor_hash_mask: [u64; 2],
+    pub doc_bloom_mask: [u64; 2],
+    pub flags: SelectorFeatureFlags,
     pub specificity: Specificity,
     // Index into ops of the winning rightmost key, or u32::MAX for universal.
     rightmost_op: u32,
-    pub pseudo_element: Option<PseudoElement>,
-    pub ancestor_hash_mask: [u64; 2],
     pub required_states: ElementState,
-    pub doc_bloom_mask: [u64; 2],
-    pub flags: SelectorFeatureFlags,
+    pub pseudo_element: Option<PseudoElement>,
 }
 
 impl CompiledSelector {
     pub fn rightmost_key(&self) -> RightmostKeyRef<'_> {
         match self.ops.get(self.rightmost_op as usize) {
-            Some(SelectorOp::Id(id)) => RightmostKeyRef::Id(id),
-            Some(SelectorOp::Class(class)) => RightmostKeyRef::Class(class),
-            Some(SelectorOp::Attr(attr)) => RightmostKeyRef::Attr(&attr.name),
-            Some(SelectorOp::Tag { name, .. }) if !name.is_empty() => RightmostKeyRef::Tag(name),
+            Some(SelectorOp::Id(id)) => RightmostKeyRef::Id(&id[..]),
+            Some(SelectorOp::Class(class)) => RightmostKeyRef::Class(&class[..]),
+            Some(SelectorOp::Attr(attr)) => RightmostKeyRef::Attr(&attr.name[..]),
+            Some(SelectorOp::Tag { name, .. }) if !name.is_empty() => {
+                RightmostKeyRef::Tag(&name[..])
+            }
             _ => RightmostKeyRef::Universal,
         }
     }
@@ -550,8 +592,8 @@ impl CompiledSelector {
     pub fn extract_features(&self) -> InvalidationFeatures {
         let mut features = InvalidationFeatures::default();
         walk_nested_ops(&self.ops, &mut |op| match op {
-            SelectorOp::Id(id) => features.ids.push(id.clone()),
-            SelectorOp::Attr(attr) => features.attrs.push(attr.name.clone()),
+            SelectorOp::Id(id) => features.ids.push(id.to_string()),
+            SelectorOp::Attr(attr) => features.attrs.push(attr.name.to_string()),
             SelectorOp::Pseudo(PseudoClass::State(state)) => {
                 features.states = features.states.union(*state);
             }
@@ -559,7 +601,7 @@ impl CompiledSelector {
                 let link = ElementState::LINK.union(ElementState::VISITED);
                 features.states = features.states.union(link);
             }
-            SelectorOp::Pseudo(PseudoClass::Nth { .. }) => features.uses_structural = true,
+            SelectorOp::Pseudo(PseudoClass::Nth(_)) => features.uses_structural = true,
             SelectorOp::Pseudo(pseudo) if is_structural_pseudo(pseudo) => {
                 features.uses_structural = true;
             }
@@ -597,9 +639,9 @@ impl CompiledSelector {
 fn nested_selector_list(op: &SelectorOp) -> Option<&[CompiledSelector]> {
     match op {
         SelectorOp::Is(list) | SelectorOp::Not(list) | SelectorOp::Has(list) => Some(list),
-        SelectorOp::Pseudo(PseudoClass::Nth { of: Some(list), .. }) => Some(list),
+        SelectorOp::Pseudo(PseudoClass::Nth(nth)) => nth.of.as_deref().map(SelectorSlice::as_slice),
         SelectorOp::Pseudo(PseudoClass::Host(Some(list)))
-        | SelectorOp::Pseudo(PseudoClass::HostContext(list)) => Some(list),
+        | SelectorOp::Pseudo(PseudoClass::HostContext(list)) => Some(list.as_slice()),
         _ => None,
     }
 }
@@ -695,7 +737,7 @@ fn rarest_rightmost_class<'a>(ops: &'a [SelectorOp], presence: &DocPresence) -> 
                     freq < current_freq || (freq == current_freq && class.len() > current.len())
                 });
                 if better {
-                    best = Some((class.as_str(), freq));
+                    best = Some((&class[..], freq));
                 }
             }
             _ => {}
@@ -724,7 +766,7 @@ fn collect_rightmost_refs<'a>(
         out[0] = key;
         return 1;
     }
-    for op in &sel.ops {
+    for op in sel.ops.iter() {
         if matches!(op, SelectorOp::Combinator(_)) {
             break;
         }
@@ -933,10 +975,10 @@ mod rightmost_ref_tests {
         for input in [".a", "#id", "div", "[href]"] {
             let selector = parse_one(input);
             let op_str = selector.ops.iter().find_map(|op| match op {
-                SelectorOp::Id(value) => Some(value.as_str()),
-                SelectorOp::Class(value) => Some(value.as_str()),
-                SelectorOp::Attr(attr) => Some(attr.name.as_str()),
-                SelectorOp::Tag { name, .. } => Some(name.as_str()),
+                SelectorOp::Id(value) => Some(&value[..]),
+                SelectorOp::Class(value) => Some(&value[..]),
+                SelectorOp::Attr(attr) => Some(&attr.name[..]),
+                SelectorOp::Tag { name, .. } => Some(&name[..]),
                 _ => None,
             });
             let op_str = op_str.unwrap_or_else(|| panic!("{input}: expected a keyed op"));

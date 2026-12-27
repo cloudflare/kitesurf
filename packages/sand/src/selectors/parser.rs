@@ -186,7 +186,7 @@ fn parse_simple_compound(
     let compound = src.get(start..*pos)?;
     let mut local = 0usize;
     if !matches!(compound.as_bytes().first().copied(), Some(b'.' | b'#')) {
-        let name = scan_simple_ident(compound, &mut local)?.to_owned();
+        let name: Box<str> = scan_simple_ident(compound, &mut local)?.into();
         out.specificity = out.specificity.add(Specificity::new(0, 0, 1));
         let ns = default_ns.map_or(NamespaceMatch::Unprefixed, NamespaceMatch::Id);
         out.ops.push(SelectorOp::Tag { name, ns });
@@ -201,11 +201,11 @@ fn parse_simple_compound(
             return None;
         }
         local += 1;
-        let name = scan_simple_ident(compound, &mut local)?.to_owned();
+        let name = scan_simple_ident(compound, &mut local)?;
         let (op, spec) = if byte == b'#' {
-            (SelectorOp::Id(name), Specificity::new(1, 0, 0))
+            (SelectorOp::Id(name.into()), Specificity::new(1, 0, 0))
         } else {
-            (SelectorOp::Class(name), Specificity::new(0, 1, 0))
+            (SelectorOp::Class(name.into()), Specificity::new(0, 1, 0))
         };
         out.specificity = out.specificity.add(spec);
         out.ops.push(op);
@@ -328,6 +328,7 @@ fn finish_selector(
     let mut flags = SelectorFeatureFlags::default();
     collect_feature_flags(&ops, &mut flags);
     let (required_states, doc_bloom_mask) = selector_requirements(&ops);
+    let ops = ops.into_boxed_slice();
     CompiledSelector {
         rightmost_op: rightmost_op_index(&ops),
         ancestor_hash_mask: ancestor_hash_mask(&ops),
@@ -736,9 +737,9 @@ impl<'a> Parser<'a> {
         let name = self.parse_ident_lower()?;
         self.skip_ws();
         let mut attr = AttrSelector {
-            name,
+            name: name.into_boxed_str(),
             op: AttrOp::Exists,
-            value: String::new(),
+            value: None,
             case_insensitive: false,
         };
         if self.peek() != Some(b']') {
@@ -757,10 +758,11 @@ impl<'a> Parser<'a> {
                 None => return Err(UnexpectedEnd),
             };
             self.skip_ws();
-            attr.value = match self.peek() {
+            let value = match self.peek() {
                 Some(b'"') | Some(b'\'') => self.parse_string()?,
                 _ => self.parse_ident()?,
             };
+            attr.value = Some(value.into_boxed_str());
             self.skip_ws();
             let flag = self.peek().map(|byte| byte.to_ascii_lowercase());
             self.pos += usize::from(matches!(flag, Some(b'i' | b's')));
@@ -789,7 +791,7 @@ impl<'a> Parser<'a> {
                 self.pos += 1;
                 let op = match self.namespaces.default {
                     Some(ns) => SelectorOp::Tag {
-                        name: String::new(),
+                        name: Box::from(""),
                         ns: NamespaceMatch::Id(ns),
                     },
                     None => SelectorOp::Universal,
@@ -807,7 +809,7 @@ impl<'a> Parser<'a> {
                     self.push_op(
                         out,
                         SelectorOp::Tag {
-                            name: prefix.into_owned(),
+                            name: prefix.into_owned().into_boxed_str(),
                             ns,
                         },
                         Specificity::new(0, 0, 1),
@@ -829,7 +831,7 @@ impl<'a> Parser<'a> {
                 self.push_op(
                     out,
                     SelectorOp::Tag {
-                        name: String::new(),
+                        name: Box::from(""),
                         ns,
                     },
                     Specificity::ZERO,
@@ -838,7 +840,14 @@ impl<'a> Parser<'a> {
             return Ok(());
         }
         let name = self.parse_ident()?;
-        self.push_op(out, SelectorOp::Tag { name, ns }, Specificity::new(0, 0, 1))?;
+        self.push_op(
+            out,
+            SelectorOp::Tag {
+                name: name.into_boxed_str(),
+                ns,
+            },
+            Specificity::new(0, 0, 1),
+        )?;
         Ok(())
     }
 
@@ -852,14 +861,18 @@ impl<'a> Parser<'a> {
                     self.pos += 1;
                     let name = self.parse_ident()?;
                     let (op, spec) = match byte {
-                        b'#' => (SelectorOp::Id(name), Specificity::new(1, 0, 0)),
-                        _ => (SelectorOp::Class(name), Specificity::new(0, 1, 0)),
+                        b'#' => (SelectorOp::Id(name.into()), Specificity::new(1, 0, 0)),
+                        _ => (SelectorOp::Class(name.into()), Specificity::new(0, 1, 0)),
                     };
                     self.push_op(out, op, spec)?;
                 }
                 b'[' => {
                     let attr = self.parse_attr()?;
-                    self.push_op(out, SelectorOp::Attr(attr), Specificity::new(0, 1, 0))?;
+                    self.push_op(
+                        out,
+                        SelectorOp::Attr(Box::new(attr)),
+                        Specificity::new(0, 1, 0),
+                    )?;
                 }
                 b':' => self.parse_pseudo(out)?,
                 b'*' | b'|' => self.parse_type(out)?,
@@ -904,7 +917,11 @@ impl<'a> Parser<'a> {
             if part.is_empty() {
                 return Err(UnexpectedToken);
             }
-            self.push_op(out, SelectorOp::Part(part), Specificity::new(0, 0, 1))?;
+            self.push_op(
+                out,
+                SelectorOp::Part(part.into()),
+                Specificity::new(0, 0, 1),
+            )?;
             out.pseudo_element = Some(PseudoElement::Part);
             return Ok(());
         }
@@ -948,13 +965,13 @@ impl<'a> Parser<'a> {
                 } else {
                     max_specificity(&list)
                 };
-                Ok((SelectorOp::Is(list), spec))
+                Ok((SelectorOp::Is(list.into_boxed_slice()), spec))
             }
             FunctionalPseudo::Not => {
                 let list = self.parse_nested(false)?;
                 {
                     let spec = max_specificity(&list);
-                    Ok((SelectorOp::Not(list), spec))
+                    Ok((SelectorOp::Not(list.into_boxed_slice()), spec))
                 }
             }
             FunctionalPseudo::Has => {
@@ -964,7 +981,7 @@ impl<'a> Parser<'a> {
                 let list = self.parse_relative()?;
                 {
                     let spec = max_specificity(&list);
-                    Ok((SelectorOp::Has(list), spec))
+                    Ok((SelectorOp::Has(list.into_boxed_slice()), spec))
                 }
             }
             FunctionalPseudo::Nth(kind, allow_of) => self.parse_nth(kind, allow_of),
@@ -978,7 +995,10 @@ impl<'a> Parser<'a> {
                 if lang.is_empty() {
                     return Err(UnexpectedToken);
                 }
-                Ok((SelectorOp::Pseudo(PseudoClass::Lang(lang)), one))
+                Ok((
+                    SelectorOp::Pseudo(PseudoClass::Lang(Box::new(LangTag::new(lang)))),
+                    one,
+                ))
             }
             FunctionalPseudo::Host if self.peek() != Some(b'(') => {
                 Ok((SelectorOp::Pseudo(PseudoClass::Host(None)), one))
@@ -987,6 +1007,7 @@ impl<'a> Parser<'a> {
                 let list = self.parse_nested(false)?;
                 let spec = one.add(max_specificity(&list));
                 let host = matches!(kind, FunctionalPseudo::Host);
+                let list = Box::new(SelectorSlice::from_vec(list));
                 let pseudo = if host {
                     PseudoClass::Host(Some(list))
                 } else {
@@ -1020,11 +1041,14 @@ impl<'a> Parser<'a> {
                     self.namespaces,
                 )?;
                 spec = spec.add(max_specificity(&list));
-                Some(list)
+                Some(Box::new(SelectorSlice::from_vec(list)))
             }
             None => None,
         };
-        Ok((SelectorOp::Pseudo(PseudoClass::Nth { kind, anb, of }), spec))
+        Ok((
+            SelectorOp::Pseudo(PseudoClass::Nth(Box::new(NthSelector { kind, anb, of }))),
+            spec,
+        ))
     }
 
     #[cold]
@@ -1695,13 +1719,13 @@ fn collect_feature_flags_in(
                 let link = ElementState::LINK.union(ElementState::VISITED);
                 flags.states = flags.states.union(link);
             }
-            SelectorOp::Pseudo(PseudoClass::Nth { of, .. }) => {
+            SelectorOp::Pseudo(PseudoClass::Nth(nth)) => {
                 flags.uses_structural = true;
-                if let Some(list) = of {
+                if let Some(list) = &nth.of {
                     if in_nth_of {
                         flags.needs_memo = true;
                     }
-                    for selector in list {
+                    for selector in list.iter() {
                         collect_feature_flags_in(&selector.ops, flags, true, chains);
                     }
                 }
@@ -1711,18 +1735,18 @@ fn collect_feature_flags_in(
             }
             SelectorOp::Pseudo(PseudoClass::Host(Some(list)))
             | SelectorOp::Pseudo(PseudoClass::HostContext(list)) => {
-                for selector in list {
+                for selector in list.iter() {
                     collect_feature_flags_in(&selector.ops, flags, in_nth_of, chains);
                 }
             }
             SelectorOp::Is(list) | SelectorOp::Not(list) => {
-                for selector in list {
+                for selector in list.iter() {
                     collect_feature_flags_in(&selector.ops, flags, in_nth_of, chains);
                 }
             }
             SelectorOp::Has(list) => {
                 flags.uses_has = true;
-                for selector in list {
+                for selector in list.iter() {
                     collect_feature_flags_in(&selector.ops, flags, in_nth_of, chains);
                 }
             }
@@ -1918,17 +1942,23 @@ mod tests {
             }
             assert_eq!(parse_one(input).ancestor_hash_mask, expected, "{input}");
         }
-        assert_eq!(ancestor_hash_mask(&[SelectorOp::Is(Vec::new())]), [0, 0]);
+        assert_eq!(
+            ancestor_hash_mask(&[SelectorOp::Is(
+                Vec::<CompiledSelector>::new().into_boxed_slice()
+            )]),
+            [0, 0]
+        );
         let branch = CompiledSelector {
             ops: vec![
-                SelectorOp::Class("a".to_owned()),
-                SelectorOp::Is(Vec::new()),
-            ],
+                SelectorOp::Class("a".into()),
+                SelectorOp::Is(Vec::<CompiledSelector>::new().into_boxed_slice()),
+            ]
+            .into_boxed_slice(),
             ..parse_one(".a")
         };
         let ops = [
             SelectorOp::Combinator(Combinator::Child),
-            SelectorOp::Is(vec![branch]),
+            SelectorOp::Is(vec![branch].into_boxed_slice()),
         ];
         let mut expected = [0u64; 2];
         set_mask_bit(&mut expected, hash_str("a"));
@@ -2051,28 +2081,28 @@ mod tests {
         let SelectorOp::Is(list) = &paren.ops[0] else {
             panic!("expected :is()");
         };
-        assert_eq!(list[0].ops, vec![SelectorOp::Class("a(b".to_owned())]);
+        assert_eq!(list[0].ops.to_vec(), vec![SelectorOp::Class("a(b".into())]);
         let close = parse_one(":is(.a\\)b)");
         let SelectorOp::Is(list) = &close.ops[0] else {
             panic!("expected :is()");
         };
-        assert_eq!(list[0].ops, vec![SelectorOp::Class("a)b".to_owned())]);
+        assert_eq!(list[0].ops.to_vec(), vec![SelectorOp::Class("a)b".into())]);
         let stray = parse_one(":is(a], .b)");
         let SelectorOp::Is(list) = &stray.ops[0] else {
             panic!("expected :is()");
         };
         assert_eq!(list.len(), 1);
-        assert_eq!(list[0].ops, vec![SelectorOp::Class("b".to_owned())]);
+        assert_eq!(list[0].ops.to_vec(), vec![SelectorOp::Class("b".into())]);
         let attr = parse_one("[x=\"\\61 bc\"]");
         let SelectorOp::Attr(attr) = &attr.ops[0] else {
             panic!("expected attr");
         };
-        assert_eq!(attr.value, "abc");
+        assert_eq!(attr.value.as_deref(), Some("abc"));
         let other = parse_one("[x=\"\\62\"]");
         let SelectorOp::Attr(other) = &other.ops[0] else {
             panic!("expected attr");
         };
-        assert_ne!(other.value, "abc");
+        assert_ne!(other.value.as_deref(), Some("abc"));
     }
 
     #[test]
@@ -2135,21 +2165,21 @@ mod tests {
     #[test]
     fn escaped_idents_and_attr_names_keep_their_values() {
         assert_eq!(
-            parse_one(".a\\:b").ops,
-            vec![SelectorOp::Class("a:b".to_owned())]
+            parse_one(".a\\:b").ops.to_vec(),
+            vec![SelectorOp::Class("a:b".into())]
         );
         assert_eq!(
-            parse_one("#\\31 23").ops,
-            vec![SelectorOp::Id("123".to_owned())]
+            parse_one("#\\31 23").ops.to_vec(),
+            vec![SelectorOp::Id("123".into())]
         );
         assert_eq!(
-            parse_one("[DATA-X]").ops,
-            vec![SelectorOp::Attr(AttrSelector {
-                name: "data-x".to_owned(),
+            parse_one("[DATA-X]").ops.to_vec(),
+            vec![SelectorOp::Attr(Box::new(AttrSelector {
+                name: "data-x".into(),
                 op: AttrOp::Exists,
-                value: String::new(),
+                value: None,
                 case_insensitive: false,
-            })]
+            }))]
         );
     }
 
