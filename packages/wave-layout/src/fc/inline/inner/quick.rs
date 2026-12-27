@@ -28,16 +28,6 @@ pub(crate) struct Piece {
     pub(crate) style: usize,
 }
 
-/// One atomic box of a paragraph, already laid out.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct AtomicSpec {
-    pub(crate) node: NodeId,
-    pub(crate) size: PhysicalSize,
-    pub(crate) margins: PhysicalEdges,
-    pub(crate) baseline: f32,
-}
-
-/// Where the line breaker put an atomic box, in the border box of its block.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AtomicPos {
     pub(crate) node: NodeId,
@@ -94,15 +84,6 @@ pub(super) struct AtomicOut<'a, 'b> {
     pub(super) origin: (f32, f32),
 }
 
-/// The inline size, baseline extents and height of an atomic box in a left-to-right line.
-pub(super) fn atomic_metrics(spec: &AtomicSpec) -> (f32, f32, f32, f32) {
-    let m = spec.margins;
-    let width = spec.size.width + m.left + m.right;
-    let over = m.top + spec.baseline;
-    let under = spec.size.height + m.bottom - spec.baseline;
-    (width, over, under, m.top + spec.size.height + m.bottom)
-}
-
 pub(super) struct FloatBand<'a> {
     pub(super) space: &'a mut ExclusionSpace,
     pub(super) origin: f32,
@@ -157,48 +138,11 @@ pub(super) const R_BLOCK_STYLE: u8 = 0;
 pub(super) const R_INLINE_STYLE: u8 = 1;
 pub(super) const R_ELEMENT: u8 = 2;
 pub(super) const R_WORD_NONASCII: u8 = 3;
-pub(super) const R_ATOMIC: u8 = 4;
 pub(super) const R_BREAK: u8 = 5;
 pub(super) const R_OVERFLOW: u8 = 6;
 pub(super) const R_TAB: u8 = 7;
-pub(super) const R_QUIRKS: u8 = 9;
 pub(super) const REASON_COUNT: usize = 10;
-pub(super) const REASON_NAMES: [&str; REASON_COUNT] = [
-    "blockStyle",
-    "inlineStyle",
-    "element",
-    "wordNonAscii",
-    "atomic",
-    "break",
-    "overflowWrap",
-    "tab",
-    "keptSpace",
-    "quirks",
-];
-
-/// One counter per check in `style_reason`, in its order.
 pub(super) const STYLE_CHECKS: usize = 13;
-pub(super) const STYLE_CHECK_NAMES: [&str; STYLE_CHECKS] = [
-    "direction",
-    "writingMode",
-    "letterSpacing",
-    "wordSpacing",
-    "textTransform",
-    "overflowWrap",
-    "wordBreak",
-    "whiteSpace",
-    "lineBreak",
-    "fontVariantCaps",
-    "centralBaseline",
-    "textIndent",
-    "lineClamp",
-];
-
-/// Why the text around a line break in two pieces cannot be shaped apart.
-pub(super) const SPAN_CAUSES: usize = 4;
-pub(super) const SPAN_CAUSE_NAMES: [&str; SPAN_CAUSES] =
-    ["adjacent", "zeroEdge", "otherEdge", "nonAscii"];
-
 #[derive(Clone, Copy, Debug)]
 struct Slot {
     /// Zero marks an empty slot, so a stored key is never zero.
@@ -363,57 +307,6 @@ fn hash_bytes<K, V>(map: &FxHashMap<K, V>) -> usize {
     (cap + cap / 8 + 1) * (std::mem::size_of::<(K, V)>() + 1)
 }
 
-/// The index of a paragraph variant, adding it when it is new.
-#[cold]
-#[inline(never)]
-fn para_variant_id(
-    variants: &mut ParaVariants,
-    map: &mut FxHashMap<ParaVariant, u16>,
-    wanted: ParaVariant,
-) -> Option<u16> {
-    if let Some(&at) = map.get(&wanted) {
-        return Some(at);
-    }
-    let at = variants.len;
-    if at >= PARA_VARIANT_SLOTS {
-        return None;
-    }
-    let slots = variants
-        .slots
-        .get_or_insert_with(|| Box::new([EMPTY_VARIANT; PARA_VARIANT_SLOTS]));
-    slots[at] = wanted;
-    variants.len = at + 1;
-    map.insert(wanted, at as u16);
-    Some(at as u16)
-}
-
-/// The shared variant of one item: baseline, extents and trailing space.
-#[inline]
-fn item_variant(item: &QItem) -> ParaVariant {
-    let (shift, group) = item.base.bits();
-    ParaVariant {
-        shift,
-        group,
-        over: item.over.to_bits(),
-        under: item.under.to_bits(),
-        line_height: item.line_height.to_bits(),
-        trail: item.trailing.to_bits(),
-    }
-}
-
-/// One packed paragraph item with its shared variant index.
-#[inline]
-fn packed_item(item: &QItem, variant: u16) -> ParaItem {
-    let meta = kind_code(item.kind)
-        | (u8::from(item.visible) << 3)
-        | (u8::from(item.break_after) << 4)
-        | (u8::from(item.kept_space != 0.0) << 5);
-    ParaItem {
-        width: item.width,
-        packed: u16::from(meta) | (variant << ITEM_META_BITS),
-    }
-}
-
 impl WordWidths {
     #[inline]
     fn home(key: u64, mask: usize) -> usize {
@@ -550,12 +443,6 @@ impl WordWidths {
             + hash_bytes(&self.para_id)
     }
 
-    /// The segmented items of the paragraph with this key, when they were kept.
-    fn para_get(&self, key: u64) -> Option<ParaRange> {
-        self.para_map.get(&key).copied()
-    }
-
-    /// The full span range of a packed paragraph entry.
     fn para_range(&self, packed: PackedRange) -> Option<ParaRange> {
         match packed.extra() {
             Some(index) => self
@@ -566,40 +453,6 @@ impl WordWidths {
         }
     }
 
-    /// The lines of the last width a packed paragraph entry was broken at.
-    fn para_lines(&self, packed: PackedRange) -> Option<(u32, Lines)> {
-        let index = packed.extra()?;
-        self.para_extra.get(index)?.lines.as_deref().copied()
-    }
-
-    /// Keep the lines of a paragraph, moving a plain entry to the extra table when needed.
-    fn para_set_lines(&mut self, ident: u64, keep: bool, bits: u32, lines: Lines) {
-        let Some(packed) = self.para_id.get(&ident).copied() else {
-            return;
-        };
-        if let Some(index) = packed.extra() {
-            let Some(extra) = self.para_extra.get_mut(index) else {
-                return;
-            };
-            if keep || extra.lines.is_some() {
-                extra.lines = Some(Box::new((bits, lines)));
-            }
-            return;
-        }
-        if !keep {
-            return;
-        }
-        let Some(packed) = packed.with_extra(self.para_extra.len()) else {
-            return;
-        };
-        self.para_extra.push(ParaExtra {
-            range: ParaRange::plain(packed.items(), packed.flags()),
-            lines: Some(Box::new((bits, lines))),
-        });
-        self.para_id.insert(ident, packed);
-    }
-
-    /// Undo a paragraph that was cut off after it started writing items.
     fn para_rollback(&mut self, items: usize, variants: usize) {
         self.para_items.truncate(items);
         self.para_variants
@@ -613,132 +466,6 @@ impl WordWidths {
     fn para_cut(&mut self, items: usize, variants: usize) {
         self.para_rollback(items, variants);
         self.para_extra = Vec::new();
-    }
-
-    /// Keep the segmented items of a paragraph while the budget holds.
-    fn para_put(
-        &mut self,
-        key: Option<u64>,
-        items: &[QItem],
-        rare: &[RareItem],
-        atomics: &[AtomicItem],
-        groups: &[AlignGroup],
-    ) -> Option<PackedRange> {
-        if let Some(key) = key {
-            if let Some(range) = self.para_map.get(&key) {
-                return Some(PackedRange::plain(range.items()));
-            }
-        }
-        let empty = items.is_empty() && groups.is_empty() && rare.is_empty() && atomics.is_empty();
-        let bytes_before = self.para_bytes();
-        if !empty && bytes_before >= MAX_PARA_BYTES {
-            return None;
-        }
-        let mark = (
-            self.para_items.len(),
-            self.para_variants.len,
-            self.para_align.len(),
-            self.para_rare.len(),
-            self.para_atomics.len(),
-        );
-        let chunks_before = self.para_items.chunks.len();
-        let needed = (mark.0 + items.len()).div_ceil(PARA_CHUNK);
-        grow_para_chunks(&mut self.para_items, needed);
-        let mut written = 0usize;
-        let mut last: Option<(ParaVariant, u16)> = None;
-        let mut full = false;
-        while written < items.len() && !full {
-            let index = mark.0 + written;
-            let at = index % PARA_CHUNK;
-            let take = (PARA_CHUNK - at).min(items.len() - written);
-            let (Some(chunk), Some(src)) = (
-                self.para_items.chunks.get_mut(index / PARA_CHUNK),
-                items.get(written..written + take),
-            ) else {
-                full = true;
-                break;
-            };
-            let Some(slots) = chunk.get_mut(at..at + take) else {
-                full = true;
-                break;
-            };
-            for (slot, item) in slots.iter_mut().zip(src) {
-                let wanted = item_variant(item);
-                let variant = match last {
-                    Some((prev, id)) if prev == wanted => id,
-                    _ => match para_variant_id(
-                        &mut self.para_variants,
-                        &mut self.para_variant_map,
-                        wanted,
-                    ) {
-                        Some(id) => {
-                            last = Some((wanted, id));
-                            id
-                        }
-                        None => {
-                            full = true;
-                            break;
-                        }
-                    },
-                };
-                *slot = packed_item(item, variant);
-            }
-            written += take;
-        }
-        if full {
-            self.para_rollback(mark.0, mark.1);
-            return None;
-        }
-        self.para_items.len = mark.0 + items.len();
-        let grew = (self.para_items.chunks.len() - chunks_before)
-            * PARA_CHUNK
-            * std::mem::size_of::<ParaItem>()
-            + (self.para_variants.len - mark.1) * std::mem::size_of::<ParaVariant>();
-        if bytes_before + grew > MAX_PARA_BYTES {
-            self.para_rollback(mark.0, mark.1);
-            return None;
-        }
-        let spans = (
-            ParaSpan::new(mark.0, items.len()),
-            ParaSpan::new(mark.2, groups.len()),
-            ParaSpan::new(mark.3, rare.len()),
-            ParaSpan::new(mark.4, atomics.len()),
-        );
-        let (Some(items_span), Some(align), Some(rare_span), Some(atomics_span)) = spans else {
-            self.para_rollback(mark.0, mark.1);
-            return None;
-        };
-        let Some(range) = ParaRange::pack(items_span, align, rare_span, atomics_span) else {
-            self.para_rollback(mark.0, mark.1);
-            return None;
-        };
-        let extra_index = match key {
-            None if !groups.is_empty() || !rare.is_empty() || !atomics.is_empty() => {
-                Some(self.para_extra.len())
-            }
-            _ => None,
-        };
-        let packed = match extra_index {
-            Some(index) => match PackedRange::plain(range.items()).with_extra(index) {
-                Some(packed) => packed,
-                None => {
-                    self.para_rollback(mark.0, mark.1);
-                    return None;
-                }
-            },
-            None => PackedRange::plain(range.items()),
-        };
-        self.para_align.extend_from_slice(groups);
-        self.para_rare.extend_from_slice(rare);
-        self.para_atomics.extend_from_slice(atomics);
-        if let Some(key) = key {
-            self.para_map.insert(key, range);
-            return Some(PackedRange::plain(range.items()));
-        }
-        if extra_index.is_some() {
-            self.para_extra.push(ParaExtra { range, lines: None });
-        }
-        Some(packed)
     }
 }
 
@@ -974,30 +701,8 @@ enum Frame {
     Enter(NodeId, StyleId, u32, BaselineShift),
     /// The closing bidi controls of an inline element that wraps its content, by code.
     Exit(StyleId, u32, bool, u8, Option<NodeId>),
-    /// A generated text piece, by index in the caller's list, with its parent's base and style.
-    Piece(u32, BaselineShift, u32),
 }
 
-/// A code for the closing bidi controls of `inline_bidi_wrap`, which are one of four strings.
-fn close_code(close: &'static str) -> u8 {
-    match close {
-        "" => 0,
-        "\u{2069}" => 1,
-        "\u{202C}" => 2,
-        _ => 3,
-    }
-}
-
-fn close_text(code: u8) -> &'static str {
-    match code {
-        0 => "",
-        1 => "\u{2069}",
-        2 => "\u{202C}",
-        _ => "\u{202C}\u{2069}",
-    }
-}
-
-/// What the paragraph holds, in document order, before shaping.
 #[derive(Clone, Copy)]
 pub(super) enum Event {
     Text {
@@ -1028,13 +733,6 @@ pub(super) enum Event {
     Atomic(u32),
 }
 
-/// Bytes of cached paragraph tables that a width change keeps for reuse.
-const MAX_PARA_BYTES: usize = 4 << 20;
-/// Paragraphs whose broken lines stay cached.
-const MAX_LINE_ENTRIES: usize = 8192;
-
-/// Items of one paragraph in a fixed chunk, so the store never doubles and copies nothing.
-/// 32 items of 6 bytes stay in the small-allocation fast path instead of the large-bin tree.
 const PARA_CHUNK: usize = 32;
 
 /// Bits of the per-item meta byte that sits beside the shared variant index.
@@ -1077,13 +775,6 @@ impl std::fmt::Debug for ParaItem {
     }
 }
 
-/// Zeroed item that a fresh chunk starts with before the item loop writes every slot.
-const EMPTY_ITEM: ParaItem = ParaItem {
-    width: 0.0,
-    packed: 0,
-};
-
-/// Paragraph items in chunks that never move, indexed by the item's place in the table.
 #[derive(Debug, Default)]
 struct ParaItems {
     chunks: Vec<Box<[ParaItem; PARA_CHUNK]>>,
@@ -1119,16 +810,6 @@ impl ParaItems {
     }
 }
 
-/// Add the item chunks a paragraph store needs before its item loop writes them.
-#[inline(never)]
-fn grow_para_chunks(items: &mut ParaItems, needed: usize) {
-    while items.chunks.len() < needed {
-        items.chunks.push(Box::new([EMPTY_ITEM; PARA_CHUNK]));
-    }
-}
-
-/// Baseline and extents shared by items of one paragraph, stored once.
-/// The two fields the plain breaker reads sit together at the head, so one word load reads both.
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, Hash)]
 struct ParaVariant {
@@ -1157,16 +838,6 @@ impl Eq for ParaVariant {}
 /// Variant slots of the paragraph cache, a power of two so an item index masks to a slot.
 const PARA_VARIANT_SLOTS: usize = 512;
 const PARA_VARIANT_MASK: usize = PARA_VARIANT_SLOTS - 1;
-const EMPTY_VARIANT: ParaVariant = ParaVariant {
-    shift: 0,
-    group: 0,
-    over: 0,
-    under: 0,
-    line_height: 0,
-    trail: 0,
-};
-
-/// Shared paragraph variants in a fixed table that items index with a mask.
 #[derive(Debug, Default)]
 struct ParaVariants {
     slots: Option<Box<[ParaVariant; PARA_VARIANT_SLOTS]>>,
@@ -1248,37 +919,6 @@ impl ParaRange {
         Self { bits }.with_flags(flags)
     }
 
-    fn pack(items: ParaSpan, align: ParaSpan, rare: ParaSpan, atomics: ParaSpan) -> Option<Self> {
-        let values = [
-            items.start,
-            items.len,
-            align.start,
-            align.len,
-            rare.start,
-            rare.len,
-            atomics.start,
-            atomics.len,
-        ];
-        let mut bits = [0u32; 5];
-        for (index, value) in values.into_iter().enumerate() {
-            if value > ParaSpan::MASK {
-                return None;
-            }
-            let at = index as u32 * ParaSpan::BITS;
-            let word = (at / 32) as usize;
-            let shift = at % 32;
-            let slot = bits.get_mut(word)?;
-            *slot |= value << shift;
-            if shift + ParaSpan::BITS > 32 {
-                if let Some(next) = bits.get_mut(word + 1) {
-                    *next |= value >> (32 - shift);
-                }
-            }
-        }
-        Some(Self { bits })
-    }
-
-    #[inline]
     fn value(self, index: u32) -> u32 {
         let at = index * ParaSpan::BITS;
         let word = (at / 32) as usize;
@@ -1302,10 +942,6 @@ impl ParaRange {
         self.span(0)
     }
 
-    fn align(self) -> ParaSpan {
-        self.span(1)
-    }
-
     fn rare(self) -> ParaSpan {
         self.span(2)
     }
@@ -1322,15 +958,6 @@ impl ParaRange {
     }
 }
 
-/// Bits of the paragraph flags kept beside the items of a cached paragraph.
-const PARA_RARE: u8 = 1;
-const PARA_PUNCT: u8 = 2;
-const PARA_CJK: u8 = 4;
-const PARA_RTL: u8 = 8;
-/// Plain paragraph: no break or atomic item and no item grows the line extents.
-const PARA_PLAIN: u8 = 16;
-
-/// A compact paragraph range: item span and flags in one word, with an optional extra index.
 #[derive(Clone, Copy, Debug)]
 struct PackedRange(u64);
 
@@ -1339,9 +966,6 @@ impl PackedRange {
     const FLAGS_MASK: u64 = 0x1F << Self::FLAGS_SHIFT;
     const EXTRA_BIT: u32 = Self::FLAGS_SHIFT + 5;
     const EXTRA_SHIFT: u32 = Self::EXTRA_BIT + 1;
-    const EXTRA_BITS: u32 = 20;
-    const MAX_EXTRA: usize = 1 << Self::EXTRA_BITS;
-
     fn plain(items: ParaSpan) -> Self {
         Self(u64::from(items.start) | (u64::from(items.len) << ParaSpan::BITS))
     }
@@ -1368,21 +992,9 @@ impl PackedRange {
         }
         Some((self.0 >> Self::EXTRA_SHIFT) as usize)
     }
-
-    fn with_extra(self, index: usize) -> Option<Self> {
-        if index >= Self::MAX_EXTRA {
-            return None;
-        }
-        let clear =
-            !((1u64 << Self::EXTRA_BIT) | (((1u64 << Self::EXTRA_BITS) - 1) << Self::EXTRA_SHIFT));
-        Some(Self(
-            (self.0 & clear) | (1u64 << Self::EXTRA_BIT) | ((index as u64) << Self::EXTRA_SHIFT),
-        ))
-    }
 }
 
-/// Full span ranges and broken lines for paragraphs that are not plain.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct ParaExtra {
     range: ParaRange,
     /// The lines of the last width they were broken at, with that width's bits.
@@ -1390,16 +1002,6 @@ struct ParaExtra {
 }
 
 const _: () = assert!(std::mem::size_of::<(u64, PackedRange)>() == 16);
-
-fn kind_code(kind: Kind) -> u8 {
-    match kind {
-        Kind::Text => 0,
-        Kind::EdgeStart => 1,
-        Kind::EdgeEnd => 2,
-        Kind::Break => 3,
-        Kind::Atomic => 4,
-    }
-}
 
 fn kind_from_code(code: u8) -> Kind {
     match code {
@@ -1739,8 +1341,6 @@ pub(super) struct Quick {
     punct_para: bool,
     rare_facts: RareFacts,
     has_punct: bool,
-    saved: Vec<QItem>,
-    saved_map: FxHashMap<(usize, u64), (u32, u32)>,
     /// Where the items of the last segmented paragraph were stored.
     last_para: Option<PackedRange>,
     shaped: ShapedBuffer,
@@ -1749,11 +1349,9 @@ pub(super) struct Quick {
     alignment: Alignment,
     pub(super) quick_paragraphs: u32,
     pub(super) fallback_paragraphs: u32,
-    pub(super) quick_bytes: u64,
     pub(super) fallback_bytes: u64,
     pub(super) reasons: [u32; REASON_COUNT],
     pub(super) style_fails: [u32; STYLE_CHECKS],
-    pub(super) span_causes: [u32; SPAN_CAUSES],
     pub(super) table_hits: u64,
     pub(super) table_misses: u64,
     pub(super) atomics: Vec<AtomicItem>,
@@ -1811,8 +1409,6 @@ impl Quick {
             spans: Vec::new(),
             plain_stack: Vec::new(),
             plain_kids: Vec::new(),
-            saved: Vec::new(),
-            saved_map: FxHashMap::default(),
             last_para: None,
             shaped: ShapedBuffer::default(),
             stack: Vec::new(),
@@ -1820,11 +1416,9 @@ impl Quick {
             alignment: Alignment::default(),
             quick_paragraphs: 0,
             fallback_paragraphs: 0,
-            quick_bytes: 0,
             fallback_bytes: 0,
             reasons: [0; REASON_COUNT],
             style_fails: [0; STYLE_CHECKS],
-            span_causes: [0; SPAN_CAUSES],
             table_hits: 0,
             table_misses: 0,
         }
@@ -1834,22 +1428,10 @@ impl Quick {
         self.table.bytes()
     }
 
-    pub(super) fn table_slots(&self) -> usize {
-        self.table.slots.len()
-    }
-
-    #[inline(never)]
     pub(super) fn fail(&mut self, doc: &Document, nodes: &[NodeId], reason: u8) {
         self.fallback_paragraphs += 1;
         self.reasons[reason as usize] += 1;
         self.fallback_bytes += count_bytes(doc, nodes);
-    }
-
-    /// Refuse a paragraph before scanning it: count it without walking its text.
-    #[inline(never)]
-    pub(super) fn refuse(&mut self, reason: u8) {
-        self.fallback_paragraphs += 1;
-        self.reasons[reason as usize] += 1;
     }
 }
 
@@ -1870,18 +1452,6 @@ fn count_bytes(doc: &Document, nodes: &[NodeId]) -> u64 {
 #[inline(never)]
 fn push_flat_children(doc: &Document, node: NodeId, out: &mut Vec<NodeId>) {
     for_each_flat_child(doc, node, |child| out.push(child));
-}
-
-/// Whether the inline edges of a style resolve to the same width at every paragraph width.
-fn fixed_inline_edges(style: &BoxStyle) -> bool {
-    style
-        .padding()
-        .iter()
-        .all(|v| matches!(v, LengthPct::Px(_)))
-        && style
-            .margin
-            .iter()
-            .all(|v| matches!(v, LengthPctAuto::Px(_) | LengthPctAuto::Auto))
 }
 
 fn style_reason(style: &BoxStyle, fails: &mut [u32; STYLE_CHECKS]) -> Option<u8> {
@@ -2299,66 +1869,6 @@ fn span_rect(block: f32, line_ascent: f32, ascent: f32, descent: f32, min_x: f32
     PhysicalRect { x: min_x, y: block + line_ascent - ascent, width: (max_x - min_x).max(0.0), height: (ascent + descent).max(0.0) }
 }
 
-/// The style record of `address`, built on first use. `address` is a computed style pointer, or
-/// the block's text style key, which is the same pointer with its aligned low bit set.
-#[inline(never)]
-pub(super) fn ensure_style(
-    quick: &mut Quick,
-    boxes: &mut BoxTree,
-    address: usize,
-    make_id: impl FnOnce(&mut BoxTree) -> StyleId,
-    fonts: &FontRegistry,
-    bad: u8,
-) -> Result<u32, u8> {
-    if let Some(&existing) = quick.styles.get(&address) {
-        return if quick.style_list[existing as usize].ok {
-            Ok(existing)
-        } else {
-            Err(bad)
-        };
-    }
-    let style_id = make_id(boxes);
-    let style = boxes.style_by_id(style_id);
-    let reason = style_reason(style, &mut quick.style_fails);
-    let built = build_style(style, fonts, reason.is_none());
-    let position = quick.style_list.len() as u32;
-    quick.style_list.push(built);
-    quick.styles.insert(address, position);
-    match reason {
-        Some(_) => Err(bad),
-        None => Ok(position),
-    }
-}
-
-pub(super) fn block_style_id(boxes: &mut BoxTree, style: &BoxStyle) -> StyleId {
-    let hash = style.hash64();
-    if let Some(id) = boxes.find_style_with_hash(style, hash) {
-        return id;
-    }
-    boxes.push_style_hashed(style.clone(), hash)
-}
-
-/// Resolve the style of an inline element, once per computed style.
-#[inline(never)]
-fn element_style(
-    boxes: &mut BoxTree,
-    doc: &Document,
-    node: NodeId,
-) -> Option<(StyleId, usize, UnicodeBidi)> {
-    doc.with_computed_style(node, |computed| {
-        let address = computed as *const _ as usize;
-        let ub = *computed.get_unicode_bidi();
-        if let Some(id) = boxes.style_id_for_computed(address) {
-            return (id, address, ub);
-        }
-        let style = extract_box_style(computed);
-        let id = boxes.push_style(style);
-        boxes.cache_computed_style(address, id);
-        (id, address, ub)
-    })
-}
-
-/// The font and weight of a segment whose first character is `ch`, cached per style.
 pub(super) fn resolve_pick(
     quick: &mut Quick,
     text: &mut TextContext,
@@ -2750,104 +2260,6 @@ fn style_key(style: &BoxStyle, shape_key: u64, font_key: u64) -> u64 {
     key
 }
 
-/// A hash of everything `segment_events` reads: the flow, the events, their styles and the fonts.
-fn para_key(
-    quick: &Quick,
-    text: &TextContext,
-    boxes: &BoxTree,
-    flow: &str,
-    events: &[Event],
-    base_rtl: bool,
-) -> u64 {
-    let mut key = 0xcbf2_9ce4_8422_2325;
-    key = fnv_segment(key, flow.as_bytes());
-    key = mix_key(key, u64::from(base_rtl));
-    key = mix_key(key, u64::from(quick.rare_para));
-    key = mix_key(key, u64::from(quick.punct_para));
-    key = mix_key(key, u64::from(quick.cjk_para));
-    key = mix_key(key, u64::from(quick.text_rtl));
-    key = mix_key(key, u64::from(text.fonts.generation()));
-    for event in events {
-        match *event {
-            Event::Text {
-                start,
-                len,
-                style_id,
-                qs,
-                base,
-                lang,
-            } => {
-                let (shift, group) = base.bits();
-                key = mix_key(key, 1);
-                key = mix_key(key, u64::from(lang));
-                key = mix_key(key, u64::from(start));
-                key = mix_key(key, u64::from(len));
-                key = mix_key(key, u64::from(shift));
-                key = mix_key(key, u64::from(group));
-                key = mix_key(key, quick.style_list[qs as usize].key);
-                let style = boxes.style_by_id(style_id);
-                key = mix_key(key, u64::from(style.white_space as u8));
-                key = mix_key(key, u64::from(style.overflow_wrap as u8));
-            }
-            Event::EdgeStart {
-                width,
-                opaque,
-                base,
-                over,
-                under,
-                ..
-            } => {
-                let (shift, group) = base.bits();
-                key = mix_key(key, 2);
-                key = mix_key(key, u64::from(opaque));
-                key = mix_key(key, u64::from(width.to_bits()));
-                key = mix_key(key, u64::from(over.to_bits()));
-                key = mix_key(key, u64::from(under.to_bits()));
-                key = mix_key(key, u64::from(shift));
-                key = mix_key(key, u64::from(group));
-            }
-            Event::EdgeEnd { width, opaque, .. } => {
-                key = mix_key(key, 3);
-                key = mix_key(key, u64::from(opaque));
-                key = mix_key(key, u64::from(width.to_bits()));
-            }
-            Event::Break => key = mix_key(key, 4),
-            Event::Atomic(index) => {
-                key = mix_key(key, 5);
-                key = mix_key(key, u64::from(index));
-                if let Some(atom) = quick.atomic_events.get(index as usize) {
-                    let (shift, group) = atom.base.bits();
-                    key = mix_key(key, u64::from(atom.width.to_bits()));
-                    key = mix_key(key, u64::from(atom.over.to_bits()));
-                    key = mix_key(key, u64::from(atom.under.to_bits()));
-                    key = mix_key(key, u64::from(atom.line_height.to_bits()));
-                    key = mix_key(key, u64::from(atom.break_after));
-                    key = mix_key(key, u64::from(shift));
-                    key = mix_key(key, u64::from(group));
-                    key = mix_key(key, u64::from(atom.node.raw()));
-                    key = mix_key(key, u64::from(atom.margin_left.to_bits()));
-                    key = mix_key(key, u64::from(atom.baseline.to_bits()));
-                }
-            }
-        }
-    }
-    key | u64::from(key == 0)
-}
-
-/// Identity of a paragraph's inputs that stay the same when only the width changes.
-#[inline(never)]
-fn para_ident(doc: &Document, style_hash: u64, nodes: &[NodeId], fonts: &FontRegistry) -> u64 {
-    let mut key = 0xcbf2_9ce4_8422_2325;
-    key = mix_key(key, doc as *const Document as usize as u64);
-    key = mix_key(key, u64::from(doc.style_epoch()));
-    key = mix_key(key, u64::from(doc.style_text_epoch()));
-    key = mix_key(key, u64::from(fonts.generation()));
-    key = mix_key(key, style_hash);
-    key = mix_key(key, nodes_key(nodes));
-    key | u64::from(key == 0)
-}
-
-/// Which rare facts a segment needs, worked out only on the rare path.
 #[derive(Clone, Copy)]
 struct RarePlan {
     clusters: bool,
@@ -3924,17 +3336,6 @@ pub(super) fn push_item(quick: &mut Quick, item: QItem) {
     quick.items.push(item);
 }
 
-fn piece_index(pieces: &[Piece], node: NodeId, after: bool) -> Option<u32> {
-    pieces
-        .iter()
-        .position(|piece| piece.node == node && piece.after == after)
-        .map(|index| index as u32)
-}
-
-/// A kept newline: it has no width, ends the line also when wrapping is off, and makes a line
-/// even when that is empty. Like the full path's empty break item it adds no metrics; `over`
-/// and `under` are its break metrics, which a quirks-mode line without visible content uses.
-#[inline]
 pub(super) fn newline_item(over: f32, under: f32) -> QItem {
     QItem {
         kind: Kind::Break,
@@ -3951,39 +3352,6 @@ pub(super) fn newline_item(over: f32, under: f32) -> QItem {
     }
 }
 
-/// The paragraph that `find` lays out.
-#[derive(Clone, Copy)]
-pub(super) struct Para<'a> {
-    pub(super) doc: &'a Document,
-    pub(super) style: &'a BoxStyle,
-    /// Where the computed style of the block is.
-    pub(super) style_addr: usize,
-    pub(super) text_style: StyleId,
-    pub(super) nodes: &'a [NodeId],
-    pub(super) inline: f32,
-    /// The block whose `::before` and `::after` are in `pieces`.
-    pub(super) container: Option<NodeId>,
-    pub(super) pieces: &'a [Piece],
-    /// The caller's buffer that the pieces point into.
-    pub(super) buffer: &'a str,
-    pub(super) atomics: &'a [AtomicSpec],
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct Walk<'a> {
-    pub(super) doc: &'a Document,
-    pub(super) nodes: &'a [NodeId],
-    pub(super) text_style: StyleId,
-    pub(super) text_qs: u32,
-    pub(super) inline: f32,
-    pub(super) container: Option<NodeId>,
-    pub(super) pieces: &'a [Piece],
-    pub(super) buffer: &'a str,
-    pub(super) atomics: &'a [AtomicSpec],
-    pub(super) base_rtl: bool,
-}
-
-/// Whether the language of `node` starts with `ja` or `zh`, without lowercasing.
 fn lang_is_ja_zh_at(doc: &Document, node: NodeId) -> bool {
     let Some(lang) = node_language(Some(doc), Some(node)) else {
         return false;
@@ -4072,432 +3440,6 @@ fn push_text_run(
     Ok(())
 }
 
-/// The shift of a child box whose vertical-align is not the baseline.
-#[cold]
-#[inline(never)]
-fn child_shift(
-    quick: &mut Quick,
-    base: BaselineShift,
-    valign: VerticalAlign,
-    extents: BoxExtents,
-    parent_qs: u32,
-) -> BaselineShift {
-    let parent = &quick.style_list[parent_qs as usize];
-    let metrics = ParentMetrics {
-        ascent: parent.ascent,
-        descent: parent.descent,
-        x_height: parent.x_height,
-        font_size: parent.font_size,
-    };
-    quick.alignment.child(base, valign, extents, || metrics)
-}
-
-/// The closing edge of an inline element.
-#[cold]
-#[inline(never)]
-fn exit_frame(
-    quick: &mut Quick,
-    boxes: &BoxTree,
-    flow: &mut String,
-    events: &mut Vec<Event>,
-    style_id: StyleId,
-    qs_index: u32,
-    emit: bool,
-    code: u8,
-    inline: f32,
-    node: Option<NodeId>,
-) {
-    let close = close_text(code);
-    if !close.is_empty() {
-        quick.bidi_open.pop();
-        flow.push_str(close);
-    }
-    if !emit {
-        return;
-    }
-    let style = boxes.style_by_id(style_id);
-    let (ascent, descent) = {
-        let qs = &quick.style_list[qs_index as usize];
-        (qs.ascent, qs.descent)
-    };
-    let edge = inline_edge(None, style, inline, false, 0.0, 0.0, ascent, descent, false);
-    events.push(Event::EdgeEnd {
-        width: edge.width,
-        opaque: edge.width != 0.0 || edge.margin != 0.0,
-        node,
-    });
-}
-
-/// A generated `::before` or `::after` piece of an inline element.
-#[cold]
-#[inline(never)]
-fn piece_frame(
-    quick: &mut Quick,
-    doc: &Document,
-    text: &TextContext,
-    boxes: &mut BoxTree,
-    pieces: &[Piece],
-    buffer: &str,
-    flow: &mut String,
-    events: &mut Vec<Event>,
-    index: u32,
-    base: BaselineShift,
-    parent_qs: u32,
-) -> Result<(), u8> {
-    let Some(piece) = pieces.get(index as usize) else {
-        return Ok(());
-    };
-    let Some(style_id) = boxes.style_id_for_computed(piece.style) else {
-        return Err(R_ELEMENT);
-    };
-    let style_addr = piece.style;
-    let qs_index = ensure_style(
-        quick,
-        boxes,
-        style_addr,
-        |_| style_id,
-        &text.fonts,
-        R_INLINE_STYLE,
-    )?;
-    let (extents, valign) = {
-        let qs = &quick.style_list[qs_index as usize];
-        (qs.extents, boxes.style_by_id(style_id).vertical_align)
-    };
-    let child_base = if matches!(valign, VerticalAlign::Baseline) {
-        base
-    } else {
-        child_shift(quick, base, valign, extents, parent_qs)
-    };
-    let raw = buffer
-        .get(piece.start as usize..piece.end as usize)
-        .unwrap_or("");
-    quick.text_bytes += raw.len() as u64;
-    if raw.is_empty() {
-        return Ok(());
-    }
-    push_text_run(
-        quick, doc, flow, events, raw, style_id, qs_index, child_base, None,
-    )
-}
-
-/// A `<br>` element, which ends the line also when wrapping is off.
-#[cold]
-#[inline(never)]
-fn break_node(
-    quick: &mut Quick,
-    boxes: &mut BoxTree,
-    doc: &Document,
-    node: NodeId,
-    flow: &mut String,
-    events: &mut Vec<Event>,
-) -> Result<(), u8> {
-    let Some((style_id, _, _)) = element_style(boxes, doc, node) else {
-        return Err(R_ELEMENT);
-    };
-    if boxes.style_by_id(style_id).clear != ClearSide::None {
-        return Err(R_BREAK);
-    }
-    events.push(Event::Break);
-    // The full path keeps a newline in its collapsed text, and it is a
-    // paragraph separator for the bidi runs around it.
-    flow.push('\n');
-    for open in &quick.bidi_open {
-        flow.push_str(open);
-    }
-    quick.text_seen = false;
-    quick.text_prior_space = false;
-    Ok(())
-}
-
-/// An atomic inline box, one item with its own margins and baseline.
-#[cold]
-#[inline(never)]
-fn push_atomic_event(
-    quick: &mut Quick,
-    events: &mut Vec<Event>,
-    spec: &AtomicSpec,
-    node: NodeId,
-    base: BaselineShift,
-    parent_qs: u32,
-) {
-    let (width, over, under, line_height) = atomic_metrics(spec);
-    let break_after = quick.style_list[parent_qs as usize]
-        .white_space
-        .allows_wrap();
-    quick.atomic_events.push(AtomicEvent {
-        width,
-        over,
-        under,
-        line_height,
-        base,
-        break_after,
-        node,
-        margin_left: spec.margins.left,
-        baseline: spec.baseline,
-    });
-    events.push(Event::Atomic(quick.atomic_events.len() as u32 - 1));
-    quick.text_seen = true;
-    quick.text_prior_space = false;
-}
-
-/// Push the frames of one inline element and its edges, keeping `collect_events` small.
-#[cold]
-#[inline(never)]
-fn enter_element(
-    quick: &mut Quick,
-    doc: &Document,
-    text: &TextContext,
-    boxes: &mut BoxTree,
-    inline: f32,
-    flow: &mut String,
-    events: &mut Vec<Event>,
-    node: NodeId,
-    base: BaselineShift,
-    parent_qs: u32,
-    pieces: &[Piece],
-    atomics: &[AtomicSpec],
-    has_atomics: bool,
-    next_atomic: &mut usize,
-) -> Result<(), u8> {
-    let Some(el) = doc.element(node) else {
-        return Ok(());
-    };
-    if has_atomics && *next_atomic < atomics.len() && atomics[*next_atomic].node == node {
-        let spec = &atomics[*next_atomic];
-        *next_atomic += 1;
-        push_atomic_event(quick, events, spec, node, base, parent_qs);
-        return Ok(());
-    }
-    if &*el.local_name == "br" {
-        return break_node(quick, boxes, doc, node, flow, events);
-    }
-    if !el.ns.is_html() || el.shadow_root().is_some() {
-        return Err(R_ELEMENT);
-    }
-    let Some((style_id, style_addr, ub)) = element_style(boxes, doc, node) else {
-        return Err(R_ELEMENT);
-    };
-    let display = boxes.style_by_id(style_id).display;
-    if display == DisplayMode::None {
-        return Ok(());
-    }
-    if display != DisplayMode::Inline {
-        return Err(R_ELEMENT);
-    }
-    let qs_index = ensure_style(
-        quick,
-        boxes,
-        style_addr,
-        |_| style_id,
-        &text.fonts,
-        R_INLINE_STYLE,
-    )?;
-    let (extents, valign, ascent, descent) = {
-        let qs = &quick.style_list[qs_index as usize];
-        let style = boxes.style_by_id(style_id);
-        (qs.extents, style.vertical_align, qs.ascent, qs.descent)
-    };
-    let child_base = if matches!(valign, VerticalAlign::Baseline) {
-        base
-    } else {
-        child_shift(quick, base, valign, extents, parent_qs)
-    };
-    let style = boxes.style_by_id(style_id);
-    let skip_edges = &*el.local_name == "li" && !style.has_inline_edges();
-    if !skip_edges && !fixed_inline_edges(style) {
-        return Err(R_INLINE_STYLE);
-    }
-    let (open, close) = if skip_edges {
-        ("", "")
-    } else {
-        bidi_wrap(ub, style.direction)
-    };
-    if !skip_edges {
-        let edge = inline_edge(
-            Some(node),
-            style,
-            inline,
-            true,
-            0.0,
-            0.0,
-            ascent,
-            descent,
-            false,
-        );
-        events.push(Event::EdgeStart {
-            width: edge.width,
-            opaque: edge.width != 0.0 || edge.margin != 0.0,
-            base: child_base,
-            over: extents.over,
-            under: extents.under,
-            node: Some(node),
-            ascent,
-            descent,
-        });
-    }
-    if !open.is_empty() {
-        quick.bidi_open.push(open);
-        flow.push_str(open);
-    }
-    quick.stack.push(Frame::Exit(
-        style_id,
-        qs_index,
-        !skip_edges,
-        close_code(close),
-        Some(node),
-    ));
-    if !pieces.is_empty() {
-        if let Some(index) = piece_index(pieces, node, true) {
-            quick.stack.push(Frame::Piece(index, child_base, qs_index));
-        }
-    }
-    quick.children.clear();
-    push_flat_children(doc, node, &mut quick.children);
-    for &child in quick.children.iter().rev() {
-        quick
-            .stack
-            .push(Frame::Enter(child, style_id, qs_index, child_base));
-    }
-    if !pieces.is_empty() {
-        if let Some(index) = piece_index(pieces, node, false) {
-            quick.stack.push(Frame::Piece(index, child_base, qs_index));
-        }
-    }
-    Ok(())
-}
-
-/// Walk the nodes and fill `flow` and `events`. Returns the text bytes that it read.
-pub(super) fn collect_events(
-    quick: &mut Quick,
-    text: &TextContext,
-    boxes: &mut BoxTree,
-    walk: &Walk<'_>,
-    flow: &mut String,
-    events: &mut Vec<Event>,
-) -> Result<u64, u8> {
-    let Walk {
-        doc,
-        nodes,
-        text_style,
-        text_qs,
-        inline,
-        container,
-        pieces,
-        buffer,
-        atomics,
-        base_rtl,
-    } = *walk;
-    let has_atomics = !atomics.is_empty();
-    let mut next_atomic = 0usize;
-    flow.clear();
-    events.clear();
-    quick.rare_para = false;
-    quick.punct_para = false;
-    quick.cjk_para = false;
-    quick.text_rtl = false;
-    quick.text_bytes = 0;
-    quick.text_seen = false;
-    quick.text_prior_space = false;
-    quick.text_prev_punct = None;
-    quick.bidi_open.clear();
-    if has_atomics {
-        quick.atomic_events.clear();
-    }
-    quick.alignment.clear();
-    quick.stack.clear();
-    // The block's own `::after` comes after every node, and its `::before` before every node.
-    for (index, piece) in pieces.iter().enumerate() {
-        if Some(piece.node) == container && piece.after {
-            quick.stack.push(Frame::Piece(
-                index as u32,
-                BaselineShift::default(),
-                text_qs,
-            ));
-        }
-    }
-    for &node in nodes.iter().rev() {
-        quick.stack.push(Frame::Enter(
-            node,
-            text_style,
-            text_qs,
-            BaselineShift::default(),
-        ));
-    }
-    for (index, piece) in pieces.iter().enumerate().rev() {
-        if Some(piece.node) == container && !piece.after {
-            quick.stack.push(Frame::Piece(
-                index as u32,
-                BaselineShift::default(),
-                text_qs,
-            ));
-        }
-    }
-    while let Some(frame) = quick.stack.pop() {
-        match frame {
-            Frame::Exit(style_id, qs_index, emit, code, node) => {
-                exit_frame(
-                    quick, boxes, flow, events, style_id, qs_index, emit, code, inline, node,
-                );
-            }
-            Frame::Piece(index, base, parent_qs) => {
-                piece_frame(
-                    quick, doc, text, boxes, pieces, buffer, flow, events, index, base, parent_qs,
-                )?;
-            }
-            Frame::Enter(node, parent_style, parent_qs, base) => {
-                let Some(links) = doc.links(node) else {
-                    continue;
-                };
-                match links.kind {
-                    NodeKind::Text => {
-                        let raw = doc.text(node).unwrap_or("");
-                        quick.text_bytes += raw.len() as u64;
-                        if raw.is_empty() {
-                            continue;
-                        }
-                        push_text_run(
-                            quick,
-                            doc,
-                            flow,
-                            events,
-                            raw,
-                            parent_style,
-                            parent_qs,
-                            base,
-                            Some(node),
-                        )?;
-                    }
-                    NodeKind::Element => {
-                        enter_element(
-                            quick,
-                            doc,
-                            text,
-                            boxes,
-                            inline,
-                            flow,
-                            events,
-                            node,
-                            base,
-                            parent_qs,
-                            pieces,
-                            atomics,
-                            has_atomics,
-                            &mut next_atomic,
-                        )?;
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    if (base_rtl || quick.text_rtl) && has_atomics {
-        return Err(R_WORD_NONASCII);
-    }
-    Ok(quick.text_bytes)
-}
-
-/// Turn the events into items: words split at spaces with SIMD, other ASCII text by the breaker.
-#[derive(Clone, Copy)]
 struct PrevText {
     start: u32,
     len: u32,
@@ -4534,241 +3476,6 @@ pub(super) fn transform_segment<'a>(
     }
 }
 
-/// Copy the items of a cached paragraph range into the working buffers.
-fn load_para_items(quick: &mut Quick, range: ParaRange) -> bool {
-    let (items_span, rare_span, atomics_span) = (range.items(), range.rare(), range.atomics());
-    let (items_start, items_len) = (items_span.start(), items_span.len());
-    let (rare_start, rare_len) = (rare_span.start(), rare_span.len());
-    let (atomics_start, atomics_len) = (atomics_span.start(), atomics_span.len());
-    let Some(kinds) = quick.table.para_variants.slots() else {
-        return false;
-    };
-    let rare = quick.table.para_rare.get(rare_start..rare_start + rare_len);
-    let atomics = quick
-        .table
-        .para_atomics
-        .get(atomics_start..atomics_start + atomics_len);
-    let items_fit = quick.table.para_items.fits(items_start, items_len);
-    let (true, Some(rare), Some(atomics)) = (items_fit, rare, atomics) else {
-        return false;
-    };
-    quick.items.clear();
-    quick.items.reserve(items_len);
-    let mut done = 0usize;
-    while done < items_len {
-        let Some((chunk, from, count)) = quick
-            .table
-            .para_items
-            .run(items_start + done, items_len - done)
-        else {
-            break;
-        };
-        for at in from..from + count {
-            let item = &chunk[at];
-            let meta = item.meta();
-            let variant = &kinds[usize::from(item.variant()) & PARA_VARIANT_MASK];
-            let trailing = f32::from_bits(variant.trail);
-            quick.items.push(QItem {
-                kind: kind_from_code(meta & 7),
-                width: item.width,
-                trailing,
-                kept_space: if meta & 32 != 0 { trailing } else { 0.0 },
-                visible: meta & 8 != 0,
-                break_after: meta & 16 != 0,
-                flags: 0,
-                base: BaselineShift::from_bits(variant.shift, variant.group),
-                over: f32::from_bits(variant.over),
-                under: f32::from_bits(variant.under),
-                line_height: f32::from_bits(variant.line_height),
-            });
-        }
-        done += count;
-    }
-    quick.rare.clear();
-    quick.rare.extend_from_slice(rare);
-    quick.atomics.clear();
-    quick.atomics.extend_from_slice(atomics);
-    true
-}
-
-/// Restore the quick flags of a cached paragraph's events.
-#[inline(never)]
-fn set_para_flags(quick: &mut Quick, flags: u8) {
-    quick.rare_para = flags & PARA_RARE != 0;
-    quick.punct_para = flags & PARA_PUNCT != 0;
-    quick.cjk_para = flags & PARA_CJK != 0;
-    quick.text_rtl = flags & PARA_RTL != 0;
-    if quick.cjk_para {
-        quick_cjk::trim_reset(quick);
-    }
-}
-
-/// Load a cached paragraph by identity: its items, alignment groups and event flags.
-#[inline(never)]
-fn load_para_entry(quick: &mut Quick, range: ParaRange, flags: u8) -> bool {
-    let align = range.align();
-    let (start, len) = (align.start(), align.len());
-    let end = match start.checked_add(len) {
-        Some(end) if end <= quick.table.para_align.len() => end,
-        _ => return false,
-    };
-    if !load_para_items(quick, range) {
-        return false;
-    }
-    let groups = &quick.table.para_align[start..end];
-    quick.alignment.clear();
-    quick.alignment.restore(groups);
-    set_para_flags(quick, flags);
-    true
-}
-
-/// Break a cached paragraph's stored items at a new width without loading them into `items`.
-#[inline(never)]
-fn cached_lines(
-    quick: &mut Quick,
-    ident: u64,
-    range: ParaRange,
-    flags: u8,
-    cached: Option<(u32, Lines)>,
-    style: &BoxStyle,
-    block_qs: u32,
-    inline: f32,
-    quirks: bool,
-    floats: &mut Option<FloatBand<'_>>,
-) -> Option<Lines> {
-    let align = range.align();
-    let (start, len) = (align.start(), align.len());
-    let end = start.checked_add(len)?;
-    let no_floats = floats.is_none();
-    let bits = inline.to_bits();
-    let reused = no_floats && cached.is_some_and(|(at, _)| at == bits);
-    let lines = {
-        let Quick {
-            table,
-            alignment,
-            style_list,
-            line_state,
-            ..
-        } = quick;
-        let groups = table.para_align.get(start..end)?;
-        alignment.clear();
-        alignment.restore(groups);
-        if reused {
-            cached?.1
-        } else {
-            let view = ParaView::new(&table.para_items, &table.para_variants, range)?;
-            let cfg = line_cfg(style, &style_list[block_qs as usize], inline, quirks);
-            let plain = no_floats
-                && range.atomics().len() == 0
-                && groups.is_empty()
-                && cfg.wrap
-                && !cfg.break_word
-                && !cfg.quirks
-                && flags & PARA_PLAIN != 0;
-            if plain {
-                break_lines_para_plain(&view, &cfg, line_state)
-            } else {
-                break_lines(alignment, &view, &cfg, floats.take(), None, line_state)
-            }
-        }
-    };
-    if no_floats {
-        let keep = quick.table.para_id.len() <= MAX_LINE_ENTRIES;
-        quick.table.para_set_lines(ident, keep, bits, lines);
-    }
-    Some(lines)
-}
-
-pub(super) fn segment_events(
-    quick: &mut Quick,
-    text: &mut TextContext,
-    boxes: &BoxTree,
-    flow: &str,
-    events: &[Event],
-    breaks: &mut Vec<BreakOpportunity>,
-    base_rtl: bool,
-) -> Result<(), u8> {
-    let key = para_key(quick, text, boxes, flow, events, base_rtl);
-    segment_events_keyed(
-        quick,
-        text,
-        boxes,
-        flow,
-        events,
-        breaks,
-        base_rtl,
-        Some(key),
-    )
-}
-
-fn segment_events_keyed(
-    quick: &mut Quick,
-    text: &mut TextContext,
-    boxes: &BoxTree,
-    flow: &str,
-    events: &[Event],
-    breaks: &mut Vec<BreakOpportunity>,
-    base_rtl: bool,
-    key: Option<u64>,
-) -> Result<(), u8> {
-    quick.last_para = None;
-    if let Some(key) = key {
-        if let Some(range) = quick.table.para_get(key) {
-            if load_para_items(quick, range) {
-                quick.last_para = Some(PackedRange::plain(range.items()));
-                if quick.cjk_para {
-                    quick_cjk::trim_reset(quick);
-                }
-                return Ok(());
-            }
-        }
-    }
-    let mut scratch = std::mem::take(&mut quick.scratch);
-    let mut bidi = std::mem::take(&mut quick.bidi);
-    let rare = quick.rare_para || quick.punct_para;
-    let result = segment_events_inner(
-        quick,
-        text,
-        boxes,
-        flow,
-        events,
-        breaks,
-        &mut scratch,
-        &mut bidi,
-        base_rtl,
-        rare,
-    );
-    quick.scratch = scratch;
-    quick.bidi = bidi;
-    if result.is_ok() {
-        quick.last_para = store_para_items(quick, key);
-    }
-    result
-}
-
-/// Trim the paragraph identity map after removals. The paragraph map only grows, so its
-/// capacity already matches its length.
-#[cold]
-#[inline(never)]
-fn shrink_para_id(table: &mut WordWidths) {
-    crate::fc::measure_cache::shrink_map(&mut table.para_id);
-}
-
-/// Keep the segmented items of a paragraph in the table, out of the lookup path.
-#[inline(never)]
-fn store_para_items(quick: &mut Quick, key: Option<u64>) -> Option<PackedRange> {
-    let groups = quick.alignment.groups();
-    let range = quick
-        .table
-        .para_put(key, &quick.items, &quick.rare, &quick.atomics, groups);
-    let shrink: fn(&mut WordWidths) = shrink_para_id;
-    std::hint::black_box(shrink)(&mut quick.table);
-    range
-}
-
-/// Record the facts of a rare item before its text item is pushed.
-#[cold]
-#[inline(never)]
 fn push_rare_item(quick: &mut Quick) {
     let facts = quick.rare_facts;
     quick.has_punct |= facts.trim_cap > 0.0 && (facts.punct_first != 0 || facts.punct_last != 0);
@@ -6020,31 +4727,6 @@ fn line_cfg<'a>(style: &'a BoxStyle, qs: &QuickStyle, inline: f32, quirks: bool)
     }
 }
 
-/// Whether every item of the paragraph leaves the line extents at the block base, and none is a
-/// break or atomic item. Such paragraphs take the plain line breaker and finisher.
-fn plain_para(items: &[QItem], style: &BoxStyle, qs: &QuickStyle) -> bool {
-    let cfg = line_cfg(style, qs, 0.0, false);
-    items.iter().all(|item| {
-        if matches!(item.kind, Kind::Break | Kind::Atomic) {
-            return false;
-        }
-        let plain = item.kind == Kind::Text
-            && item.base == BaselineShift::default()
-            && item.line_height <= cfg.base_line_height + FIT_SLACK
-            && (cfg.has_line_height
-                || (item.over <= cfg.base_ascent + FIT_SLACK
-                    && item.under <= cfg.base_descent + FIT_SLACK));
-        if plain || item.kind == Kind::EdgeEnd {
-            return true;
-        }
-        item.base == BaselineShift::default()
-            && item.over <= cfg.base_ascent
-            && item.under <= cfg.base_descent
-    })
-}
-
-#[cold]
-#[inline(never)]
 fn wrap_here<I: QItemSource + ?Sized>(
     items: &I,
     index: usize,
@@ -7029,17 +5711,6 @@ fn break_lines_para_plain(items: &ParaView, cfg: &LineCfg<'_>, state: &mut LineS
     )
 }
 
-/// The lines of the current items at `inline`, without walking the text again.
-pub(super) fn line_from_items(
-    quick: &mut Quick,
-    style: &BoxStyle,
-    block_qs: u32,
-    inline: f32,
-) -> Lines {
-    break_para(quick, style, block_qs, inline, None, None, false)
-}
-
-/// Break the current items into lines with the block style's metrics.
 fn break_para(
     quick: &mut Quick,
     style: &BoxStyle,
@@ -7098,357 +5769,6 @@ fn nodes_key(nodes: &[NodeId]) -> u64 {
     key
 }
 
-/// Keep the current items for a later width.
-pub(super) fn save_items(quick: &mut Quick) -> (u32, u32) {
-    let start = quick.saved.len() as u32;
-    quick.saved.extend_from_slice(&quick.items);
-    (start, quick.items.len() as u32)
-}
-
-/// Keep the current items for the line finding of the same cell paragraph.
-pub(super) fn save_cell_items(
-    quick: &mut Quick,
-    style_addr: usize,
-    nodes: &[NodeId],
-) -> (u32, u32) {
-    let range = save_items(quick);
-    // The saved items do not carry the rare facts that an overflow check needs.
-    if quick.rare.is_empty() {
-        quick
-            .saved_map
-            .insert((style_addr, nodes_key(nodes)), range);
-    }
-    range
-}
-
-/// The lines of the saved items of one paragraph at `inline`.
-pub(super) fn saved_lines(
-    quick: &mut Quick,
-    style: &BoxStyle,
-    style_addr: usize,
-    start: u32,
-    len: u32,
-    inline: f32,
-) -> Option<Lines> {
-    let Quick {
-        styles,
-        style_list,
-        saved,
-        alignment,
-        line_state,
-        quirks,
-        ..
-    } = quick;
-    let block_qs = *styles.get(&style_addr)?;
-    if !style_list[block_qs as usize].ok {
-        return None;
-    }
-    let items = saved.get(start as usize..(start + len) as usize)?;
-    if *quirks && saved_quirks_refused(items) {
-        return None;
-    }
-    let cfg = line_cfg(style, &style_list[block_qs as usize], inline, *quirks);
-    Some(break_lines(alignment, items, &cfg, None, None, line_state))
-}
-
-/// Whether an atomic inline box needs the full path, from its style or its inline ancestors.
-#[cold]
-#[inline(never)]
-fn atomics_bad(doc: &Document, atomics: &[AtomicSpec], mut bad: bool) -> bool {
-    for spec in atomics {
-        let ok = doc
-            .with_computed_style(spec.node, crate::style_extract::atomic_quick_ok)
-            .unwrap_or(false);
-        if !ok {
-            bad = true;
-            break;
-        }
-        let mut parent = doc.links(spec.node).and_then(|links| links.parent);
-        while let Some(node) = parent {
-            let Some((inline, static_pos)) =
-                doc.with_computed_style(node, crate::style_extract::inline_position)
-            else {
-                break;
-            };
-            if !inline {
-                break;
-            }
-            if !static_pos {
-                bad = true;
-                break;
-            }
-            parent = doc.links(node).and_then(|links| links.parent);
-        }
-        if bad {
-            break;
-        }
-    }
-    bad
-}
-
-/// Whether the events of a paragraph hold a box that quirks mode lays out differently. `Break`
-/// is a `<br>` or a placeholder line, whose break metrics the events do not carry; a newline in
-/// the text keeps the event style's extents on its item.
-#[inline(never)]
-fn events_quirks_refused(events: &[Event]) -> bool {
-    events.iter().any(|event| match *event {
-        Event::Break | Event::Atomic(_) => true,
-        Event::EdgeStart { width, .. } | Event::EdgeEnd { width, .. } => width != 0.0,
-        Event::Text { .. } => false,
-    })
-}
-
-/// Whether saved items hold a box or a break that quirks mode lays out differently. They do not
-/// record whether a break came from a `<br>`, so every break item is refused.
-#[inline(never)]
-fn saved_quirks_refused(items: &[QItem]) -> bool {
-    items.iter().any(|item| match item.kind {
-        Kind::Break | Kind::Atomic => true,
-        Kind::EdgeStart | Kind::EdgeEnd => item.width != 0.0,
-        Kind::Text => false,
-    })
-}
-
-/// Try the quick path. `None` means that the full path must run.
-pub(super) fn find(
-    quick: &mut Quick,
-    text: &mut TextContext,
-    boxes: &mut BoxTree,
-    para: Para<'_>,
-    mut floats: Option<FloatBand<'_>>,
-    out: Option<Boxes<'_>>,
-) -> Option<Lines> {
-    let Para {
-        doc,
-        style,
-        style_addr,
-        text_style,
-        nodes,
-        inline,
-        container,
-        pieces,
-        buffer,
-        atomics,
-    } = para;
-    let quirks = doc.quirks_mode() != style::context::QuirksMode::NoQuirks;
-    quick.quirks = quirks;
-    if quirks && !atomics.is_empty() {
-        quick.fail(doc, nodes, R_QUIRKS);
-        return None;
-    }
-    if !atomics.is_empty() {
-        let align_bad = !matches!(
-            style.text_align,
-            crate::style_extract::TextAlign::Start | crate::style_extract::TextAlign::Left
-        ) || matches!(
-            style.text_align_last(),
-            Some(
-                crate::style_extract::TextAlign::Center
-                    | crate::style_extract::TextAlign::Right
-                    | crate::style_extract::TextAlign::End
-            )
-        );
-        if atomics_bad(doc, atomics, align_bad) {
-            quick.refuse(R_ATOMIC);
-            return None;
-        }
-    }
-    let block_qs = match ensure_style(
-        quick,
-        boxes,
-        style_addr,
-        |boxes| block_style_id(boxes, style),
-        &text.fonts,
-        R_BLOCK_STYLE,
-    ) {
-        Ok(index) => index,
-        Err(reason) => {
-            quick.fail(doc, nodes, reason);
-            return None;
-        }
-    };
-    let saved = (style.display == DisplayMode::TableCell && floats.is_none())
-        .then(|| {
-            quick
-                .saved_map
-                .get(&(style_addr, nodes_key(nodes)))
-                .copied()
-        })
-        .flatten();
-    if let Some((start, len)) = saved {
-        let items = quick.saved.get(start as usize..(start + len) as usize)?;
-        if quirks && saved_quirks_refused(items) {
-            quick.fail(doc, nodes, R_QUIRKS);
-            return None;
-        }
-        if items_overflow(items, &[], style, inline) {
-            quick.fail(doc, nodes, R_OVERFLOW);
-            return None;
-        }
-        let cfg = line_cfg(style, &quick.style_list[block_qs as usize], inline, quirks);
-        quick.quick_paragraphs += 1;
-        return Some(break_lines(
-            &mut quick.alignment,
-            items,
-            &cfg,
-            None,
-            None,
-            &mut quick.line_state,
-        ));
-    }
-    let cacheable = pieces.is_empty() && atomics.is_empty();
-    let dirty = cacheable
-        && nodes
-            .iter()
-            .any(|&node| doc.is_layout_dirty(node) || doc.has_dirty_layout_descendants(node));
-    let ident = para_ident(
-        doc,
-        quick.style_list[block_qs as usize].style_hash,
-        nodes,
-        &text.fonts,
-    );
-    if !cacheable || dirty {
-        quick.table.para_id.remove(&ident);
-    } else if let Some(packed) = quick.table.para_id.get(&ident).copied() {
-        let flags = packed.flags();
-        let cached = quick.table.para_lines(packed);
-        if let Some(range) = quick.table.para_range(packed) {
-            if matches!(style.overflow_wrap, OverflowWrap::Normal) {
-                if let Some(lines) = cached_lines(
-                    quick,
-                    ident,
-                    range,
-                    flags,
-                    cached,
-                    style,
-                    block_qs,
-                    inline,
-                    quirks,
-                    &mut floats,
-                ) {
-                    set_para_flags(quick, flags);
-                    quick.quick_paragraphs += 1;
-                    return Some(lines);
-                }
-                quick.table.para_id.remove(&ident);
-            } else if load_para_entry(quick, range, flags) {
-                if overflow_refused(quick, style, inline) {
-                    quick.fail(doc, nodes, R_OVERFLOW);
-                    return None;
-                }
-                quick.quick_paragraphs += 1;
-                return Some(break_para(
-                    quick, style, block_qs, inline, floats, None, false,
-                ));
-            } else {
-                quick.table.para_id.remove(&ident);
-            }
-        } else {
-            quick.table.para_id.remove(&ident);
-        }
-    }
-    let text_qs = match ensure_style(
-        quick,
-        boxes,
-        style_addr | 1,
-        |_| text_style,
-        &text.fonts,
-        R_INLINE_STYLE,
-    ) {
-        Ok(index) => index,
-        Err(reason) => {
-            quick.fail(doc, nodes, reason);
-            return None;
-        }
-    };
-    let mut flow = std::mem::take(&mut quick.flow);
-    let mut events = std::mem::take(&mut quick.events);
-    let mut breaks = std::mem::take(&mut quick.breaks);
-    let walk = Walk {
-        doc,
-        nodes,
-        text_style,
-        text_qs,
-        inline,
-        container,
-        pieces,
-        buffer,
-        atomics,
-        base_rtl: style.direction == Direction::Rtl,
-    };
-    let collected = collect_events(quick, text, boxes, &walk, &mut flow, &mut events);
-    let checked = match collected {
-        Ok(bytes) if !quirks || !events_quirks_refused(&events) => Ok(bytes),
-        Ok(_) => Err(R_QUIRKS),
-        Err(reason) => Err(reason),
-    };
-    let bytes = match checked {
-        Ok(bytes) => bytes,
-        Err(reason) => {
-            quick.flow = flow;
-            quick.events = events;
-            quick.breaks = breaks;
-            quick.table.para_id.remove(&ident);
-            quick.fail(doc, nodes, reason);
-            return None;
-        }
-    };
-    let base_rtl = style.direction == Direction::Rtl;
-    let key = if cacheable {
-        None
-    } else {
-        Some(para_key(quick, text, boxes, &flow, &events, base_rtl))
-    };
-    if let Err(reason) = segment_events_keyed(
-        quick,
-        text,
-        boxes,
-        &flow,
-        &events,
-        &mut breaks,
-        base_rtl,
-        key,
-    ) {
-        quick.flow = flow;
-        quick.events = events;
-        quick.breaks = breaks;
-        quick.table.para_id.remove(&ident);
-        quick.fail(doc, nodes, reason);
-        return None;
-    }
-    quick.flow = flow;
-    quick.events = events;
-    quick.breaks = breaks;
-    if overflow_refused(quick, style, inline) {
-        quick.fail(doc, nodes, R_OVERFLOW);
-        return None;
-    }
-    quick.quick_paragraphs += 1;
-    quick.quick_bytes += bytes;
-    let mut plain = false;
-    if cacheable {
-        match quick.last_para {
-            Some(range) => {
-                plain = !quirks
-                    && plain_para(&quick.items, style, &quick.style_list[block_qs as usize]);
-                let flags = u8::from(quick.rare_para) * PARA_RARE
-                    | u8::from(quick.punct_para) * PARA_PUNCT
-                    | u8::from(quick.cjk_para) * PARA_CJK
-                    | u8::from(quick.text_rtl) * PARA_RTL
-                    | u8::from(plain) * PARA_PLAIN;
-                quick.table.para_id.insert(ident, range.with_flags(flags));
-            }
-            None => {
-                quick.table.para_id.remove(&ident);
-            }
-        }
-    }
-    Some(break_para(
-        quick, style, block_qs, inline, floats, out, plain,
-    ))
-}
-
-/// Shaping parameters for a pair check at a text edge, without glyphs.
 fn text_params<'a>(
     fonts: &'a FontRegistry,
     boxes: &BoxTree,

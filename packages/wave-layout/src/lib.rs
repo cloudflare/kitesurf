@@ -539,10 +539,12 @@ trait FrameWalk {
 }
 
 /// Adapts a closure to the frame walk.
+#[cfg(test)]
 struct ClosureWalk<'a, F> {
     visit: &'a mut F,
 }
 
+#[cfg(test)]
 impl<F> FrameWalk for ClosureWalk<'_, F>
 where
     F: FnMut(FragmentId, &Fragment, BandFrame) -> bool,
@@ -2390,6 +2392,7 @@ impl LayoutEngine {
 
     /// Call `visit` for every fragment, parents first, with the frame that it is in. It returns
     /// whether to go on inside the fragment.
+    #[cfg(test)]
     fn visit_frames(&self, mut visit: impl FnMut(FragmentId, &Fragment, BandFrame) -> bool) {
         let mut walk = ClosureWalk { visit: &mut visit };
         self.visit_frames_where(&mut walk);

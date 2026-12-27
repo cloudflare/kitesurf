@@ -12,7 +12,6 @@ mod inner {
 mod ellipsis;
 mod justify;
 mod prepared;
-#[allow(dead_code)]
 mod quick;
 mod quick_cjk;
 mod quick_cjk_cache;
@@ -1793,7 +1792,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             );
         }
     }
-    let mut marker_block = make_room_for_marker(ctx, box_id, &mut s, style, strut_quirks);
+    let mut marker_block = make_room_for_marker(ctx, box_id, &mut s, style);
     let marker_only = marker_block > 0.0;
     if marker_only {
         if let Some(marker) = ctx.line_marker(box_id) {
@@ -5200,7 +5199,7 @@ fn clamp(plans: &mut Vec<Plan>, limit: Option<std::num::NonZeroU32>) -> bool {
 }
 /// Move the lines of a list item down until the line of its outside marker fits above the first
 /// baseline. Returns the block size that the marker gives to an item without a line.
-fn make_room_for_marker(ctx: &LayoutCtx<'_>, item: BoxId, s: &mut InlineScratch, style: &BoxStyle, quirks: bool) -> f32 {
+fn make_room_for_marker(ctx: &LayoutCtx<'_>, item: BoxId, s: &mut InlineScratch, style: &BoxStyle) -> f32 {
     let Some(marker) = ctx.line_marker(item) else { return 0.0 };
     let Some(first) = s.plans.iter().find(|plan| plan.visible && !plan.hidden).copied() else { return ctx.marker_line_size(marker) };
     if ctx.shares_strut(marker, item) { return 0.0; }
