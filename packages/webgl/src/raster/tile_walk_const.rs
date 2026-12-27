@@ -382,23 +382,16 @@ impl<'a> Raster<'a> {
         false
     }
 
-    /// Packs a triangle's constant opaque color, or `None` when the kernel or varyings vary.
+    /// Packs a triangle's constant opaque color, or `None` when the varyings vary.
     #[inline(always)]
     pub(super) fn const_color_px(&self, tri: &PreparedTri) -> Option<[u8; 4]> {
         let ctx = self.ctx;
-        if matches!(
-            ctx.fast_color,
-            Some(TrivialFragment::ConstantColor(_) | TrivialFragment::UniformColor { .. })
-        ) {
-            return ctx.fast_packed;
-        }
-        let NativeFragKernel::VaryingColor {
-            slot,
-            has_alpha,
-            alpha_const,
-        } = *self.native_kernel?
-        else {
-            return None;
+        let s = match ctx.fast_color {
+            Some(TrivialFragment::ConstantColor(_) | TrivialFragment::UniformColor { .. }) => {
+                return ctx.fast_packed;
+            }
+            Some(TrivialFragment::VaryingColor { varying_slot }) => varying_slot as usize,
+            _ => return None,
         };
         if !tri
             .inv_w
@@ -408,16 +401,14 @@ impl<'a> Raster<'a> {
             return None;
         }
         let stride = ctx.vary_stride;
-        let s = slot as usize;
-        let need = if has_alpha { 4 } else { 3 };
-        if s.checked_add(need)? > stride {
+        if s.checked_add(4)? > stride {
             return None;
         }
         let base = tri.vary_base;
         let len = stride.checked_mul(3)?;
         let src = self.vary.get(base..base.checked_add(len)?)?;
         let mut c = [0.0f32; 4];
-        for (i, slot) in c.iter_mut().enumerate().take(need) {
+        for (i, slot) in c.iter_mut().enumerate() {
             let at = 3 * (s + i);
             let v0 = *src.get(at)?;
             let d1 = *src.get(at + 1)?;
@@ -426,9 +417,6 @@ impl<'a> Raster<'a> {
                 return None;
             }
             *slot = v0;
-        }
-        if !has_alpha {
-            c[3] = alpha_const;
         }
         let mut px = pack_u8x4(c);
         if ctx.force_opaque_alpha {

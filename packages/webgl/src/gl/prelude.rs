@@ -23,7 +23,8 @@ pub(super) use crate::draw_state::{
     ClipVertex, ClipVerts, CullMode, DrawState, FrontFace, PrimitiveMode, CLIP_HEADER_FLOATS,
 };
 pub(super) use crate::math::{Lane16, Lane4};
-pub(super) use crate::raster::{NativeFragKernel, Rasterizer};
+pub(super) use crate::raster::Rasterizer;
+pub(super) use crate::shader::gale::CompiledFragShader;
 pub(super) use crate::shader::extensions::ShaderExtensions;
 pub(super) use crate::shader::glsl;
 pub(super) use crate::shader::ir::{

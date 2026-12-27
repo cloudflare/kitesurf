@@ -1131,14 +1131,12 @@ impl<'a> Raster<'a> {
             return;
         }
         if let Some(trivial) = ctx.fast_color {
-            if self.native_kernel.is_none() {
-                let zs = z.to_f32s();
-                let px = [qx, qx + 1, qx, qx + 1];
-                let py = [qy, qy, qy + 1, qy + 1];
-                let iwc = tri_lane(tri.inv_w);
-                self.fast_quad(tri, trivial, px, py, w1, w2, &iwc, &zs, ok_bits);
-                return;
-            }
+            let zs = z.to_f32s();
+            let px = [qx, qx + 1, qx, qx + 1];
+            let py = [qy, qy, qy + 1, qy + 1];
+            let iwc = tri_lane(tri.inv_w);
+            self.fast_quad(tri, trivial, px, py, w1, w2, &iwc, &zs, ok_bits);
+            return;
         }
         self.queue_fine_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
     }
@@ -2003,7 +2001,6 @@ void main() {
             let (untiled, _) =
                 render_depth_blend(w, h, &fill, &prepass, &prog, &verts, &st, false, true);
             assert!(raster.read_only_zless_quads > 0, "read-only early-Z path");
-            assert!(raster.native_evals > 0, "native discard tape with aux");
             assert_identical(&fast, &vm_tiled);
             assert_identical(&fast, &untiled);
             assert_eq!(

@@ -76,7 +76,6 @@ impl Rasterizer {
                 rows: 0,
                 fs_in: Vec::new(),
                 outs: [[Lane16::zero(); 4]; MAX_OUTS],
-                tape_regs: [Lane16::zero(); 32],
                 builtins: Box::new(FragmentBuiltins {
                     frag_coord_x: Lane16::zero(),
                     frag_coord_y: Lane16::zero(),
@@ -108,7 +107,6 @@ impl Rasterizer {
                 #[cfg(test)]
                 last_line_batched: false,
             }),
-            native_kernel: None,
             hiz: HizState {
                 written: [0; 16],
                 written_z: [0.0; 16],
@@ -149,8 +147,6 @@ impl Rasterizer {
             persistent_hiz: true,
             #[cfg(test)]
             direct_affine_quads: 0,
-            #[cfg(test)]
-            native_evals: 0,
             #[cfg(test)]
             f32_fast_flushes: 0,
             #[cfg(test)]
@@ -213,7 +209,7 @@ type RasterNewFn = for<'a> fn(
     &'a mut RenderTarget,
     Option<&'a mut TileCache>,
     &'a mut ShaderVm,
-    Option<&'a NativeFragKernel>,
+    Option<CompiledFragShader>,
     &'a mut HizState,
     &'a mut Rect,
 ) -> Raster<'a>;
@@ -227,7 +223,7 @@ fn raster_new_cached<'a>(
     target: &'a mut RenderTarget,
     cache: Option<&'a mut TileCache>,
     vm: &'a mut ShaderVm,
-    native_kernel: Option<&'a NativeFragKernel>,
+    wasm_kernel: Option<CompiledFragShader>,
     hiz: &'a mut HizState,
     tile: &'a mut Rect,
 ) -> Raster<'a> {
@@ -239,7 +235,7 @@ fn raster_new_cached<'a>(
         target,
         cache,
         vm,
-        native_kernel,
+        wasm_kernel,
         hiz,
         tile,
     )
@@ -254,7 +250,7 @@ fn raster_new_uncached<'a>(
     target: &'a mut RenderTarget,
     _cache: Option<&'a mut TileCache>,
     vm: &'a mut ShaderVm,
-    native_kernel: Option<&'a NativeFragKernel>,
+    wasm_kernel: Option<CompiledFragShader>,
     hiz: &'a mut HizState,
     tile: &'a mut Rect,
 ) -> Raster<'a> {
@@ -266,7 +262,7 @@ fn raster_new_uncached<'a>(
         target,
         None,
         vm,
-        native_kernel,
+        wasm_kernel,
         hiz,
         tile,
     )
@@ -353,7 +349,7 @@ impl Rasterizer {
         self.force_untiled = enabled;
     }
 
-    /// Test hook: disables the native fragment kernels so a test can run the VM.
+    /// Test hook: disables the trivial-color fast path so a test can run the VM.
     #[cfg(test)]
     pub(super) fn set_force_vm(&mut self, enabled: bool) {
         self.force_vm = enabled;
@@ -424,8 +420,7 @@ impl Rasterizer {
         )
     }
 
-    /// `draw_primitives` with the fragment kernel `link_program` cached on the program, so a
-    /// draw never re-runs recognition or allocates its register map.
+    /// `draw_primitives` with the Gale-compiled fragment shader attached to the program.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn draw_primitives_cached(
         &mut self,
@@ -438,7 +433,7 @@ impl Rasterizer {
         state: &DrawState,
         target: &mut RenderTarget,
         vm: &mut ShaderVm,
-        kernel: Option<&NativeFragKernel>,
+        wasm_kernel: Option<CompiledFragShader>,
     ) {
         self.draw_primitives_with(
             mode,
@@ -450,7 +445,7 @@ impl Rasterizer {
             state,
             target,
             vm,
-            Some(kernel),
+            wasm_kernel,
             None,
         )
     }
@@ -472,7 +467,7 @@ impl Rasterizer {
         state: &DrawState,
         target: &mut RenderTarget,
         vm: &mut ShaderVm,
-        kernel: Option<&NativeFragKernel>,
+        wasm_kernel: Option<CompiledFragShader>,
     ) {
         self.draw_primitives_with(
             PrimitiveMode::Triangles,
@@ -484,23 +479,13 @@ impl Rasterizer {
             state,
             target,
             vm,
-            Some(kernel),
+            wasm_kernel,
             Some(IndexedTriangles {
                 slots,
                 unique_len,
                 instances,
             }),
         );
-    }
-
-    /// Recognizes the draw's native kernel into the reusable slot without a stack copy.
-    #[inline(never)]
-    pub(super) fn recognize_native_kernel(
-        &mut self,
-        program: &CompiledProgram,
-        writes_color: bool,
-    ) {
-        self.native_kernel = recognize_fast_kernel(program, writes_color, true);
     }
 
     /// Zeroes the live bin count prefix after an early return before `build_bins` reads it.
@@ -523,7 +508,7 @@ impl Rasterizer {
         state: &DrawState,
         target: &mut RenderTarget,
         vm: &mut ShaderVm,
-        preset_kernel: Option<Option<&NativeFragKernel>>,
+        wasm_kernel: Option<CompiledFragShader>,
         indexed: Option<IndexedTriangles<'_>>,
     ) {
         self.last_draw_oom = false;
@@ -535,7 +520,6 @@ impl Rasterizer {
             self.solid_path_tiles = 0;
             self.discard_full_quads = 0;
             self.direct_affine_quads = 0;
-            self.native_evals = 0;
             self.f32_fast_flushes = 0;
             self.rgba8_target_flushes = 0;
             self.read_only_zless_quads = 0;
@@ -626,11 +610,6 @@ impl Rasterizer {
         let stencil_on = state.stencil.enabled && has_stencil;
         // A `gl_FragDepth` draw cannot test depth before shading, so no early test runs.
         let has_pixel_test = (needs_depth || stencil_on) && !frag_depth;
-        // The kernel runs on cached targets and single `Rgba32F` targets; stencil draws keep
-        // the VM so their fail/zfail side effects stay on the existing paths.
-        if frag_depth || stencil_on || force_vm || a2c {
-            self.native_kernel = None;
-        }
         let opaque_direct_color = !needs_depth && !stencil_on && caps.opaque_single_rgba8();
         let mut ctx = DrawCtx {
             program,
@@ -826,25 +805,16 @@ impl Rasterizer {
                 if self.tris.is_empty() {
                     return;
                 }
-                if !frag_depth && !stencil_on && !force_vm && !a2c && preset_kernel.is_none() {
-                    self.recognize_native_kernel(program, writes_color);
-                }
                 RASTER_BINS[usize::from(self.tris.len() >= 8)](
                     self, state, program, tile_count, tiles_x,
                 );
                 if self.last_draw_oom {
                     return;
                 }
-                let kernel = if frag_depth || stencil_on || force_vm || a2c {
+                let wasm_kernel = if frag_depth || stencil_on || force_vm || a2c || !writes_color {
                     None
                 } else {
-                    // The link-time kernel assumes color is written, so a masked draw only
-                    // needs depth.
-                    match preset_kernel {
-                        Some(kernel) if writes_color => kernel,
-                        Some(kernel) => kernel.map(|_| &NativeFragKernel::DepthOnly),
-                        None => self.native_kernel.as_ref(),
-                    }
+                    wasm_kernel
                 };
                 let cache = if use_cache {
                     Some(&mut self.cache)
@@ -859,7 +829,7 @@ impl Rasterizer {
                     target,
                     cache,
                     vm,
-                    kernel,
+                    wasm_kernel,
                     &mut self.hiz,
                     &mut self.tile,
                 );
@@ -886,7 +856,6 @@ impl Rasterizer {
                 {
                     self.hiz_tiles_skipped = raster.hiz_tiles_skipped;
                     self.direct_affine_quads = raster.direct_affine_quads;
-                    self.native_evals = raster.native_evals;
                     self.f32_fast_flushes = raster.f32_fast_flushes;
                 }
                 false
@@ -1161,7 +1130,7 @@ void main() {
             st,
             &mut target,
             &mut vm,
-            Some(None),
+            None,
             None,
         );
         target
@@ -1497,7 +1466,7 @@ void main() {
             &first_st,
             &mut target,
             &mut vm,
-            Some(None),
+            None,
             None,
         );
         assert!(raster.bin_tris.len() > 2, "first draw must populate bins");
@@ -1513,7 +1482,7 @@ void main() {
             &second_st,
             &mut target,
             &mut vm,
-            Some(None),
+            None,
             None,
         );
         let tile_count = 4usize;
@@ -1557,7 +1526,7 @@ void main() {
             &second_st,
             &mut fresh_target,
             &mut fresh_vm,
-            Some(None),
+            None,
             None,
         );
         assert_eq!(
@@ -1589,7 +1558,7 @@ void main() {
             st,
             target,
             vm,
-            Some(None),
+            None,
             None,
         );
     }

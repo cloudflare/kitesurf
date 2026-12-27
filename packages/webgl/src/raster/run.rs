@@ -25,7 +25,6 @@ impl TileMode {
     const FAST_SOLID: u32 = 1 << 0;
     const FAST_OPAQUE_DISCARD: u32 = 1 << 2;
     const OPAQUE_UNTESTED: u32 = 1 << 3;
-    const NATIVE_OPAQUE: u32 = 1 << 4;
     const READ_ONLY_ZLESS: u32 = 1 << 5;
     const DEPTH_ONLY: u32 = 1 << 6;
     const BLEND_UNTESTED: u32 = 1 << 7;
@@ -127,7 +126,6 @@ impl TileMode {
             (fast_solid, Self::FAST_SOLID),
             (r.fast_opaque_discard, Self::FAST_OPAQUE_DISCARD),
             (r.opaque_untested, Self::OPAQUE_UNTESTED),
-            (r.native_opaque, Self::NATIVE_OPAQUE),
             (r.read_only_zless, Self::READ_ONLY_ZLESS),
             (r.depth_only, Self::DEPTH_ONLY),
             (blend_untested, Self::BLEND_UNTESTED),
@@ -163,7 +161,7 @@ impl<'a> Raster<'a> {
         target: &'a mut RenderTarget,
         cache: Option<&'a mut TileCache>,
         vm: &'a mut ShaderVm,
-        native_kernel: Option<&'a NativeFragKernel>,
+        wasm_kernel: Option<CompiledFragShader>,
         hiz: &'a mut HizState,
         tile: &'a mut Rect,
     ) -> Self {
@@ -183,34 +181,16 @@ impl<'a> Raster<'a> {
             && ctx.writes_color
             && ctx.color_outputs == 1
             && ctx.state.draw_buffers[0] == Some(0);
-        let native_kernel = if cache.is_some() || f32_single {
-            native_kernel
+        let wasm_kernel = if cache.is_some() || f32_single {
+            wasm_kernel
         } else {
             None
         };
-        let native_color = native_kernel.is_some_and(|k| k.writes_color());
-        let native_discard = native_kernel.is_some_and(|k| k.uses_discard());
         let single_color = ctx.writes_color
             && ctx.color_outputs == 1
             && !ctx.state.blend.enabled
             && ctx.state.color_mask == [true; 4]
             && ctx.state.draw_buffers[0] == Some(0);
-        let native_opaque = cache.is_some()
-            && native_color
-            && !native_discard
-            && single_color
-            && ctx.has_depth
-            && !ctx.state.stencil.enabled
-            && ctx.state.depth.test_enabled
-            && matches!(
-                ctx.state.depth.func,
-                CompareFunc::Less | CompareFunc::Lequal
-            );
-        let native_pack = cache.is_some()
-            && native_color
-            && !native_discard
-            && single_color
-            && (native_opaque || !ctx.state.depth.test_enabled);
         let f32_opaque = f32_single
             && !ctx.uses_discard
             && !ctx.frag_depth
@@ -234,7 +214,6 @@ impl<'a> Raster<'a> {
         let opaque_const = cache.is_some()
             && single_color
             && ctx.has_depth
-            && !native_discard
             && !ctx.frag_depth
             && !ctx.state.stencil.enabled
             && ctx.state.depth.test_enabled
@@ -243,11 +222,14 @@ impl<'a> Raster<'a> {
                 ctx.state.depth.func,
                 CompareFunc::Less | CompareFunc::Lequal
             )
-            && (matches!(native_kernel, Some(NativeFragKernel::VaryingColor { .. }))
-                || matches!(
-                    ctx.fast_color,
-                    Some(TrivialFragment::ConstantColor(_) | TrivialFragment::UniformColor { .. })
-                ));
+            && matches!(
+                ctx.fast_color,
+                Some(
+                    TrivialFragment::ConstantColor(_)
+                        | TrivialFragment::UniformColor { .. }
+                        | TrivialFragment::VaryingColor { .. }
+                )
+            );
         let blend_fast = if cache.is_some() && !ctx.frag_depth {
             ctx.blend_fast_kind()
         } else {
@@ -266,7 +248,7 @@ impl<'a> Raster<'a> {
         let line_batch = ctx.line_batching
             && ctx.writes_color
             && ctx.fast_color.is_none()
-            && native_kernel.is_none()
+            && wasm_kernel.is_none()
             && !ctx.program.fs.reflection.needs_quad_neighbours;
         let lequal = ctx.state.depth.func == CompareFunc::Lequal;
         let read_only_zless = cache.is_some()
@@ -301,15 +283,12 @@ impl<'a> Raster<'a> {
         // Without a depth test no depth write can happen, so the tile cache must not
         // load or store the depth plane for the untested opaque or blend paths.
         if ctx.fast_opaque_untested()
-            || ((native_pack || blend_fast != BlendFastKind::None) && !ctx.state.depth.test_enabled)
+            || (blend_fast != BlendFastKind::None && !ctx.state.depth.test_enabled)
         {
             ctx.cache.depth_load = false;
             ctx.cache.depth_store = false;
         }
         let ctx: &'a DrawCtx<'a> = ctx;
-        let fast_2d = native_kernel.map_or(Fast2DTable::empty(), |k| {
-            Fast2DTable::for_kernel(k, ctx.samplers)
-        });
         hiz.written = [0; 16];
         hiz.written_z = [0.0; 16];
         hiz.tri_blocks = 0;
@@ -325,7 +304,6 @@ impl<'a> Raster<'a> {
             hiz,
             tile,
             zless: ZlessTri::default(),
-            fast_2d,
             vm_ready: false,
             fast_opaque,
             fast_opaque_discard,
@@ -343,9 +321,7 @@ impl<'a> Raster<'a> {
             lequal,
             read_only_zless,
             depth_only,
-            native_kernel,
-            native_opaque,
-            native_pack,
+            wasm_kernel,
             f32_flush_kind,
             opaque_const,
             hiz_track: false,
@@ -366,8 +342,6 @@ impl<'a> Raster<'a> {
             force_scalar_frag_depth: false,
             #[cfg(test)]
             direct_affine_quads: 0,
-            #[cfg(test)]
-            native_evals: 0,
             #[cfg(test)]
             f32_fast_flushes: 0,
             #[cfg(test)]
@@ -536,7 +510,6 @@ impl<'a> Raster<'a> {
         } else if mode.any(
             TileMode::FAST_OPAQUE_NOT_EQUAL
                 | TileMode::FAST_OPAQUE_DISCARD
-                | TileMode::NATIVE_OPAQUE
                 | TileMode::OPAQUE_CONST,
         ) {
             // Cutout draws share the early-Z loop: a fragment that fails the depth

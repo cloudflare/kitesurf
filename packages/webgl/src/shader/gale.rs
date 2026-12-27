@@ -254,7 +254,7 @@ pub(crate) fn eval_compiled_frag(
     )
 }
 
-/// Emits a standalone `wasm32+simd128` module for a recognized `MicroTape` fragment shader.
+/// Emits a standalone `wasm32+simd128` module for a linked fragment shader.
 pub fn emit_frag_wasm(program: &CompiledProgram) -> Option<EmittedShaderModule> {
     crate::shader::wasm_emit::emit_frag_wasm(program)
 }

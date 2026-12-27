@@ -26,6 +26,12 @@ const MAX_IF_DEPTH: usize = 64;
 /// Most nested parentheses in one `#if` expression.
 const MAX_IF_EXPR_DEPTH: usize = 128;
 
+/// Two- and three-character operators, longest first so `<<=` wins over `<<`.
+const PP_OPERATORS: [&str; 22] = [
+    "<<=", ">>=", "##", "&&", "||", "^^", "==", "!=", "<=", ">=", "<<", ">>", "+=", "-=", "*=",
+    "/=", "%=", "&=", "|=", "^=", "++", "--",
+];
+
 /// The `#version` a source declares, if any. It must come before anything but comments.
 pub fn declared_version(src: &str) -> Result<Option<u32>, String> {
     let Some(first) = first_code_line(src) else {
@@ -94,37 +100,18 @@ pub(crate) fn preprocess_with_token_limit(
 ) -> Result<(String, ExtensionTimeline, bool), String> {
     let text = strip_comments(src)?;
     let mut pp = Preprocessor {
-        macros: HashMap::new(),
         out: String::with_capacity(text.len()),
-        emitted_tokens: 0,
-        emitted_bytes: 0,
-        spent_expansions: 0,
         version,
         token_limit,
         supported,
-        active: ShaderExtensions::default(),
-        timeline: ExtensionTimeline::default(),
-        seen_tokens: false,
-        seen_version: false,
-        global_invariant: false,
-        line_offset: 0,
-        file_no: 0,
+        ..Preprocessor::default()
     };
     for (name, value) in [
         ("GL_ES", 1i64),
         ("GL_FRAGMENT_PRECISION_HIGH", 1),
         ("__VERSION__", version as i64),
     ] {
-        pp.macros.insert(
-            name.into(),
-            Macro {
-                params: None,
-                body: vec![MacroTok {
-                    space_before: false,
-                    text: value.to_string(),
-                }],
-            },
-        );
+        define_builtin(&mut pp.macros, name, value.to_string());
     }
     if version < 300 {
         for (name, enabled) in [
@@ -140,20 +127,25 @@ pub(crate) fn preprocess_with_token_limit(
             ("GL_EXT_draw_buffers", supported.ext_draw_buffers),
         ] {
             if enabled {
-                pp.macros.insert(
-                    name.into(),
-                    Macro {
-                        params: None,
-                        body: vec![MacroTok {
-                            space_before: false,
-                            text: "1".into(),
-                        }],
-                    },
-                );
+                define_builtin(&mut pp.macros, name, "1".into());
             }
         }
     }
     pp.run(&text)
+}
+
+/// Defines a predefined object-like macro whose body is one token.
+fn define_builtin(macros: &mut HashMap<String, Macro>, name: &str, text: String) {
+    macros.insert(
+        name.to_string(),
+        Macro {
+            params: None,
+            body: vec![MacroTok {
+                space_before: false,
+                text,
+            }],
+        },
+    );
 }
 
 struct Cond {
@@ -184,6 +176,25 @@ struct StreamTok {
     line: i64,
 }
 
+impl StreamTok {
+    /// A token on `line` with an empty hide set.
+    fn new(tok: String, line: i64) -> Self {
+        Self {
+            tok,
+            hide: Vec::new(),
+            line,
+        }
+    }
+}
+
+/// Wraps preprocessor tokens on one line as a stream with empty hide sets.
+fn stream_toks(toks: Vec<String>, line: i64) -> Vec<StreamTok> {
+    toks.into_iter()
+        .map(|tok| StreamTok::new(tok, line))
+        .collect()
+}
+
+#[derive(Default)]
 struct Preprocessor {
     macros: HashMap<String, Macro>,
     out: String,
@@ -223,117 +234,64 @@ impl Preprocessor {
     fn run(mut self, text: &str) -> Result<(String, ExtensionTimeline, bool), String> {
         let lines: Vec<&str> = text.split('\n').collect();
         // A trailing newline produces an empty final entry that must not add another line.
-        let count = if text.ends_with('\n') {
-            lines.len() - 1
-        } else {
-            lines.len()
-        };
+        let count = lines.len() - usize::from(text.ends_with('\n'));
         let mut conds: Vec<Cond> = Vec::new();
         let mut seen_code = false;
         let mut i = 0;
         while i < count {
             let start = i;
-            let mut line = String::from(lines[i]);
-            i += 1;
-            while line.ends_with('\\') && i < lines.len() {
-                line.pop();
-                line.push_str(lines[i]);
-                i += 1;
-            }
-            let consumed = i - start;
+            let (line, consumed) = read_line(&lines, &mut i);
             let line_no = (start + 1) as u32;
             let eff_line = ((start + 1) as i64).wrapping_add(self.line_offset);
             let at = |e: String| format!("line {line_no}: {e}");
             let active = conds.iter().all(|c| c.active);
             let trimmed = line.trim_start();
             let Some(directive) = trimmed.strip_prefix('#') else {
-                if active && !trimmed.is_empty() {
-                    seen_code = true;
-                    self.seen_tokens = true;
-                    let budget = MAX_PREPROCESSED_BYTES.saturating_sub(self.out.len() + consumed);
-                    let offset = self.line_offset;
-                    let (expanded, extra_lines) = {
-                        let mut extra_lines = 0usize;
-                        let mut more = || -> Result<Option<Vec<StreamTok>>, String> {
-                            if i >= count {
-                                return Ok(None);
-                            }
-                            let extra_start = i;
-                            let mut extra = String::from(lines[i]);
-                            i += 1;
-                            while extra.ends_with('\\') && i < lines.len() {
-                                extra.pop();
-                                extra.push_str(lines[i]);
-                                i += 1;
-                            }
-                            extra_lines += i - extra_start;
-                            let line = ((extra_start + 1) as i64).wrapping_add(offset);
-                            let toks = pp_tokens(&extra)?;
-                            Ok(Some(
-                                toks.into_iter()
-                                    .map(|tok| StreamTok {
-                                        tok,
-                                        hide: Vec::new(),
-                                        line,
-                                    })
-                                    .collect(),
-                            ))
-                        };
-                        let result = self.expand_line(&line, eff_line, budget, &mut more);
-                        (result.map_err(at)?, extra_lines)
-                    };
-                    append_checked(&mut self.out, &expanded).map_err(at)?;
-                    for _ in 0..(consumed + extra_lines) {
-                        append_checked(&mut self.out, "\n").map_err(at)?;
-                    }
+                if !active || trimmed.is_empty() {
+                    push_newlines(&mut self.out, consumed).map_err(at)?;
                     continue;
                 }
-                for _ in 0..consumed {
-                    append_checked(&mut self.out, "\n").map_err(at)?;
-                }
+                seen_code = true;
+                self.seen_tokens = true;
+                let budget = MAX_PREPROCESSED_BYTES.saturating_sub(self.out.len() + consumed);
+                let offset = self.line_offset;
+                let expanded = {
+                    let mut more = || -> Result<Option<Vec<StreamTok>>, String> {
+                        if i >= count {
+                            return Ok(None);
+                        }
+                        let extra_start = i;
+                        let (extra, _) = read_line(&lines, &mut i);
+                        let line = ((extra_start + 1) as i64).wrapping_add(offset);
+                        Ok(Some(stream_toks(pp_tokens(&extra)?, line)))
+                    };
+                    self.expand_line(&line, eff_line, budget, &mut more)
+                        .map_err(at)?
+                };
+                let extra_lines = i - start - consumed;
+                append_checked(&mut self.out, &expanded).map_err(at)?;
+                push_newlines(&mut self.out, consumed + extra_lines).map_err(at)?;
                 continue;
             };
             if active {
                 validate_charset(&line).map_err(at)?;
             }
             let directive = directive.trim_start();
-            let name_len = directive
-                .bytes()
-                .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-                .count();
-            let (name, rest) = directive.split_at(name_len);
+            let (name, rest) = split_ident(directive);
             match name {
                 "ifdef" | "ifndef" => {
-                    if conds.len() >= MAX_IF_DEPTH {
-                        return Err(at(format!("#if nests deeper than {MAX_IF_DEPTH}")));
-                    }
                     let holds = if active {
-                        let toks = pp_tokens(rest).map_err(at)?;
-                        if toks.len() != 1 || !is_ident(&toks[0]) {
-                            return Err(at(format!("#{name} needs a single macro name")));
-                        }
-                        self.is_defined(&toks[0]) == (name == "ifdef")
+                        let message = format!("#{name} needs a single macro name");
+                        let ident = single_ident(rest, &message).map_err(at)?;
+                        self.is_defined(&ident) == (name == "ifdef")
                     } else {
                         false
                     };
-                    conds.push(Cond {
-                        active: active && holds,
-                        taken: holds,
-                        parent: active,
-                        seen_else: false,
-                    });
+                    push_cond(&mut conds, active, holds).map_err(at)?;
                 }
                 "if" => {
-                    if conds.len() >= MAX_IF_DEPTH {
-                        return Err(at(format!("#if nests deeper than {MAX_IF_DEPTH}")));
-                    }
                     let holds = active && self.eval(rest, eff_line).map_err(at)? != 0;
-                    conds.push(Cond {
-                        active: holds,
-                        taken: holds,
-                        parent: active,
-                        seen_else: false,
-                    });
+                    push_cond(&mut conds, active, holds).map_err(at)?;
                 }
                 "elif" => {
                     let c = conds
@@ -344,9 +302,6 @@ impl Preprocessor {
                     }
                     let (parent, taken) = (c.parent, c.taken);
                     let holds = parent && !taken && self.eval(rest, eff_line).map_err(at)? != 0;
-                    let c = conds
-                        .last_mut()
-                        .ok_or_else(|| at("#elif without #if".into()))?;
                     c.active = holds;
                     c.taken |= holds;
                 }
@@ -357,8 +312,8 @@ impl Preprocessor {
                     if c.seen_else {
                         return Err(at("#else after #else".into()));
                     }
-                    if c.parent && !pp_tokens(rest).map_err(at)?.is_empty() {
-                        return Err(at("#else takes no tokens".into()));
+                    if c.parent {
+                        no_tokens(rest, "#else takes no tokens").map_err(at)?;
                     }
                     c.active = c.parent && !c.taken;
                     c.taken = true;
@@ -366,15 +321,13 @@ impl Preprocessor {
                 }
                 "endif" => {
                     let c = conds.pop().ok_or_else(|| at("#endif without #if".into()))?;
-                    if c.parent && !pp_tokens(rest).map_err(at)?.is_empty() {
-                        return Err(at("#endif takes no tokens".into()));
+                    if c.parent {
+                        no_tokens(rest, "#endif takes no tokens").map_err(at)?;
                     }
                 }
                 _ if !active => {}
                 "" if rest.trim().is_empty() => {}
-                "" => {
-                    return Err(at(format!("invalid preprocessor directive #{directive}")));
-                }
+                "" => return Err(at(format!("invalid preprocessor directive #{directive}"))),
                 "version" => {
                     if seen_code {
                         return Err(at("#version must be the first line".into()));
@@ -388,20 +341,14 @@ impl Preprocessor {
                 "undef" => self.undef(rest).map_err(at)?,
                 "error" => return Err(at(format!("#error{rest}"))),
                 "extension" => self.extension(rest, line_no).map_err(at)?,
-                "pragma" => {
-                    if is_global_invariant_pragma(rest) {
-                        self.global_invariant = true;
-                    }
-                }
+                "pragma" => self.global_invariant |= is_global_invariant_pragma(rest),
                 "line" => self.line_directive(rest, eff_line, i as i64).map_err(at)?,
                 other => return Err(at(format!("unknown directive #{other}"))),
             }
-            if name != "version" && !name.is_empty() {
+            if !name.is_empty() && name != "version" {
                 seen_code = true;
             }
-            for _ in 0..consumed {
-                append_checked(&mut self.out, "\n").map_err(at)?;
-            }
+            push_newlines(&mut self.out, consumed).map_err(at)?;
         }
         if !conds.is_empty() {
             return Err("unterminated #if".into());
@@ -425,28 +372,20 @@ impl Preprocessor {
             return Err("#extension must appear before shader code".into());
         }
         if name == "all" {
-            match behavior {
-                "require" | "enable" => {
-                    return Err(format!(
-                        "#extension all : {behavior} is invalid; all allows only warn or disable"
-                    ));
-                }
-                "disable" => self.active.disable_all(),
-                _ => {}
+            if matches!(behavior, "require" | "enable") {
+                return Err(format!(
+                    "#extension all : {behavior} is invalid; all allows only warn or disable"
+                ));
+            }
+            if behavior == "disable" {
+                self.active.disable_all();
             }
         } else if let Some(supported) = self.supported.supported(name) {
             match behavior {
-                "require" => {
-                    if !supported {
-                        return Err(format!("extension {name} is not supported"));
-                    }
-                    self.active.set(name, true);
+                "require" if !supported => {
+                    return Err(format!("extension {name} is not supported"));
                 }
-                "enable" | "warn" => {
-                    if supported {
-                        self.active.set(name, true);
-                    }
-                }
+                "require" | "enable" | "warn" if supported => self.active.set(name, true),
                 "disable" => self.active.set(name, false),
                 _ => {}
             }
@@ -464,32 +403,14 @@ impl Preprocessor {
         budget: usize,
         more: &mut dyn FnMut() -> Result<Option<Vec<StreamTok>>, String>,
     ) -> Result<String, String> {
-        let toks = pp_tokens(line)?;
-        let stream: Vec<StreamTok> = toks
-            .into_iter()
-            .map(|tok| StreamTok {
-                tok,
-                hide: Vec::new(),
-                line: line_no,
-            })
-            .collect();
-        let mut out = Vec::with_capacity(stream.len());
-        let mut stats = ExpandStats { expansions: 0 };
-        let mut emitted = self.emitted_bytes;
-        self.expand(&stream, &mut out, &[], &mut stats, &mut emitted, more)?;
-        self.emitted_bytes = emitted;
-        self.spent_expansions = self.spent_expansions.saturating_add(stats.expansions);
+        let out = self.expand_and_charge(pp_tokens(line)?, line_no, more)?;
         // Join under the remaining byte budget so one line cannot allocate past the cap.
         let mut text = String::new();
         let mut tokens = 0usize;
-        let limit = self.ident_limit();
+        let limit = self.token_limit;
         for tok in &out {
             let tok = tok.tok.as_str();
-            if is_ident(tok) && tok.len() > limit {
-                return Err(format!(
-                    "identifier '{tok}' is longer than {limit} characters"
-                ));
-            }
+            check_ident_len(tok, limit)?;
             match self.unsigned_literal(tok) {
                 Some(digits) => {
                     for piece in ["uint", "(", digits, ")"] {
@@ -501,11 +422,27 @@ impl Preprocessor {
         }
         self.emitted_tokens = self.emitted_tokens.saturating_add(tokens);
         if self.emitted_tokens > MAX_PP_TOKENS {
-            return Err(format!(
-                "preprocessed source exceeds {MAX_PP_TOKENS} tokens"
-            ));
+            return Err(tokens_exceeded());
         }
         Ok(text)
+    }
+
+    /// Expands `toks` on one line, charging the shared byte and expansion budgets.
+    fn expand_and_charge(
+        &mut self,
+        toks: Vec<String>,
+        line_no: i64,
+        more: &mut dyn FnMut() -> Result<Option<Vec<StreamTok>>, String>,
+    ) -> Result<Vec<StreamTok>, String> {
+        let stream = stream_toks(toks, line_no);
+        let mut out = Vec::with_capacity(stream.len());
+        let mut stats = ExpandStats { expansions: 0 };
+        let mut emitted = self.emitted_bytes;
+        let result = self.expand(&stream, &mut out, &[], &mut stats, &mut emitted, more);
+        self.emitted_bytes = emitted;
+        self.spent_expansions = self.spent_expansions.saturating_add(stats.expansions);
+        result?;
+        Ok(out)
     }
 
     /// Rewrites an integer literal with a `u`/`U` suffix into `uint (<digits>)`. The lexer drops
@@ -534,62 +471,26 @@ impl Preprocessor {
         (valid && !digits.is_empty()).then_some(body)
     }
 
-    fn ident_limit(&self) -> usize {
-        self.token_limit
-    }
-
     fn define(&mut self, rest: &str) -> Result<(), String> {
-        let rest = rest.trim_start();
-        let name_len = rest
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-            .count();
-        if name_len == 0 {
+        let (name, after) = split_ident(rest.trim_start());
+        if name.is_empty() {
             return Err("#define needs a name".into());
         }
-        let (name, after) = rest.split_at(name_len);
         if !is_ident(name) {
             return Err(format!("macro name '{name}' is not an identifier"));
         }
-        let name_limit = self.ident_limit();
-        if name_len > name_limit {
-            return Err(format!("macro name is longer than {name_limit} characters"));
+        let limit = self.token_limit;
+        if name.len() > limit {
+            return Err(format!("macro name is longer than {limit} characters"));
         }
-        if name == "defined"
-            || name.starts_with("GL_")
-            || matches!(name, "__LINE__" | "__FILE__" | "__VERSION__")
-        {
+        if is_reserved_macro(name) {
             return Err(format!("macro name '{name}' is reserved"));
         }
         // A '(' right after the name (no space) starts a parameter list.
         let (params, body) = match after.strip_prefix('(') {
             Some(list) => {
                 let close = list.find(')').ok_or("unclosed macro parameter list")?;
-                let inner = list[..close].trim();
-                let params: Vec<String> = if inner.is_empty() {
-                    Vec::new()
-                } else {
-                    let mut params = Vec::new();
-                    for raw in inner.split(',') {
-                        let param = raw.trim();
-                        if param.is_empty() {
-                            return Err("macro parameter list has an empty parameter".into());
-                        }
-                        if !is_ident(param) {
-                            return Err(format!("macro parameter '{param}' is not an identifier"));
-                        }
-                        if params.iter().any(|p| p == param) {
-                            return Err(format!("duplicate macro parameter '{param}'"));
-                        }
-                        if param.len() > name_limit {
-                            return Err(format!(
-                                "macro parameter name is longer than {name_limit} characters"
-                            ));
-                        }
-                        params.push(param.to_string());
-                    }
-                    params
-                };
+                let params = parse_macro_params(&list[..close], limit)?;
                 (Some(params), &list[close + 1..])
             }
             None => (None, after),
@@ -599,41 +500,29 @@ impl Preprocessor {
             first.space_before = false;
         }
         for tok in &body {
-            if is_ident(&tok.text) && tok.text.len() > name_limit {
-                return Err(format!(
-                    "identifier '{}' is longer than {name_limit} characters",
-                    tok.text
-                ));
-            }
+            check_ident_len(&tok.text, limit)?;
         }
         if self.version >= 300 && body.iter().any(|t| t.text == "##") {
             return Err("token pasting (##) is not available in GLSL ES 3.00".into());
         }
         let replacement = Macro { params, body };
-        if let Some(existing) = self.macros.get(name) {
-            if existing.params != replacement.params || existing.body != replacement.body {
-                return Err(format!("macro '{name}' redefined"));
+        match self.macros.get(name) {
+            Some(existing)
+                if existing.params == replacement.params && existing.body == replacement.body => {}
+            Some(_) => return Err(format!("macro '{name}' redefined")),
+            None => {
+                self.macros.insert(name.to_string(), replacement);
             }
-            return Ok(());
         }
-        self.macros.insert(name.to_string(), replacement);
         Ok(())
     }
 
     fn undef(&mut self, rest: &str) -> Result<(), String> {
-        let toks = pp_tokens(rest)?;
-        if toks.len() != 1 || !is_ident(&toks[0]) {
-            return Err("#undef needs a single macro name".into());
-        }
-        let name = toks[0].as_str();
-        if matches!(
-            name,
-            "__LINE__" | "__FILE__" | "__VERSION__" | "GL_ES" | "defined"
-        ) || name.starts_with("GL_")
-        {
+        let name = single_ident(rest, "#undef needs a single macro name")?;
+        if is_reserved_macro(&name) {
             return Err(format!("macro '{name}' cannot be undefined"));
         }
-        self.macros.remove(name);
+        self.macros.remove(&name);
         Ok(())
     }
 
@@ -649,53 +538,10 @@ impl Preprocessor {
         line_no: i64,
         end_phys_line: i64,
     ) -> Result<(), String> {
-        let toks = pp_tokens(rest)?;
-        let stream: Vec<StreamTok> = toks
-            .into_iter()
-            .map(|tok| StreamTok {
-                tok,
-                hide: Vec::new(),
-                line: line_no,
-            })
-            .collect();
-        let mut expanded = Vec::new();
-        let mut stats = ExpandStats { expansions: 0 };
-        let mut emitted = self.emitted_bytes;
-        let mut no_more = || -> Result<Option<Vec<StreamTok>>, String> { Ok(None) };
-        self.expand(
-            &stream,
-            &mut expanded,
-            &[],
-            &mut stats,
-            &mut emitted,
-            &mut no_more,
-        )?;
-        self.emitted_bytes = emitted;
-        self.spent_expansions = self.spent_expansions.saturating_add(stats.expansions);
-        if self.spent_expansions > MAX_MACRO_EXPANSIONS {
-            return Err(format!(
-                "more than {MAX_MACRO_EXPANSIONS} macro expansions in one source"
-            ));
-        }
-        if expanded.is_empty() {
+        let Some(tokens) = self.lex_expanded(pp_tokens(rest)?, line_no)? else {
             return Err("#line needs a line number".into());
-        }
-        let text = expanded
-            .into_iter()
-            .map(|t| t.tok)
-            .collect::<Vec<_>>()
-            .join(" ");
-        let mut tokens = Tokens::default();
-        lex_into(&text, 1, &mut tokens)
-            .map_err(|e| e.trim_start_matches("line 1: ").to_string())?;
-        if tokens.toks.is_empty() {
-            return Err("#line needs a line number".into());
-        }
-        let mut e = IfExpr {
-            toks: &tokens.toks,
-            pos: 0,
-            depth: 0,
         };
+        let mut e = IfExpr::new(&tokens.toks);
         let new_line = e.binary(0, true)?;
         let mut new_file = None;
         if e.pos != e.toks.len() {
@@ -710,6 +556,28 @@ impl Preprocessor {
             self.file_no = file;
         }
         Ok(())
+    }
+
+    /// Expands directive operand tokens and lexes them for `#if`-expression parsing; `None`
+    /// when the expansion produced no tokens.
+    fn lex_expanded(&mut self, toks: Vec<String>, line_no: i64) -> Result<Option<Tokens>, String> {
+        let mut no_more = || -> Result<Option<Vec<StreamTok>>, String> { Ok(None) };
+        let expanded = self.expand_and_charge(toks, line_no, &mut no_more)?;
+        if self.spent_expansions > MAX_MACRO_EXPANSIONS {
+            return Err(expansions_exceeded());
+        }
+        if expanded.is_empty() {
+            return Ok(None);
+        }
+        let text = expanded
+            .into_iter()
+            .map(|t| t.tok)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut tokens = Tokens::default();
+        lex_into(&text, 1, &mut tokens)
+            .map_err(|e| e.trim_start_matches("line 1: ").to_string())?;
+        Ok(Some(tokens))
     }
 
     fn expand(
@@ -743,13 +611,13 @@ impl Preprocessor {
                 i += 1;
                 continue;
             }
-            if tok == "__LINE__" {
-                push_token(out, &tok_line.to_string(), tok_line, emitted)?;
-                i += 1;
-                continue;
-            }
-            if tok == "__FILE__" {
-                push_token(out, &self.file_no.to_string(), tok_line, emitted)?;
+            if tok == "__LINE__" || tok == "__FILE__" {
+                let value = if tok == "__LINE__" {
+                    tok_line
+                } else {
+                    self.file_no
+                };
+                push_token(out, &value.to_string(), tok_line, emitted)?;
                 i += 1;
                 continue;
             }
@@ -759,16 +627,11 @@ impl Preprocessor {
                 i += 1;
                 continue;
             };
-            let call_line = tok_line;
             let (body, next) = match &m.params {
                 None => (
                     m.body
                         .iter()
-                        .map(|t| StreamTok {
-                            tok: t.text.clone(),
-                            hide: Vec::new(),
-                            line: call_line,
-                        })
+                        .map(|t| StreamTok::new(t.text.clone(), tok_line))
                         .collect::<Vec<_>>(),
                     i + 1,
                 ),
@@ -778,61 +641,7 @@ impl Preprocessor {
                         i += 1;
                         continue;
                     }
-                    let mut args: Vec<Vec<StreamTok>> = vec![Vec::new()];
-                    let mut depth = 0i32;
-                    let mut j = i + 2;
-                    let close = loop {
-                        if j >= stream.len() {
-                            match more()? {
-                                Some(mut extra) => {
-                                    for t in &mut extra {
-                                        t.hide = hide.to_vec();
-                                    }
-                                    stream.extend(extra);
-                                    continue;
-                                }
-                                None => {
-                                    return Err(format!(
-                                        "macro call {tok}(...) must fit on one line"
-                                    ));
-                                }
-                            }
-                        }
-                        let (t_tok, t_line) = (stream[j].tok.clone(), stream[j].line);
-                        match t_tok.as_str() {
-                            "(" => {
-                                depth += 1;
-                                args.last_mut()
-                                    .ok_or_else(|| format!("macro {tok} argument missing"))?
-                                    .push(StreamTok {
-                                        tok: t_tok.clone(),
-                                        hide: Vec::new(),
-                                        line: t_line,
-                                    });
-                            }
-                            ")" if depth == 0 => break j,
-                            ")" => {
-                                depth -= 1;
-                                args.last_mut()
-                                    .ok_or_else(|| format!("macro {tok} argument missing"))?
-                                    .push(StreamTok {
-                                        tok: t_tok.clone(),
-                                        hide: Vec::new(),
-                                        line: t_line,
-                                    });
-                            }
-                            "," if depth == 0 => args.push(Vec::new()),
-                            _ => args
-                                .last_mut()
-                                .ok_or_else(|| format!("macro {tok} argument missing"))?
-                                .push(StreamTok {
-                                    tok: t_tok.clone(),
-                                    hide: Vec::new(),
-                                    line: t_line,
-                                }),
-                        }
-                        j += 1;
-                    };
+                    let (args, close) = collect_args(&tok, &mut stream, i, hide, more)?;
                     let close_line = stream[close].line;
                     let empty_call = params.is_empty() && args.len() == 1 && args[0].is_empty();
                     if args.len() != params.len() && !empty_call {
@@ -892,65 +701,27 @@ impl Preprocessor {
         let mut resolved = Vec::with_capacity(toks.len());
         let mut i = 0;
         while i < toks.len() {
-            if toks[i] == "defined" {
-                let paren = toks.get(i + 1).map(String::as_str) == Some("(");
-                let name_at = i + 1 + usize::from(paren);
-                let Some(name) = toks.get(name_at) else {
-                    return Err("'defined' needs a macro name".into());
-                };
-                if !is_ident(name) {
-                    return Err("'defined' needs a macro name".into());
-                }
-                if paren && toks.get(name_at + 1).map(String::as_str) != Some(")") {
-                    return Err("expected ')' in defined(...)".into());
-                }
-                resolved.push(i64::from(self.is_defined(name)).to_string());
-                i = name_at + 1 + usize::from(paren);
-            } else {
+            if toks[i] != "defined" {
                 resolved.push(toks[i].clone());
                 i += 1;
+                continue;
             }
+            let paren = toks.get(i + 1).map(String::as_str) == Some("(");
+            let name_at = i + 1 + usize::from(paren);
+            let name = toks
+                .get(name_at)
+                .filter(|n| is_ident(n.as_str()))
+                .ok_or("'defined' needs a macro name")?;
+            if paren && toks.get(name_at + 1).map(String::as_str) != Some(")") {
+                return Err("expected ')' in defined(...)".into());
+            }
+            resolved.push(i64::from(self.is_defined(name)).to_string());
+            i = name_at + 1 + usize::from(paren);
         }
-        let stream: Vec<StreamTok> = resolved
-            .into_iter()
-            .map(|tok| StreamTok {
-                tok,
-                hide: Vec::new(),
-                line: line_no,
-            })
-            .collect();
-        let mut expanded = Vec::new();
-        let mut stats = ExpandStats { expansions: 0 };
-        let mut emitted = self.emitted_bytes;
-        let mut no_more = || -> Result<Option<Vec<StreamTok>>, String> { Ok(None) };
-        self.expand(
-            &stream,
-            &mut expanded,
-            &[],
-            &mut stats,
-            &mut emitted,
-            &mut no_more,
-        )?;
-        self.emitted_bytes = emitted;
-        self.spent_expansions = self.spent_expansions.saturating_add(stats.expansions);
-        if self.spent_expansions > MAX_MACRO_EXPANSIONS {
-            return Err(format!(
-                "more than {MAX_MACRO_EXPANSIONS} macro expansions in one source"
-            ));
-        }
-        let text = expanded
-            .into_iter()
-            .map(|t| t.tok)
-            .collect::<Vec<_>>()
-            .join(" ");
-        let mut tokens = Tokens::default();
-        lex_into(&text, 1, &mut tokens)
-            .map_err(|e| e.trim_start_matches("line 1: ").to_string())?;
-        let mut e = IfExpr {
-            toks: &tokens.toks,
-            pos: 0,
-            depth: 0,
+        let Some(tokens) = self.lex_expanded(resolved, line_no)? else {
+            return Err("incomplete #if expression".into());
         };
+        let mut e = IfExpr::new(&tokens.toks);
         let v = e.binary(0, true)?;
         if e.pos != e.toks.len() {
             return Err("unexpected tokens in #if".into());
@@ -979,37 +750,42 @@ fn substitute(
         }
         let piece: Vec<StreamTok> = match params.iter().position(|p| *p == tok.text) {
             Some(k) => args.get(k).cloned().unwrap_or_default(),
-            None => vec![StreamTok {
-                tok: tok.text.clone(),
-                hide: Vec::new(),
-                line: body_line,
-            }],
+            None => vec![StreamTok::new(tok.text.clone(), body_line)],
         };
         if piece.is_empty() {
             glueable = false;
             glue = false;
             continue;
         }
-        if glue {
-            if glueable {
-                if let Some(last) = out.pop() {
-                    let mut merged = last;
-                    merged.tok.push_str(&piece[0].tok);
-                    out.push(merged);
-                } else {
-                    out.push(piece[0].clone());
-                }
-            } else {
-                out.push(piece[0].clone());
+        let last = if glue && glueable { out.pop() } else { None };
+        match last {
+            Some(prev) => {
+                let mut merged = prev;
+                merged.tok.push_str(&piece[0].tok);
+                out.push(merged);
+                out.extend(piece[1..].iter().cloned());
             }
-            out.extend(piece[1..].iter().cloned());
-            glue = false;
-        } else {
-            out.extend(piece);
+            None => out.extend(piece),
         }
+        glue = false;
         glueable = true;
     }
     out
+}
+
+/// A budget error naming the preprocessed byte cap.
+fn bytes_exceeded() -> String {
+    format!("preprocessed source exceeds {MAX_PREPROCESSED_BYTES} bytes")
+}
+
+/// A budget error naming the preprocessed token cap.
+fn tokens_exceeded() -> String {
+    format!("preprocessed source exceeds {MAX_PP_TOKENS} tokens")
+}
+
+/// A budget error naming the per-source macro expansion cap.
+fn expansions_exceeded() -> String {
+    format!("more than {MAX_MACRO_EXPANSIONS} macro expansions in one source")
 }
 
 /// Appends one expanded token, failing once the token or byte budget is spent. The byte count
@@ -1022,31 +798,29 @@ fn push_token(
 ) -> Result<(), String> {
     *emitted = emitted.saturating_add(tok.len() + 1);
     if *emitted > MAX_PREPROCESSED_BYTES {
-        return Err(format!(
-            "preprocessed source exceeds {MAX_PREPROCESSED_BYTES} bytes"
-        ));
+        return Err(bytes_exceeded());
     }
     if out.len() >= MAX_PP_TOKENS {
-        return Err(format!(
-            "preprocessed source exceeds {MAX_PP_TOKENS} tokens"
-        ));
+        return Err(tokens_exceeded());
     }
-    out.push(StreamTok {
-        tok: tok.to_string(),
-        hide: Vec::new(),
-        line,
-    });
+    out.push(StreamTok::new(tok.to_string(), line));
     Ok(())
 }
 
 /// Appends `text`, failing before the global preprocessed byte cap is exceeded.
 fn append_checked(out: &mut String, text: &str) -> Result<(), String> {
     if out.len() + text.len() > MAX_PREPROCESSED_BYTES {
-        return Err(format!(
-            "preprocessed source exceeds {MAX_PREPROCESSED_BYTES} bytes"
-        ));
+        return Err(bytes_exceeded());
     }
     out.push_str(text);
+    Ok(())
+}
+
+/// Appends `n` newlines so the output keeps the source's line numbering.
+fn push_newlines(out: &mut String, n: usize) -> Result<(), String> {
+    for _ in 0..n {
+        append_checked(out, "\n")?;
+    }
     Ok(())
 }
 
@@ -1059,9 +833,7 @@ fn push_out(
 ) -> Result<(), String> {
     let extra = piece.len() + usize::from(*tokens > 0);
     if text.len() + extra > budget {
-        return Err(format!(
-            "preprocessed source exceeds {MAX_PREPROCESSED_BYTES} bytes"
-        ));
+        return Err(bytes_exceeded());
     }
     if *tokens > 0 {
         text.push(' ');
@@ -1077,48 +849,165 @@ fn is_ident(s: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// Rejects characters outside the GLSL source character set.
-pub(crate) fn validate_charset(text: &str) -> Result<(), String> {
-    for b in text.bytes() {
-        let ok = b.is_ascii_alphanumeric()
-            || b.is_ascii_whitespace()
-            || matches!(
-                b,
-                b'_' | b'.'
-                    | b'+'
-                    | b'-'
-                    | b'/'
-                    | b'*'
-                    | b'%'
-                    | b'<'
-                    | b'>'
-                    | b'['
-                    | b']'
-                    | b'('
-                    | b')'
-                    | b'{'
-                    | b'}'
-                    | b'^'
-                    | b'|'
-                    | b'&'
-                    | b'~'
-                    | b'='
-                    | b'!'
-                    | b':'
-                    | b';'
-                    | b','
-                    | b'?'
-                    | b'#'
-                    | b'\\'
-            );
-        if !ok {
-            return Err(format!(
-                "invalid character '{}' in shader source",
-                char::from(b)
-            ));
-        }
+/// Splits leading identifier bytes from `text`, returning the name and the remainder.
+fn split_ident(text: &str) -> (&str, &str) {
+    let len = text
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        .count();
+    text.split_at(len)
+}
+
+/// Rejects an identifier longer than the WebGL API's token length limit.
+fn check_ident_len(tok: &str, limit: usize) -> Result<(), String> {
+    if is_ident(tok) && tok.len() > limit {
+        return Err(format!(
+            "identifier '{tok}' is longer than {limit} characters"
+        ));
     }
     Ok(())
+}
+
+/// True for macro names the preprocessor owns: `defined`, the built-ins and the `GL_` prefix.
+fn is_reserved_macro(name: &str) -> bool {
+    name == "defined"
+        || name.starts_with("GL_")
+        || matches!(name, "__LINE__" | "__FILE__" | "__VERSION__")
+}
+
+/// Parses a function-like macro's parameter list, rejecting empty, duplicate, non-identifier
+/// and over-long parameters.
+fn parse_macro_params(inner: &str, limit: usize) -> Result<Vec<String>, String> {
+    let inner = inner.trim();
+    if inner.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut params: Vec<String> = Vec::new();
+    for raw in inner.split(',') {
+        let param = raw.trim();
+        if param.is_empty() {
+            return Err("macro parameter list has an empty parameter".into());
+        }
+        if !is_ident(param) {
+            return Err(format!("macro parameter '{param}' is not an identifier"));
+        }
+        if params.iter().any(|p| p == param) {
+            return Err(format!("duplicate macro parameter '{param}'"));
+        }
+        if param.len() > limit {
+            return Err(format!(
+                "macro parameter name is longer than {limit} characters"
+            ));
+        }
+        params.push(param.to_string());
+    }
+    Ok(params)
+}
+
+/// Splits a directive's operand into the single macro name it must be.
+fn single_ident(rest: &str, message: &str) -> Result<String, String> {
+    let toks = pp_tokens(rest)?;
+    match toks.as_slice() {
+        [only] if is_ident(only) => Ok(only.clone()),
+        _ => Err(message.to_string()),
+    }
+}
+
+/// Fails when a directive that takes no operands carries tokens.
+fn no_tokens(rest: &str, message: &str) -> Result<(), String> {
+    if pp_tokens(rest)?.is_empty() {
+        Ok(())
+    } else {
+        Err(message.to_string())
+    }
+}
+
+/// Pushes an `#if`/`#ifdef` region, rejecting a chain nested past the cap.
+fn push_cond(conds: &mut Vec<Cond>, parent: bool, holds: bool) -> Result<(), String> {
+    if conds.len() >= MAX_IF_DEPTH {
+        return Err(format!("#if nests deeper than {MAX_IF_DEPTH}"));
+    }
+    conds.push(Cond {
+        active: parent && holds,
+        taken: holds,
+        parent,
+        seen_else: false,
+    });
+    Ok(())
+}
+
+/// Reads one logical line starting at `*i`, joining backslash continuations, and advances `*i`.
+fn read_line(lines: &[&str], i: &mut usize) -> (String, usize) {
+    let start = *i;
+    let mut line = String::from(lines[*i]);
+    *i += 1;
+    while line.ends_with('\\') && *i < lines.len() {
+        line.pop();
+        line.push_str(lines[*i]);
+        *i += 1;
+    }
+    (line, *i - start)
+}
+
+/// Collects a function-like macro call's arguments from `stream` at the `(` after `name`,
+/// pulling more lines through `more` when the call spans lines.
+fn collect_args(
+    name: &str,
+    stream: &mut Vec<StreamTok>,
+    open: usize,
+    hide: &[String],
+    more: &mut dyn FnMut() -> Result<Option<Vec<StreamTok>>, String>,
+) -> Result<(Vec<Vec<StreamTok>>, usize), String> {
+    let mut args: Vec<Vec<StreamTok>> = Vec::new();
+    let mut current: Vec<StreamTok> = Vec::new();
+    let mut depth = 0i32;
+    let mut j = open + 2;
+    let close = loop {
+        if j >= stream.len() {
+            let Some(mut extra) = more()? else {
+                return Err(format!("macro call {name}(...) must fit on one line"));
+            };
+            for t in &mut extra {
+                t.hide = hide.to_vec();
+            }
+            stream.extend(extra);
+            continue;
+        }
+        let (t_tok, t_line) = (stream[j].tok.clone(), stream[j].line);
+        if t_tok == ")" && depth == 0 {
+            args.push(current);
+            break j;
+        }
+        if t_tok == "," && depth == 0 {
+            args.push(std::mem::take(&mut current));
+        } else {
+            match t_tok.as_str() {
+                "(" => depth += 1,
+                ")" => depth -= 1,
+                _ => {}
+            }
+            current.push(StreamTok::new(t_tok, t_line));
+        }
+        j += 1;
+    };
+    Ok((args, close))
+}
+
+/// Characters GLSL allows besides alphanumerics and ASCII whitespace.
+const PUNCTUATION: &[u8] = b"_.+-/*%<>[](){}^|&~=!:;,?#\\";
+
+/// Rejects characters outside the GLSL source character set.
+pub(crate) fn validate_charset(text: &str) -> Result<(), String> {
+    let invalid = text.bytes().find(|b| {
+        !(b.is_ascii_alphanumeric() || b.is_ascii_whitespace() || PUNCTUATION.contains(b))
+    });
+    match invalid {
+        Some(b) => Err(format!(
+            "invalid character '{}' in shader source",
+            char::from(b)
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Splits a line into preprocessor tokens; whitespace is dropped and re-inserted on output.
@@ -1166,17 +1055,12 @@ fn pp_tokens_with_ws(text: &str) -> Result<Vec<MacroTok>, String> {
             }
         } else {
             let rest = &text[i..];
-            let op = [
-                "<<=", ">>=", "##", "&&", "||", "^^", "==", "!=", "<=", ">=", "<<", ">>", "+=",
-                "-=", "*=", "/=", "%=", "&=", "|=", "^=", "++", "--",
-            ]
-            .iter()
-            .find(|op| rest.starts_with(*op));
-            if let Some(op) = op {
-                i += op.len();
-            } else {
-                let ch = text[i..].chars().next().ok_or("unexpected end of line")?;
-                i += ch.len_utf8();
+            match PP_OPERATORS.iter().find(|op| rest.starts_with(**op)) {
+                Some(op) => i += op.len(),
+                None => {
+                    let ch = rest.chars().next().ok_or("unexpected end of line")?;
+                    i += ch.len_utf8();
+                }
             }
         }
         out.push(MacroTok {
@@ -1191,52 +1075,48 @@ fn pp_tokens_with_ws(text: &str) -> Result<Vec<MacroTok>, String> {
 /// First line with non-whitespace outside comments, without copying the whole source.
 fn first_code_line(src: &str) -> Option<String> {
     let b = src.as_bytes();
-    let mut line: Vec<u8> = Vec::new();
     let mut block = false;
     let mut i = 0;
-    while i <= b.len() {
-        let at_end = i == b.len();
-        if !at_end && block {
-            if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
-                block = false;
+    while i < b.len() {
+        let mut text: Vec<u8> = Vec::new();
+        while i < b.len() && b[i] != b'\n' {
+            if block {
+                if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    block = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+                break;
+            }
+            if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+                block = true;
                 i += 2;
                 continue;
             }
-            if b[i] == b'\n' {
-                if line.iter().any(|c| !c.is_ascii_whitespace()) {
-                    return Some(String::from_utf8(line).unwrap_or_default());
-                }
-                line.clear();
-            }
+            text.push(b[i]);
             i += 1;
-            continue;
         }
-        if !at_end && b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-            continue;
+        if let Some(line) = code_line(&text) {
+            return Some(line);
         }
-        if !at_end && b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
-            block = true;
-            i += 2;
-            continue;
-        }
-        if at_end || b[i] == b'\n' {
-            if line.iter().any(|c| !c.is_ascii_whitespace()) {
-                return Some(String::from_utf8(line).unwrap_or_default());
-            }
-            line.clear();
-            if at_end {
-                return None;
-            }
-            i += 1;
-            continue;
-        }
-        line.push(b[i]);
         i += 1;
     }
     None
+}
+
+/// The line's text when it holds anything other than ASCII whitespace.
+fn code_line(line: &[u8]) -> Option<String> {
+    if !line.iter().any(|c| !c.is_ascii_whitespace()) {
+        return None;
+    }
+    Some(String::from_utf8(line.to_vec()).unwrap_or_default())
 }
 
 /// Replaces comments with spaces, keeping newlines so line numbers stay put.
@@ -1251,69 +1131,47 @@ fn strip_comments(src: &str) -> Result<String, String> {
     while i < b.len() {
         if b[i] == b'/' && b.get(i + 1) == Some(&b'/') {
             i += 2;
-            while i < b.len() {
-                if b[i] == b'\n' {
-                    break;
-                }
+            while i < b.len() && b[i] != b'\n' {
                 // A backslash immediately before a newline continues the line comment, so the
                 // next line stays part of the comment; keep the newline for line numbers.
-                if b[i] == b'\\' {
-                    if b.get(i + 1) == Some(&b'\n') {
-                        out.push(b'\n');
-                        line += 1;
-                        i += 2;
-                        continue;
-                    }
-                    if b.get(i + 1) == Some(&b'\r') && b.get(i + 2) == Some(&b'\n') {
-                        out.push(b'\n');
-                        line += 1;
-                        i += 3;
-                        continue;
-                    }
+                let continued = b[i] == b'\\'
+                    && (b.get(i + 1) == Some(&b'\n')
+                        || (b.get(i + 1) == Some(&b'\r') && b.get(i + 2) == Some(&b'\n')));
+                if !continued {
+                    i += 1;
+                    continue;
                 }
-                i += 1;
+                out.push(b'\n');
+                line += 1;
+                i += if b.get(i + 1) == Some(&b'\n') { 2 } else { 3 };
             }
         } else if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
             let start_line = line;
             i += 2;
             let mut closed = false;
-            if directive_line {
-                while i < b.len() {
-                    if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
-                        closed = true;
-                        i += 2;
-                        break;
-                    }
-                    if b[i] == b'\n' {
-                        line += 1;
+            while i < b.len() {
+                if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
+                    closed = true;
+                    i += 2;
+                    break;
+                }
+                if b[i] == b'\n' {
+                    line += 1;
+                    if directive_line {
                         deferred_newlines += 1;
+                    } else {
+                        out.push(b'\n');
                     }
-                    i += 1;
+                } else if !directive_line {
+                    out.push(b' ');
                 }
-                if !closed {
-                    return Err(format!("line {start_line}: unterminated block comment"));
-                }
-                out.push(b' ');
-            } else {
-                while i < b.len() {
-                    if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
-                        closed = true;
-                        i += 2;
-                        break;
-                    }
-                    if b[i] == b'\n' {
-                        line += 1;
-                    }
-                    out.push(if b[i] == b'\n' { b'\n' } else { b' ' });
-                    i += 1;
-                }
-                if !closed {
-                    return Err(format!("line {start_line}: unterminated block comment"));
-                }
-                out.push(b' ');
+                i += 1;
+            }
+            if !closed {
+                return Err(format!("line {start_line}: unterminated block comment"));
             }
             // A comment separates adjacent tokens.
-            continue;
+            out.push(b' ');
         } else if b[i] == b'\n' {
             line += 1;
             out.push(b'\n');
@@ -1339,6 +1197,54 @@ fn strip_comments(src: &str) -> Result<String, String> {
     Ok(String::from_utf8(out).unwrap_or_default())
 }
 
+/// Precedence of an `#if` binary operator, or `None` when the token is not one.
+fn if_op_precedence(tok: &Tok) -> Option<u8> {
+    Some(match tok {
+        Tok::OrOr => 1,
+        Tok::AndAnd => 2,
+        Tok::Pipe => 3,
+        Tok::Caret => 4,
+        Tok::Amp => 5,
+        Tok::EqEq | Tok::NotEq => 6,
+        Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge => 7,
+        Tok::Shl | Tok::Shr => 8,
+        Tok::Plus | Tok::Minus => 9,
+        Tok::Star | Tok::Slash | Tok::Percent => 10,
+        _ => return None,
+    })
+}
+
+/// Applies one `#if` binary operator; division by zero only fails when `eval` is set.
+fn if_binary_op(tok: &Tok, lhs: i64, rhs: i64, eval: bool) -> Result<i64, String> {
+    Ok(match tok {
+        Tok::OrOr => i64::from(lhs != 0 || rhs != 0),
+        Tok::AndAnd => i64::from(lhs != 0 && rhs != 0),
+        Tok::Pipe => lhs | rhs,
+        Tok::Caret => lhs ^ rhs,
+        Tok::Amp => lhs & rhs,
+        Tok::EqEq => i64::from(lhs == rhs),
+        Tok::NotEq => i64::from(lhs != rhs),
+        Tok::Lt => i64::from(lhs < rhs),
+        Tok::Le => i64::from(lhs <= rhs),
+        Tok::Gt => i64::from(lhs > rhs),
+        Tok::Ge => i64::from(lhs >= rhs),
+        Tok::Shl => lhs.wrapping_shl(rhs as u32),
+        Tok::Shr => lhs.wrapping_shr(rhs as u32),
+        Tok::Plus => lhs.wrapping_add(rhs),
+        Tok::Minus => lhs.wrapping_sub(rhs),
+        Tok::Star => lhs.wrapping_mul(rhs),
+        Tok::Slash | Tok::Percent if rhs == 0 => {
+            if eval {
+                return Err("division by zero in #if".into());
+            }
+            0
+        }
+        Tok::Slash => lhs.wrapping_div(rhs),
+        Tok::Percent => lhs.wrapping_rem(rhs),
+        _ => lhs,
+    })
+}
+
 /// Precedence climbing over `#if` integer expressions.
 struct IfExpr<'a> {
     toks: &'a [Tok],
@@ -1347,25 +1253,24 @@ struct IfExpr<'a> {
     depth: usize,
 }
 
-impl IfExpr<'_> {
+impl<'a> IfExpr<'a> {
+    /// Parses `toks` from the start, with no parentheses open yet.
+    fn new(toks: &'a [Tok]) -> Self {
+        Self {
+            toks,
+            pos: 0,
+            depth: 0,
+        }
+    }
+
     fn binary(&mut self, min_prec: u8, eval: bool) -> Result<i64, String> {
         let mut lhs = self.unary(eval)?;
         loop {
             let Some(tok) = self.toks.get(self.pos) else {
                 return Ok(lhs);
             };
-            let prec = match tok {
-                Tok::OrOr => 1,
-                Tok::AndAnd => 2,
-                Tok::Pipe => 3,
-                Tok::Caret => 4,
-                Tok::Amp => 5,
-                Tok::EqEq | Tok::NotEq => 6,
-                Tok::Lt | Tok::Le | Tok::Gt | Tok::Ge => 7,
-                Tok::Shl | Tok::Shr => 8,
-                Tok::Plus | Tok::Minus => 9,
-                Tok::Star | Tok::Slash | Tok::Percent => 10,
-                _ => return Ok(lhs),
+            let Some(prec) = if_op_precedence(tok) else {
+                return Ok(lhs);
             };
             if prec < min_prec {
                 return Ok(lhs);
@@ -1379,33 +1284,7 @@ impl IfExpr<'_> {
                     _ => true,
                 };
             let rhs = self.binary(prec + 1, rhs_eval)?;
-            lhs = match tok {
-                Tok::OrOr => i64::from(lhs != 0 || rhs != 0),
-                Tok::AndAnd => i64::from(lhs != 0 && rhs != 0),
-                Tok::Pipe => lhs | rhs,
-                Tok::Caret => lhs ^ rhs,
-                Tok::Amp => lhs & rhs,
-                Tok::EqEq => i64::from(lhs == rhs),
-                Tok::NotEq => i64::from(lhs != rhs),
-                Tok::Lt => i64::from(lhs < rhs),
-                Tok::Le => i64::from(lhs <= rhs),
-                Tok::Gt => i64::from(lhs > rhs),
-                Tok::Ge => i64::from(lhs >= rhs),
-                Tok::Shl => lhs.wrapping_shl(rhs as u32),
-                Tok::Shr => lhs.wrapping_shr(rhs as u32),
-                Tok::Plus => lhs.wrapping_add(rhs),
-                Tok::Minus => lhs.wrapping_sub(rhs),
-                Tok::Star => lhs.wrapping_mul(rhs),
-                Tok::Slash | Tok::Percent if rhs == 0 => {
-                    if eval {
-                        return Err("division by zero in #if".into());
-                    }
-                    0
-                }
-                Tok::Slash => lhs.wrapping_div(rhs),
-                Tok::Percent => lhs.wrapping_rem(rhs),
-                _ => lhs,
-            };
+            lhs = if_binary_op(&tok, lhs, rhs, eval)?;
         }
     }
 

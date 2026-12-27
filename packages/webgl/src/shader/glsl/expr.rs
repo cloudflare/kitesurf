@@ -30,68 +30,38 @@ impl Arg {
 
 /// Builtins GLSL ES 1.00 lacks.
 fn is_es3_builtin(name: &str) -> bool {
-    matches!(
-        name,
-        "trunc"
-            | "round"
-            | "roundEven"
-            | "sinh"
-            | "cosh"
-            | "tanh"
-            | "isnan"
-            | "isinf"
-            | "floatBitsToInt"
-            | "intBitsToFloat"
-            | "floatBitsToUint"
-            | "uintBitsToFloat"
-            | "transpose"
-            | "determinant"
-            | "inverse"
-            | "outerProduct"
-            | "asinh"
-            | "acosh"
-            | "atanh"
-            | "modf"
-            | "packUnorm2x16"
-            | "unpackUnorm2x16"
-            | "packSnorm2x16"
-            | "unpackSnorm2x16"
-            | "packUnorm4x8"
-            | "unpackUnorm4x8"
-            | "packHalf2x16"
-            | "unpackHalf2x16"
-            | "packSnorm4x8"
-            | "unpackSnorm4x8"
-            | "bitCount"
-            | "findLSB"
-            | "findMSB"
-            | "bitfieldReverse"
-            | "bitfieldExtract"
-            | "bitfieldInsert"
-            | "ldexp"
-            | "frexp"
-    )
+    match name {
+        "trunc" | "round" | "roundEven" | "sinh" | "cosh" | "tanh" | "isnan" | "isinf"
+        | "floatBitsToInt" | "intBitsToFloat" | "floatBitsToUint" | "uintBitsToFloat"
+        | "transpose" | "determinant" | "inverse" | "outerProduct" | "asinh" | "acosh"
+        | "atanh" | "modf" | "packUnorm2x16" | "unpackUnorm2x16" | "packSnorm2x16"
+        | "unpackSnorm2x16" | "packUnorm4x8" | "unpackUnorm4x8" | "packHalf2x16"
+        | "unpackHalf2x16" | "packSnorm4x8" | "unpackSnorm4x8" | "bitCount" | "findLSB"
+        | "findMSB" | "bitfieldReverse" | "bitfieldExtract" | "bitfieldInsert" | "ldexp"
+        | "frexp" => true,
+        _ => false,
+    }
 }
 
 /// Texture builtins GLSL ES 1.00 lacks.
 fn is_es3_texture(name: &str) -> bool {
-    matches!(
-        name,
+    match name {
         "texture"
-            | "textureLod"
-            | "texelFetch"
-            | "textureSize"
-            | "textureGrad"
-            | "textureProjLod"
-            | "textureOffset"
-            | "texelFetchOffset"
-            | "textureLodOffset"
-            | "textureGradOffset"
-            | "textureProjOffset"
-            | "textureProjLodOffset"
-            | "textureProjGradOffset"
-            | "textureProjGrad"
-    )
+        | "textureLod"
+        | "texelFetch"
+        | "textureSize"
+        | "textureGrad"
+        | "textureProjLod"
+        | "textureOffset"
+        | "texelFetchOffset"
+        | "textureLodOffset"
+        | "textureGradOffset"
+        | "textureProjOffset"
+        | "textureProjLodOffset"
+        | "textureProjGradOffset"
+        | "textureProjGrad" => true,
+        _ => false,
+    }
 }
 
 fn is_derivative(name: &str) -> bool {
@@ -100,61 +70,57 @@ fn is_derivative(name: &str) -> bool {
 
 /// `EXT_shader_texture_lod` entry points, which ESSL 3.00 replaces with `texture*`.
 fn is_texture_lod_ext(name: &str) -> bool {
-    matches!(
-        name,
+    match name {
         "texture2DLodEXT"
-            | "textureCubeLodEXT"
-            | "texture2DProjLodEXT"
-            | "texture2DGradEXT"
-            | "texture2DProjGradEXT"
-            | "textureCubeGradEXT"
-    )
+        | "textureCubeLodEXT"
+        | "texture2DProjLodEXT"
+        | "texture2DGradEXT"
+        | "texture2DProjGradEXT"
+        | "textureCubeGradEXT" => true,
+        _ => false,
+    }
 }
 
 /// Builtins whose result is a `uint`, so a following `>>` is logical.
 fn is_uint_builtin(name: &str) -> bool {
-    matches!(
-        name,
-        "floatBitsToUint"
-            | "packUnorm2x16"
-            | "packSnorm2x16"
-            | "packUnorm4x8"
-            | "packSnorm4x8"
-            | "packHalf2x16"
-    )
+    match name {
+        "floatBitsToUint" | "packUnorm2x16" | "packSnorm2x16" | "packUnorm4x8" | "packSnorm4x8"
+        | "packHalf2x16" => true,
+        _ => false,
+    }
 }
 
 pub(super) fn is_texture_function(name: &str) -> bool {
-    matches!(
-        name,
+    match name {
         "texture"
-            | "texture2D"
-            | "texture2DLod"
-            | "texture2DLodEXT"
-            | "texture2DProj"
-            | "texture2DProjLod"
-            | "texture2DProjLodEXT"
-            | "textureProj"
-            | "textureProjLod"
-            | "textureCube"
-            | "textureCubeLod"
-            | "textureCubeLodEXT"
-            | "textureLod"
-            | "texelFetch"
-            | "textureSize"
-            | "textureGrad"
-            | "texture2DGradEXT"
-            | "textureCubeGradEXT"
-            | "textureOffset"
-            | "texelFetchOffset"
-            | "textureLodOffset"
-            | "textureGradOffset"
-            | "textureProjOffset"
-            | "textureProjLodOffset"
-            | "textureProjGradOffset"
-            | "textureProjGrad"
-            | "texture2DProjGradEXT"
-    )
+        | "texture2D"
+        | "texture2DLod"
+        | "texture2DLodEXT"
+        | "texture2DProj"
+        | "texture2DProjLod"
+        | "texture2DProjLodEXT"
+        | "textureProj"
+        | "textureProjLod"
+        | "textureCube"
+        | "textureCubeLod"
+        | "textureCubeLodEXT"
+        | "textureLod"
+        | "texelFetch"
+        | "textureSize"
+        | "textureGrad"
+        | "texture2DGradEXT"
+        | "textureCubeGradEXT"
+        | "textureOffset"
+        | "texelFetchOffset"
+        | "textureLodOffset"
+        | "textureGradOffset"
+        | "textureProjOffset"
+        | "textureProjLodOffset"
+        | "textureProjGradOffset"
+        | "textureProjGrad"
+        | "texture2DProjGradEXT" => true,
+        _ => false,
+    }
 }
 
 enum AssignOp {
@@ -316,21 +282,9 @@ impl Compiler {
             match self.toks.tok(i) {
                 Tok::Dot if matches!(self.toks.tok(i + 1), Tok::Ident(_)) => i += 2,
                 Tok::LBracket => {
-                    let mut depth = 0i32;
-                    loop {
-                        match self.toks.tok(i) {
-                            Tok::LBracket => depth += 1,
-                            Tok::RBracket => {
-                                depth -= 1;
-                                if depth == 0 {
-                                    i += 1;
-                                    break;
-                                }
-                            }
-                            Tok::Eof => return false,
-                            _ => {}
-                        }
-                        i += 1;
+                    i = self.skip_bracket_group(i);
+                    if matches!(self.toks.tok(i), Tok::Eof) {
+                        return false;
                     }
                 }
                 Tok::RParen if open > 0 => {
@@ -390,17 +344,10 @@ impl Compiler {
                     self.toks.pos = start;
                     return Ok(None);
                 }
-                let sel = match self.toks.peek() {
-                    Tok::Ident(s) => s.as_str(),
-                    _ => {
-                        let msg = err_expected_ident(self.toks.peek());
-                        self.advance();
-                        return Err(msg);
-                    }
-                };
+                let sel = self.selector()?;
                 if self.b.struct_def(&place.ty()).is_some() {
-                    let field_unsigned = self.b.field_unsigned(&place.ty(), sel);
-                    let next = self.b.place_field(&place, sel);
+                    let field_unsigned = self.b.field_unsigned(&place.ty(), &sel);
+                    let next = self.b.place_field(&place, &sel);
                     self.advance();
                     place = next?;
                     if let Some(unsigned) = field_unsigned {
@@ -412,7 +359,7 @@ impl Compiler {
                         }
                     }
                 } else {
-                    let next = self.b.place_swizzle(&place, sel);
+                    let next = self.b.place_swizzle(&place, &sel);
                     self.advance();
                     match next {
                         Ok(next) => place = next,
@@ -428,16 +375,7 @@ impl Compiler {
             } else if self.toks.eat(&Tok::LBracket) {
                 let index = self.expr()?;
                 self.toks.expect(&Tok::RBracket)?;
-                if self.version == Version::Essl100
-                    && self.stage == ShaderStage::Fragment
-                    && matches!(place.ty(), Ty::Array { .. })
-                    && !self.b.is_uniform_value(place.root())
-                    && self.b.const_value(&index).is_none()
-                {
-                    return Err(
-                        "fragment shader array indices must be constant-index-expressions".into(),
-                    );
-                }
+                self.check_frag_array_index(&place.ty(), place.root(), &index)?;
                 place = self.b.place_index(&place, &index)?;
             } else if *self.toks.peek() == Tok::RParen && parens > 0 {
                 self.advance();
@@ -457,6 +395,30 @@ impl Compiler {
                 return Ok(Some(place));
             }
         }
+    }
+
+    /// The `.field` or `.swizzle` name at the cursor, or the error for a non-identifier.
+    fn selector(&mut self) -> Result<String, String> {
+        if let Tok::Ident(s) = self.toks.peek() {
+            return Ok(s.as_str().to_owned());
+        }
+        let msg = err_expected_ident(self.toks.peek());
+        self.advance();
+        Err(msg)
+    }
+
+    /// Rejects a non-constant array index in a GLSL ES 1.00 fragment shader.
+    fn check_frag_array_index(&self, ty: &Ty, root: &Val, index: &Val) -> Result<(), String> {
+        if self.version != Version::Essl100 || self.stage != ShaderStage::Fragment {
+            return Ok(());
+        }
+        if !matches!(ty, Ty::Array { .. })
+            || self.b.is_uniform_value(root)
+            || self.b.const_value(index).is_some()
+        {
+            return Ok(());
+        }
+        Err("fragment shader array indices must be constant-index-expressions".into())
     }
 
     fn frag_data_place(&mut self) -> Result<Option<Place>, String> {
@@ -548,75 +510,50 @@ impl Compiler {
     /// texture, or assigns, so the ternary lowers to a masked branch instead of `Select`.
     fn ternary_needs_branch(&self) -> bool {
         let then_start = self.toks.pos;
+        let colon = self.ternary_arm_end(then_start, false);
+        if *self.toks.tok(colon) != Tok::Colon {
+            return false;
+        }
+        let else_start = colon + 1;
+        let else_end = self.ternary_arm_end(else_start, true);
+        self.arm_has_work(then_start, colon) || self.arm_has_work(else_start, else_end)
+    }
+
+    /// Index of the token ending the ternary arm at `from`: its `:`, an unmatched closing
+    /// bracket, `;`, or `Eof`. A top-level `,` also ends the else arm (`allow_comma`).
+    fn ternary_arm_end(&self, from: usize, allow_comma: bool) -> usize {
         let mut depth = 0i32;
         let mut pending = 0u32;
-        let mut i = then_start;
-        let colon = loop {
+        let mut i = from;
+        loop {
             match self.toks.tok(i) {
-                Tok::Eof | Tok::Semi => return false,
+                Tok::Eof | Tok::Semi => return i,
+                Tok::Comma if allow_comma => return i,
                 Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
                 Tok::RParen | Tok::RBracket | Tok::RBrace => {
                     if depth == 0 {
-                        return false;
+                        return i;
                     }
                     depth -= 1;
                 }
                 Tok::Question if depth == 0 => pending += 1,
                 Tok::Colon if depth == 0 => {
                     if pending == 0 {
-                        break i;
+                        return i;
                     }
                     pending -= 1;
                 }
                 _ => {}
             }
             i += 1;
-        };
-        let else_start = colon + 1;
-        depth = 0;
-        pending = 0;
-        i = else_start;
-        let else_end = loop {
-            match self.toks.tok(i) {
-                Tok::Eof | Tok::Semi | Tok::Comma => break i,
-                Tok::LParen | Tok::LBracket | Tok::LBrace => depth += 1,
-                Tok::RParen | Tok::RBracket | Tok::RBrace => {
-                    if depth == 0 {
-                        break i;
-                    }
-                    depth -= 1;
-                }
-                Tok::Question if depth == 0 => pending += 1,
-                Tok::Colon if depth == 0 => {
-                    if pending == 0 {
-                        break i;
-                    }
-                    pending -= 1;
-                }
-                _ => {}
-            }
-            i += 1;
-        };
-        self.arm_has_work(then_start, colon) || self.arm_has_work(else_start, else_end)
+        }
     }
 
     /// True when tokens `from..to` contain an assignment, increment/decrement, user call,
     /// texture lookup, or `out`-parameter builtin call.
     fn arm_has_work(&self, from: usize, to: usize) -> bool {
         (from..to).any(|i| match self.toks.tok(i) {
-            Tok::Eq
-            | Tok::PlusEq
-            | Tok::MinusEq
-            | Tok::StarEq
-            | Tok::SlashEq
-            | Tok::PercentEq
-            | Tok::AmpEq
-            | Tok::PipeEq
-            | Tok::CaretEq
-            | Tok::ShlEq
-            | Tok::ShrEq
-            | Tok::PlusPlus
-            | Tok::MinusMinus => true,
+            t if is_assignment_op(t) => true,
             Tok::Ident(name) if *self.toks.tok(i + 1) == Tok::LParen => {
                 self.function_overloads(name).is_some()
                     || is_texture_function(name)
@@ -830,45 +767,16 @@ impl Compiler {
     fn compare_typed(&mut self, cmp: Cmp, a: &Val, b: &Val, ty: &Ty) -> Result<Val, String> {
         match ty {
             Ty::Array { elem, len } => {
-                let elem_ty = elem.as_ref();
-                let mut acc: Option<Val> = None;
-                for i in 0..*len {
-                    let offset = i as usize * elem_ty.lanes();
-                    let ae = a
-                        .try_part(elem_ty.clone(), offset)
-                        .ok_or_else(|| "comparison operand is too small".to_string())?;
-                    let be = b
-                        .try_part(elem_ty.clone(), offset)
-                        .ok_or_else(|| "comparison operand is too small".to_string())?;
-                    let r = self.compare_typed(cmp, &ae, &be, elem_ty)?;
-                    acc = Some(match acc {
-                        Some(prev) => self.combine_equality(prev, r, cmp == Cmp::Eq)?,
-                        None => r,
-                    });
-                }
-                Ok(acc.unwrap_or_else(|| self.b.const_bool(cmp == Cmp::Eq)))
+                let elem_ty = elem.as_ref().clone();
+                let lanes = elem_ty.lanes();
+                let parts = (0..*len).map(|i| (elem_ty.clone(), i as usize * lanes));
+                self.compare_parts(cmp, a, b, parts)
             }
             Ty::Struct { .. } => {
-                let fields = self
-                    .b
-                    .struct_def(ty)
-                    .map(|def| def.fields.clone())
-                    .unwrap_or_default();
-                let mut acc: Option<Val> = None;
-                for field in fields {
-                    let ae = a
-                        .try_part(field.ty.clone(), field.offset)
-                        .ok_or_else(|| "comparison operand is too small".to_string())?;
-                    let be = b
-                        .try_part(field.ty.clone(), field.offset)
-                        .ok_or_else(|| "comparison operand is too small".to_string())?;
-                    let r = self.compare_typed(cmp, &ae, &be, &field.ty)?;
-                    acc = Some(match acc {
-                        Some(prev) => self.combine_equality(prev, r, cmp == Cmp::Eq)?,
-                        None => r,
-                    });
-                }
-                Ok(acc.unwrap_or_else(|| self.b.const_bool(cmp == Cmp::Eq)))
+                let def = self.b.struct_def(ty);
+                let fields = def.map(|d| d.fields.clone()).unwrap_or_default();
+                let parts = fields.into_iter().map(|f| (f.ty, f.offset));
+                self.compare_parts(cmp, a, b, parts)
             }
             _ => {
                 let unsigned = self.is_unsigned(a) || self.is_unsigned(b);
@@ -876,6 +784,31 @@ impl Compiler {
                 self.reduce(&lanes, cmp == Cmp::Eq)
             }
         }
+    }
+
+    /// Folds the comparison of every part of an aggregate value into one bool.
+    fn compare_parts(
+        &mut self,
+        cmp: Cmp,
+        a: &Val,
+        b: &Val,
+        parts: impl Iterator<Item = (Ty, usize)>,
+    ) -> Result<Val, String> {
+        let mut acc: Option<Val> = None;
+        for (part_ty, offset) in parts {
+            let ae = a
+                .try_part(part_ty.clone(), offset)
+                .ok_or_else(|| "comparison operand is too small".to_string())?;
+            let be = b
+                .try_part(part_ty.clone(), offset)
+                .ok_or_else(|| "comparison operand is too small".to_string())?;
+            let r = self.compare_typed(cmp, &ae, &be, &part_ty)?;
+            acc = Some(match acc {
+                Some(prev) => self.combine_equality(prev, r, cmp == Cmp::Eq)?,
+                None => r,
+            });
+        }
+        Ok(acc.unwrap_or_else(|| self.b.const_bool(cmp == Cmp::Eq)))
     }
 
     fn combine_equality(&mut self, a: Val, b: Val, all: bool) -> Result<Val, String> {
@@ -994,23 +927,14 @@ impl Compiler {
     }
 
     fn unary_inner(&mut self) -> Result<Val, String> {
-        let kind = match self.toks.peek() {
-            Tok::Minus => 1,
-            Tok::Plus => 2,
-            Tok::Bang => 3,
-            Tok::Tilde => 4,
-            Tok::PlusPlus => 5,
-            Tok::MinusMinus => 6,
-            _ => 0,
-        };
-        match kind {
-            1 => {
+        match self.toks.peek() {
+            Tok::Minus => {
                 self.advance();
                 let v = self.unary()?;
                 let n = self.b.neg(&v)?;
                 Ok(self.keep_unsigned(n, &[&v]))
             }
-            2 => {
+            Tok::Plus => {
                 self.advance();
                 let v = self.unary()?;
                 if matches!(v.ty, Ty::Struct { .. } | Ty::Array { .. }) || v.ty.kind() == Kind::Bool
@@ -1019,22 +943,23 @@ impl Compiler {
                 }
                 Ok(v)
             }
-            3 => {
+            Tok::Bang => {
                 self.advance();
                 let v = self.unary()?;
                 self.b.not(&v)
             }
-            4 => {
+            Tok::Tilde => {
                 self.advance();
                 self.require_es3("the '~' operator")?;
                 let v = self.unary()?;
                 let ones = self.b.const_i32(-1);
                 self.bitwise_typed(BitOp::Xor, &v, &ones)
             }
-            5 | 6 => {
+            Tok::PlusPlus | Tok::MinusMinus => {
+                let up = *self.toks.peek() == Tok::PlusPlus;
                 self.advance();
                 let place = self.required_place(|| "'++' or '--'".to_string())?;
-                self.step(&place, kind == 5)?;
+                self.step(&place, up)?;
                 self.b.load(&place)
             }
             _ => self.postfix(),
@@ -1076,24 +1001,17 @@ impl Compiler {
                         };
                         return Ok(self.b.const_i32(len as i32));
                     }
-                    let sel = match self.toks.peek() {
-                        Tok::Ident(s) => s.as_str(),
-                        _ => {
-                            let msg = err_expected_ident(self.toks.peek());
-                            self.advance();
-                            return Err(msg);
-                        }
-                    };
+                    let sel = self.selector()?;
                     let is_struct = self.b.struct_def(&v.ty).is_some();
                     let field_unsigned = if is_struct {
-                        self.b.field_unsigned(&v.ty, sel)
+                        self.b.field_unsigned(&v.ty, &sel)
                     } else {
                         None
                     };
                     let next = if is_struct {
-                        self.b.field_value(&v, sel)
+                        self.b.field_value(&v, &sel)
                     } else {
-                        self.b.swizzle(&v, sel)
+                        self.b.swizzle(&v, &sel)
                     };
                     self.advance();
                     v = next?;
@@ -1109,17 +1027,7 @@ impl Compiler {
                     self.advance();
                     let index = self.expr()?;
                     self.toks.expect(&Tok::RBracket)?;
-                    if self.version == Version::Essl100
-                        && self.stage == ShaderStage::Fragment
-                        && matches!(v.ty, Ty::Array { .. })
-                        && !self.b.is_uniform_value(&v)
-                        && self.b.const_value(&index).is_none()
-                    {
-                        return Err(
-                            "fragment shader array indices must be constant-index-expressions"
-                                .into(),
-                        );
-                    }
+                    self.check_frag_array_index(&v.ty, &v, &index)?;
                     let elem = self.b.index(&v, &index)?;
                     v = self.keep_unsigned(elem, &[&v]);
                 }
@@ -1135,19 +1043,10 @@ impl Compiler {
         if let Tok::Ident(name) = self.toks.peek() {
             if *self.toks.peek_at(1) == Tok::LParen {
                 let line = self.toks.line();
-                if name.len() <= MAX_STACK_IDENT {
-                    let mut buf = [0u8; MAX_STACK_IDENT];
-                    let len = name.len();
-                    buf[..len].copy_from_slice(name.as_bytes());
-                    self.advance();
-                    self.toks.expect(&Tok::LParen)?;
-                    if let Ok(word) = std::str::from_utf8(&buf[..len]) {
-                        return self.call(word, line);
-                    }
-                }
-                let name = self.toks.expect_ident()?;
+                let mut buf = [0u8; MAX_STACK_IDENT];
+                let word = self.ident_cow(&mut buf)?;
                 self.toks.expect(&Tok::LParen)?;
-                return self.call(&name, line);
+                return self.call(&word, line);
             }
             if *self.toks.peek_at(1) == Tok::LBracket && self.try_type_named(name)?.is_some() {
                 let name = self.toks.expect_ident()?;
@@ -1930,45 +1829,36 @@ impl Compiler {
             loop {
                 match tok(j) {
                     Tok::Dot => j += 2,
-                    Tok::LBracket => {
-                        let mut depth = 0;
-                        while !matches!(tok(j), Tok::Eof) {
-                            match tok(j) {
-                                Tok::LBracket => depth += 1,
-                                Tok::RBracket => depth -= 1,
-                                _ => {}
-                            }
-                            j += 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                    }
+                    Tok::LBracket => j = self.skip_bracket_group(j),
                     _ => break,
                 }
             }
-            if matches!(
-                tok(j),
-                Tok::Eq
-                    | Tok::PlusEq
-                    | Tok::MinusEq
-                    | Tok::StarEq
-                    | Tok::SlashEq
-                    | Tok::PercentEq
-                    | Tok::AmpEq
-                    | Tok::PipeEq
-                    | Tok::CaretEq
-                    | Tok::ShlEq
-                    | Tok::ShrEq
-                    | Tok::PlusPlus
-                    | Tok::MinusMinus
-            ) {
+            if is_assignment_op(tok(j)) {
                 return true;
             }
             i > 0
                 && matches!(tok(i - 1), Tok::LParen | Tok::Comma)
                 && self.enclosing_call_has_out(i)
         })
+    }
+
+    /// Index just past the `[...]` group starting at `i`, or `Eof` when it is unterminated.
+    fn skip_bracket_group(&self, mut i: usize) -> usize {
+        let mut depth = 0i32;
+        loop {
+            match self.toks.tok(i) {
+                Tok::LBracket => depth += 1,
+                Tok::RBracket => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return i + 1;
+                    }
+                }
+                Tok::Eof => return i,
+                _ => {}
+            }
+            i += 1;
+        }
     }
 
     /// True if the token at `at` is an argument of a user function with an `out` parameter.

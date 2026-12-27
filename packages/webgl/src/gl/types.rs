@@ -851,8 +851,6 @@ pub(super) struct FsSpecVariant {
     pub(super) key: Box<[u32]>,
     /// The program with this variant's fragment stage, sharing every other linked table.
     pub(super) program: Box<CompiledProgram>,
-    /// Kernel recognized for the specialized stage before compaction, as `link_program` does.
-    pub(super) fast_kernel: Option<Box<NativeFragKernel>>,
 }
 
 #[derive(Clone, Debug)]
@@ -862,8 +860,8 @@ pub(super) struct ProgramObject {
     pub(super) linked: bool,
     pub(super) log: String,
     pub(super) compiled: Option<Box<CompiledProgram>>,
-    /// Fragment kernel recognized once at link time, so a draw skips re-recognition.
-    pub(super) fast_kernel: Option<Box<NativeFragKernel>>,
+    /// Gale pre-compiled fragment shader attached after link, if any.
+    pub(super) wasm_kernel: Option<CompiledFragShader>,
     pub(super) locations: Box<[UniformLocationEntry]>,
     /// Uniform location and uniform block names, packed and sorted for binary search.
     pub(super) slab: StringSlab,
@@ -949,7 +947,7 @@ impl ProgramObject {
             linked: false,
             log: String::new(),
             compiled: None,
-            fast_kernel: None,
+            wasm_kernel: None,
             locations: Box::new([]),
             slab: StringSlab::default(),
             vs_uniforms: Box::new([]),
@@ -1011,7 +1009,6 @@ const _: () = assert!(size_of::<Box<ProgramObject>>() <= 4);
 /// the value never lives on `link_program`'s stack frame.
 pub(super) struct LinkedStages {
     pub(super) compiled: Box<CompiledProgram>,
-    pub(super) fast_kernel: Option<Box<NativeFragKernel>>,
     pub(super) vs_uniform_mask: Box<[u64]>,
     pub(super) vs_reads_uniform_block: bool,
     pub(super) fs_branch_slots: Box<[u32]>,
@@ -1062,12 +1059,6 @@ pub(super) fn take_stage_raws(
         }
     }
     (vs, fs, over_budget)
-}
-
-/// Recognizes and boxes the fragment kernel so its value never lands on the caller's stack.
-#[inline(never)]
-pub(super) fn boxed_fast_kernel(program: &CompiledProgram) -> Option<Box<NativeFragKernel>> {
-    crate::raster::recognize_fast_kernel(program, true, true).map(Box::new)
 }
 
 /// Links two stages and returns the result boxed so the caller keeps no large local.
@@ -1254,7 +1245,7 @@ pub(super) fn filter_active_attributes(vs: &RawShader, attributes: &mut Vec<link
     });
 }
 
-/// Links, optimizes and recognizes kernels for both stages in one outlined frame.
+/// Links and optimizes both stages in one outlined frame.
 #[inline(never)]
 pub(super) fn build_linked_stages(
     vs: Box<RawShader>,
@@ -1280,8 +1271,6 @@ pub(super) fn build_linked_stages(
         zero_tf_vertex_outputs(&mut compiled.vs);
     }
     let vs_setup_stable = setup_state_stable(&compiled.vs);
-    // Recognize before compaction empties the wide op stream this walks; discard tapes cache.
-    let fast_kernel = boxed_fast_kernel(&compiled);
     let vs_uniform_mask =
         collect_vs_uniform_mask(&compiled.vs, usize::from(compiled.vs_uniform_f32s));
     let vs_reads_uniform_block = compiled
@@ -1293,7 +1282,6 @@ pub(super) fn build_linked_stages(
     compiled.fs.compact_for_program();
     Ok(Box::new(LinkedStages {
         compiled,
-        fast_kernel,
         vs_uniform_mask,
         vs_reads_uniform_block,
         fs_branch_slots,
@@ -1407,7 +1395,6 @@ pub(super) fn build_and_commit_program(
 ) -> Result<(usize, usize), String> {
     let LinkedStages {
         compiled,
-        fast_kernel,
         vs_uniform_mask,
         vs_reads_uniform_block,
         fs_branch_slots,
@@ -1449,7 +1436,7 @@ pub(super) fn build_and_commit_program(
         linked: true,
         log: String::new(),
         compiled: Some(compiled),
-        fast_kernel,
+        wasm_kernel: None,
         locations: locations.into_boxed_slice(),
         slab,
         vs_uniforms: vec![0.0; vs_uniform_f32s as usize].into_boxed_slice(),
@@ -1998,10 +1985,9 @@ pub(super) fn program_bytes(program: &ProgramObject) -> usize {
     let compiled = program.compiled.as_ref().map_or(0, |compiled| {
         size_of::<CompiledProgram>() + compiled_program_bytes(compiled)
     });
-    let kernel = program
-        .fast_kernel
-        .as_ref()
-        .map_or(0, |_| size_of::<NativeFragKernel>());
+    let wasm = program
+        .wasm_kernel
+        .map_or(0, |_| size_of::<CompiledFragShader>());
     let locations = program.locations.len() * size_of::<UniformLocationEntry>();
     let vs_uniform_mask = program.vs_uniform_mask.len() * size_of::<u64>();
     let blocks = (program.block_bindings.len() + program.block_data_sizes.len()) * size_of::<u32>();
@@ -2036,16 +2022,12 @@ pub(super) fn program_bytes(program: &ProgramObject) -> usize {
                 variant.key.len() * size_of::<u32>()
                     + size_of::<CompiledProgram>()
                     + compiled_program_bytes(&variant.program)
-                    + variant
-                        .fast_kernel
-                        .as_ref()
-                        .map_or(0, |_| size_of::<NativeFragKernel>())
             })
             .sum::<usize>();
     program_object_bytes()
         + uniforms
         + compiled
-        + kernel
+        + wasm
         + locations
         + vs_uniform_mask
         + program.slab.heap_bytes()

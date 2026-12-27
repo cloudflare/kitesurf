@@ -436,7 +436,7 @@ impl GlContext {
         if let Some(program) = self.programs.get_mut(&prog) {
             program.linked = false;
             program.compiled = None;
-            program.fast_kernel = None;
+            program.wasm_kernel = None;
             program.vs_uniform_mask = Box::new([]);
             program.vs_reads_uniform_block = false;
             program.ubo_sync_generation = 0;
@@ -589,7 +589,7 @@ impl GlContext {
         {
             return false;
         }
-        program.fast_kernel = Some(Box::new(NativeFragKernel::CompiledWasm(shader)));
+        program.wasm_kernel = Some(shader);
         true
     }
 

@@ -123,8 +123,8 @@ impl<'a> Raster<'a> {
         let cov = self.batch.cov;
         let early = self.batch.early_ok;
         let front = self.batch.front;
-        // A depth-only kernel writes the early-Z depth and no color at all.
-        let depth_only = matches!(self.native_kernel, Some(NativeFragKernel::DepthOnly));
+        // A depth-only draw writes the early-Z depth and no color at all.
+        let depth_only = self.depth_only;
         if depth_only {
             cold_flush_native_depth(self, cov, early, front);
             self.reset_batch();
@@ -133,7 +133,7 @@ impl<'a> Raster<'a> {
         let ctx = self.ctx;
         // Opaque cached draws only need the lanes that passed early-Z, so the shader
         // result is packed straight into the tile with no MRT unpack.
-        let opaque_path = self.fast_opaque || self.opaque_untested || self.native_pack;
+        let opaque_path = self.fast_opaque || self.opaque_untested;
         let write_mask = cov & early;
         if opaque_path && write_mask == 0 {
             self.reset_batch();
@@ -193,43 +193,13 @@ impl<'a> Raster<'a> {
         self.reset_batch();
     }
 
-    /// Runs the recognized non-discard native kernel, falling back to the VM when a slot is
-    /// missing. Inlined into the fine flush so a 4-quad batch pays no extra call hop.
+    /// Runs the attached Gale-compiled fragment shader, falling back to the VM when there is
+    /// no kernel or the invoker rejects the batch. Inlined into the fine flush.
     #[inline(always)]
     pub(super) fn exec_frag(&mut self, cov: u32, front: bool) {
-        if let Some(kernel) = self.native_kernel {
-            if kernel.needs_aux() {
-                if !kernel.uses_discard() && self.exec_frag_aux(kernel, cov) {
-                    #[cfg(test)]
-                    {
-                        self.native_evals += 1;
-                    }
-                    return;
-                }
-            } else if !kernel.uses_discard() {
-                let ctx = self.ctx;
-                let active = mask16(cov);
-                let Batch {
-                    fs_in,
-                    outs,
-                    tape_regs,
-                    ..
-                } = &mut *self.batch;
-                if kernel.eval_color_fast(
-                    fs_in.as_slice(),
-                    ctx.fs_uniforms,
-                    ctx.samplers,
-                    &self.fast_2d,
-                    active,
-                    &mut outs[..],
-                    tape_regs,
-                ) {
-                    #[cfg(test)]
-                    {
-                        self.native_evals += 1;
-                    }
-                    return;
-                }
+        if let Some(shader) = self.wasm_kernel {
+            if !shader.has_discard() && self.exec_wasm(shader, cov, None) {
+                return;
             }
         }
         let _ = self.exec(cov, front);
@@ -239,43 +209,11 @@ impl<'a> Raster<'a> {
     /// bitmask directly, so the discard mask never round-trips through a 16-lane vector.
     #[inline(always)]
     pub(super) fn exec_frag_discard_bits(&mut self, cov: u32, front: bool) -> u32 {
-        if let Some(kernel) = self.native_kernel {
-            if kernel.uses_discard() {
-                let ctx = self.ctx;
+        if let Some(shader) = self.wasm_kernel {
+            if shader.has_discard() {
                 let mut discard_mask = 0u16;
-                if kernel.needs_aux() {
-                    if self.exec_frag_aux_discard(kernel, cov, &mut discard_mask) {
-                        #[cfg(test)]
-                        {
-                            self.native_evals += 1;
-                        }
-                        return cov & !u32::from(discard_mask);
-                    }
-                } else {
-                    let active = mask16(cov);
-                    let Batch {
-                        fs_in,
-                        outs,
-                        tape_regs,
-                        ..
-                    } = &mut *self.batch;
-                    if kernel.eval_color_discard_ctx_fast(
-                        fs_in.as_slice(),
-                        ctx.fs_uniforms,
-                        ctx.samplers,
-                        &self.fast_2d,
-                        active,
-                        &mut outs[..],
-                        &mut discard_mask,
-                        tape_regs,
-                        None,
-                    ) {
-                        #[cfg(test)]
-                        {
-                            self.native_evals += 1;
-                        }
-                        return cov & !u32::from(discard_mask);
-                    }
+                if self.exec_wasm(shader, cov, Some(&mut discard_mask)) {
+                    return cov & !u32::from(discard_mask);
                 }
             }
         }
@@ -283,52 +221,19 @@ impl<'a> Raster<'a> {
         alive_bitmask(cov, alive)
     }
 
-    /// Native kernel path for a tape that reads fragment builtins or derivatives. Outlined so
-    /// the common flush keeps its frame and call sites unchanged.
+    /// Outlined Gale Wasm entry so the common flush keeps its frame and call sites unchanged.
     #[inline(never)]
-    pub(super) fn exec_frag_aux(&mut self, kernel: &NativeFragKernel, cov: u32) -> bool {
-        let ctx = self.ctx;
-        let active = mask16(cov);
-        let Batch {
-            fs_in,
-            outs,
-            tape_regs,
-            frag_x,
-            frag_y,
-            ..
-        } = &mut *self.batch;
-        let aux = TapeAux {
-            frag_x: &*frag_x,
-            frag_y: &*frag_y,
-            deriv_scale: 1.0,
-        };
-        kernel.eval_color_ctx_fast(
-            fs_in.as_slice(),
-            ctx.fs_uniforms,
-            ctx.samplers,
-            &self.fast_2d,
-            active,
-            &mut outs[..],
-            tape_regs,
-            Some(&aux),
-        )
-    }
-
-    /// Outlined discard + fragment-builtin native kernel entry so `exec_frag` keeps its
-    /// common frame unchanged while deferred lighting passes run natively.
-    #[inline(never)]
-    pub(super) fn exec_frag_aux_discard(
+    fn exec_wasm(
         &mut self,
-        kernel: &NativeFragKernel,
+        shader: CompiledFragShader,
         cov: u32,
-        discard_mask: &mut u16,
+        discard_mask: Option<&mut u16>,
     ) -> bool {
         let ctx = self.ctx;
         let active = mask16(cov);
         let Batch {
             fs_in,
             outs,
-            tape_regs,
             frag_x,
             frag_y,
             ..
@@ -338,16 +243,16 @@ impl<'a> Raster<'a> {
             frag_y: &*frag_y,
             deriv_scale: 1.0,
         };
-        kernel.eval_color_discard_ctx_fast(
+        let aux_ref = shader.uses_aux().then_some(&aux);
+        crate::shader::gale::eval_compiled_frag(
+            shader,
             fs_in.as_slice(),
             ctx.fs_uniforms,
             ctx.samplers,
-            &self.fast_2d,
             active,
             &mut outs[..],
             discard_mask,
-            tape_regs,
-            Some(&aux),
+            aux_ref,
         )
     }
 

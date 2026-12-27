@@ -41,24 +41,8 @@ use core::arch::wasm32::{
 ))]
 use core::arch::wasm32::i16x8_narrow_i32x4;
 
-pub(crate) mod fast_kernels;
-
 pub use crate::shader::gale::TapeAux;
-pub(crate) use self::fast_kernels::{Fast2DTable, NativeFragKernel};
-
-/// Recognizes the fragment kernel, optionally allowing a tape carrying `discard`.
-#[inline(never)]
-pub(crate) fn recognize_fast_kernel(
-    program: &CompiledProgram,
-    writes_color: bool,
-    allow_discard: bool,
-) -> Option<NativeFragKernel> {
-    if allow_discard {
-        fast_kernels::recognize_opts(program, writes_color, true)
-    } else {
-        fast_kernels::recognize(program, writes_color)
-    }
-}
+use crate::shader::gale::CompiledFragShader;
 
 /// Tile edge length in pixels.
 const TILE_SIZE: i32 = 32;
@@ -288,9 +272,6 @@ struct Batch {
     fs_in: Vec<Lane16>,
     /// Fragment outputs: `MAX_MRT_OUTPUTS` color vec4s plus the depth vec4 at index 4.
     outs: [[Lane16; 4]; MAX_OUTS],
-    /// Reused tape temporary file: every lane is written before it is read, so a batch
-    /// pays no per-batch zero fill and no thread-local access.
-    tape_regs: [Lane16; 32],
     /// Builtins for the current draw, filled only when its shader loads any.
     builtins: Box<FragmentBuiltins>,
     /// All-zero builtins reused by shaders that load no builtin, so no stack copy.
@@ -346,7 +327,6 @@ impl Default for Batch {
             rows: 0,
             fs_in: Vec::new(),
             outs: [[Lane16::zero(); 4]; MAX_OUTS],
-            tape_regs: [Lane16::zero(); 32],
             builtins: Box::new(zero_builtins()),
             zero_builtins: Box::new(zero_builtins()),
             line_a: [0.0; MAX_VERTEX_FLOATS],
@@ -431,7 +411,6 @@ pub struct Rasterizer {
     proj_verts: Vec<ProjectedVert>,
     cache: TileCache,
     batch: Box<Batch>,
-    native_kernel: Option<NativeFragKernel>,
     hiz: HizState,
     tile: Rect,
     /// Cap on one draw's scratch; `usize::MAX` disables the check.
@@ -460,7 +439,7 @@ pub struct Rasterizer {
     /// Test-only: forces the per-pixel untiled path as a differential reference.
     #[cfg(test)]
     force_untiled: bool,
-    /// Test-only: disables the native fragment kernels so the VM is the reference.
+    /// Test-only: disables the trivial-color fast path so the VM is the reference.
     #[cfg(test)]
     force_vm: bool,
     /// Test-only: disables the SIMD `gl_FragDepth` flush as a differential reference.
@@ -479,9 +458,6 @@ pub struct Rasterizer {
     /// Test-only: quads that took the direct affine strip path.
     #[cfg(test)]
     direct_affine_quads: usize,
-    /// Test-only: native fragment kernel evaluations that completed.
-    #[cfg(test)]
-    native_evals: u64,
     /// Test-only: batched `Rgba32F` target flushes that ran.
     #[cfg(test)]
     f32_fast_flushes: u64,
@@ -571,7 +547,6 @@ struct Raster<'a> {
     hiz: &'a mut HizState,
     tile: &'a mut Rect,
     zless: ZlessTri,
-    fast_2d: Fast2DTable<'a>,
     vm_ready: bool,
     /// Per-draw fast-path predicates, so `flush` never re-derives them per batch.
     fast_opaque: bool,
@@ -600,12 +575,8 @@ struct Raster<'a> {
     read_only_zless: bool,
     /// Depth-only draw: no color, no discard/stencil/frag-depth, so skip shading entirely.
     depth_only: bool,
-    /// Whole-program native fragment kernel, or `None` when the VM must shade.
-    native_kernel: Option<&'a NativeFragKernel>,
-    /// Native color kernel on the opaque early-Z path, so `flush` packs `outs` directly.
-    native_opaque: bool,
-    /// Native color kernel whose `flush` can pack bytes without the per-pixel path.
-    native_pack: bool,
+    /// Gale pre-compiled fragment shader attached to the program, or `None` when the VM must shade.
+    wasm_kernel: Option<CompiledFragShader>,
     /// Single `Rgba32F` target fast flush: `0` none, `1` opaque, `2` additive.
     f32_flush_kind: u8,
     /// Opaque depth-tested draw whose constant-color triangles can write the cache directly.
@@ -638,9 +609,6 @@ struct Raster<'a> {
     /// Test-only: quads that took the direct affine strip path.
     #[cfg(test)]
     direct_affine_quads: usize,
-    /// Test-only: native fragment kernel evaluations that completed.
-    #[cfg(test)]
-    native_evals: u64,
     /// Test-only: batched `Rgba32F` target flushes that ran.
     #[cfg(test)]
     f32_fast_flushes: u64,

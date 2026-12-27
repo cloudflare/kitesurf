@@ -1446,7 +1446,7 @@ pub(super) fn uniform_only_fragment_shaders_with_unused_ubos_classify() {
 }
 
 #[test]
-pub(super) fn maplibre_fill_packs_its_uniform_multiply_and_stays_a_micro_tape() {
+pub(super) fn maplibre_fill_packs_its_uniform_multiply() {
     const VS: &str = r#"#version 300 es
 precision highp float;
 layout(location = 0) in vec2 aPos;
@@ -1478,13 +1478,6 @@ void main() { fragColor = u_color * u_opacity; }
         }]
     ));
     assert!(matches!(prog.fs.ops.as_slice(), [Op::ReturnVec4 { .. }]));
-    assert!(
-        matches!(
-            crate::raster::recognize_fast_kernel(&prog, true, true),
-            Some(crate::raster::NativeFragKernel::Micro(_))
-        ),
-        "vectorized setup ops must keep the fill on the micro-tape path"
-    );
 }
 
 #[test]

@@ -2253,11 +2253,10 @@ impl GlContext {
             .zip(key)
             .map(|(&slot, &bits)| (slot, f32::from_bits(bits)))
             .collect();
-        let (specialized, fast_kernel) = Self::build_specialized_variant(source, &known, base)?;
+        let specialized = Self::build_specialized_variant(source, &known, base)?;
         let variant = FsSpecVariant {
             key: key.to_vec().into_boxed_slice(),
             program: specialized,
-            fast_kernel,
         };
         let old = program_bytes(program);
         let (index, new) = {
@@ -2276,13 +2275,13 @@ impl GlContext {
         Some(index)
     }
 
-    /// Specializes the fragment stage and recognizes its kernel into boxed heap values.
+    /// Specializes the fragment stage into a boxed heap value.
     #[inline(never)]
     pub(super) fn build_specialized_variant(
         source: &RawShader,
         known: &[(u32, f32)],
         base: &CompiledProgram,
-    ) -> Option<(Box<CompiledProgram>, Option<Box<NativeFragKernel>>)> {
+    ) -> Option<Box<CompiledProgram>> {
         let fs = opt::specialize_uniforms(source, known).ok()?;
         let mut specialized = Box::new(CompiledProgram {
             fs,
@@ -2295,10 +2294,8 @@ impl GlContext {
             fs_uniform_f32s: base.fs_uniform_f32s,
             flat_varying_mask: base.flat_varying_mask,
         });
-        // `link_program` recognizes before compaction, so a kernel still sees the wide op stream.
-        let fast_kernel = boxed_fast_kernel(&specialized);
         specialized.fs.compact_for_program();
-        Some((specialized, fast_kernel))
+        Some(specialized)
     }
 
     /// Builds one stage's bound sampler set into caller storage, with no draw-time allocation.
@@ -2824,8 +2821,8 @@ impl GlContext {
         let fuse_cull = primitive == PrimitiveMode::Triangles && cache_key.is_none() && !tf_capture;
         let (draw_program, draw_kernel) =
             match fs_variant.and_then(|i| program.fs_spec_cache.get(i)) {
-                Some(variant) => (&*variant.program, variant.fast_kernel.as_deref()),
-                None => (compiled, program.fast_kernel.as_deref()),
+                Some(variant) => (&*variant.program, None),
+                None => (compiled, program.wasm_kernel),
             };
         let mut draw_oom = false;
         let is_default = draw_fbo == 0;

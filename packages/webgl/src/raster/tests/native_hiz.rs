@@ -59,17 +59,6 @@ varying vec2 v_uv;
 void main() { gl_FragColor = vec4(texture2D(u_tex, v_uv).rgb, 0.25); }
 "#;
     let prog = program(VS_UV, FS);
-    let kernel = fast_kernels::recognize(&prog, true);
-    assert!(
-        matches!(
-            kernel,
-            Some(NativeFragKernel::TexturedModulated {
-                color: fast_kernels::ColorMod::SampleRgbConstAlpha(a),
-                ..
-            }) if (a - 0.25).abs() < 1e-9
-        ),
-        "kernel not recognized: {kernel:?}"
-    );
     let mut st = state(64, 64);
     st.depth = depth_state();
     let verts = uv_quad();
@@ -94,17 +83,6 @@ varying vec2 v_uv;
 void main() { gl_FragColor = texture2D(u_tex, v_uv) * u_scale + u_bias; }
 "#;
     let prog = program(VS_UV, FS);
-    let kernel = fast_kernels::recognize(&prog, true);
-    assert!(
-        matches!(
-            kernel,
-            Some(NativeFragKernel::TexturedModulated {
-                color: fast_kernels::ColorMod::Affine { .. },
-                ..
-            })
-        ),
-        "kernel not recognized: {kernel:?}"
-    );
     let mut st = state(64, 64);
     st.depth = depth_state();
     let verts = uv_quad();
@@ -233,78 +211,6 @@ pub(super) fn a_second_deferred_clear_replaces_the_previous_frame() {
         0.9,
         "an untouched tile must hold the new clear"
     );
-}
-
-/// The kernel cached at link time must shade exactly like the per-draw recognition path,
-/// including the depth-only substitution for a fully masked color write.
-#[test]
-pub(super) fn cached_fast_kernel_matches_per_draw_recognition() {
-    const FS: &str = r#"
-precision highp float;
-uniform sampler2D u_tex;
-uniform vec4 u_tint;
-varying vec2 v_uv;
-void main() { gl_FragColor = texture2D(u_tex, v_uv) * u_tint; }
-"#;
-    let prog = program(VS_UV, FS);
-    let kernel = fast_kernels::recognize(&prog, true);
-    assert!(kernel.is_some(), "the textured kernel must be recognized");
-    let uniforms = [0.5f32, 0.25, 0.75, 1.0];
-    let render = |cached: Option<Option<&NativeFragKernel>>, mask: [bool; 4]| {
-        let mut st = state(64, 64);
-        st.depth = depth_state();
-        st.color_mask = mask;
-        let verts = uv_quad();
-        let mut t = target(64, 64);
-        let mut raster = Rasterizer::new();
-        let mut vm = ShaderVm::new();
-        match cached {
-            Some(kernel) => {
-                let (flat, stride) = compact_verts(&verts, &prog);
-                raster.draw_primitives_cached(
-                    PrimitiveMode::Triangles,
-                    &flat,
-                    stride,
-                    &prog,
-                    &uniforms,
-                    &UvSampler,
-                    &st,
-                    &mut t,
-                    &mut vm,
-                    kernel,
-                )
-            }
-            None => raster.draw_primitives(
-                PrimitiveMode::Triangles,
-                &verts,
-                &prog,
-                &uniforms,
-                &UvSampler,
-                &st,
-                &mut t,
-                &mut vm,
-            ),
-        }
-        (t, raster.native_kernel.is_some())
-    };
-    let cached = Some(kernel.as_ref());
-    for mask in [[true; 4], [false; 4]] {
-        let (uncached, uncached_native) = render(None, mask);
-        let (cached_target, cached_native) = render(cached, mask);
-        assert_identical(&uncached, &cached_target);
-        assert!(
-            uncached_native,
-            "uncached draw recognizes into the reusable slot"
-        );
-        assert!(
-            !cached_native,
-            "a cached draw borrows the kernel without copying it"
-        );
-        // A cached miss disables the native kernel instead of recognizing again.
-        let (miss_target, miss_native) = render(Some(None), mask);
-        assert_identical(&uncached, &miss_target);
-        assert!(!miss_native, "a cached miss must not recognize again");
-    }
 }
 
 #[test]
@@ -1029,4 +935,42 @@ pub(super) fn persistent_hiz_overdraw_throughput() {
         persistent < baseline,
         "the persistent bound must not be slower"
     );
+}
+
+/// The cached draw path without an attached Gale kernel must match the uncached VM path.
+#[test]
+pub(super) fn cached_draw_without_wasm_kernel_matches_uncached() {
+    const FS: &str = r#"
+precision highp float;
+uniform sampler2D u_tex;
+uniform vec4 u_tint;
+varying vec2 v_uv;
+void main() { gl_FragColor = texture2D(u_tex, v_uv) * u_tint; }
+"#;
+    let prog = program(VS_UV, FS);
+    let uniforms = [0.5f32, 0.25, 0.75, 1.0];
+    let verts = uv_quad();
+    let (flat, stride) = compact_verts(&verts, &prog);
+    for mask in [[true; 4], [false; 4]] {
+        let mut st = state(64, 64);
+        st.depth = depth_state();
+        st.color_mask = mask;
+        let reference = render_textured(&prog, &st, &verts, &uniforms, false);
+        let mut t = target(64, 64);
+        let mut raster = Rasterizer::new();
+        let mut vm = ShaderVm::new();
+        raster.draw_primitives_cached(
+            PrimitiveMode::Triangles,
+            &flat,
+            stride,
+            &prog,
+            &uniforms,
+            &UvSampler,
+            &st,
+            &mut t,
+            &mut vm,
+            None,
+        );
+        assert_identical(&t, &reference);
+    }
 }

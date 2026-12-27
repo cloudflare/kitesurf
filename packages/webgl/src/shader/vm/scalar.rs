@@ -416,27 +416,11 @@ fn atan2_quad<R: RegFile>(regs: &mut R, dst: u16, q: u8, a: Lane4, b: Lane4) {
     regs.set_q4(dst, q, a.atan2(b));
 }
 
-/// Four-quad `Lane4` access shared by the in-place and register-file uniform `pow` stages.
+/// Four-quad `Lane4` access for the register-file uniform `pow` stages.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 trait PowQuads {
     fn load(&self, q: usize) -> Lane4;
     fn store(&mut self, q: usize, v: Lane4);
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-struct LaneQuads<'a>(&'a mut Lane16);
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-impl PowQuads for LaneQuads<'_> {
-    #[inline(always)]
-    fn load(&self, q: usize) -> Lane4 {
-        self.0 .0[q]
-    }
-
-    #[inline(always)]
-    fn store(&mut self, q: usize, v: Lane4) {
-        self.0 .0[q] = v;
-    }
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -513,13 +497,6 @@ fn pow_log2_4quads_core<Q: PowQuads>(quads: &mut Q, y: f32) {
     quads.store(3, l3);
 }
 
-/// First `pow` stage in place on a `Lane16` for a uniform positive exponent.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-pub(crate) fn pow_log2_4quads_in_place(val: &mut Lane16, y: f32) {
-    pow_log2_4quads_core(&mut LaneQuads(val), y);
-}
-
 /// Second `pow` stage: `exp2` over all four quads, sharing one set of splats.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(never)]
@@ -567,13 +544,6 @@ fn pow_exp2_4quads_core<Q: PowQuads>(quads: &mut Q, y: f32) {
     quads.store(2, r2);
     let r3 = exp2_one(quads.load(3));
     quads.store(3, r3);
-}
-
-/// Second `pow` stage in place on a `Lane16`.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-pub(crate) fn pow_exp2_4quads_in_place(val: &mut Lane16, y: f32) {
-    pow_exp2_4quads_core(&mut LaneQuads(val), y);
 }
 
 /// First `pow` stage over the four quads of one register for a uniform positive exponent.

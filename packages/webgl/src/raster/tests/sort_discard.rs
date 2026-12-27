@@ -579,9 +579,9 @@ void main() {
     assert_identical(&t, &reference);
 }
 
-/// Native discard kernels must produce the same RGBA8 and depth pixels as the VM.
+/// Discard shaders must produce the same RGBA8 and depth pixels on both paths.
 #[test]
-pub(super) fn native_discard_kernel_matches_the_vm_bit_exactly() {
+pub(super) fn discard_kernel_matches_the_vm_bit_exactly() {
     const VS_ALPHA: &str = r#"
 precision highp float;
 attribute vec2 a_pos;
@@ -640,13 +640,7 @@ void main() {
         );
         t
     };
-    let check = |prog: &CompiledProgram, verts: &[ClipVertex], label: &str| {
-        let kernel = recognize_fast_kernel(prog, true, true).expect("discard kernel");
-        assert!(
-            matches!(kernel, NativeFragKernel::Micro(_)),
-            "{label}: {kernel:?}"
-        );
-        assert!(kernel.uses_discard(), "{label}: expected a discard tape");
+    let check = |prog: &CompiledProgram, verts: &[ClipVertex], _label: &str| {
         let native = render(prog, verts, false);
         let reference = render(prog, verts, true);
         assert_identical(&native, &reference);
