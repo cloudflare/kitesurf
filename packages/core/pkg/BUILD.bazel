@@ -34,7 +34,12 @@ alias(
             bin_relative("packages/core/pkg/" + prefix),
             "--postprocess",
             exec_path(core),
-        ],
+        ] + (
+            ["--keep-names"] if prefix else select({
+                "//scripts/hotpath:wasm_enabled": ["--keep-names"],
+                "//conditions:default": [],
+            })
+        ),
         env = {
             "WASM_BINDGEN_BIN": exec_path("//bazel:wasm_bindgen"),
             "WASM_OPT_BIN": exec_path("//bazel:wasm_opt"),

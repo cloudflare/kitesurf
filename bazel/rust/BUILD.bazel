@@ -73,13 +73,31 @@ rust_lto_flag(
 # Cold, size-dominated crates compile for size on wasm32; the hot crates keep the toolchain -O3.
 _COLD_CRATES = [
     "boa_",
+    "brotli-decompressor",
     "encoding_rs",
     "html5ever",
+    "icu_normalizer",
+    "icu_segmenter",
+    "image",
+    "image-webp",
+    "imagesize",
+    "js-sys",
     "krilla",
     "markup5ever",
+    "miniz_oxide",
+    "num-bigint",
     "pdf-writer",
+    "png",
+    "regress",
     "roxmltree",
+    "serde_json",
+    "svgtypes",
+    "tiny-skia-path",
+    "url",
     "usvg",
+    "wuff",
+    "xml5ever",
+    "zune-jpeg",
 ]
 _COLD_FLAGS = [
     "--@rules_rust//rust/settings:per_crate_rustc_flag=external/rules_rust++crate+%s__%s@-Copt-level=z" % (repo, crate)

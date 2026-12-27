@@ -49,6 +49,7 @@ const reuseWasm = Boolean(process.env.KITESURF_REUSE_WASM);
 // Bazel compiles the wasm itself (rules_rust) and hands this script the raw wasm:
 // only the post-passes run, with the tools named by WASM_BINDGEN_BIN/WASM_OPT_BIN.
 const memprof = process.argv.includes("--memprof");
+const keepNames = process.argv.includes("--keep-names") || process.env.KITESURF_KEEP_WASM_NAMES === "1";
 if (process.env.KITESURF_MEMPROF && !memprof) {
   console.error("[build-wasm] use `pnpm run build:wasm:memprof` for the Bazel memprof build");
   process.exit(2);
@@ -221,7 +222,7 @@ if (memprof) {
       WASM_OPT,
       [
         "-O3",
-        "-g",
+        ...(keepNames ? ["-g"] : []),
         // Pack the data segments: drops alignment padding and dead gaps in `.rodata`.
         "--memory-packing",
         // Unlimited single-caller inlining merged cold helpers (`Realm::create`, `host_trap_get`,
