@@ -15,6 +15,74 @@ enum UniformSetter {
     Matrix(GlType),
 }
 
+/// One integer uniform lane as the float bits the uniform store keeps.
+fn encode_uniform_word(value: u32, is_bool: bool) -> f32 {
+    if !is_bool {
+        return f32::from_bits(value);
+    }
+    if value != 0 {
+        1.0
+    } else {
+        0.0
+    }
+}
+
+/// Generates the scalar `glUniform{1..4}{f,i}` setters around the shared writers.
+macro_rules! uniform_scalar_setters {
+    ($($name:ident($($arg:ident),+)
+        -> $write:ident($setter:ident, $components:literal, $ty:ty);)+) => {
+        $(
+            pub fn $name(&mut self, location: i32, $($arg: $ty),+) {
+                self.$write(location, UniformSetter::$setter, $components, &[$($arg),+]);
+            }
+        )+
+    };
+}
+
+/// Generates the vector `glUniform{1..4}{fv,iv,uiv}` setters around the shared writers.
+macro_rules! uniform_vector_setters {
+    ($($name:ident -> $write:ident($setter:ident, $components:literal, $ty:ty);)+) => {
+        $(
+            pub fn $name(&mut self, location: i32, v: &[$ty]) {
+                self.$write(location, UniformSetter::$setter, $components, v);
+            }
+        )+
+    };
+}
+
+/// Generates the unsigned vector `glUniform{1..4}uiv` setters.
+macro_rules! uniform_u32_vector_setters {
+    ($($name:ident($components:literal);)+) => {
+        $(
+            pub fn $name(&mut self, location: i32, v: &[u32]) {
+                self.write_uniform_u32(location, $components, v);
+            }
+        )+
+    };
+}
+
+/// Generates the square `glUniformMatrix{2,3,4}fv` setters.
+macro_rules! uniform_matrix_setters {
+    ($($name:ident($dim:literal);)+) => {
+        $(
+            pub fn $name(&mut self, location: i32, transpose: bool, v: &[f32]) {
+                self.write_uniform_matrix(location, transpose, v, $dim);
+            }
+        )+
+    };
+}
+
+/// Generates the non-square `glUniformMatrix{2x3..}fv` setters.
+macro_rules! uniform_matrix_rect_setters {
+    ($($name:ident -> $ty:ident;)+) => {
+        $(
+            pub fn $name(&mut self, location: i32, transpose: bool, v: &[f32]) {
+                self.write_uniform_matrix_rect(location, transpose, v, GlType::$ty);
+            }
+        )+
+    };
+}
+
 /// Writes the built-in `gl_DepthRange` uniform slots from a depth range.
 fn write_depth_range_uniforms(program: &mut ProgramObject, near: f32, far: f32) {
     let offsets = {
@@ -694,18 +762,25 @@ impl GlContext {
         name
     }
 
-    /// `glGetUniformIndices`: indices of active uniforms named by `names`, or `INVALID_INDEX`.
-    pub fn get_uniform_indices(&mut self, prog: u32, names: &[String]) -> Option<Vec<u32>> {
+    /// True when `prog` is a linked program with compiled stages, after setting the error.
+    fn require_compiled_program(&mut self, prog: u32) -> bool {
         let Some(program) = self.programs.get(&prog) else {
             self.set_error(constants::INVALID_VALUE);
-            return None;
+            return false;
         };
-        if !program.linked {
+        if !program.linked || program.compiled.is_none() {
             self.set_error(constants::INVALID_OPERATION);
+            return false;
+        }
+        true
+    }
+
+    /// `glGetUniformIndices`: indices of active uniforms named by `names`, or `INVALID_INDEX`.
+    pub fn get_uniform_indices(&mut self, prog: u32, names: &[String]) -> Option<Vec<u32>> {
+        if !self.require_compiled_program(prog) {
             return None;
         }
-        let Some(compiled) = program.compiled.as_ref() else {
-            self.set_error(constants::INVALID_OPERATION);
+        let Some(compiled) = self.programs.get(&prog).and_then(|p| p.compiled.as_ref()) else {
             return None;
         };
         let mut indices = Vec::with_capacity(names.len());
@@ -730,16 +805,13 @@ impl GlContext {
         block_index: u32,
         pname: u32,
     ) -> Option<ParameterValue> {
-        let Some(program) = self.programs.get(&prog) else {
-            self.set_error(constants::INVALID_VALUE);
-            return None;
-        };
-        if !program.linked {
-            self.set_error(constants::INVALID_OPERATION);
+        if !self.require_compiled_program(prog) {
             return None;
         }
+        let Some(program) = self.programs.get(&prog) else {
+            return None;
+        };
         let Some(compiled) = program.compiled.as_ref() else {
-            self.set_error(constants::INVALID_OPERATION);
             return None;
         };
         let blocks = link::uniform_blocks(&compiled.uniforms);
@@ -786,16 +858,10 @@ impl GlContext {
         indices: &[u32],
         pname: u32,
     ) -> Option<Vec<i32>> {
-        let Some(program) = self.programs.get(&prog) else {
-            self.set_error(constants::INVALID_VALUE);
-            return None;
-        };
-        if !program.linked {
-            self.set_error(constants::INVALID_OPERATION);
+        if !self.require_compiled_program(prog) {
             return None;
         }
-        let Some(compiled) = program.compiled.as_ref() else {
-            self.set_error(constants::INVALID_OPERATION);
+        let Some(compiled) = self.programs.get(&prog).and_then(|p| p.compiled.as_ref()) else {
             return None;
         };
         if indices
@@ -1145,6 +1211,23 @@ impl GlContext {
         self.commit_uniform_f32(location, values);
     }
 
+    /// Encodes integer words as raw float bits, or as `0.0`/`1.0` for boolean uniforms.
+    fn commit_uniform_words(&mut self, location: i32, values: &[u32], is_bool: bool) {
+        if values.len() <= 16 {
+            let mut floats = [0.0f32; 16];
+            for (slot, &value) in floats.iter_mut().zip(values) {
+                *slot = encode_uniform_word(value, is_bool);
+            }
+            self.commit_uniform_f32(location, &floats[..values.len()]);
+            return;
+        }
+        let floats: Vec<f32> = values
+            .iter()
+            .map(|&value| encode_uniform_word(value, is_bool))
+            .collect();
+        self.commit_uniform_f32(location, &floats);
+    }
+
     fn write_uniform_i32(
         &mut self,
         location: i32,
@@ -1202,27 +1285,16 @@ impl GlContext {
             }
             return;
         }
-        let encode = |value: i32| -> f32 {
-            if is_bool {
-                if value != 0 {
-                    1.0
-                } else {
-                    0.0
-                }
-            } else {
-                f32::from_bits(value as u32)
-            }
-        };
         if values.len() <= 16 {
-            let mut floats = [0.0f32; 16];
-            for (slot, &value) in floats.iter_mut().zip(values) {
-                *slot = encode(value);
+            let mut words = [0u32; 16];
+            for (slot, &value) in words.iter_mut().zip(values) {
+                *slot = value as u32;
             }
-            self.commit_uniform_f32(location, &floats[..values.len()]);
+            self.commit_uniform_words(location, &words[..values.len()], is_bool);
             return;
         }
-        let floats: Vec<f32> = values.iter().map(|&v| encode(v)).collect();
-        self.commit_uniform_f32(location, &floats);
+        let words: Vec<u32> = values.iter().map(|&value| value as u32).collect();
+        self.commit_uniform_words(location, &words, is_bool);
     }
 
     pub(super) fn write_uniform_matrix(
@@ -1281,80 +1353,39 @@ impl GlContext {
         self.uniform_scratch = scratch;
     }
 
-    pub fn uniform1f(&mut self, location: i32, x: f32) {
-        self.write_uniform_f32(location, UniformSetter::Float, 1, &[x]);
+    uniform_scalar_setters! {
+        uniform1f(x) -> write_uniform_f32(Float, 1, f32);
+        uniform2f(x, y) -> write_uniform_f32(Float, 2, f32);
+        uniform3f(x, y, z) -> write_uniform_f32(Float, 3, f32);
+        uniform4f(x, y, z, w) -> write_uniform_f32(Float, 4, f32);
+        uniform1i(x) -> write_uniform_i32(Int, 1, i32);
+        uniform2i(x, y) -> write_uniform_i32(Int, 2, i32);
+        uniform3i(x, y, z) -> write_uniform_i32(Int, 3, i32);
+        uniform4i(x, y, z, w) -> write_uniform_i32(Int, 4, i32);
     }
 
-    pub fn uniform2f(&mut self, location: i32, x: f32, y: f32) {
-        self.write_uniform_f32(location, UniformSetter::Float, 2, &[x, y]);
+    uniform_vector_setters! {
+        uniform1fv -> write_uniform_f32(Float, 1, f32);
+        uniform2fv -> write_uniform_f32(Float, 2, f32);
+        uniform3fv -> write_uniform_f32(Float, 3, f32);
+        uniform4fv -> write_uniform_f32(Float, 4, f32);
+        uniform1iv -> write_uniform_i32(Int, 1, i32);
+        uniform2iv -> write_uniform_i32(Int, 2, i32);
+        uniform3iv -> write_uniform_i32(Int, 3, i32);
+        uniform4iv -> write_uniform_i32(Int, 4, i32);
     }
 
-    pub fn uniform3f(&mut self, location: i32, x: f32, y: f32, z: f32) {
-        self.write_uniform_f32(location, UniformSetter::Float, 3, &[x, y, z]);
+    uniform_u32_vector_setters! {
+        uniform_1uiv(1);
+        uniform_2uiv(2);
+        uniform_3uiv(3);
+        uniform_4uiv(4);
     }
 
-    pub fn uniform4f(&mut self, location: i32, x: f32, y: f32, z: f32, w: f32) {
-        self.write_uniform_f32(location, UniformSetter::Float, 4, &[x, y, z, w]);
-    }
-
-    pub fn uniform1i(&mut self, location: i32, x: i32) {
-        self.write_uniform_i32(location, UniformSetter::Int, 1, &[x]);
-    }
-
-    pub fn uniform2i(&mut self, location: i32, x: i32, y: i32) {
-        self.write_uniform_i32(location, UniformSetter::Int, 2, &[x, y]);
-    }
-
-    pub fn uniform3i(&mut self, location: i32, x: i32, y: i32, z: i32) {
-        self.write_uniform_i32(location, UniformSetter::Int, 3, &[x, y, z]);
-    }
-
-    pub fn uniform4i(&mut self, location: i32, x: i32, y: i32, z: i32, w: i32) {
-        self.write_uniform_i32(location, UniformSetter::Int, 4, &[x, y, z, w]);
-    }
-
-    pub fn uniform1fv(&mut self, location: i32, v: &[f32]) {
-        self.write_uniform_f32(location, UniformSetter::Float, 1, v);
-    }
-
-    pub fn uniform2fv(&mut self, location: i32, v: &[f32]) {
-        self.write_uniform_f32(location, UniformSetter::Float, 2, v);
-    }
-
-    pub fn uniform3fv(&mut self, location: i32, v: &[f32]) {
-        self.write_uniform_f32(location, UniformSetter::Float, 3, v);
-    }
-
-    pub fn uniform4fv(&mut self, location: i32, v: &[f32]) {
-        self.write_uniform_f32(location, UniformSetter::Float, 4, v);
-    }
-
-    pub fn uniform1iv(&mut self, location: i32, v: &[i32]) {
-        self.write_uniform_i32(location, UniformSetter::Int, 1, v);
-    }
-
-    pub fn uniform2iv(&mut self, location: i32, v: &[i32]) {
-        self.write_uniform_i32(location, UniformSetter::Int, 2, v);
-    }
-
-    pub fn uniform3iv(&mut self, location: i32, v: &[i32]) {
-        self.write_uniform_i32(location, UniformSetter::Int, 3, v);
-    }
-
-    pub fn uniform4iv(&mut self, location: i32, v: &[i32]) {
-        self.write_uniform_i32(location, UniformSetter::Int, 4, v);
-    }
-
-    pub fn uniform_matrix2fv(&mut self, location: i32, transpose: bool, v: &[f32]) {
-        self.write_uniform_matrix(location, transpose, v, 2);
-    }
-
-    pub fn uniform_matrix3fv(&mut self, location: i32, transpose: bool, v: &[f32]) {
-        self.write_uniform_matrix(location, transpose, v, 3);
-    }
-
-    pub fn uniform_matrix4fv(&mut self, location: i32, transpose: bool, v: &[f32]) {
-        self.write_uniform_matrix(location, transpose, v, 4);
+    uniform_matrix_setters! {
+        uniform_matrix2fv(2);
+        uniform_matrix3fv(3);
+        uniform_matrix4fv(4);
     }
 
     /// Non-square matrix writes share the square transpose rules.
@@ -1368,44 +1399,13 @@ impl GlContext {
         self.write_uniform_matrix_typed(location, transpose, v, expected);
     }
 
-    pub fn uniform_matrix_2x3fv(&mut self, location: i32, transpose: bool, v: &[f32]) {
-        self.write_uniform_matrix_rect(location, transpose, v, GlType::Mat2x3);
-    }
-
-    pub fn uniform_matrix_3x2fv(&mut self, location: i32, transpose: bool, v: &[f32]) {
-        self.write_uniform_matrix_rect(location, transpose, v, GlType::Mat3x2);
-    }
-
-    pub fn uniform_matrix_2x4fv(&mut self, location: i32, transpose: bool, v: &[f32]) {
-        self.write_uniform_matrix_rect(location, transpose, v, GlType::Mat2x4);
-    }
-
-    pub fn uniform_matrix_4x2fv(&mut self, location: i32, transpose: bool, v: &[f32]) {
-        self.write_uniform_matrix_rect(location, transpose, v, GlType::Mat4x2);
-    }
-
-    pub fn uniform_matrix_3x4fv(&mut self, location: i32, transpose: bool, v: &[f32]) {
-        self.write_uniform_matrix_rect(location, transpose, v, GlType::Mat3x4);
-    }
-
-    pub fn uniform_matrix_4x3fv(&mut self, location: i32, transpose: bool, v: &[f32]) {
-        self.write_uniform_matrix_rect(location, transpose, v, GlType::Mat4x3);
-    }
-
-    pub fn uniform_1uiv(&mut self, location: i32, v: &[u32]) {
-        self.write_uniform_u32(location, 1, v);
-    }
-
-    pub fn uniform_2uiv(&mut self, location: i32, v: &[u32]) {
-        self.write_uniform_u32(location, 2, v);
-    }
-
-    pub fn uniform_3uiv(&mut self, location: i32, v: &[u32]) {
-        self.write_uniform_u32(location, 3, v);
-    }
-
-    pub fn uniform_4uiv(&mut self, location: i32, v: &[u32]) {
-        self.write_uniform_u32(location, 4, v);
+    uniform_matrix_rect_setters! {
+        uniform_matrix_2x3fv -> Mat2x3;
+        uniform_matrix_3x2fv -> Mat3x2;
+        uniform_matrix_2x4fv -> Mat2x4;
+        uniform_matrix_4x2fv -> Mat4x2;
+        uniform_matrix_3x4fv -> Mat3x4;
+        uniform_matrix_4x3fv -> Mat4x3;
     }
 
     /// Unsigned integer uniforms share the integer register layout; the bit pattern is kept.
@@ -1418,26 +1418,6 @@ impl GlContext {
             .and_then(|pid| self.programs.get(&pid))
             .and_then(|program| program.locations.get(location as usize))
             .is_some_and(|entry| is_bool_type(entry.ty));
-        let encode = |value: u32| -> f32 {
-            if is_bool {
-                if value != 0 {
-                    1.0
-                } else {
-                    0.0
-                }
-            } else {
-                f32::from_bits(value)
-            }
-        };
-        if values.len() <= 16 {
-            let mut floats = [0.0f32; 16];
-            for (slot, &value) in floats.iter_mut().zip(values) {
-                *slot = encode(value);
-            }
-            self.commit_uniform_f32(location, &floats[..values.len()]);
-            return;
-        }
-        let floats: Vec<f32> = values.iter().map(|&v| encode(v)).collect();
-        self.commit_uniform_f32(location, &floats);
+        self.commit_uniform_words(location, values, is_bool);
     }
 }

@@ -66,18 +66,11 @@ impl Ty {
         }
     }
 
+    /// The scalar count, saturated to `MAX_ARRAY_LANES` when the exact product does not fit.
     pub fn lanes(&self) -> usize {
-        match self {
-            Ty::Vec(_, n) => *n as usize,
-            Ty::Mat { cols, rows } => (*cols as usize) * (*rows as usize),
-            // `checked_mul` plus the cap keeps every derived size exact on wasm32.
-            Ty::Array { elem, len } => elem
-                .lanes()
-                .checked_mul(*len as usize)
-                .unwrap_or(MAX_ARRAY_LANES)
-                .min(MAX_ARRAY_LANES),
-            Ty::Struct { lanes, .. } => *lanes as usize,
-        }
+        self.checked_lanes()
+            .unwrap_or(MAX_ARRAY_LANES)
+            .min(MAX_ARRAY_LANES)
     }
 
     /// The exact scalar count, or `None` when the product cannot fit a `usize`. `lanes` saturates,
@@ -176,6 +169,29 @@ impl Origin {
         } else {
             Origin::Fixed
         }
+    }
+}
+
+/// A boolean as the `f32` lane a comparison or logical op produces.
+fn bool_lane(holds: bool) -> f32 {
+    f32::from(u8::from(holds))
+}
+
+/// The `f32` a register pattern denotes when its value is read as `kind`.
+fn bits_to_f32(kind: Kind, bits: u32) -> f32 {
+    match kind {
+        Kind::Float => f32::from_bits(bits),
+        Kind::Int => (bits as i32) as f32,
+        Kind::Bool => bool_lane(bits != 0),
+    }
+}
+
+/// The register pattern that stores `x` as `kind`.
+fn f32_to_bits(kind: Kind, x: f32) -> u32 {
+    match kind {
+        Kind::Float => x.to_bits(),
+        Kind::Int => (x as i32) as u32,
+        Kind::Bool => u32::from(x != 0.0).wrapping_neg(),
     }
 }
 
@@ -304,6 +320,28 @@ impl Place {
     /// The first registers the path starts from, used for signedness checks.
     pub fn root(&self) -> &Val {
         &self.root
+    }
+
+    /// A place over `root` with no steps: a whole variable or a static slice of one.
+    fn leaf(root: Val, depth: usize) -> Place {
+        Place {
+            ty: root.ty.clone(),
+            root,
+            steps: Vec::new(),
+            depth,
+        }
+    }
+
+    /// The same place with `step` appended, whose result has type `ty`.
+    fn with_step(&self, step: PlaceStep, ty: Ty) -> Place {
+        let mut steps = self.steps.clone();
+        steps.push(step);
+        Place {
+            root: self.root.clone(),
+            steps,
+            ty,
+            depth: self.depth,
+        }
     }
 }
 
@@ -609,41 +647,14 @@ impl Builder {
 
     /// Compile-time values of each lane, interpreted by the value's kind.
     pub(crate) fn const_lanes(&self, v: &Val) -> Option<Vec<f32>> {
-        let bits = self.const_bits_lanes(v)?;
         let kind = v.ty.kind();
-        Some(
-            bits.into_iter()
-                .map(|b| match kind {
-                    Kind::Float => f32::from_bits(b),
-                    Kind::Int => (b as i32) as f32,
-                    Kind::Bool => {
-                        if b != 0 {
-                            1.0
-                        } else {
-                            0.0
-                        }
-                    }
-                })
-                .collect(),
-        )
+        let bits = self.const_bits_lanes(v)?;
+        Some(bits.into_iter().map(|b| bits_to_f32(kind, b)).collect())
     }
 
     pub(crate) fn record_const_lanes(&mut self, v: &Val, values: &[f32]) {
         let kind = v.ty.kind();
-        let bits: Vec<u32> = values
-            .iter()
-            .map(|&x| match kind {
-                Kind::Float => x.to_bits(),
-                Kind::Int => (x as i32) as u32,
-                Kind::Bool => {
-                    if x != 0.0 {
-                        u32::MAX
-                    } else {
-                        0
-                    }
-                }
-            })
-            .collect();
+        let bits: Vec<u32> = values.iter().map(|&x| f32_to_bits(kind, x)).collect();
         self.record_const_bits(v, &bits);
     }
 
@@ -653,17 +664,7 @@ impl Builder {
             return None;
         }
         let bits = *self.const_vals.get(&v.lane(0))?;
-        Some(match v.ty.kind() {
-            Kind::Float => f32::from_bits(bits),
-            Kind::Int => (bits as i32) as f32,
-            Kind::Bool => {
-                if bits != 0 {
-                    1.0
-                } else {
-                    0.0
-                }
-            }
-        })
+        Some(bits_to_f32(v.ty.kind(), bits))
     }
 
     /// The integer value of a scalar constant, if it is one.
@@ -715,14 +716,10 @@ impl Builder {
 
     /// Loads `ty` from stage input slots `slot..slot + ty.lanes()`.
     pub fn load_input(&mut self, ty: &Ty, slot: u16) -> Val {
-        let v = self.alloc(ty);
-        for l in 0..ty.lanes() {
-            self.push(Op::LoadInput {
-                dst: v.lane(l),
-                slot: slot + l as u16,
-            });
-        }
-        v
+        self.emit_lanes(ty, |dst, l| Op::LoadInput {
+            dst,
+            slot: slot + l as u16,
+        })
     }
 
     /// Stores `v` into stage output slots `base..base + v.ty.lanes()`.
@@ -808,17 +805,20 @@ impl Builder {
         self.lookup_ref(name).cloned()
     }
 
+    /// The scopes a body can see, innermost first and then the global scope: an inlined
+    /// function body skips the scopes of its call site.
+    fn visible_scopes<'a, V>(
+        &self,
+        scopes: &'a [HashMap<String, V>],
+    ) -> impl Iterator<Item = &'a HashMap<String, V>> {
+        let local = scopes.get(self.scope_floor..).unwrap_or(&[]).iter().rev();
+        let global = (self.scope_floor > 0).then(|| scopes.first()).flatten();
+        local.chain(global)
+    }
+
     pub(crate) fn lookup_ref(&self, name: &str) -> Option<&Binding> {
-        let visible = self
-            .scopes
-            .get(self.scope_floor..)
-            .unwrap_or(&[])
-            .iter()
-            .rev();
-        let global = (self.scope_floor > 0)
-            .then(|| self.scopes.first())
-            .flatten();
-        visible.chain(global).find_map(|scope| scope.get(name))
+        self.visible_scopes(&self.scopes)
+            .find_map(|scope| scope.get(name))
     }
 
     /// `lookup_ref` at source token `pos`: globals declared after `pos` are not yet visible.
@@ -937,17 +937,8 @@ impl Builder {
     }
 
     pub fn struct_named(&self, name: &str) -> Option<Ty> {
-        let visible = self
-            .struct_scopes
-            .get(self.scope_floor..)
-            .unwrap_or(&[])
-            .iter()
-            .rev();
-        let global = (self.scope_floor > 0)
-            .then(|| self.struct_scopes.first())
-            .flatten();
-        let id = visible
-            .chain(global)
+        let id = self
+            .visible_scopes(&self.struct_scopes)
             .find_map(|scope| scope.get(name).copied())?;
         let def = self.structs.get(id as usize)?;
         Some(Ty::Struct {
@@ -1058,33 +1049,25 @@ impl Builder {
     ) -> Val {
         let ty = v.ty.with_kind(kind);
         let from_kind = v.ty.kind();
-        let out = match (from_kind, kind) {
-            (Kind::Float, Kind::Float) | (Kind::Int, Kind::Int) | (Kind::Bool, Kind::Bool) => {
-                v.clone()
-            }
-            (Kind::Int, Kind::Float) => self
-                .unary(v, |dst, src| Op::IntUn {
-                    dst,
-                    op: if from_unsigned {
-                        IntUnOp::UintToFloat
-                    } else {
-                        IntUnOp::IntToFloat
-                    },
-                    src,
-                })
+        if from_kind == kind {
+            return v.clone();
+        }
+        let int_op = match (from_kind, kind) {
+            (Kind::Int, Kind::Float) if from_unsigned => Some(IntUnOp::UintToFloat),
+            (Kind::Int, Kind::Float) => Some(IntUnOp::IntToFloat),
+            (Kind::Float, Kind::Int) if to_unsigned => Some(IntUnOp::FloatToUint),
+            (Kind::Float, Kind::Int) => Some(IntUnOp::FloatToInt),
+            (Kind::Bool, Kind::Int) => Some(IntUnOp::BoolToInt),
+            (Kind::Int, Kind::Bool) => Some(IntUnOp::IntToBool),
+            _ => None,
+        };
+        let out = match int_op {
+            Some(op) => self
+                .unary(v, |dst, src| Op::IntUn { dst, op, src })
                 .retyped(ty),
-            (Kind::Float, Kind::Int) => self
-                .unary(v, |dst, src| Op::IntUn {
-                    dst,
-                    op: if to_unsigned {
-                        IntUnOp::FloatToUint
-                    } else {
-                        IntUnOp::FloatToInt
-                    },
-                    src,
-                })
-                .retyped(ty),
-            (Kind::Bool, Kind::Float) => {
+            // A bool lane is a mask of all ones, so widening to float clamps it to 1.0 and
+            // narrowing from float compares it against zero.
+            None if from_kind == Kind::Bool => {
                 let one = self.const_f32(1.0).lane(0);
                 self.emit_lanes(&ty, |dst, l| Op::And {
                     dst,
@@ -1092,14 +1075,7 @@ impl Builder {
                     b: one,
                 })
             }
-            (Kind::Bool, Kind::Int) => self
-                .unary(v, |dst, src| Op::IntUn {
-                    dst,
-                    op: IntUnOp::BoolToInt,
-                    src,
-                })
-                .retyped(ty),
-            (Kind::Float, Kind::Bool) => {
+            None => {
                 let zero = self.const_f32(0.0).lane(0);
                 self.emit_lanes(&ty, |dst, l| Op::Ne {
                     dst,
@@ -1107,51 +1083,14 @@ impl Builder {
                     b: zero,
                 })
             }
-            (Kind::Int, Kind::Bool) => self
-                .unary(v, |dst, src| Op::IntUn {
-                    dst,
-                    op: IntUnOp::IntToBool,
-                    src,
-                })
-                .retyped(ty),
         };
         if let Some(bits) = self.const_bits_lanes(v) {
             let converted: Vec<u32> = bits
                 .into_iter()
-                .map(|b| match (from_kind, kind) {
-                    (Kind::Int, Kind::Float) => int_un_bits(
-                        if from_unsigned {
-                            IntUnOp::UintToFloat
-                        } else {
-                            IntUnOp::IntToFloat
-                        },
-                        b,
-                    ),
-                    (Kind::Float, Kind::Int) => int_un_bits(
-                        if to_unsigned {
-                            IntUnOp::FloatToUint
-                        } else {
-                            IntUnOp::FloatToInt
-                        },
-                        b,
-                    ),
-                    (Kind::Bool, Kind::Float) => {
-                        if b != 0 {
-                            1.0f32.to_bits()
-                        } else {
-                            0
-                        }
-                    }
-                    (Kind::Bool, Kind::Int) => int_un_bits(IntUnOp::BoolToInt, b),
-                    (Kind::Float, Kind::Bool) => {
-                        if f32::from_bits(b) != 0.0 {
-                            u32::MAX
-                        } else {
-                            0
-                        }
-                    }
-                    (Kind::Int, Kind::Bool) => int_un_bits(IntUnOp::IntToBool, b),
-                    _ => b,
+                .map(|b| match int_op {
+                    Some(op) => int_un_bits(op, b),
+                    None if from_kind == Kind::Bool => f32_to_bits(Kind::Float, bool_lane(b != 0)),
+                    None => f32_to_bits(Kind::Bool, f32::from_bits(b)),
                 })
                 .collect();
             if out.lanes() != v.lanes() || out.lanes().iter().zip(v.lanes()).any(|(a, b)| a != b) {
@@ -1390,59 +1329,38 @@ impl Builder {
         if !binding.mutable {
             return Err(err_read_only(name));
         }
-        let root = binding.value();
-        Ok(Place {
-            ty: root.ty.clone(),
-            root,
-            steps: Vec::new(),
-            depth: binding.depth,
-        })
+        Ok(Place::leaf(binding.value(), binding.depth))
     }
 
     /// A place over registers the frontend owns, such as an inlined function's return slot.
     /// Stores to it keep inactive lanes inside any branch or loop.
     pub fn place_of(&self, v: &Val) -> Place {
-        Place {
-            root: v.clone(),
-            steps: Vec::new(),
-            ty: v.ty.clone(),
-            depth: 0,
-        }
+        Place::leaf(v.clone(), 0)
     }
 
     pub fn place_swizzle(&self, place: &Place, selector: &str) -> Result<Place, String> {
         if place.steps.is_empty() {
             let target = self.swizzle(&place.root, selector)?;
-            let lanes = target.lanes();
-            if (1..lanes.len()).any(|i| lanes[..i].contains(&lanes[i])) {
+            if repeats(target.lanes()) {
                 return Err(err_repeated_swizzle(selector));
             }
-            return Ok(Place {
-                ty: target.ty.clone(),
-                root: target,
-                steps: Vec::new(),
-                depth: place.depth,
-            });
+            return Ok(Place::leaf(target, place.depth));
         }
         let Ty::Vec(kind, n) = place.ty else {
             return Err(err_cannot_swizzle(&place.ty));
         };
         let picks = swizzle_indices(selector, n)?;
-        if (1..picks.len()).any(|i| picks[..i].contains(&picks[i])) {
+        if repeats(&picks) {
             return Err(err_repeated_swizzle(selector));
         }
         let ty = Ty::Vec(kind, picks.len() as u8);
-        let mut steps = place.steps.clone();
-        steps.push(PlaceStep::Swizzle {
-            picks,
-            ty: ty.clone(),
-        });
-        Ok(Place {
-            root: place.root.clone(),
-            steps,
+        Ok(place.with_step(
+            PlaceStep::Swizzle {
+                picks,
+                ty: ty.clone(),
+            },
             ty,
-            depth: place.depth,
-        })
+        ))
     }
 
     pub fn place_field(&self, place: &Place, name: &str) -> Result<Place, String> {
@@ -1450,70 +1368,43 @@ impl Builder {
             let (ty, offset) = self.field_of(&place.root.ty, name)?;
             let target = place
                 .root
-                .try_part(ty.clone(), offset)
+                .try_part(ty, offset)
                 .ok_or_else(|| err_field_outside(name, &place.root.ty))?;
-            return Ok(Place {
-                ty,
-                root: target,
-                steps: Vec::new(),
-                depth: place.depth,
-            });
+            return Ok(Place::leaf(target, place.depth));
         }
         let (ty, offset) = self.field_of(&place.ty, name)?;
-        let mut steps = place.steps.clone();
-        steps.push(PlaceStep::Part {
-            offset,
-            ty: ty.clone(),
-        });
-        Ok(Place {
-            root: place.root.clone(),
-            steps,
+        Ok(place.with_step(
+            PlaceStep::Part {
+                offset,
+                ty: ty.clone(),
+            },
             ty,
-            depth: place.depth,
-        })
+        ))
     }
 
     pub fn place_index(&mut self, place: &Place, index: &Val) -> Result<Place, String> {
         let (count, elem) = element_shape(&place.ty)?;
-        match self.const_int(index) {
-            Some(i) if i >= 0 && (i as usize) < count => {
-                let offset = i as usize * elem.lanes();
-                if place.steps.is_empty() {
-                    let target = place
-                        .root
-                        .try_part(elem.clone(), offset)
-                        .ok_or_else(|| err_index_out_of_range(i, &place.root.ty))?;
-                    return Ok(Place {
-                        ty: target.ty.clone(),
-                        root: target,
-                        steps: Vec::new(),
-                        depth: place.depth,
-                    });
-                }
-                let mut steps = place.steps.clone();
-                steps.push(PlaceStep::Part {
-                    offset,
-                    ty: elem.clone(),
-                });
-                Ok(Place {
-                    root: place.root.clone(),
-                    steps,
-                    ty: elem,
-                    depth: place.depth,
-                })
-            }
-            Some(i) => Err(err_index_out_of_range(i, &place.ty)),
-            None => {
-                let mut steps = place.steps.clone();
-                steps.push(PlaceStep::Index(index.clone()));
-                Ok(Place {
-                    root: place.root.clone(),
-                    steps,
-                    ty: elem,
-                    depth: place.depth,
-                })
-            }
+        let Some(i) = self.const_int(index) else {
+            return Ok(place.with_step(PlaceStep::Index(index.clone()), elem));
+        };
+        if i < 0 || i as usize >= count {
+            return Err(err_index_out_of_range(i, &place.ty));
         }
+        let offset = i as usize * elem.lanes();
+        if place.steps.is_empty() {
+            let target = place
+                .root
+                .try_part(elem.clone(), offset)
+                .ok_or_else(|| err_index_out_of_range(i, &place.root.ty))?;
+            return Ok(Place::leaf(target, place.depth));
+        }
+        Ok(place.with_step(
+            PlaceStep::Part {
+                offset,
+                ty: elem.clone(),
+            },
+            elem,
+        ))
     }
 
     pub fn load(&mut self, place: &Place) -> Result<Val, String> {
@@ -1566,14 +1457,8 @@ impl Builder {
                 self.store_steps(&sub, rest, rhs, depth)
             }
             PlaceStep::Swizzle { picks, .. } => {
-                for (k, &pick) in picks.iter().enumerate() {
-                    let dst = base.lane(pick);
-                    let src = rhs.lane(k);
-                    if src != dst {
-                        let mov = self.mov(dst, src, depth);
-                        self.push(mov);
-                    }
-                }
+                let dst: Vec<u16> = picks.iter().map(|&pick| base.lane(pick)).collect();
+                self.store_lanes(&dst, rhs, depth);
                 Ok(())
             }
             PlaceStep::Index(index) => {
@@ -1647,6 +1532,11 @@ impl Builder {
         let clobbered = (0..dst.len()).any(|i| dst[..i].contains(&rhs.lane(i)));
         let copied = clobbered.then(|| self.copy(rhs));
         let rhs = copied.as_ref().unwrap_or(rhs);
+        self.store_lanes(dst, rhs, depth);
+    }
+
+    /// Stores `rhs` lane by lane, skipping lanes that already sit in their destination.
+    fn store_lanes(&mut self, dst: &[u16], rhs: &Val, depth: usize) {
         for (i, &d) in dst.iter().enumerate() {
             let src = rhs.lane(i);
             if src != d {
@@ -1702,6 +1592,60 @@ impl Builder {
     ) -> Result<Val, String> {
         let (a, b, ty) = self.unify(a, b)?;
         Ok(self.emit_lanes(&ty, |dst, l| op(dst, a.lane(l), b.lane(l))))
+    }
+
+    /// A componentwise `IntBin` over `ty`, folding constant lanes.
+    fn int_bin(&mut self, ty: &Ty, a: &Val, b: &Val, op: IntBinOp) -> Val {
+        let out = self.emit_lanes(ty, |dst, l| Op::IntBin {
+            dst,
+            op,
+            a: a.lane(l),
+            b: b.lane(l),
+        });
+        self.fold_bits(&out, a, b, |x, y| int_bin_bits(op, x, y));
+        out
+    }
+
+    /// A componentwise float op over `ty`, folding constant lanes through `fold`.
+    fn float_bin(
+        &mut self,
+        ty: &Ty,
+        a: &Val,
+        b: &Val,
+        op: fn(u16, u16, u16) -> Op,
+        fold: impl Fn(f32, f32) -> f32,
+    ) -> Val {
+        let out = self.emit_lanes(ty, |dst, l| op(dst, a.lane(l), b.lane(l)));
+        self.fold_f32(&out, a, b, fold);
+        out
+    }
+
+    /// A componentwise raw bitwise op over `ty`, folding constant lanes.
+    fn bit_bin(&mut self, ty: &Ty, a: &Val, b: &Val, op: BitOp) -> Val {
+        let out = self.emit_lanes(ty, |dst, l| Op::BitBin {
+            dst,
+            op,
+            a: a.lane(l),
+            b: b.lane(l),
+        });
+        self.fold_bits(&out, a, b, |x, y| bit_bin_bits(op, x, y));
+        out
+    }
+
+    /// Records the folded constant lanes of a raw-integer binary op.
+    fn fold_bits(&mut self, out: &Val, a: &Val, b: &Val, fold: impl Fn(u32, u32) -> u32) {
+        let (av, bv) = (self.const_bits_lanes(a), self.const_bits_lanes(b));
+        if let Some(vals) = fold_lanes(out.lanes().len(), av, bv, fold) {
+            self.record_const_bits(out, &vals);
+        }
+    }
+
+    /// Records the folded constant lanes of a float binary op.
+    fn fold_f32(&mut self, out: &Val, a: &Val, b: &Val, fold: impl Fn(f32, f32) -> f32) {
+        let (av, bv) = (self.const_lanes(a), self.const_lanes(b));
+        if let Some(vals) = fold_lanes(out.lanes().len(), av, bv, fold) {
+            self.record_const_lanes(out, &vals);
+        }
     }
 
     pub fn neg(&mut self, v: &Val) -> Result<Val, String> {
@@ -1806,45 +1750,9 @@ impl Builder {
                 _ => {}
             }
         }
-        if a.ty.kind() == Kind::Int && b.ty.kind() == Kind::Int {
-            let (a, b, ty) = self.unify(a, b)?;
-            let int_op = match op {
-                Arith::Add => IntBinOp::Add,
-                Arith::Sub => IntBinOp::Sub,
-                Arith::Mul => IntBinOp::Mul,
-                Arith::Div => {
-                    if unsigned {
-                        IntBinOp::DivU
-                    } else {
-                        IntBinOp::DivS
-                    }
-                }
-                Arith::Rem => {
-                    if unsigned {
-                        IntBinOp::RemU
-                    } else {
-                        IntBinOp::RemS
-                    }
-                }
-            };
-            let out = self.emit_lanes(&ty, |dst, l| Op::IntBin {
-                dst,
-                op: int_op,
-                a: a.lane(l),
-                b: b.lane(l),
-            });
-            if let (Some(av), Some(bv)) = (self.const_bits_lanes(&a), self.const_bits_lanes(&b)) {
-                if !av.is_empty() && !bv.is_empty() {
-                    let mut vals = Vec::with_capacity(out.lanes().len());
-                    for i in 0..out.lanes().len() {
-                        let x = av[i % av.len()];
-                        let y = bv[i % bv.len()];
-                        vals.push(int_bin_bits(int_op, x, y));
-                    }
-                    self.record_const_bits(&out, &vals);
-                }
-            }
-            return Ok(out);
+        let (ua, ub, ty) = self.unify(a, b)?;
+        if ty.kind() == Kind::Int {
+            return Ok(self.int_bin(&ty, &ua, &ub, int_bin_arith(op, unsigned)));
         }
         let v = self.zip(a, b, arith_op(op))?;
         self.record_arith_consts(op, a, b, &v, false);
@@ -1878,88 +1786,14 @@ impl Builder {
                 _ => Err(err_bools_unordered()),
             };
         }
-        if a.ty.kind() == Kind::Int && b.ty.kind() == Kind::Int {
-            let (a, b, ty) = self.unify(a, b)?;
-            let int_op = match cmp {
-                Cmp::Eq => IntBinOp::Eq,
-                Cmp::Ne => IntBinOp::Ne,
-                Cmp::Lt => {
-                    if unsigned {
-                        IntBinOp::LtU
-                    } else {
-                        IntBinOp::LtS
-                    }
-                }
-                Cmp::Le => {
-                    if unsigned {
-                        IntBinOp::LeU
-                    } else {
-                        IntBinOp::LeS
-                    }
-                }
-                Cmp::Gt => {
-                    if unsigned {
-                        IntBinOp::GtU
-                    } else {
-                        IntBinOp::GtS
-                    }
-                }
-                Cmp::Ge => {
-                    if unsigned {
-                        IntBinOp::GeU
-                    } else {
-                        IntBinOp::GeS
-                    }
-                }
-            };
-            let out = self.emit_lanes(&ty.with_kind(Kind::Bool), |dst, l| Op::IntBin {
-                dst,
-                op: int_op,
-                a: a.lane(l),
-                b: b.lane(l),
-            });
-            if let (Some(av), Some(bv)) = (self.const_bits_lanes(&a), self.const_bits_lanes(&b)) {
-                if !av.is_empty() && !bv.is_empty() {
-                    let mut vals = Vec::with_capacity(out.lanes().len());
-                    for i in 0..out.lanes().len() {
-                        let x = av[i % av.len()];
-                        let y = bv[i % bv.len()];
-                        vals.push(int_bin_bits(int_op, x, y));
-                    }
-                    self.record_const_bits(&out, &vals);
-                }
-            }
-            return Ok(out);
-        }
-        let op: fn(u16, u16, u16) -> Op = match cmp {
-            Cmp::Lt => |dst, a, b| Op::Lt { dst, a, b },
-            Cmp::Le => |dst, a, b| Op::Le { dst, a, b },
-            Cmp::Gt => |dst, a, b| Op::Gt { dst, a, b },
-            Cmp::Ge => |dst, a, b| Op::Ge { dst, a, b },
-            Cmp::Eq => |dst, a, b| Op::Eq { dst, a, b },
-            Cmp::Ne => |dst, a, b| Op::Ne { dst, a, b },
-        };
         let (a, b, ty) = self.unify(a, b)?;
-        let out = self.emit_lanes(&ty.with_kind(Kind::Bool), |dst, l| {
-            op(dst, a.lane(l), b.lane(l))
-        });
-        if let (Some(av), Some(bv)) = (self.const_lanes(&a), self.const_lanes(&b)) {
-            let mut vals = Vec::with_capacity(out.lanes().len());
-            for i in 0..out.lanes().len() {
-                let (x, y) = (av[i % av.len()], bv[i % bv.len()]);
-                let holds = match cmp {
-                    Cmp::Lt => x < y,
-                    Cmp::Le => x <= y,
-                    Cmp::Gt => x > y,
-                    Cmp::Ge => x >= y,
-                    Cmp::Eq => x == y,
-                    Cmp::Ne => x != y,
-                };
-                vals.push(if holds { 1.0 } else { 0.0 });
-            }
-            self.record_const_lanes(&out, &vals);
+        let bool_ty = ty.with_kind(Kind::Bool);
+        if ty.kind() == Kind::Int {
+            return Ok(self.int_bin(&bool_ty, &a, &b, int_bin_cmp(cmp, unsigned)));
         }
-        Ok(out)
+        Ok(self.float_bin(&bool_ty, &a, &b, cmp_op(cmp), |x, y| {
+            bool_lane(cmp_holds(cmp, x, y))
+        }))
     }
 
     pub fn and(&mut self, a: &Val, b: &Val) -> Result<Val, String> {
@@ -1981,18 +1815,13 @@ impl Builder {
             return Err(err_logic_bools(&a.ty, &b.ty));
         }
         let (a, b, ty) = self.unify(a, b)?;
-        let out = self.emit_lanes(&ty, |dst, l| op(dst, a.lane(l), b.lane(l)));
-        if let (Some(av), Some(bv)) = (self.const_lanes(&a), self.const_lanes(&b)) {
-            let mut vals = Vec::with_capacity(out.lanes().len());
-            for i in 0..out.lanes().len() {
-                let x = av[i % av.len()] != 0.0;
-                let y = bv[i % bv.len()] != 0.0;
-                let value = if is_and { x && y } else { x || y };
-                vals.push(if value { 1.0 } else { 0.0 });
-            }
-            self.record_const_lanes(&out, &vals);
-        }
-        Ok(out)
+        Ok(self.float_bin(&ty, &a, &b, op, |x, y| {
+            bool_lane(if is_and {
+                x != 0.0 && y != 0.0
+            } else {
+                x != 0.0 || y != 0.0
+            })
+        }))
     }
 
     pub fn not(&mut self, v: &Val) -> Result<Val, String> {
@@ -2062,51 +1891,47 @@ impl Builder {
         if a.ty.kind() != Kind::Int || b.ty.kind() != Kind::Int {
             return Err(err_bitwise_ints(&a.ty, &b.ty));
         }
-        let (a_unified, b_unified, ty) = self.unify(a, b)?;
-        let out = self.emit_lanes(&ty, |dst, l| Op::BitBin {
-            op,
-            dst,
-            a: a_unified.lane(l),
-            b: b_unified.lane(l),
-        });
-        if let (Some(av), Some(bv)) = (
-            self.const_bits_lanes(&a_unified),
-            self.const_bits_lanes(&b_unified),
-        ) {
-            if !av.is_empty() && !bv.is_empty() {
-                let mut vals = Vec::with_capacity(out.lanes().len());
-                for i in 0..out.lanes().len() {
-                    let x = av[i % av.len()];
-                    let y = bv[i % bv.len()];
-                    vals.push(bit_bin_bits(op, x, y));
-                }
-                self.record_const_bits(&out, &vals);
-            }
-        }
-        Ok(out)
+        let (a, b, ty) = self.unify(a, b)?;
+        Ok(self.bit_bin(&ty, &a, &b, op))
     }
 
     // -- Vector and matrix math -------------------------------------------------------------
+
+    /// Accumulates `count` products: lane `i` of the result is
+    /// `sum_j a[j * a_stride + i] * b[j * b_stride]`, emitted as consecutive `Mul`/`MulAdd`
+    /// runs that the optimizer fuses into one vector op.
+    fn mul_acc(
+        &mut self,
+        ty: &Ty,
+        a: &Val,
+        b: &Val,
+        count: usize,
+        a_stride: usize,
+        b_stride: usize,
+    ) -> Val {
+        let mut acc = self.emit_lanes(ty, |dst, i| Op::Mul {
+            dst,
+            a: a.lane(i),
+            b: b.lane(0),
+        });
+        for j in 1..count {
+            let prev = acc;
+            acc = self.emit_lanes(ty, |dst, i| Op::MulAdd {
+                dst,
+                a: a.lane(j * a_stride + i),
+                b: b.lane(j * b_stride),
+                c: prev.lane(i),
+            });
+        }
+        acc
+    }
 
     pub fn dot(&mut self, a: &Val, b: &Val) -> Result<Val, String> {
         let (a, b, ty) = self.unify(a, b)?;
         if let (Ty::Vec(Kind::Float, 3), Some(ab), Some(bb)) = (&ty, a.base(), b.base()) {
             return Ok(self.emit_lanes(&Ty::FLOAT, |dst, _| Op::Dot3 { dst, a: ab, b: bb }));
         }
-        let mut acc = self.emit_lanes(&Ty::FLOAT, |dst, _| Op::Mul {
-            dst,
-            a: a.lane(0),
-            b: b.lane(0),
-        });
-        for l in 1..ty.lanes() {
-            let c = acc.lane(0);
-            acc = self.emit_lanes(&Ty::FLOAT, |dst, _| Op::MulAdd {
-                dst,
-                a: a.lane(l),
-                b: b.lane(l),
-                c,
-            });
-        }
+        let acc = self.mul_acc(&Ty::FLOAT, &a, &b, ty.lanes(), 1, 1);
         Ok(acc.retyped(Ty::Vec(ty.kind(), 1)))
     }
 
@@ -2117,25 +1942,9 @@ impl Builder {
         }
     }
 
-    /// Accumulates column by column, so each step is a run of consecutive `Mul`/`MulAdd` that
-    /// the optimizer fuses into one vector op.
+    /// Accumulates column by column, so each step is a run of consecutive `Mul`/`MulAdd`.
     fn mat_vec(&mut self, m: &Val, v: &Val, cols: u8, rows: u8) -> Val {
-        let (cols, rows) = (cols as usize, rows as usize);
-        let mut acc = self.emit_lanes(&Ty::vec(rows as u8), |dst, i| Op::Mul {
-            dst,
-            a: m.lane(i),
-            b: v.lane(0),
-        });
-        for j in 1..cols {
-            let prev = acc;
-            acc = self.emit_lanes(&Ty::vec(rows as u8), |dst, i| Op::MulAdd {
-                dst,
-                a: m.lane(j * rows + i),
-                b: v.lane(j),
-                c: prev.lane(i),
-            });
-        }
-        acc
+        self.mul_acc(&Ty::vec(rows), m, v, cols as usize, rows as usize, 1)
     }
 
     fn vec_mat(&mut self, v: &Val, m: &Val, cols: u8, _rows: u8) -> Result<Val, String> {
@@ -2455,6 +2264,79 @@ pub(crate) fn bit_un_bits(op: BitUnOp, x: u32) -> u32 {
     }
 }
 
+/// The `IntBinOp` of an arithmetic operator, with unsigned division and remainder.
+fn int_bin_arith(op: Arith, unsigned: bool) -> IntBinOp {
+    match (op, unsigned) {
+        (Arith::Add, _) => IntBinOp::Add,
+        (Arith::Sub, _) => IntBinOp::Sub,
+        (Arith::Mul, _) => IntBinOp::Mul,
+        (Arith::Div, false) => IntBinOp::DivS,
+        (Arith::Div, true) => IntBinOp::DivU,
+        (Arith::Rem, false) => IntBinOp::RemS,
+        (Arith::Rem, true) => IntBinOp::RemU,
+    }
+}
+
+/// The `IntBinOp` of a comparison, with unsigned ordering when `unsigned` is set.
+fn int_bin_cmp(cmp: Cmp, unsigned: bool) -> IntBinOp {
+    match (cmp, unsigned) {
+        (Cmp::Eq, _) => IntBinOp::Eq,
+        (Cmp::Ne, _) => IntBinOp::Ne,
+        (Cmp::Lt, false) => IntBinOp::LtS,
+        (Cmp::Lt, true) => IntBinOp::LtU,
+        (Cmp::Le, false) => IntBinOp::LeS,
+        (Cmp::Le, true) => IntBinOp::LeU,
+        (Cmp::Gt, false) => IntBinOp::GtS,
+        (Cmp::Gt, true) => IntBinOp::GtU,
+        (Cmp::Ge, false) => IntBinOp::GeS,
+        (Cmp::Ge, true) => IntBinOp::GeU,
+    }
+}
+
+fn cmp_op(cmp: Cmp) -> fn(u16, u16, u16) -> Op {
+    match cmp {
+        Cmp::Lt => |dst, a, b| Op::Lt { dst, a, b },
+        Cmp::Le => |dst, a, b| Op::Le { dst, a, b },
+        Cmp::Gt => |dst, a, b| Op::Gt { dst, a, b },
+        Cmp::Ge => |dst, a, b| Op::Ge { dst, a, b },
+        Cmp::Eq => |dst, a, b| Op::Eq { dst, a, b },
+        Cmp::Ne => |dst, a, b| Op::Ne { dst, a, b },
+    }
+}
+
+/// The compile-time result of comparing two float lanes.
+fn cmp_holds(cmp: Cmp, x: f32, y: f32) -> bool {
+    match cmp {
+        Cmp::Lt => x < y,
+        Cmp::Le => x <= y,
+        Cmp::Gt => x > y,
+        Cmp::Ge => x >= y,
+        Cmp::Eq => x == y,
+        Cmp::Ne => x != y,
+    }
+}
+
+/// Folds two constant lane lists elementwise across `lanes` result lanes; `None` unless both
+/// operands are fully constant.
+fn fold_lanes<T: Copy>(
+    lanes: usize,
+    a: Option<Vec<T>>,
+    b: Option<Vec<T>>,
+    fold: impl Fn(T, T) -> T,
+) -> Option<Vec<T>> {
+    let (Some(av), Some(bv)) = (a, b) else {
+        return None;
+    };
+    if av.is_empty() || bv.is_empty() {
+        return None;
+    }
+    Some(
+        (0..lanes)
+            .map(|i| fold(av[i % av.len()], bv[i % bv.len()]))
+            .collect(),
+    )
+}
+
 fn arith_op(op: Arith) -> fn(u16, u16, u16) -> Op {
     match op {
         Arith::Add => |dst, a, b| Op::Add { dst, a, b },
@@ -2463,6 +2345,11 @@ fn arith_op(op: Arith) -> fn(u16, u16, u16) -> Op {
         Arith::Div => |dst, a, b| Op::Div { dst, a, b },
         Arith::Rem => |dst, a, b| Op::Mod { dst, a, b },
     }
+}
+
+/// True when a swizzle picks the same component twice, which is not assignable.
+fn repeats<T: PartialEq>(items: &[T]) -> bool {
+    (1..items.len()).any(|i| items[..i].contains(&items[i]))
 }
 
 /// Element count and element type when indexing: components of a vector, columns of a matrix,
@@ -2500,235 +2387,99 @@ pub fn swizzle_indices(selector: &str, n: u8) -> Result<Vec<usize>, String> {
         .collect()
 }
 
-#[cold]
-#[inline(never)]
-fn err_register_overflow(regs: usize) -> String {
-    format!(
-        "shader needs {regs} registers; the limit is {}",
-        MAX_REGS - 1
-    )
+/// Declares the cold, out-of-line error constructors of the lowering, so each one costs a
+/// single line instead of an attribute pair and a formatted body.
+macro_rules! cold_errs {
+    ($(fn $name:ident($($arg:ident: $ty:ty),*) $body:block)*) => {
+        $(
+            #[cold]
+            #[inline(never)]
+            fn $name($($arg: $ty),*) -> String $body
+        )*
+    };
 }
 
-#[cold]
-#[inline(never)]
-fn err_register_limit() -> String {
-    format!("shader needs more than {MAX_REGS} registers")
+cold_errs! {
+    fn err_register_overflow(regs: usize) {
+        format!("shader needs {regs} registers; the limit is {}", MAX_REGS - 1)
+    }
+    fn err_register_limit() { format!("shader needs more than {MAX_REGS} registers") }
+    fn err_too_many_ops() { format!("shader emits more than {MAX_RAW_OPS} ops") }
+    fn err_too_many_inlines() {
+        format!("shader inlines more than {MAX_INLINED_CALLS} calls")
+    }
+    fn err_lanes_too_large(what: &str, ty: &Ty) {
+        format!("{what} ({ty}) needs more than {MAX_REGS} scalar registers")
+    }
+    fn err_ty_too_many_regs(ty: &Ty) {
+        format!("{ty} needs more than {MAX_REGS} scalar registers")
+    }
+    fn err_not_enough_data(ty: &Ty) { format!("not enough data for {ty}") }
+    fn err_not_a_struct(ty: &Ty) { format!("{ty} is not a struct") }
+    fn err_no_field(name: &str, struct_name: &str) {
+        format!("no field '{name}' in struct {struct_name}")
+    }
+    fn err_field_outside(name: &str, ty: &Ty) { format!("field '{name}' is outside {ty}") }
+    fn err_mismatched_operands(a: &Ty, b: &Ty) {
+        format!("mismatched operand types {a} and {b}")
+    }
+    fn err_cannot_convert(from: &Ty, to: &Ty) { format!("cannot convert {from} to {to}") }
+    fn err_too_many_ctor_args(ty: &Ty) { format!("too many arguments to {ty} constructor") }
+    fn err_not_enough_ctor_data(ty: &Ty) {
+        format!("not enough data for {ty} constructor")
+    }
+    fn err_ctor_no_args(ty: &Ty) {
+        format!("{ty} constructor requires at least one argument")
+    }
+    fn err_unknown_struct() { "unknown struct".into() }
+    fn err_struct_field_count(name: &str, need: usize, found: usize) {
+        format!("struct {name} needs {need} field value(s), found {found}")
+    }
+    fn err_array_ctor_count(ty: &Ty, len: u32, found: usize) {
+        format!("{ty} needs {len} element(s), found {found}")
+    }
+    fn err_cannot_swizzle(ty: &Ty) { format!("cannot swizzle {ty}") }
+    fn err_invalid_swizzle(selector: &str) { format!("invalid swizzle .{selector}") }
+    fn err_swizzle_range(selector: &str, n: u8) {
+        format!("swizzle .{selector} out of range for a {n}-component vector")
+    }
+    fn err_cannot_index(ty: &Ty) { format!("cannot index {ty}") }
+    fn err_read_only(name: &str) { format!("cannot assign to '{name}': it is read-only") }
+    fn err_repeated_swizzle(selector: &str) {
+        format!("assignment target .{selector} repeats a component")
+    }
+    fn err_negate_bool() { "cannot negate a bool".into() }
+    fn err_negate_aggregate(ty: &Ty) { format!("cannot negate {ty}") }
+    fn err_matrix_mul(a: &Ty, b: &Ty) { format!("cannot multiply {a} by {b}") }
+    fn err_matrix_ctor_matrix_arg(ty: &Ty) {
+        format!("{ty} constructor can take a matrix only as its single argument")
+    }
+    fn err_arith_numbers(a: &Ty, b: &Ty) {
+        format!("arithmetic needs numbers, found {a} and {b}")
+    }
+    fn err_bools_unordered() { "bools are not ordered".into() }
+    fn err_logic_bools(a: &Ty, b: &Ty) {
+        format!("logical operators need bools, found {a} and {b}")
+    }
+    fn err_not_bool(ty: &Ty) { format!("'!' needs a bool, found {ty}") }
+    fn err_condition_bool(ty: &Ty) { format!("condition must be a bool, found {ty}") }
+    fn err_condition_match(cond: &Ty, ty: &Ty) {
+        format!("condition {cond} does not match {ty}")
+    }
+    fn err_condition_scalar(ty: &Ty) {
+        format!("condition must be a scalar, found {ty}")
+    }
+    fn err_bitwise_ints(a: &Ty, b: &Ty) {
+        format!("bitwise operators need integers, found {a} and {b}")
+    }
+    fn err_transpose_matrix(ty: &Ty) { format!("transpose needs a matrix, found {ty}") }
 }
 
-#[cold]
-#[inline(never)]
-fn err_too_many_ops() -> String {
-    format!("shader emits more than {MAX_RAW_OPS} ops")
-}
-
-#[cold]
-#[inline(never)]
-fn err_too_many_inlines() -> String {
-    format!("shader inlines more than {MAX_INLINED_CALLS} calls")
-}
-
-#[cold]
-#[inline(never)]
-fn err_lanes_too_large(what: &str, ty: &Ty) -> String {
-    format!("{what} ({ty}) needs more than {MAX_REGS} scalar registers")
-}
-
-#[cold]
-#[inline(never)]
-fn err_ty_too_many_regs(ty: &Ty) -> String {
-    format!("{ty} needs more than {MAX_REGS} scalar registers")
-}
-
-#[cold]
-#[inline(never)]
-fn err_not_enough_data(ty: &Ty) -> String {
-    format!("not enough data for {ty}")
-}
-
-#[cold]
-#[inline(never)]
-fn err_not_a_struct(ty: &Ty) -> String {
-    format!("{ty} is not a struct")
-}
-
-#[cold]
-#[inline(never)]
-fn err_no_field(name: &str, struct_name: &str) -> String {
-    format!("no field '{name}' in struct {struct_name}")
-}
-
-#[cold]
-#[inline(never)]
-fn err_field_outside(name: &str, ty: &Ty) -> String {
-    format!("field '{name}' is outside {ty}")
-}
-
-#[cold]
-#[inline(never)]
-fn err_mismatched_operands(a: &Ty, b: &Ty) -> String {
-    format!("mismatched operand types {a} and {b}")
-}
-
-#[cold]
-#[inline(never)]
-fn err_cannot_convert(from: &Ty, to: &Ty) -> String {
-    format!("cannot convert {from} to {to}")
-}
-
-#[cold]
-#[inline(never)]
-fn err_too_many_ctor_args(ty: &Ty) -> String {
-    format!("too many arguments to {ty} constructor")
-}
-
-#[cold]
-#[inline(never)]
-fn err_not_enough_ctor_data(ty: &Ty) -> String {
-    format!("not enough data for {ty} constructor")
-}
-
-#[cold]
-#[inline(never)]
-fn err_ctor_no_args(ty: &Ty) -> String {
-    format!("{ty} constructor requires at least one argument")
-}
-
-#[cold]
-#[inline(never)]
-fn err_unknown_struct() -> String {
-    "unknown struct".into()
-}
-
-#[cold]
-#[inline(never)]
-fn err_struct_field_count(name: &str, need: usize, found: usize) -> String {
-    format!("struct {name} needs {need} field value(s), found {found}")
-}
-
-#[cold]
-#[inline(never)]
-fn err_array_ctor_count(ty: &Ty, len: u32, found: usize) -> String {
-    format!("{ty} needs {len} element(s), found {found}")
-}
-
-#[cold]
-#[inline(never)]
-fn err_cannot_swizzle(ty: &Ty) -> String {
-    format!("cannot swizzle {ty}")
-}
-
-#[cold]
-#[inline(never)]
-fn err_invalid_swizzle(selector: &str) -> String {
-    format!("invalid swizzle .{selector}")
-}
-
-#[cold]
-#[inline(never)]
-fn err_swizzle_range(selector: &str, n: u8) -> String {
-    format!("swizzle .{selector} out of range for a {n}-component vector")
-}
-
-#[cold]
-#[inline(never)]
-fn err_cannot_index(ty: &Ty) -> String {
-    format!("cannot index {ty}")
-}
-
+/// `err_index_out_of_range` takes any displayable index, so it stays a plain function.
 #[cold]
 #[inline(never)]
 fn err_index_out_of_range(i: impl fmt::Display, ty: &Ty) -> String {
     format!("index {i} out of range for {ty}")
-}
-
-#[cold]
-#[inline(never)]
-fn err_read_only(name: &str) -> String {
-    format!("cannot assign to '{name}': it is read-only")
-}
-
-#[cold]
-#[inline(never)]
-fn err_repeated_swizzle(selector: &str) -> String {
-    format!("assignment target .{selector} repeats a component")
-}
-
-#[cold]
-#[inline(never)]
-fn err_negate_bool() -> String {
-    "cannot negate a bool".into()
-}
-
-#[cold]
-#[inline(never)]
-fn err_negate_aggregate(ty: &Ty) -> String {
-    format!("cannot negate {ty}")
-}
-
-#[cold]
-#[inline(never)]
-fn err_matrix_mul(a: &Ty, b: &Ty) -> String {
-    format!("cannot multiply {a} by {b}")
-}
-
-#[cold]
-#[inline(never)]
-fn err_matrix_ctor_matrix_arg(ty: &Ty) -> String {
-    format!("{ty} constructor can take a matrix only as its single argument")
-}
-
-#[cold]
-#[inline(never)]
-fn err_arith_numbers(a: &Ty, b: &Ty) -> String {
-    format!("arithmetic needs numbers, found {a} and {b}")
-}
-
-#[cold]
-#[inline(never)]
-fn err_bools_unordered() -> String {
-    "bools are not ordered".into()
-}
-
-#[cold]
-#[inline(never)]
-fn err_logic_bools(a: &Ty, b: &Ty) -> String {
-    format!("logical operators need bools, found {a} and {b}")
-}
-
-#[cold]
-#[inline(never)]
-fn err_not_bool(ty: &Ty) -> String {
-    format!("'!' needs a bool, found {ty}")
-}
-
-#[cold]
-#[inline(never)]
-fn err_condition_bool(ty: &Ty) -> String {
-    format!("condition must be a bool, found {ty}")
-}
-
-#[cold]
-#[inline(never)]
-fn err_condition_match(cond: &Ty, ty: &Ty) -> String {
-    format!("condition {cond} does not match {ty}")
-}
-
-#[cold]
-#[inline(never)]
-fn err_condition_scalar(ty: &Ty) -> String {
-    format!("condition must be a scalar, found {ty}")
-}
-
-#[cold]
-#[inline(never)]
-fn err_bitwise_ints(a: &Ty, b: &Ty) -> String {
-    format!("bitwise operators need integers, found {a} and {b}")
-}
-
-#[cold]
-#[inline(never)]
-fn err_transpose_matrix(ty: &Ty) -> String {
-    format!("transpose needs a matrix, found {ty}")
 }
 
 #[cfg(test)]

@@ -26,6 +26,15 @@ import {
 const C1 = WEBGL1_CONSTANTS;
 const C2 = WEBGL2_CONSTANTS;
 
+export interface GaleEmittedModule {
+  wasm: Uint8Array;
+  digest: Uint8Array;
+  inputs: number;
+  uniforms: number;
+  hasDiscard: boolean;
+  usesAux: boolean;
+}
+
 /** The WebGL methods the wasm DomHandle exposes, as the shim calls them. */
 export interface WebGlDomBridge {
   webglCreate(
@@ -54,6 +63,16 @@ export interface WebGlDomBridge {
   webglDetachShader(nodeId: number, program: number, shader: number): void;
   webglBindAttribLocation(nodeId: number, program: number, index: number, name: string): void;
   webglLinkProgram(nodeId: number, program: number): void;
+  webglEmitProgramWasm?(nodeId: number, program: number): GaleEmittedModule | undefined;
+  webglAttachCompiledFs?(
+    nodeId: number,
+    program: number,
+    slot: number,
+    inputs: number,
+    uniforms: number,
+    hasDiscard: boolean,
+    usesAux: boolean,
+  ): boolean;
   webglValidateProgram(nodeId: number, program: number): void;
   webglTexParameterf(nodeId: number, target: number, pname: number, param: number): void;
   webglSamplerParameterf(nodeId: number, sampler: number, pname: number, param: number): void;
@@ -381,6 +400,53 @@ export interface WebGlDomBridge {
 function bridge(): WebGlDomBridge {
   const handle: unknown = dom;
   return handle as WebGlDomBridge;
+}
+
+// A Gale kernel runs in the core instance's linear memory and call table, so the shim needs the
+// core wasm exports the host publishes under this key; without them programs stay on the VM.
+const GALE_HOST_KEY = "__ksGaleHost";
+const GALE_KERNEL_CACHE_CAP = 32;
+const galeKernelSlots = new Map<string, number>();
+
+interface GaleCoreExports {
+  memory: WebAssembly.Memory;
+  __wbindgen_export: WebAssembly.Table;
+  webgl_gale_sample_2d_16: (a: number, b: number, c: number, d: number, e: number) => void;
+}
+
+// Points a freshly linked program at its Gale kernel, compiling and caching the kernel on first
+// sight. Every failure keeps the program on the Rust VM, with no error surfaced to the page.
+function tryAttachGaleShader(nodeId: number, program: number): void {
+  try {
+    const raw: unknown = ksGlobalByKey[GALE_HOST_KEY];
+    const attach = bridge().webglAttachCompiledFs;
+    if (raw === null || typeof raw !== "object" || attach === undefined) return;
+    // The host publishes the core instance's own exports, all of them read inside this try.
+    const host = raw as GaleCoreExports;
+    const emitted = bridge().webglEmitProgramWasm?.(nodeId, program);
+    if (emitted === undefined) return;
+    const { wasm, digest, inputs, uniforms, hasDiscard, usesAux } = emitted;
+    let hex = "";
+    for (const byte of digest) hex += byte.toString(16).padStart(2, "0");
+    const key = `${hex}|${inputs}|${uniforms}|${hasDiscard}|${usesAux}`;
+    let slot = galeKernelSlots.get(key);
+    if (slot === undefined) {
+      const env = { memory: host.memory, webgl_gale_sample_2d_16: host.webgl_gale_sample_2d_16 };
+      const instance = new WebAssembly.Instance(new WebAssembly.Module(wasm), { env });
+      const kernel: unknown = Reflect.get(instance.exports, "shade_batch");
+      if (typeof kernel !== "function") return;
+      slot = host.__wbindgen_export.length;
+      host.__wbindgen_export.grow(1);
+      host.__wbindgen_export.set(slot, kernel);
+      if (galeKernelSlots.size >= GALE_KERNEL_CACHE_CAP) {
+        galeKernelSlots.delete(galeKernelSlots.keys().next().value ?? "");
+      }
+      galeKernelSlots.set(key, slot);
+    }
+    attach(nodeId, program, slot, inputs, uniforms, hasDiscard, usesAux);
+  } catch {
+    // Uncovered bytecode, missing host exports, or dynamic Wasm disabled: stay on the Rust VM.
+  }
 }
 
 const WebGLDOMException = ksGlobal.DOMException;
@@ -5806,6 +5872,7 @@ class WebGlContextBase {
     } catch {}
     if (linked) this.#linkedPrograms.add(ownedProgram);
     else this.#linkedPrograms.delete(ownedProgram);
+    if (linked) tryAttachGaleShader(this.#id, name);
     if (name === this.#program) this.#program = SHADOW_UNKNOWN;
   }
 
