@@ -80,17 +80,23 @@ fn push_literal(pieces: &mut SmallVec<[Piece; 16]>, from: usize, end: usize) {
     }
 }
 
+/// The flat Latin-1 bytes of `id`, or `None` for a rope or wide text.
+fn flat_latin1(strings: &StringArena, id: StringId) -> Option<&[u8]> {
+    match strings.text(id)? {
+        Text::Latin1(bytes) => Some(bytes),
+        Text::Utf16(_) | Text::Wide(_) => None,
+    }
+}
+
 /// Replaces the first match for flat Latin-1 inputs with no `$` in the replacement.
 /// Short ASCII writes inline; longer outputs allocate exact length once and copy directly.
 pub(crate) fn replace_first(
     strings: &mut StringArena,
     [input_id, search, template]: [StringId; 3],
 ) -> Option<(StringId, u64)> {
-    let text = |id| match strings.text(id)? {
-        Text::Latin1(bytes) => Some(bytes),
-        Text::Utf16(_) | Text::Wide(_) => None,
-    };
-    let (input, needle, with) = (text(input_id)?, text(search)?, text(template)?);
+    let input = flat_latin1(strings, input_id)?;
+    let needle = flat_latin1(strings, search)?;
+    let with = flat_latin1(strings, template)?;
     if with.contains(&(DOLLAR as u8)) {
         return None;
     }
@@ -135,11 +141,9 @@ pub(crate) fn replace_all_plain(
     strings: &mut StringArena,
     [input_id, search, template]: [StringId; 3],
 ) -> Option<(StringId, u64)> {
-    let text = |id| match strings.text(id)? {
-        Text::Latin1(bytes) => Some(bytes),
-        Text::Utf16(_) | Text::Wide(_) => None,
-    };
-    let (input, needle, with) = (text(input_id)?, text(search)?, text(template)?);
+    let input = flat_latin1(strings, input_id)?;
+    let needle = flat_latin1(strings, search)?;
+    let with = flat_latin1(strings, template)?;
     if needle.is_empty() || with.contains(&(DOLLAR as u8)) {
         return None;
     }
@@ -171,12 +175,7 @@ pub(crate) fn replace_all_plain(
         }
         return Some((finish_latin1(strings, out, both_ascii), work));
     }
-    let first = if needle.len() == 1 {
-        string_ops::find_byte(input, needle[0])
-    } else {
-        string_ops::find_bytes(input, needle)
-    };
-    let Some(mut at) = first else {
+    let Some(mut at) = string_ops::find_bytes(input, needle) else {
         return Some((input_id, input.len() as u64));
     };
     let both_ascii = strings.is_ascii(input_id) && strings.is_ascii(template);
@@ -198,12 +197,7 @@ pub(crate) fn replace_all_plain(
         out.extend_from_slice(with);
         pos = at + needle.len();
         let rest = &input[pos..];
-        let found = if needle.len() == 1 {
-            string_ops::find_byte(rest, needle[0])
-        } else {
-            string_ops::find_bytes(rest, needle)
-        };
-        let Some(rel) = found else {
+        let Some(rel) = string_ops::find_bytes(rest, needle) else {
             break;
         };
         at = pos + rel;

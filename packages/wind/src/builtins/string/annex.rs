@@ -75,8 +75,8 @@ const HTML_METHODS: &[MethodSpec] = &[
     MethodSpec::magic("link", html_wrapper, 13),
 ];
 
-uri_global!(g_escape, uri::escape_id);
-uri_global!(g_unescape, uri::unescape_id);
+uri_global!(g_escape, uri::escape_id, "escape");
+uri_global!(g_unescape, uri::unescape_id, "unescape");
 
 #[optimize(size)]
 #[inline(never)]

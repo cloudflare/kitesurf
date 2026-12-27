@@ -94,15 +94,15 @@ fn call_symbol_method(
     Ok(Some(result))
 }
 
-/// The well-known-symbol protocol shared by `match` and `matchAll`.
+/// The well-known-symbol protocol shared by `match`, `matchAll`, and `search`.
 enum SymbolOp {
     Match,
     MatchAll,
+    Search,
 }
 
 #[optimize(size)]
 fn symbol_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], op: SymbolOp) -> R<Value> {
-    let fast_match = matches!(op, SymbolOp::Match);
     let (symbol, create_flags, global_check, missing) = match op {
         SymbolOp::Match => (SYMBOL_MATCH, None, None, "RegExp @@match is not a function"),
         SymbolOp::MatchAll => (
@@ -111,14 +111,20 @@ fn symbol_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], op: Sym
             Some("String.prototype.matchAll called with a non-global RegExp argument"),
             "RegExp @@matchAll is not a function",
         ),
+        SymbolOp::Search => (
+            SYMBOL_SEARCH,
+            None,
+            None,
+            "RegExp @@search is not a function",
+        ),
     };
     let receiver = require_coercible(this)?;
     let regexp = arg(args, 0);
     if regexp.is_object() {
-        let fast = if fast_match {
-            match_text(vm, &mut *host, regexp, receiver)
-        } else {
-            match_all_text(vm, regexp, receiver)
+        let fast = match op {
+            SymbolOp::Match => match_text(vm, &mut *host, regexp, receiver),
+            SymbolOp::MatchAll => match_all_text(vm, regexp, receiver),
+            SymbolOp::Search => search_text(vm, regexp, receiver),
         };
         if let Some(result) = fast {
             return result;
@@ -157,35 +163,7 @@ fn s_match(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value>
 
 #[optimize(size)]
 fn s_search(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let receiver = require_coercible(this)?;
-    let regexp = arg(args, 0);
-    if regexp.is_object()
-        && let Some(result) = search_text(vm, regexp, receiver)
-    {
-        return result;
-    }
-    with_roots(vm, |vm| {
-        vm.root_temp(receiver);
-        vm.root_temp(regexp);
-        if regexp.is_object()
-            && let Some(result) =
-                call_symbol_method(vm, &mut *host, regexp, SYMBOL_SEARCH, &[receiver])?
-        {
-            return Ok(result);
-        }
-        let input = to_str(vm, &mut *host, receiver)?;
-        let input_value = sv(input);
-        vm.root_temp(input_value);
-        let rx = regexp_create(vm, &mut *host, regexp, Value::UNDEFINED)?;
-        vm.root_temp(rx);
-        match call_symbol_method(vm, &mut *host, rx, SYMBOL_SEARCH, &[input_value])? {
-            Some(result) => Ok(result),
-            None => Err(err(
-                ErrorKind::TypeError,
-                "RegExp @@search is not a function",
-            )),
-        }
-    })
+    symbol_call(vm, host, this, args, SymbolOp::Search)
 }
 
 fn s_match_all(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -359,25 +337,6 @@ fn single_byte_sep(
     Some((needle, hay.len() as u32))
 }
 
-/// Builds a dense string array directly, skipping `elements_from_owned`'s numeric scan.
-/// Caller must allocate before creating unrooted strings so `gc_zeal` sees only live roots.
-#[optimize(size)]
-fn make_string_array(vm: &mut Vm, id: crate::value::ObjectId, parts: Vec<Value>) -> Value {
-    if parts.is_empty() {
-        return Value::from_object(id);
-    }
-    let kind = if parts.len() == 1 {
-        ElementsKind::InlineValue(parts[0])
-    } else {
-        ElementsKind::PackedValues(parts)
-    };
-    let elements = vm.heap.alloc_elements(kind);
-    let mut header = vm.heap.header(id);
-    header.elements = Some(elements);
-    vm.heap.set_header(id, &header);
-    Value::from_object(id)
-}
-
 #[optimize(size)]
 #[inline(never)]
 fn finish_single_string_array(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> Value {
@@ -468,14 +427,7 @@ fn split_multi_byte_latin1(
 
 fn split_strings_fast(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> R<Option<Value>> {
     if lim == 0 {
-        let id = fresh_object(
-            vm,
-            ObjectKind::Array,
-            SlabClass::Class0,
-            ShapeId::DENSE_ARRAY,
-            vm.intrinsics.array_proto,
-        );
-        return Ok(Some(make_string_array(vm, id, Vec::new())));
+        return make_array_owned(vm, Vec::new()).map(Some);
     }
     let array = split_cached(vm, input, sep, lim);
     if !array.is_empty() {
@@ -567,8 +519,9 @@ pub(crate) fn split_shortcut_window(vm: &mut Vm, window: usize, argc: u8) -> Val
     let (Some(input), Some(sep)) = (this.as_string(), first.as_string()) else {
         return Value::EMPTY;
     };
-    if let Some((owner, elements)) = find_split(vm, input, sep, lim) {
-        return alloc_cached_split(vm, owner, elements);
+    let cached = split_cached(vm, input, sep, lim);
+    if !cached.is_empty() {
+        return cached;
     }
     split_shortcut_miss(vm, input, sep, lim)
 }
@@ -693,35 +646,27 @@ pub(super) fn uri_global_call(
     }
 }
 
-#[cfg(not(feature = "local-uri"))]
-pub(super) fn uri_host_name(path: &str) -> &'static str {
-    match path.rsplit("::").next().unwrap_or(path).trim() {
-        "encode_uri_id" => "encodeURI",
-        "encode_uri_component_id" => "encodeURIComponent",
-        "decode_uri_id" => "decodeURI",
-        "decode_uri_component_id" => "decodeURIComponent",
-        "escape_id" => "escape",
-        _ => "unescape",
-    }
-}
-
 macro_rules! uri_global {
-    ($name:ident, $func:path) => {
+    ($name:ident, $func:path, $host_name:literal) => {
         fn $name(vm: &mut Vm, host: Host<'_>, _t: Value, args: &[Value]) -> R<Value> {
-            #[cfg(feature = "local-uri")]
-            let name = "";
-            #[cfg(not(feature = "local-uri"))]
-            let name = crate::builtins::string::extra::uri_host_name(stringify!($func));
-            crate::builtins::string::extra::uri_global_call(vm, host, args, name, $func)
+            crate::builtins::string::extra::uri_global_call(vm, host, args, $host_name, $func)
         }
     };
 }
 pub(super) use uri_global;
 
-uri_global!(g_encode_uri, uri::encode_uri_id);
-uri_global!(g_encode_comp, uri::encode_uri_component_id);
-uri_global!(g_decode_uri, uri::decode_uri_id);
-uri_global!(g_decode_comp, uri::decode_uri_component_id);
+uri_global!(g_encode_uri, uri::encode_uri_id, "encodeURI");
+uri_global!(
+    g_encode_comp,
+    uri::encode_uri_component_id,
+    "encodeURIComponent"
+);
+uri_global!(g_decode_uri, uri::decode_uri_id, "decodeURI");
+uri_global!(
+    g_decode_comp,
+    uri::decode_uri_component_id,
+    "decodeURIComponent"
+);
 
 #[optimize(size)]
 #[inline(never)]
