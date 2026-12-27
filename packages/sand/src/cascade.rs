@@ -688,20 +688,48 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let Some(meta) = index.rule_meta.get(rule_idx) else {
             return;
         };
-        let base = rule_decl_src_base(meta, &self.lazy_ranges, rule_idx);
-        let ranges = &self.lazy_ranges;
-        let decls = rule_decl_slice_for(index, meta, &self.lazy_decls, ranges, rule_idx);
-        self.winners.reserve(decls.len());
-        let origin = meta.origin;
-        let layer_rank = meta.layer_rank;
+        let lazy_range = self
+            .lazy_ranges
+            .get(rule_idx)
+            .copied()
+            .filter(|range| range.0 != u32::MAX);
+        let (decls, base) = match lazy_range {
+            Some((start, len)) => {
+                let end = (start as usize).saturating_add(len as usize);
+                let decls = self.lazy_decls.get(start as usize..end).unwrap_or(&[]);
+                (decls, src_handle(SRC_LAZY, start))
+            }
+            None => {
+                let start = meta.decl_start as usize;
+                let end = start.saturating_add(meta.decl_len as usize);
+                let decls = index.decls.get(start..end).unwrap_or(&[]);
+                (decls, src_handle(SRC_EAGER, meta.decl_start))
+            }
+        };
         let specificity = rule.selector.specificity;
-        let order = meta.source_order;
-        let normal = CascadeKey::new(origin, false, layer_rank, hops, specificity, order);
-        let important = CascadeKey::new(origin, true, layer_rank, hops, specificity, order);
-        for (i, decl) in decls.iter().enumerate() {
-            let key = if decl.important { important } else { normal };
-            push_winner(&mut self.winners, key, base.wrapping_add(i as u32), decl);
-        }
+        let normal = CascadeKey::new(
+            meta.origin,
+            false,
+            meta.layer_rank,
+            hops,
+            specificity,
+            meta.source_order,
+        );
+        let important = CascadeKey::new(
+            meta.origin,
+            true,
+            meta.layer_rank,
+            hops,
+            specificity,
+            meta.source_order,
+        );
+        self.winners
+            .extend(decls.iter().enumerate().map(|(i, decl)| WinnerEntry {
+                key: if decl.important { important } else { normal },
+                compiled: decl.compiled,
+                src: base.wrapping_add(i as u32),
+                property: decl.property,
+            }));
     }
 
     fn ensure_rule_decls(&mut self, rule_idx: usize) {
@@ -1744,49 +1772,47 @@ impl<'a, D: DomView> Resolver<'a, D> {
             ..MatchContext::default()
         };
         self.matched.clear();
-        let candidate_count = self.candidates.len();
-        let mut pos = 0;
-        while pos < candidate_count {
-            let Some(&idx) = self.candidates.get(pos) else {
-                break;
-            };
-            pos += 1;
-            let Some(rule_filter) = rule_filters.get(idx as usize) else {
+        let candidates = core::mem::take(&mut self.candidates);
+        for &idx in candidates.iter() {
+            let rule_idx = idx as usize;
+            let Some(rule_filter) = rule_filters.get(rule_idx) else {
                 continue;
             };
+            let flags = rule_filter.flags;
             if (node_state.0 & rule_filter.requires_state.0) != rule_filter.requires_state.0 {
                 continue;
             }
-            if rule_filter.flags & RuleFilter::ANCESTOR != 0
-                && !filter.matches_mask(rule_filter.ancestor_mask)
+            if flags & RuleFilter::ANCESTOR != 0 && !filter.matches_mask(rule_filter.ancestor_mask)
             {
                 continue;
             }
+            let rule = rules.get(rule_idx);
             if !doc_filtered {
-                let Some(rule) = rules.get(idx as usize) else {
+                let Some(rule) = rule else {
                     continue;
                 };
                 if !rule_passes_presence_with(rule, node_state, doc_state_mask, doc_bloom) {
                     continue;
                 }
             }
-            if rule_filter.flags & RuleFilter::TRIVIAL != 0 && !quirks {
+            if flags & RuleFilter::TRIVIAL != 0 && !quirks {
                 self.matched.push((idx, UNSCOPED_HOPS));
                 continue;
             }
-            let Some(rule) = rules.get(idx as usize) else {
+            let Some(rule) = rule else {
                 continue;
             };
-            if rule_filter.flags & RuleFilter::CONTAINER != 0 {
-                let Some(meta) = rule_meta.get(idx as usize) else {
+            let meta = rule_meta.get(rule_idx);
+            if flags & RuleFilter::CONTAINER != 0 {
+                let Some(meta) = meta else {
                     continue;
                 };
                 if !self.container_matches(meta, parent_style, pool) {
                     continue;
                 }
             }
-            let hops = if rule_filter.flags & RuleFilter::SCOPED != 0 {
-                let Some(meta) = rule_meta.get(idx as usize) else {
+            let hops = if flags & RuleFilter::SCOPED != 0 {
+                let Some(meta) = meta else {
                     continue;
                 };
                 match self.match_rule_selector(node, rule, meta, &ctx) {
@@ -1807,6 +1833,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             };
             self.matched.push((idx, hops));
         }
+        self.candidates = candidates;
     }
 
     /// Records a post-match cache entry for a resolved style; cold, one per miss.
@@ -1990,22 +2017,19 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 .get(sid as usize)
                 .map_or(&[][..], |stack| stack.as_slice());
             let disabled = disabled_scope_roots(stack);
+            let mut scoped = ctx.clone();
             for &entry in stack.iter().rev() {
                 if entry & SCOPE_LIMITED != 0 || disabled.contains(&entry) {
                     continue;
                 }
-                let root_depth = entry;
-                let Some(root) = self.node_path.get(root_depth as usize).copied() else {
+                let Some(root) = self.node_path.get(entry as usize).copied() else {
                     continue;
                 };
                 let hops = self
                     .current_depth
-                    .saturating_sub(root_depth)
+                    .saturating_sub(entry)
                     .min(u32::from(u16::MAX - 1)) as u16;
-                let scoped = MatchContext {
-                    scope_root: Some(root),
-                    ..ctx.clone()
-                };
+                scoped.scope_root = Some(root);
                 if matches_selector_presence_checked(
                     self.dom,
                     node,
@@ -2631,15 +2655,6 @@ fn push_winner(out: &mut Vec<WinnerEntry>, key: CascadeKey, src: u32, decl: &Ind
     });
 }
 
-/// Encoded `WinnerEntry::src` base for a rule's declarations; mirrors `rule_decl_slice_for`.
-fn rule_decl_src_base(meta: &RuleMeta, lazy_ranges: &[(u32, u32)], rule_idx: usize) -> u32 {
-    let lazy = lazy_ranges.get(rule_idx).filter(|r| r.0 != u32::MAX);
-    match lazy {
-        Some(&(start, _)) => src_handle(SRC_LAZY, start),
-        None => src_handle(SRC_EAGER, meta.decl_start),
-    }
-}
-
 fn rule_passes_presence_with(
     rule: &IndexedRule,
     node_state: ElementState,
@@ -2654,25 +2669,6 @@ fn rule_passes_presence_with(
         return false;
     }
     doc_bloom.is_none_or(|bloom| bloom.matches_mask(rule.selector.doc_bloom_mask))
-}
-
-fn rule_decl_slice_for<'a>(
-    index: &'a RuleIndex,
-    meta: &RuleMeta,
-    lazy_decls: &'a [IndexedDecl],
-    lazy_ranges: &[(u32, u32)],
-    rule_idx: usize,
-) -> &'a [IndexedDecl] {
-    let lazy_range = lazy_ranges
-        .get(rule_idx)
-        .filter(|range| range.0 != u32::MAX);
-    if let Some(&(start, len)) = lazy_range {
-        let end = (start as usize).saturating_add(len as usize);
-        return lazy_decls.get(start as usize..end).unwrap_or(&[]);
-    }
-    let start = meta.decl_start as usize;
-    let end = start.saturating_add(meta.decl_len as usize);
-    index.decls.get(start..end).unwrap_or(&[])
 }
 
 struct BucketQuery<'a, D: DomView> {

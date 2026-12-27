@@ -354,6 +354,83 @@ fn mark_atom_seen(seen: &mut [u64], id: AtomId) -> bool {
     true
 }
 
+/// Hash one element's tag, id, classes and attribute names into the collectors.
+#[inline]
+/// Walk the tree once, gathering token hashes, class hashes and element states.
+fn collect_presence(
+    dom: &TestDom,
+    tokens: &mut Vec<u64>,
+    classes: &mut Vec<u64>,
+    states: &mut Vec<ElementState>,
+) {
+    // Tags, ids and attribute names are deduplicated so each atom hashes once.
+    let atoms = &dom.atoms;
+    let mut seen = vec![0u64; atoms.len().div_ceil(64)];
+    let hot_all = dom.hot.as_slice();
+    let links_all = dom.links.as_slice();
+    let classes_all = dom.classes.as_slice();
+    let attrs_all = dom.attrs.as_slice();
+    // Depth-first order keeps the pending stack at tree depth, not tree width.
+    let mut stack = Vec::with_capacity(dom.node_count().clamp(8, 256));
+    stack.push(dom.root());
+    while let Some(node) = stack.pop() {
+        let index = node.as_usize();
+        if let Some(hot) = hot_all.get(index).filter(|hot| hot.is_element()) {
+            if !hot.state.is_empty() {
+                states.push(hot.state);
+            }
+            collect_element_hashes(
+                hot,
+                classes_all.get(index),
+                attrs_all.get(index),
+                atoms,
+                &mut seen,
+                tokens,
+                classes,
+            );
+        }
+        if let Some(links) = links_all.get(index) {
+            if let Some(sibling) = slot_node(links.next_sibling) {
+                stack.push(sibling);
+            }
+            if let Some(child) = slot_node(links.first_child) {
+                stack.push(child);
+            }
+        }
+    }
+}
+
+fn collect_element_hashes(
+    hot: &NodeHot,
+    classes: Option<&ClassList>,
+    attrs: Option<&AttrList>,
+    atoms: &AtomTable,
+    seen: &mut [u64],
+    tokens: &mut Vec<u64>,
+    class_hashes: &mut Vec<u64>,
+) {
+    if mark_atom_seen(seen, hot.tag_atom) {
+        tokens.push(atoms.ci_hash(hot.tag_atom));
+    }
+    if let Some(id) = hot.id_atom {
+        if mark_atom_seen(seen, id) {
+            tokens.push(atoms.ci_hash(id));
+        }
+    }
+    if let Some(list) = classes {
+        for &class in list.as_slice() {
+            class_hashes.push(atoms.ci_hash(class));
+        }
+    }
+    if let Some(list) = attrs {
+        for &(name, _) in list.as_slice() {
+            if mark_atom_seen(seen, name) {
+                tokens.push(atoms.ci_hash(name));
+            }
+        }
+    }
+}
+
 /// Kind discriminator kept out of the cold data so walks read it inline.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -728,50 +805,19 @@ impl DomView for TestDom {
         visit_class: &mut dyn FnMut(u64),
         visit_state: &mut dyn FnMut(ElementState),
     ) -> bool {
-        // Tags, ids and attribute names are deduplicated so each atom hashes once.
-        let atoms = &self.atoms;
-        let mut seen = vec![0u64; atoms.len().div_ceil(64)];
-        let hot_all = self.hot.as_slice();
-        let links_all = self.links.as_slice();
-        let classes_all = self.classes.as_slice();
-        let attrs_all = self.attrs.as_slice();
-        // Depth-first order keeps the pending stack at tree depth, not tree width.
-        let mut stack = Vec::with_capacity(self.node_count().clamp(8, 256));
-        stack.push(self.root());
-        while let Some(node) = stack.pop() {
-            let index = node.as_usize();
-            if let Some(hot) = hot_all.get(index).filter(|hot| hot.is_element()) {
-                if !hot.state.is_empty() {
-                    visit_state(hot.state);
-                }
-                if mark_atom_seen(&mut seen, hot.tag_atom) {
-                    visit_token(atoms.ci_hash(hot.tag_atom));
-                }
-                if let Some(id) = hot.id_atom {
-                    if mark_atom_seen(&mut seen, id) {
-                        visit_token(atoms.ci_hash(id));
-                    }
-                }
-                if let Some(classes) = classes_all.get(index) {
-                    for &class in classes.as_slice() {
-                        visit_class(atoms.ci_hash(class));
-                    }
-                }
-                let attrs = attrs_all.get(index).map_or(&[][..], |a| a.as_slice());
-                for &(name, _) in attrs {
-                    if mark_atom_seen(&mut seen, name) {
-                        visit_token(atoms.ci_hash(name));
-                    }
-                }
-            }
-            if let Some(links) = links_all.get(index) {
-                if let Some(sibling) = slot_node(links.next_sibling) {
-                    stack.push(sibling);
-                }
-                if let Some(child) = slot_node(links.first_child) {
-                    stack.push(child);
-                }
-            }
+        // Collect first: an indirect call in the walk spills every live local.
+        let mut tokens = Vec::new();
+        let mut classes = Vec::new();
+        let mut states = Vec::new();
+        collect_presence(self, &mut tokens, &mut classes, &mut states);
+        for &hash in &tokens {
+            visit_token(hash);
+        }
+        for &hash in &classes {
+            visit_class(hash);
+        }
+        for &state in &states {
+            visit_state(state);
         }
         true
     }

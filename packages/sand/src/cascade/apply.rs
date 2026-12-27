@@ -529,6 +529,7 @@ impl<'s> ApplyState<'s> {
         self.cold.touched = false;
     }
 
+    #[inline(never)]
     fn finish(&mut self, pool: &mut StylePool) -> StyleId {
         self.box_style.white_space = white_space_mode(
             WhiteSpaceCollapseValue::from_flags(self.box_style.flags),
@@ -577,11 +578,15 @@ impl<'s> ApplyState<'s> {
                 let outline_none = paint.outline_style.is_none_or_hidden();
                 (border_none, outline_none, paint.outline_width)
             };
-            for (side, &is_none) in border_none.iter().enumerate() {
-                self.box_style.border_width[side] = if is_none {
+            let specified_w = self.specified_border_w;
+            let widths = self.box_style.border_width.iter_mut();
+            for ((width, &is_none), &specified) in
+                widths.zip(border_none.iter()).zip(specified_w.iter())
+            {
+                *width = if is_none {
                     0.0
                 } else {
-                    snap_border_width(self.specified_border_w[side])
+                    snap_border_width(specified)
                 };
             }
             // Inherited projections carry outline_width = 0.0, so untouched elements skip
@@ -720,7 +725,10 @@ fn apply_with_state<'a>(
         );
         let slot = (physical as usize) >> 6;
         let bit = 1u64 << ((physical as usize) & 63);
-        if seen.get(slot).is_some_and(|mask| mask & bit != 0) {
+        let Some(mask) = seen.get_mut(slot) else {
+            continue;
+        };
+        if *mask & bit != 0 {
             continue;
         }
         if ceilings
@@ -749,9 +757,7 @@ fn apply_with_state<'a>(
             )
         };
         if applied {
-            if let Some(mask) = seen.get_mut(slot) {
-                *mask |= bit;
-            }
+            *mask |= bit;
         }
     }
     state.finish(pool)
@@ -786,19 +792,9 @@ fn scan_winners(winners: &[WinnerEntry]) -> (bool, bool, bool) {
     (has_custom, has_early, sorted)
 }
 
-const SORT_WINNERS_INLINE_MAX: usize = 24;
-
 fn sort_winners(winners: &mut [WinnerEntry]) {
-    if winners.len() > SORT_WINNERS_INLINE_MAX {
+    if winners.len() > 1 {
         sort_winners_large(winners);
-        return;
-    }
-    for i in 1..winners.len() {
-        let mut j = i;
-        while j > 0 && winners[j - 1].key > winners[j].key {
-            winners.swap(j - 1, j);
-            j -= 1;
-        }
     }
 }
 
@@ -907,6 +903,7 @@ impl<K: Copy + Eq + std::hash::Hash> CeilingTable<K> {
         }
     }
 
+    #[inline(never)]
     fn allows(&self, id: K, band: u8, layer: u16) -> bool {
         let ceiling = match &self.map {
             Some(map) => map.get(&id).copied(),
@@ -947,6 +944,7 @@ impl<K: Copy + Eq + std::hash::Hash> CeilingTable<K> {
     }
 }
 
+#[inline(never)]
 fn note_wide(
     state: &mut ApplyState,
     physical: PropertyId,
@@ -2320,6 +2318,58 @@ fn apply_compiled_content(s: &mut ApplyState, text: &str, pool: &mut StylePool) 
     true
 }
 
+/// Generate a compare-then-write setter that clones the cold struct only on change.
+macro_rules! set_cold_field {
+    ($name:ident, $ty:ty, $value:ident, $ref:ident, $mut:ident, $($pat:pat => $field:ident $( [ $i:tt ] )? ),+ $(,)?) => {
+        #[inline(never)]
+        fn $name(s: &mut ApplyState, pool: &StylePool, prop: PropertyId, $value: $ty) -> bool {
+            let same = match prop {
+                $( $pat => s.$ref(pool).$field $( [ $i ] )? == $value, )+
+                _ => return false,
+            };
+            if same {
+                return true;
+            }
+            let r = s.$mut(pool);
+            match prop {
+                $( $pat => r.$field $( [ $i ] )? = $value, )+
+                _ => {}
+            }
+            true
+        }
+    };
+}
+
+set_cold_field!(set_rare_auto, LengthPctAuto, value, rare_ref, rare_mut,
+    PropertyId::Top => inset[0], PropertyId::Right => inset[1],
+    PropertyId::Bottom => inset[2], PropertyId::Left => inset[3],
+    PropertyId::MinWidth => min_width, PropertyId::MinHeight => min_height,
+    PropertyId::MaxWidth => max_width, PropertyId::MaxHeight => max_height,
+    PropertyId::FlexBasis => flex_basis);
+
+set_cold_field!(set_rare_pct, LengthPct, length, rare_ref, rare_mut,
+    PropertyId::PaddingTop => padding[0], PropertyId::PaddingRight => padding[1],
+    PropertyId::PaddingBottom => padding[2], PropertyId::PaddingLeft => padding[3],
+    PropertyId::LetterSpacing => letter_spacing, PropertyId::WordSpacing => word_spacing);
+
+/// Compare-then-write one indexed paint field; clones PaintStyle only on change.
+#[inline(never)]
+fn set_paint_at<T: Copy + PartialEq>(
+    s: &mut ApplyState,
+    pool: &StylePool,
+    get: fn(&PaintStyle) -> &[T; 4],
+    get_mut: fn(&mut PaintStyle) -> &mut [T; 4],
+    index: usize,
+    value: T,
+) -> bool {
+    if get(s.paint_ref(pool)).get(index) != Some(&value) {
+        if let Some(slot) = get_mut(s.paint_mut(pool)).get_mut(index) {
+            *slot = value;
+        }
+    }
+    true
+}
+
 #[inline(never)]
 fn apply_compiled_color(
     s: &mut ApplyState,
@@ -2354,10 +2404,11 @@ fn apply_compiled_color(
                 true
             }
         },
-        BorderTopColor => set_paint!(s, pool, border_color[0], rgba),
-        BorderRightColor => set_paint!(s, pool, border_color[1], rgba),
-        BorderBottomColor => set_paint!(s, pool, border_color[2], rgba),
-        BorderLeftColor => set_paint!(s, pool, border_color[3], rgba),
+        BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor => {
+            let get: fn(&PaintStyle) -> &[Option<Rgba8>; 4] = |p| &p.border_color;
+            let set: fn(&mut PaintStyle) -> &mut [Option<Rgba8>; 4] = |p| &mut p.border_color;
+            set_paint_at(s, pool, get, set, side_idx(prop), rgba)
+        }
         OutlineColor => set(&mut s.paint_mut(pool).outline_color, rgba),
         TextDecorationColor => set(&mut s.paint_mut(pool).text_decoration_color, rgba),
         _ => false,
@@ -2373,10 +2424,11 @@ fn apply_compiled_border_style(
 ) -> bool {
     use PropertyId::*;
     match prop {
-        BorderTopStyle => set_paint!(s, pool, border_style[0], style),
-        BorderRightStyle => set_paint!(s, pool, border_style[1], style),
-        BorderBottomStyle => set_paint!(s, pool, border_style[2], style),
-        BorderLeftStyle => set_paint!(s, pool, border_style[3], style),
+        BorderTopStyle | BorderRightStyle | BorderBottomStyle | BorderLeftStyle => {
+            let get: fn(&PaintStyle) -> &[BorderStyle; 4] = |p| &p.border_style;
+            let set: fn(&mut PaintStyle) -> &mut [BorderStyle; 4] = |p| &mut p.border_style;
+            set_paint_at(s, pool, get, set, side_idx(prop), style)
+        }
         OutlineStyle => {
             if style == BorderStyle::Hidden {
                 false
@@ -2559,15 +2611,9 @@ fn set_length_auto(
         MarginRight => set(&mut s.box_style.margin[1], value),
         MarginBottom => set(&mut s.box_style.margin[2], value),
         MarginLeft => set(&mut s.box_style.margin[3], value),
-        Top => set_rare!(s, pool, inset[0], value),
-        Right => set_rare!(s, pool, inset[1], value),
-        Bottom => set_rare!(s, pool, inset[2], value),
-        Left => set_rare!(s, pool, inset[3], value),
-        MinWidth => set_rare!(s, pool, min_width, value),
-        MinHeight => set_rare!(s, pool, min_height, value),
-        MaxWidth => set_rare!(s, pool, max_width, value),
-        MaxHeight => set_rare!(s, pool, max_height, value),
-        FlexBasis => set(&mut s.rare_mut(pool).flex_basis, value),
+        Top | Right | Bottom | Left | MinWidth | MinHeight | MaxWidth | MaxHeight | FlexBasis => {
+            set_rare_auto(s, pool, prop, value)
+        }
         VerticalAlign | TextDecorationThickness => true,
         _ => false,
     }
@@ -2582,10 +2628,9 @@ fn set_length_pct(
 ) -> bool {
     use PropertyId::*;
     match prop {
-        PaddingTop => set_rare!(s, pool, padding[0], length),
-        PaddingRight => set_rare!(s, pool, padding[1], length),
-        PaddingBottom => set_rare!(s, pool, padding[2], length),
-        PaddingLeft => set_rare!(s, pool, padding[3], length),
+        PaddingTop | PaddingRight | PaddingBottom | PaddingLeft | LetterSpacing | WordSpacing => {
+            set_rare_pct(s, pool, prop, length)
+        }
         RowGap => set_rare!(s, pool, row_gap, GapValue::Length(length)),
         ColumnGap => set_rare!(s, pool, column_gap, GapValue::Length(length)),
         TextIndent => {
@@ -2594,10 +2639,14 @@ fn set_length_pct(
             r.text_indent_flags = 0;
             true
         }
-        BorderTopLeftRadius => set_paint!(s, pool, border_radius[0], corner(length)),
-        BorderTopRightRadius => set_paint!(s, pool, border_radius[1], corner(length)),
-        BorderBottomRightRadius => set_paint!(s, pool, border_radius[2], corner(length)),
-        BorderBottomLeftRadius => set_paint!(s, pool, border_radius[3], corner(length)),
+        BorderTopLeftRadius
+        | BorderTopRightRadius
+        | BorderBottomRightRadius
+        | BorderBottomLeftRadius => {
+            let get: fn(&PaintStyle) -> &[CornerRadius; 4] = |p| &p.border_radius;
+            let set: fn(&mut PaintStyle) -> &mut [CornerRadius; 4] = |p| &mut p.border_radius;
+            set_paint_at(s, pool, get, set, corner_idx(prop), corner(length))
+        }
         BorderTopWidth => set_border_width(&mut s.specified_border_w[0], length),
         BorderRightWidth => set_border_width(&mut s.specified_border_w[1], length),
         BorderBottomWidth => set_border_width(&mut s.specified_border_w[2], length),
@@ -2615,8 +2664,6 @@ fn set_length_pct(
             LengthPct::Px(px) if px.is_finite() => set(&mut s.paint_mut(pool).outline_offset, px),
             _ => false,
         },
-        LetterSpacing => set(&mut s.rare_mut(pool).letter_spacing, length),
-        WordSpacing => set(&mut s.rare_mut(pool).word_spacing, length),
         TabSize => match length {
             LengthPct::Px(px) if px.is_finite() => set(
                 &mut s.rare_mut(pool).tab_size,
@@ -2688,6 +2735,8 @@ fn apply_wide(state: &mut ApplyState, prop: PropertyId, wide: CssWideKeyword, po
     copy_property(state, prop, b, r, p, pool, use_parent);
 }
 
+#[cold]
+#[inline(never)]
 fn copy_property(
     s: &mut ApplyState,
     prop: PropertyId,
@@ -2769,6 +2818,8 @@ fn copy_property(
     }
 }
 
+#[cold]
+#[inline(never)]
 fn copy_rare_or_paint(
     s: &mut ApplyState,
     prop: PropertyId,
@@ -2866,6 +2917,8 @@ fn copy_rare_or_paint(
     }
 }
 
+#[cold]
+#[inline(never)]
 fn copy_extras(
     s: &mut ApplyState,
     prop: PropertyId,
