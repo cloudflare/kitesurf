@@ -506,7 +506,7 @@ fn new_regexp_in_loop(vm: &mut Vm, base: usize, word: u32, payload: u32) -> bool
         let (Some(input), Some(template)) = (recv.as_string(), repl.as_string()) else {
             return false;
         };
-        if vm.intrinsics.string_replace != callee.as_object() {
+        if !crate::vm::call::is_string_replace(vm, callee) {
             return false;
         }
         let result = crate::builtins::regexp::replace_literal_direct(

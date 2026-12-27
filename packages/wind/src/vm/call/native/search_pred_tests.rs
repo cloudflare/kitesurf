@@ -220,7 +220,9 @@ fn numeric_predicates_string_search_trim_and_inline_array_match_v8() {
                }"#,
         );
         run(&mut engine, "spin(4)");
+        let before = total(Event::BuiltinCall);
         run(&mut engine, "spin(8)");
+        assert_eq!(total(Event::BuiltinCall), before);
     }
 }
 
@@ -259,9 +261,12 @@ fn search_shortcuts_spend_and_exhaust_fuel() {
     ];
     for (expr, expected) in cases {
         engine.realm_mut().vm.reset_fuel(4);
+        let before = total(Event::BuiltinCall);
         assert_eq!(engine.eval_script(expr).expect(expr), expected, "{expr}");
         assert_eq!(engine.realm().vm.fuel, 1, "{expr}");
-        if !cfg!(feature = "gc_zeal") {}
+        if !cfg!(feature = "gc_zeal") {
+            assert_eq!(total(Event::BuiltinCall) - before, 0, "{expr}");
+        }
         engine.realm_mut().vm.reset_fuel(3);
         let err = engine.eval_script(expr).expect_err(expr);
         assert_eq!(err.kind, crate::error::ErrorKind::InternalError, "{expr}");

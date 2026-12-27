@@ -392,7 +392,7 @@ fn reflect_construct_wide_parked_lazy_eviction_and_counters() {
     if !cfg!(feature = "gc_zeal") {
         assert_eq!(
             crate::counters::total(crate::counters::Event::NestedRun) - before_runs,
-            41
+            1
         );
         assert_eq!(
             crate::counters::total(crate::counters::Event::SlowCall) - before_slow,

@@ -6,7 +6,7 @@
 
 use crate::atom::Atom;
 use crate::error::{ErrorKind, JsError};
-use crate::heap::{FLAG_EXTENSIBLE, ObjectKind, SlabClass};
+use crate::heap::{FLAG_EXTENSIBLE, FLAG_FROZEN, FLAG_SEALED, ObjHeader, ObjectKind, SlabClass};
 use crate::host::{HostHooks, PropDesc};
 use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, Value};
@@ -243,6 +243,76 @@ fn call_setter(
 /// reads and assignments.
 pub(crate) fn defines_on(vm: &mut Vm, receiver: Value, target: ObjectId) -> bool {
     crate::vm::plain_object::proxy_defines_on(vm, receiver, target)
+}
+
+/// Handles `Reflect.set` on an extensible unshared dense array, covering element overwrite, hole
+/// fill or append when prototypes hold no index, and same-or-shorter `length` writes.
+pub(crate) fn reflect_set_dense_array(
+    vm: &mut Vm,
+    id: ObjectId,
+    header: ObjHeader,
+    atom: Atom,
+    value: Value,
+    receiver: Value,
+    same_target: bool,
+) -> Option<Value> {
+    let checked = FLAG_EXTENSIBLE
+        | crate::heap::FLAG_IS_PROTO
+        | FLAG_FROZEN
+        | FLAG_SEALED
+        | crate::heap::FLAG_SHARED_ELEMENTS;
+    if header.flags & checked != FLAG_EXTENSIBLE {
+        return None;
+    }
+    if !same_target && !defines_on(vm, receiver, id) {
+        return None;
+    }
+    if atom == Atom::LENGTH {
+        return set_dense_length(vm, header, value);
+    }
+    let index = vm.atoms.index_of(atom)?;
+    let elements = header.elements?;
+    if vm.heap.elements.overwrite(elements, index, value).is_some() {
+        return Some(TRUE);
+    }
+    if index <= vm.heap.elements.len(elements)
+        && index < crate::builtins::MAX_DENSE_ARRAY_LEN
+        && crate::vm::inherits_no_index(vm, header.proto)
+        && vm.heap.elements.fill_or_append(elements, index, value) == Some(true)
+    {
+        return Some(TRUE);
+    }
+    None
+}
+
+fn set_dense_length(vm: &mut Vm, header: ObjHeader, value: Value) -> Option<Value> {
+    let new_len = value.as_i32().and_then(|n| u32::try_from(n).ok())?;
+    if new_len > crate::builtins::MAX_DENSE_ARRAY_LEN {
+        return None;
+    }
+    let Some(elements) = header.elements else {
+        return (new_len == 0).then_some(TRUE);
+    };
+    let cur_len = vm.heap.elements.len(elements);
+    if new_len == cur_len {
+        return Some(TRUE);
+    }
+    if new_len > cur_len {
+        return None;
+    }
+    let mut kind = vm.heap.elements.get_mut_to_pop(elements)?;
+    match &mut *kind {
+        crate::heap::ElementsKind::PackedI32(data) => data.truncate(new_len as usize),
+        crate::heap::ElementsKind::PackedF64(data) => data.truncate(new_len as usize),
+        crate::heap::ElementsKind::PackedValues(data) => data.truncate(new_len as usize),
+        crate::heap::ElementsKind::InlineI32 { len, .. } => *len = new_len as u8,
+        crate::heap::ElementsKind::InlineValue(_) if new_len == 0 => {
+            *kind = crate::heap::ElementsKind::Empty;
+        }
+        crate::heap::ElementsKind::InlineValue(_) => {}
+        _ => return None,
+    }
+    Some(TRUE)
 }
 
 #[optimize(size)]

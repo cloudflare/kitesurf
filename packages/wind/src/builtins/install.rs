@@ -235,11 +235,6 @@ pub fn install_all(
     #[cfg(feature = "intl")]
     super::intl::install_intl_builtins(vm);
     super::string::install_string_builtins(vm, &mut intrinsics);
-    if let Some(str_proto) = intrinsics.string_proto {
-        let replace_atom = vm.atoms.intern("replace");
-        intrinsics.string_replace = super::object::own_entry(vm, str_proto, replace_atom)
-            .and_then(|entry| entry.value.as_object());
-    }
     super::regexp::install_regexp_builtins_core(vm);
     intrinsics.regexp_ctor = vm.intrinsics.regexp_ctor;
     intrinsics.regexp_iterator = vm.intrinsics.regexp_iterator;

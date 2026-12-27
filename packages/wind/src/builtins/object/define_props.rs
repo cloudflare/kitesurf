@@ -2,6 +2,246 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+//! Direct shortcuts for `Object.create` and `Object.defineProperties` on plain shaped
+//! descriptor bags, avoiding `Vec` staging and repeated shape walks on common calls.
+
+use smallvec::SmallVec;
+
+use crate::atom::Atom;
+use crate::builtins::fresh_object;
+use crate::heap::{FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind};
+use crate::shape::PropertyFlags;
+use crate::value::{ObjectId, ShapeId, Value};
+use crate::vm::Vm;
+use crate::vm::property::{read_own_slot, write_own_slot};
+use crate::vm::property_cold::atom_index;
+
+use super::descriptor::scan_desc;
+use super::imp::is_callable;
+
+const MAX_FAST_PROPS: u16 = 8;
+
+#[derive(Clone, Copy)]
+enum PlainPropKind {
+    Data { value: Value, flags: PropertyFlags },
+    GetterOnly { getter: Value, flags: PropertyFlags },
+}
+
+#[derive(Clone, Copy)]
+struct PlainProp {
+    atom: Atom,
+    kind: PlainPropKind,
+}
+
+#[inline(always)]
+#[optimize(size)]
+fn read_plain_prop_desc(vm: &mut Vm, desc_id: ObjectId) -> Option<PlainPropKind> {
+    let out = scan_desc(vm, desc_id)?;
+    if !out.set.is_undefined() {
+        return None;
+    }
+    if out.has_accessor && !out.get.is_undefined() && !is_callable(vm, out.get) {
+        return None;
+    }
+    if out.has_accessor {
+        Some(PlainPropKind::GetterOnly {
+            getter: out.get,
+            flags: out.flags,
+        })
+    } else {
+        Some(PlainPropKind::Data {
+            value: out.value,
+            flags: out.flags,
+        })
+    }
+}
+
+#[optimize(size)]
+fn collect_plain_props(vm: &mut Vm, props_id: ObjectId) -> Option<Vec<PlainProp>> {
+    if vm.global_object == Some(props_id) {
+        return None;
+    }
+    let props_hdr = vm.heap.header(props_id);
+    if props_hdr.kind != ObjectKind::Ordinary || props_hdr.elements.is_some() {
+        return None;
+    }
+    if props_hdr.shape == ShapeId::EMPTY {
+        return Some(Vec::new());
+    }
+    let count = vm.heap.shapes.plain_spread_count(props_hdr.shape)?;
+    if count > MAX_FAST_PROPS {
+        return None;
+    }
+    let mut pending: Vec<PlainProp> = Vec::new();
+    let mut cursor = props_hdr.shape;
+    while cursor.is_dynamic() {
+        let (atom, offset, parent) = {
+            let shape = vm.heap.shapes.shape(cursor)?;
+            (
+                shape.last_atom(),
+                shape.last_slot().offset,
+                shape.parent().unwrap_or(ShapeId::EMPTY),
+            )
+        };
+        if atom_index(vm, atom).is_some() {
+            return None;
+        }
+        let desc_val = read_own_slot(vm, props_id, props_hdr, offset);
+        let desc_id = desc_val.as_object()?;
+        let kind = read_plain_prop_desc(vm, desc_id)?;
+        pending.push(PlainProp { atom, kind });
+        cursor = parent;
+    }
+    Some(pending)
+}
+
+type PlannedSlots = (ShapeId, SmallVec<[(u16, Value); 8]>, bool);
+
+#[optimize(size)]
+fn plan_plain_props(
+    vm: &mut Vm,
+    start_shape: ShapeId,
+    pending: &[PlainProp],
+) -> Option<PlannedSlots> {
+    let mut shape = start_shape;
+    let mut slots: SmallVec<[(u16, Value); 8]> = SmallVec::new();
+    let mut has_acc = false;
+    for prop in pending.iter().rev() {
+        if shape != ShapeId::EMPTY && vm.heap.shapes.lookup(shape, prop.atom).is_some() {
+            return None;
+        }
+        let (flags, val) = match prop.kind {
+            PlainPropKind::Data { value, flags } => (flags, value),
+            PlainPropKind::GetterOnly { getter, flags } => {
+                has_acc = true;
+                (flags.union(PropertyFlags::ACCESSOR), getter)
+            }
+        };
+        let next = vm.heap.shapes.transition_bounded(shape, prop.atom, flags);
+        if next == ShapeId::DICT {
+            return None;
+        }
+        let offset = vm.heap.shapes.shape(next)?.last_slot().offset;
+        slots.push((offset, val));
+        shape = next;
+    }
+    Some((shape, slots, has_acc))
+}
+
+#[inline(always)]
+#[optimize(size)]
+fn write_planned_slots(vm: &mut Vm, id: ObjectId, inline_cap: u16, slots: &[(u16, Value)]) -> bool {
+    if slots.last().is_some_and(|&(offset, _)| offset < inline_cap) {
+        for &(offset, val) in slots {
+            vm.heap.set_inline_value(id, offset as u8, val);
+        }
+        return true;
+    }
+    for &(offset, val) in slots {
+        if offset < inline_cap {
+            vm.heap.set_inline_value(id, offset as u8, val);
+        } else if write_own_slot(vm, id, offset, val).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Allocates an ordinary object for `Object.create` and defines plain shaped descriptors in
+/// one pass; non-object prototypes and non-plain descriptor bags fall back to `object_create`.
+#[inline(never)]
+#[optimize(size)]
+pub(crate) fn create_shortcut(vm: &mut Vm, argc: u8, first: Value, second: Value) -> Value {
+    if argc == 0 {
+        return Value::EMPTY;
+    }
+    let proto = if first.is_null() {
+        None
+    } else if let Some(id) = first.as_object() {
+        Some(id)
+    } else {
+        return Value::EMPTY;
+    };
+    if argc < 2 || second.is_undefined() {
+        let class = crate::vm::class_for_create(vm, proto, None);
+        let id = fresh_object(vm, ObjectKind::Ordinary, class, ShapeId::EMPTY, proto);
+        return Value::from_object(id);
+    }
+    let Some(props_id) = second.as_object() else {
+        return Value::EMPTY;
+    };
+    let Some(pending) = collect_plain_props(vm, props_id) else {
+        return Value::EMPTY;
+    };
+    if pending.is_empty() {
+        let class = crate::vm::class_for_create(vm, proto, None);
+        let id = fresh_object(vm, ObjectKind::Ordinary, class, ShapeId::EMPTY, proto);
+        return Value::from_object(id);
+    }
+    let Some((final_shape, slots, has_acc)) = plan_plain_props(vm, ShapeId::EMPTY, &pending) else {
+        return Value::EMPTY;
+    };
+    let class = crate::vm::class_for_create(vm, proto, Some(pending.len() as u16));
+    let id = fresh_object(vm, ObjectKind::Ordinary, class, final_shape, proto);
+    let inline_cap = u16::from(vm.heap.inline_cap(id));
+    if !write_planned_slots(vm, id, inline_cap, &slots) {
+        return Value::EMPTY;
+    }
+    if has_acc {
+        vm.heap.shapes.bump_own_accessor_epoch();
+    }
+    Value::from_object(id)
+}
+
+/// Defines new non-index plain data or getter-only properties for `Object.defineProperties`.
+/// Existing keys, setters, non-plain targets, or invalid descriptors fall back unmutated.
+#[inline(never)]
+#[optimize(size)]
+pub(crate) fn define_properties_shortcut(
+    vm: &mut Vm,
+    argc: u8,
+    first: Value,
+    second: Value,
+) -> Value {
+    if argc < 2 {
+        return Value::EMPTY;
+    }
+    let (Some(target_id), Some(props_id)) = (first.as_object(), second.as_object()) else {
+        return Value::EMPTY;
+    };
+    if vm.global_object == Some(target_id) {
+        return Value::EMPTY;
+    }
+    let target_hdr = vm.heap.header(target_id);
+    if target_hdr.kind != ObjectKind::Ordinary
+        || target_hdr.flags & FLAG_EXTENSIBLE == 0
+        || matches!(target_hdr.shape, ShapeId::DICT | ShapeId::PROXY)
+    {
+        return Value::EMPTY;
+    }
+    let Some(pending) = collect_plain_props(vm, props_id) else {
+        return Value::EMPTY;
+    };
+    if pending.is_empty() {
+        return first;
+    }
+    let Some((final_shape, slots, has_acc)) = plan_plain_props(vm, target_hdr.shape, &pending)
+    else {
+        return Value::EMPTY;
+    };
+    if !write_planned_slots(vm, target_id, u16::from(target_hdr.inline_cap), &slots) {
+        return Value::EMPTY;
+    }
+    vm.heap.set_shape(target_id, final_shape);
+    if has_acc {
+        vm.heap.shapes.bump_own_accessor_epoch();
+    }
+    if target_hdr.flags & FLAG_IS_PROTO != 0 {
+        vm.heap.shapes.bump_proto_for_object(target_id);
+    }
+    first
+}
+
 #[cfg(test)]
 mod tests {
     fn eval(source: &str) -> String {

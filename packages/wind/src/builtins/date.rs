@@ -24,6 +24,7 @@ use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::{Vm, get_property};
 
+pub(crate) mod cache;
 pub(crate) mod parse;
 
 const NOT_DATE: &str = "this is not a Date object.";
