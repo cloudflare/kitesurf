@@ -26,12 +26,6 @@ use super::{ERR_MAX_STACK, ERR_NO_CHUNK, body_of, closure_chunk, forward, push_i
 
 #[path = "driver.rs"]
 mod driver;
-#[path = "replace.rs"]
-mod replace;
-pub(crate) use replace::{ActiveReplace, replace_in_loop};
-#[path = "revive.rs"]
-mod revive;
-pub(crate) use revive::{ActiveRevive, revive_in_loop, reviver_needs_no_context};
 
 /// A function together with the receiver of all its calls. Built-ins get one from
 /// `with_callback_dyn`, whose guard covers every call that is made with it.
@@ -499,12 +493,6 @@ fn step_sort_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
         .as_deref()
         .is_some_and(|sort| ((sort.frame_depth ^ frames_len) | (sort.reg_base ^ base)) == 0);
     if !sort_matches {
-        if vm.active_replace.is_some() && replace::step_replace_fast(vm, reg_base, value) {
-            return true;
-        }
-        if vm.active_revive.is_some() {
-            return revive::step_revive_fast(vm, reg_base, value);
-        }
         return false;
     }
     let Some(less) = negative_fast(value) else {
@@ -613,7 +601,7 @@ fn run_sort_driver(
         charge_order_work(guard.vm)?;
     }
     direct.push(guard.vm, &[first_left, first_right], FRAME_IS_ROUND)?;
-    driver::sync_frame(guard.vm, driver::ActiveKind::Sort);
+    driver::sync_frame(guard.vm);
 
     let roots = guard.vm.heap.roots.len();
     let mut on_return =
@@ -639,14 +627,7 @@ fn run_sort_driver(
             if vm.fuel != u64::MAX {
                 charge_order_work(vm)?;
             }
-            let base = driver::next_round(
-                vm,
-                direct,
-                callers,
-                &[next_left, next_right],
-                driver::ActiveKind::Sort,
-                false,
-            )?;
+            let base = driver::next_round(vm, direct, callers, &[next_left, next_right], false)?;
             if let Some([a, b]) = vm.regs.get_mut(base + 1..base + 3) {
                 *a = next_left;
                 *b = next_right;

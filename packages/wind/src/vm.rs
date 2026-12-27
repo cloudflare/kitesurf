@@ -11,9 +11,8 @@ pub(crate) mod call_text;
 mod collect;
 pub(crate) use call::{
     Callback, bound_function, call_reaction_handler, call_reaction_handler_slot, closure_payload,
-    collect_js_iterator, fast_prototype, is_bound_value, mark_shortcuts, raise_regexp_error,
-    replace_in_loop, revive_in_loop, reviver_needs_no_context, sort_in_loop, unwind_bound_chain,
-    with_callback_dyn, with_microtask_drain,
+    collect_js_iterator, fast_prototype, find_plain, is_bound_value, mark_shortcuts,
+    raise_regexp_error, sort_in_loop, unwind_bound_chain, with_callback_dyn, with_microtask_drain,
 };
 pub(crate) use call::{
     call_plain_trap, fast_proxy_delete, fast_proxy_get, fast_proxy_has, fast_proxy_set,
@@ -365,8 +364,6 @@ pub struct Vm {
     pub(crate) bigint_scratch: crate::builtins::bigint_div::DivisionScratch,
     pub(crate) scratch: ScratchPool,
     pub(crate) active_sort: Option<Box<crate::builtins::sort::machine::ActiveSort>>,
-    pub(crate) active_replace: Option<Box<crate::vm::call::ActiveReplace>>,
-    pub(crate) active_revive: Option<Box<crate::vm::call::ActiveRevive>>,
     pub(crate) active_joins: smallvec::SmallVec<[ObjectId; 8]>,
     pub intrinsics: Intrinsics,
     pub(crate) atom_prototype: Atom,
@@ -506,8 +503,6 @@ impl Vm {
             bigint_scratch: crate::builtins::bigint_div::DivisionScratch::default(),
             scratch: ScratchPool::default(),
             active_sort: None,
-            active_replace: None,
-            active_revive: None,
             active_joins: smallvec::SmallVec::new(),
             intrinsics: Intrinsics::default(),
             atom_prototype: Atom::PROTOTYPE,

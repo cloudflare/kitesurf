@@ -33,8 +33,6 @@ impl Clone for Vm {
             bigint_scratch: self.bigint_scratch.clone(),
             scratch: super::ScratchPool::default(),
             active_sort: None,
-            active_replace: None,
-            active_revive: None,
             active_joins: smallvec::SmallVec::new(),
             intrinsics: self.intrinsics,
             atom_prototype: self.atom_prototype,

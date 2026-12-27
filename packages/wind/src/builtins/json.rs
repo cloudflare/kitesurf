@@ -13,6 +13,7 @@ use super::object::{define_data, is_callable, is_proxy_header};
 use super::{R, arg, err, fresh_object, method, sval, to_num, to_str, to_text, with_roots};
 use crate::atom::{Atom, format_u64};
 use crate::cold_sort::cold_sort_indices;
+use crate::compiler::bytecode::Entry;
 use crate::error::ErrorKind;
 use crate::heap::{FLAG_EXTENSIBLE, FLAG_FROZEN, ObjHeader, ObjectKind, SlabClass};
 use crate::host::{HostHooks, PropDesc};
@@ -258,6 +259,16 @@ pub(crate) fn ordered_object_keys(
     Ok(keys)
 }
 
+fn reviver_needs_no_context(vm: &mut Vm, reviver: Value) -> bool {
+    let Some(id) = reviver.as_object() else {
+        return false;
+    };
+    let Some(target) = crate::vm::find_plain(vm, id) else {
+        return false;
+    };
+    !target.entry.has(Entry::READS_EXTRA_ARGS) && target.entry.parameters() <= 2
+}
+
 /// Runs one level of a reviver. A reviver can make a cycle, so the depth has no other limit.
 #[optimize(size)]
 fn internalize(
@@ -267,6 +278,7 @@ fn internalize(
     name: Value,
     reviver: Value,
     sources: &JsonSources,
+    needs_context: bool,
 ) -> R<Value> {
     let Some(guard) = crate::vm::NativeCallGuard::enter_weighted(vm, 0) else {
         return Err(err(
@@ -275,7 +287,7 @@ fn internalize(
         ));
     };
     let vm = &mut *guard.vm;
-    internalize_value(vm, host, holder, name, reviver, sources)
+    internalize_value(vm, host, holder, name, reviver, sources, needs_context)
 }
 
 #[optimize(size)]
@@ -286,6 +298,7 @@ fn internalize_value(
     name: Value,
     reviver: Value,
     sources: &JsonSources,
+    needs_context: bool,
 ) -> R<Value> {
     let value = holder_get(vm, host, holder, name)?;
     vm.root_temp(value);
@@ -298,7 +311,7 @@ fn internalize_value(
                 let mut buf = [0u8; 20];
                 let key = sval(vm, format_u64(index, &mut buf));
                 vm.root_temp(key);
-                let updated = internalize(vm, host, value, key, reviver, sources)?;
+                let updated = internalize(vm, host, value, key, reviver, sources, needs_context)?;
                 vm.root_temp(updated);
                 if updated.is_undefined() {
                     delete_json_property(vm, host, value, key)?;
@@ -315,7 +328,7 @@ fn internalize_value(
             }
             for key in keys {
                 let roots = vm.heap.roots.len();
-                let updated = internalize(vm, host, value, key, reviver, sources)?;
+                let updated = internalize(vm, host, value, key, reviver, sources, needs_context)?;
                 vm.root_temp(updated);
                 if updated.is_undefined() {
                     delete_json_property(vm, host, value, key)?;
@@ -325,6 +338,9 @@ fn internalize_value(
                 vm.heap.roots.truncate(roots);
             }
         }
+    }
+    if !needs_context {
+        return vm.call_value(reviver, holder, &[name, value], host);
     }
     let context_id = plain_object(vm, SlabClass::Class1, vm.intrinsics.object_proto);
     let context = Value::from_object(context_id);
@@ -379,15 +395,12 @@ fn parse_native(
         if !is_callable(vm, reviver) {
             return super::json_codec::json_parse_string_vm(vm, text);
         }
-        if crate::vm::reviver_needs_no_context(vm, reviver) {
+        if reviver_needs_no_context(vm, reviver) {
             let parsed = super::json_codec::json_parse_string_vm(vm, text)?;
             vm.root_temp(parsed);
-            if let Some(result) = crate::vm::revive_in_loop(vm, host, parsed, reviver)? {
-                return Ok(result);
-            }
             let (_, holder, empty) = root_holder(vm, parsed)?;
             let sources = JsonSources::default();
-            return internalize(vm, host, holder, empty, reviver, &sources);
+            return internalize(vm, host, holder, empty, reviver, &sources, false);
         }
         let (parsed, mut sources) = json_parse_string_with_sources(
             text,
@@ -402,7 +415,7 @@ fn parse_native(
         }
         let (root, holder, empty) = root_holder(vm, parsed)?;
         sources.attach_root(root, String::new());
-        internalize(vm, host, holder, empty, reviver, &sources)
+        internalize(vm, host, holder, empty, reviver, &sources, true)
     })
 }
 

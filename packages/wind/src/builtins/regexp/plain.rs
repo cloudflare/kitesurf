@@ -784,28 +784,10 @@ fn call_replacer(vm: &mut Vm, host: H<'_>, function: V, input: Sid, found: &[Reg
     })
 }
 
-/// Calls the replacer for capture-free ranges, trying the in-loop driver first.
-/// Falls back to the general callback path for bound, native, or exotic functions.
+/// Calls the replacer for every capture-free range, rooting each match slice before the call
+/// and keeping the output builder alive across calls.
 #[optimize(size)]
 fn call_replacer_ranges(
-    vm: &mut Vm,
-    host: H<'_>,
-    function: V,
-    input: Sid,
-    ranges: &mut Vec<Range<u32>>,
-) -> R<V> {
-    if let Some(value) = crate::vm::replace_in_loop(vm, host, function, input, ranges)? {
-        return Ok(value);
-    }
-    call_replacer_ranges_fallback(vm, host, function, input, ranges)
-}
-
-/// General callback loop for capture-free ranges when the in-loop driver declines.
-/// Roots each match slice before calling and keeps the output builder alive across calls.
-#[cold]
-#[inline(never)]
-#[optimize(size)]
-fn call_replacer_ranges_fallback(
     vm: &mut Vm,
     host: H<'_>,
     function: V,
@@ -979,7 +961,7 @@ fn replace_complex(
             engine::GlobalMatches::Empty => Ok(sv(input)),
             engine::GlobalMatches::Ranges(mut ranges) => match replacement {
                 Replacement::Function(function) => {
-                    call_replacer_ranges(vm, host, function, input, &mut ranges)
+                    call_replacer_ranges(vm, host, function, input, &ranges)
                 }
                 Replacement::Template(template) => {
                     if ranges_only {

@@ -34,14 +34,6 @@ impl Drop for LoopGuard<'_> {
     }
 }
 
-/// Which built-in's active state a driver keeps in sync with the top frame.
-#[derive(Clone, Copy)]
-pub(super) enum ActiveKind {
-    Sort,
-    Replace,
-    Revive,
-}
-
 /// Pops the frames left by a driver's calls, down to those that were there before it.
 #[cold]
 #[inline(never)]
@@ -53,28 +45,12 @@ pub(super) fn pop_frames(vm: &mut Vm, callers: usize) {
 
 /// Points a built-in's active state at the top frame.
 #[inline(never)]
-pub(super) fn sync_frame(vm: &mut Vm, kind: ActiveKind) {
+pub(super) fn sync_frame(vm: &mut Vm) {
     let reg_base = vm.top_reg_base();
     let frame_depth = vm.frames.len();
-    match kind {
-        ActiveKind::Sort => {
-            if let Some(sort) = vm.active_sort.as_deref_mut() {
-                sort.reg_base = reg_base;
-                sort.frame_depth = frame_depth;
-            }
-        }
-        ActiveKind::Replace => {
-            if let Some(rep) = vm.active_replace.as_deref_mut() {
-                rep.reg_base = reg_base;
-                rep.frame_depth = frame_depth;
-            }
-        }
-        ActiveKind::Revive => {
-            if let Some(rev) = vm.active_revive.as_deref_mut() {
-                rev.reg_base = reg_base;
-                rev.frame_depth = frame_depth;
-            }
-        }
+    if let Some(sort) = vm.active_sort.as_deref_mut() {
+        sort.reg_base = reg_base;
+        sort.frame_depth = frame_depth;
     }
 }
 
@@ -89,25 +65,6 @@ pub(super) fn sync_active_frame(vm: &mut Vm) {
         return;
     }
     let _ = crate::vm::dispatch_cold::Resume::at_regs(vm.regs.as_mut_ptr(), &frame);
-}
-
-/// The static active-frame cells a driver replaces while it runs.
-pub(super) type ActiveFrame = (usize, usize, usize, u32);
-
-/// Captures the static active-frame cells before a driver runs.
-pub(super) fn capture_active_frame() -> ActiveFrame {
-    (
-        crate::vm::slot::active_body(),
-        crate::vm::slot::active_code(),
-        crate::vm::slot::active_upvals(),
-        crate::vm::slot::active_upvals_len(),
-    )
-}
-
-/// Restores the static active-frame cells a driver captured.
-pub(super) fn restore_active_frame(active: ActiveFrame) {
-    let (body, code, upvals, upvals_len) = active;
-    crate::vm::slot::set_active_frame(body, code, upvals, upvals_len);
 }
 
 /// Runs `body` under the loop guard: the unwind guard covers every frame the body pushes, and
@@ -173,7 +130,6 @@ pub(super) fn next_round(
     direct: &Direct,
     callers: usize,
     args: &[Value],
-    kind: ActiveKind,
     sync_active: bool,
 ) -> Result<usize, JsError> {
     if vm.frames.len() > callers {
@@ -184,7 +140,7 @@ pub(super) fn next_round(
         return Ok(vm.top_reg_base());
     }
     direct.push(vm, args, FRAME_IS_ROUND)?;
-    sync_frame(vm, kind);
+    sync_frame(vm);
     if sync_active {
         sync_active_frame(vm);
     }

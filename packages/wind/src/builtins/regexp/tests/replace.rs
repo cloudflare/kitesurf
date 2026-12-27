@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Tests for in-loop global RegExp replacer callbacks and their fallbacks.
+//! Tests for global RegExp replacer callbacks and their fallbacks.
 //! Covers fast and slow return values, reentrancy, GC, and fuel parity.
 
 use crate::vm::FUEL_EXHAUSTED_MESSAGE;
@@ -13,7 +13,7 @@ fn eval(source: &str) -> String {
 }
 
 #[test]
-fn in_loop_replace_fast_and_argument_handling() {
+fn replace_fast_and_argument_handling() {
     let dictionary = r#"
         (() => {
             const d = {
@@ -376,7 +376,7 @@ fn run_replace(
 }
 
 #[test]
-fn in_loop_replace_matches_bound_fuel_budget() {
+fn replace_matches_bound_fuel_budget() {
     let mut engine = Engine::new().expect("engine");
     engine
         .eval_script(
