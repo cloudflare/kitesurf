@@ -10,6 +10,60 @@ use super::FastOp;
 use crate::math::{Lane16, Lane4};
 use crate::shader::ir::CmpOp;
 
+pub(super) use super::super::dot3::{dot3, reduce_pick};
+
+/// Expands `body` once per live quad with `q` a constant index, so lane fields stay in
+/// registers; `all_active` skips the per-quad mask test.
+macro_rules! live_quads {
+    ($all_active:expr, $active:ident, |$q:ident| $body:block) => {{
+        if $all_active {
+            {
+                let $q = 0usize;
+                $body
+            }
+            {
+                let $q = 1usize;
+                $body
+            }
+            {
+                let $q = 2usize;
+                $body
+            }
+            {
+                let $q = 3usize;
+                $body
+            }
+        } else {
+            if $active.0[0].mask_any() {
+                let $q = 0usize;
+                $body
+            }
+            if $active.0[1].mask_any() {
+                let $q = 1usize;
+                $body
+            }
+            if $active.0[2].mask_any() {
+                let $q = 2usize;
+                $body
+            }
+            if $active.0[3].mask_any() {
+                let $q = 3usize;
+                $body
+            }
+        }
+    }};
+}
+
+/// The three register indices `i`, `i + 1` and `i + 2` with byte-wrapping offsets.
+#[inline(always)]
+fn triple(i: u8) -> (usize, usize, usize) {
+    (
+        usize::from(i),
+        usize::from(i.wrapping_add(1)),
+        usize::from(i.wrapping_add(2)),
+    )
+}
+
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use crate::math::trunc_i32_bounded_v128;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -54,15 +108,6 @@ pub(super) fn cmp_mask_byte(code: u8, a: Lane16, b: Lane16) -> Lane16 {
         4 => a.eq(b),
         _ => a.ne(b),
     }
-}
-
-/// `a0*b0 + a1*b1 + a2*b2` as three independent multiplies and two adds: `mul + add + add` is a
-/// 10-cycle critical path where the three-deep chain `a2.mul_add(b2, a1.mul_add(b1, a0.mul(b0)))`
-/// is 12 and serialised every dot in a `6 ArgDot3 + 1 ReduceDot3` loop. The original
-/// `(a0*b0 + a1*b1) + a2*b2` association keeps results bit-identical to the unfused build.
-#[inline(always)]
-pub(super) fn dot3(a0: Lane4, b0: Lane4, a1: Lane4, b1: Lane4, a2: Lane4, b2: Lane4) -> Lane4 {
-    a0.mul(b0).add(a1.mul(b1)).add(a2.mul(b2))
 }
 
 /// One-lane twin of `dot3` for the scalar uniform span.
@@ -135,25 +180,6 @@ fn arg_dot3_quad4_dir<const BARRIER: bool>(
     (bx, by, bz)
 }
 
-/// One `ArgDot3` quad with exactly four candidates: `base` and `base + 3/6/9`.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn arg_dot3_quad4(
-    regs: &mut [Lane16; FAST_REG_CAP],
-    d0: usize,
-    d1: usize,
-    d2: usize,
-    b0: usize,
-    b1: usize,
-    b2: usize,
-    o0: usize,
-    base: u8,
-    q: usize,
-) -> (Lane4, Lane4, Lane4) {
-    let (dx, dy, dz) = (regs[d0].0[q], regs[d1].0[q], regs[d2].0[q]);
-    arg_dot3_quad4_dir::<true>(regs, dx, dy, dz, b0, b1, b2, o0, base, q)
-}
-
 /// Hot self-seeded `ArgDot3` (`score == SELF_SEED_SCORE`, `cmp == Gt`) with four candidates:
 /// the inner scan is unrolled and each step selects on `dot > best`. A dead quad keeps its old
 /// lanes exactly as the general body skips it; only a count other than four uses that body.
@@ -166,67 +192,16 @@ fn arg_dot3_quads(
     dir: u8,
     base: u8,
 ) {
-    let (d0, d1, d2) = (
-        usize::from(dir),
-        usize::from(dir.wrapping_add(1)),
-        usize::from(dir.wrapping_add(2)),
-    );
-    let (b0, b1, b2) = (
-        usize::from(base),
-        usize::from(base.wrapping_add(1)),
-        usize::from(base.wrapping_add(2)),
-    );
-    let (o0, o1, o2) = (
-        usize::from(dst),
-        usize::from(dst.wrapping_add(1)),
-        usize::from(dst.wrapping_add(2)),
-    );
-    macro_rules! quad_fast {
-        ($q:expr) => {{
-            let q = $q;
-            let (bx, by, bz) = arg_dot3_quad4(regs, d0, d1, d2, b0, b1, b2, o0, base, q);
-            regs[o0].0[q] = bx;
-            regs[o1].0[q] = by;
-            regs[o2].0[q] = bz;
-        }};
-    }
-    if all_active {
-        quad_fast!(0);
-        quad_fast!(1);
-        quad_fast!(2);
-        quad_fast!(3);
-        return;
-    }
-    if active.0[0].mask_any() {
-        quad_fast!(0);
-    }
-    if active.0[1].mask_any() {
-        quad_fast!(1);
-    }
-    if active.0[2].mask_any() {
-        quad_fast!(2);
-    }
-    if active.0[3].mask_any() {
-        quad_fast!(3);
-    }
-}
-
-/// Picks `min(acc, dot)` or `max(acc, dot)` with the same NaN/tie rule as `Lane4::min`/`max`.
-#[inline(always)]
-fn reduce_pick<const IS_MIN: bool>(acc: Lane4, dot: Lane4) -> Lane4 {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        if IS_MIN {
-            acc.min(dot)
-        } else {
-            acc.max(dot)
-        }
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        let m = if IS_MIN { dot.lt(acc) } else { dot.gt(acc) };
-        Lane4::select(m, dot, acc)
-    }
+    let (d0, d1, d2) = triple(dir);
+    let (b0, b1, b2) = triple(base);
+    let (o0, o1, o2) = triple(dst);
+    live_quads!(all_active, active, |q| {
+        let (dx, dy, dz) = (regs[d0].0[q], regs[d1].0[q], regs[d2].0[q]);
+        let (bx, by, bz) = arg_dot3_quad4_dir::<true>(regs, dx, dy, dz, b0, b1, b2, o0, base, q);
+        regs[o0].0[q] = bx;
+        regs[o1].0[q] = by;
+        regs[o2].0[q] = bz;
+    });
 }
 
 /// One `ReduceDot3` quad with exactly four candidates.
@@ -252,7 +227,7 @@ fn reduce_dot3_quad4<const IS_MIN: bool>(
             let c1 = usize::from(base.wrapping_add($off).wrapping_add(1));
             let c2 = usize::from(base.wrapping_add($off).wrapping_add(2));
             let dot = dot3(x, regs[c0].0[q], y, regs[c1].0[q], z, regs[c2].0[q]);
-            acc = reduce_pick::<IS_MIN>(acc, dot);
+            acc = reduce_pick(IS_MIN, acc, dot);
             if $store {
                 regs[out].0[q] = acc;
             }
@@ -275,43 +250,13 @@ fn reduce_dot3_quads<const IS_MIN: bool>(
     dir: u8,
     base: u8,
 ) {
-    let (d0, d1, d2) = (
-        usize::from(dir),
-        usize::from(dir.wrapping_add(1)),
-        usize::from(dir.wrapping_add(2)),
-    );
-    let (b0, b1, b2) = (
-        usize::from(base),
-        usize::from(base.wrapping_add(1)),
-        usize::from(base.wrapping_add(2)),
-    );
+    let (d0, d1, d2) = triple(dir);
+    let (b0, b1, b2) = triple(base);
     let out = usize::from(dst);
-    macro_rules! quad_fast {
-        ($q:expr) => {{
-            let q = $q;
-            let acc = reduce_dot3_quad4::<IS_MIN>(regs, d0, d1, d2, b0, b1, b2, out, base, q);
-            regs[out].0[q] = acc;
-        }};
-    }
-    if all_active {
-        quad_fast!(0);
-        quad_fast!(1);
-        quad_fast!(2);
-        quad_fast!(3);
-        return;
-    }
-    if active.0[0].mask_any() {
-        quad_fast!(0);
-    }
-    if active.0[1].mask_any() {
-        quad_fast!(1);
-    }
-    if active.0[2].mask_any() {
-        quad_fast!(2);
-    }
-    if active.0[3].mask_any() {
-        quad_fast!(3);
-    }
+    live_quads!(all_active, active, |q| {
+        let acc = reduce_dot3_quad4::<IS_MIN>(regs, d0, d1, d2, b0, b1, b2, out, base, q);
+        regs[out].0[q] = acc;
+    });
 }
 
 /// The four-candidate self-seeded `ArgDot3` scan, shared by plain `ArgDot3` and
@@ -940,36 +885,12 @@ pub(super) fn exec_arg_dot3_vec_fmsub2_fast(
     let fdst1 = op.e();
     let fdst2 = op.imm() as u8;
     let s_reg = (op.imm() >> 8) as u8;
-    let (d0, d1, d2) = (
-        usize::from(dir1),
-        usize::from(dir1.wrapping_add(1)),
-        usize::from(dir1.wrapping_add(2)),
-    );
-    let (b0, b1, b2) = (
-        usize::from(base),
-        usize::from(base.wrapping_add(1)),
-        usize::from(base.wrapping_add(2)),
-    );
-    let (o10, o11, o12) = (
-        usize::from(dot1),
-        usize::from(dot1.wrapping_add(1)),
-        usize::from(dot1.wrapping_add(2)),
-    );
-    let (o20, o21, o22) = (
-        usize::from(dot2),
-        usize::from(dot2.wrapping_add(1)),
-        usize::from(dot2.wrapping_add(2)),
-    );
-    let (e0, e1, e2) = (
-        usize::from(fdst1),
-        usize::from(fdst1.wrapping_add(1)),
-        usize::from(fdst1.wrapping_add(2)),
-    );
-    let (f0, f1, f2) = (
-        usize::from(fdst2),
-        usize::from(fdst2.wrapping_add(1)),
-        usize::from(fdst2.wrapping_add(2)),
-    );
+    let (d0, d1, d2) = triple(dir1);
+    let (b0, b1, b2) = triple(base);
+    let (o10, o11, o12) = triple(dot1);
+    let (o20, o21, o22) = triple(dot2);
+    let (e0, e1, e2) = triple(fdst1);
+    let (f0, f1, f2) = triple(fdst2);
     let sk = usize::from(s_reg);
     for q in 0..4 {
         if all_active || active.0[q].mask_any() {

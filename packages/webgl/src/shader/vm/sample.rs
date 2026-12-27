@@ -170,16 +170,8 @@ pub(super) fn exec_sample(regs: &mut [Lane16], ctx: &Ctx<'_>, active: &Lane16, o
     match op {
         Op::Sample2D { dst, sampler, u, v } => {
             let (dst_i, u_i, v_i) = (usize::from(dst), usize::from(u), usize::from(v));
-            if active.mask_all() {
-                if let Some((u_ref, v_ref, _, out)) = sample_window3(regs, dst_i, u_i, v_i, u_i) {
-                    ctx.samplers
-                        .sample_2d_16(sampler, u_ref, v_ref, active, out);
-                    return;
-                }
-            }
-            for_quads!(q, {
-                sample_2d_quad(regs, ctx, active, dst, u, v, sampler, q);
-            });
+            let op = SamplerOp::D2(sampler);
+            sample_batch(regs, ctx, active, active.mask_all(), op, dst_i, &[u_i, v_i]);
         }
         Op::Sample2DLod {
             dst,
@@ -187,52 +179,34 @@ pub(super) fn exec_sample(regs: &mut [Lane16], ctx: &Ctx<'_>, active: &Lane16, o
             u,
             v,
             lod,
-        } => {
-            let (dst_i, u_i, v_i, lod_i) = (
-                usize::from(dst),
-                usize::from(u),
-                usize::from(v),
-                usize::from(lod),
-            );
-            if active.mask_all() {
-                if let Some((u_ref, v_ref, lod_ref, out)) =
-                    sample_window3(regs, dst_i, u_i, v_i, lod_i)
-                {
-                    ctx.samplers
-                        .sample_2d_lod_16(sampler, u_ref, v_ref, lod_ref, active, out);
-                    return;
-                }
-            }
-            for_quads!(q, {
-                sample_lod_quad(regs, ctx, active, dst, u, v, lod, sampler, q);
-            });
-        }
+        } => exec_sample_lod_fast(
+            regs,
+            ctx,
+            active,
+            active.mask_all(),
+            dst,
+            u,
+            v,
+            sampler,
+            lod,
+        ),
         Op::TexelFetch2D {
             dst,
             sampler,
             x,
             y,
             lod,
-        } => {
-            let (dst_i, x_i, y_i, lod_i) = (
-                usize::from(dst),
-                usize::from(x),
-                usize::from(y),
-                usize::from(lod),
-            );
-            if active.mask_all() {
-                if let Some((x_ref, y_ref, lod_ref, out)) =
-                    sample_window3(regs, dst_i, x_i, y_i, lod_i)
-                {
-                    ctx.samplers
-                        .texel_fetch_2d_16(sampler, x_ref, y_ref, lod_ref, active, out);
-                    return;
-                }
-            }
-            for_quads!(q, {
-                texel_fetch_quad(regs, ctx, active, dst, x, y, lod, sampler, q);
-            });
-        }
+        } => exec_texel_fetch_fast(
+            regs,
+            ctx,
+            active,
+            active.mask_all(),
+            dst,
+            x,
+            y,
+            sampler,
+            lod,
+        ),
         Op::TextureSize2D { dst, sampler, lod } => {
             exec_texture_size_2d(regs, ctx, dst, sampler, lod);
         }
@@ -240,8 +214,85 @@ pub(super) fn exec_sample(regs: &mut [Lane16], ctx: &Ctx<'_>, active: &Lane16, o
     }
 }
 
+/// The sampler batch ops that share the window/direct and temp/merge paths.
+#[derive(Clone, Copy)]
+pub(super) enum SamplerOp {
+    D2(u8),
+    Cube(u8),
+    CubeLod(u8),
+}
+
+/// A sampler input reference, or the shared zero register when it is out of range.
+#[inline(always)]
+fn or_zero<'a>(v: Option<&'a Lane16>, zero: &'a Lane16) -> &'a Lane16 {
+    v.unwrap_or(zero)
+}
+
+#[inline(always)]
+fn call_sampler(
+    op: SamplerOp,
+    ctx: &Ctx<'_>,
+    active: &Lane16,
+    r: &[&Lane16; 4],
+    out: &mut [Lane16; 4],
+) {
+    match op {
+        SamplerOp::D2(s) => ctx.samplers.sample_2d_16(s, r[0], r[1], active, out),
+        SamplerOp::Cube(s) => ctx
+            .samplers
+            .sample_cube_16(s, r[0], r[1], r[2], active, out),
+        SamplerOp::CubeLod(s) => {
+            ctx.samplers
+                .sample_cube_lod_16(usize::from(s), r[0], r[1], r[2], r[3], active, out)
+        }
+    }
+}
+
+/// One 16-lane sampler call: direct into the output window when every lane is live and the
+/// inputs sit outside it, otherwise a temp whose active lanes merge into `regs`.
 #[inline(never)]
-fn exec_texture_size_2d(regs: &mut [Lane16], ctx: &Ctx<'_>, dst: u16, sampler: u8, lod: u16) {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sample_batch<const N: usize>(
+    regs: &mut [Lane16],
+    ctx: &Ctx<'_>,
+    active: &Lane16,
+    all_active: bool,
+    op: SamplerOp,
+    dst: usize,
+    inputs: &[usize; N],
+) {
+    if !all_active && !active.mask_any() {
+        return;
+    }
+    let zero = Lane16::zero();
+    if all_active {
+        if let Some(w) = sample_window(regs, dst, inputs) {
+            let mut r = [&zero; 4];
+            for (slot, &i) in r.iter_mut().zip(inputs) {
+                *slot = or_zero(w.input(i), &zero);
+            }
+            call_sampler(op, ctx, active, &r, w.out);
+            return;
+        }
+    }
+    let mut r = [&zero; 4];
+    for (slot, &i) in r.iter_mut().zip(inputs) {
+        *slot = or_zero(regs.get(i), &zero);
+    }
+    let mut out = [Lane16::zero(); 4];
+    call_sampler(op, ctx, active, &r, &mut out);
+    merge_sampled_window(regs, dst, active, &out);
+}
+
+/// `TextureSize2D`: one sampler query per lane LOD, splat when every lane shares lane 0's.
+#[inline(never)]
+pub(super) fn exec_texture_size_2d(
+    regs: &mut [Lane16],
+    ctx: &Ctx<'_>,
+    dst: u16,
+    sampler: u8,
+    lod: u16,
+) {
     let lod_vals = regs
         .get(usize::from(lod))
         .map_or([0i32; 16], |r| r.to_i32_array());
@@ -283,12 +334,17 @@ fn exec_sample_cold(regs: &mut [Lane16], ctx: &Ctx<'_>, active: &Lane16, op: Op)
             y,
             z,
         } => {
-            let xv = regs.get(usize::from(x)).unwrap_or(&zero);
-            let yv = regs.get(usize::from(y)).unwrap_or(&zero);
-            let zv = regs.get(usize::from(z)).unwrap_or(&zero);
-            ctx.samplers
-                .sample_cube_16(sampler, xv, yv, zv, active, &mut out);
-            write_batch_ref(regs, dst, active, &out);
+            let inputs = [usize::from(x), usize::from(y), usize::from(z)];
+            let op = SamplerOp::Cube(sampler);
+            sample_batch(
+                regs,
+                ctx,
+                active,
+                active.mask_all(),
+                op,
+                usize::from(dst),
+                &inputs,
+            );
         }
         Op::SampleCubeLod {
             dst,
@@ -296,13 +352,22 @@ fn exec_sample_cold(regs: &mut [Lane16], ctx: &Ctx<'_>, active: &Lane16, op: Op)
             dir,
             lod,
         } => {
-            let x = regs.get(usize::from(dir)).unwrap_or(&zero);
-            let y = regs.get(usize::from(dir.wrapping_add(1))).unwrap_or(&zero);
-            let z = regs.get(usize::from(dir.wrapping_add(2))).unwrap_or(&zero);
-            let lv = regs.get(usize::from(lod)).unwrap_or(&zero);
-            ctx.samplers
-                .sample_cube_lod_16(sampler as usize, x, y, z, lv, active, &mut out);
-            write_batch_ref(regs, dst, active, &out);
+            let inputs = [
+                usize::from(dir),
+                usize::from(dir.wrapping_add(1)),
+                usize::from(dir.wrapping_add(2)),
+                usize::from(lod),
+            ];
+            let op = SamplerOp::CubeLod(sampler);
+            sample_batch(
+                regs,
+                ctx,
+                active,
+                active.mask_all(),
+                op,
+                usize::from(dst),
+                &inputs,
+            );
         }
         Op::Sample2DShadow {
             dst,
@@ -484,54 +549,49 @@ fn exec_sample_cold(regs: &mut [Lane16], ctx: &Ctx<'_>, active: &Lane16, op: Op)
     }
 }
 
-/// Splits the register file into three sampler inputs and a mutable four-register window.
-/// Returns `None` when an input overlaps the window or the window leaves the file.
-#[inline]
-fn sample_window3(
-    regs: &mut [Lane16],
+/// A mutable four-register destination window plus the registers before and after it, so
+/// sampler inputs can be borrowed from either side without aliasing the window.
+struct SampleWindow<'a> {
+    head: &'a [Lane16],
+    tail: &'a [Lane16],
     dst: usize,
-    i0: usize,
-    i1: usize,
-    i2: usize,
-) -> Option<(&Lane16, &Lane16, &Lane16, &mut [Lane16; 4])> {
-    let end = dst + 4;
-    let overlaps = |i: usize| (dst..end).contains(&i);
-    if end > regs.len() || overlaps(i0) || overlaps(i1) || overlaps(i2) {
+    end: usize,
+    out: &'a mut [Lane16; 4],
+}
+
+impl<'a> SampleWindow<'a> {
+    /// A sampler input register; `None` when it is out of range.
+    #[inline(always)]
+    fn input(&self, i: usize) -> Option<&'a Lane16> {
+        if i < self.dst {
+            self.head.get(i)
+        } else {
+            self.tail.get(i - self.end)
+        }
+    }
+}
+
+/// Splits `regs` at `dst`; `None` when the window leaves `regs` or an input overlaps it.
+#[inline]
+fn sample_window<'a, const N: usize>(
+    regs: &'a mut [Lane16],
+    dst: usize,
+    inputs: &[usize; N],
+) -> Option<SampleWindow<'a>> {
+    let end = dst.checked_add(4)?;
+    if end > regs.len() || inputs.iter().any(|&i| (dst..end).contains(&i)) {
         return None;
     }
     let (head, rest) = regs.split_at_mut(dst);
     let (window, tail) = rest.split_at_mut(4);
     let out: &mut [Lane16; 4] = window.try_into().ok()?;
-    let pick = |i: usize| {
-        if i < dst {
-            head.get(i)
-        } else {
-            tail.get(i - end)
-        }
-    };
-    Some((pick(i0)?, pick(i1)?, pick(i2)?, out))
-}
-
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn sample_2d_quad(
-    regs: &mut [Lane16],
-    ctx: &Ctx<'_>,
-    active: &Lane16,
-    dst: u16,
-    u: u16,
-    v: u16,
-    sampler: u8,
-    q: usize,
-) {
-    let q = q & 3;
-    if !active.0[q].mask_any() {
-        return;
-    }
-    let uq = regs.get(usize::from(u)).map_or(Lane4::zero(), |r| r.0[q]);
-    let vq = regs.get(usize::from(v)).map_or(Lane4::zero(), |r| r.0[q]);
-    let out = ctx.samplers.sample_2d(sampler, uq, vq);
-    write_quad_active(regs, dst, q, active.0[q], out);
+    Some(SampleWindow {
+        head,
+        tail,
+        dst,
+        end,
+        out,
+    })
 }
 
 #[inline(never)]
@@ -609,9 +669,12 @@ pub(super) fn exec_sample_lod_fast(
         usize::from(lod),
     );
     if all_active {
-        if let Some((u_ref, v_ref, lod_ref, out)) = sample_window3(regs, dst_i, u_i, v_i, lod_i) {
+        if let Some(w) = sample_window(regs, dst_i, &[u_i, v_i, lod_i]) {
+            let zero = Lane16::zero();
+            let (ur, vr) = (or_zero(w.input(u_i), &zero), or_zero(w.input(v_i), &zero));
+            let lr = or_zero(w.input(lod_i), &zero);
             ctx.samplers
-                .sample_2d_lod_16(sampler, u_ref, v_ref, lod_ref, active, out);
+                .sample_2d_lod_16(sampler, ur, vr, lr, active, w.out);
             return;
         }
     }
@@ -654,9 +717,12 @@ pub(super) fn exec_texel_fetch_fast(
         usize::from(lod),
     );
     if all_active {
-        if let Some((x_ref, y_ref, lod_ref, out)) = sample_window3(regs, dst_i, x_i, y_i, lod_i) {
+        if let Some(w) = sample_window(regs, dst_i, &[x_i, y_i, lod_i]) {
+            let zero = Lane16::zero();
+            let (xr, yr) = (or_zero(w.input(x_i), &zero), or_zero(w.input(y_i), &zero));
+            let lr = or_zero(w.input(lod_i), &zero);
             ctx.samplers
-                .texel_fetch_2d_16(sampler, x_ref, y_ref, lod_ref, active, out);
+                .texel_fetch_2d_16(sampler, xr, yr, lr, active, w.out);
             return;
         }
     }

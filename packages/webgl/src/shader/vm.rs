@@ -94,7 +94,7 @@ use dot3::{exec_arg_dot3_general, exec_reduce_dot3};
 use interp::run;
 #[cfg(test)]
 use interp::{run_impl, run_slow};
-use sample::{exec_sample, exec_sample_lod_fast, exec_texel_fetch_fast, merge_sampled_window};
+use sample::{exec_sample, exec_sample_lod_fast, exec_texel_fetch_fast};
 use scalar::{
     bit_bin_lanes, exec_binary_transcendental, exec_sincos, exec_unary_cos, exec_unary_sin,
     exec_unary_transcendental,
