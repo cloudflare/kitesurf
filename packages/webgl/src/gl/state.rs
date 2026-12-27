@@ -197,12 +197,16 @@ pub struct GlContext {
     pub(super) dedup_gen: u32,
     /// Per-index unique slot, so every deduped draw reads it sequentially during expansion.
     pub(super) dedup_remapped: Vec<u32>,
-    /// Last dense dedup input, so repeated draws of one mesh reuse `remap` and `used_verts`.
+    /// Last dense dedup input decoded for the active mapping, empty after a cache switch.
     pub(super) dedup_cached_indices: Vec<u32>,
-    /// True while `remap`, `used_verts` and `dedup_remapped` match `dedup_cached_indices`.
+    /// True while `used_verts` and `dedup_remapped` hold a reusable dense mapping.
     pub(super) dedup_cache_valid: bool,
-    /// Identity of the dense dedup input, when `dedup_cached_indices` came from a keyed draw.
+    /// Identity of the active dense dedup input, when it came from a keyed draw.
     pub(super) dedup_cache_key: Option<IndexSlice>,
+    /// Cross-draw dense dedup mappings keyed by element-buffer slice identity.
+    pub(super) dedup_cache: DedupCache,
+    /// Token of the active dense dedup mapping, so clip keys miss after a cache switch.
+    pub(super) dedup_token: u64,
     /// Active attribute `(location, input slot)` pairs, expanded per matrix column.
     pub(super) active_locs: Vec<(u32, u32)>,
     /// `(program, link gen, VAO, VAO layout)` that built `active_locs` and `attribute_inst_mask`.
@@ -441,6 +445,8 @@ impl GlContext {
             dedup_cached_indices: Vec::new(),
             dedup_cache_valid: false,
             dedup_cache_key: None,
+            dedup_cache: DedupCache::default(),
+            dedup_token: 0,
             active_locs: Vec::new(),
             attribute_layout_key: None,
             attribute_inst_mask: 0,
@@ -543,6 +549,14 @@ impl GlContext {
             .any(|binding| binding.id == id);
         if target == constants::UNIFORM_BUFFER || bound_ubo {
             self.bump_ubo_generation();
+        }
+        let element = target == constants::ELEMENT_ARRAY_BUFFER
+            || self
+                .buffers
+                .get(&id)
+                .is_some_and(|buffer| buffer.bound_kind == Some(BufferTargetKind::Element));
+        if element {
+            self.dedup_cache.drop_buffer(id);
         }
     }
 

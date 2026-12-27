@@ -246,6 +246,12 @@ pub(super) const MAX_INACTIVE_FBO_TARGET_BYTES: usize = 32 * 1024 * 1024;
 /// Indices of the last dense dedup input whose remap stays cached in the draw scratch.
 pub(super) const MAX_DEDUP_CACHE_INDICES: usize = 65_536;
 
+/// Most element-buffer slices one context keeps in its cross-draw dense dedup cache.
+pub(super) const DEDUP_CACHE_MAX_ENTRIES: usize = 256;
+
+/// Total bytes the cross-draw dense dedup cache may retain across all entries.
+pub(super) const DEDUP_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
+
 /// Slack above an upload size before a buffer's old capacity is released.
 pub(super) const BUFFER_SHRINK_SLACK_BYTES: usize = 64 * 1024;
 
@@ -857,8 +863,8 @@ pub(super) struct UniformBlockCopy {
     pub(super) lane_kind: UboLaneKind,
 }
 
-/// Most draw-time constant-uniform specializations one program keeps before falling back to
-/// its unspecialized fragment stage, so a varying uniform never recompiles per draw.
+/// Most draw-time constant-uniform specializations one program keeps; adding another evicts
+/// the oldest, so a varying uniform still gets a folded stage.
 pub(super) const MAX_FS_SPEC_VARIANTS: usize = 4;
 
 /// One fragment stage specialized for the constant values of `ProgramObject::fs_branch_slots`.
@@ -982,7 +988,7 @@ pub(super) struct ProgramObject {
     pub(super) fs_branch_slots: Box<[u32]>,
     /// Post-link fragment IR, kept only when `fs_branch_slots` is non-empty.
     pub(super) fs_spec_source: Option<Box<RawShader>>,
-    /// Specializations keyed by `fs_branch_slots` values, capped at `MAX_FS_SPEC_VARIANTS`.
+    /// Specializations keyed by `fs_branch_slots`, oldest evicted at `MAX_FS_SPEC_VARIANTS`.
     pub(super) fs_spec_cache: Vec<FsSpecVariant>,
     /// Set by `delete_program`; a deleted program stays usable while it is current.
     pub(super) deleted: bool,
@@ -2306,10 +2312,122 @@ pub(super) fn wrap_gl(wrap: WrapMode) -> u32 {
     }
 }
 
+/// One cached dense dedup mapping: the unique vertex list and each position's unique slot.
+#[derive(Clone, Debug)]
+pub(super) struct DedupCacheEntry {
+    /// Element-buffer slice identity the mapping was built from.
+    pub(super) key: IndexSlice,
+    pub(super) used_verts: Vec<u32>,
+    pub(super) remapped: Vec<u32>,
+    /// Token of the mapping, so a switch invalidates clip-key index shortcuts.
+    pub(super) token: u64,
+    /// LRU stamp, updated on every hit and insert.
+    pub(super) last_use: u64,
+}
+
+impl DedupCacheEntry {
+    /// Retained bytes at allocation capacity, so eviction frees what was reserved.
+    pub(super) fn bytes(&self) -> usize {
+        size_of::<Self>()
+            + self.used_verts.capacity().saturating_mul(size_of::<u32>())
+            + self.remapped.capacity().saturating_mul(size_of::<u32>())
+    }
+}
+
+/// Bounded LRU cache of dense dedup mappings for alternating element buffers.
+#[derive(Clone, Debug, Default)]
+pub(super) struct DedupCache {
+    pub(super) entries: Vec<DedupCacheEntry>,
+    pub(super) bytes: usize,
+    pub(super) clock: u64,
+}
+
+impl DedupCache {
+    /// Position of the entry for `key`, or `None` on a miss.
+    pub(super) fn find(&self, key: IndexSlice) -> Option<usize> {
+        self.entries.iter().position(|entry| entry.key == key)
+    }
+
+    /// Marks entry `index` most recently used, advancing the LRU clock.
+    pub(super) fn touch(&mut self, index: usize) {
+        self.clock = self.clock.wrapping_add(1);
+        let clock = self.clock;
+        if let Some(entry) = self.entries.get_mut(index) {
+            entry.last_use = clock;
+        }
+    }
+
+    /// Drops mappings whose source buffer is gone or was rewritten since they were built.
+    pub(super) fn retain_fresh(&mut self, buffers: &IdMap<BufferObject>) {
+        self.prune(|entry| {
+            buffers
+                .get(&entry.key.source.buffer)
+                .is_some_and(|buffer| buffer.version == entry.key.source.version)
+        });
+    }
+
+    /// Drops every cached mapping built from `buffer`, freeing its reservation.
+    pub(super) fn drop_buffer(&mut self, buffer: u32) {
+        self.prune(|entry| entry.key.source.buffer != buffer);
+    }
+
+    /// Retains entries the predicate keeps and subtracts evicted bytes from the total.
+    fn prune(&mut self, mut keep: impl FnMut(&DedupCacheEntry) -> bool) {
+        let mut removed = 0usize;
+        self.entries.retain(|entry| {
+            let kept = keep(entry);
+            if !kept {
+                removed = removed.saturating_add(entry.bytes());
+            }
+            kept
+        });
+        self.bytes = self.bytes.saturating_sub(removed);
+    }
+
+    /// Position of the least recently used entry.
+    fn oldest_position(&self) -> Option<usize> {
+        let mut oldest: Option<(usize, u64)> = None;
+        for (position, entry) in self.entries.iter().enumerate() {
+            if oldest.is_none_or(|(_, stamp)| entry.last_use < stamp) {
+                oldest = Some((position, entry.last_use));
+            }
+        }
+        oldest.map(|(position, _)| position)
+    }
+
+    /// Inserts `entry`, evicting stale and least recently used entries to hold both caps.
+    #[inline(never)]
+    pub(super) fn insert(&mut self, mut entry: DedupCacheEntry, buffers: &IdMap<BufferObject>) {
+        self.retain_fresh(buffers);
+        let bytes = entry.bytes();
+        if bytes > DEDUP_CACHE_MAX_BYTES {
+            return;
+        }
+        if let Some(position) = self.find(entry.key) {
+            let replaced = self.entries.remove(position);
+            self.bytes = self.bytes.saturating_sub(replaced.bytes());
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= DEDUP_CACHE_MAX_ENTRIES
+                || self.bytes.saturating_add(bytes) > DEDUP_CACHE_MAX_BYTES)
+        {
+            let Some(position) = self.oldest_position() else {
+                break;
+            };
+            let evicted = self.entries.remove(position);
+            self.bytes = self.bytes.saturating_sub(evicted.bytes());
+        }
+        self.clock = self.clock.wrapping_add(1);
+        entry.last_use = self.clock;
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.entries.push(entry);
+    }
+}
+
 /// Which unique-vertex mapping a draw uses, so the expansion loop reads the slot directly.
 #[derive(Clone, Copy)]
 pub(super) enum Dedup {
-    /// Dense span: the cached `remap` maps each index onto its unique slot.
+    /// Dense span: the cached unique list and `dedup_remapped` slots are reusable.
     Dense,
     /// High span: `dedup_remapped[position]` is the unique slot.
     Sparse,

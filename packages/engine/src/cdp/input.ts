@@ -33,7 +33,7 @@ import {
   type WheelQueue,
 } from "./wheel-queue.ts";
 
-const MOUSE_MOVE_THROTTLE_MS = 33;
+const MOUSE_MOVE_THROTTLE_MS = 16;
 
 function currentWheelState(
   ctx: DispatchCtx,
@@ -198,10 +198,12 @@ export const inputDomain = defineDomain("Input", {
         );
         if (!moveFenceReleases) return {};
         try {
-          // This private flag is not declared by the standard mouse-event protocol shape.
+          // This private flag and movementX/movementY are not standard protocol fields.
           const syncMove =
             Reflect.get(p, "_kitesurfSyncMove") === true ||
             ((p.buttons ?? 0) & 1) !== 0 ||
+            Number(Reflect.get(p, "movementX") ?? 0) !== 0 ||
+            Number(Reflect.get(p, "movementY") ?? 0) !== 0 ||
             expected !== undefined;
           assertExpected(target);
           if (!syncMove) {

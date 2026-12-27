@@ -2837,12 +2837,15 @@ class RetainedPageScriptSession extends RpcTarget {
     this.awaitSeq = 0;
     this.settleWaiters = 0;
     this.timerClockAt = Date.now();
-    this.smoothFrameMs = 80;
+    this.smoothFrameMs = 33;
+    this.lastFiredHostMs = 0;
     this.ticksSinceClockMove = 0;
     this.cdpDomActive = false;
     this.bufferedSameDocNavs = [];
     this.bufferingNavs = false;
-    this.queue = Promise.resolve();
+    this.priorityQueue = [];
+    this.normalQueue = [];
+    this.lockBusy = false;
     this.wasm = createWasm();
     this.inited = false;
     this.viewportWidth = 1280;
@@ -2870,18 +2873,45 @@ class RetainedPageScriptSession extends RpcTarget {
     });
   }
 
-  withLock(fn) {
-    const run = this.queue.then(fn);
-    this.queue = run.then(
-      () => {},
-      () => {},
-    );
-    return run;
+  withLock(fn, priority = false) {
+    return new Promise((resolve, reject) => {
+      const task = { fn, resolve, reject };
+      if (priority) this.priorityQueue.push(task);
+      else this.normalQueue.push(task);
+      if (!this.lockBusy) {
+        this.lockBusy = true;
+        this.drainLock();
+      }
+    });
+  }
+
+  async drainLock() {
+    for (;;) {
+      // Yield a microtask so settled callers can enqueue before the next task is chosen.
+      await Promise.resolve();
+      const task = this.priorityQueue.shift() || this.normalQueue.shift();
+      if (!task) {
+        this.lockBusy = false;
+        return;
+      }
+      try {
+        const value = await task.fn();
+        task.resolve(value);
+      } catch (err) {
+        task.reject(err);
+      }
+    }
   }
 
   call(method, params) {
     if (this.closed) return Promise.reject(new Error("drop-v8: session closed"));
-    return this.withLock(() => this.dispatch(method, params || {})).then((result) => {
+    // Input events jump ahead of queued pumpTasks/recordScene so movement stays responsive.
+    const priority =
+      method === "dispatchKeyEvent" ||
+      method === "dispatchMouseEvent" ||
+      method === "dispatchTouchEvent" ||
+      method === "setPointerLock";
+    return this.withLock(() => this.dispatch(method, params || {}), priority).then((result) => {
       if (result && typeof result.__ksDeferred === "function") {
         return result.__ksDeferred();
       }
@@ -5081,6 +5111,7 @@ class RetainedPageScriptSession extends RpcTarget {
       }, 4000);
     }
     this.timerClockAt = Date.now();
+    this.lastFiredHostMs = 0;
     this.ticksSinceClockMove = 0;
     this.wasm.cdp("Runtime.evaluate", {
       expression:
@@ -6106,21 +6137,22 @@ class RetainedPageScriptSession extends RpcTarget {
         if (typeof flushed.fired === "number") fired += flushed.fired;
         if (fired > 0) {
           this.seq += 1;
-          this.ticksSinceClockMove += 1;
-          // Measure real frame period over >=400 ms (>=3 rendered frames) so single-frame
-          // network/GC jitter never spikes animation speed and HUD FPS stays honest.
-          const rawElapsed = Math.max(0, hostNow - this.timerClockAt);
-          if (rawElapsed > 4000) {
-            this.timerClockAt = hostNow;
-            this.ticksSinceClockMove = 0;
-          } else if (rawElapsed >= 400 && this.ticksSinceClockMove >= 3) {
-            const sample = Math.max(16, Math.min(250, rawElapsed / this.ticksSinceClockMove));
-            const target = this.smoothFrameMs * 0.65 + sample * 0.35;
-            const step = Math.max(-5, Math.min(5, target - this.smoothFrameMs));
-            this.smoothFrameMs += step;
-            this.timerClockAt = hostNow;
-            this.ticksSinceClockMove = 0;
+          // Fast EMA (alpha 0.35) of the real fired-frame period: no slew cap, so Edge's
+          // 50-100 ms frames converge in a few frames while single-frame jitter stays smooth.
+          const gap = this.lastFiredHostMs > 0 ? hostNow - this.lastFiredHostMs : 0;
+          const rawElapsed =
+            this.lastFiredHostMs > 0
+              ? Math.max(16, Math.min(250, hostNow - this.lastFiredHostMs))
+              : 33;
+          if (this.lastFiredHostMs <= 0 || gap <= 1000) {
+            this.smoothFrameMs = Math.max(
+              16,
+              Math.min(250, this.smoothFrameMs * 0.65 + rawElapsed * 0.35),
+            );
           }
+          this.lastFiredHostMs = hostNow;
+          this.timerClockAt = hostNow;
+          this.ticksSinceClockMove = 0;
         } else if (hostNow - this.timerClockAt > 4000) {
           this.timerClockAt = hostNow;
           this.ticksSinceClockMove = 0;

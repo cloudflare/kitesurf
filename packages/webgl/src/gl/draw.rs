@@ -1576,6 +1576,46 @@ impl GlContext {
         }
     }
 
+    /// Loads a cached mapping for `key` into the active scratch, skipping all index work.
+    #[inline(never)]
+    pub(super) fn try_dedup_cache_hit(&mut self, key: IndexSlice, len: usize) -> bool {
+        let Some(position) = self.dedup_cache.find(key) else {
+            return false;
+        };
+        if self.dedup_cache.entries[position].remapped.len() != len {
+            return false;
+        }
+        self.dedup_cache.touch(position);
+        let entry = &self.dedup_cache.entries[position];
+        if self.dedup_cache_valid && self.dedup_cache_key == Some(key) {
+            self.dedup_token = entry.token;
+            return true;
+        }
+        self.used_verts.clear();
+        self.used_verts.extend_from_slice(&entry.used_verts);
+        self.dedup_remapped.clear();
+        self.dedup_remapped.extend_from_slice(&entry.remapped);
+        self.dedup_token = entry.token;
+        self.dedup_cache_valid = true;
+        self.dedup_cache_key = Some(key);
+        // `dedup_cached_indices` named the replaced mapping, so drop it until the next rebuild.
+        self.dedup_cached_indices.clear();
+        true
+    }
+
+    /// Copies the active dense mapping into the bounded cross-draw cache under `key`.
+    #[inline(never)]
+    pub(super) fn store_dedup_entry(&mut self, key: IndexSlice) {
+        let entry = DedupCacheEntry {
+            key,
+            used_verts: self.used_verts.clone(),
+            remapped: self.dedup_remapped.clone(),
+            token: self.dedup_token,
+            last_use: 0,
+        };
+        self.dedup_cache.insert(entry, &self.buffers);
+    }
+
     /// Maps this draw's indices onto unique vertices so a shared mesh shades each one once.
     /// `None` means the direct path, which shades every index occurrence.
     #[inline(never)]
@@ -1587,19 +1627,36 @@ impl GlContext {
         if indices.len() < 32 {
             return None;
         }
+        if let Some(key) = key {
+            if self.try_dedup_cache_hit(key, indices.len()) {
+                return Some(Dedup::Dense);
+            }
+        }
         if self.dedup_cache_valid {
             let same_key = key.is_some_and(|key| self.dedup_cache_key == Some(key));
             let same_indices = same_key && self.dedup_cached_indices.len() == indices.len();
-            let matched = same_indices || {
-                #[cfg(test)]
-                {
-                    self.index_matches += 1;
-                }
-                Self::indices_match(self.dedup_cached_indices.as_slice(), indices)
-            };
+            // Only scan bytes when the cached input came from the same element buffer, so
+            // alternating chunks pay no index comparison on a keyed miss.
+            let same_buffer = key.is_some_and(|key| {
+                self.dedup_cache_key
+                    .is_some_and(|cached| cached.source.buffer == key.source.buffer)
+            });
+            let compare = !same_key && (key.is_none() || same_buffer);
+            let matched = same_indices
+                || (compare && {
+                    #[cfg(test)]
+                    {
+                        self.index_matches += 1;
+                    }
+                    Self::indices_match(self.dedup_cached_indices.as_slice(), indices)
+                });
             if matched {
-                if key.is_some() {
-                    self.dedup_cache_key = key;
+                if let Some(key) = key {
+                    let changed = self.dedup_cache_key != Some(key);
+                    self.dedup_cache_key = Some(key);
+                    if changed {
+                        self.store_dedup_entry(key);
+                    }
                 }
                 return Some(Dedup::Dense);
             }
@@ -1649,11 +1706,15 @@ impl GlContext {
                 let &mapped = remap.get(slot)?;
                 remapped.push(mapped);
             }
+            self.dedup_token = u64::from(gen);
             if indices.len() <= MAX_DEDUP_CACHE_INDICES {
                 self.dedup_cached_indices.clear();
                 self.dedup_cached_indices.extend_from_slice(indices);
                 self.dedup_cache_valid = true;
                 self.dedup_cache_key = key;
+                if let Some(key) = key {
+                    self.store_dedup_entry(key);
+                }
             } else {
                 self.dedup_cached_indices.clear();
                 self.dedup_cache_key = None;
@@ -1663,7 +1724,9 @@ impl GlContext {
         self.dedup_cache_valid = false;
         self.dedup_cached_indices.clear();
         self.dedup_cache_key = None;
-        self.dedup_sparse(indices)
+        let sparse = self.dedup_sparse(indices);
+        self.dedup_token = u64::from(self.dedup_gen);
+        sparse
     }
 
     /// Dedups a high-span index list through a reusable open-addressed table, so a chunk of a
@@ -2407,8 +2470,8 @@ impl GlContext {
     }
 
     /// Selects the fragment specialization for the current `fs_uniforms`, compiling and caching
-    /// one on a miss. `None` draws the unspecialized stage, which is also the answer once the
-    /// cache is full so a varying uniform never recompiles per draw.
+    /// one on a miss. A full cache evicts its oldest entry, so a varying uniform still refreshes
+    /// the folded stage instead of falling back to the unspecialized one.
     #[inline(never)]
     pub(super) fn select_fs_variant(&mut self, pid: u32) -> Option<usize> {
         // Helpers below keep the large stage structs on the heap rather than this frame.
@@ -2436,9 +2499,6 @@ impl GlContext {
         {
             return Some(index);
         }
-        if program.fs_spec_cache.len() >= MAX_FS_SPEC_VARIANTS {
-            return None;
-        }
         let source = program.fs_spec_source.as_deref()?;
         let base = program.compiled.as_ref()?;
         let known: Vec<(u32, f32)> = program
@@ -2456,12 +2516,20 @@ impl GlContext {
         let old = program_bytes(program);
         let (index, new) = {
             let program = self.programs.get_mut(&pid)?;
+            let evicted = if program.fs_spec_cache.len() >= MAX_FS_SPEC_VARIANTS {
+                Some(program.fs_spec_cache.remove(0))
+            } else {
+                None
+            };
             program.fs_spec_cache.push(variant);
             let new = program_bytes(program);
             // Price the variant against the live budget; a context that cannot afford it keeps
             // the unspecialized stage rather than overshooting `max_memory_bytes`.
             if self.memory_bytes.saturating_sub(old).saturating_add(new) > self.max_memory_bytes {
                 program.fs_spec_cache.pop();
+                if let Some(evicted) = evicted {
+                    program.fs_spec_cache.insert(0, evicted);
+                }
                 return None;
             }
             (program.fs_spec_cache.len() - 1, new)
@@ -2715,7 +2783,7 @@ impl GlContext {
         let indices_gen = if sequential {
             Some(0)
         } else if !tf_capture && matches!(dedup, Some(Dedup::Dense)) && self.dedup_cache_valid {
-            Some(u64::from(self.dedup_gen))
+            Some(self.dedup_token)
         } else {
             None
         };
