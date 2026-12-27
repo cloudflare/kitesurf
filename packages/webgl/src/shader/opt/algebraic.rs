@@ -19,6 +19,16 @@ pub(super) fn dst_clobbers_src(dst: u16, src: u16, count: u8) -> bool {
     dst != src && ranges_overlap(dst, src, u16::from(count))
 }
 
+/// Bitmask of `count` lanes, saturating at 32.
+#[inline(always)]
+pub(super) fn lane_mask(count: u16) -> u32 {
+    if count >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << count) - 1
+    }
+}
+
 /// True when every register in `base..base + count` is read exactly once in the program.
 #[inline(always)]
 pub(super) fn single_use(reads: &[u32], base: u16, count: u8) -> bool {
@@ -53,7 +63,7 @@ pub(super) fn temp_dead_after_control(
     if n == 0 {
         return true;
     }
-    let full = if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
+    let full = lane_mask(n);
     if dead & full == full {
         return true;
     }
@@ -125,7 +135,7 @@ pub(super) fn temp_dead_after_mask(
     if n == 0 {
         return true;
     }
-    let full = if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
+    let full = lane_mask(n);
     if dead & full == full {
         return true;
     }
@@ -161,6 +171,79 @@ pub(super) fn temp_dead_after_mask(
     stop == ops.len()
 }
 
+/// The two-op shape `fuse_mix_pair_impl` fuses.
+enum MixClampShape {
+    Mix {
+        count: u8,
+        tmp: u16,
+        a: u16,
+        b: u16,
+        dst: u16,
+        t: u16,
+    },
+    Clamp {
+        count: u8,
+        tmp: u16,
+        src: u16,
+        lo: u16,
+        hi: u16,
+        dst: u16,
+    },
+}
+
+/// The shape of an adjacent `mix`/`clamp` lowering pair, before overlap and liveness checks.
+fn mix_clamp_shape(first: Op, second: Op) -> Option<MixClampShape> {
+    match (first, second) {
+        (
+            Op::VecBin {
+                op: VecBinOp::Sub,
+                count,
+                dst: tmp,
+                a: b,
+                b: a,
+            },
+            Op::VecFmaddS {
+                count: n,
+                dst,
+                a: ta,
+                s: t,
+                c,
+            },
+        ) if count == n && ta == tmp && c == a => Some(MixClampShape::Mix {
+            count,
+            tmp,
+            a,
+            b,
+            dst,
+            t,
+        }),
+        (
+            Op::VecBinS {
+                op: VecBinOp::Max,
+                count,
+                dst: tmp,
+                a: src,
+                s: lo,
+            },
+            Op::VecBinS {
+                op: VecBinOp::Min,
+                count: n,
+                dst,
+                a: ta,
+                s: hi,
+            },
+        ) if count == n && ta == tmp => Some(MixClampShape::Clamp {
+            count,
+            tmp,
+            src,
+            lo,
+            hi,
+            dst,
+        }),
+        _ => None,
+    }
+}
+
 /// Fuses the two-op `mix`/`clamp` lowerings into one `VecMixS`/`VecClampS`. Both are bit-identical
 /// to the pair and drop a `regs[tmp]` round-trip. A clobbered temp, a partially overlapping
 /// destination, or a jump into the pair fails.
@@ -191,62 +274,48 @@ pub(super) fn fuse_mix_pair_impl(
                 || temp_dead_after_control(ops, tmp, count, second_index, dead)
         })
     };
-    match (first, second) {
-        (
-            Op::VecBin {
-                op: VecBinOp::Sub,
-                count,
-                dst: tmp,
-                a: b_src,
-                b: a_src,
-            },
-            Op::VecFmaddS {
-                count: n,
-                dst,
-                a: ta,
-                s: t,
-                c,
-            },
-        ) if count == n && ta == tmp && c == a_src => {
-            if ranges_overlap(tmp, a_src, u16::from(count))
-                || ranges_overlap(tmp, b_src, u16::from(count))
+    match mix_clamp_shape(first, second)? {
+        MixClampShape::Mix {
+            count,
+            tmp,
+            a,
+            b,
+            dst,
+            t,
+        } => {
+            let n = u16::from(count);
+            if ranges_overlap(tmp, a, n)
+                || ranges_overlap(tmp, b, n)
                 || in_span_range(t, tmp, count)
                 || !temp_unused(tmp, count)
-                || dst_clobbers_src(dst, a_src, count)
-                || dst_clobbers_src(dst, b_src, count)
+                || dst_clobbers_src(dst, a, count)
+                || dst_clobbers_src(dst, b, count)
                 || in_span_range(t, dst, count)
             {
                 return None;
             }
             Some(Op::VecMixS {
                 dst,
-                a: a_src,
-                b: b_src,
+                a,
+                b,
                 t,
                 count,
             })
         }
-        (
-            Op::VecBinS {
-                op: VecBinOp::Max,
-                count,
-                dst: tmp,
-                a: src,
-                s: lo,
-            },
-            Op::VecBinS {
-                op: VecBinOp::Min,
-                count: n,
-                dst,
-                a: ta,
-                s: hi,
-            },
-        ) if count == n && ta == tmp => {
-            if ranges_overlap(tmp, src, u16::from(count))
+        MixClampShape::Clamp {
+            count,
+            tmp,
+            src,
+            lo,
+            hi,
+            dst,
+        } => {
+            let n = u16::from(count);
+            if ranges_overlap(tmp, src, n)
                 || in_span_range(lo, tmp, count)
                 || in_span_range(hi, tmp, count)
                 || !temp_unused(tmp, count)
-                || (dst > src && ranges_overlap(dst, src, u16::from(count)))
+                || (dst > src && ranges_overlap(dst, src, n))
                 || in_span_range(lo, dst, count)
                 || in_span_range(hi, dst, count)
             {
@@ -260,7 +329,6 @@ pub(super) fn fuse_mix_pair_impl(
                 count,
             })
         }
-        _ => None,
     }
 }
 
@@ -268,35 +336,7 @@ pub(super) fn fuse_mix_pair_impl(
 /// liveness checks.
 #[inline]
 pub(super) fn is_mix_clamp_pair(first: Op, second: Op) -> bool {
-    match (first, second) {
-        (
-            Op::VecBin {
-                op: VecBinOp::Sub,
-                count,
-                dst: tmp,
-                b: a_src,
-                ..
-            },
-            Op::VecFmaddS {
-                count: n, a: ta, c, ..
-            },
-        ) => count == n && ta == tmp && c == a_src,
-        (
-            Op::VecBinS {
-                op: VecBinOp::Max,
-                count,
-                dst: tmp,
-                ..
-            },
-            Op::VecBinS {
-                op: VecBinOp::Min,
-                count: n,
-                a: ta,
-                ..
-            },
-        ) => count == n && ta == tmp,
-        _ => false,
-    }
+    mix_clamp_shape(first, second).is_some()
 }
 
 /// Rewrites adjacent `VecBin::Sub`+`VecFmaddS` and `VecBinS::Max`+`VecBinS::Min` pairs. Returns
@@ -339,6 +379,39 @@ pub(super) fn const_bits_of(const_inits: &[(u16, f32)], written: &[bool], r: u16
         .map(|&(_, v)| v.to_bits())
 }
 
+/// `(dst, other)` of a `Mul` reading `d` on exactly one side.
+fn mul_with(op: Op, d: u16) -> Option<(u16, u16)> {
+    match op {
+        Op::Mul { dst, a, b } if a == d => Some((dst, b)),
+        Op::Mul { dst, a, b } if b == d => Some((dst, a)),
+        _ => None,
+    }
+}
+
+/// The destination of the final `Mul` of `t * t * (3 - 2t)` over the roles 3 and 5.
+fn smoothstep_tail_mul(op: Op, dsts: &[u16; 6]) -> Option<u16> {
+    let Op::Mul { dst, a, b } = op else {
+        return None;
+    };
+    let roles = (
+        dsts.iter().rposition(|&d| d == a),
+        dsts.iter().rposition(|&d| d == b),
+    );
+    matches!(roles, (Some(3), Some(5)) | (Some(5), Some(3))).then_some(dst)
+}
+
+/// Checks that the `2.0` and `3.0` constants of a smoothstep lowering are draw invariants.
+fn smoothstep_consts(
+    two: u16,
+    three: u16,
+    const_inits: &[(u16, f32)],
+    written: &[bool],
+) -> Option<()> {
+    let ok = const_bits_of(const_inits, written, two)? == 2.0f32.to_bits()
+        && const_bits_of(const_inits, written, three)? == 3.0f32.to_bits();
+    ok.then_some(())
+}
+
 /// Matches the `smoothstep` lowering after `reduce_uniform_divs` folded its division into a
 /// reciprocal multiply, either as the seven scalar ops or the six-op form whose two `t` products
 /// vectorized into one `VecBinS`, and returns the single fused op with bit-identical arithmetic.
@@ -359,19 +432,7 @@ pub(super) fn match_smoothstep(
     let latest = |dsts: &[u16], r: u16| dsts.iter().rposition(|&d| d == r);
     let mut dsts = [0u16; 6];
     dsts[0] = d0;
-    let (d1, inv) = match ops[i + 1] {
-        Op::Mul { dst, a, b } => {
-            let other = if a == d0 {
-                b
-            } else if b == d0 {
-                a
-            } else {
-                return None;
-            };
-            (dst, other)
-        }
-        _ => return None,
-    };
+    let (d1, inv) = mul_with(ops[i + 1], d0)?;
     if latest(&dsts[..1], inv).is_some() {
         return None;
     }
@@ -384,14 +445,17 @@ pub(super) fn match_smoothstep(
         return None;
     }
     dsts[2] = d2;
-    let (out, len, three) = if matches!(
+    // The vector form packs both `t` products into one `VecBinS`; the scalar form keeps them as
+    // separate `Mul`s. Everything from the `3 - 2t` subtract on is shared.
+    let vector = matches!(
         ops[i + 3],
         Op::VecBinS {
             op: VecBinOp::Mul,
             count: 2,
             ..
         }
-    ) {
+    );
+    let (d4, sub_at, mul_at, len, two) = if vector {
         if i + 5 >= ops.len() {
             return None;
         }
@@ -414,31 +478,7 @@ pub(super) fn match_smoothstep(
         };
         dsts[3] = d3;
         dsts[4] = d4;
-        let (d5, three) = match ops[i + 4] {
-            Op::Sub { dst, a, b } if b == d4 => (dst, a),
-            _ => return None,
-        };
-        if latest(&dsts[..5], d4) != Some(4) || latest(&dsts[..5], three).is_some() {
-            return None;
-        }
-        dsts[5] = d5;
-        let out = match ops[i + 5] {
-            Op::Mul { dst, a, b } => {
-                let roles = (latest(&dsts[..6], a), latest(&dsts[..6], b));
-                if roles == (Some(3), Some(5)) || roles == (Some(5), Some(3)) {
-                    dst
-                } else {
-                    return None;
-                }
-            }
-            _ => return None,
-        };
-        if const_bits_of(const_inits, written, two)? != 2.0f32.to_bits()
-            || const_bits_of(const_inits, written, three)? != 3.0f32.to_bits()
-        {
-            return None;
-        }
-        (out, 6usize, three)
+        (d4, i + 4, i + 5, 6usize, two)
     } else {
         if i + 6 >= ops.len() {
             return None;
@@ -448,55 +488,28 @@ pub(super) fn match_smoothstep(
             _ => return None,
         };
         dsts[3] = d3;
-        let (d4, two) = match ops[i + 4] {
-            Op::Mul { dst, a, b } => {
-                let other = if a == d2 {
-                    b
-                } else if b == d2 {
-                    a
-                } else {
-                    return None;
-                };
-                (dst, other)
-            }
-            _ => return None,
-        };
+        let (d4, two) = mul_with(ops[i + 4], d2)?;
         if latest(&dsts[..4], d2) != Some(2) || latest(&dsts[..4], two).is_some() {
             return None;
         }
         dsts[4] = d4;
-        let (d5, three) = match ops[i + 5] {
-            Op::Sub { dst, a, b } if b == d4 => (dst, a),
-            _ => return None,
-        };
-        if latest(&dsts[..5], d4) != Some(4) || latest(&dsts[..5], three).is_some() {
-            return None;
-        }
-        dsts[5] = d5;
-        let out = match ops[i + 6] {
-            Op::Mul { dst, a, b } => {
-                let roles = (latest(&dsts[..6], a), latest(&dsts[..6], b));
-                if roles == (Some(3), Some(5)) || roles == (Some(5), Some(3)) {
-                    dst
-                } else {
-                    return None;
-                }
-            }
-            _ => return None,
-        };
-        if const_bits_of(const_inits, written, two)? != 2.0f32.to_bits()
-            || const_bits_of(const_inits, written, three)? != 3.0f32.to_bits()
-        {
-            return None;
-        }
-        (out, 7usize, three)
+        (d4, i + 5, i + 6, 7usize, two)
     };
+    let (d5, three) = match ops[sub_at] {
+        Op::Sub { dst, a, b } if b == d4 => (dst, a),
+        _ => return None,
+    };
+    if latest(&dsts[..5], d4) != Some(4) || latest(&dsts[..5], three).is_some() {
+        return None;
+    }
+    dsts[5] = d5;
+    let out = smoothstep_tail_mul(ops[mul_at], &dsts)?;
+    smoothstep_consts(two, three, const_inits, written)?;
     if (i + 1..i + len).any(|k| targets.get(k).copied().unwrap_or(false)) {
         return None;
     }
     if const_bits_of(const_inits, written, lo)? != 0.0f32.to_bits()
         || const_bits_of(const_inits, written, hi)? != 1.0f32.to_bits()
-        || const_bits_of(const_inits, written, three)? != 3.0f32.to_bits()
     {
         return None;
     }
@@ -509,17 +522,15 @@ pub(super) fn match_smoothstep(
             return None;
         }
     }
-    Some((
-        Op::Smoothstep {
-            dst: out,
-            x,
-            e0,
-            e1: inv,
-            count: 1,
-            flags: 0b1111,
-        },
-        len,
-    ))
+    let fused = Op::Smoothstep {
+        dst: out,
+        x,
+        e0,
+        e1: inv,
+        count: 1,
+        flags: 0b1111,
+    };
+    Some((fused, len))
 }
 
 /// True when `ops` holds a 6-op vector or 7-op scalar `smoothstep` lowering, both centered on a
@@ -564,11 +575,7 @@ pub(super) fn fuse_smoothstep(shader: &mut CompiledShader, scratch: &mut Scratch
         return;
     }
     fill_jump_targets(&shader.ops, &mut scratch.targets);
-    scratch.written.clear();
-    scratch.written.resize(shader.num_regs, false);
-    for op in &shader.ops {
-        mark_writes(op, &mut scratch.written, true);
-    }
+    scratch.written = written_reg_flags(&shader.ops, shader.num_regs);
     let mut ops = std::mem::take(&mut shader.ops);
     let mut keep: Vec<bool> = Vec::new();
     let mut changed = false;
@@ -628,9 +635,19 @@ pub(super) fn find_broadcast_vec_bin(ops: &[Op]) -> Option<usize> {
     None
 }
 
-/// Returns `(splat_lanes, scalar_src, vec_idx)` when `ops[i..]` is a `Mov` splat chain that
-/// structurally folds into its `VecBin`.
-pub(super) fn broadcast_vec_bin_at(ops: &[Op], i: usize) -> Option<(usize, u16, usize)> {
+/// A `Mov` splat chain and the `VecBinS` its `VecBin` folds into.
+pub(super) struct BroadcastBin {
+    lanes: usize,
+    src: u16,
+    vec_idx: usize,
+    mapped: VecBinOp,
+    count: u8,
+    dst: u16,
+    other: u16,
+}
+
+/// The splat chain at `ops[i..]` and the `VecBin` it structurally folds into.
+pub(super) fn broadcast_vec_bin_at(ops: &[Op], i: usize) -> Option<BroadcastBin> {
     let src = match ops[i] {
         Op::Mov { dst, src } if dst == src.wrapping_add(1) => src,
         _ => return None,
@@ -646,24 +663,32 @@ pub(super) fn broadcast_vec_bin_at(ops: &[Op], i: usize) -> Option<(usize, u16, 
     }
     let vec_idx = i + k;
     let Op::VecBin {
-        op, count, a, b, ..
+        op,
+        count,
+        dst,
+        a,
+        b,
     } = *ops.get(vec_idx)?
     else {
         return None;
     };
     let n = u16::from(count);
     let target_is_b = b == src;
-    let target_is_a = a == src;
-    if n == k as u16 + 1
-        && (2..=4).contains(&n)
-        && (target_is_b || target_is_a)
-        && src.checked_add(n).is_some()
-        && broadcast_scalar_op(op, target_is_b).is_some()
-    {
-        Some((k, src, vec_idx))
-    } else {
-        None
+    if !(target_is_b || a == src) || n != k as u16 + 1 || !(2..=4).contains(&n) {
+        return None;
     }
+    src.checked_add(n)?;
+    let mapped = broadcast_scalar_op(op, target_is_b)?;
+    let other = if target_is_b { a } else { b };
+    Some(BroadcastBin {
+        lanes: k,
+        src,
+        vec_idx,
+        mapped,
+        count,
+        dst,
+        other,
+    })
 }
 
 /// Folds `Mov` lane splats feeding a `VecBin` into one `VecBinS` with the splatted scalar.
@@ -678,51 +703,44 @@ pub(super) fn fold_broadcast_vec_bins(shader: &mut CompiledShader, scratch: &mut
     let mut changed = false;
     let mut i = first;
     while i < ops.len() {
-        let Some((k, src, vec_idx)) = broadcast_vec_bin_at(&ops, i) else {
-            i += 1;
-            continue;
-        };
-        let Op::VecBin {
-            op,
+        let Some(BroadcastBin {
+            lanes,
+            src,
+            vec_idx,
+            mapped,
             count,
             dst,
-            a,
-            b,
-        } = ops[vec_idx]
+            other,
+        }) = broadcast_vec_bin_at(&ops, i)
         else {
             i += 1;
             continue;
         };
-        let target_is_b = b == src;
-        let other = if target_is_b { a } else { b };
         let removed_base = src.wrapping_add(1);
-        let removed_count = k as u8;
-        if !(i..=vec_idx).any(|idx| scratch.targets.get(idx).copied().unwrap_or(false))
+        let removed_count = lanes as u8;
+        let clear = !(i..=vec_idx).any(|idx| scratch.targets.get(idx).copied().unwrap_or(false))
             && !ranges_overlap(removed_base, other, u16::from(removed_count))
             && !in_span_range(src, dst, count)
-        {
-            if let Some(mapped) = broadcast_scalar_op(op, target_is_b) {
-                if temp_dead_after(&ops, &scratch.targets, removed_base, removed_count, vec_idx) {
-                    ops[vec_idx] = Op::VecBinS {
-                        op: mapped,
-                        count,
-                        dst,
-                        a: other,
-                        s: src,
-                    };
-                    if keep.is_empty() {
-                        keep = vec![true; ops.len()];
-                    }
-                    for j in 0..k {
-                        keep[i + j] = false;
-                    }
-                    changed = true;
-                    i = vec_idx + 1;
-                    continue;
-                }
-            }
+            && temp_dead_after(&ops, &scratch.targets, removed_base, removed_count, vec_idx);
+        if !clear {
+            i += 1;
+            continue;
         }
-        i += 1;
+        ops[vec_idx] = Op::VecBinS {
+            op: mapped,
+            count,
+            dst,
+            a: other,
+            s: src,
+        };
+        if keep.is_empty() {
+            keep = vec![true; ops.len()];
+        }
+        for j in 0..lanes {
+            keep[i + j] = false;
+        }
+        changed = true;
+        i = vec_idx + 1;
     }
     shader.ops = if changed { retain_ops(ops, &keep) } else { ops };
 }

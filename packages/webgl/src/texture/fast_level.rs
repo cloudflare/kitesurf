@@ -281,368 +281,35 @@ pub(super) fn sample_fast_level_4quads(
 /// A row stride in the target's tap vector form, so kernels hoist its splat out of the quad loop.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(super) type RowWidth = v128;
-/// A row stride in the target's tap vector form, so kernels hoist its splat out of the quad loop.
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-pub(super) type RowWidth = usize;
 
 /// Splats a row stride into the target's tap vector form.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 pub(super) fn row_width(w: usize) -> RowWidth {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        i32x4_splat(w as i32)
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        w
-    }
+    i32x4_splat(w as i32)
 }
 
 /// Row-major tap offsets in the target's tap vector form: `y * w + x` per lane.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 pub(super) fn row_offset_taps_w(xs: Tap4, ys: Tap4, w: RowWidth) -> Tap4 {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        i32x4_add(i32x4_mul(ys, w), xs)
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        core::array::from_fn(|l| ys[l] * w + xs[l])
-    }
+    i32x4_add(i32x4_mul(ys, w), xs)
 }
 
-/// True for the plain clamp/repeat tap rules the float kernels vectorize; mirrored repeat
-/// keeps the exact scalar path.
+/// Gathers four compact depth texels at tap offsets, clamping to the non-empty slice.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-pub(super) fn plain_float_rule(rule: TapRule) -> bool {
-    !matches!(rule.kind, TapKind::PotMirror | TapKind::NpotMirror)
+pub(super) fn depth_gather(depth: &[f32], taps: Tap4, last: usize) -> Lane4 {
+    Lane4::from_f32s(
+        depth[tap_lane::<0>(taps).min(last)],
+        depth[tap_lane::<1>(taps).min(last)],
+        depth[tap_lane::<2>(taps).min(last)],
+        depth[tap_lane::<3>(taps).min(last)],
+    )
 }
 
-/// Nearest taps for one plain clamp/repeat axis, matching `nearest_tap` bit for bit.
-#[inline(always)]
-pub(super) fn plain_nearest_taps(rule: TapRule, c: Lane4) -> Option<Tap4> {
-    if rule.kind == TapKind::Clamp {
-        return Some(clamp_nearest_taps(c, rule.bound));
-    }
-    let fl = c.mul(Lane4::splat_f32(rule.size() as f32)).floor();
-    if !fl.abs().lt(Lane4::splat_f32(1e9)).mask_all() {
-        return None;
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        let i = crate::math::trunc_i32_bounded_v128(fl.0);
-        match rule.kind {
-            TapKind::PotRepeat => Some(v128_and(i, i32x4_splat(rule.bound))),
-            TapKind::NpotRepeat => rule.npot_repeat_taps(fl).map(|taps| taps.0),
-            _ => None,
-        }
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        let fs = fl.to_f32s();
-        match rule.kind {
-            TapKind::PotRepeat => Some(tap4_from_array(core::array::from_fn(|l| {
-                ((fs[l] as i32) & rule.bound) as usize
-            }))),
-            TapKind::NpotRepeat => rule.npot_repeat_taps(fl).map(|taps| taps.0),
-            _ => None,
-        }
-    }
-}
-
-/// Bilinear taps for one plain clamp/repeat axis, matching `wrap_coord` bit for bit.
-#[inline(always)]
-pub(super) fn plain_fast_taps(rule: TapRule, c: Lane4) -> Option<QuadAxis> {
-    let x = c
-        .mul(Lane4::splat_f32(rule.size() as f32))
-        .sub(Lane4::splat_f32(0.5));
-    let fl = x.floor();
-    if !fl.abs().lt(Lane4::splat_f32(1e9)).mask_all() {
-        return None;
-    }
-    let fr = x.sub(fl);
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        let i0 = crate::math::trunc_i32_bounded_v128(fl.0);
-        let i1 = i32x4_add(i0, i32x4_splat(1));
-        match rule.kind {
-            TapKind::PotRepeat => {
-                let hi = i32x4_splat(rule.bound);
-                Some((v128_and(i0, hi), v128_and(i1, hi), fr))
-            }
-            TapKind::Clamp => {
-                let lo = i32x4_splat(0);
-                let hi = i32x4_splat(rule.bound);
-                Some((
-                    i32x4_min(i32x4_max(i0, lo), hi),
-                    i32x4_min(i32x4_max(i1, lo), hi),
-                    fr,
-                ))
-            }
-            TapKind::NpotRepeat => {
-                let (t0, t1) = rule.npot_repeat_taps(fl)?;
-                Some((t0, t1, fr))
-            }
-            _ => None,
-        }
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        let fs = fl.to_f32s();
-        match rule.kind {
-            TapKind::PotRepeat => {
-                let taps: [(usize, usize); 4] = core::array::from_fn(|l| {
-                    let i = fs[l] as i32;
-                    (
-                        ((i & rule.bound) as usize),
-                        ((i.wrapping_add(1) & rule.bound) as usize),
-                    )
-                });
-                Some((
-                    tap4_from_array(core::array::from_fn(|l| taps[l].0)),
-                    tap4_from_array(core::array::from_fn(|l| taps[l].1)),
-                    fr,
-                ))
-            }
-            TapKind::Clamp => {
-                let taps: [(usize, usize); 4] = core::array::from_fn(|l| {
-                    let i = fs[l] as i32;
-                    (
-                        i.clamp(0, rule.bound) as usize,
-                        i.wrapping_add(1).clamp(0, rule.bound) as usize,
-                    )
-                });
-                Some((
-                    tap4_from_array(core::array::from_fn(|l| taps[l].0)),
-                    tap4_from_array(core::array::from_fn(|l| taps[l].1)),
-                    fr,
-                ))
-            }
-            TapKind::NpotRepeat => {
-                let (t0, t1) = rule.npot_repeat_taps(fl)?;
-                Some((t0, t1, fr))
-            }
-            _ => None,
-        }
-    }
-}
-
-/// Reads one RGBA f32 texel at an index clamped to the non-empty slice.
-#[inline(always)]
-pub(super) fn f32_texel_at(pixels: &[[f32; 4]], index: usize, last: usize) -> Lane4 {
-    let px = pixels[index.min(last)];
-    Lane4::from_f32s(px[0], px[1], px[2], px[3])
-}
-
-/// One F32 quad's nearest texels transposed into channel-major lanes.
-#[inline(always)]
-pub(super) fn f32_nearest_quad_at(pixels: &[[f32; 4]], idx: Tap4, last: usize) -> [Lane4; 4] {
-    Lane4::transpose4([
-        f32_texel_at(pixels, tap_lane::<0>(idx), last),
-        f32_texel_at(pixels, tap_lane::<1>(idx), last),
-        f32_texel_at(pixels, tap_lane::<2>(idx), last),
-        f32_texel_at(pixels, tap_lane::<3>(idx), last),
-    ])
-}
-
-/// One F32 quad's bilinear texels in channel-major lanes, matching the scalar bilerp order.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn f32_linear_quad_at(
-    pixels: &[[f32; 4]],
-    p00: Tap4,
-    p10: Tap4,
-    p01: Tap4,
-    p11: Tap4,
-    fx: Lane4,
-    fy: Lane4,
-    last: usize,
-) -> [Lane4; 4] {
-    let (a, b) = (tap_array(p00), tap_array(p10));
-    let (fxs, fys) = (fx.to_f32s(), fy.to_f32s());
-    let mut tops = [Lane4::zero(); 4];
-    for l in 0..4 {
-        let c00 = f32_texel_at(pixels, a[l], last);
-        let c10 = f32_texel_at(pixels, b[l], last);
-        tops[l] = c00.add(c10.sub(c00).mul(Lane4::splat_f32(fxs[l])));
-    }
-    let (c, d) = (tap_array(p01), tap_array(p11));
-    let mut lanes = [Lane4::zero(); 4];
-    for l in 0..4 {
-        let c01 = f32_texel_at(pixels, c[l], last);
-        let c11 = f32_texel_at(pixels, d[l], last);
-        let bot = c01.add(c11.sub(c01).mul(Lane4::splat_f32(fxs[l])));
-        let top = tops[l];
-        lanes[l] = top.add(bot.sub(top).mul(Lane4::splat_f32(fys[l])));
-    }
-    Lane4::transpose4(lanes)
-}
-
-/// One F32 quad's nearest texels on a clamp pair, transposed into channel lanes.
-#[inline(always)]
-pub(super) fn f32_nearest_clamp_quad(
-    pixels: &[[f32; 4]],
-    xa: ClampNearestAxis,
-    ya: ClampNearestAxis,
-    w_row: RowWidth,
-    last: usize,
-    uq: Lane4,
-    vq: Lane4,
-) -> [Lane4; 4] {
-    let xs = xa.taps(uq);
-    let ys = ya.taps(vq);
-    f32_nearest_quad_at(pixels, row_offset_taps_w(xs, ys, w_row), last)
-}
-
-/// Writes one F32 nearest-clamp quad; callers pass `v` already flipped for top-down levels.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn f32_nearest_clamp_quad_out(
-    pixels: &[[f32; 4]],
-    out: &mut [Lane16; 4],
-    q: usize,
-    xa: ClampNearestAxis,
-    ya: ClampNearestAxis,
-    w_row: RowWidth,
-    last: usize,
-    u: &Lane16,
-    v: &Lane16,
-) {
-    let quad = f32_nearest_clamp_quad(pixels, xa, ya, w_row, last, u.0[q], v.0[q]);
-    write_quad_into(out, q, quad);
-}
-
-/// Nearest F32 quads on a `CLAMP_TO_EDGE` pair, matching the scalar wrap bit for bit.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sample_f32_nearest_clamp_4quads(
-    pixels: &[[f32; 4]],
-    w: usize,
-    w_max: i32,
-    h_max: i32,
-    u: &Lane16,
-    v: &Lane16,
-    qm: u8,
-    out: &mut [Lane16; 4],
-) {
-    // Callers slice to `count > 0`; proving non-empty drops the per-tap bounds check.
-    assert!(!pixels.is_empty());
-    let last = pixels.len() - 1;
-    if qm == 0xF {
-        let xa = ClampNearestAxis::new(w_max);
-        let ya = ClampNearestAxis::new(h_max);
-        let w_row = row_width(w);
-        f32_nearest_clamp_quad_out(pixels, out, 0, xa, ya, w_row, last, u, v);
-        f32_nearest_clamp_quad_out(pixels, out, 1, xa, ya, w_row, last, u, v);
-        f32_nearest_clamp_quad_out(pixels, out, 2, xa, ya, w_row, last, u, v);
-        f32_nearest_clamp_quad_out(pixels, out, 3, xa, ya, w_row, last, u, v);
-    } else {
-        sample_f32_nearest_clamp_4quads_partial(pixels, w, w_max, h_max, u, v, qm, out, last);
-    }
-}
-
-/// Partial-mask arm of [`sample_f32_nearest_clamp_4quads`], leaving skipped quads untouched.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn sample_f32_nearest_clamp_4quads_partial(
-    pixels: &[[f32; 4]],
-    w: usize,
-    w_max: i32,
-    h_max: i32,
-    u: &Lane16,
-    v: &Lane16,
-    qm: u8,
-    out: &mut [Lane16; 4],
-    last: usize,
-) {
-    let xa = ClampNearestAxis::new(w_max);
-    let ya = ClampNearestAxis::new(h_max);
-    let w_row = row_width(w);
-    for q in 0..4 {
-        if qm & (1 << q) == 0 {
-            continue;
-        }
-        let quad = f32_nearest_clamp_quad(pixels, xa, ya, w_row, last, u.0[q], v.0[q]);
-        write_quad_into(out, q, quad);
-    }
-}
-
-/// Nearest F32 quads on a plain wrap: transpose each quad's texels into channel lanes.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sample_f32_nearest_4quads(
-    pixels: &[[f32; 4]],
-    w: usize,
-    rs: TapRule,
-    rt: TapRule,
-    u: &Lane16,
-    v: &Lane16,
-    qm: u8,
-    out: &mut [Lane16; 4],
-) -> bool {
-    let Some(last) = pixels.len().checked_sub(1) else {
-        return false;
-    };
-    let w_row = row_width(w);
-    for q in 0..4 {
-        if qm & (1 << q) == 0 {
-            continue;
-        }
-        let (Some(xs), Some(ys)) = (
-            plain_nearest_taps(rs, u.0[q]),
-            plain_nearest_taps(rt, v.0[q]),
-        ) else {
-            return false;
-        };
-        let quad = f32_nearest_quad_at(pixels, row_offset_taps_w(xs, ys, w_row), last);
-        write_quad_into(out, q, quad);
-    }
-    true
-}
-
-/// Linear F32 quads on a plain wrap: gather each lane's four corners, bilerp and transpose.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sample_f32_linear_4quads(
-    pixels: &[[f32; 4]],
-    w: usize,
-    rs: TapRule,
-    rt: TapRule,
-    u: &Lane16,
-    v: &Lane16,
-    qm: u8,
-    out: &mut [Lane16; 4],
-) -> bool {
-    let Some(last) = pixels.len().checked_sub(1) else {
-        return false;
-    };
-    let w_row = row_width(w);
-    for q in 0..4 {
-        if qm & (1 << q) == 0 {
-            continue;
-        }
-        let (Some(x), Some(y)) = (plain_fast_taps(rs, u.0[q]), plain_fast_taps(rt, v.0[q])) else {
-            return false;
-        };
-        let p00 = row_offset_taps_w(x.0, y.0, w_row);
-        let p10 = row_offset_taps_w(x.1, y.0, w_row);
-        let p01 = row_offset_taps_w(x.0, y.1, w_row);
-        let p11 = row_offset_taps_w(x.1, y.1, w_row);
-        let quad = f32_linear_quad_at(pixels, p00, p10, p01, p11, x.2, y.2, last);
-        write_quad_into(out, q, quad);
-    }
-    true
-}
-
-/// Runtime-indexed filter table so `wasm-opt -O3` keeps both F32 quad kernels outlined.
-pub(super) type F32QuadFn =
-    fn(&[[f32; 4]], usize, TapRule, TapRule, &Lane16, &Lane16, u8, &mut [Lane16; 4]) -> bool;
-
-pub(super) const F32_QUADS: [F32QuadFn; 2] = [sample_f32_nearest_4quads, sample_f32_linear_4quads];
-
-/// Samples one F32 level for every active quad with `filter`; false when the level is not F32
-/// storage or an axis needs the exact scalar wrap. Plain clamp/repeat wraps gather four
-/// texels per lane into a transpose, matching the scalar bilerp bit for bit.
+/// One float level's quads: every active quad goes through the scalar sampler, so each f32
+/// and f16 format stays bit-exact to `sample_level` for any wrap, flip and non-finite UV.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sample_f32_level_4quads(
@@ -655,292 +322,19 @@ pub(super) fn sample_f32_level_4quads(
     out: &mut [Lane16; 4],
 ) -> bool {
     let (w, h) = (level.width, level.height);
-    if w == 0 || h == 0 {
-        return false;
-    }
     let TexelData::F32(data) = &level.data else {
         return false;
     };
-    let pixels = data.as_chunks::<4>().0;
-    let count = (w as usize).saturating_mul(h as usize);
-    // One length check for the whole batch; every tap below is inside `0..count`.
-    if count == 0 || pixels.len() != count {
+    let count = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+    if w == 0 || h == 0 || data.len() < count {
         return false;
     }
-    let v_flipped;
-    let v = if level.y_flipped() {
-        v_flipped = Lane16::splat_f32(1.0).sub(*v);
-        &v_flipped
-    } else {
-        v
-    };
-    if filter == FilterMode::Nearest
-        && state.wrap_s == WrapMode::ClampToEdge
-        && state.wrap_t == WrapMode::ClampToEdge
-    {
-        sample_f32_nearest_clamp_4quads(
-            pixels,
-            w as usize,
-            (w - 1) as i32,
-            (h - 1) as i32,
-            u,
-            v,
-            qm,
-            out,
-        );
-        return true;
-    }
-    let rs = TapRule::from_axis(axis_wrap(w, state.wrap_s));
-    let rt = TapRule::from_axis(axis_wrap(h, state.wrap_t));
-    if !plain_float_rule(rs) || !plain_float_rule(rt) {
-        return false;
-    }
-    #[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
-    if filter == FilterMode::Linear {
-        if let (Some((xr, xb)), Some((yr, yb))) = (
-            plain_axis_wrap(axis_wrap(w, state.wrap_s)),
-            plain_axis_wrap(axis_wrap(h, state.wrap_t)),
-        ) {
-            if sample_f32_linear_plain_4quads(
-                pixels, w as usize, h as usize, xb, yb, xr, yr, u, v, qm, out,
-            ) {
-                return true;
-            }
-        }
-    }
-    let idx = usize::from(filter == FilterMode::Linear);
-    F32_QUADS[idx](pixels, w as usize, rs, rt, u, v, qm, out)
-}
-
-/// Gathers four compact depth texels at tap offsets, clamping to the non-empty slice.
-#[inline(always)]
-pub(super) fn depth_gather(depth: &[f32], taps: Tap4, last: usize) -> Lane4 {
-    Lane4::from_f32s(
-        depth[tap_lane::<0>(taps).min(last)],
-        depth[tap_lane::<1>(taps).min(last)],
-        depth[tap_lane::<2>(taps).min(last)],
-        depth[tap_lane::<3>(taps).min(last)],
-    )
-}
-
-/// Nearest compact-depth quads on a plain wrap, repeating depth into rgb with alpha 1.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sample_depth_nearest_4quads(
-    depth: &[f32],
-    w: usize,
-    rs: TapRule,
-    rt: TapRule,
-    u: &Lane16,
-    v: &Lane16,
-    qm: u8,
-    out: &mut [Lane16; 4],
-) -> bool {
-    let one = Lane4::splat_f32(1.0);
-    let Some(last) = depth.len().checked_sub(1) else {
-        return false;
-    };
-    let w_row = row_width(w);
-    for q in 0..4 {
-        if qm & (1 << q) == 0 {
-            continue;
-        }
-        let (Some(xs), Some(ys)) = (
-            plain_nearest_taps(rs, u.0[q]),
-            plain_nearest_taps(rt, v.0[q]),
-        ) else {
-            return false;
-        };
-        let value = depth_gather(depth, row_offset_taps_w(xs, ys, w_row), last);
-        out[0].0[q] = value;
-        out[1].0[q] = value;
-        out[2].0[q] = value;
-        out[3].0[q] = one;
-    }
+    sample_level_float_quads_into(level, state, filter, u, v, qm, out);
     true
 }
 
-/// Linear compact-depth quads on a plain wrap, matching the scalar bilerp bit for bit.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sample_depth_linear_4quads(
-    depth: &[f32],
-    w: usize,
-    rs: TapRule,
-    rt: TapRule,
-    u: &Lane16,
-    v: &Lane16,
-    qm: u8,
-    out: &mut [Lane16; 4],
-) -> bool {
-    let one = Lane4::splat_f32(1.0);
-    let Some(last) = depth.len().checked_sub(1) else {
-        return false;
-    };
-    let w_row = row_width(w);
-    for q in 0..4 {
-        if qm & (1 << q) == 0 {
-            continue;
-        }
-        let (Some(x), Some(y)) = (plain_fast_taps(rs, u.0[q]), plain_fast_taps(rt, v.0[q])) else {
-            return false;
-        };
-        let d00 = depth_gather(depth, row_offset_taps_w(x.0, y.0, w_row), last);
-        let d10 = depth_gather(depth, row_offset_taps_w(x.1, y.0, w_row), last);
-        let d01 = depth_gather(depth, row_offset_taps_w(x.0, y.1, w_row), last);
-        let d11 = depth_gather(depth, row_offset_taps_w(x.1, y.1, w_row), last);
-        let top = d00.add(d10.sub(d00).mul(x.2));
-        let bot = d01.add(d11.sub(d01).mul(x.2));
-        let value = top.add(bot.sub(top).mul(y.2));
-        out[0].0[q] = value;
-        out[1].0[q] = value;
-        out[2].0[q] = value;
-        out[3].0[q] = one;
-    }
-    true
-}
-
-/// One compact-depth quad's nearest texels on a clamp pair.
-#[inline(always)]
-pub(super) fn depth_nearest_clamp_quad(
-    depth: &[f32],
-    xa: ClampNearestAxis,
-    ya: ClampNearestAxis,
-    w_row: RowWidth,
-    last: usize,
-    uq: Lane4,
-    vq: Lane4,
-) -> Lane4 {
-    let xs = xa.taps(uq);
-    let ys = ya.taps(vq);
-    depth_gather(depth, row_offset_taps_w(xs, ys, w_row), last)
-}
-
-/// Nearest compact-depth quads on a `CLAMP_TO_EDGE` pair, on an already-flipped `v`.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sample_depth_nearest_clamp_4quads(
-    depth: &[f32],
-    w: usize,
-    w_max: i32,
-    h_max: i32,
-    u: &Lane16,
-    v: &Lane16,
-    qm: u8,
-    out: &mut [Lane16; 4],
-) {
-    let Some(last) = depth.len().checked_sub(1) else {
-        return;
-    };
-    if qm == 0xF {
-        let one = Lane4::splat_f32(1.0);
-        let xa = ClampNearestAxis::new(w_max);
-        let ya = ClampNearestAxis::new(h_max);
-        let w_row = row_width(w);
-        for q in 0..4 {
-            let value = depth_nearest_clamp_quad(depth, xa, ya, w_row, last, u.0[q], v.0[q]);
-            out[0].0[q] = value;
-            out[1].0[q] = value;
-            out[2].0[q] = value;
-            out[3].0[q] = one;
-        }
-    } else {
-        sample_depth_nearest_clamp_4quads_partial(depth, w, w_max, h_max, u, v, qm, out, last);
-    }
-}
-
-/// Partial-mask arm of [`sample_depth_nearest_clamp_4quads`], leaving skipped quads untouched.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn sample_depth_nearest_clamp_4quads_partial(
-    depth: &[f32],
-    w: usize,
-    w_max: i32,
-    h_max: i32,
-    u: &Lane16,
-    v: &Lane16,
-    qm: u8,
-    out: &mut [Lane16; 4],
-    last: usize,
-) {
-    let one = Lane4::splat_f32(1.0);
-    let xa = ClampNearestAxis::new(w_max);
-    let ya = ClampNearestAxis::new(h_max);
-    let w_row = row_width(w);
-    for q in 0..4 {
-        if qm & (1 << q) == 0 {
-            continue;
-        }
-        let value = depth_nearest_clamp_quad(depth, xa, ya, w_row, last, u.0[q], v.0[q]);
-        out[0].0[q] = value;
-        out[1].0[q] = value;
-        out[2].0[q] = value;
-        out[3].0[q] = one;
-    }
-}
-
-/// Linear compact-depth quads on a `CLAMP_TO_EDGE` pair, on an already-flipped `v`.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sample_depth_linear_clamp_4quads(
-    depth: &[f32],
-    w: usize,
-    w_max: i32,
-    h_max: i32,
-    u: &Lane16,
-    v: &Lane16,
-    qm: u8,
-    out: &mut [Lane16; 4],
-) {
-    let Some(last) = depth.len().checked_sub(1) else {
-        return;
-    };
-    let one = Lane4::splat_f32(1.0);
-    let w_row = row_width(w);
-    for q in 0..4 {
-        if qm & (1 << q) == 0 {
-            continue;
-        }
-        let uq = u.0[q];
-        let x = clamp_linear_taps(uq, w_max);
-        let y = clamp_linear_taps(v.0[q], h_max);
-        let d00 = depth_gather(depth, row_offset_taps_w(x.0, y.0, w_row), last);
-        let d10 = depth_gather(depth, row_offset_taps_w(x.1, y.0, w_row), last);
-        let top = d00.add(d10.sub(d00).mul(x.2));
-        let d01 = depth_gather(depth, row_offset_taps_w(x.0, y.1, w_row), last);
-        let d11 = depth_gather(depth, row_offset_taps_w(x.1, y.1, w_row), last);
-        let bot = d01.add(d11.sub(d01).mul(x.2));
-        let value = top.add(bot.sub(top).mul(y.2));
-        // The scalar reference lerps the constant alpha, so a NaN fraction stays NaN.
-        let alpha = one.add(one.sub(one).mul(x.2));
-        let alpha = alpha.add(alpha.sub(alpha).mul(y.2));
-        out[0].0[q] = value;
-        out[1].0[q] = value;
-        out[2].0[q] = value;
-        out[3].0[q] = alpha;
-    }
-}
-
-/// Runtime-indexed filter table so `wasm-opt -O3` keeps both depth quad kernels outlined.
-pub(super) type DepthQuadFn =
-    fn(&[f32], usize, TapRule, TapRule, &Lane16, &Lane16, u8, &mut [Lane16; 4]) -> bool;
-
-pub(super) const DEPTH_QUADS: [DepthQuadFn; 2] =
-    [sample_depth_nearest_4quads, sample_depth_linear_4quads];
-
-/// Runtime-indexed filter table for the clamp-specialized depth quad kernels, whose
-/// callers pass `v` already flipped: index is `usize::from(linear)`.
-pub(super) type DepthClampQuadFn =
-    fn(&[f32], usize, i32, i32, &Lane16, &Lane16, u8, &mut [Lane16; 4]);
-
-pub(super) const DEPTH_CLAMP_QUADS: [DepthClampQuadFn; 2] = [
-    sample_depth_nearest_clamp_4quads,
-    sample_depth_linear_clamp_4quads,
-];
-
-/// Samples one compact depth level for every active quad with `filter`; false when the level
-/// is not depth storage or an axis needs the exact scalar wrap. Depth repeats into rgb with
-/// alpha 1, matching `read_texel_fmt` bit for bit.
+/// One depth level's quads: every active quad goes through the scalar sampler, so each
+/// filter, wrap, flip and non-finite UV stays bit-exact to `sample_level`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sample_depth_level_4quads(
@@ -953,186 +347,44 @@ pub(super) fn sample_depth_level_4quads(
     out: &mut [Lane16; 4],
 ) -> bool {
     let (w, h) = (level.width, level.height);
-    if w == 0 || h == 0 {
-        return false;
-    }
     let TexelData::Depth(data) = &level.data else {
         return false;
     };
     let count = (w as usize).saturating_mul(h as usize);
-    if count == 0 || data.len() < count {
+    if w == 0 || h == 0 || data.len() < count {
         return false;
     }
-    let depth = &data[..count];
-    let v_flipped;
-    let v = if level.y_flipped() {
-        v_flipped = Lane16::splat_f32(1.0).sub(*v);
-        &v_flipped
-    } else {
-        v
-    };
-    let idx = usize::from(filter == FilterMode::Linear);
-    if state.wrap_s == WrapMode::ClampToEdge && state.wrap_t == WrapMode::ClampToEdge {
-        DEPTH_CLAMP_QUADS[idx](
-            depth,
-            w as usize,
-            (w - 1) as i32,
-            (h - 1) as i32,
-            u,
-            v,
-            qm,
-            out,
-        );
-        return true;
-    }
-    let rs = TapRule::from_axis(axis_wrap(w, state.wrap_s));
-    let rt = TapRule::from_axis(axis_wrap(h, state.wrap_t));
-    if !plain_float_rule(rs) || !plain_float_rule(rt) {
-        return false;
-    }
-    DEPTH_QUADS[idx](depth, w as usize, rs, rt, u, v, qm, out)
+    sample_level_float_quads_into(level, state, filter, u, v, qm, out);
+    true
 }
 
-/// Bilinear taps for a plain POT repeat/clamp pair with the wrap kinds chosen at runtime,
-/// matching scalar `wrap_coord` bit for bit with separate multiply and subtract.
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(always)]
-fn f32_plain_taps_pair(
-    x_bound: i32,
-    y_bound: i32,
-    x_repeat: bool,
-    y_repeat: bool,
-    u: Lane4,
-    v: Lane4,
-) -> Option<(QuadAxis, QuadAxis)> {
-    let half = Lane4::splat_f32(0.5);
-    let x = u.mul(Lane4::splat_f32((x_bound + 1) as f32)).sub(half);
-    let y = v.mul(Lane4::splat_f32((y_bound + 1) as f32)).sub(half);
-    let (flx, fly) = (x.floor(), y.floor());
-    let limit = Lane4::splat_f32(1e9);
-    if !flx.abs().lt(limit).and(fly.abs().lt(limit)).mask_all() {
-        return None;
-    }
-    let (x0, x1) = pot_axis_plain_bound(flx, x_bound, x_repeat);
-    let (y0, y1) = pot_axis_plain_bound(fly, y_bound, y_repeat);
-    Some(((x0, x1, x.sub(flx)), (y0, y1, y.sub(fly))))
-}
-
-/// Bilinear blend of one pixel's four RGBA texels, within a few ULP of scalar `lerp4`.
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+/// Every active quad of one level through the scalar sampler, keeping quads bit-exact.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn f32_bilerp_lane(
-    pixels: &[[f32; 4]],
-    p00: usize,
-    p10: usize,
-    p01: usize,
-    p11: usize,
-    fx: Lane4,
-    fy: Lane4,
-    last: usize,
-) -> Lane4 {
-    let c00 = f32_texel_at(pixels, p00, last);
-    let c10 = f32_texel_at(pixels, p10, last);
-    let top = c10.sub(c00).mul_add(fx, c00);
-    let c01 = f32_texel_at(pixels, p01, last);
-    let c11 = f32_texel_at(pixels, p11, last);
-    let bot = c11.sub(c01).mul_add(fx, c01);
-    bot.sub(top).mul_add(fy, top)
-}
-
-/// One quad's bilinear F32 color from its resolved axis taps.
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(always)]
-fn f32_plain_quad(
-    pixels: &[[f32; 4]],
-    x: QuadAxis,
-    y: QuadAxis,
-    w_row: RowWidth,
-    last: usize,
-) -> [Lane4; 4] {
-    let (a, b, c, d) = (
-        tap_array(row_offset_taps_w(x.0, y.0, w_row)),
-        tap_array(row_offset_taps_w(x.1, y.0, w_row)),
-        tap_array(row_offset_taps_w(x.0, y.1, w_row)),
-        tap_array(row_offset_taps_w(x.1, y.1, w_row)),
-    );
-    let lanes = core::array::from_fn(|l| {
-        f32_bilerp_lane(
-            pixels,
-            a[l],
-            b[l],
-            c[l],
-            d[l],
-            splat_lane4(x.2, l),
-            splat_lane4(y.2, l),
-            last,
-        )
-    });
-    Lane4::transpose4(lanes)
-}
-
-/// Linear F32 batch for plain POT repeat or clamp wraps; false when a repeat coordinate is
-/// past the exact tap range, letting the caller fall back to the scalar-wrap kernel.
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn sample_f32_linear_general_4quads(
-    pixels: &[[f32; 4]],
-    w: usize,
-    x_bound: i32,
-    y_bound: i32,
-    x_repeat: bool,
-    y_repeat: bool,
+fn sample_level_float_quads_into(
+    level: &MipLevel,
+    state: &SamplerState,
+    filter: FilterMode,
     u: &Lane16,
     v: &Lane16,
     qm: u8,
     out: &mut [Lane16; 4],
-) -> bool {
-    let Some(last) = pixels.len().checked_sub(1) else {
-        return false;
-    };
-    let w_row = row_width(w);
+) {
     for q in 0..4 {
         if qm & (1 << q) == 0 {
             continue;
         }
-        let Some((x, y)) =
-            f32_plain_taps_pair(x_bound, y_bound, x_repeat, y_repeat, u.0[q], v.0[q])
-        else {
-            return false;
-        };
-        write_quad_into(out, q, f32_plain_quad(pixels, x, y, w_row, last));
+        sample_level_float_quad_into(
+            level,
+            &u.0[q].to_f32s(),
+            &v.0[q].to_f32s(),
+            filter,
+            state.wrap_s,
+            state.wrap_t,
+            out,
+            q,
+        );
     }
-    true
-}
-
-/// Linear F32 batch for plain POT repeat or clamp wraps, with the wrap kinds passed at
-/// runtime; false when the level length does not match or a coordinate is past the exact
-/// tap range, letting the caller fall back to the scalar-wrap kernel.
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn sample_f32_linear_plain_4quads(
-    pixels: &[[f32; 4]],
-    w: usize,
-    h: usize,
-    x_bound: i32,
-    y_bound: i32,
-    x_repeat: bool,
-    y_repeat: bool,
-    u: &Lane16,
-    v: &Lane16,
-    qm: u8,
-    out: &mut [Lane16; 4],
-) -> bool {
-    let count = w.saturating_mul(h);
-    if count == 0 || pixels.len() != count {
-        return false;
-    }
-    sample_f32_linear_general_4quads(
-        pixels, w, x_bound, y_bound, x_repeat, y_repeat, u, v, qm, out,
-    )
 }
 
 #[cfg(test)]

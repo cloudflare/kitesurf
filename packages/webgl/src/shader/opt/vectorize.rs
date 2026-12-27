@@ -6,31 +6,128 @@
 
 use super::*;
 
+/// True when `s0..s0 + n` never overlaps the destination range `d0..d0 + n` of a vector op.
+fn range_ok(d0: u16, s0: u16, n: u16) -> bool {
+    s0 >= d0 || s0.checked_add(n).is_some_and(|end| end <= d0)
+}
+
+/// True when scalar `s` is not a lane the vector op overwrites before reading it.
+fn scalar_ok(d0: u16, s: u16, n: u16) -> bool {
+    s < d0 || s >= d0 + n - 1
+}
+
+/// The register `get` reads from `run[0]`, when every later lane reads the next register.
+fn lane_seq(run: &[Op], get: impl Fn(Op) -> Option<u16>) -> Option<u16> {
+    let base = get(run[0])?;
+    for (i, &op) in run.iter().enumerate().skip(1) {
+        if get(op)? != base.checked_add(i as u16)? {
+            return None;
+        }
+    }
+    Some(base)
+}
+
+/// The register `get` reads from every lane of `run`, when they all agree.
+fn lane_same(run: &[Op], get: impl Fn(Op) -> Option<u16>) -> Option<u16> {
+    let base = get(run[0])?;
+    run[1..]
+        .iter()
+        .all(|&op| get(op) == Some(base))
+        .then_some(base)
+}
+
+/// `(dst, a, b, c)` of a `MulAdd`/`MaskedMulAdd` lane, when it has the requested form.
+fn muladd_parts(op: Op, masked: bool) -> Option<(u16, u16, u16, u16)> {
+    match op {
+        Op::MulAdd { dst, a, b, c } if !masked => Some((dst, a, b, c)),
+        Op::MaskedMulAdd { dst, a, b, c } if masked => Some((dst, a, b, c)),
+        _ => None,
+    }
+}
+
+/// The `lane` register of every lane of a `MulAdd`/`MaskedMulAdd` run.
+fn muladd_seq(run: &[Op], masked: bool, lane: fn((u16, u16, u16, u16)) -> u16) -> Option<u16> {
+    lane_seq(run, |op| muladd_parts(op, masked).map(lane))
+}
+
+/// The `lane` register shared by every lane of a `MulAdd`/`MaskedMulAdd` run.
+fn muladd_same(run: &[Op], masked: bool, lane: fn((u16, u16, u16, u16)) -> u16) -> Option<u16> {
+    lane_same(run, |op| muladd_parts(op, masked).map(lane))
+}
+
+/// `VecBinS` for lanes `a * s` when the operand range and the scalar lane are both safe.
+fn bin_scalar(
+    op: VecBinOp,
+    count: u8,
+    dst: u16,
+    n: u16,
+    a: Option<u16>,
+    s: Option<u16>,
+) -> Option<Op> {
+    let (a, s) = (a?, s?);
+    (range_ok(dst, a, n) && scalar_ok(dst, s, n)).then_some(Op::VecBinS {
+        op,
+        count,
+        dst,
+        a,
+        s,
+    })
+}
+
+/// Packs a run of one scalar binary opcode into its `VecBin` or `VecBinS` form.
+fn vectorize_bin_run(run: &[Op], count: u8, n: u16, kind: VecBinOp) -> Option<Op> {
+    let dst = lane_seq(run, |op| bin_parts(op).filter(|p| p.0 == kind).map(|p| p.1))?;
+    let a_seq = lane_seq(run, |op| bin_parts(op).filter(|p| p.0 == kind).map(|p| p.2));
+    let b_seq = lane_seq(run, |op| bin_parts(op).filter(|p| p.0 == kind).map(|p| p.3));
+    let a_same = lane_same(run, |op| bin_parts(op).filter(|p| p.0 == kind).map(|p| p.2));
+    let b_same = lane_same(run, |op| bin_parts(op).filter(|p| p.0 == kind).map(|p| p.3));
+    if let (Some(a), Some(b)) = (a_seq, b_seq) {
+        if range_ok(dst, a, n) && range_ok(dst, b, n) {
+            return Some(Op::VecBin {
+                op: kind,
+                count,
+                dst,
+                a,
+                b,
+            });
+        }
+    }
+    // `step(edge, x)` is not commutative: the edge operand always stays first.
+    if kind == VecBinOp::Step {
+        return bin_scalar(kind, count, dst, n, a_seq, b_same)
+            .or_else(|| bin_scalar(VecBinOp::StepR, count, dst, n, b_seq, a_same));
+    }
+    if let Some(op) = bin_scalar(kind, count, dst, n, a_seq, b_same) {
+        return Some(op);
+    }
+    let commutative = matches!(
+        kind,
+        VecBinOp::Add | VecBinOp::Mul | VecBinOp::Min | VecBinOp::Max
+    );
+    if commutative {
+        if let Some(op) = bin_scalar(kind, count, dst, n, b_seq, a_same) {
+            return Some(op);
+        }
+    }
+    // Non-commutative `Sub`/`Div` with the shared scalar on the left still pack:
+    // `s - x` is `VecBinS::SubR { a: x, s }` and `s / x` is `DivR`.
+    let reversed = match kind {
+        VecBinOp::Sub => Some(VecBinOp::SubR),
+        VecBinOp::Div => Some(VecBinOp::DivR),
+        _ => None,
+    };
+    bin_scalar(reversed?, count, dst, n, b_seq, a_same)
+}
+
 /// Coalesces a run of `n` (2..=4) consecutive identical scalar ops over contiguous registers
 /// into one `Vec*` op. Lanes execute in ascending order, so a source range aliasing an earlier
 /// lane's destination is refused.
 pub(super) fn try_vectorize(run: &[Op]) -> Option<Op> {
     let n = run.len() as u16;
     let count = run.len() as u8;
-    let scalar_ok = |d0: u16, s: u16| s < d0 || s >= d0 + n - 1;
-    let range_ok = |d0: u16, s0: u16| s0 >= d0 || s0 + n <= d0;
-    let is_seq = |get: &dyn Fn(Op) -> Option<u16>| -> Option<u16> {
-        let base = get(run[0])?;
-        for (i, &op) in run.iter().enumerate().skip(1) {
-            if get(op)? != base.checked_add(i as u16)? {
-                return None;
-            }
-        }
-        Some(base)
-    };
-    let is_same = |get: &dyn Fn(Op) -> Option<u16>| -> Option<u16> {
-        let base = get(run[0])?;
-        if run[1..].iter().all(|&op| get(op) == Some(base)) {
-            Some(base)
-        } else {
-            None
-        }
-    };
+    let range_ok = |d0: u16, s0: u16| range_ok(d0, s0, n);
+    let is_seq = |get: &dyn Fn(Op) -> Option<u16>| lane_seq(run, get);
+    let is_same = |get: &dyn Fn(Op) -> Option<u16>| lane_same(run, get);
 
     match run[0] {
         Op::Mov { .. } => {
@@ -92,128 +189,17 @@ pub(super) fn try_vectorize(run: &[Op]) -> Option<Op> {
         Op::MaskedMulAdd { .. } => vectorize_fmadd(run, count, n, true),
         _ => {
             if let Some((kind, _, _, _)) = bin_parts(run[0]) {
-                let dst = is_seq(&|op| bin_parts(op).filter(|p| p.0 == kind).map(|p| p.1))?;
-                let a_seq = is_seq(&|op| bin_parts(op).filter(|p| p.0 == kind).map(|p| p.2));
-                let b_seq = is_seq(&|op| bin_parts(op).filter(|p| p.0 == kind).map(|p| p.3));
-                let a_same = is_same(&|op| bin_parts(op).filter(|p| p.0 == kind).map(|p| p.2));
-                let b_same = is_same(&|op| bin_parts(op).filter(|p| p.0 == kind).map(|p| p.3));
-                // `step(edge, x)` is not commutative: the edge operand always stays first.
-                if kind == VecBinOp::Step {
-                    if let (Some(edge), Some(x)) = (a_seq, b_seq) {
-                        if range_ok(dst, edge) && range_ok(dst, x) {
-                            return Some(Op::VecBin {
-                                op: kind,
-                                count,
-                                dst,
-                                a: edge,
-                                b: x,
-                            });
-                        }
-                    }
-                    if let (Some(edge), Some(x)) = (a_seq, b_same) {
-                        if range_ok(dst, edge) && scalar_ok(dst, x) {
-                            return Some(Op::VecBinS {
-                                op: kind,
-                                count,
-                                dst,
-                                a: edge,
-                                s: x,
-                            });
-                        }
-                    }
-                    if let (Some(x), Some(edge)) = (b_seq, a_same) {
-                        if range_ok(dst, x) && scalar_ok(dst, edge) {
-                            return Some(Op::VecBinS {
-                                op: VecBinOp::StepR,
-                                count,
-                                dst,
-                                a: x,
-                                s: edge,
-                            });
-                        }
-                    }
-                    return None;
-                }
-                if let (Some(a), Some(b)) = (a_seq, b_seq) {
-                    if range_ok(dst, a) && range_ok(dst, b) {
-                        return Some(Op::VecBin {
-                            op: kind,
-                            count,
-                            dst,
-                            a,
-                            b,
-                        });
-                    }
-                }
-                if let (Some(a), Some(s)) = (
-                    a_seq,
-                    is_same(&|op| bin_parts(op).filter(|p| p.0 == kind).map(|p| p.3)),
-                ) {
-                    if range_ok(dst, a) && scalar_ok(dst, s) {
-                        return Some(Op::VecBinS {
-                            op: kind,
-                            count,
-                            dst,
-                            a,
-                            s,
-                        });
-                    }
-                }
-                let commutative = matches!(
-                    kind,
-                    VecBinOp::Add | VecBinOp::Mul | VecBinOp::Min | VecBinOp::Max
-                );
-                if commutative {
-                    if let (Some(a), Some(s)) = (
-                        b_seq,
-                        is_same(&|op| bin_parts(op).filter(|p| p.0 == kind).map(|p| p.2)),
-                    ) {
-                        if range_ok(dst, a) && scalar_ok(dst, s) {
-                            return Some(Op::VecBinS {
-                                op: kind,
-                                count,
-                                dst,
-                                a,
-                                s,
-                            });
-                        }
-                    }
-                }
-                // Non-commutative `Sub`/`Div` with the shared scalar on the left still pack:
-                // `s - x` is `VecBinS::SubR { a: x, s }` and `s / x` is `DivR`.
-                let reversed = match kind {
-                    VecBinOp::Sub => Some(VecBinOp::SubR),
-                    VecBinOp::Div => Some(VecBinOp::DivR),
-                    _ => None,
-                };
-                if let (Some(op), Some(x), Some(s)) = (
-                    reversed,
-                    b_seq,
-                    is_same(&|op| bin_parts(op).filter(|p| p.0 == kind).map(|p| p.2)),
-                ) {
-                    if range_ok(dst, x) && scalar_ok(dst, s) {
-                        return Some(Op::VecBinS {
-                            op,
-                            count,
-                            dst,
-                            a: x,
-                            s,
-                        });
-                    }
-                }
-                return None;
+                return vectorize_bin_run(run, count, n, kind);
             }
-            if let Some((kind, _, _)) = un_parts(run[0]) {
-                let dst = is_seq(&|op| un_parts(op).filter(|p| p.0 == kind).map(|p| p.1))?;
-                let src = is_seq(&|op| un_parts(op).filter(|p| p.0 == kind).map(|p| p.2))?;
-                return range_ok(dst, src).then_some(Op::VecUn {
-                    op: kind,
-                    count,
-                    dst,
-                    src,
-                });
-            }
-            None
+            let (kind, _, _) = un_parts(run[0])?;
+            let dst = is_seq(&|op| un_parts(op).filter(|p| p.0 == kind).map(|p| p.1))?;
+            let src = is_seq(&|op| un_parts(op).filter(|p| p.0 == kind).map(|p| p.2))?;
+            range_ok(dst, src).then_some(Op::VecUn {
+                op: kind,
+                count,
+                dst,
+                src,
+            })
         }
     }
 }
@@ -221,42 +207,22 @@ pub(super) fn try_vectorize(run: &[Op]) -> Option<Op> {
 /// Coalesces a `MulAdd`/`MaskedMulAdd` run into `VecFmaddS`/`VecMaskedFmaddS` when one factor is
 /// a contiguous range and the other is one shared scalar.
 pub(super) fn vectorize_fmadd(run: &[Op], count: u8, n: u16, masked: bool) -> Option<Op> {
-    let scalar_ok = |d0: u16, s: u16| s < d0 || s >= d0 + n - 1;
-    let range_ok = |d0: u16, s0: u16| s0 >= d0 || s0 + n <= d0;
-    let parts = |op: Op| -> Option<(u16, u16, u16, u16)> {
-        match op {
-            Op::MulAdd { dst, a, b, c } if !masked => Some((dst, a, b, c)),
-            Op::MaskedMulAdd { dst, a, b, c } if masked => Some((dst, a, b, c)),
-            _ => None,
-        }
-    };
-    let seq = |get: &dyn Fn((u16, u16, u16, u16)) -> u16| -> Option<u16> {
-        let base = get(parts(run[0])?);
-        for (i, &op) in run.iter().enumerate().skip(1) {
-            if get(parts(op)?) != base.checked_add(i as u16)? {
-                return None;
-            }
-        }
-        Some(base)
-    };
-    let same = |get: &dyn Fn((u16, u16, u16, u16)) -> u16| -> Option<u16> {
-        let base = get(parts(run[0])?);
-        if run[1..].iter().all(|&op| parts(op).map(get) == Some(base)) {
-            Some(base)
-        } else {
-            None
-        }
-    };
-    let dst = seq(&|p| p.0)?;
-    let c = seq(&|p| p.3)?;
-    if !range_ok(dst, c) {
+    let dst = muladd_seq(run, masked, |p| p.0)?;
+    let c = muladd_seq(run, masked, |p| p.3)?;
+    if !range_ok(dst, c, n) {
         return None;
     }
-    let (a, s) = match (seq(&|p| p.1), same(&|p| p.2)) {
+    let (a, s) = match (
+        muladd_seq(run, masked, |p| p.1),
+        muladd_same(run, masked, |p| p.2),
+    ) {
         (Some(a), Some(s)) => (a, s),
-        _ => (seq(&|p| p.2)?, same(&|p| p.1)?),
+        _ => (
+            muladd_seq(run, masked, |p| p.2)?,
+            muladd_same(run, masked, |p| p.1)?,
+        ),
     };
-    if !range_ok(dst, a) || !scalar_ok(dst, s) {
+    if !range_ok(dst, a, n) || !scalar_ok(dst, s, n) {
         return None;
     }
     Some(if masked {
@@ -280,27 +246,11 @@ pub(super) fn vectorize_fmadd(run: &[Op], count: u8, n: u16, masked: bool) -> Op
 
 /// Coalesces a `MulAdd` run whose two factors are both contiguous ranges into `VecFmadd`.
 pub(super) fn vectorize_fmadd_vec(run: &[Op], count: u8, n: u16) -> Option<Op> {
-    let range_ok = |d0: u16, s0: u16| s0 >= d0 || s0.checked_add(n).is_some_and(|end| end <= d0);
-    let parts = |op: Op| -> Option<(u16, u16, u16, u16)> {
-        match op {
-            Op::MulAdd { dst, a, b, c } => Some((dst, a, b, c)),
-            _ => None,
-        }
-    };
-    let seq = |get: &dyn Fn((u16, u16, u16, u16)) -> u16| -> Option<u16> {
-        let base = get(parts(run[0])?);
-        for (i, &op) in run.iter().enumerate().skip(1) {
-            if get(parts(op)?) != base.checked_add(i as u16)? {
-                return None;
-            }
-        }
-        Some(base)
-    };
-    let dst = seq(&|p| p.0)?;
-    let a = seq(&|p| p.1)?;
-    let b = seq(&|p| p.2)?;
-    let c = seq(&|p| p.3)?;
-    if !range_ok(dst, a) || !range_ok(dst, b) || !range_ok(dst, c) {
+    let dst = muladd_seq(run, false, |p| p.0)?;
+    let a = muladd_seq(run, false, |p| p.1)?;
+    let b = muladd_seq(run, false, |p| p.2)?;
+    let c = muladd_seq(run, false, |p| p.3)?;
+    if !range_ok(dst, a, n) || !range_ok(dst, b, n) || !range_ok(dst, c, n) {
         return None;
     }
     Some(Op::VecFmadd {
@@ -316,80 +266,56 @@ pub(super) fn vectorize_fmadd_vec(run: &[Op], count: u8, n: u16) -> Option<Op> {
 /// into `VecBinS{Mul}` + `VecBinS{Add}`: the VM's `VecFmaddS` reads a contiguous addend range,
 /// not a splat, so a shared `c` needs the two-op form. Both ops write `dst`, so no register grows.
 pub(super) fn vectorize_shared_mul_add(run: &[Op], count: u8, n: u16) -> Option<[Op; 2]> {
-    let scalar_ok = |d0: u16, s: u16| s < d0 || s >= d0 + n - 1;
-    let range_ok = |d0: u16, s0: u16| s0 >= d0 || s0.checked_add(n).is_some_and(|end| end <= d0);
-    let parts = |op: Op| -> Option<(u16, u16, u16, u16)> {
-        match op {
-            Op::MulAdd { dst, a, b, c } => Some((dst, a, b, c)),
-            _ => None,
-        }
-    };
-    let seq = |get: &dyn Fn((u16, u16, u16, u16)) -> u16| -> Option<u16> {
-        let base = get(parts(run[0])?);
-        for (i, &op) in run.iter().enumerate().skip(1) {
-            if get(parts(op)?) != base.checked_add(i as u16)? {
-                return None;
-            }
-        }
-        Some(base)
-    };
-    let same = |get: &dyn Fn((u16, u16, u16, u16)) -> u16| -> Option<u16> {
-        let base = get(parts(run[0])?);
-        if run[1..].iter().all(|&op| parts(op).map(get) == Some(base)) {
-            Some(base)
-        } else {
-            None
-        }
-    };
-    let dst = seq(&|p| p.0)?;
-    let c = same(&|p| p.3)?;
-    if !scalar_ok(dst, c) {
+    let dst = muladd_seq(run, false, |p| p.0)?;
+    let c = muladd_same(run, false, |p| p.3)?;
+    if !scalar_ok(dst, c, n) {
         return None;
     }
-    if let (Some(a), Some(b)) = (seq(&|p| p.1), seq(&|p| p.2)) {
-        if count < 3 || !range_ok(dst, a) || !range_ok(dst, b) {
+    let add = Op::VecBinS {
+        op: VecBinOp::Add,
+        count,
+        dst,
+        a: dst,
+        s: c,
+    };
+    let (a_vec, b_vec) = (
+        muladd_seq(run, false, |p| p.1),
+        muladd_seq(run, false, |p| p.2),
+    );
+    if let (Some(a), Some(b)) = (a_vec, b_vec) {
+        if count < 3 || !range_ok(dst, a, n) || !range_ok(dst, b, n) {
             return None;
         }
-        return Some([
-            Op::VecBin {
-                op: VecBinOp::Mul,
-                count,
-                dst,
-                a,
-                b,
-            },
-            Op::VecBinS {
-                op: VecBinOp::Add,
-                count,
-                dst,
-                a: dst,
-                s: c,
-            },
-        ]);
-    }
-    let (a, s) = match (seq(&|p| p.1), same(&|p| p.2)) {
-        (Some(a), Some(s)) => (a, s),
-        _ => (seq(&|p| p.2)?, same(&|p| p.1)?),
-    };
-    if !range_ok(dst, a) || !scalar_ok(dst, s) {
-        return None;
-    }
-    Some([
-        Op::VecBinS {
+        let mul = Op::VecBin {
             op: VecBinOp::Mul,
             count,
             dst,
             a,
-            s,
-        },
-        Op::VecBinS {
-            op: VecBinOp::Add,
-            count,
-            dst,
-            a: dst,
-            s: c,
-        },
-    ])
+            b,
+        };
+        return Some([mul, add]);
+    }
+    let (a, s) = match (
+        muladd_seq(run, false, |p| p.1),
+        muladd_same(run, false, |p| p.2),
+    ) {
+        (Some(a), Some(s)) => (a, s),
+        _ => (
+            muladd_seq(run, false, |p| p.2)?,
+            muladd_same(run, false, |p| p.1)?,
+        ),
+    };
+    if !range_ok(dst, a, n) || !scalar_ok(dst, s, n) {
+        return None;
+    }
+    let mul = Op::VecBinS {
+        op: VecBinOp::Mul,
+        count,
+        dst,
+        a,
+        s,
+    };
+    Some([mul, add])
 }
 
 pub(super) fn ranges_overlap(a: u16, b: u16, n: u16) -> bool {
@@ -412,11 +338,7 @@ pub(super) fn value_dead_after(
         return false;
     };
     let end = u32::from(base) + u32::from(count);
-    let full = if count >= 32 {
-        u32::MAX
-    } else {
-        (1u32 << count) - 1
-    };
+    let full = lane_mask(count);
     let stop = (from + 1 + MAX_LOCAL_SCAN).min(ops.len());
     let mut dead = 0u32;
     let mut reads = Vec::new();
@@ -452,23 +374,22 @@ pub(super) fn value_dead_after(
 /// Fuses `tmp = a * s` followed by `dst = tmp - c` into `VecFmsubS`, which computes exactly
 /// `a * s - c`.
 pub(super) fn try_fuse_fmsub(first: Op, second: Op) -> Option<Op> {
-    let Op::VecBinS {
-        op: VecBinOp::Mul,
-        count,
-        dst: tmp,
-        a,
-        s,
-    } = first
-    else {
-        return None;
-    };
-    let Op::VecBin {
-        op: VecBinOp::Sub,
-        count: count2,
-        dst,
-        a: tmp2,
-        b: c,
-    } = second
+    let (
+        Op::VecBinS {
+            op: VecBinOp::Mul,
+            count,
+            dst: tmp,
+            a,
+            s,
+        },
+        Op::VecBin {
+            op: VecBinOp::Sub,
+            count: count2,
+            dst,
+            a: tmp2,
+            b: c,
+        },
+    ) = (first, second)
     else {
         return None;
     };
@@ -476,8 +397,7 @@ pub(super) fn try_fuse_fmsub(first: Op, second: Op) -> Option<Op> {
     if count != count2 || tmp != tmp2 || ranges_overlap(c, tmp, n) {
         return None;
     }
-    let range_ok = |d0: u16, s0: u16| s0 >= d0 || s0.checked_add(n).is_some_and(|end| end <= d0);
-    if !range_ok(dst, a) || !range_ok(dst, c) {
+    if !range_ok(dst, a, n) || !range_ok(dst, c, n) {
         return None;
     }
     Some(Op::VecFmsubS {
@@ -493,23 +413,22 @@ pub(super) fn try_fuse_fmsub(first: Op, second: Op) -> Option<Op> {
 /// reversed subtract needs `VecFmaddS` over `-s`: `a * -s + x`. Negation is exact and IEEE
 /// subtraction is addition of the negated operand, so that is bit-identical to `x - a * s`.
 pub(super) fn try_fuse_fmadd_rev(first: Op, second: Op) -> Option<Op> {
-    let Op::VecBinS {
-        op: VecBinOp::Mul,
-        count,
-        dst: tmp,
-        a,
-        s,
-    } = first
-    else {
-        return None;
-    };
-    let Op::VecBin {
-        op: VecBinOp::Sub,
-        count: count2,
-        dst,
-        a: x,
-        b: tmp2,
-    } = second
+    let (
+        Op::VecBinS {
+            op: VecBinOp::Mul,
+            count,
+            dst: tmp,
+            a,
+            s,
+        },
+        Op::VecBin {
+            op: VecBinOp::Sub,
+            count: count2,
+            dst,
+            a: x,
+            b: tmp2,
+        },
+    ) = (first, second)
     else {
         return None;
     };
@@ -517,8 +436,7 @@ pub(super) fn try_fuse_fmadd_rev(first: Op, second: Op) -> Option<Op> {
     if count != count2 || tmp != tmp2 {
         return None;
     }
-    let range_ok = |d0: u16, s0: u16| s0 >= d0 || s0.checked_add(n).is_some_and(|end| end <= d0);
-    if !range_ok(dst, a) || !range_ok(dst, x) {
+    if !range_ok(dst, a, n) || !range_ok(dst, x, n) {
         return None;
     }
     Some(Op::VecFmaddS {
@@ -565,6 +483,27 @@ impl FmsubSite {
                 c,
             }
         }
+    }
+}
+
+/// The `(count, dst, a, s, c, reversed)` of a fused `VecFmsubS`/`VecFmaddS`.
+fn fmsub_lanes(op: Op) -> Option<(u8, u16, u16, u16, u16, bool)> {
+    match op {
+        Op::VecFmsubS {
+            count,
+            dst,
+            a,
+            s,
+            c,
+        } => Some((count, dst, a, s, c, false)),
+        Op::VecFmaddS {
+            count,
+            dst,
+            a,
+            s,
+            c,
+        } => Some((count, dst, a, s, c, true)),
+        _ => None,
     }
 }
 
@@ -616,23 +555,8 @@ pub(super) fn fmsub_partner(
         } else {
             None
         };
-        let Some(fused) = fused else { continue };
-        let (count, dst, a, s, other, reversed) = match fused {
-            Op::VecFmsubS {
-                count,
-                dst,
-                a,
-                s,
-                c,
-            } => (count, dst, a, s, c, false),
-            Op::VecFmaddS {
-                count,
-                dst,
-                a,
-                s,
-                c,
-            } => (count, dst, a, s, c, true),
-            _ => continue,
+        let Some((count, dst, a, s, other, reversed)) = fused.and_then(fmsub_lanes) else {
+            continue;
         };
         // The fused op reads `a` and `s` at the subtract, so neither may change in between; the
         // other subtract operand is read at the same index in both forms.
@@ -737,7 +661,7 @@ pub(super) fn fuse_vec_fmsub(shader: &mut CompiledShader) {
         }
     }
     if scaled && subtracted {
-        fuse_vec_fmsub_sites(shader);
+        vec_fmsub_sites(shader);
     }
     if scalar_sub {
         fuse_scalar_fmsub_sites(shader);
@@ -747,32 +671,9 @@ pub(super) fn fuse_vec_fmsub(shader: &mut CompiledShader) {
     }
 }
 
-/// Fuses a `VecBinS` multiply with a later subtract in the same block, dropping the multiply and
-/// writing the result where the subtract was.
+/// Rewrites every `VecFmsubS` site in `shader.ops`.
 #[inline(never)]
-pub(super) fn fuse_vec_fmsub_sites(shader: &mut CompiledShader) {
-    if shader.ops.len() < 2 {
-        return;
-    }
-    let mut scaled = false;
-    let mut subtracted = false;
-    for op in &shader.ops {
-        match op {
-            Op::VecBinS {
-                op: VecBinOp::Mul, ..
-            } => scaled = true,
-            Op::VecBin {
-                op: VecBinOp::Sub, ..
-            } => subtracted = true,
-            _ => {}
-        }
-        if scaled && subtracted {
-            break;
-        }
-    }
-    if !scaled || !subtracted {
-        return;
-    }
+fn vec_fmsub_sites(shader: &mut CompiledShader) {
     let blocks = block_ids(&shader.ops);
     let reads = count_reads(&shader.ops, shader.num_regs);
     let mut sites: Vec<FmsubSite> = Vec::new();
@@ -794,23 +695,11 @@ pub(super) fn fuse_vec_fmsub_sites(shader: &mut CompiledShader) {
     let mut negated: Vec<(u16, u16)> = Vec::new();
     let mut keep = vec![true; sites.len()];
     for (k, site) in sites.iter().enumerate() {
-        if !site.reversed {
-            continue;
-        }
-        if negated.iter().any(|&(from, _)| from == site.s) {
-            continue;
-        }
-        match negate_scalar(shader, site.s) {
-            Some(to) => negated.push((site.s, to)),
-            None => keep[k] = false,
+        if site.reversed && cached_negate(shader, site.s, &mut negated).is_none() {
+            keep[k] = false;
         }
     }
-    let negated_of = |s: u16| {
-        negated
-            .iter()
-            .find(|&&(from, _)| from == s)
-            .map(|&(_, to)| to)
-    };
+    let negated_of = |s: u16| cached_negate_lookup(&negated, s);
     let mut out = Vec::with_capacity(shader.ops.len());
     let mut remap = vec![0u32; shader.ops.len() + 1];
     let mut next = 0usize;
@@ -862,18 +751,33 @@ pub(super) struct NegPlan {
     pub(super) uses: Vec<NegUse>,
 }
 
+/// The `(dst, kind, other)` of a scalar use that can absorb a negated operand `t`.
+fn neg_use_of(op: Op, t: u16) -> Option<(u16, NegUseKind, u16)> {
+    let (dst, a, b, kind, swap_ok) = match op {
+        Op::Add { dst, a, b } => (dst, a, b, NegUseKind::Add, true),
+        Op::Sub { dst, a, b } => (dst, a, b, NegUseKind::Sub, false),
+        Op::Mul { dst, a, b } => (dst, a, b, NegUseKind::Mul, true),
+        Op::Div { dst, a, b } => (dst, a, b, NegUseKind::Div, false),
+        _ => return None,
+    };
+    if b == t && a != t {
+        return Some((dst, kind, a));
+    }
+    if swap_ok && a == t && b != t {
+        return Some((dst, kind, b));
+    }
+    None
+}
+
 /// Folds a scalar `Neg` into every local use that can absorb it: `x + (-s)` becomes `x - s`,
 /// `x - (-s)` becomes `x + s`, `(-s) * c` becomes `s * (-c)` and `c / (-s)` becomes `(-c) / s`.
 #[inline(never)]
 pub(super) fn fuse_neg_uses(shader: &mut CompiledShader) {
     let has_adjacent_use = shader.ops.windows(2).any(|w| match (w[0], w[1]) {
-        (
-            Op::Neg { dst, .. },
-            Op::Add { a, b, .. }
-            | Op::Sub { a, b, .. }
-            | Op::Mul { a, b, .. }
-            | Op::Div { a, b, .. },
-        ) => a == dst || b == dst,
+        (Op::Neg { dst, .. }, Op::Add { a, b, .. })
+        | (Op::Neg { dst, .. }, Op::Sub { a, b, .. })
+        | (Op::Neg { dst, .. }, Op::Mul { a, b, .. })
+        | (Op::Neg { dst, .. }, Op::Div { a, b, .. }) => a == dst || b == dst,
         _ => false,
     });
     if !has_adjacent_use {
@@ -908,27 +812,15 @@ pub(super) fn fuse_neg_uses(shader: &mut CompiledShader) {
             op.collect_reads(&mut reads);
             let reads_t = reads.iter().filter(|&&r| r == t).count();
             if reads_t > 0 {
-                if src_written || claimed[k] {
-                    ok = false;
-                    break;
-                }
-                let replacement = match *op {
-                    Op::Add { dst, a, b } if a == t && b != t => Some((dst, NegUseKind::Add, b)),
-                    Op::Add { dst, a, b } if b == t && a != t => Some((dst, NegUseKind::Add, a)),
-                    Op::Sub { dst, a, b } if b == t && a != t => Some((dst, NegUseKind::Sub, a)),
-                    Op::Mul { dst, a, b } if a == t && b != t => Some((dst, NegUseKind::Mul, b)),
-                    Op::Mul { dst, a, b } if b == t && a != t => Some((dst, NegUseKind::Mul, a)),
-                    Op::Div { dst, a, b } if b == t && a != t => Some((dst, NegUseKind::Div, a)),
-                    _ => None,
+                let parsed = if src_written || claimed[k] || reads_t != 1 {
+                    None
+                } else {
+                    neg_use_of(*op, t)
                 };
-                let Some((dst, kind, other)) = replacement else {
+                let Some((dst, kind, other)) = parsed else {
                     ok = false;
                     break;
                 };
-                if reads_t != 1 {
-                    ok = false;
-                    break;
-                }
                 uses.push(NegUse {
                     at: k,
                     dst,
@@ -980,26 +872,23 @@ pub(super) fn fuse_neg_uses(shader: &mut CompiledShader) {
                     a: use_op.other,
                     b: plan.src,
                 },
-                NegUseKind::Mul => {
-                    let Some(neg_other) = cached_negate(shader, use_op.other, &mut negated) else {
+                NegUseKind::Mul | NegUseKind::Div => {
+                    let Some(n) = cached_negate(shader, use_op.other, &mut negated) else {
                         ok = false;
                         break;
                     };
-                    Op::Mul {
-                        dst: use_op.dst,
-                        a: plan.src,
-                        b: neg_other,
-                    }
-                }
-                NegUseKind::Div => {
-                    let Some(neg_other) = cached_negate(shader, use_op.other, &mut negated) else {
-                        ok = false;
-                        break;
-                    };
-                    Op::Div {
-                        dst: use_op.dst,
-                        a: neg_other,
-                        b: plan.src,
+                    if matches!(use_op.kind, NegUseKind::Mul) {
+                        Op::Mul {
+                            dst: use_op.dst,
+                            a: plan.src,
+                            b: n,
+                        }
+                    } else {
+                        Op::Div {
+                            dst: use_op.dst,
+                            a: n,
+                            b: plan.src,
+                        }
                     }
                 }
             };
@@ -1028,12 +917,20 @@ pub(super) fn cached_negate(
     s: u16,
     cache: &mut Vec<(u16, u16)>,
 ) -> Option<u16> {
-    if let Some(&(_, to)) = cache.iter().find(|&&(from, _)| from == s) {
+    if let Some(to) = cached_negate_lookup(cache, s) {
         return Some(to);
     }
     let to = negate_scalar(shader, s)?;
     cache.push((s, to));
     Some(to)
+}
+
+/// The negation of `s` this pass already created, if any.
+fn cached_negate_lookup(cache: &[(u16, u16)], s: u16) -> Option<u16> {
+    cache
+        .iter()
+        .find(|&&(from, _)| from == s)
+        .map(|&(_, to)| to)
 }
 
 pub(super) enum ScalarFmsubKind {
@@ -1072,21 +969,23 @@ pub(super) fn scalar_fmsub_at(
         }
     }
     if y == tmp && x != tmp {
+        let kind = ScalarFmsubKind::SubTmpFrom { x };
         return Some(RawScalarFmsub {
             at: i,
             dst,
             a,
             b,
-            kind: ScalarFmsubKind::SubTmpFrom { x },
+            kind,
         });
     }
     if x == tmp && y != tmp {
+        let kind = ScalarFmsubKind::TmpMinus { y };
         return Some(RawScalarFmsub {
             at: i,
             dst,
             a,
             b,
-            kind: ScalarFmsubKind::TmpMinus { y },
+            kind,
         });
     }
     None
@@ -1148,22 +1047,12 @@ pub(super) fn fuse_scalar_fmsub_sites(shader: &mut CompiledShader) {
     let mut negated: Vec<(u16, u16)> = Vec::new();
     let mut replacements: Vec<(usize, Op)> = Vec::with_capacity(raws.len());
     for raw in raws {
-        let op = match raw.kind {
+        let (a, b, c) = match raw.kind {
             ScalarFmsubKind::SubTmpFrom { x } => {
                 if let Some(nb) = cached_negate(shader, raw.b, &mut negated) {
-                    Op::MulAdd {
-                        dst: raw.dst,
-                        a: raw.a,
-                        b: nb,
-                        c: x,
-                    }
+                    (raw.a, nb, x)
                 } else if let Some(na) = cached_negate(shader, raw.a, &mut negated) {
-                    Op::MulAdd {
-                        dst: raw.dst,
-                        a: na,
-                        b: raw.b,
-                        c: x,
-                    }
+                    (na, raw.b, x)
                 } else {
                     continue;
                 }
@@ -1172,13 +1061,14 @@ pub(super) fn fuse_scalar_fmsub_sites(shader: &mut CompiledShader) {
                 let Some(ny) = cached_negate(shader, y, &mut negated) else {
                     continue;
                 };
-                Op::MulAdd {
-                    dst: raw.dst,
-                    a: raw.a,
-                    b: raw.b,
-                    c: ny,
-                }
+                (raw.a, raw.b, ny)
             }
+        };
+        let op = Op::MulAdd {
+            dst: raw.dst,
+            a,
+            b,
+            c,
         };
         replacements.push((raw.at, op));
     }
@@ -1282,6 +1172,7 @@ pub(super) fn can_move_before(ops: &[Op], from: usize, to: usize) -> bool {
 }
 
 /// Up to four registers on the stack, spilling only for an unusually wide op.
+#[derive(Default)]
 pub(super) struct SmallRegs {
     pub(super) inline: [u16; 4],
     pub(super) len: usize,
@@ -1290,11 +1181,7 @@ pub(super) struct SmallRegs {
 
 impl SmallRegs {
     pub(super) fn new() -> Self {
-        Self {
-            inline: [0; 4],
-            len: 0,
-            spill: Vec::new(),
-        }
+        Self::default()
     }
 
     pub(super) fn push(&mut self, r: u16) {
@@ -1370,6 +1257,15 @@ pub(super) fn cluster_block(
     }
 }
 
+/// The jump targets of `ops`, empty when no op in `ops` is a target.
+fn jump_targets_of(ops: &[Op]) -> Vec<bool> {
+    if ops.iter().any(|op| op.jump_target().is_some()) {
+        collect_jump_targets(ops)
+    } else {
+        Vec::new()
+    }
+}
+
 /// Reorders same-opcode scalar ops with consecutive destinations within each straight-line block,
 /// so the vector pass sees runs the frontend interleaved with other lanes' work.
 #[cfg(test)]
@@ -1389,12 +1285,8 @@ pub(super) fn cluster_for_vectorization_filtered_owned(
     accept: fn(&Op) -> bool,
 ) -> Vec<Op> {
     const WINDOW: usize = 24;
-    let has_jumps = ops.iter().any(|op| op.jump_target().is_some());
-    let targets = if has_jumps {
-        collect_jump_targets(&ops)
-    } else {
-        Vec::new()
-    };
+    let targets = jump_targets_of(&ops);
+    let has_jumps = !targets.is_empty();
     let mut start = 0usize;
     for i in 0..ops.len() {
         if has_jumps && targets[i] && i > start {
@@ -1431,12 +1323,8 @@ pub(super) fn vectorize_runs_owned(ops: Vec<Op>) -> Vec<Op> {
 #[inline(never)]
 pub(super) fn vectorize_runs_filtered_owned(mut ops: Vec<Op>, accept: fn(&Op) -> bool) -> Vec<Op> {
     let len = ops.len();
-    let has_jumps = ops.iter().any(|op| op.jump_target().is_some());
-    let targets = if has_jumps {
-        collect_jump_targets(&ops)
-    } else {
-        Vec::new()
-    };
+    let targets = jump_targets_of(&ops);
+    let has_jumps = !targets.is_empty();
     let mut remap = if has_jumps {
         vec![0u32; len + 1]
     } else {
@@ -1451,18 +1339,18 @@ pub(super) fn vectorize_runs_filtered_owned(mut ops: Vec<Op>, accept: fn(&Op) ->
         let mut matched: Option<(usize, Op, Option<Op>)> = None;
         for width in [4usize, 3, 2] {
             let end = j + width;
-            if end <= len && (!has_jumps || !targets[j + 1..end].contains(&true)) {
-                if let Some(fused) = try_vectorize(&ops[j..end]).filter(&accept) {
-                    matched = Some((end, fused, None));
-                    break;
-                }
-                if let Some([first, second]) =
-                    vectorize_shared_mul_add(&ops[j..end], width as u8, width as u16)
-                        .filter(|[first, second]| accept(first) && accept(second))
-                {
-                    matched = Some((end, first, Some(second)));
-                    break;
-                }
+            if end > len || (has_jumps && targets[j + 1..end].contains(&true)) {
+                continue;
+            }
+            if let Some(fused) = try_vectorize(&ops[j..end]).filter(&accept) {
+                matched = Some((end, fused, None));
+                break;
+            }
+            let shared = vectorize_shared_mul_add(&ops[j..end], width as u8, width as u16)
+                .filter(|[first, second]| accept(first) && accept(second));
+            if let Some([first, second]) = shared {
+                matched = Some((end, first, Some(second)));
+                break;
             }
         }
         if let Some((end, first, second)) = matched {
@@ -1529,6 +1417,18 @@ pub(super) fn dot_lane(a0: u16, b0: u16, k: u16, a: u16, b: u16) -> bool {
         || (a == b0.wrapping_add(k) && b == a0.wrapping_add(k))
 }
 
+/// True when both partial sums are read only by the next chain link and no factor range names one
+/// of them: `Dot3` reads all six factors before writing `dst`.
+fn dot3_chain_ok(a0: u16, b0: u16, d0: u16, d1: u16, use_count: &[u32]) -> bool {
+    let read_once = |d: u16| use_count.get(d as usize).copied().unwrap_or(0) == 1;
+    if !read_once(d0) || !read_once(d1) {
+        return false;
+    }
+    let overlaps =
+        |r: u16| (r >= a0 && r < a0.wrapping_add(3)) || (r >= b0 && r < b0.wrapping_add(3));
+    !overlaps(d0) && !overlaps(d1)
+}
+
 /// Fuses `Mul(a0, b0)` + `MulAdd(a1, b1, d0)` + `MulAdd(a2, b2, d1)` into one `Dot3` when the
 /// factors walk two contiguous vec3 ranges and both partial sums are dead after the chain.
 pub(super) fn try_fuse_dot3(first: Op, second: Op, third: Op, use_count: &[u32]) -> Option<Op> {
@@ -1554,16 +1454,7 @@ pub(super) fn try_fuse_dot3(first: Op, second: Op, third: Op, use_count: &[u32])
     if !dot_lane(a0, b0, 1, a1, b1) || !dot_lane(a0, b0, 2, a2, b2) {
         return None;
     }
-    // Each partial sum is read only by the next link; any other read keeps the chain scalar.
-    if use_count.get(d0 as usize).copied().unwrap_or(0) != 1
-        || use_count.get(d1 as usize).copied().unwrap_or(0) != 1
-    {
-        return None;
-    }
-    // `Dot3` reads all six factors before writing `dst`, so a range that names a partial sum
-    // would read the value the scalar chain had already overwritten.
-    let overlaps = |r: u16| r >= a0 && r < a0.wrapping_add(3) || r >= b0 && r < b0.wrapping_add(3);
-    if overlaps(d0) || overlaps(d1) {
+    if !dot3_chain_ok(a0, b0, d0, d1, use_count) {
         return None;
     }
     Some(Op::Dot3 {
@@ -1581,30 +1472,26 @@ pub(super) fn try_fuse_dot3_add(
     third: Op,
     use_count: &[u32],
 ) -> Option<[Op; 2]> {
-    let Op::MulAdd {
-        dst: d0,
-        a: a0,
-        b: b0,
-        c: c0,
-    } = first
-    else {
-        return None;
-    };
-    let Op::MulAdd {
-        dst: d1,
-        a: a1,
-        b: b1,
-        c: c1,
-    } = second
-    else {
-        return None;
-    };
-    let Op::MulAdd {
-        dst: d2,
-        a: a2,
-        b: b2,
-        c: c2,
-    } = third
+    let (
+        Op::MulAdd {
+            dst: d0,
+            a: a0,
+            b: b0,
+            c: c0,
+        },
+        Op::MulAdd {
+            dst: d1,
+            a: a1,
+            b: b1,
+            c: c1,
+        },
+        Op::MulAdd {
+            dst: d2,
+            a: a2,
+            b: b2,
+            c: c2,
+        },
+    ) = (first, second, third)
     else {
         return None;
     };
@@ -1614,13 +1501,7 @@ pub(super) fn try_fuse_dot3_add(
     if !dot_lane(a0, b0, 1, a1, b1) || !dot_lane(a0, b0, 2, a2, b2) {
         return None;
     }
-    if use_count.get(d0 as usize).copied().unwrap_or(0) != 1
-        || use_count.get(d1 as usize).copied().unwrap_or(0) != 1
-    {
-        return None;
-    }
-    let overlaps = |r: u16| r >= a0 && r < a0.wrapping_add(3) || r >= b0 && r < b0.wrapping_add(3);
-    if overlaps(d0) || overlaps(d1) {
+    if !dot3_chain_ok(a0, b0, d0, d1, use_count) {
         return None;
     }
     Some([

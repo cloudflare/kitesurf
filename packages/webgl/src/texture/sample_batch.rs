@@ -149,16 +149,6 @@ pub(super) fn write_lerp_into(
     out[3].0[q] = a[3].add(b[3].sub(a[3]).mul(f));
 }
 
-/// Blends quad `q` in place from `a` to its current value with `a + (b - a) * f`.
-#[inline(always)]
-pub(super) fn write_lerp_into_self(out: &mut [Lane16; 4], q: usize, a: [Lane4; 4], f: Lane4) {
-    let q = q & 3;
-    out[0].0[q] = a[0].add(out[0].0[q].sub(a[0]).mul(f));
-    out[1].0[q] = a[1].add(out[1].0[q].sub(a[1]).mul(f));
-    out[2].0[q] = a[2].add(out[2].0[q].sub(a[2]).mul(f));
-    out[3].0[q] = a[3].add(out[3].0[q].sub(a[3]).mul(f));
-}
-
 /// Reads quad `q` of a 16-wide color back into the 4-wide form the kernels take.
 #[inline(always)]
 pub(super) fn quad_color(out: &[Lane16; 4], q: usize) -> [Lane4; 4] {

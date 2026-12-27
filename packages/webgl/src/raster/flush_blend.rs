@@ -4,23 +4,6 @@
 
 use super::*;
 
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-use core::arch::wasm32::{i64x2_extract_lane, u8x16_add_sat};
-
-/// Component-wise min or max of two packed RGBA8 pixels.
-#[inline(always)]
-pub(super) fn blend_minmax_px(dst: [u8; 4], src: [u8; 4], max: bool) -> [u8; 4] {
-    let mut out = [0u8; 4];
-    for c in 0..4 {
-        out[c] = if max {
-            dst[c].max(src[c])
-        } else {
-            dst[c].min(src[c])
-        };
-    }
-    out
-}
-
 /// True when every lane of four source channel quads lies in `0..=1`.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
@@ -44,8 +27,8 @@ pub(super) fn src_lanes_in_unit(sr: Lane4, sg: Lane4, sb: Lane4, sa: Lane4) -> b
     })
 }
 
-/// Fixed-point blend families the `u16x8` helpers reproduce.
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+/// Fixed-point blend families the scalar parity test mirrors.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BlendFixedKind {
     SrcAlpha { alpha_one: bool },
@@ -54,7 +37,7 @@ pub(super) enum BlendFixedKind {
 }
 
 /// Maps a fast blend kind to its fixed-point family, or `None` for the other formulas.
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+#[cfg(test)]
 #[inline(always)]
 pub(super) fn blend_fixed_kind(kind: BlendFastKind) -> Option<BlendFixedKind> {
     match kind {
@@ -112,23 +95,6 @@ pub(super) fn blend_fixed_pixel(kind: BlendFixedKind, src: [u8; 4], dst: [u8; 4]
     out
 }
 
-/// `u16x8` fixed-point `round(x / 255)` for `0..=65025` per lane.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-pub(super) fn fp_div255_v128(x: v128) -> v128 {
-    let r = i16x8_add(x, i16x8_splat(128));
-    let hi = u16x8_shr(r, 8);
-    u16x8_shr(i16x8_add(r, hi), 8)
-}
-
-/// Replaces the alpha lanes (3 and 7) of a two-pixel `u16x8` source with a constant.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-pub(super) fn fixed_alpha_lanes(src: v128, alpha: u16) -> v128 {
-    let fill = i16x8_splat(alpha as i16);
-    i16x8_shuffle::<0, 1, 2, 8, 4, 5, 6, 8>(src, fill)
-}
-
 /// Fixed-point blend family codes used by the cached fixed-point path.
 pub(super) const FIXED_SRC_ALPHA: u8 = 0;
 pub(super) const FIXED_SRC_ALPHA_ONE_ALPHA: u8 = 1;
@@ -136,46 +102,6 @@ pub(super) const FIXED_PREMULT: u8 = 2;
 pub(super) const FIXED_SRC_ALPHA_ONE: u8 = 3;
 pub(super) const FIXED_SRC_ALPHA_ONE_ALPHA_ONE: u8 = 4;
 pub(super) const FIXED_SRC_ALPHA_ONE_KEEP: u8 = 5;
-
-/// Blends two RGBA8 pixels at once in one `u16x8` vector for the fixed-point families.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-pub(super) fn blend_fixed_pair_u16(fixed: BlendFixedKind, src: v128, dst: v128) -> v128 {
-    let a = i16x8_shuffle::<3, 3, 3, 3, 7, 7, 7, 7>(src, src);
-    let max = i16x8_splat(255);
-    match fixed {
-        BlendFixedKind::SrcAlpha { alpha_one } => {
-            let inv = i16x8_sub(i16x8_splat(255), a);
-            let s = if alpha_one {
-                fixed_alpha_lanes(src, 255)
-            } else {
-                src
-            };
-            fp_div255_v128(i16x8_add(i16x8_mul(s, a), i16x8_mul(dst, inv)))
-        }
-        BlendFixedKind::Premult => {
-            let inv = i16x8_sub(i16x8_splat(255), a);
-            u16x8_min(i16x8_add(src, fp_div255_v128(i16x8_mul(dst, inv))), max)
-        }
-        BlendFixedKind::SrcAlphaOne { alpha } => {
-            let s = match alpha {
-                SrcAlphaOneAlpha::SrcAlpha => src,
-                SrcAlphaOneAlpha::One => fixed_alpha_lanes(src, 255),
-                SrcAlphaOneAlpha::Keep => fixed_alpha_lanes(src, 0),
-            };
-            let term = fp_div255_v128(i16x8_mul(s, a));
-            u16x8_min(i16x8_add(term, dst), max)
-        }
-    }
-}
-
-/// Loads two RGBA8 pixels as eight `u16` lanes, two pixels per vector.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-pub(super) fn fixed_dst_pair(p0: [u8; 4], p1: [u8; 4]) -> v128 {
-    let word = (u32::from_le_bytes(p0) as u64) | ((u32::from_le_bytes(p1) as u64) << 32);
-    u16x8_extend_low_u8x16(u64x2(word, 0))
-}
 
 /// Narrows a packed quad of four RGBA8 pixels into per-pixel byte arrays.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -187,15 +113,6 @@ fn quad_bytes(v: v128) -> [[u8; 4]; 4] {
         (i32x4_extract_lane::<2>(v) as u32).to_le_bytes(),
         (i32x4_extract_lane::<3>(v) as u32).to_le_bytes(),
     ]
-}
-
-/// Packs a channel quad already proved finite and inside `0..=1` into bytes with the same
-/// round-to-nearest as `pack_u8`; skips the NaN clamp and range bounds the unit check proved.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-pub(super) fn pack_u8_lanes_unit(v: Lane4) -> v128 {
-    let scaled = v.mul(Lane4::splat_f32(255.0)).add(Lane4::splat_f32(0.5));
-    crate::math::trunc_i32_bounded_v128(scaled.0)
 }
 
 /// Packs four finite channel quads (each lane in `0..=2`) into RGBA8 pixels.
@@ -223,134 +140,6 @@ pub(super) fn pack_rgba8_quad_finite(r: Lane4, g: Lane4, b: Lane4, a: Lane4) -> 
 #[inline(always)]
 pub(super) fn pack_rgba8_quad_finite(r: Lane4, g: Lane4, b: Lane4, a: Lane4) -> [[u8; 4]; 4] {
     pack_rgba8_quad(r, g, b, a)
-}
-
-/// Min/max blend of four pixels against four packed source pixels.
-#[inline(never)]
-pub(super) fn minmax_cached_quad(
-    kind: BlendFastKind,
-    sr: Lane4,
-    sg: Lane4,
-    sb: Lane4,
-    sa: Lane4,
-    dst: [[u8; 4]; 4],
-) -> [[u8; 4]; 4] {
-    let s = pack_rgba8_quad_finite(sr, sg, sb, sa);
-    let max = kind == BlendFastKind::Max;
-    core::array::from_fn(|i| blend_minmax_px(dst[i], s[i], max))
-}
-
-/// Packs four in-unit channel quads into one RGBA8 quad vector, one pixel per 32-bit lane.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-pub(super) fn pack_fixed_src_v128(sr: Lane4, sg: Lane4, sb: Lane4, sa: Lane4) -> v128 {
-    v128_or(
-        v128_or(pack_u8_lanes_unit(sr), i32x4_shl(pack_u8_lanes_unit(sg), 8)),
-        v128_or(
-            i32x4_shl(pack_u8_lanes_unit(sb), 16),
-            i32x4_shl(pack_u8_lanes_unit(sa), 24),
-        ),
-    )
-}
-
-/// Exact `ONE`/`ONE` cached blend for a quad whose source channels all lie in `0..=1`.
-/// For an in-unit channel, `pack_u8(f + d / 255)` equals `pack_u8(f).saturating_add(d)`,
-/// so all four pixels blend with one saturating byte add.
-#[inline(always)]
-pub(super) fn blend_one_one_quad(
-    sr: Lane4,
-    sg: Lane4,
-    sb: Lane4,
-    sa: Lane4,
-    dst: [[u8; 4]; 4],
-) -> [[u8; 4]; 4] {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        let packed = pack_fixed_src_v128(sr, sg, sb, sa);
-        let top =
-            u64::from(u32::from_le_bytes(dst[0])) | (u64::from(u32::from_le_bytes(dst[1])) << 32);
-        let bot =
-            u64::from(u32::from_le_bytes(dst[2])) | (u64::from(u32::from_le_bytes(dst[3])) << 32);
-        quad_bytes(u8x16_add_sat(packed, u64x2(top, bot)))
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        let rs = sr.to_f32s();
-        let gs = sg.to_f32s();
-        let bs = sb.to_f32s();
-        let as_ = sa.to_f32s();
-        core::array::from_fn(|i| {
-            let src = [
-                pack_u8(rs[i]),
-                pack_u8(gs[i]),
-                pack_u8(bs[i]),
-                pack_u8(as_[i]),
-            ];
-            core::array::from_fn(|c| src[c].saturating_add(dst[i][c]))
-        })
-    }
-}
-
-/// Loads a quad's destination pixels as one `u64x2`, using row pairs when it is full.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn quad_dst_words(cache: &TileCache, at0: usize, at2: usize, full: bool) -> v128 {
-    if full {
-        return u64x2(
-            read_color_row_pair(cache, at0 * 4),
-            read_color_row_pair(cache, at2 * 4),
-        );
-    }
-    let at1 = (at0 + 1) & TILE_MASK;
-    let at3 = (at2 + 1) & TILE_MASK;
-    u64x2(
-        u64::from(u32::from_le_bytes(cache.color[at0]))
-            | (u64::from(u32::from_le_bytes(cache.color[at1])) << 32),
-        u64::from(u32::from_le_bytes(cache.color[at2]))
-            | (u64::from(u32::from_le_bytes(cache.color[at3])) << 32),
-    )
-}
-
-/// Reads two adjacent RGBA8 pixels from the tile cache starting at byte offset `b`.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn read_color_row_pair(cache: &TileCache, b: usize) -> u64 {
-    let bytes = cache.color.as_flattened();
-    let pair: &[u8; 8] = bytes[b..b + 8].try_into().unwrap();
-    u64::from_le_bytes(*pair)
-}
-
-/// Writes two adjacent RGBA8 pixels to the tile cache starting at byte offset `b`.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn write_color_row_pair(cache: &mut TileCache, b: usize, word: u64) {
-    let bytes = cache.color.as_flattened_mut();
-    bytes[b..b + 8].copy_from_slice(&word.to_le_bytes());
-}
-
-/// Fixed-point cached blend of a four-pixel quad, two pixels per `u16x8` vector.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-pub(super) fn blend_cached_fixed_quad_kind(
-    fixed: BlendFixedKind,
-    sr: Lane4,
-    sg: Lane4,
-    sb: Lane4,
-    sa: Lane4,
-    dst: [[u8; 4]; 4],
-) -> [[u8; 4]; 4] {
-    let packed = pack_fixed_src_v128(sr, sg, sb, sa);
-    let out01 = blend_fixed_pair_u16(
-        fixed,
-        u16x8_extend_low_u8x16(packed),
-        fixed_dst_pair(dst[0], dst[1]),
-    );
-    let out23 = blend_fixed_pair_u16(
-        fixed,
-        u16x8_extend_high_u8x16(packed),
-        fixed_dst_pair(dst[2], dst[3]),
-    );
-    quad_bytes(u8x16_narrow_i16x8(out01, out23))
 }
 
 /// Clamps additive canvas blend outputs into the scalar `pack_u8` range before packing.
@@ -415,38 +204,8 @@ pub(super) fn blend_cached_fast_quad(
     {
         return None;
     }
-    if matches!(kind, BlendFastKind::Min | BlendFastKind::Max) {
-        return Some(minmax_cached_quad(kind, sr, sg, sb, sa, dst));
-    }
-    if kind == BlendFastKind::OneOne {
-        return Some(blend_one_one_quad(sr, sg, sb, sa, dst));
-    }
     let _ = fixed;
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if fixed {
-        if let Some(fk) = blend_fixed_kind(kind) {
-            return Some(blend_cached_fixed_quad_kind(fk, sr, sg, sb, sa, dst));
-        }
-    }
     Some(blend_cached_float_fast_quad(kind, sr, sg, sb, sa, dst))
-}
-
-/// Non-fixed cached blend path, outlined so the fixed-point flush loop stays small.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn blend_cached_generic_quad(
-    kind: BlendFastKind,
-    fixed: bool,
-    sr: Lane4,
-    sg: Lane4,
-    sb: Lane4,
-    sa: Lane4,
-    dst: [[u8; 4]; 4],
-) -> [[u8; 4]; 4] {
-    match blend_cached_fast_quad(kind, fixed, sr, sg, sb, sa, dst) {
-        Some(px) => px,
-        None => blend_cached_float_quad(kind, sr, sg, sb, sa, dst),
-    }
 }
 
 /// Float fallback for cached blend quads whose source is outside the in-range fast set.
@@ -490,7 +249,7 @@ fn cache_write_depth_quad(cache: &mut TileCache, qm: u32, ats: [usize; 4], zs: [
 }
 
 /// Blends one cached quad from the source lanes, stores its live pixels, and returns dirty
-/// rows. `fixed` selects the fixed-point family when the source channels are in `0..=1`.
+/// rows. `fixed` is kept for the fixed-point entry point's call signature.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn blend_cached_quad_store(
@@ -506,87 +265,33 @@ fn blend_cached_quad_store(
     alpha_or: u32,
     alpha_pair: u64,
 ) -> u32 {
-    let at0 = idx;
-    let at1 = (idx + 1) & TILE_MASK;
-    let at2 = (idx + TILE_STRIDE) & TILE_MASK;
-    let at3 = (idx + TILE_STRIDE + 1) & TILE_MASK;
-    let [p0, p1, p2, p3] = {
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        {
-            let fixed_kind = if fixed { blend_fixed_kind(kind) } else { None };
-            let b0 = at0 * 4;
-            let b2 = at2 * 4;
-            let full = qm == 0xF && b0 + 8 <= TILE_PIXELS * 4 && b2 + 8 <= TILE_PIXELS * 4;
-            let blended = if src_lanes_in_unit(sr, sg, sb, sa) {
-                let packed = pack_fixed_src_v128(sr, sg, sb, sa);
-                let dst = quad_dst_words(cache, at0, at2, full);
-                if kind == BlendFastKind::OneOne {
-                    Some(u8x16_add_sat(packed, dst))
-                } else if let Some(fk) = fixed_kind {
-                    let out01 = blend_fixed_pair_u16(
-                        fk,
-                        u16x8_extend_low_u8x16(packed),
-                        u16x8_extend_low_u8x16(dst),
-                    );
-                    let out23 = blend_fixed_pair_u16(
-                        fk,
-                        u16x8_extend_high_u8x16(packed),
-                        u16x8_extend_high_u8x16(dst),
-                    );
-                    Some(u8x16_narrow_i16x8(out01, out23))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            if let Some(out) = blended {
-                if full {
-                    let top_out = (i64x2_extract_lane::<0>(out) as u64) | alpha_pair;
-                    let bot_out = (i64x2_extract_lane::<1>(out) as u64) | alpha_pair;
-                    write_color_row_pair(cache, b0, top_out);
-                    write_color_row_pair(cache, b2, bot_out);
-                    return row_mask(at0) | row_mask(at2);
-                }
-                quad_bytes(out)
-            } else {
-                let dst = [
-                    cache.color[at0],
-                    cache.color[at1],
-                    cache.color[at2],
-                    cache.color[at3],
-                ];
-                blend_cached_generic_quad(kind, fixed, sr, sg, sb, sa, dst)
-            }
-        }
-        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-        {
-            let _ = alpha_pair;
-            let dst = [
-                cache.color[at0],
-                cache.color[at1],
-                cache.color[at2],
-                cache.color[at3],
-            ];
-            blend_cached_generic_quad(kind, fixed, sr, sg, sb, sa, dst)
-        }
+    let ats = [
+        idx,
+        (idx + 1) & TILE_MASK,
+        (idx + TILE_STRIDE) & TILE_MASK,
+        (idx + TILE_STRIDE + 1) & TILE_MASK,
+    ];
+    let _ = alpha_pair;
+    let dst = [
+        cache.color[ats[0]],
+        cache.color[ats[1]],
+        cache.color[ats[2]],
+        cache.color[ats[3]],
+    ];
+    let blended = match blend_cached_fast_quad(kind, fixed, sr, sg, sb, sa, dst) {
+        Some(px) => px,
+        None => blend_cached_float_quad(kind, sr, sg, sb, sa, dst),
     };
-    let p0 = or_packed_px(p0, alpha_or);
-    let p1 = or_packed_px(p1, alpha_or);
-    let p2 = or_packed_px(p2, alpha_or);
-    let p3 = or_packed_px(p3, alpha_or);
     if qm == 0xF {
-        cache.color[at0] = p0;
-        cache.color[at1] = p1;
-        cache.color[at2] = p2;
-        cache.color[at3] = p3;
-        return row_mask(at0) | row_mask(at2);
+        for (i, &at) in ats.iter().enumerate() {
+            cache.color[at] = or_packed_px(blended[i], alpha_or);
+        }
+        return row_mask(ats[0]) | row_mask(ats[2]);
     }
     let mut dirty = 0u32;
-    let pixels = [(at0, p0), (at1, p1), (at2, p2), (at3, p3)];
-    for (li, (at, px)) in pixels.into_iter().enumerate() {
+    for (li, &at) in ats.iter().enumerate() {
         if qm & (1 << li) != 0 {
-            cache.color[at] = px;
+            cache.color[at] = or_packed_px(blended[li], alpha_or);
             dirty |= row_mask(at);
         }
     }

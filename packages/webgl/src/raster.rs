@@ -28,10 +28,8 @@ use crate::texture::Fast2DUnit;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use core::arch::wasm32::{
-    f32x4_convert_u32x4, i16x8_add, i16x8_mul, i16x8_shuffle, i16x8_splat, i16x8_sub, i32x4,
-    i32x4_extract_lane, i32x4_min, i32x4_shl, i32x4_shr, i32x4_splat, i8x16_shuffle,
-    u16x8_extend_high_u8x16, u16x8_extend_low_u8x16, u16x8_min, u16x8_shr, u32x4_le, u32x4_max,
-    u64x2, u8x16_narrow_i16x8, v128, v128_and, v128_or,
+    f32x4_convert_u32x4, i32x4, i32x4_extract_lane, i32x4_min, i32x4_shl, i32x4_shr, i32x4_splat,
+    i8x16_shuffle, u32x4_le, u32x4_max, u64x2, v128, v128_and, v128_or,
 };
 
 #[cfg(all(

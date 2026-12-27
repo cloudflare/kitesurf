@@ -62,6 +62,38 @@ impl Rgba8Source<'_> {
     }
 }
 
+/// One RGBA8 upload's client format plus the source geometry it selects from.
+#[derive(Clone, Copy)]
+struct Rgba8Client<'a> {
+    format: u32,
+    ty: u32,
+    src_w: u32,
+    src_h: u32,
+    rgba8: &'a [u8],
+    is_image_bitmap: bool,
+}
+
+impl<'a> Rgba8Client<'a> {
+    /// Bundles the client format and source geometry of one upload.
+    fn new(
+        format: u32,
+        ty: u32,
+        src_w: u32,
+        src_h: u32,
+        rgba8: &'a [u8],
+        is_image_bitmap: bool,
+    ) -> Self {
+        Self {
+            format,
+            ty,
+            src_w,
+            src_h,
+            rgba8,
+            is_image_bitmap,
+        }
+    }
+}
+
 /// True for the GLES 3.0 integer client formats.
 fn is_integer_format(format: u32) -> bool {
     matches!(
@@ -73,24 +105,17 @@ fn is_integer_format(format: u32) -> bool {
     )
 }
 
-/// True for a client pixel format this module can encode from RGBA8.
-fn is_supported_format(format: u32) -> bool {
-    matches!(
-        format,
-        constants::RED
-            | constants::RG
-            | constants::RGB
-            | constants::RGBA
-            | constants::ALPHA
-            | constants::LUMINANCE
-            | constants::LUMINANCE_ALPHA
-            | constants::RED_INTEGER
-            | constants::RG_INTEGER
-            | constants::RGB_INTEGER
-            | constants::RGBA_INTEGER
-            | constants::SRGB_EXT
-            | constants::SRGB_ALPHA_EXT
-    )
+/// Client channels written per texel for a supported format, or `None` when unsupported.
+fn client_channels(format: u32) -> Option<usize> {
+    match format {
+        constants::RED | constants::RED_INTEGER | constants::LUMINANCE | constants::ALPHA => {
+            Some(1)
+        }
+        constants::RG | constants::RG_INTEGER | constants::LUMINANCE_ALPHA => Some(2),
+        constants::RGB | constants::RGB_INTEGER | constants::SRGB_EXT => Some(3),
+        constants::RGBA | constants::RGBA_INTEGER | constants::SRGB_ALPHA_EXT => Some(4),
+        _ => None,
+    }
 }
 
 /// True when an 8-bit RGBA/RGB source uploads into compact U8-backed float storage.
@@ -103,61 +128,55 @@ fn is_compact_rgba32f_source(internal_fmt: u32, format: u32, ty: u32) -> bool {
         )
 }
 
-/// Components written for one client format, plus their count.
-fn selected_channels(format: u32, px: [u8; 4]) -> ([u8; 4], usize) {
+/// Components written for one client format.
+fn selected_channels(format: u32, px: [u8; 4]) -> [u8; 4] {
     let [r, g, b, a] = px;
     match format {
-        constants::RED | constants::RED_INTEGER | constants::LUMINANCE => ([r, 0, 0, 0], 1),
-        constants::RG | constants::RG_INTEGER => ([r, g, 0, 0], 2),
-        constants::RGB | constants::RGB_INTEGER | constants::SRGB_EXT => ([r, g, b, 0], 3),
-        constants::RGBA | constants::RGBA_INTEGER | constants::SRGB_ALPHA_EXT => ([r, g, b, a], 4),
-        constants::ALPHA => ([a, 0, 0, 0], 1),
-        constants::LUMINANCE_ALPHA => ([r, a, 0, 0], 2),
-        _ => ([0; 4], 0),
+        constants::RED | constants::RED_INTEGER | constants::LUMINANCE => [r, 0, 0, 0],
+        constants::RG | constants::RG_INTEGER => [r, g, 0, 0],
+        constants::RGB | constants::RGB_INTEGER | constants::SRGB_EXT => [r, g, b, 0],
+        constants::RGBA | constants::RGBA_INTEGER | constants::SRGB_ALPHA_EXT => [r, g, b, a],
+        constants::ALPHA => [a, 0, 0, 0],
+        constants::LUMINANCE_ALPHA => [r, a, 0, 0],
+        _ => [0; 4],
+    }
+}
+
+/// Client bytes one whole-texel packed type occupies, or `None` for component types.
+fn packed_texel_bytes(ty: TexDataType) -> Option<usize> {
+    match ty {
+        TexDataType::UnsignedShort565
+        | TexDataType::UnsignedShort4444
+        | TexDataType::UnsignedShort5551 => Some(2),
+        TexDataType::UnsignedInt2101010Rev
+        | TexDataType::UnsignedInt10F11F11FRev
+        | TexDataType::UnsignedInt5999Rev => Some(4),
+        TexDataType::Float32UnsignedInt248Rev => Some(8),
+        _ => None,
     }
 }
 
 /// Client bytes one texel of `ty` occupies for a `format` channel count.
 fn client_texel_bytes(format: u32, ty: TexDataType) -> usize {
-    let count = selected_channels(format, [0; 4]).1;
-    match ty {
-        TexDataType::UnsignedShort565
-        | TexDataType::UnsignedShort4444
-        | TexDataType::UnsignedShort5551 => 2,
-        TexDataType::UnsignedInt2101010Rev
-        | TexDataType::UnsignedInt10F11F11FRev
-        | TexDataType::UnsignedInt5999Rev => 4,
-        TexDataType::Float32UnsignedInt248Rev => 8,
-        TexDataType::UnsignedByte | TexDataType::Byte => count,
-        TexDataType::UnsignedShort | TexDataType::Short | TexDataType::HalfFloat => count * 2,
-        TexDataType::UnsignedInt
-        | TexDataType::Int
-        | TexDataType::Float
-        | TexDataType::UnsignedInt248 => count * 4,
+    if let Some(bytes) = packed_texel_bytes(ty) {
+        return bytes;
     }
-}
-
-/// True for types that pack a whole texel instead of one value per component.
-fn is_packed_type(ty: TexDataType) -> bool {
-    matches!(
-        ty,
-        TexDataType::UnsignedShort565
-            | TexDataType::UnsignedShort4444
-            | TexDataType::UnsignedShort5551
-            | TexDataType::UnsignedInt2101010Rev
-            | TexDataType::UnsignedInt10F11F11FRev
-            | TexDataType::UnsignedInt5999Rev
-            | TexDataType::Float32UnsignedInt248Rev
-    )
+    let per_component = match ty {
+        TexDataType::UnsignedByte | TexDataType::Byte => 1,
+        TexDataType::UnsignedShort | TexDataType::Short | TexDataType::HalfFloat => 2,
+        _ => 4,
+    };
+    client_channels(format).unwrap_or(0) * per_component
 }
 
 /// Encodes one source pixel into tightly packed client bytes for `(format, ty)`.
 fn encode_pixel(format: u32, ty: TexDataType, px: [u8; 4], integer: bool, out: &mut Vec<u8>) {
-    if is_packed_type(ty) {
+    if packed_texel_bytes(ty).is_some() {
         encode_packed(ty, px, integer, out);
         return;
     }
-    let (channels, count) = selected_channels(format, px);
+    let channels = selected_channels(format, px);
+    let count = client_channels(format).unwrap_or(0);
     for &value in &channels[..count] {
         encode_component(ty, value, integer, out);
     }
@@ -201,15 +220,7 @@ fn encode_component(ty: TexDataType, value: u8, integer: bool, out: &mut Vec<u8>
         TexDataType::Float | TexDataType::UnsignedInt248 => {
             out.extend_from_slice(&unit_float(value, integer).to_le_bytes())
         }
-        TexDataType::UnsignedShort565
-        | TexDataType::UnsignedShort4444
-        | TexDataType::UnsignedShort5551
-        | TexDataType::UnsignedInt2101010Rev
-        | TexDataType::UnsignedInt10F11F11FRev
-        | TexDataType::UnsignedInt5999Rev
-        | TexDataType::Float32UnsignedInt248Rev => {
-            debug_assert!(false, "packed type encoded as separate components");
-        }
+        _ => debug_assert!(false, "packed type encoded as separate components"),
     }
 }
 
@@ -221,55 +232,36 @@ fn encode_packed(ty: TexDataType, px: [u8; 4], integer: bool, out: &mut Vec<u8>)
     match ty {
         TexDataType::UnsignedShort565 => {
             let word = (bits(r, 5) << 11) | (bits(g, 6) << 5) | bits(b, 5);
-            push_u16(out, word as u16);
+            out.extend_from_slice(&(word as u16).to_le_bytes());
         }
         TexDataType::UnsignedShort4444 => {
             let word = (bits(r, 4) << 12) | (bits(g, 4) << 8) | (bits(b, 4) << 4) | bits(a, 4);
-            push_u16(out, word as u16);
+            out.extend_from_slice(&(word as u16).to_le_bytes());
         }
         TexDataType::UnsignedShort5551 => {
             let word = (bits(r, 5) << 11) | (bits(g, 5) << 6) | (bits(b, 5) << 1) | bits(a, 1);
-            push_u16(out, word as u16);
+            out.extend_from_slice(&(word as u16).to_le_bytes());
         }
         TexDataType::UnsignedInt2101010Rev => {
             let word = bits(r, 10) | (bits(g, 10) << 10) | (bits(b, 10) << 20) | (bits(a, 2) << 30);
-            push_u32(out, word);
+            out.extend_from_slice(&word.to_le_bytes());
         }
         TexDataType::UnsignedInt10F11F11FRev => {
-            let word = encode_float11(float(r)) | (encode_float11(float(g)) << 11);
-            push_u32(out, word | (encode_float10(float(b)) << 22));
+            let r11 = encode_unsigned_float(float(r), 6);
+            let g11 = encode_unsigned_float(float(g), 6);
+            let b10 = encode_unsigned_float(float(b), 5);
+            out.extend_from_slice(&(r11 | (g11 << 11) | (b10 << 22)).to_le_bytes());
         }
         TexDataType::UnsignedInt5999Rev => {
-            push_u32(out, encode_rgb9e5(float(r), float(g), float(b)));
+            let word = encode_rgb9e5(float(r), float(g), float(b));
+            out.extend_from_slice(&word.to_le_bytes());
         }
         TexDataType::Float32UnsignedInt248Rev => {
             out.extend_from_slice(&float(r).to_le_bytes());
             out.extend_from_slice(&0u32.to_le_bytes());
         }
-        _ => {
-            debug_assert!(false, "non-packed type encoded as a packed texel");
-        }
+        _ => debug_assert!(false, "non-packed type encoded as a packed texel"),
     }
-}
-
-/// Appends a little-endian 16-bit packed word to the encoded client buffer.
-fn push_u16(out: &mut Vec<u8>, word: u16) {
-    out.extend_from_slice(&word.to_le_bytes());
-}
-
-/// Appends a little-endian 32-bit packed word to the encoded client buffer.
-fn push_u32(out: &mut Vec<u8>, word: u32) {
-    out.extend_from_slice(&word.to_le_bytes());
-}
-
-/// Encodes an unsigned 11-bit float: 5 exponent bits (bias 15) and 6 mantissa bits.
-fn encode_float11(value: f32) -> u32 {
-    encode_unsigned_float(value, 6)
-}
-
-/// Encodes an unsigned 10-bit float: 5 exponent bits (bias 15) and 5 mantissa bits.
-fn encode_float10(value: f32) -> u32 {
-    encode_unsigned_float(value, 5)
 }
 
 /// Converts a nonnegative float into the shared 5-bit-exponent packed float layout.
@@ -421,23 +413,17 @@ fn plain_2d_copy_len(
 }
 
 /// Builds the source geometry of one RGBA8 upload from the unpack state.
-fn rgba8_source<'a>(
-    rgba8: &'a [u8],
-    src_w: u32,
-    src_h: u32,
-    unpack: UnpackParams,
-    is_image_bitmap: bool,
-) -> Rgba8Source<'a> {
+fn rgba8_source<'a>(client: &Rgba8Client<'a>, unpack: UnpackParams) -> Rgba8Source<'a> {
     Rgba8Source {
-        pixels: rgba8,
-        src_w: src_w as usize,
-        src_h: src_h as usize,
+        pixels: client.rgba8,
+        src_w: client.src_w as usize,
+        src_h: client.src_h as usize,
         skip_pixels: unpack.skip_pixels,
         skip_rows: unpack.skip_rows,
         image_height: unpack.image_height as usize,
         skip_images: unpack.skip_images as usize,
-        flip_y: !is_image_bitmap && unpack.flip_y,
-        premultiply: !is_image_bitmap && unpack.premultiply_alpha,
+        flip_y: !client.is_image_bitmap && unpack.flip_y,
+        premultiply: !client.is_image_bitmap && unpack.premultiply_alpha,
     }
 }
 
@@ -449,26 +435,84 @@ fn tight_unpack() -> UnpackParams {
     }
 }
 
+/// Destination of one RGBA8 upload, plus how its level format is resolved.
+#[derive(Clone, Copy)]
+enum Rgba8Target {
+    /// Full 2D level, validated against the client's `internalformat`.
+    Image2d {
+        target_gl: u32,
+        level: i32,
+        internal_fmt: u32,
+    },
+    /// 2D sub-rectangle, validated against the destination level's format.
+    Sub2d {
+        target_gl: u32,
+        level: i32,
+        x: i32,
+        y: i32,
+    },
+    /// Full 3D/array level, validated against the client's `internalformat`.
+    Image3d {
+        target_gl: u32,
+        level: i32,
+        internal_fmt: u32,
+    },
+    /// 3D sub-box, validated against the destination level's format.
+    Sub3d {
+        target_gl: u32,
+        level: i32,
+        x: i32,
+        y: i32,
+        z: i32,
+    },
+}
+
+impl Rgba8Target {
+    /// True for 3D/array destinations, whose slices index the source image grid.
+    fn is_3d(self) -> bool {
+        matches!(self, Self::Image3d { .. } | Self::Sub3d { .. })
+    }
+
+    /// Destination level number.
+    fn level(self) -> i32 {
+        match self {
+            Self::Image2d { level, .. }
+            | Self::Sub2d { level, .. }
+            | Self::Image3d { level, .. }
+            | Self::Sub3d { level, .. } => level,
+        }
+    }
+
+    /// Sub-rectangle origin, zero for full-level uploads.
+    fn origin(self) -> [i32; 3] {
+        match self {
+            Self::Sub2d { x, y, .. } => [x, y, 0],
+            Self::Sub3d { x, y, z, .. } => [x, y, z],
+            _ => [0; 3],
+        }
+    }
+}
+
 impl GlContext {
-    /// GL format recorded on the bound 2D/cube destination level, if any.
-    fn destination_level_gl_format_2d(&self, target_gl: u32, level: i32) -> Option<(u32, u32)> {
+    /// GL format recorded on the bound destination level, if any.
+    fn destination_level_gl_format(
+        &self,
+        target_gl: u32,
+        level: i32,
+        is_3d: bool,
+    ) -> Option<(u32, u32)> {
         if level < 0 {
             return None;
         }
-        let (face, _) = self.resolve_face(target_gl)?;
+        let face = if is_3d {
+            0
+        } else {
+            self.resolve_face(target_gl)?.0
+        };
         let id = self.bound_texture_for(target_gl);
         self.textures
             .get(&id)?
             .level_gl_format(face, level as usize)
-    }
-
-    /// GL format recorded on the bound 3D/array destination level, if any.
-    fn destination_level_gl_format_3d(&self, target_gl: u32, level: i32) -> Option<(u32, u32)> {
-        if level < 0 {
-            return None;
-        }
-        let id = self.bound_texture_for(target_gl);
-        self.textures.get(&id)?.level_gl_format(0, level as usize)
     }
 
     /// Validates the client format and type shared by every RGBA8 upload.
@@ -477,7 +521,7 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return None;
         };
-        if !is_supported_format(format) {
+        if client_channels(format).is_none() {
             self.set_error(constants::INVALID_ENUM);
             return None;
         }
@@ -520,55 +564,264 @@ impl GlContext {
         self.unpack = prev;
     }
 
+    /// Validates the client format against the destination and resolves compact storage.
+    fn rgba8_destination(
+        &mut self,
+        client: &Rgba8Client<'_>,
+        target: Rgba8Target,
+    ) -> Option<(TexDataType, bool)> {
+        let data_type = self.rgba8_client_type(client.format, client.ty)?;
+        let compact_fmt = match target {
+            Rgba8Target::Image2d { internal_fmt, .. }
+            | Rgba8Target::Image3d { internal_fmt, .. } => {
+                let checked = format_validation::validate_dom_tex_image_format(
+                    self.api,
+                    &self.enabled_extensions,
+                    internal_fmt,
+                    client.format,
+                    client.ty,
+                );
+                if let Err(code) = checked {
+                    self.set_error(code);
+                    return None;
+                }
+                internal_fmt
+            }
+            Rgba8Target::Sub2d {
+                target_gl, level, ..
+            }
+            | Rgba8Target::Sub3d {
+                target_gl, level, ..
+            } => {
+                let level_gl_format =
+                    self.destination_level_gl_format(target_gl, level, target.is_3d());
+                if !self.check_level_upload(level_gl_format, client.format, client.ty) {
+                    return None;
+                }
+                let Some((lvl_ifmt, _)) = level_gl_format else {
+                    return Some((data_type, false));
+                };
+                lvl_ifmt
+            }
+        };
+        let compact = is_compact_rgba32f_source(compact_fmt, client.format, client.ty);
+        Some((data_type, compact))
+    }
+
     /// Installs an exact, tightly packed RGBA8 2D copy without re-encoding it.
     fn plain_2d_copy(
         &mut self,
-        plain: Option<usize>,
-        rgba8: &[u8],
-        upload: impl FnOnce(&mut Self, &[u8]),
+        client: &Rgba8Client<'_>,
+        target: Rgba8Target,
+        dims: [i32; 3],
     ) -> bool {
+        let [width, height, _] = dims;
+        let plain = plain_2d_copy_len(
+            width,
+            height,
+            client.format,
+            client.ty,
+            client.src_w,
+            client.src_h,
+            client.rgba8.len(),
+            client.is_image_bitmap,
+            &self.unpack,
+        );
         let Some(needed) = plain else {
             return false;
         };
         let mut packed = self.unpack;
         packed.alignment = 1;
         packed.row_length = 0;
-        self.with_unpack(packed, |ctx| upload(ctx, &rgba8[..needed]));
+        let data = &client.rgba8[..needed];
+        self.with_unpack(packed, |ctx| match target {
+            Rgba8Target::Image2d {
+                target_gl,
+                level,
+                internal_fmt,
+            } => ctx.tex_image_2d(
+                target_gl,
+                level,
+                internal_fmt,
+                width,
+                height,
+                client.format,
+                client.ty,
+                Some(data),
+            ),
+            Rgba8Target::Sub2d {
+                target_gl,
+                level,
+                x,
+                y,
+            } => ctx.tex_sub_image_2d(
+                target_gl,
+                level,
+                x,
+                y,
+                width,
+                height,
+                client.format,
+                client.ty,
+                data,
+            ),
+            _ => debug_assert!(false, "plain RGBA8 copy is 2D only"),
+        });
         true
     }
 
-    /// Encodes the source region and installs it with a tightly packed unpack state.
-    #[allow(clippy::too_many_arguments)]
-    fn install_encoded_rgba8(
+    /// Hands encoded client bytes to the matching `tex(Sub)Image*` path.
+    fn install_bytes(
         &mut self,
-        format: u32,
-        data_type: TexDataType,
-        compact: bool,
+        target: Rgba8Target,
         dims: [i32; 3],
-        source: &Rgba8Source<'_>,
-        is_3d: bool,
-        install: impl FnOnce(&mut Self, &[u8]),
+        client: &Rgba8Client<'_>,
+        compact: bool,
+        bytes: &[u8],
     ) {
+        let [width, height, depth] = dims;
+        let (format, ty) = (client.format, client.ty);
+        match target {
+            Rgba8Target::Image2d {
+                target_gl,
+                level,
+                internal_fmt,
+            } => {
+                if compact {
+                    self.tex_image_2d_compact_u8_float(
+                        target_gl,
+                        level,
+                        internal_fmt,
+                        width,
+                        height,
+                        format,
+                        ty,
+                        bytes,
+                    );
+                } else {
+                    self.tex_image_2d(
+                        target_gl,
+                        level,
+                        internal_fmt,
+                        width,
+                        height,
+                        format,
+                        ty,
+                        Some(bytes),
+                    );
+                }
+            }
+            Rgba8Target::Sub2d {
+                target_gl,
+                level,
+                x,
+                y,
+            } => {
+                if compact {
+                    self.tex_sub_image_2d_compact_u8_float(
+                        target_gl, level, x, y, width, height, format, ty, bytes,
+                    );
+                } else {
+                    self.tex_sub_image_2d(target_gl, level, x, y, width, height, format, ty, bytes);
+                }
+            }
+            Rgba8Target::Image3d {
+                target_gl,
+                level,
+                internal_fmt,
+            } => {
+                if compact {
+                    self.tex_image_3d_compact_u8_float(
+                        target_gl,
+                        level,
+                        internal_fmt,
+                        width,
+                        height,
+                        depth,
+                        format,
+                        ty,
+                        bytes,
+                    );
+                } else {
+                    self.tex_image_3d(
+                        target_gl,
+                        level,
+                        internal_fmt,
+                        width,
+                        height,
+                        depth,
+                        format,
+                        ty,
+                        Some(bytes),
+                    );
+                }
+            }
+            Rgba8Target::Sub3d {
+                target_gl,
+                level,
+                x,
+                y,
+                z,
+            } => {
+                if compact {
+                    self.tex_sub_image_3d_compact_u8_float(
+                        target_gl, level, x, y, z, width, height, depth, format, ty, bytes,
+                    );
+                } else {
+                    self.tex_sub_image_3d(
+                        target_gl, level, x, y, z, width, height, depth, format, ty, bytes,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Runs one RGBA8 upload: geometry and format checks, the tight RGBA8 memcpy fast path,
+    /// then encoding into the destination's client layout.
+    fn upload_rgba8(&mut self, client: Rgba8Client<'_>, target: Rgba8Target, dims: [i32; 3]) {
+        if self.lost() {
+            return;
+        }
+        let bad = target.level() < 0
+            || dims.iter().any(|&v| v < 0)
+            || target.origin().iter().any(|&v| v < 0);
+        if bad {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let Some((data_type, compact)) = self.rgba8_destination(&client, target) else {
+            return;
+        };
+        if target.is_3d() {
+            if dims[2] == 0 {
+                return;
+            }
+        } else if self.plain_2d_copy(&client, target, dims) {
+            return;
+        }
+        let source = rgba8_source(&client, self.unpack);
         let encoded_ty = if compact {
             TexDataType::UnsignedByte
         } else {
             data_type
         };
         let bytes = encode_region_bounded(
-            format,
+            client.format,
             encoded_ty,
             dims[0] as usize,
             dims[1] as usize,
             dims[2] as usize,
-            source,
-            is_3d,
+            &source,
+            target.is_3d(),
             self.max_memory_bytes,
         );
         let Some(bytes) = bytes else {
             self.set_error(constants::OUT_OF_MEMORY);
             return;
         };
-        self.with_unpack(tight_unpack(), |ctx| install(ctx, &bytes));
+        self.with_unpack(tight_unpack(), |ctx| {
+            ctx.install_bytes(target, dims, &client, compact, &bytes);
+        });
     }
 
     /// Uploads a top-down RGBA8 image source into a 2D texture level.
@@ -587,88 +840,13 @@ impl GlContext {
         rgba8: &[u8],
         is_image_bitmap: bool,
     ) {
-        if self.lost() {
-            return;
-        }
-        if level < 0 || width < 0 || height < 0 {
-            self.set_error(constants::INVALID_VALUE);
-            return;
-        }
-        let Some(data_type) = self.rgba8_client_type(format, ty) else {
-            return;
-        };
-        let checked = format_validation::validate_dom_tex_image_format(
-            self.api,
-            &self.enabled_extensions,
+        let client = Rgba8Client::new(format, ty, src_w, src_h, rgba8, is_image_bitmap);
+        let target = Rgba8Target::Image2d {
+            target_gl,
+            level,
             internal_fmt,
-            format,
-            ty,
-        );
-        if let Err(code) = checked {
-            self.set_error(code);
-            return;
-        }
-        let compact = is_compact_rgba32f_source(internal_fmt, format, ty);
-        let plain = plain_2d_copy_len(
-            width,
-            height,
-            format,
-            ty,
-            src_w,
-            src_h,
-            rgba8.len(),
-            is_image_bitmap,
-            &self.unpack,
-        );
-        let installed = self.plain_2d_copy(plain, rgba8, |ctx, data| {
-            ctx.tex_image_2d(
-                target_gl,
-                level,
-                internal_fmt,
-                width,
-                height,
-                format,
-                ty,
-                Some(data),
-            );
-        });
-        if installed {
-            return;
-        }
-        let source = rgba8_source(rgba8, src_w, src_h, self.unpack, is_image_bitmap);
-        self.install_encoded_rgba8(
-            format,
-            data_type,
-            compact,
-            [width, height, 1],
-            &source,
-            false,
-            |ctx, bytes| {
-                if compact {
-                    ctx.tex_image_2d_compact_u8_float(
-                        target_gl,
-                        level,
-                        internal_fmt,
-                        width,
-                        height,
-                        format,
-                        ty,
-                        bytes,
-                    );
-                } else {
-                    ctx.tex_image_2d(
-                        target_gl,
-                        level,
-                        internal_fmt,
-                        width,
-                        height,
-                        format,
-                        ty,
-                        Some(bytes),
-                    );
-                }
-            },
-        );
+        };
+        self.upload_rgba8(client, target, [width, height, 1]);
     }
 
     /// Uploads a top-down RGBA8 image source into a 2D texture sub-rectangle.
@@ -688,57 +866,14 @@ impl GlContext {
         rgba8: &[u8],
         is_image_bitmap: bool,
     ) {
-        if self.lost() {
-            return;
-        }
-        if level < 0 || x < 0 || y < 0 || width < 0 || height < 0 {
-            self.set_error(constants::INVALID_VALUE);
-            return;
-        }
-        let Some(data_type) = self.rgba8_client_type(format, ty) else {
-            return;
+        let client = Rgba8Client::new(format, ty, src_w, src_h, rgba8, is_image_bitmap);
+        let target = Rgba8Target::Sub2d {
+            target_gl,
+            level,
+            x,
+            y,
         };
-        let level_gl_format = self.destination_level_gl_format_2d(target_gl, level);
-        if !self.check_level_upload(level_gl_format, format, ty) {
-            return;
-        }
-        let compact = level_gl_format
-            .is_some_and(|(lvl_ifmt, _)| is_compact_rgba32f_source(lvl_ifmt, format, ty));
-        let plain = plain_2d_copy_len(
-            width,
-            height,
-            format,
-            ty,
-            src_w,
-            src_h,
-            rgba8.len(),
-            is_image_bitmap,
-            &self.unpack,
-        );
-        let installed = self.plain_2d_copy(plain, rgba8, |ctx, data| {
-            ctx.tex_sub_image_2d(target_gl, level, x, y, width, height, format, ty, data);
-        });
-        if installed {
-            return;
-        }
-        let source = rgba8_source(rgba8, src_w, src_h, self.unpack, is_image_bitmap);
-        self.install_encoded_rgba8(
-            format,
-            data_type,
-            compact,
-            [width, height, 1],
-            &source,
-            false,
-            |ctx, bytes| {
-                if compact {
-                    ctx.tex_sub_image_2d_compact_u8_float(
-                        target_gl, level, x, y, width, height, format, ty, bytes,
-                    );
-                } else {
-                    ctx.tex_sub_image_2d(target_gl, level, x, y, width, height, format, ty, bytes);
-                }
-            },
-        );
+        self.upload_rgba8(client, target, [width, height, 1]);
     }
 
     /// Uploads a top-down RGBA8 image source into a 3D texture or array level.
@@ -758,67 +893,13 @@ impl GlContext {
         rgba8: &[u8],
         is_image_bitmap: bool,
     ) {
-        if self.lost() {
-            return;
-        }
-        if level < 0 || width < 0 || height < 0 || depth < 0 {
-            self.set_error(constants::INVALID_VALUE);
-            return;
-        }
-        let Some(data_type) = self.rgba8_client_type(format, ty) else {
-            return;
-        };
-        let checked = format_validation::validate_dom_tex_image_format(
-            self.api,
-            &self.enabled_extensions,
+        let client = Rgba8Client::new(format, ty, src_w, src_h, rgba8, is_image_bitmap);
+        let target = Rgba8Target::Image3d {
+            target_gl,
+            level,
             internal_fmt,
-            format,
-            ty,
-        );
-        if let Err(code) = checked {
-            self.set_error(code);
-            return;
-        }
-        let compact = is_compact_rgba32f_source(internal_fmt, format, ty);
-        if depth == 0 {
-            return;
-        }
-        let source = rgba8_source(rgba8, src_w, src_h, self.unpack, is_image_bitmap);
-        self.install_encoded_rgba8(
-            format,
-            data_type,
-            compact,
-            [width, height, depth],
-            &source,
-            true,
-            |ctx, bytes| {
-                if compact {
-                    ctx.tex_image_3d_compact_u8_float(
-                        target_gl,
-                        level,
-                        internal_fmt,
-                        width,
-                        height,
-                        depth,
-                        format,
-                        ty,
-                        bytes,
-                    );
-                } else {
-                    ctx.tex_image_3d(
-                        target_gl,
-                        level,
-                        internal_fmt,
-                        width,
-                        height,
-                        depth,
-                        format,
-                        ty,
-                        Some(bytes),
-                    );
-                }
-            },
-        );
+        };
+        self.upload_rgba8(client, target, [width, height, depth]);
     }
 
     /// Uploads a top-down RGBA8 image source into a 3D texture sub-box.
@@ -840,45 +921,15 @@ impl GlContext {
         rgba8: &[u8],
         is_image_bitmap: bool,
     ) {
-        if self.lost() {
-            return;
-        }
-        if level < 0 || x < 0 || y < 0 || z < 0 || width < 0 || height < 0 || depth < 0 {
-            self.set_error(constants::INVALID_VALUE);
-            return;
-        }
-        let Some(data_type) = self.rgba8_client_type(format, ty) else {
-            return;
+        let client = Rgba8Client::new(format, ty, src_w, src_h, rgba8, is_image_bitmap);
+        let target = Rgba8Target::Sub3d {
+            target_gl,
+            level,
+            x,
+            y,
+            z,
         };
-        let level_gl_format = self.destination_level_gl_format_3d(target_gl, level);
-        if !self.check_level_upload(level_gl_format, format, ty) {
-            return;
-        }
-        let compact = level_gl_format
-            .is_some_and(|(lvl_ifmt, _)| is_compact_rgba32f_source(lvl_ifmt, format, ty));
-        if depth == 0 {
-            return;
-        }
-        let source = rgba8_source(rgba8, src_w, src_h, self.unpack, is_image_bitmap);
-        self.install_encoded_rgba8(
-            format,
-            data_type,
-            compact,
-            [width, height, depth],
-            &source,
-            true,
-            |ctx, bytes| {
-                if compact {
-                    ctx.tex_sub_image_3d_compact_u8_float(
-                        target_gl, level, x, y, z, width, height, depth, format, ty, bytes,
-                    );
-                } else {
-                    ctx.tex_sub_image_3d(
-                        target_gl, level, x, y, z, width, height, depth, format, ty, bytes,
-                    );
-                }
-            },
-        );
+        self.upload_rgba8(client, target, [width, height, depth]);
     }
 }
 

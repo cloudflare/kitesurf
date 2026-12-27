@@ -599,33 +599,6 @@ pub(super) fn nearest_rule_4(rule: TapRule, c: Lane4) -> Option<Tap4> {
     }
 }
 
-/// Nearest taps for the mask, clamp and POT-mirror axes, which are all `i32`-exact.
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(always)]
-pub(super) fn nearest_tap4_pot(rule: TapRule, c: Lane4) -> Option<Tap4> {
-    if rule.kind == TapKind::Clamp {
-        return Some(clamp_nearest_taps(c, rule.bound));
-    }
-    let fl = c.mul(Lane4::splat_f32(rule.size() as f32)).floor();
-    // The same `i32` guard `nearest_tap_4` uses, so the results stay bit-identical.
-    if !fl.abs().lt(Lane4::splat_f32(1e9)).mask_all() {
-        return None;
-    }
-    Some(rule.tap4(fl))
-}
-
-/// Nearest taps for one fast wrap axis from its floored coordinate.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-pub(super) fn nearest_axis_fast(wrap: FastWrap, fl: Lane4) -> Tap4 {
-    let i = crate::math::trunc_i32_bounded_v128(fl.0);
-    match wrap {
-        FastWrap::PotRepeat(mask) => v128_and(i, i32x4_splat(mask)),
-        FastWrap::Clamp(max) => i32x4_min(i32x4_max(i, i32x4_splat(0)), i32x4_splat(max)),
-        FastWrap::PotMirroredRepeat(last) => mirror_taps(i, last),
-    }
-}
-
 /// Bilinear taps for one `FastWrap` axis, or `None` past the exact `i32` tap range.
 #[inline(always)]
 pub(super) fn fast_taps_4(wrap: FastWrap, coords: [f32; 4]) -> Option<QuadAxis> {

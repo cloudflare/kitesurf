@@ -19,22 +19,37 @@ pub(super) fn jump_target_counts(ops: &[Op]) -> Vec<u32> {
     counts
 }
 
+/// How an op changes the mask/loop frame stack, and the register a frame is gated on.
+enum FrameOpen {
+    Mask(Option<u16>),
+    Loop(Option<u16>),
+    Close { loop_end: bool },
+    Other,
+}
+
+fn frame_open(op: &Op) -> FrameOpen {
+    match *op {
+        Op::MaskPush { cond, .. } => FrameOpen::Mask(Some(cond)),
+        Op::ExitIf { flag, .. } | Op::ExitIfCmp { flag, .. } => FrameOpen::Mask(Some(flag)),
+        Op::IfCmp { .. } => FrameOpen::Mask(None),
+        Op::LoopLtAnd { flag, .. } => FrameOpen::Loop(Some(flag)),
+        Op::LoopPush { .. } | Op::LoopLt { .. } => FrameOpen::Loop(None),
+        Op::MaskPop => FrameOpen::Close { loop_end: false },
+        Op::LoopEnd { .. } => FrameOpen::Close { loop_end: true },
+        _ => FrameOpen::Other,
+    }
+}
+
 /// Mask-stack depth before each op, matching `verify_ops`' linear accounting.
 pub(super) fn mask_depths(ops: &[Op]) -> Vec<usize> {
     let mut depths = Vec::with_capacity(ops.len());
     let mut depth = 0usize;
     for op in ops {
         depths.push(depth);
-        match op {
-            Op::MaskPush { .. }
-            | Op::IfCmp { .. }
-            | Op::ExitIf { .. }
-            | Op::ExitIfCmp { .. }
-            | Op::LoopPush { .. }
-            | Op::LoopLt { .. }
-            | Op::LoopLtAnd { .. } => depth += 1,
-            Op::MaskPop | Op::LoopEnd { .. } => depth = depth.saturating_sub(1),
-            _ => {}
+        match frame_open(op) {
+            FrameOpen::Mask(_) | FrameOpen::Loop(_) => depth += 1,
+            FrameOpen::Close { .. } => depth = depth.saturating_sub(1),
+            FrameOpen::Other => {}
         }
     }
     depths
@@ -46,20 +61,17 @@ pub(super) fn innermost_loops(ops: &[Op]) -> Vec<Option<(usize, usize)>> {
     let mut closes: Vec<Option<usize>> = vec![None; ops.len()];
     let mut stack: Vec<Option<usize>> = Vec::new();
     for (i, op) in ops.iter().enumerate() {
-        match op {
-            Op::MaskPush { .. } | Op::IfCmp { .. } | Op::ExitIf { .. } | Op::ExitIfCmp { .. } => {
-                stack.push(None)
-            }
-            Op::LoopPush { .. } | Op::LoopLt { .. } | Op::LoopLtAnd { .. } => stack.push(Some(i)),
-            Op::MaskPop => {
-                stack.pop();
-            }
-            Op::LoopEnd { .. } => {
+        match frame_open(op) {
+            FrameOpen::Mask(_) => stack.push(None),
+            FrameOpen::Loop(_) => stack.push(Some(i)),
+            FrameOpen::Close { loop_end } => {
                 if let Some(Some(open)) = stack.pop() {
-                    closes[open] = Some(i);
+                    if loop_end {
+                        closes[open] = Some(i);
+                    }
                 }
             }
-            _ => {}
+            FrameOpen::Other => {}
         }
     }
 
@@ -67,19 +79,15 @@ pub(super) fn innermost_loops(ops: &[Op]) -> Vec<Option<(usize, usize)>> {
     let mut stack: Vec<Option<usize>> = Vec::new();
     for (i, op) in ops.iter().enumerate() {
         if let Some(Some(open)) = stack.last().copied() {
-            if let Some(close) = closes[open] {
-                loops[i] = Some((open, close));
-            }
+            loops[i] = closes[open].map(|close| (open, close));
         }
-        match op {
-            Op::MaskPush { .. } | Op::IfCmp { .. } | Op::ExitIf { .. } | Op::ExitIfCmp { .. } => {
-                stack.push(None)
-            }
-            Op::LoopPush { .. } | Op::LoopLt { .. } | Op::LoopLtAnd { .. } => stack.push(Some(i)),
-            Op::MaskPop | Op::LoopEnd { .. } => {
+        match frame_open(op) {
+            FrameOpen::Mask(_) => stack.push(None),
+            FrameOpen::Loop(_) => stack.push(Some(i)),
+            FrameOpen::Close { .. } => {
                 stack.pop();
             }
-            _ => {}
+            FrameOpen::Other => {}
         }
     }
     loops
@@ -260,49 +268,20 @@ pub(super) fn taint_closure(
     Some(tainted)
 }
 
-/// Pure lane-wise ALU that `if_convert` may keep inside a converted block.
+/// Pure lane-wise ALU that `if_convert` may keep inside a converted block: every op with a
+/// plain destination except the transcendental and integer-modulo forms.
 pub(super) fn is_convertible_pure(op: Op) -> bool {
-    matches!(
+    if matches!(
         op,
-        Op::Mov { .. }
-            | Op::Add { .. }
-            | Op::Sub { .. }
-            | Op::Mul { .. }
-            | Op::MulAdd { .. }
-            | Op::Div { .. }
-            | Op::Neg { .. }
-            | Op::Min { .. }
-            | Op::Max { .. }
-            | Op::Clamp { .. }
-            | Op::Abs { .. }
-            | Op::Sqrt { .. }
-            | Op::Rsqrt { .. }
-            | Op::Floor { .. }
-            | Op::Fract { .. }
-            | Op::Lt { .. }
-            | Op::Le { .. }
-            | Op::Gt { .. }
-            | Op::Ge { .. }
-            | Op::Eq { .. }
-            | Op::Ne { .. }
-            | Op::IntBin { .. }
-            | Op::IntUn { .. }
-            | Op::And { .. }
-            | Op::Or { .. }
-            | Op::Not { .. }
-            | Op::Select { .. }
-            | Op::Dot3 { .. }
-            | Op::Cross3 { .. }
-            | Op::Norm3 { .. }
-            | Op::VecMov { .. }
-            | Op::VecBin { .. }
-            | Op::VecBinS { .. }
-            | Op::VecUn { .. }
-            | Op::VecFmaddS { .. }
-            | Op::VecFmadd { .. }
-            | Op::VecFmsubS { .. }
-            | Op::VecSelect { .. }
-    )
+        Op::Mod { .. } | Op::FloorMod { .. } | Op::Exp2 { .. } | Op::Log2 { .. }
+    ) {
+        return false;
+    }
+    if matches!(op, Op::Cross3 { .. } | Op::Norm3 { .. }) {
+        return true;
+    }
+    let mut probe = op;
+    tail_alu_dst(&mut probe).is_some()
 }
 
 /// Reserves `count` consecutive registers above the current program, if the index space allows.
@@ -486,19 +465,20 @@ pub(super) fn try_convert_if(
     };
     for (lo, hi, in_else) in arms {
         for op in &ops[lo..hi] {
+            let swap = |a: u16, b: u16| if in_else { (b, a) } else { (a, b) };
             match *op {
                 Op::MaskedMov { dst, src } => {
                     if !arm_ok(dst, 1) {
                         return None;
                     }
-                    let (t, f) = if in_else { (dst, src) } else { (src, dst) };
+                    let (t, f) = swap(src, dst);
                     block.push(Op::Select { dst, cond, t, f });
                 }
                 Op::VecMaskedMov { count, dst, src } => {
                     if !arm_ok(dst, u16::from(count)) {
                         return None;
                     }
-                    let (t, f) = if in_else { (dst, src) } else { (src, dst) };
+                    let (t, f) = swap(src, dst);
                     block.push(Op::VecSelect {
                         count,
                         dst,
@@ -520,7 +500,7 @@ pub(super) fn try_convert_if(
                         _ => Op::Mul { dst: tmp, a, b },
                     };
                     block.push(arith);
-                    let (t, f) = if in_else { (dst, tmp) } else { (tmp, dst) };
+                    let (t, f) = swap(tmp, dst);
                     block.push(Op::Select { dst, cond, t, f });
                 }
                 Op::MaskedMulAdd { dst, a, b, c } => {
@@ -529,7 +509,7 @@ pub(super) fn try_convert_if(
                     }
                     let tmp = alloc_fresh(&mut next, 1)?;
                     block.push(Op::MulAdd { dst: tmp, a, b, c });
-                    let (t, f) = if in_else { (dst, tmp) } else { (tmp, dst) };
+                    let (t, f) = swap(tmp, dst);
                     block.push(Op::Select { dst, cond, t, f });
                 }
                 Op::VecMaskedFmaddS {
@@ -550,7 +530,7 @@ pub(super) fn try_convert_if(
                         s,
                         c,
                     });
-                    let (t, f) = if in_else { (dst, tmp) } else { (tmp, dst) };
+                    let (t, f) = swap(tmp, dst);
                     block.push(Op::VecSelect {
                         count,
                         dst,
@@ -581,6 +561,32 @@ pub(super) fn try_convert_if(
     Some((pop_at, block))
 }
 
+/// Rewrites `ops` with `plan(i)`, which returns the end index and replacement ops for a
+/// convertible block at `i`, or `None` to keep the op. Jump targets are remapped onto the new
+/// stream.
+fn rewrite_blocks(ops: &[Op], mut plan: impl FnMut(usize) -> Option<(usize, Vec<Op>)>) -> Vec<Op> {
+    let mut out = Vec::with_capacity(ops.len());
+    let mut remap = vec![0u32; ops.len() + 1];
+    let mut i = 0;
+    while i < ops.len() {
+        remap[i] = out.len() as u32;
+        if let Some((i_end, block)) = plan(i) {
+            for slot in &mut remap[i + 1..i_end] {
+                *slot = out.len() as u32;
+            }
+            out.extend(block);
+            remap[i_end] = out.len() as u32;
+            i = i_end + 1;
+            continue;
+        }
+        out.push(ops[i]);
+        i += 1;
+    }
+    remap[ops.len()] = out.len() as u32;
+    remap_targets(&mut out, &remap);
+    out
+}
+
 /// Converts a tiny `if` whose body only writes fresh temps and mask-merges registers into
 /// branchless `Select`s, handling both `MaskPush` and fused `IfCmp` forms. Returns `None` when no
 /// such head exists, so a branch-free shader keeps its op vector and skips the dataflow indexes.
@@ -608,12 +614,8 @@ pub(super) fn if_convert(
     let blocks = block_ids(ops);
     refs.rebuild(ops, max_reg(ops).max(inits.len()));
     let refs = &*refs;
-    let mut out = Vec::with_capacity(ops.len());
-    let mut remap = vec![0u32; ops.len() + 1];
-    let mut i = 0;
-    while i < ops.len() {
-        remap[i] = out.len() as u32;
-        if let Some((i_end, block)) = try_convert_if(
+    let out = rewrite_blocks(ops, |i| {
+        try_convert_if(
             ops,
             refs,
             i,
@@ -624,20 +626,8 @@ pub(super) fn if_convert(
             &blocks,
             inits,
             next_reg,
-        ) {
-            for slot in &mut remap[i + 1..i_end] {
-                *slot = out.len() as u32;
-            }
-            out.extend(block);
-            remap[i_end] = out.len() as u32;
-            i = i_end + 1;
-            continue;
-        }
-        out.push(ops[i]);
-        i += 1;
-    }
-    remap[ops.len()] = out.len() as u32;
-    remap_targets(&mut out, &remap);
+        )
+    });
     Some(Box::new(out))
 }
 
@@ -709,33 +699,31 @@ pub(super) fn pow_chain(exp: f32, dst: u16, a: u16, next: &mut usize) -> Option<
     }
     let total = pow_mul_count(n) as usize;
     let mut chain = Vec::with_capacity(total);
-    let mut acc = a;
-    let mut emitted = 0usize;
-    for k in (0..31 - n.leading_zeros()).rev() {
-        let dest = if emitted + 1 == total {
-            dst
+    let (mut acc, mut emitted) = (a, 0usize);
+    let dest = |next: &mut usize, emitted: usize| {
+        if emitted + 1 == total {
+            Some(dst)
         } else {
-            alloc_fresh(next, 1)?
-        };
+            alloc_fresh(next, 1)
+        }
+    };
+    for k in (0..31 - n.leading_zeros()).rev() {
+        let d = dest(next, emitted)?;
         chain.push(Op::Mul {
-            dst: dest,
+            dst: d,
             a: acc,
             b: acc,
         });
-        acc = dest;
+        acc = d;
         emitted += 1;
         if n & (1 << k) != 0 {
-            let dest = if emitted + 1 == total {
-                dst
-            } else {
-                alloc_fresh(next, 1)?
-            };
+            let d = dest(next, emitted)?;
             chain.push(Op::Mul {
-                dst: dest,
+                dst: d,
                 a: acc,
                 b: a,
             });
-            acc = dest;
+            acc = d;
             emitted += 1;
         }
     }
@@ -861,6 +849,56 @@ pub(super) fn one_const(
     Some(r)
 }
 
+/// Fresh-register and constant state threaded through the `Pow` expansions.
+struct PowState<'a> {
+    one_reg: &'a mut Option<u16>,
+    created: &'a mut Vec<(u16, f32)>,
+    next: &'a mut usize,
+}
+
+/// The ops that replace `Pow(dst, a, exp)` for a draw-constant exponent, or `None` when the
+/// expansion needs more registers than the index space allows.
+fn const_pow_chain(exp: f32, dst: u16, a: u16, st: &mut PowState) -> Option<Vec<Op>> {
+    if exp == 0.0 {
+        let src = one_const(st.one_reg, st.created, st.next)?;
+        return Some(vec![Op::Mov { dst, src }]);
+    }
+    if exp == 1.0 {
+        return Some(vec![Op::Mov { dst, src: a }]);
+    }
+    if exp == 0.5 {
+        return Some(vec![Op::Sqrt { dst, src: a }]);
+    }
+    if exp == -0.5 {
+        return Some(vec![Op::Rsqrt { dst, src: a }]);
+    }
+    if exp == 0.25 {
+        let mut trial = *st.next;
+        let first = alloc_fresh(&mut trial, 1)?;
+        *st.next = trial;
+        return Some(vec![
+            Op::Sqrt { dst: first, src: a },
+            Op::Sqrt { dst, src: first },
+        ]);
+    }
+    if let Some((n, negative)) = half_pow_magnitude(exp) {
+        let mut trial = *st.next;
+        let one = if negative { *st.one_reg } else { None };
+        let (chain, materialized) = pow_half_chain(n, negative, dst, a, one, &mut trial)?;
+        if let Some(reg) = materialized {
+            st.created.push((reg, 1.0));
+            *st.one_reg = Some(reg);
+        }
+        *st.next = trial;
+        return Some(chain);
+    }
+    if let Some(mag) = neg_pow_magnitude(exp) {
+        let one = one_const(st.one_reg, st.created, st.next)?;
+        return pow_neg_chain(mag, dst, a, one, st.next);
+    }
+    pow_chain(exp, dst, a, st.next)
+}
+
 /// Replaces `Pow` with a draw-constant exponent by its cheapest exact form, so Phong shininess
 /// and Schlick `pow(x, 5.0)` stop paying the per-quad transcendental. Runs after copy propagation
 /// so a negative literal's `Neg` of a constant has already resolved to the constant register.
@@ -894,68 +932,17 @@ pub(super) fn reduce_const_pow(shader: &mut CompiledShader) -> bool {
             out.push(*op);
             continue;
         };
-        let exp = f32::from_bits(bits);
-        if exp == 0.0 {
-            let Some(src) = one_const(&mut one_reg, &mut created, &mut next) else {
-                out.push(*op);
-                continue;
-            };
-            out.push(Op::Mov { dst, src });
-            changed = true;
-        } else if exp == 1.0 {
-            out.push(Op::Mov { dst, src: a });
-            changed = true;
-        } else if exp == 0.5 {
-            out.push(Op::Sqrt { dst, src: a });
-            changed = true;
-        } else if exp == -0.5 {
-            out.push(Op::Rsqrt { dst, src: a });
-            changed = true;
-        } else if exp == 0.25 {
-            let mut trial = next;
-            let Some(first) = alloc_fresh(&mut trial, 1) else {
-                out.push(*op);
-                continue;
-            };
-            out.push(Op::Sqrt { dst: first, src: a });
-            out.push(Op::Sqrt { dst, src: first });
-            next = trial;
-            changed = true;
-        } else if let Some((n, negative)) = half_pow_magnitude(exp) {
-            let mut trial = next;
-            let one = if negative { one_reg } else { None };
-            match pow_half_chain(n, negative, dst, a, one, &mut trial) {
-                Some((chain, materialized)) => {
-                    out.extend(chain);
-                    if let Some(reg) = materialized {
-                        created.push((reg, 1.0));
-                        one_reg = Some(reg);
-                    }
-                    next = trial;
-                    changed = true;
-                }
-                None => out.push(*op),
+        let mut state = PowState {
+            one_reg: &mut one_reg,
+            created: &mut created,
+            next: &mut next,
+        };
+        match const_pow_chain(f32::from_bits(bits), dst, a, &mut state) {
+            Some(chain) => {
+                out.extend(chain);
+                changed = true;
             }
-        } else if let Some(mag) = neg_pow_magnitude(exp) {
-            let Some(one) = one_const(&mut one_reg, &mut created, &mut next) else {
-                out.push(*op);
-                continue;
-            };
-            match pow_neg_chain(mag, dst, a, one, &mut next) {
-                Some(chain) => {
-                    out.extend(chain);
-                    changed = true;
-                }
-                None => out.push(*op),
-            }
-        } else {
-            match pow_chain(exp, dst, a, &mut next) {
-                Some(chain) => {
-                    out.extend(chain);
-                    changed = true;
-                }
-                None => out.push(*op),
-            }
+            None => out.push(*op),
         }
     }
     if !changed {
@@ -1054,14 +1041,12 @@ pub(super) fn rewrite_tail_branch(
                 if reads_blocked(&renamed, blocked, env) {
                     return None;
                 }
-                let (old_dst, width) = {
-                    let (dst, width) = tail_alu_dst(&mut renamed)?;
-                    (*dst, width)
+                let (old_dst, width) = match tail_alu_dst(&mut renamed) {
+                    Some((dst, width)) => (*dst, width),
+                    None => return None,
                 };
-                {
-                    let mut state = ScalarReadState::new(ScalarReadMap::Regs(&*env));
-                    renamed.for_each_scalar_read_mut(&mut state);
-                }
+                let mut state = ScalarReadState::new(ScalarReadMap::Regs(&*env));
+                renamed.for_each_scalar_read_mut(&mut state);
                 renamed.for_each_read_range_mut(|base, _| {
                     if let Some(value) = env.get(*base) {
                         *base = value;
@@ -1122,51 +1107,31 @@ pub(super) fn if_convert_exit_tails(
     }
     let targets = jump_target_counts(ops);
     let depths = mask_depths(ops);
-    let mut out = Vec::with_capacity(ops.len());
-    let mut remap = vec![0u32; ops.len() + 1];
     // Mask frames on the current push chain, with the register each frame's mask is a subset of.
     let mut frames: Vec<Option<u16>> = Vec::new();
     let mut loops = 0usize;
-    let mut i = 0;
-    while i < ops.len() {
-        remap[i] = out.len() as u32;
-        if let Some((i_end, block)) =
+    let out = rewrite_blocks(ops, |i| {
+        if let Some(converted) =
             try_convert_exit_tail(ops, i, &targets, &depths, &frames, loops, consts, next_reg)
         {
-            for slot in &mut remap[i + 1..i_end] {
-                *slot = out.len() as u32;
-            }
-            out.extend(block);
-            remap[i_end] = out.len() as u32;
-            i = i_end + 1;
-            continue;
+            return Some(converted);
         }
-        match ops[i] {
-            Op::MaskPush { cond, .. } => frames.push(Some(cond)),
-            Op::ExitIf { flag, .. } | Op::ExitIfCmp { flag, .. } => frames.push(Some(flag)),
-            Op::LoopLtAnd { flag, .. } => {
-                frames.push(Some(flag));
+        match frame_open(&ops[i]) {
+            FrameOpen::Mask(flag) => frames.push(flag),
+            FrameOpen::Loop(flag) => {
+                frames.push(flag);
                 loops += 1;
             }
-            Op::IfCmp { .. } => frames.push(None),
-            Op::LoopPush { .. } | Op::LoopLt { .. } => {
-                frames.push(None);
-                loops += 1;
-            }
-            Op::MaskPop => {
+            FrameOpen::Close { loop_end } => {
                 frames.pop();
+                if loop_end {
+                    loops = loops.saturating_sub(1);
+                }
             }
-            Op::LoopEnd { .. } => {
-                frames.pop();
-                loops = loops.saturating_sub(1);
-            }
-            _ => {}
+            FrameOpen::Other => {}
         }
-        out.push(ops[i]);
-        i += 1;
-    }
-    remap[ops.len()] = out.len() as u32;
-    remap_targets(&mut out, &remap);
+        None
+    });
     Some(out)
 }
 
@@ -1216,7 +1181,8 @@ pub(super) fn try_convert_exit_tail(
     }
 
     let mut next = *next_reg;
-    let bound = max_reg(ops).max(next);
+    let regs = max_reg(ops);
+    let bound = regs.max(next);
     let mut then_env = RegMap::new(bound);
     let mut else_env = RegMap::new(bound);
     let mut then_masked = RegMap::new(bound);
@@ -1244,28 +1210,20 @@ pub(super) fn try_convert_exit_tail(
     if then_masked
         .get(flag)
         .is_some_and(|v| !is_zero_const(v, consts))
-    {
-        return None;
-    }
-    if else_masked
-        .get(flag)
-        .is_some_and(|v| !is_zero_const(v, consts))
+        || else_masked
+            .get(flag)
+            .is_some_and(|v| !is_zero_const(v, consts))
     {
         return None;
     }
     // A hoisted arm output no longer exists in its original register, so anything outside the
     // window that reads it would observe the pre-window value instead.
-    let mut outside = vec![false; max_reg(ops)];
-    if loops == 0 {
-        for op in &ops[p + 1..] {
-            mark_reads(op, &mut outside, true);
+    let mut outside = vec![false; regs];
+    for (j, op) in ops.iter().enumerate() {
+        if (loops == 0 && j <= p) || (loops > 0 && (i..=p).contains(&j)) {
+            continue;
         }
-    } else {
-        for (j, op) in ops.iter().enumerate() {
-            if j < i || j > p {
-                mark_reads(op, &mut outside, true);
-            }
-        }
+        mark_reads(op, &mut outside, true);
     }
     if then_alu
         .iter()
@@ -1319,24 +1277,21 @@ pub(super) fn try_convert_exit_tail(
     }
     // Inside a mask the merged value lands in a fresh run first, so the selects pack into one
     // `VecSelect` and the merges into one `VecMaskedMov`; inactive outer lanes stay untouched.
-    if depths.get(i).copied().unwrap_or(0) == 0 {
-        for &(r, t, f) in &pairs {
-            block.push(Op::Select { dst: r, cond, t, f });
-        }
-    } else if !pairs.is_empty() {
-        let base = alloc_fresh(&mut next, pairs.len())?;
-        for (k, &(_, t, f)) in pairs.iter().enumerate() {
-            block.push(Op::Select {
-                dst: base.wrapping_add(k as u16),
-                cond,
-                t,
-                f,
-            });
-        }
+    let masked = depths.get(i).copied().unwrap_or(0) > 0;
+    let base = if masked && !pairs.is_empty() {
+        Some(alloc_fresh(&mut next, pairs.len())?)
+    } else {
+        None
+    };
+    for (k, &(r, t, f)) in pairs.iter().enumerate() {
+        let dst = base.map_or(r, |b| b.wrapping_add(k as u16));
+        block.push(Op::Select { dst, cond, t, f });
+    }
+    if let Some(b) = base {
         for (k, &(r, _, _)) in pairs.iter().enumerate() {
             block.push(Op::MaskedMov {
                 dst: r,
-                src: base.wrapping_add(k as u16),
+                src: b.wrapping_add(k as u16),
             });
         }
     }

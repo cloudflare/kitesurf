@@ -465,6 +465,7 @@ pub(super) fn clamp_nearest_taps(c: Lane4, max: i32) -> Tap4 {
     ClampNearestAxis::new(max).taps(c)
 }
 
+#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
 pub(super) fn clamp_linear_taps(c: Lane4, max: i32) -> QuadAxis {
     let x = c

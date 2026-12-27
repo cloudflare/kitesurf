@@ -383,26 +383,6 @@ pub(super) fn blend_quad_npot(
     core::array::from_fn(|c| px[c].mul(scale))
 }
 
-/// `blend_quad_npot` writing quad `q` straight into `out`, so callers keep no color array.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn blend_quad_npot_into(
-    out: &mut [Lane16; 4],
-    q: usize,
-    pixels: &[[u8; 4]],
-    w: usize,
-    x: QuadAxis,
-    y: QuadAxis,
-) {
-    let scale = Lane4::splat_f32(INV_255_65536);
-    let (p00, p10, p01, p11) = row_taps(pixels, w, x, y);
-    let px = bilerp_rgba8_quad(p00, p10, p01, p11, fixed_weights4(x.2), fixed_weights4(y.2));
-    out[0].0[q] = px[0].mul(scale);
-    out[1].0[q] = px[1].mul(scale);
-    out[2].0[q] = px[2].mul(scale);
-    out[3].0[q] = px[3].mul(scale);
-}
-
 /// Fixed-point bilinear weights in `0..=256`, one per lane, in the target's vector form.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(super) type Weight4 = v128;
