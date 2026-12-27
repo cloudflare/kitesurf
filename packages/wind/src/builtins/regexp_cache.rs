@@ -503,16 +503,6 @@ pub fn advance_string_index(input: &[u16], index: u32, unicode: bool) -> u32 {
     }
 }
 
-/// `AdvanceStringIndex` for a `lastIndex` that may be larger than a `u32`.
-pub(crate) fn advance_index(input: &[u16], index: u64, unicode: bool) -> u64 {
-    match u32::try_from(index) {
-        Ok(at) if (at as usize) < input.len() => {
-            u64::from(advance_string_index(input, at, unicode))
-        }
-        _ => index.saturating_add(1),
-    }
-}
-
 fn escape_heap(heap: &mut Heap, input: StringId, escape: fn(&[u16]) -> Vec<u16>) -> StringId {
     let units = heap.strings.code_units(input);
     heap.strings.intern_utf16(&escape(&units))
