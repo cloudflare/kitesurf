@@ -38,6 +38,9 @@ const CHECKPOINT_HOT_WALKS: u8 = 2;
 /// Total checkpoint entries kept across all heads before checkpoints stop growing.
 const MAX_CHECKPOINT_ENTRIES: usize = 65_536;
 
+/// Deep-walk counter slots; heads at or past this id are never tracked.
+const MAX_DEEP_WALK_SLOTS: usize = MAX_CHECKPOINT_ENTRIES;
+
 trait PoolIndex: Copy {
     fn from_index(index: usize) -> Self;
     fn index(self) -> usize;
@@ -98,7 +101,24 @@ fn canonicalize<T>(value: T, canonical: fn(T) -> T) -> T {
 struct CustomPropView {
     head: CustomPropsId,
     epoch: u32,
-    slots: Vec<(u32, Option<AtomId>)>,
+    slots: Vec<(u32, u32)>,
+}
+
+/// Pack a view slot value: zero is no value, else the atom index plus one.
+#[inline]
+fn pack_view_value(value: Option<AtomId>) -> u32 {
+    match value {
+        Some(atom) => atom.as_u32() + 1,
+        None => 0,
+    }
+}
+
+#[inline]
+fn unpack_view_value(packed: u32) -> Option<AtomId> {
+    match packed {
+        0 => None,
+        other => Some(AtomId(other - 1)),
+    }
 }
 
 impl CustomPropView {
@@ -108,7 +128,7 @@ impl CustomPropView {
             return None;
         }
         match self.slots.get(name.as_u32() as usize) {
-            Some(&(epoch, value)) if epoch == self.epoch => Some(value),
+            Some(&(epoch, packed)) if epoch == self.epoch => Some(unpack_view_value(packed)),
             _ => Some(None),
         }
     }
@@ -122,10 +142,10 @@ impl CustomPropView {
         self.head = head;
     }
 
-    fn slot(&mut self, name: AtomId) -> &mut (u32, Option<AtomId>) {
+    fn slot(&mut self, name: AtomId) -> &mut (u32, u32) {
         let at = name.as_u32() as usize;
         if self.slots.len() <= at {
-            self.slots.resize(at + 1, (0, None));
+            self.slots.resize(at + 1, (0, 0));
         }
         &mut self.slots[at]
     }
@@ -133,9 +153,10 @@ impl CustomPropView {
     /// Record an inherited link; links nearer the head were recorded first and win.
     fn fill(&mut self, name: AtomId, value: Option<AtomId>) {
         let epoch = self.epoch;
+        let packed = pack_view_value(value);
         let slot = self.slot(name);
         if slot.0 != epoch {
-            *slot = (epoch, value);
+            *slot = (epoch, packed);
         }
     }
 
@@ -149,17 +170,9 @@ impl CustomPropView {
         if self.epoch == 0 || self.head != parent {
             return;
         }
-        *self.slot(name) = (self.epoch, value);
+        *self.slot(name) = (self.epoch, pack_view_value(value));
         self.head = id;
     }
-}
-
-fn custom_prop_key(parent: CustomPropsId, name: AtomId, value: Option<AtomId>) -> u64 {
-    let mut hasher = FxHasher::default();
-    parent.hash(&mut hasher);
-    name.hash(&mut hasher);
-    value.hash(&mut hasher);
-    hasher.finish()
 }
 
 fn table_capacity(count: usize) -> usize {
@@ -293,6 +306,14 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> Interner<T, Id> {
 
     fn get(&self, id: Id) -> &T {
         self.items.get(id.index()).unwrap_or(self.initial)
+    }
+
+    /// Id of an interned value without growing the lookup table.
+    fn lookup(&self, value: &T) -> Option<Id> {
+        if self.slots.is_empty() && *self.initial == *value {
+            return Some(Id::from_index(0));
+        }
+        self.lookup_id(hash_item(value), value)
     }
 
     fn release_lookup(&mut self) {
@@ -516,7 +537,6 @@ pub struct StylePool {
     paints: InheritedInterner<PaintStyle, PaintStyleId>,
     custom_props: Interner<CustomPropsEntry, CustomPropsId>,
     custom_prop_values: LazyAtomTable,
-    custom_prop_cache: FxHashMap<u64, CustomPropsId>,
     custom_prop_index: RefCell<CustomPropIndex>,
     custom_prop_view: CustomPropView,
     expanded_kept_bytes: usize,
@@ -559,7 +579,6 @@ impl StylePool {
             paints: InheritedInterner::with_initial_lazy(&INITIAL_PAINT),
             custom_props: Interner::with_initial_lazy(&INITIAL_CUSTOM_PROP),
             custom_prop_values: LazyAtomTable::default(),
-            custom_prop_cache: FxHashMap::default(),
             custom_prop_index: RefCell::new(CustomPropIndex::default()),
             custom_prop_view: CustomPropView::default(),
             expanded_kept_bytes: 0,
@@ -747,8 +766,6 @@ impl StylePool {
         index.deep_walks.shrink_to_fit();
         index.checkpoint_entries = 0;
         self.custom_prop_view = CustomPropView::default();
-        self.custom_prop_cache.clear();
-        self.custom_prop_cache.shrink_to_fit();
         self.inherited_custom_cache.clear();
         self.inherited_custom_cache.shrink_to_fit();
         if let Some(cold) = &mut self.cold {
@@ -858,13 +875,11 @@ impl StylePool {
         name: AtomId,
         value: Option<AtomId>,
     ) -> CustomPropsId {
-        let key = custom_prop_key(parent, name, value);
         let id = self.custom_props.intern(CustomPropsEntry {
             parent,
             name,
             value,
         });
-        self.custom_prop_cache.insert(key, id);
         self.custom_prop_view.advance(parent, id, name, value);
         id
     }
@@ -899,17 +914,18 @@ impl StylePool {
         }
     }
 
+    /// Id of an already interned link for this triple, without touching the chain.
     fn cached_custom_prop(
         &self,
         parent: CustomPropsId,
         name: AtomId,
         value: Option<AtomId>,
     ) -> Option<CustomPropsId> {
-        let key = custom_prop_key(parent, name, value);
-        let id = *self.custom_prop_cache.get(&key)?;
-        let entry = self.custom_props.get(id);
-        let matches = entry.parent == parent && entry.name == name && entry.value == value;
-        matches.then_some(id)
+        self.custom_props.lookup(&CustomPropsEntry {
+            parent,
+            name,
+            value,
+        })
     }
 
     fn custom_prop_value(&self, value: Option<AtomId>) -> Option<&str> {
@@ -1025,7 +1041,7 @@ impl StylePool {
     fn note_deep_walk(&self, id: CustomPropsId) -> bool {
         let position = id.index();
         let mut state = self.custom_prop_index.borrow_mut();
-        if state.checkpoints_frozen {
+        if state.checkpoints_frozen || position >= MAX_DEEP_WALK_SLOTS {
             return false;
         }
         if state.deep_walks.len() <= position {
@@ -1599,7 +1615,7 @@ mod tests {
         boxed.ext = ext_id;
         let box_id = pool.intern_box(boxed);
         pool.release_lookup_tables();
-        assert!(pool.custom_prop_cache.is_empty());
+        assert!(pool.custom_props.slots.is_empty());
         assert_eq!(pool.get(box_id).display, DisplayMode::Block);
         assert_eq!(pool.get(box_id).padding, [LengthPct::Px(3.0); 4]);
         assert_eq!(pool.paint(paint_id).color, Rgba8::rgba(1, 2, 3, 255));
