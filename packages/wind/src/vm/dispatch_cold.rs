@@ -84,7 +84,6 @@ impl Pin {
     /// the loop does not have to.
     #[cold]
     #[inline(never)]
-    #[optimize(size)]
     pub(super) fn registers(vm: &mut Vm) -> *mut Value {
         let base = vm.top_reg_base();
         vm.regs.as_mut_ptr().wrapping_add(base)
@@ -460,7 +459,6 @@ fn typed_set_view_inner(vm: &mut Vm, payload: u32, index: u32, value: Value) -> 
 /// so `run_u32` never allocates a shadow-stack sret slot for `Option<Value>`.
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 fn typed_get_view(vm: &Vm, payload: u32, index: u32) -> Value {
     typed_get_view_inner(vm, payload, index).unwrap_or(Value::EMPTY)
 }
@@ -469,7 +467,6 @@ fn typed_get_view(vm: &Vm, payload: u32, index: u32) -> Value {
 /// cold and avoids an aggregate return in `run_u32`.
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 fn typed_set_view(vm: &mut Vm, payload: u32, index: u32, value: Value) -> u8 {
     match typed_set_view_inner(vm, payload, index, value) {
         None => 0,
@@ -648,7 +645,6 @@ pub(super) fn fast_binary_const(op: BinaryConstOp, left: Value, right: Value) ->
 /// The comparisons that the interpreter loop leaves out to stay small.
 /// All arguments and the result of this call fit in machine registers.
 #[inline(never)]
-#[optimize(size)]
 fn compare_constant(op: BinaryConstOp, left: Value, right: Value) -> Option<bool> {
     Some(match op {
         BinaryConstOp::Gt => compare_fast(Opcode::Lt, right, left)?,
@@ -671,7 +667,6 @@ fn compare_constant(op: BinaryConstOp, left: Value, right: Value) -> Option<bool
 }
 #[inline(never)]
 #[cold]
-#[optimize(size)]
 pub(super) fn binary_const_slow(
     vm: &mut Vm,
     host: Host<'_>,
@@ -767,7 +762,6 @@ pub(super) fn fast_read_upval(_pin: Pin, vm: &Vm, index: usize) -> Option<Value>
 /// has more variables than the frame says.
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn read_upval_slow(vm: &mut Vm, index: usize, pc: u32) -> Op {
     let frame = vm.frames.len() - 1;
     match super::upvalue::read_upval(vm, frame, index) {
@@ -797,7 +791,6 @@ pub(super) fn fast_write_upval(_pin: Pin, vm: &mut Vm, index: usize, value: Valu
 }
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn write_upval_slow(vm: &mut Vm, index: usize, value: Value, pc: u32) -> Op {
     let frame = vm.frames.len() - 1;
     if super::upvalue::write_upval(vm, frame, index, value) {
@@ -826,7 +819,6 @@ pub(super) fn compare_fast(op: Opcode, left: Value, right: Value) -> Option<bool
 }
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn cold_compare(
     vm: &mut Vm,
     host: Host<'_>,
@@ -944,7 +936,6 @@ pub(super) enum BackwardOutcome {
 }
 /// Collects, and returns whether the registers have moved. An embedder first writes back what it
 /// has cached, which can call a setter of the page, and its frames need registers as well.
-#[optimize(size)]
 fn collect_moves_registers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> bool {
     let before = vm.regs.as_ptr();
     let _ = vm.collect_due(host);
@@ -952,7 +943,6 @@ fn collect_moves_registers(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> bool {
 }
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn backward_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

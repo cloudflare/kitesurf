@@ -526,7 +526,6 @@ fn run_element_job(
 
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 fn run_cold_job(vm: &mut Vm, host: Host<'_>, job: Job, root_base: usize) -> R<()> {
     vm.active_job = Some(job);
     let outcome = match job.0 {

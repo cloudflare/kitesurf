@@ -43,7 +43,6 @@ impl DelegatePhase {
     }
 }
 
-#[optimize(size)]
 fn delegate_method(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -54,7 +53,6 @@ fn delegate_method(
     user_get(vm, host, obj, key)
 }
 
-#[optimize(size)]
 pub(super) fn delegate_op(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -145,7 +143,6 @@ pub(super) fn delegate_op(
     outcome
 }
 
-#[optimize(size)]
 pub(super) fn suspend_await(
     vm: &mut Vm,
     payload: u32,
@@ -163,7 +160,6 @@ pub(super) fn suspend_await(
     Ok(Ok(Value::UNDEFINED))
 }
 
-#[optimize(size)]
 #[allow(clippy::too_many_arguments)]
 fn inject_error(
     vm: &mut Vm,
@@ -188,7 +184,6 @@ fn inject_error(
     )
 }
 
-#[optimize(size)]
 #[allow(clippy::too_many_arguments)]
 fn resume_with_value(
     vm: &mut Vm,
@@ -213,7 +208,6 @@ fn resume_with_value(
     )
 }
 
-#[optimize(size)]
 #[allow(clippy::too_many_arguments)]
 fn finish_return(
     vm: &mut Vm,
@@ -232,7 +226,6 @@ fn finish_return(
     resume_with_value(vm, host, gen_id, payload, body, meta, value)
 }
 
-#[optimize(size)]
 fn yield_delegate(
     vm: &mut Vm,
     payload: u32,
@@ -246,7 +239,6 @@ fn yield_delegate(
     Ok(Ok(Value::UNDEFINED))
 }
 
-#[optimize(size)]
 fn process_result(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -255,13 +247,11 @@ fn process_result(
     step_result(vm, host, result, true)
 }
 
-#[optimize(size)]
 fn fail_generator(vm: &mut Vm, payload: u32, message: &str) -> JsError {
     complete_generator(vm, payload);
     internal_error(message)
 }
 
-#[optimize(size)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn resume_phase(
     vm: &mut Vm,

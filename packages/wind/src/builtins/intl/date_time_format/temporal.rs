@@ -43,7 +43,6 @@ impl TemporalKind {
     }
 }
 #[cfg(feature = "temporal")]
-#[optimize(size)]
 pub(super) fn temporal_kind(vm: &Vm, value: Value) -> Option<TemporalKind> {
     temporal::value_tag(vm, value)?;
     if temporal::instance_state(vm, value, temporal::TAG_INSTANT).is_some() {
@@ -74,7 +73,6 @@ pub(super) fn temporal_kind(_vm: &Vm, _value: Value) -> Option<TemporalKind> {
     None
 }
 #[cfg(feature = "temporal")]
-#[optimize(size)]
 fn parts_from_ymd(
     year: i32,
     month: u8,
@@ -108,7 +106,6 @@ fn parts_from_ymd(
     }
 }
 #[cfg(feature = "temporal")]
-#[optimize(size)]
 fn temporal_parts(vm: &Vm, value: Value, kind: TemporalKind) -> Option<DateParts> {
     match kind {
         TemporalKind::Date => {
@@ -177,7 +174,6 @@ fn add_date_defaults(config: &mut Config) {
     config.month = "numeric".to_owned();
     config.day = "numeric".to_owned();
 }
-#[optimize(size)]
 fn add_time_defaults(config: &mut Config) {
     config.hour = "numeric".to_owned();
     config.minute = "numeric".to_owned();
@@ -198,7 +194,6 @@ fn add_time_defaults(config: &mut Config) {
     config.hour_cycle = cycle.to_owned();
     config.has_hour = true;
 }
-#[optimize(size)]
 fn clear_time_fields(config: &mut Config) {
     config.day_period.clear();
     config.hour.clear();
@@ -209,7 +204,6 @@ fn clear_time_fields(config: &mut Config) {
     config.hour12 = false;
     config.hour_cycle.clear();
 }
-#[optimize(size)]
 fn prepare_temporal_config(config: &Config, kind: TemporalKind) -> R<Config> {
     let mut c = config.clone();
     let explicit = |c: &Config| {
@@ -370,7 +364,6 @@ fn prepare_temporal_config(config: &Config, kind: TemporalKind) -> R<Config> {
     }
     Ok(c)
 }
-#[optimize(size)]
 fn temporal_date_style_parts(config: &Config, kind: TemporalKind, parts: DateParts) -> Parts {
     let mut out = Parts::default();
     let month_long = calendar_month_name(config, &parts, "long");
@@ -415,7 +408,6 @@ fn temporal_date_style_parts(config: &Config, kind: TemporalKind, parts: DatePar
     out
 }
 #[cfg(feature = "temporal")]
-#[optimize(size)]
 pub(super) fn convert_calendar_parts(calendar: &str, parts: DateParts) -> DateParts {
     if matches!(calendar, "gregory" | "iso8601") {
         return parts;
@@ -452,7 +444,6 @@ pub(super) fn convert_calendar_parts(calendar: &str, parts: DateParts) -> DatePa
 pub(super) fn convert_calendar_parts(_calendar: &str, parts: DateParts) -> DateParts {
     parts
 }
-#[optimize(size)]
 pub(super) fn format_temporal_value(
     vm: &mut Vm,
     config: &Config,
@@ -492,7 +483,6 @@ pub(super) fn format_temporal_value(
     };
     Ok((out, key))
 }
-#[optimize(size)]
 pub(super) fn check_temporal_range(
     vm: &mut Vm,
     host: &mut dyn crate::host::HostHooks<Vm>,
@@ -523,7 +513,6 @@ pub(super) fn check_temporal_range(
     Ok(())
 }
 #[cfg(feature = "temporal")]
-#[optimize(size)]
 fn temporal_calendar_identifier(vm: &Vm, value: Value, kind: TemporalKind) -> Option<String> {
     match kind {
         TemporalKind::Date => temporal::convert::read_date(vm, value)
@@ -545,7 +534,6 @@ fn temporal_calendar_identifier(vm: &Vm, value: Value, kind: TemporalKind) -> Op
     }
 }
 #[cfg(feature = "temporal")]
-#[optimize(size)]
 fn temporal_to_locale_string(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let Some(kind) = temporal_kind(vm, this) else {
         return Err(err(ErrorKind::TypeError, "not a Temporal object"));
@@ -608,7 +596,6 @@ fn temporal_to_locale_string(vm: &mut Vm, host: Host<'_>, this: Value, args: &[V
     Ok(parts.into_value(vm))
 }
 #[cfg(feature = "temporal")]
-#[optimize(size)]
 fn duration_to_locale_string(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let _duration = temporal::convert::read_duration(vm, this)?;
     with_roots(vm, |vm| {
@@ -627,7 +614,6 @@ fn duration_to_locale_string(vm: &mut Vm, host: Host<'_>, this: Value, args: &[V
 }
 #[cfg(feature = "temporal")]
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn install_temporal_locale_string_overrides(vm: &mut Vm) {
     for name in [
         "PlainDate",

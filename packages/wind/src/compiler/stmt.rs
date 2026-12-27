@@ -210,7 +210,6 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    #[optimize(size)]
     fn emit_yield_return(&mut self, src: u8, span: Span) -> R {
         for index in (0..self.ctx().yield_cleanups.len()).rev() {
             match self.ctx().yield_cleanups[index] {

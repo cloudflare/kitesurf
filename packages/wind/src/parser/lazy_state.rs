@@ -43,7 +43,6 @@ pub(crate) struct LazyRefs {
 }
 
 impl LazyRefs {
-    #[optimize(size)]
     pub(crate) fn clear_for_reuse(&mut self) {
         fn clear_bounded<T>(v: &mut Vec<T>) {
             let bytes = v.capacity().saturating_mul(core::mem::size_of::<T>());
@@ -61,7 +60,6 @@ impl LazyRefs {
     }
 }
 
-#[optimize(size)]
 pub(crate) fn parse_script_rules_with_scratch(
     source: &str,
     atoms: &mut AtomTable,
@@ -99,7 +97,6 @@ pub(crate) fn parse_script_rules_with_scratch(
     result.map_err(PError::into_inner)
 }
 
-#[optimize(size)]
 pub(crate) fn parse_dynamic_function_with_scratch(
     source: &str,
     atoms: &mut AtomTable,
@@ -121,7 +118,6 @@ pub(crate) fn parse_dynamic_function_with_scratch(
 }
 
 impl<'a> Parser<'a> {
-    #[optimize(size)]
     pub(crate) fn new_with_scratch(
         source: &'a str,
         atoms: &'a mut AtomTable,
@@ -765,7 +761,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    #[optimize(size)]
     pub(crate) fn mark_immediate_callee(&mut self, mut callee: ExprId) -> bool {
         let mut bind_args: Vec<Range> = Vec::new();
         loop {
@@ -809,7 +804,6 @@ impl<'a> Parser<'a> {
         }
     }
 
-    #[optimize(size)]
     pub(crate) fn function_lazy_bits(&self, allowed: bool) -> LazyBits {
         let mut bits = LazyBits::default();
         if allowed {
@@ -843,7 +837,6 @@ impl<'a> Parser<'a> {
     }
 }
 
-#[optimize(size)]
 fn push_direct_lexicals(state: &mut LazyRefs, arena: &AstArena, stmts: &[StmtId]) {
     let mut names = NameList::new();
     for &stmt_id in stmts {
@@ -901,7 +894,6 @@ fn pop_empty_lazy_refs(
     kept
 }
 
-#[optimize(size)]
 fn pop_lazy_frame_in_place(
     atoms: &mut AtomTable,
     state: &mut LazyRefs,

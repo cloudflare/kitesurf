@@ -330,7 +330,6 @@ impl<K: Eq + Hash, V> SmallMap<K, V> {
         hasher.finish()
     }
 
-    #[optimize(size)]
     fn rebuild_index(&mut self) {
         if self.entries.len() <= SMALL_LIMIT {
             self.index = CompactIndex::Empty;
@@ -344,7 +343,6 @@ impl<K: Eq + Hash, V> SmallMap<K, V> {
         index.rebuild(entries.len(), entries.len(), items);
     }
 
-    #[optimize(size)]
     fn find_slot<Q: Hash + Eq + ?Sized>(&self, k: &Q, h: u64) -> Option<u32>
     where
         K: Borrow<Q>,
@@ -384,7 +382,6 @@ impl<K: Eq + Hash, V> SmallMap<K, V> {
         self.find_slot(key, Self::hash(key)).is_some()
     }
 
-    #[optimize(size)]
     pub(crate) fn insert(&mut self, key: K, value: V) -> Option<V> {
         let hash = Self::hash(&key);
         if let Some(slot) = self.find_slot(&key, hash) {
@@ -394,7 +391,6 @@ impl<K: Eq + Hash, V> SmallMap<K, V> {
         None
     }
 
-    #[optimize(size)]
     fn push_entry(&mut self, key: K, value: V, hash: u64) -> usize {
         let slot = self.entries.len();
         self.entries.push((key, value));
@@ -419,7 +415,6 @@ impl<K: Eq + Hash, V> SmallMap<K, V> {
         Some(value)
     }
 
-    #[optimize(size)]
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&K, &mut V) -> bool) {
         self.entries.retain_mut(|(key, value)| keep(key, value));
         self.rebuild_index();

@@ -46,7 +46,6 @@ impl TextView<'_> {
 
     /// Where a unicode match starts when it is asked to start at `index`. A surrogate pair is one
     /// character, and regress runs off the front of a text that it enters halfway through one.
-    #[optimize(size)]
     pub(crate) fn character_start(self, index: usize) -> usize {
         let Self::Wide(units) = self else {
             return index;
@@ -141,7 +140,6 @@ impl SharedSlots {
     }
 }
 
-#[optimize(size)]
 pub(super) fn alloc_shared_slot(shared: &mut SharedSlots, text: SourceText) -> u32 {
     while let Some(slot) = shared.free.pop() {
         if let Some(entry) = shared.slots.get_mut(slot as usize)
@@ -156,7 +154,6 @@ pub(super) fn alloc_shared_slot(shared: &mut SharedSlots, text: SourceText) -> u
     slot
 }
 
-#[optimize(size)]
 pub(super) fn alloc_buffer_slot(
     buffers: &mut Vec<Option<Vec<u8>>>,
     free: &mut Vec<u32>,
@@ -175,7 +172,6 @@ pub(super) fn alloc_buffer_slot(
 /// Trailing empty slots are popped so `shared.is_empty()` restores the inlined fast sweep.
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn free_shared(
     shared: &mut SharedSlots,
     slot: u32,
@@ -202,7 +198,6 @@ pub(super) fn free_shared(
 /// Clearing both lists when no live buffers remain restores the fast sweep path.
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn free_buffer(buffers: &mut Vec<Option<Vec<u8>>>, free: &mut Vec<u32>, slot: u32) {
     if let Some(entry) = buffers.get_mut(slot as usize)
         && entry.is_some()
@@ -306,7 +301,6 @@ impl StringArena {
 
     #[cold]
     #[inline(never)]
-    #[optimize(size)]
     pub(super) fn note_compound(&mut self, raw: u32, has_children: bool) {
         if has_children {
             self.compound.set_bit(raw);
@@ -351,7 +345,6 @@ impl StringArena {
         }
     }
 
-    #[optimize(size)]
     fn stored(&mut self, id: StringId) -> Stored<'_> {
         let (root, offset, len) = self.resolve_flat(id);
         let range = offset as usize..offset as usize + len as usize;

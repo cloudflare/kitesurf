@@ -105,7 +105,6 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    #[optimize(size)]
     pub(crate) fn emit_closure_default_name(
         &mut self,
         expr: ExprId,
@@ -209,7 +208,6 @@ impl<'a> Compiler<'a> {
     }
 
     /// Puts `super[property]` into `base` and `this` into `base + 1`.
-    #[optimize(size)]
     pub(crate) fn emit_super_callee(
         &mut self,
         base: u8,
@@ -298,7 +296,6 @@ impl<'a> Compiler<'a> {
     }
 
     /// Checks a global lexical binding when the assignment runs from a nested function.
-    #[optimize(size)]
     pub(crate) fn emit_global_lexical_tdz_check(
         &mut self,
         atom: Atom,
@@ -366,7 +363,6 @@ impl<'a> Compiler<'a> {
         Ok(rest)
     }
 
-    #[optimize(size)]
     pub(crate) fn emit_delete_super(
         &mut self,
         dst: u8,

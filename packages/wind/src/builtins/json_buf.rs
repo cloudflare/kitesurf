@@ -247,7 +247,6 @@ impl JsonBuf {
 
     #[cold]
     #[inline(never)]
-    #[optimize(size)]
     fn fail(&mut self) {
         self.failed = true;
         self.cur.truncate(self.pos);
@@ -255,7 +254,6 @@ impl JsonBuf {
 
     #[cold]
     #[inline(never)]
-    #[optimize(size)]
     fn flush_chunk(&mut self) {
         if self.pos == 0 || self.failed {
             return;
@@ -283,7 +281,6 @@ impl JsonBuf {
 
     #[cold]
     #[inline(never)]
-    #[optimize(size)]
     fn reserve_cur(&mut self, extra: usize) {
         if self.failed {
             return;
@@ -327,7 +324,6 @@ impl JsonBuf {
 
     #[cold]
     #[inline(never)]
-    #[optimize(size)]
     fn push_byte_slow(&mut self, byte: u8) {
         if let Some(wide) = self.wide.as_mut() {
             wide.push(u16::from(byte));
@@ -342,7 +338,6 @@ impl JsonBuf {
 
     #[cold]
     #[inline(never)]
-    #[optimize(size)]
     fn push_latin1_slow(&mut self, bytes: &[u8]) {
         if self.ascii && !bytes.is_ascii() {
             self.ascii = false;
@@ -352,7 +347,6 @@ impl JsonBuf {
 
     #[cold]
     #[inline(never)]
-    #[optimize(size)]
     fn push_bytes_slow(&mut self, mut bytes: &[u8]) {
         if let Some(wide) = self.wide.as_mut() {
             wide.extend(bytes.iter().map(|&byte| u16::from(byte)));
@@ -375,7 +369,6 @@ impl JsonBuf {
 
     #[cold]
     #[inline(never)]
-    #[optimize(size)]
     fn push_utf16_slow(&mut self, units: &[u16]) {
         let mut wide = Vec::new();
         if let Some(chunks) = self.chunks.take() {

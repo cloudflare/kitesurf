@@ -135,7 +135,6 @@ impl Work {
     }
 
     /// Empties the lists for the next collection, keeping their room.
-    #[optimize(size)]
     pub(super) fn clear(&mut self) {
         self.values.clear();
         self.gray.clear();
@@ -155,7 +154,6 @@ impl Work {
     }
 
     /// Empties the lists and drops any buffer that a very large collection grew.
-    #[optimize(size)]
     pub(crate) fn cap_retained(&mut self) {
         self.clear();
         cap_list(&mut self.values);
@@ -171,7 +169,6 @@ impl Work {
     }
 
     /// Gives back the room that a very large collection needed.
-    #[optimize(size)]
     pub(crate) fn trim(&mut self) {
         crate::heap::trim_list(&mut self.values);
         crate::heap::trim_list(&mut self.gray);
@@ -199,7 +196,6 @@ impl Work {
 
     #[cold]
     #[inline(never)]
-    #[optimize(size)]
     fn wake_slow(&mut self, key: Value) {
         if let Some(waiting) = &mut self.waiting {
             for value in waiting.remove(&waiting_key(key)).into_iter().flatten() {
@@ -208,7 +204,6 @@ impl Work {
         }
     }
 
-    #[optimize(size)]
     fn note_weak(&mut self, id: ObjectId, header: &ObjHeader) {
         let payload = payload_index(header);
         match header.kind {
@@ -222,7 +217,6 @@ impl Work {
 }
 
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn add_roots(heap: &mut Heap, work: &mut Work, extra_roots: &[Value]) {
     for id in heap.begin_collection(work) {
         heap.mark_clean(id);
@@ -250,7 +244,6 @@ pub(super) fn add_roots(heap: &mut Heap, work: &mut Work, extra_roots: &[Value])
 
 /// The VM gives an open cell to the next closure that captures the variable, so it has to
 /// outlive those that have it now. An old one stays anyway.
-#[optimize(size)]
 fn hold_open_cells(heap: &Heap, work: &mut Work) {
     let cells = &heap.upvalues;
     for raw in cells.candidates(work.full) {

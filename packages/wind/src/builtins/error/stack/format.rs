@@ -26,7 +26,6 @@ use super::{Frames, trace_of, trace_slot};
 const SUPPRESSED_ERROR: &[u8] = b"SuppressedError";
 
 #[inline(never)]
-#[optimize(size)]
 fn is_proxy_or_host(vm: &Vm, id: ObjectId) -> bool {
     let header = vm.heap.header(id);
     matches!(header.kind, ObjectKind::Proxy | ObjectKind::Host) || header.shape == ShapeId::PROXY
@@ -35,7 +34,6 @@ fn is_proxy_or_host(vm: &Vm, id: ObjectId) -> bool {
 /// Reads `error.name` without `get_property` when it is an own or prototype data property.
 /// Returns `None` on accessors, proxies, or missing names so callers run full lookup.
 #[inline(never)]
-#[optimize(size)]
 fn read_name_fast(vm: &Vm, id: ObjectId) -> Option<Value> {
     if let Some(entry) = own_entry(vm, id, Atom::NAME) {
         return (!entry.flags.is_accessor()).then_some(entry.value);
@@ -54,7 +52,6 @@ fn read_name_fast(vm: &Vm, id: ObjectId) -> Option<Value> {
 /// Checks whether `Error.prepareStackTrace` may exist or trigger a proxy trap on `Error`.
 /// Returns `false` when the chain is ordinary and none of its objects owns the key.
 #[inline(never)]
-#[optimize(size)]
 fn maybe_has_prepare(vm: &mut Vm) -> bool {
     if vm.proposals {
         return false;
@@ -81,7 +78,6 @@ fn maybe_has_prepare(vm: &mut Vm) -> bool {
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn is_suppressed_error(strings: &StringArena, name_id: Option<StringId>) -> bool {
     let Some(id) = name_id else {
         return false;
@@ -100,7 +96,6 @@ fn is_suppressed_error(strings: &StringArena, name_id: Option<StringId>) -> bool
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn chunk_name_atom(chunks: &ChunkArena, lazy_store: &LazyStore, id: ChunkId) -> Atom {
     let Some(chunk) = chunks.get(id) else {
         return Atom::INVALID;
@@ -114,7 +109,6 @@ fn chunk_name_atom(chunks: &ChunkArena, lazy_store: &LazyStore, id: ChunkId) -> 
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn chunk_source_url<'a>(
     chunks: &'a ChunkArena,
     lazy_store: &'a LazyStore,
@@ -134,7 +128,6 @@ fn chunk_source_url<'a>(
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn push_str_text(builder: &mut TextBuilder, text: &str) {
     if text.is_ascii() {
         builder.push_ascii(text.as_bytes());
@@ -145,7 +138,6 @@ fn push_str_text(builder: &mut TextBuilder, text: &str) {
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn push_usize(builder: &mut TextBuilder, mut value: usize) {
     let mut buf = [0u8; 20];
     let mut at = buf.len();
@@ -161,7 +153,6 @@ fn push_usize(builder: &mut TextBuilder, mut value: usize) {
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn push_header(
     builder: &mut TextBuilder,
     strings: &StringArena,
@@ -188,7 +179,6 @@ fn push_header(
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn append_frames_fast(
     builder: &mut TextBuilder,
     chunks: &ChunkArena,
@@ -237,7 +227,6 @@ fn append_frames_fast(
 
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 fn load_unresident_frames(vm: &mut Vm, slot: u32) {
     let frames: Frames = match vm.heap.stack_traces.get_raw(slot) {
         Some(StackTraceData::Frames(frames, _)) => frames.clone(),
@@ -251,7 +240,6 @@ fn load_unresident_frames(vm: &mut Vm, slot: u32) {
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn resolve_message(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -284,7 +272,6 @@ fn resolve_message(
 /// Formats an error's stack directly into `TextBuilder` on first read when no
 /// `Error.prepareStackTrace` hook is present, falling back to `finish_with_prepare` if set.
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn read(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R<Value> {
     match trace_of(vm, id) {
         None => return Ok(Value::UNDEFINED),

@@ -40,7 +40,6 @@ pub(crate) fn get_elem_by_name(vm: &mut Vm, object: Value, key: Value) -> Value 
 /// Assigns `object[key] = value` when that calls nothing and is allowed. Otherwise it returns
 /// false and has changed nothing. A write to the global object also has to reach its binding.
 #[inline(never)]
-#[optimize(size)]
 pub(crate) fn set_elem_by_name(vm: &mut Vm, object: Value, key: Value, value: Value) -> bool {
     let Some(id) = object.as_object().filter(|&id| !is_global(vm, id)) else {
         return false;
@@ -51,7 +50,6 @@ pub(crate) fn set_elem_by_name(vm: &mut Vm, object: Value, key: Value, value: Va
     crate::vm::keyed::write(vm, id, key, value)
 }
 
-#[optimize(size)]
 #[inline]
 pub(crate) fn get_elem_slow(
     vm: &mut Vm,
@@ -77,7 +75,6 @@ pub(crate) fn get_elem_slow(
 
 /// Reads what `keyed::read` leaves alone: getters, exotic objects, primitives and keys that had to
 /// be converted. Plain objects never get here, so they do not pay for the check for a proxy.
-#[optimize(size)]
 fn read_element(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -93,7 +90,6 @@ fn read_element(
 
 /// The same for an assignment that `keyed::write` leaves alone. Those to arrays are among them,
 /// which grow or have holes.
-#[optimize(size)]
 fn write_element(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -109,7 +105,6 @@ fn write_element(
     }
 }
 
-#[optimize(size)]
 #[inline]
 pub(crate) fn set_elem_slow(
     vm: &mut Vm,
@@ -142,7 +137,6 @@ pub(crate) fn set_elem_slow(
 /// Assigns to an object of the embedder or to a proxy. The assignments to all other objects need
 /// none of this, and should not have to make room for it on the stack.
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn set_elsewhere(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -180,7 +174,6 @@ pub(super) fn set_elsewhere(
 
 /// An object literal always defines on a new object. A class field can meet anything that a
 /// constructor returned, and then the definition has to follow the rules of that object.
-#[optimize(size)]
 pub(super) fn defines_in_place(vm: &Vm, target: Value, atom: crate::atom::Atom) -> bool {
     let Some(id) = target.as_object() else {
         return false;

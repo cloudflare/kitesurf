@@ -25,7 +25,6 @@ pub(crate) use super::shared::{
     MAP_ENTRIES, MAP_KEYS, MAP_VALUES, SET_ENTRIES, SET_VALUES, for_each_iterable,
 };
 
-#[optimize(size)]
 pub(super) fn can_be_held_weakly(vm: &Vm, value: Value) -> bool {
     if value.as_object().is_some() {
         return true;
@@ -60,7 +59,6 @@ pub(super) fn weak_map_get_value(vm: &Vm, payload: u32, key: Value) -> Option<Va
 }
 
 #[inline(always)]
-#[optimize(size)]
 pub(crate) fn weak_map_shortcut(vm: &mut Vm, this: Value, key: Value, has_only: bool) -> Value {
     let Some(id) = this.as_object() else {
         return Value::EMPTY;
@@ -79,7 +77,6 @@ pub(crate) fn weak_map_shortcut(vm: &mut Vm, this: Value, key: Value, has_only: 
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn weak_map_shortcut_miss(vm: &mut Vm, map: u32, key: Value, has_only: bool) -> Value {
     let found = vm
         .heap
@@ -99,7 +96,6 @@ fn weak_map_shortcut_miss(vm: &mut Vm, map: u32, key: Value, has_only: bool) -> 
 /// Checks `WeakSet.prototype.has` for object keys without entering `call_native_slow`.
 /// Non-WeakSet receivers and non-object keys return `Value::EMPTY` for the full built-in.
 #[inline(never)]
-#[optimize(size)]
 pub(crate) fn weak_set_shortcut(vm: &Vm, this: Value, key: Value) -> Value {
     let Some(id) = this.as_object() else {
         return Value::EMPTY;
@@ -119,7 +115,6 @@ pub(crate) fn weak_set_shortcut(vm: &Vm, this: Value, key: Value) -> Value {
 /// Adds an object key to a `WeakSet` without entering `call_native_slow`.
 /// Non-WeakSet receivers and non-object keys return `Value::EMPTY` for the full built-in.
 #[inline(never)]
-#[optimize(size)]
 pub(crate) fn weak_set_add_shortcut(vm: &mut Vm, this: Value, key: Value) -> Value {
     let Some(id) = this.as_object() else {
         return Value::EMPTY;

@@ -21,7 +21,6 @@ use crate::vm::Vm;
 
 const GRANULARITIES: &[&str] = &["grapheme", "word", "sentence"];
 
-#[optimize(size)]
 fn segmenter_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let receiver = receiver_for_call(vm, host, this, segmenter_ctor, "Segmenter", false)?;
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
@@ -67,7 +66,6 @@ impl WordKind {
     }
 }
 
-#[optimize(size)]
 fn word_kind(ch: char, index: usize, chars: &[(usize, char)]) -> WordKind {
     if ch.is_alphanumeric()
         || ch == '_'
@@ -95,7 +93,6 @@ fn char_positions(text: &str) -> (Vec<(usize, char)>, usize) {
     (positions, offset)
 }
 
-#[optimize(size)]
 fn split_segments(text: &str, granularity: &str) -> Vec<(usize, usize, bool)> {
     let (chars, total) = char_positions(text);
     let mut out = Vec::new();
@@ -219,7 +216,6 @@ fn split_segments(text: &str, granularity: &str) -> Vec<(usize, usize, bool)> {
     }
     out
 }
-#[optimize(size)]
 fn segment_create(vm: &mut Vm, input_id: StringId, text: &str, granularity: &str) -> R<Value> {
     let raw = split_segments(text, granularity);
     with_roots(vm, |vm| {
@@ -276,7 +272,6 @@ fn segment_create(vm: &mut Vm, input_id: StringId, text: &str, granularity: &str
         Ok(array)
     })
 }
-#[optimize(size)]
 fn segment_symbol_iterator(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let Some(id) = this.as_object() else {
         return Err(err(ErrorKind::TypeError, "invalid segments receiver"));
@@ -292,7 +287,6 @@ fn segment_symbol_iterator(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Va
     )?;
     vm.call_value(method, this, &[], host)
 }
-#[optimize(size)]
 fn segment_containing(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let Some(id) = this.as_object() else {
         return Err(err(ErrorKind::TypeError, "invalid segments receiver"));
@@ -350,7 +344,6 @@ fn segment_containing(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) 
     }
     Ok(Value::UNDEFINED)
 }
-#[optimize(size)]
 fn segment_method(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let (_, state) = brand_state(vm, host, this, BRAND_SEGMENTER)?;
     let fields = split_fields(&state);
@@ -367,7 +360,6 @@ fn segment_method(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R
 const RESOLVED_FIELDS: &[Field] = &[
     Field::Text("locale", 0, "en"), Field::Text("granularity", 1, "grapheme"),
 ];
-#[optimize(size)]
 fn segmenter_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let (_, state) = brand_state(vm, host, this, BRAND_SEGMENTER)?;
     let fields = split_fields(&state);
@@ -378,7 +370,6 @@ fn segmenter_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value])
     })
 }
 #[inline(never)]
-#[optimize(size)]
 pub(in super::super) fn install_segmenter(vm: &mut Vm, intl: Value) {
     install_intl_class(vm, intl, "Segmenter", segmenter_ctor, 0, |vm, pv| {
         add_method(vm, pv, "segment", segment_method, 1);

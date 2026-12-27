@@ -46,7 +46,6 @@ pub(super) fn concat_long(arena: &mut StringArena, left: StringId, right: String
 }
 
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn join_add_slow(arena: &mut StringArena, parts: &[Value]) -> Option<StringId> {
     let mut out = TextBuilder::default();
     let mut long = false;
@@ -82,7 +81,6 @@ pub(super) fn join_add_slow(arena: &mut StringArena, parts: &[Value]) -> Option<
 
 /// Copies `src` into `dst` (same length, `<= 256` B) without Wasm `memory.copy` or panics.
 /// Returns `true` when every copied byte is ASCII so callers can skip a second scan.
-#[optimize(size)]
 pub(crate) fn copy_slice_no_bulk(mut dst: &mut [u8], mut src: &[u8]) -> bool {
     let mut acc = 0u64;
     while let Some((s, st)) = src.split_first_chunk::<8>() {
@@ -208,7 +206,6 @@ pub(super) fn push_tiny_bytes(out: &mut [u8], len: &mut usize, src: &[u8]) -> bo
     true
 }
 
-#[optimize(size)]
 pub(super) fn push_tiny_string(
     strings: &StringArena,
     out: &mut [u8],
@@ -242,7 +239,6 @@ pub(super) fn push_tiny_string(
 
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 fn push_tiny_compound(
     strings: &StringArena,
     out: &mut [u8],
@@ -282,7 +278,6 @@ fn push_tiny_compound(
     }
 }
 
-#[optimize(size)]
 pub(super) fn push_tiny_part(
     strings: &StringArena,
     out: &mut [u8],
@@ -304,7 +299,6 @@ pub(super) fn push_tiny_part(
 
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 fn push_tiny_other(out: &mut [u8], len: &mut usize, part: Value) -> bool {
     let text: &[u8] = match part.as_bool() {
         Some(true) => b"true",
@@ -316,7 +310,6 @@ fn push_tiny_other(out: &mut [u8], len: &mut usize, part: Value) -> bool {
     push_tiny_bytes(out, len, text)
 }
 
-#[optimize(size)]
 pub(super) fn sep_ascii<'a>(
     strings: &'a StringArena,
     separator: Value,
@@ -343,7 +336,6 @@ pub(super) fn copy_short(buf: &mut [u8; SHORT_JOIN_MAX], pos: &mut usize, bytes:
     *pos = end;
 }
 
-#[optimize(size)]
 pub(super) fn write_ascii_i32(
     strings: &StringArena,
     str_id: StringId,
@@ -418,7 +410,6 @@ pub(super) fn string_meta(strings: &StringArena, id: StringId) -> StringMeta<'_>
     }
 }
 
-#[optimize(size)]
 pub(super) fn push_tiny_i32(out: &mut [u8], len: &mut usize, value: i32) -> bool {
     let start = *len;
     match value {
@@ -470,7 +461,6 @@ pub(super) fn push_tiny_i32(out: &mut [u8], len: &mut usize, value: i32) -> bool
 
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 fn push_tiny_i32_slow(out: &mut [u8], len: &mut usize, value: i32) -> bool {
     let mut rest = value.unsigned_abs();
     let digits = match rest {
@@ -504,7 +494,6 @@ fn push_tiny_i32_slow(out: &mut [u8], len: &mut usize, value: i32) -> bool {
 
 /// Formats numbers, booleans, `undefined` and `null` on the stack. All of them are ASCII, and
 /// most of these texts become a part of something longer right away.
-#[optimize(size)]
 pub(super) fn with_primitive_text<T>(value: Value, read: impl FnOnce(&[u8]) -> T) -> Option<T> {
     if let Some(int) = value.as_i32() {
         return Some(read(int_digits(int, 10, &mut [0; INT_DIGITS])));
@@ -525,7 +514,6 @@ pub(super) fn with_primitive_text<T>(value: Value, read: impl FnOnce(&[u8]) -> T
 
 /// Bytes above 0x7F are characters of their own here, even where they look like UTF-8, so only
 /// ASCII may be stored as Rust text.
-#[optimize(size)]
 pub(crate) fn latin1_kind(bytes: Vec<u8>) -> JsStringData {
     if bytes.len() <= SHORT {
         return match JsStringData::short(&bytes) {
@@ -566,7 +554,6 @@ pub(super) fn flush_block_64(
 
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 fn flush_block_64_slow(slot: &mut Option<Box<Latin1Chunks>>, out: &mut Vec<u8>, block: &[u8; 64]) {
     let limit = out.capacity().max(CHUNK_BYTES);
     if out.len() + 64 <= limit {
@@ -582,7 +569,6 @@ fn flush_block_64_slow(slot: &mut Option<Box<Latin1Chunks>>, out: &mut Vec<u8>, 
 
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 fn flush_latin1_chunk(slot: &mut Option<Box<Latin1Chunks>>, out: &mut Vec<u8>) {
     let done = core::mem::replace(out, Vec::with_capacity(CHUNK_BYTES));
     if done.is_empty() {
@@ -600,7 +586,6 @@ fn flush_latin1_chunk(slot: &mut Option<Box<Latin1Chunks>>, out: &mut Vec<u8>) {
 
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn push_latin1_grow(
     slot: &mut Option<Box<Latin1Chunks>>,
     out: &mut Vec<u8>,
@@ -623,7 +608,6 @@ pub(super) fn push_latin1_grow(
 
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 fn push_latin1_chunked(slot: &mut Option<Box<Latin1Chunks>>, out: &mut Vec<u8>, mut bytes: &[u8]) {
     while !bytes.is_empty() {
         let limit = out.capacity().max(CHUNK_BYTES);
@@ -644,7 +628,6 @@ fn push_latin1_chunked(slot: &mut Option<Box<Latin1Chunks>>, out: &mut Vec<u8>, 
 #[allow(clippy::boxed_local)]
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn flatten_latin1(state: Box<Latin1Chunks>, cur: &mut Vec<u8>) {
     let mut flat = Vec::with_capacity(state.prefix + cur.len());
     for chunk in state.chunks {
@@ -657,7 +640,6 @@ pub(super) fn flatten_latin1(state: Box<Latin1Chunks>, cur: &mut Vec<u8>) {
 #[allow(clippy::boxed_local)]
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn widen_latin1_chunks(
     state: Box<Latin1Chunks>,
     cur: Vec<u8>,
@@ -673,7 +655,6 @@ pub(super) fn widen_latin1_chunks(
 
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn truncate_chunks(slot: &mut Option<Box<Latin1Chunks>>, cur: &mut Vec<u8>, len: usize) {
     let Some(state) = slot.as_mut() else {
         cur.truncate(len);
@@ -701,7 +682,6 @@ pub(super) fn truncate_chunks(slot: &mut Option<Box<Latin1Chunks>>, cur: &mut Ve
 #[allow(clippy::boxed_local)]
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn finish_latin1_chunks(
     strings: &mut StringArena,
     state: Box<Latin1Chunks>,
@@ -722,7 +702,6 @@ pub(super) fn finish_latin1_chunks(
     join_balanced(strings, &ids)
 }
 
-#[optimize(size)]
 fn join_balanced(strings: &mut StringArena, ids: &[StringId]) -> StringId {
     match ids {
         [] => StringId::EMPTY,

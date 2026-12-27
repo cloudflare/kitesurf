@@ -290,7 +290,6 @@ impl<E: Entry> OrderedTable<E> {
 
     #[cold]
     #[inline(never)]
-    #[optimize(size)]
     pub(crate) fn build_index(&mut self, mut hash: impl FnMut(Value) -> u32) {
         let mut buckets = vec![Slot::EMPTY; MIN_BUCKETS].into_boxed_slice();
         for (at, entry) in self.entries.iter().enumerate() {
@@ -406,7 +405,6 @@ impl<E: Entry> OrderedTable<E> {
     /// Caller must compute and apply the `buffer_bytes` delta in the owning arena.
     #[cold]
     #[inline(never)]
-    #[optimize(size)]
     pub(crate) fn push_indexed_grow(&mut self, entry: E, hash: u32, empty_bucket: usize) -> usize {
         let end = self.entries.len();
         let next_live = self.live as usize + 1;
@@ -461,7 +459,6 @@ impl<E: Entry> OrderedTable<E> {
     /// Kept out of line so `keyed::remove` stays small on the common non-compacting path.
     #[cold]
     #[inline(never)]
-    #[optimize(size)]
     fn finish_remove_cold(&mut self, empty: bool) -> (bool, Option<(usize, usize)>) {
         if empty {
             if self.clear_if_small_unchanged() {
@@ -569,7 +566,6 @@ impl<E: Entry> OrderedTable<E> {
 
     #[cold]
     #[inline(never)]
-    #[optimize(size)]
     fn next_live_scan(&self, start: usize, cursor: &mut u64) -> Option<E> {
         let rest = self.entries.get(start..)?;
         let skipped = rest.iter().position(|entry| !entry.key().is_empty())?;
@@ -687,7 +683,6 @@ fn insert_slot(buckets: &mut [Slot], hash: u32, at: usize) {
 
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 fn rehash_buckets(buckets: &mut Box<[Slot]>, new_len: usize) {
     let mut next = vec![Slot::EMPTY; new_len].into_boxed_slice();
     for slot in buckets.iter().copied() {

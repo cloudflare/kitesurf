@@ -11,7 +11,6 @@ use super::{Config, DateParts};
 use crate::builtins::date_math;
 use crate::builtins::intl::parts::{Digits, Parts, digits_of};
 
-#[optimize(size)]
 pub(super) fn zone_offset_minutes(zone: &str) -> i64 {
     if zone.starts_with('+') || zone.starts_with('-') {
         let sign = if zone.starts_with('-') { -1 } else { 1 };
@@ -42,7 +41,6 @@ pub(super) fn zone_offset_minutes(zone: &str) -> i64 {
         _ => 0,
     }
 }
-#[optimize(size)]
 pub(super) fn local_components(config: &Config, time: f64) -> DateParts {
     let t = time + config.offset_minutes as f64 * 60_000.0;
     let year = date_math::year_from_time(t) as i64;
@@ -125,7 +123,6 @@ const WEEKDAYS_LONG: [&str; 7] = [
     "Friday",
     "Saturday",
 ];
-#[optimize(size)]
 fn month_name(calendar: &str, month: usize, style: &str) -> &'static str {
     let islamic = matches!(
         calendar,
@@ -147,7 +144,6 @@ fn month_name(calendar: &str, month: usize, style: &str) -> &'static str {
         MONTHS_SHORT[index]
     }
 }
-#[optimize(size)]
 fn day_period(hour: usize, style: &str) -> &'static str {
     let (period, narrow) = if hour < 5 {
         ("in the morning", "in the morning")
@@ -171,7 +167,6 @@ fn hour_cycle_of(config: &Config) -> &str {
         "h23"
     }
 }
-#[optimize(size)]
 fn hour_display(hour: usize, config: &Config) -> (usize, Option<&'static str>) {
     match hour_cycle_of(config) {
         "h11" => (hour % 12, Some(if hour < 12 { "AM" } else { "PM" })),
@@ -195,7 +190,6 @@ fn chinese_year_name(year: i64) -> String {
     let index = (year - 4).rem_euclid(60) as usize;
     format!("{}{}", STEMS[index % 10], BRANCHES[index % 12])
 }
-#[optimize(size)]
 fn era_label(config: &Config, parts: DateParts) -> String {
     match config.calendar.as_str() {
         "chinese" | "dangi" => String::new(),
@@ -214,7 +208,6 @@ fn era_label(config: &Config, parts: DateParts) -> String {
         ),
     }
 }
-#[optimize(size)]
 fn push_era(out: &mut Parts, config: &Config, parts: DateParts) {
     if config.era.is_empty() {
         return;
@@ -228,7 +221,6 @@ fn push_era(out: &mut Parts, config: &Config, parts: DateParts) {
     }
     out.push("era", &text);
 }
-#[optimize(size)]
 fn hebrew_month_name(code: usize, leap: bool) -> &'static str {
     match (code, leap) {
         (1, _) => "Tishri",
@@ -254,7 +246,6 @@ fn lunisolar_month_text(parts: &DateParts) -> String {
         parts.cal_month_code.to_string()
     }
 }
-#[optimize(size)]
 pub(super) fn calendar_month_name(
     config: &Config,
     parts: &DateParts,
@@ -278,7 +269,6 @@ fn push_number(out: &mut Parts, config: &Config, kind: &'static str, value: usiz
 pub(super) fn push_day(out: &mut Parts, config: &Config, parts: &DateParts) {
     push_number(out, config, "day", parts.cal_day, 1);
 }
-#[optimize(size)]
 pub(super) fn push_month_number(out: &mut Parts, config: &Config, parts: &DateParts) {
     match config.calendar.as_str() {
         "chinese" | "dangi" => {
@@ -309,7 +299,6 @@ fn push_year(out: &mut Parts, config: &Config, parts: &DateParts) {
         push_full_year(out, config, parts);
     }
 }
-#[optimize(size)]
 fn format_date_parts(config: &Config, parts: DateParts) -> Parts {
     let mut out = Parts::roomy();
     let chinese = matches!(config.calendar.as_str(), "chinese" | "dangi");
@@ -469,7 +458,6 @@ fn push_fraction(out: &mut Parts, config: &Config, millis: usize) {
     push_number(out, config, "fractionalSecond", value, width);
 }
 
-#[optimize(size)]
 fn format_time_parts(config: &Config, parts: DateParts, include_zone: bool) -> Parts {
     let mut out = Parts::default();
     let decimal_sep = if matches!(config.numbering_system.as_str(), "arab" | "arabext") {
@@ -554,7 +542,6 @@ fn format_time_parts(config: &Config, parts: DateParts, include_zone: bool) -> P
     }
     out
 }
-#[optimize(size)]
 fn offset_zone_name(zone: &str) -> Option<String> {
     let sign_char = zone.chars().next()?;
     if sign_char != '+' && sign_char != '-' {
@@ -574,7 +561,6 @@ fn offset_zone_name(zone: &str) -> Option<String> {
     }
     Some(format!("GMT{sign_char}{hours}:{minutes:02}"))
 }
-#[optimize(size)]
 fn time_zone_short(zone: &str) -> String {
     if let Some(name) = offset_zone_name(zone) {
         return name;
@@ -593,7 +579,6 @@ fn time_zone_short(zone: &str) -> String {
         }
     }
 }
-#[optimize(size)]
 fn time_zone_long(zone: &str) -> String {
     if let Some(name) = offset_zone_name(zone) {
         return if name == "GMT" {
@@ -615,7 +600,6 @@ fn time_zone_long(zone: &str) -> String {
     }
 }
 
-#[optimize(size)]
 pub(super) fn assemble_parts(config: &Config, parts: DateParts, include_zone: bool) -> Parts {
     let styled = !config.date_style.is_empty() || !config.time_style.is_empty();
     let has_date = if styled {

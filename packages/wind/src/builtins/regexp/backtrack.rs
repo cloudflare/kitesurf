@@ -84,7 +84,6 @@ fn nesting_error() -> JsError {
 
 impl OwnRegex {
     /// Parses a pattern and compiles it; returns `None` for syntax it does not handle.
-    #[optimize(size)]
     pub fn compile(units: &[u16], flags: RegExpFlags) -> Result<Option<Self>, JsError> {
         if flags.0 & (FLAG_UNICODE | FLAG_UNICODE_SETS | FLAG_IGNORE_CASE) != 0 {
             return Ok(None);
@@ -137,7 +136,6 @@ impl OwnRegex {
 
     /// Matches within `budget` steps and returns the match, the steps spent and whether they ran
     /// out. The unicode and ignore-case flags never get here, so every unit is one character.
-    #[optimize(size)]
     pub fn exec_units(
         &self,
         units: &[u16],
@@ -167,7 +165,6 @@ impl OwnRegex {
         (None, used, false)
     }
 
-    #[optimize(size)]
     fn run_at(
         &self,
         input: &[u16],
@@ -335,7 +332,6 @@ impl OwnRegex {
         }
     }
 
-    #[optimize(size)]
     fn build_match(
         &self,
         start: usize,
@@ -409,7 +405,6 @@ impl Parser<'_> {
         }
     }
 
-    #[optimize(size)]
     fn parse_alt(&mut self) -> Option<Node> {
         let _guard = self.enter()?;
         let mut alternatives = Vec::new();
@@ -425,7 +420,6 @@ impl Parser<'_> {
         Some(Node::Alt(alternatives))
     }
 
-    #[optimize(size)]
     fn parse_seq(&mut self) -> Option<Node> {
         let mut items = Vec::new();
         while let Some(unit) = self.peek() {
@@ -441,7 +435,6 @@ impl Parser<'_> {
         }
     }
 
-    #[optimize(size)]
     fn parse_term(&mut self) -> Option<Node> {
         let first_group = self.groups + 1;
         let atom = self.parse_atom()?;
@@ -478,7 +471,6 @@ impl Parser<'_> {
         })
     }
 
-    #[optimize(size)]
     fn parse_braces(&mut self) -> Option<(u32, Option<u32>)> {
         self.pos += 1;
         let min = self.parse_decimal()?;
@@ -501,7 +493,6 @@ impl Parser<'_> {
         Some((min, Some(max)))
     }
 
-    #[optimize(size)]
     fn parse_decimal(&mut self) -> Option<u32> {
         let mut value = 0u32;
         let mut digits = 0u8;
@@ -523,7 +514,6 @@ impl Parser<'_> {
         (digits > 0).then_some(value)
     }
 
-    #[optimize(size)]
     fn parse_atom(&mut self) -> Option<Node> {
         let unit = self.bump()?;
         let Ok(byte) = u8::try_from(unit) else {
@@ -540,7 +530,6 @@ impl Parser<'_> {
         }
     }
 
-    #[optimize(size)]
     fn parse_group(&mut self) -> Option<Node> {
         let index = if self.eat(b'?') {
             match u8::try_from(self.bump()?).ok()? {
@@ -601,7 +590,6 @@ impl Compiler {
         Some(())
     }
 
-    #[optimize(size)]
     fn emit(&mut self, node: &Node, lookup: &SmallMap<&str, Vec<usize>>) -> Option<()> {
         let Ok(_guard) = crate::nesting::guard() else {
             self.nesting_limit = true;

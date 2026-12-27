@@ -216,7 +216,6 @@ fn helper(vm: &mut Vm, host: Host<'_>, name: &'static str) -> R<Value> {
         })
 }
 
-#[optimize(size)]
 fn call_helper(
     vm: &mut Vm,
     host: Host<'_>,
@@ -306,7 +305,6 @@ pub(super) fn promise_try(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Valu
 
 /// The list starts as boxed values and keeps that form, because an unfilled place has to be
 /// told apart from every value that an element can have.
-#[optimize(size)]
 fn new_list_with_len(vm: &mut Vm, len: usize) -> ObjectId {
     let id = fresh_object(
         vm,

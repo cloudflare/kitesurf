@@ -19,7 +19,6 @@ use crate::vm::Vm;
 fn compare_strings(a: &str, b: &str, config: &[String]) -> i32 {
     compare_strings_shared(a, b, config, false, TieBreak::Plain)
 }
-#[optimize(size)]
 fn collator_collations(locale: &str) -> Vec<&'static str> {
     match locale.split('-').next().unwrap_or("en") {
         "ar" => vec!["compat", "emoji", "eor"],
@@ -36,7 +35,6 @@ fn collator_collations(locale: &str) -> Vec<&'static str> {
         _ => vec!["ducet", "emoji", "eor"],
     }
 }
-#[optimize(size)]
 fn collator_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let proto = proto_for_call(vm, host, this, collator_ctor, "Collator")?;
     with_roots(vm, |vm| {
@@ -144,7 +142,6 @@ const RESOLVED_FIELDS: &[Field] = &[
     Field::Text("collation", 3, "default"), Field::Flag("numeric", 5),
     Field::Text("caseFirst", 7, "false"),
 ];
-#[optimize(size)]
 fn collator_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let (_, state) = brand_state(vm, host, this, BRAND_COLLATOR)?;
     let config = split_fields(&state);
@@ -155,7 +152,6 @@ fn collator_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) 
     })
 }
 #[inline(never)]
-#[optimize(size)]
 pub(in super::super) fn install_collator(vm: &mut Vm, intl: Value) {
     install_intl_class(vm, intl, "Collator", collator_ctor, 0, |vm, pv| {
         add_method(vm, pv, "resolvedOptions", collator_resolved, 0);

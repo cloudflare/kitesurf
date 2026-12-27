@@ -369,7 +369,6 @@ impl Serializer<'_> {
 
     #[cold]
     #[inline(never)]
-    #[optimize(size)]
     fn write_indexed_object(
         &mut self,
         id: ObjectId,
@@ -511,7 +510,6 @@ pub(super) fn push_index_key(out: &mut JsonBuf, index: u32) {
     out.push_ascii_byte(b'"');
 }
 
-#[optimize(size)]
 pub(super) fn write_characters(
     out: &mut JsonBuf,
     indent: &Indent<'_>,
@@ -595,7 +593,6 @@ pub(super) fn array_index(key: &str) -> Option<u32> {
 
 // An object can hold integer keys both as elements and as names, depending on how they were
 // added, so both sources are merged. An element wins because lookups read it first.
-#[optimize(size)]
 pub(super) fn indexed_members(
     heap: &Heap,
     atoms: &AtomTable,

@@ -820,7 +820,6 @@ fn verify_tail(
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn verify_chunk_checked(body: &ChunkBody, check_spans: bool) -> Result<(), JsError> {
     if body.max_regs == 0 {
         let mut message = String::with_capacity(48);
@@ -854,7 +853,6 @@ fn verify_chunk_checked(body: &ChunkBody, check_spans: bool) -> Result<(), JsErr
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn verify_chunk_large(body: &ChunkBody) -> Result<(), JsError> {
     let code_len = body.code.len();
     let words = code_len.div_ceil(64) + 1;

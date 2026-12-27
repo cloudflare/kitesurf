@@ -68,7 +68,6 @@ pub(crate) fn read_datetime(vm: &Vm, value: Value) -> R<PlainDateTime> {
     PlainDateTime::from_utf8(state.as_bytes()).map_err(temporal_error)
 }
 
-#[optimize(size)]
 fn parse_date_state(state: &str) -> R<(i32, u8, u8, Calendar)> {
     let annotation = state
         .find("[u-ca=")
@@ -179,7 +178,6 @@ pub(crate) fn new_zoned(vm: &mut Vm, zdt: &ZonedDateTime) -> R<Value> {
 }
 
 /// Parses a constructor time zone argument as an identifier or offset only.
-#[optimize(size)]
 pub(crate) fn constructor_time_zone(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -199,7 +197,6 @@ pub(crate) fn constructor_time_zone(
 }
 
 /// Implements `ToTemporalTimeZoneIdentifier`.
-#[optimize(size)]
 pub(crate) fn to_time_zone_identifier(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -228,7 +225,6 @@ fn read_overflow_options(
 }
 
 /// Implements `ToTemporalDate`.
-#[optimize(size)]
 pub(crate) fn to_temporal_date(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -281,7 +277,6 @@ pub(crate) fn to_temporal_date(
 }
 
 /// Implements `ToTemporalDateTime`.
-#[optimize(size)]
 pub(crate) fn to_temporal_datetime(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -338,7 +333,6 @@ pub(crate) fn to_temporal_datetime(
 }
 
 /// Implements `ToTemporalTime`.
-#[optimize(size)]
 pub(crate) fn to_temporal_time(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -384,7 +378,6 @@ pub(crate) fn to_temporal_time(
 }
 
 /// Implements `ToTemporalYearMonth`.
-#[optimize(size)]
 pub(crate) fn to_temporal_year_month(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -439,7 +432,6 @@ pub(crate) fn to_temporal_year_month(
     }
 }
 
-#[optimize(size)]
 fn month_day_fields_from_date(date: &PlainDate) -> CalendarFields {
     let mut fields = CalendarFields::new();
     fields.year = Some(date.year());
@@ -462,7 +454,6 @@ fn month_day_from_date(date: &PlainDate, overflow: Overflow) -> R<PlainMonthDay>
 }
 
 /// Implements `ToTemporalMonthDay`.
-#[optimize(size)]
 pub(crate) fn to_temporal_month_day(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -515,7 +506,6 @@ pub(crate) fn to_temporal_month_day(
 }
 
 /// Reads a partial duration record in alphabetical field order.
-#[optimize(size)]
 pub(crate) fn to_partial_duration(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -582,7 +572,6 @@ pub(crate) fn to_partial_duration(
 }
 
 /// Implements `ToTemporalDuration`.
-#[optimize(size)]
 pub(crate) fn to_temporal_duration(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -606,7 +595,6 @@ pub(crate) fn to_temporal_duration(
 }
 
 /// Implements `ToTemporalInstant`.
-#[optimize(size)]
 pub(crate) fn to_temporal_instant(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -623,7 +611,6 @@ pub(crate) fn to_temporal_instant(
     Instant::from_utf8(text.as_bytes()).map_err(temporal_error)
 }
 
-#[optimize(size)]
 fn parse_zoned_options(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -665,7 +652,6 @@ pub(crate) fn zoned_with_options(
 }
 
 /// Implements `ToTemporalZonedDateTime`.
-#[optimize(size)]
 pub(crate) fn to_temporal_zoned(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -719,7 +705,6 @@ pub(crate) fn to_temporal_zoned(
 }
 
 /// Implements `GetTemporalRelativeToOption`.
-#[optimize(size)]
 pub(crate) fn relative_to_option(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -792,7 +777,6 @@ pub(crate) fn overflow_for(
 }
 
 /// Implements `IsPartialTemporalObject`, returning the input object.
-#[optimize(size)]
 pub(crate) fn partial_temporal_object(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

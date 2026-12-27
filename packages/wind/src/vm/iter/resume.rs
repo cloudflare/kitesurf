@@ -429,7 +429,6 @@ fn resume(
 }
 
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn reopen_captured(vm: &mut Vm, payload: u32, base: usize) {
     let data = vm.heap.generators.get_raw_mut(payload);
     let list = data.map(|mut data| {
@@ -451,7 +450,6 @@ pub(super) fn reopen_captured(vm: &mut Vm, payload: u32, base: usize) {
 /// Closures that share variables with a suspended function use the cells. The copies of those in
 /// `saved`, from `first` on, would only keep values alive that a closure has replaced since.
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn close_captured(vm: &mut Vm, payload: u32, first: usize, reg_base: u32) {
     let data = vm.heap.generators.get_raw_mut(payload);
     let list = data.map(|mut data| {
@@ -619,7 +617,6 @@ pub(super) fn yield_value(
 
 /// Runs `yield* source` in a frame of this file. It stores the registers first, because the
 /// iterator may suspend this generator along with itself.
-#[optimize(size)]
 pub(super) fn yield_from(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -773,7 +770,6 @@ fn builtin_item(
 
 /// Gives the `yield*` over an array a real iterator. Whatever is not a plain step looks for
 /// methods on it, and a page may have added some to its prototype.
-#[optimize(size)]
 pub(super) fn open_array_delegate(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -897,7 +893,6 @@ pub(crate) fn finish_generator(vm: &mut Vm, value: Value) -> Option<ReturnOutcom
 
 /// Ends the generator of a frame that is about to be removed for good. An error that leaves
 /// the body does this too, and later calls of `next` then find nothing to run.
-#[optimize(size)]
 pub(crate) fn abandon_generator(vm: &mut Vm, frame: CallFrame) {
     if runs_in_loop(frame) {
         complete_generator(vm, payload_of(vm, frame));

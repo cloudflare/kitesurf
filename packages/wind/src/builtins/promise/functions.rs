@@ -306,7 +306,6 @@ fn resolve_url(vm: &mut Vm, host: Host<'_>, referrer: Value, specifier: Value) -
 
 /// Creates the two wrappers that `finally` passes to `then`; both stay rooted.
 /// Anything not callable is passed through as it is, for both outcomes.
-#[optimize(size)]
 pub(super) fn finally_handlers(vm: &mut Vm, on_finally: Value, ctor: Value) -> [Value; 2] {
     if !is_callable(vm, on_finally) {
         return [on_finally; 2];

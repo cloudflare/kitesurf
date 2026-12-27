@@ -173,7 +173,6 @@ fn s_from_cp(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Val
     }
     Ok(Value::from_string(vm.heap.strings.intern_utf16(&units)))
 }
-#[optimize(size)]
 fn s_raw(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let template = arg(args, 0);
     if !template.is_object() {
@@ -375,7 +374,6 @@ fn s_substring(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Va
     })
 }
 #[cfg(feature = "annex-b")]
-#[optimize(size)]
 fn s_substr(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         let start = to_integer_or_infinity(vm, host, arg(args, 0))? as i64;
@@ -400,7 +398,6 @@ fn s_to_well(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value>
     Ok(Value::from_string(fixed))
 }
 #[cfg(feature = "local-unicode-normalize")]
-#[optimize(size)]
 fn local_locale_order(vm: &mut Vm, left: StringId, right: StringId) -> R<i32> {
     if left == right {
         return Ok(0);
@@ -414,7 +411,6 @@ fn local_locale_order(vm: &mut Vm, left: StringId, right: StringId) -> R<i32> {
     })
 }
 
-#[optimize(size)]
 fn s_locale(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         with_string(vm, host, arg(args, 0), false, |vm, _host, that| {
@@ -443,7 +439,6 @@ fn s_locale(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value
     })
 }
 
-#[optimize(size)]
 fn s_norm(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         let form_id = if arg(args, 0).is_undefined() {
@@ -493,7 +488,6 @@ fn s_norm(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> 
     })
 }
 
-#[optimize(size)]
 fn s_pad(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], at_start: bool) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         let target = to_length(vm, host, arg(args, 0))? as i64;
@@ -524,7 +518,6 @@ fn s_pad_end(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Valu
     s_pad(vm, host, this, args, false)
 }
 
-#[optimize(size)]
 fn s_repeat(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     with_string(vm, host, this, true, |vm, host, id| {
         let count = to_integer_or_infinity(vm, host, arg(args, 0))?;

@@ -32,7 +32,6 @@ pub(super) fn may_be_boxed(header: ObjHeader) -> bool {
         && header.shape == ShapeId::DICT
 }
 /// Returns the boxed-wrapper tag name for Object.prototype.toString.
-#[optimize(size)]
 pub(crate) fn boxed_tag_name(vm: &Vm, id: ObjectId) -> Option<&'static str> {
     let header = vm.heap.header(id);
     if !may_be_boxed(header) {
@@ -203,7 +202,6 @@ pub(crate) fn install_boolean_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>
     Ok(())
 }
 /// Converts one primitive value into its boxed wrapper object.
-#[optimize(size)]
 pub(crate) fn box_primitive(vm: &mut Vm, _host: &mut dyn HostHooks<Vm>, source: Value) -> R<Value> {
     if let Some(id) = source.as_string() {
         return make_string_wrapper(vm, vm.intrinsics.string_proto, id);
@@ -254,7 +252,6 @@ pub(crate) fn to_integer_arg(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64
 }
 
 /// Reads the `toString` radix argument, defaulting to ten and rejecting out-of-range values.
-#[optimize(size)]
 pub(crate) fn to_radix_arg(vm: &mut Vm, host: Host<'_>, value: Value) -> R<u8> {
     if value.is_undefined() {
         return Ok(10);
@@ -277,7 +274,6 @@ enum DigitRange {
 }
 
 /// Fails with the method's RangeError when a digit count is outside its inclusive range.
-#[optimize(size)]
 fn check_digits(digits: f64, kind: DigitRange) -> R<()> {
     let (min, message) = match kind {
         DigitRange::Fixed => (0.0, "toFixed() digits argument must be between 0 and 100"),
@@ -326,7 +322,6 @@ fn host_number_builtin(
         })
 }
 
-#[optimize(size)]
 fn number_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let number = match args.first() {
         None => 0.0,

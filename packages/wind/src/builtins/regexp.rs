@@ -88,7 +88,6 @@ fn num(n: u32) -> V { V::from_u32(n) }
 #[rustfmt::skip]
 fn vnum(n: u64) -> V { V::from_number(n as f64) }
 #[rustfmt::skip]
-#[optimize(size)]
 fn data_prop(vm: &mut Vm, host: H<'_>, target: V, name: &str, value: V) -> R<()> {
     let id = target.as_object().ok_or_else(|| type_err(BAD))?;
     let atom = vm.atoms.intern(name);
@@ -153,7 +152,6 @@ fn str_arg(vm: &mut Vm, host: H<'_>, root: V, value: V) -> R<Sid> {
 
 /// Installs the RegExp constructor, prototype accessors, and methods.
 #[inline(never)]
-#[optimize(size)]
 pub fn install_regexp_builtins(vm: &mut Vm) {
     install_regexp_builtins_core(vm);
 }
@@ -309,7 +307,6 @@ fn fresh(vm: &mut Vm, proto: Option<Oid>, class: SlabClass) -> V {
     V::from_object(id)
 }
 
-#[optimize(size)]
 fn new_regexp(
     vm: &mut Vm,
     src: Sid,
@@ -327,7 +324,6 @@ fn new_regexp(
 }
 
 #[rustfmt::skip]
-#[optimize(size)]
 fn regexp_ctor(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     let (pattern, flags_arg) = (arg(args, 0), arg(args, 1));
     let constructing = is_construct_call(vm, this, regexp_ctor);
@@ -380,7 +376,6 @@ fn regexp_ctor(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
 #[rustfmt::skip]
 fn regexp_species_get(_: &mut Vm, _: H<'_>, this: V, _: &[V]) -> R<V> { Ok(this) }
 
-#[optimize(size)]
 fn receiver_flags(vm: &Vm, this: V) -> R<Option<Flags>> {
     let id = this.as_object().ok_or_else(|| type_err(BAD))?;
     if vm.heap.kind_of(id) == ObjectKind::RegExp {
@@ -489,7 +484,6 @@ pub fn regexp_split(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
 }
 
 #[rustfmt::skip]
-#[optimize(size)]
 fn regexp_to_string(vm: &mut Vm, host: H<'_>, this: V, _: &[V]) -> R<V> {
     this.as_object().ok_or_else(|| type_err("RegExp toString called on non-object"))?;
     with_roots(vm, |vm| {
@@ -538,7 +532,6 @@ fn regexp_exec(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
 }
 
 #[rustfmt::skip]
-#[optimize(size)]
 fn exec_abstract(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<V> {
     let rx_id = rx.as_object().ok_or_else(|| type_err(BAD))?;
     if plain::is_plain(vm, rx) { return builtin_exec(vm, host, rx, input); }
@@ -555,7 +548,6 @@ fn exec_abstract(vm: &mut Vm, host: H<'_>, rx: V, input: Sid) -> R<V> {
     })
 }
 
-#[optimize(size)]
 fn regexp_test(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     this.as_object()
         .ok_or_else(|| type_err("RegExp test called on non-RegExp"))?;
@@ -572,7 +564,6 @@ fn regexp_test(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
 }
 
 #[rustfmt::skip]
-#[optimize(size)]
 pub(super) fn build_match_array(vm: &mut Vm, host: H<'_>, input: Sid, matched: &RegExpMatch) -> R<V> {
     let input_value = sv(input);
     let shape = plain::match_shape(vm);
@@ -626,7 +617,6 @@ pub(super) fn build_match_array(vm: &mut Vm, host: H<'_>, input: Sid, matched: &
 }
 
 #[rustfmt::skip]
-#[optimize(size)]
 fn named_obj(vm: &mut Vm, host: H<'_>, i: Sid, m: &RegExpMatch, ind: bool) -> R<V> {
     with_roots(vm, |vm| {
         let value = fresh(vm, None, SlabClass::Class3); vm.root_temp(value);
@@ -643,7 +633,6 @@ fn named_obj(vm: &mut Vm, host: H<'_>, i: Sid, m: &RegExpMatch, ind: bool) -> R<
 fn build_pair(vm: &mut Vm, range: &Range<u32>) -> R<V> { make_array(vm, &[num(range.start), num(range.end)]) }
 
 #[rustfmt::skip]
-#[optimize(size)]
 fn build_indices(vm: &mut Vm, host: H<'_>, input: Sid, matched: &RegExpMatch) -> R<V> {
     let spans = matched.indices.as_deref().unwrap_or(&[]);
     with_roots(vm, |vm| {
@@ -660,7 +649,6 @@ fn build_indices(vm: &mut Vm, host: H<'_>, input: Sid, matched: &RegExpMatch) ->
 }
 
 #[rustfmt::skip]
-#[optimize(size)]
 fn collect_all(vm: &mut Vm, host: H<'_>, rx: V, input: Sid, opts: u8) -> R<Vec<V>> {
     set_li(vm, host, rx, 0)?;
     let units = vm.heap.strings.code_units(input);
@@ -682,7 +670,6 @@ fn collect_all(vm: &mut Vm, host: H<'_>, rx: V, input: Sid, opts: u8) -> R<Vec<V
 }
 
 /// Implements `RegExp.prototype[Symbol.match]`.
-#[optimize(size)]
 pub fn regexp_match(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     this.as_object()
         .ok_or_else(|| type_err("RegExp match called on non-object"))?;
@@ -719,7 +706,6 @@ pub fn regexp_match(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
 }
 
 /// Implements `RegExp.prototype[Symbol.search]`.
-#[optimize(size)]
 pub fn regexp_search(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     this.as_object()
         .ok_or_else(|| type_err("RegExp search called on non-object"))?;
@@ -756,7 +742,6 @@ fn same_value_number(a: V, b: V) -> bool {
     }
 }
 
-#[optimize(size)]
 fn substitute(
     vm: &mut Vm,
     h: H<'_>,
@@ -804,7 +789,6 @@ fn substitute(
 }
 
 #[rustfmt::skip]
-#[optimize(size)]
 fn collect_captures(vm: &mut Vm, host: H<'_>, result: V, count: usize) -> R<Vec<V>> {
     let mut captures = Vec::with_capacity(count.min(16));
     for index in 1..=count {
@@ -838,7 +822,6 @@ struct ReplaceJob {
 }
 
 #[rustfmt::skip]
-#[optimize(size)]
 fn repl_units(vm: &mut Vm, h: H<'_>, job: &ReplaceJob, at: (Sid, usize), caps: &[V], named: V) -> R<Vec<u16>> {
     let (matched, pos) = at;
     if let Some(function) = job.function {
@@ -865,7 +848,6 @@ fn repl_units(vm: &mut Vm, h: H<'_>, job: &ReplaceJob, at: (Sid, usize), caps: &
 }
 
 #[rustfmt::skip]
-#[optimize(size)]
 fn process_replace_result(vm: &mut Vm, host: H<'_>, result: V, job: &mut ReplaceJob) -> R<()> {
     with_roots(vm, |vm| {
         vm.root_temp(result);

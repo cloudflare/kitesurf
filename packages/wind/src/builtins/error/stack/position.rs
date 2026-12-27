@@ -119,7 +119,6 @@ pub(super) struct SourceTable {
 }
 
 impl SourceTables {
-    #[optimize(size)]
     fn index_of(&mut self, source: &SourceText) -> usize {
         // A hit moves its table to the end, so eviction drops the least recent source.
         if let Some(known) = self
@@ -159,7 +158,6 @@ impl SourceTables {
     }
 
     #[inline(never)]
-    #[optimize(size)]
     fn locate_in_source(
         &mut self,
         chunks: &ChunkArena,
@@ -197,7 +195,6 @@ impl SourceTables {
     /// Resolves `(line, column, own_url)` for a frame using the direct-mapped position cache.
     /// Falls back to `source_offset_at` and `SourceTable::locate` on cache miss or eviction.
     #[inline(never)]
-    #[optimize(size)]
     pub(super) fn locate_frame(
         &mut self,
         chunks: &ChunkArena,
@@ -249,7 +246,6 @@ impl SourceTables {
     /// Returns the `"prepareStackTrace"` atom if interned, avoiding repeated string hashing.
     /// Re-checks `AtomTable::find` whenever `atoms.live_len()` or `gc_count` changes.
     #[inline(never)]
-    #[optimize(size)]
     pub(super) fn prepare_stack_trace_atom(
         &mut self,
         atoms: &AtomTable,

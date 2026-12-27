@@ -24,7 +24,6 @@ pub(in crate::builtins::intl) fn category(rules: &Rules, number: &Rounded) -> &'
     rules.select(&Operands::of_digits(&number.integer, &number.fraction, 0))
 }
 
-#[optimize(size)]
 fn compact_exponent(locale: &LocaleId, value: &Decimal) -> i32 {
     if value.is_zero() {
         return 0;
@@ -46,7 +45,6 @@ fn saturate_i32(value: i64) -> i32 {
 
 /// The operands of `number` times ten to the power of `exponent`.
 /// Compact and scientific notation round a smaller number, but rules look at the full one.
-#[optimize(size)]
 fn scaled(number: Rounded, exponent: i32) -> Operands {
     let mut digits = number.integer;
     let point = digits.len() as i64 + i64::from(exponent);
@@ -74,7 +72,6 @@ impl PluralOptions {
         rules.select(&self.operands(locale, value))
     }
 
-    #[optimize(size)]
     fn operands(&self, locale: &LocaleId, value: f64) -> Operands {
         const EXACT: f64 = 1e15;
         let limits = &self.limits;
@@ -110,7 +107,6 @@ impl PluralOptions {
         }
     }
 
-    #[optimize(size)]
     fn rounded(&self, number: &Decimal, exponent: i32, negative: bool) -> Rounded {
         let mut number = number.clone();
         number.point -= i64::from(exponent);

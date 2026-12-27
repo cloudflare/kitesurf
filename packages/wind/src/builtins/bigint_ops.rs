@@ -65,7 +65,6 @@ pub(crate) fn rem(
 }
 
 /// Computes `base ** exponent`; negative exponents throw a RangeError.
-#[optimize(size)]
 pub fn pow(base: &BigInt, exponent: &BigInt) -> Result<BigInt, JsError> {
     if exponent.sign() == Sign::Minus {
         return Err(range_error("BigInt negative exponent"));
@@ -122,7 +121,6 @@ pub fn shr(x: &BigInt, shift: &BigInt) -> Result<BigInt, JsError> {
     shift_common(x, shift, true)
 }
 
-#[optimize(size)]
 fn shift_common(x: &BigInt, amount: &BigInt, right: bool) -> Result<BigInt, JsError> {
     if x.sign() == Sign::Zero {
         return Ok(BigInt::ZERO);
@@ -145,7 +143,6 @@ fn shl_by_magnitude(x: &BigInt, amount: &BigUint) -> Result<BigInt, JsError> {
     x.checked_shl(shift).map_err(|_| overflow_error())
 }
 
-#[optimize(size)]
 fn shr_by_magnitude(x: &BigInt, amount: &BigUint) -> Result<BigInt, JsError> {
     let shift = u64::try_from(amount).ok().filter(|&shift| shift < x.bits());
     let Some(shift) = shift else {
@@ -169,7 +166,6 @@ pub fn as_uint_n(bits: u32, value: &BigInt) -> Result<BigInt, JsError> {
     wrap_bits(bits, value, false)
 }
 
-#[optimize(size)]
 fn wrap_bits(bits: u32, value: &BigInt, signed: bool) -> Result<BigInt, JsError> {
     if bits == 0 {
         return Ok(BigInt::ZERO);
@@ -222,7 +218,6 @@ fn mask_top(digits: &mut [u64], bits: u32) {
     }
 }
 
-#[optimize(size)]
 fn twos_complement(digits: &mut [u64], bits: u32) {
     for limb in digits.iter_mut() {
         *limb = !*limb;
@@ -376,7 +371,6 @@ pub fn to_f64(value: &BigInt) -> f64 {
 
 /// Converts an integral finite Number to the BigInt of the same value.
 /// Fractions and non-finite Numbers have no such BigInt and yield `None`.
-#[optimize(size)]
 pub fn from_f64_exact(number: f64) -> Option<BigInt> {
     if !number.is_finite() || number.fract() != 0.0 {
         return None;

@@ -16,7 +16,6 @@ use crate::error::ErrorKind;
 use crate::value::Value;
 use crate::vm::Vm;
 
-#[optimize(size)]
 fn display_names_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let receiver = receiver_for_call(vm, host, this, display_names_ctor, "DisplayNames", false)?;
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
@@ -90,7 +89,6 @@ fn display_or_code(name: Option<&'static str>, fallback_none: bool, code: &str) 
         None => Some(code.to_owned()),
     }
 }
-#[optimize(size)]
 fn display_names_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let fields = fields(vm, host, this, BRAND_DISPLAY_NAMES)?;
     let kind = fields.get(2).map(String::as_str).unwrap_or("language");
@@ -178,7 +176,6 @@ const RESOLVED_FIELDS: &[Field] = &[
 const TYPES: &[&str] = &[
     "language", "region", "script", "currency", "calendar", "dateTimeField",
 ];
-#[optimize(size)]
 fn display_names_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let fields = fields(vm, host, this, BRAND_DISPLAY_NAMES)?;
     with_roots(vm, |vm| {
@@ -193,7 +190,6 @@ fn display_names_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Val
     })
 }
 #[inline(never)]
-#[optimize(size)]
 pub(in super::super) fn install_display_names(vm: &mut Vm, intl: Value) {
     install_intl_class(vm, intl, "DisplayNames", display_names_ctor, 2, |vm, pv| {
         add_method(vm, pv, "of", display_names_of, 1);

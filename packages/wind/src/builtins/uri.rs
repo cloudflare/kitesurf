@@ -171,7 +171,6 @@ fn escape_byte(byte: u8) -> [u8; 3] {
 /// Appends encoded bytes, reserving room and checking the limit only when they do not fit.
 #[cfg(feature = "local-uri")]
 #[inline]
-#[optimize(size)]
 fn push_encoded(out: &mut Vec<u8>, bytes: &[u8], limit: usize) -> Result<(), JsError> {
     let end = out.len() + bytes.len();
     if end > out.capacity() {
@@ -367,7 +366,6 @@ fn encode_units(
 }
 
 #[cfg(feature = "local-uri")]
-#[optimize(size)]
 fn encode_impl(input: &[u16], include_reserved: bool, limit: usize) -> Result<Vec<u8>, JsError> {
     encode_units(Units::Utf16(input), include_reserved, limit)
 }
@@ -403,7 +401,6 @@ fn decode_utf8_units(units: Units<'_>, start: usize, first: u8) -> Result<(u32, 
 
 /// Decodes percent-escaped UTF-8 in one pass, widening Latin-1 output to UTF-16 on demand.
 #[cfg(feature = "local-uri")]
-#[optimize(size)]
 fn decode_units(units: Units<'_>, preserve_reserved: bool) -> Result<DecodedStr, JsError> {
     let wide = matches!(units, Units::Utf16(_));
     let mut out = DecodeOut::new(wide, units.len());
@@ -440,7 +437,6 @@ fn decode_units(units: Units<'_>, preserve_reserved: bool) -> Result<DecodedStr,
 }
 
 #[cfg(feature = "local-uri")]
-#[optimize(size)]
 fn decode_impl(input: &[u16], preserve_reserved: bool) -> Result<Vec<u16>, JsError> {
     let decoded = decode_units(Units::Utf16(input), preserve_reserved)?;
     Ok(match decoded {
@@ -475,7 +471,6 @@ pub fn decode_uri_component(input: &[u16]) -> Result<Vec<u16>, JsError> {
 
 /// Implements Annex B `escape` over UTF-16 code units.
 #[cfg(feature = "local-uri")]
-#[optimize(size)]
 pub fn escape(input: &[u16]) -> Vec<u16> {
     let mut out = Vec::with_capacity(input.len());
     for &unit in input {
@@ -497,7 +492,6 @@ pub fn escape(input: &[u16]) -> Vec<u16> {
 
 /// Implements Annex B `unescape` over UTF-16 code units.
 #[cfg(feature = "local-uri")]
-#[optimize(size)]
 pub fn unescape(input: &[u16]) -> Vec<u16> {
     let mut out = Vec::with_capacity(input.len());
     let mut index = 0usize;
@@ -554,7 +548,6 @@ fn store_decoded(heap: &mut Heap, _id: StringId, decoded: DecodedStr) -> Result<
 /// Encodes Latin-1 bytes into `dst` in one pass with no allocations or unwind pads.
 /// Returns `None` if the encoded output does not fit in `dst`.
 #[cfg(feature = "local-uri")]
-#[optimize(size)]
 fn encode_latin1_into_slice(bytes: &[u8], first: usize, safe: u8, dst: &mut [u8]) -> Option<usize> {
     let total = dst.len();
     if first > total {
@@ -592,7 +585,6 @@ fn encode_latin1_into_slice(bytes: &[u8], first: usize, safe: u8, dst: &mut [u8]
 #[cfg(feature = "local-uri")]
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 fn encode_latin1_long(
     bytes: &[u8],
     first: usize,
@@ -615,7 +607,6 @@ fn encode_latin1_long(
 #[cfg(feature = "local-uri")]
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 fn encode_id_wide(
     heap: &mut Heap,
     id: StringId,
@@ -652,7 +643,6 @@ fn encode_id_wide(
 }
 
 #[cfg(feature = "local-uri")]
-#[optimize(size)]
 fn encode_id_fast(
     heap: &mut Heap,
     id: StringId,
@@ -692,7 +682,6 @@ fn encode_id_fast(
 
 #[cfg(feature = "local-uri")]
 #[inline(never)]
-#[optimize(size)]
 pub(crate) fn encode_uri_shortcut(
     vm: &mut crate::vm::Vm,
     argc: u8,
@@ -726,7 +715,6 @@ pub(crate) fn encode_uri_shortcut(
 #[cfg(feature = "local-uri")]
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 fn decode_id_utf16(
     heap: &mut Heap,
     id: StringId,
@@ -748,7 +736,6 @@ fn decode_id_utf16(
 }
 
 #[cfg(feature = "local-uri")]
-#[optimize(size)]
 fn decode_id_fast(
     heap: &mut Heap,
     id: StringId,
@@ -773,7 +760,6 @@ fn decode_id_fast(
 
 #[cfg(feature = "local-uri")]
 #[inline(never)]
-#[optimize(size)]
 pub(crate) fn decode_uri_shortcut(
     vm: &mut crate::vm::Vm,
     argc: u8,

@@ -317,7 +317,6 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    #[optimize(size)]
     fn emit_direct_eval(
         &mut self,
         base: u8,
@@ -511,7 +510,6 @@ impl<'a> Compiler<'a> {
         Ok(u16::try_from(pat_idx).ok().map(|pat| (pat, flags)))
     }
 
-    #[optimize(size)]
     fn try_emit_regexp_test_lit(
         &mut self,
         base: u8,
@@ -544,7 +542,6 @@ impl<'a> Compiler<'a> {
         Ok(true)
     }
 
-    #[optimize(size)]
     fn try_emit_regexp_replace_lit(
         &mut self,
         base: u8,

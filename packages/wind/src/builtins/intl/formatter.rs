@@ -67,7 +67,6 @@ fn known<T: 'static>(set: &mut Set, text: &str) -> Option<Rc<T>> {
 
 /// Returns what `read` makes of `text`, from memory if it can. The result must depend on the
 /// text alone, because all realms of a thread share it. Errors are not remembered.
-#[optimize(size)]
 pub(super) fn recall<T: 'static, E>(
     text: &str,
     read: impl FnOnce(&str) -> Result<T, E>,
@@ -103,7 +102,6 @@ pub(super) fn recall_state<T: 'static>(state: &str, read: fn(&str) -> T) -> Rc<T
 
 /// Checks the receiver of a method, and returns the object that has the state and the state.
 /// The object is another one for formatters that were created without `new`.
-#[optimize(size)]
 pub(super) fn branded(
     vm: &mut Vm,
     host: Host<'_>,
@@ -132,7 +130,6 @@ pub(super) fn branded(
 
 /// The state of the receiver in the form in which its methods use it.
 /// Code of the page can run while a method holds it, as it never changes.
-#[optimize(size)]
 pub(super) fn resolved<T: 'static>(
     vm: &mut Vm,
     host: Host<'_>,
@@ -163,7 +160,6 @@ pub(super) fn has_builtin_format(vm: &mut Vm, proto: ObjectId, getter: NativeFnP
 
 /// Like `get_option_enum`, but returns the word from the list of allowed ones.
 /// Constructors read a dozen options, and none of them needs a copy.
-#[optimize(size)]
 pub(super) fn choice(
     vm: &mut Vm,
     host: Host<'_>,
@@ -233,7 +229,6 @@ const OTHER_WORDS: &[&str] = &[
 
 /// The constant for an option that was written into a state.
 /// An option that was not given is empty there.
-#[optimize(size)]
 pub(super) fn word(text: &str) -> &'static str {
     let lists = [
         NOTATIONS,
@@ -289,7 +284,6 @@ impl StateField for u32 {
 macro_rules! state_fields {
     ($name:ident { $($field:ident : $type:ty = $($part:ident).+),+ $(,)? } build $build:expr) => {
         impl $name {
-            #[optimize(size)]
             fn encode(&self) -> String {
                 let mut parts: Vec<String> = Vec::new();
                 $(
@@ -300,7 +294,6 @@ macro_rules! state_fields {
                 )+
                 join_fields(&parts)
             }
-            #[optimize(size)]
             fn decode(text: &str) -> Self {
                 let fields = split_fields(text);
                 let mut index = 0usize;

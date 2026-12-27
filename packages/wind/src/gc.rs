@@ -119,7 +119,6 @@ impl RootStack {
 
     /// A built-in can root every element of a large array for a moment.
     /// That is no reason to keep the room for them.
-    #[optimize(size)]
     pub(crate) fn trim(&mut self) {
         crate::heap::trim_list(&mut self.values);
         self.mark_work.trim();
@@ -310,7 +309,6 @@ pub(crate) fn collect_before_allocation(heap: &mut Heap) {
     }
 }
 
-#[optimize(size)]
 fn run<V>(
     heap: &mut Heap,
     extra_roots: &[Value],
@@ -370,7 +368,6 @@ fn run<V>(
 impl Heap {
     /// Queues one cleanup job for `registry` when it holds collected targets.
     /// The queue is weak: a collection drops registries that died before their job ran.
-    #[optimize(size)]
     pub(crate) fn queue_finalization_cleanup(&mut self, registry: ObjectId) {
         let index = payload_index(&self.header(registry));
         let Some(mut data) = self.finalization_registries.get_raw_mut(index) else {

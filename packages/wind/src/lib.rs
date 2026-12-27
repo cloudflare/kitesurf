@@ -118,7 +118,6 @@ impl<T> core::ops::DerefMut for Cold<T> {
 
 impl<T> Drop for Cold<T> {
     #[inline(never)]
-    #[optimize(size)]
     fn drop(&mut self) {
         // SAFETY: the field is ManuallyDrop, so this is its only drop.
         unsafe { core::mem::ManuallyDrop::drop(&mut self.0) };

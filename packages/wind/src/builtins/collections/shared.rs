@@ -59,7 +59,6 @@ pub(super) fn set_proto_entry(
     let _ = crate::vm::property::add_property(vm, id, atom, flags, value);
 }
 
-#[optimize(size)]
 pub(super) fn this_object_payload(
     vm: &Vm,
     this: Value,
@@ -87,7 +86,6 @@ pub(super) fn this_payload(vm: &Vm, this: Value, kind: ObjectKind, method: &'sta
     this_object_payload(vm, this, kind, method).map(|(_, p)| p)
 }
 
-#[optimize(size)]
 pub(super) fn require_new(vm: &Vm, this: Value, name: &str) -> R<()> {
     let ok = this
         .as_object()
@@ -101,7 +99,6 @@ pub(super) fn require_new(vm: &Vm, this: Value, name: &str) -> R<()> {
     ))
 }
 
-#[optimize(size)]
 pub(super) fn global_proto(vm: &mut Vm, host: Host<'_>, name: &str) -> R<ObjectId> {
     let atom = vm.atoms.intern(name);
     let ctor = vm
@@ -169,7 +166,6 @@ pub(super) fn close_iterator(vm: &mut Vm, host: Host<'_>, iterator: Value) -> R<
     Ok(())
 }
 
-#[optimize(size)]
 fn close_on_error(vm: &mut Vm, host: Host<'_>, iterator: Value, error: JsError) -> JsError {
     let thrown = vm.take_thrown_value(&error);
     let base = vm.enter_roots();
@@ -193,7 +189,6 @@ pub(super) fn iterator_next(vm: &mut Vm, host: Host<'_>, iterator: Value) -> R<V
     Ok(next)
 }
 
-#[optimize(size)]
 pub(super) fn iterator_step_value(
     vm: &mut Vm,
     host: Host<'_>,
@@ -223,7 +218,6 @@ pub(super) fn iterator_step_value(
 }
 pub(super) type Sink<'a, 'b> = dyn FnMut(&mut Vm, Host<'_>, Value) -> R<()> + 'a;
 
-#[optimize(size)]
 pub(crate) fn for_each_iterable(
     vm: &mut Vm,
     host: Host<'_>,
@@ -308,7 +302,6 @@ impl CollectionKind {
 }
 
 /// Builds a collection from the iterable in args[0] through the target's adder method.
-#[optimize(size)]
 pub(super) fn construct_collection(
     vm: &mut Vm,
     host: Host<'_>,
@@ -369,7 +362,6 @@ pub(super) fn construct_collection(
 }
 
 /// Allocates a collection object whose state lives in an arena at `raw`.
-#[optimize(size)]
 pub(super) fn alloc_payload_object(
     vm: &mut Vm,
     kind: ObjectKind,

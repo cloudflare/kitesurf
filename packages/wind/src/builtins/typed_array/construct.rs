@@ -114,7 +114,6 @@ fn encode_into<T: Copy>(kind: Kind, items: &[T], bytes: &mut [u8], to_f64: impl 
     }
 }
 
-#[optimize(size)]
 fn plain_numeric_array_bytes(vm: &mut Vm, id: ObjectId, kind: Kind) -> Option<R<Vec<u8>>> {
     if kind.is_bigint() || vm.heap.kind_of(id) != ObjectKind::Array || !array_fast_path_ok(vm, id) {
         return None;
@@ -152,7 +151,6 @@ fn plain_numeric_array_bytes(vm: &mut Vm, id: ObjectId, kind: Kind) -> Option<R<
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn make_from_iterable(
     vm: &mut Vm,
     host: HostRef<'_>,

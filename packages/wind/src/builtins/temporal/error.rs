@@ -10,7 +10,6 @@ use temporal_rs::error::ErrorKind as TemporalErrorKind;
 use crate::error::{ErrorKind, JsError};
 
 /// Converts a `temporal_rs` error into the corresponding JavaScript error.
-#[optimize(size)]
 pub(crate) fn temporal_error(error: TemporalError) -> JsError {
     let message = error.into_message();
     let kind = match error.kind() {

@@ -68,7 +68,6 @@ fn create_html(tag: &str, attribute: Option<(&str, &[u16])>, content: &[u16]) ->
     out
 }
 
-#[optimize(size)]
 fn html_wrapper(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], magic: u16) -> R<Value> {
     let index = usize::from(magic).checked_sub(1);
     let Some(&(tag, attribute_name)) = index.and_then(|index| HTML_TAGS.get(index)) else {

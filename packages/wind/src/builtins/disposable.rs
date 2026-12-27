@@ -260,7 +260,6 @@ fn stack_dispatch(
 }
 
 #[cfg(feature = "local-disposable")]
-#[optimize(size)]
 fn stack_ctor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

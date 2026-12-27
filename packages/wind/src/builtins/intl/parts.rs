@@ -21,7 +21,6 @@ pub(super) type Digits = Option<[char; 10]>;
 
 /// Finds the digits of `system` among entries such as `arab=٠١٢٣٤٥٦٧٨٩`.
 /// Systems without an entry use ASCII digits.
-#[optimize(size)]
 pub(super) fn digits_of(table: &str, system: &str) -> Digits {
     if system == "latn" {
         return None;
@@ -80,7 +79,6 @@ impl Parts {
 
     /// Adds a number with at least `width` digits. Dates consist of small numbers, for which
     /// the machinery behind `format!` takes longer than everything else.
-    #[optimize(size)]
     pub(super) fn push_number(
         &mut self,
         kind: &'static str,
@@ -198,7 +196,6 @@ pub(super) fn constant(vm: &mut Vm, word: &str) -> Value {
     atom_key_value(vm, atom)
 }
 
-#[optimize(size)]
 fn to_array(vm: &mut Vm, parts: &Parts, name: &str, tags: &[Option<&'static str>]) -> R<Value> {
     let kind_name = vm.atoms.intern("type");
     let tag_name = vm.atoms.intern(name);
@@ -225,7 +222,6 @@ fn to_array(vm: &mut Vm, parts: &Parts, name: &str, tags: &[Option<&'static str>
     })
 }
 
-#[optimize(size)]
 fn part_object<const N: usize>(vm: &mut Vm, properties: [(Atom, Value); N]) -> Value {
     let mut header = ObjHeader::new(ObjectKind::Ordinary);
     header.proto = vm.intrinsics.object_proto;

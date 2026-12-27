@@ -177,7 +177,6 @@ impl StringArena {
             .map(JsStringData::from_ascii)
     }
 
-    #[optimize(size)]
     pub(super) fn append_shared(&self, out: &mut Vec<u16>, slot: u32, start: u32, len: u32) {
         let Some(text) = self.shared_text(slot) else {
             return;
@@ -250,7 +249,6 @@ impl StringArena {
 
     #[cold]
     #[inline(never)]
-    #[optimize(size)]
     pub(super) fn sweep_shared(
         &mut self,
         full: bool,
@@ -396,7 +394,6 @@ impl StringArena {
 
     /// Returns `None` when the unit is more than `steps` links away. It follows only the selected
     /// branch, so that a deep rope does not consume the native call stack.
-    #[optimize(size)]
     fn find_unit(&self, mut id: StringId, mut index: u32, steps: u32) -> Option<Option<u16>> {
         if index >= self.len(id) {
             return Some(None);
@@ -447,7 +444,6 @@ impl StringArena {
         None
     }
 
-    #[optimize(size)]
     pub(crate) fn next_code_point(&mut self, id: StringId, index: u32) -> Option<(StringId, u32)> {
         let first = self.unit_at(id, index)?;
         if (0xD800..=0xDBFF).contains(&first)
@@ -510,7 +506,6 @@ impl StringArena {
         STATIC_TEXT.get(index..=index).unwrap_or("")
     }
 
-    #[optimize(size)]
     fn take_ascii_slice(&mut self, owner: StringId, start: usize, len: usize) -> Option<TakenText> {
         let raw = Self::raw(owner)?;
         if let Some(JsStringData::Slice {
@@ -558,7 +553,6 @@ impl StringArena {
 
     /// Extracts `id` for parsing without copying ASCII strings; pair with `restore_parse_text`.
     /// Non-ASCII strings fall back to `name_text` because Latin-1 and UTF-16 are not UTF-8.
-    #[optimize(size)]
     pub(crate) fn take_parse_text(&mut self, id: StringId) -> TakenText {
         if !id.is_gc_managed() {
             return TakenText::Static(Self::static_str(id));
@@ -593,7 +587,6 @@ impl StringArena {
 
     /// Restores a long ASCII buffer moved out by `take_parse_text` and refreshes GC growth checks.
     /// Must run before returning or invoking user JS so the original string stays observable.
-    #[optimize(size)]
     pub(crate) fn restore_parse_text(&mut self, taken: TakenText) {
         let TakenText::Taken { owner, text, .. } = taken else {
             return;
@@ -637,7 +630,6 @@ impl StringArena {
         }
     }
 
-    #[optimize(size)]
     fn share_eval_target(&self, id: StringId) -> Option<StringId> {
         match self.get(id) {
             Some(JsStringData::AsciiShort { .. } | JsStringData::AsciiLong { .. }) => Some(id),
@@ -662,7 +654,6 @@ impl StringArena {
 
     /// Reports whether `id` is an already-flat long ASCII string (or full slice of one) that
     /// `share_eval_source` will promote in place rather than copying into `EvalSource::Owned`.
-    #[optimize(size)]
     pub(crate) fn can_share_eval_source(&self, id: StringId) -> bool {
         let Some(owner) = self.share_eval_target(id) else {
             return false;
@@ -676,7 +667,6 @@ impl StringArena {
 
     /// Returns `(source, decode_surrogates)` for `eval`. Long flat ASCII strings promote in place
     /// into `self.shared`; ropes and other strings copy into `Owned` without mutating the arena.
-    #[optimize(size)]
     pub(crate) fn share_eval_source(&mut self, id: StringId) -> (EvalSource, bool) {
         if let Some(owner) = self.share_eval_target(id)
             && let Some(raw) = Self::raw(owner)
@@ -870,7 +860,6 @@ impl StringArena {
 
     /// Returns `None` for text that is stored as UTF-16.
     /// Equal halves are copied once: doubling a string can stack thousands of them.
-    #[optimize(size)]
     pub(crate) fn push_latin1_into(&self, id: StringId, out: &mut Vec<u8>) -> bool {
         let mut stack: SmallVec<[Piece; 16]> = smallvec![Piece::Text(id)];
         while let Some(piece) = stack.pop() {
@@ -912,7 +901,6 @@ impl StringArena {
         Ok(Some(out))
     }
 
-    #[optimize(size)]
     pub(super) fn latin1_bytes(&self, id: StringId) -> Option<Vec<u8>> {
         self.try_latin1_bytes(id).ok().flatten()
     }

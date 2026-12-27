@@ -132,7 +132,6 @@ impl StringArena {
     /// Out-of-line comparison for non-`AsciiShort` GC strings packed into one `u64` register
     /// (`(min_len << 2) | tag`: 0 = false, 1 = true, 2 = long) to avoid shadow-stack sret.
     #[inline(never)]
-    #[optimize(size)]
     fn same_text_with_work_other(
         &self,
         left: StringId,
@@ -161,7 +160,6 @@ impl StringArena {
     }
 
     /// Notes the atom that the text of `id` has in the table of this VM.
-    #[optimize(size)]
     pub(crate) fn remember_key(&mut self, id: StringId, atom: Atom) {
         if let Some(raw) = Self::raw(id)
             && atom.is_string()
@@ -201,7 +199,6 @@ impl StringArena {
 
     /// Has to follow every pass that frees atoms, because the next new name takes the place of
     /// a freed one. Such passes are rare and visit every object anyway.
-    #[optimize(size)]
     pub(crate) fn forget_keys(&mut self) {
         for raw in 0..self.dynamic.slots_len() {
             if let Some(mut data) = self.dynamic.get_raw_mut_same_bytes(raw) {

@@ -108,7 +108,6 @@ impl Operands {
 
     /// Takes the digits of a rounded number before and after the point, as ASCII text.
     /// Zeros in front of the number make no difference.
-    #[optimize(size)]
     pub(super) fn of_digits(integer: &[u8], fraction: &[u8], exponent: i32) -> Self {
         let whole = value_of(integer);
         let used = fraction.iter().rposition(|&digit| digit != b'0');
@@ -126,7 +125,6 @@ impl Operands {
 
 /// The value of any number of digits, as far as rules can tell. They look at the last six digits
 /// at most, and compare whole values only with smaller ones.
-#[optimize(size)]
 fn value_of(digits: &[u8]) -> u64 {
     const PERIOD: u64 = 1_000_000;
     digits.iter().fold(0, |value, digit| {
@@ -150,7 +148,6 @@ struct Term {
 }
 
 impl Term {
-    #[optimize(size)]
     fn parse(text: &str) -> Option<Self> {
         let at = text.find(['=', '!'])?;
         let (left, right) = text.split_at(at);
@@ -169,7 +166,6 @@ impl Term {
         })
     }
 
-    #[optimize(size)]
     fn holds(&self, operands: &Operands) -> bool {
         let value = operands.0[self.operand];
         let compared = if self.modulus > 0 {
@@ -201,7 +197,6 @@ impl Rules {
         Self::numbered(ruleset(language, region, ordinal))
     }
 
-    #[optimize(size)]
     fn numbered(ruleset: usize) -> Self {
         let text = RULES.split('\n').nth(ruleset).unwrap_or("x");
         let form = |form: &'static str| {
@@ -221,7 +216,6 @@ impl Rules {
         self.0.iter().map(|form| form.category)
     }
 
-    #[optimize(size)]
     pub(super) fn select(&self, operands: &Operands) -> &'static str {
         let applies = |form: &&Form| {
             let mut conditions = form.conditions.iter();
@@ -235,7 +229,6 @@ impl Rules {
     }
 }
 
-#[optimize(size)]
 fn category_index(category: &str) -> usize {
     match category {
         "zero" => 0,
@@ -259,7 +252,6 @@ pub(super) fn select_range(table: &[u8], start: &str, end: &str) -> &'static str
     category_name(table.get(index).copied().unwrap_or(b'x'))
 }
 
-#[optimize(size)]
 fn decode_id(text: &str) -> usize {
     text.bytes().fold(0, |value, byte| {
         let digit = match byte {
@@ -276,7 +268,6 @@ fn decode_id(text: &str) -> usize {
 
 /// The number of the line in `RULES` for a language.
 /// English stands in for those that are not listed.
-#[optimize(size)]
 fn ruleset(language: &str, region: &str, ordinal: bool) -> usize {
     let name = match (language, region) {
         ("pt", "PT") => "pt-PT",
@@ -290,7 +281,6 @@ fn ruleset(language: &str, region: &str, ordinal: bool) -> usize {
     decode_id(if ordinal { other } else { cardinal })
 }
 
-#[optimize(size)]
 fn category_name(code: u8) -> &'static str {
     match code {
         b'z' => "zero",

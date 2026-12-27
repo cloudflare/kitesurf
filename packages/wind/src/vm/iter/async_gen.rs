@@ -266,7 +266,6 @@ pub(crate) fn async_iter_step_op(
     ExtOutcome::Unhandled
 }
 
-#[optimize(size)]
 fn deliver_target(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -301,7 +300,6 @@ fn deliver_target(
 
 /// Settles the oldest request. The caller has opened a root frame that holds `generator`
 /// and the value in `outcome`.
-#[optimize(size)]
 fn settle_request(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -329,7 +327,6 @@ fn settle_request(
 
 /// Subscribes the generator to `value`. The error of a `constructor` getter comes back as
 /// the reason that the waiting code has to see instead of an outcome.
-#[optimize(size)]
 fn wait_for(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -361,7 +358,6 @@ fn wait_for(
 
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 fn wait_for_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -378,7 +374,6 @@ fn wait_for_slow(
 
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 #[allow(clippy::too_many_arguments)]
 fn store_suspend_slow(
     vm: &mut Vm,
@@ -510,7 +505,6 @@ enum Waiting {
 
 /// Takes the next waiting request after a settled yield. The promise for it stays queued
 /// until the body yields again or ends, so a nested call still sees it at the front.
-#[optimize(size)]
 fn next_waiting(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, generator: ObjectId) -> Waiting {
     let Some(completion) = first_completion(vm, generator) else {
         return Waiting::Done;
@@ -696,7 +690,6 @@ fn push_for_await_slow(vm: &mut Vm, inner_payload: u32, reaction: Reaction) {
 
 /// Answers the request that led to a `yield`. If another one is waiting, the body goes on
 /// with it at once, before any other job runs.
-#[optimize(size)]
 fn finish_yield(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -722,7 +715,6 @@ fn finish_yield(
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn finish_body(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -783,7 +775,6 @@ fn finish_body(
 
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 fn finish_body_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -805,7 +796,6 @@ fn finish_body_slow(
 /// Continues after an awaited promise settled. The job that calls this has opened a root
 /// frame that holds the generator and the value in `outcome`.
 #[inline(never)]
-#[optimize(size)]
 pub(crate) fn resume_async_generator(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -828,7 +818,6 @@ pub(crate) fn resume_async_generator(
     }
 }
 
-#[optimize(size)]
 fn add_request(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -888,7 +877,6 @@ fn is_async_generator(vm: &Vm, value: Value) -> Option<ObjectId> {
     data.flatten()?.is_async_queue().then_some(id)
 }
 
-#[optimize(size)]
 fn call(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

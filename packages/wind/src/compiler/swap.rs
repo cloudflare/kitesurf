@@ -762,7 +762,6 @@ pub(crate) const SPARE_ROUNDS: u8 = 4;
 
 /// Empties everything that a chunk carries from running: inline caches, polymorphic tables and
 /// private keys. Stored code must start without them.
-#[optimize(size)]
 fn clear_swap_caches(body: &mut ChunkBody) {
     for cache in &mut body.ics {
         *cache = InlineCache::new(cache.atom);
@@ -771,7 +770,6 @@ fn clear_swap_caches(body: &mut ChunkBody) {
 }
 
 /// A constant that is not managed by the collector must be a real value with canonical bits.
-#[optimize(size)]
 fn valid_constant(value: Value) -> bool {
     if value.is_dead_poison() {
         return false;
@@ -793,7 +791,6 @@ fn valid_constant(value: Value) -> bool {
     .contains(&value)
 }
 
-#[optimize(size)]
 fn verify_restored_constants(body: &ChunkBody, roots: &[Value]) -> Result<(), JsError> {
     let mut allowed: Vec<u64> = roots.iter().map(|value| value.to_bits()).collect();
     crate::cold_sort::cold_sort_u64(&mut allowed);
@@ -867,7 +864,6 @@ pub fn restore_chunk(
 }
 
 /// Evicts a chunk for a pressure round unless a recent restore still spares it.
-#[optimize(size)]
 pub fn evict_chunk_round(
     chunks: &mut ChunkArena,
     frames: &[CallFrame],

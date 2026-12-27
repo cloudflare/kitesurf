@@ -45,7 +45,6 @@ fn buffer_payload(vm: &Vm, id: ObjectId) -> Option<u32> {
     (vm.heap.kind_of(id) == ObjectKind::ArrayBuffer).then(|| vm.heap.header(id).payload as u32)
 }
 
-#[optimize(size)]
 fn view_slot(vm: &Vm, id: ObjectId) -> Option<(u32, TypedArrayData)> {
     if vm.heap.kind_of(id) != ObjectKind::TypedArray {
         return None;
@@ -68,7 +67,6 @@ pub fn external_buffer_handle(vm: &Vm, id: ObjectId) -> Option<HostHandle> {
 }
 
 /// Returns the live byte length of a buffer without borrowing its bytes.
-#[optimize(size)]
 pub fn buffer_byte_len(vm: &Vm, id: ObjectId) -> usize {
     let Some(payload) = buffer_payload(vm, id) else {
         return 0;
@@ -91,7 +89,6 @@ pub fn external_view_handle(vm: &Vm, id: ObjectId) -> Option<HostHandle> {
 }
 
 /// Refreshes a buffer's cached length and detach state from V8.
-#[optimize(size)]
 pub fn sync_external_buffer(vm: &mut Vm, host: HostRef<'_>, id: ObjectId) {
     let Some(handle) = external_buffer_handle(vm, id) else {
         return;
@@ -131,7 +128,6 @@ pub(crate) fn sync_view_buffer(vm: &mut Vm, host: HostRef<'_>, view: ObjectId) {
 }
 
 /// Updates `view.length` and bounds flags for every Wind-owned view of `buf`.
-#[optimize(size)]
 pub(super) fn sync_buffer_views(vm: &mut Vm, buf: ObjectId) {
     let Ok((buffer_len, detached)) = buffer_state(vm, buf) else {
         return;
@@ -173,7 +169,6 @@ pub(super) fn sync_buffer_views(vm: &mut Vm, buf: ObjectId) {
 }
 
 /// Writes a view's length and out-of-bounds flag back to the heap.
-#[optimize(size)]
 fn set_view_length(vm: &mut Vm, id: ObjectId, payload: u32, length: u32, oob: bool) {
     if let Some(mut slot) = vm.heap.typed_arrays.get_raw_mut(payload) {
         slot.length = length;
@@ -189,7 +184,6 @@ fn set_view_length(vm: &mut Vm, id: ObjectId, payload: u32, length: u32, oob: bo
 }
 
 /// Refreshes the lengths of V8-owned external views of `buf` from their V8 values.
-#[optimize(size)]
 fn sync_external_views(vm: &mut Vm, host: HostRef<'_>, buf: ObjectId) {
     let Some(buffer_payload) = buffer_payload(vm, buf) else {
         return;
@@ -234,7 +228,6 @@ fn sync_external_views(vm: &mut Vm, host: HostRef<'_>, buf: ObjectId) {
 
 /// Allocates an external ArrayBuffer backed by a host buffer.
 #[allow(clippy::too_many_arguments)]
-#[optimize(size)]
 pub fn alloc_external_buffer(
     vm: &mut Vm,
     handle: HostHandle,
@@ -260,7 +253,6 @@ pub fn alloc_external_buffer(
 
 /// Allocates an external TypedArray view over `buffer`.
 #[allow(clippy::too_many_arguments)]
-#[optimize(size)]
 pub fn alloc_external_typed_array(
     vm: &mut Vm,
     buffer: ObjectId,
@@ -279,7 +271,6 @@ pub fn alloc_external_typed_array(
 
 /// Allocates an external DataView over `buffer`.
 #[inline(never)]
-#[optimize(size)]
 pub fn alloc_external_data_view(
     vm: &mut Vm,
     buffer: ObjectId,
@@ -301,7 +292,6 @@ pub fn alloc_external_data_view(
 }
 
 /// Returns the kind, byte offset, length, and backing buffer of a Wind view.
-#[optimize(size)]
 pub fn view_parts(vm: &Vm, id: ObjectId) -> Option<ViewParts> {
     let (_, view) = view_slot(vm, id)?;
     Some(ViewParts {
@@ -325,7 +315,6 @@ pub fn view_tracking(vm: &Vm, id: ObjectId) -> bool {
 }
 
 /// Returns the cached length, max, flags, and host handle of an ArrayBuffer.
-#[optimize(size)]
 pub fn buffer_info(vm: &Vm, id: ObjectId) -> Option<BufferInfo> {
     let data = buffer_ref(vm, id).ok()?;
     let (resizable, shared, growable, max) = buffer_meta(vm, id);
@@ -342,7 +331,6 @@ pub fn buffer_info(vm: &Vm, id: ObjectId) -> Option<BufferInfo> {
 
 /// Turns an internal buffer into an external one, releasing its Wind bytes.
 #[inline(never)]
-#[optimize(size)]
 pub fn externalize_buffer(vm: &mut Vm, id: ObjectId, handle: HostHandle, len: u32) {
     let Some(payload) = buffer_payload(vm, id) else {
         return;
@@ -366,7 +354,6 @@ pub fn externalize_buffer(vm: &mut Vm, id: ObjectId, handle: HostHandle, len: u3
 
 /// Stores the V8 wrapper handle of a Wind view.
 #[inline(never)]
-#[optimize(size)]
 pub fn record_external_view(vm: &mut Vm, view: ObjectId, handle: HostHandle) {
     let Some((payload, data)) = view_slot(vm, view) else {
         return;
@@ -399,7 +386,6 @@ pub fn shared_array_buffer_proto(vm: &mut Vm, _host: HostRef<'_>) -> Option<Obje
 }
 
 /// Routes a TypedArray method on an external buffer to the host.
-#[optimize(size)]
 pub(super) fn external_typed_call(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -428,7 +414,6 @@ pub(super) fn external_typed_call(
 }
 
 /// Routes an ArrayBuffer method on an external buffer to the host.
-#[optimize(size)]
 pub(super) fn external_buffer_call(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -446,7 +431,6 @@ pub(super) fn external_buffer_call(
 }
 
 /// Returns whether `kind` is an integer TypedArray kind used by Atomics.
-#[optimize(size)]
 pub(crate) fn atomic_integer_kind(kind: Kind) -> bool {
     matches!(
         kind,
@@ -462,7 +446,6 @@ pub(crate) fn atomic_integer_kind(kind: Kind) -> bool {
 }
 
 /// Reads a little-endian Atomics value from an external buffer.
-#[optimize(size)]
 pub(crate) fn external_atomic_read(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -479,7 +462,6 @@ pub(crate) fn external_atomic_read(
 }
 
 /// Writes a little-endian Atomics value to an external buffer.
-#[optimize(size)]
 pub(crate) fn external_atomic_write(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -499,7 +481,6 @@ pub(crate) fn external_atomic_write(
 
 /// Adds a view id to its external buffer's view list when the buffer is external.
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn register_buffer_view(vm: &mut Vm, buffer: ObjectId, view: ObjectId) {
     if !vm.heap.external.has_host_objects() {
         return;
@@ -512,7 +493,6 @@ pub(super) fn register_buffer_view(vm: &mut Vm, buffer: ObjectId, view: ObjectId
 
 /// Calls `visit` for every allocated object id in the heap slabs.
 #[inline(never)]
-#[optimize(size)]
 fn visit_heap_cells(vm: &Vm, mut visit: impl FnMut(ObjectId)) {
     let cells_len = vm.heap.cells.len() as u32;
     for page in 0..vm.heap.page_class.len() {
@@ -538,7 +518,6 @@ fn visit_heap_cells(vm: &Vm, mut visit: impl FnMut(ObjectId)) {
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn collect_heap_views(vm: &Vm, buf: ObjectId) -> Vec<ObjectId> {
     let mut views = Vec::new();
     visit_heap_cells(vm, |id| {
@@ -552,7 +531,6 @@ fn collect_heap_views(vm: &Vm, buf: ObjectId) -> Vec<ObjectId> {
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn buffer_view_targets(vm: &Vm, buf: ObjectId) -> Vec<(ObjectId, u32, u32, bool, TypedArrayData)> {
     let mut targets = Vec::new();
     if let Some(ids) = vm
@@ -571,7 +549,6 @@ fn buffer_view_targets(vm: &Vm, buf: ObjectId) -> Vec<(ObjectId, u32, u32, bool,
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn collect_view_target(
     vm: &Vm,
     buf: ObjectId,

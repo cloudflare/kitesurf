@@ -105,7 +105,6 @@ pub(super) fn define_computed_prop(
 
 /// Defines a class accessor directly in a shape slot, merging into an existing configurable slot.
 /// Other targets, attributes, or existing slots fall back to the general descriptor path.
-#[optimize(size)]
 fn define_class_accessor_fast(
     vm: &mut Vm,
     target: Value,
@@ -159,7 +158,6 @@ fn define_class_accessor_fast(
 
 /// Adds a literal data property with one shape lookup and one transition lookup. Existing
 /// properties, dictionaries, exotic objects and non-extensible objects keep the general path.
-#[optimize(size)]
 fn define_literal_data(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -201,7 +199,6 @@ fn define_literal_data(
 
 /// Defines a closure's own metadata without building its lazy properties. A method name goes on
 /// the shared chunk instead, and a class metadata value already present is updated in place.
-#[optimize(size)]
 fn define_closure_meta_member(
     vm: &mut Vm,
     target: Value,
@@ -250,7 +247,6 @@ fn define_closure_meta_member(
 }
 
 /// Rewrites or keeps an existing closure metadata property when its flags already match.
-#[optimize(size)]
 fn update_meta_data(
     vm: &mut Vm,
     id: ObjectId,

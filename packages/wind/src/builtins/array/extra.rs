@@ -230,7 +230,6 @@ fn callback_method(
 // helpers below are not inlined, so that what they need does not stay on the stack.
 
 /// Creates the result object when the array has a species constructor of its own.
-#[optimize(size)]
 #[inline(never)]
 fn species_target(
     vm: &mut Vm,
@@ -241,7 +240,6 @@ fn species_target(
     species_create(vm, host, source, len)
 }
 
-#[optimize(size)]
 #[inline(never)]
 fn empty_results(len: u64) -> R<Vec<Value>> {
     let too_long = || err(ErrorKind::RangeError, "Invalid array length");
@@ -602,7 +600,6 @@ fn array_join(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
     ops::join_to_value(vm, host, this, separator)
 }
 
-#[optimize(size)]
 fn is_concat_spreadable(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, item: Value) -> R<bool> {
     if !item.is_object() {
         return Ok(false);

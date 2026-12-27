@@ -28,7 +28,6 @@ fn finish(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, state: &str) -
     create_instance(vm, host, this, time_ctor, "PlainTime", TAG_TIME, state)
 }
 
-#[optimize(size)]
 fn time_ctor_arg_u8(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -42,7 +41,6 @@ fn time_ctor_arg_u8(
     }
 }
 
-#[optimize(size)]
 fn time_ctor_arg_u16(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -56,7 +54,6 @@ fn time_ctor_arg_u16(
     }
 }
 
-#[optimize(size)]
 fn time_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let hour = time_ctor_arg_u8(vm, host, args, 0)?;
     let minute = time_ctor_arg_u8(vm, host, args, 1)?;
@@ -78,7 +75,6 @@ fn time_from(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Va
     new_time(vm, &time)
 }
 
-#[optimize(size)]
 fn time_compare(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -90,7 +86,6 @@ fn time_compare(
     Ok(Value::from_i32(one.cmp(&two) as i32))
 }
 
-#[optimize(size)]
 fn time_with(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let time = read_time(vm, this)?;
     let fields_object = partial_temporal_object(vm, host, arg(args, 0))?;
@@ -102,7 +97,6 @@ fn time_with(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Val
     new_time(vm, &result)
 }
 
-#[optimize(size)]
 fn time_add_impl(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -152,7 +146,6 @@ fn time_since(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
     new_duration(vm, &result)
 }
 
-#[optimize(size)]
 fn time_round(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let time = read_time(vm, this)?;
     let argument = arg(args, 0);
@@ -171,7 +164,6 @@ fn time_equals(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
     Ok(bool_value(time == other))
 }
 
-#[optimize(size)]
 fn time_to_string(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -189,7 +181,6 @@ fn time_to_string(
     Ok(super::plain::text_value(vm, &string))
 }
 
-#[optimize(size)]
 fn time_to_json(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -204,7 +195,6 @@ fn time_to_json(
 }
 
 #[inline(never)]
-#[optimize(size)]
 pub(crate) fn install(vm: &mut Vm, temporal: ObjectId) {
     let base = vm.enter_roots();
     install_type(

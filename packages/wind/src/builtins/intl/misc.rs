@@ -35,7 +35,6 @@ use crate::value::Value;
 use crate::vm::Vm;
 
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn install(vm: &mut Vm, intl: Value) {
     install_collator(vm, intl);
     install_plural_rules(vm, intl);

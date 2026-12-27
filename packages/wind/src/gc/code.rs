@@ -26,7 +26,6 @@ pub(crate) struct Code<'a> {
 impl Code<'_> {
     /// Marks objects and code in turns, because each of them can be the only one to refer to the
     /// other. The code is freed first, so that the heap counts only what is really left.
-    #[optimize(size)]
     pub(super) fn mark_and_sweep(self, heap: &mut Heap, work: &mut Work) -> usize {
         let Self {
             chunks,
@@ -130,7 +129,6 @@ impl ReachedCode {
 
     /// Reads the chunks in the queue and all that they can start, and queues their constants. It
     /// does not mark the script around a function, which nobody can run again.
-    #[optimize(size)]
     fn read(&mut self, chunks: &ChunkArena, work: &mut Work) {
         while let Some(id) = self.queue.pop() {
             let Some(chunk) = chunks.get(id) else {

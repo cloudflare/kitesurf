@@ -25,7 +25,6 @@ pub(crate) fn integer_arg(
 }
 
 /// Converts a constructor argument to an `i32`, rejecting out-of-range values.
-#[optimize(size)]
 pub(crate) fn i32_arg(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -40,7 +39,6 @@ pub(crate) fn i32_arg(
 }
 
 /// Converts a constructor argument to a `u8`, rejecting negatives.
-#[optimize(size)]
 pub(crate) fn u8_arg(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -55,7 +53,6 @@ pub(crate) fn u8_arg(
 }
 
 /// Converts a constructor argument to a `u16`, rejecting negatives.
-#[optimize(size)]
 pub(crate) fn u16_arg(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -79,7 +76,6 @@ pub(crate) fn text_value(vm: &mut Vm, text: &str) -> Value {
     sval(vm, text)
 }
 
-#[optimize(size)]
 fn to_primitive(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -100,7 +96,6 @@ fn to_primitive(
     vm.call_value(function, this, &[], host)
 }
 
-#[optimize(size)]
 fn add_proto_metadata(vm: &mut Vm, proto: ObjectId, name: &str) {
     let base = vm.enter_roots();
     let tag_atom = crate::atom::Atom::from_symbol(crate::builtins::symbol::SYMBOL_TO_STRING_TAG);
@@ -134,7 +129,6 @@ fn add_proto_metadata(vm: &mut Vm, proto: ObjectId, name: &str) {
 
 /// Installs a type's constructor, prototype methods, and accessors.
 #[inline(never)]
-#[optimize(size)]
 pub(crate) fn install_type(
     vm: &mut Vm,
     temporal: ObjectId,
@@ -163,7 +157,6 @@ pub(crate) fn install_type(
 
 /// Installs all five plain Temporal types.
 #[inline(never)]
-#[optimize(size)]
 pub(crate) fn install_plain_temporal(vm: &mut Vm, temporal: ObjectId) {
     let base = vm.enter_roots();
     super::plain_date::install(vm, temporal);
@@ -175,7 +168,6 @@ pub(crate) fn install_plain_temporal(vm: &mut Vm, temporal: ObjectId) {
 }
 
 /// Common `valueOf` implementation for all Temporal types.
-#[optimize(size)]
 pub(crate) fn value_of(
     _vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,

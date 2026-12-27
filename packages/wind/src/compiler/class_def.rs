@@ -15,7 +15,6 @@ use crate::value::{ChunkId, ShapeId, Value};
 use super::class_fields::{FieldKey, StaticEntry};
 use super::{ClassBuild, private_atom};
 
-#[optimize(size)]
 pub(super) fn set_chunk_inferred_name(
     chunks: &mut ChunkArena,
     lazy_store: &mut Option<crate::compiler::lazy_store::LazyStore>,
@@ -36,7 +35,6 @@ pub(super) fn set_chunk_inferred_name(
     }
 }
 
-#[optimize(size)]
 fn chunk_needs_home(chunks: &ChunkArena, chunk: ChunkId) -> bool {
     let Some(entry) = chunks.get(chunk) else {
         return true;
@@ -83,7 +81,6 @@ fn chunk_needs_home(chunks: &ChunkArena, chunk: ChunkId) -> bool {
     false
 }
 
-#[optimize(size)]
 fn insert_class_member(
     members: &mut Vec<ClassMember>,
     atom: Atom,
@@ -149,7 +146,6 @@ fn insert_class_member(
 }
 
 impl<'a> Compiler<'a> {
-    #[optimize(size)]
     fn can_emit_define_class(&mut self, elems: Range, build: &ClassBuild) -> bool {
         if self.scope_source().is_some() || !build.instance_private_methods.is_empty() {
             return false;
@@ -234,7 +230,6 @@ impl<'a> Compiler<'a> {
         true
     }
 
-    #[optimize(size)]
     fn try_const_static_value(&mut self, expr: ExprId) -> Option<Value> {
         if expr.is_none() {
             return Some(Value::UNDEFINED);
@@ -295,7 +290,6 @@ impl<'a> Compiler<'a> {
         atom
     }
 
-    #[optimize(size)]
     fn fold_static_members(
         &mut self,
         entries: &[StaticEntry],
@@ -352,7 +346,6 @@ impl<'a> Compiler<'a> {
         folded
     }
 
-    #[optimize(size)]
     fn compile_empty_class_method(&mut self, func: FnId, name_atom: Atom) -> Option<ChunkId> {
         let arena = self.arena;
         let f = &arena.functions[func.0 as usize];
@@ -412,7 +405,6 @@ impl<'a> Compiler<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[optimize(size)]
     pub(super) fn try_emit_define_class(
         &mut self,
         dst: u8,

@@ -66,7 +66,6 @@ pub(crate) struct FunctionSpec {
 
 impl Parser<'_> {
     /// Finishes a function and reports a scope error found in it or in an arrow body inside it.
-    #[optimize(size)]
     fn finish_function_checked(
         &mut self,
         spec: FunctionSpec,
@@ -79,7 +78,6 @@ impl Parser<'_> {
         }
     }
 
-    #[optimize(size)]
     pub(crate) fn finish_function(&mut self, spec: FunctionSpec, saved: SavedContext) -> FnId {
         let mentions_arguments = self.mentions_arguments;
         let mentions_new_target = self.mentions_new_target;

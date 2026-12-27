@@ -38,7 +38,6 @@ const DEFAULT_STACK_TRACE_LIMIT: usize = 10;
 
 /// The frame limit when stack capture is enabled, or `None` when it is off.
 #[inline(never)]
-#[optimize(size)]
 fn stack_limit(vm: &Vm) -> Option<usize> {
     let id = vm.intrinsics.error_ctor?;
     let entry = own_entry(vm, id, Atom::STACK_TRACE_LIMIT)?;
@@ -56,14 +55,12 @@ fn stack_limit(vm: &Vm) -> Option<usize> {
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn page_frames(vm: &Vm) -> impl Iterator<Item = &CallFrame> {
     let innermost = vm.frames.iter().rev();
     innermost.filter(|frame| !vm.chunks.is_builtin(frame.chunk()))
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn kept_frames<'a>(frames: impl Iterator<Item = &'a CallFrame>, limit: usize) -> Frames {
     let kept = frames.take(limit).map(|frame| StackFrame {
         chunk: frame.chunk(),
@@ -75,7 +72,6 @@ fn kept_frames<'a>(frames: impl Iterator<Item = &'a CallFrame>, limit: usize) ->
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn limited_frames(vm: &Vm, limit: usize) -> Frames {
     kept_frames(page_frames(vm), limit)
 }
@@ -149,7 +145,6 @@ fn store_trace(vm: &mut Vm, id: ObjectId, frames: Option<Frames>, message: Optio
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn stack_accessors(vm: &Vm) -> Option<(Value, Value)> {
     let get = vm.intrinsics.error_stack_getter?;
     let set = vm.intrinsics.error_stack_setter?;
@@ -195,7 +190,6 @@ pub(crate) fn capture(vm: &mut Vm, id: ObjectId) {
 /// Builds a non-proposals error with its stack accessor, optional message and captured frames
 /// in one step. Returns `None` in proposals mode or before handlers are installed.
 #[inline(never)]
-#[optimize(size)]
 pub(crate) fn alloc_error(
     vm: &mut Vm,
     proto: ObjectId,

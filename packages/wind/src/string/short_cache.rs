@@ -128,7 +128,6 @@ impl StringArena {
     /// Checks ways 2 and 3 for `key`, or delegates decoding and insertion to a cold helper.
     /// Keeping the stack decode buffer out-of-line avoids shadow-stack stores on way-2/3 hits.
     #[inline(never)]
-    #[optimize(size)]
     pub(crate) fn intern_short_key_miss(&mut self, key: u64) -> StringId {
         let base = set_base(key);
         if let Some(table) = self.short_cache.0.as_deref_mut()
@@ -141,7 +140,6 @@ impl StringArena {
 
     #[cold]
     #[inline(never)]
-    #[optimize(size)]
     fn intern_short_key_insert(&mut self, key: u64, base: usize) -> StringId {
         let raw = key.to_le_bytes();
         let len = usize::from(raw[0]);
@@ -173,7 +171,6 @@ impl StringArena {
     }
 
     #[inline(never)]
-    #[optimize(size)]
     fn intern_short_miss(&mut self, buf: &[u8; SHORT_JOIN_MAX], len: usize, key: u64) -> StringId {
         let base = set_base(key);
         if let Some(table) = self.short_cache.0.as_deref_mut()
@@ -186,7 +183,6 @@ impl StringArena {
 
     #[cold]
     #[inline(never)]
-    #[optimize(size)]
     fn intern_short_insert(
         &mut self,
         buf: &[u8; SHORT_JOIN_MAX],

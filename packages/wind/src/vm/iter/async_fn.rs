@@ -452,7 +452,6 @@ fn save_async_frame(
 
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 #[allow(clippy::too_many_arguments)]
 fn park_grow_saved(
     vm: &mut Vm,
@@ -618,7 +617,6 @@ fn unpark(vm: &mut Vm, record: ObjectId) -> Option<u64> {
 
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 fn resume_async_fn_unguarded(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -656,7 +654,6 @@ fn settle_unpark_error(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, task: Task) {
 
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 fn inject_throw(vm: &mut Vm, reason: Value) -> bool {
     let after = vm.frames.last().map_or(0, |frame| frame.pc());
     let thrown = raise_throw(vm, after.saturating_sub(2), reason);
@@ -664,7 +661,6 @@ fn inject_throw(vm: &mut Vm, reason: Value) -> bool {
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn resume_for_await(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, task: Task, packed: u32) {
     let iter_reg = usize::from(packed as u8);
     let reg = ((packed >> 8) & 0xFFFF) as u16;
@@ -695,7 +691,6 @@ fn resume_for_await(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, task: Task, packe
 
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 fn waiting_at_top(vm: &mut Vm) -> Option<Waiting> {
     waiting_at(vm, *vm.frames.last()?)
 }

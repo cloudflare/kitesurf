@@ -52,7 +52,6 @@ pub(super) fn intrinsic_ctor(vm: &mut Vm) -> Option<Oid> {
     (vm.heap.kind_of(id) == ObjectKind::NativeFn).then_some(id)
 }
 
-#[optimize(size)]
 fn receiver_ctor(vm: &mut Vm, this: V) -> R<Oid> {
     let this_id = this
         .as_object()
@@ -71,7 +70,6 @@ fn state_object(vm: &mut Vm, ctor: Oid) -> R<Oid> {
         .ok_or_else(|| type_err("missing RegExp legacy state"))
 }
 
-#[optimize(size)]
 fn get_slot(vm: &mut Vm, this: V, slot: usize) -> R<V> {
     vm.heap.flush_regexp_legacy();
     let ctor = receiver_ctor(vm, this)?;
@@ -98,7 +96,6 @@ fn set_slot(vm: &mut Vm, ctor: Oid, slot: usize, value: V) {
     vm.heap.elements.set_elem(elements, slot as u32, value);
 }
 
-#[optimize(size)]
 fn get_span(vm: &mut Vm, this: V, span: &Span) -> R<V> {
     let subject = get_slot(vm, this, SLOT_SUBJECT)?;
     let subject = subject.as_string().unwrap_or(Sid::EMPTY);
@@ -167,7 +164,6 @@ const LEGACY_ACCESSORS: &[(&str, u16, bool)] = &[
 ];
 
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn install_legacy(vm: &mut Vm, ctor: Oid) -> R<()> {
     vm.heap.flush_regexp_legacy();
     let mut slots = vec![V0; SLOT_COUNT];
@@ -316,7 +312,6 @@ pub(super) fn record_captures(vm: &mut Vm, input: Sid, whole: (u32, u32), spans:
     }
 }
 
-#[optimize(size)]
 pub(super) fn regexp_compile(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     let id = this.as_object().ok_or_else(|| type_err(BAD))?;
     let Some(proto) = vm.intrinsics.regexp_proto else {

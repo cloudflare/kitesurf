@@ -19,7 +19,6 @@ use crate::heap::ObjectKind;
 use crate::value::{ObjectId, Value};
 use crate::vm::Vm;
 
-#[optimize(size)]
 fn list_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let receiver = receiver_for_call(vm, host, this, list_format_ctor, "ListFormat", false)?;
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
@@ -49,7 +48,6 @@ fn close_list_iterator(vm: &mut Vm, host: Host<'_>, iterator: Value) {
 }
 /// Reads an array of strings that nothing in the page can observe. Such arrays are nearly all
 /// lists, and the iterator protocol takes several calls and an object for each element.
-#[optimize(size)]
 fn collect_array(vm: &mut Vm, id: ObjectId) -> Option<Parts> {
     if vm.heap.kind_of(id) != ObjectKind::Array || !array_fast_path_ok(vm, id) {
         return None;
@@ -62,7 +60,6 @@ fn collect_array(vm: &mut Vm, id: ObjectId) -> Option<Parts> {
     }
     Some(out)
 }
-#[optimize(size)]
 fn collect_list(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Parts> {
     let mut out = Parts::default();
     if value.is_undefined() {
@@ -126,7 +123,6 @@ fn collect_list(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Parts> {
 }
 /// The text before the elements in the middle of a list, and the text before the last one.
 /// Two elements have only the latter, so both are the same for them.
-#[optimize(size)]
 fn list_separators(
     count: usize,
     kind: &str,
@@ -162,7 +158,6 @@ fn list_separators(
         }
     }
 }
-#[optimize(size)]
 pub(in super::super) fn list_parts(list: &Parts, kind: &str, style: &str, locale: &str) -> Parts {
     let (middle, last) = list_separators(list.len(), kind, style, locale);
     let mut out = Parts::default();
@@ -193,7 +188,6 @@ const RESOLVED_FIELDS: &[Field] = &[
     Field::Text("locale", 0, "en"), Field::Text("type", 1, "conjunction"),
     Field::Text("style", 2, "long"),
 ];
-#[optimize(size)]
 fn list_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let fields = fields(vm, host, this, BRAND_LIST_FORMAT)?;
     with_roots(vm, |vm| {
@@ -203,7 +197,6 @@ fn list_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R
     })
 }
 #[inline(never)]
-#[optimize(size)]
 pub(in super::super) fn install_list_format(vm: &mut Vm, intl: Value) {
     install_intl_class(vm, intl, "ListFormat", list_format_ctor, 0, |vm, pv| {
         add_method(vm, pv, "format", list_format_call, 1);

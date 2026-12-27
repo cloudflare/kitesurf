@@ -88,7 +88,6 @@ impl StreamState {
             self.close();
         }
     }
-    #[optimize(size)]
     fn push_ascii(&mut self, bytes: &[u8]) {
         if self.wide_block {
             self.wide.extend(bytes.iter().map(|&byte| u16::from(byte)));
@@ -97,7 +96,6 @@ impl StreamState {
         }
         self.advance(bytes.len());
     }
-    #[optimize(size)]
     fn push_unit(&mut self, unit: u16, promote: bool) {
         if promote && !self.wide_block {
             let wstart = self.wide.len();
@@ -156,7 +154,6 @@ fn from_str_stream(text: &str) -> UnitsBuild {
     }
     finish_stream(state)
 }
-#[optimize(size)]
 fn decode_utf8_at(bytes: &[u8], pos: usize) -> Option<(char, usize)> {
     let first = *bytes.get(pos)?;
     let width = match first {
@@ -196,7 +193,6 @@ impl InPlaceState {
             self.close();
         }
     }
-    #[optimize(size)]
     fn push_ascii(&mut self, read_pos: usize, run: usize) {
         if self.wide_block {
             let src = &self.buf[read_pos..read_pos + run];
@@ -209,7 +205,6 @@ impl InPlaceState {
         }
         self.advance(run);
     }
-    #[optimize(size)]
     fn push_unit(&mut self, unit: u16, promote: bool) {
         if promote && !self.wide_block {
             let wstart = self.wide.len();
@@ -519,7 +514,6 @@ impl<'a> WideSlice<'a> {
     pub(crate) fn unit_at(self, index: u32) -> Option<u16> {
         (index < self.len).then(|| self.blocks.unit_at(self.start + index))?
     }
-    #[optimize(size)]
     pub(crate) fn append_to(self, out: &mut Vec<u16>) {
         for chunk in self.chunks() {
             match chunk {
@@ -756,7 +750,6 @@ fn mostly_wide(text: &str) -> bool {
     high * 5 >= head.len()
 }
 impl StringArena {
-    #[optimize(size)]
     pub fn intern_utf16(&mut self, units: &[u16]) -> StringId {
         if units.is_empty() {
             return StringId::EMPTY;
@@ -786,7 +779,6 @@ impl StringArena {
             UnitsBuild::Utf16(units) => self.alloc_data(JsStringData::utf16(units)),
         }
     }
-    #[optimize(size)]
     pub fn intern_str(&mut self, text: &str) -> StringId {
         if text.is_empty() {
             return StringId::EMPTY;
@@ -806,7 +798,6 @@ impl StringArena {
     }
     /// Takes ownership of `text` so buffers of 4 KiB or more stay in place instead of allocating
     /// a second multi-MiB buffer that could pin the heap top; shorter inputs use `intern_str`.
-    #[optimize(size)]
     pub fn intern_owned_string(&mut self, text: String) -> StringId {
         if text.len() < WIDE_MIN_LEN {
             return self.intern_str(&text);

@@ -8,7 +8,6 @@ use super::*;
 /// value. The record keeps its list, since most functions that wait do so more than once.
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn unpark_push_slow(
     vm: &mut Vm,
     closure: ObjectId,
@@ -38,7 +37,6 @@ pub(super) fn unpark_push_slow(
 
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn fail_not_waiting(vm: &mut Vm) -> Option<u64> {
     vm.pending_error = Some(internal_error("async function is not waiting"));
     None
@@ -46,7 +44,6 @@ pub(super) fn fail_not_waiting(vm: &mut Vm) -> Option<u64> {
 
 /// Settles the promise of a function that has ended, or subscribes one that waits. The caller
 /// has opened a root frame that holds `task`, and gets the promise.
-#[optimize(size)]
 pub(super) fn finish(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -83,7 +80,6 @@ pub(super) fn finish(
 }
 
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn finish_settled(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -117,7 +113,6 @@ pub(super) fn finish_settled(
 
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn settle_stack_overflow(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, task: Task) {
     let reason = caught_value(vm, &stack_error());
     finish_settled(vm, host, Some(task), Err(reason));
@@ -125,7 +120,6 @@ pub(super) fn settle_stack_overflow(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, t
 
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn settle_failure(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

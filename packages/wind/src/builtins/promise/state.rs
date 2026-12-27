@@ -576,7 +576,6 @@ pub(super) fn react_to(vm: &mut Vm, host: Host<'_>, promise: ObjectId, reaction:
 
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 fn react_to_slow(vm: &mut Vm, host: Host<'_>, promise: ObjectId, index: u32, reaction: Reaction) {
     let outcome = vm.heap.promises.mutate_bytes(index, |data| {
         data.handled = true;

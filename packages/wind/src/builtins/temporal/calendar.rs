@@ -38,7 +38,6 @@ fn to_i32(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<i32> {
         .clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32)
 }
 
-#[optimize(size)]
 fn to_time_component(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -62,7 +61,6 @@ pub(crate) fn check_time_overflow(
 }
 
 /// Converts a value to a primitive with string preference, requiring a string.
-#[optimize(size)]
 pub(crate) fn to_primitive_string(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -147,7 +145,6 @@ pub(crate) fn parse_calendar(text: &str) -> R<Calendar> {
 }
 
 /// Converts a constructor calendar argument into a `Calendar`.
-#[optimize(size)]
 pub(crate) fn calendar_slot_value(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -170,7 +167,6 @@ pub(crate) fn calendar_slot_value(
 }
 
 /// Implements `ToTemporalCalendarIdentifier`.
-#[optimize(size)]
 pub(crate) fn to_temporal_calendar_identifier(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -190,7 +186,6 @@ pub(crate) fn to_temporal_calendar_identifier(
 }
 
 /// Returns the calendar held by temporal instances that have one.
-#[optimize(size)]
 pub(crate) fn calendar_of_temporal(vm: &mut Vm, value: Value) -> Option<R<Calendar>> {
     let tag = value_tag(vm, value)?;
     match tag {
@@ -210,7 +205,6 @@ pub(crate) fn calendar_of_temporal(vm: &mut Vm, value: Value) -> Option<R<Calend
 }
 
 /// Implements `GetTemporalCalendarSlotValueWithISODefault`.
-#[optimize(size)]
 pub(crate) fn get_calendar_slot_value_with_default(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -233,7 +227,6 @@ fn has_era_fields(calendar: &Calendar) -> bool {
     !matches!(calendar.identifier(), "iso8601" | "chinese" | "dangi")
 }
 
-#[optimize(size)]
 fn read_u8_field(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -247,7 +240,6 @@ fn read_u8_field(
     Ok(Some(to_positive_u8(vm, host, value)?))
 }
 
-#[optimize(size)]
 fn read_i32_field(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -271,7 +263,6 @@ pub(crate) fn read_day_field(
 }
 
 /// Reads a single optional `year` field value, falling back to `era`/`eraYear`.
-#[optimize(size)]
 pub(crate) fn read_year_field(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -298,7 +289,6 @@ pub(crate) fn read_year_field(
     Ok(Some(year))
 }
 
-#[optimize(size)]
 fn read_era(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -314,7 +304,6 @@ fn read_era(
         .map_err(|_| err(ErrorKind::RangeError, "invalid era"))
 }
 
-#[optimize(size)]
 fn read_month_code(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -329,7 +318,6 @@ fn read_month_code(
 }
 
 /// Reads date fields in `PrepareCalendarFields` order.
-#[optimize(size)]
 pub(crate) fn read_date_field_values(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -349,7 +337,6 @@ pub(crate) fn read_date_field_values(
 }
 
 /// Reads year-month fields in `PrepareCalendarFields` order.
-#[optimize(size)]
 pub(crate) fn read_year_month_field_values(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -368,7 +355,6 @@ pub(crate) fn read_year_month_field_values(
 }
 
 /// Reads the six time fields in alphabetical order, returning a negative flag.
-#[optimize(size)]
 pub(crate) fn read_time_field_values(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -400,7 +386,6 @@ pub(crate) fn read_datetime_field_values(
     Ok((values.fields, values.time, values.negative))
 }
 
-#[optimize(size)]
 fn read_time_field_value(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -427,7 +412,6 @@ fn read_time_field_value(
 }
 
 /// Reads an optional `offset` field.
-#[optimize(size)]
 pub(crate) fn read_offset_field(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

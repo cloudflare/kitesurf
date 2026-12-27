@@ -55,7 +55,6 @@ struct Config {
 impl Config {
     /// The options that a formatter has when none is given.
     /// Other formatters start from these for the numbers in their results.
-    #[optimize(size)]
     fn plain(locale: &str, numbering_system: &str) -> Self {
         Self {
             locale: locale.to_owned(),
@@ -122,7 +121,6 @@ fn number_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) 
     finish_instance(vm, receiver, BRAND_NUMBER_FORMAT, &config.encode())
 }
 
-#[optimize(size)]
 fn resolve(vm: &mut Vm, host: Host<'_>, locales: Value, options: Value) -> R<Config> {
     let locales = canonicalize_locale_list(vm, host, locales)?;
     let options = options_object(vm, options)?;
@@ -311,7 +309,6 @@ fn number_format_format_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[V
 
 /// Formats a Number or BigInt as a new formatter would. It only becomes an object if the page
 /// could notice that, because `toLocaleString` runs in loops and the object is garbage at once.
-#[optimize(size)]
 pub(crate) fn to_locale_string(
     vm: &mut Vm,
     host: Host<'_>,
@@ -335,7 +332,6 @@ pub(crate) fn to_locale_string(
 
 // Prototype and static methods.
 
-#[optimize(size)]
 fn resolved_options(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let formatter = formatter_of(vm, host, this)?;
     let config = &formatter.config;
@@ -392,7 +388,6 @@ fn parity_separator(formatter: &NumberFormatter) -> &'static str {
         _ => " – ",
     }
 }
-#[optimize(size)]
 fn range_parts(
     vm: &mut Vm,
     host: Host<'_>,
@@ -429,7 +424,6 @@ fn range_parts(
 const SHARED: Option<&str> = Some("shared");
 /// Writes what both numbers have in common once, as a currency or a unit after the second one.
 /// With a sign display that is not automatic, that includes what comes before the numbers.
-#[optimize(size)]
 fn join_range(formatter: &NumberFormatter, low: &Parts, high: &Parts) -> TaggedParts {
     let shares_start = formatter.config.sign_display != "auto";
     let signs = |parts: &Parts| {
@@ -479,7 +473,6 @@ fn format_range_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value
     range_parts(vm, host, this, args, "formatRangeToParts")?.to_array(vm, "source")
 }
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn install(vm: &mut Vm, intl: Value) {
     install_intl_class(vm, intl, "NumberFormat", number_format_ctor, 0, |vm, pv| {
         add_method(vm, pv, "resolvedOptions", resolved_options, 0);

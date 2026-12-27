@@ -637,7 +637,6 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    #[optimize(size)]
     pub(super) fn emit_import_call(
         &mut self,
         dst: u8,

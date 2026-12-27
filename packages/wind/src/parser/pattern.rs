@@ -59,7 +59,6 @@ fn is_hard_keyword_name(name: &str) -> bool {
     HARD_KEYWORDS.binary_search(&name).is_ok()
 }
 
-#[optimize(size)]
 fn is_strict_reserved_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     match bytes.len() {

@@ -28,7 +28,6 @@ impl Parser<'_> {
         Ok(items)
     }
 
-    #[optimize(size)]
     fn validate_module_items(&self, items: &[ModuleItemId]) -> Result<(), JsError> {
         let mut lex: Vec<(Atom, Span)> = Vec::new();
         let mut vars: Vec<(Atom, Span)> = Vec::new();
@@ -102,7 +101,6 @@ impl Parser<'_> {
         Ok(())
     }
 
-    #[optimize(size)]
     fn item_span(&self, item: &ModuleItem) -> Span {
         match item {
             ModuleItem::Stmt(stmt) => self.arena.stmt(*stmt).span,
@@ -124,7 +122,6 @@ impl Parser<'_> {
         }
     }
 
-    #[optimize(size)]
     fn collect_stmt_decls(
         &self,
         stmt_id: StmtId,

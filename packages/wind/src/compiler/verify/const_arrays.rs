@@ -51,7 +51,6 @@ pub(super) fn verify_const_arrays(body: &ChunkBody) -> Result<(), JsError> {
     Ok(())
 }
 
-#[optimize(size)]
 pub(super) fn verify_class_defs(body: &ChunkBody) -> Result<(), JsError> {
     for def in body.class_defs() {
         let children = body.child_chunks().len();
@@ -75,7 +74,6 @@ pub(super) fn verify_class_defs(body: &ChunkBody) -> Result<(), JsError> {
     Ok(())
 }
 
-#[optimize(size)]
 fn verify_class_members(
     body: &ChunkBody,
     members: &[ClassMember],

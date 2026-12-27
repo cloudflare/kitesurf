@@ -32,7 +32,6 @@ fn parent_iterator_proto(vm: &mut Vm) -> Option<Oid> {
 }
 
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn install_iterator_proto(vm: &mut Vm) -> R<()> {
     let parent = parent_iterator_proto(vm).or(vm.intrinsics.object_proto);
     let proto_id = fresh_object(
@@ -60,7 +59,6 @@ pub(super) fn install_iterator_proto(vm: &mut Vm) -> R<()> {
 
 /// Allocates a `%RegExpStringIterator%` cell before its empty dict so `gc_zeal` never sweeps an
 /// unattached dict slot, then writes matcher and input directly into inline slots 0 and 1.
-#[optimize(size)]
 fn create_iterator_obj(vm: &mut Vm, matcher: V, input: V, global: bool, unicode: bool) -> R<V> {
     let proto = vm
         .intrinsics
@@ -93,7 +91,6 @@ fn create_iterator_obj(vm: &mut Vm, matcher: V, input: V, global: bool, unicode:
     Ok(V::from_object(id))
 }
 
-#[optimize(size)]
 fn create_plain_match_all(vm: &mut Vm, plain: plain::PlainRx, input: Sid) -> R<V> {
     let start = plain::length_of(plain.last_index);
     let proto = vm.intrinsics.regexp_proto;
@@ -130,7 +127,6 @@ fn create_plain_match_all(vm: &mut Vm, plain: plain::PlainRx, input: Sid) -> R<V
 
 /// Runs `String.prototype.matchAll` directly for an intact plain RegExp and string receiver.
 /// Leaves non-strings, custom species, and patched symbols to the general protocol.
-#[optimize(size)]
 pub(crate) fn match_all_text(vm: &mut Vm, rx: V, receiver: V) -> Option<R<V>> {
     let input = receiver.as_string()?;
     let plain = plain::plain_rx(vm, rx)?;
@@ -150,7 +146,6 @@ pub(crate) fn match_all_text(vm: &mut Vm, rx: V, receiver: V) -> Option<R<V>> {
 
 /// Implements `RegExp.prototype[Symbol.matchAll]`.
 /// Clones plain RegExps directly when `Symbol.species` is untouched, falling back otherwise.
-#[optimize(size)]
 pub fn regexp_match_all(vm: &mut Vm, host: H<'_>, this: V, args: &[V]) -> R<V> {
     this.as_object()
         .ok_or_else(|| type_err("RegExp matchAll called on non-object"))?;
@@ -220,7 +215,6 @@ fn is_intact_match_all_iter(vm: &mut Vm, id: Oid) -> bool {
 
 /// Runs one matchAll step against an intact plain RegExp, updating `lastIndex` and `ITER_DONE`
 /// before allocating the match array so neither object needs rooting across the allocation.
-#[optimize(size)]
 fn step_plain_match_all(
     vm: &mut Vm,
     host: H<'_>,
@@ -312,7 +306,6 @@ fn step_plain_match_all(
 }
 
 #[allow(clippy::too_many_arguments)]
-#[optimize(size)]
 fn update_after_match(
     vm: &mut Vm,
     iter_id: Oid,
@@ -340,7 +333,6 @@ fn update_after_match(
 
 /// Advances a `%RegExpStringIterator%` without allocating a `{ value, done }` result object.
 /// Used by `next()`, `advance_builtin`, and fallback paths that already expect `Option<Value>`.
-#[optimize(size)]
 pub(crate) fn match_all_iter_step(vm: &mut Vm, host: H<'_>, this: V) -> R<Option<V>> {
     let id = this
         .as_object()
@@ -368,7 +360,6 @@ pub(crate) fn match_all_iter_step(vm: &mut Vm, host: H<'_>, this: V) -> R<Option
 
 #[cold]
 #[inline(never)]
-#[optimize(size)]
 fn step_slow_match_all(
     vm: &mut Vm,
     host: H<'_>,
@@ -412,7 +403,6 @@ pub(super) fn regexp_match_all_next(vm: &mut Vm, host: H<'_>, this: V, _: &[V]) 
 
 /// Steps an intact plain `%RegExpStringIterator%` from a `for-of` loop without `{ value, done }`.
 /// Returns `None` if `RegExp.prototype.exec` or the matcher was replaced so `exec_ext` handles it.
-#[optimize(size)]
 pub(crate) fn step_match_all_iter(vm: &mut Vm, id: Oid) -> Option<R<Option<V>>> {
     let header = vm.heap.header(id);
     if !is_match_all_iter_header(header) {
@@ -435,7 +425,6 @@ pub(crate) fn step_match_all_iter(vm: &mut Vm, id: Oid) -> Option<R<Option<V>>> 
     ))
 }
 
-#[optimize(size)]
 fn try_fast_ascii_ranges(
     vm: &mut Vm,
     plain: plain::PlainRx,
@@ -473,7 +462,6 @@ pub(crate) fn collect_match_all_iter(vm: &mut Vm, host: H<'_>, id: Oid) -> R<Opt
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn collect_match_all_iter_inner(vm: &mut Vm, host: H<'_>, id: Oid) -> R<Option<V>> {
     if !is_intact_match_all_iter(vm, id) {
         return Ok(None);
@@ -531,7 +519,6 @@ fn collect_match_all_iter_inner(vm: &mut Vm, host: H<'_>, id: Oid) -> R<Option<V
     collect_plain_loop(vm, host, id, rx, input, global, unicode)
 }
 
-#[optimize(size)]
 fn collect_plain_loop(
     vm: &mut Vm,
     host: H<'_>,
@@ -588,7 +575,6 @@ pub(crate) fn flatten_match_all_iter(
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn flatten_match_all_iter_inner(vm: &mut Vm, host: H<'_>, id: Oid, out: &mut Vec<V>) -> R<bool> {
     if !is_intact_match_all_iter(vm, id) {
         return Ok(false);

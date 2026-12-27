@@ -13,7 +13,6 @@ use crate::host::HostHooks;
 use crate::value::{ElementsId, ShapeId, Value};
 use crate::vm::Vm;
 
-#[optimize(size)]
 pub(super) fn call_spread(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -42,7 +41,6 @@ pub(super) fn call_spread(
     call_flattened(vm, host, base, args, construct, &flattened, instr_pc)
 }
 
-#[optimize(size)]
 fn call_spread_tail(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -90,7 +88,6 @@ fn dense_len(kind: &ElementsKind) -> Option<u32> {
     dense.then(|| kind.len())
 }
 
-#[optimize(size)]
 fn plain_dense_array(vm: &Vm, value: Value) -> Option<(Option<ElementsId>, u32)> {
     let id = value.as_object()?;
     let header = vm.heap.header(id);
@@ -108,7 +105,6 @@ fn plain_dense_array(vm: &Vm, value: Value) -> Option<(Option<ElementsId>, u32)>
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn call_spread_tail_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -125,7 +121,6 @@ fn call_spread_tail_slow(
     call_flattened(vm, host, base, args, construct, &flattened, instr_pc)
 }
 
-#[optimize(size)]
 fn call_spread_rest(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -178,7 +173,6 @@ fn copy_rest_regs(vm: &mut Vm, src: usize, dst: usize, count: usize) {
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn call_spread_rest_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -249,7 +243,6 @@ fn call_flattened(
     Ok(ExtOutcome::Continue)
 }
 
-#[optimize(size)]
 fn call_in_window(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -273,7 +266,6 @@ fn call_in_window(
     ))
 }
 
-#[optimize(size)]
 pub(in crate::vm) fn dispatch_window(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -305,7 +297,6 @@ pub(in crate::vm) fn dispatch_window(
     ran.into()
 }
 
-#[optimize(size)]
 fn try_spread_plain(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

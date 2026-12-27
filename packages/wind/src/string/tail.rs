@@ -26,7 +26,6 @@ impl StringArena {
 
     /// Appends `right` to an unaliased loop-local `left`, mutating its tail slice in place.
     /// Falls back to `concat` when `left` is not the active unique tail, then adopts fresh tails.
-    #[optimize(size)]
     pub(crate) fn append_local(
         &mut self,
         left: StringId,
@@ -101,7 +100,6 @@ impl StringArena {
         true
     }
 
-    #[optimize(size)]
     fn append_unique_short(&mut self, left: StringId, right: StringId) -> bool {
         let Some(right_raw) = Self::raw(right) else {
             return self.append_unique_short_slow(left, right);
@@ -204,7 +202,6 @@ impl StringArena {
 
     #[cold]
     #[inline(never)]
-    #[optimize(size)]
     fn append_unique_short_slow(&mut self, left: StringId, right: StringId) -> bool {
         let Some(Text::Latin1(src)) = self.text(right) else {
             return false;
@@ -279,7 +276,6 @@ impl StringArena {
         true
     }
 
-    #[optimize(size)]
     fn adopt_tail_unique(&mut self, id: StringId) {
         let Some(data) = self.get(id) else {
             return;
@@ -308,7 +304,6 @@ impl StringArena {
 
     #[cold]
     #[inline(never)]
-    #[optimize(size)]
     fn update_buffer_cap(&mut self, parent: StringId, _slot: u32, cap: u32) {
         if let Some(raw) = Self::raw(parent) {
             self.dynamic.mutate_bytes(raw, |pdata| {
@@ -368,7 +363,6 @@ impl StringArena {
         self.alloc_data(slice)
     }
 
-    #[optimize(size)]
     pub(super) fn append_tail_short(
         &mut self,
         left: StringId,
@@ -437,7 +431,6 @@ impl StringArena {
 
     #[cold]
     #[inline(never)]
-    #[optimize(size)]
     fn promote_rope_to_buffer(
         &mut self,
         left: StringId,

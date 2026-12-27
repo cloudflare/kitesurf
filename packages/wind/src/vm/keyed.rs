@@ -659,7 +659,6 @@ pub(super) fn in_op_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> O
 /// Reads `id[symbol]` for non-exotic objects through `ProtoCache`'s shape and prototype tables.
 /// Accessors, proxies, host objects, private names, and globals return `Value::EMPTY`.
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn read_symbol(vm: &mut Vm, id: ObjectId, symbol: SymbolId) -> Value {
     let atom = Atom::from_symbol(symbol);
     if is_private_atom(atom) || is_global(vm, id) {
@@ -703,7 +702,6 @@ pub(super) fn read_symbol(vm: &mut Vm, id: ObjectId, symbol: SymbolId) -> Value 
 /// Reads `str[symbol]` directly from `String.prototype` through `ProtoCache`.
 /// Private names, accessors, and exotic prototypes return `Value::EMPTY` for the slow path.
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn read_string_symbol(vm: &mut Vm, symbol: SymbolId) -> Value {
     let atom = Atom::from_symbol(symbol);
     if is_private_atom(atom) {
@@ -718,7 +716,6 @@ pub(super) fn read_string_symbol(vm: &mut Vm, symbol: SymbolId) -> Value {
 /// Assigns `id[symbol] = value` for non-exotic objects without leaving the keyed path.
 /// Setters, read-only slots, non-extensible adds, proxies, and hosts return `false`.
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn write_symbol(vm: &mut Vm, id: ObjectId, symbol: SymbolId, value: Value) -> bool {
     let atom = Atom::from_symbol(symbol);
     if is_private_atom(atom) || is_global(vm, id) {
@@ -756,7 +753,6 @@ pub(super) fn write_symbol(vm: &mut Vm, id: ObjectId, symbol: SymbolId, value: V
 /// Evaluates `symbol in target` inside `loop_ops::run` via `ProtoCache` without `exec_ext`.
 /// Proxies, host objects, globals, non-object targets, and private names bail to `exec_ext`.
 #[inline(never)]
-#[optimize(size)]
 fn in_symbol_in_loop(
     vm: &mut Vm,
     pin: Pin,

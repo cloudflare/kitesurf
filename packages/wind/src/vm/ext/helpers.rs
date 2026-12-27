@@ -4,7 +4,6 @@
 
 use super::*;
 
-#[optimize(size)]
 pub(crate) fn template_object(
     vm: &mut Vm,
     chunk: ChunkId,
@@ -42,7 +41,6 @@ pub(crate) fn template_object(
     Ok(template_id)
 }
 
-#[optimize(size)]
 fn freeze_template_array(vm: &mut Vm, id: crate::value::ObjectId) {
     let header = vm.heap.header(id);
     if header.shape == crate::value::ShapeId::DICT
@@ -63,7 +61,6 @@ fn freeze_template_array(vm: &mut Vm, id: crate::value::ObjectId) {
     vm.heap.set_header(id, &next);
 }
 
-#[optimize(size)]
 #[rustfmt::skip]
 pub(crate) fn holder_array_values(vm: &Vm, holder: Value) -> Vec<Value> {
     let Some(id) = holder.as_object() else { return Vec::new(); };
@@ -75,7 +72,6 @@ pub(crate) fn holder_array_values(vm: &Vm, holder: Value) -> Vec<Value> {
 
 /// An `await` outside async functions has no frame to suspend, so it runs the queue until
 /// the promise settles. Without anything left to run, the value stays unknown.
-#[optimize(size)]
 pub(crate) fn await_value(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -103,7 +99,6 @@ pub(crate) fn await_value(
     })
 }
 
-#[optimize(size)]
 pub(crate) fn set_proto(vm: &mut Vm, target: Value, proto: Value) -> Result<bool, JsError> {
     let Some(id) = target.as_object() else {
         return Err(JsError::new(ErrorKind::TypeError, "not an object"));

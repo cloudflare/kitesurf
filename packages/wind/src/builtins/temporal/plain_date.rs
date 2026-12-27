@@ -43,7 +43,6 @@ fn date_from(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Va
     new_date(vm, &date)
 }
 
-#[optimize(size)]
 fn date_compare(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -55,7 +54,6 @@ fn date_compare(
     Ok(Value::from_i32(one.compare_iso(&two) as i32))
 }
 
-#[optimize(size)]
 fn date_with(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let date = read_date(vm, this)?;
     let fields_object = partial_temporal_object(vm, host, arg(args, 0))?;
@@ -67,7 +65,6 @@ fn date_with(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Val
     new_date(vm, &result)
 }
 
-#[optimize(size)]
 fn date_with_calendar(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -79,7 +76,6 @@ fn date_with_calendar(
     new_date(vm, &date.with_calendar(calendar))
 }
 
-#[optimize(size)]
 fn date_add_impl(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -136,7 +132,6 @@ fn date_equals(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
     Ok(bool_value(date == other))
 }
 
-#[optimize(size)]
 fn date_to_plain_date_time(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -153,7 +148,6 @@ fn date_to_plain_date_time(
     new_datetime(vm, &result)
 }
 
-#[optimize(size)]
 fn date_to_plain_year_month(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -165,7 +159,6 @@ fn date_to_plain_year_month(
     new_year_month(vm, &result)
 }
 
-#[optimize(size)]
 fn date_to_plain_month_day(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -177,7 +170,6 @@ fn date_to_plain_month_day(
     new_month_day(vm, &result)
 }
 
-#[optimize(size)]
 fn date_to_zoned_date_time(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -209,7 +201,6 @@ fn date_to_zoned_date_time(
     new_zoned(vm, &result)
 }
 
-#[optimize(size)]
 fn date_to_string(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -233,7 +224,6 @@ fn date_to_json(
 }
 
 #[inline(never)]
-#[optimize(size)]
 pub(crate) fn install(vm: &mut Vm, temporal: ObjectId) {
     let base = vm.enter_roots();
     install_type(

@@ -20,7 +20,6 @@ use crate::error::ErrorKind;
 use crate::value::Value;
 use crate::vm::Vm;
 
-#[optimize(size)]
 pub(super) fn format_config_parts(
     vm: &mut Vm,
     host: Host<'_>,
@@ -46,7 +45,6 @@ fn dtf_format_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> 
 
 /// Formats a date as a new formatter would. It only becomes an object if the page could notice
 /// that, because `toLocaleString` runs in loops and the object is garbage at once.
-#[optimize(size)]
 pub(in crate::builtins::intl) fn to_locale_string(
     vm: &mut Vm,
     host: Host<'_>,
@@ -70,7 +68,6 @@ pub(super) fn format_getter(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[V
     let (id, _) = branded(vm, host, this, BRAND_DATE_TIME_FORMAT)?;
     make_bound_function(vm, id, dtf_format_call, 1)
 }
-#[optimize(size)]
 pub(super) fn format_to_parts(
     vm: &mut Vm,
     host: Host<'_>,
@@ -83,7 +80,6 @@ pub(super) fn format_to_parts(
 }
 /// Combines two dates, and tells for each part whether it belongs to one or to both. What both
 /// have in common is written once if the format has a pattern for that.
-#[optimize(size)]
 fn range_sourced_parts(config: &Config, start: &Parts, end: &Parts) -> TaggedParts {
     const SHARED: Option<&str> = Some("shared");
     let mut out = TaggedParts::default();
@@ -114,7 +110,6 @@ fn range_sourced_parts(config: &Config, start: &Parts, end: &Parts) -> TaggedPar
 }
 /// How many parts at the start and at the end of two dates are the same.
 /// Formats with only a date or only a time repeat them.
-#[optimize(size)]
 fn common_ends(start: &Parts, end: &Parts) -> (usize, usize) {
     let has_date = start.iter().any(|(kind, _)| {
         matches!(
@@ -139,7 +134,6 @@ fn common_ends(start: &Parts, end: &Parts) -> (usize, usize) {
     let rest = shorter - prefix;
     (prefix, (0..rest).find(differs).unwrap_or(rest))
 }
-#[optimize(size)]
 fn format_both(
     vm: &mut Vm,
     host: Host<'_>,
@@ -171,7 +165,6 @@ pub(super) fn format_range_to_parts(
 ) -> R<Value> {
     format_both(vm, host, this, args, "formatRangeToParts")?.to_array(vm, "source")
 }
-#[optimize(size)]
 pub(super) fn resolved_options(
     vm: &mut Vm,
     host: Host<'_>,

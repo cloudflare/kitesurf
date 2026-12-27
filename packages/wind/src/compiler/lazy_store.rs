@@ -208,7 +208,6 @@ pub(crate) fn compile_script_source_shared(
     compile_script_with(vm, source, Some(Arc::clone(source)), || Arc::clone(source))
 }
 
-#[optimize(size)]
 fn compile_script_with(
     vm: &mut crate::vm::Vm,
     source: &str,
@@ -274,7 +273,6 @@ fn compile_script_with(
 
 /// Compiles a parsed dynamic function with the VM lazy store attached.
 /// Shares `source` between the lazy store and chunk table without a script wrapper chunk.
-#[optimize(size)]
 pub(crate) fn compile_function_program(
     vm: &mut crate::vm::Vm,
     program: crate::parser::ast::Program,
@@ -583,7 +581,6 @@ pub(crate) fn compile_lazy_at(
 }
 
 /// Compiles every still-deferred function without running it; test and measurement helper.
-#[optimize(size)]
 pub fn compile_all_lazy(vm: &mut crate::vm::Vm) -> Result<(usize, u64), JsError> {
     with_vm_store(vm, |vm, store| {
         let mut compiled = 0usize;
@@ -631,7 +628,6 @@ fn lazy_span_flags(func: &crate::parser::ast::FunctionAst, strict: bool) -> u16 
 }
 
 impl<'a> Compiler<'a> {
-    #[optimize(size)]
     fn short_needs_no_snapshot(&self, fn_id: crate::parser::ast::FnId, parent: usize) -> bool {
         let func = &self.arena.functions[fn_id.0 as usize];
         let no_refs = func.lazy.has(LazyBits::NO_REFS);

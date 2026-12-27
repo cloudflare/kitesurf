@@ -31,7 +31,6 @@ use super::options::{
 use super::plain::{bool_value, i32_arg, install_type, text_value, u16_arg, u8_arg, value_of};
 use super::{TAG_DATETIME, create_instance};
 
-#[optimize(size)]
 fn finish(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, state: &str) -> R<Value> {
     create_instance(
         vm,
@@ -52,7 +51,6 @@ fn time_part_u8(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value], index
     }
 }
 
-#[optimize(size)]
 fn time_part_u16(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -66,7 +64,6 @@ fn time_part_u16(
     }
 }
 
-#[optimize(size)]
 fn datetime_ctor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -112,7 +109,6 @@ fn datetime_from(
     new_datetime(vm, &dt)
 }
 
-#[optimize(size)]
 fn datetime_compare(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -124,7 +120,6 @@ fn datetime_compare(
     Ok(Value::from_i32(one.compare_iso(&two) as i32))
 }
 
-#[optimize(size)]
 fn datetime_with(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -147,7 +142,6 @@ fn datetime_with(
     new_datetime(vm, &result)
 }
 
-#[optimize(size)]
 fn datetime_with_plain_time(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -164,7 +158,6 @@ fn datetime_with_plain_time(
     new_datetime(vm, &result)
 }
 
-#[optimize(size)]
 fn datetime_with_calendar(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -176,7 +169,6 @@ fn datetime_with_calendar(
     new_datetime(vm, &dt.with_calendar(calendar))
 }
 
-#[optimize(size)]
 fn datetime_add_impl(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -214,7 +206,6 @@ fn datetime_subtract(
     datetime_add_impl(vm, host, this, args, true)
 }
 
-#[optimize(size)]
 fn datetime_until(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -229,7 +220,6 @@ fn datetime_until(
     new_duration(vm, &result)
 }
 
-#[optimize(size)]
 fn datetime_since(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -244,7 +234,6 @@ fn datetime_since(
     new_duration(vm, &result)
 }
 
-#[optimize(size)]
 fn datetime_round(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -262,7 +251,6 @@ fn datetime_round(
     new_datetime(vm, &result)
 }
 
-#[optimize(size)]
 fn datetime_equals(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -294,7 +282,6 @@ fn datetime_to_plain_time(
     new_time(vm, &dt.to_plain_time())
 }
 
-#[optimize(size)]
 fn datetime_to_zoned_date_time(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -318,7 +305,6 @@ fn datetime_to_zoned_date_time(
     new_zoned(vm, &result)
 }
 
-#[optimize(size)]
 fn datetime_to_string(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -340,7 +326,6 @@ fn datetime_to_string(
     Ok(text_value(vm, &string))
 }
 
-#[optimize(size)]
 fn datetime_to_json(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -355,7 +340,6 @@ fn datetime_to_json(
 }
 
 #[inline(never)]
-#[optimize(size)]
 pub(crate) fn install(vm: &mut Vm, temporal: ObjectId) {
     let base = vm.enter_roots();
     install_type(

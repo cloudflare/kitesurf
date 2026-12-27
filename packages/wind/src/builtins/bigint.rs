@@ -39,7 +39,6 @@ fn bigint_from_f64(number: f64) -> R<BigInt> {
 }
 
 /// Converts a primitive to a BigInt, accepting BigInts, booleans and strings.
-#[optimize(size)]
 fn to_bigint_primitive(vm: &mut Vm, value: Value) -> R<BigInt> {
     if let Some(id) = value.as_bigint() {
         return vm
@@ -69,7 +68,6 @@ fn to_bigint_value(vm: &mut Vm, host: Host<'_>, value: Value) -> R<BigInt> {
     to_bigint_primitive(vm, primitive)
 }
 
-#[optimize(size)]
 fn bigint_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     if is_construct_call(vm, this, bigint_ctor) {
         return Err(err(ErrorKind::TypeError, "BigInt is not a constructor"));
@@ -86,7 +84,6 @@ fn bigint_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
     Ok(alloc_bigint(vm, big))
 }
 
-#[optimize(size)]
 fn parse_as_n_args(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<(u32, BigInt)> {
     let bits = to_integer_arg(vm, host, arg(args, 0))?;
     if !(0.0..=MAX_SAFE_INTEGER).contains(&bits) {

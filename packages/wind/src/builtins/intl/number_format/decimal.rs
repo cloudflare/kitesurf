@@ -38,7 +38,6 @@ impl Decimal {
 
     /// The decimal with the same text as the Number `value`, which is finite and not negative.
     /// Most numbers are small integers, and those need no search for the shortest text.
-    #[optimize(size)]
     pub(crate) fn of(value: f64) -> Self {
         let small = value as i32;
         if f64::from(small) != value {
@@ -58,7 +57,6 @@ impl Decimal {
     }
 }
 
-#[optimize(size)]
 fn parse_exponent(text: &str) -> Option<i64> {
     let bytes = text.as_bytes();
     let (negative, digits) = match bytes.first() {
@@ -79,7 +77,6 @@ fn parse_exponent(text: &str) -> Option<i64> {
     Some(if negative { -value } else { value })
 }
 
-#[optimize(size)]
 fn zero_exponent_out_of_range(text: &str) -> bool {
     let (mantissa, exponent) = match text.find(['e', 'E']) {
         Some(pos) => (&text[..pos], parse_exponent(&text[pos + 1..]).unwrap_or(0)),
@@ -99,7 +96,6 @@ pub(super) fn icu_exponent_error(dec: &Decimal, text: &str) -> bool {
     dec.point <= ICU_MIN_POINT
 }
 
-#[optimize(size)]
 pub(super) fn parse_decimal_text(text: &str) -> Option<Decimal> {
     let text = text.trim();
     let rest = text
@@ -140,7 +136,6 @@ pub(super) fn parse_decimal_text(text: &str) -> Option<Decimal> {
     }
     Some(Decimal { digits, point })
 }
-#[optimize(size)]
 fn round_decimal(dec: &mut Decimal, keep: i64, mode: &str, positive: bool) {
     if dec.is_zero() {
         return;
@@ -266,7 +261,6 @@ pub(in crate::builtins::intl) struct Rounded {
 }
 
 impl Rounded {
-    #[optimize(size)]
     pub(crate) fn new(mut dec: Decimal, limits: &Limits, negative: bool) -> Self {
         if dec.is_zero() || dec.point < MIN_POINT {
             dec = Decimal::zero();
@@ -312,7 +306,6 @@ pub(in crate::builtins::intl) fn zeros(count: i64) -> impl Iterator<Item = u8> {
 
 /// The zero before the point of a number below one counts as a digit here.
 /// The zeros after the point that follow it do not.
-#[optimize(size)]
 fn significant_count(integer: &[u8], fraction: &[u8]) -> i32 {
     let from_first = |digits: &[u8]| {
         let first = digits.iter().position(|&digit| digit != b'0');
@@ -326,7 +319,6 @@ fn significant_count(integer: &[u8], fraction: &[u8]) -> i32 {
 
 /// Rounds the number, and tells whether the limits for significant digits decided how.
 /// With a priority other than `auto`, that depends on the number.
-#[optimize(size)]
 fn round_to_limits(dec: &mut Decimal, limits: &Limits, negative: bool) -> bool {
     let by_fraction = dec.point + i64::from(limits.max_frac);
     let by_digits = i64::from(limits.max_sig);
@@ -355,7 +347,6 @@ fn round_to_limits(dec: &mut Decimal, limits: &Limits, negative: bool) -> bool {
     by_significance
 }
 
-#[optimize(size)]
 fn quantize_increment(
     dec: &mut Decimal,
     increment: u32,
@@ -436,7 +427,6 @@ fn quantize_increment(
         *dec = parsed;
     }
 }
-#[optimize(size)]
 pub(super) fn decimal_to_f64(dec: &Decimal) -> f64 {
     if dec.is_zero() {
         return 0.0;

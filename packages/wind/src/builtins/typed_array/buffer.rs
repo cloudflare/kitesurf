@@ -29,7 +29,6 @@ const MAX_INDEX: f64 = 9_007_199_254_740_991.0;
 const OFFSET_OOB: &str = "Offset is outside the bounds of the DataView";
 
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn dv_ctor(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let source = arg(args, 0);
     let default = vm.intrinsics.data_view_proto;
@@ -139,7 +138,6 @@ enum DvOp {
     Set(TypedElement),
 }
 
-#[optimize(size)]
 fn dv_access(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value], magic: u16) -> R<Value> {
     let Some(kind) = Kind::from_code((magic / 2) as u8) else {
         return Err(te("invalid DataView kind"));
@@ -257,12 +255,10 @@ const DV_METHODS: &[MethodSpec] = &[
 ];
 
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn register_dv_methods(vm: &mut Vm, host: HostRef<'_>, p: Value) {
     install_methods(vm, host, p, DV_METHODS);
 }
 
-#[optimize(size)]
 fn buffer_receiver(vm: &Vm, this: Value, shared: bool) -> R<ObjectId> {
     let id = this
         .as_object()
@@ -286,7 +282,6 @@ fn slice_bounds(vm: &mut Vm, host: HostRef<'_>, args: &[Value], total: u32) -> R
     Ok((start, end))
 }
 
-#[optimize(size)]
 fn max_option(vm: &mut Vm, host: HostRef<'_>, options: Value, len: u64) -> R<Option<u64>> {
     if !options.is_object() {
         return Ok(None);
@@ -304,7 +299,6 @@ fn max_option(vm: &mut Vm, host: HostRef<'_>, options: Value, len: u64) -> R<Opt
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn buffer_ctor(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -350,18 +344,15 @@ fn buffer_ctor(
 }
 
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn ab_ctor(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     buffer_ctor(vm, host, this, args, false, TAG_AB)
 }
 
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn sab_ctor(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     buffer_ctor(vm, host, this, args, true, TAG_SAB)
 }
 
-#[optimize(size)]
 fn buffer_info(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -377,7 +368,6 @@ fn buffer_info(
 
 /// Reads a buffer field by magic tag: 0/5 byteLength, 1/6 maxByteLength,
 /// 2 resizable, 3 detached, 4 immutable, 7 growable.
-#[optimize(size)]
 pub(super) fn buffer_field_getter(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -408,7 +398,6 @@ pub(super) fn buffer_field_getter(
     })
 }
 
-#[optimize(size)]
 fn buffer_slice(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -517,7 +506,6 @@ fn synced_buffer_len(vm: &mut Vm, host: HostRef<'_>, id: ObjectId) -> R<u32> {
     Ok(buffer_byte_len(vm, id) as u32)
 }
 
-#[optimize(size)]
 pub(super) fn ab_slice_to_immutable(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -546,7 +534,6 @@ pub(super) fn ab_slice_to_immutable(
 }
 
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn ab_resize(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let id = buffer_receiver(vm, this, false)?;
     if let Some(result) = external_buffer_call(vm, host, this, "resize", args) {
@@ -566,7 +553,6 @@ pub(super) fn ab_resize(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Val
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn transfer_state(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -599,7 +585,6 @@ enum TransferMode {
 }
 
 #[inline(never)]
-#[optimize(size)]
 fn transfer_builtin(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -636,7 +621,6 @@ fn transfer_builtin(
 }
 
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn ab_transfer_immutable(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -647,13 +631,11 @@ pub(super) fn ab_transfer_immutable(
 }
 
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn ab_transfer(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     transfer_builtin(vm, host, this, args, TransferMode::Resizable)
 }
 
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn ab_to_fixed(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     transfer_builtin(vm, host, this, args, TransferMode::Fixed)
 }
@@ -666,7 +648,6 @@ pub(super) fn ab_is_view(vm: &mut Vm, _: HostRef<'_>, _: Value, args: &[Value]) 
 }
 
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn sab_grow(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let id = buffer_receiver(vm, this, true)?;
     if let Some(result) = external_buffer_call(vm, host, this, "grow", args) {

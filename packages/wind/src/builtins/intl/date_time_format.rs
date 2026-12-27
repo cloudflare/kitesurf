@@ -157,7 +157,6 @@ const TIME_ZONE_NAMES: &[(&str, &str)] = &[
         "Alaska Aleutian Arizona Central East-Indiana Eastern Hawaii Indiana-Starke Michigan Mountain Pacific Samoa",
     ),
 ];
-#[optimize(size)]
 fn canonical_time_zone(input: &str) -> Option<String> {
     if input.is_empty() || !input.is_ascii() {
         return None;
@@ -216,7 +215,6 @@ fn supported_calendar(raw: &str) -> Option<String> {
     };
     Some(resolved.to_owned())
 }
-#[optimize(size)]
 fn calendar_name(locale_ca: Option<String>, option: Option<String>) -> (String, bool) {
     let ext = locale_ca.as_deref().and_then(supported_calendar);
     if let Some(option) = option
@@ -230,7 +228,6 @@ fn calendar_name(locale_ca: Option<String>, option: Option<String>) -> (String, 
     }
     ("gregory".to_owned(), false)
 }
-#[optimize(size)]
 fn default_numbering_system(language: &str) -> &'static str {
     match language {
         "ar" => "arab",
@@ -240,7 +237,6 @@ fn default_numbering_system(language: &str) -> &'static str {
     }
 }
 
-#[optimize(size)]
 fn date_time_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let receiver = receiver_for_call(
         vm,
@@ -275,7 +271,6 @@ const TIME_ZONE_STYLES: &[&str] = &[
     "longGeneric",
 ];
 
-#[optimize(size)]
 fn build_config(
     vm: &mut Vm,
     host: Host<'_>,
@@ -434,7 +429,6 @@ fn build_config(
     })
 }
 
-#[optimize(size)]
 fn date_for_format(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64> {
     let millis = if value.is_undefined() {
         host.now_ms()
@@ -456,7 +450,6 @@ fn date_for_format(vm: &mut Vm, host: Host<'_>, value: Value) -> R<f64> {
 }
 
 #[inline(never)]
-#[optimize(size)]
 pub(super) fn install(vm: &mut Vm, intl: Value) {
     install_intl_class(
         vm,
