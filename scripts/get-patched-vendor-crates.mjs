@@ -24,16 +24,8 @@ const PATCH_DIR = resolve(SELF_DIR, "patches");
 const OUT_ROOT = resolve(REPO_ROOT, "packages/core/target/vendor-patched");
 
 const CRATES = [
-  { name: "parley", version: "0.14.0" },
-  { name: "parley_engine", version: "0.14.0" },
-  { name: "blitz-dom", version: "0.3.0-beta.7" },
-  { name: "blitz-paint", version: "0.3.0-beta.7" },
-  { name: "blitz-html", version: "0.3.0-beta.7" },
-  { name: "blitz-traits", version: "0.3.0-beta.7" },
   { name: "anyrender", version: "0.16.0" },
   { name: "anyrender_vello_cpu", version: "0.20.0" },
-  { name: "taffy", version: "0.16.1" },
-  { name: "stylo_taffy", version: "0.3.0-beta.7" },
   { name: "stylo", version: "0.25.0" },
   { name: "selectors", version: "0.43.0" },
   { name: "string_cache", version: "0.11.0" },
