@@ -198,6 +198,7 @@ fn feature_switch(value: ExtValue) -> Option<ExtValue> {
 }
 
 /// Sort settings by tag and keep the last value of each repeated tag.
+#[inline(never)]
 fn dedup_settings(mut entries: Vec<(Box<str>, ExtValue)>) -> Vec<(Box<str>, ExtValue)> {
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     let mut out: Vec<(Box<str>, ExtValue)> = Vec::with_capacity(entries.len());
@@ -210,26 +211,40 @@ fn dedup_settings(mut entries: Vec<(Box<str>, ExtValue)>) -> Vec<(Box<str>, ExtV
     out
 }
 
-/// Parse a settings list, sort and dedupe it, and serialize the result.
+/// Extract one tag and optional value pair from a settings entry.
 #[inline(never)]
-fn settings_output(value: ExtValue, default_one: bool, omit_one: bool) -> Option<ExtValue> {
+fn settings_entry(item: ExtValue, default_one: bool) -> Option<(Box<str>, ExtValue)> {
+    let ExtValue::List { items: parts, .. } = item else {
+        return None;
+    };
+    let mut parts = parts.into_vec().into_iter();
+    let Some(ExtValue::Str(tag)) = parts.next() else {
+        return None;
+    };
+    match (parts.next(), parts.next()) {
+        (Some(value), None) => Some((tag, value)),
+        (None, _) if default_one => Some((tag, ExtValue::Integer(1))),
+        _ => None,
+    }
+}
+
+/// Collect settings entries from a parsed list, moving tags and values.
+#[inline(never)]
+fn settings_entries(value: ExtValue, default_one: bool) -> Option<Vec<(Box<str>, ExtValue)>> {
     let ExtValue::List { items, .. } = value else {
         return None;
     };
     let mut entries: Vec<(Box<str>, ExtValue)> = Vec::with_capacity(items.len());
     for item in items.into_vec() {
-        let ExtValue::List { items: parts, .. } = item else {
-            return None;
-        };
-        let parts = parts.into_vec();
-        let (tag, value) = match parts.as_slice() {
-            [ExtValue::Str(tag), value] => (tag.clone(), value.clone()),
-            [ExtValue::Str(tag)] if default_one => (tag.clone(), ExtValue::Integer(1)),
-            _ => return None,
-        };
-        entries.push((tag, value));
+        let entry = settings_entry(item, default_one)?;
+        entries.push(entry);
     }
-    let entries = dedup_settings(entries);
+    Some(entries)
+}
+
+/// Serialize deduplicated settings entries back into a comma list.
+#[inline(never)]
+fn settings_list(entries: Vec<(Box<str>, ExtValue)>, omit_one: bool) -> ExtValue {
     let mut out = Vec::with_capacity(entries.len());
     for (tag, value) in entries {
         if omit_one && value == ExtValue::Integer(1) {
@@ -241,10 +256,18 @@ fn settings_output(value: ExtValue, default_one: bool, omit_one: bool) -> Option
             });
         }
     }
-    Some(ExtValue::List {
+    ExtValue::List {
         sep: Sep::Comma,
         items: out.into_boxed_slice(),
-    })
+    }
+}
+
+/// Parse a settings list, sort and dedupe it, and serialize the result.
+#[inline(never)]
+fn settings_output(value: ExtValue, default_one: bool, omit_one: bool) -> Option<ExtValue> {
+    let entries = settings_entries(value, default_one)?;
+    let entries = dedup_settings(entries);
+    Some(settings_list(entries, omit_one))
 }
 
 /// Computed font-feature-settings: sorted, deduplicated, value 1 left out.
@@ -376,16 +399,80 @@ fn font_width(value: ExtValue) -> Option<ExtValue> {
     Some(ExtValue::Percent((clamped * 64.0).round() / 64.0))
 }
 
+/// Function name, output slot, and whether it takes a single ident.
+static ALTERNATE_FUNCS: [(&str, usize, bool); 6] = [
+    ("stylistic", 0, true),
+    ("styleset", 2, false),
+    ("character-variant", 3, false),
+    ("swash", 4, true),
+    ("ornaments", 5, true),
+    ("annotation", 6, true),
+];
+
 /// Slot and arity of one font-variant-alternates function.
 fn alternate_slot(name: &str) -> Option<(usize, bool)> {
-    match name {
-        "stylistic" => Some((0, true)),
-        "styleset" => Some((2, false)),
-        "character-variant" => Some((3, false)),
-        "swash" => Some((4, true)),
-        "ornaments" => Some((5, true)),
-        "annotation" => Some((6, true)),
-        _ => None,
+    let entry = ALTERNATE_FUNCS
+        .iter()
+        .find(|entry| crate::ascii::eq_ci(entry.0, name))?;
+    Some((entry.1, entry.2))
+}
+
+/// Parse every alternate part into its slot, rejecting duplicates.
+#[inline(never)]
+fn parse_alternates(
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+    slots: &mut [Option<ExtValue>; 7],
+) -> Option<()> {
+    while input.peek().is_some() {
+        let component = input.next_component()?;
+        if component.kind() == ComponentKind::Ident {
+            if !crate::ascii::eq_ci(&unescape_css(component.text()), "historical-forms") {
+                return None;
+            }
+            let entry = slots.get_mut(1)?;
+            if entry.is_some() {
+                return None;
+            }
+            *entry = Some(ExtValue::Keyword("historical-forms"));
+            continue;
+        }
+        if component.kind() != ComponentKind::Function {
+            return None;
+        }
+        let name = unescape_css(component.name());
+        let (slot, single) = alternate_slot(&name)?;
+        let slot_name = ALTERNATE_NAMES.get(slot).copied()?;
+        let entry = slots.get_mut(slot)?;
+        if entry.is_some() {
+            return None;
+        }
+        let syntax = if single {
+            &CUSTOM_IDENT
+        } else {
+            &ALTERNATE_IDENTS
+        };
+        let mut inner = input.enter(component)?;
+        let args = parse_part(syntax, &mut inner, pool, ctx)?;
+        if inner.peek().is_some() {
+            return None;
+        }
+        *entry = Some(ExtValue::Func {
+            name: slot_name,
+            args: Box::new(args),
+        });
+    }
+    Some(())
+}
+
+/// Build the ordered alternate list from filled slots.
+#[inline(never)]
+fn alternates_list(slots: [Option<ExtValue>; 7]) -> ExtValue {
+    let items: Vec<ExtValue> = slots.into_iter().flatten().collect();
+    ExtValue::List {
+        sep: Sep::Space,
+        items: items.into_boxed_slice(),
     }
 }
 
@@ -400,51 +487,8 @@ fn variant_alternates(
         return Some(ExtValue::Keyword("normal"));
     }
     let mut slots: [Option<ExtValue>; 7] = std::array::from_fn(|_| None);
-    while input.peek().is_some() {
-        let component = input.next_component()?;
-        if component.kind() == ComponentKind::Ident {
-            if !crate::ascii::eq_ci(&unescape_css(component.text()), "historical-forms") {
-                return None;
-            }
-            if slots.get(1).is_some_and(|slot| slot.is_some()) {
-                return None;
-            }
-            if let Some(entry) = slots.get_mut(1) {
-                *entry = Some(ExtValue::Keyword("historical-forms"));
-            }
-            continue;
-        }
-        if component.kind() != ComponentKind::Function {
-            return None;
-        }
-        let name = unescape_css(component.name()).to_ascii_lowercase();
-        let (slot, single) = alternate_slot(&name)?;
-        if slots.get(slot).is_some_and(|slot| slot.is_some()) {
-            return None;
-        }
-        let slot_name = *ALTERNATE_NAMES.get(slot)?;
-        let syntax = if single {
-            &CUSTOM_IDENT
-        } else {
-            &ALTERNATE_IDENTS
-        };
-        let mut inner = input.enter(component)?;
-        let args = parse_part(syntax, &mut inner, pool, ctx)?;
-        if inner.peek().is_some() {
-            return None;
-        }
-        if let Some(entry) = slots.get_mut(slot) {
-            *entry = Some(ExtValue::Func {
-                name: slot_name,
-                args: Box::new(args),
-            });
-        }
-    }
-    let items: Vec<ExtValue> = slots.into_iter().flatten().collect();
-    Some(ExtValue::List {
-        sep: Sep::Space,
-        items: items.into_boxed_slice(),
-    })
+    parse_alternates(input, pool, ctx, &mut slots)?;
+    Some(alternates_list(slots))
 }
 
 flag_parser!(east_asian, EAST_ASIAN_SPEC);

@@ -904,152 +904,240 @@ fn parse_func<'a>(
     }))
 }
 
-fn parse_node<'a>(
-    syntax: &'static Syntax,
-    input: &mut Input<'a>,
+type NodeResult = Option<Option<ExtValue>>;
+
+#[inline(never)]
+fn parse_keywords(table: &'static [&'static str], input: &mut Input<'_>) -> NodeResult {
+    let ident = next_ident(input)?;
+    Some(Some(ExtValue::Keyword(find_ci(table, &ident)?)))
+}
+
+#[inline(never)]
+fn parse_alias(
+    table: &'static [(&'static str, &'static str)],
+    input: &mut Input<'_>,
+) -> NodeResult {
+    let ident = next_ident(input)?;
+    Some(Some(ExtValue::Keyword(alias_lookup(table, &ident)?)))
+}
+
+#[inline(never)]
+fn parse_integer(min: i32, max: i32, input: &mut Input<'_>, ctx: &ExtCtx<'_>) -> NodeResult {
+    let component = input.next_component()?;
+    let (value, is_math) = match component.kind() {
+        ComponentKind::Number if component.is_int() => {
+            (f64::from(component.text().parse::<i32>().ok()?), false)
+        }
+        ComponentKind::Function => {
+            let value = eval_number(component.text(), ctx.eval, ctx.limits)?;
+            let clamped = value.min(f64::from(f32::MAX)).max(f64::from(f32::MIN));
+            ((clamped + 0.5).floor(), true)
+        }
+        _ => return None,
+    };
+    let value = bounded(value, f64::from(min), f64::from(max), is_math)? as i32;
+    Some(Some(ExtValue::Integer(value)))
+}
+
+#[inline(never)]
+fn parse_percent(min: f32, input: &mut Input<'_>, ctx: &ExtCtx<'_>) -> NodeResult {
+    let component = input.next_component()?;
+    let (value, is_math) = match component.kind() {
+        ComponentKind::Percentage => (f64::from(component.number()), false),
+        ComponentKind::Function => {
+            match parse_length_or_pct_tree(component.text(), ctx.eval, ctx.limits)? {
+                CalcLength::Pct(pct) => (f64::from(pct), true),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    let value = bounded_f32(value, f64::from(min), f64::INFINITY, is_math)?;
+    Some(Some(ExtValue::Percent(value)))
+}
+
+#[inline(never)]
+fn parse_angle(input: &mut Input<'_>, ctx: &ExtCtx<'_>) -> NodeResult {
+    let component = next_of(input, &[ComponentKind::Dimension, ComponentKind::Function])?;
+    let degrees = eval_angle(component.text(), ctx.eval, ctx.limits)? as f32;
+    Some(Some(ExtValue::Angle(degrees)))
+}
+
+#[inline(never)]
+fn parse_time(min: f32, input: &mut Input<'_>, ctx: &ExtCtx<'_>) -> NodeResult {
+    let component = next_of(input, &[ComponentKind::Dimension, ComponentKind::Function])?;
+    let is_math = component.kind() == ComponentKind::Function;
+    let seconds = eval_time(component.text(), ctx.eval, ctx.limits)?;
+    let seconds = bounded(f64::from(seconds), f64::from(min), f64::INFINITY, is_math)? as f32;
+    Some(Some(ExtValue::Time(seconds)))
+}
+
+#[inline(never)]
+fn parse_color(input: &mut Input<'_>, ctx: &ExtCtx<'_>) -> NodeResult {
+    let component = next_of(
+        input,
+        &[
+            ComponentKind::Ident,
+            ComponentKind::Hash,
+            ComponentKind::Function,
+        ],
+    )?;
+    let color = parse_ext_color(component.text(), ctx.dark_mode, ctx.eval, ctx.limits)?;
+    Some(Some(ExtValue::Color(color)))
+}
+
+#[inline(never)]
+fn parse_image(input: &mut Input<'_>, ctx: &ExtCtx<'_>) -> NodeResult {
+    let component = next_of(
+        input,
+        &[
+            ComponentKind::Ident,
+            ComponentKind::Url,
+            ComponentKind::Function,
+        ],
+    )?;
+    let images = parse_background_images(component.text(), ctx.eval, ctx.dark_mode, ctx.limits)?;
+    if images.len() != 1 {
+        return None;
+    }
+    Some(Some(ExtValue::Image(Box::new(images.into_iter().next()?))))
+}
+
+#[inline(never)]
+fn parse_url(input: &mut Input<'_>) -> NodeResult {
+    let component = next_of(input, &[ComponentKind::Url, ComponentKind::Function])?;
+    Some(Some(ExtValue::Url(parse_url_text(component.text())?)))
+}
+
+#[inline(never)]
+fn parse_str(input: &mut Input<'_>) -> NodeResult {
+    let component = next_of(input, &[ComponentKind::String])?;
+    Some(Some(ExtValue::Str(parse_string_text(component.text())?)))
+}
+
+#[inline(never)]
+fn parse_ident(not: &'static [&'static str], input: &mut Input<'_>) -> NodeResult {
+    let ident = next_ident(input)?;
+    if is_reserved_ident(&ident) || crate::ascii::eq_ci_any(&ident, not) {
+        return None;
+    }
+    Some(Some(ExtValue::Ident(ident.into_owned().into_boxed_str())))
+}
+
+#[inline(never)]
+fn parse_one_of(
+    alternatives: &'static [Syntax],
+    input: &mut Input<'_>,
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
     depth: u16,
-) -> Option<Option<ExtValue>> {
+) -> NodeResult {
+    let mark = input.save();
+    for alternative in alternatives.iter() {
+        input.restore(mark);
+        if let Some(result) = parse_node(alternative, input, pool, ctx, depth + 1) {
+            return Some(result);
+        }
+    }
+    input.restore(mark);
+    None
+}
+
+#[inline(never)]
+fn parse_opt(
+    inner: &'static Syntax,
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+    depth: u16,
+) -> NodeResult {
+    let mark = input.save();
+    let result = parse_node(inner, input, pool, ctx, depth + 1);
+    if result.is_none() {
+        input.restore(mark);
+    }
+    Some(result.flatten())
+}
+
+#[inline(never)]
+fn parse_map(
+    inner: &'static Syntax,
+    rewrite: fn(ExtValue) -> Option<ExtValue>,
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+    depth: u16,
+) -> NodeResult {
+    let mark = input.save();
+    match parse_node(inner, input, pool, ctx, depth + 1)? {
+        Some(value) => match rewrite(value) {
+            Some(value) => Some(Some(value)),
+            None => {
+                input.restore(mark);
+                None
+            }
+        },
+        None => Some(None),
+    }
+}
+
+#[inline(never)]
+fn parse_custom(
+    custom: fn(&mut Input<'_>, &mut StylePool, &ExtCtx<'_>) -> Option<ExtValue>,
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> NodeResult {
+    let mark = input.save();
+    match custom(input, pool, ctx) {
+        Some(value) => Some(Some(value)),
+        None => {
+            input.restore(mark);
+            None
+        }
+    }
+}
+
+fn parse_node(
+    syntax: &'static Syntax,
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+    depth: u16,
+) -> NodeResult {
     if depth > ctx.limits.max_nesting_depth || !input.charge() {
         return None;
     }
     match syntax {
-        Syntax::Keywords(table) => {
-            let ident = next_ident(input)?;
-            let keyword = table
-                .iter()
-                .copied()
-                .find(|k| crate::ascii::eq_ci(k, &ident))?;
-            Some(Some(ExtValue::Keyword(keyword)))
-        }
-        Syntax::Alias(table) => {
-            let ident = next_ident(input)?;
-            Some(Some(ExtValue::Keyword(alias_lookup(table, &ident)?)))
-        }
+        Syntax::Keywords(table) => parse_keywords(table, input),
+        Syntax::Alias(table) => parse_alias(table, input),
         Syntax::AxisAliases {
             horizontal,
             vertical,
         } => {
-            let ident = next_ident(input)?;
             let table = if matches!(ctx.writing_mode, WritingMode::HorizontalTb) {
                 *horizontal
             } else {
                 *vertical
             };
-            Some(Some(ExtValue::Keyword(alias_lookup(table, &ident)?)))
+            parse_alias(table, input)
         }
-        Syntax::Integer { min, max } => {
-            let component = input.next_component()?;
-            let (value, is_math) = match component.kind() {
-                ComponentKind::Number if component.is_int() => {
-                    (f64::from(component.text().parse::<i32>().ok()?), false)
-                }
-                ComponentKind::Function => {
-                    let value = eval_number(component.text(), ctx.eval, ctx.limits)?;
-                    let clamped = value.min(f64::from(f32::MAX)).max(f64::from(f32::MIN));
-                    ((clamped + 0.5).floor(), true)
-                }
-                _ => return None,
-            };
-            let value = bounded(value, f64::from(*min), f64::from(*max), is_math)? as i32;
-            Some(Some(ExtValue::Integer(value)))
-        }
+        Syntax::Integer { min, max } => parse_integer(*min, *max, input, ctx),
         Syntax::Number { min, max } => parse_number(*min, *max, input, ctx),
-        Syntax::Percent { min } => {
-            let component = input.next_component()?;
-            let (value, is_math) = match component.kind() {
-                ComponentKind::Percentage => (f64::from(component.number()), false),
-                ComponentKind::Function => {
-                    match parse_length_or_pct_tree(component.text(), ctx.eval, ctx.limits)? {
-                        CalcLength::Pct(pct) => (f64::from(pct), true),
-                        _ => return None,
-                    }
-                }
-                _ => return None,
-            };
-            let value = bounded_f32(value, f64::from(*min), f64::INFINITY, is_math)?;
-            Some(Some(ExtValue::Percent(value)))
-        }
+        Syntax::Percent { min } => parse_percent(*min, input, ctx),
         Syntax::Length { min } => parse_length(*min, input, ctx),
         Syntax::LengthPct { min } => parse_length_pct(*min, input, pool, ctx),
-        Syntax::Angle => {
-            let component = next_of(input, &[ComponentKind::Dimension, ComponentKind::Function])?;
-            let degrees = eval_angle(component.text(), ctx.eval, ctx.limits)? as f32;
-            Some(Some(ExtValue::Angle(degrees)))
-        }
-        Syntax::Time { min } => {
-            let component = next_of(input, &[ComponentKind::Dimension, ComponentKind::Function])?;
-            let is_math = component.kind() == ComponentKind::Function;
-            let seconds = eval_time(component.text(), ctx.eval, ctx.limits)?;
-            let seconds =
-                bounded(f64::from(seconds), f64::from(*min), f64::INFINITY, is_math)? as f32;
-            Some(Some(ExtValue::Time(seconds)))
-        }
-        Syntax::Color => {
-            let component = next_of(
-                input,
-                &[
-                    ComponentKind::Ident,
-                    ComponentKind::Hash,
-                    ComponentKind::Function,
-                ],
-            )?;
-            let color = parse_ext_color(component.text(), ctx.dark_mode, ctx.eval, ctx.limits)?;
-            Some(Some(ExtValue::Color(color)))
-        }
-        Syntax::Image => {
-            let component = next_of(
-                input,
-                &[
-                    ComponentKind::Ident,
-                    ComponentKind::Url,
-                    ComponentKind::Function,
-                ],
-            )?;
-            let images =
-                parse_background_images(component.text(), ctx.eval, ctx.dark_mode, ctx.limits)?;
-            if images.len() != 1 {
-                return None;
-            }
-            Some(Some(ExtValue::Image(Box::new(images.into_iter().next()?))))
-        }
-        Syntax::Url => {
-            let component = next_of(input, &[ComponentKind::Url, ComponentKind::Function])?;
-            Some(Some(ExtValue::Url(parse_url_text(component.text())?)))
-        }
-        Syntax::Str => {
-            let component = next_of(input, &[ComponentKind::String])?;
-            Some(Some(ExtValue::Str(parse_string_text(component.text())?)))
-        }
-        Syntax::Ident { not } => {
-            let ident = next_ident(input)?;
-            if is_reserved_ident(&ident) || crate::ascii::eq_ci_any(&ident, not) {
-                return None;
-            }
-            Some(Some(ExtValue::Ident(ident.into_owned().into_boxed_str())))
-        }
+        Syntax::Angle => parse_angle(input, ctx),
+        Syntax::Time { min } => parse_time(*min, input, ctx),
+        Syntax::Color => parse_color(input, ctx),
+        Syntax::Image => parse_image(input, ctx),
+        Syntax::Url => parse_url(input),
+        Syntax::Str => parse_str(input),
+        Syntax::Ident { not } => parse_ident(not, input),
         Syntax::Seq(sep, items) => parse_seq(*sep, items, input, pool, ctx, depth),
         Syntax::AnyOrder(alternatives) => parse_any_order(alternatives, input, pool, ctx, depth),
-        Syntax::OneOf(alternatives) => {
-            let mark = input.save();
-            for alternative in alternatives.iter() {
-                input.restore(mark);
-                if let Some(result) = parse_node(alternative, input, pool, ctx, depth + 1) {
-                    return Some(result);
-                }
-            }
-            input.restore(mark);
-            None
-        }
-        Syntax::Opt(inner) => {
-            let mark = input.save();
-            let result = parse_node(inner, input, pool, ctx, depth + 1);
-            if result.is_none() {
-                input.restore(mark);
-            }
-            Some(result.flatten())
-        }
+        Syntax::OneOf(alternatives) => parse_one_of(alternatives, input, pool, ctx, depth),
+        Syntax::Opt(inner) => parse_opt(inner, input, pool, ctx, depth),
         Syntax::Repeat {
             item,
             sep,
@@ -1059,29 +1147,8 @@ fn parse_node<'a>(
         Syntax::Pair(item) => parse_pair(item, false, input, pool, ctx, depth),
         Syntax::PairDedup(item) => parse_pair(item, true, input, pool, ctx, depth),
         Syntax::Func(name, args) => parse_func(name, args, input, pool, ctx, depth),
-        Syntax::Map(inner, rewrite) => {
-            let mark = input.save();
-            match parse_node(inner, input, pool, ctx, depth + 1)? {
-                Some(value) => match (*rewrite)(value) {
-                    Some(value) => Some(Some(value)),
-                    None => {
-                        input.restore(mark);
-                        None
-                    }
-                },
-                None => Some(None),
-            }
-        }
-        Syntax::Custom(custom) => {
-            let mark = input.save();
-            match (*custom)(input, pool, ctx) {
-                Some(value) => Some(Some(value)),
-                None => {
-                    input.restore(mark);
-                    None
-                }
-            }
-        }
+        Syntax::Map(inner, rewrite) => parse_map(inner, *rewrite, input, pool, ctx, depth),
+        Syntax::Custom(custom) => parse_custom(*custom, input, pool, ctx),
     }
 }
 
