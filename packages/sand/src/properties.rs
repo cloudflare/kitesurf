@@ -890,10 +890,12 @@ packed_names!(
     "transition-timing-function", "user-select",
 );
 
+#[inline]
 fn is_known(id: PropertyId) -> bool {
     property_meta(id).grammar != ValueGrammar::Pending
 }
 
+#[cold]
 fn prefixed_alias_base<'a>(
     lower: &'a str,
     prefix: &str,
@@ -905,6 +907,7 @@ fn prefixed_alias_base<'a>(
     packed_binary_search(names, offsets, lens, base).map(|_| base)
 }
 
+#[cold]
 fn alias_property_id(lower: &str) -> Option<PropertyId> {
     if let Some(base) = prefixed_alias_base(
         lower,
@@ -936,6 +939,7 @@ fn alias_property_id(lower: &str) -> Option<PropertyId> {
     Some(id).filter(|id| is_known(*id))
 }
 
+#[inline]
 fn property_id_for_lower(lower: &str) -> Option<PropertyId> {
     if lower.starts_with('-') {
         return alias_property_id(lower);
@@ -948,7 +952,6 @@ fn property_id_for_lower(lower: &str) -> Option<PropertyId> {
         "grid-row-gap" => return Some(RowGap),
         _ => {}
     }
-    let known = is_known;
     let first = *lower.as_bytes().first()?;
     if !first.is_ascii_lowercase() {
         return None;
@@ -958,18 +961,18 @@ fn property_id_for_lower(lower: &str) -> Option<PropertyId> {
     let idx = bucket
         .binary_search_by(|m| cmp_name(m.name(), lower))
         .ok()?;
-    bucket.get(idx).map(|m| m.id).filter(|id| known(*id))
+    let meta = bucket.get(idx)?;
+    (meta.grammar != ValueGrammar::Pending).then_some(meta.id)
 }
 
 // Bytewise name order without a memcmp call: property names are short.
+#[inline]
 fn cmp_name(left: &str, right: &str) -> std::cmp::Ordering {
     let (left, right) = (left.as_bytes(), right.as_bytes());
-    let mut index = 0usize;
-    while let (Some(&a), Some(&b)) = (left.get(index), right.get(index)) {
+    for (&a, &b) in left.iter().zip(right) {
         if a != b {
             return a.cmp(&b);
         }
-        index += 1;
     }
     left.len().cmp(&right.len())
 }

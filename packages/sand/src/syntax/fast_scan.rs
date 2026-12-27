@@ -100,7 +100,7 @@ fn skip_plain_css_bytes<const N: usize>(
     i
 }
 
-#[inline(always)]
+#[cold]
 fn is_valid_escape(bytes: &[u8], i: usize, hi: usize) -> bool {
     i + 1 < hi
         && bytes.get(i) == Some(&b'\\')
@@ -109,6 +109,7 @@ fn is_valid_escape(bytes: &[u8], i: usize, hi: usize) -> bool {
             .is_some_and(|&c| !matches!(c, b'\n' | b'\r' | 0x0c))
 }
 
+#[cold]
 fn escape_end(bytes: &[u8], i: usize, hi: usize) -> usize {
     if !is_valid_escape(bytes, i, hi) {
         return (i + 1).min(hi);
@@ -166,6 +167,11 @@ fn at_rule(name: Span, prelude: Span, block: Option<Span>, nested: Vec<FastRule>
     FastRule::At { name, prelude, block, nested }
 }
 
+#[cold]
+fn opaque_eof(hi: usize) -> Option<usize> {
+    Some(hi)
+}
+
 #[inline(never)]
 pub(crate) fn skip_opaque(bytes: &[u8], i: usize, hi: usize) -> Option<usize> {
     let &b = bytes.get(i)?;
@@ -196,7 +202,7 @@ pub(crate) fn skip_opaque(bytes: &[u8], i: usize, hi: usize) -> Option<usize> {
                 j = if next > j { next } else { j + 1 };
             }
         }
-        return Some(hi);
+        return opaque_eof(hi);
     }
     if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
         let mut j = i + 2;
@@ -210,7 +216,7 @@ pub(crate) fn skip_opaque(bytes: &[u8], i: usize, hi: usize) -> Option<usize> {
             let next = skip_plain_css_bytes(bytes, j, hi - 1, *b"*");
             j = if next > j { next } else { j + 1 };
         }
-        return Some(hi);
+        return opaque_eof(hi);
     }
     None
 }
@@ -258,10 +264,13 @@ fn ident_start_before(bytes: &[u8], open: usize, hi: usize) -> usize {
 }
 
 fn ident_is_url(bytes: &[u8], start: usize, open: usize) -> bool {
-    let Some(raw) = bytes
-        .get(start..open)
-        .and_then(|b| std::str::from_utf8(b).ok())
-    else {
+    let Some(raw) = bytes.get(start..open) else {
+        return false;
+    };
+    if !raw.contains(&b'\\') {
+        return raw.eq_ignore_ascii_case(b"url");
+    }
+    let Ok(raw) = std::str::from_utf8(raw) else {
         return false;
     };
     crate::ascii::eq_ci(&super::tokenizer::unescape_css(raw), "url")
@@ -283,7 +292,8 @@ pub(crate) fn unquoted_url_end(bytes: &[u8], open: usize, hi: usize) -> Option<u
         return None;
     }
     while j < hi && bytes.get(j) != Some(&b')') {
-        j = if is_valid_escape(bytes, j, hi) {
+        let b = bytes.get(j).copied().unwrap_or(0);
+        j = if b == b'\\' && is_valid_escape(bytes, j, hi) {
             escape_end(bytes, j, hi)
         } else {
             j + 1
@@ -383,24 +393,37 @@ pub(crate) fn scan_block_has_nested_brace(bytes: &[u8], mut i: usize, hi: usize)
 
 #[inline(never)]
 pub(crate) fn skip_trivia(bytes: &[u8], mut i: usize, hi: usize) -> usize {
-    while i < hi {
+    loop {
+        while i < hi {
+            let Some(&b) = bytes.get(i) else {
+                break;
+            };
+            if !b.is_ascii_whitespace() && b != b';' {
+                break;
+            }
+            i += 1;
+        }
         let Some(&b) = bytes.get(i) else {
             break;
         };
-        if b.is_ascii_whitespace() || b == b';' {
-            i += 1;
-        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
             match skip_opaque(bytes, i, hi) {
-                Some(next) => i = next,
+                Some(next) => {
+                    i = next;
+                    continue;
+                }
                 None => break,
             }
-        } else if i + 4 <= hi && bytes.get(i..i + 4) == Some(&b"<!--"[..]) {
-            i += 4;
-        } else if i + 3 <= hi && bytes.get(i..i + 3) == Some(&b"-->"[..]) {
-            i += 3;
-        } else {
-            break;
         }
+        if b == b'<' && i + 4 <= hi && bytes.get(i..i + 4) == Some(&b"<!--"[..]) {
+            i += 4;
+            continue;
+        }
+        if b == b'-' && i + 3 <= hi && bytes.get(i..i + 3) == Some(&b"-->"[..]) {
+            i += 3;
+            continue;
+        }
+        break;
     }
     i
 }
@@ -438,6 +461,18 @@ pub(crate) struct DeclScan {
     pub(crate) bad_bang: bool,
 }
 
+fn is_important_unit(bytes: &[u8], unit: Option<(usize, usize)>) -> bool {
+    let Some((lo, hi)) = unit else {
+        return false;
+    };
+    if hi.saturating_sub(lo) != 9 {
+        return false;
+    }
+    bytes
+        .get(lo..hi)
+        .is_some_and(|unit| unit.eq_ignore_ascii_case(b"important"))
+}
+
 fn span_bounds(first: Option<usize>, last: Option<usize>, default: usize) -> Span {
     match (first, last) {
         (Some(first), Some(last)) => Span::new(first as u32, last as u32),
@@ -445,23 +480,23 @@ fn span_bounds(first: Option<usize>, last: Option<usize>, default: usize) -> Spa
     }
 }
 
+// Declaration stop bytes: CSS whitespace plus top-level syntax delimiters.
+#[rustfmt::skip]
+const DECL_SPECIAL: [u8; 256] = {
+    let mut table = [0u8; 256];
+    table[b' ' as usize] = 1; table[b'\t' as usize] = 1;
+    table[b'\n' as usize] = 1; table[b'\r' as usize] = 1;
+    table[0x0c] = 1; table[b';' as usize] = 1; table[b'{' as usize] = 1;
+    table[b'}' as usize] = 1; table[b':' as usize] = 1; table[b'(' as usize] = 1;
+    table[b')' as usize] = 1; table[b'[' as usize] = 1; table[b']' as usize] = 1;
+    table[b'!' as usize] = 1; table[b'"' as usize] = 1; table[b'\'' as usize] = 1;
+    table[b'\\' as usize] = 1; table[b'/' as usize] = 1;
+    table
+};
+
+#[inline]
 fn is_decl_special(byte: u8) -> bool {
-    byte.is_ascii_whitespace()
-        || matches!(
-            byte,
-            b';' | b'{'
-                | b'}'
-                | b':'
-                | b'('
-                | b')'
-                | b'['
-                | b']'
-                | b'!'
-                | b'"'
-                | b'\''
-                | b'\\'
-                | b'/'
-        )
+    DECL_SPECIAL[byte as usize] != 0
 }
 
 /// Scans one declaration at `start`, stopping at a top-level terminator.
@@ -548,15 +583,12 @@ pub(crate) fn scan_declaration(
                 unit_end = i + 1;
             }
             _ => {
-                let mut j = i + 1;
-                while j < hi {
-                    let c = bytes.get(j).copied().unwrap_or(0);
-                    if is_decl_special(c) {
-                        break;
-                    }
-                    j += 1;
-                }
-                unit_end = j;
+                let limit = hi.min(bytes.len());
+                let rest = bytes.get(i + 1..limit).unwrap_or(&[]);
+                unit_end = match rest.iter().position(|&c| is_decl_special(c)) {
+                    Some(off) => i + 1 + off,
+                    None => hi,
+                };
             }
         }
         i = unit_end;
@@ -575,14 +607,9 @@ pub(crate) fn scan_declaration(
         }
     }
     let end = i;
-    let is_important = last.is_some_and(|(lo, hi)| {
-        bytes
-            .get(lo..hi)
-            .is_some_and(|unit| unit.eq_ignore_ascii_case(b"important"))
-    });
     let bang = second.filter(|(lo, hi)| *hi == *lo + 1 && bytes.get(*lo) == Some(&b'!'));
     let (value_end, important, value_last) = match bang {
-        Some((lo, _)) if is_important => (lo, true, third),
+        Some((lo, _)) if is_important_unit(bytes, last) => (lo, true, third),
         _ => (end, false, last),
     };
     let bad_bang = first_bang.is_some_and(|bang| bang < value_end);
