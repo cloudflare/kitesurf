@@ -369,51 +369,38 @@ fn store_f32_chunk(dst: &mut [f32; 4], src: [f32; 4], additive: bool, force: boo
     *dst = out;
 }
 
-/// Splits the two rows of a full quad out of the `Rgba32F` plane as two contiguous
-/// 8-float (2-pixel) row chunks with one disjoint-range check and no panic path, so the
-/// fast path writes each row with one vector pair instead of four scattered pixels.
+/// Stores two adjacent `Rgba32F` pixels from two per-pixel `Lane4` colours into an
+/// already-bounds-checked 8-float row chunk, adding the destination for additive blends.
+/// Writes land directly in the destination, so no temporary `[f32; 8]` is built on the
+/// stack.
 #[inline(always)]
-fn quad_row_pairs(floats: &mut [f32], top: usize, bot: usize) -> Option<[&mut [f32; 8]; 2]> {
-    let [row0, row1] = floats
-        .get_disjoint_mut([top * 4..top * 4 + 8, bot * 4..bot * 4 + 8])
-        .ok()?;
-    Some([
-        <&mut [f32; 8]>::try_from(row0).ok()?,
-        <&mut [f32; 8]>::try_from(row1).ok()?,
-    ])
-}
-
-/// Splits the two depth rows of a full quad as two contiguous 2-float row chunks.
-#[inline(always)]
-fn quad_depth_rows(buf: &mut [f32], top: usize, bot: usize) -> Option<[&mut [f32; 2]; 2]> {
-    let [row0, row1] = buf.get_disjoint_mut([top..top + 2, bot..bot + 2]).ok()?;
-    Some([
-        <&mut [f32; 2]>::try_from(row0).ok()?,
-        <&mut [f32; 2]>::try_from(row1).ok()?,
-    ])
-}
-
-/// Stores two adjacent `Rgba32F` pixels from two per-pixel `Lane4` colours, adding the
-/// destination for additive blends. The `[f32; 8]` assignment lowers to one contiguous
-/// 32-byte store per row.
-#[inline(always)]
-fn store_f32_row8<const ADDITIVE: bool>(dst: &mut [f32; 8], p0: Lane4, p1: Lane4, force: bool) {
-    let (mut lo, mut hi) = if ADDITIVE {
-        let cur = *dst;
-        (
-            p0.add(Lane4::from_f32s(cur[0], cur[1], cur[2], cur[3]))
-                .to_f32s(),
-            p1.add(Lane4::from_f32s(cur[4], cur[5], cur[6], cur[7]))
-                .to_f32s(),
-        )
+fn store_f32_row8<const ADDITIVE: bool>(dst: &mut [f32], p0: Lane4, p1: Lane4, force: bool) {
+    let (lo, hi) = dst.split_at_mut(4);
+    let p0 = p0.to_f32s();
+    let p1 = p1.to_f32s();
+    if ADDITIVE {
+        lo[0] = p0[0] + lo[0];
+        lo[1] = p0[1] + lo[1];
+        lo[2] = p0[2] + lo[2];
+        lo[3] = p0[3] + lo[3];
+        hi[0] = p1[0] + hi[0];
+        hi[1] = p1[1] + hi[1];
+        hi[2] = p1[2] + hi[2];
+        hi[3] = p1[3] + hi[3];
     } else {
-        (p0.to_f32s(), p1.to_f32s())
-    };
+        lo[0] = p0[0];
+        lo[1] = p0[1];
+        lo[2] = p0[2];
+        lo[3] = p0[3];
+        hi[0] = p1[0];
+        hi[1] = p1[1];
+        hi[2] = p1[2];
+        hi[3] = p1[3];
+    }
     if force {
         lo[3] = 1.0;
         hi[3] = 1.0;
     }
-    *dst = [lo[0], lo[1], lo[2], lo[3], hi[0], hi[1], hi[2], hi[3]];
 }
 
 /// Partial-mask or out-of-bounds `Rgba32F` quad, outlined so the full-quad fast path
@@ -543,12 +530,14 @@ impl<'a> Raster<'a> {
             self.f32_fast_flushes += 1;
         }
         let cap = width * height;
-        {
-            let (chunks, _) = floats.as_chunks_mut::<4>();
-            debug_assert_eq!(chunks.len(), cap, "float plane must match target size");
-            if chunks.len() < cap {
-                return;
-            }
+        let row_floats = width * 4;
+        debug_assert_eq!(
+            floats.len(),
+            height * row_floats,
+            "float plane must match target size"
+        );
+        if floats.len() < height * row_floats {
+            return;
         }
         let mut depth_px: Option<&mut [f32]> = if write_depth {
             let d = crate::target::depth_plane_mut(depth).and_then(|b| b.get_mut(..cap));
@@ -581,17 +570,26 @@ impl<'a> Raster<'a> {
             } else {
                 [0.0; 4]
             };
-            if qm == 0xF && (px0 as usize) <= xmax && (py0 as usize) <= ymax {
+            if qm == 0xF
+                && width >= 2
+                && height >= 2
+                && (px0 as usize) <= xmax
+                && (py0 as usize) <= ymax
+            {
                 let top = py0 as usize * width + px0 as usize;
-                let bot = top + width;
-                if let Some([row0, row1]) = quad_row_pairs(floats, top, bot) {
+                let row0_off = top * 4;
+                let row1_off = row0_off + row_floats;
+                if row1_off + 8 <= floats.len() {
                     let [c0, c1, c2, c3] = Lane4::transpose4(color);
-                    store_f32_row8::<ADDITIVE>(row0, c0, c1, force);
-                    store_f32_row8::<ADDITIVE>(row1, c2, c3, force);
+                    store_f32_row8::<ADDITIVE>(&mut floats[row0_off..row0_off + 8], c0, c1, force);
+                    store_f32_row8::<ADDITIVE>(&mut floats[row1_off..row1_off + 8], c2, c3, force);
                     if let Some(buf) = depth_px.as_deref_mut() {
-                        if let Some([dt, db]) = quad_depth_rows(buf, top, bot) {
-                            *dt = [zs[0], zs[1]];
-                            *db = [zs[2], zs[3]];
+                        let bot = top + width;
+                        if bot + 2 <= buf.len() {
+                            buf[top] = zs[0];
+                            buf[top + 1] = zs[1];
+                            buf[bot] = zs[2];
+                            buf[bot + 1] = zs[3];
                         }
                     }
                     continue;
