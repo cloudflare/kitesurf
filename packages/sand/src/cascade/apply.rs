@@ -7,7 +7,7 @@
 pub(crate) mod parse;
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::sync::Mutex;
 
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -43,6 +43,7 @@ use crate::values::var::{
     collect_var_references, substitute_vars_into_with_budget, substitute_vars_with_limit,
     try_borrow_simple_var,
 };
+use crate::values::calc::{AnchorFunctions, CalcLength};
 use crate::values::color::Color as FullColor;
 use crate::values::EvalContext;
 
@@ -222,25 +223,6 @@ impl ColdApplyState {
 
     pub(crate) fn is_touched(&self) -> bool {
         self.touched
-    }
-
-    fn reset_scratch(&mut self) {
-        self.rare = None;
-        self.paint = None;
-        self.grid = None;
-        self.effects = None;
-        self.ext = None;
-        self.touched = false;
-        self.var_buf.clear();
-        if self.var_buf.capacity() > 4096 {
-            self.var_buf.shrink_to(4096);
-        }
-        self.font_families.clear();
-        self.custom_seen_epochs.clear();
-        if self.custom_seen_epochs.capacity() > 1024 {
-            self.custom_seen_epochs.shrink_to(1024);
-        }
-        self.custom_seen_epoch = 0;
     }
 
     fn begin_custom_seen(&mut self) -> u32 {
@@ -655,6 +637,7 @@ struct ApplyScratch<'a> {
 }
 
 /// Apply declarations reusing one caller-owned cold buffer across elements.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_declarations_with_scratch<'a>(
     parent: StyleId,
@@ -689,6 +672,7 @@ pub(crate) fn apply_declarations_with_scratch<'a>(
     style
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn apply_with_state<'a>(
     state: &mut ApplyState<'_>,
@@ -2743,10 +2727,9 @@ fn set_length_auto(
     match prop {
         Width => set(&mut s.box_style.width, value),
         Height => set(&mut s.box_style.height, value),
-        MarginTop => set(&mut s.box_style.margin[0], value),
-        MarginRight => set(&mut s.box_style.margin[1], value),
-        MarginBottom => set(&mut s.box_style.margin[2], value),
-        MarginLeft => set(&mut s.box_style.margin[3], value),
+        MarginTop | MarginRight | MarginBottom | MarginLeft => {
+            set(&mut s.box_style.margin[side_idx(prop)], value)
+        }
         Top | Right | Bottom | Left | MinWidth | MinHeight | MaxWidth | MaxHeight | FlexBasis => {
             set_rare_auto(s, pool, prop, value)
         }
@@ -2784,10 +2767,9 @@ fn set_length_pct(
             let set: fn(&mut PaintStyle) -> &mut [CornerRadius; 4] = |p| &mut p.border_radius;
             set_paint_at(s, pool, get, set, corner_idx(prop), corner(length))
         }
-        BorderTopWidth => set_border_width(&mut s.specified_border_w[0], length),
-        BorderRightWidth => set_border_width(&mut s.specified_border_w[1], length),
-        BorderBottomWidth => set_border_width(&mut s.specified_border_w[2], length),
-        BorderLeftWidth => set_border_width(&mut s.specified_border_w[3], length),
+        BorderTopWidth | BorderRightWidth | BorderBottomWidth | BorderLeftWidth => {
+            set_border_width(&mut s.specified_border_w[side_idx(prop)], length)
+        }
         OutlineWidth => set_border_width(&mut s.specified_outline_w, length),
         BorderSpacing => match length {
             LengthPct::Px(px) if px >= 0.0 => set(&mut s.rare_mut(pool).border_spacing, (px, px)),
@@ -2906,25 +2888,17 @@ fn copy_property(
         Direction => s.box_style.direction = b.direction,
         Width => s.box_style.width = b.width,
         Height => s.box_style.height = b.height,
-        MarginTop => s.box_style.margin[0] = b.margin[0],
-        MarginRight => s.box_style.margin[1] = b.margin[1],
-        MarginBottom => s.box_style.margin[2] = b.margin[2],
-        MarginLeft => s.box_style.margin[3] = b.margin[3],
-        PaddingTop => s.box_style.padding[0] = b.padding[0],
-        PaddingRight => s.box_style.padding[1] = b.padding[1],
-        PaddingBottom => s.box_style.padding[2] = b.padding[2],
-        PaddingLeft => s.box_style.padding[3] = b.padding[3],
-        BorderTopWidth => {
-            s.specified_border_w[0] = if use_parent { b.border_width[0] } else { 3.0 };
+        MarginTop | MarginRight | MarginBottom | MarginLeft => {
+            let i = side_idx(prop);
+            s.box_style.margin[i] = b.margin[i];
         }
-        BorderRightWidth => {
-            s.specified_border_w[1] = if use_parent { b.border_width[1] } else { 3.0 };
+        PaddingTop | PaddingRight | PaddingBottom | PaddingLeft => {
+            let i = side_idx(prop);
+            s.box_style.padding[i] = b.padding[i];
         }
-        BorderBottomWidth => {
-            s.specified_border_w[2] = if use_parent { b.border_width[2] } else { 3.0 };
-        }
-        BorderLeftWidth => {
-            s.specified_border_w[3] = if use_parent { b.border_width[3] } else { 3.0 };
+        BorderTopWidth | BorderRightWidth | BorderBottomWidth | BorderLeftWidth => {
+            let i = side_idx(prop);
+            s.specified_border_w[i] = if use_parent { b.border_width[i] } else { 3.0 };
         }
         OverflowX => s.box_style.overflow_x = b.overflow_x,
         OverflowY => s.box_style.overflow_y = b.overflow_y,
@@ -3760,6 +3734,24 @@ fn parse_positive_count(v: &str, ctx: &EvalContext, limits: &StyleLimits, max: u
     Some(crate::ascii::clamp_f64((clamped + 0.5).floor(), 1.0, hi) as u8)
 }
 
+fn parse_border_spacing(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<(f32, f32)> {
+    let parts = crate::computed::shapes::split_tokens(
+        v,
+        crate::computed::shapes::Sep::Whitespace,
+        limits,
+        false,
+    )?;
+    if parts.is_empty() || parts.len() > 2 {
+        return None;
+    }
+    let first = parse::parse_px_non_neg(parts[0], ctx, limits)?;
+    let second = match parts.get(1) {
+        Some(&token) => parse::parse_px_non_neg(token, ctx, limits)?,
+        None => first,
+    };
+    Some((first, second))
+}
+
 fn apply_border_spacing(
     s: &mut ApplyState,
     v: &str,
@@ -3767,43 +3759,19 @@ fn apply_border_spacing(
     limits: &StyleLimits,
     pool: &StylePool,
 ) -> bool {
-    let Some(parts) = crate::computed::shapes::split_tokens(
-        v,
-        crate::computed::shapes::Sep::Whitespace,
-        limits,
-        false,
-    ) else {
-        return false;
-    };
-    if parts.is_empty() || parts.len() > 2 {
-        return false;
+    match parse_border_spacing(v, ctx, limits) {
+        Some(spacing) => {
+            s.rare_mut(pool).border_spacing = spacing;
+            true
+        }
+        None => false,
     }
-    let Some(first) = parse::parse_px_non_neg(parts[0], ctx, limits) else {
-        return false;
-    };
-    let second = if let Some(&token) = parts.get(1) {
-        let Some(value) = parse::parse_px_non_neg(token, ctx, limits) else {
-            return false;
-        };
-        value
-    } else {
-        first
-    };
-    s.rare_mut(pool).border_spacing = (first, second);
-    true
 }
 
-fn apply_column_count(
-    s: &mut ApplyState,
-    v: &str,
-    ctx: &EvalContext,
-    limits: &StyleLimits,
-    pool: &StylePool,
-) -> bool {
+fn parse_column_count(v: &str, ctx: &EvalContext, limits: &StyleLimits) -> Option<u16> {
     let t = v.trim_ascii();
     if crate::ascii::eq_ci(t, "auto") {
-        s.rare_mut(pool).column_count = 0;
-        return true;
+        return Some(0);
     }
     let max = u16::MAX;
     let n = if !t.contains('(') {
@@ -3816,9 +3784,19 @@ fn apply_column_count(
             (clamped + 0.5).floor().clamp(1.0, f64::from(max)) as u32
         })
     };
-    match n {
-        Some(n) => {
-            s.rare_mut(pool).column_count = n as u16;
+    n.and_then(|n| u16::try_from(n).ok())
+}
+
+fn apply_column_count(
+    s: &mut ApplyState,
+    v: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+    pool: &StylePool,
+) -> bool {
+    match parse_column_count(v, ctx, limits) {
+        Some(count) => {
+            s.rare_mut(pool).column_count = count;
             true
         }
         None => false,
@@ -3857,31 +3835,263 @@ fn rejects_percent(prop: PropertyId) -> bool {
     )
 }
 const LONGHAND_ACCEPT_POOL_REUSE: u32 = 32;
-const LONGHAND_ACCEPT_CUSTOM_BYTES_MAX: usize = 4096;
 
-thread_local! {
-    static LONGHAND_ACCEPT_SCRATCH: RefCell<(StylePool, ColdApplyState, u32)> =
-        RefCell::new((StylePool::new(), ColdApplyState::default(), 0));
+static LONGHAND_ACCEPT_POOL: Mutex<Option<(StylePool, u32)>> = Mutex::new(None);
+
+fn accept_strip_func<'a>(s: &'a str, name: &str) -> Option<&'a str> {
+    let rest = s.strip_suffix(')')?;
+    let (head, body) = rest.split_once('(')?;
+    crate::ascii::eq_ci(head, name).then_some(body.trim_ascii())
 }
 
-fn longhand_accept_with_scratch(
-    pool: &mut StylePool,
-    cold: &mut ColdApplyState,
+fn accept_length_pct(
+    prop: PropertyId,
+    trimmed: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+) -> bool {
+    let text = trimmed.trim_ascii();
+    if text
+        .as_bytes()
+        .windows(6)
+        .any(|w| w.eq_ignore_ascii_case(b"anchor"))
+    {
+        return accept_with_pool(prop, trimmed, ctx, limits);
+    }
+    let is_math = text.contains('(');
+    let negative_ok = parse::allows_negative_length(prop);
+    let Some(calc) = crate::values::calc::parse_length_or_pct_tree_with(
+        text,
+        ctx,
+        limits,
+        AnchorFunctions::default(),
+    ) else {
+        return false;
+    };
+    match calc {
+        CalcLength::Px(px) => px.is_finite() && (px >= 0.0 || negative_ok || is_math),
+        CalcLength::Pct(pct) => pct.is_finite() && (pct >= 0.0 || negative_ok || is_math),
+        CalcLength::Calc { px, pct } => px.is_finite() && pct.is_finite(),
+        CalcLength::Expr(_) => true,
+    }
+}
+
+fn accept_length_pct_auto(
+    prop: PropertyId,
+    trimmed: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+) -> bool {
+    let text = trimmed.trim_ascii();
+    let keyword = crate::ascii::eq_ci_any(
+        text,
+        &[
+            "auto",
+            "none",
+            "min-content",
+            "max-content",
+            "fit-content",
+            "stretch",
+            "content",
+        ],
+    );
+    if keyword || accept_strip_func(text, "fit-content").is_some() {
+        return accept_with_pool(prop, trimmed, ctx, limits);
+    }
+    accept_length_pct(prop, text, ctx, limits)
+}
+
+fn accepts_keyword(
+    prop: PropertyId,
+    trimmed: &str,
+    ctx: &EvalContext,
+    limits: &StyleLimits,
+) -> bool {
+    use PropertyId::*;
+    match prop {
+        BoxOrient => parse::parse_box_orient(trimmed).is_some(),
+        AlignContent | AlignItems | AlignSelf | JustifyContent | JustifyItems | JustifySelf => {
+            parse::parse_align_for(prop, trimmed).is_some()
+        }
+        Clear => parse::parse_clear(trimmed, crate::computed::Direction::Ltr).is_some(),
+        ColorScheme => parse::parse_color_scheme(trimmed).is_some(),
+        Display => parse::parse_display(trimmed).is_some(),
+        FlexWrap => parse::parse_flex_wrap(trimmed).is_some(),
+        Float => parse::parse_float(trimmed, crate::computed::Direction::Ltr).is_some(),
+        FontStyle => parse::parse_font_style_ctx(trimmed, ctx, limits).is_some(),
+        ListStyleType => parse::parse_list_style_type(trimmed).is_some(),
+        OutlineStyle => parse::parse_outline_style(trimmed).is_some(),
+        TextAlign => {
+            parse::is_internal_center(trimmed) || parse::parse_text_align(trimmed).is_some()
+        }
+        TextDecorationLine => parse::parse_text_decoration_line(trimmed).is_some(),
+        TextWrapMode => parse::parse_text_wrap_mode(trimmed).is_some(),
+        WhiteSpaceCollapse => parse::parse_white_space_collapse(trimmed).is_some(),
+        _ => false,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn accept_with_pool(
     physical: PropertyId,
     trimmed: &str,
+    ctx: &EvalContext,
     limits: &StyleLimits,
-    env: ResolveEnv,
 ) -> bool {
-    cold.reset_scratch();
-    pool.reset_pass_counters();
-    let mut state = ApplyState::new(StyleId::INITIAL, false, pool, cold);
-    let ctx = state.eval_ctx(state.box_style.font_size, env);
-    if is_early_prop(physical)
-        && apply_early_resolved(&mut state, physical, trimmed, &ctx, limits, pool)
-    {
-        return true;
+    let mut guard = LONGHAND_ACCEPT_POOL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let (pool, uses) = guard.get_or_insert_with(|| (StylePool::new(), 0));
+    *uses = uses.wrapping_add(1);
+    if *uses > LONGHAND_ACCEPT_POOL_REUSE {
+        *pool = StylePool::new();
+        *uses = 0;
     }
-    apply_one(&mut state, physical, trimmed, &ctx, env, limits, pool)
+    match physical {
+        PropertyId::ClipPath => return parse_clip_path(trimmed, ctx, limits, pool).is_some(),
+        PropertyId::BorderTopLeftRadius
+        | PropertyId::BorderTopRightRadius
+        | PropertyId::BorderBottomRightRadius
+        | PropertyId::BorderBottomLeftRadius => {
+            return parse::parse_corner_radius(trimmed, ctx, limits, pool, physical).is_some()
+        }
+        PropertyId::TextIndent => {
+            return parse::parse_text_indent(trimmed, ctx, limits, pool).is_some()
+        }
+        _ => {}
+    }
+    match property_meta(physical).grammar {
+        ValueGrammar::Ext => {
+            let Some(row) = ext::row(physical) else {
+                return false;
+            };
+            let ext_ctx = ext::ExtCtx {
+                eval: ctx,
+                dark_mode: false,
+                limits,
+                writing_mode: crate::computed::WritingMode::HorizontalTb,
+            };
+            ext::parse(row.syntax, trimmed, pool, &ext_ctx).is_some()
+        }
+        ValueGrammar::LengthPct => {
+            parse::parse_length_pct(trimmed, ctx, limits, pool, physical).is_some()
+        }
+        ValueGrammar::LengthPctAuto => {
+            parse::parse_length_pct_auto(trimmed, ctx, limits, pool, physical).is_some()
+        }
+        _ => false,
+    }
+}
+
+#[inline(never)]
+fn longhand_accept_raw(physical: PropertyId, trimmed: &str, limits: &StyleLimits) -> bool {
+    use PropertyId::*;
+    let ctx = EvalContext::default();
+    match property_meta(physical).grammar {
+        ValueGrammar::Keyword => accepts_keyword(physical, trimmed, &ctx, limits),
+        ValueGrammar::Color => match physical {
+            Color => parse::resolve_full_color(
+                trimmed,
+                false,
+                FullColor::from_rgba8(Rgba8::BLACK.0),
+                Rgba8::BLACK,
+                &ctx,
+                limits,
+            )
+            .is_some(),
+            BackgroundColor => {
+                parse::resolve_color_value(trimmed, false, Rgba8::TRANSPARENT).is_some()
+            }
+            BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor
+            | OutlineColor | TextDecorationColor => {
+                parse::resolve_color_value(trimmed, false, Rgba8::BLACK).is_some()
+            }
+            _ => false,
+        },
+        ValueGrammar::LengthPct => match physical {
+            BorderTopLeftRadius
+            | BorderTopRightRadius
+            | BorderBottomRightRadius
+            | BorderBottomLeftRadius
+            | TextIndent => accept_with_pool(physical, trimmed, &ctx, limits),
+            BorderSpacing => parse_border_spacing(trimmed, &ctx, limits).is_some(),
+            ColumnWidth => {
+                crate::ascii::eq_ci(trimmed, "auto")
+                    || parse::parse_px_non_neg(trimmed, &ctx, limits).is_some()
+            }
+            OutlineOffset => parse::parse_px(trimmed, &ctx, limits).is_some(),
+            LetterSpacing | WordSpacing | RowGap | ColumnGap => {
+                crate::ascii::eq_ci(trimmed, "normal")
+                    || accept_length_pct(physical, trimmed, &ctx, limits)
+            }
+            _ => accept_length_pct(physical, trimmed, &ctx, limits),
+        },
+        ValueGrammar::LengthPctAuto => match physical {
+            Width | Height | MarginTop | MarginRight | MarginBottom | MarginLeft | Top | Right
+            | Bottom | Left | MinWidth | MinHeight | MaxWidth | MaxHeight | FlexBasis => {
+                accept_length_pct_auto(physical, trimmed, &ctx, limits)
+            }
+            _ => false,
+        },
+        ValueGrammar::Number => match physical {
+            FlexGrow | FlexShrink => parse::parse_number(trimmed, &ctx, limits)
+                .is_some_and(|value| value >= 0.0 && value.is_finite()),
+            Opacity => parse_opacity(trimmed, &ctx, limits).is_some(),
+            TabSize => parse::parse_tab_size(trimmed, &ctx, limits).is_some(),
+            _ => false,
+        },
+        ValueGrammar::Integer => match physical {
+            LineClamp => parse::parse_line_clamp(trimmed, &ctx, limits).is_some(),
+            ColumnCount => parse_column_count(trimmed, &ctx, limits).is_some(),
+            Order => parse::parse_integer(trimmed, &ctx, limits).is_some(),
+            Orphans | Widows => parse_positive_count(trimmed, &ctx, limits, u8::MAX).is_some(),
+            _ => false,
+        },
+        ValueGrammar::BorderWidth => parse::parse_border_width(trimmed, &ctx, limits).is_some(),
+        ValueGrammar::Shadow => match physical {
+            BoxShadow => parse_box_shadows(trimmed, &ctx, false, limits).is_some(),
+            TextShadow => parse_text_shadows(trimmed, &ctx, false, limits).is_some(),
+            _ => false,
+        },
+        ValueGrammar::AspectRatio => parse::parse_aspect_ratio(trimmed, &ctx, limits).is_some(),
+        ValueGrammar::FontSize => parse::parse_font_size(trimmed, 16.0, &ctx, limits).is_some(),
+        ValueGrammar::FontWeight => {
+            parse::parse_font_weight_ctx(trimmed, 400.0, &ctx, limits).is_some()
+        }
+        ValueGrammar::LineHeight => parse::parse_line_height(trimmed, 16.0, &ctx, limits).is_some(),
+        ValueGrammar::FontFamily => parse::parse_font_family(trimmed).is_some(),
+        ValueGrammar::ZIndex => {
+            crate::ascii::eq_ci(trimmed, "auto")
+                || parse::parse_integer(trimmed, &ctx, limits).is_some()
+        }
+        ValueGrammar::Raw => match physical {
+            ClipPath => accept_with_pool(physical, trimmed, &ctx, limits),
+            BackgroundImage => {
+                crate::ascii::eq_ci(trimmed, "none")
+                    || parse_background_images(trimmed, &ctx, false, limits).is_some()
+            }
+            ContainerName => parse::parse_container_name(trimmed).is_some(),
+            ContainerType => parse::parse_container_type(trimmed).is_some(),
+            Content => parse::is_valid_content(trimmed, &ctx, limits),
+            Filter => {
+                crate::ascii::eq_ci(trimmed, "none")
+                    || parse_filter_list(trimmed, &ctx, false, limits).is_some()
+            }
+            GridAutoColumns | GridAutoRows => parse_auto_tracks(trimmed, &ctx, limits).is_some(),
+            GridColumnEnd | GridColumnStart | GridRowEnd | GridRowStart => {
+                grid::parse_grid_line_with(trimmed, &ctx, limits).is_some()
+            }
+            GridTemplateAreas => grid::parse_grid_template_areas(trimmed).is_some(),
+            GridTemplateColumns | GridTemplateRows => {
+                grid::parse_track_list(trimmed, &ctx, limits).is_some()
+            }
+            Transform => parse_transform_list(trimmed, &ctx, limits).is_some(),
+            _ => false,
+        },
+        ValueGrammar::Ext => accept_with_pool(physical, trimmed, &ctx, limits),
+        ValueGrammar::Pending => false,
+    }
 }
 
 /// Answer whether a longhand accepts a value through its real parser.
@@ -3916,36 +4126,7 @@ pub(crate) fn longhand_accepts(prop: PropertyId, value: &str, limits: &StyleLimi
     if !needs_raw {
         return true;
     }
-    let env = ResolveEnv {
-        viewport_width: 1280.0,
-        viewport_height: 720.0,
-        container_width: 1280.0,
-        container_height: 720.0,
-        sibling_index: 1,
-        sibling_count: 1,
-        dark_mode: false,
-        root_font_size: 16.0,
-        ch_ratio: 0.5,
-        ex_ratio: 0.5,
-        ic_ratio: 1.0,
-        cap_ratio: 0.7,
-    };
-    LONGHAND_ACCEPT_SCRATCH.with(|cell| {
-        if let Ok(mut scratch) = cell.try_borrow_mut() {
-            let (pool, cold, uses) = &mut *scratch;
-            *uses = uses.wrapping_add(1);
-            if *uses > LONGHAND_ACCEPT_POOL_REUSE
-                || pool.custom_prop_text_bytes() > LONGHAND_ACCEPT_CUSTOM_BYTES_MAX
-            {
-                *pool = StylePool::new();
-                *uses = 0;
-            }
-            return longhand_accept_with_scratch(pool, cold, physical, trimmed, limits, env);
-        }
-        let mut pool = StylePool::new();
-        let mut cold = ColdApplyState::default();
-        longhand_accept_with_scratch(&mut pool, &mut cold, physical, trimmed, limits, env)
-    })
+    longhand_accept_raw(physical, trimmed, limits)
 }
 
 #[cfg(test)]
