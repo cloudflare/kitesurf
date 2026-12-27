@@ -464,6 +464,7 @@ fn match_op<D: DomView>(
     }
 }
 
+#[cold]
 #[inline(never)]
 fn match_has<D: DomView>(
     dom: &D,
@@ -514,10 +515,27 @@ fn match_tag<D: DomView>(dom: &D, node: NodeId, name: &str, ns: NamespaceMatch) 
     };
     // Like Chrome and Stylo: SVG names such as foreignObject also ignore case in HTML documents.
     if dom.is_html_document() {
-        tag.eq_ignore_ascii_case(name)
+        eq_ascii_icase(tag, name)
     } else {
         str_eq(tag, name)
     }
+}
+
+/// Compares equal-length strings, expecting the common already-lowercase HTML case to match.
+#[inline(always)]
+fn eq_ascii_icase(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a == b {
+        return true;
+    }
+    a.len() == b.len() && eq_ascii_icase_slow(a, b)
+}
+
+/// Only reached when the bytes differ, so case folding stays out of the hot matcher frame.
+#[cold]
+#[inline(never)]
+fn eq_ascii_icase_slow(a: &[u8], b: &[u8]) -> bool {
+    a.eq_ignore_ascii_case(b)
 }
 
 /// Cold: `::part()` selectors are rare, so the part scan stays out of `match_op`.
@@ -528,7 +546,8 @@ fn match_part<D: DomView>(dom: &D, node: NodeId, part: &str) -> bool {
 }
 
 /// A one-branch `:is()`/`:where()` list; the outer selector already covers its presence.
-#[inline]
+#[cold]
+#[inline(never)]
 fn match_single_branch<D: DomView>(
     dom: &D,
     node: NodeId,
@@ -541,6 +560,7 @@ fn match_single_branch<D: DomView>(
     })
 }
 
+#[cold]
 #[inline(never)]
 fn matches_any<D: DomView>(
     dom: &D,
@@ -640,6 +660,7 @@ fn match_relative<D: DomView>(
     false
 }
 
+#[cold]
 #[inline(never)]
 fn match_pseudo<D: DomView>(
     dom: &D,
@@ -786,6 +807,7 @@ fn lang_matches(value: &str, lang: &str) -> bool {
 }
 
 /// The nearest `lang` decides, so an element without one reuses the answer of its parent.
+#[cold]
 #[inline(never)]
 fn match_lang<D: DomView>(
     dom: &D,
@@ -938,7 +960,7 @@ fn str_eq(actual: &str, expected: &str) -> bool {
 #[inline(always)]
 fn eq(actual: &str, expected: &str, ci: bool) -> bool {
     if ci {
-        actual.eq_ignore_ascii_case(expected)
+        eq_ascii_icase(actual, expected)
     } else {
         str_eq(actual, expected)
     }
@@ -1060,6 +1082,7 @@ pub(crate) fn eval_attr_matcher(
     }
 }
 
+#[cold]
 #[inline(never)]
 fn match_attr<D: DomView>(dom: &D, node: NodeId, attr: &AttrSelector) -> bool {
     let Some(actual) = dom.attr_value(node, &attr.name[..]) else {
