@@ -18,6 +18,18 @@ fn push(css: &mut String, property: &str, value: &str) {
     css.push(';');
 }
 
+/// Append `property:value;` when `raw` parses to a value.
+fn push_parsed<T: AsRef<str>>(
+    css: &mut String,
+    property: &str,
+    raw: Option<&str>,
+    parse: impl FnOnce(&str) -> Option<T>,
+) {
+    if let Some(value) = raw.and_then(parse) {
+        push(css, property, value.as_ref());
+    }
+}
+
 /// The declarations `node`'s attributes map to, or `None` when there are none.
 pub(crate) fn hint_css(doc: &Document, node: NodeId, el: &ElementData) -> Option<String> {
     if !el.ns.is_html() {
@@ -69,10 +81,8 @@ fn svg_hint_css(doc: &Document, node: NodeId, el: &ElementData) -> Option<String
     let mut css = String::new();
     if &*el.local_name == "svg" {
         for name in ["width", "height"] {
-            let value = doc.attr(node, &LocalName::from(name));
-            if let Some(value) = value.and_then(svg_length) {
-                push(&mut css, name, &value);
-            }
+            let raw = doc.attr(node, &LocalName::from(name));
+            push_parsed(&mut css, name, raw, svg_length);
         }
     }
     if let Some(display) = doc.attr(node, &LocalName::from("display")) {
@@ -100,6 +110,11 @@ fn svg_length(value: &str) -> Option<String> {
         _ => None,
     }
 }
+
+/// Table cell, row and column elements.
+const TABLE_CELL_PARTS: &[&str] = &[
+    "tr", "td", "th", "thead", "tbody", "tfoot", "col", "colgroup",
+];
 
 struct Hints<'a> {
     doc: &'a Document,
@@ -168,33 +183,21 @@ impl<'a> Hints<'a> {
     }
 
     fn colors(&self, css: &mut String) {
-        let table_part = matches!(
-            self.name,
-            "table" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" | "col" | "colgroup"
-        );
+        let table_part = self.name == "table" || TABLE_CELL_PARTS.contains(&self.name);
         if table_part || matches!(self.name, "body" | "marquee") {
-            if let Some(color) = self.attr("bgcolor").and_then(validate_html_color) {
-                push(css, "background-color", &color);
-            }
+            push_parsed(css, "background-color", self.attr("bgcolor"), validate_html_color);
         }
         if table_part || self.name == "body" {
-            if let Some(url) = self.attr("background").and_then(css_url) {
-                push(css, "background-image", &url);
-            }
+            push_parsed(css, "background-image", self.attr("background"), css_url);
         }
         if self.name == "body" {
-            if let Some(color) = self.attr("text").and_then(validate_html_color) {
-                push(css, "color", &color);
-            }
+            push_parsed(css, "color", self.attr("text"), validate_html_color);
         }
     }
 
     /// https://html.spec.whatwg.org/multipage/rendering.html#the-align-attribute
     fn alignment(&self, css: &mut String) {
-        if matches!(
-            self.name,
-            "tr" | "td" | "th" | "thead" | "tbody" | "tfoot" | "col" | "colgroup"
-        ) {
+        if TABLE_CELL_PARTS.contains(&self.name) {
             if let Some(value) = self.attr("valign") {
                 let lower = value.trim().to_ascii_lowercase();
                 if matches!(lower.as_str(), "top" | "middle" | "bottom" | "baseline") {
@@ -231,10 +234,8 @@ impl<'a> Hints<'a> {
     }
 
     fn push_text_align(&self, css: &mut String, align: &str) {
-        let aligns_blocks = matches!(
-            self.name,
-            "p" | "div" | "tr" | "td" | "th" | "thead" | "tbody" | "tfoot" | "col" | "colgroup"
-        );
+        let aligns_blocks =
+            matches!(self.name, "p" | "div") || TABLE_CELL_PARTS.contains(&self.name);
         let value = match (align, aligns_blocks) {
             ("left", true) => "-webkit-left",
             ("right", true) => "-webkit-right",
@@ -284,23 +285,14 @@ impl<'a> Hints<'a> {
         if self.attr("nowrap").is_some() {
             push(css, "white-space", "nowrap");
         }
-        if let Some(padding) =
-            table_cellpadding_for(self.doc, self.node).and_then(validate_html_dimension)
-        {
-            push(css, "padding", &padding);
-        }
+        let padding = table_cellpadding_for(self.doc, self.node);
+        push_parsed(css, "padding", padding, validate_html_dimension);
     }
 
     fn font(&self, css: &mut String) {
-        if let Some(color) = self.attr("color").and_then(validate_html_color) {
-            push(css, "color", &color);
-        }
-        if let Some(family) = self.attr("face").and_then(validate_font_family) {
-            push(css, "font-family", &family);
-        }
-        if let Some(size) = self.attr("size").and_then(parse_font_size) {
-            push(css, "font-size", size);
-        }
+        push_parsed(css, "color", self.attr("color"), validate_html_color);
+        push_parsed(css, "font-family", self.attr("face"), validate_font_family);
+        push_parsed(css, "font-size", self.attr("size"), parse_font_size);
     }
 
     fn rule(&self, css: &mut String) {
@@ -458,11 +450,7 @@ fn parse_positive_integer_attr(raw: &str) -> Option<u64> {
 
 fn validate_html_dimension(raw: &str) -> Option<String> {
     let value = raw.trim();
-    if value.is_empty()
-        || value
-            .bytes()
-            .any(|byte| matches!(byte, b';' | b'{' | b'}' | b':'))
-    {
+    if value.is_empty() || value.bytes().any(|byte| matches!(byte, b';' | b'{' | b'}' | b':')) {
         return None;
     }
     let bytes = value.as_bytes();

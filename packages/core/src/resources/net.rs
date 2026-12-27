@@ -99,7 +99,7 @@ impl HeaderMap {
     }
 }
 
-/// Resource request handed to a [`NetProvider`].
+/// Resource request handed to the host fetch bridge.
 #[derive(Clone, Debug)]
 pub struct Request {
     pub url: Url,
@@ -115,16 +115,6 @@ impl Request {
             content_type: None,
         }
     }
-
-    pub fn with_content_type(mut self, content_type: &str) -> Self {
-        self.content_type = Some(content_type.to_string());
-        self
-    }
-
-    pub fn with_header(mut self, name: &str, value: &str) -> Self {
-        self.headers.insert(name, value);
-        self
-    }
 }
 
 /// Receives the bytes for one resource request.
@@ -135,11 +125,6 @@ pub trait NetHandler: Send {
         let _ = error;
         self.bytes(url, Bytes::new());
     }
-}
-
-/// Dispatches resource requests to the host fetch bridge.
-pub trait NetProvider {
-    fn fetch(&self, doc_id: usize, request: Request, handler: Box<dyn NetHandler>);
 }
 
 /// One settled resource delivery waiting for the document thread.
@@ -248,14 +233,6 @@ impl KitesurfNetProvider {
             .store(false, Ordering::Relaxed);
     }
 
-    pub fn has_pending_critical_resources(&self) -> bool {
-        self.pending.lock().is_ok_and(|pending| {
-            pending
-                .values()
-                .any(|request| request.kind == "Stylesheet" || request.kind == "Font")
-        })
-    }
-
     pub(crate) fn push_delivery(&self, delivery: Delivery) {
         if let Ok(mut deliveries) = self.deliveries.lock() {
             deliveries.push(delivery);
@@ -330,12 +307,6 @@ impl KitesurfNetProvider {
         if let Ok(mut urls) = self.sync_image_urls.lock() {
             urls.push(url.to_string());
         }
-    }
-}
-
-impl NetProvider for KitesurfNetProvider {
-    fn fetch(&self, doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
-        KitesurfNetProvider::fetch(self, doc_id, request, handler);
     }
 }
 

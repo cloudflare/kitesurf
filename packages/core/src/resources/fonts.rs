@@ -1069,14 +1069,6 @@ pub(crate) fn font_url_for_hash(hash: u64) -> Option<String> {
     FONT_STATE.with(|s| s.font_url_hashes.borrow().get(&hash).cloned())
 }
 
-/// One author face registration handed to [`stash_author_upgrades`].
-pub(crate) struct AuthorFontRegistration {
-    pub bytes: Vec<u8>,
-    pub family: String,
-    pub weight: f32,
-    pub style: String,
-}
-
 fn wave_style_tag(style: &str) -> u8 {
     wave_style_from_str(style).1
 }
@@ -1105,26 +1097,6 @@ pub(crate) fn note_delivered_author_face(url: &str, family: &str, weight: f32, s
         wave_style_tag(style),
     );
     note_author_lazy_face(url, key);
-}
-
-pub(crate) fn stash_author_upgrades(regs: Vec<AuthorFontRegistration>) -> Vec<String> {
-    let mut urls: Vec<String> = Vec::new();
-    for reg in regs {
-        let h = font_data_key(fx_hash_u64(&reg.bytes), 0);
-        let Some(url) = font_url_for_hash(h) else {
-            continue;
-        };
-        let key = (
-            reg.family.to_ascii_lowercase(),
-            reg.weight.to_bits(),
-            wave_style_tag(&reg.style),
-        );
-        note_author_lazy_face(&url, key);
-        if !urls.contains(&url) {
-            urls.push(url);
-        }
-    }
-    urls
 }
 
 /// URLs of author faces that arrived shaping-only and await an outline upgrade.
