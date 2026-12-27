@@ -509,6 +509,16 @@ pub(super) fn hiz_rejects(min_z: f32, max_z: f32, lequal: bool) -> bool {
     }
 }
 
+/// Dirty rows of one plane inside the stored span, or zero when the plane is not stored.
+#[inline(always)]
+fn dirty_bits(enabled: bool, dirty: u32, span: u32) -> u32 {
+    if enabled {
+        dirty & span
+    } else {
+        0
+    }
+}
+
 /// Writes back only the rows each plane actually modified, returning the row count stored.
 pub(super) fn store_tile(
     cache: &TileCache,
@@ -518,11 +528,7 @@ pub(super) fn store_tile(
     row_min: i32,
     row_max: i32,
 ) -> usize {
-    let tw = (target.width as i32 - tile.x).clamp(0, TILE_SIZE) as usize;
-    let width = target.width as usize;
-    let row_bytes = width * 4;
-    let x_byte = tile.x as usize * 4;
-    let copy_bytes = tw * 4;
+    let (tw, width, _) = tile_geometry(target, tile);
     let plan = ctx.cache;
     let lo = row_min.clamp(0, TILE_SIZE) as usize;
     let hi = row_max.clamp(0, TILE_SIZE) as usize;
@@ -530,83 +536,53 @@ pub(super) fn store_tile(
         return 0;
     }
     // The dirty bits already sit inside this span; intersecting keeps a stray bit honest.
-    let span = if hi >= TILE_SIZE as usize {
-        !0u32 << lo
-    } else {
-        (!0u32 << lo) & (!0u32 >> (32 - hi))
-    };
+    let span = row_range_mask(lo, hi);
     if ((cache.dirty_color | cache.dirty_depth | cache.dirty_stencil) & span) != 0 {
         target.samples_passed = true;
     }
+    let tile_y = usize::try_from(tile.y).unwrap_or(usize::MAX);
+    let color = color_geom(tile, width, tw);
+    let scalar = scalar_geom(tile, width, tw);
     let mut written = 0usize;
-    let mut color_stored = false;
-    let mut depth_stored = false;
-    let mut stencil_stored = false;
-    if plan.color {
-        let mut bits = cache.dirty_color & span;
-        if bits != 0 {
-            if let Some(ColorPlane::Rgba8(plane)) = target.colors[0].as_mut() {
-                while bits != 0 {
-                    let r = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    let dst = (tile.y as usize + r) * row_bytes + x_byte;
-                    let src = r * TILE_STRIDE;
-                    let (Some(row), Some(dst_row)) = (
-                        cache.color.get(src..src + tw),
-                        plane.get_mut(dst..dst + copy_bytes),
-                    ) else {
-                        continue;
-                    };
-                    dst_row.copy_from_slice(row.as_flattened());
-                    written += 1;
-                    color_stored = true;
-                }
-            }
+    let color_bits = dirty_bits(plan.color, cache.dirty_color, span);
+    let color_stored = match target.colors[0].as_mut() {
+        Some(ColorPlane::Rgba8(plane)) if color_bits != 0 => {
+            let n = store_rows(
+                cache.color.as_flattened(),
+                plane.as_mut_slice(),
+                color,
+                tile_y,
+                color_bits,
+            );
+            written += n;
+            n > 0
         }
-    }
-    if plan.depth_store {
-        let mut bits = cache.dirty_depth & span;
-        if bits != 0 {
-            if let Some(plane) = crate::target::depth_plane_mut(&mut target.depth) {
-                while bits != 0 {
-                    let r = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    let dst = (tile.y as usize + r) * width + tile.x as usize;
-                    let src = r * TILE_STRIDE;
-                    let (Some(row), Some(dst_row)) =
-                        (cache.depth.get(src..src + tw), plane.get_mut(dst..dst + tw))
-                    else {
-                        continue;
-                    };
-                    dst_row.copy_from_slice(row);
-                    written += 1;
-                    depth_stored = true;
-                }
-            }
+        _ => false,
+    };
+    let depth_bits = dirty_bits(plan.depth_store, cache.dirty_depth, span);
+    let depth_stored = match crate::target::depth_plane_mut(&mut target.depth) {
+        Some(plane) if depth_bits != 0 => {
+            let n = store_rows(&cache.depth, plane, scalar, tile_y, depth_bits);
+            written += n;
+            n > 0
         }
-    }
-    if plan.stencil_store {
-        let mut bits = cache.dirty_stencil & span;
-        if bits != 0 {
-            if let Some(plane) = target.stencil.as_mut() {
-                while bits != 0 {
-                    let r = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    let dst = (tile.y as usize + r) * width + tile.x as usize;
-                    let src = r * TILE_STRIDE;
-                    let (Some(row), Some(dst_row)) = (
-                        cache.stencil.get(src..src + tw),
-                        plane.get_mut(dst..dst + tw),
-                    ) else {
-                        continue;
-                    };
-                    dst_row.copy_from_slice(row);
-                    written += 1;
-                    stencil_stored = true;
-                }
-            }
+        _ => false,
+    };
+    let stencil_bits = dirty_bits(plan.stencil_store, cache.dirty_stencil, span);
+    let stencil_stored = match target.stencil.as_mut() {
+        Some(plane) if stencil_bits != 0 => {
+            let n = store_rows(
+                &cache.stencil,
+                plane.as_mut_slice(),
+                scalar,
+                tile_y,
+                stencil_bits,
+            );
+            written += n;
+            n > 0
         }
-    }
+        _ => false,
+    };
     let rect = Rect {
         x: tile.x,
         y: tile.y + lo as i32,

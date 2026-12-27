@@ -83,7 +83,8 @@ fn op_breaks_vrs(op: &Op, allow_branchless_select: bool) -> bool {
 /// discontinuous math step whose result can jump across a 2x2 quad, so quad-centre sampling
 /// could move a boundary relative to the per-pixel path. Unknown tags stay conservative.
 fn fast_op_breaks_vrs(op: FastOp, slow_ops: &[Op], allow_branchless_select: bool) -> bool {
-    match op.tag() {
+    let tag = op.tag();
+    match tag {
         Tag::Lt
         | Tag::Le
         | Tag::Gt
@@ -91,151 +92,100 @@ fn fast_op_breaks_vrs(op: FastOp, slow_ops: &[Op], allow_branchless_select: bool
         | Tag::Select
         | Tag::VecSelect
         | Tag::GtGt
-        | Tag::DivLt => !allow_branchless_select,
-        Tag::Slow | Tag::Sample | Tag::RareMath => slow_ops
-            .get(op.imm() as usize)
-            .is_none_or(|slow| op_breaks_vrs(slow, allow_branchless_select)),
-        Tag::Eq
-        | Tag::Ne
-        | Tag::Step
-        | Tag::And
-        | Tag::Or
-        | Tag::Not
-        | Tag::VecMaskedMov
-        | Tag::VecMaskedFmaddS
-        | Tag::MaskedMov
-        | Tag::MaskedAdd
-        | Tag::MaskedSub
-        | Tag::MaskedMul
-        | Tag::MaskedMulAdd
-        | Tag::MaskedClearIf
-        | Tag::Jump
-        | Tag::LoopPush
-        | Tag::LoopLt
-        | Tag::LoopLtAnd
-        | Tag::LoopEnd
-        | Tag::MaskPush
-        | Tag::IfCmp
-        | Tag::MaskElse
-        | Tag::MaskPop
-        | Tag::ExitIf
-        | Tag::ExitIfCmp
-        | Tag::EndIfExit
-        | Tag::Discard
-        | Tag::IfCmpMov
-        | Tag::MaskElseAdd
-        | Tag::EndIfExitMul
-        | Tag::OrMaskedClearIf
-        | Tag::MaskPopMaskedAdd
-        | Tag::MaskPopIfCmp
-        | Tag::MaskPopMaskedAddLoopEnd
-        | Tag::MaskElseAddPop
-        | Tag::MaskedMov2
-        | Tag::MaskPushMov
-        | Tag::MaskPushMov2
-        | Tag::MulMulAddExitVecBin2
-        | Tag::MaskedAddMaskPopMaskedAddLoopEnd
-        | Tag::SubMulMaskedAddChain
-        | Tag::LoopEscapeChain
-        | Tag::Floor
-        | Tag::Fract
-        | Tag::Mod
-        | Tag::FloorMod
-        | Tag::Trunc
-        | Tag::Smoothstep
-        | Tag::MulFract
-        | Tag::VecFmaddFloorFract
-        | Tag::MulAddUnaryMulFract
-        | Tag::ScalarSinChain
-        | Tag::MulMaskedMulAdd
-        | Tag::MaskedAddMaskedMulAdd
-        | Tag::ArgDot3
-        | Tag::ArgDot3VecFmsub
-        | Tag::ArgDot3VecFmsub2
-        | Tag::Sample2DShadow => true,
+        | Tag::DivLt => return !allow_branchless_select,
+        Tag::Slow | Tag::Sample | Tag::RareMath => {
+            return slow_ops
+                .get(op.imm() as usize)
+                .is_none_or(|slow| op_breaks_vrs(slow, allow_branchless_select));
+        }
         Tag::VecUn => {
             let code = op.e();
-            code == VecUnOp::Floor as u8 || code == VecUnOp::Fract as u8
+            return code == VecUnOp::Floor as u8 || code == VecUnOp::Fract as u8;
         }
         Tag::VecBin | Tag::VecBinS => {
             let code = op.e();
-            code == VecBinOp::Step as u8 || code == VecBinOp::StepR as u8
+            return code == VecBinOp::Step as u8 || code == VecBinOp::StepR as u8;
         }
         Tag::SubMin => {
-            (op.imm() & FAST_SUB_MIN_STEP != 0)
-                || (!allow_branchless_select && op.imm() & FAST_SUB_MIN_CMP != 0)
+            return (op.imm() & FAST_SUB_MIN_STEP != 0)
+                || (!allow_branchless_select && op.imm() & FAST_SUB_MIN_CMP != 0);
         }
-        Tag::SubMax => op.imm() & FAST_SUB_MAX_STEP != 0,
-        Tag::Sample2D
-        | Tag::Sample2DLod
-        | Tag::TexelFetch2D
-        | Tag::UnaryMath
-        | Tag::SinCos
-        | Tag::BinaryMath
-        | Tag::BitBin
-        | Tag::LoadBuiltin
-        | Tag::LoadInput
-        | Tag::StoreOutput
-        | Tag::VecLoadInput
-        | Tag::VecStoreOutput
-        | Tag::LoadConst
-        | Tag::LoadUniformIndexed
-        | Tag::LoadRegIndexed
-        | Tag::Mov
-        | Tag::Add
-        | Tag::Sub
-        | Tag::Mul
-        | Tag::MulAdd
-        | Tag::Div
-        | Tag::Neg
-        | Tag::Min
-        | Tag::Max
-        | Tag::Clamp
-        | Tag::Sqrt
-        | Tag::Rsqrt
-        | Tag::Abs
-        | Tag::Dot3
-        | Tag::ReduceDot3
-        | Tag::Norm3
-        | Tag::VecMov
-        | Tag::VecFmaddS
-        | Tag::VecFmadd
-        | Tag::VecFmsubS
-        | Tag::ReturnVec4
-        | Tag::VecMixS
-        | Tag::VecClampS
-        | Tag::UniformSpan
-        | Tag::Reflect3
-        | Tag::Cross3
-        | Tag::SubMulAdd
-        | Tag::MulAddUnary
-        | Tag::SubMul
-        | Tag::MulMax
-        | Tag::AddMul
-        | Tag::MulMulAdd
-        | Tag::Mul2
-        | Tag::MulAddMulAdd
-        | Tag::MaxMin
-        | Tag::Deriv
-        | Tag::SubMulAddFast
-        | Tag::SubDivClamp
-        | Tag::VecBinSMulSub
-        | Tag::SqrtMulMulAdd
-        | Tag::VecBinSMulMul
-        | Tag::SubMulAddChain
-        | Tag::VecBinSmoothU
-        | Tag::VecBinSMulAddS
-        | Tag::LoadInputStoreOutput
-        | Tag::MulChain3
-        | Tag::Vec3SubNorm3
-        | Tag::VecLoadInputReturnVec4
-        | Tag::VecBinNorm3
-        | Tag::Dot3Max
-        | Tag::SampleCubeLod
-        | Tag::SampleCube
-        | Tag::TextureSize2D => false,
-        _ => true,
+        Tag::SubMax => return op.imm() & FAST_SUB_MAX_STEP != 0,
+        _ => {}
     }
+    // Every tag left over either jumps across a 2x2 quad or is unknown, which stays
+    // conservative; only the branch-free list below is safe at quad-centre sampling.
+    !matches!(
+        tag,
+        Tag::Sample2D
+            | Tag::Sample2DLod
+            | Tag::TexelFetch2D
+            | Tag::UnaryMath
+            | Tag::SinCos
+            | Tag::BinaryMath
+            | Tag::BitBin
+            | Tag::LoadBuiltin
+            | Tag::LoadInput
+            | Tag::StoreOutput
+            | Tag::VecLoadInput
+            | Tag::VecStoreOutput
+            | Tag::LoadConst
+            | Tag::LoadUniformIndexed
+            | Tag::LoadRegIndexed
+            | Tag::Mov
+            | Tag::Add
+            | Tag::Sub
+            | Tag::Mul
+            | Tag::MulAdd
+            | Tag::Div
+            | Tag::Neg
+            | Tag::Min
+            | Tag::Max
+            | Tag::Clamp
+            | Tag::Sqrt
+            | Tag::Rsqrt
+            | Tag::Abs
+            | Tag::Dot3
+            | Tag::ReduceDot3
+            | Tag::Norm3
+            | Tag::VecMov
+            | Tag::VecFmaddS
+            | Tag::VecFmadd
+            | Tag::VecFmsubS
+            | Tag::ReturnVec4
+            | Tag::VecMixS
+            | Tag::VecClampS
+            | Tag::UniformSpan
+            | Tag::Reflect3
+            | Tag::Cross3
+            | Tag::SubMulAdd
+            | Tag::MulAddUnary
+            | Tag::SubMul
+            | Tag::MulMax
+            | Tag::AddMul
+            | Tag::MulMulAdd
+            | Tag::Mul2
+            | Tag::MulAddMulAdd
+            | Tag::MaxMin
+            | Tag::Deriv
+            | Tag::SubMulAddFast
+            | Tag::SubDivClamp
+            | Tag::VecBinSMulSub
+            | Tag::SqrtMulMulAdd
+            | Tag::VecBinSMulMul
+            | Tag::SubMulAddChain
+            | Tag::VecBinSmoothU
+            | Tag::VecBinSMulAddS
+            | Tag::LoadInputStoreOutput
+            | Tag::MulChain3
+            | Tag::Vec3SubNorm3
+            | Tag::VecLoadInputReturnVec4
+            | Tag::VecBinNorm3
+            | Tag::Dot3Max
+            | Tag::SampleCubeLod
+            | Tag::SampleCube
+            | Tag::TextureSize2D
+    )
 }
 
 /// True when the fragment program has no comparison, selection, mask, branch, discard, or
@@ -252,6 +202,16 @@ fn fragment_vrs_eligible(program: &crate::shader::CompiledProgram) -> bool {
     !fs.ops
         .iter()
         .any(|op| op_breaks_vrs(op, allow_branchless_select))
+}
+
+/// Walks each binned triangle of `bin`, skipping indices outside `tris`.
+#[inline(always)]
+fn each_tri<'a>(bin: &[u32], tris: &'a [PreparedTri], mut walk: impl FnMut(&'a PreparedTri)) {
+    for &t in bin {
+        if let Some(tri) = tris.get(t as usize) {
+            walk(tri);
+        }
+    }
 }
 
 /// Draw-invariant tile-path flags, evaluated once per draw by `Raster::run` so the
@@ -350,92 +310,48 @@ impl TileMode {
             CompareFunc::Greater => READ_ONLY_GREATER,
             _ => READ_ONLY_GEQUAL,
         };
-        let mut flags = 0u32;
-        if fast_solid {
-            flags |= Self::FAST_SOLID;
-        }
-        if r.fast_opaque_discard {
-            flags |= Self::FAST_OPAQUE_DISCARD;
-        }
-        if r.opaque_untested {
-            flags |= Self::OPAQUE_UNTESTED;
-        }
-        if r.native_opaque {
-            flags |= Self::NATIVE_OPAQUE;
-        }
-        if r.read_only_zless {
-            flags |= Self::READ_ONLY_ZLESS;
-        }
-        if r.depth_only {
-            flags |= Self::DEPTH_ONLY;
-        }
-        if blend_untested {
-            flags |= Self::BLEND_UNTESTED;
-        }
-        if f32_untested {
-            flags |= Self::F32_UNTESTED;
-        }
-        if mrt_opaque_zless {
-            flags |= Self::MRT_OPAQUE_ZLESS;
-        }
-        if color_only {
-            flags |= Self::COLOR_ONLY;
-        }
-        if persistent {
-            flags |= Self::PERSISTENT;
-        }
-        if hiz_track {
-            flags |= Self::HIZ_TRACK;
-        }
-        if r.opaque_const {
-            flags |= Self::OPAQUE_CONST;
-        }
-        if r.lequal {
-            flags |= Self::LEQUAL;
-        }
-        if r.vrs_coarse {
-            flags |= Self::VRS_COARSE;
-        }
-        if r.fast_opaque && ctx.state.depth.func != CompareFunc::Equal {
-            flags |= Self::FAST_OPAQUE_NOT_EQUAL;
-        }
-        if ctx.frag_depth
+        let monotone_depth = matches!(
+            ctx.state.depth.func,
+            CompareFunc::Less | CompareFunc::Lequal
+        );
+        let frag_depth_untested = ctx.frag_depth
             && !ctx.state.stencil.enabled
             && ctx.writes_color
             && ctx.color_outputs == 1
-            && ctx.state.draw_buffers[0] == Some(0)
-        {
-            flags |= Self::FRAG_DEPTH_UNTESTED;
-        }
-        if r.blend_fast != BlendFastKind::None
+            && ctx.state.draw_buffers[0] == Some(0);
+        let blend_zless = r.blend_fast != BlendFastKind::None
             && ctx.has_depth
             && !ctx.frag_depth
             && ctx.state.depth.test_enabled
-            && matches!(
-                ctx.state.depth.func,
-                CompareFunc::Less | CompareFunc::Lequal
-            )
-        {
-            flags |= Self::BLEND_ZLESS;
-        }
-        if ctx.state.stencil.enabled {
-            flags |= Self::STENCIL_ON;
-        }
-        if sampled_opaque {
-            flags |= Self::SAMPLED_OPAQUE;
-        }
-        if r.hiz_rejectable() {
-            flags |= Self::HIZ_REJECTABLE;
-        }
-        flags |= u32::from(read_only_code) << Self::READ_ONLY_SHIFT;
-        if r.flush_write_depth {
-            flags |= Self::PERSIST_WRITE_DEPTH;
-        }
-        if matches!(
-            ctx.state.depth.func,
-            CompareFunc::Less | CompareFunc::Lequal
-        ) {
-            flags |= Self::MONOTONE_DEPTH;
+            && monotone_depth;
+        let not_equal = ctx.state.depth.func != CompareFunc::Equal;
+        let mut flags = u32::from(read_only_code) << Self::READ_ONLY_SHIFT;
+        for (on, bit) in [
+            (fast_solid, Self::FAST_SOLID),
+            (r.fast_opaque_discard, Self::FAST_OPAQUE_DISCARD),
+            (r.opaque_untested, Self::OPAQUE_UNTESTED),
+            (r.native_opaque, Self::NATIVE_OPAQUE),
+            (r.read_only_zless, Self::READ_ONLY_ZLESS),
+            (r.depth_only, Self::DEPTH_ONLY),
+            (blend_untested, Self::BLEND_UNTESTED),
+            (f32_untested, Self::F32_UNTESTED),
+            (mrt_opaque_zless, Self::MRT_OPAQUE_ZLESS),
+            (color_only, Self::COLOR_ONLY),
+            (persistent, Self::PERSISTENT),
+            (hiz_track, Self::HIZ_TRACK),
+            (r.opaque_const, Self::OPAQUE_CONST),
+            (r.lequal, Self::LEQUAL),
+            (r.vrs_coarse, Self::VRS_COARSE),
+            (r.fast_opaque && not_equal, Self::FAST_OPAQUE_NOT_EQUAL),
+            (frag_depth_untested, Self::FRAG_DEPTH_UNTESTED),
+            (blend_zless, Self::BLEND_ZLESS),
+            (ctx.state.stencil.enabled, Self::STENCIL_ON),
+            (sampled_opaque, Self::SAMPLED_OPAQUE),
+            (r.hiz_rejectable(), Self::HIZ_REJECTABLE),
+            (r.flush_write_depth, Self::PERSIST_WRITE_DEPTH),
+            (monotone_depth, Self::MONOTONE_DEPTH),
+        ] {
+            flags |= u32::from(on) * bit;
         }
         Self { flags }
     }
@@ -861,12 +777,7 @@ impl<'a> Raster<'a> {
         if sample_shifted {
             // Multisample draws evaluate coverage and depth at the sample offset and
             // varyings at pixel center, so route through the generic walker.
-            for &t in bin {
-                let Some(tri) = tris.get(t as usize) else {
-                    continue;
-                };
-                self.tile_tri_generic(tri, tile);
-            }
+            each_tri(bin, tris, |tri| self.tile_tri_generic(tri, tile));
             self.flush();
         } else if mode.has(TileMode::VRS_COARSE) {
             // Coarse packing only pays when a triangle spans whole super-quads, so the
@@ -875,30 +786,15 @@ impl<'a> Raster<'a> {
             self.run_vrs_tile(bin, tris, tile);
             self.flush();
             self.vrs = true;
-        } else if mode.has(TileMode::FAST_SOLID) {
-            let lequal = usize::from(mode.has(TileMode::LEQUAL));
-            for &t in bin {
-                let Some(tri) = tris.get(t as usize) else {
-                    continue;
-                };
-                TILE_WALK[2 | lequal](self, tri, tile, 0);
-            }
-        } else if mode.has(TileMode::DEPTH_ONLY) {
-            let lequal = usize::from(mode.has(TileMode::LEQUAL));
-            for &t in bin {
-                let Some(tri) = tris.get(t as usize) else {
-                    continue;
-                };
-                TILE_WALK[8 | lequal](self, tri, tile, 0);
-            }
+        } else if mode.any(TileMode::FAST_SOLID | TileMode::DEPTH_ONLY) {
+            let base = if mode.has(TileMode::FAST_SOLID) { 2 } else { 8 };
+            let code = base | usize::from(mode.has(TileMode::LEQUAL));
+            each_tri(bin, tris, |tri| TILE_WALK[code](self, tri, tile, 0));
         } else if mode.has(TileMode::READ_ONLY_ZLESS) {
             let code = mode.read_only_code();
-            for &t in bin {
-                let Some(tri) = tris.get(t as usize) else {
-                    continue;
-                };
-                READ_ONLY_TILE_WALK[code](self, tri, tile, 0);
-            }
+            each_tri(bin, tris, |tri| {
+                READ_ONLY_TILE_WALK[code](self, tri, tile, 0)
+            });
             self.flush();
         } else if mode.any(
             TileMode::FAST_OPAQUE_NOT_EQUAL
@@ -916,12 +812,7 @@ impl<'a> Raster<'a> {
             || (mode.has(TileMode::FRAG_DEPTH_UNTESTED) && !self.vrs)
             || (mode.has(TileMode::STENCIL_ON) && self.stencil_tile_untested(row_min, row_max))
         {
-            for &t in bin {
-                let Some(tri) = tris.get(t as usize) else {
-                    continue;
-                };
-                self.tile_tri_opaque_untested(tri, tile);
-            }
+            each_tri(bin, tris, |tri| self.tile_tri_opaque_untested(tri, tile));
             self.flush();
         } else if mode.any(TileMode::BLEND_ZLESS | TileMode::MRT_OPAQUE_ZLESS) {
             // Fast-blend draws with an early-Z-capable depth func share the opaque
@@ -936,24 +827,16 @@ impl<'a> Raster<'a> {
                 }) => u32::from(sampler_slot) | (u32::from(uv_varying_slot) << 8),
                 _ => 0,
             };
-            let lequal = usize::from(mode.has(TileMode::LEQUAL));
-            for &t in bin {
-                let Some(tri) = tris.get(t as usize) else {
-                    continue;
-                };
-                TILE_WALK[4 | lequal](self, tri, tile, aux);
-            }
+            let code = 4 | usize::from(mode.has(TileMode::LEQUAL));
+            each_tri(bin, tris, |tri| TILE_WALK[code](self, tri, tile, aux));
         } else {
-            for &t in bin {
-                let Some(tri) = tris.get(t as usize) else {
-                    continue;
-                };
+            each_tri(bin, tris, |tri| {
                 if tri.is_rect() {
                     self.tile_tri_opaque_untested_rect(tri, tile);
                 } else {
                     self.tile_tri_generic(tri, tile);
                 }
-            }
+            });
             self.flush();
         }
         self.store_tile_rows(row_min, row_max);
@@ -1159,13 +1042,19 @@ impl<'a> Raster<'a> {
             };
             load_color_rows(cache, self.target, *self.tile, missing)
         };
+        self.note_color_rows_loaded(loaded);
+    }
+
+    /// Adds the cold cache paths' color-row loads to the test-only counter.
+    #[inline(always)]
+    pub(super) fn note_color_rows_loaded(&mut self, n: usize) {
         #[cfg(test)]
         {
-            self.color_rows_loaded += loaded as u64;
+            self.color_rows_loaded += n as u64;
         }
         #[cfg(not(test))]
         {
-            let _ = loaded;
+            let _ = n;
         }
     }
 
@@ -1220,12 +1109,10 @@ impl<'a> Raster<'a> {
     #[inline(always)]
     pub(super) fn test_px(&mut self, px: i32, py: i32, depth: f32, front: bool) -> bool {
         let ctx = self.ctx;
-        let tile = *self.tile;
+        let idx = self.px_index(px, py);
         if let Some(cache) = self.cache.as_mut() {
-            let idx = ((py - tile.y) * TILE_SIZE + (px - tile.x)) as usize & TILE_MASK;
             test_pixel_cache(ctx, cache, idx, depth, front)
         } else {
-            let idx = py as usize * self.target.width as usize + px as usize;
             test_pixel(ctx.state, self.target, idx, depth, front)
         }
     }
@@ -1233,12 +1120,22 @@ impl<'a> Raster<'a> {
     #[inline(always)]
     pub(super) fn test_px_cache(&mut self, px: i32, py: i32, depth: f32, front: bool) -> bool {
         let ctx = self.ctx;
-        let tile = *self.tile;
+        let idx = self.px_index(px, py);
         let Some(cache) = self.cache.as_mut() else {
             return false;
         };
-        let idx = ((py - tile.y) * TILE_SIZE + (px - tile.x)) as usize & TILE_MASK;
         test_pixel_cache(ctx, cache, idx, depth, front)
+    }
+
+    /// Cache or target pixel index of `(px, py)` for the tile in flight.
+    #[inline(always)]
+    fn px_index(&self, px: i32, py: i32) -> usize {
+        if self.cache.is_some() {
+            let tile = *self.tile;
+            ((py - tile.y) * TILE_SIZE + (px - tile.x)) as usize & TILE_MASK
+        } else {
+            py as usize * self.target.width as usize + px as usize
+        }
     }
 
     /// Commits one scalar color output; the caller already loaded the color rows.
@@ -1257,13 +1154,7 @@ impl<'a> Raster<'a> {
         count: usize,
     ) {
         let ctx = self.ctx;
-        let tile = *self.tile;
-        let cached = self.cache.is_some();
-        let idx = if cached {
-            ((py - tile.y) * TILE_SIZE + (px - tile.x)) as usize & TILE_MASK
-        } else {
-            py as usize * self.target.width as usize + px as usize
-        };
+        let idx = self.px_index(px, py);
         if let Some(cache) = self.cache.as_mut() {
             write_pixel_cache(ctx, cache, idx, depth, front, r, g, b, a, count);
         } else {
@@ -1294,17 +1185,11 @@ impl<'a> Raster<'a> {
         count: usize,
     ) {
         let ctx = self.ctx;
-        let tile = *self.tile;
-        let cached = self.cache.is_some();
-        let idx = if cached {
-            ((py - tile.y) * TILE_SIZE + (px - tile.x)) as usize & TILE_MASK
-        } else {
-            py as usize * self.target.width as usize + px as usize
-        };
         if self.cache.is_some() {
             let (r, g, b, a) = batch_out_rgba(self.batch, 0, lane);
             self.commit_px_mrt_cached(px, py, depth, front, r, g, b, a, count);
         } else {
+            let idx = self.px_index(px, py);
             write_pixel_mrt(
                 ctx.state,
                 self.target,
@@ -1335,8 +1220,7 @@ impl<'a> Raster<'a> {
         count: usize,
     ) {
         let ctx = self.ctx;
-        let tile = *self.tile;
-        let idx = ((py - tile.y) * TILE_SIZE + (px - tile.x)) as usize & TILE_MASK;
+        let idx = self.px_index(px, py);
         if ctx.cache.color && count != 0 {
             self.ensure_color_rows(row_mask(idx));
         }
@@ -1358,14 +1242,8 @@ impl<'a> Raster<'a> {
         count: usize,
     ) {
         let ctx = self.ctx;
-        let tile = *self.tile;
-        let cached = self.cache.is_some();
-        let idx = if cached {
-            ((py - tile.y) * TILE_SIZE + (px - tile.x)) as usize & TILE_MASK
-        } else {
-            py as usize * self.target.width as usize + px as usize
-        };
-        if cached && ctx.cache.color && count != 0 {
+        let idx = self.px_index(px, py);
+        if self.cache.is_some() && ctx.cache.color && count != 0 {
             self.ensure_color_rows(row_mask(idx));
         }
         if let Some(cache) = self.cache.as_mut() {
@@ -1385,8 +1263,6 @@ impl<'a> Raster<'a> {
             );
         }
     }
-
-    /// Marks the batch as spanning triangles when the previous triangle left quads queued.
     #[inline(always)]
     pub(super) fn begin_tri(&mut self) {
         debug_assert_eq!(
@@ -1486,37 +1362,27 @@ fn stencil_face_passes_rows(face: &StencilFace, rows: &[u8], cols: usize) -> boo
     if face.func == CompareFunc::Equal && face.read_mask == 0xFF {
         let want = face.ref_val;
         let want_word = u64::from_ne_bytes([want; 8]);
-        for row in rows.chunks_exact(TILE_STRIDE) {
+        return rows.chunks_exact(TILE_STRIDE).all(|row| {
             let Some(slice) = row.get(..cols) else {
                 return false;
             };
-            let chunks = slice.chunks_exact(8);
+            let mut chunks = slice.chunks_exact(8);
             let rem = chunks.remainder();
-            for chunk in chunks {
-                let Ok(word) = <[u8; 8]>::try_from(chunk) else {
-                    return false;
-                };
-                if u64::from_ne_bytes(word) != want_word {
-                    return false;
-                }
-            }
-            if rem.iter().any(|&b| b != want) {
-                return false;
-            }
-        }
-        return true;
+            let words = chunks.all(|chunk| match <[u8; 8]>::try_from(chunk) {
+                Ok(word) => u64::from_ne_bytes(word) == want_word,
+                Err(_) => false,
+            });
+            words && rem.iter().all(|&b| b == want)
+        });
     }
-    for row in rows.chunks_exact(TILE_STRIDE) {
+    rows.chunks_exact(TILE_STRIDE).all(|row| {
         let Some(slice) = row.get(..cols) else {
             return false;
         };
-        for &b in slice {
-            if !face.func.test_u8(ref_masked, b & face.read_mask) {
-                return false;
-            }
-        }
-    }
-    true
+        slice
+            .iter()
+            .all(|&b| face.func.test_u8(ref_masked, b & face.read_mask))
+    })
 }
 
 #[cfg(test)]

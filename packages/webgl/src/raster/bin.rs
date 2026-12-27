@@ -5,24 +5,19 @@
 use super::*;
 
 /// Per-nibble lane masks: `NIBBLE_MASKS[n][i]` is all-ones when bit `i` of `n` is set.
-pub(super) static NIBBLE_MASKS: [[u32; 4]; 16] = [
-    [0, 0, 0, 0],
-    [!0, 0, 0, 0],
-    [0, !0, 0, 0],
-    [!0, !0, 0, 0],
-    [0, 0, !0, 0],
-    [!0, 0, !0, 0],
-    [0, !0, !0, 0],
-    [!0, !0, !0, 0],
-    [0, 0, 0, !0],
-    [!0, 0, 0, !0],
-    [0, !0, 0, !0],
-    [!0, !0, 0, !0],
-    [0, 0, !0, !0],
-    [!0, 0, !0, !0],
-    [0, !0, !0, !0],
-    [!0, !0, !0, !0],
-];
+pub(super) static NIBBLE_MASKS: [[u32; 4]; 16] = {
+    let mut table = [[0u32; 4]; 16];
+    let mut n = 0usize;
+    while n < 16 {
+        let mut i = 0usize;
+        while i < 4 {
+            table[n][i] = 0u32.wrapping_sub(((n >> i) & 1) as u32);
+            i += 1;
+        }
+        n += 1;
+    }
+    table
+};
 
 /// Builds a 16-lane mask from a bitmask where bit `n` is lane `n`.
 pub(super) fn mask16(bits: u32) -> Lane16 {
@@ -150,27 +145,42 @@ fn tile_passes(edges: &[RejectEdge; 3], ox: i32, oy: i32, tx: i32, ty: i32) -> b
     true
 }
 
-/// Adds one to the bin count of every non-rejected tile in `range`.
-fn count_tri_bins_reject(bin_counts: &mut [u32], tiles_x: i32, range: &TileRange) {
-    let [tx0, ty0, tx1, ty1] = range.tile_bounds();
-    let edges = reject_edges(range.pos);
-    let [ox, oy] = range.tile_origin();
+/// Calls `f` with each in-range tile row of `[tx0, tx1] x [ty0, ty1]`, its tile row
+/// index, and the tile column of the row slice's first entry.
+fn for_each_bin_row<T>(
+    data: &mut [T],
+    tiles_x: i32,
+    tx0: i32,
+    tx1: i32,
+    ty0: i32,
+    ty1: i32,
+    mut f: impl FnMut(&mut [T], i32, i32),
+) {
     let span = (tx1 - tx0 + 1) as usize;
     for ty in ty0..=ty1 {
         let Ok(start) = usize::try_from(ty * tiles_x + tx0) else {
             continue;
         };
-        let end = start.saturating_add(span).min(bin_counts.len());
-        let Some(row) = bin_counts.get_mut(start..end) else {
+        let end = start.saturating_add(span).min(data.len());
+        let Some(row) = data.get_mut(start..end) else {
             continue;
         };
+        f(row, ty, tx0);
+    }
+}
+
+/// Adds one to the bin count of every non-rejected tile in `range`.
+fn count_tri_bins_reject(bin_counts: &mut [u32], tiles_x: i32, range: &TileRange) {
+    let [tx0, ty0, tx1, ty1] = range.tile_bounds();
+    let edges = reject_edges(range.pos);
+    let [ox, oy] = range.tile_origin();
+    for_each_bin_row(bin_counts, tiles_x, tx0, tx1, ty0, ty1, |row, ty, tx0| {
         for (offset, count) in row.iter_mut().enumerate() {
-            let tx = tx0 + offset as i32;
-            if tile_passes(&edges, ox, oy, tx, ty) {
+            if tile_passes(&edges, ox, oy, tx0 + offset as i32, ty) {
                 *count += 1;
             }
         }
-    }
+    });
 }
 
 /// Maps an `f32` to a `u32` whose unsigned order matches `f32::total_cmp`.
@@ -195,19 +205,11 @@ pub(super) fn count_tri_bins(
     tx1: i32,
     ty1: i32,
 ) {
-    let span = (tx1 - tx0 + 1) as usize;
-    for ty in ty0..=ty1 {
-        let Ok(start) = usize::try_from(ty * tiles_x + tx0) else {
-            continue;
-        };
-        let end = start.saturating_add(span).min(bin_counts.len());
-        let Some(row) = bin_counts.get_mut(start..end) else {
-            continue;
-        };
+    for_each_bin_row(bin_counts, tiles_x, tx0, tx1, ty0, ty1, |row, _, _| {
         for count in row {
             *count += 1;
         }
-    }
+    });
 }
 
 /// Scatters one triangle index into every non-rejected tile bin in its range.
@@ -239,66 +241,84 @@ pub(super) fn scatter_tri_bins(
         None
     };
     let [ox, oy] = range.tile_origin();
-    let span = (tx1 - tx0 + 1) as usize;
-    if let Some(edges) = &edges {
-        for ty in ty0..=ty1 {
-            let Ok(start) = usize::try_from(ty * tiles_x + tx0) else {
-                continue;
+    for_each_bin_row(bin_cursor, tiles_x, tx0, tx1, ty0, ty1, |row, ty, tx0| {
+        for (offset, slot) in row.iter_mut().enumerate() {
+            let rejected = match &edges {
+                Some(edges) => !tile_passes(edges, ox, oy, tx0 + offset as i32, ty),
+                None => false,
             };
-            let end = start.saturating_add(span).min(bin_cursor.len());
-            let Some(row) = bin_cursor.get_mut(start..end) else {
+            if rejected {
                 continue;
-            };
-            for (offset, slot) in row.iter_mut().enumerate() {
-                let tx = tx0 + offset as i32;
-                if !tile_passes(edges, ox, oy, tx, ty) {
-                    continue;
-                }
-                let at = *slot as usize;
-                if let Some(dst) = bin_tris.get_mut(at) {
-                    *dst = tri;
-                    *slot += 1;
-                }
+            }
+            let at = *slot as usize;
+            if let Some(dst) = bin_tris.get_mut(at) {
+                *dst = tri;
+                *slot += 1;
             }
         }
-    } else {
-        for ty in ty0..=ty1 {
-            let Ok(start) = usize::try_from(ty * tiles_x + tx0) else {
-                continue;
-            };
-            let end = start.saturating_add(span).min(bin_cursor.len());
-            let Some(row) = bin_cursor.get_mut(start..end) else {
-                continue;
-            };
-            for slot in row {
-                let at = *slot as usize;
-                if let Some(dst) = bin_tris.get_mut(at) {
-                    *dst = tri;
-                    *slot += 1;
-                }
-            }
-        }
-    }
+    });
+}
+
+/// Row `i` of a vertex stream, or `None` when the stream is shorter than that row.
+#[inline]
+fn vertex_row(vertices: &[f32], stride: usize, i: usize) -> Option<&[f32]> {
+    let at = i.checked_mul(stride)?;
+    vertices.get(at..at.checked_add(stride)?)
 }
 
 /// One triangle of a triangle strip, with the alternating swap that keeps winding.
-fn strip_triangle(vertices: &[f32], stride: usize, j: usize) -> (&[f32], &[f32], &[f32]) {
-    let a = &vertices[j * stride..(j + 1) * stride];
-    let b = &vertices[(j + 1) * stride..(j + 2) * stride];
-    let c = &vertices[(j + 2) * stride..(j + 3) * stride];
-    if j.is_multiple_of(2) {
+fn strip_triangle(vertices: &[f32], stride: usize, j: usize) -> Option<(&[f32], &[f32], &[f32])> {
+    let a = vertex_row(vertices, stride, j)?;
+    let b = vertex_row(vertices, stride, j + 1)?;
+    let c = vertex_row(vertices, stride, j + 2)?;
+    Some(if j.is_multiple_of(2) {
         (a, b, c)
     } else {
         (b, a, c)
-    }
+    })
 }
 
 /// One triangle of a triangle fan sharing the first vertex.
-fn fan_triangle(vertices: &[f32], stride: usize, i: usize) -> (&[f32], &[f32], &[f32]) {
-    let a = &vertices[..stride];
-    let b = &vertices[i * stride..(i + 1) * stride];
-    let c = &vertices[(i + 1) * stride..(i + 2) * stride];
-    (a, b, c)
+fn fan_triangle(vertices: &[f32], stride: usize, i: usize) -> Option<(&[f32], &[f32], &[f32])> {
+    let a = vertex_row(vertices, stride, 0)?;
+    let b = vertex_row(vertices, stride, i)?;
+    let c = vertex_row(vertices, stride, i + 1)?;
+    Some((a, b, c))
+}
+
+/// Number of triangles a primitive mode yields from a stream of `vertices`.
+fn mode_tri_count(mode: PrimitiveMode, vertices: &[f32], stride: usize) -> usize {
+    if stride == 0 {
+        return 0;
+    }
+    match mode {
+        PrimitiveMode::Triangles => vertices.len() / (stride * 3),
+        PrimitiveMode::TriangleStrip | PrimitiveMode::TriangleFan => {
+            (vertices.len() / stride).saturating_sub(2)
+        }
+        _ => 0,
+    }
+}
+
+/// Triangle `i` of a primitive mode, or `None` when the vertex stream ends short.
+fn mode_tri(
+    mode: PrimitiveMode,
+    vertices: &[f32],
+    stride: usize,
+    i: usize,
+) -> Option<(&[f32], &[f32], &[f32])> {
+    match mode {
+        PrimitiveMode::Triangles => {
+            let at = i.checked_mul(3)?;
+            let a = vertex_row(vertices, stride, at)?;
+            let b = vertex_row(vertices, stride, at + 1)?;
+            let c = vertex_row(vertices, stride, at + 2)?;
+            Some((a, b, c))
+        }
+        PrimitiveMode::TriangleStrip => strip_triangle(vertices, stride, i),
+        PrimitiveMode::TriangleFan => fan_triangle(vertices, stride, i + 1),
+        _ => None,
+    }
 }
 
 /// True when every vertex passes the near and far frustum plane tests.
@@ -354,8 +374,73 @@ fn indexed_row(
     if row >= rows {
         return None;
     }
-    let at = row.checked_mul(stride)?;
-    vertices.get(at..at.checked_add(stride)?)
+    vertex_row(vertices, stride, row)
+}
+
+/// The three vertex rows of one indexed triangle, or `None` when a slot is out of range.
+fn indexed_tri<'a>(
+    vertices: &'a [f32],
+    stride: usize,
+    rows: usize,
+    base: usize,
+    slots: &[u32],
+) -> Option<(&'a [f32], &'a [f32], &'a [f32])> {
+    let &[a, b, c] = slots.first_chunk::<3>()?;
+    Some((
+        indexed_row(vertices, stride, rows, base, a)?,
+        indexed_row(vertices, stride, rows, base, b)?,
+        indexed_row(vertices, stride, rows, base, c)?,
+    ))
+}
+
+/// Geometry-only triangle record for the edge, winding, and bias math.
+fn geometry_tri(a: &[f32; 4], b: &[f32; 4], c: &[f32; 4], inv_area: f32) -> PreparedTri {
+    PreparedTri {
+        pos: [[a[0], a[1]], [b[0], b[1]], [c[0], c[1]]],
+        z: [a[2], b[2], c[2]],
+        inv_w: [a[3], b[3], c[3]],
+        inv_area,
+        depth_bias: 0.0,
+        min: [0, 0],
+        max: [0, 0],
+        front_facing: true,
+        inv_inv_w: tri_affine_inv_inv_w([a[3], b[3], c[3]]),
+        vary_base: 0,
+    }
+}
+
+/// Appends one triangle's varying block: `(v, d/dx, d/dy)` per slot, or `(flat, 0, 0)`.
+/// Flat slots repeat the provoking value directly, so NaN and `-0.0` bit patterns skip
+/// the subtraction and keep their exact bits.
+fn push_vary_slots(
+    vary: &mut Vec<f32>,
+    v0: &[f32],
+    v1: &[f32],
+    v2: &[f32],
+    flat_src: &[f32],
+    flat_mask: u64,
+    iw1: f32,
+    iw2: f32,
+) {
+    for (s, ((&x0, &x1), &x2)) in v0.iter().zip(v1).zip(v2).enumerate() {
+        if (flat_mask >> s) & 1 != 0 {
+            let fv = flat_src.get(s).copied().unwrap_or(0.0);
+            vary.extend_from_slice(&[fv, 0.0, 0.0]);
+        } else {
+            vary.extend_from_slice(&[x0, (x1 - x0) * iw1, (x2 - x0) * iw2]);
+        }
+    }
+}
+
+/// Fills one clipped-fan vertex's varyings, repeating `flat` for the flat slots.
+fn fill_clipped_vary(ctx: &DrawCtx, out: &mut [f32], row: &[f32], flat: &[f32], slots: usize) {
+    for (s, slot) in out.iter_mut().enumerate().take(slots) {
+        *slot = if ctx.is_flat(s) {
+            vert_varying(flat, s)
+        } else {
+            vert_varying(row, s)
+        };
+    }
 }
 
 impl Binner<'_> {
@@ -452,6 +537,22 @@ impl Binner<'_> {
         reserve_within(self.vary, need, self.vary_budget_cap())
     }
 
+    /// Pre-reserves the pass-2 buffers for `est_tris` more triangles.
+    fn reserve_estimate(&mut self, est_tris: usize) {
+        if est_tris == 0 {
+            return;
+        }
+        let _ = self.reserve_tris(self.tris.len().saturating_add(est_tris));
+        let _ = self.reserve_tiles(self.tri_tiles.len().saturating_add(est_tris));
+        if self.ctx.vary_stride > 0 {
+            let need = self
+                .vary
+                .len()
+                .saturating_add(est_tris.saturating_mul(self.ctx.vary_stride * 3));
+            let _ = self.reserve_vary(need);
+        }
+    }
+
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     pub(super) fn emit_mode(
         &mut self,
@@ -460,51 +561,40 @@ impl Binner<'_> {
         stride: usize,
         scratch: &mut ClipScratch,
     ) {
-        if can_collapse_rect(self.ctx) {
-            self.emit_mode_pairs(mode, vertices, stride, scratch);
-            return;
+        let pairs = can_collapse_rect(self.ctx);
+        if !pairs {
+            self.reserve_estimate(mode_tri_count(mode, vertices, stride));
         }
-        let est_tris = match mode {
-            PrimitiveMode::Triangles => vertices.len() / (stride * 3).max(1),
-            PrimitiveMode::TriangleStrip | PrimitiveMode::TriangleFan => {
-                (vertices.len() / stride.max(1)).saturating_sub(2)
+        self.emit_mode_tris(mode, vertices, stride, scratch, pairs);
+    }
+
+    /// Emits every triangle of `mode`, pairing consecutive ones when a rect may collapse.
+    fn emit_mode_tris(
+        &mut self,
+        mode: PrimitiveMode,
+        vertices: &[f32],
+        stride: usize,
+        scratch: &mut ClipScratch,
+        pairs: bool,
+    ) {
+        let count = mode_tri_count(mode, vertices, stride);
+        let mut i = 0usize;
+        while i < count {
+            let Some(t0) = mode_tri(mode, vertices, stride, i) else {
+                return;
+            };
+            let next = if pairs && i + 1 < count {
+                mode_tri(mode, vertices, stride, i + 1)
+            } else {
+                None
+            };
+            if let Some(t1) = next {
+                self.emit_pair(t0, t1, scratch);
+                i += 2;
+                continue;
             }
-            _ => 0,
-        };
-        if est_tris > 0 {
-            let _ = self.reserve_tris(self.tris.len().saturating_add(est_tris));
-            let _ = self.reserve_tiles(self.tri_tiles.len().saturating_add(est_tris));
-            if self.ctx.vary_stride > 0 {
-                let need = self
-                    .vary
-                    .len()
-                    .saturating_add(est_tris.saturating_mul(self.ctx.vary_stride * 3));
-                let _ = self.reserve_vary(need);
-            }
-        }
-        match mode {
-            PrimitiveMode::Triangles => {
-                for tri in vertices.chunks_exact(stride * 3) {
-                    let (a, rest) = tri.split_at(stride);
-                    let (b, c) = rest.split_at(stride);
-                    self.emit_triangle(a, b, c, scratch);
-                }
-            }
-            PrimitiveMode::TriangleStrip => {
-                let count = vertices.len() / stride;
-                for i in 0..count.saturating_sub(2) {
-                    let (a, b, c) = strip_triangle(vertices, stride, i);
-                    self.emit_triangle(a, b, c, scratch);
-                }
-            }
-            PrimitiveMode::TriangleFan => {
-                let count = vertices.len() / stride;
-                for i in 1..count.saturating_sub(1) {
-                    let (a, b, c) = fan_triangle(vertices, stride, i);
-                    self.emit_triangle(a, b, c, scratch);
-                }
-            }
-            _ => {}
+            self.emit_triangle(t0.0, t0.1, t0.2, scratch);
+            i += 1;
         }
     }
 
@@ -521,17 +611,7 @@ impl Binner<'_> {
     ) {
         proj_verts.clear();
         let est_tris = (indexed.slots.len() / 3).saturating_mul(indexed.instances);
-        if est_tris > 0 {
-            let _ = self.reserve_tris(self.tris.len().saturating_add(est_tris));
-            let _ = self.reserve_tiles(self.tri_tiles.len().saturating_add(est_tris));
-            if self.ctx.vary_stride > 0 {
-                let need = self
-                    .vary
-                    .len()
-                    .saturating_add(est_tris.saturating_mul(self.ctx.vary_stride * 3));
-                let _ = self.reserve_vary(need);
-            }
-        }
+        self.reserve_estimate(est_tris);
         let IndexedTriangles {
             slots,
             unique_len,
@@ -681,13 +761,9 @@ impl Binner<'_> {
             [p1.sx, p1.sy, p1.z, p1.inv_w],
             [p2.sx, p2.sy, p2.z, p2.inv_w],
         ];
-        let Some(prepared) = self.prepare(&proj[0], &proj[1], &proj[2], true) else {
-            return;
-        };
-        let Some(vary_base) = self.append_varyings(&prepared, &proj, a, b, c) else {
-            return;
-        };
-        self.commit(&prepared, vary_base);
+        if let Some(prepared) = self.prepare(&proj[0], &proj[1], &proj[2], true) {
+            self.commit_prepared(&prepared, &proj, a, b, c);
+        }
     }
 
     /// Emits indexed triangles in consecutive pairs so an axis-aligned screen rect can collapse.
@@ -715,95 +791,17 @@ impl Binner<'_> {
                 if self.oom {
                     return;
                 }
-                let Some(&[a0, b0, c0]) = t0.first_chunk::<3>() else {
+                let Some(tri0) = indexed_tri(vertices, stride, rows, base, t0) else {
                     continue;
                 };
-                let (Some(v0), Some(v1), Some(v2)) = (
-                    indexed_row(vertices, stride, rows, base, a0),
-                    indexed_row(vertices, stride, rows, base, b0),
-                    indexed_row(vertices, stride, rows, base, c0),
-                ) else {
-                    continue;
-                };
-                let Some(t1) = chunks.next() else {
-                    self.emit_triangle(v0, v1, v2, scratch);
-                    continue;
-                };
-                let Some(&[a1, b1, c1]) = t1.first_chunk::<3>() else {
-                    self.emit_triangle(v0, v1, v2, scratch);
-                    continue;
-                };
-                let (Some(w0), Some(w1), Some(w2)) = (
-                    indexed_row(vertices, stride, rows, base, a1),
-                    indexed_row(vertices, stride, rows, base, b1),
-                    indexed_row(vertices, stride, rows, base, c1),
-                ) else {
-                    self.emit_triangle(v0, v1, v2, scratch);
-                    continue;
-                };
-                self.emit_pair((v0, v1, v2), (w0, w1, w2), scratch);
-            }
-        }
-    }
-
-    /// Emits triangles in consecutive pairs so an axis-aligned screen rect can collapse.
-    fn emit_mode_pairs(
-        &mut self,
-        mode: PrimitiveMode,
-        vertices: &[f32],
-        stride: usize,
-        scratch: &mut ClipScratch,
-    ) {
-        match mode {
-            PrimitiveMode::Triangles => {
-                let mut chunks = vertices.chunks_exact(stride * 3);
-                while let Some(t0) = chunks.next() {
-                    let (a0, rest0) = t0.split_at(stride);
-                    let (b0, c0) = rest0.split_at(stride);
-                    if let Some(t1) = chunks.next() {
-                        let (a1, rest1) = t1.split_at(stride);
-                        let (b1, c1) = rest1.split_at(stride);
-                        self.emit_pair((a0, b0, c0), (a1, b1, c1), scratch);
-                    } else {
-                        self.emit_triangle(a0, b0, c0, scratch);
-                    }
+                let tri1 = chunks
+                    .next()
+                    .and_then(|t1| indexed_tri(vertices, stride, rows, base, t1));
+                match tri1 {
+                    Some(tri1) => self.emit_pair(tri0, tri1, scratch),
+                    None => self.emit_triangle(tri0.0, tri0.1, tri0.2, scratch),
                 }
             }
-            PrimitiveMode::TriangleStrip => {
-                let count = vertices.len() / stride;
-                let tris = count.saturating_sub(2);
-                let mut j = 0usize;
-                while j < tris {
-                    if j + 1 < tris {
-                        let t0 = strip_triangle(vertices, stride, j);
-                        let t1 = strip_triangle(vertices, stride, j + 1);
-                        self.emit_pair(t0, t1, scratch);
-                        j += 2;
-                    } else {
-                        let t0 = strip_triangle(vertices, stride, j);
-                        self.emit_triangle(t0.0, t0.1, t0.2, scratch);
-                        j += 1;
-                    }
-                }
-            }
-            PrimitiveMode::TriangleFan => {
-                let count = vertices.len() / stride;
-                let tris = count.saturating_sub(2);
-                let mut i = 1usize;
-                while i <= tris {
-                    if i < tris {
-                        let t0 = fan_triangle(vertices, stride, i);
-                        let t1 = fan_triangle(vertices, stride, i + 1);
-                        self.emit_pair(t0, t1, scratch);
-                        i += 2;
-                    } else {
-                        let t0 = fan_triangle(vertices, stride, i);
-                        self.emit_triangle(t0.0, t0.1, t0.2, scratch);
-                        i += 1;
-                    }
-                }
-            }
-            _ => {}
         }
     }
 
@@ -897,18 +895,8 @@ impl Binner<'_> {
         } else {
             (av, bv, cv, proj[1][3], proj[2][3])
         };
-        let flat_mask = ctx.flat_mask;
-        for (s, (((&x0, &x1), &x2), &fv)) in v0.iter().zip(v1).zip(v2).zip(cv).enumerate() {
-            // Flat slots repeat the provoking value; write `(v, 0, 0)` directly so NaN and
-            // `-0.0` bit patterns skip the subtraction and keep their exact bits.
-            // `admit` already reserved this triple, so the extend cannot grow the arena.
-            if (flat_mask >> s) & 1 != 0 {
-                self.vary.extend_from_slice(&[fv, 0.0, 0.0]);
-            } else {
-                self.vary
-                    .extend_from_slice(&[x0, (x1 - x0) * iw1, (x2 - x0) * iw2]);
-            }
-        }
+        // `admit` already reserved this block, so the extends cannot grow the arena.
+        push_vary_slots(&mut self.vary, v0, v1, v2, cv, ctx.flat_mask, iw1, iw2);
         // Slots past the vertex stride read as 0.0, matching `vert_varying`'s fallback.
         if avail < slots {
             self.vary.resize(vary_need, 0.0);
@@ -916,16 +904,39 @@ impl Binner<'_> {
         Some(vary_base)
     }
 
+    /// Appends the varyings for one prepared triangle and commits it.
+    fn commit_prepared(
+        &mut self,
+        prep: &PreparedPush,
+        proj: &[[f32; 4]; 3],
+        a: &[f32],
+        b: &[f32],
+        c: &[f32],
+    ) {
+        if let Some(vary_base) = self.append_varyings(prep, proj, a, b, c) {
+            self.commit(prep, vary_base);
+        }
+    }
+
+    /// Commits one prepared triangle when the projection produced one.
+    fn commit_prepared_opt(
+        &mut self,
+        prepared: Option<&(PreparedPush, [[f32; 4]; 3])>,
+        a: &[f32],
+        b: &[f32],
+        c: &[f32],
+    ) {
+        if let Some((prep, proj)) = prepared {
+            self.commit_prepared(prep, proj, a, b, c);
+        }
+    }
+
     /// Hot path: the triangle is fully in front of the near plane, so it needs no clipping.
     #[inline(never)]
     pub(super) fn emit_unclipped(&mut self, a: &[f32], b: &[f32], c: &[f32]) {
-        let Some((prepared, proj)) = self.project_prepare(a, b, c) else {
-            return;
-        };
-        let Some(vary_base) = self.append_varyings(&prepared, &proj, a, b, c) else {
-            return;
-        };
-        self.commit(&prepared, vary_base);
+        if let Some((prepared, proj)) = self.project_prepare(a, b, c) {
+            self.commit_prepared(&prepared, &proj, a, b, c);
+        }
     }
 
     /// Emits two consecutive triangles, collapsing an axis-aligned coplanar rect pair.
@@ -948,64 +959,43 @@ impl Binner<'_> {
         }
         let p0 = self.project_prepare(a0, b0, c0);
         let p1 = self.project_prepare(a1, b1, c1);
-        match (p0, p1) {
-            (Some((prep0, proj0)), Some((prep1, proj1))) => {
-                let n0 = if prep0.swapped {
-                    [a0, c0, b0]
-                } else {
-                    [a0, b0, c0]
-                };
-                let n1 = if prep1.swapped {
-                    [a1, c1, b1]
-                } else {
-                    [a1, b1, c1]
-                };
-                let cand0 = RectTri {
-                    tri: prep0.tri,
-                    vary: n0,
-                    flat: c0,
-                };
-                let cand1 = RectTri {
-                    tri: prep1.tri,
-                    vary: n1,
-                    flat: c1,
-                };
-                if let Some(rect) = try_collapse_rect_pair(self.ctx, &cand0, &cand1) {
-                    if let Some(vary_base) = self.append_varyings(&prep0, &proj0, a0, b0, c0) {
-                        let push = PreparedPush {
-                            tri: rect,
-                            swapped: prep0.swapped,
-                        };
-                        self.commit(&push, vary_base);
-                    }
-                    return;
+        if let (Some((prep0, proj0)), Some((prep1, _))) = (&p0, &p1) {
+            let n0 = if prep0.swapped {
+                [a0, c0, b0]
+            } else {
+                [a0, b0, c0]
+            };
+            let n1 = if prep1.swapped {
+                [a1, c1, b1]
+            } else {
+                [a1, b1, c1]
+            };
+            let cand0 = RectTri {
+                tri: prep0.tri,
+                vary: n0,
+                flat: c0,
+            };
+            let cand1 = RectTri {
+                tri: prep1.tri,
+                vary: n1,
+                flat: c1,
+            };
+            if let Some(rect) = try_collapse_rect_pair(self.ctx, &cand0, &cand1) {
+                if let Some(vary_base) = self.append_varyings(prep0, proj0, a0, b0, c0) {
+                    let push = PreparedPush {
+                        tri: rect,
+                        swapped: prep0.swapped,
+                    };
+                    self.commit(&push, vary_base);
                 }
-                if let Some(vary_base) = self.append_varyings(&prep0, &proj0, a0, b0, c0) {
-                    self.commit(&prep0, vary_base);
-                }
-                if self.oom {
-                    return;
-                }
-                if let Some(vary_base) = self.append_varyings(&prep1, &proj1, a1, b1, c1) {
-                    self.commit(&prep1, vary_base);
-                }
-            }
-            (p0, p1) => {
-                if let Some((prep, proj)) = p0 {
-                    if let Some(vary_base) = self.append_varyings(&prep, &proj, a0, b0, c0) {
-                        self.commit(&prep, vary_base);
-                    }
-                }
-                if self.oom {
-                    return;
-                }
-                if let Some((prep, proj)) = p1 {
-                    if let Some(vary_base) = self.append_varyings(&prep, &proj, a1, b1, c1) {
-                        self.commit(&prep, vary_base);
-                    }
-                }
+                return;
             }
         }
+        self.commit_prepared_opt(p0.as_ref(), a0, b0, c0);
+        if self.oom {
+            return;
+        }
+        self.commit_prepared_opt(p1.as_ref(), a1, b1, c1);
     }
 
     /// Cold path: clips against the near and far planes, then fans the resulting polygon.
@@ -1027,14 +1017,10 @@ impl Binner<'_> {
             vb,
             vc,
         } = scratch;
-        for (dst, &src) in poly[0].iter_mut().zip(a) {
-            *dst = src;
-        }
-        for (dst, &src) in poly[1].iter_mut().zip(b) {
-            *dst = src;
-        }
-        for (dst, &src) in poly[2].iter_mut().zip(c) {
-            *dst = src;
+        for (i, v) in [a, b, c].into_iter().enumerate() {
+            for (dst, &src) in poly[i].iter_mut().zip(v) {
+                *dst = src;
+            }
         }
         let n = clip_halfspace(poly, 3, stride, buf, ClipPlane::BehindEye);
         if n < 3 {
@@ -1070,28 +1056,10 @@ impl Binner<'_> {
             else {
                 continue;
             };
-            for (s, out) in va.iter_mut().enumerate().take(slots) {
-                // Flat slots repeat the provoking value, so `(v, 0, 0)` reproduces it.
-                *out = if self.ctx.is_flat(s) {
-                    vert_varying(c, s)
-                } else {
-                    vert_varying(row0, s)
-                };
-            }
-            for (s, out) in vb.iter_mut().enumerate().take(slots) {
-                *out = if self.ctx.is_flat(s) {
-                    vert_varying(c, s)
-                } else {
-                    vert_varying(row_i, s)
-                };
-            }
-            for (s, out) in vc.iter_mut().enumerate().take(slots) {
-                *out = if self.ctx.is_flat(s) {
-                    vert_varying(c, s)
-                } else {
-                    vert_varying(row_i1, s)
-                };
-            }
+            // Flat slots repeat the provoking value, so `(v, 0, 0)` reproduces it.
+            fill_clipped_vary(self.ctx, va, row0, c, slots);
+            fill_clipped_vary(self.ctx, vb, row_i, c, slots);
+            fill_clipped_vary(self.ctx, vc, row_i1, c, slots);
             let (Some(p0), Some(pi), Some(pi1)) = (proj.first(), proj.get(i), proj.get(i + 1))
             else {
                 continue;
@@ -1166,16 +1134,11 @@ impl Binner<'_> {
         let depth_bias = self.depth_bias(a, b, c, inv_area);
         Some(PreparedPush {
             tri: PreparedTri {
-                pos: [[a[0], a[1]], [b[0], b[1]], [c[0], c[1]]],
-                z: [a[2], b[2], c[2]],
-                inv_w: [a[3], b[3], c[3]],
-                inv_area,
                 depth_bias,
                 min: [x0, y0],
                 max: [x1, y1],
                 front_facing: front,
-                inv_inv_w: tri_affine_inv_inv_w([a[3], b[3], c[3]]),
-                vary_base: 0,
+                ..geometry_tri(a, b, c, inv_area)
             },
             swapped,
         })
@@ -1261,18 +1224,7 @@ impl Binner<'_> {
             (va, vb, vc)
         };
         let (iw1, iw2) = if p.swapped { (iw2, iw1) } else { (iw1, iw2) };
-        let flat_mask = self.ctx.flat_mask;
-        for (s, ((&a, &b), &c)) in o0.iter().zip(o1).zip(o2).enumerate() {
-            // Flat slots carry the provoking value directly; skip `(b - a)` so NaN and
-            // `-0.0` bit patterns stay exact.
-            if (flat_mask >> s) & 1 != 0 {
-                self.vary.extend_from_slice(&[a, 0.0, 0.0]);
-            } else {
-                self.vary.push(a);
-                self.vary.push((b - a) * iw1);
-                self.vary.push((c - a) * iw2);
-            }
-        }
+        push_vary_slots(&mut self.vary, o0, o1, o2, o0, self.ctx.flat_mask, iw1, iw2);
         self.commit(&p, vary_base);
     }
 
@@ -1288,18 +1240,7 @@ impl Binner<'_> {
         if !state.polygon_offset_enabled {
             return 0.0;
         }
-        let e = PreparedTri {
-            pos: [[a[0], a[1]], [b[0], b[1]], [c[0], c[1]]],
-            z: [a[2], b[2], c[2]],
-            inv_w: [a[3], b[3], c[3]],
-            inv_area,
-            depth_bias: 0.0,
-            min: [0, 0],
-            max: [0, 0],
-            front_facing: true,
-            inv_inv_w: tri_affine_inv_inv_w([a[3], b[3], c[3]]),
-            vary_base: 0,
-        };
+        let e = geometry_tri(a, b, c, inv_area);
         let edges = e.edges();
         let dzdx = ((e.z[1] - e.z[0]) * edges[1].a + (e.z[2] - e.z[0]) * edges[2].a) * inv_area;
         let dzdy = ((e.z[1] - e.z[0]) * edges[1].b + (e.z[2] - e.z[0]) * edges[2].b) * inv_area;

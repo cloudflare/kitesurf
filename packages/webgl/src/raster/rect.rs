@@ -170,43 +170,24 @@ fn axis_range(edge: Edge, lo: i32, hi: i32, vertical: bool) -> Option<(i32, i32)
         return None;
     }
     let th = edge_threshold(edge.top_left);
-    let eval = |p: i32| -> f32 {
-        let center = p as f32 + 0.5;
-        let ax = if vertical {
+    let positive = coeff > 0.0;
+    // Only the axis the edge varies along contributes to the side value.
+    let (mut l, mut r) = (lo, hi);
+    while l < r {
+        let m = l + (r - l) / 2;
+        let center = m as f32 + 0.5;
+        let e = if vertical {
             edge.a * center
         } else {
-            0.0f32 * center
-        };
-        let ey = if vertical {
-            0.0f32 * center + edge.c
+            edge.b * center
+        } + edge.c;
+        if (e >= th) == positive {
+            r = m;
         } else {
-            edge.b * center + edge.c
-        };
-        ax + ey
-    };
-    if coeff > 0.0 {
-        let (mut l, mut r) = (lo, hi);
-        while l < r {
-            let m = l + (r - l) / 2;
-            if eval(m) >= th {
-                r = m;
-            } else {
-                l = m + 1;
-            }
+            l = m + 1;
         }
-        Some((l, hi))
-    } else {
-        let (mut l, mut r) = (lo, hi);
-        while l < r {
-            let m = l + (r - l) / 2;
-            if eval(m) >= th {
-                l = m + 1;
-            } else {
-                r = m;
-            }
-        }
-        Some((lo, l))
     }
+    Some(if positive { (l, hi) } else { (lo, l) })
 }
 
 /// Exact covered integer pixel bounds `[x0, y0, x1, y1)` of the two triangles' union,

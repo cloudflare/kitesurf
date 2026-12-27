@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use core::ops::Range;
 
 impl Default for HizState {
     fn default() -> Self {
@@ -73,6 +74,159 @@ pub(super) fn quad_row_mask(py0: i32, tile_y: i32, qm: u32) -> u32 {
     let m0 = 0u32.wrapping_sub(u32::from(qm & 0b0011 != 0));
     let m1 = 0u32.wrapping_sub(u32::from(qm & 0b1100 != 0));
     (b0 & m0) | (b1 & m1)
+}
+
+/// Row layout of one cached 32x32 tile plane against its target plane.
+#[derive(Clone, Copy)]
+pub(super) struct RowGeom {
+    cache_stride: usize,
+    plane_stride: usize,
+    plane_x: usize,
+    copy: usize,
+}
+
+impl RowGeom {
+    /// Element offset of tile-local row `r` inside the cached tile.
+    #[inline(always)]
+    fn cache_off(self, r: usize) -> usize {
+        r * self.cache_stride
+    }
+
+    /// Element offset of tile-local row `r` inside the target plane, when it addresses.
+    #[inline(always)]
+    fn plane_off(self, tile_y: usize, r: usize) -> Option<usize> {
+        let row = tile_y.checked_add(r)?;
+        row.checked_mul(self.plane_stride)?
+            .checked_add(self.plane_x)
+    }
+}
+
+/// Clamped pixel width of `tile` in `target`, the target row width, and the 32x32 grid
+/// cell when the tile is grid aligned and inside the target.
+pub(super) fn tile_geometry(
+    target: &RenderTarget,
+    tile: Rect,
+) -> (usize, usize, Option<(usize, usize)>) {
+    let tw = (target.width as i32 - tile.x).clamp(0, TILE_SIZE) as usize;
+    let aligned = tile.x >= 0
+        && tile.y >= 0
+        && (tile.x & (TILE_SIZE - 1)) == 0
+        && (tile.y & (TILE_SIZE - 1)) == 0;
+    let cell = if aligned {
+        Some(((tile.x / TILE_SIZE) as usize, (tile.y / TILE_SIZE) as usize))
+    } else {
+        None
+    };
+    (tw, target.width as usize, cell)
+}
+
+/// Element column of the tile's left edge in a target plane row; a tile left of the
+/// plane gets `usize::MAX` so every row lookup misses instead of wrapping.
+#[inline(always)]
+fn plane_x(tile_x: i32, per_px: usize) -> usize {
+    if tile_x < 0 {
+        return usize::MAX;
+    }
+    (tile_x as usize).saturating_mul(per_px)
+}
+
+/// Byte layout of the cached RGBA8 tile rows against the target's color0 plane.
+#[inline(always)]
+pub(super) fn color_geom(tile: Rect, width: usize, tw: usize) -> RowGeom {
+    RowGeom {
+        cache_stride: TILE_COLOR_ROW_BYTES,
+        plane_stride: width * 4,
+        plane_x: plane_x(tile.x, 4),
+        copy: tw * 4,
+    }
+}
+
+/// Element layout of the cached depth or stencil tile rows against the target plane.
+#[inline(always)]
+pub(super) fn scalar_geom(tile: Rect, width: usize, tw: usize) -> RowGeom {
+    RowGeom {
+        cache_stride: TILE_STRIDE,
+        plane_stride: width,
+        plane_x: plane_x(tile.x, 1),
+        copy: tw,
+    }
+}
+
+/// Fills one cached row `r` with `value`; a row outside the cache is skipped.
+#[inline(always)]
+pub(super) fn fill_row<T: Copy>(dst: &mut [T], geom: RowGeom, r: usize, value: T) {
+    let d = geom.cache_off(r);
+    if let Some(row) = dst.get_mut(d..d + geom.copy) {
+        row.fill(value);
+    }
+}
+
+/// Fills the tile-local `rows` of one cached plane, in one span when rows are full width.
+pub(super) fn fill_rows<T: Copy>(dst: &mut [T], geom: RowGeom, rows: Range<usize>, value: T) {
+    if geom.copy == geom.cache_stride {
+        let start = rows.start * geom.cache_stride;
+        let end = rows.end * geom.cache_stride;
+        if let Some(span) = dst.get_mut(start..end) {
+            span.fill(value);
+            return;
+        }
+    }
+    for r in rows {
+        fill_row(dst, geom, r, value);
+    }
+}
+
+/// Copies one cached row `r` from the target plane; a missing row or source is skipped.
+#[inline(always)]
+pub(super) fn copy_row<T: Copy>(dst: &mut [T], src: &[T], geom: RowGeom, tile_y: usize, r: usize) {
+    let d = geom.cache_off(r);
+    let Some(s) = geom.plane_off(tile_y, r) else {
+        return;
+    };
+    let (Some(row), Some(src_row)) = (dst.get_mut(d..d + geom.copy), src.get(s..s + geom.copy))
+    else {
+        return;
+    };
+    row.copy_from_slice(src_row);
+}
+
+/// Copies the tile-local `rows` of one cached plane from the target plane.
+pub(super) fn copy_rows<T: Copy>(
+    dst: &mut [T],
+    src: &[T],
+    geom: RowGeom,
+    tile_y: usize,
+    rows: Range<usize>,
+) {
+    for r in rows {
+        copy_row(dst, src, geom, tile_y, r);
+    }
+}
+
+/// Copies the cached rows in `bits` into the target plane, returning the rows stored.
+pub(super) fn store_rows<T: Copy>(
+    src: &[T],
+    dst: &mut [T],
+    geom: RowGeom,
+    tile_y: usize,
+    mut bits: u32,
+) -> usize {
+    let mut stored = 0usize;
+    while bits != 0 {
+        let r = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        let s = geom.cache_off(r);
+        let Some(d) = geom.plane_off(tile_y, r) else {
+            continue;
+        };
+        let (Some(row), Some(dst_row)) = (src.get(s..s + geom.copy), dst.get_mut(d..d + geom.copy))
+        else {
+            continue;
+        };
+        dst_row.copy_from_slice(row);
+        stored += 1;
+    }
+    stored
 }
 
 /// One lane of a quad vector, selected without a dynamically indexed array.
@@ -258,23 +412,27 @@ pub(super) fn color_mask_keep(mask: [bool; 4]) -> u32 {
     ])
 }
 
+/// Writes one packed RGBA8 pixel through a precomputed keep byte mask.
+#[inline(always)]
+fn write_packed_px(px: &mut [u8; 4], word: u32, keep: u32) {
+    let dst = u32::from_le_bytes(*px);
+    *px = ((dst & keep) | (word & !keep)).to_le_bytes();
+}
+
 /// Branchless masked write of one RGBA8 pixel into the tile cache.
 #[inline(always)]
 pub(super) fn cache_write_rgba(cache: &mut TileCache, idx: usize, rgba: [f32; 4], mask: [bool; 4]) {
     cache.mark_color(idx);
-    let px = &mut cache.color[idx & TILE_MASK];
-    let src = u32::from_le_bytes(pack_u8x4(rgba));
     let keep = color_mask_keep(mask);
-    let dst = u32::from_le_bytes(*px);
-    *px = ((dst & keep) | (src & !keep)).to_le_bytes();
+    let px = &mut cache.color[idx & TILE_MASK];
+    write_packed_px(px, u32::from_le_bytes(pack_u8x4(rgba)), keep);
 }
 
 /// Writes one pre-packed RGBA8 pixel through a precomputed byte mask into the tile cache.
 #[inline(always)]
 pub(super) fn cache_write_packed_masked(cache: &mut TileCache, idx: usize, word: u32, keep: u32) {
     let px = &mut cache.color[idx & TILE_MASK];
-    let dst = u32::from_le_bytes(*px);
-    *px = ((dst & keep) | (word & !keep)).to_le_bytes();
+    write_packed_px(px, word, keep);
 }
 
 /// Writes one packed RGBA8 pixel through a precomputed keep mask into a byte plane.
@@ -343,25 +501,12 @@ pub(super) fn flush_frag_depth_target_quad_general<const LEQUAL: bool>(
     let idxs = [i0, i1, i2, i3];
     if write_depth {
         let zf = z.to_f32s();
-        if pass == 0xF {
-            if let Some(dst) = depth_buf.get_mut(i0..i0 + 2) {
-                dst.copy_from_slice(&zf[0..2]);
-            } else {
-                depth_buf[i0] = zf[0];
-                depth_buf[i1] = zf[1];
-            }
-            if let Some(dst) = depth_buf.get_mut(i2..i2 + 2) {
-                dst.copy_from_slice(&zf[2..4]);
-            } else {
-                depth_buf[i2] = zf[2];
-                depth_buf[i3] = zf[3];
-            }
-        } else {
-            let mut dm = pass;
-            while dm != 0 {
-                let li = dm.trailing_zeros() as usize;
-                dm &= dm - 1;
-                depth_buf[idxs[li & 3]] = zf[li & 3];
+        let mut dm = pass;
+        while dm != 0 {
+            let li = dm.trailing_zeros() as usize;
+            dm &= dm - 1;
+            if let Some(slot) = depth_buf.get_mut(idxs[li & 3]) {
+                *slot = zf[li & 3];
             }
         }
     }
@@ -372,106 +517,14 @@ pub(super) fn flush_frag_depth_target_quad_general<const LEQUAL: bool>(
         batch.outs[0][3].0[ql],
         alpha_or,
     );
-    if full_mask {
-        if pass == 0xF {
-            let top = (u64::from(w[1]) << 32) | u64::from(w[0]);
-            let bot = (u64::from(w[3]) << 32) | u64::from(w[2]);
-            let base0 = i0 * 4;
-            if let Some(dst) = bytes.get_mut(base0..base0 + 8) {
-                dst.copy_from_slice(&top.to_le_bytes());
-            } else {
-                for li in 0..2 {
-                    let base = idxs[li] * 4;
-                    if let Some(dst) = bytes.get_mut(base..base + 4) {
-                        dst.copy_from_slice(&w[li].to_le_bytes());
-                    }
-                }
-            }
-            let base2 = i2 * 4;
-            if let Some(dst) = bytes.get_mut(base2..base2 + 8) {
-                dst.copy_from_slice(&bot.to_le_bytes());
-            } else {
-                for li in 2..4 {
-                    let base = idxs[li] * 4;
-                    if let Some(dst) = bytes.get_mut(base..base + 4) {
-                        dst.copy_from_slice(&w[li].to_le_bytes());
-                    }
-                }
-            }
-        } else {
-            let mut cm = pass;
-            while cm != 0 {
-                let li = cm.trailing_zeros() as usize;
-                cm &= cm - 1;
-                let base = idxs[li & 3] * 4;
-                if let Some(dst) = bytes.get_mut(base..base + 4) {
-                    dst.copy_from_slice(&w[li & 3].to_le_bytes());
-                }
-            }
-        }
-    } else {
-        let mut cm = pass;
-        while cm != 0 {
-            let li = cm.trailing_zeros() as usize;
-            cm &= cm - 1;
-            let px_word = w[li & 3].to_le_bytes();
-            write_rgba8_px_masked(bytes, idxs[li & 3], px_word, keep);
-        }
+    // A full mask keeps no channel, so both branches write the whole pixel word.
+    let keep = if full_mask { 0 } else { keep };
+    let mut cm = pass;
+    while cm != 0 {
+        let li = cm.trailing_zeros() as usize;
+        cm &= cm - 1;
+        write_rgba8_px_masked(bytes, idxs[li & 3], w[li & 3].to_le_bytes(), keep);
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn frag_depth_target_general_less(
-    batch: &Batch,
-    alive_bits: u32,
-    q: usize,
-    depth_buf: &mut [f32],
-    bytes: &mut [u8],
-    width: usize,
-    write_depth: bool,
-    full_mask: bool,
-    keep: u32,
-    alpha_or: u32,
-) {
-    flush_frag_depth_target_quad_general::<false>(
-        batch,
-        alive_bits,
-        q,
-        depth_buf,
-        bytes,
-        width,
-        write_depth,
-        full_mask,
-        keep,
-        alpha_or,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn frag_depth_target_general_lequal(
-    batch: &Batch,
-    alive_bits: u32,
-    q: usize,
-    depth_buf: &mut [f32],
-    bytes: &mut [u8],
-    width: usize,
-    write_depth: bool,
-    full_mask: bool,
-    keep: u32,
-    alpha_or: u32,
-) {
-    flush_frag_depth_target_quad_general::<true>(
-        batch,
-        alive_bits,
-        q,
-        depth_buf,
-        bytes,
-        width,
-        write_depth,
-        full_mask,
-        keep,
-        alpha_or,
-    );
 }
 
 pub(super) type FragDepthGeneralFn = for<'a, 'b, 'c> fn(
@@ -489,8 +542,8 @@ pub(super) type FragDepthGeneralFn = for<'a, 'b, 'c> fn(
 
 /// `0` = `LESS`, `1` = `LEQUAL` partial-quad fallback.
 pub(super) const FRAG_DEPTH_GENERAL: [FragDepthGeneralFn; 2] = [
-    frag_depth_target_general_less,
-    frag_depth_target_general_lequal,
+    flush_frag_depth_target_quad_general::<false>,
+    flush_frag_depth_target_quad_general::<true>,
 ];
 
 /// Cold cached blend commit: builds the scalar RGBA arrays out of the caller's frame.
@@ -512,27 +565,6 @@ pub(super) fn cache_blend_pixel(
     cache_write_rgba(cache, idx, out, mask);
 }
 
-/// Cold masked cached color commit: writes one packed pixel through a precomputed mask.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn cache_write_masked(
-    cache: &mut TileCache,
-    idx: usize,
-    r: f32,
-    g: f32,
-    b: f32,
-    a: f32,
-    keep: u32,
-    alpha_or: u32,
-) {
-    let src = u32::from_le_bytes(pack_u8x4_scalar(r, g, b, a)) | alpha_or;
-    let idx = idx & TILE_MASK;
-    cache.dirty_color |= row_mask(idx);
-    let px = &mut cache.color[idx];
-    let dst = u32::from_le_bytes(*px);
-    *px = ((dst & keep) | (src & !keep)).to_le_bytes();
-}
-
 /// Tile-cache variant of `write_pixel`; the cache only holds draw buffer 0.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -548,25 +580,17 @@ pub(super) fn write_pixel_cache(
     a: f32,
     color_count: usize,
 ) {
-    cache_commit_planes(ctx, cache, idx, depth, front);
-    if color_count == 0 || ctx.state.draw_buffers[0] != Some(0) {
-        return;
-    }
-    if ctx.state.blend.enabled {
-        cache_blend_pixel(ctx, cache, idx, r, g, b, a);
-    } else if ctx.state.color_mask == [true; 4] {
-        let mut px = pack_u8x4_scalar(r, g, b, a);
-        if ctx.force_opaque_alpha {
-            px[3] = 255;
-        }
-        cache.color[idx & TILE_MASK] = px;
-        cache.mark_color(idx);
-    } else {
-        let force = ctx.force_opaque_alpha;
-        let keep = color_mask_keep(force_alpha_mask(ctx.state.color_mask, force));
-        let alpha_or = if force { 0xFF00_0000 } else { 0 };
-        cache_write_masked(cache, idx, r, g, b, a, keep, alpha_or);
-    }
+    let packed = force_alpha_packed(pack_u8x4_scalar(r, g, b, a), ctx.force_opaque_alpha);
+    write_pixel_cache_fast(
+        ctx,
+        cache,
+        idx,
+        depth,
+        front,
+        [r, g, b, a],
+        packed,
+        color_count,
+    );
 }
 
 /// Path B commit: writes pre-packed bytes when blending and masking are inactive.
@@ -590,11 +614,7 @@ pub(super) fn write_pixel_cache_fast(
         cache.color[idx & TILE_MASK] = packed;
         cache.mark_color(idx);
     } else {
-        let force = ctx.force_opaque_alpha;
-        let dst = cache_read_rgba(cache, idx);
-        let out = force_alpha(blend_rgba(color, dst, &ctx.state.blend), force);
-        let mask = force_alpha_mask(ctx.state.color_mask, force);
-        cache_write_rgba(cache, idx, out, mask);
+        cache_blend_pixel(ctx, cache, idx, color[0], color[1], color[2], color[3]);
     }
 }
 
@@ -605,78 +625,34 @@ pub(super) fn load_color_rows(
     tile: Rect,
     mut missing: u32,
 ) -> usize {
-    let tw = (target.width as i32 - tile.x).clamp(0, TILE_SIZE) as usize;
-    let width = target.width as usize;
+    let (tw, width, cell) = tile_geometry(target, tile);
+    let geom = color_geom(tile, width, tw);
+    let tile_y = usize::try_from(tile.y).unwrap_or(usize::MAX);
     // Only a tile aligned to the 32x32 grid maps to one clean bit; any offset stays a load.
-    let grid_aligned = (tile.x & (TILE_SIZE - 1)) == 0 && (tile.y & (TILE_SIZE - 1)) == 0;
-    let gx = (tile.x / TILE_SIZE) as usize;
-    let gy = (tile.y / TILE_SIZE) as usize;
-    let clean = grid_aligned && target.is_color0_tile_clean(gx, gy);
+    let clean = cell.is_some_and(|(gx, gy)| target.is_color0_tile_clean(gx, gy));
     let clear = if clean {
         target.clear_color0_val()
     } else {
         [0; 4]
     };
     let plane = match target.colors[0].as_ref() {
-        Some(ColorPlane::Rgba8(plane)) if !clean => Some(plane),
+        Some(ColorPlane::Rgba8(plane)) if !clean => Some(plane.as_bytes()),
         _ => None,
     };
     let mut loaded = 0usize;
-    if clean {
-        while missing != 0 {
-            let r = missing.trailing_zeros() as usize;
-            missing &= missing - 1;
-            let dst = r * TILE_STRIDE;
-            if let Some(row) = cache.color.get_mut(dst..dst + tw) {
-                row.fill(clear);
+    while missing != 0 {
+        let r = missing.trailing_zeros() as usize;
+        missing &= missing - 1;
+        match plane {
+            Some(src) => copy_row(cache.color.as_flattened_mut(), src, geom, tile_y, r),
+            None if clean => {
+                let px = scalar_geom(tile, width, tw);
+                fill_row(cache.color.as_mut_slice(), px, r, clear)
             }
-            cache.loaded_color |= 1u32 << r;
-            loaded += 1;
+            None => {}
         }
-    } else if let Some(plane) = plane {
-        if tile.x >= 0 && tw == TILE_STRIDE {
-            let row_bytes = width * 4;
-            let x_byte = tile.x as usize * 4;
-            while missing != 0 {
-                let r = missing.trailing_zeros() as usize;
-                missing &= missing - 1;
-                let dst = r * TILE_COLOR_ROW_BYTES;
-                let src = (tile.y as usize + r) * row_bytes + x_byte;
-                if let (Some(dst_row), Some(src_row)) = (
-                    cache
-                        .color
-                        .as_flattened_mut()
-                        .get_mut(dst..dst + TILE_COLOR_ROW_BYTES),
-                    plane.get(src..src + TILE_COLOR_ROW_BYTES),
-                ) {
-                    dst_row.copy_from_slice(src_row);
-                }
-                cache.loaded_color |= 1u32 << r;
-                loaded += 1;
-            }
-        } else {
-            while missing != 0 {
-                let r = missing.trailing_zeros() as usize;
-                missing &= missing - 1;
-                let dst = r * TILE_STRIDE;
-                let src = ((tile.y as usize + r) * width + tile.x as usize) * 4;
-                if let (Some(row), Some(src_row)) = (
-                    cache.color.get_mut(dst..dst + tw),
-                    plane.get(src..src + tw * 4),
-                ) {
-                    row.as_flattened_mut().copy_from_slice(src_row);
-                }
-                cache.loaded_color |= 1u32 << r;
-                loaded += 1;
-            }
-        }
-    } else {
-        while missing != 0 {
-            let r = missing.trailing_zeros() as usize;
-            missing &= missing - 1;
-            cache.loaded_color |= 1u32 << r;
-            loaded += 1;
-        }
+        cache.loaded_color |= 1u32 << r;
+        loaded += 1;
     }
     loaded
 }
@@ -693,64 +669,30 @@ pub(super) fn load_tile(
     bin_len: usize,
     persistent: bool,
 ) {
-    let tw = (target.width as i32 - tile.x).clamp(0, TILE_SIZE) as usize;
-    let width = target.width as usize;
+    let (tw, width, cell) = tile_geometry(target, tile);
     let plan = ctx.cache;
+    let tile_y = usize::try_from(tile.y).unwrap_or(usize::MAX);
     // Clamp the touched rows to the tile; `get` below then skips a row instead of trapping.
-    let rows = row_min.clamp(0, TILE_SIZE) as usize..row_max.clamp(0, TILE_SIZE) as usize;
-    let (row_lo, row_hi) = (rows.start, rows.end);
-    // Only a tile aligned to the 32x32 grid maps to one clean bit; any offset stays a load.
-    let grid_aligned = (tile.x & (TILE_SIZE - 1)) == 0 && (tile.y & (TILE_SIZE - 1)) == 0;
-    let gx = (tile.x / TILE_SIZE) as usize;
-    let gy = (tile.y / TILE_SIZE) as usize;
+    let row_lo = row_min.clamp(0, TILE_SIZE) as usize;
+    let row_hi = row_max.clamp(0, TILE_SIZE) as usize;
+    let rows = row_lo..row_hi;
     cache.loaded_color = 0;
     if plan.color && !plan.depth_load {
-        if grid_aligned && target.is_color0_tile_clean(gx, gy) {
-            let value = target.clear_color0_val();
-            if tw == TILE_STRIDE {
-                let start = row_lo * TILE_STRIDE;
-                let end = row_hi * TILE_STRIDE;
-                if let Some(span) = cache.color.get_mut(start..end) {
-                    span.fill(value);
-                }
-            } else {
-                for r in rows.clone() {
-                    let dst = r * TILE_STRIDE;
-                    if let Some(row) = cache.color.get_mut(dst..dst + tw) {
-                        row.fill(value);
-                    }
-                }
-            }
+        let clean = cell.is_some_and(|(gx, gy)| target.is_color0_tile_clean(gx, gy));
+        if clean {
+            let clear = target.clear_color0_val();
+            let px = scalar_geom(tile, width, tw);
+            fill_rows(cache.color.as_mut_slice(), px, rows.clone(), clear);
         } else if let Some(ColorPlane::Rgba8(plane)) = target.colors[0].as_ref() {
-            if tile.x >= 0 && tw == TILE_STRIDE {
-                let row_bytes = width * 4;
-                let x_byte = tile.x as usize * 4;
-                let start = row_lo * TILE_COLOR_ROW_BYTES;
-                let end = row_hi * TILE_COLOR_ROW_BYTES;
-                if let Some(dst_rows) = cache.color.as_flattened_mut().get_mut(start..end) {
-                    for (i, dst_row) in dst_rows.chunks_exact_mut(TILE_COLOR_ROW_BYTES).enumerate()
-                    {
-                        let r = row_lo + i;
-                        let src = (tile.y as usize + r) * row_bytes + x_byte;
-                        if let Some(src_row) = plane.get(src..src + TILE_COLOR_ROW_BYTES) {
-                            dst_row.copy_from_slice(src_row);
-                        }
-                    }
-                }
-            } else {
-                for r in rows.clone() {
-                    let src = ((tile.y as usize + r) * width + tile.x as usize) * 4;
-                    let dst = r * TILE_STRIDE;
-                    // A valid tile always fits, so the row copy is unchanged; `get` avoids a trap.
-                    let (Some(row), Some(src_row)) = (
-                        cache.color.get_mut(dst..dst + tw),
-                        plane.get(src..src + tw * 4),
-                    ) else {
-                        continue;
-                    };
-                    row.as_flattened_mut().copy_from_slice(src_row);
-                }
-            }
+            let geom = color_geom(tile, width, tw);
+            let src = plane.as_bytes();
+            copy_rows(
+                cache.color.as_flattened_mut(),
+                src,
+                geom,
+                tile_y,
+                rows.clone(),
+            );
         }
         cache.loaded_color = u32::MAX;
     }
@@ -760,63 +702,28 @@ pub(super) fn load_tile(
             ctx.state.depth.func,
             CompareFunc::Less | CompareFunc::Lequal
         );
-        let clean_aligned = grid_aligned && target.is_depth_tile_clean(gx, gy);
+        let clean = cell.is_some_and(|(gx, gy)| target.is_depth_tile_clean(gx, gy));
         // A deferred plane holds stale bytes outside its still-clean tiles, so a tile that
         // will be read or stored first gets its clear value back in the backing plane.
-        if target.is_depth_deferred() && (plan.depth_store || !clean_aligned) {
+        if target.is_depth_deferred() && (plan.depth_store || !clean) {
             target.materialize_depth_rect(tile);
         }
-        if clean_aligned {
+        let geom = scalar_geom(tile, width, tw);
+        if clean {
             let value = target.clear_depth_val();
-            if tw == TILE_STRIDE {
-                let start = row_lo * TILE_STRIDE;
-                let end = row_hi * TILE_STRIDE;
-                if let Some(span) = cache.depth.get_mut(start..end) {
-                    span.fill(value);
-                }
-            } else {
-                for r in rows.clone() {
-                    let dst = r * TILE_STRIDE;
-                    if let Some(row) = cache.depth.get_mut(dst..dst + tw) {
-                        row.fill(value);
-                    }
-                }
-            }
+            fill_rows(&mut cache.depth, geom, rows.clone(), value);
             // Every scanned row of a clean tile holds `value`, so the bound is exact.
             cache.hiz_max.fill(value);
             cache.hiz_valid = depth_func_ok;
             cache.hiz_full = depth_func_ok;
             cache.depth_clean = true;
-        } else if let Some(plane) = target.depth.as_ref() {
+        } else if let Some(plane) = target.depth.as_deref().map(Vec::as_slice) {
             cache.depth_clean = false;
-            if tile.x >= 0 && tw == TILE_STRIDE {
-                let start = row_lo * TILE_STRIDE;
-                let end = row_hi * TILE_STRIDE;
-                if let Some(dst_rows) = cache.depth.get_mut(start..end) {
-                    for (i, dst_row) in dst_rows.chunks_exact_mut(TILE_STRIDE).enumerate() {
-                        let r = row_lo + i;
-                        let src = (tile.y as usize + r) * width + tile.x as usize;
-                        if let Some(src_row) = plane.get(src..src + TILE_STRIDE) {
-                            dst_row.copy_from_slice(src_row);
-                        }
-                    }
-                }
-            } else {
-                for r in rows.clone() {
-                    let src = (tile.y as usize + r) * width + tile.x as usize;
-                    let dst = r * TILE_STRIDE;
-                    let (Some(row), Some(src_row)) =
-                        (cache.depth.get_mut(dst..dst + tw), plane.get(src..src + tw))
-                    else {
-                        continue;
-                    };
-                    row.copy_from_slice(src_row);
-                }
-            }
+            copy_rows(&mut cache.depth, plane, geom, tile_y, rows.clone());
             // A persisted whole-tile bound replaces the 1 KB scan; otherwise only a busy bin
             // pays for it, and only block-aligned rows make the scan whole-tile valid.
-            let persisted = if persistent && grid_aligned {
-                target.tile_hiz_max(gx, gy)
+            let persisted = if persistent {
+                cell.and_then(|(gx, gy)| target.tile_hiz_max(gx, gy))
             } else {
                 None
             };
@@ -839,52 +746,16 @@ pub(super) fn load_tile(
         }
     }
     if plan.stencil_load {
-        let clean_aligned = grid_aligned && target.is_stencil_tile_clean(gx, gy);
-        if target.is_stencil_deferred() && (plan.stencil_store || !clean_aligned) {
+        let clean = cell.is_some_and(|(gx, gy)| target.is_stencil_tile_clean(gx, gy));
+        if target.is_stencil_deferred() && (plan.stencil_store || !clean) {
             target.materialize_stencil_rect(tile);
         }
-        if clean_aligned {
+        let geom = scalar_geom(tile, width, tw);
+        if clean {
             let value = target.clear_stencil_val();
-            if tw == TILE_STRIDE {
-                let start = row_lo * TILE_STRIDE;
-                let end = row_hi * TILE_STRIDE;
-                if let Some(span) = cache.stencil.get_mut(start..end) {
-                    span.fill(value);
-                }
-            } else {
-                for r in rows {
-                    let dst = r * TILE_STRIDE;
-                    if let Some(row) = cache.stencil.get_mut(dst..dst + tw) {
-                        row.fill(value);
-                    }
-                }
-            }
-        } else if let Some(plane) = target.stencil.as_ref() {
-            if tile.x >= 0 && tw == TILE_STRIDE {
-                let start = row_lo * TILE_STRIDE;
-                let end = row_hi * TILE_STRIDE;
-                if let Some(dst_rows) = cache.stencil.get_mut(start..end) {
-                    for (i, dst_row) in dst_rows.chunks_exact_mut(TILE_STRIDE).enumerate() {
-                        let r = row_lo + i;
-                        let src = (tile.y as usize + r) * width + tile.x as usize;
-                        if let Some(src_row) = plane.get(src..src + TILE_STRIDE) {
-                            dst_row.copy_from_slice(src_row);
-                        }
-                    }
-                }
-            } else {
-                for r in rows {
-                    let src = (tile.y as usize + r) * width + tile.x as usize;
-                    let dst = r * TILE_STRIDE;
-                    let (Some(row), Some(src_row)) = (
-                        cache.stencil.get_mut(dst..dst + tw),
-                        plane.get(src..src + tw),
-                    ) else {
-                        continue;
-                    };
-                    row.copy_from_slice(src_row);
-                }
-            }
+            fill_rows(&mut cache.stencil, geom, rows, value);
+        } else if let Some(plane) = target.stencil.as_deref() {
+            copy_rows(&mut cache.stencil, plane, geom, tile_y, rows);
         }
     }
 }
@@ -999,40 +870,96 @@ mod tests {
         target
     }
 
-    fn check_color_rows(
+    /// Tile-aligned 32x32 rect at `(x, y)`.
+    const fn tile(x: i32, y: i32) -> Rect {
+        Rect {
+            x,
+            y,
+            w: TILE_SIZE,
+            h: TILE_SIZE,
+        }
+    }
+
+    /// Tiles of a 67x65 target: a clipped edge, an off-grid origin, and a half-width row.
+    const PARTIAL_TILES: [Rect; 3] = [tile(64, 32), tile(3, 7), tile(32, 16)];
+
+    /// Bit-per-row mask of the tile-local rows `[lo, hi)`.
+    fn row_bits(lo: usize, hi: usize) -> u32 {
+        (((1u64 << hi) - (1u64 << lo)) & 0xFFFF_FFFF) as u32
+    }
+
+    /// Cached color pixels of `tile`: loaded rows inside `tw` hold `want`, the rest the
+    /// `0xEE` sentinel.
+    fn check_color_px(
         cache: &TileCache,
-        plane: &[u8],
-        width: usize,
         tile: Rect,
-        row_min: usize,
-        row_max: usize,
         tw: usize,
+        mask: u32,
+        want: impl Fn(usize, usize) -> [u8; 4],
     ) {
         for r in 0..TILE_STRIDE {
             let dst = r * TILE_STRIDE;
-            if r >= row_min && r < row_max {
-                let src = ((tile.y as usize + r) * width + tile.x as usize) * 4;
-                for c in 0..tw {
-                    assert_eq!(
-                        cache.color[dst + c],
-                        [
-                            plane[src + c * 4],
-                            plane[src + c * 4 + 1],
-                            plane[src + c * 4 + 2],
-                            plane[src + c * 4 + 3],
-                        ],
-                        "color mismatch tile={tile:?} row={r} col={c}"
-                    );
-                }
-                for c in tw..TILE_STRIDE {
-                    assert_eq!(cache.color[dst + c], [0xEE; 4]);
-                }
-            } else {
-                for c in 0..TILE_STRIDE {
-                    assert_eq!(cache.color[dst + c], [0xEE; 4]);
-                }
+            let loaded = mask & (1u32 << r) != 0;
+            for c in 0..TILE_STRIDE {
+                let expect = if loaded && c < tw {
+                    want(r, c)
+                } else {
+                    [0xEE; 4]
+                };
+                assert_eq!(cache.color[dst + c], expect, "tile={tile:?} r={r} c={c}");
             }
         }
+    }
+
+    /// Cached depth and stencil pixels of `tile`: loaded rows inside `tw` hold `want`, the
+    /// rest the `-7.0` / `0xCC` sentinels.
+    fn check_depth_stencil_px(
+        cache: &TileCache,
+        tile: Rect,
+        tw: usize,
+        mask: u32,
+        want: impl Fn(usize, usize) -> (f32, u8),
+    ) {
+        for r in 0..TILE_STRIDE {
+            let dst = r * TILE_STRIDE;
+            let loaded = mask & (1u32 << r) != 0;
+            for c in 0..TILE_STRIDE {
+                let (depth, stencil) = if loaded && c < tw {
+                    want(r, c)
+                } else {
+                    (-7.0, 0xCC)
+                };
+                assert_eq!(
+                    cache.depth[dst + c].to_bits(),
+                    depth.to_bits(),
+                    "depth tile={tile:?} r={r} c={c}"
+                );
+                assert_eq!(
+                    cache.stencil[dst + c],
+                    stencil,
+                    "stencil {tile:?} r={r} c={c}"
+                );
+            }
+        }
+    }
+
+    /// RGBA8 pixel of the color plane at tile-local `(r, c)`.
+    fn plane_px(plane: &[u8], width: usize, tile: Rect, r: usize, c: usize) -> [u8; 4] {
+        let at = ((tile.y as usize + r) * width + tile.x as usize + c) * 4;
+        [plane[at], plane[at + 1], plane[at + 2], plane[at + 3]]
+    }
+
+    /// Depth and stencil plane values at tile-local `(r, c)`.
+    fn plane_z_s(
+        depth: &[f32],
+        stencil: &[u8],
+        width: usize,
+        tile: Rect,
+        r: usize,
+        c: usize,
+    ) -> (f32, u8) {
+        let at = (tile.y as usize + r) * width + tile.x as usize + c;
+        (depth[at], stencil[at])
     }
 
     #[test]
@@ -1044,36 +971,11 @@ mod tests {
             _ => panic!("missing rgba8 plane"),
         };
         let tiles = [
-            Rect {
-                x: 0,
-                y: 0,
-                w: 32,
-                h: 32,
-            },
-            Rect {
-                x: 32,
-                y: 0,
-                w: 32,
-                h: 32,
-            },
-            Rect {
-                x: 64,
-                y: 32,
-                w: 32,
-                h: 32,
-            },
-            Rect {
-                x: 3,
-                y: 7,
-                w: 32,
-                h: 32,
-            },
-            Rect {
-                x: 32,
-                y: 16,
-                w: 32,
-                h: 32,
-            },
+            tile(0, 0),
+            tile(32, 0),
+            tile(64, 32),
+            tile(3, 7),
+            tile(32, 16),
         ];
         let masks = [u32::MAX, 0b101, (1u32 << 5) | (1 << 31), 1u32 << 17];
         for tile in tiles {
@@ -1083,77 +985,21 @@ mod tests {
                 let got = load_color_rows(&mut cache, &target, tile, mask);
                 assert_eq!(got, mask.count_ones() as usize);
                 assert_eq!(cache.loaded_color, mask);
-                for r in 0..TILE_SIZE as usize {
-                    let dst = r * TILE_STRIDE;
-                    if mask & (1u32 << r) != 0 {
-                        let src = ((tile.y as usize + r) * width as usize + tile.x as usize) * 4;
-                        for c in 0..tw {
-                            assert_eq!(
-                                cache.color[dst + c],
-                                [
-                                    plane[src + c * 4],
-                                    plane[src + c * 4 + 1],
-                                    plane[src + c * 4 + 2],
-                                    plane[src + c * 4 + 3],
-                                ],
-                                "tile={tile:?} row={r} col={c}"
-                            );
-                        }
-                        for c in tw..TILE_STRIDE {
-                            assert_eq!(cache.color[dst + c], [0xEE; 4]);
-                        }
-                    } else {
-                        for c in 0..TILE_STRIDE {
-                            assert_eq!(cache.color[dst + c], [0xEE; 4]);
-                        }
-                    }
-                }
+                let want = |r, c| plane_px(plane.as_slice(), width as usize, tile, r, c);
+                check_color_px(&cache, tile, tw, mask, want);
             }
         }
         let mut clean = RenderTarget::new(width, height, true, true).expect("target");
         clean.clear_color_attachment(0, [0.2, 0.4, 0.6, 1.0], [true; 4], None);
         let clear = clean.clear_color0_val();
-        for tile in [
-            Rect {
-                x: 0,
-                y: 0,
-                w: 32,
-                h: 32,
-            },
-            Rect {
-                x: 32,
-                y: 32,
-                w: 32,
-                h: 32,
-            },
-            Rect {
-                x: 64,
-                y: 32,
-                w: 32,
-                h: 32,
-            },
-        ] {
+        let mask = (1u32 << 0) | (1u32 << 2) | (1u32 << 4) | (1u32 << 31);
+        for tile in [tile(0, 0), tile(32, 32), tile(64, 32)] {
             let tw = (width as i32 - tile.x).clamp(0, TILE_SIZE) as usize;
-            let mask = (1u32 << 0) | (1u32 << 2) | (1u32 << 4) | (1u32 << 31);
             let mut cache = sentinel_cache();
             let got = load_color_rows(&mut cache, &clean, tile, mask);
             assert_eq!(got, mask.count_ones() as usize);
             assert_eq!(cache.loaded_color, mask);
-            for r in 0..TILE_SIZE as usize {
-                let dst = r * TILE_STRIDE;
-                for c in 0..TILE_STRIDE {
-                    let want = if mask & (1u32 << r) != 0 && c < tw {
-                        clear
-                    } else {
-                        [0xEE; 4]
-                    };
-                    assert_eq!(
-                        cache.color[dst + c],
-                        want,
-                        "clean tile={tile:?} row={r} col={c}"
-                    );
-                }
-            }
+            check_color_px(&cache, tile, tw, mask, |_, _| clear);
         }
     }
 
@@ -1169,54 +1015,8 @@ mod tests {
             stencil_store: false,
         };
         for (width, height, tiles) in [
-            (
-                96u32,
-                64u32,
-                &[
-                    Rect {
-                        x: 0,
-                        y: 0,
-                        w: 32,
-                        h: 32,
-                    },
-                    Rect {
-                        x: 32,
-                        y: 32,
-                        w: 32,
-                        h: 32,
-                    },
-                    Rect {
-                        x: 64,
-                        y: 0,
-                        w: 32,
-                        h: 32,
-                    },
-                ][..],
-            ),
-            (
-                67u32,
-                65u32,
-                &[
-                    Rect {
-                        x: 64,
-                        y: 32,
-                        w: 32,
-                        h: 32,
-                    },
-                    Rect {
-                        x: 3,
-                        y: 7,
-                        w: 32,
-                        h: 32,
-                    },
-                    Rect {
-                        x: 32,
-                        y: 16,
-                        w: 32,
-                        h: 32,
-                    },
-                ][..],
-            ),
+            (96u32, 64u32, &[tile(0, 0), tile(32, 32), tile(64, 0)][..]),
+            (67u32, 65u32, &PARTIAL_TILES[..]),
         ] {
             let target = dirty_target(width, height);
             let plane = match target.colors[0].as_ref() {
@@ -1241,15 +1041,9 @@ mod tests {
                         false,
                     );
                     assert_eq!(cache.loaded_color, u32::MAX);
-                    check_color_rows(
-                        &cache,
-                        &plane,
-                        width as usize,
-                        *tile,
-                        row_min as usize,
-                        row_max as usize,
-                        tw,
-                    );
+                    let mask = row_bits(row_min as usize, row_max as usize);
+                    let want = |r, c| plane_px(plane.as_slice(), width as usize, *tile, r, c);
+                    check_color_px(&cache, *tile, tw, mask, want);
                     assert!(cache.depth.iter().all(|d| *d == -7.0));
                     assert!(cache.stencil.iter().all(|s| *s == 0xCC));
                 }
@@ -1260,20 +1054,7 @@ mod tests {
         let clear = clean.clear_color0_val();
         let state = test_state(67, 65);
         let ctx = make_ctx(&program, &state, &samplers, 67, 65, plan);
-        for tile in [
-            Rect {
-                x: 0,
-                y: 0,
-                w: 32,
-                h: 32,
-            },
-            Rect {
-                x: 64,
-                y: 32,
-                w: 32,
-                h: 32,
-            },
-        ] {
+        for tile in [tile(0, 0), tile(64, 32)] {
             let tw = (67i32 - tile.x).clamp(0, TILE_SIZE) as usize;
             for (row_min, row_max) in [(0i32, 32i32), (3, 20)] {
                 let mut cache = sentinel_cache();
@@ -1281,17 +1062,8 @@ mod tests {
                     &mut cache, &mut clean, tile, &ctx, row_min, row_max, 4, false,
                 );
                 assert_eq!(cache.loaded_color, u32::MAX);
-                for r in 0..TILE_STRIDE {
-                    let dst = r * TILE_STRIDE;
-                    for c in 0..TILE_STRIDE {
-                        let want = if r >= row_min as usize && r < row_max as usize && c < tw {
-                            clear
-                        } else {
-                            [0xEE; 4]
-                        };
-                        assert_eq!(cache.color[dst + c], want, "tile={tile:?} r={r} c={c}");
-                    }
-                }
+                let mask = row_bits(row_min as usize, row_max as usize);
+                check_color_px(&cache, tile, tw, mask, |_, _| clear);
             }
         }
     }
@@ -1308,48 +1080,8 @@ mod tests {
             stencil_store: false,
         };
         for (width, height, tiles) in [
-            (
-                96u32,
-                64u32,
-                &[
-                    Rect {
-                        x: 0,
-                        y: 0,
-                        w: 32,
-                        h: 32,
-                    },
-                    Rect {
-                        x: 32,
-                        y: 32,
-                        w: 32,
-                        h: 32,
-                    },
-                ][..],
-            ),
-            (
-                67u32,
-                65u32,
-                &[
-                    Rect {
-                        x: 64,
-                        y: 32,
-                        w: 32,
-                        h: 32,
-                    },
-                    Rect {
-                        x: 3,
-                        y: 7,
-                        w: 32,
-                        h: 32,
-                    },
-                    Rect {
-                        x: 32,
-                        y: 16,
-                        w: 32,
-                        h: 32,
-                    },
-                ][..],
-            ),
+            (96u32, 64u32, &[tile(0, 0), tile(32, 32)][..]),
+            (67u32, 65u32, &PARTIAL_TILES[..]),
         ] {
             let target = dirty_target(width, height);
             let depth = target.depth.clone().expect("depth");
@@ -1380,33 +1112,9 @@ mod tests {
                         row_min % 8 == 0 && row_max % 8 == 0,
                         "tile={tile:?} rows={row_min}..{row_max}"
                     );
-                    for r in 0..TILE_STRIDE {
-                        let dst = r * TILE_STRIDE;
-                        if r >= row_min as usize && r < row_max as usize {
-                            let src = (tile.y as usize + r) * width as usize + tile.x as usize;
-                            for c in 0..tw {
-                                assert_eq!(
-                                    cache.depth[dst + c].to_bits(),
-                                    depth[src + c].to_bits(),
-                                    "depth tile={tile:?} r={r} c={c}"
-                                );
-                                assert_eq!(
-                                    cache.stencil[dst + c],
-                                    stencil[src + c],
-                                    "stencil tile={tile:?} r={r} c={c}"
-                                );
-                            }
-                            for c in tw..TILE_STRIDE {
-                                assert_eq!(cache.depth[dst + c].to_bits(), (-7.0f32).to_bits());
-                                assert_eq!(cache.stencil[dst + c], 0xCC);
-                            }
-                        } else {
-                            for c in 0..TILE_STRIDE {
-                                assert_eq!(cache.depth[dst + c].to_bits(), (-7.0f32).to_bits());
-                                assert_eq!(cache.stencil[dst + c], 0xCC);
-                            }
-                        }
-                    }
+                    let mask = row_bits(row_min as usize, row_max as usize);
+                    let want = |r, c| plane_z_s(&depth, &stencil, width as usize, *tile, r, c);
+                    check_depth_stencil_px(&cache, *tile, tw, mask, want);
                 }
             }
         }
@@ -1416,20 +1124,7 @@ mod tests {
         clean.clear_stencil(7, 0xff, None);
         let state = test_state(67, 65);
         let ctx = make_ctx(&program, &state, &samplers, 67, 65, plan);
-        for tile in [
-            Rect {
-                x: 0,
-                y: 0,
-                w: 32,
-                h: 32,
-            },
-            Rect {
-                x: 64,
-                y: 32,
-                w: 32,
-                h: 32,
-            },
-        ] {
+        for tile in [tile(0, 0), tile(64, 32)] {
             let tw = (67i32 - tile.x).clamp(0, TILE_SIZE) as usize;
             for (row_min, row_max) in [(0i32, 32i32), (3, 20)] {
                 let mut cache = sentinel_cache();
@@ -1443,33 +1138,8 @@ mod tests {
                     .hiz_max
                     .iter()
                     .all(|h| h.to_bits() == 0.75f32.to_bits()));
-                for r in 0..TILE_STRIDE {
-                    let dst = r * TILE_STRIDE;
-                    for c in 0..TILE_STRIDE {
-                        let want_depth = if r >= row_min as usize && r < row_max as usize && c < tw
-                        {
-                            0.75f32
-                        } else {
-                            -7.0
-                        };
-                        let want_stencil =
-                            if r >= row_min as usize && r < row_max as usize && c < tw {
-                                7
-                            } else {
-                                0xCC
-                            };
-                        assert_eq!(
-                            cache.depth[dst + c].to_bits(),
-                            want_depth.to_bits(),
-                            "clean depth tile={tile:?} r={r} c={c}"
-                        );
-                        assert_eq!(
-                            cache.stencil[dst + c],
-                            want_stencil,
-                            "clean stencil tile={tile:?} r={r} c={c}"
-                        );
-                    }
-                }
+                let mask = row_bits(row_min as usize, row_max as usize);
+                check_depth_stencil_px(&cache, tile, tw, mask, |_, _| (0.75f32, 7));
             }
         }
         let mut target = dirty_target(96, 64);
@@ -1483,21 +1153,7 @@ mod tests {
         };
         let ctx = make_ctx(&program, &state, &samplers, 96, 64, deferred_plan);
         let mut cache = sentinel_cache();
-        load_tile(
-            &mut cache,
-            &mut target,
-            Rect {
-                x: 0,
-                y: 0,
-                w: 32,
-                h: 32,
-            },
-            &ctx,
-            0,
-            32,
-            4,
-            false,
-        );
+        load_tile(&mut cache, &mut target, tile(0, 0), &ctx, 0, 32, 4, false);
         assert_eq!(cache.loaded_color, 0);
         assert!(cache.color.iter().all(|px| *px == [0xEE; 4]));
         assert!(!cache.depth_clean);

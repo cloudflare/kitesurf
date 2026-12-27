@@ -4,6 +4,18 @@
 
 use super::*;
 
+/// How the depth-free solid walk commits the pixels of one covered quad.
+#[derive(Clone, Copy)]
+enum SolidSink {
+    /// Packed opaque color, or `None` for a coverage-only stencil draw. A full quad is
+    /// four direct stores and a partial one takes the slow path.
+    Color(Option<[u8; 4]>),
+    /// Stencil-only replace of every covered pixel with the face reference value.
+    StencilReplace(u8),
+    /// Per-pixel stencil-tested fill, always through the slow path.
+    StencilTested,
+}
+
 impl<'a> Raster<'a> {
     /// Fast path 1: depth-free solid fill or stencil-only mask, no VM or blend.
     #[inline(never)]
@@ -16,56 +28,25 @@ impl<'a> Raster<'a> {
         {
             self.solid_path_tiles += 1;
         }
-        let x0 = tri.min[0].max(tile.x);
-        let x1 = tri.max[0].min(tile.x + tile.w);
-        let y0 = tri.min[1].max(tile.y);
-        let y1 = tri.max[1].min(tile.y + tile.h);
+        let (x0, y0, x1, y1) = tri_bounds(tri, tile);
         if x0 >= x1 || y0 >= y1 {
             return;
         }
         let stencil_on = ctx.state.stencil.enabled && ctx.has_stencil;
         let packed = ctx.fast_packed;
-        let write_color = ctx.writes_color;
         // Pure opaque solid fill of a provably interior box: fill whole rows directly.
         if let Some(px) = packed {
             if !stencil_on
                 && !ctx.needs_depth
                 && ctx.state.color_mask == [true; 4]
-                && write_color
+                && ctx.writes_color
                 && box_interior(tri, x0, y0, x1, y1)
             {
-                let lx0 = (x0 - tile.x) as usize;
-                let lx1 = (x1 - tile.x) as usize;
-                let ly0 = (y0 - tile.y) as usize;
-                let ly1 = (y1 - tile.y) as usize;
-                let tw = (self.target.width as i32 - tile.x).clamp(0, TILE_SIZE) as usize;
-                let rows = row_range_mask(ly0, ly1);
-                let full_width = lx0 == 0 && lx1 == tw;
-                if !full_width {
-                    self.ensure_color_rows(rows);
-                }
-                let Some(cache) = self.cache.as_mut() else {
-                    return;
-                };
-                if lx0 == 0 && lx1 == TILE_STRIDE && ly0 == 0 && ly1 == TILE_SIZE as usize {
-                    cache.color.fill(px);
-                } else {
-                    for y in y0..y1 {
-                        let row = (y - tile.y) as usize;
-                        let dst = row * TILE_STRIDE;
-                        if let Some(span) = cache.color.get_mut(dst + lx0..dst + lx1) {
-                            span.fill(px);
-                        }
-                    }
-                }
-                cache.dirty_color |= rows;
-                if full_width {
-                    cache.loaded_color |= rows;
-                }
+                self.fill_solid_box(tile, [x0, y0, x1, y1], px);
                 return;
             }
         }
-        if write_color {
+        if ctx.writes_color {
             let ly0 = (y0 - tile.y) as usize;
             let ly1 = (y1 - tile.y) as usize;
             self.ensure_color_rows(row_range_mask(ly0, ly1));
@@ -76,6 +57,105 @@ impl<'a> Raster<'a> {
             self.tile_tri_solid_stencil(tri, tile, x0, y0, x1, y1);
             return;
         }
+        if !ctx.writes_color {
+            return;
+        }
+        self.solid_quad_walk(tri, tile, [x0, y0, x1, y1], SolidSink::Color(packed));
+    }
+
+    /// Stencil-tested solid walk, outlined so the common fill loop above stays a leaf.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn tile_tri_solid_stencil(
+        &mut self,
+        tri: &PreparedTri,
+        tile: Rect,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+    ) {
+        let ctx = self.ctx;
+        let face = *stencil_face(ctx.state, tri.front_facing);
+        let fast_replace = !ctx.writes_color
+            && face.func == CompareFunc::Always
+            && face.zpass == StencilOp::Replace
+            && face.write_mask == 0xFF;
+        if !fast_replace {
+            self.solid_quad_walk(tri, tile, [x0, y0, x1, y1], SolidSink::StencilTested);
+            return;
+        }
+        if box_interior(tri, x0, y0, x1, y1) {
+            let Some(cache) = self.cache.as_mut() else {
+                return;
+            };
+            let lx0 = (x0 - tile.x) as usize;
+            let lx1 = (x1 - tile.x) as usize;
+            let ly0 = (y0 - tile.y) as usize;
+            let ly1 = (y1 - tile.y) as usize;
+            if lx0 == 0 && lx1 == TILE_STRIDE {
+                let start = ly0 * TILE_STRIDE;
+                let end = ly1 * TILE_STRIDE;
+                if let Some(span) = cache.stencil.get_mut(start..end) {
+                    span.fill(face.ref_val);
+                }
+            } else {
+                for y in y0..y1 {
+                    let row = (y - tile.y) as usize;
+                    let base = row * TILE_STRIDE;
+                    if let Some(span) = cache.stencil.get_mut(base + lx0..base + lx1) {
+                        span.fill(face.ref_val);
+                    }
+                }
+            }
+            cache.dirty_stencil |= row_range_mask(ly0, ly1);
+            return;
+        }
+        let sink = SolidSink::StencilReplace(face.ref_val);
+        self.solid_quad_walk(tri, tile, [x0, y0, x1, y1], sink);
+    }
+
+    /// Fills a provably interior tile-local box with one packed color, loading no rows.
+    fn fill_solid_box(&mut self, tile: Rect, b: [i32; 4], px: [u8; 4]) {
+        let [x0, y0, x1, y1] = b;
+        let lx0 = (x0 - tile.x) as usize;
+        let lx1 = (x1 - tile.x) as usize;
+        let ly0 = (y0 - tile.y) as usize;
+        let ly1 = (y1 - tile.y) as usize;
+        let tw = (self.target.width as i32 - tile.x).clamp(0, TILE_SIZE) as usize;
+        let rows = row_range_mask(ly0, ly1);
+        let full_width = lx0 == 0 && lx1 == tw;
+        if !full_width {
+            self.ensure_color_rows(rows);
+        }
+        let Some(cache) = self.cache.as_mut() else {
+            return;
+        };
+        if lx0 == 0 && lx1 == TILE_STRIDE && ly0 == 0 && ly1 == TILE_SIZE as usize {
+            cache.color.fill(px);
+        } else {
+            for y in y0..y1 {
+                let row = (y - tile.y) as usize;
+                let dst = row * TILE_STRIDE;
+                if let Some(span) = cache.color.get_mut(dst + lx0..dst + lx1) {
+                    span.fill(px);
+                }
+            }
+        }
+        cache.dirty_color |= rows;
+        if full_width {
+            cache.loaded_color |= rows;
+        }
+    }
+
+    /// Shared coverage walk of the depth-free solid paths: per-quad edge coverage clipped
+    /// to the tile-local box, then a commit chosen by `sink`.
+    fn solid_quad_walk(&mut self, tri: &PreparedTri, tile: Rect, b: [i32; 4], sink: SolidSink) {
+        let ctx = self.ctx;
+        let [x0, y0, x1, y1] = b;
+        let packed = ctx.fast_packed;
+        let write_color = ctx.writes_color;
+        let front = tri.front_facing;
         let edges = tri.edges();
         self.zless.ea = [
             Lane4::splat_f32(edges[0].a),
@@ -93,13 +173,9 @@ impl<'a> Raster<'a> {
             Lane4::splat_f32(edges[2].c),
         ];
         self.zless.eth = edge_thresholds(&edges);
-        if !write_color {
-            return;
-        }
         let Some(cache) = self.cache.as_mut() else {
             return;
         };
-        let front = tri.front_facing;
         // Sample points are half-integers, so adding 2.0 to them is exact: no edge drift.
         let x_start = x0 & !1;
         let mut qy = y0 & !1;
@@ -135,193 +211,66 @@ impl<'a> Raster<'a> {
                             cov_bits &= !0b1100;
                         }
                     }
-                    // A fully covered quad with no stencil is four identical packed stores.
-                    if cov_bits == 0xF {
-                        if let Some(packed) = packed {
-                            let idx = ((qy - tile.y) as usize * TILE_STRIDE
-                                + (qx - tile.x) as usize)
-                                & TILE_MASK;
-                            cache.color[idx] = packed;
-                            cache.color[(idx + 1) & TILE_MASK] = packed;
-                            cache.color[(idx + TILE_STRIDE) & TILE_MASK] = packed;
-                            cache.color[(idx + TILE_STRIDE + 1) & TILE_MASK] = packed;
-                            cache.mark_color_quad(idx);
-                        }
-                    } else {
-                        solid_or_stencil_quad_slow(
-                            cache,
-                            ctx.state,
-                            front,
-                            qx,
-                            qy,
-                            tile,
-                            cov_bits,
-                            packed,
-                            write_color,
-                            false,
-                            &mut self.zless,
-                        );
-                        // Rebuild the quad sample point so no vector stays live across the call.
-                        xs = quad_xs(qx + 2, &self.zless);
-                        qx += 2;
-                        continue;
-                    }
-                }
-                xs = xs.add(Lane4::splat_f32(2.0));
-                qx += 2;
-            }
-            qy += 2;
-        }
-    }
-
-    /// Stencil-tested solid walk, outlined so the common fill loop above stays a leaf.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn tile_tri_solid_stencil(
-        &mut self,
-        tri: &PreparedTri,
-        tile: Rect,
-        x0: i32,
-        y0: i32,
-        x1: i32,
-        y1: i32,
-    ) {
-        let ctx = self.ctx;
-        let packed = ctx.fast_packed;
-        let write_color = ctx.writes_color;
-        let front = tri.front_facing;
-        let face = *stencil_face(ctx.state, front);
-        let fast_replace = !write_color
-            && face.func == CompareFunc::Always
-            && face.zpass == StencilOp::Replace
-            && face.write_mask == 0xFF;
-        if fast_replace && box_interior(tri, x0, y0, x1, y1) {
-            let Some(cache) = self.cache.as_mut() else {
-                return;
-            };
-            let lx0 = (x0 - tile.x) as usize;
-            let lx1 = (x1 - tile.x) as usize;
-            let ly0 = (y0 - tile.y) as usize;
-            let ly1 = (y1 - tile.y) as usize;
-            if lx0 == 0 && lx1 == TILE_STRIDE {
-                let start = ly0 * TILE_STRIDE;
-                let end = ly1 * TILE_STRIDE;
-                if let Some(span) = cache.stencil.get_mut(start..end) {
-                    span.fill(face.ref_val);
-                }
-            } else {
-                for y in y0..y1 {
-                    let row = (y - tile.y) as usize;
-                    let base = row * TILE_STRIDE;
-                    if let Some(span) = cache.stencil.get_mut(base + lx0..base + lx1) {
-                        span.fill(face.ref_val);
-                    }
-                }
-            }
-            cache.dirty_stencil |= row_range_mask(ly0, ly1);
-            return;
-        }
-        let edges = tri.edges();
-        self.zless.ea = [
-            Lane4::splat_f32(edges[0].a),
-            Lane4::splat_f32(edges[1].a),
-            Lane4::splat_f32(edges[2].a),
-        ];
-        self.zless.eb = [
-            Lane4::splat_f32(edges[0].b),
-            Lane4::splat_f32(edges[1].b),
-            Lane4::splat_f32(edges[2].b),
-        ];
-        self.zless.ec = [
-            Lane4::splat_f32(edges[0].c),
-            Lane4::splat_f32(edges[1].c),
-            Lane4::splat_f32(edges[2].c),
-        ];
-        self.zless.eth = edge_thresholds(&edges);
-        let Some(cache) = self.cache.as_mut() else {
-            return;
-        };
-        let x_start = x0 & !1;
-        let mut qy = y0 & !1;
-        while qy < y1 {
-            let ys = quad_ys(qy, &self.zless);
-            self.zless.ey = [
-                self.zless.eb[0].mul(ys).add(self.zless.ec[0]),
-                self.zless.eb[1].mul(ys).add(self.zless.ec[1]),
-                self.zless.eb[2].mul(ys).add(self.zless.ec[2]),
-            ];
-            let mut qx = x_start;
-            let mut xs = quad_xs(qx, &self.zless);
-            while qx < x1 {
-                let e0 = xs.mul(self.zless.ea[0]).add(self.zless.ey[0]);
-                let c0v = e0.ge(self.zless.eth[0]);
-                let e1 = xs.mul(self.zless.ea[1]).add(self.zless.ey[1]);
-                let c1v = e1.ge(self.zless.eth[1]);
-                let e2 = xs.mul(self.zless.ea[2]).add(self.zless.ey[2]);
-                let cov = c0v.and(c1v).and(e2.ge(self.zless.eth[2]));
-                let mut cov_bits = cov.bitmask();
-                if cov_bits != 0 {
-                    if qx < x0 || qx + 1 >= x1 || qy < y0 || qy + 1 >= y1 {
-                        if qx < x0 {
-                            cov_bits &= !0b0101;
-                        }
-                        if qx + 1 >= x1 {
-                            cov_bits &= !0b1010;
-                        }
-                        if qy < y0 {
-                            cov_bits &= !0b0011;
-                        }
-                        if qy + 1 >= y1 {
-                            cov_bits &= !0b1100;
-                        }
-                    }
                     if cov_bits != 0 {
-                        if fast_replace {
-                            if cov_bits == 0xF {
+                        match sink {
+                            SolidSink::StencilReplace(val) => {
+                                if cov_bits == 0xF {
+                                    let idx = ((qy - tile.y) as usize * TILE_STRIDE
+                                        + (qx - tile.x) as usize)
+                                        & TILE_MASK;
+                                    let at2 = (idx + TILE_STRIDE) & TILE_MASK;
+                                    cache.stencil[idx] = val;
+                                    cache.stencil[(idx + 1) & TILE_MASK] = val;
+                                    cache.stencil[at2] = val;
+                                    cache.stencil[(at2 + 1) & TILE_MASK] = val;
+                                    cache.dirty_stencil |= row_mask(idx) | row_mask(at2);
+                                } else {
+                                    let mut m = cov_bits;
+                                    while m != 0 {
+                                        let i = m.trailing_zeros() as usize;
+                                        m &= m - 1;
+                                        let px = qx + (i as i32 & 1);
+                                        let py = qy + (i as i32 >> 1);
+                                        let idx = ((py - tile.y) as usize * TILE_STRIDE
+                                            + (px - tile.x) as usize)
+                                            & TILE_MASK;
+                                        cache.stencil[idx] = val;
+                                        cache.dirty_stencil |= row_mask(idx);
+                                    }
+                                }
+                            }
+                            SolidSink::Color(Some(px)) if cov_bits == 0xF => {
                                 let idx = ((qy - tile.y) as usize * TILE_STRIDE
                                     + (qx - tile.x) as usize)
                                     & TILE_MASK;
-                                let at2 = (idx + TILE_STRIDE) & TILE_MASK;
-                                cache.stencil[idx] = face.ref_val;
-                                cache.stencil[(idx + 1) & TILE_MASK] = face.ref_val;
-                                cache.stencil[at2] = face.ref_val;
-                                cache.stencil[(at2 + 1) & TILE_MASK] = face.ref_val;
-                                cache.dirty_stencil |= row_mask(idx) | row_mask(at2);
-                            } else {
-                                let mut m = cov_bits;
-                                while m != 0 {
-                                    let i = m.trailing_zeros() as usize;
-                                    m &= m - 1;
-                                    let px = qx + (i as i32 & 1);
-                                    let py = qy + (i as i32 >> 1);
-                                    let idx = ((py - tile.y) as usize * TILE_STRIDE
-                                        + (px - tile.x) as usize)
-                                        & TILE_MASK;
-                                    cache.stencil[idx] = face.ref_val;
-                                    cache.dirty_stencil |= row_mask(idx);
-                                }
+                                cache.color[idx] = px;
+                                cache.color[(idx + 1) & TILE_MASK] = px;
+                                cache.color[(idx + TILE_STRIDE) & TILE_MASK] = px;
+                                cache.color[(idx + TILE_STRIDE + 1) & TILE_MASK] = px;
+                                cache.mark_color_quad(idx);
                             }
-                            xs = xs.add(Lane4::splat_f32(2.0));
-                            qx += 2;
-                            continue;
+                            SolidSink::Color(None) if cov_bits == 0xF => {}
+                            other => {
+                                solid_or_stencil_quad_slow(
+                                    cache,
+                                    ctx.state,
+                                    front,
+                                    qx,
+                                    qy,
+                                    tile,
+                                    cov_bits,
+                                    packed,
+                                    write_color,
+                                    matches!(other, SolidSink::StencilTested),
+                                    &mut self.zless,
+                                );
+                                // Rebuild the quad sample point so no vector stays live
+                                // across the call.
+                                xs = quad_xs(qx + 2, &self.zless);
+                                qx += 2;
+                                continue;
+                            }
                         }
-                        solid_or_stencil_quad_slow(
-                            cache,
-                            ctx.state,
-                            front,
-                            qx,
-                            qy,
-                            tile,
-                            cov_bits,
-                            packed,
-                            write_color,
-                            true,
-                            &mut self.zless,
-                        );
-                        // Rebuild the quad sample point so no vector stays live across the call.
-                        xs = quad_xs(qx + 2, &self.zless);
-                        qx += 2;
-                        continue;
                     }
                 }
                 xs = xs.add(Lane4::splat_f32(2.0));
@@ -489,6 +438,23 @@ impl<'a> Raster<'a> {
         Some(px)
     }
 
+    /// Clamped constant depth of `tri` when the tile's depth plane is clean and that
+    /// depth passes the tile's clear depth, else `None`.
+    fn const_z_clear_pass(&self, tri: &PreparedTri, lequal: bool) -> Option<f32> {
+        let clean = self
+            .cache
+            .as_ref()
+            .is_some_and(|cache| cache.depth_clean && cache.dirty_depth == 0);
+        let zraw = tri.z[0] + tri.depth_bias;
+        if !clean || !zraw.is_finite() {
+            return None;
+        }
+        let z = zraw.clamp(0.0, 1.0);
+        let clear = self.target.clear_depth_val();
+        let pass = if lequal { z <= clear } else { z < clear };
+        pass.then_some(z)
+    }
+
     /// Interior constant-depth constant-color fill: direct rows or 4-wide depth compare.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -512,17 +478,10 @@ impl<'a> Raster<'a> {
         let rows = row_range_mask(ly0, ly1);
         let tw = (self.target.width as i32 - tile.x).clamp(0, TILE_SIZE) as usize;
         let full_width = lx0 == 0 && lx1 == tw;
-        let clean = self
-            .cache
-            .as_ref()
-            .is_some_and(|cache| cache.depth_clean && cache.dirty_depth == 0);
-        let clear = self.target.clear_depth_val();
-        let passes_clear = if lequal { z <= clear } else { z < clear };
-        if !(clean && passes_clear) {
+        if self.const_z_clear_pass(tri, lequal) != Some(z) {
             self.tile_const_z_interior_depth(tri, x0, y0, x1, y1, px, z_bits, lequal);
             return;
         }
-        #[cfg(test)]
         let mut loaded = 0usize;
         {
             let Raster {
@@ -538,13 +497,7 @@ impl<'a> Raster<'a> {
             if !full_width {
                 let missing = rows & !cache.loaded_color;
                 if missing != 0 {
-                    let n = load_color_rows(cache, target, tile, missing);
-                    #[cfg(test)]
-                    {
-                        loaded += n;
-                    }
-                    #[cfg(not(test))]
-                    let _ = n;
+                    loaded += load_color_rows(cache, target, tile, missing);
                 }
             }
             if full_width && tw == TILE_STRIDE {
@@ -571,10 +524,7 @@ impl<'a> Raster<'a> {
             cache.dirty_color = dirty_c;
             cache.dirty_depth = dirty_d;
         }
-        #[cfg(test)]
-        {
-            self.color_rows_loaded += loaded as u64;
-        }
+        self.note_color_rows_loaded(loaded);
         self.tighten_hiz(tri);
     }
 
@@ -595,7 +545,6 @@ impl<'a> Raster<'a> {
     ) {
         let z = f32::from_bits(z_bits);
         let tile = *self.tile;
-        #[cfg(test)]
         let mut loaded = 0usize;
         {
             let Raster {
@@ -646,13 +595,7 @@ impl<'a> Raster<'a> {
                 if cache.loaded_color & row_bit == 0 {
                     let missing = row_bit & !cache.loaded_color;
                     if missing != 0 {
-                        let n = load_color_rows(cache, target, tile, missing);
-                        #[cfg(test)]
-                        {
-                            loaded += n;
-                        }
-                        #[cfg(not(test))]
-                        let _ = n;
+                        loaded += load_color_rows(cache, target, tile, missing);
                     }
                 }
                 let mut m = row_pass;
@@ -673,10 +616,7 @@ impl<'a> Raster<'a> {
             cache.dirty_color = dirty_c;
             cache.dirty_depth = dirty_d;
         }
-        #[cfg(test)]
-        {
-            self.color_rows_loaded += loaded as u64;
-        }
+        self.note_color_rows_loaded(loaded);
         self.tighten_hiz(tri);
     }
 
@@ -696,25 +636,7 @@ impl<'a> Raster<'a> {
         lequal: bool,
     ) {
         let tile = *self.tile;
-        let clean_skip = CONST_Z && {
-            let clean = self
-                .cache
-                .as_ref()
-                .is_some_and(|cache| cache.depth_clean && cache.dirty_depth == 0);
-            let clear = self.target.clear_depth_val();
-            let zraw = tri.z[0] + tri.depth_bias;
-            if !zraw.is_finite() || !clean {
-                false
-            } else {
-                let zl = zraw.clamp(0.0, 1.0);
-                if lequal {
-                    zl <= clear
-                } else {
-                    zl < clear
-                }
-            }
-        };
-        #[cfg(test)]
+        let clean_skip = CONST_Z && self.const_z_clear_pass(tri, lequal).is_some();
         let mut loaded = 0usize;
         {
             let Raster {
@@ -731,13 +653,7 @@ impl<'a> Raster<'a> {
                 let rows = row_range_mask((y0 - tile.y) as usize, (y1 - tile.y) as usize);
                 let missing = rows & !cache.loaded_color;
                 if missing != 0 {
-                    let n = load_color_rows(cache, target, tile, missing);
-                    #[cfg(test)]
-                    {
-                        loaded += n;
-                    }
-                    #[cfg(not(test))]
-                    let _ = n;
+                    loaded += load_color_rows(cache, target, tile, missing);
                 }
             }
             for py in y0..y1 {
@@ -838,13 +754,7 @@ impl<'a> Raster<'a> {
                 }
                 let missing = row_bit & !cache.loaded_color;
                 if missing != 0 {
-                    let n = load_color_rows(cache, target, tile, missing);
-                    #[cfg(test)]
-                    {
-                        loaded += n;
-                    }
-                    #[cfg(not(test))]
-                    let _ = n;
+                    loaded += load_color_rows(cache, target, tile, missing);
                 }
                 let z_const = if CONST_Z {
                     sanitize_depth(tri.z[0] + tri.depth_bias)
@@ -878,10 +788,7 @@ impl<'a> Raster<'a> {
             cache.dirty_color = dirty_c;
             cache.dirty_depth = dirty_d;
         }
-        #[cfg(test)]
-        {
-            self.color_rows_loaded += loaded as u64;
-        }
+        self.note_color_rows_loaded(loaded);
         self.tighten_hiz(tri);
     }
 }
