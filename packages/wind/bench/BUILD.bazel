@@ -1,0 +1,93 @@
+load("@aspect_rules_js//js:defs.bzl", "js_library", "js_test")
+load("//bazel:executors.bzl", "RUST")
+load("//packages/wind-bench:workloads.bzl", "WORKLOADS")
+load(":suites.bzl", "OCTANE", "OPERATIONS")
+
+_WORKERD = "@workerd_linux_x64//:bin/workerd"
+
+_ENGINE = [
+    "//packages/wind-bench:pkg/wind_bench_bg.wasm",
+    "//packages/wind-bench:pkg/wind_bench.js",
+]
+
+_JETSTREAM = [
+    "@jetstream//:JetStreamDriver.js",
+    "@jetstream//:files",
+]
+
+# The engine alone is built without Intl, which its host provides on a page. The five
+# workloads that need it would only fail here.
+_TESTS = {
+    "octane": {
+        name: ["@octane//:" + file for file in ["base.js"] + files]
+        for name, files in OCTANE.items()
+    },
+    "jetstream": {
+        name: _JETSTREAM
+        for name in WORKLOADS
+        if not name.endswith("-intl")
+    },
+    "operations": {
+        name: ["operations/%s.js" % name]
+        for name in OPERATIONS
+    },
+}
+
+js_library(
+    name = "scripts",
+    srcs = [
+        "rows.mjs",
+        "steps.mjs",
+        "worker.mjs",
+    ],
+)
+
+# Both engines of a comparison run in the same test, so on the same machine. More runs of
+# a test, with --runs_per_test, are more pairs on other machines.
+[
+    js_test(
+        name = "%s-%s" % (suite, name),
+        size = "enormous",
+        args = [
+            "$(rootpath %s)" % _WORKERD,
+            "$(rootpath %s)" % _ENGINE[0],
+            "$(rootpath %s)" % data[0],
+            suite,
+            name,
+            ",".join([file.split(":")[-1].split("/")[-1] for file in data]),
+        ],
+        data = [
+            ":scripts",
+            "//packages/wind-bench:plan",
+            _WORKERD,
+        ] + _ENGINE + data + glob(
+            ["baseline/*"],
+            allow_empty = True,
+        ),
+        entry_point = "case.mjs",
+        exec_properties = RUST,
+        no_copy_to_bin = [_WORKERD] + [file for file in data if file.startswith("@")],
+        tags = [
+            "manual",
+            "no-cache",
+        ],
+    )
+    for suite, tests in _TESTS.items()
+    for name, data in tests.items()
+]
+
+[
+    test_suite(
+        name = suite,
+        tags = ["manual"],
+        tests = ["%s-%s" % (suite, name) for name in tests],
+    )
+    for suite, tests in _TESTS.items()
+]
+
+js_test(
+    name = "rows_test",
+    size = "small",
+    data = [":scripts"],
+    entry_point = "rows.test.mjs",
+)
