@@ -23,7 +23,6 @@ pub mod gc;
 pub mod heap;
 pub mod host;
 pub mod host_abi;
-pub mod ir;
 pub mod module;
 pub mod names;
 pub(crate) mod nesting;
