@@ -772,8 +772,8 @@ fn expand_pos_shorthand(
 ) -> Option<()> {
     let joined = tokens.join(" ");
     let layers = comma_layers(&joined, limits)?;
-    let mut xs: SmallVec<[String; 4]> = SmallVec::new();
-    let mut ys: SmallVec<[String; 4]> = SmallVec::new();
+    let mut xs: Vec<String> = Vec::new();
+    let mut ys: Vec<String> = Vec::new();
     for layer in layers {
         let toks = ws_tokens(layer, limits)?;
         let (x, y) = split_pos_layer(&toks, allow_three, limits)?;
@@ -864,7 +864,7 @@ fn expand_transition(
 ) -> Option<()> {
     let joined = tokens.join(" ");
     let raw_layers = comma_layers(&joined, limits)?;
-    let mut layers: SmallVec<[[&str; 5]; 1]> = SmallVec::new();
+    let mut layers: Vec<[&str; 5]> = Vec::new();
     for raw in raw_layers {
         layers.push(parse_transition_layer(raw, limits)?);
     }
@@ -1016,7 +1016,7 @@ fn expand_animation(
 ) -> Option<()> {
     let joined = tokens.join(" ");
     let raw_layers = comma_layers(&joined, limits)?;
-    let mut layers: SmallVec<[[&str; 8]; 1]> = SmallVec::new();
+    let mut layers: Vec<[&str; 8]> = Vec::new();
     for raw in raw_layers {
         layers.push(parse_animation_layer(raw, limits)?);
     }
@@ -1292,10 +1292,10 @@ struct MaskLayer<'a> {
     composite: Option<&'a str>,
     image: Option<&'a str>,
     no_clip: bool,
-    repeat: SmallVec<[&'a str; 2]>,
-    boxes: SmallVec<[&'a str; 2]>,
-    pos: SmallVec<[&'a str; 4]>,
-    size: SmallVec<[&'a str; 2]>,
+    repeat: Vec<&'a str>,
+    boxes: Vec<&'a str>,
+    pos: Vec<&'a str>,
+    size: Vec<&'a str>,
 }
 
 #[cold]
@@ -1476,7 +1476,7 @@ fn mask_boxes<'a>(boxes: &[&'a str], no_clip: bool) -> Option<(&'a str, &'a str)
 fn expand_mask(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl>) -> Option<()> {
     let joined = tokens.join(" ");
     let raw_layers = comma_layers(&joined, limits)?;
-    let mut layers: SmallVec<[[String; 9]; 1]> = SmallVec::new();
+    let mut layers: Vec<[String; 9]> = Vec::new();
     for raw in raw_layers {
         layers.push(parse_mask_layer(raw, limits)?);
     }

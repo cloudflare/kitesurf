@@ -120,11 +120,11 @@ fn parse_scale_factor(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> O
     parse_finite(number).map(|value| value * scale)
 }
 
-/// Splits `args` on depth-0 commas, keeping empty fields, inline up to 16 parts.
-fn split_args<'a>(args: &'a str, limits: &StyleLimits) -> Option<SmallVec<[&'a str; 16]>> {
+/// Splits `args` on depth-0 commas, keeping empty fields.
+fn split_args<'a>(args: &'a str, limits: &StyleLimits) -> Option<Vec<&'a str>> {
     let max_depth = usize::from(limits.max_nesting_depth);
     let (mut depth, mut start) = (0usize, 0usize);
-    let mut out: SmallVec<[&'a str; 16]> = SmallVec::new();
+    let mut out: Vec<&'a str> = Vec::new();
     for (i, &byte) in args.as_bytes().iter().enumerate() {
         if byte == b'(' {
             depth += 1;
@@ -266,7 +266,7 @@ fn next_shadow_segment<'a>(
 fn shadow_layer_tokens<'a>(
     layer: &'a str,
     limits: &StyleLimits,
-    tokens: &mut SmallVec<[&'a str; 8]>,
+    tokens: &mut Vec<&'a str>,
 ) -> Option<()> {
     tokens.clear();
     let max_depth = usize::from(limits.max_nesting_depth);
@@ -327,7 +327,7 @@ fn parse_shadow_layers<T: From<BoxShadow>>(
     let cap = PRESIZE_CAP.min(limits.max_tokens.max(1));
     let mut rest = s;
     let mut out: Vec<T> = Vec::with_capacity(count_top_level(s, b',', cap) + 1);
-    let mut tokens: SmallVec<[&str; 8]> = SmallVec::new();
+    let mut tokens: Vec<&str> = Vec::new();
     loop {
         let (layer, more) = next_shadow_segment(&mut rest, |b| b == b',', max_depth)?;
         shadow_layer_tokens(layer, limits, &mut tokens)?;

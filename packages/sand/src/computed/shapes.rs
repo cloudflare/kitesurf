@@ -441,7 +441,7 @@ fn rect_shorthand(values: &[LengthPct]) -> Option<[LengthPct; 4]> {
 }
 #[rustfmt::skip]
 fn parse_radius_side(tokens: &[&str], env: &Env, pool: &mut StylePool) -> Option<[LengthPct; 4]> {
-    let values: SmallVec<[LengthPct; 4]> = tokens.iter().map(|t| clip_length(t, env, pool, true)).collect::<Option<_>>()?;
+    let values: Vec<LengthPct> = tokens.iter().map(|t| clip_length(t, env, pool, true)).collect::<Option<_>>()?;
     rect_shorthand(&values)
 }
 #[rustfmt::skip]
@@ -586,7 +586,7 @@ fn inset_like(args: &str, env: &Env, pool: &mut StylePool, parse: EdgeParser) ->
 }
 #[rustfmt::skip]
 fn inset_edges(head: &[&str], env: &Env, pool: &mut StylePool) -> Option<[LengthPct; 4]> {
-    let values: SmallVec<[LengthPct; 4]> = head.iter().map(|t| clip_length(t, env, pool, false)).collect::<Option<_>>()?;
+    let values: Vec<LengthPct> = head.iter().map(|t| clip_length(t, env, pool, false)).collect::<Option<_>>()?;
     rect_shorthand(&values)
 }
 #[rustfmt::skip]

@@ -9,8 +9,6 @@
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
 
-use rustc_hash::FxHashMap;
-
 use crate::ascii::eq_ci;
 use crate::computed::types::canon_f32;
 use self::GridTrackBreadth::{Auto, Calc, Fr, MaxContent, MinContent, Pct, Px};
@@ -741,7 +739,7 @@ fn next_area_cell<'a>(rest: &mut &'a str) -> AreaCell<'a> {
 #[inline(never)]
 fn build_areas(rows: &[String]) -> Option<Vec<GridTemplateArea>> {
     let mut areas: Vec<GridTemplateArea> = Vec::new();
-    let mut indices: FxHashMap<String, usize> = FxHashMap::default();
+    let mut indices: Vec<(String, usize)> = Vec::new();
     let mut width = 0usize;
     for (row_index, row) in rows.iter().enumerate() {
         let row_start = u16::try_from(row_index + 1).ok()?;
@@ -773,14 +771,18 @@ fn build_areas(rows: &[String]) -> Option<Vec<GridTemplateArea>> {
                 }
                 (area.col_end == column).then_some(())?;
             }
-            let index = if let Some(&index) = indices.get(name) {
+            let existing = indices
+                .iter()
+                .find(|(key, _)| key.as_str() == name)
+                .map(|(_, index)| *index);
+            let index = if let Some(index) = existing {
                 let area = areas.get_mut(index)?;
                 (area.col_start == column && area.row_end == row_start).then_some(())?;
                 area.row_end = row_end;
                 index
             } else {
                 let owned = name.to_owned();
-                indices.insert(owned.clone(), areas.len());
+                indices.push((owned.clone(), areas.len()));
                 areas.push(GridTemplateArea {
                     name: owned,
                     row_start,
