@@ -164,8 +164,9 @@ fn exec_loop_ctl_cold(
         let tail = [op; 10];
         let _ = exec_loop_escape_chain::<false>(regs, masks, op, &tail[..5], sp, all_alive, 0);
         let _ = exec_loop_escape_chain::<true>(regs, masks, op, &tail, sp, all_alive, 0);
-        let _ = exec_loop_escape_quads_cold::<false>(regs, masks, op, &tail[..5], sp, all_alive, 0);
-        let _ = exec_loop_escape_quads_cold::<true>(regs, masks, op, &tail, sp, all_alive, 0);
+        let _ =
+            exec_loop_escape_quads_cold::<false>(regs, masks, op, &tail[..5], sp, all_alive, 0, 0);
+        let _ = exec_loop_escape_quads_cold::<true>(regs, masks, op, &tail, sp, all_alive, 0, 0);
         exec_vec_fmadd_floor_fract_interleaved(regs, op);
         exec_vec_fmadd_s_fast(regs, &masks.active, op, all_active);
     }
@@ -293,7 +294,9 @@ fn loop_counter_add<const INT_COUNTER: bool>(i_val: Lane4, step: Lane4) -> Lane4
 
 /// Iterations that run with every lane active because the loop header's uniform condition
 /// admits inactive quad lanes at the coverage root (`loop_cond_mask`). Returns the length of
-/// that prefix, bounded by `remaining`, from the current register state.
+/// that prefix, bounded by `remaining`, from the current register state. A quad with no active
+/// lane contributes zero iterations, which short-circuits the shared prefix to zero, and no
+/// quad is simulated past a `prefix` that has already shrunk.
 #[inline(never)]
 fn loop_widen_prefix<const INT_COUNTER: bool>(
     regs: &[Lane16; FAST_REG_CAP],
@@ -319,6 +322,9 @@ fn loop_widen_prefix<const INT_COUNTER: bool>(
         } else {
             Lane4::all_ones().andnot(masks.retired.0[q])
         };
+        if !active.mask_any() {
+            return 0;
+        }
         let mut flag_nz = regs[usize::from(flag_reg)].0[q].ne(Lane4::zero());
         let mut zx = regs[usize::from(rb7)].0[q];
         let mut zy = regs[usize::from(zy_reg)].0[q];
@@ -330,7 +336,7 @@ fn loop_widen_prefix<const INT_COUNTER: bool>(
         let cy = regs[usize::from(hi)].0[q];
         let i_step_val = regs[usize::from(i_step)].0[q];
         let mut used = 0u32;
-        while used < remaining {
+        while used < prefix {
             let cond = loop_counter_lt::<INT_COUNTER>(i_val, limit).and(flag_nz);
             if !cond.mask_all() {
                 break;
@@ -354,8 +360,12 @@ fn loop_widen_prefix<const INT_COUNTER: bool>(
             i_val = new_i;
             used += 1;
         }
+        debug_assert!(used <= prefix);
         if used < prefix {
             prefix = used;
+            if prefix == 0 {
+                break;
+            }
         }
     }
     prefix
@@ -382,7 +392,8 @@ fn loop_escape_ops<const INT_COUNTER: bool>(
 }
 
 /// Non-`Gt` escape loops keep the generic comparison switch out of the hot function; the four
-/// quads share one runtime loop so the cold code stays small.
+/// quads share one runtime loop so the cold code stays small. Takes the `widen_prefix` the
+/// caller already computed so the prefix is never widened twice.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn exec_loop_escape_quads_cold<const INT_COUNTER: bool>(
@@ -393,6 +404,7 @@ fn exec_loop_escape_quads_cold<const INT_COUNTER: bool>(
     sp: usize,
     all_alive: bool,
     remaining: u32,
+    widen_prefix: u32,
 ) -> [LoopQuadResult; 4] {
     let (chain, sub_mul, masked_add_chain, iter_add, i_step) =
         loop_escape_ops::<INT_COUNTER>(head, tail);
@@ -418,24 +430,6 @@ fn exec_loop_escape_quads_cold<const INT_COUNTER: bool>(
         prev_i: Lane4::zero(),
         prev_flag: Lane4::zero(),
     }; 4];
-    let parent_raw = st(&masks.stack, sp);
-    let root_raw = st(&masks.stack, 0);
-    let i_lane = regs[usize::from(i_reg)];
-    let limit_lane = regs[usize::from(limit_reg)];
-    let initial_cond = Lane16(core::array::from_fn(|q| {
-        loop_counter_lt::<INT_COUNTER>(i_lane.0[q], limit_lane.0[q])
-    }))
-    .and(regs[usize::from(flag_reg)].ne(Lane16::zero()));
-    let widen_prefix = if parent_raw.mask_all() {
-        remaining
-    } else if remaining > 0
-        && parent_raw.0.map(|q| q.to_bits()) == root_raw.0.map(|q| q.to_bits())
-        && initial_cond.mask_all()
-    {
-        loop_widen_prefix::<INT_COUNTER>(regs, masks, head, tail, all_alive, remaining)
-    } else {
-        0
-    };
     for q in 0..4usize {
         let q = q & 3;
         let outer = st(&masks.stack, sp).0[q];
@@ -889,7 +883,14 @@ fn exec_loop_escape_chain<const INT_COUNTER: bool>(
         quad!(3);
     } else {
         results = exec_loop_escape_quads_cold::<INT_COUNTER>(
-            regs, masks, head, tail, sp, all_alive, remaining,
+            regs,
+            masks,
+            head,
+            tail,
+            sp,
+            all_alive,
+            remaining,
+            widen_prefix,
         );
     }
     let n_global = results.iter().map(|r| r.used).max().unwrap_or(0);

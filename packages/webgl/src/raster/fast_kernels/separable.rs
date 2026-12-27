@@ -14,7 +14,7 @@ use crate::texture::{
     FilterMode, MipFilterMode, MipLevel, SamplerState, TexFormat, TexelData, Texture,
     TextureTarget, WrapMode,
 };
-use std::cell::RefCell;
+use std::cell::{RefCell, RefMut};
 use std::rc::Rc;
 
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -1214,31 +1214,120 @@ thread_local! {
     static SEP_SCRATCH: RefCell<SeparableScratch> = RefCell::new(SeparableScratch::default());
 }
 
-/// Element capacity a scratch vector keeps between passes; larger buffers are freed.
-const SEP_SCRATCH_KEEP_ELEMS: usize = 1 << 18;
+/// Element capacity a `Lane4` scratch vector retains between passes (64 KiB).
+const SEP_SCRATCH_RETAIN_CAP_LANE4: usize = 4096;
+/// Byte capacity any scratch vector retains between passes.
+const SEP_SCRATCH_RETAIN_BYTES: usize =
+    SEP_SCRATCH_RETAIN_CAP_LANE4 * core::mem::size_of::<Lane4>();
+/// Largest `h_buf` length the horizontal pass accepts (1 MiB of `Lane4`).
+const MAX_SEP_HBUF_ELEMS: usize = 1 << 16;
 
-/// Frees a scratch buffer that grew past `SEP_SCRATCH_KEEP_ELEMS` elements.
-fn shrink_sep_vec<T>(values: &mut Vec<T>) {
-    if values.capacity() > SEP_SCRATCH_KEEP_ELEMS {
+/// Clears a scratch buffer and frees it when it outgrew the retained byte cap.
+fn release_sep_vec<T>(values: &mut Vec<T>) {
+    values.clear();
+    let keep = (SEP_SCRATCH_RETAIN_BYTES / core::mem::size_of::<T>().max(1)).max(1);
+    if values.capacity() > keep {
         *values = Vec::new();
     }
+}
+
+/// Clears and shrinks every scratch buffer so no pixel data stays pinned in TLS.
+fn release_sep_scratch(scratch: &mut SeparableScratch) {
+    release_sep_vec(&mut scratch.cache_keys);
+    release_sep_vec(&mut scratch.cache_data);
+    release_sep_vec(&mut scratch.row_scratch);
+    release_sep_vec(&mut scratch.out_row);
+    release_sep_vec(&mut scratch.terms);
+    release_sep_vec(&mut scratch.slots);
+    release_sep_vec(&mut scratch.h_row0);
+    release_sep_vec(&mut scratch.h_buf);
+}
+
+/// RAII guard that releases the thread-local scratch on drop, including early
+/// returns and unwinds, so buffers never stay pinned across contexts.
+struct SepScratchGuard<'a> {
+    scratch: Option<RefMut<'a, SeparableScratch>>,
+}
+
+impl Drop for SepScratchGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(scratch) = self.scratch.as_mut() {
+            release_sep_scratch(scratch);
+        }
+    }
+}
+
+/// Resizes a scratch vector to `len`, rejecting lengths above `cap_limit` and
+/// returning `false` when the allocation fails instead of panicking or OOMing.
+fn checked_resize_scratch<T: Clone>(
+    values: &mut Vec<T>,
+    len: usize,
+    cap_limit: usize,
+    fill: T,
+) -> bool {
+    if len > cap_limit {
+        return false;
+    }
+    if values.len() < len && values.try_reserve(len - values.len()).is_err() {
+        return false;
+    }
+    values.resize(len, fill);
+    true
 }
 
 /// Runs `f` against the thread-local scratch, or private vectors when it is unavailable.
 fn with_sep_scratch<R>(mut f: impl FnMut(&mut SeparableScratch) -> R) -> R {
     let done = SEP_SCRATCH.try_with(|cell| {
-        let mut scratch = cell.try_borrow_mut().ok()?;
-        let value = f(&mut scratch);
-        shrink_sep_vec(&mut scratch.cache_data);
-        shrink_sep_vec(&mut scratch.row_scratch);
-        shrink_sep_vec(&mut scratch.out_row);
-        shrink_sep_vec(&mut scratch.h_row0);
-        shrink_sep_vec(&mut scratch.h_buf);
-        Some(value)
+        let mut guard = SepScratchGuard {
+            scratch: cell.try_borrow_mut().ok(),
+        };
+        let scratch = guard.scratch.as_mut()?;
+        Some(f(scratch))
     });
     done.ok()
         .flatten()
         .unwrap_or_else(|| f(&mut SeparableScratch::default()))
+}
+
+/// Checked span of `h_buf` for the integer-step horizontal path: returns
+/// `(padded_origin, start0, plen, guard)` or `None` when the UV step or sample
+/// count overflows `i32` or needs more than `MAX_SEP_HBUF_ELEMS` elements.
+fn horizontal_span(
+    base0: i32,
+    step_i: i32,
+    n_samples: usize,
+    dmin: i32,
+    dense_len: usize,
+) -> Option<(i32, i32, usize, usize)> {
+    let n_last = i64::try_from(n_samples).ok()?.checked_sub(1)?;
+    let base0_i = i64::from(base0);
+    let base_last = n_last
+        .checked_mul(i64::from(step_i))?
+        .checked_add(base0_i)?;
+    let (lo_base, hi_base) = if base_last >= base0_i {
+        (base0_i, base_last)
+    } else {
+        (base_last, base0_i)
+    };
+    let dmin_i = i64::from(dmin);
+    let padded_origin_i = lo_base.checked_add(dmin_i)?;
+    let hi = hi_base
+        .checked_add(dmin_i)?
+        .checked_add(i64::try_from(dense_len).ok()?.checked_sub(1)?)?;
+    let plen_i = hi.checked_sub(padded_origin_i)?.checked_add(1)?;
+    let plen = usize::try_from(plen_i).ok()?;
+    if plen == 0 || plen > MAX_SEP_HBUF_ELEMS {
+        return None;
+    }
+    let start0 = i32::try_from(base0_i.checked_sub(padded_origin_i)?.checked_add(dmin_i)?).ok()?;
+    let padded_origin = i32::try_from(padded_origin_i).ok()?;
+    let rem = (plen_i - i64::from(start0)).rem_euclid(256) as usize;
+    let guard = if dense_len < 256 {
+        dense_len.saturating_sub(rem)
+    } else {
+        0
+    };
+    Some((padded_origin, start0, plen, guard))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1263,13 +1352,18 @@ fn run_horizontal(
     let w = src_w;
     let h = src_h;
     let linear = filter == FilterMode::Linear;
-    let n_samples = if vrs { (x1 - x0) / 2 } else { x1 - x0 };
-    if n_samples == 0 {
+    let Some(span_x) = x1.checked_sub(x0) else {
+        return false;
+    };
+    let n_samples = if vrs { span_x / 2 } else { span_x };
+    if n_samples == 0 || n_samples > MAX_SEP_HBUF_ELEMS {
         return false;
     }
     let (row0, terms) = (&mut scratch.h_row0, &mut scratch.terms);
     let buf = &mut scratch.h_buf;
-    row0.resize(w, Lane4::zero());
+    if !checked_resize_scratch(row0, w, MAX_SEP_HBUF_ELEMS, Lane4::zero()) {
+        return false;
+    }
     let mut row1: Vec<Lane4> = Vec::new();
     let x_s0 = if vrs {
         x0 as f32 + 1.0
@@ -1301,7 +1395,11 @@ fn run_horizontal(
     let mut start0 = 0i32;
     let mut guard = 0usize;
     if integer_step {
-        step_i = step_texels.round() as i32;
+        let step_f = step_texels.round();
+        if !step_f.is_finite() || step_f.abs() > 1e9 {
+            return false;
+        }
+        step_i = step_f as i32;
         let fl0 = cx0.floor();
         if !fl0.is_finite() || fl0.abs() > 1e9 {
             return false;
@@ -1316,29 +1414,25 @@ fn run_horizontal(
         };
         let dmin = dm;
         dense = kw;
-        let base_last = base0 + (n_samples as i32 - 1) * step_i;
-        let (lo_base, hi_base) = if base_last >= base0 {
-            (base0, base_last)
-        } else {
-            (base_last, base0)
-        };
-        padded_origin = lo_base + dmin;
-        let hi = hi_base + dmin + dense.len() as i32 - 1;
-        plen = (hi - padded_origin + 1) as usize;
-        if plen == 0 || plen > (1 << 20) {
+        let Some((origin, start, len, pad)) =
+            horizontal_span(base0, step_i, n_samples, dmin, dense.len())
+        else {
             return false;
-        }
-        start0 = base0 - padded_origin + dmin;
-        // Pad the gap between `padded` and `samples` so every tap offset lands on a
-        // distinct 4 KiB page offset (no modulo-256 Lane4 index aliasing).
-        let rem = (plen as isize - start0 as isize).rem_euclid(256) as usize;
-        guard = if dense.len() < 256 {
-            dense.len().saturating_sub(rem)
-        } else {
-            0
         };
+        padded_origin = origin;
+        start0 = start;
+        plen = len;
+        guard = pad;
     }
-    buf.resize(plen + guard + n_samples, Lane4::zero());
+    let Some(buf_len) = plen
+        .checked_add(guard)
+        .and_then(|v| v.checked_add(n_samples))
+    else {
+        return false;
+    };
+    if !checked_resize_scratch(buf, buf_len, MAX_SEP_HBUF_ELEMS, Lane4::zero()) {
+        return false;
+    }
     let (padded_full, samples) = buf.split_at_mut(plen + guard);
     let padded = &mut padded_full[..plen];
     let row_step = if vrs { 2 } else { 1 };
@@ -1496,7 +1590,10 @@ fn run_vertical(
     let w = src_w;
     let h = src_h;
     let linear = filter == FilterMode::Linear;
-    let n_samples = if vrs { (x1 - x0) / 2 } else { x1 - x0 };
+    let Some(span_x) = x1.checked_sub(x0) else {
+        return false;
+    };
+    let n_samples = if vrs { span_x / 2 } else { span_x };
     if n_samples == 0 {
         return false;
     }
@@ -1552,12 +1649,16 @@ fn run_vertical(
     // Accumulate in 128-pixel strips so one strip's taps stay resident in L1D.
     const STRIP: usize = 128;
     cache_keys.clear();
-    cache_keys.resize(cap, i32::MIN);
-    cache_data.resize(cap * row_stride, Lane4::zero());
-    if !identity_x {
-        row_scratch.resize(w, Lane4::zero());
+    let cache_len = cap.saturating_mul(row_stride);
+    if !checked_resize_scratch(cache_keys, cap, MAX_SEP_HBUF_ELEMS, i32::MIN)
+        || !checked_resize_scratch(cache_data, cache_len, MAX_SEP_HBUF_ELEMS, Lane4::zero())
+        || !checked_resize_scratch(out_row, n_samples, MAX_SEP_HBUF_ELEMS, Lane4::zero())
+    {
+        return false;
     }
-    out_row.resize(n_samples, Lane4::zero());
+    if !identity_x && !checked_resize_scratch(row_scratch, w, MAX_SEP_HBUF_ELEMS, Lane4::zero()) {
+        return false;
+    }
     let row_step = if vrs { 2 } else { 1 };
     for py in (y0..y1).step_by(row_step) {
         let sy = if vrs {
@@ -3460,5 +3561,84 @@ void main() {
                 );
             }
         }
+    }
+
+    #[test]
+    fn run_horizontal_rejects_overflowing_uv_span_without_allocating() {
+        let w = 8usize;
+        let h = 8usize;
+        let src: Vec<f32> = (0..(w * h * 4)).map(|i| i as f32).collect();
+        let taps = [(0i32, Lane4::from_f32s(1.0, 1.0, 1.0, 1.0))];
+        let plan = SeparableDraw::empty();
+        let out = RowOut::new(&plan, false);
+        let mut bytes = vec![0u8; w * h * 4];
+        let mut scratch = SeparableScratch::default();
+        // 6.25e7 * 8 = 5e8 texel step: base_last overflows i32 across 8 samples.
+        let quad = SeparableQuad {
+            x0: 0,
+            y0: 0,
+            x1: w as i32,
+            y1: h as i32,
+            u0: 0.0,
+            du_dx: 6.25e7,
+            v0: 1.0,
+            dv_dy: -1.0 / h as f32,
+            vrs_2x2: false,
+        };
+        let mut plane = PlaneMut::U8 {
+            bytes: &mut bytes,
+            stride: w,
+        };
+        let ok = run_horizontal(
+            &taps,
+            out,
+            SepPixels::F32(&src),
+            w,
+            h,
+            FilterMode::Linear,
+            quad,
+            0,
+            0,
+            w,
+            h,
+            false,
+            false,
+            &mut plane,
+            &mut scratch,
+        );
+        assert!(!ok, "overflowing UV span must fall back");
+        assert!(
+            scratch.h_buf.is_empty(),
+            "rejected pass must not size h_buf"
+        );
+        assert!(scratch.h_buf.capacity() <= MAX_SEP_HBUF_ELEMS);
+    }
+
+    #[test]
+    fn sep_scratch_guard_clears_and_shrinks_on_early_return() {
+        let ok = with_sep_scratch(|scratch| {
+            let big = SEP_SCRATCH_RETAIN_CAP_LANE4 * 2;
+            let big_keys = SEP_SCRATCH_RETAIN_BYTES / core::mem::size_of::<i32>() + 1;
+            scratch.h_buf.resize(big, Lane4::zero());
+            scratch.out_row.resize(big, Lane4::zero());
+            scratch.cache_data.resize(big, Lane4::zero());
+            scratch.cache_keys.resize(big_keys, 7);
+            false
+        });
+        assert!(!ok, "early return must propagate");
+        SEP_SCRATCH.with(|cell| {
+            let scratch = cell.borrow();
+            assert!(scratch.h_buf.is_empty());
+            assert!(scratch.out_row.is_empty());
+            assert!(scratch.cache_data.is_empty());
+            assert!(scratch.cache_keys.is_empty());
+            assert!(scratch.h_buf.capacity() <= SEP_SCRATCH_RETAIN_CAP_LANE4);
+            assert!(scratch.out_row.capacity() <= SEP_SCRATCH_RETAIN_CAP_LANE4);
+            assert!(scratch.cache_data.capacity() <= SEP_SCRATCH_RETAIN_CAP_LANE4);
+            assert!(
+                scratch.cache_keys.capacity() * core::mem::size_of::<i32>()
+                    <= SEP_SCRATCH_RETAIN_BYTES
+            );
+        });
     }
 }

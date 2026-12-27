@@ -92,7 +92,7 @@ impl NativeFragKernel {
     pub(crate) fn needs_aux(&self) -> bool {
         match self {
             Self::Micro(tape) => tape.uses_aux(),
-            Self::CompiledWasm(shader) => shader.uses_aux,
+            Self::CompiledWasm(shader) => shader.uses_aux(),
             _ => false,
         }
     }
@@ -257,7 +257,7 @@ impl NativeFragKernel {
     pub(crate) fn uses_discard(&self) -> bool {
         match self {
             Self::Micro(tape) => tape.has_discard(),
-            Self::CompiledWasm(shader) => shader.has_discard,
+            Self::CompiledWasm(shader) => shader.has_discard(),
             _ => false,
         }
     }

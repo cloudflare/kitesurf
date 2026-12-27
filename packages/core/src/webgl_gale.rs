@@ -90,6 +90,29 @@ pub unsafe extern "C" fn webgl_gale_sample_2d_16(
 type TableFragFn = extern "C" fn(*mut ShaderExecCtx) -> i32;
 
 #[cfg(target_arch = "wasm32")]
+std::thread_local! {
+    static LIVE_SLOTS: core::cell::RefCell<Vec<u32>> = const { core::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(target_arch = "wasm32")]
+fn register_live_slot(slot: u32) {
+    if slot == 0 {
+        return;
+    }
+    LIVE_SLOTS.with(|slots| {
+        let mut slots = slots.borrow_mut();
+        if !slots.contains(&slot) {
+            slots.push(slot);
+        }
+    });
+}
+
+#[cfg(target_arch = "wasm32")]
+fn is_live_slot(slot: u32) -> bool {
+    slot != 0 && LIVE_SLOTS.with(|slots| slots.borrow().contains(&slot))
+}
+
+#[cfg(target_arch = "wasm32")]
 #[allow(clippy::too_many_arguments)]
 fn invoke_table_slot(
     slot: u32,
@@ -101,11 +124,13 @@ fn invoke_table_slot(
     discard_mask: Option<&mut u16>,
     aux: Option<&TapeAux<'_>>,
 ) -> bool {
-    if slot == 0 || outs.is_empty() {
+    if slot == 0 || !is_live_slot(slot) || outs.is_empty() {
         return false;
     }
     let sampler_box = SamplerBox { samplers };
     let mut sample_scratch = [Lane16::zero(); 6];
+    let mut dummy_discard = 0u16;
+    let dummy_aux_lane = Lane16::zero();
     let mut ctx = ShaderExecCtx {
         inputs_ptr: inputs.as_ptr().cast::<f32>(),
         uniforms_ptr: uniforms.as_ptr(),
@@ -113,13 +138,16 @@ fn invoke_table_slot(
         active_ptr: (&active as *const Lane16).cast::<f32>(),
         samplers_ctx: (&sampler_box as *const SamplerBox<'_>).cast::<core::ffi::c_void>(),
         sample_scratch_ptr: sample_scratch.as_mut_ptr().cast::<f32>(),
-        discard_mask_ptr: discard_mask.map_or(core::ptr::null_mut(), |m| m as *mut u16),
-        frag_x_ptr: aux.map_or(core::ptr::null(), |a| a.frag_x.as_ptr().cast::<f32>()),
-        frag_y_ptr: aux.map_or(core::ptr::null(), |a| a.frag_y.as_ptr().cast::<f32>()),
+        discard_mask_ptr: discard_mask.map_or(&mut dummy_discard as *mut u16, |m| m as *mut u16),
+        frag_x_ptr: aux.map_or((&dummy_aux_lane as *const Lane16).cast::<f32>(), |a| {
+            a.frag_x.as_ptr().cast::<f32>()
+        }),
+        frag_y_ptr: aux.map_or((&dummy_aux_lane as *const Lane16).cast::<f32>(), |a| {
+            a.frag_y.as_ptr().cast::<f32>()
+        }),
         deriv_scale: aux.map_or(1.0, |a| a.deriv_scale),
     };
-    // SAFETY: Caller of `compiled_frag_shader_from_table_index` guarantees `slot` is a live
-    // `shade_batch(ctx_ptr: *mut ShaderExecCtx) -> i32` entry in `__indirect_function_table`.
+    // `compiled_frag_shader_from_table_index`, each a live `shade_batch` table entry.
     let func: TableFragFn = unsafe { core::mem::transmute::<usize, TableFragFn>(slot as usize) };
     func(&mut ctx) != 0
 }
@@ -140,12 +168,14 @@ pub unsafe fn compiled_frag_shader_from_table_index(
     if table_index == 0 {
         return None;
     }
-    Some(CompiledFragShader {
-        invoker: invoke_table_slot,
-        slot: table_index,
+    let shader = CompiledFragShader::new(
+        invoke_table_slot,
+        table_index,
         inputs,
         uniforms,
         has_discard,
         uses_aux,
-    })
+    )?;
+    register_live_slot(table_index);
+    Some(shader)
 }

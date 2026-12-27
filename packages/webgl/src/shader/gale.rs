@@ -137,12 +137,60 @@ pub type CompiledFragInvoker = fn(
 /// A pre-compiled fragment kernel and the buffer bounds it reads.
 #[derive(Clone, Copy, Debug)]
 pub struct CompiledFragShader {
-    pub invoker: CompiledFragInvoker,
-    pub slot: u32,
-    pub inputs: u8,
-    pub uniforms: u8,
-    pub has_discard: bool,
-    pub uses_aux: bool,
+    invoker: CompiledFragInvoker,
+    slot: u32,
+    inputs: u8,
+    uniforms: u8,
+    has_discard: bool,
+    uses_aux: bool,
+}
+
+impl CompiledFragShader {
+    /// Builds a kernel descriptor, rejecting the reserved null table slot `0`.
+    pub fn new(
+        invoker: CompiledFragInvoker,
+        slot: u32,
+        inputs: u8,
+        uniforms: u8,
+        has_discard: bool,
+        uses_aux: bool,
+    ) -> Option<Self> {
+        if slot == 0 {
+            return None;
+        }
+        Some(Self {
+            invoker,
+            slot,
+            inputs,
+            uniforms,
+            has_discard,
+            uses_aux,
+        })
+    }
+
+    pub fn invoker(self) -> CompiledFragInvoker {
+        self.invoker
+    }
+
+    pub fn slot(self) -> u32 {
+        self.slot
+    }
+
+    pub fn inputs(self) -> u8 {
+        self.inputs
+    }
+
+    pub fn uniforms(self) -> u8 {
+        self.uniforms
+    }
+
+    pub fn has_discard(self) -> bool {
+        self.has_discard
+    }
+
+    pub fn uses_aux(self) -> bool {
+        self.uses_aux
+    }
 }
 
 impl PartialEq for CompiledFragShader {
@@ -185,14 +233,17 @@ pub(crate) fn eval_compiled_frag(
     discard_mask: Option<&mut u16>,
     aux: Option<&TapeAux<'_>>,
 ) -> bool {
-    if inputs.len() < usize::from(shader.inputs)
-        || uniforms.len() < usize::from(shader.uniforms)
+    if shader.slot() == 0
         || outs.is_empty()
+        || inputs.len() < usize::from(shader.inputs())
+        || uniforms.len() < usize::from(shader.uniforms())
+        || (shader.has_discard() && discard_mask.is_none())
+        || (shader.uses_aux() && aux.is_none())
     {
         return false;
     }
-    (shader.invoker)(
-        shader.slot,
+    shader.invoker()(
+        shader.slot(),
         inputs,
         uniforms,
         samplers,
@@ -254,16 +305,29 @@ mod tests {
         true
     }
 
+    fn panic_invoker(
+        _slot: u32,
+        _inputs: &[Lane16],
+        _uniforms: &[f32],
+        _samplers: &dyn TextureSampler,
+        _active: Lane16,
+        _outs: &mut [[Lane16; 4]],
+        _discard_mask: Option<&mut u16>,
+        _aux: Option<&TapeAux<'_>>,
+    ) -> bool {
+        panic!("invoker must not be called");
+    }
+
+    #[test]
+    fn compiled_frag_shader_new_rejects_zero_slot() {
+        assert!(CompiledFragShader::new(mock_uniform_kernel, 0, 0, 0, false, false).is_none());
+        assert!(CompiledFragShader::new(mock_uniform_kernel, 1, 0, 0, false, false).is_some());
+    }
+
     #[test]
     fn eval_compiled_frag_runs_invoker_and_writes_rgba() {
-        let shader = CompiledFragShader {
-            invoker: mock_uniform_kernel,
-            slot: 7,
-            inputs: 0,
-            uniforms: 4,
-            has_discard: false,
-            uses_aux: false,
-        };
+        let shader =
+            CompiledFragShader::new(mock_uniform_kernel, 7, 0, 4, false, false).expect("shader");
         let mut outs = [[Lane16::zero(); 4]];
         let ok = eval_compiled_frag(
             shader,
@@ -283,15 +347,11 @@ mod tests {
     }
 
     #[test]
-    fn eval_compiled_frag_returns_false_on_short_inputs_or_zero_return() {
-        let short_inputs = CompiledFragShader {
-            invoker: mock_uniform_kernel,
-            slot: 7,
-            inputs: 2,
-            uniforms: 4,
-            has_discard: false,
-            uses_aux: false,
-        };
+    fn eval_compiled_frag_rejects_short_inputs_and_uniforms() {
+        let short_inputs =
+            CompiledFragShader::new(panic_invoker, 7, 2, 4, false, false).expect("shader");
+        let short_uniforms =
+            CompiledFragShader::new(panic_invoker, 7, 0, 5, false, false).expect("shader");
         let mut outs = [[Lane16::zero(); 4]];
         assert!(!eval_compiled_frag(
             short_inputs,
@@ -303,18 +363,39 @@ mod tests {
             None,
             None,
         ));
-        let fallback_slot = CompiledFragShader {
-            invoker: mock_uniform_kernel,
-            slot: 0,
-            inputs: 0,
-            uniforms: 4,
-            has_discard: false,
-            uses_aux: false,
-        };
         assert!(!eval_compiled_frag(
-            fallback_slot,
+            short_uniforms,
             &[],
             &[1.0; 4],
+            &NullSampler,
+            Lane16::splat_f32(1.0),
+            &mut outs,
+            None,
+            None,
+        ));
+    }
+
+    #[test]
+    fn eval_compiled_frag_rejects_missing_discard_mask_or_aux() {
+        let needs_discard =
+            CompiledFragShader::new(panic_invoker, 7, 0, 0, true, false).expect("shader");
+        let needs_aux =
+            CompiledFragShader::new(panic_invoker, 7, 0, 0, false, true).expect("shader");
+        let mut outs = [[Lane16::zero(); 4]];
+        assert!(!eval_compiled_frag(
+            needs_discard,
+            &[],
+            &[],
+            &NullSampler,
+            Lane16::splat_f32(1.0),
+            &mut outs,
+            None,
+            None,
+        ));
+        assert!(!eval_compiled_frag(
+            needs_aux,
+            &[],
+            &[],
             &NullSampler,
             Lane16::splat_f32(1.0),
             &mut outs,

@@ -509,7 +509,17 @@ impl GlContext {
         let Some(program) = self.programs.get_mut(&prog) else {
             return false;
         };
-        if !program.linked || program.compiled.is_none() {
+        if !program.linked {
+            return false;
+        }
+        let Some(compiled) = program.compiled.as_ref() else {
+            return false;
+        };
+        if compiled.fs.reflection.color_output_count > 1
+            || shader.slot() == 0
+            || usize::from(shader.inputs()) > usize::from(compiled.total_varying_slots)
+            || usize::from(shader.uniforms()) > usize::from(compiled.fs_uniform_f32s)
+        {
             return false;
         }
         program.fast_kernel = Some(Box::new(NativeFragKernel::CompiledWasm(shader)));
