@@ -490,6 +490,8 @@ impl<'t> LineFinder<'t> {
                 edges: &s.edges_pool,
                 advances: &s.item_advances,
                 flags: &s.item_flags,
+                clone_start: &s.clone_start,
+                clone_end: &s.clone_end,
                 fonts: &ctx.text.fonts,
                 style,
                 inline,

@@ -55,6 +55,10 @@ pub(super) fn apply(s: &mut InlineScratch) -> bool {
         shaped,
         ..
     } = s;
+    // Every punctuation class is above ASCII, so an ASCII buffer has no pair to trim.
+    if collapsed_buf.is_ascii() {
+        return false;
+    }
     let mut prev: Option<CharRef> = None;
     let mut changed = false;
     for &item in items.iter() {

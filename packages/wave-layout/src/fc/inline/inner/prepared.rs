@@ -316,18 +316,8 @@ fn rare_triple(list: &[(u32, NodeId, u32)], at: &mut usize, index: usize) -> Opt
 impl StoredItems {
     fn new(items: &[Item], atomics_pool: &[Atomic], edges_pool: &[Edge]) -> Self {
         let mut stored = Vec::with_capacity(items.len());
-        let mut atomics = Vec::with_capacity(
-            items
-                .iter()
-                .filter(|item| matches!(item, Item::Atomic(_)))
-                .count(),
-        );
-        let mut edges = Vec::with_capacity(
-            items
-                .iter()
-                .filter(|item| matches!(item, Item::Edge(_)))
-                .count(),
-        );
+        let mut atomics = Vec::new();
+        let mut edges = Vec::new();
         let mut edge_bases = Vec::new();
         let mut newlines = Vec::new();
         for (index, item) in items.iter().enumerate() {
@@ -790,6 +780,8 @@ struct ContentData {
     items: StoredItems,
     parts: StoredParts,
     glyphs: StoredGlyphs,
+    advances: Box<[f32]>,
+    flags: Box<[u8]>,
     para_bidi: Box<[BidiRun]>,
     para_base: Box<[(u32, bool)]>,
     rare: Option<Box<ContentRare>>,
@@ -802,6 +794,8 @@ impl ContentData {
             + self.items.bytes()
             + self.parts.bytes()
             + self.glyphs.bytes()
+            + self.advances.len() * size_of::<f32>()
+            + self.flags.len()
             + self.para_bidi.len() * size_of::<BidiRun>()
             + self.para_base.len() * size_of::<(u32, bool)>()
             + self.rare.as_deref().map_or(0, ContentRare::bytes)
@@ -1240,6 +1234,8 @@ pub(super) fn prepare(
             items: StoredItems::new(&s.items, &s.atomics_pool, &s.edges_pool),
             parts: StoredParts::new(&s.parts_pool),
             glyphs: StoredGlyphs::new(&s.shaped.glyphs),
+            advances: s.item_advances.as_slice().into(),
+            flags: s.item_flags.as_slice().into(),
             para_bidi,
             para_base,
             rare,
@@ -1318,7 +1314,10 @@ fn restore(content: &Content, styles: &[BoxStyle], s: &mut InlineScratch) {
         .restore(&mut s.items, &mut s.atomics_pool, &mut s.edges_pool);
     data.parts.restore(&mut s.parts_pool);
     data.glyphs.restore(&mut s.shaped.glyphs);
-    s.sync_item_soa();
+    s.item_advances.extend_from_slice(&data.advances);
+    s.item_flags.extend_from_slice(&data.flags);
+    s.refresh_clone_widths();
+    s.refresh_pass_flags(content.key.base_rtl);
     if data.para_bidi.is_empty() {
         if !data.text.is_empty() {
             s.para_bidi.push(BidiRun {

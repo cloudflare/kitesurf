@@ -403,6 +403,8 @@ fn full_widths(
         &s.edges_pool,
         &s.item_advances,
         &s.item_flags,
+        &s.clone_start,
+        &s.clone_end,
         &s.float_sizes,
         &s.breakable,
         indent,

@@ -141,6 +141,18 @@ pub struct InlineScratch {
     /// Advance and flags of each item, parallel to `items` for the hot scans.
     pub(super) item_advances: Vec<f32>,
     pub(super) item_flags: Vec<u8>,
+    /// Clone edge widths open at each gap between items, empty when no edge clones.
+    clone_start: Vec<f32>,
+    clone_end: Vec<f32>,
+    /// Nearest raw item before and after each index that takes part in breaking.
+    next_break_text: Vec<u32>,
+    prev_break_text: Vec<u32>,
+    /// Reused probe buffers for the boundary break test.
+    probe: String,
+    probe_breaks: Vec<BreakOpportunity>,
+    /// Whether the pass has any non-zero bidi level or any inline box edge.
+    has_bidi: bool,
+    has_inline_edges: bool,
     pub(super) floats: Vec<LineFloat>,
     pub(super) float_atoms: Vec<Atomic>,
     float_sizes: Vec<IntrinsicSizes>,
@@ -216,6 +228,11 @@ impl InlineScratch {
         trim(&mut self.edges_pool);
         trim(&mut self.item_advances);
         trim(&mut self.item_flags);
+        trim(&mut self.clone_start);
+        trim(&mut self.clone_end);
+        trim(&mut self.next_break_text);
+        trim(&mut self.prev_break_text);
+        trim(&mut self.probe_breaks);
         trim(&mut self.floats);
         trim(&mut self.float_atoms);
         trim(&mut self.float_sizes);
@@ -285,6 +302,21 @@ impl InlineScratch {
         self.item_flags[index] = flags;
     }
 
+    /// Rebuild the clone edge widths from the items and their edges.
+    fn refresh_clone_widths(&mut self) {
+        let Self { items, edges_pool, clone_start, clone_end, .. } = self;
+        clone_edge_widths_into(items, edges_pool, clone_start, clone_end);
+    }
+
+    /// Refresh the per-pass bidi and inline-edge flags.
+    fn refresh_pass_flags(&mut self, base_rtl: bool) {
+        self.has_bidi = base_rtl
+            || self.parts_pool.iter().any(|part| part.level != 0)
+            || self.edges_pool.iter().any(|edge| edge.level != 0)
+            || self.atomics_pool.iter().any(|atom| atom.level != 0);
+        self.has_inline_edges = self.edges_pool.iter().any(|edge| edge.node_id.is_some());
+    }
+
     /// Rebuild the item SoA from the items and their pools.
     fn sync_item_soa(&mut self) {
         self.item_advances.clear();
@@ -315,6 +347,14 @@ impl InlineScratch {
         self.edges_pool.clear();
         self.item_advances.clear();
         self.item_flags.clear();
+        self.clone_start.clear();
+        self.clone_end.clear();
+        self.next_break_text.clear();
+        self.prev_break_text.clear();
+        self.probe.clear();
+        self.probe_breaks.clear();
+        self.has_bidi = false;
+        self.has_inline_edges = false;
         self.floats.clear();
         self.float_atoms.clear();
         self.float_sizes.clear();
@@ -773,6 +813,7 @@ struct ShapeInput<'a> {
     source: &'a str,
     node_id: Option<NodeId>,
     style: &'a BoxStyle,
+    features: &'a wave_text::shape::ShapeFeatures,
     font_key: u64,
     level: u8,
     trim: usize,
@@ -804,6 +845,8 @@ struct PlanInput<'a> {
     edges: &'a [Edge],
     advances: &'a [f32],
     flags: &'a [u8],
+    clone_start: &'a [f32],
+    clone_end: &'a [f32],
     fonts: &'a wave_text::fonts::FontRegistry,
     style: &'a BoxStyle,
     inline: f32,
@@ -1017,7 +1060,7 @@ pub fn measure_beside_floats(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &Con
         s.items[idx] = Item::Atomic(at);
         s.refresh_item(idx);
     }
-    let (mut result, float_run) = measure_items(&s.items, &s.parts_pool, &s.atomics_pool, &s.edges_pool, &s.item_advances, &s.item_flags, &s.float_sizes, &s.breakable, indent, allow_wrap, float_run);
+    let (mut result, float_run) = measure_items(&s.items, &s.parts_pool, &s.atomics_pool, &s.edges_pool, &s.item_advances, &s.item_flags, &s.clone_start, &s.clone_end, &s.float_sizes, &s.breakable, indent, allow_wrap, float_run);
     result.min_content = ceil_to_layout_unit(result.min_content);
     result.max_content = ceil_to_layout_unit(result.max_content);
     if style.has_inline_size_containment() {
@@ -1297,6 +1340,8 @@ fn prepare_first_line(
             edges: &s.edges_pool,
             advances: &s.item_advances,
             flags: &s.item_flags,
+            clone_start: &s.clone_start,
+            clone_end: &s.clone_end,
             fonts: &ctx.text.fonts,
             style,
             inline,
@@ -1675,6 +1720,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         s.refresh_item(idx);
     }
     assign_edge_levels(&mut s.items, &mut s.edges_pool, &s.parts_pool, &s.atomics_pool);
+    s.refresh_pass_flags(direction == Direction::Rtl);
     let has_atomic_or_oof = s
         .items
         .iter()
@@ -1700,6 +1746,8 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         edges: &s.edges_pool,
         advances: &s.item_advances,
         flags: &s.item_flags,
+        clone_start: &s.clone_start,
+        clone_end: &s.clone_end,
         fonts: &ctx.text.fonts,
         style,
         inline,
@@ -2894,6 +2942,24 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
     let mut open_inset = 0.0f32;
     let mut markers = false;
     s.open_edges.clear();
+    s.next_break_text.clear();
+    s.next_break_text.resize(s.raw.len(), u32::MAX);
+    let mut next = u32::MAX;
+    for index in (0..s.raw.len()).rev() {
+        s.next_break_text[index] = next;
+        if takes_part_in_breaking(&s.raw[index]) {
+            next = u32::try_from(index).unwrap_or(u32::MAX);
+        }
+    }
+    s.prev_break_text.clear();
+    s.prev_break_text.resize(s.raw.len(), u32::MAX);
+    let mut prev = u32::MAX;
+    for index in 0..s.raw.len() {
+        s.prev_break_text[index] = prev;
+        if takes_part_in_breaking(&s.raw[index]) {
+            prev = u32::try_from(index).unwrap_or(u32::MAX);
+        }
+    }
     for ri in 0..s.raw.len() {
         let Some(raw) = s.raw.get(ri).copied() else { continue };
         match raw {
@@ -2920,7 +2986,7 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
                 let boundary_break = if text.symbol_marker {
                     marker_ends_with_break(boxes, s, ri)
                 } else {
-                    boundary_break_after(&s.raw, ri, &s.collapsed_buf, cfg)
+                    boundary_break_after(s, ri, cfg)
                 };
                 let next = if boundary_break { None } else { joinable_text(boxes, s, ri) };
                 let next = next.map(|next| {
@@ -3023,6 +3089,8 @@ fn shape_items(ctx: &mut LayoutCtx<'_>, s: &mut InlineScratch, advance_only: boo
     if trimmed || markers {
         s.sync_item_soa();
     }
+    s.refresh_clone_widths();
+    s.refresh_pass_flags(base_rtl);
 }
 pub(crate) fn node_language(
     doc: Option<&wave_dom::Document>,
@@ -3389,7 +3457,16 @@ fn marker_ends_with_break(boxes: &BoxTree, s: &InlineScratch, marker: usize) -> 
     let Some(Raw::Text(text)) = next else { return true };
     style_by_id(boxes, &s.dom_styles, text.style_id).white_space.allows_wrap()
 }
-fn boundary_break_after(raw: &[Raw], ri: usize, collapsed_buf: &str, cfg: LineBreakConfig) -> bool {
+fn boundary_break_after(s: &mut InlineScratch, ri: usize, cfg: LineBreakConfig) -> bool {
+    let InlineScratch {
+        raw,
+        collapsed_buf,
+        next_break_text,
+        prev_break_text,
+        probe,
+        probe_breaks,
+        ..
+    } = s;
     if !cfg.white_space.allows_wrap() { return false; }
     let Some(Raw::Text(text)) = raw.get(ri).copied() else { return false };
     let start = text.start as usize;
@@ -3397,7 +3474,8 @@ fn boundary_break_after(raw: &[Raw], ri: usize, collapsed_buf: &str, cfg: LineBr
     let source = &collapsed_buf[start..end];
     if source.is_empty() { return false; }
     // A line may break before a box on it whatever character comes first, even a no-break space.
-    let after = raw[ri + 1..].iter().find(|item| takes_part_in_breaking(item));
+    let after_at = next_break_text.get(ri).copied().unwrap_or(u32::MAX);
+    let after = usize::try_from(after_at).ok().and_then(|index| raw.get(index));
     if matches!(after, Some(Raw::Atomic(..))) { return true; }
     let Some(next) = breaking_text(after) else {
         return source.chars().next_back().is_some_and(|c| matches!(c, ' ' | '\t'));
@@ -3408,18 +3486,20 @@ fn boundary_break_after(raw: &[Raw], ri: usize, collapsed_buf: &str, cfg: LineBr
     if next_source.is_empty() {
         return source.chars().next_back().is_some_and(|c| matches!(c, ' ' | '\t'));
     }
-    let mut probe = String::with_capacity(16);
+    probe.clear();
     let mut tail_chars = source.chars().rev();
     let last_ch = tail_chars.next();
     let prev_ch = tail_chars.next().or_else(|| {
-        let prev = breaking_text(raw[..ri].iter().rev().find(|item| takes_part_in_breaking(item)))?;
+        let prev_at = prev_break_text.get(ri).copied().unwrap_or(u32::MAX);
+        let prev = usize::try_from(prev_at).ok().and_then(|index| raw.get(index));
+        let prev = breaking_text(prev)?;
         let ps = prev.start as usize;
         let pe = ps.saturating_add(prev.len as usize).min(collapsed_buf.len());
         collapsed_buf[ps..pe].chars().next_back()
     });
     if let Some(ch) = prev_ch { probe.push(ch); }
     // White space alone at the end of a ruby breaks like a letter.
-    let is_tail = source.chars().all(|ch| ch == ' ') && is_ruby_tail(raw, ri);
+    let is_tail = source.chars().all(|ch| ch == ' ') && is_ruby_tail(raw.as_slice(), ri);
     if let Some(ch) = last_ch { probe.push(if is_tail { 'a' } else { ch }); }
     let boundary = probe.len();
     if matches!(after, Some(Raw::Ruby(_, _, _, mark)) if mark.content == BaseContent::Nothing) {
@@ -3427,8 +3507,9 @@ fn boundary_break_after(raw: &[Raw], ri: usize, collapsed_buf: &str, cfg: LineBr
     } else {
         probe.extend(next_source.chars().take(2));
     }
-    let mut probe_breaks = Vec::new();
-    line_break_opportunities_configured(&probe, probe.is_ascii(), cfg, &mut probe_breaks);
+    probe_breaks.clear();
+    let ascii = probe.is_ascii();
+    line_break_opportunities_configured(probe.as_str(), ascii, cfg, probe_breaks);
     probe_breaks.iter().any(|b| b.byte_offset as usize == boundary && !b.mandatory && !b.soft_hyphen)
 }
 
@@ -3488,6 +3569,7 @@ fn shape_text(
     let is_vertical = style.writing_mode.is_vertical();
     let continues_word = s.text_piece(text.node_id, text.start).is_some_and(|piece| piece.continues_word);
     let source_offset = s.source_offset(text.start);
+    let features = shape_features_for(style);
     let mut metrics_memo: FontMetricsMemo = None;
     let InlineScratch { collapsed_buf, bidi, para_bidi, breaks, parts_pool, shaped, items, item_advances, item_flags, dom_styles, size_use, breakable, .. } = s;
     let source = collapsed_buf.get(source_start..source_end).unwrap_or("");
@@ -3563,6 +3645,7 @@ fn shape_text(
                     source,
                     node_id: text.node_id,
                     style,
+                    features: &features,
                     font_key,
                     level: $level,
                     trim,
@@ -3773,7 +3856,6 @@ fn shape_text(
                     word_spacing: style.word_spacing(),
                     options: shape_options(style, weight),
                 };
-                let features = shape_features_for(style);
                 let run = shaper.shape_hyphen_with_features(params, &features, shaped);
                 let (ascent, descent, line_height) = part_metrics_memo(fonts, Some(font), style, &mut metrics_memo);
                 parts_pool.push(Part {
@@ -4115,12 +4197,16 @@ fn shape_features_for(style: &BoxStyle) -> wave_text::shape::ShapeFeatures {
         FontVariantCapsMode::Unicase => CapsMode::Unicase,
         FontVariantCapsMode::TitlingCaps => CapsMode::TitlingCaps,
     };
-    let extra_features: Box<[([u8; 4], u32)]> = style
-        .font_feature_settings()
-        .iter()
-        .copied()
-        .collect::<Vec<_>>()
-        .into_boxed_slice();
+    let extra_features: Box<[([u8; 4], u32)]> = if style.font_feature_settings().is_empty() {
+        Box::default()
+    } else {
+        style
+            .font_feature_settings()
+            .iter()
+            .copied()
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+    };
     ShapeFeatures {
         small_caps: false,
         caps,
@@ -4174,7 +4260,7 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
         None => ShapeContext::default(),
     };
     let (ascent, descent, line_height) = part_metrics_memo(input.fonts, font, style, &mut *input.metrics_memo);
-    let features = shape_features_for(style);
+    let features = input.features;
     if input.advance_only {
         let trim_local = if tab.is_none() && input.trim < end {
             map_original_to_transformed(cluster_map.as_deref(), input.trim.saturating_sub(start), shaped_text.len())
@@ -4189,7 +4275,7 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
                 context,
                 trim_local,
                 known_single_word,
-                &features,
+                features,
                 input.out,
             );
         *input.trailing += trailing_width;
@@ -4232,7 +4318,7 @@ fn shape_piece_with_font(input: &mut ShapeInput<'_>, start: usize, end: usize, t
     }
     let run_index = input.out.runs.len();
     let glyph_start = input.out.glyphs.len();
-    input.shaper.shape_run_in_context_with_features(params, context, &features, input.out);
+    input.shaper.shape_run_in_context_with_features(params, context, features, input.out);
     if run_index == input.out.runs.len() { return; }
     if let Some(map) = cluster_map.as_deref() {
         remap_glyph_clusters(&mut input.out.glyphs[glyph_start..], offset, map);
@@ -4429,12 +4515,11 @@ impl Clusters {
     }
 }
 #[allow(clippy::too_many_arguments)]
-fn measure_items(items: &[Item], pool: &[Part], atomics: &[Atomic], edges: &[Edge], advances: &[f32], flags: &[u8], floats: &[IntrinsicSizes], breakable: &[(u32, Clusters)], indent: f32, wrap: bool, mut float_run: f32) -> (IntrinsicSizes, f32) {
+fn measure_items(items: &[Item], pool: &[Part], atomics: &[Atomic], edges: &[Edge], advances: &[f32], flags: &[u8], clone_start: &[f32], clone_end: &[f32], floats: &[IntrinsicSizes], breakable: &[(u32, Clusters)], indent: f32, wrap: bool, mut float_run: f32) -> (IntrinsicSizes, f32) {
     let mut breakable = breakable.iter().peekable();
     let (mut min, mut max, mut segment, mut line, mut trailing, mut kept) =
         (0.0f32, 0.0f32, 0.0f32, indent, 0.0f32, 0.0f32);
     let mut first = true;
-    let (clone_start, clone_end) = clone_edge_widths(items, edges);
     for (index, item) in items.iter().enumerate() {
         if let Item::Float(index) = item {
             let Some(sizes) = floats.get(*index as usize) else { continue };
@@ -4633,12 +4718,14 @@ impl EdgeGap {
 
 /// Widths of the clone edges open at each position between items: `start[p]` opens a line that
 /// starts at p, `end[p]` closes a line that ends at p.
-fn clone_edge_widths(items: &[Item], edges: &[Edge]) -> (Vec<f32>, Vec<f32>) {
+fn clone_edge_widths_into(items: &[Item], edges: &[Edge], start: &mut Vec<f32>, end: &mut Vec<f32>) {
+    start.clear();
+    end.clear();
     if !items.iter().any(|item| matches!(item, Item::Edge(index) if edges.get(*index as usize).is_some_and(|edge| edge.clone))) {
-        return (Vec::new(), Vec::new());
+        return;
     }
-    let mut start = vec![0.0f32; items.len() + 1];
-    let mut end = vec![0.0f32; items.len() + 1];
+    start.resize(items.len() + 1, 0.0);
+    end.resize(items.len() + 1, 0.0);
     let mut open: Vec<(usize, f32, f32)> = Vec::new();
     for (at, item) in items.iter().enumerate() {
         let Item::Edge(index) = item else { continue };
@@ -4659,7 +4746,6 @@ fn clone_edge_widths(items: &[Item], edges: &[Edge]) -> (Vec<f32>, Vec<f32>) {
         start[at] += start[at - 1];
         end[at] += end[at - 1];
     }
-    (start, end)
 }
 
 /// The collapsed-buffer offset of the first glyph an item carries.
@@ -4705,9 +4791,8 @@ impl TailSpaces {
 
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
 fn make_plans(input: PlanInput<'_>, alignment: &mut Alignment, floats: &mut [LineFloat], exclusions: &mut ExclusionSpace, plans: &mut Vec<Plan>) -> f32 {
-    let PlanInput { items, parts_pool, atomics, edges, advances, flags, fonts, style, inline, block_origin, exclusion_inline_origin, indent, strut_height, first_line_style, wrap, quirks, para_base, annotation_space, track_ruby, holds_annotations, line_ends, trim_start } = input;
+    let PlanInput { items, parts_pool, atomics, edges, advances, flags, clone_start, clone_end, fonts, style, inline, block_origin, exclusion_inline_origin, indent, strut_height, first_line_style, wrap, quirks, para_base, annotation_space, track_ruby, holds_annotations, line_ends, trim_start } = input;
     plans.clear();
-    let (clone_start, clone_end) = clone_edge_widths(items, edges);
     // From here on there are only the ends of boxes, floats and chances to break.
     let closing_start = items
         .iter()
@@ -5330,43 +5415,51 @@ fn emit_line_items(
         || (style.text_overflow_ellipsis() && plan.used - plan.trailing > available + FIT_SLACK))
         && !s.visuals.is_empty();
     let ellipsis = if ellipsis_needed { shape_ellipsis(ctx, s, style) } else { None };
-    s.levels.clear();
-    s.levels.extend(s.visuals.iter().map(|e| e.level));
-    s.line_ranges.clear();
-    for visual in &s.visuals {
-        match visual.item {
-            Visual::Text(item, part_idx) => {
-                if let Some(Item::Text(text)) = s.items.get(item) {
-                    let Some(part) = text.parts(&s.parts_pool).get(part_idx) else {
-                        s.line_ranges.push((0, 0));
-                        continue;
-                    };
-                    if part.bidi_only {
-                        s.line_ranges.push((0, 0));
+    let simple = !plan.base_rtl
+        && !s.has_bidi
+        && !s.has_inline_edges
+        && style.writing_mode != WritingMode::SidewaysLr;
+    if simple {
+        s.order.clear();
+    } else {
+        s.levels.clear();
+        s.levels.extend(s.visuals.iter().map(|e| e.level));
+        s.line_ranges.clear();
+        for visual in &s.visuals {
+            match visual.item {
+                Visual::Text(item, part_idx) => {
+                    if let Some(Item::Text(text)) = s.items.get(item) {
+                        let Some(part) = text.parts(&s.parts_pool).get(part_idx) else {
+                            s.line_ranges.push((0, 0));
+                            continue;
+                        };
+                        if part.bidi_only {
+                            s.line_ranges.push((0, 0));
+                        } else {
+                            let base = part.text_base as usize;
+                            let start = base.saturating_add(part.run.source_start as usize).min(s.collapsed_buf.len());
+                            let end = base.saturating_add(part.run.source_end as usize).min(s.collapsed_buf.len());
+                            s.line_ranges.push((start, end.max(start)));
+                        }
                     } else {
-                        let base = part.text_base as usize;
-                        let start = base.saturating_add(part.run.source_start as usize).min(s.collapsed_buf.len());
-                        let end = base.saturating_add(part.run.source_end as usize).min(s.collapsed_buf.len());
-                        s.line_ranges.push((start, end.max(start)));
+                        s.line_ranges.push((0, 0));
                     }
-                } else {
-                    s.line_ranges.push((0, 0));
                 }
+                Visual::Atomic(item) => {
+                    let start = if let Some(Item::Atomic(index)) = s.items.get(item) { s.atomics_pool.get(*index as usize).map_or(0, |atom| atom.bidi_offset as usize) } else { 0 };
+                    s.line_ranges.push((start, start + ATOMIC_PLACEHOLDER.len_utf8()));
+                }
+                Visual::Edge(_) => s.line_ranges.push((0, 0)),
             }
-            Visual::Atomic(item) => {
-                let start = if let Some(Item::Atomic(index)) = s.items.get(item) { s.atomics_pool.get(*index as usize).map_or(0, |atom| atom.bidi_offset as usize) } else { 0 };
-                s.line_ranges.push((start, start + ATOMIC_PLACEHOLDER.len_utf8()));
-            }
-            Visual::Edge(_) => s.line_ranges.push((0, 0)),
         }
+        reset_trailing_line_ws_levels(&s.collapsed_buf, style.direction == Direction::Rtl, &s.line_ranges, &mut s.levels);
+        visual_reorder_levels_into(&s.levels, &mut s.order);
+        if s.edge_ranges.len() != s.items.len() {
+            compute_edge_ranges(&s.items, &s.edges_pool, &mut s.edge_ranges);
+        }
+        reorder_inline_edges_for_bidi(&s.items, &s.parts_pool, &s.edges_pool, &s.visuals, &mut s.order, (plan.start, plan.end), &s.edge_ranges);
+        if style.writing_mode == WritingMode::SidewaysLr { s.order.reverse(); }
     }
-    reset_trailing_line_ws_levels(&s.collapsed_buf, style.direction == Direction::Rtl, &s.line_ranges, &mut s.levels);
-    visual_reorder_levels_into(&s.levels, &mut s.order);
-    if s.edge_ranges.len() != s.items.len() {
-        compute_edge_ranges(&s.items, &s.edges_pool, &mut s.edge_ranges);
-    }
-    reorder_inline_edges_for_bidi(&s.items, &s.parts_pool, &s.edges_pool, &s.visuals, &mut s.order, (plan.start, plan.end), &s.edge_ranges);
-    if style.writing_mode == WritingMode::SidewaysLr { s.order.reverse(); }
     for span in s.active_spans.iter_mut() {
         span.min_x = f32::INFINITY;
         span.max_x = f32::NEG_INFINITY;
@@ -5382,6 +5475,10 @@ fn emit_line_items(
     } else {
         origin + start_pad
     };
+    if simple && ellipsis.is_some() {
+        s.order.clear();
+        s.order.extend(0..s.visuals.len());
+    }
     let cut = ellipsis.as_ref().map(|shape| {
         let room = (available - shape.advance).max(0.0);
         let edge = if high_start { container_inline - origin - room } else { origin + room };
@@ -5389,9 +5486,16 @@ fn emit_line_items(
     });
     let left_edge = cursor;
     let mut previous_extra = 0.0f32;
-    let order_len = s.order.len();
+    let order_len = if simple { s.visuals.len() } else { s.order.len() };
     for order_index in 0..order_len {
-        let Some(&visual_index) = s.order.get(order_index) else { continue };
+        let visual_index = if simple {
+            order_index
+        } else {
+            match s.order.get(order_index) {
+                Some(&visual_index) => visual_index,
+                None => continue,
+            }
+        };
         let Some(&entry) = s.visuals.get(visual_index) else { continue };
         let shown = cut.as_ref().map_or(Shown::All, |cut| cut.shown.get(visual_index).copied().unwrap_or(Shown::All));
         match entry.item {

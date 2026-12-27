@@ -165,6 +165,9 @@ pub(super) fn make_atomics(
         s.refresh_item(index);
         atomic_nodes.push((index, node));
     }
+    if s.atomics_pool.iter().any(|atom| atom.level != 0) {
+        s.has_bidi = true;
+    }
     atomic_nodes
 }
 
@@ -212,65 +215,73 @@ pub(super) fn place_atomics(
             trims,
             &mut s.visuals,
         );
-        s.levels.clear();
-        s.levels.extend(s.visuals.iter().map(|entry| entry.level));
-        s.line_ranges.clear();
-        for visual in &s.visuals {
-            match visual.item {
-                Visual::Text(item, part_idx) => {
-                    if let Some(Item::Text(text)) = s.items.get(item) {
-                        let part = text.parts(&s.parts_pool)[part_idx];
-                        if part.bidi_only {
-                            s.line_ranges.push((0, 0));
+        let simple = !plan.base_rtl
+            && !s.has_bidi
+            && !s.has_inline_edges
+            && style.writing_mode != WritingMode::SidewaysLr;
+        if simple {
+            s.order.clear();
+        } else {
+            s.levels.clear();
+            s.levels.extend(s.visuals.iter().map(|entry| entry.level));
+            s.line_ranges.clear();
+            for visual in &s.visuals {
+                match visual.item {
+                    Visual::Text(item, part_idx) => {
+                        if let Some(Item::Text(text)) = s.items.get(item) {
+                            let part = text.parts(&s.parts_pool)[part_idx];
+                            if part.bidi_only {
+                                s.line_ranges.push((0, 0));
+                            } else {
+                                let base = part.text_base as usize;
+                                let start = base
+                                    .saturating_add(part.run.source_start as usize)
+                                    .min(s.collapsed_buf.len());
+                                let end = base
+                                    .saturating_add(part.run.source_end as usize)
+                                    .min(s.collapsed_buf.len());
+                                s.line_ranges.push((start, end.max(start)));
+                            }
                         } else {
-                            let base = part.text_base as usize;
-                            let start = base
-                                .saturating_add(part.run.source_start as usize)
-                                .min(s.collapsed_buf.len());
-                            let end = base
-                                .saturating_add(part.run.source_end as usize)
-                                .min(s.collapsed_buf.len());
-                            s.line_ranges.push((start, end.max(start)));
+                            s.line_ranges.push((0, 0));
                         }
-                    } else {
-                        s.line_ranges.push((0, 0));
                     }
+                    Visual::Atomic(item) => {
+                        let start = if let Some(Item::Atomic(index)) = s.items.get(item) {
+                            s.atomics_pool
+                                .get(*index as usize)
+                                .map_or(0, |atom| atom.bidi_offset as usize)
+                        } else {
+                            0
+                        };
+                        s.line_ranges
+                            .push((start, start + ATOMIC_PLACEHOLDER.len_utf8()));
+                    }
+                    Visual::Edge(_) => s.line_ranges.push((0, 0)),
                 }
-                Visual::Atomic(item) => {
-                    let start = if let Some(Item::Atomic(index)) = s.items.get(item) {
-                        s.atomics_pool
-                            .get(*index as usize)
-                            .map_or(0, |atom| atom.bidi_offset as usize)
-                    } else {
-                        0
-                    };
-                    s.line_ranges
-                        .push((start, start + ATOMIC_PLACEHOLDER.len_utf8()));
-                }
-                Visual::Edge(_) => s.line_ranges.push((0, 0)),
             }
-        }
-        reset_trailing_line_ws_levels(
-            &s.collapsed_buf,
-            style.direction == Direction::Rtl,
-            &s.line_ranges,
-            &mut s.levels,
-        );
-        visual_reorder_levels_into(&s.levels, &mut s.order);
-        if s.edge_ranges.len() != s.items.len() {
-            compute_edge_ranges(&s.items, &s.edges_pool, &mut s.edge_ranges);
-        }
-        reorder_inline_edges_for_bidi(
-            &s.items,
-            &s.parts_pool,
-            &s.edges_pool,
-            &s.visuals,
-            &mut s.order,
-            (plan.start, plan.end),
-            &s.edge_ranges,
-        );
-        if style.writing_mode == WritingMode::SidewaysLr {
-            s.order.reverse();
+            reset_trailing_line_ws_levels(
+                &s.collapsed_buf,
+                style.direction == Direction::Rtl,
+                &s.line_ranges,
+                &mut s.levels,
+            );
+            visual_reorder_levels_into(&s.levels, &mut s.order);
+            if s.edge_ranges.len() != s.items.len() {
+                compute_edge_ranges(&s.items, &s.edges_pool, &mut s.edge_ranges);
+            }
+            reorder_inline_edges_for_bidi(
+                &s.items,
+                &s.parts_pool,
+                &s.edges_pool,
+                &s.visuals,
+                &mut s.order,
+                (plan.start, plan.end),
+                &s.edge_ranges,
+            );
+            if style.writing_mode == WritingMode::SidewaysLr {
+                s.order.reverse();
+            }
         }
         let line_used = ceil_to_layout_unit(s.visuals.iter().map(|entry| entry.width).sum());
         let container_inline = if style.writing_mode.is_vertical() {
@@ -287,7 +298,20 @@ pub(super) fn place_atomics(
             line_origin + plan.start_pad
         };
         let line_block_baseline = block_baseline(style.writing_mode, ascent, descent);
-        for &visual_index in &s.order {
+        let order_len = if simple {
+            s.visuals.len()
+        } else {
+            s.order.len()
+        };
+        for order_index in 0..order_len {
+            let visual_index = if simple {
+                order_index
+            } else {
+                match s.order.get(order_index) {
+                    Some(&visual_index) => visual_index,
+                    None => continue,
+                }
+            };
             let entry = s.visuals[visual_index];
             if let Visual::Atomic(item) = entry.item {
                 let atom = match s.items.get(item) {
