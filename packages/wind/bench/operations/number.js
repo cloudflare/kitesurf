@@ -2,8 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Everyday operations on small data, each run `n` times by steps.mjs. They return their
-// last result, so that no engine can skip the work.
+// Everyday operations on small data, each run `n` times by steps.mjs.
+/* oxlint-disable no-unused-vars -- What an operation leaves unused is part of its work. */
 var cases = (() => {
   const prices = [12.5, 1999.99, 0.1, 1234567.891];
   const when = new Date(Date.UTC(2024, 2, 15, 13, 45, 30));

@@ -79,6 +79,8 @@ async function warmUp() {
 }
 
 export default {
+  /** @param {{run: Function}} bench
+   * @returns {Promise<void>} */
   async bench(bench) {
     if (workload.warm) await warmUp();
     const vm = start(engine);

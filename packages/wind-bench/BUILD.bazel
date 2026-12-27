@@ -19,8 +19,7 @@ _ALLOCATOR = [
         edition = "2024",
         exec_properties = exec_properties,
         platform = platform,
-        rustc_flags = rustc_flags + ["--check-cfg=cfg(shipped_allocator)"] +
-                      (["--cfg=shipped_allocator"] if shipped_allocator else []),
+        rustc_flags = rustc_flags + (["--cfg=shipped_allocator"] if shipped_allocator else []),
         tags = ["manual"],
         deps = [
             "//packages/wind:wind_standalone",

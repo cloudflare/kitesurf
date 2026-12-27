@@ -2,8 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-// Everyday operations on small data, each run `n` times by steps.mjs. They return their
-// last result, so that no engine can skip the work.
+// Everyday operations on small data, each run `n` times by steps.mjs.
+/* oxlint-disable no-unused-vars -- What an operation leaves unused is part of its work. */
 var cases = (() => {
   const add = (a, b) => a + b;
   function three(a, b, c) {
