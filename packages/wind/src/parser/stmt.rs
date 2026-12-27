@@ -492,7 +492,7 @@ impl Parser<'_> {
             } else {
                 return Err(self.unexpected());
             };
-            let mut consequent: SmallVec<[StmtId; 8]> = SmallVec::new();
+            let mut consequent: SmallVec<[StmtId; 4]> = SmallVec::new();
             while !self.at_punct(Punct::RBrace)
                 && !self.at_kw(Kw::Case)
                 && !self.at_kw(Kw::Default)
