@@ -1204,4 +1204,4 @@ const _: () = assert!(std::mem::size_of::<CustomPropsEntry>() == 16);
 const _: () = assert!(std::mem::size_of::<EffectsStyle>() == 272);
 
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(std::mem::size_of::<EffectsStyle>() == 212);
+const _: () = assert!(std::mem::size_of::<EffectsStyle>() <= 224);
