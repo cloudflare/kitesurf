@@ -335,16 +335,23 @@ impl<'l, 'a, 's> Expander<'l, 'a, 's>
 where
     'a: 's,
 {
+    #[inline(always)]
     fn push_str(&mut self, out: &mut String, s: &str, budgeted: bool) -> Result<(), VarError> {
         if budgeted {
             let next = self.produced.saturating_add(s.len());
             if next > self.max_produced {
-                return Err(VarError::BudgetExceeded);
+                return Err(Self::budget_exceeded());
             }
             self.produced = next;
         }
         out.push_str(s);
         Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn budget_exceeded() -> VarError {
+        VarError::BudgetExceeded
     }
 
     #[inline(never)]

@@ -504,16 +504,16 @@ pub fn parse_transform_list(
     input: &str,
     ctx: &EvalContext,
     limits: &StyleLimits,
-) -> Option<Vec<TransformOp>> {
+) -> Option<SmallVec<[TransformOp; 4]>> {
     let s = input.trim_ascii();
     if s.is_empty() {
         return None;
     }
     if s.eq_ignore_ascii_case("none") {
-        return Some(Vec::new());
+        return Some(SmallVec::new());
     }
     let cap = PRESIZE_CAP.min(limits.max_tokens.max(1));
-    let mut ops = Vec::with_capacity(count_top_level(s, b'(', cap));
+    let mut ops = SmallVec::with_capacity(count_top_level(s, b'(', cap));
     let mut rest = s;
     while !rest.is_empty() {
         if ops.len() >= limits.max_tokens.max(1) {

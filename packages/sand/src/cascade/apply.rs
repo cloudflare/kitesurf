@@ -23,7 +23,7 @@ use crate::computed::{
     AlignValue, BorderStyle, ComputedBox, CornerRadius, CustomPropsId, DisplayMode, EffectsStyle,
     EffectsStyleId, ExtStyle, FlexDirection, FloatSide, FontFamilyId, GenericFamily, GapValue,
     GridStyleId, LengthPct, LengthPctAuto, LineHeightValue, OutlineStyle as OutlineStyleValue,
-    OverflowMode, PaintStyle, PositionKind, RareLayout, Rgba8, StyleId, StylePool,
+    only_transforms, OverflowMode, PaintStyle, PositionKind, RareLayout, Rgba8, StyleId, StylePool,
     TabSize as TabSizeValue, TextAlign as TextAlignValue, TextWrapMode as TextWrapModeValue,
     WhiteSpaceCollapse as WhiteSpaceCollapseValue, WhiteSpaceMode, COLOR_SCHEME_DARK,
     COLOR_SCHEME_LIGHT, FLAG_COLOR_SCHEME_MASK, FLAG_COLOR_SCHEME_SHIFT, FLAG_FONT_SIZE_DEFAULT,
@@ -3505,10 +3505,18 @@ fn apply_extras(
             s.effects_mut(pool).text_shadows,
             parse_text_shadows(v, ctx, env.dark_mode, limits)
         ),
-        Transform => assign_some!(
-            s.effects_mut(pool).transforms,
-            parse_transform_list(v, ctx, limits)
-        ),
+        Transform => {
+            let Some(ops) = parse_transform_list(v, ctx, limits) else {
+                return false;
+            };
+            if s.cold.effects.is_none() && only_transforms(s.effects_ref(pool)) {
+                let id = pool.intern_effects_transforms(&ops);
+                s.paint_mut(pool).effects = id;
+                return true;
+            }
+            s.effects_mut(pool).transforms = ops.into_vec();
+            true
+        }
         Filter => assign_some!(
             s.effects_mut(pool).filters,
             parse_filter_list(v, ctx, env.dark_mode, limits)

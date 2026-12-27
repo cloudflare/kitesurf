@@ -529,10 +529,17 @@ impl FieldOps for GapValue {
 }
 
 /// One border-radius corner, with horizontal and vertical radii.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct CornerRadius {
     pub x: LengthPct,
     pub y: LengthPct,
+}
+
+impl PartialEq for CornerRadius {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        self.x == other.x && self.y == other.y
+    }
 }
 
 impl FieldOps for CornerRadius {
@@ -917,6 +924,7 @@ macro_rules! style_struct {
         }
     ) => {
         style_struct!(@common $(#[$meta])* $name { $($field: $ty = $default),* });
+        style_struct!(@eq_default $name { $($field),* });
         impl Hash for $name {
             fn hash<H: Hasher>(&self, state: &mut H) {
                 $(self.$field.hash_field(state);)*
@@ -929,15 +937,42 @@ macro_rules! style_struct {
         hash: |$self_id:ident, $state_id:ident| $hash:block
     ) => {
         style_struct!(@common $(#[$meta])* $name { $($field: $ty = $default),* });
+        style_struct!(@eq_default $name { $($field),* });
         impl Hash for $name {
             fn hash<H: Hasher>(&$self_id, $state_id: &mut H) $hash
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        $name:ident { $($field:ident: $ty:ty = $default:expr),* $(,)? }
+        eq: |$self_id:ident, $other_id:ident| $eq:block
+    ) => {
+        style_struct!(@common $(#[$meta])* $name { $($field: $ty = $default),* });
+        impl PartialEq for $name {
+            #[inline(always)]
+            fn eq(&$self_id, $other_id: &Self) -> bool $eq
+        }
+        impl Hash for $name {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                $(self.$field.hash_field(state);)*
+            }
+        }
+    };
+    (
+        @eq_default $name:ident { $($field:ident),* $(,)? }
+    ) => {
+        impl PartialEq for $name {
+            #[inline]
+            fn eq(&self, other: &Self) -> bool {
+                true $(&& self.$field == other.$field)*
+            }
         }
     };
     (
         @common $(#[$meta:meta])* $name:ident { $($field:ident: $ty:ty = $default:expr),* $(,)? }
     ) => {
         $(#[$meta])*
-        #[derive(Clone, Copy, Debug, PartialEq)]
+        #[derive(Clone, Copy, Debug)]
         pub struct $name {
             $(pub $field: $ty,)*
         }
@@ -1086,6 +1121,27 @@ style_struct! {
         outline_color: Option<Rgba8> = None,
         outline_offset: f32 = 0.0, effects: EffectsStyleId = EffectsStyleId(0),
         text_decoration_line: u8 = 0, text_decoration_color: Option<Rgba8> = None,
+    }
+    eq: |self, other| {
+        self.color == other.color
+            && self.color_full == other.color_full
+            && self.background_color == other.background_color
+            && self.border_color == other.border_color
+            && self.border_style == other.border_style
+            && self.border_radius[0] == other.border_radius[0]
+            && self.border_radius[1] == other.border_radius[1]
+            && self.border_radius[2] == other.border_radius[2]
+            && self.border_radius[3] == other.border_radius[3]
+            && self.opacity == other.opacity
+            && self.visibility == other.visibility
+            && self.mix_blend_mode == other.mix_blend_mode
+            && self.outline_width == other.outline_width
+            && self.outline_style == other.outline_style
+            && self.outline_color == other.outline_color
+            && self.outline_offset == other.outline_offset
+            && self.effects == other.effects
+            && self.text_decoration_line == other.text_decoration_line
+            && self.text_decoration_color == other.text_decoration_color
     }
 }
 

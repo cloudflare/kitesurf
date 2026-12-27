@@ -77,6 +77,14 @@ fn hash_item<T: Hash>(value: &T) -> u32 {
     hasher.finish() as u32
 }
 
+pub(crate) fn only_transforms(fx: &EffectsStyle) -> bool {
+    fx.box_shadows.is_empty()
+        && fx.text_shadows.is_empty()
+        && fx.filters.is_empty()
+        && fx.background_images.is_empty()
+        && fx.clip_path.is_none()
+}
+
 /// Canonicalize a value on a cold path without inlining its field checks.
 #[cold]
 #[inline(never)]
@@ -463,6 +471,7 @@ pub struct StylePool {
     ext_initials: RefCell<Vec<Option<ExtValue>>>,
     cold: Option<Box<ColdPools>>,
     atoms: LazyAtomTable,
+    transform_scratch: Vec<shadows_transforms::TransformOp>,
 }
 
 impl Default for StylePool {
@@ -509,6 +518,7 @@ impl StylePool {
             ext_initials: RefCell::new(Vec::new()),
             cold: None,
             atoms: LazyAtomTable::default(),
+            transform_scratch: Vec::new(),
         }
     }
 
@@ -623,6 +633,24 @@ impl StylePool {
             return EffectsStyleId(0);
         }
         self.cold_pools().effects.intern(value)
+    }
+
+    pub fn intern_effects_transforms(
+        &mut self,
+        ops: &[shadows_transforms::TransformOp],
+    ) -> EffectsStyleId {
+        if ops.is_empty() {
+            return EffectsStyleId(0);
+        }
+        let mut effects = EffectsStyle {
+            transforms: std::mem::take(&mut self.transform_scratch),
+            ..EffectsStyle::default()
+        };
+        effects.transforms.clear();
+        effects.transforms.extend_from_slice(ops);
+        let id = self.cold_pools().effects.intern_ref(&effects);
+        self.transform_scratch = std::mem::take(&mut effects.transforms);
+        id
     }
 
     pub(crate) fn intern_calc_expr(&mut self, expr: CalcNode) -> CalcExprId {
