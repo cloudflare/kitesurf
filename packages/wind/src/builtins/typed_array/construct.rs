@@ -184,6 +184,99 @@ fn make_from_iterable(
     alloc_ta_filled(vm, kind, Some(proto), &elems)
 }
 
+/// Builds a view over an ArrayBuffer source, resolving the prototype first.
+#[optimize(size)]
+fn view_from_buffer(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    args: &[Value],
+    id: ObjectId,
+    kind: Kind,
+    proto_source: ProtoSource,
+) -> R<Value> {
+    let proto = proto_source.resolve(vm, host, kind)?;
+    let offset = if arg(args, 1).is_undefined() {
+        0
+    } else {
+        to_index(vm, host, arg(args, 1))?
+    };
+    let size = kind.elem_size();
+    if offset % size != 0 {
+        return Err(re(&format!(
+            "start offset of {} should be a multiple of {}",
+            kind.name(),
+            size
+        )));
+    }
+    let explicit_length = if arg(args, 2).is_undefined() {
+        None
+    } else {
+        Some(to_typed_array_length(vm, host, arg(args, 2))?)
+    };
+    sync_external_buffer(vm, host, id);
+    let (total, detached) = buffer_state(vm, id)?;
+    if detached {
+        return Err(te(DETACHED));
+    }
+    let (resizable, _, growable, _) = buffer_meta(vm, id);
+    let tracking = explicit_length.is_none() && (resizable || growable);
+    let total = total as u32;
+    let length = match explicit_length {
+        Some(length) => {
+            let span = length
+                .checked_mul(size)
+                .and_then(|span| offset.checked_add(span))
+                .ok_or_else(|| re("byte length is out of bounds"))?;
+            if span > total {
+                return Err(re("byte length is out of bounds"));
+            }
+            length
+        }
+        None => {
+            if !tracking && !total.is_multiple_of(size) {
+                return Err(re(&format!(
+                    "byte length of {} should be a multiple of {}",
+                    kind.name(),
+                    size
+                )));
+            }
+            if offset > total {
+                return Err(re("byte offset is out of bounds"));
+            }
+            (total - offset) / size
+        }
+    };
+    with_roots(vm, |vm| {
+        vm.root_temp(Value::from_object(id));
+        let flags = if tracking { VIEW_TRACKING } else { 0 };
+        let view = alloc_view_flags(vm, id, offset, length, kind.code(), Some(proto), flags);
+        Ok(Value::from_object(view))
+    })
+}
+
+/// Copies a TypedArray source, converting between BigInt and Number kinds only if equal.
+#[optimize(size)]
+fn copy_typed_source(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    source: Value,
+    id: ObjectId,
+    kind: Kind,
+    proto_source: ProtoSource,
+) -> R<Value> {
+    let proto = proto_source.resolve(vm, host, kind)?;
+    sync_view_buffer(vm, host, id);
+    let parts = resolve_ta(vm, source)?;
+    if buffer_ref(vm, parts.buf)?.is_detached() || parts.oob {
+        return Err(te(DETACHED));
+    }
+    if parts.kind.is_bigint() != kind.is_bigint() {
+        return Err(te("cannot convert between BigInt and Number TypedArrays"));
+    }
+    let bytes = copy_view_as(vm, host, &parts, kind)?;
+    alloc_ta_from_bytes(vm, kind, Some(proto), bytes)
+}
+
 #[optimize(size)]
 fn make_typed_array_with(
     vm: &mut Vm,
@@ -202,78 +295,10 @@ fn make_typed_array_with(
         if let Some(id) = source.as_object() {
             let source_kind = vm.heap.kind_of(id);
             if source_kind == ObjectKind::ArrayBuffer {
-                let proto = proto_source.resolve(vm, host, kind)?;
-                let offset = if arg(args, 1).is_undefined() {
-                    0
-                } else {
-                    to_index(vm, host, arg(args, 1))?
-                };
-                let size = kind.elem_size();
-                if offset % size != 0 {
-                    return Err(re(&format!(
-                        "start offset of {} should be a multiple of {}",
-                        kind.name(),
-                        size
-                    )));
-                }
-                let explicit_length = if arg(args, 2).is_undefined() {
-                    None
-                } else {
-                    Some(to_typed_array_length(vm, host, arg(args, 2))?)
-                };
-                sync_external_buffer(vm, host, id);
-                let (total, detached) = buffer_state(vm, id)?;
-                if detached {
-                    return Err(te(DETACHED));
-                }
-                let (resizable, _, growable, _) = buffer_meta(vm, id);
-                let tracking = explicit_length.is_none() && (resizable || growable);
-                let total = total as u32;
-                let length = match explicit_length {
-                    Some(length) => {
-                        let span = length
-                            .checked_mul(size)
-                            .and_then(|span| offset.checked_add(span))
-                            .ok_or_else(|| re("byte length is out of bounds"))?;
-                        if span > total {
-                            return Err(re("byte length is out of bounds"));
-                        }
-                        length
-                    }
-                    None => {
-                        if !tracking && !total.is_multiple_of(size) {
-                            return Err(re(&format!(
-                                "byte length of {} should be a multiple of {}",
-                                kind.name(),
-                                size
-                            )));
-                        }
-                        if offset > total {
-                            return Err(re("byte offset is out of bounds"));
-                        }
-                        (total - offset) / size
-                    }
-                };
-                return with_roots(vm, |vm| {
-                    vm.root_temp(Value::from_object(id));
-                    let flags = if tracking { VIEW_TRACKING } else { 0 };
-                    let view =
-                        alloc_view_flags(vm, id, offset, length, kind.code(), Some(proto), flags);
-                    Ok(Value::from_object(view))
-                });
+                return view_from_buffer(vm, host, args, id, kind, proto_source);
             }
             if source_kind == ObjectKind::TypedArray && resolve_ta(vm, source).is_ok() {
-                let proto = proto_source.resolve(vm, host, kind)?;
-                sync_view_buffer(vm, host, id);
-                let parts = resolve_ta(vm, source)?;
-                if buffer_ref(vm, parts.buf)?.is_detached() || parts.oob {
-                    return Err(te(DETACHED));
-                }
-                if parts.kind.is_bigint() != kind.is_bigint() {
-                    return Err(te("cannot convert between BigInt and Number TypedArrays"));
-                }
-                let bytes = copy_view_as(vm, host, &parts, kind)?;
-                return alloc_ta_from_bytes(vm, kind, Some(proto), bytes);
+                return copy_typed_source(vm, host, source, id, kind, proto_source);
             }
             let iter_atom = Atom::from_symbol(SYMBOL_ITERATOR);
             let method = get_property(vm, host, source, iter_atom)?;

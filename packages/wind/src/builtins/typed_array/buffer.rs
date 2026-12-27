@@ -115,16 +115,22 @@ fn dv_recheck(
     dv_bounds(vm, buf, view, tracking)
 }
 
-pub(super) fn dv_byte_length(vm: &mut Vm, host: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
+#[optimize(size)]
+pub(super) fn dv_field(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    this: Value,
+    _: &[Value],
+    magic: u16,
+) -> R<Value> {
     let (buf, view, tracking) = super::view::resolve_dv(vm, this)?;
     let view = dv_recheck(vm, host, this, buf, view, tracking)?;
-    Ok(Value::from_number(f64::from(view.length)))
-}
-
-pub(super) fn dv_byte_offset(vm: &mut Vm, host: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
-    let (buf, view, tracking) = super::view::resolve_dv(vm, this)?;
-    let view = dv_recheck(vm, host, this, buf, view, tracking)?;
-    Ok(Value::from_number(f64::from(view.byte_offset)))
+    let value = if magic == 0 {
+        view.length
+    } else {
+        view.byte_offset
+    };
+    Ok(Value::from_number(f64::from(value)))
 }
 
 #[derive(Clone, Copy)]
@@ -274,6 +280,13 @@ fn to_index_wide(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<u64> {
 }
 
 #[optimize(size)]
+fn slice_bounds(vm: &mut Vm, host: HostRef<'_>, args: &[Value], total: u32) -> R<(u32, u32)> {
+    let start = norm_rel(vm, host, arg(args, 0), total, 0)?;
+    let end = norm_rel(vm, host, arg(args, 1), total, total)?;
+    Ok((start, end))
+}
+
+#[optimize(size)]
 fn max_option(vm: &mut Vm, host: HostRef<'_>, options: Value, len: u64) -> R<Option<u64>> {
     if !options.is_object() {
         return Ok(None);
@@ -413,8 +426,7 @@ fn buffer_slice(
         return Err(te("detached ArrayBuffer"));
     }
     let total = total as u32;
-    let start = norm_rel(vm, host, arg(args, 0), total, 0)?;
-    let end = norm_rel(vm, host, arg(args, 1), total, total)?;
+    let (start, end) = slice_bounds(vm, host, args, total)?;
     let new_len = end.saturating_sub(start);
     if !shared && buffer_ref(vm, id)?.is_detached() {
         return Err(te("detached ArrayBuffer"));
@@ -517,8 +529,7 @@ pub(super) fn ab_slice_to_immutable(
         return result;
     }
     let total = synced_buffer_len(vm, host, id)?;
-    let start = norm_rel(vm, host, arg(args, 0), total, 0)?;
-    let end = norm_rel(vm, host, arg(args, 1), total, total)?;
+    let (start, end) = slice_bounds(vm, host, args, total)?;
     let new_len = end.saturating_sub(start);
     let current = synced_buffer_len(vm, host, id)?;
     if current < end {
@@ -538,10 +549,10 @@ pub(super) fn ab_slice_to_immutable(
 #[optimize(size)]
 pub(super) fn ab_resize(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let id = buffer_receiver(vm, this, false)?;
+    if let Some(result) = external_buffer_call(vm, host, this, "resize", args) {
+        return Ok(result);
+    }
     if external_buffer_handle(vm, id).is_some() {
-        if let Some(result) = external_buffer_call(vm, host, this, "resize", args) {
-            return result;
-        }
         return Err(te("host cannot resize ArrayBuffer"));
     }
     let (resizable, _, _, max) = buffer_meta(vm, id);
@@ -604,10 +615,10 @@ fn transfer_builtin(
     if let Ok(id) = buffer_receiver(vm, this, false)
         && external_buffer_handle(vm, id).is_some()
     {
-        if let Some(result) = external_buffer_call(vm, host, this, external_method, args) {
-            return result;
-        }
-        return Err(te("host cannot transfer ArrayBuffer"));
+        return match external_buffer_call(vm, host, this, external_method, args) {
+            Some(result) => result,
+            None => Err(te("host cannot transfer ArrayBuffer")),
+        };
     }
     let (id, new_len) = transfer_state(vm, host, this, args)?;
     let (resizable, _, _, max) = buffer_meta(vm, id);
@@ -658,10 +669,10 @@ pub(super) fn ab_is_view(vm: &mut Vm, _: HostRef<'_>, _: Value, args: &[Value]) 
 #[optimize(size)]
 pub(super) fn sab_grow(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let id = buffer_receiver(vm, this, true)?;
+    if let Some(result) = external_buffer_call(vm, host, this, "grow", args) {
+        return Ok(result);
+    }
     if external_buffer_handle(vm, id).is_some() {
-        if let Some(result) = external_buffer_call(vm, host, this, "grow", args) {
-            return result;
-        }
         return Err(te("host cannot grow SharedArrayBuffer"));
     }
     let (_, _, growable, max) = buffer_meta(vm, id);
