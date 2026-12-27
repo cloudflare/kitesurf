@@ -169,12 +169,87 @@ fn table_capacity(count: usize) -> usize {
     cap
 }
 
+/// Open-addressed slot table shared by every interner instantiation.
+#[derive(Clone, Debug)]
+struct HashSlots {
+    slots: Vec<(u32, u32)>,
+}
+
+impl HashSlots {
+    fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.slots = Vec::new();
+    }
+
+    fn place(slots: &mut [(u32, u32)], hash: u32, stored: u32) {
+        let Some(mask) = slots.len().checked_sub(1) else {
+            return;
+        };
+        let mut pos = hash as usize & mask;
+        while slots.get(pos).is_some_and(|&(_, s)| s != 0) {
+            pos = (pos + 1) & mask;
+        }
+        if let Some(slot) = slots.get_mut(pos) {
+            *slot = (hash, stored);
+        }
+    }
+
+    /// Rebuild the table at cap entries, asking hash_at for each item hash.
+    #[cold]
+    #[inline(never)]
+    fn rebuild(&mut self, cap: usize, count: usize, hash_at: &mut dyn FnMut(usize) -> u32) {
+        let mut slots = vec![(0u32, 0u32); cap];
+        for index in 0..count {
+            Self::place(&mut slots, hash_at(index), index as u32 + 1);
+        }
+        self.slots = slots;
+    }
+
+    /// Insert a new item, growing the table when it would pass 70% load.
+    #[cold]
+    #[inline(never)]
+    fn insert_new(
+        &mut self,
+        hash: u32,
+        idx: u32,
+        count: usize,
+        hash_at: &mut dyn FnMut(usize) -> u32,
+    ) {
+        if count * 10 > self.slots.len() * 7 {
+            self.rebuild(self.slots.len() * 2, count, hash_at);
+        } else {
+            Self::place(&mut self.slots, hash, idx + 1);
+        }
+    }
+
+    /// Stored item index plus one for hash when eq matches its item.
+    #[inline]
+    fn find(&self, hash: u32, mut eq: impl FnMut(usize) -> bool) -> Option<u32> {
+        let mask = self.slots.len().checked_sub(1)?;
+        let mut pos = hash as usize & mask;
+        loop {
+            let (slot_hash, stored) = *self.slots.get(pos)?;
+            if stored == 0 {
+                return None;
+            }
+            let index = stored.saturating_sub(1) as usize;
+            if slot_hash == hash && eq(index) {
+                return Some(stored);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Interner<T, Id> {
     items: Vec<T>,
     // Mirror of items[0] so get() never indexes out of bounds.
     initial: T,
-    slots: Vec<(u32, u32)>,
+    slots: HashSlots,
     _id: std::marker::PhantomData<Id>,
 }
 
@@ -184,7 +259,7 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> Interner<T, Id> {
         Self {
             initial,
             items: Vec::new(),
-            slots: Vec::new(),
+            slots: HashSlots { slots: Vec::new() },
             _id: std::marker::PhantomData,
         }
     }
@@ -220,7 +295,7 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> Interner<T, Id> {
     }
 
     fn release_lookup(&mut self) {
-        self.slots = Vec::new();
+        self.slots.clear();
         self.items.shrink_to_fit();
     }
 
@@ -229,13 +304,20 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> Interner<T, Id> {
             if self.items.is_empty() {
                 self.items.push(self.initial.clone());
             }
-            self.fill_slots(table_capacity(self.items.len()));
+            let items = &self.items;
+            self.slots
+                .rebuild(table_capacity(items.len()), items.len(), &mut |index| {
+                    hash_item(&items[index])
+                });
         }
     }
 
     fn lookup_id(&self, hash: u32, value: &T) -> Option<Id> {
-        let pos = self.find_slot(hash, value)?;
-        Some(Id::from_index(self.slots[pos].1.saturating_sub(1) as usize))
+        let items = &self.items;
+        let stored = self
+            .slots
+            .find(hash, |index| items.get(index) == Some(value))?;
+        Some(Id::from_index(stored.saturating_sub(1) as usize))
     }
 
     #[cold]
@@ -243,55 +325,12 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> Interner<T, Id> {
     fn push_new(&mut self, value: T, hash: u32) -> Id {
         let id = Id::from_index(self.items.len());
         self.items.push(value);
-        if self.items.len() * 10 > self.slots.len() * 7 {
-            self.fill_slots(self.slots.len() * 2);
-        } else {
-            Self::place(&mut self.slots, hash, id.index() as u32 + 1);
-        }
+        let items = &self.items;
+        self.slots
+            .insert_new(hash, id.index() as u32, items.len(), &mut |index| {
+                hash_item(&items[index])
+            });
         id
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn place(slots: &mut [(u32, u32)], hash: u32, stored: u32) {
-        let Some(mask) = slots.len().checked_sub(1) else {
-            return;
-        };
-        let mut pos = hash as usize & mask;
-        while slots.get(pos).is_some_and(|&(_, s)| s != 0) {
-            pos = (pos + 1) & mask;
-        }
-        if let Some(slot) = slots.get_mut(pos) {
-            *slot = (hash, stored);
-        }
-    }
-
-    #[inline(never)]
-    fn find_slot(&self, hash: u32, value: &T) -> Option<usize> {
-        let mask = self.slots.len().checked_sub(1)?;
-        let mut pos = hash as usize & mask;
-        loop {
-            let (slot_hash, stored) = *self.slots.get(pos)?;
-            if stored == 0 {
-                return None;
-            }
-            let index = stored.saturating_sub(1) as usize;
-            if slot_hash == hash && self.items.get(index) == Some(value) {
-                return Some(pos);
-            }
-            pos = (pos + 1) & mask;
-        }
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn fill_slots(&mut self, cap: usize) {
-        let mut slots = vec![(0u32, 0u32); cap];
-        for (index, item) in self.items.iter().enumerate() {
-            let hash = hash_item(item);
-            Self::place(&mut slots, hash, index as u32 + 1);
-        }
-        self.slots = slots;
     }
 }
 
