@@ -1264,6 +1264,23 @@ pub(super) fn decode_src_texels(
 
 /// Reads one texel, expanding a compact payload through `format` so the result matches the
 /// RGBA texels the equivalent `U8`/`F32` storage would have held.
+/// Default zeroed texel for deferred (unallocated) 2D levels: formats without an alpha
+/// channel expand to opaque alpha `1.0`, matching an eagerly zero-filled texture.
+#[inline]
+fn deferred_zero_texel(format: TexFormat) -> [f32; 4] {
+    match format {
+        TexFormat::Rgba8
+        | TexFormat::Srgb8Alpha8
+        | TexFormat::Rgba16F
+        | TexFormat::Rgba32F
+        | TexFormat::Rgba8Ui
+        | TexFormat::Rgba8I
+        | TexFormat::Alpha8
+        | TexFormat::LuminanceAlpha8 => [0.0; 4],
+        _ => [0.0, 0.0, 0.0, 1.0],
+    }
+}
+
 pub(super) fn read_texel_fmt(data: &TexelData, format: TexFormat, index: usize) -> [f32; 4] {
     match data {
         TexelData::U8(d) => {
@@ -1279,14 +1296,14 @@ pub(super) fn read_texel_fmt(data: &TexelData, format: TexFormat, index: usize) 
                     ]
                 }
                 Some(s) => [from_u8(s[0]), from_u8(s[1]), from_u8(s[2]), from_u8(s[3])],
-                None => [0.0; 4],
+                None => deferred_zero_texel(format),
             }
         }
         TexelData::F32(d) => {
             let base = index * 4;
             match d.get(base..base + 4) {
                 Some(s) => [s[0], s[1], s[2], s[3]],
-                None => [0.0; 4],
+                None => deferred_zero_texel(format),
             }
         }
         TexelData::F16(d) => {
@@ -1298,22 +1315,22 @@ pub(super) fn read_texel_fmt(data: &TexelData, format: TexFormat, index: usize) 
                     f16_to_f32(s[2]),
                     f16_to_f32(s[3]),
                 ],
-                None => [0.0; 4],
+                None => deferred_zero_texel(format),
             }
         }
         TexelData::Depth(d) => match d.get(index) {
             Some(&v) => [v, v, v, 1.0],
-            None => [0.0; 4],
+            None => [0.0, 0.0, 0.0, 1.0],
         },
         TexelData::R32F(d) => match d.get(index) {
             Some(&v) => [v, 0.0, 0.0, 1.0],
-            None => [0.0; 4],
+            None => [0.0, 0.0, 0.0, 1.0],
         },
         TexelData::Rg32F(d) => {
             let base = index * 2;
             match d.get(base..base + 2) {
                 Some(s) => [s[0], s[1], 0.0, 1.0],
-                None => [0.0; 4],
+                None => [0.0, 0.0, 0.0, 1.0],
             }
         }
         TexelData::R8(d) => match d.get(index) {
@@ -1325,7 +1342,7 @@ pub(super) fn read_texel_fmt(data: &TexelData, format: TexFormat, index: usize) 
                     _ => [v, 0.0, 0.0, 1.0],
                 }
             }
-            None => [0.0; 4],
+            None => deferred_zero_texel(format),
         },
         TexelData::Rg8(d) => {
             let base = index * 2;
@@ -1338,14 +1355,14 @@ pub(super) fn read_texel_fmt(data: &TexelData, format: TexFormat, index: usize) 
                         [r, g, 0.0, 1.0]
                     }
                 }
-                None => [0.0; 4],
+                None => deferred_zero_texel(format),
             }
         }
         TexelData::Rgb8(d) => {
             let base = index * 3;
             match d.get(base..base + 3) {
                 Some(s) => [from_u8(s[0]), from_u8(s[1]), from_u8(s[2]), 1.0],
-                None => [0.0; 4],
+                None => [0.0, 0.0, 0.0, 1.0],
             }
         }
         TexelData::Rgb565(d) => match d.get(index) {
@@ -1355,7 +1372,7 @@ pub(super) fn read_texel_fmt(data: &TexelData, format: TexFormat, index: usize) 
                 from_u8(expand565_b(v)),
                 1.0,
             ],
-            None => [0.0; 4],
+            None => [0.0, 0.0, 0.0, 1.0],
         },
         TexelData::Compressed(b) => b.decode_texel(index),
     }

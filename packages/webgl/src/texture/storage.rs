@@ -5,6 +5,139 @@
 use super::*;
 use std::rc::Rc;
 
+/// True when a 2D `texImage2D(..., null)` level defers its zero fill: it holds dimensions in
+/// GL orientation with no payload yet. A detached shared level stays `y_flipped` and is not
+/// deferred, so it keeps accounting for zero bytes.
+fn is_deferred_level(l: &MipLevel) -> bool {
+    l.width > 0 && l.height > 0 && !l.y_flipped() && l.data.byte_size() == 0
+}
+
+/// Texels held by one level across all of its images.
+fn level_texels(l: &MipLevel) -> usize {
+    (l.width as usize)
+        .saturating_mul(l.height as usize)
+        .saturating_mul(l.depth.max(1) as usize)
+}
+
+/// Bytes `zeroed_for_format` allocates for one level of `format`, which is what a deferred
+/// level will allocate when it is materialized.
+fn zeroed_payload_bytes(format: TexFormat, texels: usize) -> usize {
+    if format.is_depth() || format == TexFormat::R32F {
+        return texels.saturating_mul(4);
+    }
+    if format == TexFormat::Rg32F || format.stores_f16() {
+        return texels.saturating_mul(8);
+    }
+    if format == TexFormat::Rgba32F || format.is_u8_integer() {
+        return texels.saturating_mul(4);
+    }
+    if format.is_float() || format.is_integer() {
+        return texels.saturating_mul(16);
+    }
+    if texels >= PACK_MIN_TEXELS {
+        match format {
+            TexFormat::R8 | TexFormat::Alpha8 | TexFormat::Luminance8 => return texels,
+            TexFormat::Rg8 | TexFormat::LuminanceAlpha8 => return texels.saturating_mul(2),
+            TexFormat::Rgb8 | TexFormat::Srgb8 => {
+                return texels.saturating_mul(3).saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+    texels.saturating_mul(4)
+}
+
+/// Bytes a deferred level charges against the memory budget, or `0` when not deferred.
+fn deferred_level_bytes(l: &MipLevel) -> usize {
+    if !is_deferred_level(l) {
+        return 0;
+    }
+    zeroed_payload_bytes(l.format, level_texels(l))
+}
+
+/// Bytes one level accounts for: a deferred level reports the zero payload it will allocate,
+/// so budgets and byte totals match the eager `texImage2D(..., null)` path.
+fn level_accounted_bytes(l: &MipLevel) -> usize {
+    let deferred = deferred_level_bytes(l);
+    if deferred > 0 {
+        return deferred;
+    }
+    l.data.byte_size()
+}
+
+/// Empty payload in the storage variant `zeroed_for_format` allocates, so a deferred level
+/// samples and reports like its zero-filled counterpart until it is materialized.
+fn deferred_payload(format: TexFormat, texels: usize) -> TexelData {
+    if format.is_depth() {
+        return TexelData::Depth(Rc::new(Vec::new()));
+    }
+    if format == TexFormat::R32F {
+        return TexelData::R32F(Vec::new());
+    }
+    if format == TexFormat::Rg32F {
+        return TexelData::Rg32F(Vec::new());
+    }
+    if format.stores_f16() {
+        return TexelData::F16(Vec::new());
+    }
+    if format == TexFormat::Rgba32F || format.is_u8_integer() {
+        return TexelData::U8(Rc::new(Vec::new()));
+    }
+    if format.is_float() || format.is_integer() {
+        return TexelData::F32(Rc::new(Vec::new()));
+    }
+    if texels >= PACK_MIN_TEXELS {
+        match format {
+            TexFormat::R8 | TexFormat::Alpha8 | TexFormat::Luminance8 => {
+                return TexelData::R8(Vec::new());
+            }
+            TexFormat::Rg8 | TexFormat::LuminanceAlpha8 => return TexelData::Rg8(Vec::new()),
+            TexFormat::Rgb8 | TexFormat::Srgb8 => return TexelData::Rgb8(Vec::new()),
+            _ => {}
+        }
+    }
+    TexelData::U8(Rc::new(Vec::new()))
+}
+
+/// True when the level's recorded GL internal format carries an alpha channel, so a
+/// materialized level must not force alpha to one.
+fn level_has_alpha(l: &MipLevel) -> bool {
+    match l.format {
+        TexFormat::Rgba8
+        | TexFormat::Srgb8Alpha8
+        | TexFormat::Alpha8
+        | TexFormat::LuminanceAlpha8
+        | TexFormat::Rgba8I
+        | TexFormat::Rgba8Ui
+        | TexFormat::Rgba16I
+        | TexFormat::Rgba16Ui
+        | TexFormat::Rgba32I
+        | TexFormat::Rgba32Ui => true,
+        // `Rgb16F`, `Rgb10A2` and `Rgba8Snorm` share `Rgba16F` storage with their alpha
+        // siblings, and `Rgb32F` shares `Rgba32F`, so the GL internal format decides.
+        TexFormat::Rgba16F => matches!(l.gl_internal_format, 0x881A | 0x8059 | 0x8F97),
+        TexFormat::Rgba32F => l.gl_internal_format == 0x8814,
+        _ => false,
+    }
+}
+
+/// Allocates the zero texels of a deferred level exactly as the eager `texImage2D(..., null)`
+/// path stores them: `zeroed_for_format`, packed, with alpha forced opaque when the recorded
+/// GL internal format has no alpha channel. Returns true when it allocated.
+fn materialize_deferred(l: &mut MipLevel) -> bool {
+    if !is_deferred_level(l) {
+        return false;
+    }
+    let format = l.format;
+    let (w, h, d) = (l.width, l.height, l.depth);
+    let mut data = pack_decoded(zeroed_for_format(w, h, d, format), format, w, h, d);
+    if !level_has_alpha(l) {
+        set_opaque_alpha(&mut data, format.is_integer());
+    }
+    l.data = data;
+    true
+}
+
 impl Texture {
     /// Creates an empty texture with `1` face (`Tex2D`) or `6` faces (`CubeMap`).
     pub fn new(target: TextureTarget) -> Self {
@@ -22,13 +155,10 @@ impl Texture {
         }
     }
 
-    /// Total bytes held by all faces and levels.
+    /// Total texel bytes of all faces and levels; a deferred level charges the zero payload
+    /// it will allocate, so budgets match the eager path.
     pub fn byte_size(&self) -> usize {
-        self.faces
-            .iter()
-            .flatten()
-            .map(|l| l.data.byte_size())
-            .sum()
+        self.faces.iter().flatten().map(level_accounted_bytes).sum()
     }
 
     /// Borrows one stored mip level without copying its texels.
@@ -230,6 +360,7 @@ impl Texture {
         let Some(dest) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) else {
             return Err(GL_INVALID_OPERATION);
         };
+        materialize_deferred(dest);
         dest.ensure_gl_orientation();
         dest.promote_u8_to_f32();
         dest.ensure_writable();
@@ -315,7 +446,7 @@ impl Texture {
     /// normal maps and translucent levels, whose lossless storage sampling depends on.
     pub fn pack_rgb565_diffuse(&mut self) {
         for level in self.faces.iter_mut().flatten() {
-            if level.is_srgb() || level.format.is_u8_integer() {
+            if level.is_srgb() || level.format.is_u8_integer() || is_deferred_level(level) {
                 continue;
             }
             let texels = (level.width as usize)
@@ -670,6 +801,7 @@ impl Texture {
             Some(l) => l,
             None => return Err("mip level not allocated"),
         };
+        materialize_deferred(dest);
         dest.ensure_gl_orientation();
         if dest.format == TexFormat::Rgba32F
             && matches!(dest.data, TexelData::U8(_))
@@ -2058,6 +2190,7 @@ impl Texture {
                 Some(l) => l,
                 None => return Err(GL_INVALID_VALUE),
             };
+            materialize_deferred(dest);
             dest.ensure_gl_orientation();
             dest.ensure_writable();
             if let TexelData::U8(dst_bytes) = &mut dest.data {
@@ -2110,6 +2243,7 @@ impl Texture {
             Some(l) => l,
             None => return Err(GL_INVALID_VALUE),
         };
+        materialize_deferred(dest);
         dest.ensure_gl_orientation();
         if dest.format == TexFormat::Rgba32F
             && matches!(dest.data, TexelData::U8(_))
@@ -2199,6 +2333,7 @@ impl Texture {
         let Some(l) = self.faces.first_mut().and_then(|l| l.get_mut(level)) else {
             return Err(GL_INVALID_VALUE);
         };
+        materialize_deferred(l);
         l.ensure_gl_orientation();
         if l.format == TexFormat::Rgba32F
             && matches!(l.data, TexelData::U8(_))
@@ -2296,6 +2431,26 @@ impl Texture {
         if face >= self.expected_faces() || level >= MAX_MIP_LEVELS {
             return Err(GL_INVALID_VALUE);
         }
+        // `texImage2D(..., null)` on a 2D texture defers its zero fill: the level starts with an
+        // empty payload that reads as zero texels and is materialized on the first write.
+        if data.is_none()
+            && !is_3d
+            && depth == 1
+            && self.target == TextureTarget::Tex2D
+            && !internal.is_compressed()
+        {
+            let texels = (width as usize).saturating_mul(height as usize);
+            return self.store_level(
+                face,
+                level,
+                width,
+                height,
+                depth,
+                internal,
+                ty,
+                deferred_payload(internal, texels),
+            );
+        }
         // A plain top-down RGBA upload needs no decode at all: one contiguous copy.
         if depth == 1 {
             if let Some(decoded) =
@@ -2339,13 +2494,14 @@ impl Texture {
             return Err(GL_INVALID_VALUE);
         };
         ensure_levels(levels, level);
-        let mut uploaded = MipLevel::new(
-            width,
-            height,
-            depth.max(1),
-            internal,
-            pack_decoded(decoded, internal, width, height, depth),
-        );
+        // A deferred null upload carries an empty payload on purpose; packing it would turn
+        // the zero-length payload into a one-texel allocation.
+        let data = if decoded.byte_size() == 0 {
+            decoded
+        } else {
+            pack_decoded(decoded, internal, width, height, depth)
+        };
+        let mut uploaded = MipLevel::new(width, height, depth.max(1), internal, data);
         uploaded.gl_internal_format = prev_gl.0;
         uploaded.gl_type = prev_gl.1;
         if level < levels.len() {
@@ -2819,20 +2975,24 @@ impl Texture {
         total
     }
 
-    /// Bytes held by one level, or `0` when it is not allocated.
+    /// Bytes held by one level, or `0` when it is not allocated. A deferred level reports
+    /// the zero payload it will allocate.
     pub fn level_bytes(&self, face: usize, level: usize) -> usize {
         match self.faces.get(face).and_then(|l| l.get(level)) {
-            Some(l) => l.data.byte_size(),
+            Some(l) => level_accounted_bytes(l),
             None => 0,
         }
     }
 
     /// Extra bytes a partial write would retain by expanding one level to RGBA storage.
     pub fn level_writable_extra_bytes(&self, face: usize, level: usize) -> usize {
-        self.faces
-            .get(face)
-            .and_then(|l| l.get(level))
-            .map_or(0, MipLevel::writable_extra_bytes)
+        let Some(l) = self.faces.get(face).and_then(|l| l.get(level)) else {
+            return 0;
+        };
+        // A deferred level already charges its zero payload, so only the expansion above
+        // that payload is extra.
+        l.writable_extra_bytes()
+            .saturating_sub(deferred_level_bytes(l))
     }
 
     /// Float storage flag of one level, or `None` when it is not allocated.

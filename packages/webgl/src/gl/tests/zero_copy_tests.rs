@@ -632,3 +632,112 @@ fn balanced_fbo_depth_sync_shares_plane_and_cows_on_write() {
     assert!(tex_depth_rc(&ctx, depth).iter().all(|&z| z == 0.25));
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
 }
+
+fn rgba8_texture(ctx: &mut GlContext) -> u32 {
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::RGBA8,
+        W as i32,
+        H as i32,
+        constants::RGBA,
+        constants::UNSIGNED_BYTE,
+        None,
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MIN_FILTER,
+        constants::NEAREST as i32,
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MAG_FILTER,
+        constants::NEAREST as i32,
+    );
+    tex
+}
+
+fn rgba8_fbo(ctx: &mut GlContext, color: u32) -> u32 {
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        color,
+        0,
+    );
+    fbo
+}
+
+fn fbo_rgba8_rc(ctx: &GlContext, fbo: u32) -> &Rc<Vec<u8>> {
+    let fbo = ctx.framebuffers.get(&fbo).expect("fbo");
+    match fbo.target.colors[0].as_ref().expect("color plane") {
+        ColorPlane::Rgba8(px) => px.shared_rc(),
+        ColorPlane::Rgba32F(_) => panic!("expected Rgba8 plane"),
+    }
+}
+
+fn tex_rgba8_rc(ctx: &GlContext, texture: u32) -> &Rc<Vec<u8>> {
+    let level = ctx
+        .textures
+        .get(&texture)
+        .expect("texture")
+        .test_level(0, 0)
+        .expect("level 0");
+    match &level.data {
+        TexelData::U8(rc) => rc,
+        other => panic!("expected U8 level storage, got {other:?}"),
+    }
+}
+
+/// Balanced RGBA8 sync shares the FBO color plane `Rc` with its texture in O(1). Holding an
+/// extra reference forces copy-on-write on the next clear; dropping it re-shares the plane.
+#[test]
+fn balanced_fbo_rgba8_sync_shares_plane_and_cows_on_write() {
+    let mut ctx = quality_context(GlQuality::balanced());
+    bind_fullscreen_quad(&mut ctx);
+    let solid = solid_program(&mut ctx);
+    let color = rgba8_texture(&mut ctx);
+    let fbo = rgba8_fbo(&mut ctx, color);
+
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    draw_solid(&mut ctx, solid, [0.25, 0.5, 0.75, 1.0]);
+    ctx.sync_framebuffer(fbo);
+    assert!(
+        Rc::ptr_eq(fbo_rgba8_rc(&ctx, fbo), tex_rgba8_rc(&ctx, color)),
+        "RGBA8 sync copied the plane instead of sharing it"
+    );
+    let snapshot = tex_rgba8_rc(&ctx, color).as_slice().to_vec();
+    assert!(
+        snapshot.iter().any(|&b| b != 0),
+        "the draw must write color before sharing"
+    );
+
+    // Holding an extra shared reference forces copy-on-write when the FBO clears.
+    let held = Rc::clone(tex_rgba8_rc(&ctx, color));
+    ctx.clear_color(0.0, 1.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.sync_framebuffer(fbo);
+    assert!(
+        !Rc::ptr_eq(fbo_rgba8_rc(&ctx, fbo), &held),
+        "a shared RGBA8 plane with an external reference must copy on write"
+    );
+    assert_eq!(held.as_slice(), snapshot.as_slice());
+    drop(held);
+    ctx.clear_color(1.0, 0.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.sync_framebuffer(fbo);
+    assert!(
+        Rc::ptr_eq(fbo_rgba8_rc(&ctx, fbo), tex_rgba8_rc(&ctx, color)),
+        "re-sync after clear shares the new RGBA8 plane"
+    );
+    let bytes = tex_rgba8_rc(&ctx, color);
+    assert_eq!(bytes.len(), (W * H * 4) as usize);
+    let first = &bytes[..4];
+    assert!(first.iter().any(|&b| b != 0), "the clear must write color");
+    assert!(bytes.chunks_exact(4).all(|px| px == first));
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}
