@@ -23,7 +23,7 @@ use crate::atom::Atom;
 use crate::builtins::meta::{
     MethodImpl, MethodSpec, define_method_native, install_magic_getters, install_methods, set_flags,
 };
-use crate::builtins::object::{add_accessor, add_method, define_data, own_entry};
+use crate::builtins::object::{add_method, define_data, own_entry};
 use crate::builtins::symbol::SYMBOL_TO_STRING_TAG;
 #[rustfmt::skip] use crate::builtins::{FALSE, R, TRUE, arg, err, fresh_object, make_array_owned, sval, to_bool, to_num, to_text, with_roots};
 use crate::error::ErrorKind;
@@ -338,10 +338,10 @@ impl ResolvedOptions {
         for item in spec {
             match item {
                 Field::Text(name, index, default) => {
-                    self.text(vm, *name, field(state, *index, *default))?;
+                    self.text(vm, name, field(state, *index, default))?;
                 }
                 Field::Flag(name, index) => {
-                    self.boolean(vm, *name, field(state, *index, "") == "true")?;
+                    self.boolean(vm, name, field(state, *index, "") == "true")?;
                 }
             }
         }

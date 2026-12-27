@@ -75,8 +75,8 @@ pub trait ModuleSourceLoader {
 #[derive(Clone, Copy)]
 enum ModuleKind {
     Source(SourceChunks),
-    Json(Value),
-    Text(Value),
+    Json,
+    Text,
     Namespace(Value),
 }
 
@@ -156,7 +156,7 @@ fn predeclare_source(
     graph: &ModuleGraph,
     id: ModuleId,
     program: &Program,
-) -> Res<(FxHashMap<Atom, Atom>, Vec<(Atom, bool)>)> {
+) -> Res<ModulePlan> {
     let bindings = module_root_bindings(program, &mut vm.atoms)?;
     let mut rename = FxHashMap::default();
     let mut globals = Vec::new();
@@ -253,6 +253,7 @@ fn prepare_module(
 type Prepared = FxHashMap<ModuleKey, PreparedModule>;
 type Modules = FxHashMap<ModuleId, ModuleKind>;
 type Loader<'a> = &'a mut dyn ModuleSourceLoader;
+type ModulePlan = (FxHashMap<Atom, Atom>, Vec<(Atom, bool)>);
 
 struct GraphLoader<'a, 'h> {
     loader: Loader<'a>,
@@ -726,12 +727,12 @@ impl ModuleRuntime {
                 PreparedKind::Json(value) => {
                     let global = mangle_atom(vm, seed, id, default_atom);
                     vm.declare_global(global, value, true);
-                    ModuleKind::Json(value)
+                    ModuleKind::Json
                 }
                 PreparedKind::Text(value) => {
                     let global = mangle_atom(vm, seed, id, default_atom);
                     vm.declare_global(global, value, true);
-                    ModuleKind::Text(value)
+                    ModuleKind::Text
                 }
                 PreparedKind::Namespace(value) => {
                     let exports = self.graph.record(id).info.local_exports.clone();

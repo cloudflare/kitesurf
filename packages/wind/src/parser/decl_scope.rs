@@ -166,8 +166,7 @@ pub(crate) struct VarScopeTracker {
 
 impl Default for VarScopeTracker {
     fn default() -> Self {
-        let mut frames = Vec::new();
-        frames.push(VarBucket::Empty);
+        let frames = vec![VarBucket::Empty];
         Self { frames }
     }
 }

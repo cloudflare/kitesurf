@@ -193,7 +193,7 @@ impl Engine {
 
     /// Returns the underlying realm mutably.
     pub fn realm_mut(&mut self) -> &mut Realm {
-        &mut *self.realm
+        &mut self.realm
     }
 }
 

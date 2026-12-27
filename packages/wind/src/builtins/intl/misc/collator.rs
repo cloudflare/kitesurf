@@ -102,12 +102,11 @@ fn collator_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
                 resolved.remove_keyword("kn");
             }
         }
-        if parsed.keyword("kf").is_some() {
-            if let Some(opt) = &case_first_option
-                && ext_kf.as_deref() != Some(opt.as_str())
-            {
-                resolved.remove_keyword("kf");
-            }
+        if parsed.keyword("kf").is_some()
+            && let Some(opt) = &case_first_option
+            && ext_kf.as_deref() != Some(opt.as_str())
+        {
+            resolved.remove_keyword("kf");
         }
         for key in ["ka", "kb", "kc", "kh", "kk", "kr", "ks", "vt", "hc"] {
             resolved.remove_keyword(key);

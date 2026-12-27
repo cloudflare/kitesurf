@@ -36,9 +36,6 @@ pub(crate) fn analyze_function(
         Some(plans) => Some(compiler.arguments_use(fn_id, plans)?),
         None => None,
     };
-    let rest = match rest_atom {
-        Some(atom) => Some(compiler.rest_param_use(fn_id, atom)),
-        None => None,
-    };
+    let rest = rest_atom.map(|atom| compiler.rest_param_use(fn_id, atom));
     Ok(FunctionAnalysis { arguments, rest })
 }

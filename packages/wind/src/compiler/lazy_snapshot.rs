@@ -234,8 +234,8 @@ impl<'a> Compiler<'a> {
                     ScopeFrame::from_shared(Arc::clone(frame), index, parent.origin_shift, origin)
                 })
                 .collect();
-            ctx.scopes = scopes.into();
-            ctx.dynamic_scopes = parent.dynamic_scopes.iter().copied().collect();
+            ctx.scopes = scopes;
+            ctx.dynamic_scopes = parent.dynamic_scopes.to_vec();
             ctx.eval = parent.eval.clone();
             if !parent.const_regs.is_empty() {
                 ctx.const_regs = parent.const_regs.clone();

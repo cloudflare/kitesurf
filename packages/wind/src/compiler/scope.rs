@@ -221,15 +221,6 @@ impl ScopeFrame {
         true
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_owner(&mut self, owner: usize) {
-        assert!(!self.is_shared(), "cannot mutate shared restored scope");
-        for binding in &mut self.bindings {
-            binding.owner = owner;
-        }
-        self.cache = None;
-    }
-
     fn find_id_slow(&self, id: u32) -> Option<u32> {
         let mut slot = None;
         for (pos, binding) in self.bindings.iter().enumerate() {

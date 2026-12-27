@@ -9,7 +9,6 @@ use smallvec::SmallVec;
 
 use super::buf::{JsonBuf, is_plain_ordinary};
 use super::members::needs_lookup;
-use super::picked::PickedState;
 use super::{Ctx, JsonWork, is_callable};
 use crate::atom::Atom;
 use crate::error::JsError;
@@ -255,16 +254,6 @@ impl Serializer<'_> {
                 Ok(())
             }
         }
-    }
-
-    #[inline]
-    pub(super) fn push_i32(&mut self, value: i32) {
-        push_i32_buf(&mut self.out, value);
-    }
-
-    #[inline]
-    pub(super) fn push_f64(&mut self, value: f64) {
-        push_f64_buf(&mut self.out, value);
     }
 
     #[optimize(size)]

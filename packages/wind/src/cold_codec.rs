@@ -182,7 +182,7 @@ pub fn encode_rans(data: &[u8], sc: &mut ColdCodecScratch, out: &mut Vec<u8>) {
     }
     let nz = freq.iter().filter(|&&f| f > 0).count();
     let est = 27 + nz * 3 + sc.rans_rev.len() * 2;
-    if est >= data.len() + 1 {
+    if est > data.len() {
         out.push(0);
         out.extend_from_slice(data);
         return;
@@ -658,7 +658,8 @@ pub fn encode_strings(strings: &[&[u8]], sc: &mut ColdCodecScratch, out: &mut Ve
             sc.ranked.push(((c as u64) * len, slot as u16));
         }
     }
-    sc.ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    sc.ranked
+        .sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
     sc.slot_to_id.fill(254);
     let dict_len = sc.ranked.len().min(254);
     let (mut dict_bytes, mut dict_lens) = (Vec::new(), [0u8; 254]);

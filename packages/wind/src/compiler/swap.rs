@@ -908,11 +908,13 @@ mod tests {
     fn cached_chunk(chunks: &mut ChunkArena) -> ChunkId {
         let mut pic = PicTable::default();
         pic.set_entry(0, PicEntry::new(ShapeId(7), 9, 0));
-        let mut body = ChunkBody::default();
-        body.code = Box::from([encode_abx(Opcode::Return, 0, 0)]);
-        body.ics = Box::from([InlineCache::with_fields(Atom(1), ShapeId(7), 3, 0)]);
-        body.ic_atoms = Box::from([Atom(1)]);
-        body.pics = Box::from([pic]);
+        let body = ChunkBody {
+            code: Box::from([encode_abx(Opcode::Return, 0, 0)]),
+            ics: Box::from([InlineCache::with_fields(Atom(1), ShapeId(7), 3, 0)]),
+            ic_atoms: Box::from([Atom(1)]),
+            pics: Box::from([pic]),
+            ..ChunkBody::default()
+        };
         chunks.push(body)
     }
 

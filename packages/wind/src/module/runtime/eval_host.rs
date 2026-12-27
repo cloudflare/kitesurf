@@ -236,7 +236,7 @@ impl ModuleHost for EvalHost<'_, '_> {
                     Err(EvaluationError { error, thrown })
                 }
             },
-            ModuleKind::Json(_) | ModuleKind::Text(_) | ModuleKind::Namespace(_) => Ok(()),
+            ModuleKind::Json | ModuleKind::Text | ModuleKind::Namespace(_) => Ok(()),
         }
     }
     fn execute_async(&mut self, graph: &ModuleGraph, module: ModuleId) {
