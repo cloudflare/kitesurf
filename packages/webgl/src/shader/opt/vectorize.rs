@@ -1109,10 +1109,7 @@ pub(super) fn fuse_scalar_fmsub_sites(shader: &mut CompiledShader) {
     // The smoothstep lowering has a `Mul`+`Sub` tail that its own pass folds; leave it intact.
     let mut in_smoothstep = Vec::new();
     if has_smoothstep_candidate(&shader.ops) {
-        let mut written = vec![false; shader.num_regs];
-        for op in &shader.ops {
-            mark_writes(op, &mut written, true);
-        }
+        let written = written_reg_flags(&shader.ops, shader.num_regs);
         in_smoothstep.resize(shader.ops.len(), false);
         let mut k = 0;
         while k < shader.ops.len() {
@@ -1189,25 +1186,19 @@ pub(super) fn fuse_scalar_fmsub_sites(shader: &mut CompiledShader) {
         return;
     }
     let ops = std::mem::take(&mut shader.ops);
-    let mut out = Vec::with_capacity(ops.len());
-    let mut remap = vec![0u32; ops.len() + 1];
     let mut next = 0;
-    let mut i = 0;
-    while i < ops.len() {
-        remap[i] = out.len() as u32;
-        if let Some(&(at, op)) = replacements.get(next).filter(|&&(at, _)| at == i) {
-            debug_assert_eq!(at, i);
-            remap[i + 1] = out.len() as u32;
-            out.push(op);
-            next += 1;
-            i += 2;
-            continue;
+    let out = rewrite_ops(&ops, |i| {
+        let &(at, op) = replacements.get(next)?;
+        if at != i {
+            return None;
         }
-        out.push(ops[i]);
-        i += 1;
-    }
-    remap[ops.len()] = out.len() as u32;
-    remap_targets(&mut out, &remap);
+        next += 1;
+        Some(RunRewrite {
+            consumed: 2,
+            first: op,
+            second: None,
+        })
+    });
     shader.ops = out;
 }
 
@@ -1323,22 +1314,10 @@ impl SmallRegs {
     }
 
     pub(super) fn collect_from(&mut self, op: &Op, writes: bool) {
-        macro_rules! one {
-            ($r:expr) => {
-                self.push($r)
-            };
-        }
-        macro_rules! range {
-            ($b:expr, $n:expr) => {
-                for k in 0..$n {
-                    self.push($b.wrapping_add(k as u16));
-                }
-            };
-        }
         if writes {
-            op_writes!(op, one, range);
+            op.for_each_write(|r| self.push(r));
         } else {
-            op_reads!(op, one, range);
+            op.for_each_read(|r| self.push(r));
         }
     }
 }
@@ -1674,32 +1653,22 @@ pub(super) fn fuse_dot3(ops: Vec<Op>, use_count: &[u32]) -> Vec<Op> {
         return ops;
     }
     let targets = collect_jump_targets(&ops);
-    let mut out = Vec::with_capacity(ops.len());
-    let mut remap = vec![0u32; ops.len() + 1];
-    let mut i = 0;
-    while i < ops.len() {
-        remap[i] = out.len() as u32;
-        if i + 2 < ops.len() && !targets[i + 1] && !targets[i + 2] {
-            if let Some(fused) = try_fuse_dot3(ops[i], ops[i + 1], ops[i + 2], use_count) {
-                remap[i + 1] = out.len() as u32;
-                remap[i + 2] = out.len() as u32;
-                out.push(fused);
-                i += 3;
-                continue;
-            }
-            if let Some([dot, add]) = try_fuse_dot3_add(ops[i], ops[i + 1], ops[i + 2], use_count) {
-                remap[i + 1] = out.len() as u32;
-                remap[i + 2] = out.len() as u32;
-                out.push(dot);
-                out.push(add);
-                i += 3;
-                continue;
-            }
+    rewrite_ops(&ops, |i| {
+        if i + 2 >= ops.len() || targets[i + 1] || targets[i + 2] {
+            return None;
         }
-        out.push(ops[i]);
-        i += 1;
-    }
-    remap[ops.len()] = out.len() as u32;
-    remap_targets(&mut out, &remap);
-    out
+        if let Some(fused) = try_fuse_dot3(ops[i], ops[i + 1], ops[i + 2], use_count) {
+            return Some(RunRewrite {
+                consumed: 3,
+                first: fused,
+                second: None,
+            });
+        }
+        let [dot, add] = try_fuse_dot3_add(ops[i], ops[i + 1], ops[i + 2], use_count)?;
+        Some(RunRewrite {
+            consumed: 3,
+            first: dot,
+            second: Some(add),
+        })
+    })
 }

@@ -22,6 +22,11 @@ pub(super) fn hot_flush_opaque(r: &mut Raster<'_>, write_mask: u32, _early: u32,
 pub(super) fn hot_flush_blend(r: &mut Raster<'_>, write_mask: u32, _early: u32, _front: bool) {
     r.flush_alpha_blend_cached(write_mask);
 }
+/// Reached only through the `HOT_FLUSH` table in `flush`, so this is an indirect-call
+/// target: the attribute cannot fold it into the caller, and the ~3 instructions per call
+/// Hotmetal reports are the `call_indirect` plus its argument setup. A direct call would
+/// inline but would re-grow `flush`, which the table exists to keep small.
+#[inline(always)]
 pub(super) fn hot_flush_discard(r: &mut Raster<'_>, alive_bits: u32, _early: u32, _front: bool) {
     r.flush_discard_cached(alive_bits);
 }

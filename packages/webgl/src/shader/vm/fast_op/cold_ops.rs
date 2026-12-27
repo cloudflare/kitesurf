@@ -3,11 +3,12 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::super::{
-    activate, exec_slow_op, mask_from_nonzero, push_depth, st, st_set, Ctx, FastRegs, LaneMasks,
-    Outs, RegFile, FAST_REG_CAP,
+    activate, exec_slow_op, mask_from_nonzero, st, st_set, Ctx, FastRegs, LaneMasks, Outs, RegFile,
+    FAST_REG_CAP,
 };
 use super::chains::{
     exec_abs_fast, exec_fract_fast, exec_mul_mul_add_exit_vec_bin2, exec_sub_mul_masked_add_chain,
+    pop_mask, push_mask,
 };
 use super::math_ops::{
     cmp_mask_byte, exec_arg_dot3_quads_fast, exec_mul_add_unary_mul_fract_other_fast,
@@ -44,7 +45,7 @@ pub(super) fn exec_rare_fast(
     let mut all_active = all_active;
     let mut back = 0u64;
     let target = match op.tag() {
-        Tag::MaskElseAdd => {
+        Tag::MaskElseAdd | Tag::MaskElseAddPop => {
             let mut target = None;
             if sp > 0 {
                 let flipped = st(&masks.stack, sp - 1).andnot(st(&masks.stack, sp));
@@ -60,98 +61,41 @@ pub(super) fn exec_rare_fast(
             if target.is_none() {
                 let v = regs.rd(op.rb()).add(regs.rd(op.rc()));
                 let old = regs.rd(op.ra());
-                regs.wr(
-                    op.ra(),
-                    if all_active {
-                        v
-                    } else {
-                        Lane16::select(masks.active, v, old)
-                    },
-                );
-            }
-            target
-        }
-        Tag::MaskElseAddPop => {
-            let mut target = None;
-            if sp > 0 {
-                let flipped = st(&masks.stack, sp - 1).andnot(st(&masks.stack, sp));
-                st_set(&mut masks.stack, sp, flipped);
-                let next_active = activate(flipped, masks.retired, all_alive);
-                let any = next_active.mask_any();
-                all_active = any && next_active.mask_all();
-                masks.active = next_active;
-                if !any {
-                    target = Some(u32::from(op.imm()));
-                }
-            }
-            if target.is_none() {
-                let v = regs.rd(op.rb()).add(regs.rd(op.rc()));
-                let old = regs.rd(op.ra());
-                regs.wr(
-                    op.ra(),
-                    if all_active {
-                        v
-                    } else {
-                        Lane16::select(masks.active, v, old)
-                    },
-                );
-            }
-            if sp > 0 {
-                sp -= 1;
-                let parent = st(&masks.stack, sp);
-                masks.active = if all_alive {
-                    parent
+                let out = if all_active {
+                    v
                 } else {
-                    parent.andnot(masks.retired)
+                    Lane16::select(masks.active, v, old)
                 };
-                all_active = masks.active.mask_all();
+                regs.wr(op.ra(), out);
+            }
+            if op.tag() == Tag::MaskElseAddPop {
+                if let Some((_, all)) = pop_mask(masks, &mut sp, all_alive) {
+                    all_active = all;
+                }
             }
             target
         }
         Tag::MaskPopMaskedAdd => {
-            if sp > 0 {
-                sp -= 1;
-                let parent = st(&masks.stack, sp);
-                masks.active = if all_alive {
-                    parent
-                } else {
-                    parent.andnot(masks.retired)
-                };
-                all_active = masks.active.mask_all();
+            if let Some((_, all)) = pop_mask(masks, &mut sp, all_alive) {
+                all_active = all;
             }
             let v = regs.rd(op.rb()).add(regs.rd(op.rc()));
             let old = regs.rd(op.ra());
-            regs.wr(
-                op.ra(),
-                if all_active {
-                    v
-                } else {
-                    Lane16::select(masks.active, v, old)
-                },
-            );
+            let out = if all_active {
+                v
+            } else {
+                Lane16::select(masks.active, v, old)
+            };
+            regs.wr(op.ra(), out);
             None
         }
         Tag::MaskPopIfCmp => {
-            if sp > 0 {
-                sp -= 1;
-                let parent = st(&masks.stack, sp);
-                masks.active = if all_alive {
-                    parent
-                } else {
-                    parent.andnot(masks.retired)
-                };
-            }
-            let next =
-                st(&masks.stack, sp).and(cmp_mask_byte(op.c(), regs.rd(op.ra()), regs.rd(op.rb())));
-            push_depth(&mut sp);
-            st_set(&mut masks.stack, sp, next);
-            masks.active = if all_alive {
-                next
-            } else {
-                next.andnot(masks.retired)
-            };
-            let any = masks.active.mask_any();
-            all_active = any && masks.active.mask_all();
+            // The pop only restores the enclosing mask level; the push below recomputes
+            // `all_active` from scratch, so the popped flag is unused.
+            let _ = pop_mask(masks, &mut sp, all_alive);
+            let m = cmp_mask_byte(op.c(), regs.rd(op.ra()), regs.rd(op.rb()));
+            let (any, all) = push_mask(masks, m, &mut sp, all_alive);
+            all_active = all;
             if !any {
                 Some(u32::from(op.imm()))
             } else {
@@ -159,16 +103,9 @@ pub(super) fn exec_rare_fast(
             }
         }
         Tag::MaskPushMov | Tag::MaskPushMov2 => {
-            let next = st(&masks.stack, sp).and(mask_from_nonzero(regs.rd(op.ra())));
-            push_depth(&mut sp);
-            st_set(&mut masks.stack, sp, next);
-            masks.active = if all_alive {
-                next
-            } else {
-                next.andnot(masks.retired)
-            };
-            let any = masks.active.mask_any();
-            all_active = any && masks.active.mask_all();
+            let m = mask_from_nonzero(regs.rd(op.ra()));
+            let (any, all) = push_mask(masks, m, &mut sp, all_alive);
+            all_active = all;
             if !any {
                 Some(u32::from(op.imm()))
             } else {
@@ -203,16 +140,8 @@ pub(super) fn exec_rare_fast(
                 Lane16::select(masks.active, v1, first)
             };
             regs.wr(op.ra(), out1);
-            let popped = sp > 0;
-            let (active1, all1) = if popped {
-                sp -= 1;
-                let parent = st(&masks.stack, sp);
-                let active1 = activate(parent, masks.retired, all_alive);
-                let all1 = active1.mask_all();
-                (active1, all1)
-            } else {
-                (masks.active, all_active)
-            };
+            let popped = pop_mask(masks, &mut sp, all_alive);
+            let (active1, all1) = popped.unwrap_or((masks.active, all_active));
             let second = regs.rd(op.rb());
             let v2 = second.add(inc);
             let out2 = if all1 {
@@ -222,11 +151,10 @@ pub(super) fn exec_rare_fast(
             };
             regs.wr(op.rb(), out2);
             if sp > 0 {
-                sp -= 1;
-                let parent = st(&masks.stack, sp);
-                masks.active = activate(parent, masks.retired, all_alive);
-                all_active = masks.active.mask_all();
-            } else if popped {
+                if let Some((_, all)) = pop_mask(masks, &mut sp, all_alive) {
+                    all_active = all;
+                }
+            } else if popped.is_some() {
                 masks.active = active1;
                 all_active = all1;
             }
@@ -239,11 +167,7 @@ pub(super) fn exec_rare_fast(
             let parent = st(&masks.stack, sp.saturating_sub(1));
             let next = parent.and(mask_from_nonzero(still));
             st_set(&mut masks.stack, sp, next);
-            masks.active = if all_alive {
-                next
-            } else {
-                next.andnot(masks.retired)
-            };
+            masks.active = activate(next, masks.retired, all_alive);
             let any = masks.active.mask_any();
             all_active = any && masks.active.mask_all();
             if !any {
@@ -263,13 +187,8 @@ pub(super) fn exec_rare_fast(
                     .and(cmp_mask_byte(op.d(), regs.rd(op.ra()), regs.rd(op.rb())));
             let still = regs.rd(op.rc()).andnot(leaving);
             regs.wr(op.rc(), still);
-            let next = st(&masks.stack, sp).and(mask_from_nonzero(still));
-            let next_active = activate(next, masks.retired, all_alive);
-            push_depth(&mut sp);
-            st_set(&mut masks.stack, sp, next);
-            let any = next_active.mask_any();
-            all_active = any && next_active.mask_all();
-            masks.active = next_active;
+            let (any, all) = push_mask(masks, mask_from_nonzero(still), &mut sp, all_alive);
+            all_active = all;
             if !any {
                 Some(u32::from(op.imm()))
             } else {

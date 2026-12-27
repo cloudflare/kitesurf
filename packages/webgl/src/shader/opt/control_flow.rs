@@ -474,6 +474,12 @@ pub(super) fn try_convert_if(
     if let Some(op) = compare_op {
         block.push(op);
     }
+    let arm_ok = |dst: u16, count: u16| {
+        (0..count).all(|k| {
+            let d = dst.wrapping_add(k);
+            d != cond && local(d)
+        })
+    };
     let arms = match else_at {
         Some(e) => [(i + 1, e, false), (e + 1, pop_at, true)],
         None => [(i + 1, pop_at, false), (0, 0, false)],
@@ -482,18 +488,15 @@ pub(super) fn try_convert_if(
         for op in &ops[lo..hi] {
             match *op {
                 Op::MaskedMov { dst, src } => {
-                    if dst == cond || !local(dst) {
+                    if !arm_ok(dst, 1) {
                         return None;
                     }
                     let (t, f) = if in_else { (dst, src) } else { (src, dst) };
                     block.push(Op::Select { dst, cond, t, f });
                 }
                 Op::VecMaskedMov { count, dst, src } => {
-                    for k in 0..u16::from(count) {
-                        let d = dst.wrapping_add(k);
-                        if d == cond || !local(d) {
-                            return None;
-                        }
+                    if !arm_ok(dst, u16::from(count)) {
+                        return None;
                     }
                     let (t, f) = if in_else { (dst, src) } else { (src, dst) };
                     block.push(Op::VecSelect {
@@ -504,35 +507,24 @@ pub(super) fn try_convert_if(
                         f,
                     });
                 }
-                Op::MaskedAdd { dst, a, b } => {
-                    if dst == cond || !local(dst) {
+                Op::MaskedAdd { dst, a, b }
+                | Op::MaskedSub { dst, a, b }
+                | Op::MaskedMul { dst, a, b } => {
+                    if !arm_ok(dst, 1) {
                         return None;
                     }
                     let tmp = alloc_fresh(&mut next, 1)?;
-                    block.push(Op::Add { dst: tmp, a, b });
-                    let (t, f) = if in_else { (dst, tmp) } else { (tmp, dst) };
-                    block.push(Op::Select { dst, cond, t, f });
-                }
-                Op::MaskedSub { dst, a, b } => {
-                    if dst == cond || !local(dst) {
-                        return None;
-                    }
-                    let tmp = alloc_fresh(&mut next, 1)?;
-                    block.push(Op::Sub { dst: tmp, a, b });
-                    let (t, f) = if in_else { (dst, tmp) } else { (tmp, dst) };
-                    block.push(Op::Select { dst, cond, t, f });
-                }
-                Op::MaskedMul { dst, a, b } => {
-                    if dst == cond || !local(dst) {
-                        return None;
-                    }
-                    let tmp = alloc_fresh(&mut next, 1)?;
-                    block.push(Op::Mul { dst: tmp, a, b });
+                    let arith = match *op {
+                        Op::MaskedAdd { a, b, .. } => Op::Add { dst: tmp, a, b },
+                        Op::MaskedSub { a, b, .. } => Op::Sub { dst: tmp, a, b },
+                        _ => Op::Mul { dst: tmp, a, b },
+                    };
+                    block.push(arith);
                     let (t, f) = if in_else { (dst, tmp) } else { (tmp, dst) };
                     block.push(Op::Select { dst, cond, t, f });
                 }
                 Op::MaskedMulAdd { dst, a, b, c } => {
-                    if dst == cond || !local(dst) {
+                    if !arm_ok(dst, 1) {
                         return None;
                     }
                     let tmp = alloc_fresh(&mut next, 1)?;
@@ -547,11 +539,8 @@ pub(super) fn try_convert_if(
                     s,
                     c,
                 } => {
-                    for k in 0..u16::from(count) {
-                        let d = dst.wrapping_add(k);
-                        if d == cond || !local(d) {
-                            return None;
-                        }
+                    if !arm_ok(dst, u16::from(count)) {
+                        return None;
                     }
                     let tmp = alloc_fresh(&mut next, usize::from(count))?;
                     block.push(Op::VecFmaddS {
@@ -693,10 +682,7 @@ pub(super) fn branch_heads(ops: &[Op]) -> usize {
 /// Constant bit patterns of every register the per-invocation ops never write, plus the
 /// `setup_ops` copies of them, so a pass can treat them as draw constants.
 pub(super) fn immutable_consts(shader: &CompiledShader) -> RegMap<u32> {
-    let mut written = vec![false; shader.num_regs];
-    for op in &shader.ops {
-        mark_writes(op, &mut written, true);
-    }
+    let written = written_reg_flags(&shader.ops, shader.num_regs);
     dense_reg_values(shader, &written)
 }
 

@@ -588,6 +588,23 @@ pub(super) fn exec_sin_mul_fract_active(regs: &mut [Lane16; FAST_REG_CAP], op: F
     regs[e] = fract_lane16_with_cap(m, zero);
 }
 
+/// The scalar head of a `ScalarSinChain`: kind 1 multiplies, 2 adds and 3 is a fast `AddMul`.
+/// Stores the result and returns it with the register it wrote.
+#[inline(always)]
+fn scalar_sin_head(regs: &mut [Lane16; FAST_REG_CAP], op1: FastOp) -> (Lane16, u8) {
+    let kind = op1.e();
+    let b = regs[usize::from(op1.b())];
+    let c = regs[usize::from(op1.c())];
+    let out = match kind {
+        1 => b.mul(c),
+        2 => b.add(c),
+        _ => b.add(c).mul(regs[usize::from(op1.imm() as u8)]),
+    };
+    let write_reg = if kind == 3 { op1.d() } else { op1.a() };
+    regs[usize::from(write_reg)] = out;
+    (out, write_reg)
+}
+
 /// Exact-sine fallback for `exec_scalar_sin_chain_fast`, recomputing the scalar op and
 /// multiply-add from the unchanged registers so the hot path keeps no vector live across a call.
 #[cold]
@@ -597,27 +614,13 @@ pub(super) fn exec_scalar_sin_chain_exact_slow(
     op1: FastOp,
     op2: FastOp,
 ) {
-    let kind = op1.e();
-    let b = regs[usize::from(op1.b())];
-    let c = regs[usize::from(op1.c())];
-    let out = match kind {
-        1 => b.mul(c),
-        2 => b.add(c),
-        _ => {
-            let t = b.add(c);
-            t.mul(regs[usize::from(op1.imm() as u8)])
-        }
-    };
-    let write_reg = if kind == 3 { op1.d() } else { op1.a() };
-    regs[usize::from(write_reg)] = out;
+    let _ = scalar_sin_head(regs, op1);
     let (a2, e2) = (op2.a(), op2.e());
     let (ob, oc, od, k) = (op2.b(), op2.c(), op2.d(), op2.imm() as u8);
     let v = regs[usize::from(ob)].mul_add(regs[usize::from(oc)], regs[usize::from(od)]);
-    let s = v.sin();
-    let m = s.mul(regs[usize::from(k)]);
-    let fr = m.fract();
+    let m = v.sin().mul(regs[usize::from(k)]);
     regs[usize::from(a2)] = m;
-    regs[usize::from(e2)] = fr;
+    regs[usize::from(e2)] = m.fract();
 }
 
 /// Dispatches cold exact-sine fallbacks through a shared runtime-indexed table so TurboFan
@@ -653,19 +656,7 @@ pub(super) fn exec_scalar_sin_chain_fast(
     op1: FastOp,
     op2: FastOp,
 ) {
-    let kind = op1.e();
-    let b = regs[usize::from(op1.b())];
-    let c = regs[usize::from(op1.c())];
-    let out = match kind {
-        1 => b.mul(c),
-        2 => b.add(c),
-        _ => {
-            let t = b.add(c);
-            t.mul(regs[usize::from(op1.imm() as u8)])
-        }
-    };
-    let write_reg = if kind == 3 { op1.d() } else { op1.a() };
-    regs[usize::from(write_reg)] = out;
+    let (out, write_reg) = scalar_sin_head(regs, op1);
     let (a2, e2) = (op2.a(), op2.e());
     let (ob, oc, od, k) = (op2.b(), op2.c(), op2.d(), op2.imm() as u8);
     let vb = if ob == write_reg {
@@ -872,6 +863,30 @@ pub(super) fn exec_mul_add_unary_sin_fast(
     regs[e] = s;
 }
 
+/// One `dot3` scan step of `ArgDot3VecFmsub2`: a live quad runs the four-candidate scan and
+/// stores its window; a dead quad reuses the value a previous pass stored there.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn dot_scan_step(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    d: (Lane4, Lane4, Lane4),
+    b: (usize, usize, usize),
+    dst: u8,
+    base: u8,
+    q: usize,
+    live: bool,
+) -> (Lane4, Lane4, Lane4) {
+    let (o0, o1, o2) = triple(dst);
+    if !live {
+        return (regs[o0].0[q], regs[o1].0[q], regs[o2].0[q]);
+    }
+    let (bx, by, bz) = arg_dot3_quad4_dir::<true>(regs, d.0, d.1, d.2, b.0, b.1, b.2, o0, base, q);
+    regs[o0].0[q] = bx;
+    regs[o1].0[q] = by;
+    regs[o2].0[q] = bz;
+    (bx, by, bz)
+}
+
 /// Two chained `ArgDot3VecFmsub` steps with the same base, scalar and mask: each quad runs
 /// `dot -> fmsub -> dot -> fmsub` in registers and skips the overwritten intermediate dot.
 #[inline(never)]
@@ -884,58 +899,29 @@ pub(super) fn exec_arg_dot3_vec_fmsub2_fast(
     let (dot1, dot2, dir1, base) = (op.a(), op.b(), op.c(), op.d());
     let fdst1 = op.e();
     let fdst2 = op.imm() as u8;
-    let s_reg = (op.imm() >> 8) as u8;
+    let sk = usize::from((op.imm() >> 8) as u8);
     let (d0, d1, d2) = triple(dir1);
-    let (b0, b1, b2) = triple(base);
-    let (o10, o11, o12) = triple(dot1);
-    let (o20, o21, o22) = triple(dot2);
+    let b = triple(base);
     let (e0, e1, e2) = triple(fdst1);
     let (f0, f1, f2) = triple(fdst2);
-    let sk = usize::from(s_reg);
     for q in 0..4 {
-        if all_active || active.0[q].mask_any() {
-            let (dx, dy, dz) = (regs[d0].0[q], regs[d1].0[q], regs[d2].0[q]);
-            let (bx1, by1, bz1) =
-                arg_dot3_quad4_dir::<true>(regs, dx, dy, dz, b0, b1, b2, o10, base, q);
-            regs[o10].0[q] = bx1;
-            regs[o11].0[q] = by1;
-            regs[o12].0[q] = bz1;
-            let sv1 = regs[sk].0[q];
-            let p1x = dx.mul_sub(sv1, bx1);
-            let p1y = dy.mul_sub(sv1, by1);
-            let p1z = dz.mul_sub(sv1, bz1);
-            regs[e0].0[q] = p1x;
-            regs[e1].0[q] = p1y;
-            regs[e2].0[q] = p1z;
-            let (bx2, by2, bz2) =
-                arg_dot3_quad4_dir::<true>(regs, p1x, p1y, p1z, b0, b1, b2, o20, base, q);
-            regs[o20].0[q] = bx2;
-            regs[o21].0[q] = by2;
-            regs[o22].0[q] = bz2;
-            let sv2 = regs[sk].0[q];
-            let p2x = p1x.mul_sub(sv2, bx2);
-            let p2y = p1y.mul_sub(sv2, by2);
-            let p2z = p1z.mul_sub(sv2, bz2);
-            regs[f0].0[q] = p2x;
-            regs[f1].0[q] = p2y;
-            regs[f2].0[q] = p2z;
-        } else {
-            let (dx, dy, dz) = (regs[d0].0[q], regs[d1].0[q], regs[d2].0[q]);
-            let sv1 = regs[sk].0[q];
-            let p1x = dx.mul_sub(sv1, regs[o10].0[q]);
-            let p1y = dy.mul_sub(sv1, regs[o11].0[q]);
-            let p1z = dz.mul_sub(sv1, regs[o12].0[q]);
-            regs[e0].0[q] = p1x;
-            regs[e1].0[q] = p1y;
-            regs[e2].0[q] = p1z;
-            let sv2 = regs[sk].0[q];
-            let p2x = p1x.mul_sub(sv2, regs[o20].0[q]);
-            let p2y = p1y.mul_sub(sv2, regs[o21].0[q]);
-            let p2z = p1z.mul_sub(sv2, regs[o22].0[q]);
-            regs[f0].0[q] = p2x;
-            regs[f1].0[q] = p2y;
-            regs[f2].0[q] = p2z;
-        }
+        let live = all_active || active.0[q].mask_any();
+        let (dx, dy, dz) = (regs[d0].0[q], regs[d1].0[q], regs[d2].0[q]);
+        let (bx1, by1, bz1) = dot_scan_step(regs, (dx, dy, dz), b, dot1, base, q, live);
+        let sv1 = regs[sk].0[q];
+        let p1 = (
+            dx.mul_sub(sv1, bx1),
+            dy.mul_sub(sv1, by1),
+            dz.mul_sub(sv1, bz1),
+        );
+        regs[e0].0[q] = p1.0;
+        regs[e1].0[q] = p1.1;
+        regs[e2].0[q] = p1.2;
+        let (bx2, by2, bz2) = dot_scan_step(regs, p1, b, dot2, base, q, live);
+        let sv2 = regs[sk].0[q];
+        regs[f0].0[q] = p1.0.mul_sub(sv2, bx2);
+        regs[f1].0[q] = p1.1.mul_sub(sv2, by2);
+        regs[f2].0[q] = p1.2.mul_sub(sv2, bz2);
     }
 }
 

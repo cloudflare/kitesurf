@@ -374,7 +374,7 @@ pub(super) fn bump_writes(op: &Op, ver: &mut [u32]) {
 }
 
 /// Bumps the write version of the contiguous `dst..dst + width` range a pure `CseKey` writes,
-/// matching `op_writes!` without re-matching the op.
+/// matching `for_each_write` without re-matching the op.
 pub(super) fn bump_cse_writes(dst: u16, width: u16, ver: &mut [u32]) {
     for k in 0..width {
         bump_reg(ver, dst.wrapping_add(k));

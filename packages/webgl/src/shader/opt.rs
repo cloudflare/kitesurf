@@ -17,9 +17,6 @@ use crate::shader::ir::{
     ShaderStage, TrivialFragment, VecBinOp, VecUnOp, MASK_STACK_DEPTH,
 };
 
-#[macro_use]
-mod macros;
-
 mod algebraic;
 mod analysis;
 mod classify;

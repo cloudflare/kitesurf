@@ -82,13 +82,7 @@ pub(super) fn cleanup_cse_prop_dce(
     let n = shader.num_regs;
     let cse = eliminate_common_subexprs(&mut shader.ops, n, scratch);
     let prop = cleanup_propagate(shader, scratch, clean);
-    let mut dce_changed = false;
-    if !clean.skips(CLEAN_DCE, &shader.ops) {
-        let before = shader.ops.len();
-        shader.ops = eliminate_dead_ops(std::mem::take(&mut shader.ops), n, &mut scratch.refs);
-        dce_changed = shader.ops.len() != before;
-        clean.record_dce_settled(&shader.ops);
-    }
+    let dce_changed = cleanup_dce(shader, scratch, clean);
     if !cse && !prop && !dce_changed {
         clean.record(CLEAN_CSE | CLEAN_PROP | CLEAN_DCE, &shader.ops, true);
     }
@@ -102,17 +96,7 @@ pub(super) fn cleanup_prop_dce(
     clean: &mut CleanState,
 ) {
     let prop = cleanup_propagate(shader, scratch, clean);
-    let mut dce_changed = false;
-    if !clean.skips(CLEAN_DCE, &shader.ops) {
-        let before = shader.ops.len();
-        shader.ops = eliminate_dead_ops(
-            std::mem::take(&mut shader.ops),
-            shader.num_regs,
-            &mut scratch.refs,
-        );
-        dce_changed = shader.ops.len() != before;
-        clean.record_dce_settled(&shader.ops);
-    }
+    let dce_changed = cleanup_dce(shader, scratch, clean);
     if !prop && !dce_changed {
         clean.record(CLEAN_PROP | CLEAN_DCE, &shader.ops, true);
     }
@@ -125,17 +109,11 @@ pub(super) fn cleanup_prop_single_defs(
     scratch: &mut Scratch,
     clean: &mut CleanState,
 ) {
-    let n = shader.num_regs;
     let mut settled = false;
     for _ in 0..4 {
         let mut changed = cleanup_propagate(shader, scratch, clean);
         changed |= propagate_single_defs(shader);
-        if !clean.skips(CLEAN_DCE, &shader.ops) {
-            let before = shader.ops.len();
-            shader.ops = eliminate_dead_ops(std::mem::take(&mut shader.ops), n, &mut scratch.refs);
-            changed |= shader.ops.len() != before;
-            clean.record_dce_settled(&shader.ops);
-        }
+        changed |= cleanup_dce(shader, scratch, clean);
         if !changed {
             settled = true;
             break;
@@ -164,6 +142,16 @@ pub(super) fn cleanup_dce(
     let changed = shader.ops.len() != before;
     clean.record_dce_settled(&shader.ops);
     changed
+}
+
+/// Flags every constant and uniform init register, sized to `num_regs`.
+fn fill_init_reg_flags(shader: &CompiledShader, flags: &mut Vec<bool>, num_regs: usize) {
+    flags.clear();
+    flags.resize(num_regs, false);
+    let consts = shader.const_inits.iter().map(|&(r, _)| r);
+    for r in consts.chain(shader.uniform_inits.iter().map(|&(r, _)| r)) {
+        set_flag(flags, r, true);
+    }
 }
 
 /// Optimizes `raw` in semantics-preserving passes and proves the result is safe for the VM.
@@ -227,17 +215,8 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
     cleanup_dce(&mut shader, &mut scratch, &mut clean);
 
     // 3. Draw-level invariant hoisting, then `x / uniform` -> `x * (1 / uniform)`.
-    let mut invariant = vec![false; n];
-    for &(r, _) in &shader.const_inits {
-        if let Some(slot) = invariant.get_mut(r as usize) {
-            *slot = true;
-        }
-    }
-    for &(r, _) in &shader.uniform_inits {
-        if let Some(slot) = invariant.get_mut(r as usize) {
-            *slot = true;
-        }
-    }
+    let mut invariant = Vec::new();
+    fill_init_reg_flags(&shader, &mut invariant, n);
     fill_write_counts(&shader.ops, n, &mut scratch.write_counts);
     let (setup_ops, kept) = hoist_invariant_ops(
         std::mem::take(&mut shader.ops),
@@ -256,11 +235,8 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
     shader.ops = sink_into_stores(std::mem::take(&mut shader.ops), n);
 
     // 5. Tiny-if conversion, the copy chains it exposes, then control-flow fusion.
-    let mut inits = vec![false; shader.num_regs];
-    let init_regs = shader.const_inits.iter().map(|&(r, _)| r);
-    for r in init_regs.chain(shader.uniform_inits.iter().map(|&(r, _)| r)) {
-        set_flag(&mut inits, r, true);
-    }
+    let mut inits = Vec::new();
+    fill_init_reg_flags(&shader, &mut inits, shader.num_regs);
     // A branch-free shader has no convertible `if`, so the pass and its index builds are skipped.
     if let Some(converted) = if_convert(
         &shader.ops,
@@ -299,12 +275,7 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
     shader.ops = vectorize_runs_owned(clustered);
     fuse_vec_fmsub(&mut shader);
     // A second pass sees the fused `IfCmp` and the vectorized `VecMaskedMov` bodies.
-    inits.clear();
-    inits.resize(shader.num_regs, false);
-    let init_regs = shader.const_inits.iter().map(|&(r, _)| r);
-    for r in init_regs.chain(shader.uniform_inits.iter().map(|&(r, _)| r)) {
-        set_flag(&mut inits, r, true);
-    }
+    fill_init_reg_flags(&shader, &mut inits, shader.num_regs);
     if let Some(converted) =
         if_convert_fixpoint(&shader.ops, &mut shader.num_regs, &inits, &mut scratch.refs)
     {
@@ -659,10 +630,7 @@ pub(super) fn reduce_uniform_divs(shader: &mut CompiledShader) {
         return;
     }
     let n = shader.num_regs;
-    let mut written = vec![false; n];
-    for op in &shader.ops {
-        mark_writes(op, &mut written, true);
-    }
+    let written = written_reg_flags(&shader.ops, n);
     let mut eligible = vec![false; n];
     for &(r, _) in &shader.const_inits {
         if !written.get(r as usize).copied().unwrap_or(true) {

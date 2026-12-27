@@ -500,12 +500,14 @@ impl<'a> Raster<'a> {
         } else if mode.any(TileMode::FAST_SOLID | TileMode::DEPTH_ONLY) {
             let base = if mode.has(TileMode::FAST_SOLID) { 0 } else { 6 };
             let code = base | usize::from(mode.has(TileMode::LEQUAL));
-            each_tri(bin, tris, |tri| TILE_WALK[code](self, tri, tile, 0));
+            if let Some(walk) = TILE_WALK.get(code) {
+                each_tri(bin, tris, |tri| walk(self, tri, tile, 0));
+            }
         } else if mode.has(TileMode::READ_ONLY_ZLESS) {
             let code = mode.read_only_code();
-            each_tri(bin, tris, |tri| {
-                READ_ONLY_TILE_WALK[code](self, tri, tile, 0)
-            });
+            if let Some(walk) = READ_ONLY_TILE_WALK.get(code) {
+                each_tri(bin, tris, |tri| walk(self, tri, tile, 0));
+            }
             self.flush();
         } else if mode.any(
             TileMode::FAST_OPAQUE_NOT_EQUAL
@@ -538,7 +540,9 @@ impl<'a> Raster<'a> {
                 _ => 0,
             };
             let code = 2 | usize::from(mode.has(TileMode::LEQUAL));
-            each_tri(bin, tris, |tri| TILE_WALK[code](self, tri, tile, aux));
+            if let Some(walk) = TILE_WALK.get(code) {
+                each_tri(bin, tris, |tri| walk(self, tri, tile, aux));
+            }
         } else {
             each_tri(bin, tris, |tri| {
                 if tri.is_rect() {

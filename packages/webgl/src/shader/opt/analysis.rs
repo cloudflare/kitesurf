@@ -548,7 +548,6 @@ impl Op {
         )
     }
 
-    #[allow(dead_code)]
     pub(super) fn for_each_read(&self, mut f: impl FnMut(u16)) {
         self.visit_reads(&mut f);
     }
@@ -1303,6 +1302,55 @@ pub(super) fn remap_targets(ops: &mut [Op], remap: &[u32]) {
     for op in ops {
         op.remap_target(remap);
     }
+}
+
+/// Flags every register `ops` write, for constant tracking and stability checks.
+pub(super) fn written_reg_flags(ops: &[Op], num_regs: usize) -> Vec<bool> {
+    let mut flags = vec![false; num_regs];
+    for op in ops {
+        op.mark_writes_into(&mut flags, true);
+    }
+    flags
+}
+
+/// A run replacement for `rewrite_ops`: `consumed` ops starting at the cursor become `first`
+/// and optional `second`, and any jump target inside the run lands on `first`.
+pub(super) struct RunRewrite {
+    pub(super) consumed: usize,
+    pub(super) first: Op,
+    pub(super) second: Option<Op>,
+}
+
+/// Rewrites `ops` into a new stream, letting `plan(i)` replace the run starting at `i` with one
+/// or two ops. The caller must keep jump targets out of the run's interior; every target is
+/// remapped onto the replacement stream.
+pub(super) fn rewrite_ops(
+    ops: &[Op],
+    mut plan: impl FnMut(usize) -> Option<RunRewrite>,
+) -> Vec<Op> {
+    let mut out = Vec::with_capacity(ops.len());
+    let mut remap = vec![0u32; ops.len() + 1];
+    let mut i = 0;
+    while i < ops.len() {
+        remap[i] = out.len() as u32;
+        if let Some(rw) = plan(i) {
+            let start = out.len() as u32;
+            for slot in &mut remap[i + 1..i + rw.consumed] {
+                *slot = start;
+            }
+            out.push(rw.first);
+            if let Some(second) = rw.second {
+                out.push(second);
+            }
+            i += rw.consumed;
+            continue;
+        }
+        out.push(ops[i]);
+        i += 1;
+    }
+    remap[ops.len()] = out.len() as u32;
+    remap_targets(&mut out, &remap);
+    out
 }
 
 /// Compressed per-register adjacency: `range(r)` is the op indices touching register `r`. One

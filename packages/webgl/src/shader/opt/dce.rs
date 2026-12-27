@@ -48,39 +48,18 @@ pub(super) fn liveness(ops: &[Op], num_regs: usize, refs: &mut RegRefs) {
     write_head.clear();
     write_head.resize(num_regs, u32::MAX);
     for (i, op) in ops.iter().enumerate() {
-        let mut wrote = 0u32;
-        macro_rules! one {
-            ($r:expr) => {{
-                wrote += 1;
-                let idx = write_ops.len() as u32;
-                write_ops.push(i as u32);
-                match write_head.get_mut($r as usize) {
-                    Some(head) => {
-                        write_next.push(*head);
-                        *head = idx;
-                    }
-                    None => write_next.push(u32::MAX),
+        op.for_each_write(|r| {
+            let idx = write_ops.len() as u32;
+            write_ops.push(i as u32);
+            match write_head.get_mut(r as usize) {
+                Some(head) => {
+                    write_next.push(*head);
+                    *head = idx;
                 }
-            }};
-        }
-        macro_rules! range {
-            ($b:expr, $n:expr) => {{
-                wrote += 1;
-                for k in 0..$n {
-                    let idx = write_ops.len() as u32;
-                    write_ops.push(i as u32);
-                    match write_head.get_mut($b.wrapping_add(k as u16) as usize) {
-                        Some(head) => {
-                            write_next.push(*head);
-                            *head = idx;
-                        }
-                        None => write_next.push(u32::MAX),
-                    }
-                }
-            }};
-        }
-        op_writes!(op, one, range);
-        writes_any[i] = wrote != 0;
+                None => write_next.push(u32::MAX),
+            }
+        });
+        writes_any[i] = !op.operands().writes().is_empty();
     }
     live.clear();
     live.resize(num_regs, false);
@@ -340,35 +319,22 @@ pub(super) fn pack_transfer_runs(ops: Vec<Op>, num_regs: usize) -> Vec<Op> {
         return ops;
     }
     let targets = collect_jump_targets(&ops);
-    let mut out = Vec::with_capacity(ops.len());
-    let mut remap = vec![0u32; ops.len() + 1];
-    let mut i = 0;
-    while i < ops.len() {
-        remap[i] = out.len() as u32;
-        let mut packed = None;
+    rewrite_ops(&ops, |i| {
         for width in [4usize, 3, 2] {
             let end = i + width;
-            if end <= ops.len() && !targets[i + 1..end].contains(&true) {
-                if let Some(op) = try_pack_transfer(&ops[i..end], num_regs) {
-                    packed = Some((end, op));
-                    break;
-                }
+            if end > ops.len() || targets[i + 1..end].contains(&true) {
+                continue;
+            }
+            if let Some(op) = try_pack_transfer(&ops[i..end], num_regs) {
+                return Some(RunRewrite {
+                    consumed: width,
+                    first: op,
+                    second: None,
+                });
             }
         }
-        if let Some((end, op)) = packed {
-            for slot in &mut remap[i + 1..end] {
-                *slot = out.len() as u32;
-            }
-            out.push(op);
-            i = end;
-        } else {
-            out.push(ops[i]);
-            i += 1;
-        }
-    }
-    remap[ops.len()] = out.len() as u32;
-    remap_targets(&mut out, &remap);
-    out
+        None
+    })
 }
 
 /// Drops overwritten vertex stores, then packs adjacent loads and stores into vec forms.

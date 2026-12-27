@@ -13,96 +13,144 @@ use super::{FastOp, Tag};
 use crate::math::Lane16;
 use crate::shader::ir::{IntBinOp, IntUnOp, Op, VecBinOp, VecUnOp};
 
+/// Expands `body` per lane of a `count`-lane window, falling back to the shared wide body when
+/// the count exceeds four lanes.
+macro_rules! vec_direct {
+    ($regs:expr, $count:expr, $active:expr, $op:expr, $all_active:expr, |$i:ident| $body:block) => {
+        unroll4!($count, |$i| $body, {
+            exec_vec_op_fast($regs.as_mut_slice(), $active, $op, $all_active);
+        });
+    };
+}
+
+/// Unrolled `VecBin` lane loop for one lane method over the two operand windows, then returns;
+/// counts above four keep the wide body.
+macro_rules! bin_lane_loop {
+    ($regs:expr, $op:expr, $count:expr, $method:ident) => {
+        if $count <= 4 {
+            unroll4!(
+                $count,
+                |i| {
+                    let b = $regs.rd($op.rb() + i);
+                    let c = $regs.rd($op.rc() + i);
+                    $regs.wr($op.ra() + i, b.$method(c));
+                },
+                {}
+            );
+            return;
+        }
+    };
+}
+
+/// Unrolled `VecBinS` lane loop for one lane method over the source window and the scalar
+/// loaded once, then returns; counts above four keep the wide body.
+macro_rules! bin_s_lane_loop {
+    ($regs:expr, $count:expr, $dst:expr, $src:expr, $s:expr, $method:ident) => {
+        if $count <= 4 {
+            unroll4!(
+                $count,
+                |i| {
+                    let v = $regs.rd($src + i).$method($s);
+                    $regs.wr($dst + i, v);
+                },
+                {}
+            );
+            return;
+        }
+    };
+}
+
 /// Rebuilds the wide vector op for the packed forms that share `exec_vec_op`: the `StepR`/`DivR`
 /// elementwise forms, the masked `fmadd` scalar, and the fallback when a count exceeds four.
 #[inline(never)]
 pub(super) fn exec_vec_op_fast(regs: &mut [Lane16], active: &Lane16, op: FastOp, all_active: bool) {
+    let (a, b, c, d) = (op.ra(), op.rb(), op.rc(), op.rd());
     let original = match op.tag() {
         Tag::VecMaskedFmaddS => Op::VecMaskedFmaddS {
             count: op.e(),
-            dst: op.ra(),
-            a: op.rb(),
-            s: op.rc(),
-            c: op.rd(),
+            dst: a,
+            a: b,
+            s: c,
+            c: d,
         },
         Tag::VecMaskedMov => Op::VecMaskedMov {
             count: op.d(),
-            dst: op.ra(),
-            src: op.rb(),
+            dst: a,
+            src: b,
         },
         Tag::VecMov => Op::VecMov {
             count: op.d(),
-            dst: op.ra(),
-            src: op.rb(),
+            dst: a,
+            src: b,
         },
         Tag::VecBinS => Op::VecBinS {
             op: bin_from(op.re()),
             count: op.d(),
-            dst: op.ra(),
-            a: op.rb(),
-            s: op.rc(),
+            dst: a,
+            a: b,
+            s: c,
         },
         Tag::VecBin => Op::VecBin {
             op: bin_from(op.re()),
             count: op.d(),
-            dst: op.ra(),
-            a: op.rb(),
-            b: op.rc(),
+            dst: a,
+            a: b,
+            b: c,
         },
         Tag::VecFmaddS => Op::VecFmaddS {
             count: op.e(),
-            dst: op.ra(),
-            a: op.rb(),
-            s: op.rc(),
-            c: op.rd(),
+            dst: a,
+            a: b,
+            s: c,
+            c: d,
         },
         Tag::VecFmsubS => Op::VecFmsubS {
             count: op.e(),
-            dst: op.ra(),
-            a: op.rb(),
-            s: op.rc(),
-            c: op.rd(),
+            dst: a,
+            a: b,
+            s: c,
+            c: d,
         },
         Tag::VecFmadd => Op::VecFmadd {
             count: op.e(),
-            dst: op.ra(),
-            a: op.rb(),
-            b: op.rc(),
-            c: op.rd(),
+            dst: a,
+            a: b,
+            b: c,
+            c: d,
         },
         Tag::VecSelect => Op::VecSelect {
             count: op.e(),
-            dst: op.ra(),
-            cond: op.rb(),
-            t: op.rc(),
-            f: op.rd(),
+            dst: a,
+            cond: b,
+            t: c,
+            f: d,
         },
         Tag::VecUn => Op::VecUn {
             op: un_from(op.re()),
             count: op.d(),
-            dst: op.ra(),
-            src: op.rb(),
+            dst: a,
+            src: b,
         },
         Tag::VecMixS => Op::VecMixS {
-            dst: op.ra(),
-            a: op.rb(),
-            b: op.rc(),
-            t: op.rd(),
+            dst: a,
+            a: b,
+            b: c,
+            t: d,
             count: op.e(),
         },
         Tag::VecClampS => Op::VecClampS {
-            dst: op.ra(),
-            src: op.rb(),
-            lo: op.rc(),
-            hi: op.rd(),
+            dst: a,
+            src: b,
+            lo: c,
+            hi: d,
             count: op.e(),
         },
         _ => Op::VecBin {
             op: bin_from(op.re()),
             count: op.d(),
-            dst: op.ra(),
-            a: op.rb(),
-            b: op.rc(),
+            dst: a,
+            a: b,
+            b: c,
         },
     };
     exec_vec_op(regs, original, active, all_active);
@@ -154,82 +202,100 @@ pub(super) fn exec_vec_masked_fmadd_s_fast(
     );
 }
 
+/// Packed `IntBinOp` bytes in opcode order; the last entry also covers a future opcode.
+const INT_BIN_OPS: [IntBinOp; 21] = [
+    IntBinOp::Add,
+    IntBinOp::Sub,
+    IntBinOp::Mul,
+    IntBinOp::DivS,
+    IntBinOp::DivU,
+    IntBinOp::RemS,
+    IntBinOp::RemU,
+    IntBinOp::MinS,
+    IntBinOp::MaxS,
+    IntBinOp::MinU,
+    IntBinOp::MaxU,
+    IntBinOp::Eq,
+    IntBinOp::Ne,
+    IntBinOp::LtS,
+    IntBinOp::LeS,
+    IntBinOp::GtS,
+    IntBinOp::GeS,
+    IntBinOp::LtU,
+    IntBinOp::LeU,
+    IntBinOp::GtU,
+    IntBinOp::GeU,
+];
+
+/// Packed `IntUnOp` bytes in opcode order; the last entry also covers a future opcode.
+const INT_UN_OPS: [IntUnOp; 10] = [
+    IntUnOp::Neg,
+    IntUnOp::AbsS,
+    IntUnOp::SignS,
+    IntUnOp::BitNot,
+    IntUnOp::IntToFloat,
+    IntUnOp::UintToFloat,
+    IntUnOp::FloatToInt,
+    IntUnOp::FloatToUint,
+    IntUnOp::IntToBool,
+    IntUnOp::BoolToInt,
+];
+
+/// Packed `VecBinOp` bytes in opcode order; the last entry also covers a future opcode.
+const VEC_BIN_OPS: [VecBinOp; 10] = [
+    VecBinOp::Add,
+    VecBinOp::Sub,
+    VecBinOp::Mul,
+    VecBinOp::Div,
+    VecBinOp::Min,
+    VecBinOp::Max,
+    VecBinOp::Step,
+    VecBinOp::StepR,
+    VecBinOp::SubR,
+    VecBinOp::DivR,
+];
+
+/// Packed `VecUnOp` bytes in opcode order; the last entry also covers a future opcode.
+const VEC_UN_OPS: [VecUnOp; 9] = [
+    VecUnOp::Neg,
+    VecUnOp::Abs,
+    VecUnOp::Sqrt,
+    VecUnOp::Floor,
+    VecUnOp::Fract,
+    VecUnOp::Exp,
+    VecUnOp::Exp2,
+    VecUnOp::Sin,
+    VecUnOp::Cos,
+];
+
 /// A packed `IntBinOp` byte back to its opcode.
 #[inline(always)]
 pub(super) fn int_bin_from(v: u8) -> IntBinOp {
-    match v {
-        0 => IntBinOp::Add,
-        1 => IntBinOp::Sub,
-        2 => IntBinOp::Mul,
-        3 => IntBinOp::DivS,
-        4 => IntBinOp::DivU,
-        5 => IntBinOp::RemS,
-        6 => IntBinOp::RemU,
-        7 => IntBinOp::MinS,
-        8 => IntBinOp::MaxS,
-        9 => IntBinOp::MinU,
-        10 => IntBinOp::MaxU,
-        11 => IntBinOp::Eq,
-        12 => IntBinOp::Ne,
-        13 => IntBinOp::LtS,
-        14 => IntBinOp::LeS,
-        15 => IntBinOp::GtS,
-        16 => IntBinOp::GeS,
-        17 => IntBinOp::LtU,
-        18 => IntBinOp::LeU,
-        19 => IntBinOp::GtU,
-        _ => IntBinOp::GeU,
-    }
+    let ops = &INT_BIN_OPS;
+    ops.get(usize::from(v)).copied().unwrap_or(IntBinOp::GeU)
 }
 
 /// A packed `IntUnOp` byte back to its opcode.
 #[inline(always)]
 pub(super) fn int_un_from(v: u8) -> IntUnOp {
-    match v {
-        0 => IntUnOp::Neg,
-        1 => IntUnOp::AbsS,
-        2 => IntUnOp::SignS,
-        3 => IntUnOp::BitNot,
-        4 => IntUnOp::IntToFloat,
-        5 => IntUnOp::UintToFloat,
-        6 => IntUnOp::FloatToInt,
-        7 => IntUnOp::FloatToUint,
-        8 => IntUnOp::IntToBool,
-        _ => IntUnOp::BoolToInt,
-    }
+    let ops = &INT_UN_OPS;
+    ops.get(usize::from(v))
+        .copied()
+        .unwrap_or(IntUnOp::BoolToInt)
 }
 
 /// A packed `VecBinOp` byte back to its opcode.
 #[inline(always)]
 pub(super) fn bin_from(v: u16) -> VecBinOp {
-    match v {
-        0 => VecBinOp::Add,
-        1 => VecBinOp::Sub,
-        2 => VecBinOp::Mul,
-        3 => VecBinOp::Div,
-        4 => VecBinOp::Min,
-        5 => VecBinOp::Max,
-        6 => VecBinOp::Step,
-        7 => VecBinOp::StepR,
-        8 => VecBinOp::SubR,
-        _ => VecBinOp::DivR,
-    }
+    let ops = &VEC_BIN_OPS;
+    ops.get(usize::from(v)).copied().unwrap_or(VecBinOp::DivR)
 }
 
 /// A packed `VecUnOp` byte back to its opcode.
 #[inline(always)]
 pub(super) fn un_from(v: u16) -> VecUnOp {
-    match v {
-        0 => VecUnOp::Neg,
-        1 => VecUnOp::Abs,
-        2 => VecUnOp::Sqrt,
-        3 => VecUnOp::Floor,
-        4 => VecUnOp::Fract,
-        5 => VecUnOp::Exp,
-        6 => VecUnOp::Exp2,
-        7 => VecUnOp::Sin,
-        _ => VecUnOp::Cos,
-    }
+    let ops = &VEC_UN_OPS;
+    ops.get(usize::from(v)).copied().unwrap_or(VecUnOp::Cos)
 }
 
 /// Fused consecutive `pow`s over one source window: shares the active mask and one uniform
@@ -420,15 +486,15 @@ pub(super) fn exec_math_fast(
                 exec_rare_math(&mut regs[..], original, ctx.deriv_scale);
             }
         }
-        Tag::Mod => {
-            let av = regs[usize::from(op.b())];
-            let bv = regs[usize::from(op.c())];
-            regs[usize::from(op.a())] = av.sub(bv.mul(av.div(bv).trunc()));
-        }
-        Tag::FloorMod => {
-            let av = regs[usize::from(op.b())];
-            let bv = regs[usize::from(op.c())];
-            regs[usize::from(op.a())] = av.sub(bv.mul(av.div(bv).floor()));
+        Tag::Mod | Tag::FloorMod => {
+            let (av, bv) = (regs[usize::from(op.b())], regs[usize::from(op.c())]);
+            let q = av.div(bv);
+            let t = if op.tag() == Tag::Mod {
+                q.trunc()
+            } else {
+                q.floor()
+            };
+            regs[usize::from(op.a())] = av.sub(bv.mul(t));
         }
         Tag::Trunc => {
             regs[usize::from(op.a())] = regs[usize::from(op.b())].trunc();
@@ -437,14 +503,16 @@ pub(super) fn exec_math_fast(
     }
 }
 
-/// `VecBinS` `x * s1` followed by `x - s2` or `s2 - x` over the same lane window: one helper
-/// call keeps the intermediate product in a register instead of storing and reloading it.
-/// Fusion only emits this op with `count <= 4`, so the four unrolled lanes cover every word.
-#[inline(never)]
-pub(super) fn exec_vec_bin_s_mul_sub_fast(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
+/// `VecBinS` `x * s1` followed by a second scalar op on that product over the same window: one
+/// helper keeps the first product in a register instead of storing and reloading it. `kind`
+/// selects the tail: 1 subtracts `s2`, 2 adds `s2` and 3 multiplies by `s2`; bit 0x100 of the
+/// immediate reverses the subtract or skips the first destination. Fusion only emits these ops
+/// with `count <= 4`, so the four unrolled lanes cover every word.
+#[inline(always)]
+fn vec_bin_s_chain(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp, kind: u8) {
     let mut regs = FastRegs(regs);
-    let count = (op.imm() & 0xFF) as u8;
-    let rev = op.imm() & 0x100 != 0;
+    let count = op.imm() as u8;
+    let flag = op.imm() & 0x100 != 0;
     let s1 = regs.rd(u16::from(op.c()));
     let s2 = regs.rd(u16::from(op.e()));
     let (src, dst1, dst2) = (op.rb(), op.ra(), op.rd());
@@ -452,57 +520,37 @@ pub(super) fn exec_vec_bin_s_mul_sub_fast(regs: &mut [Lane16; FAST_REG_CAP], op:
         count,
         |i| {
             let t = regs.rd(src + i).mul(s1);
-            regs.wr(dst1 + i, t);
-            let v = if rev { s2.sub(t) } else { t.sub(s2) };
+            if kind != 2 || !flag {
+                regs.wr(dst1 + i, t);
+            }
+            let v = match kind {
+                1 if flag => s2.sub(t),
+                1 => t.sub(s2),
+                2 => t.add(s2),
+                _ => t.mul(s2),
+            };
             regs.wr(dst2 + i, v);
         },
         {}
     );
 }
 
-/// `VecBinS` `x * s1` followed by `VecBinS` `Add` of `s2`: one helper call keeps the first
-/// product in a register instead of storing and reloading it. Fusion only emits this op with
-/// `count <= 4`, so the four unrolled lanes cover every word.
+/// `VecBinS` `x * s1` followed by `x - s2` or `s2 - x` over the same lane window.
 #[inline(never)]
-pub(super) fn exec_vec_bin_s_mul_add_fast(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
-    let mut regs = FastRegs(regs);
-    let count = op.imm() as u8;
-    let skip_dst1 = op.imm() & 0x100 != 0;
-    let s1 = regs.rd(u16::from(op.c()));
-    let s2 = regs.rd(u16::from(op.e()));
-    let (src, dst1, dst2) = (op.rb(), op.ra(), op.rd());
-    unroll4!(
-        count,
-        |i| {
-            let t = regs.rd(src + i).mul(s1);
-            if !skip_dst1 {
-                regs.wr(dst1 + i, t);
-            }
-            regs.wr(dst2 + i, t.add(s2));
-        },
-        {}
-    );
+pub(super) fn exec_vec_bin_s_mul_sub_fast(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
+    vec_bin_s_chain(regs, op, 1);
 }
 
-/// `VecBinS` `x * s1` followed by another `VecBinS` `Mul` of that result: one helper call keeps
-/// the first product in a register instead of storing and reloading it. Fusion only emits this
-/// op with `count <= 4`, so the four unrolled lanes cover every word.
+/// `VecBinS` `x * s1` followed by `VecBinS` `Add` of `s2`.
+#[inline(never)]
+pub(super) fn exec_vec_bin_s_mul_add_fast(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
+    vec_bin_s_chain(regs, op, 2);
+}
+
+/// `VecBinS` `x * s1` followed by another `VecBinS` `Mul` of that result.
 #[inline(never)]
 pub(super) fn exec_vec_bin_s_mul_mul_fast(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
-    let mut regs = FastRegs(regs);
-    let count = op.imm() as u8;
-    let s1 = regs.rd(u16::from(op.c()));
-    let s2 = regs.rd(u16::from(op.e()));
-    let (src, dst1, dst2) = (op.rb(), op.ra(), op.rd());
-    unroll4!(
-        count,
-        |i| {
-            let t = regs.rd(src + i).mul(s1);
-            regs.wr(dst1 + i, t);
-            regs.wr(dst2 + i, t.mul(s2));
-        },
-        {}
-    );
+    vec_bin_s_chain(regs, op, 3);
 }
 
 /// `VecBin`: the vector-vector lane loop, split from `VecBinS` so each match arm keeps only
@@ -518,38 +566,6 @@ pub(super) fn exec_vec_bin_fast(
 ) {
     let mut regs = FastRegs(regs);
     let count = op.rd();
-    macro_rules! bin_loop {
-        ($method:ident) => {
-            if count <= 4 {
-                unroll4!(
-                    count,
-                    |i| {
-                        let b = regs.rd(op.rb() + i);
-                        let c = regs.rd(op.rc() + i);
-                        regs.wr(op.ra() + i, b.$method(c));
-                    },
-                    {}
-                );
-                return;
-            }
-        };
-    }
-    macro_rules! bin_loop_rev {
-        ($f:expr) => {
-            if count <= 4 {
-                unroll4!(
-                    count,
-                    |i| {
-                        let l = regs.rd(op.rc() + i);
-                        let r = regs.rd(op.rb() + i);
-                        regs.wr(op.ra() + i, $f(l, r));
-                    },
-                    {}
-                );
-                return;
-            }
-        };
-    }
     let code = op.re();
     if code > VecBinOp::DivR as u16 {
         // Unreachable for an encoded program; a future opcode keeps the wide body.
@@ -557,13 +573,26 @@ pub(super) fn exec_vec_bin_fast(
         return;
     }
     match bin_from(code) {
-        VecBinOp::Add => bin_loop!(add),
-        VecBinOp::Sub => bin_loop!(sub),
-        VecBinOp::Mul => bin_loop!(mul),
-        VecBinOp::Div => bin_loop!(div),
-        VecBinOp::Min => bin_loop!(min),
-        VecBinOp::Max => bin_loop!(max),
-        VecBinOp::SubR => bin_loop_rev!(|l: Lane16, r: Lane16| l.sub(r)),
+        VecBinOp::Add => bin_lane_loop!(regs, op, count, add),
+        VecBinOp::Sub => bin_lane_loop!(regs, op, count, sub),
+        VecBinOp::Mul => bin_lane_loop!(regs, op, count, mul),
+        VecBinOp::Div => bin_lane_loop!(regs, op, count, div),
+        VecBinOp::Min => bin_lane_loop!(regs, op, count, min),
+        VecBinOp::Max => bin_lane_loop!(regs, op, count, max),
+        VecBinOp::SubR => {
+            if count <= 4 {
+                unroll4!(
+                    count,
+                    |i| {
+                        let l = regs.rd(op.rc() + i);
+                        let r = regs.rd(op.rb() + i);
+                        regs.wr(op.ra() + i, l.sub(r));
+                    },
+                    {}
+                );
+                return;
+            }
+        }
         VecBinOp::Step => {
             if count <= 4 {
                 unroll4!(
@@ -600,36 +629,6 @@ pub(super) fn exec_vec_bin_s_fast(
     let count = op.rd();
     let (dst, src, scalar) = (op.ra(), op.rb(), op.rc());
     let s = regs.rd(scalar);
-    macro_rules! bin_loop {
-        ($method:ident) => {
-            if count <= 4 {
-                unroll4!(
-                    count,
-                    |i| {
-                        let v = regs.rd(src + i).$method(s);
-                        regs.wr(dst + i, v);
-                    },
-                    {}
-                );
-                return;
-            }
-        };
-    }
-    macro_rules! bin_loop_rev {
-        ($f:expr) => {
-            if count <= 4 {
-                unroll4!(
-                    count,
-                    |i| {
-                        let v = $f(s, regs.rd(src + i));
-                        regs.wr(dst + i, v);
-                    },
-                    {}
-                );
-                return;
-            }
-        };
-    }
     let code = op.re();
     if code > VecBinOp::DivR as u16 {
         // Unreachable for an encoded program; a future opcode keeps the wide body.
@@ -637,13 +636,25 @@ pub(super) fn exec_vec_bin_s_fast(
         return;
     }
     match bin_from(code) {
-        VecBinOp::Add => bin_loop!(add),
-        VecBinOp::Sub => bin_loop!(sub),
-        VecBinOp::Mul => bin_loop!(mul),
-        VecBinOp::Div => bin_loop!(div),
-        VecBinOp::Min => bin_loop!(min),
-        VecBinOp::Max => bin_loop!(max),
-        VecBinOp::SubR => bin_loop_rev!(|l: Lane16, r: Lane16| l.sub(r)),
+        VecBinOp::Add => bin_s_lane_loop!(regs, count, dst, src, s, add),
+        VecBinOp::Sub => bin_s_lane_loop!(regs, count, dst, src, s, sub),
+        VecBinOp::Mul => bin_s_lane_loop!(regs, count, dst, src, s, mul),
+        VecBinOp::Div => bin_s_lane_loop!(regs, count, dst, src, s, div),
+        VecBinOp::Min => bin_s_lane_loop!(regs, count, dst, src, s, min),
+        VecBinOp::Max => bin_s_lane_loop!(regs, count, dst, src, s, max),
+        VecBinOp::SubR => {
+            if count <= 4 {
+                unroll4!(
+                    count,
+                    |i| {
+                        let v = s.sub(regs.rd(src + i));
+                        regs.wr(dst + i, v);
+                    },
+                    {}
+                );
+                return;
+            }
+        }
         VecBinOp::Step => {
             if count <= 4 {
                 unroll4!(
@@ -769,20 +780,28 @@ pub(super) fn exec_vec_fmadd_floor_fract_fast(regs: &mut [Lane16; FAST_REG_CAP],
     let s = regs.rd(op.rc());
     let fdst = u16::from(op.e());
     let frdst = u16::from(op.imm() as u8);
+    if count > 4 {
+        let wide = |regs: &mut FastRegs<'_>, src: u16, dst: u16, f: fn(Lane16) -> Lane16| {
+            for i in 0..u16::from(count) {
+                let v = f(regs.rd(src + i));
+                regs.wr(dst + i, v);
+            }
+        };
+        for i in 0..u16::from(count) {
+            let v = regs.rd(a + i).mul_add(s, regs.rd(c + i));
+            regs.wr(dst + i, v);
+        }
+        wide(&mut regs, dst, fdst, Lane16::floor);
+        wide(&mut regs, dst, frdst, Lane16::fract);
+        return;
+    }
     unroll4!(
         count,
         |i| {
             let v = regs.rd(a + i).mul_add(s, regs.rd(c + i));
             regs.wr(dst + i, v);
         },
-        {
-            for i in 0..count {
-                let v = regs
-                    .rd(a + u16::from(i))
-                    .mul_add(s, regs.rd(c + u16::from(i)));
-                regs.wr(dst + u16::from(i), v);
-            }
-        }
+        {}
     );
     unroll4!(
         count,
@@ -790,12 +809,7 @@ pub(super) fn exec_vec_fmadd_floor_fract_fast(regs: &mut [Lane16; FAST_REG_CAP],
             let v = regs.rd(dst + i).floor();
             regs.wr(fdst + i, v);
         },
-        {
-            for i in 0..count {
-                let v = regs.rd(dst + u16::from(i)).floor();
-                regs.wr(fdst + u16::from(i), v);
-            }
-        }
+        {}
     );
     unroll4!(
         count,
@@ -803,12 +817,7 @@ pub(super) fn exec_vec_fmadd_floor_fract_fast(regs: &mut [Lane16; FAST_REG_CAP],
             let v = regs.rd(dst + i).fract();
             regs.wr(frdst + i, v);
         },
-        {
-            for i in 0..count {
-                let v = regs.rd(dst + u16::from(i)).fract();
-                regs.wr(frdst + u16::from(i), v);
-            }
-        }
+        {}
     );
 }
 
@@ -849,16 +858,10 @@ pub(super) fn exec_vec_fmadd_s_fast(
     let mut regs = FastRegs(regs);
     let (dst, a, c) = (op.ra(), op.rb(), op.rd());
     let s = regs.rd(op.rc());
-    unroll4!(
-        op.re(),
-        |i| {
-            let v = regs.rd(a + i).mul_add(s, regs.rd(c + i));
-            regs.wr(dst + i, v);
-        },
-        {
-            exec_vec_op_fast(regs.as_mut_slice(), active, op, all_active);
-        }
-    );
+    vec_direct!(regs, op.re(), active, op, all_active, |i| {
+        let v = regs.rd(a + i).mul_add(s, regs.rd(c + i));
+        regs.wr(dst + i, v);
+    });
 }
 
 /// `VecFmadd` direct path: the same unrolled lane body `run` used to hold, kept outlined so
@@ -871,18 +874,12 @@ pub(super) fn exec_vec_fmadd_fast(
     all_active: bool,
 ) {
     let mut regs = FastRegs(regs);
-    unroll4!(
-        op.re(),
-        |i| {
-            let v = regs
-                .rd(op.rb() + i)
-                .mul_add(regs.rd(op.rc() + i), regs.rd(op.rd() + i));
-            regs.wr(op.ra() + i, v);
-        },
-        {
-            exec_vec_op_fast(regs.as_mut_slice(), active, op, all_active);
-        }
-    );
+    vec_direct!(regs, op.re(), active, op, all_active, |i| {
+        let v = regs
+            .rd(op.rb() + i)
+            .mul_add(regs.rd(op.rc() + i), regs.rd(op.rd() + i));
+        regs.wr(op.ra() + i, v);
+    });
 }
 
 #[inline(never)]
@@ -894,16 +891,10 @@ pub(super) fn exec_vec_fmsub_s_cold(
 ) {
     let mut regs = FastRegs(regs);
     let s = regs.rd(op.rc());
-    unroll4!(
-        op.re(),
-        |i| {
-            let v = regs.rd(op.rb() + i).mul_sub(s, regs.rd(op.rd() + i));
-            regs.wr(op.ra() + i, v);
-        },
-        {
-            exec_vec_op_fast(regs.as_mut_slice(), active, op, all_active);
-        }
-    );
+    vec_direct!(regs, op.re(), active, op, all_active, |i| {
+        let v = regs.rd(op.rb() + i).mul_sub(s, regs.rd(op.rd() + i));
+        regs.wr(op.ra() + i, v);
+    });
 }
 
 #[inline(never)]
@@ -915,16 +906,10 @@ pub(super) fn exec_vec_select_cold(
 ) {
     let mut regs = FastRegs(regs);
     let cond = mask_from_nonzero(regs.rd(op.rb()));
-    unroll4!(
-        op.re(),
-        |i| {
-            let v = Lane16::select(cond, regs.rd(op.rc() + i), regs.rd(op.rd() + i));
-            regs.wr(op.ra() + i, v);
-        },
-        {
-            exec_vec_op_fast(regs.as_mut_slice(), active, op, all_active);
-        }
-    );
+    vec_direct!(regs, op.re(), active, op, all_active, |i| {
+        let v = Lane16::select(cond, regs.rd(op.rc() + i), regs.rd(op.rd() + i));
+        regs.wr(op.ra() + i, v);
+    });
 }
 
 #[inline(never)]
@@ -936,16 +921,10 @@ pub(super) fn exec_vec_clamp_s_cold(
 ) {
     let mut regs = FastRegs(regs);
     let (lo, hi) = (regs.rd(op.rc()), regs.rd(op.rd()));
-    unroll4!(
-        op.re(),
-        |i| {
-            let v = regs.rd(op.rb() + i).max(lo).min(hi);
-            regs.wr(op.ra() + i, v);
-        },
-        {
-            exec_vec_op_fast(regs.as_mut_slice(), active, op, all_active);
-        }
-    );
+    vec_direct!(regs, op.re(), active, op, all_active, |i| {
+        let v = regs.rd(op.rb() + i).max(lo).min(hi);
+        regs.wr(op.ra() + i, v);
+    });
 }
 
 /// Reads `r`, preferring the value already computed for a register named earlier in the chain.

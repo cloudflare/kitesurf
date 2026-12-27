@@ -312,47 +312,20 @@ pub(super) fn fuse_mix_clamp(
     }
     fill_jump_targets(ops, &mut scratch.targets);
     fill_read_counts(ops, num_regs, &mut scratch.reads);
-    let mut remap = std::mem::take(&mut scratch.remap);
-    remap.clear();
     let targets = &scratch.targets;
     let reads = &scratch.reads;
-    // The rewrite copies lazily: the first fusion seeds `out` with the untouched prefix, so a
-    // shader whose candidates never pair up pays no copy at all.
-    let mut out: Vec<Op> = Vec::new();
-    let mut copying = false;
-    let mut i = 0;
-    while i < ops.len() {
-        if i + 1 < ops.len() && !targets[i + 1] && is_mix_clamp_pair(ops[i], ops[i + 1]) {
-            if let Some(fused) =
-                fuse_mix_pair_impl(ops[i], ops[i + 1], reads, Some((ops, targets, i + 1)))
-            {
-                if !copying {
-                    copying = true;
-                    out = Vec::with_capacity(ops.len());
-                    out.extend_from_slice(&ops[..i]);
-                    remap.extend(0..i as u32);
-                }
-                remap.push(out.len() as u32);
-                remap.push(out.len() as u32);
-                out.push(fused);
-                i += 2;
-                continue;
-            }
+    let out = rewrite_ops(ops, |i| {
+        if i + 1 >= ops.len() || targets[i + 1] || !is_mix_clamp_pair(ops[i], ops[i + 1]) {
+            return None;
         }
-        if copying {
-            remap.push(out.len() as u32);
-            out.push(ops[i]);
-        }
-        i += 1;
-    }
-    if !copying {
-        scratch.remap = remap;
-        return None;
-    }
-    remap.push(out.len() as u32);
-    remap_targets(&mut out, &remap);
-    scratch.remap = remap;
-    Some(out)
+        let fused = fuse_mix_pair_impl(ops[i], ops[i + 1], reads, Some((ops, targets, i + 1)))?;
+        Some(RunRewrite {
+            consumed: 2,
+            first: fused,
+            second: None,
+        })
+    });
+    (out.len() != ops.len()).then_some(out)
 }
 
 /// Constant bit pattern of `r` when no op in the stream writes it.

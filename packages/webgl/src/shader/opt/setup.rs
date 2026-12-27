@@ -25,6 +25,22 @@ pub(super) fn mark_writes(op: &Op, flags: &mut [bool], value: bool) {
     op.mark_writes_into(flags, value);
 }
 
+/// Rewrites every scalar read in `ops` through `map`.
+pub(super) fn remap_scalar_reads(ops: &mut [Op], map: &RegMap<u16>) {
+    let mut state = ScalarReadState::new(ScalarReadMap::Regs(map));
+    for op in ops {
+        op.for_each_scalar_read_mut(&mut state);
+    }
+}
+
+/// Rewrites every scalar read in `ops` through a custom visit.
+pub(super) fn remap_scalar_reads_with(ops: &mut [Op], visit: &mut dyn FnMut(&mut u16)) {
+    let mut state = ScalarReadState::new(ScalarReadMap::Custom(visit));
+    for op in ops {
+        op.for_each_scalar_read_mut(&mut state);
+    }
+}
+
 /// At most four registers per tracked op: scalar ops write one and vector ops 2..=4.
 pub(super) const MAX_TRACKED_WRITES: usize = 4;
 
@@ -588,10 +604,7 @@ pub(super) fn optimize_setup_ops(shader: &mut CompiledShader, scratch: &mut Scra
     let mut kept = Vec::with_capacity(shader.setup_ops.len());
     for mut op in std::mem::take(&mut shader.setup_ops) {
         mark_reads(&op, &mut seen, true);
-        {
-            let mut map = ScalarReadState::new(ScalarReadMap::Regs(&aliases));
-            op.for_each_scalar_read_mut(&mut map);
-        }
+        remap_scalar_reads(std::slice::from_mut(&mut op), &aliases);
         if let Some((dst, bits)) = fold_setup_value(op, &known) {
             let i = dst as usize;
             if setup_writes[i] == 1 && !body_writes[i] && !initialised[i] && !ranged[i] && !seen[i]
@@ -608,10 +621,7 @@ pub(super) fn optimize_setup_ops(shader: &mut CompiledShader, scratch: &mut Scra
         kept.push(op);
     }
     shader.setup_ops = kept;
-    let mut map = ScalarReadState::new(ScalarReadMap::Regs(&aliases));
-    for op in &mut shader.ops {
-        op.for_each_scalar_read_mut(&mut map);
-    }
+    remap_scalar_reads(&mut shader.ops, &aliases);
     for _ in 0..4 {
         let mut changed = propagate_copies(&mut shader.setup_ops, scratch);
         changed |= dedupe_setup_ops(shader, scratch);
@@ -712,10 +722,7 @@ pub(super) fn dedupe_setup_ops(shader: &mut CompiledShader, scratch: &mut Scratc
         }
         alias.insert(key as u16, to);
     }
-    let mut map = ScalarReadState::new(ScalarReadMap::Regs(&alias));
-    for op in &mut shader.ops {
-        op.for_each_scalar_read_mut(&mut map);
-    }
+    remap_scalar_reads(&mut shader.ops, &alias);
     shader
         .setup_ops
         .retain(|op| !matches!(op, Op::Mov { dst, src } if alias.get(*dst) == Some(*src)));
@@ -1020,10 +1027,7 @@ pub(super) fn canonicalize_constant_tuples(shader: &mut CompiledShader, scratch:
                 }
             }
         };
-        let mut state = ScalarReadState::new(ScalarReadMap::Custom(&mut visit));
-        for op in &mut shader.ops {
-            op.for_each_scalar_read_mut(&mut state);
-        }
+        remap_scalar_reads_with(&mut shader.ops, &mut visit);
     }
     {
         let mut visit = |r: &mut u16| {
@@ -1042,10 +1046,7 @@ pub(super) fn canonicalize_constant_tuples(shader: &mut CompiledShader, scratch:
                 }
             }
         };
-        let mut state = ScalarReadState::new(ScalarReadMap::Custom(&mut visit));
-        for op in &mut shader.setup_ops {
-            op.for_each_scalar_read_mut(&mut state);
-        }
+        remap_scalar_reads_with(&mut shader.setup_ops, &mut visit);
     }
     if !created.is_empty() {
         shader.const_inits.extend_from_slice(&created[..]);
@@ -1121,10 +1122,7 @@ pub(super) fn pack_select_tuples(shader: &mut CompiledShader) {
         return;
     }
     let n = shader.num_regs;
-    let mut written_in_ops = vec![false; n];
-    for op in &shader.ops {
-        mark_writes(op, &mut written_in_ops, true);
-    }
+    let written_in_ops = written_reg_flags(&shader.ops, n);
     let known = dense_reg_values(shader, &written_in_ops);
     if known.is_empty() {
         return;

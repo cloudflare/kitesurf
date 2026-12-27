@@ -8,7 +8,10 @@
 
 use std::collections::HashMap;
 
-use super::{collect_jump_targets, constant_reg_values, pack_constant_tuple, remap_targets};
+use super::{
+    collect_jump_targets, constant_reg_values, pack_constant_tuple, rewrite_ops, written_reg_flags,
+    RunRewrite,
+};
 use crate::shader::ir::{CmpOp, CompiledShader, Op};
 
 /// Vector width of the reduction value (`vec3`).
@@ -291,37 +294,30 @@ pub fn fuse(ops: &mut Vec<Op>, _num_regs: usize) {
         return;
     }
     let targets = collect_jump_targets(ops);
-    let mut out = Vec::with_capacity(ops.len());
-    let mut remap = vec![0u32; ops.len() + 1];
-    let mut i = 0;
-    while i < ops.len() {
-        remap[i] = out.len() as u32;
-        if !targets[i] {
-            if let Some(found) = match_at(ops, i).or_else(|| {
-                match_reduce(ops, i).map(|r| Match {
-                    len: r.len,
-                    vecmov: None,
-                    fused: r.fused,
-                })
-            }) {
-                if !targets[i + 1..i + found.len].iter().any(|&target| target) {
-                    for slot in &mut remap[i + 1..i + found.len] {
-                        *slot = out.len() as u32;
-                    }
-                    if let Some(prefix) = found.vecmov {
-                        out.push(prefix);
-                    }
-                    out.push(found.fused);
-                    i += found.len;
-                    continue;
-                }
-            }
+    let out = rewrite_ops(ops.as_slice(), |i| {
+        if targets[i] {
+            return None;
         }
-        out.push(ops[i]);
-        i += 1;
-    }
-    remap[ops.len()] = out.len() as u32;
-    remap_targets(&mut out, &remap);
+        let found = match_at(ops, i).or_else(|| {
+            match_reduce(ops, i).map(|r| Match {
+                len: r.len,
+                vecmov: None,
+                fused: r.fused,
+            })
+        })?;
+        if targets[i + 1..i + found.len].iter().any(|&target| target) {
+            return None;
+        }
+        let (first, second) = match found.vecmov {
+            Some(prefix) => (prefix, Some(found.fused)),
+            None => (found.fused, None),
+        };
+        Some(RunRewrite {
+            consumed: found.len,
+            first,
+            second,
+        })
+    });
     *ops = out;
 }
 
@@ -383,10 +379,7 @@ pub fn pack_const_movs(shader: &mut CompiledShader) {
         return;
     }
     let n = shader.num_regs;
-    let mut written_in_ops = vec![false; n];
-    for op in &shader.ops {
-        op.mark_writes_into(&mut written_in_ops, true);
-    }
+    let written_in_ops = written_reg_flags(&shader.ops, n);
     let known = constant_reg_values(shader, &written_in_ops);
     if known.is_empty() {
         return;
@@ -395,39 +388,25 @@ pub fn pack_const_movs(shader: &mut CompiledShader) {
     let mut fresh = n;
     let mut created: Vec<(u16, f32)> = Vec::new();
     let mut packed: HashMap<(usize, [u32; 4]), u16> = HashMap::new();
-    let mut out = Vec::with_capacity(shader.ops.len());
-    let mut remap = vec![0u32; shader.ops.len() + 1];
-    let mut i = 0;
-    while i < shader.ops.len() {
-        remap[i] = out.len() as u32;
-        if !targets[i] {
-            if let Some((len, dst, bits)) =
-                constant_run(&shader.ops, &targets, &known, &written_in_ops, i)
-            {
-                if let Some(src) =
-                    pack_constant_tuple(&bits, len, &mut fresh, &mut created, &mut packed)
-                {
-                    for slot in &mut remap[i + 1..i + len] {
-                        *slot = out.len() as u32;
-                    }
-                    out.push(Op::VecMov {
-                        count: len as u8,
-                        dst,
-                        src,
-                    });
-                    i += len;
-                    continue;
-                }
-            }
+    let out = rewrite_ops(&shader.ops, |i| {
+        if targets[i] {
+            return None;
         }
-        out.push(shader.ops[i]);
-        i += 1;
-    }
+        let (len, dst, bits) = constant_run(&shader.ops, &targets, &known, &written_in_ops, i)?;
+        let src = pack_constant_tuple(&bits, len, &mut fresh, &mut created, &mut packed)?;
+        Some(RunRewrite {
+            consumed: len,
+            first: Op::VecMov {
+                count: len as u8,
+                dst,
+                src,
+            },
+            second: None,
+        })
+    });
     if out.len() == shader.ops.len() {
         return;
     }
-    remap[shader.ops.len()] = out.len() as u32;
-    remap_targets(&mut out, &remap);
     shader.ops = out;
     if !created.is_empty() {
         shader.const_inits.extend(created);
@@ -580,39 +559,26 @@ pub fn fuse_masked_clears(shader: &mut CompiledShader) {
         return;
     }
     let n = shader.num_regs;
-    let mut written_in_ops = vec![false; n];
-    for op in &shader.ops {
-        op.mark_writes_into(&mut written_in_ops, true);
-    }
+    let written_in_ops = written_reg_flags(&shader.ops, n);
     let known = constant_reg_values(shader, &written_in_ops);
     if known.is_empty() {
         return;
     }
     let targets = collect_jump_targets(&shader.ops);
     let counts = super::jump_target_counts(&shader.ops);
-    let mut out = Vec::with_capacity(shader.ops.len());
-    let mut remap = vec![0u32; shader.ops.len() + 1];
-    let mut i = 0;
-    while i < shader.ops.len() {
-        remap[i] = out.len() as u32;
-        if !targets[i] {
-            if let Some(op) = match_clear(&shader.ops, &counts, &known, i) {
-                for slot in &mut remap[i + 1..i + 3] {
-                    *slot = out.len() as u32;
-                }
-                out.push(op);
-                i += 3;
-                continue;
-            }
+    let out = rewrite_ops(&shader.ops, |i| {
+        if targets[i] {
+            return None;
         }
-        out.push(shader.ops[i]);
-        i += 1;
-    }
+        match_clear(&shader.ops, &counts, &known, i).map(|op| RunRewrite {
+            consumed: 3,
+            first: op,
+            second: None,
+        })
+    });
     if out.len() == shader.ops.len() {
         return;
     }
-    remap[shader.ops.len()] = out.len() as u32;
-    remap_targets(&mut out, &remap);
     shader.ops = out;
 }
 
@@ -823,10 +789,7 @@ pub fn self_seed_arg_dot3(shader: &mut CompiledShader) {
         return;
     }
     let n = shader.num_regs;
-    let mut written_in_ops = vec![false; n];
-    for op in &shader.ops {
-        op.mark_writes_into(&mut written_in_ops, true);
-    }
+    let written_in_ops = written_reg_flags(&shader.ops, n);
     let known = constant_reg_values(shader, &written_in_ops);
     if known.is_empty() {
         return;
@@ -836,37 +799,28 @@ pub fn self_seed_arg_dot3(shader: &mut CompiledShader) {
     let mut fresh = n.min(u16::MAX as usize) as u16;
     let mut created: Vec<(u16, f32)> = Vec::new();
     let mut packed: PackedBlocks = HashMap::new();
-    let mut out = Vec::with_capacity(shader.ops.len());
-    let mut remap = vec![0u32; shader.ops.len() + 1];
-    let mut i = 0;
-    while i < shader.ops.len() {
-        remap[i] = out.len() as u32;
-        if !targets[i] {
-            if let Some(fused) = match_seed(
-                &shader.ops,
-                &targets,
-                &known,
-                &mut fresh,
-                &mut created,
-                &mut packed,
-                i,
-            ) {
-                for slot in &mut remap[i + 1..i + 2] {
-                    *slot = out.len() as u32;
-                }
-                out.push(fused);
-                i += 2;
-                continue;
-            }
+    let out = rewrite_ops(&shader.ops, |i| {
+        if targets[i] {
+            return None;
         }
-        out.push(shader.ops[i]);
-        i += 1;
-    }
+        let fused = match_seed(
+            &shader.ops,
+            &targets,
+            &known,
+            &mut fresh,
+            &mut created,
+            &mut packed,
+            i,
+        )?;
+        Some(RunRewrite {
+            consumed: 2,
+            first: fused,
+            second: None,
+        })
+    });
     if out.len() == shader.ops.len() {
         return;
     }
-    remap[shader.ops.len()] = out.len() as u32;
-    remap_targets(&mut out, &remap);
     shader.ops = out;
     if !created.is_empty() {
         shader.const_inits.extend(created);

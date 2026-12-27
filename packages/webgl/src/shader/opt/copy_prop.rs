@@ -276,19 +276,7 @@ pub(super) fn propagate_copies(ops: &mut [Op], scratch: &mut Scratch) -> bool {
             }
             _ => {
                 if alias.has_active() {
-                    macro_rules! one {
-                        ($r:expr) => {
-                            alias.write($r)
-                        };
-                    }
-                    macro_rules! range {
-                        ($b:expr, $n:expr) => {{
-                            for k in 0..$n {
-                                alias.write($b.wrapping_add(k as u16));
-                            }
-                        }};
-                    }
-                    op_writes!(&cur, one, range);
+                    cur.for_each_write(|r| alias.write(r));
                 }
             }
         }

@@ -497,23 +497,18 @@ pub(super) fn fuse_exits(ops: Vec<Op>, is_zero: &[bool]) -> Vec<Op> {
         }
     }
     let zero = |r: u16| is_zero.get(r as usize).copied().unwrap_or(false);
-    let mut out = Vec::with_capacity(ops.len());
-    let mut remap = vec![0u32; ops.len() + 1];
-    let mut j = 0;
-    while j < ops.len() {
-        remap[j] = out.len() as u32;
+    rewrite_ops(&ops, |j| {
         if let Some(
             &[Op::MaskPush { cond, skip: pop }, Op::MaskedMov { dst: flag, src }, Op::MaskPop, Op::MaskPush { cond: gate, skip }],
         ) = ops.get(j..j + 4)
         {
             let inside_ok = jumps_to[j + 1] == 0 && jumps_to[j + 2] == 1 && jumps_to[j + 3] == 0;
             if pop as usize == j + 2 && gate == flag && zero(src) && inside_ok {
-                for slot in &mut remap[j + 1..j + 4] {
-                    *slot = out.len() as u32;
-                }
-                out.push(Op::ExitIf { cond, flag, skip });
-                j += 4;
-                continue;
+                return Some(RunRewrite {
+                    consumed: 4,
+                    first: Op::ExitIf { cond, flag, skip },
+                    second: None,
+                });
             }
         }
         if let Some(
@@ -521,20 +516,15 @@ pub(super) fn fuse_exits(ops: Vec<Op>, is_zero: &[bool]) -> Vec<Op> {
         ) = ops.get(j..j + 3)
         {
             if gate == flag && zero(src) && only_empty_skips_to[j + 1] && jumps_to[j + 2] == 0 {
-                for slot in &mut remap[j + 1..j + 3] {
-                    *slot = out.len() as u32;
-                }
-                out.push(Op::EndIfExit { flag, skip });
-                j += 3;
-                continue;
+                return Some(RunRewrite {
+                    consumed: 3,
+                    first: Op::EndIfExit { flag, skip },
+                    second: None,
+                });
             }
         }
-        out.push(ops[j]);
-        j += 1;
-    }
-    remap[ops.len()] = out.len() as u32;
-    remap_targets(&mut out, &remap);
-    out
+        None
+    })
 }
 
 /// Fuses a `Ge`/`Le` and the `And` with the constant `1.0` that consumes its mask into

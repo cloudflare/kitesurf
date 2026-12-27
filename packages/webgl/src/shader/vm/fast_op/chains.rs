@@ -183,7 +183,6 @@ pub(super) fn exec_vec3_sub_norm3(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp)
     );
     let zreg = usize::from(base.wrapping_add(2));
     for q in 0..4usize {
-        let q = q & 3;
         let (nx, ny, nz) = norm3_quad(x0.0[q], x1.0[q], regs[zreg].0[q]);
         regs[o0].0[q] = nx;
         regs[o1].0[q] = ny;
@@ -371,7 +370,6 @@ pub(super) fn exec_sub_mul_masked_add_chain(
         let mut t8_lanes = Lane16::zero();
         let mut v8_lanes = Lane16::zero();
         for q in 0..4usize {
-            let q = q & 3;
             let sq = regs[usize::from(rb7)].0[q];
             let ds = regs[usize::from(rb7n)].0[q];
             let ds2 = ds.mul(ds);
@@ -384,7 +382,6 @@ pub(super) fn exec_sub_mul_masked_add_chain(
             v8_lanes.0[q] = v8;
         }
         for q in 0..4usize {
-            let q = q & 3;
             let sq = regs[usize::from(rb7)].0[q];
             let ds = regs[usize::from(rb7n)].0[q];
             let ma_a = Lane4::select(ma_mask, v8_lanes.0[q], t8_lanes.0[q]);
@@ -412,7 +409,12 @@ fn masked_merge(active: &Lane16, all_active: bool, v: Lane16, old: Lane16) -> La
 /// ANDs `m` into the mask stack top, pushes it and installs the resulting active lanes.
 /// Returns whether any lane is active and whether all of them are.
 #[inline(always)]
-fn push_mask(masks: &mut LaneMasks, m: Lane16, sp: &mut usize, all_alive: bool) -> (bool, bool) {
+pub(super) fn push_mask(
+    masks: &mut LaneMasks,
+    m: Lane16,
+    sp: &mut usize,
+    all_alive: bool,
+) -> (bool, bool) {
     let next = st(&masks.stack, *sp).and(m);
     push_depth(sp);
     st_set(&mut masks.stack, *sp, next);
@@ -422,14 +424,21 @@ fn push_mask(masks: &mut LaneMasks, m: Lane16, sp: &mut usize, all_alive: bool) 
     (any, any && active.mask_all())
 }
 
-/// Pops one mask-stack level and installs the restored active lanes. Callers only pop when the
-/// depth allows it.
+/// Pops one mask-stack level and installs the restored active lanes; `None` when the stack is
+/// empty, leaving the active lanes alone.
 #[inline(always)]
-fn pop_mask(masks: &mut LaneMasks, sp: &mut usize, all_alive: bool) -> (Lane16, bool) {
+pub(super) fn pop_mask(
+    masks: &mut LaneMasks,
+    sp: &mut usize,
+    all_alive: bool,
+) -> Option<(Lane16, bool)> {
+    if *sp == 0 {
+        return None;
+    }
     *sp -= 1;
     let active = activate(st(&masks.stack, *sp), masks.retired, all_alive);
     masks.active = active;
-    (active, active.mask_all())
+    Some((active, active.mask_all()))
 }
 
 /// `MaskedMov`/`MaskedSub`/`MaskedMul`/`MaskedMulAdd`/`MaskedClearIf` and `Step`, outlined so the
@@ -531,7 +540,6 @@ fn smoothstep_fixed_fast(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
     let two = Lane4::splat_f32(2.0);
     let three = Lane4::splat_f32(3.0);
     for q in 0..4usize {
-        let q = q & 3;
         let num = regs[x_i].0[q].sub(regs[e0_i].0[q]);
         let raw = if precomputed {
             num.mul(regs[e1_i].0[q])
@@ -593,7 +601,6 @@ pub(super) fn exec_norm3_fast(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
         usize::from(dst.wrapping_add(2)),
     );
     for q in 0..4usize {
-        let q = q & 3;
         let (x, y, z) = norm3_quad(regs[s0].0[q], regs[s1].0[q], regs[s2].0[q]);
         regs[o0].0[q] = x;
         regs[o1].0[q] = y;
@@ -621,7 +628,6 @@ pub(super) fn exec_vec_bin_norm3(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) 
         usize::from(dst_norm.wrapping_add(2)),
     );
     for q in 0..4usize {
-        let q = q & 3;
         let (a0, a1, a2) = (regs[src_a].0[q], regs[src_a + 1].0[q], regs[src_a + 2].0[q]);
         let (b0, b1, b2) = (regs[src_b].0[q], regs[src_b + 1].0[q], regs[src_b + 2].0[q]);
         let (x, y, z) = if is_add {
@@ -651,7 +657,7 @@ pub(super) fn exec_dot3_max(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
     let other_reg = u16::from(op.e());
     let dot_is_left = op.imm() & 1 != 0;
     for q in 0..4usize {
-        let qb = u8::try_from(q & 3).unwrap_or(0);
+        let qb = u8::try_from(q).unwrap_or(0);
         let dot = dot3(
             regs.get_q4(src_a, qb),
             regs.get_q4(src_b, qb),
@@ -788,12 +794,8 @@ pub(super) fn exec_rare_arm(
             None
         }
         Tag::MaskPopMaskedAddLoopEnd => {
-            let popped = sp > 0;
-            let (active1, all1) = if popped {
-                pop_mask(masks, &mut sp, all_alive)
-            } else {
-                (masks.active, all_active)
-            };
+            let popped = pop_mask(masks, &mut sp, all_alive);
+            let (active1, all1) = popped.unwrap_or((masks.active, all_active));
             let mut regs = FastRegs(regs);
             let b = regs.rd(op.rb());
             let c = if op.rc() == op.rb() {
@@ -805,9 +807,10 @@ pub(super) fn exec_rare_arm(
             let old = masked_old!(regs, op.ra(), (op.rb(), b), (op.rc(), c));
             regs.wr(op.ra(), masked_merge(&active1, all1, v, old));
             if sp > 0 {
-                let (_, all) = pop_mask(masks, &mut sp, all_alive);
-                all_active = all;
-            } else if popped {
+                if let Some((_, all)) = pop_mask(masks, &mut sp, all_alive) {
+                    all_active = all;
+                }
+            } else if popped.is_some() {
                 all_active = all1;
             }
             back = 1;
@@ -816,7 +819,6 @@ pub(super) fn exec_rare_arm(
         Tag::OrMaskedClearIf => {
             let (a, b, c, d, e) = (op.ra(), op.rb(), op.rc(), op.rd(), op.re());
             for q in 0..4usize {
-                let q = q & 3;
                 let v = regs[usize::from(b)].0[q].or(regs[usize::from(c)].0[q]);
                 regs[usize::from(a)].0[q] = v;
                 let mask = masks.active.0[q].and(regs[usize::from(e)].0[q].ne(Lane4::zero()));

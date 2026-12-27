@@ -56,14 +56,18 @@ pub(super) fn write_pixel_planes(
     target.samples_passed = true;
     if state.stencil.enabled {
         if let Some(buf) = target.stencil.as_mut() {
-            let face = stencil_face(state, front);
-            let cur = buf[idx];
-            buf[idx] = stencil_write(cur, face.zpass.apply(cur, face.ref_val), face.write_mask);
+            if let Some(slot) = buf.get_mut(idx) {
+                let face = stencil_face(state, front);
+                let cur = *slot;
+                *slot = stencil_write(cur, face.zpass.apply(cur, face.ref_val), face.write_mask);
+            }
         }
     }
     if state.depth.test_enabled && state.depth.write_mask {
         if let Some(buf) = crate::target::depth_plane_mut(&mut target.depth) {
-            buf[idx] = depth;
+            if let Some(slot) = buf.get_mut(idx) {
+                *slot = depth;
+            }
         }
     }
 }

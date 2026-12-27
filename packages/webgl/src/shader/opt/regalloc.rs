@@ -664,10 +664,7 @@ pub(super) fn rematerialize_round(
     if shader.ops.is_empty() {
         return false;
     }
-    let mut written = vec![false; n];
-    for op in &shader.ops {
-        mark_writes(op, &mut written, true);
-    }
+    let written = written_reg_flags(&shader.ops, n);
     let mut setup_reads = vec![false; n.max(max_reg(&shader.setup_ops))];
     for op in &shader.setup_ops {
         mark_reads(op, &mut setup_reads, true);

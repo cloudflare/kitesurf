@@ -93,7 +93,7 @@ fn write_nearest_quad(
     byte_mask: v128,
     scale: Lane4,
 ) {
-    let words = offsets.map(|i| u32::from_le_bytes(pix[i]));
+    let words = offsets.map(|i| u32::from_le_bytes(pix.get(i).copied().unwrap_or([0; 4])));
     write_quad_into(out, q, rgba8_words_to_f32_mask(words, byte_mask, scale));
 }
 
@@ -401,7 +401,7 @@ fn nearest_clamp_fast(
     v: &Lane16,
     out: &mut [Lane16; 4],
 ) {
-    let last = pix.len() - 1;
+    let last = pix.len().saturating_sub(1);
     let x_size = Lane4::splat_f32((xm + 1) as f32);
     let y_size = Lane4::splat_f32((ym + 1) as f32);
     let x_max = Lane4::splat_f32(xm as f32);
@@ -439,7 +439,7 @@ fn nearest_clamp_outline(
     qm: u8,
     out: &mut [Lane16; 4],
 ) {
-    let last = pix.len() - 1;
+    let last = pix.len().saturating_sub(1);
     let x_size = Lane4::splat_f32((xm + 1) as f32);
     let y_size = Lane4::splat_f32((ym + 1) as f32);
     let x_max = Lane4::splat_f32(xm as f32);

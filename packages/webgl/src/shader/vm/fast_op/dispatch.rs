@@ -3,9 +3,8 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::super::{
-    activate, exec_discard, exec_divergent_return, exec_texel_fetch_fast, mask_from_nonzero,
-    merge_frag_return, push_depth, st, st_set, Ctx, FastRegs, LaneMasks, Outs, RegFile,
-    FAST_REG_CAP,
+    activate, exec_discard, exec_divergent_return, mask_from_nonzero, merge_frag_return,
+    push_depth, st, st_set, Ctx, FastRegs, LaneMasks, Outs, RegFile, FAST_REG_CAP,
 };
 use super::chains::{
     exec_abs_fast, exec_deriv_fast, exec_dot3_max, exec_fract_fast, exec_masked_fast,
@@ -22,7 +21,7 @@ use super::math_ops::{
 use super::sample_ops::{
     exec_load_input_store_fast, exec_load_reg_indexed, exec_load_uniform_indexed,
     exec_sample_2d_fast, exec_sample_escape_fast, exec_sampler_other_fast, exec_vec_load,
-    exec_vec_load_return_fast, exec_vec_store,
+    exec_vec_load_return_fast, exec_vec_store, exec_zero_fast,
 };
 use super::span_ops::exec_uniform_span;
 use super::vec_ops::{
@@ -36,13 +35,21 @@ use super::vec_ops::{
 use super::super::util::{cmp_mask4_code, loop_cond_mask};
 use super::{FastOp, Tag};
 use crate::math::{Lane16, Lane4};
-use crate::shader::ir::{CmpOp, Op};
+use crate::shader::ir::{CmpOp, FastShadowUnit, Op};
 
 /// Lane state an exit hands back to the hot loop; the new active mask is written in place.
 pub(super) struct ExitState {
     pub(super) all_alive: bool,
     pub(super) all_active: bool,
     pub(super) stop: bool,
+}
+
+impl ExitState {
+    /// Packs the state as `all_alive | all_active << 1 | stop << 2` for the outlined exit arm.
+    #[inline(always)]
+    fn pack(self) -> u64 {
+        u64::from(self.all_alive) | (u64::from(self.all_active) << 1) | (u64::from(self.stop) << 2)
+    }
 }
 
 /// `discard` and the divergent `return vec4`. The first exit of a run is also where
@@ -109,10 +116,26 @@ pub(super) fn exec_return_vec4_slow(
     if op.tag() == Tag::VecLoadInputReturnVec4 {
         return exec_vec_load_return_fast(regs, ctx, outs, masks, op, sp, all_alive, all_active);
     }
-    // Defensive second call site keeps `exec_rare_arm` outlined under `wasm-opt -O3`.
+    // Defensive second call sites keep the outlined arm dispatchers out of `run` under
+    // `wasm-opt -O3`; tag 0xFF is never emitted and every helper ignores it.
     if op.tag() == 0xFF {
-        let _ = exec_rare_arm(regs, masks, ctx, outs, op, sp, all_alive, all_active);
         let mut last_shadow = None;
+        let _ = exec_rare_flow_fast(
+            regs,
+            masks,
+            ctx,
+            outs,
+            &[],
+            op,
+            sp,
+            all_alive,
+            all_active,
+            0,
+        );
+        let _ = exec_slow_or_span_fast(regs, ctx, outs, masks, &[], &[], op, 0, all_active);
+        let _ = exec_sample_arm_fast(regs, ctx, masks, &[], op, all_active, &mut last_shadow);
+        let _ = exec_mem_or_math_fast(regs, ctx, outs, masks, &[], op, all_active);
+        let _ = exec_exit_arm_fast(regs, ctx, outs, masks, op, sp, all_alive, all_active);
         exec_sample_2d_shadow_dispatch(regs, ctx, &masks.active, all_active, op, &mut last_shadow);
         // Same defensive second call site for the compare and vector-family dispatchers.
         exec_cmp_fast(regs, op);
@@ -174,6 +197,10 @@ fn exec_loop_ctl_cold(
         // Same defensive second call sites for the chain and wide-vector dispatchers.
         let _ = exec_chain_family_fast(regs, masks, op, op, op, sp, all_alive, all_active);
         exec_vec_loop_family_fast(regs, &masks.active, &[], 0, op, all_active);
+        // And for the arm helpers `run` calls directly.
+        let _ = exec_loop_escape_arm_fast(regs, masks, &[], op, 0, sp, all_alive, 0);
+        let _ = exec_chain_arm_fast(regs, masks, &[], op, 0, sp, all_alive, all_active);
+        exec_multi_op_fast(regs, &masks.active, op, all_active);
     }
     let mut regs = FastRegs(regs);
     let mut sp = sp;
@@ -1018,6 +1045,378 @@ fn exec_vec_loop_family_fast(
     }
 }
 
+/// Runs the packed uniform span at `pc + 1`; returns the next `pc`, or `pc + 1` when the
+/// span runs past the op stream.
+#[inline(always)]
+fn exec_uniform_span_at(
+    fast_ops: &[FastOp],
+    ctx: &Ctx<'_>,
+    regs: &mut [Lane16; FAST_REG_CAP],
+    pc: usize,
+    len: usize,
+) -> usize {
+    match fast_ops.get(pc + 1..pc + 1 + len) {
+        Some(span) => {
+            exec_uniform_span(span, ctx.const_pool, regs);
+            pc + 1 + len
+        }
+        None => pc + 1,
+    }
+}
+
+/// `Slow`, `UniformSpan` and the cold tags: the packed-span fast path and the cold handlers
+/// behind one outlined dispatcher. Returns the `pc` to continue at.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn exec_slow_or_span_fast(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    ctx: &Ctx<'_>,
+    outs: &mut Outs<'_>,
+    masks: &mut LaneMasks,
+    fast_ops: &[FastOp],
+    slow_ops: &[Op],
+    op: FastOp,
+    pc: usize,
+    all_active: bool,
+) -> usize {
+    match op.tag() {
+        Tag::Slow => {
+            if let Some(&slow) = slow_ops.get(op.imm() as usize) {
+                if let Op::UniformSpan { len } = slow {
+                    if all_active {
+                        return exec_uniform_span_at(fast_ops, ctx, regs, pc, usize::from(len));
+                    }
+                    return pc + 1;
+                }
+                exec_cold_fast(regs, ctx, outs, slow_ops, masks, all_active, op);
+            }
+            pc + 1
+        }
+        Tag::UniformSpan => {
+            if all_active {
+                exec_uniform_span_at(fast_ops, ctx, regs, pc, usize::from(op.imm()))
+            } else {
+                pc + 1
+            }
+        }
+        _ => {
+            exec_cold_fast(regs, ctx, outs, slow_ops, masks, all_active, op);
+            pc + 1
+        }
+    }
+}
+
+/// Sample tags: the direct sampler paths, the shadow cache, the lod/cube/size queries and the
+/// cold `Tag::Sample` escape behind one outlined dispatcher.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn exec_sample_arm_fast<'a>(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    ctx: &Ctx<'a>,
+    masks: &LaneMasks,
+    slow_ops: &[Op],
+    op: FastOp,
+    all_active: bool,
+    last_shadow: &mut Option<(u8, FastShadowUnit<'a>)>,
+) {
+    match op.tag() {
+        Tag::Sample => {
+            exec_sample_escape_fast(regs, ctx, &masks.active, slow_ops, op.imm() as usize);
+        }
+        Tag::Sample2D => {
+            let (dst, u, v, sampler) = (op.a(), op.b(), op.c(), op.d());
+            exec_sample_2d_fast(regs, ctx, &masks.active, all_active, dst, u, v, sampler);
+        }
+        Tag::Sample2DShadow => {
+            exec_sample_2d_shadow_dispatch(regs, ctx, &masks.active, all_active, op, last_shadow);
+        }
+        _ => exec_sampler_other_fast(regs, ctx, &masks.active, all_active, op),
+    }
+}
+
+/// Indexed loads, the vector load/store window, `Deriv`, the rare math tags and the two fused
+/// frac ops whose fast paths `run` would otherwise inline.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn exec_mem_or_math_fast(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    ctx: &Ctx<'_>,
+    outs: &mut Outs<'_>,
+    masks: &mut LaneMasks,
+    slow_ops: &[Op],
+    op: FastOp,
+    all_active: bool,
+) {
+    match op.tag() {
+        Tag::LoadRegIndexed => {
+            exec_load_reg_indexed(regs, op.a(), op.b(), op.imm(), op.c(), op.d());
+        }
+        Tag::LoadUniformIndexed => {
+            let (dst, index, stride, count) = (op.a(), op.b(), op.c(), op.d());
+            exec_load_uniform_indexed(regs, ctx.uniforms, dst, index, op.imm(), stride, count);
+        }
+        Tag::VecLoadInput => {
+            exec_vec_load(regs, ctx.inputs, op.ra(), usize::from(op.imm()), op.b());
+        }
+        Tag::VecStoreOutput => {
+            exec_vec_store(regs, ctx, outs, &masks.active, all_active, op);
+        }
+        Tag::LoadInputStoreOutput => {
+            exec_load_input_store_fast(regs, ctx, outs, &masks.active, all_active, op);
+        }
+        Tag::Deriv => exec_deriv_fast(regs, op, ctx.deriv_scale.to_bits()),
+        Tag::VecFmaddFloorFract => {
+            if op.imm() & 0x8000 != 0 && ((op.imm() >> 8) & 0x7F) <= 4 {
+                exec_vec_fmadd_floor_fract_interleaved(regs, op);
+            } else {
+                exec_cold_fast(regs, ctx, outs, slow_ops, masks, all_active, op);
+            }
+        }
+        Tag::MulAddUnaryMulFract => {
+            if (op.imm() >> 8) as u8 == 0x80 && all_active {
+                exec_vec_family_fast(regs, &masks.active, op, all_active);
+            } else {
+                exec_cold_fast(regs, ctx, outs, slow_ops, masks, all_active, op);
+            }
+        }
+        _ => exec_math_fast(regs, ctx, slow_ops, op),
+    }
+}
+
+/// Packed multi-op arms: the register-window move and the fused two-op ALU pairs that would
+/// otherwise charge their lane temporaries to `run`.
+#[inline(never)]
+fn exec_multi_op_fast(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    active: &Lane16,
+    op: FastOp,
+    all_active: bool,
+) {
+    let mut regs = FastRegs(regs);
+    match op.tag() {
+        Tag::VecMov => {
+            let dst = op.a();
+            let src = op.b();
+            unroll4!(
+                op.rd(),
+                |i| {
+                    let s = usize::from(src.wrapping_add(i as u8));
+                    let d = usize::from(dst.wrapping_add(i as u8));
+                    let v0 = regs.0[s].0[0];
+                    let v1 = regs.0[s].0[1];
+                    let v2 = regs.0[s].0[2];
+                    let v3 = regs.0[s].0[3];
+                    regs.0[d].0[0] = v0;
+                    regs.0[d].0[1] = v1;
+                    regs.0[d].0[2] = v2;
+                    regs.0[d].0[3] = v3;
+                },
+                {
+                    exec_vec_op_fast(&mut *regs.0, active, op, all_active);
+                }
+            );
+        }
+        Tag::SubMulAddFast => {
+            let b = regs.rd(op.rb());
+            let c = regs.rd(op.rc());
+            let lo = regs.rd(op.re());
+            let t = b.sub(c);
+            let v = t.mul_add(lo, c);
+            regs.wr(op.ra(), t);
+            regs.wr(op.rd(), v);
+        }
+        Tag::SubMul => {
+            let t = regs.rd(op.rb()).sub(regs.rd(op.rc()));
+            regs.wr(op.ra(), t);
+            let b = u16::from(op.imm() as u8);
+            let v = regs.rd(op.re()).mul(regs.rd(b));
+            regs.wr(op.rd(), v);
+        }
+        Tag::MulMulAdd => {
+            let t = regs.rd(op.rb()).mul(regs.rd(op.rc()));
+            regs.wr(op.ra(), t);
+            let b = u16::from(op.imm() as u8);
+            let v = regs.rd(op.re()).mul_add(regs.rd(b), t);
+            regs.wr(op.rd(), v);
+        }
+        Tag::Mul2 => {
+            let (a, b, c, d, e) = (op.ra(), op.rb(), op.rc(), op.rd(), op.re());
+            let dst2 = u16::from(op.imm() as u8);
+            macro_rules! quad {
+                ($q:expr) => {{
+                    let q = $q;
+                    let v1 = regs.0[usize::from(b)].0[q].mul(regs.0[usize::from(c)].0[q]);
+                    let v2 = regs.0[usize::from(d)].0[q].mul(regs.0[usize::from(e)].0[q]);
+                    regs.0[usize::from(a)].0[q] = v1;
+                    regs.0[usize::from(dst2)].0[q] = v2;
+                }};
+            }
+            quad!(0);
+            quad!(1);
+            quad!(2);
+            quad!(3);
+        }
+        _ => {}
+    }
+}
+
+/// Rare control-flow arms: the mask-stack ops of `exec_rare_fast` and the fused multi-op
+/// bodies of `exec_rare_arm`. Returns the packed flow word both helpers document.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn exec_rare_flow_fast(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    masks: &mut LaneMasks,
+    ctx: &Ctx<'_>,
+    outs: &mut Outs<'_>,
+    fast_ops: &[FastOp],
+    op: FastOp,
+    sp: usize,
+    all_alive: bool,
+    all_active: bool,
+    pc: usize,
+) -> u64 {
+    match op.tag() {
+        Tag::MaskElseAdd
+        | Tag::MaskElseAddPop
+        | Tag::MaskPopMaskedAdd
+        | Tag::MaskPopIfCmp
+        | Tag::EndIfExit
+        | Tag::EndIfExitMul
+        | Tag::MaskedAddMaskPopMaskedAddLoopEnd
+        | Tag::MaskPushMov
+        | Tag::MaskPushMov2 => {
+            exec_rare_fast(regs, masks, op, sp, all_alive, all_active, fast_ops, pc)
+        }
+        _ => exec_rare_arm(regs, masks, ctx, outs, op, sp, all_alive, all_active),
+    }
+}
+
+/// Chain arms: the fused 2/3-op bodies plus the branch target and `sp` they hand back.
+/// Returns the packed flow word with a `pc` advance in bits 42..43 that applies on fallthrough.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn exec_chain_arm_fast(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    masks: &mut LaneMasks,
+    fast_ops: &[FastOp],
+    op: FastOp,
+    pc: usize,
+    sp: usize,
+    all_alive: bool,
+    all_active: bool,
+) -> u64 {
+    match op.tag() {
+        Tag::ScalarSinChain => {
+            let op2 = fast_ops.get(pc + 1).copied().unwrap_or(op);
+            let _ = exec_chain_family_fast(regs, masks, op, op2, op, sp, all_alive, all_active);
+            let keep = ((sp as u64 & 0xFF) << 32) | (u64::from(all_active) << 40);
+            u64::from(u32::MAX) | keep | (1u64 << 42)
+        }
+        Tag::MulMulAddExitVecBin2 => {
+            exec_chain_family_fast(regs, masks, op, op, op, sp, all_alive, all_active)
+        }
+        _ => {
+            let op2 = fast_ops.get(pc + 1).copied().unwrap_or(op);
+            let op3 = fast_ops.get(pc + 2).copied().unwrap_or(op);
+            let packed =
+                exec_chain_family_fast(regs, masks, op, op2, op3, sp, all_alive, all_active);
+            packed | (2u64 << 42)
+        }
+    }
+}
+
+/// `LoopEscapeChain`: decodes the tail length, runs the integer or float escape chain and
+/// returns `used | all_active << 32 | stop << 33 | advance << 34`, with `advance` zero when
+/// the tail runs past the op stream.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn exec_loop_escape_arm_fast(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    masks: &mut LaneMasks,
+    fast_ops: &[FastOp],
+    op: FastOp,
+    pc: usize,
+    sp: usize,
+    all_alive: bool,
+    remaining: u32,
+) -> u64 {
+    let int_counter = op.d() != 0;
+    let tail_len = if int_counter { 10 } else { 5 };
+    let tail = match fast_ops.get(pc + 1..pc + 1 + tail_len) {
+        Some(tail) => tail,
+        None => return 0,
+    };
+    let packed = if int_counter {
+        exec_loop_escape_chain::<true>(regs, masks, op, tail, sp, all_alive, remaining)
+    } else {
+        exec_loop_escape_chain::<false>(regs, masks, op, tail, sp, all_alive, remaining)
+    };
+    let used = u64::from(packed as u32);
+    let all_active = if packed as u32 != 0 {
+        (packed >> 32) & 1
+    } else {
+        0
+    };
+    let stop = ((packed >> 33) & 1) << 33;
+    used | (all_active << 32) | stop | ((tail_len as u64) << 34)
+}
+
+/// `Discard`, `VecLoadInputReturnVec4` and `ReturnVec4`: the exit arms behind one outlined
+/// dispatcher. Returns `ExitState::pack`'s `all_alive | all_active << 1 | stop << 2`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn exec_exit_arm_fast(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    ctx: &Ctx<'_>,
+    outs: &mut Outs<'_>,
+    masks: &mut LaneMasks,
+    op: FastOp,
+    sp: usize,
+    all_alive: bool,
+    all_active: bool,
+) -> u64 {
+    let state = match op.tag() {
+        Tag::Discard => exec_exit_fast(regs, outs, masks, op, sp, all_alive, all_active),
+        Tag::VecLoadInputReturnVec4 => {
+            exec_vec_load_return_fast(regs, ctx, outs, masks, op, sp, all_alive, all_active)
+        }
+        Tag::ReturnVec4 => {
+            let src = op.ra();
+            if ctx.fragment && all_active {
+                // `first_mut` keeps the primary vec4 reachable without a bounds check.
+                if let Some(out) = outs.frag.as_mut().and_then(|out| out.first_mut()) {
+                    let r = FastRegs(regs);
+                    out[0] = r.rd(src);
+                    out[1] = r.rd(src + 1);
+                    out[2] = r.rd(src + 2);
+                    out[3] = r.rd(src + 3);
+                }
+                ExitState {
+                    all_alive,
+                    all_active,
+                    stop: true,
+                }
+            } else if ctx.fragment && sp == 0 && all_alive {
+                merge_frag_return(outs, &regs[..], src, &masks.active);
+                ExitState {
+                    all_alive,
+                    all_active,
+                    stop: true,
+                }
+            } else {
+                exec_return_vec4_slow(regs, ctx, outs, masks, op, sp, all_alive, all_active)
+            }
+        }
+        _ => ExitState {
+            all_alive,
+            all_active,
+            stop: false,
+        },
+    };
+    state.pack()
+}
+
 /// Executes a compiled fast program over the fixed register array.
 #[inline(never)]
 #[allow(clippy::too_many_lines)]
@@ -1030,7 +1429,6 @@ pub(in crate::shader::vm) fn run(
     outs: &mut Outs<'_>,
     active_in: Lane16,
 ) -> Lane16 {
-    let fragment = ctx.fragment;
     let mut sp = 0usize;
     st_set(&mut masks.stack, 0, active_in);
     masks.active = active_in;
@@ -1040,125 +1438,158 @@ pub(in crate::shader::vm) fn run(
     let mut back_jumps = 0u32;
     let mut last_shadow = None;
 
-    // Rare block entry/else/exit: one outlined wrapper keeps the shared ten-argument
-    // `exec_loop_ctl` out of this frame. The returned word packs target, `sp` and `all_active`.
-    macro_rules! loop_ctl {
-        ($op:expr) => {{
-            let packed =
-                exec_loop_ctl_cold(&mut *regs.0, &mut *masks, $op, sp, all_alive, all_active);
-            let target = packed as u32;
+    // Unpacks the flow word the outlined arms return: target (`u32::MAX` = fall through),
+    // `sp`, `all_active` and a back-jump flag.
+    macro_rules! flow {
+        ($packed:expr) => {{
+            let packed = $packed;
             sp = ((packed >> 32) & 0xFF) as usize;
             all_active = (packed >> 40) & 1 != 0;
+            if (packed >> 41) & 1 != 0 {
+                back_jumps += 1;
+                if back_jumps >= super::super::MAX_BACK_JUMPS {
+                    break;
+                }
+            }
+            let target = packed as u32;
             if target != u32::MAX {
                 pc = target as usize;
                 continue;
             }
         }};
     }
-    // One exit: `discard` or a divergent `return vec4`, with the new lane state handed back.
-    macro_rules! exit {
-        ($op:expr) => {{
-            let state = exec_exit_fast(
-                &mut *regs.0,
-                &mut *outs,
-                &mut *masks,
-                $op,
-                sp,
-                all_alive,
-                all_active,
-            );
-            all_alive = state.all_alive;
-            all_active = state.all_active;
-            if state.stop {
+    // Hands back the exit state `exec_exit_arm_fast` packs.
+    macro_rules! apply_exit {
+        ($packed:expr) => {{
+            let packed = $packed;
+            all_alive = packed & 1 != 0;
+            all_active = (packed >> 1) & 1 != 0;
+            if (packed >> 2) & 1 != 0 {
                 break;
             }
+        }};
+    }
+    // Installs `next` on the mask stack and branches when no lane stays active.
+    macro_rules! push_loop_mask {
+        ($op:expr, $next:expr) => {{
+            let next = $next;
+            let next_active = activate(next, masks.retired, all_alive);
+            if !next_active.mask_any() {
+                pc = $op.imm() as usize;
+                continue;
+            }
+            push_depth(&mut sp);
+            st_set(&mut masks.stack, sp, next);
+            all_active = next_active.mask_all();
+            masks.active = next_active;
+        }};
+    }
+    // Installs `next` and branches when no lane stays active; the push precedes the test.
+    macro_rules! push_cmp_mask {
+        ($op:expr, $next:expr) => {{
+            let next = $next;
+            push_depth(&mut sp);
+            st_set(&mut masks.stack, sp, next);
+            let next_active = activate(next, masks.retired, all_alive);
+            let any = next_active.mask_any();
+            all_active = any && next_active.mask_all();
+            masks.active = next_active;
+            if !any {
+                pc = $op.imm() as usize;
+                continue;
+            }
+        }};
+    }
+    // Pops one mask level and recomputes the live mask.
+    macro_rules! pop_mask {
+        () => {{
+            if sp > 0 {
+                sp -= 1;
+                let parent = st(&masks.stack, sp);
+                masks.active = activate(parent, masks.retired, all_alive);
+                all_active = masks.active.mask_all();
+            }
+        }};
+    }
+    // Counts a back edge and branches to `target`, stopping at the budget.
+    macro_rules! back_jump {
+        ($target:expr) => {{
+            back_jumps += 1;
+            if back_jumps >= super::super::MAX_BACK_JUMPS {
+                break;
+            }
+            pc = $target as usize;
+            continue;
         }};
     }
 
     // `get` keeps every read in bounds, so the loop carries no `panic_bounds_check`.
     while let Some(&op) = fast_ops.get(pc) {
         match op.tag() {
-            Tag::Slow => {
-                if let Some(&slow) = slow_ops.get(op.imm() as usize) {
-                    // Defensive second call site for `exec_uniform_span`; a packed span never
-                    // takes this arm, and `wasm-opt -O3` needs two callers to keep it outlined.
-                    if let Op::UniformSpan { len } = slow {
-                        let len = usize::from(len);
-                        if all_active {
-                            if let Some(span) = fast_ops.get(pc + 1..pc + 1 + len) {
-                                exec_uniform_span(span, ctx.const_pool, &mut *regs.0);
-                                pc += 1 + len;
-                                continue;
-                            }
-                        }
-                    } else {
-                        exec_cold_fast(
-                            &mut *regs.0,
-                            ctx,
-                            &mut *outs,
-                            slow_ops,
-                            &mut *masks,
-                            all_active,
-                            op,
-                        );
-                    }
-                }
-            }
-            Tag::UniformSpan => {
-                let len = usize::from(op.imm());
-                // The scalar path is only sound on a full batch: a partial mask lets earlier
-                // masked writes split the lanes, and the final splat would then overwrite them.
-                if all_active {
-                    if let Some(span) = fast_ops.get(pc + 1..pc + 1 + len) {
-                        exec_uniform_span(span, ctx.const_pool, &mut *regs.0);
-                        pc += 1 + len;
-                        continue;
-                    }
-                }
-            }
-            Tag::ArgDot3VecFmsub
+            Tag::Slow
+            | Tag::UniformSpan
+            | Tag::ArgDot3VecFmsub
             | Tag::Rsqrt
             | Tag::Not
             | Tag::Select
             | Tag::LoadBuiltin
-            | Tag::LoadInput
             | Tag::MulMax
             | Tag::SubMax
             | Tag::SubMin
             | Tag::DivLt
             | Tag::MaxMin => {
-                exec_cold_fast(
+                pc = exec_slow_or_span_fast(
                     &mut *regs.0,
                     ctx,
                     &mut *outs,
-                    slow_ops,
                     &mut *masks,
-                    all_active,
+                    fast_ops,
+                    slow_ops,
                     op,
+                    pc,
+                    all_active,
+                );
+                continue;
+            }
+            Tag::Sample
+            | Tag::Sample2D
+            | Tag::Sample2DShadow
+            | Tag::Sample2DLod
+            | Tag::SampleCube
+            | Tag::SampleCubeLod
+            | Tag::TextureSize2D
+            | Tag::TexelFetch2D => {
+                exec_sample_arm_fast(
+                    &mut *regs.0,
+                    ctx,
+                    &*masks,
+                    slow_ops,
+                    op,
+                    all_active,
+                    &mut last_shadow,
                 );
             }
-
-            Tag::MulAddMulAdd => {
-                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
-            }
-            Tag::ExitIfCmp => {
-                let leaving =
-                    masks
-                        .active
-                        .and(cmp_mask_byte(op.d(), regs.rd(op.ra()), regs.rd(op.rb())));
-                let still = regs.rd(op.rc()).andnot(leaving);
-                regs.wr(op.rc(), still);
-                let next = st(&masks.stack, sp).and(mask_from_nonzero(still));
-                let next_active = activate(next, masks.retired, all_alive);
-                push_depth(&mut sp);
-                st_set(&mut masks.stack, sp, next);
-                let any = next_active.mask_any();
-                all_active = any && next_active.mask_all();
-                masks.active = next_active;
-                if !any {
-                    pc = op.imm() as usize;
-                    continue;
-                }
+            Tag::RareMath
+            | Tag::Trunc
+            | Tag::Mod
+            | Tag::FloorMod
+            | Tag::LoadRegIndexed
+            | Tag::LoadUniformIndexed
+            | Tag::VecLoadInput
+            | Tag::VecStoreOutput
+            | Tag::LoadInputStoreOutput
+            | Tag::Deriv
+            | Tag::VecFmaddFloorFract
+            | Tag::MulAddUnaryMulFract => {
+                exec_mem_or_math_fast(
+                    &mut *regs.0,
+                    ctx,
+                    &mut *outs,
+                    &mut *masks,
+                    slow_ops,
+                    op,
+                    all_active,
+                );
             }
             Tag::MaskElseAdd
             | Tag::MaskElseAddPop
@@ -1168,139 +1599,8 @@ pub(in crate::shader::vm) fn run(
             | Tag::EndIfExitMul
             | Tag::MaskedAddMaskPopMaskedAddLoopEnd
             | Tag::MaskPushMov
-            | Tag::MaskPushMov2 => {
-                let packed = exec_rare_fast(
-                    &mut *regs.0,
-                    &mut *masks,
-                    op,
-                    sp,
-                    all_alive,
-                    all_active,
-                    fast_ops,
-                    pc,
-                );
-                let target = packed as u32;
-                sp = ((packed >> 32) & 0xFF) as usize;
-                all_active = (packed >> 40) & 1 != 0;
-                if (packed >> 41) & 1 != 0 {
-                    back_jumps += 1;
-                    if back_jumps >= super::super::MAX_BACK_JUMPS {
-                        break;
-                    }
-                }
-                if target != u32::MAX {
-                    pc = target as usize;
-                    continue;
-                }
-            }
-            Tag::Sample => {
-                exec_sample_escape_fast(
-                    &mut *regs.0,
-                    ctx,
-                    &masks.active,
-                    slow_ops,
-                    op.imm() as usize,
-                );
-            }
-            Tag::Sample2D => {
-                exec_sample_2d_fast(
-                    &mut *regs.0,
-                    ctx,
-                    &masks.active,
-                    all_active,
-                    op.a(),
-                    op.b(),
-                    op.c(),
-                    op.d(),
-                );
-            }
-            Tag::Sample2DShadow => {
-                exec_sample_2d_shadow_dispatch(
-                    &mut *regs.0,
-                    ctx,
-                    &masks.active,
-                    all_active,
-                    op,
-                    &mut last_shadow,
-                );
-            }
-            Tag::Sample2DLod | Tag::SampleCube | Tag::SampleCubeLod | Tag::TextureSize2D => {
-                exec_sampler_other_fast(&mut *regs.0, ctx, &masks.active, all_active, op);
-            }
-            Tag::TexelFetch2D => {
-                exec_texel_fetch_fast(
-                    &mut *regs.0,
-                    ctx,
-                    &masks.active,
-                    all_active,
-                    op.ra(),
-                    op.rb(),
-                    op.rc(),
-                    op.d(),
-                    op.re(),
-                );
-            }
-            Tag::RareMath | Tag::Trunc | Tag::Mod | Tag::FloorMod => {
-                exec_math_fast(&mut *regs.0, ctx, slow_ops, op);
-            }
-            Tag::BitBin | Tag::IntBin | Tag::IntUn => {
-                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
-            }
-            Tag::LoadRegIndexed => {
-                exec_load_reg_indexed(&mut *regs.0, op.a(), op.b(), op.imm(), op.c(), op.d());
-            }
-            Tag::ArgDot3 | Tag::ArgDot3VecFmsub2 | Tag::ReduceDot3 => {
-                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
-            }
-            Tag::VecFmsubS | Tag::VecSelect | Tag::VecClampS | Tag::SubMulAdd => {
-                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
-            }
-            Tag::LoadUniformIndexed => {
-                exec_load_uniform_indexed(
-                    &mut *regs.0,
-                    ctx.uniforms,
-                    op.a(),
-                    op.b(),
-                    op.imm(),
-                    op.c(),
-                    op.d(),
-                );
-            }
-            Tag::UnaryMath => {
-                exec_transcendental_fast(&mut *regs.0, &masks.active, op, false);
-            }
-            Tag::SinCos => {
-                exec_transcendental_fast(&mut *regs.0, &masks.active, op, false);
-            }
-            Tag::BinaryMath => {
-                exec_transcendental_fast(&mut *regs.0, &masks.active, op, true);
-            }
-            Tag::Deriv => {
-                exec_deriv_fast(&mut *regs.0, op, ctx.deriv_scale.to_bits());
-            }
-            Tag::VecLoadInput => {
-                exec_vec_load(
-                    &mut *regs.0,
-                    ctx.inputs,
-                    op.ra(),
-                    usize::from(op.imm()),
-                    op.b(),
-                );
-            }
-            Tag::VecStoreOutput => {
-                exec_vec_store(&*regs.0, ctx, &mut *outs, &masks.active, all_active, op);
-            }
-            Tag::LoadInputStoreOutput => {
-                exec_load_input_store_fast(
-                    &mut *regs.0,
-                    ctx,
-                    &mut *outs,
-                    &masks.active,
-                    all_active,
-                    op,
-                );
-            }
-            Tag::AddMul
+            | Tag::MaskPushMov2
+            | Tag::AddMul
             | Tag::GtGt
             | Tag::SubDivClamp
             | Tag::MulMaskedMulAdd
@@ -1314,29 +1614,36 @@ pub(in crate::shader::vm) fn run(
             | Tag::MaskPush
             | Tag::IfCmpMov
             | Tag::StoreOutput => {
-                let packed = exec_rare_arm(
+                flow!(exec_rare_flow_fast(
                     &mut *regs.0,
                     &mut *masks,
                     ctx,
                     &mut *outs,
+                    fast_ops,
                     op,
                     sp,
                     all_alive,
                     all_active,
+                    pc,
+                ));
+            }
+            Tag::ExitIfCmp => {
+                let leaving =
+                    masks
+                        .active
+                        .and(cmp_mask_byte(op.d(), regs.rd(op.ra()), regs.rd(op.rb())));
+                let still = regs.rd(op.rc()).andnot(leaving);
+                regs.wr(op.rc(), still);
+                let next = st(&masks.stack, sp).and(mask_from_nonzero(still));
+                push_cmp_mask!(op, next);
+            }
+            Tag::UnaryMath | Tag::SinCos | Tag::BinaryMath => {
+                exec_transcendental_fast(
+                    &mut *regs.0,
+                    &masks.active,
+                    op,
+                    op.tag() == Tag::BinaryMath,
                 );
-                let target = packed as u32;
-                sp = ((packed >> 32) & 0xFF) as usize;
-                all_active = (packed >> 40) & 1 != 0;
-                if (packed >> 41) & 1 != 0 {
-                    back_jumps += 1;
-                    if back_jumps >= super::super::MAX_BACK_JUMPS {
-                        break;
-                    }
-                }
-                if target != u32::MAX {
-                    pc = target as usize;
-                    continue;
-                }
             }
             Tag::Mov => {
                 let v = regs.slot(op.b()).0;
@@ -1350,6 +1657,10 @@ pub(in crate::shader::vm) fn run(
                 let bits = ctx.const_pool.get(op.imm() as usize).copied().unwrap_or(0);
                 *regs.slot_mut(op.a()) = Lane16::splat_f32(f32::from_bits(bits));
             }
+            Tag::LoadInput => match ctx.inputs.get(usize::from(op.imm())) {
+                Some(v) => *regs.slot_mut(op.a()) = *v,
+                None => exec_zero_fast(&mut *regs.0, op.a()),
+            },
             Tag::Add => {
                 let v = regs.rd(op.rb()).add(regs.rd(op.rc()));
                 regs.wr(op.ra(), v);
@@ -1390,43 +1701,9 @@ pub(in crate::shader::vm) fn run(
                 let v = regs.rd(op.rb()).sqrt();
                 regs.wr(op.ra(), v);
             }
-            Tag::SqrtMulMulAdd | Tag::Abs => {
-                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
-            }
             Tag::Floor => {
                 let v = regs.rd(op.rb()).floor();
                 regs.wr(op.ra(), v);
-            }
-            Tag::Fract | Tag::Dot3 => {
-                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
-            }
-            Tag::Cross3 | Tag::Reflect3 | Tag::Smoothstep => {
-                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
-            }
-            Tag::Norm3 | Tag::VecBinNorm3 | Tag::Dot3Max => {
-                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
-            }
-            Tag::VecMov => {
-                let dst = op.a();
-                let src = op.b();
-                unroll4!(
-                    op.rd(),
-                    |i| {
-                        let s = usize::from(src.wrapping_add(i as u8));
-                        let d = usize::from(dst.wrapping_add(i as u8));
-                        let v0 = regs.0[s].0[0];
-                        let v1 = regs.0[s].0[1];
-                        let v2 = regs.0[s].0[2];
-                        let v3 = regs.0[s].0[3];
-                        regs.0[d].0[0] = v0;
-                        regs.0[d].0[1] = v1;
-                        regs.0[d].0[2] = v2;
-                        regs.0[d].0[3] = v3;
-                    },
-                    {
-                        exec_vec_op_fast(&mut *regs.0, &masks.active, op, all_active);
-                    }
-                );
             }
             Tag::VecBin | Tag::VecBinS | Tag::VecUn => {
                 exec_vec_loop_family_fast(
@@ -1438,32 +1715,8 @@ pub(in crate::shader::vm) fn run(
                     all_active,
                 );
             }
-            Tag::VecBinSMulAddS => {
-                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
-            }
-            Tag::VecBinSMulSub | Tag::VecBinSMulMul | Tag::VecFmadd => {
-                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
-            }
             Tag::VecFmaddS => {
                 exec_vec_fmadd_s_fast(&mut *regs.0, &masks.active, op, all_active);
-            }
-            Tag::VecFmaddFloorFract => {
-                if op.imm() & 0x8000 != 0 && ((op.imm() >> 8) & 0x7F) <= 4 {
-                    exec_vec_fmadd_floor_fract_interleaved(&mut *regs.0, op);
-                } else {
-                    exec_cold_fast(
-                        &mut *regs.0,
-                        ctx,
-                        &mut *outs,
-                        slow_ops,
-                        &mut *masks,
-                        all_active,
-                        op,
-                    );
-                }
-            }
-            Tag::VecMaskedFmaddS => {
-                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
             }
             Tag::Lt | Tag::Le | Tag::Gt | Tag::Ge | Tag::Eq | Tag::Ne | Tag::Step => {
                 exec_cmp_fast(&mut *regs.0, op);
@@ -1476,37 +1729,14 @@ pub(in crate::shader::vm) fn run(
                 let v = regs.rd(op.rb()).or(regs.rd(op.rc()));
                 regs.wr(op.ra(), v);
             }
-            Tag::MaskedMov
-            | Tag::MaskedMov2
-            | Tag::MaskedSub
-            | Tag::MaskedMul
-            | Tag::MaskedMulAdd
-            | Tag::MaskedClearIf => {
-                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
-            }
-            Tag::Jump => {
-                back_jumps += 1;
-                if back_jumps >= super::super::MAX_BACK_JUMPS {
-                    break;
-                }
-                pc = op.imm() as usize;
-                continue;
-            }
+            Tag::Jump => back_jump!(op.imm()),
             Tag::LoopPush => {
                 let next = loop_cond_mask(
                     st(&masks.stack, sp),
                     st(&masks.stack, 0),
                     mask_from_nonzero(regs.rd(op.ra())),
                 );
-                let next_active = activate(next, masks.retired, all_alive);
-                if !next_active.mask_any() {
-                    pc = op.imm() as usize;
-                    continue;
-                }
-                push_depth(&mut sp);
-                st_set(&mut masks.stack, sp, next);
-                all_active = next_active.mask_all();
-                masks.active = next_active;
+                push_loop_mask!(op, next);
             }
             Tag::LoopLt => {
                 let next = loop_cond_mask(
@@ -1514,58 +1744,7 @@ pub(in crate::shader::vm) fn run(
                     st(&masks.stack, 0),
                     regs.rd(op.ra()).lt(regs.rd(op.rb())),
                 );
-                let next_active = activate(next, masks.retired, all_alive);
-                if !next_active.mask_any() {
-                    pc = op.imm() as usize;
-                    continue;
-                }
-                push_depth(&mut sp);
-                st_set(&mut masks.stack, sp, next);
-                all_active = next_active.mask_all();
-                masks.active = next_active;
-            }
-            Tag::LoopEscapeChain => {
-                let int_counter = op.d() != 0;
-                let tail_len = if int_counter { 10 } else { 5 };
-                if let Some(tail) = fast_ops.get(pc + 1..pc + 1 + tail_len) {
-                    let remaining = super::super::MAX_BACK_JUMPS.saturating_sub(back_jumps);
-                    let packed = if int_counter {
-                        exec_loop_escape_chain::<true>(
-                            &mut *regs.0,
-                            &mut *masks,
-                            op,
-                            tail,
-                            sp,
-                            all_alive,
-                            remaining,
-                        )
-                    } else {
-                        exec_loop_escape_chain::<false>(
-                            &mut *regs.0,
-                            &mut *masks,
-                            op,
-                            tail,
-                            sp,
-                            all_alive,
-                            remaining,
-                        )
-                    };
-                    let used = packed as u32;
-                    back_jumps += used;
-                    if used != 0 {
-                        all_active = (packed >> 32) & 1 != 0;
-                    }
-                    if (packed >> 33) & 1 != 0 {
-                        break;
-                    }
-                    pc += tail_len;
-                }
-            }
-            Tag::MaskElse => {
-                loop_ctl!(op);
-            }
-            Tag::ExitIf => {
-                loop_ctl!(op);
+                push_loop_mask!(op, next);
             }
             Tag::LoopLtAnd => {
                 let cond = regs
@@ -1573,53 +1752,64 @@ pub(in crate::shader::vm) fn run(
                     .lt(regs.rd(op.rb()))
                     .and(mask_from_nonzero(regs.rd(op.rc())));
                 let next = loop_cond_mask(st(&masks.stack, sp), st(&masks.stack, 0), cond);
-                let next_active = if all_alive {
-                    next
-                } else {
-                    next.andnot(masks.retired)
-                };
-                let any = next_active.mask_any();
-                if !any {
-                    pc = op.imm() as usize;
-                    continue;
-                }
-                push_depth(&mut sp);
-                st_set(&mut masks.stack, sp, next);
-                all_active = next_active.mask_all();
-                masks.active = next_active;
+                push_loop_mask!(op, next);
             }
             Tag::LoopEnd => {
-                if sp > 0 {
-                    sp -= 1;
-                    let parent = st(&masks.stack, sp);
-                    let active = if all_alive {
-                        parent
-                    } else {
-                        parent.andnot(masks.retired)
-                    };
-                    all_active = active.mask_all();
-                    masks.active = active;
+                pop_mask!();
+                back_jump!(op.imm());
+            }
+            Tag::MaskPop => pop_mask!(),
+            Tag::LoopEscapeChain => {
+                let remaining = super::super::MAX_BACK_JUMPS.saturating_sub(back_jumps);
+                let packed = exec_loop_escape_arm_fast(
+                    &mut *regs.0,
+                    &mut *masks,
+                    fast_ops,
+                    op,
+                    pc,
+                    sp,
+                    all_alive,
+                    remaining,
+                );
+                let used = packed as u32;
+                back_jumps += used;
+                if used != 0 {
+                    all_active = (packed >> 32) & 1 != 0;
                 }
-                back_jumps += 1;
-                if back_jumps >= super::super::MAX_BACK_JUMPS {
+                if (packed >> 33) & 1 != 0 {
                     break;
                 }
-                pc = op.imm() as usize;
-                continue;
+                pc += ((packed >> 34) & 0xFF) as usize;
             }
+            Tag::MaskElse => flow!(exec_loop_ctl_cold(
+                &mut *regs.0,
+                &mut *masks,
+                op,
+                sp,
+                all_alive,
+                all_active,
+            )),
+            Tag::ExitIf => flow!(exec_loop_ctl_cold(
+                &mut *regs.0,
+                &mut *masks,
+                op,
+                sp,
+                all_alive,
+                all_active,
+            )),
             Tag::SubMulMaskedAddChain
             | Tag::SubMulAddChain
             | Tag::VecBinSmoothU
             | Tag::MulChain3
-            | Tag::Vec3SubNorm3 => {
-                let op2 = fast_ops.get(pc + 1).copied().unwrap_or(op);
-                let op3 = fast_ops.get(pc + 2).copied().unwrap_or(op);
-                let packed = exec_chain_family_fast(
+            | Tag::Vec3SubNorm3
+            | Tag::ScalarSinChain
+            | Tag::MulMulAddExitVecBin2 => {
+                let packed = exec_chain_arm_fast(
                     &mut *regs.0,
                     &mut *masks,
+                    fast_ops,
                     op,
-                    op2,
-                    op3,
+                    pc,
                     sp,
                     all_alive,
                     all_active,
@@ -1631,40 +1821,7 @@ pub(in crate::shader::vm) fn run(
                     pc = target as usize;
                     continue;
                 }
-                pc += 2;
-            }
-            Tag::ScalarSinChain => {
-                let op2 = fast_ops.get(pc + 1).copied().unwrap_or(op);
-                let _ = exec_chain_family_fast(
-                    &mut *regs.0,
-                    &mut *masks,
-                    op,
-                    op2,
-                    op,
-                    sp,
-                    all_alive,
-                    all_active,
-                );
-                pc += 1;
-            }
-            Tag::MulMulAddExitVecBin2 => {
-                let packed = exec_chain_family_fast(
-                    &mut *regs.0,
-                    &mut *masks,
-                    op,
-                    op,
-                    op,
-                    sp,
-                    all_alive,
-                    all_active,
-                );
-                let target = packed as u32;
-                sp = ((packed >> 32) & 0xFF) as usize;
-                all_active = (packed >> 40) & 1 != 0;
-                if target != u32::MAX {
-                    pc = target as usize;
-                    continue;
-                }
+                pc += ((packed >> 42) & 3) as usize;
             }
             Tag::IfCmp => {
                 let next = st(&masks.stack, sp).and(cmp_mask_byte(
@@ -1672,36 +1829,10 @@ pub(in crate::shader::vm) fn run(
                     regs.rd(op.ra()),
                     regs.rd(op.rb()),
                 ));
-                push_depth(&mut sp);
-                st_set(&mut masks.stack, sp, next);
-                let active = if all_alive {
-                    next
-                } else {
-                    next.andnot(masks.retired)
-                };
-                let any = active.mask_any();
-                all_active = any && active.mask_all();
-                masks.active = active;
-                if !any {
-                    pc = op.imm() as usize;
-                    continue;
-                }
+                push_cmp_mask!(op, next);
             }
-            Tag::MaskPop => {
-                if sp > 0 {
-                    sp -= 1;
-                    let parent = st(&masks.stack, sp);
-                    let active = if all_alive {
-                        parent
-                    } else {
-                        parent.andnot(masks.retired)
-                    };
-                    all_active = active.mask_all();
-                    masks.active = active;
-                }
-            }
-            Tag::VecLoadInputReturnVec4 => {
-                let state = exec_vec_load_return_fast(
+            Tag::VecLoadInputReturnVec4 | Tag::ReturnVec4 | Tag::Discard => {
+                apply_exit!(exec_exit_arm_fast(
                     &mut *regs.0,
                     ctx,
                     &mut *outs,
@@ -1710,107 +1841,14 @@ pub(in crate::shader::vm) fn run(
                     sp,
                     all_alive,
                     all_active,
-                );
-                all_alive = state.all_alive;
-                all_active = state.all_active;
-                if state.stop {
-                    break;
-                }
+                ));
             }
-            Tag::ReturnVec4 => {
-                let src = op.ra();
-                if fragment && all_active {
-                    // `first_mut` keeps the primary vec4 reachable without a slice bounds check.
-                    if let Some(out) = outs.frag.as_mut().and_then(|out| out.first_mut()) {
-                        out[0] = regs.rd(src);
-                        out[1] = regs.rd(src + 1);
-                        out[2] = regs.rd(src + 2);
-                        out[3] = regs.rd(src + 3);
-                    }
-                    break;
-                }
-                if fragment && sp == 0 && all_alive {
-                    merge_frag_return(outs, &regs.0[..], src, &masks.active);
-                    break;
-                }
-                let state = exec_return_vec4_slow(
-                    &mut *regs.0,
-                    ctx,
-                    &mut *outs,
-                    &mut *masks,
-                    op,
-                    sp,
-                    all_alive,
-                    all_active,
-                );
-                all_alive = state.all_alive;
-                all_active = state.all_active;
-                if state.stop {
-                    break;
-                }
+            Tag::VecMov | Tag::SubMulAddFast | Tag::SubMul | Tag::MulMulAdd | Tag::Mul2 => {
+                exec_multi_op_fast(&mut *regs.0, &masks.active, op, all_active);
             }
-            Tag::Discard => {
-                exit!(op);
-            }
-            Tag::MulFract => {
-                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
-            }
-            Tag::SubMulAddFast => {
-                let b = regs.rd(op.rb());
-                let c = regs.rd(op.rc());
-                let lo = regs.rd(op.re());
-                let t = b.sub(c);
-                let v = t.mul_add(lo, c);
-                regs.wr(op.ra(), t);
-                regs.wr(op.rd(), v);
-            }
-            Tag::MulAddUnaryMulFract => {
-                if (op.imm() >> 8) as u8 == 0x80 && all_active {
-                    exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
-                } else {
-                    exec_cold_fast(
-                        &mut *regs.0,
-                        ctx,
-                        &mut *outs,
-                        slow_ops,
-                        &mut *masks,
-                        all_active,
-                        op,
-                    );
-                }
-            }
-            Tag::SubMul => {
-                let t = regs.rd(op.rb()).sub(regs.rd(op.rc()));
-                regs.wr(op.ra(), t);
-                let b = u16::from(op.imm() as u8);
-                let v = regs.rd(op.re()).mul(regs.rd(b));
-                regs.wr(op.rd(), v);
-            }
-            Tag::MulMulAdd => {
-                let t = regs.rd(op.rb()).mul(regs.rd(op.rc()));
-                regs.wr(op.ra(), t);
-                let b = u16::from(op.imm() as u8);
-                let v = regs.rd(op.re()).mul_add(regs.rd(b), t);
-                regs.wr(op.rd(), v);
-            }
-            Tag::Mul2 => {
-                let (a, b, c, d, e) = (op.ra(), op.rb(), op.rc(), op.rd(), op.re());
-                let dst2 = u16::from(op.imm() as u8);
-                macro_rules! quad {
-                    ($q:expr) => {{
-                        let q = $q;
-                        let v1 = regs.0[usize::from(b)].0[q].mul(regs.0[usize::from(c)].0[q]);
-                        let v2 = regs.0[usize::from(d)].0[q].mul(regs.0[usize::from(e)].0[q]);
-                        regs.0[usize::from(a)].0[q] = v1;
-                        regs.0[usize::from(dst2)].0[q] = v2;
-                    }};
-                }
-                quad!(0);
-                quad!(1);
-                quad!(2);
-                quad!(3);
-            }
-            _ => {}
+            // Every remaining tag is a vector-family op that `exec_vec_family_fast` ignores
+            // when it does not own it, so `run`'s jump table stays small.
+            _ => exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active),
         }
         pc += 1;
     }
