@@ -8,6 +8,7 @@ use super::expr::{
 };
 use super::mix::{mix_many, HueMethod, Interpolation, NORMALIZE_WEIGHTS, RESULT_MODERN};
 use super::super::named_colors::NAMED_COLORS;
+use super::serialize::push_f32_css;
 use super::{Channel, Color, ColorSpace, SpecifiedColor, MAX_COLOR_DEPTH};
 use crate::limits::StyleLimits;
 use crate::syntax::tokenizer::with_tokens;
@@ -440,7 +441,7 @@ fn parse_calc_component(stream: &mut Stream, kind: ArgKind, oc: &OriginCtx) -> O
     Some(if oc.known {
         checked_val(kind, val)?
     } else {
-        Comp::Calc(text.to_string())
+        Comp::Calc(text.to_owned())
     })
 }
 fn parse_component(s: &mut Stream, kind: ArgKind, none: bool, oc: &OriginCtx) -> Option<Comp> {
@@ -769,22 +770,26 @@ fn finish_relative(
 fn pct_val(p: f32) -> Val {
     Val::Percentage((f64::from(p) / 100.0) as f32)
 }
-fn calc_number(value: f32) -> String {
+fn push_calc_number(out: &mut String, value: f32) {
     if value.is_finite() {
-        value.to_string()
+        if value == 0.0 && value.is_sign_negative() {
+            out.push_str("-0");
+        } else {
+            push_f32_css(out, value);
+        }
     } else if value.is_nan() {
-        "nan".to_string()
+        out.push_str("nan");
     } else if value < 0.0 {
-        "-infinity".to_string()
+        out.push_str("-infinity");
     } else {
-        "infinity".to_string()
+        out.push_str("infinity");
     }
 }
 
 fn push_calc_subst(out: &mut String, value: Option<f32>) {
     out.push('(');
     match value {
-        Some(v) => out.push_str(&calc_number(v)),
+        Some(v) => push_calc_number(out, v),
         None => out.push('0'),
     }
     out.push(')');

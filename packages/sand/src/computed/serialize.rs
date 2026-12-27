@@ -19,6 +19,7 @@ use crate::properties::{
     lookup_property, property_meta, resolve_logical_property, PropertyId, ValueGrammar,
 };
 use crate::values::calc::{AnchorSide, CalcNode};
+use crate::values::color::serialize::push_i32;
 use crate::values::color::Color;
 
 impl StylePool {
@@ -137,11 +138,11 @@ impl StylePool {
                 if rare.line_clamp == 0 {
                     "none".to_owned()
                 } else {
-                    rare.line_clamp.to_string()
+                    fmt_u32(rare.line_clamp)
                 }
             }
             "z-index" => fmt_z_index(rare.z_index),
-            "order" => rare.order.to_string(),
+            "order" => fmt_i32(rare.order),
             "flex-direction" => rare.flex_direction.as_str().to_owned(),
             "flex-wrap" => rare.flex_wrap.as_str().to_owned(),
             "flex-grow" => fmt_num(rare.flex_grow),
@@ -180,7 +181,7 @@ impl StylePool {
                 if rare.column_count == 0 {
                     "auto".to_owned()
                 } else {
-                    rare.column_count.to_string()
+                    fmt_i32(i32::from(rare.column_count))
                 }
             }
             "column-width" => rare.column_width.map_or_else(|| "auto".to_owned(), fmt_px),
@@ -228,8 +229,8 @@ impl StylePool {
             "min-height" => fmt_lpa(self, rare.min_height),
             "min-width" => fmt_lpa(self, rare.min_width),
             "mix-blend-mode" => paint.mix_blend_mode.as_str().to_owned(),
-            "orphans" => rare.orphans.to_string(),
-            "widows" => rare.widows.to_string(),
+            "orphans" => fmt_i32(i32::from(rare.orphans)),
+            "widows" => fmt_i32(i32::from(rare.widows)),
             "overflow-wrap" => style.overflow_wrap.as_str().to_owned(),
             "right" => fmt_lpa(self, rare.inset[1]),
             "tab-size" => fmt_tab_size(rare.tab_size),
@@ -259,9 +260,53 @@ impl StylePool {
     }
 }
 
+fn push_num(out: &mut String, value: f32) {
+    crate::values::color::serialize::write_f32(out, canon_f32(value));
+}
+
+fn push_num_suffix(out: &mut String, value: f32, suffix: &str) {
+    push_num(out, value);
+    out.push_str(suffix);
+}
+
+fn fmt_num_suffix(value: f32, suffix: &str) -> String {
+    let mut out = String::new();
+    push_num_suffix(&mut out, value, suffix);
+    out
+}
+
+fn push_u32(out: &mut String, mut value: u32) {
+    if value == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 10];
+    let mut i = buf.len();
+    while value > 0 {
+        i -= 1;
+        buf[i] = b'0' + (value % 10) as u8;
+        value /= 10;
+    }
+    for &b in &buf[i..] {
+        out.push(b as char);
+    }
+}
+
+fn fmt_i32(value: i32) -> String {
+    let mut out = String::new();
+    push_i32(&mut out, value);
+    out
+}
+
+fn fmt_u32(value: u32) -> String {
+    let mut out = String::new();
+    push_u32(&mut out, value);
+    out
+}
+
 pub(crate) fn fmt_num(value: f32) -> String {
     let mut out = String::new();
-    crate::values::color::serialize::write_f32(&mut out, canon_f32(value));
+    push_num(&mut out, value);
     out
 }
 
@@ -271,26 +316,26 @@ pub(crate) fn push_color(color: Rgba8, out: &mut String) {
 
 pub(crate) fn write_calc(px: f32, pct: f32, out: &mut String) {
     if pct == 0.0 {
-        out.push_str(&format!("{}px", fmt_num(px)));
+        push_num_suffix(out, px, "px");
         return;
     }
     if px == 0.0 {
-        out.push_str(&format!("{}%", fmt_num(pct)));
+        push_num_suffix(out, pct, "%");
         return;
     }
     let op = if px < 0.0 { " -" } else { " +" };
-    out.push_str(&format!(
-        "calc({}%{} {}px)",
-        fmt_num(pct),
-        op,
-        fmt_num(px.abs())
-    ));
+    out.push_str("calc(");
+    push_num_suffix(out, pct, "%");
+    out.push_str(op);
+    out.push(' ');
+    push_num_suffix(out, px.abs(), "px");
+    out.push(')');
 }
 
 pub(crate) fn write_lp(value: LengthPct, out: &mut String) {
     match value {
-        LengthPct::Px(px) => out.push_str(&format!("{}px", fmt_num(px))),
-        LengthPct::Pct(pct) => out.push_str(&format!("{}%", fmt_num(pct))),
+        LengthPct::Px(px) => push_num_suffix(out, px, "px"),
+        LengthPct::Pct(pct) => push_num_suffix(out, pct, "%"),
         LengthPct::Calc { px, pct } => write_calc(px, pct, out),
         LengthPct::Expr(_) => out.push_str("0px"),
     }
@@ -345,7 +390,9 @@ fn write_calc_node_mode(node: &CalcNode, out: &mut String, sub_neg: bool) {
             out.push(')');
         }
         CalcNode::Scale { factor, child } => {
-            out.push_str(&format!("calc({} * ", fmt_num(*factor)));
+            out.push_str("calc(");
+            push_num(out, *factor);
+            out.push_str(" * ");
             match child.as_ref() {
                 CalcNode::Sum(items) => {
                     out.push('(');
@@ -364,7 +411,7 @@ fn write_calc_node_mode(node: &CalcNode, out: &mut String, sub_neg: bool) {
             }
             match anchor.side {
                 AnchorSide::Keyword(keyword) => out.push_str(keyword.as_str()),
-                AnchorSide::Percentage(pct) => out.push_str(&format!("{}%", fmt_num(pct))),
+                AnchorSide::Percentage(pct) => push_num_suffix(out, pct, "%"),
             }
             if let Some(fallback) = &anchor.fallback {
                 out.push_str(", ");
@@ -409,8 +456,8 @@ pub(crate) fn fmt_calc(node: &CalcNode) -> String {
 
 pub(crate) fn write_length(pool: &StylePool, value: LengthPct, out: &mut String) {
     match value {
-        LengthPct::Px(px) => out.push_str(&format!("{}px", fmt_num(px))),
-        LengthPct::Pct(pct) => out.push_str(&format!("{}%", fmt_num(pct))),
+        LengthPct::Px(px) => push_num_suffix(out, px, "px"),
+        LengthPct::Pct(pct) => push_num_suffix(out, pct, "%"),
         LengthPct::Calc { px, pct } => write_calc(px, pct, out),
         LengthPct::Expr(id) => write_calc_node(pool.calc_expr(id), out),
     }
@@ -430,7 +477,9 @@ fn fmt_font_style(style: FontStyle) -> String {
             if !style.is_explicit() && style.degrees() == 14.0 {
                 "oblique".to_owned()
             } else {
-                format!("oblique {}deg", fmt_num(style.degrees()))
+                let mut out = String::from("oblique ");
+                push_num_suffix(&mut out, style.degrees(), "deg");
+                out
             }
         }
     }
@@ -440,12 +489,14 @@ fn fmt_aspect_ratio(value: AspectRatio) -> String {
     match (value.auto, value.ratio) {
         (_, None) => "auto".to_owned(),
         (auto, Some((w, h))) => {
-            let ratio = format!("{} / {}", fmt_num(w), fmt_num(h));
+            let mut out = String::new();
             if auto {
-                format!("auto {ratio}")
-            } else {
-                ratio
+                out.push_str("auto ");
             }
+            push_num(&mut out, w);
+            out.push_str(" / ");
+            push_num(&mut out, h);
+            out
         }
     }
 }
@@ -461,7 +512,10 @@ fn fmt_border_spacing((x, y): (f32, f32)) -> String {
     if x == y {
         fmt_px(x)
     } else {
-        format!("{} {}", fmt_px(x), fmt_px(y))
+        let mut out = fmt_px(x);
+        out.push(' ');
+        out.push_str(&fmt_px(y));
+        out
     }
 }
 
@@ -484,7 +538,10 @@ fn fmt_corner(pool: &StylePool, corner: CornerRadius) -> String {
     if corner.x == corner.y {
         fmt_lp(pool, corner.x)
     } else {
-        format!("{} {}", fmt_lp(pool, corner.x), fmt_lp(pool, corner.y))
+        let mut out = fmt_lp(pool, corner.x);
+        out.push(' ');
+        out.push_str(&fmt_lp(pool, corner.y));
+        out
     }
 }
 
@@ -546,7 +603,16 @@ fn fmt_family_name(name: &str) -> String {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
         });
     if wide || !valid {
-        format!("\"{}\"", name.replace('\\', "\\\\").replace('"', "\\\""))
+        let mut out = String::with_capacity(name.len() + 2);
+        out.push('"');
+        for ch in name.chars() {
+            if ch == '\\' || ch == '"' {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        out.push('"');
+        out
     } else {
         name.to_owned()
     }
@@ -575,11 +641,26 @@ fn fmt_text_decoration_line(bits: u8) -> String {
 fn fmt_grid_line(line: &GridLine) -> String {
     match line {
         GridLine::Auto => "auto".to_owned(),
-        GridLine::Number(n) => n.to_string(),
-        GridLine::Span(n) => format!("span {n}"),
+        GridLine::Number(n) => fmt_i32(*n),
+        GridLine::Span(n) => {
+            let mut out = String::from("span ");
+            push_i32(&mut out, i32::from(*n));
+            out
+        }
         GridLine::Named(name, None) => name.clone(),
-        GridLine::Named(name, Some(n)) => format!("{n} {name}"),
-        GridLine::SpanNamed(n, name) => format!("span {n} {name}"),
+        GridLine::Named(name, Some(n)) => {
+            let mut out = fmt_i32(*n);
+            out.push(' ');
+            out.push_str(name);
+            out
+        }
+        GridLine::SpanNamed(n, name) => {
+            let mut out = String::from("span ");
+            push_i32(&mut out, i32::from(*n));
+            out.push(' ');
+            out.push_str(name);
+            out
+        }
     }
 }
 
@@ -589,17 +670,29 @@ fn fmt_breadth(b: &GridTrackBreadth) -> String {
         GridTrackBreadth::MinContent => "min-content".to_owned(),
         GridTrackBreadth::MaxContent => "max-content".to_owned(),
         GridTrackBreadth::Px(v) => fmt_px(*v),
-        GridTrackBreadth::Pct(v) => format!("{}%", fmt_num(*v)),
+        GridTrackBreadth::Pct(v) => fmt_num_suffix(*v, "%"),
         GridTrackBreadth::Calc(px, pct) => fmt_linear(*px, *pct),
-        GridTrackBreadth::Fr(v) => format!("{}fr", fmt_num(*v)),
+        GridTrackBreadth::Fr(v) => fmt_num_suffix(*v, "fr"),
     }
 }
 
 fn fmt_track(track: &TrackSize, pool: &StylePool) -> String {
     match track {
         TrackSize::Single(b) => fmt_breadth(b),
-        TrackSize::MinMax(a, b) => format!("minmax({}, {})", fmt_breadth(a), fmt_breadth(b)),
-        TrackSize::FitContent(lp) => format!("fit-content({})", fmt_lp(pool, *lp)),
+        TrackSize::MinMax(a, b) => {
+            let mut out = String::from("minmax(");
+            out.push_str(&fmt_breadth(a));
+            out.push_str(", ");
+            out.push_str(&fmt_breadth(b));
+            out.push(')');
+            out
+        }
+        TrackSize::FitContent(lp) => {
+            let mut out = String::from("fit-content(");
+            out.push_str(&fmt_lp(pool, *lp));
+            out.push(')');
+            out
+        }
     }
 }
 
@@ -613,7 +706,12 @@ fn fmt_track_items(items: &[TrackListItem], pool: &StylePool) -> String {
                 let unit: Vec<String> = sizes.iter().map(|s| fmt_track(s, pool)).collect();
                 let added = usize::from(*n).saturating_mul(unit.len());
                 if out.len().saturating_add(added) > MAX_GRID_TRACKS {
-                    out.push(format!("repeat({n}, {})", unit.join(" ")));
+                    let mut item = String::from("repeat(");
+                    push_i32(&mut item, i32::from(*n));
+                    item.push_str(", ");
+                    item.push_str(&unit.join(" "));
+                    item.push(')');
+                    out.push(item);
                     continue;
                 }
                 for _ in 0..*n {
@@ -627,7 +725,12 @@ fn fmt_track_items(items: &[TrackListItem], pool: &StylePool) -> String {
                     "auto-fit",
                 );
                 let inner: Vec<String> = sizes.iter().map(|s| fmt_track(s, pool)).collect();
-                out.push(format!("repeat({keyword}, {})", inner.join(" ")));
+                let mut item = String::from("repeat(");
+                item.push_str(keyword);
+                item.push_str(", ");
+                item.push_str(&inner.join(" "));
+                item.push(')');
+                out.push(item);
             }
         }
     }
@@ -671,7 +774,10 @@ fn fmt_grid_areas(areas: &[crate::computed::grid::GridTemplateArea]) -> String {
                 .map_or(".", |a| a.name.as_str());
             cells.push(name);
         }
-        rows.push(format!("\"{}\"", cells.join(" ")));
+        let mut row = String::from("\"");
+        row.push_str(&cells.join(" "));
+        row.push('"');
+        rows.push(row);
     }
     rows.join(" ")
 }
@@ -700,10 +806,17 @@ fn fmt_bg_image(image: &BgImage, current: Rgba8) -> String {
     match image {
         BgImage::None => "none".to_owned(),
         BgImage::Raw(r) => r.clone(),
-        BgImage::Url(url) => format!(
-            "url(\"{}\")",
-            url.replace('\\', "\\\\").replace('"', "\\\"")
-        ),
+        BgImage::Url(url) => {
+            let mut out = String::from("url(\"");
+            for ch in url.chars() {
+                if ch == '\\' || ch == '"' {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+            out.push_str("\")");
+            out
+        }
         BgImage::LinearGradient {
             dir,
             stops,
@@ -716,7 +829,12 @@ fn fmt_bg_image(image: &BgImage, current: Rgba8) -> String {
                 dir.write(&mut head);
             }
             write_head(&mut head, interp, stops);
-            format!("{prefix}({head}{})", fmt_stops(stops, current))
+            let mut out = String::from(prefix);
+            out.push('(');
+            out.push_str(&head);
+            out.push_str(&fmt_stops(stops, current));
+            out.push(')');
+            out
         }
         BgImage::RadialGradient {
             prelude,
@@ -727,7 +845,12 @@ fn fmt_bg_image(image: &BgImage, current: Rgba8) -> String {
             let prefix = pick_str(*repeating, "repeating-radial-gradient", "radial-gradient");
             let mut head = prelude.clone();
             write_head(&mut head, interp, stops);
-            format!("{prefix}({head}{})", fmt_stops(stops, current))
+            let mut out = String::from(prefix);
+            out.push('(');
+            out.push_str(&head);
+            out.push_str(&fmt_stops(stops, current));
+            out.push(')');
+            out
         }
         BgImage::ConicGradient {
             from_deg,
@@ -739,7 +862,8 @@ fn fmt_bg_image(image: &BgImage, current: Rgba8) -> String {
             let prefix = pick_str(*repeating, "repeating-conic-gradient", "conic-gradient");
             let mut head = String::new();
             if *from_deg != 0.0 {
-                head.push_str(&format!("from {}deg", fmt_num(*from_deg)));
+                head.push_str("from ");
+                push_num_suffix(&mut head, *from_deg, "deg");
             }
             if !pos.is_empty() {
                 if !head.is_empty() {
@@ -748,7 +872,12 @@ fn fmt_bg_image(image: &BgImage, current: Rgba8) -> String {
                 head.push_str(pos);
             }
             write_head(&mut head, interp, stops);
-            format!("{prefix}({head}{})", fmt_stops(stops, current))
+            let mut out = String::from(prefix);
+            out.push('(');
+            out.push_str(&head);
+            out.push_str(&fmt_stops(stops, current));
+            out.push(')');
+            out
         }
     }
 }
@@ -772,7 +901,7 @@ fn fmt_stop_pos(position: StopPos) -> String {
             write_lp(lp, &mut out);
             out
         }
-        StopPos::Angle(deg) => format!("{}deg", fmt_num(deg)),
+        StopPos::Angle(deg) => fmt_num_suffix(deg, "deg"),
     }
 }
 
@@ -798,13 +927,13 @@ fn fmt_stops(stops: &[GradientStop], current: Rgba8) -> String {
 }
 
 pub(crate) fn fmt_px(value: f32) -> String {
-    format!("{}px", fmt_num(value))
+    fmt_num_suffix(value, "px")
 }
 
 pub(crate) fn fmt_lp(pool: &StylePool, value: LengthPct) -> String {
     match value {
         LengthPct::Px(px) => fmt_px(px),
-        LengthPct::Pct(pct) => format!("{}%", fmt_num(pct)),
+        LengthPct::Pct(pct) => fmt_num_suffix(pct, "%"),
         LengthPct::Calc { px, pct } => fmt_linear(px, pct),
         LengthPct::Expr(id) => fmt_calc(pool.calc_expr(id)),
     }
@@ -814,22 +943,39 @@ pub(crate) fn fmt_lpa(pool: &StylePool, value: LengthPctAuto) -> String {
     match value {
         LengthPctAuto::Auto => "auto".to_owned(),
         LengthPctAuto::Px(px) => fmt_px(px),
-        LengthPctAuto::Pct(pct) => format!("{}%", fmt_num(pct)),
+        LengthPctAuto::Pct(pct) => fmt_num_suffix(pct, "%"),
         LengthPctAuto::Calc { px, pct } => fmt_linear(px, pct),
         LengthPctAuto::Expr(id) => fmt_calc(pool.calc_expr(id)),
         LengthPctAuto::MinContent => "min-content".to_owned(),
         LengthPctAuto::MaxContent => "max-content".to_owned(),
         LengthPctAuto::FitContent => "fit-content".to_owned(),
-        LengthPctAuto::FitContentLimit(lp) => format!("fit-content({})", fmt_lp(pool, lp)),
+        LengthPctAuto::FitContentLimit(lp) => {
+            let mut out = String::from("fit-content(");
+            out.push_str(&fmt_lp(pool, lp));
+            out.push(')');
+            out
+        }
         LengthPctAuto::Stretch => "stretch".to_owned(),
         LengthPctAuto::Content => "content".to_owned(),
+    }
+}
+
+fn push_rgb(out: &mut String, [r, g, b]: [u8; 3]) {
+    for (i, component) in [r, g, b].iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        push_i32(out, i32::from(*component));
     }
 }
 
 pub(crate) fn fmt_color(color: Rgba8) -> String {
     let [r, g, b, a] = color.0;
     if a == 255 {
-        return format!("rgb({r}, {g}, {b})");
+        let mut out = String::from("rgb(");
+        push_rgb(&mut out, [r, g, b]);
+        out.push(')');
+        return out;
     }
     let exact = f32::from(a) / 255.0;
     let two = (exact * 100.0).round() / 100.0;
@@ -838,7 +984,12 @@ pub(crate) fn fmt_color(color: Rgba8) -> String {
     } else {
         (exact * 1000.0).round() / 1000.0
     };
-    format!("rgba({r}, {g}, {b}, {})", fmt_num(alpha))
+    let mut out = String::from("rgba(");
+    push_rgb(&mut out, [r, g, b]);
+    out.push_str(", ");
+    push_num(&mut out, alpha);
+    out.push(')');
+    out
 }
 
 pub(crate) fn fmt_opt_color(color: Option<Rgba8>) -> String {
@@ -852,7 +1003,11 @@ pub(crate) fn fmt_text_wrap(style: &ComputedBox) -> String {
         (TextWrapMode::Wrap, TextWrapStyle::Auto) => "wrap".to_owned(),
         (TextWrapMode::Nowrap, TextWrapStyle::Auto) => "nowrap".to_owned(),
         (TextWrapMode::Wrap, _) => style_word.to_owned(),
-        (TextWrapMode::Nowrap, _) => format!("nowrap {style_word}"),
+        (TextWrapMode::Nowrap, _) => {
+            let mut out = String::from("nowrap ");
+            out.push_str(style_word);
+            out
+        }
     }
 }
 
@@ -861,7 +1016,7 @@ pub(crate) fn fmt_line_height(value: Option<f32>) -> String {
 }
 
 pub(crate) fn fmt_z_index(value: Option<i32>) -> String {
-    value.map_or_else(|| "auto".to_owned(), |z| z.to_string())
+    value.map_or_else(|| "auto".to_owned(), fmt_i32)
 }
 
 #[cfg(test)]
