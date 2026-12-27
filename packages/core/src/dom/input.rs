@@ -192,7 +192,10 @@ impl DomHandle {
         if changed {
             leave_field(&mut doc, before);
         }
-        let auto_changed = doc.layout.set_auto_focus(Some(node_id));
+        let auto_changed = {
+            let inner = &mut *doc;
+            inner.layout.set_auto_focus(&inner.dom, Some(node_id))
+        };
         if auto_changed {
             doc.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
         }
@@ -213,7 +216,10 @@ impl DomHandle {
         let had_focus = before.is_some();
         doc.clear_focus();
         leave_field(&mut doc, before);
-        let auto_changed = doc.layout.set_auto_focus(None);
+        let auto_changed = {
+            let inner = &mut *doc;
+            inner.layout.set_auto_focus(&inner.dom, None)
+        };
         if auto_changed {
             doc.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
         }

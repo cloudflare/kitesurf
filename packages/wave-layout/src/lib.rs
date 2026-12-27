@@ -167,6 +167,10 @@ pub struct LayoutEngine {
     auto_sizes: FxHashMap<NodeId, (f32, f32)>,
     /// `auto` elements kept laid out because they hold the focused element.
     auto_forced: FxHashSet<NodeId>,
+    /// Skipped `auto` elements whose children a geometry read materialized.
+    auto_materialized: FxHashSet<NodeId>,
+    /// Whether the boxes must be rebuilt for `auto_materialized`.
+    auto_boxes_dirty: bool,
     /// Whether `auto_skipped` differs from `auto_skipped_applied`.
     auto_pending: bool,
     /// Reusable buffer for `compute_auto_skipped`.
@@ -786,6 +790,14 @@ impl LayoutEngine {
         Self::default()
     }
 
+    /// Push the `auto` skip set to `doc` so Stylo leaves the offscreen subtrees unstyled.
+    /// Returns true when a subtree was unlocked and needs a style pass before its boxes are built.
+    pub fn sync_style_skips(&self, doc: &mut Document) -> bool {
+        doc.sync_style_skipped(&self.auto_skipped, |node| {
+            self.auto_skipped.contains(&node) && !self.auto_materialized.contains(&node)
+        })
+    }
+
     /// Rebuild boxes if needed and lay out `doc` into the owned [`FragmentTree`].
     pub fn layout_document(&mut self, doc: &Document, text: &mut TextContext) -> &FragmentTree {
         self.layout_pass(doc, text, false)
@@ -798,7 +810,17 @@ impl LayoutEngine {
         doc: &mut Document,
         text: &mut TextContext,
     ) -> &FragmentTree {
+        if self.sync_style_skips(doc) {
+            doc.resolve_unlocked_styles();
+        }
         let _ = self.layout_pass(doc, text, true);
+        // A pass can reveal another `auto` element; its subtree needs styles before the boxes
+        // that hold it are built.
+        if self.sync_style_skips(doc) {
+            doc.resolve_unlocked_styles();
+            self.auto_boxes_dirty = true;
+            let _ = self.layout_pass(doc, text, true);
+        }
         doc.clear_all_layout_dirty();
         doc.clear_replaced_texts();
         doc.clear_unstyled_change();
@@ -912,6 +934,10 @@ impl LayoutEngine {
                 return false;
             }
             self.auto_skipped.clear();
+            if !self.auto_materialized.is_empty() {
+                self.auto_materialized.clear();
+                self.auto_boxes_dirty = true;
+            }
             self.auto_pending = !self.auto_skipped_applied.is_empty();
             return true;
         }
@@ -923,6 +949,12 @@ impl LayoutEngine {
         }
         std::mem::swap(&mut self.auto_skipped, &mut next);
         self.auto_scratch = next;
+        let materialized = self.auto_materialized.len();
+        self.auto_materialized
+            .retain(|node| self.auto_skipped.contains(node));
+        if self.auto_materialized.len() != materialized {
+            self.auto_boxes_dirty = true;
+        }
         self.auto_pending = self.auto_skipped != self.auto_skipped_applied;
         true
     }
@@ -944,33 +976,57 @@ impl LayoutEngine {
         self.auto_skipped.contains(&node)
     }
 
+    /// Build and lay out the descendants of the offscreen `auto` boxes that hold `node`, so a
+    /// geometry read inside a skipped box matches the browser. The boxes stay skipped.
+    pub fn ensure_skipped_descendant_laid_out(
+        &mut self,
+        doc: &mut Document,
+        text: &mut TextContext,
+        node: NodeId,
+    ) -> bool {
+        if self.auto_skipped.is_empty() || !self.fragments.fragments_for_node(node).is_empty() {
+            return false;
+        }
+        let mut materialized = false;
+        let mut cur = doc.links(node).and_then(|links| links.parent);
+        let mut steps = 0usize;
+        while let Some(id) = cur {
+            steps += 1;
+            if steps > 512 {
+                break;
+            }
+            if self.auto_skipped.contains(&id) && self.auto_materialized.insert(id) {
+                materialized = true;
+            }
+            cur = doc.links(id).and_then(|links| links.parent);
+        }
+        if !materialized {
+            return false;
+        }
+        if self.sync_style_skips(doc) {
+            doc.resolve_unlocked_styles();
+        }
+        self.auto_boxes_dirty = true;
+        self.layout_pass(doc, text, true);
+        true
+    }
+
     /// Keep the `auto` elements around the focused `node` laid out while it holds focus.
-    pub fn set_auto_focus(&mut self, node: Option<NodeId>) -> bool {
+    /// The walk is over DOM ancestors, because a skipped `auto` box builds no child boxes.
+    pub fn set_auto_focus(&mut self, dom: &Document, node: Option<NodeId>) -> bool {
         let mut forced = FxHashSet::default();
         if let Some(node) = node {
-            let mut stack: Vec<BoxId> = self
-                .fragments
-                .fragments_for_node(node)
-                .iter()
-                .filter_map(|&frag| self.fragments.get(frag).map(|fragment| fragment.box_id))
-                .collect();
+            let mut cur = Some(node);
             let mut steps = 0usize;
-            while let Some(id) = stack.pop() {
+            while let Some(id) = cur {
                 steps += 1;
                 if steps > 512 {
                     break;
                 }
-                let Some(box_node) = self.boxes.get(id) else {
-                    continue;
-                };
-                if let Some(node_id) = box_node.node_id {
-                    if self.boxes.auto_nodes().contains(&node_id) {
-                        forced.insert(node_id);
-                    }
+                if self.boxes.auto_nodes().contains(&id) {
+                    forced.insert(id);
                 }
-                if let Some(parent) = box_node.parent {
-                    stack.push(parent);
-                }
+                cur = dom.links(id).and_then(|links| links.parent);
             }
         }
         if forced == self.auto_forced {
@@ -1067,6 +1123,7 @@ impl LayoutEngine {
         // their styles change in place, and layout reuses every cached subtree around them.
         let auto_clean = auto_changed
             && self.has_laid_out
+            && !self.auto_boxes_dirty
             && !quirks_changed
             && !style_epoch_changed
             && !font_generation_changed
@@ -1075,8 +1132,15 @@ impl LayoutEngine {
             && doc.child_changes().is_none()
             && !doc.damage().contains(Damage::CONSTRUCT_BOX)
             && !doc.damage().contains(Damage::COUNTERS);
-        let auto_in_place = auto_clean && self.boxes.root().is_some();
-        if auto_clean && self.boxes.root().is_none() && self.restyle_auto_islands(doc) {
+        // A box skipped when the boxes were built has no children, so leaving the skip set needs
+        // a rebuild; entering it can still restyle in place.
+        let auto_unskips = self.auto_unskips();
+        let auto_in_place = auto_clean && self.boxes.root().is_some() && !auto_unskips;
+        if auto_clean
+            && !auto_unskips
+            && self.boxes.root().is_none()
+            && self.restyle_auto_islands(doc)
+        {
             self.last_style_epoch = style_epoch;
             self.last_font_generation = font_generation;
             return &self.fragments;
@@ -1085,6 +1149,7 @@ impl LayoutEngine {
             || quirks_changed
             || !self.has_laid_out
             || style_epoch_changed
+            || self.auto_boxes_dirty
             || (auto_changed && !auto_in_place)
             || self.boxes.root().is_none();
         // New children ask for new boxes too, but it is known where those go. All other damage of
@@ -1325,10 +1390,16 @@ impl LayoutEngine {
             self.boxes = BoxTree::new();
             self.cache.clear();
         }
-        let new_boxes =
-            build_box_tree_with_skips(doc, Some(&text.fonts), &self.auto_skipped, &self.auto_sizes);
+        let new_boxes = build_box_tree_with_skips(
+            doc,
+            Some(&text.fonts),
+            &self.auto_skipped,
+            &self.auto_sizes,
+            &self.auto_materialized,
+        );
         self.auto_skipped_applied = self.auto_skipped.clone();
         self.auto_pending = false;
+        self.auto_boxes_dirty = false;
         if keep {
             self.keep_layouts(&new_boxes, prev_fragments);
         }
@@ -1364,6 +1435,15 @@ impl LayoutEngine {
             self.cache.invalidate_box(id);
         }
         true
+    }
+
+    /// True when an `auto` box skipped when the boxes were built is now unskipped, so its
+    /// children have to be built again.
+    fn auto_unskips(&self) -> bool {
+        self.auto_skipped_applied
+            .difference(&self.auto_skipped)
+            .next()
+            .is_some()
     }
 
     /// Give the `auto` boxes whose visibility flipped their new styles in place. Their cached

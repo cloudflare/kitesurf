@@ -121,10 +121,9 @@ impl DomHandle {
     /// or `undefined` if there is no layout to read.
     #[wasm_bindgen(js_name = "clientRects")]
     pub fn client_rects(&self, node_id: u32) -> Option<Vec<f32>> {
-        self.read_rects(|dom, doc| {
-            let node = dom.resolve_node_id(node_id);
-            node.map_or_else(Vec::new, |node| element_rects(doc, node))
-        })
+        let node = self.resolve_node_id(node_id);
+        self.materialize_skipped_ancestors(node);
+        self.read_rects(|_, doc| node.map_or_else(Vec::new, |node| element_rects(doc, node)))
     }
 
     /// `x, y, width, height` in document coordinates for each rect of `Range.getClientRects`,

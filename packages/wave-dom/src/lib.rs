@@ -640,6 +640,8 @@ pub(crate) struct RareDocumentData {
     pub freed_node_slots: Vec<u32>,
     /// Parsed selectors for `matches_selector` and `closest`, bounded to a few hundred entries.
     pub selector_cache: RefCell<FxHashMap<Arc<str>, SelectorList>>,
+    /// Offscreen `content-visibility: auto` containers whose descendants Stylo skips.
+    pub style_skipped: FxHashSet<NodeId>,
 }
 
 /// An element that just lost `text`, its only child. Other text in its place would leave the
@@ -725,6 +727,7 @@ impl Default for RareDocumentData {
             has_unplaced_change: false,
             freed_node_slots: Vec::new(),
             selector_cache: RefCell::new(FxHashMap::default()),
+            style_skipped: FxHashSet::default(),
         }
     }
 }
@@ -2421,6 +2424,98 @@ impl Document {
         self.propagate_descendant_flags(root, NODE_STYLE_DESCENDANT_DIRTY);
     }
 
+    /// Skip or unlock Stylo's styling of `node`'s descendants, for an offscreen
+    /// `content-visibility: auto` container. Unlocking marks the subtree style-dirty, so the next
+    /// style pass restyles only that subtree, and returns true when that pass is needed.
+    pub fn set_subtree_style_skipped(&mut self, node: NodeId, skipped: bool) -> bool {
+        let is_element = self
+            .links(node)
+            .is_some_and(|links| links.kind == NodeKind::Element);
+        if !is_element || self.is_subtree_style_skipped(node) == skipped {
+            return false;
+        }
+        if skipped {
+            self.rare_doc_mut().style_skipped.insert(node);
+            return false;
+        }
+        if let Some(rare) = self.rare_doc.as_deref_mut() {
+            rare.style_skipped.remove(&node);
+        }
+        self.mark_style_subtree_dirty(node);
+        true
+    }
+
+    /// Synchronize the style-skipped set against layout's `candidates` filtered by `should_skip`.
+    /// Any previously skipped node that leaves the set is unlocked and marked style-dirty so
+    /// `content-visibility: auto -> visible`, detachment, focus, or materialization never leaks.
+    pub fn sync_style_skipped(
+        &mut self,
+        candidates: &FxHashSet<NodeId>,
+        should_skip: impl Fn(NodeId) -> bool,
+    ) -> bool {
+        let mut unlocked_nodes: Vec<NodeId> = Vec::new();
+        if let Some(rare) = self.rare_doc.as_deref_mut() {
+            rare.style_skipped.retain(|&id| {
+                if should_skip(id) {
+                    true
+                } else {
+                    unlocked_nodes.push(id);
+                    false
+                }
+            });
+        }
+        let mut unlocked = false;
+        for id in unlocked_nodes {
+            if self
+                .links(id)
+                .is_some_and(|links| links.kind == NodeKind::Element)
+            {
+                self.mark_style_subtree_dirty(id);
+                unlocked = true;
+            }
+        }
+        for &id in candidates {
+            if should_skip(id) {
+                self.set_subtree_style_skipped(id, true);
+            }
+        }
+        unlocked
+    }
+
+    /// True when Stylo skips styling `node`'s descendants because it is offscreen.
+    #[inline]
+    pub fn is_subtree_style_skipped(&self, node: NodeId) -> bool {
+        self.rare_doc.as_deref().is_some_and(|rare| {
+            !rare.style_skipped.is_empty() && rare.style_skipped.contains(&node)
+        })
+    }
+
+    /// Unlock and style the skipped ancestors of `node` so an on-demand read such as
+    /// `getComputedStyle` sees real styles, then skip them again. Costs one ancestor walk.
+    pub fn ensure_subtree_styled(&mut self, node: NodeId) {
+        let mut skipped: Vec<NodeId> = Vec::new();
+        let mut cur = self.links(node).and_then(|links| links.parent);
+        while let Some(id) = cur {
+            if self.is_subtree_style_skipped(id) {
+                skipped.push(id);
+            }
+            cur = self.links(id).and_then(|links| links.parent);
+        }
+        if skipped.is_empty() {
+            return;
+        }
+        let mut needs_style = false;
+        for id in skipped.iter().copied() {
+            needs_style |= self.set_subtree_style_skipped(id, false);
+        }
+        if needs_style {
+            self.resolve_unlocked_styles();
+        }
+        for id in skipped {
+            self.set_subtree_style_skipped(id, true);
+        }
+    }
+
     /// A moved node arrives with descendants matched under its old ancestors, so `:dir()`,
     /// `:lang()` and descendant selectors need all of it matched again; new nodes always are.
     fn mark_inserted_dirty(&mut self, child: NodeId) {
@@ -2771,6 +2866,9 @@ impl Document {
                 continue;
             }
             let is_all_dirty = links.flags() & NODE_STYLE_SUBTREE_DIRTY != 0;
+            // An offscreen `content-visibility: auto` subtree keeps its dirty bits until it
+            // unlocks, and unlocking restyles all of it, so the walk stops at the container.
+            let style_skipped = self.is_subtree_style_skipped(id);
             if let Some(walked) = walked.as_mut() {
                 if walked.contains(&(id, true)) || !walked.insert((id, is_all_dirty)) {
                     if let Some(links) = self.links_mut(id) {
@@ -2793,13 +2891,15 @@ impl Document {
                 if links.kind == NodeKind::Element {
                     dirty.push(id);
                 }
-                self.mark_children_subtree_dirty(id, &mut stack);
+                if !style_skipped {
+                    self.mark_children_subtree_dirty(id, &mut stack);
+                }
                 continue;
             }
             if links.kind == NodeKind::Element && links.flags() & NODE_STYLE_DIRTY != 0 {
                 dirty.push(id);
             }
-            if links.flags() & NODE_STYLE_DESCENDANT_DIRTY != 0 {
+            if !style_skipped && links.flags() & NODE_STYLE_DESCENDANT_DIRTY != 0 {
                 self.push_dirty_children(id, bits, &mut stack);
             }
         }
@@ -7870,8 +7970,14 @@ impl Document {
         self.resolve_styles_at(0.0);
     }
 
-    /// Run Stylo 0.25 cascade and style resolution at timeline time `now`.
-    pub fn resolve_styles_at(&mut self, now: f64) {
+    /// Style the subtrees layout just unlocked from `content-visibility: auto`, leaving the
+    /// animation timeline where the last full style pass left it.
+    pub fn resolve_unlocked_styles(&mut self) {
+        self.prepare_style_pass();
+        stylo_bridge::resolve_unlocked_styles(self);
+    }
+
+    fn prepare_style_pass(&mut self) {
         self.settle_child_lists();
         self.settle_style_elements();
         self.flush_dirty_controls();
@@ -7886,6 +7992,11 @@ impl Document {
             self.rebuild_dirty_shadow_styles();
             flat_tree::assign_all_dirty_slots(self);
         }
+    }
+
+    /// Run Stylo 0.25 cascade and style resolution at timeline time `now`.
+    pub fn resolve_styles_at(&mut self, now: f64) {
+        self.prepare_style_pass();
         let mut animated_nodes: Vec<(NodeId, Option<ServoArc<style::properties::ComputedValues>>)> =
             self.active_animation_nodes()
                 .into_iter()
@@ -8912,6 +9023,7 @@ impl Document {
                         rare.invalid_controls.remove(&node);
                         rare.linked_stylesheet_urls.remove(&node);
                         rare.enabled_links.remove(&node);
+                        rare.style_skipped.remove(&node);
                         rare.marker_styles.remove(&node);
                         if rare.focus_node == Some(node) {
                             rare.focus_node = None;

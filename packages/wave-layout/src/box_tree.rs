@@ -520,6 +520,8 @@ pub struct BoxTree {
     auto_nodes: FxHashSet<NodeId>,
     /// The `auto` elements whose contents the current box styles skip.
     auto_skipped: FxHashSet<NodeId>,
+    /// The skipped `auto` elements whose children a geometry read materialized.
+    auto_materialized: FxHashSet<NodeId>,
     /// Last rendered content size of the `auto` elements that were rendered.
     auto_sizes: FxHashMap<NodeId, (f32, f32)>,
     counters: splice::CounterUse,
@@ -609,6 +611,20 @@ impl BoxTree {
     #[inline]
     pub(crate) fn skips_auto(&self, node: NodeId) -> bool {
         self.auto_skipped.contains(&node)
+    }
+
+    /// Set the skipped `auto` elements whose children a geometry read materialized.
+    #[inline]
+    pub(crate) fn set_auto_materialized(&mut self, materialized: FxHashSet<NodeId>) {
+        self.auto_materialized = materialized;
+    }
+
+    /// Whether the box of `node` builds no children because it skips its contents off screen.
+    /// A box whose descendants a geometry read measured keeps its children, and still skips its
+    /// contents for paint, hit testing and `innerText`.
+    #[inline]
+    pub(crate) fn skips_auto_children(&self, node: NodeId) -> bool {
+        self.auto_skipped.contains(&node) && !self.auto_materialized.contains(&node)
     }
 
     /// The last rendered content size of an `auto` element.

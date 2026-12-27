@@ -111,7 +111,12 @@ impl LayoutEngine {
         damage.remove(Damage::PAINT);
         let is_current = self.fragments.root().is_some()
             && self.laid_out_with.as_ref() == Some(&self.inputs(doc, text));
-        if !damage.is_empty() || !is_current || doc.has_unstyled_change() {
+        if !damage.is_empty()
+            || !is_current
+            || doc.has_unstyled_change()
+            || self.auto_pending
+            || self.auto_boxes_dirty
+        {
             return false;
         }
         let fades = faded.iter().filter(|&&node| !is_hidden(doc, node));

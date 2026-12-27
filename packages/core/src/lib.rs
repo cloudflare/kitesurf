@@ -1415,6 +1415,22 @@ impl DomHandle {
         }
     }
 
+    /// Lay out the descendants of the offscreen `content-visibility: auto` boxes that hold
+    /// `internal`, so a geometry read inside a skipped box matches the browser.
+    pub(crate) fn materialize_skipped_ancestors(&self, internal: Option<NodeId>) {
+        let Some(node) = internal else {
+            return;
+        };
+        self.ensure_layout();
+        let Ok(mut doc) = self.doc.try_borrow_mut() else {
+            return;
+        };
+        let crate::wave_doc::WaveDoc {
+            dom, layout, text, ..
+        } = &mut *doc;
+        layout.ensure_skipped_descendant_laid_out(dom, text, node);
+    }
+
     fn ensure_layout(&self) {
         self.flush_resolve(Flush::All);
     }

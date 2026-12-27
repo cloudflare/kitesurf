@@ -637,3 +637,42 @@ fn default_summary_line_adds_the_details_label() {
     assert!(total_width > 0.0, "default summary line has text runs");
     assert_ne!(marker_box, label_box);
 }
+
+#[test]
+fn toggling_offscreen_auto_to_visible_styles_and_lays_out_descendants() {
+    let dom = laid_out(
+        "<!DOCTYPE html><style>body{margin:0}         #spacer{height:5000px}         #box{content-visibility:auto;contain-intrinsic-size:auto 40px}         .tall{height:90px}</style>         <div id=spacer></div>         <div id=box><div id=child class=tall></div></div>",
+    );
+    assert_rect(&dom, "#box", [0.0, 5000.0, 800.0, 40.0]);
+    let box_id = query_selector_id(&dom, "#box");
+    assert!(dom.set_attribute(box_id, "style", "content-visibility:visible"));
+    dom.flush_styles();
+    dom.resolve_layout();
+    assert_rect(&dom, "#box", [0.0, 5000.0, 800.0, 90.0]);
+    assert_rect(&dom, "#child", [0.0, 5000.0, 800.0, 90.0]);
+}
+
+#[test]
+fn focusing_an_auto_container_directly_lays_it_out() {
+    let dom = laid_out(
+        "<!DOCTYPE html><style>body{margin:0}         #spacer{height:5000px}         #box{content-visibility:auto;contain-intrinsic-size:auto 40px}         #child{height:110px}</style>         <div id=spacer></div>         <div id=box tabindex=0><div id=child></div></div>",
+    );
+    assert_rect(&dom, "#box", [0.0, 5000.0, 800.0, 40.0]);
+    let box_id = query_selector_id(&dom, "#box");
+    assert!(dom.set_focus(box_id));
+    dom.resolve_layout();
+    assert_rect(&dom, "#box", [0.0, 5000.0, 800.0, 110.0]);
+}
+
+#[test]
+fn restyle_after_geometry_read_updates_materialized_descendant() {
+    let dom = laid_out(
+        "<!DOCTYPE html><style>body{margin:0}         #spacer{height:5000px}         #box{content-visibility:auto;contain-intrinsic-size:auto 40px}         #child{height:60px}         body.big #child{height:130px}</style>         <div id=spacer></div>         <div id=box><div id=child></div></div>",
+    );
+    assert_rect(&dom, "#child", [0.0, 5000.0, 800.0, 60.0]);
+    let body = query_selector_id(&dom, "body");
+    assert!(dom.set_attribute(body, "class", "big"));
+    dom.flush_styles();
+    dom.resolve_layout();
+    assert_rect(&dom, "#child", [0.0, 5000.0, 800.0, 130.0]);
+}

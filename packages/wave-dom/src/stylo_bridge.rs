@@ -1684,6 +1684,10 @@ impl<'doc> TElement for WaveNode<'doc> {
         F: FnMut(Self),
     {
         let doc = self.doc();
+        // An offscreen `content-visibility: auto` container keeps its children unstyled.
+        if doc.is_subtree_style_skipped(self.id) {
+            return;
+        }
         if !QUERY_TEMPLATE_CONTENTS.with(|flag| flag.get())
             && !QUERY_LIGHT_TREE.with(|flag| flag.get())
             && !doc.has_shadow_roots()
@@ -2588,8 +2592,18 @@ pub fn resolve_styles(doc: &mut Document) {
 }
 
 /// Resolve computed styles at `now`, the timeline time for animations.
-#[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub fn resolve_styles_at(doc: &mut Document, now: f64) {
+    resolve_styles_inner(doc, now, true);
+}
+
+/// Resolve the styles of subtrees that layout just unlocked, leaving the animation timeline at the
+/// time of the last full pass. The next pass at the real time advances their animations.
+pub fn resolve_unlocked_styles(doc: &mut Document) {
+    resolve_styles_inner(doc, 0.0, false);
+}
+
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
+fn resolve_styles_inner(doc: &mut Document, now: f64, advance_animations: bool) {
     crate::init_style_prefs();
     let _thread_guard = ThreadStateGuard::enter_layout();
     let _auto_dir_guard = AutoDirCacheGuard::enter();
@@ -2616,7 +2630,7 @@ pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     let animation_only =
         prior_damage.is_empty() && !preserve_damage && !full_restyle && !had_dirty_styles;
     let sets = doc.animations().sets.clone();
-    {
+    if advance_animations {
         let mut sets = sets.write();
         for (key, set) in sets.iter_mut() {
             let raw = key.node.id();

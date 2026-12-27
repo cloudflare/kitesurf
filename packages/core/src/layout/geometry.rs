@@ -1313,8 +1313,8 @@ impl DomHandle {
         if self.layout_mode.get() == LayoutMode::Off {
             return rect_to_js(&Rect::ZERO);
         }
-        self.ensure_layout();
         let internal_id = self.resolve_node_id(node_id);
+        self.materialize_skipped_ancestors(internal_id);
         let mut doc = match self.doc.try_borrow_mut() {
             Ok(doc) => doc,
             Err(_) => return Ok(JsValue::NULL),
@@ -1338,8 +1338,8 @@ impl DomHandle {
         if self.layout_mode.get() == LayoutMode::Off {
             return rects_to_js(&[]);
         }
-        self.ensure_layout();
         let internal_id = self.resolve_node_id(node_id);
+        self.materialize_skipped_ancestors(internal_id);
         let mut doc = match self.doc.try_borrow_mut() {
             Ok(doc) => doc,
             Err(_) => return Ok(JsValue::NULL),
@@ -1359,12 +1359,12 @@ impl DomHandle {
         if self.layout_mode.get() == LayoutMode::Off {
             return Vec::new();
         }
-        if resolve {
-            self.ensure_layout();
-        }
         let Some(internal_id) = self.resolve_node_id(node_id) else {
             return Vec::new();
         };
+        if resolve {
+            self.materialize_skipped_ancestors(Some(internal_id));
+        }
         let Ok(doc) = self.doc.try_borrow() else {
             return Vec::new();
         };
@@ -1570,8 +1570,9 @@ impl DomHandle {
     /// [`offset_metrics`](Self::offset_metrics) without the JS serialization, which host tests
     /// cannot build.
     pub(crate) fn offset_metrics_for(&self, node_id: u32) -> Option<OffsetMetrics> {
+        let internal_id = self.resolve_node_id(node_id)?;
+        self.materialize_skipped_ancestors(Some(internal_id));
         with_layout_doc(self, |this, doc| {
-            let internal_id = this.resolve_node_id(node_id)?;
             ensure_node_inline_shaped(doc, internal_id);
             this.offset_metrics_inner(doc, internal_id)
         })

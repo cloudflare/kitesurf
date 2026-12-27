@@ -70,21 +70,30 @@ pub fn build_box_tree(doc: &Document) -> BoxTree {
 /// Build a CSS box tree using `fonts` for form control intrinsic sizes.
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub fn build_box_tree_with_fonts(doc: &Document, fonts: Option<&FontRegistry>) -> BoxTree {
-    build_box_tree_with_skips(doc, fonts, &FxHashSet::default(), &FxHashMap::default())
+    build_box_tree_with_skips(
+        doc,
+        fonts,
+        &FxHashSet::default(),
+        &FxHashMap::default(),
+        &FxHashSet::default(),
+    )
 }
 
-/// Build a CSS box tree, skipping the contents of the `auto` elements in `auto_skipped`.
+/// Build a CSS box tree, skipping the contents of the `auto` elements in `auto_skipped`. The
+/// elements in `auto_materialized` keep their children, which a geometry read measured.
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub fn build_box_tree_with_skips(
     doc: &Document,
     fonts: Option<&FontRegistry>,
     auto_skipped: &FxHashSet<NodeId>,
     auto_sizes: &FxHashMap<NodeId, (f32, f32)>,
+    auto_materialized: &FxHashSet<NodeId>,
 ) -> BoxTree {
     #[cfg(test)]
     TREE_BUILDS.with(|count| count.set(count.get() + 1));
     let mut tree = BoxTree::new();
     tree.set_auto_skipped(auto_skipped.clone());
+    tree.set_auto_materialized(auto_materialized.clone());
     tree.set_auto_sizes(auto_sizes.clone());
     let root_style = tree.push_style(BoxStyle {
         display: DisplayMode::Block,
@@ -372,6 +381,11 @@ impl Builder<'_> {
 
     #[inline(never)]
     fn build_children(&mut self, node: NodeId, style: StyleId, kind: BoxKind) {
+        // An offscreen `content-visibility: auto` container builds no child boxes; layout reads
+        // its remembered size until it scrolls into the band or a geometry read measures it.
+        if self.tree.skips_auto_children(node) {
+            return;
+        }
         let doc = self.doc;
         let el = doc.element(node);
         if el.is_some_and(shows_no_children) {
@@ -891,7 +905,7 @@ impl Builder<'_> {
     /// or a non-replaced, non-OOF `display: inline` element, so layout can read the DOM
     /// directly without materializing throwaway inline/text `BoxNode`s.
     fn is_pure_inline_dom_subtree(&mut self, node: NodeId, depth: usize) -> bool {
-        if depth > 24 || is_closed_details(self.doc, node) {
+        if depth > 24 || is_closed_details(self.doc, node) || self.tree.skips_auto_children(node) {
             return false;
         }
         let mut ok = true;
@@ -1719,7 +1733,7 @@ impl Builder<'_> {
 
     #[inline(never)]
     fn push_pseudo(&mut self, node: NodeId, pseudo: PseudoElement) {
-        if self.is_math_container(node) {
+        if self.is_math_container(node) || self.tree.skips_auto_children(node) {
             return;
         }
         let Some(style) = self.pseudo_style(node, pseudo) else {
@@ -3472,6 +3486,16 @@ pub fn sync_dirty_styles(tree: &mut BoxTree, doc: &Document) -> Option<Vec<BoxId
                 // Each piece of a split element has its own edges, and edges decide which pieces
                 // and lines exist at all.
                 if tree.is_split_inline(nid) {
+                    return None;
+                }
+                if tree.skips_auto_children(nid)
+                    && doc
+                        .with_computed_style(nid, |cv| {
+                            *cv.get_content_visibility()
+                                != style::values::computed::ContentVisibility::Auto
+                        })
+                        .unwrap_or(true)
+                {
                     return None;
                 }
                 if let Some(sid) = computed_style_id(tree, doc, nid) {

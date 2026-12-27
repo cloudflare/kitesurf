@@ -15,6 +15,7 @@ use ::style::values::computed::{
 };
 use ::style::values::specified::box_::{Display, DisplayInside, DisplayOutside};
 use serde::Serialize;
+use std::cell::{Ref, RefCell};
 use std::fmt::Write as _;
 use wasm_bindgen::prelude::*;
 use wave_dom::flat_tree;
@@ -28,6 +29,18 @@ use crate::style::cssom::{cssom_property_name, guarded};
 use crate::wave_doc::WaveDoc;
 use style_traits::ToCss as _;
 use crate::{DomHandle, LayoutMode};
+
+/// Borrow the document for a computed style read, first unlocking an offscreen
+/// `content-visibility: auto` subtree that holds `node` so the read sees real styles.
+fn borrow_for_read(doc: &RefCell<WaveDoc>, node: Option<NodeId>) -> Option<Ref<'_, WaveDoc>> {
+    let Some(node) = node else {
+        return doc.try_borrow().ok();
+    };
+    if let Ok(mut inner) = doc.try_borrow_mut() {
+        inner.ensure_subtree_styled(node);
+    }
+    doc.try_borrow().ok()
+}
 
 /// The style traversal culls `display: none` subtrees, so their elements store no styles;
 /// `getComputedStyle` still reports them, resolved on demand and not stored.
@@ -701,7 +714,7 @@ impl DomHandle {
         }
         self.ensure_layout();
         let internal_id = self.resolve_node_id(node_id);
-        let doc = self.doc.try_borrow().ok()?;
+        let doc = borrow_for_read(&self.doc, internal_id)?;
         let normalized = pseudo.trim().trim_start_matches(':').to_ascii_lowercase();
         let result = guarded(|| {
             let Some(node) = internal_id else {
@@ -782,7 +795,7 @@ impl DomHandle {
         }
         self.ensure_layout();
         let internal_id = self.resolve_node_id(node_id);
-        let doc = self.doc.try_borrow().ok()?;
+        let doc = borrow_for_read(&self.doc, internal_id)?;
         let result = guarded(|| {
             let Some(node) = internal_id else {
                 return Vec::new();
@@ -884,7 +897,7 @@ impl DomHandle {
         }
         self.ensure_style();
         let internal_id = self.resolve_node_id(node_id)?;
-        let doc = self.doc.try_borrow().ok()?;
+        let doc = borrow_for_read(&self.doc, Some(internal_id))?;
         guarded(|| {
             let styles = element_styles(&doc, internal_id)?;
             let atom = ::stylo_atoms::Atom::from(name);
@@ -927,7 +940,7 @@ impl DomHandle {
             // Used values: lay out and resolve exactly as the bulk computedStyle does.
             self.ensure_layout();
             let internal_id = self.resolve_node_id(node_id)?;
-            let doc = self.doc.try_borrow().ok()?;
+            let doc = borrow_for_read(&self.doc, Some(internal_id))?;
             return guarded(|| {
                 let styles = element_styles(&doc, internal_id)?;
                 let cx = LonghandContext::new(&doc, internal_id, &styles);
@@ -939,7 +952,7 @@ impl DomHandle {
         }
         self.ensure_style();
         let internal_id = self.resolve_node_id(node_id)?;
-        let doc = self.doc.try_borrow().ok()?;
+        let doc = borrow_for_read(&self.doc, Some(internal_id))?;
         guarded(|| {
             let styles = element_styles(&doc, internal_id)?;
             resolved_value(&styles, id)

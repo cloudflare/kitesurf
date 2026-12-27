@@ -459,10 +459,10 @@ impl DomHandle {
     /// getBoundingClientRect's rect as `(x, y, width, height)`, with no
     /// catch_unwind, so a panic in the geometry fails the test.
     pub fn test_bounding_rect(&self, node_id: u32) -> (f32, f32, f32, f32) {
-        self.ensure_layout();
         let Some(node_id) = self.resolve_node_id(node_id) else {
             return (0.0, 0.0, 0.0, 0.0);
         };
+        self.materialize_skipped_ancestors(Some(node_id));
         let doc = self.doc.borrow();
         let rect = bounding_rect_for_node(&doc, node_id);
         (rect.x, rect.y, rect.width, rect.height)
@@ -662,10 +662,10 @@ impl DomHandle {
     }
 
     pub fn test_get_inline_aware_rect(&self, node_id: u32) -> (f32, f32, f32, f32) {
-        self.ensure_layout();
         let Some(node_id) = self.resolve_node_id(node_id) else {
             return (0.0, 0.0, 0.0, 0.0);
         };
+        self.materialize_skipped_ancestors(Some(node_id));
         let doc = match self.doc.try_borrow() {
             Ok(doc) => doc,
             Err(_) => return (0.0, 0.0, 0.0, 0.0),
@@ -686,10 +686,10 @@ impl DomHandle {
     }
 
     pub fn test_client_rects(&self, node_id: u32) -> Vec<(f32, f32, f32, f32)> {
-        self.ensure_layout();
         let Some(node_id) = self.resolve_node_id(node_id) else {
             return Vec::new();
         };
+        self.materialize_skipped_ancestors(Some(node_id));
         let doc = match self.doc.try_borrow() {
             Ok(doc) => doc,
             Err(_) => return Vec::new(),
