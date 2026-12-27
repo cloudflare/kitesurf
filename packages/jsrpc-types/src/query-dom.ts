@@ -431,7 +431,7 @@ export interface QueryDomMethods {
   };
   pumpTasks: {
     // An idle pump may arm a paintDirty notification after this sequence.
-    args: { armWakeAfterSeq?: number; frameIntervalMs?: number };
+    args: { armWakeAfterSeq?: number; frameIntervalMs?: number; nowMs?: number };
     result: {
       seq?: number;
       animating?: boolean;

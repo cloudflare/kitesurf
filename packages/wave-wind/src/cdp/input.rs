@@ -344,26 +344,79 @@ fn field_value(page: &WavePage, node: NodeId, tag: &str) -> Option<String> {
     }
 }
 
-fn collect_form_entries(page: &WavePage, form: NodeId) -> Vec<(String, String)> {
+pub(crate) fn collect_form_entries(page: &WavePage, form: NodeId) -> Vec<(String, String)> {
     let mut entries = Vec::new();
-    for tag in ["input", "textarea", "select"] {
-        let nodes = page.get_elements_by_tag_name(form, tag);
-        for node in nodes {
-            if page.has_attribute(node, &LocalName::from("disabled")) {
-                continue;
-            }
-            let Some(name) = attr_text(page, node, "name") else {
-                continue;
-            };
-            if name.is_empty() {
-                continue;
-            }
-            if let Some(value) = field_value(page, node, tag) {
-                entries.push((name, value));
-            }
+    for node in page.get_elements_by_tag_name(form, "*") {
+        let tag = local_name_string(page, node);
+        if !matches!(tag.as_str(), "input" | "textarea" | "select") {
+            continue;
+        }
+        if page.has_attribute(node, &LocalName::from("disabled")) {
+            continue;
+        }
+        let Some(name) = attr_text(page, node, "name") else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(value) = field_value(page, node, &tag) {
+            entries.push((name, value));
         }
     }
     entries
+}
+
+pub(crate) fn form_encoding(page: &WavePage, form: NodeId) -> &'static encoding_rs::Encoding {
+    if let Some(charset) = attr_text(page, form, "accept-charset") {
+        for token in charset.split_ascii_whitespace() {
+            if let Some(enc) = encoding_rs::Encoding::for_label(token.as_bytes()) {
+                return enc.output_encoding();
+            }
+        }
+    }
+    crate::web_apis::encoding::current_document_encoding().output_encoding()
+}
+
+fn normalize_line_breaks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                out.push_str("\r\n");
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+            }
+            '\n' => out.push_str("\r\n"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+pub(crate) fn encode_urlencoded_with_encoding(
+    entries: &[(String, String)],
+    enc: &'static encoding_rs::Encoding,
+) -> String {
+    entries
+        .iter()
+        .map(|(key, value)| {
+            let k = crate::web_apis::encoding::encode_with_encoding_and_percent(
+                &normalize_line_breaks(key),
+                enc,
+                true,
+            );
+            let v = crate::web_apis::encoding::encode_with_encoding_and_percent(
+                &normalize_line_breaks(value),
+                enc,
+                true,
+            );
+            format!("{k}={v}")
+        })
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 fn form_urlencode(text: &str) -> String {
@@ -437,6 +490,7 @@ fn build_form_submission(
         return NavOutcome::default();
     };
     let entries = collect_form_entries(page, form);
+    let enc = form_encoding(page, form);
     if method == "post" {
         let enctype = form_attr_text(page, form, submitter, "formenctype", "enctype")
             .unwrap_or_default()
@@ -451,7 +505,7 @@ fn build_form_submission(
             ..Default::default()
         };
     }
-    let query = encode_urlencoded(&entries);
+    let query = encode_urlencoded_with_encoding(&entries, enc);
     if query.is_empty() {
         url.set_query(None);
     } else {

@@ -19,6 +19,7 @@ pub mod state;
 pub mod strings;
 pub mod traits;
 pub mod web_apis;
+pub mod webgl;
 
 #[cfg(target_arch = "wasm32")]
 mod small_alloc;
@@ -587,6 +588,7 @@ impl WaveWindEngine {
             cssom::install(&mut realm.vm, &mut host);
             observers::install(&mut realm.vm, &mut host);
             web_apis::install(&mut realm.vm, &mut host);
+            webgl::install_webgl(&mut realm.vm, &mut host);
             install_js_overrides(&mut realm.vm, &mut host);
             idl::apply_webidl_metadata(&mut realm.vm, &mut host);
         }
@@ -648,6 +650,8 @@ impl WaveWindEngine {
             s.pending_links = Vec::new();
             s.pending_script_loads = Vec::new();
             s.pending_style_loads = Vec::new();
+            s.pending_image_loads = Vec::new();
+            s.dispatched_image_loads = Default::default();
             s.pending_style_hrefs = Vec::new();
             s.handled_style_nodes = Default::default();
             s.same_doc_navigations = Vec::new();
@@ -656,6 +660,7 @@ impl WaveWindEngine {
             s.workers = Default::default();
             s.worker_events = Vec::new();
             s.document_reopened = false;
+            s.deferred_dom_ready = false;
             s.observers = Default::default();
             s.resources.begin_page();
             s.errors = Vec::new();
@@ -664,6 +669,8 @@ impl WaveWindEngine {
         }
         crate::cdp::mutations::clear_mutations();
         crate::dom_bindings::canvas2d::clear_all_canvases();
+        crate::webgl::clear_all_contexts();
+        LAST_RECORDED_SCENE.with(|cell| *cell.borrow_mut() = Vec::new());
     }
 
     /// Navigates to `url_str` with `html`, loads external `<link rel="stylesheet">` and `<script>`
@@ -770,52 +777,11 @@ impl WaveWindEngine {
             }
             let _ = self.dispatch_pending_links(&mut host);
 
-            // Transition readyState -> interactive -> dispatch DOMContentLoaded.
-            self.state.borrow_mut().ready_state = "interactive";
-            self.dispatch_doc_event("DOMContentLoaded", &mut host);
-            let _ = self.dispatch_pending_links(&mut host);
-            let _ = web_apis::drain_timers_and_microtasks(
-                &mut self.realm.vm,
-                &mut host,
-                256,
-                false,
-                web_apis::MAX_TIMER_ADVANCE_MS,
-            );
-
-            // Transition readyState -> complete -> dispatch window load.
-            self.state.borrow_mut().ready_state = "complete";
-            self.install_body_window_handlers(&mut host);
-            self.dispatch_window_event("load", &mut host);
-            let _ = self.dispatch_pending_links(&mut host);
-
-            // Drain bounded load tasks/rAF/MessageChannel (React scheduler, Vue nextTick, etc.).
-            for _ in 0..8 {
-                let mut ran_links = self.dispatch_pending_links(&mut host);
-                let ran = web_apis::drain_timers_and_microtasks(
-                    &mut self.realm.vm,
-                    &mut host,
-                    64,
-                    true,
-                    100.0,
-                )
-                .unwrap_or(0);
-                ran_links += self.dispatch_pending_links(&mut host);
-                // Execute any scripts dynamically appended by async tasks.
-                let dynamic_scripts: Vec<NodeId> = {
-                    let mut s = self.state.borrow_mut();
-                    std::mem::take(&mut s.pending_scripts)
-                };
-                let mut ran_scripts = 0;
-                for snode in dynamic_scripts {
-                    if self.execute_script_node(snode, &mut host) {
-                        scripts_executed += 1;
-                        ran_scripts += 1;
-                    }
-                }
-                let pending_scripts = !self.state.borrow().pending_scripts.is_empty();
-                if ran == 0 && ran_links == 0 && ran_scripts == 0 && !pending_scripts {
-                    break;
-                }
+            let has_deferred_scripts = !self.state.borrow().pending_script_loads.is_empty();
+            if has_deferred_scripts {
+                self.state.borrow_mut().deferred_dom_ready = true;
+            } else {
+                scripts_executed += self.finish_dom_ready(&mut host);
             }
         } else {
             self.state.borrow_mut().ready_state = "complete";
@@ -1017,6 +983,78 @@ impl WaveWindEngine {
         s.page.get_elements_by_tag_name(root, "script")
     }
 
+    pub(crate) fn finish_dom_ready(&mut self, host: &mut WaveWindHost) -> usize {
+        let mut scripts_executed = 0usize;
+        // Transition readyState -> interactive -> dispatch DOMContentLoaded.
+        self.state.borrow_mut().ready_state = "interactive";
+        self.dispatch_doc_event("DOMContentLoaded", host);
+        let _ = self.dispatch_pending_links(host);
+        let _ = web_apis::drain_timers_and_microtasks(
+            &mut self.realm.vm,
+            host,
+            256,
+            false,
+            web_apis::MAX_TIMER_ADVANCE_MS,
+        );
+
+        // Transition readyState -> complete -> dispatch window load.
+        self.state.borrow_mut().ready_state = "complete";
+        self.install_body_window_handlers(host);
+        self.dispatch_window_event("load", host);
+        let _ = self.dispatch_pending_links(host);
+
+        // Drain bounded load tasks/rAF/MessageChannel (React scheduler, Vue nextTick, etc.).
+        for _ in 0..8 {
+            let mut ran_links = self.dispatch_pending_links(host);
+            let ran =
+                web_apis::drain_timers_and_microtasks(&mut self.realm.vm, host, 64, true, 100.0)
+                    .unwrap_or(0);
+            ran_links += self.dispatch_pending_links(host);
+            let dynamic_scripts: Vec<NodeId> = {
+                let mut s = self.state.borrow_mut();
+                std::mem::take(&mut s.pending_scripts)
+            };
+            let mut ran_scripts = 0;
+            for snode in dynamic_scripts {
+                if self.execute_script_node(snode, host) {
+                    scripts_executed += 1;
+                    ran_scripts += 1;
+                }
+            }
+            let pending_scripts = !self.state.borrow().pending_scripts.is_empty();
+            if ran == 0 && ran_links == 0 && ran_scripts == 0 && !pending_scripts {
+                break;
+            }
+        }
+        scripts_executed
+    }
+
+    fn queue_async_script_load(&self, node: NodeId, src_url: &str, is_module: bool) -> bool {
+        let mut s = self.state.borrow_mut();
+        if !s.async_fetch_enabled {
+            return false;
+        }
+        let resolved = state::resolve_against(s.page.doc.base_url(), src_url.trim());
+        if resolved.is_empty() {
+            return false;
+        }
+        if s.pending_script_loads
+            .iter()
+            .any(|load| load.node_raw == node.raw())
+        {
+            return true;
+        }
+        let id = s.next_resource_load_id + 1;
+        s.next_resource_load_id = id;
+        s.pending_script_loads.push(state::PendingResourceLoad {
+            id,
+            node_raw: node.raw(),
+            url: resolved,
+            is_module,
+        });
+        true
+    }
+
     fn execute_script_node(&mut self, node: NodeId, host: &mut WaveWindHost) -> bool {
         let (script_type, src, inline_code) = {
             let s = self.state.borrow();
@@ -1074,6 +1112,13 @@ impl WaveWindEngine {
                         return false;
                     }
                 },
+                None => {
+                    if self.queue_async_script_load(node, &src_url, script_type == "module") {
+                        return false;
+                    }
+                    self.dispatch_node_event(node, "error", host);
+                    return false;
+                }
                 _ => {
                     self.dispatch_node_event(node, "error", host);
                     return false;
@@ -1244,6 +1289,7 @@ thread_local! {
     static WASM_ENGINE: RefCell<Option<WaveWindEngine>> = const { RefCell::new(None) };
     static WASM_LAST_RESULT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     static WASM_PARSE_STREAM: RefCell<Option<PendingParse>> = const { RefCell::new(None) };
+    static LAST_RECORDED_SCENE: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 const IFRAME_TAG: &[u8] = b"<iframe";
@@ -1357,6 +1403,12 @@ fn store_last_result(mut bytes: Vec<u8>) {
         }
         *slot = bytes;
     });
+}
+
+/// Keeps a recorded KSC0 frame outside the JSON result so `ww_take_last_scene` can hand it back
+/// as raw bytes without base64 encoding.
+pub(crate) fn store_last_scene(bytes: Vec<u8>) {
+    LAST_RECORDED_SCENE.with(|cell| *cell.borrow_mut() = bytes);
 }
 
 #[unsafe(no_mangle)]
@@ -1643,6 +1695,17 @@ pub extern "C" fn ww_render_ksc0() -> usize {
         store_last_result(bytes);
         len
     })
+}
+
+/// Hands back the scene stored by `cdp_record_scene` when called with `binary: true`.
+#[cfg(target_arch = "wasm32")]
+#[unsafe(no_mangle)]
+pub extern "C" fn ww_take_last_scene() -> usize {
+    drop_large_last_result();
+    let bytes = LAST_RECORDED_SCENE.with(|cell| std::mem::take(&mut *cell.borrow_mut()));
+    let len = bytes.len();
+    store_last_result(bytes);
+    len
 }
 
 /// # Safety

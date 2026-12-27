@@ -35,8 +35,8 @@ use crate::paint::scene_decode::{
     DecodedMaskMode, DecodedPaint, DecodedPathEl, DecodedTransform, SceneVisitor,
 };
 use crate::paint::scene_record::{
-    font_data_key, FONT_DATA_REF_ASSET, FONT_DATA_REF_BLOB, IMAGE_REF_HINT_BYTES,
-    RBI_RESOURCE_KIND_FONT_DATA, RBI_RESOURCE_KIND_IMAGE,
+    font_data_key, FONT_DATA_REF_ASSET, FONT_DATA_REF_BLOB, IMAGE_FORMAT_QOI, IMAGE_FORMAT_QUAD2X2,
+    IMAGE_REF_HINT_BYTES, RBI_RESOURCE_KIND_FONT_DATA, RBI_RESOURCE_KIND_IMAGE,
 };
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use crate::paint::scene_record::{fx_hash_u64, MAX_PATTERN_DEPTH};
@@ -317,6 +317,16 @@ impl ResourceStore {
                     }
                     continue;
                 }
+                // `hash` covers the decoded pixels and the header dims, so a cached decode
+                // that still covers this mip target already holds this body's output.
+                if self
+                    .images
+                    .get(&hash)
+                    .is_some_and(|img| decode_covers(img, w, h, hint))
+                {
+                    self.pending_images.remove(&hash);
+                    continue;
+                }
                 if let Some(img) = decode_image_payload(w, h, format, hint, body.into()) {
                     self.insert_image(hash, img);
                     self.broken_images.remove(&hash);
@@ -489,7 +499,7 @@ pub(crate) fn missing_resources(store: &ResourceStore, scene_bytes: &[u8]) -> Ve
         }
     }
     for (hash, res) in &resources.by_hash {
-        if res.format == 0 {
+        if matches!(res.format, 0 | IMAGE_FORMAT_QOI | IMAGE_FORMAT_QUAD2X2) {
             continue;
         }
         match store.images.get(hash) {
@@ -568,39 +578,214 @@ fn mip_dims(header_w: u32, header_h: u32, hint_w: u32, hint_h: u32, ceiling: u32
 
 const DECODE_SRC_RGBA_BUDGET: u64 = 128 * 1024 * 1024;
 
-fn decoded_size_ok(w: u32, h: u32) -> bool {
-    (w as u128) * (h as u128) * 4 <= DECODE_SRC_RGBA_BUDGET as u128
+pub(crate) fn decoded_size_ok(w: u32, h: u32) -> bool {
+    (w as u64) * (h as u64) <= DECODE_SRC_RGBA_BUDGET / 4
 }
 
-pub(crate) fn decode_image_payload(
+// Standard QOI tags. The low six bits carry the payload; the top two select the tag.
+// QOI_OP_INDEX is 0x00, so an index chunk is just the slot byte.
+const QOI_OP_DIFF: u8 = 0x40;
+const QOI_OP_LUMA: u8 = 0x80;
+const QOI_OP_RGB: u8 = 0xfe;
+const QOI_OP_RGBA: u8 = 0xff;
+const QOI_TAG_MASK: u8 = 0xc0;
+const QOI_PAYLOAD_MASK: u8 = 0x3f;
+const QOI_HEADER_BYTES: usize = 14;
+const QOI_END_MARKER_BYTES: usize = 8;
+
+/// True when `bytes` starts with a QOI header for exactly `w`x`h` pixels.
+pub(crate) fn qoi_header_matches(bytes: &[u8], w: u32, h: u32) -> bool {
+    let Some((header, rest)) = bytes.split_first_chunk::<QOI_HEADER_BYTES>() else {
+        return false;
+    };
+    rest.len() >= QOI_END_MARKER_BYTES
+        && header.starts_with(b"qoif")
+        && u32::from_be_bytes([header[4], header[5], header[6], header[7]]) == w
+        && u32::from_be_bytes([header[8], header[9], header[10], header[11]]) == h
+}
+
+/// Decodes a QOI payload into RGBA8, rejecting anything that is not exactly `w`x`h` pixels.
+/// Every read is bounds-checked, so truncated or corrupt streams return `None` without panicking.
+#[inline(never)]
+pub(crate) fn decode_qoi_rgba(bytes: &[u8], expected_w: u32, expected_h: u32) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    decode_qoi_rgba_into(bytes, expected_w, expected_h, &mut out)?;
+    Some(out)
+}
+
+/// Decodes a QOI payload directly into `out`, reusing its allocation, and returns whether every
+/// decoded pixel is fully opaque (`alpha == 255`). Returns `None` on invalid or corrupt streams.
+#[inline(never)]
+fn decode_qoi_rgba_into(
+    bytes: &[u8],
+    expected_w: u32,
+    expected_h: u32,
+    out: &mut Vec<u8>,
+) -> Option<bool> {
+    let (header, rest) = bytes.split_first_chunk::<QOI_HEADER_BYTES>()?;
+    let (body, marker) = rest.split_last_chunk::<QOI_END_MARKER_BYTES>()?;
+    if !header.starts_with(b"qoif")
+        || u32::from_be_bytes([header[4], header[5], header[6], header[7]]) != expected_w
+        || u32::from_be_bytes([header[8], header[9], header[10], header[11]]) != expected_h
+    {
+        return None;
+    }
+    let channels = header[12];
+    if !matches!(channels, 3 | 4) || marker != &[0, 0, 0, 0, 0, 0, 0, 1] {
+        return None;
+    }
+    let px_u64 = expected_w as u64 * expected_h as u64;
+    if px_u64 > DECODE_SRC_RGBA_BUDGET / 4 {
+        return None;
+    }
+    let px_count = px_u64 as usize;
+    let out_len = px_count * 4;
+    out.clear();
+    out.reserve(out_len);
+    let mut dst = out.spare_capacity_mut()[..out_len].as_chunks_mut::<4>().0;
+    let mut index = [0u32; 64];
+    let mut px = 0xff00_0000u32;
+    let mut all_opaque = true;
+    let mut body = body;
+    while !dst.is_empty() {
+        let (&b1, tail) = body.split_first()?;
+        body = tail;
+        let mut count = 1usize;
+        let mut is_run = false;
+        match b1 {
+            QOI_OP_RGB => {
+                let (rgb, tail) = body.split_first_chunk::<3>()?;
+                body = tail;
+                px = (px & 0xff00_0000)
+                    | rgb[0] as u32
+                    | (rgb[1] as u32) << 8
+                    | (rgb[2] as u32) << 16;
+            }
+            QOI_OP_RGBA => {
+                if channels != 4 {
+                    return None;
+                }
+                let (rgba, tail) = body.split_first_chunk::<4>()?;
+                body = tail;
+                px = u32::from_le_bytes(*rgba);
+                all_opaque &= (px >> 24) == 0xff;
+            }
+            _ => match b1 & QOI_TAG_MASK {
+                0 => {
+                    px = index[((b1 & QOI_PAYLOAD_MASK) as usize) & 63];
+                    all_opaque &= (px >> 24) == 0xff;
+                }
+                QOI_OP_DIFF => {
+                    let dr = ((b1 >> 4) & 0x03).wrapping_sub(2);
+                    let dg = ((b1 >> 2) & 0x03).wrapping_sub(2);
+                    let db = (b1 & 0x03).wrapping_sub(2);
+                    let r = (px as u8).wrapping_add(dr);
+                    let g = ((px >> 8) as u8).wrapping_add(dg);
+                    let b = ((px >> 16) as u8).wrapping_add(db);
+                    px = (px & 0xff00_0000) | r as u32 | (g as u32) << 8 | (b as u32) << 16;
+                }
+                QOI_OP_LUMA => {
+                    let dg = (b1 & QOI_PAYLOAD_MASK).wrapping_sub(32);
+                    let (&b2, tail) = body.split_first()?;
+                    body = tail;
+                    let r = (px as u8)
+                        .wrapping_add(dg)
+                        .wrapping_add((b2 >> 4).wrapping_sub(8));
+                    let g = ((px >> 8) as u8).wrapping_add(dg);
+                    let b = ((px >> 16) as u8)
+                        .wrapping_add(dg)
+                        .wrapping_add((b2 & 0x0f).wrapping_sub(8));
+                    px = (px & 0xff00_0000) | r as u32 | (g as u32) << 8 | (b as u32) << 16;
+                }
+                _ => {
+                    count = (b1 & QOI_PAYLOAD_MASK) as usize + 1;
+                    is_run = true;
+                }
+            },
+        }
+        // Only the very first pixel can introduce `px` on a run; later runs repeat an indexed px.
+        if !is_run || dst.len() == px_count {
+            let r = px & 0xff;
+            let g = (px >> 8) & 0xff;
+            let b = (px >> 16) & 0xff;
+            let a = px >> 24;
+            index[((r * 3 + g * 5 + b * 7 + a * 11) as usize) & 63] = px;
+        }
+        let bytes = px.to_le_bytes();
+        let uninit_px = [
+            core::mem::MaybeUninit::new(bytes[0]),
+            core::mem::MaybeUninit::new(bytes[1]),
+            core::mem::MaybeUninit::new(bytes[2]),
+            core::mem::MaybeUninit::new(bytes[3]),
+        ];
+        if count == 1 {
+            let (slot, tail) = dst.split_first_mut()?;
+            *slot = uninit_px;
+            dst = tail;
+        } else {
+            let take = count.min(dst.len());
+            let (head, tail) = dst.split_at_mut_checked(take)?;
+            dst = tail;
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            {
+                use core::arch::wasm32::{i32x4_splat, v128_store};
+                let chunks = take / 4;
+                let (bulk, rest) = head.split_at_mut_checked(chunks * 4)?;
+                let ptr = bulk.as_mut_ptr().cast::<u8>();
+                let slot = px;
+                let mut i = 0usize;
+                while i < chunks {
+                    // SAFETY: reading a local u32 value.
+                    let p = unsafe { core::ptr::read_volatile(&slot) };
+                    let v = i32x4_splat(p as i32);
+                    // SAFETY: i < chunks, so offset i*16 + 16 <= bulk byte len.
+                    unsafe { v128_store(ptr.add(i * 16).cast(), v) };
+                    i += 1;
+                }
+                rest.fill(uninit_px);
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            {
+                for slot in head {
+                    *slot = uninit_px;
+                }
+            }
+        }
+    }
+    // SAFETY: the loop runs until `dst` is empty, initializing every byte in `0..out_len`.
+    unsafe {
+        out.set_len(out_len);
+    }
+    Some(all_opaque)
+}
+
+/// Decodes the heavyweight encoded formats off the QOI/raw dispatch path so their
+/// large shadow frame and unwind tables do not sit on every replay image decode.
+#[cold]
+#[inline(never)]
+fn decode_encoded_image_payload(
     w: u32,
     h: u32,
     format: u8,
     hint: (u32, u32),
-    bytes: Cow<'_, [u8]>,
-) -> Option<ImageData> {
-    let (rgba, out_w, out_h): (Vec<u8>, u32, u32) = match format {
-        0 => {
-            if bytes.len() != (w as usize) * (h as usize) * 4 {
-                return None;
-            }
-            (bytes.into_owned(), w, h)
-        }
+    bytes: &[u8],
+) -> Option<(Vec<u8>, u32, u32)> {
+    match format {
         1 => {
             if !decoded_size_ok(w, h) {
                 return None;
             }
             let decoded =
-                image::load_from_memory_with_format(&bytes, image::ImageFormat::WebP).ok()?;
+                image::load_from_memory_with_format(bytes, image::ImageFormat::WebP).ok()?;
             let rgba = decoded.to_rgba8();
             if rgba.width() != w || rgba.height() != h {
                 return None;
             }
-            (rgba.into_raw(), w, h)
+            Some((rgba.into_raw(), w, h))
         }
         2 => {
             {
-                let mut reader = image::ImageReader::new(Cursor::new(bytes.as_ref()));
+                let mut reader = image::ImageReader::new(Cursor::new(bytes));
                 match reader.with_guessed_format() {
                     Ok(r) => reader = r,
                     Err(e) => {
@@ -629,7 +814,7 @@ pub(crate) fn decode_image_payload(
                     }
                 }
             }
-            let decoded = image::load_from_memory(&bytes).ok()?;
+            let decoded = image::load_from_memory(bytes).ok()?;
             let (tw, th) = mip_dims(
                 decoded.width(),
                 decoded.height(),
@@ -644,9 +829,30 @@ pub(crate) fn decode_image_payload(
                 decoded
             };
             let (dw, dh) = (scaled.width(), scaled.height());
-            (scaled.into_rgba8().into_raw(), dw, dh)
+            Some((scaled.into_rgba8().into_raw(), dw, dh))
         }
-        _ => return None,
+        _ => None,
+    }
+}
+
+#[inline(never)]
+pub(crate) fn decode_image_payload(
+    w: u32,
+    h: u32,
+    format: u8,
+    hint: (u32, u32),
+    bytes: Cow<'_, [u8]>,
+) -> Option<ImageData> {
+    let (rgba, out_w, out_h): (Vec<u8>, u32, u32) = match format {
+        0 => {
+            if bytes.len() != (w as usize) * (h as usize) * 4 {
+                return None;
+            }
+            (bytes.into_owned(), w, h)
+        }
+        IMAGE_FORMAT_QOI => (decode_qoi_rgba(&bytes, w, h)?, w, h),
+        IMAGE_FORMAT_QUAD2X2 => (super::quad2x2::decode_rgba(&bytes, w, h)?, w, h),
+        _ => decode_encoded_image_payload(w, h, format, hint, &bytes)?,
     };
     Some(ImageData {
         data: Blob::from(rgba),
@@ -659,7 +865,7 @@ pub(crate) fn decode_image_payload(
 
 /// Retained RGBA bytes an inline image will need, without decoding its pixels.
 fn inline_rgba_len(w: u32, h: u32, format: u8, bytes: &[u8]) -> Option<usize> {
-    if !matches!(format, 0 | 1) {
+    if !matches!(format, 0 | 1 | IMAGE_FORMAT_QOI | IMAGE_FORMAT_QUAD2X2) {
         return None;
     }
     if format == 1 {
@@ -669,6 +875,12 @@ fn inline_rgba_len(w: u32, h: u32, format: u8, bytes: &[u8]) -> Option<usize> {
         if dims != (w, h) {
             return None;
         }
+    }
+    if format == IMAGE_FORMAT_QOI && !qoi_header_matches(bytes, w, h) {
+        return None;
+    }
+    if format == IMAGE_FORMAT_QUAD2X2 && !super::quad2x2::header_matches(bytes, w, h) {
+        return None;
     }
     let len = usize::try_from(w)
         .ok()?
@@ -914,10 +1126,14 @@ fn decode_inline_image_entries<'a>(
 fn decode_inline_images_borrowed(
     resources: &scene_decode::BorrowedResources<'_>,
     cache: Option<&mut InlineImageCache>,
+    skip_hash: Option<u64>,
 ) -> (HashMap<u64, ImageData>, HashMap<u64, Color>) {
     let mut keys: Vec<u64> = resources.by_hash.keys().copied().collect();
     keys.sort_unstable();
     let entries = keys.into_iter().filter_map(|hash| {
+        if skip_hash == Some(hash) {
+            return None;
+        }
         let res = resources.by_hash.get(&hash)?;
         if res.kind != ResourceKind::Image || res.data.is_empty() {
             return None;
@@ -1005,7 +1221,17 @@ impl<'a> ReplayContext<'a> {
         resources: &scene_decode::BorrowedResources<'_>,
         inline_cache: Option<&mut InlineImageCache>,
     ) -> Self {
-        let (inline_images, inline_solid) = decode_inline_images_borrowed(resources, inline_cache);
+        Self::new_skipping_image(store, resources, inline_cache, None)
+    }
+
+    fn new_skipping_image(
+        store: &'a ResourceStore,
+        resources: &scene_decode::BorrowedResources<'_>,
+        inline_cache: Option<&mut InlineImageCache>,
+        skip_hash: Option<u64>,
+    ) -> Self {
+        let (inline_images, inline_solid) =
+            decode_inline_images_borrowed(resources, inline_cache, skip_hash);
         let mut fonts_by_id = HashMap::new();
         for (font_id, meta) in &resources.font_meta {
             fonts_by_id.insert(
@@ -2676,17 +2902,1039 @@ fn raster_dimensions(header: &scene_decode::SceneHeader) -> (u32, u32) {
     (header.viewport_w.clamp(1, MAX_DIM), h.clamp(1, MAX_DIM))
 }
 
+/// Copies `rgba` into `out` in one pass if every pixel has alpha == 255.
+/// On false, `out` may hold partial scratch bytes that the caller overwrites.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn copy_if_all_opaque(rgba: &[u8], out: &mut Vec<u8>) -> bool {
+    let (blocks, tail) = rgba.as_chunks::<32>();
+    out.resize(rgba.len(), 0);
+    let (dst_blocks, dst_tail) = out.as_chunks_mut::<32>();
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{
+            i32x4_all_true, i32x4_eq, u32x4_splat, v128_and, v128_load, v128_store,
+        };
+        let a_mask = u32x4_splat(0xFF00_0000);
+        for (src, dst) in blocks.iter().zip(dst_blocks.iter_mut()) {
+            // SAFETY: `src` and `dst` are 32-byte arrays; unaligned v128 ops are valid.
+            let v0 = unsafe { v128_load(src.as_ptr().cast()) };
+            // SAFETY: `src.as_ptr().add(16)` points at 16 readable bytes.
+            let v1 = unsafe { v128_load(src.as_ptr().add(16).cast()) };
+            if !i32x4_all_true(i32x4_eq(v128_and(v128_and(v0, v1), a_mask), a_mask)) {
+                return false;
+            }
+            // SAFETY: `dst` has 32 writable bytes.
+            unsafe {
+                v128_store(dst.as_mut_ptr().cast(), v0);
+                v128_store(dst.as_mut_ptr().add(16).cast(), v1);
+            }
+        }
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        const A_MASK_U64: u64 = 0xFF00_0000_FF00_0000;
+        for (src, dst) in blocks.iter().zip(dst_blocks.iter_mut()) {
+            let ws = src.as_chunks::<8>().0;
+            let combined = u64::from_le_bytes(ws[0])
+                & u64::from_le_bytes(ws[1])
+                & u64::from_le_bytes(ws[2])
+                & u64::from_le_bytes(ws[3]);
+            if (combined & A_MASK_U64) != A_MASK_U64 {
+                return false;
+            }
+            dst.copy_from_slice(src);
+        }
+    }
+    if !tail.chunks_exact(4).all(|px| px[3] == 255) {
+        return false;
+    }
+    dst_tail.copy_from_slice(tail);
+    true
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+struct FullViewportImageProbe {
+    w: f32,
+    h: f32,
+    clip_depth: u32,
+    post_depth: u32,
+    draw_ops: u32,
+    image_draw_op: u32,
+    image_hash: Option<u64>,
+    image_scale_translate: Option<[f32; 4]>,
+    image_rect: Option<[f32; 4]>,
+    overlay_bbox: Option<[f32; 4]>,
+    overlay_uses_image: bool,
+    bail: bool,
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+impl FullViewportImageProbe {
+    fn pure_translation(t: DecodedTransform) -> Option<(f32, f32)> {
+        let c = t.0;
+        if c[0] == 1.0 && c[1] == 0.0 && c[2] == 0.0 && c[3] == 1.0 {
+            Some((c[4], c[5]))
+        } else {
+            None
+        }
+    }
+
+    fn axis_aligned_scale_translate(t: DecodedTransform) -> Option<(f32, f32, f32, f32)> {
+        let [a, b, c, d, e, f] = t.0;
+        if b == 0.0
+            && c == 0.0
+            && a > 0.0
+            && d > 0.0
+            && a.is_finite()
+            && d.is_finite()
+            && e.is_finite()
+            && f.is_finite()
+        {
+            Some((a, d, e, f))
+        } else {
+            None
+        }
+    }
+
+    fn covers_viewport(&self, rect: [f32; 4], tx: f32, ty: f32) -> bool {
+        rect[0] + tx <= 0.0
+            && rect[1] + ty <= 0.0
+            && rect[2] + tx >= self.w
+            && rect[3] + ty >= self.h
+    }
+
+    fn covers_viewport_scaled(&self, rect: [f32; 4], sx: f32, sy: f32, tx: f32, ty: f32) -> bool {
+        rect[0] * sx + tx <= 0.5
+            && rect[1] * sy + ty <= 0.5
+            && rect[2] * sx + tx >= self.w - 0.5
+            && rect[3] * sy + ty >= self.h - 0.5
+    }
+
+    fn expand_point(&mut self, x: f32, y: f32) {
+        if !x.is_finite() || !y.is_finite() {
+            self.bail = true;
+            return;
+        }
+        self.overlay_bbox = Some(match self.overlay_bbox {
+            Some([x0, y0, x1, y1]) => [x0.min(x), y0.min(y), x1.max(x), y1.max(y)],
+            None => [x, y, x, y],
+        });
+    }
+
+    fn expand_rect(&mut self, t: DecodedTransform, r: [f32; 4], pad: f32) {
+        let [a, b, c, d, e, f] = t.0;
+        let corners = [
+            (r[0] - pad, r[1] - pad),
+            (r[2] + pad, r[1] - pad),
+            (r[0] - pad, r[3] + pad),
+            (r[2] + pad, r[3] + pad),
+        ];
+        for (x, y) in corners {
+            self.expand_point(a * x + c * y + e, b * x + d * y + f);
+        }
+    }
+
+    fn expand_path(&mut self, t: DecodedTransform, els: &[DecodedPathEl], pad: f32) {
+        let mut r = [
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        let mut any = false;
+        let mut add = |x: f32, y: f32| {
+            any = true;
+            r[0] = r[0].min(x);
+            r[1] = r[1].min(y);
+            r[2] = r[2].max(x);
+            r[3] = r[3].max(y);
+        };
+        for el in els {
+            match *el {
+                DecodedPathEl::Move { x, y } | DecodedPathEl::Line { x, y } => add(x, y),
+                DecodedPathEl::Quad { cx, cy, x, y } => {
+                    add(cx, cy);
+                    add(x, y);
+                }
+                DecodedPathEl::Curve {
+                    c1x,
+                    c1y,
+                    c2x,
+                    c2y,
+                    x,
+                    y,
+                } => {
+                    add(c1x, c1y);
+                    add(c2x, c2y);
+                    add(x, y);
+                }
+                DecodedPathEl::Close => {}
+            }
+        }
+        if any {
+            self.expand_rect(t, r, pad);
+        }
+    }
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+impl SceneVisitor for FullViewportImageProbe {
+    fn on_push_layer(
+        &mut self,
+        blend_mix: u8,
+        blend_compose: u8,
+        _: f32,
+        _: DecodedTransform,
+        _: &[DecodedPathEl],
+    ) {
+        if self.image_hash.is_some() && blend_mix == 0 && blend_compose == 3 {
+            self.post_depth += 1;
+        } else {
+            self.bail = true;
+        }
+    }
+
+    fn on_push_clip_layer(&mut self, _: DecodedTransform, _: &[DecodedPathEl]) {
+        if self.image_hash.is_some() {
+            self.post_depth += 1;
+        } else {
+            self.bail = true;
+        }
+    }
+
+    fn on_push_clip_rect(&mut self, transform: DecodedTransform, rect: [f32; 4]) {
+        if self.bail {
+            return;
+        }
+        if self.image_hash.is_some() {
+            self.post_depth += 1;
+            return;
+        }
+        let Some((tx, ty)) = Self::pure_translation(transform) else {
+            self.bail = true;
+            return;
+        };
+        if self.covers_viewport(rect, tx, ty) {
+            self.clip_depth += 1;
+        } else {
+            self.bail = true;
+        }
+    }
+
+    fn on_push_mask_layer(&mut self, _: DecodedMaskMode, _: DecodedTransform, _: &[DecodedPathEl]) {
+        self.bail = true;
+    }
+
+    fn on_layer_filter(&mut self, _: &[scene_decode::DecodedFilterEffect]) {
+        self.bail = true;
+    }
+
+    fn on_backdrop_filter(&mut self, _: &[scene_decode::DecodedFilterEffect]) {
+        self.bail = true;
+    }
+
+    fn on_pop_layer(&mut self) {
+        if self.post_depth > 0 {
+            self.post_depth -= 1;
+        } else if self.clip_depth > 0 {
+            self.clip_depth -= 1;
+        } else {
+            self.bail = true;
+        }
+    }
+
+    fn on_fill(
+        &mut self,
+        _: DecodedFillRule,
+        transform: DecodedTransform,
+        _: Option<DecodedTransform>,
+        paint: DecodedPaint,
+        path: &[DecodedPathEl],
+    ) {
+        self.draw_ops += 1;
+        if self.image_hash.is_some() {
+            if matches!(paint, DecodedPaint::Image { .. }) {
+                self.overlay_uses_image = true;
+            }
+            self.expand_path(transform, path, 0.0);
+        } else {
+            self.bail = true;
+        }
+    }
+
+    fn on_fill_rect(
+        &mut self,
+        _: DecodedFillRule,
+        transform: DecodedTransform,
+        brush_transform: Option<DecodedTransform>,
+        paint: DecodedPaint,
+        rect: [f32; 4],
+    ) {
+        self.draw_ops += 1;
+        if self.bail {
+            return;
+        }
+        if self.image_hash.is_some() {
+            if matches!(paint, DecodedPaint::Image { .. }) {
+                self.overlay_uses_image = true;
+            }
+            self.expand_rect(transform, rect, 0.0);
+            return;
+        }
+        match paint {
+            DecodedPaint::Solid { .. } => {}
+            DecodedPaint::Image { content_hash } => {
+                let Some((sx, sy, tx, ty)) = Self::axis_aligned_scale_translate(transform) else {
+                    self.bail = true;
+                    return;
+                };
+                let (bx, by) = match brush_transform {
+                    None => (0.0, 0.0),
+                    Some(bt) => match Self::pure_translation(bt) {
+                        Some(xy) => xy,
+                        None => {
+                            self.bail = true;
+                            return;
+                        }
+                    },
+                };
+                if tx + bx == 0.0
+                    && ty + by == 0.0
+                    && self.covers_viewport_scaled(rect, sx, sy, tx, ty)
+                {
+                    self.image_hash = Some(content_hash);
+                    self.image_draw_op = self.draw_ops;
+                    self.image_scale_translate = Some([sx, sy, tx, ty]);
+                    self.image_rect = Some(rect);
+                } else {
+                    self.bail = true;
+                }
+            }
+            _ => self.bail = true,
+        }
+    }
+
+    fn on_stroke(
+        &mut self,
+        width: f32,
+        _: f32,
+        _: DecodedCap,
+        _: DecodedJoin,
+        _: f32,
+        _: &[f32],
+        transform: DecodedTransform,
+        _: Option<DecodedTransform>,
+        paint: DecodedPaint,
+        path: &[DecodedPathEl],
+    ) {
+        self.draw_ops += 1;
+        if self.image_hash.is_some() {
+            if matches!(paint, DecodedPaint::Image { .. }) {
+                self.overlay_uses_image = true;
+            }
+            self.expand_path(transform, path, width.abs() + 2.0);
+        } else {
+            self.bail = true;
+        }
+    }
+
+    fn on_glyph_run(
+        &mut self,
+        _: u32,
+        font_size: f32,
+        _: &[i16],
+        transform: DecodedTransform,
+        paint: DecodedPaint,
+        glyphs: &[(u32, f32, f32)],
+    ) {
+        self.draw_ops += 1;
+        if self.image_hash.is_none() {
+            self.bail = true;
+            return;
+        }
+        if matches!(paint, DecodedPaint::Image { .. }) {
+            self.overlay_uses_image = true;
+        }
+        if glyphs.is_empty() {
+            return;
+        }
+        let mut r = [
+            f32::INFINITY,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NEG_INFINITY,
+        ];
+        for &(_, gx, gy) in glyphs {
+            r[0] = r[0].min(gx);
+            r[1] = r[1].min(gy);
+            r[2] = r[2].max(gx);
+            r[3] = r[3].max(gy);
+        }
+        self.expand_rect(transform, r, font_size.abs() * 2.0 + 4.0);
+    }
+
+    fn on_text_run(
+        &mut self,
+        _: u32,
+        font_size: f32,
+        _: &[i16],
+        transform: DecodedTransform,
+        _: (u8, u8, u8, u8),
+        start_x_q3: i16,
+        start_y_q3: i16,
+        text_utf8: &[u8],
+        _: &[(u16, i8)],
+        _: u8,
+    ) {
+        self.draw_ops += 1;
+        if self.image_hash.is_none() {
+            self.bail = true;
+            return;
+        }
+        let sx = f32::from(start_x_q3) / 8.0;
+        let sy = f32::from(start_y_q3) / 8.0;
+        let span = (text_utf8.len() as f32) * font_size.abs() + font_size.abs() * 2.0;
+        self.expand_rect(
+            transform,
+            [
+                sx,
+                sy - font_size.abs() * 1.5,
+                sx + span,
+                sy + font_size.abs(),
+            ],
+            4.0,
+        );
+    }
+
+    fn on_box_shadow(&mut self, _: DecodedTransform, _: &scene_decode::DecodedBoxShadow) {
+        self.bail = true;
+    }
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn shift_transform(t: DecodedTransform, dx: f32, dy: f32) -> DecodedTransform {
+    DecodedTransform([t.0[0], t.0[1], t.0[2], t.0[3], t.0[4] + dx, t.0[5] + dy])
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+struct OverlayFilterVisitor<'a, 'b, S: PaintScene> {
+    inner: ReplayVisitor<'a, 'b, S>,
+    skip_until_draw_op: u32,
+    draw_ops: u32,
+    post_depth: u32,
+    dx: f32,
+    dy: f32,
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+impl<'a, 'b, S: PaintScene> OverlayFilterVisitor<'a, 'b, S> {
+    #[inline]
+    fn active(&self) -> bool {
+        self.draw_ops >= self.skip_until_draw_op
+    }
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+impl<'a, 'b, S: PaintScene> SceneVisitor for OverlayFilterVisitor<'a, 'b, S> {
+    fn on_push_layer(
+        &mut self,
+        blend_mix: u8,
+        blend_compose: u8,
+        alpha: f32,
+        transform: DecodedTransform,
+        clip_path: &[DecodedPathEl],
+    ) {
+        if self.active() {
+            self.post_depth += 1;
+            self.inner.on_push_layer(
+                blend_mix,
+                blend_compose,
+                alpha,
+                shift_transform(transform, self.dx, self.dy),
+                clip_path,
+            );
+        }
+    }
+
+    fn on_push_clip_layer(&mut self, transform: DecodedTransform, clip_path: &[DecodedPathEl]) {
+        if self.active() {
+            self.post_depth += 1;
+            self.inner
+                .on_push_clip_layer(shift_transform(transform, self.dx, self.dy), clip_path);
+        }
+    }
+
+    fn on_push_clip_rect(&mut self, transform: DecodedTransform, rect: [f32; 4]) {
+        if self.active() {
+            self.post_depth += 1;
+            self.inner
+                .on_push_clip_rect(shift_transform(transform, self.dx, self.dy), rect);
+        }
+    }
+
+    fn on_push_mask_layer(
+        &mut self,
+        mode: DecodedMaskMode,
+        transform: DecodedTransform,
+        clip_path: &[DecodedPathEl],
+    ) {
+        if self.active() {
+            self.post_depth += 1;
+            self.inner.on_push_mask_layer(
+                mode,
+                shift_transform(transform, self.dx, self.dy),
+                clip_path,
+            );
+        }
+    }
+
+    fn on_aliased(&mut self) {
+        if self.active() {
+            self.inner.on_aliased();
+        }
+    }
+
+    fn on_rect_clip(&mut self) {
+        if self.active() {
+            self.inner.on_rect_clip();
+        }
+    }
+
+    fn on_pop_layer(&mut self) {
+        if self.post_depth > 0 {
+            self.post_depth -= 1;
+            self.inner.on_pop_layer();
+        }
+    }
+
+    fn on_fill_rect(
+        &mut self,
+        fill_rule: DecodedFillRule,
+        transform: DecodedTransform,
+        brush_transform: Option<DecodedTransform>,
+        paint: DecodedPaint,
+        rect: [f32; 4],
+    ) {
+        self.draw_ops += 1;
+        if self.draw_ops > self.skip_until_draw_op {
+            self.inner.on_fill_rect(
+                fill_rule,
+                shift_transform(transform, self.dx, self.dy),
+                brush_transform,
+                paint,
+                rect,
+            );
+        }
+    }
+
+    fn on_fill(
+        &mut self,
+        fill_rule: DecodedFillRule,
+        transform: DecodedTransform,
+        brush_transform: Option<DecodedTransform>,
+        paint: DecodedPaint,
+        path: &[DecodedPathEl],
+    ) {
+        self.draw_ops += 1;
+        if self.draw_ops > self.skip_until_draw_op {
+            self.inner.on_fill(
+                fill_rule,
+                shift_transform(transform, self.dx, self.dy),
+                brush_transform,
+                paint,
+                path,
+            );
+        }
+    }
+
+    fn on_stroke(
+        &mut self,
+        width: f32,
+        miter_limit: f32,
+        cap: DecodedCap,
+        join: DecodedJoin,
+        dash_offset: f32,
+        dash_pattern: &[f32],
+        transform: DecodedTransform,
+        brush_transform: Option<DecodedTransform>,
+        paint: DecodedPaint,
+        path: &[DecodedPathEl],
+    ) {
+        self.draw_ops += 1;
+        if self.draw_ops > self.skip_until_draw_op {
+            self.inner.on_stroke(
+                width,
+                miter_limit,
+                cap,
+                join,
+                dash_offset,
+                dash_pattern,
+                shift_transform(transform, self.dx, self.dy),
+                brush_transform,
+                paint,
+                path,
+            );
+        }
+    }
+
+    fn on_glyph_run(
+        &mut self,
+        font_id: u32,
+        font_size: f32,
+        normalized_coords: &[i16],
+        transform: DecodedTransform,
+        paint: DecodedPaint,
+        glyphs: &[(u32, f32, f32)],
+    ) {
+        self.draw_ops += 1;
+        if self.draw_ops > self.skip_until_draw_op {
+            self.inner.on_glyph_run(
+                font_id,
+                font_size,
+                normalized_coords,
+                shift_transform(transform, self.dx, self.dy),
+                paint,
+                glyphs,
+            );
+        }
+    }
+
+    fn on_text_run(
+        &mut self,
+        font_id: u32,
+        font_size: f32,
+        normalized_coords: &[i16],
+        transform: DecodedTransform,
+        rgba: (u8, u8, u8, u8),
+        start_x_q3: i16,
+        start_y_q3: i16,
+        text_utf8: &[u8],
+        kerns: &[(u16, i8)],
+        flags: u8,
+    ) {
+        self.draw_ops += 1;
+        if self.draw_ops > self.skip_until_draw_op {
+            self.inner.on_text_run(
+                font_id,
+                font_size,
+                normalized_coords,
+                shift_transform(transform, self.dx, self.dy),
+                rgba,
+                start_x_q3,
+                start_y_q3,
+                text_utf8,
+                kerns,
+                flags,
+            );
+        }
+    }
+}
+
+/// Source-over blends premultiplied RGBA `src` (from vello_cpu) onto opaque RGBA `dst`.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn composite_rgba_over_opaque(
+    dst: &mut [u8],
+    dst_w: u32,
+    src: &[u8],
+    ox: u32,
+    oy: u32,
+    sw: u32,
+    sh: u32,
+) {
+    let dst_stride = dst_w as usize * 4;
+    let src_stride = sw as usize * 4;
+    for row in 0..sh as usize {
+        let s_row = &src[row * src_stride..(row + 1) * src_stride];
+        let d_off = (oy as usize + row) * dst_stride + ox as usize * 4;
+        let d_row = &mut dst[d_off..d_off + src_stride];
+        for (spx, dpx) in s_row.chunks_exact(4).zip(d_row.chunks_exact_mut(4)) {
+            let sa = spx[3];
+            if sa == 0 {
+                continue;
+            }
+            if sa == 255 {
+                dpx.copy_from_slice(spx);
+                continue;
+            }
+            let inv = 255 - u16::from(sa);
+            dpx[0] = spx[0].saturating_add(((u16::from(dpx[0]) * inv + 127) / 255) as u8);
+            dpx[1] = spx[1].saturating_add(((u16::from(dpx[1]) * inv + 127) / 255) as u8);
+            dpx[2] = spx[2].saturating_add(((u16::from(dpx[2]) * inv + 127) / 255) as u8);
+            dpx[3] = 255;
+        }
+    }
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+pub(crate) struct OverlayCache {
+    w: u32,
+    h: u32,
+    renderer: anyrender_vello_cpu::VelloCpuImageRenderer,
+    buf: Vec<u8>,
+}
+
+/// True when the image resource maps cleanly from its full rect across the viewport.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn image_rect_scales_to_viewport(
+    res: &scene_decode::BorrowedResource<'_>,
+    rect: [f32; 4],
+    scale: [f32; 4],
+    w: u32,
+    h: u32,
+) -> bool {
+    let [sx, sy, tx, ty] = scale;
+    if res.width == 0 || res.height == 0 || tx != 0.0 || ty != 0.0 {
+        return false;
+    }
+    if rect[0] != 0.0 || rect[1] != 0.0 {
+        return false;
+    }
+    let rw = res.width as f32;
+    let rh = res.height as f32;
+    (rect[2] - rw).abs() <= 0.5
+        && (rect[3] - rh).abs() <= 0.5
+        && (rect[2] * sx - w as f32).abs() <= 0.5
+        && (rect[3] * sy - h as f32).abs() <= 0.5
+}
+
+/// Decodes an inline image resource to opaque RGBA8 into `out`.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn decode_resource_rgba(res: &scene_decode::BorrowedResource<'_>, out: &mut Vec<u8>) -> bool {
+    let expected = (res.width as usize)
+        .checked_mul(res.height as usize)
+        .and_then(|px| px.checked_mul(4));
+    match res.format {
+        IMAGE_FORMAT_QUAD2X2 => {
+            super::quad2x2::decode_rgba_into(res.data, res.width, res.height, out) == Some(true)
+        }
+        IMAGE_FORMAT_QOI => {
+            decode_qoi_rgba_into(res.data, res.width, res.height, out) == Some(true)
+        }
+        _ => expected == Some(res.data.len()) && copy_if_all_opaque(res.data, out),
+    }
+}
+
+/// Packs the R and B channels of an opaque RGBA pixel into two 32-bit lanes of a `u64`.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+#[inline(always)]
+fn pack_rb_u64(px: [u8; 4]) -> u64 {
+    u64::from(px[0]) | (u64::from(px[2]) << 32)
+}
+
+/// Resamples opaque RGBA8 from `sw`x`sh` to `dw`x`dh` with fixed-point bilinear sampling.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn scale_rgba_bilinear(src: &[u8], sw: u32, sh: u32, dst: &mut Vec<u8>, dw: u32, dh: u32) -> bool {
+    let Some(src_len) = (sw as usize)
+        .checked_mul(sh as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return false;
+    };
+    let Some(dst_len) = (dw as usize)
+        .checked_mul(dh as usize)
+        .and_then(|px| px.checked_mul(4))
+    else {
+        return false;
+    };
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src.len() != src_len {
+        return false;
+    }
+    let sw_usize = sw as usize;
+    let dst_stride = dw as usize * 4;
+    let sx_scale = sw as f32 / dw as f32;
+    let sy_scale = sh as f32 / dh as f32;
+    let max_sx = (sw - 1) as f32;
+    let max_sy = (sh - 1) as f32;
+    let mut x_table = Vec::with_capacity(dw as usize);
+    for dx in 0..dw as usize {
+        let fx = ((dx as f32 + 0.5) * sx_scale - 0.5).clamp(0.0, max_sx);
+        let x0 = fx.floor() as usize;
+        let x1 = (x0 + 1).min(sw_usize - 1);
+        let wx = ((fx - x0 as f32) * 256.0 + 0.5) as u32;
+        x_table.push((x0, x1, wx));
+    }
+    dst.clear();
+    dst.resize(dst_len, 0);
+    let src_px = src.as_chunks::<4>().0;
+    let rb_bias = 32768u64 + (32768u64 << 32);
+    for dy in 0..dh as usize {
+        let fy = ((dy as f32 + 0.5) * sy_scale - 0.5).clamp(0.0, max_sy);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(sh as usize - 1);
+        let wy = ((fy - y0 as f32) * 256.0 + 0.5) as u32;
+        let iwy = 256 - wy;
+        let Some(row0) = src_px.get(y0 * sw_usize..(y0 + 1) * sw_usize) else {
+            return false;
+        };
+        let Some(row1) = src_px.get(y1 * sw_usize..(y1 + 1) * sw_usize) else {
+            return false;
+        };
+        let Some(dst_row) = dst.get_mut(dy * dst_stride..(dy + 1) * dst_stride) else {
+            return false;
+        };
+        let dst_px = dst_row.as_chunks_mut::<4>().0;
+        for (px_dst, &(x0, x1, wx)) in dst_px.iter_mut().zip(x_table.iter()) {
+            let iwx = 256 - wx;
+            let p00 = row0[x0];
+            let p10 = row0[x1];
+            let p01 = row1[x0];
+            let p11 = row1[x1];
+            let iwx64 = u64::from(iwx);
+            let wx64 = u64::from(wx);
+            let top_rb = pack_rb_u64(p00) * iwx64 + pack_rb_u64(p10) * wx64;
+            let bot_rb = pack_rb_u64(p01) * iwx64 + pack_rb_u64(p11) * wx64;
+            // R and B sit in 32-bit lanes; each blend sum stays under 2^24, so
+            // `>> 16` gives R at bits 0..8 and B at bits 32..40 with no carry.
+            let rb = (top_rb * u64::from(iwy) + bot_rb * u64::from(wy) + rb_bias) >> 16;
+            let top_g = u32::from(p00[1]) * iwx + u32::from(p10[1]) * wx;
+            let bot_g = u32::from(p01[1]) * iwx + u32::from(p11[1]) * wx;
+            let g = ((top_g * iwy + bot_g * wy + 32768) >> 16) as u8;
+            *px_dst = [(rb & 0xFF) as u8, g, ((rb >> 32) & 0xFF) as u8, 255];
+        }
+    }
+    true
+}
+
+/// Decodes a full-viewport image resource into `buffer`, scaling when `scaled` is set.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn decode_full_viewport_image_direct(
+    res: &scene_decode::BorrowedResource<'_>,
+    w: u32,
+    h: u32,
+    scaled: bool,
+    buffer: &mut Vec<u8>,
+) -> bool {
+    if res.width == 0 || res.height == 0 {
+        return false;
+    }
+    if !scaled {
+        return decode_resource_rgba(res, buffer);
+    }
+    let mut src = Vec::new();
+    decode_resource_rgba(res, &mut src)
+        && scale_rgba_bilinear(&src, res.width, res.height, buffer, w, h)
+}
+
+/// Bypasses full-screen vello_cpu when a scene paints a full-viewport opaque image,
+/// scaled or 1:1, optionally compositing a small source-over overlay (e.g. a HUD).
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+#[allow(clippy::too_many_arguments)]
+fn try_fast_full_viewport_image(
+    scene_bytes: &[u8],
+    header: &scene_decode::SceneHeader,
+    w: u32,
+    h: u32,
+    store: &ResourceStore,
+    inline_cache: Option<&mut InlineImageCache>,
+    overlay_cache: Option<&mut Option<OverlayCache>>,
+    buffer: &mut Vec<u8>,
+) -> Option<ReplayStats> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut probe = FullViewportImageProbe {
+        w: w as f32,
+        h: h as f32,
+        clip_depth: 0,
+        post_depth: 0,
+        draw_ops: 0,
+        image_draw_op: 0,
+        image_hash: None,
+        image_scale_translate: None,
+        image_rect: None,
+        overlay_bbox: None,
+        overlay_uses_image: false,
+        bail: false,
+    };
+    scene_decode::decode(scene_bytes, &mut probe).ok()?;
+    if probe.bail || probe.clip_depth != 0 || probe.post_depth != 0 {
+        return None;
+    }
+    let hash = probe.image_hash?;
+    let overlay_rect = if let Some([x0, y0, x1, y1]) = probe.overlay_bbox {
+        let ox0 = (x0.floor() as i32 - 2).clamp(0, w as i32) as u32;
+        let oy0 = (y0.floor() as i32 - 2).clamp(0, h as i32) as u32;
+        let ox1 = (x1.ceil() as i32 + 2).clamp(0, w as i32) as u32;
+        let oy1 = (y1.ceil() as i32 + 2).clamp(0, h as i32) as u32;
+        if ox1 > ox0 && oy1 > oy0 {
+            let ow = ox1 - ox0;
+            let oh = oy1 - oy0;
+            if (ow as u64) * (oh as u64) * 2 > (w as u64) * (h as u64) {
+                return None;
+            }
+            Some((ox0, oy0, ow, oh))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let resources = scene_decode::parse_resources_borrowed(scene_bytes, header).ok()?;
+    let expected = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
+    let [sx, sy, tx, ty] = probe.image_scale_translate?;
+    let image_rect = probe.image_rect?;
+    let unscaled = sx == 1.0 && sy == 1.0;
+    let mut decoded_direct = false;
+    if let Some(res) = resources.by_hash.get(&hash) {
+        let fits_viewport = unscaled && res.width == w && res.height == h;
+        let scaled =
+            !unscaled && image_rect_scales_to_viewport(res, image_rect, [sx, sy, tx, ty], w, h);
+        if res.kind == ResourceKind::Image
+            && !res.data.is_empty()
+            && (fits_viewport || scaled)
+            && matches!(res.format, 0 | IMAGE_FORMAT_QOI | IMAGE_FORMAT_QUAD2X2)
+        {
+            if decode_full_viewport_image_direct(res, w, h, scaled, buffer) {
+                decoded_direct = true;
+            } else {
+                return None;
+            }
+        }
+    }
+    if !unscaled && !decoded_direct {
+        return None;
+    }
+    if decoded_direct && overlay_rect.is_none() {
+        return Some(ReplayStats {
+            opaque: true,
+            ..Default::default()
+        });
+    }
+    let ctx = ReplayContext::new_skipping_image(
+        store,
+        &resources,
+        inline_cache,
+        if decoded_direct && !probe.overlay_uses_image {
+            Some(hash)
+        } else {
+            None
+        },
+    );
+    if !decoded_direct {
+        if ctx.image_brush_transform(hash).is_some() {
+            return None;
+        }
+        let img = ctx.image(hash)?;
+        if img.width != w || img.height != h {
+            return None;
+        }
+        let rgba = img.data.data();
+        if rgba.len() != expected || !copy_if_all_opaque(rgba, buffer) {
+            return None;
+        }
+    }
+    let Some((ox0, oy0, ow, oh)) = overlay_rect else {
+        return Some(ReplayStats {
+            opaque: true,
+            ..Default::default()
+        });
+    };
+    let overlay_len = (ow as usize) * (oh as usize) * 4;
+    let mut local_cache: Option<OverlayCache> = None;
+    let cache_slot = overlay_cache.unwrap_or(&mut local_cache);
+    let cached_overlay = match cache_slot {
+        Some(c) if c.w == ow && c.h == oh => {
+            c.renderer.reset();
+            c.buf.resize(overlay_len, 0);
+            c
+        }
+        slot => slot.insert(OverlayCache {
+            w: ow,
+            h: oh,
+            renderer: anyrender_vello_cpu::VelloCpuImageRenderer::new(ow, oh),
+            buf: vec![0u8; overlay_len],
+        }),
+    };
+    let mut stats = ReplayStats {
+        opaque: true,
+        ..Default::default()
+    };
+    let mut decode_ok = true;
+    cached_overlay.renderer.render(
+        |scene| {
+            let mut vis = OverlayFilterVisitor {
+                inner: ReplayVisitor {
+                    scene,
+                    ctx: &ctx,
+                    missing_fonts: 0,
+                    missing_images: 0,
+                    text_runs: 0,
+                    clip_needs_layer: Vec::new(),
+                    default_clip_needs_layer: false,
+                    next_clip: 0,
+                    open_clip_paths: Vec::new(),
+                    glyph_text_pending: false,
+                    aliased: false,
+                    rect_clip: false,
+                    has_filter: false,
+                    pending_filter: None,
+                    pending_backdrop_filter: None,
+                    path_buf: BezPath::with_capacity(64),
+                    pattern_depth: 0,
+                    gradient_cache: None,
+                    pattern_cache: None,
+                    retained_bytes: 0,
+                    pattern_resource_fingerprint: None,
+                    cull_rect: Some(kurbo::Rect::new(0.0, 0.0, f64::from(ow), f64::from(oh))),
+                },
+                skip_until_draw_op: probe.image_draw_op,
+                draw_ops: 0,
+                post_depth: 0,
+                dx: -(ox0 as f32),
+                dy: -(oy0 as f32),
+            };
+            if scene_decode::decode(scene_bytes, &mut vis).is_err() {
+                decode_ok = false;
+            }
+            stats.missing_fonts = vis.inner.missing_fonts;
+            stats.missing_images = vis.inner.missing_images;
+            stats.text_runs = vis.inner.text_runs;
+        },
+        &mut cached_overlay.buf,
+    );
+    if !decode_ok {
+        return None;
+    }
+    composite_rgba_over_opaque(buffer, w, &cached_overlay.buf, ox0, oy0, ow, oh);
+    Some(stats)
+}
+
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 pub(crate) fn replay_to_rgba_with(
     scene_bytes: &[u8],
     store: &ResourceStore,
     slot: &mut Option<CachedRenderer>,
+    buffer: Vec<u8>,
+) -> Result<(Vec<u8>, u32, u32, ReplayStats), String> {
+    replay_to_rgba_with_overlay(scene_bytes, store, slot, None, buffer)
+}
+
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn replay_to_rgba_with_overlay(
+    scene_bytes: &[u8],
+    store: &ResourceStore,
+    slot: &mut Option<CachedRenderer>,
+    overlay_cache: Option<&mut Option<OverlayCache>>,
     mut buffer: Vec<u8>,
 ) -> Result<(Vec<u8>, u32, u32, ReplayStats), String> {
     use anyrender_vello_cpu::{ImageCacheConfig, VelloCpuImageRenderer};
 
     let header = scene_decode::parse_header(scene_bytes).map_err(|e| e.to_string())?;
     let (w, h) = raster_dimensions(&header);
+
+    let inline_cache = slot.as_mut().map(|c| &mut c.inline_cache);
+    if let Some(stats) = try_fast_full_viewport_image(
+        scene_bytes,
+        &header,
+        w,
+        h,
+        store,
+        inline_cache,
+        overlay_cache,
+        &mut buffer,
+    ) {
+        return Ok((buffer, w, h, stats));
+    }
 
     // VelloCpuImageRenderer renders with TargetInit::Clear over the full (w, h)
     // pixmap, so pack() overwrites every pixel; skip clear() to reuse scratch.
@@ -3143,6 +4391,7 @@ pub struct SceneRasterizer {
     retained: RefCell<Option<RetainedFrame>>,
     scratch: RefCell<Vec<u8>>,
     renderer: RefCell<Option<CachedRenderer>>,
+    overlay_renderer: RefCell<Option<OverlayCache>>,
 }
 
 // Manual RefUnwindSafe is valid in single-threaded Wasm: unwinding drops
@@ -3596,7 +4845,13 @@ impl SceneRasterizer {
             let (mut buffer, w, h, stats) = {
                 let _sp = tracing::info_span!("wasm.rasterize.replay").entered();
                 let buffer = std::mem::take(&mut *self.scratch.borrow_mut());
-                replay_to_rgba_with(scene, &store, &mut self.renderer.borrow_mut(), buffer)?
+                replay_to_rgba_with_overlay(
+                    scene,
+                    &store,
+                    &mut self.renderer.borrow_mut(),
+                    Some(&mut self.overlay_renderer.borrow_mut()),
+                    buffer,
+                )?
             };
             drop(store);
             *self.last_stats.borrow_mut() = stats;
@@ -5970,6 +7225,51 @@ mod tests {
         batch
     }
 
+    fn inline_image_batch(hash: u64, info: &crate::paint::scene_record::ImageInfo) -> Vec<u8> {
+        let body = info.wire_bytes.data();
+        let mut batch = Vec::new();
+        batch.extend_from_slice(&1u32.to_le_bytes());
+        batch.push(RBI_RESOURCE_KIND_IMAGE);
+        batch.extend_from_slice(&hash.to_le_bytes());
+        batch.extend_from_slice(&((body.len() + 9) as u32).to_le_bytes());
+        batch.extend_from_slice(&info.width.to_le_bytes());
+        batch.extend_from_slice(&info.height.to_le_bytes());
+        batch.push(info.format);
+        batch.extend_from_slice(body);
+        batch
+    }
+
+    /// A hash covers the decoded pixels and the header dims, so a re-sent resource whose
+    /// decode is still cached must not be decoded again.
+    #[test]
+    fn repeated_image_batch_skips_a_cached_decode() {
+        let img = test_image(64);
+        let (_, drains) = record_scene(None, Some(&img));
+        let (hash, info) = &drains.images[0];
+        let mut store = ResourceStore::default();
+        let batch = inline_image_batch(*hash, info);
+        assert_eq!(
+            store.put_batch(&batch),
+            1,
+            "the first send must decode and store"
+        );
+        let cached = store.images.get(hash).expect("cached image");
+        let dims = (cached.width, cached.height);
+        assert_eq!(store.put_batch(&batch), 0, "a repeat must not decode again");
+        let again = store.images.get(hash).expect("cached image");
+        assert_eq!(
+            (again.width, again.height),
+            dims,
+            "the cached decode changed"
+        );
+
+        // Negative control: the same bytes under a new hash still decode and store, so a
+        // mutated canvas never reuses the old pixels.
+        let mut other = batch.clone();
+        other[5..13].copy_from_slice(&(*hash ^ 0x5555).to_le_bytes());
+        assert_eq!(store.put_batch(&other), 1, "a new hash must decode");
+    }
+
     #[test]
     fn engine_ref_keeps_the_decode_hint() {
         let mut store = ResourceStore::default();
@@ -6924,5 +8224,469 @@ mod tests {
             0,
             "glyph pattern tiles outside the viewport must be culled"
         );
+    }
+
+    #[test]
+    fn full_viewport_opaque_image_fast_path_matches_vello() {
+        let (w, h) = (16u32, 12u32);
+        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                pixels.extend_from_slice(&[(x * 16) as u8, (y * 20) as u8, 128, 255]);
+            }
+        }
+        let img = peniko::ImageData {
+            data: peniko::Blob::from(pixels.clone()),
+            format: peniko::ImageFormat::Rgba8,
+            alpha_type: peniko::ImageAlphaType::Alpha,
+            width: w,
+            height: h,
+        };
+        let brush = peniko::ImageBrush {
+            image: img,
+            sampler: peniko::ImageSampler::default(),
+        };
+        let mut rec = RecordingScene::for_replay();
+        rec.set_viewport(w, h, 0, 0);
+        let rect = Rect::new(0.0, 0.0, w as f64, h as f64);
+        rec.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::WHITE,
+            None,
+            &rect,
+            AntiAliasing::Enabled,
+        );
+        rec.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            brush.as_ref(),
+            None,
+            &rect,
+            AntiAliasing::Enabled,
+        );
+        let scene = rec.finish_framed();
+        let store = ResourceStore::default();
+        let mut slot = None;
+        let (fast, rw, rh, stats) =
+            replay_to_rgba_with(&scene, &store, &mut slot, Vec::new()).unwrap();
+        assert!(slot.is_none(), "fast path must bypass vello_cpu allocation");
+        assert_eq!((rw, rh), (w, h));
+        assert!(stats.opaque);
+        assert_eq!(fast, pixels);
+    }
+
+    #[test]
+    fn full_viewport_translucent_and_overlaid_images_fall_back_to_vello() {
+        let (w, h) = (8u32, 8u32);
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for px in pixels.chunks_exact_mut(4) {
+            px.copy_from_slice(&[200, 0, 0, 128]);
+        }
+        let img = peniko::ImageData {
+            data: peniko::Blob::from(pixels),
+            format: peniko::ImageFormat::Rgba8,
+            alpha_type: peniko::ImageAlphaType::Alpha,
+            width: w,
+            height: h,
+        };
+        let brush = peniko::ImageBrush {
+            image: img,
+            sampler: peniko::ImageSampler::default(),
+        };
+        let rect = Rect::new(0.0, 0.0, w as f64, h as f64);
+        let mut rec = RecordingScene::for_replay();
+        rec.set_viewport(w, h, 0, 0);
+        rec.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::WHITE,
+            None,
+            &rect,
+            AntiAliasing::Enabled,
+        );
+        rec.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            brush.as_ref(),
+            None,
+            &rect,
+            AntiAliasing::Enabled,
+        );
+        let scene = rec.finish_framed();
+        let store = ResourceStore::default();
+        let mut slot = None;
+        let (out, _, _, _) = replay_to_rgba_with(&scene, &store, &mut slot, Vec::new()).unwrap();
+        assert!(slot.is_some(), "translucent image must fall back to vello");
+        assert_eq!(out[3], 255, "translucent image must composite over white");
+        assert!(out[1] > 100, "white background must bleed through green");
+
+        let opaque_pixels = vec![200u8; (w * h * 4) as usize]
+            .chunks_exact(4)
+            .flat_map(|_| [100u8, 150, 200, 255])
+            .collect::<Vec<_>>();
+        let opaque_img = peniko::ImageData {
+            data: peniko::Blob::from(opaque_pixels),
+            format: peniko::ImageFormat::Rgba8,
+            alpha_type: peniko::ImageAlphaType::Alpha,
+            width: w,
+            height: h,
+        };
+        let opaque_brush = peniko::ImageBrush {
+            image: opaque_img,
+            sampler: peniko::ImageSampler::default(),
+        };
+        let (bw, bh) = (24u32, 24u32);
+        let mut big_pixels = Vec::with_capacity((bw * bh * 4) as usize);
+        for y in 0..bh {
+            for x in 0..bw {
+                big_pixels.extend_from_slice(&[(x * 7) as u8, (y * 7) as u8, 160, 255]);
+            }
+        }
+        let big_img = peniko::ImageData {
+            data: peniko::Blob::from(big_pixels),
+            format: peniko::ImageFormat::Rgba8,
+            alpha_type: peniko::ImageAlphaType::Alpha,
+            width: bw,
+            height: bh,
+        };
+        let big_brush = peniko::ImageBrush {
+            image: big_img,
+            sampler: peniko::ImageSampler::default(),
+        };
+        let mut rec_small = RecordingScene::for_replay();
+        rec_small.set_viewport(bw, bh, 0, 0);
+        rec_small.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            big_brush.as_ref(),
+            None,
+            &Rect::new(0.0, 0.0, bw as f64, bh as f64),
+            AntiAliasing::Enabled,
+        );
+        rec_small.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(240, 20, 40, 128),
+            None,
+            &Rect::new(2.0, 2.0, 6.0, 6.0),
+            AntiAliasing::Enabled,
+        );
+        let scene_small = rec_small.finish_framed();
+        let mut slot_small = None;
+        let (out_small, _, _, _) =
+            replay_to_rgba_with(&scene_small, &store, &mut slot_small, Vec::new()).unwrap();
+        assert!(
+            slot_small.is_none(),
+            "small overlay must bypass full-screen vello_cpu"
+        );
+        let mut ref_buf = vec![0u8; (bw * bh * 4) as usize];
+        anyrender_vello_cpu::VelloCpuImageRenderer::new(bw, bh).render(
+            |s| {
+                replay_into(&scene_small, &store, s).unwrap();
+            },
+            &mut ref_buf,
+        );
+        for (idx, (&a, &b)) in out_small.iter().zip(ref_buf.iter()).enumerate() {
+            assert!(
+                a.abs_diff(b) <= 1,
+                "small overlay pixel mismatch at byte {idx}: fast={a} vello={b}"
+            );
+        }
+
+        let mut rec2 = RecordingScene::for_replay();
+        rec2.set_viewport(w, h, 0, 0);
+        rec2.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            opaque_brush.as_ref(),
+            None,
+            &rect,
+            AntiAliasing::Enabled,
+        );
+        rec2.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::BLACK,
+            None,
+            &Rect::new(0.0, 0.0, 6.0, 6.0),
+            AntiAliasing::Enabled,
+        );
+        let scene2 = rec2.finish_framed();
+        let mut slot2 = None;
+        let (out2, _, _, _) = replay_to_rgba_with(&scene2, &store, &mut slot2, Vec::new()).unwrap();
+        assert!(
+            slot2.is_some(),
+            "large overlay (>50%) must fall back to vello"
+        );
+        assert_eq!(&out2[0..4], &[0, 0, 0, 255], "overlay rect must paint");
+    }
+
+    fn encode_qoi_rgba_into(rgba: &[u8], w: u32, h: u32, out: &mut Vec<u8>) -> bool {
+        if rgba.len() != w as usize * h as usize * 4 {
+            return false;
+        }
+        out.extend_from_slice(b"qoif");
+        out.extend_from_slice(&w.to_be_bytes());
+        out.extend_from_slice(&h.to_be_bytes());
+        out.push(4);
+        out.push(0);
+        for px in rgba.chunks_exact(4) {
+            out.push(QOI_OP_RGBA);
+            out.extend_from_slice(px);
+        }
+        out.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 1]);
+        true
+    }
+
+    #[test]
+    fn decode_qoi_rgba_into_tracks_opacity_and_reuses_buffer() {
+        let (w, h) = (16u32, 16u32);
+        let mut opaque_rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                opaque_rgba.extend_from_slice(&[(x * 2) as u8, (y * 2) as u8, 90, 255]);
+            }
+        }
+        let mut qoi_opaque = Vec::new();
+        assert!(encode_qoi_rgba_into(&opaque_rgba, w, h, &mut qoi_opaque));
+        let mut buf = Vec::with_capacity(opaque_rgba.len() + 64);
+        let cap_before = buf.capacity();
+        assert_eq!(
+            decode_qoi_rgba_into(&qoi_opaque, w, h, &mut buf),
+            Some(true)
+        );
+        assert_eq!(buf, opaque_rgba);
+        assert_eq!(
+            buf.capacity(),
+            cap_before,
+            "should reuse existing allocation"
+        );
+
+        let mut alpha_rgba = opaque_rgba.clone();
+        alpha_rgba[(5 * w as usize + 7) * 4 + 3] = 128;
+        let mut qoi_alpha = Vec::new();
+        assert!(encode_qoi_rgba_into(&alpha_rgba, w, h, &mut qoi_alpha));
+        assert_eq!(
+            decode_qoi_rgba_into(&qoi_alpha, w, h, &mut buf),
+            Some(false)
+        );
+        assert_eq!(buf, alpha_rgba);
+    }
+
+    fn rewrite_single_image_resource_as_ksq2(scene: &mut Vec<u8>) {
+        let resource_offset = u32::from_le_bytes(scene[28..32].try_into().unwrap()) as usize;
+        assert_eq!(
+            u32::from_le_bytes(
+                scene[resource_offset..resource_offset + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            1,
+            "test scene must carry exactly one image resource"
+        );
+        let entry = resource_offset + 4;
+        assert_eq!(scene[entry + 17], 0, "test scene must use raw RGBA8");
+        let width = u32::from_le_bytes(scene[entry + 8..entry + 12].try_into().unwrap());
+        let height = u32::from_le_bytes(scene[entry + 12..entry + 16].try_into().unwrap());
+        let payload_len =
+            u32::from_le_bytes(scene[entry + 20..entry + 24].try_into().unwrap()) as usize;
+        let payload = &scene[entry + 24..entry + 24 + payload_len];
+        let mut encoded = Vec::new();
+        assert!(crate::paint::quad2x2::encode_rgba_into(
+            payload,
+            width,
+            height,
+            &mut encoded
+        ));
+        scene[entry + 17] = IMAGE_FORMAT_QUAD2X2;
+        scene[entry + 20..entry + 24].copy_from_slice(&(encoded.len() as u32).to_le_bytes());
+        scene.truncate(entry + 24);
+        scene.extend_from_slice(&encoded);
+    }
+
+    #[test]
+    fn scaled_full_viewport_image_fast_path_matches_expected_pixels() {
+        let (sw, sh) = (64u32, 48u32);
+        let (w, h) = (128u32, 96u32);
+        let mut pixels = Vec::with_capacity((sw * sh * 4) as usize);
+        for y in 0..sh {
+            for x in 0..sw {
+                let px = if (36..56).contains(&x) && (36..48).contains(&y) {
+                    [12, 200, 44, 255]
+                } else {
+                    [((x / 2) * 8) as u8, ((y / 2) * 10) as u8, 90, 255]
+                };
+                pixels.extend_from_slice(&px);
+            }
+        }
+        let img = peniko::ImageData {
+            data: Blob::from(pixels.clone()),
+            format: peniko::ImageFormat::Rgba8,
+            alpha_type: ImageAlphaType::Alpha,
+            width: sw,
+            height: sh,
+        };
+        let brush = peniko::ImageBrush {
+            image: img,
+            sampler: peniko::ImageSampler::default(),
+        };
+        let mut rec = RecordingScene::for_replay();
+        rec.raw_images = true;
+        rec.set_viewport(w, h, 0, 0);
+        rec.fill(
+            Fill::NonZero,
+            Affine::scale_non_uniform(w as f64 / sw as f64, h as f64 / sh as f64),
+            brush.as_ref(),
+            None,
+            &Rect::new(0.0, 0.0, sw as f64, sh as f64),
+            AntiAliasing::Enabled,
+        );
+        rec.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(240, 20, 40, 255),
+            None,
+            &Rect::new(10.0, 20.0, 30.0, 36.0),
+            AntiAliasing::Enabled,
+        );
+        let raw_scene = rec.finish_framed();
+        let reference = |dx: usize, dy: usize| -> [f32; 3] {
+            if (10..30).contains(&dx) && (20..36).contains(&dy) {
+                return [240.0, 20.0, 40.0];
+            }
+            let fx = ((dx as f32 + 0.5) * (sw as f32 / w as f32) - 0.5).clamp(0.0, (sw - 1) as f32);
+            let fy = ((dy as f32 + 0.5) * (sh as f32 / h as f32) - 0.5).clamp(0.0, (sh - 1) as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(sw as usize - 1);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(sh as usize - 1);
+            let tx = fx - x0 as f32;
+            let ty = fy - y0 as f32;
+            let mut out = [0.0f32; 3];
+            for (c, slot) in out.iter_mut().enumerate() {
+                let sample = |x: usize, y: usize| f32::from(pixels[(y * sw as usize + x) * 4 + c]);
+                let top = sample(x0, y0) + (sample(x1, y0) - sample(x0, y0)) * tx;
+                let bot = sample(x0, y1) + (sample(x1, y1) - sample(x0, y1)) * tx;
+                *slot = top + (bot - top) * ty;
+            }
+            out
+        };
+        let check_output = |out: &[u8], label: &str| {
+            for dy in 0..h as usize {
+                for dx in 0..w as usize {
+                    let i = (dy * w as usize + dx) * 4;
+                    let expected = reference(dx, dy);
+                    for (c, &ev) in expected.iter().enumerate() {
+                        let got = f32::from(out[i + c]);
+                        assert!(
+                            (got - ev).abs() <= 1.0,
+                            "{label} pixel ({dx},{dy}) channel {c}: got {got}, expected {ev}"
+                        );
+                    }
+                    assert_eq!(out[i + 3], 255, "{label} alpha at ({dx},{dy})");
+                }
+            }
+            let smooth = (w as usize + 3) * 4;
+            assert_eq!(
+                &out[smooth..smooth + 4],
+                &[2, 0, 90, 255],
+                "{label} bilinear boundary pixel"
+            );
+            for dy in 20..36 {
+                for dx in 10..30 {
+                    let i = ((dy * w + dx) * 4) as usize;
+                    assert_eq!(
+                        &out[i..i + 4],
+                        &[240, 20, 40, 255],
+                        "{label} overlay at ({dx},{dy})"
+                    );
+                }
+            }
+            for dy in 73..=94 {
+                for dx in 73..=109 {
+                    let i = ((dy * w + dx) * 4) as usize;
+                    assert_eq!(
+                        &out[i..i + 4],
+                        &[12, 200, 44, 255],
+                        "{label} solid interior at ({dx},{dy})"
+                    );
+                }
+            }
+        };
+        let store = ResourceStore::default();
+        let mut slot = None;
+        let (raw_out, rw, rh, stats) =
+            replay_to_rgba_with(&raw_scene, &store, &mut slot, Vec::new()).unwrap();
+        assert!(
+            slot.is_none(),
+            "scaled full-viewport image must bypass vello"
+        );
+        assert_eq!((rw, rh), (w, h));
+        assert!(stats.opaque);
+        check_output(&raw_out, "scaled RGBA8 fast path");
+
+        let mut ksq2_scene = raw_scene;
+        rewrite_single_image_resource_as_ksq2(&mut ksq2_scene);
+        let mut ksq2_slot = None;
+        let (ksq2_out, _, _, _) =
+            replay_to_rgba_with(&ksq2_scene, &store, &mut ksq2_slot, Vec::new()).unwrap();
+        assert!(ksq2_slot.is_none(), "KSQ2 scaled image must bypass vello");
+        check_output(&ksq2_out, "scaled KSQ2 fast path");
+    }
+
+    #[test]
+    fn overlay_above_quarter_viewport_still_bypasses_vello() {
+        let (w, h) = (32u32, 32u32);
+        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                pixels.extend_from_slice(&[(x * 8) as u8, (y * 8) as u8, 60, 255]);
+            }
+        }
+        let img = peniko::ImageData {
+            data: Blob::from(pixels),
+            format: peniko::ImageFormat::Rgba8,
+            alpha_type: ImageAlphaType::Alpha,
+            width: w,
+            height: h,
+        };
+        let brush = peniko::ImageBrush {
+            image: img,
+            sampler: peniko::ImageSampler::default(),
+        };
+        let mut rec = RecordingScene::for_replay();
+        rec.raw_images = true;
+        rec.set_viewport(w, h, 0, 0);
+        rec.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            brush.as_ref(),
+            None,
+            &Rect::new(0.0, 0.0, w as f64, h as f64),
+            AntiAliasing::Enabled,
+        );
+        rec.fill(
+            Fill::NonZero,
+            Affine::IDENTITY,
+            Color::from_rgba8(20, 200, 30, 255),
+            None,
+            &Rect::new(4.0, 4.0, 16.0, 20.0),
+            AntiAliasing::Enabled,
+        );
+        let scene = rec.finish_framed();
+        let store = ResourceStore::default();
+        let mut slot = None;
+        let (out, _, _, stats) =
+            replay_to_rgba_with(&scene, &store, &mut slot, Vec::new()).unwrap();
+        assert!(
+            slot.is_none(),
+            "overlay bbox between 25% and 50% must bypass vello"
+        );
+        assert!(stats.opaque);
+        let base = ((w + 1) * 4) as usize;
+        assert_eq!(&out[base..base + 4], &[8, 8, 60, 255]);
+        let over = ((10 * w + 10) * 4) as usize;
+        assert_eq!(&out[over..over + 4], &[20, 200, 30, 255]);
     }
 }

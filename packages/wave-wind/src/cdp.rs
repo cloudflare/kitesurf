@@ -11,7 +11,7 @@ mod dispatch;
 mod dom;
 pub(crate) mod frames;
 mod host_bridge;
-mod input;
+pub(crate) mod input;
 mod json;
 pub(crate) mod mutations;
 pub(crate) mod paint;

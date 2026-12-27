@@ -646,7 +646,9 @@ fn lookup_image(
 
 impl PaintResourceProvider for WaveWindResourceProvider<'_> {
     fn replaced(&self, node: NodeId) -> Option<ReplacedResource> {
-        if crate::dom_bindings::canvas2d::has_canvas_ops(node.raw()) {
+        if crate::dom_bindings::canvas2d::has_canvas_ops(node.raw())
+            || crate::webgl::has_webgl_context(node.raw())
+        {
             return Some(ReplacedResource::Canvas(wave_paint::CanvasResource {
                 image_hash: 0,
             }));
@@ -809,11 +811,29 @@ fn draw_canvas_node_callback(
     rect: PhysicalRect,
     sink: &mut dyn wave_paint::PaintSink,
 ) -> bool {
+    if crate::webgl::draw_webgl_canvas(node.raw(), rect, sink) {
+        return true;
+    }
     if !crate::dom_bindings::canvas2d::has_canvas_ops(node.raw()) {
         return false;
     }
     crate::dom_bindings::canvas2d::replay_canvas(node.raw(), rect, sink);
     true
+}
+
+type WebGlCanvasImage = (u32, u64, u32, u32, u8, Vec<u8>);
+
+/// Registers each painted WebGL framebuffer as an inline KSC0 image resource.
+fn register_webgl_images(sink: &mut Ksc0Sink, images: &[WebGlCanvasImage]) {
+    if images.is_empty() {
+        return;
+    }
+    let used: FxHashSet<u64> = sink.used_image_hashes().into_iter().collect();
+    for (_, hash, width, height, format, bytes) in images {
+        if *width > 0 && *height > 0 && used.contains(hash) {
+            sink.register_image_resource(*hash, *width, *height, *format, bytes);
+        }
+    }
 }
 
 /// Paints `page` into `sink` with image/font resources and registers KSC0 resource entries.
@@ -826,6 +846,10 @@ pub fn paint_into_sink(
     page.ensure_layout();
     for asset in resources.images.values() {
         sink.set_image_dimensions(asset.hash, asset.width, asset.height);
+    }
+    let webgl_images = crate::webgl::collect_canvas_images(page);
+    for &(_, hash, width, height, _, _) in &webgl_images {
+        sink.set_image_dimensions(hash, width, height);
     }
     sink.set_canvas_drawer(draw_canvas_node_callback);
     let mut builder = std::mem::take(&mut page.paint);
@@ -850,6 +874,7 @@ pub fn paint_into_sink(
     }
     page.paint = builder;
     register_used_resources(sink, page, &resources.images);
+    register_webgl_images(sink, &webgl_images);
 }
 
 pub fn render_frame(page: &mut WavePage, resources: &ResourceStore) -> Vec<u8> {

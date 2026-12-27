@@ -311,7 +311,7 @@
         "bzlTransitiveDigest": "BYfR5sve+NPu+jyKNHFH2VLCH5jr8ww/c7Wh++nSsKU=",
         "usagesDigest": "qA/SNMK7AxJ8Jk1wuIrt5GTqbP4gHT62hhkJUwQZ5pw=",
         "recordedInputs": [
-          "FILE:@@//Cargo.toml 873ff663f1e796326a0f5bc7948491c0246d8cbe973dd25c9c5c91ce7ddf2044"
+          "FILE:@@//Cargo.toml 342407962f9d456828e95e237bd91794a582e9697fce66a75ca57a69c139e1dd"
         ],
         "generatedRepoSpecs": {
           "patched_vello_cpu-0.5.0": {

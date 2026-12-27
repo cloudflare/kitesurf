@@ -23,7 +23,10 @@ fn print(html: &str, sizes: PageSizes) -> (DomHandle, Vec<PlannedPage>) {
     let dom = DomHandle::new(&format!("{style}{html}"), "https://test.example/");
     dom.set_viewport(sizes.first.width, sizes.first.height);
     dom.set_media_type("print");
-    dom.doc.borrow_mut().layout.set_inline_eviction_enabled(false);
+    dom.doc
+        .borrow_mut()
+        .layout
+        .set_inline_eviction_enabled(false);
     dom.resolve_layout();
     let pages = plan_pages(&mut dom.doc.borrow_mut(), &sizes);
     (dom, pages)
@@ -121,7 +124,10 @@ fn each_page_is_laid_out_at_its_own_width() {
          <div id=vw style='width:50vw;height:20px'></div>",
         sizes,
     );
-    let shown: Vec<_> = pages.iter().map(|page| (page.width, page.main.rows)).collect();
+    let shown: Vec<_> = pages
+        .iter()
+        .map(|page| (page.width, page.main.rows))
+        .collect();
     assert_eq!(shown, [(416, (0.0, 656.0)), (816, (656.0, 740.0))]);
     // The layout is now that of the second page, but viewport units keep to the first one.
     let width = |selector: &str| {
@@ -142,7 +148,14 @@ fn drawn_on(html: &str, sizes: PageSizes) -> Vec<(u64, u32)> {
             scene: &mut scene,
             out: &mut Vec::new(),
         };
-        record_doc_pdf_page(&mut doc, page, &mut fonts, &mut images, &mut Vec::new(), buffer);
+        record_doc_pdf_page(
+            &mut doc,
+            page,
+            &mut fonts,
+            &mut images,
+            &mut Vec::new(),
+            buffer,
+        );
         (scene.glyph_count(), scene.fill_count())
     };
     pages.iter().map(count).collect()

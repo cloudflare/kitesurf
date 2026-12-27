@@ -868,6 +868,10 @@ pub struct WaveWindState {
     pub scroll_x: f64,
     pub scroll_y: f64,
     pub random_seed: u64,
+    /// SplitMix64 state backing `Math.random()`; persists across navigations.
+    pub rng_state: u64,
+    /// Host date base in ms for `Date.now()` / `HostHooks::now_ms`; 0 means unseeded.
+    pub date_base_ms: f64,
     /// Preloaded offline subresources (`url -> FetchResponse`) for hermetic recordings & tests.
     pub preloaded_resources: FxHashMap<String, FetchResponse>,
     /// Per-page image and author `@font-face` resource store (cleared on each load).
@@ -890,6 +894,10 @@ pub struct WaveWindState {
     pub pending_script_loads: Vec<PendingResourceLoad>,
     /// Dynamic stylesheets awaiting host fetch and delivery.
     pub pending_style_loads: Vec<PendingResourceLoad>,
+    /// Dynamic `<img src>` elements (including detached ones) awaiting host fetch and delivery.
+    pub pending_image_loads: Vec<PendingResourceLoad>,
+    /// Ids of `pending_image_loads` already emitted to the host, so drains do not repeat them.
+    pub dispatched_image_loads: FxHashSet<u32>,
     /// Monotonic id source for pending script and style loads.
     pub next_resource_load_id: u32,
     /// Dynamic stylesheet hrefs whose local resource lookup missed.
@@ -898,6 +906,9 @@ pub struct WaveWindState {
     pub handled_style_nodes: FxHashSet<u32>,
     /// Set when `document.open`/`document.close` replaces the document, so the host replays load.
     pub document_reopened: bool,
+    /// Set when initial `load_page` deferred `DOMContentLoaded`/`load` for async `document.write`
+    /// `<script src=...>` loads to finish executing first.
+    pub deferred_dom_ready: bool,
 }
 
 /// Resolves `raw` against the document URL, falling back to an absolute parse.
@@ -1019,6 +1030,8 @@ impl WaveWindState {
             scroll_x: 0.0,
             scroll_y: 0.0,
             random_seed: 0x9E37_79B9_7F4A_7C15,
+            rng_state: 0x9E37_79B9_7F4A_7C15,
+            date_base_ms: 0.0,
             preloaded_resources: FxHashMap::default(),
             resources: crate::resources::ResourceStore::default(),
             fetch_hook: None,
@@ -1032,10 +1045,13 @@ impl WaveWindState {
             pending_links: Vec::new(),
             pending_script_loads: Vec::new(),
             pending_style_loads: Vec::new(),
+            pending_image_loads: Vec::new(),
+            dispatched_image_loads: FxHashSet::default(),
             next_resource_load_id: 0,
             pending_style_hrefs: Vec::new(),
             handled_style_nodes: FxHashSet::default(),
             document_reopened: false,
+            deferred_dom_ready: false,
         }
     }
 
@@ -1074,6 +1090,16 @@ impl WaveWindState {
         x ^= x << 17;
         self.random_seed = x;
         x
+    }
+
+    /// Returns the next SplitMix64 value in `[0, 1)` for `Math.random()`.
+    pub fn next_random_f64(&mut self) -> f64 {
+        self.rng_state = self.rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.rng_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        let bits = (z ^ (z >> 31)) >> 11;
+        (bits as f64) * (1.0 / ((1u64 << 53) as f64))
     }
 
     pub fn resolve_url(&self, raw: &str) -> Option<Url> {
@@ -1314,6 +1340,15 @@ impl WaveWindHost {
 }
 
 impl HostHooks<Vm> for WaveWindHost {
+    fn now_ms(&self) -> f64 {
+        let s = self.state.borrow();
+        s.date_base_ms + s.timers.now_ms
+    }
+
+    fn random_f64(&mut self) -> f64 {
+        self.state.borrow_mut().next_random_f64()
+    }
+
     fn visit_roots(&mut self, vm: &Vm, visit: &mut dyn FnMut(Value)) {
         self.state.borrow().visit_roots(vm, visit);
     }

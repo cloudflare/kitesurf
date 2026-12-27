@@ -1,0 +1,15 @@
+[package]
+name = "kitesurf-webgl"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Zero-dependency SIMD128 software WebGL 1 & WebGL 2 renderer for Kitesurf."
+
+[lib]
+crate-type = ["rlib"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(hotpath_wasm)"] }
+
+[lints.clippy]
+mod_module_files = "warn"

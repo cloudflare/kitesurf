@@ -33,7 +33,7 @@ mod dom_parser;
 mod dom_exception;
 mod messaging;
 mod platform;
-mod encoding;
+pub(crate) mod encoding;
 mod headers;
 mod fetch;
 mod xhr;

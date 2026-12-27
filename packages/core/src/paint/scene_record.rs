@@ -167,6 +167,10 @@ pub const FONT_DATA_REF_BLOB: u8 = 0;
 pub const FONT_DATA_REF_ASSET: u8 = 1;
 
 pub const IMAGE_FORMAT_ENGINE_REF: u8 = 3;
+/// Inline QOI payload: lossless RGBA8, decoded by the scene reader.
+pub(crate) const IMAGE_FORMAT_QOI: u8 = 4;
+/// Inline 2x2 quad-dedup payload: SIMD-friendly lossless RGBA8 for local replay.
+pub(crate) const IMAGE_FORMAT_QUAD2X2: u8 = 5;
 
 // Reserve bit 63 for engine keys; peniko Blob IDs count upward from zero.
 pub(crate) const ENGINE_KEY_MARKER: u64 = 1u64 << 63;

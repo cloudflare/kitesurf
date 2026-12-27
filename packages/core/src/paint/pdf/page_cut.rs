@@ -100,9 +100,9 @@ pub(super) fn same_place(from: &[Landmark], to: &[Landmark], y: f64) -> Option<f
 /// first line of the block. Otherwise the next page would show some words again. Stay at `end` if
 /// that is above `lowest`.
 pub(super) fn shared_cut(from: &[Landmark], to: &[Landmark], end: f64, lowest: f64) -> f64 {
-    let cut = from.iter().find(|mark| {
-        mark.line_start().is_some() && (f64::from(mark.top) - end).abs() < EPSILON
-    });
+    let cut = from
+        .iter()
+        .find(|mark| mark.line_start().is_some() && (f64::from(mark.top) - end).abs() < EPSILON);
     let Some(cut) = cut else {
         return end;
     };

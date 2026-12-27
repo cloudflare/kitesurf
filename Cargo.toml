@@ -25,6 +25,7 @@ members = [
   "packages/wave-layout",
   "packages/wave-paint",
   "packages/wave-text",
+  "packages/webgl",
   "packages/renderer-core",
   "packages/scene-host-wasm",
   "scripts/wasm-bindgen",

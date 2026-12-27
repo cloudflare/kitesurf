@@ -10,6 +10,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 cssparser = "0.38"
 encoding_rs = "0.8"
+image = { workspace = true }
 markup5ever = "0.40"
 rustc-hash = "2"
 style = { package = "stylo", version = "0.25", default-features = false, features = ["servo"] }
@@ -19,6 +20,7 @@ wave-dom = { path = "../wave-dom" }
 wave-layout = { path = "../wave-layout" }
 wave-paint = { path = "../wave-paint" }
 wave-text = { path = "../wave-text" }
+kitesurf-webgl = { path = "../webgl" }
 wind = { path = "../wind", default-features = false, features = [
   "annex-b",
   "local-unicode-normalize",

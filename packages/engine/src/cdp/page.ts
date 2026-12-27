@@ -35,6 +35,7 @@ import {
   resolveTarget,
   sessionOf,
   stubQueryDom,
+  type QueryDomArgs,
   type QueryDomResult,
 } from "./page-session.ts";
 import { emitOopifExecutionContext, emitOopifExecutionContextDestroyed } from "./runtime.ts";
@@ -1459,11 +1460,13 @@ export const pageDomain = defineDomain("Page", {
         MAX_SCREENCAST_FRAME_INTERVAL_MS,
         POLL_INTERVAL_MS,
       );
+      // Drop-V8 pipelines two frames so the wire RTT hides behind the next render.
+      const defaultMaxInFlight = ctx.env.KITESURF_DROP_V8 === "1" ? 2 : 1;
       const maxInFlight = clampInt(
         req.params?.maxFramesInFlight ?? req.params?.maxInFlight,
         1,
         MAX_SCREENCAST_FRAMES_IN_FLIGHT,
-        1,
+        defaultMaxInFlight,
       );
       const nextOwner = req.sessionId || undefined;
       const configurationVersion = ++target.screencastConfigurationVersion;
@@ -4139,11 +4142,13 @@ async function pumpPageTasks(
   const ps = target.pageScript;
   if (!ps) return null;
   try {
-    const r = await withTimeout(
-      stubQueryDom(ps, "pumpTasks", { armWakeAfterSeq, frameIntervalMs }),
-      timeoutMs,
-      "pumpTasks",
-    );
+    // nowMs sits outside the QueryDom contract; WaveWind reads it for a fresh frame clock.
+    const args: QueryDomArgs<"pumpTasks"> & { nowMs: number } = {
+      armWakeAfterSeq,
+      frameIntervalMs,
+      nowMs: Date.now(),
+    };
+    const r = await withTimeout(stubQueryDom(ps, "pumpTasks", args), timeoutMs, "pumpTasks");
     return {
       seq: typeof r?.seq === "number" ? r.seq : 0,
       animating: r?.animating === true,
@@ -4171,7 +4176,13 @@ function drivePageTasks(ctx: DispatchCtx, target: TargetState, loaded: Promise<u
     const start = Date.now();
     let idleSince: number | null = null;
     while (Date.now() - start < DRIVE_MAX_MS) {
-      if (browser.wsClosing || target.navigateGeneration !== generation) return;
+      if (
+        browser.wsClosing ||
+        target.navigateGeneration !== generation ||
+        browser.screencasts.has(target.targetId)
+      ) {
+        return;
+      }
       const r = await pumpPageTasks(target);
       if (!r || r.pumped < 0) return;
       if (r.pumped > 0) {
@@ -4210,7 +4221,9 @@ function scheduleNetworkIdleEmit(
       if (browser.wsClosing) return;
       const leftMs = NETWORK_IDLE_MAX_WAIT_MS - (Date.now() - start);
       if (leftMs <= 0) break;
-      await pumpPageTasks(target, Math.min(leftMs, PUMP_TASKS_TIMEOUT_MS));
+      if (!browser.screencasts.has(target.targetId)) {
+        await pumpPageTasks(target, Math.min(leftMs, PUMP_TASKS_TIMEOUT_MS));
+      }
       if (browser.wsClosing) return;
       tracker.drain();
       const inFlight = tracker.getInFlight();

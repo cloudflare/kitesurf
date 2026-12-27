@@ -35,6 +35,8 @@ export const SPECS = [
   "user-timing",
   "performance-timeline",
   "observable",
+  "webgl1",
+  "webgl2",
 ];
 
 export const CORE_TRAITS = [
@@ -60,6 +62,8 @@ export const CORE_TRAITS = [
   ["MutationObserver", "MutationObserverIdl"],
   ["URLPattern", "UrlPatternIdl"],
   ["Observable", "ObservableIdl"],
+  ["WebGLRenderingContext", "WebGLRenderingContextIdl"],
+  ["WebGL2RenderingContext", "WebGL2RenderingContextIdl"],
 ];
 
 const PENDING_CORE = [
@@ -102,6 +106,39 @@ const PENDING_CORE = [
   ["Text", "text nodes use the shared untyped character-data bindings"],
   ["TransformStream", "stream bindings still use untyped installers"],
   ["UIEvent", "event subclasses still use untyped event-init helpers"],
+  ["WebGLActiveInfo", "opaque handle / metadata bindings live in packages/wave-wind/src/webgl.rs"],
+  ["WebGLBuffer", "opaque handle / metadata bindings live in packages/wave-wind/src/webgl.rs"],
+  [
+    "WebGLContextEvent",
+    "opaque handle / metadata bindings live in packages/wave-wind/src/webgl.rs",
+  ],
+  ["WebGLFramebuffer", "opaque handle / metadata bindings live in packages/wave-wind/src/webgl.rs"],
+  ["WebGLProgram", "opaque handle / metadata bindings live in packages/wave-wind/src/webgl.rs"],
+  ["WebGLQuery", "opaque handle / metadata bindings live in packages/wave-wind/src/webgl.rs"],
+  [
+    "WebGLRenderbuffer",
+    "opaque handle / metadata bindings live in packages/wave-wind/src/webgl.rs",
+  ],
+  ["WebGLSampler", "opaque handle / metadata bindings live in packages/wave-wind/src/webgl.rs"],
+  ["WebGLShader", "opaque handle / metadata bindings live in packages/wave-wind/src/webgl.rs"],
+  [
+    "WebGLShaderPrecisionFormat",
+    "opaque handle / metadata bindings live in packages/wave-wind/src/webgl.rs",
+  ],
+  ["WebGLSync", "opaque handle / metadata bindings live in packages/wave-wind/src/webgl.rs"],
+  ["WebGLTexture", "opaque handle / metadata bindings live in packages/wave-wind/src/webgl.rs"],
+  [
+    "WebGLTransformFeedback",
+    "opaque handle / metadata bindings live in packages/wave-wind/src/webgl.rs",
+  ],
+  [
+    "WebGLUniformLocation",
+    "opaque handle / metadata bindings live in packages/wave-wind/src/webgl.rs",
+  ],
+  [
+    "WebGLVertexArrayObject",
+    "opaque handle / metadata bindings live in packages/wave-wind/src/webgl.rs",
+  ],
   ["Worker", "worker bindings still use untyped installers"],
   ["WritableStream", "stream bindings still use untyped installers"],
 ];

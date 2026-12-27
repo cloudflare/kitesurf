@@ -236,8 +236,19 @@ pub(super) fn cdp_record_scene(engine: &mut crate::WaveWindEngine, params: &Json
         );
         (scroll_x, scroll_y, frame)
     };
+    let binary = params
+        .get("binary")
+        .and_then(Json::as_bool)
+        .unwrap_or(false);
+    let scene_field = if binary {
+        let scene_len = frame.bytes.len();
+        crate::store_last_scene(frame.bytes);
+        ("sceneLen", Json::Number(scene_len as f64))
+    } else {
+        ("sceneBase64", Json::String(base64_encode(&frame.bytes)))
+    };
     Ok(json_obj(vec![
-        ("sceneBase64", Json::String(base64_encode(&frame.bytes))),
+        scene_field,
         ("width", Json::Number(f64::from(frame.width))),
         ("height", Json::Number(f64::from(frame.height))),
         ("scrollX", Json::Number(scroll_x)),

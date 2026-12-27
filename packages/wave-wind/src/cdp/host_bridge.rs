@@ -15,8 +15,8 @@ use wind::value::{ObjectId, Value};
 use wind::vm::{Vm, get_property, is_callable};
 
 use crate::state::{
-    SameDocNavRecord, StateGuard, StorageEventOp, TimerEntry, WaveWindHost, WaveWindState,
-    WorkerOutboundEvent, install_data, make_js_array, with_state, with_state_mut,
+    SameDocNavRecord, StateGuard, StorageEventOp, TimerEntry, TimerQueue, WaveWindHost,
+    WaveWindState, WorkerOutboundEvent, install_data, make_js_array, with_state, with_state_mut,
 };
 use crate::strings::{intern_js_str, with_js_str};
 use crate::traits::{WaveDocument, WaveElement};
@@ -45,6 +45,8 @@ pub(super) fn dispatch_host_bridge(
         "__ks.deliverXhr" => cdp_deliver_xhr(engine, params),
         "__ks.deliverScriptLoad" => cdp_deliver_script_load(engine, params),
         "__ks.deliverStyleLoad" => cdp_deliver_style_load(engine, params),
+        "__ks.deliverImageLoad" => cdp_deliver_image_load(engine, params),
+        "__ks.seedRuntime" => cdp_seed_runtime(engine, params),
         _ => Err(CdpError::new(-32601, format!("Method not found: {method}"))),
     }
 }
@@ -393,6 +395,28 @@ fn next_timer_json(state: &WaveWindState) -> Json {
     }
 }
 
+// A frame tick rounded a millisecond or two short of the next rAF must still fire it, so snap
+// the clock forward to the earliest nearly-due frame callback when nothing is due yet.
+fn snap_near_raf_due(timers: &mut TimerQueue) {
+    let now = timers.now_ms;
+    if timers
+        .entries
+        .iter()
+        .any(|e| !e.cancelled && e.due_ms <= now)
+    {
+        return;
+    }
+    let raf_due = timers
+        .entries
+        .iter()
+        .filter(|e| !e.cancelled && e.is_raf && e.due_ms > now && e.due_ms <= now + 16.0)
+        .map(|e| e.due_ms)
+        .reduce(f64::min);
+    if let Some(due) = raf_due {
+        timers.now_ms = due;
+    }
+}
+
 fn settle_host_jobs(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     if let Err(err) = wind::builtins::promise::drain_microtasks(vm, &mut *host, 256) {
         with_state_mut(|s| s.errors.push(format!("{err:?}")));
@@ -595,6 +619,8 @@ pub(super) fn cdp_deliver_worker_event(
     ok_true()
 }
 
+const XHR_DELIVER_GC_BYTES: usize = 16 * 1024;
+
 /// Delivers one async XHR reply onto its `XMLHttpRequest` object and fires its events.
 pub(super) fn cdp_deliver_xhr(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
     let id = params
@@ -636,6 +662,9 @@ pub(super) fn cdp_deliver_xhr(engine: &mut crate::WaveWindEngine, params: &Json)
         state.borrow_mut().errors.push(format!("{err:?}"));
     }
     settle_host_jobs(vm, &mut host);
+    if body.len() >= XHR_DELIVER_GC_BYTES {
+        let _ = vm.collect_garbage(&mut host);
+    }
     ok_true()
 }
 
@@ -725,6 +754,15 @@ pub(super) fn cdp_deliver_script_load(
     }
     super::runtime::drain_script_jobs(engine, &mut host);
     super::runtime::flush_pending_resources(engine, &mut host);
+    let ready_now = {
+        let s = engine.state.borrow();
+        s.deferred_dom_ready && s.pending_script_loads.is_empty()
+    };
+    if ready_now {
+        engine.state.borrow_mut().deferred_dom_ready = false;
+        let _ = engine.finish_dom_ready(&mut host);
+        super::runtime::flush_pending_resources(engine, &mut host);
+    }
     ok_true()
 }
 
@@ -802,6 +840,155 @@ pub(super) fn cdp_deliver_style_load(
     super::runtime::drain_script_jobs(engine, &mut host);
     super::runtime::flush_pending_resources(engine, &mut host);
     ok_true()
+}
+
+pub(super) fn cdp_deliver_image_load(
+    engine: &mut crate::WaveWindEngine,
+    params: &Json,
+) -> CdpResult {
+    let id = params
+        .get("id")
+        .and_then(Json::as_u32)
+        .ok_or_else(|| CdpError::new(-32602, "Missing or invalid parameter: id"))?;
+    let ok = opt_bool(params, "ok").unwrap_or(false);
+    let width = params.get("width").and_then(Json::as_u32).unwrap_or(0);
+    let height = params.get("height").and_then(Json::as_u32).unwrap_or(0);
+    let pending = {
+        let mut s = engine.state.borrow_mut();
+        let index = s.pending_image_loads.iter().position(|load| load.id == id);
+        let removed = index.map(|i| s.pending_image_loads.remove(i));
+        s.dispatched_image_loads.remove(&id);
+        removed
+    };
+    let Some(pending) = pending else {
+        return ok_true();
+    };
+    let Some(node) = wave_dom::NodeId::from_raw(pending.node_raw) else {
+        return ok_true();
+    };
+    let state = Rc::clone(&engine.state);
+    let mut host = WaveWindHost::new(Rc::clone(&state));
+    let _guard = StateGuard::enter(&state);
+    let node_live = state.borrow().page.doc.element(node).is_some_and(|el| {
+        let tag: &str = el.local_name.as_ref();
+        tag == "img"
+    });
+    if !node_live {
+        return ok_true();
+    }
+    let src_matches = {
+        let s = engine.state.borrow();
+        let raw = s
+            .page
+            .get_attribute(node, &markup5ever::LocalName::from("src"))
+            .map(|(_, value)| value.to_owned());
+        raw.is_some_and(|raw| {
+            let trimmed = raw.trim();
+            trimmed == pending.url.as_str()
+                || s.resolve_url(trimmed)
+                    .is_some_and(|u| u.as_str() == pending.url.as_str())
+        })
+    };
+    if !src_matches {
+        return ok_true();
+    }
+    let loaded = {
+        let mut s = engine.state.borrow_mut();
+        apply_delivered_image(&mut s, node, &pending.url, ok, width, height)
+    };
+    let event_type = if loaded { "load" } else { "error" };
+    super::runtime::dispatch_node_event(engine, &mut host, node, event_type);
+    super::runtime::drain_script_jobs(engine, &mut host);
+    super::runtime::flush_pending_resources(engine, &mut host);
+    let detached = engine
+        .state
+        .borrow()
+        .page
+        .doc
+        .links(node)
+        .is_some_and(|links| links.parent.is_none());
+    if ok && detached {
+        // Keep `resources.images` intact so multi-image loaders (such as 6-face WebGL cubemaps)
+        // can still upload earlier faces after the last `onload`, but drop the duplicate preload.
+        let mut s = engine.state.borrow_mut();
+        drop_preloaded_image_copy(&mut s, &pending.url);
+    }
+    ok_true()
+}
+
+/// Removes the duplicate `preloaded_resources` copy once `resources.images` holds the bytes.
+fn drop_preloaded_image_copy(state: &mut WaveWindState, url: &str) {
+    let base = url.split_once('#').map_or(url, |(base, _)| base);
+    if !state.resources.image_by_url.contains_key(url)
+        && !state.resources.image_by_url.contains_key(base)
+    {
+        return;
+    }
+    state.preloaded_resources.remove(url);
+    if base != url {
+        state.preloaded_resources.remove(base);
+    }
+}
+
+/// Applies a delivered `<img>` response to its replaced state, preferring decoded resource dims.
+fn apply_delivered_image(
+    state: &mut WaveWindState,
+    node: wave_dom::NodeId,
+    url: &str,
+    ok: bool,
+    width: u32,
+    height: u32,
+) -> bool {
+    if ok {
+        crate::resources::load_page_resources(state);
+        let mut entry = state.resources.image_entry(url);
+        if entry.is_none()
+            && let Some((base, _)) = url.split_once('#')
+        {
+            entry = state.resources.image_entry(base);
+        }
+        let dims = entry
+            .map(|(_, w, h)| (w, h))
+            .filter(|&(w, h)| w > 0 && h > 0)
+            .or_else(|| (width > 0 && height > 0).then_some((width, height)));
+        if let Some((w, h)) = dims {
+            set_image_replaced(state, node, url, w, h, true, false);
+            return true;
+        }
+    }
+    state.resources.image_failed.insert(url.to_owned());
+    set_image_replaced(state, node, url, 0, 0, false, true);
+    false
+}
+
+/// Stores loaded or failed image dimensions on `node` and invalidates its box and paint.
+fn set_image_replaced(
+    state: &mut WaveWindState,
+    node: wave_dom::NodeId,
+    url: &str,
+    width: u32,
+    height: u32,
+    loaded: bool,
+    failed: bool,
+) {
+    let image = wave_dom::element::ImageResourceState {
+        src: std::sync::Arc::from(url),
+        natural_width: width as f32,
+        natural_height: height as f32,
+        loaded,
+        dims_only: false,
+        request_id: 0,
+        failed,
+    };
+    let Some(slot) = state.page.doc.replaced_mut(node) else {
+        return;
+    };
+    *slot = Some(Box::new(wave_dom::element::ReplacedData::Image(image)));
+    state.page.doc.mark_node_dirty(node, false, true);
+    state.page.doc.mark_damage(
+        wave_dom::Damage::CONSTRUCT_BOX | wave_dom::Damage::LAYOUT | wave_dom::Damage::PAINT,
+    );
+    state.page.layout_dirty = true;
 }
 
 fn mark_unloaded_images_failed(state: &mut WaveWindState) {
@@ -983,6 +1170,25 @@ fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> 
             ])
         })
         .collect();
+    let image_load_json: Vec<Json> = {
+        let WaveWindState {
+            pending_image_loads,
+            dispatched_image_loads,
+            ..
+        } = &mut *s;
+        let mut out = Vec::new();
+        for load in pending_image_loads.iter() {
+            if !dispatched_image_loads.insert(load.id) {
+                continue;
+            }
+            out.push(json_obj(vec![
+                ("id", Json::Number(f64::from(load.id))),
+                ("nodeId", Json::Number(f64::from(load.node_raw))),
+                ("url", Json::String(load.url.clone())),
+            ]));
+        }
+        out
+    };
     let worker_json: Vec<Json> = worker_events
         .into_iter()
         .map(|event| match event {
@@ -1047,6 +1253,7 @@ fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> 
         ("pendingXhrs", Json::Array(xhr_json)),
         ("pendingScriptLoads", Json::Array(script_load_json)),
         ("pendingStyleLoads", Json::Array(style_load_json)),
+        ("pendingImageLoads", Json::Array(image_load_json)),
         ("workerEvents", Json::Array(worker_json)),
         ("frameEvents", Json::Array(frame_json)),
         ("nextTimerMs", next_timer),
@@ -1058,10 +1265,13 @@ fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> 
 }
 
 fn cdp_pump_timers(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
-    let advance_ms = opt_f64(params, "advanceMs").unwrap_or(0.0);
+    let advance_ms = opt_f64(params, "advanceMs").unwrap_or(0.0).max(0.0);
     {
         let mut s = engine.state.borrow_mut();
-        s.timers.now_ms += advance_ms.max(0.0);
+        s.timers.now_ms += advance_ms;
+        if advance_ms > 0.0 {
+            snap_near_raf_due(&mut s.timers);
+        }
     }
     let state = Rc::clone(&engine.state);
     let mut host = WaveWindHost::new(Rc::clone(&state));
@@ -1075,6 +1285,30 @@ fn cdp_pump_timers(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResu
         ("fired", Json::Number(fired as f64)),
         ("nextTimerMs", next_timer),
     ]))
+}
+
+fn cdp_seed_runtime(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
+    let seed_hi = params.get("seedHi").and_then(Json::as_u32);
+    let seed_lo = params.get("seedLo").and_then(Json::as_u32);
+    let date_base_ms = opt_f64(params, "dateBaseMs");
+    let mut s = engine.state.borrow_mut();
+    if seed_hi.is_some() || seed_lo.is_some() {
+        let seed = (u64::from(seed_hi.unwrap_or(0)) << 32) | u64::from(seed_lo.unwrap_or(0));
+        let mixed = seed ^ 0x9E37_79B9_7F4A_7C15;
+        s.rng_state = if mixed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            mixed
+        };
+        s.random_seed = s.rng_state.wrapping_mul(0xBF58_476D_1CE4_E5B9) | 1;
+    }
+    if let Some(base) = date_base_ms
+        && base.is_finite()
+        && base > 0.0
+    {
+        s.date_base_ms = base;
+    }
+    ok_true()
 }
 
 fn cdp_sync_cookies(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
@@ -1261,6 +1495,8 @@ fn cdp_set_init_scripts(engine: &mut crate::WaveWindEngine, params: &Json) -> Cd
     s.pending_history_traversals.clear();
     s.pending_script_loads.clear();
     s.pending_style_loads.clear();
+    s.pending_image_loads.clear();
+    s.dispatched_image_loads.clear();
     s.pending_style_hrefs.clear();
     s.handled_style_nodes.clear();
     s.pending_scripts.clear();

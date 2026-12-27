@@ -172,7 +172,9 @@ fn dispatch_ks_bridge(
         "__ks.deliverXhr" => super::host_bridge::cdp_deliver_xhr(engine, params),
         "__ks.deliverScriptLoad" => super::host_bridge::cdp_deliver_script_load(engine, params),
         "__ks.deliverStyleLoad" => super::host_bridge::cdp_deliver_style_load(engine, params),
-        "__ks.enableAsyncFetch"
+        "__ks.deliverImageLoad" => super::host_bridge::cdp_deliver_image_load(engine, params),
+        "__ks.seedRuntime"
+        | "__ks.enableAsyncFetch"
         | "__ks.deliverFetch"
         | "__ks.drainHostEvents"
         | "__ks.pumpTimers"

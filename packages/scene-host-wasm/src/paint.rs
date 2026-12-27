@@ -19,6 +19,12 @@ pub(crate) mod scene_decode;
 pub(crate) mod scene_record;
 #[allow(
     dead_code,
+    reason = "Shared codec; each crate uses a subset of its encode/decode entry points."
+)]
+#[path = "../../core/src/paint/quad2x2.rs"]
+pub(crate) mod quad2x2;
+#[allow(
+    dead_code,
     reason = "The byte ABI exposes a replay subset; kitesurf-core checks the full replay module."
 )]
 #[path = "../../core/src/paint/scene_replay.rs"]

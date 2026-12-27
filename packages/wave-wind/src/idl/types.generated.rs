@@ -10,7 +10,7 @@
 use crate::binding_macros::{FromJs, IntoJs};
 use crate::idl::{
     dict_prop, dict_prop_nullable, dict_prop_opt, dict_prop_opt_nullish, dict_prop_required,
-    dict_prop_with, dict_prop_with_str, empty_array_value,
+    dict_prop_with, dict_prop_with_str, empty_array_value, empty_object_value,
 };
 use wind::error::JsError;
 use wind::host::HostHooks;
@@ -831,53 +831,6 @@ impl FromJs for CanvasTextRendering {
 }
 
 impl IntoJs for CanvasTextRendering {
-    fn into_js(self, vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
-        self.as_idl_str().into_js(vm, host)
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CanvasToneMappingMode {
-    Standard,
-    Extended,
-}
-
-impl Default for CanvasToneMappingMode {
-    fn default() -> Self {
-        Self::Standard
-    }
-}
-
-impl CanvasToneMappingMode {
-    pub fn from_idl_str(s: &str) -> Option<Self> {
-        match s {
-            "standard" => Some(Self::Standard),
-            "extended" => Some(Self::Extended),
-            _ => None,
-        }
-    }
-
-    pub const fn as_idl_str(self) -> &'static str {
-        match self {
-            Self::Standard => "standard",
-            Self::Extended => "extended",
-        }
-    }
-}
-
-impl FromJs for CanvasToneMappingMode {
-    fn from_js(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Result<Self, JsError> {
-        let text = crate::binding_macros::js_to_string(vm, host, value)?;
-        match Self::from_idl_str(&text) {
-            Some(value) => Ok(value),
-            None => Err(crate::state::type_error(
-                "invalid CanvasToneMappingMode value",
-            )),
-        }
-    }
-}
-
-impl IntoJs for CanvasToneMappingMode {
     fn into_js(self, vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
         self.as_idl_str().into_js(vm, host)
     }
@@ -2898,6 +2851,56 @@ impl IntoJs for TextTrackMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum WebGLPowerPreference {
+    Default,
+    LowPower,
+    HighPerformance,
+}
+
+impl Default for WebGLPowerPreference {
+    fn default() -> Self {
+        Self::Default
+    }
+}
+
+impl WebGLPowerPreference {
+    pub fn from_idl_str(s: &str) -> Option<Self> {
+        match s {
+            "default" => Some(Self::Default),
+            "low-power" => Some(Self::LowPower),
+            "high-performance" => Some(Self::HighPerformance),
+            _ => None,
+        }
+    }
+
+    pub const fn as_idl_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::LowPower => "low-power",
+            Self::HighPerformance => "high-performance",
+        }
+    }
+}
+
+impl FromJs for WebGLPowerPreference {
+    fn from_js(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Result<Self, JsError> {
+        let text = crate::binding_macros::js_to_string(vm, host, value)?;
+        match Self::from_idl_str(&text) {
+            Some(value) => Ok(value),
+            None => Err(crate::state::type_error(
+                "invalid WebGLPowerPreference value",
+            )),
+        }
+    }
+}
+
+impl IntoJs for WebGLPowerPreference {
+    fn into_js(self, vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> Result<Value, JsError> {
+        self.as_idl_str().into_js(vm, host)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WorkerType {
     Classic,
     Module,
@@ -3242,7 +3245,6 @@ pub struct CanvasRenderingContext2DSettings {
     pub alpha: bool,
     pub desynchronized: bool,
     pub colorSpace: PredefinedColorSpace,
-    pub toneMapping: CanvasToneMapping,
     pub colorType: CanvasColorType,
     pub willReadFrequently: bool,
 }
@@ -3264,13 +3266,6 @@ impl FromJs for CanvasRenderingContext2DSettings {
                 "colorSpace",
                 PredefinedColorSpace::Srgb,
             )?,
-            toneMapping: dict_prop::<CanvasToneMapping>(
-                vm,
-                host,
-                value,
-                "toneMapping",
-                CanvasToneMapping::default(),
-            )?,
             colorType: dict_prop::<CanvasColorType>(
                 vm,
                 host,
@@ -3279,30 +3274,6 @@ impl FromJs for CanvasRenderingContext2DSettings {
                 CanvasColorType::Unorm8,
             )?,
             willReadFrequently: dict_prop::<bool>(vm, host, value, "willReadFrequently", false)?,
-        })
-    }
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct CanvasToneMapping {
-    pub mode: CanvasToneMappingMode,
-}
-
-impl FromJs for CanvasToneMapping {
-    fn from_js(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Result<Self, JsError> {
-        if !value.is_object() && !value.is_nullish() {
-            return Err(crate::state::type_error(
-                "dictionary value is not an object",
-            ));
-        }
-        Ok(Self {
-            mode: dict_prop::<CanvasToneMappingMode>(
-                vm,
-                host,
-                value,
-                "mode",
-                CanvasToneMappingMode::Standard,
-            )?,
         })
     }
 }
@@ -5115,7 +5086,7 @@ impl FromJs for PageTransitionEventInit {
 
 #[derive(Clone, Debug, Default)]
 pub struct ParseHTMLUnsafeOptions {
-    pub sanitizer: Option<Value>,
+    pub sanitizer: Value,
 }
 
 impl FromJs for ParseHTMLUnsafeOptions {
@@ -5126,7 +5097,7 @@ impl FromJs for ParseHTMLUnsafeOptions {
             ));
         }
         Ok(Self {
-            sanitizer: dict_prop_opt::<Value>(vm, host, value, "sanitizer")?,
+            sanitizer: dict_prop_with(vm, host, value, "sanitizer", empty_object_value)?,
         })
     }
 }
@@ -5632,7 +5603,6 @@ pub struct SanitizerConfig {
     pub removeAttributes: Option<Value>,
     pub comments: Option<bool>,
     pub dataAttributes: Option<bool>,
-    pub javascriptURLs: Option<bool>,
 }
 
 impl FromJs for SanitizerConfig {
@@ -5667,7 +5637,6 @@ impl FromJs for SanitizerConfig {
             removeAttributes: dict_prop_opt::<Value>(vm, host, value, "removeAttributes")?,
             comments: dict_prop_opt::<bool>(vm, host, value, "comments")?,
             dataAttributes: dict_prop_opt::<bool>(vm, host, value, "dataAttributes")?,
-            javascriptURLs: dict_prop_opt::<bool>(vm, host, value, "javascriptURLs")?,
         })
     }
 }
@@ -5819,24 +5788,6 @@ impl FromJs for ScrollOptions {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct ScrollResult {
-    pub interrupted: bool,
-}
-
-impl FromJs for ScrollResult {
-    fn from_js(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Result<Self, JsError> {
-        if !value.is_object() && !value.is_nullish() {
-            return Err(crate::state::type_error(
-                "dictionary value is not an object",
-            ));
-        }
-        Ok(Self {
-            interrupted: dict_prop_required::<bool>(vm, host, value, "interrupted")?,
-        })
-    }
-}
-
-#[derive(Clone, Debug, Default)]
 pub struct ScrollToOptions {
     pub behavior: ScrollBehavior,
     pub left: Option<f64>,
@@ -5884,7 +5835,7 @@ impl FromJs for SetHTMLOptions {
 
 #[derive(Clone, Debug, Default)]
 pub struct SetHTMLUnsafeOptions {
-    pub sanitizer: Option<Value>,
+    pub sanitizer: Value,
     pub runScripts: bool,
 }
 
@@ -5896,7 +5847,7 @@ impl FromJs for SetHTMLUnsafeOptions {
             ));
         }
         Ok(Self {
-            sanitizer: dict_prop_opt::<Value>(vm, host, value, "sanitizer")?,
+            sanitizer: dict_prop_with(vm, host, value, "sanitizer", empty_object_value)?,
             runScripts: dict_prop::<bool>(vm, host, value, "runScripts", false)?,
         })
     }
@@ -5906,9 +5857,9 @@ impl FromJs for SetHTMLUnsafeOptions {
 pub struct ShadowRootInit {
     pub mode: ShadowRootMode,
     pub delegatesFocus: bool,
-    pub serializable: bool,
     pub slotAssignment: SlotAssignmentMode,
     pub clonable: bool,
+    pub serializable: bool,
     pub customElementRegistry: Option<Value>,
 }
 
@@ -5922,7 +5873,6 @@ impl FromJs for ShadowRootInit {
         Ok(Self {
             mode: dict_prop_required::<ShadowRootMode>(vm, host, value, "mode")?,
             delegatesFocus: dict_prop::<bool>(vm, host, value, "delegatesFocus", false)?,
-            serializable: dict_prop::<bool>(vm, host, value, "serializable", false)?,
             slotAssignment: dict_prop::<SlotAssignmentMode>(
                 vm,
                 host,
@@ -5931,6 +5881,7 @@ impl FromJs for ShadowRootInit {
                 SlotAssignmentMode::Named,
             )?,
             clonable: dict_prop::<bool>(vm, host, value, "clonable", false)?,
+            serializable: dict_prop::<bool>(vm, host, value, "serializable", false)?,
             customElementRegistry: dict_prop_opt_nullish::<Value>(
                 vm,
                 host,
@@ -6560,6 +6511,82 @@ impl FromJs for ValidityStateFlags {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct WebGLContextAttributes {
+    pub alpha: bool,
+    pub depth: bool,
+    pub stencil: bool,
+    pub antialias: bool,
+    pub premultipliedAlpha: bool,
+    pub preserveDrawingBuffer: bool,
+    pub powerPreference: WebGLPowerPreference,
+    pub failIfMajorPerformanceCaveat: bool,
+    pub desynchronized: bool,
+}
+
+impl FromJs for WebGLContextAttributes {
+    fn from_js(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Result<Self, JsError> {
+        if !value.is_object() && !value.is_nullish() {
+            return Err(crate::state::type_error(
+                "dictionary value is not an object",
+            ));
+        }
+        Ok(Self {
+            alpha: dict_prop::<bool>(vm, host, value, "alpha", true)?,
+            depth: dict_prop::<bool>(vm, host, value, "depth", true)?,
+            stencil: dict_prop::<bool>(vm, host, value, "stencil", false)?,
+            antialias: dict_prop::<bool>(vm, host, value, "antialias", true)?,
+            premultipliedAlpha: dict_prop::<bool>(vm, host, value, "premultipliedAlpha", true)?,
+            preserveDrawingBuffer: dict_prop::<bool>(
+                vm,
+                host,
+                value,
+                "preserveDrawingBuffer",
+                false,
+            )?,
+            powerPreference: dict_prop::<WebGLPowerPreference>(
+                vm,
+                host,
+                value,
+                "powerPreference",
+                WebGLPowerPreference::Default,
+            )?,
+            failIfMajorPerformanceCaveat: dict_prop::<bool>(
+                vm,
+                host,
+                value,
+                "failIfMajorPerformanceCaveat",
+                false,
+            )?,
+            desynchronized: dict_prop::<bool>(vm, host, value, "desynchronized", false)?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct WebGLContextEventInit {
+    pub bubbles: bool,
+    pub cancelable: bool,
+    pub composed: bool,
+    pub statusMessage: String,
+}
+
+impl FromJs for WebGLContextEventInit {
+    fn from_js(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> Result<Self, JsError> {
+        if !value.is_object() && !value.is_nullish() {
+            return Err(crate::state::type_error(
+                "dictionary value is not an object",
+            ));
+        }
+        Ok(Self {
+            bubbles: dict_prop::<bool>(vm, host, value, "bubbles", false)?,
+            cancelable: dict_prop::<bool>(vm, host, value, "cancelable", false)?,
+            composed: dict_prop::<bool>(vm, host, value, "composed", false)?,
+            statusMessage: dict_prop::<String>(vm, host, value, "statusMessage", "".to_owned())?,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct WheelEventInit {
     pub bubbles: bool,
     pub cancelable: bool,
@@ -6939,17 +6966,11 @@ pub trait ElementIdl {
     ) -> Result<Option<Value>, JsError>;
     fn insertAdjacentText(&self, r#where: String, data: String) -> Result<(), JsError>;
     fn setHTML(&self, html: String, options: Option<SetHTMLOptions>) -> Result<(), JsError>;
-    fn appendHTML(&self, html: String, options: Option<SetHTMLOptions>) -> Result<(), JsError>;
-    fn prependHTML(&self, html: String, options: Option<SetHTMLOptions>) -> Result<(), JsError>;
-    fn streamHTML(&self, options: Option<SetHTMLOptions>) -> Result<Value, JsError>;
-    fn streamAppendHTML(&self, options: Option<SetHTMLOptions>) -> Result<Value, JsError>;
-    fn streamPrependHTML(&self, options: Option<SetHTMLOptions>) -> Result<Value, JsError>;
-    fn setHTMLUnsafe(&self, html: Value, options: Option<Value>) -> Result<(), JsError>;
-    fn appendHTMLUnsafe(&self, html: Value, options: Option<Value>) -> Result<(), JsError>;
-    fn prependHTMLUnsafe(&self, html: Value, options: Option<Value>) -> Result<(), JsError>;
-    fn streamHTMLUnsafe(&self, options: Option<Value>) -> Result<Value, JsError>;
-    fn streamAppendHTMLUnsafe(&self, options: Option<Value>) -> Result<Value, JsError>;
-    fn streamPrependHTMLUnsafe(&self, options: Option<Value>) -> Result<Value, JsError>;
+    fn setHTMLUnsafe(
+        &self,
+        html: Value,
+        options: Option<SetHTMLUnsafeOptions>,
+    ) -> Result<(), JsError>;
     fn getHTML(&self, options: Option<GetHTMLOptions>) -> Result<String, JsError>;
     fn innerHTML(&self) -> Result<Value, JsError>;
     fn set_innerHTML(&self, value: Value) -> Result<(), JsError>;
@@ -6989,19 +7010,6 @@ pub trait ElementIdl {
     fn querySelectorAll(&self, selectors: String) -> Result<Value, JsError>;
     fn previousElementSibling(&self) -> Result<Option<Value>, JsError>;
     fn nextElementSibling(&self) -> Result<Option<Value>, JsError>;
-    fn beforeHTML(&self, html: String, options: Option<SetHTMLOptions>) -> Result<(), JsError>;
-    fn afterHTML(&self, html: String, options: Option<SetHTMLOptions>) -> Result<(), JsError>;
-    fn replaceWithHTML(&self, html: String, options: Option<SetHTMLOptions>)
-    -> Result<(), JsError>;
-    fn streamBeforeHTML(&self, options: Option<SetHTMLOptions>) -> Result<Value, JsError>;
-    fn streamAfterHTML(&self, options: Option<SetHTMLOptions>) -> Result<Value, JsError>;
-    fn streamReplaceWithHTML(&self, options: Option<SetHTMLOptions>) -> Result<Value, JsError>;
-    fn beforeHTMLUnsafe(&self, html: Value, options: Option<Value>) -> Result<(), JsError>;
-    fn afterHTMLUnsafe(&self, html: Value, options: Option<Value>) -> Result<(), JsError>;
-    fn replaceWithHTMLUnsafe(&self, html: Value, options: Option<Value>) -> Result<(), JsError>;
-    fn streamBeforeHTMLUnsafe(&self, options: Option<Value>) -> Result<Value, JsError>;
-    fn streamAfterHTMLUnsafe(&self, options: Option<Value>) -> Result<Value, JsError>;
-    fn streamReplaceWithHTMLUnsafe(&self, options: Option<Value>) -> Result<Value, JsError>;
     fn before(&self, nodes: &[Value]) -> Result<(), JsError>;
     fn after(&self, nodes: &[Value]) -> Result<(), JsError>;
     fn replaceWith(&self, nodes: &[Value]) -> Result<(), JsError>;
@@ -7191,7 +7199,10 @@ pub trait DocumentIdl {
         whatToShow: Option<u32>,
         filter: Option<Value>,
     ) -> Result<Value, JsError>;
-    fn static_parseHTMLUnsafe(html: Value, options: Option<Value>) -> Result<Value, JsError>;
+    fn static_parseHTMLUnsafe(
+        html: Value,
+        options: Option<ParseHTMLUnsafeOptions>,
+    ) -> Result<Value, JsError>;
     fn static_parseHTML(html: String, options: Option<SetHTMLOptions>) -> Result<Value, JsError>;
     fn location(&self) -> Result<Option<Value>, JsError>;
     fn domain(&self) -> Result<String, JsError>;
@@ -8206,4 +8217,935 @@ pub trait ObservableIdl {
         initialValue: Option<Value>,
         options: Option<SubscribeOptions>,
     ) -> Result<Value, JsError>;
+}
+
+pub trait WebGLRenderingContextIdl {
+    fn canvas(&self) -> Result<Value, JsError>;
+    fn drawingBufferWidth(&self) -> Result<i32, JsError>;
+    fn drawingBufferHeight(&self) -> Result<i32, JsError>;
+    fn drawingBufferFormat(&self) -> Result<u32, JsError>;
+    fn drawingBufferColorSpace(&self) -> Result<PredefinedColorSpace, JsError>;
+    fn set_drawingBufferColorSpace(&self, value: PredefinedColorSpace) -> Result<(), JsError>;
+    fn unpackColorSpace(&self) -> Result<PredefinedColorSpace, JsError>;
+    fn set_unpackColorSpace(&self, value: PredefinedColorSpace) -> Result<(), JsError>;
+    fn getContextAttributes(&self) -> Result<Option<WebGLContextAttributes>, JsError>;
+    fn isContextLost(&self) -> Result<bool, JsError>;
+    fn getSupportedExtensions(&self) -> Result<Option<Vec<String>>, JsError>;
+    fn getExtension(&self, name: String) -> Result<Option<Value>, JsError>;
+    fn drawingBufferStorage(
+        &self,
+        sizedFormat: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<(), JsError>;
+    fn activeTexture(&self, texture: u32) -> Result<(), JsError>;
+    fn attachShader(&self, program: Value, shader: Value) -> Result<(), JsError>;
+    fn bindAttribLocation(&self, program: Value, index: u32, name: String) -> Result<(), JsError>;
+    fn bindBuffer(&self, target: u32, buffer: Option<Value>) -> Result<(), JsError>;
+    fn bindFramebuffer(&self, target: u32, framebuffer: Option<Value>) -> Result<(), JsError>;
+    fn bindRenderbuffer(&self, target: u32, renderbuffer: Option<Value>) -> Result<(), JsError>;
+    fn bindTexture(&self, target: u32, texture: Option<Value>) -> Result<(), JsError>;
+    fn blendColor(&self, red: f32, green: f32, blue: f32, alpha: f32) -> Result<(), JsError>;
+    fn blendEquation(&self, mode: u32) -> Result<(), JsError>;
+    fn blendEquationSeparate(&self, modeRGB: u32, modeAlpha: u32) -> Result<(), JsError>;
+    fn blendFunc(&self, sfactor: u32, dfactor: u32) -> Result<(), JsError>;
+    fn blendFuncSeparate(
+        &self,
+        srcRGB: u32,
+        dstRGB: u32,
+        srcAlpha: u32,
+        dstAlpha: u32,
+    ) -> Result<(), JsError>;
+    fn checkFramebufferStatus(&self, target: u32) -> Result<u32, JsError>;
+    fn clear(&self, mask: u32) -> Result<(), JsError>;
+    fn clearColor(&self, red: f32, green: f32, blue: f32, alpha: f32) -> Result<(), JsError>;
+    fn clearDepth(&self, depth: f32) -> Result<(), JsError>;
+    fn clearStencil(&self, s: i32) -> Result<(), JsError>;
+    fn colorMask(&self, red: bool, green: bool, blue: bool, alpha: bool) -> Result<(), JsError>;
+    fn compileShader(&self, shader: Value) -> Result<(), JsError>;
+    fn copyTexImage2D(
+        &self,
+        target: u32,
+        level: i32,
+        internalformat: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        border: i32,
+    ) -> Result<(), JsError>;
+    fn copyTexSubImage2D(
+        &self,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> Result<(), JsError>;
+    fn createBuffer(&self) -> Result<Value, JsError>;
+    fn createFramebuffer(&self) -> Result<Value, JsError>;
+    fn createProgram(&self) -> Result<Value, JsError>;
+    fn createRenderbuffer(&self) -> Result<Value, JsError>;
+    fn createShader(&self, r#type: u32) -> Result<Option<Value>, JsError>;
+    fn createTexture(&self) -> Result<Value, JsError>;
+    fn cullFace(&self, mode: u32) -> Result<(), JsError>;
+    fn deleteBuffer(&self, buffer: Option<Value>) -> Result<(), JsError>;
+    fn deleteFramebuffer(&self, framebuffer: Option<Value>) -> Result<(), JsError>;
+    fn deleteProgram(&self, program: Option<Value>) -> Result<(), JsError>;
+    fn deleteRenderbuffer(&self, renderbuffer: Option<Value>) -> Result<(), JsError>;
+    fn deleteShader(&self, shader: Option<Value>) -> Result<(), JsError>;
+    fn deleteTexture(&self, texture: Option<Value>) -> Result<(), JsError>;
+    fn depthFunc(&self, func: u32) -> Result<(), JsError>;
+    fn depthMask(&self, flag: bool) -> Result<(), JsError>;
+    fn depthRange(&self, zNear: f32, zFar: f32) -> Result<(), JsError>;
+    fn detachShader(&self, program: Value, shader: Value) -> Result<(), JsError>;
+    fn disable(&self, cap: u32) -> Result<(), JsError>;
+    fn disableVertexAttribArray(&self, index: u32) -> Result<(), JsError>;
+    fn drawArrays(&self, mode: u32, first: i32, count: i32) -> Result<(), JsError>;
+    fn drawElements(&self, mode: u32, count: i32, r#type: u32, offset: i64) -> Result<(), JsError>;
+    fn enable(&self, cap: u32) -> Result<(), JsError>;
+    fn enableVertexAttribArray(&self, index: u32) -> Result<(), JsError>;
+    fn finish(&self) -> Result<(), JsError>;
+    fn flush(&self) -> Result<(), JsError>;
+    fn framebufferRenderbuffer(
+        &self,
+        target: u32,
+        attachment: u32,
+        renderbuffertarget: u32,
+        renderbuffer: Option<Value>,
+    ) -> Result<(), JsError>;
+    fn framebufferTexture2D(
+        &self,
+        target: u32,
+        attachment: u32,
+        textarget: u32,
+        texture: Option<Value>,
+        level: i32,
+    ) -> Result<(), JsError>;
+    fn frontFace(&self, mode: u32) -> Result<(), JsError>;
+    fn generateMipmap(&self, target: u32) -> Result<(), JsError>;
+    fn getActiveAttrib(&self, program: Value, index: u32) -> Result<Option<Value>, JsError>;
+    fn getActiveUniform(&self, program: Value, index: u32) -> Result<Option<Value>, JsError>;
+    fn getAttachedShaders(&self, program: Value) -> Result<Option<Vec<Value>>, JsError>;
+    fn getAttribLocation(&self, program: Value, name: String) -> Result<i32, JsError>;
+    fn getBufferParameter(&self, target: u32, pname: u32) -> Result<Value, JsError>;
+    fn getParameter(&self, pname: u32) -> Result<Value, JsError>;
+    fn getError(&self) -> Result<u32, JsError>;
+    fn getFramebufferAttachmentParameter(
+        &self,
+        target: u32,
+        attachment: u32,
+        pname: u32,
+    ) -> Result<Value, JsError>;
+    fn getProgramParameter(&self, program: Value, pname: u32) -> Result<Value, JsError>;
+    fn getProgramInfoLog(&self, program: Value) -> Result<Option<String>, JsError>;
+    fn getRenderbufferParameter(&self, target: u32, pname: u32) -> Result<Value, JsError>;
+    fn getShaderParameter(&self, shader: Value, pname: u32) -> Result<Value, JsError>;
+    fn getShaderPrecisionFormat(
+        &self,
+        shadertype: u32,
+        precisiontype: u32,
+    ) -> Result<Option<Value>, JsError>;
+    fn getShaderInfoLog(&self, shader: Value) -> Result<Option<String>, JsError>;
+    fn getShaderSource(&self, shader: Value) -> Result<Option<String>, JsError>;
+    fn getTexParameter(&self, target: u32, pname: u32) -> Result<Value, JsError>;
+    fn getUniform(&self, program: Value, location: Value) -> Result<Value, JsError>;
+    fn getUniformLocation(&self, program: Value, name: String) -> Result<Option<Value>, JsError>;
+    fn getVertexAttrib(&self, index: u32, pname: u32) -> Result<Value, JsError>;
+    fn getVertexAttribOffset(&self, index: u32, pname: u32) -> Result<i64, JsError>;
+    fn hint(&self, target: u32, mode: u32) -> Result<(), JsError>;
+    fn isBuffer(&self, buffer: Option<Value>) -> Result<bool, JsError>;
+    fn isEnabled(&self, cap: u32) -> Result<bool, JsError>;
+    fn isFramebuffer(&self, framebuffer: Option<Value>) -> Result<bool, JsError>;
+    fn isProgram(&self, program: Option<Value>) -> Result<bool, JsError>;
+    fn isRenderbuffer(&self, renderbuffer: Option<Value>) -> Result<bool, JsError>;
+    fn isShader(&self, shader: Option<Value>) -> Result<bool, JsError>;
+    fn isTexture(&self, texture: Option<Value>) -> Result<bool, JsError>;
+    fn lineWidth(&self, width: f32) -> Result<(), JsError>;
+    fn linkProgram(&self, program: Value) -> Result<(), JsError>;
+    fn pixelStorei(&self, pname: u32, param: i32) -> Result<(), JsError>;
+    fn polygonOffset(&self, factor: f32, units: f32) -> Result<(), JsError>;
+    fn renderbufferStorage(
+        &self,
+        target: u32,
+        internalformat: u32,
+        width: i32,
+        height: i32,
+    ) -> Result<(), JsError>;
+    fn sampleCoverage(&self, value: f32, invert: bool) -> Result<(), JsError>;
+    fn scissor(&self, x: i32, y: i32, width: i32, height: i32) -> Result<(), JsError>;
+    fn shaderSource(&self, shader: Value, source: String) -> Result<(), JsError>;
+    fn stencilFunc(&self, func: u32, r#ref: i32, mask: u32) -> Result<(), JsError>;
+    fn stencilFuncSeparate(
+        &self,
+        face: u32,
+        func: u32,
+        r#ref: i32,
+        mask: u32,
+    ) -> Result<(), JsError>;
+    fn stencilMask(&self, mask: u32) -> Result<(), JsError>;
+    fn stencilMaskSeparate(&self, face: u32, mask: u32) -> Result<(), JsError>;
+    fn stencilOp(&self, fail: u32, zfail: u32, zpass: u32) -> Result<(), JsError>;
+    fn stencilOpSeparate(
+        &self,
+        face: u32,
+        fail: u32,
+        zfail: u32,
+        zpass: u32,
+    ) -> Result<(), JsError>;
+    fn texParameterf(&self, target: u32, pname: u32, param: f32) -> Result<(), JsError>;
+    fn texParameteri(&self, target: u32, pname: u32, param: i32) -> Result<(), JsError>;
+    fn uniform1f(&self, location: Option<Value>, x: f32) -> Result<(), JsError>;
+    fn uniform2f(&self, location: Option<Value>, x: f32, y: f32) -> Result<(), JsError>;
+    fn uniform3f(&self, location: Option<Value>, x: f32, y: f32, z: f32) -> Result<(), JsError>;
+    fn uniform4f(
+        &self,
+        location: Option<Value>,
+        x: f32,
+        y: f32,
+        z: f32,
+        w: f32,
+    ) -> Result<(), JsError>;
+    fn uniform1i(&self, location: Option<Value>, x: i32) -> Result<(), JsError>;
+    fn uniform2i(&self, location: Option<Value>, x: i32, y: i32) -> Result<(), JsError>;
+    fn uniform3i(&self, location: Option<Value>, x: i32, y: i32, z: i32) -> Result<(), JsError>;
+    fn uniform4i(
+        &self,
+        location: Option<Value>,
+        x: i32,
+        y: i32,
+        z: i32,
+        w: i32,
+    ) -> Result<(), JsError>;
+    fn useProgram(&self, program: Option<Value>) -> Result<(), JsError>;
+    fn validateProgram(&self, program: Value) -> Result<(), JsError>;
+    fn vertexAttrib1f(&self, index: u32, x: f32) -> Result<(), JsError>;
+    fn vertexAttrib2f(&self, index: u32, x: f32, y: f32) -> Result<(), JsError>;
+    fn vertexAttrib3f(&self, index: u32, x: f32, y: f32, z: f32) -> Result<(), JsError>;
+    fn vertexAttrib4f(&self, index: u32, x: f32, y: f32, z: f32, w: f32) -> Result<(), JsError>;
+    fn vertexAttrib1fv(&self, index: u32, values: Value) -> Result<(), JsError>;
+    fn vertexAttrib2fv(&self, index: u32, values: Value) -> Result<(), JsError>;
+    fn vertexAttrib3fv(&self, index: u32, values: Value) -> Result<(), JsError>;
+    fn vertexAttrib4fv(&self, index: u32, values: Value) -> Result<(), JsError>;
+    fn vertexAttribPointer(
+        &self,
+        index: u32,
+        size: i32,
+        r#type: u32,
+        normalized: bool,
+        stride: i32,
+        offset: i64,
+    ) -> Result<(), JsError>;
+    fn viewport(&self, x: i32, y: i32, width: i32, height: i32) -> Result<(), JsError>;
+    fn bufferData(&self, args: &[Value]) -> Result<Value, JsError>;
+    fn bufferSubData(&self, target: u32, offset: i64, data: Value) -> Result<(), JsError>;
+    fn compressedTexImage2D(
+        &self,
+        target: u32,
+        level: i32,
+        internalformat: u32,
+        width: i32,
+        height: i32,
+        border: i32,
+        data: Value,
+    ) -> Result<(), JsError>;
+    fn compressedTexSubImage2D(
+        &self,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        data: Value,
+    ) -> Result<(), JsError>;
+    fn readPixels(
+        &self,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        format: u32,
+        r#type: u32,
+        pixels: Option<Value>,
+    ) -> Result<(), JsError>;
+    fn texImage2D(&self, args: &[Value]) -> Result<Value, JsError>;
+    fn texSubImage2D(&self, args: &[Value]) -> Result<Value, JsError>;
+    fn uniform1fv(&self, location: Option<Value>, v: Value) -> Result<(), JsError>;
+    fn uniform2fv(&self, location: Option<Value>, v: Value) -> Result<(), JsError>;
+    fn uniform3fv(&self, location: Option<Value>, v: Value) -> Result<(), JsError>;
+    fn uniform4fv(&self, location: Option<Value>, v: Value) -> Result<(), JsError>;
+    fn uniform1iv(&self, location: Option<Value>, v: Value) -> Result<(), JsError>;
+    fn uniform2iv(&self, location: Option<Value>, v: Value) -> Result<(), JsError>;
+    fn uniform3iv(&self, location: Option<Value>, v: Value) -> Result<(), JsError>;
+    fn uniform4iv(&self, location: Option<Value>, v: Value) -> Result<(), JsError>;
+    fn uniformMatrix2fv(
+        &self,
+        location: Option<Value>,
+        transpose: bool,
+        value: Value,
+    ) -> Result<(), JsError>;
+    fn uniformMatrix3fv(
+        &self,
+        location: Option<Value>,
+        transpose: bool,
+        value: Value,
+    ) -> Result<(), JsError>;
+    fn uniformMatrix4fv(
+        &self,
+        location: Option<Value>,
+        transpose: bool,
+        value: Value,
+    ) -> Result<(), JsError>;
+}
+
+pub trait WebGL2RenderingContextIdl {
+    fn canvas(&self) -> Result<Value, JsError>;
+    fn drawingBufferWidth(&self) -> Result<i32, JsError>;
+    fn drawingBufferHeight(&self) -> Result<i32, JsError>;
+    fn drawingBufferFormat(&self) -> Result<u32, JsError>;
+    fn drawingBufferColorSpace(&self) -> Result<PredefinedColorSpace, JsError>;
+    fn set_drawingBufferColorSpace(&self, value: PredefinedColorSpace) -> Result<(), JsError>;
+    fn unpackColorSpace(&self) -> Result<PredefinedColorSpace, JsError>;
+    fn set_unpackColorSpace(&self, value: PredefinedColorSpace) -> Result<(), JsError>;
+    fn getContextAttributes(&self) -> Result<Option<WebGLContextAttributes>, JsError>;
+    fn isContextLost(&self) -> Result<bool, JsError>;
+    fn getSupportedExtensions(&self) -> Result<Option<Vec<String>>, JsError>;
+    fn getExtension(&self, name: String) -> Result<Option<Value>, JsError>;
+    fn drawingBufferStorage(
+        &self,
+        sizedFormat: u32,
+        width: u32,
+        height: u32,
+    ) -> Result<(), JsError>;
+    fn activeTexture(&self, texture: u32) -> Result<(), JsError>;
+    fn attachShader(&self, program: Value, shader: Value) -> Result<(), JsError>;
+    fn bindAttribLocation(&self, program: Value, index: u32, name: String) -> Result<(), JsError>;
+    fn bindBuffer(&self, target: u32, buffer: Option<Value>) -> Result<(), JsError>;
+    fn bindFramebuffer(&self, target: u32, framebuffer: Option<Value>) -> Result<(), JsError>;
+    fn bindRenderbuffer(&self, target: u32, renderbuffer: Option<Value>) -> Result<(), JsError>;
+    fn bindTexture(&self, target: u32, texture: Option<Value>) -> Result<(), JsError>;
+    fn blendColor(&self, red: f32, green: f32, blue: f32, alpha: f32) -> Result<(), JsError>;
+    fn blendEquation(&self, mode: u32) -> Result<(), JsError>;
+    fn blendEquationSeparate(&self, modeRGB: u32, modeAlpha: u32) -> Result<(), JsError>;
+    fn blendFunc(&self, sfactor: u32, dfactor: u32) -> Result<(), JsError>;
+    fn blendFuncSeparate(
+        &self,
+        srcRGB: u32,
+        dstRGB: u32,
+        srcAlpha: u32,
+        dstAlpha: u32,
+    ) -> Result<(), JsError>;
+    fn checkFramebufferStatus(&self, target: u32) -> Result<u32, JsError>;
+    fn clear(&self, mask: u32) -> Result<(), JsError>;
+    fn clearColor(&self, red: f32, green: f32, blue: f32, alpha: f32) -> Result<(), JsError>;
+    fn clearDepth(&self, depth: f32) -> Result<(), JsError>;
+    fn clearStencil(&self, s: i32) -> Result<(), JsError>;
+    fn colorMask(&self, red: bool, green: bool, blue: bool, alpha: bool) -> Result<(), JsError>;
+    fn compileShader(&self, shader: Value) -> Result<(), JsError>;
+    fn copyTexImage2D(
+        &self,
+        target: u32,
+        level: i32,
+        internalformat: u32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        border: i32,
+    ) -> Result<(), JsError>;
+    fn copyTexSubImage2D(
+        &self,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> Result<(), JsError>;
+    fn createBuffer(&self) -> Result<Value, JsError>;
+    fn createFramebuffer(&self) -> Result<Value, JsError>;
+    fn createProgram(&self) -> Result<Value, JsError>;
+    fn createRenderbuffer(&self) -> Result<Value, JsError>;
+    fn createShader(&self, r#type: u32) -> Result<Option<Value>, JsError>;
+    fn createTexture(&self) -> Result<Value, JsError>;
+    fn cullFace(&self, mode: u32) -> Result<(), JsError>;
+    fn deleteBuffer(&self, buffer: Option<Value>) -> Result<(), JsError>;
+    fn deleteFramebuffer(&self, framebuffer: Option<Value>) -> Result<(), JsError>;
+    fn deleteProgram(&self, program: Option<Value>) -> Result<(), JsError>;
+    fn deleteRenderbuffer(&self, renderbuffer: Option<Value>) -> Result<(), JsError>;
+    fn deleteShader(&self, shader: Option<Value>) -> Result<(), JsError>;
+    fn deleteTexture(&self, texture: Option<Value>) -> Result<(), JsError>;
+    fn depthFunc(&self, func: u32) -> Result<(), JsError>;
+    fn depthMask(&self, flag: bool) -> Result<(), JsError>;
+    fn depthRange(&self, zNear: f32, zFar: f32) -> Result<(), JsError>;
+    fn detachShader(&self, program: Value, shader: Value) -> Result<(), JsError>;
+    fn disable(&self, cap: u32) -> Result<(), JsError>;
+    fn disableVertexAttribArray(&self, index: u32) -> Result<(), JsError>;
+    fn drawArrays(&self, mode: u32, first: i32, count: i32) -> Result<(), JsError>;
+    fn drawElements(&self, mode: u32, count: i32, r#type: u32, offset: i64) -> Result<(), JsError>;
+    fn enable(&self, cap: u32) -> Result<(), JsError>;
+    fn enableVertexAttribArray(&self, index: u32) -> Result<(), JsError>;
+    fn finish(&self) -> Result<(), JsError>;
+    fn flush(&self) -> Result<(), JsError>;
+    fn framebufferRenderbuffer(
+        &self,
+        target: u32,
+        attachment: u32,
+        renderbuffertarget: u32,
+        renderbuffer: Option<Value>,
+    ) -> Result<(), JsError>;
+    fn framebufferTexture2D(
+        &self,
+        target: u32,
+        attachment: u32,
+        textarget: u32,
+        texture: Option<Value>,
+        level: i32,
+    ) -> Result<(), JsError>;
+    fn frontFace(&self, mode: u32) -> Result<(), JsError>;
+    fn generateMipmap(&self, target: u32) -> Result<(), JsError>;
+    fn getActiveAttrib(&self, program: Value, index: u32) -> Result<Option<Value>, JsError>;
+    fn getActiveUniform(&self, program: Value, index: u32) -> Result<Option<Value>, JsError>;
+    fn getAttachedShaders(&self, program: Value) -> Result<Option<Vec<Value>>, JsError>;
+    fn getAttribLocation(&self, program: Value, name: String) -> Result<i32, JsError>;
+    fn getBufferParameter(&self, target: u32, pname: u32) -> Result<Value, JsError>;
+    fn getParameter(&self, pname: u32) -> Result<Value, JsError>;
+    fn getError(&self) -> Result<u32, JsError>;
+    fn getFramebufferAttachmentParameter(
+        &self,
+        target: u32,
+        attachment: u32,
+        pname: u32,
+    ) -> Result<Value, JsError>;
+    fn getProgramParameter(&self, program: Value, pname: u32) -> Result<Value, JsError>;
+    fn getProgramInfoLog(&self, program: Value) -> Result<Option<String>, JsError>;
+    fn getRenderbufferParameter(&self, target: u32, pname: u32) -> Result<Value, JsError>;
+    fn getShaderParameter(&self, shader: Value, pname: u32) -> Result<Value, JsError>;
+    fn getShaderPrecisionFormat(
+        &self,
+        shadertype: u32,
+        precisiontype: u32,
+    ) -> Result<Option<Value>, JsError>;
+    fn getShaderInfoLog(&self, shader: Value) -> Result<Option<String>, JsError>;
+    fn getShaderSource(&self, shader: Value) -> Result<Option<String>, JsError>;
+    fn getTexParameter(&self, target: u32, pname: u32) -> Result<Value, JsError>;
+    fn getUniform(&self, program: Value, location: Value) -> Result<Value, JsError>;
+    fn getUniformLocation(&self, program: Value, name: String) -> Result<Option<Value>, JsError>;
+    fn getVertexAttrib(&self, index: u32, pname: u32) -> Result<Value, JsError>;
+    fn getVertexAttribOffset(&self, index: u32, pname: u32) -> Result<i64, JsError>;
+    fn hint(&self, target: u32, mode: u32) -> Result<(), JsError>;
+    fn isBuffer(&self, buffer: Option<Value>) -> Result<bool, JsError>;
+    fn isEnabled(&self, cap: u32) -> Result<bool, JsError>;
+    fn isFramebuffer(&self, framebuffer: Option<Value>) -> Result<bool, JsError>;
+    fn isProgram(&self, program: Option<Value>) -> Result<bool, JsError>;
+    fn isRenderbuffer(&self, renderbuffer: Option<Value>) -> Result<bool, JsError>;
+    fn isShader(&self, shader: Option<Value>) -> Result<bool, JsError>;
+    fn isTexture(&self, texture: Option<Value>) -> Result<bool, JsError>;
+    fn lineWidth(&self, width: f32) -> Result<(), JsError>;
+    fn linkProgram(&self, program: Value) -> Result<(), JsError>;
+    fn pixelStorei(&self, pname: u32, param: i32) -> Result<(), JsError>;
+    fn polygonOffset(&self, factor: f32, units: f32) -> Result<(), JsError>;
+    fn renderbufferStorage(
+        &self,
+        target: u32,
+        internalformat: u32,
+        width: i32,
+        height: i32,
+    ) -> Result<(), JsError>;
+    fn sampleCoverage(&self, value: f32, invert: bool) -> Result<(), JsError>;
+    fn scissor(&self, x: i32, y: i32, width: i32, height: i32) -> Result<(), JsError>;
+    fn shaderSource(&self, shader: Value, source: String) -> Result<(), JsError>;
+    fn stencilFunc(&self, func: u32, r#ref: i32, mask: u32) -> Result<(), JsError>;
+    fn stencilFuncSeparate(
+        &self,
+        face: u32,
+        func: u32,
+        r#ref: i32,
+        mask: u32,
+    ) -> Result<(), JsError>;
+    fn stencilMask(&self, mask: u32) -> Result<(), JsError>;
+    fn stencilMaskSeparate(&self, face: u32, mask: u32) -> Result<(), JsError>;
+    fn stencilOp(&self, fail: u32, zfail: u32, zpass: u32) -> Result<(), JsError>;
+    fn stencilOpSeparate(
+        &self,
+        face: u32,
+        fail: u32,
+        zfail: u32,
+        zpass: u32,
+    ) -> Result<(), JsError>;
+    fn texParameterf(&self, target: u32, pname: u32, param: f32) -> Result<(), JsError>;
+    fn texParameteri(&self, target: u32, pname: u32, param: i32) -> Result<(), JsError>;
+    fn uniform1f(&self, location: Option<Value>, x: f32) -> Result<(), JsError>;
+    fn uniform2f(&self, location: Option<Value>, x: f32, y: f32) -> Result<(), JsError>;
+    fn uniform3f(&self, location: Option<Value>, x: f32, y: f32, z: f32) -> Result<(), JsError>;
+    fn uniform4f(
+        &self,
+        location: Option<Value>,
+        x: f32,
+        y: f32,
+        z: f32,
+        w: f32,
+    ) -> Result<(), JsError>;
+    fn uniform1i(&self, location: Option<Value>, x: i32) -> Result<(), JsError>;
+    fn uniform2i(&self, location: Option<Value>, x: i32, y: i32) -> Result<(), JsError>;
+    fn uniform3i(&self, location: Option<Value>, x: i32, y: i32, z: i32) -> Result<(), JsError>;
+    fn uniform4i(
+        &self,
+        location: Option<Value>,
+        x: i32,
+        y: i32,
+        z: i32,
+        w: i32,
+    ) -> Result<(), JsError>;
+    fn useProgram(&self, program: Option<Value>) -> Result<(), JsError>;
+    fn validateProgram(&self, program: Value) -> Result<(), JsError>;
+    fn vertexAttrib1f(&self, index: u32, x: f32) -> Result<(), JsError>;
+    fn vertexAttrib2f(&self, index: u32, x: f32, y: f32) -> Result<(), JsError>;
+    fn vertexAttrib3f(&self, index: u32, x: f32, y: f32, z: f32) -> Result<(), JsError>;
+    fn vertexAttrib4f(&self, index: u32, x: f32, y: f32, z: f32, w: f32) -> Result<(), JsError>;
+    fn vertexAttrib1fv(&self, index: u32, values: Value) -> Result<(), JsError>;
+    fn vertexAttrib2fv(&self, index: u32, values: Value) -> Result<(), JsError>;
+    fn vertexAttrib3fv(&self, index: u32, values: Value) -> Result<(), JsError>;
+    fn vertexAttrib4fv(&self, index: u32, values: Value) -> Result<(), JsError>;
+    fn vertexAttribPointer(
+        &self,
+        index: u32,
+        size: i32,
+        r#type: u32,
+        normalized: bool,
+        stride: i32,
+        offset: i64,
+    ) -> Result<(), JsError>;
+    fn viewport(&self, x: i32, y: i32, width: i32, height: i32) -> Result<(), JsError>;
+    fn copyBufferSubData(
+        &self,
+        readTarget: u32,
+        writeTarget: u32,
+        readOffset: i64,
+        writeOffset: i64,
+        size: i64,
+    ) -> Result<(), JsError>;
+    fn getBufferSubData(
+        &self,
+        target: u32,
+        srcByteOffset: i64,
+        dstBuffer: Value,
+        dstOffset: Option<u64>,
+        length: Option<u32>,
+    ) -> Result<(), JsError>;
+    fn blitFramebuffer(
+        &self,
+        srcX0: i32,
+        srcY0: i32,
+        srcX1: i32,
+        srcY1: i32,
+        dstX0: i32,
+        dstY0: i32,
+        dstX1: i32,
+        dstY1: i32,
+        mask: u32,
+        filter: u32,
+    ) -> Result<(), JsError>;
+    fn framebufferTextureLayer(
+        &self,
+        target: u32,
+        attachment: u32,
+        texture: Option<Value>,
+        level: i32,
+        layer: i32,
+    ) -> Result<(), JsError>;
+    fn invalidateFramebuffer(&self, target: u32, attachments: Vec<u32>) -> Result<(), JsError>;
+    fn invalidateSubFramebuffer(
+        &self,
+        target: u32,
+        attachments: Vec<u32>,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> Result<(), JsError>;
+    fn readBuffer(&self, src: u32) -> Result<(), JsError>;
+    fn getInternalformatParameter(
+        &self,
+        target: u32,
+        internalformat: u32,
+        pname: u32,
+    ) -> Result<Value, JsError>;
+    fn renderbufferStorageMultisample(
+        &self,
+        target: u32,
+        samples: i32,
+        internalformat: u32,
+        width: i32,
+        height: i32,
+    ) -> Result<(), JsError>;
+    fn texStorage2D(
+        &self,
+        target: u32,
+        levels: i32,
+        internalformat: u32,
+        width: i32,
+        height: i32,
+    ) -> Result<(), JsError>;
+    fn texStorage3D(
+        &self,
+        target: u32,
+        levels: i32,
+        internalformat: u32,
+        width: i32,
+        height: i32,
+        depth: i32,
+    ) -> Result<(), JsError>;
+    fn texImage3D(&self, args: &[Value]) -> Result<Value, JsError>;
+    fn texSubImage3D(&self, args: &[Value]) -> Result<Value, JsError>;
+    fn copyTexSubImage3D(
+        &self,
+        target: u32,
+        level: i32,
+        xoffset: i32,
+        yoffset: i32,
+        zoffset: i32,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+    ) -> Result<(), JsError>;
+    fn compressedTexImage3D(&self, args: &[Value]) -> Result<Value, JsError>;
+    fn compressedTexSubImage3D(&self, args: &[Value]) -> Result<Value, JsError>;
+    fn getFragDataLocation(&self, program: Value, name: String) -> Result<i32, JsError>;
+    fn uniform1ui(&self, location: Option<Value>, v0: u32) -> Result<(), JsError>;
+    fn uniform2ui(&self, location: Option<Value>, v0: u32, v1: u32) -> Result<(), JsError>;
+    fn uniform3ui(&self, location: Option<Value>, v0: u32, v1: u32, v2: u32)
+    -> Result<(), JsError>;
+    fn uniform4ui(
+        &self,
+        location: Option<Value>,
+        v0: u32,
+        v1: u32,
+        v2: u32,
+        v3: u32,
+    ) -> Result<(), JsError>;
+    fn uniform1uiv(
+        &self,
+        location: Option<Value>,
+        data: Value,
+        srcOffset: Option<u64>,
+        srcLength: Option<u32>,
+    ) -> Result<(), JsError>;
+    fn uniform2uiv(
+        &self,
+        location: Option<Value>,
+        data: Value,
+        srcOffset: Option<u64>,
+        srcLength: Option<u32>,
+    ) -> Result<(), JsError>;
+    fn uniform3uiv(
+        &self,
+        location: Option<Value>,
+        data: Value,
+        srcOffset: Option<u64>,
+        srcLength: Option<u32>,
+    ) -> Result<(), JsError>;
+    fn uniform4uiv(
+        &self,
+        location: Option<Value>,
+        data: Value,
+        srcOffset: Option<u64>,
+        srcLength: Option<u32>,
+    ) -> Result<(), JsError>;
+    fn uniformMatrix3x2fv(
+        &self,
+        location: Option<Value>,
+        transpose: bool,
+        data: Value,
+        srcOffset: Option<u64>,
+        srcLength: Option<u32>,
+    ) -> Result<(), JsError>;
+    fn uniformMatrix4x2fv(
+        &self,
+        location: Option<Value>,
+        transpose: bool,
+        data: Value,
+        srcOffset: Option<u64>,
+        srcLength: Option<u32>,
+    ) -> Result<(), JsError>;
+    fn uniformMatrix2x3fv(
+        &self,
+        location: Option<Value>,
+        transpose: bool,
+        data: Value,
+        srcOffset: Option<u64>,
+        srcLength: Option<u32>,
+    ) -> Result<(), JsError>;
+    fn uniformMatrix4x3fv(
+        &self,
+        location: Option<Value>,
+        transpose: bool,
+        data: Value,
+        srcOffset: Option<u64>,
+        srcLength: Option<u32>,
+    ) -> Result<(), JsError>;
+    fn uniformMatrix2x4fv(
+        &self,
+        location: Option<Value>,
+        transpose: bool,
+        data: Value,
+        srcOffset: Option<u64>,
+        srcLength: Option<u32>,
+    ) -> Result<(), JsError>;
+    fn uniformMatrix3x4fv(
+        &self,
+        location: Option<Value>,
+        transpose: bool,
+        data: Value,
+        srcOffset: Option<u64>,
+        srcLength: Option<u32>,
+    ) -> Result<(), JsError>;
+    fn vertexAttribI4i(&self, index: u32, x: i32, y: i32, z: i32, w: i32) -> Result<(), JsError>;
+    fn vertexAttribI4iv(&self, index: u32, values: Value) -> Result<(), JsError>;
+    fn vertexAttribI4ui(&self, index: u32, x: u32, y: u32, z: u32, w: u32) -> Result<(), JsError>;
+    fn vertexAttribI4uiv(&self, index: u32, values: Value) -> Result<(), JsError>;
+    fn vertexAttribIPointer(
+        &self,
+        index: u32,
+        size: i32,
+        r#type: u32,
+        stride: i32,
+        offset: i64,
+    ) -> Result<(), JsError>;
+    fn vertexAttribDivisor(&self, index: u32, divisor: u32) -> Result<(), JsError>;
+    fn drawArraysInstanced(
+        &self,
+        mode: u32,
+        first: i32,
+        count: i32,
+        instanceCount: i32,
+    ) -> Result<(), JsError>;
+    fn drawElementsInstanced(
+        &self,
+        mode: u32,
+        count: i32,
+        r#type: u32,
+        offset: i64,
+        instanceCount: i32,
+    ) -> Result<(), JsError>;
+    fn drawRangeElements(
+        &self,
+        mode: u32,
+        start: u32,
+        end: u32,
+        count: i32,
+        r#type: u32,
+        offset: i64,
+    ) -> Result<(), JsError>;
+    fn drawBuffers(&self, buffers: Vec<u32>) -> Result<(), JsError>;
+    fn clearBufferfv(
+        &self,
+        buffer: u32,
+        drawbuffer: i32,
+        values: Value,
+        srcOffset: Option<u64>,
+    ) -> Result<(), JsError>;
+    fn clearBufferiv(
+        &self,
+        buffer: u32,
+        drawbuffer: i32,
+        values: Value,
+        srcOffset: Option<u64>,
+    ) -> Result<(), JsError>;
+    fn clearBufferuiv(
+        &self,
+        buffer: u32,
+        drawbuffer: i32,
+        values: Value,
+        srcOffset: Option<u64>,
+    ) -> Result<(), JsError>;
+    fn clearBufferfi(
+        &self,
+        buffer: u32,
+        drawbuffer: i32,
+        depth: f32,
+        stencil: i32,
+    ) -> Result<(), JsError>;
+    fn createQuery(&self) -> Result<Value, JsError>;
+    fn deleteQuery(&self, query: Option<Value>) -> Result<(), JsError>;
+    fn isQuery(&self, query: Option<Value>) -> Result<bool, JsError>;
+    fn beginQuery(&self, target: u32, query: Value) -> Result<(), JsError>;
+    fn endQuery(&self, target: u32) -> Result<(), JsError>;
+    fn getQuery(&self, target: u32, pname: u32) -> Result<Option<Value>, JsError>;
+    fn getQueryParameter(&self, query: Value, pname: u32) -> Result<Value, JsError>;
+    fn createSampler(&self) -> Result<Value, JsError>;
+    fn deleteSampler(&self, sampler: Option<Value>) -> Result<(), JsError>;
+    fn isSampler(&self, sampler: Option<Value>) -> Result<bool, JsError>;
+    fn bindSampler(&self, unit: u32, sampler: Option<Value>) -> Result<(), JsError>;
+    fn samplerParameteri(&self, sampler: Value, pname: u32, param: i32) -> Result<(), JsError>;
+    fn samplerParameterf(&self, sampler: Value, pname: u32, param: f32) -> Result<(), JsError>;
+    fn getSamplerParameter(&self, sampler: Value, pname: u32) -> Result<Value, JsError>;
+    fn fenceSync(&self, condition: u32, flags: u32) -> Result<Option<Value>, JsError>;
+    fn isSync(&self, sync: Option<Value>) -> Result<bool, JsError>;
+    fn deleteSync(&self, sync: Option<Value>) -> Result<(), JsError>;
+    fn clientWaitSync(&self, sync: Value, flags: u32, timeout: u64) -> Result<u32, JsError>;
+    fn waitSync(&self, sync: Value, flags: u32, timeout: i64) -> Result<(), JsError>;
+    fn getSyncParameter(&self, sync: Value, pname: u32) -> Result<Value, JsError>;
+    fn createTransformFeedback(&self) -> Result<Value, JsError>;
+    fn deleteTransformFeedback(&self, tf: Option<Value>) -> Result<(), JsError>;
+    fn isTransformFeedback(&self, tf: Option<Value>) -> Result<bool, JsError>;
+    fn bindTransformFeedback(&self, target: u32, tf: Option<Value>) -> Result<(), JsError>;
+    fn beginTransformFeedback(&self, primitiveMode: u32) -> Result<(), JsError>;
+    fn endTransformFeedback(&self) -> Result<(), JsError>;
+    fn transformFeedbackVaryings(
+        &self,
+        program: Value,
+        varyings: Vec<String>,
+        bufferMode: u32,
+    ) -> Result<(), JsError>;
+    fn getTransformFeedbackVarying(
+        &self,
+        program: Value,
+        index: u32,
+    ) -> Result<Option<Value>, JsError>;
+    fn pauseTransformFeedback(&self) -> Result<(), JsError>;
+    fn resumeTransformFeedback(&self) -> Result<(), JsError>;
+    fn bindBufferBase(&self, target: u32, index: u32, buffer: Option<Value>)
+    -> Result<(), JsError>;
+    fn bindBufferRange(
+        &self,
+        target: u32,
+        index: u32,
+        buffer: Option<Value>,
+        offset: i64,
+        size: i64,
+    ) -> Result<(), JsError>;
+    fn getIndexedParameter(&self, target: u32, index: u32) -> Result<Value, JsError>;
+    fn getUniformIndices(
+        &self,
+        program: Value,
+        uniformNames: Vec<String>,
+    ) -> Result<Option<Vec<u32>>, JsError>;
+    fn getActiveUniforms(
+        &self,
+        program: Value,
+        uniformIndices: Vec<u32>,
+        pname: u32,
+    ) -> Result<Value, JsError>;
+    fn getUniformBlockIndex(
+        &self,
+        program: Value,
+        uniformBlockName: String,
+    ) -> Result<u32, JsError>;
+    fn getActiveUniformBlockParameter(
+        &self,
+        program: Value,
+        uniformBlockIndex: u32,
+        pname: u32,
+    ) -> Result<Value, JsError>;
+    fn getActiveUniformBlockName(
+        &self,
+        program: Value,
+        uniformBlockIndex: u32,
+    ) -> Result<Option<String>, JsError>;
+    fn uniformBlockBinding(
+        &self,
+        program: Value,
+        uniformBlockIndex: u32,
+        uniformBlockBinding: u32,
+    ) -> Result<(), JsError>;
+    fn createVertexArray(&self) -> Result<Value, JsError>;
+    fn deleteVertexArray(&self, vertexArray: Option<Value>) -> Result<(), JsError>;
+    fn isVertexArray(&self, vertexArray: Option<Value>) -> Result<bool, JsError>;
+    fn bindVertexArray(&self, array: Option<Value>) -> Result<(), JsError>;
+    fn bufferData(&self, args: &[Value]) -> Result<Value, JsError>;
+    fn bufferSubData(&self, args: &[Value]) -> Result<Value, JsError>;
+    fn texImage2D(&self, args: &[Value]) -> Result<Value, JsError>;
+    fn texSubImage2D(&self, args: &[Value]) -> Result<Value, JsError>;
+    fn compressedTexImage2D(&self, args: &[Value]) -> Result<Value, JsError>;
+    fn compressedTexSubImage2D(&self, args: &[Value]) -> Result<Value, JsError>;
+    fn uniform1fv(
+        &self,
+        location: Option<Value>,
+        data: Value,
+        srcOffset: Option<u64>,
+        srcLength: Option<u32>,
+    ) -> Result<(), JsError>;
+    fn uniform2fv(
+        &self,
+        location: Option<Value>,
+        data: Value,
+        srcOffset: Option<u64>,
+        srcLength: Option<u32>,
+    ) -> Result<(), JsError>;
+    fn uniform3fv(
+        &self,
+        location: Option<Value>,
+        data: Value,
+        srcOffset: Option<u64>,
+        srcLength: Option<u32>,
+    ) -> Result<(), JsError>;
+    fn uniform4fv(
+        &self,
+        location: Option<Value>,
+        data: Value,
+        srcOffset: Option<u64>,
+        srcLength: Option<u32>,
+    ) -> Result<(), JsError>;
+    fn uniform1iv(
+        &self,
+        location: Option<Value>,
+        data: Value,
+        srcOffset: Option<u64>,
+        srcLength: Option<u32>,
+    ) -> Result<(), JsError>;
+    fn uniform2iv(
+        &self,
+        location: Option<Value>,
+        data: Value,
+        srcOffset: Option<u64>,
+        srcLength: Option<u32>,
+    ) -> Result<(), JsError>;
+    fn uniform3iv(
+        &self,
+        location: Option<Value>,
+        data: Value,
+        srcOffset: Option<u64>,
+        srcLength: Option<u32>,
+    ) -> Result<(), JsError>;
+    fn uniform4iv(
+        &self,
+        location: Option<Value>,
+        data: Value,
+        srcOffset: Option<u64>,
+        srcLength: Option<u32>,
+    ) -> Result<(), JsError>;
+    fn uniformMatrix2fv(
+        &self,
+        location: Option<Value>,
+        transpose: bool,
+        data: Value,
+        srcOffset: Option<u64>,
+        srcLength: Option<u32>,
+    ) -> Result<(), JsError>;
+    fn uniformMatrix3fv(
+        &self,
+        location: Option<Value>,
+        transpose: bool,
+        data: Value,
+        srcOffset: Option<u64>,
+        srcLength: Option<u32>,
+    ) -> Result<(), JsError>;
+    fn uniformMatrix4fv(
+        &self,
+        location: Option<Value>,
+        transpose: bool,
+        data: Value,
+        srcOffset: Option<u64>,
+        srcLength: Option<u32>,
+    ) -> Result<(), JsError>;
+    fn readPixels(&self, args: &[Value]) -> Result<Value, JsError>;
 }

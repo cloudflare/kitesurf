@@ -51,6 +51,7 @@ pub(super) fn canvas_width_set(
         .and_then(|v| v.trim().parse::<u32>().ok())
         .unwrap_or(150);
     canvas2d::reset_canvas_size(node, width, height);
+    crate::webgl::resize_canvas(node, width, height);
     Ok(Value::UNDEFINED)
 }
 pub(super) fn canvas_height_get(
@@ -81,6 +82,7 @@ pub(super) fn canvas_height_set(
         .and_then(|v| v.trim().parse::<u32>().ok())
         .unwrap_or(150);
     canvas2d::reset_canvas_size(node, width, height);
+    crate::webgl::resize_canvas(node, width, height);
     Ok(Value::UNDEFINED)
 }
 
@@ -91,18 +93,31 @@ pub(super) fn canvas_get_context(
     args: &[Value],
 ) -> Result<Value, JsError> {
     let ty = arg_str(vm, host, args, 0).to_ascii_lowercase();
-    if !ty.starts_with("2d") {
+    if ty.starts_with("2d") {
+        if get_internal(vm, host, this, "__ks_ctx_webgl").is_some() {
+            return Ok(Value::NULL);
+        }
+        if let Some(cached) = get_internal(vm, host, this, "__ks_ctx_2d")
+            && cached.is_object()
+        {
+            return Ok(cached);
+        }
+        let node = this_node(vm, this)?;
+        let ctx = canvas2d::canvas_context_new(vm, host, this, node);
+        set_internal(vm, host, this, "__ks_ctx_2d", ctx);
+        return Ok(ctx);
+    }
+    let is_webgl2 = match ty.as_str() {
+        "webgl" | "experimental-webgl" => false,
+        "webgl2" => true,
+        _ => return Ok(Value::NULL),
+    };
+    if get_internal(vm, host, this, "__ks_ctx_2d").is_some() {
         return Ok(Value::NULL);
     }
-    if let Some(cached) = get_internal(vm, host, this, "__ks_ctx_2d")
-        && cached.is_object()
-    {
-        return Ok(cached);
-    }
     let node = this_node(vm, this)?;
-    let ctx = canvas2d::canvas_context_new(vm, host, this, node);
-    set_internal(vm, host, this, "__ks_ctx_2d", ctx);
-    Ok(ctx)
+    let attrs = args.get(1).copied().unwrap_or(Value::UNDEFINED);
+    crate::webgl::get_or_create_context(vm, host, this, node, is_webgl2, attrs)
 }
 
 // ---------------------------------------------------------------------------
