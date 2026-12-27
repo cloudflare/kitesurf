@@ -26,6 +26,13 @@ use crate::{Document, NodeId, NodeKind, Viewport};
 const XHTML_NAMESPACE: &[u8] = b"http://www.w3.org/1999/xhtml";
 const DOCTYPE: &[u8] = b"<!DOCTYPE";
 const PARSE_CHUNK_BYTES: usize = 64 * 1024;
+const ATTR_RESERVE_CAP: usize = 64 * 1024;
+
+fn reserve_parse_pools(doc: &mut Document, total_bytes: usize) {
+    let hint = (total_bytes / 128).min(ATTR_RESERVE_CAP);
+    doc.attr_pool.attrs.reserve(hint);
+    doc.attr_pool.classes.reserve(hint / 2);
+}
 
 /// Explicit parsing mode for [`parse_with_options`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -106,6 +113,7 @@ fn parse_html_with_scripting_owned(
 ) -> Document {
     let mut doc = Document::with_base_url(base_url, viewport);
     doc.set_scripting(scripting_enabled);
+    reserve_parse_pools(&mut doc, html.len());
     let sink = WaveTreeSink::new(Box::new(doc));
     let mut opts = ParseOpts::default();
     opts.tokenizer.discard_bom = false;
@@ -125,6 +133,8 @@ fn parse_html_parts_with_scripting(
 ) -> Document {
     let mut doc = Document::with_base_url(base_url, viewport);
     doc.set_scripting(scripting_enabled);
+    let total_bytes: usize = parts.iter().map(|part| part.len()).sum();
+    reserve_parse_pools(&mut doc, total_bytes);
     let sink = WaveTreeSink::new(Box::new(doc));
     let mut opts = ParseOpts::default();
     opts.tokenizer.discard_bom = false;
@@ -158,6 +168,7 @@ fn parse_xml_with_scripting_owned(
     let mut doc = Document::with_base_url(base_url, viewport);
     doc.set_xml(true);
     doc.set_scripting(scripting_enabled);
+    reserve_parse_pools(&mut doc, xml.len());
     let sink = WaveTreeSink::new(Box::new(doc));
     let mut opts = XmlParseOpts::default();
     opts.tokenizer.discard_bom = false;
@@ -176,6 +187,8 @@ fn parse_xml_parts_with_scripting(
     let mut doc = Document::with_base_url(base_url, viewport);
     doc.set_xml(true);
     doc.set_scripting(scripting_enabled);
+    let total_bytes: usize = parts.iter().map(|part| part.len()).sum();
+    reserve_parse_pools(&mut doc, total_bytes);
     let sink = WaveTreeSink::new(Box::new(doc));
     let mut opts = XmlParseOpts::default();
     opts.tokenizer.discard_bom = false;

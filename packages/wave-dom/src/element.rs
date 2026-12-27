@@ -494,6 +494,7 @@ pub struct RareElementData {
     pub extra_state: u64,
     pub attr_len_overflow: u16,
     pub class_len_overflow: u16,
+    pub id_value: Option<InternedStr>,
 }
 
 /// Compact element data backed by [`AttrPool`] and cold [`RareElementData`].
@@ -715,17 +716,34 @@ impl ElementData {
         pool.classes(self)
     }
 
-    /// Return the non-empty `id` attribute value resolved through `pool` and `strings`.
+    /// The interned `id` attribute value cached on this element.
     #[inline]
-    pub fn id_str<'a>(&self, pool: &'a AttrPool, strings: &'a StringInterner) -> Option<&'a str> {
+    pub(crate) fn id_value(&self) -> Option<InternedStr> {
+        self.rare().and_then(|rare| rare.id_value)
+    }
+
+    /// Store or clear the cached `id` attribute value.
+    #[inline]
+    pub(crate) fn set_id_value(&mut self, value: Option<InternedStr>) {
+        match value {
+            Some(id) => self.ensure_rare().id_value = Some(id),
+            None => {
+                if let Some(rare) = self.rare.get_mut().map(|rare| &mut **rare) {
+                    rare.id_value = None;
+                }
+            }
+        }
+    }
+
+    /// Return the non-empty `id` attribute value resolved through `strings`.
+    #[inline]
+    pub fn id_str<'a>(&self, _pool: &'a AttrPool, strings: &'a StringInterner) -> Option<&'a str> {
         if self.flags & EL_HAS_ID == 0 {
             return None;
         }
-        pool.attrs(self)
-            .iter()
-            .find(|a| is_id_attr(&a.local, a.ns))
-            .map(|a| strings.get(a.value))
-            .filter(|s| !s.is_empty())
+        let id = self.id_value()?;
+        let text = strings.get(id);
+        (!text.is_empty()).then_some(text)
     }
 
     /// Insert or replace an attribute value, syncing cached `id` and `class`.
@@ -828,8 +846,10 @@ impl ElementData {
         if affects_id {
             if value.is_empty() {
                 self.flags &= !EL_HAS_ID;
+                self.set_id_value(None);
             } else {
                 self.flags |= EL_HAS_ID;
+                self.set_id_value(Some(interned));
             }
         } else if affects_class && unchanged.is_none() {
             pool.push_classes(self, value);
@@ -869,6 +889,7 @@ impl ElementData {
         }
         if affects_id && !value.is_empty() {
             self.flags |= EL_HAS_ID;
+            self.set_id_value(Some(interned));
         } else if affects_class && self.class_len() == 0 {
             pool.push_classes(self, value);
         }
@@ -1004,13 +1025,15 @@ impl ElementData {
             }
         }
         if affects_id {
-            let still_present = pool
+            let remaining = pool
                 .attrs(self)
                 .iter()
-                .any(|attr| is_id_attr(&attr.local, attr.ns));
-            if !still_present {
+                .find(|attr| is_id_attr(&attr.local, attr.ns))
+                .map(|attr| attr.value);
+            if remaining.is_none() {
                 self.flags &= !EL_HAS_ID;
             }
+            self.set_id_value(remaining);
         }
         if affects_class {
             self.set_class_len(0);
@@ -1056,24 +1079,27 @@ impl ElementData {
         let start = self.attr_start as usize;
         let len = self.attr_len() as usize;
         let mut class_val: Option<InternedStr> = None;
+        let mut id_val: Option<InternedStr> = None;
         for attr in &pool.attrs[start..start + len] {
             if is_id_attr(&attr.local, attr.ns) {
                 if interner.get(attr.value).is_empty() {
                     self.flags &= !EL_HAS_ID;
                 } else {
                     self.flags |= EL_HAS_ID;
+                    id_val = Some(attr.value);
                 }
             } else if is_class_attr(&attr.local, attr.ns) {
                 class_val = Some(attr.value);
             }
         }
+        self.set_id_value(id_val);
         if let Some(val) = class_val {
             pool.push_classes(self, interner.get(val));
         }
     }
 }
 
-fn is_id_attr(local: &LocalName, ns: NamespaceId) -> bool {
+pub(crate) fn is_id_attr(local: &LocalName, ns: NamespaceId) -> bool {
     ns == NamespaceId::None && local == &local_name!("id")
 }
 

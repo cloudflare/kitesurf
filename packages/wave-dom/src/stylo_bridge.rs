@@ -11,6 +11,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
 use std::ptr::NonNull;
+use std::sync::Arc;
 
 use markup5ever::{local_name, ns, LocalName as M5LocalName, Namespace as M5Namespace};
 use rustc_hash::FxHashMap;
@@ -82,6 +83,7 @@ use crate::element::{
     EL_HAS_PRES_HINTS, EL_HAS_STYLE_ATTR, EL_IS_LINK,
 };
 use crate::simple_query::{is_plain_ident, SimpleQuery};
+use crate::text_buf::{bytes_eq, bytes_eq_ignore_ascii_case};
 use crate::{establishes_fixed_cb, Damage, Document, NodeId, NodeKind, SelectorImpl, SelectorList};
 use crate::{NODE_STYLE_DESCENDANT_DIRTY, NODE_STYLE_DIRTY};
 
@@ -303,7 +305,7 @@ fn local_name_matches_slow(doc: &Document, el: &ElementData, expected: &M5LocalN
     }
     let stored: &str = &el.local_name;
     let expected: &str = expected;
-    stored.eq_ignore_ascii_case(expected)
+    bytes_eq_ignore_ascii_case(stored.as_bytes(), expected.as_bytes())
 }
 
 #[inline(always)]
@@ -315,19 +317,20 @@ fn attr_local_matches_fold(stored: &M5LocalName, expected: &M5LocalName, fold: b
 fn attr_name_fold_slow(stored: &M5LocalName, expected: &M5LocalName) -> bool {
     let stored: &str = stored;
     let expected: &str = expected;
-    stored.eq_ignore_ascii_case(expected)
+    bytes_eq_ignore_ascii_case(stored.as_bytes(), expected.as_bytes())
 }
 
 #[inline(never)]
 fn has_class_fold_slow(classes: &[AtomIdent], search_name: &AtomIdent) -> bool {
-    classes
-        .iter()
-        .any(|class| class == search_name || class.0.eq_ignore_ascii_case(&search_name.0))
+    classes.iter().any(|class| {
+        class == search_name
+            || bytes_eq_ignore_ascii_case(class.0.as_bytes(), search_name.0.as_bytes())
+    })
 }
 
 #[inline(never)]
 fn has_id_fold_slow(el_id: &str, expected: &str) -> bool {
-    el_id.eq_ignore_ascii_case(expected)
+    bytes_eq_ignore_ascii_case(el_id.as_bytes(), expected.as_bytes())
 }
 
 #[inline(never)]
@@ -414,8 +417,8 @@ fn lang_tag_matches(lang: &str, arg: &str) -> bool {
         return !lang.is_empty();
     }
     let (l, a) = (lang.as_bytes(), arg.as_bytes());
-    l.eq_ignore_ascii_case(a)
-        || (l.len() > a.len() && l[a.len()] == b'-' && l[..a.len()].eq_ignore_ascii_case(a))
+    bytes_eq_ignore_ascii_case(l, a)
+        || (l.len() > a.len() && l[a.len()] == b'-' && bytes_eq_ignore_ascii_case(&l[..a.len()], a))
 }
 
 impl<'a> WaveNode<'a> {
@@ -1062,7 +1065,7 @@ fn attr_value_matches(
             value: expected,
         } => {
             let expected: &str = expected.as_ref();
-            doc.strings.get(value) == expected
+            bytes_eq(doc.strings.get(value).as_bytes(), expected.as_bytes())
         }
         _ => attr_value_matches_slow(doc, value, operation),
     }
@@ -1495,20 +1498,18 @@ impl<'a> selectors::Element for WaveNode<'a> {
         if el.flags & EL_HAS_ID == 0 {
             return false;
         }
-        let Some(attr) = el
-            .attrs(&doc.attr_pool)
-            .iter()
-            .find(|a| a.ns == NamespaceId::None && a.local == local_name!("id"))
-        else {
+        let Some(interned) = el.id_value() else {
             return false;
         };
-        let el_id = doc.strings.get(attr.value);
+        let el_id = doc.strings.get(interned);
         if el_id.is_empty() {
             return false;
         }
         let expected: &str = &id.0;
         match case_sensitivity {
-            CaseSensitivity::CaseSensitive => el_id == expected,
+            CaseSensitivity::CaseSensitive => {
+                bytes_eq(el_id.as_bytes(), expected.as_bytes())
+            }
             CaseSensitivity::AsciiCaseInsensitive => has_id_fold_slow(el_id, expected),
         }
     }
@@ -2864,6 +2865,23 @@ pub fn with_computed_style<R>(
 
 /// Parse a selector list for DOM queries.
 pub fn try_parse_selector_list(doc: &Document, selector: &str) -> Result<SelectorList, String> {
+    let Some(rare) = doc.rare_doc.as_deref() else {
+        return parse_selector_list(doc, selector);
+    };
+    if let Some(found) = rare.selector_cache.borrow().get(selector) {
+        return Ok(found.clone());
+    }
+    let parsed = parse_selector_list(doc, selector)?;
+    let mut cache = rare.selector_cache.borrow_mut();
+    if cache.len() < SELECTOR_CACHE_CAP {
+        cache.insert(Arc::from(selector), parsed.clone());
+    }
+    Ok(parsed)
+}
+
+const SELECTOR_CACHE_CAP: usize = 256;
+
+fn parse_selector_list(doc: &Document, selector: &str) -> Result<SelectorList, String> {
     SelectorParser::parse_author_origin_no_namespace(selector, &doc.url_extra_data)
         .map_err(|error| format!("{error:?}"))
 }

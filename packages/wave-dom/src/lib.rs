@@ -52,7 +52,9 @@ pub use element::{
     AttrEntry, CaretHint, FormControlState, ImageResourceState, NamespaceId, ReplacedData,
     ShadowRootData, ShadowRootMode, ShadowRootOptions, SvgSnapshot,
 };
-use element::{AttrPool, AttrSpec, ElementData, EL_CONTENTEDITABLE, EL_HAS_STYLESHEET, EL_IS_LINK};
+use element::{
+    is_id_attr, AttrPool, AttrSpec, ElementData, EL_CONTENTEDITABLE, EL_HAS_STYLESHEET, EL_IS_LINK,
+};
 use html5ever::{interface::Attribute as HtmlAttribute, QualName};
 use markup5ever::{local_name, LocalName, Namespace, Prefix};
 pub use parse::{is_xhtml_document, is_xhtml_document_prefix, ParseMode, ParseOptions};
@@ -590,6 +592,8 @@ pub(crate) struct RareDocumentData {
     pub has_unplaced_change: bool,
     /// Slots whose first free bumped them past generation 1, in free order.
     pub freed_node_slots: Vec<u32>,
+    /// Parsed selectors for `matches_selector` and `closest`, bounded to a few hundred entries.
+    pub selector_cache: RefCell<FxHashMap<Arc<str>, SelectorList>>,
 }
 
 /// An element that just lost `text`, its only child. Other text in its place would leave the
@@ -673,6 +677,7 @@ impl Default for RareDocumentData {
             has_unstyled_change: false,
             has_unplaced_change: false,
             freed_node_slots: Vec::new(),
+            selector_cache: RefCell::new(FxHashMap::default()),
         }
     }
 }
@@ -1398,6 +1403,7 @@ impl Document {
             self.document_url = Some(Box::new(self.base_url.as_ref().clone()));
         }
         self.url_extra_data = UrlExtraData::from(url.clone());
+        self.clear_selector_cache();
         *self.base_url = url;
         self.full_restyle_needed = true;
         self.damage
@@ -1523,6 +1529,7 @@ impl Document {
         }
         self.settle_style_elements();
         self.url_extra_data = UrlExtraData::from(target.clone());
+        self.clear_selector_cache();
         *self.base_url = target;
         self.bump_base_epoch();
         true
@@ -1961,6 +1968,12 @@ impl Document {
             links.set_text_span(span);
         }
         self.alloc_node(links)
+    }
+
+    fn clear_selector_cache(&self) {
+        if let Some(rare) = self.rare_doc.as_deref() {
+            rare.selector_cache.borrow_mut().clear();
+        }
     }
 
     fn rare_doc_mut(&mut self) -> &mut RareDocumentData {
@@ -6554,25 +6567,31 @@ impl Document {
             0 => self.containing_shadow_root_for(node),
             _ => None,
         };
-        let (sheet, references, css) = match css {
+        let (sheet, references, buffered, css) = match css {
             Cow::Borrowed(text) if text.len() >= 256 => {
-                let (sheet, references) =
+                let (sheet, references, source, range) =
                     self.parse_buffered_sheet(node, media.as_deref(), base.as_ref());
-                (sheet, references, self.collect_element_text(node))
+                (sheet, references, Some((source, range)), Cow::Borrowed(""))
             }
             css => {
                 let (sheet, references) =
                     self.build_stylesheet(&css, media.as_deref(), base.as_ref());
-                (sheet, references, css)
+                (sheet, references, None, css)
             }
         };
         sheet.set_disabled(is_disabled);
         let features = self.selector_features(&sheet);
         let is_page_text = self.full_restyle_needed && load == 0;
-        let rule_texts = match shadow {
-            Some(_) => KnownRules::hashed(&css, &sheet),
-            None if is_page_text => Some(KnownRules::Written(self.style_text_spans(node))),
-            None => KnownRules::hashed(&css, &sheet),
+        let rule_texts = {
+            let sheet_text = match &buffered {
+                Some((source, range)) => &source[range.clone()],
+                None => css.as_ref(),
+            };
+            match shadow {
+                Some(_) => KnownRules::hashed(sheet_text, &sheet),
+                None if is_page_text => Some(KnownRules::Written(self.style_text_spans(node))),
+                None => KnownRules::hashed(sheet_text, &sheet),
+            }
         };
         drop(css);
         self.note_end_reach(features);
@@ -6623,7 +6642,12 @@ impl Document {
         node: NodeId,
         media: Option<&str>,
         base: Option<&Url>,
-    ) -> (ServoArc<Stylesheet>, attr_references::AttrReferences) {
+    ) -> (
+        ServoArc<Stylesheet>,
+        attr_references::AttrReferences,
+        Arc<str>,
+        std::ops::Range<usize>,
+    ) {
         let [span] = self.style_text_spans(node)[..] else {
             unreachable!("borrowed sheet text has one span")
         };
@@ -6631,8 +6655,8 @@ impl Document {
         let scan = css_compat::SheetScan::of(css);
         let rewritten = css_compat::rewrite_legacy_widget_pseudo_rules(css, &scan.thumb_at);
         let (source, range) = self.text_buf.sheet_source(span, rewritten);
-        let sheet = self.parse_sheet_source(source, range, media, base);
-        (sheet, scan.attr_references)
+        let sheet = self.parse_sheet_source(source.clone(), range.clone(), media, base);
+        (sheet, scan.attr_references, source, range)
     }
 
     /// Give back the space that the text of a `<style>` keeps for more rules. Each append may have
@@ -7549,10 +7573,12 @@ impl Document {
             let attr_len = el.attr_len() as usize;
             if attr_len == 0 {
                 el.attr_start = 0;
+                el.set_id_value(None);
             } else {
                 let old_start = el.attr_start as usize;
                 let new_start =
                     u32::try_from(new_pool.attrs.len()).expect("attribute pool exceeded u32");
+                let mut new_id = None;
                 for rel in 0..attr_len {
                     let old_slot = (old_start + rel) as u32;
                     let old_entry = &old_pool.attrs[old_start + rel];
@@ -7563,6 +7589,9 @@ impl Document {
                         value: interned,
                         ns: old_entry.ns,
                     });
+                    if is_id_attr(&old_entry.local, old_entry.ns) {
+                        new_id = Some(interned);
+                    }
                     if let Some(prefix) = old_pool.prefixes.get(&old_slot) {
                         new_pool.prefixes.insert(new_slot, prefix.clone());
                     }
@@ -7571,6 +7600,7 @@ impl Document {
                     }
                 }
                 el.attr_start = new_start;
+                el.set_id_value(new_id);
             }
             let class_len = el.class_len() as usize;
             if class_len == 0 {
