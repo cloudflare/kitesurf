@@ -693,43 +693,6 @@ impl DomHandle {
         offset
     }
 
-    #[wasm_bindgen(js_name = "scrollNodeBy")]
-    pub fn scroll_node_by(&self, node_id: u32, dx: f64, dy: f64) -> bool {
-        self.ensure_layout();
-        let Some(node_id) = self.resolve_node_id(node_id) else {
-            return false;
-        };
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(doc) => doc,
-            Err(_) => return false,
-        };
-        let res = panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            let (frag_id, current, max_x, max_y) = scroll_target(&doc, node_id)?;
-            let raw_x = if dx.is_finite() {
-                f64::from(current.x) + dx
-            } else {
-                f64::from(current.x)
-            };
-            let raw_y = if dy.is_finite() {
-                f64::from(current.y) + dy
-            } else {
-                f64::from(current.y)
-            };
-            let next_x = clamp_axis(raw_x, max_x);
-            let next_y = clamp_axis(raw_y, max_y);
-            Some(apply_scroll(&mut *doc, frag_id, next_x, next_y))
-        }));
-        let (changed, auto_changed) = res.unwrap_or(None).unwrap_or((false, false));
-        drop(doc);
-        if auto_changed {
-            self.layout_dirty.set(true);
-        }
-        if changed {
-            self.apply_sticky_after_resolve(StickyResolve::ApplyOnly);
-        }
-        changed
-    }
-
     /// Walk ancestors from `start_id` (stopping before `stop_id`) and return the first node
     /// with `overflow: auto | scroll` on either axis without computing subtree scroll excess.
     #[wasm_bindgen(js_name = "nextWheelScrollable")]
@@ -769,6 +732,45 @@ impl DomHandle {
             Some(id) => self.external_node_id_i32(id),
             None => -1,
         }
+    }
+}
+
+#[cfg(test)]
+impl DomHandle {
+    pub fn scroll_node_by(&self, node_id: u32, dx: f64, dy: f64) -> bool {
+        self.ensure_layout();
+        let Some(node_id) = self.resolve_node_id(node_id) else {
+            return false;
+        };
+        let mut doc = match self.doc.try_borrow_mut() {
+            Ok(doc) => doc,
+            Err(_) => return false,
+        };
+        let res = panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            let (frag_id, current, max_x, max_y) = scroll_target(&doc, node_id)?;
+            let raw_x = if dx.is_finite() {
+                f64::from(current.x) + dx
+            } else {
+                f64::from(current.x)
+            };
+            let raw_y = if dy.is_finite() {
+                f64::from(current.y) + dy
+            } else {
+                f64::from(current.y)
+            };
+            let next_x = clamp_axis(raw_x, max_x);
+            let next_y = clamp_axis(raw_y, max_y);
+            Some(apply_scroll(&mut *doc, frag_id, next_x, next_y))
+        }));
+        let (changed, auto_changed) = res.unwrap_or(None).unwrap_or((false, false));
+        drop(doc);
+        if auto_changed {
+            self.layout_dirty.set(true);
+        }
+        if changed {
+            self.apply_sticky_after_resolve(StickyResolve::ApplyOnly);
+        }
+        changed
     }
 }
 

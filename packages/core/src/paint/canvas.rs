@@ -52,30 +52,6 @@ fn store_canvas_pixels(
 
 #[wasm_bindgen]
 impl DomHandle {
-    #[wasm_bindgen(js_name = "setCanvasPixels")]
-    pub fn set_canvas_pixels(&self, node_id: u32, width: u32, height: u32, rgba: &[u8]) -> i32 {
-        const MAX_CANVAS_DIM: u32 = 4096;
-        if width == 0 || height == 0 || width > MAX_CANVAS_DIM || height > MAX_CANVAS_DIM {
-            return -1;
-        }
-        let expected = (width as usize) * (height as usize) * 4;
-        if rgba.len() != expected {
-            return -1;
-        }
-        let Some(internal_id) = self.resolve_node_id(node_id) else {
-            return -1;
-        };
-        let Some(mut doc) = self.borrow_doc_mut() else {
-            return -2;
-        };
-        let rc = store_canvas_pixels(&mut doc, internal_id, width, height, rgba.to_vec());
-        drop(doc);
-        if rc == 1 {
-            self.layout_dirty.set(true);
-        }
-        rc
-    }
-
     #[wasm_bindgen(js_name = "clearCanvasPixels")]
     pub fn clear_canvas_pixels(&self, node_id: u32) {
         let internal_id = self.resolve_node_id(node_id);
@@ -312,5 +288,31 @@ impl DomHandle {
             )
         }))
         .unwrap_or_else(|_| "{\"width\":0}".to_string())
+    }
+}
+
+#[cfg(test)]
+impl DomHandle {
+    pub fn set_canvas_pixels(&self, node_id: u32, width: u32, height: u32, rgba: &[u8]) -> i32 {
+        const MAX_CANVAS_DIM: u32 = 4096;
+        if width == 0 || height == 0 || width > MAX_CANVAS_DIM || height > MAX_CANVAS_DIM {
+            return -1;
+        }
+        let expected = (width as usize) * (height as usize) * 4;
+        if rgba.len() != expected {
+            return -1;
+        }
+        let Some(internal_id) = self.resolve_node_id(node_id) else {
+            return -1;
+        };
+        let Some(mut doc) = self.borrow_doc_mut() else {
+            return -2;
+        };
+        let rc = store_canvas_pixels(&mut doc, internal_id, width, height, rgba.to_vec());
+        drop(doc);
+        if rc == 1 {
+            self.layout_dirty.set(true);
+        }
+        rc
     }
 }

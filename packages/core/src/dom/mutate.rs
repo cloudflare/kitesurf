@@ -753,20 +753,6 @@ impl DomHandle {
         doc.set_text(internal_id, text)
     }
 
-    #[wasm_bindgen(js_name = "getCommentData")]
-    pub fn get_comment_data(&self, node_id: u32) -> String {
-        let Some((internal_id, doc)) = self.read_node(node_id) else {
-            return String::new();
-        };
-        if !doc
-            .links(internal_id)
-            .is_some_and(|links| links.kind == NodeKind::Comment)
-        {
-            return String::new();
-        }
-        doc.text(internal_id).unwrap_or_default().to_owned()
-    }
-
     /// Copies the subtree at `source_id` in `source` into this document, unattached, with every
     /// element and attribute name's namespace and prefix. Returns the copies' element ids, the
     /// root's first, or nothing when the node is missing or not an element.
@@ -1283,6 +1269,22 @@ impl DomHandle {
                 doc.links(template).is_some() && doc.links(contents).is_some()
             });
         }
+    }
+}
+
+#[cfg(test)]
+impl DomHandle {
+    pub fn get_comment_data(&self, node_id: u32) -> String {
+        let Some((internal_id, doc)) = self.read_node(node_id) else {
+            return String::new();
+        };
+        if !doc
+            .links(internal_id)
+            .is_some_and(|links| links.kind == NodeKind::Comment)
+        {
+            return String::new();
+        }
+        doc.text(internal_id).unwrap_or_default().to_owned()
     }
 }
 

@@ -215,6 +215,7 @@ fn unpack_u64_set(bytes: &[u8]) -> std::collections::HashSet<u64> {
     out
 }
 
+#[cfg(test)]
 fn ink_rect_for_node(doc: &WaveDoc, node_id: NodeId) -> Option<kurbo::Rect> {
     use ::style::properties::generated::longhands::visibility::computed_value::T as Visibility;
     let visible = doc.dom.with_computed_style(node_id, |styles| {
@@ -1193,24 +1194,6 @@ impl DomHandle {
         out
     }
 
-    /// Document-space ink bounds for the transformed border box and descendants.
-    /// Null means no box. Partial frames use it for transform-only damage.
-    #[wasm_bindgen(js_name = "inkRect")]
-    pub fn ink_rect(&self, node_id: u32) -> Option<Vec<f64>> {
-        if self.layout_mode.get() == LayoutMode::Off {
-            return None;
-        }
-        self.ensure_layout_for_read();
-        let internal_id = self.resolve_node_id(node_id)?;
-        let doc = self.borrow_doc()?;
-        panic::catch_unwind(panic::AssertUnwindSafe(|| {
-            ink_rect_for_node(&doc, internal_id)
-        }))
-        .ok()
-        .flatten()
-        .map(|r| vec![r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0])
-    }
-
     #[wasm_bindgen(js_name = "pinnedRects")]
     pub fn pinned_rects(&self) -> Option<Vec<f64>> {
         if self.layout_mode.get() == LayoutMode::Off {
@@ -1508,39 +1491,6 @@ impl DomHandle {
         )
     }
 
-    /// Keeps the resource batch in linear memory; `stagedResourcesPtr` locates its bytes
-    /// until the next call or `releaseStagedResources`.
-    #[wasm_bindgen(js_name = "renderRbiResourcesStaged")]
-    pub fn render_rbi_resources_staged(
-        &self,
-        glyph_hashes: &[u8],
-        font_metric_hashes: &[u8],
-        image_hashes: &[u8],
-        font_data_hashes: &[u8],
-    ) -> u32 {
-        let batch = self.render_rbi_resources_vec(
-            glyph_hashes,
-            font_metric_hashes,
-            image_hashes,
-            font_data_hashes,
-        );
-        let len = batch.len() as u32;
-        *self.staged_resources.borrow_mut() = batch;
-        len
-    }
-
-    /// Address of the last staged resource batch in linear memory.
-    #[wasm_bindgen(js_name = "stagedResourcesPtr")]
-    pub fn staged_resources_ptr(&self) -> u32 {
-        self.staged_resources.borrow().as_ptr() as u32
-    }
-
-    /// Drops the staged resource batch once JS has its copy.
-    #[wasm_bindgen(js_name = "releaseStagedResources")]
-    pub fn release_staged_resources(&self) {
-        drop(self.staged_resources.take());
-    }
-
     fn render_rbi_resources_vec(
         &self,
         glyph_hashes: &[u8],
@@ -1776,6 +1726,26 @@ impl DomHandle {
             return Vec::new();
         }
         self.render_rbi_resources(&[], &[], &image_hashes, &font_data_hashes)
+    }
+}
+
+#[cfg(test)]
+impl DomHandle {
+    /// Document-space ink bounds for the transformed border box and descendants.
+    /// Null means no box. Partial frames use it for transform-only damage.
+    pub fn ink_rect(&self, node_id: u32) -> Option<Vec<f64>> {
+        if self.layout_mode.get() == LayoutMode::Off {
+            return None;
+        }
+        self.ensure_layout_for_read();
+        let internal_id = self.resolve_node_id(node_id)?;
+        let doc = self.borrow_doc()?;
+        panic::catch_unwind(panic::AssertUnwindSafe(|| {
+            ink_rect_for_node(&doc, internal_id)
+        }))
+        .ok()
+        .flatten()
+        .map(|r| vec![r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0])
     }
 }
 

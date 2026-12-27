@@ -2006,13 +2006,6 @@ impl DomHandle {
         };
         Ok(doc.outer_html(doc.root()).into_bytes())
     }
-
-    #[wasm_bindgen(js_name = "fromSerialized")]
-    pub fn from_serialized(bytes: &[u8], base_url: &str) -> Result<DomHandle, JsError> {
-        let html = std::str::from_utf8(bytes)
-            .map_err(|e| JsError::new(&format!("serialized DOM is not UTF-8: {e}")))?;
-        Ok(DomHandle::new(html, base_url))
-    }
 }
 
 enum ShadowTemplateEntry {

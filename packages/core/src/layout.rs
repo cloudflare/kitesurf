@@ -11,6 +11,7 @@ pub(crate) mod geometry;
 pub(crate) mod scroll;
 pub(crate) mod svg_geometry;
 pub(crate) mod hit_test;
+#[cfg(test)]
 pub(crate) mod debug;
 
 #[cfg(test)]

@@ -8,13 +8,6 @@ use wasm_bindgen::prelude::*;
 
 use crate::DomHandle;
 
-#[wasm_bindgen]
-pub async fn ks_spike_await(promise: js_sys::Promise) -> Result<JsValue, JsValue> {
-    let v = wasm_bindgen_futures::JsFuture::from(promise).await?;
-    let n = v.as_f64().unwrap_or(f64::NAN);
-    Ok(JsValue::from_f64(n + 1.0))
-}
-
 /// What compiled code retains, by form: the counters boa keeps behind the code store. Pairs
 /// are already camelCase, so they land in `bridge.boaCode` as they are.
 #[cfg(target_arch = "wasm32")]

@@ -865,8 +865,6 @@ pub struct DomHandle {
     rbi_image_recency: RefCell<RbiImageRecency>,
     /// The last scene recorded for the host to copy out of linear memory (`stagedScenePtr`).
     staged_scene: RefCell<Vec<u8>>,
-    /// The last resource batch staged for the host (`stagedResourcesPtr`).
-    staged_resources: RefCell<Vec<u8>>,
     /// Shares blitz's single damage summary between screencast and other readers.
     damage_fanout: RefCell<DamageFanout>,
 }
@@ -968,6 +966,68 @@ impl DomHandle {
 
     pub fn scripted(html: &str, base_url: &str) -> DomHandle {
         Self::build(html, base_url, true, 1280, 720)
+    }
+
+    /// Marks every styled element for a subtree restyle, for a sheet that left the cascade.
+    pub(crate) fn force_full_restyle(&self) -> u32 {
+        let mut doc = match self.doc.try_borrow_mut() {
+            Ok(d) => d,
+            Err(_) => return 0,
+        };
+        let nodes: Vec<NodeId> = doc
+            .iter_nodes()
+            .filter_map(|(id, links)| (links.kind == NodeKind::Element).then_some(id))
+            .collect();
+        let mut count = 0u32;
+        for id in nodes {
+            if doc.primary_styles(id).is_some() {
+                doc.set_restyle_hint(
+                    id,
+                    ::style::invalidation::element::restyle_hints::RestyleHint::restyle_subtree(),
+                );
+                count = count.saturating_add(1);
+            }
+        }
+        self.layout_dirty.set(true);
+        count
+    }
+}
+
+#[cfg(test)]
+impl DomHandle {
+    /// Parse `head + insert + tail` like [`DomHandle::new`]. Joining here, not in JS, avoids
+    /// flattening a document-sized JS string that lives until the next major GC.
+    pub fn new_spliced(head: &str, insert: &str, tail: &str, base_url: &str) -> DomHandle {
+        Self::build_parts(
+            &[head, insert, tail],
+            base_url,
+            false,
+            DEFAULT_VIEWPORT_WIDTH,
+            DEFAULT_VIEWPORT_HEIGHT,
+        )
+    }
+
+    /// Parse a UTF-8 document like [`DomHandle::new_spliced`], with `insert` at byte `insert_at`.
+    /// Bytes let PageScript free the source right away; a JS string lives until a major GC.
+    /// Optional viewport dimensions let responsive image selection (`sizes`, `<source media>`)
+    /// match the real viewport during HTML parse instead of the 1280x720 fallback.
+    pub fn new_utf8(
+        source: Vec<u8>,
+        insert_at: usize,
+        insert: &str,
+        base_url: &str,
+        viewport_width: Option<u32>,
+        viewport_height: Option<u32>,
+    ) -> DomHandle {
+        Self::from_utf8(
+            source,
+            insert_at,
+            insert,
+            base_url,
+            false,
+            viewport_width,
+            viewport_height,
+        )
     }
 }
 
@@ -1189,7 +1249,6 @@ impl DomHandle {
             rbi_image_cache: RefCell::new(HashMap::new()),
             rbi_image_recency: RefCell::new(RbiImageRecency::default()),
             staged_scene: RefCell::new(Vec::new()),
-            staged_resources: RefCell::new(Vec::new()),
             damage_fanout: RefCell::new(DamageFanout::default()),
         }
     }
@@ -1206,63 +1265,7 @@ impl DomHandle {
         Self::finish_build_doc(doc, resolved_base, net_provider, pending_redraw, scripting)
     }
 
-    /// Parse `head + insert + tail` like [`DomHandle::new`]. Joining here, not in JS, avoids
-    /// flattening a document-sized JS string that lives until the next major GC.
-    pub fn new_spliced(head: &str, insert: &str, tail: &str, base_url: &str) -> DomHandle {
-        Self::build_parts(
-            &[head, insert, tail],
-            base_url,
-            false,
-            DEFAULT_VIEWPORT_WIDTH,
-            DEFAULT_VIEWPORT_HEIGHT,
-        )
-    }
-
-    /// Parse a UTF-8 document like [`DomHandle::new_spliced`], with `insert` at byte `insert_at`.
-    /// Bytes let PageScript free the source right away; a JS string lives until a major GC.
-    /// Optional viewport dimensions let responsive image selection (`sizes`, `<source media>`)
-    /// match the real viewport during HTML parse instead of the 1280x720 fallback.
-    #[wasm_bindgen(js_name = "newUtf8")]
-    pub fn new_utf8(
-        source: Vec<u8>,
-        insert_at: usize,
-        insert: &str,
-        base_url: &str,
-        viewport_width: Option<u32>,
-        viewport_height: Option<u32>,
-    ) -> DomHandle {
-        Self::from_utf8(
-            source,
-            insert_at,
-            insert,
-            base_url,
-            false,
-            viewport_width,
-            viewport_height,
-        )
-    }
-
-    /// Like `newUtf8`, for a document whose scripts run (see [`DomHandle::scripted`]).
-    #[wasm_bindgen(js_name = "scriptedUtf8")]
-    pub fn scripted_utf8(
-        source: Vec<u8>,
-        insert_at: usize,
-        insert: &str,
-        base_url: &str,
-        viewport_width: Option<u32>,
-        viewport_height: Option<u32>,
-    ) -> DomHandle {
-        Self::from_utf8(
-            source,
-            insert_at,
-            insert,
-            base_url,
-            true,
-            viewport_width,
-            viewport_height,
-        )
-    }
-
+    #[cfg(test)]
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
     fn from_utf8(
         source: Vec<u8>,
@@ -1321,30 +1324,6 @@ impl DomHandle {
             Ok(d) => d.has_pending_critical_resources(),
             Err(_) => false,
         }
-    }
-
-    #[wasm_bindgen(js_name = "forceFullRestyle")]
-    pub fn force_full_restyle(&self) -> u32 {
-        let mut doc = match self.doc.try_borrow_mut() {
-            Ok(d) => d,
-            Err(_) => return 0,
-        };
-        let nodes: Vec<NodeId> = doc
-            .iter_nodes()
-            .filter_map(|(id, links)| (links.kind == NodeKind::Element).then_some(id))
-            .collect();
-        let mut count = 0u32;
-        for id in nodes {
-            if doc.primary_styles(id).is_some() {
-                doc.set_restyle_hint(
-                    id,
-                    ::style::invalidation::element::restyle_hints::RestyleHint::restyle_subtree(),
-                );
-                count = count.saturating_add(1);
-            }
-        }
-        self.layout_dirty.set(true);
-        count
     }
 
     #[wasm_bindgen(js_name = "documentNodeId")]
