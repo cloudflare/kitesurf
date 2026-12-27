@@ -52,17 +52,20 @@ impl Slot for u32 {
     const EMPTY: Self = 0;
     const TOMB: Self = TOMB_U32;
 
+    #[inline(always)]
     fn tag(hash: u32) -> u32 {
         hash << 16
     }
 
+    #[inline(always)]
     fn encode(tag: u32, pos: usize) -> Self {
         tag | (pos as u32 + 1)
     }
 
+    #[inline(always)]
     fn decode(slot: Self, tag: u32) -> Option<usize> {
         let diff = slot ^ tag;
-        let pos = diff.checked_sub(1)?;
+        let pos = diff.wrapping_sub(1);
         (pos < 0xFFFE).then_some(pos as usize)
     }
 }
@@ -71,14 +74,17 @@ impl Slot for u64 {
     const EMPTY: Self = 0;
     const TOMB: Self = TOMBSTONE_SLOT;
 
+    #[inline(always)]
     fn tag(hash: u32) -> u32 {
         hash.wrapping_add(1).max(1)
     }
 
+    #[inline(always)]
     fn encode(tag: u32, pos: usize) -> Self {
         u64::from(tag) | (u64::from(pos as u32) << 32)
     }
 
+    #[inline(always)]
     fn decode(slot: Self, tag: u32) -> Option<usize> {
         (slot as u32 == tag).then_some((slot >> 32) as usize)
     }
@@ -99,6 +105,7 @@ impl CompactIndex {
         target_cap(needed).saturating_mul(width)
     }
 
+    #[inline(always)]
     pub(crate) fn needs_grow(&self, used: u32, end: usize) -> bool {
         let full = |cap: usize| (used as usize + 1) * 4 > cap * 3;
         match self {
@@ -108,6 +115,7 @@ impl CompactIndex {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn find(
         &self,
         hash: u32,
@@ -115,11 +123,12 @@ impl CompactIndex {
     ) -> Option<(usize, usize)> {
         match self {
             Self::Empty => None,
-            Self::Compact(slots) => find_slots(slots, hash, &mut eq),
-            Self::Wide(slots) => find_slots(slots, hash, &mut eq),
+            Self::Compact(slots) => find_slots_compact(slots, hash, &mut eq),
+            Self::Wide(slots) => find_slots_wide(slots, hash, &mut eq),
         }
     }
 
+    #[inline(always)]
     pub(crate) fn claim(
         &mut self,
         hash: u32,
@@ -128,8 +137,8 @@ impl CompactIndex {
     ) -> (usize, bool) {
         match self {
             Self::Empty => (pos, false),
-            Self::Compact(slots) => claim_slots(slots, hash, pos, &mut eq),
-            Self::Wide(slots) => claim_slots(slots, hash, pos, &mut eq),
+            Self::Compact(slots) => claim_slots_compact(slots, hash, pos, &mut eq),
+            Self::Wide(slots) => claim_slots_wide(slots, hash, pos, &mut eq),
         }
     }
 
@@ -149,6 +158,47 @@ impl CompactIndex {
     }
 }
 
+#[inline(always)]
+fn find_slots_compact(
+    slots: &[u32],
+    hash: u32,
+    eq: &mut impl FnMut(usize) -> bool,
+) -> Option<(usize, usize)> {
+    find_slots(slots, hash, eq)
+}
+
+#[cold]
+#[inline(never)]
+fn find_slots_wide(
+    slots: &[u64],
+    hash: u32,
+    eq: &mut impl FnMut(usize) -> bool,
+) -> Option<(usize, usize)> {
+    find_slots(slots, hash, eq)
+}
+
+#[inline(always)]
+fn claim_slots_compact(
+    slots: &mut [u32],
+    hash: u32,
+    pos: usize,
+    eq: &mut impl FnMut(usize) -> bool,
+) -> (usize, bool) {
+    claim_slots(slots, hash, pos, eq)
+}
+
+#[cold]
+#[inline(never)]
+fn claim_slots_wide(
+    slots: &mut [u64],
+    hash: u32,
+    pos: usize,
+    eq: &mut impl FnMut(usize) -> bool,
+) -> (usize, bool) {
+    claim_slots(slots, hash, pos, eq)
+}
+
+#[inline(always)]
 fn find_slots<S: Slot>(
     slots: &[S],
     hash: u32,
@@ -171,6 +221,7 @@ fn find_slots<S: Slot>(
     }
 }
 
+#[inline(always)]
 fn claim_slots<S: Slot>(
     slots: &mut [S],
     hash: u32,
