@@ -782,14 +782,16 @@ fn decode_node_image_rgba8(node: NodeId) -> Option<(u32, u32, Vec<u8>)> {
 }
 
 fn straight_canvas_rgba8(node_raw: u32) -> Option<(u32, u32, Vec<u8>)> {
-    WEBGL_REGISTRY.with(|cell| {
-        let registry = cell.borrow();
-        let entry = registry.contexts.get(&node_raw)?;
-        Some(extract_straight_rgba8(
-            &entry.ctx,
-            entry.premultiplied_alpha,
-        ))
-    })
+    WEBGL_REGISTRY
+        .with(|cell| {
+            let registry = cell.borrow();
+            let entry = registry.contexts.get(&node_raw)?;
+            Some(extract_straight_rgba8(
+                &entry.ctx,
+                entry.premultiplied_alpha,
+            ))
+        })
+        .or_else(|| crate::dom_bindings::canvas2d::snapshot_2d_canvas_rgba8(node_raw))
 }
 
 fn decode_img_node_rgba8(node: NodeId) -> Option<(u32, u32, Vec<u8>)> {

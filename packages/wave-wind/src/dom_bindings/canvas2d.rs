@@ -6477,6 +6477,16 @@ fn offscreen_canvas_ctor(
     Ok(value)
 }
 
+pub(crate) fn snapshot_2d_canvas_rgba8(raw: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let (width, height) = CANVAS_STORE.with(|cell| {
+        let map = cell.borrow();
+        let surface = map.get(&raw)?;
+        Some((surface.width, surface.height))
+    })?;
+    let pixels = rasterize_canvas(raw, 0)?;
+    Some((width, height, pixels.as_ref().clone()))
+}
+
 fn canvas_snapshot_pixels(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -9270,11 +9280,27 @@ fn context_put_image_data(
             }
         }
     }
+    let put_dx = dx.trunc() as i32 + left as i32;
+    let put_dy = dy.trunc() as i32 + top as i32;
+    CANVAS_STORE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        let Some(surface) = map.get_mut(&raw) else {
+            return;
+        };
+        if put_dx <= 0
+            && put_dy <= 0
+            && put_dx.saturating_add(width as i32) >= surface.width as i32
+            && put_dy.saturating_add(height as i32) >= surface.height as i32
+        {
+            surface.ops.clear();
+            surface.raster_cache = None;
+        }
+    });
     push_op(
         raw,
         CanvasOp::PutImageData {
-            dx: dx.trunc() as i32 + left as i32,
-            dy: dy.trunc() as i32 + top as i32,
+            dx: put_dx,
+            dy: put_dy,
             width,
             height,
             data: sub,
