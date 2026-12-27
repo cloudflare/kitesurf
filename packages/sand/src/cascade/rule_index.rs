@@ -17,6 +17,7 @@ use crate::cssom::container::{compile_container_query, CompiledContainerQuery};
 use crate::cssom::PropertyRegistry;
 use crate::dom::{DomView, ElementState, MediaEnv, MediaType, NodeId};
 use crate::limits::StyleLimits;
+use crate::properties::shorthand::{expand_shorthand_borrowed_into, BorrowedSink};
 use crate::properties::{
     expand_shorthand_into, lookup_property, lookup_shorthand, shorthand_longhands, ExpandedDecl,
     PropertyId, ShorthandId,
@@ -1182,6 +1183,20 @@ fn push_decl(
     });
 }
 
+/// Pushes borrowed shorthand longhands into the index with `push_decl`.
+struct ExpandedSink<'a, 'b, 'c> {
+    out: &'a mut Vec<IndexedDecl>,
+    custom: &'b mut CustomNameSink<'c>,
+    important: bool,
+}
+
+impl<'x, 'a, 'b, 'c> BorrowedSink<'x> for ExpandedSink<'a, 'b, 'c> {
+    fn emit(&mut self, property: PropertyId, value: Cow<'x, str>) {
+        let (out, custom, important) = (&mut *self.out, &mut *self.custom, self.important);
+        push_decl(out, property, 0, &value, important, None, custom);
+    }
+}
+
 /// Whether the raw value is still needed after a non-Raw compile.
 fn compiled_needs_raw_value(property: PropertyId, compiled: CompiledValue) -> bool {
     use CompiledValue::*;
@@ -1267,26 +1282,21 @@ fn expand_raw_decl_into(
         }
     }
     if let Some(shorthand) = lookup_shorthand(name) {
+        let handled = {
+            let mut sink = ExpandedSink {
+                out: &mut *out,
+                custom: &mut *custom,
+                important,
+            };
+            expand_shorthand_borrowed_into(shorthand, value, limits, &mut sink)
+        };
+        if handled {
+            return;
+        }
         scratch.clear();
         expand_shorthand_into(shorthand, value, limits, scratch);
         for item in scratch.drain(..) {
-            let compiled = compile_value(item.property, &item.value);
-            let value = if compiled_needs_raw_value(item.property, compiled) {
-                custom.store(&item.value)
-            } else {
-                Some(TextSpan::default())
-            };
-            let Some(value) = value else {
-                continue;
-            };
-            out.push(IndexedDecl {
-                property: item.property,
-                custom_id: 0,
-                value,
-                important,
-                pending_shorthand: None,
-                compiled,
-            });
+            push_decl(out, item.property, 0, &item.value, important, None, custom);
         }
         return;
     }

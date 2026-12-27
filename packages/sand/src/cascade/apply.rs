@@ -712,21 +712,27 @@ fn apply_with_state<'a>(
         apply_early_pass(state, set, &early_indices, env, limits, pool, scratch);
     }
     let env = state.effective_env(env);
-    let entries = set.entries;
-    let mut ctx = MainCtx {
-        state,
-        pool,
-        scratch,
-        ceilings: None,
-        set,
-        env,
-        limits,
-    };
+    apply_main_pass(state, set, env, limits, pool, scratch);
+    state.finish(pool)
+}
+
+/// Apply winners that survived the custom and early passes, in priority order.
+/// Outlined so the main loop keeps its locals apart from the other passes.
+#[inline(never)]
+fn apply_main_pass<'a>(
+    state: &mut ApplyState<'_>,
+    set: WinnerSet<'_, 'a>,
+    env: ResolveEnv,
+    limits: &StyleLimits,
+    pool: &mut StylePool,
+    scratch: &mut ApplyScratch<'a>,
+) {
+    let mut ceilings: Option<Box<CeilingTable<PropertyId>>> = None;
     let mut seen = [0u64; PROPERTY_ID_COUNT.div_ceil(64)];
     // Writing mode and direction are settled by the early pass, so hoist them.
-    let writing_mode = ctx.state.box_style.writing_mode;
-    let direction = ctx.state.box_style.direction;
-    for entry in entries.iter().rev() {
+    let writing_mode = state.box_style.writing_mode;
+    let direction = state.box_style.direction;
+    for entry in set.entries.iter().rev() {
         let property = entry.property;
         if property == PropertyId::Custom || is_early_prop(property) {
             continue;
@@ -741,72 +747,39 @@ fn apply_with_state<'a>(
         if word & bit != 0 {
             continue;
         }
-        let allowed = match ctx.ceilings.as_deref() {
+        let allowed = match ceilings.as_deref() {
             Some(table) => table.allows(physical, entry.key.origin_band(), entry.key.layer_key()),
             None => true,
         };
         if !allowed {
             continue;
         }
-        if !apply_main_entry(&mut ctx, entry, physical) {
+        let applied = if let CompiledValue::Wide(wide) = entry.compiled {
+            note_wide(state, physical, entry.key, wide, &mut ceilings, pool)
+        } else if !matches!(entry.compiled, CompiledValue::Raw | CompiledValue::RawNoVar)
+            && apply_compiled(state, physical, entry.compiled, env, pool)
+        {
+            true
+        } else {
+            decide_main_raw(
+                state,
+                entry,
+                physical,
+                env,
+                limits,
+                pool,
+                scratch,
+                &mut ceilings,
+                set,
+            )
+        };
+        if !applied {
             continue;
         }
         if let Some(word) = seen.get_mut(slot) {
             *word |= bit;
         }
     }
-    ctx.state.finish(ctx.pool)
-}
-
-/// Loop-invariant borrows for the main pass, kept behind one pointer so the
-/// declaration loop holds no per-borrow locals across its calls.
-struct MainCtx<'a, 'c, 'w, 's> {
-    state: &'a mut ApplyState<'c>,
-    pool: &'a mut StylePool,
-    scratch: &'a mut ApplyScratch<'s>,
-    ceilings: Option<Box<CeilingTable<PropertyId>>>,
-    set: WinnerSet<'w, 's>,
-    env: ResolveEnv,
-    limits: &'a StyleLimits,
-}
-
-/// Apply one winner that survived the dedup and ceiling checks. Outlined so
-/// the main loop stays small enough to keep its state in registers.
-#[inline(never)]
-fn apply_main_entry(
-    ctx: &mut MainCtx<'_, '_, '_, '_>,
-    entry: &WinnerEntry,
-    physical: PropertyId,
-) -> bool {
-    let env = ctx.env;
-    let limits = ctx.limits;
-    let set = ctx.set;
-    if let CompiledValue::Wide(wide) = entry.compiled {
-        return note_wide(
-            ctx.state,
-            physical,
-            entry.key,
-            wide,
-            &mut ctx.ceilings,
-            ctx.pool,
-        );
-    }
-    if !matches!(entry.compiled, CompiledValue::Raw | CompiledValue::RawNoVar)
-        && apply_compiled(ctx.state, physical, entry.compiled, env, ctx.pool)
-    {
-        return true;
-    }
-    decide_main_raw(
-        ctx.state,
-        entry,
-        physical,
-        env,
-        limits,
-        ctx.pool,
-        ctx.scratch,
-        &mut ctx.ceilings,
-        set,
-    )
 }
 
 type EarlyIndices = SmallVec<[u32; 4]>;
