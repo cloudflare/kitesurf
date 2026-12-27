@@ -2556,6 +2556,64 @@ pub fn extract_background_clip_text_layers(
     )
 }
 
+/// The solid background-color layer of a box, or None when the color is transparent.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solid_background_layer(
+    cv: &ComputedValues,
+    border_rect: PhysicalRect,
+    padding_rect: PhysicalRect,
+    content_rect: PhysicalRect,
+    radii: [CornerRadius; 4],
+    border: PhysicalEdges,
+    padding: PhysicalEdges,
+) -> Option<BackgroundLayer> {
+    let bg = cv.get_background();
+    let solid = resolve_color_in(cv, &bg.background_color);
+    if solid.is_transparent() {
+        return None;
+    }
+    let solid_clip = bg
+        .background_clip
+        .0
+        .last()
+        .copied()
+        .unwrap_or(BackgroundClip::BorderBox);
+    let clip = match solid_clip {
+        BackgroundClip::BorderBox | BackgroundClip::PaddingBox | BackgroundClip::ContentBox => {
+            let (rect, inset_edges, include_padding) = match solid_clip {
+                BackgroundClip::BorderBox => (border_rect, PhysicalEdges::default(), false),
+                BackgroundClip::PaddingBox => (padding_rect, border, false),
+                _ => (content_rect, add_edges(border, padding), true),
+            };
+            let shapes = if radii.iter().any(|r| !r.is_zero()) {
+                border_corner_shapes(cv)
+            } else {
+                [CornerShape::Round; 4]
+            };
+            if shapes
+                .iter()
+                .any(|shape| !matches!(shape, CornerShape::Round))
+            {
+                Some(ClipShape::Path(build_shaped_contour(
+                    border_rect,
+                    radii,
+                    shapes,
+                    inset_edges,
+                )))
+            } else if matches!(solid_clip, BackgroundClip::BorderBox) {
+                None
+            } else {
+                Some(rounded_clip_shape(
+                    rect,
+                    inset_radii(radii, border, padding, include_padding),
+                ))
+            }
+        }
+        _ => None,
+    };
+    Some(BackgroundLayer::Solid { color: solid, clip })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn extract_background_layers_inner(
     cv: &ComputedValues,
@@ -2571,50 +2629,22 @@ fn extract_background_layers_inner(
     text_clip: bool,
 ) -> Vec<BackgroundLayer> {
     let bg = cv.get_background();
-    let solid = resolve_color_in(cv, &bg.background_color);
     let solid_clip = bg
         .background_clip
         .0
         .last()
         .copied()
         .unwrap_or(BackgroundClip::BorderBox);
-    let solid_layer = if !solid.is_transparent()
-        && matches!(solid_clip, BackgroundClip::Text) == text_clip
-    {
-        let clip = match solid_clip {
-            BackgroundClip::BorderBox | BackgroundClip::PaddingBox | BackgroundClip::ContentBox => {
-                let (rect, inset_edges, include_padding) = match solid_clip {
-                    BackgroundClip::BorderBox => (border_rect, PhysicalEdges::default(), false),
-                    BackgroundClip::PaddingBox => (padding_rect, border, false),
-                    _ => (content_rect, add_edges(border, padding), true),
-                };
-                let shapes = if radii.iter().any(|r| !r.is_zero()) {
-                    border_corner_shapes(cv)
-                } else {
-                    [CornerShape::Round; 4]
-                };
-                if shapes
-                    .iter()
-                    .any(|shape| !matches!(shape, CornerShape::Round))
-                {
-                    Some(ClipShape::Path(build_shaped_contour(
-                        border_rect,
-                        radii,
-                        shapes,
-                        inset_edges,
-                    )))
-                } else if matches!(solid_clip, BackgroundClip::BorderBox) {
-                    None
-                } else {
-                    Some(rounded_clip_shape(
-                        rect,
-                        inset_radii(radii, border, padding, include_padding),
-                    ))
-                }
-            }
-            _ => None,
-        };
-        Some(BackgroundLayer::Solid { color: solid, clip })
+    let solid_layer = if matches!(solid_clip, BackgroundClip::Text) == text_clip {
+        solid_background_layer(
+            cv,
+            border_rect,
+            padding_rect,
+            content_rect,
+            radii,
+            border,
+            padding,
+        )
     } else {
         None
     };

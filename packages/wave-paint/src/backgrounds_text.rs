@@ -836,11 +836,19 @@ const LINE_CULL_SHADOW_REACH: f32 = 2.5;
 /// Synthetic oblique leans this share of a glyph's height to the right.
 const LINE_CULL_SLANT: f32 = 0.25;
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct LineCullCache {
     fonts: FxHashMap<(u32, u32), Option<[f32; 4]>>,
     runs: FxHashMap<(Option<NodeId>, Option<BoxId>, u32), Option<f32>>,
     filters: FxHashMap<NodeId, bool>,
+}
+
+impl LineCullCache {
+    fn clear(&mut self) {
+        self.fonts.clear();
+        self.runs.clear();
+        self.filters.clear();
+    }
 }
 
 fn union_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
@@ -1212,6 +1220,17 @@ fn line_is_outside<S: PaintSink>(
     sink.bounds_outside(expanded)
 }
 
+/// Reusable per-line-box scratch kept on the painter across fragments.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LineScratch {
+    decorations: Vec<(usize, usize)>,
+    cull_cache: LineCullCache,
+    line_cache: LineInlineCache,
+    style_cache: FxHashMap<(Option<NodeId>, Option<BoxId>, u32), Option<ResolvedTextRunStyle>>,
+}
+
+/// Paint line-box text using a fresh scratch; prefer the scratch variant in hot loops.
+#[allow(clippy::too_many_arguments)]
 pub fn paint_line_boxes_with_context<S: PaintSink>(
     sink: &mut S,
     view: LayoutView,
@@ -1219,6 +1238,31 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
     ctx: &LinePaintContext<'_>,
     layer_budget: &mut usize,
     glyph_scratch: &mut Vec<PaintGlyph>,
+    record_cache: Option<&LineCache<'_>>,
+) {
+    let mut scratch = LineScratch::default();
+    paint_line_boxes_with_scratch(
+        sink,
+        view,
+        fragment,
+        ctx,
+        layer_budget,
+        glyph_scratch,
+        &mut scratch,
+        record_cache,
+    );
+}
+
+/// Paint line-box text reusing the painter's line scratch.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_line_boxes_with_scratch<S: PaintSink>(
+    sink: &mut S,
+    view: LayoutView,
+    fragment: Piece,
+    ctx: &LinePaintContext<'_>,
+    layer_budget: &mut usize,
+    glyph_scratch: &mut Vec<PaintGlyph>,
+    scratch: &mut LineScratch,
     record_cache: Option<&LineCache<'_>>,
 ) {
     let frag_box_id = view.box_id(fragment);
@@ -1259,13 +1303,14 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
     let opacity = ctx.opacity.clamp(0.0, 1.0);
     let mut last_generated = None;
     let (wants_text, mut last_source) = (sink.wants_text_run_hint(), None);
-    let mut decorations: Vec<(usize, usize)> = Vec::new();
-    let mut cull_cache = LineCullCache::default();
-    let mut line_cache = LineInlineCache::default();
-    let mut style_cache: FxHashMap<
-        (Option<NodeId>, Option<BoxId>, u32),
-        Option<ResolvedTextRunStyle>,
-    > = FxHashMap::default();
+    let mut decorations = std::mem::take(&mut scratch.decorations);
+    decorations.clear();
+    let mut cull_cache = std::mem::take(&mut scratch.cull_cache);
+    cull_cache.clear();
+    let mut line_cache = std::mem::take(&mut scratch.line_cache);
+    line_cache.clear();
+    let mut style_cache = std::mem::take(&mut scratch.style_cache);
+    style_cache.clear();
     let mut fragment_lines = view.lines_with_items(fragment);
     let mut record_index = 0usize;
     loop {
@@ -1412,6 +1457,10 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
             }
         }
     }
+    scratch.decorations = decorations;
+    scratch.cull_cache = cull_cache;
+    scratch.line_cache = line_cache;
+    scratch.style_cache = style_cache;
 }
 
 fn decoration_target(
@@ -1528,7 +1577,7 @@ fn box_opacity(cv: &ComputedValues) -> f32 {
     cv.get_effects().opacity.clamp(0.0, 1.0)
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 struct LineInlineCache {
     decorations: FxHashMap<NodeId, PhysicalRect>,
     line_rect: Option<PhysicalRect>,
@@ -1539,6 +1588,20 @@ struct LineInlineCache {
     depths: FxHashMap<NodeId, usize>,
     clip_text: FxHashMap<NodeId, bool>,
     walked: Vec<NodeId>,
+}
+
+impl LineInlineCache {
+    fn clear(&mut self) {
+        self.decorations.clear();
+        self.line_rect = None;
+        self.steps.clear();
+        self.terminal_steps.clear();
+        self.effect_chains.clear();
+        self.opacity.clear();
+        self.depths.clear();
+        self.clip_text.clear();
+        self.walked.clear();
+    }
 }
 
 fn inline_ancestor_opacity(
@@ -1607,7 +1670,7 @@ fn is_inline_level_style(cv: &style::properties::ComputedValues) -> bool {
     !display.is_none() && display.outside() == DisplayOutside::Inline
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 enum InlineEffectStep {
     Stop,
     Continue,
@@ -1911,7 +1974,7 @@ fn inline_shadow_clip(
     }
     let mut reach_x: f32 = 0.0;
     let mut reach_y: f32 = 0.0;
-    for shadow in shadows {
+    for shadow in shadows.iter().filter(|shadow| !shadow.inset) {
         let blur = 2.5 * shadow.blur_radius.max(0.0);
         let spread = shadow.spread_radius.abs();
         reach_x = reach_x.max(blur + spread + shadow.offset_x.abs());
@@ -1960,22 +2023,6 @@ fn outline_may_paint(cv: &ComputedValues) -> bool {
     }
 }
 
-fn shadow_params_with_radii(
-    mut shadow: crate::BoxShadowParams,
-    rect: PhysicalRect,
-    radii: [CornerRadius; 4],
-) -> crate::BoxShadowParams {
-    shadow.rect = rect;
-    shadow.radii = radii.map(|r| r.rx.max(r.ry).max(0.0));
-    let mut radii_xy = [0.0_f32; 8];
-    for (index, radius) in radii.iter().enumerate() {
-        radii_xy[index * 2] = radius.rx.max(0.0);
-        radii_xy[index * 2 + 1] = radius.ry.max(0.0);
-    }
-    shadow.radii_xy = Some(radii_xy);
-    shadow
-}
-
 fn paint_inline_outer_shadows<S: PaintSink>(
     sink: &mut S,
     cv: &ComputedValues,
@@ -1984,25 +2031,24 @@ fn paint_inline_outer_shadows<S: PaintSink>(
     cut: PhysicalEdges,
     shadows: &[crate::BoxShadowParams],
 ) {
-    let outset: Vec<_> = shadows
-        .iter()
-        .copied()
-        .filter(|shadow| !shadow.inset)
-        .collect();
-    if outset.is_empty() {
+    if !shadows.iter().any(|shadow| !shadow.inset) {
         return;
     }
-    let clip = inline_shadow_clip(target, cut, &outset);
+    let clip = inline_shadow_clip(target, cut, shadows);
     if let Some(clip) = clip {
         sink.push_clip(ClipShape::Rect(clip));
     }
-    crate::borders_shadows::paint_box_shadows(
+    let mut work_budget = None;
+    crate::borders_shadows::paint_box_shadows_with_budget(
         sink,
         target,
         crate::borders_shadows::shadow_radii(radii),
         crate::style_extract::border_corner_shapes(cv),
-        &outset,
+        shadows,
+        false,
+        None,
         crate::borders_shadows::OutsetShadowClip::ToBorderShape,
+        &mut work_budget,
     );
     if clip.is_some() {
         sink.pop_clip();
@@ -2028,22 +2074,17 @@ fn paint_inline_inset_shadows<S: PaintSink>(
     };
     let padding_radii =
         crate::style_extract::padding_clip_elliptical_radii_from(edges.radii, border);
-    let inset: Vec<_> = shadows
-        .iter()
-        .copied()
-        .filter(|shadow| shadow.inset)
-        .map(|shadow| shadow_params_with_radii(shadow, padding, padding_radii))
-        .collect();
-    if inset.is_empty() {
-        return;
-    }
-    crate::borders_shadows::paint_box_shadows(
+    let mut work_budget = None;
+    crate::borders_shadows::paint_box_shadows_with_budget(
         sink,
         padding,
         crate::borders_shadows::shadow_radii(padding_radii),
         crate::style_extract::border_corner_shapes(cv),
-        &inset,
+        shadows,
+        true,
+        Some(crate::elliptical_radii_xy(padding_radii)),
         crate::borders_shadows::OutsetShadowClip::ToBorderShape,
+        &mut work_budget,
     );
 }
 
@@ -2361,6 +2402,7 @@ fn is_item_container(cv: &ComputedValues) -> bool {
     )
 }
 
+#[derive(Clone, Debug, PartialEq)]
 struct ResolvedTextRunStyle {
     color: Rgba8,
     opacity: f32,

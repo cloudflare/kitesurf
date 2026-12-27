@@ -28,6 +28,7 @@ use wave_layout::box_tree::PseudoSource;
 use wave_layout::fragment::FragmentTree;
 use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 use wave_layout::view::{LayoutView, LineCache, Piece, Rounded};
+use style::values::computed::BackgroundClip;
 use wave_text::fonts::FontRegistry;
 
 /// Premultiplied-independent 8-bit RGBA color.
@@ -532,6 +533,9 @@ pub struct DisplayListBuilder {
     pub max_layers: u32,
     omit_background: bool,
     glyph_scratch: Vec<PaintGlyph>,
+    line_scratch: backgrounds_text::LineScratch,
+    frames: Vec<ActiveFrame>,
+    plan: stacking::StackingPlan,
     work_budget: Option<u64>,
 }
 
@@ -542,6 +546,9 @@ impl DisplayListBuilder {
             max_layers: DEFAULT_MAX_LAYERS,
             omit_background: false,
             glyph_scratch: Vec::new(),
+            line_scratch: backgrounds_text::LineScratch::default(),
+            frames: Vec::new(),
+            plan: stacking::StackingPlan::default(),
             work_budget: Some(backgrounds_text::PAINT_WORK_BUDGET),
         }
     }
@@ -559,7 +566,7 @@ impl DisplayListBuilder {
         scroll: &wave_layout::query::ScrollState,
         viewport_clip: PhysicalRect,
         sink: &mut S,
-    ) -> stacking::StackingPlan {
+    ) -> &stacking::StackingPlan {
         self.paint_view_impl(
             doc,
             LayoutView::for_paint(fragments),
@@ -582,7 +589,7 @@ impl DisplayListBuilder {
         viewport_clip: PhysicalRect,
         sink: &mut S,
         fonts: &FontRegistry,
-    ) -> stacking::StackingPlan {
+    ) -> &stacking::StackingPlan {
         self.paint_view_with_resources(doc, view, scroll, viewport_clip, sink, None, fonts)
     }
 
@@ -597,7 +604,7 @@ impl DisplayListBuilder {
         viewport_clip: PhysicalRect,
         sink: &mut S,
         resources: Option<&dyn PaintResourceProvider>,
-    ) -> stacking::StackingPlan {
+    ) -> &stacking::StackingPlan {
         self.paint_view_impl(
             doc,
             LayoutView::for_paint(fragments),
@@ -622,7 +629,7 @@ impl DisplayListBuilder {
         sink: &mut S,
         resources: Option<&dyn PaintResourceProvider>,
         fonts: &FontRegistry,
-    ) -> stacking::StackingPlan {
+    ) -> &stacking::StackingPlan {
         self.paint_view_impl(
             doc,
             view,
@@ -646,7 +653,7 @@ impl DisplayListBuilder {
         sink: &mut S,
         resources: Option<&dyn PaintResourceProvider>,
         cache: &mut stacking::PlanStyleCache,
-    ) -> stacking::StackingPlan {
+    ) -> &stacking::StackingPlan {
         self.paint_view_impl(
             doc,
             LayoutView::for_paint(fragments),
@@ -671,7 +678,7 @@ impl DisplayListBuilder {
         resources: Option<&dyn PaintResourceProvider>,
         cache: &mut stacking::PlanStyleCache,
         fonts: &FontRegistry,
-    ) -> stacking::StackingPlan {
+    ) -> &stacking::StackingPlan {
         self.paint_view_impl(
             doc,
             view,
@@ -696,7 +703,7 @@ impl DisplayListBuilder {
         resources: Option<&dyn PaintResourceProvider>,
         cache: Option<&mut stacking::PlanStyleCache>,
         fonts: Option<&FontRegistry>,
-    ) -> stacking::StackingPlan {
+    ) -> &stacking::StackingPlan {
         let line_cache = fonts.and_then(|fonts| view.line_cache(fonts));
         let styles = BoxStyles::new(doc, resources);
         let clip_radii = |piece: Piece| -> [borders_shadows::CornerRadius; 4] {
@@ -710,23 +717,16 @@ impl DisplayListBuilder {
         let root_scroll = view.root_piece().map_or(PhysicalPoint::default(), |root| {
             view.scroll_offset_in(scroll, root)
         });
-        let plan = match cache {
-            Some(cache) => stacking::build_stacking_plan_for_view_with_elliptical_radii_cached(
-                view,
-                scroll,
-                viewport_clip,
-                Some(styles),
-                &clip_radii,
-                cache,
-            ),
-            None => stacking::build_stacking_plan_for_view_with_elliptical_radii(
-                view,
-                scroll,
-                viewport_clip,
-                Some(styles),
-                &clip_radii,
-            ),
-        };
+        let mut plan = std::mem::take(&mut self.plan);
+        stacking::build_stacking_plan_into(
+            &mut plan,
+            view,
+            scroll,
+            viewport_clip,
+            Some(styles),
+            &clip_radii,
+            cache,
+        );
         sink.set_viewport_scroll(root_scroll.x, root_scroll.y);
         if !self.omit_background {
             sink.fill_rect(viewport_clip, Rgba8::WHITE);
@@ -777,7 +777,8 @@ impl DisplayListBuilder {
         self.glyph_scratch.clear();
         let selection = selected_text::SelectedTexts::of(doc);
         let mut layer_budget = self.max_layers as usize;
-        let mut frames: Vec<ActiveFrame> = Vec::new();
+        self.frames.clear();
+        let frames = &mut self.frames;
         let mut suppressed_depth: u32 = 0;
         let mut marker_index = 0usize;
         for (index, entry) in plan.entries.iter().enumerate() {
@@ -790,7 +791,7 @@ impl DisplayListBuilder {
                     view,
                     sink,
                     &mut layer_budget,
-                    &mut frames,
+                    &mut *frames,
                     &mut suppressed_depth,
                 );
                 marker_index += 1;
@@ -856,6 +857,7 @@ impl DisplayListBuilder {
                 selection.as_ref(),
                 &mut layer_budget,
                 &mut self.glyph_scratch,
+                &mut self.line_scratch,
                 &mut work_budget,
                 line_cache.as_ref(),
             );
@@ -870,7 +872,7 @@ impl DisplayListBuilder {
                 view,
                 sink,
                 &mut layer_budget,
-                &mut frames,
+                &mut *frames,
                 &mut suppressed_depth,
             );
             marker_index += 1;
@@ -880,12 +882,14 @@ impl DisplayListBuilder {
         }
         debug_assert!(frames.is_empty());
         self.trim_scratch();
-        plan
+        self.plan = plan;
+        &self.plan
     }
 
     /// Release transient paint scratch state.
     pub fn release_scratch(&mut self) {
         self.glyph_scratch = Vec::new();
+        self.line_scratch = backgrounds_text::LineScratch::default();
     }
 
     fn trim_scratch(&mut self) {
@@ -897,6 +901,7 @@ impl DisplayListBuilder {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ActiveFrame {
     EffectApplied(effects_replaced::ActiveEffectGuard),
     EffectSuppressed,
@@ -1344,6 +1349,7 @@ fn paint_fragment_entry<S: PaintSink>(
     selection: Option<&selected_text::SelectedTexts>,
     layer_budget: &mut usize,
     glyph_scratch: &mut Vec<PaintGlyph>,
+    line_scratch: &mut backgrounds_text::LineScratch,
     work_budget: &mut Option<u64>,
     line_cache: Option<&LineCache<'_>>,
 ) {
@@ -1373,13 +1379,14 @@ fn paint_fragment_entry<S: PaintSink>(
                 inline_piece_totals: backgrounds_text::InlinePieceTotals::default(),
                 selection,
             };
-            backgrounds_text::paint_line_boxes_with_context(
+            backgrounds_text::paint_line_boxes_with_scratch(
                 sink,
                 view,
                 fragment,
                 &ctx,
                 layer_budget,
                 glyph_scratch,
+                line_scratch,
                 line_cache,
             );
         }
@@ -1495,13 +1502,14 @@ fn paint_fragment_entry<S: PaintSink>(
         } else {
             borders_shadows::OutsetShadowClip::ToBorderShape
         };
-        let outset: Vec<_> = shadows.iter().copied().filter(|s| !s.inset).collect();
         borders_shadows::paint_box_shadows_with_budget(
             sink,
             bounds,
             circular_radii,
             corner_shapes,
-            &outset,
+            &shadows,
+            false,
+            None,
             outset_shadow_clip,
             work_budget,
         );
@@ -1517,55 +1525,90 @@ fn paint_fragment_entry<S: PaintSink>(
             };
             let padding_abs = local_to_abs(padding_local, paint_border_rect, paint_origin);
             let content_abs = local_to_abs(content_local, paint_border_rect, paint_origin);
-            let layers = style_extract::extract_background_layers_with_viewport(
-                cv,
-                node.or(pseudo_origin),
-                bounds,
-                padding_abs,
-                content_abs,
-                radii,
-                border_widths,
-                padding_widths,
-                resources,
-                Some(viewport_clip),
+            let bg = cv.get_background();
+            let plain_images = match &bg.background_image.0[..] {
+                [] => true,
+                [image] => matches!(image, style::values::computed::Image::None),
+                _ => false,
+            };
+            let solid_clip = bg
+                .background_clip
+                .0
+                .last()
+                .copied()
+                .unwrap_or(BackgroundClip::BorderBox);
+            let is_table_part = matches!(
+                *cv.get_box().get_display(),
+                style::values::computed::Display::TableRow
+                    | style::values::computed::Display::TableRowGroup
+                    | style::values::computed::Display::TableHeaderGroup
+                    | style::values::computed::Display::TableFooterGroup
+            ) && matches!(
+                cv.get_inherited_table().border_collapse,
+                style::values::computed::BorderCollapse::Separate
             );
-            if !layers.is_empty() {
-                let part_cells = if matches!(
-                    *cv.get_box().get_display(),
-                    style::values::computed::Display::TableRow
-                        | style::values::computed::Display::TableRowGroup
-                        | style::values::computed::Display::TableHeaderGroup
-                        | style::values::computed::Display::TableFooterGroup
-                ) && matches!(
-                    cv.get_inherited_table().border_collapse,
-                    style::values::computed::BorderCollapse::Separate
+            if plain_images && !is_table_part && !matches!(solid_clip, BackgroundClip::Text) {
+                if let Some(layer) = style_extract::solid_background_layer(
+                    cv,
+                    bounds,
+                    padding_abs,
+                    content_abs,
+                    radii,
+                    border_widths,
+                    padding_widths,
                 ) {
-                    borders_shadows::table_part_cell_rects(doc, view, piece)
-                } else {
-                    Vec::new()
-                };
-                if part_cells.is_empty() {
                     backgrounds_text::paint_backgrounds_bounded(
                         sink,
                         node,
                         bounds,
                         radii,
                         viewport_clip,
-                        &layers,
+                        std::slice::from_ref(&layer),
                         work_budget,
                     );
-                } else {
-                    paint_backgrounds_clipped_to_cells(
-                        sink,
-                        node,
-                        bounds,
-                        radii,
-                        viewport_clip,
-                        &layers,
-                        part_cells.into_iter(),
-                        paint_origin,
-                        work_budget,
-                    );
+                }
+            } else {
+                let layers = style_extract::extract_background_layers_with_viewport(
+                    cv,
+                    node.or(pseudo_origin),
+                    bounds,
+                    padding_abs,
+                    content_abs,
+                    radii,
+                    border_widths,
+                    padding_widths,
+                    resources,
+                    Some(viewport_clip),
+                );
+                if !layers.is_empty() {
+                    let part_cells = if is_table_part {
+                        borders_shadows::table_part_cell_rects(doc, view, piece)
+                    } else {
+                        Vec::new()
+                    };
+                    if part_cells.is_empty() {
+                        backgrounds_text::paint_backgrounds_bounded(
+                            sink,
+                            node,
+                            bounds,
+                            radii,
+                            viewport_clip,
+                            &layers,
+                            work_budget,
+                        );
+                    } else {
+                        paint_backgrounds_clipped_to_cells(
+                            sink,
+                            node,
+                            bounds,
+                            radii,
+                            viewport_clip,
+                            &layers,
+                            part_cells.into_iter(),
+                            paint_origin,
+                            work_budget,
+                        );
+                    }
                 }
             }
         }
@@ -1595,7 +1638,6 @@ fn paint_fragment_entry<S: PaintSink>(
         }
     }
     if shadows.iter().any(|shadow| shadow.inset) {
-        let mut inset: Vec<_> = shadows.iter().copied().filter(|s| s.inset).collect();
         let Some(Rounded(padding_local)) = view.padding_box(geometry_piece) else {
             return;
         };
@@ -1605,15 +1647,14 @@ fn paint_fragment_entry<S: PaintSink>(
         });
         let padding_circular = borders_shadows::shadow_radii(padding_radii);
         let radii_xy = Some(elliptical_radii_xy(padding_radii));
-        for shadow in &mut inset {
-            shadow.radii_xy = radii_xy;
-        }
         borders_shadows::paint_box_shadows_with_budget(
             sink,
             padding_abs,
             padding_circular,
             corner_shapes,
-            &inset,
+            &shadows,
+            true,
+            radii_xy,
             borders_shadows::OutsetShadowClip::ToBorderShape,
             work_budget,
         );
@@ -2136,7 +2177,7 @@ fn paint_table_column_box<S: PaintSink>(
     );
 }
 
-fn elliptical_radii_xy(radii: [borders_shadows::CornerRadius; 4]) -> [f32; 8] {
+pub(crate) fn elliptical_radii_xy(radii: [borders_shadows::CornerRadius; 4]) -> [f32; 8] {
     let mut xy = [0.0_f32; 8];
     for (index, radius) in radii.iter().enumerate() {
         xy[index * 2] = radius.rx.max(0.0);

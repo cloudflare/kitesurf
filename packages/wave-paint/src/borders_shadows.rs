@@ -1597,30 +1597,70 @@ pub fn paint_box_shadows<S: PaintSink>(
     outset_clip: OutsetShadowClip,
 ) {
     let mut work_budget = None;
-    paint_box_shadows_with_budget(
+    paint_box_shadows_filtered(
         sink,
         bounds,
         radii,
         shapes,
         shadows,
+        None,
+        None,
         outset_clip,
         &mut work_budget,
     );
 }
 
-/// Paint box shadows while charging generated contour points to `work_budget`.
+/// Paint the box shadows of one kind while charging generated contour points to the budget.
 pub fn paint_box_shadows_with_budget<S: PaintSink>(
     sink: &mut S,
     bounds: PhysicalRect,
     radii: [f32; 4],
     shapes: [CornerShape; 4],
     shadows: &[BoxShadowParams],
+    inset: bool,
+    radii_xy: Option<[f32; 8]>,
+    outset_clip: OutsetShadowClip,
+    work_budget: &mut Option<u64>,
+) {
+    paint_box_shadows_filtered(
+        sink,
+        bounds,
+        radii,
+        shapes,
+        shadows,
+        Some(inset),
+        radii_xy,
+        outset_clip,
+        work_budget,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_box_shadows_filtered<S: PaintSink>(
+    sink: &mut S,
+    bounds: PhysicalRect,
+    radii: [f32; 4],
+    shapes: [CornerShape; 4],
+    shadows: &[BoxShadowParams],
+    inset: Option<bool>,
+    radii_xy: Option<[f32; 8]>,
     outset_clip: OutsetShadowClip,
     work_budget: &mut Option<u64>,
 ) {
     let all_round = shapes.iter().all(|shape| *shape == CornerShape::Round);
-    let count = shadows.len().min(crate::DEFAULT_MAX_LAYERS as usize);
-    for shadow in shadows[..count].iter().rev() {
+    let count = shadows
+        .iter()
+        .filter(|shadow| inset.is_none_or(|kind| shadow.inset == kind))
+        .count();
+    let mut skip = count.saturating_sub(crate::DEFAULT_MAX_LAYERS as usize);
+    for shadow in shadows.iter().rev() {
+        if inset.is_some_and(|kind| shadow.inset != kind) {
+            continue;
+        }
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
         if shadow.color.is_transparent() {
             continue;
         }
@@ -1646,6 +1686,9 @@ pub fn paint_box_shadows_with_budget<S: PaintSink>(
         let mut params = *shadow;
         params.rect = bounds;
         params.radii = coverage_radii(radii, shapes);
+        if let Some(radii_xy) = radii_xy {
+            params.radii_xy = Some(radii_xy);
+        }
         sink.draw_box_shadow(params);
     }
 }
@@ -2862,7 +2905,6 @@ fn collect_collapsed_vertical_edges(
     ys: &[f32],
     origin: PhysicalPoint,
     cols: usize,
-    rows: usize,
     rtl: bool,
     row_start: usize,
     row_end: usize,
@@ -2908,7 +2950,7 @@ fn paint_collapsed_edges<S: PaintSink>(
         &mut edges, h, v, xs, ys, origin, cols, rows, rtl, row_start, row_end,
     );
     collect_collapsed_vertical_edges(
-        &mut edges, h, v, xs, ys, origin, cols, rows, rtl, row_start, row_end,
+        &mut edges, h, v, xs, ys, origin, cols, rtl, row_start, row_end,
     );
     let uniform = edges.first().is_some_and(|first| {
         edges.iter().all(|edge| {

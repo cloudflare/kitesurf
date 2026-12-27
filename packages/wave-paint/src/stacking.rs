@@ -109,6 +109,15 @@ pub struct StackingPlan {
     pub culled_count: u32,
 }
 
+impl StackingPlan {
+    /// Empty the plan while retaining its buffers for the next frame.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.scope_markers.clear();
+        self.culled_count = 0;
+    }
+}
+
 /// Build a stacking plan for `view` clipped to `viewport_clip`.
 pub fn build_stacking_plan_for_view(
     view: LayoutView<'_>,
@@ -272,11 +281,36 @@ fn build_stacking_plan_with_context(
     clip_radii: &dyn Fn(Piece) -> [CornerRadius; 4],
     cache: Option<&mut PlanStyleCache>,
 ) -> StackingPlan {
+    let mut plan = StackingPlan::default();
+    build_stacking_plan_into(
+        &mut plan,
+        view,
+        scroll,
+        viewport_clip,
+        styles,
+        clip_radii,
+        cache,
+    );
+    plan
+}
+
+/// Build a stacking plan into the given plan, reusing its buffers and the thread scratch tables.
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
+pub fn build_stacking_plan_into(
+    plan: &mut StackingPlan,
+    view: LayoutView<'_>,
+    scroll: &ScrollState,
+    viewport_clip: PhysicalRect,
+    styles: Option<BoxStyles<'_>>,
+    clip_radii: &dyn Fn(Piece) -> [CornerRadius; 4],
+    cache: Option<&mut PlanStyleCache>,
+) {
+    plan.clear();
     let Some(root) = view.root_piece() else {
-        return StackingPlan::default();
+        return;
     };
     let Some(Rounded(root_border)) = view.border_box(root) else {
-        return StackingPlan::default();
+        return;
     };
     let sticky = sticky_offset_for(view, root, scroll);
     let root_scroll = view.scroll_offset_in(scroll, root);
@@ -302,7 +336,6 @@ fn build_stacking_plan_with_context(
         root_scroll,
         cache,
     );
-    let mut plan = StackingPlan::default();
     PLAN_SCRATCH.with(|cell| {
         let _trim = ScratchTrim(cell);
         let mut scratch = cell.borrow_mut();
@@ -313,18 +346,21 @@ fn build_stacking_plan_with_context(
             root_origin,
             None,
             PaintPhase::BackgroundAndBorders,
-            &mut plan,
+            plan,
             &mut scratch,
         );
-        builder.finish_scopes(&mut plan);
+        builder.finish_scopes(plan);
     });
-    plan
 }
 
 const NO_PSEUDO_GROUP: u32 = u32::MAX;
 const MAX_STACKING_SCRATCH_DEPTH: usize = 16;
-/// Retained scratch capacity above this element count is released after a plan.
-const PLAN_SCRATCH_KEEP: usize = 1024;
+/// Retained scratch bytes above which a plan buffer is released after a frame.
+const PLAN_SCRATCH_KEEP_BYTES: usize = 512 * 1024;
+/// Retained fragment page bytes kept across frames.
+const PLAN_SCRATCH_PAGE_BYTES: usize = 1024 * 1024;
+/// Style fact cache entries kept for one plan.
+const PLAN_SCRATCH_CACHE_ENTRIES: usize = 1024;
 const CORNER_EPSILON: f32 = 1e-4;
 /// Far enough past any viewport that an unclipped axis never clips.
 const UNCLIPPED_REACH: f32 = 1.0e6;
@@ -427,8 +463,16 @@ impl ContextBuckets {
 }
 
 fn trim_vec<T>(vec: &mut Vec<T>) {
-    if vec.capacity() > PLAN_SCRATCH_KEEP {
+    let bytes = vec.capacity().saturating_mul(std::mem::size_of::<T>());
+    if bytes > PLAN_SCRATCH_KEEP_BYTES {
         *vec = Vec::new();
+    }
+}
+
+fn trim_map<K, V>(map: &mut FxHashMap<K, V>) {
+    let bytes = map.capacity().saturating_mul(std::mem::size_of::<(K, V)>());
+    if bytes > PLAN_SCRATCH_KEEP_BYTES {
+        *map = FxHashMap::default();
     }
 }
 
@@ -442,6 +486,10 @@ struct PlanScratch {
     frames_scratch: Vec<FrameSpec>,
     outline_entries: Vec<ScheduledOutline>,
     z_sort: Vec<ContextItem>,
+    dom_scope_cache: FxHashMap<NodeId, Option<DomScope>>,
+    dom_own_cache: FxHashMap<NodeId, Option<DomScope>>,
+    dom_path_scratch: Vec<NodeId>,
+    dom_chain_scratch: Vec<DomScope>,
 }
 
 #[derive(Clone, Copy)]
@@ -465,6 +513,10 @@ impl PlanScratch {
         for buckets in &mut self.bucket_pool {
             buckets.clear();
         }
+        self.dom_scope_cache.clear();
+        self.dom_own_cache.clear();
+        self.dom_path_scratch.clear();
+        self.dom_chain_scratch.clear();
         self.state.begin();
     }
 
@@ -536,6 +588,10 @@ impl PlanScratch {
             buckets.trim();
         }
         trim_vec(&mut self.bucket_pool);
+        trim_vec(&mut self.dom_path_scratch);
+        trim_vec(&mut self.dom_chain_scratch);
+        trim_map(&mut self.dom_scope_cache);
+        trim_map(&mut self.dom_own_cache);
         self.state.trim();
     }
 }
@@ -709,33 +765,29 @@ impl FragmentState {
     }
 
     fn trim(&mut self) {
-        let mut live_pages = 0usize;
         for page in &mut self.pages {
-            if page
+            if !page
                 .as_ref()
                 .is_some_and(|slots| slots.iter().any(|slot| slot.stamp == self.epoch))
             {
-                live_pages += 1;
-            } else {
                 *page = None;
             }
         }
         while self.pages.last().is_some_and(Option::is_none) {
             self.pages.pop();
         }
-        if live_pages * SLOT_PAGE_LEN > PLAN_SCRATCH_KEEP
-            || self.pages.capacity() > PLAN_SCRATCH_KEEP
-        {
+        let page_bytes = self
+            .pages
+            .len()
+            .saturating_mul(SLOT_PAGE_LEN)
+            .saturating_mul(std::mem::size_of::<FragmentSlot>());
+        if page_bytes > PLAN_SCRATCH_PAGE_BYTES {
             self.pages = Vec::new();
         }
         trim_vec(&mut self.clip_infos);
         trim_vec(&mut self.frame_nodes);
-        if self.legacy_rects.capacity() > PLAN_SCRATCH_KEEP {
-            self.legacy_rects = FxHashMap::default();
-        }
-        if self.style_cache.capacity() > PLAN_SCRATCH_KEEP {
-            self.style_cache = FxHashMap::default();
-        }
+        trim_map(&mut self.legacy_rects);
+        trim_map(&mut self.style_cache);
     }
 
     fn local_style_facts(&self, key: StyleKey) -> Option<u16> {
@@ -754,7 +806,7 @@ impl FragmentState {
         }
         self.last_style = key;
         self.last_style_facts = facts;
-        if self.style_cache.len() < PLAN_SCRATCH_KEEP {
+        if self.style_cache.len() < PLAN_SCRATCH_CACHE_ENTRIES {
             self.style_cache.insert(key, facts);
         }
     }
@@ -992,10 +1044,6 @@ struct PlanBuilder<'a> {
     root: Piece,
     root_origin: PhysicalPoint,
     root_scroll: PhysicalPoint,
-    dom_scope_cache: FxHashMap<NodeId, Option<DomScope>>,
-    dom_own_cache: FxHashMap<NodeId, Option<DomScope>>,
-    dom_path_scratch: Vec<NodeId>,
-    dom_chain_scratch: Vec<DomScope>,
     active_frames: Vec<FrameSpec>,
     head_path_scratch: Vec<Piece>,
     cache: Option<&'a mut PlanStyleCache>,
@@ -1023,10 +1071,6 @@ impl<'a> PlanBuilder<'a> {
             root,
             root_origin,
             root_scroll,
-            dom_scope_cache: FxHashMap::default(),
-            dom_own_cache: FxHashMap::default(),
-            dom_path_scratch: Vec::new(),
-            dom_chain_scratch: Vec::new(),
             active_frames: Vec::new(),
             head_path_scratch: Vec::new(),
             cache,
@@ -1121,28 +1165,28 @@ impl<'a> PlanBuilder<'a> {
         // A pseudo-element's box is a child of its element, whose own effects reach it even
         // when its containing block, and so its parent fragment, is further out.
         let nearest = match self.view.node(child_id) {
-            Some(node) => self.nearest_dom_scope_ancestor(node),
+            Some(node) => self.nearest_dom_scope_ancestor(node, scratch),
             None => self
                 .pseudo_origin_for(child_id, &mut scratch.state)
                 .and_then(|origin| {
-                    self.dom_scope_for_node(origin)
-                        .or_else(|| self.nearest_dom_scope_ancestor(origin))
+                    self.dom_scope_for_node(origin, scratch)
+                        .or_else(|| self.nearest_dom_scope_ancestor(origin, scratch))
                 }),
         };
-        self.dom_chain_scratch.clear();
+        scratch.dom_chain_scratch.clear();
         let mut current = nearest;
         while let Some(scope) = current {
             if scope.node.is_none() && scope.fragment == child_id {
                 break;
             }
-            self.dom_chain_scratch.push(scope);
+            scratch.dom_chain_scratch.push(scope);
             let scope_node = match scope.node {
                 Some(node) => Some(node),
                 None => self.view.node(scope.fragment),
             };
-            current = scope_node.and_then(|node| self.nearest_dom_scope_ancestor(node));
+            current = scope_node.and_then(|node| self.nearest_dom_scope_ancestor(node, scratch));
         }
-        let chain = std::mem::take(&mut self.dom_chain_scratch);
+        let chain = std::mem::take(&mut scratch.dom_chain_scratch);
         for scope in chain.iter().rev().copied() {
             match scope.node {
                 Some(node) => {
@@ -1163,52 +1207,56 @@ impl<'a> PlanBuilder<'a> {
                 }
             }
         }
-        self.dom_chain_scratch = chain;
+        scratch.dom_chain_scratch = chain;
         head
     }
 
-    fn nearest_dom_scope_ancestor(&mut self, node: NodeId) -> Option<DomScope> {
-        if let Some(cached) = self.dom_scope_cache.get(&node) {
+    fn nearest_dom_scope_ancestor(
+        &self,
+        node: NodeId,
+        scratch: &mut PlanScratch,
+    ) -> Option<DomScope> {
+        if let Some(cached) = scratch.dom_scope_cache.get(&node) {
             return *cached;
         }
         let doc = self.styles?.doc;
-        let mut path = std::mem::take(&mut self.dom_path_scratch);
+        let mut path = std::mem::take(&mut scratch.dom_path_scratch);
         path.clear();
         let mut current = node;
         let result = loop {
-            if let Some(cached) = self.dom_scope_cache.get(&current) {
+            if let Some(cached) = scratch.dom_scope_cache.get(&current) {
                 break *cached;
             }
             path.push(current);
             let Some(parent) = doc.links(current).and_then(|links| links.parent) else {
                 break None;
             };
-            if let Some(own) = self.dom_own_cache.get(&parent).copied() {
+            if let Some(own) = scratch.dom_own_cache.get(&parent).copied() {
                 if let Some(scope) = own {
                     break Some(scope);
                 }
-                if let Some(cached) = self.dom_scope_cache.get(&parent) {
+                if let Some(cached) = scratch.dom_scope_cache.get(&parent) {
                     break *cached;
                 }
             }
-            if let Some(scope) = self.dom_scope_for_node(parent) {
+            if let Some(scope) = self.dom_scope_for_node(parent, scratch) {
                 break Some(scope);
             }
             current = parent;
         };
         for visited in path.drain(..) {
-            self.dom_scope_cache.insert(visited, result);
+            scratch.dom_scope_cache.insert(visited, result);
         }
-        self.dom_path_scratch = path;
+        scratch.dom_path_scratch = path;
         result
     }
 
-    fn dom_scope_for_node(&mut self, node: NodeId) -> Option<DomScope> {
-        if let Some(cached) = self.dom_own_cache.get(&node) {
+    fn dom_scope_for_node(&self, node: NodeId, scratch: &mut PlanScratch) -> Option<DomScope> {
+        if let Some(cached) = scratch.dom_own_cache.get(&node) {
             return *cached;
         }
         let scope = self.compute_dom_scope_for_node(node);
-        self.dom_own_cache.insert(node, scope);
+        scratch.dom_own_cache.insert(node, scope);
         scope
     }
 
@@ -1567,7 +1615,7 @@ impl<'a> PlanBuilder<'a> {
             return;
         }
         let entry_clip = with_legacy_clip(clip, legacy_clip);
-        let visible = transformed || self.is_visible(id, facts, origin, &mut scratch.state);
+        let visible = self.is_visible(id, facts, origin, transformed, &mut scratch.state);
         let z_index = self.view.z_index(id).unwrap_or(0);
         let outline_base = scratch.outline_entries.len();
         if visible {
@@ -1773,7 +1821,7 @@ impl<'a> PlanBuilder<'a> {
         let visible = transformed
             || match self.visible_rect(child, facts, origin) {
                 Some(rect) => {
-                    self.rect_may_paint(child, facts, rect)
+                    self.rect_may_paint(child, facts, rect, rect)
                         || self.peek_style_facts(child, &mut scratch.state) & FACT_REACHES_OUT != 0
                 }
                 None => false,
@@ -1855,7 +1903,7 @@ impl<'a> PlanBuilder<'a> {
                 push_stacking_item(main, z, item);
                 continue;
             }
-            let visible = transformed || self.is_visible(child, facts, origin, &mut scratch.state);
+            let visible = self.is_visible(child, facts, origin, transformed, &mut scratch.state);
             if !visible {
                 if !has_children || self.clips_both_axes(child, &mut scratch.state) {
                     plan.culled_count += 1;
@@ -2271,8 +2319,14 @@ impl<'a> PlanBuilder<'a> {
     }
 
     /// A zero-area box paints nothing unless it reaches out or owns painted content.
-    fn rect_may_paint(&self, id: Piece, facts: PieceFacts, rect: PhysicalRect) -> bool {
-        if !rects_intersect(rect, self.viewport_clip) {
+    fn rect_may_paint(
+        &self,
+        id: Piece,
+        facts: PieceFacts,
+        rect: PhysicalRect,
+        bounds: PhysicalRect,
+    ) -> bool {
+        if !rects_intersect(bounds, self.viewport_clip) {
             return false;
         }
         rect.width > 0.0 && rect.height > 0.0
@@ -2286,12 +2340,17 @@ impl<'a> PlanBuilder<'a> {
         id: Piece,
         facts: PieceFacts,
         origin: PhysicalPoint,
+        transformed: bool,
         state: &mut FragmentState,
     ) -> bool {
         let Some(rect) = self.visible_rect(id, facts, origin) else {
-            return false;
+            return transformed;
         };
-        self.rect_may_paint(id, facts, rect) || self.style_facts(id, state) & FACT_REACHES_OUT != 0
+        if transformed {
+            return true;
+        }
+        self.rect_may_paint(id, facts, rect, rect)
+            || self.style_facts(id, state) & FACT_REACHES_OUT != 0
     }
 
     fn has_outline(&mut self, id: Piece, state: &mut FragmentState) -> bool {
@@ -2338,10 +2397,14 @@ impl<'a> PlanBuilder<'a> {
         if base > scratch.outline_entries.len() {
             return;
         }
-        let scheduled: Vec<ScheduledOutline> = scratch.outline_entries.drain(base..).collect();
-        for outline in scheduled {
+        let end = scratch.outline_entries.len();
+        let mut index = base;
+        while index < end {
+            let outline = scratch.outline_entries[index];
             self.push_paint_entry_with_head(plan, outline.entry, outline.base_head, false, scratch);
+            index += 1;
         }
+        scratch.outline_entries.truncate(base);
     }
 
     fn inline_decoration_bounds(

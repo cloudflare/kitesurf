@@ -108,7 +108,8 @@ struct ResourceEntry {
     height: u32,
     kind: u8,
     format: u8,
-    data: Vec<u8>,
+    offset: u32,
+    len: u32,
 }
 
 struct FormControlFont {
@@ -131,6 +132,8 @@ pub struct Ksc0Sink {
     scene_meta_offset: usize,
     resource_offset: u32,
     resources: Vec<ResourceEntry>,
+    resource_blob: Vec<u8>,
+    resource_order: Vec<usize>,
     resources_appended: bool,
     layer_depth: i32,
     skipped_layers: i32,
@@ -162,6 +165,8 @@ impl Ksc0Sink {
             scene_meta_offset: 0,
             resource_offset: 0,
             resources: Vec::new(),
+            resource_blob: Vec::new(),
+            resource_order: Vec::new(),
             resources_appended: false,
             layer_depth: 0,
             skipped_layers: 0,
@@ -226,13 +231,16 @@ impl Ksc0Sink {
         format: u8,
         data: &[u8],
     ) {
+        let offset = self.resource_blob.len() as u32;
+        self.resource_blob.extend_from_slice(data);
         self.resources.push(ResourceEntry {
             hash,
             width,
             height,
             kind: RES_KIND_IMAGE,
             format,
-            data: data.to_vec(),
+            offset,
+            len: data.len() as u32,
         });
     }
 
@@ -249,13 +257,16 @@ impl Ksc0Sink {
         payload[0..8].copy_from_slice(&stable_hash.to_le_bytes());
         payload[8..16].copy_from_slice(&blob_hash.to_le_bytes());
         payload[16..20].copy_from_slice(&face_index.to_le_bytes());
+        let offset = self.resource_blob.len() as u32;
+        self.resource_blob.extend_from_slice(&payload);
         self.resources.push(ResourceEntry {
             hash: u64::from(font_id),
             width: 0,
             height: upem,
             kind: RES_KIND_FONT_METADATA,
             format: 0,
-            data: payload.to_vec(),
+            offset,
+            len: payload.len() as u32,
         });
     }
 
@@ -272,6 +283,8 @@ impl Ksc0Sink {
         self.scene_flags = 0;
         self.resource_offset = 0;
         self.resources.clear();
+        self.resource_blob.clear();
+        self.resource_order.clear();
         self.resources_appended = false;
         self.layer_depth = 0;
         self.skipped_layers = 0;
@@ -312,7 +325,7 @@ impl Ksc0Sink {
         }
         if !self.resources.is_empty() && !self.resources_appended {
             let estimate = self.resources.iter().fold(4usize, |sum, entry| {
-                sum.saturating_add(24).saturating_add(entry.data.len())
+                sum.saturating_add(24).saturating_add(entry.len as usize)
             });
             if self.has_room(estimate) {
                 self.resource_offset = self.buf.len() as u32;
@@ -336,13 +349,15 @@ impl Ksc0Sink {
     fn append_resources(&mut self) {
         let count = self.resources.len() as u32;
         self.push_u32(count);
-        let mut entries: Vec<usize> = (0..self.resources.len()).collect();
-        sort_keyed(&mut entries, &mut |&index| {
-            let hash = self.resources[index].hash;
+        self.resource_order.clear();
+        self.resource_order.extend(0..self.resources.len());
+        let resources = &self.resources;
+        sort_keyed(&mut self.resource_order, &mut |&index| {
+            let hash = resources[index].hash;
             ((hash >> 32) as usize, hash as u32 as usize)
         });
-        for index in entries {
-            let entry = &self.resources[index];
+        for index in &self.resource_order {
+            let entry = &self.resources[*index];
             self.buf.extend_from_slice(&entry.hash.to_le_bytes());
             self.buf.extend_from_slice(&entry.width.to_le_bytes());
             self.buf.extend_from_slice(&entry.height.to_le_bytes());
@@ -350,9 +365,11 @@ impl Ksc0Sink {
             self.buf.push(entry.format);
             self.buf
                 .extend_from_slice(&[0u8; RESOURCE_ENTRY_RESERVED_BYTES]);
-            self.buf
-                .extend_from_slice(&(entry.data.len() as u32).to_le_bytes());
-            self.buf.extend_from_slice(&entry.data);
+            self.buf.extend_from_slice(&entry.len.to_le_bytes());
+            let start = entry.offset as usize;
+            let end = start + entry.len as usize;
+            let bytes = &self.resource_blob[start..end];
+            self.buf.extend_from_slice(bytes);
         }
     }
 
