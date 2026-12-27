@@ -83,12 +83,30 @@ pub(super) fn f32_plain_taps_pair(
     Some(((x0, x1, x.sub(flx)), (y0, y1, y.sub(fly))))
 }
 
-/// One RGBA f32 texel loaded as a single `f32x4` from an in-bounds row slice.
+/// One RGBA f32 texel loaded as a single `f32x4` from a row slice, clamped to the row's
+/// own last index so LLVM proves the load in bounds without a panic path.
 #[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
 fn f32_texel_row(row: &[[f32; 4]], index: usize) -> Lane4 {
-    let px = row[index];
+    let Some(last) = row.len().checked_sub(1) else {
+        return Lane4::zero();
+    };
+    let px = row[index.min(last)];
     Lane4::from_f32s(px[0], px[1], px[2], px[3])
+}
+
+/// Bit-exact lerp matching scalar `lerp4`: `a + (b - a) * t`.
+#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn f32_lerp(a: Lane4, b: Lane4, t: Lane4) -> Lane4 {
+    a.add(b.sub(a).mul(t))
+}
+
+/// Horizontal blend of one row's two column taps for one lane.
+#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn f32_lerp_row_lane(row: &[[f32; 4]], ia: usize, ib: usize, fx: Lane4) -> Lane4 {
+    f32_lerp(f32_texel_row(row, ia), f32_texel_row(row, ib), fx)
 }
 
 /// Bilinear blend of one lane from two pre-sliced rows, matching scalar `lerp4` bit for bit.
@@ -102,13 +120,25 @@ fn f32_bilerp_row_lane(
     fx: Lane4,
     fy: Lane4,
 ) -> Lane4 {
-    let c00 = f32_texel_row(row0, ia);
-    let c10 = f32_texel_row(row0, ib);
-    let top = c00.add(c10.sub(c00).mul(fx));
-    let c01 = f32_texel_row(row1, ia);
-    let c11 = f32_texel_row(row1, ib);
-    let bot = c01.add(c11.sub(c01).mul(fx));
-    top.add(bot.sub(top).mul(fy))
+    let top = f32_lerp_row_lane(row0, ia, ib, fx);
+    let bot = f32_lerp_row_lane(row1, ia, ib, fx);
+    f32_lerp(top, bot, fy)
+}
+
+/// True when lanes 0/2 and 1/3 of a quad's U vector hold identical bits, so the top and
+/// bottom pixels share horizontal taps and weights.
+#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn f32_quad_col_aligned(u_q: Lane4) -> bool {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        let swapped = i32x4_shuffle::<2, 3, 0, 1>(u_q.0, u_q.0);
+        Lane4(i32x4_eq(u_q.0, swapped)).mask_all()
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        u_q.0[0] == u_q.0[2] && u_q.0[1] == u_q.0[3]
+    }
 }
 
 /// Row-major tap offsets from two row-start taps and two column taps: two multiplies, four adds.
@@ -219,38 +249,10 @@ pub(super) fn sample_f32_linear_vrs_row_4quads(
         };
         let (xa, xb) = (tap_array(x0), tap_array(x1));
         let lanes = [
-            f32_bilerp_row_lane(
-                row0,
-                row1,
-                xa[0].min(max_x),
-                xb[0].min(max_x),
-                splat_lane4(fx, 0),
-                fy_splat,
-            ),
-            f32_bilerp_row_lane(
-                row0,
-                row1,
-                xa[1].min(max_x),
-                xb[1].min(max_x),
-                splat_lane4(fx, 1),
-                fy_splat,
-            ),
-            f32_bilerp_row_lane(
-                row0,
-                row1,
-                xa[2].min(max_x),
-                xb[2].min(max_x),
-                splat_lane4(fx, 2),
-                fy_splat,
-            ),
-            f32_bilerp_row_lane(
-                row0,
-                row1,
-                xa[3].min(max_x),
-                xb[3].min(max_x),
-                splat_lane4(fx, 3),
-                fy_splat,
-            ),
+            f32_bilerp_row_lane(row0, row1, xa[0], xb[0], splat_lane4(fx, 0), fy_splat),
+            f32_bilerp_row_lane(row0, row1, xa[1], xb[1], splat_lane4(fx, 1), fy_splat),
+            f32_bilerp_row_lane(row0, row1, xa[2], xb[2], splat_lane4(fx, 2), fy_splat),
+            f32_bilerp_row_lane(row0, row1, xa[3], xb[3], splat_lane4(fx, 3), fy_splat),
         ];
         write_quad_into(out, q, Lane4::transpose4(lanes));
     }
@@ -296,15 +298,6 @@ pub(super) fn sample_f32_linear_rows_4quads(
     ) else {
         return false;
     };
-    let min_len = top_row0
-        .len()
-        .min(top_row1.len())
-        .min(bot_row0.len())
-        .min(bot_row1.len());
-    if min_len == 0 {
-        return false;
-    }
-    let lim = min_len - 1;
     let top_fy = splat_lane4(fy, 0);
     let bot_fy = splat_lane4(fy, 2);
     for q in 0..4 {
@@ -315,40 +308,29 @@ pub(super) fn sample_f32_linear_rows_4quads(
             return false;
         };
         let (xa, xb) = (tap_array(x0), tap_array(x1));
-        let lanes = [
-            f32_bilerp_row_lane(
-                top_row0,
-                top_row1,
-                xa[0].min(lim),
-                xb[0].min(lim),
-                splat_lane4(fx, 0),
-                top_fy,
-            ),
-            f32_bilerp_row_lane(
-                top_row0,
-                top_row1,
-                xa[1].min(lim),
-                xb[1].min(lim),
-                splat_lane4(fx, 1),
-                top_fy,
-            ),
-            f32_bilerp_row_lane(
-                bot_row0,
-                bot_row1,
-                xa[2].min(lim),
-                xb[2].min(lim),
-                splat_lane4(fx, 2),
-                bot_fy,
-            ),
-            f32_bilerp_row_lane(
-                bot_row0,
-                bot_row1,
-                xa[3].min(lim),
-                xb[3].min(lim),
-                splat_lane4(fx, 3),
-                bot_fy,
-            ),
-        ];
+        let lanes = if top_r1 == bot_r0 && f32_quad_col_aligned(u.0[q]) {
+            let f0 = splat_lane4(fx, 0);
+            let f1 = splat_lane4(fx, 1);
+            let top0 = f32_lerp_row_lane(top_row0, xa[0], xb[0], f0);
+            let top1 = f32_lerp_row_lane(top_row0, xa[1], xb[1], f1);
+            let mid0 = f32_lerp_row_lane(top_row1, xa[0], xb[0], f0);
+            let mid1 = f32_lerp_row_lane(top_row1, xa[1], xb[1], f1);
+            let bot0 = f32_lerp_row_lane(bot_row1, xa[0], xb[0], f0);
+            let bot1 = f32_lerp_row_lane(bot_row1, xa[1], xb[1], f1);
+            [
+                f32_lerp(top0, mid0, top_fy),
+                f32_lerp(top1, mid1, top_fy),
+                f32_lerp(mid0, bot0, bot_fy),
+                f32_lerp(mid1, bot1, bot_fy),
+            ]
+        } else {
+            [
+                f32_bilerp_row_lane(top_row0, top_row1, xa[0], xb[0], splat_lane4(fx, 0), top_fy),
+                f32_bilerp_row_lane(top_row0, top_row1, xa[1], xb[1], splat_lane4(fx, 1), top_fy),
+                f32_bilerp_row_lane(bot_row0, bot_row1, xa[2], xb[2], splat_lane4(fx, 2), bot_fy),
+                f32_bilerp_row_lane(bot_row0, bot_row1, xa[3], xb[3], splat_lane4(fx, 3), bot_fy),
+            ]
+        };
         write_quad_into(out, q, Lane4::transpose4(lanes));
     }
     true
@@ -1118,6 +1100,79 @@ mod tests {
                                         "general direct {w}x{h} q{q} c{c}"
                                     );
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Column-aligned quads with a shared middle row take the 12-load fast path and stay
+    /// bit-identical to the scalar kernel; the unaligned U row is the negative control.
+    #[test]
+    fn f32_rows_shared_mid_matches_scalar_bit_for_bit() {
+        let aligned = quad_lanes([
+            [0.02, 0.03, 0.02, 0.03],
+            [0.5, 0.25, 0.5, 0.25],
+            [0.97, 0.98, 0.97, 0.98],
+            [0.33, 0.66, 0.33, 0.66],
+        ]);
+        let unaligned = quad_lanes([
+            [0.02, 0.03, 0.04, 0.05],
+            [0.5, 0.25, 0.75, 0.125],
+            [0.97, 0.98, 0.99, 1.0],
+            [0.33, 0.66, 0.01, 0.5],
+        ]);
+        let v = quad_lanes([
+            [0.25, 0.25, 0.5, 0.5],
+            [0.25, 0.25, 0.5, 0.5],
+            [0.25, 0.25, 0.5, 0.5],
+            [0.25, 0.25, 0.5, 0.5],
+        ]);
+        for &(w, h) in &[(4u32, 4u32), (16, 16)] {
+            let level = ramp_level(w, h);
+            for wrap in [WrapMode::ClampToEdge, WrapMode::Repeat] {
+                let state = states(wrap);
+                let repeat = wrap == WrapMode::Repeat;
+                for (u, label) in [(aligned, "shared-mid"), (unaligned, "unaligned")] {
+                    for qm in [0xFu8, 0xC] {
+                        let mut got = [Lane16::zero(); 4];
+                        assert!(sample_f32_level_4quads(
+                            &level,
+                            &state,
+                            FilterMode::Linear,
+                            &u,
+                            &v,
+                            qm,
+                            &mut got
+                        ));
+                        assert_batch_matches_scalar(
+                            &level,
+                            &state,
+                            FilterMode::Linear,
+                            &u,
+                            &v,
+                            qm,
+                            &got,
+                            label,
+                        );
+                        let mut direct = [Lane16::zero(); 4];
+                        assert!(sample_f32_linear_rows_4quads(
+                            f32_pixels(&level),
+                            w as usize,
+                            (w - 1) as i32,
+                            (h - 1) as i32,
+                            repeat,
+                            repeat,
+                            &u,
+                            &v,
+                            qm,
+                            &mut direct,
+                        ));
+                        for c in 0..4 {
+                            for q in 0..4 {
+                                assert_eq!(direct[c].0[q].to_bits(), got[c].0[q].to_bits());
                             }
                         }
                     }
