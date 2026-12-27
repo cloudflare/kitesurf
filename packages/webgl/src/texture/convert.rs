@@ -1157,7 +1157,7 @@ pub(super) fn f16_finite_texel_at(
 
 /// Decodes four half-float channels to f32 lanes; bit-identical to `f16_to_f32`.
 #[inline(always)]
-pub(super) fn f16_to_f32_x4(h: [u16; 4]) -> Lane4 {
+pub(crate) fn f16_to_f32_x4(h: [u16; 4]) -> Lane4 {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         let raw = u64::from(h[0])

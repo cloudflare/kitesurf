@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
-use crate::texture::{f16_to_f32, f32x4_to_f16x4};
+use crate::texture::{f16_to_f32_x4, f32x4_to_f16x4};
 use std::rc::Rc;
 
 /// Partial-mask or out-of-bounds VRS `Rgba32F` quad, outlined so the full-quad fast path
@@ -414,25 +414,19 @@ fn encode_f16_pixel(color: Lane4, force: bool) -> [u16; 4] {
     f32x4_to_f16x4(Lane4::from_f32s(out[0], out[1], out[2], out[3]))
 }
 
-/// Encodes one `Rgba16F` pixel, decoding the destination through `f16_to_f32` when adding.
+/// Stores one `Rgba16F` pixel into a 4-half slice, using SIMD `f16_to_f32_x4` when adding.
 #[inline(always)]
 fn store_f16_chunk<const ADDITIVE: bool>(dst: &mut [u16], src: Lane4, force: bool) {
-    if ADDITIVE {
-        let cur = [
-            f16_to_f32(dst[0]),
-            f16_to_f32(dst[1]),
-            f16_to_f32(dst[2]),
-            f16_to_f32(dst[3]),
-        ];
-        let mut out = src.to_f32s();
-        for (slot, value) in out.iter_mut().zip(cur) {
-            *slot += value;
-        }
-        let halves = encode_f16_pixel(Lane4::from_f32s(out[0], out[1], out[2], out[3]), force);
-        dst[..4].copy_from_slice(&halves);
-        return;
+    let val = if ADDITIVE {
+        src.add(f16_to_f32_x4([dst[0], dst[1], dst[2], dst[3]]))
+    } else {
+        src
+    };
+    let mut halves = f32x4_to_f16x4(val);
+    if force {
+        halves[3] = 0x3C00;
     }
-    dst[..4].copy_from_slice(&encode_f16_pixel(src, force));
+    dst[..4].copy_from_slice(&halves);
 }
 
 /// Stores two adjacent `Rgba16F` pixels into an already-bounds-checked 8-half row chunk.
@@ -443,8 +437,38 @@ fn store_f16_row8<const ADDITIVE: bool>(dst: &mut [u16], p0: Lane4, p1: Lane4, f
     store_f16_chunk::<ADDITIVE>(&mut hi[..4], p1, force);
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn write_f16_partial_quad<const ADDITIVE: bool>(
+    halves: &mut [u16],
+    width: usize,
+    height: usize,
+    px0: i32,
+    py0: i32,
+    qm: u32,
+    pixels: [Lane4; 4],
+    force: bool,
+) {
+    for (li, px) in pixels.iter().enumerate() {
+        if qm & (1 << li) == 0 {
+            continue;
+        }
+        let x = px0 + (li as i32 & 1);
+        let y = py0 + (li as i32 >> 1);
+        if x < 0 || y < 0 || x as usize >= width || y as usize >= height {
+            continue;
+        }
+        let base = (y as usize * width + x as usize) * 4;
+        if let Some(dst) = halves.get_mut(base..base + 4) {
+            store_f16_chunk::<ADDITIVE>(dst, *px, force);
+        }
+    }
+}
+
 /// Writes one 2x2 `Rgba16F` quad. `BROADCAST` marks a VRS quad whose four pixels share one
 /// centre colour, so the fast path encodes it once and duplicates the four halves per row.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn write_f16_quad<const ADDITIVE: bool, const BROADCAST: bool>(
     halves: &mut [u16],
@@ -466,7 +490,10 @@ fn write_f16_quad<const ADDITIVE: bool, const BROADCAST: bool>(
         let row1 = row0 + width * 4;
         if row1 + 8 <= halves.len() {
             if BROADCAST && !ADDITIVE {
-                let h = encode_f16_pixel(pixels[0], force);
+                let mut h = f32x4_to_f16x4(pixels[0]);
+                if force {
+                    h[3] = 0x3C00;
+                }
                 let pair = [h[0], h[1], h[2], h[3], h[0], h[1], h[2], h[3]];
                 halves[row0..row0 + 8].copy_from_slice(&pair);
                 halves[row1..row1 + 8].copy_from_slice(&pair);
@@ -478,20 +505,7 @@ fn write_f16_quad<const ADDITIVE: bool, const BROADCAST: bool>(
             return;
         }
     }
-    for (li, px) in pixels.iter().enumerate() {
-        if qm & (1 << li) == 0 {
-            continue;
-        }
-        let x = px0 + (li as i32 & 1);
-        let y = py0 + (li as i32 >> 1);
-        if x < 0 || y < 0 || x as usize >= width || y as usize >= height {
-            continue;
-        }
-        let base = (y as usize * width + x as usize) * 4;
-        if let Some(dst) = halves.get_mut(base..base + 4) {
-            store_f16_chunk::<ADDITIVE>(dst, *px, force);
-        }
-    }
+    write_f16_partial_quad::<ADDITIVE>(halves, width, height, px0, py0, qm, pixels, force);
 }
 
 /// Partial-mask or out-of-bounds `Rgba32F` quad, outlined so the full-quad fast path
