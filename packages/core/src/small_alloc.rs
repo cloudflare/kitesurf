@@ -85,13 +85,6 @@ fn align_bucket(align: usize) -> usize {
     (align > 4) as usize + (align > MAX_ALIGN) as usize
 }
 
-/// Whether `layout` is served from size-class pages.
-#[inline(always)]
-pub(crate) fn is_small(layout: Layout) -> bool {
-    // One unsigned compare covers both "nonzero" and "at most MAX_SMALL".
-    layout.size().wrapping_sub(1) < MAX_SMALL && layout.align() <= MAX_ALIGN
-}
-
 /// The class serving `layout`, or `None` when it goes to `System`. Branchless: a clamped
 /// size picks a row entry whose zero marks `System`. Inlined so the caller sees the `u8`
 /// range and drops the `partial` and `CLASSES` bounds checks.
@@ -247,11 +240,11 @@ impl Slabs {
     }
 
     /// # Safety
-    /// Non-null slots must be live allocations of `class_of(layout)` from these slabs.
+    /// Non-null slots must be live allocations of `class` from these slabs.
     /// Inlined into the out-of-line `GlobalAlloc::dealloc` and `realloc_move`, so the
     /// fast path is one header store and one branch with no call in its frame.
     #[inline(always)]
-    pub(crate) unsafe fn dealloc(&mut self, slot: *mut u8, layout: Layout) {
+    pub(crate) unsafe fn dealloc_class(&mut self, slot: *mut u8, class: usize) {
         let Some(entry) = NonNull::new(slot.cast::<FreeSlot>()) else {
             return;
         };
@@ -267,16 +260,13 @@ impl Slabs {
         page.free_one();
         // Bitwise or: one branch, and both halves are a load or a shift on a hot header.
         if !page.listed | page.is_empty() {
-            unsafe { self.dealloc_cold(layout, page_ptr) };
+            unsafe { self.dealloc_cold(class, page_ptr) };
         }
     }
 
     #[cold]
     #[inline(never)]
-    unsafe fn dealloc_cold(&mut self, layout: Layout, mut page_ptr: NonNull<Page>) {
-        let Some(class) = class_of(layout) else {
-            return;
-        };
+    unsafe fn dealloc_cold(&mut self, class: usize, mut page_ptr: NonNull<Page>) {
         if !unsafe { page_ptr.as_ref().listed } {
             unsafe { self.push(class, page_ptr) };
         }
@@ -467,14 +457,14 @@ mod tests {
 
         for page in slots.chunks_exact(slots_per_page(class)) {
             unsafe {
-                slabs.dealloc(page[1], layout);
-                slabs.dealloc(page[2], layout);
+                slabs.dealloc_class(page[1], class);
+                slabs.dealloc_class(page[2], class);
                 assert_eq!(slabs.alloc(class), page[2]);
                 assert_eq!(slabs.alloc(class), page[1]);
             }
         }
         for slot in slots {
-            unsafe { slabs.dealloc(slot, layout) };
+            unsafe { slabs.dealloc_class(slot, class) };
         }
         assert_eq!(slabs.pages, 1);
     }
@@ -486,7 +476,7 @@ mod tests {
         let slots = alloc_slots(&mut slabs, class, slots_spanning_four_pages(class));
 
         let freed = slots[7];
-        unsafe { slabs.dealloc(freed, layout(24, 8)) };
+        unsafe { slabs.dealloc_class(freed, class) };
         assert_eq!(unsafe { slabs.alloc(class) }, freed);
     }
 
@@ -496,14 +486,14 @@ mod tests {
         let class = class_of(layout(24, 8)).unwrap();
         let slots = alloc_slots(&mut slabs, class, slots_spanning_four_pages(class));
         for &s in &slots {
-            unsafe { slabs.dealloc(s, layout(24, 8)) };
+            unsafe { slabs.dealloc_class(s, class) };
         }
 
         // Empty pages go back, except the class's last one.
         assert_eq!(slabs.pages, 1);
         let again = unsafe { slabs.alloc(class) };
         assert!(!again.is_null());
-        unsafe { slabs.dealloc(again, layout(24, 8)) };
+        unsafe { slabs.dealloc_class(again, class) };
         assert_eq!(slabs.pages, 1);
 
         // Another class takes the pages given back instead of a new chunk.
@@ -514,7 +504,7 @@ mod tests {
         assert_eq!(slabs.chunk_next, bump, "the three freed pages are reused");
         assert_eq!(slabs.page_bytes(), CHUNK);
         for &s in &more {
-            unsafe { slabs.dealloc(s, layout(100, 4)) };
+            unsafe { slabs.dealloc_class(s, other) };
         }
     }
 
@@ -527,11 +517,11 @@ mod tests {
             slabs.partial[class].is_none(),
             "a full page leaves the list"
         );
-        unsafe { slabs.dealloc(first[3], layout(256, 8)) };
+        unsafe { slabs.dealloc_class(first[3], class) };
         assert_eq!(unsafe { slabs.alloc(class) }, first[3]);
         assert_eq!(slabs.pages, 1);
         for &s in &first {
-            unsafe { slabs.dealloc(s, layout(256, 8)) };
+            unsafe { slabs.dealloc_class(s, class) };
         }
     }
 }

@@ -6,7 +6,7 @@
 // std's System (dlmalloc), counting live bytes so pressure forces a boa swap round first; prod
 // condemns a facet long before a grow can fail.
 
-use crate::small_alloc::{Slabs, class_of, is_small};
+use crate::small_alloc::{Slabs, class_of};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering::Relaxed};
@@ -115,12 +115,11 @@ unsafe fn raw_alloc(layout: Layout, zeroed: bool) -> *mut u8 {
 /// `ptr` is live and came from `raw_alloc` or `raw_realloc` with `layout`.
 #[inline(always)]
 unsafe fn raw_dealloc(ptr: *mut u8, layout: Layout) {
-    if is_small(layout) {
+    match class_of(layout) {
         // SAFETY: the same layout picked the same class when `ptr` was allocated.
-        (*SLABS.0.get()).dealloc(ptr, layout);
-    } else {
+        Some(class) => (*SLABS.0.get()).dealloc_class(ptr, class),
         // SAFETY: the layout came from `System` when `ptr` was allocated.
-        system_dealloc(ptr, layout);
+        None => system_dealloc(ptr, layout),
     }
 }
 
@@ -132,12 +131,14 @@ unsafe fn raw_dealloc(ptr: *mut u8, layout: Layout) {
 unsafe fn raw_realloc(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
     // SAFETY: the caller guarantees `new_size` rounded to `layout.align()` does not overflow.
     let new_layout = Layout::from_size_align_unchecked(new_size, layout.align());
-    match (class_of(layout), class_of(new_layout)) {
+    let old = class_of(layout);
+    let new = class_of(new_layout);
+    match (old, new) {
         (Some(old), Some(new)) if old == new => ptr,
         // SAFETY: both layouts are `System`'s, so this is `System.realloc`'s contract.
         (None, None) => system_realloc(ptr, layout, new_size),
         // SAFETY: `ptr` and `layout` are live, and the move preserves the contract.
-        _ => realloc_move(ptr, layout, new_layout, new_size),
+        _ => realloc_move(ptr, layout, new_layout, new_size, old, new),
     }
 }
 
@@ -152,13 +153,21 @@ unsafe fn realloc_move(
     layout: Layout,
     new_layout: Layout,
     new_size: usize,
+    old: Option<usize>,
+    new: Option<usize>,
 ) -> *mut u8 {
     // SAFETY: `new_layout` has nonzero size by `realloc`'s contract.
-    let moved = raw_alloc(new_layout, false);
+    let moved = match new {
+        Some(class) => (*SLABS.0.get()).alloc(class),
+        None => system_alloc(new_layout, false),
+    };
     if !moved.is_null() {
         // SAFETY: distinct live blocks, each holding at least the bytes copied.
         std::ptr::copy_nonoverlapping(ptr, moved, layout.size().min(new_size));
-        raw_dealloc(ptr, layout);
+        match old {
+            Some(class) => (*SLABS.0.get()).dealloc_class(ptr, class),
+            None => system_dealloc(ptr, layout),
+        }
     }
     moved
 }

@@ -276,6 +276,10 @@ pub(crate) fn rasterize_recording(
     let scene = build_screenshot_scene(&framed, &fonts)?;
     #[cfg(not(feature = "blitz"))]
     let scene = build_screenshot_scene(&framed)?;
+    // The decoded scene owns its fonts and images; free both staging buffers before pixels.
+    drop(framed);
+    #[cfg(feature = "blitz")]
+    drop(fonts);
     let mut buffer = vec![0u8; size.bytes()];
     let mut renderer = VelloCpuImageRenderer::new(width, height);
     renderer.render(

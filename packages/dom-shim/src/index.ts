@@ -389,6 +389,214 @@ function loadKnownTagEntries(table: string): Array<KnownTagEntry | undefined> {
   return entries;
 }
 
+let protoPatched = false;
+
+function installPrototypeSurface(): void {
+  if (protoPatched) return;
+  for (const cls of [CharacterDataNode, DocumentTypeNode]) {
+    installAsOwn(cls, NodeBase.prototype, CHILD_NODE_METHODS);
+  }
+  for (const cls of [DocumentImpl, DocumentFragmentImpl]) {
+    installAsOwn(cls, NodeBase.prototype, PARENT_NODE_METHODS);
+  }
+  installAsOwn(HTMLElement, Element.prototype, ["click", "focus", "blur"]);
+  // Define modelContext and finalize DocumentImpl before `new DocumentImpl()` promotes its
+  // prototype to a fast prototype map (redefining ~100 descriptors afterward hits O(N^2)).
+  {
+    const mcDescriptor = Object.getOwnPropertyDescriptor(
+      {
+        get modelContext() {
+          return acquireModelContext(this);
+        },
+      },
+      "modelContext",
+    ) as PropertyDescriptor;
+    mcDescriptor.configurable = true;
+    mcDescriptor.enumerable = true;
+    Object.defineProperty(DetachedDocument.prototype, "modelContext", mcDescriptor);
+    Object.defineProperty(DocumentImpl.prototype, "modelContext", mcDescriptor);
+    Object.defineProperty(ParsedDocument.prototype, "modelContext", mcDescriptor);
+  }
+  finalizeInterface(DocumentImpl, idlInterfaceMeta("Document", BRANDED_NODE));
+  installIdlHandlersOn(DocumentImpl.prototype);
+
+  installEventTargetWhen(KsEventTarget.prototype);
+  finalizeObservableInterfaces();
+  finalizeInterface(NodeBase, idlInterfaceMeta("Node", BRANDED_NODE));
+  // shadow.ts adds attachShadow/shadowRoot/getHTML/setHTMLUnsafe to Element.prototype after
+  // html-element.ts runs; finalizeInterface skips members it already wrapped.
+  finalizeInterface(Element, idlInterfaceMeta("Element", BRANDED_NODE));
+  finalizeInterface(HTMLElement, idlInterfaceMeta("HTMLElement", BRANDED_NODE));
+  finalizeInterface(
+    KsAnimationTimeline,
+    idlInterfaceMeta("AnimationTimeline", { brandAttrs: true }),
+  );
+  finalizeInterface(
+    KsDocumentTimeline,
+    idlInterfaceMeta("DocumentTimeline", { parent: KsAnimationTimeline }),
+  );
+  finalizeInterface(KsAnimationEffect, idlInterfaceMeta("AnimationEffect", { brandOps: true }));
+  finalizeInterface(
+    KsKeyframeEffect,
+    idlInterfaceMeta("KeyframeEffect", { parent: KsAnimationEffect, brandOps: true }),
+  );
+  finalizeInterface(
+    KsAnimation,
+    idlInterfaceMeta("Animation", { parent: KsEventTarget, brandOps: true }),
+  );
+  finalizeInterface(
+    ModelContext,
+    idlInterfaceMeta("ModelContext", {
+      parent: KsEventTarget,
+      methodLengths: { getTools: 0, executeTool: 1, waitForToolsUntil: 1 },
+      brandOps: true,
+      brandAttrs: true,
+      promiseOps: ["getTools", "executeTool"],
+    }),
+  );
+  finalizeInterface(Tool, idlInterfaceMeta("Tool", { brandAttrs: true }));
+  finalizeInterface(
+    CharacterDataNode,
+    idlInterfaceMeta("CharacterData", {
+      ...BRANDED_NODE,
+      strictInstance: true,
+    }),
+  );
+  finalizeInterface(TextNode, idlInterfaceMeta("Text", { ...BRANDED_NODE, strictInstance: true }));
+  finalizeInterface(
+    CommentNode,
+    idlInterfaceMeta("Comment", { ...BRANDED_NODE, strictInstance: true }),
+  );
+  finalizeInterface(
+    DocumentTypeNode,
+    idlInterfaceMeta("DocumentType", {
+      ...BRANDED_NODE,
+      strictInstance: true,
+    }),
+  );
+  finalizeInterface(DocumentFragmentImpl, idlInterfaceMeta("DocumentFragment", BRANDED_NODE));
+  finalizeInterface(ShadowRootImpl, idlInterfaceMeta("ShadowRoot", BRANDED_NODE));
+  finalizeInterface(AttrCls, idlInterfaceMeta("Attr", { ...BRANDED_NODE, parent: NodeBase }));
+  // Handler accessors already carry BRAND_WRAPPED, so install after finalizeInterface.
+  finalizeInterface(DetachedDocument, idlInterfaceMeta("Document", BRANDED_NODE));
+  installIdlHandlersOn(DetachedDocument.prototype);
+  finalizeInterface(XMLDocument, idlInterfaceMeta("XMLDocument"));
+  finalizeInterface(
+    DOMImplementationCls,
+    idlInterfaceMeta("DOMImplementation", { brandOps: true }),
+  );
+  finalizeInterface(NodeListCls, idlInterfaceMeta("NodeList"));
+  finalizeInterface(RadioNodeListCls, idlInterfaceMeta("RadioNodeList"));
+  finalizeInterface(HtmlCollectionCls, idlInterfaceMeta("HTMLCollection"));
+  finalizeInterface(HTMLFormControlsCollectionCls, idlInterfaceMeta("HTMLFormControlsCollection"));
+  finalizeInterface(HTMLOptionsCollectionCls, idlInterfaceMeta("HTMLOptionsCollection"));
+  finalizeInterface(
+    DOMTokenListCls,
+    idlInterfaceMeta("DOMTokenList", { brandOps: true, brandAttrs: true }),
+  );
+  finalizeInterface(NamedNodeMapCls, idlInterfaceMeta("NamedNodeMap"));
+  finalizeInterface(AbstractRangeImpl, idlInterfaceMeta("AbstractRange", { brandAttrs: true }));
+  finalizeInterface(RangeImpl, idlInterfaceMeta("Range", { brandOps: true, brandAttrs: true }));
+  finalizeInterface(
+    SelectionImpl,
+    idlInterfaceMeta("Selection", { brandOps: true, brandAttrs: true }),
+  );
+  finalizeInterface(StaticRangeImpl, idlInterfaceMeta("StaticRange", { brandAttrs: true }));
+  finalizeInterface(
+    TreeWalker,
+    idlInterfaceMeta("TreeWalker", { brandOps: true, brandAttrs: true }),
+  );
+  finalizeInterface(
+    NodeIterator,
+    idlInterfaceMeta("NodeIterator", { brandOps: true, brandAttrs: true }),
+  );
+  finalizeInterface(
+    XPathResult,
+    idlInterfaceMeta("XPathResult", { brandOps: true, brandAttrs: true }),
+  );
+  finalizeInterface(XPathExpression, idlInterfaceMeta("XPathExpression", { brandOps: true }));
+  finalizeInterface(FormData, idlInterfaceMeta("FormData", { brandOps: true }));
+  finalizeInterface(XPathEvaluator, idlInterfaceMeta("XPathEvaluator", { brandOps: true }));
+  finalizeInterface(MutationObserverImpl, idlInterfaceMeta("MutationObserver", { brandOps: true }));
+  finalizeInterface(MutationRecord, idlInterfaceMeta("MutationRecord", { brandAttrs: true }));
+  finalizeInterface(DOMParser, idlInterfaceMeta("DOMParser", { brandOps: true }));
+  finalizeInterface(XMLSerializer, idlInterfaceMeta("XMLSerializer", { brandOps: true }));
+  finalizeInterface(ValidityStateImpl, idlInterfaceMeta("ValidityState", { brandAttrs: true }));
+  finalizeInterface(
+    ElementInternalsImpl,
+    idlInterfaceMeta("ElementInternals", { brandOps: true, brandAttrs: true }),
+  );
+  finalizeInterface(
+    DOMRectReadOnly,
+    idlInterfaceMeta("DOMRectReadOnly", { brandOps: true, brandAttrs: true }),
+  );
+  finalizeInterface(DOMRect, idlInterfaceMeta("DOMRect", { brandOps: true, brandAttrs: true }));
+  finalizeInterface(
+    CaretPosition,
+    idlInterfaceMeta("CaretPosition", { brandOps: true, brandAttrs: true }),
+  );
+  finalizeInterface(
+    DOMRectList,
+    idlInterfaceMeta("DOMRectList", { brandOps: true, brandAttrs: true }),
+  );
+  // The CSSOM interfaces in the pinned IDL. Their members already throw on a
+  // foreign receiver; this pins arity, enumerability and accessor names.
+  for (const name of [
+    "CSSRule",
+    "CSSGroupingRule",
+    "CSSStyleRule",
+    "CSSImportRule",
+    "CSSPageRule",
+    "CSSMarginRule",
+    "CSSNamespaceRule",
+    "CSSKeyframeRule",
+    "CSSKeyframesRule",
+    "MediaList",
+    "CSSStyleDeclaration",
+    "StyleSheet",
+    "CSSStyleSheet",
+  ] as const) {
+    finalizeInterface(
+      CSSOM_GLOBALS[name],
+      idlInterfaceMeta(name, { brandOps: true, brandAttrs: true }),
+    );
+  }
+  finalizeInterface(CanvasGradientShim, idlInterfaceMeta("CanvasGradient", { brandOps: true }));
+  finalizeInterface(CanvasPatternShim, idlInterfaceMeta("CanvasPattern", { brandOps: true }));
+  // The forwarders already check the receiver (canvas2d.ts); this pins
+  // name, arity and enumerability.
+  finalizeInterface(
+    CanvasRenderingContext2DImpl,
+    idlInterfaceMeta("CanvasRenderingContext2D", {
+      brandOps: true,
+      brandAttrs: true,
+    }),
+  );
+
+  for (const name of Object.keys(
+    HTML_ELEMENT_INTERFACES,
+  ) as (keyof typeof HTML_ELEMENT_INTERFACES)[]) {
+    finalizeInterface(HTML_ELEMENT_INTERFACES[name], idlInterfaceMeta(name, BRANDED_NODE));
+  }
+  for (const [name, svgClass] of Object.entries(SVG_INTERFACES)) {
+    const isElement = Element.prototype.isPrototypeOf(svgClass.prototype);
+    if (isElement) finalizeInterface(svgClass, { name, ...BRANDED_NODE });
+  }
+
+  // DocumentImpl inherits a hasInstance that accepts any node, so page guards
+  // like `span instanceof document.constructor` misfired. Point the constructor
+  // at the Document interface; an own property fails webidl.ts's brand check.
+  // https://html.spec.whatwg.org/multipage/dom.html#the-document-object
+  Object.defineProperty(DocumentImpl.prototype, "constructor", {
+    value: DetachedDocument,
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+
+  protoPatched = true;
+}
+
 const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocumentOpts) {
   initState(dom, opts.pageUrl, opts.initialCookieString, opts);
   installDetachedWrapperHooks(dom);
@@ -676,13 +884,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
 
   const DOCUMENT_ID = dom.documentNodeId();
 
-  for (const cls of [CharacterDataNode, DocumentTypeNode]) {
-    installAsOwn(cls, NodeBase.prototype, CHILD_NODE_METHODS);
-  }
-  for (const cls of [DocumentImpl, DocumentFragmentImpl]) {
-    installAsOwn(cls, NodeBase.prototype, PARENT_NODE_METHODS);
-  }
-  installAsOwn(HTMLElement, Element.prototype, ["click", "focus", "blur"]);
+  installPrototypeSurface();
   setMakeNodeList(makeNodeList);
   setMakeHtmlCollection(makeHtmlCollection);
   setMakeChildrenCollection(makeChildrenCollection);
@@ -694,26 +896,6 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
   setParseFragmentInContext(parseFragmentInContext);
   setDocumentId(DOCUMENT_ID);
   setScopedQueries(scopedQuerySelector, scopedQuerySelectorAll);
-
-  // Define modelContext and finalize DocumentImpl before `new DocumentImpl()` promotes its
-  // prototype to a fast prototype map (redefining ~100 descriptors afterward hits O(N^2)).
-  {
-    const mcDescriptor = Object.getOwnPropertyDescriptor(
-      {
-        get modelContext() {
-          return acquireModelContext(this);
-        },
-      },
-      "modelContext",
-    ) as PropertyDescriptor;
-    mcDescriptor.configurable = true;
-    mcDescriptor.enumerable = true;
-    Object.defineProperty(DetachedDocument.prototype, "modelContext", mcDescriptor);
-    Object.defineProperty(DocumentImpl.prototype, "modelContext", mcDescriptor);
-    Object.defineProperty(ParsedDocument.prototype, "modelContext", mcDescriptor);
-  }
-  finalizeInterface(DocumentImpl, idlInterfaceMeta("Document", BRANDED_NODE));
-  installIdlHandlersOn(DocumentImpl.prototype);
 
   const document = new DocumentImpl();
   cache.set(DOCUMENT_ID, document);
@@ -736,161 +918,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
     },
   });
 
-  installEventTargetWhen(KsEventTarget.prototype);
   installEventTargetWhen(Window.prototype);
-  finalizeInterface(KsEventTarget, idlInterfaceMeta("EventTarget", { brandOps: true }));
-  finalizeObservableInterfaces();
-  finalizeInterface(NodeBase, idlInterfaceMeta("Node", BRANDED_NODE));
-  // shadow.ts adds attachShadow/shadowRoot/getHTML/setHTMLUnsafe to Element.prototype after
-  // html-element.ts runs; finalizeInterface skips members it already wrapped.
-  finalizeInterface(Element, idlInterfaceMeta("Element", BRANDED_NODE));
-  finalizeInterface(HTMLElement, idlInterfaceMeta("HTMLElement", BRANDED_NODE));
-  finalizeInterface(
-    KsAnimationTimeline,
-    idlInterfaceMeta("AnimationTimeline", { brandAttrs: true }),
-  );
-  finalizeInterface(
-    KsDocumentTimeline,
-    idlInterfaceMeta("DocumentTimeline", { parent: KsAnimationTimeline }),
-  );
-  finalizeInterface(KsAnimationEffect, idlInterfaceMeta("AnimationEffect", { brandOps: true }));
-  finalizeInterface(
-    KsKeyframeEffect,
-    idlInterfaceMeta("KeyframeEffect", { parent: KsAnimationEffect, brandOps: true }),
-  );
-  finalizeInterface(
-    KsAnimation,
-    idlInterfaceMeta("Animation", { parent: KsEventTarget, brandOps: true }),
-  );
-  finalizeInterface(
-    ModelContext,
-    idlInterfaceMeta("ModelContext", {
-      parent: KsEventTarget,
-      methodLengths: { getTools: 0, executeTool: 1, waitForToolsUntil: 1 },
-      brandOps: true,
-      brandAttrs: true,
-      promiseOps: ["getTools", "executeTool"],
-    }),
-  );
-  finalizeInterface(Tool, idlInterfaceMeta("Tool", { brandAttrs: true }));
-  finalizeInterface(
-    CharacterDataNode,
-    idlInterfaceMeta("CharacterData", {
-      ...BRANDED_NODE,
-      strictInstance: true,
-    }),
-  );
-  finalizeInterface(TextNode, idlInterfaceMeta("Text", { ...BRANDED_NODE, strictInstance: true }));
-  finalizeInterface(
-    CommentNode,
-    idlInterfaceMeta("Comment", { ...BRANDED_NODE, strictInstance: true }),
-  );
-  finalizeInterface(
-    DocumentTypeNode,
-    idlInterfaceMeta("DocumentType", {
-      ...BRANDED_NODE,
-      strictInstance: true,
-    }),
-  );
-  finalizeInterface(DocumentFragmentImpl, idlInterfaceMeta("DocumentFragment", BRANDED_NODE));
-  finalizeInterface(ShadowRootImpl, idlInterfaceMeta("ShadowRoot", BRANDED_NODE));
-  finalizeInterface(AttrCls, idlInterfaceMeta("Attr", { ...BRANDED_NODE, parent: NodeBase }));
-  // Handler accessors already carry BRAND_WRAPPED, so install after finalizeInterface.
-  finalizeInterface(DetachedDocument, idlInterfaceMeta("Document", BRANDED_NODE));
-  installIdlHandlersOn(DetachedDocument.prototype);
-  finalizeInterface(XMLDocument, idlInterfaceMeta("XMLDocument"));
-  finalizeInterface(
-    DOMImplementationCls,
-    idlInterfaceMeta("DOMImplementation", { brandOps: true }),
-  );
-  finalizeInterface(NodeListCls, idlInterfaceMeta("NodeList"));
-  finalizeInterface(RadioNodeListCls, idlInterfaceMeta("RadioNodeList"));
-  finalizeInterface(HtmlCollectionCls, idlInterfaceMeta("HTMLCollection"));
-  finalizeInterface(HTMLFormControlsCollectionCls, idlInterfaceMeta("HTMLFormControlsCollection"));
-  finalizeInterface(HTMLOptionsCollectionCls, idlInterfaceMeta("HTMLOptionsCollection"));
-  finalizeInterface(
-    DOMTokenListCls,
-    idlInterfaceMeta("DOMTokenList", { brandOps: true, brandAttrs: true }),
-  );
-  finalizeInterface(NamedNodeMapCls, idlInterfaceMeta("NamedNodeMap"));
-  finalizeInterface(AbstractRangeImpl, idlInterfaceMeta("AbstractRange", { brandAttrs: true }));
-  finalizeInterface(RangeImpl, idlInterfaceMeta("Range", { brandOps: true, brandAttrs: true }));
-  finalizeInterface(
-    SelectionImpl,
-    idlInterfaceMeta("Selection", { brandOps: true, brandAttrs: true }),
-  );
-  finalizeInterface(StaticRangeImpl, idlInterfaceMeta("StaticRange", { brandAttrs: true }));
-  finalizeInterface(
-    TreeWalker,
-    idlInterfaceMeta("TreeWalker", { brandOps: true, brandAttrs: true }),
-  );
-  finalizeInterface(
-    NodeIterator,
-    idlInterfaceMeta("NodeIterator", { brandOps: true, brandAttrs: true }),
-  );
-  finalizeInterface(
-    XPathResult,
-    idlInterfaceMeta("XPathResult", { brandOps: true, brandAttrs: true }),
-  );
-  finalizeInterface(XPathExpression, idlInterfaceMeta("XPathExpression", { brandOps: true }));
-  finalizeInterface(FormData, idlInterfaceMeta("FormData", { brandOps: true }));
-  finalizeInterface(XPathEvaluator, idlInterfaceMeta("XPathEvaluator", { brandOps: true }));
-  finalizeInterface(MutationObserverImpl, idlInterfaceMeta("MutationObserver", { brandOps: true }));
-  finalizeInterface(MutationRecord, idlInterfaceMeta("MutationRecord", { brandAttrs: true }));
-  finalizeInterface(DOMParser, idlInterfaceMeta("DOMParser", { brandOps: true }));
-  finalizeInterface(XMLSerializer, idlInterfaceMeta("XMLSerializer", { brandOps: true }));
-  finalizeInterface(ValidityStateImpl, idlInterfaceMeta("ValidityState", { brandAttrs: true }));
-  finalizeInterface(
-    ElementInternalsImpl,
-    idlInterfaceMeta("ElementInternals", { brandOps: true, brandAttrs: true }),
-  );
-  finalizeInterface(
-    DOMRectReadOnly,
-    idlInterfaceMeta("DOMRectReadOnly", { brandOps: true, brandAttrs: true }),
-  );
-  finalizeInterface(DOMRect, idlInterfaceMeta("DOMRect", { brandOps: true, brandAttrs: true }));
-  finalizeInterface(
-    CaretPosition,
-    idlInterfaceMeta("CaretPosition", { brandOps: true, brandAttrs: true }),
-  );
-  finalizeInterface(
-    DOMRectList,
-    idlInterfaceMeta("DOMRectList", { brandOps: true, brandAttrs: true }),
-  );
-  // The CSSOM interfaces in the pinned IDL. Their members already throw on a
-  // foreign receiver; this pins arity, enumerability and accessor names.
-  for (const name of [
-    "CSSRule",
-    "CSSGroupingRule",
-    "CSSStyleRule",
-    "CSSImportRule",
-    "CSSPageRule",
-    "CSSMarginRule",
-    "CSSNamespaceRule",
-    "CSSKeyframeRule",
-    "CSSKeyframesRule",
-    "MediaList",
-    "CSSStyleDeclaration",
-    "StyleSheet",
-    "CSSStyleSheet",
-  ] as const) {
-    finalizeInterface(
-      CSSOM_GLOBALS[name],
-      idlInterfaceMeta(name, { brandOps: true, brandAttrs: true }),
-    );
-  }
-  finalizeInterface(CanvasGradientShim, idlInterfaceMeta("CanvasGradient", { brandOps: true }));
-  finalizeInterface(CanvasPatternShim, idlInterfaceMeta("CanvasPattern", { brandOps: true }));
-  // The forwarders already check the receiver (canvas2d.ts); this pins
-  // name, arity and enumerability.
-  finalizeInterface(
-    CanvasRenderingContext2DImpl,
-    idlInterfaceMeta("CanvasRenderingContext2D", {
-      brandOps: true,
-      brandAttrs: true,
-    }),
-  );
-
   const bag = {
     document,
     window,
@@ -1040,28 +1068,7 @@ const buildDocumentBody = function buildDocument(dom: DomHandle, opts: BuildDocu
 
   finalizeGeneratedInterfaces(bag, CSS_TYPED_OM_WEBIDL);
 
-  for (const name of Object.keys(
-    HTML_ELEMENT_INTERFACES,
-  ) as (keyof typeof HTML_ELEMENT_INTERFACES)[]) {
-    finalizeInterface(HTML_ELEMENT_INTERFACES[name], idlInterfaceMeta(name, BRANDED_NODE));
-  }
-  for (const [name, svgClass] of Object.entries(SVG_INTERFACES)) {
-    const isElement = Element.prototype.isPrototypeOf(svgClass.prototype);
-    if (isElement) finalizeInterface(svgClass, { name, ...BRANDED_NODE });
-  }
-
   installFastpath(document);
-  // DocumentImpl inherits a hasInstance that accepts any node, so page guards
-  // like `span instanceof document.constructor` misfired. Point the constructor
-  // at the Document interface; an own property fails webidl.ts's brand check.
-  // https://html.spec.whatwg.org/multipage/dom.html#the-document-object
-  Object.defineProperty(DocumentImpl.prototype, "constructor", {
-    value: DetachedDocument,
-    writable: true,
-    enumerable: false,
-    configurable: true,
-  });
-
   return bag;
 };
 

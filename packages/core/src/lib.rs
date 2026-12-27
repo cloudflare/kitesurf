@@ -864,6 +864,8 @@ pub struct DomHandle {
     rbi_image_recency: RefCell<RbiImageRecency>,
     /// The last scene recorded for the host to copy out of linear memory (`stagedScenePtr`).
     staged_scene: RefCell<Vec<u8>>,
+    /// The last resource batch staged for the host (`stagedResourcesPtr`).
+    staged_resources: RefCell<Vec<u8>>,
     /// Shares blitz's single damage summary between screencast and other readers.
     damage_fanout: RefCell<DamageFanout>,
 }
@@ -1186,6 +1188,7 @@ impl DomHandle {
             rbi_image_cache: RefCell::new(HashMap::new()),
             rbi_image_recency: RefCell::new(RbiImageRecency::default()),
             staged_scene: RefCell::new(Vec::new()),
+            staged_resources: RefCell::new(Vec::new()),
             damage_fanout: RefCell::new(DamageFanout::default()),
         }
     }

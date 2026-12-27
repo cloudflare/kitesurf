@@ -1499,6 +1499,54 @@ impl DomHandle {
         image_hashes: &[u8],
         font_data_hashes: &[u8],
     ) -> Vec<u8> {
+        self.render_rbi_resources_vec(
+            glyph_hashes,
+            font_metric_hashes,
+            image_hashes,
+            font_data_hashes,
+        )
+    }
+
+    /// Keeps the resource batch in linear memory; `stagedResourcesPtr` locates its bytes
+    /// until the next call or `releaseStagedResources`.
+    #[wasm_bindgen(js_name = "renderRbiResourcesStaged")]
+    pub fn render_rbi_resources_staged(
+        &self,
+        glyph_hashes: &[u8],
+        font_metric_hashes: &[u8],
+        image_hashes: &[u8],
+        font_data_hashes: &[u8],
+    ) -> u32 {
+        let batch = self.render_rbi_resources_vec(
+            glyph_hashes,
+            font_metric_hashes,
+            image_hashes,
+            font_data_hashes,
+        );
+        let len = batch.len() as u32;
+        *self.staged_resources.borrow_mut() = batch;
+        len
+    }
+
+    /// Address of the last staged resource batch in linear memory.
+    #[wasm_bindgen(js_name = "stagedResourcesPtr")]
+    pub fn staged_resources_ptr(&self) -> u32 {
+        self.staged_resources.borrow().as_ptr() as u32
+    }
+
+    /// Drops the staged resource batch once JS has its copy.
+    #[wasm_bindgen(js_name = "releaseStagedResources")]
+    pub fn release_staged_resources(&self) {
+        drop(self.staged_resources.take());
+    }
+
+    fn render_rbi_resources_vec(
+        &self,
+        glyph_hashes: &[u8],
+        font_metric_hashes: &[u8],
+        image_hashes: &[u8],
+        font_data_hashes: &[u8],
+    ) -> Vec<u8> {
         let glyph_cache = match self.rbi_glyph_cache.try_borrow() {
             Ok(c) => c,
             Err(_) => return Vec::new(),
