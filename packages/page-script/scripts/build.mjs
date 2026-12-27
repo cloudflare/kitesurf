@@ -187,8 +187,8 @@ async function run() {
       "./__ks_wasm_registry.js",
     ],
     banner: { js: memprofBanner() },
+    // Page-visible interface names are pinned at runtime by the modules that define them.
     minify: true,
-    keepNames: true,
     sourcemap: false,
     logLevel: "warning",
     metafile: false,
@@ -211,7 +211,6 @@ async function run() {
     platform: "neutral",
     target: "esnext",
     minify: true,
-    keepNames: true,
     sourcemap: false,
     logLevel: "warning",
     conditions: ["workerd", "worker", "browser"],

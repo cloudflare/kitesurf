@@ -221,6 +221,8 @@ const SVGAnimatedString = class SVGAnimatedString {
   }
 };
 
+pinName(SVGAnimatedString, "SVGAnimatedString");
+
 type KeyUsageInput = Iterable<string> | ArrayLike<string>;
 
 // workerd requires keyUsages to be a real Array; pages pass Sets and array-likes.
@@ -361,6 +363,18 @@ function defineOrAssignFallback(
       (target as Record<PropertyKey, unknown>)[property] = descriptor.value;
     } catch {}
   }
+}
+
+// Pinned names survive minification: esbuild renames class and function bindings.
+function pinName<F>(value: F, name: string): F {
+  if (typeof value === "function") {
+    if (Object.getOwnPropertyDescriptor(value, "name")?.value !== name) {
+      try {
+        Object.defineProperty(value, "name", { value: name, configurable: true });
+      } catch {}
+    }
+  }
+  return value;
 }
 
 function stampFunction<F extends Function>(functionValue: F, name: string, length: number): F {
@@ -1439,7 +1453,7 @@ export function installGlobals(
           }
         }
         try {
-          ksGlobal.AbortController = LazyAbortController;
+          ksGlobal.AbortController = pinName(LazyAbortController, "AbortController");
         } catch {}
       }
 
@@ -1693,7 +1707,7 @@ export function installGlobals(
         }
         makeEventHandlersEnumerable(BroadcastChannel.prototype, ["onmessage", "onmessageerror"]);
         try {
-          ksGlobal.BroadcastChannel = BroadcastChannel;
+          ksGlobal.BroadcastChannel = pinName(BroadcastChannel, "BroadcastChannel");
         } catch {}
       }
     }
@@ -1767,6 +1781,7 @@ export function installGlobals(
         brand.set(self, { message: String(message), name: String(name) });
         return self;
       };
+      pinName(DOMException, "DOMException");
       Object.setPrototypeOf(DOMException.prototype, Error.prototype);
       Object.defineProperty(DOMException, "prototype", { writable: false });
       const defineGetter = (
@@ -2112,7 +2127,7 @@ export function installGlobals(
           return [];
         },
       });
-      globalThis.MutationObserver = MutationObserverStub;
+      globalThis.MutationObserver = pinName(MutationObserverStub, "MutationObserver");
     }
     if (typeof globalThis.ResizeObserver !== "function") {
       const RESIZE_OBSERVER_POLL_INTERVAL_MS = 250;
@@ -2359,7 +2374,7 @@ export function installGlobals(
           activeResizeObservers.delete(this);
         },
       });
-      globalThis.ResizeObserver = ResizeObserverStub;
+      globalThis.ResizeObserver = pinName(ResizeObserverStub, "ResizeObserver");
     }
     if (typeof globalThis.Image !== "function") {
       const Image = function Image(width, height) {
@@ -2388,7 +2403,7 @@ export function installGlobals(
           configurable: false,
         });
       }
-      globalThis.Image = Image;
+      globalThis.Image = pinName(Image, "Image");
     }
     if (typeof globalThis.Audio !== "function") {
       const Audio = function Audio(src) {
@@ -2415,7 +2430,7 @@ export function installGlobals(
           configurable: false,
         });
       }
-      globalThis.Audio = Audio;
+      globalThis.Audio = pinName(Audio, "Audio");
     }
     if (typeof globalThis.Option !== "function") {
       const Option = function Option(text, value, defaultSelected, selected) {
@@ -2440,7 +2455,7 @@ export function installGlobals(
         } catch {}
         return option;
       };
-      globalThis.Option = Option;
+      globalThis.Option = pinName(Option, "Option");
     }
     if (
       typeof ksGlobal.OffscreenCanvas !== "function" ||
@@ -2495,7 +2510,7 @@ export function installGlobals(
         value: "OffscreenCanvas",
         configurable: true,
       });
-      ksGlobal.OffscreenCanvas = OffscreenCanvas;
+      ksGlobal.OffscreenCanvas = pinName(OffscreenCanvas, "OffscreenCanvas");
     }
     const ksCanonicalize = (css: string) => {
       try {
@@ -2726,8 +2741,8 @@ export function installGlobals(
         return "HighlightRegistry";
       }
     }
-    ksGlobal.Highlight = Highlight;
-    ksGlobal.HighlightRegistry = HighlightRegistry;
+    ksGlobal.Highlight = pinName(Highlight, "Highlight");
+    ksGlobal.HighlightRegistry = pinName(HighlightRegistry, "HighlightRegistry");
     ksGlobal.CSS.highlights = new HighlightRegistry();
     // WebIDL §3.7.3: namespace objects expose a non-writable, configurable @@toStringTag.
     // https://webidl.spec.whatwg.org/#es-namespaces
@@ -2948,7 +2963,7 @@ export function installGlobals(
           return "MediaQueryList";
         }
       }
-      ksGlobal.MediaQueryList = MediaQueryList;
+      ksGlobal.MediaQueryList = pinName(MediaQueryList, "MediaQueryList");
       globalThis.matchMedia = (query: any) => {
         return new MediaQueryList(String(query || ""));
       };
@@ -2964,7 +2979,7 @@ export function installGlobals(
           this.matches = Boolean(init.matches);
         }
       }
-      ksGlobal.MediaQueryListEvent = MediaQueryListEvent;
+      ksGlobal.MediaQueryListEvent = pinName(MediaQueryListEvent, "MediaQueryListEvent");
     }
     if (typeof globalThis.HTMLElement === "function") {
       const Base = globalThis.HTMLElement;
@@ -3032,7 +3047,7 @@ export function installGlobals(
           Object.setPrototypeOf(cls.prototype, Patched.prototype);
         }
       }
-      globalThis.HTMLElement = Patched;
+      globalThis.HTMLElement = pinName(Patched, "HTMLElement");
     }
     if (typeof globalThis.customElements !== "object") {
       globalThis.customElements = createCustomElementRegistry({
@@ -3045,7 +3060,7 @@ export function installGlobals(
     if (Object.getOwnPropertyDescriptor(globalThis, "localStorage") === undefined) {
       try {
         Object.defineProperty(globalThis, "Storage", {
-          value: StorageInterface,
+          value: pinName(StorageInterface, "Storage"),
           writable: true,
           configurable: true,
           enumerable: false,
@@ -3403,13 +3418,16 @@ export function installGlobals(
         }
       }
 
-      globalThis.RTCPeerConnection = RTCPeerConnectionStub;
+      globalThis.RTCPeerConnection = pinName(RTCPeerConnectionStub, "RTCPeerConnection");
       globalThis.webkitRTCPeerConnection = RTCPeerConnectionStub;
       globalThis.mozRTCPeerConnection = RTCPeerConnectionStub;
-      globalThis.RTCDataChannel = RTCDataChannelStub;
-      globalThis.RTCSessionDescription = RTCSessionDescriptionStub;
-      globalThis.RTCIceCandidate = RTCIceCandidateStub;
-      globalThis.RTCError = RTCErrorStub;
+      globalThis.RTCDataChannel = pinName(RTCDataChannelStub, "RTCDataChannel");
+      globalThis.RTCSessionDescription = pinName(
+        RTCSessionDescriptionStub,
+        "RTCSessionDescription",
+      );
+      globalThis.RTCIceCandidate = pinName(RTCIceCandidateStub, "RTCIceCandidate");
+      globalThis.RTCError = pinName(RTCErrorStub, "RTCError");
       if (typeof globalThis.RTCErrorEvent !== "function") {
         globalThis.RTCErrorEvent = class extends Event {
           declare error: any;
@@ -3557,8 +3575,8 @@ export function installGlobals(
           return false;
         }
       }
-      globalThis.MediaStream = MediaStreamStub;
-      globalThis.MediaStreamTrack = MediaStreamTrackStub;
+      globalThis.MediaStream = pinName(MediaStreamStub, "MediaStream");
+      globalThis.MediaStreamTrack = pinName(MediaStreamTrackStub, "MediaStreamTrack");
       globalThis.webkitMediaStream = MediaStreamStub;
     }
 
@@ -3767,10 +3785,10 @@ export function installGlobals(
         }
       }
       if (typeof globalThis.SVGElement !== "function") {
-        globalThis.SVGElement = class SVGElement {};
+        globalThis.SVGElement = pinName(class SVGElement {}, "SVGElement");
       }
       if (typeof globalThis.SVGSVGElement !== "function") {
-        globalThis.SVGSVGElement = class SVGSVGElement {};
+        globalThis.SVGSVGElement = pinName(class SVGSVGElement {}, "SVGSVGElement");
       }
     }
     if (built && typeof built.ShadowRoot === "function") {
@@ -4547,7 +4565,7 @@ export function installGlobals(
         "error",
         "loadend",
       ]);
-      globalThis.FileReader = FileReaderStub as any;
+      globalThis.FileReader = pinName(FileReaderStub, "FileReader") as any;
     }
     try {
       const URLConstructor: any = ksGlobal.URL;
@@ -4873,7 +4891,7 @@ export function installGlobals(
         }
       }
       Object.defineProperty(globalThis, "ImageData", {
-        value: ImageData,
+        value: pinName(ImageData, "ImageData"),
         writable: true,
         configurable: true,
         enumerable: false,
@@ -5097,7 +5115,7 @@ export function installGlobals(
         }
       }
       Object.defineProperty(globalThis, "FontFace", {
-        value: FontFace,
+        value: pinName(FontFace, "FontFace"),
         writable: true,
         configurable: true,
         enumerable: false,

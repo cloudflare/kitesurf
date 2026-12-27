@@ -27,6 +27,10 @@ export function installFrameAbortSignal(contentWindow: Record<string, unknown>):
   function FrameAbortSignal() {
     throw new TypeError("Illegal constructor");
   }
+  Object.defineProperty(FrameAbortSignal, "name", {
+    value: "AbortSignal",
+    configurable: true,
+  });
   FrameAbortSignal.prototype = Native.prototype;
   Object.setPrototypeOf(FrameAbortSignal, Native);
   function timeout(milliseconds: unknown): AbortSignal {

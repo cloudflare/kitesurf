@@ -199,6 +199,7 @@ export class ErrorEventClass extends NativeEvent {
     this.error = init.error;
   }
 }
+Object.defineProperty(ErrorEventClass, "name", { value: "ErrorEvent", configurable: true });
 
 // HTML's ImageData: `new ImageData(w, h)` or `new ImageData(data, w, h?)`.
 export class ImageDataClass {
@@ -243,7 +244,7 @@ export class ImageDataClass {
     this.height = h;
   }
 }
-Object.defineProperty(ImageDataClass, "name", { value: "ImageData" });
+Object.defineProperty(ImageDataClass, "name", { value: "ImageData", configurable: true });
 
 export class MessageEventClass extends NativeEvent {
   data: unknown;
@@ -260,6 +261,7 @@ export class MessageEventClass extends NativeEvent {
     this.ports = Object.freeze([]);
   }
 }
+Object.defineProperty(MessageEventClass, "name", { value: "MessageEvent", configurable: true });
 
 export function errorInfo(error: unknown, scriptUrl: string): WorkerErrorInfo {
   const e = typeof error === "object" && error !== null ? error : null;
@@ -496,7 +498,7 @@ function illegalConstructor(name: string): { prototype: object } {
       throw new TypeError("Illegal constructor");
     }
   };
-  Object.defineProperty(cls, "name", { value: name });
+  Object.defineProperty(cls, "name", { value: name, configurable: true });
   Object.defineProperty(cls, Symbol.hasInstance, { value: (v: unknown) => v === scope });
   return cls;
 }

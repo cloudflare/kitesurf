@@ -45,6 +45,7 @@ export function createScheduler(setTimeoutFn: (cb: () => void, ms?: number) => u
       return new Promise<void>((resolve) => setTimeoutFn(resolve, 0));
     }
   }
+  Object.defineProperty(Scheduler, "name", { value: "Scheduler", configurable: true });
   Object.defineProperty(Scheduler.prototype, Symbol.toStringTag, {
     value: "Scheduler",
     configurable: true,

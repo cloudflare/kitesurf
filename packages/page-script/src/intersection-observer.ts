@@ -269,6 +269,11 @@ export function IntersectionObserverEntry(this: any, init?: any): void {
   });
 }
 
+Object.defineProperty(IntersectionObserverEntry, "name", {
+  value: "IntersectionObserverEntry",
+  configurable: true,
+});
+
 defineAttribute(IntersectionObserverEntry.prototype, "time", "_time");
 defineAttribute(IntersectionObserverEntry.prototype, "rootBounds", "_rootBounds");
 defineAttribute(IntersectionObserverEntry.prototype, "boundingClientRect", "_boundingClientRect");

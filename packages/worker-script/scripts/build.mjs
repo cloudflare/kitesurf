@@ -29,8 +29,8 @@ async function run() {
     platform: "neutral",
     target: "esnext",
     external: ["cloudflare:*", "node:*", "./__ks_worker_script.js"],
+    // Page-visible interface names are pinned at runtime by the modules that define them.
     minify: true,
-    keepNames: true,
     sourcemap: false,
     logLevel: "warning",
     conditions: ["workerd", "worker", "browser"],

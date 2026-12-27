@@ -980,6 +980,10 @@ export function installPerformanceTimeline(
       this.#frameTiming.loadEventEnd = markedAt;
     }
   }
+  Object.defineProperty(FrameScopedPerformance, "name", {
+    value: "FrameScopedPerformance",
+    configurable: true,
+  });
 
   markDocumentTimingImpl = (phase: DocumentTimingPhase): void => {
     const now = Math.max(navigationStart, Math.floor(Date.now()));
@@ -1052,6 +1056,9 @@ export function installPerformanceTimeline(
   const performance = new Performance(PERFORMANCE_TOKEN);
 
   const publish = (name: string, value: unknown): void => {
+    if (typeof value === "function") {
+      Object.defineProperty(value, "name", { value: name, configurable: true });
+    }
     if (Reflect.set(pageGlobal, name, value)) return;
     try {
       Object.defineProperty(pageGlobal, name, {
