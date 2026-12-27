@@ -334,21 +334,22 @@ pub(super) fn ctor_proto(vm: &mut Vm, host: HostRef<'_>, ctor: ObjectId) -> R<Ob
     let value = get_property(vm, host, Value::from_object(ctor), atom)?;
     value.as_object().ok_or(te("bad constructor prototype"))
 }
-#[optimize(size)]
-fn typed_parts(vm: &Vm, this: Value) -> R<(TypedArrayData, Option<ObjectId>, u16)> {
-    let bad = || te("TypedArray method receiver is invalid");
+fn raw_view(vm: &Vm, this: Value) -> Option<(TypedArrayData, Option<ObjectId>, u16)> {
     let id = this
         .as_object()
-        .filter(|&id| vm.heap.kind_of(id) == ObjectKind::TypedArray)
-        .ok_or_else(bad)?;
+        .filter(|&id| vm.heap.kind_of(id) == ObjectKind::TypedArray)?;
     let header = vm.heap.header(id);
     let view = vm
         .heap
         .typed_arrays
         .get_raw(header.payload as u32)
-        .copied()
-        .ok_or_else(bad)?;
-    Ok((view, header.proto, header.flags))
+        .copied()?;
+    Some((view, header.proto, header.flags))
+}
+
+#[optimize(size)]
+fn typed_parts(vm: &Vm, this: Value) -> R<(TypedArrayData, Option<ObjectId>, u16)> {
+    raw_view(vm, this).ok_or_else(|| te("TypedArray method receiver is invalid"))
 }
 /// Resolves a TypedArray receiver for prototype methods.
 #[optimize(size)]
@@ -425,22 +426,12 @@ pub(super) fn require_ctor_context(
 #[optimize(size)]
 pub(super) fn resolve_dv(vm: &Vm, this: Value) -> R<(ObjectId, TypedArrayData, bool)> {
     let bad = || te("DataView method receiver is invalid");
-    let id = this
-        .as_object()
-        .filter(|&id| vm.heap.kind_of(id) == ObjectKind::TypedArray)
-        .ok_or_else(bad)?;
-    let header = vm.heap.header(id);
-    let view = vm
-        .heap
-        .typed_arrays
-        .get_raw(header.payload as u32)
-        .copied()
-        .ok_or_else(bad)?;
+    let (view, _, flags) = raw_view(vm, this).ok_or_else(bad)?;
     if view.kind != VIEW_KIND {
         return Err(bad());
     }
     let buf = view.buffer.ok_or_else(|| te("invalid DataView"))?;
-    Ok((buf, view, header.flags & VIEW_TRACKING != 0))
+    Ok((buf, view, flags & VIEW_TRACKING != 0))
 }
 /// Checks a DataView's backing buffer and returns its current bounds.
 #[inline(never)]
@@ -804,16 +795,7 @@ pub(super) fn ta_checked(vm: &Vm, this: Value) -> R<ResolvedView> {
         return Err(te("TypedArray view is out of bounds"));
     }
     if external_buffer_handle(vm, parts.buf).is_none() {
-        let size = parts.kind.elem_size() as usize;
-        let byte_length = (parts.view.length as usize)
-            .checked_mul(size)
-            .ok_or_else(|| te("TypedArray view is out of bounds"))?;
-        let end = (parts.view.byte_offset as usize)
-            .checked_add(byte_length)
-            .ok_or_else(|| te("TypedArray view is out of bounds"))?;
-        if end > data.len() {
-            return Err(te("TypedArray view is out of bounds"));
-        }
+        ops::view_byte_length(parts.kind, &parts.view, data.len())?;
     }
     Ok(parts)
 }
@@ -983,16 +965,6 @@ pub(super) fn ta_reverse(vm: &mut Vm, _: HostRef<'_>, this: Value, _: &[Value]) 
     Ok(this)
 }
 
-fn reverse_chunks(bytes: &mut [u8], size: usize) {
-    let count = bytes.len() / size;
-    for index in 0..count / 2 {
-        let left = index * size;
-        let right = (count - 1 - index) * size;
-        let (low, high) = bytes.split_at_mut(right);
-        low[left..left + size].swap_with_slice(&mut high[..size]);
-    }
-}
-
 /// Copies a view's element bytes out of its buffer.
 pub(super) fn copy_view_bytes(vm: &mut Vm, host: HostRef<'_>, parts: &ResolvedView) -> R<Vec<u8>> {
     let size = parts.kind.elem_size() as usize;
@@ -1006,7 +978,7 @@ pub(super) fn ta_reversed(vm: &mut Vm, host: HostRef<'_>, this: Value, _: &[Valu
     let parts = ta_checked(vm, this)?;
     let size = parts.kind.elem_size() as usize;
     let mut bytes = copy_view_bytes(vm, host, &parts)?;
-    reverse_chunks(&mut bytes, size);
+    ops::reverse_span(&mut bytes, size);
     let proto = typed_array_proto_for_kind(vm, host, parts.kind);
     alloc_ta_from_bytes(vm, parts.kind, proto, bytes)
 }

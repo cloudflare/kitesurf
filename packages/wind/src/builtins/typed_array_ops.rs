@@ -49,80 +49,29 @@ pub(crate) struct KindMeta {
     bigint: bool,
 }
 
+const fn meta(kind: TypedArrayKind, name: &'static str, size: u32, bigint: bool) -> KindMeta {
+    KindMeta {
+        kind,
+        name,
+        size,
+        bigint,
+    }
+}
+
 /// Kind metadata indexed by the stable kind code stored in `TypedArrayData::kind`.
 pub(crate) const KIND_TABLE: [KindMeta; 12] = [
-    KindMeta {
-        kind: TypedArrayKind::Int8,
-        name: "Int8Array",
-        size: 1,
-        bigint: false,
-    },
-    KindMeta {
-        kind: TypedArrayKind::Uint8,
-        name: "Uint8Array",
-        size: 1,
-        bigint: false,
-    },
-    KindMeta {
-        kind: TypedArrayKind::Uint8Clamped,
-        name: "Uint8ClampedArray",
-        size: 1,
-        bigint: false,
-    },
-    KindMeta {
-        kind: TypedArrayKind::Int16,
-        name: "Int16Array",
-        size: 2,
-        bigint: false,
-    },
-    KindMeta {
-        kind: TypedArrayKind::Uint16,
-        name: "Uint16Array",
-        size: 2,
-        bigint: false,
-    },
-    KindMeta {
-        kind: TypedArrayKind::Int32,
-        name: "Int32Array",
-        size: 4,
-        bigint: false,
-    },
-    KindMeta {
-        kind: TypedArrayKind::Uint32,
-        name: "Uint32Array",
-        size: 4,
-        bigint: false,
-    },
-    KindMeta {
-        kind: TypedArrayKind::Float32,
-        name: "Float32Array",
-        size: 4,
-        bigint: false,
-    },
-    KindMeta {
-        kind: TypedArrayKind::Float64,
-        name: "Float64Array",
-        size: 8,
-        bigint: false,
-    },
-    KindMeta {
-        kind: TypedArrayKind::Float16,
-        name: "Float16Array",
-        size: 2,
-        bigint: false,
-    },
-    KindMeta {
-        kind: TypedArrayKind::BigInt64,
-        name: "BigInt64Array",
-        size: 8,
-        bigint: true,
-    },
-    KindMeta {
-        kind: TypedArrayKind::BigUint64,
-        name: "BigUint64Array",
-        size: 8,
-        bigint: true,
-    },
+    meta(TypedArrayKind::Int8, "Int8Array", 1, false),
+    meta(TypedArrayKind::Uint8, "Uint8Array", 1, false),
+    meta(TypedArrayKind::Uint8Clamped, "Uint8ClampedArray", 1, false),
+    meta(TypedArrayKind::Int16, "Int16Array", 2, false),
+    meta(TypedArrayKind::Uint16, "Uint16Array", 2, false),
+    meta(TypedArrayKind::Int32, "Int32Array", 4, false),
+    meta(TypedArrayKind::Uint32, "Uint32Array", 4, false),
+    meta(TypedArrayKind::Float32, "Float32Array", 4, false),
+    meta(TypedArrayKind::Float64, "Float64Array", 8, false),
+    meta(TypedArrayKind::Float16, "Float16Array", 2, false),
+    meta(TypedArrayKind::BigInt64, "BigInt64Array", 8, true),
+    meta(TypedArrayKind::BigUint64, "BigUint64Array", 8, true),
 ];
 
 impl TypedArrayKind {
@@ -187,17 +136,23 @@ pub(super) fn checked_view(buffer: &Buf, view: &View) -> Res<(TypedArrayKind, us
         return Err(type_error(DETACHED));
     }
     let kind = TypedArrayKind::from_code(view.kind).ok_or_else(|| type_error(INVALID_KIND))?;
+    let byte_length = view_byte_length(kind, view, buffer.len())?;
+    Ok((kind, view.byte_offset as usize, byte_length))
+}
+
+/// Validates a view's byte span against a backing buffer of `buffer_len` bytes.
+pub(super) fn view_byte_length(kind: TypedArrayKind, view: &View, buffer_len: usize) -> Res<usize> {
     let size = kind.elem_size() as usize;
-    let length = view.length as usize;
-    let byte_length = length.checked_mul(size).ok_or_else(|| type_error(OOB))?;
-    let start = view.byte_offset as usize;
-    let end = start
+    let byte_length = (view.length as usize)
+        .checked_mul(size)
+        .ok_or_else(|| type_error(OOB))?;
+    let end = (view.byte_offset as usize)
         .checked_add(byte_length)
         .ok_or_else(|| type_error(OOB))?;
-    if end > buffer.len() {
+    if end > buffer_len {
         return Err(type_error(OOB));
     }
-    Ok((kind, start, byte_length))
+    Ok(byte_length)
 }
 
 pub(super) fn element_from_bits(kind: TypedArrayKind, raw: u64) -> TypedElement {
@@ -374,16 +329,22 @@ pub fn set_from_slice(buffer: &mut Buf, view: &View, offset: u32, source: &[u8])
 
 /// Reverses all elements in place, preserving buffer guard bytes.
 pub fn reverse(buffer: &mut Buf, view: &View) -> Res<()> {
-    let (kind, offset, _) = checked_view(buffer, view)?;
+    let (kind, offset, byte_length) = checked_view(buffer, view)?;
     let size = kind.elem_size() as usize;
-    let length = view.length as usize;
     let bytes = buffer.owned_mut().ok_or_else(|| type_error(OOB))?;
-    for index in 0..length / 2 {
-        let left = offset + index * size;
-        let right = offset + (length - 1 - index) * size;
-        swap_chunks(bytes, left, right, size);
-    }
+    reverse_span(&mut bytes[offset..offset + byte_length], size);
     Ok(())
+}
+
+/// Reverses element-sized chunks within `span` in place.
+pub(super) fn reverse_span(span: &mut [u8], size: usize) {
+    let count = span.len() / size;
+    for index in 0..count / 2 {
+        let left = index * size;
+        let right = (count - 1 - index) * size;
+        let (low, high) = span.split_at_mut(right);
+        low[left..left + size].swap_with_slice(&mut high[..size]);
+    }
 }
 
 fn swap_chunks(bytes: &mut [u8], left: usize, right: usize, size: usize) {
@@ -395,12 +356,12 @@ fn swap_chunks(bytes: &mut [u8], left: usize, right: usize, size: usize) {
 
 /// Finds the first element strictly equal to `value` at or after `from`.
 pub fn index_of(buffer: &Buf, view: &View, value: TypedElement, from: u32) -> Res<Option<u32>> {
-    search(buffer, view, value, from, false)
+    find_match(buffer, view, value, from, false, false)
 }
 
 /// Finds the first element equal to `value` under SameValueZero at or after `from`.
 pub fn includes(buffer: &Buf, view: &View, value: TypedElement, from: u32) -> Res<Option<u32>> {
-    search(buffer, view, value, from, true)
+    find_match(buffer, view, value, from, true, false)
 }
 
 /// Finds the last element strictly equal to `value` at or before `from`.
@@ -410,69 +371,56 @@ pub fn last_index_of(
     value: TypedElement,
     from: u32,
 ) -> Res<Option<u32>> {
-    reverse_search(buffer, view, value, from, false)
+    find_match(buffer, view, value, from, false, true)
 }
 
-fn search(
+/// Scans `view` for `value` forward or backward, using `memchr` for byte kinds.
+fn find_match(
     buffer: &Buf,
     view: &View,
     value: TypedElement,
     from: u32,
     same_value_zero: bool,
+    reverse: bool,
 ) -> Res<Option<u32>> {
     let (kind, offset, _) = checked_view(buffer, view)?;
-    if from >= view.length {
+    let length = view.length as usize;
+    if length == 0 {
         return Ok(None);
     }
+    let (first, last) = if reverse {
+        (0, from.min(view.length - 1) as usize)
+    } else if from >= view.length {
+        return Ok(None);
+    } else {
+        (from as usize, length - 1)
+    };
     let bytes = buffer.owned().ok_or_else(|| type_error(OOB))?;
     if kind.elem_size() == 1 {
         let Some(byte) = search_byte(kind, value) else {
             return Ok(None);
         };
-        let start = offset + from as usize;
-        let end = offset + view.length as usize;
-        return Ok(memchr(byte, &bytes[start..end]).map(|rel| from + rel as u32));
+        if reverse {
+            let end = offset + last + 1;
+            return Ok(memrchr(byte, &bytes[offset..end]).map(|rel| rel as u32));
+        }
+        let end = offset + length;
+        return Ok(memchr(byte, &bytes[offset + first..end]).map(|rel| (first + rel) as u32));
     }
     let size = kind.elem_size() as usize;
-    for index in from as usize..view.length as usize {
+    let stop = if reverse { first } else { last };
+    let mut index = if reverse { last } else { first };
+    loop {
         let start = offset + index * size;
         let element = element_from_bits(kind, read_le(&bytes[start..start + size]));
         if element_equal(element, value, same_value_zero) {
             return Ok(Some(index as u32));
         }
-    }
-    Ok(None)
-}
-
-fn reverse_search(
-    buffer: &Buf,
-    view: &View,
-    value: TypedElement,
-    from: u32,
-    same_value_zero: bool,
-) -> Res<Option<u32>> {
-    let (kind, offset, _) = checked_view(buffer, view)?;
-    if view.length == 0 {
-        return Ok(None);
-    }
-    let last = from.min(view.length - 1);
-    let bytes = buffer.owned().ok_or_else(|| type_error(OOB))?;
-    if kind.elem_size() == 1 {
-        let Some(byte) = search_byte(kind, value) else {
+        if index == stop {
             return Ok(None);
-        };
-        let end = offset + last as usize + 1;
-        return Ok(memrchr(byte, &bytes[offset..end]).map(|rel| rel as u32));
-    }
-    let size = kind.elem_size() as usize;
-    for index in (0..=last as usize).rev() {
-        let start = offset + index * size;
-        let element = element_from_bits(kind, read_le(&bytes[start..start + size]));
-        if element_equal(element, value, same_value_zero) {
-            return Ok(Some(index as u32));
         }
+        index = if reverse { index - 1 } else { index + 1 };
     }
-    Ok(None)
 }
 
 fn search_byte(kind: TypedArrayKind, target: TypedElement) -> Option<u8> {
@@ -567,16 +515,28 @@ fn sort_bytes(span: &mut [u8], signed: bool) {
 
 fn sort_integers(span: &mut [u8], length: usize, size: usize, signed: bool) -> Res<()> {
     let sign = if signed { 1u64 << (size * 8 - 1) } else { 0 };
+    sort_by_key(span, size, length, |raw| raw ^ sign, |key| key ^ sign)
+}
+
+/// Sorts the first `active` chunks of `span` through `to_key`/`from_key`.
+fn sort_by_key(
+    span: &mut [u8],
+    size: usize,
+    active: usize,
+    to_key: impl Fn(u64) -> u64,
+    from_key: impl Fn(u64) -> u64,
+) -> Res<()> {
     let mut values = Vec::new();
     values
-        .try_reserve_exact(length)
+        .try_reserve_exact(active)
         .map_err(|_| range_error("ArrayBuffer allocation failed"))?;
-    for chunk in span.chunks_exact(size) {
-        values.push(read_le(chunk) ^ sign);
+    let active = &mut span[..active * size];
+    for chunk in active.chunks_exact(size) {
+        values.push(to_key(read_le(chunk)));
     }
     crate::cold_sort::cold_sort_u64(&mut values);
-    for (chunk, value) in span.chunks_exact_mut(size).zip(values.iter()) {
-        write_le(chunk, *value ^ sign);
+    for (chunk, value) in active.chunks_exact_mut(size).zip(values.iter()) {
+        write_le(chunk, from_key(*value));
     }
     Ok(())
 }
@@ -614,19 +574,7 @@ fn sort_float(span: &mut [u8], size: usize, exp: u64, mant: u64, sign: u64) -> R
             !bits & mask
         }
     };
-    let mut values = Vec::new();
-    values
-        .try_reserve_exact(finite)
-        .map_err(|_| range_error("ArrayBuffer allocation failed"))?;
-    let active = &mut span[..finite * size];
-    for chunk in active.chunks_exact(size) {
-        values.push(flip(read_le(chunk)));
-    }
-    crate::cold_sort::cold_sort_u64(&mut values);
-    for (chunk, bits) in active.chunks_exact_mut(size).zip(values.iter()) {
-        write_le(chunk, unflip(*bits));
-    }
-    Ok(())
+    sort_by_key(span, size, finite, flip, unflip)
 }
 
 #[cfg(test)]
@@ -823,115 +771,35 @@ mod tests {
 
     #[test]
     fn sort_numeric_handles_all_kinds_offsets_guards_and_tiny_or_empty_views() {
+        let nums = |values: &[f64]| values.iter().map(|&value| n(value)).collect::<Vec<E>>();
+        let bigs = |values: &[i64]| {
+            values
+                .iter()
+                .map(|&value| E::BigInt(value))
+                .collect::<Vec<E>>()
+        };
+        let bigu = |values: &[u64]| {
+            values
+                .iter()
+                .map(|&value| E::BigUint(value))
+                .collect::<Vec<E>>()
+        };
+        let range = |min: f64, max: f64| nums(&[min, max, 0.0, -1.0, max]);
+        let ext = |max: f64| nums(&[max, 0.0, 1.0, 0.0, max]);
+        let floats = nums(&[f64::NAN, 1.5, -0.0, 0.0, -2.0, f64::NAN, 3.0]);
         let cases: [(K, Vec<E>); 12] = [
-            (
-                K::Int8,
-                vec![n(127.0), n(-128.0), n(0.0), n(-1.0), n(127.0), n(-128.0)],
-            ),
-            (
-                K::Uint8,
-                vec![n(255.0), n(0.0), n(1.0), n(0.0), n(255.0), n(1.0)],
-            ),
-            (
-                K::Uint8Clamped,
-                vec![n(255.0), n(0.0), n(1.0), n(0.0), n(255.0), n(1.0)],
-            ),
-            (
-                K::Int16,
-                vec![
-                    n(f64::from(i16::MIN)),
-                    n(f64::from(i16::MAX)),
-                    n(0.0),
-                    n(-1.0),
-                    n(f64::from(i16::MAX)),
-                ],
-            ),
-            (
-                K::Uint16,
-                vec![
-                    n(f64::from(u16::MAX)),
-                    n(0.0),
-                    n(1.0),
-                    n(0.0),
-                    n(f64::from(u16::MAX)),
-                ],
-            ),
-            (
-                K::Int32,
-                vec![
-                    n(f64::from(i32::MIN)),
-                    n(f64::from(i32::MAX)),
-                    n(0.0),
-                    n(-1.0),
-                    n(f64::from(i32::MAX)),
-                ],
-            ),
-            (
-                K::Uint32,
-                vec![
-                    n(f64::from(u32::MAX)),
-                    n(0.0),
-                    n(1.0),
-                    n(0.0),
-                    n(f64::from(u32::MAX)),
-                ],
-            ),
-            (
-                K::Float32,
-                vec![
-                    n(f64::NAN),
-                    n(1.5),
-                    n(-0.0),
-                    n(0.0),
-                    n(-2.0),
-                    n(f64::NAN),
-                    n(3.0),
-                ],
-            ),
-            (
-                K::Float64,
-                vec![
-                    n(f64::NAN),
-                    n(1.5),
-                    n(-0.0),
-                    n(0.0),
-                    n(-2.0),
-                    n(f64::NAN),
-                    n(3.0),
-                ],
-            ),
-            (
-                K::Float16,
-                vec![
-                    n(f64::NAN),
-                    n(1.5),
-                    n(-0.0),
-                    n(0.0),
-                    n(-2.0),
-                    n(f64::NAN),
-                    n(3.0),
-                ],
-            ),
-            (
-                K::BigInt64,
-                vec![
-                    E::BigInt(i64::MAX),
-                    E::BigInt(i64::MIN),
-                    E::BigInt(0),
-                    E::BigInt(-1),
-                    E::BigInt(i64::MAX),
-                ],
-            ),
-            (
-                K::BigUint64,
-                vec![
-                    E::BigUint(u64::MAX),
-                    E::BigUint(0),
-                    E::BigUint(1),
-                    E::BigUint(0),
-                    E::BigUint(u64::MAX),
-                ],
-            ),
+            (K::Int8, nums(&[127.0, -128.0, 0.0, -1.0, 127.0, -128.0])),
+            (K::Uint8, nums(&[255.0, 0.0, 1.0, 0.0, 255.0, 1.0])),
+            (K::Uint8Clamped, nums(&[255.0, 0.0, 1.0, 0.0, 255.0, 1.0])),
+            (K::Int16, range(f64::from(i16::MIN), f64::from(i16::MAX))),
+            (K::Uint16, ext(f64::from(u16::MAX))),
+            (K::Int32, range(f64::from(i32::MIN), f64::from(i32::MAX))),
+            (K::Uint32, ext(f64::from(u32::MAX))),
+            (K::Float32, floats.clone()),
+            (K::Float64, floats.clone()),
+            (K::Float16, floats.clone()),
+            (K::BigInt64, bigs(&[i64::MAX, i64::MIN, 0, -1, i64::MAX])),
+            (K::BigUint64, bigu(&[u64::MAX, 0, 1, 0, u64::MAX])),
         ];
         let guard = 8usize;
         for (kind, input) in cases {

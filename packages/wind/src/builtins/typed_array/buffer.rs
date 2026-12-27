@@ -97,7 +97,7 @@ pub(super) fn dv_buffer(vm: &mut Vm, _: HostRef<'_>, this: Value, _: &[Value]) -
 }
 
 #[optimize(size)]
-fn dv_refresh(
+fn dv_recheck(
     vm: &mut Vm,
     host: HostRef<'_>,
     this: Value,
@@ -117,13 +117,13 @@ fn dv_refresh(
 
 pub(super) fn dv_byte_length(vm: &mut Vm, host: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
     let (buf, view, tracking) = super::view::resolve_dv(vm, this)?;
-    let view = dv_refresh(vm, host, this, buf, view, tracking)?;
+    let view = dv_recheck(vm, host, this, buf, view, tracking)?;
     Ok(Value::from_number(f64::from(view.length)))
 }
 
 pub(super) fn dv_byte_offset(vm: &mut Vm, host: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
     let (buf, view, tracking) = super::view::resolve_dv(vm, this)?;
-    let view = dv_refresh(vm, host, this, buf, view, tracking)?;
+    let view = dv_recheck(vm, host, this, buf, view, tracking)?;
     Ok(Value::from_number(f64::from(view.byte_offset)))
 }
 
@@ -156,14 +156,7 @@ fn dv_access(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value], magic:
     } else {
         DvOp::Get
     };
-    sync_external_buffer(vm, host, buf);
-    let (view, tracking) = if vm.heap.external.has_host_objects() {
-        let (_, view, tracking) = super::view::resolve_dv(vm, this)?;
-        (view, tracking)
-    } else {
-        (view, tracking)
-    };
-    let view = dv_bounds(vm, buf, view, tracking)?;
+    let view = dv_recheck(vm, host, this, buf, view, tracking)?;
     if offset > f64::from(u32::MAX) {
         return Err(re(OFFSET_OOB));
     }
@@ -501,6 +494,17 @@ pub(super) fn sab_slice(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Val
     buffer_slice(vm, host, this, args, true)
 }
 
+/// Syncs an external buffer and returns its live length, rejecting detached buffers.
+#[optimize(size)]
+fn synced_buffer_len(vm: &mut Vm, host: HostRef<'_>, id: ObjectId) -> R<u32> {
+    sync_external_buffer(vm, host, id);
+    let data = buffer_ref(vm, id)?;
+    if data.is_detached() {
+        return Err(te("detached ArrayBuffer"));
+    }
+    Ok(buffer_byte_len(vm, id) as u32)
+}
+
 #[optimize(size)]
 pub(super) fn ab_slice_to_immutable(
     vm: &mut Vm,
@@ -512,25 +516,11 @@ pub(super) fn ab_slice_to_immutable(
     if let Some(result) = external_buffer_call(vm, host, this, "sliceToImmutable", args) {
         return result;
     }
-    sync_external_buffer(vm, host, id);
-    let (detached, total) = {
-        let data = buffer_ref(vm, id)?;
-        (data.is_detached(), buffer_byte_len(vm, id) as u32)
-    };
-    if detached {
-        return Err(te("detached ArrayBuffer"));
-    }
+    let total = synced_buffer_len(vm, host, id)?;
     let start = norm_rel(vm, host, arg(args, 0), total, 0)?;
     let end = norm_rel(vm, host, arg(args, 1), total, total)?;
     let new_len = end.saturating_sub(start);
-    sync_external_buffer(vm, host, id);
-    let (detached, current) = {
-        let data = buffer_ref(vm, id)?;
-        (data.is_detached(), buffer_byte_len(vm, id) as u32)
-    };
-    if detached {
-        return Err(te("detached ArrayBuffer"));
-    }
+    let current = synced_buffer_len(vm, host, id)?;
     if current < end {
         return Err(re("ArrayBuffer length is smaller than resolved end"));
     }

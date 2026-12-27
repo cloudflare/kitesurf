@@ -698,33 +698,57 @@ fn refresh_view(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value) -> R<(Re
     Ok((parts, valid))
 }
 
+/// Shared forward scan for `indexOf` (strict) and `includes` (SameValueZero).
 #[optimize(size)]
-pub(super) fn ta_index_of(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
+fn search_forward(
+    vm: &mut Vm,
+    host: HostRef<'_>,
+    this: Value,
+    args: &[Value],
+    same_zero: bool,
+) -> R<Value> {
     let len = ta_checked(vm, this)?.view.length;
+    let missing = if same_zero {
+        b(false)
+    } else {
+        Value::from_i32(-1)
+    };
     if len == 0 {
-        return Ok(Value::from_i32(-1));
+        return Ok(missing);
     }
     let from = norm_rel(vm, host, arg(args, 1), len, 0)?;
     let search = arg(args, 0);
     let (parts, valid_len) = refresh_view(vm, host, this)?;
     if search.is_undefined() {
-        return Ok(Value::from_i32(-1));
+        if same_zero {
+            return Ok(b(from < len && valid_len < len));
+        }
+        return Ok(missing);
     }
-    let Some(target) = search_element(vm, parts.kind, search, false) else {
-        return Ok(Value::from_i32(-1));
+    let Some(target) = search_element(vm, parts.kind, search, same_zero) else {
+        return Ok(missing);
     };
     let scan_end = len.min(valid_len);
     if from >= scan_end {
-        return Ok(Value::from_i32(-1));
+        return Ok(missing);
     }
     vm.charge_work(u64::from(scan_end - from))?;
     let mut scan_view = parts.view;
     scan_view.length = scan_end;
     let data = buffer_ref(vm, parts.buf)?;
+    if same_zero {
+        let found = typed_array_ops::includes(data, &scan_view, target, from)?;
+        return Ok(b(found.is_some()));
+    }
     let found = typed_array_ops::index_of(data, &scan_view, target, from)?;
     Ok(found.map_or(Value::from_i32(-1), |index| {
         Value::from_number(f64::from(index))
     }))
+}
+
+#[optimize(size)]
+pub(super) fn ta_index_of(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
+    search_forward(vm, host, this, args, false)
 }
 
 #[optimize(size)]
@@ -763,29 +787,7 @@ pub(super) fn ta_rindex(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Val
 
 #[optimize(size)]
 pub(super) fn ta_includes(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
-    let len = ta_checked(vm, this)?.view.length;
-    if len == 0 {
-        return Ok(b(false));
-    }
-    let from = norm_rel(vm, host, arg(args, 1), len, 0)?;
-    let search = arg(args, 0);
-    let (parts, valid_len) = refresh_view(vm, host, this)?;
-    if search.is_undefined() {
-        return Ok(b(from < len && valid_len < len));
-    }
-    let Some(target) = search_element(vm, parts.kind, search, true) else {
-        return Ok(b(false));
-    };
-    let scan_end = len.min(valid_len);
-    if from >= scan_end {
-        return Ok(b(false));
-    }
-    vm.charge_work(u64::from(scan_end - from))?;
-    let mut scan_view = parts.view;
-    scan_view.length = scan_end;
-    let data = buffer_ref(vm, parts.buf)?;
-    let found = typed_array_ops::includes(data, &scan_view, target, from)?;
-    Ok(b(found.is_some()))
+    search_forward(vm, host, this, args, true)
 }
 
 #[optimize(size)]
