@@ -745,6 +745,14 @@ fn verify_instructions(
     Ok(())
 }
 
+/// The jump targets that verification records, for tests that compare them with `decode`.
+#[cfg(test)]
+pub(crate) fn verify_recorded_jumps(body: &ChunkBody) -> Result<Vec<(usize, i64)>, JsError> {
+    let mut jumps = SmallVec::new();
+    verify_instructions(body, &mut jumps, |_| {})?;
+    Ok(jumps.to_vec())
+}
+
 #[inline(always)]
 fn verify_tail(
     body: &ChunkBody,
