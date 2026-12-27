@@ -882,7 +882,7 @@ fn drain_full_in_handles_batches_pending_scan_dirty_protos_and_waiting() {
         old_nodes[3].raw(),
     ];
     let (proto_diff, and3) =
-        mark_full::prefetch_batch(heap.cells.as_slice(), &clean_batch, proto_a.raw());
+        super::prefetch_batch(heap.cells.as_slice(), &clean_batch, proto_a.raw());
     assert_eq!(proto_diff, 0);
     assert_ne!(and3 & u64::from(FLAG_CLEAN), 0);
     let mixed_batch = [
@@ -892,11 +892,11 @@ fn drain_full_in_handles_batches_pending_scan_dirty_protos_and_waiting() {
         old_nodes[2].raw(),
     ];
     let (proto_diff, and3) =
-        mark_full::prefetch_batch(heap.cells.as_slice(), &mixed_batch, proto_a.raw());
+        super::prefetch_batch(heap.cells.as_slice(), &mixed_batch, proto_a.raw());
     assert_ne!(proto_diff, 0);
     assert_eq!(and3 & u64::from(FLAG_CLEAN), 0);
     let boundary = [(heap.cells.len() - 2) as u32, u32::MAX];
-    let _ = mark_full::prefetch_batch(heap.cells.as_slice(), &boundary, proto_a.raw());
+    let _ = super::prefetch_batch(heap.cells.as_slice(), &boundary, proto_a.raw());
 
     let mut work = Work::new();
     work.full = true;
@@ -905,7 +905,7 @@ fn drain_full_in_handles_batches_pending_scan_dirty_protos_and_waiting() {
         Value::from_object(dirty_leaf),
         smallvec::smallvec![Value::from_object(weak_val)],
     );
-    mark_full::drain_full_in(&mut heap, &mut work);
+    super::drain_full_in(&mut heap, &mut work);
     assert!(work.gray.is_empty() && work.values.is_empty());
     assert_eq!(work.weak_maps.len(), 1);
     assert!(!work.has_waiting());
@@ -926,7 +926,7 @@ fn drain_full_in_handles_batches_pending_scan_dirty_protos_and_waiting() {
     work.clear();
     work.full = true;
     add_roots(&mut heap, &mut work, &[Value::from_object(root)]);
-    mark_full::drain_full_in(&mut heap, &mut work);
+    super::drain_full_in(&mut heap, &mut work);
     assert_eq!(work.visited, 18);
     for id in reachable {
         assert!(heap.marks.contains(id.raw()));
@@ -959,7 +959,7 @@ fn collect_uses_batched_full_mark_above_prefetch_threshold() {
     for _ in 0..16 {
         heap.alloc_object(SlabClass::Class1, ObjHeader::new(ObjectKind::Ordinary));
     }
-    assert!(heap.cells.len() >= mark_full::MIN_PREFETCH_GRANULES);
+    assert!(heap.cells.len() >= super::MIN_PREFETCH_GRANULES);
     let stats = collect(&mut heap, &[Value::from_object(nodes[0])], &mut hooks);
     assert!(stats.full);
     assert_eq!(stats.objects_visited, count + 1);

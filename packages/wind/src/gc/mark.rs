@@ -27,8 +27,6 @@ use super::code::ReachedCode;
 #[path = "filtered.rs"]
 mod filtered;
 pub(crate) use filtered::FilteredEdges;
-#[path = "mark_full.rs"]
-mod mark_full;
 
 const PLAIN_MASK: u64 = (0xFF << 16) | (FLAG_EXOTIC as u64) | (FLAG_TRACE as u64);
 const PLAIN_ORDINARY: u64 = (ObjectKind::Ordinary as u64) << 16;
@@ -303,8 +301,8 @@ pub(super) fn drain(heap: &mut Heap, work: &mut Work) {
             slot: &mut guard,
             caller: work,
         };
-        if restore.slot.full && heap.cells.len() >= mark_full::MIN_PREFETCH_GRANULES {
-            mark_full::drain_full_in(heap, restore.slot);
+        if restore.slot.full && heap.cells.len() >= MIN_PREFETCH_GRANULES {
+            drain_full_in(heap, restore.slot);
         } else {
             drain_in(heap, restore.slot);
         }
@@ -351,6 +349,16 @@ fn drain_after_batch(
 
 #[inline(always)]
 fn drain_in(heap: &mut Heap, work: &mut Work) {
+    drain_loop::<false>(heap, work);
+}
+
+#[inline(never)]
+fn drain_full_in(heap: &mut Heap, work: &mut Work) {
+    drain_loop::<true>(heap, work);
+}
+
+#[inline(always)]
+fn drain_loop<const FULL: bool>(heap: &mut Heap, work: &mut Work) {
     drain_prepare(work);
     loop {
         let (newly_old, visited, pending) = {
@@ -369,7 +377,7 @@ fn drain_in(heap: &mut Heap, work: &mut Work) {
             } = heap;
             let (str_clean, str_compound) = strings.mark_parts();
             let (elem_clean, elem_has_values, elem_slots) = elements.mark_parts();
-            drain_fast(
+            drain_fast::<FULL>(
                 cells.as_mut_slice(),
                 page_class.as_slice(),
                 marks.words_mut(),
@@ -600,45 +608,6 @@ fn mark_shared_owner_slow(marks: &mut [u64], gray: &mut Vec<u32>, owner: u32) {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[inline(always)]
-fn scan_array_fast(
-    marks: &mut [u64],
-    str_clean: &mut [u64],
-    str_compound: &[u64],
-    elem_clean: &mut [u64],
-    elem_has_values: &[u64],
-    elem_slots: &[Option<ElementsKind>],
-    work: &mut Work,
-    next: &mut u32,
-    elements_id: u32,
-) {
-    if elements_id == 0 {
-        return;
-    }
-    let Some(word) = elem_clean.get_mut((elements_id >> 6) as usize) else {
-        return;
-    };
-    let prev = *word;
-    let bit = 1u64 << (elements_id & 63);
-    if prev & bit != 0 {
-        return;
-    }
-    *word = prev | bit;
-    if elem_has_values.is_empty() || !bit_contains(elem_has_values, elements_id) {
-        return;
-    }
-    scan_elements_slots(
-        elem_slots,
-        elements_id,
-        marks,
-        str_clean,
-        str_compound,
-        work,
-        next,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
 #[cold]
 #[inline(never)]
 fn scan_overflow_cold(
@@ -717,9 +686,32 @@ fn scan_promise_fast(
     }
 }
 
+const BATCH_LEN: usize = 8;
+const MIN_BATCH_LEN: usize = 4;
+// Two MiB of cells overflows per-core L2 cache; smaller heaps stay on the unbatched drain.
+// Keeping small collections off prefetch_batch avoids call and copy overhead on L2 hits.
+const MIN_PREFETCH_GRANULES: usize = 2 * 1024 * 1024 / crate::heap::GRANULE_BYTES;
+
+// Tiny out-of-line burst with no register spills or data-dependent branches so all 8 objects'
+// header loads issue concurrently inside the CPU's reorder buffer.
+#[inline(never)]
+fn prefetch_batch(cells: &[[u64; 2]], batch: &[u32], last_proto: u32) -> (u64, u64) {
+    let expected = u64::from(last_proto) << 32;
+    let mut proto_diff = 0u64;
+    let mut and3 = u64::MAX;
+    for &raw in batch {
+        let index = raw as usize;
+        if let Some([first, second]) = cells.get(index..index + 2) {
+            proto_diff |= first[0] ^ expected;
+            and3 &= second[1];
+        }
+    }
+    (proto_diff >> 32, and3)
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn scan_marked_object(
+fn scan_marked_object<const FULL: bool>(
     cells: &mut [[u64; 2]],
     page_class: &[u8],
     marks: &mut [u64],
@@ -735,6 +727,7 @@ fn scan_marked_object(
     upval_lists: &UpvalSlab,
     work: &mut Work,
     raw: u32,
+    all_clean: bool,
     last_proto: &mut u32,
     last_array_proto: &mut u32,
     last_shared_owner: &mut u32,
@@ -749,7 +742,7 @@ fn scan_marked_object(
     };
     let word3 = second[1];
     debug_assert_ne!(((word3 >> 16) & 0xFF) as u8, ObjectKind::Free.as_u8());
-    if word3 & u64::from(FLAG_CLEAN) == 0 {
+    if !all_clean && word3 & u64::from(FLAG_CLEAN) == 0 {
         second[1] = word3 | u64::from(FLAG_CLEAN);
         *newly_old += 1;
     }
@@ -802,17 +795,27 @@ fn scan_marked_object(
             }
             return None;
         }
-        scan_array_fast(
-            marks,
-            str_clean,
-            str_compound,
-            elem_clean,
-            elem_has_values,
-            elem_slots,
-            work,
-            next,
-            word1 as u32,
-        );
+        let elements_id = word1 as u32;
+        if elements_id != 0
+            && let Some(word) = elem_clean.get_mut((elements_id >> 6) as usize)
+        {
+            let prev = *word;
+            let bit = 1u64 << (elements_id & 63);
+            if prev & bit == 0 {
+                *word = prev | bit;
+                if !elem_has_values.is_empty() && bit_contains(elem_has_values, elements_id) {
+                    scan_elements_slots(
+                        elem_slots,
+                        elements_id,
+                        marks,
+                        str_clean,
+                        str_compound,
+                        work,
+                        next,
+                    );
+                }
+            }
+        }
         return None;
     }
     if word1 == 0 && (word3 & PLAIN_MASK) == PLAIN_CLOSURE {
@@ -851,7 +854,7 @@ fn scan_marked_object(
         );
         return None;
     }
-    if word1 == 0 && (word3 & PLAIN_ARRAY_MASK) == PLAIN_GENERATOR {
+    if !FULL && word1 == 0 && (word3 & PLAIN_ARRAY_MASK) == PLAIN_GENERATOR {
         *visited += 1;
         filtered::scan_generator_fast(
             marks,
@@ -870,7 +873,7 @@ fn scan_marked_object(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn drain_fast(
+fn drain_fast<const FULL: bool>(
     cells: &mut [[u64; 2]],
     page_class: &[u8],
     marks: &mut [u64],
@@ -892,54 +895,82 @@ fn drain_fast(
     let mut last_array_proto = work.last[1];
     let mut last_shared_owner = 0u32;
     let mut has_waiting = work.has_waiting();
+    let mut batch = [0u32; BATCH_LEN];
     let mut next = 0u32;
     let mut pending = None;
-    loop {
-        let raw = if next != 0 {
-            let cur = next;
+    'drain: loop {
+        let mut k = 1;
+        let mut all_clean = false;
+        if FULL && work.gray.len() >= MIN_BATCH_LEN {
+            if next != 0 {
+                work.gray.push(next);
+                next = 0;
+            }
+            let len = work.gray.len();
+            k = len.min(BATCH_LEN);
+            let base = len - k;
+            batch[..k].copy_from_slice(&work.gray[base..len]);
+            work.gray.truncate(base);
+            let (_, and3) = prefetch_batch(cells, &batch[..k], last_proto);
+            all_clean = and3 & u64::from(FLAG_CLEAN) != 0;
+        } else if next != 0 {
+            batch[0] = next;
             next = 0;
-            cur
         } else if let Some(raw) = work.gray.pop() {
-            raw
+            batch[0] = raw;
         } else if let Some(value) = work.values.pop() {
             match pop_value_to_mark(cells, marks, str_clean, str_compound, value) {
-                PopOutcome::Object(raw) => raw,
+                PopOutcome::Object(raw) => batch[0] = raw,
                 PopOutcome::Continue => continue,
                 PopOutcome::Pending(item) => {
                     pending = Some(item);
-                    break;
+                    break 'drain;
                 }
             }
         } else {
             break;
-        };
-        let outcome = scan_marked_object(
-            cells,
-            page_class,
-            marks,
-            str_clean,
-            str_compound,
-            elem_clean,
-            elem_has_values,
-            elem_slots,
-            promises,
-            closures,
-            generators,
-            upvalues,
-            upval_lists,
-            work,
-            raw,
-            &mut last_proto,
-            &mut last_array_proto,
-            &mut last_shared_owner,
-            &mut has_waiting,
-            &mut newly_old,
-            &mut visited,
-            &mut next,
-        );
-        if let Some(item) = outcome {
-            pending = Some(item);
-            break;
+        }
+        for i in 0..k {
+            let outcome = scan_marked_object::<FULL>(
+                cells,
+                page_class,
+                marks,
+                str_clean,
+                str_compound,
+                elem_clean,
+                elem_has_values,
+                elem_slots,
+                promises,
+                closures,
+                generators,
+                upvalues,
+                upval_lists,
+                work,
+                batch[i],
+                all_clean,
+                &mut last_proto,
+                &mut last_array_proto,
+                &mut last_shared_owner,
+                &mut has_waiting,
+                &mut newly_old,
+                &mut visited,
+                &mut next,
+            );
+            if FULL && k > 1 && next != 0 {
+                work.gray.push(next);
+                next = 0;
+            }
+            if let Some(item) = outcome {
+                if next != 0 {
+                    work.gray.push(next);
+                    next = 0;
+                }
+                if k > 1 {
+                    work.gray.extend_from_slice(&batch[i + 1..k]);
+                }
+                pending = Some(item);
+                break 'drain;
+            }
         }
     }
     work.last[0] = last_proto;
