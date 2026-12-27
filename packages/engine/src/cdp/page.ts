@@ -4146,7 +4146,8 @@ const PUMP_TASKS_TIMEOUT_MS = 5_000;
 const GALE_HARVEST_TICKS = 120;
 const GALE_SETTLE_QUIET_TICKS = 5;
 const GALE_HOT_SWAP_CHUNK_BYTES = 1024 * 1024;
-const GALE_HOT_SWAP_MAX_MEM_BYTES = 92 * 1024 * 1024;
+// newPs runs in a separate isolate; the canary pumpTasks frame rolls back on an Edge restore OOM.
+const GALE_HOT_SWAP_MAX_MEM_BYTES = 136 * 1024 * 1024;
 const GALE_HOT_SWAP_RPC_TIMEOUT_MS = 15_000;
 const galeHarvestTicks = new WeakMap<TargetState, { generation: number; remaining: number }>();
 const galeHotSwappedGen = new WeakMap<TargetState, number>();
@@ -4242,7 +4243,11 @@ async function hotSwapGalePageScript(
       typeof meta.memBytes === "number" && Number.isFinite(meta.memBytes)
         ? Math.max(0, Math.floor(meta.memBytes))
         : 0;
-    if (memBytes <= 0 || memBytes > GALE_HOT_SWAP_MAX_MEM_BYTES) return;
+    if (memBytes <= 0) {
+      galeHotSwappedGen.delete(target);
+      return;
+    }
+    if (memBytes > GALE_HOT_SWAP_MAX_MEM_BYTES) return;
     if (
       ctx.browser.wsClosing ||
       target.navigateGeneration !== generation ||

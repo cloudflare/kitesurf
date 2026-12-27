@@ -22,7 +22,8 @@ use crate::shader::gale::{
     GALE_CUBE_DESC_BYTES, GALE_CUBE_FLAG_MIPMAPPED, GALE_CUBE_FLAG_VALID, GALE_CUBE_LEVEL_BYTES,
     GALE_CUBE_LEVEL_RGB565, GALE_LEVEL_RGB565_BIT, GALE_MAX_CUBE_LEVELS, GALE_MAX_CUBE_UNITS,
     GALE_MAX_TEX2D_UNITS, GALE_TEX2D_DESC_BYTES, GALE_TEX2D_FLAG_MIPMAPPED, GALE_TEX2D_FLAG_MIXED,
-    GALE_TEX2D_FLAG_RGB565, GALE_TEX2D_FLAG_U8, GALE_TEX2D_FLAG_X_REPEAT, GALE_TEX2D_FLAG_Y_REPEAT,
+    GALE_TEX2D_FLAG_NEAREST, GALE_TEX2D_FLAG_RGB565, GALE_TEX2D_FLAG_U8, GALE_TEX2D_FLAG_X_REPEAT,
+    GALE_TEX2D_FLAG_Y_FLIP, GALE_TEX2D_FLAG_Y_REPEAT,
 };
 use crate::shader::ir::CmpOp;
 use crate::shader::CompiledProgram;
@@ -1861,8 +1862,8 @@ const HF_T: u32 = 48;
 const HF_RX: u32 = 49;
 /// Reuses the `deriv_scale` parameter for `bw` once both axis scales are computed.
 const HF_BW: u32 = HU_DERIV;
-/// Per-format tap byte shift (1 for RGB565, 2 for U8), reusing `HL_WSHIFT` after the prefix.
-const HL_BYTE_SHIFT: u32 = HL_WSHIFT;
+/// Per-format tap byte shift (1 for RGB565, 2 for U8), after the f32 locals.
+const HL_BYTE_SHIFT: u32 = 50;
 const HV_A: u32 = 13;
 const HV_B: u32 = 14;
 const HV_RX: u32 = 15;
@@ -2053,6 +2054,15 @@ fn emit_extract_field(out: &mut Vec<u8>, src: u32, shift: u32, mask: u32, dst: u
     local_set(out, dst);
 }
 
+/// Extracts one packed channel field of `src` and scales it into `dst` as `f32x4`.
+fn emit_scaled_field(out: &mut Vec<u8>, src: u32, shift: u32, mask: u32, scale: f32, dst: u32) {
+    emit_extract_field(out, src, shift, mask, dst);
+    local_get(out, dst);
+    splat_f32_val(out, scale);
+    simd(out, F32X4_MUL);
+    local_set(out, dst);
+}
+
 /// Rewrites `dst` as `dst + (hi - dst) * w` through a relaxed fused multiply-add.
 fn emit_lerp_into(out: &mut Vec<u8>, dst: u32, hi: u32, w: u32) {
     local_get(out, hi);
@@ -2216,6 +2226,22 @@ fn emit_blend_u8(out: &mut Vec<u8>, ax: u32, ay: u32, dst: [u32; 4]) {
     }
 }
 
+/// Unpacks nearest RGB565 texel words in `HV_C00` into RGBA locals with alpha 1.
+fn emit_nearest_rgb565(out: &mut Vec<u8>, dst: [u32; 4]) {
+    for (ch, out_ch) in RGB565_PAIR_CHANNELS.iter().copied().zip(dst) {
+        emit_scaled_field(out, HV_C00, ch.lo_shift, ch.lo_mask, ch.scale, out_ch);
+    }
+    const_v128(out, 1.0);
+    local_set(out, dst[3]);
+}
+
+/// Unpacks nearest RGBA8 texel words in `HV_C00` into RGBA locals.
+fn emit_nearest_u8(out: &mut Vec<u8>, dst: [u32; 4]) {
+    for (ch, out_ch) in U8_CHANNELS.iter().copied().zip(dst) {
+        emit_scaled_field(out, HV_C00, ch.shift, ch.mask, ch.scale, out_ch);
+    }
+}
+
 /// Pushes the four RGBA output locals as the quad helper's `v128` results.
 fn push_quad_results(out: &mut Vec<u8>) {
     for dst in OUT_CHANNELS {
@@ -2245,11 +2271,22 @@ fn emit_sample2d_gather(
     out.push(END);
 }
 
-/// Emits the shared quad prefix: nearest-mip LOD, per-level format, tap coordinates and wrap.
-fn emit_sample2d_prefix() -> Vec<u8> {
+/// Emits the shared quad prefix: mip LOD, level descriptor and per-level format.
+fn emit_sample2d_mip_prefix() -> Vec<u8> {
     let mut out = Vec::new();
     i32_load_from(&mut out, HU_DESC, 2, 204);
     local_set(&mut out, HL_FLAGS);
+    // Flip `v` for top-down levels; squared gradients keep the mip LOD unchanged.
+    local_get(&mut out, HL_FLAGS);
+    i32_const(&mut out, GALE_TEX2D_FLAG_Y_FLIP);
+    out.push(I32_AND);
+    out.push(IF);
+    out.push(0x40);
+    splat_f32_val(&mut out, 1.0);
+    local_get(&mut out, HU_V);
+    simd(&mut out, F32X4_SUB);
+    local_set(&mut out, HU_V);
+    out.push(END);
     // Mip LOD: bw/bh are level-0 dimensions scaled by the coarse derivative factor.
     local_get(&mut out, HL_FLAGS);
     i32_const(&mut out, GALE_TEX2D_FLAG_MIPMAPPED);
@@ -2362,65 +2399,76 @@ fn emit_sample2d_prefix() -> Vec<u8> {
     i32_const(&mut out, 31);
     out.push(I32_AND);
     local_set(&mut out, HL_WSHIFT);
+    // Tap byte shift: 1 for RGB565, 2 for U8, derived from the per-level format bit.
+    local_get(&mut out, HL_IS565);
+    out.push(I32_EQZ);
+    i32_const(&mut out, 1);
+    out.push(I32_ADD);
+    local_set(&mut out, HL_BYTE_SHIFT);
+    out
+}
+
+/// Emits the linear POT tap prefix: bilinear coordinates, wraps and indices.
+fn emit_sample2d_linear_prefix(out: &mut Vec<u8>) {
     // fx = u * (w_mask + 1) - 0.5, fy = v * (h_mask + 1) - 0.5.
-    local_get(&mut out, HU_U);
-    local_get(&mut out, HL_WMASK);
-    i32_const(&mut out, 1);
+    local_get(out, HU_U);
+    local_get(out, HL_WMASK);
+    i32_const(out, 1);
     out.push(I32_ADD);
     out.push(F32_CONVERT_I32_S);
-    simd(&mut out, F32X4_SPLAT);
-    splat_f32_val(&mut out, -0.5);
-    simd(&mut out, F32X4_RELAXED_MADD);
-    local_set(&mut out, HV_FX);
-    local_get(&mut out, HU_V);
-    local_get(&mut out, HL_HMASK);
-    i32_const(&mut out, 1);
+    simd(out, F32X4_SPLAT);
+    splat_f32_val(out, -0.5);
+    simd(out, F32X4_RELAXED_MADD);
+    local_set(out, HV_FX);
+    local_get(out, HU_V);
+    local_get(out, HL_HMASK);
+    i32_const(out, 1);
     out.push(I32_ADD);
     out.push(F32_CONVERT_I32_S);
-    simd(&mut out, F32X4_SPLAT);
-    splat_f32_val(&mut out, -0.5);
-    simd(&mut out, F32X4_RELAXED_MADD);
-    local_set(&mut out, HV_FY);
-    local_get(&mut out, HV_FX);
-    simd(&mut out, F32X4_FLOOR);
-    local_set(&mut out, HV_FLX);
-    local_get(&mut out, HV_FX);
-    local_get(&mut out, HV_FLX);
-    simd(&mut out, F32X4_SUB);
-    local_set(&mut out, HV_AX);
-    local_get(&mut out, HV_FY);
-    simd(&mut out, F32X4_FLOOR);
-    local_set(&mut out, HV_FLY);
-    local_get(&mut out, HV_FY);
-    local_get(&mut out, HV_FLY);
-    simd(&mut out, F32X4_SUB);
-    local_set(&mut out, HV_AY);
-    local_get(&mut out, HV_FLX);
-    simd(&mut out, I32X4_TRUNC_SAT_F32X4_S);
-    local_set(&mut out, HV_X0);
-    local_get(&mut out, HV_X0);
-    splat_i32(&mut out, 1);
-    simd(&mut out, I32X4_ADD);
-    local_set(&mut out, HV_X1);
-    local_get(&mut out, HV_FLY);
-    simd(&mut out, I32X4_TRUNC_SAT_F32X4_S);
-    local_set(&mut out, HV_Y0);
-    local_get(&mut out, HV_Y0);
-    splat_i32(&mut out, 1);
-    simd(&mut out, I32X4_ADD);
-    local_set(&mut out, HV_Y1);
-    local_get(&mut out, HL_WMASK);
-    simd(&mut out, I32X4_SPLAT);
-    local_set(&mut out, HV_WM);
-    local_get(&mut out, HL_HMASK);
-    simd(&mut out, I32X4_SPLAT);
-    local_set(&mut out, HV_HM);
+    simd(out, F32X4_SPLAT);
+    splat_f32_val(out, -0.5);
+    simd(out, F32X4_RELAXED_MADD);
+    local_set(out, HV_FY);
+    local_get(out, HV_FX);
+    simd(out, F32X4_FLOOR);
+    local_set(out, HV_FLX);
+    local_get(out, HV_FX);
+    local_get(out, HV_FLX);
+    simd(out, F32X4_SUB);
+    local_set(out, HV_AX);
+    local_get(out, HV_FY);
+    simd(out, F32X4_FLOOR);
+    local_set(out, HV_FLY);
+    local_get(out, HV_FY);
+    local_get(out, HV_FLY);
+    simd(out, F32X4_SUB);
+    local_set(out, HV_AY);
+    local_get(out, HV_FLX);
+    simd(out, I32X4_TRUNC_SAT_F32X4_S);
+    local_set(out, HV_X0);
+    local_get(out, HV_X0);
+    splat_i32(out, 1);
+    simd(out, I32X4_ADD);
+    local_set(out, HV_X1);
+    local_get(out, HV_FLY);
+    simd(out, I32X4_TRUNC_SAT_F32X4_S);
+    local_set(out, HV_Y0);
+    local_get(out, HV_Y0);
+    splat_i32(out, 1);
+    simd(out, I32X4_ADD);
+    local_set(out, HV_Y1);
+    local_get(out, HL_WMASK);
+    simd(out, I32X4_SPLAT);
+    local_set(out, HV_WM);
+    local_get(out, HL_HMASK);
+    simd(out, I32X4_SPLAT);
+    local_set(out, HV_HM);
     // Repeat axes mask; clamp axes min/max into `[0, mask]`.
     let both_repeat = GALE_TEX2D_FLAG_X_REPEAT | GALE_TEX2D_FLAG_Y_REPEAT;
-    local_get(&mut out, HL_FLAGS);
-    i32_const(&mut out, both_repeat);
+    local_get(out, HL_FLAGS);
+    i32_const(out, both_repeat);
     out.push(I32_AND);
-    i32_const(&mut out, both_repeat);
+    i32_const(out, both_repeat);
     out.push(I32_EQ);
     out.push(IF);
     out.push(0x40);
@@ -2430,56 +2478,120 @@ fn emit_sample2d_prefix() -> Vec<u8> {
         (HV_Y0, HV_HM),
         (HV_Y1, HV_HM),
     ] {
-        local_get(&mut out, taps);
-        local_get(&mut out, bound);
-        simd(&mut out, V128_AND);
-        local_set(&mut out, taps);
+        local_get(out, taps);
+        local_get(out, bound);
+        simd(out, V128_AND);
+        local_set(out, taps);
     }
     out.push(ELSE);
-    emit_axis_wrap(&mut out, HV_X0, HV_X1, HV_WM, GALE_TEX2D_FLAG_X_REPEAT);
-    emit_axis_wrap(&mut out, HV_Y0, HV_Y1, HV_HM, GALE_TEX2D_FLAG_Y_REPEAT);
+    emit_axis_wrap(out, HV_X0, HV_X1, HV_WM, GALE_TEX2D_FLAG_X_REPEAT);
+    emit_axis_wrap(out, HV_Y0, HV_Y1, HV_HM, GALE_TEX2D_FLAG_Y_REPEAT);
     out.push(END);
     // Horizontal pairs are adjacent in memory iff `x1 == x0 + 1` after both wraps.
-    local_get(&mut out, HV_X1);
-    local_get(&mut out, HV_X0);
-    splat_i32(&mut out, 1);
-    simd(&mut out, I32X4_ADD);
-    simd(&mut out, I32X4_EQ);
-    simd(&mut out, I32X4_ALL_TRUE);
-    local_set(&mut out, HL_ADJ);
+    local_get(out, HV_X1);
+    local_get(out, HV_X0);
+    splat_i32(out, 1);
+    simd(out, I32X4_ADD);
+    simd(out, I32X4_EQ);
+    simd(out, I32X4_ALL_TRUE);
+    local_set(out, HL_ADJ);
     // Both x taps share each row offset: shift y0 and y1 by w_shift once.
     for y in [HV_Y0, HV_Y1] {
-        local_get(&mut out, y);
-        local_get(&mut out, HL_WSHIFT);
-        simd(&mut out, I32X4_SHL);
-        local_set(&mut out, y);
+        local_get(out, y);
+        local_get(out, HL_WSHIFT);
+        simd(out, I32X4_SHL);
+        local_set(out, y);
     }
-    emit_tap_index(&mut out, HV_Y0, HV_X0, HV_ADDR0);
-    emit_tap_index(&mut out, HV_Y0, HV_X1, HV_ADDR1);
-    emit_tap_index(&mut out, HV_Y1, HV_X0, HV_ADDR2);
-    emit_tap_index(&mut out, HV_Y1, HV_X1, HV_ADDR3);
-    out
+    emit_tap_index(out, HV_Y0, HV_X0, HV_ADDR0);
+    emit_tap_index(out, HV_Y0, HV_X1, HV_ADDR1);
+    emit_tap_index(out, HV_Y1, HV_X0, HV_ADDR2);
+    emit_tap_index(out, HV_Y1, HV_X1, HV_ADDR3);
 }
 
-/// Emits the unified `sample2d_pot_quad` helper body: one linear POT quad sample whose
-/// per-level format bit selects U8 or RGB565 float blending.
+/// Emits repeat/clamp wrap for one nearest tap vector, selected by `flags & flag`.
+fn emit_nearest_axis_wrap(out: &mut Vec<u8>, tap: u32, bound: u32, flag: u32) {
+    local_get(out, HL_FLAGS);
+    i32_const(out, flag);
+    out.push(I32_AND);
+    out.push(IF);
+    out.push(0x40);
+    local_get(out, tap);
+    local_get(out, bound);
+    simd(out, V128_AND);
+    local_set(out, tap);
+    out.push(ELSE);
+    local_get(out, tap);
+    splat_i32(out, 0);
+    simd(out, I32X4_MAX_S);
+    local_get(out, bound);
+    simd(out, I32X4_MIN_S);
+    local_set(out, tap);
+    out.push(END);
+}
+
+/// Emits the nearest POT tap prefix: `floor(uv * size)` truncated, wrapped and addressed.
+fn emit_sample2d_nearest_prefix(out: &mut Vec<u8>) {
+    for (coord, mask, tap, bound, flag) in [
+        (HU_U, HL_WMASK, HV_X0, HV_WM, GALE_TEX2D_FLAG_X_REPEAT),
+        (HU_V, HL_HMASK, HV_Y0, HV_HM, GALE_TEX2D_FLAG_Y_REPEAT),
+    ] {
+        local_get(out, coord);
+        local_get(out, mask);
+        i32_const(out, 1);
+        out.push(I32_ADD);
+        out.push(F32_CONVERT_I32_S);
+        simd(out, F32X4_SPLAT);
+        simd(out, F32X4_MUL);
+        simd(out, F32X4_FLOOR);
+        simd(out, I32X4_TRUNC_SAT_F32X4_S);
+        local_set(out, tap);
+        local_get(out, mask);
+        simd(out, I32X4_SPLAT);
+        local_set(out, bound);
+        emit_nearest_axis_wrap(out, tap, bound, flag);
+    }
+    // Shift the row index once, then combine with x and scale to a byte address.
+    local_get(out, HV_Y0);
+    local_get(out, HL_WSHIFT);
+    simd(out, I32X4_SHL);
+    local_set(out, HV_Y0);
+    emit_tap_index(out, HV_Y0, HV_X0, HV_ADDR0);
+    emit_tap_addr_from_index(out, HV_ADDR0, HL_PIXELS, HL_BYTE_SHIFT);
+}
+
+/// Emits the unified `sample2d_pot_quad` helper body: one POT quad sample selecting the
+/// nearest or bilinear path and, per level, U8 or RGB565 unpacking.
 fn emit_sample2d_pot_body() -> Vec<u8> {
     let mut out = Vec::new();
-    leb_u32(&mut out, 3);
-    // Nine i32 locals keep the shared v128 `HV_*` indices at 13, as in `sample_cube_quad`.
+    leb_u32(&mut out, 4);
+    // Nine i32 locals keep the shared v128 `HV_*` indices at 13 as in `sample_cube_quad`;
+    // the byte-shift i32 local follows the f32 block at index 50.
     leb_u32(&mut out, 9);
     out.push(I32_TYPE);
     leb_u32(&mut out, 32);
     out.push(V128_TYPE);
     leb_u32(&mut out, 5);
     out.push(F32_TYPE);
-    out.extend_from_slice(&emit_sample2d_prefix());
-    // Tap byte shift: 1 for RGB565, 2 for U8, derived from the per-level format bit.
+    leb_u32(&mut out, 1);
+    out.push(I32_TYPE);
+    out.extend_from_slice(&emit_sample2d_mip_prefix());
+    local_get(&mut out, HL_FLAGS);
+    i32_const(&mut out, GALE_TEX2D_FLAG_NEAREST);
+    out.push(I32_AND);
+    out.push(IF);
+    out.push(0x40);
+    emit_sample2d_nearest_prefix(&mut out);
     local_get(&mut out, HL_IS565);
-    out.push(I32_EQZ);
-    i32_const(&mut out, 1);
-    out.push(I32_ADD);
-    local_set(&mut out, HL_BYTE_SHIFT);
+    out.push(IF);
+    out.push(0x40);
+    emit_gather(&mut out, HV_ADDR0, HV_C00, I32_LOAD16_U, 1);
+    emit_nearest_rgb565(&mut out, OUT_CHANNELS);
+    out.push(ELSE);
+    emit_gather(&mut out, HV_ADDR0, HV_C00, I32_LOAD, 0);
+    emit_nearest_u8(&mut out, OUT_CHANNELS);
+    out.push(END);
+    out.push(ELSE);
+    emit_sample2d_linear_prefix(&mut out);
     // Left-column tap addresses are shared by the pair hot path and the seam gather.
     emit_tap_addr_from_index(&mut out, HV_ADDR0, HL_PIXELS, HL_BYTE_SHIFT);
     emit_tap_addr_from_index(&mut out, HV_ADDR2, HL_PIXELS, HL_BYTE_SHIFT);
@@ -2497,6 +2609,7 @@ fn emit_sample2d_pot_body() -> Vec<u8> {
     out.push(ELSE);
     emit_sample2d_gather(&mut out, I32_LOAD, 0, emit_gather_u8_pairs, None);
     emit_blend_u8(&mut out, HV_AX, HV_AY, OUT_CHANNELS);
+    out.push(END);
     out.push(END);
     push_quad_results(&mut out);
     out.push(END);
@@ -3748,5 +3861,103 @@ void main() {
                 tape.num_temps()
             );
         }
+    }
+
+    fn flag_branch_prefix(flag: u32) -> Vec<u8> {
+        let mut p = Vec::new();
+        local_get(&mut p, HL_FLAGS);
+        i32_const(&mut p, flag);
+        p.push(I32_AND);
+        p.push(IF);
+        p.push(0x40);
+        p
+    }
+
+    fn nearest_tap_prefix(coord: u32, mask: u32, tap: u32, bound: u32, flag: u32) -> Vec<u8> {
+        let mut p = Vec::new();
+        local_get(&mut p, coord);
+        local_get(&mut p, mask);
+        i32_const(&mut p, 1);
+        p.push(I32_ADD);
+        p.push(F32_CONVERT_I32_S);
+        simd(&mut p, F32X4_SPLAT);
+        simd(&mut p, F32X4_MUL);
+        simd(&mut p, F32X4_FLOOR);
+        simd(&mut p, I32X4_TRUNC_SAT_F32X4_S);
+        local_set(&mut p, tap);
+        local_get(&mut p, mask);
+        simd(&mut p, I32X4_SPLAT);
+        local_set(&mut p, bound);
+        local_get(&mut p, HL_FLAGS);
+        i32_const(&mut p, flag);
+        p.push(I32_AND);
+        p.push(IF);
+        p.push(0x40);
+        local_get(&mut p, tap);
+        local_get(&mut p, bound);
+        simd(&mut p, V128_AND);
+        local_set(&mut p, tap);
+        p.push(ELSE);
+        local_get(&mut p, tap);
+        splat_i32(&mut p, 0);
+        simd(&mut p, I32X4_MAX_S);
+        local_get(&mut p, bound);
+        simd(&mut p, I32X4_MIN_S);
+        local_set(&mut p, tap);
+        p.push(END);
+        p
+    }
+
+    #[test]
+    fn sample2d_helper_emits_nearest_and_y_flip_paths() {
+        let body = emit_sample2d_pot_body();
+        let mut flip = flag_branch_prefix(GALE_TEX2D_FLAG_Y_FLIP);
+        splat_f32_val(&mut flip, 1.0);
+        local_get(&mut flip, HU_V);
+        simd(&mut flip, F32X4_SUB);
+        local_set(&mut flip, HU_V);
+        flip.push(END);
+        assert!(
+            contains(&body, &flip),
+            "y flip rewrites v in the shared prefix"
+        );
+        assert!(
+            contains(&body, &flag_branch_prefix(GALE_TEX2D_FLAG_NEAREST)),
+            "nearest branch guards on the flag"
+        );
+        for (coord, mask, tap, bound, flag) in [
+            (HU_U, HL_WMASK, HV_X0, HV_WM, GALE_TEX2D_FLAG_X_REPEAT),
+            (HU_V, HL_HMASK, HV_Y0, HV_HM, GALE_TEX2D_FLAG_Y_REPEAT),
+        ] {
+            assert!(
+                contains(&body, &nearest_tap_prefix(coord, mask, tap, bound, flag)),
+                "nearest tap prefix for coord {coord}"
+            );
+        }
+        for (load, align) in [(I32_LOAD16_U, 1), (I32_LOAD, 0)] {
+            let mut gather = Vec::new();
+            emit_gather(&mut gather, HV_ADDR0, HV_C00, load, align);
+            assert!(
+                contains(&body, &gather),
+                "nearest gathers one texel per lane"
+            );
+        }
+    }
+
+    #[test]
+    fn textured_module_embeds_nearest_and_y_flip_branches() {
+        let prog = compile(VS_UV, FS_SAMPLE);
+        let emitted = emit_frag_wasm(&prog).expect("textured tape emits wasm");
+        assert_eq!(&emitted.wasm_bytes[..4], b"\0asm");
+        assert!(contains(
+            &emitted.wasm_bytes,
+            &flag_branch_prefix(GALE_TEX2D_FLAG_Y_FLIP)
+        ));
+        assert!(contains(
+            &emitted.wasm_bytes,
+            &flag_branch_prefix(GALE_TEX2D_FLAG_NEAREST)
+        ));
+        let again = emit_frag_wasm(&prog).expect("second emit succeeds");
+        assert_eq!(again.wasm_bytes, emitted.wasm_bytes);
     }
 }

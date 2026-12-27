@@ -6,8 +6,9 @@ use super::*;
 use crate::shader::gale::{
     GALE_CUBE_FLAG_MIPMAPPED, GALE_CUBE_FLAG_VALID, GALE_CUBE_LEVEL_RGB565, GALE_LEVEL_RGB565_BIT,
     GALE_MAX_CUBE_LEVELS, GALE_MAX_MIP_LEVELS, GALE_TEX2D_FLAG_MIPMAPPED, GALE_TEX2D_FLAG_MIXED,
-    GALE_TEX2D_FLAG_RGB565, GALE_TEX2D_FLAG_U8, GALE_TEX2D_FLAG_X_REPEAT, GALE_TEX2D_FLAG_Y_REPEAT,
-    GaleCubeDesc, GaleCubeLevelDesc, GaleMipLevelDesc, GaleTex2DDesc,
+    GALE_TEX2D_FLAG_NEAREST, GALE_TEX2D_FLAG_RGB565, GALE_TEX2D_FLAG_U8, GALE_TEX2D_FLAG_X_REPEAT,
+    GALE_TEX2D_FLAG_Y_FLIP, GALE_TEX2D_FLAG_Y_REPEAT, GaleCubeDesc, GaleCubeLevelDesc,
+    GaleMipLevelDesc, GaleTex2DDesc,
 };
 use crate::shader::ir::FastShadowUnit;
 
@@ -448,9 +449,12 @@ impl TextureSampler for BoundSamplers<'_> {
 
     fn gale_tex2d_desc(&self, sampler: u8) -> Option<GaleTex2DDesc> {
         let (tex, state) = self.get(sampler)?;
+        let linear =
+            state.min_filter == FilterMode::Linear && state.mag_filter == FilterMode::Linear;
+        let nearest =
+            state.min_filter == FilterMode::Nearest && state.mag_filter == FilterMode::Nearest;
         let supported = tex.target == TextureTarget::Tex2D
-            && state.min_filter == FilterMode::Linear
-            && state.mag_filter == FilterMode::Linear
+            && (linear || nearest)
             && matches!(
                 state.mip_filter,
                 MipFilterMode::None | MipFilterMode::Nearest
@@ -467,6 +471,7 @@ impl TextureSampler for BoundSamplers<'_> {
         if base_w == 0 || base_h == 0 || !base_w.is_power_of_two() || !base_h.is_power_of_two() {
             return None;
         }
+        let y_flipped = levels.first()?.y_flipped();
         let mipmapped = state.mip_filter == MipFilterMode::Nearest && levels.len() > 1;
         let count = if mipmapped {
             levels.len().min(GALE_MAX_MIP_LEVELS)
@@ -474,6 +479,12 @@ impl TextureSampler for BoundSamplers<'_> {
             1
         };
         let mut flags = 0u32;
+        if nearest {
+            flags |= GALE_TEX2D_FLAG_NEAREST;
+        }
+        if y_flipped {
+            flags |= GALE_TEX2D_FLAG_Y_FLIP;
+        }
         if state.wrap_s == WrapMode::Repeat {
             flags |= GALE_TEX2D_FLAG_X_REPEAT;
         }
@@ -493,7 +504,7 @@ impl TextureSampler for BoundSamplers<'_> {
         let mut fmt_flag: Option<u32> = None;
         for (level, slot) in levels.iter().take(count).zip(desc.levels.iter_mut()) {
             if level.is_srgb()
-                || level.y_flipped()
+                || level.y_flipped() != y_flipped
                 || level.format.is_u8_integer()
                 || !level.width.is_power_of_two()
                 || !level.height.is_power_of_two()
@@ -1075,5 +1086,217 @@ mod tests {
             .map(f32::to_bits),
             [0.25f32, 0.5, 0.75, 1.0].map(f32::to_bits)
         );
+    }
+
+    fn gale_2d_texture(levels: &[(u32, u32, bool)], rgb565: bool) -> Texture {
+        let mut tex = Texture::new(TextureTarget::Tex2D);
+        for &(w, h, flipped) in levels {
+            let count = (w as usize) * (h as usize);
+            let data = if rgb565 {
+                TexelData::Rgb565(vec![0x7C1F; count])
+            } else {
+                TexelData::U8(vec![0x80; count * 4])
+            };
+            let format = if rgb565 {
+                TexFormat::Rgb8
+            } else {
+                TexFormat::Rgba8
+            };
+            let mut level = MipLevel::new(w, h, 1, format, data);
+            level.set_y_flipped(flipped);
+            tex.faces[0].push(level);
+        }
+        tex
+    }
+
+    fn gale_state(
+        min_filter: FilterMode,
+        mip_filter: MipFilterMode,
+        mag_filter: FilterMode,
+        wrap_s: WrapMode,
+        wrap_t: WrapMode,
+    ) -> SamplerState {
+        SamplerState {
+            min_filter,
+            mip_filter,
+            mag_filter,
+            wrap_s,
+            wrap_t,
+            ..SamplerState::default()
+        }
+    }
+
+    fn gale_desc(tex: &Texture, state: SamplerState) -> Option<GaleTex2DDesc> {
+        let mut bound = BoundSamplers::new();
+        assert!(bound.bind(0, tex, state));
+        bound.gale_tex2d_desc(0)
+    }
+
+    /// Nearest and linear POT U8/RGB565 units describe inline across wraps and mip chains.
+    #[test]
+    fn gale_tex2d_desc_accepts_nearest_linear_u8_and_rgb565() {
+        let wraps = [
+            (WrapMode::Repeat, WrapMode::Repeat),
+            (WrapMode::ClampToEdge, WrapMode::ClampToEdge),
+            (WrapMode::Repeat, WrapMode::ClampToEdge),
+            (WrapMode::ClampToEdge, WrapMode::Repeat),
+        ];
+        for rgb565 in [false, true] {
+            let fmt_flags = if rgb565 {
+                GALE_TEX2D_FLAG_RGB565
+            } else {
+                GALE_TEX2D_FLAG_U8
+            };
+            let type_bit = if rgb565 { GALE_LEVEL_RGB565_BIT } else { 0 };
+            for (wrap_s, wrap_t) in wraps {
+                let wrap_flags = u32::from(wrap_s == WrapMode::Repeat) * GALE_TEX2D_FLAG_X_REPEAT
+                    + u32::from(wrap_t == WrapMode::Repeat) * GALE_TEX2D_FLAG_Y_REPEAT;
+                for (min, mip) in [
+                    (FilterMode::Nearest, MipFilterMode::None),
+                    (FilterMode::Nearest, MipFilterMode::Nearest),
+                    (FilterMode::Linear, MipFilterMode::None),
+                    (FilterMode::Linear, MipFilterMode::Nearest),
+                ] {
+                    let tex = gale_2d_texture(&[(16, 16, false)], rgb565);
+                    let state = gale_state(min, mip, min, wrap_s, wrap_t);
+                    let desc = gale_desc(&tex, state).expect("POT level describes inline");
+                    let nearest = u32::from(min == FilterMode::Nearest) * GALE_TEX2D_FLAG_NEAREST;
+                    let want = fmt_flags | wrap_flags | nearest;
+                    assert_eq!(
+                        desc.flags, want,
+                        "single rgb565={rgb565} min={min:?} wrap=({wrap_s:?},{wrap_t:?})"
+                    );
+                    assert_eq!((desc.base_w, desc.base_h), (16.0, 16.0));
+                    assert_eq!(desc.max_level, 0);
+                    assert_eq!(desc.levels[0].w_mask, 15);
+                    assert_eq!(desc.levels[0].h_mask, 15);
+                    assert_eq!(desc.levels[0].w_shift, 4 | type_bit);
+                }
+                for min in [FilterMode::Nearest, FilterMode::Linear] {
+                    let levels = [(16, 16, false), (8, 8, false), (4, 4, false)];
+                    let tex = gale_2d_texture(&levels, rgb565);
+                    let state = gale_state(min, MipFilterMode::Nearest, min, wrap_s, wrap_t);
+                    let desc = gale_desc(&tex, state).expect("POT mip chain describes inline");
+                    let nearest = u32::from(min == FilterMode::Nearest) * GALE_TEX2D_FLAG_NEAREST;
+                    let want = fmt_flags | wrap_flags | nearest | GALE_TEX2D_FLAG_MIPMAPPED;
+                    assert_eq!(
+                        desc.flags, want,
+                        "mip rgb565={rgb565} min={min:?} wrap=({wrap_s:?},{wrap_t:?})"
+                    );
+                    assert_eq!(desc.max_level, 2);
+                    assert_eq!(desc.levels[1].w_mask, 7);
+                    assert_eq!(desc.levels[1].h_mask, 7);
+                    assert_eq!(desc.levels[2].w_shift, 2 | type_bit);
+                }
+            }
+        }
+    }
+
+    /// `GL_NEAREST` and `GL_NEAREST_MIPMAP_NEAREST` enter the inline nearest path.
+    #[test]
+    fn gale_tex2d_desc_accepts_gl_nearest_enum_filters() {
+        let tex = gale_2d_texture(&[(16, 16, false), (8, 8, false)], false);
+        let mut state = SamplerState::default();
+        assert!(state.set_min_gl(0x2600));
+        assert!(state.set_mag_gl(0x2600));
+        let desc = gale_desc(&tex, state).expect("GL_NEAREST inlines");
+        assert_ne!(desc.flags & GALE_TEX2D_FLAG_NEAREST, 0);
+        assert_eq!(desc.max_level, 0);
+        assert!(state.set_min_gl(0x2700));
+        let desc = gale_desc(&tex, state).expect("GL_NEAREST_MIPMAP_NEAREST inlines");
+        assert_ne!(desc.flags & GALE_TEX2D_FLAG_NEAREST, 0);
+        assert_ne!(desc.flags & GALE_TEX2D_FLAG_MIPMAPPED, 0);
+        assert_eq!(desc.max_level, 1);
+    }
+
+    /// Mixed filters, linear mip blending, mirror wrap, NPOT, sRGB and integer all fall back.
+    #[test]
+    fn gale_tex2d_desc_rejects_unsupported_sampler_states() {
+        let tex = gale_2d_texture(&[(16, 16, false)], false);
+        let nearest = gale_state(
+            FilterMode::Nearest,
+            MipFilterMode::None,
+            FilterMode::Nearest,
+            WrapMode::Repeat,
+            WrapMode::Repeat,
+        );
+        assert!(gale_desc(&tex, nearest).is_some());
+        let mixed_mag = SamplerState {
+            mag_filter: FilterMode::Linear,
+            ..nearest
+        };
+        assert!(gale_desc(&tex, mixed_mag).is_none());
+        let mixed_mip = SamplerState {
+            mip_filter: MipFilterMode::Linear,
+            ..nearest
+        };
+        assert!(gale_desc(&tex, mixed_mip).is_none());
+        let mirror = SamplerState {
+            wrap_s: WrapMode::MirroredRepeat,
+            ..nearest
+        };
+        assert!(gale_desc(&tex, mirror).is_none());
+        let npot = gale_2d_texture(&[(12, 16, false)], false);
+        assert!(gale_desc(&npot, nearest).is_none());
+        let mut srgb = gale_2d_texture(&[(16, 16, false)], false);
+        srgb.faces[0][0].format = TexFormat::Srgb8Alpha8;
+        assert!(gale_desc(&srgb, nearest).is_none());
+        let mut integer = gale_2d_texture(&[(16, 16, false)], false);
+        integer.faces[0][0].format = TexFormat::Rgba8Ui;
+        assert!(gale_desc(&integer, nearest).is_none());
+    }
+
+    /// Uniformly top-down chains set `Y_FLIP`; mixed orientations fall back.
+    #[test]
+    fn gale_tex2d_desc_sets_y_flip_when_all_described_levels_agree() {
+        for rgb565 in [false, true] {
+            let fmt_flags = if rgb565 {
+                GALE_TEX2D_FLAG_RGB565
+            } else {
+                GALE_TEX2D_FLAG_U8
+            };
+            for min in [FilterMode::Nearest, FilterMode::Linear] {
+                let nearest = u32::from(min == FilterMode::Nearest) * GALE_TEX2D_FLAG_NEAREST;
+                let chain = [(16, 16, true), (8, 8, true), (4, 4, true)];
+                let tex = gale_2d_texture(&chain, rgb565);
+                let state = gale_state(
+                    min,
+                    MipFilterMode::Nearest,
+                    min,
+                    WrapMode::Repeat,
+                    WrapMode::ClampToEdge,
+                );
+                let desc = gale_desc(&tex, state).expect("uniform top-down chain inlines");
+                let want = fmt_flags
+                    | nearest
+                    | GALE_TEX2D_FLAG_Y_FLIP
+                    | GALE_TEX2D_FLAG_MIPMAPPED
+                    | GALE_TEX2D_FLAG_X_REPEAT;
+                assert_eq!(desc.flags, want, "flipped rgb565={rgb565} min={min:?}");
+                assert_eq!(desc.max_level, 2);
+
+                let single = gale_2d_texture(&[(16, 16, true)], rgb565);
+                let one_state = gale_state(
+                    min,
+                    MipFilterMode::None,
+                    min,
+                    WrapMode::Repeat,
+                    WrapMode::ClampToEdge,
+                );
+                let desc = gale_desc(&single, one_state).expect("single top-down level inlines");
+                assert_ne!(desc.flags & GALE_TEX2D_FLAG_Y_FLIP, 0);
+                assert_eq!(desc.max_level, 0);
+
+                let mixed = gale_2d_texture(&[(16, 16, true), (8, 8, false)], rgb565);
+                assert!(
+                    gale_desc(&mixed, state).is_none(),
+                    "mixed orientation falls back rgb565={rgb565} min={min:?}"
+                );
+                // A non-mipmapped window describes only the base level's orientation.
+                let base = gale_desc(&mixed, one_state).expect("base-only window inlines");
+                assert_ne!(base.flags & GALE_TEX2D_FLAG_Y_FLIP, 0);
+                assert_eq!(base.max_level, 0);
+            }
+        }
     }
 }

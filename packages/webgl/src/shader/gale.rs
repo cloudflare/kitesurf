@@ -69,6 +69,12 @@ pub const GALE_TEX2D_FLAG_RGB565: u32 = 16;
 /// [`GALE_LEVEL_RGB565_BIT`].
 pub const GALE_TEX2D_FLAG_MIXED: u32 = 32;
 
+/// [`GaleTex2DDesc::flags`] bit: nearest-texel filtering (otherwise bilinear).
+pub const GALE_TEX2D_FLAG_NEAREST: u32 = 64;
+
+/// [`GaleTex2DDesc::flags`] bit: texture rows are stored top-down (`UNPACK_FLIP_Y_WEBGL`).
+pub const GALE_TEX2D_FLAG_Y_FLIP: u32 = 128;
+
 /// [`GaleMipLevelDesc::w_shift`] bit: the level stores two-byte `TexelData::Rgb565` words;
 /// clear means four-byte `TexelData::U8` texels. The shift is `w_shift & 31`.
 pub const GALE_LEVEL_RGB565_BIT: u32 = 0x8000_0000;
@@ -83,8 +89,8 @@ pub struct GaleMipLevelDesc {
     pub w_shift: u32,
 }
 
-/// Inline 2D texture descriptor read through `CTX_OFF_TEX2D_DESCS_PTR`, carrying only
-/// linear POT U8 or RGB565 levels; any other sampler keeps the cross-module host call.
+/// Inline 2D texture descriptor read through `CTX_OFF_TEX2D_DESCS_PTR`, carrying POT U8 or
+/// RGB565 levels with linear or nearest filtering; any other sampler keeps the host call.
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
 pub struct GaleTex2DDesc {
