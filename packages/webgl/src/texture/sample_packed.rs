@@ -10,6 +10,24 @@ pub(super) trait PackedTexel: Copy {
     fn load_rgba8(&self, index: usize) -> u32;
 }
 
+/// A packed payload resolved to a value: the cold kernels dispatch on it, not on `T`.
+#[derive(Clone, Copy)]
+pub(super) enum PackedSrc<'a> {
+    Rgb8(&'a [u8]),
+    Rgb565(&'a [u16]),
+}
+
+impl PackedSrc<'_> {
+    /// One texel as the `[r, g, b, 255]` little-endian word the RGBA8 kernels blend.
+    #[inline(always)]
+    fn load_rgba8(&self, index: usize) -> u32 {
+        match *self {
+            Self::Rgb8(bytes) => Rgb8Slice(bytes).load_rgba8(index),
+            Self::Rgb565(words) => Rgb565Slice(words).load_rgba8(index),
+        }
+    }
+}
+
 /// `Rgb8` payload: three bytes per texel plus the trailing pad byte `pack_decoded` keeps.
 #[derive(Clone, Copy)]
 pub(super) struct Rgb8Slice<'a>(pub(super) &'a [u8]);
@@ -42,14 +60,14 @@ impl PackedTexel for Rgb565Slice<'_> {
 
 /// Reads one packed texel at an index inside the level as unnormalized `0..=255` lanes.
 #[inline(always)]
-pub(super) fn packed_lane_at<T: PackedTexel>(src: T, index: usize) -> Lane4 {
+pub(super) fn packed_lane_at(src: PackedSrc<'_>, index: usize) -> Lane4 {
     Lane4::from_u8x4(src.load_rgba8(index).to_le_bytes())
 }
 
 /// Gathers the four masked tap words of one quad from a packed POT level.
 #[inline(always)]
-pub(super) fn packed_masked_taps<T: PackedTexel>(
-    src: T,
+pub(super) fn packed_masked_taps(
+    src: PackedSrc<'_>,
     w_shift: u32,
     mask: usize,
     x: QuadAxis,
@@ -94,8 +112,8 @@ pub(super) fn packed_masked_taps<T: PackedTexel>(
 
 /// Gathers the four tap words of one quad at `row * w + col` from a packed NPOT level.
 #[inline(always)]
-pub(super) fn packed_row_taps<T: PackedTexel>(
-    src: T,
+pub(super) fn packed_row_taps(
+    src: PackedSrc<'_>,
     w: usize,
     x: QuadAxis,
     y: QuadAxis,
@@ -137,8 +155,8 @@ pub(super) fn packed_row_taps<T: PackedTexel>(
 
 /// `blend_quad_masked` over a packed POT level, on the same TMU kernel.
 #[inline(always)]
-pub(super) fn packed_blend_masked<T: PackedTexel>(
-    src: T,
+pub(super) fn packed_blend_masked(
+    src: PackedSrc<'_>,
     w_shift: u32,
     mask: usize,
     x: QuadAxis,
@@ -153,28 +171,22 @@ pub(super) fn packed_blend_masked<T: PackedTexel>(
 /// `packed_blend_masked` writing quad `q` straight into `out`, with no color array.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn packed_blend_masked_into<T: PackedTexel>(
+pub(super) fn packed_blend_masked_into(
     out: &mut [Lane16; 4],
     q: usize,
-    src: T,
+    src: PackedSrc<'_>,
     w_shift: u32,
     mask: usize,
     x: QuadAxis,
     y: QuadAxis,
 ) {
-    let scale = Lane4::splat_f32(INV_255_65536);
-    let (p00, p10, p01, p11) = packed_masked_taps(src, w_shift, mask, x, y);
-    let px = bilerp_rgba8_quad(p00, p10, p01, p11, fixed_weights4(x.2), fixed_weights4(y.2));
-    out[0].0[q] = px[0].mul(scale);
-    out[1].0[q] = px[1].mul(scale);
-    out[2].0[q] = px[2].mul(scale);
-    out[3].0[q] = px[3].mul(scale);
+    write_quad_into(out, q, packed_blend_masked(src, w_shift, mask, x, y));
 }
 
 /// `blend_quad_npot` over a packed NPOT level, on the same TMU kernel.
 #[inline(always)]
-pub(super) fn packed_blend_npot<T: PackedTexel>(
-    src: T,
+pub(super) fn packed_blend_npot(
+    src: PackedSrc<'_>,
     w: usize,
     x: QuadAxis,
     y: QuadAxis,
@@ -188,29 +200,23 @@ pub(super) fn packed_blend_npot<T: PackedTexel>(
 /// `packed_blend_npot` writing quad `q` straight into `out`, with no color array.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn packed_blend_npot_into<T: PackedTexel>(
+pub(super) fn packed_blend_npot_into(
     out: &mut [Lane16; 4],
     q: usize,
-    src: T,
+    src: PackedSrc<'_>,
     w: usize,
     x: QuadAxis,
     y: QuadAxis,
 ) {
-    let scale = Lane4::splat_f32(INV_255_65536);
-    let (p00, p10, p01, p11) = packed_row_taps(src, w, x, y);
-    let px = bilerp_rgba8_quad(p00, p10, p01, p11, fixed_weights4(x.2), fixed_weights4(y.2));
-    out[0].0[q] = px[0].mul(scale);
-    out[1].0[q] = px[1].mul(scale);
-    out[2].0[q] = px[2].mul(scale);
-    out[3].0[q] = px[3].mul(scale);
+    write_quad_into(out, q, packed_blend_npot(src, w, x, y));
 }
 
 /// Cold linear quad for a packed level: the f32 blend `sample_u8_general` uses.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn packed_general<T: PackedTexel>(
-    src: T,
+pub(super) fn packed_general(
+    src: PackedSrc<'_>,
     w: usize,
     ws: AxisWrap,
     wt: AxisWrap,
@@ -241,8 +247,8 @@ pub(super) fn packed_general<T: PackedTexel>(
 /// One quad's linear color from a packed POT level, on the batch's TMU leaf kernel.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn packed_linear_pot_quad<T: PackedTexel>(
-    src: T,
+pub(super) fn packed_linear_pot_quad(
+    src: PackedSrc<'_>,
     w: usize,
     height: u32,
     u: Lane4,
@@ -268,28 +274,11 @@ pub(super) fn packed_linear_pot_quad<T: PackedTexel>(
     }
 }
 
-/// `packed_linear_pot_quad` writing quad `q` straight into `out`, no color array.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn packed_linear_pot_quad_into<T: PackedTexel>(
-    src: T,
-    w: usize,
-    height: u32,
-    u: Lane4,
-    v: Lane4,
-    ws: FastWrap,
-    wt: FastWrap,
-    out: &mut [Lane16; 4],
-    q: usize,
-) {
-    write_quad_into(out, q, packed_linear_pot_quad(src, w, height, u, v, ws, wt));
-}
-
 /// One quad's linear color from a packed NPOT level, on the same TMU leaf kernel.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn packed_linear_npot_quad<T: PackedTexel>(
-    src: T,
+pub(super) fn packed_linear_npot_quad(
+    src: PackedSrc<'_>,
     w: usize,
     height: u32,
     u: Lane4,
@@ -304,32 +293,11 @@ pub(super) fn packed_linear_npot_quad<T: PackedTexel>(
     }
 }
 
-/// `packed_linear_npot_quad` writing quad `q` straight into `out`, no color array.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn packed_linear_npot_quad_into<T: PackedTexel>(
-    src: T,
-    w: usize,
-    height: u32,
-    u: Lane4,
-    v: Lane4,
-    ws: AxisWrap,
-    wt: AxisWrap,
-    out: &mut [Lane16; 4],
-    q: usize,
-) {
-    write_quad_into(
-        out,
-        q,
-        packed_linear_npot_quad(src, w, height, u, v, ws, wt),
-    );
-}
-
 /// One quad's nearest color from a packed level; `nearest_tap_4` keeps the exact wrap.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn packed_nearest_quad<T: PackedTexel>(
-    src: T,
+pub(super) fn packed_nearest_quad(
+    src: PackedSrc<'_>,
     w: usize,
     ws: AxisWrap,
     wt: AxisWrap,
@@ -348,8 +316,8 @@ pub(super) fn packed_nearest_quad<T: PackedTexel>(
 /// `packed_nearest_quad` writing quad `q` straight into `out`, no color array.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn packed_nearest_quad_into<T: PackedTexel>(
-    src: T,
+pub(super) fn packed_nearest_quad_into(
+    src: PackedSrc<'_>,
     w: usize,
     ws: AxisWrap,
     wt: AxisWrap,
@@ -370,8 +338,8 @@ pub(super) fn packed_nearest_quad_into<T: PackedTexel>(
 /// 16-wide linear batch for a packed POT level, on the RGBA8 TMU kernel.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn packed_linear_pot_4quads<T: PackedTexel>(
-    level: &PackedPot<T>,
+pub(super) fn packed_linear_pot_4quads(
+    level: &PackedPot<'_>,
     u: &Lane16,
     v: &Lane16,
     qm: u8,
@@ -386,7 +354,7 @@ pub(super) fn packed_linear_pot_4quads<T: PackedTexel>(
             continue;
         }
         let (Some(x), Some(y)) = (fast_taps_pot(rs, u.0[q]), fast_taps_pot(rt, v.0[q])) else {
-            packed_linear_pot_quad_into(
+            let color = packed_linear_pot_quad(
                 level.src,
                 level.w as usize,
                 level.h,
@@ -394,9 +362,8 @@ pub(super) fn packed_linear_pot_4quads<T: PackedTexel>(
                 v.0[q],
                 level.ws,
                 level.wt,
-                out,
-                q,
             );
+            write_quad_into(out, q, color);
             continue;
         };
         packed_blend_masked_into(out, q, level.src, shift, mask, x, y);
@@ -406,8 +373,8 @@ pub(super) fn packed_linear_pot_4quads<T: PackedTexel>(
 /// 16-wide nearest batch for a packed POT level: one masked gather per quad.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn packed_nearest_pot_4quads<T: PackedTexel>(
-    level: &PackedPot<T>,
+pub(super) fn packed_nearest_pot_4quads(
+    level: &PackedPot<'_>,
     u: &Lane16,
     v: &Lane16,
     qm: u8,
@@ -450,8 +417,8 @@ pub(super) fn packed_nearest_pot_4quads<T: PackedTexel>(
 /// 16-wide linear batch for a packed NPOT level, on the same TMU kernel.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn packed_linear_npot_4quads<T: PackedTexel>(
-    level: &PackedNpot<T>,
+pub(super) fn packed_linear_npot_4quads(
+    level: &PackedNpot<'_>,
     u: &Lane16,
     v: &Lane16,
     qm: u8,
@@ -463,7 +430,7 @@ pub(super) fn packed_linear_npot_4quads<T: PackedTexel>(
             continue;
         }
         let (Some(x), Some(y)) = (fast_taps_rule(rs, u.0[q]), fast_taps_rule(rt, v.0[q])) else {
-            packed_linear_npot_quad_into(
+            let color = packed_linear_npot_quad(
                 level.src,
                 level.w as usize,
                 level.h,
@@ -471,9 +438,8 @@ pub(super) fn packed_linear_npot_4quads<T: PackedTexel>(
                 v.0[q],
                 level.ws,
                 level.wt,
-                out,
-                q,
             );
+            write_quad_into(out, q, color);
             continue;
         };
         packed_blend_npot_into(out, q, level.src, level.w as usize, x, y);
@@ -483,8 +449,8 @@ pub(super) fn packed_linear_npot_4quads<T: PackedTexel>(
 /// 16-wide nearest batch for a packed NPOT level: one row-major gather per quad.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn packed_nearest_npot_4quads<T: PackedTexel>(
-    level: &PackedNpot<T>,
+pub(super) fn packed_nearest_npot_4quads(
+    level: &PackedNpot<'_>,
     u: &Lane16,
     v: &Lane16,
     qm: u8,
@@ -524,33 +490,18 @@ pub(super) fn packed_nearest_npot_4quads<T: PackedTexel>(
 
 /// A packed POT level: shift/mask gathers on the same fast wraps the U8 kernels use.
 #[derive(Clone, Copy)]
-pub(super) struct PackedPot<T: PackedTexel> {
-    pub(super) src: T,
+pub(super) struct PackedPot<'a> {
+    pub(super) src: PackedSrc<'a>,
     pub(super) w: u32,
     pub(super) h: u32,
     pub(super) ws: FastWrap,
     pub(super) wt: FastWrap,
 }
 
-impl<T: PackedTexel> PackedPot<T> {
+impl PackedPot<'_> {
     #[inline(always)]
     pub(super) fn linear(&self, u: Lane4, v: Lane4) -> [Lane4; 4] {
         packed_linear_pot_quad(self.src, self.w as usize, self.h, u, v, self.ws, self.wt)
-    }
-
-    #[inline(always)]
-    pub(super) fn linear_into(&self, u: Lane4, v: Lane4, out: &mut [Lane16; 4], q: usize) {
-        packed_linear_pot_quad_into(
-            self.src,
-            self.w as usize,
-            self.h,
-            u,
-            v,
-            self.ws,
-            self.wt,
-            out,
-            q,
-        );
     }
 
     #[inline(always)]
@@ -585,33 +536,18 @@ impl<T: PackedTexel> PackedPot<T> {
 
 /// A packed NPOT level: row-major gathers with the exact wrap rules.
 #[derive(Clone, Copy)]
-pub(super) struct PackedNpot<T: PackedTexel> {
-    pub(super) src: T,
+pub(super) struct PackedNpot<'a> {
+    pub(super) src: PackedSrc<'a>,
     pub(super) w: u32,
     pub(super) h: u32,
     pub(super) ws: AxisWrap,
     pub(super) wt: AxisWrap,
 }
 
-impl<T: PackedTexel> PackedNpot<T> {
+impl PackedNpot<'_> {
     #[inline(always)]
     pub(super) fn linear(&self, u: Lane4, v: Lane4) -> [Lane4; 4] {
         packed_linear_npot_quad(self.src, self.w as usize, self.h, u, v, self.ws, self.wt)
-    }
-
-    #[inline(always)]
-    pub(super) fn linear_into(&self, u: Lane4, v: Lane4, out: &mut [Lane16; 4], q: usize) {
-        packed_linear_npot_quad_into(
-            self.src,
-            self.w as usize,
-            self.h,
-            u,
-            v,
-            self.ws,
-            self.wt,
-            out,
-            q,
-        );
     }
 
     #[inline(always)]
@@ -647,10 +583,8 @@ impl<T: PackedTexel> PackedNpot<T> {
 /// A packed opaque level, dispatching the POT and NPOT gathers behind one API.
 #[derive(Clone, Copy)]
 pub(super) enum PackedLevel<'a> {
-    Pot8(PackedPot<Rgb8Slice<'a>>),
-    Npot8(PackedNpot<Rgb8Slice<'a>>),
-    Pot565(PackedPot<Rgb565Slice<'a>>),
-    Npot565(PackedNpot<Rgb565Slice<'a>>),
+    Pot(PackedPot<'a>),
+    Npot(PackedNpot<'a>),
 }
 
 impl PackedLevel<'_> {
@@ -658,8 +592,8 @@ impl PackedLevel<'_> {
     #[inline(always)]
     pub(super) fn kind(&self) -> GatherKind {
         match self {
-            Self::Pot8(_) | Self::Pot565(_) => GatherKind::Pot,
-            Self::Npot8(_) | Self::Npot565(_) => GatherKind::Npot,
+            Self::Pot(_) => GatherKind::Pot,
+            Self::Npot(_) => GatherKind::Npot,
         }
     }
 
@@ -667,18 +601,14 @@ impl PackedLevel<'_> {
     #[inline(always)]
     pub(super) fn color(&self, filter: FilterMode, u: Lane4, v: Lane4) -> [Lane4; 4] {
         match (self, filter) {
-            (Self::Pot8(p), FilterMode::Linear) => p.linear(u, v),
-            (Self::Pot8(p), FilterMode::Nearest) => p.nearest(u, v),
-            (Self::Npot8(p), FilterMode::Linear) => p.linear(u, v),
-            (Self::Npot8(p), FilterMode::Nearest) => p.nearest(u, v),
-            (Self::Pot565(p), FilterMode::Linear) => p.linear(u, v),
-            (Self::Pot565(p), FilterMode::Nearest) => p.nearest(u, v),
-            (Self::Npot565(p), FilterMode::Linear) => p.linear(u, v),
-            (Self::Npot565(p), FilterMode::Nearest) => p.nearest(u, v),
+            (Self::Pot(p), FilterMode::Linear) => p.linear(u, v),
+            (Self::Pot(p), FilterMode::Nearest) => p.nearest(u, v),
+            (Self::Npot(p), FilterMode::Linear) => p.linear(u, v),
+            (Self::Npot(p), FilterMode::Nearest) => p.nearest(u, v),
         }
     }
 
-    /// `color` writing quad `q` straight into `out`, with no color array in between.
+    /// `color` writing quad `q` straight into `out`.
     #[inline(always)]
     pub(super) fn color_into(
         &self,
@@ -688,13 +618,7 @@ impl PackedLevel<'_> {
         out: &mut [Lane16; 4],
         q: usize,
     ) {
-        match (self, filter) {
-            (Self::Pot8(p), FilterMode::Linear) => p.linear_into(u, v, out, q),
-            (Self::Npot8(p), FilterMode::Linear) => p.linear_into(u, v, out, q),
-            (Self::Pot565(p), FilterMode::Linear) => p.linear_into(u, v, out, q),
-            (Self::Npot565(p), FilterMode::Linear) => p.linear_into(u, v, out, q),
-            _ => write_quad_into(out, q, self.color(filter, u, v)),
-        }
+        write_quad_into(out, q, self.color(filter, u, v));
     }
 
     /// One level's color for every active quad with `filter`.
@@ -708,10 +632,8 @@ impl PackedLevel<'_> {
         out: &mut [Lane16; 4],
     ) {
         match self {
-            Self::Pot8(l) => l.quads(filter, u, v, qm, out),
-            Self::Npot8(l) => l.quads(filter, u, v, qm, out),
-            Self::Pot565(l) => l.quads(filter, u, v, qm, out),
-            Self::Npot565(l) => l.quads(filter, u, v, qm, out),
+            Self::Pot(l) => l.quads(filter, u, v, qm, out),
+            Self::Npot(l) => l.quads(filter, u, v, qm, out),
         }
     }
 }
@@ -776,10 +698,10 @@ pub(super) fn packed_level<'a>(
     let (ws, wt) = (axis_wrap(w, wrap_s), axis_wrap(h, wrap_t));
     match &level.data {
         TexelData::Rgb8(bytes) if bytes.len() > count.saturating_mul(3) => {
-            let src = Rgb8Slice(bytes);
+            let src = PackedSrc::Rgb8(bytes);
             if pot {
                 let (fs, ft) = (FastWrap::new(ws)?, FastWrap::new(wt)?);
-                Some(PackedLevel::Pot8(PackedPot {
+                Some(PackedLevel::Pot(PackedPot {
                     src,
                     w,
                     h,
@@ -787,14 +709,14 @@ pub(super) fn packed_level<'a>(
                     wt: ft,
                 }))
             } else {
-                Some(PackedLevel::Npot8(PackedNpot { src, w, h, ws, wt }))
+                Some(PackedLevel::Npot(PackedNpot { src, w, h, ws, wt }))
             }
         }
         TexelData::Rgb565(words) if words.len() >= count => {
-            let src = Rgb565Slice(words);
+            let src = PackedSrc::Rgb565(words);
             if pot {
                 let (fs, ft) = (FastWrap::new(ws)?, FastWrap::new(wt)?);
-                Some(PackedLevel::Pot565(PackedPot {
+                Some(PackedLevel::Pot(PackedPot {
                     src,
                     w,
                     h,
@@ -802,7 +724,7 @@ pub(super) fn packed_level<'a>(
                     wt: ft,
                 }))
             } else {
-                Some(PackedLevel::Npot565(PackedNpot { src, w, h, ws, wt }))
+                Some(PackedLevel::Npot(PackedNpot { src, w, h, ws, wt }))
             }
         }
         _ => None,
@@ -1108,6 +1030,17 @@ pub(super) fn texel_fetch_f32_quad(
     core::array::from_fn(|c| quad[c].and(inb))
 }
 
+/// Writes each active quad's fetched color, so every format arm keeps one loop shape.
+#[inline(always)]
+fn write_fetch_4quads(qm: u8, out: &mut [Lane16; 4], fetch: impl Fn(usize) -> [Lane4; 4]) {
+    for q in 0..4 {
+        if qm & (1 << q) == 0 {
+            continue;
+        }
+        write_quad_into(out, q, fetch(q));
+    }
+}
+
 /// Zero-LOD RGBA8/sRGB fast path plus the varying-LOD and per-lane fallbacks for
 /// [`BoundSamplers::texel_fetch_2d_16`]; outlined so the float fast path stays small.
 #[inline(never)]
@@ -1133,53 +1066,34 @@ pub(super) fn texel_fetch_2d_16_other(
                         if let Some(pixels) = bytes.as_chunks::<4>().0.get(..count) {
                             if level.format.is_u8_integer() {
                                 let signed = level.format.is_signed_integer();
-                                for q in 0..4 {
-                                    if qm & (1 << q) == 0 {
-                                        continue;
-                                    }
-                                    let color = texel_fetch_u8_int_quad(
-                                        pixels, w, h, x.0[q], y.0[q], signed,
-                                    );
-                                    write_quad_into(out, q, color);
-                                }
+                                write_fetch_4quads(qm, out, |q| {
+                                    texel_fetch_u8_int_quad(pixels, w, h, x.0[q], y.0[q], signed)
+                                });
+                            } else if level.is_srgb() {
+                                write_fetch_4quads(qm, out, |q| {
+                                    texel_fetch_srgb_u8_quad(pixels, w, h, x.0[q], y.0[q])
+                                });
                             } else {
-                                let srgb = level.is_srgb();
-                                for q in 0..4 {
-                                    if qm & (1 << q) == 0 {
-                                        continue;
-                                    }
-                                    let color = if srgb {
-                                        texel_fetch_srgb_u8_quad(pixels, w, h, x.0[q], y.0[q])
-                                    } else {
-                                        texel_fetch_u8_quad(pixels, w, h, x.0[q], y.0[q])
-                                    };
-                                    write_quad_into(out, q, color);
-                                }
+                                write_fetch_4quads(qm, out, |q| {
+                                    texel_fetch_u8_quad(pixels, w, h, x.0[q], y.0[q])
+                                });
                             }
                             return;
                         }
                     }
                     TexelData::R32F(data) if !level.is_srgb() => {
                         if let Some(values) = data.get(..count) {
-                            for q in 0..4 {
-                                if qm & (1 << q) == 0 {
-                                    continue;
-                                }
-                                let color = texel_fetch_r32f_quad(values, w, h, x.0[q], y.0[q]);
-                                write_quad_into(out, q, color);
-                            }
+                            write_fetch_4quads(qm, out, |q| {
+                                texel_fetch_r32f_quad(values, w, h, x.0[q], y.0[q])
+                            });
                             return;
                         }
                     }
                     TexelData::Rg32F(data) if !level.is_srgb() => {
                         if let Some(pixels) = data.as_chunks::<2>().0.get(..count) {
-                            for q in 0..4 {
-                                if qm & (1 << q) == 0 {
-                                    continue;
-                                }
-                                let color = texel_fetch_rg32f_quad(pixels, w, h, x.0[q], y.0[q]);
-                                write_quad_into(out, q, color);
-                            }
+                            write_fetch_4quads(qm, out, |q| {
+                                texel_fetch_rg32f_quad(pixels, w, h, x.0[q], y.0[q])
+                            });
                             return;
                         }
                     }
@@ -1187,10 +1101,6 @@ pub(super) fn texel_fetch_2d_16_other(
                 }
             }
         }
-    }
-    if zero_lod {
-        texel_fetch_2d_16_fallback(tex, levels, x, y, lod, qm, out);
-        return;
     }
     texel_fetch_2d_16_fallback(tex, levels, x, y, lod, qm, out);
 }
@@ -1234,12 +1144,7 @@ pub(super) fn texel_fetch_2d_lane_16(
     qm: u8,
     out: &mut [Lane16; 4],
 ) {
-    for q in 0..4 {
-        if qm & (1 << q) == 0 {
-            continue;
-        }
-        write_quad_into(out, q, tex.texel_fetch_2d(x.0[q], y.0[q], lod.0[q]));
-    }
+    write_fetch_4quads(qm, out, |q| tex.texel_fetch_2d(x.0[q], y.0[q], lod.0[q]));
 }
 
 /// Per-lane level select plus the zero-filled RGBA8 fetch for a varying LOD; false when a

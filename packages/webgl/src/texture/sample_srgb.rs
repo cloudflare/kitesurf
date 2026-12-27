@@ -401,22 +401,6 @@ pub(super) fn srgb_linear_quad(level: &SrgbLevel<'_>, u: Lane4, v: Lane4) -> [La
     srgb_linear_quad_taps(level, x, y)
 }
 
-/// Cold mirrored POT sRGB quad written straight into `out[q]`.
-#[cold]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn srgb_linear_pot_mirror_into(
-    level: &SrgbLevel<'_>,
-    u: Lane4,
-    v: Lane4,
-    out: &mut [Lane16; 4],
-    q: usize,
-) {
-    let x = srgb_axis_taps(level.ws, u, level.w);
-    let y = srgb_axis_taps(level.wt, v, level.h);
-    write_quad_into(out, q, srgb_linear_pot_color(level, x, y));
-}
-
 /// Bilinear sRGB POT quad written straight into `out[q]`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -436,23 +420,21 @@ pub(super) fn srgb_linear_pot_quad_into(
         srgb_linear_quad_exact_into(level, u, v, out, q);
         return;
     }
-    srgb_linear_pot_mirror_into(level, u, v, out, q);
+    srgb_linear_mirror_into(level, u, v, out, q);
 }
 
-/// Cold mirrored NPOT sRGB quad written straight into `out[q]`.
+/// Cold mirrored sRGB quad written straight into `out[q]`: exact taps keep the wrap.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn srgb_linear_npot_mirror_into(
+pub(super) fn srgb_linear_mirror_into(
     level: &SrgbLevel<'_>,
     u: Lane4,
     v: Lane4,
     out: &mut [Lane16; 4],
     q: usize,
 ) {
-    let x = srgb_axis_taps(level.ws, u, level.w);
-    let y = srgb_axis_taps(level.wt, v, level.h);
-    write_quad_into(out, q, srgb_linear_npot_color(level, x, y));
+    write_quad_into(out, q, srgb_linear_quad(level, u, v));
 }
 
 /// Bilinear sRGB NPOT quad written straight into `out[q]`.
@@ -466,7 +448,7 @@ pub(super) fn srgb_linear_npot_quad_into(
     q: usize,
 ) {
     if matches!(level.ws, AxisWrap::Mirror(_)) || matches!(level.wt, AxisWrap::Mirror(_)) {
-        srgb_linear_npot_mirror_into(level, u, v, out, q);
+        srgb_linear_mirror_into(level, u, v, out, q);
         return;
     }
     if let (Some(x), Some(y)) = (fast_taps_axis(level.ws, u), fast_taps_axis(level.wt, v)) {
@@ -652,11 +634,12 @@ pub(super) fn sample_srgb_u8_level_4quads(
     true
 }
 
-/// Cold divergent-level arm of [`sample_2d_mip_srgb_16`]; false hands off to the slow path.
+/// Cold per-group sRGB arm of the divergent 16-wide drivers: quads that share a
+/// `(filter, lo, hi)` plan are blended together with `frac_of(low_level, q)`.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn sample_2d_mip_srgb_16_divergent(
+fn srgb_divergent_groups(
     levels: &[MipLevel],
     state: &SamplerState,
     u: &Lane16,
@@ -665,8 +648,8 @@ pub(super) fn sample_2d_mip_srgb_16_divergent(
     lo: u32,
     hi: u32,
     mag_bits: u8,
-    frac: Lane4,
     out: &mut [Lane16; 4],
+    frac_of: impl Fn(usize, usize) -> Lane4,
 ) -> bool {
     let mut done = 0u8;
     for first in 0..4 {
@@ -710,13 +693,33 @@ pub(super) fn sample_2d_mip_srgb_16_divergent(
                 sample_srgb_u8_level_quad_into(&low, key.0, u.0[q], v.0[q], out, q);
                 continue;
             };
-            let f = Lane4::splat_f32(lane_f32(frac, q));
+            let f = frac_of(key.1, q);
             let a = srgb_level_quad(&low, key.0, u.0[q], v.0[q]);
             let b = srgb_level_quad(high, key.0, u.0[q], v.0[q]);
             write_lerp_into(out, q, a, b, f);
         }
     }
     true
+}
+
+/// Divergent-level arm of [`sample_2d_mip_srgb_16`]; false hands off to the slow path.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sample_2d_mip_srgb_16_divergent(
+    levels: &[MipLevel],
+    state: &SamplerState,
+    u: &Lane16,
+    v: &Lane16,
+    qm: u8,
+    lo: u32,
+    hi: u32,
+    mag_bits: u8,
+    frac: Lane4,
+    out: &mut [Lane16; 4],
+) -> bool {
+    srgb_divergent_groups(levels, state, u, v, qm, lo, hi, mag_bits, out, |_, q| {
+        Lane4::splat_f32(lane_f32(frac, q))
+    })
 }
 
 /// Mipmapped sRGB U8 sampling for all four quads; false when a level needs the scalar path.
@@ -805,9 +808,8 @@ pub(super) fn sample_2d_mip_srgb_16(
     true
 }
 
-/// Cold divergent-level arm of [`sample_2d_lod_srgb_16`]; false hands off to the slow path.
-#[cold]
-#[inline(never)]
+/// Divergent-level arm of [`sample_2d_lod_srgb_16`]; false hands off to the slow path.
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sample_2d_lod_srgb_16_divergent(
     levels: &[MipLevel],
@@ -822,55 +824,9 @@ pub(super) fn sample_2d_lod_srgb_16_divergent(
     max: usize,
     out: &mut [Lane16; 4],
 ) -> bool {
-    let mut done = 0u8;
-    for first in 0..4 {
-        if qm & (1 << first) == 0 || done & (1 << first) != 0 {
-            continue;
-        }
-        let key = (
-            mip_filter(mag_bits, first, state),
-            packed_level_at(lo, first),
-            packed_level_at(hi, first),
-        );
-        let mut group = 0u8;
-        for q in 0..4 {
-            if qm & (1 << q) != 0
-                && (
-                    mip_filter(mag_bits, q, state),
-                    packed_level_at(lo, q),
-                    packed_level_at(hi, q),
-                ) == key
-            {
-                group |= 1 << q;
-            }
-        }
-        done |= group;
-        let Some(low) = levels.get(key.1).and_then(|l| srgb_u8_level(l, state)) else {
-            return false;
-        };
-        let high = if key.1 == key.2 {
-            None
-        } else {
-            match levels.get(key.2).and_then(|l| srgb_u8_level(l, state)) {
-                Some(high) => Some(high),
-                None => return false,
-            }
-        };
-        for q in 0..4 {
-            if group & (1 << q) == 0 {
-                continue;
-            }
-            let Some(high) = &high else {
-                sample_srgb_u8_level_quad_into(&low, key.0, u.0[q], v.0[q], out, q);
-                continue;
-            };
-            let f = lod_quad_frac(lod.0[q], key.1, state, max as f32);
-            let a = srgb_level_quad(&low, key.0, u.0[q], v.0[q]);
-            let b = srgb_level_quad(high, key.0, u.0[q], v.0[q]);
-            write_lerp_into(out, q, a, b, f);
-        }
-    }
-    true
+    srgb_divergent_groups(levels, state, u, v, qm, lo, hi, mag_bits, out, |low, q| {
+        lod_quad_frac(lod.0[q], low, state, max as f32)
+    })
 }
 
 /// Fast 16-wide explicit-LOD sRGB U8 path; false hands the batch to the per-lane sampler.
