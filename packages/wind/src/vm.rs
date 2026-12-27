@@ -68,6 +68,7 @@ pub(crate) mod arguments;
 mod private_errors;
 mod private_members;
 mod private_ops;
+mod prop_policy;
 pub(crate) mod property;
 pub(crate) mod property_cold;
 mod reclaim;
@@ -218,8 +219,8 @@ pub(crate) fn sign_extend_24(value: u32) -> i64 {
 #[inline(never)]
 pub(crate) fn new_object(vm: &mut Vm, bx: u16) -> Value {
     let class = SlabClass::from_u8((bx >> 13) as u8).unwrap_or(SlabClass::Class0);
-    let low = bx & crate::heap::NEW_OBJECT_LOW_MASK;
-    let presized = bx & crate::heap::NEW_OBJECT_LEARN != 0;
+    let low = bx & crate::compiler::bytecode::NEW_OBJECT_LOW_MASK;
+    let presized = bx & crate::compiler::bytecode::NEW_OBJECT_PRESIZE != 0;
     let shape = if presized {
         ShapeId::EMPTY
     } else {
@@ -418,8 +419,6 @@ pub struct Vm {
     pub(crate) stack_weight: u32,
     pub tier_up_yields: u32,
     pub(crate) proto_cache: ic::ProtoCache,
-    /// Direct-mapped megamorphic own-data-slot cache: `(shape, atom, slot + 1)`.
-    pub(crate) read_cache: Option<Box<[(u32, u32, u32); 256]>>,
     name_lists: name_lists::NameLists,
     constructor_shapes: instance_of::ConstructorShapes,
     pub(crate) type_names: [Option<Value>; ops::TYPE_NAMES.len()],
@@ -547,7 +546,6 @@ impl Vm {
             stack_weight: 0,
             tier_up_yields: 0,
             proto_cache: ic::ProtoCache::new(),
-            read_cache: None,
             name_lists: name_lists::NameLists::new(),
             constructor_shapes: instance_of::ConstructorShapes::default(),
             type_names: [None; ops::TYPE_NAMES.len()],

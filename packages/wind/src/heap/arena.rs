@@ -135,10 +135,10 @@ impl<T: BufferBytes> Drop for ArenaMutFixed<'_, T> {
 pub(super) struct ArenaMeta {
     // The free slots, up to `unused`. The ones after that have been handed out since the last
     // sweep, so a young sweep looks at those and at the slots from `swept_len` on.
-    pub(super) free: Vec<u32>,
+    free: Vec<u32>,
     // Handed-out free slots, copied here by `prepare_sweep` so a sweep does not allocate.
     scratch: Vec<u32>,
-    pub(super) unused: usize,
+    unused: usize,
     swept_len: usize,
     // Slots that the last collection reached and that nobody has written to since. They refer
     // to nothing young. While a collection runs, these are the slots that it has seen.
@@ -148,7 +148,7 @@ pub(super) struct ArenaMeta {
     parts: Parts,
     // The buffers of all live values and the slots they are in. A promise owns no buffer and its
     // slot is twice as large as its cell, so without the slots a heap would look half empty.
-    pub(super) bytes: usize,
+    bytes: usize,
     notice_at: usize, // what `bytes` has to reach for `has_grown`
     // The most values there were at the start of a collection since the last full one.
     needed: usize,
@@ -156,7 +156,7 @@ pub(super) struct ArenaMeta {
 
 impl ArenaMeta {
     #[inline(never)]
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             free: Vec::new(),
             scratch: Vec::new(),
@@ -173,7 +173,7 @@ impl ArenaMeta {
 
     #[inline(never)]
     #[optimize(size)]
-    fn clone_for_snapshot(&self, live_bytes: usize) -> Self {
+    pub(super) fn clone_for_snapshot(&self, live_bytes: usize) -> Self {
         Self {
             bytes: live_bytes,
             notice_at: 0,
@@ -207,7 +207,7 @@ impl ArenaMeta {
 
     /// Takes a slot's bytes out of the total and returns the slot to the free list.
     #[inline]
-    fn release_slot(&mut self, raw: u32, bytes: usize) {
+    pub(super) fn release_slot(&mut self, raw: u32, bytes: usize) {
         self.bytes = self.bytes.saturating_sub(bytes);
         self.clean.remove(raw);
         if self.free.len() > self.unused {
@@ -280,7 +280,7 @@ impl ArenaMeta {
     }
 
     #[inline(never)]
-    fn should_trim(
+    pub(super) fn should_trim(
         &mut self,
         slots_len: usize,
         slots_capacity: usize,
@@ -304,13 +304,73 @@ impl ArenaMeta {
 
     #[cold]
     #[inline(never)]
-    fn expect_growth(&mut self) {
+    pub(super) fn expect_growth(&mut self) {
         self.notice_at = self.bytes + UNNOTICED_BYTES;
     }
 
     #[inline(always)]
-    fn live_len(&self, slots_len: usize) -> usize {
-        slots_len - 1 - self.unused
+    pub(super) fn has_grown(&mut self) -> bool {
+        if self.bytes < self.notice_at {
+            return false;
+        }
+        self.expect_growth();
+        true
+    }
+
+    #[inline(always)]
+    pub(super) fn take_free(&mut self) -> Option<u32> {
+        let last = self.unused.checked_sub(1)?;
+        let raw = *self.free.get(last)?;
+        self.unused = last;
+        Some(raw)
+    }
+
+    #[inline(always)]
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    #[inline(always)]
+    pub(super) fn bytes_mut(&mut self) -> &mut usize {
+        &mut self.bytes
+    }
+
+    #[inline(always)]
+    pub(super) fn set_bytes(&mut self, bytes: usize) {
+        self.bytes = bytes;
+    }
+
+    #[inline(always)]
+    pub(super) fn add_bytes(&mut self, bytes: usize) {
+        self.bytes += bytes;
+    }
+
+    #[inline(always)]
+    pub(super) fn free_slots(&self, slots_len: usize, capacity: usize) -> usize {
+        self.unused + (capacity - slots_len)
+    }
+
+    #[inline(always)]
+    pub(super) fn note_needed(&mut self, live: usize) {
+        self.needed = self.needed.max(live);
+    }
+
+    #[inline(always)]
+    pub(super) fn finish_trim_with_free(&mut self, new_len: usize, free: Vec<u32>) {
+        self.clean.truncate(new_len);
+        self.free = free;
+        self.unused = self.free.len();
+        self.swept_len = new_len;
+    }
+
+    #[inline(always)]
+    pub(super) fn free_capacity(&self) -> usize {
+        self.free.capacity()
+    }
+
+    #[inline(always)]
+    pub(super) fn live_len(&self, slots_len: usize) -> usize {
+        slots_len.saturating_sub(1 + self.unused)
     }
 }
 
@@ -398,7 +458,7 @@ impl<T: BufferBytes> Arena<T> {
         if old_bytes < ROOM_MIN_BYTES / 2 {
             return None;
         }
-        let free_slots = self.meta.unused + (cap - self.slots.len());
+        let free_slots = self.meta.free_slots(self.slots.len(), cap);
         let free_bytes = free_slots.saturating_mul(Self::SLOT_BYTES);
         let lookahead = (old_bytes / 8).min(ROOM_LOOKAHEAD_BYTES);
         if free_bytes > lookahead {
@@ -927,11 +987,7 @@ impl<T: BufferBytes> Arena<T> {
     /// asking after each of those also finds what older buffers have gained.
     #[inline(always)]
     pub(crate) fn has_grown(&mut self) -> bool {
-        if self.meta.bytes < self.meta.notice_at {
-            return false;
-        }
-        self.expect_growth();
-        true
+        self.meta.has_grown()
     }
 
     /// Starts over after a collection. The next one can be due long before the buffers are as

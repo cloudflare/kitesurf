@@ -10,9 +10,9 @@ use smallvec::SmallVec;
 use super::buf::JsonBuf;
 use super::members::needs_lookup;
 use super::{Ctx, JsonWork, is_callable};
-use crate::atom::{Atom, AtomTable};
+use crate::atom::Atom;
 use crate::error::JsError;
-use crate::heap::{DenseView, ElementsKind, FLAG_CALLABLE, Heap, ObjHeader, ObjectKind};
+use crate::heap::{DenseView, FLAG_CALLABLE, Heap, ObjHeader, ObjectKind};
 use crate::string::{JsStringData, Text};
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::name_lists::{JSON_LAYOUTS, JsonLayoutEntry};
@@ -49,31 +49,18 @@ impl AsciiIndent {
     }
 }
 
-pub(super) enum Mode {
-    Direct {
-        object_proto: Option<ObjectId>,
-        array_proto: Option<ObjectId>,
-        date_proto: Option<ObjectId>,
-        object_proto_plain: bool,
-        array_proto_plain: bool,
-        date_proto_plain: bool,
-        other_plain_protos: SmallVec<[ObjectId; 8]>,
-    },
-    Raw,
-}
-
-impl Mode {
-    pub(super) fn is_direct(&self) -> bool {
-        matches!(self, Self::Direct { .. })
-    }
-}
-
 pub(super) struct Serializer<'a> {
     pub(super) out: JsonBuf,
     pub(super) gap: &'a str,
     pub(super) indent: Option<&'a AsciiIndent>,
     pub(super) stack: SmallVec<[ObjectId; 8]>,
-    pub(super) mode: Mode,
+    pub(super) object_proto: Option<ObjectId>,
+    pub(super) array_proto: Option<ObjectId>,
+    pub(super) date_proto: Option<ObjectId>,
+    pub(super) object_proto_plain: bool,
+    pub(super) array_proto_plain: bool,
+    pub(super) date_proto_plain: bool,
+    pub(super) other_plain_protos: SmallVec<[ObjectId; 8]>,
 }
 
 pub(crate) fn json_stringify_direct(
@@ -103,15 +90,13 @@ pub(crate) fn json_stringify_direct(
         gap,
         indent,
         stack: SmallVec::new(),
-        mode: Mode::Direct {
-            object_proto,
-            array_proto,
-            date_proto,
-            object_proto_plain,
-            array_proto_plain,
-            date_proto_plain,
-            other_plain_protos: SmallVec::new(),
-        },
+        object_proto,
+        array_proto,
+        date_proto,
+        object_proto_plain,
+        array_proto_plain,
+        date_proto_plain,
+        other_plain_protos: SmallVec::new(),
     };
     let result = {
         let ctx = Ctx {
@@ -125,42 +110,6 @@ pub(crate) fn json_stringify_direct(
     let outcome = out.finish_direct(vm, result);
     work.restore(vm);
     outcome
-}
-
-/// Serializes `value` as JSON, returning `None` for top-level omitted values.
-/// Lossy conversion is safe because lone surrogates are escaped before reaching the builder.
-pub fn json_stringify_value(
-    value: Value,
-    heap: &Heap,
-    atoms: &AtomTable,
-    space: Option<&str>,
-) -> Result<Option<String>, JsError> {
-    let gap = space.unwrap_or("");
-    let indent_buf;
-    let indent = if !gap.is_empty() && gap.is_ascii() {
-        indent_buf = AsciiIndent::new(gap.as_bytes());
-        Some(&indent_buf)
-    } else {
-        None
-    };
-    let mut serializer = Serializer {
-        out: JsonBuf::default(),
-        gap,
-        indent,
-        stack: SmallVec::new(),
-        mode: Mode::Raw,
-    };
-    let ctx = Ctx {
-        heap,
-        atoms,
-        work: None,
-    };
-    match serializer.write_value(value, &ctx, 0, None) {
-        Ok(true) => Ok(Some(serializer.out.into_lossy_string())),
-        Ok(false) => Ok(None),
-        Err(FastError::Error(error)) => Err(error),
-        Err(FastError::Fallback) => Ok(None),
-    }
 }
 
 impl Serializer<'_> {
@@ -340,12 +289,7 @@ impl Serializer<'_> {
 
     #[optimize(size)]
     pub(super) fn bigint_error<T>(&self) -> Result<T, FastError> {
-        if self.mode.is_direct() {
-            return Err(FastError::Fallback);
-        }
-        Err(FastError::Error(super::type_error(
-            "Do not know how to serialize a BigInt",
-        )))
+        Err(FastError::Fallback)
     }
 
     fn write_object(
@@ -367,27 +311,26 @@ impl Serializer<'_> {
         // write_layout calls this directly without re-entering write_value,
         // so the depth limit has to be enforced here as well.
         crate::builtins::check_json_depth(depth).map_err(FastError::Error)?;
-        let direct = match &self.mode {
-            Mode::Direct {
-                object_proto, array_proto, object_proto_plain, array_proto_plain, ..
-            } => Some((*object_proto, *array_proto, *object_proto_plain, *array_proto_plain)),
-            Mode::Raw => None,
-        };
-        if let Some((object_proto, array_proto, object_proto_plain, array_proto_plain)) = direct {
-            let plain = header.kind == ObjectKind::Ordinary && header.aux_u32 == 0
-                && (header.flags & FLAG_CALLABLE) == 0 && header.shape.is_dynamic()
-                && header.elements.is_none() && header.proto == object_proto && object_proto_plain;
-            if plain {
-                self.write_cached_plain_object(id, header, ctx, depth, layouts)?;
-                return Ok(true);
-            }
-            if header.kind == ObjectKind::Array && header.shape == ShapeId::DENSE_ARRAY
-                && header.proto == array_proto && array_proto_plain {
-                self.push_stack(id)?;
-                let result = self.write_array(header, ctx, depth, layouts);
-                self.pop_stack();
-                return result.map(|()| true);
-            }
+        let plain = header.kind == ObjectKind::Ordinary
+            && header.aux_u32 == 0
+            && (header.flags & FLAG_CALLABLE) == 0
+            && header.shape.is_dynamic()
+            && header.elements.is_none()
+            && header.proto == self.object_proto
+            && self.object_proto_plain;
+        if plain {
+            self.write_cached_plain_object(id, header, ctx, depth, layouts)?;
+            return Ok(true);
+        }
+        if header.kind == ObjectKind::Array
+            && header.shape == ShapeId::DENSE_ARRAY
+            && header.proto == self.array_proto
+            && self.array_proto_plain
+        {
+            self.push_stack(id)?;
+            let result = self.write_array(header, ctx, depth, layouts);
+            self.pop_stack();
+            return result.map(|()| true);
         }
         self.write_object_slow(id, header, ctx, depth, layouts)
     }
@@ -400,38 +343,30 @@ impl Serializer<'_> {
         depth: usize,
         layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
     ) -> Result<bool, FastError> {
-        if header.kind == ObjectKind::Date && header.shape == ShapeId::EMPTY {
-            let date_ok = match &self.mode {
-                Mode::Direct {
-                    date_proto,
-                    date_proto_plain,
-                    ..
-                } => header.proto == *date_proto && *date_proto_plain,
-                Mode::Raw => false,
-            };
-            if date_ok {
-                self.write_date_iso(f64::from_bits(header.payload));
-                return Ok(true);
-            }
+        if header.kind == ObjectKind::Date
+            && header.shape == ShapeId::EMPTY
+            && header.proto == self.date_proto
+            && self.date_proto_plain
+        {
+            self.write_date_iso(f64::from_bits(header.payload));
+            return Ok(true);
         }
-        if self.mode.is_direct()
-            && (is_exotic(header)
-                || is_raw_json_header(header)
-                || is_boxed_wrapper_header(header)
-                || needs_lookup(header)
-                || !self.is_plain_proto(ctx.heap, header.proto))
+        if is_exotic(header)
+            || is_raw_json_header(header)
+            || is_boxed_wrapper_header(header)
+            || needs_lookup(header)
+            || !self.is_plain_proto(ctx.heap, header.proto)
         {
             return Err(FastError::Fallback);
         }
         if is_callable(header) {
-            if self.mode.is_direct() && has_own(ctx.heap, header, Atom::TO_JSON) {
+            if has_own(ctx.heap, header, Atom::TO_JSON) {
                 return Err(FastError::Fallback);
             }
             return Ok(false);
         }
         let is_array = header.kind == ObjectKind::Array || header.shape == ShapeId::DENSE_ARRAY;
         if is_array
-            && self.mode.is_direct()
             && header.shape != ShapeId::DENSE_ARRAY
             && has_own(ctx.heap, header, Atom::TO_JSON)
         {
@@ -465,31 +400,13 @@ impl Serializer<'_> {
         let Some(id) = proto else {
             return true;
         };
-        let (object_proto, array_proto, object_proto_plain, array_proto_plain, other_plain_protos) =
-            match &mut self.mode {
-                Mode::Direct {
-                    object_proto,
-                    array_proto,
-                    object_proto_plain,
-                    array_proto_plain,
-                    other_plain_protos,
-                    ..
-                } => (
-                    *object_proto,
-                    *array_proto,
-                    *object_proto_plain,
-                    *array_proto_plain,
-                    other_plain_protos,
-                ),
-                Mode::Raw => return true,
-            };
-        if Some(id) == object_proto {
-            return object_proto_plain;
+        if Some(id) == self.object_proto {
+            return self.object_proto_plain;
         }
-        if Some(id) == array_proto {
-            return array_proto_plain;
+        if Some(id) == self.array_proto {
+            return self.array_proto_plain;
         }
-        if other_plain_protos.contains(&id) {
+        if self.other_plain_protos.contains(&id) {
             return true;
         }
         let mut current = Some(id);
@@ -500,8 +417,8 @@ impl Serializer<'_> {
             }
             current = header.proto;
         }
-        if other_plain_protos.len() < 8 {
-            other_plain_protos.push(id);
+        if self.other_plain_protos.len() < 8 {
+            self.other_plain_protos.push(id);
         }
         true
     }
@@ -523,7 +440,7 @@ impl Serializer<'_> {
             return Ok(());
         }
         let Some(dense) = kind.as_dense() else {
-            return self.write_sparse_array(kind, ctx, depth, layouts);
+            return Err(FastError::Fallback);
         };
         match dense {
             DenseView::Empty => {
@@ -613,10 +530,7 @@ impl Serializer<'_> {
     ) -> Result<(), FastError> {
         self.out.push_ascii_byte(b'[');
         let compact = self.gap.is_empty();
-        if compact
-            && self.mode.is_direct()
-            && let Some(arr) = layouts.as_deref_mut()
-        {
+        if compact && let Some(arr) = layouts.as_deref_mut() {
             self.write_value_array_fast(items, ctx, depth, arr)?;
             self.out.push_ascii_byte(b']');
             return Ok(());
@@ -630,11 +544,7 @@ impl Serializer<'_> {
                 self.write_array_separator(index, depth);
             }
             if value.is_empty() {
-                if self.mode.is_direct() {
-                    return Err(FastError::Fallback);
-                }
-                self.out.push_ascii(b"null");
-                continue;
+                return Err(FastError::Fallback);
             }
             if !self.write_value(value, ctx, depth + 1, layouts.as_deref_mut())? {
                 self.out.push_ascii(b"null");
@@ -646,36 +556,17 @@ impl Serializer<'_> {
         self.out.push_ascii_byte(b']');
         Ok(())
     }
+}
 
-    #[optimize(size)]
-    fn write_sparse_array(
-        &mut self,
-        kind: &ElementsKind,
-        ctx: &Ctx<'_>,
-        depth: usize,
-        mut layouts: Option<&mut [JsonLayoutEntry; JSON_LAYOUTS]>,
-    ) -> Result<(), FastError> {
-        if self.mode.is_direct() {
-            return Err(FastError::Fallback);
-        }
-        let length = kind.len();
-        self.out.push_ascii_byte(b'[');
-        for index in 0..length {
-            ctx.charge_work(1).map_err(FastError::Error)?;
-            self.out.check()?;
-            self.write_array_separator(index as usize, depth);
-            let value = kind.get(index);
-            if let Some(value) = value
-                && self.write_value(value, ctx, depth + 1, layouts.as_deref_mut())?
-            {
-                continue;
-            }
-            self.out.push_ascii(b"null");
-        }
-        self.newline_indent(depth);
-        self.out.push_ascii_byte(b']');
-        Ok(())
-    }
+/// Appends a JSON string literal to `out` for any string, including non-ASCII text.
+pub(crate) fn push_json_string_full(out: &mut String, value: Value, heap: &Heap) -> bool {
+    let Some(id) = value.as_string() else {
+        return false;
+    };
+    let mut buf = JsonBuf::default();
+    write_string(&mut buf, id, heap);
+    out.push_str(&buf.into_lossy_string());
+    true
 }
 
 /// Appends a JSON string literal to `out` for ASCII strings, without a temporary buffer.

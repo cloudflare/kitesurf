@@ -473,8 +473,10 @@ fn two_way_pair_alignment_keeps_even_and_odd_hash_neighbors() {
             crate::value::Value::from_i32(22)
         )
     );
-    let base = super::proto_cache::index_of(proto_id.raw(), a1) & !1;
-    let entries = vm.proto_cache.entries.as_deref().expect("entries");
+    let base = super::proto_cache::index_of(proto_id.raw(), a1)
+        & (super::proto_cache::PROTO_ENTRIES - 1)
+        & !1;
+    let entries = vm.proto_cache.proto.as_deref().expect("proto entries");
     let kept = [entries[base].key.subject, entries[base + 1].key.subject];
     let s1 = super::proto_cache::subject(proto_id.raw(), a1);
     let s2 = super::proto_cache::subject(proto_id.raw(), a2);
@@ -497,8 +499,9 @@ fn two_way_pair_alignment_keeps_even_and_odd_hash_neighbors() {
     let (pa1, pa2) = ppair.expect("colliding place pair");
     assert_eq!(super::place(vm, shape, pa1), None);
     assert_eq!(super::place(vm, shape, pa2), None);
-    let pbase = super::proto_cache::index_of(shape.0, pa1) & !1;
-    let places = vm.proto_cache.places.as_deref().expect("places");
+    let pbase =
+        super::proto_cache::index_of(shape.0, pa1) & (super::proto_cache::SHAPE_ENTRIES - 1) & !1;
+    let places = vm.proto_cache.shapes.as_deref().expect("shapes");
     let pkept = [places[pbase].subject, places[pbase + 1].subject];
     let ps1 = super::proto_cache::subject(shape.0, pa1);
     let ps2 = super::proto_cache::subject(shape.0, pa2);

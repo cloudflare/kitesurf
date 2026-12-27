@@ -11,320 +11,7 @@ use crate::value::{ElementsId, Value};
 use super::{FLAG_EXTENSIBLE, ObjectKind, SlabClass};
 #[cfg(not(feature = "gc_zeal"))]
 use crate::value::{ObjectId, ShapeId};
-const SPARE_PAIR_CAP: usize = 2;
-const SPARE_QUAD_CAP: usize = 4;
-const SPARE_I32_CAP: usize = 8;
-const MAX_SPARE_PAIRS: usize = 12288;
-const MAX_SPARE_QUADS: usize = 4096;
-const MAX_SPARE_I32S: usize = 16384;
-
-/// Reusable small element buffers left behind by swept arrays, mirroring `SpareLists`.
-/// Avoids allocator churn for `Object.entries` pairs and short `slice`/`concat` arrays.
-#[derive(Debug, Default)]
-pub(super) struct SpareElements {
-    pub(super) pairs: Vec<Vec<Value>>,
-    pub(super) quads: Vec<Vec<Value>>,
-    i32s: Vec<Vec<i32>>,
-    pub(super) pairs_taken: u32,
-    pub(super) quads_taken: u32,
-    i32s_taken: u32,
-    pairs_limit: u32,
-    quads_limit: u32,
-    i32s_limit: u32,
-}
-impl Clone for SpareElements {
-    fn clone(&self) -> Self {
-        Self::default()
-    }
-}
-#[cfg(not(feature = "gc_zeal"))]
-#[inline(always)]
-fn copy_small_i32(dst: &mut [i32], src: &[i32]) {
-    match (dst, src) {
-        ([d0, d1, d2, d3], &[s0, s1, s2, s3]) => (*d0, *d1, *d2, *d3) = (s0, s1, s2, s3),
-        ([d0, d1, d2], &[s0, s1, s2]) => (*d0, *d1, *d2) = (s0, s1, s2),
-        ([d0, d1], &[s0, s1]) => (*d0, *d1) = (s0, s1),
-        ([d0], &[s0]) => *d0 = s0,
-        (dst, src) => dst.copy_from_slice(src),
-    }
-}
-impl SpareElements {
-    #[cfg(not(feature = "gc_zeal"))]
-    #[inline(always)]
-    pub(super) fn take_pair_with(&mut self, first: Value, second: Value) -> Vec<Value> {
-        self.pairs_taken = self.pairs_taken.saturating_add(1);
-        if let Some(mut list) = self.pairs.pop() {
-            if let [a, b] = list.as_mut_slice() {
-                *a = first;
-                *b = second;
-                return list;
-            }
-            return Self::refill_pair_cold(list, first, second);
-        }
-        Self::alloc_pair_cold(first, second)
-    }
-    #[cfg(not(feature = "gc_zeal"))]
-    #[cold]
-    #[inline(never)]
-    fn refill_pair_cold(mut list: Vec<Value>, first: Value, second: Value) -> Vec<Value> {
-        list.clear();
-        list.push(first);
-        list.push(second);
-        list
-    }
-    #[cfg(not(feature = "gc_zeal"))]
-    #[cold]
-    #[inline(never)]
-    fn alloc_pair_cold(first: Value, second: Value) -> Vec<Value> {
-        vec![first, second]
-    }
-    #[cfg(not(feature = "gc_zeal"))]
-    #[inline(always)]
-    pub(super) fn take_values_from(&mut self, src: &[Value]) -> Vec<Value> {
-        if src.len() == SPARE_PAIR_CAP {
-            return self.take_pair_with(src[0], src[1]);
-        }
-        if src.len() <= SPARE_QUAD_CAP {
-            self.quads_taken = self.quads_taken.saturating_add(1);
-            if let Some(mut list) = self.quads.pop() {
-                if let Some(dst) = list.get_mut(..src.len()) {
-                    dst.copy_from_slice(src);
-                    list.truncate(src.len());
-                    return list;
-                }
-                return Self::refill_values_cold(list, src);
-            }
-            return Self::alloc_quad_cold(src);
-        }
-        Self::alloc_values_cold(src)
-    }
-    #[cfg(not(feature = "gc_zeal"))]
-    #[cold]
-    #[inline(never)]
-    fn refill_values_cold(mut list: Vec<Value>, src: &[Value]) -> Vec<Value> {
-        list.clear();
-        list.extend_from_slice(src);
-        list
-    }
-    #[cfg(not(feature = "gc_zeal"))]
-    #[cold]
-    #[inline(never)]
-    fn alloc_quad_cold(src: &[Value]) -> Vec<Value> {
-        let mut v = Vec::with_capacity(SPARE_QUAD_CAP);
-        v.extend_from_slice(src);
-        v
-    }
-    #[cfg(not(feature = "gc_zeal"))]
-    #[cold]
-    #[inline(never)]
-    fn alloc_values_cold(src: &[Value]) -> Vec<Value> {
-        src.to_vec()
-    }
-    #[cfg(not(feature = "gc_zeal"))]
-    #[inline(always)]
-    pub(super) fn take_i32_slice(&mut self, src: &[i32]) -> Vec<i32> {
-        if src.len() <= SPARE_I32_CAP {
-            self.i32s_taken = self.i32s_taken.saturating_add(1);
-            if let Some(mut list) = self.i32s.pop() {
-                if let Some(dst) = list.get_mut(..src.len()) {
-                    copy_small_i32(dst, src);
-                    list.truncate(src.len());
-                    return list;
-                }
-                return Self::refill_i32_slice_cold(list, src);
-            }
-            return Self::alloc_i32_slice_cold(src);
-        }
-        Self::alloc_i32_large_cold(src)
-    }
-    #[cfg(not(feature = "gc_zeal"))]
-    #[cold]
-    #[inline(never)]
-    fn refill_i32_slice_cold(mut list: Vec<i32>, src: &[i32]) -> Vec<i32> {
-        list.clear();
-        list.extend_from_slice(src);
-        list
-    }
-    #[cfg(not(feature = "gc_zeal"))]
-    #[cold]
-    #[inline(never)]
-    fn alloc_i32_slice_cold(src: &[i32]) -> Vec<i32> {
-        let mut v = Vec::with_capacity(SPARE_I32_CAP);
-        v.extend_from_slice(src);
-        v
-    }
-    #[cfg(not(feature = "gc_zeal"))]
-    #[cold]
-    #[inline(never)]
-    fn alloc_i32_large_cold(src: &[i32]) -> Vec<i32> {
-        src.to_vec()
-    }
-    #[cfg(not(feature = "gc_zeal"))]
-    #[inline(always)]
-    pub(super) fn take_i32_concat(&mut self, left: &[i32], right: &[i32]) -> Vec<i32> {
-        let total = left.len() + right.len();
-        if total <= SPARE_I32_CAP {
-            self.i32s_taken = self.i32s_taken.saturating_add(1);
-            if let Some(mut list) = self.i32s.pop() {
-                if let Some(dst) = list.get_mut(..total) {
-                    let (a, b) = dst.split_at_mut(left.len());
-                    copy_small_i32(a, left);
-                    copy_small_i32(b, right);
-                    list.truncate(total);
-                    return list;
-                }
-                return Self::refill_i32_concat_cold(list, left, right);
-            }
-            return Self::alloc_i32_concat_cold(left, right, SPARE_I32_CAP);
-        }
-        Self::alloc_i32_concat_cold(left, right, total)
-    }
-    #[cfg(not(feature = "gc_zeal"))]
-    #[cold]
-    #[inline(never)]
-    fn refill_i32_concat_cold(mut list: Vec<i32>, left: &[i32], right: &[i32]) -> Vec<i32> {
-        list.clear();
-        list.extend_from_slice(left);
-        list.extend_from_slice(right);
-        list
-    }
-    #[cfg(not(feature = "gc_zeal"))]
-    #[cold]
-    #[inline(never)]
-    fn alloc_i32_concat_cold(left: &[i32], right: &[i32], cap: usize) -> Vec<i32> {
-        let mut v = Vec::with_capacity(cap);
-        v.extend_from_slice(left);
-        v.extend_from_slice(right);
-        v
-    }
-    #[inline(always)]
-    pub(super) fn wants_pair(&self, len: usize) -> bool {
-        len == SPARE_PAIR_CAP && self.pairs.len() < self.pairs_limit as usize
-    }
-    #[inline(always)]
-    pub(super) fn wants_quad(&self, len: usize) -> bool {
-        len >= 3 && self.quads.len() < self.quads_limit as usize
-    }
-    #[inline(always)]
-    pub(super) fn wants_i32(&self, len: usize) -> bool {
-        len >= 4 && self.i32s.len() < self.i32s_limit as usize
-    }
-    fn update_pool<T>(pool: &mut Vec<Vec<T>>, taken: &mut u32, limit: &mut u32, max: usize) {
-        let want = (*taken as usize).min(max);
-        *taken = 0;
-        *limit = want as u32;
-        if want == 0 {
-            if pool.capacity() > 0 {
-                *pool = Vec::new();
-            }
-            return;
-        }
-        if pool.len() > want {
-            pool.truncate(want);
-        }
-        if pool.capacity() > want.saturating_mul(2).max(64) {
-            pool.shrink_to_fit();
-        }
-    }
-    #[inline(never)]
-    pub(super) fn begin_sweep(&mut self) {
-        Self::update_pool(
-            &mut self.pairs,
-            &mut self.pairs_taken,
-            &mut self.pairs_limit,
-            MAX_SPARE_PAIRS,
-        );
-        Self::update_pool(
-            &mut self.quads,
-            &mut self.quads_taken,
-            &mut self.quads_limit,
-            MAX_SPARE_QUADS,
-        );
-        Self::update_pool(
-            &mut self.i32s,
-            &mut self.i32s_taken,
-            &mut self.i32s_limit,
-            MAX_SPARE_I32S,
-        );
-    }
-    #[inline(always)]
-    pub(super) fn keep_pair(&mut self, list: Vec<Value>) {
-        if self.pairs.len() < self.pairs.capacity() {
-            self.pairs.push(list);
-            return;
-        }
-        self.keep_pair_grow(list);
-    }
-    #[cold]
-    #[inline(never)]
-    fn keep_pair_grow(&mut self, list: Vec<Value>) {
-        let limit = self.pairs_limit as usize;
-        if self.pairs.len() >= limit {
-            return;
-        }
-        let next = (self.pairs.capacity().max(8) * 2).min(limit);
-        self.pairs.reserve_exact(next - self.pairs.len());
-        self.pairs.push(list);
-    }
-    #[inline(always)]
-    pub(super) fn keep_quad(&mut self, list: Vec<Value>) {
-        if self.quads.len() < self.quads.capacity() {
-            self.quads.push(list);
-            return;
-        }
-        self.keep_quad_grow(list);
-    }
-    #[cold]
-    #[inline(never)]
-    fn keep_quad_grow(&mut self, list: Vec<Value>) {
-        let limit = self.quads_limit as usize;
-        if self.quads.len() >= limit {
-            return;
-        }
-        let next = (self.quads.capacity().max(8) * 2).min(limit);
-        self.quads.reserve_exact(next - self.quads.len());
-        self.quads.push(list);
-    }
-    #[inline(always)]
-    pub(super) fn keep_i32(&mut self, list: Vec<i32>) {
-        if self.i32s.len() < self.i32s.capacity() {
-            self.i32s.push(list);
-            return;
-        }
-        self.keep_i32_grow(list);
-    }
-    #[cold]
-    #[inline(never)]
-    fn keep_i32_grow(&mut self, list: Vec<i32>) {
-        let limit = self.i32s_limit as usize;
-        if self.i32s.len() >= limit {
-            return;
-        }
-        let next = (self.i32s.capacity().max(8) * 2).min(limit);
-        self.i32s.reserve_exact(next - self.i32s.len());
-        self.i32s.push(list);
-    }
-    pub(super) fn trim(&mut self) {
-        let pair_keep = (self.pairs_limit as usize).min(1024);
-        self.pairs.truncate(pair_keep);
-        self.pairs.shrink_to_fit();
-        let quad_keep = (self.quads_limit as usize).min(512);
-        self.quads.truncate(quad_keep);
-        self.quads.shrink_to_fit();
-        let i32_keep = (self.i32s_limit as usize).min(512);
-        self.i32s.truncate(i32_keep);
-        self.i32s.shrink_to_fit();
-    }
-    #[cfg(test)]
-    pub(super) fn capacity_bytes(&self) -> usize {
-        self.pairs.capacity() * size_of::<Vec<Value>>()
-            + self.pairs.len() * SPARE_PAIR_CAP * size_of::<Value>()
-            + self.quads.capacity() * size_of::<Vec<Value>>()
-            + self.quads.len() * SPARE_QUAD_CAP * size_of::<Value>()
-            + self.i32s.capacity() * size_of::<Vec<i32>>()
-            + self.i32s.len() * SPARE_I32_CAP * size_of::<i32>()
-    }
-}
+use super::spare_elements::{SPARE_I32_CAP, SPARE_PAIR_CAP, SPARE_QUAD_CAP, SpareElements};
 #[cfg(not(feature = "gc_zeal"))]
 #[inline(always)]
 fn packed_i32_slice(kind: Option<&ElementsKind>) -> Option<&[i32]> {
@@ -617,6 +304,106 @@ impl super::Heap {
         self.alloc_count += 1;
         self.allocs_since_gc[0] = self.allocs_since_gc[0].saturating_add(1);
         Value::from_object(ObjectId::from_raw(granule).expect("granted slab granule is nonzero"))
+    }
+
+    /// Clones the inline slots and shape of `source` into a fresh object.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(never)]
+    pub(crate) fn alloc_cloned_inline_fast(
+        &mut self,
+        class: SlabClass,
+        proto: Option<ObjectId>,
+        source: ObjectId,
+        inline: u16,
+        shape: ShapeId,
+    ) -> Value {
+        let id = self.alloc_ordinary_empty(class, proto);
+        self.copy_inline_and_shape(id, source, inline, shape);
+        Value::from_object(id)
+    }
+
+    /// Allocates a dense `[a, b]` array using `InlineI32` or a pooled pair buffer.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline]
+    pub(crate) fn alloc_pair_array(
+        &mut self,
+        first: Value,
+        second: Value,
+        proto: Option<ObjectId>,
+    ) -> Value {
+        let elem_raw = if first.is_i32() && second.is_i32() {
+            self.alloc_inline_i32_slot(2, first.as_i32_unchecked(), second.as_i32_unchecked(), 0)
+        } else {
+            let pair_vec = self.elements.spares.take_pair_with(first, second);
+            let raw = self.alloc_packed_values_slot(pair_vec);
+            if self.elements.slots.has_grown() {
+                self.ask_for_look();
+            }
+            raw
+        };
+        self.alloc_dense_array_cell_raw(elem_raw, proto)
+    }
+
+    /// Allocates an array of [key, value] pairs for `Object.entries`-style builtins.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(never)]
+    pub(crate) fn alloc_entry_arrays(
+        &mut self,
+        keys: &[Value],
+        vals: &[Value],
+        proto: Option<ObjectId>,
+    ) -> Value {
+        debug_assert!(keys.len() <= 8 && keys.len() == vals.len());
+        let len = keys.len().min(8);
+        let mut pairs = [Value::UNDEFINED; 8];
+        for index in 0..len {
+            let pair_vec = self
+                .elements
+                .spares
+                .take_pair_with(keys[index], vals[index]);
+            let pair_elems = self.alloc_packed_values_slot(pair_vec);
+            pairs[index] = self.alloc_dense_array_cell_raw(pair_elems, proto);
+        }
+        let outer_elems = if len == 1 {
+            self.alloc_inline_value_slot(pairs[0])
+        } else {
+            let outer = self.elements.spares.take_values_from(&pairs[..len]);
+            self.alloc_packed_values_slot(outer)
+        };
+        if self.elements.slots.has_grown() {
+            self.ask_for_look();
+        }
+        self.alloc_dense_array_cell_raw(outer_elems, proto)
+    }
+
+    /// Reads the entry keys and values from an existing array cell into `alloc_entry_arrays`.
+    #[cfg(not(feature = "gc_zeal"))]
+    #[inline(never)]
+    pub(crate) fn alloc_entry_arrays_inline(
+        &mut self,
+        id: ObjectId,
+        key_elems: ElementsId,
+        len: usize,
+        proto: Option<ObjectId>,
+    ) -> Option<Value> {
+        if len == 0 || len > 8 {
+            return None;
+        }
+        let mut keys = [Value::UNDEFINED; 8];
+        match self.elements.get(key_elems) {
+            Some(ElementsKind::PackedValues(slice)) if slice.len() == len => {
+                keys[..len].copy_from_slice(slice);
+            }
+            Some(ElementsKind::InlineValue(key)) if len == 1 => keys[0] = *key,
+            _ => return None,
+        }
+        let start = id.raw() as usize + 2;
+        let cells = self.cells.get(start..start + len.div_ceil(2))?;
+        let mut vals = [Value::UNDEFINED; 8];
+        for (slot, value) in vals.iter_mut().take(len).enumerate() {
+            *value = Value(cells[slot >> 1][slot & 1]);
+        }
+        Some(self.alloc_entry_arrays(&keys[..len], &vals[..len], proto))
     }
 
     /// Allocates an `InlineI32` elements slot without `ElementsKind` shadow-stack copies or `Drop`.

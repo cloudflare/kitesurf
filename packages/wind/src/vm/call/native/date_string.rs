@@ -426,25 +426,26 @@ pub(crate) fn raise_regexp_error(vm: &mut Vm, pcs: u64, error: crate::error::JsE
     Packed::from(exception::raise_error(vm, instr_pc, error)).to_bits()
 }
 
+/// The magic of a stateless native getter that reads only its receiver's header or payload.
 #[inline]
-pub(crate) fn fast_getter_kind(vm: &Vm, callee: ObjectId) -> u8 {
+pub(crate) fn native_getter_magic(vm: &Vm, callee: ObjectId) -> Option<u16> {
     match Native::find(vm, callee).map(|native| native.shortcut) {
-        Some(Shortcut::DV_BYTE_LENGTH) => 2,
-        Some(Shortcut::AB_BYTE_LENGTH | Shortcut::MAP_SIZE | Shortcut::SET_SIZE) => 1,
-        _ => 0,
+        Some(Shortcut::DV_BYTE_LENGTH) => Some(crate::vm::ic::NATIVE_DV_BYTE_LENGTH),
+        Some(Shortcut::AB_BYTE_LENGTH) => Some(crate::vm::ic::NATIVE_AB_BYTE_LENGTH),
+        Some(Shortcut::MAP_SIZE) => Some(crate::vm::ic::NATIVE_MAP_SIZE),
+        Some(Shortcut::SET_SIZE) => Some(crate::vm::ic::NATIVE_SET_SIZE),
+        _ => None,
     }
 }
 
+/// Runs a cached stateless native getter by the magic recorded with it.
 #[inline(never)]
-pub(crate) fn run_fast_getter(vm: &Vm, callee: ObjectId, id: ObjectId) -> Value {
-    let Some(native) = Native::find(vm, callee) else {
-        return Value::EMPTY;
-    };
-    match native.shortcut {
-        Shortcut::DV_BYTE_LENGTH => super::data_view::dv_byte_length_id(vm, id),
-        Shortcut::AB_BYTE_LENGTH => super::data_view::ab_byte_length_id(vm, id),
-        Shortcut::MAP_SIZE => map_size_id(vm, id),
-        Shortcut::SET_SIZE => set_size_id(vm, id),
+pub(crate) fn run_fast_getter(vm: &Vm, magic: u16, id: ObjectId) -> Value {
+    match magic {
+        crate::vm::ic::NATIVE_DV_BYTE_LENGTH => super::data_view::dv_byte_length_id(vm, id),
+        crate::vm::ic::NATIVE_AB_BYTE_LENGTH => super::data_view::ab_byte_length_id(vm, id),
+        crate::vm::ic::NATIVE_MAP_SIZE => map_size_id(vm, id),
+        crate::vm::ic::NATIVE_SET_SIZE => set_size_id(vm, id),
         _ => Value::EMPTY,
     }
 }

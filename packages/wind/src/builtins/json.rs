@@ -6,8 +6,9 @@
 
 use super::array::is_array_value;
 use super::json_codec::{
-    JsonSources, json_parse_string_with_sources, json_stringify_value, member_separator,
-    newline_indent, push_json_string, type_error, validate_json_primitive, write_number_json,
+    JsonSources, json_parse_string_with_sources, member_separator, newline_indent,
+    push_json_string, push_json_string_full, type_error, validate_json_primitive,
+    write_number_json,
 };
 use super::object::{define_data, is_callable, is_proxy_header};
 use super::{R, arg, err, fresh_object, method, sval, to_num, to_str, to_text, with_roots};
@@ -509,10 +510,8 @@ impl StringifyState {
             return Ok(());
         }
         if value.is_string() {
-            if !push_json_string(&mut self.out, value, &vm.heap)
-                && let Some(text) = json_stringify_value(value, &vm.heap, &vm.atoms, None)?
-            {
-                self.out.push_str(&text);
+            if !push_json_string(&mut self.out, value, &vm.heap) {
+                push_json_string_full(&mut self.out, value, &vm.heap);
             }
             return Ok(());
         }
@@ -683,10 +682,9 @@ fn write_key(out: &mut String, vm: &mut Vm, host: &mut dyn HostHooks<Vm>, key: V
     if push_json_string(out, value, &vm.heap) {
         return Ok(());
     }
-    let Some(text) = json_stringify_value(value, &vm.heap, &vm.atoms, None)? else {
+    if !push_json_string_full(out, value, &vm.heap) {
         return Err(type_error("invalid JSON key"));
-    };
-    out.push_str(&text);
+    }
     Ok(())
 }
 

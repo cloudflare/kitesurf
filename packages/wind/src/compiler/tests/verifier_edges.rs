@@ -240,7 +240,7 @@ fn new_object_verifies_five_slab_classes_and_rejects_higher() {
         assert_eq!(verify_chunk(&chunk).is_ok(), class <= 4, "class {class}");
     }
     for (class, ok) in [(2u16, true), (5, false)] {
-        let bx = (class << 13) | crate::heap::NEW_OBJECT_LEARN;
+        let bx = (class << 13) | crate::compiler::bytecode::NEW_OBJECT_PRESIZE;
         let chunk = ChunkBody {
             max_regs: 1,
             code: Box::from([
