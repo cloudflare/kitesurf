@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::geometry::{is_full_rect, rect_fits_plane, row_span};
-use super::lifecycle::RenderTarget;
+use super::lifecycle::{depth_plane_mut, RenderTarget};
 use super::plane::{srgb_pack, to_u8, ColorPlane, TileClean, TILE_CLEAN_SIZE};
 use super::state::Rect;
 use std::rc::Rc;
@@ -211,7 +211,7 @@ impl RenderTarget {
                 && clamped.to_bits() == self.clean.depth_val.to_bits();
         self.materialize_depth();
         if !all_clean {
-            if let Some(buf) = self.depth.as_mut() {
+            if let Some(buf) = depth_plane_mut(&mut self.depth) {
                 fill_plane_f32(buf, width, height, rect, clamped);
             }
         }

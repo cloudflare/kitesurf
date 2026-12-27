@@ -839,7 +839,10 @@ fn blit_depth_scales_nearest_neighbour() {
     let src = seeded_depth(4, 4);
     let mut dst = sentinel_depth(2, 2);
     dst.blit_depth_from(&src, [0, 0, 4, 4], [0, 0, 2, 2], None);
-    assert_eq!(dst.depth.as_ref().unwrap(), &[1.0, 3.0, 9.0, 11.0]);
+    assert_eq!(
+        dst.depth.as_ref().unwrap().as_slice(),
+        &[1.0, 3.0, 9.0, 11.0]
+    );
     // A depthless target is left alone rather than trapping.
     let mut plain = RenderTarget::new(2, 2, false, false).expect("target");
     plain.blit_depth_from(&src, [0, 0, 4, 4], [0, 0, 2, 2], None);
@@ -852,7 +855,7 @@ fn blit_depth_flips_when_the_source_rect_is_reversed() {
     let mut dst = sentinel_depth(4, 4);
     dst.blit_depth_from(&src, [0, 4, 4, -4], [0, 0, 4, 4], None);
     assert_eq!(
-        dst.depth.as_ref().unwrap(),
+        dst.depth.as_ref().unwrap().as_slice(),
         &[12.0, 13.0, 14.0, 15.0, 8.0, 9.0, 10.0, 11.0, 4.0, 5.0, 6.0, 7.0, 0.0, 1.0, 2.0, 3.0]
     );
 }

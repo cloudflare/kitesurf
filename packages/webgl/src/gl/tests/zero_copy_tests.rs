@@ -515,3 +515,120 @@ fn exact_rgba16f_fbo_sync_stores_f16_in_gl_orientation() {
     assert_eq!(Rc::strong_count(fbo_plane_rc(&ctx, fbo)), 1);
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
 }
+
+fn depth_texture(ctx: &mut GlContext) -> u32 {
+    let tex = ctx.create_texture();
+    ctx.bind_texture(constants::TEXTURE_2D, tex);
+    ctx.tex_image_2d(
+        constants::TEXTURE_2D,
+        0,
+        constants::DEPTH_COMPONENT32F,
+        W as i32,
+        H as i32,
+        constants::DEPTH_COMPONENT,
+        constants::FLOAT,
+        None,
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MIN_FILTER,
+        constants::NEAREST as i32,
+    );
+    ctx.tex_parameteri(
+        constants::TEXTURE_2D,
+        constants::TEXTURE_MAG_FILTER,
+        constants::NEAREST as i32,
+    );
+    tex
+}
+
+fn depth_fbo(ctx: &mut GlContext, color: u32, depth: u32) -> u32 {
+    let fbo = ctx.create_framebuffer();
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::COLOR_ATTACHMENT0,
+        constants::TEXTURE_2D,
+        color,
+        0,
+    );
+    ctx.framebuffer_texture_2d(
+        constants::FRAMEBUFFER,
+        constants::DEPTH_ATTACHMENT,
+        constants::TEXTURE_2D,
+        depth,
+        0,
+    );
+    fbo
+}
+
+fn fbo_depth_rc(ctx: &GlContext, fbo: u32) -> &Rc<Vec<f32>> {
+    ctx.framebuffers
+        .get(&fbo)
+        .expect("fbo")
+        .target
+        .depth
+        .as_ref()
+        .expect("depth plane")
+}
+
+fn tex_depth_rc(ctx: &GlContext, texture: u32) -> &Rc<Vec<f32>> {
+    let level = ctx
+        .textures
+        .get(&texture)
+        .expect("texture")
+        .test_level(0, 0)
+        .expect("level 0");
+    match &level.data {
+        TexelData::Depth(rc) => rc,
+        other => panic!("expected Depth level storage, got {other:?}"),
+    }
+}
+
+/// Balanced depth sync shares the FBO plane `Rc` with its texture in O(1). A draw that
+/// samples that texture keeps the plane shared and isolates the depth write through
+/// copy-on-write; a later clear releases the stale reference and re-shares the new plane.
+#[test]
+fn balanced_fbo_depth_sync_shares_plane_and_cows_on_write() {
+    let mut ctx = quality_context(GlQuality::balanced());
+    bind_fullscreen_quad(&mut ctx);
+    let solid = solid_program(&mut ctx);
+    let color = float_texture(&mut ctx, constants::RGBA16F);
+    let depth = depth_texture(&mut ctx);
+    let fbo = depth_fbo(&mut ctx, color, depth);
+
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    ctx.enable(constants::DEPTH_TEST);
+    draw_solid(&mut ctx, solid, [0.0, 0.0, 0.0, 1.0]);
+    ctx.sync_framebuffer(fbo);
+    assert!(
+        Rc::ptr_eq(fbo_depth_rc(&ctx, fbo), tex_depth_rc(&ctx, depth)),
+        "depth sync copied the plane instead of sharing it"
+    );
+    let snapshot = tex_depth_rc(&ctx, depth).as_slice().to_vec();
+    assert!(
+        snapshot.iter().any(|&z| z != 1.0),
+        "the draw must write depth before sharing"
+    );
+
+    // Holding an extra shared reference forces copy-on-write when the FBO writes depth.
+    let held = Rc::clone(tex_depth_rc(&ctx, depth));
+    ctx.clear_depth(0.75);
+    ctx.clear(constants::DEPTH_BUFFER_BIT);
+    ctx.sync_framebuffer(fbo);
+    assert!(
+        !Rc::ptr_eq(fbo_depth_rc(&ctx, fbo), &held),
+        "a shared depth plane with an external reference must copy on write"
+    );
+    assert_eq!(held.as_slice(), snapshot.as_slice());
+    drop(held);
+    ctx.clear_depth(0.25);
+    ctx.clear(constants::DEPTH_BUFFER_BIT);
+    ctx.sync_framebuffer(fbo);
+    assert!(
+        Rc::ptr_eq(fbo_depth_rc(&ctx, fbo), tex_depth_rc(&ctx, depth)),
+        "re-sync after clear shares the new depth plane"
+    );
+    assert!(tex_depth_rc(&ctx, depth).iter().all(|&z| z == 0.25));
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}

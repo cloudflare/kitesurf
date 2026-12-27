@@ -1280,7 +1280,7 @@ fn clear_stencil_masked_scissor_matches_reference() {
 fn clear_depth_scissor_matches_reference() {
     let (width, height) = (5u32, 4u32);
     let mut target = RenderTarget::new(width, height, true, false).unwrap();
-    let mut expected = target.depth.clone().unwrap();
+    let mut expected = target.depth.as_ref().unwrap().as_slice().to_vec();
     let rect = target.gl_scissor_to_topdown(Some(Rect {
         x: 2,
         y: 1,
@@ -1302,7 +1302,10 @@ fn clear_depth_scissor_matches_reference() {
             h: 2,
         }),
     );
-    assert_eq!(target.depth.as_ref().unwrap(), &expected);
+    assert_eq!(
+        target.depth.as_ref().unwrap().as_slice(),
+        expected.as_slice()
+    );
     // A cleared full target starts from ones, so an all-fill case is exact.
     target.clear_depth(0.0, true, None);
     target.materialize_depth();

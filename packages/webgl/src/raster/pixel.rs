@@ -61,7 +61,7 @@ pub(super) fn write_pixel_planes(
         }
     }
     if state.depth.test_enabled && state.depth.write_mask {
-        if let Some(buf) = target.depth.as_mut() {
+        if let Some(buf) = crate::target::depth_plane_mut(&mut target.depth) {
             buf[idx] = depth;
         }
     }

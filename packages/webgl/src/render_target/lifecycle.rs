@@ -48,6 +48,14 @@ impl HzBlock {
     }
 }
 
+/// Mutable depth plane, isolating a plane shared with a texture through copy-on-write.
+#[inline]
+pub(crate) fn depth_plane_mut(depth: &mut Option<Rc<Vec<f32>>>) -> Option<&mut [f32]> {
+    depth
+        .as_mut()
+        .map(|plane| Rc::make_mut(plane).as_mut_slice())
+}
+
 /// Off-screen framebuffer with up to `MAX_MRT_OUTPUTS` color planes, depth and stencil.
 #[derive(Clone, Debug)]
 pub struct RenderTarget {
@@ -55,7 +63,7 @@ pub struct RenderTarget {
     pub height: u32,
     /// Color attachments; slot 0 is the primary plane and is always allocated.
     pub colors: [Option<ColorPlane>; MAX_MRT_OUTPUTS],
-    pub depth: Option<Vec<f32>>,
+    pub depth: Option<Rc<Vec<f32>>>,
     pub stencil: Option<Vec<u8>>,
     /// Which grid tiles of each plane still equal a clear value.
     pub clean: TileClean,
@@ -132,7 +140,7 @@ impl RenderTarget {
             height,
             colors,
             depth: if has_depth {
-                Some(vec![1.0; count])
+                Some(Rc::new(vec![1.0; count]))
             } else {
                 None
             },
@@ -183,7 +191,7 @@ impl RenderTarget {
             height,
             colors,
             depth: if has_depth {
-                Some(vec![1.0; count])
+                Some(Rc::new(vec![1.0; count]))
             } else {
                 None
             },
@@ -215,7 +223,7 @@ impl RenderTarget {
         }
         let count = plane_len(width, height, 1);
         if self.depth.is_some() {
-            self.depth = Some(vec![1.0; count]);
+            self.depth = Some(Rc::new(vec![1.0; count]));
         }
         if self.stencil.is_some() {
             self.stencil = Some(vec![0; count]);
@@ -368,7 +376,7 @@ impl RenderTarget {
         let (w, h) = (self.width, self.height);
         let (tiles_x, tiles_y) = (self.clean.tiles_x, self.clean.tiles_y);
         let clean = &self.clean.depth;
-        if let Some(buf) = self.depth.as_mut() {
+        if let Some(buf) = depth_plane_mut(&mut self.depth) {
             if TileClean::all_clean(clean, tiles_x, tiles_y) {
                 let len = w as usize * h as usize;
                 if let Some(plane) = buf.get_mut(..len) {
@@ -418,7 +426,7 @@ impl RenderTarget {
         let (w, h) = (self.width, self.height);
         let clean = &self.clean.depth;
         let (tiles_x, tiles_y) = (self.clean.tiles_x, self.clean.tiles_y);
-        if let Some(buf) = self.depth.as_mut() {
+        if let Some(buf) = depth_plane_mut(&mut self.depth) {
             fill_clean_tiles_in_rect(buf, w, h, tiles_x, tiles_y, clean, rect, value);
         }
     }

@@ -1770,7 +1770,7 @@ impl GlContext {
         }
         if old_dirty & FBO_DEPTH_DIRTY_BIT != 0 {
             // The dirty target plane holds newer bytes than the renderbuffer.
-        } else if let Some(depth_buf) = target.depth.as_mut() {
+        } else if let Some(depth_buf) = crate::target::depth_plane_mut(&mut target.depth) {
             if skip_hydrate & FBO_DEPTH_DIRTY_BIT == 0 {
                 self.hydrate_plane(
                     id,
@@ -1840,9 +1840,10 @@ impl GlContext {
                         copy_color_plane_into(dst, src, false);
                     }
                 }
-                if let (Some(dst), Some(src)) =
-                    (slice.depth.as_deref_mut(), target.depth.as_deref())
-                {
+                if let (Some(dst), Some(src)) = (
+                    crate::target::depth_plane_mut(&mut slice.depth),
+                    target.depth.as_deref(),
+                ) {
                     copy_depth_plane_into(dst, src, false);
                 }
                 if let (Some(dst), Some(src)) = (slice.stencil.as_mut(), target.stencil.as_deref())
@@ -3226,10 +3227,11 @@ impl GlContext {
         false
     }
 
-    /// Drops stale shared float payloads before an FBO's color planes are written. A balanced
-    /// sync shares the FBO plane's `Rc` into its texture; releasing that texture reference
-    /// first keeps the next write in place. Sampled textures stay shared so feedback loops
-    /// keep copy-on-write, and callers mark released planes dirty so reads re-sync them.
+    /// Drops stale shared float payloads before an FBO's color or depth planes are written.
+    /// A balanced sync shares the FBO plane's `Rc` into its texture; releasing that texture
+    /// reference first keeps the next write in place. Sampled textures stay shared so
+    /// feedback loops keep copy-on-write, and callers mark released planes dirty so reads
+    /// re-sync them.
     #[inline(never)]
     pub(super) fn release_stale_fbo_shared_tex(
         &mut self,
@@ -3288,6 +3290,38 @@ impl GlContext {
                 replace_counter_bytes(&mut self.memory_bytes, old_bytes, new_bytes);
                 released = true;
             }
+        }
+        let shared_depth = if color_mask & FBO_DEPTH_DIRTY_BIT == 0 {
+            None
+        } else {
+            self.framebuffers.get(&fbo_id).and_then(|fbo| {
+                let Some(Attachment::Texture {
+                    id,
+                    level,
+                    face,
+                    layer,
+                }) = fbo.depth
+                else {
+                    return None;
+                };
+                if layer > 0 || sampled.contains(&id) {
+                    return None;
+                }
+                let plane_rc = fbo.target.depth.as_ref()?;
+                Some((id, face, level.max(0) as usize, Rc::clone(plane_rc)))
+            })
+        };
+        let Some((tex_id, face, level, plane_rc)) = shared_depth else {
+            return released;
+        };
+        let Some(texture) = self.textures.get_mut(&tex_id) else {
+            return released;
+        };
+        let old_bytes = texture.byte_size();
+        if texture.detach_shared_depth_level(face, level, &plane_rc) {
+            let new_bytes = texture.byte_size();
+            replace_counter_bytes(&mut self.memory_bytes, old_bytes, new_bytes);
+            released = true;
         }
         released
     }
@@ -3649,7 +3683,7 @@ impl GlContext {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sync_depth_plane_to_attachment(
         depth: Option<Attachment>,
-        depth_buf: &[f32],
+        depth_buf: &Rc<Vec<f32>>,
         width: u32,
         height: u32,
         y_flip_store: bool,
@@ -3681,7 +3715,8 @@ impl GlContext {
                 if layered {
                     texture.upload_layer_depth_f32_flipped(level, layer, width, height, depth_buf);
                 } else if y_flip_store {
-                    texture.upload_depth_f32_topdown(face, level, width, height, depth_buf);
+                    let shared = Rc::clone(depth_buf);
+                    texture.install_depth_f32_topdown_shared(face, level, width, height, shared);
                 } else {
                     texture.upload_depth_f32_flipped(face, level, width, height, depth_buf);
                 }

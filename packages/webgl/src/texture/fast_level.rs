@@ -1083,7 +1083,7 @@ mod tests {
                     for r in (0..h as usize).rev() {
                         rows.extend_from_slice(&d[r * row..(r + 1) * row]);
                     }
-                    TexelData::Depth(rows)
+                    TexelData::Depth(std::rc::Rc::new(rows))
                 }
                 other => other,
             }
@@ -1288,7 +1288,7 @@ mod tests {
                     w,
                     h,
                     TexFormat::Depth32F,
-                    TexelData::Depth(depth_texels(w, h)),
+                    TexelData::Depth(std::rc::Rc::new(depth_texels(w, h))),
                     flipped,
                 );
                 for filter in [FilterMode::Nearest, FilterMode::Linear] {

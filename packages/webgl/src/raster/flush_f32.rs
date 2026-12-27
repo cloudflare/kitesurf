@@ -476,7 +476,7 @@ impl<'a> Raster<'a> {
             return;
         };
         let mut depth_px: Option<&mut [f32]> = if write_depth {
-            let d = depth.as_deref_mut().and_then(|b| b.get_mut(..cap));
+            let d = crate::target::depth_plane_mut(depth).and_then(|b| b.get_mut(..cap));
             debug_assert!(d.is_some(), "depth plane must match target size");
             d
         } else {
@@ -624,7 +624,7 @@ impl<'a> Raster<'a> {
             return;
         }
         let mut depth_slice: Option<&mut [f32]> = if write_depth {
-            depth.as_deref_mut()
+            crate::target::depth_plane_mut(depth)
         } else {
             None
         };
@@ -1310,7 +1310,7 @@ mod tests {
         match (&a.depth, &b.depth) {
             (Some(da), Some(db)) => {
                 assert_eq!(da.len(), db.len(), "{label}: depth length");
-                for (i, (x, y)) in da.iter().zip(db).enumerate() {
+                for (i, (x, y)) in da.iter().zip(db.iter()).enumerate() {
                     assert_eq!(x.to_bits(), y.to_bits(), "{label}: depth {i}");
                 }
             }
@@ -1357,8 +1357,7 @@ mod tests {
             v.copy_from_slice(color_init);
         }
         if depth_present {
-            fast.depth
-                .as_mut()
+            crate::target::depth_plane_mut(&mut fast.depth)
                 .expect("depth")
                 .copy_from_slice(depth_init);
         }
@@ -1375,7 +1374,7 @@ mod tests {
             .as_f32_mut()
             .expect("expected Rgba32F");
         let mut depth_slice = if write_depth {
-            depth.as_deref_mut()
+            crate::target::depth_plane_mut(depth)
         } else {
             None
         };
@@ -1515,7 +1514,7 @@ mod tests {
                             );
                         } else if depth_present {
                             let d = fast.depth.as_ref().expect("depth");
-                            assert_eq!(d, &depth_init[..], "{label}: depth untouched");
+                            assert_eq!(d.as_slice(), &depth_init[..], "{label}: depth untouched");
                         }
                         if force {
                             let f = match fast.colors[0].as_ref().expect("color") {

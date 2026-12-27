@@ -25,6 +25,7 @@ mod state;
 mod tests;
 
 pub(crate) use geometry::dst_topdown_region;
+pub(crate) use lifecycle::depth_plane_mut;
 pub use lifecycle::{RenderTarget, MAX_TARGET_DIM};
 pub use plane::{ColorFormat, ColorPlane, Rgba8Bytes, TileClean, TILE_CLEAN_SIZE};
 pub use readback::{

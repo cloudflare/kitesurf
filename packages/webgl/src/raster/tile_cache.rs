@@ -986,7 +986,7 @@ mod tests {
                 *byte = (i as u8).wrapping_mul(7).wrapping_add(3);
             }
         }
-        if let Some(depth) = target.depth.as_mut() {
+        if let Some(depth) = crate::target::depth_plane_mut(&mut target.depth) {
             for (i, value) in depth.iter_mut().enumerate() {
                 *value = ((i % 97) as f32) / 97.0;
             }

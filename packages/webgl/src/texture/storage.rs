@@ -866,7 +866,13 @@ impl Texture {
             return Err("face index out of range");
         };
         ensure_levels(levels, level);
-        let mut uploaded = MipLevel::new(width, height, 1, prev_format, TexelData::Depth(depth));
+        let mut uploaded = MipLevel::new(
+            width,
+            height,
+            1,
+            prev_format,
+            TexelData::Depth(Rc::new(depth)),
+        );
         uploaded.gl_internal_format = prev_gl.0;
         uploaded.gl_type = prev_gl.1;
         if level < levels.len() {
@@ -1567,6 +1573,7 @@ impl Texture {
             if l.width == width && l.height == height && l.depth.max(1) == 1 && l.format.is_depth()
             {
                 if let TexelData::Depth(dst) = &mut l.data {
+                    let dst = Rc::make_mut(dst);
                     if dst.len() == texels {
                         for row in 0..h {
                             let src = (h - 1 - row) * w;
@@ -1705,6 +1712,57 @@ impl Texture {
         }
     }
 
+    /// Installs a top-down depth plane as `Depth` storage, sharing `depth` with the FBO
+    /// plane in O(1) with no copy or allocation. Returns false when the level cannot hold it.
+    #[inline(never)]
+    pub(crate) fn install_depth_f32_topdown_shared(
+        &mut self,
+        face: usize,
+        level: usize,
+        width: u32,
+        height: u32,
+        depth: Rc<Vec<f32>>,
+    ) -> bool {
+        let texels = (width as usize).saturating_mul(height as usize);
+        if width > MAX_TEXTURE_DIM
+            || height > MAX_TEXTURE_DIM
+            || level >= MAX_MIP_LEVELS
+            || face >= self.expected_faces()
+            || depth.len() != texels
+        {
+            return false;
+        }
+        self.is_float = true;
+        self.ensure_faces();
+        let prev_gl = self.level_gl_format(face, level).unwrap_or((0, 0));
+        let prev_format = self
+            .level_format(face, level)
+            .filter(|format| format.is_depth())
+            .unwrap_or(TexFormat::Depth32F);
+        let Some(levels) = self.faces.get_mut(face) else {
+            return false;
+        };
+        if let Some(l) = levels.get_mut(level) {
+            if l.width == width && l.height == height && l.depth.max(1) == 1 && l.format.is_depth()
+            {
+                l.data = TexelData::Depth(depth);
+                l.set_y_flipped(true);
+                return true;
+            }
+        }
+        ensure_levels(levels, level);
+        let mut stored = MipLevel::new(width, height, 1, prev_format, TexelData::Depth(depth));
+        stored.gl_internal_format = prev_gl.0;
+        stored.gl_type = prev_gl.1;
+        stored.set_y_flipped(true);
+        if level < levels.len() {
+            levels[level] = stored;
+        } else {
+            levels.push(stored);
+        }
+        true
+    }
+
     /// Shared top-down `F32` payload of a level whose dimensions and format match an FBO plane.
     pub(crate) fn shared_topdown_f32(
         &self,
@@ -1752,69 +1810,24 @@ impl Texture {
         true
     }
 
-    /// Uploads a top-down depth plane as `Depth` storage and marks the level `y_flipped`,
-    /// reusing the existing `Vec<f32>` with one flat copy when it already fits.
-    pub(crate) fn upload_depth_f32_topdown(
+    /// Drops a level's shared `Depth` payload when it is the same allocation as `plane`.
+    pub(crate) fn detach_shared_depth_level(
         &mut self,
         face: usize,
         level: usize,
-        width: u32,
-        height: u32,
-        depth: &[f32],
-    ) {
-        let texels = (width as usize).saturating_mul(height as usize);
-        if width > MAX_TEXTURE_DIM
-            || height > MAX_TEXTURE_DIM
-            || level >= MAX_MIP_LEVELS
-            || face >= self.expected_faces()
-            || depth.len() < texels
-        {
-            return;
-        }
-        self.is_float = true;
-        self.ensure_faces();
-        let prev_gl = self.level_gl_format(face, level).unwrap_or((0, 0));
-        let prev_format = self
-            .level_format(face, level)
-            .filter(|format| format.is_depth())
-            .unwrap_or(TexFormat::Depth32F);
-        let Some(levels) = self.faces.get_mut(face) else {
-            return;
+        plane: &Rc<Vec<f32>>,
+    ) -> bool {
+        let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) else {
+            return false;
         };
-        ensure_levels(levels, level);
-        let mut reused = false;
-        if let Some(l) = levels.get_mut(level) {
-            if l.width == width && l.height == height && l.depth.max(1) == 1 && l.format.is_depth()
-            {
-                if let TexelData::Depth(dst) = &mut l.data {
-                    if dst.len() == texels {
-                        dst.copy_from_slice(&depth[..texels]);
-                        reused = true;
-                    }
-                }
-            }
-            if reused {
-                l.set_y_flipped(true);
-            }
+        let TexelData::Depth(tex_rc) = &mut l.data else {
+            return false;
+        };
+        if !Rc::ptr_eq(tex_rc, plane) {
+            return false;
         }
-        if reused {
-            return;
-        }
-        let mut stored = MipLevel::new(
-            width,
-            height,
-            1,
-            prev_format,
-            TexelData::Depth(depth[..texels].to_vec()),
-        );
-        stored.gl_internal_format = prev_gl.0;
-        stored.gl_type = prev_gl.1;
-        stored.set_y_flipped(true);
-        if level < levels.len() {
-            levels[level] = stored;
-        } else {
-            levels.push(stored);
-        }
+        *tex_rc = Rc::new(Vec::new());
+        true
     }
 
     /// Replaces a full RGBA8 level 0, reusing the existing `Vec<u8>` when the only level already
@@ -2500,7 +2513,7 @@ impl Texture {
             w,
             h,
             TexFormat::Depth32F,
-            TexelData::Depth(flipped),
+            TexelData::Depth(Rc::new(flipped)),
         );
     }
 

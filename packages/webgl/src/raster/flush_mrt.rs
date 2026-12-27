@@ -90,7 +90,7 @@ impl<'a> Raster<'a> {
         let RenderTarget { colors, depth, .. } = &mut *self.target;
         let variant = usize::from(front);
         let depth_buf: Option<&mut [f32]> = if write_depth {
-            depth.as_deref_mut()
+            crate::target::depth_plane_mut(depth)
         } else {
             None
         };
@@ -378,7 +378,7 @@ impl<'a> Raster<'a> {
         }
         let width = target.width as usize;
         let height = target.height as usize;
-        let Some(depth_buf) = target.depth.as_mut() else {
+        let Some(depth_buf) = crate::target::depth_plane_mut(&mut target.depth) else {
             return false;
         };
         let Some(Some(ColorPlane::Rgba8(px))) = target.colors.get_mut(0) else {

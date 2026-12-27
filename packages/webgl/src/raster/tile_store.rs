@@ -567,7 +567,7 @@ pub(super) fn store_tile(
     if plan.depth_store {
         let mut bits = cache.dirty_depth & span;
         if bits != 0 {
-            if let Some(plane) = target.depth.as_mut() {
+            if let Some(plane) = crate::target::depth_plane_mut(&mut target.depth) {
                 while bits != 0 {
                     let r = bits.trailing_zeros() as usize;
                     bits &= bits - 1;

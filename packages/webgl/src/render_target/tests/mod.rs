@@ -358,7 +358,7 @@ fn srgb_bytes(target: &RenderTarget) -> &[u8] {
 /// Depth and stencil planes seeded so every texel is `row * width + column`, top-down.
 fn seeded_depth(width: u32, height: u32) -> RenderTarget {
     let mut target = RenderTarget::new(width, height, true, true).expect("target");
-    if let Some(depth) = target.depth.as_mut() {
+    if let Some(depth) = crate::target::depth_plane_mut(&mut target.depth) {
         for (idx, d) in depth.iter_mut().enumerate() {
             *d = idx as f32;
         }
@@ -374,7 +374,7 @@ fn seeded_depth(width: u32, height: u32) -> RenderTarget {
 /// Depth/stencil planes pre-filled with a sentinel, so untouched texels are unambiguous.
 fn sentinel_depth(width: u32, height: u32) -> RenderTarget {
     let mut target = RenderTarget::new(width, height, true, true).expect("target");
-    if let Some(depth) = target.depth.as_mut() {
+    if let Some(depth) = crate::target::depth_plane_mut(&mut target.depth) {
         depth.fill(99.0);
     }
     if let Some(stencil) = target.stencil.as_mut() {

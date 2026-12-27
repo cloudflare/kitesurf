@@ -6,6 +6,7 @@
 
 use super::msaa;
 use super::prelude::*;
+use std::rc::Rc;
 
 /// Per-call vertex cap, leaving room for a full 2048x2048 `gl_VertexID` point sweep
 /// (4,194,304 vertices) while draws stream in chunks within the context budget.
@@ -2845,6 +2846,24 @@ impl GlContext {
             ) {
                 self.mark_fbo_dirty_mask(draw_fbo, draw_color_mask);
                 early_color_dirty = true;
+            }
+        }
+        // A shared depth plane is released the same way so depth writes stay in place.
+        let depth_mask = self.draw_depth_stencil_dirty_mask(draw_fbo) & FBO_DEPTH_DIRTY_BIT;
+        let depth_shared = depth_mask != 0
+            && self.framebuffers.get(&draw_fbo).is_some_and(|fbo| {
+                matches!(fbo.depth, Some(Attachment::Texture { layer: 0, .. }))
+                    && fbo
+                        .target
+                        .depth
+                        .as_ref()
+                        .is_some_and(|plane| Rc::strong_count(plane) > 1)
+            });
+        if depth_shared {
+            let mut sampled = [0u32; MAX_SAMPLERS * 2];
+            let sampled_count = self.sampled_texture_ids(pid, &mut sampled);
+            if self.release_stale_fbo_shared_tex(draw_fbo, depth_mask, &sampled[..sampled_count]) {
+                self.mark_fbo_dirty_mask(draw_fbo, depth_mask);
             }
         }
         let Some(program) = self.programs.get(&pid) else {

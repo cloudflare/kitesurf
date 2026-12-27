@@ -717,7 +717,7 @@ mod tests {
             format,
             gl_internal_format: format_gl,
             gl_type: 0x1406,
-            data: TexelData::Depth(vec![depth]),
+            data: TexelData::Depth(std::rc::Rc::new(vec![depth])),
             y_flipped: false,
         });
         tex
@@ -839,7 +839,7 @@ mod tests {
             format: TexFormat::Depth32F,
             gl_internal_format: 0x8CAC,
             gl_type: 0x1406,
-            data: TexelData::Depth(vec![0.25, 0.5]),
+            data: TexelData::Depth(std::rc::Rc::new(vec![0.25, 0.5])),
             y_flipped: false,
         });
         let x = Lane16::splat_f32(0.5);

@@ -1559,7 +1559,7 @@ mod tests {
             .collect();
         let mut tex = Texture::new(TextureTarget::Tex2D);
         if flipped {
-            tex.upload_depth_f32_topdown(0, 0, width, height, &depths);
+            tex.install_depth_f32_topdown_shared(0, 0, width, height, Rc::new(depths));
         } else {
             tex.upload_depth_f32(0, 0, width, height, &depths)
                 .expect("depth upload");
