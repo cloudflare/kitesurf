@@ -198,12 +198,10 @@ fn remap_cube_tap(face: usize, x: i32, y: i32, size: i32) -> Option<(usize, i32,
     Some((tface ^ 1, s, t))
 }
 
-/// Reads one texel from `face` at a GL-oriented texel coordinate, applying sRGB decoding and
-/// the stored row orientation.
-fn fetch_face_texel(tex: &Texture, level: usize, face: usize, x: i32, y: i32) -> [f32; 4] {
-    let Some(level) = tex.faces.get(face).and_then(|faces| faces.get(level)) else {
-        return [0.0, 0.0, 0.0, 1.0];
-    };
+/// Reads one tap from a resolved cube level at GL-oriented `(x, y)`, clamping to the level
+/// and applying its stored row orientation.
+#[inline(always)]
+fn read_face_level_texel(level: &MipLevel, x: i32, y: i32) -> [f32; 4] {
     let w = level.width as i32;
     let h = level.height as i32;
     if w <= 0 || h <= 0 {
@@ -213,6 +211,15 @@ fn fetch_face_texel(tex: &Texture, level: usize, face: usize, x: i32, y: i32) ->
     let y = y.clamp(0, h - 1);
     let sy = if level.y_flipped() { h - 1 - y } else { y } as usize;
     read_cube_level_texel(level, sy * w as usize + x)
+}
+
+/// Reads one texel from `face` at a GL-oriented texel coordinate, applying sRGB decoding and
+/// the stored row orientation.
+fn fetch_face_texel(tex: &Texture, level: usize, face: usize, x: i32, y: i32) -> [f32; 4] {
+    let Some(level) = tex.faces.get(face).and_then(|faces| faces.get(level)) else {
+        return [0.0, 0.0, 0.0, 1.0];
+    };
+    read_face_level_texel(level, x, y)
 }
 
 /// Expands one RGB565 word to a normalized `Lane4` RGBA vector (`a = 1.0`).
@@ -384,6 +391,109 @@ fn blend_cube_interior(
     }
 }
 
+/// Converts one RGBA tap into a 4-channel `Lane4` for blending.
+#[inline(always)]
+fn tap_lane4(c: [f32; 4]) -> Lane4 {
+    Lane4::from_f32s(c[0], c[1], c[2], c[3])
+}
+
+/// Replaces the missing-corner tap with the average of the other three taps.
+#[inline(always)]
+fn average_cube_corner(colors: &mut [[f32; 4]; 4], missing: usize) {
+    let mut sum = Lane4::zero();
+    for (i, c) in colors.iter().enumerate() {
+        if i == missing {
+            continue;
+        }
+        sum = sum.add(tap_lane4(*c));
+    }
+    let avg = sum.div(Lane4::splat_f32(3.0)).to_f32s();
+    if let Some(slot) = colors.get_mut(missing) {
+        *slot = avg;
+    }
+}
+
+/// Neighbour face along `(-1,0), (1,0), (0,-1), (0,1)` for each face of a 1x1 cube level.
+const CUBE_1X1_NEIGHBOR: [[usize; 4]; 6] = [
+    [4, 5, 2, 3],
+    [5, 4, 2, 3],
+    [1, 0, 5, 4],
+    [1, 0, 4, 5],
+    [1, 0, 2, 3],
+    [0, 1, 2, 3],
+];
+
+/// Linear seam taps of a cube face: in-bounds taps read `base_level` directly, out-of-bounds
+/// taps remap onto adjacent faces, and a missing corner averages its three neighbours.
+#[cold]
+#[inline(never)]
+fn sample_cube_seam_taps(
+    tex: &Texture,
+    level: usize,
+    face: usize,
+    size: i32,
+    x0: i32,
+    y0: i32,
+) -> [[f32; 4]; 4] {
+    let base_level = tex.faces.get(face).and_then(|faces| faces.get(level));
+    let mut colors = [[0.0f32; 4]; 4];
+    let mut missing = None;
+    for (i, slot) in colors.iter_mut().enumerate() {
+        let x = x0 + (i & 1) as i32;
+        let y = y0 + (i >> 1) as i32;
+        if (0..size).contains(&x) && (0..size).contains(&y) {
+            if let Some(level_ref) = base_level {
+                *slot = read_face_level_texel(level_ref, x, y);
+            } else {
+                *slot = [0.0, 0.0, 0.0, 1.0];
+            }
+        } else if let Some((f, sx, sy)) = remap_cube_tap(face, x, y, size) {
+            *slot = fetch_face_texel(tex, level, f, sx, sy);
+        } else {
+            missing = Some(i);
+        }
+    }
+    if let Some(missing) = missing {
+        average_cube_corner(&mut colors, missing);
+    }
+    colors
+}
+
+/// Linear taps of a 1x1 cube level: self and its two edge neighbours plus their average for
+/// the out-of-bounds corner tap. `x0` and `y0` are `-1` or `0`.
+#[cold]
+#[inline(never)]
+fn sample_cube_1x1_taps(
+    tex: &Texture,
+    level: usize,
+    face: usize,
+    x0: i32,
+    y0: i32,
+) -> [[f32; 4]; 4] {
+    let nbr = CUBE_1X1_NEIGHBOR.get(face).copied().unwrap_or([face; 4]);
+    let self_c = fetch_face_texel(tex, level, face, 0, 0);
+    let h_face = if x0 < 0 { nbr[0] } else { nbr[1] };
+    let v_face = if y0 < 0 { nbr[2] } else { nbr[3] };
+    let h_c = fetch_face_texel(tex, level, h_face, 0, 0);
+    let v_c = fetch_face_texel(tex, level, v_face, 0, 0);
+    let mut out = [[0.0f32; 4]; 4];
+    let mut missing = None;
+    for (i, slot) in out.iter_mut().enumerate() {
+        let x = x0 + (i & 1) as i32;
+        let y = y0 + (i >> 1) as i32;
+        match (x, y) {
+            (0, 0) => *slot = self_c,
+            (0, _) => *slot = v_c,
+            (_, 0) => *slot = h_c,
+            _ => missing = Some(i),
+        }
+    }
+    if let Some(missing) = missing {
+        average_cube_corner(&mut out, missing);
+    }
+    out
+}
+
 /// Samples one mip level of one cube face with `filter`, across face seams for `LINEAR`.
 pub(super) fn sample_cube_level_lod(
     tex: &Texture,
@@ -439,43 +549,20 @@ pub(super) fn sample_cube_level_lod(
                     row1 * w + x1u,
                 ];
                 read_cube_level_taps(level_ref, indices)
+            } else if size == 1 && height == 1 && matches!(x0, -1 | 0) && matches!(y0, -1 | 0) {
+                sample_cube_1x1_taps(tex, level, face, x0, y0)
             } else {
-                let mut colors = [[0.0f32; 4]; 4];
-                let mut missing = None;
-                for i in 0..4usize {
-                    let x = x0 + (i & 1) as i32;
-                    let y = y0 + (i >> 1) as i32;
-                    match remap_cube_tap(face, x, y, size) {
-                        Some((f, sx, sy)) => colors[i] = fetch_face_texel(tex, level, f, sx, sy),
-                        None => missing = Some(i),
-                    }
-                }
-                if let Some(missing) = missing {
-                    let mut sum = [0.0f32; 4];
-                    for (i, c) in colors.iter().enumerate() {
-                        if i == missing {
-                            continue;
-                        }
-                        for ch in 0..4 {
-                            sum[ch] += c[ch];
-                        }
-                    }
-                    if let Some(slot) = colors.get_mut(missing) {
-                        *slot = [sum[0] / 3.0, sum[1] / 3.0, sum[2] / 3.0, sum[3] / 3.0];
-                    }
-                }
-                colors
+                sample_cube_seam_taps(tex, level, face, size, x0, y0)
             };
-            let (c00, c10, c01, c11) = (colors[0], colors[1], colors[2], colors[3]);
-            let w00 = (1.0 - a) * (1.0 - b);
-            let w10 = a * (1.0 - b);
-            let w01 = (1.0 - a) * b;
-            let w11 = a * b;
-            let mut out = [0.0f32; 4];
-            for ch in 0..4 {
-                out[ch] = c00[ch] * w00 + c10[ch] * w10 + c01[ch] * w01 + c11[ch] * w11;
-            }
-            out
+            let a4 = Lane4::splat_f32(a);
+            let b4 = Lane4::splat_f32(b);
+            let c00 = tap_lane4(colors[0]);
+            let c10 = tap_lane4(colors[1]);
+            let c01 = tap_lane4(colors[2]);
+            let c11 = tap_lane4(colors[3]);
+            let top = c00.add(c10.sub(c00).mul(a4));
+            let bot = c01.add(c11.sub(c01).mul(a4));
+            top.add(bot.sub(top).mul(b4)).to_f32s()
         }
     }
 }
@@ -544,6 +631,49 @@ pub(super) fn cube_face_lanes(x: Lane4, y: Lane4, z: Lane4) -> ([usize; 4], [f32
     (faces, s.to_f32s(), t.to_f32s())
 }
 
+/// Blends one interior linear lane directly from a resolved cube level; `None` for seam,
+/// sRGB, compact or short buffers that need the general path.
+#[inline(always)]
+fn sample_cube_lane_interior(level_ref: &MipLevel, s: f32, t: f32) -> Option<[f32; 4]> {
+    let size = level_ref.width as i32;
+    let height = level_ref.height as i32;
+    if size <= 1 || height <= 1 {
+        return None;
+    }
+    let su = s * size as f32;
+    let tv = t * height as f32;
+    let xf = su - 0.5;
+    let yf = tv - 0.5;
+    let (x0f, y0f) = (xf.floor(), yf.floor());
+    let x0 = x0f as i32;
+    let y0 = y0f as i32;
+    let interior = (0..size - 1).contains(&x0) && (0..height - 1).contains(&y0);
+    if !interior {
+        return None;
+    }
+    let (a, b) = (xf - x0f, yf - y0f);
+    let (x0u, y0u) = (x0 as usize, y0 as usize);
+    let y1u = y0u + 1;
+    let (row0, row1) = if level_ref.y_flipped() {
+        let h = height as usize;
+        (h - 1 - y0u, h - 1 - y1u)
+    } else {
+        (y0u, y1u)
+    };
+    blend_cube_interior(level_ref, row0, row1, x0u, size as usize, a, b)
+}
+
+/// Samples one linear lane at `lvl`, taking the direct interior blend when available.
+#[inline(always)]
+fn sample_cube_lane_linear(tex: &Texture, lvl: usize, face: usize, s: f32, t: f32) -> [f32; 4] {
+    if let Some(level_ref) = tex.faces.get(face).and_then(|f| f.get(lvl)) {
+        if let Some(c) = sample_cube_lane_interior(level_ref, s, t) {
+            return c;
+        }
+    }
+    sample_cube_level_lod(tex, lvl, face, s, t, FilterMode::Linear)
+}
+
 /// Per-lane sample of already-projected cube face lanes at explicit LODs.
 #[inline(never)]
 pub(super) fn sample_cube_lod_from_lanes(
@@ -555,6 +685,39 @@ pub(super) fn sample_cube_lod_from_lanes(
     ls: [f32; 4],
 ) -> [Lane4; 4] {
     let mut out = [[0.0f32; 4]; 4];
+    let n_levels = tex.faces.first().map_or(0, |f| f.len());
+    let linear = state.min_filter == FilterMode::Linear && state.mag_filter == FilterMode::Linear;
+    let uniform = linear
+        && matches!(
+            state.mip_filter,
+            MipFilterMode::None | MipFilterMode::Nearest
+        )
+        && n_levels > 0
+        && (0..6).all(|f| tex.faces.get(f).is_some_and(|l| l.len() == n_levels));
+    if uniform {
+        let (base, max) = state.level_range(n_levels);
+        let last = max - base;
+        let mip_none = state.mip_filter == MipFilterMode::None;
+        for lane in 0..4 {
+            let face = faces[lane];
+            let lod = if ls[lane].is_finite() {
+                state.clamp_lod(ls[lane]).max(0.0)
+            } else {
+                0.0
+            };
+            let lvl = if lod <= 0.0 || mip_none {
+                base
+            } else {
+                base + nearest_level(lod.min(last as f32), last)
+            };
+            let c = sample_cube_lane_linear(tex, lvl, face, ss[lane], ts[lane]);
+            out[0][lane] = c[0];
+            out[1][lane] = c[1];
+            out[2][lane] = c[2];
+            out[3][lane] = c[3];
+        }
+        return lanes_from(out);
+    }
     for lane in 0..4 {
         let c = sample_cube_lod(tex, state, faces[lane], ss[lane], ts[lane], ls[lane]);
         for (ch, v) in c.into_iter().enumerate() {
@@ -990,6 +1153,136 @@ mod tests {
                 "f32 ch{ch}: {} vs {want}",
                 got[ch]
             );
+        }
+    }
+
+    #[test]
+    fn cube_1x1_neighbor_table_matches_remap_cube_tap() {
+        let dirs = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+        for (face, row) in CUBE_1X1_NEIGHBOR.iter().enumerate() {
+            for (&nbr, (dx, dy)) in row.iter().zip(dirs) {
+                assert_eq!(
+                    remap_cube_tap(face, dx, dy, 1),
+                    Some((nbr, 0, 0)),
+                    "face {face} direction ({dx}, {dy})"
+                );
+            }
+        }
+    }
+
+    fn reference_cube_seam_taps(tex: &Texture, face: usize, x0: i32, y0: i32) -> [[f32; 4]; 4] {
+        let mut colors = [[0.0f32; 4]; 4];
+        let mut missing = None;
+        for i in 0..4usize {
+            let x = x0 + (i & 1) as i32;
+            let y = y0 + (i >> 1) as i32;
+            match remap_cube_tap(face, x, y, 1) {
+                Some((f, sx, sy)) => colors[i] = fetch_face_texel(tex, 0, f, sx, sy),
+                None => missing = Some(i),
+            }
+        }
+        if let Some(missing) = missing {
+            let mut sum = [0.0f32; 4];
+            for (i, c) in colors.iter().enumerate() {
+                if i == missing {
+                    continue;
+                }
+                for ch in 0..4 {
+                    sum[ch] += c[ch];
+                }
+            }
+            if let Some(slot) = colors.get_mut(missing) {
+                *slot = [sum[0] / 3.0, sum[1] / 3.0, sum[2] / 3.0, sum[3] / 3.0];
+            }
+        }
+        colors
+    }
+
+    #[test]
+    fn cube_1x1_taps_match_remapped_reference() {
+        let tex = colored_cube(1);
+        for face in 0..6usize {
+            for &(x0, y0) in &[(-1, -1), (-1, 0), (0, -1), (0, 0)] {
+                let got = sample_cube_1x1_taps(&tex, 0, face, x0, y0);
+                let want = reference_cube_seam_taps(&tex, face, x0, y0);
+                assert_eq!(got, want, "face {face} x0 {x0} y0 {y0}");
+            }
+        }
+    }
+
+    fn mixed_face_cube(rgb565: bool) -> Texture {
+        let mut tex = Texture::new(TextureTarget::CubeMap);
+        for face in 0..6usize {
+            let mut size = 4u32;
+            for level in 0..3usize {
+                let mut bytes = Vec::with_capacity((size * size * 4) as usize);
+                for y in 0..size {
+                    for x in 0..size {
+                        let r = (x * 31 + y * 17 + face as u32 * 43 + level as u32 * 19) as u8;
+                        let g = (x * 11 + y * 29 + face as u32 * 7 + level as u32 * 13) as u8;
+                        let b = (x * 23 + y * 5 + face as u32 * 37 + level as u32 * 11) as u8;
+                        bytes.extend_from_slice(&[r, g, b, 255]);
+                    }
+                }
+                tex.upload_2d(
+                    face,
+                    level,
+                    size,
+                    size,
+                    TexFormat::Rgba8,
+                    TexDataType::UnsignedByte,
+                    Some(&bytes),
+                    UnpackParams::default(),
+                )
+                .expect("mixed cube upload");
+                if rgb565 {
+                    let data = {
+                        let TexelData::U8(u8s) = &tex.faces[face][level].data else {
+                            panic!("mixed cube upload should be U8");
+                        };
+                        TexelData::Rgb565(
+                            u8s.chunks_exact(4)
+                                .map(|px| pack565(px[0], px[1], px[2]))
+                                .collect(),
+                        )
+                    };
+                    tex.faces[face][level].data = data;
+                }
+                size = (size / 2).max(1);
+            }
+        }
+        tex
+    }
+
+    #[test]
+    fn cube_lod_from_lanes_mixed_faces_fast_path_matches_scalar() {
+        let faces = [0usize, 4, 2, 1];
+        let ss = [0.5f32, 0.0, 0.6, 0.5];
+        let ts = [0.5f32, 0.5, 0.6, 0.0];
+        let lods = [0.0f32, 0.6, 4.0, 0.6];
+        for rgb565 in [false, true] {
+            let tex = mixed_face_cube(rgb565);
+            for mip_filter in [MipFilterMode::None, MipFilterMode::Nearest] {
+                let state = SamplerState {
+                    min_filter: FilterMode::Linear,
+                    mag_filter: FilterMode::Linear,
+                    mip_filter,
+                    ..SamplerState::default()
+                };
+                let got = sample_cube_lod_from_lanes(&tex, &state, faces, ss, ts, lods);
+                for lane in 0..4 {
+                    let want =
+                        sample_cube_lod(&tex, &state, faces[lane], ss[lane], ts[lane], lods[lane]);
+                    for (ch, channel) in got.iter().enumerate() {
+                        let v = channel.to_f32s()[lane];
+                        assert!(
+                            (v - want[ch]).abs() <= 1e-5 || (v.is_nan() && want[ch].is_nan()),
+                            "rgb565={rgb565} {mip_filter:?} lane {lane} ch {ch}: {v} vs {}",
+                            want[ch]
+                        );
+                    }
+                }
+            }
         }
     }
 }

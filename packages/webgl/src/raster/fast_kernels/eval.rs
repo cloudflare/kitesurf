@@ -75,14 +75,23 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
     let consts = &tape.consts;
     // Every temporary lane is written before it is read, so the shared file needs no zeroing.
     let mut fast_unit: Option<(u8, Option<Fast2DUnit<'_>>)> = None;
-    let mut run_ctx = RunCtx {
-        deltas: UvDeltas::none(),
+    let env = TapeEnv {
         inputs,
+        uniforms,
         consts,
-        active,
     };
-    if FUSED && tape.uv_delta_count != 0 {
-        run_ctx.deltas.resolve_into(tape, uniforms);
+    let mut run_ctx = None;
+    if FUSED {
+        let mut ctx = RunCtx {
+            deltas: UvDeltas::none(),
+            inputs,
+            consts,
+            active,
+        };
+        if tape.uv_delta_count != 0 {
+            ctx.deltas.resolve_into(tape, uniforms);
+        }
+        run_ctx = Some(ctx);
     }
     let cache_fast_unit = FUSED || tape.multi_sample();
     let mut uv_i = 0usize;
@@ -98,7 +107,8 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
         if FUSED {
             op_pos += 1;
         }
-        let kind = op.kind() & 0x1f;
+        let full = op.kind();
+        let kind = full & 0x1f;
         if FUSED && kind.wrapping_sub(K_SAMPLE2D_MULS) < 2 {
             // A fused sample op resolves its unit once per run of taps that share it, so a
             // 9-tap blur reuses one level, filter and wrap resolution instead of per tap.
@@ -113,10 +123,13 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                 fast_unit.as_ref().and_then(|(_, unit)| unit.as_ref())
             };
             if kind == K_SAMPLE2D_MADD {
-                if op.kind() & 0x80 != 0 {
+                if full & 0x80 != 0 {
                     let regs = &mut *tape_regs;
+                    let Some(ctx) = run_ctx.as_ref() else {
+                        return false;
+                    };
                     let run_ok = unit.is_some()
-                        && run_ctx.deltas.all_scalar
+                        && ctx.deltas.all_scalar
                         && op.a() >> 6 == SRC_INPUT
                         && op.b() >> 6 == SRC_INPUT
                         && op.c() >= (SRC_CONST << 6);
@@ -125,7 +138,7 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                             regs,
                             ops.get(cur_pos..).unwrap_or(&[]),
                             tape.uv_ops.get(uv_i..).unwrap_or(&[]),
-                            &run_ctx,
+                            ctx,
                             unit,
                         )
                     } else {
@@ -142,37 +155,38 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                         regs,
                         op,
                         packed,
-                        inputs,
-                        uniforms,
+                        &env,
                         samplers,
                         active,
                         tape,
-                        &run_ctx.deltas,
+                        &ctx.deltas,
                         unit,
                     );
                 } else {
                     let regs = &mut *tape_regs;
-                    tape_sample2d_madd(regs, op, inputs, uniforms, consts, samplers, active, unit);
+                    tape_sample2d_madd(regs, op, &env, samplers, active, unit);
                 }
-            } else if op.kind() & 0x80 != 0 {
+            } else if full & 0x80 != 0 {
                 let regs = &mut *tape_regs;
+                let Some(ctx) = run_ctx.as_ref() else {
+                    return false;
+                };
                 let packed = tape.uv_ops.get(uv_i).copied().unwrap_or(0);
                 uv_i += 1;
                 tape_sample2d_muls_uv(
                     regs,
                     op,
                     packed,
-                    inputs,
-                    uniforms,
+                    &env,
                     samplers,
                     active,
                     tape,
-                    &run_ctx.deltas,
+                    &ctx.deltas,
                     unit,
                 );
             } else {
                 let regs = &mut *tape_regs;
-                tape_sample2d_muls(regs, op, inputs, uniforms, consts, samplers, active, unit);
+                tape_sample2d_muls(regs, op, &env, samplers, active, unit);
             }
             continue;
         }
@@ -187,106 +201,98 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
                 } else {
                     None
                 };
-                tape_sample2d(
-                    regs,
-                    op.head_key(),
-                    sampler,
-                    inputs,
-                    uniforms,
-                    consts,
-                    samplers,
-                    active,
-                    unit,
-                );
+                tape_sample2d(regs, op.head_key(), sampler, &env, samplers, active, unit);
             }
             K_DISCARD_IF => {
                 if let Some(m) = discard_mask.as_deref_mut() {
-                    tape_discard_if(&*regs, op, inputs, uniforms, consts, active, m);
+                    tape_discard_if(&*regs, op, &env, active, m);
                 }
             }
             K_DISCARD_CMP => {
                 if let Some(m) = discard_mask.as_deref_mut() {
-                    tape_discard_cmp(&*regs, op, inputs, uniforms, consts, active, m);
+                    tape_discard_cmp(&*regs, op, &env, active, m);
                 }
             }
             K_VMULS => {
-                if op.kind() & 0x80 != 0 {
-                    if !tape_vmul_chain(regs, op, inputs, uniforms, consts) {
+                if full & 0x80 == 0 {
+                    if !tape_vmuls(regs, op, &env) {
                         return false;
                     }
-                } else if !tape_vmuls(regs, op, inputs, uniforms, consts) {
+                } else if !tape_vmul_chain(regs, op, &env) {
                     return false;
                 }
             }
             K_VADD | K_VSUB | K_VMUL => {
-                if op.kind() & 0x80 != 0 {
-                    if !tape_vmul_chain(regs, op, inputs, uniforms, consts) {
+                if full & 0x80 == 0 {
+                    if !tape_vbin(regs, op, &env) {
                         return false;
                     }
-                } else if !tape_vbin(regs, op, inputs, uniforms, consts) {
+                } else if !tape_vmul_chain(regs, op, &env) {
                     return false;
                 }
             }
             K_SUB | K_ADD | K_MUL | K_DIV | K_MAX | K_MIN => {
-                if op.kind() & 0x80 != 0 {
-                    let ok = if op.kind() & 0x1f == K_MIN {
-                        tape_vec_clamp_s(regs, op, inputs, uniforms, consts)
+                if full & 0x80 == 0 {
+                    if full & 0x60 == 0 {
+                        if !scalar_bin_temps(regs, op.head_key(), kind)
+                            && !tape_scalar_bin_head(regs, op.head_key(), &env)
+                        {
+                            return false;
+                        }
+                    } else if !tape_vbin(regs, op, &env) {
+                        return false;
+                    }
+                } else {
+                    let ok = if kind == K_MIN {
+                        tape_vec_clamp_s(regs, op, &env)
                     } else {
-                        tape_smoothstep(regs, op, inputs, uniforms, consts)
+                        tape_smoothstep(regs, op, &env)
                     };
                     if !ok {
                         return false;
                     }
-                } else if op.kind() & 0x60 == 0 {
-                    if !scalar_bin_temps(regs, op.head_key(), kind)
-                        && !tape_scalar_bin_head(regs, op.head_key(), inputs, uniforms, consts)
-                    {
-                        return false;
-                    }
-                } else if !tape_vbin(regs, op, inputs, uniforms, consts) {
-                    return false;
                 }
             }
             K_VFMADDS => {
-                if !tape_vfmadds(regs, op.head_key(), op.c(), inputs, uniforms, consts) {
+                if !tape_vfmadds(regs, op.head_key(), op.c(), &env) {
                     return false;
                 }
             }
             K_MULADD => {
-                if op.kind() & 0x80 != 0 {
-                    tape_sin_madd(regs, op, inputs, uniforms, consts);
-                } else if !tape_vfmadds(regs, op.head_key(), op.c(), inputs, uniforms, consts) {
-                    return false;
+                if full & 0x80 == 0 {
+                    if !tape_vfmadds(regs, op.head_key(), op.c(), &env) {
+                        return false;
+                    }
+                } else {
+                    tape_sin_madd(regs, op, &env);
                 }
             }
             K_DOT3 => {
-                if !tape_dot3(regs, op, inputs, uniforms, consts) {
+                if !tape_dot3(regs, op, &env) {
                     return false;
                 }
             }
             K_DOT3_MAX => {
-                if op.kind() & 0x80 != 0 {
-                    if !tape_ext_dispatch::<N>(
-                        regs, op, inputs, uniforms, consts, samplers, active, aux,
-                    ) {
+                if full & 0x80 != 0 {
+                    if !tape_ext_dispatch::<N>(regs, op, &env, samplers, active, aux) {
                         return false;
                     }
-                } else if !tape_dot3_max(regs, op, inputs, uniforms, consts) {
+                } else if !tape_dot3_max(regs, op, &env) {
                     return false;
                 }
             }
             K_NORM3 => {
-                if !tape_norm3(regs, op, inputs, uniforms, consts) {
+                if !tape_norm3(regs, op, &env) {
                     return false;
                 }
             }
             K_NORM3_BIN => {
-                if !tape_norm3_bin(regs, op, inputs, uniforms, consts) {
+                if !tape_norm3_bin(regs, op, &env) {
                     return false;
                 }
             }
             _ => {
-                if !tape_cold_op(regs, op, inputs, uniforms, consts) {
+                if !tape_cold_op(regs, op, &env) {
                     return false;
                 }
             }
@@ -295,18 +301,16 @@ fn eval_tape_ops<const N: usize, const FUSED: bool>(
     let Some(out) = outs.first_mut() else {
         return false;
     };
-    tape_out(tape, tape_regs, inputs, uniforms, out);
+    tape_out(tape, tape_regs, &env, out);
     true
 }
 
-type TapeExtFn = fn(
-    &mut TapeRegs,
-    &MicroOp,
-    &[Lane16],
-    &[f32],
-    &[f32; MAX_TAPE_CONSTS],
-    &dyn TextureSampler,
-    &Lane16,
+type TapeExtFn = for<'a, 'b, 'c, 'd, 'e, 'f> fn(
+    &'a mut TapeRegs,
+    &'b MicroOp,
+    &'c TapeEnv<'d>,
+    &'e dyn TextureSampler,
+    &'f Lane16,
 ) -> bool;
 
 #[inline(never)]
@@ -314,13 +318,11 @@ type TapeExtFn = fn(
 fn tape_reflect3_entry(
     regs: &mut TapeRegs,
     op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
+    env: &TapeEnv<'_>,
     _samplers: &dyn TextureSampler,
     _active: &Lane16,
 ) -> bool {
-    tape_reflect3(regs, op, inputs, uniforms, consts)
+    tape_reflect3(regs, op, env)
 }
 
 #[inline(never)]
@@ -328,13 +330,11 @@ fn tape_reflect3_entry(
 fn tape_sincos_entry(
     regs: &mut TapeRegs,
     op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
+    env: &TapeEnv<'_>,
     _samplers: &dyn TextureSampler,
     _active: &Lane16,
 ) -> bool {
-    tape_sincos(regs, op, inputs, uniforms, consts)
+    tape_sincos(regs, op, env)
 }
 
 /// Runtime-indexed dispatch so `wasm-opt` cannot single-caller inline the outlined helpers.
@@ -353,9 +353,7 @@ const TAPE_EXT: [TapeExtFn; 6] = [
 fn tape_ext_extra(
     regs: &mut TapeRegs,
     op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
+    env: &TapeEnv<'_>,
     samplers: &dyn TextureSampler,
     active: &Lane16,
 ) -> bool {
@@ -366,7 +364,7 @@ fn tape_ext_extra(
     let Some(run) = TAPE_EXT.get(usize::from(code - EXT_REFLECT3)) else {
         return false;
     };
-    run(regs, op, inputs, uniforms, consts, samplers, active)
+    run(regs, op, env, samplers, active)
 }
 
 /// Outlined dispatch for the `K_DOT3_MAX` extension ladder.
@@ -375,9 +373,7 @@ fn tape_ext_extra(
 fn tape_ext_dispatch<const N: usize>(
     regs: &mut TapeRegs,
     op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
+    env: &TapeEnv<'_>,
     samplers: &dyn TextureSampler,
     active: &Lane16,
     aux: Option<&TapeAux<'_>>,
@@ -398,41 +394,41 @@ fn tape_ext_dispatch<const N: usize>(
             }
         }
         EXT_DFDX | EXT_DFDY | EXT_FWIDTH => {
-            if !tape_deriv(regs, op, inputs, uniforms, consts, aux) {
+            if !tape_deriv(regs, op, env, aux) {
                 return false;
             }
         }
-        EXT_SIN => tape_sin(regs, op, inputs, uniforms, consts),
-        EXT_COS | EXT_ABS => tape_cos_abs(regs, op, inputs, uniforms, consts),
-        EXT_MUL_SIN => tape_sin_mul(regs, op, inputs, uniforms, consts),
-        EXT_MUL_COS => tape_cos_mul(regs, op, inputs, uniforms, consts),
+        EXT_SIN => tape_sin(regs, op, env),
+        EXT_COS | EXT_ABS => tape_cos_abs(regs, op, env),
+        EXT_MUL_SIN => tape_sin_mul(regs, op, env),
+        EXT_MUL_COS => tape_cos_mul(regs, op, env),
         EXT_VADDS | EXT_VSUBS | EXT_VSUBR => {
-            if !tape_vbin_s(regs, op, inputs, uniforms, consts) {
+            if !tape_vbin_s(regs, op, env) {
                 return false;
             }
         }
         code if (EXT_FLOOR..=EXT_LOG2).contains(&code) => {
-            if !tape_scalar_unary(regs, op, inputs, uniforms, consts) {
+            if !tape_scalar_unary(regs, op, env) {
                 return false;
             }
         }
         code if (EXT_VNEG..=EXT_VCOS).contains(&code) => {
-            if !tape_vec_unary(regs, op, inputs, uniforms, consts) {
+            if !tape_vec_unary(regs, op, env) {
                 return false;
             }
         }
         code if (EXT_VSTEPS..=EXT_VSTEPR).contains(&code) && op.kind() & 0x60 == 0 => {
-            if !tape_scalar_step(regs, op.head_key(), code, inputs, uniforms, consts) {
+            if !tape_scalar_step(regs, op.head_key(), code, env) {
                 return false;
             }
         }
         code if (EXT_VMAXS..=EXT_VDIVR).contains(&code) => {
-            if !tape_vec_bin_s_extra(regs, op, inputs, uniforms, consts) {
+            if !tape_vec_bin_s_extra(regs, op, env) {
                 return false;
             }
         }
         code if (EXT_REFLECT3..=EXT_SAMPLE2D_SHADOW).contains(&code) => {
-            if !tape_ext_extra(regs, op, inputs, uniforms, consts, samplers, active) {
+            if !tape_ext_extra(regs, op, env, samplers, active) {
                 return false;
             }
         }
@@ -511,13 +507,12 @@ fn tape_store_sampled(regs: &mut TapeRegs, dst: usize, active: &Lane16, sampled:
 /// Evaluates `reflect(i, n)` for two three-lane runs into a three-lane destination.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn tape_reflect3(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> bool {
+fn tape_reflect3(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
     if dst + 3 > MAX_TEMPS {
@@ -541,13 +536,12 @@ fn tape_reflect3(
 /// Evaluates `SinCos` into two adjacent tape temporaries, matching the VM's `sin_cos`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn tape_sincos(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> bool {
+fn tape_sincos(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
     if dst + 2 > MAX_TEMPS {
@@ -568,12 +562,15 @@ fn tape_sincos(
 fn tape_sample2d_lod(
     regs: &mut TapeRegs,
     op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
+    env: &TapeEnv<'_>,
     samplers: &dyn TextureSampler,
     active: &Lane16,
 ) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
     if dst + 4 > MAX_TEMPS {
@@ -594,12 +591,15 @@ fn tape_sample2d_lod(
 fn tape_sample_cube(
     regs: &mut TapeRegs,
     op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
+    env: &TapeEnv<'_>,
     samplers: &dyn TextureSampler,
     active: &Lane16,
 ) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
     if dst + 4 > MAX_TEMPS {
@@ -620,12 +620,15 @@ fn tape_sample_cube(
 fn tape_sample_cube_lod(
     regs: &mut TapeRegs,
     op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
+    env: &TapeEnv<'_>,
     samplers: &dyn TextureSampler,
     active: &Lane16,
 ) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
     if dst + 4 > MAX_TEMPS {
@@ -647,12 +650,15 @@ fn tape_sample_cube_lod(
 fn tape_sample2d_shadow(
     regs: &mut TapeRegs,
     op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
+    env: &TapeEnv<'_>,
     samplers: &dyn TextureSampler,
     active: &Lane16,
 ) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
     if dst + 1 > MAX_TEMPS {
@@ -677,13 +683,12 @@ fn tape_out_temp(regs: &TapeRegs, src: u8, out: &mut Lane16) {
 /// Resolves one scalar or varying tape output lane into `out`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn tape_out_scalar(
-    src: u8,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-    out: &mut Lane16,
-) {
+fn tape_out_scalar(src: u8, env: &TapeEnv<'_>, out: &mut Lane16) {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let slot = (src & 63) as usize;
     *out = match src >> 6 {
         SRC_INPUT => inputs
@@ -703,21 +708,14 @@ fn tape_out_scalar(
 /// Resolves the four tape output lanes into `out`; shared by every `eval_tape_ops` copy.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn tape_out(
-    tape: &MicroTape,
-    regs: &TapeRegs,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    out: &mut [Lane16; 4],
-) {
-    let consts = &tape.consts;
+fn tape_out(tape: &MicroTape, regs: &TapeRegs, env: &TapeEnv<'_>, out: &mut [Lane16; 4]) {
     let out_src = u32::from_le_bytes(tape.out);
     for (ch, slot) in out.iter_mut().enumerate() {
         let src = (out_src >> (ch * 8)) as u8;
         if src < 64 {
             tape_out_temp(regs, src, slot);
         } else {
-            tape_out_scalar(src, inputs, uniforms, consts, slot);
+            tape_out_scalar(src, env, slot);
         }
     }
 }

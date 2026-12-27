@@ -53,37 +53,22 @@ pub(super) fn sample_u8_linear_pot_quad_into(
     q: usize,
 ) {
     let count = w.saturating_mul(height as usize);
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if let (Some((xr, xb)), Some((yr, yb))) = (plain_pot_rule(ws), plain_pot_rule(wt)) {
-        let x_size = Lane4::splat_f32((xb + 1) as f32);
-        let y_size = Lane4::splat_f32((yb + 1) as f32);
-        let taps = match (xr, yr) {
-            (true, true) => fast_taps_pot_pair::<true, true>(xb, yb, x_size, y_size, u, v),
-            (true, false) => fast_taps_pot_pair::<true, false>(xb, yb, x_size, y_size, u, v),
-            (false, true) => fast_taps_pot_pair::<false, true>(xb, yb, x_size, y_size, u, v),
-            (false, false) => fast_taps_pot_pair::<false, false>(xb, yb, x_size, y_size, u, v),
-        };
-        let Some((x, y)) = taps else {
-            sample_u8_linear_pot_quad_lane_into(pixels, w, height, u, v, ws, wt, out, q);
-            return;
-        };
-        let Some(pix) = pixels.get(..count).filter(|_| count != 0) else {
-            sample_u8_linear_pot_quad_lane_into(pixels, w, height, u, v, ws, wt, out, q);
-            return;
-        };
-        blend_quad_masked_into(out, q, pix, w.trailing_zeros(), x, y);
+    // `get` keeps a short buffer on the zero-filling path instead of a slice panic.
+    let Some(pix) = pixels.get(..count).filter(|_| count != 0) else {
+        sample_u8_linear_pot_quad_lane_into(pixels, w, height, u, v, ws, wt, out, q);
         return;
-    }
+    };
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let taps = match (plain_pot_rule(ws), plain_pot_rule(wt)) {
+        (Some((xr, xb)), Some((yr, yb))) => fast_taps_pot_pair_plain(xr, yr, xb, yb, u, v),
+        _ => fast_taps_pot_mirror_pair(ws, wt, u, v),
+    };
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     let taps = match (fast_taps_lane(ws, u), fast_taps_lane(wt, v)) {
         (Some(x), Some(y)) => Some((x, y)),
         _ => None,
     };
     let Some((x, y)) = taps else {
-        sample_u8_linear_pot_quad_lane_into(pixels, w, height, u, v, ws, wt, out, q);
-        return;
-    };
-    // `get` keeps a short buffer on the zero-filling path instead of a slice panic.
-    let Some(pix) = pixels.get(..count).filter(|_| count != 0) else {
         sample_u8_linear_pot_quad_lane_into(pixels, w, height, u, v, ws, wt, out, q);
         return;
     };
@@ -356,6 +341,46 @@ pub(super) fn fast_taps_pot_pair<const XR: bool, const YR: bool>(
     let (x0, x1) = pot_axis_plain::<XR>(flx, i32x4_splat(x_bound));
     let (y0, y1) = pot_axis_plain::<YR>(fly, i32x4_splat(y_bound));
     Some(((x0, x1, x.sub(flx)), (y0, y1, y.sub(fly))))
+}
+
+/// Both axes' bilinear taps for one plain POT quad with repeat/clamp chosen at runtime,
+/// sharing one SIMD floor/frac/guard across all four wrap combinations.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn fast_taps_pot_pair_plain(
+    x_repeat: bool,
+    y_repeat: bool,
+    x_bound: i32,
+    y_bound: i32,
+    u: Lane4,
+    v: Lane4,
+) -> Option<(QuadAxis, QuadAxis)> {
+    let half = Lane4::splat_f32(0.5);
+    let x = u.mul_sub(Lane4::splat_f32((x_bound + 1) as f32), half);
+    let y = v.mul_sub(Lane4::splat_f32((y_bound + 1) as f32), half);
+    let (flx, fly) = (x.floor(), y.floor());
+    if !floors_in_range(flx, fly, Lane4::splat_f32(1e9)) {
+        return None;
+    }
+    let (x0, x1) = pot_axis_plain_bound(flx, x_bound, x_repeat);
+    let (y0, y1) = pot_axis_plain_bound(fly, y_bound, y_repeat);
+    Some(((x0, x1, x.sub(flx)), (y0, y1, y.sub(fly))))
+}
+
+/// Both axes' bilinear taps for the cold mirrored or mixed POT wrap pair.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cold]
+#[inline(never)]
+fn fast_taps_pot_mirror_pair(
+    ws: FastWrap,
+    wt: FastWrap,
+    u: Lane4,
+    v: Lane4,
+) -> Option<(QuadAxis, QuadAxis)> {
+    match (fast_taps_lane(ws, u), fast_taps_lane(wt, v)) {
+        (Some(x), Some(y)) => Some((x, y)),
+        _ => None,
+    }
 }
 
 /// True when every quad shares one V vector with equal top-row and bottom-row lane pairs.

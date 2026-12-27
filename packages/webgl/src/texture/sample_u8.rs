@@ -324,7 +324,10 @@ pub(super) fn row_taps(
     y: QuadAxis,
 ) -> ([u32; 4], [u32; 4], [u32; 4], [u32; 4]) {
     // Callers slice the exact non-empty `w * h` texels, so every tap is inside the level.
-    // Clamping to the last index gives LLVM a local bound proof without a zero-fill branch.
+    // The empty guard makes `last` a provable bound, so no gather emits a panic site.
+    if pixels.is_empty() {
+        return ([0; 4], [0; 4], [0; 4], [0; 4]);
+    }
     let last = pixels.len() - 1;
     let texel = |index: usize| u32::from_le_bytes(pixels[index.min(last)]);
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]

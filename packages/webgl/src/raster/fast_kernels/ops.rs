@@ -16,6 +16,15 @@ const CMP_GT: u8 = CmpOp::Gt as u8;
 const CMP_GE: u8 = CmpOp::Ge as u8;
 const CMP_EQ: u8 = CmpOp::Eq as u8;
 
+/// Immutable tape source tables, built once per evaluation so a call passes one pointer
+/// instead of three slices (six 32-bit parts on wasm32).
+#[derive(Clone, Copy)]
+pub(super) struct TapeEnv<'a> {
+    pub(super) inputs: &'a [Lane16],
+    pub(super) uniforms: &'a [f32],
+    pub(super) consts: &'a [f32; MAX_TAPE_CONSTS],
+}
+
 /// Converts a 16-lane mask into a 16-bit lane bitmask.
 #[cfg(test)]
 #[inline(always)]
@@ -294,13 +303,12 @@ fn resolve_run3<'a>(
 
 /// Loads a hoisted contiguous input, uniform or literal run into its temporary slots.
 #[inline(never)]
-pub(super) fn tape_load(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> bool {
+pub(super) fn tape_load(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let width = usize::from((op.kind() >> 5) & 3) + 1;
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
@@ -386,13 +394,12 @@ fn vbin_lanes<F: Fn(Lane16, Lane16) -> Lane16>(
 /// Evaluates a scalar or vector lane op across the four quads of every lane in the run.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tape_vbin(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> bool {
+pub(super) fn tape_vbin(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let head = op.head_key();
     let width = usize::from(((head >> 5) & 3) as u8) + 1;
     let mask = MAX_TEMPS - 1;
@@ -478,13 +485,12 @@ pub(super) fn tape_vbin(
 /// Evaluates one scalar binary lane op over all four quads without a width loop.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tape_scalar_bin_head(
-    regs: &mut TapeRegs,
-    head: u32,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> bool {
+pub(super) fn tape_scalar_bin_head(regs: &mut TapeRegs, head: u32, env: &TapeEnv<'_>) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     if head & 0x60 != 0 {
         return false;
     }
@@ -516,19 +522,23 @@ pub(super) fn tape_scalar_bin(
     uniforms: &[f32],
     consts: &[f32; MAX_TAPE_CONSTS],
 ) -> bool {
-    tape_scalar_bin_head(regs, op.head_key(), inputs, uniforms, consts)
+    let env = TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    };
+    tape_scalar_bin_head(regs, op.head_key(), &env)
 }
 
 /// Evaluates `smoothstep` over a contiguous lane run, matching the VM's quad order.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tape_smoothstep(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> bool {
+pub(super) fn tape_smoothstep(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let full = op.kind();
     let width = usize::from((full >> 5) & 3) + 1;
     let mask = MAX_TEMPS - 1;
@@ -563,13 +573,12 @@ pub(super) fn tape_smoothstep(
 /// Evaluates `min(max(src, lo), hi)` over a contiguous lane run.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tape_vec_clamp_s(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> bool {
+pub(super) fn tape_vec_clamp_s(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let width = usize::from((op.kind() >> 5) & 3) + 1;
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
@@ -591,13 +600,12 @@ pub(super) fn tape_vec_clamp_s(
 /// Clamps one scalar lane to `[lo, hi]`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tape_clamp(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> bool {
+pub(super) fn tape_clamp(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let width = usize::from((op.kind() >> 5) & 3) + 1;
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
@@ -617,13 +625,12 @@ pub(super) fn tape_clamp(
 /// Evaluates a vector-times-scalar multiply (`VMULS`).
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tape_vmuls(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> bool {
+pub(super) fn tape_vmuls(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let width = usize::from((op.kind() >> 5) & 3) + 1;
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
@@ -698,14 +705,12 @@ fn vfmadds_lane(
 /// four lane widths so no loop backedge keeps vectors live across a stack check.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tape_vfmadds(
-    regs: &mut TapeRegs,
-    head: u32,
-    c_byte: u8,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> bool {
+pub(super) fn tape_vfmadds(regs: &mut TapeRegs, head: u32, c_byte: u8, env: &TapeEnv<'_>) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let width = usize::from(((head >> 5) & 3) as u8) + 1;
     let mask = MAX_TEMPS - 1;
     let dst = usize::from((head >> 8) as u8) & mask;
@@ -740,13 +745,12 @@ pub(super) fn tape_vfmadds(
 /// Evaluates `clamp((a - b) / c, 0, 1)` for one scalar lane.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tape_sub_div_clamp(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> bool {
+pub(super) fn tape_sub_div_clamp(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let width = usize::from((op.kind() >> 5) & 3) + 1;
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
@@ -768,13 +772,12 @@ pub(super) fn tape_sub_div_clamp(
 /// Evaluates a fused multiply chain: `(a * s) +/- c`, `c - (a * s)` or `(a * s1) * s2`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tape_vmul_chain(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> bool {
+pub(super) fn tape_vmul_chain(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let width = usize::from((op.kind() >> 5) & 3) + 1;
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
@@ -841,13 +844,12 @@ pub(super) fn tape_sample2d(
     regs: &mut TapeRegs,
     head: u32,
     sampler: u8,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
+    env: &TapeEnv<'_>,
     samplers: &dyn TextureSampler,
     active: &Lane16,
     unit: Option<&Fast2DUnit<'_>>,
 ) {
+    let TapeEnv { inputs, .. } = *env;
     let dst = usize::from((head >> 8) as u8) & (MAX_TEMPS - 1);
     let a_src = (head >> 16) as u8;
     let b_src = (head >> 24) as u8;
@@ -871,7 +873,7 @@ pub(super) fn tape_sample2d(
         }
     }
     tape_sample2d_slow(
-        regs, dst, a_src, b_src, sampler, inputs, uniforms, consts, samplers, active, unit,
+        regs, dst, a_src, b_src, sampler, env, samplers, active, unit,
     );
 }
 
@@ -885,13 +887,16 @@ fn tape_sample2d_slow(
     a_src: u8,
     b_src: u8,
     sampler: u8,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
+    env: &TapeEnv<'_>,
     samplers: &dyn TextureSampler,
     active: &Lane16,
     unit: Option<&Fast2DUnit<'_>>,
 ) {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let mask = MAX_TEMPS - 1;
     let u = lane_at_slice(a_src, 0, regs, mask, inputs, uniforms, consts);
     let v = lane_at_slice(b_src, 0, regs, mask, inputs, uniforms, consts);
@@ -992,13 +997,16 @@ fn fused_fold_channel<const FMA: bool>(
 fn tape_sample2d_fused<const FMA: bool>(
     regs: &mut TapeRegs,
     op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
+    env: &TapeEnv<'_>,
     samplers: &dyn TextureSampler,
     active: &Lane16,
     unit: Option<&Fast2DUnit<'_>>,
 ) {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let width = usize::from((op.kind() >> 5) & 3) + 1;
     let mask = MAX_TEMPS - 1;
     let scratch = MAX_TEMPS - 4;
@@ -1027,7 +1035,7 @@ fn tape_sample2d_fused<const FMA: bool>(
         };
         sample_2d_16_with(unit, samplers, fused_sampler(op), u_ref, v_ref, active, out);
     } else {
-        tape_sample2d_fused_slow::<FMA>(regs, op, inputs, uniforms, consts, samplers, active);
+        tape_sample2d_fused_slow::<FMA>(regs, op, env, samplers, active);
         return;
     }
     let w = scalar_lane(op.c(), regs, mask, inputs, uniforms, consts);
@@ -1044,33 +1052,27 @@ fn tape_sample2d_fused<const FMA: bool>(
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 pub(super) fn tape_sample2d_muls(
     regs: &mut TapeRegs,
     op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
+    env: &TapeEnv<'_>,
     samplers: &dyn TextureSampler,
     active: &Lane16,
     unit: Option<&Fast2DUnit<'_>>,
 ) {
-    tape_sample2d_fused::<false>(regs, op, inputs, uniforms, consts, samplers, active, unit);
+    tape_sample2d_fused::<false>(regs, op, env, samplers, active, unit);
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 pub(super) fn tape_sample2d_madd(
     regs: &mut TapeRegs,
     op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
+    env: &TapeEnv<'_>,
     samplers: &dyn TextureSampler,
     active: &Lane16,
     unit: Option<&Fast2DUnit<'_>>,
 ) {
-    tape_sample2d_fused::<true>(regs, op, inputs, uniforms, consts, samplers, active, unit);
+    tape_sample2d_fused::<true>(regs, op, env, samplers, active, unit);
 }
 
 /// Resolved scalar UV offsets for one tape evaluation.
@@ -1326,12 +1328,15 @@ fn tape_sample2d_uv<const FMA: bool>(
 fn tape_sample2d_fused_slow<const FMA: bool>(
     regs: &mut TapeRegs,
     op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
+    env: &TapeEnv<'_>,
     samplers: &dyn TextureSampler,
     active: &Lane16,
 ) {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let mask = MAX_TEMPS - 1;
     let width = usize::from((op.kind() >> 5) & 3) + 1;
     let dst = op.dst() as usize & mask;
@@ -1353,14 +1358,16 @@ pub(super) fn tape_sample2d_muls_uv(
     regs: &mut TapeRegs,
     op: &MicroOp,
     packed: u8,
-    inputs: &[Lane16],
-    uniforms: &[f32],
+    env: &TapeEnv<'_>,
     samplers: &dyn TextureSampler,
     active: &Lane16,
     tape: &MicroTape,
     deltas: &UvDeltas,
     unit: Option<&Fast2DUnit<'_>>,
 ) {
+    let TapeEnv {
+        inputs, uniforms, ..
+    } = *env;
     tape_sample2d_uv::<false>(
         regs, op, packed, inputs, uniforms, samplers, active, tape, deltas, unit,
     );
@@ -1372,14 +1379,16 @@ pub(super) fn tape_sample2d_madd_uv(
     regs: &mut TapeRegs,
     op: &MicroOp,
     packed: u8,
-    inputs: &[Lane16],
-    uniforms: &[f32],
+    env: &TapeEnv<'_>,
     samplers: &dyn TextureSampler,
     active: &Lane16,
     tape: &MicroTape,
     deltas: &UvDeltas,
     unit: Option<&Fast2DUnit<'_>>,
 ) {
+    let TapeEnv {
+        inputs, uniforms, ..
+    } = *env;
     tape_sample2d_uv::<true>(
         regs, op, packed, inputs, uniforms, samplers, active, tape, deltas, unit,
     );
@@ -1464,16 +1473,18 @@ fn discard_bits(cond: Lane4, active: Lane4, all: bool) -> u16 {
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 pub(super) fn tape_discard_if(
     regs: &TapeRegs,
     op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
+    env: &TapeEnv<'_>,
     active: &Lane16,
     discard_mask: &mut u16,
 ) {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let mask = MAX_TEMPS - 1;
     let cond = quads_of(lane_src(op.a(), 0, regs, mask, inputs, uniforms, consts));
     let all = active.mask_all();
@@ -1485,16 +1496,18 @@ pub(super) fn tape_discard_if(
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 pub(super) fn tape_discard_cmp(
     regs: &TapeRegs,
     op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
+    env: &TapeEnv<'_>,
     active: &Lane16,
     discard_mask: &mut u16,
 ) {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let mask = MAX_TEMPS - 1;
     let a = quads_of(lane_src(op.a(), 0, regs, mask, inputs, uniforms, consts));
     let b = quads_of(lane_src(op.b(), 0, regs, mask, inputs, uniforms, consts));
@@ -1515,14 +1528,12 @@ pub(super) fn tape_discard_cmp(
 }
 
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn tape_select(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) {
+pub(super) fn tape_select(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
     let full = op.kind();
@@ -1550,15 +1561,12 @@ pub(super) fn tape_select(
 /// Computes one quad of `pow`, outlined so only one quad's polynomial is live.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn tape_pow_quad(
-    regs: &mut TapeRegs,
-    dst: usize,
-    q: usize,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) {
+fn tape_pow_quad(regs: &mut TapeRegs, dst: usize, q: usize, op: &MicroOp, env: &TapeEnv<'_>) {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let mask = MAX_TEMPS - 1;
     let a = lane_at_q_slice(op.a(), 0, q, regs, mask, inputs, uniforms, consts);
     let b = lane_at_q_slice(op.b(), 0, q, regs, mask, inputs, uniforms, consts);
@@ -1567,17 +1575,16 @@ fn tape_pow_quad(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tape_pow(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) {
+pub(super) fn tape_pow(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) {
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
+        let TapeEnv {
+            inputs,
+            uniforms,
+            consts,
+        } = *env;
         let y_opt = match lane_src(op.b(), 0, regs, mask, inputs, uniforms, consts) {
             LaneSrc::Splat(v) => positive_exponent(v.to_f32s()[0]),
             LaneSrc::Lane(r) => uniform_positive_lane16(*r),
@@ -1598,20 +1605,19 @@ pub(super) fn tape_pow(
         }
     }
     for q in 0..4 {
-        tape_pow_quad(regs, dst, q, op, inputs, uniforms, consts);
+        tape_pow_quad(regs, dst, q, op, env);
     }
 }
 
 /// Evaluates `a + (b - a) * t` over a contiguous lane run.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tape_vec_mix_s(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) {
+pub(super) fn tape_vec_mix_s(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let width = usize::from((op.kind() >> 5) & 3) + 1;
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
@@ -1628,13 +1634,12 @@ pub(super) fn tape_vec_mix_s(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tape_sqrt(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) {
+pub(super) fn tape_sqrt(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
     if op.kind() & 0x80 != 0 {
@@ -1661,13 +1666,12 @@ pub(super) fn tape_sqrt(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tape_dot3(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> bool {
+pub(super) fn tape_dot3(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
     if dst + 1 > MAX_TEMPS {
@@ -1744,13 +1748,12 @@ fn norm3_store_all(out: &mut [Lane16; 3], n: [Lane4; 3]) {
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tape_norm3(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> bool {
+pub(super) fn tape_norm3(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
     if dst + 3 > MAX_TEMPS {
@@ -1830,13 +1833,12 @@ fn norm3_bin_pair(a: &Run3, b: &Run3, out: &mut [Lane16; 3], sign: Lane4, q: usi
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tape_norm3_bin(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> bool {
+pub(super) fn tape_norm3_bin(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let head = op.head_key();
     let mask = MAX_TEMPS - 1;
     let dst = usize::from((head >> 8) as u8) & mask;
@@ -1867,13 +1869,12 @@ pub(super) fn tape_norm3_bin(
 /// Computes a 3-component dot product then clamps it with the scalar operand.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tape_dot3_max(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> bool {
+pub(super) fn tape_dot3_max(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
     if dst + 1 > MAX_TEMPS {
@@ -1906,13 +1907,12 @@ pub(super) fn tape_dot3_max(
 /// all four `eval_tape_ops` monomorphizations share one copy of these arms.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tape_cold_op(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> bool {
+pub(super) fn tape_cold_op(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let kind = op.kind() & 0x1f;
     let width = usize::from((op.kind() >> 5) & 3) + 1;
     let mask = MAX_TEMPS - 1;
@@ -1994,82 +1994,52 @@ pub(super) fn tape_cold_op(
             let Some(Some(run)) = COLD_OPS.get(usize::from(kind & 0x1f)) else {
                 return false;
             };
-            return run(regs, op, inputs, uniforms, consts);
+            return run(regs, op, env);
         }
     }
     true
 }
 
-type ColdFn = fn(&mut TapeRegs, &MicroOp, &[Lane16], &[f32], &[f32; MAX_TAPE_CONSTS]) -> bool;
+type ColdFn = for<'a, 'b, 'c, 'd> fn(&'a mut TapeRegs, &'b MicroOp, &'c TapeEnv<'d>) -> bool;
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn tape_load_entry(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> bool {
-    tape_load(regs, op, inputs, uniforms, consts)
+fn tape_load_entry(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) -> bool {
+    tape_load(regs, op, env)
 }
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn tape_clamp_entry(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> bool {
+fn tape_clamp_entry(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) -> bool {
     if op.kind() & 0x80 != 0 {
-        tape_sub_div_clamp(regs, op, inputs, uniforms, consts)
+        tape_sub_div_clamp(regs, op, env)
     } else {
-        tape_clamp(regs, op, inputs, uniforms, consts)
+        tape_clamp(regs, op, env)
     }
 }
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn tape_select_entry(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> bool {
-    tape_select(regs, op, inputs, uniforms, consts);
+fn tape_select_entry(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) -> bool {
+    tape_select(regs, op, env);
     true
 }
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn tape_pow_entry(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> bool {
+fn tape_pow_entry(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) -> bool {
     if op.kind() & 0x80 != 0 {
-        tape_vec_mix_s(regs, op, inputs, uniforms, consts);
+        tape_vec_mix_s(regs, op, env);
     } else {
-        tape_pow(regs, op, inputs, uniforms, consts);
+        tape_pow(regs, op, env);
     }
     true
 }
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn tape_sqrt_entry(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> bool {
-    tape_sqrt(regs, op, inputs, uniforms, consts);
+fn tape_sqrt_entry(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) -> bool {
+    tape_sqrt(regs, op, env);
     true
 }
 
@@ -2302,13 +2272,12 @@ fn lane_quads(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tape_sin(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) {
+pub(super) fn tape_sin(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
     let (x0, x1, x2, x3) = lane_quads(op.a(), 0, regs, mask, inputs, uniforms, consts);
@@ -2318,13 +2287,12 @@ pub(super) fn tape_sin(
 /// Evaluates `sin(a * b)` for one scalar lane into `regs[dst]`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tape_sin_mul(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) {
+pub(super) fn tape_sin_mul(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
     let (a0, a1, a2, a3) = lane_quads(op.a(), 0, regs, mask, inputs, uniforms, consts);
@@ -2339,13 +2307,12 @@ pub(super) fn tape_sin_mul(
 /// Evaluates `sin(a * b + c)` for one scalar lane into `regs[dst]`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tape_sin_madd(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) {
+pub(super) fn tape_sin_madd(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
     let (a0, a1, a2, a3) = lane_quads(op.a(), 0, regs, mask, inputs, uniforms, consts);
@@ -2361,13 +2328,12 @@ pub(super) fn tape_sin_madd(
 /// Evaluates `cos(a * b)` for one scalar lane into `regs[dst]`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tape_cos_mul(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) {
+pub(super) fn tape_cos_mul(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
     let (a0, a1, a2, a3) = lane_quads(op.a(), 0, regs, mask, inputs, uniforms, consts);
@@ -2381,13 +2347,12 @@ pub(super) fn tape_cos_mul(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tape_cos_abs(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) {
+pub(super) fn tape_cos_abs(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
     if op.c() == EXT_COS {
@@ -2404,11 +2369,14 @@ pub(super) fn tape_cos_abs(
 pub(super) fn tape_deriv(
     regs: &mut TapeRegs,
     op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
+    env: &TapeEnv<'_>,
     aux: Option<&TapeAux<'_>>,
 ) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let Some(aux) = aux else { return false };
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
@@ -2428,13 +2396,12 @@ pub(super) fn tape_deriv(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tape_vbin_s(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> bool {
+pub(super) fn tape_vbin_s(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let mask = MAX_TEMPS - 1;
     let width = usize::from((op.kind() >> 5) & 3) + 1;
     let dst = op.dst() as usize & mask;
@@ -2465,10 +2432,13 @@ fn tape_scalar_unary_quad(
     dst: usize,
     q: usize,
     op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
+    env: &TapeEnv<'_>,
 ) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let mask = MAX_TEMPS - 1;
     let v = lane_at_q_slice(op.a(), 0, q, regs, mask, inputs, uniforms, consts);
     regs[dst].0[q] = match op.c() {
@@ -2486,13 +2456,12 @@ fn tape_scalar_unary_quad(
 /// Evaluates the scalar unary extension ops added past `EXT_MUL_COS`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tape_scalar_unary(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> bool {
+pub(super) fn tape_scalar_unary(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let width = usize::from((op.kind() >> 5) & 3) + 1;
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
@@ -2504,7 +2473,7 @@ pub(super) fn tape_scalar_unary(
         EXT_FRACT => regs[dst] = scalar_lane(op.a(), regs, mask, inputs, uniforms, consts).fract(),
         _ => {
             for q in 0..4 {
-                if !tape_scalar_unary_quad(regs, dst, q, op, inputs, uniforms, consts) {
+                if !tape_scalar_unary_quad(regs, dst, q, op, env) {
                     return false;
                 }
             }
@@ -2538,10 +2507,13 @@ fn tape_vec_unary_quad(
     off: usize,
     q: usize,
     op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
+    env: &TapeEnv<'_>,
 ) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let mask = MAX_TEMPS - 1;
     let v = lane_at_q_slice(op.a(), off, q, regs, mask, inputs, uniforms, consts);
     let Some(out) = vec_un_extra_lane(op.c(), v) else {
@@ -2554,13 +2526,7 @@ fn tape_vec_unary_quad(
 /// Evaluates the vector unary extension ops added past `EXT_MUL_COS`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tape_vec_unary(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> bool {
+pub(super) fn tape_vec_unary(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) -> bool {
     let width = usize::from((op.kind() >> 5) & 3) + 1;
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;
@@ -2570,7 +2536,7 @@ pub(super) fn tape_vec_unary(
     for k in 0..width {
         let d = (dst + k) & mask;
         for q in 0..4 {
-            if !tape_vec_unary_quad(regs, d, k, q, op, inputs, uniforms, consts) {
+            if !tape_vec_unary_quad(regs, d, k, q, op, env) {
                 return false;
             }
         }
@@ -2586,10 +2552,13 @@ pub(super) fn tape_scalar_step(
     regs: &mut TapeRegs,
     head: u32,
     code: u8,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
+    env: &TapeEnv<'_>,
 ) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     if head & 0x60 != 0 {
         return false;
     }
@@ -2609,13 +2578,12 @@ pub(super) fn tape_scalar_step(
 /// Evaluates the scalar-broadcast extension ops added past `EXT_MUL_COS`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn tape_vec_bin_s_extra(
-    regs: &mut TapeRegs,
-    op: &MicroOp,
-    inputs: &[Lane16],
-    uniforms: &[f32],
-    consts: &[f32; MAX_TAPE_CONSTS],
-) -> bool {
+pub(super) fn tape_vec_bin_s_extra(regs: &mut TapeRegs, op: &MicroOp, env: &TapeEnv<'_>) -> bool {
+    let TapeEnv {
+        inputs,
+        uniforms,
+        consts,
+    } = *env;
     let width = usize::from((op.kind() >> 5) & 3) + 1;
     let mask = MAX_TEMPS - 1;
     let dst = op.dst() as usize & mask;

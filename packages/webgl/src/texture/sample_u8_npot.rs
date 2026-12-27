@@ -150,6 +150,7 @@ fn write_npot_nearest_quad(
 }
 
 /// Writes one NPOT nearest quad from pre-sliced top and bottom rows, clamping X lanes.
+/// `x_lim` is already bounded by the row length, so every gather is provably in bounds.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -611,8 +612,10 @@ pub(super) fn sample_u8_nearest_npot_4quads(
         if let Some(pix) = pixels.get(..count) {
             if !pix.is_empty() {
                 if let (AxisWrap::Clamp(xm), AxisWrap::Clamp(ym)) = (ws, wt) {
-                    if qm == 0xF && v_rows_uniform(v) {
-                        npot_clamp_rows_4quads(pix, w as usize, xm, ym, u, v, out);
+                    if qm == 0xF
+                        && v_rows_uniform(v)
+                        && npot_clamp_rows_4quads(pix, w as usize, xm, ym, u, v, out)
+                    {
                         return;
                     }
                 }
@@ -658,7 +661,17 @@ pub(super) fn sample_u8_nearest_npot_4quads(
     }
 }
 
+/// Row `y` of a `row`-wide level, `None` when the level is too short to hold it.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn npot_row(pix: &[[u8; 4]], y: usize, row: usize) -> Option<&[[u8; 4]]> {
+    let start = y.checked_mul(row)?;
+    let end = start.checked_add(row)?;
+    pix.get(start..end)
+}
+
 /// Four `CLAMP_TO_EDGE` NPOT quads on one shared V row vector, straight-line for TurboFan.
+/// Returns false when the level is too short for the clamped rows, so the caller falls back.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -670,7 +683,7 @@ fn npot_clamp_rows_4quads(
     u: &Lane16,
     v: &Lane16,
     out: &mut [Lane16; 4],
-) {
+) -> bool {
     let x_size = Lane4::splat_f32((xm + 1) as f32);
     let y_size = Lane4::splat_f32((ym + 1) as f32);
     let x_max = Lane4::splat_f32(xm as f32);
@@ -679,11 +692,15 @@ fn npot_clamp_rows_4quads(
     let byte_mask = i32x4_splat(0xff);
     let scale = Lane4::splat_f32(INV_255);
     let ys = clamp_nearest_taps_splat(v.0[0], y_size, y_max, zero);
-    let x_lim = xm as usize;
     let y0 = tap_lane::<0>(ys).min(ym as usize);
     let y1 = tap_lane::<2>(ys).min(ym as usize);
-    let top_row = &pix[y0 * row..y0 * row + row];
-    let bot_row = &pix[y1 * row..y1 * row + row];
+    let (Some(top_row), Some(bot_row)) = (npot_row(pix, y0, row), npot_row(pix, y1, row)) else {
+        return false;
+    };
+    let Some(row_last) = top_row.len().checked_sub(1) else {
+        return false;
+    };
+    let x_lim = (xm as usize).min(row_last);
     let xs = clamp_nearest_taps_splat(u.0[0], x_size, x_max, zero);
     write_npot_nearest_row_quad(out, 0, top_row, bot_row, xs, x_lim, byte_mask, scale);
     let xs = clamp_nearest_taps_splat(u.0[1], x_size, x_max, zero);
@@ -692,6 +709,7 @@ fn npot_clamp_rows_4quads(
     write_npot_nearest_row_quad(out, 2, top_row, bot_row, xs, x_lim, byte_mask, scale);
     let xs = clamp_nearest_taps_splat(u.0[3], x_size, x_max, zero);
     write_npot_nearest_row_quad(out, 3, top_row, bot_row, xs, x_lim, byte_mask, scale);
+    true
 }
 
 /// Non-row-uniform NPOT nearest batch, outlined so the hot `Clamp`/`Clamp` arm stays small.
