@@ -2343,7 +2343,7 @@ fn deferred_spotlights_sized_frame_copies_depth_once_without_eviction() {
         .expect("lit")
         .target
         .byte_size();
-    assert_eq!(g_bytes, (W * H) as usize * (4 + 16 + 4));
+    assert_eq!(g_bytes, (W * H) as usize * (4 + 8 + 4));
     assert_eq!(lit_bytes, (W * H) as usize * (4 + 4));
     assert!(ctx.framebuffers.get(&g_fbo).expect("g").target.byte_size() > 0);
     assert!(!ctx.framebuffers.get(&g_fbo).expect("g").target_evicted);
@@ -2352,8 +2352,8 @@ fn deferred_spotlights_sized_frame_copies_depth_once_without_eviction() {
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
 }
 
-/// Unreal bloom's 800x600 scene plus mip targets (~22 MB) stay retained without eviction,
-/// hydration copies, or redundant uploads across repeated frames.
+/// Unreal bloom's 800x600 scene plus mip targets (~11 MB at 8 B/px) stay retained without
+/// eviction, hydration copies, or redundant uploads across repeated frames.
 #[test]
 fn bloom_chain_at_scene_sizes_retains_targets_without_hydration() {
     const MIB: usize = 1024 * 1024;
@@ -2434,7 +2434,7 @@ fn bloom_chain_at_scene_sizes_retains_targets_without_hydration() {
         .values()
         .map(|fbo| fbo.target.byte_size())
         .sum();
-    assert_eq!(retained, 22_080_000);
+    assert_eq!(retained, 11_040_000);
     for _ in 0..2 {
         let before = (
             ctx.fbo_hydrate_copies,
@@ -2457,6 +2457,6 @@ fn bloom_chain_at_scene_sizes_retains_targets_without_hydration() {
             .values()
             .map(|fbo| fbo.target.byte_size())
             .sum::<usize>(),
-        22_080_000
+        11_040_000
     );
 }

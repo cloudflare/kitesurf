@@ -463,12 +463,12 @@ impl<'a> Raster<'a> {
         let fast_opaque = cache.is_some() && !ctx.frag_depth && ctx.fast_opaque();
         let fast_opaque_discard = cache.is_some() && !ctx.frag_depth && ctx.fast_opaque_discard();
         let opaque_untested = cache.is_some() && ctx.fast_opaque_untested();
-        let color_is_rgba32f = matches!(
+        let color_is_float = matches!(
             target.colors[0].as_ref(),
-            Some(plane) if plane.format() == ColorFormat::Rgba32F
+            Some(plane) if matches!(plane.format(), ColorFormat::Rgba32F | ColorFormat::Rgba16F)
         );
         let f32_single = cache.is_none()
-            && color_is_rgba32f
+            && color_is_float
             && ctx.writes_color
             && ctx.color_outputs == 1
             && ctx.state.draw_buffers[0] == Some(0);

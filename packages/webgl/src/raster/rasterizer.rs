@@ -739,8 +739,12 @@ impl Rasterizer {
             .and_then(Option::as_ref)
             .map(ColorPlane::format);
         let color_is_rgba8 = color_format == Some(ColorFormat::Rgba8);
-        let color_is_rgba32f = color_format == Some(ColorFormat::Rgba32F);
-        let single_f32 = color_is_rgba32f
+        // Both float plane formats share the single-target float flush monomorphizations.
+        let color_is_float = matches!(
+            color_format,
+            Some(ColorFormat::Rgba32F | ColorFormat::Rgba16F)
+        );
+        let single_f32 = color_is_float
             && writes_color
             && color_outputs == 1
             && state.draw_buffers[0] == Some(0);

@@ -6,6 +6,7 @@ use super::geometry::{is_full_rect, rect_fits_plane, row_span};
 use super::lifecycle::{depth_plane_mut, RenderTarget};
 use super::plane::{srgb_pack, to_u8, ColorPlane, TileClean, TILE_CLEAN_SIZE};
 use super::state::Rect;
+use crate::texture::f32_to_f16;
 use std::rc::Rc;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -39,7 +40,8 @@ impl RenderTarget {
         let kind: usize = match self.colors.get(attachment) {
             Some(Some(ColorPlane::Rgba8(px))) if !px.srgb && mask == [true; 4] => 0,
             Some(Some(ColorPlane::Rgba32F(_))) => 1,
-            _ => 2,
+            Some(Some(ColorPlane::Rgba16F(_))) => 2,
+            _ => 3,
         };
         COLOR_CLEAR[kind](self, attachment, rgba, mask, rect, whole);
     }
@@ -165,6 +167,14 @@ impl RenderTarget {
                         clear_color_rgba8_masked(&mut px.bytes, width, height, rect, packed, mask);
                     }
                 }
+                ColorPlane::Rgba16F(buf) => clear_color_rgba16f(
+                    Rc::make_mut(buf).as_mut_slice(),
+                    width,
+                    height,
+                    rect,
+                    rgba,
+                    mask,
+                ),
                 ColorPlane::Rgba32F(buf) => clear_color_rgba32f(
                     Rc::make_mut(buf).as_mut_slice(),
                     width,
@@ -253,8 +263,12 @@ impl RenderTarget {
 /// from pulling the masked/sRGB path into the RGBA8 and RGBA32F clear frames.
 type ColorClearFn = for<'a> fn(&'a mut RenderTarget, usize, [f32; 4], [bool; 4], Rect, bool);
 
-const COLOR_CLEAR: [ColorClearFn; 3] =
-    [clear_kernel_rgba8, clear_kernel_rgba32f, clear_kernel_slow];
+const COLOR_CLEAR: [ColorClearFn; 4] = [
+    clear_kernel_rgba8,
+    clear_kernel_rgba32f,
+    clear_kernel_rgba16f,
+    clear_kernel_slow,
+];
 
 fn clear_kernel_rgba8(
     target: &mut RenderTarget,
@@ -280,6 +294,32 @@ fn clear_kernel_rgba32f(
     whole: bool,
 ) {
     target.clear_color_attachment_rgba32f(attachment, rgba, mask, rect, whole);
+}
+
+fn clear_kernel_rgba16f(
+    target: &mut RenderTarget,
+    attachment: usize,
+    rgba: [f32; 4],
+    mask: [bool; 4],
+    rect: Rect,
+    _whole: bool,
+) {
+    let (width, height) = (target.width, target.height);
+    let Some(Some(ColorPlane::Rgba16F(buf))) = target.colors.get_mut(attachment) else {
+        return;
+    };
+    clear_color_rgba16f(
+        Rc::make_mut(buf).as_mut_slice(),
+        width,
+        height,
+        rect,
+        rgba,
+        mask,
+    );
+    if attachment == 0 {
+        target.clean.invalidate_color0();
+    }
+    target.mark_frame_dirty_xywh(rect.x, rect.y, rect.w, rect.h);
 }
 
 fn clear_kernel_slow(
@@ -692,6 +732,68 @@ fn clear_color_rgba8_srgb(
         fill_rgba8_rect(buf, width, height, rect, packed);
     } else {
         clear_color_rgba8_masked(buf, width, height, rect, packed, mask);
+    }
+}
+
+/// Fills the scissored `rect` of an RGBA16F plane, honoring the per-channel mask.
+#[inline(never)]
+fn clear_color_rgba16f(
+    buf: &mut [u16],
+    width: u32,
+    height: u32,
+    rect: Rect,
+    rgba: [f32; 4],
+    mask: [bool; 4],
+) {
+    if !rect_fits_plane(width, height, rect) {
+        return;
+    }
+    let packed = rgba.map(f32_to_f16);
+    if mask != [true; 4] {
+        clear_color_rgba16f_masked(buf, width, rect, packed, mask);
+        return;
+    }
+    for y in rect.y..rect.y + rect.h {
+        let (start, end) = row_span(width, rect, y, 4);
+        let Some(row) = buf.get_mut(start..end) else {
+            continue;
+        };
+        fill_rgba16f_span(row, packed);
+    }
+}
+
+/// Outlined masked RGBA16F clear; cold so the unmasked fill stays small.
+#[cold]
+#[inline(never)]
+fn clear_color_rgba16f_masked(
+    buf: &mut [u16],
+    width: u32,
+    rect: Rect,
+    packed: [u16; 4],
+    mask: [bool; 4],
+) {
+    for y in rect.y..rect.y + rect.h {
+        let (start, end) = row_span(width, rect, y, 4);
+        let Some(row) = buf.get_mut(start..end) else {
+            continue;
+        };
+        for px in row.chunks_exact_mut(4) {
+            for ((slot, value), enabled) in px.iter_mut().zip(packed).zip(mask) {
+                if enabled {
+                    *slot = value;
+                }
+            }
+        }
+    }
+}
+
+/// Fills one RGBA16F span with 8-byte pixel stores.
+#[inline(always)]
+fn fill_rgba16f_span(span: &mut [u16], packed: [u16; 4]) {
+    let (quads, tail) = span.as_chunks_mut::<4>();
+    quads.fill(packed);
+    for (slot, value) in tail.iter_mut().zip(packed) {
+        *slot = value;
     }
 }
 

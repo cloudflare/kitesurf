@@ -73,6 +73,8 @@ impl<'a> Raster<'a> {
                     Rc::strong_count(rc) == 1 && Rc::weak_count(rc) == 0
                 }
                 Some(Some(ColorPlane::Rgba8(px))) => !px.srgb,
+                // `Rgba16F` attachments stay on the generic per-pixel MRT commit path.
+                Some(Some(ColorPlane::Rgba16F(_))) => false,
                 _ => false,
             };
             if !supported {

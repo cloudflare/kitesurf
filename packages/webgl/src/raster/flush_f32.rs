@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use crate::texture::{f16_to_f32, f32x4_to_f16x4};
 use std::rc::Rc;
 
 /// Partial-mask or out-of-bounds VRS `Rgba32F` quad, outlined so the full-quad fast path
@@ -403,6 +404,96 @@ fn store_f32_row8<const ADDITIVE: bool>(dst: &mut [f32], p0: Lane4, p1: Lane4, f
     }
 }
 
+/// Encodes one `Rgba16F` pixel colour, forcing an opaque alpha when requested.
+#[inline(always)]
+fn encode_f16_pixel(color: Lane4, force: bool) -> [u16; 4] {
+    let mut out = color.to_f32s();
+    if force {
+        out[3] = 1.0;
+    }
+    f32x4_to_f16x4(Lane4::from_f32s(out[0], out[1], out[2], out[3]))
+}
+
+/// Encodes one `Rgba16F` pixel, decoding the destination through `f16_to_f32` when adding.
+#[inline(always)]
+fn store_f16_chunk<const ADDITIVE: bool>(dst: &mut [u16], src: Lane4, force: bool) {
+    if ADDITIVE {
+        let cur = [
+            f16_to_f32(dst[0]),
+            f16_to_f32(dst[1]),
+            f16_to_f32(dst[2]),
+            f16_to_f32(dst[3]),
+        ];
+        let mut out = src.to_f32s();
+        for (slot, value) in out.iter_mut().zip(cur) {
+            *slot += value;
+        }
+        let halves = encode_f16_pixel(Lane4::from_f32s(out[0], out[1], out[2], out[3]), force);
+        dst[..4].copy_from_slice(&halves);
+        return;
+    }
+    dst[..4].copy_from_slice(&encode_f16_pixel(src, force));
+}
+
+/// Stores two adjacent `Rgba16F` pixels into an already-bounds-checked 8-half row chunk.
+#[inline(always)]
+fn store_f16_row8<const ADDITIVE: bool>(dst: &mut [u16], p0: Lane4, p1: Lane4, force: bool) {
+    let (lo, hi) = dst.split_at_mut(4);
+    store_f16_chunk::<ADDITIVE>(&mut lo[..4], p0, force);
+    store_f16_chunk::<ADDITIVE>(&mut hi[..4], p1, force);
+}
+
+/// Writes one 2x2 `Rgba16F` quad. `BROADCAST` marks a VRS quad whose four pixels share one
+/// centre colour, so the fast path encodes it once and duplicates the four halves per row.
+#[allow(clippy::too_many_arguments)]
+fn write_f16_quad<const ADDITIVE: bool, const BROADCAST: bool>(
+    halves: &mut [u16],
+    width: usize,
+    height: usize,
+    px0: i32,
+    py0: i32,
+    qm: u32,
+    pixels: [Lane4; 4],
+    force: bool,
+) {
+    if qm == 0xF
+        && px0 >= 0
+        && py0 >= 0
+        && (px0 as usize) + 1 < width
+        && (py0 as usize) + 1 < height
+    {
+        let row0 = (py0 as usize * width + px0 as usize) * 4;
+        let row1 = row0 + width * 4;
+        if row1 + 8 <= halves.len() {
+            if BROADCAST && !ADDITIVE {
+                let h = encode_f16_pixel(pixels[0], force);
+                let pair = [h[0], h[1], h[2], h[3], h[0], h[1], h[2], h[3]];
+                halves[row0..row0 + 8].copy_from_slice(&pair);
+                halves[row1..row1 + 8].copy_from_slice(&pair);
+            } else {
+                let (top, bot) = (row0..row0 + 8, row1..row1 + 8);
+                store_f16_row8::<ADDITIVE>(&mut halves[top], pixels[0], pixels[1], force);
+                store_f16_row8::<ADDITIVE>(&mut halves[bot], pixels[2], pixels[3], force);
+            }
+            return;
+        }
+    }
+    for (li, px) in pixels.iter().enumerate() {
+        if qm & (1 << li) == 0 {
+            continue;
+        }
+        let x = px0 + (li as i32 & 1);
+        let y = py0 + (li as i32 >> 1);
+        if x < 0 || y < 0 || x as usize >= width || y as usize >= height {
+            continue;
+        }
+        let base = (y as usize * width + x as usize) * 4;
+        if let Some(dst) = halves.get_mut(base..base + 4) {
+            store_f16_chunk::<ADDITIVE>(dst, *px, force);
+        }
+    }
+}
+
 /// Partial-mask or out-of-bounds `Rgba32F` quad, outlined so the full-quad fast path
 /// stays a tight loop with no per-pixel bounds checks in its body.
 #[cold]
@@ -503,6 +594,12 @@ impl<'a> Raster<'a> {
     /// additive blends are separate monomorphizations so the fast path stays branch-free.
     #[inline(never)]
     pub(super) fn flush_f32_target_quads<const ADDITIVE: bool>(&mut self, write_mask: u32) {
+        if matches!(
+            self.target.colors.first(),
+            Some(Some(ColorPlane::Rgba16F(_)))
+        ) {
+            return self.flush_f16_target_quads::<ADDITIVE>(write_mask);
+        }
         if write_mask != 0 {
             self.target.samples_passed = true;
         }
@@ -610,11 +707,78 @@ impl<'a> Raster<'a> {
         }
     }
 
+    /// Batched single-attachment `Rgba16F` flush mirroring `flush_f32_target_quads`: pixels
+    /// encode through `f32x4_to_f16x4` and both rows land behind one length check.
+    #[inline(never)]
+    pub(super) fn flush_f16_target_quads<const ADDITIVE: bool>(&mut self, write_mask: u32) {
+        if write_mask != 0 {
+            self.target.samples_passed = true;
+        }
+        let RenderTarget {
+            width: target_w,
+            height: target_h,
+            colors,
+            depth,
+            ..
+        } = &mut *self.target;
+        let width = *target_w as usize;
+        let height = *target_h as usize;
+        let Some(Some(ColorPlane::Rgba16F(rc))) = colors.get_mut(0) else {
+            return;
+        };
+        let halves = Rc::make_mut(rc).as_mut_slice();
+        let force = self.ctx.force_opaque_alpha;
+        debug_assert_eq!(halves.len(), height * width * 4, "f16 plane mismatch");
+        if halves.len() < height * width * 4 {
+            return;
+        }
+        let batch = &*self.batch;
+        if self.flush_write_depth {
+            let cap = width * height;
+            let buf = crate::target::depth_plane_mut(depth).and_then(|b| b.get_mut(..cap));
+            if let Some(buf) = buf {
+                flush_mrt_depth_loop(batch, write_mask, write_mask, buf, width, height);
+            }
+        }
+        for q in 0..batch.quads {
+            let ql = q & QUAD_MASK;
+            let qm = (write_mask >> (ql * 4)) & 0xF;
+            if qm == 0 {
+                continue;
+            }
+            let px0 = batch.qx[ql];
+            let py0 = batch.qy[ql];
+            let color = [
+                batch.outs[0][0].0[ql],
+                batch.outs[0][1].0[ql],
+                batch.outs[0][2].0[ql],
+                batch.outs[0][3].0[ql],
+            ];
+            let [c0, c1, c2, c3] = Lane4::transpose4(color);
+            write_f16_quad::<ADDITIVE, false>(
+                halves,
+                width,
+                height,
+                px0,
+                py0,
+                qm,
+                [c0, c1, c2, c3],
+                force,
+            );
+        }
+    }
+
     /// `Rgba32F` VRS flush: broadcasts each quad centre to its covered pixels and writes
     /// full-resolution depth, adding the destination for additive blends. The opaque and
     /// additive loops are separate monomorphizations so the inner row stores stay branch-free.
     #[inline(never)]
     pub(super) fn flush_vrs_f32<const ADDITIVE: bool>(&mut self) {
+        if matches!(
+            self.target.colors.first(),
+            Some(Some(ColorPlane::Rgba16F(_)))
+        ) {
+            return self.flush_vrs_f16::<ADDITIVE>();
+        }
         let RenderTarget {
             width: target_w,
             height: target_h,
@@ -679,6 +843,51 @@ impl<'a> Raster<'a> {
             force,
             ADDITIVE,
         );
+    }
+
+    /// `Rgba16F` VRS flush: writes full-resolution depth and encodes each 2x2 block once.
+    #[inline(never)]
+    pub(super) fn flush_vrs_f16<const ADDITIVE: bool>(&mut self) {
+        let RenderTarget {
+            width: target_w,
+            height: target_h,
+            colors,
+            depth,
+            ..
+        } = &mut *self.target;
+        let width = *target_w as usize;
+        let height = *target_h as usize;
+        let Some(Some(ColorPlane::Rgba16F(rc))) = colors.get_mut(0) else {
+            return;
+        };
+        let halves = Rc::make_mut(rc).as_mut_slice();
+        let force = self.ctx.force_opaque_alpha;
+        let batch = &*self.batch;
+        let n = batch.vrs_quads.min(VRS_QUADS);
+        if n == 0 {
+            return;
+        }
+        if self.flush_write_depth {
+            if let Some(buf) = crate::target::depth_plane_mut(depth) {
+                flush_vrs_f32_generic_depth(batch, buf, width, height);
+            }
+        }
+        for q in 0..n {
+            let m = vrs_mask_ok(batch.vrs_mask[q]);
+            if m == 0 {
+                continue;
+            }
+            let [px0, py0] = unpack_vrs_origin(batch.vrs_pos[q]);
+            let slot = (q >> 2) & QUAD_MASK;
+            let lane = q & 3;
+            let color = Lane4::from_f32s(
+                lane_of(batch.outs[0][0].0[slot], lane),
+                lane_of(batch.outs[0][1].0[slot], lane),
+                lane_of(batch.outs[0][2].0[slot], lane),
+                lane_of(batch.outs[0][3].0[slot], lane),
+            );
+            write_f16_quad::<ADDITIVE, true>(halves, width, height, px0, py0, m, [color; 4], force);
+        }
     }
 }
 

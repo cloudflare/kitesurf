@@ -815,7 +815,7 @@ impl GlContext {
         let format = match gl_format {
             constants::RGBA8 | constants::RGB8 => ColorFormat::Rgba8,
             constants::SRGB8_ALPHA8 => ColorFormat::Srgb8Alpha8,
-            constants::RGBA16F | constants::RGB16F => ColorFormat::Rgba32F,
+            constants::RGBA16F | constants::RGB16F => ColorFormat::Rgba16F,
             _ => {
                 self.set_error(constants::INVALID_ENUM);
                 return Err("unsupported drawingBufferStorage format");
@@ -880,19 +880,24 @@ impl GlContext {
 
     /// Straight RGBA8 copy of the default drawing buffer, quantizing a float plane when needed.
     pub fn copy_framebuffer_rgba8(&self) -> Option<Vec<u8>> {
+        let quantize = |value: f32| {
+            let clamped = if value.is_nan() {
+                0.0
+            } else {
+                value.clamp(0.0, 1.0)
+            };
+            (clamped * 255.0 + 0.5) as u8
+        };
         match self.default_target.colors[0].as_ref()? {
             ColorPlane::Rgba8(px) => Some(px.as_bytes().to_vec()),
+            ColorPlane::Rgba16F(halves) => Some(
+                halves
+                    .iter()
+                    .map(|&half| quantize(crate::texture::f16_to_f32(half)))
+                    .collect(),
+            ),
             ColorPlane::Rgba32F(floats) => {
-                let mut bytes = Vec::with_capacity(floats.len());
-                for &value in floats.iter() {
-                    let quantized = if value.is_nan() {
-                        0.0
-                    } else {
-                        value.clamp(0.0, 1.0)
-                    };
-                    bytes.push((quantized * 255.0 + 0.5) as u8);
-                }
-                Some(bytes)
+                Some(floats.iter().map(|&value| quantize(value)).collect())
             }
         }
     }

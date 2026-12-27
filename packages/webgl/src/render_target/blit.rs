@@ -351,7 +351,8 @@ impl RenderTarget {
                 (ColorPlane::Rgba8(_), ColorPlane::Rgba8(_)) => 0,
                 (ColorPlane::Rgba32F(_), ColorPlane::Rgba8(_)) => 1,
                 (ColorPlane::Rgba32F(_), ColorPlane::Rgba32F(_)) => 2,
-                _ => 3,
+                (ColorPlane::Rgba16F(_), ColorPlane::Rgba16F(_)) => 3,
+                _ => 4,
             };
             if COLOR_BLIT_1TO1[kind](&mut args) {
                 return;
@@ -732,10 +733,11 @@ struct BlitArgs<'a> {
 /// folding the scaled and generic kernels into `blit_color_from`.
 type ColorBlitFn = for<'a, 'b> fn(&'a mut BlitArgs<'b>) -> bool;
 
-const COLOR_BLIT_1TO1: [ColorBlitFn; 4] = [
+const COLOR_BLIT_1TO1: [ColorBlitFn; 5] = [
     blit_kernel_1to1_rgba8,
     blit_kernel_1to1_rgba32f_to_rgba8,
     blit_kernel_1to1_rgba32f_to_rgba32f,
+    blit_kernel_1to1_rgba16f_to_rgba16f,
     blit_kernel_none,
 ];
 
@@ -804,7 +806,31 @@ fn blit_kernel_1to1_rgba32f_to_rgba32f(args: &mut BlitArgs<'_>) -> bool {
     let ColorPlane::Rgba32F(dst) = &mut *args.dst else {
         return false;
     };
-    blit_1to1_rgba32f_to_rgba32f(
+    blit_1to1_plane_rows(
+        src,
+        Rc::make_mut(dst).as_mut_slice(),
+        src_dims,
+        dst_dims,
+        src_gl_rect,
+        dst_gl_rect,
+        region,
+    )
+}
+
+fn blit_kernel_1to1_rgba16f_to_rgba16f(args: &mut BlitArgs<'_>) -> bool {
+    if args.linear {
+        return false;
+    }
+    let (src_dims, dst_dims) = (args.src_dims, args.dst_dims);
+    let (src_gl_rect, dst_gl_rect) = (args.src_gl_rect, args.dst_gl_rect);
+    let region = args.region;
+    let ColorPlane::Rgba16F(src) = args.src else {
+        return false;
+    };
+    let ColorPlane::Rgba16F(dst) = &mut *args.dst else {
+        return false;
+    };
+    blit_1to1_plane_rows(
         src,
         Rc::make_mut(dst).as_mut_slice(),
         src_dims,
@@ -1152,12 +1178,12 @@ fn blit_1to1_rgba32f_to_rgba8(
     true
 }
 
-/// Copies an unscaled RGBA32F rect row by row, preserving every float bit.
+/// Copies an unscaled float rect row by row, preserving every texel bit.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn blit_1to1_rgba32f_to_rgba32f(
-    src: &[f32],
-    dst: &mut [f32],
+fn blit_1to1_plane_rows<T: Copy>(
+    src: &[T],
+    dst: &mut [T],
     src_dims: (u32, u32),
     dst_dims: (u32, u32),
     src_gl_rect: [i32; 4],
@@ -2961,7 +2987,7 @@ mod tests {
             let mut dst = rgba8_target(dw, dh, true);
             let src_floats = match src.colors[0].as_ref().unwrap() {
                 ColorPlane::Rgba32F(v) => v.as_ref().clone(),
-                ColorPlane::Rgba8(_) => panic!("expected float plane"),
+                ColorPlane::Rgba8(_) | ColorPlane::Rgba16F(_) => panic!("expected float plane"),
             };
             let mut expected = dst.primary_rgba8().unwrap().to_vec();
             reference_f32_to_rgba8_blit(

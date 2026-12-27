@@ -556,10 +556,10 @@ fn memory_counter_matches_the_object_graph_and_charges_programs() {
 #[test]
 fn inactive_fbo_targets_are_evicted_before_an_allocation_fails() {
     const MIB: usize = 1024 * 1024;
-    // Nine 512x512 RGBA16F render targets: 2 MiB of texture plus a 4 MiB RGBA32F
-    // shadow each. Binding away keeps at most 32 MiB of inactive shadows.
-    let mut ctx = make_context(8, 8, GlApi::WebGl2, false, true, 60 * MIB);
-    ctx.enable_extension("EXT_color_buffer_half_float");
+    // Nine 512x512 RGBA32F render targets: 4 MiB of texture plus a 4 MiB shadow each.
+    // Binding away keeps at most 32 MiB of inactive shadows.
+    let mut ctx = make_context(8, 8, GlApi::WebGl2, false, true, 55 * MIB);
+    ctx.enable_extension("EXT_color_buffer_float");
     let colors = [
         [1.0f32, 0.0, 0.0],
         [0.0, 1.0, 0.0],
@@ -575,7 +575,7 @@ fn inactive_fbo_targets_are_evicted_before_an_allocation_fails() {
     for color in colors {
         let tex = ctx.create_texture();
         ctx.bind_texture(constants::TEXTURE_2D, tex);
-        ctx.tex_storage_2d(constants::TEXTURE_2D, 1, constants::RGBA16F, 512, 512);
+        ctx.tex_storage_2d(constants::TEXTURE_2D, 1, constants::RGBA32F, 512, 512);
         assert_eq!(ctx.get_error(), constants::NO_ERROR);
         let fbo = ctx.create_framebuffer();
         ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);

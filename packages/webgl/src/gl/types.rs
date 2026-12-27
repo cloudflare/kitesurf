@@ -1708,6 +1708,7 @@ pub(super) fn empty_target() -> RenderTarget {
 pub(super) fn zero_color_plane(plane: &mut ColorPlane) {
     match plane {
         ColorPlane::Rgba8(buf) => buf.bytes.fill(0),
+        ColorPlane::Rgba16F(buf) => Rc::make_mut(buf).fill(0),
         ColorPlane::Rgba32F(buf) => Rc::make_mut(buf).fill(0.0),
     }
 }
@@ -1721,6 +1722,15 @@ pub(super) fn copy_color_plane_into(dst: &mut ColorPlane, src: &ColorPlane, reus
             d.bytes[..count].copy_from_slice(&s.bytes[..count]);
             if reuse && count < d.bytes.len() {
                 d.bytes[count..].fill(0);
+            }
+            true
+        }
+        (ColorPlane::Rgba16F(d), ColorPlane::Rgba16F(s)) => {
+            let d = Rc::make_mut(d);
+            let count = d.len().min(s.len());
+            d[..count].copy_from_slice(&s[..count]);
+            if reuse && count < d.len() {
+                d[count..].fill(0);
             }
             true
         }

@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::state::Rect;
+use crate::texture::{f16_to_f32, f32_to_f16};
 use std::rc::Rc;
 
 /// Converts a normalized `f32` channel to an 8-bit value with rounding.
@@ -378,12 +379,13 @@ impl core::ops::DerefMut for Rgba8Bytes {
     }
 }
 
-/// One color attachment plane: normalized 8-bit, sRGB-encoded 8-bit, or unclamped f32 RGBA.
-/// The float payload is shared with its FBO texture attachment, so writes copy on write only
-/// when a reader still holds the old plane.
+/// One color attachment plane: normalized 8-bit, sRGB-encoded 8-bit, unclamped half-float
+/// RGBA, or unclamped f32 RGBA. Float payloads are shared with their FBO texture attachment,
+/// so writes copy on write only when a reader still holds the old plane.
 #[derive(Clone, Debug)]
 pub enum ColorPlane {
     Rgba8(Rgba8Bytes),
+    Rgba16F(Rc<Vec<u16>>),
     Rgba32F(Rc<Vec<f32>>),
 }
 
@@ -396,6 +398,10 @@ impl ColorPlane {
         Self::Rgba8(Rgba8Bytes::new(w, h, true))
     }
 
+    pub fn new_rgba16f(w: u32, h: u32) -> Self {
+        Self::Rgba16F(Rc::new(vec![0u16; plane_len(w, h, 4)]))
+    }
+
     pub fn new_rgba32f(w: u32, h: u32) -> Self {
         Self::Rgba32F(Rc::new(vec![0.0; plane_len(w, h, 4)]))
     }
@@ -403,7 +409,45 @@ impl ColorPlane {
     pub fn byte_size(&self) -> usize {
         match self {
             Self::Rgba8(v) => v.len(),
+            Self::Rgba16F(v) => v.len() * core::mem::size_of::<u16>(),
             Self::Rgba32F(v) => v.len() * core::mem::size_of::<f32>(),
+        }
+    }
+
+    /// Half-float RGBA texels when this is a 16-bit float plane.
+    #[inline(always)]
+    pub fn as_f16_slice(&self) -> Option<&[u16]> {
+        match self {
+            Self::Rgba16F(v) => Some(v.as_slice()),
+            Self::Rgba8(_) | Self::Rgba32F(_) => None,
+        }
+    }
+
+    /// Mutable half-float RGBA texels, cloning the shared buffer only when another owner exists.
+    #[inline(always)]
+    pub fn as_f16_mut(&mut self) -> Option<&mut [u16]> {
+        self.cow_f16_mut().map(Vec::as_mut_slice)
+    }
+
+    /// Unique half-float payload, cloning the shared buffer only when another owner exists.
+    #[inline(always)]
+    pub fn cow_f16_mut(&mut self) -> Option<&mut Vec<u16>> {
+        match self {
+            Self::Rgba16F(v) => {
+                if Rc::strong_count(v) != 1 || Rc::weak_count(v) != 0 {
+                    cow_f16_rc(v);
+                }
+                Rc::get_mut(v)
+            }
+            Self::Rgba8(_) | Self::Rgba32F(_) => None,
+        }
+    }
+
+    /// Shared half-float plane allocation, for zero-copy FBO/texture handoff.
+    pub fn shared_f16_rc(&self) -> Option<&Rc<Vec<u16>>> {
+        match self {
+            Self::Rgba16F(v) => Some(v),
+            Self::Rgba8(_) | Self::Rgba32F(_) => None,
         }
     }
 
@@ -412,7 +456,7 @@ impl ColorPlane {
     pub fn as_f32_slice(&self) -> Option<&[f32]> {
         match self {
             Self::Rgba32F(v) => Some(v.as_slice()),
-            Self::Rgba8(_) => None,
+            Self::Rgba8(_) | Self::Rgba16F(_) => None,
         }
     }
 
@@ -432,7 +476,7 @@ impl ColorPlane {
                     }
                 }
             }
-            Self::Rgba8(_) => None,
+            Self::Rgba8(_) | Self::Rgba16F(_) => None,
         }
     }
 
@@ -441,7 +485,7 @@ impl ColorPlane {
     pub(crate) fn try_as_f32_mut(&mut self) -> Option<&mut [f32]> {
         match self {
             Self::Rgba32F(v) => Rc::get_mut(v).map(Vec::as_mut_slice),
-            Self::Rgba8(_) => None,
+            Self::Rgba8(_) | Self::Rgba16F(_) => None,
         }
     }
 
@@ -450,7 +494,7 @@ impl ColorPlane {
     pub(crate) fn shared_f32(&self) -> Option<&Rc<Vec<f32>>> {
         match self {
             Self::Rgba32F(v) => Some(v),
-            Self::Rgba8(_) => None,
+            Self::Rgba8(_) | Self::Rgba16F(_) => None,
         }
     }
 
@@ -468,6 +512,7 @@ impl ColorPlane {
         match self {
             Self::Rgba8(px) if px.srgb => ColorFormat::Srgb8Alpha8,
             Self::Rgba8(_) => ColorFormat::Rgba8,
+            Self::Rgba16F(_) => ColorFormat::Rgba16F,
             Self::Rgba32F(_) => ColorFormat::Rgba32F,
         }
     }
@@ -503,6 +548,20 @@ impl ColorPlane {
                     v[1] as f32 / 255.0,
                     v[2] as f32 / 255.0,
                     v[3] as f32 / 255.0,
+                ]
+            }
+            Self::Rgba16F(v) => {
+                let Some(v) = v.get(base..base + 4) else {
+                    return [0.0; 4];
+                };
+                let Some(v) = <&[u16; 4]>::try_from(v).ok() else {
+                    return [0.0; 4];
+                };
+                [
+                    f16_to_f32(v[0]),
+                    f16_to_f32(v[1]),
+                    f16_to_f32(v[2]),
+                    f16_to_f32(v[3]),
                 ]
             }
             Self::Rgba32F(v) => {
@@ -563,6 +622,30 @@ impl ColorPlane {
                     }
                 }
             }
+            Self::Rgba16F(v) => {
+                if Rc::strong_count(v) != 1 || Rc::weak_count(v) != 0 {
+                    cow_f16_rc(v);
+                }
+                let Some(v) = Rc::get_mut(v) else {
+                    return;
+                };
+                if color_mask == [true; 4] {
+                    let Some(dst) = v.get_mut(base..base + 4) else {
+                        return;
+                    };
+                    for (slot, value) in dst.iter_mut().zip(rgba.map(f32_to_f16)) {
+                        *slot = value;
+                    }
+                    return;
+                }
+                for (ch, enabled) in color_mask.into_iter().enumerate() {
+                    if enabled {
+                        if let Some(slot) = v.get_mut(base + ch) {
+                            *slot = f32_to_f16(rgba[ch]);
+                        }
+                    }
+                }
+            }
             Self::Rgba32F(v) => {
                 if Rc::strong_count(v) != 1 || Rc::weak_count(v) != 0 {
                     cow_f32_mut(v);
@@ -598,25 +681,35 @@ fn cow_f32_mut(rc: &mut Rc<Vec<f32>>) {
     let _ = Rc::make_mut(rc);
 }
 
+/// Copy-on-write clone for a still-shared half-float plane, kept out of hot flush code.
+#[cold]
+#[inline(never)]
+fn cow_f16_rc(rc: &mut Rc<Vec<u16>>) {
+    let _ = Rc::make_mut(rc);
+}
+
 /// Storage format of one color attachment plane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorFormat {
     Rgba8,
     /// sRGB-encoded RGB with linear alpha, stored as 4 bytes per texel.
     Srgb8Alpha8,
+    /// Unclamped half-float RGBA, stored as 4 halves per texel.
+    Rgba16F,
     Rgba32F,
 }
 
 impl ColorFormat {
-    /// True for unclamped 32-bit float storage.
+    /// True for unclamped float storage, half or full precision.
     pub fn is_float(self) -> bool {
-        matches!(self, Self::Rgba32F)
+        matches!(self, Self::Rgba16F | Self::Rgba32F)
     }
 
     /// Bytes per texel of one color plane.
     pub fn bytes_per_pixel(self) -> usize {
         match self {
             Self::Rgba8 | Self::Srgb8Alpha8 => 4,
+            Self::Rgba16F => 8,
             Self::Rgba32F => 16,
         }
     }
@@ -625,6 +718,7 @@ impl ColorFormat {
         match self {
             Self::Rgba8 => ColorPlane::new_rgba8(width, height),
             Self::Srgb8Alpha8 => ColorPlane::new_srgb8_alpha8(width, height),
+            Self::Rgba16F => ColorPlane::new_rgba16f(width, height),
             Self::Rgba32F => ColorPlane::new_rgba32f(width, height),
         }
     }

@@ -1169,7 +1169,7 @@ fn srgb_read_pixels_returns_stored_bytes_or_decodes_floats() {
     let mut target = srgb_target(1, 1);
     match target.colors[0].as_mut().expect("plane") {
         ColorPlane::Rgba8(px) => px.bytes.copy_from_slice(&[128, 128, 128, 255]),
-        ColorPlane::Rgba32F(_) => panic!("expected an 8-bit plane"),
+        ColorPlane::Rgba16F(_) | ColorPlane::Rgba32F(_) => panic!("expected an 8-bit plane"),
     }
     // Fixed-point destinations see the stored sRGB byte, not a decoded round trip.
     let bytes = target

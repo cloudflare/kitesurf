@@ -351,7 +351,7 @@ fn srgb_target(width: u32, height: u32) -> RenderTarget {
 fn srgb_bytes(target: &RenderTarget) -> &[u8] {
     match target.colors[0].as_ref().expect("plane") {
         ColorPlane::Rgba8(px) => px.as_bytes(),
-        ColorPlane::Rgba32F(_) => panic!("expected an 8-bit plane"),
+        ColorPlane::Rgba16F(_) | ColorPlane::Rgba32F(_) => panic!("expected an 8-bit plane"),
     }
 }
 

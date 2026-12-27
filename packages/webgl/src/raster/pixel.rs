@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
+use crate::texture::{f16_to_f32, f32x4_to_f16x4};
 
 /// Applies the stencil and depth tests, including the fail/zfail operations.
 pub(super) fn test_pixel(
@@ -431,6 +432,17 @@ pub(super) fn write_pixel_color(
                     return;
                 }
             }
+            ColorPlane::Rgba16F(_) => {
+                let out = force_alpha([r, g, b, a], state.force_opaque_alpha);
+                let base = idx * 4;
+                if let Some(halves) = plane.as_f16_mut() {
+                    if let Some(dst) = halves.get_mut(base..base + 4) {
+                        let lane = Lane4::from_f32s(out[0], out[1], out[2], out[3]);
+                        dst.copy_from_slice(&f32x4_to_f16x4(lane));
+                    }
+                    return;
+                }
+            }
             _ => {}
         }
     } else if state.blend.enabled && state.color_mask == [true; 4] {
@@ -453,6 +465,22 @@ pub(super) fn write_pixel_color(
                     }
                     return;
                 }
+            }
+            if let Some(halves) = plane.as_f16_mut() {
+                let base = idx * 4;
+                if let Some(dst) = halves.get_mut(base..base + 4) {
+                    let cur = [
+                        f16_to_f32(dst[0]),
+                        f16_to_f32(dst[1]),
+                        f16_to_f32(dst[2]),
+                        f16_to_f32(dst[3]),
+                    ];
+                    let blended = blend_rgba([r, g, b, a], cur, &state.blend);
+                    let out = force_alpha(blended, state.force_opaque_alpha);
+                    let lane = Lane4::from_f32s(out[0], out[1], out[2], out[3]);
+                    dst.copy_from_slice(&f32x4_to_f16x4(lane));
+                }
+                return;
             }
         }
     }

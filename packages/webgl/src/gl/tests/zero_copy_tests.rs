@@ -136,7 +136,15 @@ fn fbo_plane_rc(ctx: &GlContext, fbo: u32) -> &Rc<Vec<f32>> {
     let fbo = ctx.framebuffers.get(&fbo).expect("fbo");
     match fbo.target.colors[0].as_ref().expect("color plane") {
         ColorPlane::Rgba32F(rc) => rc,
-        ColorPlane::Rgba8(_) => panic!("expected Rgba32F plane"),
+        other => panic!("expected Rgba32F plane, got {other:?}"),
+    }
+}
+
+fn fbo_f16_rc(ctx: &GlContext, fbo: u32) -> &Rc<Vec<u16>> {
+    let fbo = ctx.framebuffers.get(&fbo).expect("fbo");
+    match fbo.target.colors[0].as_ref().expect("color plane") {
+        ColorPlane::Rgba16F(rc) => rc,
+        other => panic!("expected Rgba16F plane, got {other:?}"),
     }
 }
 
@@ -153,6 +161,27 @@ fn tex_level_rc(ctx: &GlContext, texture: u32) -> &Rc<Vec<f32>> {
     }
 }
 
+fn tex_f16_rc(ctx: &GlContext, texture: u32) -> &Rc<Vec<u16>> {
+    let level = ctx
+        .textures
+        .get(&texture)
+        .expect("texture")
+        .test_level(0, 0)
+        .expect("level 0");
+    match &level.data {
+        TexelData::F16(rc) => rc,
+        other => panic!("expected F16 level storage, got {other:?}"),
+    }
+}
+
+fn fbo_f16_ptr(ctx: &GlContext, fbo: u32) -> usize {
+    fbo_f16_rc(ctx, fbo).as_slice().as_ptr() as usize
+}
+
+fn tex_f16_ptr(ctx: &GlContext, texture: u32) -> usize {
+    tex_f16_rc(ctx, texture).as_slice().as_ptr() as usize
+}
+
 fn plane_bits(ctx: &GlContext, fbo: u32) -> Vec<u32> {
     let plane = ctx.framebuffers.get(&fbo).expect("fbo").target.colors[0]
         .as_ref()
@@ -166,6 +195,7 @@ fn fbo_data_ptr(ctx: &GlContext, fbo: u32) -> usize {
     fbo_plane_rc(ctx, fbo).as_slice().as_ptr() as usize
 }
 
+#[allow(dead_code)]
 fn tex_data_ptr(ctx: &GlContext, texture: u32) -> usize {
     tex_level_rc(ctx, texture).as_slice().as_ptr() as usize
 }
@@ -200,10 +230,10 @@ fn balanced_pingpong_fbo_texture_sync_reuses_backing_vec() {
         balanced.bind_framebuffer(constants::FRAMEBUFFER, 0);
         balanced.sync_framebuffer(fbo_a);
         balanced.sync_framebuffer(fbo_b);
-        let plane_a = fbo_plane_rc(&balanced, fbo_a);
-        let level_a = tex_level_rc(&balanced, tex_a);
-        let plane_b = fbo_plane_rc(&balanced, fbo_b);
-        let level_b = tex_level_rc(&balanced, tex_b);
+        let plane_a = fbo_f16_rc(&balanced, fbo_a);
+        let level_a = tex_f16_rc(&balanced, tex_a);
+        let plane_b = fbo_f16_rc(&balanced, fbo_b);
+        let level_b = tex_f16_rc(&balanced, tex_b);
         assert!(Rc::ptr_eq(plane_a, level_a), "frame {frame}: A not shared");
         assert!(Rc::ptr_eq(plane_b, level_b), "frame {frame}: B not shared");
         assert_eq!(Rc::strong_count(plane_a), 2, "frame {frame}: A owners");
@@ -216,12 +246,9 @@ fn balanced_pingpong_fbo_texture_sync_reuses_backing_vec() {
             .expect("level 0");
         assert_eq!(level.format, TexFormat::Rgba16F);
         assert!(level.y_flipped(), "balanced sync keeps top-down storage");
-        let ptrs = (
-            fbo_data_ptr(&balanced, fbo_a),
-            fbo_data_ptr(&balanced, fbo_b),
-        );
-        assert_eq!(ptrs.0, tex_data_ptr(&balanced, tex_a));
-        assert_eq!(ptrs.1, tex_data_ptr(&balanced, tex_b));
+        let ptrs = (fbo_f16_ptr(&balanced, fbo_a), fbo_f16_ptr(&balanced, fbo_b));
+        assert_eq!(ptrs.0, tex_f16_ptr(&balanced, tex_a));
+        assert_eq!(ptrs.1, tex_f16_ptr(&balanced, tex_b));
         match first_ptrs {
             None => first_ptrs = Some(ptrs),
             Some(expected) => assert_eq!(ptrs, expected, "frame {frame}: backing Vec moved"),
@@ -283,9 +310,9 @@ fn balanced_scissored_additive_update_preserves_shared_plane() {
     // Sampling Texture A syncs the dirty FBO plane into the texture, sharing its Rc.
     ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
     draw_sampling(&mut ctx, sample, tex);
-    assert!(Rc::ptr_eq(fbo_plane_rc(&ctx, fbo), tex_level_rc(&ctx, tex)));
-    let plane_ptr = fbo_data_ptr(&ctx, fbo);
-    let tex_ptr = tex_data_ptr(&ctx, tex);
+    assert!(Rc::ptr_eq(fbo_f16_rc(&ctx, fbo), tex_f16_rc(&ctx, tex)));
+    let plane_ptr = fbo_f16_ptr(&ctx, fbo);
+    let tex_ptr = tex_f16_ptr(&ctx, tex);
     assert_eq!(plane_ptr, tex_ptr);
 
     ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
@@ -297,12 +324,12 @@ fn balanced_scissored_additive_update_preserves_shared_plane() {
     ctx.disable(constants::BLEND);
     ctx.disable(constants::SCISSOR_TEST);
     assert_eq!(
-        fbo_data_ptr(&ctx, fbo),
+        fbo_f16_ptr(&ctx, fbo),
         plane_ptr,
         "partial update copied the shared plane"
     );
     assert_eq!(
-        tex_level_rc(&ctx, tex).len(),
+        tex_f16_rc(&ctx, tex).len(),
         0,
         "stale texture ref was not released"
     );
@@ -311,9 +338,9 @@ fn balanced_scissored_additive_update_preserves_shared_plane() {
     ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
     draw_sampling(&mut ctx, sample, tex);
     ctx.sync_framebuffer(fbo);
-    assert!(Rc::ptr_eq(fbo_plane_rc(&ctx, fbo), tex_level_rc(&ctx, tex)));
-    assert_eq!(fbo_data_ptr(&ctx, fbo), plane_ptr);
-    assert_eq!(tex_data_ptr(&ctx, tex), tex_ptr);
+    assert!(Rc::ptr_eq(fbo_f16_rc(&ctx, fbo), tex_f16_rc(&ctx, tex)));
+    assert_eq!(fbo_f16_ptr(&ctx, fbo), plane_ptr);
+    assert_eq!(tex_f16_ptr(&ctx, tex), tex_ptr);
 
     let mut texture_plane = vec![0.0f32; (W * H * 4) as usize];
     assert!(ctx
@@ -361,15 +388,15 @@ fn balanced_detach_after_shared_write_sees_latest_pixels() {
     draw_solid(&mut ctx, solid, first);
     ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
     draw_sampling(&mut ctx, sample, tex);
-    assert!(Rc::ptr_eq(fbo_plane_rc(&ctx, fbo), tex_level_rc(&ctx, tex)));
-    let plane_ptr = fbo_data_ptr(&ctx, fbo);
+    assert!(Rc::ptr_eq(fbo_f16_rc(&ctx, fbo), tex_f16_rc(&ctx, tex)));
+    let plane_ptr = fbo_f16_ptr(&ctx, fbo);
 
     ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
     ctx.clear_color(cleared[0], cleared[1], cleared[2], cleared[3]);
     ctx.clear(constants::COLOR_BUFFER_BIT);
-    assert_eq!(fbo_data_ptr(&ctx, fbo), plane_ptr);
+    assert_eq!(fbo_f16_ptr(&ctx, fbo), plane_ptr);
     assert_eq!(
-        tex_level_rc(&ctx, tex).len(),
+        tex_f16_rc(&ctx, tex).len(),
         0,
         "clear did not release the texture ref"
     );
@@ -382,7 +409,7 @@ fn balanced_detach_after_shared_write_sees_latest_pixels() {
         0,
         0,
     );
-    assert_eq!(tex_data_ptr(&ctx, tex), plane_ptr);
+    assert_eq!(tex_f16_ptr(&ctx, tex), plane_ptr);
     let mut texture_plane = vec![0.0f32; (W * H * 4) as usize];
     assert!(ctx
         .textures
@@ -451,9 +478,9 @@ fn balanced_generate_mipmap_cow_keeps_fbo_plane_intact() {
     );
 }
 
-/// Hydrating an FBO from a `y_flipped` `F32` texture level shares the same `Rc` in O(1).
+/// Hydrating an FBO from a `y_flipped` `F16` texture level shares the same `Rc` in O(1).
 #[test]
-fn balanced_fbo_hydration_shares_flipped_f32_texture() {
+fn balanced_fbo_hydration_shares_flipped_f16_texture() {
     let color = [0.25f32, 0.5, 0.75, 1.0];
     let mut ctx = quality_context(GlQuality::balanced());
     bind_fullscreen_quad(&mut ctx);
@@ -464,7 +491,7 @@ fn balanced_fbo_hydration_shares_flipped_f32_texture() {
     ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
     draw_solid(&mut ctx, solid, color);
     ctx.sync_framebuffer(fbo);
-    let tex_ptr = tex_data_ptr(&ctx, tex);
+    let tex_ptr = tex_f16_ptr(&ctx, tex);
     let expected = plane_bits(&ctx, fbo);
 
     ctx.bind_framebuffer(constants::FRAMEBUFFER, 0);
@@ -479,10 +506,10 @@ fn balanced_fbo_hydration_shares_flipped_f32_texture() {
         .get(&fbo)
         .is_some_and(|fbo| fbo.target_evicted));
     assert!(
-        Rc::ptr_eq(fbo_plane_rc(&ctx, fbo), tex_level_rc(&ctx, tex)),
-        "hydration copied the flipped F32 level"
+        Rc::ptr_eq(fbo_f16_rc(&ctx, fbo), tex_f16_rc(&ctx, tex)),
+        "hydration copied the flipped F16 level"
     );
-    assert_eq!(fbo_data_ptr(&ctx, fbo), tex_ptr);
+    assert_eq!(fbo_f16_ptr(&ctx, fbo), tex_ptr);
     assert_eq!(plane_bits(&ctx, fbo), expected);
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
 }
@@ -512,7 +539,7 @@ fn exact_rgba16f_fbo_sync_stores_f16_in_gl_orientation() {
         matches!(&level.data, TexelData::F16(data) if data.len() == (W * H * 4) as usize),
         "exact sync must keep F16 storage"
     );
-    assert_eq!(Rc::strong_count(fbo_plane_rc(&ctx, fbo)), 1);
+    assert_eq!(Rc::strong_count(fbo_f16_rc(&ctx, fbo)), 1);
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
 }
 
@@ -676,7 +703,7 @@ fn fbo_rgba8_rc(ctx: &GlContext, fbo: u32) -> &Rc<Vec<u8>> {
     let fbo = ctx.framebuffers.get(&fbo).expect("fbo");
     match fbo.target.colors[0].as_ref().expect("color plane") {
         ColorPlane::Rgba8(px) => px.shared_rc(),
-        ColorPlane::Rgba32F(_) => panic!("expected Rgba8 plane"),
+        ColorPlane::Rgba32F(_) | ColorPlane::Rgba16F(_) => panic!("expected Rgba8 plane"),
     }
 }
 
@@ -739,5 +766,55 @@ fn balanced_fbo_rgba8_sync_shares_plane_and_cows_on_write() {
     let first = &bytes[..4];
     assert!(first.iter().any(|&b| b != 0), "the clear must write color");
     assert!(bytes.chunks_exact(4).all(|px| px == first));
+    assert_eq!(ctx.get_error(), constants::NO_ERROR);
+}
+
+/// Balanced RGBA16F sync shares the FBO color plane `Rc` with its texture in O(1) at
+/// 8 bytes per texel. Holding an extra reference forces copy-on-write on the next clear;
+/// dropping it re-shares the plane.
+#[test]
+fn balanced_fbo_rgba16f_sync_shares_plane_and_cows_on_write() {
+    let mut ctx = quality_context(GlQuality::balanced());
+    bind_fullscreen_quad(&mut ctx);
+    let solid = solid_program(&mut ctx);
+    let color = float_texture(&mut ctx, constants::RGBA16F);
+    let fbo = float_fbo(&mut ctx, color);
+
+    ctx.bind_framebuffer(constants::FRAMEBUFFER, fbo);
+    draw_solid(&mut ctx, solid, [0.25, 0.5, 0.75, 1.0]);
+    ctx.sync_framebuffer(fbo);
+    assert!(
+        Rc::ptr_eq(fbo_f16_rc(&ctx, fbo), tex_f16_rc(&ctx, color)),
+        "RGBA16F sync copied the plane instead of sharing it"
+    );
+    let snapshot = tex_f16_rc(&ctx, color).as_slice().to_vec();
+    assert!(
+        snapshot.iter().any(|&h| h != 0),
+        "the draw must write color before sharing"
+    );
+
+    // Holding an extra shared reference forces copy-on-write when the FBO clears.
+    let held = Rc::clone(tex_f16_rc(&ctx, color));
+    ctx.clear_color(0.0, 1.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.sync_framebuffer(fbo);
+    assert!(
+        !Rc::ptr_eq(fbo_f16_rc(&ctx, fbo), &held),
+        "a shared RGBA16F plane with an external reference must copy on write"
+    );
+    assert_eq!(held.as_slice(), snapshot.as_slice());
+    drop(held);
+    ctx.clear_color(1.0, 0.0, 0.0, 1.0);
+    ctx.clear(constants::COLOR_BUFFER_BIT);
+    ctx.sync_framebuffer(fbo);
+    assert!(
+        Rc::ptr_eq(fbo_f16_rc(&ctx, fbo), tex_f16_rc(&ctx, color)),
+        "re-sync after clear shares the new RGBA16F plane"
+    );
+    let halves = tex_f16_rc(&ctx, color);
+    assert_eq!(halves.len(), (W * H * 4) as usize);
+    let first = &halves[..4];
+    assert!(first.iter().any(|&h| h != 0), "the clear must write color");
+    assert!(halves.chunks_exact(4).all(|px| px == first));
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
 }

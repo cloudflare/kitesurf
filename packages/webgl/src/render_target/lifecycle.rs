@@ -13,6 +13,9 @@ use std::rc::Rc;
 /// Largest supported render-target width or height.
 pub const MAX_TARGET_DIM: u32 = 4096;
 
+/// 1.0 in IEEE-754 binary16, the opaque alpha of an RGBA16F plane.
+const F16_ONE: u16 = 0x3C00;
+
 /// One 8x8 Hi-Z depth block: 16 f32 bounds as four quads so copies vectorize.
 #[repr(C, align(16))]
 #[derive(Clone, Copy, Debug)]
@@ -175,7 +178,7 @@ impl RenderTarget {
         let colors: [Option<ColorPlane>; MAX_MRT_OUTPUTS] =
             core::array::from_fn(|i| formats.get(i).map(|f| f.allocate(width, height)));
         let count = plane_len(width, height, 1);
-        let color0_f32 = matches!(formats.first(), Some(ColorFormat::Rgba32F));
+        let color0_f32 = formats.first().is_some_and(|f| f.is_float());
         let color0 = matches!(formats.first(), Some(ColorFormat::Rgba8)) || color0_f32;
         let mut clean = TileClean::fresh(width, height, color0, has_depth, has_stencil);
         clean.color0_f32 = color0_f32;
@@ -232,7 +235,7 @@ impl RenderTarget {
         self.height = height;
         let (color0, color0_f32) = match self.colors.first() {
             Some(Some(ColorPlane::Rgba8(px))) => (!px.srgb, false),
-            Some(Some(ColorPlane::Rgba32F(_))) => (true, true),
+            Some(Some(plane)) if plane.format().is_float() => (true, true),
             _ => (false, false),
         };
         self.clean.reset(
@@ -554,6 +557,12 @@ impl RenderTarget {
                     self.clean.color0_val[3] = 255;
                 }
             }
+            Some(ColorPlane::Rgba16F(halves)) => {
+                for alpha in Rc::make_mut(halves).iter_mut().skip(3).step_by(4) {
+                    *alpha = F16_ONE;
+                }
+                self.clean.invalidate_color0();
+            }
             Some(ColorPlane::Rgba32F(floats)) => {
                 for alpha in Rc::make_mut(floats).iter_mut().skip(3).step_by(4) {
                     *alpha = 1.0;
@@ -585,6 +594,9 @@ impl RenderTarget {
                     fill_alpha_255(row);
                 }
             }
+            ColorPlane::Rgba16F(halves) => {
+                Self::force_opaque_alpha_rect_f16(Rc::make_mut(halves).as_mut_slice(), width, rect);
+            }
             ColorPlane::Rgba32F(floats) => {
                 Self::force_opaque_alpha_rect_f32(Rc::make_mut(floats).as_mut_slice(), width, rect);
             }
@@ -592,6 +604,22 @@ impl RenderTarget {
         // Only part of the plane changed, so no whole-tile clear value survives.
         self.clean.invalidate_color0();
         self.mark_frame_dirty(rect);
+    }
+
+    /// Forces the alpha of every RGBA16F pixel inside `rect` to 1.0.
+    #[inline(never)]
+    fn force_opaque_alpha_rect_f16(halves: &mut [u16], width: u32, rect: Rect) {
+        for y in rect.y..rect.y + rect.h {
+            let (start, end) = row_span(width, rect, y, 4);
+            let Some(row) = halves.get_mut(start..end) else {
+                continue;
+            };
+            for px in row.chunks_exact_mut(4) {
+                if let Some(alpha) = px.get_mut(3) {
+                    *alpha = F16_ONE;
+                }
+            }
+        }
     }
 
     /// Forces the alpha of every RGBA32F pixel inside `rect` to 1.0.
@@ -652,7 +680,7 @@ impl RenderTarget {
     pub fn primary_rgba8(&self) -> Option<&[u8]> {
         match self.colors[0].as_ref()? {
             ColorPlane::Rgba8(v) => Some(v.as_bytes()),
-            ColorPlane::Rgba32F(_) => None,
+            ColorPlane::Rgba16F(_) | ColorPlane::Rgba32F(_) => None,
         }
     }
 

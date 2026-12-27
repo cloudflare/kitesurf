@@ -11,8 +11,8 @@ use super::*;
 use crate::draw_state::DrawState;
 use crate::target::{ColorPlane, Rect, RenderTarget};
 use crate::texture::{
-    FilterMode, MipFilterMode, MipLevel, SamplerState, TexFormat, TexelData, Texture,
-    TextureTarget, WrapMode,
+    f32x4_to_f16x4, FilterMode, MipFilterMode, MipLevel, SamplerState, TexFormat, TexelData,
+    Texture, TextureTarget, WrapMode,
 };
 use std::cell::{RefCell, RefMut};
 use std::rc::Rc;
@@ -780,6 +780,10 @@ enum PlaneMut<'a> {
         bytes: &'a mut [u8],
         stride: usize,
     },
+    F16 {
+        halves: &'a mut [u16],
+        stride: usize,
+    },
     F32 {
         floats: &'a mut [f32],
         stride: usize,
@@ -1106,6 +1110,9 @@ fn write_row(
         PlaneMut::U8 { bytes, stride } => {
             write_u8_row(bytes, *stride, y, x0, samples, vrs, out);
         }
+        PlaneMut::F16 { halves, stride } => {
+            write_f16_row(halves, *stride, y, x0, samples, vrs, out);
+        }
         PlaneMut::F32 { floats, stride } => {
             write_f32_row(floats, *stride, y, x0, samples, vrs, out);
         }
@@ -1179,6 +1186,40 @@ fn write_f32_row(
     }
 }
 
+/// Writes one `Rgba16F` row through the SIMD `f32x4_to_f16x4`, duplicating halves for VRS.
+#[allow(clippy::too_many_arguments)]
+fn write_f16_row(
+    halves: &mut [u16],
+    stride: usize,
+    y: usize,
+    x0: usize,
+    samples: &[Lane4],
+    vrs: bool,
+    out: RowOut,
+) {
+    let count_px = samples.len() * if vrs { 2 } else { 1 };
+    if count_px == 0 {
+        return;
+    }
+    let row_start = (y * stride + x0) * 4;
+    let row_end = row_start + count_px * 4;
+    let Some(dst) = halves.get_mut(row_start..row_end) else {
+        return;
+    };
+    if vrs {
+        let (chunks, _) = dst.as_chunks_mut::<8>();
+        for (px, chunk) in samples.iter().zip(chunks.iter_mut()) {
+            let h = f32x4_to_f16x4(out.apply(*px));
+            *chunk = [h[0], h[1], h[2], h[3], h[0], h[1], h[2], h[3]];
+        }
+    } else {
+        let (chunks, _) = dst.as_chunks_mut::<4>();
+        for (px, chunk) in samples.iter().zip(chunks.iter_mut()) {
+            *chunk = f32x4_to_f16x4(out.apply(*px));
+        }
+    }
+}
+
 /// Duplicates the written row `y` into `y + 1` for 2x2 VRS without recomputing the samples.
 fn duplicate_row(plane: &mut PlaneMut<'_>, y: usize, x0: usize, count_px: usize) {
     match plane {
@@ -1188,6 +1229,14 @@ fn duplicate_row(plane: &mut PlaneMut<'_>, y: usize, x0: usize, count_px: usize)
             let next_start = row_start + *stride * 4;
             if next_start + count_px * 4 <= bytes.len() {
                 bytes.copy_within(row_start..row_end, next_start);
+            }
+        }
+        PlaneMut::F16 { halves, stride } => {
+            let row_start = (y * *stride + x0) * 4;
+            let row_end = row_start + count_px * 4;
+            let next_start = row_start + *stride * 4;
+            if next_start + count_px * 4 <= halves.len() {
+                halves.copy_within(row_start..row_end, next_start);
             }
         }
         PlaneMut::F32 { floats, stride } => {
@@ -1918,6 +1967,10 @@ fn run_plan(
     let mut plane = match plane_ref {
         ColorPlane::Rgba8(px) if !px.srgb => PlaneMut::U8 {
             bytes: &mut px.bytes,
+            stride: width,
+        },
+        ColorPlane::Rgba16F(rc) => PlaneMut::F16 {
+            halves: Rc::make_mut(rc).as_mut_slice(),
             stride: width,
         },
         ColorPlane::Rgba32F(v) => match Rc::get_mut(v) {

@@ -538,6 +538,24 @@ fn adjust_rgba32f_slice(values: &mut [f32], gl_ifmt: u32) {
     }
 }
 
+/// Applies attachment channel masking to every RGBA16F pixel in a slice.
+#[inline(never)]
+fn adjust_rgba16f_slice(values: &mut [u16], gl_ifmt: u32) {
+    let keep = match gl_ifmt {
+        constants::R16F => 1usize,
+        constants::RG16F => 2,
+        constants::RGB16F => 3,
+        _ => return,
+    };
+    for px in values.chunks_exact_mut(4) {
+        for slot in px.iter_mut().take(keep) {
+            *slot = crate::texture::f32_to_f16(f16_to_f32(*slot));
+        }
+        px[keep..3].fill(0);
+        px[3] = 0x3C00;
+    }
+}
+
 impl GlContext {
     pub(super) fn fbo_for_target(&self, target_gl: u32) -> Option<u32> {
         match target_gl {
@@ -1152,6 +1170,17 @@ impl GlContext {
                     .get(&id)
                     .and_then(|t| t.level_format(face, level))
                 {
+                    Some(TexFormat::Rgba16F)
+                        if matches!(
+                            gl_ifmt,
+                            constants::RGBA16F
+                                | constants::RGB16F
+                                | constants::RG16F
+                                | constants::R16F
+                        ) =>
+                    {
+                        ColorFormat::Rgba16F
+                    }
                     Some(fmt)
                         if float_level
                             || fmt.is_float()
@@ -1429,6 +1458,16 @@ impl GlContext {
                                     hydrated = true;
                                 }
                             }
+                            if !hydrated {
+                                if let Some(shared) =
+                                    tex.shared_topdown_f16(face, level, width, height)
+                                {
+                                    if let ColorPlane::Rgba16F(plane_rc) = plane {
+                                        *plane_rc = Rc::clone(shared);
+                                        hydrated = true;
+                                    }
+                                }
+                            }
                         }
                         if !hydrated {
                             hydrated = match plane {
@@ -1437,6 +1476,23 @@ impl GlContext {
                                         tex.copy_layer_rgba8_flipped(level, layer, buf)
                                     } else {
                                         tex.copy_level_rgba8_flipped(face, level, buf)
+                                    }
+                                }
+                                ColorPlane::Rgba16F(buf) => {
+                                    let buf = Rc::make_mut(buf).as_mut_slice();
+                                    if layered {
+                                        let mut floats = vec![0.0f32; buf.len()];
+                                        let ok = tex.copy_layer_rgba32f_flipped(
+                                            level,
+                                            layer,
+                                            &mut floats,
+                                        );
+                                        for (slot, value) in buf.iter_mut().zip(floats) {
+                                            *slot = crate::texture::f32_to_f16(value);
+                                        }
+                                        ok
+                                    } else {
+                                        tex.copy_level_rgba16f_flipped(face, level, buf)
                                     }
                                 }
                                 ColorPlane::Rgba32F(buf) => {
@@ -1461,6 +1517,8 @@ impl GlContext {
                                     buf.bytes[count..].fill(0);
                                 }
                             }
+                            // Renderbuffer attachments allocate Rgba32F planes, not half-float.
+                            ColorPlane::Rgba16F(_) => {}
                             ColorPlane::Rgba32F(buf) => {
                                 let buf = Rc::make_mut(buf);
                                 let count = buf.len().min(rb.data.len() / 4);
@@ -1494,6 +1552,9 @@ impl GlContext {
         }
         match plane {
             ColorPlane::Rgba8(buf) => adjust_rgba8_slice(&mut buf.bytes, gl_ifmt),
+            ColorPlane::Rgba16F(values) => {
+                adjust_rgba16f_slice(Rc::make_mut(values).as_mut_slice(), gl_ifmt)
+            }
             ColorPlane::Rgba32F(values) => {
                 adjust_rgba32f_slice(Rc::make_mut(values).as_mut_slice(), gl_ifmt)
             }
@@ -3215,6 +3276,9 @@ impl GlContext {
                 ColorPlane::Rgba32F(plane_rc) => tex
                     .shared_topdown_f32(face, level, fbo.target.width, fbo.target.height)
                     .is_some_and(|shared| Rc::ptr_eq(shared, plane_rc)),
+                ColorPlane::Rgba16F(plane_rc) => tex
+                    .shared_topdown_f16(face, level, fbo.target.width, fbo.target.height)
+                    .is_some_and(|shared| Rc::ptr_eq(shared, plane_rc)),
                 ColorPlane::Rgba8(px) => Rc::strong_count(px.shared_rc()) > 1,
             };
             if shared {
@@ -3285,6 +3349,9 @@ impl GlContext {
             let detached = match &plane {
                 ColorPlane::Rgba32F(plane_rc) => {
                     texture.detach_shared_f32_level(face, level, plane_rc)
+                }
+                ColorPlane::Rgba16F(plane_rc) => {
+                    texture.detach_shared_f16_level(face, level, plane_rc)
                 }
                 ColorPlane::Rgba8(px) => {
                     texture.detach_shared_u8_level(face, level, px.shared_rc())
@@ -3683,6 +3750,70 @@ impl GlContext {
                     rb.zeroed = false;
                 }
             }
+            (
+                Attachment::Texture {
+                    id: tex_id,
+                    level,
+                    face,
+                    layer,
+                },
+                ColorPlane::Rgba16F(buf),
+            ) => {
+                let Some(texture) = textures.get_mut(&tex_id) else {
+                    return;
+                };
+                let level = level.max(0) as usize;
+                if texture.level_dims(face, level) != Some((width, height)) {
+                    return;
+                }
+                let layered = layer > 0
+                    || matches!(
+                        texture.target,
+                        TextureTarget::Tex2DArray | TextureTarget::Tex3D
+                    );
+                let format = texture.level_format(face, level);
+                let gl_ifmt = texture.level_gl_format(face, level).map_or(0, |(f, _)| f);
+                let channels = match gl_ifmt {
+                    constants::R16F => 1u8,
+                    constants::RG16F => 2,
+                    constants::RGB16F => 3,
+                    _ => 4,
+                };
+                let fmt = format.unwrap_or(TexFormat::Rgba16F);
+                let old_bytes = texture.byte_size();
+                if layered || channels < 4 {
+                    let floats: Vec<f32> = buf.iter().map(|&h| f16_to_f32(h)).collect();
+                    if layered {
+                        texture.upload_layer_rgba16f_flipped_masked(
+                            level, layer, width, height, &floats, channels,
+                        );
+                    } else {
+                        texture.upload_rgba16f_flipped_masked(
+                            face, level, width, height, &floats, channels,
+                        );
+                    }
+                } else {
+                    let texels = (width as usize).saturating_mul(height as usize);
+                    let share = y_flip_store
+                        && fmt == TexFormat::Rgba16F
+                        && buf.len() == texels.saturating_mul(4);
+                    if share {
+                        texture.install_rgba16f_topdown_shared(
+                            face,
+                            level,
+                            width,
+                            height,
+                            fmt,
+                            Rc::clone(buf),
+                        );
+                    } else {
+                        texture.upload_rgba16f_raw_flipped(face, level, width, height, fmt, buf);
+                    }
+                }
+                let new_bytes = texture.byte_size();
+                replace_counter_bytes(memory_bytes, old_bytes, new_bytes);
+            }
+            (Attachment::Renderbuffer { .. }, ColorPlane::Rgba16F(_)) => {}
             (Attachment::Renderbuffer { id: rb_id }, ColorPlane::Rgba32F(buf)) => {
                 if let Some(rb) = renderbuffers.get_mut(&rb_id) {
                     let count = buf.len().min(rb.data.len() / 4);
@@ -4799,6 +4930,9 @@ impl GlContext {
                 };
                 match plane {
                     ColorPlane::Rgba8(bytes) => adjust_rgba8_slice(&mut bytes.bytes, gl_ifmt),
+                    ColorPlane::Rgba16F(values) => {
+                        adjust_rgba16f_slice(Rc::make_mut(values).as_mut_slice(), gl_ifmt);
+                    }
                     ColorPlane::Rgba32F(values) => {
                         adjust_rgba32f_slice(Rc::make_mut(values).as_mut_slice(), gl_ifmt);
                     }

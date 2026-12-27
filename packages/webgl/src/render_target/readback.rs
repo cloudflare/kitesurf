@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::lifecycle::RenderTarget;
-use super::plane::{srgb_decode, to_u8, ColorFormat, ColorPlane};
+use super::plane::{srgb_decode, to_u8, ColorPlane};
 
 /// Largest buffer `read_pixels_typed` will allocate: the 32 MiB isolate memory cap.
 pub const MAX_READ_PIXELS_BYTES: usize = 32 * 1024 * 1024;
@@ -108,20 +108,13 @@ impl RenderTarget {
                     };
                     dst.copy_from_slice(src);
                 }
-                ColorPlane::Rgba32F(buf) => {
+                ColorPlane::Rgba16F(_) | ColorPlane::Rgba32F(_) => {
                     for col in 0..copy_w {
-                        let src = src_start + col;
-                        let Some(px) = buf.get(src * 4..src * 4 + 4) else {
-                            continue;
-                        };
-                        let Some(px) = <&[f32; 4]>::try_from(px).ok() else {
-                            continue;
-                        };
                         let dst = out_start + col * 4;
                         let Some(dst) = out.get_mut(dst..dst + 4) else {
                             continue;
                         };
-                        let bytes = [to_u8(px[0]), to_u8(px[1]), to_u8(px[2]), to_u8(px[3])];
+                        let bytes = plane.read_rgba(src_start + col).map(to_u8);
                         for (dst_byte, value) in dst.iter_mut().zip(bytes) {
                             *dst_byte = value;
                         }
@@ -334,7 +327,7 @@ impl RenderTarget {
             }
         }
         let mut out = vec![0u8; total];
-        let float_plane = plane.format() == ColorFormat::Rgba32F;
+        let float_plane = plane.format().is_float();
         for row in 0..h as usize {
             // GL row `y + row` counts up from the bottom, while plane rows count down.
             let ty_idx = plane_h - 1 - (i64::from(y) + row as i64);
