@@ -286,7 +286,7 @@ fn pack_rgba8_quad_v128(r: Lane4, g: Lane4, b: Lane4, a: Lane4, alpha_or: u32) -
 /// Blends one quad as four packed RGBA8 words, matching `blend_target_quad_kind`.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-fn blend_target_quad_words<const KIND: u8>(
+fn blend_target_quad_words_kind<const KIND: u8>(
     sr: Lane4,
     sg: Lane4,
     sb: Lane4,
@@ -312,7 +312,7 @@ fn blend_target_quad_words<const KIND: u8>(
 /// Blends one quad as four packed RGBA8 words, matching `blend_target_quad_kind`.
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
-fn blend_target_quad_words<const KIND: u8>(
+fn blend_target_quad_words_kind<const KIND: u8>(
     sr: Lane4,
     sg: Lane4,
     sb: Lane4,
@@ -321,6 +321,55 @@ fn blend_target_quad_words<const KIND: u8>(
     alpha_or: u32,
 ) -> QuadWords {
     blend_target_quad_kind::<KIND>(sr, sg, sb, sa, dst, alpha_or)
+}
+
+/// Blends one quad as packed RGBA8 words for a runtime blend family `0..=6`.
+#[inline(always)]
+fn blend_target_quad_words(
+    kind: u8,
+    sr: Lane4,
+    sg: Lane4,
+    sb: Lane4,
+    sa: Lane4,
+    dst: QuadWords,
+    alpha_or: u32,
+) -> QuadWords {
+    match kind {
+        0 => blend_target_quad_words_kind::<0>(sr, sg, sb, sa, dst, alpha_or),
+        1 => blend_target_quad_words_kind::<1>(sr, sg, sb, sa, dst, alpha_or),
+        2 => blend_target_quad_words_kind::<2>(sr, sg, sb, sa, dst, alpha_or),
+        3 => blend_target_quad_words_kind::<3>(sr, sg, sb, sa, dst, alpha_or),
+        4 => blend_target_quad_words_kind::<4>(sr, sg, sb, sa, dst, alpha_or),
+        5 => blend_target_quad_words_kind::<5>(sr, sg, sb, sa, dst, alpha_or),
+        _ => blend_target_quad_words_kind::<6>(sr, sg, sb, sa, dst, alpha_or),
+    }
+}
+
+/// Blends one quad as four packed words for a runtime blend family `0..=6`.
+#[inline(always)]
+fn blend_target_quad_scalar(
+    kind: u8,
+    sr: Lane4,
+    sg: Lane4,
+    sb: Lane4,
+    sa: Lane4,
+    dst: [u32; 4],
+    alpha_or: u32,
+) -> [u32; 4] {
+    let words = blend_target_quad_words(
+        kind,
+        sr,
+        sg,
+        sb,
+        sa,
+        quad_words_from_rows(
+            u64::from(dst[0]) | (u64::from(dst[1]) << 32),
+            u64::from(dst[2]) | (u64::from(dst[3]) << 32),
+        ),
+        alpha_or,
+    );
+    let (lo, hi) = packed_row_pair(words);
+    [lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32]
 }
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -342,10 +391,11 @@ fn packed_row_pair(packed: QuadWords) -> (u64, u64) {
 }
 
 /// Untiled linear-RGBA8 flush: writes each quad's surviving lanes straight into the
-/// target plane, one SIMD pack or blend per quad. Returns false when slot 0 is not a
-/// linear RGBA8 plane, so the caller keeps the general path.
+/// target plane, one SIMD pack or blend per quad. `kind` is `0` opaque or the blend
+/// family plus one. Returns false when slot 0 is not a linear RGBA8 plane, so the
+/// caller keeps the general path.
 #[inline(never)]
-pub(super) fn flush_rgba8_target_quads<const KIND: u8>(r: &mut Raster<'_>, mask: u32) -> bool {
+pub(super) fn flush_rgba8_target_quads(r: &mut Raster<'_>, mask: u32, kind: u8) -> bool {
     #[cfg(test)]
     {
         r.rgba8_target_flushes += 1;
@@ -411,7 +461,8 @@ pub(super) fn flush_rgba8_target_quads<const KIND: u8>(r: &mut Raster<'_>, mask:
                 };
                 let top_word = u64::from_le_bytes(*top_row);
                 let bot_word = u64::from_le_bytes(*bot_row);
-                let packed = blend_target_quad_words::<KIND>(
+                let packed = blend_target_quad_words(
+                    kind,
                     sr,
                     sg,
                     sb,
@@ -442,7 +493,7 @@ pub(super) fn flush_rgba8_target_quads<const KIND: u8>(r: &mut Raster<'_>, mask:
                 }
             }
         }
-        let out = blend_target_quad_kind::<KIND>(sr, sg, sb, sa, dst, alpha_or);
+        let out = blend_target_quad_scalar(kind, sr, sg, sb, sa, dst, alpha_or);
         for (li, px_out) in out.iter().enumerate() {
             if qm & (1 << li) == 0 {
                 continue;
@@ -461,15 +512,31 @@ pub(super) fn flush_rgba8_target_quads<const KIND: u8>(r: &mut Raster<'_>, mask:
     true
 }
 
+/// One table entry per blend family so `wasm-opt` keeps the table indirect.
+macro_rules! rgba8_target_flush_entry {
+    ($name:ident, $kind:expr) => {
+        pub(super) fn $name(r: &mut Raster<'_>, mask: u32) -> bool {
+            flush_rgba8_target_quads(r, mask, $kind)
+        }
+    };
+}
+rgba8_target_flush_entry!(target_flush_kind_0, 0);
+rgba8_target_flush_entry!(target_flush_kind_1, 1);
+rgba8_target_flush_entry!(target_flush_kind_2, 2);
+rgba8_target_flush_entry!(target_flush_kind_3, 3);
+rgba8_target_flush_entry!(target_flush_kind_4, 4);
+rgba8_target_flush_entry!(target_flush_kind_5, 5);
+rgba8_target_flush_entry!(target_flush_kind_6, 6);
+
 /// `0` opaque, the six `LinearBlendKind` families, and `7` the general fallback.
 pub(super) const RGBA8_TARGET_FLUSH: [Rgba8TargetFlushFn; 8] = [
-    flush_rgba8_target_quads::<0>,
-    flush_rgba8_target_quads::<1>,
-    flush_rgba8_target_quads::<2>,
-    flush_rgba8_target_quads::<3>,
-    flush_rgba8_target_quads::<4>,
-    flush_rgba8_target_quads::<5>,
-    flush_rgba8_target_quads::<6>,
+    target_flush_kind_0,
+    target_flush_kind_1,
+    target_flush_kind_2,
+    target_flush_kind_3,
+    target_flush_kind_4,
+    target_flush_kind_5,
+    target_flush_kind_6,
     target_flush_none,
 ];
 
@@ -927,16 +994,8 @@ void main() { gl_FragColor = vec4(1.0); }
             &mut consts,
             &mut tile,
         );
-        match kind {
-            0 => flush_rgba8_target_quads::<0>(&mut raster, mask),
-            1 => flush_rgba8_target_quads::<1>(&mut raster, mask),
-            2 => flush_rgba8_target_quads::<2>(&mut raster, mask),
-            3 => flush_rgba8_target_quads::<3>(&mut raster, mask),
-            4 => flush_rgba8_target_quads::<4>(&mut raster, mask),
-            5 => flush_rgba8_target_quads::<5>(&mut raster, mask),
-            6 => flush_rgba8_target_quads::<6>(&mut raster, mask),
-            _ => panic!("kind {kind} has no target flush"),
-        }
+        assert!(kind <= 6, "kind {kind} has no target flush");
+        flush_rgba8_target_quads(&mut raster, mask, kind)
     }
 
     #[allow(clippy::too_many_arguments)]

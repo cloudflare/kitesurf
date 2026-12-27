@@ -65,6 +65,26 @@ pub(super) fn blend_fixed_kind(kind: BlendFastKind) -> Option<BlendFixedKind> {
     }
 }
 
+/// Maps a fixed-point family code to its blend family.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(super) fn fixed_kind_from_code(code: u8) -> BlendFixedKind {
+    match code {
+        FIXED_SRC_ALPHA => BlendFixedKind::SrcAlpha { alpha_one: false },
+        FIXED_SRC_ALPHA_ONE_ALPHA => BlendFixedKind::SrcAlpha { alpha_one: true },
+        FIXED_PREMULT => BlendFixedKind::Premult,
+        FIXED_SRC_ALPHA_ONE => BlendFixedKind::SrcAlphaOne {
+            alpha: SrcAlphaOneAlpha::SrcAlpha,
+        },
+        FIXED_SRC_ALPHA_ONE_ALPHA_ONE => BlendFixedKind::SrcAlphaOne {
+            alpha: SrcAlphaOneAlpha::One,
+        },
+        _ => BlendFixedKind::SrcAlphaOne {
+            alpha: SrcAlphaOneAlpha::Keep,
+        },
+    }
+}
+
 /// Exact `round(x / 255)` for `0..=65025` in fixed point, matching the SIMD pair helper.
 #[cfg(test)]
 #[inline(always)]
@@ -139,7 +159,6 @@ pub(super) const FIXED_SRC_ALPHA_ONE_KEEP: u8 = 5;
 
 /// Const-generic dispatch code for the saturating `ONE`/`ONE` cached blend, kept distinct
 /// from the fixed-point family codes `0..=5` that share the same loop template.
-pub(super) const BLEND_QUAD_ONE_ONE: u8 = 6;
 
 /// Maps a fast blend kind to its fixed-point family code, or `None` for the other formulas.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -248,6 +267,47 @@ pub(super) fn blend_fixed_pair_u16(kind: BlendFixedKind, src: v128, dst: v128) -
         BlendFixedKind::SrcAlphaOne {
             alpha: SrcAlphaOneAlpha::Keep,
         } => blend_fixed_pair_u16_const::<FIXED_SRC_ALPHA_ONE_KEEP>(src, dst),
+    }
+}
+
+/// Blends two RGBA8 pixels in one `u16x8` vector: const-specialized for the hot families
+/// and runtime-matched when `KIND == 0xFF` shares one loop across every cold family.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn blend_fixed_pair_for<const KIND: u8>(fixed: BlendFixedKind, src: v128, dst: v128) -> v128 {
+    if KIND == 0xFF {
+        blend_fixed_pair_u16(fixed, src, dst)
+    } else {
+        blend_fixed_pair_u16_const::<KIND>(src, dst)
+    }
+}
+
+/// Runtime-matched variant of `blend_fixed_pair_u16_both` for the shared VRS row loop.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(super) fn blend_fixed_pair_u16_both_kind(
+    fixed: BlendFixedKind,
+    src: v128,
+    dst0: v128,
+    dst1: v128,
+) -> (v128, v128) {
+    match fixed {
+        BlendFixedKind::SrcAlpha { alpha_one: false } => {
+            blend_fixed_pair_u16_both::<FIXED_SRC_ALPHA>(src, dst0, dst1)
+        }
+        BlendFixedKind::SrcAlpha { alpha_one: true } => {
+            blend_fixed_pair_u16_both::<FIXED_SRC_ALPHA_ONE_ALPHA>(src, dst0, dst1)
+        }
+        BlendFixedKind::Premult => blend_fixed_pair_u16_both::<FIXED_PREMULT>(src, dst0, dst1),
+        BlendFixedKind::SrcAlphaOne {
+            alpha: SrcAlphaOneAlpha::SrcAlpha,
+        } => blend_fixed_pair_u16_both::<FIXED_SRC_ALPHA_ONE>(src, dst0, dst1),
+        BlendFixedKind::SrcAlphaOne {
+            alpha: SrcAlphaOneAlpha::One,
+        } => blend_fixed_pair_u16_both::<FIXED_SRC_ALPHA_ONE_ALPHA_ONE>(src, dst0, dst1),
+        BlendFixedKind::SrcAlphaOne {
+            alpha: SrcAlphaOneAlpha::Keep,
+        } => blend_fixed_pair_u16_both::<FIXED_SRC_ALPHA_ONE_KEEP>(src, dst0, dst1),
     }
 }
 
@@ -399,6 +459,26 @@ pub(super) fn blend_one_one_quad(
             core::array::from_fn(|c| src[c].saturating_add(dst[i][c]))
         })
     }
+}
+
+/// Loads a quad's destination pixels as one `u64x2`, using row pairs when it is full.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn quad_dst_words(cache: &TileCache, at0: usize, at2: usize, full: bool) -> v128 {
+    if full {
+        return u64x2(
+            read_color_row_pair(cache, at0 * 4),
+            read_color_row_pair(cache, at2 * 4),
+        );
+    }
+    let at1 = (at0 + 1) & TILE_MASK;
+    let at3 = (at2 + 1) & TILE_MASK;
+    u64x2(
+        u64::from(u32::from_le_bytes(cache.color[at0]))
+            | (u64::from(u32::from_le_bytes(cache.color[at1])) << 32),
+        u64::from(u32::from_le_bytes(cache.color[at2]))
+            | (u64::from(u32::from_le_bytes(cache.color[at3])) << 32),
+    )
 }
 
 /// Fixed-point cached blend of a four-pixel quad, two pixels per `u16x8` vector.
@@ -626,11 +706,14 @@ pub(super) fn blend_cached_float_quad(
     pack_rgba8_quad(or_, og, ob, oa)
 }
 
-/// Blends one cached quad from the source lanes, stores its live pixels, and returns dirty rows.
+/// Blends one cached quad from the source lanes, stores its live pixels, and returns dirty
+/// rows. `KIND` is a fixed-point family code or `BLEND_QUAD_ONE_ONE`; `0xFF` reads the
+/// family from the runtime `kind` so every cold family shares one loop.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn blend_cached_quad_store<const FIXED: bool, const KIND: u8>(
+fn blend_cached_quad_store<const KIND: u8>(
     kind: BlendFastKind,
+    fixed: bool,
     cache: &mut TileCache,
     sr: Lane4,
     sg: Lane4,
@@ -648,25 +731,47 @@ fn blend_cached_quad_store<const FIXED: bool, const KIND: u8>(
     let [p0, p1, p2, p3] = {
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
-            if KIND == BLEND_QUAD_ONE_ONE && src_lanes_in_unit(sr, sg, sb, sa) {
-                let packed = pack_fixed_src_v128(sr, sg, sb, sa);
-                let b0 = at0 * 4;
-                let b2 = at2 * 4;
-                let full = qm == 0xF && b0 + 8 <= TILE_PIXELS * 4 && b2 + 8 <= TILE_PIXELS * 4;
-                let dst = if full {
-                    u64x2(
-                        read_color_row_pair(cache, b0),
-                        read_color_row_pair(cache, b2),
-                    )
+            let one_one = if KIND == 0xFF {
+                kind == BlendFastKind::OneOne
+            } else {
+                KIND == BLEND_QUAD_ONE_ONE
+            };
+            let fixed_kind = if KIND == 0xFF {
+                if fixed {
+                    blend_fixed_kind(kind)
                 } else {
-                    u64x2(
-                        u64::from(u32::from_le_bytes(cache.color[at0]))
-                            | (u64::from(u32::from_le_bytes(cache.color[at1])) << 32),
-                        u64::from(u32::from_le_bytes(cache.color[at2]))
-                            | (u64::from(u32::from_le_bytes(cache.color[at3])) << 32),
-                    )
-                };
-                let out = u8x16_add_sat(packed, dst);
+                    None
+                }
+            } else if fixed && KIND != BLEND_QUAD_ONE_ONE {
+                Some(fixed_kind_from_code(KIND))
+            } else {
+                None
+            };
+            let b0 = at0 * 4;
+            let b2 = at2 * 4;
+            let full = qm == 0xF && b0 + 8 <= TILE_PIXELS * 4 && b2 + 8 <= TILE_PIXELS * 4;
+            let in_unit = src_lanes_in_unit(sr, sg, sb, sa);
+            let blended = if one_one && in_unit {
+                let dst = quad_dst_words(cache, at0, at2, full);
+                Some(u8x16_add_sat(pack_fixed_src_v128(sr, sg, sb, sa), dst))
+            } else if let (Some(fk), true) = (fixed_kind, in_unit) {
+                let packed = pack_fixed_src_v128(sr, sg, sb, sa);
+                let dst = quad_dst_words(cache, at0, at2, full);
+                let out01 = blend_fixed_pair_for::<KIND>(
+                    fk,
+                    u16x8_extend_low_u8x16(packed),
+                    u16x8_extend_low_u8x16(dst),
+                );
+                let out23 = blend_fixed_pair_for::<KIND>(
+                    fk,
+                    u16x8_extend_high_u8x16(packed),
+                    u16x8_extend_high_u8x16(dst),
+                );
+                Some(u8x16_narrow_i16x8(out01, out23))
+            } else {
+                None
+            };
+            if let Some(out) = blended {
                 if full {
                     let top_out = (i64x2_extract_lane::<0>(out) as u64) | alpha_pair;
                     let bot_out = (i64x2_extract_lane::<1>(out) as u64) | alpha_pair;
@@ -680,46 +785,6 @@ fn blend_cached_quad_store<const FIXED: bool, const KIND: u8>(
                     (i32x4_extract_lane::<2>(out) as u32).to_le_bytes(),
                     (i32x4_extract_lane::<3>(out) as u32).to_le_bytes(),
                 ]
-            } else if FIXED && src_lanes_in_unit(sr, sg, sb, sa) {
-                let packed = pack_fixed_src_v128(sr, sg, sb, sa);
-                let b0 = at0 * 4;
-                let b2 = at2 * 4;
-                let full = qm == 0xF && b0 + 8 <= TILE_PIXELS * 4 && b2 + 8 <= TILE_PIXELS * 4;
-                let dst = if full {
-                    u64x2(
-                        read_color_row_pair(cache, b0),
-                        read_color_row_pair(cache, b2),
-                    )
-                } else {
-                    u64x2(
-                        u64::from(u32::from_le_bytes(cache.color[at0]))
-                            | (u64::from(u32::from_le_bytes(cache.color[at1])) << 32),
-                        u64::from(u32::from_le_bytes(cache.color[at2]))
-                            | (u64::from(u32::from_le_bytes(cache.color[at3])) << 32),
-                    )
-                };
-                let out01 = blend_fixed_pair_u16_const::<KIND>(
-                    u16x8_extend_low_u8x16(packed),
-                    u16x8_extend_low_u8x16(dst),
-                );
-                let out23 = blend_fixed_pair_u16_const::<KIND>(
-                    u16x8_extend_high_u8x16(packed),
-                    u16x8_extend_high_u8x16(dst),
-                );
-                let bytes = u8x16_narrow_i16x8(out01, out23);
-                if full {
-                    let top_out = (i64x2_extract_lane::<0>(bytes) as u64) | alpha_pair;
-                    let bot_out = (i64x2_extract_lane::<1>(bytes) as u64) | alpha_pair;
-                    write_color_row_pair(cache, b0, top_out);
-                    write_color_row_pair(cache, b2, bot_out);
-                    return row_mask(at0) | row_mask(at2);
-                }
-                [
-                    (i32x4_extract_lane::<0>(bytes) as u32).to_le_bytes(),
-                    (i32x4_extract_lane::<1>(bytes) as u32).to_le_bytes(),
-                    (i32x4_extract_lane::<2>(bytes) as u32).to_le_bytes(),
-                    (i32x4_extract_lane::<3>(bytes) as u32).to_le_bytes(),
-                ]
             } else {
                 let dst = [
                     cache.color[at0],
@@ -732,7 +797,7 @@ fn blend_cached_quad_store<const FIXED: bool, const KIND: u8>(
         }
         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
         {
-            let _ = (FIXED, KIND, sr, sg, sb, sa, alpha_pair);
+            let _ = (fixed, KIND, sr, sg, sb, sa, alpha_pair);
             let dst = [
                 cache.color[at0],
                 cache.color[at1],
@@ -774,15 +839,17 @@ fn blend_cached_quad_store<const FIXED: bool, const KIND: u8>(
     dirty
 }
 
-/// Runtime-indexed depth-free blend loop for the tile cache.
+/// Runtime-indexed depth-free blend loop for the tile cache. `KIND` is a fixed-point
+/// family code or `BLEND_QUAD_ONE_ONE`; `0xFF` takes the family from the runtime `kind`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn blend_cached_nodepth_loop<const FIXED: bool, const KIND: u8>(
+fn blend_cached_nodepth_loop<const KIND: u8>(
     batch: &Batch,
     cache: &mut TileCache,
     tile: Rect,
     write_mask: u32,
     kind: BlendFastKind,
+    fixed: bool,
     alpha_or: u32,
     _write_depth: bool,
     _func: CompareFunc,
@@ -796,8 +863,9 @@ fn blend_cached_nodepth_loop<const FIXED: bool, const KIND: u8>(
             let px0 = batch.qx[ql];
             let py0 = batch.qy[ql];
             let idx = (((py0 - tile.y) * TILE_STRIDE as i32 + (px0 - tile.x)) as usize) & TILE_MASK;
-            dirty_c |= blend_cached_quad_store::<FIXED, KIND>(
+            dirty_c |= blend_cached_quad_store::<KIND>(
                 kind,
+                fixed,
                 cache,
                 batch.outs[0][0].0[ql],
                 batch.outs[0][1].0[ql],
@@ -816,12 +884,13 @@ fn blend_cached_nodepth_loop<const FIXED: bool, const KIND: u8>(
 /// Runtime-indexed depth-tested blend loop for the tile cache.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn blend_cached_depth_loop<const FIXED: bool, const KIND: u8>(
+fn blend_cached_depth_loop<const KIND: u8>(
     batch: &Batch,
     cache: &mut TileCache,
     tile: Rect,
     write_mask: u32,
     kind: BlendFastKind,
+    fixed: bool,
     alpha_or: u32,
     write_depth: bool,
     func: CompareFunc,
@@ -887,8 +956,9 @@ fn blend_cached_depth_loop<const FIXED: bool, const KIND: u8>(
                         }
                     }
                 }
-                dirty_c |= blend_cached_quad_store::<FIXED, KIND>(
+                dirty_c |= blend_cached_quad_store::<KIND>(
                     kind,
+                    fixed,
                     cache,
                     batch.outs[0][0].0[ql],
                     batch.outs[0][1].0[ql],
@@ -907,18 +977,23 @@ fn blend_cached_depth_loop<const FIXED: bool, const KIND: u8>(
 }
 
 /// Runtime-indexed blend loop dispatch: `0` skips depth entirely, `1` tests depth.
-pub(super) type BlendCachedLoopFn =
-    for<'a, 'b> fn(&'a Batch, &'b mut TileCache, Rect, u32, BlendFastKind, u32, bool, CompareFunc);
+pub(super) type BlendCachedLoopFn = for<'a, 'b> fn(
+    &'a Batch,
+    &'b mut TileCache,
+    Rect,
+    u32,
+    BlendFastKind,
+    bool,
+    u32,
+    bool,
+    CompareFunc,
+);
 
 impl<'a> Raster<'a> {
-    /// Runtime-indexed blend flush dispatch so each fixed-point family keeps its own
-    /// compact, monomorphic quad loop and the generic fallback stays out of line.
+    /// Runtime-indexed blend flush dispatch so the two hottest fixed-point families keep
+    /// their own compact, monomorphic quad loop and every other path shares one loop.
     #[inline(never)]
     pub(super) fn flush_alpha_blend_cached(&mut self, write_mask: u32) {
-        if self.blend_fast == BlendFastKind::OneOne {
-            self.flush_alpha_blend_cached_impl::<false, BLEND_QUAD_ONE_ONE>(write_mask);
-            return;
-        }
         let idx = {
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
             {
@@ -970,16 +1045,34 @@ impl<'a> Raster<'a> {
         // With no depth write the batch cannot change depth, so the caller's early-Z
         // mask is final and the depth loop's re-test is redundant. Only a draw that
         // writes depth re-tests in quad order.
+        let depth_loop = depth_test && write_depth;
+        // The two hottest fixed-point families keep a monomorphic, depth-free loop; the
+        // cold families, depth re-tests, and generic path share one runtime-kind loop.
+        if FIXED && !depth_loop && (KIND == FIXED_SRC_ALPHA || KIND == FIXED_PREMULT) {
+            blend_cached_nodepth_loop::<KIND>(
+                batch,
+                cache,
+                tile,
+                write_mask,
+                kind,
+                true,
+                alpha_or,
+                write_depth,
+                func,
+            );
+            return;
+        }
         let table: [BlendCachedLoopFn; 2] = [
-            blend_cached_nodepth_loop::<FIXED, KIND>,
-            blend_cached_depth_loop::<FIXED, KIND>,
+            blend_cached_nodepth_loop::<0xFF>,
+            blend_cached_depth_loop::<0xFF>,
         ];
-        table[usize::from(depth_test && write_depth)](
+        table[usize::from(depth_loop)](
             batch,
             cache,
             tile,
             write_mask,
             kind,
+            FIXED,
             alpha_or,
             write_depth,
             func,
@@ -1081,12 +1174,13 @@ mod tests {
         }
         let mut cache = base_cache();
         let before = cache.color;
-        blend_cached_nodepth_loop::<FIXED, KIND>(
+        blend_cached_nodepth_loop::<KIND>(
             &batch,
             &mut cache,
             tile,
             mask,
             fast_kind,
+            FIXED,
             alpha_or,
             false,
             CompareFunc::Always,
@@ -1329,36 +1423,39 @@ mod tests {
             let before = cache.color;
             match (fixed, fast_kind) {
                 (true, BlendFastKind::Premult) => {
-                    blend_cached_nodepth_loop::<true, FIXED_PREMULT>(
+                    blend_cached_nodepth_loop::<FIXED_PREMULT>(
                         &batch,
                         &mut cache,
                         tile,
                         write_mask,
                         fast_kind,
+                        true,
                         0,
                         false,
                         CompareFunc::Always,
                     );
                 }
                 (false, BlendFastKind::OneOne) => {
-                    blend_cached_nodepth_loop::<false, BLEND_QUAD_ONE_ONE>(
+                    blend_cached_nodepth_loop::<BLEND_QUAD_ONE_ONE>(
                         &batch,
                         &mut cache,
                         tile,
                         write_mask,
                         fast_kind,
+                        false,
                         0,
                         false,
                         CompareFunc::Always,
                     );
                 }
                 _ => {
-                    blend_cached_nodepth_loop::<false, FIXED_SRC_ALPHA>(
+                    blend_cached_nodepth_loop::<FIXED_SRC_ALPHA>(
                         &batch,
                         &mut cache,
                         tile,
                         write_mask,
                         fast_kind,
+                        false,
                         0,
                         false,
                         CompareFunc::Always,
