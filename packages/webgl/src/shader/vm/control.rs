@@ -19,6 +19,14 @@ use super::vector::{
 };
 use super::{rd, wr, Ctx, LaneMasks, Outs, RegFile, SliceRegs};
 
+/// Writes `v` into register `dst`, or zero when the source slot is missing.
+#[inline(always)]
+fn load_lane16(regs: &mut [Lane16], dst: u16, v: Option<Lane16>) {
+    if let Some(slot) = regs.get_mut(usize::from(dst)) {
+        *slot = v.unwrap_or_else(Lane16::zero);
+    }
+}
+
 /// Every cold op the fast bytecode escapes to `Tag::Slow` for. One non-generic body shared by
 /// both interpreters keeps `wasm-opt -O3` from folding it back into the hot dispatch loop.
 #[cold]
@@ -36,22 +44,12 @@ pub(super) fn exec_slow_op(
     let mut regs = SliceRegs(regs);
     match op {
         Op::LoadBuiltin { dst, id } => {
-            if let Some(v) = ctx.builtins.get(usize::from(id)) {
-                if let Some(slot) = regs.as_mut_slice().get_mut(usize::from(dst)) {
-                    *slot = *v;
-                }
-            } else if let Some(slot) = regs.as_mut_slice().get_mut(usize::from(dst)) {
-                *slot = Lane16::zero();
-            }
+            let v = ctx.builtins.get(usize::from(id)).copied();
+            load_lane16(regs.as_mut_slice(), dst, v);
         }
         Op::LoadInput { dst, slot } => {
-            if let Some(v) = ctx.inputs.get(usize::from(slot)) {
-                if let Some(out) = regs.as_mut_slice().get_mut(usize::from(dst)) {
-                    *out = *v;
-                }
-            } else if let Some(out) = regs.as_mut_slice().get_mut(usize::from(dst)) {
-                *out = Lane16::zero();
-            }
+            let v = ctx.inputs.get(usize::from(slot)).copied();
+            load_lane16(regs.as_mut_slice(), dst, v);
         }
         Op::StoreOutput { slot, src } => {
             let value = regs.rd(src);
@@ -191,6 +189,63 @@ pub(super) fn exec_slow_op(
     }
 }
 
+/// Installs `next` as the live mask and reports the jump target: `skip` once no lane is active.
+#[inline(always)]
+fn install_mask(
+    masks: &mut LaneMasks,
+    all_active: &mut bool,
+    all_alive: bool,
+    next: Lane16,
+    skip: u32,
+) -> Option<u32> {
+    let active = activate(next, masks.retired, all_alive);
+    *all_active = active.mask_all();
+    masks.active = active;
+    if active.mask_any() {
+        None
+    } else {
+        Some(skip)
+    }
+}
+
+/// Pushes a loop header's condition mask, or leaves the loop at `exit` once no lane is active.
+#[inline(always)]
+fn loop_entry(
+    masks: &mut LaneMasks,
+    sp: &mut usize,
+    all_active: &mut bool,
+    all_alive: bool,
+    cond: Lane16,
+    exit: u32,
+) -> Option<u32> {
+    let next = loop_cond_mask(st(&masks.stack, *sp), st(&masks.stack, 0), cond);
+    let next_active = activate(next, masks.retired, all_alive);
+    if !next_active.mask_any() {
+        return Some(exit);
+    }
+    push_depth(sp);
+    st_set(&mut masks.stack, *sp, next);
+    *all_active = next_active.mask_all();
+    masks.active = next_active;
+    None
+}
+
+/// Pushes a combined condition mask on the mask stack and reports the jump target.
+#[inline(always)]
+fn push_cond(
+    masks: &mut LaneMasks,
+    sp: &mut usize,
+    all_active: &mut bool,
+    all_alive: bool,
+    cond: Lane16,
+    skip: u32,
+) -> Option<u32> {
+    let next = st(&masks.stack, *sp).and(cond);
+    push_depth(sp);
+    st_set(&mut masks.stack, *sp, next);
+    install_mask(masks, all_active, all_alive, next, skip)
+}
+
 /// Loop entry, `else`, and early-exit control flow, outlined: each runs once per block, not
 /// per lane op. Returns the jump target, `sp` and `all_active` packed into one `u64` (`u32::MAX`
 /// target means no branch), so the caller keeps no address-taken flow locals.
@@ -208,51 +263,18 @@ pub(super) fn exec_loop_ctl(
     let mut all_active = all_active;
     let target = match *op {
         Op::LoopPush { cond, exit } => {
-            let next = loop_cond_mask(
-                st(&masks.stack, sp_val),
-                st(&masks.stack, 0),
-                mask_from_nonzero(rd(regs, cond)),
-            );
-            let next_active = activate(next, masks.retired, all_alive);
-            if !next_active.mask_any() {
-                Some(exit)
-            } else {
-                push_depth(&mut sp_val);
-                st_set(&mut masks.stack, sp_val, next);
-                all_active = next_active.mask_all();
-                masks.active = next_active;
-                None
-            }
+            let cond = mask_from_nonzero(rd(regs, cond));
+            loop_entry(masks, &mut sp_val, &mut all_active, all_alive, cond, exit)
         }
         Op::LoopLt { a, b, exit } => {
-            let next = loop_cond_mask(
-                st(&masks.stack, sp_val),
-                st(&masks.stack, 0),
-                rd(regs, a).lt(rd(regs, b)),
-            );
-            let next_active = activate(next, masks.retired, all_alive);
-            if !next_active.mask_any() {
-                Some(exit)
-            } else {
-                push_depth(&mut sp_val);
-                st_set(&mut masks.stack, sp_val, next);
-                all_active = next_active.mask_all();
-                masks.active = next_active;
-                None
-            }
+            let cond = rd(regs, a).lt(rd(regs, b));
+            loop_entry(masks, &mut sp_val, &mut all_active, all_alive, cond, exit)
         }
         Op::MaskElse { skip } => {
             if sp_val > 0 {
                 let flipped = st(&masks.stack, sp_val - 1).andnot(st(&masks.stack, sp_val));
                 st_set(&mut masks.stack, sp_val, flipped);
-                let next_active = activate(flipped, masks.retired, all_alive);
-                all_active = next_active.mask_all();
-                masks.active = next_active;
-                if next_active.mask_any() {
-                    None
-                } else {
-                    Some(skip)
-                }
+                install_mask(masks, &mut all_active, all_alive, flipped, skip)
             } else {
                 None
             }
@@ -262,16 +284,9 @@ pub(super) fn exec_loop_ctl(
             let still = rd(regs, flag).andnot(leaving);
             wr(regs, flag, still);
             let next = st(&masks.stack, sp_val).and(mask_from_nonzero(still));
-            let next_active = activate(next, masks.retired, all_alive);
             push_depth(&mut sp_val);
             st_set(&mut masks.stack, sp_val, next);
-            all_active = next_active.mask_all();
-            masks.active = next_active;
-            if next_active.mask_any() {
-                None
-            } else {
-                Some(skip)
-            }
+            install_mask(masks, &mut all_active, all_alive, next, skip)
         }
         Op::ExitIfCmp {
             op,
@@ -284,16 +299,9 @@ pub(super) fn exec_loop_ctl(
             let still = rd(regs, flag).andnot(leaving);
             wr(regs, flag, still);
             let next = st(&masks.stack, sp_val).and(mask_from_nonzero(still));
-            let next_active = activate(next, masks.retired, all_alive);
             push_depth(&mut sp_val);
             st_set(&mut masks.stack, sp_val, next);
-            all_active = next_active.mask_all();
-            masks.active = next_active;
-            if next_active.mask_any() {
-                None
-            } else {
-                Some(skip)
-            }
+            install_mask(masks, &mut all_active, all_alive, next, skip)
         }
         _ => None,
     };
@@ -319,17 +327,8 @@ pub(super) fn exec_mask_ctl(
     let mut all_active = all_active;
     let target = match *op {
         Op::MaskPush { cond, skip } => {
-            let next = st(&masks.stack, sp_val).and(mask_from_nonzero(rd(regs, cond)));
-            push_depth(&mut sp_val);
-            st_set(&mut masks.stack, sp_val, next);
-            let active = activate(next, masks.retired, all_alive);
-            all_active = active.mask_all();
-            masks.active = active;
-            if active.mask_any() {
-                None
-            } else {
-                Some(skip)
-            }
+            let cond = mask_from_nonzero(rd(regs, cond));
+            push_cond(masks, &mut sp_val, &mut all_active, all_alive, cond, skip)
         }
         Op::IfCmp {
             op: cmp,
@@ -337,17 +336,8 @@ pub(super) fn exec_mask_ctl(
             b,
             skip,
         } => {
-            let next = st(&masks.stack, sp_val).and(cmp_mask(cmp, rd(regs, a), rd(regs, b)));
-            push_depth(&mut sp_val);
-            st_set(&mut masks.stack, sp_val, next);
-            let active = activate(next, masks.retired, all_alive);
-            all_active = active.mask_all();
-            masks.active = active;
-            if active.mask_any() {
-                None
-            } else {
-                Some(skip)
-            }
+            let cond = cmp_mask(cmp, rd(regs, a), rd(regs, b));
+            push_cond(masks, &mut sp_val, &mut all_active, all_alive, cond, skip)
         }
         Op::MaskPop => {
             if sp_val > 0 {
@@ -360,36 +350,18 @@ pub(super) fn exec_mask_ctl(
             None
         }
         Op::EndIfExit { flag, skip } => {
-            let active = masks.active;
-            let still = rd(regs, flag).andnot(active);
+            let still = rd(regs, flag).andnot(masks.active);
             wr(regs, flag, still);
             let parent = st(&masks.stack, sp_val.saturating_sub(1));
             let next = parent.and(mask_from_nonzero(still));
             st_set(&mut masks.stack, sp_val, next);
-            let active = activate(next, masks.retired, all_alive);
-            all_active = active.mask_all();
-            masks.active = active;
-            if active.mask_any() {
-                None
-            } else {
-                Some(skip)
-            }
+            install_mask(masks, &mut all_active, all_alive, next, skip)
         }
         Op::LoopLtAnd { a, b, flag, exit } => {
             let cond = rd(regs, a)
                 .lt(rd(regs, b))
                 .and(mask_from_nonzero(rd(regs, flag)));
-            let next = loop_cond_mask(st(&masks.stack, sp_val), st(&masks.stack, 0), cond);
-            let next_active = activate(next, masks.retired, all_alive);
-            if !next_active.mask_any() {
-                Some(exit)
-            } else {
-                push_depth(&mut sp_val);
-                st_set(&mut masks.stack, sp_val, next);
-                all_active = next_active.mask_all();
-                masks.active = next_active;
-                None
-            }
+            loop_entry(masks, &mut sp_val, &mut all_active, all_alive, cond, exit)
         }
         Op::LoopEnd { target } => {
             if sp_val > 0 {
@@ -464,56 +436,48 @@ pub(super) struct LaneUpdate {
     pub(super) all_active: bool,
 }
 
+/// Reads a contiguous vec3's quad `q`.
+#[inline(always)]
+fn rd3(regs: &[Lane16], base: u16, q: usize) -> (Lane4, Lane4, Lane4) {
+    (
+        rd_lane4(regs, base, q),
+        rd_lane4(regs, base.wrapping_add(1), q),
+        rd_lane4(regs, base.wrapping_add(2), q),
+    )
+}
+
+/// Writes a contiguous vec3's quad `q`.
+#[inline(always)]
+fn wr3(regs: &mut [Lane16], base: u16, q: usize, v: (Lane4, Lane4, Lane4)) {
+    wr_lane4(regs, base, q, v.0);
+    wr_lane4(regs, base.wrapping_add(1), q, v.1);
+    wr_lane4(regs, base.wrapping_add(2), q, v.2);
+}
+
 /// `cross(a, b)` over three contiguous registers, one quad at a time so no vectors spill.
 #[inline(never)]
 pub(super) fn cross3_lanes(regs: &mut [Lane16], dst: u16, a: u16, b: u16) {
-    let (a0_i, a1_i, a2_i) = (a, a.wrapping_add(1), a.wrapping_add(2));
-    let (b0_i, b1_i, b2_i) = (b, b.wrapping_add(1), b.wrapping_add(2));
-    let (d0_i, d1_i, d2_i) = (dst, dst.wrapping_add(1), dst.wrapping_add(2));
     for_quads!(q, {
-        let (a0, a1, a2) = (
-            rd_lane4(regs, a0_i, q),
-            rd_lane4(regs, a1_i, q),
-            rd_lane4(regs, a2_i, q),
-        );
-        let (b0, b1, b2) = (
-            rd_lane4(regs, b0_i, q),
-            rd_lane4(regs, b1_i, q),
-            rd_lane4(regs, b2_i, q),
-        );
+        let (a0, a1, a2) = rd3(regs, a, q);
+        let (b0, b1, b2) = rd3(regs, b, q);
         let o0 = a1.mul(b2).sub(a2.mul(b1));
         let o1 = a2.mul(b0).sub(a0.mul(b2));
         let o2 = a0.mul(b1).sub(a1.mul(b0));
-        wr_lane4(regs, d0_i, q, o0);
-        wr_lane4(regs, d1_i, q, o1);
-        wr_lane4(regs, d2_i, q, o2);
+        wr3(regs, dst, q, (o0, o1, o2));
     });
 }
 
 /// `reflect(i, n)` for two contiguous vec3s: `i - 2 * dot(n, i) * n`, `dot3`'s exact order.
 #[inline(never)]
 pub(super) fn reflect3_lanes(regs: &mut [Lane16], dst: u16, i: u16, n: u16) {
-    let (i0_i, i1_i, i2_i) = (i, i.wrapping_add(1), i.wrapping_add(2));
-    let (n0_i, n1_i, n2_i) = (n, n.wrapping_add(1), n.wrapping_add(2));
-    let (d0_i, d1_i, d2_i) = (dst, dst.wrapping_add(1), dst.wrapping_add(2));
     for_quads!(q, {
-        let (i0, i1, i2) = (
-            rd_lane4(regs, i0_i, q),
-            rd_lane4(regs, i1_i, q),
-            rd_lane4(regs, i2_i, q),
-        );
-        let (n0, n1, n2) = (
-            rd_lane4(regs, n0_i, q),
-            rd_lane4(regs, n1_i, q),
-            rd_lane4(regs, n2_i, q),
-        );
+        let (i0, i1, i2) = rd3(regs, i, q);
+        let (n0, n1, n2) = rd3(regs, n, q);
         let s = Lane4::splat_f32(2.0).mul(n0.mul(i0).add(n1.mul(i1)).add(n2.mul(i2)));
         let o0 = i0.sub(s.mul(n0));
         let o1 = i1.sub(s.mul(n1));
         let o2 = i2.sub(s.mul(n2));
-        wr_lane4(regs, d0_i, q, o0);
-        wr_lane4(regs, d1_i, q, o1);
-        wr_lane4(regs, d2_i, q, o2);
+        wr3(regs, dst, q, (o0, o1, o2));
     });
 }
 
@@ -533,19 +497,37 @@ impl<'a> Iterator for LaneSrcIter<'a> {
     }
 }
 
+/// One source window of `try_smoothstep`: a fixed register repeated per lane, or one per lane.
+#[inline(always)]
+fn lane_src(slice: &[Lane16], fixed: bool, count: usize) -> Option<LaneSrcIter<'_>> {
+    if fixed {
+        return Some(LaneSrcIter::Fixed(core::iter::repeat_n(
+            slice.first()?,
+            count,
+        )));
+    }
+    Some(LaneSrcIter::Seq(slice.iter()))
+}
+
+/// The GLSL `smoothstep` curve for one quad; `precomputed` marks `e1` as `1 / (e1 - e0)`.
+#[inline(always)]
+fn smoothstep_quad(x: Lane4, e0: Lane4, e1: Lane4, precomputed: bool) -> Lane4 {
+    let num = x.sub(e0);
+    let raw = if precomputed {
+        num.mul(e1)
+    } else {
+        num.div(e1.sub(e0))
+    };
+    let t = raw.max(Lane4::splat_f32(0.0)).min(Lane4::splat_f32(1.0));
+    let two = Lane4::splat_f32(2.0);
+    let three = Lane4::splat_f32(3.0);
+    t.mul(t).mul(three.sub(two.mul(t)))
+}
+
 #[inline(never)]
 fn smoothstep_one(d: &mut Lane16, x: &Lane16, e0: &Lane16, e1: &Lane16, precomputed: bool) {
     for_quads!(q, {
-        let num = x.0[q].sub(e0.0[q]);
-        let raw = if precomputed {
-            num.mul(e1.0[q])
-        } else {
-            num.div(e1.0[q].sub(e0.0[q]))
-        };
-        let t = raw.max(Lane4::splat_f32(0.0)).min(Lane4::splat_f32(1.0));
-        let two = Lane4::splat_f32(2.0);
-        let three = Lane4::splat_f32(3.0);
-        d.0[q] = t.mul(t).mul(three.sub(two.mul(t)));
+        d.0[q] = smoothstep_quad(x.0[q], e0.0[q], e1.0[q], precomputed);
     });
 }
 
@@ -590,21 +572,9 @@ fn try_smoothstep(
     let x_slice = split.pick(usize::from(x), x_len)?;
     let e0_slice = split.pick(usize::from(e0), e0_len)?;
     let e1_slice = split.pick(usize::from(e1), e1_len)?;
-    let x_iter = if fixed_x {
-        LaneSrcIter::Fixed(core::iter::repeat_n(x_slice.first()?, count_i))
-    } else {
-        LaneSrcIter::Seq(x_slice.iter())
-    };
-    let e0_iter = if fixed_e0 {
-        LaneSrcIter::Fixed(core::iter::repeat_n(e0_slice.first()?, count_i))
-    } else {
-        LaneSrcIter::Seq(e0_slice.iter())
-    };
-    let e1_iter = if fixed_e1 {
-        LaneSrcIter::Fixed(core::iter::repeat_n(e1_slice.first()?, count_i))
-    } else {
-        LaneSrcIter::Seq(e1_slice.iter())
-    };
+    let x_iter = lane_src(x_slice, fixed_x, count_i)?;
+    let e0_iter = lane_src(e0_slice, fixed_e0, count_i)?;
+    let e1_iter = lane_src(e1_slice, fixed_e1, count_i)?;
     let dst_win = split.dst;
     for (((xr, e0r), e1r), d) in x_iter.zip(e0_iter).zip(e1_iter).zip(dst_win.iter_mut()) {
         smoothstep_one(d, xr, e0r, e1r, precomputed);
@@ -612,49 +582,29 @@ fn try_smoothstep(
     Some(())
 }
 
+/// One source register of the checked smoothstep loop: a fixed register or a contiguous lane.
+#[inline(always)]
+fn smoothstep_src(regs: &[Lane16], base: u16, fixed: bool, k: u16) -> Lane16 {
+    if fixed {
+        rd(regs, base)
+    } else {
+        rd(regs, base.wrapping_add(k))
+    }
+}
+
 /// One register of the checked smoothstep loop; the caller's loop keeps no vector across its
 /// stack check.
 #[inline(never)]
 fn smoothstep_step(regs: &mut [Lane16], dst: u16, x: u16, e0: u16, e1: u16, k: u16, flags: u8) {
     let precomputed = flags & 0b1000 != 0;
-    let xv = rd(
-        regs,
-        if flags & 0b100 != 0 {
-            x
-        } else {
-            x.wrapping_add(k)
-        },
-    );
-    let e0v = rd(
-        regs,
-        if flags & 0b1 != 0 {
-            e0
-        } else {
-            e0.wrapping_add(k)
-        },
-    );
-    let e1v = rd(
-        regs,
-        if flags & 0b10 != 0 {
-            e1
-        } else {
-            e1.wrapping_add(k)
-        },
-    );
-    let num = xv.sub(e0v);
-    let raw = if precomputed {
-        num.mul(e1v)
-    } else {
-        num.div(e1v.sub(e0v))
-    };
-    let t = raw.max(Lane16::splat_f32(0.0)).min(Lane16::splat_f32(1.0));
-    let two = Lane16::splat_f32(2.0);
-    let three = Lane16::splat_f32(3.0);
-    wr(
-        regs,
-        dst.wrapping_add(k),
-        t.mul(t).mul(three.sub(two.mul(t))),
-    );
+    let xv = smoothstep_src(regs, x, flags & 0b100 != 0, k);
+    let e0v = smoothstep_src(regs, e0, flags & 0b1 != 0, k);
+    let e1v = smoothstep_src(regs, e1, flags & 0b10 != 0, k);
+    let mut d = Lane16::zero();
+    for_quads!(q, {
+        d.0[q] = smoothstep_quad(xv.0[q], e0v.0[q], e1v.0[q], precomputed);
+    });
+    wr(regs, dst.wrapping_add(k), d);
 }
 
 #[cold]
@@ -730,12 +680,7 @@ pub(super) fn exec_divergent_return(
             false,
         );
     }
-    if let Some(out) = outs.frag.as_mut().and_then(|o| o.first_mut()) {
-        for (c, slot) in out.iter_mut().enumerate() {
-            let v = rd(regs, src.wrapping_add(c as u16));
-            *slot = Lane16::select(active, v, *slot);
-        }
-    }
+    merge_frag_return(outs, regs, src, &active);
     let retired = retired.or(active);
     let active = st(mask_stack, sp).andnot(retired);
     let all_active = active.mask_all();
@@ -838,12 +783,7 @@ pub(super) fn exec_return_slow(
                 stop: false,
             };
         }
-        if let Some(out) = outs.frag.as_mut().and_then(|o| o.first_mut()) {
-            for (c, slot) in out.iter_mut().enumerate() {
-                let v = rd(regs, src.wrapping_add(c as u16));
-                *slot = Lane16::select(active, v, *slot);
-            }
-        }
+        merge_frag_return(outs, regs, src, &active);
         let retired = masks.retired.or(active);
         let active = st(&masks.stack, sp).andnot(retired);
         let all_active = active.mask_all();
@@ -871,114 +811,59 @@ pub(super) fn exec_return_slow(
 /// values in its frame.
 #[inline(never)]
 pub(super) fn exec_alu_slow(regs: &mut [Lane16], op: &Op, const_pool: &[u32]) {
+    macro_rules! bin {
+        ($dst:expr, $a:expr, $b:expr, $m:ident) => {
+            wr(regs, $dst, rd(regs, $a).$m(rd(regs, $b)))
+        };
+    }
+    macro_rules! un {
+        ($dst:expr, $src:expr, $m:ident) => {
+            wr(regs, $dst, rd(regs, $src).$m())
+        };
+    }
     match *op {
-        Op::Mov { dst, src } => {
-            let v = rd(regs, src);
-            wr(regs, dst, v);
-        }
+        Op::Mov { dst, src } => wr(regs, dst, rd(regs, src)),
         Op::LoadConst { dst, idx } => {
             let bits = const_pool.get(idx as usize).copied().unwrap_or(0);
             wr(regs, dst, Lane16::splat_f32(f32::from_bits(bits)));
         }
-        Op::Add { dst, a, b } => {
-            let v = rd(regs, a).add(rd(regs, b));
-            wr(regs, dst, v);
-        }
-        Op::Sub { dst, a, b } => {
-            let v = rd(regs, a).sub(rd(regs, b));
-            wr(regs, dst, v);
-        }
-        Op::Mul { dst, a, b } => {
-            let v = rd(regs, a).mul(rd(regs, b));
-            wr(regs, dst, v);
-        }
+        Op::Add { dst, a, b } => bin!(dst, a, b, add),
+        Op::Sub { dst, a, b } => bin!(dst, a, b, sub),
+        Op::Mul { dst, a, b } => bin!(dst, a, b, mul),
         Op::MulAdd { dst, a, b, c } => {
             let v = rd(regs, a).mul_add(rd(regs, b), rd(regs, c));
             wr(regs, dst, v);
         }
-        Op::Div { dst, a, b } => {
-            let v = rd(regs, a).div(rd(regs, b));
-            wr(regs, dst, v);
-        }
-        Op::Neg { dst, src } => {
-            let v = rd(regs, src).neg();
-            wr(regs, dst, v);
-        }
-        Op::Lt { dst, a, b } => {
-            let v = rd(regs, a).lt(rd(regs, b));
-            wr(regs, dst, v);
-        }
-        Op::Le { dst, a, b } => {
-            let v = rd(regs, a).le(rd(regs, b));
-            wr(regs, dst, v);
-        }
-        Op::Gt { dst, a, b } => {
-            let v = rd(regs, a).gt(rd(regs, b));
-            wr(regs, dst, v);
-        }
-        Op::Ge { dst, a, b } => {
-            let v = rd(regs, a).ge(rd(regs, b));
-            wr(regs, dst, v);
-        }
-        Op::Step { dst, edge, x } => {
-            let v = rd(regs, x).ge(rd(regs, edge)).and(Lane16::splat_f32(1.0));
-            wr(regs, dst, v);
-        }
-        Op::Eq { dst, a, b } => {
-            let v = rd(regs, a).eq(rd(regs, b));
-            wr(regs, dst, v);
-        }
-        Op::Ne { dst, a, b } => {
-            let v = rd(regs, a).ne(rd(regs, b));
-            wr(regs, dst, v);
-        }
-        Op::And { dst, a, b } => {
-            let v = rd(regs, a).and(rd(regs, b));
-            wr(regs, dst, v);
-        }
-        Op::Or { dst, a, b } => {
-            let v = rd(regs, a).or(rd(regs, b));
-            wr(regs, dst, v);
-        }
-        Op::Not { dst, src } => {
-            let v = rd(regs, src).eq(Lane16::zero());
-            wr(regs, dst, v);
-        }
-        Op::Select { dst, cond, t, f } => {
-            let v = Lane16::select(mask_from_nonzero(rd(regs, cond)), rd(regs, t), rd(regs, f));
-            wr(regs, dst, v);
-        }
-        Op::Sqrt { dst, src } => {
-            let v = rd(regs, src).sqrt();
-            wr(regs, dst, v);
-        }
-        Op::Rsqrt { dst, src } => {
-            let v = rd(regs, src).rsqrt();
-            wr(regs, dst, v);
-        }
-        Op::Abs { dst, src } => {
-            let v = rd(regs, src).abs();
-            wr(regs, dst, v);
-        }
-        Op::Floor { dst, src } => {
-            let v = rd(regs, src).floor();
-            wr(regs, dst, v);
-        }
-        Op::Fract { dst, src } => {
-            let v = rd(regs, src).fract();
-            wr(regs, dst, v);
-        }
-        Op::Min { dst, a, b } => {
-            let v = rd(regs, a).min(rd(regs, b));
-            wr(regs, dst, v);
-        }
-        Op::Max { dst, a, b } => {
-            let v = rd(regs, a).max(rd(regs, b));
-            wr(regs, dst, v);
-        }
+        Op::Div { dst, a, b } => bin!(dst, a, b, div),
+        Op::Neg { dst, src } => un!(dst, src, neg),
+        Op::Lt { dst, a, b } => bin!(dst, a, b, lt),
+        Op::Le { dst, a, b } => bin!(dst, a, b, le),
+        Op::Gt { dst, a, b } => bin!(dst, a, b, gt),
+        Op::Ge { dst, a, b } => bin!(dst, a, b, ge),
+        Op::Step { dst, edge, x } => wr(
+            regs,
+            dst,
+            rd(regs, x).ge(rd(regs, edge)).and(Lane16::splat_f32(1.0)),
+        ),
+        Op::Eq { dst, a, b } => bin!(dst, a, b, eq),
+        Op::Ne { dst, a, b } => bin!(dst, a, b, ne),
+        Op::And { dst, a, b } => bin!(dst, a, b, and),
+        Op::Or { dst, a, b } => bin!(dst, a, b, or),
+        Op::Not { dst, src } => wr(regs, dst, rd(regs, src).eq(Lane16::zero())),
+        Op::Select { dst, cond, t, f } => wr(
+            regs,
+            dst,
+            Lane16::select(mask_from_nonzero(rd(regs, cond)), rd(regs, t), rd(regs, f)),
+        ),
+        Op::Sqrt { dst, src } => un!(dst, src, sqrt),
+        Op::Rsqrt { dst, src } => un!(dst, src, rsqrt),
+        Op::Abs { dst, src } => un!(dst, src, abs),
+        Op::Floor { dst, src } => un!(dst, src, floor),
+        Op::Fract { dst, src } => un!(dst, src, fract),
+        Op::Min { dst, a, b } => bin!(dst, a, b, min),
+        Op::Max { dst, a, b } => bin!(dst, a, b, max),
         Op::Clamp { dst, x, lo, hi } => {
-            let v = rd(regs, x).max(rd(regs, lo)).min(rd(regs, hi));
-            wr(regs, dst, v);
+            wr(regs, dst, rd(regs, x).max(rd(regs, lo)).min(rd(regs, hi)));
         }
         _ => {}
     }

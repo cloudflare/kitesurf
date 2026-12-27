@@ -451,82 +451,41 @@ pub(super) fn exec_uniform_span(
     regs: &mut [Lane16; FAST_REG_CAP],
 ) {
     // Lane 0 of every written register lives in quad 0 of its slot; the other quads stay stale
-    // until `span_splat_written` broadcasts lane 0 once after the span. The `as u8` mirrors
-    // `FastRegs`' truncating index so a hand-built stream cannot panic here.
-    macro_rules! get {
-        ($r:expr) => {{
-            let r = usize::from(($r) as u8);
-            regs[r].0[0].to_f32s()[0]
-        }};
-    }
-    macro_rules! put {
-        ($r:expr, $v:expr) => {{
-            let r = usize::from(($r) as u8);
-            regs[r].0[0] = Lane4::splat_f32($v);
+    // until `span_splat_written` broadcasts lane 0 once after the span. `span_get`/`span_put`
+    // truncate the register index like `FastRegs` does, so a hand-built stream cannot panic.
+    macro_rules! store {
+        ($op:expr, $v:expr) => {{
+            let v = $v;
+            span_put(regs, $op.ra(), v);
         }};
     }
     for op in span {
         match op.tag() {
-            Tag::Mov => {
-                let v = get!(op.rb());
-                put!(op.ra(), v);
-            }
+            Tag::Mov => store!(op, span_get(regs, op.rb())),
             Tag::LoadConst => {
                 let bits = const_pool.get(op.imm() as usize).copied().unwrap_or(0);
-                put!(op.ra(), f32::from_bits(bits));
+                store!(op, f32::from_bits(bits));
             }
-            Tag::Add => {
-                let v = get!(op.rb()) + get!(op.rc());
-                put!(op.ra(), v);
-            }
-            Tag::Sub => {
-                let v = get!(op.rb()) - get!(op.rc());
-                put!(op.ra(), v);
-            }
-            Tag::Mul => {
-                let v = get!(op.rb()) * get!(op.rc());
-                put!(op.ra(), v);
-            }
-            Tag::Div => {
-                let v = get!(op.rb()) / get!(op.rc());
-                put!(op.ra(), v);
-            }
-            Tag::MulAdd => {
-                let v = madd1(get!(op.rb()), get!(op.rc()), get!(op.rd()));
-                put!(op.ra(), v);
-            }
-            Tag::Neg => {
-                let v = -get!(op.rb());
-                put!(op.ra(), v);
-            }
-            Tag::Min => {
-                let v = get!(op.rb()).min(get!(op.rc()));
-                put!(op.ra(), v);
-            }
-            Tag::Max => {
-                let v = get!(op.rb()).max(get!(op.rc()));
-                put!(op.ra(), v);
-            }
-            Tag::Sqrt => {
-                let v = get!(op.rb()).sqrt();
-                put!(op.ra(), v);
-            }
-            Tag::Rsqrt => {
-                let v = 1.0 / get!(op.rb()).sqrt();
-                put!(op.ra(), v);
-            }
-            Tag::Abs => {
-                let v = get!(op.rb()).abs();
-                put!(op.ra(), v);
-            }
-            Tag::Floor => {
-                let v = get!(op.rb()).floor();
-                put!(op.ra(), v);
-            }
-            Tag::Fract => {
-                let v = fract1(get!(op.rb()));
-                put!(op.ra(), v);
-            }
+            Tag::Add => store!(op, span_get(regs, op.rb()) + span_get(regs, op.rc())),
+            Tag::Sub => store!(op, span_get(regs, op.rb()) - span_get(regs, op.rc())),
+            Tag::Mul => store!(op, span_get(regs, op.rb()) * span_get(regs, op.rc())),
+            Tag::Div => store!(op, span_get(regs, op.rb()) / span_get(regs, op.rc())),
+            Tag::MulAdd => store!(
+                op,
+                madd1(
+                    span_get(regs, op.rb()),
+                    span_get(regs, op.rc()),
+                    span_get(regs, op.rd())
+                )
+            ),
+            Tag::Neg => store!(op, -span_get(regs, op.rb())),
+            Tag::Min => store!(op, span_get(regs, op.rb()).min(span_get(regs, op.rc()))),
+            Tag::Max => store!(op, span_get(regs, op.rb()).max(span_get(regs, op.rc()))),
+            Tag::Sqrt => store!(op, span_get(regs, op.rb()).sqrt()),
+            Tag::Rsqrt => store!(op, 1.0 / span_get(regs, op.rb()).sqrt()),
+            Tag::Abs => store!(op, span_get(regs, op.rb()).abs()),
+            Tag::Floor => store!(op, span_get(regs, op.rb()).floor()),
+            Tag::Fract => store!(op, fract1(span_get(regs, op.rb()))),
             Tag::IntBin | Tag::IntUn => exec_int_span(regs, *op),
             Tag::Dot3
             | Tag::VecMov
@@ -543,25 +502,23 @@ pub(super) fn exec_uniform_span(
             Tag::Cross3 | Tag::Reflect3 | Tag::Smoothstep => {
                 span_vec3_op(regs, *op);
             }
-            Tag::UnaryMath => {
-                let v = span_unary(op.rc() as u8, get!(op.rb()));
-                put!(op.ra(), v);
-            }
+            Tag::UnaryMath => store!(op, span_unary(op.rc() as u8, span_get(regs, op.rb()))),
             Tag::SinCos => {
-                let x = get!(op.rc());
+                let x = span_get(regs, op.rc());
                 span_sincos(regs, op.a(), op.b(), x);
             }
             Tag::BinaryMath => {
+                let (a, b) = (span_get(regs, op.rb()), span_get(regs, op.rc()));
                 let v = if op.rd() == 0 {
-                    span_pow(get!(op.rb()), get!(op.rc()))
+                    span_pow(a, b)
                 } else {
-                    span_atan2(get!(op.rb()), get!(op.rc()))
+                    span_atan2(a, b)
                 };
-                put!(op.ra(), v);
+                span_put(regs, op.ra(), v);
             }
             Tag::Lt | Tag::Le | Tag::Gt | Tag::Ge | Tag::Eq | Tag::Ne => {
-                let v = span_cmp(op.tag(), get!(op.rb()), get!(op.rc()));
-                put!(op.ra(), v);
+                let v = span_cmp(op.tag(), span_get(regs, op.rb()), span_get(regs, op.rc()));
+                span_put(regs, op.ra(), v);
             }
             _ => {}
         }

@@ -231,13 +231,3 @@ pub(super) fn lane4_halves(v: Lane4) -> (u64, u64) {
         )
     }
 }
-
-#[inline(always)]
-pub(super) fn lane4_half(v: Lane4, high: bool) -> u64 {
-    let [b0, b1, b2, b3] = v.to_bits();
-    if high {
-        u64::from(b2) | (u64::from(b3) << 32)
-    } else {
-        u64::from(b0) | (u64::from(b1) << 32)
-    }
-}
