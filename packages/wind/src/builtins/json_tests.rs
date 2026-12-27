@@ -627,3 +627,43 @@ fn stringify_large_sparse_and_dag_use_fuel() {
         assert_eq!(error.message, crate::vm::FUEL_EXHAUSTED_MESSAGE, "{source}");
     }
 }
+#[test]
+fn reviver_respects_property_attribute_changes() {
+    let helper = "function d(o,k){var x=Object.getOwnPropertyDescriptor(o,k);return x?[x.value,x.writable,x.enumerable,x.configurable]:'none';}";
+    assert_eq!(
+        eval(&format!(
+            "{helper} var o = JSON.parse('{{\"a\":1,\"b\":2}}', function(k,v){{ if(k==='a') Object.defineProperty(this,'b',{{configurable:false}}); if(k==='b') return 22; return v; }}); JSON.stringify([o.a, d(o,'b')])"
+        )),
+        "[1,[2,true,true,false]]"
+    );
+    assert_eq!(
+        eval(&format!(
+            "{helper} var o = JSON.parse('{{\"a\":1,\"b\":2}}', function(k,v){{ if(k==='a') Object.defineProperty(this,'b',{{enumerable:false}}); if(k==='b') return 22; return v; }}); JSON.stringify(d(o,'b'))"
+        )),
+        "[22,true,true,true]"
+    );
+    assert_eq!(
+        eval(&format!(
+            "{helper} var o = JSON.parse('{{\"a\":1,\"b\":2}}', function(k,v){{ if(k==='a') Object.defineProperty(this,'b',{{writable:false}}); if(k==='b') return 22; return v; }}); JSON.stringify(d(o,'b'))"
+        )),
+        "[22,true,true,true]"
+    );
+    assert_eq!(
+        eval(&format!(
+            "{helper} var o = JSON.parse('{{\"a\":1,\"b\":2}}', function(k,v){{ if(k==='a') Object.seal(this); return typeof v==='number'?v+10:v; }}); JSON.stringify([d(o,'a'), d(o,'b')])"
+        )),
+        "[[1,true,true,false],[2,true,true,false]]"
+    );
+    assert_eq!(
+        eval(&format!(
+            "{helper} var a = JSON.parse('[1,2,3,4,5,6]', function(k,v){{ if(k==='0') Object.seal(this); return typeof v==='number'?v+10:v; }}); var b = JSON.parse('[1,2,3,4,5,6]', function(k,v){{ if(k==='0') Object.freeze(this); return typeof v==='number'?v+10:v; }}); JSON.stringify([a, d(a,'1'), b, d(b,'1')])"
+        )),
+        "[[1,2,3,4,5,6],[2,true,true,false],[1,2,3,4,5,6],[2,false,true,false]]"
+    );
+    assert_eq!(
+        eval(&format!(
+            "{helper} var o = JSON.parse('{{\"a\":1,\"b\":2}}', function(k,v){{ if(k==='a') Object.defineProperty(this,'b',{{configurable:false}}); if(k==='b') return; return v; }}); var a = JSON.parse('[1,2,3,4,5,6]', function(k,v){{ if(k==='0') Object.seal(this); if(k==='1') return; return v; }}); JSON.stringify([d(o,'b'), a])"
+        )),
+        "[[2,true,true,false],[1,2,3,4,5,6]]"
+    );
+}
