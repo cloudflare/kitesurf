@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use super::plain::{PlainRx, store_last_index_direct};
+use super::plain::{OutBuf, PlainRx, store_last_index_direct};
 use super::*;
 use crate::heap::RegExpProtocol;
 use crate::string::{MAX_STRING_UNITS, SHORT_ASCII, StringArena, Text};
@@ -94,86 +94,25 @@ enum LiteralOutcome {
     Hit { result: Sid, last: Range<u32> },
 }
 
-struct LiteralBuf {
-    stack: [u8; 64],
-    len: usize,
-    heap: Vec<u8>,
-    spilled: bool,
-}
+struct LiteralBuf(OutBuf);
 
 impl LiteralBuf {
     fn new(hint: usize) -> R<Self> {
-        let mut heap = Vec::new();
-        let spilled = hint > 64;
-        if spilled && (hint > MAX_STRING_UNITS as usize || heap.try_reserve(hint).is_err()) {
-            return Err(err(ErrorKind::RangeError, "Invalid string length"));
-        }
-        Ok(Self {
-            stack: [0u8; 64],
-            len: 0,
-            heap,
-            spilled,
-        })
+        OutBuf::with_hint(hint, MAX_STRING_UNITS as usize)
+            .map(Self)
+            .ok_or_else(|| err(ErrorKind::RangeError, "Invalid string length"))
     }
 
     fn push(&mut self, bytes: &[u8]) -> R<()> {
-        if bytes.is_empty() {
-            return Ok(());
+        if self.0.push(bytes) {
+            Ok(())
+        } else {
+            Err(err(ErrorKind::RangeError, "Invalid string length"))
         }
-        let total = self.len.saturating_add(bytes.len());
-        if total > MAX_STRING_UNITS as usize {
-            return Err(err(ErrorKind::RangeError, "Invalid string length"));
-        }
-        if !self.spilled && total <= 64 {
-            self.stack[self.len..total].copy_from_slice(bytes);
-            self.len = total;
-            return Ok(());
-        }
-        if !self.spilled {
-            let initial = total.max(256).min(MAX_STRING_UNITS as usize);
-            if self.heap.try_reserve(initial).is_err() {
-                return Err(err(ErrorKind::RangeError, "Invalid string length"));
-            }
-            self.heap.extend_from_slice(&self.stack[..self.len]);
-            self.spilled = true;
-        }
-        let capacity = self.heap.capacity();
-        if total > capacity {
-            let target = total
-                .max(capacity.saturating_mul(2))
-                .min(MAX_STRING_UNITS as usize);
-            let additional = target.saturating_sub(self.heap.len());
-            if self.heap.try_reserve(additional).is_err() {
-                return Err(err(ErrorKind::RangeError, "Invalid string length"));
-            }
-        }
-        self.heap.extend_from_slice(bytes);
-        self.len = total;
-        Ok(())
     }
 
     fn finish(self, strings: &mut StringArena, both_ascii: bool) -> Sid {
-        let out: &[u8] = if self.spilled {
-            &self.heap
-        } else {
-            &self.stack[..self.len]
-        };
-        if both_ascii && out.len() <= SHORT_ASCII {
-            let mut short = [0u8; SHORT_ASCII];
-            short[..out.len()].copy_from_slice(out);
-            return strings.alloc_short_ascii(short, out.len() as u8);
-        }
-        if self.spilled {
-            if both_ascii {
-                strings.adopt_ascii(self.heap)
-            } else {
-                strings.adopt_latin1(self.heap)
-            }
-        } else if both_ascii {
-            strings.adopt_ascii(self.stack[..self.len].to_vec())
-        } else {
-            strings.intern_latin1(&self.stack[..self.len])
-        }
+        self.0.finish(strings, both_ascii)
     }
 }
 
@@ -285,7 +224,7 @@ fn replace_literal_core(
     if let Err(error) = buf.push(&haystack[from..]) {
         return Some(Err(error));
     }
-    let out_len = buf.len;
+    let out_len = buf.0.len();
     let last = last_start as u32..(last_start + pat_len) as u32;
     if let Err(error) = vm.charge_work((input_len + out_len) as u64) {
         return Some(Err(error));
@@ -293,6 +232,17 @@ fn replace_literal_core(
     let both_ascii = vm.heap.strings.is_ascii(input) && vm.heap.strings.is_ascii(template);
     let result = buf.finish(&mut vm.heap.strings, both_ascii);
     Some(Ok(LiteralOutcome::Hit { result, last }))
+}
+
+/// Maps a literal outcome to the replacement value and legacy `RegExp` statics.
+fn literal_value(vm: &mut Vm, input: Sid, outcome: LiteralOutcome) -> V {
+    match outcome {
+        LiteralOutcome::Miss => sv(input),
+        LiteralOutcome::Hit { result, last } => {
+            legacy::record_match_only(vm, input, last.start, last.end);
+            sv(result)
+        }
+    }
 }
 
 /// Replaces a plain ASCII literal whose template has no `$`, skipping compilation and match
@@ -318,13 +268,7 @@ pub(super) fn replace_literal(
     {
         return Some(Err(error));
     }
-    match outcome {
-        LiteralOutcome::Miss => Some(Ok(sv(input))),
-        LiteralOutcome::Hit { result, last } => {
-            legacy::record_match_only(vm, input, last.start, last.end);
-            Some(Ok(sv(result)))
-        }
-    }
+    Some(Ok(literal_value(vm, input, outcome)))
 }
 
 #[inline(never)]
@@ -345,15 +289,7 @@ pub(crate) fn replace_literal_direct(
     let global = flags_bits & Flags::GLOBAL != 0;
     if flags_bits & Flags::IGNORE_CASE == 0 && may_be_ascii_literal(&vm.heap.strings, source) {
         match replace_literal_core(vm, source, input, template, global) {
-            Some(Ok(outcome)) => {
-                return match outcome {
-                    LiteralOutcome::Miss => sv(input),
-                    LiteralOutcome::Hit { result, last } => {
-                        legacy::record_match_only(vm, input, last.start, last.end);
-                        sv(result)
-                    }
-                };
-            }
+            Some(Ok(outcome)) => return literal_value(vm, input, outcome),
             Some(Err(_)) => return V::EMPTY,
             None => {}
         }
@@ -384,11 +320,9 @@ mod tests {
             .err()
             .expect("range error");
         assert_eq!(error.kind, ErrorKind::RangeError);
-        let mut buf = LiteralBuf::new(10).expect("buf");
-        buf.len = MAX_STRING_UNITS as usize;
-        buf.spilled = true;
-        let error = buf.push(b"x").expect_err("overflow");
-        assert_eq!(error.kind, ErrorKind::RangeError);
+        let mut buf = OutBuf::new(4);
+        assert!(buf.push(b"abcd"));
+        assert!(!buf.push(b"x"));
     }
 
     #[test]

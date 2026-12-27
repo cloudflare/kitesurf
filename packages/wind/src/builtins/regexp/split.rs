@@ -6,7 +6,7 @@
 //! The specification tries a sticky copy of the RegExp at every index. A search finds the same
 //! first index where it matches, so one pass over the matches gives the same pieces.
 
-use super::plain::{PlainRx, is_native, plain_rx};
+use super::plain::{PlainRx, capture_value, fast_plain_rx, is_native, plain_rx};
 use super::*;
 use crate::heap::RegExpProtocol;
 
@@ -34,11 +34,9 @@ pub(crate) fn split_text(vm: &mut Vm, rx: V, input: V, limit: V) -> Option<R<V>>
     if !limit.is_undefined() || vm.heap.strings.len(input) == 0 {
         return None;
     }
-    let plain = plain_rx(vm, rx)?;
-    let ok = plain.protocol.has(RegExpProtocol::SPLIT)
-        && plain.flags.0 & Flags::STICKY == 0
-        && species_is_builtin(vm);
-    ok.then(|| split_plain(vm, plain, input))
+    let plain = fast_plain_rx(vm, rx, RegExpProtocol::SPLIT)?;
+    (plain.flags.0 & Flags::STICKY == 0 && species_is_builtin(vm))
+        .then(|| split_plain(vm, plain, input))
 }
 
 #[optimize(size)]
@@ -66,10 +64,7 @@ fn split_plain(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<V> {
         }
         values.push(slice_value(vm, input, &(from..matched.range.start)));
         for capture in &matched.captures {
-            let value = capture
-                .as_ref()
-                .map_or(V::UNDEFINED, |range| slice_value(vm, input, range));
-            values.push(value);
+            values.push(capture_value(vm, input, capture));
         }
         from = matched.range.end;
     }
