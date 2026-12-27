@@ -12,6 +12,7 @@ pub mod borders_shadows;
 pub mod box_styles;
 pub mod effects_replaced;
 pub mod fieldset;
+#[cfg(test)]
 pub mod ksc0_sink;
 mod reference_filter;
 mod selected_text;

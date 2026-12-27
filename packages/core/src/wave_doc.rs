@@ -1472,6 +1472,7 @@ impl WaveDoc {
     }
 
     /// Resolve styles and force a full layout pass without cached subtrees.
+    #[cfg(test)]
     pub fn resolve_layout_full(&mut self, now: f64) {
         let _ = self.resolve_style(now);
         self.restyled.needs_layout = true;
@@ -1484,6 +1485,7 @@ impl WaveDoc {
     }
 
     /// Update the document viewport dimensions.
+    #[cfg(test)]
     pub fn set_viewport(&mut self, width: f32, height: f32) {
         self.clear_plan_style_cache();
         let old = self.dom.viewport();
@@ -2796,6 +2798,7 @@ impl WaveDoc {
     }
 
     /// Deliver and register a font face for `family`.
+    #[cfg(test)]
     pub fn deliver_font(&mut self, family: &str, bytes: Vec<u8>) {
         if family.is_empty() {
             return;

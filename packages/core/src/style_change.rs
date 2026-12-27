@@ -88,6 +88,7 @@ macro_rules! classified_longhands {
         $(
             /// Compares only the listed longhands of one differing style struct.
             #[inline(never)]
+            #[allow(unused_mut, unused_variables)]
             fn $diff(
                 old_style: &ComputedValues,
                 new_style: &ComputedValues,
