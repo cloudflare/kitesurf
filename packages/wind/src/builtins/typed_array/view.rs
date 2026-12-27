@@ -895,7 +895,9 @@ pub(super) fn ta_slice(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Valu
                 && src_end <= bytes.len()
                 && dst_start + byte_len <= bytes.len()
             {
-                bytes.copy_within(src_start..src_end, dst_start);
+                for index in 0..byte_len {
+                    bytes[dst_start + index] = bytes[src_start + index];
+                }
                 return Ok(result);
             }
         } else {

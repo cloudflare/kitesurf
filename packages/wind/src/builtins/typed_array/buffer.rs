@@ -550,7 +550,7 @@ pub(super) fn ab_slice_to_immutable(
 pub(super) fn ab_resize(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let id = buffer_receiver(vm, this, false)?;
     if let Some(result) = external_buffer_call(vm, host, this, "resize", args) {
-        return Ok(result);
+        return result;
     }
     if external_buffer_handle(vm, id).is_some() {
         return Err(te("host cannot resize ArrayBuffer"));
@@ -670,7 +670,7 @@ pub(super) fn ab_is_view(vm: &mut Vm, _: HostRef<'_>, _: Value, args: &[Value]) 
 pub(super) fn sab_grow(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value]) -> R<Value> {
     let id = buffer_receiver(vm, this, true)?;
     if let Some(result) = external_buffer_call(vm, host, this, "grow", args) {
-        return Ok(result);
+        return result;
     }
     if external_buffer_handle(vm, id).is_some() {
         return Err(te("host cannot grow SharedArrayBuffer"));

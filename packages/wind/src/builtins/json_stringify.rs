@@ -650,7 +650,8 @@ pub(super) enum PrimitiveOutcome {
 #[inline]
 pub(super) fn push_i32_buf(out: &mut JsonBuf, value: i32) {
     if let Some((cur, pos)) = out.ensure_ascii_room(12) {
-        out.set_pos(super::buf::write_i32_to_buf(cur, pos, value));
+        let end = super::buf::write_i32_to_buf(cur, pos, value);
+        out.set_pos(end);
         return;
     }
     let mut buffer = [0u8; 12];
@@ -661,7 +662,8 @@ pub(super) fn push_i32_buf(out: &mut JsonBuf, value: i32) {
 #[inline]
 pub(super) fn push_f64_buf(out: &mut JsonBuf, value: f64) {
     if let Some((cur, pos)) = out.ensure_ascii_room(24) {
-        out.set_pos(super::fast::write_f64_to_buf(cur, pos, value));
+        let end = super::fast::write_f64_to_buf(cur, pos, value);
+        out.set_pos(end);
         return;
     }
     let mut buffer = [0u8; 32];
