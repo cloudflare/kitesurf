@@ -44,6 +44,8 @@ pub(super) fn sample_f32_level_4quads_matches_scalar_for_pot_and_npot_levels() {
                 let level = &tex.faces[0][0];
                 let tol = if wrap == WrapMode::MirroredRepeat {
                     1e-5
+                } else if filter == FilterMode::Linear {
+                    1e-6
                 } else {
                     0.0
                 };

@@ -95,11 +95,12 @@ fn f32_texel_row(row: &[[f32; 4]], index: usize) -> Lane4 {
     Lane4::from_f32s(px[0], px[1], px[2], px[3])
 }
 
-/// Bit-exact lerp matching scalar `lerp4`: `a + (b - a) * t`.
+/// Lerp `a + (b - a) * t` with one fused multiply-add: `f32x4.relaxed_madd` on
+/// `wasm32+relaxed-simd`, `f32::mul_add` natively. Within a few ULP of scalar `lerp4`.
 #[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
 fn f32_lerp(a: Lane4, b: Lane4, t: Lane4) -> Lane4 {
-    a.add(b.sub(a).mul(t))
+    b.sub(a).mul_add(t, a)
 }
 
 /// Horizontal blend of one row's two column taps for one lane.
@@ -109,7 +110,7 @@ fn f32_lerp_row_lane(row: &[[f32; 4]], ia: usize, ib: usize, fx: Lane4) -> Lane4
     f32_lerp(f32_texel_row(row, ia), f32_texel_row(row, ib), fx)
 }
 
-/// Bilinear blend of one lane from two pre-sliced rows, matching scalar `lerp4` bit for bit.
+/// Bilinear blend of one lane from two pre-sliced rows, within a few ULP of scalar `lerp4`.
 #[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
 fn f32_bilerp_row_lane(
@@ -169,7 +170,7 @@ fn f32_row_taps_2x2(x: &QuadAxis, y: &QuadAxis, w_row: RowWidth) -> (Tap4, Tap4,
     }
 }
 
-/// Bilinear blend of one pixel's four RGBA texels, matching scalar `lerp4` bit for bit.
+/// Bilinear blend of one pixel's four RGBA texels, within a few ULP of scalar `lerp4`.
 #[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -185,11 +186,11 @@ fn f32_bilerp_lane(
 ) -> Lane4 {
     let c00 = f32_texel_at(pixels, p00, last);
     let c10 = f32_texel_at(pixels, p10, last);
-    let top = c00.add(c10.sub(c00).mul(fx));
+    let top = c10.sub(c00).mul_add(fx, c00);
     let c01 = f32_texel_at(pixels, p01, last);
     let c11 = f32_texel_at(pixels, p11, last);
-    let bot = c01.add(c11.sub(c01).mul(fx));
-    top.add(bot.sub(top).mul(fy))
+    let bot = c11.sub(c01).mul_add(fx, c01);
+    bot.sub(top).mul_add(fy, top)
 }
 
 /// Row-hoisted plain F32 batch for strips whose active quads each have one constant V:
@@ -522,7 +523,19 @@ mod tests {
         Lane16(core::array::from_fn(|q| Lane4::splat_f32(1.0).sub(v.0[q])))
     }
 
-    /// Checks one batch against scalar `sample_level`, lane for lane and bit for bit.
+    /// Monotone integer key: adjacent floats differ by one, so `abs_diff` counts ULP.
+    fn float_key(v: f32) -> i64 {
+        let bits = i64::from(v.to_bits() as i32);
+        if bits < 0 {
+            i64::MIN - bits
+        } else {
+            bits
+        }
+    }
+
+    /// Checks one batch against scalar `sample_level`, lane for lane. The SIMD blend fuses
+    /// the multiply and add (`mul_add`), so it can sit up to a few ULP from scalar `lerp4`'s
+    /// two roundings; tap selection stays exact.
     #[allow(clippy::too_many_arguments)]
     fn assert_batch_matches_scalar(
         level: &MipLevel,
@@ -550,12 +563,19 @@ mod tests {
                     got[3].0[q].to_f32s()[l],
                 ];
                 for c in 0..4 {
-                    assert_eq!(
-                        got_lane[c].to_bits(),
-                        want[c].to_bits(),
-                        "{label} {w}x{h} q{q} l{l} c{c}: got {} want {}",
-                        got_lane[c],
-                        want[c]
+                    let (g, wv) = (got_lane[c], want[c]);
+                    let ulps = if g.to_bits() == wv.to_bits() || g == wv {
+                        0
+                    } else {
+                        assert!(
+                            g.is_finite() && wv.is_finite(),
+                            "{label} {w}x{h} q{q} l{l} c{c}: got {g} want {wv}"
+                        );
+                        float_key(g).abs_diff(float_key(wv))
+                    };
+                    assert!(
+                        ulps <= 4,
+                        "{label} {w}x{h} q{q} l{l} c{c}: got {g} want {wv} ({ulps} ULP)"
                     );
                 }
             }
@@ -970,10 +990,10 @@ mod tests {
     }
 
     /// The two-row strip kernel and the optimized general kernel match scalar `sample_level`
-    /// bit for bit across wraps, POT sizes, partial masks and y-flipped levels; non-uniform
+    /// within a few ULP across wraps, POT sizes, partial masks and y-flipped levels; non-uniform
     /// V vectors stay on the general path as a negative control.
     #[test]
-    fn f32_rows_strip_and_general_paths_match_scalar_bit_for_bit() {
+    fn f32_rows_strip_and_general_paths_match_scalar_within_ulps() {
         let u = quad_lanes([
             [0.02, 0.03, 0.04, 0.05],
             [0.5, 0.25, 0.75, 0.125],
@@ -1109,9 +1129,9 @@ mod tests {
     }
 
     /// Column-aligned quads with a shared middle row take the 12-load fast path and stay
-    /// bit-identical to the scalar kernel; the unaligned U row is the negative control.
+    /// within a few ULP of the scalar kernel; the unaligned U row is the negative control.
     #[test]
-    fn f32_rows_shared_mid_matches_scalar_bit_for_bit() {
+    fn f32_rows_shared_mid_matches_scalar_within_ulps() {
         let aligned = quad_lanes([
             [0.02, 0.03, 0.02, 0.03],
             [0.5, 0.25, 0.5, 0.25],

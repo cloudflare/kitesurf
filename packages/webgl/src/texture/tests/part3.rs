@@ -584,15 +584,22 @@ pub(super) fn depth_and_float_4quad_fast_paths_match_scalar_pot_npot() {
                             let want = sample_level(level, us[q][l], vs[q][l], filter, wrap, wrap);
                             for (c, &value) in want.iter().enumerate() {
                                 let case = format!("{w}x{h} {filter:?} {wrap:?} q{q} l{l} c{c}");
-                                assert_eq!(
-                                    batch[c].0[q].to_f32s()[l].to_bits(),
-                                    value.to_bits(),
-                                    "sample_2d_16 {case}"
+                                let tol = if filter == FilterMode::Linear {
+                                    1e-6
+                                } else {
+                                    0.0
+                                };
+                                assert_close(
+                                    batch[c].0[q].to_f32s()[l],
+                                    value,
+                                    tol,
+                                    &format!("sample_2d_16 {case}"),
                                 );
-                                assert_eq!(
-                                    lod_batch[c].0[q].to_f32s()[l].to_bits(),
-                                    value.to_bits(),
-                                    "sample_2d_lod_16 {case}"
+                                assert_close(
+                                    lod_batch[c].0[q].to_f32s()[l],
+                                    value,
+                                    tol,
+                                    &format!("sample_2d_lod_16 {case}"),
                                 );
                             }
                         }
