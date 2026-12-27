@@ -38,6 +38,7 @@ fn swar16_stop(word: u64) -> u64 {
     let surrogate = swar16_eq(word & 0xF800_F800_F800_F800, 0xD800);
     swar16_eq(word, 0x22) | swar16_eq(word, 0x5C) | swar16_lt20(word) | surrogate
 }
+#[inline]
 #[rustfmt::skip]
 pub(super) fn scan_ascii_stop<const HIGH: bool>(bytes: &[u8]) -> usize {
     let mut offset = 0;

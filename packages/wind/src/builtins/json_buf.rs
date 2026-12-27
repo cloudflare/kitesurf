@@ -4,10 +4,8 @@
 
 use smallvec::SmallVec;
 
-use super::stringify::{push_ascii_escape, push_control_escape};
-
 const DIGITS2: &[u8; 200] = b"00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
-use super::stringify::{DirectResult, FastError};
+use super::stringify::{DirectResult, FastError, write_escaped};
 use super::{Ctx, find_json_special_ascii, short_ascii_clean};
 use crate::heap::{FLAG_CALLABLE, ObjHeader, ObjectKind};
 use crate::string::{StringArena, copy_slice_no_bulk, copy_up_to_8};
@@ -735,33 +733,11 @@ pub(super) fn write_ascii_json_fused(out: &mut JsonBuf, bytes: &[u8]) {
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 fn write_ascii_json_chunked(out: &mut JsonBuf, bytes: &[u8]) {
     out.push_ascii_byte(b'"');
-    push_ascii_body(out, bytes);
-    out.push_ascii_byte(b'"');
+    finish_ascii_escaped(out, bytes);
 }
 fn finish_ascii_escaped(out: &mut JsonBuf, bytes: &[u8]) {
-    push_ascii_body(out, bytes);
+    write_escaped::<JsonBuf, true>(out, bytes);
     out.push_ascii_byte(b'"');
-}
-fn push_ascii_body(out: &mut JsonBuf, bytes: &[u8]) {
-    let mut index = 0;
-    while index < bytes.len() {
-        let stop = find_json_special_ascii(bytes, index);
-        let run = stop - index;
-        if run > 0 {
-            out.push_ascii(&bytes[index..index + run]);
-            index += run;
-        }
-        if index >= bytes.len() {
-            break;
-        }
-        let b = bytes[index];
-        match b {
-            b'"' | b'\\' => push_ascii_escape(out, b),
-            0..=0x1F => push_control_escape(out, b),
-            _ => out.push_ascii_byte(b),
-        }
-        index += 1;
-    }
 }
 pub(super) fn is_plain_ordinary(h: &ObjHeader, op: Option<ObjectId>, opp: bool) -> bool {
     h.kind == ObjectKind::Ordinary

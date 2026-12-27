@@ -73,7 +73,11 @@ impl Serializer<'_> {
     }
     #[cold]
     #[inline(never)]
-    fn check_callable_omitted(&mut self, h: &ObjHeader, ctx: &Ctx<'_>) -> Result<(), FastError> {
+    pub(super) fn check_callable_omitted(
+        &mut self,
+        h: &ObjHeader,
+        ctx: &Ctx<'_>,
+    ) -> Result<(), FastError> {
         if is_exotic(h)
             || has_own(ctx.heap, h, Atom::TO_JSON)
             || !self.is_plain_proto(ctx.heap, h.proto)
@@ -527,40 +531,7 @@ impl Serializer<'_> {
                 fast_try!(self, pushed, action);
                 continue;
             }
-            if value.is_bigint() {
-                let err = match self.bigint_error::<()>() {
-                    Err(e) => e,
-                    Ok(()) => FastError::Fallback,
-                };
-                if pushed {
-                    self.pop_stack();
-                }
-                return Err(err);
-            }
-            if let Some(sid) = value.as_string() {
-                write_string(&mut self.out, sid, ctx.heap);
-                continue;
-            }
-            if value.is_i32() {
-                self.push_i32(value.as_i32_unchecked());
-                continue;
-            }
-            if value.is_f64() {
-                self.push_f64(value.as_f64_unchecked());
-                continue;
-            }
-            if let Some(flag) = value.as_bool() {
-                self.out.push_ascii(if flag { b"true" } else { b"false" });
-                continue;
-            }
-            if value.is_null() {
-                self.out.push_ascii(b"null");
-                continue;
-            }
-            let ok = fast_try!(self, pushed, self.write_value(value, ctx, d + 1, None));
-            if !ok {
-                self.out.push_ascii(b"null");
-            }
+            fast_try!(self, pushed, self.write_scalar_fast(value, ctx, d));
         }
         if pushed {
             self.pop_stack();
@@ -694,7 +665,7 @@ impl Serializer<'_> {
         c: &Ctx<'_>,
         ls: &mut [JsonLayoutEntry; JSON_LAYOUTS],
     ) -> Result<bool, FastError> {
-        if !self.gap.is_empty() {
+        if !self.indent.is_empty() {
             return self.write_value(v, c, 0, Some(ls));
         }
         let Some(id) = v.as_object() else {

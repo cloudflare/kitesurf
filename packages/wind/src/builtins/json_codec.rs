@@ -40,40 +40,14 @@ pub(crate) use stringify::{
     DirectResult, json_stringify_direct, push_json_string, push_json_string_full,
 };
 use scan::{
-    hex_value, load_u64, push_utf8_units, scan_ascii_stop, scan_utf16_stop, short_ascii_clean,
-    simple_escape,
+    hex_value, push_utf8_units, scan_ascii_stop, scan_utf16_stop, short_ascii_clean, simple_escape,
 };
 
 /// Index of the first byte at or after `start` that ends a plain JSON string run: a control byte
 /// (`< 0x20`), `"`, `\\`, or a non-ASCII byte (`>= 0x80`). Returns `bytes.len()` if none matches.
 #[inline]
 pub(crate) fn find_json_special_ascii(bytes: &[u8], start: usize) -> usize {
-    const HIGH: u64 = 0x8080_8080_8080_8080;
-    const LOW7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
-    const ONES: u64 = 0x0101_0101_0101_0101;
-    let mut index = start;
-    while index + 8 <= bytes.len() {
-        let w = load_u64(&bytes[index..index + 8]);
-        let high = w & HIGH;
-        let ctrl = (w & LOW7).wrapping_sub(0x2020_2020_2020_2020) & !w & HIGH;
-        let q = w ^ 0x2222_2222_2222_2222;
-        let has_q = q.wrapping_sub(ONES) & !q & HIGH;
-        let b = w ^ 0x5C5C_5C5C_5C5C_5C5C;
-        let has_b = b.wrapping_sub(ONES) & !b & HIGH;
-        let stop = high | ctrl | has_q | has_b;
-        if stop != 0 {
-            return index + (stop.trailing_zeros() >> 3) as usize;
-        }
-        index += 8;
-    }
-    while index < bytes.len() {
-        let byte = bytes[index];
-        if byte < 0x20 || byte == b'"' || byte == b'\\' || byte >= 0x80 {
-            break;
-        }
-        index += 1;
-    }
-    index
+    start + scan_ascii_stop::<true>(&bytes[start..])
 }
 
 /// Maximum object/array nesting accepted by [`json_parse_into_heap`].
