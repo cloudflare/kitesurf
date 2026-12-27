@@ -14,13 +14,7 @@ const F16_DECODE_SCALE: f32 = f32::from_bits(0x7780_0000);
 /// match the scalar `f16_to_f32` bit for bit.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-pub(super) fn f16_plain_texel_at(
-    pixels: &[[u16; 4]],
-    index: usize,
-    last: usize,
-    max_bits: v128,
-) -> (Lane4, v128) {
-    let h = pixels[index.min(last)];
+fn f16_plain_texel(h: [u16; 4], max_bits: v128) -> (Lane4, v128) {
     let raw = i64x2(
         (u64::from(h[0])
             | (u64::from(h[1]) << 16)
@@ -35,6 +29,29 @@ pub(super) fn f16_plain_texel_at(
     let sign = i32x4_shl(v128_xor(raw32, abs32), 16);
     let value = Lane4(v128_or(sign, mag)).mul(Lane4::splat_f32(F16_DECODE_SCALE));
     (value, max_bits)
+}
+
+/// Reads and decodes one RGBA16F texel from a full pixel slice, clamped to `last`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+pub(super) fn f16_plain_texel_at(
+    pixels: &[[u16; 4]],
+    index: usize,
+    last: usize,
+    max_bits: v128,
+) -> (Lane4, v128) {
+    f16_plain_texel(pixels[index.min(last)], max_bits)
+}
+
+/// Reads and decodes one RGBA16F texel from a pre-sliced row, clamped to the row's own last
+/// index so LLVM proves the load in bounds without a panic path.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn f16_row_texel(row: &[[u16; 4]], index: usize, max_bits: v128) -> (Lane4, v128) {
+    let Some(last) = row.len().checked_sub(1) else {
+        return (Lane4::zero(), max_bits);
+    };
+    f16_plain_texel(row[index.min(last)], max_bits)
 }
 
 /// True when `max_bits` holds no half exponent of all ones (Inf or NaN).
@@ -526,44 +543,70 @@ pub(super) fn sample_f16_linear_plain_rows_4quads(
     let Some((y0, y1, fy)) = f16_plain_axis_taps(v.0[0], y_bound, y_repeat) else {
         return false;
     };
-    let (r0t, r1t) = (tap_lane::<0>(y0) * w, tap_lane::<0>(y1) * w);
-    let (r0b, r1b) = (tap_lane::<2>(y0) * w, tap_lane::<2>(y1) * w);
+    let max_x = (x_bound.max(0) as usize).min(last);
+    let row_len = max_x + 1;
+    let max_row = last - max_x;
+    let r0t = (tap_lane::<0>(y0) * w).min(max_row);
+    let r1t = (tap_lane::<0>(y1) * w).min(max_row);
+    let r0b = (tap_lane::<2>(y0) * w).min(max_row);
+    let r1b = (tap_lane::<2>(y1) * w).min(max_row);
     let rows_same = r0t == r0b && r1t == r1b;
+    let mid_same = r1t == r0b;
+    let (Some(row0t), Some(row1t)) = (
+        pixels.get(r0t..r0t + row_len),
+        pixels.get(r1t..r1t + row_len),
+    ) else {
+        return false;
+    };
+    let row0b = if rows_same {
+        row0t
+    } else if mid_same {
+        row1t
+    } else {
+        let Some(row) = pixels.get(r0b..r0b + row_len) else {
+            return false;
+        };
+        row
+    };
+    let row1b = if rows_same {
+        row1t
+    } else {
+        let Some(row) = pixels.get(r1b..r1b + row_len) else {
+            return false;
+        };
+        row
+    };
     let (fy_top, fy_bot) = (splat_lane4(fy, 0), splat_lane4(fy, 2));
     let mut cached_x = usize::MAX;
-    let (mut cache0, mut cache1, mut cache2, mut cache3) =
-        (Lane4::zero(), Lane4::zero(), Lane4::zero(), Lane4::zero());
+    let mut cache = [Lane4::zero(); 4];
     let mut max_bits = i32x4_splat(0);
     macro_rules! decode_col {
         ($cx:expr) => {{
             let cx = $cx;
-            let (c0, a1) = f16_plain_texel_at(pixels, r0t + cx, last, max_bits);
-            let (c1, a2) = f16_plain_texel_at(pixels, r1t + cx, last, a1);
+            let (c0, a1) = f16_row_texel(row0t, cx, max_bits);
+            let (c1, a2) = f16_row_texel(row1t, cx, a1);
             let (c2, c3, a3) = if rows_same {
                 (c0, c1, a2)
+            } else if mid_same {
+                let (c3, a3) = f16_row_texel(row1b, cx, a2);
+                (c1, c3, a3)
             } else {
-                let (c2, a3) = f16_plain_texel_at(pixels, r0b + cx, last, a2);
-                let (c3, a4) = f16_plain_texel_at(pixels, r1b + cx, last, a3);
+                let (c2, a3) = f16_row_texel(row0b, cx, a2);
+                let (c3, a4) = f16_row_texel(row1b, cx, a3);
                 (c2, c3, a4)
             };
             max_bits = a3;
-            (c0, c1, c2, c3)
+            [c0, c1, c2, c3]
         }};
     }
-    macro_rules! get_col {
+    macro_rules! col_at {
         ($cx:expr) => {{
             let cx = $cx;
-            if cx == cached_x {
-                (cache0, cache1, cache2, cache3)
-            } else {
-                let c = decode_col!(cx);
+            if cx != cached_x {
+                cache = decode_col!(cx);
                 cached_x = cx;
-                cache0 = c.0;
-                cache1 = c.1;
-                cache2 = c.2;
-                cache3 = c.3;
-                c
             }
+            cache
         }};
     }
     for q in 0..4 {
@@ -573,17 +616,17 @@ pub(super) fn sample_f16_linear_plain_rows_4quads(
         if !x_pairs_uniform(x0, x1) {
             return false;
         }
-        let (xa_l, xb_l) = (tap_lane::<0>(x0), tap_lane::<0>(x1));
-        let (a0, a1, a2, a3) = get_col!(xa_l);
-        let (b0, b1, b2, b3) = get_col!(xb_l);
-        let p0 = blend_rgba_splat(a0, b0, a1, b1, splat_lane4(fx, 0), fy_top);
-        let p2 = blend_rgba_splat(a2, b2, a3, b3, splat_lane4(fx, 2), fy_bot);
-        let (xa_r, xb_r) = (tap_lane::<1>(x0), tap_lane::<1>(x1));
-        let (c0, c1, c2, c3) = get_col!(xa_r);
-        let (d0, d1, d2, d3) = get_col!(xb_r);
-        let p1 = blend_rgba_splat(c0, d0, c1, d1, splat_lane4(fx, 1), fy_top);
-        let p3 = blend_rgba_splat(c2, d2, c3, d3, splat_lane4(fx, 3), fy_bot);
-        write_quad_into(out, q, Lane4::transpose4([p0, p1, p2, p3]));
+        let xas = [tap_lane::<0>(x0), tap_lane::<1>(x0)];
+        let xbs = [tap_lane::<0>(x1), tap_lane::<1>(x1)];
+        let mut lanes = [Lane4::zero(); 4];
+        for px in 0..2 {
+            let a = col_at!(xas[px]);
+            let b = col_at!(xbs[px]);
+            lanes[px] = blend_rgba_splat(a[0], b[0], a[1], b[1], splat_lane4(fx, px), fy_top);
+            lanes[px + 2] =
+                blend_rgba_splat(a[2], b[2], a[3], b[3], splat_lane4(fx, px + 2), fy_bot);
+        }
+        write_quad_into(out, q, Lane4::transpose4(lanes));
     }
     f16_max_finite(max_bits)
 }
@@ -610,9 +653,12 @@ pub(super) fn sample_f16_linear_plain_vrs_row_4quads(
         return false;
     }
     let last = pixels.len() - 1;
+    let max_x = (x_bound.max(0) as usize).min(last);
+    let row_len = max_x + 1;
+    let max_row = last - max_x;
     let mut max_bits = i32x4_splat(0);
-    let mut r0 = 0usize;
-    let mut r1 = 0usize;
+    let mut row0: &[[u16; 4]] = &pixels[..0];
+    let mut row1 = row0;
     let mut same_row = false;
     let mut fy_splat = Lane4::zero();
     let mut prev_v_bits = 0i32;
@@ -628,8 +674,15 @@ pub(super) fn sample_f16_linear_plain_vrs_row_4quads(
             let Some((y0, y1, fy)) = f16_plain_axis_taps(vq, y_bound, y_repeat) else {
                 return false;
             };
-            r0 = tap_lane::<0>(y0) * w;
-            r1 = tap_lane::<0>(y1) * w;
+            let r0 = (tap_lane::<0>(y0) * w).min(max_row);
+            let r1 = (tap_lane::<0>(y1) * w).min(max_row);
+            let (Some(next0), Some(next1)) =
+                (pixels.get(r0..r0 + row_len), pixels.get(r1..r1 + row_len))
+            else {
+                return false;
+            };
+            row0 = next0;
+            row1 = next1;
             same_row = r0 == r1;
             fy_splat = splat_lane4(fy, 0);
             prev_v_bits = v_bits;
@@ -645,7 +698,7 @@ pub(super) fn sample_f16_linear_plain_vrs_row_4quads(
         if same_row {
             if same_col {
                 for l in 0..4 {
-                    let (c, a1) = f16_plain_texel_at(pixels, r0 + xa[l], last, max_bits);
+                    let (c, a1) = f16_row_texel(row0, xa[l], max_bits);
                     max_bits = a1;
                     let fx_l = Lane4::splat_f32(fxs[l]);
                     let top = c.add(c.sub(c).mul(fx_l));
@@ -653,8 +706,8 @@ pub(super) fn sample_f16_linear_plain_vrs_row_4quads(
                 }
             } else {
                 for l in 0..4 {
-                    let (c00, a1) = f16_plain_texel_at(pixels, r0 + xa[l], last, max_bits);
-                    let (c10, a2) = f16_plain_texel_at(pixels, r0 + xb[l], last, a1);
+                    let (c00, a1) = f16_row_texel(row0, xa[l], max_bits);
+                    let (c10, a2) = f16_row_texel(row0, xb[l], a1);
                     max_bits = a2;
                     let fx_l = Lane4::splat_f32(fxs[l]);
                     let top = c00.add(c10.sub(c00).mul(fx_l));
@@ -663,8 +716,8 @@ pub(super) fn sample_f16_linear_plain_vrs_row_4quads(
             }
         } else if same_col {
             for l in 0..4 {
-                let (c00, a1) = f16_plain_texel_at(pixels, r0 + xa[l], last, max_bits);
-                let (c01, a2) = f16_plain_texel_at(pixels, r1 + xa[l], last, a1);
+                let (c00, a1) = f16_row_texel(row0, xa[l], max_bits);
+                let (c01, a2) = f16_row_texel(row1, xa[l], a1);
                 max_bits = a2;
                 let fx_l = Lane4::splat_f32(fxs[l]);
                 let top = c00.add(c00.sub(c00).mul(fx_l));
@@ -673,12 +726,12 @@ pub(super) fn sample_f16_linear_plain_vrs_row_4quads(
             }
         } else {
             for l in 0..4 {
-                let (c00, a1) = f16_plain_texel_at(pixels, r0 + xa[l], last, max_bits);
-                let (c10, a2) = f16_plain_texel_at(pixels, r0 + xb[l], last, a1);
+                let (c00, a1) = f16_row_texel(row0, xa[l], max_bits);
+                let (c10, a2) = f16_row_texel(row0, xb[l], a1);
                 let fx_l = Lane4::splat_f32(fxs[l]);
                 let top = c00.add(c10.sub(c00).mul(fx_l));
-                let (c01, a3) = f16_plain_texel_at(pixels, r1 + xa[l], last, a2);
-                let (c11, a4) = f16_plain_texel_at(pixels, r1 + xb[l], last, a3);
+                let (c01, a3) = f16_row_texel(row1, xa[l], a2);
+                let (c11, a4) = f16_row_texel(row1, xb[l], a3);
                 max_bits = a4;
                 let bot = c01.add(c11.sub(c01).mul(fx_l));
                 lanes[l] = top.add(bot.sub(top).mul(fy_splat));
