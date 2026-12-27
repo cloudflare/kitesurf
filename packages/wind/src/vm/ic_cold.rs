@@ -14,15 +14,8 @@ use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
-<<<<<<< HEAD
-use super::ic::{
-    Entered, Found, NO_HOLDER, answered_by_kind, describe, find, may_add, may_have_accessor, watch,
-};
-use super::call::{call_getter, enter_getter, enter_setter};
-=======
 use super::ic::{Entered, Found, NO_HOLDER, describe, find, may_add, may_have_accessor, watch};
-use super::call::{call_getter, enter_get, enter_get_direct, enter_getter, enter_set, enter_setter};
->>>>>>> bpereira/wind-shard3-heap-ic
+use super::call::{call_getter, enter_getter, enter_setter};
 use super::call_cold::is_private_atom;
 use super::frame::METHOD_GET_DST;
 use super::private_ops::{self, PrivateSite};

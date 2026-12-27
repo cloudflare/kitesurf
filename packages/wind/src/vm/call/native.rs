@@ -412,24 +412,7 @@ fn number(value: f64) -> Value {
     }
 }
 
-<<<<<<< HEAD
-=======
-mod data_view;
-mod date_string;
-mod typed_array;
-mod hot;
-mod marks;
-mod parse;
-mod text_methods;
-mod to_string;
-pub(crate) use date_string::{native_getter_magic, raise_regexp_error, run_fast_getter};
-pub(crate) use marks::mark_shortcuts;
-pub(super) use hot::{HotOutcome, run_hot, run_leaf, run_map, run_rest};
-#[cfg(test)]
-use marks::MARKS;
-
 #[inline(always)]
->>>>>>> bpereira/wind-shard3-heap-ic
 fn object_payload_of(vm: &Vm, this: Value, kind: ObjectKind) -> Option<(ObjectId, u32)> {
     let id = this.as_object()?;
     let (found, payload) = vm.heap.kind_payload_of(id);
@@ -449,7 +432,7 @@ mod marks;
 mod parse;
 mod text_methods;
 mod to_string;
-pub(crate) use date_string::{fast_getter_kind, raise_regexp_error, run_fast_getter};
+pub(crate) use date_string::{native_getter_magic, raise_regexp_error, run_fast_getter};
 pub(crate) use marks::mark_shortcuts;
 pub(super) use hot::{HotOutcome, run_hot, run_leaf, run_map};
 #[cfg(test)]

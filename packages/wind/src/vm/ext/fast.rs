@@ -32,7 +32,6 @@ pub(super) fn fast_step(
     op: ExtOp,
     args: ExtArgs,
     word: u32,
-<<<<<<< HEAD:packages/wind/src/vm/ext/fast.rs
     instr_pc: u32,
     base: usize,
 ) -> Option<i32> {
@@ -45,96 +44,7 @@ pub(super) fn fast_step(
         }
         ExtOp::ForInStart => iter::for_in_start_fast(vm, pin, decode_bx(word) as u8, payload as u8)
             .then_some(STEP_TWO.get()),
-        ExtOp::In => {
-            if pin.reg(usize::from(payload as u8)).is_symbol() {
-                ic_cold::in_symbol_in_loop(vm, pin, word, payload).map(NonZeroI32::get)
-            } else {
-                keyed::in_op_in_loop(vm, pin, word, payload).map(NonZeroI32::get)
-            }
-=======
-    payload: u32,
-    ipc: *const u32,
-) -> Option<NonZeroI32> {
-    let op = decode_a(word);
-    if op == ExtOp::ForInNext as u8 {
-        let arg0 = decode_bx(word);
-        return iter::for_in_next_fast(vm, pin, arg0 as u8, (arg0 >> 8) as u8, payload);
-    }
-    if op == ExtOp::ForInStart as u8 {
-        return iter::for_in_start_fast(vm, pin, decode_bx(word) as u8, payload as u8)
-            .then_some(STEP_TWO);
-    }
-    if op == ExtOp::In as u8 {
-        return super::keyed::in_op_in_loop(vm, pin, word, payload);
-    }
-    if op == ExtOp::DeleteElem as u8 {
-        return delete_elem_in_loop(vm, pin, word, payload);
-    }
-    if op == ExtOp::IterStepPair as u8 {
-        return Some(iter::builtin::step_pair_fast(vm, pin, word, payload));
-    }
-    if op == ExtOp::UnpackArray as u8 {
-        return iter::builtin::unpack_array_fast(vm, pin, word, payload);
-    }
-    if op == ExtOp::IterOpen as u8 {
-        return iter::builtin::open_array_fast(vm, pin, word, payload);
-    }
-    if op == ExtOp::IterSkipClose as u8 {
-        return iter::builtin::skip_close_array_fast(vm, pin, word, payload);
-    }
-    if op == ExtOp::NewArray as u8 {
-        return Some(new_array_in_loop(vm, pin, word, payload));
-    }
-    if op == ExtOp::CopyDataProps as u8 {
-        return copy_data_props_in_loop(vm, pin, word, payload).then_some(STEP_TWO);
-    }
-    if op == ExtOp::GetSuperProp as u8 {
-        return get_super_prop_in_loop(vm, pin, word, payload);
-    }
-    let base = vm.top_reg_base();
-    if op == ExtOp::AppendLocal as u8 {
-        return append_local_in_loop(vm, base, decode_bx(word) as u8, payload as u8);
-    }
-    if op == ExtOp::SealTail as u8 {
-        vm.heap.strings.seal_tail();
-        return Some(STEP_TWO);
-    }
-    if op == ExtOp::NewConstArray as u8 {
-        return new_const_array_in_loop(vm, pin, base, word, payload);
-    }
-    if op == ExtOp::AsyncIterOpen as u8 {
-        return Some(iter::builtin::open_async_iter_fast(vm, base, word, payload));
-    }
-    if op == ExtOp::NewClosure as u8 {
-        return upvalue::new_closure_in_loop(vm, pin, base, word, payload).then_some(STEP_TWO);
-    }
-    if op == ExtOp::CloseUpvals as u8 {
-        upvalue::close_scope_upvalues(vm, base as u32, decode_bx(word) as u8, payload);
-        return Some(STEP_TWO);
-    }
-    if op == ExtOp::NewRegExp as u8 {
-        return new_regexp_in_loop(vm, base, word, payload).then_some(STEP_TWO);
-    }
-    if op == ExtOp::RestParams as u8 {
-        return rest_in_loop(vm, word, payload).then_some(STEP_TWO);
-    }
-    if op == ExtOp::BitNot as u8 {
-        let value = vm
-            .regs
-            .get(base + usize::from(payload as u8))
-            .copied()
-            .unwrap_or(Value::UNDEFINED);
-        let int = if value.is_i32() {
-            value.as_i32_unchecked()
-        } else if value.is_f64() {
-            crate::builtins::number_ops::to_int32(value.as_f64_unchecked())
-        } else {
-            return None;
-        };
-        if let Some(slot) = vm.regs.get_mut(base + usize::from(decode_bx(word) as u8)) {
-            *slot = Value::from_i32(!int);
->>>>>>> bpereira/wind-shard3-heap-ic:packages/wind/src/vm/loop_ops.rs
-        }
+        ExtOp::In => keyed::in_op_in_loop(vm, pin, word, payload).map(NonZeroI32::get),
         ExtOp::DeleteElem => delete_elem_in_loop(vm, pin, word, payload).map(NonZeroI32::get),
         ExtOp::IterStepPair => Some(iter::builtin::step_pair_fast(vm, pin, word, payload).get()),
         ExtOp::UnpackArray => {
@@ -596,11 +506,7 @@ fn new_regexp_in_loop(vm: &mut Vm, base: usize, word: u32, payload: u32) -> bool
         let (Some(input), Some(template)) = (recv.as_string(), repl.as_string()) else {
             return false;
         };
-<<<<<<< HEAD:packages/wind/src/vm/loop_ops.rs
         if vm.intrinsics.string_replace != callee.as_object() {
-=======
-        if !crate::vm::call::is_string_replace(vm, callee) {
->>>>>>> bpereira/wind-shard2-opcodes-iter:packages/wind/src/vm/ext/fast.rs
             return false;
         }
         let result = crate::builtins::regexp::replace_literal_direct(
