@@ -491,4 +491,47 @@ mod tests {
             assert!(grown < 50_000, "allocated {grown} bytes for 5000 steps");
         }
     }
+
+    #[test]
+    fn spread_multi_js_iterators_keep_fresh_values_across_gc() {
+        let script = r#"
+(() => {
+  const first = {
+    [Symbol.iterator]() {
+      let i = 0;
+      return {
+        next() {
+          if (i >= 4) return { value: undefined, done: true };
+          const n = i++;
+          return { value: n % 2 === 0 ? "s:" + n : { tag: "o:" + n }, done: false };
+        },
+      };
+    },
+  };
+  const second = {
+    [Symbol.iterator]() {
+      let i = 0;
+      return {
+        next() {
+          if (i >= 4) return { value: undefined, done: true };
+          const junk = { a: "alloc:" + i, b: [i, i + 1] };
+          return { value: junk.a + ":" + i++, done: false };
+        },
+      };
+    },
+  };
+  const list = [...first, ...second];
+  const fmt = (x) => (typeof x === "object" ? x.tag : x);
+  return (
+    list.map(fmt).join(",")
+    + "|"
+    + ((...args) => args.map(fmt).join(","))(...first, ...second)
+  );
+})()
+"#;
+        assert_eq!(
+            crate::eval_fresh(script).expect("multi spread"),
+            "s:0,o:1,s:2,o:3,alloc:0:0,alloc:1:1,alloc:2:2,alloc:3:3|s:0,o:1,s:2,o:3,alloc:0:0,alloc:1:1,alloc:2:2,alloc:3:3"
+        );
+    }
 }

@@ -73,10 +73,11 @@ pub(super) fn array_from(
                 vm.root_temp(next);
                 let mut out = Vec::new();
                 if crate::vm::collect_js_iterator(vm, host, iterator, next, &mut out)? {
-                    return Ok(crate::vm::new_array(
-                        vm,
-                        array_ops::kind_from_values_owned(out),
-                    ));
+                    let kind = array_ops::kind_from_values_owned(out);
+                    // `new_array` allocates the array after its elements, so values in `kind`
+                    // must stay rooted here even if `collect_js_iterator` popped its roots.
+                    root_kind_values(vm, &kind);
+                    return Ok(crate::vm::new_array(vm, kind));
                 }
                 let target = array_with_len(vm, 0)?;
                 vm.root_temp(target);
@@ -876,6 +877,57 @@ mod tests {
         [iter, nonCallable, thrown].join("|")
         "#,
             "10,21|TypeError|RangeError:stop",
+        );
+    }
+
+    #[test]
+    fn array_from_js_iterator_keeps_fresh_values_across_gc() {
+        check(
+            r#"
+        const multi = {
+            [Symbol.iterator]() {
+                let i = 0;
+                return {
+                    next() {
+                        if (i >= 4) return { value: undefined, done: true };
+                        const v = "item:" + i++;
+                        return { value: v, done: false };
+                    },
+                };
+            },
+        };
+        const single = {
+            [Symbol.iterator]() {
+                let done = false;
+                return {
+                    next() {
+                        if (done) return { value: undefined, done: true };
+                        done = true;
+                        const n = 1 + 2;
+                        return { value: "only:" + n, done: false };
+                    },
+                };
+            },
+        };
+        const objs = {
+            [Symbol.iterator]() {
+                let i = 0;
+                return {
+                    next() {
+                        if (i >= 4) return { value: undefined, done: true };
+                        const o = { tag: "obj:" + i++ };
+                        return { value: o, done: false };
+                    },
+                };
+            },
+        };
+        [
+            Array.from(multi).join(","),
+            Array.from(single).join(","),
+            Array.from(objs).map((o) => o.tag).join(","),
+        ].join("|")
+        "#,
+            "item:0,item:1,item:2,item:3|only:3|obj:0,obj:1,obj:2,obj:3",
         );
     }
 }
