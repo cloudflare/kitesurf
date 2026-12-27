@@ -280,9 +280,17 @@ impl<'a> BoundSamplers<'a> {
     /// integer textures, or array/3D samplers whose implicit LOD reads lane spacing (the
     /// coarse-VRS 2-pixel bias is only plumbed through the 2D and cube entry points).
     pub fn has_vrs_incompatible_sampler(&self) -> bool {
+        self.has_vrs_incompatible_sampler_with(false)
+    }
+
+    /// Variant of [`Self::has_vrs_incompatible_sampler`] that accepts `NEAREST` filters when
+    /// `allow_nearest` is set; compare modes, integer textures and array/3D LOD samplers still
+    /// reject.
+    pub fn has_vrs_incompatible_sampler_with(&self, allow_nearest: bool) -> bool {
         self.units.iter().flatten().any(|(tex, state)| {
-            state.min_filter == FilterMode::Nearest
-                || state.mag_filter == FilterMode::Nearest
+            (!allow_nearest
+                && (state.min_filter == FilterMode::Nearest
+                    || state.mag_filter == FilterMode::Nearest))
                 || state.compare_mode != 0
                 || tex
                     .level_format(0, state.base_level)
@@ -839,6 +847,10 @@ impl TextureSampler for CoarseLodSampler<'_> {
         self.inner.has_vrs_incompatible_sampler()
     }
 
+    fn has_vrs_incompatible_sampler_allowing_nearest(&self) -> bool {
+        self.inner.has_vrs_incompatible_sampler_allowing_nearest()
+    }
+
     fn fast_2d_unit(&self, sampler: u8) -> Option<Fast2DUnit<'_>> {
         self.inner.fast_2d_unit(sampler)
     }
@@ -1110,6 +1122,10 @@ impl TextureSampler for Grad2DLodSampler<'_> {
 
     fn has_vrs_incompatible_sampler(&self) -> bool {
         self.inner.has_vrs_incompatible_sampler()
+    }
+
+    fn has_vrs_incompatible_sampler_allowing_nearest(&self) -> bool {
+        self.inner.has_vrs_incompatible_sampler_allowing_nearest()
     }
 
     fn fast_2d_unit(&self, sampler: u8) -> Option<Fast2DUnit<'_>> {

@@ -857,9 +857,9 @@ pub(super) fn expand565_b(v: u16) -> u8 {
     (b << 3) | (b >> 2)
 }
 
-/// True when a tangent-space normal map's blue channel dominates: at least 92% of sampled
-/// pixels have `b >= 128` and the mean blue is at least 195. Packing one to RGB565 would
-/// colour the dimple rims, so the caller keeps it lossless instead.
+/// True when a tangent-space normal map's blue channel dominates and its vectors stay on the
+/// unit hemisphere: at least 92% of samples have `b >= 128`, mean blue is at least 195, and most
+/// stay near unit length. RGB565 would colour dimple rims, so the caller keeps it lossless.
 pub(super) fn is_likely_normal_map(rgba: &[u8]) -> bool {
     normal_map_stats(rgba.chunks_exact(4).map(|px| (px[0], px[1], px[2])))
 }
@@ -869,10 +869,23 @@ pub(super) fn is_likely_normal_map_rgb8(rgb: &[u8]) -> bool {
     normal_map_stats(rgb.chunks_exact(3).map(|px| (px[0], px[1], px[2])))
 }
 
-/// Shared blue-dominance test over every 16th pixel, so a 4K normal map is cheap to judge.
+/// True when `(r, g, b)` decodes to a tangent-space normal near the unit hemisphere and a
+/// bright blue channel has small red/green tilt, unlike white clouds or saturated sky blue.
+fn normal_pixel_like(r: u8, g: u8, b: u8) -> bool {
+    if b >= 240 && (r.abs_diff(128) > 64 || g.abs_diff(128) > 64) {
+        return false;
+    }
+    let nx = (f32::from(r) - 127.5) / 127.5;
+    let ny = (f32::from(g) - 127.5) / 127.5;
+    let nz = (f32::from(b) - 127.5) / 127.5;
+    nx * nx + ny * ny + nz * nz <= 1.35
+}
+
+/// Shared normal-map test over every 16th pixel, so a 4K map is cheap to judge.
 pub(super) fn normal_map_stats(pixels: impl Iterator<Item = (u8, u8, u8)>) -> bool {
     let (mut sampled, mut blue_high, mut blue_sum) = (0usize, 0usize, 0u64);
-    for (i, (_, _, b)) in pixels.enumerate() {
+    let (mut normal_like, mut r_sum, mut g_sum) = (0usize, 0u64, 0u64);
+    for (i, (r, g, b)) in pixels.enumerate() {
         if i % 16 != 0 {
             continue;
         }
@@ -881,13 +894,23 @@ pub(super) fn normal_map_stats(pixels: impl Iterator<Item = (u8, u8, u8)>) -> bo
             blue_high += 1;
         }
         blue_sum += u64::from(b);
+        r_sum += u64::from(r);
+        g_sum += u64::from(g);
+        if normal_pixel_like(r, g, b) {
+            normal_like += 1;
+        }
     }
     if sampled == 0 {
         return false;
     }
+    let count = sampled as u64;
     let high_ratio = blue_high * 100 >= sampled * 92;
-    let mean_blue = blue_sum / sampled as u64;
-    high_ratio && mean_blue >= 195
+    let mean_blue = blue_sum / count;
+    let mean_r = r_sum / count;
+    let mean_g = g_sum / count;
+    let centered = mean_r.abs_diff(128) <= 32 && mean_g.abs_diff(128) <= 32;
+    let unit_ratio = normal_like * 100 >= sampled * 75;
+    high_ratio && mean_blue >= 195 && centered && unit_ratio
 }
 
 /// Encodes one top-down RGBA plane into an existing bottom-up F16 level in place.
@@ -1466,5 +1489,87 @@ mod f16_masked_tests {
                 assert_eq!(got, want, "channels={} w={}", channels, w);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod normal_map_tests {
+    use super::*;
+
+    fn rgb_from_pattern(size: usize, f: impl Fn(usize, usize) -> (u8, u8, u8)) -> Vec<u8> {
+        let mut out = Vec::with_capacity(size * size * 3 + 1);
+        for y in 0..size {
+            for x in 0..size {
+                let (r, g, b) = f(x, y);
+                out.extend_from_slice(&[r, g, b]);
+            }
+        }
+        out.push(0);
+        out
+    }
+
+    fn unit_normal(dx: f32, dy: f32) -> (u8, u8, u8) {
+        let nx = dx / 127.5;
+        let ny = dy / 127.5;
+        let nz = (1.0 - nx * nx - ny * ny).sqrt();
+        (
+            (127.5 + nx * 127.5).round() as u8,
+            (127.5 + ny * 127.5).round() as u8,
+            (127.5 + nz * 127.5).round() as u8,
+        )
+    }
+
+    #[test]
+    fn sky_and_cloud_diffuse_is_not_a_normal_map() {
+        let rgb = rgb_from_pattern(256, |x, y| {
+            if (x / 32 + y / 32) % 2 == 0 {
+                (255, 255, 255)
+            } else {
+                (135, 206, 255)
+            }
+        });
+        assert!(!is_likely_normal_map_rgb8(&rgb));
+        let level = MipLevel::new(256, 256, 1, TexFormat::Rgb8, TexelData::Rgb8(rgb));
+        let packed = pack_rgb565_level(&level).expect("clouds pack to RGB565");
+        assert_eq!(packed.len(), 256 * 256);
+    }
+
+    #[test]
+    fn solid_white_is_not_a_normal_map() {
+        let white = vec![255u8; 64 * 64 * 3 + 1];
+        assert!(!is_likely_normal_map_rgb8(&white));
+        let rgba = vec![255u8; 64 * 64 * 4];
+        assert!(!is_likely_normal_map(&rgba));
+        let level = MipLevel::new(64, 64, 1, TexFormat::Rgb8, TexelData::Rgb8(white));
+        assert!(pack_rgb565_level(&level).is_some());
+    }
+
+    #[test]
+    fn tangent_space_unit_normals_are_normal_maps() {
+        let tilt = [
+            (0.0f32, 0.0f32),
+            (-40.0, 0.0),
+            (40.0, 0.0),
+            (0.0, -40.0),
+            (0.0, 40.0),
+            (-60.0, -60.0),
+            (60.0, 60.0),
+            (-60.0, 60.0),
+            (60.0, -60.0),
+        ];
+        let rgb = rgb_from_pattern(256, |x, y| {
+            let (dx, dy) = tilt[(x + y * 3) % tilt.len()];
+            unit_normal(dx, dy)
+        });
+        assert!(is_likely_normal_map_rgb8(&rgb));
+        let rgba: Vec<u8> = rgb
+            .chunks_exact(3)
+            .flat_map(|px| [px[0], px[1], px[2], 255])
+            .collect();
+        assert!(is_likely_normal_map(&rgba));
+        let level = MipLevel::new(256, 256, 1, TexFormat::Rgb8, TexelData::Rgb8(rgb));
+        assert!(pack_rgb565_level(&level).is_none());
+        let flat = [128u8, 128, 255].repeat(64 * 64);
+        assert!(is_likely_normal_map_rgb8(&flat));
     }
 }

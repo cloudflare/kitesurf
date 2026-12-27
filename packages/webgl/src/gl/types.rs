@@ -426,6 +426,9 @@ pub struct GlQuality {
     /// 2x2 variable-rate shading on safe draws only: no discard, derivatives, `gl_FragCoord`,
     /// `gl_FragDepth`, texture sampling, or non-RGBA8 target. Coverage and depth stay native.
     pub vrs_2x2: bool,
+    /// Allow 2x2 VRS on `NEAREST`-filtered samplers for large `>= 512x512` targets, where
+    /// shading each quad centre approximates its four covered pixels.
+    pub vrs_nearest: bool,
     /// Pack opaque diffuse (non-normal-map) levels with at least `pack_min_texels` texels
     /// as RGB565 (2 B/px).
     pub rgb565_diffuse: bool,
@@ -446,6 +449,7 @@ impl GlQuality {
         Self {
             bilinear_mipmaps: false,
             vrs_2x2: false,
+            vrs_nearest: false,
             rgb565_diffuse: false,
             pack_min_texels: PACK_MIN_TEXELS,
             pressure_downscale_bytes: 0,
@@ -458,6 +462,7 @@ impl GlQuality {
         Self {
             bilinear_mipmaps: false,
             vrs_2x2: true,
+            vrs_nearest: false,
             rgb565_diffuse: true,
             pack_min_texels: PACK_MIN_TEXELS,
             pressure_downscale_bytes: 48 * 1024 * 1024,

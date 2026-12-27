@@ -251,6 +251,10 @@ impl TextureSampler for BoundSamplers<'_> {
         BoundSamplers::has_vrs_incompatible_sampler(self)
     }
 
+    fn has_vrs_incompatible_sampler_allowing_nearest(&self) -> bool {
+        BoundSamplers::has_vrs_incompatible_sampler_with(self, true)
+    }
+
     #[inline(always)]
     fn sample_2d_16(
         &self,
@@ -1298,5 +1302,51 @@ mod tests {
                 assert_eq!(base.max_level, 0);
             }
         }
+    }
+
+    /// `vrs_nearest` accepts `NEAREST` filters while compare and integer units still reject.
+    #[test]
+    fn vrs_nearest_allowance_keeps_compare_and_integer_samplers_rejected() {
+        let mut bound = BoundSamplers::new();
+        let mut tex = Texture::new(TextureTarget::Tex2D);
+        tex.upload_2d(
+            0,
+            0,
+            2,
+            2,
+            TexFormat::Rgba8,
+            TexDataType::UnsignedByte,
+            Some(&[10u8; 16]),
+            UnpackParams::default(),
+        )
+        .expect("rgba8 upload");
+        let linear = SamplerState {
+            min_filter: FilterMode::Linear,
+            mag_filter: FilterMode::Linear,
+            wrap_s: WrapMode::ClampToEdge,
+            wrap_t: WrapMode::ClampToEdge,
+            ..SamplerState::default()
+        };
+        let nearest = SamplerState {
+            min_filter: FilterMode::Nearest,
+            mag_filter: FilterMode::Nearest,
+            ..linear
+        };
+        assert!(bound.bind(0, &tex, nearest));
+        assert!(bound.has_vrs_incompatible_sampler());
+        assert!(
+            !bound.has_vrs_incompatible_sampler_with(true),
+            "NEAREST filters are allowed when vrs_nearest is on"
+        );
+        let compare = SamplerState {
+            compare_mode: 1,
+            ..nearest
+        };
+        assert!(bound.bind(0, &tex, compare));
+        assert!(bound.has_vrs_incompatible_sampler_with(true));
+        let mut integer = Texture::new(TextureTarget::Tex2D);
+        integer.upload_integer_2d(0, 0, 2, 2, TexFormat::R8I, &[1.0; 4]);
+        assert!(bound.bind(0, &integer, nearest));
+        assert!(bound.has_vrs_incompatible_sampler_with(true));
     }
 }

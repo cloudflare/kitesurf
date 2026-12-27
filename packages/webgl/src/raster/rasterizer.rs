@@ -151,6 +151,7 @@ impl Rasterizer {
             line_batching: true,
             max_point_line_quads: MAX_POINT_LINE_QUADS_PER_DRAW,
             vrs_2x2: false,
+            vrs_nearest: false,
             #[cfg(test)]
             store_rows_written: 0,
             #[cfg(test)]
@@ -345,6 +346,7 @@ type RasterNewFn = for<'a> fn(
     &'a mut HizState,
     &'a mut VrsConsts,
     &'a mut Rect,
+    bool,
 ) -> Raster<'a>;
 
 #[allow(clippy::too_many_arguments)]
@@ -360,8 +362,9 @@ fn raster_new_cached<'a>(
     hiz: &'a mut HizState,
     consts: &'a mut VrsConsts,
     tile: &'a mut Rect,
+    vrs_nearest: bool,
 ) -> Raster<'a> {
-    Raster::new(
+    Raster::new_allowing_nearest(
         ctx,
         tris,
         vary,
@@ -373,6 +376,7 @@ fn raster_new_cached<'a>(
         hiz,
         consts,
         tile,
+        vrs_nearest,
     )
 }
 
@@ -389,8 +393,9 @@ fn raster_new_uncached<'a>(
     hiz: &'a mut HizState,
     consts: &'a mut VrsConsts,
     tile: &'a mut Rect,
+    vrs_nearest: bool,
 ) -> Raster<'a> {
-    Raster::new(
+    Raster::new_allowing_nearest(
         ctx,
         tris,
         vary,
@@ -402,6 +407,7 @@ fn raster_new_uncached<'a>(
         hiz,
         consts,
         tile,
+        vrs_nearest,
     )
 }
 
@@ -467,6 +473,11 @@ impl Rasterizer {
     /// the quad's covered pixels, while coverage and early-Z stay at native resolution.
     pub fn set_vrs_2x2(&mut self, enabled: bool) {
         self.vrs_2x2 = enabled;
+    }
+
+    /// Allows 2x2 VRS on `NEAREST`-filtered samplers; the caller gates target size.
+    pub fn set_vrs_nearest(&mut self, enabled: bool) {
+        self.vrs_nearest = enabled;
     }
 
     /// True when the last `draw_primitives` call was rejected for exceeding the cap.
@@ -874,6 +885,7 @@ impl Rasterizer {
                     &mut self.hiz,
                     &mut self.vrs_consts,
                     &mut self.tile,
+                    self.vrs_nearest,
                 );
             }
             PrimitiveMode::Triangles
@@ -1020,6 +1032,7 @@ impl Rasterizer {
                     &mut self.hiz,
                     &mut self.vrs_consts,
                     &mut self.tile,
+                    self.vrs_nearest,
                 );
             }
         }

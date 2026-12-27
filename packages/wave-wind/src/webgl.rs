@@ -536,6 +536,8 @@ fn create_gl_context(
     quality.pressure_downscale_bytes = 16 * 1024 * 1024;
     // Pack 256x256+ opaque diffuse levels as RGB565 (2 B/px), halving their Wasm RAM.
     quality.pack_min_texels = 65_536;
+    // Allow 2x2 VRS on GL_NEAREST textures on large targets (Minecraft-style scenes).
+    quality.vrs_nearest = true;
     ctx.set_quality(quality);
     ctx.set_antialias(parsed.antialias);
     let node_raw = node.raw();

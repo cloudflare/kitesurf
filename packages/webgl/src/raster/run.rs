@@ -455,6 +455,7 @@ fn vrs_coarse_wide(min: [i32; 2], max: [i32; 2], tile: Rect) -> bool {
 }
 
 impl<'a> Raster<'a> {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         ctx: &'a mut DrawCtx<'a>,
@@ -468,6 +469,38 @@ impl<'a> Raster<'a> {
         hiz: &'a mut HizState,
         consts: &'a mut VrsConsts,
         tile: &'a mut Rect,
+    ) -> Self {
+        Self::new_allowing_nearest(
+            ctx,
+            tris,
+            vary,
+            batch,
+            target,
+            cache,
+            vm,
+            native_kernel,
+            hiz,
+            consts,
+            tile,
+            false,
+        )
+    }
+
+    /// Shared body of [`Self::new`]; `vrs_nearest` allows VRS on `NEAREST` samplers.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_allowing_nearest(
+        ctx: &'a mut DrawCtx<'a>,
+        tris: &'a [PreparedTri],
+        vary: &'a [f32],
+        batch: &'a mut Batch,
+        target: &'a mut RenderTarget,
+        cache: Option<&'a mut TileCache>,
+        vm: &'a mut ShaderVm,
+        native_kernel: Option<&'a NativeFragKernel>,
+        hiz: &'a mut HizState,
+        consts: &'a mut VrsConsts,
+        tile: &'a mut Rect,
+        vrs_nearest: bool,
     ) -> Self {
         // Hot flushes assume each float plane is uniquely owned for the duration of the draw.
         for plane in target.colors.iter_mut().flatten() {
@@ -604,13 +637,18 @@ impl<'a> Raster<'a> {
         // 2x2 VRS covers the opaque, untested-opaque, and fast-blend tile paths whose flush
         // writes packed bytes. A quad-centre sample cannot reproduce discard, `gl_FragCoord`,
         // `gl_FragDepth`, explicit derivatives, or samplers needing exact texels or compare.
+        let sampler_incompatible = if vrs_nearest {
+            ctx.samplers.has_vrs_incompatible_sampler_allowing_nearest()
+        } else {
+            ctx.samplers.has_vrs_incompatible_sampler()
+        };
         let vrs = ctx.vrs_2x2
             && ctx.color_outputs <= 1
             && ctx.writes_color
             && ctx.fast_color.is_none()
             && ctx.builtin_mask & FRAG_COORD_MASK == 0
             && !ctx.program.fs.uses_explicit_derivatives()
-            && !ctx.samplers.has_vrs_incompatible_sampler()
+            && !sampler_incompatible
             && fragment_vrs_eligible(ctx.program)
             && ((cache.is_some()
                 && !ctx.uses_discard

@@ -14,7 +14,7 @@ use crate::raster::fast_kernels::{
     K_DISCARD_CMP, K_DISCARD_IF, K_DIV, K_DOT3, K_DOT3_MAX, K_LOAD, K_MAX, K_MIN, K_MOV, K_MUL,
     K_MULADD, K_NEG, K_NORM3, K_NORM3_BIN, K_POW, K_RSQRT, K_SAMPLE2D, K_SAMPLE2D_MADD,
     K_SAMPLE2D_MULS, K_SELECT, K_SQRT, K_SUB, K_VADD, K_VFMADD, K_VFMADDS, K_VMUL, K_VMULS, K_VSUB,
-    MAX_TAPE_CONSTS, MAX_TEMPS, SRC_INPUT, SRC_UNIFORM,
+    MAX_TAPE_CONSTS, MAX_TEMPS, SRC_CONST, SRC_INPUT, SRC_UNIFORM,
 };
 use crate::shader::gale::{
     build_id, program_digest, EmittedShaderModule, COMPILED_SHADER_ABI_VERSION, CTX_OFF_ACTIVE_PTR,
@@ -190,21 +190,101 @@ fn cmp_simd(code: u8) -> u32 {
     }
 }
 
+/// Number of temporary lanes `op` writes, matching the tape compiler's lane table.
+fn written_lanes(op: &MicroOp) -> usize {
+    let kind = op.kind();
+    let width = usize::from((kind >> 5) & 3) + 1;
+    let fused = kind & 0x80 != 0;
+    match kind & 0x1f {
+        K_DISCARD_IF | K_DISCARD_CMP => 0,
+        K_DOT3 => 1,
+        K_DOT3_MAX if !fused => 1,
+        K_NORM3 | K_NORM3_BIN => 3,
+        K_SAMPLE2D => 4,
+        _ => width,
+    }
+}
+
+/// Returns the compile-time value of operand `src`: a literal slot or a tracked temp.
+fn operand_const(tape: &MicroTape, const_regs: &[Option<f32>; MAX_TEMPS], src: u8) -> Option<f32> {
+    if src < 64 {
+        return const_regs[usize::from(src) & (MAX_TEMPS - 1)];
+    }
+    if src >> 6 != SRC_CONST {
+        return None;
+    }
+    Some(tape.consts()[usize::from(src) & (MAX_TAPE_CONSTS - 1)])
+}
+
+/// Returns `src`'s positive finite constant base when `pow(c, y)` can use `exp2`.
+fn const_pow_base(tape: &MicroTape, const_regs: &[Option<f32>; MAX_TEMPS], src: u8) -> Option<f32> {
+    let base = operand_const(tape, const_regs, src)?;
+    (base.is_finite() && base > 0.0).then_some(base)
+}
+
+/// Tracks per-temp constants across one op: constant `K_LOAD` runs write constants,
+/// `K_MOV` copies one, and every other write clears its lanes.
+fn track_const_regs(tape: &MicroTape, const_regs: &mut [Option<f32>; MAX_TEMPS], op: &MicroOp) {
+    let kind = op.kind();
+    let lanes = written_lanes(op);
+    if lanes == 0 {
+        return;
+    }
+    let dst = usize::from(op.dst()) & (MAX_TEMPS - 1);
+    if kind & 0x1f == K_MOV {
+        let value = operand_const(tape, const_regs, op.a());
+        const_regs[dst] = value;
+        for k in 1..lanes {
+            const_regs[(dst + k) & (MAX_TEMPS - 1)] = None;
+        }
+        return;
+    }
+    for k in 0..lanes {
+        const_regs[(dst + k) & (MAX_TEMPS - 1)] = None;
+    }
+    if kind & 0x1f == K_LOAD && op.a() >> 6 == SRC_CONST {
+        let base = (usize::from(op.a()) & 63) | (usize::from(op.c()) << 6);
+        for k in 0..lanes {
+            let idx = (dst + k) & (MAX_TEMPS - 1);
+            const_regs[idx] = Some(tape.consts()[(base + k) & (MAX_TAPE_CONSTS - 1)]);
+        }
+    }
+}
+
+/// Returns whether the tape needs `pow_v128` and `exp2_v128` for its unfused `K_POW` ops.
+fn pow_helper_needs(tape: &MicroTape) -> (bool, bool) {
+    let mut const_regs = [None; MAX_TEMPS];
+    let (mut pow_used, mut exp2_used) = (false, false);
+    for op in tape.ops() {
+        let kind = op.kind();
+        if kind & 0x1f == K_POW && kind & 0x80 == 0 {
+            if const_pow_base(tape, &const_regs, op.a()).is_some() {
+                exp2_used = true;
+            } else {
+                pow_used = true;
+            }
+        }
+        track_const_regs(tape, &mut const_regs, op);
+    }
+    (pow_used, exp2_used)
+}
+
 /// Host import and internal helper function indices; `None` when unused.
 #[derive(Clone, Copy)]
 struct HostFns {
     sample2d: Option<u32>,
     sample_cube: Option<u32>,
     pow_v128: Option<u32>,
+    exp2_v128: Option<u32>,
     sample2d_pot: Option<u32>,
     sample_cube_quad: Option<u32>,
 }
 
 impl HostFns {
     /// Assigns import indices in the fixed order `sample2d`, `sample_cube`, then the defined
-    /// `shade_batch` and internal helpers `pow_v128`, `sample2d_pot_quad`, `sample_cube_quad`.
+    /// `shade_batch` and helpers `pow_v128`, `exp2_v128`, `sample2d_pot_quad`, `sample_cube_quad`.
     fn for_tape(tape: &MicroTape) -> Self {
-        let (mut sample2d_used, mut sample_cube_used, mut pow_used) = (false, false, false);
+        let (mut sample2d_used, mut sample_cube_used) = (false, false);
         for op in tape.ops() {
             let kind = op.kind();
             let bare = kind & 0x9f;
@@ -212,19 +292,21 @@ impl HostFns {
                 bare == K_SAMPLE2D || bare == K_SAMPLE2D_MULS || bare == K_SAMPLE2D_MADD;
             sample_cube_used |=
                 kind & 0x1f == K_DOT3_MAX && kind & 0x80 != 0 && op.c() == EXT_SAMPLE_CUBE;
-            pow_used |= kind & 0x1f == K_POW && kind & 0x80 == 0;
         }
+        let (pow_used, exp2_used) = pow_helper_needs(tape);
         let mut next = 0u32;
         let sample2d = Self::assign(sample2d_used, &mut next);
         let sample_cube = Self::assign(sample_cube_used, &mut next);
         next += 1;
         let pow_v128 = Self::assign(pow_used, &mut next);
+        let exp2_v128 = Self::assign(exp2_used, &mut next);
         let sample2d_pot = Self::assign(sample2d.is_some(), &mut next);
         let sample_cube_quad = Self::assign(sample_cube.is_some(), &mut next);
         Self {
             sample2d,
             sample_cube,
             pow_v128,
+            exp2_v128,
             sample2d_pot,
             sample_cube_quad,
         }
@@ -294,9 +376,11 @@ fn push_func_import(imports: &mut Vec<u8>, name: &str, type_index: u32) {
 fn assemble(hosts: HostFns, body: &[u8]) -> Vec<u8> {
     let mut m = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
     let pow_body = hosts.pow_v128.map(|_| emit_pow_body());
+    let exp2_body = hosts.exp2_v128.map(|_| emit_exp2_body());
     let sample_pot_body = hosts.sample2d_pot.map(|_| emit_sample2d_pot_body());
     let cube_body = hosts.sample_cube_quad.map(|_| emit_sample_cube_body());
     let helper_count = u32::from(pow_body.is_some())
+        + u32::from(exp2_body.is_some())
         + u32::from(sample_pot_body.is_some())
         + u32::from(cube_body.is_some());
     let mut types = Vec::new();
@@ -322,6 +406,12 @@ fn assemble(hosts: HostFns, body: &[u8]) -> Vec<u8> {
         types.extend_from_slice(&[0x60, 0x02, V128_TYPE, V128_TYPE, 0x01, V128_TYPE]);
         ty
     });
+    let exp2_type = exp2_body.as_ref().map(|_| {
+        let ty = next_type;
+        next_type += 1;
+        types.extend_from_slice(&[0x60, 0x01, V128_TYPE, 0x01, V128_TYPE]);
+        ty
+    });
     let sample_type = sample_pot_body
         .as_ref()
         .map(|_| push_sample_quad_type(&mut types, &mut next_type));
@@ -332,6 +422,9 @@ fn assemble(hosts: HostFns, body: &[u8]) -> Vec<u8> {
     leb_u32(&mut funcs, 1 + helper_count);
     leb_u32(&mut funcs, 0);
     if let Some(ty) = pow_type {
+        leb_u32(&mut funcs, ty);
+    }
+    if let Some(ty) = exp2_type {
         leb_u32(&mut funcs, ty);
     }
     if let Some(ty) = sample_type {
@@ -354,6 +447,9 @@ fn assemble(hosts: HostFns, body: &[u8]) -> Vec<u8> {
     push_code_body(&mut code, body);
     if let Some(pow_body) = &pow_body {
         push_code_body(&mut code, pow_body);
+    }
+    if let Some(exp2_body) = &exp2_body {
+        push_code_body(&mut code, exp2_body);
     }
     if let Some(sample_pot_body) = &sample_pot_body {
         push_code_body(&mut code, sample_pot_body);
@@ -563,6 +659,7 @@ fn plan_temp_slots(tape: &MicroTape, hosts: HostFns) -> Option<TempPlan> {
         trace: true,
         read_mask: 0,
         write_mask: 0,
+        const_regs: [None; MAX_TEMPS],
     };
     let ops = tape.ops();
     let mut reads = Vec::with_capacity(ops.len());
@@ -690,6 +787,7 @@ fn emit_body(tape: &MicroTape, hosts: HostFns) -> Option<Vec<u8>> {
         trace: false,
         read_mask: 0,
         write_mask: 0,
+        const_regs: [None; MAX_TEMPS],
     };
     for (i, op) in tape.ops().iter().enumerate() {
         emit.phys = plan.maps[i];
@@ -733,7 +831,7 @@ enum InvSource {
 }
 
 /// Emitter state: the tape, its code body, the temporary count, host function indices,
-/// physical temp slot map and optional liveness-trace masks.
+/// physical temp slot map, optional liveness-trace masks and constant-temp tracking.
 struct Emit<'a> {
     tape: &'a MicroTape,
     out: Vec<u8>,
@@ -744,6 +842,7 @@ struct Emit<'a> {
     trace: bool,
     read_mask: u32,
     write_mask: u32,
+    const_regs: [Option<f32>; MAX_TEMPS],
 }
 
 /// Sample result layout consumed by the shared sampler dispatch.
@@ -1352,15 +1451,34 @@ impl Emit<'_> {
         Some(())
     }
 
-    /// Evaluates `dst = a ^ b` through the shared internal `pow_v128` helper.
+    /// Evaluates `dst = a ^ b` through `pow_v128`, or `exp2_v128(y * log2(c))` when the
+    /// base is a finite positive compile-time constant.
     fn pow(&mut self, op: &MicroOp, dst: usize) -> Option<()> {
         if dst >= self.ntemps {
             return None;
+        }
+        if let Some(base) = const_pow_base(self.tape, &self.const_regs, op.a()) {
+            return self.pow_const_base(op, dst, base);
         }
         let fn_idx = self.hosts.pow_v128?;
         for quad in 0..4 {
             self.operand(op.a(), 0, quad)?;
             self.operand(op.b(), 0, quad)?;
+            self.out.push(CALL);
+            leb_u32(&mut self.out, fn_idx);
+            self.store(dst, quad)?;
+        }
+        Some(())
+    }
+
+    /// Evaluates `dst = c ^ y` as `exp2_v128(y * log2(c))` for a constant base `c > 0.0`.
+    fn pow_const_base(&mut self, op: &MicroOp, dst: usize, base: f32) -> Option<()> {
+        let fn_idx = self.hosts.exp2_v128?;
+        let scale = base.log2();
+        for quad in 0..4 {
+            self.operand(op.b(), 0, quad)?;
+            splat_f32_val(&mut self.out, scale);
+            simd(&mut self.out, F32X4_MUL);
             self.out.push(CALL);
             leb_u32(&mut self.out, fn_idx);
             self.store(dst, quad)?;
@@ -1677,6 +1795,7 @@ impl Emit<'_> {
             K_DOT3_MAX => self.ext(op, width, dst)?,
             _ => return None,
         }
+        track_const_regs(self.tape, &mut self.const_regs, op);
         Some(())
     }
 }
@@ -1688,6 +1807,70 @@ const POW_SF: u32 = 4;
 const POW_SF2: u32 = 5;
 const POW_ST0: u32 = 6;
 const POW_ST1: u32 = 7;
+
+/// Emits the degree-4 minimax `exp2` core on `x`: clamps `x` to `[-127, 128]`, splits it
+/// around the nearest integer into `x + 1`, evaluates the Estrin polynomial on `x + 2` and
+/// `x + 3` with `x + 4` and `x + 5`, and leaves `exp2(x)` on the stack. `x` is overwritten.
+fn emit_exp2_ops(out: &mut Vec<u8>, x: u32) {
+    let (se, sf, sf2, t0, t1) = (x + 1, x + 2, x + 3, x + 4, x + 5);
+    splat_f32_val(out, 128.0);
+    local_get(out, x);
+    simd(out, F32X4_RELAXED_MIN);
+    local_set(out, x);
+    splat_f32_val(out, -127.0);
+    local_get(out, x);
+    simd(out, F32X4_RELAXED_MAX);
+    local_set(out, x);
+    local_get(out, x);
+    simd(out, F32X4_NEAREST);
+    local_set(out, se);
+    local_get(out, x);
+    local_get(out, se);
+    simd(out, F32X4_SUB);
+    local_set(out, sf);
+    local_get(out, sf);
+    local_get(out, sf);
+    simd(out, F32X4_MUL);
+    local_set(out, sf2);
+    // Estrin t0 = d2 + d3 f + d4 f2; t1 = d0 + d1 f.
+    splat_f32_val(out, EXP2_C[3]);
+    local_get(out, sf);
+    splat_f32_val(out, EXP2_C[2]);
+    simd(out, F32X4_RELAXED_MADD);
+    local_set(out, t0);
+    splat_f32_val(out, EXP2_C[4]);
+    local_get(out, sf2);
+    local_get(out, t0);
+    simd(out, F32X4_RELAXED_MADD);
+    local_set(out, t0);
+    splat_f32_val(out, EXP2_C[1]);
+    local_get(out, sf);
+    splat_f32_val(out, EXP2_C[0]);
+    simd(out, F32X4_RELAXED_MADD);
+    local_set(out, t1);
+    local_get(out, sf2);
+    local_get(out, t0);
+    local_get(out, t1);
+    simd(out, F32X4_RELAXED_MADD);
+    local_get(out, se);
+    simd(out, I32X4_RELAXED_TRUNC_F32X4_S);
+    splat_i32(out, 127);
+    simd(out, I32X4_ADD);
+    i32_const(out, 23);
+    simd(out, I32X4_SHL);
+    simd(out, F32X4_MUL);
+}
+
+/// Emits the shared `exp2_v128(x)` helper body used by the constant-base `K_POW` fast path.
+fn emit_exp2_body() -> Vec<u8> {
+    let mut out = Vec::new();
+    leb_u32(&mut out, 1);
+    leb_u32(&mut out, 5);
+    out.push(V128_TYPE);
+    emit_exp2_ops(&mut out, 0);
+    out.push(END);
+    out
+}
 
 /// Emits the shared `pow_v128(base, exp)` helper body, matching `Lane4::pow`'s edge cases.
 fn emit_pow_body() -> Vec<u8> {
@@ -1773,52 +1956,7 @@ fn emit_pow_body() -> Vec<u8> {
     simd(&mut out, F32X4_MUL);
     // exp2: round-to-nearest split and degree-4 polynomial on [-0.5, 0.5].
     local_set(&mut out, POW_SU);
-    splat_f32_val(&mut out, 128.0);
-    local_get(&mut out, POW_SU);
-    simd(&mut out, F32X4_RELAXED_MIN);
-    local_set(&mut out, POW_SU);
-    splat_f32_val(&mut out, -127.0);
-    local_get(&mut out, POW_SU);
-    simd(&mut out, F32X4_RELAXED_MAX);
-    local_set(&mut out, POW_SU);
-    local_get(&mut out, POW_SU);
-    simd(&mut out, F32X4_NEAREST);
-    local_set(&mut out, POW_SE);
-    local_get(&mut out, POW_SU);
-    local_get(&mut out, POW_SE);
-    simd(&mut out, F32X4_SUB);
-    local_set(&mut out, POW_SF);
-    local_get(&mut out, POW_SF);
-    local_get(&mut out, POW_SF);
-    simd(&mut out, F32X4_MUL);
-    local_set(&mut out, POW_SF2);
-    // Estrin t0 = d2 + d3 f + d4 f2; t1 = d0 + d1 f.
-    splat_f32_val(&mut out, EXP2_C[3]);
-    local_get(&mut out, POW_SF);
-    splat_f32_val(&mut out, EXP2_C[2]);
-    simd(&mut out, F32X4_RELAXED_MADD);
-    local_set(&mut out, POW_ST0);
-    splat_f32_val(&mut out, EXP2_C[4]);
-    local_get(&mut out, POW_SF2);
-    local_get(&mut out, POW_ST0);
-    simd(&mut out, F32X4_RELAXED_MADD);
-    local_set(&mut out, POW_ST0);
-    splat_f32_val(&mut out, EXP2_C[1]);
-    local_get(&mut out, POW_SF);
-    splat_f32_val(&mut out, EXP2_C[0]);
-    simd(&mut out, F32X4_RELAXED_MADD);
-    local_set(&mut out, POW_ST1);
-    local_get(&mut out, POW_SF2);
-    local_get(&mut out, POW_ST0);
-    local_get(&mut out, POW_ST1);
-    simd(&mut out, F32X4_RELAXED_MADD);
-    local_get(&mut out, POW_SE);
-    simd(&mut out, I32X4_RELAXED_TRUNC_F32X4_S);
-    splat_i32(&mut out, 127);
-    simd(&mut out, I32X4_ADD);
-    i32_const(&mut out, 23);
-    simd(&mut out, I32X4_SHL);
-    simd(&mut out, F32X4_MUL);
+    emit_exp2_ops(&mut out, POW_SU);
     // select(b == 0, 1.0, select(a <= 0, 0.0, raw)), matching Lane4::pow.
     local_set(&mut out, POW_SU);
     splat_f32_val(&mut out, 0.0);
@@ -3525,6 +3663,14 @@ varying vec4 v_color;
 void main() { gl_FragColor = vec4(pow(v_color.rgb, vec3(2.2)), 1.0); }
 "#;
 
+    const FS_POW_CONST_BASE: &str = r#"
+precision highp float;
+varying vec4 v_color;
+void main() {
+  gl_FragColor = vec4(pow(2.718281828459045, v_color.r), 1.0, 1.0, 1.0);
+}
+"#;
+
     const AQ_VS: &str = r#"
 attribute vec4 a_position;
 attribute vec3 a_normal;
@@ -3822,6 +3968,29 @@ void main() {
         let emitted = emit_frag_wasm(&compile(VS_VARY, FS_POW)).expect("pow tape emits wasm");
         assert!(contains(&emitted.wasm_bytes, b"shade_batch"));
         assert!(!contains(&emitted.wasm_bytes, b"webgl_gale_pow_16"));
+    }
+
+    #[test]
+    fn pow_const_base_emits_exp2_helper_without_pow() {
+        let prog = compile(VS_VARY, FS_POW_CONST_BASE);
+        let kernel = recognize_opts(&prog, true, true).expect("recognized kernel");
+        let tape = kernel.micro_tape().expect("micro tape");
+        let ops = tape.ops();
+        assert!(
+            ops.iter()
+                .any(|op| op.kind() & 0x1f == K_POW && op.kind() & 0x80 == 0),
+            "shader must keep an unfused K_POW"
+        );
+        let hosts = HostFns::for_tape(tape);
+        assert!(hosts.exp2_v128.is_some(), "constant base uses exp2_v128");
+        assert!(hosts.pow_v128.is_none(), "constant base skips pow_v128");
+        let emitted = emit_frag_wasm(&prog).expect("constant-base pow tape emits wasm");
+        assert_eq!(&emitted.wasm_bytes[..4], b"\0asm");
+        assert!(contains(&emitted.wasm_bytes, b"shade_batch"));
+        assert!(contains(&emitted.wasm_bytes, &emit_exp2_body()));
+        assert!(!contains(&emitted.wasm_bytes, &emit_pow_body()));
+        let again = emit_frag_wasm(&prog).expect("second emit succeeds");
+        assert_eq!(again.wasm_bytes, emitted.wasm_bytes);
     }
 
     #[test]

@@ -2944,18 +2944,6 @@ impl GlContext {
             if self.vs_outputs.len() != total_slots {
                 self.vs_outputs.resize_with(total_slots, Lane16::zero);
             }
-            // `init_draw` only fills registers the draw-level ops never write, so consecutive
-            // draws of one program with unchanged vertex uniforms can reuse its register file.
-            let draw_key = (pid, program.uniform_gen);
-            let vs_ready = program.vs_setup_stable
-                && self.last_vs_gen == (pid, program.vs_uniform_gen)
-                && (program.vs_sampler_slots.is_empty() || self.last_vs_draw == draw_key);
-            if !vs_ready {
-                self.vs_vm
-                    .init_draw(&compiled.vs, &program.vs_uniforms, vs_sampler_set);
-                self.last_vs_gen = (pid, program.vs_uniform_gen);
-            }
-            self.last_vs_draw = draw_key;
             // Fold the vertex stage's uniforms once per draw; a repeat draw reuses the plan,
             // and a stage the kernel declines leaves `None` so the batch runs the VM unchanged.
             match program.vs_fast.as_ref() {
@@ -2969,6 +2957,19 @@ impl GlContext {
                     inst_attr_mask,
                 ),
                 None => self.vs_plan = None,
+            }
+            // `init_draw` only fills registers the draw-level ops never write, so consecutive
+            // draws of one program with unchanged vertex uniforms can reuse its register file.
+            // A folded plan never runs the VM, so its draws skip `init_draw` entirely.
+            let draw_key = (pid, program.uniform_gen);
+            let vs_ready = program.vs_setup_stable
+                && self.last_vs_gen == (pid, program.vs_uniform_gen)
+                && (program.vs_sampler_slots.is_empty() || self.last_vs_draw == draw_key);
+            if self.vs_plan.is_none() && !vs_ready {
+                self.vs_vm
+                    .init_draw(&compiled.vs, &program.vs_uniforms, vs_sampler_set);
+                self.last_vs_gen = (pid, program.vs_uniform_gen);
+                self.last_vs_draw = draw_key;
             }
         }
         // Triangles, Lines and Points batch whole instances into one raster pass; connected
@@ -3092,6 +3093,9 @@ impl GlContext {
                         && target.width >= 128
                         && target.height >= 128,
                 );
+                self.rasterizer.set_vrs_nearest(
+                    self.quality.vrs_nearest && target.width >= 512 && target.height >= 512,
+                );
                 self.rasterizer.draw_primitives_cached(
                     primitive,
                     vertices,
@@ -3142,6 +3146,7 @@ impl GlContext {
                         }
                     };
                     self.rasterizer.set_vrs_2x2(false);
+                    self.rasterizer.set_vrs_nearest(false);
                     self.rasterizer.draw_primitives_cached(
                         primitive,
                         vertices,
@@ -3330,6 +3335,9 @@ impl GlContext {
                             && target.width >= 128
                             && target.height >= 128,
                     );
+                    self.rasterizer.set_vrs_nearest(
+                        self.quality.vrs_nearest && target.width >= 512 && target.height >= 512,
+                    );
                     if indexed_triangles {
                         self.rasterizer.draw_indexed_triangles_with(
                             self.unique_verts.flat(),
@@ -3398,6 +3406,7 @@ impl GlContext {
                             }
                         };
                         self.rasterizer.set_vrs_2x2(false);
+                        self.rasterizer.set_vrs_nearest(false);
                         if indexed_triangles {
                             self.rasterizer.draw_indexed_triangles_with(
                                 self.unique_verts.flat(),

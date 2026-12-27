@@ -1370,6 +1370,12 @@ pub trait TextureSampler {
         false
     }
 
+    /// Like [`Self::has_vrs_incompatible_sampler`], but accepts `NEAREST` filters; compare
+    /// modes, integer textures and array/3D mip samplers still reject.
+    fn has_vrs_incompatible_sampler_allowing_nearest(&self) -> bool {
+        self.has_vrs_incompatible_sampler()
+    }
+
     /// Samples each live quad of a 16-lane batch.
     fn sample_2d_16(
         &self,

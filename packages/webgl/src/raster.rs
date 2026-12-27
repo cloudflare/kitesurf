@@ -416,6 +416,9 @@ pub struct Rasterizer {
     max_point_line_quads: usize,
     /// Context quality toggle: 2x2 variable-rate shading. Off unless `set_vrs_2x2` enables it.
     vrs_2x2: bool,
+    /// Context quality toggle: allow 2x2 VRS on `NEAREST`-filtered samplers. Off unless
+    /// `set_vrs_nearest` enables it.
+    vrs_nearest: bool,
     /// Test-only: plane rows the last draw stored, proving the dirty-row elision.
     #[cfg(test)]
     store_rows_written: usize,
