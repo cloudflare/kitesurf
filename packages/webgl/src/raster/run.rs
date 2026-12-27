@@ -336,8 +336,6 @@ impl<'a> Raster<'a> {
             #[cfg(test)]
             force_scalar_frag_depth: false,
             #[cfg(test)]
-            direct_affine_quads: 0,
-            #[cfg(test)]
             f32_fast_flushes: 0,
             #[cfg(test)]
             rgba8_target_flushes: 0,

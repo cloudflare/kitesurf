@@ -149,20 +149,7 @@ impl TapRule {
     /// The rule behind a `FastWrap`, which already excludes NPOT repeat and mirror.
     #[inline(always)]
     pub(super) fn new(wrap: FastWrap) -> Self {
-        match wrap {
-            FastWrap::PotRepeat(mask) => Self {
-                kind: TapKind::PotRepeat,
-                bound: mask,
-            },
-            FastWrap::Clamp(max) => Self {
-                kind: TapKind::Clamp,
-                bound: max,
-            },
-            FastWrap::PotMirroredRepeat(last) => Self {
-                kind: TapKind::PotMirror,
-                bound: last,
-            },
-        }
+        Self::from_axis(wrap.axis())
     }
 
     /// The rule behind any `AxisWrap`, including the NPOT repeat and mirror wraps.

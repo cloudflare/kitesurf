@@ -264,6 +264,24 @@ fn adjust_rgba16f_slice(values: &mut [u16], gl_ifmt: u32) {
     }
 }
 
+/// Applies an RGBA32F adjust table to `channels` lanes of one packed read pixel.
+fn adjust_read_pixel_f32(px: &mut [u8], gl_ifmt: u32, channels: usize, raw_bits: bool) {
+    let mut values = [0.0f32; 4];
+    for (index, value) in values.iter_mut().take(channels).enumerate() {
+        let b = &px[index * 4..index * 4 + 4];
+        let word = [b[0], b[1], b[2], b[3]];
+        if raw_bits {
+            *value = f32::from_bits(u32::from_le_bytes(word));
+        } else {
+            *value = f32::from_le_bytes(word);
+        }
+    }
+    adjust_rgba32f_slice(&mut values, gl_ifmt);
+    for (index, value) in values.iter().take(channels).enumerate() {
+        px[index * 4..index * 4 + 4].copy_from_slice(&value.to_le_bytes());
+    }
+}
+
 /// Attachment point named by the `glFramebufferTexture*` and renderbuffer entry points.
 struct AttachmentSlot {
     color_index: Option<usize>,
@@ -1058,6 +1076,19 @@ impl GlContext {
             .and_then(|fbo| fbo.colors.get(plane).copied().flatten())
     }
 
+    /// Depth or stencil attachment of `fbo_id`, or `None` for the default framebuffer.
+    fn fbo_plane_attachment(&self, fbo_id: u32, depth: bool) -> Option<Attachment> {
+        if fbo_id == 0 {
+            return None;
+        }
+        let fbo = self.framebuffers.get(&fbo_id)?;
+        if depth {
+            fbo.depth
+        } else {
+            fbo.stencil
+        }
+    }
+
     /// True when a depth attachment stores depth data in a depth or depth-stencil format.
     pub(super) fn depth_attachment_valid(&self, attachment: &Attachment) -> bool {
         match *attachment {
@@ -1630,37 +1661,31 @@ impl GlContext {
                 height,
             );
         }
-        if old_dirty & FBO_DEPTH_DIRTY_BIT != 0 {
-            // The dirty target plane holds newer bytes than the renderbuffer.
-        } else if let Some(depth_buf) = crate::target::depth_plane_mut(&mut target.depth) {
-            if skip_hydrate & FBO_DEPTH_DIRTY_BIT == 0 {
-                self.hydrate_plane(
-                    id,
-                    HydratePlane::Depth {
-                        attachment: depth,
-                        plane: depth_buf,
-                    },
-                    reuse,
-                    width,
-                    height,
-                );
-            }
+        // A dirty target plane holds newer bytes than its renderbuffer, so skip hydration.
+        let skipped = old_dirty | skip_hydrate;
+        let depth_buf = if skipped & FBO_DEPTH_DIRTY_BIT == 0 {
+            crate::target::depth_plane_mut(&mut target.depth)
+        } else {
+            None
+        };
+        if let Some(depth_buf) = depth_buf {
+            let plane = HydratePlane::Depth {
+                attachment: depth,
+                plane: depth_buf,
+            };
+            self.hydrate_plane(id, plane, reuse, width, height);
         }
-        if old_dirty & FBO_STENCIL_DIRTY_BIT != 0 {
-            // The dirty target plane holds newer bytes than the renderbuffer.
-        } else if let Some(stencil_buf) = target.stencil.as_mut() {
-            if skip_hydrate & FBO_STENCIL_DIRTY_BIT == 0 {
-                self.hydrate_plane(
-                    id,
-                    HydratePlane::Stencil {
-                        attachment: stencil,
-                        plane: stencil_buf,
-                    },
-                    reuse,
-                    width,
-                    height,
-                );
-            }
+        let stencil_buf = if skipped & FBO_STENCIL_DIRTY_BIT == 0 {
+            target.stencil.as_mut()
+        } else {
+            None
+        };
+        if let Some(stencil_buf) = stencil_buf {
+            let plane = HydratePlane::Stencil {
+                attachment: stencil,
+                plane: stencil_buf,
+            };
+            self.hydrate_plane(id, plane, reuse, width, height);
         }
         // Hydrated planes hold texture/renderbuffer bytes, not the allocation's clear value.
         type InvalidateClean = fn(&mut RenderTarget);
@@ -2248,60 +2273,49 @@ impl GlContext {
         }
         let mut expected: Option<(u32, u32)> = None;
         let mut attached = 0usize;
-        for attachment in fbo.colors.iter().flatten() {
+        // Every attachment must be valid for its point, exist, be complete, and agree on size.
+        let mut check = |attachment: &Attachment, valid: bool| -> u32 {
             attached += 1;
-            if !self.attachment_exists(attachment) || !self.attachment_texture_complete(attachment)
+            if !valid
+                || !self.attachment_exists(attachment)
+                || !self.attachment_texture_complete(attachment)
             {
                 return constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
             }
-            if !self.color_attachment_renderable(attachment) {
+            let Some((w, h)) = self.attachment_dims(attachment) else {
+                return constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
+            };
+            if w == 0 || h == 0 {
                 return constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
             }
-            match self.attachment_dims(attachment) {
-                Some((w, h)) if w > 0 && h > 0 => match expected {
-                    None => expected = Some((w, h)),
-                    Some(existing) if existing != (w, h) => {
-                        return constants::FRAMEBUFFER_INCOMPLETE_DIMENSIONS;
-                    }
-                    Some(_) => {}
-                },
-                _ => return constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT,
+            match expected {
+                None => expected = Some((w, h)),
+                Some(existing) if existing != (w, h) => {
+                    return constants::FRAMEBUFFER_INCOMPLETE_DIMENSIONS;
+                }
+                Some(_) => {}
+            }
+            constants::FRAMEBUFFER_COMPLETE
+        };
+        for attachment in fbo.colors.iter().flatten() {
+            let valid = self.color_attachment_renderable(attachment);
+            let status = check(attachment, valid);
+            if status != constants::FRAMEBUFFER_COMPLETE {
+                return status;
             }
         }
         if let Some(attachment) = fbo.depth.as_ref() {
-            attached += 1;
-            if !self.attachment_exists(attachment)
-                || !self.depth_attachment_valid(attachment)
-                || !self.attachment_texture_complete(attachment)
-            {
-                return constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
-            }
-            match self.attachment_dims(attachment) {
-                Some((w, h)) if w > 0 && h > 0 => match expected {
-                    None => expected = Some((w, h)),
-                    Some(existing) if existing != (w, h) => {
-                        return constants::FRAMEBUFFER_INCOMPLETE_DIMENSIONS;
-                    }
-                    Some(_) => {}
-                },
-                _ => return constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT,
+            let valid = self.depth_attachment_valid(attachment);
+            let status = check(attachment, valid);
+            if status != constants::FRAMEBUFFER_COMPLETE {
+                return status;
             }
         }
         if let Some(attachment) = fbo.stencil.as_ref() {
-            attached += 1;
-            if !self.attachment_exists(attachment)
-                || !self.stencil_attachment_valid(attachment)
-                || !self.attachment_texture_complete(attachment)
-            {
-                return constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
-            }
-            match self.attachment_dims(attachment) {
-                Some((w, h)) if w > 0 && h > 0 => {
-                    if expected.is_some_and(|existing| existing != (w, h)) {
-                        return constants::FRAMEBUFFER_INCOMPLETE_DIMENSIONS;
-                    }
-                }
-                _ => return constants::FRAMEBUFFER_INCOMPLETE_ATTACHMENT,
+            let valid = self.stencil_attachment_valid(attachment);
+            let status = check(attachment, valid);
+            if status != constants::FRAMEBUFFER_COMPLETE {
+                return status;
             }
         }
         if attached == 0 {
@@ -4116,25 +4130,17 @@ impl GlContext {
                     ctx.default_target.stencil.is_some()
                 };
             }
-            let Some(fbo) = ctx.framebuffers.get(&fbo_id) else {
-                return false;
-            };
-            let attachment = if depth { fbo.depth } else { fbo.stencil };
-            attachment.is_some_and(|attachment| ctx.attachment_exists(&attachment))
+            ctx.fbo_plane_attachment(fbo_id, depth)
+                .is_some_and(|attachment| ctx.attachment_exists(&attachment))
         };
-        if wants_depth
-            && !plane_has_image(self, src_id, true)
-            && plane_has_image(self, dst_id, true)
-        {
-            self.set_error(constants::INVALID_OPERATION);
-            return;
-        }
-        if wants_stencil
-            && !plane_has_image(self, src_id, false)
-            && plane_has_image(self, dst_id, false)
-        {
-            self.set_error(constants::INVALID_OPERATION);
-            return;
+        for (wants, depth) in [(wants_depth, true), (wants_stencil, false)] {
+            if wants
+                && !plane_has_image(self, src_id, depth)
+                && plane_has_image(self, dst_id, depth)
+            {
+                self.set_error(constants::INVALID_OPERATION);
+                return;
+            }
         }
         if self.api == GlApi::WebGl2
             && self.blit_images_identical(src_id, dst_id, wants_color, wants_depth, wants_stencil)
@@ -4183,26 +4189,10 @@ impl GlContext {
             self.plane_attachment(src_id, src_attachment)
         };
         let dst_color_samples = self.draw_buffer_samples(dst_id, &dst_attachments);
-        let src_depth_attachment = if src_id == 0 {
-            None
-        } else {
-            self.framebuffers.get(&src_id).and_then(|fbo| fbo.depth)
-        };
-        let dst_depth_attachment = if dst_id == 0 {
-            None
-        } else {
-            self.framebuffers.get(&dst_id).and_then(|fbo| fbo.depth)
-        };
-        let src_stencil_attachment = if src_id == 0 {
-            None
-        } else {
-            self.framebuffers.get(&src_id).and_then(|fbo| fbo.stencil)
-        };
-        let dst_stencil_attachment = if dst_id == 0 {
-            None
-        } else {
-            self.framebuffers.get(&dst_id).and_then(|fbo| fbo.stencil)
-        };
+        let src_depth_attachment = self.fbo_plane_attachment(src_id, true);
+        let dst_depth_attachment = self.fbo_plane_attachment(dst_id, true);
+        let src_stencil_attachment = self.fbo_plane_attachment(src_id, false);
+        let dst_stencil_attachment = self.fbo_plane_attachment(dst_id, false);
         let samples_of =
             |attachment: Option<Attachment>| attachment.map_or(0, |a| self.attachment_samples(&a));
         let src_color_samples = samples_of(src_color_attachment);
@@ -4255,12 +4245,17 @@ impl GlContext {
                         != self.attachment_gl_internal_format(dst)
             )
         };
-        if src_id != 0
-            && dst_id != 0
-            && ((wants_depth && plane_formats_differ(src_depth_attachment, dst_depth_attachment))
-                || (wants_stencil
-                    && plane_formats_differ(src_stencil_attachment, dst_stencil_attachment)))
-        {
+        let plane_mismatch = [
+            (wants_depth, src_depth_attachment, dst_depth_attachment),
+            (
+                wants_stencil,
+                src_stencil_attachment,
+                dst_stencil_attachment,
+            ),
+        ]
+        .into_iter()
+        .any(|(wants, src, dst)| wants && plane_formats_differ(src, dst));
+        if src_id != 0 && dst_id != 0 && plane_mismatch {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
@@ -4685,50 +4680,14 @@ impl GlContext {
         };
         if let Some(gl_ifmt) = read_gl_ifmt {
             if attachment_rgba8_needs_adjust(gl_ifmt) {
-                let align = self.pack_alignment.max(1);
-                let w = width.max(0) as usize;
-                let h = height.max(0) as usize;
                 if format == constants::RGBA && ty == constants::UNSIGNED_BYTE {
-                    let row_texels = if self.pack_row_length > 0 {
-                        self.pack_row_length
-                    } else {
-                        w
-                    };
-                    let stride = (row_texels * 4).div_ceil(align) * align;
-                    for row in 0..h {
-                        let base = (self.pack_skip_rows + row) * stride;
-                        for col in 0..w {
-                            let at = base + (self.pack_skip_pixels + col) * 4;
-                            if let Some(px) = bytes.get_mut(at..at + 4) {
-                                adjust_rgba8_slice(px, gl_ifmt);
-                            }
-                        }
-                    }
+                    self.for_each_packed_pixel(&mut bytes, width, height, 4, |px| {
+                        adjust_rgba8_slice(px, gl_ifmt);
+                    });
                 } else if format == constants::RGBA && ty == constants::FLOAT {
-                    let row_texels = if self.pack_row_length > 0 {
-                        self.pack_row_length
-                    } else {
-                        w
-                    };
-                    let stride = (row_texels * 16).div_ceil(align) * align;
-                    for row in 0..h {
-                        let base = (self.pack_skip_rows + row) * stride;
-                        for col in 0..w {
-                            let at = base + (self.pack_skip_pixels + col) * 16;
-                            let Some(px) = bytes.get_mut(at..at + 16) else {
-                                continue;
-                            };
-                            let mut values = [0.0f32; 4];
-                            for (i, value) in values.iter_mut().enumerate() {
-                                let b = &px[i * 4..i * 4 + 4];
-                                *value = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-                            }
-                            adjust_rgba32f_slice(&mut values, gl_ifmt);
-                            for (i, value) in values.iter().enumerate() {
-                                px[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
-                            }
-                        }
-                    }
+                    self.for_each_packed_pixel(&mut bytes, width, height, 16, |px| {
+                        adjust_read_pixel_f32(px, gl_ifmt, 4, false);
+                    });
                 } else if format_validation::read_pixel_format_is_integer(format)
                     && matches!(ty, constants::INT | constants::UNSIGNED_INT)
                 {
@@ -4738,36 +4697,43 @@ impl GlContext {
                         constants::RGB_INTEGER => 3,
                         _ => 4,
                     };
-                    let pixel_bytes = channels * 4;
-                    let row_texels = if self.pack_row_length > 0 {
-                        self.pack_row_length
-                    } else {
-                        w
-                    };
-                    let stride = (row_texels * pixel_bytes).div_ceil(align) * align;
-                    for row in 0..h {
-                        let base = (self.pack_skip_rows + row) * stride;
-                        for col in 0..w {
-                            let at = base + (self.pack_skip_pixels + col) * pixel_bytes;
-                            let Some(px) = bytes.get_mut(at..at + pixel_bytes) else {
-                                continue;
-                            };
-                            let mut values = [0.0f32; 4];
-                            for (i, value) in values.iter_mut().take(channels).enumerate() {
-                                let b = &px[i * 4..i * 4 + 4];
-                                *value =
-                                    f32::from_bits(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-                            }
-                            adjust_rgba32f_slice(&mut values, gl_ifmt);
-                            for (i, value) in values.iter().take(channels).enumerate() {
-                                px[i * 4..i * 4 + 4].copy_from_slice(&value.to_le_bytes());
-                            }
-                        }
-                    }
+                    self.for_each_packed_pixel(&mut bytes, width, height, channels * 4, |px| {
+                        adjust_read_pixel_f32(px, gl_ifmt, channels, true);
+                    });
                 }
             }
         }
         Ok(bytes)
+    }
+
+    /// Visits every packed destination pixel of a `width`x`height` readback, honoring
+    /// `PACK_ALIGNMENT`, `PACK_ROW_LENGTH`, `PACK_SKIP_PIXELS`, and `PACK_SKIP_ROWS`.
+    fn for_each_packed_pixel(
+        &self,
+        bytes: &mut [u8],
+        width: i32,
+        height: i32,
+        pixel_bytes: usize,
+        mut visit: impl FnMut(&mut [u8]),
+    ) {
+        let align = self.pack_alignment.max(1);
+        let w = width.max(0) as usize;
+        let h = height.max(0) as usize;
+        let row_texels = if self.pack_row_length > 0 {
+            self.pack_row_length
+        } else {
+            w
+        };
+        let stride = (row_texels * pixel_bytes).div_ceil(align) * align;
+        for row in 0..h {
+            let base = (self.pack_skip_rows + row) * stride;
+            for col in 0..w {
+                let at = base + (self.pack_skip_pixels + col) * pixel_bytes;
+                if let Some(px) = bytes.get_mut(at..at + pixel_bytes) {
+                    visit(px);
+                }
+            }
+        }
     }
 
     /// `glReadPixels` for every stored format/type, honoring `PACK_*` state.

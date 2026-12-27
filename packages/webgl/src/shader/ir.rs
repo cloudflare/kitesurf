@@ -125,105 +125,66 @@ pub enum GlType {
 }
 
 impl GlType {
+    /// One metadata row per type: `(GL enum, scalar slots, is opaque sampler)`.
+    const fn info(self) -> (u32, usize, bool) {
+        use GlType::*;
+        match self {
+            Float => (0x1406, 1, false),
+            Vec2 => (0x8B50, 2, false),
+            Vec3 => (0x8B51, 3, false),
+            Vec4 => (0x8B52, 4, false),
+            Int => (0x1404, 1, false),
+            IVec2 => (0x8B53, 2, false),
+            IVec3 => (0x8B54, 3, false),
+            IVec4 => (0x8B55, 4, false),
+            UInt => (0x1405, 1, false),
+            UVec2 => (0x8DC6, 2, false),
+            UVec3 => (0x8DC7, 3, false),
+            UVec4 => (0x8DC8, 4, false),
+            Bool => (0x8B56, 1, false),
+            BVec2 => (0x8B57, 2, false),
+            BVec3 => (0x8B58, 3, false),
+            BVec4 => (0x8B59, 4, false),
+            Mat2 => (0x8B5A, 4, false),
+            Mat3 => (0x8B5B, 9, false),
+            Mat4 => (0x8B5C, 16, false),
+            Mat2x3 => (0x8B65, 6, false),
+            Mat2x4 => (0x8B66, 8, false),
+            Mat3x2 => (0x8B67, 6, false),
+            Mat3x4 => (0x8B68, 12, false),
+            Mat4x2 => (0x8B69, 8, false),
+            Mat4x3 => (0x8B6A, 12, false),
+            Sampler2D => (0x8B5E, 1, true),
+            SamplerCube => (0x8B60, 1, true),
+            Sampler2DArray => (0x8DC1, 1, true),
+            Sampler3D => (0x8B5F, 1, true),
+            Sampler2DShadow => (0x8B62, 1, true),
+            SamplerCubeShadow => (0x8DC5, 1, true),
+            Sampler2DArrayShadow => (0x8DC4, 1, true),
+            ISampler2D => (0x8DCA, 1, true),
+            USampler2D => (0x8DD2, 1, true),
+            ISampler2DArray => (0x8DCF, 1, true),
+            USampler2DArray => (0x8DD7, 1, true),
+            ISampler3D => (0x8DCB, 1, true),
+            USampler3D => (0x8DD3, 1, true),
+            ISamplerCube => (0x8DCC, 1, true),
+            USamplerCube => (0x8DD4, 1, true),
+        }
+    }
+
     /// Number of `f32` scalar slots occupied by one value of this type.
     pub const fn scalar_count(self) -> usize {
-        match self {
-            Self::Float
-            | Self::Int
-            | Self::UInt
-            | Self::Bool
-            | Self::Sampler2D
-            | Self::SamplerCube
-            | Self::Sampler2DArray
-            | Self::Sampler3D
-            | Self::Sampler2DShadow
-            | Self::SamplerCubeShadow
-            | Self::Sampler2DArrayShadow
-            | Self::ISampler2D
-            | Self::USampler2D
-            | Self::ISampler2DArray
-            | Self::USampler2DArray
-            | Self::ISampler3D
-            | Self::USampler3D
-            | Self::ISamplerCube
-            | Self::USamplerCube => 1,
-            Self::Vec2 | Self::IVec2 | Self::UVec2 | Self::BVec2 => 2,
-            Self::Vec3 | Self::IVec3 | Self::UVec3 | Self::BVec3 => 3,
-            Self::Vec4 | Self::IVec4 | Self::UVec4 | Self::BVec4 | Self::Mat2 => 4,
-            Self::Mat2x3 | Self::Mat3x2 => 6,
-            Self::Mat2x4 | Self::Mat4x2 => 8,
-            Self::Mat3 => 9,
-            Self::Mat3x4 | Self::Mat4x3 => 12,
-            Self::Mat4 => 16,
-        }
+        self.info().1
     }
 
     /// True for every opaque texture type, which binds a texture unit instead of scalars.
     pub const fn is_sampler(&self) -> bool {
-        matches!(
-            self,
-            Self::Sampler2D
-                | Self::SamplerCube
-                | Self::Sampler2DArray
-                | Self::Sampler3D
-                | Self::Sampler2DShadow
-                | Self::SamplerCubeShadow
-                | Self::Sampler2DArrayShadow
-                | Self::ISampler2D
-                | Self::USampler2D
-                | Self::ISampler2DArray
-                | Self::USampler2DArray
-                | Self::ISampler3D
-                | Self::USampler3D
-                | Self::ISamplerCube
-                | Self::USamplerCube
-        )
+        self.info().2
     }
 
     /// Standard WebGL enum code (`GL_FLOAT`, `GL_FLOAT_VEC4`, etc.).
     pub const fn gl_enum(self) -> u32 {
-        match self {
-            Self::Float => 0x1406,
-            Self::Vec2 => 0x8B50,
-            Self::Vec3 => 0x8B51,
-            Self::Vec4 => 0x8B52,
-            Self::Int => 0x1404,
-            Self::IVec2 => 0x8B53,
-            Self::IVec3 => 0x8B54,
-            Self::IVec4 => 0x8B55,
-            Self::UInt => 0x1405,
-            Self::UVec2 => 0x8DC6,
-            Self::UVec3 => 0x8DC7,
-            Self::UVec4 => 0x8DC8,
-            Self::Bool => 0x8B56,
-            Self::BVec2 => 0x8B57,
-            Self::BVec3 => 0x8B58,
-            Self::BVec4 => 0x8B59,
-            Self::Mat2 => 0x8B5A,
-            Self::Mat3 => 0x8B5B,
-            Self::Mat4 => 0x8B5C,
-            Self::Mat2x3 => 0x8B65,
-            Self::Mat2x4 => 0x8B66,
-            Self::Mat3x2 => 0x8B67,
-            Self::Mat3x4 => 0x8B68,
-            Self::Mat4x2 => 0x8B69,
-            Self::Mat4x3 => 0x8B6A,
-            Self::Sampler2D => 0x8B5E,
-            Self::SamplerCube => 0x8B60,
-            Self::Sampler2DArray => 0x8DC1,
-            Self::Sampler3D => 0x8B5F,
-            Self::Sampler2DShadow => 0x8B62,
-            Self::SamplerCubeShadow => 0x8DC5,
-            Self::Sampler2DArrayShadow => 0x8DC4,
-            Self::ISampler2D => 0x8DCA,
-            Self::USampler2D => 0x8DD2,
-            Self::ISampler2DArray => 0x8DCF,
-            Self::USampler2DArray => 0x8DD7,
-            Self::ISampler3D => 0x8DCB,
-            Self::USampler3D => 0x8DD3,
-            Self::ISamplerCube => 0x8DCC,
-            Self::USamplerCube => 0x8DD4,
-        }
+        self.info().0
     }
 }
 
@@ -1352,6 +1313,32 @@ pub struct FastShadowUnit<'a> {
     pub(crate) func: u32,
 }
 
+/// Runs `sample` for each live quad of a 16-lane batch and scatters it into `out`.
+fn each_quad_16(
+    active: &crate::math::Lane16,
+    mut sample: impl FnMut(usize) -> [Lane4; 4],
+    out: &mut [crate::math::Lane16; 4],
+) {
+    *out = [crate::math::Lane16::zero(); 4];
+    for q in 0..4 {
+        if active.0[q].any_true() {
+            for (dst, value) in out.iter_mut().zip(sample(q)) {
+                dst.0[q] = value;
+            }
+        }
+    }
+}
+
+/// Opaque black `(0, 0, 0, 1)`, the sample returned for every unbound or unsupported unit.
+fn opaque_black() -> [Lane4; 4] {
+    [
+        Lane4::zero(),
+        Lane4::zero(),
+        Lane4::zero(),
+        Lane4::splat_f32(1.0),
+    ]
+}
+
 /// Texture lookup contract called by the SIMD shader VM for each 2x2 quad (`Lane4`).
 pub trait TextureSampler {
     /// Samples each live quad of a 16-lane batch.
@@ -1363,14 +1350,7 @@ pub trait TextureSampler {
         active: &crate::math::Lane16,
         out: &mut [crate::math::Lane16; 4],
     ) {
-        *out = [crate::math::Lane16::zero(); 4];
-        for q in 0..4 {
-            if active.0[q].any_true() {
-                for (dst, value) in out.iter_mut().zip(self.sample_2d(sampler, u.0[q], v.0[q])) {
-                    dst.0[q] = value;
-                }
-            }
-        }
+        each_quad_16(active, |q| self.sample_2d(sampler, u.0[q], v.0[q]), out);
     }
 
     /// Resolves one bound unit to a kernel a run of taps on that unit can reuse, so a
@@ -1401,15 +1381,11 @@ pub trait TextureSampler {
         active: &crate::math::Lane16,
         out: &mut [crate::math::Lane16; 4],
     ) {
-        *out = [crate::math::Lane16::zero(); 4];
-        for q in 0..4 {
-            if active.0[q].any_true() {
-                let colors = self.sample_2d_lod(sampler, u.0[q], v.0[q], lod.0[q]);
-                for (dst, value) in out.iter_mut().zip(colors) {
-                    dst.0[q] = value;
-                }
-            }
-        }
+        each_quad_16(
+            active,
+            |q| self.sample_2d_lod(sampler, u.0[q], v.0[q], lod.0[q]),
+            out,
+        );
     }
 
     /// Samples each live quad of cube directions.
@@ -1422,15 +1398,11 @@ pub trait TextureSampler {
         active: &crate::math::Lane16,
         out: &mut [crate::math::Lane16; 4],
     ) {
-        *out = [crate::math::Lane16::zero(); 4];
-        for q in 0..4 {
-            if active.0[q].any_true() {
-                let colors = self.sample_cube(sampler, x.0[q], y.0[q], z.0[q]);
-                for (dst, value) in out.iter_mut().zip(colors) {
-                    dst.0[q] = value;
-                }
-            }
-        }
+        each_quad_16(
+            active,
+            |q| self.sample_cube(sampler, x.0[q], y.0[q], z.0[q]),
+            out,
+        );
     }
 
     /// Samples 2D texture at `sampler` with automatic 2x2 quad mip LOD from `dfdx`/`dfdy`.
@@ -1622,39 +1594,19 @@ pub struct NullSampler;
 
 impl TextureSampler for NullSampler {
     fn sample_2d(&self, _sampler: u8, _u: Lane4, _v: Lane4) -> [Lane4; 4] {
-        [
-            Lane4::zero(),
-            Lane4::zero(),
-            Lane4::zero(),
-            Lane4::splat_f32(1.0),
-        ]
+        opaque_black()
     }
 
     fn sample_2d_lod(&self, _sampler: u8, _u: Lane4, _v: Lane4, _lod: Lane4) -> [Lane4; 4] {
-        [
-            Lane4::zero(),
-            Lane4::zero(),
-            Lane4::zero(),
-            Lane4::splat_f32(1.0),
-        ]
+        opaque_black()
     }
 
     fn sample_cube(&self, _sampler: u8, _x: Lane4, _y: Lane4, _z: Lane4) -> [Lane4; 4] {
-        [
-            Lane4::zero(),
-            Lane4::zero(),
-            Lane4::zero(),
-            Lane4::splat_f32(1.0),
-        ]
+        opaque_black()
     }
 
     fn texel_fetch_2d(&self, _sampler: u8, _x: Lane4, _y: Lane4, _lod: Lane4) -> [Lane4; 4] {
-        [
-            Lane4::zero(),
-            Lane4::zero(),
-            Lane4::zero(),
-            Lane4::splat_f32(1.0),
-        ]
+        opaque_black()
     }
 
     fn texture_size_2d(&self, _sampler: u8, _lod: i32) -> (f32, f32) {

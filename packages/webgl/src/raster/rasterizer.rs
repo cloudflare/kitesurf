@@ -98,11 +98,6 @@ impl Rasterizer {
                 line_b: [0.0; MAX_VERTEX_FLOATS],
                 line_vary: [0.0; MAX_VARYING_SLOTS],
                 affine_row: [Lane4::zero(); MAX_VARYING_SLOTS],
-                affine_base: [0.0; MAX_VARYING_SLOTS],
-                affine_dx: [0.0; MAX_VARYING_SLOTS],
-                affine_dy: [0.0; MAX_VARYING_SLOTS],
-                affine_col_w2: [Lane4::zero(); AFFINE_COLS],
-                affine_col_pw2: [Lane4::zero(); AFFINE_COLS],
                 line_last: [(0, 0); 16],
                 #[cfg(test)]
                 last_line_batched: false,
@@ -143,8 +138,6 @@ impl Rasterizer {
             hiz_tiles_skipped: 0,
             #[cfg(test)]
             persistent_hiz: true,
-            #[cfg(test)]
-            direct_affine_quads: 0,
             #[cfg(test)]
             f32_fast_flushes: 0,
             #[cfg(test)]
@@ -516,7 +509,6 @@ impl Rasterizer {
             self.store_rows_written = 0;
             self.color_rows_loaded = 0;
             self.discard_full_quads = 0;
-            self.direct_affine_quads = 0;
             self.f32_fast_flushes = 0;
             self.rgba8_target_flushes = 0;
             self.read_only_zless_quads = 0;
@@ -852,7 +844,6 @@ impl Rasterizer {
                 #[cfg(test)]
                 {
                     self.hiz_tiles_skipped = raster.hiz_tiles_skipped;
-                    self.direct_affine_quads = raster.direct_affine_quads;
                     self.f32_fast_flushes = raster.f32_fast_flushes;
                 }
                 false

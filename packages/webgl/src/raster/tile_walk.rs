@@ -228,26 +228,6 @@ pub(super) fn tri_bounds(tri: &PreparedTri, tile: Rect) -> (i32, i32, i32, i32) 
     )
 }
 
-/// Per-lane coverage of one quad from the clipped box alone, used when the triangle is
-/// proved to cover every sample inside that box.
-#[inline(always)]
-pub(super) fn quad_cov_bounds(qx: i32, qy: i32, x0: i32, y0: i32, x1: i32, y1: i32) -> u32 {
-    let mut cov = 0xFu32;
-    if qx < x0 {
-        cov &= !0b0101;
-    }
-    if qx + 1 >= x1 {
-        cov &= !0b1010;
-    }
-    if qy < y0 {
-        cov &= !0b0011;
-    }
-    if qy + 1 >= y1 {
-        cov &= !0b1100;
-    }
-    cov
-}
-
 /// Loads one cached depth quad at tile-local `(col, row)` with `row_base` already masked.
 /// Interior quads read two adjacent pairs; boundary quads fold each coordinate into the tile.
 #[inline(always)]
@@ -722,66 +702,39 @@ impl<'a> Raster<'a> {
                     continue;
                 }
                 let interior = row_interior && qx >= x_int0 && qx < x_int1;
-                let (cov_bits, e0, e2) = if covered {
-                    let mut cov = 0xF;
-                    if !interior && (qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1) {
-                        if qx < bx0 {
-                            cov &= !0b0101;
-                        }
-                        if qx + 1 >= bx1 {
-                            cov &= !0b1010;
-                        }
-                        if qy < by0 {
-                            cov &= !0b0011;
-                        }
-                        if qy + 1 >= by1 {
-                            cov &= !0b1100;
-                        }
-                    }
-                    if cov == 0 {
-                        qx += 2;
-                        xs = xs.add(two);
-                        continue;
-                    }
-                    let e0 = xs.mul(ea[0]).add(ey[0]);
-                    let e2 = xs.mul(ea[2]).add(ey[2]);
-                    (cov, e0, e2)
+                // A covered box needs no edge compare; both cases share the box clip.
+                let e0 = xs.mul(ea[0]).add(ey[0]);
+                let e2 = xs.mul(ea[2]).add(ey[2]);
+                let mut cov = if covered {
+                    0xF
                 } else {
                     let eth = self.zless.eth;
-                    let e0 = xs.mul(ea[0]).add(ey[0]);
                     let e1 = xs.mul(ea[1]).add(ey[1]);
-                    let e2 = xs.mul(ea[2]).add(ey[2]);
-                    let mut cov = e0
-                        .ge(eth[0])
+                    e0.ge(eth[0])
                         .and(e1.ge(eth[1]))
                         .and(e2.ge(eth[2]))
-                        .bitmask();
-                    if cov == 0 {
-                        qx += 2;
-                        xs = xs.add(two);
-                        continue;
-                    }
-                    if !interior && (qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1) {
-                        if qx < bx0 {
-                            cov &= !0b0101;
-                        }
-                        if qx + 1 >= bx1 {
-                            cov &= !0b1010;
-                        }
-                        if qy < by0 {
-                            cov &= !0b0011;
-                        }
-                        if qy + 1 >= by1 {
-                            cov &= !0b1100;
-                        }
-                    }
-                    if cov == 0 {
-                        qx += 2;
-                        xs = xs.add(two);
-                        continue;
-                    }
-                    (cov, e0, e2)
+                        .bitmask()
                 };
+                if cov != 0 && !interior && (qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1)
+                {
+                    if qx < bx0 {
+                        cov &= !0b0101;
+                    }
+                    if qx + 1 >= bx1 {
+                        cov &= !0b1010;
+                    }
+                    if qy < by0 {
+                        cov &= !0b0011;
+                    }
+                    if qy + 1 >= by1 {
+                        cov &= !0b1100;
+                    }
+                }
+                if cov == 0 {
+                    qx += 2;
+                    xs = xs.add(two);
+                    continue;
+                }
                 let w2 = e0.mul(inv_area);
                 let w1 = e2.mul(inv_area);
                 let z = interp_depth_lane(&zc, w1, w2, bias);
@@ -792,7 +745,7 @@ impl<'a> Raster<'a> {
                 };
                 let cur = cached_depth_quad(cache, ly, row_base, lx, interior);
                 let pass = if lequal { zl.le(cur) } else { zl.lt(cur) };
-                let ok_bits = cov_bits & pass.bitmask();
+                let ok_bits = cov & pass.bitmask();
                 if ok_bits == 0 {
                     qx += 2;
                     xs = xs.add(two);

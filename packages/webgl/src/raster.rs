@@ -70,9 +70,6 @@ const TILE_STRIDE: usize = TILE_SIZE as usize;
 const TILE_MASK: usize = TILE_PIXELS - 1;
 /// Mask that folds a quad slot index into `0..QUADS_PER_BATCH` with no bounds check.
 const QUAD_MASK: usize = QUADS_PER_BATCH - 1;
-/// Maximum quad columns one tile can touch for the affine strip column scratch: 32 pixels
-/// on a quad grid starting one pixel before an odd tile origin.
-const AFFINE_COLS: usize = 18;
 /// `builtin_id::*` bits that read `gl_FragCoord`.
 #[cfg(test)]
 const FRAG_COORD_MASK: u16 = (1 << builtin_id::FRAG_COORD_X)
@@ -278,13 +275,8 @@ struct Batch {
     line_a: [f32; MAX_VERTEX_FLOATS],
     line_b: [f32; MAX_VERTEX_FLOATS],
     line_vary: [f32; MAX_VARYING_SLOTS],
-    /// Direct affine strip scratch: per-varying plane terms and per-column weights.
+    /// Point and line quad column scratch.
     affine_row: [Lane4; MAX_VARYING_SLOTS],
-    affine_base: [f32; MAX_VARYING_SLOTS],
-    affine_dx: [f32; MAX_VARYING_SLOTS],
-    affine_dy: [f32; MAX_VARYING_SLOTS],
-    affine_col_w2: [Lane4; AFFINE_COLS],
-    affine_col_pw2: [Lane4; AFFINE_COLS],
     /// Last pixel drawn per line-width offset; masked index keeps the table in bounds.
     line_last: [(i32, i32); 16],
     /// Records `draw_lines`' per-draw batch decision for the quad-neighbour regression test.
@@ -331,11 +323,6 @@ impl Default for Batch {
             line_b: [0.0; MAX_VERTEX_FLOATS],
             line_vary: [0.0; MAX_VARYING_SLOTS],
             affine_row: [Lane4::zero(); MAX_VARYING_SLOTS],
-            affine_base: [0.0; MAX_VARYING_SLOTS],
-            affine_dx: [0.0; MAX_VARYING_SLOTS],
-            affine_dy: [0.0; MAX_VARYING_SLOTS],
-            affine_col_w2: [Lane4::zero(); AFFINE_COLS],
-            affine_col_pw2: [Lane4::zero(); AFFINE_COLS],
             line_last: [(i32::MIN, i32::MIN); 16],
             #[cfg(test)]
             last_line_batched: false,
@@ -450,9 +437,6 @@ pub struct Rasterizer {
     /// Test-only: keeps the persistent bound across draws, so a benchmark can disable it.
     #[cfg(test)]
     persistent_hiz: bool,
-    /// Test-only: quads that took the direct affine strip path.
-    #[cfg(test)]
-    direct_affine_quads: usize,
     /// Test-only: batched `Rgba32F` target flushes that ran.
     #[cfg(test)]
     f32_fast_flushes: u64,
@@ -598,9 +582,6 @@ struct Raster<'a> {
     /// Test-only: forces the scalar `gl_FragDepth` flush as a differential reference.
     #[cfg(test)]
     force_scalar_frag_depth: bool,
-    /// Test-only: quads that took the direct affine strip path.
-    #[cfg(test)]
-    direct_affine_quads: usize,
     /// Test-only: batched `Rgba32F` target flushes that ran.
     #[cfg(test)]
     f32_fast_flushes: u64,

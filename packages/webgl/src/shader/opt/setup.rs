@@ -163,130 +163,38 @@ pub(super) fn track_constant_op(op: Op, known: &mut RegMap<u32>) {
     let mut results = [(0u16, 0u32); MAX_TRACKED_WRITES];
     let mut n = 0usize;
     let mut valid = true;
+    macro_rules! pr {
+        ($dst:expr, $v:expr) => {
+            push_result(&mut results, &mut n, &mut valid, $dst, $v)
+        };
+    }
+    macro_rules! pun {
+        ($dst:expr, $src:expr, $f:expr) => {
+            push_unary(&mut results, &mut n, &mut valid, $dst, $src, $f)
+        };
+    }
+    macro_rules! pbin {
+        ($dst:expr, $a:expr, $b:expr, $f:expr) => {
+            push_binary(&mut results, &mut n, &mut valid, $dst, $a, $b, $f)
+        };
+    }
     match op {
         Op::Mov { dst, src } | Op::BitCast { dst, src, .. } => match known.get(src) {
-            Some(v) => push_result(&mut results, &mut n, &mut valid, dst, v),
+            Some(v) => pr!(dst, v),
             None => valid = false,
         },
-        Op::Neg { dst, src } => {
-            push_unary(&mut results, &mut n, &mut valid, dst, known.get(src), |x| {
-                -x
-            });
-        }
-        Op::Abs { dst, src } => {
-            push_unary(
-                &mut results,
-                &mut n,
-                &mut valid,
-                dst,
-                known.get(src),
-                f32::abs,
-            );
-        }
-        Op::Floor { dst, src } => {
-            push_unary(
-                &mut results,
-                &mut n,
-                &mut valid,
-                dst,
-                known.get(src),
-                f32::floor,
-            );
-        }
-        Op::Fract { dst, src } => {
-            push_unary(
-                &mut results,
-                &mut n,
-                &mut valid,
-                dst,
-                known.get(src),
-                |x: f32| x - x.floor(),
-            );
-        }
-        Op::Sqrt { dst, src } => {
-            push_unary(
-                &mut results,
-                &mut n,
-                &mut valid,
-                dst,
-                known.get(src),
-                f32::sqrt,
-            );
-        }
-        Op::Trunc { dst, src } => {
-            push_unary(
-                &mut results,
-                &mut n,
-                &mut valid,
-                dst,
-                known.get(src),
-                f32::trunc,
-            );
-        }
-        Op::Ceil { dst, src } => {
-            push_unary(
-                &mut results,
-                &mut n,
-                &mut valid,
-                dst,
-                known.get(src),
-                f32::ceil,
-            );
-        }
-        Op::Round { dst, src } => {
-            push_unary(
-                &mut results,
-                &mut n,
-                &mut valid,
-                dst,
-                known.get(src),
-                f32::round_ties_even,
-            );
-        }
-        Op::Add { dst, a, b } => {
-            push_binary(
-                &mut results,
-                &mut n,
-                &mut valid,
-                dst,
-                known.get(a),
-                known.get(b),
-                |x, y| x + y,
-            );
-        }
-        Op::Sub { dst, a, b } => {
-            push_binary(
-                &mut results,
-                &mut n,
-                &mut valid,
-                dst,
-                known.get(a),
-                known.get(b),
-                |x, y| x - y,
-            );
-        }
-        Op::Mul { dst, a, b } => {
-            push_binary(
-                &mut results,
-                &mut n,
-                &mut valid,
-                dst,
-                known.get(a),
-                known.get(b),
-                |x, y| x * y,
-            );
-        }
-        Op::Div { dst, a, b } => {
-            push_binary(
-                &mut results,
-                &mut n,
-                &mut valid,
-                dst,
-                known.get(a),
-                known.get(b),
-                |x, y| x / y,
-            );
-        }
+        Op::Neg { dst, src } => pun!(dst, known.get(src), |x| -x),
+        Op::Abs { dst, src } => pun!(dst, known.get(src), f32::abs),
+        Op::Floor { dst, src } => pun!(dst, known.get(src), f32::floor),
+        Op::Fract { dst, src } => pun!(dst, known.get(src), |x: f32| x - x.floor()),
+        Op::Sqrt { dst, src } => pun!(dst, known.get(src), f32::sqrt),
+        Op::Trunc { dst, src } => pun!(dst, known.get(src), f32::trunc),
+        Op::Ceil { dst, src } => pun!(dst, known.get(src), f32::ceil),
+        Op::Round { dst, src } => pun!(dst, known.get(src), f32::round_ties_even),
+        Op::Add { dst, a, b } => pbin!(dst, known.get(a), known.get(b), |x, y| x + y),
+        Op::Sub { dst, a, b } => pbin!(dst, known.get(a), known.get(b), |x, y| x - y),
+        Op::Mul { dst, a, b } => pbin!(dst, known.get(a), known.get(b), |x, y| x * y),
+        Op::Div { dst, a, b } => pbin!(dst, known.get(a), known.get(b), |x, y| x / y),
         Op::MulAdd { dst, a, b, c } => push_ternary(
             &mut results,
             &mut n,
@@ -299,41 +207,29 @@ pub(super) fn track_constant_op(op: Op, known: &mut RegMap<u32>) {
         ),
         Op::Select { dst, cond, t, f } => match known.get(cond) {
             Some(0) => match known.get(f) {
-                Some(v) => push_result(&mut results, &mut n, &mut valid, dst, v),
+                Some(v) => pr!(dst, v),
                 None => valid = false,
             },
             Some(u32::MAX) => match known.get(t) {
-                Some(v) => push_result(&mut results, &mut n, &mut valid, dst, v),
+                Some(v) => pr!(dst, v),
                 None => valid = false,
             },
             _ => valid = false,
         },
         Op::IntBin { dst, op, a, b } => match (known.get(a), known.get(b)) {
-            (Some(x), Some(y)) => push_result(
-                &mut results,
-                &mut n,
-                &mut valid,
-                dst,
-                eval_int_bin(op, x, y),
-            ),
+            (Some(x), Some(y)) => pr!(dst, eval_int_bin(op, x, y)),
             _ => valid = false,
         },
         Op::IntUn { dst, op, src } => match known.get(src) {
-            Some(x) => push_result(&mut results, &mut n, &mut valid, dst, eval_int_un(op, x)),
+            Some(x) => pr!(dst, eval_int_un(op, x)),
             None => valid = false,
         },
         Op::BitBin { dst, op, a, b } => match (known.get(a), known.get(b)) {
-            (Some(x), Some(y)) => push_result(
-                &mut results,
-                &mut n,
-                &mut valid,
-                dst,
-                eval_bit_bin(op, x, y),
-            ),
+            (Some(x), Some(y)) => pr!(dst, eval_bit_bin(op, x, y)),
             _ => valid = false,
         },
         Op::BitUn { dst, op, src } => match known.get(src) {
-            Some(x) => push_result(&mut results, &mut n, &mut valid, dst, eval_bit_un(op, x)),
+            Some(x) => pr!(dst, eval_bit_un(op, x)),
             None => valid = false,
         },
         Op::VecMov { count, dst, src } => {
@@ -342,9 +238,7 @@ pub(super) fn track_constant_op(op: Op, known: &mut RegMap<u32>) {
             } else {
                 for k in 0..u16::from(count) {
                     match known.get(src.wrapping_add(k)) {
-                        Some(v) => {
-                            push_result(&mut results, &mut n, &mut valid, dst.wrapping_add(k), v)
-                        }
+                        Some(v) => pr!(dst.wrapping_add(k), v),
                         None => valid = false,
                     }
                 }
@@ -367,15 +261,7 @@ pub(super) fn track_constant_op(op: Op, known: &mut RegMap<u32>) {
                     match (x, y) {
                         (Some(x), Some(y)) => {
                             match bin_const(f32::from_bits(x), f32::from_bits(y), op) {
-                                Some(v) => {
-                                    push_result(
-                                        &mut results,
-                                        &mut n,
-                                        &mut valid,
-                                        dst.wrapping_add(k),
-                                        v.to_bits(),
-                                    );
-                                }
+                                Some(v) => pr!(dst.wrapping_add(k), v.to_bits()),
                                 None => valid = false,
                             }
                         }
@@ -401,15 +287,7 @@ pub(super) fn track_constant_op(op: Op, known: &mut RegMap<u32>) {
                     match (x, scalar) {
                         (Some(x), Some(y)) => {
                             match bin_const(f32::from_bits(x), f32::from_bits(y), op) {
-                                Some(v) => {
-                                    push_result(
-                                        &mut results,
-                                        &mut n,
-                                        &mut valid,
-                                        dst.wrapping_add(k),
-                                        v.to_bits(),
-                                    );
-                                }
+                                Some(v) => pr!(dst.wrapping_add(k), v.to_bits()),
                                 None => valid = false,
                             }
                         }
@@ -431,15 +309,7 @@ pub(super) fn track_constant_op(op: Op, known: &mut RegMap<u32>) {
                     core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Acquire);
                     match known.get(src.wrapping_add(k)) {
                         Some(bits) => match un_const(f32::from_bits(bits), op) {
-                            Some(v) => {
-                                push_result(
-                                    &mut results,
-                                    &mut n,
-                                    &mut valid,
-                                    dst.wrapping_add(k),
-                                    v.to_bits(),
-                                );
-                            }
+                            Some(v) => pr!(dst.wrapping_add(k), v.to_bits()),
                             None => valid = false,
                         },
                         None => valid = false,
@@ -553,7 +423,6 @@ pub(super) fn optimize_setup_ops(shader: &mut CompiledShader, scratch: &mut Scra
     let mut body_writes = vec![false; n];
     let mut initialised = vec![false; n];
     let mut init_counts = vec![0usize; n];
-    let mut ranged = vec![false; n];
     for r in shader
         .const_inits
         .iter()
@@ -574,13 +443,7 @@ pub(super) fn optimize_setup_ops(shader: &mut CompiledShader, scratch: &mut Scra
     for op in &shader.ops {
         mark_writes(op, &mut body_writes, true);
     }
-    for op in shader.setup_ops.iter().chain(&shader.ops) {
-        op.for_each_range(|base, len| {
-            for i in 0..len {
-                set_flag(&mut ranged, base.wrapping_add(i as u16), true);
-            }
-        });
-    }
+    let ranged = ranged_regs(shader, n);
     let mut known = RegMap::new(n);
     let mut canonical: FxHashMap<u32, u16> = FxHashMap::default();
     for &(r, value) in &shader.const_inits {
@@ -639,14 +502,7 @@ pub(super) fn dedupe_setup_ops(shader: &mut CompiledShader, _scratch: &mut Scrat
     {
         return changed;
     }
-    let mut ranged = vec![false; n];
-    for op in shader.setup_ops.iter().chain(&shader.ops) {
-        op.for_each_range(|base, len| {
-            for k in 0..len {
-                set_flag(&mut ranged, base.wrapping_add(k as u16), true);
-            }
-        });
-    }
+    let ranged = ranged_regs(shader, n);
     let mut initialised = vec![false; n];
     let inits = shader.const_inits.iter().map(|&(r, _)| r);
     for r in inits.chain(shader.uniform_inits.iter().map(|&(r, _)| r)) {
@@ -719,6 +575,19 @@ pub(super) fn dedupe_setup_ops(shader: &mut CompiledShader, _scratch: &mut Scrat
         .retain(|op| !matches!(op, Op::Mov { dst, src } if alias.get(*dst) == Some(*src)));
     changed = true;
     changed
+}
+
+/// Flags every register covered by a multi-register operand of the setup or draw stream.
+pub(super) fn ranged_regs(shader: &CompiledShader, n: usize) -> Vec<bool> {
+    let mut ranged = vec![false; n];
+    for op in shader.setup_ops.iter().chain(&shader.ops) {
+        op.for_each_range(|base, len| {
+            for k in 0..len {
+                set_flag(&mut ranged, base.wrapping_add(k as u16), true);
+            }
+        });
+    }
+    ranged
 }
 
 /// Packed constant-tuple key: `(len, low words, high words)` keeps the key in integer registers

@@ -304,6 +304,13 @@ fn plane_fits(w: u32, h: u32, len: usize, per_texel: usize) -> Option<(usize, us
     (len >= count).then_some((wu, hu, count))
 }
 
+/// Item count of a `width x height` plane with `per_texel` items per texel.
+fn plane_len(width: u32, height: u32, per_texel: usize) -> usize {
+    (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(per_texel)
+}
+
 /// Validates a full-plane float upload of `width x height` texels with `per_texel`
 /// channels each, returning the channel count or the error its caller reports.
 fn upload_plane_count(
@@ -773,8 +780,7 @@ impl Texture {
             return;
         };
         let data = flip_int_payload(format, values, w, h);
-        let uploaded = MipLevel::new(width, height, 1, format, data);
-        let _ = self.install_level(face, level, true, uploaded);
+        let _ = self.install_plane_level(face, level, width, height, format, data);
     }
 
     /// Writes one top-down integer layer bottom-up, preserving the level's integer format
@@ -800,57 +806,17 @@ impl Texture {
         self.store_layer(level, layer, width, height, format, plane);
     }
 
-    /// Replaces a sub-rectangle of an integer level from raw f32 channel values.
+    /// Validates and writes one integer sub-box on `face` from raw f32 channel values.
     #[allow(clippy::too_many_arguments)]
-    pub fn sub_image_integer_2d(
+    fn write_integer_sub_box(
         &mut self,
         face: usize,
         level: usize,
-        x: u32,
-        y: u32,
-        width: u32,
-        height: u32,
+        (x, y, z): (u32, u32, u32),
+        (width, height): (u32, u32),
         values: &[f32],
     ) -> Result<(), u32> {
-        let (dst_w, dst_h) = match self.faces.get(face).and_then(|l| l.get(level)) {
-            Some(l) if l.width > 0 && l.height > 0 => (l.width, l.height),
-            _ => return Err(GL_INVALID_OPERATION),
-        };
-        if x.checked_add(width).is_none_or(|end| end > dst_w)
-            || y.checked_add(height).is_none_or(|end| end > dst_h)
-        {
-            return Err(GL_INVALID_VALUE);
-        }
-        let needed = (width as usize)
-            .saturating_mul(height as usize)
-            .saturating_mul(4);
-        if values.len() < needed {
-            return Err(GL_INVALID_VALUE);
-        }
-        let Some(dest) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) else {
-            return Err(GL_INVALID_OPERATION);
-        };
-        prepare_write(dest, true);
-        let format = dest.format;
-        let (dst_w, x, y) = (dst_w as usize, x as usize, y as usize);
-        let (w, h) = (width as usize, height as usize);
-        write_int_block(&mut dest.data, format, dst_w, y * dst_w, x, w, h, values);
-        Ok(())
-    }
-
-    /// Replaces a sub-box of one layer of an integer level from raw f32 channel values.
-    #[allow(clippy::too_many_arguments)]
-    pub fn sub_image_integer_3d(
-        &mut self,
-        level: usize,
-        x: u32,
-        y: u32,
-        z: u32,
-        width: u32,
-        height: u32,
-        values: &[f32],
-    ) -> Result<(), u32> {
-        let (dst_w, dst_h, dst_d) = match self.faces.first().and_then(|l| l.get(level)) {
+        let (dst_w, dst_h, dst_d) = match self.faces.get(face).and_then(|l| l.get(level)) {
             Some(l) if l.width > 0 && l.height > 0 => (l.width, l.height, l.depth.max(1)),
             _ => return Err(GL_INVALID_OPERATION),
         };
@@ -866,17 +832,55 @@ impl Texture {
         if values.len() < needed {
             return Err(GL_INVALID_VALUE);
         }
-        let Some(dest) = self.faces.first_mut().and_then(|l| l.get_mut(level)) else {
+        let Some(dest) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) else {
             return Err(GL_INVALID_OPERATION);
         };
         prepare_write(dest, true);
         let format = dest.format;
         let (dst_w, dst_h) = (dst_w as usize, dst_h as usize);
-        let (x, y, z) = (x as usize, y as usize, z as usize);
+        let base = (z as usize * dst_h + y as usize) * dst_w;
         let (w, h) = (width as usize, height as usize);
-        let base = (z * dst_h + y) * dst_w;
-        write_int_block(&mut dest.data, format, dst_w, base, x, w, h, values);
+        write_int_block(
+            &mut dest.data,
+            format,
+            dst_w,
+            base,
+            x as usize,
+            w,
+            h,
+            values,
+        );
         Ok(())
+    }
+
+    /// Replaces a sub-rectangle of an integer level from raw f32 channel values.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sub_image_integer_2d(
+        &mut self,
+        face: usize,
+        level: usize,
+        x: u32,
+        y: u32,
+        width: u32,
+        height: u32,
+        values: &[f32],
+    ) -> Result<(), u32> {
+        self.write_integer_sub_box(face, level, (x, y, 0), (width, height), values)
+    }
+
+    /// Replaces a sub-box of one layer of an integer level from raw f32 channel values.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sub_image_integer_3d(
+        &mut self,
+        level: usize,
+        x: u32,
+        y: u32,
+        z: u32,
+        width: u32,
+        height: u32,
+        values: &[f32],
+    ) -> Result<(), u32> {
+        self.write_integer_sub_box(0, level, (x, y, z), (width, height), values)
     }
 
     /// Repacks every large opaque diffuse level as RGB565 (2 B/texel). Skips sRGB levels,
@@ -1011,6 +1015,47 @@ impl Texture {
             .map_err(|_| "invalid texture storage")
     }
 
+    /// Installs one compressed level from raw block bytes, tagging its GL enum and type.
+    fn install_compressed(
+        &mut self,
+        face: usize,
+        level: usize,
+        (width, height, depth): (u32, u32, u32),
+        cf: CompressedFormat,
+        data: &[u8],
+    ) {
+        self.is_float = false;
+        self.ensure_faces();
+        let Some(levels) = self.faces.get_mut(face) else {
+            return;
+        };
+        ensure_levels(levels, level);
+        let blocks = CompressedBlocks::new(cf, width, height, depth, data.to_vec());
+        let data = TexelData::Compressed(blocks);
+        let mut uploaded = MipLevel::new(width, height, depth, TexFormat::Compressed(cf), data);
+        uploaded.gl_internal_format = cf.gl_enum();
+        uploaded.gl_type = 0;
+        put_level(levels, level, uploaded);
+    }
+
+    /// Patches one block-aligned sub-box of a compressed level on `face`.
+    #[allow(clippy::too_many_arguments)]
+    fn sub_update_compressed(
+        &mut self,
+        face: usize,
+        level: usize,
+        (x, y, z): (u32, u32, u32),
+        (width, height, depth): (u32, u32, u32),
+        data: &[u8],
+    ) {
+        let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) else {
+            return;
+        };
+        if let TexelData::Compressed(blocks) = &mut l.data {
+            blocks.sub_update(x, y, z, width, height, depth, data);
+        }
+    }
+
     /// Installs one compressed 2D/cube level from raw block bytes.
     pub fn upload_compressed_2d(
         &mut self,
@@ -1024,22 +1069,7 @@ impl Texture {
         if face >= self.expected_faces() || level >= MAX_MIP_LEVELS {
             return;
         }
-        self.is_float = false;
-        self.ensure_faces();
-        let Some(levels) = self.faces.get_mut(face) else {
-            return;
-        };
-        ensure_levels(levels, level);
-        let mut uploaded = MipLevel::new(
-            width,
-            height,
-            1,
-            TexFormat::Compressed(cf),
-            TexelData::Compressed(CompressedBlocks::new(cf, width, height, 1, data.to_vec())),
-        );
-        uploaded.gl_internal_format = cf.gl_enum();
-        uploaded.gl_type = 0;
-        put_level(levels, level, uploaded);
+        self.install_compressed(face, level, (width, height, 1), cf, data);
     }
 
     /// Patches one block-aligned rectangle of an existing compressed 2D/cube level.
@@ -1054,12 +1084,7 @@ impl Texture {
         height: u32,
         data: &[u8],
     ) {
-        let Some(level_ref) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) else {
-            return;
-        };
-        if let TexelData::Compressed(blocks) = &mut level_ref.data {
-            blocks.sub_update(x, y, 0, width, height, 1, data);
-        }
+        self.sub_update_compressed(face, level, (x, y, 0), (width, height, 1), data);
     }
 
     /// Installs one compressed 2D-array level from raw per-layer block bytes.
@@ -1076,29 +1101,7 @@ impl Texture {
         if level >= MAX_MIP_LEVELS {
             return;
         }
-        let depth = depth.max(1);
-        self.is_float = false;
-        self.ensure_faces();
-        let Some(levels) = self.faces.first_mut() else {
-            return;
-        };
-        ensure_levels(levels, level);
-        let mut uploaded = MipLevel::new(
-            width,
-            height,
-            depth,
-            TexFormat::Compressed(cf),
-            TexelData::Compressed(CompressedBlocks::new(
-                cf,
-                width,
-                height,
-                depth,
-                data.to_vec(),
-            )),
-        );
-        uploaded.gl_internal_format = cf.gl_enum();
-        uploaded.gl_type = 0;
-        put_level(levels, level, uploaded);
+        self.install_compressed(0, level, (width, height, depth.max(1)), cf, data);
     }
 
     /// Patches one block-aligned sub-box of an existing compressed 2D-array level.
@@ -1114,12 +1117,7 @@ impl Texture {
         depth: u32,
         data: &[u8],
     ) {
-        let Some(level_ref) = self.faces.first_mut().and_then(|l| l.get_mut(level)) else {
-            return;
-        };
-        if let TexelData::Compressed(blocks) = &mut level_ref.data {
-            blocks.sub_update(x, y, z, width, height, depth, data);
-        }
+        self.sub_update_compressed(0, level, (x, y, z), (width, height, depth), data);
     }
 
     /// Uploads one level of one face, mirroring `texImage2D` / `texSubImage2D`.
@@ -1335,6 +1333,20 @@ impl Texture {
         self.store_depth_level(face, level, width, height, depth[..texels].to_vec())
     }
 
+    /// Installs a freshly built single-image level under the storage rules uploads share.
+    fn install_plane_level(
+        &mut self,
+        face: usize,
+        level: usize,
+        width: u32,
+        height: u32,
+        format: TexFormat,
+        data: TexelData,
+    ) -> Result<(), &'static str> {
+        let uploaded = MipLevel::new(width, height, 1, format, data);
+        self.install_level(face, level, true, uploaded)
+    }
+
     /// Validates and installs one compact depth level, sharing `upload_2d`'s slot rules.
     pub(super) fn store_depth_level(
         &mut self,
@@ -1344,23 +1356,12 @@ impl Texture {
         height: u32,
         depth: Vec<f32>,
     ) -> Result<(), &'static str> {
-        let prev_format = self
+        let format = self
             .level_format(face, level)
             .filter(|format| format.is_depth())
             .unwrap_or(TexFormat::Depth32F);
-        let uploaded = MipLevel::new(
-            width,
-            height,
-            1,
-            prev_format,
-            TexelData::Depth(Rc::new(depth)),
-        );
-        self.install_level(face, level, true, uploaded)
-    }
-
-    /// Installs a prebuilt compact `f32` level, sharing `store_float_level`'s slot rules.
-    fn install_f32_level(&mut self, face: usize, level: usize, uploaded: MipLevel) {
-        let _ = self.install_level(face, level, true, uploaded);
+        let data = TexelData::Depth(Rc::new(depth));
+        self.install_plane_level(face, level, width, height, format, data)
     }
 
     /// Validates and installs one F32 level, sharing `upload_2d`'s slot rules.
@@ -1372,14 +1373,8 @@ impl Texture {
         height: u32,
         rgba: Vec<f32>,
     ) -> Result<(), &'static str> {
-        let uploaded = MipLevel::new(
-            width,
-            height,
-            1,
-            TexFormat::Rgba32F,
-            TexelData::F32(Rc::new(rgba)),
-        );
-        self.install_level(face, level, true, uploaded)
+        let data = TexelData::F32(Rc::new(rgba));
+        self.install_plane_level(face, level, width, height, TexFormat::Rgba32F, data)
     }
 
     /// Validates and installs one F16 level, sharing `upload_2d`'s slot rules.
@@ -1391,14 +1386,8 @@ impl Texture {
         height: u32,
         half: Vec<u16>,
     ) -> Result<(), &'static str> {
-        let uploaded = MipLevel::new(
-            width,
-            height,
-            1,
-            TexFormat::Rgba16F,
-            TexelData::F16(Rc::new(half)),
-        );
-        self.install_level(face, level, true, uploaded)
+        let data = TexelData::F16(Rc::new(half));
+        self.install_plane_level(face, level, width, height, TexFormat::Rgba16F, data)
     }
 
     /// Copies one level as RGBA8 into `out`; false when the level or room is missing.
@@ -1577,12 +1566,12 @@ impl Texture {
             if self.reuse_f32_channels(face, level, width, height, rgba, channels) {
                 return;
             }
-            let plane = match channels {
-                1 => TexelData::R32F(flip_channels(rgba, w, h, 1)),
-                _ => TexelData::Rg32F(flip_channels(rgba, w, h, 2)),
+            let plane = if channels == 1 {
+                TexelData::R32F(flip_channels(rgba, w, h, 1))
+            } else {
+                TexelData::Rg32F(flip_channels(rgba, w, h, 2))
             };
-            let uploaded = MipLevel::new(width, height, 1, format, plane);
-            self.install_f32_level(face, level, uploaded);
+            let _ = self.install_plane_level(face, level, width, height, format, plane);
             return;
         }
         let reused = self.reuse_rc_plane(
@@ -1734,47 +1723,21 @@ impl Texture {
         format: TexFormat,
         rgba: &[f32],
     ) {
-        if level >= MAX_MIP_LEVELS || face >= self.expected_faces() {
-            return;
-        }
         let Some((_, _, count)) = plane_fits(width, height, rgba.len(), 4) else {
             return;
         };
-        self.is_float = true;
-        self.ensure_faces();
-        let prev_gl = self.level_gl_format(face, level).unwrap_or((0, 0));
-        let Some(levels) = self.faces.get_mut(face) else {
-            return;
-        };
-        ensure_levels(levels, level);
-        let mut reused = false;
-        if let Some(l) = levels.get_mut(level) {
-            if l.width == width && l.height == height && l.depth.max(1) == 1 && l.format == format {
-                if let TexelData::F32(dst) = &mut l.data {
-                    if dst.len() == count {
-                        Rc::make_mut(dst).copy_from_slice(&rgba[..count]);
-                        reused = true;
-                    }
-                }
-            }
-            if reused {
-                l.set_y_flipped(true);
-            }
-        }
-        if reused {
-            return;
-        }
-        let mut stored = MipLevel::new(
+        let buf = Rc::new(rgba[..count].to_vec());
+        self.install_shared_topdown(
+            face,
+            level,
             width,
             height,
-            1,
+            true,
             format,
-            TexelData::F32(Rc::new(rgba[..count].to_vec())),
+            |f| f == format,
+            TexelData::F32,
+            buf,
         );
-        stored.gl_internal_format = prev_gl.0;
-        stored.gl_type = prev_gl.1;
-        stored.set_y_flipped(true);
-        put_level(levels, level, stored);
     }
 
     /// Installs a top-down RGBA32F plane as `F32` storage under `format` (`Rgba16F` or
@@ -1789,9 +1752,7 @@ impl Texture {
         format: TexFormat,
         buf: Rc<Vec<f32>>,
     ) {
-        let count = (width as usize)
-            .saturating_mul(height as usize)
-            .saturating_mul(4);
+        let count = plane_len(width, height, 4);
         if buf.len() != count {
             return;
         }
@@ -1819,7 +1780,7 @@ impl Texture {
         height: u32,
         depth: Rc<Vec<f32>>,
     ) -> bool {
-        let texels = (width as usize).saturating_mul(height as usize);
+        let texels = plane_len(width, height, 1);
         if depth.len() != texels {
             return false;
         }
@@ -1851,9 +1812,7 @@ impl Texture {
         height: u32,
         buf: Rc<Vec<u8>>,
     ) -> bool {
-        let count = (width as usize)
-            .saturating_mul(height as usize)
-            .saturating_mul(4);
+        let count = plane_len(width, height, 4);
         if buf.len() != count {
             return false;
         }
@@ -1974,9 +1933,7 @@ impl Texture {
         format: TexFormat,
         buf: Rc<Vec<u16>>,
     ) -> bool {
-        let count = (width as usize)
-            .saturating_mul(height as usize)
-            .saturating_mul(4);
+        let count = plane_len(width, height, 4);
         if buf.len() != count {
             return false;
         }

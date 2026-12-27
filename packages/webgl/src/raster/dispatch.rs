@@ -458,23 +458,6 @@ pub(super) const LATE_COLD_FLUSH: [ColdFlushFn; 3] = [
     cold_flush_mrt,
 ];
 
-/// Runtime-indexed covered-tile dispatch for untested draws, so the boundary quad loop
-/// stays small and L1i-resident while the covered strategies keep their own frames and
-/// register allocation.
-pub(super) type UntestedCoveredFn = for<'a, 'b> fn(&'a mut Raster<'b>, &PreparedTri, Rect);
-
-pub(super) fn untested_covered_affine(r: &mut Raster<'_>, tri: &PreparedTri, tile: Rect) {
-    r.tile_tri_opaque_untested_covered_affine(tri, tile);
-}
-
-pub(super) fn untested_covered_full(r: &mut Raster<'_>, tri: &PreparedTri, tile: Rect) {
-    r.tile_tri_opaque_untested_full(tri, tile);
-}
-
-/// `0` = covered affine box, `1` = full covered tile.
-pub(super) const UNTESTED_COVERED: [UntestedCoveredFn; 2] =
-    [untested_covered_affine, untested_covered_full];
-
 /// Runtime-indexed early-Z span dispatch: bit 1 `LEQUAL`, bit 0 covered.
 /// Each loop keeps its own frame and register allocation instead of one 42 KB function.
 pub(super) type ZlessSpanFn = for<'a, 'b> fn(&'a mut Raster<'b>, &PreparedTri, i32, i32, i32, i32);

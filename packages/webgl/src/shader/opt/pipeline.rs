@@ -87,6 +87,25 @@ pub(super) fn cleanup_prop_dce(
 
 /// Runs the copy propagation, single-definition copy and dead-op elimination fixpoint.
 #[inline(never)]
+/// Runs copy propagation and dead-code elimination unless the op stream is already clean.
+fn prop_dce(shader: &mut CompiledShader, scratch: &mut Scratch, clean: &mut CleanState) {
+    if !clean.skips(CLEAN_PROP | CLEAN_DCE, &shader.ops) {
+        cleanup_prop_dce(shader, scratch, clean);
+    }
+}
+
+/// Clusters and vectorizes the draw stream, then fuses the vector FMA patterns.
+fn vectorize_and_fuse(shader: &mut CompiledShader) {
+    let clustered = cluster_for_vectorization_owned(std::mem::take(&mut shader.ops));
+    shader.ops = vectorize_runs_owned(clustered);
+    fuse_vec_fmsub(shader);
+}
+
+/// Drops stores whose register value is overwritten before any read.
+fn drop_dead_stores(shader: &mut CompiledShader, scratch: &mut Scratch) {
+    shader.ops = eliminate_dead_stores(std::mem::take(&mut shader.ops), shader.num_regs, scratch);
+}
+
 pub(super) fn cleanup_prop_single_defs(
     shader: &mut CompiledShader,
     scratch: &mut Scratch,
@@ -199,9 +218,7 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
     if !clean.skips(CLEAN_PROP | CLEAN_DCE | CLEAN_SINGLE, &shader.ops) {
         cleanup_prop_single_defs(&mut shader, &mut scratch, &mut clean);
     }
-    let clustered = cluster_for_vectorization_owned(std::mem::take(&mut shader.ops));
-    shader.ops = vectorize_runs_owned(clustered);
-    fuse_vec_fmsub(&mut shader);
+    vectorize_and_fuse(&mut shader);
     // A second pass sees the vectorized `VecMaskedMov` bodies.
     fill_init_reg_flags(&shader, &mut inits, shader.num_regs);
     if let Some(converted) =
@@ -225,29 +242,19 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
     // The inlined early-return gates become constant `MaskPush`es here; dropping them exposes
     // the straight-line arms to the vector pass below.
     fold_constant_branches(&mut shader, &mut scratch);
-    if !clean.skips(CLEAN_PROP | CLEAN_DCE, &shader.ops) {
-        cleanup_prop_dce(&mut shader, &mut scratch, &mut clean);
-    }
+    prop_dce(&mut shader, &mut scratch, &mut clean);
     // Canonical constant arms let the selects a loop conversion exposed coalesce into `VecSelect`.
     canonicalize_constant_tuples(&mut shader, &mut scratch);
     pack_select_tuples(&mut shader);
-    let clustered = cluster_for_vectorization_owned(std::mem::take(&mut shader.ops));
-    shader.ops = vectorize_runs_owned(clustered);
-    fuse_vec_fmsub(&mut shader);
-    shader.ops = eliminate_dead_stores(
-        std::mem::take(&mut shader.ops),
-        shader.num_regs,
-        &mut scratch,
-    );
+    vectorize_and_fuse(&mut shader);
+    drop_dead_stores(&mut shader, &mut scratch);
     if !clean.skips(CLEAN_PROP | CLEAN_DCE | CLEAN_SINGLE, &shader.ops) {
         cleanup_prop_single_defs(&mut shader, &mut scratch, &mut clean);
     }
     fold_constants(&mut shader, &mut scratch);
     // Copy propagation can turn a gate's condition into a direct constant read; fold it now.
     fold_constant_branches(&mut shader, &mut scratch);
-    if !clean.skips(CLEAN_PROP | CLEAN_DCE, &shader.ops) {
-        cleanup_prop_dce(&mut shader, &mut scratch, &mut clean);
-    }
+    prop_dce(&mut shader, &mut scratch, &mut clean);
     // Integer and `sqrt` exponents lower to `Mul` chains and `Sqrt`/`Rsqrt`, not `Pow`.
     reduce_const_pow(&mut shader);
 
@@ -257,23 +264,17 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
     canonicalize_constant_tuples(&mut shader, &mut scratch);
     eliminate_dead_setup_ops(&mut shader, &mut scratch);
     fold_constants(&mut shader, &mut scratch);
-    if !clean.skips(CLEAN_PROP | CLEAN_DCE, &shader.ops) {
-        cleanup_prop_dce(&mut shader, &mut scratch, &mut clean);
-    }
+    prop_dce(&mut shader, &mut scratch, &mut clean);
     // The final fold turns the inlined early-return gates into constant `MaskPush`es; dropping
     // them here exposes the arms before allocation.
     fold_constant_branches(&mut shader, &mut scratch);
-    if !clean.skips(CLEAN_PROP | CLEAN_DCE, &shader.ops) {
-        cleanup_prop_dce(&mut shader, &mut scratch, &mut clean);
-    }
+    prop_dce(&mut shader, &mut scratch, &mut clean);
     // The final fold can create new constant tuples; canonicalize them again so shorter tuples
     // can share lanes and scalar reads follow the packed layout.
     canonicalize_constant_tuples(&mut shader, &mut scratch);
     // Passes after the last vectorization expose new contiguous runs (and new dot chains), so
     // pack them here while the register file is still pre-allocation.
-    let clustered = cluster_for_vectorization_owned(std::mem::take(&mut shader.ops));
-    shader.ops = vectorize_runs_owned(clustered);
-    fuse_vec_fmsub(&mut shader);
+    vectorize_and_fuse(&mut shader);
     // Dead writes into reused registers block copy-chain coalescing below; a straight-line
     // backward sweep removes them first.
     shader.ops = eliminate_dead_writes(std::mem::take(&mut shader.ops), shader.num_regs);
@@ -286,9 +287,7 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
     }
     // The last vectorization mints `VecMov`s after the copy chains ran, so propagate them once
     // more: reads of a copied range move to the copy's destination and the copy becomes dead.
-    if !clean.skips(CLEAN_PROP | CLEAN_DCE, &shader.ops) {
-        cleanup_prop_dce(&mut shader, &mut scratch, &mut clean);
-    }
+    prop_dce(&mut shader, &mut scratch, &mut clean);
     fill_read_counts(&shader.ops, shader.num_regs, &mut scratch.reads);
     shader.ops = fuse_dot3(std::mem::take(&mut shader.ops), &scratch.reads);
     cleanup_dce(&mut shader, &mut scratch, &mut clean);
@@ -299,11 +298,7 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
     rematerialize_overflow_constants(&mut shader);
     // Allocation gives a register whose value nothing reads again to the very next write, so the
     // block-local overwrite proof only succeeds once the register file has been compacted.
-    shader.ops = eliminate_dead_stores(
-        std::mem::take(&mut shader.ops),
-        shader.num_regs,
-        &mut scratch,
-    );
+    drop_dead_stores(&mut shader, &mut scratch);
     // Copy propagation can leave a run's sources non-contiguous until allocation maps them
     // together, so one merge pass here catches pairs the earlier passes could not; it does not
     // reorder, so the allocator's register mapping stays valid.
@@ -316,11 +311,7 @@ pub fn optimize_and_verify(raw: RawShader) -> Result<CompiledShader, String> {
     fuse_smoothstep(&mut shader, &mut scratch);
     fold_broadcast_vec_bins(&mut shader, &mut scratch);
     cleanup_dce(&mut shader, &mut scratch, &mut clean);
-    shader.ops = eliminate_dead_stores(
-        std::mem::take(&mut shader.ops),
-        shader.num_regs,
-        &mut scratch,
-    );
+    drop_dead_stores(&mut shader, &mut scratch);
     shader.ops = eliminate_dead_writes(std::mem::take(&mut shader.ops), shader.num_regs);
     emit_uniform_spans(&mut shader, &mut scratch);
     verify(&shader)?;

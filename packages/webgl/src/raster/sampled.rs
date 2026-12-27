@@ -324,7 +324,7 @@ impl<'a> Raster<'a> {
         let [t0, t1] = self.tris else {
             return false;
         };
-        if t0.inv_inv_w <= 0.0 || t1.inv_inv_w <= 0.0 {
+        if t0.affine_inv_inv_w() <= 0.0 || t1.affine_inv_inv_w() <= 0.0 {
             return false;
         }
         let Some([xmin, ymin, xmax, ymax]) = pair_bounds(&t0, &t1, MAX_RECT_COORD) else {
@@ -393,13 +393,21 @@ impl<'a> Raster<'a> {
             zless_tri(&mut self.zless, t0, x0, y0, x1, y1);
             let u0_tri = vary_triple(self.vary, t0.vary_base, s);
             let v0_tri = vary_triple(self.vary, t0.vary_base, s + 1);
-            let (gux0, guy0, guc0, gvx0, gvy0, gvc0) =
-                Self::affine_uv_grads(&self.zless, Lane4::splat_f32(t0.inv_inv_w), u0_tri, v0_tri);
+            let (gux0, guy0, guc0, gvx0, gvy0, gvc0) = Self::affine_uv_grads(
+                &self.zless,
+                Lane4::splat_f32(t0.affine_inv_inv_w()),
+                u0_tri,
+                v0_tri,
+            );
             zless_tri(&mut self.zless, t1, x0, y0, x1, y1);
             let u1_tri = vary_triple(self.vary, t1.vary_base, s);
             let v1_tri = vary_triple(self.vary, t1.vary_base, s + 1);
-            let (gux1, guy1, guc1, gvx1, gvy1, gvc1) =
-                Self::affine_uv_grads(&self.zless, Lane4::splat_f32(t1.inv_inv_w), u1_tri, v1_tri);
+            let (gux1, guy1, guc1, gvx1, gvy1, gvc1) = Self::affine_uv_grads(
+                &self.zless,
+                Lane4::splat_f32(t1.affine_inv_inv_w()),
+                u1_tri,
+                v1_tri,
+            );
             let lane0 = |v: Lane4| v.to_f32s()[0];
             if lane0(guy0).abs() > ZERO_GRAD_EPS
                 || lane0(gvx0).abs() > ZERO_GRAD_EPS

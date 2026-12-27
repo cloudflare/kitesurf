@@ -11,9 +11,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use crate::shader::ir::{
-    builtin_id, invariant_builtin, vert_out, AttribDesc, CompiledShader, GlType, Op, Precision,
-    RawShader, ShaderReflection, ShaderStage, TrivialFragment, UniformDesc, VaryingDesc,
-    MAX_VARYING_SLOTS,
+    builtin_id, invariant_builtin, vert_out, AttribDesc, CompiledShader, GlType, LinkSignatures,
+    Op, Precision, RawShader, ShaderReflection, ShaderStage, TrivialFragment, UniformDesc,
+    VaryingDesc, MAX_VARYING_SLOTS,
 };
 use crate::shader::opt;
 
@@ -45,17 +45,20 @@ fn packing_shape(ty: GlType) -> (u32, u32) {
     }
 }
 
+/// Grid footprint of one declared variable, `array_len` elements tall.
+fn pack_var(ty: GlType, array_len: u32) -> PackVar {
+    let (rows, cols) = packing_shape(ty);
+    PackVar {
+        rows: rows.saturating_mul(array_len.max(1)),
+        cols,
+    }
+}
+
 fn uniform_pack_vars(uniforms: &[UniformDesc]) -> Vec<PackVar> {
     uniforms
         .iter()
         .filter(|u| u.block_name.is_none() && !u.is_std140)
-        .map(|u| {
-            let (rows, cols) = packing_shape(u.ty);
-            PackVar {
-                rows: rows.saturating_mul(u.array_len.max(1)),
-                cols,
-            }
-        })
+        .map(|u| pack_var(u.ty, u.array_len))
         .collect()
 }
 
@@ -63,13 +66,7 @@ fn varying_pack_vars(varyings: &[VaryingDesc]) -> Vec<PackVar> {
     varyings
         .iter()
         .filter(|v| v.active)
-        .map(|v| {
-            let (rows, cols) = packing_shape(v.ty);
-            PackVar {
-                rows: rows.saturating_mul(v.array_len.max(1)),
-                cols,
-            }
-        })
+        .map(|v| pack_var(v.ty, v.array_len))
         .collect()
 }
 
@@ -119,137 +116,123 @@ fn pack_rows(vars: impl IntoIterator<Item = PackVar>, max_rows: u32) -> bool {
 }
 
 fn check_packing(vs: &RawShader, fs: &RawShader, err: &mut String) -> bool {
-    if !pack_rows(
-        uniform_pack_vars(&vs.reflection.uniforms),
-        MAX_VERTEX_UNIFORM_VECTORS,
-    ) {
-        err.clear();
-        err.push_str("vertex shader uses too many uniform vectors");
-        return false;
-    }
-    if !pack_rows(
-        uniform_pack_vars(&fs.reflection.uniforms),
-        MAX_FRAGMENT_UNIFORM_VECTORS,
-    ) {
-        err.clear();
-        err.push_str("fragment shader uses too many uniform vectors");
-        return false;
-    }
-    if !pack_rows(
-        varying_pack_vars(&vs.reflection.varyings),
-        MAX_VARYING_VECTORS,
-    ) {
-        err.clear();
-        err.push_str("vertex shader uses too many varying vectors");
-        return false;
-    }
-    if !pack_rows(
-        varying_pack_vars(&fs.reflection.varyings),
-        MAX_VARYING_VECTORS,
-    ) {
-        err.clear();
-        err.push_str("fragment shader uses too many varying vectors");
-        return false;
+    let checks = [
+        (
+            "vertex shader uses too many uniform vectors",
+            uniform_pack_vars(&vs.reflection.uniforms),
+            MAX_VERTEX_UNIFORM_VECTORS,
+        ),
+        (
+            "fragment shader uses too many uniform vectors",
+            uniform_pack_vars(&fs.reflection.uniforms),
+            MAX_FRAGMENT_UNIFORM_VECTORS,
+        ),
+        (
+            "vertex shader uses too many varying vectors",
+            varying_pack_vars(&vs.reflection.varyings),
+            MAX_VARYING_VECTORS,
+        ),
+        (
+            "fragment shader uses too many varying vectors",
+            varying_pack_vars(&fs.reflection.varyings),
+            MAX_VARYING_VECTORS,
+        ),
+    ];
+    for (message, vars, max_rows) in checks {
+        if !pack_rows(vars, max_rows) {
+            err.clear();
+            err.push_str(message);
+            return false;
+        }
     }
     true
 }
 
-/// Writes `prefix + name + suffix` to `err` and returns `false` for a failed link step.
+/// Writes `args` to `err` and returns `false` for a failed link step. Kept out of line so the
+/// formatting machinery exists once instead of at every link failure site.
 #[inline(never)]
-fn set_error_named(err: &mut String, prefix: &str, name: &str, suffix: &str) -> bool {
+fn fail_fmt(err: &mut String, args: core::fmt::Arguments<'_>) -> bool {
     err.clear();
-    err.push_str(prefix);
-    err.push_str(name);
-    err.push_str(suffix);
+    let _ = err.write_fmt(args);
     false
+}
+
+/// Clears `err`, writes a formatted link failure message, and evaluates to `false`.
+macro_rules! fail {
+    ($err:expr, $($arg:tt)+) => {
+        fail_fmt($err, format_args!($($arg)+))
+    };
+}
+
+/// Writes `prefix + name + suffix` to `err` and returns `false` for a failed link step.
+fn set_error_named(err: &mut String, prefix: &str, name: &str, suffix: &str) -> bool {
+    fail!(err, "{prefix}{name}{suffix}")
 }
 
 /// Writes an attribute location-range error to `err` and returns `false`.
-#[inline(never)]
 fn fail_attribute_range(err: &mut String, name: &str, location: u32, count: u32) -> bool {
-    err.clear();
-    let _ = write!(
+    fail!(
         err,
         "attribute '{}' location {location} is out of range for {count} location(s)",
         name
-    );
-    false
+    )
 }
 
 /// Writes a duplicate attribute location error to `err` and returns `false`.
-#[inline(never)]
 fn fail_shared_location(err: &mut String, location: u32) -> bool {
-    err.clear();
-    let _ = write!(err, "two attributes share location {location}");
-    false
+    fail!(err, "two attributes share location {location}")
 }
 
 /// Writes a bound attribute location-range error to `err` and returns `false`.
-#[inline(never)]
 fn fail_bound_range(err: &mut String, name: &str, location: u32, count: u32) -> bool {
-    err.clear();
-    let _ = write!(
+    fail!(
         err,
         "bindAttribLocation('{name}') location {location} is out of range for {count} location(s)"
-    );
-    false
+    )
 }
 
 /// Writes a bound attribute location-taken error to `err` and returns `false`.
-#[inline(never)]
 fn fail_bound_taken(err: &mut String, name: &str, location: u32) -> bool {
-    err.clear();
-    let _ = write!(
+    fail!(
         err,
         "bindAttribLocation('{name}') location {location} is already taken"
-    );
-    false
+    )
 }
 
 /// Writes a varying type-mismatch error to `err` and returns `false`.
-#[inline(never)]
 fn fail_varying_type(err: &mut String, name: &str, v_ty: GlType, f_ty: GlType) -> bool {
-    err.clear();
-    let _ = write!(
+    fail!(
         err,
         "varying '{}' is {:?} in the vertex shader but {:?} in the fragment shader",
-        name, v_ty, f_ty
-    );
-    false
+        name,
+        v_ty,
+        f_ty
+    )
 }
 
 /// Writes a varying invariance mismatch error to `err` and returns `false`.
-#[inline(never)]
 fn fail_varying_invariance(err: &mut String, name: &str) -> bool {
-    err.clear();
-    let _ = write!(
+    fail!(
         err,
         "varying '{}' must be invariant in both shaders or neither",
         name
-    );
-    false
+    )
 }
 
 /// Writes a builtin invariant pairing error to `err` and returns `false`.
-#[inline(never)]
 fn fail_builtin_invariance(err: &mut String, fragment: &str, vertex: &str) -> bool {
-    err.clear();
-    let _ = write!(
+    fail!(
         err,
         "invariant {fragment} requires invariant {vertex} in the vertex shader"
-    );
-    false
+    )
 }
 
 /// Writes a too-many-varying-slots error to `err` and returns `false`.
-#[inline(never)]
 fn fail_varying_slots(err: &mut String) -> bool {
-    err.clear();
-    let _ = write!(
+    fail!(
         err,
         "varyings need more than {MAX_VARYING_SLOTS} scalar slots"
-    );
-    false
+    )
 }
 
 /// An empty stage used to construct a `LinkedProgram` without a large stack temporary.
@@ -618,16 +601,41 @@ fn link_attributes(
     }
 
     // Keep reflection consistent with the rewritten bytecode.
-    for desc in &mut vs.reflection.attributes {
-        if let Some(linked) = out
-            .iter()
-            .find(|linked| !linked.builtin && linked.name == desc.name)
-        {
-            desc.slot_start = linked.vs_slot;
-            desc.location = Some(linked.location);
-        }
-    }
+    refresh_attrib_locations(&mut vs.reflection.attributes, out);
     true
+}
+
+/// Records one surviving varying at `slot` in both stages.
+fn push_linked_varying(out: &mut Vec<LinkedVarying>, v: &VaryingDesc, flat: bool, slot: u16) {
+    out.push(LinkedVarying {
+        name: v.name.clone(),
+        ty: v.ty,
+        array_len: v.array_len,
+        flat,
+        vs_slot: slot,
+        fs_slot: slot,
+        scalar_count: v.scalar_count,
+    });
+}
+
+/// Rewrites vertex varying stores through `map`; a dropped slot becomes a self-`Mov` so op
+/// indices and jump targets stay put. `gl_Position`/`gl_PointSize` sit below `VARYING_BASE`.
+fn remap_store_outputs(vs: &mut RawShader, map: impl Fn(u16) -> Option<u16>) {
+    for op in &mut vs.ops {
+        *op = match *op {
+            Op::StoreOutput { slot, src } if slot >= vert_out::VARYING_BASE => match map(slot) {
+                Some(slot) => Op::StoreOutput { slot, src },
+                None => Op::Mov { dst: src, src },
+            },
+            Op::VecStoreOutput { src, slot, count } if slot >= vert_out::VARYING_BASE => {
+                match map(slot) {
+                    Some(slot) => Op::VecStoreOutput { src, slot, count },
+                    None => Op::Mov { dst: src, src },
+                }
+            }
+            op => op,
+        };
+    }
 }
 
 /// Matches fragment inputs to vertex outputs and compacts both into `0..total`.
@@ -682,15 +690,7 @@ fn link_varyings(
                     Some(vert_out::VARYING_BASE + next_slot + k),
                 );
             }
-            out.push(LinkedVarying {
-                name: v.name.clone(),
-                ty: v.ty,
-                array_len: v.array_len,
-                flat: v.flat,
-                vs_slot: next_slot,
-                fs_slot: next_slot,
-                scalar_count: count,
-            });
+            push_linked_varying(out, v, v.flat, next_slot);
             linked_vs[vi] = Some((next_slot, v.flat));
             next_slot += count;
             continue;
@@ -729,15 +729,7 @@ fn link_varyings(
             );
             fs_remap.insert(f.slot_start + k, next_slot + k);
         }
-        out.push(LinkedVarying {
-            name: v.name.clone(),
-            ty: v.ty,
-            array_len: v.array_len,
-            flat,
-            vs_slot: next_slot,
-            fs_slot: next_slot,
-            scalar_count: count,
-        });
+        push_linked_varying(out, v, flat, next_slot);
         linked_vs[vi] = Some((next_slot, flat));
         linked_fs[index] = Some((next_slot, flat));
         next_slot += count;
@@ -869,6 +861,22 @@ fn loaded_varying_slots(fs: &RawShader, live: &[bool]) -> u64 {
     slots
 }
 
+/// Drops descriptors with no surviving varying and re-points the rest at their compacted slot.
+fn sync_varying_descs(
+    descs: &mut Vec<VaryingDesc>,
+    kept: &[LinkedVarying],
+    slot: fn(&LinkedVarying) -> u16,
+) {
+    descs.retain_mut(|desc| match kept.iter().find(|v| v.name == desc.name) {
+        Some(v) => {
+            desc.slot_start = slot(v);
+            desc.flat = v.flat;
+            true
+        }
+        None => false,
+    });
+}
+
 /// Drops every varying no fragment load reads and compacts the survivors into `0..total`. A dead
 /// vertex store becomes a self-`Mov` so jump targets stay put, and dead-op elimination then
 /// removes the vertex math behind it. A varying transform feedback captures is never dropped.
@@ -914,23 +922,7 @@ fn prune_unread_varyings(
     }
 
     // `gl_Position` and `gl_PointSize` sit below `VARYING_BASE` and are never touched here.
-    for op in &mut vs.ops {
-        *op = match *op {
-            Op::StoreOutput { slot, src } if slot >= vert_out::VARYING_BASE => {
-                match vs_remap.get(&slot) {
-                    Some(&slot) => Op::StoreOutput { slot, src },
-                    None => Op::Mov { dst: src, src },
-                }
-            }
-            Op::VecStoreOutput { src, slot, count } if slot >= vert_out::VARYING_BASE => {
-                match vs_remap.get(&slot) {
-                    Some(&slot) => Op::VecStoreOutput { src, slot, count },
-                    None => Op::Mov { dst: src, src },
-                }
-            }
-            op => op,
-        };
-    }
+    remap_store_outputs(vs, |slot| vs_remap.get(&slot).copied());
     // A dropped slot's loads are dead too, so they become self-`Mov`s that keep op indices.
     for op in &mut fs.ops {
         *op = match *op {
@@ -946,26 +938,8 @@ fn prune_unread_varyings(
         };
     }
 
-    vs.reflection
-        .varyings
-        .retain_mut(|desc| match kept.iter().find(|v| v.name == desc.name) {
-            Some(v) => {
-                desc.slot_start = v.vs_slot;
-                desc.flat = v.flat;
-                true
-            }
-            None => false,
-        });
-    fs.reflection
-        .varyings
-        .retain_mut(|desc| match kept.iter().find(|v| v.name == desc.name) {
-            Some(v) => {
-                desc.slot_start = v.fs_slot;
-                desc.flat = v.flat;
-                true
-            }
-            None => false,
-        });
+    sync_varying_descs(&mut vs.reflection.varyings, &kept, |v| v.vs_slot);
+    sync_varying_descs(&mut fs.reflection.varyings, &kept, |v| v.fs_slot);
 
     *varyings = kept;
     *total_varying_slots = next;
@@ -1038,32 +1012,13 @@ pub(crate) fn compact_live_varying_slots(
         }
     }
 
-    for op in &mut vs.ops {
-        *op = match *op {
-            Op::StoreOutput { slot, src } if slot >= vert_out::VARYING_BASE => {
-                let old = usize::from(slot - vert_out::VARYING_BASE);
-                match slot_map.get(old).copied().flatten() {
-                    Some(mapped) => Op::StoreOutput {
-                        slot: vert_out::VARYING_BASE + mapped,
-                        src,
-                    },
-                    None => Op::Mov { dst: src, src },
-                }
-            }
-            Op::VecStoreOutput { src, slot, count } if slot >= vert_out::VARYING_BASE => {
-                let old = usize::from(slot - vert_out::VARYING_BASE);
-                match slot_map.get(old).copied().flatten() {
-                    Some(mapped) => Op::VecStoreOutput {
-                        src,
-                        slot: vert_out::VARYING_BASE + mapped,
-                        count,
-                    },
-                    None => Op::Mov { dst: src, src },
-                }
-            }
-            other => other,
-        };
-    }
+    remap_store_outputs(vs, |slot| {
+        slot_map
+            .get(usize::from(slot - vert_out::VARYING_BASE))
+            .copied()
+            .flatten()
+            .map(|mapped| vert_out::VARYING_BASE + mapped)
+    });
 
     // Order-preserving compaction over `used_mask` keeps every `VecLoadInput` range contiguous.
     for op in fs.setup_ops.iter_mut().chain(fs.ops.iter_mut()) {
@@ -1120,6 +1075,72 @@ fn same_varying_key(v: &VaryingDesc, f: &VaryingDesc) -> bool {
     }
 }
 
+/// One stage's link-only signature list, empty when the stage carries none.
+fn sigs<'a>(
+    r: &'a ShaderReflection,
+    pick: fn(&'a LinkSignatures) -> &'a [(String, String)],
+) -> &'a [(String, String)] {
+    r.link_sigs.as_deref().map_or(&[], pick)
+}
+
+/// True when every struct uniform in `mine` has a matching signature in `theirs` and no uniform
+/// in the other stage names a struct only this stage declares.
+fn check_struct_sigs(
+    mine: &[(String, String)],
+    theirs: &[(String, String)],
+    their_uniforms: &[UniformDesc],
+    none_suffix: &str,
+    err: &mut String,
+) -> bool {
+    const DIFF: &str = "' has different types or precision in the two stages";
+    for (root, sig) in mine {
+        let suffix = match theirs.iter().find(|(n, _)| n == root) {
+            Some((_, other)) if other != sig => DIFF,
+            Some(_) => continue,
+            None if their_uniforms
+                .iter()
+                .any(|u| u.name == *root || u.name.starts_with(&format!("{root}."))) =>
+            {
+                none_suffix
+            }
+            None => continue,
+        };
+        return set_error_named(err, "uniform struct '", root, suffix);
+    }
+    true
+}
+
+/// A uniform record holding only one stage's fields; the other stage fills in during merge.
+fn linked_uniform(u: &UniformDesc, vertex: bool) -> LinkedUniform {
+    let (vs_offset, fs_offset) = if vertex {
+        (Some(u.offset), None)
+    } else {
+        (None, Some(u.offset))
+    };
+    let (vs_sampler, fs_sampler) = if vertex {
+        (u.sampler_slot, None)
+    } else {
+        (None, u.sampler_slot)
+    };
+    LinkedUniform {
+        name: u.name.clone(),
+        ty: u.ty,
+        array_len: u.array_len,
+        is_array: u.is_array,
+        vs_offset,
+        fs_offset,
+        vs_sampler,
+        fs_sampler,
+        block_name: u.block_name.clone(),
+        array_stride: u.array_stride,
+        matrix_stride: u.matrix_stride,
+        is_row_major: u.is_row_major,
+        block_data_size: u.block_data_size,
+        is_std140: u.is_std140,
+        precision: u.precision,
+    }
+}
+
 #[inline(never)]
 fn merge_uniforms(
     vs: &RawShader,
@@ -1129,75 +1150,21 @@ fn merge_uniforms(
 ) -> bool {
     out.clear();
     out.reserve(vs.reflection.uniforms.len() + fs.reflection.uniforms.len());
-    let vs_structs = vs
-        .reflection
-        .link_sigs
-        .as_deref()
-        .map_or(&[][..], |s| s.uniform_structs.as_slice());
-    let fs_structs = fs
-        .reflection
-        .link_sigs
-        .as_deref()
-        .map_or(&[][..], |s| s.uniform_structs.as_slice());
-    let vs_blocks = vs
-        .reflection
-        .link_sigs
-        .as_deref()
-        .map_or(&[][..], |s| s.uniform_blocks.as_slice());
-    let fs_blocks = fs
-        .reflection
-        .link_sigs
-        .as_deref()
-        .map_or(&[][..], |s| s.uniform_blocks.as_slice());
-    for (root, sig) in vs_structs {
-        match fs_structs.iter().find(|(n, _)| n == root) {
-            Some((_, other)) if other != sig => {
-                return set_error_named(
-                    err,
-                    "uniform struct '",
-                    root,
-                    "' has different types or precision in the two stages",
-                );
-            }
-            None if fs
-                .reflection
-                .uniforms
-                .iter()
-                .any(|u| u.name == *root || u.name.starts_with(&format!("{root}."))) =>
-            {
-                return set_error_named(
-                    err,
-                    "uniform struct '",
-                    root,
-                    "' has different types or precision in the two stages",
-                );
-            }
-            _ => {}
-        }
-    }
-    for (root, sig) in fs_structs {
-        if let Some((_, other)) = vs_structs.iter().find(|(n, _)| n == root) {
-            if other != sig {
-                return set_error_named(
-                    err,
-                    "uniform struct '",
-                    root,
-                    "' has different types or precision in the two stages",
-                );
-            }
-        } else if vs
-            .reflection
-            .uniforms
-            .iter()
-            .any(|u| u.name == *root || u.name.starts_with(&format!("{root}.")))
-        {
-            return set_error_named(
-                err,
-                "uniform struct '",
-                root,
-                "' has different types in the two stages",
-            );
-        }
+    let vs_structs = sigs(&vs.reflection, |s| s.uniform_structs.as_slice());
+    let fs_structs = sigs(&fs.reflection, |s| s.uniform_structs.as_slice());
+    let vs_blocks = sigs(&vs.reflection, |s| s.uniform_blocks.as_slice());
+    let fs_blocks = sigs(&fs.reflection, |s| s.uniform_blocks.as_slice());
+    const DIFF: &str = "' has different types or precision in the two stages";
+    if !check_struct_sigs(vs_structs, fs_structs, &fs.reflection.uniforms, DIFF, err)
+        || !check_struct_sigs(
+            fs_structs,
+            vs_structs,
+            &vs.reflection.uniforms,
+            "' has different types in the two stages",
+            err,
+        )
+    {
+        return false;
     }
     for (name, sig) in vs_blocks {
         if let Some((_, other)) = fs_blocks.iter().find(|(n, _)| n == name) {
@@ -1216,23 +1183,7 @@ fn merge_uniforms(
     for u in &vs.reflection.uniforms {
         let key = (u.block_name.clone(), uniform_key(&u.name).to_string());
         by_key.entry(key).or_insert(out.len());
-        out.push(LinkedUniform {
-            name: u.name.clone(),
-            ty: u.ty,
-            array_len: u.array_len,
-            is_array: u.is_array,
-            vs_offset: Some(u.offset),
-            fs_offset: None,
-            vs_sampler: u.sampler_slot,
-            fs_sampler: None,
-            block_name: u.block_name.clone(),
-            array_stride: u.array_stride,
-            matrix_stride: u.matrix_stride,
-            is_row_major: u.is_row_major,
-            block_data_size: u.block_data_size,
-            is_std140: u.is_std140,
-            precision: u.precision,
-        });
+        out.push(linked_uniform(u, true));
     }
     for u in &fs.reflection.uniforms {
         let key = (u.block_name.clone(), uniform_key(&u.name).to_string());
@@ -1273,23 +1224,7 @@ fn merge_uniforms(
             existing.is_std140 |= u.is_std140;
         } else {
             by_key.insert(key, out.len());
-            out.push(LinkedUniform {
-                name: u.name.clone(),
-                ty: u.ty,
-                array_len: u.array_len,
-                is_array: u.is_array,
-                vs_offset: None,
-                fs_offset: Some(u.offset),
-                vs_sampler: None,
-                fs_sampler: u.sampler_slot,
-                block_name: u.block_name.clone(),
-                array_stride: u.array_stride,
-                matrix_stride: u.matrix_stride,
-                is_row_major: u.is_row_major,
-                block_data_size: u.block_data_size,
-                is_std140: u.is_std140,
-                precision: u.precision,
-            });
+            out.push(linked_uniform(u, false));
         }
     }
     true

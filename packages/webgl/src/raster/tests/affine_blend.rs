@@ -59,11 +59,11 @@ pub(super) fn affine_triangle(n: usize) -> Vec<ClipVertex> {
         .collect()
 }
 
-/// The direct affine strip path must match the generic tile interpolation within one
+/// The affine-varying fast path must match the generic tile interpolation within one
 /// byte across varying counts 1..8, odd tile grids, and overlapping triangles that
 /// leave a previous triangle's batch pending.
 #[test]
-pub(super) fn direct_affine_strip_matches_generic_across_varyings() {
+pub(super) fn affine_varying_fast_path_matches_generic() {
     let sizes = [(37u32, 29u32), (53, 31)];
     for n in 1..=8usize {
         let prog = affine_varying_program(n, false);
@@ -94,17 +94,13 @@ pub(super) fn direct_affine_strip_matches_generic_across_varyings() {
                 &mut fast,
                 &mut vm,
             );
-            assert!(
-                raster.direct_affine_quads > 0,
-                "fine direct affine path not exercised for {n} varyings on {w}x{h}"
-            );
             let generic = render_untested(&prog, &generic_state(st), &verts, w, h);
             assert_pixels_close(&fast, &generic, 1);
             assert!(fast.primary_rgba8().unwrap().iter().any(|&b| b != 0));
         }
 
         // A small partial triangle in the first tile leaves pending quads before the
-        // huge covered triangle starts; the direct path must flush them first.
+        // huge covered triangle starts; the fast path must flush them first.
         let (w, h) = (37u32, 29u32);
         let mut multi = Vec::new();
         for (x, y) in [
@@ -141,10 +137,6 @@ pub(super) fn direct_affine_strip_matches_generic_across_varyings() {
             &st,
             &mut fast,
             &mut vm,
-        );
-        assert!(
-            raster.direct_affine_quads > 0,
-            "multi-triangle direct affine path not exercised for {n} varyings"
         );
         let generic = render_untested(&prog, &generic_state(st), &multi, w, h);
         assert_pixels_close(&fast, &generic, 1);
