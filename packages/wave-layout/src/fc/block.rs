@@ -9,6 +9,7 @@ use crate::context::{
     ConstraintSpace, ExclusionSpace, FloatBandSide, FloatExclusion, MarginStrut, OofCandidate,
     OofStaticPosition,
 };
+use crate::fc::align::{inline_start_side, PhysSide};
 use crate::fc::block_flow::{FlowEnds, FlowStart, FlowState, FEW_CHILDREN};
 use crate::fc::inline_block_baseline::{baseline_source, hides_baselines, BaselineSource};
 use crate::fc::multicol::ColumnTrial;
@@ -2163,7 +2164,8 @@ mod inner {
         if matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) { return true; }
         if style.has_contain_cb() || style.is_size_container() { return true; }
         if style.align_content() != AlignValue::Normal && style.align_content() != AlignValue::LastBaseline { return true; }
-        matches!(style.display, DisplayMode::InlineBlock | DisplayMode::FlowRoot | DisplayMode::TableCell | DisplayMode::Flex | DisplayMode::InlineFlex | DisplayMode::Grid | DisplayMode::InlineGrid | DisplayMode::Table | DisplayMode::InlineTable)
+        matches!(style.display, DisplayMode::FlowRoot)
+            || BoxKind::from_display(style.display).is_some_and(BoxKind::establishes_bfc)
     }
 
     fn body_overflow_propagates(ctx: &LayoutCtx<'_>, box_id: BoxId) -> bool {
@@ -2420,15 +2422,8 @@ mod inner {
         if safe && free < 0.0 {
             return 0.0;
         }
-        let start_right = match (mode, dir) {
-            (WritingMode::HorizontalTb, Direction::Ltr) => false,
-            (WritingMode::HorizontalTb, Direction::Rtl) => true,
-            (WritingMode::SidewaysLr, Direction::Ltr) => true,
-            (WritingMode::SidewaysLr, Direction::Rtl) => false,
-            (_, Direction::Ltr) => false,
-            (_, Direction::Rtl) => true,
-        };
         let horizontal = !mode.is_vertical();
+        let start_right = inline_start_side(mode, dir) == PhysSide::Right;
         let to_end = match justify {
             AlignValue::Center => return free * 0.5,
             AlignValue::End | AlignValue::FlexEnd | AlignValue::SelfEnd => true,

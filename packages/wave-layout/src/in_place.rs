@@ -352,15 +352,7 @@ impl LayoutEngine {
         let (Some(child), Some(parent)) = (self.boxes.get(child), self.boxes.get(parent)) else {
             return false;
         };
-        let lays_out_blocks = matches!(
-            parent.kind,
-            BoxKind::Block
-                | BoxKind::AnonymousBlock
-                | BoxKind::InlineBlock
-                | BoxKind::TableCell
-                | BoxKind::TableCaption
-        );
-        lays_out_blocks
+        parent.kind.is_block_container()
             && !has_legend(doc, parent)
             && is_stretched(self.boxes.style_by_id(parent.style_id).justify_items())
             && fills_its_container(child, self.boxes.style_by_id(child.style_id))

@@ -7,6 +7,7 @@
 
 use super::AxisInput;
 use crate::context::OofStaticPosition;
+use crate::fc::align::{align_side, start_side_from, AlignSide};
 use crate::fc::anchor::Anchors;
 use crate::geometry::WritingMode;
 use crate::style_extract::{AlignValue, BoxStyle};
@@ -135,21 +136,19 @@ impl Alignment {
         if self.is_safe && free < 0.0 {
             return Some(start + if is_reversed.container { free } else { 0.0 });
         }
-        let is_at_end = match self.value {
-            AlignValue::Center => None,
-            AlignValue::End | AlignValue::FlexEnd | AlignValue::LastBaseline => {
-                Some(!is_reversed.container)
-            }
-            AlignValue::SelfStart => Some(is_reversed.own),
-            AlignValue::SelfEnd => Some(!is_reversed.own),
-            AlignValue::Left if horizontal => Some(false),
-            AlignValue::Right if horizontal => Some(true),
-            _ => Some(is_reversed.container),
-        };
-        let place = match is_at_end {
+        let start_side = start_side_from(horizontal, is_reversed.container);
+        let own_side = start_side_from(horizontal, is_reversed.own);
+        let place = match align_side(self.value, start_side, own_side, horizontal) {
             None => start + free * 0.5,
-            Some(true) => start + free,
-            Some(false) => start,
+            Some(side) => {
+                // The physical end is the logical start when the container's start is that end.
+                let at_end = (side == AlignSide::Start) == is_reversed.container;
+                if at_end {
+                    start + free
+                } else {
+                    start
+                }
+            }
         };
         if self.is_unsafe {
             return Some(place);

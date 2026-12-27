@@ -2,6 +2,8 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use crate::fc::align::{offset_from_side, AxisMapping, PhysSide};
+
 /// Writing mode selecting the logical inline and block axes.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub enum WritingMode {
@@ -271,21 +273,21 @@ impl PhysicalEdges {
         }
     }
 
-    fn set(&mut self, side: Side, value: f32) {
+    fn set(&mut self, side: PhysSide, value: f32) {
         match side {
-            Side::Top => self.top = value,
-            Side::Right => self.right = value,
-            Side::Bottom => self.bottom = value,
-            Side::Left => self.left = value,
+            PhysSide::Top => self.top = value,
+            PhysSide::Right => self.right = value,
+            PhysSide::Bottom => self.bottom = value,
+            PhysSide::Left => self.left = value,
         }
     }
 
-    fn get(&self, side: Side) -> f32 {
+    fn get(&self, side: PhysSide) -> f32 {
         match side {
-            Side::Top => self.top,
-            Side::Right => self.right,
-            Side::Bottom => self.bottom,
-            Side::Left => self.left,
+            PhysSide::Top => self.top,
+            PhysSide::Right => self.right,
+            PhysSide::Bottom => self.bottom,
+            PhysSide::Left => self.left,
         }
     }
 }
@@ -300,65 +302,6 @@ pub(crate) fn ceil_to_layout_unit(value: f32) -> f32 {
 pub struct IntrinsicSizes {
     pub min_content: f32,
     pub max_content: f32,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Side {
-    Top,
-    Right,
-    Bottom,
-    Left,
-}
-
-impl Side {
-    fn opposite(self) -> Self {
-        match self {
-            Side::Top => Side::Bottom,
-            Side::Right => Side::Left,
-            Side::Bottom => Side::Top,
-            Side::Left => Side::Right,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct AxisMapping {
-    inline_start: Side,
-    inline_end: Side,
-    block_start: Side,
-    block_end: Side,
-}
-
-impl AxisMapping {
-    fn new(mode: WritingMode, dir: Direction) -> Self {
-        let inline_start = match (mode, dir) {
-            (WritingMode::HorizontalTb, Direction::Ltr) => Side::Left,
-            (WritingMode::HorizontalTb, Direction::Rtl) => Side::Right,
-            (WritingMode::SidewaysLr, Direction::Ltr) => Side::Bottom,
-            (WritingMode::SidewaysLr, Direction::Rtl) => Side::Top,
-            (_, Direction::Ltr) => Side::Top,
-            (_, Direction::Rtl) => Side::Bottom,
-        };
-        let block_start = match mode {
-            WritingMode::HorizontalTb => Side::Top,
-            WritingMode::VerticalRl | WritingMode::SidewaysRl => Side::Right,
-            WritingMode::VerticalLr | WritingMode::SidewaysLr => Side::Left,
-        };
-        Self {
-            inline_start,
-            inline_end: inline_start.opposite(),
-            block_start,
-            block_end: block_start.opposite(),
-        }
-    }
-}
-
-fn offset_from_side(container: PhysicalSize, side: Side, position: f32, extent: f32) -> f32 {
-    match side {
-        Side::Left | Side::Top => position,
-        Side::Right => container.width - position - extent,
-        Side::Bottom => container.height - position - extent,
-    }
 }
 
 #[cfg(test)]

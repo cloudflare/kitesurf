@@ -13,7 +13,7 @@ use wave_dom::{Document, NodeId};
 use wave_text::bidi_segment::{collapse_whitespace_into, WhiteSpaceMode};
 use wave_text::first_letter::{find_first_letter, FirstLetter};
 
-use super::{is_direct_inline_host, Builder};
+use super::Builder;
 use crate::box_tree::{is_inline_level_box, BoxKind, PseudoSource, StyleId, TextSlice};
 use crate::style_extract::{extract_box_style, FloatSide, PositionKind};
 use crate::BoxId;
@@ -79,7 +79,7 @@ impl Builder<'_> {
         }
         let is_block = kind == BoxKind::Block && !is_aside;
         let own = node.filter(|&node| {
-            is_direct_inline_host(kind)
+            kind.is_direct_inline_host()
                 && self
                     .doc
                     .probe_pseudo_style(node, PseudoElement::FirstLetter)

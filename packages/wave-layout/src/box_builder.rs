@@ -828,7 +828,7 @@ impl Builder<'_> {
             || legend.is_some()
             || self.has_generated_pseudo(node)
             || self.first_letter.is_searching();
-        if is_direct_inline_host(kind)
+        if kind.is_direct_inline_host()
             && !needs_full
             && !is_editing_host(self.doc, node)
             && !self.tree.style_by_id(style).is_multicol()
@@ -853,7 +853,7 @@ impl Builder<'_> {
         }
         self.legend = outer_legend;
         self.push_pseudo(node, PseudoElement::After);
-        if holds_placeholder_line(kind)
+        if kind.holds_placeholder_line()
             && el.local_name != local_name!("fieldset")
             && is_editing_host(self.doc, node)
             && !self.child_stack[mark..]
@@ -1192,7 +1192,7 @@ impl Builder<'_> {
         if matches!(
             kind,
             BoxKind::Table | BoxKind::TableRow | BoxKind::TableColumn | BoxKind::TableColumnGroup
-        ) || is_table_section(kind)
+        ) || kind.is_table_section()
         {
             return false;
         }
@@ -1206,7 +1206,7 @@ impl Builder<'_> {
         if children.iter().any(|&id| self.is_orphan_table_internal(id)) {
             return false;
         }
-        if is_block_container(kind) {
+        if kind.wraps_mixed_children() {
             let mut has_block = self.tree.style_by_id(style).is_multicol();
             let mut has_inline = false;
             for &id in children {
@@ -1241,7 +1241,7 @@ impl Builder<'_> {
             return children;
         }
         let mut out = match kind {
-            kind if kind == BoxKind::Table || is_table_section(kind) => {
+            kind if kind == BoxKind::Table || kind.is_table_section() => {
                 self.fixup_table_children(children, style, kind)
             }
             BoxKind::TableRow => self.fixup_row_children(children, style),
@@ -1258,7 +1258,7 @@ impl Builder<'_> {
         if self.saw_ruby_text && !self.is_ruby_container(style) {
             out = self.wrap_orphan_annotations(out, style);
         }
-        if is_block_container(kind) {
+        if kind.wraps_mixed_children() {
             out = self.wrap_mixed_children(out, style);
         }
         if matches!(kind, BoxKind::Flex | BoxKind::Grid) {
@@ -1356,7 +1356,7 @@ impl Builder<'_> {
     }
 
     fn is_valid_table_child(&self, id: BoxId) -> bool {
-        self.box_kind(id).is_some_and(is_table_internal_kind)
+        self.box_kind(id).is_some_and(BoxKind::is_table_internal)
     }
 
     fn trim_collapsible_table_whitespace<'b>(&self, mut run: &'b [BoxId]) -> &'b [BoxId] {
@@ -1597,7 +1597,7 @@ impl Builder<'_> {
 
     fn is_orphan_table_internal(&self, id: BoxId) -> bool {
         self.box_kind(id)
-            .is_some_and(|kind| matches!(kind, BoxKind::TableCell) || is_table_internal_kind(kind))
+            .is_some_and(|kind| kind == BoxKind::TableCell || kind.is_table_internal())
     }
 
     fn wrap_mixed_children(&mut self, children: Vec<BoxId>, style: StyleId) -> Vec<BoxId> {
@@ -2248,10 +2248,6 @@ impl Builder<'_> {
     }
 }
 
-fn holds_placeholder_line(kind: BoxKind) -> bool {
-    is_block_container(kind) || matches!(kind, BoxKind::Flex | BoxKind::Grid)
-}
-
 fn is_editing_host(doc: &Document, node: NodeId) -> bool {
     let Some(value) = doc.attr(node, &local_name!("contenteditable")) else {
         return false;
@@ -2265,20 +2261,6 @@ pub(crate) fn is_closed_details(doc: &Document, node: NodeId) -> bool {
     doc.element(node)
         .is_some_and(|el| el.ns.is_html() && el.local_name == local_name!("details"))
         && doc.attr(node, &local_name!("open")).is_none()
-}
-
-fn is_direct_inline_host(kind: BoxKind) -> bool {
-    matches!(
-        kind,
-        BoxKind::Block | BoxKind::InlineBlock | BoxKind::TableCell | BoxKind::TableCaption
-    )
-}
-
-fn is_block_container(kind: BoxKind) -> bool {
-    matches!(
-        kind,
-        BoxKind::Block | BoxKind::AnonymousBlock | BoxKind::InlineBlock | BoxKind::TableCell
-    )
 }
 
 pub(crate) fn default_display_for_element(el: &ElementData) -> DisplayMode {
@@ -3435,31 +3417,6 @@ fn element_is_list_item(doc: &Document, node: NodeId) -> bool {
         .unwrap_or(false)
 }
 
-fn is_table_section(kind: BoxKind) -> bool {
-    matches!(
-        kind,
-        BoxKind::TableRowGroup | BoxKind::TableHeaderGroup | BoxKind::TableFooterGroup
-    )
-}
-
-fn is_table_internal_kind(kind: BoxKind) -> bool {
-    is_table_section(kind)
-        || matches!(
-            kind,
-            BoxKind::TableRow
-                | BoxKind::TableColumn
-                | BoxKind::TableColumnGroup
-                | BoxKind::TableCaption
-        )
-}
-
-fn is_anonymous_table_box(kind: BoxKind) -> bool {
-    matches!(
-        kind,
-        BoxKind::Table | BoxKind::TableCell | BoxKind::AnonymousTableWrapper
-    ) || is_table_internal_kind(kind)
-}
-
 /// Give layout-dirty boxes their new styles and return the boxes whose style changed, or `None`
 /// if the change needs other boxes. The styles are unchanged then, and the caller builds a tree.
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
@@ -3521,7 +3478,7 @@ pub fn sync_dirty_styles(tree: &mut BoxTree, doc: &Document) -> Option<Vec<BoxId
                     updates.push((id, sid));
                 }
             }
-        } else if ancestor_dirty || (dirty_subtree && is_anonymous_table_box(kind)) {
+        } else if ancestor_dirty || (dirty_subtree && kind.is_anonymous_table_box()) {
             return None;
         } else if tree
             .split_block_node(id)

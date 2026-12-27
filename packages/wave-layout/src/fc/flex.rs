@@ -6,6 +6,7 @@
 
 use crate::box_tree::BoxKind;
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OofStaticPosition};
+use crate::fc::align::{effective, AlignSide, AxisCtx};
 use crate::fc::block::{intrinsic_block_basis, orthogonal_fit, solve_auto_margins};
 use crate::fc::probe::Trial;
 use crate::fc::replaced_oof::compressed_control;
@@ -1159,7 +1160,7 @@ pub(crate) mod helpers {
         let boxes = ctx.boxes;
         let Some(node) = boxes.get(item.box_id) else { return };
         let style = boxes.style_by_id(node.style_id);
-        if !is_table(node.kind) && !matches!(node.kind, BoxKind::Grid | BoxKind::Flex) { return; }
+        if !node.kind.is_table_host() && !matches!(node.kind, BoxKind::Grid | BoxKind::Flex) { return; }
         let (size, min, max) = if cfg.style.writing_mode.is_vertical() {
             (style.width, style.min_width(), style.max_width())
         } else {
@@ -1168,13 +1169,11 @@ pub(crate) mod helpers {
         if [size, min, max].iter().any(|value| value.has_percentage()) { cs.pct_block = cfg.content_block; }
     }
 
-    pub(crate) fn is_table(kind: BoxKind) -> bool { matches!(kind, BoxKind::Table | BoxKind::AnonymousTableWrapper) }
-
     /// Make the content of a table in a row its minimum cross size, which no height, limit or
     /// stretching goes below. A table that has none of these ends up at that size anyway.
     pub(super) fn floor_table_cross(ctx: &mut Ctx<'_>, cfg: &Cfg<'_>, item: &mut Item, stretchable: bool, abs_block_y: f32) {
         let boxes = ctx.boxes;
-        let Some(node) = boxes.get(item.box_id).filter(|node| is_table(node.kind)) else { return };
+        let Some(node) = boxes.get(item.box_id).filter(|node| node.kind.is_table_host()) else { return };
         let style = boxes.style_by_id(node.style_id);
         let vertical = cfg.style.writing_mode.is_vertical();
         let (size, max) = if vertical { (style.width, style.max_width()) } else { (style.height, style.max_height()) };
@@ -1191,7 +1190,7 @@ pub(crate) mod helpers {
     pub(super) fn limit_row_cross(ctx: &mut Ctx<'_>, cfg: &Cfg<'_>, item: &mut Item, abs_block_y: f32) {
         use crate::fc::keyword_limits::{has_block_limits, is_content_size};
         let boxes = ctx.boxes;
-        let Some(node) = boxes.get(item.box_id).filter(|node| !is_table(node.kind)) else { return };
+        let Some(node) = boxes.get(item.box_id).filter(|node| !node.kind.is_table_host()) else { return };
         let style = boxes.style_by_id(node.style_id);
         let vertical = cfg.style.writing_mode.is_vertical();
         if !has_block_limits(style) || !ctx.has_keyword_limits(item.box_id, style) || style.writing_mode.is_vertical() != vertical { return; }
@@ -1220,7 +1219,7 @@ pub(crate) mod helpers {
         let Some(node) = ctx.boxes.get(id) else { return false };
         let style = ctx.boxes.style_by_id(node.style_id);
         let size = if style.writing_mode.is_vertical() { style.width } else { style.height };
-        !size.is_auto_sizing() || style.aspect_ratio().is_some() || is_table(node.kind)
+        !size.is_auto_sizing() || style.aspect_ratio().is_some() || node.kind.is_table_host()
     }
 
     pub(super) fn try_item(ctx: &mut Ctx<'_>, id: BoxId, cs: &ConstraintSpace, may_stay: bool) -> Tried {
@@ -1238,7 +1237,7 @@ pub(crate) mod helpers {
             align == AlignValue::Stretch && item.cross_auto
                 && item.cross_margin.iter().all(Option::is_some)
                 && item.cross_prop.is_none() && item.ortho_cross.is_none() && item.ratio.is_none()
-                && boxes.get(item.box_id).is_some_and(|node| !is_table(node.kind))
+                && boxes.get(item.box_id).is_some_and(|node| !node.kind.is_table_host())
         };
         let stretched = items.iter().enumerate().filter(|(_, item)| is_stretched(item));
         stretched.max_by_key(|(_, item)| ctx.boxes_inside(item.box_id)).map(|(index, _)| index)
@@ -1407,90 +1406,11 @@ pub(crate) mod helpers {
         (start..end).map(|i| outer_main(&items[i], items[i].target)).sum::<f32>() + gap * (end - start).saturating_sub(1) as f32
     }
 
-    #[derive(Clone, Copy, PartialEq)]
-    pub(super) enum PhysSide { Top, Right, Bottom, Left }
-    impl PhysSide {
-        fn opposite(self) -> Self {
-            match self {
-                Self::Top => Self::Bottom,
-                Self::Right => Self::Left,
-                Self::Bottom => Self::Top,
-                Self::Left => Self::Right,
-            }
-        }
-    }
-    #[derive(Clone, Copy, PartialEq)]
-    pub(super) enum AlignSide { Start, End }
-    #[derive(Clone, Copy)]
-    pub(crate) struct AxisCtx {
-        pub(crate) is_inline: bool, pub(crate) reverse: bool, pub(crate) mode: WritingMode,
-        pub(crate) dir: Direction, pub(crate) item_mode: WritingMode, pub(crate) item_dir: Direction,
-    }
-    pub(super) fn inline_start_side(mode: WritingMode, dir: Direction) -> PhysSide {
-        match (mode, dir) {
-            (WritingMode::HorizontalTb, Direction::Ltr) => PhysSide::Left,
-            (WritingMode::HorizontalTb, Direction::Rtl) => PhysSide::Right,
-            (WritingMode::SidewaysLr, Direction::Ltr) => PhysSide::Bottom,
-            (WritingMode::SidewaysLr, Direction::Rtl) => PhysSide::Top,
-            (_, Direction::Ltr) => PhysSide::Top,
-            (_, Direction::Rtl) => PhysSide::Bottom,
-        }
-    }
-    pub(super) fn block_start_side(mode: WritingMode) -> PhysSide {
-        match mode {
-            WritingMode::HorizontalTb => PhysSide::Top,
-            WritingMode::VerticalRl | WritingMode::SidewaysRl => PhysSide::Right,
-            WritingMode::VerticalLr | WritingMode::SidewaysLr => PhysSide::Left,
-        }
-    }
-    pub(super) fn axis_start_side(is_inline: bool, mode: WritingMode, dir: Direction) -> PhysSide {
-        if is_inline { inline_start_side(mode, dir) } else { block_start_side(mode) }
-    }
-    pub(super) fn self_start_side(ctx: AxisCtx) -> PhysSide {
-        let horizontal = matches!(axis_start_side(ctx.is_inline, ctx.mode, ctx.dir), PhysSide::Left | PhysSide::Right);
-        if horizontal {
-            if ctx.item_mode.is_vertical() { block_start_side(ctx.item_mode) } else { inline_start_side(ctx.item_mode, ctx.item_dir) }
-        } else if ctx.item_mode.is_vertical() {
-            inline_start_side(ctx.item_mode, ctx.item_dir)
-        } else {
-            block_start_side(ctx.item_mode)
-        }
-    }
-    pub(super) fn axis_side(align: AlignValue, ctx: AxisCtx) -> Option<AlignSide> {
-        let start = axis_start_side(ctx.is_inline, ctx.mode, ctx.dir);
-        let end = start.opposite();
-        let horizontal = matches!(start, PhysSide::Left | PhysSide::Right);
-        let side = match align {
-            AlignValue::Start | AlignValue::Baseline => start,
-            AlignValue::End | AlignValue::LastBaseline => end,
-            AlignValue::Normal | AlignValue::Stretch | AlignValue::FlexStart => {
-                if ctx.reverse { end } else { start }
-            }
-            AlignValue::FlexEnd => if ctx.reverse { start } else { end },
-            AlignValue::SpaceBetween | AlignValue::SpaceAround | AlignValue::SpaceEvenly => {
-                if ctx.reverse { end } else { start }
-            }
-            AlignValue::SelfStart => self_start_side(ctx),
-            AlignValue::SelfEnd => self_start_side(ctx).opposite(),
-            AlignValue::Left if horizontal => PhysSide::Left,
-            AlignValue::Right if horizontal => PhysSide::Right,
-            AlignValue::Left | AlignValue::Right => start,
-            _ => return None,
-        };
-        Some(if side == start { AlignSide::Start } else { AlignSide::End })
-    }
-    pub(super) fn side_offset(side: AlignSide, reverse: bool, free: f32) -> f32 {
-        match (side, reverse) {
-            (AlignSide::Start, false) | (AlignSide::End, true) => 0.0,
-            (AlignSide::Start, true) | (AlignSide::End, false) => free,
-        }
-    }
-
     pub(super) fn row_line_advance_safe(align: AlignValue, explicit: Option<f32>, max_block: f32, mode: WritingMode, dir: Direction) -> bool {
         if explicit.is_some() || max_block.is_finite() { return true; }
         if align == AlignValue::Center { return false; }
         let ctx = AxisCtx { is_inline: false, reverse: false, mode, dir, item_mode: mode, item_dir: dir };
-        !matches!(axis_side(align, ctx), Some(AlignSide::End))
+        !matches!(ctx.side(align), Some(AlignSide::End))
     }
 
     pub(crate) fn assign_column_offsets(items: &mut [Item], lines: &[Line], justify_content: (AlignValue, bool), container_main: f32, gap: f32, main_reverse: bool, mode: WritingMode, dir: Direction) {
@@ -1532,7 +1452,7 @@ pub(crate) mod helpers {
         let free = container_cross - (lines.iter().map(|l| l.cross).sum::<f32>() + gap * (lines.len() - 1) as f32);
         let (mut offset, mut extra) = (0.0f32, 0.0f32);
         match align {
-            _ if free < 0.0 && is_safe_without_room(rule) => offset = side_offset(AlignSide::Start, ctx.reverse, free),
+            _ if free < 0.0 && is_safe_without_room(rule) => offset = ctx.start_offset(free),
             AlignValue::Normal | AlignValue::Stretch => if free > 0.0 { let share = free / lines.len() as f32; for l in lines.iter_mut() { l.cross += share; } },
             AlignValue::Center => offset = free / 2.0,
             AlignValue::SpaceBetween if free > 0.0 && lines.len() > 1 => extra = free / (lines.len() - 1) as f32,
@@ -1540,7 +1460,7 @@ pub(crate) mod helpers {
             AlignValue::SpaceEvenly if free > 0.0 => { extra = free / (lines.len() + 1) as f32; offset = extra; }
             AlignValue::SpaceAround | AlignValue::SpaceEvenly => offset = free / 2.0,
             AlignValue::SpaceBetween => {}
-            _ => offset = side_offset(axis_side(align, ctx).unwrap_or(AlignSide::Start), ctx.reverse, free),
+            _ => offset = ctx.align_offset(align, free),
         }
         let mut cursor = offset;
         for line in lines.iter_mut() { line.origin = cursor; cursor += line.cross + gap + extra; }
@@ -1549,27 +1469,26 @@ pub(crate) mod helpers {
     pub(crate) fn justify(rule: (AlignValue, bool), free: f32, count: usize, ctx: AxisCtx) -> (f32, f32) {
         let align = rule.0;
         match align {
-            _ if free < 0.0 && is_safe_without_room(rule) => (side_offset(AlignSide::Start, ctx.reverse, free), 0.0),
+            _ if free < 0.0 && is_safe_without_room(rule) => (ctx.start_offset(free), 0.0),
             AlignValue::Center => (free / 2.0, 0.0),
             AlignValue::SpaceBetween if free > 0.0 && count > 1 => (0.0, free / (count - 1) as f32),
             AlignValue::SpaceAround if free > 0.0 => { let extra = free / count as f32; (extra / 2.0, extra) }
             AlignValue::SpaceEvenly if free > 0.0 => { let extra = free / (count + 1) as f32; (extra, extra) }
             AlignValue::SpaceAround | AlignValue::SpaceEvenly => (free / 2.0, 0.0),
             AlignValue::SpaceBetween | AlignValue::Normal | AlignValue::Stretch | AlignValue::Auto => (0.0, 0.0),
-            _ => (side_offset(axis_side(align, ctx).unwrap_or(AlignSide::Start), ctx.reverse, free), 0.0),
+            _ => (ctx.align_offset(align, free), 0.0),
         }
     }
     pub(crate) fn align_offset((align, is_safe): (AlignValue, bool), free: f32, line_baseline: f32, margin_start: f32, baseline: f32, has_baseline: bool, ctx: AxisCtx) -> f32 {
         match align {
             AlignValue::Baseline | AlignValue::LastBaseline if has_baseline => line_baseline - margin_start - baseline,
-            _ if is_safe && free < 0.0 => side_offset(AlignSide::Start, ctx.reverse, free),
+            _ if is_safe && free < 0.0 => ctx.start_offset(free),
             AlignValue::Center => free / 2.0,
-            _ => side_offset(axis_side(align, ctx).unwrap_or(AlignSide::Start), ctx.reverse, free),
+            _ => ctx.align_offset(align, free),
         }
     }
     pub(crate) fn effective_align(self_align: AlignValue, items_align: AlignValue) -> AlignValue {
-        let value = match self_align { AlignValue::Auto => items_align, other => other };
-        match value { AlignValue::Auto | AlignValue::Normal => AlignValue::Stretch, other => other }
+        effective(self_align, items_align, false)
     }
     pub(crate) fn aligns_by_baseline(item: &Item, align: AlignValue) -> bool {
         matches!(align, AlignValue::Baseline | AlignValue::LastBaseline)

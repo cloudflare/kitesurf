@@ -4,6 +4,7 @@
 
 //! Formatting context dispatch and shared mutable layout context.
 
+pub(crate) mod align;
 pub(crate) mod anchor;
 pub mod block;
 pub(crate) mod block_flow;
@@ -576,7 +577,19 @@ impl<'a> LayoutCtx<'a> {
                 self.layout_inline_dispatch(box_id, kind, space, exclusions)
             }
             BoxKind::Flex => flex::layout_flex(self, box_id, space),
-            _ => self.layout_cold_fc(box_id, kind, space, exclusions),
+            BoxKind::Ruby
+            | BoxKind::Grid
+            | BoxKind::Table
+            | BoxKind::AnonymousTableWrapper
+            | BoxKind::TableRowGroup
+            | BoxKind::TableHeaderGroup
+            | BoxKind::TableFooterGroup
+            | BoxKind::TableRow
+            | BoxKind::TableCell
+            | BoxKind::TableCaption
+            | BoxKind::TableColumn
+            | BoxKind::TableColumnGroup
+            | BoxKind::Replaced => self.layout_cold_fc(box_id, kind, space, exclusions),
         };
         let block_solid =
             matches!(kind, BoxKind::Block | BoxKind::AnonymousBlock) && self.last_block_is_solid;
@@ -648,7 +661,19 @@ impl<'a> LayoutCtx<'a> {
             }
             BoxKind::TableColumn | BoxKind::TableColumnGroup => self.alloc_empty_fragment(box_id),
             BoxKind::Replaced => replaced_oof::layout_replaced(self, box_id, space),
-            _ => self.layout_block_like(box_id, kind, space, exclusions),
+            BoxKind::TableRowGroup
+            | BoxKind::TableHeaderGroup
+            | BoxKind::TableFooterGroup
+            | BoxKind::TableRow
+            | BoxKind::TableCell
+            | BoxKind::TableCaption
+            | BoxKind::Block
+            | BoxKind::AnonymousBlock
+            | BoxKind::InlineBlock => self.layout_block_like(box_id, kind, space, exclusions),
+            BoxKind::Inline | BoxKind::Text => {
+                self.layout_inline_dispatch(box_id, kind, space, exclusions)
+            }
+            BoxKind::Flex => flex::layout_flex(self, box_id, space),
         }
     }
 

@@ -137,17 +137,6 @@ pub fn collect_first_line_sources(
     map
 }
 
-fn is_block_container(kind: BoxKind) -> bool {
-    matches!(
-        kind,
-        BoxKind::Block
-            | BoxKind::AnonymousBlock
-            | BoxKind::InlineBlock
-            | BoxKind::TableCell
-            | BoxKind::TableCaption
-    )
-}
-
 fn in_flow(boxes: &BoxTree, id: BoxId) -> bool {
     let Some(node) = boxes.get(id) else {
         return false;
@@ -215,7 +204,7 @@ fn first_line_target(
     let mut current = start;
     loop {
         let node = boxes.get(current)?;
-        if !is_block_container(node.kind) {
+        if !node.kind.is_block_container() {
             return None;
         }
         let dom_direct = node.is_inline_dom_direct();
@@ -233,7 +222,7 @@ fn first_line_target(
                 if box_has_visible_content(doc, boxes, cid) {
                     saw_inline = true;
                 }
-            } else if is_block_container(c.kind) && !has_own_first_line(boxes, cid, origin) {
+            } else if c.kind.is_block_container() && !has_own_first_line(boxes, cid, origin) {
                 if !saw_inline {
                     next_block = Some(cid);
                 }

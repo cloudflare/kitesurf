@@ -78,7 +78,136 @@ pub enum BoxKind {
     Ruby,
 }
 
+/// Capability bits of one [`BoxKind`]. [`KINDS`] holds them for every kind, so a predicate over
+/// kinds is one row there instead of a list in each caller that has to remember the new kind.
+const BLOCK_CONTAINER: u16 = 1 << 0;
+const WRAPS_MIXED: u16 = 1 << 1;
+const INLINE_LEVEL: u16 = 1 << 2;
+const DIRECT_INLINE_HOST: u16 = 1 << 3;
+const PLACEHOLDER_LINE: u16 = 1 << 4;
+const BFC: u16 = 1 << 5;
+const TABLE_SECTION: u16 = 1 << 6;
+const TABLE_INTERNAL: u16 = 1 << 7;
+const TABLE_PART: u16 = 1 << 8;
+const ANONYMOUS_TABLE_BOX: u16 = 1 << 9;
+const TABLE_HOST: u16 = 1 << 10;
+
+/// The capabilities that `Block`, `InlineBlock` and `TableCell` share.
+const MIXED_BLOCK: u16 = BLOCK_CONTAINER | WRAPS_MIXED | DIRECT_INLINE_HOST | PLACEHOLDER_LINE;
+
+/// The capabilities of each [`BoxKind`], indexed by `BoxKind as usize`.
+const KINDS: [u16; 19] = [
+    // Block
+    MIXED_BLOCK,
+    // Inline
+    INLINE_LEVEL,
+    // InlineBlock
+    MIXED_BLOCK | INLINE_LEVEL | BFC,
+    // Flex
+    BFC | PLACEHOLDER_LINE,
+    // Grid
+    BFC | PLACEHOLDER_LINE,
+    // Table
+    BFC | TABLE_PART | ANONYMOUS_TABLE_BOX | TABLE_HOST,
+    // TableRowGroup
+    TABLE_SECTION | TABLE_INTERNAL | TABLE_PART,
+    // TableHeaderGroup
+    TABLE_SECTION | TABLE_INTERNAL | TABLE_PART,
+    // TableFooterGroup
+    TABLE_SECTION | TABLE_INTERNAL | TABLE_PART,
+    // TableRow
+    TABLE_INTERNAL | TABLE_PART,
+    // TableCell
+    MIXED_BLOCK | BFC | TABLE_PART | ANONYMOUS_TABLE_BOX,
+    // TableColumn
+    TABLE_INTERNAL,
+    // TableColumnGroup
+    TABLE_INTERNAL,
+    // TableCaption
+    BLOCK_CONTAINER | DIRECT_INLINE_HOST | TABLE_INTERNAL,
+    // Replaced
+    0,
+    // Text
+    INLINE_LEVEL,
+    // AnonymousBlock
+    BLOCK_CONTAINER | WRAPS_MIXED | PLACEHOLDER_LINE,
+    // AnonymousTableWrapper
+    ANONYMOUS_TABLE_BOX | TABLE_HOST,
+    // Ruby
+    INLINE_LEVEL,
+];
+
+/// A new variant must be added to [`KINDS`], in its own position.
+const _: () = assert!(KINDS.len() == BoxKind::Ruby as usize + 1);
+
 impl BoxKind {
+    /// Whether this kind's entry in [`KINDS`] has every bit of `bits` set.
+    #[inline]
+    const fn has(self, bits: u16) -> bool {
+        KINDS[self as usize] & bits != 0
+    }
+
+    /// Whether this kind lays out block children and inline runs of its own.
+    #[inline]
+    pub const fn is_block_container(self) -> bool {
+        self.has(BLOCK_CONTAINER)
+    }
+
+    /// Whether the box builder wraps mixed inline and block children of this kind in anonymous
+    /// blocks. Table captions keep their children as they are.
+    #[inline]
+    pub(crate) const fn wraps_mixed_children(self) -> bool {
+        self.has(WRAPS_MIXED)
+    }
+
+    /// Whether this kind hosts inline children directly, without an anonymous block.
+    #[inline]
+    pub(crate) const fn is_direct_inline_host(self) -> bool {
+        self.has(DIRECT_INLINE_HOST)
+    }
+
+    /// Whether this kind holds the placeholder line of an empty editing host.
+    #[inline]
+    pub(crate) const fn holds_placeholder_line(self) -> bool {
+        self.has(PLACEHOLDER_LINE)
+    }
+
+    /// Whether this kind establishes a block formatting context whatever its `display` is.
+    #[inline]
+    pub(crate) const fn establishes_bfc(self) -> bool {
+        self.has(BFC)
+    }
+
+    /// Whether this kind is a row group of a table.
+    #[inline]
+    pub(crate) const fn is_table_section(self) -> bool {
+        self.has(TABLE_SECTION)
+    }
+
+    /// Whether this kind belongs inside a table box rather than around one.
+    #[inline]
+    pub(crate) const fn is_table_internal(self) -> bool {
+        self.has(TABLE_INTERNAL)
+    }
+
+    /// Whether this kind is a part of the box tree that a table lays out.
+    #[inline]
+    pub const fn is_table_part(self) -> bool {
+        self.has(TABLE_PART)
+    }
+
+    /// Whether this kind is a box the table builder made around table parts.
+    #[inline]
+    pub(crate) const fn is_anonymous_table_box(self) -> bool {
+        self.has(ANONYMOUS_TABLE_BOX)
+    }
+
+    /// Whether this kind is a table or its anonymous wrapper, which flex and grid treat alike.
+    #[inline]
+    pub(crate) const fn is_table_host(self) -> bool {
+        self.has(TABLE_HOST)
+    }
+
     /// Map a computed CSS `display` value to its primary box kind.
     pub const fn from_display(display: DisplayMode) -> Option<Self> {
         match display {
@@ -108,11 +237,9 @@ impl BoxKind {
     }
 
     /// Whether this box kind always participates in inline-level flow.
+    #[inline]
     pub const fn is_inline_level(self) -> bool {
-        matches!(
-            self,
-            Self::Inline | Self::InlineBlock | Self::Text | Self::Ruby
-        )
+        self.has(INLINE_LEVEL)
     }
 }
 
@@ -132,7 +259,17 @@ pub const fn is_inline_level_box(kind: BoxKind, display: DisplayMode) -> bool {
         BoxKind::Flex => matches!(display, DisplayMode::InlineFlex),
         BoxKind::Grid => matches!(display, DisplayMode::InlineGrid),
         BoxKind::Table => matches!(display, DisplayMode::InlineTable),
-        _ => false,
+        BoxKind::Block
+        | BoxKind::AnonymousBlock
+        | BoxKind::TableRowGroup
+        | BoxKind::TableHeaderGroup
+        | BoxKind::TableFooterGroup
+        | BoxKind::TableRow
+        | BoxKind::TableCell
+        | BoxKind::TableColumn
+        | BoxKind::TableColumnGroup
+        | BoxKind::TableCaption
+        | BoxKind::AnonymousTableWrapper => false,
     }
 }
 

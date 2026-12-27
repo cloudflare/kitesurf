@@ -18,6 +18,9 @@ use crate::context::{
 use crate::fc::block::{
     ratio_block_from_inline, ratio_border_box, ratio_inline_from_block, solve_auto_margins,
 };
+use crate::fc::align::{
+    axis_start_side, block_start_side, effective, inline_start_side, self_start_side, PhysSide,
+};
 use crate::fc::inline_block_baseline::is_table;
 use crate::fc::probe::Trial;
 use crate::fc::{
@@ -5732,19 +5735,6 @@ fn alignment_replaced(ctx: &LayoutCtx<'_>, id: BoxId) -> bool {
     !form_control
 }
 
-fn effective(a: AlignValue, b: AlignValue, replaced: bool) -> AlignValue {
-    match a {
-        AlignValue::Auto => match b {
-            AlignValue::Auto | AlignValue::Normal if replaced => AlignValue::Start,
-            AlignValue::Auto | AlignValue::Normal => AlignValue::Stretch,
-            v => v,
-        },
-        AlignValue::Normal if replaced => AlignValue::Start,
-        AlignValue::Normal => AlignValue::Stretch,
-        v => v,
-    }
-}
-
 pub(crate) fn effective_safe(
     a: AlignValue,
     b: AlignValue,
@@ -5758,76 +5748,6 @@ pub(crate) fn effective_safe(
         a_safe
     };
     (effective(a, b, replaced), safe)
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum PhysSide {
-    Top,
-    Right,
-    Bottom,
-    Left,
-}
-
-impl PhysSide {
-    fn opposite(self) -> Self {
-        match self {
-            Self::Top => Self::Bottom,
-            Self::Right => Self::Left,
-            Self::Bottom => Self::Top,
-            Self::Left => Self::Right,
-        }
-    }
-}
-
-fn inline_start_side(mode: WritingMode, dir: Direction) -> PhysSide {
-    match (mode, dir) {
-        (WritingMode::HorizontalTb, Direction::Ltr) => PhysSide::Left,
-        (WritingMode::HorizontalTb, Direction::Rtl) => PhysSide::Right,
-        (WritingMode::SidewaysLr, Direction::Ltr) => PhysSide::Bottom,
-        (WritingMode::SidewaysLr, Direction::Rtl) => PhysSide::Top,
-        (_, Direction::Ltr) => PhysSide::Top,
-        (_, Direction::Rtl) => PhysSide::Bottom,
-    }
-}
-
-fn block_start_side(mode: WritingMode) -> PhysSide {
-    match mode {
-        WritingMode::HorizontalTb => PhysSide::Top,
-        WritingMode::VerticalRl | WritingMode::SidewaysRl => PhysSide::Right,
-        WritingMode::VerticalLr | WritingMode::SidewaysLr => PhysSide::Left,
-    }
-}
-
-fn axis_start_side(is_inline: bool, mode: WritingMode, dir: Direction) -> PhysSide {
-    if is_inline {
-        inline_start_side(mode, dir)
-    } else {
-        block_start_side(mode)
-    }
-}
-
-fn self_start_side(
-    is_inline: bool,
-    mode: WritingMode,
-    dir: Direction,
-    child_mode: WritingMode,
-    child_dir: Direction,
-) -> PhysSide {
-    let horizontal = matches!(
-        axis_start_side(is_inline, mode, dir),
-        PhysSide::Left | PhysSide::Right
-    );
-    if horizontal {
-        if child_mode.is_vertical() {
-            block_start_side(child_mode)
-        } else {
-            inline_start_side(child_mode, child_dir)
-        }
-    } else if child_mode.is_vertical() {
-        inline_start_side(child_mode, child_dir)
-    } else {
-        block_start_side(child_mode)
-    }
 }
 
 fn align_offset(
@@ -5847,13 +5767,11 @@ fn align_offset(
         return free / 2.0;
     }
     let start = axis_start_side(is_inline, mode, dir);
-    let horizontal = matches!(start, PhysSide::Left | PhysSide::Right);
+    let horizontal = start.is_horizontal();
     let side = match a {
         AlignValue::End | AlignValue::FlexEnd | AlignValue::LastBaseline => start.opposite(),
-        AlignValue::SelfStart => self_start_side(is_inline, mode, dir, child_mode, child_dir),
-        AlignValue::SelfEnd => {
-            self_start_side(is_inline, mode, dir, child_mode, child_dir).opposite()
-        }
+        AlignValue::SelfStart => self_start_side(start, child_mode, child_dir),
+        AlignValue::SelfEnd => self_start_side(start, child_mode, child_dir).opposite(),
         AlignValue::Left if is_inline && horizontal => PhysSide::Left,
         AlignValue::Right if is_inline && horizontal => PhysSide::Right,
         AlignValue::Right if is_inline => start.opposite(),
@@ -5887,7 +5805,7 @@ pub(crate) fn content_align_offset(
                 return Some(0.0);
             }
             let start = axis_start_side(is_inline, mode, dir);
-            let horizontal = matches!(start, PhysSide::Left | PhysSide::Right);
+            let horizontal = start.is_horizontal();
             if !horizontal {
                 return Some(if align == AlignValue::Right {
                     free
