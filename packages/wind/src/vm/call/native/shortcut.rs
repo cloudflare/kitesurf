@@ -37,6 +37,15 @@ impl Shortcut {
     /// NativeFn implementation.
     pub(in crate::vm::call) const DV_GET_F64: Self = Self(36);
     pub(in crate::vm::call) const DV_SET_F64: Self = Self(37);
+    pub(in crate::vm::call) const DATE_SET_TIME: Self = Self(39);
+    pub(in crate::vm::call) const DATE_GET_FULL_YEAR: Self = Self(40);
+    pub(in crate::vm::call) const DATE_GET_MONTH: Self = Self(41);
+    pub(in crate::vm::call) const DATE_GET_DATE: Self = Self(42);
+    pub(in crate::vm::call) const DATE_GET_DAY: Self = Self(43);
+    pub(in crate::vm::call) const DATE_GET_HOURS: Self = Self(44);
+    pub(in crate::vm::call) const DATE_GET_MINUTES: Self = Self(45);
+    pub(in crate::vm::call) const DATE_GET_SECONDS: Self = Self(46);
+    pub(in crate::vm::call) const DATE_GET_MILLISECONDS: Self = Self(47);
     pub(in crate::vm::call) const DV_BYTE_LENGTH: Self = Self(54);
     pub(in crate::vm::call) const AB_BYTE_LENGTH: Self = Self(55);
     pub(in crate::vm::call) const MAP_SIZE: Self = Self(56);

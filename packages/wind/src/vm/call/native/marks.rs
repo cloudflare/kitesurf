@@ -156,7 +156,19 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 21] = [
     (Owner::Object("Date"), &[("now", Shortcut::DATE_NOW)]),
     (
         Owner::Prototype("Date"),
-        &[("getTime", Shortcut::DATE_GET_TIME), ("valueOf", Shortcut::DATE_GET_TIME)],
+        &[
+            ("getTime", Shortcut::DATE_GET_TIME),
+            ("valueOf", Shortcut::DATE_GET_TIME),
+            ("setTime", Shortcut::DATE_SET_TIME),
+            ("getFullYear", Shortcut::DATE_GET_FULL_YEAR),
+            ("getMonth", Shortcut::DATE_GET_MONTH),
+            ("getDate", Shortcut::DATE_GET_DATE),
+            ("getDay", Shortcut::DATE_GET_DAY),
+            ("getHours", Shortcut::DATE_GET_HOURS),
+            ("getMinutes", Shortcut::DATE_GET_MINUTES),
+            ("getSeconds", Shortcut::DATE_GET_SECONDS),
+            ("getMilliseconds", Shortcut::DATE_GET_MILLISECONDS),
+        ],
     ),
     (
         Owner::Object("Number"),

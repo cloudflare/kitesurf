@@ -24,6 +24,7 @@ use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::{Vm, get_property};
 
+pub(crate) mod cache;
 pub(crate) mod parse;
 
 const NOT_DATE: &str = "this is not a Date object.";
@@ -74,7 +75,6 @@ fn hint_value(vm: &mut Vm, hint: &str) -> Value {
     sval(vm, hint)
 }
 
-#[optimize(size)]
 fn to_primitive_impl(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -130,7 +130,6 @@ fn to_primitive_impl(
     Err(err(ErrorKind::TypeError, NOT_PRIMITIVE))
 }
 
-#[optimize(size)]
 fn date_to_primitive(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -160,7 +159,6 @@ fn date_to_primitive(
     to_primitive_impl(vm, host, this, None, hint_string)
 }
 
-#[optimize(size)]
 fn hint_from_text(text: crate::string::Text<'_>) -> Option<bool> {
     use crate::string::Text;
     if text.eq_text(Text::Latin1(b"number")) {
@@ -188,7 +186,6 @@ fn unbase_time(host: &dyn HostHooks<Vm>, base: f64, local: bool) -> f64 {
 }
 
 #[cfg(feature = "local-date-parse")]
-#[optimize(size)]
 fn parse_with_host(host: &dyn HostHooks<Vm>, text: &str) -> f64 {
     let initial = host.local_tz_offset_ms(0.0);
     let first = dm::parse_date_with_offset(text, initial);
@@ -205,7 +202,6 @@ fn parse_with_host(host: &dyn HostHooks<Vm>, text: &str) -> f64 {
 
 /// Parses a heap string directly when it is flat ASCII, avoiding a `String` copy.
 /// Non-ASCII and composite strings fall back to lossy UTF-8 conversion.
-#[optimize(size)]
 fn parse_string_id(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: StringId) -> R<f64> {
     #[cfg(feature = "local-date-parse")]
     {
@@ -265,7 +261,6 @@ fn number_arg(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<f64>
     to_num(vm, host, value)
 }
 
-#[optimize(size)]
 fn component_time(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value], utc: bool) -> R<f64> {
     let year = adjust_year(number_arg(vm, host, arg(args, 0))?);
     let month = optional_num(vm, host, args, 1)?.unwrap_or(0.0);
@@ -279,7 +274,6 @@ fn component_time(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value], utc
     Ok(unbase_time(host, dm::make_date(day, time), !utc))
 }
 
-#[optimize(size)]
 fn single_arg_time(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<f64> {
     if let Some(id) = value.as_string() {
         return parse_string_id(vm, host, id);
@@ -302,7 +296,6 @@ fn single_arg_time(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R
     to_num(vm, host, primitive)
 }
 
-#[optimize(size)]
 fn date_ctor(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     if !is_construct_call(vm, this, date_ctor) {
         let now = dm::time_clip(host.now_ms());
@@ -358,8 +351,6 @@ fn date_utc(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[Val
     Ok(Value::from_number(dm::time_clip(time)))
 }
 
-#[inline(never)]
-#[optimize(size)]
 fn get_time_native(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -392,8 +383,6 @@ const GETTER_FIELDS: [fn(f64) -> f64; 8] = [
     dm::ms_from_time,
 ];
 
-#[inline(never)]
-#[optimize(size)]
 fn date_getter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -413,8 +402,6 @@ fn date_getter(
     Ok(Value::from_number(value))
 }
 
-#[inline(never)]
-#[optimize(size)]
 fn get_timezone_offset(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -434,8 +421,6 @@ fn get_timezone_offset(
     Ok(Value::from_number(minutes))
 }
 
-#[inline(never)]
-#[optimize(size)]
 fn set_time_native(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -447,8 +432,6 @@ fn set_time_native(
     Ok(store_time(vm, id, time))
 }
 
-#[inline(never)]
-#[optimize(size)]
 fn optional_num(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -468,8 +451,6 @@ enum SetField {
     Year,
 }
 
-#[inline(never)]
-#[optimize(size)]
 fn set_field(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -542,8 +523,6 @@ fn set_field(
     Ok(store_time(vm, id, unbase_time(host, built, local)))
 }
 
-#[inline(never)]
-#[optimize(size)]
 fn date_setter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -624,7 +603,6 @@ fn to_string(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Val
 }
 
 #[cfg(feature = "temporal")]
-#[optimize(size)]
 fn to_temporal_instant(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -669,7 +647,6 @@ fn to_json(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, _args: &[Valu
 }
 
 #[optimize(size)]
-#[inline(never)]
 fn install_to_primitive(vm: &mut Vm, date_proto: ObjectId) -> Option<ObjectId> {
     let name_atom = vm.atoms.intern(TO_PRIMITIVE_NAME);
     let native = vm.register_native(name_atom, date_to_primitive);
@@ -736,7 +713,6 @@ const DATE_METHODS: &[MethodSpec] = &[
 
 /// Installs `Date` and its prototype methods into the realm.
 #[optimize(size)]
-#[inline(never)]
 pub fn install_date_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let base = vm.enter_roots();
     let mut host = crate::DefaultHost;

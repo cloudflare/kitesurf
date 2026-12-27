@@ -741,6 +741,15 @@ fn run_structural(
         )
         .to_bits();
     }
+    if shortcut.0 >= Shortcut::DATE_GET_FULL_YEAR.0
+        && shortcut.0 <= Shortcut::DATE_GET_MILLISECONDS.0
+    {
+        let field = (shortcut.0 - Shortcut::DATE_GET_FULL_YEAR.0) as u8;
+        return super::date_string::date_part(vm, host, field, this).to_bits();
+    }
+    if shortcut == Shortcut::DATE_SET_TIME && argc == 1 {
+        return super::date_string::date_set_time(vm, this, first).to_bits();
+    }
     Value::EMPTY.to_bits()
 }
 
