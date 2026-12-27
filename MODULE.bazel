@@ -517,6 +517,26 @@ http_archive(
 )
 
 http_archive(
+    name = "octane",
+    build_file = "//bazel:octane.BUILD",
+    sha256 = "c355dd9a37df421826f3d8028d89e8c8b58faa12a49da88fa2641788f9482fe7",
+    strip_prefix = "octane-570ad1ccfe86e3eecba0636c8f932ac08edec517",
+    type = "tar.gz",
+    url = "https://codeload.github.com/chromium/octane/tar.gz/570ad1ccfe86e3eecba0636c8f932ac08edec517",
+)
+
+# Only packages/wind/bench runs this one, for its `bench` command. The engine keeps the
+# older version that its own packages ask for.
+http_archive(
+    name = "workerd_linux_x64",
+    build_file = "//bazel:workerd.BUILD",
+    sha256 = "dc141e1b0548178d7e4fdd01839d7b5114650033dc60646cabb14593b644521f",
+    strip_prefix = "package",
+    type = "tar.gz",
+    url = "https://registry.npmjs.org/@cloudflare/workerd-linux-64/-/workerd-linux-64-1.20261217.1.tgz",
+)
+
+http_archive(
     name = "speedometer",
     build_file = "//bazel:speedometer.BUILD",
     sha256 = "b6a248ae7cc18f2a904fadbe3094d10e4b23c21477b70a988655303993d99385",
