@@ -5,12 +5,93 @@
 //! Streams cached simple `RegExp` replacements into a stack buffer without allocating a RegExp.
 //! Unsupported patterns and fuel exhaustion return `Value::EMPTY` for the slow path to handle.
 
+use smallvec::SmallVec;
+
 use super::ascii_scan::{FastAsciiClass, is_digit, is_word};
-use super::plain::{OutBuf, Part, Parts, Units, parts_of};
 use super::*;
-use crate::string::Text;
+use crate::string::{SHORT_ASCII, StringArena, Text};
 
 const FLAT_MAX: usize = 256 * 1024;
+
+struct ReplaceBuf {
+    stack: [u8; 64],
+    len: usize,
+    heap: Vec<u8>,
+    spilled: bool,
+}
+
+impl ReplaceBuf {
+    fn new() -> Self {
+        Self {
+            stack: [0u8; 64],
+            len: 0,
+            heap: Vec::new(),
+            spilled: false,
+        }
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return true;
+        }
+        let total = self.len.saturating_add(bytes.len());
+        if total > FLAT_MAX {
+            return false;
+        }
+        if !self.spilled && total <= 64 {
+            self.stack[self.len..total].copy_from_slice(bytes);
+            self.len = total;
+            return true;
+        }
+        if !self.spilled {
+            let initial = total.clamp(256, FLAT_MAX);
+            if self.heap.try_reserve(initial).is_err() {
+                return false;
+            }
+            self.heap.extend_from_slice(&self.stack[..self.len]);
+            self.spilled = true;
+        }
+        if self.heap.capacity() < total {
+            let target = total
+                .max(self.heap.capacity().saturating_mul(2))
+                .min(FLAT_MAX);
+            let additional = target.saturating_sub(self.heap.len());
+            if self.heap.try_reserve(additional).is_err() {
+                return false;
+            }
+        }
+        self.heap.extend_from_slice(bytes);
+        self.len = total;
+        true
+    }
+
+    fn finish(self, strings: &mut StringArena, known_ascii: bool) -> Sid {
+        let out: &[u8] = if self.spilled {
+            &self.heap
+        } else {
+            &self.stack[..self.len]
+        };
+        if out.len() <= SHORT_ASCII {
+            if known_ascii || out.is_ascii() {
+                let mut short = [0u8; SHORT_ASCII];
+                short[..out.len()].copy_from_slice(out);
+                return strings.alloc_short_ascii(short, out.len() as u8);
+            }
+            return strings.intern_latin1(out);
+        }
+        if self.spilled {
+            if known_ascii {
+                strings.adopt_latin1_chunk(self.heap, true)
+            } else {
+                strings.adopt_latin1(self.heap)
+            }
+        } else if known_ascii {
+            strings.adopt_latin1_chunk(self.stack[..self.len].to_vec(), true)
+        } else {
+            strings.intern_latin1(&self.stack[..self.len])
+        }
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 struct LastCaps {
@@ -35,12 +116,61 @@ enum RunOutcome {
     },
 }
 
+#[derive(Clone, Copy)]
+enum TplPart {
+    Lit(u32, u32),
+    Group(u8),
+    Before,
+    After,
+}
+
+#[optimize(size)]
+fn parse_tpl_parts(tpl: &[u8], groups: usize) -> SmallVec<[TplPart; 4]> {
+    let mut parts = SmallVec::new();
+    let (mut copied, mut at) = (0usize, 0usize);
+    while let Some(offset) = tpl[at..].iter().position(|&b| b == b'$') {
+        let dollar = at + offset;
+        at = dollar + 1;
+        let Some((part, next)) = tpl_reference(tpl, dollar, groups) else {
+            continue;
+        };
+        parts.push(TplPart::Lit(copied as u32, dollar as u32));
+        parts.push(part);
+        (copied, at) = (next, next);
+    }
+    parts.push(TplPart::Lit(copied as u32, tpl.len() as u32));
+    parts
+}
+
+#[optimize(size)]
+fn tpl_reference(tpl: &[u8], dollar: usize, groups: usize) -> Option<(TplPart, usize)> {
+    let after = dollar + 2;
+    let digit = |at: usize| {
+        let unit = *tpl.get(at)?;
+        unit.is_ascii_digit().then(|| usize::from(unit - b'0'))
+    };
+    match *tpl.get(dollar + 1)? {
+        b'$' => Some((TplPart::Lit(dollar as u32, dollar as u32 + 1), after)),
+        b'&' => Some((TplPart::Group(0), after)),
+        b'`' => Some((TplPart::Before, after)),
+        b'\'' => Some((TplPart::After, after)),
+        _ => {
+            let first = digit(dollar + 1)?;
+            let both = digit(after).map_or(0, |second| first * 10 + second);
+            [(both, after + 1), (first, after)]
+                .into_iter()
+                .find(|(group, _)| (1..=groups).contains(group))
+                .map(|(group, next)| (TplPart::Group(group as u8), next))
+        }
+    }
+}
+
 fn run_thousands(
     in_bytes: &[u8],
     tpl: &[u8],
     global: bool,
     known_ascii: bool,
-    buf: &mut OutBuf,
+    buf: &mut ReplaceBuf,
 ) -> RunOutcome {
     let len = in_bytes.len();
     let (mut copied, mut last_pos, mut last_run_end, mut scan) = (0usize, 0usize, 0usize, 0usize);
@@ -84,7 +214,7 @@ fn run_thousands(
         count: 1,
         caps: [cap1, None, None, None, None, None, None, None, None],
     };
-    let work = (len + buf.len()).max(1) as u32;
+    let work = (len + buf.len).max(1) as u32;
     RunOutcome::Hit {
         charge: FuelCharge::Native(work),
         last,
@@ -99,7 +229,7 @@ fn run_fast_class(
     global: bool,
     input_ascii: bool,
     tpl_ascii: bool,
-    buf: &mut OutBuf,
+    buf: &mut ReplaceBuf,
 ) -> RunOutcome {
     if matches!(fast, FastAsciiClass::NonAsciiOnly) {
         if !input_ascii {
@@ -143,7 +273,7 @@ fn run_fast_class(
         whole: last_range,
         ..LastCaps::default()
     };
-    let work = (in_bytes.len() + buf.len()).max(1) as u32;
+    let work = (in_bytes.len() + buf.len).max(1) as u32;
     RunOutcome::Hit {
         charge: FuelCharge::Native(work),
         last,
@@ -152,24 +282,23 @@ fn run_fast_class(
 }
 
 fn push_tpl_parts(
-    parts: &[Part],
+    parts: &[TplPart],
     tpl: &[u8],
     in_bytes: &[u8],
-    matched: &Range<usize>,
+    range: &Range<usize>,
     captures: &[Option<Range<usize>>],
-    buf: &mut OutBuf,
+    buf: &mut ReplaceBuf,
 ) -> bool {
     for part in parts {
-        let ok = match part {
-            Part::Text(range) => buf.push(&tpl[range.start as usize..range.end as usize]),
-            Part::Group(0) => buf.push(&in_bytes[matched.start..matched.end]),
-            Part::Group(group) => match captures.get(*group - 1) {
+        let ok = match *part {
+            TplPart::Lit(start, end) => buf.push(&tpl[start as usize..end as usize]),
+            TplPart::Group(0) => buf.push(&in_bytes[range.start..range.end]),
+            TplPart::Group(group) => match captures.get(usize::from(group) - 1) {
                 Some(Some(cap)) => buf.push(&in_bytes[cap.start..cap.end]),
                 _ => true,
             },
-            Part::Before => buf.push(&in_bytes[..matched.start]),
-            Part::After => buf.push(&in_bytes[matched.end..]),
-            Part::Named(_) => true,
+            TplPart::Before => buf.push(&in_bytes[..range.start]),
+            TplPart::After => buf.push(&in_bytes[range.end..]),
         };
         if !ok {
             return false;
@@ -188,13 +317,13 @@ fn run_regress_ascii(
     fuel_val: u64,
     rem_val: u64,
     scratch: &mut regress::MatchScratch,
-    buf: &mut OutBuf,
+    buf: &mut ReplaceBuf,
     known_ascii: bool,
 ) -> RunOutcome {
     let mut remaining = crate::vm::regex_budget_of(fuel_val, rem_val);
     let (mut total_used, mut from, mut copied) = (0u64, 0usize, 0usize);
     let (mut matched, mut last) = (false, LastCaps::default());
-    let mut parts = Parts::new();
+    let mut parts: SmallVec<[TplPart; 4]> = SmallVec::new();
     while from <= in_bytes.len() {
         let (found, used, exhausted) =
             re.find_from_ascii_bytes_with_scratch(in_bytes, from, remaining, scratch);
@@ -215,7 +344,7 @@ fn run_regress_ascii(
                 if scratch.captures().len() > 99 {
                     return RunOutcome::Fallback;
                 }
-                parts = parts_of(Units::Bytes(tpl), scratch.captures().len(), false);
+                parts = parse_tpl_parts(tpl, scratch.captures().len());
             }
             matched = true;
         }
@@ -298,7 +427,7 @@ fn replace_cached(
     }
     let global = flags_bits & Flags::GLOBAL != 0;
     let (fuel_val, rem_val) = (vm.fuel, vm.regex_work_remainder);
-    let mut buf = OutBuf::new(FLAT_MAX);
+    let mut buf = ReplaceBuf::new();
     let outcome = engine::with_cached_simple(
         &mut vm.heap,
         compiled,
@@ -341,14 +470,22 @@ fn replace_cached(
             }
         },
     );
-    let (charge, last) = match outcome {
+    let (charge, last, known_ascii) = match outcome {
         None | Some(RunOutcome::Fallback) => return V::EMPTY,
-        Some(RunOutcome::Miss(charge)) => (charge, None),
+        Some(RunOutcome::Miss(charge)) => {
+            if !charge_outcome(vm, charge, fuel_val, rem_val) {
+                return V::EMPTY;
+            }
+            if global && let Some((id, raw_li)) = live_rx {
+                plain::store_inline_li(vm, id, raw_li, 0);
+            }
+            return sv(input);
+        }
         Some(RunOutcome::Hit {
             charge,
             last,
             known_ascii,
-        }) => (charge, Some((last, known_ascii))),
+        }) => (charge, last, known_ascii),
     };
     if !charge_outcome(vm, charge, fuel_val, rem_val) {
         return V::EMPTY;
@@ -356,9 +493,6 @@ fn replace_cached(
     if global && let Some((id, raw_li)) = live_rx {
         plain::store_inline_li(vm, id, raw_li, 0);
     }
-    let Some((last, known_ascii)) = last else {
-        return sv(input);
-    };
     let result = buf.finish(&mut vm.heap.strings, known_ascii);
     legacy::record_captures(
         vm,
