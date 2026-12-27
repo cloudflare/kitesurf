@@ -71,11 +71,14 @@ state_fields!(Config {
     date_style: String = date_style, time_style: String = time_style,
     default_date: bool = default_date, hour12_opt: String = hour12_opt,
     hour_cycle_opt: String = hour_cycle_opt
-} build Self {
-    locale, calendar, numbering_system, time_zone, hour_cycle, hour12, has_hour, weekday, era,
-    year, month, day, day_period, hour, minute, second, fractional, time_zone_name, date_style,
-    time_style, default_date, hour12_opt, hour_cycle_opt,
-    digits: date_digits(&numbering_system), offset_minutes: zone_offset_minutes(&time_zone)
+} build {
+    let digits = date_digits(&numbering_system);
+    let offset_minutes = zone_offset_minutes(&time_zone);
+    Self {
+        locale, calendar, numbering_system, time_zone, hour_cycle, hour12, has_hour, weekday, era,
+        year, month, day, day_period, hour, minute, second, fractional, time_zone_name, date_style,
+        time_style, default_date, hour12_opt, hour_cycle_opt, digits, offset_minutes
+    }
 });
 
 #[derive(Clone, Copy)]
