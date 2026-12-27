@@ -110,35 +110,48 @@ pub(crate) trait BorrowedSink<'a> {
     fn emit(&mut self, property: PropertyId, value: Cow<'a, str>);
 }
 
-/// One borrowed longhand: property id and value text from the declaration.
-type BorrowedDecl<'a> = (PropertyId, Cow<'a, str>);
+pub(crate) fn is_borrowed_shorthand(shorthand: ShorthandId) -> bool {
+    PLACE_SHORTHANDS.contains(&shorthand) || BORROWED_SHORTHANDS.contains(&shorthand)
+}
 
-/// Expand a hot shorthand into longhands borrowed from `raw_value`.
-/// Returns `false` when the shorthand needs `expand_shorthand_into`.
-pub(crate) fn expand_shorthand_borrowed_into<'a, S: BorrowedSink<'a>>(
+/// Stack slots for the borrowed subset; each borrowed shorthand has <= 4 longhands.
+type BorrowedOut<'a> = ([Option<(PropertyId, &'a str)>; 4], usize);
+
+fn push_borrowed<'a>(out: &mut BorrowedOut<'a>, property: PropertyId, value: &'a str) {
+    let (items, len) = out;
+    if let Some(slot) = items.get_mut(*len) {
+        *slot = Some((property, value));
+        *len += 1;
+    }
+}
+
+fn borrowed_iter<'a, 'b>(
+    out: &'b BorrowedOut<'a>,
+) -> impl Iterator<Item = (PropertyId, &'a str)> + 'b {
+    out.0[..out.1].iter().flatten().copied()
+}
+
+/// Expand a borrowed shorthand into its stack buffer; `None` when not borrowed.
+fn expand_borrowed<'a>(
     shorthand: ShorthandId,
     raw_value: &'a str,
     limits: &StyleLimits,
-    sink: &mut S,
-) -> bool {
-    if !PLACE_SHORTHANDS.contains(&shorthand) && !BORROWED_SHORTHANDS.contains(&shorthand) {
-        return false;
+) -> Option<BorrowedOut<'a>> {
+    if !is_borrowed_shorthand(shorthand) {
+        return None;
     }
-    let mut decls: SmallVec<[BorrowedDecl<'a>; 12]> = SmallVec::new();
+    let mut decls: BorrowedOut<'a> = ([None; 4], 0);
     let raw = raw_value.trim_ascii();
-    if raw.is_empty() {
-        return true;
-    }
     let keyword = css_wide_candidate(raw)
         .then_some(raw)
         .and_then(parse_css_wide);
     if let Some(keyword) = keyword {
         let text = css_wide_text(keyword);
         for &id in longhands_for(shorthand) {
-            decls.push((id, Cow::Borrowed(text)));
+            push_borrowed(&mut decls, id, text);
         }
     }
-    if decls.is_empty() {
+    if decls.1 == 0 {
         let mut simple = [""; 8];
         if let Some(count) = try_split_simple_ws(raw, &mut simple) {
             if count <= limits.max_tokens {
@@ -150,19 +163,41 @@ pub(crate) fn expand_shorthand_borrowed_into<'a, S: BorrowedSink<'a>>(
             }
         }
     }
-    if decls.is_empty() {
-        return true;
-    }
     let accepted = is_hot_box(shorthand, raw_value)
-        || decls.iter().all(|(property, value)| {
-            parse_css_wide(value).is_some() || longhand_accepts(*property, value, limits)
+        || borrowed_iter(&decls).all(|(property, value)| {
+            parse_css_wide(value).is_some() || longhand_accepts(property, value, limits)
         });
-    if accepted {
-        for (property, value) in decls {
-            sink.emit(property, value);
-        }
+    decls.1 = if accepted { decls.1 } else { 0 };
+    Some(decls)
+}
+
+/// Expand a hot shorthand into longhands borrowed from `raw_value`.
+/// Returns `false` when the shorthand needs `expand_shorthand_into`.
+pub(crate) fn expand_shorthand_borrowed_into<'a, S: BorrowedSink<'a>>(
+    shorthand: ShorthandId,
+    raw_value: &'a str,
+    limits: &StyleLimits,
+    sink: &mut S,
+) -> bool {
+    let Some(decls) = expand_borrowed(shorthand, raw_value, limits) else {
+        return false;
+    };
+    for (p, v) in borrowed_iter(&decls) {
+        sink.emit(p, Cow::Borrowed(v));
     }
     true
+}
+
+/// Expand one longhand; `None` if not borrowed, `Some(None)` if invalid.
+pub(crate) fn expand_shorthand_property<'a>(
+    shorthand: ShorthandId,
+    raw_value: &'a str,
+    target: PropertyId,
+    limits: &StyleLimits,
+) -> Option<Option<Cow<'a, str>>> {
+    let decls = expand_borrowed(shorthand, raw_value, limits)?;
+    let entry = borrowed_iter(&decls).find(|entry| entry.0 == target);
+    Some(entry.map(|e| Cow::Borrowed(e.1)))
 }
 
 /// Shorthands whose expansion is a plain start/end pair.
@@ -187,21 +222,21 @@ fn expand_borrowed_tokens<'a>(
     shorthand: ShorthandId,
     tokens: &[&'a str],
     _limits: &StyleLimits,
-    out: &mut SmallVec<[BorrowedDecl<'a>; 12]>,
+    out: &mut BorrowedOut<'a>,
 ) -> Option<()> {
     match shorthand {
         Margin | Padding | Inset | BorderWidth | BorderStyle | BorderColor | CornerShape => {
             let values = box4(tokens)?;
             let props = box_sides_props(shorthand);
             for (i, value) in values.into_iter().enumerate() {
-                out.push((props[i], Cow::Borrowed(value)));
+                push_borrowed(out, props[i], value);
             }
             Some(())
         }
         Gap | GridGap => {
             let (row, column) = two_values(tokens)?;
-            out.push((RowGap, Cow::Borrowed(row)));
-            out.push((ColumnGap, Cow::Borrowed(column)));
+            push_borrowed(out, RowGap, row);
+            push_borrowed(out, ColumnGap, column);
             Some(())
         }
         Overflow => {
@@ -209,15 +244,15 @@ fn expand_borrowed_tokens<'a>(
             if !keyword_in(x, OVERFLOW_KEYWORDS) || !keyword_in(y, OVERFLOW_KEYWORDS) {
                 return None;
             }
-            out.push((OverflowX, Cow::Borrowed(x)));
-            out.push((OverflowY, Cow::Borrowed(y)));
+            push_borrowed(out, OverflowX, x);
+            push_borrowed(out, OverflowY, y);
             Some(())
         }
         _ if PLACE_SHORTHANDS.contains(&shorthand) => {
             let (align, justify) = place_props(shorthand);
             let (a, j) = two_values(tokens)?;
-            out.push((align, Cow::Borrowed(a)));
-            out.push((justify, Cow::Borrowed(j)));
+            push_borrowed(out, align, a);
+            push_borrowed(out, justify, j);
             Some(())
         }
         _ => None,

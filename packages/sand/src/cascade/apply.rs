@@ -31,6 +31,7 @@ use crate::computed::{
 use crate::cssom::{PropertyRegistration, PropertyRegistry};
 use crate::limits::{StyleLimits, MAX_CUSTOM_PROP_ELEMENT_VAR_BYTES};
 use crate::properties::ext;
+use crate::properties::shorthand::{expand_shorthand_property, is_borrowed_shorthand};
 use crate::properties::{
     expand_shorthand, parse_css_wide, property_meta, resolve_logical_property, CssWideKeyword,
     ExpandedDecl, PropertyId, ShorthandId, ValueGrammar, PROPERTY_ID_COUNT,
@@ -887,7 +888,11 @@ fn resolve_winner_value<'v, 'a: 'v>(
             return Some(Cow::Borrowed(buf.as_str()));
         }
     }
-    if decl.pending_shorthand.is_some() {
+    if let Some(shorthand) = decl.pending_shorthand {
+        if is_borrowed_shorthand(shorthand) {
+            let raw = resolve_var_or_unset(decl.value, custom_id, limits, pool, buf)?;
+            return expand_shorthand_property(shorthand, raw, decl.property, limits).flatten();
+        }
         let entry = pending_expansion(decl, custom_id, limits, pool, cache, buf)?;
         let resolved = resolve_var_or_unset(&entry.value, custom_id, limits, pool, buf)?;
         return Some(Cow::Borrowed(resolved));
