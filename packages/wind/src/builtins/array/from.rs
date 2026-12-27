@@ -8,7 +8,6 @@ use super::*;
 use crate::builtins::array_with_len;
 use crate::vm::{NATIVE_WORK_PER_STEP, advance_builtin, construct_value_inner, value_is_constructor};
 
-#[optimize(size)]
 pub(super) fn array_from(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -107,7 +106,7 @@ pub(super) fn array_from(
     })
 }
 
-fn from_plain_set_mapped(
+pub(crate) fn from_plain_set_mapped(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     items: Value,
