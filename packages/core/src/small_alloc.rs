@@ -7,7 +7,9 @@
 //! Here a slot is the class size with no header: `dealloc` gets the `Layout` back, so the class
 //! is known, and the page header sits at the page-aligned address below the slot.
 
-use std::alloc::{GlobalAlloc, Layout, System};
+#[cfg(not(target_arch = "wasm32"))]
+use std::alloc::{GlobalAlloc, System};
+use std::alloc::Layout;
 use std::ptr::{NonNull, null_mut};
 
 /// Page size and alignment; a page header is found by masking a slot's address.
@@ -252,7 +254,11 @@ impl Slabs {
             page
         } else {
             if self.chunk_next == self.chunk_end {
-                let chunk = NonNull::new(unsafe { System.alloc(chunk_layout()) })?;
+                #[cfg(target_arch = "wasm32")]
+                let raw = unsafe { crate::swap_alloc::system_alloc(chunk_layout(), false) };
+                #[cfg(not(target_arch = "wasm32"))]
+                let raw = unsafe { System.alloc(chunk_layout()) };
+                let chunk = NonNull::new(raw)?;
                 self.chunk_next = chunk.as_ptr();
                 self.chunk_end = unsafe { chunk.as_ptr().add(CHUNK) };
                 self.chunk_bytes += CHUNK;

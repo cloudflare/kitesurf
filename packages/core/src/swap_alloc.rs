@@ -7,7 +7,7 @@
 // condemns a facet long before a grow can fail.
 
 use crate::small_alloc::{Slabs, class_of, is_small};
-use std::alloc::{GlobalAlloc, Layout, System};
+use std::alloc::{GlobalAlloc, Layout};
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering::Relaxed};
 
@@ -58,28 +58,31 @@ unsafe impl Sync for SlabCell {}
 
 static SLABS: SlabCell = SlabCell(UnsafeCell::new(Slabs::new()));
 
-// The `System` fallback is cold next to the slab pop/push, and inlining dlmalloc's branch made
-// `SwapAlloc::alloc` and `dealloc` too large for V8 TurboFan to inline into hot callers.
+// Backing allocator for non-slab allocations and slab chunk refills (replaces std's dlmalloc).
+static BACKING: talc::wasm::WasmDynamicTalc = talc::wasm::new_wasm_dynamic_allocator();
+
+// The backing fallback is cold next to the slab pop/push, and keeping it out-of-line lets
+// V8 TurboFan inline `SwapAlloc::alloc` and `dealloc` into hot callers.
 #[cold]
 #[inline(never)]
-unsafe fn system_alloc(layout: Layout, zeroed: bool) -> *mut u8 {
+pub(crate) unsafe fn system_alloc(layout: Layout, zeroed: bool) -> *mut u8 {
     if zeroed {
-        System.alloc_zeroed(layout)
+        BACKING.alloc_zeroed(layout)
     } else {
-        System.alloc(layout)
+        BACKING.alloc(layout)
     }
 }
 
 #[cold]
 #[inline(never)]
 unsafe fn system_dealloc(ptr: *mut u8, layout: Layout) {
-    System.dealloc(ptr, layout);
+    BACKING.dealloc(ptr, layout);
 }
 
 #[cold]
 #[inline(never)]
 unsafe fn system_realloc(ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-    System.realloc(ptr, layout, new_size)
+    BACKING.realloc(ptr, layout, new_size)
 }
 
 /// # Safety
