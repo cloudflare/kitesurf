@@ -86,7 +86,7 @@ fn parse_length_pct_arg(input: &str, ctx: &EvalContext, limits: &StyleLimits) ->
 }
 
 fn parse_finite(input: &str) -> Option<f32> {
-    let value = input.trim_ascii().parse::<f32>().ok()?;
+    let value = crate::ascii::parse_css_f32(input.trim_ascii())?;
     value.is_finite().then_some(value)
 }
 
@@ -661,15 +661,16 @@ fn op_matrix(op: &TransformOp, box_w: f32, box_h: f32) -> [f32; 6] {
     let skew = |ax: f32, ay: f32| {
         [
             1.0,
-            ay.to_radians().tan(),
-            ax.to_radians().tan(),
+            (ay.to_radians() as f64).tan() as f32,
+            (ax.to_radians() as f64).tan() as f32,
             1.0,
             0.0,
             0.0,
         ]
     };
     let rotate = |deg: f32| {
-        let (s, c) = deg.to_radians().sin_cos();
+        let (s, c) = (deg.to_radians() as f64).sin_cos();
+        let (s, c) = (s as f32, c as f32);
         [c, s, -s, c, 0.0, 0.0]
     };
     let identity = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];

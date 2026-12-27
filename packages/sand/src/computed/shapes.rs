@@ -280,11 +280,11 @@ pub(crate) fn parse_angle_deg(input: &str, ctx: &EvalContext, limits: &StyleLimi
     }
     for (unit, factor) in [("deg", 1.0), ("grad", 0.9), ("rad", 180.0 / std::f32::consts::PI), ("turn", 360.0)] {
         if let Some(number) = strip_suffix_ci(s, unit) {
-            let value = number.trim_ascii().parse::<f32>().ok()? * factor;
+            let value = crate::ascii::parse_css_f32(number.trim_ascii())? * factor;
             return value.is_finite().then_some(value);
         }
     }
-    s.parse::<f32>().ok().filter(|v| *v == 0.0)
+    crate::ascii::parse_css_f32(s).filter(|v| *v == 0.0)
 }
 
 #[rustfmt::skip]

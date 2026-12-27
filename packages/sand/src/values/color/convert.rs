@@ -66,13 +66,14 @@ use self::curves::*;
 #[inline(never)]
 fn lin(t: &Lin, v: f32) -> f32 {
     let a = v.abs();
-    let hi = v.signum() * (((a + t.shift) + t.unshift) / t.div).powf(t.exp);
+    let base = ((a + t.shift) + t.unshift) / t.div;
+    let hi = v.signum() * ((base as f64).powf(t.exp as f64) as f32);
     pick(a < t.cut || (t.incl && a == t.cut), v / t.lin, hi)
 }
 #[inline(never)]
 fn gam(t: &Gam, v: f32) -> f32 {
     let a = v.abs();
-    let hi = v.signum() * (t.scale * a.powf(t.exp) + t.offset);
+    let hi = v.signum() * (t.scale * ((a as f64).powf(t.exp as f64) as f32) + t.offset);
     let high = if t.incl { a >= t.cut } else { a > t.cut };
     pick(high, hi, t.lin * v)
 }
@@ -139,7 +140,11 @@ fn orth_to_polar(from: &[f32; 3], e: f32) -> [f32; 3] {
     let (l, a, b) = (from[0], from[1], from[2]);
     let chroma = (a * a + b * b).sqrt();
     let powerless = (a.abs() < e && b.abs() < e) || chroma.abs() < e;
-    let hue = pick(powerless, f32::NAN, normalize_hue(b.atan2(a).to_degrees()));
+    let hue = pick(
+        powerless,
+        f32::NAN,
+        normalize_hue((b as f64).atan2(a as f64).to_degrees() as f32),
+    );
     [l, chroma, hue]
 }
 #[inline(never)]
@@ -148,8 +153,8 @@ fn polar_to_orth(from: &[f32; 3]) -> [f32; 3] {
     if h.is_nan() {
         return [l, 0.0, 0.0];
     }
-    let radians = h.to_radians();
-    [l, c * radians.cos(), c * radians.sin()]
+    let radians = h.to_radians() as f64;
+    [l, c * (radians.cos() as f32), c * (radians.sin() as f32)]
 }
 #[inline(never)]
 fn lab_to_xyz(from: &[f32; 3]) -> [f32; 3] {
@@ -171,7 +176,13 @@ fn lab_from_xyz(from: &[f32; 3]) -> [f32; 3] {
         from[1],
         from[2] / 0.8251046025104602,
     ];
-    let f = adapted.map(|v| pick(v > eps, v.cbrt(), (kappa * v + 16.0) / 116.0));
+    let f = adapted.map(|v| {
+        pick(
+            v > eps,
+            (v as f64).cbrt() as f32,
+            (kappa * v + 16.0) / 116.0,
+        )
+    });
     let l = 116.0 * f[1] - 16.0;
     [l, 500.0 * (f[0] - f[1]), 200.0 * (f[1] - f[2])]
 }
@@ -181,7 +192,10 @@ fn oklab_to_xyz(from: &[f32; 3]) -> [f32; 3] {
 }
 #[inline(never)]
 fn oklab_from_xyz(from: &[f32; 3]) -> [f32; 3] {
-    mat3(&LMS_TO_OKLAB, mat3(&XYZ_TO_LMS, *from).map(f32::cbrt))
+    mat3(
+        &LMS_TO_OKLAB,
+        mat3(&XYZ_TO_LMS, *from).map(|v| (v as f64).cbrt() as f32),
+    )
 }
 #[inline(never)]
 fn to_xyz(space: ColorSpace, c: [f32; 3]) -> [f32; 3] {
@@ -193,7 +207,7 @@ fn to_xyz(space: ColorSpace, c: [f32; 3]) -> [f32; 3] {
         ColorSpace::DisplayP3 => mat3(&P3_TO_XYZ, c.map(|v| lin(&SRGB_LIN, v))),
         ColorSpace::DisplayP3Linear => mat3(&P3_TO_XYZ, c),
         ColorSpace::A98Rgb => {
-            let v = c.map(|v| v.signum() * v.abs().powf(2.19921875));
+            let v = c.map(|v| v.signum() * ((v.abs() as f64).powf(2.19921875) as f32));
             mat3(&A98_TO_XYZ, v)
         }
         ColorSpace::ProphotoRgb => mat3(&PROPHOTO_TO_XYZ, c.map(|v| lin(&PROPHOTO_LIN, v))),
@@ -219,9 +233,8 @@ fn from_xyz(space: ColorSpace, xyz: [f32; 3], source_d50: bool) -> [f32; 3] {
         ColorSpace::Hwb => rgb_to_hwb(&mat3(&XYZ_TO_SRGB, xyz).map(|v| gam(&SRGB_GAM, v))),
         ColorSpace::DisplayP3 => mat3(&P3_FROM_XYZ, xyz).map(|v| gam(&SRGB_GAM, v)),
         ColorSpace::DisplayP3Linear => mat3(&P3_FROM_XYZ, xyz),
-        ColorSpace::A98Rgb => {
-            mat3(&A98_FROM_XYZ, xyz).map(|v| v.signum() * v.abs().powf(0.4547069271758437))
-        }
+        ColorSpace::A98Rgb => mat3(&A98_FROM_XYZ, xyz)
+            .map(|v| v.signum() * ((v.abs() as f64).powf(0.4547069271758437) as f32)),
         ColorSpace::ProphotoRgb => mat3(&PROPHOTO_FROM_XYZ, xyz).map(|v| gam(&PROPHOTO_GAM, v)),
         ColorSpace::Rec2020 => mat3(&REC2020_FROM_XYZ, xyz).map(|v| gam(&REC_GAM, v)),
         ColorSpace::XyzD50 | ColorSpace::XyzD65 => xyz,

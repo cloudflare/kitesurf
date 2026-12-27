@@ -455,7 +455,7 @@ fn parse_simple_length(text: &str) -> Option<CompiledValue> {
         _ => return None,
     };
     let split = len.checked_sub(suffix_len)?;
-    let number = text.get(..split)?.parse::<f32>().ok()?;
+    let number = crate::ascii::parse_css_f32(text.get(..split)?)?;
     if !number.is_finite() {
         return None;
     }

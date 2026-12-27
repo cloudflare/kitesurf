@@ -231,7 +231,7 @@ fn expand_pattern<'a, S: ExpandSink<'a>>(
 #[rustfmt::skip]
 fn plain_px(tok: &str) -> Option<f32> {
     if tok == "0" { return Some(0.0); }
-    let n = tok.strip_suffix("px")?.parse::<f32>().ok()?;
+    let n = crate::ascii::parse_css_f32(tok.strip_suffix("px")?)?;
     n.is_finite().then_some(n)
 }
 #[rustfmt::skip]

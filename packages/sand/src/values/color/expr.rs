@@ -259,7 +259,7 @@ pub(crate) fn resolve_contrast(bg: &Color) -> Color {
         if c <= 0.04045 {
             c / 12.92
         } else {
-            ((c + 0.055) / 1.055).powf(2.4)
+            (((c + 0.055) / 1.055) as f64).powf(2.4) as f32
         }
     }
     let lum = |c: &Color| {

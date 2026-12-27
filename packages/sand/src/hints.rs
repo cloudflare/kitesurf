@@ -514,9 +514,9 @@ fn validate_font_family(raw: &str) -> Option<String> {
     if value.is_empty() {
         return None;
     }
-    let safe = value
-        .chars()
-        .all(|ch| ch.is_alphanumeric() || matches!(ch, ' ' | ',' | '-' | '_' | '.'));
+    let safe = value.chars().all(|ch| {
+        ch.is_ascii_alphanumeric() || !ch.is_ascii() || matches!(ch, ' ' | ',' | '-' | '_' | '.')
+    });
     safe.then(|| value.to_owned())
 }
 
@@ -638,7 +638,7 @@ fn svg_length(value: &str) -> Option<String> {
         .find(|c: char| !(c.is_ascii_digit() || c == '.'))
         .unwrap_or(value.len());
     let (number, unit) = value.split_at(digits);
-    number.parse::<f32>().ok()?;
+    crate::ascii::parse_css_f32(number)?;
     if unit.is_empty() {
         let mut out = String::with_capacity(number.len() + 2);
         out.push_str(number);

@@ -1462,7 +1462,11 @@ fn strip_trailing_auto(input: &str) -> Option<(&str, bool)> {
         return None;
     }
     let before = &trimmed[..len - 4];
-    if !before.chars().last().is_some_and(char::is_whitespace) {
+    if !before
+        .chars()
+        .last()
+        .is_some_and(|ch| ch.is_ascii_whitespace())
+    {
         return None;
     }
     let head = before.trim_ascii();

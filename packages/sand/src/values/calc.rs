@@ -942,7 +942,7 @@ fn split_number_unit(s: &str) -> Option<(f64, &str)> {
             mag
         }
     } else {
-        s.get(..consumed)?.parse::<f64>().ok()?
+        crate::ascii::parse_css_f64(s.get(..consumed)?)?
     };
     num.is_finite().then_some((num, s.get(consumed..)?))
 }
@@ -1538,6 +1538,92 @@ fn eval_call(
     }
 }
 
+const PI_OVER_2_HI: f64 = f64::from_bits(0x3ff9_21fb_5440_0000);
+const PI_OVER_2_LO: f64 = f64::from_bits(0x3dd0_b461_1a62_6331);
+const TAU: f64 = std::f64::consts::TAU;
+const FRAC_2_PI: f64 = std::f64::consts::FRAC_2_PI;
+const SIN_TERMS: [f64; 6] = [
+    -1.0 / 6.0,
+    1.0 / 120.0,
+    -1.0 / 5040.0,
+    1.0 / 362880.0,
+    -1.0 / 39916800.0,
+    1.0 / 6227020800.0,
+];
+const COS_TERMS: [f64; 7] = [
+    -1.0 / 2.0,
+    1.0 / 24.0,
+    -1.0 / 720.0,
+    1.0 / 40320.0,
+    -1.0 / 3628800.0,
+    1.0 / 479001600.0,
+    -1.0 / 87178291200.0,
+];
+
+/// Cody-Waite reduction of `x` to `[-pi/4, pi/4]` plus quadrant bits.
+fn reduce_quadrant(x: f64) -> (f64, i32) {
+    let r = if x.abs() < 1e9 { x } else { x.rem_euclid(TAU) };
+    let k = (r * FRAC_2_PI + 0.5).floor();
+    let reduced = (r - k * PI_OVER_2_HI) - k * PI_OVER_2_LO;
+    (reduced, (k as i32) & 3)
+}
+
+fn eval_terms(r2: f64, terms: &[f64]) -> f64 {
+    let mut acc = 0.0;
+    for &c in terms.iter().rev() {
+        acc = c + r2 * acc;
+    }
+    acc
+}
+
+fn sin_cos_poly(r: f64) -> (f64, f64) {
+    let r2 = r * r;
+    let s = r * (1.0 + r2 * eval_terms(r2, &SIN_TERMS));
+    let c = 1.0 + r2 * eval_terms(r2, &COS_TERMS);
+    (s, c)
+}
+
+fn css_sin(x: f64) -> f64 {
+    if !x.is_finite() {
+        return f64::NAN;
+    }
+    let (r, q) = reduce_quadrant(x);
+    let (s, c) = sin_cos_poly(r);
+    match q {
+        0 => s,
+        1 => c,
+        2 => -s,
+        _ => -c,
+    }
+}
+
+fn css_cos(x: f64) -> f64 {
+    if !x.is_finite() {
+        return f64::NAN;
+    }
+    let (r, q) = reduce_quadrant(x);
+    let (s, c) = sin_cos_poly(r);
+    match q {
+        0 => c,
+        1 => -s,
+        2 => -c,
+        _ => s,
+    }
+}
+
+fn css_tan(x: f64) -> f64 {
+    if !x.is_finite() {
+        return f64::NAN;
+    }
+    let (r, q) = reduce_quadrant(x);
+    let (s, c) = sin_cos_poly(r);
+    if q & 1 == 0 {
+        s / c
+    } else {
+        -c / s
+    }
+}
+
 #[derive(Clone, Copy)]
 #[rustfmt::skip]
 enum MathOp {
@@ -1548,7 +1634,7 @@ type MathFnSpec = (FuncKind, MathOp);
 const MATH_FNS: &[MathFnSpec] = &[
     (FuncKind::Mod, MathOp::Binary(|x, y| Some(x - y * (x / y).floor()))),
     (FuncKind::Rem, MathOp::Binary(|x, y| Some(x % y))),
-    (FuncKind::Sin, MathOp::Angle(f64::sin)), (FuncKind::Cos, MathOp::Angle(f64::cos)), (FuncKind::Tan, MathOp::Angle(f64::tan)),
+    (FuncKind::Sin, MathOp::Angle(css_sin)), (FuncKind::Cos, MathOp::Angle(css_cos)), (FuncKind::Tan, MathOp::Angle(css_tan)),
     (FuncKind::Asin, MathOp::Unary(f64::asin)), (FuncKind::Acos, MathOp::Unary(f64::acos)), (FuncKind::Atan, MathOp::Unary(f64::atan)),
     (FuncKind::Atan2, MathOp::Binary(|y, x| Some(y.atan2(x)))),
     (FuncKind::Pow, MathOp::Binary(|x, y| Some(x.powf(y)))),

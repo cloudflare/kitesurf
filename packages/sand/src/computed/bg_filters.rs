@@ -255,7 +255,7 @@ fn is_calc_resolution(inner: &str) -> bool {
 fn is_resolution(tok: &str) -> bool {
     let low = tok.to_ascii_lowercase();
     if let Some(inner) = low.strip_prefix("calc(").and_then(|s| s.strip_suffix(')')) { return is_calc_resolution(inner); }
-    ["dppx", "dpi", "dpcm", "x"].iter().any(|suf| low.strip_suffix(suf).and_then(|num| num.parse::<f32>().ok()).is_some_and(|v| v.is_finite() && v >= 0.0))
+    ["dppx", "dpi", "dpcm", "x"].iter().any(|suf| low.strip_suffix(suf).and_then(crate::ascii::parse_css_f32).is_some_and(|v| v.is_finite() && v >= 0.0))
 }
 #[rustfmt::skip] #[cold] #[inline(never)]
 fn is_single_quoted_str(tok: &str) -> bool {

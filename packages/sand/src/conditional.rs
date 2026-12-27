@@ -250,7 +250,9 @@ fn eval_typed_media_query(
     media: &dyn MediaEnv,
     limits: &StyleLimits,
 ) -> bool {
-    let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+    let end = rest
+        .find(|ch: char| ch.is_ascii_whitespace())
+        .unwrap_or(rest.len());
     let (word, tail) = (&rest[..end], rest[end..].trim_ascii());
     let type_ok = if crate::ascii::eq_ci(word, "all") {
         true

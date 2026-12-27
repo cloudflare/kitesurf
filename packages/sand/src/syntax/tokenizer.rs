@@ -535,7 +535,7 @@ fn consume_numeric_from(src: &str, bytes: &[u8], start: usize) -> (TokenKind, us
     }
     let is_int = !dot && !exp;
     let raw = src.get(start..pos).unwrap_or("");
-    let value = raw.parse::<f32>().unwrap_or(0.0);
+    let value = crate::ascii::parse_css_f32(raw).unwrap_or(0.0);
     if bytes.get(pos) == Some(&b'%') {
         return (TokenKind::Percentage(value), pos + 1);
     }
