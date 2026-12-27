@@ -931,14 +931,16 @@ test("a comment after a hex escape at the end of a name keeps it", async ({ brow
 
 // A comment is a token boundary: `all/**/and` is not `alland`, `#u1/**/span` is not `#u1span`
 // (and is invalid), `onl\79 /**/all` is `only all`, `@media/**/all` is `@media all`, and
-// `rgb/**/(` is no function. Checked in Chrome.
-test("a comment between two names keeps them apart", async ({ page }) => {
+// `rgb/**/(` is no function. Around a number it splits values: `1/**/.5em`, `1./**/5em` and
+// `50/**/%` are invalid, and `padding:0/**/.5em` is two lengths. Checked in Chrome.
+test("a comment keeps the tokens on each side apart", async ({ page }) => {
   await setContent(
     page,
     `<style id=s>@media all/**/and (min-width:1px){#t{margin-left:3px}}` +
       ` #u1/**/span{margin-left:5px} @media onl\\79 /**/all{#t{padding-left:2px}}` +
       ` #t{color:re/**/d} @media/**//**/all{#t{padding-top:1px}} #u\\@foo/**/span{margin-left:6px}` +
-      ` #t{background-color:rgb/**/(0,0,255)}</style>` +
+      ` #t{background-color:rgb/**/(0,0,255)} #t{margin-right:1/**/.5em}` +
+      ` #t{padding-bottom:50/**/%} #x{margin-right:1./**/5em} #v{padding:0/**/.5em}</style>` +
       `<p id=t>x</p><p id=u1><span id=v>y</span></p><p id=u1span>z</p>` +
       `<p id="u@foo"><span id=x>y</span></p>`,
   );
@@ -953,9 +955,14 @@ test("a comment between two names keeps them apart", async ({ page }) => {
       color: style("t").color,
       top: style("t").paddingTop,
       background: style("t").backgroundColor,
+      mr: style("t").marginRight,
+      pb: style("t").paddingBottom,
       v: style("v").marginLeft,
       w: style("u1span").marginLeft,
       x: style("x").marginLeft,
+      xRight: style("x").marginRight,
+      vTop: style("v").paddingTop,
+      vLeft: style("v").paddingLeft,
     };
   })()`);
   expect(result).toEqual({
@@ -965,8 +972,13 @@ test("a comment between two names keeps them apart", async ({ page }) => {
     color: "rgb(0, 0, 0)",
     top: "1px",
     background: "rgba(0, 0, 0, 0)",
+    mr: "0px",
+    pb: "0px",
     v: "0px",
     w: "0px",
     x: "0px",
+    xRight: "0px",
+    vTop: "0px",
+    vLeft: "8px",
   });
 }, 60_000);

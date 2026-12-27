@@ -2239,11 +2239,14 @@ function stripCssComments(src: string, gap = ""): string {
       // prelude reads as usual: `@media/**/all` is `@media all`.
       const prev = i > from ? src[i - 1] : out[out.length - 1];
       const next = src[end + 2];
-      const joins =
-        !gap &&
-        end >= 0 &&
+      const nameJoins =
         (escapeEnd === i || isNameChar(prev) || prev === "#" || prev === "@") &&
         (isNameChar(next) || next === "\\" || next === "(");
+      // A number takes a `.` or `%` after it, and a `.` takes digits: `0/**/.5em` and
+      // `1./**/5em` are not `0.5em` and `1.5em`.
+      const numberJoins =
+        (isDigit(prev) && (next === "." || next === "%")) || (prev === "." && isDigit(next));
+      const joins = !gap && end >= 0 && (nameJoins || numberJoins);
       let sep = gap;
       if (afterEscape) sep = gap ? " " + gap : "/**/";
       else if (joins) sep = afterAtKeyword(src, from, i) ? " " : "/**/";
@@ -2384,7 +2387,10 @@ function isDashedIdent(s: string): boolean {
   return true;
 }
 function isNameChar(ch: string | undefined): boolean {
-  return isNameStart(ch) || ch === "-" || (ch !== undefined && ch >= "0" && ch <= "9");
+  return isNameStart(ch) || ch === "-" || isDigit(ch);
+}
+function isDigit(ch: string | undefined): boolean {
+  return ch !== undefined && ch >= "0" && ch <= "9";
 }
 function isNameStart(ch: string | undefined): boolean {
   if (ch === undefined) return false;
