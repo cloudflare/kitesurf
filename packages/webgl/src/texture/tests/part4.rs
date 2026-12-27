@@ -1246,7 +1246,7 @@ pub(super) fn compact_payloads_sample_bit_exactly_like_expanded_storage() {
         let decoded = if float {
             TexelData::F32(Rc::new(floats))
         } else {
-            TexelData::U8(bytes)
+            TexelData::U8(Rc::new(bytes))
         };
         let (packed, reference) = packed_and_reference(format, w, h, decoded);
         for &filter in &[FilterMode::Nearest, FilterMode::Linear] {
@@ -1326,7 +1326,7 @@ pub(super) fn expanded_u8(tex: &Texture) -> Texture {
                 bytes.push(to_u8(c));
             }
         }
-        level.data = TexelData::U8(bytes);
+        level.data = TexelData::U8(Rc::new(bytes));
     }
     out
 }
@@ -1894,7 +1894,7 @@ pub(super) fn srgb_lut_matches_piecewise_formula_and_scalar_decode() {
         assert_eq!(scalar.to_bits(), got.to_bits(), "byte {b} scalar decode");
         let px = [byte, byte.wrapping_mul(37), 255 - byte, byte];
         let decoded = srgb_u8_to_lane4(px).to_f32s();
-        let data = TexelData::U8(px.to_vec());
+        let data = TexelData::U8(Rc::new(px.to_vec()));
         let reference = srgb_rgba(read_texel_fmt(&data, TexFormat::Srgb8Alpha8, 0));
         for ch in 0..4 {
             assert_eq!(

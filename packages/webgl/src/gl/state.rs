@@ -881,7 +881,7 @@ impl GlContext {
     /// Straight RGBA8 copy of the default drawing buffer, quantizing a float plane when needed.
     pub fn copy_framebuffer_rgba8(&self) -> Option<Vec<u8>> {
         match self.default_target.colors[0].as_ref()? {
-            ColorPlane::Rgba8(px) => Some(px.bytes.clone()),
+            ColorPlane::Rgba8(px) => Some(px.as_bytes().to_vec()),
             ColorPlane::Rgba32F(floats) => {
                 let mut bytes = Vec::with_capacity(floats.len());
                 for &value in floats.iter() {

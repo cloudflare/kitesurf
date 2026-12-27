@@ -1060,6 +1060,7 @@ mod tests {
         let h = level.height as usize;
         match &mut level.data {
             TexelData::U8(data) => {
+                let data = std::rc::Rc::make_mut(data);
                 let row = w * 4;
                 for r in 0..h / 2 {
                     let (lo, hi) = data.split_at_mut((h - 1 - r) * row);

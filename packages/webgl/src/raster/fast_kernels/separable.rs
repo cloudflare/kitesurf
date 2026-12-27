@@ -2924,7 +2924,7 @@ void main() {
         let (w, h) = (64u32, 64u32);
         let bytes = rgba8_pattern(w, h);
         let tex = upload_rgba8(w, h, &bytes);
-        let level = MipLevel::new(w, h, 1, TexFormat::Rgba8, TexelData::U8(bytes));
+        let level = MipLevel::new(w, h, 1, TexFormat::Rgba8, TexelData::U8(Rc::new(bytes)));
         let sampler = linear_sampler();
         let mut bound = BoundSamplers::new();
         assert!(bound.bind(0, &tex, sampler));
@@ -2970,7 +2970,7 @@ void main() {
         let (w, h) = (64u32, 64u32);
         let bytes = rgba8_pattern(w, h);
         let tex = upload_rgba8(w, h, &bytes);
-        let level = MipLevel::new(w, h, 1, TexFormat::Rgba8, TexelData::U8(bytes));
+        let level = MipLevel::new(w, h, 1, TexFormat::Rgba8, TexelData::U8(Rc::new(bytes)));
         let sampler = linear_sampler();
         let mut bound = BoundSamplers::new();
         assert!(bound.bind(0, &tex, sampler));
@@ -3004,7 +3004,7 @@ void main() {
         let (sw, sh) = (64u32, 64u32);
         let bytes = rgba8_pattern(sw, sh);
         let tex = upload_rgba8(sw, sh, &bytes);
-        let level = MipLevel::new(sw, sh, 1, TexFormat::Rgba8, TexelData::U8(bytes));
+        let level = MipLevel::new(sw, sh, 1, TexFormat::Rgba8, TexelData::U8(Rc::new(bytes)));
         let sampler = linear_sampler();
         let mut bound = BoundSamplers::new();
         assert!(bound.bind(0, &tex, sampler));
@@ -3182,7 +3182,7 @@ void main() {
         let (w, h) = (64u32, 64u32);
         let bytes = rgba8_pattern(w, h);
         let tex = upload_rgba8(w, h, &bytes);
-        let level = MipLevel::new(w, h, 1, TexFormat::Rgba8, TexelData::U8(bytes));
+        let level = MipLevel::new(w, h, 1, TexFormat::Rgba8, TexelData::U8(Rc::new(bytes)));
         let sampler = linear_sampler();
         let mut bound = BoundSamplers::new();
         assert!(bound.bind(0, &tex, sampler));
@@ -3247,7 +3247,7 @@ void main() {
         let (w, h) = (64u32, 64u32);
         let bytes = rgba8_pattern(w, h);
         let tex = upload_rgba8(w, h, &bytes);
-        let level = MipLevel::new(w, h, 1, TexFormat::Rgba8, TexelData::U8(bytes));
+        let level = MipLevel::new(w, h, 1, TexFormat::Rgba8, TexelData::U8(Rc::new(bytes)));
         let sampler = linear_sampler();
         let mut bound = BoundSamplers::new();
         assert!(bound.bind(0, &tex, sampler));
@@ -3294,7 +3294,7 @@ void main() {
         let (w, h) = (64u32, 64u32);
         let bytes = rgba8_pattern(w, h);
         let tex = upload_rgba8(w, h, &bytes);
-        let level = MipLevel::new(w, h, 1, TexFormat::Rgba8, TexelData::U8(bytes));
+        let level = MipLevel::new(w, h, 1, TexFormat::Rgba8, TexelData::U8(Rc::new(bytes)));
         let uniforms = blur9_uniforms(1.0 / w as f32, false);
         let state = state_for(w, h);
         let quad = fullscreen_quad(w, h, false);

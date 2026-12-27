@@ -81,7 +81,7 @@ pub(super) fn two_level_texture() -> Texture {
         height: 4,
         depth: 1,
         format: TexFormat::Rgba8,
-        data: TexelData::U8([0, 255, 0, 255].repeat(16)),
+        data: TexelData::U8(Rc::new([0, 255, 0, 255].repeat(16))),
         y_flipped: false,
         gl_internal_format: 0,
         gl_type: 0,
@@ -176,7 +176,7 @@ pub(super) fn coarse_cube_lod_matches_a_2x2_quad_and_the_unbiased_control_is_one
             height: 4,
             depth: 1,
             format: TexFormat::Rgba8,
-            data: TexelData::U8([0, 255, 0, 255].repeat(16)),
+            data: TexelData::U8(Rc::new([0, 255, 0, 255].repeat(16))),
             y_flipped: false,
             gl_internal_format: 0,
             gl_type: 0,
@@ -472,7 +472,7 @@ pub(super) fn trilinear_batch_matches_independently_uploaded_mip_levels() {
             height: 2,
             depth: 1,
             format: TexFormat::Rgba8,
-            data: TexelData::U8((0..24).map(|i| i * 10).collect()),
+            data: TexelData::U8(Rc::new((0..24).map(|i| i * 10).collect())),
             y_flipped: false,
             gl_internal_format: 0,
             gl_type: 0,
@@ -492,7 +492,7 @@ pub(super) fn trilinear_batch_matches_independently_uploaded_mip_levels() {
             height: 4,
             depth: 1,
             format: TexFormat::Rgba8,
-            data: TexelData::U8(vec![128; 12]),
+            data: TexelData::U8(Rc::new(vec![128; 12])),
             y_flipped: false,
             gl_internal_format: 0,
             gl_type: 0,
@@ -502,7 +502,7 @@ pub(super) fn trilinear_batch_matches_independently_uploaded_mip_levels() {
             height: 0,
             depth: 1,
             format: TexFormat::Rgba8,
-            data: TexelData::U8(vec![]),
+            data: TexelData::U8(Rc::new(vec![])),
             y_flipped: false,
             gl_internal_format: 0,
             gl_type: 0,
@@ -680,7 +680,7 @@ pub(super) fn batch_sampling_preserves_empty_and_short_texture_behavior() {
     let v = Lane16::splat_f32(0.25);
     let empty = Texture::new(TextureTarget::Tex2D);
     let mut short = gradient(4, 4);
-    short.faces[0][0].data = TexelData::U8(vec![128; 12]);
+    short.faces[0][0].data = TexelData::U8(Rc::new(vec![128; 12]));
     let mut float = gradient(4, 4);
     float.faces[0][0].data = TexelData::F32(Rc::new(vec![0.5; 64]));
     let pot = gradient(4, 4);
@@ -1903,7 +1903,7 @@ pub(super) fn paired_levels(width: u32, height: u32) -> (MipLevel, MipLevel) {
             height,
             depth: 1,
             format: TexFormat::Rgba8,
-            data: TexelData::U8(bytes),
+            data: TexelData::U8(Rc::new(bytes)),
             y_flipped: false,
             gl_internal_format: 0,
             gl_type: 0,

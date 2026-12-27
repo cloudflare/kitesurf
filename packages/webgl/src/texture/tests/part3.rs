@@ -1692,7 +1692,10 @@ pub(super) fn sample_2d_shadow_16_truncated_sources_match_scalar() {
             TexFormat::Rgba32F,
             TexelData::F32(Rc::new(vec![0.25, 0.75, 0.5, 1.0, 0.1])),
         ),
-        (TexFormat::Rgba8, TexelData::U8(vec![64, 128, 192, 255, 32])),
+        (
+            TexFormat::Rgba8,
+            TexelData::U8(Rc::new(vec![64, 128, 192, 255, 32])),
+        ),
     ] {
         let mut tex = Texture::new(TextureTarget::Tex2D);
         tex.faces[0].push(MipLevel {
