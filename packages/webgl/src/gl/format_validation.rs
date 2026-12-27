@@ -118,6 +118,20 @@ fn format_info(fmt: u32) -> Option<FormatInfo> {
     Some(info)
 }
 
+/// True for color internal formats that need wide (RGBA32F) storage.
+pub(super) fn gl_internal_format_is_wide(fmt: u32) -> bool {
+    match format_info(fmt) {
+        Some(info) => match info.class {
+            ColorClass::Float | ColorClass::SignedInteger | ColorClass::UnsignedInteger => true,
+            // RGB8_SNORM stays on RGBA8 storage; the other signed-normalized formats are wide.
+            ColorClass::SignedNormalized => fmt != constants::RGB8_SNORM,
+            ColorClass::Normalized => fmt == constants::RGB10_A2,
+            ColorClass::Srgb | ColorClass::Depth | ColorClass::DepthStencil => false,
+        },
+        None => false,
+    }
+}
+
 /// Component class of a color internal format for `blitFramebuffer` compatibility checks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum InternalFormatClass {
@@ -355,245 +369,117 @@ fn is_es3_type(ty: u32) -> bool {
     )
 }
 
-fn allows(format: u32, ty: u32, expected_format: u32, types: &[u32]) -> bool {
-    format == expected_format && types.contains(&ty)
+const ES3_COLOR_FORMATS: [u32; 4] = [
+    constants::RED,
+    constants::RG,
+    constants::RGB,
+    constants::RGBA,
+];
+
+const ES3_INTEGER_FORMATS: [u32; 4] = [
+    constants::RED_INTEGER,
+    constants::RG_INTEGER,
+    constants::RGB_INTEGER,
+    constants::RGBA_INTEGER,
+];
+
+/// Client `format` enum for a sized color format, from its non-zero component widths.
+fn es3_channel_format(sizes: [u8; 4], integer: bool) -> u32 {
+    let channels = sizes.iter().filter(|&&size| size != 0).count().max(1);
+    let table = if integer {
+        ES3_INTEGER_FORMATS
+    } else {
+        ES3_COLOR_FORMATS
+    };
+    table[channels - 1]
 }
 
+/// GLES 3.0 `texImage*` format/type pair of one internal format, from [`format_info`].
 fn is_es3_format_type_pair(internal_fmt: u32, format: u32, ty: u32) -> bool {
+    use ColorClass::*;
+    let Some(info) = format_info(internal_fmt) else {
+        return false;
+    };
+    if info.is_unsized && format != internal_fmt {
+        return false;
+    }
+    if info.is_unsized {
+        return match internal_fmt {
+            constants::ALPHA | constants::LUMINANCE | constants::LUMINANCE_ALPHA => {
+                ty == constants::UNSIGNED_BYTE
+            }
+            constants::RGB => matches!(
+                ty,
+                constants::UNSIGNED_BYTE | constants::UNSIGNED_SHORT_5_6_5
+            ),
+            constants::RGBA => matches!(
+                ty,
+                constants::UNSIGNED_BYTE
+                    | constants::UNSIGNED_SHORT_4_4_4_4
+                    | constants::UNSIGNED_SHORT_5_5_5_1
+            ),
+            _ => false,
+        };
+    }
+    let integer = matches!(info.class, SignedInteger | UnsignedInteger);
+    let expected = match info.class {
+        Depth => constants::DEPTH_COMPONENT,
+        DepthStencil => constants::DEPTH_STENCIL,
+        _ => es3_channel_format(info.sizes, integer),
+    };
+    if format != expected {
+        return false;
+    }
     match internal_fmt {
-        constants::ALPHA => allows(format, ty, constants::ALPHA, &[constants::UNSIGNED_BYTE]),
-        constants::LUMINANCE => allows(
-            format,
+        constants::RGB565 => matches!(
             ty,
-            constants::LUMINANCE,
-            &[constants::UNSIGNED_BYTE],
+            constants::UNSIGNED_BYTE | constants::UNSIGNED_SHORT_5_6_5
         ),
-        constants::LUMINANCE_ALPHA => allows(
-            format,
+        constants::RGBA4 => matches!(
             ty,
-            constants::LUMINANCE_ALPHA,
-            &[constants::UNSIGNED_BYTE],
+            constants::UNSIGNED_BYTE | constants::UNSIGNED_SHORT_4_4_4_4
         ),
-        constants::RGB => allows(
-            format,
+        constants::RGB5_A1 => matches!(
             ty,
-            constants::RGB,
-            &[constants::UNSIGNED_BYTE, constants::UNSIGNED_SHORT_5_6_5],
+            constants::UNSIGNED_BYTE
+                | constants::UNSIGNED_SHORT_5_5_5_1
+                | constants::UNSIGNED_INT_2_10_10_10_REV
         ),
-        constants::RGBA => allows(
-            format,
+        constants::RGB10_A2 | constants::RGB10_A2UI => ty == constants::UNSIGNED_INT_2_10_10_10_REV,
+        constants::R11F_G11F_B10F => matches!(
             ty,
-            constants::RGBA,
-            &[
-                constants::UNSIGNED_BYTE,
-                constants::UNSIGNED_SHORT_4_4_4_4,
-                constants::UNSIGNED_SHORT_5_5_5_1,
-            ],
+            constants::UNSIGNED_INT_10F_11F_11F_REV | constants::HALF_FLOAT | constants::FLOAT
         ),
-        constants::R8 => allows(format, ty, constants::RED, &[constants::UNSIGNED_BYTE]),
-        constants::R8_SNORM => allows(format, ty, constants::RED, &[constants::BYTE]),
-        constants::RG8 => allows(format, ty, constants::RG, &[constants::UNSIGNED_BYTE]),
-        constants::RG8_SNORM => allows(format, ty, constants::RG, &[constants::BYTE]),
-        constants::RGB8 => allows(format, ty, constants::RGB, &[constants::UNSIGNED_BYTE]),
-        constants::RGB8_SNORM => allows(format, ty, constants::RGB, &[constants::BYTE]),
-        constants::RGB565 => allows(
-            format,
+        constants::RGB9_E5 => matches!(
             ty,
-            constants::RGB,
-            &[constants::UNSIGNED_BYTE, constants::UNSIGNED_SHORT_5_6_5],
+            constants::UNSIGNED_INT_5_9_9_9_REV | constants::HALF_FLOAT | constants::FLOAT
         ),
-        constants::RGBA4 => allows(
-            format,
-            ty,
-            constants::RGBA,
-            &[constants::UNSIGNED_BYTE, constants::UNSIGNED_SHORT_4_4_4_4],
-        ),
-        constants::RGB5_A1 => allows(
-            format,
-            ty,
-            constants::RGBA,
-            &[
-                constants::UNSIGNED_BYTE,
-                constants::UNSIGNED_SHORT_5_5_5_1,
-                constants::UNSIGNED_INT_2_10_10_10_REV,
-            ],
-        ),
-        constants::RGBA8 => allows(format, ty, constants::RGBA, &[constants::UNSIGNED_BYTE]),
-        constants::RGBA8_SNORM => allows(format, ty, constants::RGBA, &[constants::BYTE]),
-        constants::RGB10_A2 => allows(
-            format,
-            ty,
-            constants::RGBA,
-            &[constants::UNSIGNED_INT_2_10_10_10_REV],
-        ),
-        constants::RGB10_A2UI => allows(
-            format,
-            ty,
-            constants::RGBA_INTEGER,
-            &[constants::UNSIGNED_INT_2_10_10_10_REV],
-        ),
-        constants::SRGB8 => allows(format, ty, constants::RGB, &[constants::UNSIGNED_BYTE]),
-        constants::SRGB8_ALPHA8 => allows(format, ty, constants::RGBA, &[constants::UNSIGNED_BYTE]),
-        constants::R16F => allows(
-            format,
-            ty,
-            constants::RED,
-            &[constants::HALF_FLOAT, constants::FLOAT],
-        ),
-        constants::RG16F => allows(
-            format,
-            ty,
-            constants::RG,
-            &[constants::HALF_FLOAT, constants::FLOAT],
-        ),
-        constants::RGB16F => allows(
-            format,
-            ty,
-            constants::RGB,
-            &[constants::HALF_FLOAT, constants::FLOAT],
-        ),
-        constants::RGBA16F => allows(
-            format,
-            ty,
-            constants::RGBA,
-            &[constants::HALF_FLOAT, constants::FLOAT],
-        ),
-        constants::R32F => allows(format, ty, constants::RED, &[constants::FLOAT]),
-        constants::RG32F => allows(format, ty, constants::RG, &[constants::FLOAT]),
-        constants::RGB32F => allows(format, ty, constants::RGB, &[constants::FLOAT]),
-        constants::RGBA32F => allows(format, ty, constants::RGBA, &[constants::FLOAT]),
-        constants::R11F_G11F_B10F => allows(
-            format,
-            ty,
-            constants::RGB,
-            &[
-                constants::UNSIGNED_INT_10F_11F_11F_REV,
-                constants::HALF_FLOAT,
-                constants::FLOAT,
-            ],
-        ),
-        constants::RGB9_E5 => allows(
-            format,
-            ty,
-            constants::RGB,
-            &[
-                constants::UNSIGNED_INT_5_9_9_9_REV,
-                constants::HALF_FLOAT,
-                constants::FLOAT,
-            ],
-        ),
-        constants::R8I => allows(format, ty, constants::RED_INTEGER, &[constants::BYTE]),
-        constants::R8UI => allows(
-            format,
-            ty,
-            constants::RED_INTEGER,
-            &[constants::UNSIGNED_BYTE],
-        ),
-        constants::R16I => allows(format, ty, constants::RED_INTEGER, &[constants::SHORT]),
-        constants::R16UI => allows(
-            format,
-            ty,
-            constants::RED_INTEGER,
-            &[constants::UNSIGNED_SHORT],
-        ),
-        constants::R32I => allows(format, ty, constants::RED_INTEGER, &[constants::INT]),
-        constants::R32UI => allows(
-            format,
-            ty,
-            constants::RED_INTEGER,
-            &[constants::UNSIGNED_INT],
-        ),
-        constants::RG8I => allows(format, ty, constants::RG_INTEGER, &[constants::BYTE]),
-        constants::RG8UI => allows(
-            format,
-            ty,
-            constants::RG_INTEGER,
-            &[constants::UNSIGNED_BYTE],
-        ),
-        constants::RG16I => allows(format, ty, constants::RG_INTEGER, &[constants::SHORT]),
-        constants::RG16UI => allows(
-            format,
-            ty,
-            constants::RG_INTEGER,
-            &[constants::UNSIGNED_SHORT],
-        ),
-        constants::RG32I => allows(format, ty, constants::RG_INTEGER, &[constants::INT]),
-        constants::RG32UI => allows(
-            format,
-            ty,
-            constants::RG_INTEGER,
-            &[constants::UNSIGNED_INT],
-        ),
-        constants::RGB8I => allows(format, ty, constants::RGB_INTEGER, &[constants::BYTE]),
-        constants::RGB8UI => allows(
-            format,
-            ty,
-            constants::RGB_INTEGER,
-            &[constants::UNSIGNED_BYTE],
-        ),
-        constants::RGB16I => allows(format, ty, constants::RGB_INTEGER, &[constants::SHORT]),
-        constants::RGB16UI => allows(
-            format,
-            ty,
-            constants::RGB_INTEGER,
-            &[constants::UNSIGNED_SHORT],
-        ),
-        constants::RGB32I => allows(format, ty, constants::RGB_INTEGER, &[constants::INT]),
-        constants::RGB32UI => allows(
-            format,
-            ty,
-            constants::RGB_INTEGER,
-            &[constants::UNSIGNED_INT],
-        ),
-        constants::RGBA8I => allows(format, ty, constants::RGBA_INTEGER, &[constants::BYTE]),
-        constants::RGBA8UI => allows(
-            format,
-            ty,
-            constants::RGBA_INTEGER,
-            &[constants::UNSIGNED_BYTE],
-        ),
-        constants::RGBA16I => allows(format, ty, constants::RGBA_INTEGER, &[constants::SHORT]),
-        constants::RGBA16UI => allows(
-            format,
-            ty,
-            constants::RGBA_INTEGER,
-            &[constants::UNSIGNED_SHORT],
-        ),
-        constants::RGBA32I => allows(format, ty, constants::RGBA_INTEGER, &[constants::INT]),
-        constants::RGBA32UI => allows(
-            format,
-            ty,
-            constants::RGBA_INTEGER,
-            &[constants::UNSIGNED_INT],
-        ),
-        constants::DEPTH_COMPONENT16 => allows(
-            format,
-            ty,
-            constants::DEPTH_COMPONENT,
-            &[constants::UNSIGNED_SHORT, constants::UNSIGNED_INT],
-        ),
-        constants::DEPTH_COMPONENT24 => allows(
-            format,
-            ty,
-            constants::DEPTH_COMPONENT,
-            &[constants::UNSIGNED_INT],
-        ),
-        constants::DEPTH_COMPONENT32F => {
-            allows(format, ty, constants::DEPTH_COMPONENT, &[constants::FLOAT])
+        constants::DEPTH_COMPONENT16 => {
+            matches!(ty, constants::UNSIGNED_SHORT | constants::UNSIGNED_INT)
         }
-        constants::DEPTH24_STENCIL8 => allows(
-            format,
-            ty,
-            constants::DEPTH_STENCIL,
-            &[constants::UNSIGNED_INT_24_8],
-        ),
-        constants::DEPTH32F_STENCIL8 => allows(
-            format,
-            ty,
-            constants::DEPTH_STENCIL,
-            &[constants::FLOAT_32_UNSIGNED_INT_24_8_REV],
-        ),
-        _ => false,
+        constants::DEPTH_COMPONENT24 => ty == constants::UNSIGNED_INT,
+        constants::DEPTH_COMPONENT32F => ty == constants::FLOAT,
+        constants::DEPTH24_STENCIL8 => ty == constants::UNSIGNED_INT_24_8,
+        constants::DEPTH32F_STENCIL8 => ty == constants::FLOAT_32_UNSIGNED_INT_24_8_REV,
+        _ => match info.class {
+            SignedNormalized => ty == constants::BYTE,
+            Srgb | Normalized => ty == constants::UNSIGNED_BYTE,
+            Float => match info.sizes[0] {
+                16 => matches!(ty, constants::HALF_FLOAT | constants::FLOAT),
+                _ => ty == constants::FLOAT,
+            },
+            SignedInteger => match info.sizes[0] {
+                8 => ty == constants::BYTE,
+                16 => ty == constants::SHORT,
+                _ => ty == constants::INT,
+            },
+            UnsignedInteger => match info.sizes[0] {
+                8 => ty == constants::UNSIGNED_BYTE,
+                16 => ty == constants::UNSIGNED_SHORT,
+                _ => ty == constants::UNSIGNED_INT,
+            },
+            Depth | DepthStencil => false,
+        },
     }
 }
 
@@ -919,45 +805,10 @@ pub(super) fn validate_renderbuffer_internal_format(
 
 /// Component bit widths `[R, G, B, A]` of one GL internal format.
 pub(super) fn gl_internal_format_component_bits(fmt: u32) -> [u8; 4] {
-    match fmt {
-        constants::ALPHA => [0, 0, 0, 8],
-        constants::LUMINANCE => [8, 0, 0, 0],
-        constants::LUMINANCE_ALPHA => [8, 0, 0, 8],
-        constants::RGB | constants::SRGB8 | constants::SRGB_EXT => [8, 8, 8, 0],
-        constants::RGBA
-        | constants::SRGB8_ALPHA8
-        | constants::SRGB_ALPHA_EXT
-        | constants::RGBA8 => [8, 8, 8, 8],
-        constants::R8 => [8, 0, 0, 0],
-        constants::RG8 => [8, 8, 0, 0],
-        constants::RGB8 => [8, 8, 8, 0],
-        constants::RGB565 => [5, 6, 5, 0],
-        constants::RGBA4 => [4, 4, 4, 4],
-        constants::RGB5_A1 => [5, 5, 5, 1],
-        constants::RGB10_A2 | constants::RGB10_A2UI => [10, 10, 10, 2],
-        constants::R8_SNORM | constants::R8I | constants::R8UI => [8, 0, 0, 0],
-        constants::RG8_SNORM | constants::RG8I | constants::RG8UI => [8, 8, 0, 0],
-        constants::RGB8_SNORM | constants::RGB8I | constants::RGB8UI => [8, 8, 8, 0],
-        constants::RGBA8_SNORM | constants::RGBA8I | constants::RGBA8UI => [8, 8, 8, 8],
-        constants::R16F | constants::R16I | constants::R16UI => [16, 0, 0, 0],
-        constants::RG16F | constants::RG16I | constants::RG16UI => [16, 16, 0, 0],
-        constants::RGB16F | constants::RGB16I | constants::RGB16UI => [16, 16, 16, 0],
-        constants::RGBA16F | constants::RGBA16I | constants::RGBA16UI => [16, 16, 16, 16],
-        constants::R32F | constants::R32I | constants::R32UI => [32, 0, 0, 0],
-        constants::RG32F | constants::RG32I | constants::RG32UI => [32, 32, 0, 0],
-        constants::RGB32F | constants::RGB32I | constants::RGB32UI => [32, 32, 32, 0],
-        constants::RGBA32F | constants::RGBA32I | constants::RGBA32UI => [32, 32, 32, 32],
-        constants::R11F_G11F_B10F => [11, 11, 10, 0],
-        constants::RGB9_E5 => [9, 9, 9, 0],
-        constants::DEPTH_COMPONENT
-        | constants::DEPTH_COMPONENT16
-        | constants::DEPTH_COMPONENT24
-        | constants::DEPTH_COMPONENT32F
-        | constants::DEPTH_STENCIL
-        | constants::DEPTH24_STENCIL8
-        | constants::DEPTH32F_STENCIL8
-        | constants::STENCIL_INDEX8 => [0, 0, 0, 0],
-        _ => [8, 8, 8, 8],
+    match format_info(fmt) {
+        Some(info) => info.sizes,
+        None if fmt == constants::STENCIL_INDEX8 => [0, 0, 0, 0],
+        None => [8, 8, 8, 8],
     }
 }
 
@@ -987,28 +838,7 @@ pub(super) fn stencil_bits_for_internal_format(fmt: u32) -> i32 {
 
 /// True when the internal format carries a distinct alpha channel.
 pub(super) fn gl_internal_format_has_alpha(fmt: u32) -> bool {
-    matches!(
-        fmt,
-        constants::ALPHA
-            | constants::LUMINANCE_ALPHA
-            | constants::RGBA
-            | constants::SRGB_ALPHA_EXT
-            | constants::RGBA8
-            | constants::RGBA4
-            | constants::RGB5_A1
-            | constants::RGBA8_SNORM
-            | constants::RGB10_A2
-            | constants::RGB10_A2UI
-            | constants::SRGB8_ALPHA8
-            | constants::RGBA16F
-            | constants::RGBA32F
-            | constants::RGBA8I
-            | constants::RGBA8UI
-            | constants::RGBA16I
-            | constants::RGBA16UI
-            | constants::RGBA32I
-            | constants::RGBA32UI
-    )
+    format_info(fmt).is_some_and(|info| info.sizes[3] != 0)
 }
 
 /// GL internal-format enum matching one stored `TexFormat`, for fallbacks.

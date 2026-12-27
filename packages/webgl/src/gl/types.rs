@@ -1833,68 +1833,14 @@ pub(super) fn max_mip_levels(max_dim: u32) -> usize {
 /// True for color internal formats that need RGBA32F storage instead of RGBA8, so channel
 /// precision above 8 bits or integer ranges survive. Shared by renderbuffers and FBOs.
 pub(super) fn is_wide_color_internal_format(internal_fmt: u32) -> bool {
-    matches!(
-        internal_fmt,
-        constants::RGBA16F
-            | constants::RGBA32F
-            | constants::R16F
-            | constants::R32F
-            | constants::RG16F
-            | constants::RG32F
-            | constants::RGB16F
-            | constants::RGB32F
-            | constants::R11F_G11F_B10F
-            | constants::RGB9_E5
-            | constants::R8_SNORM
-            | constants::RG8_SNORM
-            | constants::RGBA8_SNORM
-            | constants::RGB10_A2
-            | constants::RGB10_A2UI
-            | constants::R8I
-            | constants::R8UI
-            | constants::R16I
-            | constants::R16UI
-            | constants::R32I
-            | constants::R32UI
-            | constants::RG8I
-            | constants::RG8UI
-            | constants::RG16I
-            | constants::RG16UI
-            | constants::RG32I
-            | constants::RG32UI
-            | constants::RGB8I
-            | constants::RGB8UI
-            | constants::RGB16I
-            | constants::RGB16UI
-            | constants::RGB32I
-            | constants::RGB32UI
-            | constants::RGBA8I
-            | constants::RGBA8UI
-            | constants::RGBA16I
-            | constants::RGBA16UI
-            | constants::RGBA32I
-            | constants::RGBA32UI
-    )
+    format_validation::gl_internal_format_is_wide(internal_fmt)
 }
 
 /// `(is_float, is_depth, is_stencil, bytes_per_pixel)` for a renderbuffer internal format.
 pub(super) fn renderbuffer_format(internal_fmt: u32) -> Option<(bool, bool, bool, usize)> {
-    let is_depth = matches!(
-        internal_fmt,
-        constants::DEPTH_COMPONENT16
-            | constants::DEPTH_COMPONENT24
-            | constants::DEPTH_COMPONENT32F
-            | constants::DEPTH24_STENCIL8
-            | constants::DEPTH32F_STENCIL8
-            | constants::DEPTH_STENCIL
-    );
-    let is_stencil = matches!(
-        internal_fmt,
-        constants::STENCIL_INDEX8
-            | constants::DEPTH24_STENCIL8
-            | constants::DEPTH32F_STENCIL8
-            | constants::DEPTH_STENCIL
-    );
+    let is_depth = internal_fmt != constants::DEPTH_COMPONENT
+        && format_validation::depth_bits_for_internal_format(internal_fmt) != 0;
+    let is_stencil = format_validation::stencil_bits_for_internal_format(internal_fmt) != 0;
     let is_wide = is_wide_color_internal_format(internal_fmt);
     let is_color = matches!(
         internal_fmt,
