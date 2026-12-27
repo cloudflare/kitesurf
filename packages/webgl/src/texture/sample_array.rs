@@ -19,52 +19,15 @@ pub(super) fn sample_layer_level(
         return [0.0; 4];
     }
     let base = layer * level.image_texels();
-    if level.is_srgb() {
-        return sample_layer_level_srgb(level, base, w, h, s_bits, t_bits, filter, wrap_s, wrap_t);
-    }
-    let fetch = |x: usize, y: usize| read_level_bits(level, base + y * w as usize + x);
-    match filter {
-        FilterMode::Nearest => {
-            let xi = wrap_nearest_bits(s_bits, w, wrap_s);
-            let yi = wrap_nearest_bits(t_bits, h, wrap_t);
-            let (a0, a1, a2, a3) = fetch(xi, yi);
-            [
-                f32::from_bits(a0),
-                f32::from_bits(a1),
-                f32::from_bits(a2),
-                f32::from_bits(a3),
-            ]
+    let srgb = level.is_srgb();
+    let fetch = |x: usize, y: usize| {
+        let idx = base + y * w as usize + x;
+        if srgb {
+            read_level_srgb_bits(level, idx)
+        } else {
+            read_level_bits(level, idx)
         }
-        FilterMode::Linear => {
-            let (x0, x1, fx_bits) = wrap_coord_bits(s_bits, w, wrap_s);
-            let (y0, y1, fy_bits) = wrap_coord_bits(t_bits, h, wrap_t);
-            let (a0, a1, a2, a3) = fetch(x0, y0);
-            let (b0, b1, b2, b3) = fetch(x1, y0);
-            let (c0, c1, c2, c3) = fetch(x0, y1);
-            let (d0, d1, d2, d3) = fetch(x1, y1);
-            blend_layer_bits(
-                a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3, fx_bits, fy_bits,
-            )
-        }
-    }
-}
-
-/// sRGB-decoding sibling of [`sample_layer_level`], outlined to keep its LUT out of the
-/// linear path's frame.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sample_layer_level_srgb(
-    level: &MipLevel,
-    base: usize,
-    w: u32,
-    h: u32,
-    s_bits: u32,
-    t_bits: u32,
-    filter: FilterMode,
-    wrap_s: WrapMode,
-    wrap_t: WrapMode,
-) -> [f32; 4] {
-    let fetch = |x: usize, y: usize| read_level_srgb_bits(level, base + y * w as usize + x);
+    };
     match filter {
         FilterMode::Nearest => {
             let xi = wrap_nearest_bits(s_bits, w, wrap_s);
@@ -189,6 +152,25 @@ pub(super) fn array_layer_pixels(level: &MipLevel, layer: usize) -> Option<&[[u8
     Some(slice.as_chunks::<4>().0)
 }
 
+/// A whole level's RGBA8 storage as pixels; `None` for empty, sRGB, integer or
+/// non-`u8` levels, and for storage too short to hold the declared texels.
+#[inline(always)]
+pub(super) fn level_rgba8_pixels(level: &MipLevel) -> Option<&[[u8; 4]]> {
+    let (w, h, d) = (level.width, level.height, level.depth.max(1));
+    if w == 0 || h == 0 || d == 0 || level.is_srgb() || level.format.is_u8_integer() {
+        return None;
+    }
+    let TexelData::U8(bytes) = &level.data else {
+        return None;
+    };
+    let texels = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|p| p.checked_mul(d as usize))?;
+    let bytes = bytes.get(..texels.checked_mul(4)?)?;
+    let pixels = bytes.as_chunks::<4>().0;
+    (pixels.len() == texels).then_some(pixels)
+}
+
 /// Samples one RGBA8 pixel slice (a whole level or one array layer) with the widest kernel.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -293,153 +275,11 @@ pub(super) fn sample_array_lane(
         return [0.0, 0.0, 0.0, 1.0];
     };
     let layer = array_layer(layer_f, base.depth);
-    let last = window.len().saturating_sub(1);
-    let l = if lod.is_finite() {
-        state.clamp_lod(lod).max(0.0)
-    } else {
-        0.0
-    };
-    if l <= 0.0 {
-        return sample_layer_level(
-            base,
-            layer,
-            u.to_bits(),
-            v.to_bits(),
-            state.mag_filter,
-            state.wrap_s,
-            state.wrap_t,
-        );
-    }
-    let l = l.min(last as f32);
-    match state.mip_filter {
-        MipFilterMode::None => sample_layer_level(
-            base,
-            layer,
-            u.to_bits(),
-            v.to_bits(),
-            state.min_filter,
-            state.wrap_s,
-            state.wrap_t,
-        ),
-        MipFilterMode::Nearest => {
-            let idx = nearest_level(l, last);
-            let Some(level) = window.get(idx) else {
-                return [0.0, 0.0, 0.0, 1.0];
-            };
-            sample_layer_level(
-                level,
-                layer,
-                u.to_bits(),
-                v.to_bits(),
-                state.min_filter,
-                state.wrap_s,
-                state.wrap_t,
-            )
-        }
-        MipFilterMode::Linear => {
-            let lo = (l.floor() as usize).min(last);
-            let hi = (lo + 1).min(last);
-            let Some(lo_level) = window.get(lo) else {
-                return [0.0, 0.0, 0.0, 1.0];
-            };
-            let a = sample_layer_level(
-                lo_level,
-                layer,
-                u.to_bits(),
-                v.to_bits(),
-                state.min_filter,
-                state.wrap_s,
-                state.wrap_t,
-            );
-            let Some(hi_level) = window.get(hi) else {
-                return a;
-            };
-            let b = sample_layer_level(
-                hi_level,
-                layer,
-                u.to_bits(),
-                v.to_bits(),
-                state.min_filter,
-                state.wrap_s,
-                state.wrap_t,
-            );
-            lerp4(a, b, l - lo as f32)
-        }
-    }
-}
-
-/// Samples one RGBA8 array quad at a single level, writing `out[q]`; false for huge coords.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sample_array_quad_into(
-    pixels: &[[u8; 4]],
-    w: usize,
-    base_layers: u32,
-    layers: u32,
-    layer_stride: usize,
-    ws: TapRule,
-    wt: TapRule,
-    filter: FilterMode,
-    u: Lane4,
-    v: Lane4,
-    layer: Lane4,
-    out: &mut [Lane16; 4],
-    q: usize,
-) -> bool {
-    let scale = Lane4::splat_f32(INV_255);
-    let ls = layer.to_f32s();
-    let layer_idx = [
-        array_layer(ls[0], base_layers),
-        array_layer(ls[1], base_layers),
-        array_layer(ls[2], base_layers),
-        array_layer(ls[3], base_layers),
-    ];
-    let fetch =
-        |index: usize| Lane4::from_u8x4(pixels.get(index).copied().unwrap_or([0; 4])).mul(scale);
-    match filter {
-        FilterMode::Nearest => {
-            let (Some(xs), Some(ys)) = (nearest_rule_4(ws, u), nearest_rule_4(wt, v)) else {
-                return false;
-            };
-            let (xs, ys) = (tap_array(xs), tap_array(ys));
-            let mut px = [Lane4::zero(); 4];
-            for l in 0..4 {
-                if layer_idx[l] < layers as usize {
-                    px[l] = fetch(layer_idx[l] * layer_stride + ys[l] * w + xs[l]);
-                }
-            }
-            write_quad_into(out, q, Lane4::transpose4(px));
-        }
-        FilterMode::Linear => {
-            let Some(x) = fast_taps_rule(ws, u) else {
-                return false;
-            };
-            let (x0, x1, fx) = (tap_array(x.0), tap_array(x.1), x.2.to_f32s());
-            let Some(y) = fast_taps_rule(wt, v) else {
-                return false;
-            };
-            let (y0, y1, fy) = (tap_array(y.0), tap_array(y.1), y.2.to_f32s());
-            let mut px = [Lane4::zero(); 4];
-            for l in 0..4 {
-                if layer_idx[l] >= layers as usize {
-                    continue;
-                }
-                let base = layer_idx[l] * layer_stride;
-                let r0 = base + y0[l] * w;
-                let r1 = base + y1[l] * w;
-                px[l] = blend_rgba(
-                    fetch(r0 + x0[l]),
-                    fetch(r0 + x1[l]),
-                    fetch(r1 + x0[l]),
-                    fetch(r1 + x1[l]),
-                    fx[l],
-                    fy[l],
-                );
-            }
-            write_quad_into(out, q, Lane4::transpose4(px));
-        }
-    }
-    true
+    let (u_bits, v_bits) = (u.to_bits(), v.to_bits());
+    let (wrap_s, wrap_t) = (state.wrap_s, state.wrap_t);
+    sample_mip_chain(window, state, lod, |level, filter| {
+        sample_layer_level(level, layer, u_bits, v_bits, filter, wrap_s, wrap_t)
+    })
 }
 
 /// Batched 2D-array RGBA8 path: resolves the level window and storage once per batch.
@@ -459,61 +299,72 @@ pub(super) fn sample_array_16_fast(
     let Some((idx, filter)) = batch_lod_plan(state, max, lod, qm) else {
         return false;
     };
-    let Some(level) = levels.get(idx) else {
+    let (Some(level), Some(base)) = (levels.get(idx), levels.first()) else {
         return false;
     };
-    let Some(base) = levels.first() else {
+    let Some(pixels) = level_rgba8_pixels(level) else {
         return false;
     };
     let (w, h, layers) = (level.width, level.height, level.depth.max(1));
-    if w == 0 || h == 0 || layers == 0 || level.is_srgb() || level.format.is_u8_integer() {
-        return false;
-    }
-    let TexelData::U8(bytes) = &level.data else {
-        return false;
-    };
-    let Some(texels) = (w as usize)
-        .checked_mul(h as usize)
-        .and_then(|p| p.checked_mul(layers as usize))
-    else {
-        return false;
-    };
-    let Some(len) = texels.checked_mul(4) else {
-        return false;
-    };
-    let Some(bytes) = bytes.get(..len) else {
-        return false;
-    };
-    let pixels = bytes.as_chunks::<4>().0;
-    if pixels.len() != texels {
-        return false;
-    }
     let ws = TapRule::from_axis(axis_wrap(w, state.wrap_s));
     let wt = TapRule::from_axis(axis_wrap(h, state.wrap_t));
     let wu = w as usize;
     let layer_stride = wu.saturating_mul(h as usize);
     let base_layers = base.depth.max(1);
+    let scale = Lane4::splat_f32(INV_255);
+    let fetch =
+        |index: usize| Lane4::from_u8x4(pixels.get(index).copied().unwrap_or([0; 4])).mul(scale);
     for q in 0..4 {
         if qm & (1 << q) == 0 {
             continue;
         }
-        if !sample_array_quad_into(
-            pixels,
-            wu,
-            base_layers,
-            layers,
-            layer_stride,
-            ws,
-            wt,
-            filter,
-            u.0[q],
-            v.0[q],
-            layer.0[q],
-            out,
-            q,
-        ) {
-            return false;
+        let ls = layer.0[q].to_f32s();
+        let layer_idx = [
+            array_layer(ls[0], base_layers),
+            array_layer(ls[1], base_layers),
+            array_layer(ls[2], base_layers),
+            array_layer(ls[3], base_layers),
+        ];
+        let mut px = [Lane4::zero(); 4];
+        match filter {
+            FilterMode::Nearest => {
+                let (Some(xs), Some(ys)) = (nearest_rule_4(ws, u.0[q]), nearest_rule_4(wt, v.0[q]))
+                else {
+                    return false;
+                };
+                let (xs, ys) = (tap_array(xs), tap_array(ys));
+                for l in 0..4 {
+                    if layer_idx[l] < layers as usize {
+                        px[l] = fetch(layer_idx[l] * layer_stride + ys[l] * wu + xs[l]);
+                    }
+                }
+            }
+            FilterMode::Linear => {
+                let (Some(x), Some(y)) = (fast_taps_rule(ws, u.0[q]), fast_taps_rule(wt, v.0[q]))
+                else {
+                    return false;
+                };
+                let (x0, x1, fx) = (tap_array(x.0), tap_array(x.1), x.2.to_f32s());
+                let (y0, y1, fy) = (tap_array(y.0), tap_array(y.1), y.2.to_f32s());
+                for l in 0..4 {
+                    if layer_idx[l] >= layers as usize {
+                        continue;
+                    }
+                    let layer_base = layer_idx[l] * layer_stride;
+                    let r0 = layer_base + y0[l] * wu;
+                    let r1 = layer_base + y1[l] * wu;
+                    px[l] = blend_rgba(
+                        fetch(r0 + x0[l]),
+                        fetch(r0 + x1[l]),
+                        fetch(r1 + x0[l]),
+                        fetch(r1 + x1[l]),
+                        fx[l],
+                        fy[l],
+                    );
+                }
+            }
         }
+        write_quad_into(out, q, Lane4::transpose4(px));
     }
     true
 }

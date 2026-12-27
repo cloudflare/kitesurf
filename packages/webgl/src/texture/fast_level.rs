@@ -311,12 +311,6 @@ pub(super) fn row_offset_taps_w(xs: Tap4, ys: Tap4, w: RowWidth) -> Tap4 {
     }
 }
 
-/// Row-major tap offsets in the target's tap vector form: `y * w + x` per lane.
-#[inline(always)]
-pub(super) fn row_offset_taps(xs: Tap4, ys: Tap4, w: usize) -> Tap4 {
-    row_offset_taps_w(xs, ys, row_width(w))
-}
-
 /// True for the plain clamp/repeat tap rules the float kernels vectorize; mirrored repeat
 /// keeps the exact scalar path.
 #[inline(always)]

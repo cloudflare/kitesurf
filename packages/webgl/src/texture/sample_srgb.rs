@@ -133,45 +133,6 @@ pub(super) fn srgb_linear_lane_npot(
     )
 }
 
-/// POT sRGB quad whose top and bottom lanes share X taps and whose rows are uniform;
-/// decodes each column's four corners once and blends both lanes of that column.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn srgb_linear_pot_two_columns(
-    pixels: &[[u8; 4]],
-    mask: usize,
-    r0: usize,
-    r1: usize,
-    x0: v128,
-    x1: v128,
-    fx: Lane4,
-    fy: Lane4,
-) -> [Lane4; 4] {
-    let (xa0, xa1) = (tap_lane::<0>(x0), tap_lane::<0>(x1));
-    let (xb0, xb1) = (tap_lane::<1>(x0), tap_lane::<1>(x1));
-    let left = (
-        srgb_u8_to_lane4(pixels[(r0 | xa0) & mask]),
-        srgb_u8_to_lane4(pixels[(r0 | xa1) & mask]),
-        srgb_u8_to_lane4(pixels[(r1 | xa0) & mask]),
-        srgb_u8_to_lane4(pixels[(r1 | xa1) & mask]),
-    );
-    let lane0 = srgb_blend_corners::<0>(left.0, left.1, left.2, left.3, fx, fy);
-    let lane2 = srgb_blend_corners::<2>(left.0, left.1, left.2, left.3, fx, fy);
-    let right = (
-        srgb_u8_to_lane4(pixels[(r0 | xb0) & mask]),
-        srgb_u8_to_lane4(pixels[(r0 | xb1) & mask]),
-        srgb_u8_to_lane4(pixels[(r1 | xb0) & mask]),
-        srgb_u8_to_lane4(pixels[(r1 | xb1) & mask]),
-    );
-    Lane4::transpose4([
-        lane0,
-        srgb_blend_corners::<1>(right.0, right.1, right.2, right.3, fx, fy),
-        lane2,
-        srgb_blend_corners::<3>(right.0, right.1, right.2, right.3, fx, fy),
-    ])
-}
-
 /// General 4-lane POT sRGB decode, kept out of line so the plain batch keeps its fast
 /// path compact; one lane at a time keeps this body spill-free.
 #[inline(never)]
@@ -256,40 +217,26 @@ pub(super) fn srgb_linear_pot_color(level: &SrgbLevel<'_>, x: QuadAxis, y: QuadA
     };
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        // Magnified quads share corner texels across lanes; decode each shared corner once.
-        let rows_same = rows_uniform(y.0, y.1);
-        if x_taps_uniform(x.0, x.1) {
-            if rows_same {
-                let c00 = srgb_u8_to_lane4(pixels[tap_lane::<0>(i00) & mask]);
-                let c10 = srgb_u8_to_lane4(pixels[tap_lane::<0>(i10) & mask]);
-                let c01 = srgb_u8_to_lane4(pixels[tap_lane::<0>(i01) & mask]);
-                let c11 = srgb_u8_to_lane4(pixels[tap_lane::<0>(i11) & mask]);
-                return srgb_blend_uniform_corners(c00, c10, c01, c11, fx, fy);
-            }
-            if rows_paired(y.0, y.1) {
-                let top = (
-                    srgb_u8_to_lane4(pixels[tap_lane::<0>(i00) & mask]),
-                    srgb_u8_to_lane4(pixels[tap_lane::<0>(i10) & mask]),
-                    srgb_u8_to_lane4(pixels[tap_lane::<0>(i01) & mask]),
-                    srgb_u8_to_lane4(pixels[tap_lane::<0>(i11) & mask]),
-                );
-                let bot = (
-                    srgb_u8_to_lane4(pixels[tap_lane::<2>(i00) & mask]),
-                    srgb_u8_to_lane4(pixels[tap_lane::<2>(i10) & mask]),
-                    srgb_u8_to_lane4(pixels[tap_lane::<2>(i01) & mask]),
-                    srgb_u8_to_lane4(pixels[tap_lane::<2>(i11) & mask]),
-                );
-                return Lane4::transpose4([
-                    srgb_blend_corners::<0>(top.0, top.1, top.2, top.3, fx, fy),
-                    srgb_blend_corners::<1>(top.0, top.1, top.2, top.3, fx, fy),
-                    srgb_blend_corners::<2>(bot.0, bot.1, bot.2, bot.3, fx, fy),
-                    srgb_blend_corners::<3>(bot.0, bot.1, bot.2, bot.3, fx, fy),
-                ]);
-            }
-        }
-        if rows_same && x_pairs_uniform(x.0, x.1) {
-            let (r0, r1) = (tap_lane::<0>(y.0) << shift, tap_lane::<0>(y.1) << shift);
-            return srgb_linear_pot_two_columns(pixels, mask, r0, r1, x.0, x.1, fx, fy);
+        // Magnified quads pair their top and bottom rows; decode each shared corner once.
+        if x_taps_uniform(x.0, x.1) && rows_paired(y.0, y.1) {
+            let top = (
+                srgb_u8_to_lane4(pixels[tap_lane::<0>(i00) & mask]),
+                srgb_u8_to_lane4(pixels[tap_lane::<0>(i10) & mask]),
+                srgb_u8_to_lane4(pixels[tap_lane::<0>(i01) & mask]),
+                srgb_u8_to_lane4(pixels[tap_lane::<0>(i11) & mask]),
+            );
+            let bot = (
+                srgb_u8_to_lane4(pixels[tap_lane::<2>(i00) & mask]),
+                srgb_u8_to_lane4(pixels[tap_lane::<2>(i10) & mask]),
+                srgb_u8_to_lane4(pixels[tap_lane::<2>(i01) & mask]),
+                srgb_u8_to_lane4(pixels[tap_lane::<2>(i11) & mask]),
+            );
+            return Lane4::transpose4([
+                srgb_blend_corners::<0>(top.0, top.1, top.2, top.3, fx, fy),
+                srgb_blend_corners::<1>(top.0, top.1, top.2, top.3, fx, fy),
+                srgb_blend_corners::<2>(bot.0, bot.1, bot.2, bot.3, fx, fy),
+                srgb_blend_corners::<3>(bot.0, bot.1, bot.2, bot.3, fx, fy),
+            ]);
         }
     }
     srgb_linear_pot_general(pixels, i00, i10, i01, i11, fx, fy)
@@ -420,21 +367,7 @@ pub(super) fn srgb_linear_pot_quad_into(
         srgb_linear_quad_exact_into(level, u, v, out, q);
         return;
     }
-    srgb_linear_mirror_into(level, u, v, out, q);
-}
-
-/// Cold mirrored sRGB quad written straight into `out[q]`: exact taps keep the wrap.
-#[cold]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn srgb_linear_mirror_into(
-    level: &SrgbLevel<'_>,
-    u: Lane4,
-    v: Lane4,
-    out: &mut [Lane16; 4],
-    q: usize,
-) {
-    write_quad_into(out, q, srgb_linear_quad(level, u, v));
+    srgb_linear_quad_exact_into(level, u, v, out, q);
 }
 
 /// Bilinear sRGB NPOT quad written straight into `out[q]`.
@@ -448,7 +381,7 @@ pub(super) fn srgb_linear_npot_quad_into(
     q: usize,
 ) {
     if matches!(level.ws, AxisWrap::Mirror(_)) || matches!(level.wt, AxisWrap::Mirror(_)) {
-        srgb_linear_mirror_into(level, u, v, out, q);
+        srgb_linear_quad_exact_into(level, u, v, out, q);
         return;
     }
     if let (Some(x), Some(y)) = (fast_taps_axis(level.ws, u), fast_taps_axis(level.wt, v)) {
@@ -546,20 +479,6 @@ pub(super) fn srgb_level_quad_into(
         FilterMode::Linear => srgb_linear_npot_quad_into(level, u, v, out, q),
         FilterMode::Nearest => srgb_nearest_quad_into(level, u, v, out, q),
     }
-}
-
-/// One quad's linear sRGB color from a resolved level, written straight into `out[q]`.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sample_srgb_u8_level_quad_into(
-    level: &SrgbLevel<'_>,
-    filter: FilterMode,
-    u: Lane4,
-    v: Lane4,
-    out: &mut [Lane16; 4],
-    q: usize,
-) {
-    srgb_level_quad_into(level, filter, u, v, out, q);
 }
 
 /// Samples one resolved sRGB U8 level for every active quad with `filter`.
@@ -690,7 +609,7 @@ fn srgb_divergent_groups(
                 continue;
             }
             let Some(high) = &high else {
-                sample_srgb_u8_level_quad_into(&low, key.0, u.0[q], v.0[q], out, q);
+                srgb_level_quad_into(&low, key.0, u.0[q], v.0[q], out, q);
                 continue;
             };
             let f = frac_of(key.1, q);

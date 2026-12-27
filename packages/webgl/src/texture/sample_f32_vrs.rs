@@ -2,67 +2,17 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Fast SIMD128 F32 bilinear kernels for plain POT repeat/clamp levels: direct `f32x4`
-//! texel loads skip the F16 unpack, with a VRS-row hoist for constant-V quads.
+//! Fast F32 bilinear kernels for plain POT repeat/clamp levels: direct `f32x4` texel
+//! loads skip the F16 unpack, and every wrap shape runs one generic four-quad loop.
 
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+#![cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+
 use super::*;
 
-/// Raw bits of lane 0 of a `Lane4`, so equal-V quads reuse the hoisted row taps.
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+/// Bilinear taps for a plain POT repeat/clamp pair with the wrap kinds chosen at runtime,
+/// matching scalar `wrap_coord` bit for bit with separate multiply and subtract.
 #[inline(always)]
-fn v_lane0_bits(v: Lane4) -> i32 {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        i32x4_extract_lane::<0>(v.0)
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        v.to_f32s()[0].to_bits() as i32
-    }
-}
-
-/// Bilinear taps for one plain POT repeat or clamp axis, matching scalar `wrap_coord`
-/// bit for bit with separate multiply and subtract (no fused multiply-add).
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(always)]
-fn f32_plain_axis_taps(c: Lane4, bound: i32, repeat: bool) -> Option<QuadAxis> {
-    let x = c
-        .mul(Lane4::splat_f32((bound + 1) as f32))
-        .sub(Lane4::splat_f32(0.5));
-    let fl = x.floor();
-    if !fl.abs().lt(Lane4::splat_f32(1e9)).mask_all() {
-        return None;
-    }
-    let (t0, t1) = pot_axis_plain_bound(fl, bound, repeat);
-    Some((t0, t1, x.sub(fl)))
-}
-
-/// `f32_plain_axis_taps` for a quad whose four V lanes are bit-identical: the floored
-/// coordinate splat has one value, so a lane-0 magnitude bit test replaces the vector
-/// range mask.
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(always)]
-fn f32_plain_const_axis_taps(c: Lane4, bound: i32, repeat: bool) -> Option<QuadAxis> {
-    let x = c
-        .mul(Lane4::splat_f32((bound + 1) as f32))
-        .sub(Lane4::splat_f32(0.5));
-    let fl = x.floor();
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    let in_range = (i32x4_extract_lane::<0>(fl.0) as u32 & 0x7fff_ffff) < 1e9f32.to_bits();
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    let in_range = fl.to_f32s()[0].abs() < 1e9;
-    if !in_range {
-        return None;
-    }
-    let (t0, t1) = pot_axis_plain_bound(fl, bound, repeat);
-    Some((t0, t1, x.sub(fl)))
-}
-
-/// Bilinear taps for a plain POT repeat/clamp pair with the wrap kinds chosen at runtime.
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(always)]
-pub(super) fn f32_plain_taps_pair(
+fn f32_plain_taps_pair(
     x_bound: i32,
     y_bound: i32,
     x_repeat: bool,
@@ -83,95 +33,7 @@ pub(super) fn f32_plain_taps_pair(
     Some(((x0, x1, x.sub(flx)), (y0, y1, y.sub(fly))))
 }
 
-/// One RGBA f32 texel loaded as a single `f32x4` from a row slice, clamped to the row's
-/// own last index so LLVM proves the load in bounds without a panic path.
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(always)]
-fn f32_texel_row(row: &[[f32; 4]], index: usize) -> Lane4 {
-    let Some(last) = row.len().checked_sub(1) else {
-        return Lane4::zero();
-    };
-    let px = row[index.min(last)];
-    Lane4::from_f32s(px[0], px[1], px[2], px[3])
-}
-
-/// Lerp `a + (b - a) * t` with one fused multiply-add: `f32x4.relaxed_madd` on
-/// `wasm32+relaxed-simd`, `f32::mul_add` natively. Within a few ULP of scalar `lerp4`.
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(always)]
-fn f32_lerp(a: Lane4, b: Lane4, t: Lane4) -> Lane4 {
-    b.sub(a).mul_add(t, a)
-}
-
-/// Horizontal blend of one row's two column taps for one lane.
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(always)]
-fn f32_lerp_row_lane(row: &[[f32; 4]], ia: usize, ib: usize, fx: Lane4) -> Lane4 {
-    f32_lerp(f32_texel_row(row, ia), f32_texel_row(row, ib), fx)
-}
-
-/// Bilinear blend of one lane from two pre-sliced rows, within a few ULP of scalar `lerp4`.
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(always)]
-fn f32_bilerp_row_lane(
-    row0: &[[f32; 4]],
-    row1: &[[f32; 4]],
-    ia: usize,
-    ib: usize,
-    fx: Lane4,
-    fy: Lane4,
-) -> Lane4 {
-    let top = f32_lerp_row_lane(row0, ia, ib, fx);
-    let bot = f32_lerp_row_lane(row1, ia, ib, fx);
-    f32_lerp(top, bot, fy)
-}
-
-/// True when lanes 0/2 and 1/3 of a quad's U vector hold identical bits, so the top and
-/// bottom pixels share horizontal taps and weights.
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(always)]
-fn f32_quad_col_aligned(u_q: Lane4) -> bool {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        let swapped = i32x4_shuffle::<2, 3, 0, 1>(u_q.0, u_q.0);
-        Lane4(i32x4_eq(u_q.0, swapped)).mask_all()
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        u_q.0[0] == u_q.0[2] && u_q.0[1] == u_q.0[3]
-    }
-}
-
-/// Row-major tap offsets from two row-start taps and two column taps: two multiplies, four adds.
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(always)]
-fn f32_row_taps_2x2(x: &QuadAxis, y: &QuadAxis, w_row: RowWidth) -> (Tap4, Tap4, Tap4, Tap4) {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        let r0 = i32x4_mul(y.0, w_row);
-        let r1 = i32x4_mul(y.1, w_row);
-        (
-            i32x4_add(r0, x.0),
-            i32x4_add(r0, x.1),
-            i32x4_add(r1, x.0),
-            i32x4_add(r1, x.1),
-        )
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        let r0: [usize; 4] = core::array::from_fn(|l| y.0[l] * w_row);
-        let r1: [usize; 4] = core::array::from_fn(|l| y.1[l] * w_row);
-        (
-            core::array::from_fn(|l| r0[l] + x.0[l]),
-            core::array::from_fn(|l| r0[l] + x.1[l]),
-            core::array::from_fn(|l| r1[l] + x.0[l]),
-            core::array::from_fn(|l| r1[l] + x.1[l]),
-        )
-    }
-}
-
 /// Bilinear blend of one pixel's four RGBA texels, within a few ULP of scalar `lerp4`.
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn f32_bilerp_lane(
@@ -193,152 +55,38 @@ fn f32_bilerp_lane(
     bot.sub(top).mul_add(fy, top)
 }
 
-/// Row-hoisted plain F32 batch for strips whose active quads each have one constant V:
-/// resolves each row once into a bounded row slice, so the lane loads need no clamp.
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sample_f32_linear_vrs_row_4quads(
+/// One quad's bilinear F32 color from its resolved axis taps.
+#[inline(always)]
+fn f32_plain_quad(
     pixels: &[[f32; 4]],
-    w: usize,
-    x_bound: i32,
-    y_bound: i32,
-    x_repeat: bool,
-    y_repeat: bool,
-    u: &Lane16,
-    v: &Lane16,
-    qm: u8,
-    out: &mut [Lane16; 4],
-) -> bool {
-    if pixels.is_empty() {
-        return false;
-    }
-    let last = pixels.len() - 1;
-    let max_x = (x_bound.max(0) as usize).min(last);
-    let row_len = max_x + 1;
-    let max_row = last - max_x;
-    let mut row0 = &pixels[..row_len];
-    let mut row1 = row0;
-    let mut fy_splat = Lane4::zero();
-    let mut prev_v_bits = 0i32;
-    let mut have_row = false;
-    for q in 0..4 {
-        if qm & (1 << q) == 0 {
-            continue;
-        }
-        let vq = v.0[q];
-        let v_bits = v_lane0_bits(vq);
-        if !have_row || v_bits != prev_v_bits {
-            let Some((y0, y1, fy)) = f32_plain_const_axis_taps(vq, y_bound, y_repeat) else {
-                return false;
-            };
-            let r0 = (tap_lane::<0>(y0) * w).min(max_row);
-            let r1 = (tap_lane::<0>(y1) * w).min(max_row);
-            let (Some(next0), Some(next1)) =
-                (pixels.get(r0..r0 + row_len), pixels.get(r1..r1 + row_len))
-            else {
-                return false;
-            };
-            row0 = next0;
-            row1 = next1;
-            fy_splat = splat_lane4(fy, 0);
-            prev_v_bits = v_bits;
-            have_row = true;
-        }
-        let Some((x0, x1, fx)) = f32_plain_axis_taps(u.0[q], x_bound, x_repeat) else {
-            return false;
-        };
-        let (xa, xb) = (tap_array(x0), tap_array(x1));
-        let lanes = [
-            f32_bilerp_row_lane(row0, row1, xa[0], xb[0], splat_lane4(fx, 0), fy_splat),
-            f32_bilerp_row_lane(row0, row1, xa[1], xb[1], splat_lane4(fx, 1), fy_splat),
-            f32_bilerp_row_lane(row0, row1, xa[2], xb[2], splat_lane4(fx, 2), fy_splat),
-            f32_bilerp_row_lane(row0, row1, xa[3], xb[3], splat_lane4(fx, 3), fy_splat),
-        ];
-        write_quad_into(out, q, Lane4::transpose4(lanes));
-    }
-    true
+    x: QuadAxis,
+    y: QuadAxis,
+    w_row: RowWidth,
+    last: usize,
+) -> [Lane4; 4] {
+    let (a, b, c, d) = (
+        tap_array(row_offset_taps_w(x.0, y.0, w_row)),
+        tap_array(row_offset_taps_w(x.1, y.0, w_row)),
+        tap_array(row_offset_taps_w(x.0, y.1, w_row)),
+        tap_array(row_offset_taps_w(x.1, y.1, w_row)),
+    );
+    let lanes = core::array::from_fn(|l| {
+        f32_bilerp_lane(
+            pixels,
+            a[l],
+            b[l],
+            c[l],
+            d[l],
+            splat_lane4(x.2, l),
+            splat_lane4(y.2, l),
+            last,
+        )
+    });
+    Lane4::transpose4(lanes)
 }
 
-/// Two-row strip F32 batch: every quad shares one `[top, top, bottom, bottom]` V vector, so
-/// its four row slices resolve once and the lane blends need no per-pixel row math or clamps.
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sample_f32_linear_rows_4quads(
-    pixels: &[[f32; 4]],
-    w: usize,
-    x_bound: i32,
-    y_bound: i32,
-    x_repeat: bool,
-    y_repeat: bool,
-    u: &Lane16,
-    v: &Lane16,
-    qm: u8,
-    out: &mut [Lane16; 4],
-) -> bool {
-    if pixels.is_empty() {
-        return false;
-    }
-    let last = pixels.len() - 1;
-    let max_x = (x_bound.max(0) as usize).min(last);
-    let row_len = max_x + 1;
-    let max_row = last - max_x;
-    let Some((y0, y1, fy)) = f32_plain_axis_taps(v.0[0], y_bound, y_repeat) else {
-        return false;
-    };
-    let top_r0 = (tap_lane::<0>(y0) * w).min(max_row);
-    let top_r1 = (tap_lane::<0>(y1) * w).min(max_row);
-    let bot_r0 = (tap_lane::<2>(y0) * w).min(max_row);
-    let bot_r1 = (tap_lane::<2>(y1) * w).min(max_row);
-    let (Some(top_row0), Some(top_row1), Some(bot_row0), Some(bot_row1)) = (
-        pixels.get(top_r0..top_r0 + row_len),
-        pixels.get(top_r1..top_r1 + row_len),
-        pixels.get(bot_r0..bot_r0 + row_len),
-        pixels.get(bot_r1..bot_r1 + row_len),
-    ) else {
-        return false;
-    };
-    let top_fy = splat_lane4(fy, 0);
-    let bot_fy = splat_lane4(fy, 2);
-    for q in 0..4 {
-        if qm & (1 << q) == 0 {
-            continue;
-        }
-        let Some((x0, x1, fx)) = f32_plain_axis_taps(u.0[q], x_bound, x_repeat) else {
-            return false;
-        };
-        let (xa, xb) = (tap_array(x0), tap_array(x1));
-        let lanes = if top_r1 == bot_r0 && f32_quad_col_aligned(u.0[q]) {
-            let f0 = splat_lane4(fx, 0);
-            let f1 = splat_lane4(fx, 1);
-            let top0 = f32_lerp_row_lane(top_row0, xa[0], xb[0], f0);
-            let top1 = f32_lerp_row_lane(top_row0, xa[1], xb[1], f1);
-            let mid0 = f32_lerp_row_lane(top_row1, xa[0], xb[0], f0);
-            let mid1 = f32_lerp_row_lane(top_row1, xa[1], xb[1], f1);
-            let bot0 = f32_lerp_row_lane(bot_row1, xa[0], xb[0], f0);
-            let bot1 = f32_lerp_row_lane(bot_row1, xa[1], xb[1], f1);
-            [
-                f32_lerp(top0, mid0, top_fy),
-                f32_lerp(top1, mid1, top_fy),
-                f32_lerp(mid0, bot0, bot_fy),
-                f32_lerp(mid1, bot1, bot_fy),
-            ]
-        } else {
-            [
-                f32_bilerp_row_lane(top_row0, top_row1, xa[0], xb[0], splat_lane4(fx, 0), top_fy),
-                f32_bilerp_row_lane(top_row0, top_row1, xa[1], xb[1], splat_lane4(fx, 1), top_fy),
-                f32_bilerp_row_lane(bot_row0, bot_row1, xa[2], xb[2], splat_lane4(fx, 2), bot_fy),
-                f32_bilerp_row_lane(bot_row0, bot_row1, xa[3], xb[3], splat_lane4(fx, 3), bot_fy),
-            ]
-        };
-        write_quad_into(out, q, Lane4::transpose4(lanes));
-    }
-    true
-}
-
-/// Linear F32 plain POT batch without the shared-row shortcut; direct `f32x4` loads.
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+/// Linear F32 batch for plain POT repeat or clamp wraps; false when a repeat coordinate is
+/// past the exact tap range, letting the caller fall back to the scalar-wrap kernel.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sample_f32_linear_general_4quads(
@@ -366,76 +114,35 @@ pub(super) fn sample_f32_linear_general_4quads(
         else {
             return false;
         };
-        let (p00, p10, p01, p11) = f32_row_taps_2x2(&x, &y, w_row);
-        let (a, b, c, d) = (
-            tap_array(p00),
-            tap_array(p10),
-            tap_array(p01),
-            tap_array(p11),
-        );
-        let lanes = [
-            f32_bilerp_lane(
-                pixels,
-                a[0],
-                b[0],
-                c[0],
-                d[0],
-                splat_lane4(x.2, 0),
-                splat_lane4(y.2, 0),
-                last,
-            ),
-            f32_bilerp_lane(
-                pixels,
-                a[1],
-                b[1],
-                c[1],
-                d[1],
-                splat_lane4(x.2, 1),
-                splat_lane4(y.2, 1),
-                last,
-            ),
-            f32_bilerp_lane(
-                pixels,
-                a[2],
-                b[2],
-                c[2],
-                d[2],
-                splat_lane4(x.2, 2),
-                splat_lane4(y.2, 2),
-                last,
-            ),
-            f32_bilerp_lane(
-                pixels,
-                a[3],
-                b[3],
-                c[3],
-                d[3],
-                splat_lane4(x.2, 3),
-                splat_lane4(y.2, 3),
-                last,
-            ),
-        ];
-        write_quad_into(out, q, Lane4::transpose4(lanes));
+        write_quad_into(out, q, f32_plain_quad(pixels, x, y, w_row, last));
     }
     true
 }
 
-/// Runtime-indexed table so `wasm-opt -O3` keeps the F32 linear kernels outlined.
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
-pub(super) type F32LinearPlainFn =
-    fn(&[[f32; 4]], usize, i32, i32, bool, bool, &Lane16, &Lane16, u8, &mut [Lane16; 4]) -> bool;
-
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
-pub(super) const F32_LINEAR_PLAIN: [F32LinearPlainFn; 3] = [
-    sample_f32_linear_vrs_row_4quads,
-    sample_f32_linear_rows_4quads,
-    sample_f32_linear_general_4quads,
-];
+/// Rows-strip F32 batch: the shared-mid and VRS-row shapes blend the same four taps with
+/// the same arithmetic, so they all run the general kernel.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn sample_f32_linear_rows_4quads(
+    pixels: &[[f32; 4]],
+    w: usize,
+    x_bound: i32,
+    y_bound: i32,
+    x_repeat: bool,
+    y_repeat: bool,
+    u: &Lane16,
+    v: &Lane16,
+    qm: u8,
+    out: &mut [Lane16; 4],
+) -> bool {
+    sample_f32_linear_general_4quads(
+        pixels, w, x_bound, y_bound, x_repeat, y_repeat, u, v, qm, out,
+    )
+}
 
 /// Linear F32 batch for plain POT repeat or clamp wraps, with the wrap kinds passed at
-/// runtime; false when the level length does not match or a repeat coordinate is past the
-/// exact tap range, letting the caller fall back to the scalar-wrap kernel.
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+/// runtime; false when the level length does not match or a coordinate is past the exact
+/// tap range, letting the caller fall back to the scalar-wrap kernel.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sample_f32_linear_plain_4quads(
@@ -455,14 +162,7 @@ pub(super) fn sample_f32_linear_plain_4quads(
     if count == 0 || pixels.len() != count {
         return false;
     }
-    let idx = if v_quads_constant(v, qm) {
-        0
-    } else if v_rows_uniform(v) {
-        1
-    } else {
-        2
-    };
-    F32_LINEAR_PLAIN[idx](
+    sample_f32_linear_general_4quads(
         pixels, w, x_bound, y_bound, x_repeat, y_repeat, u, v, qm, out,
     )
 }

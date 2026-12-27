@@ -64,158 +64,46 @@ pub(super) fn packed_lane_at(src: PackedSrc<'_>, index: usize) -> Lane4 {
     Lane4::from_u8x4(src.load_rgba8(index).to_le_bytes())
 }
 
-/// Gathers the four masked tap words of one quad from a packed POT level.
+/// One quad's four corner texel words, with `index` mapping a column and a row tap to
+/// a texel offset inside the level.
 #[inline(always)]
-pub(super) fn packed_masked_taps(
+fn packed_corner_words(
     src: PackedSrc<'_>,
-    w_shift: u32,
-    mask: usize,
     x: QuadAxis,
     y: QuadAxis,
+    index: impl Fn(usize, usize) -> usize,
 ) -> ([u32; 4], [u32; 4], [u32; 4], [u32; 4]) {
-    let (x0, x1, _) = x;
-    let (y0, y1, _) = y;
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        // Same index math as `masked_taps`: the scalar `& mask` proves each gather in bounds.
-        let row0 = i32x4_shl(y0, w_shift);
-        let row1 = i32x4_shl(y1, w_shift);
-        let idx00 = tap_array(v128_or(row0, x0)).map(|i| i & mask);
-        let idx10 = tap_array(v128_or(row0, x1)).map(|i| i & mask);
-        let idx01 = tap_array(v128_or(row1, x0)).map(|i| i & mask);
-        let idx11 = tap_array(v128_or(row1, x1)).map(|i| i & mask);
-        let mut out = ([0u32; 4], [0u32; 4], [0u32; 4], [0u32; 4]);
-        for l in 0..4 {
-            out.0[l] = src.load_rgba8(idx00[l]);
-            out.1[l] = src.load_rgba8(idx10[l]);
-            out.2[l] = src.load_rgba8(idx01[l]);
-            out.3[l] = src.load_rgba8(idx11[l]);
-        }
-        out
+    let (x0, x1) = (tap_array(x.0), tap_array(x.1));
+    let (y0, y1) = (tap_array(y.0), tap_array(y.1));
+    let mut words = ([0u32; 4], [0u32; 4], [0u32; 4], [0u32; 4]);
+    for l in 0..4 {
+        words.0[l] = src.load_rgba8(index(x0[l], y0[l]));
+        words.1[l] = src.load_rgba8(index(x1[l], y0[l]));
+        words.2[l] = src.load_rgba8(index(x0[l], y1[l]));
+        words.3[l] = src.load_rgba8(index(x1[l], y1[l]));
     }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        let (x0, x1) = (tap_array(x0), tap_array(x1));
-        let (y0, y1) = (tap_array(y0), tap_array(y1));
-        let mut out = ([0u32; 4], [0u32; 4], [0u32; 4], [0u32; 4]);
-        for l in 0..4 {
-            let r0 = (y0[l] << w_shift) & mask;
-            let r1 = (y1[l] << w_shift) & mask;
-            out.0[l] = src.load_rgba8((r0 | x0[l]) & mask);
-            out.1[l] = src.load_rgba8((r0 | x1[l]) & mask);
-            out.2[l] = src.load_rgba8((r1 | x0[l]) & mask);
-            out.3[l] = src.load_rgba8((r1 | x1[l]) & mask);
-        }
-        out
-    }
+    words
 }
 
-/// Gathers the four tap words of one quad at `row * w + col` from a packed NPOT level.
+/// `blend_quad_masked` over a packed level, on the same TMU kernel the U8 batch uses.
 #[inline(always)]
-pub(super) fn packed_row_taps(
+fn packed_blend(
     src: PackedSrc<'_>,
-    w: usize,
     x: QuadAxis,
     y: QuadAxis,
-) -> ([u32; 4], [u32; 4], [u32; 4], [u32; 4]) {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        // Mirrors `row_taps`: two multiplies and two adds replace 16 scalar products.
-        let ws = i32x4_splat(w as i32);
-        let row0 = i32x4_mul(y.0, ws);
-        let row1 = i32x4_mul(y.1, ws);
-        let idx00 = tap_array(i32x4_add(row0, x.0));
-        let idx10 = tap_array(i32x4_add(row0, x.1));
-        let idx01 = tap_array(i32x4_add(row1, x.0));
-        let idx11 = tap_array(i32x4_add(row1, x.1));
-        let mut out = ([0u32; 4], [0u32; 4], [0u32; 4], [0u32; 4]);
-        for l in 0..4 {
-            out.0[l] = src.load_rgba8(idx00[l]);
-            out.1[l] = src.load_rgba8(idx10[l]);
-            out.2[l] = src.load_rgba8(idx01[l]);
-            out.3[l] = src.load_rgba8(idx11[l]);
-        }
-        out
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        let (x0, x1) = (tap_array(x.0), tap_array(x.1));
-        let (y0, y1) = (tap_array(y.0), tap_array(y.1));
-        let mut out = ([0u32; 4], [0u32; 4], [0u32; 4], [0u32; 4]);
-        for l in 0..4 {
-            let (r0, r1) = (y0[l] * w, y1[l] * w);
-            out.0[l] = src.load_rgba8(r0 + x0[l]);
-            out.1[l] = src.load_rgba8(r0 + x1[l]);
-            out.2[l] = src.load_rgba8(r1 + x0[l]);
-            out.3[l] = src.load_rgba8(r1 + x1[l]);
-        }
-        out
-    }
-}
-
-/// `blend_quad_masked` over a packed POT level, on the same TMU kernel.
-#[inline(always)]
-pub(super) fn packed_blend_masked(
-    src: PackedSrc<'_>,
-    w_shift: u32,
-    mask: usize,
-    x: QuadAxis,
-    y: QuadAxis,
+    index: impl Fn(usize, usize) -> usize,
 ) -> [Lane4; 4] {
     let scale = Lane4::splat_f32(INV_255_65536);
-    let (p00, p10, p01, p11) = packed_masked_taps(src, w_shift, mask, x, y);
+    let (p00, p10, p01, p11) = packed_corner_words(src, x, y, index);
     let px = bilerp_rgba8_quad(p00, p10, p01, p11, fixed_weights4(x.2), fixed_weights4(y.2));
     core::array::from_fn(|c| px[c].mul(scale))
-}
-
-/// `packed_blend_masked` writing quad `q` straight into `out`, with no color array.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn packed_blend_masked_into(
-    out: &mut [Lane16; 4],
-    q: usize,
-    src: PackedSrc<'_>,
-    w_shift: u32,
-    mask: usize,
-    x: QuadAxis,
-    y: QuadAxis,
-) {
-    write_quad_into(out, q, packed_blend_masked(src, w_shift, mask, x, y));
-}
-
-/// `blend_quad_npot` over a packed NPOT level, on the same TMU kernel.
-#[inline(always)]
-pub(super) fn packed_blend_npot(
-    src: PackedSrc<'_>,
-    w: usize,
-    x: QuadAxis,
-    y: QuadAxis,
-) -> [Lane4; 4] {
-    let scale = Lane4::splat_f32(INV_255_65536);
-    let (p00, p10, p01, p11) = packed_row_taps(src, w, x, y);
-    let px = bilerp_rgba8_quad(p00, p10, p01, p11, fixed_weights4(x.2), fixed_weights4(y.2));
-    core::array::from_fn(|c| px[c].mul(scale))
-}
-
-/// `packed_blend_npot` writing quad `q` straight into `out`, with no color array.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn packed_blend_npot_into(
-    out: &mut [Lane16; 4],
-    q: usize,
-    src: PackedSrc<'_>,
-    w: usize,
-    x: QuadAxis,
-    y: QuadAxis,
-) {
-    write_quad_into(out, q, packed_blend_npot(src, w, x, y));
 }
 
 /// Cold linear quad for a packed level: the f32 blend `sample_u8_general` uses.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn packed_general(
+fn packed_general(
     src: PackedSrc<'_>,
     w: usize,
     ws: AxisWrap,
@@ -228,7 +116,6 @@ pub(super) fn packed_general(
     let (x, y) = (axis_taps_4(ws, us, width), axis_taps_4(wt, vs, height));
     let (x0, x1, fx) = (tap_array(x.0), tap_array(x.1), x.2.to_f32s());
     let (y0, y1, fy) = (tap_array(y.0), tap_array(y.1), y.2.to_f32s());
-    let scale = Lane4::splat_f32(INV_255);
     let lane = |l: usize| {
         let (r0, r1) = (y0[l] * w, y1[l] * w);
         blend_rgba(
@@ -241,62 +128,14 @@ pub(super) fn packed_general(
         )
     };
     let px = Lane4::transpose4([lane(0), lane(1), lane(2), lane(3)]);
+    let scale = Lane4::splat_f32(INV_255);
     core::array::from_fn(|c| px[c].mul(scale))
-}
-
-/// One quad's linear color from a packed POT level, on the batch's TMU leaf kernel.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn packed_linear_pot_quad(
-    src: PackedSrc<'_>,
-    w: usize,
-    height: u32,
-    u: Lane4,
-    v: Lane4,
-    ws: FastWrap,
-    wt: FastWrap,
-) -> [Lane4; 4] {
-    let count = w.saturating_mul(height as usize);
-    match (fast_taps_lane(ws, u), fast_taps_lane(wt, v)) {
-        (Some(x), Some(y)) if count != 0 => {
-            packed_blend_masked(src, w.trailing_zeros(), count - 1, x, y)
-        }
-        _ => packed_general(
-            src,
-            w,
-            ws.axis(),
-            wt.axis(),
-            u.to_f32s(),
-            v.to_f32s(),
-            ws.size(),
-            wt.size(),
-        ),
-    }
-}
-
-/// One quad's linear color from a packed NPOT level, on the same TMU leaf kernel.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn packed_linear_npot_quad(
-    src: PackedSrc<'_>,
-    w: usize,
-    height: u32,
-    u: Lane4,
-    v: Lane4,
-    ws: AxisWrap,
-    wt: AxisWrap,
-) -> [Lane4; 4] {
-    let count = w.saturating_mul(height as usize);
-    match (fast_taps_axis(ws, u), fast_taps_axis(wt, v)) {
-        (Some(x), Some(y)) if count != 0 => packed_blend_npot(src, w, x, y),
-        _ => packed_general(src, w, ws, wt, u.to_f32s(), v.to_f32s(), w as u32, height),
-    }
 }
 
 /// One quad's nearest color from a packed level; `nearest_tap_4` keeps the exact wrap.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn packed_nearest_quad(
+fn packed_nearest_quad(
     src: PackedSrc<'_>,
     w: usize,
     ws: AxisWrap,
@@ -313,204 +152,54 @@ pub(super) fn packed_nearest_quad(
     Lane4::transpose4([lane(0), lane(1), lane(2), lane(3)])
 }
 
-/// `packed_nearest_quad` writing quad `q` straight into `out`, no color array.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn packed_nearest_quad_into(
-    src: PackedSrc<'_>,
-    w: usize,
+/// A packed opaque level: masked shift gathers for POT dims, row-major ones otherwise.
+#[derive(Clone, Copy)]
+pub(super) struct PackedLevel<'a> {
+    src: PackedSrc<'a>,
+    w: u32,
+    h: u32,
     ws: AxisWrap,
     wt: AxisWrap,
-    us: [f32; 4],
-    vs: [f32; 4],
-    width: u32,
-    height: u32,
-    out: &mut [Lane16; 4],
-    q: usize,
-) {
-    write_quad_into(
-        out,
-        q,
-        packed_nearest_quad(src, w, ws, wt, us, vs, width, height),
-    );
+    pot: bool,
 }
 
-/// 16-wide linear batch for a packed POT level, on the RGBA8 TMU kernel.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn packed_linear_pot_4quads(
-    level: &PackedPot<'_>,
-    u: &Lane16,
-    v: &Lane16,
-    qm: u8,
-    out: &mut [Lane16; 4],
-) {
-    let shift = level.w.trailing_zeros();
-    let mask = (level.w as usize) * (level.h as usize) - 1;
-    // Both wrap rules are classified once per batch, so the loop only computes taps.
-    let (rs, rt) = (TapRule::new(level.ws), TapRule::new(level.wt));
-    for q in 0..4 {
-        if qm & (1 << q) == 0 {
-            continue;
-        }
-        let (Some(x), Some(y)) = (fast_taps_pot(rs, u.0[q]), fast_taps_pot(rt, v.0[q])) else {
-            let color = packed_linear_pot_quad(
-                level.src,
-                level.w as usize,
-                level.h,
-                u.0[q],
-                v.0[q],
-                level.ws,
-                level.wt,
-            );
-            write_quad_into(out, q, color);
-            continue;
-        };
-        packed_blend_masked_into(out, q, level.src, shift, mask, x, y);
-    }
-}
-
-/// 16-wide nearest batch for a packed POT level: one masked gather per quad.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn packed_nearest_pot_4quads(
-    level: &PackedPot<'_>,
-    u: &Lane16,
-    v: &Lane16,
-    qm: u8,
-    out: &mut [Lane16; 4],
-) {
-    let shift = level.w.trailing_zeros();
-    let mask = (level.w as usize) * (level.h as usize) - 1;
-    let scale = Lane4::splat_f32(INV_255);
-    let (rs, rt) = (TapRule::new(level.ws), TapRule::new(level.wt));
-    for q in 0..4 {
-        if qm & (1 << q) == 0 {
-            continue;
-        }
-        let (Some(xs), Some(ys)) = (nearest_tap4_pot(rs, u.0[q]), nearest_tap4_pot(rt, v.0[q]))
-        else {
-            packed_nearest_quad_into(
-                level.src,
-                level.w as usize,
-                level.ws.axis(),
-                level.wt.axis(),
-                u.0[q].to_f32s(),
-                v.0[q].to_f32s(),
-                level.w,
-                level.h,
-                out,
-                q,
-            );
-            continue;
-        };
-        let offsets = nearest_offsets(xs, ys, shift, mask);
-        let mut px = [Lane4::zero(); 4];
-        for l in 0..4 {
-            px[l] = packed_lane_at(level.src, offsets[l]);
-        }
-        let quad = Lane4::transpose4(px);
-        write_quad_into(out, q, core::array::from_fn(|c| quad[c].mul(scale)));
-    }
-}
-
-/// 16-wide linear batch for a packed NPOT level, on the same TMU kernel.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn packed_linear_npot_4quads(
-    level: &PackedNpot<'_>,
-    u: &Lane16,
-    v: &Lane16,
-    qm: u8,
-    out: &mut [Lane16; 4],
-) {
-    let (rs, rt) = (TapRule::from_axis(level.ws), TapRule::from_axis(level.wt));
-    for q in 0..4 {
-        if qm & (1 << q) == 0 {
-            continue;
-        }
-        let (Some(x), Some(y)) = (fast_taps_rule(rs, u.0[q]), fast_taps_rule(rt, v.0[q])) else {
-            let color = packed_linear_npot_quad(
-                level.src,
-                level.w as usize,
-                level.h,
-                u.0[q],
-                v.0[q],
-                level.ws,
-                level.wt,
-            );
-            write_quad_into(out, q, color);
-            continue;
-        };
-        packed_blend_npot_into(out, q, level.src, level.w as usize, x, y);
-    }
-}
-
-/// 16-wide nearest batch for a packed NPOT level: one row-major gather per quad.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn packed_nearest_npot_4quads(
-    level: &PackedNpot<'_>,
-    u: &Lane16,
-    v: &Lane16,
-    qm: u8,
-    out: &mut [Lane16; 4],
-) {
-    let row = level.w as usize;
-    let scale = Lane4::splat_f32(INV_255);
-    let (rs, rt) = (TapRule::from_axis(level.ws), TapRule::from_axis(level.wt));
-    for q in 0..4 {
-        if qm & (1 << q) == 0 {
-            continue;
-        }
-        let (Some(xs), Some(ys)) = (nearest_rule_4(rs, u.0[q]), nearest_rule_4(rt, v.0[q])) else {
-            packed_nearest_quad_into(
-                level.src,
-                row,
-                level.ws,
-                level.wt,
-                u.0[q].to_f32s(),
-                v.0[q].to_f32s(),
-                level.w,
-                level.h,
-                out,
-                q,
-            );
-            continue;
-        };
-        let (xs, ys) = (tap_array(xs), tap_array(ys));
-        let mut px = [Lane4::zero(); 4];
-        for l in 0..4 {
-            px[l] = packed_lane_at(level.src, ys[l] * row + xs[l]);
-        }
-        let quad = Lane4::transpose4(px);
-        write_quad_into(out, q, core::array::from_fn(|c| quad[c].mul(scale)));
-    }
-}
-
-/// A packed POT level: shift/mask gathers on the same fast wraps the U8 kernels use.
-#[derive(Clone, Copy)]
-pub(super) struct PackedPot<'a> {
-    pub(super) src: PackedSrc<'a>,
-    pub(super) w: u32,
-    pub(super) h: u32,
-    pub(super) ws: FastWrap,
-    pub(super) wt: FastWrap,
-}
-
-impl PackedPot<'_> {
+impl PackedLevel<'_> {
+    /// Texel count of the level; zero sizes never resolve, so this is at least one.
     #[inline(always)]
-    pub(super) fn linear(&self, u: Lane4, v: Lane4) -> [Lane4; 4] {
-        packed_linear_pot_quad(self.src, self.w as usize, self.h, u, v, self.ws, self.wt)
+    fn count(&self) -> usize {
+        self.w as usize * self.h as usize
     }
 
+    /// Whether the packed gathers use the masked POT shift instead of a row stride.
     #[inline(always)]
-    pub(super) fn nearest(&self, u: Lane4, v: Lane4) -> [Lane4; 4] {
-        packed_nearest_quad(
+    pub(super) fn kind(&self) -> GatherKind {
+        if self.pot {
+            GatherKind::Pot
+        } else {
+            GatherKind::Npot
+        }
+    }
+
+    /// One quad's linear color: the TMU kernel on the fast taps, `blend_quad` otherwise.
+    #[inline(never)]
+    fn linear(&self, u: Lane4, v: Lane4) -> [Lane4; 4] {
+        if self.pot {
+            if let (Some(fs), Some(ft)) = (FastWrap::new(self.ws), FastWrap::new(self.wt)) {
+                if let (Some(x), Some(y)) = (fast_taps_lane(fs, u), fast_taps_lane(ft, v)) {
+                    let (shift, mask) = (self.w.trailing_zeros(), self.count() - 1);
+                    return packed_blend(self.src, x, y, |xs, ys| ((ys << shift) | xs) & mask);
+                }
+            }
+        } else if let (Some(x), Some(y)) = (fast_taps_axis(self.ws, u), fast_taps_axis(self.wt, v))
+        {
+            let row = self.w as usize;
+            return packed_blend(self.src, x, y, |xs, ys| ys * row + xs);
+        }
+        packed_general(
             self.src,
             self.w as usize,
-            self.ws.axis(),
-            self.wt.axis(),
+            self.ws,
+            self.wt,
             u.to_f32s(),
             v.to_f32s(),
             self.w,
@@ -518,40 +207,9 @@ impl PackedPot<'_> {
         )
     }
 
-    #[inline(always)]
-    pub(super) fn quads(
-        &self,
-        filter: FilterMode,
-        u: &Lane16,
-        v: &Lane16,
-        qm: u8,
-        out: &mut [Lane16; 4],
-    ) {
-        match filter {
-            FilterMode::Linear => packed_linear_pot_4quads(self, u, v, qm, out),
-            FilterMode::Nearest => packed_nearest_pot_4quads(self, u, v, qm, out),
-        }
-    }
-}
-
-/// A packed NPOT level: row-major gathers with the exact wrap rules.
-#[derive(Clone, Copy)]
-pub(super) struct PackedNpot<'a> {
-    pub(super) src: PackedSrc<'a>,
-    pub(super) w: u32,
-    pub(super) h: u32,
-    pub(super) ws: AxisWrap,
-    pub(super) wt: AxisWrap,
-}
-
-impl PackedNpot<'_> {
-    #[inline(always)]
-    pub(super) fn linear(&self, u: Lane4, v: Lane4) -> [Lane4; 4] {
-        packed_linear_npot_quad(self.src, self.w as usize, self.h, u, v, self.ws, self.wt)
-    }
-
-    #[inline(always)]
-    pub(super) fn nearest(&self, u: Lane4, v: Lane4) -> [Lane4; 4] {
+    /// One quad's nearest color, on the exact wrap taps the scalar nearest path uses.
+    #[inline(never)]
+    fn nearest(&self, u: Lane4, v: Lane4) -> [Lane4; 4] {
         packed_nearest_quad(
             self.src,
             self.w as usize,
@@ -564,51 +222,16 @@ impl PackedNpot<'_> {
         )
     }
 
-    #[inline(always)]
-    pub(super) fn quads(
-        &self,
-        filter: FilterMode,
-        u: &Lane16,
-        v: &Lane16,
-        qm: u8,
-        out: &mut [Lane16; 4],
-    ) {
-        match filter {
-            FilterMode::Linear => packed_linear_npot_4quads(self, u, v, qm, out),
-            FilterMode::Nearest => packed_nearest_npot_4quads(self, u, v, qm, out),
-        }
-    }
-}
-
-/// A packed opaque level, dispatching the POT and NPOT gathers behind one API.
-#[derive(Clone, Copy)]
-pub(super) enum PackedLevel<'a> {
-    Pot(PackedPot<'a>),
-    Npot(PackedNpot<'a>),
-}
-
-impl PackedLevel<'_> {
-    /// Which gather this level uses, for the 16-wide entry points.
-    #[inline(always)]
-    pub(super) fn kind(&self) -> GatherKind {
-        match self {
-            Self::Pot(_) => GatherKind::Pot,
-            Self::Npot(_) => GatherKind::Npot,
-        }
-    }
-
-    /// One quad's color on this level with `filter`, for the two-level blend.
+    /// One quad's color for `filter`.
     #[inline(always)]
     pub(super) fn color(&self, filter: FilterMode, u: Lane4, v: Lane4) -> [Lane4; 4] {
-        match (self, filter) {
-            (Self::Pot(p), FilterMode::Linear) => p.linear(u, v),
-            (Self::Pot(p), FilterMode::Nearest) => p.nearest(u, v),
-            (Self::Npot(p), FilterMode::Linear) => p.linear(u, v),
-            (Self::Npot(p), FilterMode::Nearest) => p.nearest(u, v),
+        match filter {
+            FilterMode::Linear => self.linear(u, v),
+            FilterMode::Nearest => self.nearest(u, v),
         }
     }
 
-    /// `color` writing quad `q` straight into `out`.
+    /// One quad's color written straight into `out[q]`.
     #[inline(always)]
     pub(super) fn color_into(
         &self,
@@ -621,8 +244,8 @@ impl PackedLevel<'_> {
         write_quad_into(out, q, self.color(filter, u, v));
     }
 
-    /// One level's color for every active quad with `filter`.
-    #[inline(always)]
+    /// Every active quad of one 16-wide batch, one quad at a time.
+    #[inline(never)]
     pub(super) fn quads(
         &self,
         filter: FilterMode,
@@ -631,9 +254,11 @@ impl PackedLevel<'_> {
         qm: u8,
         out: &mut [Lane16; 4],
     ) {
-        match self {
-            Self::Pot(l) => l.quads(filter, u, v, qm, out),
-            Self::Npot(l) => l.quads(filter, u, v, qm, out),
+        for q in 0..4 {
+            if qm & (1 << q) == 0 {
+                continue;
+            }
+            self.color_into(filter, u.0[q], v.0[q], out, q);
         }
     }
 }
@@ -696,39 +321,22 @@ pub(super) fn packed_level<'a>(
     let count = (w as usize).saturating_mul(h as usize);
     let pot = w.is_power_of_two() && h.is_power_of_two();
     let (ws, wt) = (axis_wrap(w, wrap_s), axis_wrap(h, wrap_t));
-    match &level.data {
-        TexelData::Rgb8(bytes) if bytes.len() > count.saturating_mul(3) => {
-            let src = PackedSrc::Rgb8(bytes);
-            if pot {
-                let (fs, ft) = (FastWrap::new(ws)?, FastWrap::new(wt)?);
-                Some(PackedLevel::Pot(PackedPot {
-                    src,
-                    w,
-                    h,
-                    ws: fs,
-                    wt: ft,
-                }))
-            } else {
-                Some(PackedLevel::Npot(PackedNpot { src, w, h, ws, wt }))
-            }
-        }
-        TexelData::Rgb565(words) if words.len() >= count => {
-            let src = PackedSrc::Rgb565(words);
-            if pot {
-                let (fs, ft) = (FastWrap::new(ws)?, FastWrap::new(wt)?);
-                Some(PackedLevel::Pot(PackedPot {
-                    src,
-                    w,
-                    h,
-                    ws: fs,
-                    wt: ft,
-                }))
-            } else {
-                Some(PackedLevel::Npot(PackedNpot { src, w, h, ws, wt }))
-            }
-        }
-        _ => None,
+    let src = match &level.data {
+        TexelData::Rgb8(bytes) if bytes.len() > count.saturating_mul(3) => PackedSrc::Rgb8(bytes),
+        TexelData::Rgb565(words) if words.len() >= count => PackedSrc::Rgb565(words),
+        _ => return None,
+    };
+    if pot && (FastWrap::new(ws).is_none() || FastWrap::new(wt).is_none()) {
+        return None;
     }
+    Some(PackedLevel {
+        src,
+        w,
+        h,
+        ws,
+        wt,
+        pot,
+    })
 }
 
 /// Cold linear U8 path for NPOT repeat, mirror, and coordinates past the `i32` range.

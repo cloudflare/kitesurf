@@ -7,9 +7,6 @@
 
 use super::*;
 
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-use core::arch::wasm32::{u32x4_extend_high_u16x8, u64x2};
-
 // Our storage face order is `[+X, -X, +Y, -Y, +Z, -Z]`, while the canonical remap table uses
 // `[-X, +X, -Y, +Y, -Z, +Z]`. `face ^ 1` swaps opposite faces 0<->1, 2<->3, 4<->5, so mapping
 // in either direction is the same operation.
@@ -241,37 +238,7 @@ fn read_cube_level_texel(level: &MipLevel, index: usize) -> [f32; 4] {
     read_level_srgb_texel(level, index)
 }
 
-/// Reads four cube-level texels, dispatching the storage format once for the whole quad.
-#[inline(always)]
-fn read_cube_level_taps(level: &MipLevel, indices: [usize; 4]) -> [[f32; 4]; 4] {
-    if !level.is_srgb() {
-        let mut out = [[0.0f32; 4]; 4];
-        match &level.data {
-            TexelData::U8(bytes) if !level.format.is_u8_integer() => {
-                for (slot, index) in out.iter_mut().zip(indices) {
-                    let base = index * 4;
-                    if let Some(s) = bytes.get(base..base + 4) {
-                        *slot = [from_u8(s[0]), from_u8(s[1]), from_u8(s[2]), from_u8(s[3])];
-                    }
-                }
-                return out;
-            }
-            TexelData::F32(data) => {
-                for (slot, index) in out.iter_mut().zip(indices) {
-                    let base = index * 4;
-                    if let Some(s) = data.get(base..base + 4) {
-                        *slot = [s[0], s[1], s[2], s[3]];
-                    }
-                }
-                return out;
-            }
-            _ => {}
-        }
-    }
-    indices.map(|index| read_level_srgb_texel(level, index))
-}
-
-/// Blends the four interior taps of a non-sRGB cube level in one 4-channel SIMD pass;
+/// Blends the four interior taps of a non-sRGB cube level in one 4-channel pass;
 /// `None` for sRGB, integer or compact storage and short buffers.
 #[inline(always)]
 fn blend_cube_interior(
@@ -300,45 +267,28 @@ fn blend_cube_interior(
     };
     match &level.data {
         TexelData::U8(bytes) if !level.format.is_u8_integer() => {
-            let pixels = bytes.as_chunks::<4>().0;
-            if max_idx >= pixels.len() {
+            if max_idx >= bytes.len() / 4 {
                 return None;
             }
-            // `i00`/`i10` and `i01`/`i11` are adjacent pixels, so each pair is one 8-byte load.
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            let (c00, c10, c01, c11) = {
-                let pair = |lo: usize| -> v128 {
-                    let p = &bytes[lo * 4..lo * 4 + 8];
-                    let w = u64::from_le_bytes([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]]);
-                    u16x8_extend_low_u8x16(u64x2(w, 0))
-                };
-                let (top, bot) = (pair(i00), pair(i01));
-                let to_f32 = |u32s: v128| Lane4(f32x4_convert_u32x4(u32s));
-                (
-                    to_f32(u32x4_extend_low_u16x8(top)),
-                    to_f32(u32x4_extend_high_u16x8(top)),
-                    to_f32(u32x4_extend_low_u16x8(bot)),
-                    to_f32(u32x4_extend_high_u16x8(bot)),
-                )
+            let load = |index: usize| match bytes.get(index * 4..index * 4 + 4) {
+                Some(s) => Lane4::from_f32s(
+                    f32::from(s[0]),
+                    f32::from(s[1]),
+                    f32::from(s[2]),
+                    f32::from(s[3]),
+                ),
+                None => Lane4::zero(),
             };
-            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-            let (c00, c10, c01, c11) = (
-                Lane4::from_u8x4(pixels[i00]),
-                Lane4::from_u8x4(pixels[i10]),
-                Lane4::from_u8x4(pixels[i01]),
-                Lane4::from_u8x4(pixels[i11]),
-            );
-            let out = blend(c00, c10, c01, c11);
+            let out = blend(load(i00), load(i10), load(i01), load(i11));
             Some(out.mul(Lane4::splat_f32(INV_255)).to_f32s())
         }
         TexelData::F32(data) => {
-            let pixels = data.as_chunks::<4>().0;
-            if max_idx >= pixels.len() {
+            if max_idx >= data.len() / 4 {
                 return None;
             }
-            let load = |index: usize| {
-                let p = pixels[index];
-                Lane4::from_f32s(p[0], p[1], p[2], p[3])
+            let load = |index: usize| match data.get(index * 4..index * 4 + 4) {
+                Some(s) => Lane4::from_f32s(s[0], s[1], s[2], s[3]),
+                None => Lane4::zero(),
             };
             Some(blend(load(i00), load(i10), load(i01), load(i11)).to_f32s())
         }
@@ -400,7 +350,7 @@ pub(super) fn sample_cube_level_lod(
                     row1 * w + x0u,
                     row1 * w + x1u,
                 ];
-                read_cube_level_taps(level_ref, indices)
+                indices.map(|index| read_cube_level_texel(level_ref, index))
             } else {
                 let mut colors = [[0.0f32; 4]; 4];
                 let mut missing = None;

@@ -105,6 +105,52 @@ pub(super) fn sample_3d_lane_into(
     write_lane_into(out, q, lane, c);
 }
 
+/// Samples a mip window at `lod`: one level, or a blend of two under linear mip
+/// filtering. `pick` samples one level at a filter mode; an empty window is the missing
+/// texture result.
+pub(super) fn sample_mip_chain<F>(
+    window: &[MipLevel],
+    state: &SamplerState,
+    lod: f32,
+    pick: F,
+) -> [f32; 4]
+where
+    F: Fn(&MipLevel, FilterMode) -> [f32; 4],
+{
+    const MISSING: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
+    let Some(base) = window.first() else {
+        return MISSING;
+    };
+    let last = window.len().saturating_sub(1);
+    let l = if lod.is_finite() {
+        state.clamp_lod(lod).max(0.0)
+    } else {
+        0.0
+    };
+    if l <= 0.0 {
+        return pick(base, state.mag_filter);
+    }
+    let l = l.min(last as f32);
+    match state.mip_filter {
+        MipFilterMode::None => pick(base, state.min_filter),
+        MipFilterMode::Nearest => match window.get(nearest_level(l, last)) {
+            Some(level) => pick(level, state.min_filter),
+            None => MISSING,
+        },
+        MipFilterMode::Linear => {
+            let lo = (l.floor() as usize).min(last);
+            let Some(lo_level) = window.get(lo) else {
+                return MISSING;
+            };
+            let a = pick(lo_level, state.min_filter);
+            match window.get((lo + 1).min(last)) {
+                Some(hi_level) => lerp4(a, pick(hi_level, state.min_filter), l - lo as f32),
+                None => a,
+            }
+        }
+    }
+}
+
 /// Samples one 3D lane at explicit `lod`.
 #[inline(never)]
 pub(super) fn sample_3d_lane(
@@ -118,89 +164,13 @@ pub(super) fn sample_3d_lane(
     let Some((window, _)) = tex.level_window(0, state) else {
         return [0.0, 0.0, 0.0, 1.0];
     };
-    let Some(base) = window.first() else {
-        return [0.0, 0.0, 0.0, 1.0];
-    };
-    let last = window.len().saturating_sub(1);
-    let l = if lod.is_finite() {
-        state.clamp_lod(lod).max(0.0)
-    } else {
-        0.0
-    };
-    let (wrap_s, wrap_t, wrap_r) = (state.wrap_s, state.wrap_t, state.wrap_r);
     let (u_bits, v_bits, w_bits) = (u.to_bits(), v.to_bits(), w.to_bits());
-    if l <= 0.0 {
-        return sample_3d_level(
-            base,
-            u_bits,
-            v_bits,
-            w_bits,
-            state.mag_filter,
-            wrap_s,
-            wrap_t,
-            wrap_r,
-        );
-    }
-    let l = l.min(last as f32);
-    match state.mip_filter {
-        MipFilterMode::None => sample_3d_level(
-            base,
-            u_bits,
-            v_bits,
-            w_bits,
-            state.min_filter,
-            wrap_s,
-            wrap_t,
-            wrap_r,
-        ),
-        MipFilterMode::Nearest => {
-            let idx = nearest_level(l, last);
-            let Some(level) = window.get(idx) else {
-                return [0.0, 0.0, 0.0, 1.0];
-            };
-            sample_3d_level(
-                level,
-                u_bits,
-                v_bits,
-                w_bits,
-                state.min_filter,
-                wrap_s,
-                wrap_t,
-                wrap_r,
-            )
-        }
-        MipFilterMode::Linear => {
-            let lo = (l.floor() as usize).min(last);
-            let hi = (lo + 1).min(last);
-            let Some(lo_level) = window.get(lo) else {
-                return [0.0, 0.0, 0.0, 1.0];
-            };
-            let a = sample_3d_level(
-                lo_level,
-                u_bits,
-                v_bits,
-                w_bits,
-                state.min_filter,
-                wrap_s,
-                wrap_t,
-                wrap_r,
-            );
-            let Some(hi_level) = window.get(hi) else {
-                return a;
-            };
-            let b = sample_3d_level(
-                hi_level,
-                u_bits,
-                v_bits,
-                w_bits,
-                state.min_filter,
-                wrap_s,
-                wrap_t,
-                wrap_r,
-            );
-            lerp4(a, b, l - lo as f32)
-        }
-    }
+    let (wrap_s, wrap_t, wrap_r) = (state.wrap_s, state.wrap_t, state.wrap_r);
+    sample_mip_chain(window, state, lod, |level, filter| {
+        sample_3d_level(
+            level, u_bits, v_bits, w_bits, filter, wrap_s, wrap_t, wrap_r,
+        )
+    })
 }
 
 /// Single `(level, filter)` an explicit or implicit LOD selects without a mip blend.
@@ -257,588 +227,13 @@ pub(super) fn batch_lod_plan(
     plan
 }
 
-/// Loads one RGBA8 3D texel, masking POT indices and clamping NPOT ones to the slice.
+/// Bilinear taps for one 3D axis, using the plain POT bound kernel when the rule allows.
 #[inline(always)]
-pub(super) fn fetch_3d_u8<const POT: bool>(
-    pixels: &[[u8; 4]],
-    raw: usize,
-    bound: usize,
-    scale: Lane4,
-) -> Lane4 {
-    let idx = if POT { raw & bound } else { raw.min(bound) };
-    Lane4::from_u8x4(pixels[idx]).mul(scale)
-}
-
-/// Nearest 3D texel for one lane from resolved tap vectors.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sample_3d_nearest_lane<const L: usize, const POT: bool>(
-    pixels: &[[u8; 4]],
-    w: usize,
-    plane_stride: usize,
-    w_shift: u32,
-    plane_shift: u32,
-    xs: Tap4,
-    ys: Tap4,
-    zs: Tap4,
-    bound: usize,
-    scale: Lane4,
-) -> Lane4 {
-    let x = tap_lane::<L>(xs);
-    let y = tap_lane::<L>(ys);
-    let z = tap_lane::<L>(zs);
-    let raw = if POT {
-        ((z << plane_shift) | (y << w_shift)) + x
-    } else {
-        z * plane_stride + y * w + x
-    };
-    fetch_3d_u8::<POT>(pixels, raw, bound, scale)
-}
-
-/// Writes one nearest 3D quad from resolved tap vectors, with explicit lanes.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sample_3d_nearest_blend_into<const POT: bool>(
-    pixels: &[[u8; 4]],
-    w: usize,
-    plane_stride: usize,
-    w_shift: u32,
-    plane_shift: u32,
-    xs: Tap4,
-    ys: Tap4,
-    zs: Tap4,
-    out: &mut [Lane16; 4],
-    q: usize,
-) {
-    if pixels.is_empty() {
-        write_quad_into(out, q, [Lane4::zero(); 4]);
-        return;
+fn axis_taps(rule: TapRule, c: Lane4, pot: bool) -> Option<QuadAxis> {
+    match plain_tap_rule(rule) {
+        Some((repeat, bound)) if pot => fast_taps_plain_bound(c, bound, repeat),
+        _ => fast_taps_rule(rule, c),
     }
-    let bound = pixels.len() - 1;
-    let scale = Lane4::splat_f32(INV_255);
-    let p0 = sample_3d_nearest_lane::<0, POT>(
-        pixels,
-        w,
-        plane_stride,
-        w_shift,
-        plane_shift,
-        xs,
-        ys,
-        zs,
-        bound,
-        scale,
-    );
-    let p1 = sample_3d_nearest_lane::<1, POT>(
-        pixels,
-        w,
-        plane_stride,
-        w_shift,
-        plane_shift,
-        xs,
-        ys,
-        zs,
-        bound,
-        scale,
-    );
-    let p2 = sample_3d_nearest_lane::<2, POT>(
-        pixels,
-        w,
-        plane_stride,
-        w_shift,
-        plane_shift,
-        xs,
-        ys,
-        zs,
-        bound,
-        scale,
-    );
-    let p3 = sample_3d_nearest_lane::<3, POT>(
-        pixels,
-        w,
-        plane_stride,
-        w_shift,
-        plane_shift,
-        xs,
-        ys,
-        zs,
-        bound,
-        scale,
-    );
-    write_quad_into(out, q, Lane4::transpose4([p0, p1, p2, p3]));
-}
-
-/// One channel of a 2D bilinear blend on a shared-corner plane, across the four lanes.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn blend_plane_channel<const L: usize>(
-    c00: Lane4,
-    c10: Lane4,
-    c01: Lane4,
-    c11: Lane4,
-    fx: Lane4,
-    fy: Lane4,
-) -> Lane4 {
-    let c00 = splat_lane4(c00, L);
-    let c10 = splat_lane4(c10, L);
-    let c01 = splat_lane4(c01, L);
-    let c11 = splat_lane4(c11, L);
-    let top = c00.add(c10.sub(c00).mul(fx));
-    let bot = c01.add(c11.sub(c01).mul(fx));
-    top.add(bot.sub(top).mul(fy))
-}
-
-/// Shared-corner 3D linear quad: all four lanes hit one texel, so each plane's four corners
-/// load once and each channel blends across the four lane fractions.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sample_3d_linear_uniform_impl<const POT: bool>(
-    pixels: &[[u8; 4]],
-    w: usize,
-    plane_stride: usize,
-    w_shift: u32,
-    plane_shift: u32,
-    xa0: usize,
-    xa1: usize,
-    ya0: usize,
-    ya1: usize,
-    za0: usize,
-    za1: usize,
-    fx: Lane4,
-    fy: Lane4,
-    fz: Lane4,
-    out: &mut [Lane16; 4],
-    q: usize,
-) {
-    let bound = pixels.len() - 1;
-    let scale = Lane4::splat_f32(INV_255);
-    let index = |z: usize, y: usize, x: usize| {
-        if POT {
-            (z << plane_shift) | (y << w_shift) | x
-        } else {
-            z * plane_stride + y * w + x
-        }
-    };
-    let fetch = |raw: usize| fetch_3d_u8::<POT>(pixels, raw, bound, scale);
-    let c00 = fetch(index(za0, ya0, xa0));
-    let c10 = fetch(index(za0, ya0, xa1));
-    let c01 = fetch(index(za0, ya1, xa0));
-    let c11 = fetch(index(za0, ya1, xa1));
-    let lo0 = blend_plane_channel::<0>(c00, c10, c01, c11, fx, fy);
-    let lo1 = blend_plane_channel::<1>(c00, c10, c01, c11, fx, fy);
-    let lo2 = blend_plane_channel::<2>(c00, c10, c01, c11, fx, fy);
-    let lo3 = blend_plane_channel::<3>(c00, c10, c01, c11, fx, fy);
-    let d00 = fetch(index(za1, ya0, xa0));
-    let d10 = fetch(index(za1, ya0, xa1));
-    let d01 = fetch(index(za1, ya1, xa0));
-    let d11 = fetch(index(za1, ya1, xa1));
-    let q = q & 3;
-    out[0].0[q] = lerp_lane4_splat(
-        lo0,
-        blend_plane_channel::<0>(d00, d10, d01, d11, fx, fy),
-        fz,
-    );
-    out[1].0[q] = lerp_lane4_splat(
-        lo1,
-        blend_plane_channel::<1>(d00, d10, d01, d11, fx, fy),
-        fz,
-    );
-    out[2].0[q] = lerp_lane4_splat(
-        lo2,
-        blend_plane_channel::<2>(d00, d10, d01, d11, fx, fy),
-        fz,
-    );
-    out[3].0[q] = lerp_lane4_splat(
-        lo3,
-        blend_plane_channel::<3>(d00, d10, d01, d11, fx, fy),
-        fz,
-    );
-}
-
-/// Runtime POT dispatch around the shared-corner 3D blend; two callers keep it outlined.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sample_3d_linear_uniform_into(
-    pixels: &[[u8; 4]],
-    w: usize,
-    plane_stride: usize,
-    w_shift: u32,
-    plane_shift: u32,
-    pot: bool,
-    xa0: usize,
-    xa1: usize,
-    ya0: usize,
-    ya1: usize,
-    za0: usize,
-    za1: usize,
-    fx: Lane4,
-    fy: Lane4,
-    fz: Lane4,
-    out: &mut [Lane16; 4],
-    q: usize,
-) {
-    if pot {
-        sample_3d_linear_uniform_impl::<true>(
-            pixels,
-            w,
-            plane_stride,
-            w_shift,
-            plane_shift,
-            xa0,
-            xa1,
-            ya0,
-            ya1,
-            za0,
-            za1,
-            fx,
-            fy,
-            fz,
-            out,
-            q,
-        );
-    } else {
-        sample_3d_linear_uniform_impl::<false>(
-            pixels,
-            w,
-            plane_stride,
-            w_shift,
-            plane_shift,
-            xa0,
-            xa1,
-            ya0,
-            ya1,
-            za0,
-            za1,
-            fx,
-            fy,
-            fz,
-            out,
-            q,
-        );
-    }
-}
-
-/// Writes one linear 3D quad from resolved tap vectors, with explicit lanes. Inlined so the
-/// nine tap vectors never cross a wasm ABI boundary, and unpacked to scalars before the lane
-/// loop so the four lanes keep no vector state live across their gathers.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sample_3d_linear_blend_into<const POT: bool>(
-    pixels: &[[u8; 4]],
-    w: usize,
-    plane_stride: usize,
-    w_shift: u32,
-    plane_shift: u32,
-    x0: Tap4,
-    x1: Tap4,
-    fx: Lane4,
-    y0: Tap4,
-    y1: Tap4,
-    fy: Lane4,
-    z0: Tap4,
-    z1: Tap4,
-    fz: Lane4,
-    out: &mut [Lane16; 4],
-    q: usize,
-) {
-    if pixels.is_empty() {
-        write_quad_into(out, q, [Lane4::zero(); 4]);
-        return;
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    if x_taps_uniform(x0, x1) && x_taps_uniform(y0, y1) && x_taps_uniform(z0, z1) {
-        let (xa0, xa1) = (tap_lane::<0>(x0), tap_lane::<0>(x1));
-        let (ya0, ya1) = (tap_lane::<0>(y0), tap_lane::<0>(y1));
-        let (za0, za1) = (tap_lane::<0>(z0), tap_lane::<0>(z1));
-        sample_3d_linear_uniform_into(
-            pixels,
-            w,
-            plane_stride,
-            w_shift,
-            plane_shift,
-            POT,
-            xa0,
-            xa1,
-            ya0,
-            ya1,
-            za0,
-            za1,
-            fx,
-            fy,
-            fz,
-            out,
-            q,
-        );
-        return;
-    }
-    let bound = pixels.len() - 1;
-    let scale = Lane4::splat_f32(INV_255);
-    let (x0, x1, fx) = (tap_array(x0), tap_array(x1), fx.to_f32s());
-    let (y0, y1, fy) = (tap_array(y0), tap_array(y1), fy.to_f32s());
-    let (z0, z1, fz) = (tap_array(z0), tap_array(z1), fz.to_f32s());
-    let mut px = [Lane4::zero(); 4];
-    for l in 0..4 {
-        let (r00, r10, r01, r11) = if POT {
-            let z0b = z0[l] << plane_shift;
-            let z1b = z1[l] << plane_shift;
-            let y0b = y0[l] << w_shift;
-            let y1b = y1[l] << w_shift;
-            (z0b | y0b, z0b | y1b, z1b | y0b, z1b | y1b)
-        } else {
-            let z0b = z0[l] * plane_stride;
-            let z1b = z1[l] * plane_stride;
-            let y0b = y0[l] * w;
-            let y1b = y1[l] * w;
-            (z0b + y0b, z0b + y1b, z1b + y0b, z1b + y1b)
-        };
-        let fx = Lane4::splat_f32(fx[l]);
-        let fy = Lane4::splat_f32(fy[l]);
-        let lo = blend_rgba_splat(
-            fetch_3d_u8::<POT>(pixels, r00 + x0[l], bound, scale),
-            fetch_3d_u8::<POT>(pixels, r00 + x1[l], bound, scale),
-            fetch_3d_u8::<POT>(pixels, r10 + x0[l], bound, scale),
-            fetch_3d_u8::<POT>(pixels, r10 + x1[l], bound, scale),
-            fx,
-            fy,
-        );
-        let hi = blend_rgba_splat(
-            fetch_3d_u8::<POT>(pixels, r01 + x0[l], bound, scale),
-            fetch_3d_u8::<POT>(pixels, r01 + x1[l], bound, scale),
-            fetch_3d_u8::<POT>(pixels, r11 + x0[l], bound, scale),
-            fetch_3d_u8::<POT>(pixels, r11 + x1[l], bound, scale),
-            fx,
-            fy,
-        );
-        px[l] = lerp_lane4_splat(lo, hi, Lane4::splat_f32(fz[l]));
-    }
-    write_quad_into(out, q, Lane4::transpose4(px));
-}
-
-/// Linear plain-POT 3D quad kernel, with both wrap kinds resolved by the caller.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sample_3d_quad_linear_plain_into(
-    pixels: &[[u8; 4]],
-    w: usize,
-    h: usize,
-    w_shift: u32,
-    plane_shift: u32,
-    x_repeat: bool,
-    x_bound: i32,
-    y_repeat: bool,
-    y_bound: i32,
-    z_repeat: bool,
-    z_bound: i32,
-    u: Lane4,
-    v: Lane4,
-    z: Lane4,
-    out: &mut [Lane16; 4],
-    q: usize,
-) -> bool {
-    let (Some(x), Some(y), Some(zt)) = (
-        fast_taps_plain_bound(u, x_bound, x_repeat),
-        fast_taps_plain_bound(v, y_bound, y_repeat),
-        fast_taps_plain_bound(z, z_bound, z_repeat),
-    ) else {
-        return false;
-    };
-    let plane_stride = w.saturating_mul(h);
-    sample_3d_linear_blend_into::<true>(
-        pixels,
-        w,
-        plane_stride,
-        w_shift,
-        plane_shift,
-        x.0,
-        x.1,
-        x.2,
-        y.0,
-        y.1,
-        y.2,
-        zt.0,
-        zt.1,
-        zt.2,
-        out,
-        q,
-    );
-    true
-}
-
-/// Samples one RGBA8 3D quad at a single level, writing `out[q]`; false for huge coords.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sample_3d_quad_into(
-    pixels: &[[u8; 4]],
-    w: usize,
-    h: usize,
-    pot: bool,
-    w_shift: u32,
-    plane_shift: u32,
-    rs: TapRule,
-    rt: TapRule,
-    rr: TapRule,
-    filter: FilterMode,
-    u: Lane4,
-    v: Lane4,
-    z: Lane4,
-    out: &mut [Lane16; 4],
-    q: usize,
-) -> bool {
-    if filter == FilterMode::Linear && pot {
-        if let (Some((xr, xb)), Some((yr, yb)), Some((zr, zb))) =
-            (plain_tap_rule(rs), plain_tap_rule(rt), plain_tap_rule(rr))
-        {
-            return sample_3d_quad_linear_plain_into(
-                pixels,
-                w,
-                h,
-                w_shift,
-                plane_shift,
-                xr,
-                xb,
-                yr,
-                yb,
-                zr,
-                zb,
-                u,
-                v,
-                z,
-                out,
-                q,
-            );
-        }
-    }
-    sample_3d_quad_generic_into(
-        pixels,
-        w,
-        h,
-        pot,
-        w_shift,
-        plane_shift,
-        rs,
-        rt,
-        rr,
-        filter,
-        u,
-        v,
-        z,
-        out,
-        q,
-    )
-}
-
-/// General 3D quad kernel for nearest, NPOT and mirrored wraps.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sample_3d_quad_generic_into(
-    pixels: &[[u8; 4]],
-    w: usize,
-    h: usize,
-    pot: bool,
-    w_shift: u32,
-    plane_shift: u32,
-    rs: TapRule,
-    rt: TapRule,
-    rr: TapRule,
-    filter: FilterMode,
-    u: Lane4,
-    v: Lane4,
-    z: Lane4,
-    out: &mut [Lane16; 4],
-    q: usize,
-) -> bool {
-    let plane_stride = w.saturating_mul(h);
-    match filter {
-        FilterMode::Nearest => {
-            let (Some(xs), Some(ys), Some(zs)) = (
-                nearest_rule_4(rs, u),
-                nearest_rule_4(rt, v),
-                nearest_rule_4(rr, z),
-            ) else {
-                return false;
-            };
-            if pot {
-                sample_3d_nearest_blend_into::<true>(
-                    pixels,
-                    w,
-                    plane_stride,
-                    w_shift,
-                    plane_shift,
-                    xs,
-                    ys,
-                    zs,
-                    out,
-                    q,
-                );
-            } else {
-                sample_3d_nearest_blend_into::<false>(
-                    pixels,
-                    w,
-                    plane_stride,
-                    w_shift,
-                    plane_shift,
-                    xs,
-                    ys,
-                    zs,
-                    out,
-                    q,
-                );
-            }
-        }
-        FilterMode::Linear => {
-            let Some(x) = fast_taps_rule(rs, u) else {
-                return false;
-            };
-            let Some(y) = fast_taps_rule(rt, v) else {
-                return false;
-            };
-            let Some(zt) = fast_taps_rule(rr, z) else {
-                return false;
-            };
-            if pot {
-                sample_3d_linear_blend_into::<true>(
-                    pixels,
-                    w,
-                    plane_stride,
-                    w_shift,
-                    plane_shift,
-                    x.0,
-                    x.1,
-                    x.2,
-                    y.0,
-                    y.1,
-                    y.2,
-                    zt.0,
-                    zt.1,
-                    zt.2,
-                    out,
-                    q,
-                );
-            } else {
-                sample_3d_linear_blend_into::<false>(
-                    pixels,
-                    w,
-                    plane_stride,
-                    w_shift,
-                    plane_shift,
-                    x.0,
-                    x.1,
-                    x.2,
-                    y.0,
-                    y.1,
-                    y.2,
-                    zt.0,
-                    zt.1,
-                    zt.2,
-                    out,
-                    q,
-                );
-            }
-        }
-    }
-    true
 }
 
 /// Batched 3D RGBA8 path: resolves the level window, storage and wrap rules once per batch.
@@ -864,59 +259,79 @@ pub(super) fn sample_3d_batch_fast(
     let Some(level) = window.get(idx) else {
         return false;
     };
+    let Some(pixels) = level_rgba8_pixels(level) else {
+        return false;
+    };
     let (lw, lh, ld) = (level.width, level.height, level.depth.max(1));
-    if lw == 0 || lh == 0 || ld == 0 || level.is_srgb() || level.format.is_u8_integer() {
-        return false;
-    }
-    let TexelData::U8(bytes) = &level.data else {
-        return false;
-    };
-    let Some(texels) = (lw as usize)
-        .checked_mul(lh as usize)
-        .and_then(|p| p.checked_mul(ld as usize))
-    else {
-        return false;
-    };
-    let Some(len) = texels.checked_mul(4) else {
-        return false;
-    };
-    let Some(bytes) = bytes.get(..len) else {
-        return false;
-    };
-    let pixels = bytes.as_chunks::<4>().0;
-    if pixels.len() != texels {
-        return false;
-    }
-    let rs = TapRule::from_axis(axis_wrap(lw, state.wrap_s));
-    let rt = TapRule::from_axis(axis_wrap(lh, state.wrap_t));
-    let rr = TapRule::from_axis(axis_wrap(ld, state.wrap_r));
+    let (rs, rt, rr) = (
+        TapRule::from_axis(axis_wrap(lw, state.wrap_s)),
+        TapRule::from_axis(axis_wrap(lh, state.wrap_t)),
+        TapRule::from_axis(axis_wrap(ld, state.wrap_r)),
+    );
     let pot = lw.is_power_of_two() && lh.is_power_of_two() && ld.is_power_of_two();
-    let w_shift = lw.trailing_zeros();
-    let plane_shift = lh.trailing_zeros() + w_shift;
-    let (wu, hu) = (lw as usize, lh as usize);
+    let wu = lw as usize;
+    let plane_stride = wu.saturating_mul(lh as usize);
+    let bound = pixels.len() - 1;
+    let scale = Lane4::splat_f32(INV_255);
+    let fetch = |raw: usize| {
+        let idx = if pot { raw & bound } else { raw.min(bound) };
+        Lane4::from_u8x4(pixels[idx]).mul(scale)
+    };
     for q in 0..4 {
         if qm & (1 << q) == 0 {
             continue;
         }
-        if !sample_3d_quad_into(
-            pixels,
-            wu,
-            hu,
-            pot,
-            w_shift,
-            plane_shift,
-            rs,
-            rt,
-            rr,
-            filter,
-            u.0[q],
-            v.0[q],
-            w.0[q],
-            out,
-            q,
-        ) {
-            return false;
+        let (uq, vq, zq) = (u.0[q], v.0[q], w.0[q]);
+        let mut px = [Lane4::zero(); 4];
+        match filter {
+            FilterMode::Nearest => {
+                let (Some(xs), Some(ys), Some(zs)) = (
+                    nearest_rule_4(rs, uq),
+                    nearest_rule_4(rt, vq),
+                    nearest_rule_4(rr, zq),
+                ) else {
+                    return false;
+                };
+                let (xs, ys, zs) = (tap_array(xs), tap_array(ys), tap_array(zs));
+                for l in 0..4 {
+                    px[l] = fetch(zs[l] * plane_stride + ys[l] * wu + xs[l]);
+                }
+            }
+            FilterMode::Linear => {
+                let (Some(x), Some(y), Some(zt)) = (
+                    axis_taps(rs, uq, pot),
+                    axis_taps(rt, vq, pot),
+                    axis_taps(rr, zq, pot),
+                ) else {
+                    return false;
+                };
+                let (x0, x1, fx) = (tap_array(x.0), tap_array(x.1), x.2.to_f32s());
+                let (y0, y1, fy) = (tap_array(y.0), tap_array(y.1), y.2.to_f32s());
+                let (z0, z1, fz) = (tap_array(zt.0), tap_array(zt.1), zt.2.to_f32s());
+                for l in 0..4 {
+                    let (z0b, z1b) = (z0[l] * plane_stride, z1[l] * plane_stride);
+                    let (y0b, y1b) = (y0[l] * wu, y1[l] * wu);
+                    let lo = blend_rgba(
+                        fetch(z0b + y0b + x0[l]),
+                        fetch(z0b + y0b + x1[l]),
+                        fetch(z0b + y1b + x0[l]),
+                        fetch(z0b + y1b + x1[l]),
+                        fx[l],
+                        fy[l],
+                    );
+                    let hi = blend_rgba(
+                        fetch(z1b + y0b + x0[l]),
+                        fetch(z1b + y0b + x1[l]),
+                        fetch(z1b + y1b + x0[l]),
+                        fetch(z1b + y1b + x1[l]),
+                        fx[l],
+                        fy[l],
+                    );
+                    px[l] = lerp_lane4_splat(lo, hi, Lane4::splat_f32(fz[l]));
+                }
+            }
         }
+        write_quad_into(out, q, Lane4::transpose4(px));
     }
     true
 }
