@@ -1557,11 +1557,7 @@ fn pack_pot_cell_group_dyn(
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn sample_u8_packed_pot_4quads_rows<
-    const XR: bool,
-    const YR: bool,
-    const ROWS_SAME: bool,
->(
+pub(super) fn sample_u8_packed_pot_4quads_rows<const XR: bool, const ROWS_SAME: bool>(
     pix: &[[u8; 4]],
     x_bound: i32,
     x_size: Lane4,
@@ -1684,11 +1680,11 @@ pub(super) fn sample_u8_packed_pot_4quads_plain<const XR: bool, const YR: bool>(
             return false;
         };
         if rows_uniform(row0, row1) {
-            return sample_u8_packed_pot_4quads_rows::<XR, YR, true>(
+            return sample_u8_packed_pot_4quads_rows::<XR, true>(
                 pix, x_bound, x_size, u, row0, row1, wy, alpha_mask, out,
             );
         }
-        return sample_u8_packed_pot_4quads_rows::<XR, YR, false>(
+        return sample_u8_packed_pot_4quads_rows::<XR, false>(
             pix, x_bound, x_size, u, row0, row1, wy, alpha_mask, out,
         );
     }
@@ -2555,7 +2551,7 @@ mod tests {
         let wy = wy_override.unwrap_or(wy);
         let mut got = [[0u8; 4]; 16];
         let mut want = [[0u8; 4]; 16];
-        let ok = sample_u8_packed_pot_4quads_rows::<XR, YR, ROWS_SAME>(
+        let ok = sample_u8_packed_pot_4quads_rows::<XR, ROWS_SAME>(
             pix, x_bound, x_size, u, row0, row1, wy, alpha_mask, &mut got,
         );
         let ref_ok = rows_reference::<XR, YR, ROWS_SAME>(
@@ -2989,7 +2985,7 @@ mod tests {
         let (row0, row1, wy) = pot_v_rows::<true>(&v_same, y_bound, 7, y_size).unwrap();
         let mut got = [[0u8; 4]; 16];
         let mut want = [[0u8; 4]; 16];
-        let ok = sample_u8_packed_pot_4quads_rows::<true, true, true>(
+        let ok = sample_u8_packed_pot_4quads_rows::<true, true>(
             &pix, x_bound, x_size, &huge, row0, row1, wy, alpha_mask, &mut got,
         );
         let ref_ok = rows_reference::<true, true, true>(
@@ -2998,7 +2994,7 @@ mod tests {
         assert_eq!(ok, ref_ok, "huge repeat contract");
         assert!(!ok, "huge repeat must decline");
         let (row0, row1, wy) = pot_v_rows::<false>(&v_same, y_bound, 7, y_size).unwrap();
-        let ok = sample_u8_packed_pot_4quads_rows::<false, false, true>(
+        let ok = sample_u8_packed_pot_4quads_rows::<false, true>(
             &pix, x_bound, x_size, &huge, row0, row1, wy, alpha_mask, &mut got,
         );
         let ref_ok = rows_reference::<false, false, true>(
@@ -3025,7 +3021,7 @@ mod tests {
         assert!(pack_pot_uniform_cells_4quads::<false, true>(
             &pix, 127, x_size, &u_same.0, row0, row1, wy, alpha_mask, &mut fast,
         ));
-        assert!(sample_u8_packed_pot_4quads_rows::<false, false, true>(
+        assert!(sample_u8_packed_pot_4quads_rows::<false, true>(
             &pix, 127, x_size, &u_same, row0, row1, wy, alpha_mask, &mut rows,
         ));
         assert_eq!(fast, rows, "same-cell fast path parity");
@@ -3044,7 +3040,7 @@ mod tests {
                 alpha_mask,
                 &mut fast_split,
             ));
-            assert!(sample_u8_packed_pot_4quads_rows::<false, false, true>(
+            assert!(sample_u8_packed_pot_4quads_rows::<false, true>(
                 &pix,
                 127,
                 x_size,
@@ -3108,7 +3104,7 @@ mod tests {
             alpha_mask,
             &mut fast_clamp,
         ));
-        assert!(sample_u8_packed_pot_4quads_rows::<false, false, true>(
+        assert!(sample_u8_packed_pot_4quads_rows::<false, true>(
             &pix,
             127,
             x_size,

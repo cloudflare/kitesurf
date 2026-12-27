@@ -11,10 +11,10 @@ pub(super) enum GatherKind {
     Npot,
 }
 
-/// Compile-time gather selection, so specialized callers fold the POT/NPOT arm.
+/// Runtime gather selection for the outer 16-pixel drivers, so POT and NPOT share one copy.
 #[inline(always)]
-pub(super) fn gather_kind<const POT: bool>() -> GatherKind {
-    if POT {
+pub(super) fn gather_kind(pot: bool) -> GatherKind {
+    if pot {
         GatherKind::Pot
     } else {
         GatherKind::Npot
@@ -24,7 +24,8 @@ pub(super) fn gather_kind<const POT: bool>() -> GatherKind {
 /// Resolves `levels[idx]` into `out` for the 4-quad kernels; false when the level does not
 /// fit. Outlined so the divergent arm keeps no inlined dispatch in its frame.
 #[inline(never)]
-pub(super) fn fast_level_at_into<'a, const POT: bool>(
+pub(super) fn fast_level_at_into<'a>(
+    pot: bool,
     levels: &'a [MipLevel],
     idx: usize,
     state: &SamplerState,
@@ -33,7 +34,7 @@ pub(super) fn fast_level_at_into<'a, const POT: bool>(
     let Some(level) = levels.get(idx) else {
         return false;
     };
-    match fast_level(gather_kind::<POT>(), level, state) {
+    match fast_level(gather_kind(pot), level, state) {
         Some(level) => {
             *out = Some(level);
             true
@@ -292,10 +293,11 @@ pub(super) fn sample_2d_lod_16_divergent_blend(
     blend_quad_two_levels(low, high, filter, u, v, q, f, out);
 }
 
-/// Samples one resolved level of `POT` gather for every active quad with `filter`.
+/// Samples one resolved level of the `pot` gather for every active quad with `filter`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn sample_fast_level_4quads<const POT: bool>(
+pub(super) fn sample_fast_level_4quads(
+    pot: bool,
     level: &MipLevel,
     state: &SamplerState,
     filter: FilterMode,
@@ -304,7 +306,7 @@ pub(super) fn sample_fast_level_4quads<const POT: bool>(
     qm: u8,
     out: &mut [Lane16; 4],
 ) -> bool {
-    let Some(level) = fast_level(gather_kind::<POT>(), level, state) else {
+    let Some(level) = fast_level(gather_kind(pot), level, state) else {
         return false;
     };
     level.quads(filter, u, v, qm, out);
@@ -533,10 +535,10 @@ pub(super) fn f32_nearest_clamp_quad(
     f32_nearest_quad_at(pixels, row_offset_taps_w(xs, ys, w_row), last)
 }
 
-/// Writes one F32 nearest-clamp quad, flipping `v` when the level is top-down.
+/// Writes one F32 nearest-clamp quad; callers pass `v` already flipped for top-down levels.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn f32_nearest_clamp_quad_out<const FLIP_Y: bool>(
+fn f32_nearest_clamp_quad_out(
     pixels: &[[f32; 4]],
     out: &mut [Lane16; 4],
     q: usize,
@@ -544,20 +546,17 @@ fn f32_nearest_clamp_quad_out<const FLIP_Y: bool>(
     ya: ClampNearestAxis,
     w_row: RowWidth,
     last: usize,
-    one: Lane4,
     u: &Lane16,
     v: &Lane16,
 ) {
-    let uq = u.0[q];
-    let vq = if FLIP_Y { one.sub(v.0[q]) } else { v.0[q] };
-    let quad = f32_nearest_clamp_quad(pixels, xa, ya, w_row, last, uq, vq);
+    let quad = f32_nearest_clamp_quad(pixels, xa, ya, w_row, last, u.0[q], v.0[q]);
     write_quad_into(out, q, quad);
 }
 
 /// Nearest F32 quads on a `CLAMP_TO_EDGE` pair, matching the scalar wrap bit for bit.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn sample_f32_nearest_clamp_4quads<const FLIP_Y: bool>(
+pub(super) fn sample_f32_nearest_clamp_4quads(
     pixels: &[[f32; 4]],
     w: usize,
     w_max: i32,
@@ -571,18 +570,15 @@ pub(super) fn sample_f32_nearest_clamp_4quads<const FLIP_Y: bool>(
     assert!(!pixels.is_empty());
     let last = pixels.len() - 1;
     if qm == 0xF {
-        let one = Lane4::splat_f32(1.0);
         let xa = ClampNearestAxis::new(w_max);
         let ya = ClampNearestAxis::new(h_max);
         let w_row = row_width(w);
-        f32_nearest_clamp_quad_out::<FLIP_Y>(pixels, out, 0, xa, ya, w_row, last, one, u, v);
-        f32_nearest_clamp_quad_out::<FLIP_Y>(pixels, out, 1, xa, ya, w_row, last, one, u, v);
-        f32_nearest_clamp_quad_out::<FLIP_Y>(pixels, out, 2, xa, ya, w_row, last, one, u, v);
-        f32_nearest_clamp_quad_out::<FLIP_Y>(pixels, out, 3, xa, ya, w_row, last, one, u, v);
+        f32_nearest_clamp_quad_out(pixels, out, 0, xa, ya, w_row, last, u, v);
+        f32_nearest_clamp_quad_out(pixels, out, 1, xa, ya, w_row, last, u, v);
+        f32_nearest_clamp_quad_out(pixels, out, 2, xa, ya, w_row, last, u, v);
+        f32_nearest_clamp_quad_out(pixels, out, 3, xa, ya, w_row, last, u, v);
     } else {
-        sample_f32_nearest_clamp_4quads_partial(
-            pixels, w, w_max, h_max, u, v, qm, out, last, FLIP_Y,
-        );
+        sample_f32_nearest_clamp_4quads_partial(pixels, w, w_max, h_max, u, v, qm, out, last);
     }
 }
 
@@ -599,9 +595,7 @@ fn sample_f32_nearest_clamp_4quads_partial(
     qm: u8,
     out: &mut [Lane16; 4],
     last: usize,
-    flip_y: bool,
 ) {
-    let one = Lane4::splat_f32(1.0);
     let xa = ClampNearestAxis::new(w_max);
     let ya = ClampNearestAxis::new(h_max);
     let w_row = row_width(w);
@@ -609,21 +603,10 @@ fn sample_f32_nearest_clamp_4quads_partial(
         if qm & (1 << q) == 0 {
             continue;
         }
-        let uq = u.0[q];
-        let vq = if flip_y { one.sub(v.0[q]) } else { v.0[q] };
-        let quad = f32_nearest_clamp_quad(pixels, xa, ya, w_row, last, uq, vq);
+        let quad = f32_nearest_clamp_quad(pixels, xa, ya, w_row, last, u.0[q], v.0[q]);
         write_quad_into(out, q, quad);
     }
 }
-
-/// Runtime-indexed nearest-clamp table: index is `usize::from(y_flipped)`.
-pub(super) type F32NearestClampFn =
-    fn(&[[f32; 4]], usize, i32, i32, &Lane16, &Lane16, u8, &mut [Lane16; 4]);
-
-pub(super) const F32_NEAREST_CLAMP_QUADS: [F32NearestClampFn; 2] = [
-    sample_f32_nearest_clamp_4quads::<false>,
-    sample_f32_nearest_clamp_4quads::<true>,
-];
 
 /// Nearest F32 quads on a plain wrap: transpose each quad's texels into channel lanes.
 #[inline(never)]
@@ -725,11 +708,18 @@ pub(super) fn sample_f32_level_4quads(
     if count == 0 || pixels.len() != count {
         return false;
     }
+    let v_flipped;
+    let v = if level.y_flipped() {
+        v_flipped = Lane16::splat_f32(1.0).sub(*v);
+        &v_flipped
+    } else {
+        v
+    };
     if filter == FilterMode::Nearest
         && state.wrap_s == WrapMode::ClampToEdge
         && state.wrap_t == WrapMode::ClampToEdge
     {
-        F32_NEAREST_CLAMP_QUADS[usize::from(level.y_flipped())](
+        sample_f32_nearest_clamp_4quads(
             pixels,
             w as usize,
             (w - 1) as i32,
@@ -746,13 +736,6 @@ pub(super) fn sample_f32_level_4quads(
     if !plain_float_rule(rs) || !plain_float_rule(rt) {
         return false;
     }
-    let v_flipped;
-    let v = if level.y_flipped() {
-        v_flipped = Lane16::splat_f32(1.0).sub(*v);
-        &v_flipped
-    } else {
-        v
-    };
     #[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
     if filter == FilterMode::Linear {
         if let (Some((xr, xb)), Some((yr, yb))) = (
@@ -874,10 +857,10 @@ pub(super) fn depth_nearest_clamp_quad(
     depth_gather(depth, row_offset_taps_w(xs, ys, w_row), last)
 }
 
-/// Nearest compact-depth quads on a `CLAMP_TO_EDGE` pair.
+/// Nearest compact-depth quads on a `CLAMP_TO_EDGE` pair, on an already-flipped `v`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn sample_depth_nearest_clamp_4quads<const FLIP_Y: bool>(
+pub(super) fn sample_depth_nearest_clamp_4quads(
     depth: &[f32],
     w: usize,
     w_max: i32,
@@ -896,18 +879,14 @@ pub(super) fn sample_depth_nearest_clamp_4quads<const FLIP_Y: bool>(
         let ya = ClampNearestAxis::new(h_max);
         let w_row = row_width(w);
         for q in 0..4 {
-            let uq = u.0[q];
-            let vq = if FLIP_Y { one.sub(v.0[q]) } else { v.0[q] };
-            let value = depth_nearest_clamp_quad(depth, xa, ya, w_row, last, uq, vq);
+            let value = depth_nearest_clamp_quad(depth, xa, ya, w_row, last, u.0[q], v.0[q]);
             out[0].0[q] = value;
             out[1].0[q] = value;
             out[2].0[q] = value;
             out[3].0[q] = one;
         }
     } else {
-        sample_depth_nearest_clamp_4quads_partial(
-            depth, w, w_max, h_max, u, v, qm, out, last, FLIP_Y,
-        );
+        sample_depth_nearest_clamp_4quads_partial(depth, w, w_max, h_max, u, v, qm, out, last);
     }
 }
 
@@ -924,7 +903,6 @@ fn sample_depth_nearest_clamp_4quads_partial(
     qm: u8,
     out: &mut [Lane16; 4],
     last: usize,
-    flip_y: bool,
 ) {
     let one = Lane4::splat_f32(1.0);
     let xa = ClampNearestAxis::new(w_max);
@@ -934,9 +912,7 @@ fn sample_depth_nearest_clamp_4quads_partial(
         if qm & (1 << q) == 0 {
             continue;
         }
-        let uq = u.0[q];
-        let vq = if flip_y { one.sub(v.0[q]) } else { v.0[q] };
-        let value = depth_nearest_clamp_quad(depth, xa, ya, w_row, last, uq, vq);
+        let value = depth_nearest_clamp_quad(depth, xa, ya, w_row, last, u.0[q], v.0[q]);
         out[0].0[q] = value;
         out[1].0[q] = value;
         out[2].0[q] = value;
@@ -944,10 +920,10 @@ fn sample_depth_nearest_clamp_4quads_partial(
     }
 }
 
-/// Linear compact-depth quads on a `CLAMP_TO_EDGE` pair.
+/// Linear compact-depth quads on a `CLAMP_TO_EDGE` pair, on an already-flipped `v`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn sample_depth_linear_clamp_4quads<const FLIP_Y: bool>(
+pub(super) fn sample_depth_linear_clamp_4quads(
     depth: &[f32],
     w: usize,
     w_max: i32,
@@ -967,9 +943,8 @@ pub(super) fn sample_depth_linear_clamp_4quads<const FLIP_Y: bool>(
             continue;
         }
         let uq = u.0[q];
-        let vq = if FLIP_Y { one.sub(v.0[q]) } else { v.0[q] };
         let x = clamp_linear_taps(uq, w_max);
-        let y = clamp_linear_taps(vq, h_max);
+        let y = clamp_linear_taps(v.0[q], h_max);
         let d00 = depth_gather(depth, row_offset_taps_w(x.0, y.0, w_row), last);
         let d10 = depth_gather(depth, row_offset_taps_w(x.1, y.0, w_row), last);
         let top = d00.add(d10.sub(d00).mul(x.2));
@@ -994,16 +969,14 @@ pub(super) type DepthQuadFn =
 pub(super) const DEPTH_QUADS: [DepthQuadFn; 2] =
     [sample_depth_nearest_4quads, sample_depth_linear_4quads];
 
-/// Runtime-indexed filter table for the clamp-specialized depth quad kernels:
-/// `(linear << 1) | y_flipped`.
+/// Runtime-indexed filter table for the clamp-specialized depth quad kernels, whose
+/// callers pass `v` already flipped: index is `usize::from(linear)`.
 pub(super) type DepthClampQuadFn =
     fn(&[f32], usize, i32, i32, &Lane16, &Lane16, u8, &mut [Lane16; 4]);
 
-pub(super) const DEPTH_CLAMP_QUADS: [DepthClampQuadFn; 4] = [
-    sample_depth_nearest_clamp_4quads::<false>,
-    sample_depth_nearest_clamp_4quads::<true>,
-    sample_depth_linear_clamp_4quads::<false>,
-    sample_depth_linear_clamp_4quads::<true>,
+pub(super) const DEPTH_CLAMP_QUADS: [DepthClampQuadFn; 2] = [
+    sample_depth_nearest_clamp_4quads,
+    sample_depth_linear_clamp_4quads,
 ];
 
 /// Samples one compact depth level for every active quad with `filter`; false when the level
@@ -1032,10 +1005,16 @@ pub(super) fn sample_depth_level_4quads(
         return false;
     }
     let depth = &data[..count];
-    let flipped = level.y_flipped();
+    let v_flipped;
+    let v = if level.y_flipped() {
+        v_flipped = Lane16::splat_f32(1.0).sub(*v);
+        &v_flipped
+    } else {
+        v
+    };
     let idx = usize::from(filter == FilterMode::Linear);
     if state.wrap_s == WrapMode::ClampToEdge && state.wrap_t == WrapMode::ClampToEdge {
-        DEPTH_CLAMP_QUADS[idx * 2 + usize::from(flipped)](
+        DEPTH_CLAMP_QUADS[idx](
             depth,
             w as usize,
             (w - 1) as i32,
@@ -1047,13 +1026,6 @@ pub(super) fn sample_depth_level_4quads(
         );
         return true;
     }
-    let v_flipped;
-    let v = if flipped {
-        v_flipped = Lane16::splat_f32(1.0).sub(*v);
-        &v_flipped
-    } else {
-        v
-    };
     let rs = TapRule::from_axis(axis_wrap(w, state.wrap_s));
     let rt = TapRule::from_axis(axis_wrap(h, state.wrap_t));
     if !plain_float_rule(rs) || !plain_float_rule(rt) {

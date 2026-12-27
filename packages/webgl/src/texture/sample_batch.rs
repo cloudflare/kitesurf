@@ -189,7 +189,8 @@ pub(super) fn same_level_plan(
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn sample_2d_mip_16_divergent<const POT: bool>(
+pub(super) fn sample_2d_mip_16_divergent(
+    pot: bool,
     levels: &[MipLevel],
     state: &SamplerState,
     u: &Lane16,
@@ -201,7 +202,7 @@ pub(super) fn sample_2d_mip_16_divergent<const POT: bool>(
     frac: Lane4,
     out: &mut [Lane16; 4],
 ) -> bool {
-    let kind = gather_kind::<POT>();
+    let kind = gather_kind(pot);
     let mut done = 0u8;
     for first in 0..4 {
         if qm & (1 << first) == 0 || done & (1 << first) != 0 {
@@ -278,7 +279,8 @@ pub(super) fn blend_level_batches_into(
 /// Uniform-level arm of [`sample_2d_mip_16`]; false hands the batch to the slow path.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn sample_2d_mip_16_uniform<const POT: bool>(
+pub(super) fn sample_2d_mip_16_uniform(
+    pot: bool,
     levels: &[MipLevel],
     state: &SamplerState,
     u: &Lane16,
@@ -290,12 +292,12 @@ pub(super) fn sample_2d_mip_16_uniform<const POT: bool>(
     frac: Lane4,
     out: &mut [Lane16; 4],
 ) -> bool {
-    let kind = gather_kind::<POT>();
+    let kind = gather_kind(pot);
     let Some(low) = levels.get(low_level) else {
         return false;
     };
     if low_level == high_level {
-        return sample_fast_level_4quads::<POT>(low, state, filter, u, v, qm, out);
+        return sample_fast_level_4quads(pot, low, state, filter, u, v, qm, out);
     }
     let Some(high) = levels.get(high_level) else {
         return false;
@@ -316,7 +318,8 @@ pub(super) fn sample_2d_mip_16_uniform<const POT: bool>(
 /// neither an indirect call nor the cold path's frame sits on the hot path.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn sample_2d_mip_16<const POT: bool>(
+pub(super) fn sample_2d_mip_16(
+    pot: bool,
     levels: &[MipLevel],
     state: &SamplerState,
     base: (u32, u32),
@@ -360,7 +363,7 @@ pub(super) fn sample_2d_mip_16<const POT: bool>(
         let Some(first) = levels.first() else {
             return sample_2d_16_slow(state, levels, u, v, active, out);
         };
-        if !sample_fast_level_4quads::<POT>(first, state, state.mag_filter, u, v, qm, out) {
+        if !sample_fast_level_4quads(pot, first, state, state.mag_filter, u, v, qm, out) {
             sample_2d_16_slow(state, levels, u, v, active, out);
         }
         return;
@@ -395,7 +398,7 @@ pub(super) fn sample_2d_mip_16<const POT: bool>(
                 sample_2d_16_slow(state, levels, u, v, active, out);
                 return;
             };
-            if !sample_fast_level_4quads::<POT>(level, state, state.min_filter, u, v, qm, out) {
+            if !sample_fast_level_4quads(pot, level, state, state.min_filter, u, v, qm, out) {
                 sample_2d_16_slow(state, levels, u, v, active, out);
             }
             return;
@@ -404,18 +407,8 @@ pub(super) fn sample_2d_mip_16<const POT: bool>(
             | ((ls[1] as u32) << 8)
             | ((ls[2] as u32) << 16)
             | ((ls[3] as u32) << 24);
-        if !sample_2d_mip_16_divergent::<POT>(
-            levels,
-            state,
-            u,
-            v,
-            qm,
-            lo,
-            lo,
-            0,
-            Lane4::zero(),
-            out,
-        ) {
+        if !sample_2d_mip_16_divergent(pot, levels, state, u, v, qm, lo, lo, 0, Lane4::zero(), out)
+        {
             sample_2d_16_slow(state, levels, u, v, active, out);
         }
         return;
@@ -436,13 +429,13 @@ pub(super) fn sample_2d_mip_16<const POT: bool>(
     let high_level = packed_level_at(hi, first);
     let uniform = uniform_mip_plan(qm, lo, hi, mag_bits, first, low_level, high_level, state);
     if !uniform {
-        if !sample_2d_mip_16_divergent::<POT>(levels, state, u, v, qm, lo, hi, mag_bits, frac, out)
-        {
+        if !sample_2d_mip_16_divergent(pot, levels, state, u, v, qm, lo, hi, mag_bits, frac, out) {
             sample_2d_16_slow(state, levels, u, v, active, out);
         }
         return;
     }
-    if !sample_2d_mip_16_uniform::<POT>(
+    if !sample_2d_mip_16_uniform(
+        pot,
         levels,
         state,
         u,
@@ -461,7 +454,8 @@ pub(super) fn sample_2d_mip_16<const POT: bool>(
 /// Uniform-level arm of [`sample_2d_lod_16_fast`]; false hands off to the slow path.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn sample_2d_lod_16_fast_uniform<const POT: bool>(
+pub(super) fn sample_2d_lod_16_fast_uniform(
+    pot: bool,
     levels: &[MipLevel],
     state: &SamplerState,
     u: &Lane16,
@@ -474,12 +468,12 @@ pub(super) fn sample_2d_lod_16_fast_uniform<const POT: bool>(
     max_f: f32,
     out: &mut [Lane16; 4],
 ) -> bool {
-    let kind = gather_kind::<POT>();
+    let kind = gather_kind(pot);
     let Some(low) = levels.get(low_level) else {
         return false;
     };
     if low_level == high_level {
-        return sample_fast_level_4quads::<POT>(low, state, filter, u, v, qm, out);
+        return sample_fast_level_4quads(pot, low, state, filter, u, v, qm, out);
     }
     let Some(high) = levels.get(high_level) else {
         return false;
@@ -506,7 +500,8 @@ pub(super) fn sample_2d_lod_16_fast_uniform<const POT: bool>(
 #[inline(never)]
 #[allow(clippy::needless_range_loop)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn sample_2d_lod_16_fast<const POT: bool>(
+pub(super) fn sample_2d_lod_16_fast(
+    pot: bool,
     levels: &[MipLevel],
     state: &SamplerState,
     u: &Lane16,
@@ -523,7 +518,7 @@ pub(super) fn sample_2d_lod_16_fast<const POT: bool>(
         let Some(level) = levels.first() else {
             return false;
         };
-        return sample_fast_level_4quads::<POT>(level, state, state.mag_filter, u, v, qm, out);
+        return sample_fast_level_4quads(pot, level, state, state.mag_filter, u, v, qm, out);
     }
     let clamped: [Lane4; 4] = core::array::from_fn(|q| clamp_lod_lane4(lod.0[q], state));
     // A uniform positive integer LOD is one level in every mip mode, so it needs no blend.
@@ -532,7 +527,7 @@ pub(super) fn sample_2d_lod_16_fast<const POT: bool>(
             let Some(level) = levels.get(idx) else {
                 return false;
             };
-            return sample_fast_level_4quads::<POT>(level, state, state.min_filter, u, v, qm, out);
+            return sample_fast_level_4quads(pot, level, state, state.min_filter, u, v, qm, out);
         }
     }
     let Some((lo, hi, mag_bits)) =
@@ -586,11 +581,12 @@ pub(super) fn sample_2d_lod_16_fast<const POT: bool>(
         state,
     );
     if !uniform {
-        return sample_2d_lod_16_fast_divergent::<POT>(
-            levels, state, u, v, &clamped, qm, lo, hi, mag_bits, max, out,
+        return sample_2d_lod_16_fast_divergent(
+            pot, levels, state, u, v, &clamped, qm, lo, hi, mag_bits, max, out,
         );
     }
-    sample_2d_lod_16_fast_uniform::<POT>(
+    sample_2d_lod_16_fast_uniform(
+        pot,
         levels,
         state,
         u,
@@ -609,7 +605,8 @@ pub(super) fn sample_2d_lod_16_fast<const POT: bool>(
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn sample_2d_lod_16_fast_divergent<const POT: bool>(
+pub(super) fn sample_2d_lod_16_fast_divergent(
+    pot: bool,
     levels: &[MipLevel],
     state: &SamplerState,
     u: &Lane16,
@@ -646,14 +643,14 @@ pub(super) fn sample_2d_lod_16_fast_divergent<const POT: bool>(
         }
         done |= group;
         let mut low = None;
-        if !fast_level_at_into::<POT>(levels, key.1, state, &mut low) {
+        if !fast_level_at_into(pot, levels, key.1, state, &mut low) {
             return false;
         }
         let Some(low) = &low else {
             return false;
         };
         let mut high = None;
-        if key.1 != key.2 && !fast_level_at_into::<POT>(levels, key.2, state, &mut high) {
+        if key.1 != key.2 && !fast_level_at_into(pot, levels, key.2, state, &mut high) {
             return false;
         }
         for (q, &clamped) in clamped_lod.iter().enumerate() {
@@ -685,7 +682,7 @@ pub(super) fn sample_2d_lod_pot_16(
     qm: u8,
     out: &mut [Lane16; 4],
 ) -> bool {
-    sample_2d_lod_16_fast::<true>(levels, state, u, v, lod, qm, out)
+    sample_2d_lod_16_fast(true, levels, state, u, v, lod, qm, out)
 }
 
 /// Fast 16-wide explicit-LOD NPOT RGBA8 path; false hands the batch to the per-lane sampler.
@@ -700,7 +697,7 @@ pub(super) fn sample_2d_lod_npot_16(
     qm: u8,
     out: &mut [Lane16; 4],
 ) -> bool {
-    sample_2d_lod_16_fast::<false>(levels, state, u, v, lod, qm, out)
+    sample_2d_lod_16_fast(false, levels, state, u, v, lod, qm, out)
 }
 
 /// Mipmapped POT RGBA8 batch: the base-level kernels `sample_2d_16` calls directly.
@@ -716,7 +713,7 @@ pub(super) fn sample_2d_mip_pot_16(
     active: &Lane16,
     out: &mut [Lane16; 4],
 ) {
-    sample_2d_mip_16::<true>(levels, state, base, u, v, qm, active, out);
+    sample_2d_mip_16(true, levels, state, base, u, v, qm, active, out);
 }
 
 /// Mipmapped NPOT RGBA8 batch, on the same kernels with a row-major gather.
@@ -732,7 +729,7 @@ pub(super) fn sample_2d_mip_npot_16(
     active: &Lane16,
     out: &mut [Lane16; 4],
 ) {
-    sample_2d_mip_16::<false>(levels, state, base, u, v, qm, active, out);
+    sample_2d_mip_16(false, levels, state, base, u, v, qm, active, out);
 }
 
 /// Per-lane explicit-LOD fallback for one batch, used when a quad straddles mip levels.
