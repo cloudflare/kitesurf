@@ -25,6 +25,7 @@ const ARRAY_PROTO_EXTRA_METHODS: &[MethodSpec] = &[
     MethodSpec::magic_named("some", callback_method, SEARCH_SOME, 1),
     MethodSpec::magic_named("reduce", callback_method, REDUCE_FORWARD, 1),
     MethodSpec::magic_named("reduceRight", callback_method, REDUCE_BACKWARD, 1),
+    MethodSpec::named("flat", array_flat, 0),
     MethodSpec::magic_named("flatMap", callback_method, BUILD_FLAT_MAP, 1),
     MethodSpec::direct("concat", array_concat),
     MethodSpec::direct("slice", array_slice),
@@ -110,6 +111,8 @@ impl Elements<'_> {
     }
 }
 
+type ElementsBody<'a> = dyn FnMut(&mut Vm, &mut dyn HostHooks<Vm>, Elements<'_>) -> R<Value> + 'a;
+
 #[inline]
 fn with_elements(
     vm: &mut Vm,
@@ -117,7 +120,7 @@ fn with_elements(
     this: Value,
     args: &[Value],
     this_arg: Value,
-    body: &mut dyn FnMut(&mut Vm, &mut dyn HostHooks<Vm>, Elements<'_>) -> R<Value>,
+    body: &mut ElementsBody<'_>,
 ) -> R<Value> {
     let source = to_object(vm, host, this)?;
     let callback = arg(args, 0);
@@ -326,7 +329,7 @@ fn flat_map_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: Elements<'
         vm.root_temp(mapped);
         if is_array_value(vm, host, mapped)? {
             let mapped_len = length_of(vm, host, mapped)?;
-            flatten_level(vm, host, mapped, mapped_len, &mut out)?;
+            flatten_into(vm, host, mapped, mapped_len, 0, &mut out)?;
         } else {
             out.push(mapped);
         }
@@ -423,9 +426,33 @@ fn reduce_impl(
 const REDUCE_FORWARD: u16 = 10;
 const REDUCE_BACKWARD: u16 = 11;
 
+fn flat_depth(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u32> {
+    if value.is_undefined() {
+        return Ok(1);
+    }
+    let number = if let Some(int) = value.as_i32() {
+        f64::from(int)
+    } else {
+        to_num(vm, host, value)?
+    };
+    if number.is_nan() || number <= 0.0 {
+        return Ok(0);
+    }
+    if number.is_infinite() {
+        return Ok(u32::MAX);
+    }
+    Ok(number.trunc().min(f64::from(u32::MAX)) as u32)
+}
+
+struct FlatFrame {
+    source: Value,
+    len: u64,
+    depth: u32,
+    next: u64,
+}
+
 /// Appends the elements of a plain hole-free dense array of exactly `len` elements and charges
 /// the element accesses the generic path would. Returns false for anything else.
-#[optimize(size)]
 fn extend_dense(vm: &mut Vm, value: Value, len: u64, out: &mut Vec<Value>) -> R<bool> {
     let Some(kind) = dense_concat_kind(vm, value, len) else {
         return Ok(false);
@@ -442,27 +469,83 @@ fn extend_dense(vm: &mut Vm, value: Value, len: u64, out: &mut Vec<Value>) -> R<
     Ok(true)
 }
 
-#[optimize(size)]
-fn flatten_level(
+fn flatten_into(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     source: Value,
     len: u64,
+    depth: u32,
     out: &mut Vec<Value>,
 ) -> R<()> {
-    if extend_dense(vm, source, len, out)? {
+    if depth == 0 {
+        if extend_dense(vm, source, len, out)? {
+            return Ok(());
+        }
+        for index in 0..len {
+            if let Some(value) = present_at(vm, host, source, index)? {
+                vm.root_temp(value);
+                out.push(value);
+            }
+        }
         return Ok(());
     }
-    for index in 0..len {
-        if let Some(value) = present_at(vm, host, source, index)? {
-            vm.root_temp(value);
+    let mut stack = vec![FlatFrame {
+        source,
+        len,
+        depth,
+        next: 0,
+    }];
+    while let Some(top) = stack.last_mut() {
+        if top.next >= top.len {
+            stack.pop();
+            continue;
+        }
+        let index = top.next;
+        top.next += 1;
+        let current = top.source;
+        let remaining = top.depth;
+        let Some(value) = present_at(vm, host, current, index)? else {
+            continue;
+        };
+        vm.root_temp(value);
+        if remaining > 0 && is_array_value(vm, host, value)? {
+            let nested_len = length_of(vm, host, value)?;
+            if remaining == 1 && extend_dense(vm, value, nested_len, out)? {
+                continue;
+            }
+            stack.push(FlatFrame {
+                source: value,
+                len: nested_len,
+                depth: remaining - 1,
+                next: 0,
+            });
+        } else {
             out.push(value);
         }
     }
     Ok(())
 }
 
-#[optimize(size)]
+fn array_flat(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
+    let this = to_object(vm, host, this)?;
+    with_roots(vm, |vm| {
+        vm.root_temp(this);
+        let len = length_of(vm, host, this)?;
+        let depth = flat_depth(vm, host, arg(args, 0))?;
+        let target = species_target(vm, host, this, 0)?;
+        let mut out: Vec<Value> = Vec::with_capacity(len.min(4096) as usize);
+        flatten_into(vm, host, this, len, depth, &mut out)?;
+        match target {
+            Some(result) => {
+                define_values(vm, host, result, &out, 0)?;
+                Ok(result)
+            }
+            None => make_array_owned(vm, out),
+        }
+    })
+}
+
+#[inline]
 fn append_dense_kind(kind: &ElementsKind, out: &mut Vec<Value>) -> bool {
     match kind {
         ElementsKind::PackedValues(data) => out.extend_from_slice(data),
@@ -609,7 +692,6 @@ fn concat_item_into(
     Ok(())
 }
 
-#[optimize(size)]
 fn dense_concat_kind(vm: &Vm, item: Value, len: u64) -> Option<&ElementsKind> {
     let id = item.as_object()?;
     let header = vm.heap.header(id);

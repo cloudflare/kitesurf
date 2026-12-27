@@ -19,7 +19,6 @@ const COLD_OF: u16 = 0;
 const COLD_TO_REVERSED: u16 = 1;
 const COLD_TO_SPLICED: u16 = 3;
 const COLD_WITH: u16 = 4;
-const COLD_FLAT: u16 = 5;
 const COLD_FROM_ASYNC: u16 = 6;
 
 #[rustfmt::skip]
@@ -80,20 +79,6 @@ fn cold_define_element(vm: &mut Vm, host: &mut dyn crate::host::HostHooks<Vm>, _
     Ok(Value::UNDEFINED)
 }
 
-#[rustfmt::skip]
-#[optimize(size)]
-fn cold_is_array(vm: &mut Vm, host: &mut dyn crate::host::HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
-    Ok(if super::is_array_value(vm, host, arg(args, 0))? { TRUE } else { FALSE })
-}
-
-#[rustfmt::skip]
-#[optimize(size)]
-fn cold_species_create(vm: &mut Vm, host: &mut dyn crate::host::HostHooks<Vm>, _this: Value, args: &[Value]) -> R<Value> {
-    let source = arg(args, 0);
-    let len = super::to_length(vm, host, arg(args, 1))?;
-    Ok(super::generic::species_create(vm, host, source, len)?.unwrap_or(Value::UNDEFINED))
-}
-
 #[optimize(size)]
 fn cold_is_sloppy(
     vm: &mut Vm,
@@ -129,8 +114,6 @@ pub(super) const NATIVES: &[PreludeExtra] = &[
     PreludeExtra::Native("toObject", cold_to_object),
     PreludeExtra::Native("lengthOf", cold_length_of),
     PreludeExtra::Native("defineElement", cold_define_element),
-    PreludeExtra::Native("isArray", cold_is_array),
-    PreludeExtra::Native("speciesCreate", cold_species_create),
     PreludeExtra::Native("isSloppy", cold_is_sloppy),
     PreludeExtra::Native("promiseIntrinsic", cold_promise_intrinsic),
 ];
@@ -139,7 +122,7 @@ pub(super) const NATIVES: &[PreludeExtra] = &[
 const PRELUDE: &str = concat!(
     "(function(functionCall,IntrinsicArray,RangeErrorCtor,TypeErrorCtor,mathFloor,",
     "asyncIteratorSymbol,iteratorSymbol,ObjectCtor,globalObject,isConstructor,construct,toObject,",
-    "lengthOf,defineElement,isArray,speciesCreate,isSloppy,promiseIntrinsic){",
+    "lengthOf,defineElement,isSloppy,promiseIntrinsic){",
     "\"use strict\";",
     "var MAX=1048576;",
     "function toInteger(v){if(v===undefined)return 0;var n=+v;if(n!==n)return 0;",
@@ -224,13 +207,6 @@ const PRELUDE: &str = concat!(
     "var out=new IntrinsicArray(newLen);var idx=0;for(var k=0;k<at;k++)defineElement(out,idx++,O[k]);",
     "for(var k=3;k<arguments.length;k++)defineElement(out,idx++,arguments[k]);",
     "for(var k=at+del;k<len;k++)defineElement(out,idx++,O[k]);return out;}",
-    "case 5:{var O=toObject(this);var len=lengthOf(O);",
-    "var d=a===undefined?1:toInteger(a);if(d<0)d=0;",
-    "var target=speciesCreate(O,0);var out=target===undefined?new IntrinsicArray(0):target;",
-    "var count=0;var stack=[[O,len,d,0]];while(stack.length){var top=stack[stack.length-1];",
-    "if(top[3]>=top[1]){stack.pop();continue;}var i=top[3]++;var src=top[0],rem=top[2];",
-    "if(!(i in src))continue;var el=src[i];if(rem>0&&isArray(el)){stack.push([el,lengthOf(el),",
-    "rem-1,0]);}else{defineElement(out,count++,el);}}return out;}",
     "case 6:{return invoke(fromAsync,this,a,b,arguments[3]);}",
     "default:{var O=toObject(this);var len=lengthOf(O);var rel=toInteger(a);",
     "if(rel<0)rel=rel+len;if(rel<0||rel>=len)throw new RangeErrorCtor(\"invalid array index\");",
@@ -244,7 +220,7 @@ pub(super) const SPEC: PreludeSpec = PreludeSpec {
     source: PRELUDE,
     capture: CaptureMode::Paths {
         intrinsics: &INTRINSICS,
-        extras: &NATIVES,
+        extras: NATIVES,
     },
     captured: CAPTURED,
     prefix: &[],
@@ -279,7 +255,6 @@ pub(super) fn install(vm: &mut Vm, host: &mut dyn crate::host::HostHooks<Vm>, ct
         MethodSpec::magic_named("toReversed", cold_method, COLD_TO_REVERSED, 0),
         MethodSpec::magic_named("toSpliced", cold_method, COLD_TO_SPLICED, 2),
         MethodSpec::magic_named("with", cold_method, COLD_WITH, 2),
-        MethodSpec::magic_named("flat", cold_method, COLD_FLAT, 0),
     ];
     install_methods(vm, host, proto_value, proto_methods);
     vm.exit_roots(base);
