@@ -4,7 +4,7 @@
 
 //! Anchor positioning, corner shape and shape longhands.
 
-use super::syntax::{ComponentKind, ExtCtx, Input, Syntax};
+use super::syntax::{parse_flag_set, ComponentKind, ExtCtx, FlagOutput, FlagSpec, Input, Syntax};
 use super::value::{ExtValue, Sep};
 use super::ExtRow;
 use crate::computed::StylePool;
@@ -534,41 +534,20 @@ fn parse_try_fallbacks(
 }
 
 /// `position-visibility` flags in Stylo's declared order (values/specified/position.rs).
-static VISIBILITY_FLAGS: &[&str] = &["anchors-valid", "anchors-visible", "no-overflow"];
+static VISIBILITY_SPEC: FlagSpec = FlagSpec::new(
+    &["anchors-valid", "anchors-visible", "no-overflow"],
+    FlagOutput::SpaceList,
+)
+.singles(&["always"]);
 
 /// `always`, or flags in declared order (values/specified/position.rs PositionVisibility).
 #[inline(never)]
 fn parse_position_visibility(
     input: &mut Input<'_>,
-    _pool: &mut StylePool,
-    _ctx: &ExtCtx<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
-    let mut found: Vec<&'static str> = Vec::new();
-    loop {
-        let mark = input.save();
-        let Some(ident) = next_ident(input) else {
-            input.restore(mark);
-            break;
-        };
-        if found.is_empty() && crate::ascii::eq_ci(&ident, "always") {
-            return Some(ExtValue::Keyword("always"));
-        }
-        let Some(flag) = find_ci(VISIBILITY_FLAGS, &ident) else {
-            input.restore(mark);
-            break;
-        };
-        if found.contains(&flag) {
-            return None;
-        }
-        found.push(flag);
-    }
-    let items: Vec<ExtValue> = VISIBILITY_FLAGS
-        .iter()
-        .copied()
-        .filter(|flag| found.contains(flag))
-        .map(ExtValue::Keyword)
-        .collect();
-    optional_space_list(items)
+    parse_flag_set(&VISIBILITY_SPEC, input, pool, ctx)
 }
 
 /// This family's row table, one row per line.

@@ -123,7 +123,7 @@ fn find_matching_paren(s: &str, start: usize, max_depth: u16) -> Option<usize> {
     None
 }
 
-fn strip_outer_parens(s: &str, max_depth: u16) -> Option<&str> {
+pub(crate) fn strip_outer_parens(s: &str, max_depth: u16) -> Option<&str> {
     if !s.starts_with('(') {
         return None;
     }
@@ -131,7 +131,7 @@ fn strip_outer_parens(s: &str, max_depth: u16) -> Option<&str> {
     (close == s.len() - 1).then_some(&s[1..close])
 }
 
-fn take_word<'a>(s: &'a str, word: &str) -> Option<&'a str> {
+pub(crate) fn take_word<'a>(s: &'a str, word: &str) -> Option<&'a str> {
     let head = s.get(..word.len())?;
     if !crate::ascii::eq_ci(head, word) {
         return None;
@@ -179,6 +179,11 @@ fn split_top_level(
     }
     out.push(&s[start..]);
     out
+}
+
+// Split at every top-level occurrence of a keyword, case-insensitively.
+pub(crate) fn split_top_level_keyword<'a>(s: &'a str, kw: &str) -> Vec<&'a str> {
+    split_top_level(s, |s, i, _| matches_keyword(s, i, kw).then_some(kw.len()))
 }
 
 // Visit top-level parts split at `sep`, stopping when `visit` returns true.
@@ -327,8 +332,59 @@ fn eval_media_condition(
     eval_range_feature(inner, media, limits)
 }
 
-fn eq_pair(name: &str, value: &str, expected_name: &str, expected_value: &str) -> bool {
-    crate::ascii::eq_ci(name, expected_name) && crate::ascii::eq_ci(value, expected_value)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MediaFeatureKind {
+    Orientation,
+    ColorScheme,
+    ReducedMotion,
+    Hover,
+    Pointer,
+    Length,
+    AspectRatio,
+    Resolution,
+}
+
+const MEDIA_FEATURES: &[(&str, MediaFeatureKind)] = &[
+    ("orientation", MediaFeatureKind::Orientation),
+    ("prefers-color-scheme", MediaFeatureKind::ColorScheme),
+    ("prefers-reduced-motion", MediaFeatureKind::ReducedMotion),
+    ("hover", MediaFeatureKind::Hover),
+    ("pointer", MediaFeatureKind::Pointer),
+    ("width", MediaFeatureKind::Length),
+    ("height", MediaFeatureKind::Length),
+    ("aspect-ratio", MediaFeatureKind::AspectRatio),
+    ("resolution", MediaFeatureKind::Resolution),
+];
+
+fn feature_entry(token: &str) -> Option<(&'static str, MediaFeatureKind)> {
+    MEDIA_FEATURES
+        .iter()
+        .find(|(known, _)| crate::ascii::eq_ci(token, known))
+        .map(|(known, kind)| (*known, *kind))
+}
+
+fn is_comparable(kind: MediaFeatureKind) -> bool {
+    matches!(
+        kind,
+        MediaFeatureKind::Length | MediaFeatureKind::AspectRatio | MediaFeatureKind::Resolution
+    )
+}
+
+// Canonical name, kind and comparison operator for a media feature name.
+fn resolve_feature(name: &str) -> Option<(&'static str, MediaFeatureKind, &'static str)> {
+    let any = crate::values::calc::strip_prefix_ci(name, "any-");
+    let (candidate, op) = match any {
+        Some(base) => (base, "="),
+        None => feature_bound(name),
+    };
+    let (known, kind) = feature_entry(candidate)?;
+    if any.is_some() && !matches!(kind, MediaFeatureKind::Hover | MediaFeatureKind::Pointer) {
+        return None;
+    }
+    if op != "=" && !is_comparable(kind) {
+        return None;
+    }
+    Some((known, kind, op))
 }
 
 #[inline(never)]
@@ -338,47 +394,53 @@ fn eval_named_feature(
     media: &dyn MediaEnv,
     limits: &StyleLimits,
 ) -> Option<bool> {
-    if eq_pair(name, value, "orientation", "portrait") {
-        return Some(media.viewport_height() >= media.viewport_width());
+    let (known, kind, op) = resolve_feature(name)?;
+    match kind {
+        MediaFeatureKind::Orientation => {
+            let landscape = media.viewport_width() > media.viewport_height();
+            enum_value(value, "landscape", "portrait", landscape)
+        }
+        MediaFeatureKind::ColorScheme => {
+            enum_value(value, "dark", "light", media.prefers_dark_color_scheme())
+        }
+        MediaFeatureKind::ReducedMotion => enum_value(
+            value,
+            "reduce",
+            "no-preference",
+            media.prefers_reduced_motion(),
+        ),
+        MediaFeatureKind::Hover | MediaFeatureKind::Pointer => interaction_matches(kind, value),
+        _ => compare_feature(known, op, value, media, limits),
     }
-    if eq_pair(name, value, "orientation", "landscape") {
-        return Some(media.viewport_width() > media.viewport_height());
-    }
-    if eq_pair(name, value, "prefers-color-scheme", "dark") {
-        return Some(media.prefers_dark_color_scheme());
-    }
-    if eq_pair(name, value, "prefers-color-scheme", "light") {
-        return Some(!media.prefers_dark_color_scheme());
-    }
-    if eq_pair(name, value, "prefers-reduced-motion", "reduce") {
-        return Some(media.prefers_reduced_motion());
-    }
-    if eq_pair(name, value, "prefers-reduced-motion", "no-preference") {
-        return Some(!media.prefers_reduced_motion());
-    }
-    if let Some(matched) = eval_interaction(name, value) {
-        return Some(matched);
-    }
-    let (base, op) = feature_bound(name);
-    compare_feature(base, op, value, media, limits)
 }
 
-// Normalize pointer/hover and their any-* variants to the base feature name.
-fn interaction_base(name: &str) -> Option<&str> {
-    let base = crate::values::calc::strip_prefix_ci(name, "any-").unwrap_or(name);
-    (crate::ascii::eq_ci(base, "hover") || crate::ascii::eq_ci(base, "pointer")).then_some(base)
+// Match an enum-valued feature: `yes` yields `flag`, `no` its negation.
+fn enum_value(value: &str, yes: &str, no: &str, flag: bool) -> Option<bool> {
+    if crate::ascii::eq_ci(value, yes) {
+        return Some(flag);
+    }
+    if crate::ascii::eq_ci(value, no) {
+        return Some(!flag);
+    }
+    None
 }
 
-fn eval_interaction(name: &str, value: &str) -> Option<bool> {
-    let base = interaction_base(name)?;
-    let hover = crate::ascii::eq_ci(base, "hover");
+fn interaction_matches(kind: MediaFeatureKind, value: &str) -> Option<bool> {
+    let hover = kind == MediaFeatureKind::Hover;
     let expected = if hover { "hover" } else { "fine" };
     let valid = crate::ascii::eq_ci_any(value, &["none", expected])
         || (!hover && crate::ascii::eq_ci(value, "coarse"));
     valid.then(|| crate::ascii::eq_ci(value, expected))
 }
 
-fn feature_bound(name: &str) -> (&str, &str) {
+// Normalize pointer/hover and their any-* variants to the base feature name.
+fn interaction_base(name: &str) -> Option<&str> {
+    let base = crate::values::calc::strip_prefix_ci(name, "any-").unwrap_or(name);
+    let (_, kind) = feature_entry(base)?;
+    matches!(kind, MediaFeatureKind::Hover | MediaFeatureKind::Pointer).then_some(base)
+}
+
+fn feature_bound(name: &str) -> (&str, &'static str) {
     if let Some(base) = crate::values::calc::strip_prefix_ci(name, "min-") {
         (base, ">=")
     } else if let Some(base) = crate::values::calc::strip_prefix_ci(name, "max-") {
@@ -474,12 +536,11 @@ fn compare(actual: f32, op: &str, target: f32) -> bool {
 }
 
 fn canonical_feature(token: &str) -> Option<&'static str> {
-    ["width", "height", "aspect-ratio", "resolution"]
-        .into_iter()
-        .find(|name| crate::ascii::eq_ci(token, name))
+    let (known, kind) = feature_entry(token)?;
+    is_comparable(kind).then_some(known)
 }
 
-fn flip_op(op: &str) -> &str {
+pub(crate) fn flip_op(op: &str) -> &str {
     match op {
         "<" => ">",
         ">" => "<",
@@ -490,7 +551,7 @@ fn flip_op(op: &str) -> &str {
 }
 
 #[inline(never)]
-fn range_tokens(s: &str) -> Vec<&str> {
+pub(crate) fn range_tokens(s: &str) -> Vec<&str> {
     let bytes = s.as_bytes();
     let mut out = Vec::new();
     let (mut start, mut i, mut depth) = (0usize, 0usize, 0i32);
@@ -523,8 +584,10 @@ fn range_tokens(s: &str) -> Vec<&str> {
     out
 }
 
-fn valid_op(op: &str) -> bool {
-    matches!(op, "<" | ">" | "<=" | ">=" | "=")
+pub(crate) fn parse_range_op(op: &str) -> Option<&'static str> {
+    ["=", ">=", "<=", ">", "<"]
+        .into_iter()
+        .find(|known| *known == op)
 }
 
 #[inline(never)]
@@ -540,9 +603,7 @@ fn eval_range_feature(inner: &str, media: &dyn MediaEnv, limits: &StyleLimits) -
             }
         }
         [lhs, op, rhs] => {
-            if !valid_op(op) {
-                return None;
-            }
+            let op = parse_range_op(op)?;
             if let Some(name) = canonical_feature(lhs) {
                 return compare_feature(name, op, rhs, media, limits);
             }
@@ -551,9 +612,7 @@ fn eval_range_feature(inner: &str, media: &dyn MediaEnv, limits: &StyleLimits) -
         }
         [low, op1, name, op2, high] => {
             let name = canonical_feature(name)?;
-            if !valid_op(op1) || !valid_op(op2) {
-                return None;
-            }
+            let (op1, op2) = (parse_range_op(op1)?, parse_range_op(op2)?);
             let first = compare_feature(name, flip_op(op1), low, media, limits);
             let second = compare_feature(name, op2, high, media, limits);
             match (first, second) {

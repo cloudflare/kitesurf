@@ -4,7 +4,7 @@
 
 //! SVG paint, geometry, marker, text and rendering longhands.
 
-use super::syntax::{ComponentKind, ExtCtx, Input, Syntax};
+use super::syntax::{parse_flag_set, ComponentKind, ExtCtx, FlagOutput, FlagSpec, Input, Syntax};
 use super::value::{ExtValue, Sep};
 use super::{parse_part, ExtRow, LENGTH_PCT};
 use crate::computed::shapes::parse_d_path;
@@ -108,8 +108,20 @@ fn parse_dasharray(
     })
 }
 
-fn paint_order_name(order: &[u8]) -> &'static str {
-    match order {
+fn paint_order_finish(order: &[u8]) -> &'static str {
+    let mut full = [0u8; 3];
+    for (place, &slot) in full.iter_mut().zip(order) {
+        *place = slot + 1;
+    }
+    let mut len = order.len();
+    for slot in 1..=3u8 {
+        if !order.contains(&(slot - 1)) {
+            full[len] = slot;
+            len += 1;
+        }
+    }
+    let last = if full[2] < full[1] { 1 } else { 0 };
+    match &full[..=last] {
         [1] => "fill",
         [2] => "stroke",
         [3] => "markers",
@@ -124,57 +136,18 @@ fn paint_order_name(order: &[u8]) -> &'static str {
 }
 
 /// `normal | [ fill || stroke || markers ]`; ToCss drops the default tail order.
+static PAINT_ORDER_SPEC: FlagSpec = FlagSpec::new(
+    &["fill", "stroke", "markers"],
+    FlagOutput::Ordered(paint_order_finish),
+)
+.singles(&["normal"]);
+
 fn parse_paint_order(
     input: &mut Input<'_>,
-    _pool: &mut StylePool,
-    _ctx: &ExtCtx<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
-    let first = input.peek()?;
-    if first.kind() == ComponentKind::Ident
-        && crate::ascii::eq_ci(&unescape_css(first.text()), "normal")
-    {
-        input.next_component()?;
-        return Some(ExtValue::Keyword("normal"));
-    }
-    let mut used = [false; 3];
-    let mut order = [0u8; 3];
-    let mut count = 0usize;
-    while count < 3 {
-        let Some(component) = input.peek() else { break };
-        if component.kind() != ComponentKind::Ident {
-            break;
-        }
-        let ident = unescape_css(component.text());
-        let slot = if crate::ascii::eq_ci(&ident, "fill") {
-            1u8
-        } else if crate::ascii::eq_ci(&ident, "stroke") {
-            2
-        } else if crate::ascii::eq_ci(&ident, "markers") {
-            3
-        } else {
-            break;
-        };
-        if used[usize::from(slot - 1)] {
-            return None;
-        }
-        input.next_component()?;
-        used[usize::from(slot - 1)] = true;
-        order[count] = slot;
-        count += 1;
-    }
-    if count == 0 {
-        return None;
-    }
-    let mut slot = 1u8;
-    for place in &mut order[count..] {
-        while used[usize::from(slot - 1)] {
-            slot += 1;
-        }
-        used[usize::from(slot - 1)] = true;
-        *place = slot;
-    }
-    let last = if order[2] < order[1] { 1 } else { 0 };
-    Some(ExtValue::Keyword(paint_order_name(&order[..=last])))
+    parse_flag_set(&PAINT_ORDER_SPEC, input, pool, ctx)
 }
 
 pub static ROWS: &[ExtRow] = &[

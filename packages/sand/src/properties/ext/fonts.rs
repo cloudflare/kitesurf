@@ -4,7 +4,7 @@
 
 //! Font settings, font-variant, font-width and math-style longhands.
 
-use super::syntax::{ComponentKind, ExtCtx, Input, Syntax};
+use super::syntax::{parse_flag_set, ComponentKind, ExtCtx, FlagOutput, FlagSpec, Input, Syntax};
 use super::value::{ExtValue, Sep};
 use super::{parse_part, ExtRow};
 use crate::computed::StylePool;
@@ -113,37 +113,52 @@ static EAST_ASIAN: Syntax = Syntax::Custom(east_asian);
 static LIGATURES: Syntax = Syntax::Custom(ligatures);
 static NUMERIC: Syntax = Syntax::Custom(numeric);
 
-static EAST_ASIAN_FLAGS: &[(&str, u16)] = &[
-    ("jis78", 1),
-    ("jis83", 2),
-    ("jis90", 4),
-    ("jis04", 8),
-    ("simplified", 16),
-    ("traditional", 32),
-    ("full-width", 64),
-    ("proportional-width", 128),
-    ("ruby", 256),
-];
-static LIGATURE_FLAGS: &[(&str, u16)] = &[
-    ("common-ligatures", 2),
-    ("no-common-ligatures", 4),
-    ("discretionary-ligatures", 8),
-    ("no-discretionary-ligatures", 16),
-    ("historical-ligatures", 32),
-    ("no-historical-ligatures", 64),
-    ("contextual", 128),
-    ("no-contextual", 256),
-];
-static NUMERIC_FLAGS: &[(&str, u16)] = &[
-    ("lining-nums", 1),
-    ("oldstyle-nums", 2),
-    ("proportional-nums", 4),
-    ("tabular-nums", 8),
-    ("diagonal-fractions", 16),
-    ("stacked-fractions", 32),
-    ("ordinal", 128),
-    ("slashed-zero", 64),
-];
+static EAST_ASIAN_SPEC: FlagSpec = FlagSpec::new(
+    &[
+        "jis78",
+        "jis83",
+        "jis90",
+        "jis04",
+        "simplified",
+        "traditional",
+        "full-width",
+        "proportional-width",
+        "ruby",
+    ],
+    FlagOutput::List,
+)
+.singles(&["normal"])
+.groups(&[0b0011_1111, 0b1100_0000]);
+static LIGATURE_SPEC: FlagSpec = FlagSpec::new(
+    &[
+        "common-ligatures",
+        "no-common-ligatures",
+        "discretionary-ligatures",
+        "no-discretionary-ligatures",
+        "historical-ligatures",
+        "no-historical-ligatures",
+        "contextual",
+        "no-contextual",
+    ],
+    FlagOutput::List,
+)
+.singles(&["normal", "none"])
+.groups(&[0b11, 0b1100, 0b110000, 0b11000000]);
+static NUMERIC_SPEC: FlagSpec = FlagSpec::new(
+    &[
+        "lining-nums",
+        "oldstyle-nums",
+        "proportional-nums",
+        "tabular-nums",
+        "diagonal-fractions",
+        "stacked-fractions",
+        "ordinal",
+        "slashed-zero",
+    ],
+    FlagOutput::List,
+)
+.singles(&["normal"])
+.groups(&[0b11, 0b1100, 0b110000]);
 
 /// Output order of font-variant-alternates parts, matching Stylo's enum order.
 const ALTERNATE_NAMES: [&str; 7] = [
@@ -459,92 +474,16 @@ fn variant_alternates(
     })
 }
 
-/// True when no pair of exclusive flags is both set.
-fn exclusive(bits: u16, pairs: &[(u16, u16)]) -> bool {
-    !pairs
-        .iter()
-        .any(|&(on, off)| bits & on != 0 && bits & off != 0)
+fn east_asian(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
+    parse_flag_set(&EAST_ASIAN_SPEC, input, pool, ctx)
 }
 
-/// Parse a bitflags value: a single keyword alone, or mixed keywords in any order.
-#[inline(never)]
-fn parse_flags(
-    input: &mut Input<'_>,
-    singles: &[(&'static str, u16)],
-    mixed: &[(&'static str, u16)],
-    valid: fn(u16) -> bool,
-) -> Option<ExtValue> {
-    let mut bits = 0u16;
-    let mut count = 0usize;
-    while let Some(component) = input.peek() {
-        if component.kind() != ComponentKind::Ident {
-            return None;
-        }
-        let ident = unescape_css(component.text());
-        let single = if count == 0 {
-            singles
-                .iter()
-                .find(|(name, _)| crate::ascii::eq_ci(name, &ident))
-        } else {
-            None
-        };
-        if let Some(&(name, _)) = single {
-            input.next_component()?;
-            return Some(ExtValue::Keyword(name));
-        }
-        let found = mixed
-            .iter()
-            .find(|(name, _)| crate::ascii::eq_ci(name, &ident));
-        let &(_, bit) = found?;
-        if bits & bit != 0 {
-            return None;
-        }
-        bits |= bit;
-        count += 1;
-        if count > mixed.len() {
-            return None;
-        }
-        input.next_component()?;
-    }
-    if bits == 0 || !valid(bits) {
-        return None;
-    }
-    let mut items = Vec::new();
-    for &(name, bit) in mixed {
-        if bits & bit != 0 {
-            items.push(ExtValue::Keyword(name));
-        }
-    }
-    Some(ExtValue::List {
-        sep: Sep::Space,
-        items: items.into_boxed_slice(),
-    })
+fn ligatures(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
+    parse_flag_set(&LIGATURE_SPEC, input, pool, ctx)
 }
 
-fn east_asian_valid(bits: u16) -> bool {
-    let jis = bits & 63;
-    (jis == 0 || jis.is_power_of_two()) && exclusive(bits, &[(64, 128)])
-}
-
-fn ligature_valid(bits: u16) -> bool {
-    exclusive(bits, &[(2, 4), (8, 16), (32, 64), (128, 256)])
-}
-
-fn numeric_valid(bits: u16) -> bool {
-    exclusive(bits, &[(1, 2), (4, 8), (16, 32)])
-}
-
-fn east_asian(input: &mut Input<'_>, _pool: &mut StylePool, _ctx: &ExtCtx<'_>) -> Option<ExtValue> {
-    parse_flags(input, &[("normal", 0)], EAST_ASIAN_FLAGS, east_asian_valid)
-}
-
-fn ligatures(input: &mut Input<'_>, _pool: &mut StylePool, _ctx: &ExtCtx<'_>) -> Option<ExtValue> {
-    let singles = [("normal", 0), ("none", 1)];
-    parse_flags(input, &singles, LIGATURE_FLAGS, ligature_valid)
-}
-
-fn numeric(input: &mut Input<'_>, _pool: &mut StylePool, _ctx: &ExtCtx<'_>) -> Option<ExtValue> {
-    parse_flags(input, &[("normal", 0)], NUMERIC_FLAGS, numeric_valid)
+fn numeric(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
+    parse_flag_set(&NUMERIC_SPEC, input, pool, ctx)
 }
 
 #[cfg(test)]

@@ -104,7 +104,16 @@ static TRANSLATE: Syntax = Syntax::Custom(parse_translate_value);
 static TRANSFORM_ORIGIN: Syntax = Syntax::Custom(parse_transform_origin_value);
 static ZOOM_INPUT: Syntax = Syntax::OneOf(&[NORMAL, PERCENT_NON_NEGATIVE, NUMBER_NON_NEGATIVE]);
 static ZOOM: Syntax = Syntax::Map(&ZOOM_INPUT, zoom_number);
-static BACKDROP_FILTER: Syntax = Syntax::Custom(parse_filter_list);
+static FILTER_ITEM: Syntax = Syntax::Custom(parse_filter);
+static BACKDROP_FILTER: Syntax = Syntax::OneOf(&[
+    NONE,
+    Syntax::Repeat {
+        item: &FILTER_ITEM,
+        sep: Sep::Space,
+        min: 1,
+        max: usize::MAX,
+    },
+]);
 static OFFSET_ITEM: Syntax = Syntax::Custom(parse_box_shadow_offset);
 static BOX_SHADOW_OFFSET: Syntax = comma_list(&OFFSET_ITEM);
 static BOX_SHADOW_BLUR: Syntax = comma_list(&LENGTH_NON_NEGATIVE);
@@ -266,6 +275,25 @@ enum PosComponent {
     Side(Side, Option<LengthPct>),
 }
 
+/// One side component; `allow_offset` reads a side offset.
+fn parse_side(
+    syntax: &'static Syntax,
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+    allow_offset: bool,
+) -> Option<PosComponent> {
+    let ExtValue::Keyword(word) = try_part(syntax, input, pool, ctx)? else {
+        return None;
+    };
+    let offset = if allow_offset {
+        next_length_pct(input, pool, ctx)
+    } else {
+        None
+    };
+    Some(PosComponent::Side(side_of(word), offset))
+}
+
 /// One position or origin component; `allow_offset` reads a side offset.
 #[inline(never)]
 fn parse_component(
@@ -281,15 +309,7 @@ fn parse_component(
     if let Some(value) = next_length_pct(input, pool, ctx) {
         return Some(PosComponent::Length(value));
     }
-    let ExtValue::Keyword(word) = try_part(side_syntax(horizontal), input, pool, ctx)? else {
-        return None;
-    };
-    let offset = if allow_offset {
-        next_length_pct(input, pool, ctx)
-    } else {
-        None
-    };
-    Some(PosComponent::Side(side_of(word), offset))
+    parse_side(side_syntax(horizontal), input, pool, ctx, allow_offset)
 }
 
 /// `Position::parse_three_value_quirky` with quirks off (values/specified/position.rs).
@@ -311,9 +331,7 @@ fn parse_position_pair(
             if try_part(&CENTER, input, pool, ctx).is_some() {
                 return Some((PosComponent::Side(side, offset), PosComponent::Center));
             }
-            if let Some(ExtValue::Keyword(word)) = try_part(&VERTICAL_SIDE, input, pool, ctx) {
-                let y_offset = next_length_pct(input, pool, ctx);
-                let y = PosComponent::Side(side_of(word), y_offset);
+            if let Some(y) = parse_side(&VERTICAL_SIDE, input, pool, ctx, true) {
                 return Some((PosComponent::Side(side, offset), y));
             }
             let y = match offset {
@@ -323,11 +341,8 @@ fn parse_position_pair(
             return Some((PosComponent::Side(side, None), y));
         }
         Some(PosComponent::Length(value)) => {
-            if let Some(ExtValue::Keyword(word)) = try_part(&VERTICAL_SIDE, input, pool, ctx) {
-                return Some((
-                    PosComponent::Length(value),
-                    PosComponent::Side(side_of(word), None),
-                ));
+            if let Some(y) = parse_side(&VERTICAL_SIDE, input, pool, ctx, false) {
+                return Some((PosComponent::Length(value), y));
             }
             if let Some(y) = next_length_pct(input, pool, ctx) {
                 return Some((PosComponent::Length(value), PosComponent::Length(y)));
@@ -343,9 +358,7 @@ fn parse_position_pair(
     let y_side = side_of(word);
     let mark = input.save();
     let y_offset = next_length_pct(input, pool, ctx);
-    if let Some(ExtValue::Keyword(word)) = try_part(&HORIZONTAL_SIDE, input, pool, ctx) {
-        let x_offset = next_length_pct(input, pool, ctx);
-        let x = PosComponent::Side(side_of(word), x_offset);
+    if let Some(x) = parse_side(&HORIZONTAL_SIDE, input, pool, ctx, true) {
         return Some((x, PosComponent::Side(y_side, y_offset)));
     }
     if try_part(&CENTER, input, pool, ctx).is_some() {
@@ -396,22 +409,18 @@ fn parse_origin_triple(
             return Some((x, y, next_depth(input, pool, ctx)));
         }
         if matches!(x, PosComponent::Center) {
-            if let Some(ExtValue::Keyword(word)) = try_part(&HORIZONTAL_SIDE, input, pool, ctx) {
+            if let Some(x) = parse_side(&HORIZONTAL_SIDE, input, pool, ctx, false) {
                 let depth = next_depth(input, pool, ctx);
-                let x = PosComponent::Side(side_of(word), None);
                 return Some((x, PosComponent::Center, depth));
             }
         }
         return Some((x, PosComponent::Center, 0.0));
     }
-    let ExtValue::Keyword(word) = try_part(&VERTICAL_SIDE, input, pool, ctx)? else {
-        return None;
-    };
-    let y = PosComponent::Side(side_of(word), None);
-    let x = match try_part(&HORIZONTAL_SIDE, input, pool, ctx) {
-        Some(ExtValue::Keyword(word)) => PosComponent::Side(side_of(word), None),
-        _ if try_part(&CENTER, input, pool, ctx).is_some() => PosComponent::Center,
-        _ => return Some((PosComponent::Center, y, 0.0)),
+    let y = parse_side(&VERTICAL_SIDE, input, pool, ctx, false)?;
+    let x = match parse_side(&HORIZONTAL_SIDE, input, pool, ctx, false) {
+        Some(x) => x,
+        None if try_part(&CENTER, input, pool, ctx).is_some() => PosComponent::Center,
+        None => return Some((PosComponent::Center, y, 0.0)),
     };
     Some((x, y, next_depth(input, pool, ctx)))
 }
@@ -663,22 +672,6 @@ fn parse_filter(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -
         name,
         args: Box::new(args),
     })
-}
-
-/// `backdrop-filter`: `none`, or a space-separated list of filter functions.
-fn parse_filter_list(
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-) -> Option<ExtValue> {
-    if try_part(&NONE, input, pool, ctx).is_some() {
-        return Some(ExtValue::Keyword("none"));
-    }
-    let mut items = Vec::new();
-    while input.peek().is_some() {
-        items.push(parse_filter(input, pool, ctx)?);
-    }
-    (!items.is_empty()).then(|| list(items))
 }
 
 /// `BoxShadowOffset`: `none`, or a `Size2D<Length>` that drops an equal second value.

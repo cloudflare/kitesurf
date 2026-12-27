@@ -524,6 +524,134 @@ fn alias_lookup(table: &[(&'static str, &'static str)], ident: &str) -> Option<&
     Some(*computed)
 }
 
+/// How `parse_flag_set` serializes its matched flags.
+#[derive(Clone, Copy)]
+pub(super) enum FlagOutput {
+    /// Space-separated keywords, collapsing one flag to a keyword.
+    SpaceList,
+    /// Space-separated keyword list, even for one flag.
+    List,
+    /// Order-preserving formatter for a custom keyword serializer.
+    Ordered(fn(&[u8]) -> &'static str),
+    /// Bitmask formatter for a custom keyword serializer.
+    Bits(fn(u32) -> ExtValue),
+}
+
+/// One keyword flag set: names in emission order, first-token singles,
+/// exclusive groups, required and kept bits, and its output shape.
+pub(super) struct FlagSpec {
+    names: &'static [&'static str],
+    singles: &'static [&'static str],
+    groups: &'static [u32],
+    required: u32,
+    keep: u32,
+    output: FlagOutput,
+}
+
+impl FlagSpec {
+    pub(super) const fn new(names: &'static [&'static str], output: FlagOutput) -> Self {
+        Self {
+            names,
+            singles: &[],
+            groups: &[],
+            required: u32::MAX,
+            keep: u32::MAX,
+            output,
+        }
+    }
+    pub(super) const fn singles(mut self, singles: &'static [&'static str]) -> Self {
+        self.singles = singles;
+        self
+    }
+    pub(super) const fn groups(mut self, groups: &'static [u32]) -> Self {
+        self.groups = groups;
+        self
+    }
+    pub(super) const fn required(mut self, required: u32) -> Self {
+        self.required = required;
+        self
+    }
+    pub(super) const fn keep(mut self, keep: u32) -> Self {
+        self.keep = keep;
+        self
+    }
+}
+
+/// Parse a keyword flag set, rejecting duplicates and broken exclusion groups.
+#[inline(never)]
+pub(super) fn parse_flag_set(
+    spec: &FlagSpec,
+    input: &mut Input<'_>,
+    _pool: &mut StylePool,
+    _ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
+    let ordered = matches!(spec.output, FlagOutput::Ordered(_));
+    let mut bits = 0u32;
+    let mut order = Vec::new();
+    let mut first = true;
+    while let Some(component) = input.peek() {
+        if component.kind() != ComponentKind::Ident {
+            break;
+        }
+        let ident = unescape_css(component.text());
+        if first {
+            if let Some(name) = spec
+                .singles
+                .iter()
+                .copied()
+                .find(|&name| crate::ascii::eq_ci(name, &ident))
+            {
+                input.next_component()?;
+                return Some(ExtValue::Keyword(name));
+            }
+            first = false;
+        }
+        let Some(index) = spec
+            .names
+            .iter()
+            .position(|&name| crate::ascii::eq_ci(name, &ident))
+        else {
+            break;
+        };
+        let bit = 1u32 << index;
+        if bits & bit != 0 {
+            return None;
+        }
+        bits |= bit;
+        if ordered {
+            order.push(index as u8);
+        }
+        input.next_component()?;
+    }
+    if bits & spec.required == 0
+        || spec
+            .groups
+            .iter()
+            .any(|&group| (bits & group).count_ones() > 1)
+    {
+        return None;
+    }
+    match spec.output {
+        FlagOutput::Ordered(finish) => Some(ExtValue::Keyword(finish(&order))),
+        FlagOutput::Bits(finish) => Some(finish(bits)),
+        FlagOutput::SpaceList => Some(super::space_list(flag_items(spec, bits))),
+        FlagOutput::List => Some(ExtValue::List {
+            sep: Sep::Space,
+            items: flag_items(spec, bits).into_boxed_slice(),
+        }),
+    }
+}
+
+/// Matched flags in declaration order.
+fn flag_items(spec: &FlagSpec, bits: u32) -> Vec<ExtValue> {
+    spec.names
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| bits & spec.keep & (1 << i) != 0)
+        .map(|(_, &name)| ExtValue::Keyword(name))
+        .collect()
+}
+
 #[inline(never)]
 fn parse_number<'a>(
     min: f32,

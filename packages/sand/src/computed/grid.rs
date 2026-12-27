@@ -11,7 +11,9 @@ use std::hash::{Hash, Hasher};
 
 use rustc_hash::FxHashMap;
 
+use crate::ascii::eq_ci;
 use crate::computed::types::canon_f32;
+use self::GridTrackBreadth::{Auto, Calc, Fr, MaxContent, MinContent, Pct, Px};
 use crate::computed::LengthPct;
 use crate::limits::{StyleLimits, MAX_GRID_TRACKS};
 use crate::syntax::tokenizer::with_tokens;
@@ -38,16 +40,15 @@ impl Eq for GridTrackBreadth {}
 impl Hash for GridTrackBreadth {
     fn hash<H: Hasher>(&self, state: &mut H) {
         std::mem::discriminant(self).hash(state);
-        match self {
-            Self::Auto | Self::MinContent | Self::MaxContent => {
-                canon_f32(0.0).to_bits().hash(state);
-            }
-            Self::Px(v) | Self::Pct(v) | Self::Fr(v) => canon_f32(*v).to_bits().hash(state),
+        let value = match self {
             Self::Calc(px, pct) => {
                 canon_f32(*px).to_bits().hash(state);
-                canon_f32(*pct).to_bits().hash(state);
+                *pct
             }
-        }
+            Self::Auto | Self::MinContent | Self::MaxContent => 0.0,
+            Self::Px(v) | Self::Pct(v) | Self::Fr(v) => *v,
+        };
+        canon_f32(value).to_bits().hash(state);
     }
 }
 
@@ -171,9 +172,7 @@ impl<'a> Value<'a> {
     }
 
     fn token_at(&self, index: usize) -> Option<Token> {
-        if index >= self.end {
-            return None;
-        }
+        let index = (index < self.end).then_some(index)?;
         self.toks.get(index).copied()
     }
 
@@ -182,10 +181,8 @@ impl<'a> Value<'a> {
     }
 
     fn ident_at(&self, index: usize) -> Option<Cow<'a, str>> {
-        match self.kind_at(index)? {
-            TokenKind::Ident => Some(unescape_css(self.text(self.token_at(index)?))),
-            _ => None,
-        }
+        let token = self.token_at(index)?;
+        matches!(token.kind, TokenKind::Ident).then(|| unescape_css(self.text(token)))
     }
 
     fn skip_ws(&mut self) {
@@ -199,20 +196,16 @@ impl<'a> Value<'a> {
         self.pos >= self.end
     }
 
-    fn peek_lbracket(&mut self) -> bool {
+    fn eat_keyword_in(&mut self, words: &[&str]) -> Option<usize> {
         self.skip_ws();
-        matches!(self.kind_at(self.pos), Some(TokenKind::LBracket))
+        let name = self.ident_at(self.pos)?;
+        let index = words.iter().position(|word| eq_ci(&name, word))?;
+        self.pos += 1;
+        Some(index)
     }
 
     fn eat_keyword(&mut self, word: &str) -> bool {
-        self.skip_ws();
-        let matched = self
-            .ident_at(self.pos)
-            .is_some_and(|name| crate::ascii::eq_ci(&name, word));
-        if matched {
-            self.pos += 1;
-        }
-        matched
+        self.eat_keyword_in(&[word]).is_some()
     }
 
     fn expect_comma(&mut self) -> Option<()> {
@@ -234,7 +227,7 @@ impl<'a> Value<'a> {
         self.skip_ws();
         let matched = self
             .function_name_at(self.pos)
-            .is_some_and(|name| crate::ascii::eq_ci(&name, word));
+            .is_some_and(|name| eq_ci(&name, word));
         if !matched {
             self.pos = save;
             return None;
@@ -243,7 +236,8 @@ impl<'a> Value<'a> {
     }
 
     fn skip_line_names(&mut self) -> Option<bool> {
-        if !self.peek_lbracket() {
+        self.skip_ws();
+        if !matches!(self.kind_at(self.pos), Some(TokenKind::LBracket)) {
             return Some(false);
         }
         self.parse_line_names(&["span", "auto"])?;
@@ -255,12 +249,9 @@ impl<'a> Value<'a> {
     fn take_function(&mut self) -> Option<(Cow<'a, str>, &'a str, Value<'a>)> {
         self.skip_ws();
         let token = self.token_at(self.pos)?;
-        if !matches!(token.kind, TokenKind::Function) {
-            return None;
-        }
+        matches!(token.kind, TokenKind::Function).then_some(())?;
         let name = self.function_name_at(self.pos)?;
-        let mut depth = 1usize;
-        let mut close = self.pos + 1;
+        let (mut depth, mut close) = (1usize, self.pos + 1);
         loop {
             match self.kind_at(close)? {
                 TokenKind::Function | TokenKind::LParen => depth += 1,
@@ -291,9 +282,7 @@ impl<'a> Value<'a> {
     #[inline(never)]
     fn parse_line_names(&mut self, excluded: &[&str]) -> Option<()> {
         self.skip_ws();
-        if !matches!(self.kind_at(self.pos), Some(TokenKind::LBracket)) {
-            return None;
-        }
+        matches!(self.kind_at(self.pos), Some(TokenKind::LBracket)).then_some(())?;
         self.pos += 1;
         loop {
             self.skip_ws();
@@ -301,10 +290,7 @@ impl<'a> Value<'a> {
                 self.pos += 1;
                 return Some(());
             }
-            let name = self.ident_at(self.pos)?;
-            if !is_custom_ident(&name, excluded) {
-                return None;
-            }
+            is_custom_ident(&self.ident_at(self.pos)?, excluded).then_some(())?;
             self.pos += 1;
         }
     }
@@ -321,12 +307,9 @@ impl<'a> Value<'a> {
             token.kind,
             TokenKind::Dimension { .. } | TokenKind::Percentage(_) | TokenKind::Number { .. }
         );
-        if !function && !numeric {
-            return None;
-        }
+        (function || numeric).then_some(())?;
         let raw = if function {
-            let (_name, raw, _inner) = self.take_function()?;
-            raw
+            self.take_function()?.1
         } else {
             let raw = self.text(token);
             self.pos += 1;
@@ -341,14 +324,12 @@ impl<'a> Value<'a> {
         ctx: &EvalContext,
         limits: &StyleLimits,
     ) -> Option<GridTrackBreadth> {
-        if self.eat_keyword("auto") {
-            return Some(GridTrackBreadth::Auto);
-        }
-        if self.eat_keyword("min-content") {
-            return Some(GridTrackBreadth::MinContent);
-        }
-        if self.eat_keyword("max-content") {
-            return Some(GridTrackBreadth::MaxContent);
+        if let Some(index) = self.eat_keyword_in(&["auto", "min-content", "max-content"]) {
+            return Some(match index {
+                0 => Auto,
+                1 => MinContent,
+                _ => MaxContent,
+            });
         }
         let token = self.token_at(self.pos)?;
         if let TokenKind::Dimension {
@@ -358,12 +339,10 @@ impl<'a> Value<'a> {
         } = token.kind
         {
             let unit = self.src.get(unit_start as usize..unit_end as usize)?;
-            if crate::ascii::eq_ci(unit, "fr") {
-                if !value.is_finite() || !value.is_sign_positive() {
-                    return None;
-                }
+            if eq_ci(unit, "fr") {
+                (value.is_finite() && value.is_sign_positive()).then_some(())?;
                 self.pos += 1;
-                return Some(GridTrackBreadth::Fr(value));
+                return Some(Fr(value));
             }
         }
         match self.take_length_component(ctx, limits)? {
@@ -376,21 +355,16 @@ impl<'a> Value<'a> {
 
     #[inline(never)]
     fn parse_track_size(&mut self, ctx: &EvalContext, limits: &StyleLimits) -> Option<TrackSize> {
-        self.skip_ws();
-        if let Some(name) = self.function_name_at(self.pos) {
-            if crate::ascii::eq_ci(&name, "minmax") {
-                let mut inner = self.take_function()?.2;
-                let min = inner.parse_breadth(ctx, limits)?;
-                (!matches!(min, GridTrackBreadth::Fr(_))).then_some(())?;
-                inner.expect_comma()?;
-                let max = inner.parse_breadth(ctx, limits)?;
-                return inner.done().then_some(TrackSize::MinMax(min, max));
-            }
-            if crate::ascii::eq_ci(&name, "fit-content") {
-                let mut inner = self.take_function()?.2;
-                let value = inner.take_length_component(ctx, limits)?;
-                return inner.done().then_some(TrackSize::FitContent(value));
-            }
+        if let Some(mut inner) = self.take_keyword_function("minmax") {
+            let min = inner.parse_breadth(ctx, limits)?;
+            (!matches!(min, Fr(_))).then_some(())?;
+            inner.expect_comma()?;
+            let max = inner.parse_breadth(ctx, limits)?;
+            return inner.done().then_some(TrackSize::MinMax(min, max));
+        }
+        if let Some(mut inner) = self.take_keyword_function("fit-content") {
+            let value = inner.take_length_component(ctx, limits)?;
+            return inner.done().then_some(TrackSize::FitContent(value));
         }
         self.parse_breadth(ctx, limits).map(TrackSize::Single)
     }
@@ -400,17 +374,8 @@ impl<'a> Value<'a> {
         ctx: &EvalContext,
         limits: &StyleLimits,
     ) -> Option<TrackRepeatCount> {
-        self.skip_ws();
-        if let Some(name) = self.ident_at(self.pos) {
-            let count = if crate::ascii::eq_ci(&name, "auto-fill") {
-                TrackRepeatCount::AutoFill
-            } else if crate::ascii::eq_ci(&name, "auto-fit") {
-                TrackRepeatCount::AutoFit
-            } else {
-                return None;
-            };
-            self.pos += 1;
-            return Some(count);
+        if let Some(index) = self.eat_keyword_in(&["auto-fill", "auto-fit"]) {
+            return Some([TrackRepeatCount::AutoFill, TrackRepeatCount::AutoFit][index]);
         }
         let (value, _plain) = self.parse_integer(ctx, limits, true)?;
         let count = u32::try_from(value).ok()?;
@@ -436,11 +401,9 @@ impl<'a> Value<'a> {
             TokenKind::Function => {
                 let (_name, raw, _inner) = self.take_function()?;
                 let number = eval_number(raw, ctx, limits)?;
-                let number = if at_least_one {
-                    number.max(1.0)
-                } else {
-                    number
-                };
+                let number = at_least_one
+                    .then_some(1.0)
+                    .map_or(number, |m| number.max(m));
                 let rounded = (number + 0.5).floor();
                 let fits = rounded >= f64::from(i32::MIN) && rounded <= f64::from(i32::MAX);
                 fits.then_some((rounded as i32, false))
@@ -466,41 +429,26 @@ fn is_custom_ident(name: &str, excluded: &[&str]) -> bool {
         "revert-layer",
         "default",
     ];
-    !WIDE
-        .iter()
-        .chain(excluded)
-        .any(|word| crate::ascii::eq_ci(name, word))
+    !WIDE.iter().chain(excluded).any(|word| eq_ci(name, word))
 }
 
 fn length_pct_from_resolved(value: ResolvedLengthPct, clamp: bool) -> Option<LengthPct> {
     let fix = |v: f32| if clamp { v.max(0.0) } else { v };
+    let length = |v: f32| (v.is_finite() && (clamp || v >= 0.0)).then_some(fix(v));
     match value {
-        ResolvedLengthPct::Px(px) => {
-            (px.is_finite() && (clamp || px >= 0.0)).then_some(LengthPct::Px(fix(px)))
-        }
-        ResolvedLengthPct::Pct(pct) => {
-            (pct.is_finite() && (clamp || pct >= 0.0)).then_some(LengthPct::Pct(fix(pct)))
-        }
+        ResolvedLengthPct::Px(px) => length(px).map(LengthPct::Px),
+        ResolvedLengthPct::Pct(pct) => length(pct).map(LengthPct::Pct),
         ResolvedLengthPct::Calc { px, pct } => {
             (px.is_finite() && pct.is_finite()).then_some(LengthPct::Calc { px, pct })
         }
     }
 }
 
-fn is_fixed_breadth(breadth: &GridTrackBreadth) -> bool {
-    matches!(
-        breadth,
-        GridTrackBreadth::Px(_) | GridTrackBreadth::Pct(_) | GridTrackBreadth::Calc(..)
-    )
-}
-
 fn track_size_is_fixed(size: &TrackSize) -> bool {
+    let fixed = |b: &GridTrackBreadth| matches!(b, Px(_) | Pct(_) | Calc(..));
     match size {
-        TrackSize::Single(breadth) => is_fixed_breadth(breadth),
-        TrackSize::MinMax(min, max) => {
-            is_fixed_breadth(min)
-                || (!matches!(min, GridTrackBreadth::Fr(_)) && is_fixed_breadth(max))
-        }
+        TrackSize::Single(breadth) => fixed(breadth),
+        TrackSize::MinMax(min, max) => fixed(min) || (!matches!(min, Fr(_)) && fixed(max)),
         TrackSize::FitContent(_) => false,
     }
 }
@@ -512,9 +460,8 @@ fn parse_repeat_inner(
     limits: &StyleLimits,
 ) -> Option<(TrackRepeatCount, Vec<TrackSize>, RepeatKind)> {
     let count = inner.parse_repeat_count(ctx, limits)?;
-    if matches!(count, TrackRepeatCount::Count(n) if usize::from(n) > MAX_GRID_TRACKS) {
-        return None;
-    }
+    (!matches!(count, TrackRepeatCount::Count(n) if usize::from(n) > MAX_GRID_TRACKS))
+        .then_some(())?;
     inner.expect_comma()?;
     let mut tracks: Vec<TrackSize> = Vec::with_capacity(4);
     let mut intrinsic = false;
@@ -523,19 +470,13 @@ fn parse_repeat_inner(
         let save = inner.pos;
         let Some(size) = inner.parse_track_size(ctx, limits) else {
             inner.pos = save;
-            if tracks.is_empty() {
-                return None;
-            }
             break;
         };
         intrinsic |= !track_size_is_fixed(&size);
         tracks.push(size);
     }
-    inner.done().then_some(())?;
-    let auto = matches!(
-        count,
-        TrackRepeatCount::AutoFill | TrackRepeatCount::AutoFit
-    );
+    (!tracks.is_empty() && inner.done()).then_some(())?;
+    let auto = !matches!(count, TrackRepeatCount::Count(_));
     let kind = match (auto, intrinsic) {
         (true, true) => return None,
         (true, false) => RepeatKind::Auto,
@@ -582,19 +523,15 @@ fn parse_track_items(
         let save = value.pos;
         let Some(size) = value.parse_track_size(ctx, limits) else {
             value.pos = save;
-            if items.is_empty() {
-                return None;
-            }
             break;
         };
-        if !track_size_is_fixed(&size) {
-            (!auto_repeat).then_some(())?;
-            not_fixed = true;
-        }
+        let fixed = track_size_is_fixed(&size);
+        (fixed || !auto_repeat).then_some(())?;
+        not_fixed |= !fixed;
         add_tracks(&mut total_tracks, 1)?;
         items.push(TrackListItem::Track(size));
     }
-    value.done().then_some(GridTrackList::Tracks(items))
+    (!items.is_empty() && value.done()).then_some(GridTrackList::Tracks(items))
 }
 
 #[inline(never)]
@@ -612,14 +549,13 @@ fn parse_subgrid_names(
             break;
         };
         let count = inner.parse_repeat_count(ctx, limits)?;
-        match count {
-            TrackRepeatCount::AutoFit => return None,
-            TrackRepeatCount::AutoFill if auto_fill => return None,
-            TrackRepeatCount::AutoFill => auto_fill = true,
-            TrackRepeatCount::Count(_) => {}
-        }
+        let auto_fill_now = matches!(count, TrackRepeatCount::AutoFill);
+        let ok = !matches!(count, TrackRepeatCount::AutoFit) && !(auto_fill && auto_fill_now);
+        ok.then_some(())?;
+        auto_fill |= auto_fill_now;
         inner.expect_comma()?;
-        inner.peek_lbracket().then_some(())?;
+        inner.skip_ws();
+        matches!(inner.kind_at(inner.pos), Some(TokenKind::LBracket)).then_some(())?;
         while inner.skip_line_names()? {}
         inner.done().then_some(())?;
     }
@@ -663,7 +599,7 @@ pub fn parse_implicit_tracks(
         while !value.done() {
             tracks.push(value.parse_track_size(ctx, limits)?);
         }
-        if tracks.as_slice() == [TrackSize::Single(GridTrackBreadth::Auto)] {
+        if tracks.as_slice() == [TrackSize::Single(Auto)] {
             return Some(Vec::new());
         }
         (!tracks.is_empty()).then_some(tracks)
@@ -692,42 +628,29 @@ fn parse_grid_line_value<'a>(
         }
         let save = value.pos;
         if let Some(parsed) = value.parse_integer(ctx, limits, false) {
-            if val_before_span || number.is_some() || (parsed.1 && parsed.0 == 0) {
-                return None;
-            }
+            let bad = val_before_span || number.is_some() || (parsed.1 && parsed.0 == 0);
+            (!bad).then_some(())?;
             number = Some(parsed);
             continue;
         }
         value.pos = save;
         value.skip_ws();
-        if let Some(ident) = value.ident_at(value.pos) {
-            if val_before_span || name.is_some() || !is_custom_ident(&ident, &["auto"]) {
-                return None;
-            }
-            name = Some(ident);
-            value.pos += 1;
-            continue;
-        }
-        break;
+        let Some(ident) = value.ident_at(value.pos) else {
+            break;
+        };
+        let bad = val_before_span || name.is_some() || !is_custom_ident(&ident, &["auto"]);
+        (!bad).then_some(())?;
+        name = Some(ident);
+        value.pos += 1;
     }
-    if (number.is_none() && name.is_none()) || !value.done() {
-        return None;
-    }
+    (number.is_some() || name.is_some()).then_some(())?;
+    value.done().then_some(())?;
     let name = name.map(Cow::into_owned);
-    let Some((num, plain)) = number else {
-        if !is_span {
-            return Some(GridLine::Named(name?, None));
-        }
-        return Some(match name {
-            Some(name) => GridLine::SpanNamed(1, name),
-            None => GridLine::Span(1),
-        });
-    };
     if is_span {
-        let count = if plain {
-            (num >= 1).then_some(num)?
-        } else {
-            num.max(1)
+        let count = match number {
+            None => 1,
+            Some((num, true)) => (num >= 1).then_some(num)?,
+            Some((num, _)) => num.max(1),
         };
         let count = u16::try_from(count).ok()?;
         return Some(match name {
@@ -735,16 +658,13 @@ fn parse_grid_line_value<'a>(
             None => GridLine::Span(count),
         });
     }
-    if num == 0 {
-        return Some(match name {
-            Some(name) => GridLine::Named(name, None),
-            None => GridLine::Auto,
-        });
+    match (number, name) {
+        (None, Some(name)) | (Some((0, _)), Some(name)) => Some(GridLine::Named(name, None)),
+        (Some((0, _)), None) => Some(GridLine::Auto),
+        (Some((num, _)), Some(name)) => Some(GridLine::Named(name, Some(num))),
+        (Some((num, _)), None) => Some(GridLine::Number(num)),
+        (None, None) => None,
     }
-    Some(match name {
-        Some(name) => GridLine::Named(name, Some(num)),
-        None => GridLine::Number(num),
-    })
 }
 
 /// Parse one `<grid-line>` with the given evaluation context.
@@ -755,14 +675,11 @@ pub fn parse_grid_line_with(
     ctx: &EvalContext,
     limits: &StyleLimits,
 ) -> Option<GridLine> {
-    let small = StyleLimits {
-        max_tokens: limits.max_tokens.min(256),
-        ..*limits
-    };
+    let mut small = *limits;
+    small.max_tokens = limits.max_tokens.min(256);
     with_tokens(input, &small, |tokens, truncated| {
         (!truncated).then_some(())?;
-        let mut value = Value::new(input, tokens);
-        parse_grid_line_value(&mut value, ctx, &small)
+        parse_grid_line_value(&mut Value::new(input, tokens), ctx, &small)
     })
 }
 
@@ -815,9 +732,8 @@ fn next_area_cell<'a>(rest: &mut &'a str) -> AreaCell<'a> {
         *rest = "";
         return AreaCell::Invalid;
     }
-    let end = text
-        .find(|c: char| !is_area_name_code_point(c))
-        .unwrap_or(text.len());
+    let end = text.find(|c: char| !is_area_name_code_point(c));
+    let end = end.unwrap_or(text.len());
     *rest = text.get(end..).unwrap_or("");
     AreaCell::Cell(text.get(..end))
 }
@@ -848,36 +764,31 @@ fn build_areas(rows: &[String]) -> Option<Vec<GridTemplateArea>> {
             };
             if let Some(index) = current {
                 let area = areas.get(index)?;
-                let same = area.name == name;
-                let started = area.row_start == row_start;
-                let end = area.col_end;
-                if same && started {
+                if area.name == name && area.row_start == row_start {
                     areas.get_mut(index)?.col_end = column.checked_add(1)?;
-                }
-                if same {
                     continue;
                 }
-                (end == column).then_some(())?;
+                if area.name == name {
+                    continue;
+                }
+                (area.col_end == column).then_some(())?;
             }
-            let index = match indices.get(name) {
-                Some(&index) => {
-                    let area = areas.get_mut(index)?;
-                    (area.col_start == column && area.row_end == row_start).then_some(())?;
-                    area.row_end = row_end;
-                    index
-                }
-                None => {
-                    let owned = name.to_owned();
-                    indices.insert(owned.clone(), areas.len());
-                    areas.push(GridTemplateArea {
-                        name: owned,
-                        row_start,
-                        row_end,
-                        col_start: column,
-                        col_end: column.checked_add(1)?,
-                    });
-                    areas.len() - 1
-                }
+            let index = if let Some(&index) = indices.get(name) {
+                let area = areas.get_mut(index)?;
+                (area.col_start == column && area.row_end == row_start).then_some(())?;
+                area.row_end = row_end;
+                index
+            } else {
+                let owned = name.to_owned();
+                indices.insert(owned.clone(), areas.len());
+                areas.push(GridTemplateArea {
+                    name: owned,
+                    row_start,
+                    row_end,
+                    col_start: column,
+                    col_end: column.checked_add(1)?,
+                });
+                areas.len() - 1
             };
             current = Some(index);
         }
@@ -885,11 +796,9 @@ fn build_areas(rows: &[String]) -> Option<Vec<GridTemplateArea>> {
         if let Some(index) = current {
             (areas.get(index)?.col_end == column.checked_add(1)?).then_some(())?;
         }
-        if row_index == 0 {
-            width = usize::from(column);
-        } else {
-            (width == usize::from(column)).then_some(())?;
-        }
+        let count = usize::from(column);
+        width = if row_index == 0 { count } else { width };
+        (row_index == 0 || width == count).then_some(())?;
     }
     Some(areas)
 }
@@ -909,20 +818,15 @@ pub fn parse_grid_template_areas(input: &str) -> Option<Vec<GridTemplateArea>> {
         }
         let mut rows: Vec<String> = Vec::new();
         while !value.done() {
-            value.skip_ws();
             let token = value.token_at(value.pos)?;
             value.pos += 1;
-            if !matches!(token.kind, TokenKind::String) {
-                return None;
-            }
+            matches!(token.kind, TokenKind::String).then_some(())?;
             let raw = value.text(token);
             let quote = *raw.as_bytes().first()?;
-            (raw.len() >= 2 && raw.as_bytes().last() == Some(&quote)).then_some(())?;
-            let inner = raw.get(1..raw.len() - 1)?;
+            let inner = raw.strip_prefix(quote as char)?;
+            let inner = inner.strip_suffix(quote as char)?;
             rows.push(unescape_css(inner).into_owned());
-            if rows.len() >= usize::from(u16::MAX) {
-                return None;
-            }
+            (rows.len() < usize::from(u16::MAX)).then_some(())?;
         }
         (!rows.is_empty()).then_some(())?;
         build_areas(&rows)
