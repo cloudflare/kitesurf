@@ -369,6 +369,24 @@ fn store_f32_chunk(dst: &mut [f32; 4], src: [f32; 4], additive: bool, force: boo
     *dst = out;
 }
 
+/// Splits the two rows of a full quad out of the `Rgba32F` plane as four disjoint
+/// pixel chunks, so the fast path needs no per-pixel bounds checks or panic paths.
+#[inline(always)]
+fn quad_pixels(pixels: &mut [[f32; 4]], top: usize, bot: usize) -> Option<[&mut [f32; 4]; 4]> {
+    let quad = pixels.get_mut(top..bot + 2)?;
+    let (upper, lower) = quad.split_first_chunk_mut::<2>()?;
+    let [p0, p1] = upper;
+    let [p2, p3] = lower.last_chunk_mut::<2>()?;
+    Some([p0, p1, p2, p3])
+}
+
+/// Splits the two depth rows of a full quad the same way `quad_pixels` does.
+#[inline(always)]
+fn quad_depth(buf: &mut [f32], top: usize, bot: usize) -> Option<[&mut [f32; 2]; 2]> {
+    let quad = buf.get_mut(top..bot + 2)?;
+    let (upper, lower) = quad.split_first_chunk_mut::<2>()?;
+    Some([upper, lower.last_chunk_mut::<2>()?])
+}
 /// Stores one `Rgba32F` pixel directly, adding the destination for additive blends.
 #[inline(always)]
 pub(super) fn store_f32_pixel(
@@ -494,75 +512,55 @@ impl<'a> Raster<'a> {
                 && top < bot
                 && bot + 1 < pixels.len()
             {
-                let [c0, c1, c2, c3] = Lane4::transpose4([sr, sg, sb, sa]);
-                if ADDITIVE {
-                    let mut a = c0
-                        .add(Lane4::from_f32s(
-                            pixels[top][0],
-                            pixels[top][1],
-                            pixels[top][2],
-                            pixels[top][3],
-                        ))
-                        .to_f32s();
-                    let mut b = c1
-                        .add(Lane4::from_f32s(
-                            pixels[top + 1][0],
-                            pixels[top + 1][1],
-                            pixels[top + 1][2],
-                            pixels[top + 1][3],
-                        ))
-                        .to_f32s();
-                    let mut c = c2
-                        .add(Lane4::from_f32s(
-                            pixels[bot][0],
-                            pixels[bot][1],
-                            pixels[bot][2],
-                            pixels[bot][3],
-                        ))
-                        .to_f32s();
-                    let mut d = c3
-                        .add(Lane4::from_f32s(
-                            pixels[bot + 1][0],
-                            pixels[bot + 1][1],
-                            pixels[bot + 1][2],
-                            pixels[bot + 1][3],
-                        ))
-                        .to_f32s();
-                    if force {
-                        a[3] = 1.0;
-                        b[3] = 1.0;
-                        c[3] = 1.0;
-                        d[3] = 1.0;
+                if let Some([p0, p1, p2, p3]) = quad_pixels(pixels, top, bot) {
+                    let [c0, c1, c2, c3] = Lane4::transpose4([sr, sg, sb, sa]);
+                    if ADDITIVE {
+                        let mut a = c0
+                            .add(Lane4::from_f32s(p0[0], p0[1], p0[2], p0[3]))
+                            .to_f32s();
+                        let mut b = c1
+                            .add(Lane4::from_f32s(p1[0], p1[1], p1[2], p1[3]))
+                            .to_f32s();
+                        let mut c = c2
+                            .add(Lane4::from_f32s(p2[0], p2[1], p2[2], p2[3]))
+                            .to_f32s();
+                        let mut d = c3
+                            .add(Lane4::from_f32s(p3[0], p3[1], p3[2], p3[3]))
+                            .to_f32s();
+                        if force {
+                            a[3] = 1.0;
+                            b[3] = 1.0;
+                            c[3] = 1.0;
+                            d[3] = 1.0;
+                        }
+                        *p0 = a;
+                        *p1 = b;
+                        *p2 = c;
+                        *p3 = d;
+                    } else {
+                        let mut v0 = c0.to_f32s();
+                        let mut v1 = c1.to_f32s();
+                        let mut v2 = c2.to_f32s();
+                        let mut v3 = c3.to_f32s();
+                        if force {
+                            v0[3] = 1.0;
+                            v1[3] = 1.0;
+                            v2[3] = 1.0;
+                            v3[3] = 1.0;
+                        }
+                        *p0 = v0;
+                        *p1 = v1;
+                        *p2 = v2;
+                        *p3 = v3;
                     }
-                    pixels[top] = a;
-                    pixels[top + 1] = b;
-                    pixels[bot] = c;
-                    pixels[bot + 1] = d;
-                } else {
-                    let mut p0 = c0.to_f32s();
-                    let mut p1 = c1.to_f32s();
-                    let mut p2 = c2.to_f32s();
-                    let mut p3 = c3.to_f32s();
-                    if force {
-                        p0[3] = 1.0;
-                        p1[3] = 1.0;
-                        p2[3] = 1.0;
-                        p3[3] = 1.0;
+                    if let Some(buf) = depth_px.as_deref_mut() {
+                        if let Some([dt, db]) = quad_depth(buf, top, bot) {
+                            *dt = [zs[0], zs[1]];
+                            *db = [zs[2], zs[3]];
+                        }
                     }
-                    pixels[top] = p0;
-                    pixels[top + 1] = p1;
-                    pixels[bot] = p2;
-                    pixels[bot + 1] = p3;
+                    continue;
                 }
-                if let Some(buf) = depth_px.as_deref_mut() {
-                    if bot + 1 < buf.len() {
-                        buf[top] = zs[0];
-                        buf[top + 1] = zs[1];
-                        buf[bot] = zs[2];
-                        buf[bot + 1] = zs[3];
-                    }
-                }
-                continue;
             }
             for (li, z) in zs.iter().enumerate() {
                 if qm & (1 << li) == 0 {

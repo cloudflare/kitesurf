@@ -104,6 +104,12 @@ pub(super) enum FastLevel<'a> {
     Packed(PackedLevel<'a>),
 }
 
+impl core::fmt::Debug for FastLevel<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("FastLevel").field(&self.kind()).finish()
+    }
+}
+
 impl FastLevel<'_> {
     /// Which gather this level uses, for the 16-wide entry points.
     #[inline(always)]
@@ -881,9 +887,9 @@ pub(super) fn sample_depth_nearest_clamp_4quads<const FLIP_Y: bool>(
     qm: u8,
     out: &mut [Lane16; 4],
 ) {
-    // Callers slice to `count > 0`; proving non-empty drops the per-tap bounds check.
-    assert!(!depth.is_empty());
-    let last = depth.len() - 1;
+    let Some(last) = depth.len().checked_sub(1) else {
+        return;
+    };
     if qm == 0xF {
         let one = Lane4::splat_f32(1.0);
         let xa = ClampNearestAxis::new(w_max);

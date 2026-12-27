@@ -14,6 +14,7 @@ use crate::texture::{
     FilterMode, MipFilterMode, MipLevel, SamplerState, TexFormat, TexelData, Texture,
     TextureTarget, WrapMode,
 };
+use std::cell::RefCell;
 use std::rc::Rc;
 
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
@@ -1196,6 +1197,50 @@ fn duplicate_row(plane: &mut PlaneMut<'_>, y: usize, x0: usize, count_px: usize)
     }
 }
 
+/// Reusable per-thread scratch buffers for the separable executor.
+#[derive(Default)]
+struct SeparableScratch {
+    cache_keys: Vec<i32>,
+    cache_data: Vec<Lane4>,
+    row_scratch: Vec<Lane4>,
+    out_row: Vec<Lane4>,
+    terms: Vec<(i32, Lane4)>,
+    slots: Vec<usize>,
+    h_row0: Vec<Lane4>,
+    h_buf: Vec<Lane4>,
+}
+
+thread_local! {
+    static SEP_SCRATCH: RefCell<SeparableScratch> = RefCell::new(SeparableScratch::default());
+}
+
+/// Element capacity a scratch vector keeps between passes; larger buffers are freed.
+const SEP_SCRATCH_KEEP_ELEMS: usize = 1 << 18;
+
+/// Frees a scratch buffer that grew past `SEP_SCRATCH_KEEP_ELEMS` elements.
+fn shrink_sep_vec<T>(values: &mut Vec<T>) {
+    if values.capacity() > SEP_SCRATCH_KEEP_ELEMS {
+        *values = Vec::new();
+    }
+}
+
+/// Runs `f` against the thread-local scratch, or private vectors when it is unavailable.
+fn with_sep_scratch<R>(mut f: impl FnMut(&mut SeparableScratch) -> R) -> R {
+    let done = SEP_SCRATCH.try_with(|cell| {
+        let mut scratch = cell.try_borrow_mut().ok()?;
+        let value = f(&mut scratch);
+        shrink_sep_vec(&mut scratch.cache_data);
+        shrink_sep_vec(&mut scratch.row_scratch);
+        shrink_sep_vec(&mut scratch.out_row);
+        shrink_sep_vec(&mut scratch.h_row0);
+        shrink_sep_vec(&mut scratch.h_buf);
+        Some(value)
+    });
+    done.ok()
+        .flatten()
+        .unwrap_or_else(|| f(&mut SeparableScratch::default()))
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn run_horizontal(
@@ -1213,6 +1258,7 @@ fn run_horizontal(
     vrs: bool,
     flip_v: bool,
     plane: &mut PlaneMut<'_>,
+    scratch: &mut SeparableScratch,
 ) -> bool {
     let w = src_w;
     let h = src_h;
@@ -1221,7 +1267,9 @@ fn run_horizontal(
     if n_samples == 0 {
         return false;
     }
-    let mut row0 = vec![Lane4::zero(); w];
+    let (row0, terms) = (&mut scratch.h_row0, &mut scratch.terms);
+    let buf = &mut scratch.h_buf;
+    row0.resize(w, Lane4::zero());
     let mut row1: Vec<Lane4> = Vec::new();
     let x_s0 = if vrs {
         x0 as f32 + 1.0
@@ -1247,7 +1295,6 @@ fn run_horizontal(
     }
     let integer_step = (step_texels - step_texels.round()).abs() <= 1e-4;
     let mut dense: Vec<Lane4> = Vec::new();
-    let mut terms: Vec<(i32, Lane4)> = Vec::with_capacity(taps.len() * 2);
     let mut step_i = 0i32;
     let mut padded_origin = 0i32;
     let mut plen = 0usize;
@@ -1261,10 +1308,10 @@ fn run_horizontal(
         }
         let base0 = fl0 as i32;
         let frac = cx0 - fl0;
-        if add_weighted_taps(taps, frac, linear, &mut terms).is_none() {
+        if add_weighted_taps(taps, frac, linear, terms).is_none() {
             return false;
         }
-        let Some((dm, kw)) = dense_from_terms(&terms) else {
+        let Some((dm, kw)) = dense_from_terms(terms) else {
             return false;
         };
         let dmin = dm;
@@ -1291,7 +1338,7 @@ fn run_horizontal(
             0
         };
     }
-    let mut buf = vec![Lane4::zero(); plen + guard + n_samples];
+    buf.resize(plen + guard + n_samples, Lane4::zero());
     let (padded_full, samples) = buf.split_at_mut(plen + guard);
     let padded = &mut padded_full[..plen];
     let row_step = if vrs { 2 } else { 1 };
@@ -1321,7 +1368,7 @@ fn run_horizontal(
         let fy = cy - fy_floor;
         let iy = fy_floor as i32;
         let r0 = iy.clamp(0, h as i32 - 1) as usize;
-        unpack_row(pixels, r0, w, &mut row0);
+        unpack_row(pixels, r0, w, row0);
         let r1 = (iy + 1).clamp(0, h as i32 - 1) as usize;
         if linear && fy != 0.0 && r1 != r0 {
             if row1.len() != w {
@@ -1444,6 +1491,7 @@ fn run_vertical(
     vrs: bool,
     flip_v: bool,
     plane: &mut PlaneMut<'_>,
+    scratch: &mut SeparableScratch,
 ) -> bool {
     let w = src_w;
     let h = src_h;
@@ -1452,6 +1500,9 @@ fn run_vertical(
     if n_samples == 0 {
         return false;
     }
+    let (cache_keys, cache_data) = (&mut scratch.cache_keys, &mut scratch.cache_data);
+    let (row_scratch, out_row) = (&mut scratch.row_scratch, &mut scratch.out_row);
+    let (terms, slots) = (&mut scratch.terms, &mut scratch.slots);
     let mut cols: Vec<(usize, usize, f32)> = Vec::with_capacity(n_samples);
     let wm1 = w as i32 - 1;
     let mut identity_x = n_samples == w;
@@ -1498,16 +1549,15 @@ fn run_vertical(
     // Pad power-of-256 row strides by 1 Lane4 (16 B) to break 4 KiB page-offset aliasing
     // across the 4-tap vertical gather streams.
     let row_stride = n_samples + usize::from(n_samples.is_multiple_of(256));
-    let mut cache_keys = vec![i32::MIN; cap];
-    let mut cache_data = vec![Lane4::zero(); cap * row_stride];
-    let mut row_scratch = if identity_x {
-        Vec::new()
-    } else {
-        vec![Lane4::zero(); w]
-    };
-    let mut out_row = vec![Lane4::zero(); n_samples];
-    let mut terms: Vec<(i32, Lane4)> = Vec::with_capacity(taps.len() * 2);
-    let mut slots: Vec<usize> = Vec::with_capacity(taps.len() * 2);
+    // Accumulate in 128-pixel strips so one strip's taps stay resident in L1D.
+    const STRIP: usize = 128;
+    cache_keys.clear();
+    cache_keys.resize(cap, i32::MIN);
+    cache_data.resize(cap * row_stride, Lane4::zero());
+    if !identity_x {
+        row_scratch.resize(w, Lane4::zero());
+    }
+    out_row.resize(n_samples, Lane4::zero());
     let row_step = if vrs { 2 } else { 1 };
     for py in (y0..y1).step_by(row_step) {
         let sy = if vrs {
@@ -1533,11 +1583,11 @@ fn run_vertical(
         let fl = cy.floor();
         let base_y = fl as i32;
         let frac = cy - fl;
-        if add_weighted_taps(taps, frac, linear, &mut terms).is_none() {
+        if add_weighted_taps(taps, frac, linear, terms).is_none() {
             return false;
         }
         slots.clear();
-        for &(d, _) in &terms {
+        for &(d, _) in terms.iter() {
             let row_i = (base_y + d).clamp(0, h as i32 - 1);
             let slot = (row_i as usize) % cap;
             if cache_keys[slot] != row_i {
@@ -1546,7 +1596,7 @@ fn run_vertical(
                 if identity_x {
                     unpack_row(pixels, r, w, dst);
                 } else {
-                    unpack_row(pixels, r, w, &mut row_scratch);
+                    unpack_row(pixels, r, w, row_scratch);
                     if linear {
                         for (d, &(c0, c1, f)) in dst.iter_mut().zip(&cols) {
                             let a = row_scratch[c0];
@@ -1568,40 +1618,43 @@ fn run_vertical(
         } else {
             let s0 = slots[0] * row_stride;
             let w0 = terms[0].1;
-            for (acc, &px) in out_row.iter_mut().zip(&cache_data[s0..s0 + n_samples]) {
-                *acc = px.mul(w0);
-            }
-            let mut ti = 1usize;
-            while ti + 4 <= terms.len() {
-                let wa = terms[ti].1;
-                let wb = terms[ti + 1].1;
-                let wc = terms[ti + 2].1;
-                let wd = terms[ti + 3].1;
-                let sa = slots[ti] * row_stride;
-                let sb = slots[ti + 1] * row_stride;
-                let sc = slots[ti + 2] * row_stride;
-                let sd = slots[ti + 3] * row_stride;
-                let pa = &cache_data[sa..sa + n_samples];
-                let pb = &cache_data[sb..sb + n_samples];
-                let pc = &cache_data[sc..sc + n_samples];
-                let pd = &cache_data[sd..sd + n_samples];
-                for ((((out, &a), &b), &c), &d) in
-                    out_row.iter_mut().zip(pa).zip(pb).zip(pc).zip(pd)
-                {
-                    *out = d.mul_add(wd, c.mul_add(wc, b.mul_add(wb, a.mul_add(wa, *out))));
+            for xs in (0..n_samples).step_by(STRIP) {
+                let xe = (xs + STRIP).min(n_samples);
+                let len = xe - xs;
+                let out_s = &mut out_row[xs..xe];
+                for (acc, &px) in out_s.iter_mut().zip(&cache_data[s0 + xs..s0 + xe]) {
+                    *acc = px.mul(w0);
                 }
-                ti += 4;
-            }
-            while ti < terms.len() {
-                let wk = terms[ti].1;
-                let sk = slots[ti] * row_stride;
-                for (acc, &px) in out_row.iter_mut().zip(&cache_data[sk..sk + n_samples]) {
-                    *acc = px.mul_add(wk, *acc);
+                let mut ti = 1usize;
+                while ti + 4 <= terms.len() {
+                    let g = &terms[ti..ti + 4];
+                    let (wa, wb, wc, wd) = (g[0].1, g[1].1, g[2].1, g[3].1);
+                    let sa = slots[ti] * row_stride + xs;
+                    let sb = slots[ti + 1] * row_stride + xs;
+                    let sc = slots[ti + 2] * row_stride + xs;
+                    let sd = slots[ti + 3] * row_stride + xs;
+                    let pa = &cache_data[sa..sa + len];
+                    let pb = &cache_data[sb..sb + len];
+                    let pc = &cache_data[sc..sc + len];
+                    let pd = &cache_data[sd..sd + len];
+                    for ((((out, &a), &b), &c), &d) in
+                        out_s.iter_mut().zip(pa).zip(pb).zip(pc).zip(pd)
+                    {
+                        *out = d.mul_add(wd, c.mul_add(wc, b.mul_add(wb, a.mul_add(wa, *out))));
+                    }
+                    ti += 4;
                 }
-                ti += 1;
+                while ti < terms.len() {
+                    let wk = terms[ti].1;
+                    let sk = slots[ti] * row_stride + xs;
+                    for (acc, &px) in out_s.iter_mut().zip(&cache_data[sk..sk + len]) {
+                        *acc = px.mul_add(wk, *acc);
+                    }
+                    ti += 1;
+                }
             }
         }
-        write_row(plane, py, x0, &out_row, vrs, out);
+        write_row(plane, py, x0, out_row, vrs, out);
         if vrs {
             duplicate_row(plane, py, x0, x1 - x0);
         }
@@ -1705,7 +1758,7 @@ fn run_plan(
         _ => return false,
     };
     let out = RowOut::new(plan, state.force_opaque_alpha);
-    let ok = {
+    let ok = with_sep_scratch(|scratch| {
         let taps = &taps[..count];
         if horizontal {
             run_horizontal(
@@ -1723,6 +1776,7 @@ fn run_plan(
                 vrs,
                 flip_v,
                 &mut plane,
+                scratch,
             )
         } else {
             run_vertical(
@@ -1740,9 +1794,10 @@ fn run_plan(
                 vrs,
                 flip_v,
                 &mut plane,
+                scratch,
             )
         }
-    };
+    });
     if ok {
         target.mark_color0_dirty(Rect {
             x: clip.x,

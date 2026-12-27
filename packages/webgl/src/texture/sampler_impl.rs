@@ -244,6 +244,7 @@ impl TextureSampler for BoundSamplers<'_> {
         BoundSamplers::has_vrs_incompatible_sampler(self)
     }
 
+    #[inline(always)]
     fn sample_2d_16(
         &self,
         sampler: u8,
