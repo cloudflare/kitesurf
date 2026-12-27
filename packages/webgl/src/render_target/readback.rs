@@ -139,30 +139,16 @@ impl RenderTarget {
         let Some(Some(plane)) = self.colors.get(attachment) else {
             return out;
         };
-        let tw = i64::from(self.width);
-        let th = i64::from(self.height);
-        let row_stride = self.width as usize;
-        // Clamp the column range once; out-of-range columns stay zero in `out`.
-        let x0 = i64::from(gl_x).max(0);
-        let x1 = (i64::from(gl_x) + i64::from(w)).min(tw);
-        let copy_w = (x1 - x0).max(0) as usize;
-        if copy_w == 0 {
-            return out;
-        }
-        let dst_x = (x0 - i64::from(gl_x)) as usize;
-        for row in 0..h as usize {
-            let gl_row = i64::from(gl_y) + row as i64;
-            let ty = th - 1 - gl_row;
-            if !(0..th).contains(&ty) {
-                continue;
+        let row_stride = self.width as usize * 4;
+        let dims = (i64::from(self.width), i64::from(self.height));
+        let mut copy = |src_at: usize, out_at: usize, bytes: usize| {
+            if let Some(dst) = out.get_mut(out_at..out_at + bytes) {
+                // `copy_row` indexes the plane by texel, so undo the 4-per-texel stride.
+                copy_row(plane, src_at / 4, dst);
             }
-            let src_start = ty as usize * row_stride + x0 as usize;
-            let out_start = row * stride + dst_x * 4;
-            let Some(dst) = out.get_mut(out_start..out_start + copy_w * 4) else {
-                continue;
-            };
-            copy_row(plane, src_start, dst);
-        }
+        };
+        let rect = (gl_x, gl_y, w as u32, h as u32);
+        walk_rows(dims, rect, (row_stride, stride), 0, &mut copy);
         out
     }
 
@@ -426,6 +412,37 @@ fn align_up_u64(value: u64, align: u64) -> u64 {
     }
 }
 
+/// Walks the visible rows of a bottom-up GL readback. `plane` is the top-down plane size in
+/// texels, `rect` the `(x, y, w, h)` GL rectangle, `strides` the source and destination row
+/// strides, and `dst_base` the destination offset of GL row 0. `row` gets each row's source
+/// and destination offset plus its length, all counted in 4-per-texel units (RGBA elements).
+fn walk_rows(
+    plane: (i64, i64),
+    rect: (i32, i32, u32, u32),
+    strides: (usize, usize),
+    dst_base: usize,
+    mut row: impl FnMut(usize, usize, usize),
+) {
+    let (plane_w, plane_h) = plane;
+    let (x, y, w, h) = rect;
+    let x0 = i64::from(x).max(0);
+    let copy_w = ((i64::from(x) + i64::from(w)).min(plane_w) - x0).max(0) as usize;
+    let first = (-i64::from(y)).max(0);
+    let rows = ((plane_h - i64::from(y)).min(i64::from(h)) - first).max(0) as usize;
+    if copy_w == 0 || rows == 0 {
+        return;
+    }
+    let (src_stride, dst_stride) = strides;
+    let mut src_at = (plane_h - 1 - i64::from(y) - first) as usize * src_stride + x0 as usize * 4;
+    let mut dst_at = dst_base + first as usize * dst_stride + (x0 - i64::from(x)) as usize * 4;
+    for _ in 0..rows {
+        row(src_at, dst_at, copy_w * 4);
+        // Top-down rows run opposite to GL rows, so the source row walks backwards.
+        src_at = src_at.wrapping_sub(src_stride);
+        dst_at += dst_stride;
+    }
+}
+
 /// Builds a tightly packed in-bounds RGBA8 readback without pre-zeroing, or `None` if not tight.
 #[allow(clippy::too_many_arguments)]
 fn read_rgba8_tight(
@@ -457,12 +474,18 @@ fn read_rgba8_tight(
     }
     let src_stride = plane_w as usize * 4;
     let mut out = Vec::with_capacity(total);
-    for row in 0..h as usize {
-        let ty = plane_h - 1 - (i64::from(y) + row as i64);
-        let start = ty as usize * src_stride + x as usize * 4;
-        let src_row = src.get(start..start + row_bytes)?;
-        out.extend_from_slice(src_row);
-    }
+    let mut copy = |src_at: usize, _, bytes: usize| {
+        if let Some(src_row) = src.get(src_at..src_at + bytes) {
+            out.extend_from_slice(src_row);
+        }
+    };
+    walk_rows(
+        (plane_w, plane_h),
+        (x, y, w, h),
+        (src_stride, row_bytes),
+        0,
+        &mut copy,
+    );
     (out.len() == total).then_some(out)
 }
 
@@ -481,37 +504,23 @@ fn copy_rgba8_read_rows(
     pack_skip_rows: usize,
     stride: usize,
 ) {
-    let x0 = i64::from(x).max(0);
-    let x1 = (i64::from(x) + i64::from(w)).min(plane_w);
-    let copy_w = (x1 - x0).max(0) as usize;
-    if copy_w == 0 || plane_w <= 0 || plane_h <= 0 {
-        return;
-    }
-    // Valid GL rows are those whose top-down row lands in `0..plane_h`.
-    let row_start = (-i64::from(y)).max(0);
-    let row_end = (plane_h - i64::from(y)).min(i64::from(h));
-    if row_start >= row_end {
-        return;
-    }
-    let row_start = row_start as usize;
-    let rows = row_end as usize - row_start;
-    let dst_x = (x0 - i64::from(x)) as usize;
-    let copy_bytes = copy_w * 4;
-    let src_stride = plane_w as usize * 4;
-    let ty_idx = (plane_h - 1 - (i64::from(y) + row_start as i64)) as usize;
-    let mut src_start = ty_idx * src_stride + x0 as usize * 4;
-    let mut dst_start = (pack_skip_rows + row_start) * stride + (pack_skip_pixels + dst_x) * 4;
-    for _ in 0..rows {
+    let dst_base = pack_skip_rows * stride + pack_skip_pixels * 4;
+    let strides = (plane_w as usize * 4, stride);
+    let mut copy = |src_at: usize, dst_at: usize, bytes: usize| {
         if let (Some(src_row), Some(dst_row)) = (
-            src.get(src_start..src_start + copy_bytes),
-            out.get_mut(dst_start..dst_start + copy_bytes),
+            src.get(src_at..src_at + bytes),
+            out.get_mut(dst_at..dst_at + bytes),
         ) {
             dst_row.copy_from_slice(src_row);
         }
-        // Top-down rows run opposite to GL rows, so the source row walks backwards.
-        src_start = src_start.wrapping_sub(src_stride);
-        dst_start += stride;
-    }
+    };
+    walk_rows(
+        (plane_w, plane_h),
+        (x, y, w, h),
+        strides,
+        dst_base,
+        &mut copy,
+    );
 }
 
 /// Writes one texel of `channels` components into `slot` in the requested read type.
