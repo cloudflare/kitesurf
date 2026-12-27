@@ -614,6 +614,7 @@ pub fn proxy_has(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, atom: 
     crate::vm::fast_proxy_has(vm, host, id, atom)
         .unwrap_or_else(|| proxy_has_slow(vm, host, id, atom))
 }
+#[optimize(size)]
 #[cold]
 #[inline(never)]
 fn proxy_has_slow(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId, atom: Atom) -> R<bool> {
@@ -643,6 +644,7 @@ pub fn proxy_delete_property(
     crate::vm::fast_proxy_delete(vm, host, id, atom)
         .unwrap_or_else(|| proxy_delete_property_slow(vm, host, id, atom))
 }
+#[optimize(size)]
 #[cold]
 #[inline(never)]
 fn proxy_delete_property_slow(
@@ -670,6 +672,7 @@ fn proxy_delete_property_slow(
     })
 }
 /// Implements the `Proxy` `[[GetPrototypeOf]]` internal method and its trap.
+#[optimize(size)]
 pub fn proxy_get_prototype_of(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -702,6 +705,7 @@ pub fn proxy_get_prototype_of(
     })
 }
 /// Implements the `Proxy` `[[SetPrototypeOf]]` internal method and its trap.
+#[optimize(size)]
 pub fn proxy_set_prototype_of(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -732,6 +736,7 @@ pub fn proxy_set_prototype_of(
     })
 }
 /// Implements the `Proxy` `[[IsExtensible]]` internal method and its trap.
+#[optimize(size)]
 pub fn proxy_is_extensible(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: ObjectId) -> R<bool> {
     with_roots(vm, |vm| {
         vm.root_temp(Value::from_object(id));
@@ -758,6 +763,7 @@ pub fn proxy_is_extensible(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, id: Object
     })
 }
 /// Implements the `Proxy` `[[PreventExtensions]]` internal method and its trap.
+#[optimize(size)]
 pub fn proxy_prevent_extensions(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

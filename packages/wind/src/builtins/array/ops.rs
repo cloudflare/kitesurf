@@ -245,6 +245,7 @@ struct SplicePlan<'a> {
     species_target: Option<Value>,
 }
 
+#[optimize(size)]
 fn splice_delete_count(vm: &mut Vm, host: Host<'_>, args: &[Value], len: u64, at: u64) -> R<u64> {
     let remaining = len - at;
     if args.is_empty() {
@@ -269,6 +270,7 @@ fn splice_delete_count(vm: &mut Vm, host: Host<'_>, args: &[Value], len: u64, at
     Ok(capped as u64)
 }
 
+#[optimize(size)]
 fn splice_generic(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -329,6 +331,7 @@ fn splice_generic(
     }
 }
 
+#[optimize(size)]
 fn require_comparator(vm: &Vm, comparator: Value) -> R<()> {
     if comparator.is_undefined() || is_callable(vm, comparator) {
         return Ok(());

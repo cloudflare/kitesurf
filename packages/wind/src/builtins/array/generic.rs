@@ -748,6 +748,7 @@ pub(super) fn create_data_property_or_throw(
 
 /// Computes `ArraySpeciesCreate(original, len)` and constructs the result, rooting a
 /// custom one. `None` means the caller builds a plain Array.
+#[optimize(size)]
 pub(super) fn species_create(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -808,6 +809,7 @@ pub(super) fn array_concat_is_default(vm: &mut Vm) -> bool {
 
 /// Computes the species and concat integrity bits for `vm.array_iteration` on epoch miss.
 /// Returns the intrinsic `Array` constructor when found so the caller keeps it watched.
+#[optimize(size)]
 pub(crate) fn check_array_protocol_flags(
     vm: &Vm,
     array_proto: ObjectId,
@@ -856,6 +858,7 @@ pub(crate) fn makes_plain_arrays(vm: &mut Vm, original: Value) -> bool {
 }
 
 /// Defines sequential own data properties starting at `start`, skipping holes.
+#[optimize(size)]
 pub(super) fn define_values(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -872,6 +875,7 @@ pub(super) fn define_values(
     Ok(())
 }
 
+#[optimize(size)]
 pub(super) fn array_from_args(vm: &mut Vm, args: &[Value], proto: Option<ObjectId>) -> R<Value> {
     if args.is_empty() {
         return array_with_len_proto(vm, 0, proto);

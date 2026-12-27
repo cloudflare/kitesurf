@@ -157,6 +157,7 @@ impl TextBuilder {
         }
     }
 
+    #[optimize(size)]
     pub(crate) fn push_text(&mut self, text: Text<'_>) {
         if self.buf_len != UTF16_SENTINEL && matches!(text, Text::Utf16(_) | Text::Wide(_)) {
             self.widen_to_utf16(text.len());
@@ -179,6 +180,7 @@ impl TextBuilder {
 
     #[cold]
     #[inline(never)]
+    #[optimize(size)]
     fn widen_to_utf16(&mut self, extra: usize) {
         let tail = if self.buf_len == UTF16_SENTINEL {
             0
@@ -217,6 +219,7 @@ impl TextBuilder {
     }
 
     #[inline(never)]
+    #[optimize(size)]
     fn push_byte_flush(&mut self, byte: u8) {
         match &mut self.units {
             Units::Latin1(out) => {
@@ -247,6 +250,7 @@ impl TextBuilder {
     }
 
     #[inline(never)]
+    #[optimize(size)]
     fn push_latin1_flush(&mut self, bytes: &[u8]) {
         let Units::Latin1(out) = &mut self.units else {
             if let Units::Utf16(out) = &mut self.units {
@@ -300,6 +304,7 @@ impl TextBuilder {
     }
 
     #[inline(never)]
+    #[optimize(size)]
     fn push_ascii_flush(&mut self, bytes: &[u8]) {
         let Units::Latin1(out) = &mut self.units else {
             if let Units::Utf16(out) = &mut self.units {
@@ -329,6 +334,7 @@ impl TextBuilder {
         self.buf_len = rest.len() as u8;
     }
 
+    #[optimize(size)]
     pub(crate) fn push_string(&mut self, strings: &StringArena, id: StringId) {
         if let Some(data) = strings.get(id)
             && let Some(bytes) = data.ascii_bytes()
@@ -349,6 +355,7 @@ impl TextBuilder {
         }
     }
 
+    #[optimize(size)]
     pub(crate) fn push_range(&mut self, strings: &StringArena, id: StringId, from: u32, len: u32) {
         match strings.text(id) {
             Some(text) => self.push_text(text.part(from, len)),
@@ -358,6 +365,7 @@ impl TextBuilder {
 
     /// Appends the result of `ToString` when that neither runs code of the page nor throws.
     /// Holes, objects, symbols and BigInts return false and write nothing.
+    #[optimize(size)]
     pub(crate) fn push_primitive(&mut self, strings: &StringArena, value: Value) -> bool {
         if let Some(id) = value.as_string() {
             self.push_string(strings, id);
@@ -366,6 +374,7 @@ impl TextBuilder {
         chunks::with_primitive_text(value, |text| self.push_ascii(text)).is_some()
     }
 
+    #[optimize(size)]
     pub(crate) fn truncate(&mut self, len: usize) {
         match &mut self.units {
             Units::Latin1(bytes) => {
@@ -387,6 +396,7 @@ impl TextBuilder {
     }
 
     /// Like `finish`, but copies the result into the arena and returns the emptied buffer.
+    #[optimize(size)]
     pub(crate) fn finish_pooled(mut self, strings: &mut StringArena) -> (StringId, Vec<u8>) {
         let prev = core::mem::replace(&mut self.units, Units::Latin1(Vec::new()));
         let mut out = match prev {
@@ -427,6 +437,7 @@ impl TextBuilder {
         (id, out)
     }
 
+    #[optimize(size)]
     pub(crate) fn finish(mut self, strings: &mut StringArena) -> StringId {
         let mut out = match self.units {
             Units::Latin1(out) => out,

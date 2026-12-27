@@ -290,6 +290,7 @@ pub(crate) fn is_array_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: V
     host.host_is_array(vm, header.host_handle())
 }
 
+#[optimize(size)]
 fn proxy_target(vm: &Vm, value: Value) -> R<Option<ObjectId>> {
     let Some(mut id) = value.as_object() else {
         return Ok(None);
@@ -395,6 +396,7 @@ fn length_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<V
     get_property(vm, host, target, Atom::LENGTH)
 }
 
+#[optimize(size)]
 fn dict_array_length(vm: &Vm, id: ObjectId) -> u64 {
     let header = vm.heap.header(id);
     let mut length = u64::from(array_len(vm, id));
@@ -556,6 +558,7 @@ pub(super) fn get_at(
 }
 
 /// Truncates a relative index argument to an integer, with `default` for `undefined`.
+#[optimize(size)]
 fn integer_index(vm: &mut Vm, host: Host<'_>, value: Value, default: i64) -> R<i64> {
     if value.is_undefined() {
         return Ok(default);
@@ -854,6 +857,7 @@ pub(super) fn array_reverse(
     })
 }
 
+#[optimize(size)]
 fn array_fill(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let this = to_object(vm, host, this)?;
     with_roots(vm, |vm| {

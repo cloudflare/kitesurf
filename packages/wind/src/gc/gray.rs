@@ -37,6 +37,7 @@ impl GrayGraphSnapshot {
 
 impl Heap {
     /// Exports strong edges from `external_roots` that no heap root already marks.
+    #[optimize(size)]
     pub fn export_gray_graph(&self, external_roots: &[ObjectId]) -> GrayGraphSnapshot {
         let mut strong = BitSet::with_len(self.cells.len());
         let mut roots: Vec<Value> = self.roots.values().to_vec();
@@ -73,6 +74,7 @@ impl Heap {
     }
 }
 
+#[optimize(size)]
 fn mark_gray_roots(
     heap: &Heap,
     marks: &mut BitSet,
@@ -114,6 +116,7 @@ fn mark_gray_roots(
 
 /// Marks the values of a strong map whose key is strong, or whose key is not an object.
 /// A key that is not an object is treated as strong while the map is strong, which is safe.
+#[optimize(size)]
 fn mark_strong_entries(
     heap: &Heap,
     header: &ObjHeader,
@@ -152,6 +155,7 @@ struct GrayBuilder {
 }
 
 impl GrayBuilder {
+    #[optimize(size)]
     fn new() -> Self {
         Self {
             index: HashMap::with_hasher(FxBuildHasher),
@@ -164,6 +168,7 @@ impl GrayBuilder {
         }
     }
 
+    #[optimize(size)]
     fn intern(&mut self, id: ObjectId) -> usize {
         if let Some(&existing) = self.index.get(&id.raw()) {
             return existing;
@@ -178,6 +183,7 @@ impl GrayBuilder {
     }
 
     /// Queues the entries of strong maps whose key is not known yet.
+    #[optimize(size)]
     fn seed_strong_maps(&mut self, heap: &Heap, strong: &BitSet, maps: &[ObjectId]) {
         for &map in maps {
             let header = heap.header(map);
@@ -203,6 +209,7 @@ impl GrayBuilder {
         }
     }
 
+    #[optimize(size)]
     fn wait_or_edge(
         &mut self,
         heap: &Heap,
@@ -229,6 +236,7 @@ impl GrayBuilder {
     }
 
     /// Adds the ephemeron edges of a gray map, holding entries whose object key is not known.
+    #[optimize(size)]
     fn add_map_entries(&mut self, heap: &Heap, strong: &BitSet, node: usize, header: &ObjHeader) {
         let map = self.nodes[node];
         let raw = payload_index(header);
@@ -268,6 +276,7 @@ impl GrayBuilder {
     }
 
     /// Adds edges for entries that waited for this key to become gray.
+    #[optimize(size)]
     fn wake_pending(&mut self, heap: &Heap, strong: &BitSet, node: usize) {
         let key = self.nodes[node];
         let Some(entries) = self.pending.remove(&key.raw()) else {
@@ -285,6 +294,7 @@ impl GrayBuilder {
         }
     }
 
+    #[optimize(size)]
     fn drain(&mut self, heap: &Heap, strong: &BitSet, ephemerons: bool) {
         while let Some(node) = self.stack.pop() {
             let id = self.nodes[node];
@@ -314,6 +324,7 @@ impl GrayBuilder {
         }
     }
 
+    #[optimize(size)]
     fn finish(mut self) -> GrayGraphSnapshot {
         for edges in &mut self.edges {
             crate::cold_sort::cold_sort_indices(edges, &mut |left, right| left.cmp(&right));

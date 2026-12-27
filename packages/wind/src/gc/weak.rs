@@ -21,6 +21,7 @@ pub(super) fn take_ephemeron_visits() -> usize {
 
 /// Marks everything that can be reached, including the values of weak maps whose keys can. Each
 /// map is read once, because the values of keys that turn up later wait in `Work::waiting`.
+#[optimize(size)]
 pub(super) fn mark_all(heap: &mut Heap, work: &mut Work) {
     #[cfg(test)]
     if work.maps_read == 0 {
@@ -34,6 +35,7 @@ pub(super) fn mark_all(heap: &mut Heap, work: &mut Work) {
     }
 }
 
+#[optimize(size)]
 fn read_map(heap: &Heap, work: &mut Work, raw: u32) {
     let Some(data) = heap.weak_maps.get_raw(raw) else {
         return;
@@ -55,6 +57,7 @@ fn read_map(heap: &Heap, work: &mut Work, raw: u32) {
 
 /// Removes what died before its ids can be used again.
 /// Nothing may be marked after this.
+#[optimize(size)]
 pub(super) fn forget_dead(heap: &mut Heap, work: &Work) {
     let mut key_strings = core::mem::take(&mut heap.key_strings);
     for slot in &mut key_strings {
@@ -99,6 +102,7 @@ pub(super) fn forget_dead(heap: &mut Heap, work: &Work) {
     }
 }
 
+#[optimize(size)]
 fn expire_targets(heap: &mut Heap, registry: ObjectId) {
     let raw = payload_index(&heap.header(registry));
     let Some(mut data) = heap.finalization_registries.revise(raw, core::mem::take) else {

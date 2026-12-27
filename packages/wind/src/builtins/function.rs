@@ -316,6 +316,7 @@ fn coerce_this_argument(
 }
 
 /// Text for `Function.prototype.call`/`apply` or `Reflect.apply` on a non-callable value.
+#[optimize(size)]
 pub(crate) fn non_callable_message(vm: &Vm, method: &str, value: Value) -> String {
     let text = super::describe::value_text(vm, value);
     let parts = [
@@ -501,6 +502,7 @@ fn closed_cell(vm: &mut Vm, value: Value) -> UpvalId {
     vm.heap.alloc_upvalue(UpvalueCell::closed(value))
 }
 
+#[optimize(size)]
 fn bound_template_parts(vm: &Vm) -> Option<(ChunkId, UpvalId, UpvalId, UpvalId)> {
     let template = vm.intrinsics.bound_template?;
     let header = vm.heap.header(template);
@@ -702,6 +704,7 @@ fn bind_plain_many(
 
 /// Reads a plain property that a function has itself, which is where `length` and `name` are
 /// unless a page has deleted them.
+#[optimize(size)]
 fn own_function_value(vm: &Vm, target: Value, atom: Atom) -> Option<Value> {
     let id = target.as_object()?;
     if !matches!(
@@ -714,6 +717,7 @@ fn own_function_value(vm: &Vm, target: Value, atom: Atom) -> Option<Value> {
     (!entry.flags.is_accessor()).then_some(entry.value)
 }
 
+#[optimize(size)]
 fn target_length(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<f64> {
     let atom = Atom::LENGTH;
     let convert = crate::builtins::number_ops::to_integer_or_infinity;
@@ -744,6 +748,7 @@ fn target_name(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, target: Value) -> R<St
 
 /// Whether `length` and `name` of a function still follow from its code. A function is often
 /// bound right after it was created, and then neither it nor the result needs any.
+#[optimize(size)]
 fn has_initial_meta(vm: &Vm, target: Value) -> bool {
     let Some(id) = target.as_object() else {
         return false;
@@ -773,6 +778,7 @@ pub(crate) fn bound_name(vm: &mut Vm, name: StringId) -> Value {
 
 /// Binds a native function of ours to `bound_this`. The result has no name and is no constructor.
 #[cfg(feature = "intl")]
+#[optimize(size)]
 pub(crate) fn bind_native(vm: &mut Vm, target: Value, bound_this: Value, length: u32) -> R<Value> {
     let proto = vm.intrinsics.function_proto;
     with_roots(vm, |vm| {

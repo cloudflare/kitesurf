@@ -48,6 +48,7 @@ fn symbol_property(vm: &mut Vm, host: Host<'_>, target: Value, symbol: SymbolId)
     crate::vm::get_property(vm, host, target, key)
 }
 
+#[optimize(size)]
 fn regexp_create(vm: &mut Vm, host: Host<'_>, pattern: Value, flags: Value) -> R<Value> {
     let ctor = vm
         .intrinsics
@@ -99,6 +100,7 @@ enum SymbolOp {
     MatchAll,
 }
 
+#[optimize(size)]
 fn symbol_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], op: SymbolOp) -> R<Value> {
     let fast_match = matches!(op, SymbolOp::Match);
     let (symbol, create_flags, global_check, missing) = match op {
@@ -153,6 +155,7 @@ fn s_match(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value>
     symbol_call(vm, host, this, args, SymbolOp::Match)
 }
 
+#[optimize(size)]
 fn s_search(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let receiver = require_coercible(this)?;
     let regexp = arg(args, 0);
@@ -193,6 +196,7 @@ fn to_index(vm: &mut Vm, host: Host<'_>, value: Value) -> R<u32> {
     Ok(to_num(vm, host, value)?.max(0.0).min(f64::from(u32::MAX)) as u32)
 }
 
+#[optimize(size)]
 fn s_iter(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     let receiver = require_coercible(this)?;
     let input = to_str(vm, host, receiver)?;
@@ -223,6 +227,7 @@ fn s_iter(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     })
 }
 
+#[optimize(size)]
 fn s_iter_next(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Value> {
     let Some(id) = this.as_object() else {
         return Err(err(ErrorKind::TypeError, "bad iterator receiver"));
@@ -249,6 +254,7 @@ fn s_iter_next(vm: &mut Vm, host: Host<'_>, this: Value, _a: &[Value]) -> R<Valu
     })
 }
 
+#[optimize(size)]
 fn require_global_flags(vm: &mut Vm, host: Host<'_>, regexp: Value, message: &str) -> R<()> {
     let flags_atom = vm.atoms.intern("flags");
     let flags = crate::vm::get_property(vm, host, regexp, flags_atom)?;
@@ -268,6 +274,7 @@ fn require_global_flags(vm: &mut Vm, host: Host<'_>, regexp: Value, message: &st
     Ok(())
 }
 
+#[optimize(size)]
 fn do_replace(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], all: bool) -> R<Value> {
     let receiver = require_coercible(this)?;
     let search = arg(args, 0);
@@ -354,6 +361,7 @@ fn single_byte_sep(
 
 /// Builds a dense string array directly, skipping `elements_from_owned`'s numeric scan.
 /// Caller must allocate before creating unrooted strings so `gc_zeal` sees only live roots.
+#[optimize(size)]
 fn make_string_array(vm: &mut Vm, id: crate::value::ObjectId, parts: Vec<Value>) -> Value {
     if parts.is_empty() {
         return Value::from_object(id);
@@ -370,6 +378,7 @@ fn make_string_array(vm: &mut Vm, id: crate::value::ObjectId, parts: Vec<Value>)
     Value::from_object(id)
 }
 
+#[optimize(size)]
 #[inline(never)]
 fn finish_single_string_array(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> Value {
     let share = mark_split_seen(vm, input, sep, lim);
@@ -567,6 +576,7 @@ pub(crate) fn split_shortcut_window(vm: &mut Vm, window: usize, argc: u8) -> Val
 /// Serves uncached single-byte ASCII splits directly from the call shortcut.
 /// Ropes, UTF-16 inputs, and multi-byte or non-ASCII separators return `Value::EMPTY`.
 #[inline(never)]
+#[optimize(size)]
 fn split_shortcut_miss(vm: &mut Vm, input: StringId, sep: StringId, lim: u32) -> Value {
     if sep.is_gc_managed() || sep.0 == 0 {
         return Value::EMPTY;

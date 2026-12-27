@@ -42,6 +42,7 @@ struct Combination {
 
 /// The list starts as boxed values and keeps that form, because an unfilled place has to be
 /// told apart from every value that an element can have.
+#[optimize(size)]
 fn new_list(vm: &mut Vm) -> ObjectId {
     let id = fresh_object(
         vm,
@@ -58,6 +59,7 @@ fn new_list(vm: &mut Vm) -> ObjectId {
     id
 }
 
+#[optimize(size)]
 fn new_list_with_len(vm: &mut Vm, len: usize) -> ObjectId {
     let id = fresh_object(
         vm,
@@ -85,6 +87,7 @@ fn append(vm: &mut Vm, list: ObjectId, value: Value) -> u32 {
     index
 }
 
+#[optimize(size)]
 fn settled_entry(vm: &mut Vm, value: Value, fulfilled: bool) -> Value {
     let (status, key) = if fulfilled {
         ("fulfilled", Atom::VALUE)
@@ -359,6 +362,7 @@ fn finish_combinator_done(
 
 /// Adds a place for the result of the next element.
 /// From here on the combinator waits for one more.
+#[optimize(size)]
 fn add_place(vm: &mut Vm, combinator: ObjectId) -> u32 {
     let Some(NativeSlots::Combinator {
         values, remaining, ..

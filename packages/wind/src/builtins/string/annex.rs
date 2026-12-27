@@ -20,6 +20,7 @@ enum Wrap {
     Attr(fn(&[u16], &[u16]) -> Vec<u16>),
 }
 
+#[optimize(size)]
 fn wrap_html(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], wrap: Wrap) -> R<Value> {
     match wrap {
         Wrap::Simple(wrap) => {
@@ -37,6 +38,7 @@ fn wrap_html(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], wrap: Wra
     }
 }
 
+#[optimize(size)]
 fn html_wrapper(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value], magic: u16) -> R<Value> {
     let wrap = match magic {
         1 => Wrap::Simple(ab::big),

@@ -273,6 +273,7 @@ fn array_for_each(
 // helpers below are not inlined, so that what they need does not stay on the stack.
 
 /// Creates the result object when the array has a species constructor of its own.
+#[optimize(size)]
 #[inline(never)]
 fn species_target(
     vm: &mut Vm,
@@ -283,6 +284,7 @@ fn species_target(
     species_create(vm, host, source, len)
 }
 
+#[optimize(size)]
 #[inline(never)]
 fn empty_results(len: u64) -> R<Vec<Value>> {
     let too_long = || err(ErrorKind::RangeError, "Invalid array length");
@@ -534,6 +536,7 @@ struct FlatFrame {
 
 /// Appends the elements of a plain hole-free dense array of exactly `len` elements and charges
 /// the element accesses the generic path would. Returns false for anything else.
+#[optimize(size)]
 fn extend_dense(vm: &mut Vm, value: Value, len: u64, out: &mut Vec<Value>) -> R<bool> {
     let Some(kind) = dense_concat_kind(vm, value, len) else {
         return Ok(false);
@@ -694,6 +697,7 @@ fn array_join(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
     ops::join_to_value(vm, host, this, separator)
 }
 
+#[optimize(size)]
 fn is_concat_spreadable(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, item: Value) -> R<bool> {
     if !item.is_object() {
         return Ok(false);
@@ -791,6 +795,7 @@ fn concat_item_into(
     Ok(())
 }
 
+#[optimize(size)]
 fn dense_concat_kind(vm: &Vm, item: Value, len: u64) -> Option<&ElementsKind> {
     let id = item.as_object()?;
     let header = vm.heap.header(id);
