@@ -128,8 +128,6 @@ impl Rasterizer {
             #[cfg(test)]
             color_rows_loaded: 0,
             #[cfg(test)]
-            solid_path_tiles: 0,
-            #[cfg(test)]
             discard_full_quads: 0,
             #[cfg(test)]
             raster_passes: 0,
@@ -517,7 +515,6 @@ impl Rasterizer {
         {
             self.store_rows_written = 0;
             self.color_rows_loaded = 0;
-            self.solid_path_tiles = 0;
             self.discard_full_quads = 0;
             self.direct_affine_quads = 0;
             self.f32_fast_flushes = 0;
@@ -869,7 +866,6 @@ impl Rasterizer {
         {
             self.store_rows_written = raster.store_rows_written;
             self.color_rows_loaded = raster.color_rows_loaded;
-            self.solid_path_tiles = raster.solid_path_tiles;
             self.discard_full_quads = raster.discard_full_quads;
             self.rgba8_target_flushes = raster.rgba8_target_flushes;
             self.read_only_zless_quads = raster.read_only_zless_quads;

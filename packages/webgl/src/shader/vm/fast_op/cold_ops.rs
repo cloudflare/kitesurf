@@ -6,9 +6,8 @@ use super::super::{
     activate, exec_slow_op, mask_from_nonzero, st, st_set, Ctx, FastRegs, LaneMasks, Outs, RegFile,
     FAST_REG_CAP,
 };
-use super::chains::{
-    exec_abs_fast, exec_fract_fast, exec_mul_mul_add_exit_vec_bin2, exec_sub_mul_masked_add_chain,
-    pop_mask, push_mask,
+use super::core_ops::{
+    exec_abs_fast, exec_fract_fast, exec_mul_mul_add_exit_vec_bin2, pop_mask, push_mask,
 };
 use super::math_ops::{
     cmp_mask_byte, exec_arg_dot3_quads_fast, exec_mul_add_unary_mul_fract_other_fast,
@@ -32,14 +31,7 @@ pub(super) fn exec_rare_fast(
     sp: usize,
     all_alive: bool,
     all_active: bool,
-    fast_ops: &[FastOp],
-    pc: usize,
 ) -> u64 {
-    if op.tag() == Tag::SubMulMaskedAddChain {
-        let op2 = fast_ops.get(pc + 1).copied().unwrap_or(op);
-        let op3 = fast_ops.get(pc + 2).copied().unwrap_or(op);
-        return exec_sub_mul_masked_add_chain(regs, masks, op, op2, op3, sp, all_alive);
-    }
     let mut regs = FastRegs(regs);
     let mut sp = sp;
     let mut all_active = all_active;

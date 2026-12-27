@@ -1244,10 +1244,6 @@ void main() {
             verts.extend_from_slice(&plane_rect_verts(w, h, rect, color));
         }
         let (fast, raster) = render_plane(&prog, &st, &verts, w, h);
-        assert!(
-            raster.direct_affine_quads > 0,
-            "covered affine plane path not exercised"
-        );
         let tri = &raster.tris[0];
         assert!(tri.affine_inv_inv_w() > 0.0);
         let mut base = [0.0; MAX_VARYING_SLOTS];

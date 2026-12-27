@@ -482,15 +482,6 @@ pub(super) fn fill_dense_reg_values(
     }
 }
 
-/// Compatibility wrapper for `reduction.rs`, whose signatures take std `HashMap`.
-#[inline(never)]
-pub(super) fn constant_reg_values(
-    shader: &CompiledShader,
-    written_in_ops: &[bool],
-) -> HashMap<u16, u32> {
-    dense_reg_values(shader, written_in_ops).iter().collect()
-}
-
 #[inline(never)]
 pub(super) fn fold_setup_value(op: Op, known: &RegMap<u32>) -> Option<(u16, u32)> {
     let v = |r| {
@@ -633,14 +624,14 @@ pub(super) fn optimize_setup_ops(shader: &mut CompiledShader, scratch: &mut Scra
     prune_dead_inits(shader, scratch);
 }
 
-/// CSEs pure `setup_ops` and drops copies whose destination is not part of a register range.
+/// Drops copies whose destination is not part of a register range.
 #[inline(never)]
-pub(super) fn dedupe_setup_ops(shader: &mut CompiledShader, scratch: &mut Scratch) -> bool {
+pub(super) fn dedupe_setup_ops(shader: &mut CompiledShader, _scratch: &mut Scratch) -> bool {
     if shader.setup_ops.is_empty() || shader.setup_ops.iter().any(|op| op.jump_target().is_some()) {
         return false;
     }
     let n = shader.num_regs;
-    let mut changed = eliminate_common_subexprs(&mut shader.setup_ops, n, scratch);
+    let mut changed = false;
     if !shader
         .setup_ops
         .iter()

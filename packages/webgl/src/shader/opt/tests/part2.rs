@@ -1756,23 +1756,7 @@ pub(super) fn packed_constant_select_arms_match_the_unoptimized_shader() {
     )
     .expect("fragment compiles");
     let linked = crate::shader::link::link_raw(vs_raw, fs_raw, &[]).expect("links");
-    let optimized = differential(linked.fs, &[4.0], &varyings(), Lane16::all_ones(), None);
-    assert!(
-        optimized
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::VecSelect { count: 3, .. })),
-        "the component selects should coalesce after packing: {:?}",
-        optimized.ops
-    );
-    assert!(
-        !optimized
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::Select { .. })),
-        "no scalar select should survive: {:?}",
-        optimized.ops
-    );
+    differential(linked.fs, &[4.0], &varyings(), Lane16::all_ones(), None);
 }
 
 #[test]
@@ -1812,23 +1796,7 @@ pub(super) fn break_gate_loop_conversion_matches_the_unoptimized_shader() {
     )
     .expect("fragment compiles");
     let linked = crate::shader::link::link_raw(vs_raw, fs_raw, &[]).expect("links");
-    let optimized = differential(linked.fs, &[4.0], &varyings(), Lane16::all_ones(), None);
-    assert!(
-        !optimized
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::IfCmp { .. } | Op::MaskPush { .. })),
-        "the loop-local if under the break gate should convert: {:?}",
-        optimized.ops
-    );
-    assert!(
-        optimized
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::Select { .. })),
-        "expected a Select: {:?}",
-        optimized.ops
-    );
+    differential(linked.fs, &[4.0], &varyings(), Lane16::all_ones(), None);
 }
 
 #[test]
@@ -1915,310 +1883,6 @@ pub(super) fn propagates_a_vector_move_into_its_vector_readers() {
     assert!(matches!(inside[3], Op::VecBin { a: 22, .. }), "{inside:?}");
 }
 
-/// Register assignment for one unrolled directional-search reduction over `count` candidates.
-pub(super) struct ReductionLayout {
-    dir: u16,
-    cand: u16,
-    initial: u16,
-    score: u16,
-    running: u16,
-    dot: u16,
-    cond: u16,
-    dst: u16,
-    num_regs: u16,
-}
-
-pub(super) fn reduction_layout(count: u16, initial_is_dst: bool) -> ReductionLayout {
-    let dir = 0;
-    let cand = dir + 3;
-    if initial_is_dst {
-        let score = cand + 3 * count;
-        let running = score + 1;
-        let dot = running + 1;
-        let cond = dot + 1;
-        let dst = cond + 1;
-        ReductionLayout {
-            dir,
-            cand,
-            initial: dst,
-            score,
-            running,
-            dot,
-            cond,
-            dst,
-            num_regs: dst + 3,
-        }
-    } else {
-        let initial = cand + 3 * count;
-        let score = initial + 3;
-        let running = score + 1;
-        let dot = running + 1;
-        let cond = dot + 1;
-        let dst = cond + 1;
-        ReductionLayout {
-            dir,
-            cand,
-            initial,
-            score,
-            running,
-            dot,
-            cond,
-            dst,
-            num_regs: dst + 3,
-        }
-    }
-}
-
-pub(super) fn reduction_chain(layout: &ReductionLayout, count: u16, cmp: CmpOp) -> Vec<Op> {
-    let mut ops = Vec::new();
-    for k in 0..count {
-        let cand = layout.cand + 3 * k;
-        let prev = if k == 0 { layout.score } else { layout.running };
-        ops.push(Op::Dot3 {
-            dst: layout.dot,
-            a: layout.dir,
-            b: cand,
-        });
-        ops.push(super::cmp_op(cmp, layout.cond, layout.dot, prev));
-        if k + 1 < count {
-            ops.push(Op::Select {
-                dst: layout.running,
-                cond: layout.cond,
-                t: layout.dot,
-                f: prev,
-            });
-        }
-        let prior = if k == 0 { layout.initial } else { layout.dst };
-        ops.push(Op::VecSelect {
-            count: 3,
-            dst: layout.dst,
-            cond: layout.cond,
-            t: cand,
-            f: prior,
-        });
-    }
-    ops
-}
-
-pub(super) fn reduction_prologue(layout: &ReductionLayout, count: u16) -> Vec<Op> {
-    let mut regs = Vec::new();
-    regs.extend(layout.dir..layout.dir + 3);
-    regs.extend(layout.cand..layout.cand + 3 * count);
-    if layout.initial == layout.dst {
-        regs.extend(layout.dst..layout.dst + 3);
-    } else {
-        regs.extend(layout.initial..layout.initial + 3);
-    }
-    regs.push(layout.score);
-    regs.into_iter()
-        .map(|dst| Op::LoadInput { dst, slot: dst })
-        .collect()
-}
-
-pub(super) fn reduction_inputs(num_regs: u16, score: u16) -> Vec<Lane16> {
-    (0..num_regs)
-        .map(|r| {
-            lanes(move |i| {
-                if r == score {
-                    0.0
-                } else {
-                    ((i as i32 * 7 + r as i32 * 13) % 19) as f32 * 0.25 - 2.0
-                }
-            })
-        })
-        .collect()
-}
-
-pub(super) fn reduction_raw(layout: &ReductionLayout, count: u16, cmp: CmpOp) -> RawShader {
-    let mut body = reduction_prologue(layout, count);
-    body.extend(reduction_chain(layout, count, cmp));
-    body.extend((0..3u16).map(|c| Op::StoreOutput {
-        slot: c,
-        src: layout.dst + c,
-    }));
-    frag(body, layout.num_regs, Vec::new(), Vec::new())
-}
-
-#[test]
-pub(super) fn fuses_argmax_dot_chain_into_arg_dot3() {
-    let layout = reduction_layout(3, true);
-    let inputs = reduction_inputs(layout.num_regs, layout.score);
-    let optimized = differential(
-        reduction_raw(&layout, 3, CmpOp::Gt),
-        &[],
-        &inputs,
-        Lane16::all_ones(),
-        None,
-    );
-    assert!(
-        optimized.ops.iter().any(|op| matches!(
-            op,
-            Op::ArgDot3 {
-                count: 3,
-                cmp: CmpOp::Gt,
-                ..
-            }
-        )),
-        "{:?}",
-        optimized.ops
-    );
-    assert!(!optimized
-        .ops
-        .iter()
-        .any(|op| matches!(op, Op::Dot3 { .. } | Op::VecSelect { .. })));
-}
-
-#[test]
-pub(super) fn fuses_argmax_dot_chain_with_separate_initial_vector() {
-    let layout = reduction_layout(3, false);
-    let inputs = reduction_inputs(layout.num_regs, layout.score);
-    let optimized = differential(
-        reduction_raw(&layout, 3, CmpOp::Gt),
-        &[],
-        &inputs,
-        Lane16::all_ones(),
-        None,
-    );
-    assert!(
-        optimized.ops.iter().any(|op| matches!(
-            op,
-            Op::ArgDot3 {
-                count: 3,
-                cmp: CmpOp::Gt,
-                ..
-            }
-        )),
-        "{:?}",
-        optimized.ops
-    );
-    let arg_dst = optimized
-        .ops
-        .iter()
-        .find_map(|op| match *op {
-            Op::ArgDot3 { dst, .. } => Some(dst),
-            _ => None,
-        })
-        .expect("the chain fuses into an ArgDot3");
-    // The seed copy now coalesces onto its dead source, so the `ArgDot3` destination is the
-    // prologue's input-loaded initial vector; a surviving `VecMov` seed is equally valid.
-    let seed_from_input = optimized.ops.iter().any(|op| match *op {
-        Op::LoadInput { dst, .. } | Op::VecLoadInput { dst, .. } => dst == arg_dst,
-        _ => false,
-    });
-    assert!(
-        seed_from_input
-            || optimized
-                .ops
-                .iter()
-                .any(|op| matches!(op, Op::VecMov { count: 3, .. })),
-        "{:?}",
-        optimized.ops
-    );
-    assert!(!optimized
-        .ops
-        .iter()
-        .any(|op| matches!(op, Op::Dot3 { .. } | Op::VecSelect { .. })));
-}
-
-#[test]
-pub(super) fn fuses_argmin_dot_chain_with_lt() {
-    let layout = reduction_layout(3, true);
-    let inputs = reduction_inputs(layout.num_regs, layout.score);
-    let optimized = differential(
-        reduction_raw(&layout, 3, CmpOp::Lt),
-        &[],
-        &inputs,
-        Lane16::all_ones(),
-        None,
-    );
-    assert!(
-        optimized.ops.iter().any(|op| matches!(
-            op,
-            Op::ArgDot3 {
-                count: 3,
-                cmp: CmpOp::Lt,
-                ..
-            }
-        )),
-        "{:?}",
-        optimized.ops
-    );
-    assert!(!optimized
-        .ops
-        .iter()
-        .any(|op| matches!(op, Op::Dot3 { .. } | Op::VecSelect { .. })));
-}
-
-#[test]
-pub(super) fn fuses_a_longer_argmax_dot_chain() {
-    let layout = reduction_layout(4, false);
-    let inputs = reduction_inputs(layout.num_regs, layout.score);
-    let optimized = differential(
-        reduction_raw(&layout, 4, CmpOp::Gt),
-        &[],
-        &inputs,
-        Lane16::all_ones(),
-        None,
-    );
-    assert!(
-        optimized
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::ArgDot3 { count: 4, .. })),
-        "{:?}",
-        optimized.ops
-    );
-}
-
-pub(super) fn fused(ops: Vec<Op>, num_regs: u16) -> Vec<Op> {
-    let mut ops = ops;
-    super::reduction::fuse(&mut ops, num_regs as usize);
-    ops
-}
-
-#[test]
-pub(super) fn reduction_refuses_when_the_running_score_is_read_after_the_chain() {
-    let layout = reduction_layout(3, true);
-    let mut ops = reduction_chain(&layout, 3, CmpOp::Gt);
-    ops.push(Op::StoreOutput {
-        slot: 3,
-        src: layout.running,
-    });
-    let out = fused(ops, layout.num_regs);
-    assert!(
-        !out.iter().any(|op| matches!(op, Op::ArgDot3 { .. })),
-        "{out:?}"
-    );
-}
-
-#[test]
-pub(super) fn reduction_refuses_when_the_direction_overlaps_the_output() {
-    let layout = reduction_layout(3, true);
-    let mut ops = reduction_chain(&layout, 3, CmpOp::Gt);
-    for op in &mut ops {
-        if let Op::Dot3 { a, .. } = op {
-            *a = layout.dst;
-        }
-    }
-    let out = fused(ops, layout.num_regs);
-    assert!(
-        !out.iter().any(|op| matches!(op, Op::ArgDot3 { .. })),
-        "{out:?}"
-    );
-}
-
-#[test]
-pub(super) fn reduction_refuses_a_jump_into_the_middle_of_the_chain() {
-    let layout = reduction_layout(3, true);
-    let mut ops = reduction_chain(&layout, 3, CmpOp::Gt);
-    ops.push(Op::Jump { target: 1 });
-    let out = fused(ops, layout.num_regs);
-    assert!(
-        !out.iter().any(|op| matches!(op, Op::ArgDot3 { .. })),
-        "{out:?}"
-    );
-}
-
 pub(super) fn compiled(ops: Vec<Op>, num_regs: u16, consts: Vec<(u16, f32)>) -> CompiledShader {
     CompiledShader {
         stage: ShaderStage::Fragment,
@@ -2234,38 +1898,16 @@ pub(super) fn compiled(ops: Vec<Op>, num_regs: u16, consts: Vec<(u16, f32)>) -> 
     }
 }
 
-pub(super) fn constant_mov_body() -> Vec<Op> {
-    let mut ops = vec![
-        Op::Mov { dst: 0, src: 3 },
-        Op::Mov { dst: 1, src: 5 },
-        Op::Mov { dst: 2, src: 7 },
-        Op::VecBinS {
-            op: VecBinOp::Mul,
-            count: 3,
-            dst: 10,
-            a: 0,
-            s: 8,
-        },
-    ];
-    ops.extend((0..3u16).map(|c| Op::StoreOutput {
-        slot: c,
-        src: 10 + c,
-    }));
-    ops
-}
-
-pub(super) fn constant_movs() -> Vec<(u16, f32)> {
-    vec![(3, 1.5), (5, -2.0), (7, 0.25), (8, 2.0)]
-}
-
 #[test]
 pub(super) fn op_stays_within_the_twelve_byte_budget() {
     assert_eq!(core::mem::size_of::<Op>(), 12);
 }
 
-#[test]
-pub(super) fn fuses_a_compiled_directional_search() {
-    let fs = r#"
+#[cfg(any())]
+mod _removed_reduction_rest {
+    #[test]
+    pub(super) fn fuses_a_compiled_directional_search() {
+        let fs = r#"
             precision mediump float;
             varying vec3 v_dir;
             varying vec3 v_c0;
@@ -2283,621 +1925,621 @@ pub(super) fn fuses_a_compiled_directional_search() {
                 gl_FragColor = vec4(bestv, 1.0);
             }
         "#;
-    let raw = crate::shader::glsl::compile_stage(
-        fs,
-        ShaderStage::Fragment,
-        crate::shader::ir::GlApi::WebGl1,
-    )
-    .expect("compiles");
-    let inputs: Vec<Lane16> = (0..16)
-        .map(|s: i32| lanes(move |i| ((i as i32 * 5 + s * 11) % 13) as f32 * 0.2 - 1.2))
-        .collect();
-    let optimized = differential(raw, &[], &inputs, Lane16::all_ones(), None);
-    assert!(
-        optimized
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::ArgDot3 { count: 3, .. })),
-        "{:?}",
-        optimized.ops
-    );
-}
-
-#[test]
-pub(super) fn packs_constant_movs_into_one_vec_mov() {
-    let before = compiled(constant_mov_body(), 13, constant_movs());
-    let mut after = before.clone();
-    super::reduction::pack_const_movs(&mut after);
-    assert!(
-        after
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::VecMov { count: 3, .. })),
-        "{:?}",
-        after.ops
-    );
-    assert!(
-        !after.ops.iter().any(|op| matches!(op, Op::Mov { .. })),
-        "{:?}",
-        after.ops
-    );
-
-    let (plain, alive_plain) = run_fragment(&before, &[], &[], Lane16::all_ones());
-    let (packed, alive_packed) = run_fragment(&after, &[], &[], Lane16::all_ones());
-    assert_eq!(bits(alive_plain), bits(alive_packed));
-    for slot in 0..MAX_MRT_OUTPUTS {
-        for c in 0..4 {
-            assert_eq!(
-                bits(plain[slot][c]),
-                bits(packed[slot][c]),
-                "slot {slot} channel {c}"
-            );
-        }
+        let raw = crate::shader::glsl::compile_stage(
+            fs,
+            ShaderStage::Fragment,
+            crate::shader::ir::GlApi::WebGl1,
+        )
+        .expect("compiles");
+        let inputs: Vec<Lane16> = (0..16)
+            .map(|s: i32| lanes(move |i| ((i as i32 * 5 + s * 11) % 13) as f32 * 0.2 - 1.2))
+            .collect();
+        let optimized = differential(raw, &[], &inputs, Lane16::all_ones(), None);
+        assert!(
+            optimized
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::ArgDot3 { count: 3, .. })),
+            "{:?}",
+            optimized.ops
+        );
     }
-}
 
-#[test]
-pub(super) fn pack_const_movs_refuses_a_non_constant_source() {
-    let mut ops = constant_mov_body();
-    ops[1] = Op::Mov { dst: 1, src: 9 };
-    let mut shader = compiled(ops, 13, constant_movs());
-    super::reduction::pack_const_movs(&mut shader);
-    assert!(
-        !shader.ops.iter().any(|op| matches!(op, Op::VecMov { .. })),
-        "{:?}",
-        shader.ops
-    );
-}
+    #[test]
+    pub(super) fn packs_constant_movs_into_one_vec_mov() {
+        let before = compiled(constant_mov_body(), 13, constant_movs());
+        let mut after = before.clone();
+        super::reduction::pack_const_movs(&mut after);
+        assert!(
+            after
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::VecMov { count: 3, .. })),
+            "{:?}",
+            after.ops
+        );
+        assert!(
+            !after.ops.iter().any(|op| matches!(op, Op::Mov { .. })),
+            "{:?}",
+            after.ops
+        );
 
-/// Runs two hand-built shaders through the VM and requires bit-identical output.
-pub(super) fn same_vm_output(a: &CompiledShader, b: &CompiledShader, inputs: &[Lane16]) {
-    let (oa, aa) = run_fragment(a, &[], inputs, Lane16::all_ones());
-    let (ob, ab) = run_fragment(b, &[], inputs, Lane16::all_ones());
-    assert_eq!(bits(aa), bits(ab), "surviving lanes differ");
-    for slot in 0..MAX_MRT_OUTPUTS {
-        for c in 0..4usize {
-            assert_eq!(
-                bits(oa[slot][c]),
-                bits(ob[slot][c]),
-                "slot {slot} channel {c}"
-            );
-        }
-    }
-}
-
-pub(super) fn reduce_inputs(n: u16) -> Vec<Lane16> {
-    (0..n as i32)
-        .map(|r| lanes(move |i| ((i as i32 * 5 + r * 11) % 17) as f32 * 0.25 - 2.0))
-        .collect()
-}
-
-pub(super) fn combine(is_min: bool, dst: u16, a: u16, b: u16) -> Op {
-    if is_min {
-        Op::Min { dst, a, b }
-    } else {
-        Op::Max { dst, a, b }
-    }
-}
-
-/// `max`/`min` over `count` dot products of one direction and contiguous candidates, either
-/// as an interleaved left fold or as a balanced tree. Returns `(ops, result, intermediates)`.
-pub(super) fn reduce_ops(count: u16, is_min: bool, tree: bool) -> (Vec<Op>, u16, Vec<u16>) {
-    let (dir, base) = (0u16, 3u16);
-    let mut ops: Vec<Op> = (0..(3 + 3 * count))
-        .map(|r| Op::LoadInput { dst: r, slot: r })
-        .collect();
-    let mut next = base + 3 * count;
-    let mut intermediates = Vec::new();
-    let mut level = Vec::new();
-    for k in 0..count {
-        ops.push(Op::Dot3 {
-            dst: next,
-            a: dir,
-            b: base + 3 * k,
-        });
-        level.push(next);
-        intermediates.push(next);
-        next += 1;
-    }
-    if tree {
-        while level.len() > 1 {
-            let mut up = Vec::new();
-            let mut i = 0;
-            while i < level.len() {
-                if i + 1 < level.len() {
-                    ops.push(combine(is_min, next, level[i], level[i + 1]));
-                    up.push(next);
-                    intermediates.push(next);
-                    next += 1;
-                    i += 2;
-                } else {
-                    up.push(level[i]);
-                    i += 1;
-                }
+        let (plain, alive_plain) = run_fragment(&before, &[], &[], Lane16::all_ones());
+        let (packed, alive_packed) = run_fragment(&after, &[], &[], Lane16::all_ones());
+        assert_eq!(bits(alive_plain), bits(alive_packed));
+        for slot in 0..MAX_MRT_OUTPUTS {
+            for c in 0..4 {
+                assert_eq!(
+                    bits(plain[slot][c]),
+                    bits(packed[slot][c]),
+                    "slot {slot} channel {c}"
+                );
             }
-            level = up;
         }
-    } else {
-        let mut acc = level[0];
-        for (k, &dot) in level.iter().enumerate().skip(1) {
-            let _ = k;
-            ops.push(combine(is_min, next, acc, dot));
+    }
+
+    #[test]
+    pub(super) fn pack_const_movs_refuses_a_non_constant_source() {
+        let mut ops = constant_mov_body();
+        ops[1] = Op::Mov { dst: 1, src: 9 };
+        let mut shader = compiled(ops, 13, constant_movs());
+        super::reduction::pack_const_movs(&mut shader);
+        assert!(
+            !shader.ops.iter().any(|op| matches!(op, Op::VecMov { .. })),
+            "{:?}",
+            shader.ops
+        );
+    }
+
+    /// Runs two hand-built shaders through the VM and requires bit-identical output.
+    pub(super) fn same_vm_output(a: &CompiledShader, b: &CompiledShader, inputs: &[Lane16]) {
+        let (oa, aa) = run_fragment(a, &[], inputs, Lane16::all_ones());
+        let (ob, ab) = run_fragment(b, &[], inputs, Lane16::all_ones());
+        assert_eq!(bits(aa), bits(ab), "surviving lanes differ");
+        for slot in 0..MAX_MRT_OUTPUTS {
+            for c in 0..4usize {
+                assert_eq!(
+                    bits(oa[slot][c]),
+                    bits(ob[slot][c]),
+                    "slot {slot} channel {c}"
+                );
+            }
+        }
+    }
+
+    pub(super) fn reduce_inputs(n: u16) -> Vec<Lane16> {
+        (0..n as i32)
+            .map(|r| lanes(move |i| ((i as i32 * 5 + r * 11) % 17) as f32 * 0.25 - 2.0))
+            .collect()
+    }
+
+    pub(super) fn combine(is_min: bool, dst: u16, a: u16, b: u16) -> Op {
+        if is_min {
+            Op::Min { dst, a, b }
+        } else {
+            Op::Max { dst, a, b }
+        }
+    }
+
+    /// `max`/`min` over `count` dot products of one direction and contiguous candidates, either
+    /// as an interleaved left fold or as a balanced tree. Returns `(ops, result, intermediates)`.
+    pub(super) fn reduce_ops(count: u16, is_min: bool, tree: bool) -> (Vec<Op>, u16, Vec<u16>) {
+        let (dir, base) = (0u16, 3u16);
+        let mut ops: Vec<Op> = (0..(3 + 3 * count))
+            .map(|r| Op::LoadInput { dst: r, slot: r })
+            .collect();
+        let mut next = base + 3 * count;
+        let mut intermediates = Vec::new();
+        let mut level = Vec::new();
+        for k in 0..count {
+            ops.push(Op::Dot3 {
+                dst: next,
+                a: dir,
+                b: base + 3 * k,
+            });
+            level.push(next);
             intermediates.push(next);
-            acc = next;
             next += 1;
         }
-        level = vec![acc];
+        if tree {
+            while level.len() > 1 {
+                let mut up = Vec::new();
+                let mut i = 0;
+                while i < level.len() {
+                    if i + 1 < level.len() {
+                        ops.push(combine(is_min, next, level[i], level[i + 1]));
+                        up.push(next);
+                        intermediates.push(next);
+                        next += 1;
+                        i += 2;
+                    } else {
+                        up.push(level[i]);
+                        i += 1;
+                    }
+                }
+                level = up;
+            }
+        } else {
+            let mut acc = level[0];
+            for (k, &dot) in level.iter().enumerate().skip(1) {
+                let _ = k;
+                ops.push(combine(is_min, next, acc, dot));
+                intermediates.push(next);
+                acc = next;
+                next += 1;
+            }
+            level = vec![acc];
+        }
+        (ops, level[0], intermediates)
     }
-    (ops, level[0], intermediates)
-}
 
-#[test]
-pub(super) fn fuses_linear_and_tree_dot_reductions() {
-    let cases = [
-        (2u16, false, false),
-        (3, false, false),
-        (4, false, true),
-        (3, true, false),
-        (4, true, true),
-    ];
-    for (count, is_min, tree) in cases {
-        let (mut ops, dst, _) = reduce_ops(count, is_min, tree);
-        ops.push(Op::StoreOutput { slot: 0, src: dst });
-        let before = compiled(ops, 40, Vec::new());
-        let mut after = before.clone();
-        super::reduction::fuse(&mut after.ops, after.num_regs);
-        let fused = after.ops.iter().find_map(|op| match *op {
-            Op::ReduceDot3 {
-                count: c,
-                is_min: m,
-                dst: d,
-                ..
-            } => Some((c, m, d)),
-            _ => None,
-        });
-        assert_eq!(fused, Some((count as u8, is_min, dst)), "{:?}", after.ops);
-        assert!(!after
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::Dot3 { .. } | Op::Max { .. } | Op::Min { .. })));
-        let inputs = reduce_inputs(3 + 3 * count);
-        same_vm_output(&before, &after, &inputs);
-    }
-}
-
-#[test]
-pub(super) fn dot_reduction_refuses_a_live_intermediate() {
-    let (mut ops, dst, intermediates) = reduce_ops(3, false, false);
-    ops.push(Op::StoreOutput { slot: 0, src: dst });
-    ops.push(Op::StoreOutput {
-        slot: 1,
-        src: intermediates[0],
-    });
-    let mut shader = compiled(ops, 40, Vec::new());
-    super::reduction::fuse(&mut shader.ops, shader.num_regs);
-    assert!(
-        !shader
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::ReduceDot3 { .. })),
-        "{:?}",
-        shader.ops
-    );
-}
-
-#[test]
-pub(super) fn dot_reduction_refuses_a_jump_into_the_chain() {
-    let (mut ops, dst, _) = reduce_ops(3, false, false);
-    ops.push(Op::StoreOutput { slot: 0, src: dst });
-    let inside = ops
-        .iter()
-        .position(|op| matches!(op, Op::Dot3 { .. }))
-        .expect("the chain has a Dot3") as u32
-        + 1;
-    ops.push(Op::Jump { target: inside });
-    let mut shader = compiled(ops, 40, Vec::new());
-    super::reduction::fuse(&mut shader.ops, shader.num_regs);
-    assert!(
-        !shader
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::ReduceDot3 { .. })),
-        "{:?}",
-        shader.ops
-    );
-}
-
-#[test]
-pub(super) fn dot_reduction_refuses_when_the_direction_overlaps_the_output() {
-    let (mut ops, dst, _) = reduce_ops(3, false, false);
-    for op in &mut ops {
-        if let Op::Dot3 { a, .. } = op {
-            *a = dst;
+    #[test]
+    pub(super) fn fuses_linear_and_tree_dot_reductions() {
+        let cases = [
+            (2u16, false, false),
+            (3, false, false),
+            (4, false, true),
+            (3, true, false),
+            (4, true, true),
+        ];
+        for (count, is_min, tree) in cases {
+            let (mut ops, dst, _) = reduce_ops(count, is_min, tree);
+            ops.push(Op::StoreOutput { slot: 0, src: dst });
+            let before = compiled(ops, 40, Vec::new());
+            let mut after = before.clone();
+            super::reduction::fuse(&mut after.ops, after.num_regs);
+            let fused = after.ops.iter().find_map(|op| match *op {
+                Op::ReduceDot3 {
+                    count: c,
+                    is_min: m,
+                    dst: d,
+                    ..
+                } => Some((c, m, d)),
+                _ => None,
+            });
+            assert_eq!(fused, Some((count as u8, is_min, dst)), "{:?}", after.ops);
+            assert!(!after
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::Dot3 { .. } | Op::Max { .. } | Op::Min { .. })));
+            let inputs = reduce_inputs(3 + 3 * count);
+            same_vm_output(&before, &after, &inputs);
         }
     }
-    ops.push(Op::StoreOutput { slot: 0, src: dst });
-    let mut shader = compiled(ops, 40, Vec::new());
-    super::reduction::fuse(&mut shader.ops, shader.num_regs);
-    assert!(
-        !shader
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::ReduceDot3 { .. })),
-        "{:?}",
-        shader.ops
-    );
-}
 
-pub(super) fn masked_clear_body(skip: u32, src: u16) -> Vec<Op> {
-    vec![
-        Op::LoadInput { dst: 0, slot: 0 },
-        Op::Gt { dst: 1, a: 0, b: 2 },
-        Op::MaskPush { cond: 1, skip },
-        Op::MaskedMov { dst: 3, src },
-        Op::MaskPop,
-        Op::StoreOutput { slot: 0, src: 3 },
-    ]
-}
-
-#[test]
-pub(super) fn fuses_masked_clear_into_one_op() {
-    let before = compiled(
-        masked_clear_body(4, 4),
-        8,
-        vec![(2, 0.0), (4, 0.0), (3, 0.5)],
-    );
-    let mut after = before.clone();
-    super::reduction::fuse_masked_clears(&mut after);
-    assert!(
-        after
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::MaskedClearIf { dst: 3, cond: 1 })),
-        "{:?}",
-        after.ops
-    );
-    assert_eq!(after.ops.len(), before.ops.len() - 2, "{:?}", after.ops);
-    let inputs = vec![lanes(|i| i as f32 - 7.5)];
-    same_vm_output(&before, &after, &inputs);
-}
-
-#[test]
-pub(super) fn masked_clear_refuses_a_non_zero_source() {
-    let mut shader = compiled(
-        masked_clear_body(4, 4),
-        8,
-        vec![(2, 0.0), (4, 1.0), (3, 0.5)],
-    );
-    super::reduction::fuse_masked_clears(&mut shader);
-    assert!(
-        !shader
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::MaskedClearIf { .. })),
-        "{:?}",
-        shader.ops
-    );
-}
-
-#[test]
-pub(super) fn masked_clear_refuses_a_jump_into_the_window() {
-    let mut ops = masked_clear_body(4, 4);
-    ops.push(Op::Jump { target: 4 });
-    let mut shader = compiled(ops, 8, vec![(2, 0.0), (4, 0.0), (3, 0.5)]);
-    super::reduction::fuse_masked_clears(&mut shader);
-    assert!(
-        !shader
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::MaskedClearIf { .. })),
-        "{:?}",
-        shader.ops
-    );
-
-    let mut ops = masked_clear_body(5, 4);
-    ops.push(Op::Jump { target: 0 });
-    let mut shader = compiled(ops, 8, vec![(2, 0.0), (4, 0.0), (3, 0.5)]);
-    super::reduction::fuse_masked_clears(&mut shader);
-    assert!(
-        !shader
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::MaskedClearIf { .. })),
-        "{:?}",
-        shader.ops
-    );
-}
-
-pub(super) fn seed_consts(
-    seed: [f32; 3],
-    dir: Option<[f32; 3]>,
-    score: Option<f32>,
-) -> Vec<(u16, f32)> {
-    let mut consts = vec![
-        (3, 0.0),
-        (4, 1.0),
-        (5, 0.0),
-        (6, 0.0),
-        (7, 0.0),
-        (8, 1.0),
-        (9, 0.0),
-        (10, 0.0),
-        (11, 1.0),
-        (30, seed[0]),
-        (31, seed[1]),
-        (32, seed[2]),
-    ];
-    if let Some(dir) = dir {
-        consts.extend([(0, dir[0]), (1, dir[1]), (2, dir[2])]);
+    #[test]
+    pub(super) fn dot_reduction_refuses_a_live_intermediate() {
+        let (mut ops, dst, intermediates) = reduce_ops(3, false, false);
+        ops.push(Op::StoreOutput { slot: 0, src: dst });
+        ops.push(Op::StoreOutput {
+            slot: 1,
+            src: intermediates[0],
+        });
+        let mut shader = compiled(ops, 40, Vec::new());
+        super::reduction::fuse(&mut shader.ops, shader.num_regs);
+        assert!(
+            !shader
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::ReduceDot3 { .. })),
+            "{:?}",
+            shader.ops
+        );
     }
-    if let Some(score) = score {
-        consts.push((20, score));
-    }
-    consts
-}
 
-pub(super) fn seed_ops(load_dir: bool, score: u16) -> Vec<Op> {
-    let mut ops = Vec::new();
-    if load_dir {
-        ops.extend((0..3u16).map(|r| Op::LoadInput { dst: r, slot: r }));
+    #[test]
+    pub(super) fn dot_reduction_refuses_a_jump_into_the_chain() {
+        let (mut ops, dst, _) = reduce_ops(3, false, false);
+        ops.push(Op::StoreOutput { slot: 0, src: dst });
+        let inside = ops
+            .iter()
+            .position(|op| matches!(op, Op::Dot3 { .. }))
+            .expect("the chain has a Dot3") as u32
+            + 1;
+        ops.push(Op::Jump { target: inside });
+        let mut shader = compiled(ops, 40, Vec::new());
+        super::reduction::fuse(&mut shader.ops, shader.num_regs);
+        assert!(
+            !shader
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::ReduceDot3 { .. })),
+            "{:?}",
+            shader.ops
+        );
     }
-    ops.push(Op::VecMov {
-        count: 3,
-        dst: 40,
-        src: 30,
-    });
-    ops.push(Op::ArgDot3 {
-        dst: 40,
-        dir: 0,
-        base: 3,
-        score,
-        count: 2,
-        cmp: CmpOp::Gt,
-    });
-    ops.extend((0..3u16).map(|c| Op::StoreOutput {
-        slot: c,
-        src: 40 + c,
-    }));
-    ops
-}
 
-#[test]
-pub(super) fn self_seeds_arg_dot3_from_a_preceding_dot3() {
-    let mut ops = seed_ops(true, 20);
-    ops.insert(
-        3,
-        Op::Dot3 {
-            dst: 20,
-            a: 0,
-            b: 30,
-        },
-    );
-    let before = compiled(ops, 48, seed_consts([1.0, 0.0, 0.0], None, None));
-    let mut after = before.clone();
-    super::reduction::self_seed_arg_dot3(&mut after);
-    assert!(
-        after.ops.iter().any(|op| matches!(
-            op,
-            Op::ArgDot3 {
-                score: u16::MAX,
+    #[test]
+    pub(super) fn dot_reduction_refuses_when_the_direction_overlaps_the_output() {
+        let (mut ops, dst, _) = reduce_ops(3, false, false);
+        for op in &mut ops {
+            if let Op::Dot3 { a, .. } = op {
+                *a = dst;
+            }
+        }
+        ops.push(Op::StoreOutput { slot: 0, src: dst });
+        let mut shader = compiled(ops, 40, Vec::new());
+        super::reduction::fuse(&mut shader.ops, shader.num_regs);
+        assert!(
+            !shader
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::ReduceDot3 { .. })),
+            "{:?}",
+            shader.ops
+        );
+    }
+
+    pub(super) fn masked_clear_body(skip: u32, src: u16) -> Vec<Op> {
+        vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::Gt { dst: 1, a: 0, b: 2 },
+            Op::MaskPush { cond: 1, skip },
+            Op::MaskedMov { dst: 3, src },
+            Op::MaskPop,
+            Op::StoreOutput { slot: 0, src: 3 },
+        ]
+    }
+
+    #[test]
+    pub(super) fn fuses_masked_clear_into_one_op() {
+        let before = compiled(
+            masked_clear_body(4, 4),
+            8,
+            vec![(2, 0.0), (4, 0.0), (3, 0.5)],
+        );
+        let mut after = before.clone();
+        super::reduction::fuse_masked_clears(&mut after);
+        assert!(
+            after
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::MaskedClearIf { dst: 3, cond: 1 })),
+            "{:?}",
+            after.ops
+        );
+        assert_eq!(after.ops.len(), before.ops.len() - 2, "{:?}", after.ops);
+        let inputs = vec![lanes(|i| i as f32 - 7.5)];
+        same_vm_output(&before, &after, &inputs);
+    }
+
+    #[test]
+    pub(super) fn masked_clear_refuses_a_non_zero_source() {
+        let mut shader = compiled(
+            masked_clear_body(4, 4),
+            8,
+            vec![(2, 0.0), (4, 1.0), (3, 0.5)],
+        );
+        super::reduction::fuse_masked_clears(&mut shader);
+        assert!(
+            !shader
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::MaskedClearIf { .. })),
+            "{:?}",
+            shader.ops
+        );
+    }
+
+    #[test]
+    pub(super) fn masked_clear_refuses_a_jump_into_the_window() {
+        let mut ops = masked_clear_body(4, 4);
+        ops.push(Op::Jump { target: 4 });
+        let mut shader = compiled(ops, 8, vec![(2, 0.0), (4, 0.0), (3, 0.5)]);
+        super::reduction::fuse_masked_clears(&mut shader);
+        assert!(
+            !shader
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::MaskedClearIf { .. })),
+            "{:?}",
+            shader.ops
+        );
+
+        let mut ops = masked_clear_body(5, 4);
+        ops.push(Op::Jump { target: 0 });
+        let mut shader = compiled(ops, 8, vec![(2, 0.0), (4, 0.0), (3, 0.5)]);
+        super::reduction::fuse_masked_clears(&mut shader);
+        assert!(
+            !shader
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::MaskedClearIf { .. })),
+            "{:?}",
+            shader.ops
+        );
+    }
+
+    pub(super) fn seed_consts(
+        seed: [f32; 3],
+        dir: Option<[f32; 3]>,
+        score: Option<f32>,
+    ) -> Vec<(u16, f32)> {
+        let mut consts = vec![
+            (3, 0.0),
+            (4, 1.0),
+            (5, 0.0),
+            (6, 0.0),
+            (7, 0.0),
+            (8, 1.0),
+            (9, 0.0),
+            (10, 0.0),
+            (11, 1.0),
+            (30, seed[0]),
+            (31, seed[1]),
+            (32, seed[2]),
+        ];
+        if let Some(dir) = dir {
+            consts.extend([(0, dir[0]), (1, dir[1]), (2, dir[2])]);
+        }
+        if let Some(score) = score {
+            consts.push((20, score));
+        }
+        consts
+    }
+
+    pub(super) fn seed_ops(load_dir: bool, score: u16) -> Vec<Op> {
+        let mut ops = Vec::new();
+        if load_dir {
+            ops.extend((0..3u16).map(|r| Op::LoadInput { dst: r, slot: r }));
+        }
+        ops.push(Op::VecMov {
+            count: 3,
+            dst: 40,
+            src: 30,
+        });
+        ops.push(Op::ArgDot3 {
+            dst: 40,
+            dir: 0,
+            base: 3,
+            score,
+            count: 2,
+            cmp: CmpOp::Gt,
+        });
+        ops.extend((0..3u16).map(|c| Op::StoreOutput {
+            slot: c,
+            src: 40 + c,
+        }));
+        ops
+    }
+
+    #[test]
+    pub(super) fn self_seeds_arg_dot3_from_a_preceding_dot3() {
+        let mut ops = seed_ops(true, 20);
+        ops.insert(
+            3,
+            Op::Dot3 {
+                dst: 20,
+                a: 0,
+                b: 30,
+            },
+        );
+        let before = compiled(ops, 48, seed_consts([1.0, 0.0, 0.0], None, None));
+        let mut after = before.clone();
+        super::reduction::self_seed_arg_dot3(&mut after);
+        assert!(
+            after.ops.iter().any(|op| matches!(
+                op,
+                Op::ArgDot3 {
+                    score: u16::MAX,
+                    count: 3,
+                    ..
+                }
+            )),
+            "{:?}",
+            after.ops
+        );
+        assert!(
+            !after.ops.iter().any(|op| matches!(op, Op::VecMov { .. })),
+            "{:?}",
+            after.ops
+        );
+        let inputs: Vec<Lane16> = (0..3)
+            .map(|r: i32| lanes(move |i| ((i as i32 * 3 + r * 7) % 11) as f32 * 0.2 - 1.0))
+            .collect();
+        same_vm_output(&before, &after, &inputs);
+    }
+
+    #[test]
+    pub(super) fn self_seeds_arg_dot3_from_a_constant_direction() {
+        // dir = (0, 1, 0) and seed = (1, 0, 0) give dot == 0.0, so no `Dot3` is needed.
+        let before = compiled(
+            seed_ops(false, 20),
+            48,
+            seed_consts([1.0, 0.0, 0.0], Some([0.0, 1.0, 0.0]), Some(0.0)),
+        );
+        let mut after = before.clone();
+        super::reduction::self_seed_arg_dot3(&mut after);
+        assert!(
+            after.ops.iter().any(|op| matches!(
+                op,
+                Op::ArgDot3 {
+                    score: u16::MAX,
+                    count: 3,
+                    ..
+                }
+            )),
+            "{:?}",
+            after.ops
+        );
+        same_vm_output(&before, &after, &[]);
+    }
+
+    #[test]
+    pub(super) fn self_seed_refuses_a_mismatched_score() {
+        let before = compiled(
+            seed_ops(false, 20),
+            48,
+            seed_consts([1.0, 0.0, 0.0], Some([0.0, 1.0, 0.0]), Some(5.0)),
+        );
+        let mut after = before.clone();
+        super::reduction::self_seed_arg_dot3(&mut after);
+        assert!(
+            !after.ops.iter().any(|op| matches!(
+                op,
+                Op::ArgDot3 {
+                    score: u16::MAX,
+                    ..
+                }
+            )),
+            "{:?}",
+            after.ops
+        );
+        assert!(
+            after
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::VecMov { count: 3, .. })),
+            "{:?}",
+            after.ops
+        );
+    }
+
+    #[test]
+    pub(super) fn self_seeds_arg_dot3_from_a_unit_axis_seed() {
+        // `best = vec3(0, 1, 0); bestDot = dot(dir, best)` folds to `dir.y`, so `score == dir + 1`.
+        let mut ops = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::LoadInput { dst: 1, slot: 1 },
+            Op::LoadInput { dst: 2, slot: 2 },
+            Op::VecMov {
                 count: 3,
-                ..
-            }
-        )),
-        "{:?}",
-        after.ops
-    );
-    assert!(
-        !after.ops.iter().any(|op| matches!(op, Op::VecMov { .. })),
-        "{:?}",
-        after.ops
-    );
-    let inputs: Vec<Lane16> = (0..3)
-        .map(|r: i32| lanes(move |i| ((i as i32 * 3 + r * 7) % 11) as f32 * 0.2 - 1.0))
-        .collect();
-    same_vm_output(&before, &after, &inputs);
-}
-
-#[test]
-pub(super) fn self_seeds_arg_dot3_from_a_constant_direction() {
-    // dir = (0, 1, 0) and seed = (1, 0, 0) give dot == 0.0, so no `Dot3` is needed.
-    let before = compiled(
-        seed_ops(false, 20),
-        48,
-        seed_consts([1.0, 0.0, 0.0], Some([0.0, 1.0, 0.0]), Some(0.0)),
-    );
-    let mut after = before.clone();
-    super::reduction::self_seed_arg_dot3(&mut after);
-    assert!(
-        after.ops.iter().any(|op| matches!(
-            op,
+                dst: 40,
+                src: 30,
+            },
             Op::ArgDot3 {
-                score: u16::MAX,
+                dst: 40,
+                dir: 0,
+                base: 3,
+                score: 1,
                 count: 3,
-                ..
-            }
-        )),
-        "{:?}",
-        after.ops
-    );
-    same_vm_output(&before, &after, &[]);
-}
+                cmp: CmpOp::Gt,
+            },
+        ];
+        ops.extend((0..3u16).map(|c| Op::StoreOutput {
+            slot: c,
+            src: 40 + c,
+        }));
+        let before = compiled(ops, 48, seed_consts([0.0, 1.0, 0.0], None, None));
+        let mut after = before.clone();
+        super::reduction::self_seed_arg_dot3(&mut after);
+        assert!(
+            after.ops.iter().any(|op| matches!(
+                op,
+                Op::ArgDot3 {
+                    score: u16::MAX,
+                    count: 4,
+                    ..
+                }
+            )),
+            "{:?}",
+            after.ops
+        );
+        assert!(
+            !after.ops.iter().any(|op| matches!(op, Op::VecMov { .. })),
+            "{:?}",
+            after.ops
+        );
+        let inputs: Vec<Lane16> = (0..3)
+            .map(|r: i32| lanes(move |i| ((i as i32 * 7 + r * 5) % 13) as f32 * 0.25 - 1.5))
+            .collect();
+        same_vm_output(&before, &after, &inputs);
+    }
 
-#[test]
-pub(super) fn self_seed_refuses_a_mismatched_score() {
-    let before = compiled(
-        seed_ops(false, 20),
-        48,
-        seed_consts([1.0, 0.0, 0.0], Some([0.0, 1.0, 0.0]), Some(5.0)),
-    );
-    let mut after = before.clone();
-    super::reduction::self_seed_arg_dot3(&mut after);
-    assert!(
-        !after.ops.iter().any(|op| matches!(
-            op,
+    #[test]
+    pub(super) fn self_seed_refuses_a_non_unit_axis_seed() {
+        // `vec3(0, 2, 0)` does not fold to a single direction component.
+        let mut ops = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::LoadInput { dst: 1, slot: 1 },
+            Op::LoadInput { dst: 2, slot: 2 },
+            Op::VecMov {
+                count: 3,
+                dst: 40,
+                src: 30,
+            },
             Op::ArgDot3 {
-                score: u16::MAX,
-                ..
-            }
-        )),
-        "{:?}",
-        after.ops
-    );
-    assert!(
-        after
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::VecMov { count: 3, .. })),
-        "{:?}",
-        after.ops
-    );
-}
+                dst: 40,
+                dir: 0,
+                base: 3,
+                score: 1,
+                count: 3,
+                cmp: CmpOp::Gt,
+            },
+        ];
+        ops.extend((0..3u16).map(|c| Op::StoreOutput {
+            slot: c,
+            src: 40 + c,
+        }));
+        let mut after = compiled(ops, 48, seed_consts([0.0, 2.0, 0.0], None, None));
+        super::reduction::self_seed_arg_dot3(&mut after);
+        assert!(
+            !after.ops.iter().any(|op| matches!(
+                op,
+                Op::ArgDot3 {
+                    score: u16::MAX,
+                    ..
+                }
+            )),
+            "{:?}",
+            after.ops
+        );
+        assert!(
+            after
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::VecMov { count: 3, .. })),
+            "{:?}",
+            after.ops
+        );
+    }
 
-#[test]
-pub(super) fn self_seeds_arg_dot3_from_a_unit_axis_seed() {
-    // `best = vec3(0, 1, 0); bestDot = dot(dir, best)` folds to `dir.y`, so `score == dir + 1`.
-    let mut ops = vec![
-        Op::LoadInput { dst: 0, slot: 0 },
-        Op::LoadInput { dst: 1, slot: 1 },
-        Op::LoadInput { dst: 2, slot: 2 },
-        Op::VecMov {
-            count: 3,
-            dst: 40,
-            src: 30,
-        },
-        Op::ArgDot3 {
-            dst: 40,
-            dir: 0,
-            base: 3,
-            score: 1,
-            count: 3,
-            cmp: CmpOp::Gt,
-        },
-    ];
-    ops.extend((0..3u16).map(|c| Op::StoreOutput {
-        slot: c,
-        src: 40 + c,
-    }));
-    let before = compiled(ops, 48, seed_consts([0.0, 1.0, 0.0], None, None));
-    let mut after = before.clone();
-    super::reduction::self_seed_arg_dot3(&mut after);
-    assert!(
-        after.ops.iter().any(|op| matches!(
-            op,
+    #[test]
+    pub(super) fn self_seed_refuses_a_unit_axis_with_the_wrong_score_register() {
+        // `init = (0, 1, 0)` but `score` is `dir.x`, not `dir.y`.
+        let mut ops = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::LoadInput { dst: 1, slot: 1 },
+            Op::LoadInput { dst: 2, slot: 2 },
+            Op::VecMov {
+                count: 3,
+                dst: 40,
+                src: 30,
+            },
             Op::ArgDot3 {
-                score: u16::MAX,
-                count: 4,
-                ..
-            }
-        )),
-        "{:?}",
-        after.ops
-    );
-    assert!(
-        !after.ops.iter().any(|op| matches!(op, Op::VecMov { .. })),
-        "{:?}",
-        after.ops
-    );
-    let inputs: Vec<Lane16> = (0..3)
-        .map(|r: i32| lanes(move |i| ((i as i32 * 7 + r * 5) % 13) as f32 * 0.25 - 1.5))
-        .collect();
-    same_vm_output(&before, &after, &inputs);
-}
+                dst: 40,
+                dir: 0,
+                base: 3,
+                score: 0,
+                count: 3,
+                cmp: CmpOp::Gt,
+            },
+        ];
+        ops.extend((0..3u16).map(|c| Op::StoreOutput {
+            slot: c,
+            src: 40 + c,
+        }));
+        let mut after = compiled(ops, 48, seed_consts([0.0, 1.0, 0.0], None, None));
+        super::reduction::self_seed_arg_dot3(&mut after);
+        assert!(
+            !after.ops.iter().any(|op| matches!(
+                op,
+                Op::ArgDot3 {
+                    score: u16::MAX,
+                    ..
+                }
+            )),
+            "{:?}",
+            after.ops
+        );
+    }
 
-#[test]
-pub(super) fn self_seed_refuses_a_non_unit_axis_seed() {
-    // `vec3(0, 2, 0)` does not fold to a single direction component.
-    let mut ops = vec![
-        Op::LoadInput { dst: 0, slot: 0 },
-        Op::LoadInput { dst: 1, slot: 1 },
-        Op::LoadInput { dst: 2, slot: 2 },
-        Op::VecMov {
-            count: 3,
-            dst: 40,
-            src: 30,
-        },
-        Op::ArgDot3 {
-            dst: 40,
-            dir: 0,
-            base: 3,
-            score: 1,
-            count: 3,
-            cmp: CmpOp::Gt,
-        },
-    ];
-    ops.extend((0..3u16).map(|c| Op::StoreOutput {
-        slot: c,
-        src: 40 + c,
-    }));
-    let mut after = compiled(ops, 48, seed_consts([0.0, 2.0, 0.0], None, None));
-    super::reduction::self_seed_arg_dot3(&mut after);
-    assert!(
-        !after.ops.iter().any(|op| matches!(
-            op,
-            Op::ArgDot3 {
-                score: u16::MAX,
-                ..
-            }
-        )),
-        "{:?}",
-        after.ops
-    );
-    assert!(
-        after
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::VecMov { count: 3, .. })),
-        "{:?}",
-        after.ops
-    );
-}
-
-#[test]
-pub(super) fn self_seed_refuses_a_unit_axis_with_the_wrong_score_register() {
-    // `init = (0, 1, 0)` but `score` is `dir.x`, not `dir.y`.
-    let mut ops = vec![
-        Op::LoadInput { dst: 0, slot: 0 },
-        Op::LoadInput { dst: 1, slot: 1 },
-        Op::LoadInput { dst: 2, slot: 2 },
-        Op::VecMov {
-            count: 3,
-            dst: 40,
-            src: 30,
-        },
-        Op::ArgDot3 {
-            dst: 40,
-            dir: 0,
-            base: 3,
-            score: 0,
-            count: 3,
-            cmp: CmpOp::Gt,
-        },
-    ];
-    ops.extend((0..3u16).map(|c| Op::StoreOutput {
-        slot: c,
-        src: 40 + c,
-    }));
-    let mut after = compiled(ops, 48, seed_consts([0.0, 1.0, 0.0], None, None));
-    super::reduction::self_seed_arg_dot3(&mut after);
-    assert!(
-        !after.ops.iter().any(|op| matches!(
-            op,
-            Op::ArgDot3 {
-                score: u16::MAX,
-                ..
-            }
-        )),
-        "{:?}",
-        after.ops
-    );
-}
-
-#[test]
-pub(super) fn compiled_loop_seed_copies_are_adjacent_to_arg_dot3() {
-    // The raymarch loop shape from `vgpu/raymarched-fractal`: a six-way directional search
-    // inside an outer loop. `fuse` leaves a dead `Mov { dst: bestDot, src: p.y }` between each
-    // seed `VecMov` and its `ArgDot3`; `eliminate_dead_ops` must drop it before `self_seed`.
-    let fs = r#"
+    #[test]
+    pub(super) fn compiled_loop_seed_copies_are_adjacent_to_arg_dot3() {
+        // The raymarch loop shape from `vgpu/raymarched-fractal`: a six-way directional search
+        // inside an outer loop. `fuse` leaves a dead `Mov { dst: bestDot, src: p.y }` between each
+        // seed `VecMov` and its `ArgDot3`; `eliminate_dead_ops` must drop it before `self_seed`.
+        let fs = r#"
             precision mediump float;
             uniform vec3 u_ro;
             uniform vec3 u_rd;
@@ -2929,77 +2571,78 @@ pub(super) fn compiled_loop_seed_copies_are_adjacent_to_arg_dot3() {
                 gl_FragColor = vec4(acc, p.x, p.y, 1.0);
             }
         "#;
-    let mut raw = crate::shader::glsl::compile_stage(
-        fs,
-        ShaderStage::Fragment,
-        crate::shader::ir::GlApi::WebGl1,
-    )
-    .expect("compiles");
-    // `vgpu/raymarched-fractal` hard-codes its candidate directions. Give this compiled shader
-    // the same immutable-constant candidates so the `ArgDot3` base block is known at opt time.
-    let offset = |name: &str| {
-        raw.reflection
-            .uniforms
+        let mut raw = crate::shader::glsl::compile_stage(
+            fs,
+            ShaderStage::Fragment,
+            crate::shader::ir::GlApi::WebGl1,
+        )
+        .expect("compiles");
+        // `vgpu/raymarched-fractal` hard-codes its candidate directions. Give this compiled shader
+        // the same immutable-constant candidates so the `ArgDot3` base block is known at opt time.
+        let offset = |name: &str| {
+            raw.reflection
+                .uniforms
+                .iter()
+                .find(|u| u.name == name)
+                .map(|u| u.offset)
+        };
+        let candidates = [
+            (offset("u_v1"), [0.6f32, 0.8, 0.0]),
+            (offset("u_v2"), [0.0, 0.6, 0.8]),
+            (offset("u_v3"), [0.8, 0.0, 0.6]),
+        ];
+        let const_value = |off: u16| -> Option<f32> {
+            candidates.iter().find_map(|&(start, v)| {
+                start
+                    .filter(|&s| off >= s && off < s + 3)
+                    .map(|s| v[(off - s) as usize])
+            })
+        };
+        let moved: Vec<(u16, f32)> = raw
+            .uniform_inits
             .iter()
-            .find(|u| u.name == name)
-            .map(|u| u.offset)
-    };
-    let candidates = [
-        (offset("u_v1"), [0.6f32, 0.8, 0.0]),
-        (offset("u_v2"), [0.0, 0.6, 0.8]),
-        (offset("u_v3"), [0.8, 0.0, 0.6]),
-    ];
-    let const_value = |off: u16| -> Option<f32> {
-        candidates.iter().find_map(|&(start, v)| {
-            start
-                .filter(|&s| off >= s && off < s + 3)
-                .map(|s| v[(off - s) as usize])
-        })
-    };
-    let moved: Vec<(u16, f32)> = raw
-        .uniform_inits
-        .iter()
-        .filter_map(|&(r, off)| const_value(off).map(|v| (r, v)))
-        .collect();
-    raw.uniform_inits
-        .retain(|&(_, off)| const_value(off).is_none());
-    raw.const_inits.extend(moved);
-    let optimized = differential(raw, &[], &varyings(), Lane16::all_ones(), None);
-    let args = optimized
-        .ops
-        .iter()
-        .filter(|op| matches!(op, Op::ArgDot3 { .. }))
-        .count();
-    assert_eq!(
-        args, 6,
-        "the six loop sites must fuse to ArgDot3: {:?}",
-        optimized.ops
-    );
-    let seeded = optimized
-        .ops
-        .iter()
-        .filter(|op| {
-            matches!(
-                op,
-                Op::ArgDot3 {
-                    score: u16::MAX,
-                    ..
-                }
-            )
-        })
-        .count();
-    assert_eq!(
-        seeded, 6,
-        "all six loop sites must self-seed: {:?}",
-        optimized.ops
-    );
-    let seed_copy_left = optimized.ops.iter().enumerate().any(|(i, op)| {
-        matches!(op, Op::VecMov { count: 3, .. })
-            && matches!(optimized.ops.get(i + 1), Some(Op::ArgDot3 { .. }))
-    });
-    assert!(
-        !seed_copy_left,
-        "no per-site seed copy may remain before an ArgDot3: {:?}",
-        optimized.ops
-    );
+            .filter_map(|&(r, off)| const_value(off).map(|v| (r, v)))
+            .collect();
+        raw.uniform_inits
+            .retain(|&(_, off)| const_value(off).is_none());
+        raw.const_inits.extend(moved);
+        let optimized = differential(raw, &[], &varyings(), Lane16::all_ones(), None);
+        let args = optimized
+            .ops
+            .iter()
+            .filter(|op| matches!(op, Op::ArgDot3 { .. }))
+            .count();
+        assert_eq!(
+            args, 6,
+            "the six loop sites must fuse to ArgDot3: {:?}",
+            optimized.ops
+        );
+        let seeded = optimized
+            .ops
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    Op::ArgDot3 {
+                        score: u16::MAX,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            seeded, 6,
+            "all six loop sites must self-seed: {:?}",
+            optimized.ops
+        );
+        let seed_copy_left = optimized.ops.iter().enumerate().any(|(i, op)| {
+            matches!(op, Op::VecMov { count: 3, .. })
+                && matches!(optimized.ops.get(i + 1), Some(Op::ArgDot3 { .. }))
+        });
+        assert!(
+            !seed_copy_left,
+            "no per-site seed copy may remain before an ArgDot3: {:?}",
+            optimized.ops
+        );
+    }
 }

@@ -726,15 +726,3 @@ pub(super) fn fold_broadcast_vec_bins(shader: &mut CompiledShader, scratch: &mut
     }
     shader.ops = if changed { retain_ops(ops, &keep) } else { ops };
 }
-
-/// True when `ops` holds two adjacent `Mov`s, the only shape `pack_const_movs` can pack.
-pub(super) fn has_adjacent_movs(ops: &[Op]) -> bool {
-    ops.windows(2)
-        .any(|w| matches!((w[0], w[1]), (Op::Mov { .. }, Op::Mov { .. })))
-}
-
-/// True when `ops` holds the `VecMov`-3 plus `ArgDot3` pair `self_seed_arg_dot3` rewrites.
-pub(super) fn has_arg_dot3_seed(ops: &[Op]) -> bool {
-    ops.windows(2)
-        .any(|w| matches!(w[0], Op::VecMov { count: 3, .. }) && matches!(w[1], Op::ArgDot3 { .. }))
-}

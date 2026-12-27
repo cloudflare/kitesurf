@@ -8,6 +8,8 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::shader::ir::{Op, VecBinOp, VecUnOp};
+
 /// Deterministic hasher for compiler-internal IR keys. Shaders are bounded by the bytecode op
 /// budget, so opt.rs never hashes untrusted input, and dropping `RandomState` removes SipHash and
 /// per-map seed initialization from Wasm.
@@ -200,9 +202,35 @@ pub(super) static NEXT_SHADER_ID: AtomicU64 = AtomicU64::new(0);
 /// Most ops a same-block fusion scan may walk, so a straight-line shader stays linear.
 pub(super) const MAX_LOCAL_SCAN: usize = 128;
 
-/// Most loops `hoist_loop_invariants` examines. Each structured loop rescans the whole stream, so
-/// a many-loop shader keeps its loop bodies intact rather than paying a rescan per loop.
-pub(super) const MAX_HOIST_LOOPS: usize = 64;
+/// Scalar binary op split into its vectorized opcode, destination and two operands.
+pub(super) fn bin_parts(op: Op) -> Option<(VecBinOp, u16, u16, u16)> {
+    match op {
+        Op::Add { dst, a, b } => Some((VecBinOp::Add, dst, a, b)),
+        Op::Sub { dst, a, b } => Some((VecBinOp::Sub, dst, a, b)),
+        Op::Mul { dst, a, b } => Some((VecBinOp::Mul, dst, a, b)),
+        Op::Div { dst, a, b } => Some((VecBinOp::Div, dst, a, b)),
+        Op::Min { dst, a, b } => Some((VecBinOp::Min, dst, a, b)),
+        Op::Max { dst, a, b } => Some((VecBinOp::Max, dst, a, b)),
+        Op::Step { dst, edge, x } => Some((VecBinOp::Step, dst, edge, x)),
+        _ => None,
+    }
+}
+
+/// Scalar unary op split into its vectorized opcode, destination and source.
+pub(super) fn un_parts(op: Op) -> Option<(VecUnOp, u16, u16)> {
+    match op {
+        Op::Neg { dst, src } => Some((VecUnOp::Neg, dst, src)),
+        Op::Abs { dst, src } => Some((VecUnOp::Abs, dst, src)),
+        Op::Sqrt { dst, src } => Some((VecUnOp::Sqrt, dst, src)),
+        Op::Floor { dst, src } => Some((VecUnOp::Floor, dst, src)),
+        Op::Fract { dst, src } => Some((VecUnOp::Fract, dst, src)),
+        Op::Exp { dst, src } => Some((VecUnOp::Exp, dst, src)),
+        Op::Exp2 { dst, src } => Some((VecUnOp::Exp2, dst, src)),
+        Op::Sin { dst, src } => Some((VecUnOp::Sin, dst, src)),
+        Op::Cos { dst, src } => Some((VecUnOp::Cos, dst, src)),
+        _ => None,
+    }
+}
 
 /// Most sweeps `fold_constant_branches` runs. Each sweep folds every branch it finds, so a
 /// straight-line shader converges in one; a chain of folds that only exposes the next one costs

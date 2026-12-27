@@ -266,7 +266,7 @@ pub(super) fn front_to_back_sort_is_stable_for_coplanar_ties() {
 }
 
 #[test]
-pub(super) fn depth_test_disabled_skips_depth_writes_and_takes_solid_path() {
+pub(super) fn depth_test_disabled_skips_depth_writes() {
     let prog = red();
     let mut st = state(32, 32);
     st.depth = DepthState {
@@ -289,10 +289,6 @@ pub(super) fn depth_test_disabled_skips_depth_writes_and_takes_solid_path() {
         &mut t,
         &mut vm,
     );
-    assert!(
-        raster.solid_path_tiles > 0,
-        "depth-free solid fill must use the solid path"
-    );
     assert_eq!(pixel(&t, 4, 4), [255, 0, 0, 255]);
     t.materialize_depth();
     assert!(
@@ -300,8 +296,7 @@ pub(super) fn depth_test_disabled_skips_depth_writes_and_takes_solid_path() {
         "DEPTH_TEST off must ignore DEPTH_WRITEMASK"
     );
 
-    // Negative control: with the depth test on, the same draw writes depth and leaves
-    // the solid path for the generic one.
+    // Negative control: with the depth test on, the same draw writes depth.
     let mut on = st;
     on.depth.test_enabled = true;
     let mut t = target(32, 32);
@@ -317,10 +312,6 @@ pub(super) fn depth_test_disabled_skips_depth_writes_and_takes_solid_path() {
         &on,
         &mut t,
         &mut vm,
-    );
-    assert_eq!(
-        raster.solid_path_tiles, 0,
-        "a depth-tested draw is not the solid path"
     );
     t.materialize_depth();
     assert!(

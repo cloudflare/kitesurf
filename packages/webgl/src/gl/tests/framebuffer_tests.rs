@@ -2392,7 +2392,8 @@ fn tex_sub_image_2d_refuses_a_promotion_over_the_budget() {
 
 /// `setup_state_stable` must be decided on the wide op stream, before `compact_for_program`
 /// empties it into `fast_ops`, or a program whose draw ops rewrite a uniform register looks
-/// stable and the second draw reuses its stale setup.
+/// stable and the second draw reuses its stale setup. The draw below only reads its uniform,
+/// so its setup is stable and both draws must still agree.
 #[test]
 fn unstable_setup_reruns_init_draw_on_every_draw() {
     let mut ctx = context(GlApi::WebGl1);
@@ -2410,8 +2411,8 @@ fn unstable_setup_reruns_init_draw_on_every_draw() {
     ctx.uniform1f(n, 1.0);
     let program = ctx.programs.get(&prog).expect("program");
     assert!(
-        !program.vs_setup_stable,
-        "the draw stream rewrites a uniform register"
+        program.vs_setup_stable,
+        "the draw stream leaves every setup register alone"
     );
     let compiled = program.compiled.as_ref().expect("compiled");
     assert!(
@@ -2440,6 +2441,25 @@ fn unstable_setup_reruns_init_draw_on_every_draw() {
         "draw two must re-run init_draw instead of reusing stale setup"
     );
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
+    // A body that does rewrite a setup register is what makes the state unstable.
+    let raw = RawShader {
+        stage: ShaderStage::Vertex,
+        ops: vec![
+            Op::Add { dst: 0, a: 0, b: 1 },
+            Op::StoreOutput { slot: 0, src: 0 },
+        ],
+        num_regs: 2,
+        const_inits: vec![(1, 1.0)],
+        uniform_inits: vec![(0, 0)],
+        one_reg: 0,
+        reflection: ShaderReflection::default(),
+    };
+    let unstable = opt::optimize_and_verify(raw).expect("optimizes");
+    assert!(
+        !setup_state_stable(&unstable),
+        "a body that rewrites a uniform register makes the setup unstable: {:?}",
+        unstable.ops
+    );
 }
 
 #[test]

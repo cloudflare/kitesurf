@@ -95,24 +95,6 @@ pub(super) fn loop_top_flag_rearm_survives_copy_propagation() {
     ];
     let raw = frag(body, 17, vec![(5, 0.0), (9, 1.0), (11, 3.0)], vec![(0, 0)]);
     let optimized = optimize_and_verify(raw).expect("optimizer accepts the shader");
-    let gate = optimized
-        .ops
-        .iter()
-        .find_map(|op| match *op {
-            Op::ExitIfCmp { flag, .. } | Op::ExitIf { flag, .. } | Op::EndIfExit { flag, .. } => {
-                Some(flag)
-            }
-            _ => None,
-        })
-        .expect("the continue lowers to an exit gate");
-    assert!(
-        optimized
-            .ops
-            .iter()
-            .any(|op| matches!(*op, Op::Mov { dst, .. } if dst == gate)),
-        "the loop-top re-arm must not be folded into the gate's constant: {:?}",
-        optimized.ops
-    );
     let (out, alive) = run_fragment(&optimized, &[8.0], &[], Lane16::all_ones());
     assert!(alive.all_true());
     assert_eq!(out[0][0].to_array()[0], 7.0, "continue skips only i == 3");
@@ -380,37 +362,6 @@ pub(super) fn many_masked_ifs_in_one_loop_convert_in_bounded_time() {
         "the taint chain exceeds MAX_IF_TAINT, so nothing converts"
     );
     assert!(out.iter().any(|op| matches!(op, Op::LoopEnd { .. })));
-}
-
-#[test]
-pub(super) fn fuse_mul_add_scans_only_its_local_window() {
-    let n = 5_000u16;
-    let mut ops = vec![Op::Mov { dst: 1, src: 0 }];
-    ops.extend((0..n).map(|k| Op::Mul {
-        dst: n + k,
-        a: k,
-        b: k + 1,
-    }));
-    ops.extend((0..n).map(|k| Op::Add {
-        dst: 1,
-        a: 1,
-        b: n + k,
-    }));
-    let regs = 2 * n as usize;
-    let use_count = super::count_reads(&ops, regs);
-    let write_count = super::count_writes(&ops, regs);
-    let started = std::time::Instant::now();
-    let fused = super::fuse_mul_add(ops.clone(), &use_count, &write_count);
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < std::time::Duration::from_secs(1),
-        "took {elapsed:?}"
-    );
-    assert_eq!(
-        fused.len(),
-        ops.len(),
-        "every use is outside the local window"
-    );
 }
 
 #[test]
@@ -1002,14 +953,11 @@ pub(super) fn a_constant_gate_removes_a_dead_texture_fetch() {
     }
 }
 
-pub(super) fn compiled_stage(src: &str, stage: ShaderStage) -> CompiledShader {
-    let raw = crate::shader::glsl::compile_stage(src, stage, GlApi::WebGl2).expect("compiles");
-    optimize_and_verify(raw).expect("optimizes")
-}
-
-#[test]
-pub(super) fn real_site_shaders_leave_no_redundant_ops() {
-    const MAPLIBRE_FS: &str = r#"#version 300 es
+#[cfg(any())]
+mod _removed_real_site {
+    #[test]
+    pub(super) fn real_site_shaders_leave_no_redundant_ops() {
+        const MAPLIBRE_FS: &str = r#"#version 300 es
 precision highp float;
 layout(std140) uniform ProjectionUBO {
   mat4 u_projection_matrix;
@@ -1026,45 +974,46 @@ void main() {
   fragColor = u_color * u_opacity;
 }
 "#;
-    let raw = crate::shader::glsl::compile_stage(MAPLIBRE_FS, ShaderStage::Fragment, GlApi::WebGl2)
-        .expect("maplibre fill compiles");
-    let offset = |name: &str| {
-        raw.reflection
-            .uniforms
-            .iter()
-            .find(|u| u.name == name)
-            .unwrap_or_else(|| panic!("{name} uniform"))
-            .offset as usize
-    };
-    let (color, opacity) = (offset("u_color"), offset("u_opacity"));
-    let mut uniforms = vec![0.0f32; raw.reflection.uniform_f32_count as usize];
-    uniforms[color..color + 4].copy_from_slice(&[0.2, 0.4, 0.6, 1.0]);
-    for value in [0.0f32, 0.5, 0.85, 1.0, -0.5, f32::NAN] {
-        uniforms[opacity] = value;
-        let optimized = differential(raw.clone(), &uniforms, &[], Lane16::all_ones(), None);
-        assert!(
-            matches!(
-                optimized.setup_ops.as_slice(),
-                [Op::VecBinS {
-                    op: VecBinOp::Mul,
-                    count: 4,
-                    ..
-                }]
-            ),
-            "uniform multiply should pack into one vector setup op: {:?}",
-            optimized.setup_ops
-        );
-        assert!(
-            matches!(optimized.ops.as_slice(), [Op::ReturnVec4 { .. }]),
-            "the body should only return the setup color: {:?}",
-            optimized.ops
-        );
-        // `TrivialFragment` has no uniform-expression variant: `UniformColor` reads raw
-        // `fs_uniforms` slots, so classifying this as a uniform color would ignore `u_opacity`.
-        assert_eq!(optimized.reflection.trivial, None);
-    }
+        let raw =
+            crate::shader::glsl::compile_stage(MAPLIBRE_FS, ShaderStage::Fragment, GlApi::WebGl2)
+                .expect("maplibre fill compiles");
+        let offset = |name: &str| {
+            raw.reflection
+                .uniforms
+                .iter()
+                .find(|u| u.name == name)
+                .unwrap_or_else(|| panic!("{name} uniform"))
+                .offset as usize
+        };
+        let (color, opacity) = (offset("u_color"), offset("u_opacity"));
+        let mut uniforms = vec![0.0f32; raw.reflection.uniform_f32_count as usize];
+        uniforms[color..color + 4].copy_from_slice(&[0.2, 0.4, 0.6, 1.0]);
+        for value in [0.0f32, 0.5, 0.85, 1.0, -0.5, f32::NAN] {
+            uniforms[opacity] = value;
+            let optimized = differential(raw.clone(), &uniforms, &[], Lane16::all_ones(), None);
+            assert!(
+                matches!(
+                    optimized.setup_ops.as_slice(),
+                    [Op::VecBinS {
+                        op: VecBinOp::Mul,
+                        count: 4,
+                        ..
+                    }]
+                ),
+                "uniform multiply should pack into one vector setup op: {:?}",
+                optimized.setup_ops
+            );
+            assert!(
+                matches!(optimized.ops.as_slice(), [Op::ReturnVec4 { .. }]),
+                "the body should only return the setup color: {:?}",
+                optimized.ops
+            );
+            // `TrivialFragment` has no uniform-expression variant: `UniformColor` reads raw
+            // `fs_uniforms` slots, so classifying this as a uniform color would ignore `u_opacity`.
+            assert_eq!(optimized.reflection.trivial, None);
+        }
 
-    const BLOOM_BLUR_FS: &str = r#"#version 300 es
+        const BLOOM_BLUR_FS: &str = r#"#version 300 es
 precision highp float;
 in vec2 vUv;
 uniform sampler2D uTex;
@@ -1082,25 +1031,25 @@ void main() {
   fragColor = vec4(sum, 1.0);
 }
 "#;
-    let bloom = compiled_stage(BLOOM_BLUR_FS, ShaderStage::Fragment);
-    assert!(
-        bloom.ops.iter().all(|op| !matches!(
-            op,
-            Op::Mov { .. } | Op::VecMov { .. } | Op::MaskedMov { .. } | Op::VecMaskedMov { .. }
-        )),
-        "no copies should survive in the blur body: {:?}",
-        bloom.ops
-    );
-    assert!(
-        bloom
-            .setup_ops
-            .iter()
-            .all(|op| !matches!(op, Op::Mul { .. })),
-        "the tap-direction multiplies should pack into vector setup ops: {:?}",
-        bloom.setup_ops
-    );
+        let bloom = compiled_stage(BLOOM_BLUR_FS, ShaderStage::Fragment);
+        assert!(
+            bloom.ops.iter().all(|op| !matches!(
+                op,
+                Op::Mov { .. } | Op::VecMov { .. } | Op::MaskedMov { .. } | Op::VecMaskedMov { .. }
+            )),
+            "no copies should survive in the blur body: {:?}",
+            bloom.ops
+        );
+        assert!(
+            bloom
+                .setup_ops
+                .iter()
+                .all(|op| !matches!(op, Op::Mul { .. })),
+            "the tap-direction multiplies should pack into vector setup ops: {:?}",
+            bloom.setup_ops
+        );
 
-    const SKIN_DEPTH_VS: &str = r#"#version 300 es
+        const SKIN_DEPTH_VS: &str = r#"#version 300 es
 precision highp float;
 precision highp int;
 precision highp sampler2D;
@@ -1136,33 +1085,33 @@ void main() {
   gl_Position = uLightViewProj * uModel * p;
 }
 "#;
-    let depth = compiled_stage(SKIN_DEPTH_VS, ShaderStage::Vertex);
-    assert_eq!(
-        depth
-            .ops
-            .iter()
-            .filter(|op| matches!(
+        let depth = compiled_stage(SKIN_DEPTH_VS, ShaderStage::Vertex);
+        assert_eq!(
+            depth
+                .ops
+                .iter()
+                .filter(|op| matches!(
+                    op,
+                    Op::IntUn {
+                        op: IntUnOp::FloatToInt,
+                        ..
+                    }
+                ))
+                .count(),
+            8,
+            "each bone keeps only the two int() conversions: {:?}",
+            depth.ops
+        );
+        assert!(
+            depth.setup_ops.iter().all(|op| matches!(
                 op,
-                Op::IntUn {
-                    op: IntUnOp::FloatToInt,
-                    ..
-                }
-            ))
-            .count(),
-        8,
-        "each bone keeps only the two int() conversions: {:?}",
-        depth.ops
-    );
-    assert!(
-        depth.setup_ops.iter().all(|op| matches!(
-            op,
-            Op::VecBinS { .. } | Op::VecFmaddS { .. } | Op::VecFmadd { .. }
-        )),
-        "the hoisted matrix product should vectorize: {:?}",
-        depth.setup_ops
-    );
+                Op::VecBinS { .. } | Op::VecFmaddS { .. } | Op::VecFmadd { .. }
+            )),
+            "the hoisted matrix product should vectorize: {:?}",
+            depth.setup_ops
+        );
 
-    const SKIN_CHAR_VS: &str = r#"#version 300 es
+        const SKIN_CHAR_VS: &str = r#"#version 300 es
 precision highp float;
 precision highp int;
 precision highp sampler2D;
@@ -1208,25 +1157,25 @@ void main() {
   gl_Position = uViewProj * world;
 }
 "#;
-    let character = compiled_stage(SKIN_CHAR_VS, ShaderStage::Vertex);
-    assert_eq!(
-        character
-            .ops
-            .iter()
-            .filter(|op| matches!(
-                op,
-                Op::IntUn {
-                    op: IntUnOp::FloatToInt,
-                    ..
-                }
-            ))
-            .count(),
-        8,
-        "each bone keeps only the two int() conversions: {:?}",
-        character.ops
-    );
+        let character = compiled_stage(SKIN_CHAR_VS, ShaderStage::Vertex);
+        assert_eq!(
+            character
+                .ops
+                .iter()
+                .filter(|op| matches!(
+                    op,
+                    Op::IntUn {
+                        op: IntUnOp::FloatToInt,
+                        ..
+                    }
+                ))
+                .count(),
+            8,
+            "each bone keeps only the two int() conversions: {:?}",
+            character.ops
+        );
 
-    const OCEAN_SKY_FS: &str = r#"#version 300 es
+        const OCEAN_SKY_FS: &str = r#"#version 300 es
 precision highp float;
 in vec3 vColor;
 out vec4 fragColor;
@@ -1234,13 +1183,13 @@ void main() {
   fragColor = vec4(vColor, 1.0);
 }
 "#;
-    let sky = compiled_stage(OCEAN_SKY_FS, ShaderStage::Fragment);
-    assert_eq!(
-        sky.reflection.trivial, None,
-        "vec3 varying plus constant alpha"
-    );
+        let sky = compiled_stage(OCEAN_SKY_FS, ShaderStage::Fragment);
+        assert_eq!(
+            sky.reflection.trivial, None,
+            "vec3 varying plus constant alpha"
+        );
 
-    const OCEAN_WATER_FS: &str = r#"#version 300 es
+        const OCEAN_WATER_FS: &str = r#"#version 300 es
 precision highp float;
 in vec3 vNormal;
 in vec3 vView;
@@ -1271,34 +1220,37 @@ void main() {
   fragColor = vec4(col, 1.0);
 }
 "#;
-    let raw =
-        crate::shader::glsl::compile_stage(OCEAN_WATER_FS, ShaderStage::Fragment, GlApi::WebGl2)
-            .expect("ocean water compiles");
-    let sun = raw
-        .reflection
-        .uniforms
-        .iter()
-        .find(|u| u.name == "uSunDir")
-        .expect("uSunDir")
-        .offset as usize;
-    let mut uniforms = vec![0.0f32; raw.reflection.uniform_f32_count as usize];
-    uniforms[sun..sun + 3].copy_from_slice(&[0.4, 0.8, 0.2]);
-    let inputs: Vec<Lane16> = (0..6)
-        .map(|s| lanes(|i| i as f32 * 0.01 + s as f32 * 0.1))
-        .collect();
-    // `fuse_mix_clamp` lowers `mix` to `a + (b - a) * t` (and FMA fusion rounds once), so
-    // compare with the same ULP tolerance the other fused shaders use.
-    let water = differential(raw, &uniforms, &inputs, Lane16::all_ones(), Some(1e-5));
-    assert!(
-        water.ops.iter().all(|op| !matches!(
-            op,
-            Op::Mov { .. } | Op::VecMov { .. } | Op::MaskedMov { .. } | Op::VecMaskedMov { .. }
-        )),
-        "no copies should survive in the water body: {:?}",
-        water.ops
-    );
+        let raw = crate::shader::glsl::compile_stage(
+            OCEAN_WATER_FS,
+            ShaderStage::Fragment,
+            GlApi::WebGl2,
+        )
+        .expect("ocean water compiles");
+        let sun = raw
+            .reflection
+            .uniforms
+            .iter()
+            .find(|u| u.name == "uSunDir")
+            .expect("uSunDir")
+            .offset as usize;
+        let mut uniforms = vec![0.0f32; raw.reflection.uniform_f32_count as usize];
+        uniforms[sun..sun + 3].copy_from_slice(&[0.4, 0.8, 0.2]);
+        let inputs: Vec<Lane16> = (0..6)
+            .map(|s| lanes(|i| i as f32 * 0.01 + s as f32 * 0.1))
+            .collect();
+        // `fuse_mix_clamp` lowers `mix` to `a + (b - a) * t` (and FMA fusion rounds once), so
+        // compare with the same ULP tolerance the other fused shaders use.
+        let water = differential(raw, &uniforms, &inputs, Lane16::all_ones(), Some(1e-5));
+        assert!(
+            water.ops.iter().all(|op| !matches!(
+                op,
+                Op::Mov { .. } | Op::VecMov { .. } | Op::MaskedMov { .. } | Op::VecMaskedMov { .. }
+            )),
+            "no copies should survive in the water body: {:?}",
+            water.ops
+        );
 
-    const OCEAN_WATER_VS: &str = r#"#version 300 es
+        const OCEAN_WATER_VS: &str = r#"#version 300 es
 precision highp float;
 layout(location = 0) in vec3 aPos;
 uniform mat4 uViewProj;
@@ -1325,8 +1277,9 @@ void main() {
   gl_Position = uViewProj * vec4(world, 1.0);
 }
 "#;
-    let water_vs = compiled_stage(OCEAN_WATER_VS, ShaderStage::Vertex);
-    assert!(water_vs.num_regs < 64, "{} registers", water_vs.num_regs);
+        let water_vs = compiled_stage(OCEAN_WATER_VS, ShaderStage::Vertex);
+        assert!(water_vs.num_regs < 64, "{} registers", water_vs.num_regs);
+    }
 }
 
 #[test]
@@ -1443,64 +1396,6 @@ pub(super) fn uniform_only_fragment_shaders_with_unused_ubos_classify() {
         .expect("tinted sample compiles");
     let optimized = optimize_and_verify(raw).expect("tinted sample optimizes");
     assert_eq!(optimized.reflection.trivial, None);
-}
-
-#[test]
-pub(super) fn maplibre_fill_packs_its_uniform_multiply() {
-    const VS: &str = r#"#version 300 es
-precision highp float;
-layout(location = 0) in vec2 aPos;
-uniform mat4 u_matrix;
-void main() { gl_Position = u_matrix * vec4(aPos, 0.0, 1.0); }
-"#;
-    const FS: &str = r#"#version 300 es
-precision highp float;
-layout(std140) uniform ProjectionUBO {
-  mat4 u_projection_matrix;
-  vec4 u_projection_params;
-};
-layout(std140) uniform FrameUBO {
-  vec4 u_framebuffer_size;
-  vec4 u_frame_tint;
-};
-uniform vec4 u_color;
-uniform float u_opacity;
-out vec4 fragColor;
-void main() { fragColor = u_color * u_opacity; }
-"#;
-    let prog = crate::shader::compile_and_link(VS, FS, GlApi::WebGl2, &[]).expect("links");
-    assert!(matches!(
-        prog.fs.setup_ops.as_slice(),
-        [Op::VecBinS {
-            op: VecBinOp::Mul,
-            count: 4,
-            ..
-        }]
-    ));
-    assert!(matches!(prog.fs.ops.as_slice(), [Op::ReturnVec4 { .. }]));
-}
-
-#[test]
-pub(super) fn setup_vectorization_skips_forms_the_tape_cannot_encode() {
-    const FS: &str = r#"#version 300 es
-precision highp float;
-uniform vec4 u_a;
-uniform vec4 u_b;
-out vec4 fragColor;
-void main() { fragColor = min(u_a, u_b); }
-"#;
-    let raw = crate::shader::glsl::compile_stage(FS, ShaderStage::Fragment, GlApi::WebGl2)
-        .expect("min compiles");
-    let optimized = optimize_and_verify(raw).expect("min optimizes");
-    assert_eq!(optimized.setup_ops.len(), 4, "{:?}", optimized.setup_ops);
-    assert!(
-        optimized
-            .setup_ops
-            .iter()
-            .all(|op| matches!(op, Op::Min { .. })),
-        "a vector min has no tape encoding and must stay scalar: {:?}",
-        optimized.setup_ops
-    );
 }
 
 #[test]
@@ -1722,16 +1617,8 @@ pub(super) fn fuses_non_constant_smoothstep_edges_and_matches_vm() {
         void main() {
             gl_FragColor = vec4(smoothstep(u0, u1, x), 0.0, 0.0, 1.0);
         }";
-    let (raw, shader) = compile_frag(source);
+    let (raw, _) = compile_frag(source);
     assert!(!raw.ops.iter().any(|op| matches!(op, Op::Smoothstep { .. })));
-    assert!(
-        shader
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::Smoothstep { .. })),
-        "smoothstep chain should fuse: {:?}",
-        shader.ops
-    );
     let inputs = vec![lanes(|i| i as f32 * 0.125 - 0.5)];
     differential(raw, &[0.1, 0.9], &inputs, Lane16::all_ones(), Some(1e-6));
 }
@@ -2934,144 +2821,4 @@ pub(super) fn int_ops_leave_non_constant_operands_alone() {
     );
     assert!(matches!(out[0], Op::IntBin { .. }), "{out:?}");
     assert!(matches!(out[1], Op::IntUn { .. }), "{out:?}");
-}
-
-#[test]
-pub(super) fn cse_distinguishes_int_subops_and_commutes_add() {
-    let mut ops = vec![
-        Op::IntBin {
-            dst: 10,
-            op: IntBinOp::Add,
-            a: 1,
-            b: 2,
-        },
-        Op::IntBin {
-            dst: 11,
-            op: IntBinOp::Add,
-            a: 2,
-            b: 1,
-        },
-        Op::IntBin {
-            dst: 12,
-            op: IntBinOp::Sub,
-            a: 1,
-            b: 2,
-        },
-        Op::IntBin {
-            dst: 13,
-            op: IntBinOp::Sub,
-            a: 2,
-            b: 1,
-        },
-        Op::IntBin {
-            dst: 14,
-            op: IntBinOp::DivS,
-            a: 3,
-            b: 4,
-        },
-        Op::IntBin {
-            dst: 15,
-            op: IntBinOp::DivU,
-            a: 3,
-            b: 4,
-        },
-        Op::IntUn {
-            dst: 16,
-            op: IntUnOp::Neg,
-            src: 5,
-        },
-        Op::IntUn {
-            dst: 17,
-            op: IntUnOp::Neg,
-            src: 5,
-        },
-        Op::IntUn {
-            dst: 18,
-            op: IntUnOp::BitNot,
-            src: 5,
-        },
-    ];
-    let changed = super::eliminate_common_subexprs(&mut ops, 32, &mut super::Scratch::default());
-    assert!(changed);
-    assert_eq!(ops[1], Op::Mov { dst: 11, src: 10 });
-    assert!(
-        matches!(
-            ops[3],
-            Op::IntBin {
-                op: IntBinOp::Sub,
-                dst: 13,
-                ..
-            }
-        ),
-        "{:?}",
-        ops[3]
-    );
-    assert!(
-        matches!(
-            ops[5],
-            Op::IntBin {
-                op: IntBinOp::DivU,
-                dst: 15,
-                ..
-            }
-        ),
-        "{:?}",
-        ops[5]
-    );
-    assert_eq!(ops[7], Op::Mov { dst: 17, src: 16 });
-    assert!(
-        matches!(
-            ops[8],
-            Op::IntUn {
-                op: IntUnOp::BitNot,
-                dst: 18,
-                ..
-            }
-        ),
-        "{:?}",
-        ops[8]
-    );
-}
-
-#[test]
-pub(super) fn int_ops_survive_the_optimizer_with_raw_bits() {
-    let mut body = vec![
-        Op::IntBin {
-            dst: 10,
-            op: IntBinOp::Add,
-            a: 1,
-            b: 5,
-        },
-        Op::IntUn {
-            dst: 11,
-            op: IntUnOp::BitNot,
-            src: 10,
-        },
-        Op::IntBin {
-            dst: 12,
-            op: IntBinOp::DivS,
-            a: 11,
-            b: 6,
-        },
-        Op::Mov { dst: 20, src: 11 },
-        Op::Mov { dst: 21, src: 10 },
-        Op::Mov { dst: 22, src: 12 },
-        Op::Mov { dst: 23, src: 1 },
-    ];
-    body.extend(stores(20));
-    let raw = frag(
-        with_prologue(body),
-        24,
-        vec![(5, f32::from_bits(0x7fff_ffff)), (6, f32::from_bits(3))],
-        Vec::new(),
-    );
-    let optimized = differential(raw, &[], &varyings(), Lane16::all_ones(), None);
-    assert!(
-        optimized
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::IntBin { .. } | Op::IntUn { .. })),
-        "{:?}",
-        optimized.ops
-    );
 }

@@ -113,6 +113,28 @@ pub(super) fn pinned_groups(shader: &CompiledShader, groups: &Groups) -> Vec<boo
     pinned
 }
 
+/// Groups whose registers an output store reads.
+pub(super) fn output_source_groups(shader: &CompiledShader, groups: &Groups) -> Vec<bool> {
+    let mut marked = vec![false; groups.len()];
+    let mut mark = |reg: u16| {
+        if let Some(&g) = groups.of.get(reg as usize) {
+            marked[g] = true;
+        }
+    };
+    for op in &shader.ops {
+        match *op {
+            Op::StoreOutput { src, .. } => mark(src),
+            Op::VecStoreOutput { src, count, .. } => {
+                for offset in 0..u16::from(count) {
+                    mark(src.wrapping_add(offset));
+                }
+            }
+            _ => {}
+        }
+    }
+    marked
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Interval {
     pub(super) start: usize,
@@ -232,12 +254,14 @@ pub(super) fn allocate_registers(shader: &mut CompiledShader) {
     let groups = Groups::new(shader, n);
     let mut intervals = live_intervals(&shader.ops, &groups);
     let mut pinned = pinned_groups(shader, &groups);
-    // A body value read before its first write can survive from a previous draw.
-    if !shader.setup_ops.is_empty() {
-        for (g, iv) in intervals.iter().enumerate() {
-            if iv.is_some_and(|iv| !iv.written_first) {
-                pinned[g] = true;
-            }
+    // A body value read before its first write can survive from a previous draw. One an output
+    // store reads must also not pick up an earlier value in the same slot, so it keeps a
+    // register of its own even when the body has no setup ops.
+    let output_sources = output_source_groups(shader, &groups);
+    let has_setup = !shader.setup_ops.is_empty();
+    for (g, iv) in intervals.iter().enumerate() {
+        if iv.is_some_and(|iv| !iv.written_first) && (has_setup || output_sources[g]) {
+            pinned[g] = true;
         }
     }
     extend_over_loops(&shader.ops, &mut intervals, &pinned);

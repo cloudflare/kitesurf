@@ -519,8 +519,6 @@ fn encode(op: Op, idx: u16) -> Option<FastOp> {
         Op::EndIfExit { flag, skip } => br(Tag::EndIfExit, [flag, 0, 0], 1, (0, 0), skip),
         Op::ReturnVec4 { src } => br(Tag::ReturnVec4, [src, 0, 0], 1, (0, 0), 0),
         Op::Discard => br(Tag::Discard, [0; 3], 0, (0, 0), 0),
-        // `len` counts the packed ops that follow, so the marker itself is self-contained.
-        Op::UniformSpan { len } => Some(FastOp::new(Tag::UniformSpan, 0, 0, 0, 0, 0, len)),
         // Every cold op shares one out-of-line handler keyed by its `Op` index.
         _ => esc(Tag::Slow, idx),
     }
@@ -544,9 +542,6 @@ pub(in crate::shader::vm) fn compile(ops: &[Op], out: &mut Vec<FastOp>) -> bool 
     let Some(raw) = encode_all(ops) else {
         return false;
     };
-    if !spans_supported(&raw) {
-        return false;
-    }
     // Escape ops index the wide stream by original op index, so keep this stream unfused:
     // `vm::run` only calls the packed loop when its length matches the wide op count.
     if raw.iter().any(needs_wide) {
@@ -577,84 +572,12 @@ fn needs_wide(fast: &FastOp) -> bool {
     }
 }
 
-/// Tags `exec_uniform_span` can evaluate on one `Lane4`. The span emitter only admits these ops,
-/// so a missing tag here means the stream must keep the wide interpreter.
-const SPAN_TAGS: &[u8] = &[
-    Tag::Mov,
-    Tag::LoadConst,
-    Tag::Add,
-    Tag::Sub,
-    Tag::Mul,
-    Tag::Div,
-    Tag::MulAdd,
-    Tag::Neg,
-    Tag::Min,
-    Tag::Max,
-    Tag::Sqrt,
-    Tag::Rsqrt,
-    Tag::Abs,
-    Tag::Floor,
-    Tag::Fract,
-    Tag::Dot3,
-    Tag::Cross3,
-    Tag::Reflect3,
-    Tag::Smoothstep,
-    Tag::UnaryMath,
-    Tag::SinCos,
-    Tag::BinaryMath,
-    Tag::Lt,
-    Tag::Le,
-    Tag::Gt,
-    Tag::Ge,
-    Tag::Eq,
-    Tag::Ne,
-    Tag::VecMov,
-    Tag::VecBin,
-    Tag::VecBinS,
-    Tag::VecUn,
-    Tag::VecFmaddS,
-    Tag::VecFmadd,
-    Tag::VecFmsubS,
-    Tag::VecMixS,
-    Tag::VecClampS,
-    Tag::IntBin,
-    Tag::IntUn,
-];
-
-#[inline(always)]
-pub(super) fn span_tag_supported(tag: u8) -> bool {
-    SPAN_TAGS.contains(&tag)
-}
-
-/// True when every `UniformSpan` in `ops` stays in bounds and encloses supported, non-nested ops.
-fn spans_supported(ops: &[FastOp]) -> bool {
-    let mut pc = 0usize;
-    while pc < ops.len() {
-        if ops[pc].tag() == Tag::UniformSpan {
-            let len = usize::from(ops[pc].imm());
-            let Some(span) = ops.get(pc + 1..pc + 1 + len) else {
-                return false;
-            };
-            if span
-                .iter()
-                .any(|op| op.tag() == Tag::UniformSpan || !span_tag_supported(op.tag()))
-            {
-                return false;
-            }
-            pc += 1 + len;
-        } else {
-            pc += 1;
-        }
-    }
-    true
-}
-
 /// Lowers `ops` into a self-contained packed stream for `CompiledShader::compact_for_program`.
 /// `None` when an op cannot encode compactly or still needs the wide stream, so the caller keeps
 /// `ops` and the VM's `sync_fast` path; a lowered program never reads `slow_ops`.
 pub(crate) fn try_lower(ops: &[Op]) -> Option<Box<[FastOp]>> {
     let raw = encode_all(ops)?;
-    if raw.iter().any(needs_wide) || !spans_supported(&raw) {
+    if raw.iter().any(needs_wide) {
         return None;
     }
     Some(fuse_ops(&raw)?.into_boxed_slice())

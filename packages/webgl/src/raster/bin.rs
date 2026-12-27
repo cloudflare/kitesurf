@@ -377,22 +377,6 @@ fn indexed_row(
     vertex_row(vertices, stride, row)
 }
 
-/// The three vertex rows of one indexed triangle, or `None` when a slot is out of range.
-fn indexed_tri<'a>(
-    vertices: &'a [f32],
-    stride: usize,
-    rows: usize,
-    base: usize,
-    slots: &[u32],
-) -> Option<(&'a [f32], &'a [f32], &'a [f32])> {
-    let &[a, b, c] = slots.first_chunk::<3>()?;
-    Some((
-        indexed_row(vertices, stride, rows, base, a)?,
-        indexed_row(vertices, stride, rows, base, b)?,
-        indexed_row(vertices, stride, rows, base, c)?,
-    ))
-}
-
 /// Geometry-only triangle record for the edge, winding, and bias math.
 fn geometry_tri(a: &[f32; 4], b: &[f32; 4], c: &[f32; 4], inv_area: f32) -> PreparedTri {
     PreparedTri {
@@ -561,21 +545,17 @@ impl Binner<'_> {
         stride: usize,
         scratch: &mut ClipScratch,
     ) {
-        let pairs = can_collapse_rect(self.ctx);
-        if !pairs {
-            self.reserve_estimate(mode_tri_count(mode, vertices, stride));
-        }
-        self.emit_mode_tris(mode, vertices, stride, scratch, pairs);
+        self.reserve_estimate(mode_tri_count(mode, vertices, stride));
+        self.emit_mode_tris(mode, vertices, stride, scratch);
     }
 
-    /// Emits every triangle of `mode`, pairing consecutive ones when a rect may collapse.
+    /// Emits every triangle of `mode`.
     fn emit_mode_tris(
         &mut self,
         mode: PrimitiveMode,
         vertices: &[f32],
         stride: usize,
         scratch: &mut ClipScratch,
-        pairs: bool,
     ) {
         let count = mode_tri_count(mode, vertices, stride);
         let mut i = 0usize;
@@ -583,16 +563,6 @@ impl Binner<'_> {
             let Some(t0) = mode_tri(mode, vertices, stride, i) else {
                 return;
             };
-            let next = if pairs && i + 1 < count {
-                mode_tri(mode, vertices, stride, i + 1)
-            } else {
-                None
-            };
-            if let Some(t1) = next {
-                self.emit_pair(t0, t1, scratch);
-                i += 2;
-                continue;
-            }
             self.emit_triangle(t0.0, t0.1, t0.2, scratch);
             i += 1;
         }
@@ -618,10 +588,6 @@ impl Binner<'_> {
             instances,
         } = indexed;
         if self.oom || slots.len() < 3 || unique_len == 0 || instances == 0 || stride == 0 {
-            return;
-        }
-        if can_collapse_rect(self.ctx) && unique_len.saturating_mul(2) >= slots.len() {
-            self.emit_indexed_pairs(vertices, stride, unique_len, instances, slots, scratch);
             return;
         }
         let Some(proj_count) = unique_len.checked_mul(instances) else {
@@ -766,45 +732,6 @@ impl Binner<'_> {
         }
     }
 
-    /// Emits indexed triangles in consecutive pairs so an axis-aligned screen rect can collapse.
-    #[inline(never)]
-    fn emit_indexed_pairs(
-        &mut self,
-        vertices: &[f32],
-        stride: usize,
-        unique_len: usize,
-        instances: usize,
-        slots: &[u32],
-        scratch: &mut ClipScratch,
-    ) {
-        let Some(rows) = unique_len.checked_mul(instances) else {
-            self.oom = true;
-            return;
-        };
-        for instance in 0..instances {
-            let Some(base) = instance.checked_mul(unique_len) else {
-                self.oom = true;
-                return;
-            };
-            let mut chunks = slots.chunks_exact(3);
-            while let Some(t0) = chunks.next() {
-                if self.oom {
-                    return;
-                }
-                let Some(tri0) = indexed_tri(vertices, stride, rows, base, t0) else {
-                    continue;
-                };
-                let tri1 = chunks
-                    .next()
-                    .and_then(|t1| indexed_tri(vertices, stride, rows, base, t1));
-                match tri1 {
-                    Some(tri1) => self.emit_pair(tri0, tri1, scratch),
-                    None => self.emit_triangle(tri0.0, tri0.1, tri0.2, scratch),
-                }
-            }
-        }
-    }
-
     pub(super) fn emit_triangle(
         &mut self,
         a: &[f32],
@@ -918,84 +845,12 @@ impl Binner<'_> {
         }
     }
 
-    /// Commits one prepared triangle when the projection produced one.
-    fn commit_prepared_opt(
-        &mut self,
-        prepared: Option<&(PreparedPush, [[f32; 4]; 3])>,
-        a: &[f32],
-        b: &[f32],
-        c: &[f32],
-    ) {
-        if let Some((prep, proj)) = prepared {
-            self.commit_prepared(prep, proj, a, b, c);
-        }
-    }
-
     /// Hot path: the triangle is fully in front of the near plane, so it needs no clipping.
     #[inline(never)]
     pub(super) fn emit_unclipped(&mut self, a: &[f32], b: &[f32], c: &[f32]) {
         if let Some((prepared, proj)) = self.project_prepare(a, b, c) {
             self.commit_prepared(&prepared, &proj, a, b, c);
         }
-    }
-
-    /// Emits two consecutive triangles, collapsing an axis-aligned coplanar rect pair.
-    #[inline(never)]
-    fn emit_pair(
-        &mut self,
-        t0: (&[f32], &[f32], &[f32]),
-        t1: (&[f32], &[f32], &[f32]),
-        scratch: &mut ClipScratch,
-    ) {
-        if self.oom {
-            return;
-        }
-        let (a0, b0, c0) = t0;
-        let (a1, b1, c1) = t1;
-        if !tri_unclipped(a0, b0, c0) || !tri_unclipped(a1, b1, c1) {
-            self.emit_triangle(a0, b0, c0, scratch);
-            self.emit_triangle(a1, b1, c1, scratch);
-            return;
-        }
-        let p0 = self.project_prepare(a0, b0, c0);
-        let p1 = self.project_prepare(a1, b1, c1);
-        if let (Some((prep0, proj0)), Some((prep1, _))) = (&p0, &p1) {
-            let n0 = if prep0.swapped {
-                [a0, c0, b0]
-            } else {
-                [a0, b0, c0]
-            };
-            let n1 = if prep1.swapped {
-                [a1, c1, b1]
-            } else {
-                [a1, b1, c1]
-            };
-            let cand0 = RectTri {
-                tri: prep0.tri,
-                vary: n0,
-                flat: c0,
-            };
-            let cand1 = RectTri {
-                tri: prep1.tri,
-                vary: n1,
-                flat: c1,
-            };
-            if let Some(rect) = try_collapse_rect_pair(self.ctx, &cand0, &cand1) {
-                if let Some(vary_base) = self.append_varyings(prep0, proj0, a0, b0, c0) {
-                    let push = PreparedPush {
-                        tri: rect,
-                        swapped: prep0.swapped,
-                    };
-                    self.commit(&push, vary_base);
-                }
-                return;
-            }
-        }
-        self.commit_prepared_opt(p0.as_ref(), a0, b0, c0);
-        if self.oom {
-            return;
-        }
-        self.commit_prepared_opt(p1.as_ref(), a1, b1, c1);
     }
 
     /// Cold path: clips against the near and far planes, then fans the resulting polygon.

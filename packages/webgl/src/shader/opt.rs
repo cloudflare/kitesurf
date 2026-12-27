@@ -3,13 +3,11 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Bytecode optimizer, register allocator, trivial-shader classifier, and bounds verifier.
-//! Pipeline: copy propagation and dead-op elimination, basic-block CSE with `MulAdd`/`SinCos`
-//! fusion, draw-invariant hoisting plus reciprocal division, masked-store sinking, vector-run
-//! coalescing, linear-scan register allocation, then bounds/mask-depth verification.
+//! Pipeline: constant folding, copy propagation and dead-op elimination, reciprocal division,
+//! vector-run coalescing, linear-scan register allocation, then bounds/mask-depth verification.
 
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::BuildHasher;
 
 use crate::math::Lane4;
 use crate::shader::ir::{
@@ -24,11 +22,8 @@ mod common;
 mod const_fold;
 mod control_flow;
 mod copy_prop;
-mod cse;
 mod dce;
-mod fusion;
 mod pipeline;
-mod reduction;
 mod regalloc;
 mod setup;
 mod uniform;
@@ -44,9 +39,7 @@ use common::*;
 use const_fold::*;
 use control_flow::*;
 use copy_prop::*;
-use cse::*;
 use dce::*;
-use fusion::*;
 use regalloc::*;
 use setup::*;
 use uniform::*;

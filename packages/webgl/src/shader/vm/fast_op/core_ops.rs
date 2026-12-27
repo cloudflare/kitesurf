@@ -9,7 +9,7 @@ use super::super::{
 };
 use super::math_ops::{cmp_mask_byte, dot3, exec_mul_add_unary_sin_fast};
 use super::sample_ops::exec_sample_2d_shadow_cached;
-use super::vec_ops::{exec_vec_bin_s_mul_add_fast, exec_vec_op_fast, MARK_DIV_MIX_CHAIN};
+use super::vec_ops::exec_vec_op_fast;
 use super::{FastOp, Tag};
 use crate::math::{Lane16, Lane4};
 use crate::shader::ir::{FastShadowUnit, Op, VecBinOp};
@@ -54,10 +54,10 @@ pub(super) fn exec_sample_2d_shadow_dispatch<'a>(
     exec_sample_2d_shadow_cached(regs, ctx, active, all_active, sample, last_shadow);
 }
 
-/// The `MulMulAddExitVecBin2` stage shared by the single-op arm and the Mandelbrot chain:
-/// squares the pair at `op.b()`, dot-adds the squared components, stores the squared first
-/// component into `op.a()` when `store_sq` is set and pushes the mask of the lanes that stay
-/// in the loop. Returns the dot product, the squared second component and the two active flags.
+/// The `MulMulAddExitVecBin2` stage: squares the pair at `op.b()`, dot-adds the squared
+/// components, stores the squared first component into `op.a()` when `store_sq` is set and pushes
+/// the mask of the lanes that stay in the loop. Returns the dot product, the squared second
+/// component and the two active flags.
 #[inline(always)]
 fn mul_mul_add_exit(
     regs: &mut [Lane16; FAST_REG_CAP],
@@ -106,41 +106,6 @@ pub(super) fn exec_mul_mul_add_exit_vec_bin2(
     u64::from(target) | ((sp as u64 & 0xFF) << 32) | (u64::from(all_active) << 40)
 }
 
-/// Three scalar `Mul`s where the second uses the first result and the third squares the second:
-/// each intermediate stays in a register and only the surviving destinations are stored.
-#[inline(never)]
-pub(super) fn exec_mul_chain3(
-    regs: &mut [Lane16; FAST_REG_CAP],
-    op1: FastOp,
-    op2: FastOp,
-    op3: FastOp,
-) {
-    let (a1, b1, c1) = (op1.a(), op1.b(), op1.c());
-    let (a2, b2, c2) = (op2.a(), op2.b(), op2.c());
-    let a3 = op3.a();
-    let v1 = {
-        let b = regs[usize::from(b1)];
-        let c = if c1 == b1 { b } else { regs[usize::from(c1)] };
-        b.mul(c)
-    };
-    if a1 != a2 && a1 != a3 {
-        regs[usize::from(a1)] = v1;
-    }
-    let b = if b2 == a1 { v1 } else { regs[usize::from(b2)] };
-    let c = if c2 == b2 {
-        b
-    } else if c2 == a1 {
-        v1
-    } else {
-        regs[usize::from(c2)]
-    };
-    let v2 = b.mul(c);
-    if a2 != a3 {
-        regs[usize::from(a2)] = v2;
-    }
-    regs[usize::from(a3)] = v2.mul(v2);
-}
-
 /// One quad of `Norm3`: `d = x*x + y*y + z*z`, then `xyz * rsqrt(max(d, 1e-8))`, matching the
 /// `Lane16` operation order bit for bit.
 #[inline(always)]
@@ -148,251 +113,6 @@ fn norm3_quad(x: Lane4, y: Lane4, z: Lane4) -> (Lane4, Lane4, Lane4) {
     let d = x.mul(x).add(y.mul(y)).add(z.mul(z));
     let inv = d.max(Lane4::splat_f32(1e-8)).rsqrt();
     (x.mul(inv), y.mul(inv), z.mul(inv))
-}
-
-/// Two-lane vector subtract plus the scalar third component and `Norm3`: the differences stay
-/// in locals for the normalization, and the intermediate vector registers are still written.
-#[inline(never)]
-pub(super) fn exec_vec3_sub_norm3(regs: &mut [Lane16; FAST_REG_CAP], op: FastOp) {
-    let base = op.b();
-    let src1 = op.c();
-    let src2 = op.d();
-    let sub_a = op.e();
-    let sub_b = op.imm() as u8;
-    let is_s = op.imm() & 0x100 != 0;
-    let z = regs[usize::from(sub_a)].sub(regs[usize::from(sub_b)]);
-    regs[usize::from(base.wrapping_add(2))] = z;
-    let s1 = usize::from(src1);
-    let s2 = usize::from(src2);
-    let (x0, x1) = if is_s {
-        let s = regs[s2];
-        (s.sub(regs[s1]), s.sub(regs[s1.wrapping_add(1)]))
-    } else {
-        (
-            regs[s1].sub(regs[s2]),
-            regs[s1.wrapping_add(1)].sub(regs[s2.wrapping_add(1)]),
-        )
-    };
-    regs[usize::from(base)] = x0;
-    regs[usize::from(base.wrapping_add(1))] = x1;
-    let dst = op.a();
-    let (o0, o1, o2) = (
-        usize::from(dst),
-        usize::from(dst.wrapping_add(1)),
-        usize::from(dst.wrapping_add(2)),
-    );
-    let zreg = usize::from(base.wrapping_add(2));
-    for q in 0..4usize {
-        let (nx, ny, nz) = norm3_quad(x0.0[q], x1.0[q], regs[zreg].0[q]);
-        regs[o0].0[q] = nx;
-        regs[o1].0[q] = ny;
-        regs[o2].0[q] = nz;
-    }
-}
-
-/// Three chained `SubMulAddFast` bilinear-mix steps: the shared temporary subtract and the two
-/// intermediate mixes stay in registers, and the second/third op words supply their operands.
-#[inline(never)]
-pub(super) fn exec_sub_mul_add_chain(
-    regs: &mut [Lane16; FAST_REG_CAP],
-    op1: FastOp,
-    op2: FastOp,
-    op3: FastOp,
-) {
-    let (a0, b0, c0, d0, e0) = (op1.a(), op1.b(), op1.c(), op1.d(), op1.e());
-    let (a1, b1, c1, d1, e1) = (op2.a(), op2.b(), op2.c(), op2.d(), op2.e());
-    let (a2, b2, c2, d2, e2) = (op3.a(), op3.b(), op3.c(), op3.d(), op3.e());
-    let t1 = regs[usize::from(b0)].sub(regs[usize::from(c0)]);
-    let v1 = t1.mul_add(regs[usize::from(e0)], regs[usize::from(c0)]);
-    let t2 = regs[usize::from(b1)].sub(regs[usize::from(c1)]);
-    let v2 = t2.mul_add(regs[usize::from(e1)], regs[usize::from(c1)]);
-    let pick = |r: u8, regs: &[Lane16; FAST_REG_CAP]| -> Lane16 {
-        if r == d1 {
-            v2
-        } else if r == a1 {
-            t2
-        } else if r == d0 {
-            v1
-        } else if r == a0 {
-            t1
-        } else {
-            regs[usize::from(r)]
-        }
-    };
-    let b = pick(b2, regs);
-    let c = pick(c2, regs);
-    let e = pick(e2, regs);
-    let t3 = b.sub(c);
-    let v3 = t3.mul_add(e, c);
-    let store_a0 = a0 != d0 && a0 != a1 && a0 != d1 && a0 != a2 && a0 != d2;
-    let store_d0 = d0 != a1 && d0 != d1 && d0 != a2 && d0 != d2;
-    let store_a1 = a1 != d1 && a1 != a2 && a1 != d2;
-    let store_d1 = d1 != a2 && d1 != d2;
-    let store_a2 = a2 != d2;
-    if store_a0 {
-        regs[usize::from(a0)] = t1;
-    }
-    if store_d0 {
-        regs[usize::from(d0)] = v1;
-    }
-    if store_a1 {
-        regs[usize::from(a1)] = t2;
-    }
-    if store_d1 {
-        regs[usize::from(d1)] = v2;
-    }
-    if store_a2 {
-        regs[usize::from(a2)] = t3;
-    }
-    regs[usize::from(d2)] = v3;
-}
-
-/// `VecBin Mul`, `VecBinS Div` and `VecBinSMulAddS` mix chain for a two-lane projection offset:
-/// each stage keeps the original op's per-lane order and reads the previous stage's writes.
-#[inline(never)]
-fn exec_vec_bin_div_mix_chain(
-    regs: &mut [Lane16; FAST_REG_CAP],
-    op1: FastOp,
-    op2: FastOp,
-    op3: FastOp,
-) {
-    let count = op1.d();
-    {
-        let mut regs = FastRegs(regs);
-        // Fusion only emits counts 1..=4, so the empty fallback is unreachable.
-        unroll4!(
-            count,
-            |i| {
-                let v = regs.rd(op1.rb() + i).mul(regs.rd(op1.rc() + i));
-                regs.wr(op1.ra() + i, v);
-            },
-            {}
-        );
-        let s = regs.rd(op2.rc());
-        unroll4!(
-            count,
-            |i| {
-                let v = regs.rd(op2.rb() + i).div(s);
-                regs.wr(op2.ra() + i, v);
-            },
-            {}
-        );
-    }
-    exec_vec_bin_s_mul_add_fast(regs, op3);
-}
-
-/// `VecBin Mul` square, `VecBinSMulSub` smooth term and `VecBin Mul` result over the same
-/// register window: the square and subtract result stay in locals instead of round-tripping.
-#[inline(never)]
-pub(super) fn exec_vec_bin_smooth_u_chain(
-    regs: &mut [Lane16; FAST_REG_CAP],
-    op1: FastOp,
-    op2: FastOp,
-    op3: FastOp,
-) {
-    if op1.imm() & MARK_DIV_MIX_CHAIN != 0 {
-        exec_vec_bin_div_mix_chain(regs, op1, op2, op3);
-        return;
-    }
-    let mut regs = FastRegs(regs);
-    let count = op1.d();
-    let src = u16::from(op1.b());
-    let dst_f2 = u16::from(op1.a());
-    let dst_t = u16::from(op2.a());
-    let dst_v = u16::from(op2.d());
-    let dst_u = u16::from(op3.a());
-    let s1 = regs.rd(u16::from(op2.c()));
-    let s2 = regs.rd(u16::from(op2.e()));
-    let rev = op2.imm() & 0x100 != 0;
-    let write_f2 = dst_f2 != dst_u;
-    let write_t = dst_t != dst_v && dst_t != dst_u;
-    let write_v = dst_v != dst_u;
-    // Fusion only emits counts 1..=4, so the empty fallback is unreachable.
-    unroll4!(
-        count,
-        |i| {
-            let f = regs.rd(src + i);
-            let f2 = f.mul(f);
-            if write_f2 {
-                regs.wr(dst_f2 + i, f2);
-            }
-            let t = f.mul(s1);
-            if write_t {
-                regs.wr(dst_t + i, t);
-            }
-            let v = if rev { s2.sub(t) } else { t.sub(s2) };
-            if write_v {
-                regs.wr(dst_v + i, v);
-            }
-            regs.wr(dst_u + i, f2.mul(v));
-        },
-        {}
-    );
-}
-
-/// The Mandelbrot inner-loop chain: `MulMulAddExitVecBin2`, `SubMul` and
-/// `MaskedAddMaskedMulAdd`. The mask update runs as four `Lane16` lanes; the continuation
-/// runs two quad stages so each keeps six slot offsets and its intermediates in XMM registers,
-/// and selects the `SubMul` product when the aliased `ra8` reuses `ra7`.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn exec_sub_mul_masked_add_chain(
-    regs: &mut [Lane16; FAST_REG_CAP],
-    masks: &mut LaneMasks,
-    op1: FastOp,
-    op2: FastOp,
-    op3: FastOp,
-    sp: usize,
-    all_alive: bool,
-) -> u64 {
-    let (ra7, rb7, ra7n) = (op1.a(), op1.b(), op1.a().wrapping_add(1));
-    let rb7n = rb7.wrapping_add(1);
-    let (ra8, rc8, rd8, re8) = (op2.a(), op2.c(), op2.d(), op2.e());
-    let op3_c = op3.c();
-    let hi = (op3.imm() >> 8) as u8;
-    let mut sp = sp;
-    let (_, _, any, all_active) = mul_mul_add_exit(regs, masks, op1, false, &mut sp, all_alive);
-    let mut target = u32::MAX;
-    if !any {
-        let sq = regs[usize::from(rb7)];
-        let ds = regs[usize::from(rb7n)];
-        let t = sq.mul(sq);
-        let dot = ds.mul_add(ds, t);
-        regs[usize::from(ra7)] = t;
-        regs[usize::from(ra7n)] = dot;
-        target = u32::from(op1.imm());
-    } else {
-        let ma_mask = if ra8 == ra7 {
-            Lane4::all_ones()
-        } else {
-            Lane4::zero()
-        };
-        let mut t8_lanes = Lane16::zero();
-        let mut v8_lanes = Lane16::zero();
-        for q in 0..4usize {
-            let sq = regs[usize::from(rb7)].0[q];
-            let ds = regs[usize::from(rb7n)].0[q];
-            let ds2 = ds.mul(ds);
-            regs[usize::from(rc8)].0[q] = ds2;
-            let t8 = sq.mul(sq).sub(ds2);
-            regs[usize::from(ra8)].0[q] = t8;
-            let v8 = regs[usize::from(re8)].0[q].mul(sq);
-            regs[usize::from(rd8)].0[q] = v8;
-            t8_lanes.0[q] = t8;
-            v8_lanes.0[q] = v8;
-        }
-        for q in 0..4usize {
-            let sq = regs[usize::from(rb7)].0[q];
-            let ds = regs[usize::from(rb7n)].0[q];
-            let ma_a = Lane4::select(ma_mask, v8_lanes.0[q], t8_lanes.0[q]);
-            let v = ma_a.add(regs[usize::from(op3_c)].0[q]);
-            let active = masks.active.0[q];
-            regs[usize::from(rb7)].0[q] = Lane4::select(active, v, sq);
-            let v2 = v8_lanes.0[q].mul_add(ds, regs[usize::from(hi)].0[q]);
-            regs[usize::from(rb7n)].0[q] = Lane4::select(active, v2, ds);
-        }
-    }
-    u64::from(target) | ((sp as u64 & 0xFF) << 32) | (u64::from(all_active) << 40)
 }
 
 /// Masked write shared by the `Masked*` arms: an all-active step stores `v` directly, otherwise

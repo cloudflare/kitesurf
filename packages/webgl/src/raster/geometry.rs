@@ -88,6 +88,40 @@ impl PreparedTri {
     pub(super) fn edges(&self) -> [Edge; 3] {
         [self.edge(0), self.edge(1), self.edge(2)]
     }
+
+    /// True when this triangle is a collapsed axis-aligned rect.
+    #[inline(always)]
+    pub(super) fn is_rect(&self) -> bool {
+        self.inv_inv_w < 0.0
+    }
+
+    /// `1 / inv_w[0]` for an affine triangle, rect or not, else `0.0`.
+    #[inline(always)]
+    pub(super) fn affine_inv_inv_w(&self) -> f32 {
+        self.inv_inv_w.abs()
+    }
+}
+
+/// True when a collapsed rect triangle spans one whole tile inside the clip and target.
+pub(super) fn rect_covers_tile(
+    tri: &PreparedTri,
+    tile: Rect,
+    clip: Rect,
+    width: i32,
+    height: i32,
+) -> bool {
+    if !tri.is_rect() || tile.w != TILE_SIZE || tile.h != TILE_SIZE {
+        return false;
+    }
+    let x1 = tile.x + TILE_SIZE;
+    let y1 = tile.y + TILE_SIZE;
+    if tile.x < clip.x || tile.y < clip.y || x1 > clip.x + clip.w || y1 > clip.y + clip.h {
+        return false;
+    }
+    if tile.x < 0 || tile.y < 0 || x1 > width || y1 > height {
+        return false;
+    }
+    tri.min[0] <= tile.x && tri.min[1] <= tile.y && tri.max[0] >= x1 && tri.max[1] >= y1
 }
 
 /// Acceptance threshold of one edge: top-left edges accept `e == 0`, the rest need `e > 0`.

@@ -317,26 +317,6 @@ pub(super) fn sample_levels_quad(
     }
 }
 
-/// Resolves one cube face level to POT RGBA8 pixels when the fast linear kernel applies.
-pub(super) fn cube_pot_level(level: &MipLevel) -> Option<(&[[u8; 4]], u32, u32)> {
-    let (w, h) = (level.width, level.height);
-    if w == 0
-        || h == 0
-        || !w.is_power_of_two()
-        || !h.is_power_of_two()
-        || level.is_srgb()
-        || level.format.is_u8_integer()
-    {
-        return None;
-    }
-    let TexelData::U8(bytes) = &level.data else {
-        return None;
-    };
-    let count = (w as usize).saturating_mul(h as usize);
-    let pixels = bytes.as_chunks::<4>().0.get(..count)?;
-    Some((pixels, w, h))
-}
-
 /// One Rgba16F cube face level quad on the F16 quad kernel; false for other storage.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]

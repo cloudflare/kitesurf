@@ -3,10 +3,8 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::super::SELF_SEED_SCORE;
-use super::math_ops::dot3_disjoint;
-use super::vec_ops::MARK_DIV_MIX_CHAIN;
 use super::{FastOp, Tag};
-use crate::shader::ir::{CmpOp, IntBinOp, VecBinOp, VecUnOp};
+use crate::shader::ir::{CmpOp, VecBinOp, VecUnOp};
 
 /// Replaces the immediate field of `op`, preserving tag and operand bytes.
 #[inline(always)]
@@ -40,7 +38,6 @@ const JUMP_TARGET_TAGS: &[u8] = &[
     Tag::MaskPopMaskedAddLoopEnd,
     Tag::MaskedAddMaskPopMaskedAddLoopEnd,
     Tag::MulMulAddExitVecBin2,
-    Tag::SubMulMaskedAddChain,
     Tag::MaskElseAddPop,
     Tag::MaskPushMov,
     Tag::MaskPushMov2,
@@ -158,24 +155,6 @@ fn fuse_pair(a: FastOp, b: FastOp, next: u8) -> Option<FastOp> {
                 Tag::ArgDot3VecFmsub,
                 [a.a(), a.b(), a.c(), b.a(), b.b()],
                 pair_imm(b.c(), b.d()),
-            )
-        }
-        (Tag::ArgDot3VecFmsub, Tag::ArgDot3VecFmsub)
-            if a.e() == a.b()
-                && (a.imm() >> 8) as u8 == a.a()
-                && dot3_disjoint(a.d(), a.b(), a.a(), 3, 3)
-                && b.e() == b.b()
-                && (b.imm() >> 8) as u8 == b.a()
-                && dot3_disjoint(b.d(), b.b(), b.a(), 3, 3)
-                && b.b() == a.d()
-                && b.c() == a.c()
-                && b.imm() as u8 == a.imm() as u8 =>
-        {
-            let imm = u16::from(b.d()) | (u16::from(a.imm() as u8) << 8);
-            fo(
-                Tag::ArgDot3VecFmsub2,
-                [a.a(), b.a(), a.b(), a.c(), a.d()],
-                imm,
             )
         }
         (Tag::IfCmp, Tag::MaskedMov) => {
@@ -352,11 +331,6 @@ fn ranges_disjoint_or_same(a: u8, b: u8, count: u8) -> bool {
     a == b || ranges_disjoint(a, b, count)
 }
 
-/// True when every `(a, b)` window pair of `pairs` never overlaps over `count` slots.
-fn all_disjoint(pairs: &[(u8, u8)], count: u8) -> bool {
-    pairs.iter().all(|&(a, b)| ranges_disjoint(a, b, count))
-}
-
 /// True when every `(a, b)` window pair of `pairs` is disjoint or starts at the same register.
 fn all_disjoint_or_same(pairs: &[(u8, u8)], count: u8) -> bool {
     pairs
@@ -489,381 +463,6 @@ fn fuse_triple(a: FastOp, b: FastOp, c: FastOp) -> Option<FastOp> {
     fo(Tag::VecFmaddFloorFract, f, imm)
 }
 
-/// Fuses the Mandelbrot inner-loop chain `dot`/`exit`, `SubMul` and `MaskedAddMaskedMulAdd`
-/// into one super-op whose two following words carry the original second and third ops.
-fn fuse_sub_mul_masked_add_chain(a: FastOp, b: FastOp, c: FastOp) -> Option<FastOp> {
-    if a.tag() != Tag::MulMulAddExitVecBin2
-        || b.tag() != Tag::SubMul
-        || c.tag() != Tag::MaskedAddMaskedMulAdd
-    {
-        return None;
-    }
-    let (ra7, rb7, rc7, rd7) = (a.a(), a.b(), a.c(), a.d());
-    let rb7n = rb7.wrapping_add(1);
-    let ra7n = ra7.wrapping_add(1);
-    let (ra8, rb8, rc8, rd8, re8) = (b.a(), b.b(), b.c(), b.d(), b.e());
-    let bimm8 = b.imm() as u8;
-    let (ma_dst, ma_a, mm_a, mm_dst) = (c.a(), c.b(), c.e(), c.d());
-    let op3_c = c.c();
-    let lo = c.imm() as u8;
-    let hi = (c.imm() >> 8) as u8;
-    // The handler reuses the squared component, its sibling and the cached `sq`/`ds` values
-    // across the mask update, so the fusion requires the strict Mandelbrot register layout
-    // where none of the intermediate stores aliases them.
-    let dests = [ra7n, ra8, rd8, ma_dst, mm_dst];
-    let source_clashes_dest = |r: u8| dests.contains(&r);
-    if rb8 != ra7
-        || rc8 != ra7n
-        || rd8 != ra7
-        || rd7 == ra7
-        || rd7 == rb7n
-        || rd7 == rb7
-        || ra7 == rb7n
-        || ra7 == rb7
-        || ra7n == rb7
-        || ra7n == rb7n
-        || ra7 == rc7
-        || re8 == ra7
-        || bimm8 == ra7
-        || bimm8 != rb7
-        || ma_a != ra8
-        || mm_a != rd8
-        || ma_dst == rd8
-        || ma_dst != rb7
-        || mm_dst != rb7n
-        || lo != rb7n
-        || ra8 == rb7
-        || ra8 == rb7n
-        || source_clashes_dest(re8)
-        || source_clashes_dest(op3_c)
-        || source_clashes_dest(hi)
-    {
-        return None;
-    }
-    fo(
-        Tag::SubMulMaskedAddChain,
-        [a.a(), a.b(), a.c(), a.d(), a.e()],
-        a.imm(),
-    )
-}
-
-/// Shared body and register-disjointness validation for float-counter and integer-counter
-/// Mandelbrot escape loops. `extra_temps` are short-lived header/step temps (e.g. `IntBin(LtS)`,
-/// `And`, `IntBin(Add)`) that may alias the body temps or each other, but not carried or
-/// loop-invariant registers.
-#[allow(clippy::too_many_arguments)]
-fn check_loop_escape_body(
-    chain: FastOp,
-    sub_mul: FastOp,
-    masked_add_chain: FastOp,
-    iter_add: FastOp,
-    i_reg: u8,
-    limit_reg: u8,
-    flag_reg: u8,
-    step_reg: u8,
-    extra_temps: &[u8],
-) -> bool {
-    if chain.tag() != Tag::SubMulMaskedAddChain
-        || sub_mul.tag() != Tag::SubMul
-        || masked_add_chain.tag() != Tag::MaskedAddMaskedMulAdd
-        || iter_add.tag() != Tag::MaskedAdd
-    {
-        return false;
-    }
-    let (ra7, rb7, rc7, rd7) = (chain.a(), chain.b(), chain.c(), chain.d());
-    let zy = rb7.wrapping_add(1);
-    let ra7n = ra7.wrapping_add(1);
-    let (ra8, re8) = (sub_mul.a(), sub_mul.e());
-    let ma_dst = masked_add_chain.a();
-    let mm_dst = masked_add_chain.d();
-    let op3_c = masked_add_chain.c();
-    let lo = masked_add_chain.imm() as u8;
-    let hi = (masked_add_chain.imm() >> 8) as u8;
-    let (iter_dst, iter_a, iter_b) = (iter_add.a(), iter_add.b(), iter_add.c());
-    if sub_mul.b() != ra7
-        || sub_mul.c() != ra7n
-        || sub_mul.d() != ra7
-        || sub_mul.imm() as u8 != rb7
-        || masked_add_chain.b() != ra8
-        || masked_add_chain.e() != ra7
-        || ma_dst != rb7
-        || mm_dst != zy
-        || lo != zy
-    {
-        return false;
-    }
-    if flag_reg != rd7 || iter_a != iter_dst || iter_b == iter_dst || step_reg == i_reg {
-        return false;
-    }
-    let temps = [ra7, ra7n, ra8];
-    if temps[0] == temps[1] || temps[0] == temps[2] || temps[1] == temps[2] {
-        return false;
-    }
-    let carried = [rb7, zy, rd7, iter_dst, i_reg];
-    for (k, &r) in carried.iter().enumerate() {
-        if carried[..k].contains(&r) || temps.contains(&r) {
-            return false;
-        }
-    }
-    let written = [rb7, zy, rd7, iter_dst, i_reg, ra7, ra7n, ra8];
-    let consts = [limit_reg, rc7, re8, op3_c, hi, iter_b, step_reg];
-    if consts.iter().any(|r| written.contains(r)) {
-        return false;
-    }
-    !extra_temps
-        .iter()
-        .any(|r| carried.contains(r) || consts.contains(r))
-}
-
-/// Fuses a constant-bound `LoopLtAnd` loop whose body is the Mandelbrot escape chain, an
-/// accumulator increment and the counter/loop-end tail into one super-op. The head keeps the
-/// header fields and the five following words stay in the stream so jumps into the tail still
-/// execute the original ops; `run` advances past them after the helper finishes.
-fn fuse_loop_escape(raw: &[FastOp], i: usize) -> Option<FastOp> {
-    let hdr = raw[i];
-    let chain = raw[i + 1];
-    let sub_mul = raw[i + 2];
-    let masked_add_chain = raw[i + 3];
-    let iter_add = raw[i + 4];
-    let loop_end = raw[i + 5];
-    if hdr.tag() != Tag::LoopLtAnd || loop_end.tag() != Tag::MaskPopMaskedAddLoopEnd {
-        return None;
-    }
-    // The back edge returns to this header, the exit lands on the op after the loop end, and the
-    // chain's all-escaped skip target is the loop-end tail.
-    if usize::from(loop_end.imm()) != i
-        || usize::from(hdr.imm()) != i + 6
-        || usize::from(chain.imm()) != i + 5
-    {
-        return None;
-    }
-    let (end_a, end_b, end_c) = (loop_end.a(), loop_end.b(), loop_end.c());
-    let (hdr_a, hdr_b, hdr_c) = (hdr.a(), hdr.b(), hdr.c());
-    if hdr_a != end_a || end_b != end_a {
-        return None;
-    }
-    if !check_loop_escape_body(
-        chain,
-        sub_mul,
-        masked_add_chain,
-        iter_add,
-        hdr_a,
-        hdr_b,
-        hdr_c,
-        end_c,
-        &[],
-    ) {
-        return None;
-    }
-    fo(Tag::LoopEscapeChain, [hdr_a, hdr_b, hdr_c, 0, 0], 0)
-}
-
-/// Fuses an integer-counter `for (int i = 0; i < N; i++)` Mandelbrot escape loop whose header is
-/// `IntBin(LtS)` + `And` + `LoopPush` and whose tail is `MaskPop` + `IntBin(Add)` + `MaskedMov`
-/// + `LoopEnd`. Encodes `d = 1` on `Tag::LoopEscapeChain` and leaves the ten trailing words in
-/// place for `exec_loop_escape_chain::<true>` and any jump into the tail.
-fn fuse_loop_escape_int(raw: &[FastOp], i: usize) -> Option<FastOp> {
-    let hdr_cmp = raw[i];
-    let hdr_and = raw[i + 1];
-    let hdr_push = raw[i + 2];
-    let chain = raw[i + 3];
-    let sub_mul = raw[i + 4];
-    let masked_add_chain = raw[i + 5];
-    let iter_add = raw[i + 6];
-    let mask_pop = raw[i + 7];
-    let step_add = raw[i + 8];
-    let step_mov = raw[i + 9];
-    let loop_end = raw[i + 10];
-    if hdr_cmp.tag() != Tag::IntBin
-        || hdr_cmp.d() != IntBinOp::LtS as u8
-        || hdr_and.tag() != Tag::And
-        || hdr_push.tag() != Tag::LoopPush
-        || mask_pop.tag() != Tag::MaskPop
-        || step_add.tag() != Tag::IntBin
-        || step_add.d() != IntBinOp::Add as u8
-        || step_mov.tag() != Tag::MaskedMov
-        || loop_end.tag() != Tag::LoopEnd
-    {
-        return None;
-    }
-    if usize::from(loop_end.imm()) != i
-        || usize::from(hdr_push.imm()) != i + 11
-        || usize::from(chain.imm()) != i + 7
-    {
-        return None;
-    }
-    let (t_reg, i_reg, limit_reg) = (hdr_cmp.a(), hdr_cmp.b(), hdr_cmp.c());
-    let u_reg = hdr_and.a();
-    let flag_reg = if hdr_and.b() == t_reg && hdr_and.c() != t_reg {
-        hdr_and.c()
-    } else if hdr_and.c() == t_reg && hdr_and.b() != t_reg {
-        hdr_and.b()
-    } else {
-        return None;
-    };
-    if hdr_push.a() != u_reg {
-        return None;
-    }
-    let tmp_reg = step_add.a();
-    let step_reg = if step_add.b() == i_reg {
-        step_add.c()
-    } else if step_add.c() == i_reg {
-        step_add.b()
-    } else {
-        return None;
-    };
-    if step_mov.a() != i_reg || step_mov.b() != tmp_reg {
-        return None;
-    }
-    if !check_loop_escape_body(
-        chain,
-        sub_mul,
-        masked_add_chain,
-        iter_add,
-        i_reg,
-        limit_reg,
-        flag_reg,
-        step_reg,
-        &[t_reg, u_reg, tmp_reg],
-    ) {
-        return None;
-    }
-    fo(Tag::LoopEscapeChain, [i_reg, limit_reg, flag_reg, 1, 0], 0)
-}
-
-/// Fuses the three-step bilinear mix `SubMulAddFast` sequence into one chain whose next two words
-/// carry the original second and third ops, keeping the intermediate differences and mixes in
-/// registers instead of round-tripping through the register file.
-fn fuse_sub_mul_add_chain(a: FastOp, b: FastOp, c: FastOp) -> Option<FastOp> {
-    if a.tag() != Tag::SubMulAddFast
-        || b.tag() != Tag::SubMulAddFast
-        || c.tag() != Tag::SubMulAddFast
-    {
-        return None;
-    }
-    let (a0, d0) = (a.a(), a.d());
-    let (b1, c1, e1) = (b.b(), b.c(), b.e());
-    if b1 == a0 || b1 == d0 || c1 == a0 || c1 == d0 || e1 == a0 || e1 == d0 {
-        return None;
-    }
-    fo(Tag::SubMulAddChain, [a.a(), a.b(), a.c(), a.d(), a.e()], 0)
-}
-
-/// Fuses `VecBin Mul` (square), `VecBinSMulSub` (`s2 - f*s1` or `f*s1 - s2`) and `VecBin Mul` of
-/// the square by the subtract result into one chain whose next two words carry the original tail
-/// ops, keeping the square and subtract result in registers.
-fn fuse_vec_bin_smooth_u(a: FastOp, b: FastOp, c: FastOp) -> Option<FastOp> {
-    if a.tag() != Tag::VecBin || b.tag() != Tag::VecBinSMulSub || c.tag() != Tag::VecBin {
-        return None;
-    }
-    let mul = VecBinOp::Mul as u8;
-    if a.e() != mul || c.e() != mul {
-        return None;
-    }
-    let count = a.d();
-    if count == 0 || count > 4 {
-        return None;
-    }
-    if b.imm() & 0xFF != u16::from(count) || c.d() != count {
-        return None;
-    }
-    let src = a.b();
-    if a.c() != src || b.b() != src {
-        return None;
-    }
-    let (f2, t, v, u) = (a.a(), b.a(), b.d(), c.a());
-    if !all_disjoint(&[(f2, src), (f2, t), (f2, v)], count)
-        || !all_disjoint_or_same(&[(src, t), (src, v), (t, v)], count)
-        || !all_disjoint_or_same(&[(u, f2), (u, t), (u, v), (u, src)], count)
-        || reg_in_window(b.c(), f2, count)
-        || reg_in_window(b.e(), f2, count)
-        || c.b() != f2
-        || c.c() != v
-    {
-        return None;
-    }
-    fo(Tag::VecBinSmoothU, [a.a(), a.b(), a.c(), a.d(), a.e()], 0)
-}
-
-/// Fuses `VecBin Mul`, `VecBinS Div` of that result and a `VecBinSMulAddS` mix of the division
-/// result into one chain whose next two words carry the original `VecBinS` and `VecBinSMulAddS`.
-fn fuse_vec_bin_div_mix_chain(a: FastOp, b: FastOp, c: FastOp) -> Option<FastOp> {
-    if a.tag() != Tag::VecBin || b.tag() != Tag::VecBinS || c.tag() != Tag::VecBinSMulAddS {
-        return None;
-    }
-    let count = a.d();
-    if count == 0
-        || count > 4
-        || a.e() != VecBinOp::Mul as u8
-        || b.e() != VecBinOp::Div as u8
-        || b.d() != count
-        || (c.imm() as u8) != count
-        || b.b() != a.a()
-        || c.b() != b.a()
-    {
-        return None;
-    }
-    let f = [a.a(), a.b(), a.c(), a.d(), a.e()];
-    fo(Tag::VecBinSmoothU, f, MARK_DIV_MIX_CHAIN)
-}
-
-/// Fuses three scalar `Mul`s where the second multiplies the first result and the third squares
-/// the second, keeping the intermediate products in registers.
-fn fuse_mul_chain3(a: FastOp, b: FastOp, c: FastOp) -> Option<FastOp> {
-    if a.tag() != Tag::Mul || b.tag() != Tag::Mul || c.tag() != Tag::Mul {
-        return None;
-    }
-    let a1 = a.a();
-    let a2 = b.a();
-    if b.b() != a1 && b.c() != a1 {
-        return None;
-    }
-    if c.b() != a2 || c.c() != a2 {
-        return None;
-    }
-    fo(Tag::MulChain3, [a.a(), a.b(), a.c(), 0, 0], 0)
-}
-
-/// Fuses a two-lane vector subtract plus the third scalar subtract and the `Norm3` of the
-/// resulting vec3 into one super-op whose two following words carry the original tail ops.
-fn fuse_vec3_sub_norm3(a: FastOp, b: FastOp, c: FastOp) -> Option<FastOp> {
-    if b.tag() != Tag::Sub || c.tag() != Tag::Norm3 {
-        return None;
-    }
-    let b2 = a.a().wrapping_add(2);
-    let is_s = match a.tag() {
-        Tag::VecBin => {
-            if a.e() != VecBinOp::Sub as u8
-                || !ranges_disjoint_or_same(a.a(), a.c(), 2)
-                || reg_in_window(b2, a.c(), 2)
-            {
-                return None;
-            }
-            false
-        }
-        Tag::VecBinS => {
-            if a.e() != VecBinOp::SubR as u8 || a.c() == b2 {
-                return None;
-            }
-            true
-        }
-        _ => return None,
-    };
-    if a.d() != 2
-        || !ranges_disjoint_or_same(a.a(), a.b(), 2)
-        || reg_in_window(b2, a.b(), 2)
-        || b.a() != b2
-        || c.b() != a.a()
-        || reg_in_window(b.b(), a.a(), 3)
-        || reg_in_window(b.c(), a.a(), 3)
-    {
-        return None;
-    }
-    let imm = u16::from(b.c()) | if is_s { 0x100 } else { 0 };
-    let f = [c.a(), a.a(), a.b(), a.c(), b.b()];
-    fo(Tag::Vec3SubNorm3, f, imm)
-}
-
 /// Fuses `VecLoadInput`, a following `LoadInputStoreOutput` of another register, and
 /// `ReturnVec4` of the loaded window into one super-op.
 fn fuse_vec_load_return(a: FastOp, b: FastOp, c: FastOp) -> Option<FastOp> {
@@ -885,101 +484,17 @@ fn fuse_vec_load_return(a: FastOp, b: FastOp, c: FastOp) -> Option<FastOp> {
     fo(Tag::VecLoadInputReturnVec4, f, 1)
 }
 
-/// Fuses a scalar `Mul`, `Add` or fast `AddMul` with the following safe-range
-/// `MulAddUnaryMulFract` sine step, forwarding the scalar result into the sine's multiply-add.
-/// The head records the scalar shape in `e` (1 = `Mul`, 2 = `Add`, 3 = fast `AddMul`) and keeps
-/// the original second op word after it.
-fn fuse_scalar_sin_chain(a: FastOp, b: FastOp) -> Option<FastOp> {
-    if b.tag() != Tag::MulAddUnaryMulFract || (b.imm() >> 8) != 0x80 {
-        return None;
-    }
-    let (a2, e2) = (b.a(), b.e());
-    if a2 == e2 {
-        return None;
-    }
-    match a.tag() {
-        Tag::Mul | Tag::Add => {
-            let kind = if a.tag() == Tag::Mul { 1 } else { 2 };
-            let write_reg = a.a();
-            if a.b() == a.c()
-                || a.b() == write_reg
-                || a.c() == write_reg
-                || write_reg == a2
-                || write_reg == e2
-            {
-                return None;
-            }
-            let f = [a.a(), a.b(), a.c(), 0, kind];
-            fo(Tag::ScalarSinChain, f, 0)
-        }
-        Tag::AddMul if a.imm() & 0x8000 != 0 => {
-            let (a1, d1) = (a.a(), a.d());
-            if d1 == a1 || b.a() != a1 || d1 == a2 || d1 == e2 {
-                return None;
-            }
-            let bimm = a.imm() as u8;
-            if a.b() == a.c() || a.b() == d1 || a.c() == d1 || bimm == d1 || bimm == a1 {
-                return None;
-            }
-            let (bb, bc, bd, bk) = (b.b(), b.c(), b.d(), b.imm() as u8);
-            if bb == a1 || bc == a1 || bd == a1 || bk == a1 {
-                return None;
-            }
-            fo(
-                Tag::ScalarSinChain,
-                [a.a(), a.b(), a.c(), a.d(), 3],
-                a.imm(),
-            )
-        }
-        _ => None,
-    }
-}
-
-/// Replaces a matched float `LoopLtAnd` or integer `IntBin(LtS)` loop header with its
-/// whole-loop super-op; the trailing words stay in place so jumps into the loop body still execute
-/// the original ops.
-fn fuse_loops(ops: &[FastOp]) -> Vec<FastOp> {
-    let mut out = ops.to_vec();
-    let mut i = 0usize;
-    while i < ops.len() {
-        if ops[i].tag() == Tag::LoopLtAnd && i + 6 <= ops.len() {
-            if let Some(head) = fuse_loop_escape(ops, i) {
-                out[i] = head;
-                i += 6;
-                continue;
-            }
-        }
-        if ops[i].tag() == Tag::IntBin && i + 11 <= ops.len() {
-            if let Some(head) = fuse_loop_escape_int(ops, i) {
-                out[i] = head;
-                i += 11;
-                continue;
-            }
-        }
-        if ops[i].tag() == Tag::LoopEscapeChain {
-            let len = if ops[i].d() != 0 { 11 } else { 6 };
-            if i + len <= ops.len() {
-                i += len;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    out
-}
-
-/// Applies the adjacent-op peepholes until no rule fires, remapping jump targets and keeping
-/// uniform spans intact.
+/// Applies the adjacent-op peepholes until no rule fires, remapping jump targets.
 pub(super) fn fuse_ops(raw: &[FastOp]) -> Option<Vec<FastOp>> {
     let mut cur = fuse_pass(raw)?;
     for _ in 0..3 {
         let next = fuse_pass(&cur)?;
         if next.len() == cur.len() {
-            return Some(fuse_loops(&next));
+            return Some(next);
         }
         cur = next;
     }
-    Some(fuse_loops(&cur))
+    Some(cur)
 }
 
 /// Appends one fused word at the current output position and maps `span` source ops onto it.
@@ -998,46 +513,9 @@ fn emit_group(
     Some(())
 }
 
-/// Appends a fused chain of `len` words: `head` replaces the first op and the tail words stay in
-/// the stream so a jump into them still runs the original ops.
-fn push_chain(
-    out: &mut Vec<FastOp>,
-    map: &mut [u16],
-    raw: &[FastOp],
-    i: usize,
-    len: usize,
-    head: FastOp,
-) -> Option<()> {
-    if out.len() + len - 1 > u16::MAX as usize {
-        return None;
-    }
-    let at = u16::try_from(out.len()).ok()?;
-    for k in 0..len {
-        out.push(if k == 0 { head } else { raw[i + k] });
-        map[i + k] = at + k as u16;
-    }
-    Some(())
-}
-
 /// One peephole sweep over the adjacent-op pairs and triples.
 fn fuse_pass(raw: &[FastOp]) -> Option<Vec<FastOp>> {
     let n = raw.len();
-    let mut frozen = vec![false; n];
-    let mut pc = 0usize;
-    while pc < n {
-        if raw[pc].tag() == Tag::UniformSpan {
-            let end = pc + 1 + usize::from(raw[pc].imm());
-            if end > n {
-                return None;
-            }
-            for slot in &mut frozen[pc..end] {
-                *slot = true;
-            }
-            pc = end;
-        } else {
-            pc += 1;
-        }
-    }
     let mut targets = vec![false; n + 1];
     let mut target_hits = vec![0u16; n + 1];
     for op in raw {
@@ -1054,35 +532,9 @@ fn fuse_pass(raw: &[FastOp]) -> Option<Vec<FastOp>> {
     let mut map = vec![0u16; n + 1];
     let mut i = 0usize;
     while i < n {
-        // An already-fused chain head keeps its tail words in place.
-        match raw[i].tag() {
-            Tag::SubMulMaskedAddChain
-            | Tag::SubMulAddChain
-            | Tag::VecBinSmoothU
-            | Tag::MulChain3
-            | Tag::Vec3SubNorm3 => {
-                if i + 2 >= n {
-                    return None;
-                }
-                push_chain(&mut out, &mut map, raw, i, 3, raw[i])?;
-                i += 3;
-                continue;
-            }
-            Tag::ScalarSinChain => {
-                if i + 1 >= n {
-                    return None;
-                }
-                push_chain(&mut out, &mut map, raw, i, 2, raw[i])?;
-                i += 2;
-                continue;
-            }
-            _ => {}
-        }
         // `MaskElse` skips to the following `MaskPop` when no lane is active, so folding the
         // pop into the op still runs it on both paths; the skip target becomes the op after.
         if i + 1 < n
-            && !frozen[i]
-            && !frozen[i + 1]
             && raw[i].tag() == Tag::MaskElseAdd
             && raw[i + 1].tag() == Tag::MaskPop
             && usize::from(raw[i].imm()) == i + 1
@@ -1094,27 +546,10 @@ fn fuse_pass(raw: &[FastOp]) -> Option<Vec<FastOp>> {
             i += 2;
             continue;
         }
-        if i + 2 < n
-            && !frozen[i]
-            && !frozen[i + 1]
-            && !frozen[i + 2]
-            && !targets[i + 1]
-            && !targets[i + 2]
-        {
+        if i + 2 < n && !targets[i + 1] && !targets[i + 2] {
             let (x, y, z) = (raw[i], raw[i + 1], raw[i + 2]);
             if let Some(fused) = fuse_triple(x, y, z) {
                 emit_group(&mut out, &mut map, i, 3, fused)?;
-                i += 3;
-                continue;
-            }
-            let chain = fuse_sub_mul_masked_add_chain(x, y, z)
-                .or_else(|| fuse_sub_mul_add_chain(x, y, z))
-                .or_else(|| fuse_vec_bin_smooth_u(x, y, z))
-                .or_else(|| fuse_vec_bin_div_mix_chain(x, y, z))
-                .or_else(|| fuse_mul_chain3(x, y, z))
-                .or_else(|| fuse_vec3_sub_norm3(x, y, z));
-            if let Some(head) = chain {
-                push_chain(&mut out, &mut map, raw, i, 3, head)?;
                 i += 3;
                 continue;
             }
@@ -1125,12 +560,7 @@ fn fuse_pass(raw: &[FastOp]) -> Option<Vec<FastOp>> {
             }
         }
         let else_heads_target = raw[i].tag() != Tag::MaskElse || targets[i];
-        if else_heads_target && i + 1 < n && !frozen[i] && !frozen[i + 1] && !targets[i + 1] {
-            if let Some(head) = fuse_scalar_sin_chain(raw[i], raw[i + 1]) {
-                push_chain(&mut out, &mut map, raw, i, 2, head)?;
-                i += 2;
-                continue;
-            }
+        if else_heads_target && i + 1 < n && !targets[i + 1] {
             let next = if i + 2 < n {
                 raw[i + 2].tag()
             } else {

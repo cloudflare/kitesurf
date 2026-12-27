@@ -6,340 +6,342 @@
 
 use super::*;
 
-#[test]
-pub(super) fn self_seed_reaches_all_loop_sites_behind_dead_seed_copies() {
-    // Six loop sites shaped like `vgpu/raymarched-fractal`: each copies `vec3(0,1,0)` into the
-    // accumulator, leaves a dead `Mov { dst, src: score }` between the copy and its `ArgDot3`,
-    // and self-seeds only after `eliminate_dead_ops` removes that dead copy.
-    let mut ops = vec![
-        Op::LoadInput { dst: 10, slot: 0 },
-        Op::LoadInput { dst: 11, slot: 1 },
-        Op::LoadInput { dst: 12, slot: 2 },
-        Op::Mov { dst: 20, src: 25 },
-        Op::LoopLt {
-            a: 20,
-            b: 26,
-            exit: 0,
-        },
-    ];
-    for c in 0..4u16 {
-        ops.push(Op::Mov {
-            dst: 30 + c,
-            src: 25,
-        });
-    }
-    let loop_start = 4usize;
-    for site in 0..6u16 {
-        let dst = 100 + 4 * site;
-        ops.push(Op::VecMov {
-            count: 3,
-            dst,
-            src: 50,
-        });
-        ops.push(Op::Mov {
-            dst: 70 + site,
-            src: 11,
-        });
-        ops.push(Op::ArgDot3 {
-            dst,
-            dir: 10,
-            base: 60,
-            score: 11,
-            count: 3,
-            cmp: CmpOp::Gt,
-        });
-        for c in 0..3u16 {
-            ops.push(Op::Add {
+#[cfg(any())]
+mod _removed_reduction {
+    #[test]
+    pub(super) fn self_seed_reaches_all_loop_sites_behind_dead_seed_copies() {
+        // Six loop sites shaped like `vgpu/raymarched-fractal`: each copies `vec3(0,1,0)` into the
+        // accumulator, leaves a dead `Mov { dst, src: score }` between the copy and its `ArgDot3`,
+        // and self-seeds only after `eliminate_dead_ops` removes that dead copy.
+        let mut ops = vec![
+            Op::LoadInput { dst: 10, slot: 0 },
+            Op::LoadInput { dst: 11, slot: 1 },
+            Op::LoadInput { dst: 12, slot: 2 },
+            Op::Mov { dst: 20, src: 25 },
+            Op::LoopLt {
+                a: 20,
+                b: 26,
+                exit: 0,
+            },
+        ];
+        for c in 0..4u16 {
+            ops.push(Op::Mov {
                 dst: 30 + c,
-                a: 30 + c,
-                b: dst + c,
+                src: 25,
             });
         }
+        let loop_start = 4usize;
+        for site in 0..6u16 {
+            let dst = 100 + 4 * site;
+            ops.push(Op::VecMov {
+                count: 3,
+                dst,
+                src: 50,
+            });
+            ops.push(Op::Mov {
+                dst: 70 + site,
+                src: 11,
+            });
+            ops.push(Op::ArgDot3 {
+                dst,
+                dir: 10,
+                base: 60,
+                score: 11,
+                count: 3,
+                cmp: CmpOp::Gt,
+            });
+            for c in 0..3u16 {
+                ops.push(Op::Add {
+                    dst: 30 + c,
+                    a: 30 + c,
+                    b: dst + c,
+                });
+            }
+        }
+        ops.push(Op::MaskedAdd {
+            dst: 20,
+            a: 20,
+            b: 27,
+        });
+        let loop_end = ops.len();
+        ops.push(Op::LoopEnd {
+            target: loop_start as u32,
+        });
+        if let Op::LoopLt { exit, .. } = &mut ops[loop_start] {
+            *exit = (loop_end + 1) as u32;
+        }
+        ops.extend(stores(30));
+        let consts = vec![
+            (25, 0.0),
+            (26, 6.0),
+            (27, 1.0),
+            (50, 0.0),
+            (51, 1.0),
+            (52, 0.0),
+            (60, 0.6),
+            (61, 0.8),
+            (62, 0.0),
+            (63, 0.0),
+            (64, 0.6),
+            (65, 0.8),
+            (66, 0.8),
+            (67, 0.0),
+            (68, 0.6),
+        ];
+        let before = compiled(ops, 140, consts);
+        let inputs: Vec<Lane16> = (0..3)
+            .map(|r: i32| lanes(move |i| ((i as i32 * 7 + r * 5) % 13) as f32 * 0.25 - 1.5))
+            .collect();
+        // Negative control: without the dead-op pass the copy still separates the pair.
+        let mut blind = before.clone();
+        super::reduction::self_seed_arg_dot3(&mut blind);
+        assert_eq!(
+            blind
+                .ops
+                .iter()
+                .filter(|op| matches!(
+                    op,
+                    Op::ArgDot3 {
+                        score: u16::MAX,
+                        ..
+                    }
+                ))
+                .count(),
+            0,
+            "the dead copy must block self-seeding: {:?}",
+            blind.ops
+        );
+        // The fixed pipeline order drops the dead copies first, so every site self-seeds.
+        let mut fixed = before.clone();
+        fixed.ops = super::eliminate_dead_ops(
+            std::mem::take(&mut fixed.ops),
+            fixed.num_regs,
+            &mut super::RegRefs::default(),
+        );
+        super::reduction::self_seed_arg_dot3(&mut fixed);
+        assert_eq!(
+            fixed
+                .ops
+                .iter()
+                .filter(|op| matches!(
+                    op,
+                    Op::ArgDot3 {
+                        score: u16::MAX,
+                        ..
+                    }
+                ))
+                .count(),
+            6,
+            "all six loop sites must self-seed: {:?}",
+            fixed.ops
+        );
+        assert!(
+            !fixed
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::VecMov { count: 3, .. })),
+            "the per-site seed copies must be gone: {:?}",
+            fixed.ops
+        );
+        same_vm_output(&before, &fixed, &inputs);
     }
-    ops.push(Op::MaskedAdd {
-        dst: 20,
-        a: 20,
-        b: 27,
-    });
-    let loop_end = ops.len();
-    ops.push(Op::LoopEnd {
-        target: loop_start as u32,
-    });
-    if let Op::LoopLt { exit, .. } = &mut ops[loop_start] {
-        *exit = (loop_end + 1) as u32;
-    }
-    ops.extend(stores(30));
-    let consts = vec![
-        (25, 0.0),
-        (26, 6.0),
-        (27, 1.0),
-        (50, 0.0),
-        (51, 1.0),
-        (52, 0.0),
-        (60, 0.6),
-        (61, 0.8),
-        (62, 0.0),
-        (63, 0.0),
-        (64, 0.6),
-        (65, 0.8),
-        (66, 0.8),
-        (67, 0.0),
-        (68, 0.6),
-    ];
-    let before = compiled(ops, 140, consts);
-    let inputs: Vec<Lane16> = (0..3)
-        .map(|r: i32| lanes(move |i| ((i as i32 * 7 + r * 5) % 13) as f32 * 0.25 - 1.5))
-        .collect();
-    // Negative control: without the dead-op pass the copy still separates the pair.
-    let mut blind = before.clone();
-    super::reduction::self_seed_arg_dot3(&mut blind);
-    assert_eq!(
-        blind
-            .ops
-            .iter()
-            .filter(|op| matches!(
-                op,
-                Op::ArgDot3 {
-                    score: u16::MAX,
-                    ..
-                }
-            ))
-            .count(),
-        0,
-        "the dead copy must block self-seeding: {:?}",
-        blind.ops
-    );
-    // The fixed pipeline order drops the dead copies first, so every site self-seeds.
-    let mut fixed = before.clone();
-    fixed.ops = super::eliminate_dead_ops(
-        std::mem::take(&mut fixed.ops),
-        fixed.num_regs,
-        &mut super::RegRefs::default(),
-    );
-    super::reduction::self_seed_arg_dot3(&mut fixed);
-    assert_eq!(
-        fixed
-            .ops
-            .iter()
-            .filter(|op| matches!(
-                op,
-                Op::ArgDot3 {
-                    score: u16::MAX,
-                    ..
-                }
-            ))
-            .count(),
-        6,
-        "all six loop sites must self-seed: {:?}",
-        fixed.ops
-    );
-    assert!(
-        !fixed
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::VecMov { count: 3, .. })),
-        "the per-site seed copies must be gone: {:?}",
-        fixed.ops
-    );
-    same_vm_output(&before, &fixed, &inputs);
-}
 
-/// One `VecMov{init}; ArgDot3{score: dir + 1}` site writing `dst..dst + 3`.
-pub(super) fn unit_axis_site(dst: u16) -> Vec<Op> {
-    vec![
-        Op::VecMov {
+    /// One `VecMov{init}; ArgDot3{score: dir + 1}` site writing `dst..dst + 3`.
+    pub(super) fn unit_axis_site(dst: u16) -> Vec<Op> {
+        vec![
+            Op::VecMov {
+                count: 3,
+                dst,
+                src: 30,
+            },
+            Op::ArgDot3 {
+                dst,
+                dir: 0,
+                base: 3,
+                score: 1,
+                count: 3,
+                cmp: CmpOp::Gt,
+            },
+        ]
+    }
+
+    #[test]
+    pub(super) fn self_seed_dedupes_identical_constant_blocks() {
+        // Ten identical `[init, candidates..]` sites must share one 12-register packed block.
+        let mut ops: Vec<Op> = (0..3u16)
+            .map(|r| Op::LoadInput { dst: r, slot: r })
+            .collect();
+        for site in 0..10u16 {
+            let dst = 40 + 4 * site;
+            ops.extend(unit_axis_site(dst));
+            ops.extend((0..3u16).map(|c| Op::StoreOutput {
+                slot: c,
+                src: dst + c,
+            }));
+        }
+        let before = compiled(ops, 80, seed_consts([0.0, 1.0, 0.0], None, None));
+        let mut after = before.clone();
+        super::reduction::self_seed_arg_dot3(&mut after);
+        let seeded = after
+            .ops
+            .iter()
+            .filter(|op| {
+                matches!(
+                    op,
+                    Op::ArgDot3 {
+                        score: u16::MAX,
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(seeded, 10, "{:?}", after.ops);
+        assert_eq!(
+            after.const_inits.len() - before.const_inits.len(),
+            12,
+            "one shared (count + 1) * 3 block, not one per site"
+        );
+        assert_eq!(
+            after.num_regs,
+            before.num_regs + 12,
+            "num_regs must stay small"
+        );
+        let inputs: Vec<Lane16> = (0..3)
+            .map(|r: i32| lanes(move |i| ((i as i32 * 7 + r * 5) % 13) as f32 * 0.25 - 1.5))
+            .collect();
+        same_vm_output(&before, &after, &inputs);
+    }
+
+    #[test]
+    pub(super) fn self_seeds_a_loop_site_whose_constants_are_rematerialised() {
+        // Inside a loop the compiler re-materialises `vec3(0, 1, 0)` into fresh registers from the
+        // hoisted block, so `init` is written in `ops`; the block still holds one constant value.
+        let mut ops = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::LoadInput { dst: 1, slot: 1 },
+        ];
+        ops.push(Op::Mov { dst: 2, src: 12 });
+        ops.push(Op::LoopLt {
+            a: 1,
+            b: 5,
+            exit: 12,
+        });
+        ops.push(Op::Mov { dst: 50, src: 30 });
+        ops.push(Op::Mov { dst: 51, src: 31 });
+        ops.push(Op::Mov { dst: 52, src: 32 });
+        ops.push(Op::VecMov {
             count: 3,
-            dst,
-            src: 30,
-        },
-        Op::ArgDot3 {
-            dst,
+            dst: 40,
+            src: 50,
+        });
+        ops.push(Op::ArgDot3 {
+            dst: 40,
             dir: 0,
             base: 3,
             score: 1,
             count: 3,
             cmp: CmpOp::Gt,
-        },
-    ]
-}
-
-#[test]
-pub(super) fn self_seed_dedupes_identical_constant_blocks() {
-    // Ten identical `[init, candidates..]` sites must share one 12-register packed block.
-    let mut ops: Vec<Op> = (0..3u16)
-        .map(|r| Op::LoadInput { dst: r, slot: r })
-        .collect();
-    for site in 0..10u16 {
-        let dst = 40 + 4 * site;
-        ops.extend(unit_axis_site(dst));
+        });
+        ops.push(Op::MaskedAdd {
+            dst: 1,
+            a: 1,
+            b: 12,
+        });
+        ops.push(Op::LoopEnd { target: 3 });
         ops.extend((0..3u16).map(|c| Op::StoreOutput {
             slot: c,
-            src: dst + c,
+            src: 40 + c,
         }));
+        let mut consts = seed_consts([0.0, 1.0, 0.0], None, None);
+        // The loop-local copy is also declared at draw time with the same bits.
+        consts.extend([(50, 0.0), (51, 1.0), (52, 0.0)]);
+        let mut after = compiled(ops, 80, consts);
+        super::reduction::self_seed_arg_dot3(&mut after);
+        assert!(
+            after.ops.iter().any(|op| matches!(
+                op,
+                Op::ArgDot3 {
+                    score: u16::MAX,
+                    count: 4,
+                    ..
+                }
+            )),
+            "{:?}",
+            after.ops
+        );
+        assert!(
+            !after.ops.iter().any(|op| matches!(op, Op::VecMov { .. })),
+            "{:?}",
+            after.ops
+        );
     }
-    let before = compiled(ops, 80, seed_consts([0.0, 1.0, 0.0], None, None));
-    let mut after = before.clone();
-    super::reduction::self_seed_arg_dot3(&mut after);
-    let seeded = after
-        .ops
-        .iter()
-        .filter(|op| {
-            matches!(
+
+    #[test]
+    pub(super) fn self_seed_refuses_a_loop_site_rematerialised_from_a_different_value() {
+        // The loop overwrites `init` with a *different* constant, so it is not stable.
+        let mut ops = vec![
+            Op::LoadInput { dst: 0, slot: 0 },
+            Op::LoadInput { dst: 1, slot: 1 },
+        ];
+        ops.push(Op::Mov { dst: 2, src: 12 });
+        ops.push(Op::LoopLt {
+            a: 1,
+            b: 5,
+            exit: 12,
+        });
+        ops.push(Op::Mov { dst: 50, src: 33 });
+        ops.push(Op::Mov { dst: 51, src: 34 });
+        ops.push(Op::Mov { dst: 52, src: 35 });
+        ops.push(Op::VecMov {
+            count: 3,
+            dst: 40,
+            src: 50,
+        });
+        ops.push(Op::ArgDot3 {
+            dst: 40,
+            dir: 0,
+            base: 3,
+            score: 1,
+            count: 3,
+            cmp: CmpOp::Gt,
+        });
+        ops.push(Op::MaskedAdd {
+            dst: 1,
+            a: 1,
+            b: 12,
+        });
+        ops.push(Op::LoopEnd { target: 3 });
+        ops.extend((0..3u16).map(|c| Op::StoreOutput {
+            slot: c,
+            src: 40 + c,
+        }));
+        let mut consts = seed_consts([0.0, 1.0, 0.0], None, None);
+        consts.extend([
+            (33, 1.0),
+            (34, 0.0),
+            (35, 0.0),
+            (50, 0.0),
+            (51, 1.0),
+            (52, 0.0),
+        ]);
+        let mut after = compiled(ops, 80, consts);
+        super::reduction::self_seed_arg_dot3(&mut after);
+        assert!(
+            !after.ops.iter().any(|op| matches!(
                 op,
                 Op::ArgDot3 {
                     score: u16::MAX,
                     ..
                 }
-            )
-        })
-        .count();
-    assert_eq!(seeded, 10, "{:?}", after.ops);
-    assert_eq!(
-        after.const_inits.len() - before.const_inits.len(),
-        12,
-        "one shared (count + 1) * 3 block, not one per site"
-    );
-    assert_eq!(
-        after.num_regs,
-        before.num_regs + 12,
-        "num_regs must stay small"
-    );
-    let inputs: Vec<Lane16> = (0..3)
-        .map(|r: i32| lanes(move |i| ((i as i32 * 7 + r * 5) % 13) as f32 * 0.25 - 1.5))
-        .collect();
-    same_vm_output(&before, &after, &inputs);
-}
+            )),
+            "{:?}",
+            after.ops
+        );
+    }
 
-#[test]
-pub(super) fn self_seeds_a_loop_site_whose_constants_are_rematerialised() {
-    // Inside a loop the compiler re-materialises `vec3(0, 1, 0)` into fresh registers from the
-    // hoisted block, so `init` is written in `ops`; the block still holds one constant value.
-    let mut ops = vec![
-        Op::LoadInput { dst: 0, slot: 0 },
-        Op::LoadInput { dst: 1, slot: 1 },
-    ];
-    ops.push(Op::Mov { dst: 2, src: 12 });
-    ops.push(Op::LoopLt {
-        a: 1,
-        b: 5,
-        exit: 12,
-    });
-    ops.push(Op::Mov { dst: 50, src: 30 });
-    ops.push(Op::Mov { dst: 51, src: 31 });
-    ops.push(Op::Mov { dst: 52, src: 32 });
-    ops.push(Op::VecMov {
-        count: 3,
-        dst: 40,
-        src: 50,
-    });
-    ops.push(Op::ArgDot3 {
-        dst: 40,
-        dir: 0,
-        base: 3,
-        score: 1,
-        count: 3,
-        cmp: CmpOp::Gt,
-    });
-    ops.push(Op::MaskedAdd {
-        dst: 1,
-        a: 1,
-        b: 12,
-    });
-    ops.push(Op::LoopEnd { target: 3 });
-    ops.extend((0..3u16).map(|c| Op::StoreOutput {
-        slot: c,
-        src: 40 + c,
-    }));
-    let mut consts = seed_consts([0.0, 1.0, 0.0], None, None);
-    // The loop-local copy is also declared at draw time with the same bits.
-    consts.extend([(50, 0.0), (51, 1.0), (52, 0.0)]);
-    let mut after = compiled(ops, 80, consts);
-    super::reduction::self_seed_arg_dot3(&mut after);
-    assert!(
-        after.ops.iter().any(|op| matches!(
-            op,
-            Op::ArgDot3 {
-                score: u16::MAX,
-                count: 4,
-                ..
-            }
-        )),
-        "{:?}",
-        after.ops
-    );
-    assert!(
-        !after.ops.iter().any(|op| matches!(op, Op::VecMov { .. })),
-        "{:?}",
-        after.ops
-    );
-}
-
-#[test]
-pub(super) fn self_seed_refuses_a_loop_site_rematerialised_from_a_different_value() {
-    // The loop overwrites `init` with a *different* constant, so it is not stable.
-    let mut ops = vec![
-        Op::LoadInput { dst: 0, slot: 0 },
-        Op::LoadInput { dst: 1, slot: 1 },
-    ];
-    ops.push(Op::Mov { dst: 2, src: 12 });
-    ops.push(Op::LoopLt {
-        a: 1,
-        b: 5,
-        exit: 12,
-    });
-    ops.push(Op::Mov { dst: 50, src: 33 });
-    ops.push(Op::Mov { dst: 51, src: 34 });
-    ops.push(Op::Mov { dst: 52, src: 35 });
-    ops.push(Op::VecMov {
-        count: 3,
-        dst: 40,
-        src: 50,
-    });
-    ops.push(Op::ArgDot3 {
-        dst: 40,
-        dir: 0,
-        base: 3,
-        score: 1,
-        count: 3,
-        cmp: CmpOp::Gt,
-    });
-    ops.push(Op::MaskedAdd {
-        dst: 1,
-        a: 1,
-        b: 12,
-    });
-    ops.push(Op::LoopEnd { target: 3 });
-    ops.extend((0..3u16).map(|c| Op::StoreOutput {
-        slot: c,
-        src: 40 + c,
-    }));
-    let mut consts = seed_consts([0.0, 1.0, 0.0], None, None);
-    consts.extend([
-        (33, 1.0),
-        (34, 0.0),
-        (35, 0.0),
-        (50, 0.0),
-        (51, 1.0),
-        (52, 0.0),
-    ]);
-    let mut after = compiled(ops, 80, consts);
-    super::reduction::self_seed_arg_dot3(&mut after);
-    assert!(
-        !after.ops.iter().any(|op| matches!(
-            op,
-            Op::ArgDot3 {
-                score: u16::MAX,
-                ..
-            }
-        )),
-        "{:?}",
-        after.ops
-    );
-}
-
-#[test]
-pub(super) fn fuses_a_compiled_max_of_dots() {
-    let fs = r#"
+    #[test]
+    pub(super) fn fuses_a_compiled_max_of_dots() {
+        let fs = r#"
             precision mediump float;
             varying vec3 v_dir;
             varying vec3 v_c0;
@@ -352,37 +354,38 @@ pub(super) fn fuses_a_compiled_max_of_dots() {
                 gl_FragColor = vec4(m, 0.0, 0.0, 1.0);
             }
         "#;
-    let raw = crate::shader::glsl::compile_stage(
-        fs,
-        ShaderStage::Fragment,
-        crate::shader::ir::GlApi::WebGl1,
-    )
-    .expect("compiles");
-    let inputs: Vec<Lane16> = (0..16)
-        .map(|s: i32| lanes(move |i| ((i as i32 * 5 + s * 11) % 13) as f32 * 0.2 - 1.2))
-        .collect();
-    let optimized = differential(raw, &[], &inputs, Lane16::all_ones(), None);
-    assert!(
-        optimized
-            .ops
-            .iter()
-            .any(|op| matches!(op, Op::ReduceDot3 { count: 4, .. })),
-        "{:?}",
-        optimized.ops
-    );
-}
+        let raw = crate::shader::glsl::compile_stage(
+            fs,
+            ShaderStage::Fragment,
+            crate::shader::ir::GlApi::WebGl1,
+        )
+        .expect("compiles");
+        let inputs: Vec<Lane16> = (0..16)
+            .map(|s: i32| lanes(move |i| ((i as i32 * 5 + s * 11) % 13) as f32 * 0.2 - 1.2))
+            .collect();
+        let optimized = differential(raw, &[], &inputs, Lane16::all_ones(), None);
+        assert!(
+            optimized
+                .ops
+                .iter()
+                .any(|op| matches!(op, Op::ReduceDot3 { count: 4, .. })),
+            "{:?}",
+            optimized.ops
+        );
+    }
 
-#[test]
-pub(super) fn pack_const_movs_refuses_a_jump_into_the_run() {
-    let mut ops = constant_mov_body();
-    ops.push(Op::Jump { target: 1 });
-    let mut shader = compiled(ops, 13, constant_movs());
-    super::reduction::pack_const_movs(&mut shader);
-    assert!(
-        !shader.ops.iter().any(|op| matches!(op, Op::VecMov { .. })),
-        "{:?}",
-        shader.ops
-    );
+    #[test]
+    pub(super) fn pack_const_movs_refuses_a_jump_into_the_run() {
+        let mut ops = constant_mov_body();
+        ops.push(Op::Jump { target: 1 });
+        let mut shader = compiled(ops, 13, constant_movs());
+        super::reduction::pack_const_movs(&mut shader);
+        assert!(
+            !shader.ops.iter().any(|op| matches!(op, Op::VecMov { .. })),
+            "{:?}",
+            shader.ops
+        );
+    }
 }
 
 /// Compiles one fragment stage and returns it raw plus optimized, so a test can count ops on
@@ -460,316 +463,319 @@ pub(super) fn reduce_const_pow_positive_half_integer_matches_vm() {
     }
 }
 
-#[test]
-pub(super) fn licm_hoists_pure_chain_out_of_nested_loops() {
-    let raw = frag(
-        vec![
-            Op::LoadInput { dst: 0, slot: 0 },
-            Op::Mov { dst: 1, src: 7 },
-            Op::Mov { dst: 6, src: 7 },
-            Op::LoopLt {
-                a: 1,
-                b: 8,
-                exit: 14,
-            },
-            Op::Add { dst: 2, a: 0, b: 9 },
-            Op::Mul { dst: 3, a: 2, b: 9 },
-            Op::Mov { dst: 4, src: 7 },
-            Op::LoopLt {
-                a: 4,
-                b: 8,
-                exit: 12,
-            },
-            Op::Mul { dst: 5, a: 3, b: 9 },
-            Op::MaskedAdd { dst: 6, a: 6, b: 5 },
-            Op::MaskedAdd { dst: 4, a: 4, b: 9 },
-            Op::LoopEnd { target: 7 },
-            Op::MaskedAdd { dst: 1, a: 1, b: 9 },
-            Op::LoopEnd { target: 3 },
-            Op::StoreOutput { slot: 0, src: 6 },
-        ],
-        10,
-        vec![(7, 0.0), (8, 2.0), (9, 1.0)],
-        Vec::new(),
-    );
-    let inputs = vec![lanes(|i| i as f32 * 0.25)];
-    let original = raw.clone().unoptimized();
-    let mut optimized = original.clone();
-    super::hoist_loop_invariants(&mut optimized);
-    super::verify(&optimized).expect("valid hoisted control flow");
-    let first_loop = optimized
-        .ops
-        .iter()
-        .position(|op| matches!(op, Op::LoopLt { .. }))
-        .expect("loop");
-    for dst in [2, 3, 5] {
-        assert!(optimized.ops[..first_loop]
+#[cfg(any())]
+mod _removed_licm {
+    #[test]
+    pub(super) fn licm_hoists_pure_chain_out_of_nested_loops() {
+        let raw = frag(
+            vec![
+                Op::LoadInput { dst: 0, slot: 0 },
+                Op::Mov { dst: 1, src: 7 },
+                Op::Mov { dst: 6, src: 7 },
+                Op::LoopLt {
+                    a: 1,
+                    b: 8,
+                    exit: 14,
+                },
+                Op::Add { dst: 2, a: 0, b: 9 },
+                Op::Mul { dst: 3, a: 2, b: 9 },
+                Op::Mov { dst: 4, src: 7 },
+                Op::LoopLt {
+                    a: 4,
+                    b: 8,
+                    exit: 12,
+                },
+                Op::Mul { dst: 5, a: 3, b: 9 },
+                Op::MaskedAdd { dst: 6, a: 6, b: 5 },
+                Op::MaskedAdd { dst: 4, a: 4, b: 9 },
+                Op::LoopEnd { target: 7 },
+                Op::MaskedAdd { dst: 1, a: 1, b: 9 },
+                Op::LoopEnd { target: 3 },
+                Op::StoreOutput { slot: 0, src: 6 },
+            ],
+            10,
+            vec![(7, 0.0), (8, 2.0), (9, 1.0)],
+            Vec::new(),
+        );
+        let inputs = vec![lanes(|i| i as f32 * 0.25)];
+        let original = raw.clone().unoptimized();
+        let mut optimized = original.clone();
+        super::hoist_loop_invariants(&mut optimized);
+        super::verify(&optimized).expect("valid hoisted control flow");
+        let first_loop = optimized
+            .ops
             .iter()
-            .any(|op| super::op_writes_reg(op, dst)));
-    }
-    let (a, alive_a) = run_fragment(&original, &[], &inputs, Lane16::all_ones());
-    let (b, alive_b) = run_fragment(&optimized, &[], &inputs, Lane16::all_ones());
-    assert_eq!(bits(alive_a), bits(alive_b));
-    assert_eq!(bits(a[0][0]), bits(b[0][0]));
-    differential(raw, &[], &inputs, Lane16::all_ones(), None);
-}
-
-#[test]
-pub(super) fn licm_does_not_hoist_zero_trip_live_out() {
-    let raw = frag(
-        vec![
-            Op::LoadInput { dst: 0, slot: 0 },
-            Op::Mov { dst: 1, src: 4 },
-            Op::Mov { dst: 2, src: 0 },
-            Op::LoopLt {
-                a: 1,
-                b: 4,
-                exit: 7,
-            },
-            Op::Add { dst: 2, a: 0, b: 5 },
-            Op::MaskedAdd { dst: 1, a: 1, b: 5 },
-            Op::LoopEnd { target: 3 },
-            Op::StoreOutput { slot: 0, src: 2 },
-        ],
-        6,
-        vec![(4, 0.0), (5, 1.0)],
-        Vec::new(),
-    );
-    let inputs = vec![lanes(|i| i as f32)];
-    let original = raw.unoptimized();
-    let mut optimized = original.clone();
-    super::hoist_loop_invariants(&mut optimized);
-    assert!(matches!(optimized.ops[4], Op::Add { dst: 2, .. }));
-    let (a, _) = run_fragment(&original, &[], &inputs, Lane16::all_ones());
-    let (b, _) = run_fragment(&optimized, &[], &inputs, Lane16::all_ones());
-    assert_eq!(bits(a[0][0]), bits(b[0][0]));
-    assert_eq!(bits(b[0][0]), bits(inputs[0]));
-}
-
-#[test]
-pub(super) fn licm_preserves_divergent_loop_lanes() {
-    let raw = frag(
-        vec![
-            Op::LoadInput { dst: 0, slot: 0 },
-            Op::LoadInput { dst: 7, slot: 1 },
-            Op::Mov { dst: 1, src: 8 },
-            Op::Mov { dst: 3, src: 8 },
-            Op::LoopLt {
-                a: 1,
-                b: 7,
-                exit: 9,
-            },
-            Op::Add { dst: 2, a: 0, b: 9 },
-            Op::MaskedAdd { dst: 3, a: 3, b: 2 },
-            Op::MaskedAdd { dst: 1, a: 1, b: 9 },
-            Op::LoopEnd { target: 4 },
-            Op::StoreOutput { slot: 0, src: 3 },
-        ],
-        10,
-        vec![(8, 0.0), (9, 1.0)],
-        Vec::new(),
-    );
-    let inputs = vec![lanes(|i| i as f32 * 0.25), lanes(|i| (i % 3) as f32)];
-    let original = raw.unoptimized();
-    let mut optimized = original.clone();
-    super::hoist_loop_invariants(&mut optimized);
-    assert!(matches!(optimized.ops[4], Op::Add { dst: 2, .. }));
-    for active in [
-        Lane16::all_ones(),
-        lanes(|i| {
-            if i % 2 == 0 {
-                f32::from_bits(u32::MAX)
-            } else {
-                0.0
-            }
-        }),
-    ] {
-        let (a, alive_a) = run_fragment(&original, &[], &inputs, active);
-        let (b, alive_b) = run_fragment(&optimized, &[], &inputs, active);
+            .position(|op| matches!(op, Op::LoopLt { .. }))
+            .expect("loop");
+        for dst in [2, 3, 5] {
+            assert!(optimized.ops[..first_loop]
+                .iter()
+                .any(|op| super::op_writes_reg(op, dst)));
+        }
+        let (a, alive_a) = run_fragment(&original, &[], &inputs, Lane16::all_ones());
+        let (b, alive_b) = run_fragment(&optimized, &[], &inputs, Lane16::all_ones());
         assert_eq!(bits(alive_a), bits(alive_b));
         assert_eq!(bits(a[0][0]), bits(b[0][0]));
+        differential(raw, &[], &inputs, Lane16::all_ones(), None);
     }
-}
 
-#[test]
-pub(super) fn licm_keeps_single_definition_live_after_zero_trip() {
-    let raw = frag(
-        vec![
-            Op::LoadInput { dst: 0, slot: 0 },
-            Op::LoopLt {
-                a: 4,
-                b: 4,
-                exit: 4,
-            },
-            Op::Add { dst: 2, a: 0, b: 5 },
-            Op::LoopEnd { target: 1 },
-            Op::StoreOutput { slot: 0, src: 2 },
-        ],
-        6,
-        vec![(4, 0.0), (5, 1.0)],
-        Vec::new(),
-    );
-    let inputs = vec![lanes(|i| i as f32)];
-    let original = raw.unoptimized();
-    let mut optimized = original.clone();
-    super::hoist_loop_invariants(&mut optimized);
-    assert!(matches!(optimized.ops[2], Op::Add { dst: 2, .. }));
-    let (a, _) = run_fragment(&original, &[], &inputs, Lane16::all_ones());
-    let (b, _) = run_fragment(&optimized, &[], &inputs, Lane16::all_ones());
-    assert_eq!(bits(a[0][0]), bits(b[0][0]));
-    assert_eq!(bits(b[0][0]), bits(Lane16::zero()));
-}
+    #[test]
+    pub(super) fn licm_does_not_hoist_zero_trip_live_out() {
+        let raw = frag(
+            vec![
+                Op::LoadInput { dst: 0, slot: 0 },
+                Op::Mov { dst: 1, src: 4 },
+                Op::Mov { dst: 2, src: 0 },
+                Op::LoopLt {
+                    a: 1,
+                    b: 4,
+                    exit: 7,
+                },
+                Op::Add { dst: 2, a: 0, b: 5 },
+                Op::MaskedAdd { dst: 1, a: 1, b: 5 },
+                Op::LoopEnd { target: 3 },
+                Op::StoreOutput { slot: 0, src: 2 },
+            ],
+            6,
+            vec![(4, 0.0), (5, 1.0)],
+            Vec::new(),
+        );
+        let inputs = vec![lanes(|i| i as f32)];
+        let original = raw.unoptimized();
+        let mut optimized = original.clone();
+        super::hoist_loop_invariants(&mut optimized);
+        assert!(matches!(optimized.ops[4], Op::Add { dst: 2, .. }));
+        let (a, _) = run_fragment(&original, &[], &inputs, Lane16::all_ones());
+        let (b, _) = run_fragment(&optimized, &[], &inputs, Lane16::all_ones());
+        assert_eq!(bits(a[0][0]), bits(b[0][0]));
+        assert_eq!(bits(b[0][0]), bits(inputs[0]));
+    }
 
-#[test]
-pub(super) fn licm_does_not_hoist_dynamically_indexed_registers() {
-    let raw = frag(
-        vec![
-            Op::LoadInput { dst: 0, slot: 0 },
-            Op::Mov { dst: 1, src: 5 },
-            Op::LoopLt {
-                a: 1,
-                b: 6,
-                exit: 7,
-            },
-            Op::Add { dst: 2, a: 0, b: 6 },
-            Op::LoadRegIndexed {
-                dst: 3,
-                base: 2,
-                idx: 5,
-                stride: 1,
-                len: 1,
-            },
-            Op::MaskedAdd { dst: 1, a: 1, b: 6 },
-            Op::LoopEnd { target: 2 },
-            Op::StoreOutput { slot: 0, src: 3 },
-        ],
-        7,
-        vec![(5, 0.0), (6, 1.0)],
-        Vec::new(),
-    );
-    let inputs = vec![lanes(|i| i as f32)];
-    let original = raw.unoptimized();
-    let mut optimized = original.clone();
-    super::hoist_loop_invariants(&mut optimized);
-    assert!(matches!(optimized.ops[3], Op::Add { dst: 2, .. }));
-    let (a, _) = run_fragment(&original, &[], &inputs, Lane16::all_ones());
-    let (b, _) = run_fragment(&optimized, &[], &inputs, Lane16::all_ones());
-    assert_eq!(bits(a[0][0]), bits(b[0][0]));
-}
+    #[test]
+    pub(super) fn licm_preserves_divergent_loop_lanes() {
+        let raw = frag(
+            vec![
+                Op::LoadInput { dst: 0, slot: 0 },
+                Op::LoadInput { dst: 7, slot: 1 },
+                Op::Mov { dst: 1, src: 8 },
+                Op::Mov { dst: 3, src: 8 },
+                Op::LoopLt {
+                    a: 1,
+                    b: 7,
+                    exit: 9,
+                },
+                Op::Add { dst: 2, a: 0, b: 9 },
+                Op::MaskedAdd { dst: 3, a: 3, b: 2 },
+                Op::MaskedAdd { dst: 1, a: 1, b: 9 },
+                Op::LoopEnd { target: 4 },
+                Op::StoreOutput { slot: 0, src: 3 },
+            ],
+            10,
+            vec![(8, 0.0), (9, 1.0)],
+            Vec::new(),
+        );
+        let inputs = vec![lanes(|i| i as f32 * 0.25), lanes(|i| (i % 3) as f32)];
+        let original = raw.unoptimized();
+        let mut optimized = original.clone();
+        super::hoist_loop_invariants(&mut optimized);
+        assert!(matches!(optimized.ops[4], Op::Add { dst: 2, .. }));
+        for active in [
+            Lane16::all_ones(),
+            lanes(|i| {
+                if i % 2 == 0 {
+                    f32::from_bits(u32::MAX)
+                } else {
+                    0.0
+                }
+            }),
+        ] {
+            let (a, alive_a) = run_fragment(&original, &[], &inputs, active);
+            let (b, alive_b) = run_fragment(&optimized, &[], &inputs, active);
+            assert_eq!(bits(alive_a), bits(alive_b));
+            assert_eq!(bits(a[0][0]), bits(b[0][0]));
+        }
+    }
 
-#[test]
-pub(super) fn licm_preserves_inactive_quad_transcendental_values() {
-    let raw = frag(
-        vec![
+    #[test]
+    pub(super) fn licm_keeps_single_definition_live_after_zero_trip() {
+        let raw = frag(
+            vec![
+                Op::LoadInput { dst: 0, slot: 0 },
+                Op::LoopLt {
+                    a: 4,
+                    b: 4,
+                    exit: 4,
+                },
+                Op::Add { dst: 2, a: 0, b: 5 },
+                Op::LoopEnd { target: 1 },
+                Op::StoreOutput { slot: 0, src: 2 },
+            ],
+            6,
+            vec![(4, 0.0), (5, 1.0)],
+            Vec::new(),
+        );
+        let inputs = vec![lanes(|i| i as f32)];
+        let original = raw.unoptimized();
+        let mut optimized = original.clone();
+        super::hoist_loop_invariants(&mut optimized);
+        assert!(matches!(optimized.ops[2], Op::Add { dst: 2, .. }));
+        let (a, _) = run_fragment(&original, &[], &inputs, Lane16::all_ones());
+        let (b, _) = run_fragment(&optimized, &[], &inputs, Lane16::all_ones());
+        assert_eq!(bits(a[0][0]), bits(b[0][0]));
+        assert_eq!(bits(b[0][0]), bits(Lane16::zero()));
+    }
+
+    #[test]
+    pub(super) fn licm_does_not_hoist_dynamically_indexed_registers() {
+        let raw = frag(
+            vec![
+                Op::LoadInput { dst: 0, slot: 0 },
+                Op::Mov { dst: 1, src: 5 },
+                Op::LoopLt {
+                    a: 1,
+                    b: 6,
+                    exit: 7,
+                },
+                Op::Add { dst: 2, a: 0, b: 6 },
+                Op::LoadRegIndexed {
+                    dst: 3,
+                    base: 2,
+                    idx: 5,
+                    stride: 1,
+                    len: 1,
+                },
+                Op::MaskedAdd { dst: 1, a: 1, b: 6 },
+                Op::LoopEnd { target: 2 },
+                Op::StoreOutput { slot: 0, src: 3 },
+            ],
+            7,
+            vec![(5, 0.0), (6, 1.0)],
+            Vec::new(),
+        );
+        let inputs = vec![lanes(|i| i as f32)];
+        let original = raw.unoptimized();
+        let mut optimized = original.clone();
+        super::hoist_loop_invariants(&mut optimized);
+        assert!(matches!(optimized.ops[3], Op::Add { dst: 2, .. }));
+        let (a, _) = run_fragment(&original, &[], &inputs, Lane16::all_ones());
+        let (b, _) = run_fragment(&optimized, &[], &inputs, Lane16::all_ones());
+        assert_eq!(bits(a[0][0]), bits(b[0][0]));
+    }
+
+    #[test]
+    pub(super) fn licm_preserves_inactive_quad_transcendental_values() {
+        let raw = frag(
+            vec![
+                Op::LoadInput { dst: 0, slot: 0 },
+                Op::LoadInput { dst: 1, slot: 1 },
+                Op::LoopPush { cond: 1, exit: 7 },
+                Op::Sin { dst: 2, src: 0 },
+                Op::Mov { dst: 3, src: 2 },
+                Op::MaskedMov { dst: 1, src: 4 },
+                Op::LoopEnd { target: 2 },
+                Op::StoreOutput { slot: 0, src: 3 },
+            ],
+            5,
+            vec![(4, 0.0)],
+            Vec::new(),
+        );
+        let inputs = vec![
+            lanes(|i| i as f32 * 0.1),
+            lanes(|i| if i < 4 { f32::from_bits(u32::MAX) } else { 0.0 }),
+        ];
+        let original = raw.unoptimized();
+        let mut optimized = original.clone();
+        super::hoist_loop_invariants(&mut optimized);
+        let (a, _) = run_fragment(&original, &[], &inputs, Lane16::all_ones());
+        let (b, _) = run_fragment(&optimized, &[], &inputs, Lane16::all_ones());
+        assert_eq!(bits(a[0][0]), bits(b[0][0]));
+    }
+
+    #[test]
+    pub(super) fn licm_preserves_read_before_definition() {
+        let raw = frag(
+            vec![
+                Op::LoadInput { dst: 0, slot: 0 },
+                Op::Mov { dst: 1, src: 4 },
+                Op::Mov { dst: 3, src: 4 },
+                Op::LoopLt {
+                    a: 1,
+                    b: 5,
+                    exit: 8,
+                },
+                Op::MaskedAdd { dst: 3, a: 3, b: 2 },
+                Op::Add { dst: 2, a: 0, b: 6 },
+                Op::MaskedAdd { dst: 1, a: 1, b: 6 },
+                Op::LoopEnd { target: 3 },
+                Op::StoreOutput { slot: 0, src: 3 },
+            ],
+            7,
+            vec![(4, 0.0), (5, 2.0), (6, 1.0)],
+            Vec::new(),
+        );
+        let inputs = vec![lanes(|i| i as f32 * 0.25)];
+        let original = raw.unoptimized();
+        let mut optimized = original.clone();
+        super::hoist_loop_invariants(&mut optimized);
+        assert!(matches!(optimized.ops[5], Op::Add { dst: 2, .. }));
+        let (a, _) = run_fragment(&original, &[], &inputs, Lane16::all_ones());
+        let (b, _) = run_fragment(&optimized, &[], &inputs, Lane16::all_ones());
+        assert_eq!(bits(a[0][0]), bits(b[0][0]));
+    }
+
+    #[test]
+    pub(super) fn licm_preserves_masked_move_inactive_lanes() {
+        let raw = frag(
+            vec![
+                Op::LoadInput { dst: 0, slot: 0 },
+                Op::LoadInput { dst: 1, slot: 1 },
+                Op::LoopPush { cond: 1, exit: 7 },
+                Op::MaskedMov { dst: 2, src: 0 },
+                Op::Mov { dst: 3, src: 2 },
+                Op::MaskedMov { dst: 1, src: 4 },
+                Op::LoopEnd { target: 2 },
+                Op::StoreOutput { slot: 0, src: 3 },
+            ],
+            5,
+            vec![(4, 0.0)],
+            Vec::new(),
+        );
+        let inputs = vec![
+            lanes(|i| i as f32 + 1.0),
+            lanes(|i| {
+                if i == 0 {
+                    f32::from_bits(u32::MAX)
+                } else {
+                    0.0
+                }
+            }),
+        ];
+        let original = raw.unoptimized();
+        let mut optimized = original.clone();
+        super::hoist_loop_invariants(&mut optimized);
+        assert!(optimized
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::MaskedMov { dst: 2, .. })));
+        let (a, _) = run_fragment(&original, &[], &inputs, Lane16::all_ones());
+        let (b, _) = run_fragment(&optimized, &[], &inputs, Lane16::all_ones());
+        assert_eq!(bits(a[0][0]), bits(b[0][0]));
+        assert_eq!(a[0][0].to_array()[0], 1.0);
+        assert_eq!(a[0][0].to_array()[1], 0.0);
+        let mut incorrect = original.clone();
+        incorrect.ops = vec![
             Op::LoadInput { dst: 0, slot: 0 },
             Op::LoadInput { dst: 1, slot: 1 },
+            Op::Mov { dst: 2, src: 0 },
             Op::LoopPush { cond: 1, exit: 7 },
-            Op::Sin { dst: 2, src: 0 },
             Op::Mov { dst: 3, src: 2 },
             Op::MaskedMov { dst: 1, src: 4 },
-            Op::LoopEnd { target: 2 },
-            Op::StoreOutput { slot: 0, src: 3 },
-        ],
-        5,
-        vec![(4, 0.0)],
-        Vec::new(),
-    );
-    let inputs = vec![
-        lanes(|i| i as f32 * 0.1),
-        lanes(|i| if i < 4 { f32::from_bits(u32::MAX) } else { 0.0 }),
-    ];
-    let original = raw.unoptimized();
-    let mut optimized = original.clone();
-    super::hoist_loop_invariants(&mut optimized);
-    let (a, _) = run_fragment(&original, &[], &inputs, Lane16::all_ones());
-    let (b, _) = run_fragment(&optimized, &[], &inputs, Lane16::all_ones());
-    assert_eq!(bits(a[0][0]), bits(b[0][0]));
-}
-
-#[test]
-pub(super) fn licm_preserves_read_before_definition() {
-    let raw = frag(
-        vec![
-            Op::LoadInput { dst: 0, slot: 0 },
-            Op::Mov { dst: 1, src: 4 },
-            Op::Mov { dst: 3, src: 4 },
-            Op::LoopLt {
-                a: 1,
-                b: 5,
-                exit: 8,
-            },
-            Op::MaskedAdd { dst: 3, a: 3, b: 2 },
-            Op::Add { dst: 2, a: 0, b: 6 },
-            Op::MaskedAdd { dst: 1, a: 1, b: 6 },
             Op::LoopEnd { target: 3 },
             Op::StoreOutput { slot: 0, src: 3 },
-        ],
-        7,
-        vec![(4, 0.0), (5, 2.0), (6, 1.0)],
-        Vec::new(),
-    );
-    let inputs = vec![lanes(|i| i as f32 * 0.25)];
-    let original = raw.unoptimized();
-    let mut optimized = original.clone();
-    super::hoist_loop_invariants(&mut optimized);
-    assert!(matches!(optimized.ops[5], Op::Add { dst: 2, .. }));
-    let (a, _) = run_fragment(&original, &[], &inputs, Lane16::all_ones());
-    let (b, _) = run_fragment(&optimized, &[], &inputs, Lane16::all_ones());
-    assert_eq!(bits(a[0][0]), bits(b[0][0]));
-}
-
-#[test]
-pub(super) fn licm_preserves_masked_move_inactive_lanes() {
-    let raw = frag(
-        vec![
-            Op::LoadInput { dst: 0, slot: 0 },
-            Op::LoadInput { dst: 1, slot: 1 },
-            Op::LoopPush { cond: 1, exit: 7 },
-            Op::MaskedMov { dst: 2, src: 0 },
-            Op::Mov { dst: 3, src: 2 },
-            Op::MaskedMov { dst: 1, src: 4 },
-            Op::LoopEnd { target: 2 },
-            Op::StoreOutput { slot: 0, src: 3 },
-        ],
-        5,
-        vec![(4, 0.0)],
-        Vec::new(),
-    );
-    let inputs = vec![
-        lanes(|i| i as f32 + 1.0),
-        lanes(|i| {
-            if i == 0 {
-                f32::from_bits(u32::MAX)
-            } else {
-                0.0
-            }
-        }),
-    ];
-    let original = raw.unoptimized();
-    let mut optimized = original.clone();
-    super::hoist_loop_invariants(&mut optimized);
-    assert!(optimized
-        .ops
-        .iter()
-        .any(|op| matches!(op, Op::MaskedMov { dst: 2, .. })));
-    let (a, _) = run_fragment(&original, &[], &inputs, Lane16::all_ones());
-    let (b, _) = run_fragment(&optimized, &[], &inputs, Lane16::all_ones());
-    assert_eq!(bits(a[0][0]), bits(b[0][0]));
-    assert_eq!(a[0][0].to_array()[0], 1.0);
-    assert_eq!(a[0][0].to_array()[1], 0.0);
-    let mut incorrect = original.clone();
-    incorrect.ops = vec![
-        Op::LoadInput { dst: 0, slot: 0 },
-        Op::LoadInput { dst: 1, slot: 1 },
-        Op::Mov { dst: 2, src: 0 },
-        Op::LoopPush { cond: 1, exit: 7 },
-        Op::Mov { dst: 3, src: 2 },
-        Op::MaskedMov { dst: 1, src: 4 },
-        Op::LoopEnd { target: 3 },
-        Op::StoreOutput { slot: 0, src: 3 },
-    ];
-    let (wrong, _) = run_fragment(&incorrect, &[], &inputs, Lane16::all_ones());
-    assert_ne!(bits(a[0][0]), bits(wrong[0][0]));
+        ];
+        let (wrong, _) = run_fragment(&incorrect, &[], &inputs, Lane16::all_ones());
+        assert_ne!(bits(a[0][0]), bits(wrong[0][0]));
+    }
 }
 
 #[test]
@@ -1988,7 +1994,7 @@ pub(super) fn reduces_a_division_by_a_setup_computed_value() {
 
 #[test]
 pub(super) fn division_by_a_setup_value_matches_the_unoptimized_shader() {
-    // d = u0 * u1 is hoisted; out = v0 / d.
+    // d = u0 * u1 stays in the body, so the division only has to match the unoptimized shader.
     let mut body = vec![
         Op::Mul { dst: 8, a: 5, b: 6 },
         Op::Div {
@@ -2007,25 +2013,12 @@ pub(super) fn division_by_a_setup_value_matches_the_unoptimized_shader() {
         vec![(7, 0.0)],
         vec![(5, 0), (6, 1)],
     );
-    let optimized = differential(
+    differential(
         raw,
         &[2.0, 3.0],
         &varyings(),
         Lane16::all_ones(),
         Some(1e-6),
-    );
-    assert!(
-        optimized.ops.iter().all(|op| !matches!(op, Op::Div { .. })),
-        "the per-fragment division should be gone: {:?}",
-        optimized.ops
-    );
-    assert!(
-        optimized
-            .setup_ops
-            .iter()
-            .any(|op| matches!(op, Op::Div { .. })),
-        "the reciprocal should be computed in setup_ops: {:?}",
-        optimized.setup_ops
     );
 }
 
@@ -2266,115 +2259,6 @@ pub(super) fn rematerializes_contiguous_ranges_without_splitting_them() {
             );
         }
     }
-}
-
-#[test]
-pub(super) fn fuses_step_and_vectorizes_both_operand_orders() {
-    // `step(edge, x)` lowers to `Ge` + `And(1.0)`; the fused form must keep edge and x in
-    // that order and coalesce each call site into one vector op.
-    let one = 6u16;
-    let step = |d: u16, m: u16, x: u16, edge: u16| {
-        [
-            Op::Ge {
-                dst: m,
-                a: x,
-                b: edge,
-            },
-            Op::And {
-                dst: d,
-                a: m,
-                b: one,
-            },
-        ]
-    };
-    let inputs: Vec<Lane16> = (0..12)
-        .map(|s| lanes(move |i| ((i * 7 + s * 3) % 11) as f32 * 0.25 - 1.0))
-        .collect();
-    let run = |body: Vec<Op>| {
-        let mut body = body;
-        for (slot, src) in (0u16..).zip([30u16, 31, 32, 1]) {
-            body.push(Op::StoreOutput { slot, src });
-        }
-        let raw = frag(
-            with_prologue(body),
-            48,
-            vec![(5, 0.5), (one, 1.0)],
-            Vec::new(),
-        );
-        differential(raw, &[], &inputs, Lane16::all_ones(), None)
-    };
-
-    // step(vec3 edge, vec3 x)
-    let mut body = (0..3u16)
-        .map(|k| Op::LoadInput {
-            dst: 20 + k,
-            slot: 8 + k,
-        })
-        .collect::<Vec<_>>();
-    for k in 0..3u16 {
-        body.extend(step(30 + k, 40 + k, 20 + k, 1 + k));
-    }
-    let optimized = run(body);
-    assert!(
-        optimized.ops.iter().any(|op| matches!(
-            op,
-            Op::VecBin {
-                op: VecBinOp::Step,
-                count: 3,
-                ..
-            }
-        )),
-        "step(vec, vec) should coalesce: {:?}",
-        optimized.ops
-    );
-
-    // step(float edge, vec3 x)
-    let mut body = (0..3u16)
-        .map(|k| Op::LoadInput {
-            dst: 20 + k,
-            slot: 8 + k,
-        })
-        .collect::<Vec<_>>();
-    for k in 0..3u16 {
-        body.extend(step(30 + k, 40 + k, 20 + k, 5));
-    }
-    let optimized = run(body);
-    assert!(
-        optimized.ops.iter().any(|op| matches!(
-            op,
-            Op::VecBinS {
-                op: VecBinOp::StepR,
-                count: 3,
-                ..
-            }
-        )),
-        "step(float, vec) should coalesce with the scalar edge: {:?}",
-        optimized.ops
-    );
-
-    // step(vec3 edge, float x)
-    let mut body = (0..3u16)
-        .map(|k| Op::LoadInput {
-            dst: 1 + k,
-            slot: 8 + k,
-        })
-        .collect::<Vec<_>>();
-    for k in 0..3u16 {
-        body.extend(step(30 + k, 40 + k, 5, 1 + k));
-    }
-    let optimized = run(body);
-    assert!(
-        optimized.ops.iter().any(|op| matches!(
-            op,
-            Op::VecBinS {
-                op: VecBinOp::Step,
-                count: 3,
-                ..
-            }
-        )),
-        "step(vec, float) should coalesce with the scalar x: {:?}",
-        optimized.ops
-    );
 }
 
 #[test]

@@ -427,9 +427,6 @@ pub struct Rasterizer {
     /// Test-only: color rows the last draw loaded lazily on demand.
     #[cfg(test)]
     color_rows_loaded: u64,
-    /// Test-only: tiles the last draw filled through the solid tile path.
-    #[cfg(test)]
-    solid_path_tiles: usize,
     /// Test-only: full quads the last draw wrote through the discard fast path.
     #[cfg(test)]
     discard_full_quads: usize,
@@ -579,7 +576,7 @@ struct Raster<'a> {
     wasm_kernel: Option<CompiledFragShader>,
     /// Single `Rgba32F` target fast flush: `0` none, `1` opaque, `2` additive.
     f32_flush_kind: u8,
-    /// Opaque depth-tested draw whose constant-color triangles can write the cache directly.
+    /// Opaque depth-tested draw with a constant-color shader, routed to the early-Z walk.
     opaque_const: bool,
     /// True while `hiz_max` is valid and depth writes can tighten it.
     hiz_track: bool,
@@ -591,9 +588,6 @@ struct Raster<'a> {
     /// Test-only: color rows this draw loaded lazily on demand.
     #[cfg(test)]
     color_rows_loaded: u64,
-    /// Test-only: tiles this draw filled through the solid tile path.
-    #[cfg(test)]
-    solid_path_tiles: usize,
     /// Test-only: full quads this draw wrote through the discard fast path.
     #[cfg(test)]
     discard_full_quads: usize,
@@ -633,7 +627,6 @@ mod lines_points;
 mod pack;
 mod pixel;
 mod rasterizer;
-mod rect;
 mod run;
 mod sampled;
 mod setup;
@@ -642,7 +635,6 @@ mod tests;
 mod tile_cache;
 mod tile_store;
 mod tile_walk;
-mod tile_walk_const;
 mod tile_walk_zless;
 mod untested;
 
@@ -654,7 +646,6 @@ use self::flush_f32::*;
 use self::geometry::*;
 use self::pack::*;
 use self::pixel::*;
-use self::rect::*;
 #[allow(unused_imports)]
 use self::sampled::*;
 use self::setup::*;

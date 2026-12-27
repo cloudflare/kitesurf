@@ -110,12 +110,6 @@ pub(super) fn cmp_mask_byte(code: u8, a: Lane16, b: Lane16) -> Lane16 {
     }
 }
 
-/// One-lane twin of `dot3` for the scalar uniform span.
-#[inline(always)]
-pub(super) fn dot3_1(a0: f32, b0: f32, a1: f32, b1: f32, a2: f32, b2: f32) -> f32 {
-    (a0 * b0 + a1 * b1) + a2 * b2
-}
-
 /// True when the `dst_len` destination slots avoid `dir..dir + 3` and `base..base + cand_len`,
 /// using the byte-wrapping register offsets the fixed file truncates to.
 pub(super) fn dot3_disjoint(dst: u8, dir: u8, base: u8, dst_len: u8, cand_len: u8) -> bool {
@@ -126,8 +120,7 @@ pub(super) fn dot3_disjoint(dst: u8, dir: u8, base: u8, dst_len: u8, cand_len: u
 }
 
 /// One `ArgDot3` quad with exactly four candidates and an already-loaded direction. `BARRIER`
-/// keeps the seed/select stores that order the candidates in `arg_dot3_quad4`; the fused
-/// `ArgDot3VecFmsub2` path stores its own results and skips them.
+/// keeps the seed/select stores that order the candidates in `arg_dot3_quad4`.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn arg_dot3_quad4_dir<const BARRIER: bool>(
@@ -578,7 +571,7 @@ pub(super) fn exec_sin_mul_fract_active(regs: &mut [Lane16; FAST_REG_CAP], op: F
     let k = usize::from(op.imm() as u8);
     let v = regs[b].mul_add(regs[c], regs[d]);
     if !sin_lane16_fast_range(v) {
-        call_exact_sin_fallback(regs, op, op);
+        exec_sin_mul_fract_exact_slow(regs, op);
         return;
     }
     let zero = op_signed_zero(op);
@@ -586,151 +579,6 @@ pub(super) fn exec_sin_mul_fract_active(regs: &mut [Lane16; FAST_REG_CAP], op: F
     let m = s.mul(regs[k]);
     regs[a] = m;
     regs[e] = fract_lane16_with_cap(m, zero);
-}
-
-/// The scalar head of a `ScalarSinChain`: kind 1 multiplies, 2 adds and 3 is a fast `AddMul`.
-/// Stores the result and returns it with the register it wrote.
-#[inline(always)]
-fn scalar_sin_head(regs: &mut [Lane16; FAST_REG_CAP], op1: FastOp) -> (Lane16, u8) {
-    let kind = op1.e();
-    let b = regs[usize::from(op1.b())];
-    let c = regs[usize::from(op1.c())];
-    let out = match kind {
-        1 => b.mul(c),
-        2 => b.add(c),
-        _ => b.add(c).mul(regs[usize::from(op1.imm() as u8)]),
-    };
-    let write_reg = if kind == 3 { op1.d() } else { op1.a() };
-    regs[usize::from(write_reg)] = out;
-    (out, write_reg)
-}
-
-/// Exact-sine fallback for `exec_scalar_sin_chain_fast`, recomputing the scalar op and
-/// multiply-add from the unchanged registers so the hot path keeps no vector live across a call.
-#[cold]
-#[inline(never)]
-pub(super) fn exec_scalar_sin_chain_exact_slow(
-    regs: &mut [Lane16; FAST_REG_CAP],
-    op1: FastOp,
-    op2: FastOp,
-) {
-    let _ = scalar_sin_head(regs, op1);
-    let (a2, e2) = (op2.a(), op2.e());
-    let (ob, oc, od, k) = (op2.b(), op2.c(), op2.d(), op2.imm() as u8);
-    let v = regs[usize::from(ob)].mul_add(regs[usize::from(oc)], regs[usize::from(od)]);
-    let m = v.sin().mul(regs[usize::from(k)]);
-    regs[usize::from(a2)] = m;
-    regs[usize::from(e2)] = m.fract();
-}
-
-/// Dispatches cold exact-sine fallbacks through a shared runtime-indexed table so TurboFan
-/// keeps both cold exact evaluators out of line instead of inflating the fast polynomial frames.
-type ExactSinFallbackFn = fn(&mut [Lane16; FAST_REG_CAP], FastOp, FastOp);
-
-#[cold]
-#[inline(never)]
-fn exec_sin_mul_fract_exact_slow_pair(
-    regs: &mut [Lane16; FAST_REG_CAP],
-    op: FastOp,
-    _unused: FastOp,
-) {
-    exec_sin_mul_fract_exact_slow(regs, op);
-}
-
-static EXACT_SIN_FALLBACK: [ExactSinFallbackFn; 2] = [
-    exec_scalar_sin_chain_exact_slow,
-    exec_sin_mul_fract_exact_slow_pair,
-];
-
-#[inline(always)]
-fn call_exact_sin_fallback(regs: &mut [Lane16; FAST_REG_CAP], op1: FastOp, op2: FastOp) {
-    let idx = usize::from(op1.tag() == super::Tag::MulAddUnaryMulFract);
-    EXACT_SIN_FALLBACK[idx](regs, op1, op2);
-}
-
-/// Fast all-active form of a fused scalar op and safe-range sine step: the scalar result feeds
-/// the sine's multiply-add directly and only the final register writes are stored.
-#[inline(never)]
-pub(super) fn exec_scalar_sin_chain_fast(
-    regs: &mut [Lane16; FAST_REG_CAP],
-    op1: FastOp,
-    op2: FastOp,
-) {
-    let (out, write_reg) = scalar_sin_head(regs, op1);
-    let (a2, e2) = (op2.a(), op2.e());
-    let (ob, oc, od, k) = (op2.b(), op2.c(), op2.d(), op2.imm() as u8);
-    let vb = if ob == write_reg {
-        out
-    } else {
-        regs[usize::from(ob)]
-    };
-    let vc = if oc == write_reg {
-        out
-    } else {
-        regs[usize::from(oc)]
-    };
-    let vd = if od == write_reg {
-        out
-    } else {
-        regs[usize::from(od)]
-    };
-    let v = vb.mul_add(vc, vd);
-    if !sin_lane16_fast_range(v) {
-        call_exact_sin_fallback(regs, op1, op2);
-        return;
-    }
-    let zero = op_signed_zero(op1);
-    let s = sin_lane16_poly(v, zero);
-    let m = s.mul(regs[usize::from(k)]);
-    let fr = fract_lane16_with_cap(m, zero);
-    regs[usize::from(a2)] = m;
-    regs[usize::from(e2)] = fr;
-}
-
-/// Partial-active fallback for a fused scalar op and sine step: runs the scalar op exactly as the
-/// unfused stream and then the existing masked sine step.
-#[inline(never)]
-pub(super) fn exec_scalar_sin_chain_masked(
-    regs: &mut [Lane16; FAST_REG_CAP],
-    active: &Lane16,
-    op1: FastOp,
-    op2: FastOp,
-) {
-    let kind = op1.e();
-    match kind {
-        1 => {
-            let b = regs[usize::from(op1.b())];
-            let c = if op1.c() == op1.b() {
-                b
-            } else {
-                regs[usize::from(op1.c())]
-            };
-            regs[usize::from(op1.a())] = b.mul(c);
-        }
-        2 => {
-            let v = regs[usize::from(op1.b())].add(regs[usize::from(op1.c())]);
-            regs[usize::from(op1.a())] = v;
-        }
-        _ => {
-            let b = regs[usize::from(op1.b())];
-            let c = if op1.c() == op1.b() {
-                b
-            } else {
-                regs[usize::from(op1.c())]
-            };
-            let t = b.add(c);
-            let a = op1.a();
-            let bimm = op1.imm() as u8;
-            let r = if bimm == a {
-                t
-            } else {
-                regs[usize::from(bimm)]
-            };
-            regs[usize::from(a)] = t;
-            regs[usize::from(op1.d())] = t.mul(r);
-        }
-    }
-    exec_sin_mul_fract_masked_fast(regs, active, op2);
 }
 
 /// Partial-active form of `exec_sin_mul_fract_active`: dead quads keep the previous register
@@ -861,68 +709,6 @@ pub(super) fn exec_mul_add_unary_sin_fast(
     let s = sin_lane16_poly(v, op_signed_zero(op));
     regs[a] = v;
     regs[e] = s;
-}
-
-/// One `dot3` scan step of `ArgDot3VecFmsub2`: a live quad runs the four-candidate scan and
-/// stores its window; a dead quad reuses the value a previous pass stored there.
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn dot_scan_step(
-    regs: &mut [Lane16; FAST_REG_CAP],
-    d: (Lane4, Lane4, Lane4),
-    b: (usize, usize, usize),
-    dst: u8,
-    base: u8,
-    q: usize,
-    live: bool,
-) -> (Lane4, Lane4, Lane4) {
-    let (o0, o1, o2) = triple(dst);
-    if !live {
-        return (regs[o0].0[q], regs[o1].0[q], regs[o2].0[q]);
-    }
-    let (bx, by, bz) = arg_dot3_quad4_dir::<true>(regs, d.0, d.1, d.2, b.0, b.1, b.2, o0, base, q);
-    regs[o0].0[q] = bx;
-    regs[o1].0[q] = by;
-    regs[o2].0[q] = bz;
-    (bx, by, bz)
-}
-
-/// Two chained `ArgDot3VecFmsub` steps with the same base, scalar and mask: each quad runs
-/// `dot -> fmsub -> dot -> fmsub` in registers and skips the overwritten intermediate dot.
-#[inline(never)]
-pub(super) fn exec_arg_dot3_vec_fmsub2_fast(
-    regs: &mut [Lane16; FAST_REG_CAP],
-    active: &Lane16,
-    all_active: bool,
-    op: FastOp,
-) {
-    let (dot1, dot2, dir1, base) = (op.a(), op.b(), op.c(), op.d());
-    let fdst1 = op.e();
-    let fdst2 = op.imm() as u8;
-    let sk = usize::from((op.imm() >> 8) as u8);
-    let (d0, d1, d2) = triple(dir1);
-    let b = triple(base);
-    let (e0, e1, e2) = triple(fdst1);
-    let (f0, f1, f2) = triple(fdst2);
-    for q in 0..4 {
-        let live = all_active || active.0[q].mask_any();
-        let (dx, dy, dz) = (regs[d0].0[q], regs[d1].0[q], regs[d2].0[q]);
-        let (bx1, by1, bz1) = dot_scan_step(regs, (dx, dy, dz), b, dot1, base, q, live);
-        let sv1 = regs[sk].0[q];
-        let p1 = (
-            dx.mul_sub(sv1, bx1),
-            dy.mul_sub(sv1, by1),
-            dz.mul_sub(sv1, bz1),
-        );
-        regs[e0].0[q] = p1.0;
-        regs[e1].0[q] = p1.1;
-        regs[e2].0[q] = p1.2;
-        let (bx2, by2, bz2) = dot_scan_step(regs, p1, b, dot2, base, q, live);
-        let sv2 = regs[sk].0[q];
-        regs[f0].0[q] = p1.0.mul_sub(sv2, bx2);
-        regs[f1].0[q] = p1.1.mul_sub(sv2, by2);
-        regs[f2].0[q] = p1.2.mul_sub(sv2, bz2);
-    }
 }
 
 /// The four-candidate `ArgDot3` scan plus the general form, outlined so `run` holds neither

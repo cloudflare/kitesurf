@@ -1342,7 +1342,7 @@ pub(super) fn flat_varying_transport_preserves_exact_bits() {
         }
     }
 
-    // Two triangles collapsing to one rect must keep NaN-like flat bits equal via bits.
+    // Two triangles forming one quad must keep NaN-like flat bits equal via bits.
     let quad = [
         flat_bits_vertex(-1.0, -1.0, 0.0, 1.0, bits),
         flat_bits_vertex(1.0, -1.0, 0.0, 1.0, bits),
@@ -1353,13 +1353,13 @@ pub(super) fn flat_varying_transport_preserves_exact_bits() {
     ];
     for untiled in [false, true] {
         let (t, raster) = render_flat_bits(&quad, w, h, untiled, false);
-        assert_eq!(raster.tris.len(), 1, "rect pair must collapse");
+        assert_eq!(raster.tris.len(), 2, "the quad stays two triangles");
         for y in 0..h as usize {
             for x in 0..w as usize {
                 assert_eq!(
                     rgba32f_bits(&t, w, x, y),
                     bits,
-                    "rect untiled={untiled} pixel ({x},{y})"
+                    "quad untiled={untiled} pixel ({x},{y})"
                 );
             }
         }

@@ -148,57 +148,43 @@ impl core::fmt::Debug for Lane4 {
 #[repr(C, align(64))]
 pub struct Lane16(pub [Lane4; 4]);
 
-/// `min(x, bound)` for a finite bound, keeping a NaN in `x`. LLVM lowers `pmin` to
-/// `relaxed_min`, whose x86 second-operand NaN rule keeps the bound; putting the bound first
-/// under `+relaxed-simd` keeps `x` on x86 and NaN on ARM64.
-#[inline(always)]
-fn bound_min(bound: Lane4, x: Lane4) -> Lane4 {
-    #[cfg(all(
-        target_arch = "wasm32",
-        target_feature = "simd128",
-        target_feature = "relaxed-simd"
-    ))]
-    {
-        Lane4(f32x4_relaxed_min(bound.0, x.0))
-    }
-    #[cfg(all(
-        target_arch = "wasm32",
-        target_feature = "simd128",
-        not(target_feature = "relaxed-simd")
-    ))]
-    {
-        Lane4(f32x4_pmin(x.0, bound.0))
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        x.min(bound)
-    }
+/// Emits `bound_min`/`bound_max`: `x` clamped to a finite `bound` while a NaN in `x` survives.
+/// LLVM lowers `pmin`/`pmax` to `relaxed_min`/`relaxed_max`, whose x86 second-operand NaN rule
+/// keeps the bound, so the bound goes first under `+relaxed-simd` (keeping `x` on x86 and NaN on
+/// ARM64) and `x` first for the plain `pmin`/`pmax` pair.
+macro_rules! bound_op {
+    ($name:ident, $relaxed:ident, $p:ident, $native:ident) => {
+        #[inline(always)]
+        fn $name(bound: Lane4, x: Lane4) -> Lane4 {
+            #[cfg(all(
+                target_arch = "wasm32",
+                target_feature = "simd128",
+                target_feature = "relaxed-simd"
+            ))]
+            {
+                Lane4($relaxed(bound.0, x.0))
+            }
+            #[cfg(all(
+                target_arch = "wasm32",
+                target_feature = "simd128",
+                not(target_feature = "relaxed-simd")
+            ))]
+            {
+                Lane4($p(x.0, bound.0))
+            }
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            {
+                x.$native(bound)
+            }
+        }
+    };
 }
 
-/// `max(x, bound)` for a finite bound, keeping a NaN in `x`; see `bound_min`.
-#[inline(always)]
-fn bound_max(bound: Lane4, x: Lane4) -> Lane4 {
-    #[cfg(all(
-        target_arch = "wasm32",
-        target_feature = "simd128",
-        target_feature = "relaxed-simd"
-    ))]
-    {
-        Lane4(f32x4_relaxed_max(bound.0, x.0))
-    }
-    #[cfg(all(
-        target_arch = "wasm32",
-        target_feature = "simd128",
-        not(target_feature = "relaxed-simd")
-    ))]
-    {
-        Lane4(f32x4_pmax(x.0, bound.0))
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        x.max(bound)
-    }
-}
+// `min(x, bound)` for a finite bound, keeping a NaN in `x`.
+bound_op!(bound_min, f32x4_relaxed_min, f32x4_pmin, min);
+
+// `max(x, bound)` for a finite bound, keeping a NaN in `x`; see `bound_min`.
+bound_op!(bound_max, f32x4_relaxed_max, f32x4_pmax, max);
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
@@ -292,29 +278,52 @@ fn sin_fast_v128(x: v128) -> v128 {
     v128_xor(y, i32x4_shl(trunc_i32_bounded_v128(k), 31))
 }
 
-/// `sin` of every lane through the exact scalar function, for huge angles, NaN and inf.
-/// `extern "C"` passes `v128` by value in wasm, so callers need no shadow-stack ABI slot.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[allow(improper_ctypes_definitions)]
-#[cold]
-#[inline(never)]
-extern "C" fn sin_exact_v128(x: v128) -> v128 {
-    f32x4(
-        f32x4_extract_lane::<0>(x).sin(),
-        f32x4_extract_lane::<1>(x).sin(),
-        f32x4_extract_lane::<2>(x).sin(),
-        f32x4_extract_lane::<3>(x).sin(),
-    )
+/// Emits the exact scalar `sin`/`cos` fallbacks for huge angles, NaN and inf. `extern "C"` passes
+/// `v128` by value in wasm, so callers need no shadow-stack ABI slot.
+macro_rules! exact_v128 {
+    ($($name:ident => $m:ident);* $(;)?) => {
+        $(
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            #[allow(improper_ctypes_definitions)]
+            #[cold]
+            #[inline(never)]
+            extern "C" fn $name(x: v128) -> v128 {
+                f32x4(
+                    f32x4_extract_lane::<0>(x).$m(),
+                    f32x4_extract_lane::<1>(x).$m(),
+                    f32x4_extract_lane::<2>(x).$m(),
+                    f32x4_extract_lane::<3>(x).$m(),
+                )
+            }
+        )*
+    };
 }
 
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn sin_v128(x: v128) -> v128 {
-    if trig_fast_v128(x) {
-        sin_fast_v128(x)
-    } else {
-        sin_exact_v128(x)
-    }
+/// Emits a wasm fast-path dispatch: the polynomial inside `TRIG_FAST_LIMIT`, else the exact port.
+macro_rules! trig_dispatch_v128 {
+    ($($name:ident => $fast:ident, $exact:ident);* $(;)?) => {
+        $(
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            #[inline(always)]
+            fn $name(x: v128) -> v128 {
+                if trig_fast_v128(x) {
+                    $fast(x)
+                } else {
+                    $exact(x)
+                }
+            }
+        )*
+    };
+}
+
+exact_v128! {
+    sin_exact_v128 => sin;
+    cos_exact_v128 => cos;
+}
+
+trig_dispatch_v128! {
+    sin_v128 => sin_fast_v128, sin_exact_v128;
+    cos_v128 => cos_fast_v128, cos_exact_v128;
 }
 
 /// Single-output `cos` on `|x| <= TRIG_FAST_LIMIT`: the same reduction as `sin_fast_v128` and a
@@ -339,31 +348,6 @@ fn cos_fast_v128(x: v128) -> v128 {
     let p23 = madd(f32x4_splat(C6), s, f32x4_splat(C4));
     let p = madd(s2, madd(f32x4_splat(C8), s2, p23), p01);
     v128_xor(p, i32x4_shl(trunc_i32_bounded_v128(k), 31))
-}
-
-/// `cos` of every lane through the exact scalar function, for huge angles, NaN and inf.
-/// `extern "C"` passes `v128` by value in wasm, so callers need no shadow-stack ABI slot.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[allow(improper_ctypes_definitions)]
-#[cold]
-#[inline(never)]
-extern "C" fn cos_exact_v128(x: v128) -> v128 {
-    f32x4(
-        f32x4_extract_lane::<0>(x).cos(),
-        f32x4_extract_lane::<1>(x).cos(),
-        f32x4_extract_lane::<2>(x).cos(),
-        f32x4_extract_lane::<3>(x).cos(),
-    )
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn cos_v128(x: v128) -> v128 {
-    if trig_fast_v128(x) {
-        cos_fast_v128(x)
-    } else {
-        cos_exact_v128(x)
-    }
 }
 
 /// Applies the `k * pi/2` quadrant to a reduced `(sin r, cos r)` pair: `(sin x, cos x)`.
@@ -412,6 +396,141 @@ fn log2_pos_fast_v128(x: v128) -> v128 {
     laneselect(x, y, nonfinite)
 }
 
+/// `u32::MAX` for `true` and `0` for `false`: the canonical lane-mask word.
+#[inline(always)]
+fn mask32(c: bool) -> u32 {
+    if c {
+        u32::MAX
+    } else {
+        0
+    }
+}
+
+/// Wasm lane op with one argument: `Self(intrinsic(self.0))`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+macro_rules! lane4_v128_unop {
+    ($($name:ident => $f:path),* $(,)?) => {
+        $(
+            #[inline(always)]
+            pub fn $name(self) -> Self {
+                Self($f(self.0))
+            }
+        )*
+    };
+}
+
+/// Wasm lane op with two arguments: `Self(intrinsic(self.0, r.0))`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+macro_rules! lane4_v128_binop {
+    ($($name:ident => $f:path),* $(,)?) => {
+        $(
+            #[inline(always)]
+            pub fn $name(self, r: Self) -> Self {
+                Self($f(self.0, r.0))
+            }
+        )*
+    };
+}
+
+/// Host lane op on the float view: `self.map1(f)`.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+macro_rules! lane4_f32_unop {
+    ($($name:ident => $f:expr),* $(,)?) => {
+        $(
+            #[inline(always)]
+            pub fn $name(self) -> Self {
+                self.map1($f)
+            }
+        )*
+    };
+}
+
+/// Host lane op on the float view: `self.map2(r, f)`.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+macro_rules! lane4_f32_binop {
+    ($($name:ident => $f:expr),* $(,)?) => {
+        $(
+            #[inline(always)]
+            pub fn $name(self, r: Self) -> Self {
+                self.map2(r, $f)
+            }
+        )*
+    };
+}
+
+/// Host comparison on the float view: `self.cmp2(r, f)`.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+macro_rules! lane4_f32_cmp {
+    ($($name:ident => $f:expr),* $(,)?) => {
+        $(
+            #[inline(always)]
+            pub fn $name(self, r: Self) -> Self {
+                self.cmp2(r, $f)
+            }
+        )*
+    };
+}
+
+/// Lane op over the `u32` bit view: `self.map_words2(r, f)`.
+macro_rules! lane4_word_binop {
+    ($($name:ident => |$a:ident, $b:ident| $body:expr),* $(,)?) => {
+        $(
+            #[inline(always)]
+            pub fn $name(self, r: Self) -> Self {
+                self.map_words2(r, |$a, $b| $body)
+            }
+        )*
+    };
+}
+
+/// Lane op over the `u32` bit view: `self.map_words1(f)`.
+macro_rules! lane4_word_unop {
+    ($($name:ident => |$a:ident| $body:expr),* $(,)?) => {
+        $(
+            #[inline(always)]
+            pub fn $name(self) -> Self {
+                self.map_words1(|$a| $body)
+            }
+        )*
+    };
+}
+
+/// 16-wide unary op: applies `Lane4::$name` to each quad.
+macro_rules! lane16_map1 {
+    ($($name:ident),* $(,)?) => {
+        $(
+            #[inline(always)]
+            pub fn $name(self) -> Self {
+                self.map1(Lane4::$name)
+            }
+        )*
+    };
+}
+
+/// 16-wide binary op: applies `Lane4::$name` to each quad pair.
+macro_rules! lane16_map2 {
+    ($($name:ident),* $(,)?) => {
+        $(
+            #[inline(always)]
+            pub fn $name(self, r: Self) -> Self {
+                self.map2(r, Lane4::$name)
+            }
+        )*
+    };
+}
+
+/// Flattens the four quads through `Lane4::$per_quad` into a 16-element array.
+macro_rules! lane16_flat {
+    ($($name:ident => $elem:ty, $per_quad:ident);* $(;)?) => {
+        $(
+            #[inline(always)]
+            pub fn $name(self) -> [$elem; 16] {
+                core::array::from_fn(|i| self.0[i / 4].$per_quad()[i % 4])
+            }
+        )*
+    };
+}
+
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[allow(clippy::should_implement_trait)]
 impl Lane4 {
@@ -427,27 +546,8 @@ impl Lane4 {
 
     #[inline(always)]
     pub fn from_bits(bits: [u32; 4]) -> Self {
-        Self(f32x4(
-            f32::from_bits(bits[0]),
-            f32::from_bits(bits[1]),
-            f32::from_bits(bits[2]),
-            f32::from_bits(bits[3]),
-        ))
-    }
-
-    #[inline(always)]
-    pub fn zero() -> Self {
-        Self(f32x4_splat(0.0))
-    }
-
-    #[inline(always)]
-    pub fn all_ones() -> Self {
-        Self(i32x4_splat(-1))
-    }
-
-    #[inline(always)]
-    pub fn mask_from_bools(m: [bool; 4]) -> Self {
-        Self::from_bits(m.map(|b| if b { u32::MAX } else { 0 }))
+        let f = bits.map(f32::from_bits);
+        Self(f32x4(f[0], f[1], f[2], f[3]))
     }
 
     #[inline(always)]
@@ -462,58 +562,16 @@ impl Lane4 {
 
     #[inline(always)]
     pub fn to_bits(self) -> [u32; 4] {
-        let f = self.to_f32s();
-        [
-            f[0].to_bits(),
-            f[1].to_bits(),
-            f[2].to_bits(),
-            f[3].to_bits(),
-        ]
+        self.to_f32s().map(f32::to_bits)
     }
 
-    #[inline(always)]
-    pub fn add(self, r: Self) -> Self {
-        Self(f32x4_add(self.0, r.0))
+    lane4_v128_binop! {
+        add => f32x4_add, sub => f32x4_sub, mul => f32x4_mul, div => f32x4_div,
     }
-    #[inline(always)]
-    pub fn sub(self, r: Self) -> Self {
-        Self(f32x4_sub(self.0, r.0))
-    }
-    #[inline(always)]
-    pub fn mul(self, r: Self) -> Self {
-        Self(f32x4_mul(self.0, r.0))
-    }
-    #[inline(always)]
-    pub fn div(self, r: Self) -> Self {
-        Self(f32x4_div(self.0, r.0))
-    }
-    #[inline(always)]
-    pub fn neg(self) -> Self {
-        Self(f32x4_neg(self.0))
-    }
-    #[inline(always)]
-    pub fn sqrt(self) -> Self {
-        Self(f32x4_sqrt(self.0))
-    }
-    #[inline(always)]
-    pub fn abs(self) -> Self {
-        Self(f32x4_abs(self.0))
-    }
-    #[inline(always)]
-    pub fn floor(self) -> Self {
-        Self(f32x4_floor(self.0))
-    }
-    #[inline(always)]
-    pub fn ceil(self) -> Self {
-        Self(f32x4_ceil(self.0))
-    }
-    #[inline(always)]
-    pub fn trunc(self) -> Self {
-        Self(f32x4_trunc(self.0))
-    }
-    #[inline(always)]
-    pub fn round(self) -> Self {
-        Self(f32x4_nearest(self.0))
+
+    lane4_v128_unop! {
+        neg => f32x4_neg, sqrt => f32x4_sqrt, abs => f32x4_abs, floor => f32x4_floor,
+        ceil => f32x4_ceil, trunc => f32x4_trunc, round => f32x4_nearest,
     }
     /// GLSL `min(x, y)` is `y < x ? y : x`, exactly `f32x4.pmin`. `relaxed_min` is cheaper on some
     /// JITs but picks either operand for a NaN, so it cannot replace this documented NaN order.
@@ -526,60 +584,20 @@ impl Lane4 {
     pub fn max(self, r: Self) -> Self {
         Self(f32x4_pmax(self.0, r.0))
     }
-    #[inline(always)]
-    pub fn lt(self, r: Self) -> Self {
-        Self(f32x4_lt(self.0, r.0))
+    lane4_v128_binop! {
+        lt => f32x4_lt, le => f32x4_le, gt => f32x4_gt, ge => f32x4_ge,
+        eq => f32x4_eq, ne => f32x4_ne,
+        and => v128_and, andnot => v128_andnot, or => v128_or, xor => v128_xor,
     }
-    #[inline(always)]
-    pub fn le(self, r: Self) -> Self {
-        Self(f32x4_le(self.0, r.0))
+
+    lane4_v128_unop! {
+        not => v128_not,
     }
-    #[inline(always)]
-    pub fn gt(self, r: Self) -> Self {
-        Self(f32x4_gt(self.0, r.0))
-    }
-    #[inline(always)]
-    pub fn ge(self, r: Self) -> Self {
-        Self(f32x4_ge(self.0, r.0))
-    }
-    #[inline(always)]
-    pub fn eq(self, r: Self) -> Self {
-        Self(f32x4_eq(self.0, r.0))
-    }
-    #[inline(always)]
-    pub fn ne(self, r: Self) -> Self {
-        Self(f32x4_ne(self.0, r.0))
-    }
-    #[inline(always)]
-    pub fn and(self, r: Self) -> Self {
-        Self(v128_and(self.0, r.0))
-    }
-    #[inline(always)]
-    pub fn andnot(self, r: Self) -> Self {
-        Self(v128_andnot(self.0, r.0))
-    }
-    #[inline(always)]
-    pub fn or(self, r: Self) -> Self {
-        Self(v128_or(self.0, r.0))
-    }
-    #[inline(always)]
-    pub fn xor(self, r: Self) -> Self {
-        Self(v128_xor(self.0, r.0))
-    }
-    #[inline(always)]
-    pub fn not(self) -> Self {
-        Self(v128_not(self.0))
-    }
+
     /// `mask ? t : f`; every caller passes a lane mask, which is what `laneselect` requires.
     #[inline(always)]
     pub fn select(mask: Self, t: Self, f: Self) -> Self {
         Self(laneselect(t.0, f.0, mask.0))
-    }
-    /// `mask ? self : 0` for a canonical lane mask: one `v128.and` on x86-64 and ARM64, where
-    /// `select(mask, self, zero)` is three ops without `+relaxed-simd`.
-    #[inline(always)]
-    pub fn mask_zero(self, mask: Self) -> Self {
-        Self(v128_and(self.0, mask.0))
     }
     /// `self * b + c` in one fused instruction on `+relaxed-simd` (`vfmadd231ps` on x86_64).
     #[inline(always)]
@@ -723,12 +741,6 @@ impl Lane4 {
         ]
     }
 
-    /// Exact reciprocal square root (`1 / sqrt(x)`, two instructions): `+0` -> `+inf`, NaN -> NaN.
-    #[inline(always)]
-    pub fn rsqrt(self) -> Self {
-        Self(f32x4_div(f32x4_splat(1.0), f32x4_sqrt(self.0)))
-    }
-
     #[inline(always)]
     pub fn sin_cos(self) -> (Self, Self) {
         let (s, c) = sin_cos_v128(self.0);
@@ -836,26 +848,6 @@ impl Lane4 {
     }
 
     #[inline(always)]
-    pub fn splat_i32(v: i32) -> Self {
-        Self::splat_bits(v as u32)
-    }
-
-    #[inline(always)]
-    pub fn splat_u32(v: u32) -> Self {
-        Self::splat_bits(v)
-    }
-
-    #[inline(always)]
-    pub fn to_i32s(self) -> [i32; 4] {
-        self.to_bits().map(|b| b as i32)
-    }
-
-    #[inline(always)]
-    pub fn to_u32s(self) -> [u32; 4] {
-        self.to_bits()
-    }
-
-    #[inline(always)]
     fn from_words(w: [u32; 4]) -> Self {
         Self(i32x4(w[0] as i32, w[1] as i32, w[2] as i32, w[3] as i32))
     }
@@ -872,189 +864,23 @@ impl Lane4 {
         Self::from_words([f(a[0]), f(a[1]), f(a[2]), f(a[3])])
     }
 
-    #[inline(always)]
-    pub fn i32_add(self, r: Self) -> Self {
-        Self(i32x4_add(self.0, r.0))
+    lane4_v128_binop! {
+        i32_add => i32x4_add, i32_sub => i32x4_sub, i32_mul => i32x4_mul,
+        i32_min => i32x4_min, i32_max => i32x4_max,
+        u32_min => u32x4_min, u32_max => u32x4_max,
     }
 
-    #[inline(always)]
-    pub fn i32_sub(self, r: Self) -> Self {
-        Self(i32x4_sub(self.0, r.0))
+    lane4_v128_binop! {
+        i32_eq => i32x4_eq, i32_ne => i32x4_ne, i32_lt => i32x4_lt, i32_le => i32x4_le,
+        i32_gt => i32x4_gt, i32_ge => i32x4_ge,
+        u32_lt => u32x4_lt, u32_le => u32x4_le, u32_gt => u32x4_gt, u32_ge => u32x4_ge,
+        bit_and_raw => v128_and, bit_or_raw => v128_or, bit_xor_raw => v128_xor,
     }
 
-    #[inline(always)]
-    pub fn i32_mul(self, r: Self) -> Self {
-        Self(i32x4_mul(self.0, r.0))
-    }
-
-    #[inline(always)]
-    pub fn i32_div(self, r: Self) -> Self {
-        self.map_words2(r, |a, b| i32_div_word(a as i32, b as i32) as u32)
-    }
-
-    #[inline(always)]
-    pub fn u32_div(self, r: Self) -> Self {
-        self.map_words2(r, u32_div_word)
-    }
-
-    #[inline(always)]
-    pub fn i32_rem(self, r: Self) -> Self {
-        self.map_words2(r, |a, b| i32_rem_word(a as i32, b as i32) as u32)
-    }
-
-    #[inline(always)]
-    pub fn u32_rem(self, r: Self) -> Self {
-        self.map_words2(r, u32_rem_word)
-    }
-
-    #[inline(always)]
-    pub fn i32_min(self, r: Self) -> Self {
-        Self(i32x4_min(self.0, r.0))
-    }
-
-    #[inline(always)]
-    pub fn i32_max(self, r: Self) -> Self {
-        Self(i32x4_max(self.0, r.0))
-    }
-
-    #[inline(always)]
-    pub fn u32_min(self, r: Self) -> Self {
-        Self(u32x4_min(self.0, r.0))
-    }
-
-    #[inline(always)]
-    pub fn u32_max(self, r: Self) -> Self {
-        Self(u32x4_max(self.0, r.0))
-    }
-
-    #[inline(always)]
-    pub fn i32_eq(self, r: Self) -> Self {
-        Self(i32x4_eq(self.0, r.0))
-    }
-
-    #[inline(always)]
-    pub fn i32_ne(self, r: Self) -> Self {
-        Self(i32x4_ne(self.0, r.0))
-    }
-
-    #[inline(always)]
-    pub fn i32_lt(self, r: Self) -> Self {
-        Self(i32x4_lt(self.0, r.0))
-    }
-
-    #[inline(always)]
-    pub fn i32_le(self, r: Self) -> Self {
-        Self(i32x4_le(self.0, r.0))
-    }
-
-    #[inline(always)]
-    pub fn i32_gt(self, r: Self) -> Self {
-        Self(i32x4_gt(self.0, r.0))
-    }
-
-    #[inline(always)]
-    pub fn i32_ge(self, r: Self) -> Self {
-        Self(i32x4_ge(self.0, r.0))
-    }
-
-    #[inline(always)]
-    pub fn u32_lt(self, r: Self) -> Self {
-        Self(u32x4_lt(self.0, r.0))
-    }
-
-    #[inline(always)]
-    pub fn u32_le(self, r: Self) -> Self {
-        Self(u32x4_le(self.0, r.0))
-    }
-
-    #[inline(always)]
-    pub fn u32_gt(self, r: Self) -> Self {
-        Self(u32x4_gt(self.0, r.0))
-    }
-
-    #[inline(always)]
-    pub fn u32_ge(self, r: Self) -> Self {
-        Self(u32x4_ge(self.0, r.0))
-    }
-
-    #[inline(always)]
-    pub fn bit_and_raw(self, r: Self) -> Self {
-        Self(v128_and(self.0, r.0))
-    }
-
-    #[inline(always)]
-    pub fn bit_or_raw(self, r: Self) -> Self {
-        Self(v128_or(self.0, r.0))
-    }
-
-    #[inline(always)]
-    pub fn bit_xor_raw(self, r: Self) -> Self {
-        Self(v128_xor(self.0, r.0))
-    }
-
-    #[inline(always)]
-    pub fn i32_shl_raw(self, r: Self) -> Self {
-        self.map_words2(r, |a, b| (a as i32).wrapping_shl(b) as u32)
-    }
-
-    #[inline(always)]
-    pub fn i32_shr_raw(self, r: Self) -> Self {
-        self.map_words2(r, |a, b| (a as i32).wrapping_shr(b) as u32)
-    }
-
-    #[inline(always)]
-    pub fn u32_shr_raw(self, r: Self) -> Self {
-        self.map_words2(r, |a, b| a.wrapping_shr(b))
-    }
-
-    #[inline(always)]
-    pub fn i32_neg(self) -> Self {
-        Self(i32x4_neg(self.0))
-    }
-
-    #[inline(always)]
-    pub fn i32_abs(self) -> Self {
-        Self(i32x4_abs(self.0))
-    }
-
-    #[inline(always)]
-    pub fn i32_sign(self) -> Self {
-        self.map_words1(|x| i32_sign_word(x as i32) as u32)
-    }
-
-    #[inline(always)]
-    pub fn bit_not_raw(self) -> Self {
-        Self(v128_not(self.0))
-    }
-
-    #[inline(always)]
-    pub fn i32_to_f32(self) -> Self {
-        Self(f32x4_convert_i32x4(self.0))
-    }
-
-    #[inline(always)]
-    pub fn u32_to_f32(self) -> Self {
-        Self(f32x4_convert_u32x4(self.0))
-    }
-
-    #[inline(always)]
-    pub fn f32_to_i32(self) -> Self {
-        Self(i32x4_trunc_sat_f32x4(self.0))
-    }
-
-    #[inline(always)]
-    pub fn f32_to_u32(self) -> Self {
-        Self(u32x4_trunc_sat_f32x4(self.0))
-    }
-
-    #[inline(always)]
-    pub fn i32_to_bool(self) -> Self {
-        Self(i32x4_ne(self.0, i32x4_splat(0)))
-    }
-
-    #[inline(always)]
-    pub fn bool_to_i32(self) -> Self {
-        Self(v128_and(i32x4_ne(self.0, i32x4_splat(0)), i32x4_splat(1)))
+    lane4_v128_unop! {
+        i32_neg => i32x4_neg, i32_abs => i32x4_abs, bit_not_raw => v128_not,
+        i32_to_f32 => f32x4_convert_i32x4, u32_to_f32 => f32x4_convert_u32x4,
+        f32_to_i32 => i32x4_trunc_sat_f32x4, f32_to_u32 => u32x4_trunc_sat_f32x4,
     }
 }
 
@@ -1156,6 +982,21 @@ fn log2_pos_fast_f32(x: f32) -> f32 {
     f.mul_add(p, e)
 }
 
+/// IEEE edge cases shared by host `log2`/`log`: `Some(result)` outside the positive finite range.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn log_edge_f32(x: f32) -> Option<f32> {
+    if x.is_nan() || x < 0.0 {
+        Some(f32::NAN)
+    } else if x == f32::INFINITY {
+        Some(x)
+    } else if x == 0.0 {
+        Some(f32::NEG_INFINITY)
+    } else {
+        None
+    }
+}
+
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 #[allow(clippy::should_implement_trait)]
 impl Lane4 {
@@ -1172,21 +1013,6 @@ impl Lane4 {
     #[inline(always)]
     pub fn from_bits(bits: [u32; 4]) -> Self {
         Self(bits)
-    }
-
-    #[inline(always)]
-    pub fn zero() -> Self {
-        Self([0; 4])
-    }
-
-    #[inline(always)]
-    pub fn all_ones() -> Self {
-        Self([u32::MAX; 4])
-    }
-
-    #[inline(always)]
-    pub fn mask_from_bools(m: [bool; 4]) -> Self {
-        Self(m.map(|b| if b { u32::MAX } else { 0 }))
     }
 
     #[inline(always)]
@@ -1207,201 +1033,66 @@ impl Lane4 {
     #[inline(always)]
     fn map2(self, r: Self, f: impl Fn(f32, f32) -> f32) -> Self {
         let (a, b) = (self.to_f32s(), r.to_f32s());
-        Self([
-            f(a[0], b[0]).to_bits(),
-            f(a[1], b[1]).to_bits(),
-            f(a[2], b[2]).to_bits(),
-            f(a[3], b[3]).to_bits(),
-        ])
+        Self(core::array::from_fn(|i| f(a[i], b[i]).to_bits()))
+    }
+
+    #[inline(always)]
+    fn map3(self, b: Self, c: Self, f: impl Fn(f32, f32, f32) -> f32) -> Self {
+        let (a, b, c) = (self.to_f32s(), b.to_f32s(), c.to_f32s());
+        Self(core::array::from_fn(|i| f(a[i], b[i], c[i]).to_bits()))
     }
 
     #[inline(always)]
     fn cmp2(self, r: Self, f: impl Fn(f32, f32) -> bool) -> Self {
         let (a, b) = (self.to_f32s(), r.to_f32s());
-        Self([
-            if f(a[0], b[0]) { u32::MAX } else { 0 },
-            if f(a[1], b[1]) { u32::MAX } else { 0 },
-            if f(a[2], b[2]) { u32::MAX } else { 0 },
-            if f(a[3], b[3]) { u32::MAX } else { 0 },
-        ])
+        Self(core::array::from_fn(|i| mask32(f(a[i], b[i]))))
     }
 
-    #[inline(always)]
-    pub fn add(self, r: Self) -> Self {
-        self.map2(r, |a, b| a + b)
-    }
-    #[inline(always)]
-    pub fn sub(self, r: Self) -> Self {
-        self.map2(r, |a, b| a - b)
-    }
-    #[inline(always)]
-    pub fn mul(self, r: Self) -> Self {
-        self.map2(r, |a, b| a * b)
-    }
-    #[inline(always)]
-    pub fn div(self, r: Self) -> Self {
-        self.map2(r, |a, b| a / b)
-    }
-    #[inline(always)]
-    pub fn neg(self) -> Self {
-        self.map1(|a| -a)
-    }
-    #[inline(always)]
-    pub fn sqrt(self) -> Self {
-        self.map1(f32::sqrt)
-    }
-    #[inline(always)]
-    pub fn rsqrt(self) -> Self {
-        self.map1(|a| 1.0 / a.sqrt())
-    }
-    #[inline(always)]
-    pub fn abs(self) -> Self {
-        self.map1(f32::abs)
-    }
-    #[inline(always)]
-    pub fn floor(self) -> Self {
-        self.map1(f32::floor)
-    }
-    #[inline(always)]
-    pub fn ceil(self) -> Self {
-        self.map1(f32::ceil)
-    }
-    #[inline(always)]
-    pub fn trunc(self) -> Self {
-        self.map1(f32::trunc)
-    }
-    #[inline(always)]
-    pub fn round(self) -> Self {
-        self.map1(f32::round_ties_even)
-    }
-    #[inline(always)]
-    pub fn min(self, r: Self) -> Self {
-        self.map2(r, |a, b| if b < a { b } else { a })
-    }
-    #[inline(always)]
-    pub fn max(self, r: Self) -> Self {
-        self.map2(r, |a, b| if a < b { b } else { a })
-    }
-    #[inline(always)]
-    pub fn lt(self, r: Self) -> Self {
-        self.cmp2(r, |a, b| a < b)
-    }
-    #[inline(always)]
-    pub fn le(self, r: Self) -> Self {
-        self.cmp2(r, |a, b| a <= b)
-    }
-    #[inline(always)]
-    pub fn gt(self, r: Self) -> Self {
-        self.cmp2(r, |a, b| a > b)
-    }
-    #[inline(always)]
-    pub fn ge(self, r: Self) -> Self {
-        self.cmp2(r, |a, b| a >= b)
-    }
-    #[inline(always)]
-    pub fn eq(self, r: Self) -> Self {
-        self.cmp2(r, |a, b| a == b)
-    }
-    #[inline(always)]
-    pub fn ne(self, r: Self) -> Self {
-        self.cmp2(r, |a, b| a != b)
+    lane4_f32_unop! {
+        neg => |a| -a, sqrt => f32::sqrt, abs => f32::abs, floor => f32::floor,
+        ceil => f32::ceil, trunc => f32::trunc, round => f32::round_ties_even,
     }
 
-    #[inline(always)]
-    pub fn and(self, r: Self) -> Self {
-        Self([
-            self.0[0] & r.0[0],
-            self.0[1] & r.0[1],
-            self.0[2] & r.0[2],
-            self.0[3] & r.0[3],
-        ])
+    lane4_f32_binop! {
+        add => |a, b| a + b, sub => |a, b| a - b, mul => |a, b| a * b, div => |a, b| a / b,
+        min => |a, b| if b < a { b } else { a },
+        max => |a, b| if a < b { b } else { a },
     }
 
-    #[inline(always)]
-    pub fn andnot(self, r: Self) -> Self {
-        Self([
-            self.0[0] & !r.0[0],
-            self.0[1] & !r.0[1],
-            self.0[2] & !r.0[2],
-            self.0[3] & !r.0[3],
-        ])
+    lane4_f32_cmp! {
+        lt => |a, b| a < b, le => |a, b| a <= b, gt => |a, b| a > b,
+        ge => |a, b| a >= b, eq => |a, b| a == b, ne => |a, b| a != b,
     }
 
-    #[inline(always)]
-    pub fn or(self, r: Self) -> Self {
-        Self([
-            self.0[0] | r.0[0],
-            self.0[1] | r.0[1],
-            self.0[2] | r.0[2],
-            self.0[3] | r.0[3],
-        ])
+    lane4_word_binop! {
+        and => |a, b| a & b, andnot => |a, b| a & !b, or => |a, b| a | b, xor => |a, b| a ^ b,
     }
 
-    #[inline(always)]
-    pub fn xor(self, r: Self) -> Self {
-        Self([
-            self.0[0] ^ r.0[0],
-            self.0[1] ^ r.0[1],
-            self.0[2] ^ r.0[2],
-            self.0[3] ^ r.0[3],
-        ])
-    }
-
-    #[inline(always)]
-    pub fn not(self) -> Self {
-        Self([!self.0[0], !self.0[1], !self.0[2], !self.0[3]])
+    lane4_word_unop! {
+        not => |a| !a,
     }
 
     /// `self * b + c` with one rounding, matching `f32x4.relaxed_madd` on `+relaxed-simd`.
     #[inline(always)]
     pub fn mul_add(self, b: Self, c: Self) -> Self {
-        let (a, b, c) = (self.to_f32s(), b.to_f32s(), c.to_f32s());
-        Self([
-            a[0].mul_add(b[0], c[0]).to_bits(),
-            a[1].mul_add(b[1], c[1]).to_bits(),
-            a[2].mul_add(b[2], c[2]).to_bits(),
-            a[3].mul_add(b[3], c[3]).to_bits(),
-        ])
+        self.map3(b, c, |a, b, c| a.mul_add(b, c))
     }
 
     /// `c - self * b` with one rounding, matching `f32x4.relaxed_nmadd` on `+relaxed-simd`.
     #[inline(always)]
     pub fn neg_mul_add(self, b: Self, c: Self) -> Self {
-        let (a, b, c) = (self.to_f32s(), b.to_f32s(), c.to_f32s());
-        Self([
-            (-a[0]).mul_add(b[0], c[0]).to_bits(),
-            (-a[1]).mul_add(b[1], c[1]).to_bits(),
-            (-a[2]).mul_add(b[2], c[2]).to_bits(),
-            (-a[3]).mul_add(b[3], c[3]).to_bits(),
-        ])
+        self.map3(b, c, |a, b, c| (-a).mul_add(b, c))
     }
 
     /// `self * b - c` with one rounding, matching the `+relaxed-simd` lane path.
     #[inline(always)]
     pub fn mul_sub(self, b: Self, c: Self) -> Self {
-        let (a, b, c) = (self.to_f32s(), b.to_f32s(), c.to_f32s());
-        Self([
-            a[0].mul_add(b[0], -c[0]).to_bits(),
-            a[1].mul_add(b[1], -c[1]).to_bits(),
-            a[2].mul_add(b[2], -c[2]).to_bits(),
-            a[3].mul_add(b[3], -c[3]).to_bits(),
-        ])
+        self.map3(b, c, |a, b, c| a.mul_add(b, -c))
     }
 
     #[inline(always)]
     pub fn select(mask: Self, t: Self, f: Self) -> Self {
-        Self([
-            (t.0[0] & mask.0[0]) | (f.0[0] & !mask.0[0]),
-            (t.0[1] & mask.0[1]) | (f.0[1] & !mask.0[1]),
-            (t.0[2] & mask.0[2]) | (f.0[2] & !mask.0[2]),
-            (t.0[3] & mask.0[3]) | (f.0[3] & !mask.0[3]),
-        ])
-    }
-
-    /// `mask ? self : 0` per lane, matching the `v128.and` lane path.
-    #[inline(always)]
-    pub fn mask_zero(self, mask: Self) -> Self {
-        self.and(mask)
+        t.and(mask).or(f.and(mask.not()))
     }
 
     #[inline(always)]
@@ -1430,10 +1121,8 @@ impl Lane4 {
     /// Extracts the 4-bit sign mask (`bit i` = MSB of lane `i`; `0..=15` for comparison masks).
     #[inline(always)]
     pub fn bitmask(self) -> u32 {
-        (self.0[0] >> 31)
-            | ((self.0[1] >> 31) << 1)
-            | ((self.0[2] >> 31) << 2)
-            | ((self.0[3] >> 31) << 3)
+        let b = self.0;
+        (b[0] >> 31) | ((b[1] >> 31) << 1) | ((b[2] >> 31) << 2) | ((b[3] >> 31) << 3)
     }
 
     /// Unpacks four `u8` bytes into `0.0..=255.0` float lanes.
@@ -1445,36 +1134,20 @@ impl Lane4 {
     /// Packs four float lanes to `[u8; 4]` with round-to-nearest and the same saturation.
     #[inline(always)]
     pub fn to_u8x4(self) -> [u8; 4] {
-        let a = self.to_f32s();
-        [
-            scalar_to_u8(a[0]),
-            scalar_to_u8(a[1]),
-            scalar_to_u8(a[2]),
-            scalar_to_u8(a[3]),
-        ]
+        self.to_f32s().map(scalar_to_u8)
     }
 
     /// Packs four SOA channel quads into interleaved RGBA8 pixels `[TL, TR, BL, BR]`.
     #[inline(always)]
     pub fn pack_rgba8_quad(r: Self, g: Self, b: Self, a: Self) -> [[u8; 4]; 4] {
-        let (r, g, b, a) = (r.to_u8x4(), g.to_u8x4(), b.to_u8x4(), a.to_u8x4());
-        [
-            [r[0], g[0], b[0], a[0]],
-            [r[1], g[1], b[1], a[1]],
-            [r[2], g[2], b[2], a[2]],
-            [r[3], g[3], b[3], a[3]],
-        ]
+        let ch = [r.to_u8x4(), g.to_u8x4(), b.to_u8x4(), a.to_u8x4()];
+        core::array::from_fn(|i| [ch[0][i], ch[1][i], ch[2][i], ch[3][i]])
     }
 
     /// Transposes four 4-lane vectors (4x4 AoS <-> SoA).
     #[inline(always)]
     pub fn transpose4(r: [Self; 4]) -> [Self; 4] {
-        [
-            Self([r[0].0[0], r[1].0[0], r[2].0[0], r[3].0[0]]),
-            Self([r[0].0[1], r[1].0[1], r[2].0[1], r[3].0[1]]),
-            Self([r[0].0[2], r[1].0[2], r[2].0[2], r[3].0[2]]),
-            Self([r[0].0[3], r[1].0[3], r[2].0[3], r[3].0[3]]),
-        ]
+        core::array::from_fn(|i| Self(core::array::from_fn(|j| r[j].0[i])))
     }
 
     /// Host `sin_cos` calls the same `host_sin_f32`/`host_cos_f32` as `sin`/`cos`, so fused and
@@ -1483,41 +1156,19 @@ impl Lane4 {
     pub fn sin_cos(self) -> (Self, Self) {
         let x = self.to_f32s();
         (
-            Self([
-                host_sin_f32(x[0]).to_bits(),
-                host_sin_f32(x[1]).to_bits(),
-                host_sin_f32(x[2]).to_bits(),
-                host_sin_f32(x[3]).to_bits(),
-            ]),
-            Self([
-                host_cos_f32(x[0]).to_bits(),
-                host_cos_f32(x[1]).to_bits(),
-                host_cos_f32(x[2]).to_bits(),
-                host_cos_f32(x[3]).to_bits(),
-            ]),
+            Self(x.map(|v| host_sin_f32(v).to_bits())),
+            Self(x.map(|v| host_cos_f32(v).to_bits())),
         )
     }
 
     #[inline(always)]
     pub fn sin(self) -> Self {
-        let x = self.to_f32s();
-        Self([
-            host_sin_f32(x[0]).to_bits(),
-            host_sin_f32(x[1]).to_bits(),
-            host_sin_f32(x[2]).to_bits(),
-            host_sin_f32(x[3]).to_bits(),
-        ])
+        Self(self.to_f32s().map(|v| host_sin_f32(v).to_bits()))
     }
 
     #[inline(always)]
     pub fn cos(self) -> Self {
-        let x = self.to_f32s();
-        Self([
-            host_cos_f32(x[0]).to_bits(),
-            host_cos_f32(x[1]).to_bits(),
-            host_cos_f32(x[2]).to_bits(),
-            host_cos_f32(x[3]).to_bits(),
-        ])
+        Self(self.to_f32s().map(|v| host_cos_f32(v).to_bits()))
     }
     /// Matches the wasm path's saturation: `>= 127.5` (rounds to exponent 128) -> `+inf`,
     /// `< -126.5` (rounds to exponent -127) -> `0.0`, NaN -> NaN, else `2^x`.
@@ -1543,17 +1194,7 @@ impl Lane4 {
     /// negative -> `NaN`; positive input (denormals included) uses the shared polynomial core.
     #[inline(always)]
     pub fn log2(self) -> Self {
-        self.map1(|x| {
-            if x.is_nan() || x < 0.0 {
-                f32::NAN
-            } else if x == f32::INFINITY {
-                x
-            } else if x == 0.0 {
-                f32::NEG_INFINITY
-            } else {
-                log2_pos_fast_f32(x)
-            }
-        })
+        self.map1(|x| log_edge_f32(x).unwrap_or_else(|| log2_pos_fast_f32(x)))
     }
 
     /// Positive-finite `log2` without the IEEE tail; `pow` applies its own edge cases.
@@ -1571,17 +1212,7 @@ impl Lane4 {
     /// Natural log with the same special cases as `log2`.
     #[inline(always)]
     pub fn log(self) -> Self {
-        self.map1(|x| {
-            if x.is_nan() || x < 0.0 {
-                f32::NAN
-            } else if x == f32::INFINITY {
-                x
-            } else if x == 0.0 {
-                f32::NEG_INFINITY
-            } else {
-                x.max(f32::MIN_POSITIVE).ln()
-            }
-        })
+        self.map1(|x| log_edge_f32(x).unwrap_or_else(|| x.max(f32::MIN_POSITIVE).ln()))
     }
 
     /// 2x2 quad horizontal derivative: `[TR - TL, TR - TL, BR - BL, BR - BL]`.
@@ -1608,12 +1239,9 @@ impl Lane4 {
         let x = self.to_f32s();
         let horiz = [x[1], x[0], x[3], x[2]];
         let vert = [x[2], x[3], x[0], x[1]];
-        Self([
-            ((x[0] - horiz[0]).abs() + (x[0] - vert[0]).abs()).to_bits(),
-            ((x[1] - horiz[1]).abs() + (x[1] - vert[1]).abs()).to_bits(),
-            ((x[2] - horiz[2]).abs() + (x[2] - vert[2]).abs()).to_bits(),
-            ((x[3] - horiz[3]).abs() + (x[3] - vert[3]).abs()).to_bits(),
-        ])
+        Self(core::array::from_fn(|i| {
+            ((x[i] - horiz[i]).abs() + (x[i] - vert[i]).abs()).to_bits()
+        }))
     }
 
     /// Lane mask of the IEEE sign bit: true for `-0.0` and every value with bit 31 set.
@@ -1625,6 +1253,61 @@ impl Lane4 {
     #[inline(always)]
     pub fn splat_bits(bits: u32) -> Self {
         Self([bits; 4])
+    }
+
+    #[inline(always)]
+    fn map_words2(self, r: Self, f: impl Fn(u32, u32) -> u32) -> Self {
+        Self(core::array::from_fn(|i| f(self.0[i], r.0[i])))
+    }
+
+    #[inline(always)]
+    fn map_words1(self, f: impl Fn(u32) -> u32) -> Self {
+        Self(self.0.map(f))
+    }
+
+    lane4_word_binop! {
+        i32_add => |a, b| a.wrapping_add(b), i32_sub => |a, b| a.wrapping_sub(b),
+        i32_mul => |a, b| a.wrapping_mul(b),
+        i32_min => |a, b| if (a as i32) < (b as i32) { a } else { b },
+        i32_max => |a, b| if (a as i32) > (b as i32) { a } else { b },
+        u32_min => |a, b| a.min(b), u32_max => |a, b| a.max(b),
+        i32_eq => |a, b| mask32((a as i32) == (b as i32)),
+        i32_ne => |a, b| mask32((a as i32) != (b as i32)),
+        i32_lt => |a, b| mask32((a as i32) < (b as i32)),
+        i32_le => |a, b| mask32((a as i32) <= (b as i32)),
+        i32_gt => |a, b| mask32((a as i32) > (b as i32)),
+        i32_ge => |a, b| mask32((a as i32) >= (b as i32)),
+        u32_lt => |a, b| mask32(a < b), u32_le => |a, b| mask32(a <= b),
+        u32_gt => |a, b| mask32(a > b), u32_ge => |a, b| mask32(a >= b),
+    }
+
+    lane4_word_binop! {
+        bit_and_raw => |a, b| a & b, bit_or_raw => |a, b| a | b, bit_xor_raw => |a, b| a ^ b,
+    }
+
+    lane4_word_unop! {
+        i32_neg => |a| (a as i32).wrapping_neg() as u32,
+        i32_abs => |a| (a as i32).wrapping_abs() as u32,
+        bit_not_raw => |a| !a,
+        i32_to_f32 => |a| (a as i32 as f32).to_bits(),
+        u32_to_f32 => |a| (a as f32).to_bits(),
+    }
+
+    #[inline(always)]
+    pub fn f32_to_i32(self) -> Self {
+        Self(self.0.map(|b| (f32::from_bits(b) as i32) as u32))
+    }
+
+    #[inline(always)]
+    pub fn f32_to_u32(self) -> Self {
+        Self(self.0.map(|b| f32::from_bits(b) as u32))
+    }
+}
+
+impl Lane4 {
+    #[inline(always)]
+    pub fn mask_from_bools(m: [bool; 4]) -> Self {
+        Self::from_bits(m.map(mask32))
     }
 
     #[inline(always)]
@@ -1648,241 +1331,52 @@ impl Lane4 {
     }
 
     #[inline(always)]
-    fn map_words2(self, r: Self, f: impl Fn(u32, u32) -> u32) -> Self {
-        Self([
-            f(self.0[0], r.0[0]),
-            f(self.0[1], r.0[1]),
-            f(self.0[2], r.0[2]),
-            f(self.0[3], r.0[3]),
-        ])
+    pub fn zero() -> Self {
+        Self::splat_f32(0.0)
     }
 
     #[inline(always)]
-    fn map_words1(self, f: impl Fn(u32) -> u32) -> Self {
-        Self([f(self.0[0]), f(self.0[1]), f(self.0[2]), f(self.0[3])])
-    }
-
-    #[inline(always)]
-    pub fn i32_add(self, r: Self) -> Self {
-        self.map_words2(r, u32::wrapping_add)
-    }
-
-    #[inline(always)]
-    pub fn i32_sub(self, r: Self) -> Self {
-        self.map_words2(r, u32::wrapping_sub)
-    }
-
-    #[inline(always)]
-    pub fn i32_mul(self, r: Self) -> Self {
-        self.map_words2(r, u32::wrapping_mul)
-    }
-
-    #[inline(always)]
-    pub fn i32_div(self, r: Self) -> Self {
-        self.map_words2(r, |a, b| i32_div_word(a as i32, b as i32) as u32)
-    }
-
-    #[inline(always)]
-    pub fn u32_div(self, r: Self) -> Self {
-        self.map_words2(r, u32_div_word)
-    }
-
-    #[inline(always)]
-    pub fn i32_rem(self, r: Self) -> Self {
-        self.map_words2(r, |a, b| i32_rem_word(a as i32, b as i32) as u32)
-    }
-
-    #[inline(always)]
-    pub fn u32_rem(self, r: Self) -> Self {
-        self.map_words2(r, u32_rem_word)
-    }
-
-    #[inline(always)]
-    pub fn i32_min(self, r: Self) -> Self {
-        self.map_words2(r, |a, b| if (a as i32) < (b as i32) { a } else { b })
-    }
-
-    #[inline(always)]
-    pub fn i32_max(self, r: Self) -> Self {
-        self.map_words2(r, |a, b| if (a as i32) > (b as i32) { a } else { b })
-    }
-
-    #[inline(always)]
-    pub fn u32_min(self, r: Self) -> Self {
-        self.map_words2(r, |a, b| a.min(b))
-    }
-
-    #[inline(always)]
-    pub fn u32_max(self, r: Self) -> Self {
-        self.map_words2(r, |a, b| a.max(b))
-    }
-
-    #[inline(always)]
-    pub fn i32_eq(self, r: Self) -> Self {
-        self.map_words2(r, |a, b| {
-            if (a as i32) == (b as i32) {
-                u32::MAX
-            } else {
-                0
-            }
-        })
-    }
-
-    #[inline(always)]
-    pub fn i32_ne(self, r: Self) -> Self {
-        self.map_words2(r, |a, b| {
-            if (a as i32) != (b as i32) {
-                u32::MAX
-            } else {
-                0
-            }
-        })
-    }
-
-    #[inline(always)]
-    pub fn i32_lt(self, r: Self) -> Self {
-        self.map_words2(r, |a, b| if (a as i32) < (b as i32) { u32::MAX } else { 0 })
-    }
-
-    #[inline(always)]
-    pub fn i32_le(self, r: Self) -> Self {
-        self.map_words2(r, |a, b| {
-            if (a as i32) <= (b as i32) {
-                u32::MAX
-            } else {
-                0
-            }
-        })
-    }
-
-    #[inline(always)]
-    pub fn i32_gt(self, r: Self) -> Self {
-        self.map_words2(r, |a, b| if (a as i32) > (b as i32) { u32::MAX } else { 0 })
-    }
-
-    #[inline(always)]
-    pub fn i32_ge(self, r: Self) -> Self {
-        self.map_words2(r, |a, b| {
-            if (a as i32) >= (b as i32) {
-                u32::MAX
-            } else {
-                0
-            }
-        })
-    }
-
-    #[inline(always)]
-    pub fn u32_lt(self, r: Self) -> Self {
-        self.map_words2(r, |a, b| if a < b { u32::MAX } else { 0 })
-    }
-
-    #[inline(always)]
-    pub fn u32_le(self, r: Self) -> Self {
-        self.map_words2(r, |a, b| if a <= b { u32::MAX } else { 0 })
-    }
-
-    #[inline(always)]
-    pub fn u32_gt(self, r: Self) -> Self {
-        self.map_words2(r, |a, b| if a > b { u32::MAX } else { 0 })
-    }
-
-    #[inline(always)]
-    pub fn u32_ge(self, r: Self) -> Self {
-        self.map_words2(r, |a, b| if a >= b { u32::MAX } else { 0 })
-    }
-
-    #[inline(always)]
-    pub fn bit_and_raw(self, r: Self) -> Self {
-        self.map_words2(r, |a, b| a & b)
-    }
-
-    #[inline(always)]
-    pub fn bit_or_raw(self, r: Self) -> Self {
-        self.map_words2(r, |a, b| a | b)
-    }
-
-    #[inline(always)]
-    pub fn bit_xor_raw(self, r: Self) -> Self {
-        self.map_words2(r, |a, b| a ^ b)
-    }
-
-    #[inline(always)]
-    pub fn i32_shl_raw(self, r: Self) -> Self {
-        self.map_words2(r, |a, b| (a as i32).wrapping_shl(b) as u32)
-    }
-
-    #[inline(always)]
-    pub fn i32_shr_raw(self, r: Self) -> Self {
-        self.map_words2(r, |a, b| (a as i32).wrapping_shr(b) as u32)
-    }
-
-    #[inline(always)]
-    pub fn u32_shr_raw(self, r: Self) -> Self {
-        self.map_words2(r, |a, b| a.wrapping_shr(b))
-    }
-
-    #[inline(always)]
-    pub fn i32_neg(self) -> Self {
-        self.map_words1(|a| (a as i32).wrapping_neg() as u32)
-    }
-
-    #[inline(always)]
-    pub fn i32_abs(self) -> Self {
-        self.map_words1(|a| (a as i32).wrapping_abs() as u32)
-    }
-
-    #[inline(always)]
-    pub fn i32_sign(self) -> Self {
-        self.map_words1(|x| i32_sign_word(x as i32) as u32)
-    }
-
-    #[inline(always)]
-    pub fn bit_not_raw(self) -> Self {
-        self.map_words1(|a| !a)
-    }
-
-    #[inline(always)]
-    pub fn i32_to_f32(self) -> Self {
-        Self([
-            (self.0[0] as i32 as f32).to_bits(),
-            (self.0[1] as i32 as f32).to_bits(),
-            (self.0[2] as i32 as f32).to_bits(),
-            (self.0[3] as i32 as f32).to_bits(),
-        ])
-    }
-
-    #[inline(always)]
-    pub fn u32_to_f32(self) -> Self {
-        Self([
-            (self.0[0] as f32).to_bits(),
-            (self.0[1] as f32).to_bits(),
-            (self.0[2] as f32).to_bits(),
-            (self.0[3] as f32).to_bits(),
-        ])
-    }
-
-    #[inline(always)]
-    pub fn f32_to_i32(self) -> Self {
-        Self(self.0.map(|b| (f32::from_bits(b) as i32) as u32))
-    }
-
-    #[inline(always)]
-    pub fn f32_to_u32(self) -> Self {
-        Self(self.0.map(|b| f32::from_bits(b) as u32))
+    pub fn all_ones() -> Self {
+        Self::splat_bits(u32::MAX)
     }
 
     #[inline(always)]
     pub fn i32_to_bool(self) -> Self {
-        self.map_words1(|x| if x != 0 { u32::MAX } else { 0 })
+        self.i32_ne(Self::zero())
     }
 
     #[inline(always)]
     pub fn bool_to_i32(self) -> Self {
-        self.map_words1(|x| u32::from(x != 0))
+        self.i32_to_bool().and(Self::splat_bits(1))
     }
-}
 
-impl Lane4 {
+    /// Exact reciprocal square root (`1 / sqrt(x)`, two instructions): `+0` -> `+inf`, NaN -> NaN.
+    #[inline(always)]
+    pub fn rsqrt(self) -> Self {
+        Self::splat_f32(1.0).div(self.sqrt())
+    }
+
+    /// `mask ? self : 0` for a canonical lane mask: one `v128.and` on x86-64 and ARM64, where
+    /// `select(mask, self, zero)` is three ops without `+relaxed-simd`.
+    #[inline(always)]
+    pub fn mask_zero(self, mask: Self) -> Self {
+        self.and(mask)
+    }
+
+    lane4_word_binop! {
+        i32_div => |a, b| i32_div_word(a as i32, b as i32) as u32,
+        u32_div => |a, b| u32_div_word(a, b),
+        i32_rem => |a, b| i32_rem_word(a as i32, b as i32) as u32,
+        u32_rem => |a, b| u32_rem_word(a, b),
+        i32_shl_raw => |a, b| (a as i32).wrapping_shl(b) as u32,
+        i32_shr_raw => |a, b| (a as i32).wrapping_shr(b) as u32,
+        u32_shr_raw => |a, b| a.wrapping_shr(b),
+    }
+
+    lane4_word_unop! {
+        i32_sign => |x| i32_sign_word(x as i32) as u32,
+    }
+
     /// Packs the quad's two rows into little-endian `u64`s: `[TL|TR, BL|BR]`.
     #[inline(always)]
     pub fn pack_rgba8_rows(r: Self, g: Self, b: Self, a: Self) -> [u64; 2] {
@@ -1911,15 +1405,10 @@ impl Lane4 {
     #[inline(always)]
     pub fn pow(self, exp: Self) -> Self {
         let zero = Self::zero();
-        let exp_zero = exp.eq(zero);
-        let is_zero = self.le(zero);
         // `log2_pos_fast` keeps `+inf`/NaN, so only `x^0` and `x <= 0` need fixups here.
         let raw = self.log2_pos_fast().mul(exp).exp2();
-        Self::select(
-            exp_zero,
-            Self::splat_f32(1.0),
-            Self::select(is_zero, zero, raw),
-        )
+        let base = Self::select(self.le(zero), zero, raw);
+        Self::select(exp.eq(zero), Self::splat_f32(1.0), base)
     }
 
     /// Polynomial `atan(z)` on `[0, 1]` (Abramowitz & Stegun 4.4.49, Estrin form), max error
@@ -2030,12 +1519,8 @@ impl Lane4 {
     #[inline(always)]
     pub fn int_binop(self, r: Self, f: impl Fn(i32, i32) -> i32) -> Self {
         let (a, b) = (self.to_f32s(), r.to_f32s());
-        Self::from_f32s(
-            f(int_bits(a[0]), int_bits(b[0])) as f32,
-            f(int_bits(a[1]), int_bits(b[1])) as f32,
-            f(int_bits(a[2]), int_bits(b[2])) as f32,
-            f(int_bits(a[3]), int_bits(b[3])) as f32,
-        )
+        let w: [f32; 4] = core::array::from_fn(|i| f(int_bits(a[i]), int_bits(b[i])) as f32);
+        Self::from_f32s(w[0], w[1], w[2], w[3])
     }
 }
 
@@ -2133,448 +1618,109 @@ impl Lane16 {
 
     #[inline(always)]
     pub fn from_array(v: [f32; 16]) -> Self {
-        Self([
-            Lane4::from_f32s(v[0], v[1], v[2], v[3]),
-            Lane4::from_f32s(v[4], v[5], v[6], v[7]),
-            Lane4::from_f32s(v[8], v[9], v[10], v[11]),
-            Lane4::from_f32s(v[12], v[13], v[14], v[15]),
-        ])
+        Self(core::array::from_fn(|q| {
+            let b = q * 4;
+            Lane4::from_f32s(v[b], v[b + 1], v[b + 2], v[b + 3])
+        }))
     }
 
-    #[inline(always)]
-    pub fn to_array(self) -> [f32; 16] {
-        let a = self.0[0].to_f32s();
-        let b = self.0[1].to_f32s();
-        let c = self.0[2].to_f32s();
-        let d = self.0[3].to_f32s();
-        [
-            a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3], d[0], d[1],
-            d[2], d[3],
-        ]
-    }
-
-    #[inline(always)]
-    pub fn to_i32_array(self) -> [i32; 16] {
-        let a = self.0[0].to_i32s();
-        let b = self.0[1].to_i32s();
-        let c = self.0[2].to_i32s();
-        let d = self.0[3].to_i32s();
-        [
-            a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3], d[0], d[1],
-            d[2], d[3],
-        ]
-    }
-
-    #[inline(always)]
-    pub fn to_u32_array(self) -> [u32; 16] {
-        let a = self.0[0].to_u32s();
-        let b = self.0[1].to_u32s();
-        let c = self.0[2].to_u32s();
-        let d = self.0[3].to_u32s();
-        [
-            a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3], c[0], c[1], c[2], c[3], d[0], d[1],
-            d[2], d[3],
-        ]
+    lane16_flat! {
+        to_array => f32, to_f32s;
+        to_i32_array => i32, to_i32s;
+        to_u32_array => u32, to_u32s;
     }
 
     #[inline(always)]
     pub fn map1(self, f: impl Fn(Lane4) -> Lane4) -> Self {
-        Self([f(self.0[0]), f(self.0[1]), f(self.0[2]), f(self.0[3])])
+        Self(self.0.map(f))
     }
 
     #[inline(always)]
     pub fn map2(self, r: Self, f: impl Fn(Lane4, Lane4) -> Lane4) -> Self {
-        Self([
-            f(self.0[0], r.0[0]),
-            f(self.0[1], r.0[1]),
-            f(self.0[2], r.0[2]),
-            f(self.0[3], r.0[3]),
-        ])
+        let (a, b) = (self.0, r.0);
+        Self([f(a[0], b[0]), f(a[1], b[1]), f(a[2], b[2]), f(a[3], b[3])])
     }
 
     #[inline(always)]
-    pub fn add(self, r: Self) -> Self {
-        self.map2(r, Lane4::add)
+    fn map3(self, r: Self, c: Self, f: impl Fn(Lane4, Lane4, Lane4) -> Lane4) -> Self {
+        let (a, b, d) = (self.0, r.0, c.0);
+        Self([
+            f(a[0], b[0], d[0]),
+            f(a[1], b[1], d[1]),
+            f(a[2], b[2], d[2]),
+            f(a[3], b[3], d[3]),
+        ])
     }
-    #[inline(always)]
-    pub fn sub(self, r: Self) -> Self {
-        self.map2(r, Lane4::sub)
+
+    lane16_map2! {
+        add, sub, mul, div,
     }
-    #[inline(always)]
-    pub fn mul(self, r: Self) -> Self {
-        self.map2(r, Lane4::mul)
+
+    lane16_map1! {
+        neg, sqrt, rsqrt, abs, floor, ceil, trunc, round, fract, sign,
     }
-    #[inline(always)]
-    pub fn div(self, r: Self) -> Self {
-        self.map2(r, Lane4::div)
+    lane16_map2! {
+        min, max, lt, le, gt, ge, eq, ne, and, andnot, or, xor,
     }
-    #[inline(always)]
-    pub fn neg(self) -> Self {
-        self.map1(Lane4::neg)
+
+    lane16_map1! {
+        not,
     }
-    #[inline(always)]
-    pub fn sqrt(self) -> Self {
-        self.map1(Lane4::sqrt)
+    lane16_map2! {
+        i32_add, i32_sub, i32_mul, i32_div, u32_div, i32_rem, u32_rem,
+        i32_min, i32_max, u32_min, u32_max,
+        i32_eq, i32_ne, i32_lt, i32_le, i32_gt, i32_ge,
+        u32_lt, u32_le, u32_gt, u32_ge,
+        bit_and_raw, bit_or_raw, bit_xor_raw,
+        i32_shl_raw, i32_shr_raw, u32_shr_raw,
     }
-    #[inline(always)]
-    pub fn rsqrt(self) -> Self {
-        self.map1(Lane4::rsqrt)
-    }
-    #[inline(always)]
-    pub fn abs(self) -> Self {
-        self.map1(Lane4::abs)
-    }
-    #[inline(always)]
-    pub fn floor(self) -> Self {
-        self.map1(Lane4::floor)
-    }
-    #[inline(always)]
-    pub fn ceil(self) -> Self {
-        self.map1(Lane4::ceil)
-    }
-    #[inline(always)]
-    pub fn trunc(self) -> Self {
-        self.map1(Lane4::trunc)
-    }
-    #[inline(always)]
-    pub fn round(self) -> Self {
-        self.map1(Lane4::round)
-    }
-    #[inline(always)]
-    pub fn fract(self) -> Self {
-        self.map1(Lane4::fract)
-    }
-    #[inline(always)]
-    pub fn sign(self) -> Self {
-        self.map1(Lane4::sign)
-    }
-    #[inline(always)]
-    pub fn min(self, r: Self) -> Self {
-        self.map2(r, Lane4::min)
-    }
-    #[inline(always)]
-    pub fn max(self, r: Self) -> Self {
-        self.map2(r, Lane4::max)
-    }
-    #[inline(always)]
-    pub fn lt(self, r: Self) -> Self {
-        self.map2(r, Lane4::lt)
-    }
-    #[inline(always)]
-    pub fn le(self, r: Self) -> Self {
-        self.map2(r, Lane4::le)
-    }
-    #[inline(always)]
-    pub fn gt(self, r: Self) -> Self {
-        self.map2(r, Lane4::gt)
-    }
-    #[inline(always)]
-    pub fn ge(self, r: Self) -> Self {
-        self.map2(r, Lane4::ge)
-    }
-    #[inline(always)]
-    pub fn eq(self, r: Self) -> Self {
-        self.map2(r, Lane4::eq)
-    }
-    #[inline(always)]
-    pub fn ne(self, r: Self) -> Self {
-        self.map2(r, Lane4::ne)
-    }
-    #[inline(always)]
-    pub fn and(self, r: Self) -> Self {
-        self.map2(r, Lane4::and)
-    }
-    #[inline(always)]
-    pub fn andnot(self, r: Self) -> Self {
-        self.map2(r, Lane4::andnot)
-    }
-    #[inline(always)]
-    pub fn or(self, r: Self) -> Self {
-        self.map2(r, Lane4::or)
-    }
-    #[inline(always)]
-    pub fn xor(self, r: Self) -> Self {
-        self.map2(r, Lane4::xor)
-    }
-    #[inline(always)]
-    pub fn not(self) -> Self {
-        self.map1(Lane4::not)
-    }
-    #[inline(always)]
-    pub fn i32_add(self, r: Self) -> Self {
-        self.map2(r, Lane4::i32_add)
-    }
-    #[inline(always)]
-    pub fn i32_sub(self, r: Self) -> Self {
-        self.map2(r, Lane4::i32_sub)
-    }
-    #[inline(always)]
-    pub fn i32_mul(self, r: Self) -> Self {
-        self.map2(r, Lane4::i32_mul)
-    }
-    #[inline(always)]
-    pub fn i32_div(self, r: Self) -> Self {
-        self.map2(r, Lane4::i32_div)
-    }
-    #[inline(always)]
-    pub fn u32_div(self, r: Self) -> Self {
-        self.map2(r, Lane4::u32_div)
-    }
-    #[inline(always)]
-    pub fn i32_rem(self, r: Self) -> Self {
-        self.map2(r, Lane4::i32_rem)
-    }
-    #[inline(always)]
-    pub fn u32_rem(self, r: Self) -> Self {
-        self.map2(r, Lane4::u32_rem)
-    }
-    #[inline(always)]
-    pub fn i32_min(self, r: Self) -> Self {
-        self.map2(r, Lane4::i32_min)
-    }
-    #[inline(always)]
-    pub fn i32_max(self, r: Self) -> Self {
-        self.map2(r, Lane4::i32_max)
-    }
-    #[inline(always)]
-    pub fn u32_min(self, r: Self) -> Self {
-        self.map2(r, Lane4::u32_min)
-    }
-    #[inline(always)]
-    pub fn u32_max(self, r: Self) -> Self {
-        self.map2(r, Lane4::u32_max)
-    }
-    #[inline(always)]
-    pub fn i32_eq(self, r: Self) -> Self {
-        self.map2(r, Lane4::i32_eq)
-    }
-    #[inline(always)]
-    pub fn i32_ne(self, r: Self) -> Self {
-        self.map2(r, Lane4::i32_ne)
-    }
-    #[inline(always)]
-    pub fn i32_lt(self, r: Self) -> Self {
-        self.map2(r, Lane4::i32_lt)
-    }
-    #[inline(always)]
-    pub fn i32_le(self, r: Self) -> Self {
-        self.map2(r, Lane4::i32_le)
-    }
-    #[inline(always)]
-    pub fn i32_gt(self, r: Self) -> Self {
-        self.map2(r, Lane4::i32_gt)
-    }
-    #[inline(always)]
-    pub fn i32_ge(self, r: Self) -> Self {
-        self.map2(r, Lane4::i32_ge)
-    }
-    #[inline(always)]
-    pub fn u32_lt(self, r: Self) -> Self {
-        self.map2(r, Lane4::u32_lt)
-    }
-    #[inline(always)]
-    pub fn u32_le(self, r: Self) -> Self {
-        self.map2(r, Lane4::u32_le)
-    }
-    #[inline(always)]
-    pub fn u32_gt(self, r: Self) -> Self {
-        self.map2(r, Lane4::u32_gt)
-    }
-    #[inline(always)]
-    pub fn u32_ge(self, r: Self) -> Self {
-        self.map2(r, Lane4::u32_ge)
-    }
-    #[inline(always)]
-    pub fn bit_and_raw(self, r: Self) -> Self {
-        self.map2(r, Lane4::bit_and_raw)
-    }
-    #[inline(always)]
-    pub fn bit_or_raw(self, r: Self) -> Self {
-        self.map2(r, Lane4::bit_or_raw)
-    }
-    #[inline(always)]
-    pub fn bit_xor_raw(self, r: Self) -> Self {
-        self.map2(r, Lane4::bit_xor_raw)
-    }
-    #[inline(always)]
-    pub fn i32_shl_raw(self, r: Self) -> Self {
-        self.map2(r, Lane4::i32_shl_raw)
-    }
-    #[inline(always)]
-    pub fn i32_shr_raw(self, r: Self) -> Self {
-        self.map2(r, Lane4::i32_shr_raw)
-    }
-    #[inline(always)]
-    pub fn u32_shr_raw(self, r: Self) -> Self {
-        self.map2(r, Lane4::u32_shr_raw)
-    }
-    #[inline(always)]
-    pub fn i32_neg(self) -> Self {
-        self.map1(Lane4::i32_neg)
-    }
-    #[inline(always)]
-    pub fn i32_abs(self) -> Self {
-        self.map1(Lane4::i32_abs)
-    }
-    #[inline(always)]
-    pub fn i32_sign(self) -> Self {
-        self.map1(Lane4::i32_sign)
-    }
-    #[inline(always)]
-    pub fn bit_not_raw(self) -> Self {
-        self.map1(Lane4::bit_not_raw)
-    }
-    #[inline(always)]
-    pub fn i32_to_f32(self) -> Self {
-        self.map1(Lane4::i32_to_f32)
-    }
-    #[inline(always)]
-    pub fn u32_to_f32(self) -> Self {
-        self.map1(Lane4::u32_to_f32)
-    }
-    #[inline(always)]
-    pub fn f32_to_i32(self) -> Self {
-        self.map1(Lane4::f32_to_i32)
-    }
-    #[inline(always)]
-    pub fn f32_to_u32(self) -> Self {
-        self.map1(Lane4::f32_to_u32)
-    }
-    #[inline(always)]
-    pub fn i32_to_bool(self) -> Self {
-        self.map1(Lane4::i32_to_bool)
-    }
-    #[inline(always)]
-    pub fn bool_to_i32(self) -> Self {
-        self.map1(Lane4::bool_to_i32)
+
+    lane16_map1! {
+        i32_neg, i32_abs, i32_sign, bit_not_raw,
+        i32_to_f32, u32_to_f32, f32_to_i32, f32_to_u32, i32_to_bool, bool_to_i32,
     }
     /// `self * r + c` per quad, fused on `+relaxed-simd`; see `Lane4::mul_add`.
     #[inline(always)]
     pub fn mul_add(self, r: Self, c: Self) -> Self {
-        Self([
-            self.0[0].mul_add(r.0[0], c.0[0]),
-            self.0[1].mul_add(r.0[1], c.0[1]),
-            self.0[2].mul_add(r.0[2], c.0[2]),
-            self.0[3].mul_add(r.0[3], c.0[3]),
-        ])
+        self.map3(r, c, Lane4::mul_add)
     }
     /// `c - self * r` per quad, fused on `+relaxed-simd`; see `Lane4::neg_mul_add`.
     #[inline(always)]
     pub fn neg_mul_add(self, r: Self, c: Self) -> Self {
-        Self([
-            self.0[0].neg_mul_add(r.0[0], c.0[0]),
-            self.0[1].neg_mul_add(r.0[1], c.0[1]),
-            self.0[2].neg_mul_add(r.0[2], c.0[2]),
-            self.0[3].neg_mul_add(r.0[3], c.0[3]),
-        ])
+        self.map3(r, c, Lane4::neg_mul_add)
     }
     /// `self * r - c` per quad, fused on `+relaxed-simd`; see `Lane4::mul_sub`.
     #[inline(always)]
     pub fn mul_sub(self, r: Self, c: Self) -> Self {
-        Self([
-            self.0[0].mul_sub(r.0[0], c.0[0]),
-            self.0[1].mul_sub(r.0[1], c.0[1]),
-            self.0[2].mul_sub(r.0[2], c.0[2]),
-            self.0[3].mul_sub(r.0[3], c.0[3]),
-        ])
+        self.map3(r, c, Lane4::mul_sub)
     }
-    #[inline(always)]
-    pub fn dfdx(self) -> Self {
-        self.map1(Lane4::dfdx)
+
+    lane16_map1! {
+        dfdx, dfdy, fwidth, sin, cos, tan, asin, acos, atan,
+        sinh, cosh, tanh, exp, exp2, log, log2,
     }
-    #[inline(always)]
-    pub fn dfdy(self) -> Self {
-        self.map1(Lane4::dfdy)
-    }
-    #[inline(always)]
-    pub fn fwidth(self) -> Self {
-        self.map1(Lane4::fwidth)
-    }
-    #[inline(always)]
-    pub fn sin(self) -> Self {
-        self.map1(Lane4::sin)
-    }
-    #[inline(always)]
-    pub fn cos(self) -> Self {
-        self.map1(Lane4::cos)
-    }
-    #[inline(always)]
-    pub fn tan(self) -> Self {
-        self.map1(Lane4::tan)
-    }
-    #[inline(always)]
-    pub fn asin(self) -> Self {
-        self.map1(Lane4::asin)
-    }
-    #[inline(always)]
-    pub fn acos(self) -> Self {
-        self.map1(Lane4::acos)
-    }
-    #[inline(always)]
-    pub fn atan(self) -> Self {
-        self.map1(Lane4::atan)
-    }
-    #[inline(always)]
-    pub fn atan2(self, x: Self) -> Self {
-        self.map2(x, Lane4::atan2)
-    }
-    #[inline(always)]
-    pub fn sinh(self) -> Self {
-        self.map1(Lane4::sinh)
-    }
-    #[inline(always)]
-    pub fn cosh(self) -> Self {
-        self.map1(Lane4::cosh)
-    }
-    #[inline(always)]
-    pub fn tanh(self) -> Self {
-        self.map1(Lane4::tanh)
-    }
-    #[inline(always)]
-    pub fn exp(self) -> Self {
-        self.map1(Lane4::exp)
-    }
-    #[inline(always)]
-    pub fn exp2(self) -> Self {
-        self.map1(Lane4::exp2)
-    }
-    #[inline(always)]
-    pub fn log(self) -> Self {
-        self.map1(Lane4::log)
-    }
-    #[inline(always)]
-    pub fn log2(self) -> Self {
-        self.map1(Lane4::log2)
-    }
-    #[inline(always)]
-    pub fn pow(self, e: Self) -> Self {
-        self.map2(e, Lane4::pow)
+
+    lane16_map2! {
+        atan2, pow,
     }
 
     #[inline(always)]
     pub fn sin_cos(self) -> (Self, Self) {
-        let (s0, c0) = self.0[0].sin_cos();
-        let (s1, c1) = self.0[1].sin_cos();
-        let (s2, c2) = self.0[2].sin_cos();
-        let (s3, c3) = self.0[3].sin_cos();
-        (Self([s0, s1, s2, s3]), Self([c0, c1, c2, c3]))
+        let pairs = self.0.map(Lane4::sin_cos);
+        (Self(pairs.map(|p| p.0)), Self(pairs.map(|p| p.1)))
     }
 
     #[inline(always)]
     pub fn select(mask: Self, t: Self, f: Self) -> Self {
-        Self([
-            Lane4::select(mask.0[0], t.0[0], f.0[0]),
-            Lane4::select(mask.0[1], t.0[1], f.0[1]),
-            Lane4::select(mask.0[2], t.0[2], f.0[2]),
-            Lane4::select(mask.0[3], t.0[3], f.0[3]),
-        ])
+        Self(core::array::from_fn(|i| {
+            Lane4::select(mask.0[i], t.0[i], f.0[i])
+        }))
     }
 
     #[inline(always)]
     pub fn any_true(self) -> bool {
-        let lo = self.0[0].or(self.0[1]);
-        let hi = self.0[2].or(self.0[3]);
-        lo.or(hi).any_true()
+        let (q0, q1, q2, q3) = (self.0[0], self.0[1], self.0[2], self.0[3]);
+        q0.or(q1).or(q2.or(q3)).any_true()
     }
 
     #[inline(always)]
@@ -2591,10 +1737,7 @@ impl Lane16 {
         }
         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
         {
-            self.0[0].all_true()
-                & self.0[1].all_true()
-                & self.0[2].all_true()
-                & self.0[3].all_true()
+            self.0.iter().all(|q| q.all_true())
         }
     }
 

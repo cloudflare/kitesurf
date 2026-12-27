@@ -93,7 +93,6 @@ impl Tag {
     pub(crate) const Discard: u8 = 77;
     pub(crate) const VecMixS: u8 = 78;
     pub(crate) const VecClampS: u8 = 79;
-    pub(crate) const UniformSpan: u8 = 80;
     pub(crate) const Smoothstep: u8 = 81;
     pub(crate) const Reflect3: u8 = 82;
     pub(crate) const Cross3: u8 = 83;
@@ -116,7 +115,6 @@ impl Tag {
     pub(crate) const MulAddUnaryMulFract: u8 = 100;
     pub(crate) const AddMul: u8 = 101;
     pub(crate) const MaskPopMaskedAddLoopEnd: u8 = 102;
-    pub(crate) const ArgDot3VecFmsub2: u8 = 103;
     pub(crate) const MaskElseAddPop: u8 = 104;
     pub(crate) const MaskedMov2: u8 = 105;
     pub(crate) const MulMulAdd: u8 = 106;
@@ -134,17 +132,11 @@ impl Tag {
     pub(crate) const MaskedAddMaskPopMaskedAddLoopEnd: u8 = 118;
     pub(crate) const SubDivClamp: u8 = 119;
     pub(crate) const VecBinSMulSub: u8 = 120;
-    pub(crate) const SubMulMaskedAddChain: u8 = 121;
     pub(crate) const SqrtMulMulAdd: u8 = 122;
     pub(crate) const VecBinSMulMul: u8 = 123;
-    pub(crate) const SubMulAddChain: u8 = 124;
-    pub(crate) const VecBinSmoothU: u8 = 125;
-    pub(crate) const ScalarSinChain: u8 = 126;
     pub(crate) const Sample2DShadow: u8 = 127;
     pub(crate) const VecBinSMulAddS: u8 = 128;
     pub(crate) const LoadInputStoreOutput: u8 = 129;
-    pub(crate) const MulChain3: u8 = 130;
-    pub(crate) const Vec3SubNorm3: u8 = 131;
     pub(crate) const VecLoadInputReturnVec4: u8 = 132;
     pub(crate) const VecBinNorm3: u8 = 133;
     pub(crate) const Dot3Max: u8 = 134;
@@ -153,7 +145,6 @@ impl Tag {
     pub(crate) const Trunc: u8 = 137;
     pub(crate) const SampleCubeLod: u8 = 138;
     pub(crate) const TextureSize2D: u8 = 139;
-    pub(crate) const LoopEscapeChain: u8 = 140;
     pub(crate) const IntBin: u8 = 141;
     pub(crate) const IntUn: u8 = 142;
     pub(crate) const SampleCube: u8 = 143;
@@ -270,14 +261,13 @@ macro_rules! unroll4 {
     }};
 }
 
-mod chains;
 mod cold_ops;
+mod core_ops;
 mod dispatch;
 mod encode;
 mod fuse;
 mod math_ops;
 mod sample_ops;
-mod span_ops;
 mod vec_ops;
 
 #[cfg(test)]

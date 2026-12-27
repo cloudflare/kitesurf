@@ -24,8 +24,6 @@ pub(super) struct Scratch {
     pub(super) spans: Vec<(usize, usize)>,
     pub(super) remap: Vec<u32>,
     pub(super) reads: Vec<u32>,
-    pub(super) write_counts: Vec<u32>,
-    pub(super) cse: FxHashMap<CseKey, CseEntry>,
     /// Copy propagation's write list and the branch sweep's per-register tables. A sweep over a
     /// few thousand ops rebuilds these once per pass, so a fresh zeroed `Vec` per pass costs more
     /// than the work the table is for.

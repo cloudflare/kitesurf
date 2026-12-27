@@ -22,7 +22,6 @@ pub(super) struct TileMode {
 }
 
 impl TileMode {
-    const FAST_SOLID: u32 = 1 << 0;
     const FAST_OPAQUE_DISCARD: u32 = 1 << 2;
     const OPAQUE_UNTESTED: u32 = 1 << 3;
     const READ_ONLY_ZLESS: u32 = 1 << 5;
@@ -64,7 +63,6 @@ impl TileMode {
         let ctx = r.ctx;
         let caps = ctx.draw_caps();
         let cache = r.cache.is_some();
-        let fast_solid = cache && ctx.fast_solid_or_stencil();
         // Blended, untested draws need no per-quad depth work, so they share the cheap
         // coverage loop; unlike opaque draws they must still load the destination color.
         let blend_untested = r.blend_fast != BlendFastKind::None && !ctx.state.depth.test_enabled;
@@ -123,7 +121,6 @@ impl TileMode {
         let not_equal = ctx.state.depth.func != CompareFunc::Equal;
         let mut flags = u32::from(read_only_code) << Self::READ_ONLY_SHIFT;
         for (on, bit) in [
-            (fast_solid, Self::FAST_SOLID),
             (r.fast_opaque_discard, Self::FAST_OPAQUE_DISCARD),
             (r.opaque_untested, Self::OPAQUE_UNTESTED),
             (r.read_only_zless, Self::READ_ONLY_ZLESS),
@@ -331,8 +328,6 @@ impl<'a> Raster<'a> {
             #[cfg(test)]
             color_rows_loaded: 0,
             #[cfg(test)]
-            solid_path_tiles: 0,
-            #[cfg(test)]
             discard_full_quads: 0,
             #[cfg(test)]
             hiz_tiles_skipped: 0,
@@ -497,9 +492,8 @@ impl<'a> Raster<'a> {
             // varyings at pixel center, so route through the generic walker.
             each_tri(bin, tris, |tri| self.tile_tri_generic(tri, tile));
             self.flush();
-        } else if mode.any(TileMode::FAST_SOLID | TileMode::DEPTH_ONLY) {
-            let base = if mode.has(TileMode::FAST_SOLID) { 0 } else { 6 };
-            let code = base | usize::from(mode.has(TileMode::LEQUAL));
+        } else if mode.has(TileMode::DEPTH_ONLY) {
+            let code = 4 | usize::from(mode.has(TileMode::LEQUAL));
             if let Some(walk) = TILE_WALK.get(code) {
                 each_tri(bin, tris, |tri| walk(self, tri, tile, 0));
             }
@@ -539,7 +533,7 @@ impl<'a> Raster<'a> {
                 }) => u32::from(sampler_slot) | (u32::from(uv_varying_slot) << 8),
                 _ => 0,
             };
-            let code = 2 | usize::from(mode.has(TileMode::LEQUAL));
+            let code = usize::from(mode.has(TileMode::LEQUAL));
             if let Some(walk) = TILE_WALK.get(code) {
                 each_tri(bin, tris, |tri| walk(self, tri, tile, aux));
             }

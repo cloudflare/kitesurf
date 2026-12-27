@@ -76,21 +76,6 @@ impl DrawCtx<'_> {
         (self.flat_mask >> slot) & 1 != 0
     }
 
-    /// Fast path 1: depth-free solid fill or stencil-only mask with a tile cache.
-    pub(super) fn fast_solid_or_stencil(&self) -> bool {
-        if self.needs_depth || self.uses_discard {
-            return false;
-        }
-        let solid = matches!(
-            self.fast_color,
-            Some(TrivialFragment::ConstantColor(_) | TrivialFragment::UniformColor { .. })
-        );
-        if !solid && self.writes_color {
-            return false;
-        }
-        !self.writes_color || (DrawCaps::full_color_mask(self.state) && !self.state.blend.enabled)
-    }
-
     /// Fast path 2: opaque, depth-tested, single-RGBA8 shader with no stencil or blend.
     pub(super) fn fast_opaque(&self) -> bool {
         opaque_draw(

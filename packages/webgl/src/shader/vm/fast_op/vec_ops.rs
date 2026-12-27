@@ -7,7 +7,7 @@ use super::super::{
     exec_unary_transcendental, exec_vec_op, exec_vec_un_math, mask_from_nonzero, Ctx, FastRegs,
     RegFile, FAST_REG_CAP,
 };
-use super::chains::exec_vec_op_slow;
+use super::core_ops::exec_vec_op_slow;
 use super::math_ops::dot3;
 use super::{FastOp, Tag};
 use crate::math::Lane16;
@@ -981,7 +981,3 @@ pub(super) fn exec_mul_add_mul_add_fast(regs: &mut [Lane16; FAST_REG_CAP], op: F
     let v = regs.rd(lo).mul_add(regs.rd(hi), t);
     regs.wr(op.re(), v);
 }
-
-/// Marker in the immediate of a `VecBinSmoothU` word whose following two words carry the
-/// original `VecBinS` and `VecBinSMulAddS` of the division-mix chain.
-pub(super) const MARK_DIV_MIX_CHAIN: u16 = 0x8000;

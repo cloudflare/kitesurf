@@ -664,10 +664,10 @@ fn sin_mul_fract_matches_wide_for_aliases_and_dead_quads() {
     assert_parity_masks(ops, 32, Vec::new(), &parity_masks());
 }
 
-/// Two chained self-seeded scans fuse into `ArgDot3VecFmsub2` and stay bit-identical to the
-/// wide stream, including aliased output registers and dead quads.
+/// Two chained self-seeded scans stay bit-identical to the wide stream, including aliased output
+/// registers and dead quads.
 #[test]
-fn arg_dot3_vec_fmsub_pair_fuses_and_matches_wide() {
+fn arg_dot3_vec_fmsub_pairs_match_wide() {
     let build = |base2: u16, dir2: u16, fdst2: u16, stores: &[(u16, u16)]| {
         let mut ops = Vec::new();
         for k in 0..3u16 {
@@ -725,10 +725,9 @@ fn arg_dot3_vec_fmsub_pair_fuses_and_matches_wide() {
     let ops = build(30, 20, 23, &stores);
     let (tags, _) = lowered_tags(&ops);
     assert_eq!(
-        tags.iter().filter(|&&t| t == Tag::ArgDot3VecFmsub2).count(),
-        1
+        tags.iter().filter(|&&t| t == Tag::ArgDot3VecFmsub).count(),
+        2
     );
-    assert!(!tags.contains(&Tag::ArgDot3VecFmsub));
     assert_parity_masks(ops, 64, Vec::new(), &parity_masks());
 
     // A second step whose fmsub destination overwrites the first direction register.
@@ -736,8 +735,8 @@ fn arg_dot3_vec_fmsub_pair_fuses_and_matches_wide() {
     let ops = build(30, 20, 0, &alias_stores);
     let (tags, _) = lowered_tags(&ops);
     assert_eq!(
-        tags.iter().filter(|&&t| t == Tag::ArgDot3VecFmsub2).count(),
-        1
+        tags.iter().filter(|&&t| t == Tag::ArgDot3VecFmsub).count(),
+        2
     );
     assert_parity_masks(ops, 64, Vec::new(), &parity_masks());
 
@@ -749,14 +748,12 @@ fn arg_dot3_vec_fmsub_pair_fuses_and_matches_wide() {
         tags.iter().filter(|&&t| t == Tag::ArgDot3VecFmsub).count(),
         2
     );
-    assert!(!tags.contains(&Tag::ArgDot3VecFmsub2));
     let ops = build(30, 24, 23, &stores);
     let (tags, _) = lowered_tags(&ops);
     assert_eq!(
         tags.iter().filter(|&&t| t == Tag::ArgDot3VecFmsub).count(),
         2
     );
-    assert!(!tags.contains(&Tag::ArgDot3VecFmsub2));
 }
 
 /// Loop headers and early-exit guards keep their packed tags, so a loop or an `if (c) return`

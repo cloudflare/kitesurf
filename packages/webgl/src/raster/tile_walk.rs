@@ -405,6 +405,27 @@ fn read_only_quad(
 }
 
 impl<'a> Raster<'a> {
+    /// Fast path 2: SIMD early-Z for an opaque depth-tested shader, then batch shading.
+    /// Cutout draws share the loop; only `flush` re-tests depth. `LEQUAL` is a const so
+    /// `LESS` keeps its strict compare with no per-quad branch.
+    #[inline(never)]
+    pub(super) fn tile_tri_opaque_zless<const LEQUAL: bool>(
+        &mut self,
+        tri: &PreparedTri,
+        tile: Rect,
+    ) {
+        self.begin_tri();
+        let (x0, y0, x1, y1) = tri_bounds(tri, tile);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        // A box whose four corner samples all pass every fill rule needs no per-quad
+        // edge compare; the tight loop below then writes coverage from the bounds mask.
+        let interior = (x1 - x0) >= 4 && (y1 - y0) >= 4 && box_interior(tri, x0, y0, x1, y1);
+        let code = (usize::from(LEQUAL) << 1) | usize::from(interior);
+        ZLESS_SPANS[code](self, tri, x0, y0, x1, y1);
+    }
+
     /// Early-Z read-only depth walk (`EQUAL`/`GREATER`/`GEQUAL` with `depthMask(false)`):
     /// the SIMD compare runs before queueing, so occluded quads skip shading and the
     /// flush writes color only.
@@ -1226,50 +1247,6 @@ impl<'a> Raster<'a> {
         let b = ((((ly >> 3) << 2) | (lx >> 3)) as usize) & 15;
         self.hiz.written[b] |= quad;
         self.hiz.tri_blocks |= 1 << b;
-    }
-
-    /// Records every pixel of an axis-aligned rectangle the triangle fully covered.
-    #[inline(always)]
-    pub(super) fn note_hiz_rect(
-        written: &mut [u64; 16],
-        tri_blocks: &mut u16,
-        tile: Rect,
-        x0: i32,
-        y0: i32,
-        x1: i32,
-        y1: i32,
-    ) {
-        let lx0 = (x0 - tile.x).clamp(0, TILE_SIZE);
-        let lx1 = (x1 - tile.x).clamp(0, TILE_SIZE);
-        let ly0 = (y0 - tile.y).clamp(0, TILE_SIZE);
-        let ly1 = (y1 - tile.y).clamp(0, TILE_SIZE);
-        if lx0 >= lx1 || ly0 >= ly1 {
-            return;
-        }
-        for by in (ly0 >> 3)..=((ly1 - 1) >> 3) {
-            let r0 = ly0.max(by << 3) - (by << 3);
-            let r1 = ly1.min((by << 3) + 8) - (by << 3);
-            for bx in (lx0 >> 3)..=((lx1 - 1) >> 3) {
-                let c0 = lx0.max(bx << 3) - (bx << 3);
-                let c1 = lx1.min((bx << 3) + 8) - (bx << 3);
-                if c0 >= c1 || r0 >= r1 {
-                    continue;
-                }
-                let width = c1 - c0;
-                let row_bits = if width == 8 {
-                    0xFFu64
-                } else {
-                    ((1u64 << width) - 1) << c0
-                };
-                let mut mask = 0u64;
-                for r in r0..r1 {
-                    mask |= row_bits << (r * 8);
-                }
-                let b = ((by << 2) | bx) as usize & 15;
-                written[b] |= mask;
-                *tri_blocks |= 1u16 << b;
-            }
-        }
     }
 
     /// Quads queued in the current batch.

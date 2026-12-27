@@ -529,45 +529,11 @@ pub(super) const ZLESS_SPANS: [ZlessSpanFn; 4] = [
     zless_lequal_fine_covered,
 ];
 
-/// Runtime-indexed constant-color dispatch for `tile_tri_opaque_zless`, keeping the
-/// constant span paths out of the hot early-Z dispatcher's frame.
-pub(super) type ZlessConstFn =
-    for<'a, 'b> fn(&'a mut Raster<'b>, &PreparedTri, i32, i32, i32, i32, bool) -> bool;
-
-pub(super) fn zless_const_less(
-    r: &mut Raster<'_>,
-    t: &PreparedTri,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    interior: bool,
-) -> bool {
-    r.tile_tri_opaque_const::<false>(t, x0, y0, x1, y1, interior)
-}
-pub(super) fn zless_const_lequal(
-    r: &mut Raster<'_>,
-    t: &PreparedTri,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    interior: bool,
-) -> bool {
-    r.tile_tri_opaque_const::<true>(t, x0, y0, x1, y1, interior)
-}
-
-/// `0` = `LESS`, `1` = `LEQUAL`, selected by the runtime `lequal` field.
-pub(super) const ZLESS_CONST: [ZlessConstFn; 2] = [zless_const_less, zless_const_lequal];
-
-/// Runtime-indexed tile-walk dispatch so the solid and sampled walkers stay
+/// Runtime-indexed tile-walk dispatch so the sampled and early-Z walkers stay
 /// out of `draw_primitives_with` and keep their own frames and register allocation.
 /// Each entry is duplicated across the runtime `lequal` bit so the index never folds.
 pub(super) type TileWalkFn = for<'a, 'b> fn(&'a mut Raster<'b>, &PreparedTri, Rect, u32);
 
-pub(super) fn tile_walk_solid(r: &mut Raster<'_>, tri: &PreparedTri, tile: Rect, _aux: u32) {
-    r.tile_tri_solid_or_stencil(tri, tile);
-}
 pub(super) fn tile_walk_sampled(r: &mut Raster<'_>, tri: &PreparedTri, tile: Rect, aux: u32) {
     r.tile_tri_sampled_opaque(tri, tile, (aux & 0xFF) as u8, (aux >> 8) as u16);
 }
@@ -602,11 +568,8 @@ pub(super) fn tile_walk_depth_only_lequal(
     r.tile_tri_depth_only::<true>(tri, tile);
 }
 
-/// `(code << 1) | lequal`: `0` = solid/stencil, `1` = sampled, `2` = equal early-Z,
-/// `3` = depth-only.
-pub(super) const TILE_WALK: [TileWalkFn; 8] = [
-    tile_walk_solid,
-    tile_walk_solid,
+/// `(code << 1) | lequal`: `0` = sampled, `1` = equal early-Z, `2` = depth-only.
+pub(super) const TILE_WALK: [TileWalkFn; 6] = [
     tile_walk_sampled,
     tile_walk_sampled,
     tile_walk_equal,
