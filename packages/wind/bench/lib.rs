@@ -13,9 +13,44 @@ use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::{NativeFnPtr, Vm};
 
+// The allocator of the shipped core, which decides peak memory and much of the speed.
+// The memory profile hooks the default one instead, so it builds without this cfg.
+#[cfg(shipped_allocator)]
+#[allow(dead_code, unsafe_op_in_unsafe_fn, clippy::all)] // core lints it, in edition 2021
 #[path = "../../core/src/small_alloc.rs"]
+mod small_alloc;
+#[cfg(shipped_allocator)]
+#[allow(dead_code, unsafe_op_in_unsafe_fn, clippy::all)]
 #[path = "../../core/src/swap_alloc.rs"]
+mod swap_alloc;
+#[cfg(shipped_allocator)]
+#[allow(dead_code, unsafe_op_in_unsafe_fn, clippy::all)]
 #[path = "../../core/src/talc_heap.rs"]
+mod talc_heap;
+
+#[cfg(shipped_allocator)]
+#[global_allocator]
+static ALLOCATOR: swap_alloc::SwapAlloc = swap_alloc::SwapAlloc;
+
+// Nothing calls the setter. Core exports it too, and without it the linker would drop the
+// checks of the memory budget, which every allocation of a page pays for.
+#[cfg(shipped_allocator)]
+mod allocator_exports {
+    use super::swap_alloc;
+    use wasm_bindgen::prelude::*;
+
+    #[wasm_bindgen]
+    pub fn ks_swap_alloc_stats() -> String {
+        swap_alloc::stats_json()
+    }
+
+    #[wasm_bindgen]
+    pub fn ks_set_swap_budget(bytes: f64) {
+        swap_alloc::set_hook(Some(|| 0));
+        swap_alloc::set_budget(bytes as usize);
+    }
+}
+
 #[wasm_bindgen]
 extern "C" {
     #[wasm_bindgen(js_namespace = performance, js_name = now)]
@@ -76,6 +111,11 @@ fn native_now(_: &mut Vm, _: &mut dyn HostHooks<Vm>, _: Value, _: &[Value]) -> N
 }
 
 fn native_read_text(vm: &mut Vm, _: &mut dyn HostHooks<Vm>, _: Value, args: &[Value]) -> Native {
+    // Hands the owned String to the arena so large ASCII and mostly-ASCII files stay in place.
+    // Shrinking first avoids carrying wasm-bindgen slack into the arena or pinning the heap.
+    let mut content = read_text(&text(vm, args.first()));
+    content.shrink_to_fit();
+    let id = vm.heap.alloc_string(content);
     Ok(Value::from_string(id))
 }
 
@@ -113,14 +153,19 @@ impl Session {
         // Pages run with a finite budget, which adds work to every loop back edge. Without
         // one the benchmark would report a speed that no page gets.
         vm.reset_fuel(1 << 60);
+        // Pages defer functions above the shared threshold and preparse large sources.
+        // Enabling the same threshold keeps benchmarks and nesting checks on that path.
+        vm.enable_lazy_compilation(Vm::DEFAULT_LAZY_MIN_BYTES);
         Self {
             engine: AssertUnwindSafe(engine),
         }
     }
 
     /// Runs a script and its promise jobs. Returns the error of an uncaught exception.
+    pub fn eval(&mut self, source: String, url: &str) -> Option<String> {
         let vm = &mut self.engine.realm_mut().vm;
         let result = vm
+            .eval_source_named_owned(&mut Host, source, Some(url))
             .and_then(|value| wind::finish_job(vm, &mut Host, value, usize::MAX));
         let error = result.err()?;
         let stack = error.stack.as_deref().unwrap_or("").to_owned();
@@ -129,5 +174,9 @@ impl Session {
 
     pub fn collections(&mut self) -> f64 {
         self.engine.realm_mut().vm.heap.gc_count() as f64
+    }
+
+    pub fn lazy_compiled(&mut self) -> f64 {
+        self.engine.realm_mut().vm.lazy_run_stats().1 as f64
     }
 }

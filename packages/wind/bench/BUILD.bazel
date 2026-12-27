@@ -1,12 +1,16 @@
+load("@aspect_rules_js//js:defs.bzl", "js_library", "js_test")
 load("@rules_cc//cc:defs.bzl", "cc_binary")
 load("@rules_rust//rust:defs.bzl", "rust_shared_library")
 load("//bazel:executors.bzl", "RUST", "RUST_LTO")
 load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_nesting_test")
 load(":workloads.bzl", "PAGES", "WORKLOADS")
+
 _ALLOCATOR = [
     "//packages/core:src/small_alloc.rs",
     "//packages/core:src/swap_alloc.rs",
     "//packages/core:src/talc_heap.rs",
+]
+
 [
     rust_shared_library(
         name = name,
@@ -28,6 +32,8 @@ _ALLOCATOR = [
         ("wind_bench", "//bazel/rust:wasm32_unwind", ["-Clto=fat"], RUST_LTO, True),
         ("wind_bench_memory", "//bazel/rust:wasm32_memprof", [], {}, False),
     ]
+]
+
 _BINDGEN = "$(execpath //bazel:wasm_bindgen) $< --out-name wind_bench --target web --out-dir "
 
 # The flags of scripts/build-wasm.mjs, so that the code is optimized as in the shipped core.
@@ -84,10 +90,16 @@ genrule(
         "//scripts/memprof-rewriter",
     ],
 )
+
+js_library(
     name = "plan",
+    srcs = [
         "plan.mjs",
         "prelude.js",
+    ],
     visibility = ["//packages/wind/bench/workerd:__pkg__"],
+)
+
 # Retired user-space instructions for one timed command; see count.c.
 cc_binary(
     name = "count",
@@ -162,8 +174,11 @@ _JETSTREAM = [
     for name in WORKLOADS
 ]
 
+[
+    js_test(
         name = "mem-" + name,
         size = "large",
+        args = [
             "$(rootpath @jetstream//:JetStreamDriver.js)",
             "-",
             "$(rootpath memory_pkg/wind_bench_bg.wasm)",
@@ -184,6 +199,9 @@ _JETSTREAM = [
         size = "large",
         args = [
             "$(rootpath @speedometer//:LICENSE)",
+            name,
+        ],
+        data = [
             "page-run.mjs",
             "pages.mjs",
             "//packages/engine:assets",
@@ -194,12 +212,21 @@ _JETSTREAM = [
             "@speedometer//:files",
         ] + glob(
             ["baseline-engine/**"],
+            allow_empty = True,
+        ),
         entry_point = "page-case.mjs",
         no_copy_to_bin = [
             "@speedometer//:LICENSE",
             "@speedometer//:files",
         ],
+        tags = [
+            "manual",
+            "no-cache",
+        ],
+    )
     for name in PAGES
+]
+
 js_test(
     name = "plan_test",
     size = "small",
@@ -213,7 +240,10 @@ js_test(
     entry_point = "plan.test.mjs",
     no_copy_to_bin = ["@jetstream//:JetStreamDriver.js"],
 )
+
+js_test(
     name = "stats_test",
+    size = "small",
     data = ["stats.mjs"],
     entry_point = "stats.test.mjs",
 )
@@ -230,3 +260,4 @@ rust_comments_test(
 
 rust_lint_tests(
     targets = ["wind_bench"],
+)

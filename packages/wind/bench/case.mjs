@@ -1,7 +1,15 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
 // The Bazel test of one workload. Both sides of a comparison run on the same executor.
+
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
+import { cpus, tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import { pairCountFor } from "./stats.mjs";
+
 const [driver, candidateWasm, memoryWasm, workload, mode = "quick", against = "v8", invocation] =
   process.argv.slice(2);
 const root = dirname(resolve(driver));
@@ -10,11 +18,14 @@ const memoryDirectory = memoryWasm === "-" ? null : dirname(resolve(memoryWasm))
 let baseline = "v8";
 if (against === "self") baseline = candidate;
 else if (against !== "v8") baseline = resolve(import.meta.dirname, "baseline");
+
 function argsFor(engine, { flags = [], mode = "" } = {}) {
   // V8 runs without its JIT, which is how it compares to an interpreter in Wasm.
   const engineFlags = engine === "v8" ? ["--jitless"] : ["--experimental-wasm-exnref"];
   const script = resolve(import.meta.dirname, "run.mjs");
   return [...engineFlags, ...flags, script, root, workload, engine, mode];
+}
+
 const counterPath = process.env.WIND_COUNT ? resolve(process.env.WIND_COUNT) : null;
 let countDirectory = null;
 let countSequence = 0;
@@ -54,6 +65,8 @@ function runOnce(engine, options = {}) {
     return { output, instructions: null, reason };
   }
   return { output, instructions: counted.instructions, reason: null };
+}
+
 function runAsync(engine, options = {}) {
   const args = argsFor(engine, options);
   return new Promise((resolvePromise, reject) => {
@@ -72,6 +85,7 @@ function runAsync(engine, options = {}) {
     });
   });
 }
+
 // The pair count is fixed from the discarded warm-up pair, never from the results, so
 // the interval has no optional stopping. Baseline runs first in even pairs.
 function measure() {
@@ -93,6 +107,7 @@ function measure() {
   if (!quick) {
     const [warmBaseline, warmCandidate] = runPair(0);
     pairCount = pairCountFor(warmBaseline.output.wallMs + warmCandidate.output.wallMs, 600000);
+  }
   const wallMs = [];
   const cpuMs = [];
   const instructions = [];
@@ -130,6 +145,7 @@ function measure() {
     result.instructions = instructions;
   } else {
     result.instructionsReason = instructionsReason ?? "instructions unavailable";
+  }
   if (countDirectory) rmSync(countDirectory, { recursive: true, force: true });
   return result;
 }
@@ -170,6 +186,8 @@ async function memory() {
   const hooked = await runAsync(memoryDirectory, { mode: "--memory" });
   const summary = memorySummary(hooked, summarize);
   return { name: workload, collections: hooked.collections, cpu: null, memory: summary };
+}
+
 const result =
   mode === "profile" ? await profile() : mode === "memory" ? await memory() : measure();
 console.log(`WIND_RESULT:${invocation}:${JSON.stringify(result)}`);

@@ -72,6 +72,8 @@ function runner({ kind, iterations, args, deterministicRandom }) {
 
 /** @param {string} root JetStream's directory
  * @param {number} iterations upper bound; every run of a workload does the same work
+ * @returns {Map<string, {url: string, source: () => string, benchmark?: object}[]>} the last
+ * script runs the workload; its `benchmark` is for hosts that time the iterations themselves */
 export function plan(root, iterations = 3) {
   const driver = readFileSync(resolve(root, "JetStreamDriver.js"), "utf8");
   const seeded = between(driver, "(() => {\n            const initialSeed", "`);");
@@ -94,6 +96,7 @@ export function plan(root, iterations = 3) {
         url: file,
         source: () => readResource(resolve(root, file)).toString(),
       })),
+      { ...inline("runner.js", runner(bounded)), benchmark: bounded },
     ]);
   }
   return workloads;

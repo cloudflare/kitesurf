@@ -1,17 +1,28 @@
+// Copyright (c) 2026 Cloudflare, Inc.
+// Licensed under the Apache 2.0 license found in the LICENSE file or at:
+// https://opensource.org/licenses/Apache-2.0
+
 // node packages/wind/bench/bench.mjs [name ...] [--pages] [--all] [--quick] [--profile]
 //   [--memory] [--exact-mem] [--local] [--against v8|baseline|self] [--save-baseline]
 //   [--json file] [--analyze] [--bazel flag]. Builds and measures on Bazelflare; --pages loads
 //   real pages, --local runs case.mjs directly. Without names it runs a subset in workloads.bzl.
+
 import { execFile, spawnSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { readdirSync } from "node:fs";
 import { availableParallelism } from "node:os";
+import { join, resolve } from "node:path";
 import { parseArgs, promisify } from "node:util";
 import { median, outputComparison } from "../../../scripts/hotpath/compare.mjs";
 import { formatAnalysis } from "./analyze.mjs";
 import { average } from "./profile.mjs";
 import { confirmedRegression, flaggedMeasures, medianInterval } from "./stats.mjs";
 import { instructionVerdict, summarizeRows, verdict } from "./stats.mjs";
+
+const { values, positionals } = parseArgs({
+  allowPositionals: true,
+  options: {
+    all: { type: "boolean" },
     pages: { type: "boolean" },
     quick: { type: "boolean" },
     profile: { type: "boolean" },
@@ -19,12 +30,18 @@ import { instructionVerdict, summarizeRows, verdict } from "./stats.mjs";
     "exact-mem": { type: "boolean" },
     local: { type: "boolean" },
     against: { type: "string", default: "v8" },
+    "save-baseline": { type: "boolean" },
+    json: { type: "string" },
     analyze: { type: "boolean" },
+    bazel: { type: "string", multiple: true, default: [] },
+  },
+});
 const here = import.meta.dirname;
 const root = resolve(here, "../../..");
 const extraFlags = (process.env.WIND_BENCH_FLAGS ?? "").split(" ").filter(Boolean);
 const bazelFlags = ["--config=bazelflare", ...extraFlags, ...values.bazel];
 const execFileAsync = promisify(execFile);
+
 function bazel(command, args) {
   const options = { cwd: root, stdio: ["ignore", "inherit", "inherit"] };
   return spawnSync("bazel", [command, ...bazelFlags, ...args], options).status;
@@ -43,6 +60,8 @@ function localDriver() {
   const found = files.find((path) => path.endsWith("JetStreamDriver.js"));
   if (!found) throw new Error("JetStreamDriver.js not found under " + external);
   return join(external, found);
+}
+
 async function runLocal(list, runInvocation) {
   console.log("[local mode — use Bazelflare for authoritative x86_64 numbers]");
   const driver = localDriver();
@@ -77,6 +96,8 @@ async function runLocal(list, runInvocation) {
 
 function collectBazel(list, runInvocation) {
   bazel("test", [
+    "--keep_going",
+    "--nocache_test_results",
     "--test_summary=none",
     ...(values["exact-mem"] ? ["--test_env=WIND_MEMPROF_INTERVAL=1"] : []),
     `--test_arg=${mode}`,
@@ -93,7 +114,10 @@ function collectBazel(list, runInvocation) {
     const line = text.split("\n").find((entry) => entry.startsWith(prefix));
     if (line) results.set(name, JSON.parse(line.slice(prefix.length)));
     else console.log(`FAILED ${name}: ${text.match(/^Error: .*/m)?.[0].slice(0, 300) ?? log}`);
+  }
   return results;
+}
+
 async function collect(list, runInvocation) {
   if (!list.length) return new Map();
   if (values.local) return runLocal(list, runInvocation);
@@ -115,6 +139,7 @@ function instructionStats(pairs) {
   const medianPct = 100 * (measure.ratio - 1);
   return { ...measure, verdict: instructionVerdict(measure.interval, medianPct) };
 }
+
 function timingRow(name, result) {
   if (!result) return { name, cpu: null, instructions: null, pairCount: 0 };
   const row = {
@@ -123,10 +148,12 @@ function timingRow(name, result) {
     cpu: measureStats(result.cpuMs),
     wallInterval: medianInterval(result.wallMs.map(change)),
     instructions: null,
+  };
   if (Array.isArray(result.instructions) && result.instructions.length === result.cpuMs.length) {
     row.instructions = instructionStats(result.instructions);
   } else if (result.instructionsReason) {
     row.instructionsReason = result.instructionsReason;
+  }
   return row;
 }
 
@@ -163,6 +190,8 @@ function metrics(row) {
 
 function flag(row) {
   return flaggedMeasures(verdicts(row)).join(" + ") || "none";
+}
+
 function summarizeMeasure(rows, key) {
   const measured = rows.filter((row) => row[key]);
   const summary = summarizeRows(measured.map((row) => ({ name: row.name, ...row[key] })));
@@ -200,8 +229,11 @@ function printTiming(rows, secondRows, againstSelf) {
     const regressed = groups.notConfirmed.map(([row]) => row.name);
     const improved = groups.improved.map((row) => row.name);
     const names = (list) => (list.length ? ` (${list.join(", ")})` : "");
+    console.log(
       `A/A: ${regressed.length} of ${rows.length} rows wrongly called regressed` +
         `${names(regressed)}, ${improved.length} wrongly called improved${names(improved)}`,
+    );
+  }
   const passPair = (title, entries, skipped) => {
     if (!entries.length) return;
     console.log(`\n${title}`);
@@ -321,10 +353,12 @@ if (timing && !values.quick) {
       if (result) secondRows.set(name, timingRow(name, result));
     }
   }
+}
 const firstList = selected.map((name) => firstResults.get(name)).filter(Boolean);
 const second = [...secondResults.values()];
 if (values.json) writeFileSync(values.json, JSON.stringify({ first: firstList, second }));
 if (!firstList.length && !(timing && !values.quick)) process.exit(1);
+
 const mib = (bytes) => (bytes / 1048576).toFixed(1);
 function table(title, summaries, key, rows) {
   console.log(`\n${title}`);
@@ -388,4 +422,5 @@ if (values.analyze) {
   const baseline = existsSync(baselinePath) ? readFileSync(baselinePath) : null;
   const profileResults = values.profile || values.memory ? firstList : null;
   console.log(formatAnalysis({ current, baseline, profileResults }));
+}
 if (!(timing && !values.quick) && firstList.length < selected.length) process.exitCode = 1;
