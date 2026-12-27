@@ -194,9 +194,9 @@ fn walk_shorthand_prop<S: AstScan>(
     s: &mut S,
     name: Atom,
     init: ExprId,
-    ctx: &mut S::Ctx,
+    ctx: S::Ctx,
     pass: PatPass,
-) -> Result<(), CompileError> {
+) -> Result<(), JsError> {
     if pass == PatPass::Declares {
         s.declare_ident(name, ctx);
         return Ok(());
