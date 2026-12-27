@@ -9,7 +9,7 @@ use rustc_hash::FxHashMap;
 use wave_dom::Document;
 use wave_text::bidi_segment::{BreakOpportunity, WhiteSpaceMode};
 use wave_text::fonts::{FontId, FontRegistry};
-use wave_text::shape::{ShapeContext, ShapeFeatures, ShapeRunOptions, ShapeRunParams, Shaper};
+use wave_text::shape::{ShapeContext, ShapeFeatures, ShapeRunOptions, ShapeRunParams};
 use wave_text::TextContext;
 
 use super::*;
@@ -31,7 +31,6 @@ pub(crate) struct Lines {
 }
 
 use crate::style_extract::{LineBreakStrictnessMode, WordBreak};
-mod ascii;
 mod quick_rtl;
 
 const SLOT_BYTES: usize = 16;
@@ -72,8 +71,6 @@ const _: () = assert!(std::mem::size_of::<Slot>() <= SLOT_BYTES);
 pub(crate) struct WordWidths {
     slots: Vec<Slot>,
     len: usize,
-    /// ASCII advance tables, invalidated by the font generation.
-    ascii: ascii::AsciiLuts,
 }
 
 impl WordWidths {
@@ -1359,54 +1356,14 @@ fn measure_segment_miss(
         },
     };
     let features = &qs.features;
-    if let Some((width, trailing, _, _, _)) = quick.table.ascii.measure(
-        &mut text.shaper,
-        &params,
+    let (width, trailing) = text.shaper.measure_run_advance_bypass(
+        params,
+        context,
         features,
         trim,
-        context,
         false,
         &mut quick.shaped,
-    ) {
-        store_measured(quick, key, width, trailing);
-        return Some((width, trailing));
-    }
-    // The width table keeps this measurement, so leave the word out of the glyph cache.
-    // A leading neutral space makes the joined context text hold whitespace, which the
-    // shaper refuses to cache, and leaves the segment's own glyphs unchanged.
-    let context = match neutral_space(&mut text.shaper, &params, context, features, segment) {
-        Some(before) => ShapeContext {
-            before,
-            after: context.after,
-        },
-        None => context,
-    };
-    let glyph_mark = quick.shaped.glyphs.len();
-    let run_mark = quick.shaped.runs.len();
-    text.shaper
-        .shape_run_in_context_with_features(params, context, features, &mut quick.shaped);
-    let Some(runs) = quick.shaped.runs.get(run_mark..) else {
-        return None;
-    };
-    let Some(glyphs) = quick.shaped.glyphs.get(glyph_mark..) else {
-        return None;
-    };
-    let width: f32 = runs.iter().map(|run| run.advance).sum();
-    let len = segment.len();
-    let trailing = if trim < len {
-        glyphs
-            .iter()
-            .filter(|glyph| {
-                let cluster = glyph.cluster as usize;
-                cluster >= trim && cluster < len
-            })
-            .map(|glyph| glyph.x_advance)
-            .sum()
-    } else {
-        0.0
-    };
-    quick.shaped.glyphs.truncate(glyph_mark);
-    quick.shaped.runs.truncate(run_mark);
+    );
     store_measured(quick, key, width, trailing);
     Some((width, trailing))
 }
@@ -1419,26 +1376,6 @@ fn store_measured(quick: &mut Quick, key: u64, width: f32, trailing: f32) {
         width,
         trailing,
     });
-}
-
-/// A single whitespace character that shapes apart from the first character of `text`.
-/// Used as leading context so the shaper does not cache the measured segment.
-fn neutral_space(
-    shaper: &mut Shaper,
-    params: &ShapeRunParams<'_>,
-    context: ShapeContext<'_>,
-    features: &ShapeFeatures,
-    text: &str,
-) -> Option<&'static str> {
-    if !context.before.is_empty() || features != &ShapeFeatures::default() {
-        return None;
-    }
-    let first_len = text.chars().next()?.len_utf8();
-    let first = text.get(..first_len)?;
-    const SPACES: [&str; 5] = [" ", "\t", "\u{00A0}", "\u{2003}", "\u{3000}"];
-    SPACES
-        .into_iter()
-        .find(|space| !shaper.graphemes_interact(*params, space, first))
 }
 
 /// Arguments of `measure_segment` that the CJK handler passes from another module.

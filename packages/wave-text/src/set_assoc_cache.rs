@@ -16,25 +16,22 @@ struct CacheSet<V> {
     tags: [u8; WAYS],
     keys: [u64; WAYS],
     plru: u8,
-    vals: [Option<V>; WAYS],
+    vals: [V; WAYS],
 }
 
-impl<V> CacheSet<V> {
+impl<V: Copy + Default> CacheSet<V> {
     fn new() -> Self {
         Self {
             tags: [0; WAYS],
             keys: [0; WAYS],
             plru: 0,
-            vals: std::array::from_fn(|_| None),
+            vals: [V::default(); WAYS],
         }
     }
 
     fn clear(&mut self) {
         self.tags = [0; WAYS];
         self.plru = 0;
-        for val in &mut self.vals {
-            *val = None;
-        }
     }
 }
 
@@ -46,7 +43,7 @@ pub(crate) struct SetAssocCache<V> {
     max_entries: usize,
 }
 
-impl<V: Copy> SetAssocCache<V> {
+impl<V: Copy + Default> SetAssocCache<V> {
     pub(crate) fn new(max_entries: usize) -> Self {
         let num_sets = if max_entries == 0 {
             0
@@ -83,9 +80,7 @@ impl<V: Copy> SetAssocCache<V> {
             if set.keys[way] != key {
                 continue;
             }
-            let Some(value) = set.vals[way] else {
-                continue;
-            };
+            let value = set.vals[way];
             if !eq(&value) {
                 continue;
             }
@@ -114,7 +109,7 @@ impl<V: Copy> SetAssocCache<V> {
             if set.keys[way] == key {
                 set.keys[way] = key;
                 set.tags[way] = fp;
-                set.vals[way] = Some(value);
+                set.vals[way] = value;
                 touch(&mut set.plru, way);
                 return;
             }
@@ -123,7 +118,7 @@ impl<V: Copy> SetAssocCache<V> {
             let way = victim_way(set);
             set.keys[way] = key;
             set.tags[way] = fp;
-            set.vals[way] = Some(value);
+            set.vals[way] = value;
             touch(&mut set.plru, way);
             return;
         }
@@ -138,7 +133,7 @@ impl<V: Copy> SetAssocCache<V> {
         };
         set.keys[way] = key;
         set.tags[way] = fp;
-        set.vals[way] = Some(value);
+        set.vals[way] = value;
         touch(&mut set.plru, way);
         self.len = self.len.saturating_add(1);
     }
@@ -167,7 +162,6 @@ impl<V: Copy> SetAssocCache<V> {
             }
             let way = victim_way(set);
             set.tags[way] = 0;
-            set.vals[way] = None;
             self.len = self.len.saturating_sub(1);
             return;
         }

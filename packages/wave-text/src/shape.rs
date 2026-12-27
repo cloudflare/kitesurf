@@ -28,8 +28,6 @@ pub const DEFAULT_MAX_CACHE_ENTRIES: usize = 8192;
 const PLAN_CACHE_MAX_ENTRIES: usize = 64;
 const ASCII_TABLE_CACHE_MAX: usize = 16;
 const CACHEABLE_WORD_MAX_BYTES: usize = 64;
-const ADVANCE_CACHE_MAX_ENTRIES: usize = 32_768;
-const ADVANCE_CACHE_WORD_BUF_MAX_BYTES: usize = 512 * 1024;
 const PAIR_CACHE_MAX_ENTRIES: usize = 2048;
 const FLAG_UNSAFE_TO_BREAK: u8 = 0x01;
 const FALLBACK_ADVANCE_RATIO: f32 = 0.6;
@@ -282,7 +280,7 @@ struct PairKey {
     flags: u8,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 struct WordShapeEntry {
     variation_key: u64,
     word_start: u32,
@@ -608,129 +606,6 @@ impl WordShapeCache {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct WordAdvanceEntry {
-    variation_key: u64,
-    word_start: u32,
-    font_id: u32,
-    font_generation: u32,
-    unit_advance: f32,
-    unit_trailing: f32,
-    /// Word length in bits 0..8, flags in bits 8..16, trim length in bits 16..32.
-    packed: u32,
-}
-const _: () = assert!(size_of::<WordAdvanceEntry>() <= 32);
-
-impl WordAdvanceEntry {
-    #[inline]
-    fn word_len(self) -> usize {
-        (self.packed & 0xff) as usize
-    }
-
-    #[inline]
-    fn flags(self) -> u8 {
-        ((self.packed >> 8) & 0xff) as u8
-    }
-
-    #[inline]
-    fn trim_len(self) -> usize {
-        (self.packed >> 16) as usize
-    }
-}
-
-#[derive(Debug)]
-struct WordAdvanceCache {
-    entries: SetAssocCache<WordAdvanceEntry>,
-    word_buf: String,
-    hits: u64,
-    misses: u64,
-}
-
-impl WordAdvanceCache {
-    fn new() -> Self {
-        Self {
-            entries: SetAssocCache::new(ADVANCE_CACHE_MAX_ENTRIES),
-            word_buf: String::new(),
-            hits: 0,
-            misses: 0,
-        }
-    }
-
-    #[inline]
-    fn lookup(
-        &mut self,
-        key: WordShapeKey,
-        params: &ShapeRunParams<'_>,
-        trim_local_offset: usize,
-        variation: u64,
-    ) -> Option<(f32, f32)> {
-        let flags = word_shape_flags(params);
-        let word_buf = &self.word_buf;
-        let text = params.text;
-        let entry = self.entries.get(key, |entry| {
-            let start = entry.word_start as usize;
-            let end = start + entry.word_len();
-            entry.font_id == params.font_id
-                && entry.font_generation == params.font_generation
-                && entry.flags() == flags
-                && entry.variation_key == variation
-                && word_buf.as_bytes().get(start..end) == Some(text.as_bytes())
-        })?;
-        if trim_local_offset >= params.text.len() {
-            return Some((entry.unit_advance, 0.0));
-        }
-        if trim_local_offset == entry.trim_len() {
-            return Some((entry.unit_advance, entry.unit_trailing));
-        }
-        None
-    }
-
-    fn insert(
-        &mut self,
-        key: WordShapeKey,
-        params: &ShapeRunParams<'_>,
-        trim_local_offset: usize,
-        unit_advance: f32,
-        unit_trailing: f32,
-        variation: u64,
-    ) {
-        let word = params.text;
-        let Ok(word_len) = u8::try_from(word.len()) else {
-            return;
-        };
-        let trim_len = u16::try_from(trim_local_offset).unwrap_or(u16::MAX);
-        if self.word_buf.len() + word.len() > ADVANCE_CACHE_WORD_BUF_MAX_BYTES {
-            self.clear();
-        }
-        let word_start = u32::try_from(self.word_buf.len()).unwrap_or(u32::MAX);
-        self.word_buf.push_str(word);
-        let flags = word_shape_flags(params);
-        let packed = u32::from(word_len) | (u32::from(flags) << 8) | (u32::from(trim_len) << 16);
-        let entry = WordAdvanceEntry {
-            variation_key: variation,
-            word_start,
-            font_id: params.font_id,
-            font_generation: params.font_generation,
-            unit_advance,
-            unit_trailing,
-            packed,
-        };
-        self.entries.insert(key, entry);
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.word_buf = String::new();
-    }
-
-    /// Give back the room that nothing uses, keeping the cached entries.
-    fn release_spare(&mut self) {
-        if self.word_buf.capacity() > self.word_buf.len() * 2 {
-            self.word_buf.shrink_to_fit();
-        }
-    }
-}
-
 struct BaseFontEntry {
     font: Option<Font>,
     has_wght: bool,
@@ -740,7 +615,6 @@ struct BaseFontEntry {
 /// Stateful text shaper with a bounded global word-shape cache.
 pub struct Shaper {
     cache: WordShapeCache,
-    advance_cache: WordAdvanceCache,
     buffer: Buffer,
     base_font_cache: FxHashMap<(u32, u32, u32), BaseFontEntry>,
     /// Variation axes of the last base font asked for, with the key they belong to.
@@ -784,7 +658,6 @@ impl Shaper {
     pub fn with_cache_cap(max_entries: usize) -> Self {
         Self {
             cache: WordShapeCache::new(max_entries),
-            advance_cache: WordAdvanceCache::new(),
             buffer: Buffer::new(),
             base_font_cache: FxHashMap::default(),
             base_axes: None,
@@ -805,7 +678,6 @@ impl Shaper {
     /// Give back the memory that the caches and shaping buffer do not use. Call it after a layout.
     pub fn release_spare(&mut self) {
         self.cache.release_spare();
-        self.advance_cache.release_spare();
         self.buffer = Buffer::new();
         self.context_text = String::new();
     }
@@ -867,6 +739,26 @@ impl Shaper {
         features: &ShapeFeatures,
         out: &mut ShapedBuffer,
     ) {
+        self.shape_run_plain_inner(params, features, out, true);
+    }
+
+    /// Shape one run without reading or writing the word-shape cache.
+    fn shape_run_plain_uncached(
+        &mut self,
+        params: ShapeRunParams<'_>,
+        features: &ShapeFeatures,
+        out: &mut ShapedBuffer,
+    ) {
+        self.shape_run_plain_inner(params, features, out, false);
+    }
+
+    fn shape_run_plain_inner(
+        &mut self,
+        params: ShapeRunParams<'_>,
+        features: &ShapeFeatures,
+        out: &mut ShapedBuffer,
+        use_cache: bool,
+    ) {
         let Ok(glyph_start) = u32::try_from(out.glyphs.len()) else {
             return;
         };
@@ -874,7 +766,11 @@ impl Shaper {
             out.runs.push(build_run(params, glyph_start, advance, out));
             return;
         }
-        let cache_entry = self.cache_entry_params(&params, features, false);
+        let cache_entry = if use_cache {
+            self.cache_entry_params(&params, features, false)
+        } else {
+            None
+        };
         if let Some((key, variation)) = cache_entry {
             if let Some(entry) = self.cache.lookup(key, &params, variation) {
                 let advance = self.cache.append_cached(entry, out, params);
@@ -930,12 +826,14 @@ impl Shaper {
         trim_local_offset: usize,
         known_single_word: bool,
         scratch: &mut ShapedBuffer,
+        bypass: bool,
     ) -> Option<(f32, f32)> {
         let mut sink = MeasureCapsSink {
             scratch,
             known_single_word,
             total: 0.0,
             trailing: 0.0,
+            bypass,
         };
         run_caps_segments(self, params, features, trim_local_offset, &mut sink)
     }
@@ -1163,8 +1061,8 @@ impl Shaper {
         measured
     }
 
-    /// Measure through the advance cache, filling the glyph cache on a miss: the layout pass
-    /// that follows a measurement needs the same glyphs, so the run is shaped only once.
+    /// Measure through the word cache, filling it on a miss: the layout pass that follows
+    /// a measurement needs the same glyphs, so the run is shaped only once.
     fn measure_joined(
         &mut self,
         params: ShapeRunParams<'_>,
@@ -1181,12 +1079,14 @@ impl Shaper {
         };
         let cache_entry = self.context_cache_entry(&joined_params, context, features);
         if let Some((key, variation)) = cache_entry {
-            if let Some((advance, trailing)) =
-                self.advance_cache
-                    .lookup(key, &joined_params, trim, variation)
-            {
-                self.advance_cache.hits = self.advance_cache.hits.saturating_add(1);
-                return (advance * scale, trailing * scale);
+            if let Some(entry) = self.cache.lookup(key, &joined_params, variation) {
+                self.cache.hits = self.cache.hits.saturating_add(1);
+                let unit_trailing = if trim >= params.text.len() {
+                    0.0
+                } else {
+                    self.cache.trailing_advance(entry, trim, params.is_vertical)
+                };
+                return (entry.advance * scale, unit_trailing * scale);
             }
         }
         let mark = scratch.glyphs.len();
@@ -1202,23 +1102,129 @@ impl Shaper {
         );
         scratch.glyphs.truncate(mark);
         scratch.runs.truncate(run_mark);
-        let shaped = cache_entry.and_then(|(key, variation)| {
-            let entry = self.cache.lookup(key, &joined_params, variation)?;
-            Some((key, variation, entry))
-        });
-        let Some((key, variation, entry)) = shaped else {
-            return (advance, trailing);
+        (advance, trailing)
+    }
+
+    /// Measure a run for a caller with its own width cache, touching no word-shape cache.
+    /// ASCII runs use the OpenType-proven ASCII table; other runs shape between context.
+    pub fn measure_run_advance_bypass(
+        &mut self,
+        params: ShapeRunParams<'_>,
+        context: ShapeContext<'_>,
+        features: &ShapeFeatures,
+        trim_local_offset: usize,
+        known_single_word: bool,
+        scratch: &mut ShapedBuffer,
+    ) -> (f32, f32) {
+        let resolved = self.resolve_caps_features(&params, features);
+        let features = resolved.as_ref().unwrap_or(features);
+        if features.caps != CapsMode::Normal
+            && self.caps_synthesis_targets_for(&params, features).is_some()
+        {
+            return self.measure_bypass_split(
+                params,
+                features,
+                trim_local_offset,
+                known_single_word,
+                scratch,
+            );
+        }
+        if context.is_empty() || params.text.is_empty() || !has_font_data(&params) {
+            return self.measure_bypass_split(
+                params,
+                features,
+                trim_local_offset,
+                known_single_word,
+                scratch,
+            );
+        }
+        let joined = self.join_context(params.text, context);
+        let trim = trim_local_offset.min(params.text.len());
+        let measured =
+            self.measure_joined_bypass(params, context, &joined, trim, features, scratch);
+        self.context_text = joined;
+        measured
+    }
+
+    fn measure_bypass_split(
+        &mut self,
+        params: ShapeRunParams<'_>,
+        features: &ShapeFeatures,
+        trim_local_offset: usize,
+        known_single_word: bool,
+        scratch: &mut ShapedBuffer,
+    ) -> (f32, f32) {
+        if features.caps != CapsMode::Normal {
+            if let Some(measured) = self.measure_synthetic_caps(
+                params,
+                features,
+                trim_local_offset,
+                known_single_word,
+                scratch,
+                true,
+            ) {
+                return measured;
+            }
+        }
+        self.measure_bypass_plain(
+            params,
+            features,
+            trim_local_offset,
+            known_single_word,
+            scratch,
+        )
+    }
+
+    fn measure_bypass_plain(
+        &mut self,
+        params: ShapeRunParams<'_>,
+        features: &ShapeFeatures,
+        trim_local_offset: usize,
+        known_single_word: bool,
+        scratch: &mut ShapedBuffer,
+    ) -> (f32, f32) {
+        if !has_font_data(&params) {
+            return measure_fallback_advance(&params, trim_local_offset);
+        }
+        if let Some(measured) =
+            self.measure_ascii_direct(&params, features, trim_local_offset, known_single_word)
+        {
+            return measured;
+        }
+        self.measure_uncached_advance(params, features, trim_local_offset, scratch)
+    }
+
+    fn measure_joined_bypass(
+        &mut self,
+        params: ShapeRunParams<'_>,
+        context: ShapeContext<'_>,
+        joined: &str,
+        trim: usize,
+        features: &ShapeFeatures,
+        scratch: &mut ShapedBuffer,
+    ) -> (f32, f32) {
+        let joined_params = ShapeRunParams {
+            text: joined,
+            ..params
         };
-        let unit_trailing = self.cache.trailing_advance(entry, trim, params.is_vertical);
-        self.advance_cache.insert(
-            key,
+        let mark = scratch.glyphs.len();
+        self.shape_unit_glyphs_in_context(
             &joined_params,
-            trim,
-            entry.advance,
-            unit_trailing,
-            variation,
+            context.before.len(),
+            &params,
+            features,
+            scratch,
         );
-        (entry.advance * scale, unit_trailing * scale)
+        let advance = scale_glyphs(&mut scratch.glyphs[mark..], params);
+        let trailing = trailing_unit_advance(
+            &scratch.glyphs[mark..],
+            params.source_offset,
+            trim,
+            params.text.len(),
+            params.is_vertical,
+        );
+        scratch.glyphs.truncate(mark);
+        (advance, trailing)
     }
 
     /// Measure the advance of a visible hyphen shaped with `params`.
@@ -1348,6 +1354,7 @@ impl Shaper {
                 trim_local_offset,
                 known_single_word,
                 scratch,
+                false,
             ) {
                 return measured;
             }
@@ -1381,14 +1388,6 @@ impl Shaper {
         else {
             return self.measure_uncached_advance(params, features, trim_local_offset, scratch);
         };
-        if let Some((unit_advance, unit_trailing)) =
-            self.advance_cache
-                .lookup(key, &params, trim_local_offset, variation)
-        {
-            self.advance_cache.hits = self.advance_cache.hits.saturating_add(1);
-            let scale = params.font_size_px;
-            return (unit_advance * scale, unit_trailing * scale);
-        }
         if let Some(entry) = self.cache.lookup(key, &params, variation) {
             self.cache.hits = self.cache.hits.saturating_add(1);
             let unit_trailing = if trim_local_offset >= params.text.len() {
@@ -1397,18 +1396,10 @@ impl Shaper {
                 self.cache
                     .trailing_advance(entry, trim_local_offset, params.is_vertical)
             };
-            self.advance_cache.insert(
-                key,
-                &params,
-                trim_local_offset,
-                entry.advance,
-                unit_trailing,
-                variation,
-            );
             let scale = params.font_size_px;
             return (entry.advance * scale, unit_trailing * scale);
         }
-        self.advance_cache.misses = self.advance_cache.misses.saturating_add(1);
+        self.cache.misses = self.cache.misses.saturating_add(1);
         let mark = scratch.glyphs.len();
         let run_mark = scratch.runs.len();
         let unit_advance = self.shape_unit_glyphs(&params, features, scratch);
@@ -1419,16 +1410,11 @@ impl Shaper {
             params.text.len(),
             params.is_vertical,
         );
+        let added = scratch.glyphs.get(mark..).unwrap_or(&[]);
+        self.cache
+            .insert(key, &params, added, unit_advance, variation);
         scratch.glyphs.truncate(mark);
         scratch.runs.truncate(run_mark);
-        self.advance_cache.insert(
-            key,
-            &params,
-            trim_local_offset,
-            unit_advance,
-            unit_trailing,
-            variation,
-        );
         let scale = params.font_size_px;
         (unit_advance * scale, unit_trailing * scale)
     }
@@ -1442,7 +1428,7 @@ impl Shaper {
     ) -> (f32, f32) {
         let mark = scratch.glyphs.len();
         let run_mark = scratch.runs.len();
-        self.shape_run_with_features(params, features, scratch);
+        self.shape_run_plain_uncached(params, features, scratch);
         let advance: f32 = scratch.runs[run_mark..].iter().map(|r| r.advance).sum();
         let trailing = if trim_local_offset >= params.text.len() {
             0.0
@@ -1464,7 +1450,6 @@ impl Shaper {
     /// Release cached word shapes and shaping scratch allocations.
     pub fn release_scratch(&mut self) {
         self.cache.clear();
-        self.advance_cache.clear();
         self.plan_cache.clear();
         self.font_cache.clear();
         self.last_font = None;
@@ -1479,18 +1464,15 @@ impl Shaper {
 
     /// Return the number of cached word shapes.
     pub fn cache_len(&self) -> usize {
-        self.cache.entries.len() + self.advance_cache.entries.len()
+        self.cache.entries.len()
     }
     /// Return the number of word-shape cache hits and ASCII fast-path hits.
     pub fn cache_hits(&self) -> u64 {
-        self.cache
-            .hits
-            .saturating_add(self.advance_cache.hits)
-            .saturating_add(self.ascii_hits)
+        self.cache.hits.saturating_add(self.ascii_hits)
     }
     /// Return the number of word-shape cache misses.
     pub fn cache_misses(&self) -> u64 {
-        self.cache.misses.saturating_add(self.advance_cache.misses)
+        self.cache.misses
     }
     /// Return the number of runs shaped or measured between neighbouring text.
     pub fn context_runs(&self) -> u64 {
@@ -2385,6 +2367,34 @@ struct MeasureCapsSink<'a> {
     known_single_word: bool,
     total: f32,
     trailing: f32,
+    bypass: bool,
+}
+
+impl MeasureCapsSink<'_> {
+    fn measure(
+        &mut self,
+        shaper: &mut Shaper,
+        params: ShapeRunParams<'_>,
+        features: &ShapeFeatures,
+        trim: usize,
+    ) -> (f32, f32) {
+        if self.bypass {
+            return shaper.measure_bypass_plain(
+                params,
+                features,
+                trim,
+                self.known_single_word,
+                &mut *self.scratch,
+            );
+        }
+        shaper.measure_run_advance_split_plain(
+            params,
+            features,
+            trim,
+            self.known_single_word,
+            &mut *self.scratch,
+        )
+    }
 }
 
 impl CapsSegmentSink for MeasureCapsSink<'_> {
@@ -2399,13 +2409,7 @@ impl CapsSegmentSink for MeasureCapsSink<'_> {
         trim: usize,
     ) {
         let mapped_trim = map_original_to_transformed(map, trim, params.text.len());
-        let (total, trailing) = shaper.measure_run_advance_split_plain(
-            params,
-            features,
-            mapped_trim,
-            self.known_single_word,
-            &mut *self.scratch,
-        );
+        let (total, trailing) = self.measure(shaper, params, features, mapped_trim);
         self.total += total;
         self.trailing += trailing;
     }
@@ -2417,13 +2421,7 @@ impl CapsSegmentSink for MeasureCapsSink<'_> {
         features: &ShapeFeatures,
         trim: usize,
     ) {
-        let (total, trailing) = shaper.measure_run_advance_split_plain(
-            params,
-            features,
-            trim,
-            self.known_single_word,
-            &mut *self.scratch,
-        );
+        let (total, trailing) = self.measure(shaper, params, features, trim);
         self.total += total;
         self.trailing += trailing;
     }
@@ -3281,8 +3279,7 @@ mod tests {
         p.font_size_px = 16.0;
         let mut scratch = ShapedBuffer::default();
         let first = shaper.measure_run_advance(p, 5, &mut scratch);
-        assert_eq!(shaper.cache.entries.len(), 0);
-        assert_eq!(shaper.advance_cache.entries.len(), 1);
+        assert_eq!(shaper.cache.entries.len(), 1);
         assert_eq!((shaper.cache_hits(), shaper.cache_misses()), (0, 1));
         let second = shaper.measure_run_advance(p, 5, &mut scratch);
         assert_eq!(first, second);
@@ -3312,7 +3309,6 @@ mod tests {
         assert_eq!(shaper.cache.entries.len(), 1);
         shaper.release_scratch();
         assert_eq!(shaper.cache_len(), 0);
-        assert_eq!(shaper.advance_cache.entries.len(), 0);
     }
 
     #[test]
@@ -3380,20 +3376,6 @@ mod tests {
         for &variant in &variants {
             let variation = shaper.variation_key(&variant);
             assert!(shaper.cache.lookup(base_key, &variant, variation).is_none());
-        }
-        shaper
-            .advance_cache
-            .insert(base_key, &base, 0, 1.0, 0.5, base_variation);
-        assert!(shaper
-            .advance_cache
-            .lookup(base_key, &base, 0, base_variation)
-            .is_some());
-        for &variant in &variants {
-            let variation = shaper.variation_key(&variant);
-            assert!(shaper
-                .advance_cache
-                .lookup(base_key, &variant, 0, variation)
-                .is_none());
         }
     }
 

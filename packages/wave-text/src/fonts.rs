@@ -22,6 +22,8 @@ use skrifa::raw::{ReadError, TableProvider};
 use skrifa::string::StringId;
 use skrifa::{FontRef, GlyphId, MetadataProvider, Tag};
 
+use smallvec::SmallVec;
+
 use self::face_memo::{resolved_key, FaceQuery, SharedMemo};
 use crate::ascii_shape::{ASCII_COUNT, ASCII_MAX, ASCII_MIN};
 
@@ -39,6 +41,7 @@ const GENERIC_COUNT: usize = 7;
 const MAX_FONT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_TOTAL_FONT_BYTES: usize = 32 * 1024 * 1024;
 const SYNTHETIC_BOLD_THRESHOLD: f32 = 600.0;
+const LANGUAGE_TAG_BUF_BYTES: usize = 64;
 
 /// Identifier of a registered font face.
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -192,7 +195,7 @@ struct FaceTables {
     em_ascender: i16,
     em_descender: i16,
     unit_metrics: FontMetrics,
-    ascii_advances: OnceLock<[f32; ASCII_COUNT]>,
+    ascii_advances: OnceLock<Box<[f32; ASCII_COUNT]>>,
 }
 
 impl FaceTables {
@@ -225,7 +228,7 @@ impl FaceTables {
         };
         let advances = self
             .ascii_advances
-            .get_or_init(|| ascii_advances_for(blob, face_index));
+            .get_or_init(|| Box::new(ascii_advances_for(blob, face_index)));
         let advance = advances[usize::from(byte - ASCII_MIN)];
         (advance > 0.0).then_some(advance)
     }
@@ -364,6 +367,24 @@ pub struct FontRegistry {
     active_count: usize,
     generation: u32,
     memo: SharedMemo,
+}
+
+/// Normalize a BCP-47 tag into the stack buffer; None when it does not fit.
+fn normalized_language<'a>(
+    language: &str,
+    buf: &'a mut [u8; LANGUAGE_TAG_BUF_BYTES],
+) -> Option<&'a str> {
+    if language.len() > buf.len() {
+        return None;
+    }
+    for (slot, byte) in buf.iter_mut().zip(language.bytes()) {
+        *slot = if byte == b'_' {
+            b'-'
+        } else {
+            byte.to_ascii_lowercase()
+        };
+    }
+    std::str::from_utf8(&buf[..language.len()]).ok()
 }
 
 impl FontRegistry {
@@ -925,32 +946,11 @@ impl FontRegistry {
         ch: Option<char>,
         options: FontResolveOptions<'_>,
     ) -> Option<ResolvedFont> {
-        let count = self.len();
-        if count == 0 {
-            return None;
-        }
-        if count == 1 {
-            return self.single_font_resolved(weight, style, ch);
-        }
-        let mut selected = None;
-        if options.emoji_presentation == Some(true) {
-            if let Some(name) = self.generic_families[GenericFamily::Emoji as usize].as_deref() {
-                selected = self.best_in_family(name, weight, style, stretch, ch);
-            }
-        }
-        if selected.is_none() {
-            selected = families
-                .iter()
-                .find_map(|family| self.best_in_family(family, weight, style, stretch, ch));
-        }
-        if selected.is_none() {
-            if let Some(name) = self.generic_families[generic as usize].as_deref() {
-                selected = self.best_in_family(name, weight, style, stretch, ch);
-            }
-        }
-        selected = selected.or_else(|| self.implicit_fallback(ch, weight, style, stretch, options));
-        let id = selected.or_else(|| self.best_across_registered(weight, style, stretch, ch))?;
-        self.resolved_from_id(id, weight, style)
+        let mut ordered: SmallVec<[FontFamilyRef<'_>; 8]> =
+            SmallVec::with_capacity(families.len() + 1);
+        ordered.extend(families.iter().map(|family| FontFamilyRef::Named(*family)));
+        ordered.push(FontFamilyRef::Generic(generic));
+        self.resolve_core(&ordered, weight, style, stretch, ch, options)
     }
 
     /// Resolve an ordered CSS family list mixing named families and generic families.
@@ -974,6 +974,19 @@ impl FontRegistry {
 
     /// Resolve an ordered family list with language and emoji-presentation context.
     pub fn resolve_ordered_detailed_with_options(
+        &self,
+        families: &[FontFamilyRef<'_>],
+        weight: f32,
+        style: FontStyle,
+        stretch: f32,
+        ch: Option<char>,
+        options: FontResolveOptions<'_>,
+    ) -> Option<ResolvedFont> {
+        self.resolve_core(families, weight, style, stretch, ch, options)
+    }
+
+    /// Shared family resolution with memoized results for every public entry point.
+    fn resolve_core(
         &self,
         families: &[FontFamilyRef<'_>],
         weight: f32,
@@ -1226,7 +1239,16 @@ impl FontRegistry {
         let (Some(ch), Some(language)) = (ch, language) else {
             return &[];
         };
-        let language = language.trim().to_ascii_lowercase().replace('_', "-");
+        let trimmed = language.trim();
+        let mut buf = [0u8; LANGUAGE_TAG_BUF_BYTES];
+        let owned;
+        let language: &str = match normalized_language(trimmed, &mut buf) {
+            Some(tag) => tag,
+            None => {
+                owned = trimmed.to_ascii_lowercase().replace('_', "-");
+                &owned
+            }
+        };
         if language.is_empty() {
             return &[];
         }
@@ -1237,7 +1259,7 @@ impl FontRegistry {
             if !(script_key.eq_ignore_ascii_case(short) || script_key.eq_ignore_ascii_case(long)) {
                 continue;
             }
-            if language == *lang_key
+            if language == lang_key.as_str()
                 || language
                     .strip_prefix(lang_key.as_str())
                     .is_some_and(|rest| rest.starts_with('-'))
