@@ -5,7 +5,6 @@
 use super::*;
 use crate::limits::StyleLimits;
 use crate::properties::{packed_find_ci, packed_names, packed_values};
-use rustc_hash::FxHashMap;
 use SelectorParseError::*;
 use smallvec::SmallVec;
 use std::borrow::Cow;
@@ -1443,7 +1442,7 @@ fn parse_nth_content(src: &str) -> R<(AnPlusB, Option<&str>)> {
 #[derive(Default)]
 pub(crate) struct NamespaceMap {
     default: Option<NamespaceId>,
-    prefixes: FxHashMap<String, NamespaceId>,
+    prefixes: Vec<(String, NamespaceId)>,
 }
 
 impl NamespaceMap {
@@ -1451,15 +1450,26 @@ impl NamespaceMap {
         let (prefix, url) = split_namespace_decl(prelude);
         let ns = namespace_id_for_url(url);
         match prefix {
-            Some(prefix) => {
-                self.prefixes.insert(prefix.to_owned(), ns);
-            }
+            Some(prefix) => self.declare_prefix(prefix, ns),
             None => self.default = Some(ns),
         }
     }
 
+    fn declare_prefix(&mut self, prefix: &str, ns: NamespaceId) {
+        for entry in &mut self.prefixes {
+            if entry.0 == prefix {
+                entry.1 = ns;
+                return;
+            }
+        }
+        self.prefixes.push((prefix.to_owned(), ns));
+    }
+
     fn resolve_prefix(&self, prefix: &str) -> Option<NamespaceId> {
-        self.prefixes.get(prefix).copied()
+        self.prefixes
+            .iter()
+            .find(|entry| entry.0 == prefix)
+            .map(|entry| entry.1)
     }
 }
 

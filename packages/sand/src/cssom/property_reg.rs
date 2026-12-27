@@ -6,8 +6,6 @@
 
 #![forbid(unsafe_code)]
 
-use rustc_hash::FxHashMap;
-
 use crate::limits::StyleLimits;
 use crate::properties::parse_css_wide;
 use crate::syntax::tokenizer::with_tokens;
@@ -41,7 +39,6 @@ pub struct PropertyRegistration {
 #[derive(Clone, Debug, Default)]
 pub struct PropertyRegistry {
     regs: Vec<PropertyRegistration>,
-    index: FxHashMap<String, usize>,
 }
 
 impl PropertyRegistry {
@@ -61,18 +58,16 @@ impl PropertyRegistry {
     }
 
     pub fn register(&mut self, reg: PropertyRegistration) {
-        if let Some(&slot) = self.index.get(reg.name.as_str()) {
-            self.regs[slot] = reg;
-            return;
+        let slot = self.regs.iter().position(|entry| entry.name == reg.name);
+        match slot {
+            Some(slot) => self.regs[slot] = reg,
+            None => self.regs.push(reg),
         }
-        let slot = self.regs.len();
-        self.index.insert(reg.name.clone(), slot);
-        self.regs.push(reg);
     }
 
     pub fn get(&self, name: &str) -> Option<&PropertyRegistration> {
-        let slot = *self.index.get(name.trim())?;
-        self.regs.get(slot)
+        let name = name.trim();
+        self.regs.iter().find(|entry| entry.name == name)
     }
 
     pub fn is_empty(&self) -> bool {

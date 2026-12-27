@@ -46,6 +46,8 @@ use crate::syntax::parse_declaration_list;
 #[derive(Default)]
 struct RestyleCache {
     index_id: u64,
+    /// Whether rule declarations in the index call sibling-index() or sibling-count().
+    index_sibling_values: bool,
     lazy_decls: Vec<IndexedDecl>,
     lazy_ranges: Vec<(u32, u32)>,
     lazy_custom_names: Vec<TextSpan>,
@@ -112,6 +114,7 @@ impl RestyleCache {
             self.inline_cache.clear();
             self.tag_bucket_cache.clear();
             self.class_bucket_cache.clear();
+            self.index_sibling_values = index_uses_sibling_values(index);
         }
         self.index_id = index.id;
         self.class_buf_a.clear();
@@ -437,6 +440,7 @@ impl MissFlags {
     const SHAREABLE: u8 = 1 << 2;
     const HAS_HINTS: u8 = 1 << 3;
     const HAS_CHILDREN: u8 = 1 << 4;
+    const SIBLING_VALUES: u8 = 1 << 5;
 
     fn new(
         is_document_root: bool,
@@ -444,12 +448,14 @@ impl MissFlags {
         shareable: bool,
         has_hints: bool,
         has_children: bool,
+        sibling_values: bool,
     ) -> Self {
         let bits = u8::from(is_document_root)
             | (u8::from(equiv_shareable) << 1)
             | (u8::from(shareable) << 2)
             | (u8::from(has_hints) << 3)
-            | (u8::from(has_children) << 4);
+            | (u8::from(has_children) << 4)
+            | (u8::from(sibling_values) << 5);
         Self(bits)
     }
 
@@ -464,6 +470,8 @@ struct NodeAttrScan {
     attr_key: Option<u64>,
     has_hints: bool,
     has_cellpadding: bool,
+    /// The inline style calls sibling-index() or sibling-count().
+    has_sibling: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -749,6 +757,10 @@ struct Resolver<'a, D: DomView> {
     has_scopes: bool,
     has_lazy_rules: bool,
     track_ancestor_filter: bool,
+    /// Whether the index's rule declarations call sibling-index() or sibling-count().
+    index_sibling_values: bool,
+    /// A declaration seen in this pass calls sibling-index() or sibling-count().
+    saw_sibling_value: bool,
 }
 
 impl<'a, D: DomView> Resolver<'a, D> {
@@ -850,6 +862,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
             has_scopes: !index.scopes.is_empty(),
             has_lazy_rules: index.has_lazy_rules,
             track_ancestor_filter: index.track_ancestor_filter,
+            index_sibling_values: cache.index_sibling_values,
+            saw_sibling_value: cache.index_sibling_values,
         }
     }
 
@@ -857,6 +871,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let index_id = self.index.id;
         RestyleCache {
             index_id,
+            index_sibling_values: self.index_sibling_values,
             lazy_decls: self.lazy_decls,
             lazy_ranges: self.lazy_ranges,
             lazy_custom_names: self.lazy_custom_names,
@@ -1260,7 +1275,12 @@ impl<'a, D: DomView> Resolver<'a, D> {
         };
         let scoped = is_document_root || node_pushed_scope;
         let has_referenced_id = class_scan.referenced_id;
+        if attr_scan.has_sibling {
+            self.saw_sibling_value = true;
+        }
+        let sibling_values = self.saw_sibling_value;
         let base_shareable = !scoped
+            && !sibling_values
             && !self.index.has_unscoped_nth_or_sib
             && !anc_structural
             && !parent_structural
@@ -1310,6 +1330,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 shareable,
                 attr_scan.has_hints,
                 first_child.is_some(),
+                sibling_values,
             );
             let packed = self.resolve_node_miss(node, styles, &key, filter, flags, known_siblings);
             (StyleId(packed as u32), (packed >> 32) as u32)
@@ -1473,6 +1494,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             key.inline_hash,
             key.parent_flex_grid,
             known_siblings,
+            flags.has(MissFlags::SIBLING_VALUES),
             &mut styles.pool,
         );
         if flags.has(MissFlags::IS_DOCUMENT_ROOT) {
@@ -1954,6 +1976,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         inline_hash: u64,
         parent_flex_grid: bool,
         known_siblings: Option<(u32, u32)>,
+        sibling_values: bool,
         pool: &mut StylePool,
     ) -> StyleId {
         let dom = self.dom;
@@ -1979,7 +2002,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         self.match_candidates(node, node_state, filter, parent_style, pool);
         canonical_matched(&mut self.matched);
         let container_chain = self.container_chain_id;
-        let post_cacheable = self.hints.is_empty() && self.matched.len() <= 64;
+        let post_cacheable = !sibling_values && self.hints.is_empty() && self.matched.len() <= 64;
         let post_hash = post_match_hash(
             parent_style,
             parent_flex_grid,
@@ -2514,14 +2537,19 @@ impl<'a, D: DomView> Resolver<'a, D> {
             ^ container_chain.rotate_left(19)
             ^ (u64::from(parent_flex_grid) << 40);
         let pseudo_hash = matched_hash(seed, &matched);
-        if let Some(style) = self.lookup_pseudo_match(
-            pseudo_hash,
-            parent_style,
-            parent_flex_grid,
-            container_chain,
-            pseudo_slot,
-            &matched,
-        ) {
+        let cached = if self.saw_sibling_value {
+            None
+        } else {
+            self.lookup_pseudo_match(
+                pseudo_hash,
+                parent_style,
+                parent_flex_grid,
+                container_chain,
+                pseudo_slot,
+                &matched,
+            )
+        };
+        if let Some(style) = cached {
             styles
                 .pseudo_styles
                 .insert((node.as_usize() as u32, pseudo), style);
@@ -2578,7 +2606,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             return;
         };
         let arena_len = self.pseudo_arena.len();
-        if arena_len + matched.len() > ARENA_CAP {
+        if self.saw_sibling_value || arena_len + matched.len() > ARENA_CAP {
             return;
         }
         let match_start = arena_len as u32;
@@ -2770,8 +2798,25 @@ fn share_slot(key: &ShareKey) -> usize {
     (hash ^ (hash >> 32)) as usize
 }
 
-fn inline_style_hash<D: DomView>(dom: &D, node: NodeId) -> u64 {
-    hash_optional_text(dom.inline_style(node))
+fn inline_style_scan<D: DomView>(dom: &D, node: NodeId) -> (u64, bool) {
+    let Some(text) = dom.inline_style(node) else {
+        return (0, false);
+    };
+    (hash_optional_text(Some(text)), contains_sibling_func(text))
+}
+
+/// Whether a declaration text calls sibling-index() or sibling-count().
+fn contains_sibling_func(text: &str) -> bool {
+    const INDEX: &[u8] = b"sibling-index(";
+    const COUNT: &[u8] = b"sibling-count(";
+    text.as_bytes()
+        .windows(INDEX.len())
+        .any(|window| window.eq_ignore_ascii_case(INDEX) || window.eq_ignore_ascii_case(COUNT))
+}
+
+/// Whether any rule declaration in the index may call sibling-index() or sibling-count().
+fn index_uses_sibling_values(index: &RuleIndex) -> bool {
+    contains_sibling_func(&index.lazy_decl_arena) || contains_sibling_func(&index.decl_arena)
 }
 
 fn hash_optional_text(value: Option<&str>) -> u64 {
@@ -3495,11 +3540,13 @@ fn scan_node_attrs<'a, D: DomView>(
         let cell_hint = table_has_cellpadding && dom.tag_name(node).is_some_and(is_cell_tag);
         let has_hints = cell_hint || dom.has_any_attr_matching(node, is_presentational_hint_attr);
         let has_cellpadding = is_table && dom.attr_value(node, "cellpadding").is_some();
+        let (inline_hash, has_sibling) = inline_style_scan(dom, node);
         return NodeAttrScan {
-            inline_hash: inline_style_hash(dom, node),
+            inline_hash,
             attr_key: Some(0),
             has_hints,
             has_cellpadding,
+            has_sibling,
         };
     }
     let is_cell = dom.tag_name(node).is_some_and(is_cell_tag);
@@ -3536,17 +3583,23 @@ fn scan_node_attrs<'a, D: DomView>(
             index.is_referenced_attr_for_sharing(attr) || index.is_structural_attr_for(attr)
         };
         let attr_key = (!dom.has_any_attr_matching(node, referenced)).then_some(0);
+        let (inline_hash, has_sibling) = inline_style_scan(dom, node);
         return NodeAttrScan {
-            inline_hash: inline_style_hash(dom, node),
+            inline_hash,
             attr_key,
             has_hints: true,
             has_cellpadding: dom.attr_value(node, "cellpadding").is_some(),
+            has_sibling,
         };
     }
-    let inline_hash = if has_style {
-        hash_optional_text(dom.attr_value(node, "style"))
+    let (inline_hash, has_sibling) = if has_style {
+        let style = dom.attr_value(node, "style");
+        (
+            hash_optional_text(style),
+            style.is_some_and(contains_sibling_func),
+        )
     } else {
-        0
+        (0, false)
     };
     let attr_key = (!rejected).then_some(key);
     NodeAttrScan {
@@ -3554,6 +3607,7 @@ fn scan_node_attrs<'a, D: DomView>(
         attr_key,
         has_hints,
         has_cellpadding,
+        has_sibling,
     }
 }
 
@@ -4808,6 +4862,36 @@ mod tests {
             assert_eq!(computed(&styles, node).width, LengthPctAuto::Px(px));
             assert_eq!(computed(&styles, node).height, LengthPctAuto::Px(30.0));
         }
+    }
+
+    #[test]
+    fn identical_siblings_do_not_share_sibling_index_styles() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = element(&mut dom, root, "div", &[]);
+        let first = element(&mut dom, parent, "span", &[]);
+        let second = element(&mut dom, parent, "span", &[]);
+        let third = element(&mut dom, parent, "span", &[]);
+        let css = "span { width: calc(10px * sibling-index()); \
+                   height: calc(10px * sibling-count()); }";
+        let styles = resolve(&dom, "", &[css]);
+        for (node, px) in [(first, 10.0), (second, 20.0), (third, 30.0)] {
+            assert_eq!(computed(&styles, node).width, LengthPctAuto::Px(px));
+            assert_eq!(computed(&styles, node).height, LengthPctAuto::Px(30.0));
+        }
+    }
+
+    #[test]
+    fn inline_sibling_index_styles_do_not_share() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let parent = element(&mut dom, root, "div", &[]);
+        let style = [("style", "width: calc(10px * sibling-index())")];
+        let first = element(&mut dom, parent, "span", &style);
+        let second = element(&mut dom, parent, "span", &style);
+        let styles = resolve(&dom, "", &[]);
+        assert_eq!(computed(&styles, first).width, LengthPctAuto::Px(10.0));
+        assert_eq!(computed(&styles, second).width, LengthPctAuto::Px(20.0));
     }
 
     #[test]
