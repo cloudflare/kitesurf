@@ -9,32 +9,20 @@ use crate::target::{
     BlendEquation, BlendFactor, BlendState, ColorPlane, CompareFunc, DepthState, StencilFace,
     StencilOp, StencilState,
 };
-use crate::texture::{
-    BoundSamplers, MipFilterMode, SamplerState, TexDataType, TexFormat, Texture, TextureTarget,
-    UnpackParams, WrapMode,
-};
 
 mod affine_blend;
 mod basic;
-mod cache_vrs;
-mod discontinuous_vrs;
 mod frag_depth_final;
 mod lines_tiling;
 mod native_hiz;
 mod points_mrt;
 mod sampled_untested;
 mod sort_discard;
-mod vrs_coarse;
-mod vrs_sampled;
 
 #[allow(unused_imports)]
 use self::affine_blend::*;
 #[allow(unused_imports)]
 use self::basic::*;
-#[allow(unused_imports)]
-use self::cache_vrs::*;
-#[allow(unused_imports)]
-use self::discontinuous_vrs::*;
 #[allow(unused_imports)]
 use self::frag_depth_final::*;
 #[allow(unused_imports)]
@@ -47,7 +35,29 @@ use self::points_mrt::*;
 use self::sampled_untested::*;
 #[allow(unused_imports)]
 use self::sort_discard::*;
-#[allow(unused_imports)]
-use self::vrs_coarse::*;
-#[allow(unused_imports)]
-use self::vrs_sampled::*;
+
+/// Renders one triangle draw, optionally forcing the VM to shade the reference.
+pub(super) fn render_program(
+    prog: &CompiledProgram,
+    st: &DrawState,
+    verts: &[ClipVertex],
+    w: u32,
+    h: u32,
+    force_vm: bool,
+) -> RenderTarget {
+    let mut t = target(w, h);
+    let mut raster = Rasterizer::new();
+    raster.set_force_vm(force_vm);
+    let mut vm = ShaderVm::new();
+    raster.draw_primitives(
+        PrimitiveMode::Triangles,
+        verts,
+        prog,
+        &[],
+        &NullSampler,
+        st,
+        &mut t,
+        &mut vm,
+    );
+    t
+}

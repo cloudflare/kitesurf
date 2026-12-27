@@ -399,7 +399,7 @@ fn shared_depth_deferred_clear_materializes_before_hydration() {
 }
 
 #[test]
-fn balanced_vrs_matches_exact_for_sampled_shared_float_target() {
+fn balanced_quality_matches_exact_for_sampled_shared_float_target() {
     let render = |quality: GlQuality| -> Vec<u8> {
         let mut ctx = make_context(
             128,

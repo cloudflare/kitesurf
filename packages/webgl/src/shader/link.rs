@@ -1077,13 +1077,6 @@ pub(crate) fn compact_live_varying_slots(
         }
     }
 
-    if let Some((u, v)) = fs.reflection.vrs_uv_slots {
-        fs.reflection.vrs_uv_slots = slot_map
-            .get(usize::from(u))
-            .copied()
-            .flatten()
-            .zip(slot_map.get(usize::from(v)).copied().flatten());
-    }
     if let Some(trivial) = fs.reflection.trivial.as_mut() {
         match trivial {
             TrivialFragment::VaryingColor { varying_slot } => {
@@ -2051,7 +2044,6 @@ void main() {
         // Before FS optimization, all 4 varyings (12 slots) appear live.
         assert_eq!(linked.total_varying_slots, 12);
         let mut opt_fs = opt::optimize_and_verify(linked.fs.clone()).expect("fragment");
-        assert_eq!(opt_fs.reflection.vrs_uv_slots, Some((4, 5)));
 
         compact_live_varying_slots(
             &mut linked.vs,
@@ -2062,7 +2054,6 @@ void main() {
 
         // Only v_pos.zw (2) + v_uv (2) + v_flat.y (1) survive; unused slots die.
         assert_eq!(linked.total_varying_slots, 5);
-        assert_eq!(opt_fs.reflection.vrs_uv_slots, Some((2, 3)));
         assert_eq!(linked.flat_varying_mask, 1u64 << 4);
 
         let opt_vs = opt::optimize_and_verify(linked.vs).expect("vertex");

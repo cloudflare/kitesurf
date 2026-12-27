@@ -302,8 +302,7 @@ impl<'a> Raster<'a> {
         {
             return;
         }
-        let code =
-            (usize::from(LEQUAL) << 2) | (usize::from(self.vrs) << 1) | usize::from(interior);
+        let code = (usize::from(LEQUAL) << 1) | usize::from(interior);
         ZLESS_SPANS[code](self, tri, x0, y0, x1, y1);
     }
 

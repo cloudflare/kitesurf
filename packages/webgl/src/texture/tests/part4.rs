@@ -192,10 +192,10 @@ pub(super) fn sample_f16_row_hoisted_4quads_matches_scalar_bit_exact() {
     }
 }
 
-/// All-lanes-equal-V VRS strips take the VRS row kernel and match scalar bit for bit.
+/// All-lanes-equal-V strips take the constant-V row kernel and match scalar bit for bit.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[test]
-pub(super) fn sample_f16_vrs_row_4quads_matches_scalar_bit_exact() {
+pub(super) fn sample_f16_const_v_row_4quads_matches_scalar_bit_exact() {
     for &(w, h) in &[(8u32, 4u32), (5, 3), (1, 1)] {
         let mut tex = Texture::new(TextureTarget::Tex2D);
         push_f16_level(&mut tex, w, h);
@@ -245,7 +245,7 @@ pub(super) fn sample_f16_vrs_row_4quads_matches_scalar_bit_exact() {
             }
         }
     }
-    // Negative control: a slow texel makes the VRS row kernel decline to scalar.
+    // Negative control: a slow texel makes the constant-V row kernel decline to scalar.
     let mut slow = Texture::new(TextureTarget::Tex2D);
     push_f16_level(&mut slow, 4, 4);
     if let TexelData::F16(data) = &mut slow.faces[0][0].data {
@@ -369,10 +369,10 @@ pub(super) fn sample_f16_plain_handles_subnormals_without_bailing() {
     }
 }
 
-/// Partial-quad VRS strips and per-quad constant V rows match scalar bit for bit.
+/// Partial-quad strips and per-quad constant V rows match scalar bit for bit.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[test]
-pub(super) fn sample_f16_vrs_row_handles_partial_quads_and_per_quad_v() {
+pub(super) fn sample_f16_const_v_row_handles_partial_quads_and_per_quad_v() {
     for &(w, h) in &[(8u32, 4u32), (5, 3)] {
         let mut tex = Texture::new(TextureTarget::Tex2D);
         push_f16_level(&mut tex, w, h);
@@ -435,7 +435,7 @@ pub(super) fn sample_f16_vrs_row_handles_partial_quads_and_per_quad_v() {
                     }
                 }
                 let mut direct = [sentinel; 4];
-                assert!(sample_f16_linear_plain_vrs_row_4quads(
+                assert!(sample_f16_linear_plain_const_v_4quads(
                     f16.pixels,
                     w as usize,
                     xb,
@@ -463,7 +463,7 @@ pub(super) fn sample_f16_vrs_row_handles_partial_quads_and_per_quad_v() {
         vs_split[3] = [0.1, 0.2, 0.3, 0.4];
         let v_split = lanes16(&vs_split);
         let mut out = [Lane16::zero(); 4];
-        assert!(sample_f16_linear_plain_vrs_row_4quads(
+        assert!(sample_f16_linear_plain_const_v_4quads(
             f16.pixels,
             w as usize,
             (w - 1) as i32,
@@ -2327,7 +2327,7 @@ pub(super) fn v_all_equal_and_u_pairs_uniform_reject_near_variants() {
     split_quad.0[1] = Lane4::from_f32s(0.25, 0.25, 0.5, 0.5);
     assert!(!v_all_equal(&split_quad));
     assert!(!v_quads_constant(&split_quad, 0xF));
-    // A split quad outside the active mask does not block the VRS kernel.
+    // A split quad outside the active mask does not block the constant-V kernel.
     assert!(v_quads_constant(&split_quad, 0x1 | 0x4 | 0x8));
     let mut signed_zero = uniform;
     signed_zero.0[0] = Lane4::from_f32s(-0.25, 0.25, 0.25, 0.25);
@@ -2345,9 +2345,9 @@ pub(super) fn v_all_equal_and_u_pairs_uniform_reject_near_variants() {
     let mut split_last = up;
     split_last.0[3] = Lane4::from_f32s(0.1, 0.2, 0.1, 0.3);
     assert!(!u_pairs_uniform_all(&split_last));
-    let mut vrs = up;
-    vrs.0[0] = Lane4::from_f32s(0.1, 0.2, 0.3, 0.4);
-    assert!(!u_pairs_uniform_all(&vrs));
+    let mut split_v = up;
+    split_v.0[0] = Lane4::from_f32s(0.1, 0.2, 0.3, 0.4);
+    assert!(!u_pairs_uniform_all(&split_v));
     let mut signed_u = up;
     signed_u.0[0] = Lane4::from_f32s(-0.0, 0.3, 0.0, 0.3);
     assert!(!u_pairs_uniform_all(&signed_u));
@@ -2672,7 +2672,7 @@ pub(super) fn texel_fetch_2d_16_flipped_f32_matches_gl_orientation() {
 }
 
 /// 2D trilinear sampling blends the two mip levels at the exact LOD fraction, for both
-/// explicit and implicit (derivative) LODs and the coarse-VRS biased path.
+/// explicit and implicit (derivative) LODs.
 #[test]
 pub(super) fn cts_trilinear_fraction_blends_adjacent_levels() {
     let mut tex = Texture::new(TextureTarget::Tex2D);
@@ -2801,10 +2801,9 @@ fn ref_linear_level(pixels: &[u8], w: u32, h: u32, u: f32, v: f32) -> [f32; 4] {
     ]
 }
 
-/// CTS grid texture case 2 at LOD 0.275 must match the reference blend, including the
-/// coarse-VRS super-quad lane spacing with its -1 LOD bias. The unbiased control differs.
+/// CTS grid texture case 2 at LOD 0.275 must match the reference blend.
 #[test]
-pub(super) fn cts_grid_trilinear_matches_reference_on_coarse_vrs() {
+pub(super) fn cts_grid_trilinear_matches_reference() {
     let num_levels = 7u32;
     let mut tex = Texture::new(TextureTarget::Tex2D);
     let mut uploaded = Vec::new();
@@ -2876,60 +2875,6 @@ pub(super) fn cts_grid_trilinear_matches_reference_on_coarse_vrs() {
             want[c]
         );
     }
-    // Now implicit coarse VRS: a 4x4 superquad at (sx0, sy0) whose four sub-quad
-    // centres are spaced 2 pixels apart in x and y.
-    let (sx0, sy0) = (0.0f32, 0.0f32);
-    let center_u = |x: f32| ox + sx * (x / 64.0);
-    let center_v = |y: f32| oy + sy * (y / 64.0);
-    let uc = [
-        center_u(sx0 + 1.0),
-        center_u(sx0 + 3.0),
-        center_u(sx0 + 1.0),
-        center_u(sx0 + 3.0),
-    ];
-    let vc = [
-        center_v(sy0 + 1.0),
-        center_v(sy0 + 1.0),
-        center_v(sy0 + 3.0),
-        center_v(sy0 + 3.0),
-    ];
-    let uq = Lane4::from_f32s(uc[0], uc[1], uc[2], uc[3]);
-    let vq = Lane4::from_f32s(vc[0], vc[1], vc[2], vc[3]);
-    let want0 = sample_ref(uc[0], vc[0]);
-    let mut bound = BoundSamplers::new();
-    assert!(bound.bind(0, &tex, state));
-    bound.set_coarse_lod(true);
-    let mut out = [Lane16::zero(); 4];
-    bound.sample_2d_16(
-        0,
-        &Lane16([uq; 4]),
-        &Lane16([vq; 4]),
-        &Lane16::all_ones(),
-        &mut out,
-    );
-    for c in 0..4 {
-        let g = out[c].0[0].to_f32s()[0];
-        assert!(
-            (g - want0[c]).abs() < 0.01,
-            "coarse implicit c{c}: got {g} want {} (u={} v={})",
-            want0[c],
-            uc[0],
-            vc[0]
-        );
-    }
-    // Negative control: without the coarse bias the LOD is one too high.
-    let mut bound2 = BoundSamplers::new();
-    assert!(bound2.bind(0, &tex, state));
-    let mut out2 = [Lane16::zero(); 4];
-    bound2.sample_2d_16(
-        0,
-        &Lane16([uq; 4]),
-        &Lane16([vq; 4]),
-        &Lane16::all_ones(),
-        &mut out2,
-    );
-    let diff = (0..4).any(|c| (out2[c].0[0].to_f32s()[0] - out[c].0[0].to_f32s()[0]).abs() > 0.01);
-    assert!(diff, "unbiased coarse control should differ");
 }
 
 fn solid_3d(levels: &[(u32, u32, u32, [u8; 4])]) -> Texture {

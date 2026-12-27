@@ -73,22 +73,7 @@ impl Rasterizer {
                 quads: 0,
                 multi_tri: false,
                 quad_keys: [0; QUADS_PER_BATCH],
-                vrs_quads: 0,
-                vrs_rows: 0,
                 rows: 0,
-                vrs_pos: [0; VRS_QUADS],
-                vrs_mask: [0; VRS_QUADS],
-                vrs_depth: [Lane4::zero(); VRS_QUADS],
-                vrs_c1: [0.0; 4],
-                vrs_c2: [0.0; 4],
-                vrs_stage_c1: [0.0; 4],
-                vrs_stage_c2: [0.0; 4],
-                vrs_stage_start: 0,
-                vrs_stage_len: 0,
-                vrs_du_dx: Lane16::zero(),
-                vrs_du_dy: Lane16::zero(),
-                vrs_dv_dx: Lane16::zero(),
-                vrs_dv_dy: Lane16::zero(),
                 fs_in: Vec::new(),
                 outs: [[Lane16::zero(); 4]; MAX_OUTS],
                 tape_regs: [Lane16::zero(); 32],
@@ -130,14 +115,6 @@ impl Rasterizer {
                 tri_blocks: 0,
                 tainted: false,
             },
-            vrs_consts: VrsConsts {
-                ea: [Lane4::zero(); 3],
-                eb: [Lane4::zero(); 3],
-                ec: [Lane4::zero(); 3],
-                eth: [Lane4::zero(); 3],
-                zc: [Lane4::zero(); 3],
-                inv_area: Lane4::zero(),
-            },
             tile: Rect {
                 x: 0,
                 y: 0,
@@ -148,7 +125,6 @@ impl Rasterizer {
             last_draw_oom: false,
             line_batching: true,
             max_point_line_quads: MAX_POINT_LINE_QUADS_PER_DRAW,
-            vrs_2x2: false,
             #[cfg(test)]
             store_rows_written: 0,
             #[cfg(test)]
@@ -168,15 +144,9 @@ impl Rasterizer {
             #[cfg(test)]
             front_to_back_sort: true,
             #[cfg(test)]
-            vrs_quads_pushed: 0,
-            #[cfg(test)]
-            vrs_sub_quads: 0,
-            #[cfg(test)]
             hiz_tiles_skipped: 0,
             #[cfg(test)]
             persistent_hiz: true,
-            #[cfg(test)]
-            force_vrs_generic: false,
             #[cfg(test)]
             direct_affine_quads: 0,
             #[cfg(test)]
@@ -245,7 +215,6 @@ type RasterNewFn = for<'a> fn(
     &'a mut ShaderVm,
     Option<&'a NativeFragKernel>,
     &'a mut HizState,
-    &'a mut VrsConsts,
     &'a mut Rect,
 ) -> Raster<'a>;
 
@@ -260,7 +229,6 @@ fn raster_new_cached<'a>(
     vm: &'a mut ShaderVm,
     native_kernel: Option<&'a NativeFragKernel>,
     hiz: &'a mut HizState,
-    consts: &'a mut VrsConsts,
     tile: &'a mut Rect,
 ) -> Raster<'a> {
     Raster::new(
@@ -273,7 +241,6 @@ fn raster_new_cached<'a>(
         vm,
         native_kernel,
         hiz,
-        consts,
         tile,
     )
 }
@@ -289,7 +256,6 @@ fn raster_new_uncached<'a>(
     vm: &'a mut ShaderVm,
     native_kernel: Option<&'a NativeFragKernel>,
     hiz: &'a mut HizState,
-    consts: &'a mut VrsConsts,
     tile: &'a mut Rect,
 ) -> Raster<'a> {
     Raster::new(
@@ -302,7 +268,6 @@ fn raster_new_uncached<'a>(
         vm,
         native_kernel,
         hiz,
-        consts,
         tile,
     )
 }
@@ -363,12 +328,6 @@ impl Rasterizer {
     /// Caps the scratch one draw may allocate. Defaults to unlimited.
     pub fn set_max_scratch_bytes(&mut self, max_bytes: usize) {
         self.max_scratch_bytes = max_bytes;
-    }
-
-    /// Enables 2x2 variable-rate shading: one shaded centre sample per quad, broadcast to
-    /// the quad's covered pixels, while coverage and early-Z stay at native resolution.
-    pub fn set_vrs_2x2(&mut self, enabled: bool) {
-        self.vrs_2x2 = enabled;
     }
 
     /// True when the last `draw_primitives` call was rejected for exceeding the cap.
@@ -575,7 +534,6 @@ impl Rasterizer {
             self.color_rows_loaded = 0;
             self.solid_path_tiles = 0;
             self.discard_full_quads = 0;
-            self.vrs_quads_pushed = 0;
             self.direct_affine_quads = 0;
             self.native_evals = 0;
             self.f32_fast_flushes = 0;
@@ -700,7 +658,6 @@ impl Rasterizer {
             force_opaque_alpha,
             line_batching: self.line_batching,
             frag_depth,
-            vrs_2x2: self.vrs_2x2 && !a2c,
         };
         ctx.fast_rgba = match fast_color {
             Some(TrivialFragment::ConstantColor(bits)) => Some(bits.map(f32::from_bits)),
@@ -778,7 +735,6 @@ impl Rasterizer {
                     vm,
                     None,
                     &mut self.hiz,
-                    &mut self.vrs_consts,
                     &mut self.tile,
                 );
             }
@@ -905,7 +861,6 @@ impl Rasterizer {
                     vm,
                     kernel,
                     &mut self.hiz,
-                    &mut self.vrs_consts,
                     &mut self.tile,
                 );
             }
@@ -914,7 +869,6 @@ impl Rasterizer {
         {
             raster.persistent_hiz = self.persistent_hiz;
             raster.force_scalar_frag_depth = self.force_scalar_frag_depth;
-            raster.force_vrs_generic = self.force_vrs_generic;
         }
         let mut quad_budget = self.max_point_line_quads;
         let truncated = match mode {
@@ -930,8 +884,6 @@ impl Rasterizer {
                 );
                 #[cfg(test)]
                 {
-                    self.vrs_quads_pushed = raster.vrs_quads_pushed;
-                    self.vrs_sub_quads = raster.vrs_sub_quads;
                     self.hiz_tiles_skipped = raster.hiz_tiles_skipped;
                     self.direct_affine_quads = raster.direct_affine_quads;
                     self.native_evals = raster.native_evals;

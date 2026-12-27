@@ -367,10 +367,6 @@ pub struct ShaderReflection {
     pub glsl_version: u16,
     /// Builtin invariance bits (`invariant_builtin::*`) declared or pragma-set in this stage.
     pub invariant_builtins: u8,
-    /// Varying input slot pair `(u_slot, v_slot)` when every implicit-LOD sample in this fragment
-    /// shader is a `Sample2D` reading those exact varying slots with no control flow or other
-    /// derivative/sampler ops. Lets tight 2x2 VRS compute analytic LOD without 4x4 helper lanes.
-    pub vrs_uv_slots: Option<(u16, u16)>,
 }
 
 /// True when `ops` reads 2x2 quad neighbours: `dFdx`/`dFdy`/`fwidth` and the implicit-LOD
@@ -1358,18 +1354,6 @@ pub struct FastShadowUnit<'a> {
 
 /// Texture lookup contract called by the SIMD shader VM for each 2x2 quad (`Lane4`).
 pub trait TextureSampler {
-    /// True when a bound sampler samples mipmaps or uses different min/mag filters, so its
-    /// implicit LOD depends on lane derivatives. A `false` sampler needs no helper lanes.
-    fn any_mip_or_dual_filter(&self) -> bool {
-        false
-    }
-
-    /// True when a bound sampler reads exact texels or compare values, which coarse VRS
-    /// quad-centre sampling cannot reproduce.
-    fn has_vrs_incompatible_sampler(&self) -> bool {
-        false
-    }
-
     /// Samples each live quad of a 16-lane batch.
     fn sample_2d_16(
         &self,
@@ -1389,42 +1373,6 @@ pub trait TextureSampler {
         }
     }
 
-    /// Samples each live quad using per-lane screen-space UV gradients
-    /// `(du_dx, du_dy, dv_dx, dv_dy)` for mipmap LOD instead of 2x2 lane differences.
-    #[allow(clippy::too_many_arguments)]
-    fn sample_2d_grad_16(
-        &self,
-        sampler: u8,
-        u: &crate::math::Lane16,
-        v: &crate::math::Lane16,
-        du_dx: &crate::math::Lane16,
-        du_dy: &crate::math::Lane16,
-        dv_dx: &crate::math::Lane16,
-        dv_dy: &crate::math::Lane16,
-        active: &crate::math::Lane16,
-        out: &mut [crate::math::Lane16; 4],
-    ) {
-        let (w, h) = self.texture_size_2d(sampler, 0);
-        let wf = Lane4::splat_f32(w);
-        let hf = Lane4::splat_f32(h);
-        let zero = Lane4::zero();
-        let min_pos = Lane4::splat_f32(f32::MIN_POSITIVE);
-        let half = Lane4::splat_f32(0.5);
-        let mut rho = [zero; 4];
-        for (q, slot) in rho.iter_mut().enumerate() {
-            let ux = du_dx.0[q].mul(wf);
-            let vx = dv_dx.0[q].mul(hf);
-            let uy = du_dy.0[q].mul(wf);
-            let vy = dv_dy.0[q].mul(hf);
-            let r = ux.mul(ux).add(vx.mul(vx)).max(uy.mul(uy).add(vy.mul(vy)));
-            let valid = r.sub(r).eq(zero).and(r.ge(zero));
-            let r = Lane4::select(valid, r, zero);
-            *slot = r.max(min_pos).log2().mul(half);
-        }
-        let lod = crate::math::Lane16(rho);
-        self.sample_2d_lod_16(sampler, u, v, &lod, active, out);
-    }
-
     /// Resolves one bound unit to a kernel a run of taps on that unit can reuse, so a
     /// multi-tap shader resolves the level, filter and wrap once instead of once per tap.
     fn fast_2d_unit(&self, _sampler: u8) -> Option<crate::texture::Fast2DUnit<'_>> {
@@ -1441,20 +1389,6 @@ pub trait TextureSampler {
     /// `[0, 0, 0, 1]` (unbound unit, wrong target, or no base level).
     fn is_missing_2d(&self, _sampler: u8) -> bool {
         false
-    }
-
-    /// `sample_2d_16` with `bias` added to every implicit LOD before its clamp, so a caller
-    /// that packs 2-pixel-spaced super-quad centres recovers the true screen-space level.
-    fn sample_2d_16_biased(
-        &self,
-        sampler: u8,
-        u: &crate::math::Lane16,
-        v: &crate::math::Lane16,
-        active: &crate::math::Lane16,
-        out: &mut [crate::math::Lane16; 4],
-        _bias: f32,
-    ) {
-        self.sample_2d_16(sampler, u, v, active, out);
     }
 
     /// Samples each live quad at its explicit LOD.
@@ -1497,21 +1431,6 @@ pub trait TextureSampler {
                 }
             }
         }
-    }
-
-    /// `sample_cube_16` with `bias` added to every implicit LOD before its clamp.
-    #[allow(clippy::too_many_arguments)]
-    fn sample_cube_16_biased(
-        &self,
-        sampler: u8,
-        x: &crate::math::Lane16,
-        y: &crate::math::Lane16,
-        z: &crate::math::Lane16,
-        active: &crate::math::Lane16,
-        out: &mut [crate::math::Lane16; 4],
-        _bias: f32,
-    ) {
-        self.sample_cube_16(sampler, x, y, z, active, out);
     }
 
     /// Samples 2D texture at `sampler` with automatic 2x2 quad mip LOD from `dfdx`/`dfdy`.

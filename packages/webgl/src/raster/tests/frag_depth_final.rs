@@ -222,7 +222,6 @@ pub(super) fn run_cached_frag_depth(
     cached_frag_depth_setup(&mut batch, &mut cache);
     let mut vm = ShaderVm::new();
     let mut hiz = HizState::default();
-    let mut consts = VrsConsts::default();
     let mut tile = Rect {
         x: 0,
         y: 0,
@@ -262,7 +261,6 @@ pub(super) fn run_cached_frag_depth(
             force_opaque_alpha: st.force_opaque_alpha,
             line_batching: false,
             frag_depth: true,
-            vrs_2x2: false,
         });
         let mut raster = Raster::new(
             &mut ctx,
@@ -274,7 +272,6 @@ pub(super) fn run_cached_frag_depth(
             &mut vm,
             None,
             &mut hiz,
-            &mut consts,
             &mut tile,
         );
         raster.force_scalar_frag_depth = force_scalar;
@@ -352,9 +349,9 @@ pub(super) fn frag_depth_cached_simd_matches_scalar() {
 }
 
 /// Equal-depth prepass shading with `depthMask(false)` must match the generic path bit
-/// for bit, and the balanced VRS packing must keep per-pixel depth and silhouette.
+/// for bit.
 #[test]
-pub(super) fn equal_depth_write_false_matches_generic_and_vrs() {
+pub(super) fn equal_depth_write_false_matches_generic() {
     let (w, h) = (64u32, 64u32);
     let clear = [0.05, 0.15, 0.25, 1.0];
     let prog = alpha_program(false);
@@ -432,34 +429,6 @@ pub(super) fn equal_depth_write_false_matches_generic_and_vrs() {
         &mut reference,
     );
     assert_identical(&fast, &reference);
-
-    let mut vrs = target(w, h);
-    vrs.clear_color(clear, [true; 4], None);
-    draw(
-        PrimitiveMode::Triangles,
-        &prepass_verts,
-        &prog,
-        &prepass,
-        &mut vrs,
-    );
-    let mut raster = Rasterizer::new();
-    raster.set_vrs_2x2(true);
-    let mut vm = ShaderVm::new();
-    raster.draw_primitives(
-        PrimitiveMode::Triangles,
-        &equal_verts,
-        &prog,
-        &[],
-        &NullSampler,
-        &equal,
-        &mut vrs,
-        &mut vm,
-    );
-    assert!(
-        raster.vrs_quads_pushed > 0,
-        "Equal VRS must queue quad centres"
-    );
-    assert_vrs_parity(&fast, &vrs, 34.0);
 }
 
 /// Depth-only draws must skip shading and write the same depth as the generic path for

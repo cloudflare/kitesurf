@@ -64,7 +64,6 @@ const QUAD_NEEDS_Z: u32 = 1 << 2;
 const QUAD_SKIP_WEIGHTS: u32 = 1 << 3;
 const QUAD_USES_DISCARD: u32 = 1 << 4;
 const QUAD_HAS_PIXEL_TEST: u32 = 1 << 5;
-const QUAD_VRS: u32 = 1 << 6;
 const QUAD_PENDING_PLANES: u32 = 1 << 7;
 
 /// Splats the two-weight form of a per-vertex triple once per triangle, not per quad.
@@ -281,28 +280,9 @@ fn cached_depth_quad(
     }
 }
 
-/// Average of the four lanes of a full VRS quad, in the scalar left-to-right order so the
-/// centre barycentrics stay bit-identical.
-#[inline(always)]
-fn quad_center_lane(w: Lane4) -> f32 {
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        use core::arch::wasm32::{f32x4_add, f32x4_extract_lane, f32x4_mul, f32x4_splat, i32x4_shuffle};
-        let s = f32x4_add(w.0, i32x4_shuffle::<1, 1, 1, 1>(w.0, w.0));
-        let s = f32x4_add(s, i32x4_shuffle::<2, 2, 2, 2>(w.0, w.0));
-        let s = f32x4_add(s, i32x4_shuffle::<3, 3, 3, 3>(w.0, w.0));
-        f32x4_extract_lane::<0>(f32x4_mul(s, f32x4_splat(0.25)))
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    {
-        let v = w.to_f32s();
-        (((v[0] + v[1]) + v[2]) + v[3]) * 0.25
-    }
-}
-
 /// One quad of the read-only early-Z walk. Outlined so the span loop keeps no vectors
 /// live across the batch flush call; `covered`, `interior`, and `finite_depth` pack into
-/// `flags` bit 0, 1, and 2, and the depth func and VRS mode are runtime arguments.
+/// `flags` bit 0, 1, and 2, and the depth func is a runtime argument.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn read_only_quad(
@@ -313,7 +293,6 @@ fn read_only_quad(
     qy: i32,
     flags: u32,
     cmp: u8,
-    vrs: bool,
 ) {
     let covered = flags & 1 != 0;
     let interior = flags & 2 != 0;
@@ -422,64 +401,8 @@ fn read_only_quad(
     let m0 = 0u32.wrapping_sub(u32::from(ok_bits & 0b0011 != 0));
     let m1 = 0u32.wrapping_sub(u32::from(ok_bits & 0b1100 != 0));
     let row_mask = (row_bits & m0) | (next_row_bits & m1);
-    if vrs {
-        let q = r.batch.vrs_quads;
-        let lane = q & 3;
-        let stage_len = r.batch.vrs_stage_len;
-        if stage_len == 0 {
-            r.batch.vrs_stage_start = q;
-        }
-        let (c1, c2) = if ok_bits == 0xF {
-            (quad_center_lane(w1), quad_center_lane(w2))
-        } else {
-            let w1s = w1.to_f32s();
-            let w2s = w2.to_f32s();
-            match (ok_bits.trailing_zeros() as usize) & 3 {
-                0 => (w1s[0], w2s[0]),
-                1 => (w1s[1], w2s[1]),
-                2 => (w1s[2], w2s[2]),
-                _ => (w1s[3], w2s[3]),
-            }
-        };
-        r.batch.vrs_stage_c1[lane] = c1;
-        r.batch.vrs_stage_c2[lane] = c2;
-        r.batch.vrs_stage_len = stage_len + 1;
-        r.batch.vrs_pos[q] = pack_vrs_origin(qx, qy);
-        r.batch.vrs_mask[q] = (cov_bits as u16 & 0xFF) | ((ok_bits as u16 & 0xFF) << 8);
-        r.batch.vrs_rows |= row_mask;
-        r.batch.vrs_depth[q] = z;
-        r.batch.cov |= 1 << q;
-        let next = q + 1;
-        r.batch.vrs_quads = next;
-        #[cfg(test)]
-        {
-            r.vrs_quads_pushed += 1;
-        }
-        if lane == 3 {
-            r.finish_vrs_stage(tri, src);
-            if next == VRS_QUADS {
-                r.flush();
-            }
-        }
-    } else {
-        r.queue_fine_quad_inline(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, row_mask, src);
-    }
+    r.queue_fine_quad_inline(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, row_mask, src);
 }
-
-/// Runtime-indexed Hi-Z skip dispatch for `EQUAL`, so `wasm-opt` keeps the skip out of the
-/// read-only dispatcher.
-type EqualHizSkipFn = for<'a> fn(&Raster<'a>, &PreparedTri, i32, i32, i32, i32) -> u16;
-
-fn equal_hiz_skip_a(r: &Raster<'_>, tri: &PreparedTri, x0: i32, y0: i32, x1: i32, y1: i32) -> u16 {
-    r.equal_hiz_skip_mask(tri, x0, y0, x1, y1)
-}
-
-fn equal_hiz_skip_b(r: &Raster<'_>, tri: &PreparedTri, x0: i32, y0: i32, x1: i32, y1: i32) -> u16 {
-    r.equal_hiz_skip_mask(tri, x0, y0, x1, y1)
-}
-
-/// Duplicated across the runtime VRS bit so `wasm-opt` keeps the skip out of the dispatcher.
-const EQUAL_HIZ_SKIP: [EqualHizSkipFn; 2] = [equal_hiz_skip_a, equal_hiz_skip_b];
 
 impl<'a> Raster<'a> {
     /// Early-Z read-only depth walk (`EQUAL`/`GREATER`/`GEQUAL` with `depthMask(false)`):
@@ -501,13 +424,12 @@ impl<'a> Raster<'a> {
         }
         zless_tri(&mut self.zless, tri, x0, y0, x1, y1);
         let skip_blocks = if CMP == READ_ONLY_EQUAL {
-            EQUAL_HIZ_SKIP[usize::from(self.vrs)](self, tri, x0, y0, x1, y1)
+            self.equal_hiz_skip_mask(tri, x0, y0, x1, y1)
         } else {
             0
         };
         let covered = (x1 - x0) >= 4 && (y1 - y0) >= 4 && box_interior(tri, x0, y0, x1, y1);
-        self.read_only_span(tri, x0, y0, x1, y1, skip_blocks, covered, CMP, self.vrs);
-        self.finish_staged_vrs(tri);
+        self.read_only_span(tri, x0, y0, x1, y1, skip_blocks, covered, CMP);
     }
 
     /// 8x8 blocks whose depth max is strictly below the triangle's minimum depth, so no
@@ -591,7 +513,6 @@ impl<'a> Raster<'a> {
         skip_blocks: u16,
         covered: bool,
         cmp: u8,
-        vrs: bool,
     ) {
         let stride = self.ctx.vary_stride;
         let vary = self.vary;
@@ -663,7 +584,7 @@ impl<'a> Raster<'a> {
                 }
                 let interior = row_interior && qx >= x_int0 && qx < x_int1;
                 let flags = base_flags | (u32::from(interior) << 1);
-                read_only_quad(self, tri, src, qx, qy, flags, cmp, vrs);
+                read_only_quad(self, tri, src, qx, qy, flags, cmp);
                 qx += 2;
             }
             qy += 2;
@@ -922,7 +843,6 @@ impl<'a> Raster<'a> {
         let ctx = self.ctx;
         let needs_z = self.needs_z;
         let skip_weights = self.quad_skip_weights;
-        let vrs = self.vrs;
         let pending_planes = ctx.uses_discard
             || (ctx.needs_depth && ctx.state.depth.write_mask)
             || (ctx.state.stencil.enabled && ctx.has_stencil && stencil_ops_write(ctx.state));
@@ -944,9 +864,6 @@ impl<'a> Raster<'a> {
         }
         if ctx.has_pixel_test {
             flags |= QUAD_HAS_PIXEL_TEST;
-        }
-        if vrs {
-            flags |= QUAD_VRS;
         }
         if pending_planes {
             flags |= QUAD_PENDING_PLANES;
@@ -1034,7 +951,6 @@ impl<'a> Raster<'a> {
             }
             qy += 2;
         }
-        self.finish_staged_vrs(tri);
     }
 
     #[inline(always)]
@@ -1102,17 +1018,8 @@ impl<'a> Raster<'a> {
             (w1, w2, z)
         };
         // Flush before testing so a queued triangle's deferred writes land first.
-        let vrs = flags & QUAD_VRS != 0;
-        let queued = if vrs {
-            self.batch.vrs_quads
-        } else {
-            self.batch.quads
-        };
-        let full = if vrs {
-            queued == VRS_QUADS
-        } else {
-            queued == QUADS_PER_BATCH
-        };
+        let queued = self.batch.quads;
+        let full = queued == QUADS_PER_BATCH;
         if flags & QUAD_GENERIC != 0
             && (full
                 || (queued > 0
@@ -1121,7 +1028,6 @@ impl<'a> Raster<'a> {
                             && self.batch.multi_tri
                             && self.pending_has_quad(qx, qy)))))
         {
-            self.finish_staged_vrs(tri);
             self.flush();
         }
         let mut ok_bits = 0u32;
@@ -1234,11 +1140,7 @@ impl<'a> Raster<'a> {
                 return;
             }
         }
-        if vrs {
-            self.push_vrs_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
-        } else {
-            self.queue_fine_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
-        }
+        self.queue_fine_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
     }
 
     /// Queues one generic (VM-shaded) quad into the current fine 16-lane fragment batch.
@@ -1295,10 +1197,6 @@ impl<'a> Raster<'a> {
         src: &[f32],
     ) {
         let q = self.batch.quads;
-        debug_assert_eq!(
-            self.batch.vrs_quads, 0,
-            "a per-quad batch must not hold VRS slots"
-        );
         // `quads` is always below `QUADS_PER_BATCH` here, so the mask keeps the index in range.
         let ql = q & QUAD_MASK;
         if !self.queue_quad_slot(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, ql, rows, src) {
@@ -1376,24 +1274,16 @@ impl<'a> Raster<'a> {
         }
     }
 
-    /// Quads queued in the current batch, whichever packing is active.
+    /// Quads queued in the current batch.
     #[inline(always)]
     pub(super) fn pending_len(&self) -> usize {
-        if self.vrs {
-            self.batch.vrs_quads
-        } else {
-            self.batch.quads
-        }
+        self.batch.quads
     }
 
     /// True when a queued quad already starts at `(qx, qy)`, so a same-quad write must flush.
     #[inline(always)]
     pub(super) fn pending_has_quad(&self, qx: i32, qy: i32) -> bool {
-        if self.vrs {
-            self.batch.vrs_has_quad(qx, qy)
-        } else {
-            self.batch.has_quad(qx, qy)
-        }
+        self.batch.has_quad(qx, qy)
     }
 
     /// Writes one quad into batch slot `ql`; the caller owns the batch count and flush.
@@ -1856,7 +1746,6 @@ void main() { gl_FragColor = vec4(v_color.rgb, 1.0); }
             let mut t = RenderTarget::new(8, 8, false, false).expect("render target");
             let mut vm = ShaderVm::new();
             let mut hiz = HizState::default();
-            let mut consts = VrsConsts::default();
             let mut tile = Rect {
                 x: 0,
                 y: 0,
@@ -1894,7 +1783,6 @@ void main() { gl_FragColor = vec4(v_color.rgb, 1.0); }
                 force_opaque_alpha: false,
                 line_batching: false,
                 frag_depth: false,
-                vrs_2x2: false,
             });
             {
                 let mut raster = Raster::new(
@@ -1907,7 +1795,6 @@ void main() { gl_FragColor = vec4(v_color.rgb, 1.0); }
                     &mut vm,
                     None,
                     &mut hiz,
-                    &mut consts,
                     &mut tile,
                 );
                 let tri = PreparedTri {

@@ -385,7 +385,7 @@ pub(super) fn v_rows_uniform(v: &Lane16) -> bool {
     }
 }
 
-/// True when all 16 lanes of `v` are bit-identical, the VRS scanline strip layout.
+/// True when all 16 lanes of `v` are bit-identical, a single-row strip.
 #[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
 pub(super) fn v_all_equal(v: &Lane16) -> bool {
@@ -409,7 +409,7 @@ pub(super) fn v_all_equal(v: &Lane16) -> bool {
     }
 }
 
-/// True when every active quad's four V lanes are bit-identical, the VRS strip layout.
+/// True when every active quad's four V lanes are bit-identical, a quad-constant V.
 #[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
 pub(super) fn v_quads_constant(v: &Lane16, qm: u8) -> bool {

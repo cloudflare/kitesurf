@@ -8,7 +8,7 @@ use super::*;
 use core::arch::wasm32::i64x2_extract_lane;
 
 /// Runtime-indexed cold flush dispatch: `wasm-opt -O3` inlines every single-caller
-/// `#[inline(never)]` helper into `Raster::flush`, so the cold VRS, depth-only,
+/// `#[inline(never)]` helper into `Raster::flush`, so the cold depth-only,
 /// `gl_FragDepth`, and MRT flushes are reached through one table call instead.
 pub(super) type ColdFlushFn = for<'a, 'b> fn(&'a mut Raster<'b>, u32, u32, bool);
 
@@ -79,10 +79,6 @@ pub(super) const HOT_FLUSH: [HotFlushFn; 8] = [
     hot_flush_single,
 ];
 
-pub(super) fn cold_flush_vrs(r: &mut Raster<'_>, _alive: u32, _early: u32, _front: bool) {
-    r.flush_vrs();
-}
-
 pub(super) fn cold_flush_native_depth(r: &mut Raster<'_>, alive: u32, early: u32, _front: bool) {
     let write_mask = alive & early;
     if write_mask != 0 {
@@ -136,96 +132,6 @@ pub(super) fn cold_flush_f32_additive(r: &mut Raster<'_>, alive: u32, early: u32
 /// `0` = opaque, `1` = additive.
 pub(super) const F32_TARGET_FLUSH: [ColdFlushFn; 2] =
     [cold_flush_f32_opaque, cold_flush_f32_additive];
-
-pub(super) type VrsF32FlushFn = for<'a, 'b> fn(&'a mut Raster<'b>);
-
-pub(super) fn cold_vrs_f32_opaque(r: &mut Raster<'_>) {
-    r.flush_vrs_f32::<false>();
-}
-
-pub(super) fn cold_vrs_f32_additive(r: &mut Raster<'_>) {
-    r.flush_vrs_f32::<true>();
-}
-
-/// `0` = opaque, `1` = additive.
-pub(super) const VRS_F32_FLUSH: [VrsF32FlushFn; 2] = [cold_vrs_f32_opaque, cold_vrs_f32_additive];
-
-/// Runtime-indexed VRS cache flush dispatch, keeping the opaque and blend commit loops
-/// out of `cold_flush_vrs` so its frame and code stay small.
-pub(super) type VrsCacheFlushFn = for<'a, 'b, 'c, 'd> fn(
-    &'a mut TileCache,
-    &'b Batch,
-    i32,
-    i32,
-    usize,
-    bool,
-    bool,
-    u32,
-    BlendFastKind,
-    &'c mut [u64; 16],
-    &'d mut [f32; 16],
-) -> bool;
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn vrs_cache_flush_opaque(
-    cache: &mut TileCache,
-    batch: &Batch,
-    tile_x: i32,
-    tile_y: i32,
-    n: usize,
-    write_depth: bool,
-    track: bool,
-    alpha_or: u32,
-    _kind: BlendFastKind,
-    hiz_written: &mut [u64; 16],
-    hiz_written_z: &mut [f32; 16],
-) -> bool {
-    flush_vrs_opaque(
-        cache,
-        batch,
-        tile_x,
-        tile_y,
-        n,
-        write_depth,
-        track,
-        alpha_or,
-        hiz_written,
-        hiz_written_z,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn vrs_cache_flush_blend(
-    cache: &mut TileCache,
-    batch: &Batch,
-    tile_x: i32,
-    tile_y: i32,
-    n: usize,
-    write_depth: bool,
-    track: bool,
-    alpha_or: u32,
-    kind: BlendFastKind,
-    hiz_written: &mut [u64; 16],
-    hiz_written_z: &mut [f32; 16],
-) -> bool {
-    flush_vrs_blend(
-        cache,
-        batch,
-        tile_x,
-        tile_y,
-        n,
-        write_depth,
-        track,
-        alpha_or,
-        kind,
-        hiz_written,
-        hiz_written_z,
-    )
-}
-
-/// `0` = opaque, `1` = fast blend.
-pub(super) const VRS_CACHE_FLUSH: [VrsCacheFlushFn; 2] =
-    [vrs_cache_flush_opaque, vrs_cache_flush_blend];
 
 pub(super) type Rgba8TargetFlushFn = for<'a, 'b> fn(&'a mut Raster<'b>, u32) -> bool;
 
@@ -540,8 +446,6 @@ pub(super) const RGBA8_TARGET_FLUSH: [Rgba8TargetFlushFn; 8] = [
     target_flush_none,
 ];
 
-/// `0` = VRS, `1` = depth-only native kernel.
-pub(super) const EARLY_COLD_FLUSH: [ColdFlushFn; 2] = [cold_flush_vrs, cold_flush_native_depth];
 /// `0` = `gl_FragDepth` single, `1` = `gl_FragDepth` MRT, `2` = MRT.
 pub(super) const LATE_COLD_FLUSH: [ColdFlushFn; 3] = [
     cold_flush_frag_depth,
@@ -549,9 +453,9 @@ pub(super) const LATE_COLD_FLUSH: [ColdFlushFn; 3] = [
     cold_flush_mrt,
 ];
 
-/// Runtime-indexed covered-tile dispatch for untested draws, so the VRS and boundary
-/// quad loop stays small and L1i-resident while the covered strategies keep their own
-/// frames and register allocation.
+/// Runtime-indexed covered-tile dispatch for untested draws, so the boundary quad loop
+/// stays small and L1i-resident while the covered strategies keep their own frames and
+/// register allocation.
 pub(super) type UntestedCoveredFn = for<'a, 'b> fn(&'a mut Raster<'b>, &PreparedTri, Rect);
 
 pub(super) fn untested_covered_affine(r: &mut Raster<'_>, tri: &PreparedTri, tile: Rect) {
@@ -566,7 +470,7 @@ pub(super) fn untested_covered_full(r: &mut Raster<'_>, tri: &PreparedTri, tile:
 pub(super) const UNTESTED_COVERED: [UntestedCoveredFn; 2] =
     [untested_covered_affine, untested_covered_full];
 
-/// Runtime-indexed early-Z span dispatch: bit 2 `LEQUAL`, bit 1 VRS, bit 0 covered.
+/// Runtime-indexed early-Z span dispatch: bit 1 `LEQUAL`, bit 0 covered.
 /// Each loop keeps its own frame and register allocation instead of one 42 KB function.
 pub(super) type ZlessSpanFn = for<'a, 'b> fn(&'a mut Raster<'b>, &PreparedTri, i32, i32, i32, i32);
 
@@ -590,26 +494,7 @@ pub(super) fn zless_less_fine_covered(
 ) {
     r.zless_span_fine::<false, true>(t, x0, y0, x1, y1);
 }
-pub(super) fn zless_less_vrs_bounds(
-    r: &mut Raster<'_>,
-    t: &PreparedTri,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-) {
-    r.zless_span_vrs::<false, false>(t, x0, y0, x1, y1);
-}
-pub(super) fn zless_less_vrs_covered(
-    r: &mut Raster<'_>,
-    t: &PreparedTri,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-) {
-    r.zless_span_vrs::<false, true>(t, x0, y0, x1, y1);
-}
+
 pub(super) fn zless_lequal_fine_bounds(
     r: &mut Raster<'_>,
     t: &PreparedTri,
@@ -630,36 +515,13 @@ pub(super) fn zless_lequal_fine_covered(
 ) {
     r.zless_span_fine::<true, true>(t, x0, y0, x1, y1);
 }
-pub(super) fn zless_lequal_vrs_bounds(
-    r: &mut Raster<'_>,
-    t: &PreparedTri,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-) {
-    r.zless_span_vrs::<true, false>(t, x0, y0, x1, y1);
-}
-pub(super) fn zless_lequal_vrs_covered(
-    r: &mut Raster<'_>,
-    t: &PreparedTri,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-) {
-    r.zless_span_vrs::<true, true>(t, x0, y0, x1, y1);
-}
 
-pub(super) const ZLESS_SPANS: [ZlessSpanFn; 8] = [
+/// `(lequal << 1) | covered`: each fine span loop keeps its own frame.
+pub(super) const ZLESS_SPANS: [ZlessSpanFn; 4] = [
     zless_less_fine_bounds,
     zless_less_fine_covered,
-    zless_less_vrs_bounds,
-    zless_less_vrs_covered,
     zless_lequal_fine_bounds,
     zless_lequal_fine_covered,
-    zless_lequal_vrs_bounds,
-    zless_lequal_vrs_covered,
 ];
 
 /// Runtime-indexed constant-color dispatch for `tile_tri_opaque_zless`, keeping the
@@ -693,87 +555,11 @@ pub(super) fn zless_const_lequal(
 /// `0` = `LESS`, `1` = `LEQUAL`, selected by the runtime `lequal` field.
 pub(super) const ZLESS_CONST: [ZlessConstFn; 2] = [zless_const_less, zless_const_lequal];
 
-/// Runtime-indexed VRS super-quad eval dispatch, so each eval keeps its own frame and
-/// register allocation instead of living inside `tile_tri_vrs_coarse`.
-pub(super) type VrsEvalCoveredFn =
-    for<'a, 'b> fn(&'a mut Raster<'b>, &PreparedTri, i32, i32, usize) -> bool;
-
-pub(super) fn vrs_eval_covered_less(
-    r: &mut Raster<'_>,
-    t: &PreparedTri,
-    sx: i32,
-    sy: i32,
-    lane_count: usize,
-) -> bool {
-    r.vrs_eval_superquad_covered::<false>(t, sx, sy, lane_count)
-}
-pub(super) fn vrs_eval_covered_lequal(
-    r: &mut Raster<'_>,
-    t: &PreparedTri,
-    sx: i32,
-    sy: i32,
-    lane_count: usize,
-) -> bool {
-    r.vrs_eval_superquad_covered::<true>(t, sx, sy, lane_count)
-}
-
-pub(super) const VRS_EVAL_COVERED: [VrsEvalCoveredFn; 2] =
-    [vrs_eval_covered_less, vrs_eval_covered_lequal];
-
-pub(super) type VrsEvalFn = for<'a, 'b> fn(
-    &'a mut Raster<'b>,
-    &PreparedTri,
-    i32,
-    i32,
-    i32,
-    i32,
-    i32,
-    i32,
-    u32,
-    usize,
-) -> bool;
-
-#[allow(clippy::too_many_arguments)]
-pub(super) fn vrs_eval_less(
-    r: &mut Raster<'_>,
-    t: &PreparedTri,
-    sx: i32,
-    sy: i32,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    flags: u32,
-    lane_count: usize,
-) -> bool {
-    r.vrs_eval_superquad::<false>(t, sx, sy, x0, y0, x1, y1, flags, lane_count)
-}
-#[allow(clippy::too_many_arguments)]
-pub(super) fn vrs_eval_lequal(
-    r: &mut Raster<'_>,
-    t: &PreparedTri,
-    sx: i32,
-    sy: i32,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    flags: u32,
-    lane_count: usize,
-) -> bool {
-    r.vrs_eval_superquad::<true>(t, sx, sy, x0, y0, x1, y1, flags, lane_count)
-}
-
-pub(super) const VRS_EVAL: [VrsEvalFn; 2] = [vrs_eval_less, vrs_eval_lequal];
-
-/// Runtime-indexed tile-walk dispatch so the VRS, solid, and sampled walkers stay
+/// Runtime-indexed tile-walk dispatch so the solid and sampled walkers stay
 /// out of `draw_primitives_with` and keep their own frames and register allocation.
 /// Each entry is duplicated across the runtime `lequal` bit so the index never folds.
 pub(super) type TileWalkFn = for<'a, 'b> fn(&'a mut Raster<'b>, &PreparedTri, Rect, u32);
 
-pub(super) fn tile_walk_vrs_coarse(r: &mut Raster<'_>, tri: &PreparedTri, tile: Rect, _aux: u32) {
-    r.tile_tri_vrs_coarse(tri, tile);
-}
 pub(super) fn tile_walk_solid(r: &mut Raster<'_>, tri: &PreparedTri, tile: Rect, _aux: u32) {
     r.tile_tri_solid_or_stencil(tri, tile);
 }
@@ -811,11 +597,9 @@ pub(super) fn tile_walk_depth_only_lequal(
     r.tile_tri_depth_only::<true>(tri, tile);
 }
 
-/// `(code << 1) | lequal`: `0` = VRS coarse, `1` = solid/stencil, `2` = sampled,
-/// `3` = equal early-Z, `4` = depth-only.
-pub(super) const TILE_WALK: [TileWalkFn; 10] = [
-    tile_walk_vrs_coarse,
-    tile_walk_vrs_coarse,
+/// `(code << 1) | lequal`: `0` = solid/stencil, `1` = sampled, `2` = equal early-Z,
+/// `3` = depth-only.
+pub(super) const TILE_WALK: [TileWalkFn; 8] = [
     tile_walk_solid,
     tile_walk_solid,
     tile_walk_sampled,
@@ -873,7 +657,6 @@ pub(super) const FRAG_DEPTH_FLUSH: [FragDepthFlushFn; 2] =
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gl::GlQuality;
     use crate::shader::compile_and_link;
     use crate::shader::ir::{GlApi, NullSampler};
     use crate::shader::CompiledProgram;
@@ -926,7 +709,6 @@ void main() { gl_FragColor = vec4(1.0); }
         kind: u8,
         t: &mut RenderTarget,
         force: bool,
-        quality: GlQuality,
         mask: u32,
         setup: impl FnOnce(&mut Batch),
     ) -> bool {
@@ -945,7 +727,6 @@ void main() { gl_FragColor = vec4(1.0); }
         setup(&mut batch);
         let mut vm = ShaderVm::new();
         let mut hiz = HizState::default();
-        let mut consts = VrsConsts::default();
         let mut tile = Rect {
             x: 0,
             y: 0,
@@ -979,7 +760,6 @@ void main() { gl_FragColor = vec4(1.0); }
             force_opaque_alpha: force,
             line_batching: false,
             frag_depth: false,
-            vrs_2x2: quality.vrs_2x2,
         });
         let mut raster = Raster::new(
             &mut ctx,
@@ -991,7 +771,6 @@ void main() { gl_FragColor = vec4(1.0); }
             &mut vm,
             None,
             &mut hiz,
-            &mut consts,
             &mut tile,
         );
         assert!(kind <= 6, "kind {kind} has no target flush");
@@ -1005,7 +784,6 @@ void main() { gl_FragColor = vec4(1.0); }
         width: u32,
         height: u32,
         force: bool,
-        quality: GlQuality,
         mask: u32,
         init: &[u8],
         setup: impl FnOnce(&mut Batch),
@@ -1017,7 +795,7 @@ void main() { gl_FragColor = vec4(1.0); }
             };
             px.bytes.copy_from_slice(init);
         }
-        let ok = flush_target(prog, kind, &mut t, force, quality, mask, setup);
+        let ok = flush_target(prog, kind, &mut t, force, mask, setup);
         (t.primary_rgba8().expect("rgba8").to_vec(), ok)
     }
 
@@ -1148,17 +926,8 @@ void main() { gl_FragColor = vec4(1.0); }
                             let src = *src;
                             move |batch: &mut Batch| set_quads(batch, &positions, &src)
                         };
-                        let (got, ok) = flush_kind(
-                            &prog,
-                            kind,
-                            *width,
-                            *height,
-                            force,
-                            GlQuality::exact(),
-                            *mask,
-                            &init,
-                            setup,
-                        );
+                        let (got, ok) =
+                            flush_kind(&prog, kind, *width, *height, force, *mask, &init, setup);
                         assert!(ok, "kind={kind} force={force}");
                         let mut ref_batch = Box::new(Batch::default());
                         ref_batch.reset(0);
@@ -1211,17 +980,7 @@ void main() { gl_FragColor = vec4(1.0); }
                     init[base..base + 4].copy_from_slice(&bytes);
                 }
                 let setup = move |batch: &mut Batch| set_quads(batch, &positions, &src);
-                let (got, ok) = flush_kind(
-                    &prog,
-                    5,
-                    width,
-                    height,
-                    force,
-                    GlQuality::exact(),
-                    mask,
-                    &init,
-                    setup,
-                );
+                let (got, ok) = flush_kind(&prog, 5, width, height, force, mask, &init, setup);
                 assert!(ok, "force={force} batch={batch_idx}");
                 let mut ref_batch = Box::new(Batch::default());
                 ref_batch.reset(0);
@@ -1241,7 +1000,7 @@ void main() { gl_FragColor = vec4(1.0); }
     }
 
     #[test]
-    fn rgba8_target_flush_is_identical_for_exact_and_balanced_quality() {
+    fn rgba8_target_flush_succeeds_for_every_kind() {
         let prog = test_program();
         let width = 6u32;
         let height = 6u32;
@@ -1250,35 +1009,16 @@ void main() { gl_FragColor = vec4(1.0); }
         let init = default_bytes(width, height);
         for kind in 0..=6u8 {
             for force in [false, true] {
-                let make_setup = || {
-                    move |batch: &mut Batch| {
-                        set_quads(batch, &positions, &NORMAL_SRC);
-                    }
+                let setup = move |batch: &mut Batch| {
+                    set_quads(batch, &positions, &NORMAL_SRC);
                 };
-                let (exact, ok_exact) = flush_kind(
-                    &prog,
-                    kind,
-                    width,
-                    height,
-                    force,
-                    GlQuality::exact(),
-                    mask,
-                    &init,
-                    make_setup(),
+                let (pixels, ok) =
+                    flush_kind(&prog, kind, width, height, force, mask, &init, setup);
+                assert!(ok, "kind={kind} force={force}");
+                assert!(
+                    pixels.iter().any(|&b| b != 0),
+                    "kind={kind} force={force} wrote no pixel"
                 );
-                let (balanced, ok_balanced) = flush_kind(
-                    &prog,
-                    kind,
-                    width,
-                    height,
-                    force,
-                    GlQuality::balanced(),
-                    mask,
-                    &init,
-                    make_setup(),
-                );
-                assert!(ok_exact && ok_balanced, "kind={kind} force={force}");
-                assert_eq!(exact, balanced, "kind={kind} force={force}");
             }
         }
     }
@@ -1291,15 +1031,7 @@ void main() { gl_FragColor = vec4(1.0); }
         let mut srgb = RenderTarget::new(8, 8, false, false).expect("target");
         srgb.colors[0] = Some(ColorPlane::new_srgb8_alpha8(8, 8));
         let srgb_before = srgb.primary_rgba8().expect("rgba8").to_vec();
-        assert!(!flush_target(
-            &prog,
-            5,
-            &mut srgb,
-            false,
-            GlQuality::exact(),
-            0xFFFF,
-            setup(),
-        ));
+        assert!(!flush_target(&prog, 5, &mut srgb, false, 0xFFFF, setup()));
         assert_eq!(srgb.primary_rgba8().expect("rgba8"), srgb_before);
 
         let mut short = RenderTarget::new(8, 8, false, false).expect("target");
@@ -1310,15 +1042,7 @@ void main() { gl_FragColor = vec4(1.0); }
             px.bytes.truncate(16);
         }
         let short_before = short.primary_rgba8().expect("rgba8").to_vec();
-        assert!(!flush_target(
-            &prog,
-            5,
-            &mut short,
-            false,
-            GlQuality::exact(),
-            0xFFFF,
-            setup(),
-        ));
+        assert!(!flush_target(&prog, 5, &mut short, false, 0xFFFF, setup()));
         assert_eq!(short.primary_rgba8().expect("rgba8"), short_before);
     }
 }

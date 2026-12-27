@@ -59,11 +59,7 @@ pub struct BoundSamplers<'a> {
     pub(crate) plans: [Option<Sampler2DPlan<'a>>; MAX_SAMPLERS],
 }
 
-/// Implicit-LOD offset for a 4x4 super-quad: its four lane centres are 2 pixels apart, so
-/// the sampled `rho` is twice the per-pixel value and `log2(rho)` is one level too high.
-pub const SUPER_QUAD_LOD_BIAS: f32 = -1.0;
-
-/// `2^x` for the whole biases `set_coarse_lod` uses, with the libm call kept out of line
+/// `2^x` for the whole biases a sampler state may carry, with the libm call kept out of line
 /// so hot mixed-filter paths carry no vector values across a call.
 #[inline(always)]
 pub(super) fn exp2_bias_exact(x: f32) -> f32 {
@@ -83,16 +79,6 @@ pub(super) fn exp2_bias_exact(x: f32) -> f32 {
 #[inline(never)]
 pub(super) fn exp2_libm(x: f32) -> f32 {
     x.exp2()
-}
-
-/// Copies `state` with `bias` added to its implicit-LOD offset; `0.0` returns it unchanged.
-#[inline(always)]
-pub(super) fn with_lod_bias(state: &SamplerState, bias: f32) -> SamplerState {
-    let mut state = *state;
-    if bias != 0.0 {
-        state.lod_bias += bias;
-    }
-    state
 }
 
 /// The 16-wide implicit-LOD 2D sampler body, on a borrowed sampler state.
@@ -327,25 +313,6 @@ batch_2d_16!(sample_f16_16, |state, plan, u, v, qm, out| {
         .is_some_and(|level| sample_f16_level_4quads(level, state, state.min_filter, u, v, qm, out))
 });
 
-/// Coarse-LOD biased variant of [`sample_2d_16_bound_plan`], outlined so the hot path keeps
-/// no biased `SamplerState` in its frame.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sample_2d_16_biased(
-    tex: &Texture,
-    state: &SamplerState,
-    plan: &Sampler2DPlan<'_>,
-    bias: f32,
-    u: &Lane16,
-    v: &Lane16,
-    active: &Lane16,
-    out: &mut [Lane16; 4],
-) {
-    let biased = with_lod_bias(state, bias);
-    sample_2d_16_bound_plan(&biased, plan, u, v, active, out);
-    swizzle_depth_16(out, tex.depth_red_only(&biased));
-}
-
 /// The 16-wide cube sampler body, on a borrowed sampler state.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -378,24 +345,6 @@ pub(super) fn sample_cube_16_bound(
     }
 }
 
-/// Coarse-LOD biased variant of [`sample_cube_16_bound`].
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sample_cube_16_biased(
-    tex: &Texture,
-    state: &SamplerState,
-    bias: f32,
-    x: &Lane16,
-    y: &Lane16,
-    z: &Lane16,
-    active: &Lane16,
-    out: &mut [Lane16; 4],
-) {
-    let biased = with_lod_bias(state, bias);
-    sample_cube_16_bound(tex, &biased, x, y, z, active, out);
-    swizzle_depth_16(out, tex.depth_red_only(&biased));
-}
-
 impl<'a> BoundSamplers<'a> {
     pub fn new() -> Self {
         Self {
@@ -404,42 +353,7 @@ impl<'a> BoundSamplers<'a> {
         }
     }
 
-    /// Sets the implicit-LOD offset on every bound unit. `true` selects the 4x4 super-quad
-    /// bias; `false` restores the per-pixel 2x2 behaviour, the default for every draw.
-    pub fn set_coarse_lod(&mut self, enabled: bool) {
-        let bias = if enabled { SUPER_QUAD_LOD_BIAS } else { 0.0 };
-        for (_, state) in self.units.iter_mut().flatten() {
-            state.lod_bias = bias;
-        }
-    }
-
-    /// True when a bound sampler samples mipmaps or uses different min/mag filters, so its
-    /// implicit LOD reads lane derivatives. A `false` draw needs no 4x4 helper lanes.
-    pub fn any_mip_or_dual_filter(&self) -> bool {
-        self.units.iter().flatten().any(|(_, state)| {
-            state.mip_filter != MipFilterMode::None || state.min_filter != state.mag_filter
-        })
-    }
-
-    /// True when a bound sampler reads exact texels or depth compare values, which a 2x2
-    /// quad-centre sample cannot reconstruct: `NEAREST` filters, shadow compare modes,
-    /// integer textures, or array/3D samplers whose implicit LOD reads lane spacing (the
-    /// coarse-VRS 2-pixel bias is only plumbed through the 2D and cube entry points).
-    pub fn has_vrs_incompatible_sampler(&self) -> bool {
-        self.units.iter().flatten().any(|(tex, state)| {
-            state.min_filter == FilterMode::Nearest
-                || state.mag_filter == FilterMode::Nearest
-                || state.compare_mode != 0
-                || tex
-                    .level_format(0, state.base_level)
-                    .is_some_and(TexFormat::is_integer)
-                || (matches!(tex.target, TextureTarget::Tex2DArray | TextureTarget::Tex3D)
-                    && (state.mip_filter != MipFilterMode::None
-                        || state.min_filter != state.mag_filter))
-        })
-    }
-
-    /// The 16-wide implicit-LOD 2D sampler with an extra LOD `bias` on every bound unit.
+    /// The 16-wide implicit-LOD 2D sampler.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sample_2d_16_at(
@@ -449,7 +363,6 @@ impl<'a> BoundSamplers<'a> {
         v: &Lane16,
         active: &Lane16,
         out: &mut [Lane16; 4],
-        bias: f32,
     ) {
         let Some((tex, state)) = self.get(sampler) else {
             fill_missing(active, out);
@@ -465,22 +378,18 @@ impl<'a> BoundSamplers<'a> {
             swizzle_depth_16(out, tex.depth_red_only(state));
             return;
         };
-        if bias == 0.0 {
-            let qm = quad_mask(active, out);
-            if qm != 0
-                && !plan
-                    .sample_fn
-                    .is_some_and(|f| f(state, plan, u, v, qm, out))
-            {
-                sample_2d_16_general(state, plan, u, v, active, qm, out);
-            }
-            swizzle_depth_16(out, tex.depth_red_only(state));
-        } else {
-            sample_2d_16_biased(tex, state, plan, bias, u, v, active, out);
+        let qm = quad_mask(active, out);
+        if qm != 0
+            && !plan
+                .sample_fn
+                .is_some_and(|f| f(state, plan, u, v, qm, out))
+        {
+            sample_2d_16_general(state, plan, u, v, active, qm, out);
         }
+        swizzle_depth_16(out, tex.depth_red_only(state));
     }
 
-    /// The 16-wide implicit-LOD cube sampler with an extra LOD `bias` on every bound unit.
+    /// The 16-wide implicit-LOD cube sampler.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sample_cube_16_at(
         &self,
@@ -490,7 +399,6 @@ impl<'a> BoundSamplers<'a> {
         z: &Lane16,
         active: &Lane16,
         out: &mut [Lane16; 4],
-        bias: f32,
     ) {
         let Some((tex, state)) = self.get(sampler) else {
             fill_missing(active, out);
@@ -500,11 +408,8 @@ impl<'a> BoundSamplers<'a> {
             fill_missing(active, out);
             return;
         }
-        if bias == 0.0 {
-            sample_cube_16_bound(tex, state, x, y, z, active, out);
-        } else {
-            sample_cube_16_biased(tex, state, bias, x, y, z, active, out);
-        }
+        sample_cube_16_bound(tex, state, x, y, z, active, out);
+
         swizzle_depth_16(out, tex.depth_red_only(state));
     }
 
@@ -972,164 +877,5 @@ impl<'a> BoundSamplers<'a> {
 impl Default for BoundSamplers<'_> {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// Delegating sampler that shifts every implicit 2D/cube LOD by [`SUPER_QUAD_LOD_BIAS`], so
-/// the VM recovers the true screen-space level from 2-pixel-spaced super-quad lane centres.
-/// Every explicit-LOD and unfiltered path forwards unchanged.
-pub struct CoarseLodSampler<'a> {
-    inner: &'a dyn TextureSampler,
-}
-
-impl<'a> CoarseLodSampler<'a> {
-    pub fn new(inner: &'a dyn TextureSampler) -> Self {
-        Self { inner }
-    }
-}
-
-/// Expands each listed `fn` into a delegation of that method to `self.inner`.
-macro_rules! delegate_sampler_method {
-    ($($(#[$attr:meta])* fn $name:ident($($arg:ident : $ty:ty),*) $(-> $ret:ty)?;)*) => {
-        $(
-            $(#[$attr])*
-            fn $name(&self $(, $arg: $ty)*) $(-> $ret)? {
-                self.inner.$name($($arg),*)
-            }
-        )*
-    };
-}
-
-/// Forwards every [`TextureSampler`] method the LOD wrappers leave unchanged.
-macro_rules! delegate_texture_sampler_methods {
-    () => {
-        delegate_sampler_method! {
-            fn any_mip_or_dual_filter() -> bool;
-            fn has_vrs_incompatible_sampler() -> bool;
-            fn fast_2d_unit(sampler: u8) -> Option<Fast2DUnit<'_>>;
-            fn fast_shadow_unit(sampler: u8) -> Option<crate::shader::ir::FastShadowUnit<'_>>;
-            fn is_missing_2d(sampler: u8) -> bool;
-            fn sample_2d_lod_16(sampler: u8, u: &Lane16, v: &Lane16, lod: &Lane16,
-                active: &Lane16, out: &mut [Lane16; 4]);
-            fn sample_2d(sampler: u8, u: Lane4, v: Lane4) -> [Lane4; 4];
-            fn sample_2d_lod(sampler: u8, u: Lane4, v: Lane4, lod: Lane4) -> [Lane4; 4];
-            fn sample_cube(sampler: u8, x: Lane4, y: Lane4, z: Lane4) -> [Lane4; 4];
-            fn texel_fetch_2d(sampler: u8, x: Lane4, y: Lane4, lod: Lane4) -> [Lane4; 4];
-            fn texel_fetch_2d_16(sampler: u8, x: &Lane16, y: &Lane16, lod: &Lane16,
-                active: &Lane16, out: &mut [Lane16; 4]);
-            fn texture_size_2d(sampler: u8, lod: i32) -> (f32, f32);
-            #[allow(clippy::too_many_arguments)]
-            fn sample_cube_lod_16(slot: usize, x: &Lane16, y: &Lane16, z: &Lane16,
-                lod: &Lane16, active: &Lane16, out: &mut [Lane16; 4]);
-            fn sample_2d_shadow_16(slot: usize, u: &Lane16, v: &Lane16, ref_z: &Lane16,
-                active: &Lane16) -> Lane16;
-            fn sample_cube_shadow_16(slot: usize, x: &Lane16, y: &Lane16, z: &Lane16,
-                ref_z: &Lane16, active: &Lane16) -> Lane16;
-            fn sample_2d_array_shadow_16(slot: usize, u: &Lane16, v: &Lane16, layer: &Lane16,
-                ref_z: &Lane16, active: &Lane16) -> Lane16;
-            fn sample_2d_array_16(slot: usize, u: &Lane16, v: &Lane16, layer: &Lane16,
-                active: &Lane16, out: &mut [Lane16; 4]);
-            #[allow(clippy::too_many_arguments)]
-            fn sample_2d_array_lod_16(slot: usize, u: &Lane16, v: &Lane16, layer: &Lane16,
-                lod: &Lane16, active: &Lane16, out: &mut [Lane16; 4]);
-            fn sample_3d_16(slot: usize, u: &Lane16, v: &Lane16, w: &Lane16,
-                active: &Lane16, out: &mut [Lane16; 4]);
-            #[allow(clippy::too_many_arguments)]
-            fn sample_3d_lod_16(slot: usize, u: &Lane16, v: &Lane16, w: &Lane16,
-                lod: &Lane16, active: &Lane16, out: &mut [Lane16; 4]);
-            #[allow(clippy::too_many_arguments)]
-            fn texel_fetch_2d_array_16(slot: usize, x: &Lane16, y: &Lane16,
-                layer: &Lane16, lod: &Lane16, active: &Lane16, out: &mut [Lane16; 4]);
-            #[allow(clippy::too_many_arguments)]
-            fn texel_fetch_3d_16(slot: usize, x: &Lane16, y: &Lane16, z: &Lane16,
-                lod: &Lane16, active: &Lane16, out: &mut [Lane16; 4]);
-            fn texture_size_3d(slot: usize, lod: i32) -> (u32, u32, u32);
-        }
-    };
-}
-
-impl TextureSampler for CoarseLodSampler<'_> {
-    delegate_texture_sampler_methods!();
-
-    fn sample_2d_16(
-        &self,
-        sampler: u8,
-        u: &Lane16,
-        v: &Lane16,
-        active: &Lane16,
-        out: &mut [Lane16; 4],
-    ) {
-        self.inner
-            .sample_2d_16_biased(sampler, u, v, active, out, SUPER_QUAD_LOD_BIAS);
-    }
-
-    fn sample_cube_16(
-        &self,
-        sampler: u8,
-        x: &Lane16,
-        y: &Lane16,
-        z: &Lane16,
-        active: &Lane16,
-        out: &mut [Lane16; 4],
-    ) {
-        self.inner
-            .sample_cube_16_biased(sampler, x, y, z, active, out, SUPER_QUAD_LOD_BIAS);
-    }
-}
-
-/// Delegating sampler that samples each tight 2x2 VRS quad with analytic screen-space UV
-/// gradients for mipmap LOD instead of lane-neighbour finite differences.
-pub struct Grad2DLodSampler<'a> {
-    inner: &'a dyn TextureSampler,
-    du_dx: &'a Lane16,
-    du_dy: &'a Lane16,
-    dv_dx: &'a Lane16,
-    dv_dy: &'a Lane16,
-}
-
-impl<'a> Grad2DLodSampler<'a> {
-    pub fn new(
-        inner: &'a dyn TextureSampler,
-        du_dx: &'a Lane16,
-        du_dy: &'a Lane16,
-        dv_dx: &'a Lane16,
-        dv_dy: &'a Lane16,
-    ) -> Self {
-        Self {
-            inner,
-            du_dx,
-            du_dy,
-            dv_dx,
-            dv_dy,
-        }
-    }
-}
-
-impl TextureSampler for Grad2DLodSampler<'_> {
-    delegate_texture_sampler_methods!();
-
-    fn sample_2d_16(
-        &self,
-        sampler: u8,
-        u: &Lane16,
-        v: &Lane16,
-        active: &Lane16,
-        out: &mut [Lane16; 4],
-    ) {
-        self.inner.sample_2d_grad_16(
-            sampler, u, v, self.du_dx, self.du_dy, self.dv_dx, self.dv_dy, active, out,
-        );
-    }
-
-    fn sample_cube_16(
-        &self,
-        sampler: u8,
-        x: &Lane16,
-        y: &Lane16,
-        z: &Lane16,
-        active: &Lane16,
-        out: &mut [Lane16; 4],
-    ) {
-        self.inner.sample_cube_16(sampler, x, y, z, active, out);
     }
 }

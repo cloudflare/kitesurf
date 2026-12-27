@@ -1274,19 +1274,6 @@ pub(super) fn render_sequence(
     (t, rows)
 }
 
-/// Asserts the tiled path (dirty-row stores, clean-tile loads) matches the per-pixel path.
-pub(super) fn assert_tiled_matches_untiled(
-    w: u32,
-    h: u32,
-    setup: impl Fn(&mut RenderTarget) + Copy,
-    draws: &[TestDraw<'_>],
-) -> (RenderTarget, usize) {
-    let (tiled, rows) = render_sequence(w, h, false, setup, draws);
-    let (untiled, _) = render_sequence(w, h, true, setup, draws);
-    assert_identical(&tiled, &untiled);
-    (tiled, rows)
-}
-
 pub(super) fn blend_src_alpha() -> BlendState {
     BlendState {
         enabled: true,

@@ -93,6 +93,7 @@ pub(super) fn nearest_mip_level_from_rho_sq(rho_sq: f32, exp_offset: i32, max: u
 }
 
 /// Four-lane [`nearest_mip_level_from_rho_sq`], matching the scalar helper on every `f32`.
+#[cfg(test)]
 #[inline(always)]
 pub(super) fn nearest_mip_levels_lane4(rho_sq: Lane4, exp_offset: i32, max: usize) -> [u8; 4] {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -854,11 +855,6 @@ pub(super) fn mip_filter(mag_bits: u8, q: usize, state: &SamplerState) -> Filter
         state.min_filter
     }
 }
-
-/// Factor below `2 * mag_rho_sq` that keeps `log2` polynomial error under level `0.5`.
-pub(super) const LEVEL0_RHO_SQ_MARGIN: f32 = 1.999;
-/// Largest bias where a zero-rho `-63 + bias` analytic LOD still rounds to level 0.
-pub(super) const ZERO_RHO_LEVEL0_MAX_BIAS: f32 = 63.5;
 
 /// Pre-clamped quad LODs with the same lane clamp as [`SamplerState::clamp_lod`].
 #[inline(always)]

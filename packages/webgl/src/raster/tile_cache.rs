@@ -829,7 +829,6 @@ mod tests {
             force_opaque_alpha: false,
             line_batching: false,
             frag_depth: false,
-            vrs_2x2: false,
         }
     }
 

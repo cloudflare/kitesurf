@@ -4,27 +4,6 @@
 
 use super::*;
 
-/// Merges the blocks a VRS flush fully overwrote into the tile Hi-Z bound, four at a time.
-/// Each lane picks the same operand as `f32::min` for NaN, equal, and signed-zero inputs.
-#[inline(always)]
-fn merge_hiz_written(cache: &mut TileCache, hiz_written: &[u64; 16], hiz_written_z: &[f32; 16]) {
-    let written = hiz_written.as_chunks::<4>().0;
-    let zs = hiz_written_z.as_chunks::<4>().0;
-    let maxes = cache.hiz_max.as_chunks_mut::<4>().0;
-    for ((w, z), max) in written.iter().zip(zs.iter()).zip(maxes.iter_mut()) {
-        let full = Lane4::mask_from_bools([
-            w[0] == u64::MAX,
-            w[1] == u64::MAX,
-            w[2] == u64::MAX,
-            w[3] == u64::MAX,
-        ]);
-        let cur = Lane4::from_f32s(max[0], max[1], max[2], max[3]);
-        let z = Lane4::from_f32s(z[0], z[1], z[2], z[3]);
-        let pick_z = full.and(z.ne(z).not()).and(cur.ne(cur).or(cur.gt(z)));
-        *max = Lane4::select(pick_z, z, cur).to_f32s();
-    }
-}
-
 impl<'a> Raster<'a> {
     /// Path B: commits one quad without the VM, interpolating only used varyings.
     #[inline(never)]
@@ -135,16 +114,8 @@ impl<'a> Raster<'a> {
     /// across the call; `sink` is never read.
     #[inline(never)]
     pub(super) fn flush(&mut self) {
-        debug_assert_eq!(
-            self.batch.vrs_stage_len, 0,
-            "VRS stage must be flushed before flush"
-        );
         self.zless.sink = self.zless.sink.wrapping_add(1);
-        let pending = if self.vrs {
-            self.batch.vrs_quads
-        } else {
-            self.batch.quads
-        };
+        let pending = self.batch.quads;
         if pending == 0 {
             self.batch.multi_tri = false;
             return;
@@ -153,11 +124,9 @@ impl<'a> Raster<'a> {
         let early = self.batch.early_ok;
         let front = self.batch.front;
         // A depth-only kernel writes the early-Z depth and no color at all.
-        let vrs = self.vrs;
-        let depth_only = !vrs && matches!(self.native_kernel, Some(NativeFragKernel::DepthOnly));
-        if vrs || depth_only {
-            let code = usize::from(!vrs);
-            EARLY_COLD_FLUSH[code](self, cov, early, front);
+        let depth_only = matches!(self.native_kernel, Some(NativeFragKernel::DepthOnly));
+        if depth_only {
+            cold_flush_native_depth(self, cov, early, front);
             self.reset_batch();
             return;
         }
@@ -222,65 +191,6 @@ impl<'a> Raster<'a> {
         };
         LATE_COLD_FLUSH[code](self, alive_bits, early, front);
         self.reset_batch();
-    }
-
-    /// 2x2 VRS flush: one shader invocation shaded 16 quad centres; each centre colour is
-    /// broadcast to every covered pixel of its quad, with full-resolution depth writes.
-    #[inline(never)]
-    pub(super) fn flush_vrs(&mut self) {
-        let tile = *self.tile;
-        let n = self.batch.vrs_quads.min(VRS_QUADS);
-        let cov = self.batch.cov;
-        let front = self.batch.front;
-        self.exec_vrs(cov, front);
-        let write_depth = self.flush_write_depth;
-        let kind = self.blend_fast;
-        let alpha_or = self.flush_alpha_or;
-        // The bound is only tightened from blocks this draw completely overwrote, so the
-        // written pixels and their highest depth are tracked per block and merged below.
-        let track = write_depth && self.hiz_track;
-        if self.cache.is_none() {
-            if self.f32_flush_kind != 0 {
-                VRS_F32_FLUSH[usize::from(self.f32_flush_kind == 2)](self);
-            }
-            return;
-        }
-        let rows = self.batch.vrs_rows;
-        self.ensure_color_rows(rows);
-        {
-            let batch = &*self.batch;
-            let Some(cache) = self.cache.as_deref_mut() else {
-                return;
-            };
-            let hiz_written = &mut self.hiz.written;
-            let hiz_written_z = &mut self.hiz.written_z;
-            let code = usize::from(kind != BlendFastKind::None);
-            let tainted = VRS_CACHE_FLUSH[code](
-                cache,
-                batch,
-                tile.x,
-                tile.y,
-                n,
-                write_depth,
-                track,
-                alpha_or,
-                kind,
-                hiz_written,
-                hiz_written_z,
-            );
-            cache.dirty_color |= rows;
-            if write_depth {
-                cache.dirty_depth |= rows;
-            }
-            if track {
-                if tainted {
-                    self.hiz.tainted = true;
-                    cache.hiz_valid = false;
-                } else if cache.hiz_valid {
-                    merge_hiz_written(cache, hiz_written, hiz_written_z);
-                }
-            }
-        }
     }
 
     /// Runs the recognized non-discard native kernel, falling back to the VM when a slot is
@@ -441,70 +351,10 @@ impl<'a> Raster<'a> {
         )
     }
 
-    /// VRS sibling of `exec_frag`: a coarse batch samples through the biased LOD wrapper, so
-    /// a mipmapped native kernel keeps the same half-derivative scale the VM would see.
-    #[inline(never)]
-    pub(super) fn exec_vrs(&mut self, cov: u32, front: bool) {
-        if let Some(kernel) = self.native_kernel {
-            if !matches!(kernel, NativeFragKernel::DepthOnly) && !kernel.uses_discard() {
-                let ctx = self.ctx;
-                let use_grad = self.vrs && self.vrs_uv_slots.is_some();
-                let use_coarse = self.vrs && self.vrs_coarse;
-                let Batch {
-                    fs_in,
-                    outs,
-                    tape_regs,
-                    vrs_du_dx,
-                    vrs_du_dy,
-                    vrs_dv_dx,
-                    vrs_dv_dy,
-                    ..
-                } = &mut *self.batch;
-                let grad = if use_grad {
-                    Some(Grad2DLodSampler::new(
-                        ctx.samplers,
-                        vrs_du_dx,
-                        vrs_du_dy,
-                        vrs_dv_dx,
-                        vrs_dv_dy,
-                    ))
-                } else {
-                    None
-                };
-                let coarse = use_coarse.then(|| CoarseLodSampler::new(ctx.samplers));
-                let samplers: &dyn TextureSampler = match (&grad, &coarse) {
-                    (Some(grad), _) => grad,
-                    (None, Some(coarse)) => coarse,
-                    (None, None) => ctx.samplers,
-                };
-                if kernel.eval_color_fast(
-                    fs_in.as_slice(),
-                    ctx.fs_uniforms,
-                    samplers,
-                    &self.fast_2d,
-                    mask16(cov),
-                    &mut outs[..],
-                    tape_regs,
-                ) {
-                    #[cfg(test)]
-                    {
-                        self.native_evals += 1;
-                    }
-                    return;
-                }
-            }
-        }
-        let _ = self.exec(cov, front);
-    }
-
     /// Runs the fragment stage for the queued quads and returns the surviving lanes.
     pub(super) fn exec(&mut self, cov: u32, front: bool) -> Lane16 {
         let ctx = self.ctx;
-        // A coarse VRS batch packs 4x4 super-quad centres, so implicit LOD needs the -1 bias
-        // and an explicit derivative must halve its two-pixel lane difference.
-        let use_grad = self.vrs && self.vrs_uv_slots.is_some();
-        let use_coarse = self.vrs && self.vrs_coarse;
-        self.vm.set_deriv_scale(if use_coarse { 0.5 } else { 1.0 });
+        self.vm.set_deriv_scale(1.0);
         let mask = ctx.builtin_mask;
         if mask != 0 {
             if mask & (1 << builtin_id::FRAG_COORD_X) != 0 {
@@ -539,29 +389,9 @@ impl<'a> Raster<'a> {
             outs,
             builtins,
             zero_builtins,
-            vrs_du_dx,
-            vrs_du_dy,
-            vrs_dv_dx,
-            vrs_dv_dy,
             ..
         } = &mut *self.batch;
-        let grad = if use_grad {
-            Some(Grad2DLodSampler::new(
-                ctx.samplers,
-                vrs_du_dx,
-                vrs_du_dy,
-                vrs_dv_dx,
-                vrs_dv_dy,
-            ))
-        } else {
-            None
-        };
-        let coarse = use_coarse.then(|| CoarseLodSampler::new(ctx.samplers));
-        let samplers: &dyn TextureSampler = match (&grad, &coarse) {
-            (Some(grad), _) => grad,
-            (None, Some(coarse)) => coarse,
-            (None, None) => ctx.samplers,
-        };
+        let samplers: &dyn TextureSampler = ctx.samplers;
         if !self.vm_ready {
             self.vm
                 .init_draw(&ctx.program.fs, ctx.fs_uniforms, samplers);
@@ -588,208 +418,9 @@ impl<'a> Raster<'a> {
     #[inline(always)]
     pub(super) fn reset_batch(&mut self) {
         self.batch.quads = 0;
-        self.batch.vrs_quads = 0;
-        self.batch.vrs_rows = 0;
         self.batch.rows = 0;
-        self.batch.vrs_stage_start = 0;
-        self.batch.vrs_stage_len = 0;
         self.batch.cov = 0;
         self.batch.early_ok = 0;
         self.batch.multi_tri = false;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::shader::compile_and_link;
-    use crate::shader::ir::{GlApi, NullSampler};
-    use crate::target::{CompareFunc, DepthState};
-
-    const VS: &str = r#"
-precision highp float;
-attribute vec2 a_pos;
-void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }
-"#;
-
-    const FS: &str = r#"
-precision highp float;
-void main() { gl_FragColor = vec4(0.25, 0.5, 0.75, 1.0); }
-"#;
-
-    fn vrs_flush(quads: &[(i32, i32)], blend_fast: BlendFastKind, z_value: f32) -> TileCache {
-        let prog = compile_and_link(VS, FS, GlApi::WebGl1, &[]).expect("program links");
-        let tile = Rect {
-            x: 0,
-            y: 0,
-            w: 32,
-            h: 32,
-        };
-        let st = DrawState {
-            viewport: tile,
-            depth: DepthState {
-                test_enabled: true,
-                write_mask: true,
-                func: CompareFunc::Less,
-                ..DepthState::default()
-            },
-            ..DrawState::default()
-        };
-        let mut t = RenderTarget::new(32, 32, true, true).expect("render target");
-        let mut cache = TileCache {
-            color: [[10, 20, 30, 40]; TILE_PIXELS],
-            loaded_color: u32::MAX,
-            hiz_valid: true,
-            hiz_max: [1.0; 16],
-            ..TileCache::default()
-        };
-        let mut batch = Box::new(Batch::default());
-        batch.reset(0);
-        let mut vm = ShaderVm::new();
-        let mut hiz = HizState::default();
-        let mut consts = VrsConsts::default();
-        let mut tile_ref = tile;
-        let samplers = NullSampler;
-        let mut ctx = Box::new(DrawCtx {
-            program: &prog,
-            fs_uniforms: &[],
-            samplers: &samplers,
-            state: &st,
-            clip: tile,
-            height: 32.0,
-            vary_stride: 0,
-            flat_mask: 0,
-            uses_discard: false,
-            fast_color: None,
-            fast_rgba: None,
-            fast_packed: None,
-            color_outputs: 1,
-            writes_color: true,
-            has_depth: true,
-            has_stencil: false,
-            cache: CachePlan {
-                color: true,
-                depth_load: true,
-                depth_store: true,
-                stencil_load: false,
-                stencil_store: false,
-            },
-            builtin_mask: 0,
-            needs_depth: true,
-            has_pixel_test: true,
-            opaque_direct_color: false,
-            color_is_rgba8: true,
-            force_opaque_alpha: false,
-            line_batching: false,
-            frag_depth: false,
-            vrs_2x2: true,
-        });
-        let tri = PreparedTri {
-            pos: [[0.0, 0.0], [8.0, 0.0], [0.0, 8.0]],
-            z: [z_value; 3],
-            inv_w: [1.0; 3],
-            inv_area: 0.25,
-            depth_bias: 0.0,
-            min: [0, 0],
-            max: [32, 32],
-            front_facing: true,
-            inv_inv_w: 1.0,
-            vary_base: 0,
-        };
-        {
-            let mut raster = Raster::new(
-                &mut ctx,
-                &[],
-                &[],
-                &mut batch,
-                &mut t,
-                Some(&mut cache),
-                &mut vm,
-                None,
-                &mut hiz,
-                &mut consts,
-                &mut tile_ref,
-            );
-            raster.vrs = true;
-            raster.vrs_coarse = false;
-            raster.blend_fast = blend_fast;
-            raster.hiz_track = true;
-            raster.flush_write_depth = true;
-            let w1 = Lane4::from_f32s(0.1, 0.2, 0.3, 0.4);
-            let w2 = Lane4::from_f32s(0.4, 0.3, 0.2, 0.1);
-            let z = Lane4::splat_f32(z_value);
-            for &(qx, qy) in quads {
-                raster.push_vrs_quad(&tri, qx, qy, 0xF, 0xF, w1, w2, z, &[]);
-            }
-            if quads.len() < VRS_QUADS {
-                raster.finish_staged_vrs(&tri);
-                raster.flush_vrs();
-            }
-        }
-        cache
-    }
-
-    #[test]
-    fn merge_hiz_written_matches_scalar_min() {
-        let mut written = [0u64; 16];
-        let mut z = [0.0f32; 16];
-        let mut max = [0.0f32; 16];
-        let values = [0.0, -0.0, 0.125, 0.5, -0.25, f32::NAN, f32::INFINITY, 1.0];
-        for b in 0..16 {
-            written[b] = if b % 3 == 0 { u64::MAX } else { b as u64 };
-            z[b] = values[b % values.len()];
-            max[b] = values[(b + 3) % values.len()];
-        }
-        let mut cache = TileCache {
-            hiz_max: max,
-            ..TileCache::default()
-        };
-        let mut expected = max;
-        for b in 0..16 {
-            if written[b] == u64::MAX {
-                expected[b] = max[b].min(z[b]);
-            }
-        }
-        merge_hiz_written(&mut cache, &written, &z);
-        for (b, &want) in expected.iter().enumerate() {
-            assert_eq!(cache.hiz_max[b].to_bits(), want.to_bits(), "block {b}");
-        }
-    }
-
-    #[test]
-    fn flush_vrs_partial_and_blend_keep_depth_and_color_parity() {
-        let expected = pack_u8x4([0.25, 0.5, 0.75, 1.0]);
-        let quads = [(0, 0), (2, 0), (4, 0)];
-        for blend in [
-            BlendFastKind::None,
-            BlendFastKind::SrcAlpha { alpha_one: false },
-        ] {
-            let cache = vrs_flush(&quads, blend, 0.25);
-            assert_eq!(cache.color[0], expected, "blend {blend:?}");
-            assert_eq!(cache.depth[0], 0.25, "blend {blend:?}");
-            assert_eq!(cache.dirty_color, 0b11, "blend {blend:?}");
-            assert_eq!(cache.dirty_depth, 0b11, "blend {blend:?}");
-            assert_eq!(cache.hiz_max[0], 1.0, "blend {blend:?}");
-        }
-    }
-
-    #[test]
-    fn flush_vrs_full_block_tightens_hiz_bound() {
-        let expected = pack_u8x4([0.25, 0.5, 0.75, 1.0]);
-        let mut quads = Vec::new();
-        for qy in [0, 2, 4, 6] {
-            for qx in [0, 2, 4, 6] {
-                quads.push((qx, qy));
-            }
-        }
-        let cache = vrs_flush(&quads, BlendFastKind::None, 0.25);
-        assert_eq!(quads.len(), VRS_QUADS);
-        assert_eq!(cache.color[0], expected);
-        assert_eq!(cache.depth[0], 0.25);
-        assert_eq!(cache.dirty_color, 0xFF);
-        assert_eq!(cache.dirty_depth, 0xFF);
-        assert_eq!(cache.hiz_max[0], 0.25);
-        assert_eq!(cache.hiz_max[1], 1.0);
-        assert_eq!(cache.color[8 * TILE_STRIDE + 8], [10, 20, 30, 40]);
     }
 }

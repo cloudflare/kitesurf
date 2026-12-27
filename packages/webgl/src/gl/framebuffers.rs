@@ -3146,7 +3146,7 @@ impl GlContext {
             self.adjust_fbo_color_attachments(id, color_mask);
         }
         let mut written = [None; MAX_MRT_OUTPUTS + 2];
-        let y_flip_store = self.quality.vrs_2x2;
+        let y_flip_store = self.quality.shared_fbo_sync;
         let clean = {
             let Some(fbo) = self.framebuffers.get_mut(&id) else {
                 self.forget_dirty_fbo(id);

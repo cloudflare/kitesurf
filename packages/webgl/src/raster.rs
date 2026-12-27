@@ -24,7 +24,7 @@ use crate::target::{
     blend_rgba, stencil_test, stencil_write, BlendEquation, BlendFactor, BlendState, ColorFormat,
     ColorPlane, CompareFunc, Rect, RenderTarget, StencilFace, StencilOp,
 };
-use crate::texture::{CoarseLodSampler, Fast2DUnit, Grad2DLodSampler};
+use crate::texture::Fast2DUnit;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use core::arch::wasm32::{
@@ -88,19 +88,11 @@ const TILE_STRIDE: usize = TILE_SIZE as usize;
 const TILE_MASK: usize = TILE_PIXELS - 1;
 /// Mask that folds a quad slot index into `0..QUADS_PER_BATCH` with no bounds check.
 const QUAD_MASK: usize = QUADS_PER_BATCH - 1;
-/// Quads packed into one 16-lane batch by 2x2 variable-rate shading: one centre sample per
-/// lane instead of one pixel per lane.
-const VRS_QUADS: usize = LANES_PER_BATCH;
 /// Maximum quad columns one tile can touch for the affine strip column scratch: 32 pixels
 /// on a quad grid starting one pixel before an odd tile origin.
 const AFFINE_COLS: usize = 18;
-/// Clipped box span one axis needs before 4x4 super-quad packing beats the per-quad walk.
-/// Tight 2x2 VRS handles varying-UV mipmapped draws; coarse VRS serves computed-UV and cubemap
-/// draws, where an 8x4 tile clip (including 4..7px tile-edge overhangs) beats per-quad fallback.
-const VRS_COARSE_SPAN: i32 = 8;
-/// Clipped box span both axes need before the coarse walk is considered at all: one super-quad.
-const VRS_COARSE_MIN: i32 = 4;
-/// `builtin_id::*` bits that read `gl_FragCoord`, which a quad-centre sample cannot reproduce.
+/// `builtin_id::*` bits that read `gl_FragCoord`.
+#[cfg(test)]
 const FRAG_COORD_MASK: u16 = (1 << builtin_id::FRAG_COORD_X)
     | (1 << builtin_id::FRAG_COORD_Y)
     | (1 << builtin_id::FRAG_COORD_Z)
@@ -122,16 +114,6 @@ struct CachePlan {
     depth_store: bool,
     stencil_load: bool,
     stencil_store: bool,
-}
-
-/// Pre-splatted coarse-VRS edge and depth constants, refreshed once per triangle.
-struct VrsConsts {
-    ea: [Lane4; 3],
-    eb: [Lane4; 3],
-    ec: [Lane4; 3],
-    eth: [Lane4; 3],
-    zc: [Lane4; 3],
-    inv_area: Lane4,
 }
 
 /// Per-tile Hi-Z coverage written by the current triangle and running max depth.
@@ -275,8 +257,6 @@ struct DrawCtx<'a> {
     line_batching: bool,
     /// The fragment shader writes `gl_FragDepth`, so window depth comes from the shader.
     frag_depth: bool,
-    /// Context quality toggle: pack 16 quad centres into one 16-lane fragment batch.
-    vrs_2x2: bool,
 }
 
 /// Per-draw scratch for one 16-lane fragment batch, reused across draws.
@@ -303,34 +283,8 @@ struct Batch {
     multi_tri: bool,
     /// `quad_key` of each queued quad, so an overlap test is one compare per quad.
     quad_keys: [u64; QUADS_PER_BATCH],
-    /// 2x2 variable-rate shading: one centre sample per quad. `fs_in`, `depth` and `outs`
-    /// are shared, indexed by the flat lane `q`.
-    vrs_quads: usize,
-    /// Tile-local rows any queued VRS quad writes, accumulated as quads are pushed.
-    vrs_rows: u32,
-    /// Tile-local rows any queued fine quad writes, accumulated as quads are queued.
+    /// Tile-local rows any queued quad writes, accumulated as quads are queued.
     rows: u32,
-    /// `[qx, qy]` origin of each queued VRS quad.
-    vrs_pos: [u64; VRS_QUADS],
-    /// Low byte: covered pixels of each quad (bit `i` is pixel `i` of the 2x2 block).
-    /// High byte: pixels that passed the per-pixel early-Z test.
-    vrs_mask: [u16; VRS_QUADS],
-    /// Per-pixel window depth of each quad, so depth writes stay full resolution.
-    vrs_depth: [Lane4; VRS_QUADS],
-    /// Coarse-VRS group centre barycentrics scratch for its four sub-quads.
-    vrs_c1: [f32; 4],
-    vrs_c2: [f32; 4],
-    /// Staged quad-centre barycentrics for the current VRS slot, indexed by lane.
-    vrs_stage_c1: [f32; 4],
-    vrs_stage_c2: [f32; 4],
-    /// Flat VRS quad index of the first staged lane and how many lanes are staged.
-    vrs_stage_start: usize,
-    vrs_stage_len: usize,
-    /// Per-lane analytic screen-space UV gradients for tight 2x2 VRS mipmap LOD.
-    vrs_du_dx: Lane16,
-    vrs_du_dy: Lane16,
-    vrs_dv_dx: Lane16,
-    vrs_dv_dy: Lane16,
     fs_in: Vec<Lane16>,
     /// Fragment outputs: `MAX_MRT_OUTPUTS` color vec4s plus the depth vec4 at index 4.
     outs: [[Lane16; 4]; MAX_OUTS],
@@ -357,6 +311,92 @@ struct Batch {
     /// Records `draw_lines`' per-draw batch decision for the quad-neighbour regression test.
     #[cfg(test)]
     last_line_batched: bool,
+}
+
+/// All-zero fragment builtins; `Lane16::zero()` is not `const`, so this runs once per batch.
+pub(super) fn zero_builtins() -> FragmentBuiltins {
+    FragmentBuiltins {
+        frag_coord_x: Lane16::zero(),
+        frag_coord_y: Lane16::zero(),
+        frag_coord_z: Lane16::zero(),
+        frag_coord_w: Lane16::zero(),
+        front_facing: Lane16::zero(),
+        point_coord_x: Lane16::zero(),
+        point_coord_y: Lane16::zero(),
+    }
+}
+
+impl Default for Batch {
+    fn default() -> Self {
+        Self {
+            qx: [0; QUADS_PER_BATCH],
+            qy: [0; QUADS_PER_BATCH],
+            depth: [Lane4::zero(); QUADS_PER_BATCH],
+            inv_w: [Lane4::zero(); QUADS_PER_BATCH],
+            frag_x: [Lane4::zero(); QUADS_PER_BATCH],
+            frag_y: [Lane4::zero(); QUADS_PER_BATCH],
+            pc_x: [Lane4::zero(); QUADS_PER_BATCH],
+            pc_y: [Lane4::zero(); QUADS_PER_BATCH],
+            cov: 0,
+            early_ok: 0,
+            front: true,
+            quads: 0,
+            multi_tri: false,
+            quad_keys: [0; QUADS_PER_BATCH],
+            rows: 0,
+            fs_in: Vec::new(),
+            outs: [[Lane16::zero(); 4]; MAX_OUTS],
+            tape_regs: [Lane16::zero(); 32],
+            builtins: Box::new(zero_builtins()),
+            zero_builtins: Box::new(zero_builtins()),
+            line_a: [0.0; MAX_VERTEX_FLOATS],
+            line_b: [0.0; MAX_VERTEX_FLOATS],
+            line_vary: [0.0; MAX_VARYING_SLOTS],
+            affine_row: [Lane4::zero(); MAX_VARYING_SLOTS],
+            affine_base: [0.0; MAX_VARYING_SLOTS],
+            affine_dx: [0.0; MAX_VARYING_SLOTS],
+            affine_dy: [0.0; MAX_VARYING_SLOTS],
+            affine_col_w2: [Lane4::zero(); AFFINE_COLS],
+            affine_col_pw2: [Lane4::zero(); AFFINE_COLS],
+            line_last: [(i32::MIN, i32::MIN); 16],
+            #[cfg(test)]
+            last_line_batched: false,
+        }
+    }
+}
+
+impl Batch {
+    pub(super) fn reset(&mut self, stride: usize) {
+        self.quads = 0;
+        self.rows = 0;
+        self.cov = 0;
+        self.early_ok = 0;
+        self.front = true;
+        self.multi_tri = false;
+        // Only `draw_points` fills these; every other draw must see zero `gl_PointCoord`.
+        self.pc_x = [Lane4::zero(); QUADS_PER_BATCH];
+        self.pc_y = [Lane4::zero(); QUADS_PER_BATCH];
+        if self.fs_in.len() != stride {
+            self.fs_in.resize(stride, Lane16::zero());
+        }
+        for slot in &mut self.fs_in {
+            *slot = Lane16::zero();
+        }
+    }
+
+    /// True when a queued quad starts at `(qx, qy)`; forces a flush to keep overdraw order.
+    #[inline(always)]
+    pub(super) fn has_quad(&self, qx: i32, qy: i32) -> bool {
+        // `quads` never exceeds the array, and `min` proves that to the slice check.
+        let queued = self.quads.min(QUADS_PER_BATCH);
+        self.quad_keys[..queued].contains(&quad_key(qx, qy))
+    }
+}
+
+/// Packs a quad origin into one exact key: `qx` in the high half, `qy` in the low half.
+#[inline(always)]
+pub(super) fn quad_key(qx: i32, qy: i32) -> u64 {
+    ((qx as u32 as u64) << 32) | (qy as u32 as u64)
 }
 
 /// Reusable scratch for cold polygon clipping and triangle fanning.
@@ -393,7 +433,6 @@ pub struct Rasterizer {
     batch: Box<Batch>,
     native_kernel: Option<NativeFragKernel>,
     hiz: HizState,
-    vrs_consts: VrsConsts,
     tile: Rect,
     /// Cap on one draw's scratch; `usize::MAX` disables the check.
     max_scratch_bytes: usize,
@@ -403,8 +442,6 @@ pub struct Rasterizer {
     line_batching: bool,
     /// Per-draw cap on shaded point quads and line fragments.
     max_point_line_quads: usize,
-    /// Context quality toggle: 2x2 variable-rate shading. Off unless `set_vrs_2x2` enables it.
-    vrs_2x2: bool,
     /// Test-only: plane rows the last draw stored, proving the dirty-row elision.
     #[cfg(test)]
     store_rows_written: usize,
@@ -433,21 +470,12 @@ pub struct Rasterizer {
     /// reference draw in the caller's original order.
     #[cfg(test)]
     front_to_back_sort: bool,
-    /// Test-only: quad centres the last draw queued through 2x2 VRS.
-    #[cfg(test)]
-    vrs_quads_pushed: usize,
-    /// Test-only: 2x2 sub-quads the last draw evaluated in the coarse VRS walk.
-    #[cfg(test)]
-    vrs_sub_quads: usize,
     /// Test-only: whole tiles the last draw skipped through the persistent 8x8 bound.
     #[cfg(test)]
     hiz_tiles_skipped: usize,
     /// Test-only: keeps the persistent bound across draws, so a benchmark can disable it.
     #[cfg(test)]
     persistent_hiz: bool,
-    /// Test-only: forces the generic VRS super-quad path as a differential reference.
-    #[cfg(test)]
-    force_vrs_generic: bool,
     /// Test-only: quads that took the direct affine strip path.
     #[cfg(test)]
     direct_affine_quads: usize,
@@ -541,7 +569,6 @@ struct Raster<'a> {
     cache: Option<&'a mut TileCache>,
     vm: &'a mut ShaderVm,
     hiz: &'a mut HizState,
-    consts: &'a mut VrsConsts,
     tile: &'a mut Rect,
     zless: ZlessTri,
     fast_2d: Fast2DTable<'a>,
@@ -558,8 +585,6 @@ struct Raster<'a> {
     flush_depth_func: CompareFunc,
     /// Per-draw `0` or `0xFF00_0000` alpha override for packed RGBA8 writes.
     flush_alpha_or: u32,
-    /// Per-draw 2x2 quality flag, cached for the blend flushes.
-    flush_vrs_2x2: bool,
     /// True when any varying or `gl_FragCoord.w` needs `1 / w`.
     need_inv_w: bool,
     /// True when window `z` is read for a depth test/write or `gl_FragCoord.z`.
@@ -589,13 +614,6 @@ struct Raster<'a> {
     hiz_track: bool,
     /// True when `draw_lines` may pack line fragments into the 16-lane batch.
     line_batch: bool,
-    /// True when this draw packs 16 quad centres into one 16-lane fragment batch.
-    vrs: bool,
-    /// True when VRS packs 4x4 super-quads whose lanes are 2 pixels apart, so implicit-LOD
-    /// samplers apply the coarse bias.
-    vrs_coarse: bool,
-    /// Varying UV slot pair for analytic gradient LOD under tight 2x2 VRS, when eligible.
-    vrs_uv_slots: Option<(u16, u16)>,
     /// Test-only: plane rows this draw stored, proving the dirty-row elision.
     #[cfg(test)]
     store_rows_written: usize,
@@ -608,12 +626,6 @@ struct Raster<'a> {
     /// Test-only: full quads this draw wrote through the discard fast path.
     #[cfg(test)]
     discard_full_quads: usize,
-    /// Test-only: quad centres this draw queued through 2x2 VRS.
-    #[cfg(test)]
-    vrs_quads_pushed: usize,
-    /// Test-only: 2x2 sub-quads this draw evaluated in the coarse VRS walk.
-    #[cfg(test)]
-    vrs_sub_quads: usize,
     /// Test-only: whole tiles the persistent 8x8 bound skipped before any plane load.
     #[cfg(test)]
     hiz_tiles_skipped: usize,
@@ -623,9 +635,6 @@ struct Raster<'a> {
     /// Test-only: forces the scalar `gl_FragDepth` flush as a differential reference.
     #[cfg(test)]
     force_scalar_frag_depth: bool,
-    /// Test-only: forces the generic VRS super-quad path as a differential reference.
-    #[cfg(test)]
-    force_vrs_generic: bool,
     /// Test-only: quads that took the direct affine strip path.
     #[cfg(test)]
     direct_affine_quads: usize,
@@ -668,8 +677,6 @@ mod tile_walk;
 mod tile_walk_const;
 mod tile_walk_zless;
 mod untested;
-mod vrs;
-mod vrs_walk;
 
 use self::bin::*;
 use self::clip::*;
@@ -686,4 +693,3 @@ use self::setup::*;
 use self::tile_cache::*;
 use self::tile_store::*;
 use self::tile_walk::*;
-use self::vrs::*;

@@ -65,26 +65,6 @@ pub(super) fn blend_fixed_kind(kind: BlendFastKind) -> Option<BlendFixedKind> {
     }
 }
 
-/// Maps a fixed-point family code to its blend family.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-pub(super) fn fixed_kind_from_code(code: u8) -> BlendFixedKind {
-    match code {
-        FIXED_SRC_ALPHA => BlendFixedKind::SrcAlpha { alpha_one: false },
-        FIXED_SRC_ALPHA_ONE_ALPHA => BlendFixedKind::SrcAlpha { alpha_one: true },
-        FIXED_PREMULT => BlendFixedKind::Premult,
-        FIXED_SRC_ALPHA_ONE => BlendFixedKind::SrcAlphaOne {
-            alpha: SrcAlphaOneAlpha::SrcAlpha,
-        },
-        FIXED_SRC_ALPHA_ONE_ALPHA_ONE => BlendFixedKind::SrcAlphaOne {
-            alpha: SrcAlphaOneAlpha::One,
-        },
-        _ => BlendFixedKind::SrcAlphaOne {
-            alpha: SrcAlphaOneAlpha::Keep,
-        },
-    }
-}
-
 /// Exact `round(x / 255)` for `0..=65025` in fixed point, matching the SIMD pair helper.
 #[cfg(test)]
 #[inline(always)]
@@ -157,37 +137,6 @@ pub(super) const FIXED_SRC_ALPHA_ONE: u8 = 3;
 pub(super) const FIXED_SRC_ALPHA_ONE_ALPHA_ONE: u8 = 4;
 pub(super) const FIXED_SRC_ALPHA_ONE_KEEP: u8 = 5;
 
-/// Maps a fast blend kind to its fixed-point family code, or `None` for the other formulas.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-pub(super) fn blend_fixed_code(kind: BlendFastKind) -> Option<u8> {
-    match kind {
-        BlendFastKind::SrcAlpha { alpha_one: false } => Some(FIXED_SRC_ALPHA),
-        BlendFastKind::SrcAlpha { alpha_one: true } => Some(FIXED_SRC_ALPHA_ONE_ALPHA),
-        BlendFastKind::Premult => Some(FIXED_PREMULT),
-        BlendFastKind::SrcAlphaOne {
-            alpha: SrcAlphaOneAlpha::SrcAlpha,
-        } => Some(FIXED_SRC_ALPHA_ONE),
-        BlendFastKind::SrcAlphaOne {
-            alpha: SrcAlphaOneAlpha::One,
-        } => Some(FIXED_SRC_ALPHA_ONE_ALPHA_ONE),
-        BlendFastKind::SrcAlphaOne {
-            alpha: SrcAlphaOneAlpha::Keep,
-        } => Some(FIXED_SRC_ALPHA_ONE_KEEP),
-        _ => None,
-    }
-}
-
-/// True for fixed-point families whose opaque alpha-255 output is exactly the source pixel.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-pub(super) fn fixed_overwrites_opaque(kind: u8) -> bool {
-    matches!(
-        kind,
-        FIXED_SRC_ALPHA | FIXED_SRC_ALPHA_ONE_ALPHA | FIXED_PREMULT
-    )
-}
-
 /// Blends two RGBA8 pixels at once in one `u16x8` vector for the fixed-point families.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
@@ -220,57 +169,12 @@ pub(super) fn blend_fixed_pair_u16(fixed: BlendFixedKind, src: v128, dst: v128) 
     }
 }
 
-/// Blends two RGBA8 pixels in `src` against two row destinations, sharing the source-side
-/// blend factors across both destinations.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-pub(super) fn blend_fixed_pair_u16_both_kind(
-    fixed: BlendFixedKind,
-    src: v128,
-    dst0: v128,
-    dst1: v128,
-) -> (v128, v128) {
-    (
-        blend_fixed_pair_u16(fixed, src, dst0),
-        blend_fixed_pair_u16(fixed, src, dst1),
-    )
-}
-
 /// Loads two RGBA8 pixels as eight `u16` lanes, two pixels per vector.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 pub(super) fn fixed_dst_pair(p0: [u8; 4], p1: [u8; 4]) -> v128 {
     let word = (u32::from_le_bytes(p0) as u64) | ((u32::from_le_bytes(p1) as u64) << 32);
     u16x8_extend_low_u8x16(u64x2(word, 0))
-}
-
-/// Loads two adjacent RGBA8 pixels with one 64-bit load when they do not wrap.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-pub(super) fn fixed_dst_pair_at(cache: &TileCache, at: usize) -> Option<v128> {
-    let row = cache.color.get(at..at + 2)?;
-    let word = (u32::from_le_bytes(row[0]) as u64) | ((u32::from_le_bytes(row[1]) as u64) << 32);
-    Some(u16x8_extend_low_u8x16(u64x2(word, 0)))
-}
-
-/// True when every lane of a single RGBA pixel lies in `0..=1`.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-pub(super) fn channels_in_unit(v: Lane4) -> bool {
-    // Adding zero canonicalizes -0.0 so the bit compare matches the scalar range check.
-    let v = v.add(Lane4::zero());
-    Lane4(u32x4_le(v.0, i32x4_splat(0x3f80_0000))).mask_all()
-}
-
-/// Narrows two blended RGBA8 pixels from their `u16x8` result.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-pub(super) fn narrow_fixed_pair(v: v128) -> ([u8; 4], [u8; 4]) {
-    let bytes = u8x16_narrow_i16x8(v, v);
-    (
-        (i32x4_extract_lane::<0>(bytes) as u32).to_le_bytes(),
-        (i32x4_extract_lane::<1>(bytes) as u32).to_le_bytes(),
-    )
 }
 
 /// Narrows a packed quad of four RGBA8 pixels into per-pixel byte arrays.
@@ -773,22 +677,7 @@ impl<'a> Raster<'a> {
     /// float/canvas loop stay out of the hot opaque path.
     #[inline(never)]
     pub(super) fn flush_alpha_blend_cached(&mut self, write_mask: u32) {
-        let idx = {
-            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            {
-                if self.flush_vrs_2x2 {
-                    blend_fixed_code(self.blend_fast).map_or(6, usize::from)
-                } else {
-                    6
-                }
-            }
-            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-            {
-                let _ = self.flush_vrs_2x2;
-                6
-            }
-        };
-        BLEND_CACHED_FLUSH[idx](self, write_mask);
+        BLEND_CACHED_FLUSH[6](self, write_mask);
     }
 
     /// 4-wide alpha blend into the loaded tile cache: one SIMD formula per quad, with

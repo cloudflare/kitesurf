@@ -2557,11 +2557,6 @@ impl GlContext {
             self.sample_coverage_invert,
         );
         let offsets = msaa::sample_offsets(msaa_samples);
-        let vrs_viewport_ok =
-            self.draw_state.viewport.w >= 128 && self.draw_state.viewport.h >= 128;
-        // 2x2 VRS targets the presented default framebuffer; offscreen FBOs can be read back
-        // or resampled verbatim in later passes where 2x2 shading blocks fail tight checks.
-        let vrs_fbo_ok = draw_fbo == 0;
         let draw_height = if draw_fbo == 0 {
             self.default_target.height
         } else {
@@ -2867,19 +2862,6 @@ impl GlContext {
                         None => return,
                     }
                 };
-                let vrs_rgba8_ok = target
-                    .colors
-                    .iter()
-                    .flatten()
-                    .all(|plane| plane.as_f32_slice().is_none());
-                self.rasterizer.set_vrs_2x2(
-                    self.quality.vrs_2x2
-                        && vrs_rgba8_ok
-                        && vrs_fbo_ok
-                        && vrs_viewport_ok
-                        && target.width >= 128
-                        && target.height >= 128,
-                );
                 self.rasterizer.draw_primitives_cached(
                     primitive,
                     vertices,
@@ -2929,7 +2911,6 @@ impl GlContext {
                             target
                         }
                     };
-                    self.rasterizer.set_vrs_2x2(false);
                     self.rasterizer.draw_primitives_cached(
                         primitive,
                         vertices,
@@ -3103,19 +3084,6 @@ impl GlContext {
                             None => return,
                         }
                     };
-                    let vrs_rgba8_ok = target
-                        .colors
-                        .iter()
-                        .flatten()
-                        .all(|plane| plane.as_f32_slice().is_none());
-                    self.rasterizer.set_vrs_2x2(
-                        self.quality.vrs_2x2
-                            && vrs_rgba8_ok
-                            && vrs_fbo_ok
-                            && vrs_viewport_ok
-                            && target.width >= 128
-                            && target.height >= 128,
-                    );
                     if indexed_triangles {
                         self.rasterizer.draw_indexed_triangles_with(
                             self.unique_verts.flat(),
@@ -3183,7 +3151,6 @@ impl GlContext {
                                 target
                             }
                         };
-                        self.rasterizer.set_vrs_2x2(false);
                         if indexed_triangles {
                             self.rasterizer.draw_indexed_triangles_with(
                                 self.unique_verts.flat(),
@@ -3302,8 +3269,7 @@ impl GlContext {
     #[inline(never)]
     pub(super) fn replace_rasterizer(&mut self) {
         // `Rasterizer` exposes no capacity accessor, so rebuild it and restore its state.
-        let mut rasterizer = Self::boxed_rasterizer(self.max_memory_bytes);
-        rasterizer.set_vrs_2x2(self.quality.vrs_2x2);
+        let rasterizer = Self::boxed_rasterizer(self.max_memory_bytes);
         self.rasterizer = rasterizer;
     }
 

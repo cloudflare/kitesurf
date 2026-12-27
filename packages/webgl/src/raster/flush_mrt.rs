@@ -657,7 +657,6 @@ void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }
         setup_batch(&mut batch, &mut cache);
         let mut vm = ShaderVm::new();
         let mut hiz = HizState::default();
-        let mut consts = VrsConsts::default();
         let mut tile = Rect {
             x: 0,
             y: 0,
@@ -692,7 +691,6 @@ void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }
                 force_opaque_alpha: st.force_opaque_alpha,
                 line_batching: false,
                 frag_depth: true,
-                vrs_2x2: false,
             });
             let mut raster = Raster::new(
                 &mut ctx,
@@ -704,7 +702,6 @@ void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }
                 &mut vm,
                 None,
                 &mut hiz,
-                &mut consts,
                 &mut tile,
             );
             raster.force_scalar_frag_depth = force_scalar;

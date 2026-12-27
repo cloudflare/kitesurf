@@ -943,37 +943,6 @@ pub(super) fn scissored_clear_drops_the_persistent_bound() {
     assert_identical(&t, &reference);
 }
 
-#[test]
-pub(super) fn native_textured_kernel_shades_coarse_vrs() {
-    const FS: &str = r#"
-precision highp float;
-uniform sampler2D u_tex;
-varying vec2 v_uv;
-void main() { gl_FragColor = texture2D(u_tex, v_uv) * vec4(0.75); }
-"#;
-    let prog = program(VS_UV, FS);
-    assert!(
-        prog.fs.reflection.trivial.is_none(),
-        "the modulated shader is not trivial"
-    );
-    assert!(
-        recognize_fast_kernel(&prog, true, true).is_some_and(NativeFragKernel::writes_color),
-        "the test needs a native color kernel"
-    );
-    let tex = rgba_texture(64, 64, true);
-    let bound = coarse_samplers(&tex);
-    let mut st = state(64, 64);
-    st.depth = depth_state();
-    let verts = uv_quad();
-    let exact = render_with_sampler(&prog, &st, &verts, 64, 64, false, &bound).0;
-    let (vrs, pushed) = render_with_sampler(&prog, &st, &verts, 64, 64, true, &bound);
-    assert!(
-        pushed > 0,
-        "the native kernel must still pack coarse VRS quads"
-    );
-    assert_vrs_parity(&exact, &vrs, 42.0);
-}
-
 /// Throughput probe for the cross-draw 8x8 bound: one front grid draw, then 32 fully
 /// occluded grid draws over the same 64 tiles. Ignored by default because it is a timing run.
 #[test]

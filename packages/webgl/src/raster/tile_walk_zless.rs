@@ -294,9 +294,6 @@ impl TriRowCtx {
     }
 }
 
-/// Static disabled context for covered walks that never consult a row span.
-pub(super) static DISABLED_SPAN_CTX: TriRowCtx = TriRowCtx::disabled();
-
 /// Clipped tile AABB size at which analytic row spans pay for their setup: eight quads wide
 /// and six quad rows tall, so at least 48 quads are pruned before the f64 setup is amortized.
 const ZLESS_SPAN_MIN_W: i32 = 16;
@@ -455,34 +452,16 @@ pub(super) fn tri_row_span(ctx: &TriRowCtx, y: i32, dy: i32, x_start: i32, step:
 
 /// Runtime-indexed wide-box span dispatch, so `wasm-opt` cannot re-inline the analytic
 /// loop into the small-box walk and restore its frame and register pressure.
-type ZlessWideFn = for<'a, 'b> fn(&'a mut Raster<'b>, &PreparedTri, bool, bool);
-
-fn zless_wide_fine(r: &mut Raster<'_>, t: &PreparedTri, lequal: bool, cached: bool) {
-    r.zless_span_wide::<false>(t, lequal, cached);
-}
-fn zless_wide_vrs(r: &mut Raster<'_>, t: &PreparedTri, lequal: bool, cached: bool) {
-    r.zless_span_wide::<true>(t, lequal, cached);
-}
-
-/// Index is `vrs`.
-const ZLESS_WIDE: [ZlessWideFn; 2] = [zless_wide_fine, zless_wide_vrs];
-
-/// Dispatches wide boxes through the table from runtime flags, so `wasm-opt` keeps the
-/// analytic loop out of the small-box callers and never folds the table index.
+/// Dispatches wide boxes out of line, so `wasm-opt` keeps the analytic loop out of the
+/// small-box callers.
 #[cold]
 #[inline(never)]
-fn zless_span_wide_dispatch(
-    r: &mut Raster<'_>,
-    t: &PreparedTri,
-    lequal: bool,
-    vrs: bool,
-    cached: bool,
-) {
-    ZLESS_WIDE[usize::from(vrs)](r, t, lequal, cached);
+fn zless_span_wide_dispatch(r: &mut Raster<'_>, t: &PreparedTri, lequal: bool, cached: bool) {
+    r.zless_span_wide(t, lequal, cached);
 }
 
-/// Runtime-indexed early-Z span dispatch, so each covered and VRS walk keeps its own
-/// frame and stays out of one 54 KB function.
+/// Runtime-indexed early-Z span dispatch, so each covered walk keeps its own frame and
+/// stays out of one 54 KB function.
 type ZlessSpanFn = for<'a, 'b> fn(&'a mut Raster<'b>, &PreparedTri, i32, i32, i32, i32, bool, bool);
 
 #[allow(clippy::too_many_arguments)]
@@ -496,7 +475,7 @@ fn zless_span_fine_bounds(
     lequal: bool,
     cached: bool,
 ) {
-    r.zless_span_impl::<false, false>(t, x0, y0, x1, y1, lequal, cached);
+    r.zless_span_impl::<false>(t, x0, y0, x1, y1, lequal, cached);
 }
 #[allow(clippy::too_many_arguments)]
 fn zless_span_fine_covered(
@@ -509,57 +488,13 @@ fn zless_span_fine_covered(
     lequal: bool,
     cached: bool,
 ) {
-    r.zless_span_impl::<true, false>(t, x0, y0, x1, y1, lequal, cached);
-}
-#[allow(clippy::too_many_arguments)]
-fn zless_span_vrs_bounds(
-    r: &mut Raster<'_>,
-    t: &PreparedTri,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    lequal: bool,
-    cached: bool,
-) {
-    r.zless_span_impl::<false, true>(t, x0, y0, x1, y1, lequal, cached);
-}
-#[allow(clippy::too_many_arguments)]
-fn zless_span_vrs_covered(
-    r: &mut Raster<'_>,
-    t: &PreparedTri,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    lequal: bool,
-    cached: bool,
-) {
-    r.zless_span_impl::<true, true>(t, x0, y0, x1, y1, lequal, cached);
+    r.zless_span_impl::<true>(t, x0, y0, x1, y1, lequal, cached);
 }
 
-/// Index is `(covered << 1) | vrs`.
-const ZLESS_SPAN: [ZlessSpanFn; 4] = [
-    zless_span_fine_bounds,
-    zless_span_vrs_bounds,
-    zless_span_fine_covered,
-    zless_span_vrs_covered,
-];
+/// Index is `covered`.
+const ZLESS_SPAN: [ZlessSpanFn; 2] = [zless_span_fine_bounds, zless_span_fine_covered];
 
 impl<'a> Raster<'a> {
-    /// VRS-packed early-Z quad walk: each covered quad stages a 2x2 centre sample.
-    #[inline(never)]
-    pub(super) fn zless_span_vrs<const LEQUAL: bool, const COVERED: bool>(
-        &mut self,
-        tri: &PreparedTri,
-        x0: i32,
-        y0: i32,
-        x1: i32,
-        y1: i32,
-    ) {
-        self.zless_span_dispatch(tri, x0, y0, x1, y1, LEQUAL, COVERED, true);
-    }
-
     /// Fine per-quad early-Z walk: each covered quad fills one batch slot through
     /// `queue_generic_quad`, keeping the interpolation loop out of this function.
     #[inline(never)]
@@ -571,11 +506,11 @@ impl<'a> Raster<'a> {
         x1: i32,
         y1: i32,
     ) {
-        self.zless_span_dispatch(tri, x0, y0, x1, y1, LEQUAL, COVERED, false);
+        self.zless_span_dispatch(tri, x0, y0, x1, y1, LEQUAL, COVERED);
     }
 
     /// Span entry for cached and uncached targets, dispatched through the table from
-    /// runtime flags so each coverage/VRS walk keeps its own frame instead of one 54 KB
+    /// runtime flags so each coverage walk keeps its own frame instead of one 54 KB
     /// function.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
@@ -588,10 +523,9 @@ impl<'a> Raster<'a> {
         y1: i32,
         lequal: bool,
         covered: bool,
-        vrs: bool,
     ) {
         let cached = self.cache.is_some();
-        let idx = (usize::from(covered) << 1) | usize::from(vrs);
+        let idx = usize::from(covered);
         ZLESS_SPAN[idx](self, tri, x0, y0, x1, y1, lequal, cached);
     }
 
@@ -650,74 +584,24 @@ impl<'a> Raster<'a> {
         }
     }
 
-    /// True when a queued quad already starts at `(qx, qy)`, comparing packed origins.
+    /// True when a queued quad already starts at `(qx, qy)`.
     #[inline(always)]
-    fn zless_pending_has_quad<const VRS: bool>(&self, qx: i32, qy: i32) -> bool {
-        if VRS {
-            let queued = self.batch.vrs_quads.min(VRS_QUADS);
-            let pos = &self.batch.vrs_pos[..queued];
-            let key = pack_vrs_origin(qx, qy);
-            let mut i = 0;
-            while i < pos.len() {
-                if pos[i] == key {
-                    return true;
-                }
-                i += 1;
-            }
-            false
-        } else {
-            self.batch.has_quad(qx, qy)
-        }
+    fn zless_pending_has_quad(&self, qx: i32, qy: i32) -> bool {
+        self.batch.has_quad(qx, qy)
     }
 
     /// True when either covered quad of a horizontal pair already has a queued origin.
-    /// One pass over the queued origins checks both quads, halving the scan loads.
     #[inline(always)]
-    fn zless_pending_has_pair<const VRS: bool>(
-        &self,
-        qx: i32,
-        qxb: i32,
-        qy: i32,
-        cov_a: u32,
-        cov_b: u32,
-    ) -> bool {
-        if VRS {
-            let a_on = cov_a != 0;
-            let b_on = cov_b != 0;
-            if !a_on && !b_on {
-                return false;
-            }
-            let queued = self.batch.vrs_quads.min(VRS_QUADS);
-            if queued == 0 {
-                return false;
-            }
-            let pos = &self.batch.vrs_pos[..queued];
-            // Matching keys are `key` and, when both quads are covered, `key + 2`; clearing
-            // bit 1 accepts both with one mask test per queued origin.
-            let both = a_on & b_on;
-            let key = if a_on {
-                pack_vrs_origin(qx, qy)
-            } else {
-                pack_vrs_origin(qxb, qy)
-            };
-            let match_mask = !(u64::from(both) << 1);
-            for &p in pos {
-                if p.wrapping_sub(key) & match_mask == 0 {
-                    return true;
-                }
-            }
-            false
-        } else {
-            (cov_a != 0 && self.batch.has_quad(qx, qy))
-                || (cov_b != 0 && self.batch.has_quad(qxb, qy))
-        }
+    fn zless_pending_has_pair(&self, qx: i32, qxb: i32, qy: i32, cov_a: u32, cov_b: u32) -> bool {
+        (cov_a != 0 && self.batch.has_quad(qx, qy)) || (cov_b != 0 && self.batch.has_quad(qxb, qy))
     }
 
     /// Wide-box early-Z quad walk with analytic per-row span clipping. Outlined through
-    /// `ZLESS_WIDE` so narrow boxes keep the unclipped-AABB loop and its register allocation.
-    /// Uses the per-triangle state set by `zless_span_impl` before dispatch.
+    /// `zless_span_wide_dispatch` so narrow boxes keep the unclipped-AABB loop and its
+    /// register allocation. Uses the per-triangle state set by `zless_span_impl` before
+    /// dispatch.
     #[inline(never)]
-    fn zless_span_wide<const VRS: bool>(&mut self, tri: &PreparedTri, lequal: bool, cached: bool) {
+    fn zless_span_wide(&mut self, tri: &PreparedTri, lequal: bool, cached: bool) {
         let (x0, y0, x1, y1) = (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
         let stride = self.ctx.vary_stride;
         let vary = self.vary;
@@ -795,7 +679,7 @@ impl<'a> Raster<'a> {
                         let bounds = row_y_mask | (u32::from(interior) << 4);
                         let depth_idx = (((ly as u32) & (TILE_SIZE as u32 - 1)) << 5)
                             | ((lx as u32) & (TILE_SIZE as u32 - 1));
-                        self.zless_quad_pair::<false, VRS, true>(
+                        self.zless_quad_pair::<false, true>(
                             tri,
                             qx,
                             qy,
@@ -812,14 +696,11 @@ impl<'a> Raster<'a> {
                 let interior = row_interior && qx >= x_int0 && qx < x_int1;
                 let depth_idx = (((ly as u32) & (TILE_SIZE as u32 - 1)) << 5)
                     | ((lx as u32) & (TILE_SIZE as u32 - 1));
-                self.zless_quad::<false, VRS>(
-                    tri, qx, qy, depth_idx, interior, src, lequal, cached,
-                );
+                self.zless_quad::<false>(tri, qx, qy, depth_idx, interior, src, lequal, cached);
                 qx += 2;
             }
             qy += 2;
         }
-        self.finish_staged_vrs(tri);
         self.tighten_hiz(tri);
     }
 
@@ -829,7 +710,7 @@ impl<'a> Raster<'a> {
     /// scalar `qx`, so no vector stays live across a flush call or a loop stack check.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn zless_span_impl<const COVERED: bool, const VRS: bool>(
+    pub(super) fn zless_span_impl<const COVERED: bool>(
         &mut self,
         tri: &PreparedTri,
         x0: i32,
@@ -853,7 +734,7 @@ impl<'a> Raster<'a> {
         zless_tri(&mut self.zless, tri, x0, y0, x1, y1);
         // Small boxes keep the unclipped-AABB loop; wide boxes take the outlined analytic walk.
         if !COVERED && zless_use_row_spans(x0, y0, x1, y1) {
-            zless_span_wide_dispatch(self, tri, lequal, VRS, cached);
+            zless_span_wide_dispatch(self, tri, lequal, cached);
             return;
         }
         let tile = *self.tile;
@@ -963,7 +844,7 @@ impl<'a> Raster<'a> {
                                 cov_b &= row_y_mask;
                             }
                             if cov_a != 0 || cov_b != 0 {
-                                self.zless_commit_pair_cached::<VRS>(
+                                self.zless_commit_pair_cached(
                                     tri,
                                     qx,
                                     qy,
@@ -980,7 +861,7 @@ impl<'a> Raster<'a> {
                             }
                         } else {
                             let bounds = row_y_mask | (u32::from(interior) << 4);
-                            self.zless_quad_pair::<COVERED, VRS, false>(
+                            self.zless_quad_pair::<COVERED, false>(
                                 tri,
                                 qx,
                                 qy,
@@ -998,14 +879,11 @@ impl<'a> Raster<'a> {
                 let interior = row_interior && qx >= x_int0 && qx < x_int1;
                 let depth_idx = (((ly as u32) & (TILE_SIZE as u32 - 1)) << 5)
                     | ((lx as u32) & (TILE_SIZE as u32 - 1));
-                self.zless_quad::<COVERED, VRS>(
-                    tri, qx, qy, depth_idx, interior, src, lequal, cached,
-                );
+                self.zless_quad::<COVERED>(tri, qx, qy, depth_idx, interior, src, lequal, cached);
                 qx += 2;
             }
             qy += 2;
         }
-        self.finish_staged_vrs(tri);
         self.tighten_hiz(tri);
     }
 
@@ -1031,12 +909,6 @@ impl<'a> Raster<'a> {
             mask |= ((reject.bitmask() & 0xF) as u16) << (i * 4);
         }
         mask
-    }
-
-    /// `hiz_skip_mask` for callers that only know the draw's depth func at runtime.
-    #[inline(always)]
-    pub(super) fn hiz_skip_mask_any(&self, tri: &PreparedTri) -> u16 {
-        self.hiz_skip_mask(tri, self.lequal)
     }
 
     /// Folds this triangle's writes into the tile's running per-block coverage. A block whose
@@ -1080,7 +952,7 @@ impl<'a> Raster<'a> {
     /// the queue. The sample point is rebuilt after the flush so no vector spans the call.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn zless_quad<const COVERED: bool, const VRS: bool>(
+    pub(super) fn zless_quad<const COVERED: bool>(
         &mut self,
         tri: &PreparedTri,
         qx: i32,
@@ -1115,8 +987,7 @@ impl<'a> Raster<'a> {
                 }
             }
             // Coverage needs no edge values, so the same-pixel flush runs before any vector.
-            if self.batch.multi_tri && self.zless_pending_has_quad::<VRS>(qx, qy) {
-                self.finish_staged_vrs(tri);
+            if self.batch.multi_tri && self.zless_pending_has_quad(qx, qy) {
                 self.flush();
             }
             let xs = quad_xs(qx, &self.zless);
@@ -1135,7 +1006,7 @@ impl<'a> Raster<'a> {
             } else {
                 self.zless_depth_quad_nocache(qx, qy, interior)
             };
-            self.zless_queue_quad::<VRS>(tri, qx, qy, w1, w2, cov_bits, cur, src, lequal);
+            self.zless_queue_quad(tri, qx, qy, w1, w2, cov_bits, cur, src, lequal);
             return;
         }
         let xs = quad_xs(qx, &self.zless);
@@ -1170,8 +1041,7 @@ impl<'a> Raster<'a> {
                 }
             }
         }
-        if self.batch.multi_tri && self.zless_pending_has_quad::<VRS>(qx, qy) {
-            self.finish_staged_vrs(tri);
+        if self.batch.multi_tri && self.zless_pending_has_quad(qx, qy) {
             self.flush();
         }
         let inv_area = self.zless.inv_area;
@@ -1189,13 +1059,13 @@ impl<'a> Raster<'a> {
         } else {
             self.zless_depth_quad_nocache(qx, qy, interior)
         };
-        self.zless_queue_quad::<VRS>(tri, qx, qy, w1, w2, cov_bits, cur, src, lequal);
+        self.zless_queue_quad(tri, qx, qy, w1, w2, cov_bits, cur, src, lequal);
     }
 
     /// Queues one covered quad whose depth quad `cur` is already loaded.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn zless_queue_quad<const VRS: bool>(
+    pub(super) fn zless_queue_quad(
         &mut self,
         tri: &PreparedTri,
         qx: i32,
@@ -1214,17 +1084,13 @@ impl<'a> Raster<'a> {
         if ok_bits == 0 {
             return;
         }
-        if VRS {
-            self.push_vrs_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
-        } else {
-            self.queue_fine_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
-        }
+        self.queue_fine_quad(tri, qx, qy, cov_bits, ok_bits, w1, w2, z, src);
     }
 
     /// Queues two adjacent early-Z quads, sharing the per-triangle depth constants.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn zless_queue_pair<const VRS: bool>(
+    pub(super) fn zless_queue_pair(
         &mut self,
         tri: &PreparedTri,
         qx: i32,
@@ -1257,18 +1123,10 @@ impl<'a> Raster<'a> {
         let ok_a = cov_a & if lequal { zla.le(cur_a) } else { zla.lt(cur_a) }.bitmask();
         let ok_b = cov_b & if lequal { zlb.le(cur_b) } else { zlb.lt(cur_b) }.bitmask();
         if ok_a != 0 {
-            if VRS {
-                self.push_vrs_quad(tri, qx, qy, cov_a, ok_a, w1a, w2a, za, src);
-            } else {
-                self.queue_fine_quad(tri, qx, qy, cov_a, ok_a, w1a, w2a, za, src);
-            }
+            self.queue_fine_quad(tri, qx, qy, cov_a, ok_a, w1a, w2a, za, src);
         }
         if ok_b != 0 {
-            if VRS {
-                self.push_vrs_quad(tri, qx + 2, qy, cov_b, ok_b, w1b, w2b, zb, src);
-            } else {
-                self.queue_fine_quad(tri, qx + 2, qy, cov_b, ok_b, w1b, w2b, zb, src);
-            }
+            self.queue_fine_quad(tri, qx + 2, qy, cov_b, ok_b, w1b, w2b, zb, src);
         }
     }
 
@@ -1277,7 +1135,7 @@ impl<'a> Raster<'a> {
     /// eligible for inlining.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn zless_quad_pair<const COVERED: bool, const VRS: bool, const WIDE: bool>(
+    pub(super) fn zless_quad_pair<const COVERED: bool, const WIDE: bool>(
         &mut self,
         tri: &PreparedTri,
         qx: i32,
@@ -1315,9 +1173,7 @@ impl<'a> Raster<'a> {
                     return;
                 }
             }
-            if self.batch.multi_tri && self.zless_pending_has_pair::<VRS>(qx, qxb, qy, cov_a, cov_b)
-            {
-                self.finish_staged_vrs(tri);
+            if self.batch.multi_tri && self.zless_pending_has_pair(qx, qxb, qy, cov_a, cov_b) {
                 self.flush();
             }
             let (cur_a, cur_b) = if cached {
@@ -1339,7 +1195,7 @@ impl<'a> Raster<'a> {
             let w1a = xs_a.mul(ea2).add(ey2).mul(inv_area);
             let w2b = xs_b.mul(ea0).add(ey0).mul(inv_area);
             let w1b = xs_b.mul(ea2).add(ey2).mul(inv_area);
-            self.zless_queue_pair::<VRS>(
+            self.zless_queue_pair(
                 tri, qx, qy, w1a, w2a, cov_a, cur_a, w1b, w2b, cov_b, cur_b, src, lequal,
             );
             return;
@@ -1400,8 +1256,7 @@ impl<'a> Raster<'a> {
         if cov_a == 0 && cov_b == 0 {
             return;
         }
-        if self.batch.multi_tri && self.zless_pending_has_pair::<VRS>(qx, qxb, qy, cov_a, cov_b) {
-            self.finish_staged_vrs(tri);
+        if self.batch.multi_tri && self.zless_pending_has_pair(qx, qxb, qy, cov_a, cov_b) {
             self.flush();
         }
         let (cur_a, cur_b) = if cached {
@@ -1417,7 +1272,7 @@ impl<'a> Raster<'a> {
         let w1a = e2a.mul(inv_area);
         let w2b = e0b.mul(inv_area);
         let w1b = e2b.mul(inv_area);
-        self.zless_queue_pair::<VRS>(
+        self.zless_queue_pair(
             tri, qx, qy, w1a, w2a, cov_a, cur_a, w1b, w2b, cov_b, cur_b, src, lequal,
         );
     }
@@ -1425,7 +1280,7 @@ impl<'a> Raster<'a> {
     /// Commits a covered cached quad pair whose edge values were already evaluated in the span loop.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn zless_commit_pair_cached<const VRS: bool>(
+    fn zless_commit_pair_cached(
         &mut self,
         tri: &PreparedTri,
         qx: i32,
@@ -1440,9 +1295,7 @@ impl<'a> Raster<'a> {
         src: &[f32],
         lequal: bool,
     ) {
-        if self.batch.multi_tri && self.zless_pending_has_pair::<VRS>(qx, qx + 2, qy, cov_a, cov_b)
-        {
-            self.finish_staged_vrs(tri);
+        if self.batch.multi_tri && self.zless_pending_has_pair(qx, qx + 2, qy, cov_a, cov_b) {
             self.flush();
         }
         let Some(cache) = self.cache.as_ref() else {
@@ -1454,7 +1307,7 @@ impl<'a> Raster<'a> {
         let w1a = e2a.mul(inv_area);
         let w2b = e0b.mul(inv_area);
         let w1b = e2b.mul(inv_area);
-        self.zless_queue_pair::<VRS>(
+        self.zless_queue_pair(
             tri, qx, qy, w1a, w2a, cov_a, cur_a, w1b, w2b, cov_b, cur_b, src, lequal,
         );
     }
@@ -1744,11 +1597,7 @@ pub(crate) mod tests {
                 [x0 as f32, y1 as f32],
             );
             for (step, dy) in [(2, 1), (4, 3)] {
-                let use_spans = if step == 4 {
-                    super::super::vrs_walk::vrs_use_row_spans(x0, y0, x1, y1)
-                } else {
-                    zless_use_row_spans(x0, y0, x1, y1)
-                };
+                let use_spans = zless_use_row_spans(x0, y0, x1, y1);
                 assert!(!use_spans);
                 let (want, full) = walk_box(&tri, x0, y0, x1, y1, step, dy, false);
                 let (got, span) = walk_box(&tri, x0, y0, x1, y1, step, dy, true);

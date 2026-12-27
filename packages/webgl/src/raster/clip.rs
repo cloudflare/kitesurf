@@ -225,6 +225,7 @@ pub(super) fn resolve_frag_depth_lane(written: Lane4, interpolated: Lane4) -> La
 }
 
 /// Four-lane `sanitize_depth` plus a bitmask of non-finite input lanes.
+#[allow(dead_code)]
 #[inline(always)]
 pub(super) fn sanitize_depth_lane_masked(z: Lane4) -> (Lane4, u32) {
     let one = Lane4::splat_f32(1.0);

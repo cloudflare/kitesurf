@@ -45,19 +45,6 @@ pub(super) fn can_collapse_rect(ctx: &DrawCtx<'_>) -> bool {
     {
         return false;
     }
-    // Coarse VRS (mipmapped textures) relies on 4x4 super-quad lane spacing in `vrs_walk`;
-    // skip rect collapse only when that packing actually runs. Explicit derivatives and
-    // incompatible samplers disable VRS in `run.rs`, so those draws keep the fine rect path.
-    let vrs_coarse = ctx.vrs_2x2
-        && ctx.color_is_rgba8
-        && ctx.fast_color.is_none()
-        && (ctx.builtin_mask & FRAG_COORD_MASK) == 0
-        && !ctx.program.fs.uses_explicit_derivatives()
-        && !ctx.samplers.has_vrs_incompatible_sampler()
-        && ctx.samplers.any_mip_or_dual_filter();
-    if vrs_coarse {
-        return false;
-    }
     if ctx.color_is_rgba8 {
         if !caps.no_blend {
             blend_fast_kind(
@@ -397,30 +384,6 @@ void main() {
 }
 "#;
 
-    const SPRITE_FS_NO_COORD: &str = r#"
-#extension GL_OES_standard_derivatives : enable
-precision highp float;
-varying vec2 v_uv;
-varying vec4 v_color;
-uniform sampler2D u_sprite;
-void main() {
-    vec2 p = v_uv * 2.0 - 1.0;
-    float r = length(p);
-    float edge = max(fwidth(r), 0.001);
-    float alpha = clamp((1.0 - r) / edge, 0.0, 1.0);
-    vec4 tex = texture2D(u_sprite, v_uv);
-    gl_FragColor = vec4(v_color.rgb * tex.rgb, v_color.a) * alpha;
-}
-"#;
-
-    const MIP_FS: &str = r#"
-precision highp float;
-varying vec2 v_uv;
-varying vec4 v_color;
-uniform sampler2D u_sprite;
-void main() { gl_FragColor = texture2D(u_sprite, v_uv) * v_color; }
-"#;
-
     const VS_VARY: &str = r#"
 precision highp float;
 attribute vec2 a_pos;
@@ -641,12 +604,10 @@ void main() {
         samplers: &dyn TextureSampler,
         w: u32,
         h: u32,
-        vrs: bool,
     ) -> (RenderTarget, Rasterizer) {
         let mut t = RenderTarget::new(w, h, false, false).expect("target");
         t.clear_color([0.05, 0.06, 0.1, 1.0], [true; 4], None);
         let mut r = Rasterizer::new();
-        r.set_vrs_2x2(vrs);
         r.set_force_vm(true);
         r.set_front_to_back_sort(false);
         let mut vm = ShaderVm::new();
@@ -861,38 +822,6 @@ void main() {
     }
 
     #[test]
-    fn vrs_rect_collapses_and_queues_quad_centres() {
-        let prog = program(FS_VARY);
-        let (w, h) = (64u32, 64u32);
-        let c = [
-            [0.0, 0.0, 0.0, 1.0],
-            [1.0, 0.0, 0.0, 1.0],
-            [1.0, 1.0, 0.0, 1.0],
-            [0.0, 1.0, 0.0, 1.0],
-        ];
-        let verts = rect_quad(w, h, [0.0, 0.0, 64.0, 64.0], c);
-        let st = state(w, h);
-        let mut t = RenderTarget::new(w, h, false, false).expect("target");
-        let mut r = Rasterizer::new();
-        r.set_vrs_2x2(true);
-        let mut vm = ShaderVm::new();
-        r.draw_primitives(
-            PrimitiveMode::Triangles,
-            &verts,
-            &prog,
-            &[],
-            &NullSampler,
-            &st,
-            &mut t,
-            &mut vm,
-        );
-        assert_eq!(r.tris.len(), 1, "VRS quad must collapse");
-        assert!(r.tris[0].is_rect());
-        assert!(r.vrs_quads_pushed > 0, "rect VRS must queue quad centres");
-        assert!(t.primary_rgba8().expect("rgba8").iter().any(|&b| b != 0));
-    }
-
-    #[test]
     fn negative_controls_do_not_collapse() {
         let prog = program(FS_VARY);
         let (w, h) = (64u32, 64u32);
@@ -1090,11 +1019,10 @@ void main() {
         let tex = sprite_texture(false);
         let mut bound = BoundSamplers::new();
         assert!(bound.bind(0, &tex, linear_sampler(false)));
-        assert!(!bound.any_mip_or_dual_filter());
         let (w, h) = (64u32, 64u32);
         let st = premult_blend_state(state(w, h));
         let verts = sprite_quad(w, h, [18.5, 11.25, 44.75, 33.5], [0.9, 0.55, 0.3, 0.65]);
-        let (fast_exact, raster_exact) = render_textured(&verts, &prog, &st, &bound, w, h, false);
+        let (fast_exact, raster_exact) = render_textured(&verts, &prog, &st, &bound, w, h);
         assert_eq!(
             raster_exact.tris.len(),
             1,
@@ -1106,89 +1034,12 @@ void main() {
             "exact collapsed sprite must take the direct affine strip path"
         );
         let (reference, ref_raster) =
-            render_textured(&verts, &prog, &generic_state(st), &bound, w, h, false);
+            render_textured(&verts, &prog, &generic_state(st), &bound, w, h);
         assert_eq!(ref_raster.tris.len(), 2, "reference stays two triangles");
         assert_same(
             &fast_exact,
             &reference,
             "sprite-batch rect vs two triangles (exact)",
-        );
-
-        // Under balanced VRS mode, gl_FragCoord disables coarse VRS so the sprite still
-        // collapses to one rect; the u16x8 cached blend stays within +/-1 LSB of float.
-        let (fast_vrs, raster_vrs) = render_textured(&verts, &prog, &st, &bound, w, h, true);
-        assert_eq!(
-            raster_vrs.tris.len(),
-            1,
-            "fwidth + gl_FragCoord sprite must collapse to one rect under VRS"
-        );
-        assert!(raster_vrs.tris[0].is_rect());
-        assert!(
-            raster_vrs.direct_affine_quads > 0,
-            "collapsed sprite must take the direct affine strip path"
-        );
-        let pa = fast_vrs.primary_rgba8().expect("rgba8 fast_vrs");
-        let pb = reference.primary_rgba8().expect("rgba8 ref");
-        let max_abs = pa
-            .iter()
-            .zip(pb.iter())
-            .map(|(&a, &b)| a.abs_diff(b))
-            .max()
-            .unwrap_or(0);
-        assert!(
-            max_abs <= 1,
-            "balanced sprite rect must stay within +/-1 LSB of float reference, got {max_abs}"
-        );
-        assert!(pa.iter().any(|&b| b != 0));
-    }
-
-    #[test]
-    fn fwidth_disables_vrs_and_mipmap_without_frag_coord_keeps_coarse_vrs() {
-        let (w, h) = (64u32, 64u32);
-        let tex = sprite_texture(false);
-        let mut bound = BoundSamplers::new();
-        assert!(bound.bind(0, &tex, linear_sampler(false)));
-        let st = premult_blend_state(state(w, h));
-        // A 30x30 quad inside one tile is wide enough for the coarse VRS walk.
-        let verts = sprite_quad(w, h, [1.0, 1.0, 31.0, 31.0], [0.9, 0.55, 0.3, 0.65]);
-
-        // fwidth without gl_FragCoord disables VRS, so the quad collapses like the fine path.
-        let deriv =
-            compile_and_link(SPRITE_VS, SPRITE_FS_NO_COORD, GlApi::WebGl1, &[]).expect("link");
-        assert!(deriv.fs.uses_explicit_derivatives());
-        assert_eq!(deriv.fs.reflection.builtin_mask & FRAG_COORD_MASK, 0);
-        let (deriv_fast, deriv_raster) = render_textured(&verts, &deriv, &st, &bound, w, h, true);
-        assert_eq!(
-            deriv_raster.tris.len(),
-            1,
-            "fwidth-only quad must collapse once VRS is disabled"
-        );
-        assert!(deriv_raster.tris[0].is_rect());
-        assert_eq!(
-            deriv_raster.vrs_quads_pushed, 0,
-            "fwidth-only draw must disable VRS 2x2"
-        );
-        let (deriv_reference, _) =
-            render_textured(&verts, &deriv, &generic_state(st), &bound, w, h, false);
-        assert_same(
-            &deriv_fast,
-            &deriv_reference,
-            "fwidth-only rect vs two triangles",
-        );
-
-        // A mipmapped sampler without gl_FragCoord keeps coarse VRS.
-        let mip_tex = sprite_texture(true);
-        let mut mip_bound = BoundSamplers::new();
-        assert!(mip_bound.bind(0, &mip_tex, linear_sampler(true)));
-        assert!(mip_bound.any_mip_or_dual_filter());
-        let mip = compile_and_link(SPRITE_VS, MIP_FS, GlApi::WebGl1, &[]).expect("link");
-        assert_eq!(mip.fs.reflection.builtin_mask & FRAG_COORD_MASK, 0);
-        let (_, mip_raster) = render_textured(&verts, &mip, &state(w, h), &mip_bound, w, h, true);
-        assert_eq!(mip_raster.tris.len(), 2, "mipmapped quad must not collapse");
-        assert!(mip_raster.tris.iter().all(|t| !t.is_rect()));
-        assert!(
-            mip_raster.vrs_quads_pushed > 0,
-            "mipmapped draw must keep coarse VRS 2x2"
         );
     }
 
@@ -1251,7 +1102,7 @@ void main() {
         for (rect, colors) in quads {
             verts.extend_from_slice(&rect_quad(w, h, rect, colors));
         }
-        let (fast, raster) = render_textured(&verts, &prog, &st, &NullSampler, w, h, false);
+        let (fast, raster) = render_textured(&verts, &prog, &st, &NullSampler, w, h);
         assert_eq!(
             raster.tris.len(),
             quads.len(),
@@ -1260,7 +1111,7 @@ void main() {
         assert!(raster.tris.iter().all(|t| t.is_rect()));
         assert!(raster.direct_affine_quads > 0);
         let (reference, ref_raster) =
-            render_textured(&verts, &prog, &generic_state(st), &NullSampler, w, h, false);
+            render_textured(&verts, &prog, &generic_state(st), &NullSampler, w, h);
         assert_eq!(ref_raster.tris.len(), quads.len() * 2);
         assert_same(
             &fast,

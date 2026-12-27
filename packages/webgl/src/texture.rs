@@ -398,8 +398,7 @@ pub struct SamplerState {
     pub max_level: usize,
     pub min_lod: f32,
     pub max_lod: f32,
-    /// Implicit-LOD offset, `0.0` for a 1-pixel-spaced 2x2 quad and `-1.0` for a 4x4
-    /// super-quad whose four lane centres are 2 pixels apart.
+    /// Implicit-LOD offset added before the clamp; `0.0` for every draw.
     pub lod_bias: f32,
     pub compare_mode: u32,
     pub compare_func: u32,
@@ -463,7 +462,7 @@ impl SamplerState {
         }
     }
 
-    /// Implicit 2D LOD of one `Lane4`, including the super-quad `lod_bias` before the clamp.
+    /// Implicit 2D LOD of one `Lane4`, including `lod_bias` before the clamp.
     #[inline(always)]
     pub fn implicit_lod(&self, u: Lane4, v: Lane4, width: u32, height: u32) -> f32 {
         self.clamp_lod(quad_lod_uniform(u, v, width, height) + self.lod_bias)
@@ -907,7 +906,6 @@ mod sample_3d;
 mod sample_array;
 mod sample_batch;
 mod sample_f16;
-mod sample_f32_vrs;
 mod resize;
 mod sample_level;
 mod sample_packed;
@@ -929,7 +927,7 @@ pub(crate) use convert::{
 };
 #[cfg(test)]
 pub(crate) use convert::u8_int_to_lane;
-pub use bound::{BoundSamplers, CoarseLodSampler, Grad2DLodSampler, SUPER_QUAD_LOD_BIAS};
+pub use bound::BoundSamplers;
 pub use self::compressed::{CompressedBlocks, CompressedFormat};
 pub use sample_u8_pot::{resolve_fast_2d, Fast2DUnit};
 
@@ -941,8 +939,6 @@ use sample_3d::*;
 use sample_array::*;
 use sample_batch::*;
 use sample_f16::*;
-#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
-use sample_f32_vrs::*;
 use resize::*;
 use sample_level::*;
 use sample_packed::*;

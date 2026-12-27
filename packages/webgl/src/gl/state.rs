@@ -983,7 +983,6 @@ impl GlContext {
     /// Installs the quality knobs, propagating the raster toggle immediately.
     pub fn set_quality(&mut self, quality: GlQuality) {
         self.quality = quality;
-        self.rasterizer.set_vrs_2x2(quality.vrs_2x2);
     }
 
     /// Records the requested `antialias` context attribute and syncs default MSAA slices.

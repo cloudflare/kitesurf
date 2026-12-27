@@ -645,7 +645,7 @@ pub(super) fn sample_f16_linear_plain_rows_4quads(
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn sample_f16_linear_plain_vrs_row_4quads(
+pub(super) fn sample_f16_linear_plain_const_v_4quads(
     pixels: &[[u16; 4]],
     w: usize,
     x_bound: i32,
@@ -805,7 +805,7 @@ pub(super) type F16LinearPlainFn =
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(super) const F16_LINEAR_PLAIN: [F16LinearPlainFn; 3] = [
     sample_f16_linear_plain_rows_4quads,
-    sample_f16_linear_plain_vrs_row_4quads,
+    sample_f16_linear_plain_const_v_4quads,
     sample_f16_linear_plain_general_4quads,
 ];
 
@@ -1066,9 +1066,9 @@ mod plain_tests {
                     assert!(sample_f16_linear_plain_4quads(
                         f16.pixels, w as usize, h as usize, xb, yb, xr, xr, &u, &v, qm, &mut out,
                     ));
-                    assert_quads_match_scalar(&level, &us, &vs, wrap, wrap, qm, &out, "vrs");
+                    assert_quads_match_scalar(&level, &us, &vs, wrap, wrap, qm, &out, "const-v");
                     let mut direct = [sentinel; 4];
-                    assert!(sample_f16_linear_plain_vrs_row_4quads(
+                    assert!(sample_f16_linear_plain_const_v_4quads(
                         f16.pixels,
                         w as usize,
                         xb,
@@ -1085,7 +1085,7 @@ mod plain_tests {
                             assert_eq!(
                                 direct[c].0[q].to_f32s(),
                                 out[c].0[q].to_f32s(),
-                                "vrs direct {w}x{h} {wrap:?} qm={qm:#x} q{q} c{c}"
+                                "const-v direct {w}x{h} {wrap:?} qm={qm:#x} q{q} c{c}"
                             );
                         }
                     }
@@ -1152,7 +1152,7 @@ mod plain_tests {
             assert!(!sample_f16_linear_plain_4quads(
                 f16.pixels, 5, 3, 4, 2, false, false, &u, &v, 0xF, &mut out,
             ));
-            assert!(!sample_f16_linear_plain_vrs_row_4quads(
+            assert!(!sample_f16_linear_plain_const_v_4quads(
                 f16.pixels, 5, 4, 2, false, false, &u, &v, 0xF, &mut out,
             ));
             assert!(!sample_f16_linear_plain_general_4quads(
@@ -1235,7 +1235,7 @@ mod plain_tests {
                     ));
                     assert_quads_match_scalar(&level, &us, &vs, wrap, wrap, qm, &out, "edge");
                     let mut direct = [sentinel; 4];
-                    assert!(sample_f16_linear_plain_vrs_row_4quads(
+                    assert!(sample_f16_linear_plain_const_v_4quads(
                         f16.pixels,
                         w as usize,
                         xb,
@@ -1315,7 +1315,7 @@ mod plain_tests {
                 assert!(!sample_f16_linear_plain_4quads(
                     f16.pixels, 4, 4, 3, 3, false, false, &u, &v, 0xF, &mut out,
                 ));
-                assert!(!sample_f16_linear_plain_vrs_row_4quads(
+                assert!(!sample_f16_linear_plain_const_v_4quads(
                     f16.pixels, 4, 3, 3, false, false, &u, &v, 0xF, &mut out,
                 ));
             }

@@ -592,27 +592,6 @@ fn split_pair8(dst: &mut [f32; 8]) -> Option<(&mut [f32; 4], &mut [f32; 4])> {
     ))
 }
 
-/// Writes two pixels of one `Rgba32F` row from a shared `Lane4` colour, with one bounds
-/// check per row; the split `[f32; 4]` assignments lower to two `v128.store`s.
-#[inline(always)]
-pub(super) fn store_f32_row_pair(floats: &mut [f32], top: usize, color: Lane4) {
-    let Some(dst) = row_pair8(floats, top) else {
-        return;
-    };
-    store_f32_pair8(dst, color);
-}
-
-/// Writes two pixels of one `Rgba32F` row into a pre-sliced pair, from a `Lane4` colour.
-#[inline(always)]
-pub(super) fn store_f32_pair8(dst: &mut [f32; 8], color: Lane4) {
-    let Some((lo, hi)) = split_pair8(dst) else {
-        return;
-    };
-    let px = color.to_f32s();
-    *lo = px;
-    *hi = px;
-}
-
 /// Writes two distinct pixels of one `Rgba32F` row with one bounds check for the row.
 #[inline(always)]
 pub(super) fn store_f32_row_pair2(
@@ -629,35 +608,6 @@ pub(super) fn store_f32_row_pair2(
     };
     *lo = first;
     *hi = second;
-}
-
-/// Adds a shared pixel colour to two pixels of one `Rgba32F` row, replacing alpha with
-/// `one` where `mask` is set. One bounds check per row and one vector add per pixel.
-#[inline(always)]
-pub(super) fn add_f32_row_pair(
-    floats: &mut [f32],
-    top: usize,
-    color: Lane4,
-    mask: Lane4,
-    one: Lane4,
-) {
-    let Some(dst) = row_pair8(floats, top) else {
-        return;
-    };
-    add_f32_pair8(dst, color, mask, one);
-}
-
-/// Adds a shared pixel colour to a pre-sliced `Rgba32F` row pair, replacing alpha with
-/// `one` where `mask` is set. One vector add per pixel.
-#[inline(always)]
-pub(super) fn add_f32_pair8(dst: &mut [f32; 8], color: Lane4, mask: Lane4, one: Lane4) {
-    let Some((lo, hi)) = split_pair8(dst) else {
-        return;
-    };
-    for slot in [lo, hi] {
-        let cur = Lane4::from_f32s(slot[0], slot[1], slot[2], slot[3]);
-        *slot = Lane4::select(mask, one, color.add(cur)).to_f32s();
-    }
 }
 
 /// Writes two adjacent depth values of one row, with one bounds check for the pair.

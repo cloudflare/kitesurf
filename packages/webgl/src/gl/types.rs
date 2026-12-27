@@ -423,9 +423,9 @@ pub struct GlQuality {
     /// Downgrade `LINEAR_MIPMAP_LINEAR` to `LINEAR_MIPMAP_NEAREST` (4 taps vs 8, ~39 dB).
     /// The sampler copy is lowered per draw, so `getTexParameter` still reports the exact enum.
     pub bilinear_mipmaps: bool,
-    /// 2x2 variable-rate shading on safe draws only: no discard, derivatives, `gl_FragCoord`,
-    /// `gl_FragDepth`, texture sampling, or non-RGBA8 target. Coverage and depth stay native.
-    pub vrs_2x2: bool,
+    /// Keep a synced FBO color or depth plane as y-flipped top-down texture storage shared
+    /// with the FBO plane (zero-copy) instead of copying and flipping it on upload.
+    pub shared_fbo_sync: bool,
     /// Pack large (>= 512x512) opaque diffuse (non-normal-map) textures as RGB565 (2 B/px).
     pub rgb565_diffuse: bool,
     /// Downscale > 512x512 uploads to 512x512 when texture memory exceeds this many bytes
@@ -441,7 +441,7 @@ impl GlQuality {
     pub const fn exact() -> Self {
         Self {
             bilinear_mipmaps: false,
-            vrs_2x2: false,
+            shared_fbo_sync: false,
             rgb565_diffuse: false,
             pressure_downscale_bytes: 0,
             clamp_to_display_box: false,
@@ -452,7 +452,7 @@ impl GlQuality {
     pub const fn balanced() -> Self {
         Self {
             bilinear_mipmaps: false,
-            vrs_2x2: true,
+            shared_fbo_sync: true,
             rgb565_diffuse: true,
             pressure_downscale_bytes: 48 * 1024 * 1024,
             clamp_to_display_box: true,

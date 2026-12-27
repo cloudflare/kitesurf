@@ -138,30 +138,6 @@ fn write_sampled_quad_batch_into(
     rows
 }
 
-/// Test-only entry preserving the `[Lane4; 4]` buffer signature used by unit tests.
-#[cfg(test)]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn write_sampled_quad_batch(
-    cache: &mut TileCache,
-    tile: Rect,
-    unit: Fast2DUnit<'_>,
-    u_buf: &[Lane4; 4],
-    v_buf: &[Lane4; 4],
-    qx_buf: &[i32; 4],
-    qy_buf: &[i32; 4],
-    cov_buf: &[u32; 4],
-    n: usize,
-    alpha_byte: u8,
-) -> u32 {
-    let u16 = Lane16(*u_buf);
-    let v16 = Lane16(*v_buf);
-    let mut px = [[0u8; 4]; 16];
-    write_sampled_quad_batch_into(
-        cache, tile, &unit, &u16, &v16, qx_buf, qy_buf, cov_buf, &mut px, n, alpha_byte,
-    )
-}
-
 /// Cold sampled-strip fallback for mirrored wraps or UVs past the packed kernel range.
 #[cold]
 #[inline(never)]
@@ -274,26 +250,6 @@ fn write_sampled_quad_strip_into(
     let lx = (qx - tile.x) as usize;
     let base = ly * TILE_STRIDE + lx;
     write_sampled_strip_rows(cache, base, px);
-}
-
-/// Test-only entry preserving the `[Lane4; 4]` buffer signature used by unit tests.
-#[cfg(test)]
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn write_sampled_quad_strip(
-    cache: &mut TileCache,
-    tile: Rect,
-    unit: Fast2DUnit<'_>,
-    u_buf: &[Lane4; 4],
-    v_buf: &[Lane4; 4],
-    qx: i32,
-    qy: i32,
-    alpha_byte: u8,
-) {
-    let u16 = Lane16(*u_buf);
-    let v16 = Lane16(*v_buf);
-    let mut px = [[0u8; 4]; 16];
-    write_sampled_quad_strip_into(cache, tile, &unit, &u16, &v16, &mut px, qx, qy, alpha_byte);
 }
 
 impl<'a> Raster<'a> {
@@ -945,21 +901,6 @@ impl<'a> Raster<'a> {
             self.load_depth_quad(qx, qy),
             self.load_depth_quad(qx + 2, qy),
         )
-    }
-
-    /// Loads a 2x2 depth quad whose four pixels the caller proved lie inside the tile.
-    #[inline(always)]
-    pub(super) fn load_depth_quad_interior(&self, qx: i32, qy: i32) -> Lane4 {
-        let Some(cache) = self.cache.as_ref() else {
-            return self.load_depth_quad(qx, qy);
-        };
-        let tile = *self.tile;
-        let idx = ((qy - tile.y) as usize * TILE_STRIDE + (qx - tile.x) as usize) & TILE_MASK;
-        let a = cache.depth[idx];
-        let b = cache.depth[(idx + 1) & TILE_MASK];
-        let c = cache.depth[(idx + TILE_STRIDE) & TILE_MASK];
-        let d = cache.depth[(idx + TILE_STRIDE + 1) & TILE_MASK];
-        Lane4::from_f32s(a, b, c, d)
     }
 
     /// Read-only early-Z interior depth load: the cache is always present on that path.

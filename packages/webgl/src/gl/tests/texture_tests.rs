@@ -4661,7 +4661,7 @@ fn copy_tex_sub_image_2d_and_3d_preserve_out_of_bounds_texels() {
 }
 
 #[test]
-fn balanced_vrs_2x2_skips_small_targets_and_renders_exact_pixels() {
+fn balanced_quality_renders_small_targets_exact_pixels() {
     let render = |quality: GlQuality| {
         let mut ctx = make_context(4, 4, GlApi::WebGl2, true, true, DEFAULT_MAX_MEMORY_BYTES);
         ctx.set_quality(quality);

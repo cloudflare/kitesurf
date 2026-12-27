@@ -993,6 +993,148 @@ pub(super) fn sample_depth_level_4quads(
     DEPTH_QUADS[idx](depth, w as usize, rs, rt, u, v, qm, out)
 }
 
+/// Bilinear taps for a plain POT repeat/clamp pair with the wrap kinds chosen at runtime,
+/// matching scalar `wrap_coord` bit for bit with separate multiply and subtract.
+#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn f32_plain_taps_pair(
+    x_bound: i32,
+    y_bound: i32,
+    x_repeat: bool,
+    y_repeat: bool,
+    u: Lane4,
+    v: Lane4,
+) -> Option<(QuadAxis, QuadAxis)> {
+    let half = Lane4::splat_f32(0.5);
+    let x = u.mul(Lane4::splat_f32((x_bound + 1) as f32)).sub(half);
+    let y = v.mul(Lane4::splat_f32((y_bound + 1) as f32)).sub(half);
+    let (flx, fly) = (x.floor(), y.floor());
+    let limit = Lane4::splat_f32(1e9);
+    if !flx.abs().lt(limit).and(fly.abs().lt(limit)).mask_all() {
+        return None;
+    }
+    let (x0, x1) = pot_axis_plain_bound(flx, x_bound, x_repeat);
+    let (y0, y1) = pot_axis_plain_bound(fly, y_bound, y_repeat);
+    Some(((x0, x1, x.sub(flx)), (y0, y1, y.sub(fly))))
+}
+
+/// Bilinear blend of one pixel's four RGBA texels, within a few ULP of scalar `lerp4`.
+#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn f32_bilerp_lane(
+    pixels: &[[f32; 4]],
+    p00: usize,
+    p10: usize,
+    p01: usize,
+    p11: usize,
+    fx: Lane4,
+    fy: Lane4,
+    last: usize,
+) -> Lane4 {
+    let c00 = f32_texel_at(pixels, p00, last);
+    let c10 = f32_texel_at(pixels, p10, last);
+    let top = c10.sub(c00).mul_add(fx, c00);
+    let c01 = f32_texel_at(pixels, p01, last);
+    let c11 = f32_texel_at(pixels, p11, last);
+    let bot = c11.sub(c01).mul_add(fx, c01);
+    bot.sub(top).mul_add(fy, top)
+}
+
+/// One quad's bilinear F32 color from its resolved axis taps.
+#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(always)]
+fn f32_plain_quad(
+    pixels: &[[f32; 4]],
+    x: QuadAxis,
+    y: QuadAxis,
+    w_row: RowWidth,
+    last: usize,
+) -> [Lane4; 4] {
+    let (a, b, c, d) = (
+        tap_array(row_offset_taps_w(x.0, y.0, w_row)),
+        tap_array(row_offset_taps_w(x.1, y.0, w_row)),
+        tap_array(row_offset_taps_w(x.0, y.1, w_row)),
+        tap_array(row_offset_taps_w(x.1, y.1, w_row)),
+    );
+    let lanes = core::array::from_fn(|l| {
+        f32_bilerp_lane(
+            pixels,
+            a[l],
+            b[l],
+            c[l],
+            d[l],
+            splat_lane4(x.2, l),
+            splat_lane4(y.2, l),
+            last,
+        )
+    });
+    Lane4::transpose4(lanes)
+}
+
+/// Linear F32 batch for plain POT repeat or clamp wraps; false when a repeat coordinate is
+/// past the exact tap range, letting the caller fall back to the scalar-wrap kernel.
+#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_f32_linear_general_4quads(
+    pixels: &[[f32; 4]],
+    w: usize,
+    x_bound: i32,
+    y_bound: i32,
+    x_repeat: bool,
+    y_repeat: bool,
+    u: &Lane16,
+    v: &Lane16,
+    qm: u8,
+    out: &mut [Lane16; 4],
+) -> bool {
+    let Some(last) = pixels.len().checked_sub(1) else {
+        return false;
+    };
+    let w_row = row_width(w);
+    for q in 0..4 {
+        if qm & (1 << q) == 0 {
+            continue;
+        }
+        let Some((x, y)) =
+            f32_plain_taps_pair(x_bound, y_bound, x_repeat, y_repeat, u.0[q], v.0[q])
+        else {
+            return false;
+        };
+        write_quad_into(out, q, f32_plain_quad(pixels, x, y, w_row, last));
+    }
+    true
+}
+
+/// Linear F32 batch for plain POT repeat or clamp wraps, with the wrap kinds passed at
+/// runtime; false when the level length does not match or a coordinate is past the exact
+/// tap range, letting the caller fall back to the scalar-wrap kernel.
+#[cfg(any(test, all(target_arch = "wasm32", target_feature = "simd128")))]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_f32_linear_plain_4quads(
+    pixels: &[[f32; 4]],
+    w: usize,
+    h: usize,
+    x_bound: i32,
+    y_bound: i32,
+    x_repeat: bool,
+    y_repeat: bool,
+    u: &Lane16,
+    v: &Lane16,
+    qm: u8,
+    out: &mut [Lane16; 4],
+) -> bool {
+    let count = w.saturating_mul(h);
+    if count == 0 || pixels.len() != count {
+        return false;
+    }
+    sample_f32_linear_general_4quads(
+        pixels, w, x_bound, y_bound, x_repeat, y_repeat, u, v, qm, out,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

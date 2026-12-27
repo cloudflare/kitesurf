@@ -5,7 +5,7 @@
 use super::*;
 
 /// Compiles a shader with `n` scalar linear varyings, optionally with an explicit
-/// derivative so a VRS draw selects the coarse super-quad packing.
+/// derivative.
 pub(super) fn affine_varying_program(n: usize, derivatives: bool) -> CompiledProgram {
     let mut vs = String::from("precision highp float;\nattribute vec2 a_pos;\n");
     let mut fs =
@@ -59,11 +59,11 @@ pub(super) fn affine_triangle(n: usize) -> Vec<ClipVertex> {
         .collect()
 }
 
-/// The direct affine strip path (fine and coarse VRS) must match the generic tile
-/// interpolation within one byte across varying counts 1..8, odd tile grids, and
-/// overlapping triangles that leave a previous triangle's batch pending.
+/// The direct affine strip path must match the generic tile interpolation within one
+/// byte across varying counts 1..8, odd tile grids, and overlapping triangles that
+/// leave a previous triangle's batch pending.
 #[test]
-pub(super) fn direct_affine_strip_matches_generic_across_varyings_and_vrs() {
+pub(super) fn direct_affine_strip_matches_generic_across_varyings() {
     let sizes = [(37u32, 29u32), (53, 31)];
     for n in 1..=8usize {
         let prog = affine_varying_program(n, false);
@@ -148,58 +148,6 @@ pub(super) fn direct_affine_strip_matches_generic_across_varyings_and_vrs() {
         );
         let generic = render_untested(&prog, &generic_state(st), &multi, w, h);
         assert_pixels_close(&fast, &generic, 1);
-
-        // Coarse VRS direct affine path against the generic super-quad path. A mipmapped
-        // sampler selects the coarse packing now that explicit derivatives disable VRS.
-        let vprog = affine_varying_program(n, false);
-        let tex = rgba_texture(64, 64, true);
-        let mut vrs_samplers = BoundSamplers::new();
-        let sampler = SamplerState {
-            mip_filter: MipFilterMode::Linear,
-            ..SamplerState::default()
-        };
-        assert!(vrs_samplers.bind(0, &tex, sampler));
-        assert!(vrs_samplers.any_mip_or_dual_filter());
-        let vverts = affine_triangle(n);
-        for &(w, h) in &sizes {
-            let st = state(w, h);
-            let mut fast = target(w, h);
-            let mut raster = Rasterizer::new();
-            raster.set_vrs_2x2(true);
-            let mut vm = ShaderVm::new();
-            raster.draw_primitives(
-                PrimitiveMode::Triangles,
-                &vverts,
-                &vprog,
-                &[],
-                &vrs_samplers,
-                &st,
-                &mut fast,
-                &mut vm,
-            );
-            assert!(
-                raster.direct_affine_quads > 0,
-                "VRS direct affine path not exercised for {n} varyings on {w}x{h}"
-            );
-            assert!(raster.vrs_quads_pushed > 0, "VRS must queue quad centres");
-            let mut reference = target(w, h);
-            let mut ref_raster = Rasterizer::new();
-            ref_raster.set_vrs_2x2(true);
-            ref_raster.force_vrs_generic = true;
-            let mut ref_vm = ShaderVm::new();
-            ref_raster.draw_primitives(
-                PrimitiveMode::Triangles,
-                &vverts,
-                &vprog,
-                &[],
-                &vrs_samplers,
-                &st,
-                &mut reference,
-                &mut ref_vm,
-            );
-            assert_eq!(ref_raster.direct_affine_quads, 0);
-            assert_pixels_close(&fast, &reference, 1);
-        }
     }
 }
 

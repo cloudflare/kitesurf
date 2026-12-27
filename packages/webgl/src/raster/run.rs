@@ -3,206 +3,6 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::*;
-use crate::shader::ir::{Op, VecBinOp, VecUnOp};
-use crate::shader::vm::fast_op::{FastOp, Tag};
-
-/// `SubMin`/`SubMax` immediate markers in `shader::vm::fast_op::vec_ops`; these fuse a `step`
-/// or comparison into the pair, unlike the plain sub/min/max and sqrt markers.
-const FAST_SUB_MIN_STEP: u16 = 0x0200;
-const FAST_SUB_MIN_CMP: u16 = 0x0400;
-const FAST_SUB_MAX_STEP: u16 = 0x0400;
-
-/// True when a wide op encodes a comparison, selection, mask, branch, discard, or discontinuous
-/// math step that can jump across a 2x2 quad. Textured shaders may keep branchless ordered
-/// selects, whose lane-independent filtering keeps a quad-centre sample safe.
-fn op_breaks_vrs(op: &Op, allow_branchless_select: bool) -> bool {
-    match op {
-        Op::Lt { .. }
-        | Op::Le { .. }
-        | Op::Gt { .. }
-        | Op::Ge { .. }
-        | Op::Select { .. }
-        | Op::VecSelect { .. } => !allow_branchless_select,
-        Op::Eq { .. }
-        | Op::Ne { .. }
-        | Op::Step { .. }
-        | Op::Smoothstep { .. }
-        | Op::And { .. }
-        | Op::Or { .. }
-        | Op::Not { .. }
-        | Op::VecMaskedMov { .. }
-        | Op::VecMaskedFmaddS { .. }
-        | Op::MaskedMov { .. }
-        | Op::MaskedClearIf { .. }
-        | Op::MaskedAdd { .. }
-        | Op::MaskedSub { .. }
-        | Op::MaskedMul { .. }
-        | Op::MaskedMulAdd { .. }
-        | Op::Jump { .. }
-        | Op::LoopPush { .. }
-        | Op::LoopLt { .. }
-        | Op::LoopLtAnd { .. }
-        | Op::LoopEnd { .. }
-        | Op::MaskPush { .. }
-        | Op::IfCmp { .. }
-        | Op::MaskElse { .. }
-        | Op::MaskPop
-        | Op::ExitIf { .. }
-        | Op::ExitIfCmp { .. }
-        | Op::EndIfExit { .. }
-        | Op::Discard
-        | Op::Mod { .. }
-        | Op::FloorMod { .. }
-        | Op::Floor { .. }
-        | Op::Fract { .. }
-        | Op::Sign { .. }
-        | Op::Trunc { .. }
-        | Op::Ceil { .. }
-        | Op::Round { .. }
-        | Op::ArgDot3 { .. }
-        | Op::Sample2DShadow { .. }
-        | Op::SampleCubeShadow { .. }
-        | Op::Sample2DArrayShadow { .. }
-        | Op::VecBin {
-            op: VecBinOp::Step | VecBinOp::StepR,
-            ..
-        }
-        | Op::VecBinS {
-            op: VecBinOp::Step | VecBinOp::StepR,
-            ..
-        }
-        | Op::VecUn {
-            op: VecUnOp::Floor | VecUnOp::Fract,
-            ..
-        } => true,
-        _ => false,
-    }
-}
-
-/// True when a packed fast op encodes a comparison, selection, mask, branch, discard, or
-/// discontinuous math step whose result can jump across a 2x2 quad, so quad-centre sampling
-/// could move a boundary relative to the per-pixel path. Unknown tags stay conservative.
-fn fast_op_breaks_vrs(op: FastOp, slow_ops: &[Op], allow_branchless_select: bool) -> bool {
-    let tag = op.tag();
-    match tag {
-        Tag::Lt
-        | Tag::Le
-        | Tag::Gt
-        | Tag::Ge
-        | Tag::Select
-        | Tag::VecSelect
-        | Tag::GtGt
-        | Tag::DivLt => return !allow_branchless_select,
-        Tag::Slow | Tag::Sample | Tag::RareMath => {
-            return slow_ops
-                .get(op.imm() as usize)
-                .is_none_or(|slow| op_breaks_vrs(slow, allow_branchless_select));
-        }
-        Tag::VecUn => {
-            let code = op.e();
-            return code == VecUnOp::Floor as u8 || code == VecUnOp::Fract as u8;
-        }
-        Tag::VecBin | Tag::VecBinS => {
-            let code = op.e();
-            return code == VecBinOp::Step as u8 || code == VecBinOp::StepR as u8;
-        }
-        Tag::SubMin => {
-            return (op.imm() & FAST_SUB_MIN_STEP != 0)
-                || (!allow_branchless_select && op.imm() & FAST_SUB_MIN_CMP != 0);
-        }
-        Tag::SubMax => return op.imm() & FAST_SUB_MAX_STEP != 0,
-        _ => {}
-    }
-    // Every tag left over either jumps across a 2x2 quad or is unknown, which stays
-    // conservative; only the branch-free list below is safe at quad-centre sampling.
-    !matches!(
-        tag,
-        Tag::Sample2D
-            | Tag::Sample2DLod
-            | Tag::TexelFetch2D
-            | Tag::UnaryMath
-            | Tag::SinCos
-            | Tag::BinaryMath
-            | Tag::BitBin
-            | Tag::LoadBuiltin
-            | Tag::LoadInput
-            | Tag::StoreOutput
-            | Tag::VecLoadInput
-            | Tag::VecStoreOutput
-            | Tag::LoadConst
-            | Tag::LoadUniformIndexed
-            | Tag::LoadRegIndexed
-            | Tag::Mov
-            | Tag::Add
-            | Tag::Sub
-            | Tag::Mul
-            | Tag::MulAdd
-            | Tag::Div
-            | Tag::Neg
-            | Tag::Min
-            | Tag::Max
-            | Tag::Clamp
-            | Tag::Sqrt
-            | Tag::Rsqrt
-            | Tag::Abs
-            | Tag::Dot3
-            | Tag::ReduceDot3
-            | Tag::Norm3
-            | Tag::VecMov
-            | Tag::VecFmaddS
-            | Tag::VecFmadd
-            | Tag::VecFmsubS
-            | Tag::ReturnVec4
-            | Tag::VecMixS
-            | Tag::VecClampS
-            | Tag::UniformSpan
-            | Tag::Reflect3
-            | Tag::Cross3
-            | Tag::SubMulAdd
-            | Tag::MulAddUnary
-            | Tag::SubMul
-            | Tag::MulMax
-            | Tag::AddMul
-            | Tag::MulMulAdd
-            | Tag::Mul2
-            | Tag::MulAddMulAdd
-            | Tag::MaxMin
-            | Tag::Deriv
-            | Tag::SubMulAddFast
-            | Tag::SubDivClamp
-            | Tag::VecBinSMulSub
-            | Tag::SqrtMulMulAdd
-            | Tag::VecBinSMulMul
-            | Tag::SubMulAddChain
-            | Tag::VecBinSmoothU
-            | Tag::VecBinSMulAddS
-            | Tag::LoadInputStoreOutput
-            | Tag::MulChain3
-            | Tag::Vec3SubNorm3
-            | Tag::VecLoadInputReturnVec4
-            | Tag::VecBinNorm3
-            | Tag::Dot3Max
-            | Tag::SampleCubeLod
-            | Tag::SampleCube
-            | Tag::TextureSize2D
-    )
-}
-
-/// True when the fragment program has no comparison, selection, mask, branch, discard, or
-/// discontinuous math step that a 2x2 quad-centre sample could shift from per-pixel shading.
-/// Branchless ordered selects are allowed when the shader samples a linear-filtered texture.
-fn fragment_vrs_eligible(program: &crate::shader::CompiledProgram) -> bool {
-    let fs = &program.fs;
-    let allow_branchless_select = fs.reflection.sampler_count > 0;
-    if let Some(ops) = fs.fast_ops.as_deref() {
-        return !ops
-            .iter()
-            .any(|op| fast_op_breaks_vrs(*op, &fs.ops, allow_branchless_select));
-    }
-    !fs.ops
-        .iter()
-        .any(|op| op_breaks_vrs(op, allow_branchless_select))
-}
 
 /// Walks each binned triangle of `bin`, skipping indices outside `tris`.
 #[inline(always)]
@@ -236,7 +36,6 @@ impl TileMode {
     const HIZ_TRACK: u32 = 1 << 12;
     const OPAQUE_CONST: u32 = 1 << 13;
     const LEQUAL: u32 = 1 << 14;
-    const VRS_COARSE: u32 = 1 << 15;
     const FAST_OPAQUE_NOT_EQUAL: u32 = 1 << 16;
     const FRAG_DEPTH_UNTESTED: u32 = 1 << 17;
     const BLEND_ZLESS: u32 = 1 << 18;
@@ -273,8 +72,6 @@ impl TileMode {
         // Float draws bypass the cache, so their opaque and additive passes share the
         // untested walk too while no depth test is active.
         let f32_untested = r.f32_flush_kind != 0 && !ctx.state.depth.test_enabled;
-        #[cfg(test)]
-        let f32_untested = f32_untested && !r.force_vrs_generic;
         // Opaque depth-tested MRT draws without a cache still share the SIMD early-Z walk,
         // testing against the target depth plane and letting `flush_mrt` batch the writes.
         let mrt_opaque_zless = ctx.color_outputs > 1
@@ -341,7 +138,6 @@ impl TileMode {
             (hiz_track, Self::HIZ_TRACK),
             (r.opaque_const, Self::OPAQUE_CONST),
             (r.lequal, Self::LEQUAL),
-            (r.vrs_coarse, Self::VRS_COARSE),
             (r.fast_opaque && not_equal, Self::FAST_OPAQUE_NOT_EQUAL),
             (frag_depth_untested, Self::FRAG_DEPTH_UNTESTED),
             (blend_zless, Self::BLEND_ZLESS),
@@ -369,7 +165,6 @@ impl<'a> Raster<'a> {
         vm: &'a mut ShaderVm,
         native_kernel: Option<&'a NativeFragKernel>,
         hiz: &'a mut HizState,
-        consts: &'a mut VrsConsts,
         tile: &'a mut Rect,
     ) -> Self {
         // Hot flushes assume each float plane is uniquely owned for the duration of the draw.
@@ -466,7 +261,6 @@ impl<'a> Raster<'a> {
         } else {
             0
         };
-        let flush_vrs_2x2 = ctx.vrs_2x2;
         // A shader with derivatives or implicit-LOD sampling reads neighbouring quad lanes,
         // so it must keep the per-pixel path; the reflection flag survives compaction.
         let line_batch = ctx.line_batching
@@ -504,45 +298,6 @@ impl<'a> Raster<'a> {
             Some(TrivialFragment::ConstantColor(_) | TrivialFragment::UniformColor { .. })
         );
         let quad_skip_weights = !needs_z && (quad_path_a || quad_trivial);
-        // 2x2 VRS covers the opaque, untested-opaque, and fast-blend tile paths whose flush
-        // writes packed bytes. A quad-centre sample cannot reproduce discard, `gl_FragCoord`,
-        // `gl_FragDepth`, explicit derivatives, or samplers needing exact texels or compare.
-        let vrs = ctx.vrs_2x2
-            && ctx.color_outputs <= 1
-            && ctx.writes_color
-            && ctx.fast_color.is_none()
-            && ctx.builtin_mask & FRAG_COORD_MASK == 0
-            && !ctx.program.fs.uses_explicit_derivatives()
-            && !ctx.samplers.has_vrs_incompatible_sampler()
-            && fragment_vrs_eligible(ctx.program)
-            && ((cache.is_some()
-                && !ctx.uses_discard
-                && !ctx.frag_depth
-                && (fast_opaque || opaque_untested || blend_fast != BlendFastKind::None))
-                || (f32_single && (f32_opaque || f32_additive)));
-        // A mipmapped draw whose `Sample2D` calls all read one varying UV pair computes analytic
-        // per-lane LOD and stays on tight 2x2 VRS; any other mipmapped or dual-filter draw packs
-        // as 4x4 super-quads of 2-pixel-spaced centres.
-        let vrs_uv_slots = if vrs && cache.is_some() && ctx.samplers.any_mip_or_dual_filter() {
-            ctx.program.fs.reflection.vrs_uv_slots.filter(|&(u, v)| {
-                let (us, vs) = (usize::from(u), usize::from(v));
-                us < ctx.vary_stride
-                    && vs < ctx.vary_stride
-                    && us < 64
-                    && vs < 64
-                    && (ctx.flat_mask & ((1u64 << us) | (1u64 << vs))) == 0
-            })
-        } else {
-            None
-        };
-        let vrs_coarse = vrs
-            && cache.is_some()
-            && vrs_uv_slots.is_none()
-            && !matches!(
-                ctx.state.depth.func,
-                CompareFunc::Equal | CompareFunc::Greater | CompareFunc::Gequal
-            )
-            && ctx.samplers.any_mip_or_dual_filter();
         // Without a depth test no depth write can happen, so the tile cache must not
         // load or store the depth plane for the untested opaque or blend paths.
         if ctx.fast_opaque_untested()
@@ -568,7 +323,6 @@ impl<'a> Raster<'a> {
             cache,
             vm,
             hiz,
-            consts,
             tile,
             zless: ZlessTri::default(),
             fast_2d,
@@ -581,7 +335,6 @@ impl<'a> Raster<'a> {
             flush_write_depth,
             flush_depth_func,
             flush_alpha_or,
-            flush_vrs_2x2,
             need_inv_w,
             needs_z,
             quad_path_a,
@@ -597,9 +350,6 @@ impl<'a> Raster<'a> {
             opaque_const,
             hiz_track: false,
             line_batch,
-            vrs,
-            vrs_coarse,
-            vrs_uv_slots,
             #[cfg(test)]
             store_rows_written: 0,
             #[cfg(test)]
@@ -609,17 +359,11 @@ impl<'a> Raster<'a> {
             #[cfg(test)]
             discard_full_quads: 0,
             #[cfg(test)]
-            vrs_quads_pushed: 0,
-            #[cfg(test)]
-            vrs_sub_quads: 0,
-            #[cfg(test)]
             hiz_tiles_skipped: 0,
             #[cfg(test)]
             persistent_hiz: true,
             #[cfg(test)]
             force_scalar_frag_depth: false,
-            #[cfg(test)]
-            force_vrs_generic: false,
             #[cfg(test)]
             direct_affine_quads: 0,
             #[cfg(test)]
@@ -779,15 +523,8 @@ impl<'a> Raster<'a> {
             // varyings at pixel center, so route through the generic walker.
             each_tri(bin, tris, |tri| self.tile_tri_generic(tri, tile));
             self.flush();
-        } else if mode.has(TileMode::VRS_COARSE) {
-            // Coarse packing only pays when a triangle spans whole super-quads, so the
-            // tile switches to the per-quad fast paths for the narrow ones. The mode
-            // switch flushes once per transition, never once per triangle.
-            self.run_vrs_tile(bin, tris, tile);
-            self.flush();
-            self.vrs = true;
         } else if mode.any(TileMode::FAST_SOLID | TileMode::DEPTH_ONLY) {
-            let base = if mode.has(TileMode::FAST_SOLID) { 2 } else { 8 };
+            let base = if mode.has(TileMode::FAST_SOLID) { 0 } else { 6 };
             let code = base | usize::from(mode.has(TileMode::LEQUAL));
             each_tri(bin, tris, |tri| TILE_WALK[code](self, tri, tile, 0));
         } else if mode.has(TileMode::READ_ONLY_ZLESS) {
@@ -809,7 +546,7 @@ impl<'a> Raster<'a> {
             self.flush();
         } else if mode
             .any(TileMode::OPAQUE_UNTESTED | TileMode::BLEND_UNTESTED | TileMode::F32_UNTESTED)
-            || (mode.has(TileMode::FRAG_DEPTH_UNTESTED) && !self.vrs)
+            || mode.has(TileMode::FRAG_DEPTH_UNTESTED)
             || (mode.has(TileMode::STENCIL_ON) && self.stencil_tile_untested(row_min, row_max))
         {
             each_tri(bin, tris, |tri| self.tile_tri_opaque_untested(tri, tile));
@@ -827,7 +564,7 @@ impl<'a> Raster<'a> {
                 }) => u32::from(sampler_slot) | (u32::from(uv_varying_slot) << 8),
                 _ => 0,
             };
-            let code = 4 | usize::from(mode.has(TileMode::LEQUAL));
+            let code = 2 | usize::from(mode.has(TileMode::LEQUAL));
             each_tri(bin, tris, |tri| TILE_WALK[code](self, tri, tile, aux));
         } else {
             each_tri(bin, tris, |tri| {
@@ -859,7 +596,6 @@ impl<'a> Raster<'a> {
             || ctx.state.blend.enabled
             || ctx.state.color_mask != [true; 4]
             || !ctx.color_is_rgba8
-            || self.vrs
         {
             return false;
         }
@@ -1117,16 +853,6 @@ impl<'a> Raster<'a> {
         }
     }
 
-    #[inline(always)]
-    pub(super) fn test_px_cache(&mut self, px: i32, py: i32, depth: f32, front: bool) -> bool {
-        let ctx = self.ctx;
-        let idx = self.px_index(px, py);
-        let Some(cache) = self.cache.as_mut() else {
-            return false;
-        };
-        test_pixel_cache(ctx, cache, idx, depth, front)
-    }
-
     /// Cache or target pixel index of `(px, py)` for the tile in flight.
     #[inline(always)]
     fn px_index(&self, px: i32, py: i32) -> usize {
@@ -1265,82 +991,7 @@ impl<'a> Raster<'a> {
     }
     #[inline(always)]
     pub(super) fn begin_tri(&mut self) {
-        debug_assert_eq!(
-            self.batch.vrs_stage_len, 0,
-            "VRS stage must be flushed before a tri"
-        );
         self.batch.multi_tri |= self.pending_len() > 0;
-    }
-
-    /// Walks one tile's bin, keeping coarse VRS for triangles that span most of a tile and
-    /// the per-quad fast paths for the rest. A narrow triangle costs three helper lanes per
-    /// super-quad, so shading it at full resolution is cheaper.
-    pub(super) fn run_vrs_tile(&mut self, bin: &[u32], tris: &[PreparedTri], tile: Rect) {
-        for &t in bin {
-            let Some(tri) = tris.get(t as usize) else {
-                continue;
-            };
-            if tri.is_rect() {
-                if self.vrs {
-                    self.flush();
-                    self.vrs = false;
-                }
-                self.tile_tri_opaque_untested_rect(tri, tile);
-                continue;
-            }
-            let x0 = tri.min[0].max(tile.x);
-            let x1 = tri.max[0].min(tile.x + tile.w);
-            let y0 = tri.min[1].max(tile.y);
-            let y1 = tri.max[1].min(tile.y + tile.h);
-            // One axis must span most of a tile: a small triangle fills few super-quads, so
-            // its four helper lanes cost more than the per-quad walk it replaces.
-            let wide = x1 - x0 >= VRS_COARSE_MIN
-                && y1 - y0 >= VRS_COARSE_MIN
-                && (x1 - x0 >= VRS_COARSE_SPAN || y1 - y0 >= VRS_COARSE_SPAN);
-            if wide {
-                if !self.vrs {
-                    self.flush();
-                    self.vrs = true;
-                }
-                TILE_WALK[usize::from(self.lequal)](self, tri, tile, 0);
-            } else {
-                if self.vrs {
-                    self.flush();
-                    self.vrs = false;
-                }
-                self.tile_tri_quad(tri, tile);
-            }
-        }
-    }
-
-    /// Per-quad dispatch for a draw whose VRS packing is currently off: the early-Z opaque
-    /// walk, the untested sibling, or the early-Z walk with the fast blend flush.
-    pub(super) fn tile_tri_quad(&mut self, tri: &PreparedTri, tile: Rect) {
-        let tested = self.ctx.state.depth.test_enabled;
-        if self.fast_opaque || self.fast_opaque_discard {
-            self.tile_tri_opaque_zless_any(tri, tile);
-        } else if self.opaque_untested || !tested {
-            self.tile_tri_opaque_untested(tri, tile);
-        } else if self.blend_fast != BlendFastKind::None
-            && matches!(
-                self.ctx.state.depth.func,
-                CompareFunc::Less | CompareFunc::Lequal
-            )
-        {
-            self.tile_tri_opaque_zless_any(tri, tile);
-        } else {
-            self.tile_tri_generic(tri, tile);
-        }
-    }
-
-    /// Monomorphizes the early-Z walk on the draw's depth func.
-    #[inline(always)]
-    pub(super) fn tile_tri_opaque_zless_any(&mut self, tri: &PreparedTri, tile: Rect) {
-        if self.lequal {
-            self.tile_tri_opaque_zless::<true>(tri, tile);
-        } else {
-            self.tile_tri_opaque_zless::<false>(tri, tile);
-        }
     }
 }
 
@@ -2175,7 +1826,6 @@ void main() { gl_FragColor = vec4(v_color, 1.0); }
         batch.reset(0);
         let mut vm = ShaderVm::new();
         let mut hiz = HizState::default();
-        let mut consts = VrsConsts::default();
         let mut tile = Rect {
             x: 0,
             y: 0,
@@ -2237,7 +1887,6 @@ void main() { gl_FragColor = vec4(v_color, 1.0); }
             force_opaque_alpha: false,
             line_batching: false,
             frag_depth: false,
-            vrs_2x2: false,
         });
         let mut raster = Raster::new(
             &mut ctx,
@@ -2249,7 +1898,6 @@ void main() { gl_FragColor = vec4(v_color, 1.0); }
             &mut vm,
             None,
             &mut hiz,
-            &mut consts,
             &mut tile,
         );
         assert!(raster.opaque_const, "test needs the constant opaque path");
