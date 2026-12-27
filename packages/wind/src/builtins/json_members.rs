@@ -630,7 +630,7 @@ pub(super) fn indexed_members(
 }
 
 #[inline]
-pub(super) fn read_plain_property_fast(
+pub(crate) fn read_plain_property_fast(
     heap: &Heap,
     id: ObjectId,
     header: &ObjHeader,

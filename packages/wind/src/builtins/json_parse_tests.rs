@@ -952,4 +952,32 @@ fn reviver_nested_interleaved_and_context() {
         ),
         r#"{"a":6}"#
     );
+    assert_eq!(
+        eval(
+            r#"JSON.stringify(JSON.parse('{"a":1,"b":{"c":2}}', (k, v) => k === 'c' ? undefined : v))"#
+        ),
+        r#"{"a":1,"b":{}}"#
+    );
+    assert_eq!(
+        eval(
+            r#"JSON.stringify(JSON.parse('{"a":1}', function(k, v) { if (k === 'a') Object.defineProperty(this, 'b', { value: v * 2, enumerable: true }); return v; }))"#
+        ),
+        r#"{"a":1,"b":2}"#
+    );
+    assert_eq!(
+        eval(
+            r#"var a = JSON.parse('[1,2]', function(k, v) { if (k === '0') this[5] = 9; return v; }); [a.length, JSON.stringify(a)].join('|')"#
+        ),
+        "6|[1,2,null,null,null,9]"
+    );
+    assert_eq!(
+        eval(r#"JSON.stringify(JSON.parse('{"a":1}', new Proxy((k, v) => v * 2, {})))"#),
+        r#"{"a":2}"#
+    );
+    assert_eq!(
+        eval(
+            r#"JSON.stringify(JSON.parse('{"a":{"b":1}}', function(k, v) { if (k === 'b') Object.setPrototypeOf(this, null); return v; }))"#
+        ),
+        r#"{"a":{"b":1}}"#
+    );
 }

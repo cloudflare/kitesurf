@@ -23,6 +23,8 @@ mod scan;
 mod members;
 #[path = "json_raw.rs"]
 mod raw;
+#[path = "json_picked.rs"]
+mod picked;
 #[path = "json_shape_cache.rs"]
 mod shape_cache;
 #[path = "json_string_cache.rs"]
@@ -36,6 +38,8 @@ use string_cache::StringCacheSlot;
 pub(crate) use shape_cache::ShapeCache as JsonShapeCache;
 pub(crate) use validator::validate_json_primitive;
 pub use raw::json_stringify_value;
+pub(crate) use picked::json_stringify_picked_direct;
+pub(crate) use members::read_plain_property_fast;
 pub(crate) use stringify::{
     DirectResult, json_stringify_direct, push_json_string, push_json_string_full,
 };

@@ -25,6 +25,9 @@ use crate::vm::{
     Vm, delete_property, get_element, get_own_property_desc, get_property, ops, own_enumerable_keys,
 };
 
+#[path = "json_revive.rs"]
+mod revive;
+
 pub(super) const RAW_JSON_TAG: u32 = 0x4b53_6a01;
 const BOX_TAG_BIGINT: u32 = 0x4b53_6205;
 
@@ -291,7 +294,36 @@ fn internalize(
     internalize_value(vm, host, holder, name, reviver, sources, needs_context)
 }
 
-#[optimize(size)]
+/// Same as `internalize`, for a value the caller already read from the holder.
+pub(super) fn internalize_known(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    holder: Value,
+    name: Value,
+    value: Value,
+    reviver: Value,
+    sources: &JsonSources,
+    needs_context: bool,
+) -> R<Value> {
+    let Some(guard) = crate::vm::NativeCallGuard::enter_weighted(vm, 0) else {
+        return Err(err(
+            ErrorKind::RangeError,
+            "Maximum call stack size exceeded",
+        ));
+    };
+    let vm = &mut *guard.vm;
+    internalize_read(
+        vm,
+        host,
+        holder,
+        name,
+        value,
+        reviver,
+        sources,
+        needs_context,
+    )
+}
+
 fn internalize_value(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -302,44 +334,107 @@ fn internalize_value(
     needs_context: bool,
 ) -> R<Value> {
     let value = holder_get(vm, host, holder, name)?;
+    internalize_read(
+        vm,
+        host,
+        holder,
+        name,
+        value,
+        reviver,
+        sources,
+        needs_context,
+    )
+}
+
+/// Walks `value`'s children through the reviver, then calls the reviver on `value`.
+fn internalize_read(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    holder: Value,
+    name: Value,
+    value: Value,
+    reviver: Value,
+    sources: &JsonSources,
+    needs_context: bool,
+) -> R<Value> {
     vm.root_temp(value);
-    if value.is_object() {
-        if is_array_value(vm, host, value)? {
-            let length = length_of(vm, host, value)?;
-            let mut index = 0u64;
-            while index < length {
-                let roots = vm.heap.roots.len();
-                let mut buf = [0u8; 20];
-                let key = sval(vm, format_u64(index, &mut buf));
-                vm.root_temp(key);
-                let updated = internalize(vm, host, value, key, reviver, sources, needs_context)?;
-                vm.root_temp(updated);
-                if updated.is_undefined() {
-                    delete_json_property(vm, host, value, key)?;
-                } else {
-                    create_json_property(vm, host, value, key, updated)?;
-                }
-                vm.heap.roots.truncate(roots);
-                index += 1;
-            }
-        } else {
-            let keys = ordered_object_keys(vm, host, value)?;
-            for &key in &keys {
-                vm.root_temp(key);
-            }
-            for key in keys {
-                let roots = vm.heap.roots.len();
-                let updated = internalize(vm, host, value, key, reviver, sources, needs_context)?;
-                vm.root_temp(updated);
-                if updated.is_undefined() {
-                    delete_json_property(vm, host, value, key)?;
-                } else {
-                    create_json_property(vm, host, value, key, updated)?;
-                }
-                vm.heap.roots.truncate(roots);
-            }
-        }
+    if value.is_object()
+        && !revive::walk_children(vm, host, value, reviver, sources, needs_context)?
+    {
+        walk_children_generic(vm, host, value, reviver, sources, needs_context)?;
     }
+    call_reviver(
+        vm,
+        host,
+        holder,
+        name,
+        value,
+        reviver,
+        sources,
+        needs_context,
+    )
+}
+
+/// Walks `value`'s children with the generic property path.
+#[optimize(size)]
+fn walk_children_generic(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+    reviver: Value,
+    sources: &JsonSources,
+    needs_context: bool,
+) -> R<()> {
+    if is_array_value(vm, host, value)? {
+        let length = length_of(vm, host, value)?;
+        let mut index = 0u64;
+        while index < length {
+            let roots = vm.heap.roots.len();
+            let mut buf = [0u8; 20];
+            let key = sval(vm, format_u64(index, &mut buf));
+            vm.root_temp(key);
+            let updated = internalize(vm, host, value, key, reviver, sources, needs_context)?;
+            vm.root_temp(updated);
+            if updated.is_undefined() {
+                delete_json_property(vm, host, value, key)?;
+            } else {
+                create_json_property(vm, host, value, key, updated)?;
+            }
+            vm.heap.roots.truncate(roots);
+            index += 1;
+        }
+        return Ok(());
+    }
+    let keys = ordered_object_keys(vm, host, value)?;
+    for &key in &keys {
+        vm.root_temp(key);
+    }
+    for key in keys {
+        let roots = vm.heap.roots.len();
+        let updated = internalize(vm, host, value, key, reviver, sources, needs_context)?;
+        vm.root_temp(updated);
+        if updated.is_undefined() {
+            delete_json_property(vm, host, value, key)?;
+        } else {
+            create_json_property(vm, host, value, key, updated)?;
+        }
+        vm.heap.roots.truncate(roots);
+    }
+    Ok(())
+}
+
+/// Calls the reviver on `value` with the `this` and arguments JSON.parse specifies.
+#[optimize(size)]
+fn call_reviver(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    holder: Value,
+    name: Value,
+    value: Value,
+    reviver: Value,
+    sources: &JsonSources,
+    needs_context: bool,
+) -> R<Value> {
     if !needs_context {
         return vm.call_value(reviver, holder, &[name, value], host);
     }
@@ -711,6 +806,15 @@ fn stringify_native(
         vm.root_temp(value);
         if replacer_callable || replacer.is_object() {
             vm.root_temp(replacer);
+        }
+        if !replacer_callable && replacer.is_object() {
+            match super::json_codec::json_stringify_picked_direct(vm, value, replacer, &gap)? {
+                super::json_codec::DirectResult::Value(id) => {
+                    return Ok(Value::from_string(id));
+                }
+                super::json_codec::DirectResult::Omitted => return Ok(Value::UNDEFINED),
+                super::json_codec::DirectResult::Fallback => {}
+            }
         }
         let (replacer_fn, property_list) = if replacer_callable {
             (Some(replacer), None)

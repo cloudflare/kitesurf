@@ -9,6 +9,7 @@ use smallvec::SmallVec;
 
 use super::buf::{JsonBuf, is_plain_ordinary};
 use super::members::needs_lookup;
+use super::picked::PickedState;
 use super::{Ctx, JsonWork, is_callable};
 use crate::atom::Atom;
 use crate::error::JsError;
@@ -288,6 +289,9 @@ impl Serializer<'_> {
         // write_layout calls this directly without re-entering write_value,
         // so the depth limit has to be enforced here as well.
         crate::builtins::check_json_depth(depth).map_err(FastError::Error)?;
+        if self.picked.is_some() {
+            return self.write_picked_entry(id, header, ctx, depth);
+        }
         if is_plain_ordinary(header, self.object_proto, self.object_proto_plain) {
             self.write_cached_plain_object(id, header, ctx, depth, layouts)?;
             return Ok(true);
