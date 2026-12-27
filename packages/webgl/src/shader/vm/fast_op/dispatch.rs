@@ -171,6 +171,9 @@ fn exec_loop_ctl_cold(
         let _ = exec_loop_escape_quads_cold::<true>(regs, masks, op, &tail, sp, all_alive, 0, 0);
         exec_vec_fmadd_floor_fract_interleaved(regs, op);
         exec_vec_fmadd_s_fast(regs, &masks.active, op, all_active);
+        // Same defensive second call sites for the chain and wide-vector dispatchers.
+        let _ = exec_chain_family_fast(regs, masks, op, op, op, sp, all_alive, all_active);
+        exec_vec_loop_family_fast(regs, &masks.active, &[], 0, op, all_active);
     }
     let mut regs = FastRegs(regs);
     let mut sp = sp;
@@ -921,6 +924,96 @@ fn exec_vec_family_fast(
         Tag::Dot3Max => exec_dot3_max(regs, op),
         Tag::VecBinSMulSub => exec_vec_bin_s_mul_sub_fast(regs, op),
         Tag::VecBinSMulMul => exec_vec_bin_s_mul_mul_fast(regs, op),
+        Tag::Dot3 => exec_dot3_fast(regs, op),
+        Tag::SqrtMulMulAdd => exec_sqrt_mul_mul_add_fast(regs, op),
+        Tag::VecBinSMulAddS => exec_vec_bin_s_mul_add_fast(regs, op),
+        Tag::Abs => exec_abs_fast(regs, op),
+        Tag::Fract => exec_fract_fast(regs, op),
+        Tag::BitBin => exec_bitwise_fast(regs, op),
+        Tag::IntBin | Tag::IntUn => exec_int_fast(regs, op),
+        Tag::ArgDot3 => exec_arg_dot3_fast(regs, active, all_active, op),
+        Tag::ArgDot3VecFmsub2 => exec_arg_dot3_vec_fmsub2_fast(regs, active, all_active, op),
+        Tag::ReduceDot3 => exec_reduce_dot3_fast(regs, active, all_active, op),
+        Tag::MaskedMov
+        | Tag::MaskedMov2
+        | Tag::MaskedSub
+        | Tag::MaskedMul
+        | Tag::MaskedMulAdd
+        | Tag::MaskedClearIf => exec_masked_fast(regs, active, all_active, op),
+        Tag::MulAddUnaryMulFract => exec_sin_mul_fract_active(regs, op),
+        _ => {}
+    }
+}
+
+/// Chain, trig and norm ops whose handlers `wasm-opt -O3` inlines into `run` when they have a
+/// single call site, charging their lane temporaries and spills to the interpreter frame.
+/// Returns target, `sp` and `all_active` packed like `exec_rare_fast`; `u32::MAX` means no
+/// branch. `exec_loop_ctl_cold` holds a defensive second call site so the bodies stay outlined.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn exec_chain_family_fast(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    masks: &mut LaneMasks,
+    op: FastOp,
+    op2: FastOp,
+    op3: FastOp,
+    sp: usize,
+    all_alive: bool,
+    all_active: bool,
+) -> u64 {
+    let mut sp = sp;
+    let mut all_active = all_active;
+    let target = match op.tag() {
+        Tag::SubMulMaskedAddChain => {
+            let packed = exec_sub_mul_masked_add_chain(regs, masks, op, op2, op3, sp, all_alive);
+            sp = ((packed >> 32) & 0xFF) as usize;
+            all_active = (packed >> 40) & 1 != 0;
+            packed as u32
+        }
+        Tag::MulMulAddExitVecBin2 => {
+            let packed = exec_mul_mul_add_exit_vec_bin2(regs, masks, op, sp, all_alive);
+            sp = ((packed >> 32) & 0xFF) as usize;
+            all_active = (packed >> 40) & 1 != 0;
+            packed as u32
+        }
+        Tag::SubMulAddChain | Tag::VecBinSmoothU | Tag::MulChain3 | Tag::Vec3SubNorm3 => {
+            match op.tag() {
+                Tag::SubMulAddChain => exec_sub_mul_add_chain(regs, op, op2, op3),
+                Tag::VecBinSmoothU => exec_vec_bin_smooth_u_chain(regs, op, op2, op3),
+                Tag::MulChain3 => exec_mul_chain3(regs, op, op2, op3),
+                _ => exec_vec3_sub_norm3(regs, op),
+            }
+            u32::MAX
+        }
+        Tag::ScalarSinChain => {
+            if all_active {
+                exec_scalar_sin_chain_fast(regs, op, op2);
+            } else {
+                exec_scalar_sin_chain_masked(regs, &masks.active, op, op2);
+            }
+            u32::MAX
+        }
+        _ => u32::MAX,
+    };
+    u64::from(target) | ((sp as u64 & 0xFF) << 32) | (u64::from(all_active) << 40)
+}
+
+/// `VecBin`/`VecBinS`/`VecUn`: each handler carries its own unrolled quad table, so they go
+/// through one outlined dispatcher instead of into `run`'s frame. `exec_loop_ctl_cold` holds
+/// a defensive second call site so the bodies stay outlined.
+#[inline(never)]
+fn exec_vec_loop_family_fast(
+    regs: &mut [Lane16; FAST_REG_CAP],
+    active: &Lane16,
+    slow_ops: &[Op],
+    pc: usize,
+    op: FastOp,
+    all_active: bool,
+) {
+    match op.tag() {
+        Tag::VecBin => exec_vec_bin_fast(regs, active, slow_ops, pc, op, all_active),
+        Tag::VecBinS => exec_vec_bin_s_fast(regs, active, slow_ops, pc, op, all_active),
+        Tag::VecUn => exec_vec_un_fast(regs, active, slow_ops, pc, op, all_active),
         _ => {}
     }
 }
@@ -1150,23 +1243,14 @@ pub(in crate::shader::vm) fn run(
             Tag::RareMath | Tag::Trunc | Tag::Mod | Tag::FloorMod => {
                 exec_math_fast(&mut *regs.0, ctx, slow_ops, op);
             }
-            Tag::BitBin => {
-                exec_bitwise_fast(&mut *regs.0, op);
-            }
-            Tag::IntBin | Tag::IntUn => {
-                exec_int_fast(&mut *regs.0, op);
+            Tag::BitBin | Tag::IntBin | Tag::IntUn => {
+                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
             }
             Tag::LoadRegIndexed => {
                 exec_load_reg_indexed(&mut *regs.0, op.a(), op.b(), op.imm(), op.c(), op.d());
             }
-            Tag::ArgDot3 => {
-                exec_arg_dot3_fast(&mut *regs.0, &masks.active, all_active, op);
-            }
-            Tag::ArgDot3VecFmsub2 => {
-                exec_arg_dot3_vec_fmsub2_fast(&mut *regs.0, &masks.active, all_active, op);
-            }
-            Tag::ReduceDot3 => {
-                exec_reduce_dot3_fast(&mut *regs.0, &masks.active, all_active, op);
+            Tag::ArgDot3 | Tag::ArgDot3VecFmsub2 | Tag::ReduceDot3 => {
+                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
             }
             Tag::VecFmsubS | Tag::VecSelect | Tag::VecClampS | Tag::SubMulAdd => {
                 exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
@@ -1306,21 +1390,15 @@ pub(in crate::shader::vm) fn run(
                 let v = regs.rd(op.rb()).sqrt();
                 regs.wr(op.ra(), v);
             }
-            Tag::SqrtMulMulAdd => {
-                exec_sqrt_mul_mul_add_fast(&mut *regs.0, op);
-            }
-            Tag::Abs => {
-                exec_abs_fast(&mut *regs.0, op);
+            Tag::SqrtMulMulAdd | Tag::Abs => {
+                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
             }
             Tag::Floor => {
                 let v = regs.rd(op.rb()).floor();
                 regs.wr(op.ra(), v);
             }
-            Tag::Fract => {
-                exec_fract_fast(&mut *regs.0, op);
-            }
-            Tag::Dot3 => {
-                exec_dot3_fast(&mut *regs.0, op);
+            Tag::Fract | Tag::Dot3 => {
+                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
             }
             Tag::Cross3 | Tag::Reflect3 | Tag::Smoothstep => {
                 exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
@@ -1350,14 +1428,18 @@ pub(in crate::shader::vm) fn run(
                     }
                 );
             }
-            Tag::VecBin => {
-                exec_vec_bin_fast(&mut *regs.0, &masks.active, slow_ops, pc, op, all_active);
-            }
-            Tag::VecBinS => {
-                exec_vec_bin_s_fast(&mut *regs.0, &masks.active, slow_ops, pc, op, all_active);
+            Tag::VecBin | Tag::VecBinS | Tag::VecUn => {
+                exec_vec_loop_family_fast(
+                    &mut *regs.0,
+                    &masks.active,
+                    slow_ops,
+                    pc,
+                    op,
+                    all_active,
+                );
             }
             Tag::VecBinSMulAddS => {
-                exec_vec_bin_s_mul_add_fast(&mut *regs.0, op);
+                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
             }
             Tag::VecBinSMulSub | Tag::VecBinSMulMul | Tag::VecFmadd => {
                 exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
@@ -1380,9 +1462,6 @@ pub(in crate::shader::vm) fn run(
                     );
                 }
             }
-            Tag::VecUn => {
-                exec_vec_un_fast(&mut *regs.0, &masks.active, slow_ops, pc, op, all_active);
-            }
             Tag::VecMaskedFmaddS => {
                 exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
             }
@@ -1403,7 +1482,7 @@ pub(in crate::shader::vm) fn run(
             | Tag::MaskedMul
             | Tag::MaskedMulAdd
             | Tag::MaskedClearIf => {
-                exec_masked_fast(&mut *regs.0, &masks.active, all_active, op);
+                exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
             }
             Tag::Jump => {
                 back_jumps += 1;
@@ -1528,10 +1607,14 @@ pub(in crate::shader::vm) fn run(
                 pc = op.imm() as usize;
                 continue;
             }
-            Tag::SubMulMaskedAddChain => {
+            Tag::SubMulMaskedAddChain
+            | Tag::SubMulAddChain
+            | Tag::VecBinSmoothU
+            | Tag::MulChain3
+            | Tag::Vec3SubNorm3 => {
                 let op2 = fast_ops.get(pc + 1).copied().unwrap_or(op);
                 let op3 = fast_ops.get(pc + 2).copied().unwrap_or(op);
-                let packed = exec_sub_mul_masked_add_chain(
+                let packed = exec_chain_family_fast(
                     &mut *regs.0,
                     &mut *masks,
                     op,
@@ -1539,6 +1622,7 @@ pub(in crate::shader::vm) fn run(
                     op3,
                     sp,
                     all_alive,
+                    all_active,
                 );
                 sp = ((packed >> 32) & 0xFF) as usize;
                 all_active = (packed >> 40) & 1 != 0;
@@ -1549,40 +1633,31 @@ pub(in crate::shader::vm) fn run(
                 }
                 pc += 2;
             }
-            Tag::SubMulAddChain => {
-                let op2 = fast_ops.get(pc + 1).copied().unwrap_or(op);
-                let op3 = fast_ops.get(pc + 2).copied().unwrap_or(op);
-                exec_sub_mul_add_chain(&mut *regs.0, op, op2, op3);
-                pc += 2;
-            }
-            Tag::VecBinSmoothU => {
-                let op2 = fast_ops.get(pc + 1).copied().unwrap_or(op);
-                let op3 = fast_ops.get(pc + 2).copied().unwrap_or(op);
-                exec_vec_bin_smooth_u_chain(&mut *regs.0, op, op2, op3);
-                pc += 2;
-            }
-            Tag::MulChain3 => {
-                let op2 = fast_ops.get(pc + 1).copied().unwrap_or(op);
-                let op3 = fast_ops.get(pc + 2).copied().unwrap_or(op);
-                exec_mul_chain3(&mut *regs.0, op, op2, op3);
-                pc += 2;
-            }
-            Tag::Vec3SubNorm3 => {
-                exec_vec3_sub_norm3(&mut *regs.0, op);
-                pc += 2;
-            }
             Tag::ScalarSinChain => {
                 let op2 = fast_ops.get(pc + 1).copied().unwrap_or(op);
-                if all_active {
-                    exec_scalar_sin_chain_fast(&mut *regs.0, op, op2);
-                } else {
-                    exec_scalar_sin_chain_masked(&mut *regs.0, &masks.active, op, op2);
-                }
+                let _ = exec_chain_family_fast(
+                    &mut *regs.0,
+                    &mut *masks,
+                    op,
+                    op2,
+                    op,
+                    sp,
+                    all_alive,
+                    all_active,
+                );
                 pc += 1;
             }
             Tag::MulMulAddExitVecBin2 => {
-                let packed =
-                    exec_mul_mul_add_exit_vec_bin2(&mut *regs.0, &mut *masks, op, sp, all_alive);
+                let packed = exec_chain_family_fast(
+                    &mut *regs.0,
+                    &mut *masks,
+                    op,
+                    op,
+                    op,
+                    sp,
+                    all_alive,
+                    all_active,
+                );
                 let target = packed as u32;
                 sp = ((packed >> 32) & 0xFF) as usize;
                 all_active = (packed >> 40) & 1 != 0;
@@ -1691,7 +1766,7 @@ pub(in crate::shader::vm) fn run(
             }
             Tag::MulAddUnaryMulFract => {
                 if (op.imm() >> 8) as u8 == 0x80 && all_active {
-                    exec_sin_mul_fract_active(&mut *regs.0, op);
+                    exec_vec_family_fast(&mut *regs.0, &masks.active, op, all_active);
                 } else {
                     exec_cold_fast(
                         &mut *regs.0,
