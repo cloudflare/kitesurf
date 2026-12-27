@@ -17,10 +17,7 @@ pub(super) fn sample_u8_linear_npot_quad(
     wt: AxisWrap,
 ) -> [Lane4; 4] {
     let count = w.saturating_mul(height as usize);
-    let taps = match (fast_taps_axis(ws, u), fast_taps_axis(wt, v)) {
-        (Some(x), Some(y)) => Some((x, y)),
-        _ => None,
-    };
+    let taps = npot_quad_taps(ws, wt, u, v);
     // `get` keeps a short buffer on the zero-filling path instead of a slice panic.
     let (Some((x, y)), Some(pix)) = (taps, pixels.get(..count).filter(|_| count != 0)) else {
         return sample_u8_general(
@@ -52,10 +49,7 @@ pub(super) fn sample_u8_linear_npot_quad_into(
     q: usize,
 ) {
     let count = w.saturating_mul(height as usize);
-    let taps = match (fast_taps_axis(ws, u), fast_taps_axis(wt, v)) {
-        (Some(x), Some(y)) => Some((x, y)),
-        _ => None,
-    };
+    let taps = npot_quad_taps(ws, wt, u, v);
     // `get` keeps a short buffer on the zero-filling path instead of a slice panic.
     let (Some((x, y)), Some(pix)) = (taps, pixels.get(..count).filter(|_| count != 0)) else {
         let color = sample_u8_linear_npot_quad(pixels, w, height, u, v, ws, wt);
@@ -138,8 +132,7 @@ fn write_npot_nearest_quad(
     byte_mask: v128,
     scale: Lane4,
 ) {
-    let clamped = core::arch::wasm32::u32x4_min(idx, i32x4_splat(last as i32));
-    let offsets = tap_array(clamped);
+    let offsets = tap_array(idx);
     let words = [
         u32::from_le_bytes(pix[offsets[0].min(last)]),
         u32::from_le_bytes(pix[offsets[1].min(last)]),
@@ -208,31 +201,93 @@ pub(super) fn npot_axis_size(kind: u8, bound: i32) -> u32 {
     }
 }
 
-/// Integer taps for one axis of a plain NPOT rule, with the kind fixed at compile time.
+/// Bilinear taps for one NPOT quad: plain rules share the batch's fused tap kernel, so the
+/// per-quad and 4-quad kernels stay bit-exact on wasm32.
+#[inline(always)]
+fn npot_quad_taps(ws: AxisWrap, wt: AxisWrap, u: Lane4, v: Lane4) -> Option<(QuadAxis, QuadAxis)> {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let plain = match (plain_npot_rule(ws), plain_npot_rule(wt)) {
+        (Some((xk, xb)), Some((yk, yb))) if xk != NPOT_KIND_CLAMP || yk != NPOT_KIND_CLAMP => {
+            Some((xk, xb, yk, yb))
+        }
+        _ => None,
+    };
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if let Some((xk, xb, yk, yb)) = plain {
+        return plain_npot_taps_pair(xk, xb, yk, yb, u, v);
+    }
+    match (fast_taps_axis(ws, u), fast_taps_axis(wt, v)) {
+        (Some(x), Some(y)) => Some((x, y)),
+        _ => None,
+    }
+}
+
+/// Integer taps for one NPOT-repeat axis, with `|fl| < 4n` folded without a divide.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
-pub(super) fn npot_axis_plain<const KIND: u8>(fl: Lane4, bound: i32) -> Option<(Tap4, Tap4)> {
-    if KIND == NPOT_KIND_REPEAT {
-        // `|fl| < 4n` keeps the wrap to two additions and three subtractions: no divide.
-        if !fl.abs().lt(Lane4::splat_f32((4 * bound) as f32)).mask_all() {
-            return None;
-        }
-        let zero = i32x4_splat(0);
-        let n4 = i32x4_splat(bound);
-        let two_n = i32x4_splat(2 * bound);
-        let mut i = crate::math::trunc_i32_bounded_v128(fl.0);
-        i = lane_select_i32(i32x4_add(i, two_n), i, i32x4_lt(i, zero));
-        i = lane_select_i32(i32x4_add(i, two_n), i, i32x4_lt(i, zero));
-        for _ in 0..3 {
-            i = lane_select_i32(i, i32x4_sub(i, n4), i32x4_lt(i, n4));
-        }
-        let next = i32x4_add(i, i32x4_splat(1));
-        Some((i, lane_select_i32(next, zero, i32x4_lt(next, n4))))
-    } else if KIND == NPOT_KIND_POT_REPEAT {
-        Some(pot_axis_plain::<true>(fl, i32x4_splat(bound)))
-    } else {
-        Some(pot_axis_plain::<false>(fl, i32x4_splat(bound)))
+fn npot_repeat_axis(fl: Lane4, bound: i32) -> Option<(Tap4, Tap4)> {
+    // `|fl| < 4n` keeps the wrap to two additions and three subtractions: no divide.
+    if !fl.abs().lt(Lane4::splat_f32((4 * bound) as f32)).mask_all() {
+        return None;
     }
+    let zero = i32x4_splat(0);
+    let n4 = i32x4_splat(bound);
+    let two_n = i32x4_splat(2 * bound);
+    let mut i = crate::math::trunc_i32_bounded_v128(fl.0);
+    i = lane_select_i32(i32x4_add(i, two_n), i, i32x4_lt(i, zero));
+    i = lane_select_i32(i32x4_add(i, two_n), i, i32x4_lt(i, zero));
+    for _ in 0..3 {
+        i = lane_select_i32(i, i32x4_sub(i, n4), i32x4_lt(i, n4));
+    }
+    let next = i32x4_add(i, i32x4_splat(1));
+    Some((i, lane_select_i32(next, zero, i32x4_lt(next, n4))))
+}
+
+/// Integer taps for one axis of a plain NPOT rule, with the kind as a value.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn npot_axis_plain_dyn(kind: u8, fl: Lane4, bound: i32) -> Option<(Tap4, Tap4)> {
+    match kind {
+        NPOT_KIND_REPEAT => npot_repeat_axis(fl, bound),
+        NPOT_KIND_POT_REPEAT => Some(pot_axis_plain::<true>(fl, i32x4_splat(bound))),
+        _ => Some(pot_axis_plain::<false>(fl, i32x4_splat(bound))),
+    }
+}
+
+/// True when every lane of both floored coordinates has `|fl| < limit`, the magnitude-bits
+/// guard `sample_u8_pot::floors_in_range` uses to keep NaN and infinity above any limit.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn npot_floors_in_range(flx: Lane4, fly: Lane4, limit: Lane4) -> bool {
+    let max_bits = i32x4_max(flx.abs().0, fly.abs().0);
+    Lane4(max_bits).lt(limit).mask_all()
+}
+
+/// Both axes' bilinear taps for one NPOT quad, one fused `mul_sub` per axis, with the wrap
+/// kinds as values.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn plain_npot_taps_pair(
+    xk: u8,
+    xb: i32,
+    yk: u8,
+    yb: i32,
+    u: Lane4,
+    v: Lane4,
+) -> Option<(QuadAxis, QuadAxis)> {
+    if xk == NPOT_KIND_CLAMP && yk == NPOT_KIND_CLAMP {
+        return Some((clamp_linear_taps(u, xb), clamp_linear_taps(v, yb)));
+    }
+    let half = Lane4::splat_f32(0.5);
+    let x = u.mul_sub(Lane4::splat_f32(npot_axis_size(xk, xb) as f32), half);
+    let y = v.mul_sub(Lane4::splat_f32(npot_axis_size(yk, yb) as f32), half);
+    let (flx, fly) = (x.floor(), y.floor());
+    if !npot_floors_in_range(flx, fly, Lane4::splat_f32(1e9)) {
+        return None;
+    }
+    let (x0, x1) = npot_axis_plain_dyn(xk, flx, xb)?;
+    let (y0, y1) = npot_axis_plain_dyn(yk, fly, yb)?;
+    Some(((x0, x1, x.sub(flx)), (y0, y1, y.sub(fly))))
 }
 
 /// Both axes' bilinear taps for one NPOT quad, with both wrap kinds fixed at compile time.
@@ -244,24 +299,7 @@ pub(super) fn fast_taps_npot_pair<const XK: u8, const YK: u8>(
     u: Lane4,
     v: Lane4,
 ) -> Option<(QuadAxis, QuadAxis)> {
-    if XK == NPOT_KIND_CLAMP && YK == NPOT_KIND_CLAMP {
-        return Some((clamp_linear_taps(u, x_bound), clamp_linear_taps(v, y_bound)));
-    }
-    let half = Lane4::splat_f32(0.5);
-    let x = u
-        .mul(Lane4::splat_f32(npot_axis_size(XK, x_bound) as f32))
-        .sub(half);
-    let y = v
-        .mul(Lane4::splat_f32(npot_axis_size(YK, y_bound) as f32))
-        .sub(half);
-    let (flx, fly) = (x.floor(), y.floor());
-    let limit = Lane4::splat_f32(1e9);
-    if !flx.abs().lt(limit).and(fly.abs().lt(limit)).mask_all() {
-        return None;
-    }
-    let (x0, x1) = npot_axis_plain::<XK>(flx, x_bound)?;
-    let (y0, y1) = npot_axis_plain::<YK>(fly, y_bound)?;
-    Some(((x0, x1, x.sub(flx)), (y0, y1, y.sub(fly))))
+    plain_npot_taps_pair(XK, x_bound, YK, y_bound, u, v)
 }
 
 /// Bilinear taps for one mirrored axis, with the power-of-two rule fixed at compile time.
@@ -692,8 +730,9 @@ fn npot_clamp_rows_4quads(
     let byte_mask = i32x4_splat(0xff);
     let scale = Lane4::splat_f32(INV_255);
     let ys = clamp_nearest_taps_splat(v.0[0], y_size, y_max, zero);
-    let y0 = tap_lane::<0>(ys).min(ym as usize);
-    let y1 = tap_lane::<2>(ys).min(ym as usize);
+    // `ys` is already clamped to `ym`, so both row indices are in range.
+    let y0 = tap_lane::<0>(ys);
+    let y1 = tap_lane::<2>(ys);
     let (Some(top_row), Some(bot_row)) = (npot_row(pix, y0, row), npot_row(pix, y1, row)) else {
         return false;
     };

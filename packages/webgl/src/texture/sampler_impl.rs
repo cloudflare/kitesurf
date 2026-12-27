@@ -290,7 +290,7 @@ impl TextureSampler for BoundSamplers<'_> {
         let plan = cached.or(fallback.as_ref());
         if state.mip_filter == MipFilterMode::None && state.min_filter == state.mag_filter {
             match plan {
-                Some(plan) => sample_2d_16_bound_plan(tex, state, plan, u, v, active, out),
+                Some(plan) => sample_2d_16_bound_plan(state, plan, u, v, active, out),
                 None => fill_missing(active, out),
             }
             swizzle_depth_16(out, tex.depth_red_only(state));

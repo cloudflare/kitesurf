@@ -14,7 +14,12 @@ pub(crate) struct Sampler2DPlan<'a> {
     pub(super) min_mag_equal: bool,
     pub(super) pot: bool,
     pub(super) srgb: bool,
-    pub(super) kind: Option<GatherKind>,
+    /// Base level resolved for the wide kernels, or `None` when its storage has none.
+    pub(super) fast: Option<FastLevel<'a>>,
+    /// True when the POT kernel must mirror `v` for a y-flipped level.
+    pub(super) flip_v: bool,
+    /// Single-level batch kernel chosen here, so a batch never re-reads the sampler state.
+    pub(super) sample_fn: Sample2D16Fn,
 }
 
 impl<'a> Sampler2DPlan<'a> {
@@ -25,14 +30,24 @@ impl<'a> Sampler2DPlan<'a> {
             return None;
         }
         let first = levels.first()?;
+        let single = state.mip_filter == MipFilterMode::None || levels.len() <= 1;
+        let min_mag_equal = state.min_filter == state.mag_filter;
+        let fast = any_fast_level(first, state);
         Some(Self {
             levels,
             dims,
-            single: state.mip_filter == MipFilterMode::None || levels.len() <= 1,
-            min_mag_equal: state.min_filter == state.mag_filter,
+            single,
+            min_mag_equal,
             pot: first.width.is_power_of_two() && first.height.is_power_of_two(),
             srgb: levels.iter().any(|level| level.is_srgb()),
-            kind: any_fast_level(first, state).map(|level| level.kind()),
+            fast,
+            flip_v: matches!(fast, Some(FastLevel::Pot(_) | FastLevel::Npot(_)))
+                && first.y_flipped(),
+            sample_fn: if single && min_mag_equal {
+                hot_sample_fn(state, first, fast)
+            } else {
+                sample_fallback_16
+            },
         })
     }
 }
@@ -95,19 +110,53 @@ pub(super) fn sample_2d_16_bound(
         fill_missing(active, out);
         return;
     };
-    sample_2d_16_bound_plan(tex, state, &plan, u, v, active, out);
+    sample_2d_16_bound_plan(state, &plan, u, v, active, out);
 }
 
-/// Pre-resolved 16-wide implicit-LOD 2D sampler body.
+/// The 4-bit quad mask of `active`; `0` means the whole batch is inactive and writes nothing.
+#[inline(always)]
+fn quad_mask(active: &Lane16, out: &mut [Lane16; 4]) -> u8 {
+    if active.mask_all() {
+        return 0xF;
+    }
+    let qm = active_mask(active);
+    if qm != 0 {
+        clear_inactive_mask(qm, out);
+    }
+    qm
+}
+
+/// One 16-wide single-level batch kernel; false means the general body must run instead.
+pub(super) type Sample2D16Fn =
+    fn(&SamplerState, &Sampler2DPlan<'_>, &Lane16, &Lane16, u8, &mut [Lane16; 4]) -> bool;
+
+/// Pre-resolved 16-wide implicit-LOD 2D body: resolves the quad mask, then calls the kernel.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sample_2d_16_bound_plan(
-    _tex: &Texture,
     state: &SamplerState,
     plan: &Sampler2DPlan<'_>,
     u: &Lane16,
     v: &Lane16,
     active: &Lane16,
+    out: &mut [Lane16; 4],
+) {
+    let qm = quad_mask(active, out);
+    if qm != 0 && !(plan.sample_fn)(state, plan, u, v, qm, out) {
+        sample_2d_16_general(state, plan, u, v, active, qm, out);
+    }
+}
+
+/// General 16-wide implicit-LOD 2D body: sRGB, packed, mipmapped and dual-filter batches.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn sample_2d_16_general(
+    state: &SamplerState,
+    plan: &Sampler2DPlan<'_>,
+    u: &Lane16,
+    v: &Lane16,
+    active: &Lane16,
+    qm: u8,
     out: &mut [Lane16; 4],
 ) {
     let levels = plan.levels;
@@ -116,33 +165,20 @@ pub(super) fn sample_2d_16_bound_plan(
         fill_missing(active, out);
         return;
     };
-    // Compute the 4-bit quad mask once; every path below writes each active quad whole.
-    let qm = if active.mask_all() {
-        0xF
-    } else {
-        let qm = active_mask(active);
-        if qm == 0 {
-            return;
-        }
-        clear_inactive_mask(qm, out);
-        qm
-    };
     // One level and matching filters take the widest kernel; any mip-filtered batch on a
     // level with a kernel goes to the batched mip sampler, which picks the level per quad.
     if plan.single && plan.min_mag_equal {
         let filter = state.min_filter;
-        if let Some(kind) = plan.kind {
-            if let Some(fast) = fast_level(kind, level, state) {
-                let v_flipped;
-                let v = if matches!(fast, FastLevel::Pot(_)) && level.y_flipped() {
-                    v_flipped = Lane16::splat_f32(1.0).sub(*v);
-                    &v_flipped
-                } else {
-                    v
-                };
-                fast.quads(filter, u, v, qm, out);
-                return;
-            }
+        if let Some(fast) = plan.fast {
+            let v_flipped;
+            let v = if matches!(fast, FastLevel::Pot(_)) && level.y_flipped() {
+                v_flipped = Lane16::splat_f32(1.0).sub(*v);
+                &v_flipped
+            } else {
+                v
+            };
+            fast.quads(filter, u, v, qm, out);
+            return;
         } else if level.is_srgb()
             && sample_srgb_u8_level_4quads(level, state, filter, u, v, qm, out)
         {
@@ -166,7 +202,7 @@ pub(super) fn sample_2d_16_bound_plan(
         return;
     }
     if !plan.single {
-        if let Some(kind) = plan.kind {
+        if let Some(kind) = plan.fast.map(|fast| fast.kind()) {
             match kind {
                 GatherKind::Pot => {
                     sample_2d_mip_pot_16(levels, state, (w, h), u, v, qm, active, out)
@@ -180,6 +216,115 @@ pub(super) fn sample_2d_16_bound_plan(
     }
     sample_2d_16_slow(state, levels, u, v, active, out);
 }
+
+/// Picks the single-level batch kernel for a resolved base level, once per bind.
+fn hot_sample_fn(
+    state: &SamplerState,
+    level: &MipLevel,
+    fast: Option<FastLevel<'_>>,
+) -> Sample2D16Fn {
+    let linear = state.min_filter == FilterMode::Linear;
+    match fast {
+        Some(FastLevel::Pot(_)) if linear => sample_pot_linear_16,
+        Some(FastLevel::Pot(_)) => sample_pot_nearest_16,
+        Some(FastLevel::Npot(_)) if linear => sample_npot_linear_16,
+        Some(FastLevel::Npot(_)) => sample_npot_nearest_16,
+        Some(FastLevel::Packed(_)) => sample_fallback_16,
+        None if level.is_srgb() => sample_fallback_16,
+        None => match &level.data {
+            TexelData::F32(_) => sample_f32_16,
+            TexelData::Depth(_) => sample_depth_16,
+            TexelData::F16(_) => sample_f16_16,
+            _ => sample_fallback_16,
+        },
+    }
+}
+
+/// Defines one single-level batch kernel; the body returns whether it wrote the batch.
+macro_rules! batch_2d_16 {
+    ($name:ident, |$state:ident, $plan:ident, $u:ident, $v:ident, $qm:ident, $out:ident| $body:block) => {
+        #[inline(never)]
+        #[allow(clippy::too_many_arguments)]
+        fn $name(
+            $state: &SamplerState,
+            $plan: &Sampler2DPlan<'_>,
+            $u: &Lane16,
+            $v: &Lane16,
+            $qm: u8,
+            $out: &mut [Lane16; 4],
+        ) -> bool {
+            $body
+        }
+    };
+}
+
+/// Defines one POT RGBA8 batch kernel: the y-flip is already decided by `plan.flip_v`.
+macro_rules! pot_batch_16 {
+    ($name:ident, $kernel:ident) => {
+        batch_2d_16!($name, |_state, plan, u, v, qm, out| {
+            let Some(FastLevel::Pot(pot)) = plan.fast else {
+                return false;
+            };
+            let v_flipped;
+            let v = if plan.flip_v {
+                v_flipped = Lane16::splat_f32(1.0).sub(*v);
+                &v_flipped
+            } else {
+                v
+            };
+            $kernel(pot.pixels, pot.w, pot.h, pot.ws, pot.wt, u, v, qm, out);
+            true
+        });
+    };
+}
+
+pot_batch_16!(sample_pot_linear_16, sample_u8_linear_pot_4quads);
+pot_batch_16!(sample_pot_nearest_16, sample_u8_nearest_pot_4quads);
+
+/// Defines one NPOT RGBA8 batch kernel on the level resolved at bind time.
+macro_rules! npot_batch_16 {
+    ($name:ident, $kernel:ident) => {
+        batch_2d_16!($name, |_state, plan, u, v, qm, out| {
+            let Some(FastLevel::Npot(npot)) = plan.fast else {
+                return false;
+            };
+            let v_flipped;
+            let v = if plan.flip_v {
+                v_flipped = Lane16::splat_f32(1.0).sub(*v);
+                &v_flipped
+            } else {
+                v
+            };
+            $kernel(npot.pixels, npot.w, npot.h, npot.ws, npot.wt, u, v, qm, out);
+            true
+        });
+    };
+}
+
+npot_batch_16!(sample_npot_linear_16, sample_u8_linear_npot_4quads);
+npot_batch_16!(sample_npot_nearest_16, sample_u8_nearest_npot_4quads);
+
+batch_2d_16!(sample_fallback_16, |_state, _plan, _u, _v, _qm, _out| {
+    false
+});
+
+batch_2d_16!(sample_f32_16, |state, plan, u, v, qm, out| {
+    plan.levels
+        .first()
+        .is_some_and(|level| sample_f32_level_4quads(level, state, state.min_filter, u, v, qm, out))
+});
+
+batch_2d_16!(sample_depth_16, |state, plan, u, v, qm, out| {
+    plan.levels.first().is_some_and(|level| {
+        sample_depth_level_4quads(level, state, state.min_filter, u, v, qm, out)
+    })
+});
+
+batch_2d_16!(sample_f16_16, |state, plan, u, v, qm, out| {
+    plan.levels
+        .first()
+        .is_some_and(|level| sample_f16_level_4quads(level, state, state.min_filter, u, v, qm, out))
+});
 
 /// Coarse-LOD biased variant of [`sample_2d_16_bound_plan`], outlined so the hot path keeps
 /// no biased `SamplerState` in its frame.
@@ -196,7 +341,7 @@ pub(super) fn sample_2d_16_biased(
     out: &mut [Lane16; 4],
 ) {
     let biased = with_lod_bias(state, bias);
-    sample_2d_16_bound_plan(tex, &biased, plan, u, v, active, out);
+    sample_2d_16_bound_plan(&biased, plan, u, v, active, out);
     swizzle_depth_16(out, tex.depth_red_only(&biased));
 }
 
@@ -319,7 +464,10 @@ impl<'a> BoundSamplers<'a> {
             return;
         };
         if bias == 0.0 {
-            sample_2d_16_bound_plan(tex, state, plan, u, v, active, out);
+            let qm = quad_mask(active, out);
+            if qm != 0 && !(plan.sample_fn)(state, plan, u, v, qm, out) {
+                sample_2d_16_general(state, plan, u, v, active, qm, out);
+            }
             swizzle_depth_16(out, tex.depth_red_only(state));
         } else {
             sample_2d_16_biased(tex, state, plan, bias, u, v, active, out);
