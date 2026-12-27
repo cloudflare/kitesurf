@@ -3355,16 +3355,6 @@ pub(crate) fn inline_position(cv: &ComputedValues) -> (bool, bool) {
     )
 }
 
-/// Whether an atomic box can be placed by the quick line breaker: static position and baseline.
-pub(crate) fn atomic_quick_ok(cv: &ComputedValues) -> bool {
-    let b = cv.get_box();
-    position_kind(b.position) == PositionKind::Static
-        && matches!(
-            vertical_align(b.alignment_baseline, &b.baseline_shift),
-            VerticalAlign::Baseline
-        )
-}
-
 fn vertical_align(baseline: AlignmentBaseline, shift: &BaselineShift) -> VerticalAlign {
     match shift {
         BaselineShift::Keyword(keyword) => match keyword {

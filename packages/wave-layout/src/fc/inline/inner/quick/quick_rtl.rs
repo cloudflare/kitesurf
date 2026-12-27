@@ -11,7 +11,7 @@ use wave_text::shape::ShapeContext;
 use wave_text::TextContext;
 
 use super::super::{choose_font, grapheme_boundaries, is_bidi_control_char};
-use super::{measure_segment, resolve_pick, Quick, WordWidths};
+use super::{measure_segment, resolve_pick, Quick};
 use crate::box_tree::{BoxTree, StyleId};
 
 /// A segment that holds right-to-left or mixed text: where it starts in the paragraph's flow and
@@ -46,28 +46,10 @@ pub(super) fn strong_rtl(ch: char) -> bool {
     )
 }
 
-/// The bidi runs of a paragraph whose collapsed text is `flow`, as `resolve_paragraph_bidi`
-/// finds them for the block's base direction.
-pub(super) fn runs(flow: &str, base_rtl: bool, out: &mut Vec<BidiRun>) {
-    resolve_bidi_runs_known_ascii(flow, base_rtl, flow.is_ascii(), out);
-}
-
-impl WordWidths {
-    /// Drop cached paragraph items once they outgrow `limit`, so a long page does not keep them.
-    pub(crate) fn trim_paragraphs(&mut self, limit: usize) {
-        if self.para_bytes() <= limit {
-            return;
-        }
-        self.para_cut(0, 0);
-        self.para_items.chunks.shrink_to_fit();
-        self.para_variants.shrink_to_fit();
-        self.para_variant_map = Default::default();
-        self.para_align = Default::default();
-        self.para_rare = Default::default();
-        self.para_atomics = Default::default();
-        self.para_map = Default::default();
-        self.para_id = Default::default();
-    }
+/// The bidi runs of a left-to-right paragraph whose collapsed text is `flow`, as
+/// `resolve_paragraph_bidi` finds them.
+pub(super) fn runs(flow: &str, out: &mut Vec<BidiRun>) {
+    resolve_bidi_runs_known_ascii(flow, false, flow.is_ascii(), out);
 }
 
 /// The font of a piece, as `resolve_piece_font` picks one for a grapheme cluster.
@@ -199,7 +181,6 @@ pub(super) fn measure(
             slice,
             trim_local,
             run_context,
-            false,
         );
         quick.piece_level = 0;
         quick.piece_face = None;
