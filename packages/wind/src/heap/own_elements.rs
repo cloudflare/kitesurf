@@ -445,6 +445,38 @@ impl ElementsArena {
         self.spares.trim();
     }
 
+    /// Shrinks excess `push`-doubling capacity on large live dense arrays during full trim.
+    pub(crate) fn trim_dense_slack(&mut self) {
+        const MIN_SHRINK_CAP: usize = 4096;
+        let len = self.slots.slots_len();
+        for raw in 1..len {
+            let Some(mut kind) = self.slots.get_raw_mut(raw) else {
+                continue;
+            };
+            match &mut *kind {
+                ElementsKind::PackedI32(data)
+                    if data.capacity() >= MIN_SHRINK_CAP
+                        && data.capacity() > data.len() + data.len() / 4 =>
+                {
+                    data.shrink_to_fit();
+                }
+                ElementsKind::PackedF64(data)
+                    if data.capacity() >= MIN_SHRINK_CAP
+                        && data.capacity() > data.len() + data.len() / 4 =>
+                {
+                    data.shrink_to_fit();
+                }
+                ElementsKind::PackedValues(data)
+                    if data.capacity() >= MIN_SHRINK_CAP
+                        && data.capacity() > data.len() + data.len() / 4 =>
+                {
+                    data.shrink_to_fit();
+                }
+                _ => {}
+            }
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn spares_capacity_bytes(&self) -> usize {
         self.spares.capacity_bytes()

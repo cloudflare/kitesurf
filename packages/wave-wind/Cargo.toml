@@ -23,6 +23,7 @@ wave-text = { path = "../wave-text" }
 kitesurf-webgl = { path = "../webgl" }
 wind = { path = "../wind", default-features = false, features = [
   "annex-b",
+  "intl",
   "local-unicode-normalize",
   "local-date-parse",
   "local-number-formatters",

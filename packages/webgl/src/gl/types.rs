@@ -2322,9 +2322,9 @@ pub(super) struct BackingRead {
 /// Entries a `StaticClipCache` keeps before it evicts the oldest.
 pub(super) const CLIP_CACHE_MAX_ENTRIES: usize = 8;
 /// Total bytes a `StaticClipCache` may retain across all entries.
-pub(super) const CLIP_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const CLIP_CACHE_MAX_BYTES: usize = 1_536 * 1024;
 /// Largest raw entry (clip stream plus indices) a single cache entry stores.
-pub(super) const CLIP_CACHE_MAX_ENTRY_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const CLIP_CACHE_MAX_ENTRY_BYTES: usize = 1024 * 1024;
 
 /// Draw state that determines `reject_triangle_verts` output for one cached stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -683,13 +683,15 @@ pub fn collect_canvas_images(page: &WavePage) -> Vec<(u32, u64, u32, u32, u8, Ve
                 None => (WEBGL_IMAGE_FORMAT_RGBA8, rgba),
             };
             entry.last_hash = Some(hash);
-            entry.cached_frame = Some(CachedFrame {
-                width,
-                height,
-                hash,
-                format,
-                bytes: bytes.clone(),
-            });
+            if bytes.len() <= 1024 * 1024 {
+                entry.cached_frame = Some(CachedFrame {
+                    width,
+                    height,
+                    hash,
+                    format,
+                    bytes: bytes.clone(),
+                });
+            }
             images.push((node_raw, hash, width, height, format, bytes));
         }
         images
@@ -906,7 +908,7 @@ fn canvas_image_hash(node_raw: u32, width: u32, height: u32, frame_gen: u64) -> 
 
 /// Encodes RGBA8 as `KSQ2`, returning `None` when output exceeds 75% of raw size.
 fn encode_ksq2_rgba(rgba: &[u8], width: u32, height: u32) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(rgba.len() / 2);
+    let mut out = Vec::with_capacity((rgba.len() / 2).min(256 * 1024));
     encode_ksq2_rgba_into(rgba, width, height, &mut out).then_some(out)
 }
 

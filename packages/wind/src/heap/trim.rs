@@ -72,6 +72,9 @@ impl Heap {
         self.strings.trim_compound();
         self.elements.trim_has_values();
         self.elements.trim_spares();
+        if at_once {
+            self.elements.trim_dense_slack();
+        }
         self.trim_pages(at_once);
         self.upval_lists.trim(at_once);
         self.external.trim();

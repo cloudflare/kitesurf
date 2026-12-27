@@ -4334,11 +4334,13 @@ fn rasterize_canvas(raw: u32, depth: u32) -> Option<Rc<Vec<u8>>> {
     let mut ctx = RasterCtx::new(width, height);
     raster_replay_ops(&mut ctx, raw, depth);
     let pixels = Rc::new(ctx.pixels);
-    CANVAS_STORE.with(|cell| {
-        if let Some(surface) = cell.borrow_mut().get_mut(&raw) {
-            surface.raster_cache = Some(Rc::clone(&pixels));
-        }
-    });
+    if pixels.len() <= 512 * 1024 {
+        CANVAS_STORE.with(|cell| {
+            if let Some(surface) = cell.borrow_mut().get_mut(&raw) {
+                surface.raster_cache = Some(Rc::clone(&pixels));
+            }
+        });
+    }
     Some(pixels)
 }
 

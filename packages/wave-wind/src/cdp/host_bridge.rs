@@ -619,6 +619,12 @@ pub(super) fn cdp_deliver_worker_event(
         state.borrow_mut().workers.remove(&key);
     }
     settle_host_jobs(vm, &mut host);
+    if data_json
+        .as_deref()
+        .is_some_and(|text| text.len() >= DELIVERED_SCRIPT_GC_BYTES)
+    {
+        let _ = vm.collect_garbage(&mut host);
+    }
     ok_true()
 }
 
@@ -1362,6 +1368,31 @@ fn cdp_drain_host_events(engine: &mut crate::WaveWindEngine, _params: &Json) -> 
     ]))
 }
 
+const PUMP_PRESSURE_LIVE_BYTES: usize = 68 * 1024 * 1024;
+const PUMP_PRESSURE_ALLOC_STEP: u64 = 30_000;
+
+thread_local! {
+    static LAST_PUMP_GC_STATE: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+fn maybe_pump_pressure_gc(vm: &mut Vm, host: &mut WaveWindHost) {
+    let allocs = vm.heap.alloc_count();
+    let gcs = vm.heap.gc_count();
+    if crate::ww_alloc_live_bytes() < PUMP_PRESSURE_LIVE_BYTES {
+        LAST_PUMP_GC_STATE.set((gcs, allocs));
+        return;
+    }
+    let (prev_gcs, prev_allocs) = LAST_PUMP_GC_STATE.get();
+    if gcs != prev_gcs {
+        LAST_PUMP_GC_STATE.set((gcs, allocs));
+        return;
+    }
+    if allocs.saturating_sub(prev_allocs) >= PUMP_PRESSURE_ALLOC_STEP {
+        let _ = vm.collect_garbage(host);
+        LAST_PUMP_GC_STATE.set((vm.heap.gc_count(), vm.heap.alloc_count()));
+    }
+}
+
 fn cdp_pump_timers(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
     let advance_ms = opt_f64(params, "advanceMs").unwrap_or(0.0).max(0.0);
     {
@@ -1378,6 +1409,7 @@ fn cdp_pump_timers(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResu
     let vm = &mut engine.realm.vm;
     let fired = fire_due_timers(vm, &mut host, 64);
     crate::web_apis::tick_animations();
+    maybe_pump_pressure_gc(vm, &mut host);
     let next_timer = next_timer_json(&state.borrow());
     Ok(json_obj(vec![
         ("fired", Json::Number(fired as f64)),

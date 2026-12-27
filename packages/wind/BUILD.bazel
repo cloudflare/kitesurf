@@ -37,6 +37,7 @@ rust_library(
     aliases = aliases(),
     crate_features = [
         "annex-b",
+        "intl",
         "local-unicode-normalize",
         "local-date-parse",
         "local-number-formatters",
