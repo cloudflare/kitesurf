@@ -81,22 +81,6 @@ pub(super) fn any_fast_level<'a>(
     }
 }
 
-/// U8-only sibling of [`any_fast_level`] that carries no packed-level call, so the cube
-/// fast-path planner keeps no vectors live across a call; packed levels use the scalar path.
-#[inline(always)]
-pub(super) fn any_fast_u8_level<'a>(
-    level: &'a MipLevel,
-    state: &SamplerState,
-) -> Option<FastLevel<'a>> {
-    if level.is_srgb() {
-        return None;
-    }
-    match pot_u8_linear(level, state) {
-        Some(pot) => Some(FastLevel::Pot(pot)),
-        None => npot_u8_linear(level, state).map(FastLevel::Npot),
-    }
-}
-
 /// A resolved level, dispatching the POT, NPOT and packed gathers behind one API.
 #[derive(Clone, Copy)]
 pub(super) enum FastLevel<'a> {
@@ -230,25 +214,6 @@ pub(super) fn fast_level_color_into_at(
 ) {
     let q = q & 3;
     level.color_into(filter, u.0[q], v.0[q], out, q);
-}
-
-/// Samples both levels of one `Lane4` quad and blends them straight into `out`.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn blend_quad_two_levels_lane(
-    low: &FastLevel<'_>,
-    high: &FastLevel<'_>,
-    filter: FilterMode,
-    uq: Lane4,
-    vq: Lane4,
-    f: Lane4,
-    out: &mut [Lane16; 4],
-    q: usize,
-) {
-    let q = q & 3;
-    let a = fast_level_color(low, filter, uq, vq);
-    fast_level_color_into(high, filter, uq, vq, out, q);
-    write_lerp_into(out, q, a, quad_color(out, q), f);
 }
 
 /// Samples both levels of quad `q` and blends them straight into `out`.

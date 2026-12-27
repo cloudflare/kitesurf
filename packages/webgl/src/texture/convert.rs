@@ -91,6 +91,7 @@ pub(super) fn quad_rho(u: [f32; 4], v: [f32; 4], width: u32, height: u32) -> [f3
 }
 
 /// `0.5 * log2(max(du/dx^2 + dv/dx^2, du/dy^2 + dv/dy^2))` in texel units.
+#[cfg(test)]
 pub(super) fn quad_lod(u: Lane4, v: Lane4, width: u32, height: u32) -> Lane4 {
     let rho = quad_rho(u.to_f32s(), v.to_f32s(), width, height);
     Lane4::from_f32s(rho[0], rho[1], rho[2], rho[3])
