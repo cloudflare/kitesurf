@@ -1283,17 +1283,19 @@ pub(crate) fn expand_raw_decl_into(
     if name.is_empty() || value.is_empty() {
         return;
     }
-    if contains_substitution(value) {
-        if let (Some(shorthand), Some((_, longhands))) =
-            (lookup_shorthand(name), shorthand_longhands(name))
-        {
-            for &property in longhands {
-                push_decl(out, property, 0, value, important, Some(shorthand), custom);
-            }
-            return;
-        }
+    if let Some(property) = lookup_property(name) {
+        push_decl(out, property, 0, value, important, None, custom);
+        return;
     }
     if let Some(shorthand) = lookup_shorthand(name) {
+        if contains_substitution(value) {
+            if let Some((_, longhands)) = shorthand_longhands(name) {
+                for &property in longhands {
+                    push_decl(out, property, 0, value, important, Some(shorthand), custom);
+                }
+                return;
+            }
+        }
         let handled = {
             let mut sink = ExpandedSink {
                 out: &mut *out,
@@ -1310,10 +1312,6 @@ pub(crate) fn expand_raw_decl_into(
         for item in scratch.drain(..) {
             push_decl(out, item.property, 0, &item.value, important, None, custom);
         }
-        return;
-    }
-    if let Some(property) = lookup_property(name) {
-        push_decl(out, property, 0, value, important, None, custom);
     }
 }
 

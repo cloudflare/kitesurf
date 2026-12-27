@@ -67,3 +67,15 @@ rust_shared_library(
     tags = ["manual"],
     deps = [":sand"],
 )
+
+genrule(
+    name = "sand_wasm_opt",
+    srcs = [":sand_wasm_oz"],
+    outs = ["sand_wasm_opt.wasm"],
+    cmd = "$(location //bazel:wasm_opt) -Oz --strip-debug --memory-packing --one-caller-inline-max-function-size=150 --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext $< -o $@",
+    tags = ["manual"],
+    tools = [
+        "//bazel:wasm_opt",
+        "//bazel:wasm_opt_runtime",
+    ],
+)

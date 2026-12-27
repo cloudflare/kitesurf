@@ -737,6 +737,11 @@ fn apply_with_state<'a>(
     state.finish(pool)
 }
 
+// Power-of-two padding lets the seen-word index mask away slice bounds checks.
+const SEEN_WORD_COUNT: usize = PROPERTY_ID_COUNT.div_ceil(64).next_power_of_two();
+const SEEN_WORD_MASK: usize = SEEN_WORD_COUNT - 1;
+const _: () = assert!(PROPERTY_ID_COUNT <= SEEN_WORD_COUNT * 64);
+
 /// Apply winners that survived the custom and early passes, in priority order.
 /// Outlined so the main loop keeps its locals apart from the other passes.
 #[inline(never)]
@@ -748,58 +753,96 @@ fn apply_main_pass<'a>(
     pool: &mut StylePool,
     scratch: &mut ApplyScratch<'a>,
 ) {
-    let mut ceilings: Option<Box<CeilingTable<PropertyId>>> = None;
-    let mut seen = [0u64; PROPERTY_ID_COUNT.div_ceil(64)];
+    let mut ctx = MainPass {
+        state,
+        set,
+        env,
+        limits,
+        pool,
+        scratch,
+        ceilings: None,
+    };
+    let entries = ctx.set.entries;
+    let mut seen = [0u64; SEEN_WORD_COUNT];
     // Writing mode and direction are settled by the early pass, so hoist them.
-    let writing_mode = state.box_style.writing_mode;
-    let direction = state.box_style.direction;
-    for entry in set.entries.iter().rev() {
+    let writing_mode = ctx.state.box_style.writing_mode;
+    let direction = ctx.state.box_style.direction;
+    for entry in entries.iter().rev() {
+        use CompiledValue::{Raw, RawNoVar, Wide};
         let property = entry.property;
         if property == PropertyId::Custom || is_early_prop(property) {
             continue;
         }
         let physical = resolve_logical_property(property, writing_mode, direction);
         let index = physical as usize;
-        let slot = index >> 6;
+        let slot = (index >> 6) & SEEN_WORD_MASK;
         let bit = 1u64 << (index & 63);
-        let Some(&word) = seen.get(slot) else {
-            continue;
-        };
-        if word & bit != 0 {
+        if seen[slot] & bit != 0 {
             continue;
         }
-        let allowed = match ceilings.as_deref() {
+        let allowed = match ctx.ceilings.as_deref() {
             Some(table) => table.allows(physical, entry.key.origin_band(), entry.key.layer_key()),
             None => true,
         };
         if !allowed {
             continue;
         }
-        let applied = if let CompiledValue::Wide(wide) = entry.compiled {
-            note_wide(state, physical, entry.key, wide, &mut ceilings, pool)
-        } else if !matches!(entry.compiled, CompiledValue::Raw | CompiledValue::RawNoVar)
-            && apply_compiled(state, physical, entry.compiled, env, pool)
-        {
+        let compiled = entry.compiled;
+        let applied = if matches!(compiled, Raw | RawNoVar | Wide(_)) {
+            ctx.apply_cold(entry, physical)
+        } else if apply_compiled(
+            &mut *ctx.state,
+            physical,
+            compiled,
+            &ctx.env,
+            &mut *ctx.pool,
+        ) {
             true
         } else {
-            decide_main_raw(
-                state,
-                entry,
-                physical,
-                env,
-                limits,
-                pool,
-                scratch,
-                &mut ceilings,
-                set,
-            )
+            ctx.apply_cold(entry, physical)
         };
         if !applied {
             continue;
         }
-        if let Some(word) = seen.get_mut(slot) {
-            *word |= bit;
+        seen[slot] |= bit;
+    }
+}
+
+struct MainPass<'x, 's, 'w, 'a> {
+    state: &'x mut ApplyState<'s>,
+    set: WinnerSet<'w, 'a>,
+    env: ResolveEnv,
+    limits: &'x StyleLimits,
+    pool: &'x mut StylePool,
+    scratch: &'x mut ApplyScratch<'a>,
+    ceilings: Option<Box<CeilingTable<PropertyId>>>,
+}
+
+impl<'x, 's, 'w, 'a> MainPass<'x, 's, 'w, 'a> {
+    #[cold]
+    #[inline(never)]
+    fn apply_cold(&mut self, entry: &WinnerEntry, physical: PropertyId) -> bool {
+        if let CompiledValue::Wide(wide) = entry.compiled {
+            return note_wide(
+                &mut *self.state,
+                physical,
+                entry.key,
+                wide,
+                &mut self.ceilings,
+                &*self.pool,
+            );
         }
+        decide_main_raw(
+            &mut *self.state,
+            entry,
+            physical,
+            self.env,
+            self.limits,
+            &mut *self.pool,
+            &mut *self.scratch,
+            &mut self.ceilings,
+            self.set,
+        )
     }
 }
 
@@ -876,6 +919,8 @@ fn pending_expansion<'a, 'c>(
         .find(|entry| entry.property == decl.property)
 }
 
+#[cold]
+#[inline(never)]
 fn resolve_winner_value<'v, 'a: 'v>(
     decl: &WinnerDecl<'a>,
     state: &ApplyState,
@@ -988,6 +1033,7 @@ impl<K: Copy + Eq + std::hash::Hash> CeilingTable<K> {
     }
 }
 
+#[cold]
 #[inline(never)]
 fn note_wide(
     state: &mut ApplyState,
@@ -1012,6 +1058,7 @@ fn note_wide(
     }
 }
 
+#[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn decide_main_raw<'a>(
@@ -2061,7 +2108,7 @@ fn apply_early_compiled(
             true
         }
         (PropertyId::LineHeight, compiled) => {
-            apply_compiled(state, PropertyId::LineHeight, compiled, env, pool)
+            apply_compiled(state, PropertyId::LineHeight, compiled, &env, pool)
         }
         _ => false,
     }
@@ -2196,7 +2243,7 @@ fn scaled(value: f32, factor: f64) -> LengthPct {
 fn compiled_ctx(
     s: &ApplyState,
     prop: PropertyId,
-    env: ResolveEnv,
+    env: &ResolveEnv,
     pool: &StylePool,
 ) -> EvalContext {
     let font_size = if prop == PropertyId::FontSize {
@@ -2204,7 +2251,7 @@ fn compiled_ctx(
     } else {
         s.box_style.font_size
     };
-    s.eval_ctx(font_size, env)
+    s.eval_ctx(font_size, *env)
 }
 
 #[inline(never)]
@@ -2212,7 +2259,7 @@ fn apply_compiled(
     s: &mut ApplyState,
     prop: PropertyId,
     value: CompiledValue,
-    env: ResolveEnv,
+    env: &ResolveEnv,
     pool: &mut StylePool,
 ) -> bool {
     use CompiledValue::*;
@@ -2758,6 +2805,8 @@ fn css_wide_candidate(trimmed: &str) -> bool {
     )
 }
 
+#[cold]
+#[inline(never)]
 fn apply_wide(state: &mut ApplyState, prop: PropertyId, wide: CssWideKeyword, pool: &StylePool) {
     let use_parent = match wide {
         CssWideKeyword::Initial => false,
