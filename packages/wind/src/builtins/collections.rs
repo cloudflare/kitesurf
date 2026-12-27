@@ -13,6 +13,7 @@ mod iterable_tests;
 mod hashed_tests;
 pub(crate) mod keyed;
 mod set_ops;
+mod shared;
 pub(crate) mod weak;
 #[cfg(test)]
 mod weak_tests;
