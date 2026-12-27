@@ -13,7 +13,8 @@ use crate::vm::Vm;
 use crate::vm::property::own_private;
 use crate::vm::property_cold::atom_index;
 
-use super::proto_cache::{computes_properties, watch};
+use super::proto_cache::watch;
+use crate::vm::prop_policy::computes_properties;
 
 pub(super) const INDEX_CHAINS: usize = 16;
 

@@ -2,14 +2,13 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use super::{Addition, ENTRIES, ROOT_ADDITIONS, computes_properties, index_of, subject, table, watch};
+use super::{Addition, ENTRIES, ROOT_ADDITIONS, index_of, subject, table, watch};
 use crate::atom::Atom;
 use crate::heap::{FLAG_IS_PROTO, ObjHeader, ObjectKind};
 use crate::value::{ObjectId, ShapeId};
-use crate::vm::call_cold::is_private_atom;
-use crate::vm::property::own_private;
-use crate::vm::upvalue::creates_on_first_use;
 use crate::vm::Vm;
+use crate::vm::prop_policy::{addition_name, computes_properties, creates_on_first_use, is_global};
+use crate::vm::property::own_private;
 
 #[inline(always)]
 pub(crate) fn inherited_allows_addition(vm: &mut Vm, start: ObjectId, atom: Atom) -> bool {
@@ -24,21 +23,6 @@ pub(crate) fn inherited_allows_addition(vm: &mut Vm, start: ObjectId, atom: Atom
     }
     check_addition(vm, start, atom, index)
 }
-fn addition_name(vm: &Vm, atom: Atom) -> Option<bool> {
-    if is_private_atom(atom) {
-        return None;
-    }
-    let Some(name) = vm.atoms.resolve(atom) else {
-        return Some(false);
-    };
-    if matches!(name, "NaN" | "Infinity")
-        || name.starts_with(|first: char| first == '-' || first.is_ascii_digit())
-    {
-        return None;
-    }
-    Some(name == "length")
-}
-
 #[inline(never)]
 fn check_root_addition(
     vm: &mut Vm,
@@ -101,7 +85,7 @@ fn check_addition(vm: &mut Vm, start: ObjectId, atom: Atom, index: usize) -> boo
     let header = vm.heap.header(start);
     if header.proto.is_none()
         && header.kind == ObjectKind::Ordinary
-        && vm.global_object != Some(start)
+        && !is_global(vm, start)
         && (header.shape == ShapeId::EMPTY || header.shape.is_dynamic())
     {
         return check_root_addition(vm, start, header, atom, index);
@@ -113,7 +97,7 @@ fn check_addition(vm: &mut Vm, start: ObjectId, atom: Atom, index: usize) -> boo
     let mut current = Some(start);
     while let Some(id) = current {
         let header = vm.heap.header(id);
-        if computes_properties(header) || vm.global_object == Some(id) {
+        if computes_properties(header) || is_global(vm, id) {
             return false;
         }
         if creates_on_first_use(vm, header, atom) {

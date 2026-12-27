@@ -9,6 +9,7 @@ use crate::compiler::bytecode::{
 };
 use crate::heap::ObjectKind;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
+use crate::vm::prop_policy::{allows_accessor_receiver, is_global, is_kind_computed_atom};
 use crate::vm::{OpResult, Vm};
 
 use super::may_have_accessor;
@@ -311,10 +312,7 @@ fn trivial_own_field(vm: &Vm, body: &ChunkBody, ic_index: u8) -> TrivialGetter {
         return TrivialGetter::None;
     };
     let atom = ic.atom;
-    if atom == vm.atom_prototype
-        || crate::vm::call_cold::is_private_atom(atom)
-        || proto_cache::answered_by_kind(vm, atom)
-    {
+    if atom == vm.atom_prototype || is_kind_computed_atom(vm, atom) {
         return TrivialGetter::None;
     }
     TrivialGetter::OwnField {
@@ -367,7 +365,7 @@ fn own_field_miss(
     atom: Atom,
     idx: usize,
 ) -> Value {
-    if !id_shape.is_dynamic() || vm.global_object == Some(id) {
+    if !id_shape.is_dynamic() || is_global(vm, id) {
         return Value::EMPTY;
     }
     let Some(prop) = proto_cache::place(vm, id_shape, atom) else {
@@ -541,17 +539,6 @@ fn eval_proto(
     eval_trivial(vm, cells, word0, word3, id, trivial, idx)
 }
 
-/// Allows ordinary receivers and closures for non-lazy-metadata atoms on trivial proto getters.
-/// Closures create `length`, `name`, and `prototype` on first use, so those stay on slow paths.
-#[inline(always)]
-fn proto_kind_ok(vm: &Vm, kind: u64, atom: Atom) -> bool {
-    kind == ObjectKind::Ordinary as u64
-        || (kind == ObjectKind::Closure as u64
-            && atom != Atom::LENGTH
-            && atom != Atom::NAME
-            && atom != vm.atom_prototype)
-}
-
 #[inline(never)]
 pub(super) fn eval_accessor_fast(
     vm: &mut Vm,
@@ -567,10 +554,10 @@ pub(super) fn eval_accessor_fast(
     if word0 as u32 != cache.shape.0 || vm.frames.len() >= vm.heap.call_limit() {
         return Value::EMPTY;
     }
-    let kind = (word3 >> 16) & 0xFF;
+    let kind = ((word3 >> 16) & 0xFF) as u8;
     let aux = slot_aux as u32;
     if (aux & 0xFF) == IcKind::OwnAccessor as u32 {
-        if !proto_kind_ok(vm, kind, cache.atom) {
+        if !allows_accessor_receiver(vm, kind, cache.atom) {
             return Value::EMPTY;
         }
         eval_own(
@@ -582,7 +569,7 @@ pub(super) fn eval_accessor_fast(
             (slot_aux >> 32) as u32,
             aux & OWN_ACCESSOR_PAIR_BIT != 0,
         )
-    } else if proto_kind_ok(vm, kind, cache.atom) {
+    } else if allows_accessor_receiver(vm, kind, cache.atom) {
         eval_proto(
             vm,
             cells,
@@ -609,7 +596,9 @@ pub(super) fn eval_own_pic(
     slot: u32,
     is_pair: bool,
 ) -> Value {
-    if !proto_kind_ok(vm, (word3 >> 16) & 0xFF, atom) || vm.frames.len() >= vm.heap.call_limit() {
+    if !allows_accessor_receiver(vm, ((word3 >> 16) & 0xFF) as u8, atom)
+        || vm.frames.len() >= vm.heap.call_limit()
+    {
         return Value::EMPTY;
     }
     eval_own(vm, cells, word0, word3, id, slot, is_pair)
@@ -625,7 +614,9 @@ pub(super) fn eval_proto_pic(
     id: ObjectId,
     slot: u32,
 ) -> Value {
-    if !proto_kind_ok(vm, (word3 >> 16) & 0xFF, atom) || vm.frames.len() >= vm.heap.call_limit() {
+    if !allows_accessor_receiver(vm, ((word3 >> 16) & 0xFF) as u8, atom)
+        || vm.frames.len() >= vm.heap.call_limit()
+    {
         return Value::EMPTY;
     }
     eval_proto(vm, cells, word0, word3, atom, id, slot)
@@ -882,7 +873,7 @@ pub(crate) fn cached_getter(vm: &mut Vm, cache: InlineCache, object: Value) -> O
 /// An assignment to the global object can also change a binding outside of it. The general path
 /// takes care of that, so it keeps all assignments to that object.
 pub(crate) fn cached_setter(vm: &mut Vm, cache: InlineCache, object: Value) -> Option<Value> {
-    if object.as_object() == vm.global_object {
+    if is_global(vm, object.as_object()?) {
         return None;
     }
     cached_accessor(vm, cache, object).map(|accessor| accessor.setter)

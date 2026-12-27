@@ -17,7 +17,8 @@ use crate::value::{ChunkId, ObjectId, ShapeId, UpvalId, Value};
 
 use super::Vm;
 use super::call::closure_payload;
-use super::property_cold::{atom_index, closure_has_prototype};
+use super::prop_policy::creates_on_first_use;
+use super::property_cold::closure_has_prototype;
 
 mod create;
 pub(crate) use create::{create_closure, create_closure_with};
@@ -788,37 +789,6 @@ pub(crate) fn observe_closure_meta(
     }
     materialize_closure_meta(vm, id)?;
     Ok(vm.heap.header(id))
-}
-
-/// Until something looks for one of these names, the object only seems to lack it. An answer
-/// cached for its shape would then come from a prototype instead.
-#[inline(always)]
-pub(super) fn creates_on_first_use(vm: &Vm, header: ObjHeader, atom: Atom) -> bool {
-    creates_on_first_use_flags(vm, header.kind, header.flags, atom)
-}
-
-/// The same check for a header whose kind and flags were read without a full `ObjHeader`.
-#[inline(always)]
-pub(super) fn creates_on_first_use_flags(
-    vm: &Vm,
-    kind: ObjectKind,
-    flags: u16,
-    atom: Atom,
-) -> bool {
-    match kind {
-        ObjectKind::Closure => {
-            flags & CLOSURE_META_FLAG == 0
-                && matches!(atom, Atom::LENGTH | Atom::NAME | Atom::PROTOTYPE)
-        }
-        ObjectKind::BoxedString => creates_boxed_string_index(vm, atom),
-        _ => false,
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn creates_boxed_string_index(vm: &Vm, atom: Atom) -> bool {
-    atom_index(vm, atom).is_some()
 }
 
 fn define_plain_property(

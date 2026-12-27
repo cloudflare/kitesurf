@@ -10,8 +10,11 @@ use core::num::NonZeroI32;
 use super::Vm;
 use super::call_cold::is_private_atom;
 use super::dispatch_cold::Pin;
-use super::ic::{element_value_to_index, may_add, place};
+use super::ic::{
+    element_value_to_index, may_add, place, place_inline, probe_has_on_proto, probe_or_search,
+};
 use super::plain_object;
+use super::prop_policy::{is_exotic_raw, is_global};
 use super::property::{add_computed, own_private, read_own_slot, store_element, write_own_slot};
 use super::property_cold::remove_dense_element;
 use super::string_key::{enter_string, find_string_atom};
@@ -19,7 +22,7 @@ use crate::atom::Atom;
 use crate::builtins::number_ops::{INT_DIGITS, int_digits};
 use crate::compiler::bytecode::decode_bx;
 use crate::heap::{FLAG_IS_PROTO, ObjHeader, ObjectKind};
-use crate::value::{ObjectId, ShapeId, StringId, Value};
+use crate::value::{ObjectId, ShapeId, StringId, SymbolId, Value};
 
 #[cfg(test)]
 mod tests;
@@ -216,12 +219,15 @@ pub(super) fn read(vm: &mut Vm, object: ObjectId, key: Value) -> Value {
     let elements = g0[1] as u32;
     let word3 = g1[1];
     let kind = ((word3 >> 16) & 0xFF) as u8;
+    let Some(text) = key.as_string() else {
+        return match key.as_symbol() {
+            Some(symbol) => read_symbol(vm, object, symbol),
+            None => read_slow(vm, object, key),
+        };
+    };
     if kind != ObjectKind::Ordinary as u8 || elements != 0 {
         return read_slow(vm, object, key);
     }
-    let Some(text) = key.as_string() else {
-        return read_slow(vm, object, key);
-    };
     if shape.is_dynamic() {
         let inline_cap = ((word3 >> 24) & 0xFF) as u16;
         if let Some(offset) = vm
@@ -434,10 +440,13 @@ pub(super) fn write(vm: &mut Vm, object: ObjectId, key: Value, value: Value) -> 
     let word3 = g1[1];
     let kind = ((word3 >> 16) & 0xFF) as u8;
     let flags = word3 as u16;
-    if kind == ObjectKind::Ordinary as u8
-        && elements == 0
-        && let Some(text) = key.as_string()
-    {
+    let Some(text) = key.as_string() else {
+        return match key.as_symbol() {
+            Some(symbol) => write_symbol(vm, object, symbol, value),
+            None => write_slow(vm, object, key, value),
+        };
+    };
+    if kind == ObjectKind::Ordinary as u8 && elements == 0 {
         if shape == ShapeId::DICT {
             return write_dict(vm, object, (g0[1] >> 32) as u32, flags, text, value);
         }
@@ -553,7 +562,7 @@ pub(super) fn delete_named(vm: &mut Vm, target: Value, atom: Atom) -> bool {
 }
 
 fn plain_ancestor(vm: &Vm, pid: ObjectId) -> Option<ObjHeader> {
-    if vm.global_object == Some(pid) {
+    if is_global(vm, pid) {
         return None;
     }
     let h = vm.heap.header(pid);
@@ -585,9 +594,12 @@ fn proto_lookup(vm: &mut Vm, proto: Option<ObjectId>, atom: Option<Atom>) -> Opt
 #[inline(never)]
 pub(super) fn in_op_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> Option<NonZeroI32> {
     let key = pin.reg(usize::from(payload as u8));
+    if let Some(symbol) = key.as_symbol() {
+        return in_symbol_in_loop(vm, pin, word, payload, symbol);
+    }
     let target = pin.reg(usize::from((payload >> 8) as u8));
     let id = target.as_object()?;
-    if vm.global_object == Some(id) {
+    if is_global(vm, id) {
         return None;
     }
     let text = key.as_string()?;
@@ -641,5 +653,149 @@ pub(super) fn in_op_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> O
     let proto = ObjectId::from_raw((g0[0] >> 32) as u32);
     let found = proto_lookup(vm, proto, Some(atom))?;
     pin.set_reg(dst, if found { Value::TRUE } else { Value::FALSE });
+    Some(STEP_TWO)
+}
+
+/// Reads `id[symbol]` for non-exotic objects through `ProtoCache`'s shape and prototype tables.
+/// Accessors, proxies, host objects, private names, and globals return `Value::EMPTY`.
+#[inline(never)]
+#[optimize(size)]
+pub(super) fn read_symbol(vm: &mut Vm, id: ObjectId, symbol: SymbolId) -> Value {
+    let atom = Atom::from_symbol(symbol);
+    if is_private_atom(atom) || is_global(vm, id) {
+        return Value::EMPTY;
+    }
+    let g = id.raw() as usize;
+    let Some(&[g0, g1]) = vm.heap.cells.get(g..).and_then(|s| s.first_chunk::<2>()) else {
+        return Value::EMPTY;
+    };
+    let shape = ShapeId(g0[0] as u32);
+    let word3 = g1[1];
+    let kind = ((word3 >> 16) & 0xFF) as u8;
+    if is_exotic_raw(shape, kind) {
+        return Value::EMPTY;
+    }
+    if shape.is_dynamic() {
+        if let Some(slot) = place_inline(vm, shape, atom) {
+            if slot.flags.is_accessor() {
+                return Value::EMPTY;
+            }
+            return read_slot_fast(vm, id, g, ((word3 >> 24) & 0xFF) as u16, slot.offset);
+        }
+    } else if shape == ShapeId::DICT {
+        let aux = (g0[1] >> 32) as u32;
+        if let Some(entry) = vm.heap.dicts.get_raw(aux).and_then(|d| d.get(atom)) {
+            return if entry.flags.is_accessor() || entry.value.is_empty() {
+                Value::EMPTY
+            } else {
+                entry.value
+            };
+        }
+    } else if shape != ShapeId::EMPTY && shape != ShapeId::DENSE_ARRAY {
+        return Value::EMPTY;
+    }
+    let Some(proto) = ObjectId::from_raw((g0[0] >> 32) as u32) else {
+        return Value::UNDEFINED;
+    };
+    probe_or_search(vm, proto, atom)
+}
+
+/// Reads `str[symbol]` directly from `String.prototype` through `ProtoCache`.
+/// Private names, accessors, and exotic prototypes return `Value::EMPTY` for the slow path.
+#[inline(never)]
+#[optimize(size)]
+pub(super) fn read_string_symbol(vm: &mut Vm, symbol: SymbolId) -> Value {
+    let atom = Atom::from_symbol(symbol);
+    if is_private_atom(atom) {
+        return Value::EMPTY;
+    }
+    let Some(proto) = vm.intrinsics.string_proto else {
+        return Value::UNDEFINED;
+    };
+    probe_or_search(vm, proto, atom)
+}
+
+/// Assigns `id[symbol] = value` for non-exotic objects without leaving the keyed path.
+/// Setters, read-only slots, non-extensible adds, proxies, and hosts return `false`.
+#[inline(never)]
+#[optimize(size)]
+pub(super) fn write_symbol(vm: &mut Vm, id: ObjectId, symbol: SymbolId, value: Value) -> bool {
+    let atom = Atom::from_symbol(symbol);
+    if is_private_atom(atom) || is_global(vm, id) {
+        return false;
+    }
+    let g = id.raw() as usize;
+    let Some(&[g0, g1]) = vm.heap.cells.get(g..).and_then(|s| s.first_chunk::<2>()) else {
+        return false;
+    };
+    let shape = ShapeId(g0[0] as u32);
+    let word3 = g1[1];
+    let flags = word3 as u16;
+    let kind = ((word3 >> 16) & 0xFF) as u8;
+    if is_exotic_raw(shape, kind) {
+        return false;
+    }
+    if shape.is_dynamic()
+        && let Some(slot) = place_inline(vm, shape, atom)
+    {
+        let inline_cap = ((word3 >> 24) & 0xFF) as u16;
+        return write_dynamic_slot(vm, id, g, flags, inline_cap, slot, value);
+    }
+    if shape == ShapeId::DICT {
+        return plain_object::assign(vm, id, atom, value);
+    }
+    if kind != ObjectKind::Ordinary as u8 {
+        return false;
+    }
+    let header = vm.heap.header(id);
+    header.is_extensible()
+        && may_add(vm, header.proto, atom)
+        && add_computed(vm, id, header, atom, value).is_ok()
+}
+
+/// Evaluates `symbol in target` inside `loop_ops::run` via `ProtoCache` without `exec_ext`.
+/// Proxies, host objects, globals, non-object targets, and private names bail to `exec_ext`.
+#[inline(never)]
+#[optimize(size)]
+fn in_symbol_in_loop(
+    vm: &mut Vm,
+    pin: Pin,
+    word: u32,
+    payload: u32,
+    symbol: SymbolId,
+) -> Option<NonZeroI32> {
+    let id = pin.reg(usize::from((payload >> 8) as u8)).as_object()?;
+    let atom = Atom::from_symbol(symbol);
+    if is_private_atom(atom) || is_global(vm, id) {
+        return None;
+    }
+    let g = id.raw() as usize;
+    let &[g0, g1] = vm.heap.cells.get(g..)?.first_chunk::<2>()?;
+    let shape = ShapeId(g0[0] as u32);
+    let kind = ((g1[1] >> 16) & 0xFF) as u8;
+    if is_exotic_raw(shape, kind) {
+        return None;
+    }
+    let dst = usize::from(decode_bx(word) as u8);
+    if shape.is_dynamic() {
+        if place_inline(vm, shape, atom).is_some() {
+            pin.set_reg(dst, Value::TRUE);
+            return Some(STEP_TWO);
+        }
+    } else if shape == ShapeId::DICT {
+        let aux = (g0[1] >> 32) as u32;
+        if vm.heap.dicts.get_raw(aux)?.contains_key(atom) {
+            pin.set_reg(dst, Value::TRUE);
+            return Some(STEP_TWO);
+        }
+    } else if shape != ShapeId::EMPTY && shape != ShapeId::DENSE_ARRAY {
+        return None;
+    }
+    let Some(proto) = ObjectId::from_raw((g0[0] >> 32) as u32) else {
+        pin.set_reg(dst, Value::FALSE);
+        return Some(STEP_TWO);
+    };
+    let found = probe_has_on_proto(vm, proto, atom)?;
+    pin.set_reg(dst, crate::vm::dispatch_cold::bool_value(found));
     Some(STEP_TWO)
 }

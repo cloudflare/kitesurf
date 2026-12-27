@@ -14,14 +14,16 @@ use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, ObjectId, ShapeId, Value};
 
-use super::ic::{
-    Entered, Found, NO_HOLDER, answered_by_kind, describe, find, may_add, may_have_accessor, watch,
-};
+use super::ic::{Entered, Found, NO_HOLDER, describe, find, may_add, may_have_accessor, watch};
 use super::call::{call_getter, enter_get, enter_get_direct, enter_getter, enter_set, enter_setter};
 use super::call_cold::is_private_atom;
 use super::frame::METHOD_GET_DST;
 use super::private_ops::{self, PrivateSite};
-use super::upvalue::{self, creates_on_first_use};
+use super::prop_policy::{
+    allows_accessor_receiver, allows_fast_transition, computes_properties, creates_on_first_use,
+    is_global, is_kind_computed_atom,
+};
+use super::upvalue;
 use super::{OpResult, Vm};
 use super::{exception, property};
 
@@ -29,8 +31,6 @@ const OVERFLOW_BIT: u32 = 1 << 31;
 const SLOT_MASK: u32 = !OVERFLOW_BIT;
 const PIC_CAPACITY: usize = 8;
 mod elements;
-mod symbol;
-pub(super) use symbol::in_symbol_in_loop;
 pub(super) use elements::{get_elem_by_name, set_elem_by_name};
 pub(crate) use elements::{get_elem_slow, set_elem_slow};
 use elements::set_elsewhere;
@@ -189,7 +189,7 @@ pub(super) fn add_pic_entry(
     let mut next = cache;
     next.shape = ShapeId::EMPTY;
     if position >= PIC_CAPACITY {
-        let named = u32::from(!answered_by_kind(vm, cache.atom));
+        let named = u32::from(!is_kind_computed_atom(vm, cache.atom));
         next.set_slot_aux(0, pack_kind(IcKind::Megamorphic) | (named << 8));
         return next;
     }
@@ -221,7 +221,7 @@ pub(super) fn describe_own_get(
     }
     // Global bindings mirror the global object, and only the slow path updates both. A fast
     // write would leave the binding behind.
-    let writable = slot.flags.is_writable() && vm.global_object != Some(id);
+    let writable = slot.flags.is_writable() && !is_global(vm, id);
     let inline = slot.offset < u16::from(header.inline_cap);
     if inline {
         Some((IcKind::OwnInline, u32::from(slot.offset), writable))
@@ -247,14 +247,10 @@ fn describe_get(
         let aux = pack_kind(kind) | (u32::from(writable) << 8);
         return Some(make_entry(header.shape, slot, aux));
     }
-    let own_acc_kind = header.kind == ObjectKind::Ordinary
-        || (header.kind == ObjectKind::Closure
-            && atom != Atom::LENGTH
-            && atom != Atom::NAME
-            && atom != vm.atom_prototype);
+    let own_acc_kind = allows_accessor_receiver(vm, header.kind.as_u8(), atom);
     if own_acc_kind
         && header.shape.is_dynamic()
-        && vm.global_object != Some(id)
+        && !is_global(vm, id)
         && atom != vm.atom_prototype
         && !is_private_atom(atom)
         && let Some(slot) = vm.heap.shapes.lookup(header.shape, atom)
@@ -282,7 +278,7 @@ fn describe_get(
     }
     if header.shape == ShapeId::DICT {
         let by_kind = header.kind != ObjectKind::Ordinary || header.elements.is_some();
-        if is_private_atom(atom) || (by_kind && answered_by_kind(vm, atom)) {
+        if is_private_atom(atom) || (by_kind && is_kind_computed_atom(vm, atom)) {
             return None;
         }
         let kind = match find(vm, id, atom)? {
@@ -366,7 +362,7 @@ fn try_set_entry(
             {
                 return SetTry::Miss;
             }
-            if !super::ic::can_transition(vm, header.kind, header.flags, atom)
+            if !allows_fast_transition(vm, header.kind, header.flags, atom)
                 || (!defines && !may_add(vm, header.proto, atom))
             {
                 return SetTry::Stop;
@@ -598,10 +594,7 @@ fn fill_primitive_member(
         return next;
     };
     let header = vm.heap.header(start);
-    if matches!(header.kind, ObjectKind::Host | ObjectKind::Proxy)
-        || header.shape == ShapeId::PROXY
-        || vm.global_object == Some(start)
-    {
+    if computes_properties(header) || is_global(vm, start) {
         return next;
     }
     if let Some((flags, own_val, _)) = property::own_private(vm, start, cache.atom)
@@ -620,7 +613,7 @@ fn fill_primitive_member(
 
 #[optimize(size)]
 fn primitive_member_kind(vm: &Vm, obj: Value, atom: Atom) -> Option<IcKind> {
-    if answered_by_kind(vm, atom) {
+    if is_kind_computed_atom(vm, atom) {
         return None;
     }
     if obj.is_string() {

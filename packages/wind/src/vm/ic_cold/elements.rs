@@ -6,6 +6,7 @@ use super::*;
 use crate::error::JsError;
 use crate::vm::call::{enter_get_element, enter_set_element};
 use crate::vm::dispatch_cold::bool_value;
+use crate::vm::prop_policy::{computes_properties, is_global};
 
 /// Reads `object[key]` when that calls nothing, or a character of a string. `EMPTY` leaves the
 /// read to `get_elem_slow`. An `Option` or a result would go through memory.
@@ -15,12 +16,12 @@ pub(crate) fn get_elem_by_name(vm: &mut Vm, object: Value, key: Value) -> Value 
         if object.is_string()
             && let Some(symbol) = key.as_symbol()
         {
-            return super::symbol::read_string_symbol(vm, symbol);
+            return crate::vm::keyed::read_string_symbol(vm, symbol);
         }
         return crate::vm::fast_ops::string_char(vm, object, key).unwrap_or(Value::EMPTY);
     };
     if let Some(symbol) = key.as_symbol() {
-        return super::symbol::read_symbol(vm, id, symbol);
+        return crate::vm::keyed::read_symbol(vm, id, symbol);
     }
     if key.is_number()
         && let Some(index) = crate::vm::ic::element_value_to_index(vm, key)
@@ -42,14 +43,11 @@ pub(crate) fn get_elem_by_name(vm: &mut Vm, object: Value, key: Value) -> Value 
 #[inline(never)]
 #[optimize(size)]
 pub(crate) fn set_elem_by_name(vm: &mut Vm, object: Value, key: Value, value: Value) -> bool {
-    let Some(id) = object
-        .as_object()
-        .filter(|&id| vm.global_object != Some(id))
-    else {
+    let Some(id) = object.as_object().filter(|&id| !is_global(vm, id)) else {
         return false;
     };
     if let Some(symbol) = key.as_symbol() {
-        return super::symbol::write_symbol(vm, id, symbol, value);
+        return crate::vm::keyed::write_symbol(vm, id, symbol, value);
     }
     crate::vm::keyed::write(vm, id, key, value)
 }
@@ -213,7 +211,7 @@ pub(super) fn defines_in_place(vm: &Vm, target: Value, atom: crate::atom::Atom) 
         ObjectKind::Host | ObjectKind::Proxy | ObjectKind::TypedArray => true,
         ObjectKind::RegExp | ObjectKind::Arguments => true,
         ObjectKind::Array => atom == Atom::LENGTH,
-        _ => header.shape == ShapeId::PROXY || vm.global_object == Some(id),
+        _ => computes_properties(header) || is_global(vm, id),
     };
     if special || !header.is_extensible() || creates_on_first_use(vm, header, atom) {
         return false;

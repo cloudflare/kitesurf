@@ -13,7 +13,7 @@ use crate::value::{ObjectId, ShapeId, Value};
 
 use super::super::property::typed_view;
 use super::super::Vm;
-use crate::vm::upvalue::creates_on_first_use;
+use crate::vm::prop_policy::creates_on_first_use;
 use super::{header_word, proto_cache};
 
 const FAST_NATIVE_GETTER: u32 = 1;

@@ -9,8 +9,11 @@ use crate::compiler::bytecode::{IcKind, InlineCache, PicEntry, PicTable};
 use crate::heap::{FLAG_CLEAN, FLAG_EXTENSIBLE, FLAG_IS_PROTO, ObjectKind};
 use crate::value::{ElementsId, ObjectId, OverflowId, ShapeId, Value};
 
-use super::property::write_own_slot;
 use super::Vm;
+use super::prop_policy::{
+    allows_fast_transition_raw, creates_on_first_use, is_global, is_kind_computed_atom,
+};
+use super::property::write_own_slot;
 
 mod accessors;
 mod index_cache;
@@ -33,8 +36,8 @@ pub(crate) use index_cache::{inherits_no_index, inherits_no_index_at, inherits_n
 pub(super) use proto_cache::NO_HOLDER;
 pub(crate) use proto_cache::{
     Found, GETTER_SLOTS, ProtoCache, accessor as proto_accessor, accessor_target_at,
-    accessor_target_ordinary, answered_by_kind, describe, find, inherited, is_absent_in_shape,
-    lookup, note_getter_miss, place, place_inline, probe_has_on_proto, probe_or_search,
+    accessor_target_ordinary, describe, find, inherited, is_absent_in_shape, lookup,
+    note_getter_miss, place, place_inline, probe_has_on_proto, probe_or_search,
     probe_ordinary_getter_set, probe_place, record_accessor, watch,
 };
 pub(super) use typed_length::{fast_native_getter_tag, typed_length_fill};
@@ -178,7 +181,7 @@ pub(crate) fn fast_pic_set(
             kind if kind == IcKind::TransitionInline as u32 => {
                 debug_assert!(super::property_cold::atom_index(vm, atom).is_none());
                 if ((word3 >> 16) & 0xFF) as u8 != ObjectKind::Ordinary as u8
-                    && !can_transition_raw(vm, word3, atom)
+                    && !allows_fast_transition_raw(vm, word3, atom)
                 {
                     return false;
                 }
@@ -256,7 +259,7 @@ fn fast_transition_set(
     }
     debug_assert!(super::property_cold::atom_index(vm, cache.atom).is_none());
     if ((word3 >> 16) & 0xFF) as u8 != ObjectKind::Ordinary as u8
-        && !can_transition_raw(vm, word3, cache.atom)
+        && !allows_fast_transition_raw(vm, word3, cache.atom)
     {
         return false;
     }
@@ -276,31 +279,6 @@ fn fast_transition_set(
         *cells.add(word_index as usize) = value.to_bits();
     }
     true
-}
-
-/// Whether a cached shape transition may store `atom` on an object of this kind. Index atoms
-/// are refused when transitions are recorded, so ordinary objects need only a kind check.
-#[inline(always)]
-pub(super) fn can_transition(vm: &Vm, kind: ObjectKind, flags: u16, atom: Atom) -> bool {
-    debug_assert!(super::property_cold::atom_index(vm, atom).is_none());
-    kind == ObjectKind::Ordinary || can_transition_other(vm, kind, flags, atom)
-}
-
-#[inline(always)]
-fn can_transition_raw(vm: &Vm, word3: u64, atom: Atom) -> bool {
-    let kind = ObjectKind::from_u8(((word3 >> 16) & 0xFF) as u8);
-    let flags = (word3 as u16) & !FLAG_CLEAN;
-    can_transition_other(vm, kind, flags, atom)
-}
-
-#[inline(never)]
-fn can_transition_other(vm: &Vm, kind: ObjectKind, flags: u16, atom: Atom) -> bool {
-    let suited = match kind {
-        ObjectKind::Array => atom != Atom::LENGTH,
-        ObjectKind::Closure | ObjectKind::NativeFn => true,
-        _ => false,
-    };
-    suited && !super::upvalue::creates_on_first_use_flags(vm, kind, flags, atom)
 }
 
 #[inline]
@@ -396,10 +374,7 @@ fn add_outside(
 /// path on a changed value so the epoch bumps, and the global object must sync its binding.
 fn overwrite_dictionary(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, value: Value) -> bool {
     let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Ordinary
-        || header.shape != ShapeId::DICT
-        || vm.global_object == Some(id)
-    {
+    if header.kind != ObjectKind::Ordinary || header.shape != ShapeId::DICT || is_global(vm, id) {
         return false;
     }
     if header.elements.is_some() && super::property_cold::atom_index(vm, atom).is_some() {
@@ -440,9 +415,7 @@ fn overwrite_dictionary(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, valu
 /// An assignment to the global object also has to reach the binding of that name.
 fn overwrite_by_name(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, value: Value) -> bool {
     let header = vm.heap.header(id);
-    if header.kind != ObjectKind::Ordinary
-        || header.flags & FLAG_IS_PROTO != 0
-        || vm.global_object == Some(id)
+    if header.kind != ObjectKind::Ordinary || header.flags & FLAG_IS_PROTO != 0 || is_global(vm, id)
     {
         return false;
     }
@@ -542,7 +515,7 @@ fn view_dictionary(vm: &mut Vm, cells: *mut u64, atom: Atom, id: ObjectId) -> Va
         return entry.value;
     }
     // A closure or boxed string creates some names on first use; the general path does that.
-    if super::upvalue::creates_on_first_use(vm, vm.heap.header(id), atom) {
+    if creates_on_first_use(vm, vm.heap.header(id), atom) {
         return Value::EMPTY;
     }
     // Not own: the shared table answers for the chain above, as `find_by_name` does.
@@ -805,7 +778,7 @@ fn primitive_member_slow(vm: &mut Vm, cache: &InlineCache, kind: u32, member_kin
         return Value::EMPTY;
     };
     let inherited = kind == member_kind
-        || (kind != IcKind::Uninitialized as u32 && !answered_by_kind(vm, cache.atom));
+        || (kind != IcKind::Uninitialized as u32 && !is_kind_computed_atom(vm, cache.atom));
     if inherited {
         proto_cache::inherited(vm, start, cache.atom)
     } else {

@@ -73,6 +73,7 @@ pub(crate) mod arguments;
 mod private_errors;
 mod private_members;
 mod private_ops;
+mod prop_policy;
 pub(crate) mod property;
 pub(crate) mod property_cold;
 mod reclaim;

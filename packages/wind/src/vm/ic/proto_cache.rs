@@ -10,11 +10,12 @@ use crate::compiler::bytecode::IcKind;
 use crate::heap::{FLAG_IS_PROTO, ObjHeader, ObjectKind};
 use crate::shape::PropSlot;
 use crate::value::{ObjectId, ShapeId, Value};
-use crate::vm::call_cold::is_private_atom;
+use crate::vm::Vm;
+use crate::vm::prop_policy::{
+    computes_properties, creates_on_first_use, is_global, is_kind_computed_atom,
+};
 use crate::vm::property::{Entry as OwnEntry, own_private, read_own_slot};
 use crate::vm::property_cold::closure_has_prototype;
-use crate::vm::Vm;
-use crate::vm::upvalue::creates_on_first_use;
 use super::answer;
 use super::index_cache::{INDEX_CHAINS, Indices};
 
@@ -568,7 +569,7 @@ pub(crate) fn record_accessor(
     {
         return None;
     }
-    if is_setter && vm.global_object == Some(id) {
+    if is_setter && is_global(vm, id) {
         return None;
     }
     let (holder, epoch, flags) = if header.shape == ShapeId::DICT {
@@ -735,13 +736,13 @@ fn search_after_entries_miss(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option
 /// Only an unchanging answer can be stored, so the walk gives up at anything that computes its
 /// properties. Global bindings also live outside the global object.
 fn resolve(vm: &Vm, start: ObjectId, atom: Atom) -> Option<(Option<ObjectId>, Found)> {
-    if answered_by_kind(vm, atom) {
+    if is_kind_computed_atom(vm, atom) {
         return None;
     }
     let mut current = Some(start);
     while let Some(id) = current {
         let header = vm.heap.header(id);
-        if computes_properties(header) || vm.global_object == Some(id) {
+        if computes_properties(header) || is_global(vm, id) {
             return None;
         }
         match own_property(vm, id, header, atom) {
@@ -824,19 +825,6 @@ pub(crate) fn watch(vm: &mut Vm, start: ObjectId, owner: Option<ObjectId>) {
             header.proto
         };
     }
-}
-/// Arrays, strings and typed arrays take these names from their elements, and share shapes
-/// with objects that inherit them. Private names resolve by brand, not by inheritance.
-pub(crate) fn answered_by_kind(vm: &Vm, atom: Atom) -> bool {
-    is_private_atom(atom)
-        || vm.atoms.resolve(atom).is_some_and(|name| {
-            matches!(name, "length" | "NaN" | "Infinity")
-                || name.starts_with(|first: char| first == '-' || first.is_ascii_digit())
-        })
-}
-#[inline(always)]
-pub(super) fn computes_properties(header: ObjHeader) -> bool {
-    matches!(header.kind, ObjectKind::Host | ObjectKind::Proxy) || header.shape == ShapeId::PROXY
 }
 pub(super) enum Own {
     Found(Found),
@@ -943,8 +931,8 @@ pub(crate) fn describe(vm: &mut Vm, start: ObjectId, atom: Atom) -> Option<(IcKi
     let header = vm.heap.header(start);
     if header.shape.is_dynamic()
         && atom != vm.atom_prototype
-        && !answered_by_kind(vm, atom)
-        && vm.global_object != Some(start)
+        && !is_kind_computed_atom(vm, atom)
+        && !is_global(vm, start)
         && let Some(slot) = vm.heap.shapes.lookup(header.shape, atom)
         && !slot.flags.is_accessor()
     {
