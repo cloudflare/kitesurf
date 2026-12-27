@@ -4,12 +4,14 @@
 
 //! SVG paint, geometry, marker, text and rendering longhands.
 
-use super::syntax::{parse_flag_set, ComponentKind, ExtCtx, FlagOutput, FlagSpec, Input, Syntax};
+use super::syntax::{
+    clamp_unit, flag_parser, parse_flag_set, rows, take_keyword, ComponentKind, ExtCtx, FlagOutput,
+    FlagSpec, Input, Syntax,
+};
 use super::value::{ExtValue, Sep};
 use super::{parse_part, ExtRow, LENGTH_PCT};
 use crate::computed::shapes::parse_d_path;
 use crate::computed::StylePool;
-use crate::properties::PropertyId;
 use crate::syntax::tokenizer::unescape_css;
 
 const NONNEG_LENGTH_PCT: Syntax = Syntax::LengthPct { min: 0.0 };
@@ -42,16 +44,6 @@ fn parse_d(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Opt
     Some(ExtValue::DPath(commands.into_boxed_slice()))
 }
 
-/// `Opacity` parses a number or percentage; computed value is clamped to [0, 1].
-fn opacity_number(value: ExtValue) -> Option<ExtValue> {
-    let number = match value {
-        ExtValue::Number(number) => number,
-        ExtValue::Percent(percent) => percent / 100.0,
-        _ => return None,
-    };
-    Some(ExtValue::Number(number.clamp(0.0, 1.0)))
-}
-
 const OPACITY_INPUT: Syntax = Syntax::OneOf(&[
     Syntax::Number {
         min: f32::NEG_INFINITY,
@@ -61,7 +53,7 @@ const OPACITY_INPUT: Syntax = Syntax::OneOf(&[
         min: f32::NEG_INFINITY,
     },
 ]);
-const OPACITY: Syntax = Syntax::Map(&OPACITY_INPUT, opacity_number);
+const OPACITY: Syntax = Syntax::Map(&OPACITY_INPUT, clamp_unit);
 const SVG_OPACITY: Syntax = Syntax::OneOf(&[
     OPACITY,
     Syntax::Keywords(&["context-fill-opacity", "context-stroke-opacity"]),
@@ -87,11 +79,8 @@ fn parse_dasharray(
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
-    let first = input.peek()?;
-    if first.kind() == ComponentKind::Ident
-        && crate::ascii::eq_ci(&unescape_css(first.text()), "none")
-    {
-        input.next_component()?;
+    input.peek()?;
+    if take_keyword(input, "none") {
         return Some(ExtValue::Keyword("none"));
     }
     let mut items = Vec::new();
@@ -142,206 +131,54 @@ static PAINT_ORDER_SPEC: FlagSpec = FlagSpec::new(
 )
 .singles(&["normal"]);
 
-fn parse_paint_order(
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-) -> Option<ExtValue> {
-    parse_flag_set(&PAINT_ORDER_SPEC, input, pool, ctx)
-}
+flag_parser!(parse_paint_order, PAINT_ORDER_SPEC);
 
-pub static ROWS: &[ExtRow] = &[
-    ExtRow {
-        id: PropertyId::BaselineSource,
-        initial: "auto",
-        syntax: &Syntax::Keywords(&["auto", "first", "last"]),
-    },
-    ExtRow {
-        id: PropertyId::ClipRule,
-        initial: "nonzero",
-        syntax: &FILL_RULE,
-    },
-    ExtRow {
-        id: PropertyId::ColorInterpolation,
-        initial: "srgb",
-        syntax: &COLOR_INTERPOLATION,
-    },
-    ExtRow {
-        id: PropertyId::ColorInterpolationFilters,
-        initial: "linearrgb",
-        syntax: &COLOR_INTERPOLATION,
-    },
-    ExtRow {
-        id: PropertyId::Cx,
-        initial: "0px",
-        syntax: &LENGTH_PCT,
-    },
-    ExtRow {
-        id: PropertyId::D,
-        initial: "none",
-        syntax: &D_PATH,
-    },
-    ExtRow {
-        id: PropertyId::Cy,
-        initial: "0px",
-        syntax: &LENGTH_PCT,
-    },
-    ExtRow {
-        id: PropertyId::DominantBaseline,
-        initial: "auto",
-        syntax: &Syntax::OneOf(&[
-            Syntax::Keywords(&["auto", "middle", "text-bottom", "text-top"]),
-            Syntax::Alias(&[
-                ("text-after-edge", "text-bottom"),
-                ("text-before-edge", "text-top"),
-            ]),
+pub static ROWS: &[ExtRow] = rows! {
+    BaselineSource => "auto", Syntax::Keywords(&["auto", "first", "last"]);
+    ClipRule => "nonzero", FILL_RULE;
+    ColorInterpolation => "srgb", COLOR_INTERPOLATION;
+    ColorInterpolationFilters => "linearrgb", COLOR_INTERPOLATION;
+    Cx => "0px", LENGTH_PCT;
+    D => "none", D_PATH;
+    Cy => "0px", LENGTH_PCT;
+    DominantBaseline => "auto", Syntax::OneOf(&[
+        Syntax::Keywords(&["auto", "middle", "text-bottom", "text-top"]),
+        Syntax::Alias(&[
+            ("text-after-edge", "text-bottom"),
+            ("text-before-edge", "text-top"),
         ]),
-    },
-    ExtRow {
-        id: PropertyId::Fill,
-        initial: "rgb(0, 0, 0)",
-        syntax: &PAINT,
-    },
-    ExtRow {
-        id: PropertyId::FillOpacity,
-        initial: "1",
-        syntax: &SVG_OPACITY,
-    },
-    ExtRow {
-        id: PropertyId::FillRule,
-        initial: "nonzero",
-        syntax: &FILL_RULE,
-    },
-    ExtRow {
-        id: PropertyId::FloodColor,
-        initial: "rgb(0, 0, 0)",
-        syntax: &Syntax::Color,
-    },
-    ExtRow {
-        id: PropertyId::FloodOpacity,
-        initial: "1",
-        syntax: &OPACITY,
-    },
-    ExtRow {
-        id: PropertyId::LightingColor,
-        initial: "rgb(255, 255, 255)",
-        syntax: &Syntax::Color,
-    },
-    ExtRow {
-        id: PropertyId::MarkerEnd,
-        initial: "none",
-        syntax: &URL_OR_NONE,
-    },
-    ExtRow {
-        id: PropertyId::MarkerMid,
-        initial: "none",
-        syntax: &URL_OR_NONE,
-    },
-    ExtRow {
-        id: PropertyId::MarkerStart,
-        initial: "none",
-        syntax: &URL_OR_NONE,
-    },
-    ExtRow {
-        id: PropertyId::PaintOrder,
-        initial: "normal",
-        syntax: &Syntax::Custom(parse_paint_order),
-    },
-    ExtRow {
-        id: PropertyId::R,
-        initial: "0px",
-        syntax: &NONNEG_LENGTH_PCT,
-    },
-    ExtRow {
-        id: PropertyId::Rx,
-        initial: "auto",
-        syntax: &Syntax::OneOf(&[Syntax::Keywords(&["auto"]), NONNEG_LENGTH_PCT]),
-    },
-    ExtRow {
-        id: PropertyId::Ry,
-        initial: "auto",
-        syntax: &Syntax::OneOf(&[Syntax::Keywords(&["auto"]), NONNEG_LENGTH_PCT]),
-    },
-    ExtRow {
-        id: PropertyId::ShapeRendering,
-        initial: "auto",
-        syntax: &Syntax::Keywords(&["auto", "optimizespeed", "crispedges", "geometricprecision"]),
-    },
-    ExtRow {
-        id: PropertyId::StopColor,
-        initial: "rgb(0, 0, 0)",
-        syntax: &Syntax::Color,
-    },
-    ExtRow {
-        id: PropertyId::StopOpacity,
-        initial: "1",
-        syntax: &OPACITY,
-    },
-    ExtRow {
-        id: PropertyId::Stroke,
-        initial: "none",
-        syntax: &PAINT,
-    },
-    ExtRow {
-        id: PropertyId::StrokeDasharray,
-        initial: "none",
-        syntax: &Syntax::Custom(parse_dasharray),
-    },
-    ExtRow {
-        id: PropertyId::StrokeDashoffset,
-        initial: "0px",
-        syntax: &LENGTH_PCT,
-    },
-    ExtRow {
-        id: PropertyId::StrokeLinecap,
-        initial: "butt",
-        syntax: &Syntax::Keywords(&["butt", "round", "square"]),
-    },
-    ExtRow {
-        id: PropertyId::StrokeLinejoin,
-        initial: "miter",
-        syntax: &Syntax::Keywords(&["miter", "round", "bevel"]),
-    },
-    ExtRow {
-        id: PropertyId::StrokeMiterlimit,
-        initial: "4",
-        syntax: &Syntax::Number {
-            min: 0.0,
-            max: f32::INFINITY,
-        },
-    },
-    ExtRow {
-        id: PropertyId::StrokeOpacity,
-        initial: "1",
-        syntax: &SVG_OPACITY,
-    },
-    ExtRow {
-        id: PropertyId::StrokeWidth,
-        initial: "1px",
-        syntax: &NONNEG_LENGTH_PCT,
-    },
-    ExtRow {
-        id: PropertyId::TextAnchor,
-        initial: "start",
-        syntax: &Syntax::Keywords(&["start", "middle", "end"]),
-    },
-    ExtRow {
-        id: PropertyId::VectorEffect,
-        initial: "none",
-        syntax: &Syntax::Keywords(&["none", "non-scaling-stroke"]),
-    },
-    ExtRow {
-        id: PropertyId::X,
-        initial: "0px",
-        syntax: &LENGTH_PCT,
-    },
-    ExtRow {
-        id: PropertyId::Y,
-        initial: "0px",
-        syntax: &LENGTH_PCT,
-    },
-];
-
+    ]);
+    Fill => "rgb(0, 0, 0)", PAINT;
+    FillOpacity => "1", SVG_OPACITY;
+    FillRule => "nonzero", FILL_RULE;
+    FloodColor => "rgb(0, 0, 0)", Syntax::Color;
+    FloodOpacity => "1", OPACITY;
+    LightingColor => "rgb(255, 255, 255)", Syntax::Color;
+    MarkerEnd => "none", URL_OR_NONE;
+    MarkerMid => "none", URL_OR_NONE;
+    MarkerStart => "none", URL_OR_NONE;
+    PaintOrder => "normal", Syntax::Custom(parse_paint_order);
+    R => "0px", NONNEG_LENGTH_PCT;
+    Rx => "auto", Syntax::OneOf(&[Syntax::Keywords(&["auto"]), NONNEG_LENGTH_PCT]);
+    Ry => "auto", Syntax::OneOf(&[Syntax::Keywords(&["auto"]), NONNEG_LENGTH_PCT]);
+    ShapeRendering => "auto", Syntax::Keywords(&[
+        "auto", "optimizespeed", "crispedges", "geometricprecision",
+    ]);
+    StopColor => "rgb(0, 0, 0)", Syntax::Color;
+    StopOpacity => "1", OPACITY;
+    Stroke => "none", PAINT;
+    StrokeDasharray => "none", Syntax::Custom(parse_dasharray);
+    StrokeDashoffset => "0px", LENGTH_PCT;
+    StrokeLinecap => "butt", Syntax::Keywords(&["butt", "round", "square"]);
+    StrokeLinejoin => "miter", Syntax::Keywords(&["miter", "round", "bevel"]);
+    StrokeMiterlimit => "4", Syntax::Number { min: 0.0, max: f32::INFINITY };
+    StrokeOpacity => "1", SVG_OPACITY;
+    StrokeWidth => "1px", NONNEG_LENGTH_PCT;
+    TextAnchor => "start", Syntax::Keywords(&["start", "middle", "end"]);
+    VectorEffect => "none", Syntax::Keywords(&["none", "non-scaling-stroke"]);
+    X => "0px", LENGTH_PCT;
+    Y => "0px", LENGTH_PCT;
+};
 #[cfg(test)]
 mod tests {
     use super::ROWS;

@@ -4,11 +4,13 @@
 
 //! Font settings, font-variant, font-width and math-style longhands.
 
-use super::syntax::{parse_flag_set, ComponentKind, ExtCtx, FlagOutput, FlagSpec, Input, Syntax};
+use super::syntax::{
+    comma_repeat, find_ci, flag_parser, parse_flag_set, rows, take_keyword, ComponentKind, ExtCtx,
+    FlagOutput, FlagSpec, Input, Syntax,
+};
 use super::value::{ExtValue, Sep};
 use super::{parse_part, ExtRow};
 use crate::computed::StylePool;
-use crate::properties::PropertyId;
 use crate::syntax::tokenizer::unescape_css;
 
 /// Entry cap for settings lists; Stylo has none, this bounds hostile input.
@@ -48,31 +50,17 @@ const FEATURE_VALUE: Syntax = Syntax::OneOf(&[
 ]);
 
 static FEATURE_ENTRY: Syntax = Syntax::Seq(Sep::Space, &[TAG, Syntax::Opt(&FEATURE_VALUE)]);
+static FEATURE_LIST: Syntax = comma_repeat(&FEATURE_ENTRY, MAX_SETTINGS);
 static FEATURE_SETTINGS: Syntax = Syntax::OneOf(&[
     Syntax::Keywords(&["normal"]),
-    Syntax::Map(
-        &Syntax::Repeat {
-            item: &FEATURE_ENTRY,
-            sep: Sep::Comma,
-            min: 1,
-            max: MAX_SETTINGS,
-        },
-        feature_settings,
-    ),
+    Syntax::Map(&FEATURE_LIST, feature_settings),
 ]);
 
 static VARIATION_ENTRY: Syntax = Syntax::Seq(Sep::Space, &[TAG, ANY_NUMBER]);
+static VARIATION_LIST: Syntax = comma_repeat(&VARIATION_ENTRY, MAX_SETTINGS);
 static VARIATION_SETTINGS: Syntax = Syntax::OneOf(&[
     Syntax::Keywords(&["normal"]),
-    Syntax::Map(
-        &Syntax::Repeat {
-            item: &VARIATION_ENTRY,
-            sep: Sep::Comma,
-            min: 1,
-            max: MAX_SETTINGS,
-        },
-        variation_settings,
-    ),
+    Syntax::Map(&VARIATION_LIST, variation_settings),
 ]);
 
 static LANGUAGE_OVERRIDE: Syntax = Syntax::OneOf(&[
@@ -102,12 +90,7 @@ static FONT_WIDTH: Syntax = Syntax::Map(
 );
 
 static VARIANT_ALTERNATES: Syntax = Syntax::Custom(variant_alternates);
-static ALTERNATE_IDENTS: Syntax = Syntax::Repeat {
-    item: &CUSTOM_IDENT,
-    sep: Sep::Comma,
-    min: 1,
-    max: MAX_SETTINGS,
-};
+static ALTERNATE_IDENTS: Syntax = comma_repeat(&CUSTOM_IDENT, MAX_SETTINGS);
 
 static EAST_ASIAN: Syntax = Syntax::Custom(east_asian);
 static LIGATURES: Syntax = Syntax::Custom(ligatures);
@@ -171,38 +154,28 @@ const ALTERNATE_NAMES: [&str; 7] = [
     "annotation",
 ];
 
-macro_rules! row {
-    ($id:ident, $initial:literal, $syntax:expr) => {
-        ExtRow {
-            id: PropertyId::$id,
-            initial: $initial,
-            syntax: $syntax,
-        }
-    };
-}
-
-pub static ROWS: &[ExtRow] = &[
-    row!(FontFeatureSettings, "normal", &FEATURE_SETTINGS),
-    row!(FontKerning, "auto", &KERNING),
-    row!(FontLanguageOverride, "normal", &LANGUAGE_OVERRIDE),
-    row!(FontOpticalSizing, "auto", &AUTO_NONE),
-    row!(FontPalette, "normal", &FONT_PALETTE),
-    row!(FontSizeAdjust, "none", &FONT_SIZE_ADJUST),
-    row!(FontSynthesisPosition, "auto", &AUTO_NONE),
-    row!(FontSynthesisSmallCaps, "auto", &AUTO_NONE),
-    row!(FontSynthesisStyle, "auto", &SYNTHESIS_STYLE),
-    row!(FontSynthesisWeight, "auto", &AUTO_NONE),
-    row!(FontVariantAlternates, "normal", &VARIANT_ALTERNATES),
-    row!(FontVariantCaps, "normal", &VARIANT_CAPS),
-    row!(FontVariantEastAsian, "normal", &EAST_ASIAN),
-    row!(FontVariantEmoji, "normal", &VARIANT_EMOJI),
-    row!(FontVariantLigatures, "normal", &LIGATURES),
-    row!(FontVariantNumeric, "normal", &NUMERIC),
-    row!(FontVariantPosition, "normal", &VARIANT_POSITION),
-    row!(FontVariationSettings, "normal", &VARIATION_SETTINGS),
-    row!(FontWidth, "100%", &FONT_WIDTH),
-    row!(MathStyle, "normal", &MATH_STYLE),
-];
+pub static ROWS: &[ExtRow] = rows! {
+    FontFeatureSettings => "normal", FEATURE_SETTINGS;
+    FontKerning => "auto", KERNING;
+    FontLanguageOverride => "normal", LANGUAGE_OVERRIDE;
+    FontOpticalSizing => "auto", AUTO_NONE;
+    FontPalette => "normal", FONT_PALETTE;
+    FontSizeAdjust => "none", FONT_SIZE_ADJUST;
+    FontSynthesisPosition => "auto", AUTO_NONE;
+    FontSynthesisSmallCaps => "auto", AUTO_NONE;
+    FontSynthesisStyle => "auto", SYNTHESIS_STYLE;
+    FontSynthesisWeight => "auto", AUTO_NONE;
+    FontVariantAlternates => "normal", VARIANT_ALTERNATES;
+    FontVariantCaps => "normal", VARIANT_CAPS;
+    FontVariantEastAsian => "normal", EAST_ASIAN;
+    FontVariantEmoji => "normal", VARIANT_EMOJI;
+    FontVariantLigatures => "normal", LIGATURES;
+    FontVariantNumeric => "normal", NUMERIC;
+    FontVariantPosition => "normal", VARIANT_POSITION;
+    FontVariationSettings => "normal", VARIATION_SETTINGS;
+    FontWidth => "100%", FONT_WIDTH;
+    MathStyle => "normal", MATH_STYLE;
+};
 
 /// Keep a 4-character printable-ASCII font tag (FontTag::parse).
 fn font_tag(value: ExtValue) -> Option<ExtValue> {
@@ -307,10 +280,8 @@ fn font_palette(
         return None;
     }
     let ident = unescape_css(component.text());
-    for keyword in ["normal", "light", "dark"] {
-        if crate::ascii::eq_ci(&ident, keyword) {
-            return Some(ExtValue::Keyword(keyword));
-        }
+    if let Some(keyword) = find_ci(&["normal", "light", "dark"], &ident) {
+        return Some(ExtValue::Keyword(keyword));
     }
     if ident.starts_with("--") {
         return Some(ExtValue::Ident(ident.into_owned().into_boxed_str()));
@@ -424,11 +395,7 @@ fn variant_alternates(
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
-    let first = input.peek()?;
-    if first.kind() == ComponentKind::Ident
-        && crate::ascii::eq_ci(&unescape_css(first.text()), "normal")
-    {
-        input.next_component()?;
+    if take_keyword(input, "normal") {
         return Some(ExtValue::Keyword("normal"));
     }
     let mut slots: [Option<ExtValue>; 7] = std::array::from_fn(|_| None);
@@ -474,17 +441,9 @@ fn variant_alternates(
     })
 }
 
-fn east_asian(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
-    parse_flag_set(&EAST_ASIAN_SPEC, input, pool, ctx)
-}
-
-fn ligatures(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
-    parse_flag_set(&LIGATURE_SPEC, input, pool, ctx)
-}
-
-fn numeric(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
-    parse_flag_set(&NUMERIC_SPEC, input, pool, ctx)
-}
+flag_parser!(east_asian, EAST_ASIAN_SPEC);
+flag_parser!(ligatures, LIGATURE_SPEC);
+flag_parser!(numeric, NUMERIC_SPEC);
 
 #[cfg(test)]
 mod tests {

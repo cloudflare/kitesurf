@@ -4,8 +4,8 @@
 
 //! Interface, overflow, overscroll and scrollbar longhands.
 
+use super::syntax::{comma_repeat, rows};
 use super::{ExtRow, ExtValue, Sep, Syntax};
-use crate::properties::PropertyId;
 
 const CURSOR_KEYWORDS: &[&str] = &[
     "none",
@@ -68,18 +68,7 @@ static CURSOR_HOTSPOT: Syntax =
 static CURSOR_IMAGE: Syntax = Syntax::Seq(Sep::Space, &[Syntax::Url, Syntax::Opt(&CURSOR_HOTSPOT)]);
 static CURSOR: Syntax = Syntax::OneOf(&[
     CURSOR_KIND,
-    Syntax::Seq(
-        Sep::Comma,
-        &[
-            Syntax::Repeat {
-                item: &CURSOR_IMAGE,
-                sep: Sep::Comma,
-                min: 1,
-                max: 64,
-            },
-            CURSOR_KIND,
-        ],
-    ),
+    Syntax::Seq(Sep::Comma, &[comma_repeat(&CURSOR_IMAGE, 64), CURSOR_KIND]),
 ]);
 
 static AUTO_OR_COLOR: Syntax = Syntax::OneOf(&[Syntax::Keywords(&["auto"]), Syntax::Color]);
@@ -194,84 +183,23 @@ fn require_stable(value: ExtValue) -> Option<ExtValue> {
     }
 }
 
-pub static ROWS: &[ExtRow] = &[
-    ExtRow {
-        id: PropertyId::AccentColor,
-        initial: "auto",
-        syntax: &AUTO_OR_COLOR,
-    },
-    ExtRow {
-        id: PropertyId::Appearance,
-        initial: "none",
-        syntax: &APPEARANCE,
-    },
-    ExtRow {
-        id: PropertyId::CaretColor,
-        initial: "auto",
-        syntax: &AUTO_OR_COLOR,
-    },
-    ExtRow {
-        id: PropertyId::Cursor,
-        initial: "auto",
-        syntax: &CURSOR,
-    },
-    ExtRow {
-        id: PropertyId::FieldSizing,
-        initial: "fixed",
-        syntax: &Syntax::Keywords(&["fixed", "content"]),
-    },
-    ExtRow {
-        id: PropertyId::ForcedColorAdjust,
-        initial: "auto",
-        syntax: &Syntax::Keywords(&["auto", "none"]),
-    },
-    ExtRow {
-        id: PropertyId::Interactivity,
-        initial: "auto",
-        syntax: &Syntax::Keywords(&["auto", "inert"]),
-    },
-    ExtRow {
-        id: PropertyId::OverflowClipMargin,
-        initial: "0px",
-        syntax: &OVERFLOW_CLIP_MARGIN,
-    },
-    ExtRow {
-        id: PropertyId::OverscrollBehaviorX,
-        initial: "auto",
-        syntax: &OVERSCROLL_BEHAVIOR,
-    },
-    ExtRow {
-        id: PropertyId::OverscrollBehaviorY,
-        initial: "auto",
-        syntax: &OVERSCROLL_BEHAVIOR,
-    },
-    ExtRow {
-        id: PropertyId::PointerEvents,
-        initial: "auto",
-        syntax: &POINTER_EVENTS,
-    },
-    ExtRow {
-        id: PropertyId::ScrollbarColor,
-        initial: "auto",
-        syntax: &SCROLLBAR_COLOR,
-    },
-    ExtRow {
-        id: PropertyId::ScrollbarGutter,
-        initial: "auto",
-        syntax: &SCROLLBAR_GUTTER,
-    },
-    ExtRow {
-        id: PropertyId::ScrollbarWidth,
-        initial: "auto",
-        syntax: &Syntax::Keywords(&["auto", "thin", "none"]),
-    },
-    ExtRow {
-        id: PropertyId::TouchAction,
-        initial: "auto",
-        syntax: &TOUCH_ACTION,
-    },
-];
-
+pub static ROWS: &[ExtRow] = rows! {
+    AccentColor => "auto", AUTO_OR_COLOR;
+    Appearance => "none", APPEARANCE;
+    CaretColor => "auto", AUTO_OR_COLOR;
+    Cursor => "auto", CURSOR;
+    FieldSizing => "fixed", Syntax::Keywords(&["fixed", "content"]);
+    ForcedColorAdjust => "auto", Syntax::Keywords(&["auto", "none"]);
+    Interactivity => "auto", Syntax::Keywords(&["auto", "inert"]);
+    OverflowClipMargin => "0px", OVERFLOW_CLIP_MARGIN;
+    OverscrollBehaviorX => "auto", OVERSCROLL_BEHAVIOR;
+    OverscrollBehaviorY => "auto", OVERSCROLL_BEHAVIOR;
+    PointerEvents => "auto", POINTER_EVENTS;
+    ScrollbarColor => "auto", SCROLLBAR_COLOR;
+    ScrollbarGutter => "auto", SCROLLBAR_GUTTER;
+    ScrollbarWidth => "auto", Syntax::Keywords(&["auto", "thin", "none"]);
+    TouchAction => "auto", TOUCH_ACTION;
+};
 #[cfg(test)]
 mod tests {
     use super::ROWS;

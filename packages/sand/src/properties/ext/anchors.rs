@@ -4,12 +4,13 @@
 
 //! Anchor positioning, corner shape and shape longhands.
 
-use super::syntax::{parse_flag_set, ComponentKind, ExtCtx, FlagOutput, FlagSpec, Input, Syntax};
-use super::value::{ExtValue, Sep};
+use super::syntax::{
+    clamp_unit, comma_repeat, find_ci, flag_parser, next_ident, parse_comma_list, parse_flag_set,
+    rows, take_keyword, ExtCtx, FlagOutput, FlagSpec, Input, Syntax,
+};
+use super::value::ExtValue;
 use super::ExtRow;
 use crate::computed::StylePool;
-use crate::properties::PropertyId;
-use crate::syntax::tokenizer::unescape_css;
 
 /// Bound for the dashed-ident and fallback lists, matching the engine's list limits.
 const MAX_LIST_ITEMS: usize = 256;
@@ -25,38 +26,13 @@ fn only_dashed(value: ExtValue) -> Option<ExtValue> {
     }
 }
 
-/// Read one identifier component, unescaped; None when the next token is not one.
-#[inline(never)]
-fn next_ident(input: &mut Input<'_>) -> Option<Box<str>> {
-    let component = input.next_component()?;
-    if component.kind() != ComponentKind::Ident {
-        return None;
-    }
-    Some(unescape_css(component.text()).into_owned().into_boxed_str())
-}
-
-/// First entry of a keyword table equal to `name`, ignoring ASCII case.
-fn find_ci(table: &[&'static str], name: &str) -> Option<&'static str> {
-    table.iter().copied().find(|e| crate::ascii::eq_ci(e, name))
-}
-
 static ANCHOR_NAME: Syntax = Syntax::OneOf(&[
     Syntax::Keywords(&["none"]),
-    Syntax::Repeat {
-        item: &DASHED,
-        sep: Sep::Comma,
-        min: 1,
-        max: MAX_LIST_ITEMS,
-    },
+    comma_repeat(&DASHED, MAX_LIST_ITEMS),
 ]);
 static ANCHOR_SCOPE: Syntax = Syntax::OneOf(&[
     Syntax::Keywords(&["all", "none"]),
-    Syntax::Repeat {
-        item: &DASHED,
-        sep: Sep::Comma,
-        min: 1,
-        max: MAX_LIST_ITEMS,
-    },
+    comma_repeat(&DASHED, MAX_LIST_ITEMS),
 ]);
 static POSITION_ANCHOR: Syntax =
     Syntax::OneOf(&[Syntax::Keywords(&["normal", "none", "auto"]), DASHED]);
@@ -91,7 +67,7 @@ static THRESHOLD_INPUT: Syntax = Syntax::OneOf(&[
         max: f32::MAX,
     },
 ]);
-static SHAPE_IMAGE_THRESHOLD: Syntax = Syntax::Map(&THRESHOLD_INPUT, threshold_number);
+static SHAPE_IMAGE_THRESHOLD: Syntax = Syntax::Map(&THRESHOLD_INPUT, clamp_unit);
 static SHAPE_MARGIN: Syntax = Syntax::LengthPct { min: 0.0 };
 
 /// `corner-*-shape` keywords, each computed to `superellipse(K)` (computed/corner_shape.rs).
@@ -109,16 +85,6 @@ fn corner_keyword(value: ExtValue) -> Option<ExtValue> {
         name: "superellipse",
         args: Box::new(k),
     })
-}
-
-/// `shape-image-threshold` computes to a number clamped to [0, 1] (specified/mod.rs Opacity).
-fn threshold_number(value: ExtValue) -> Option<ExtValue> {
-    let number = match value {
-        ExtValue::Number(number) => number,
-        ExtValue::Percent(percent) => percent / 100.0,
-        _ => return None,
-    };
-    Some(ExtValue::Number(number.clamp(0.0, 1.0)))
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -482,7 +448,9 @@ fn parse_ident_and_tactics(input: &mut Input<'_>) -> Option<ExtValue> {
 fn take_dashed(input: &mut Input<'_>) -> Option<ExtValue> {
     let mark = input.save();
     match next_ident(input) {
-        Some(ident) if ident.starts_with("--") => Some(ExtValue::Ident(ident)),
+        Some(ident) if ident.starts_with("--") => {
+            Some(ExtValue::Ident(ident.into_owned().into_boxed_str()))
+        }
         _ => {
             input.restore(mark);
             None
@@ -492,7 +460,11 @@ fn take_dashed(input: &mut Input<'_>) -> Option<ExtValue> {
 
 /// One `position-try-fallbacks` item: ident and tactic, else a <position-area>.
 #[inline(never)]
-fn parse_try_item(input: &mut Input<'_>) -> Option<ExtValue> {
+fn parse_try_item(
+    input: &mut Input<'_>,
+    _pool: &mut StylePool,
+    _ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
     let mark = input.save();
     if let Some(item) = parse_ident_and_tactics(input) {
         return Some(item);
@@ -505,32 +477,13 @@ fn parse_try_item(input: &mut Input<'_>) -> Option<ExtValue> {
 #[inline(never)]
 fn parse_try_fallbacks(
     input: &mut Input<'_>,
-    _pool: &mut StylePool,
-    _ctx: &ExtCtx<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
-    let mark = input.save();
-    if next_ident(input).is_some_and(|ident| crate::ascii::eq_ci(&ident, "none")) {
+    if take_keyword(input, "none") {
         return Some(ExtValue::Keyword("none"));
     }
-    input.restore(mark);
-    let mut items = Vec::new();
-    loop {
-        if items.len() >= MAX_LIST_ITEMS {
-            return None;
-        }
-        items.push(parse_try_item(input)?);
-        let comma = input.save();
-        if input.peek().map(|c| c.kind()) != Some(ComponentKind::Delim(',')) {
-            input.restore(comma);
-            break;
-        }
-        input.next_component()?;
-        input.peek()?;
-    }
-    Some(ExtValue::List {
-        sep: Sep::Comma,
-        items: items.into_boxed_slice(),
-    })
+    parse_comma_list(parse_try_item, MAX_LIST_ITEMS, false, input, pool, ctx)
 }
 
 /// `position-visibility` flags in Stylo's declared order (values/specified/position.rs).
@@ -540,22 +493,8 @@ static VISIBILITY_SPEC: FlagSpec = FlagSpec::new(
 )
 .singles(&["always"]);
 
-/// `always`, or flags in declared order (values/specified/position.rs PositionVisibility).
-#[inline(never)]
-fn parse_position_visibility(
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-) -> Option<ExtValue> {
-    parse_flag_set(&VISIBILITY_SPEC, input, pool, ctx)
-}
-
-/// This family's row table, one row per line.
-macro_rules! rows {
-    ($($id:ident => $initial:literal, $syntax:ident;)*) => {
-        &[$(ExtRow { id: PropertyId::$id, initial: $initial, syntax: &$syntax },)*]
-    };
-}
+// `always`, or flags in declared order (values/specified/position.rs PositionVisibility).
+flag_parser!(parse_position_visibility, VISIBILITY_SPEC);
 
 /// This family's rows. The logical border-radius and corner-shape rows are left out.
 pub static ROWS: &[ExtRow] = rows! {

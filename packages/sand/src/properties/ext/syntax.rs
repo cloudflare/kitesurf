@@ -23,6 +23,32 @@ use crate::values::calc::{
 
 use super::value::{ExtValue, Sep};
 
+/// Row table macro: one row per line, shared by every family.
+macro_rules! rows {
+    ($($id:ident => $initial:literal, $syntax:expr;)*) => {
+        &[$($crate::properties::ext::ExtRow {
+            id: $crate::properties::PropertyId::$id,
+            initial: $initial,
+            syntax: &$syntax,
+        },)*]
+    };
+}
+pub(super) use rows;
+
+/// Flag-set parser macro: one wrapper per flag spec.
+macro_rules! flag_parser {
+    ($name:ident, $spec:ident) => {
+        fn $name(
+            input: &mut Input<'_>,
+            pool: &mut StylePool,
+            ctx: &ExtCtx<'_>,
+        ) -> Option<ExtValue> {
+            parse_flag_set(&$spec, input, pool, ctx)
+        }
+    };
+}
+pub(super) use flag_parser;
+
 /// Evaluation context shared by every syntax node.
 pub struct ExtCtx<'a> {
     pub eval: &'a EvalContext,
@@ -78,6 +104,8 @@ pub enum Syntax {
         min: usize,
         max: usize,
     },
+    Pair(&'static Syntax),
+    PairDedup(&'static Syntax),
     Func(&'static str, &'static Syntax),
     Map(&'static Syntax, fn(ExtValue) -> Option<ExtValue>),
     Custom(fn(&mut Input<'_>, &mut StylePool, &ExtCtx<'_>) -> Option<ExtValue>),
@@ -512,7 +540,7 @@ fn next_of<'a>(input: &mut Input<'a>, kinds: &[ComponentKind]) -> Option<Compone
     kinds.contains(&component.kind()).then_some(component)
 }
 
-fn next_ident<'a>(input: &mut Input<'a>) -> Option<Cow<'a, str>> {
+pub(super) fn next_ident<'a>(input: &mut Input<'a>) -> Option<Cow<'a, str>> {
     let component = next_of(input, &[ComponentKind::Ident])?;
     Some(unescape_css(component.text()))
 }
@@ -1028,6 +1056,8 @@ fn parse_node<'a>(
             min,
             max,
         } => parse_repeat(item, *sep, (*min, *max), input, pool, ctx, depth),
+        Syntax::Pair(item) => parse_pair(item, false, input, pool, ctx, depth),
+        Syntax::PairDedup(item) => parse_pair(item, true, input, pool, ctx, depth),
         Syntax::Func(name, args) => parse_func(name, args, input, pool, ctx, depth),
         Syntax::Map(inner, rewrite) => {
             let mark = input.save();
@@ -1063,6 +1093,350 @@ pub fn parse_part(
     ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
     parse_node(syntax, input, pool, ctx, 0)?
+}
+
+/// Signature of one custom syntax parser.
+pub(super) type Parser = fn(&mut Input<'_>, &mut StylePool, &ExtCtx<'_>) -> Option<ExtValue>;
+
+/// Parse one syntax node, leaving the cursor untouched when it does not match.
+pub(super) fn try_part(
+    syntax: &'static Syntax,
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
+    let mark = input.save();
+    match parse_part(syntax, input, pool, ctx) {
+        Some(value) => Some(value),
+        None => {
+            input.restore(mark);
+            None
+        }
+    }
+}
+
+/// Parse one syntax node and keep its keyword name.
+pub(super) fn keyword_part(
+    syntax: &'static Syntax,
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<&'static str> {
+    match try_part(syntax, input, pool, ctx)? {
+        ExtValue::Keyword(word) => Some(word),
+        _ => None,
+    }
+}
+
+/// Parse one <length-percentage> as a computed length percentage.
+pub(super) fn length_pct_part(
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<LengthPct> {
+    match try_part(&super::LENGTH_PCT, input, pool, ctx)? {
+        ExtValue::LengthPct(value) => Some(value),
+        _ => None,
+    }
+}
+
+/// Consume the next identifier when it equals `word`, ignoring case.
+pub(super) fn take_keyword(input: &mut Input<'_>, word: &str) -> bool {
+    let mark = input.save();
+    match next_ident(input) {
+        Some(ident) if crate::ascii::eq_ci(&ident, word) => true,
+        _ => {
+            input.restore(mark);
+            false
+        }
+    }
+}
+
+/// First entry of a keyword table equal to `name`, ignoring ASCII case.
+pub(super) fn find_ci(table: &[&'static str], name: &str) -> Option<&'static str> {
+    table
+        .iter()
+        .copied()
+        .find(|entry| crate::ascii::eq_ci(entry, name))
+}
+
+/// Clamp a <number> or <percentage> to the [0, 1] range.
+pub(super) fn clamp_unit(value: ExtValue) -> Option<ExtValue> {
+    let number = match value {
+        ExtValue::Number(number) => number,
+        ExtValue::Percent(percent) => percent / 100.0,
+        _ => return None,
+    };
+    Some(ExtValue::Number(number.clamp(0.0, 1.0)))
+}
+
+/// Two items collapsed to one when the second equals the first.
+pub(super) fn pair_dedup(first: ExtValue, second: Option<ExtValue>) -> ExtValue {
+    match second {
+        Some(second) if second != first => super::space_list(vec![first, second]),
+        _ => first,
+    }
+}
+
+/// Comma-separated list of one to `max` items.
+pub(super) const fn comma_repeat(item: &'static Syntax, max: usize) -> Syntax {
+    Syntax::Repeat {
+        item,
+        sep: Sep::Comma,
+        min: 1,
+        max,
+    }
+}
+
+/// Space-separated list of one to `max` items.
+pub(super) const fn space_repeat(item: &'static Syntax, max: usize) -> Syntax {
+    Syntax::Repeat {
+        item,
+        sep: Sep::Space,
+        min: 1,
+        max,
+    }
+}
+
+fn comma_follows(input: &mut Input<'_>) -> bool {
+    if input.peek().map(|c| c.kind()) != Some(ComponentKind::Delim(',')) {
+        return false;
+    }
+    input.next_component().is_some()
+}
+
+/// Comma-separated list of one to `max` items, optionally collapsing one item.
+#[inline(never)]
+pub(super) fn parse_comma_list(
+    item: Parser,
+    max: usize,
+    collapse: bool,
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<ExtValue> {
+    let mut items = Vec::new();
+    loop {
+        if items.len() >= max {
+            return None;
+        }
+        items.push(item(input, pool, ctx)?);
+        if !comma_follows(input) {
+            break;
+        }
+    }
+    if collapse && items.len() == 1 {
+        return items.pop();
+    }
+    Some(ExtValue::List {
+        sep: Sep::Comma,
+        items: items.into_boxed_slice(),
+    })
+}
+
+/// One side of a <position>: left and top are start, right and bottom end.
+#[derive(Clone, Copy)]
+pub(super) enum Side {
+    Start,
+    End,
+}
+
+/// One component of a <position> or <transform-origin>.
+#[derive(Clone, Copy)]
+pub(super) enum PosPart {
+    Center,
+    Length(LengthPct),
+    Side(Side, Option<LengthPct>),
+}
+
+static POS_CENTER: Syntax = Syntax::Keywords(&["center"]);
+static POS_X_SIDE: Syntax = Syntax::Keywords(&["left", "right"]);
+static POS_Y_SIDE: Syntax = Syntax::Keywords(&["top", "bottom"]);
+
+fn side_of(keyword: &str) -> Side {
+    if keyword == "left" || keyword == "top" {
+        Side::Start
+    } else {
+        Side::End
+    }
+}
+
+/// The side keyword syntax of one axis.
+fn side_syntax(horizontal: bool) -> &'static Syntax {
+    if horizontal {
+        &POS_X_SIDE
+    } else {
+        &POS_Y_SIDE
+    }
+}
+
+/// One side keyword with an optional offset when `allow_offset` is set.
+pub(super) fn parse_side(
+    horizontal: bool,
+    allow_offset: bool,
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<PosPart> {
+    let word = keyword_part(side_syntax(horizontal), input, pool, ctx)?;
+    let offset = if allow_offset {
+        length_pct_part(input, pool, ctx)
+    } else {
+        None
+    };
+    Some(PosPart::Side(side_of(word), offset))
+}
+
+/// One position or origin component; `allow_offset` reads a side offset.
+#[inline(never)]
+pub(super) fn parse_pos_part(
+    horizontal: bool,
+    allow_offset: bool,
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<PosPart> {
+    if keyword_part(&POS_CENTER, input, pool, ctx).is_some() {
+        return Some(PosPart::Center);
+    }
+    if let Some(value) = length_pct_part(input, pool, ctx) {
+        return Some(PosPart::Length(value));
+    }
+    parse_side(horizontal, allow_offset, input, pool, ctx)
+}
+
+#[inline(never)]
+fn center_first(
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> (PosPart, PosPart) {
+    if let Some(y) = parse_pos_part(false, true, input, pool, ctx) {
+        return (PosPart::Center, y);
+    }
+    let x = parse_pos_part(true, true, input, pool, ctx).unwrap_or(PosPart::Center);
+    (x, PosPart::Center)
+}
+
+#[inline(never)]
+fn side_first(
+    side: Side,
+    offset: Option<LengthPct>,
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> (PosPart, PosPart) {
+    if keyword_part(&POS_CENTER, input, pool, ctx).is_some() {
+        return (PosPart::Side(side, offset), PosPart::Center);
+    }
+    if let Some(y_word) = keyword_part(&POS_Y_SIDE, input, pool, ctx) {
+        let y_offset = length_pct_part(input, pool, ctx);
+        let y = PosPart::Side(side_of(y_word), y_offset);
+        return (PosPart::Side(side, offset), y);
+    }
+    let y = offset.map_or(PosPart::Center, PosPart::Length);
+    (PosPart::Side(side, None), y)
+}
+
+#[inline(never)]
+fn length_first(
+    value: LengthPct,
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> (PosPart, PosPart) {
+    if let Some(y_word) = keyword_part(&POS_Y_SIDE, input, pool, ctx) {
+        let y = PosPart::Side(side_of(y_word), None);
+        return (PosPart::Length(value), y);
+    }
+    if let Some(y_value) = length_pct_part(input, pool, ctx) {
+        return (PosPart::Length(value), PosPart::Length(y_value));
+    }
+    let _ = keyword_part(&POS_CENTER, input, pool, ctx);
+    (PosPart::Length(value), PosPart::Center)
+}
+
+#[inline(never)]
+fn y_keyword_first(
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<(PosPart, PosPart)> {
+    let y_word = keyword_part(&POS_Y_SIDE, input, pool, ctx)?;
+    let mark = input.save();
+    if let Some((y_offset, x)) = x_after_y_keyword(input, pool, ctx) {
+        return Some((x, PosPart::Side(side_of(y_word), y_offset)));
+    }
+    input.restore(mark);
+    Some((PosPart::Center, PosPart::Side(side_of(y_word), None)))
+}
+
+#[inline(never)]
+fn x_after_y_keyword(
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<(Option<LengthPct>, PosPart)> {
+    let y_offset = length_pct_part(input, pool, ctx);
+    if let Some(x_word) = keyword_part(&POS_X_SIDE, input, pool, ctx) {
+        let x_offset = length_pct_part(input, pool, ctx);
+        let x = PosPart::Side(side_of(x_word), x_offset);
+        return Some((y_offset, x));
+    }
+    keyword_part(&POS_CENTER, input, pool, ctx)?;
+    Some((y_offset, PosPart::Center))
+}
+
+fn has_offset(part: PosPart) -> bool {
+    matches!(part, PosPart::Side(_, Some(_)))
+}
+
+/// Two-component <position>, rejecting a lone side offset (three-value part).
+#[inline(never)]
+pub(super) fn parse_pos_pair(
+    input: &mut Input<'_>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+) -> Option<(PosPart, PosPart)> {
+    let (x, y) = match parse_pos_part(true, true, input, pool, ctx) {
+        Some(PosPart::Center) => center_first(input, pool, ctx),
+        Some(PosPart::Side(side, offset)) => side_first(side, offset, input, pool, ctx),
+        Some(PosPart::Length(value)) => length_first(value, input, pool, ctx),
+        None => y_keyword_first(input, pool, ctx)?,
+    };
+    if has_offset(x) != has_offset(y) {
+        return None;
+    }
+    Some((x, y))
+}
+
+#[inline(never)]
+fn parse_pair<'a>(
+    item: &'static Syntax,
+    dedup: bool,
+    input: &mut Input<'a>,
+    pool: &mut StylePool,
+    ctx: &ExtCtx<'_>,
+    depth: u16,
+) -> Option<Option<ExtValue>> {
+    let first = parse_node(item, input, pool, ctx, depth + 1)??;
+    let mark = input.save();
+    let second = match parse_node(item, input, pool, ctx, depth + 1) {
+        Some(Some(value)) if input.save() != mark => Some(value),
+        _ => {
+            input.restore(mark);
+            None
+        }
+    };
+    let value = if dedup {
+        pair_dedup(first, second)
+    } else {
+        match second {
+            Some(second) => super::space_list(vec![first, second]),
+            None => first,
+        }
+    };
+    Some(Some(value))
 }
 
 fn unclosed_stack(tokens: &[Token]) -> Vec<u8> {

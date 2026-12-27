@@ -6,39 +6,18 @@
 //! Grammars and computed text follow Stylo's servo build: longhands.toml plus
 //! values/specified, values/computed and values/generics.
 
-use super::syntax::{ComponentKind, Input};
-use super::{parse_part, space_list, ExtCtx, ExtRow, ExtValue, Sep, Syntax, LENGTH_PCT};
+use super::syntax::{
+    comma_repeat, flag_parser, keyword_part, pair_dedup, parse_comma_list, parse_flag_set,
+    parse_part, parse_pos_pair, parse_pos_part, rows, try_part, ExtCtx, FlagOutput, FlagSpec,
+    Input, PosPart, Side, Syntax,
+};
+use super::{space_list, ExtRow, ExtValue};
 use crate::computed::types::LengthPct;
 use crate::computed::StylePool;
-use crate::properties::PropertyId;
-use crate::syntax::tokenizer::unescape_css;
 use crate::values::calc::CalcNode;
 
 /// Maximum comma-separated layers in one list value.
 const MAX_LAYERS: usize = 64;
-
-/// Comma-separated list of one to MAX_LAYERS items.
-const fn layers(item: &'static Syntax) -> Syntax {
-    Syntax::Repeat {
-        item,
-        sep: Sep::Comma,
-        min: 1,
-        max: MAX_LAYERS,
-    }
-}
-
-/// One row of this family's table.
-const fn row(id: PropertyId, initial: &'static str, syntax: &'static Syntax) -> ExtRow {
-    ExtRow {
-        id,
-        initial,
-        syntax,
-    }
-}
-
-static CENTER: Syntax = Syntax::Keywords(&["center"]);
-static X_SIDE: Syntax = Syntax::Keywords(&["left", "right"]);
-static Y_SIDE: Syntax = Syntax::Keywords(&["top", "bottom"]);
 
 static POSITION_X: Syntax = Syntax::Custom(position_x);
 static POSITION_Y: Syntax = Syntax::Custom(position_y);
@@ -61,11 +40,11 @@ static REPEAT_FIRST: Syntax = Syntax::Keywords(&[
 static REPEAT: Syntax = Syntax::Custom(background_repeat);
 
 static BOX_KEYWORD: Syntax = Syntax::Keywords(&["border-box", "padding-box", "content-box"]);
-static BOX_LIST: Syntax = layers(&BOX_KEYWORD);
+static BOX_LIST: Syntax = comma_repeat(&BOX_KEYWORD, MAX_LAYERS);
 
 static CLIP_KEYWORD: Syntax =
     Syntax::Keywords(&["border-box", "padding-box", "content-box", "text"]);
-static BACKGROUND_CLIP: Syntax = layers(&CLIP_KEYWORD);
+static BACKGROUND_CLIP: Syntax = comma_repeat(&CLIP_KEYWORD, MAX_LAYERS);
 
 static BLEND_KEYWORD: Syntax = Syntax::Keywords(&[
     "normal",
@@ -86,19 +65,20 @@ static BLEND_KEYWORD: Syntax = Syntax::Keywords(&[
     "luminosity",
     "plus-lighter",
 ]);
-static BACKGROUND_BLEND_MODE: Syntax = layers(&BLEND_KEYWORD);
+static BACKGROUND_BLEND_MODE: Syntax = comma_repeat(&BLEND_KEYWORD, MAX_LAYERS);
 
 static ATTACHMENT_KEYWORD: Syntax = Syntax::Keywords(&["scroll", "fixed", "local"]);
-static BACKGROUND_ATTACHMENT: Syntax = layers(&ATTACHMENT_KEYWORD);
+static BACKGROUND_ATTACHMENT: Syntax = comma_repeat(&ATTACHMENT_KEYWORD, MAX_LAYERS);
 
-static MASK_IMAGE: Syntax = layers(&Syntax::Image);
-static MASK_MODE: Syntax = layers(&Syntax::Keywords(&["match-source", "alpha", "luminance"]));
-static MASK_COMPOSITE: Syntax = layers(&Syntax::Keywords(&[
-    "add",
-    "subtract",
-    "intersect",
-    "exclude",
-]));
+static MASK_IMAGE: Syntax = comma_repeat(&Syntax::Image, MAX_LAYERS);
+static MASK_MODE: Syntax = comma_repeat(
+    &Syntax::Keywords(&["match-source", "alpha", "luminance"]),
+    MAX_LAYERS,
+);
+static MASK_COMPOSITE: Syntax = comma_repeat(
+    &Syntax::Keywords(&["add", "subtract", "intersect", "exclude"]),
+    MAX_LAYERS,
+);
 static MASK_TYPE: Syntax = Syntax::Keywords(&["luminance", "alpha"]);
 
 static FILL: Syntax = Syntax::Keywords(&["fill"]);
@@ -129,138 +109,46 @@ static BORDER_IMAGE_WIDTH: Syntax = Syntax::Custom(border_image_width);
 static BORDER_IMAGE_OUTSET: Syntax = Syntax::Custom(border_image_outset);
 static BORDER_IMAGE_REPEAT_KEYWORD: Syntax =
     Syntax::Keywords(&["stretch", "repeat", "round", "space"]);
-static BORDER_IMAGE_REPEAT: Syntax = Syntax::Custom(border_image_repeat);
+static BORDER_IMAGE_REPEAT: Syntax = Syntax::PairDedup(&BORDER_IMAGE_REPEAT_KEYWORD);
 static BORDER_IMAGE_SOURCE: Syntax = Syntax::Image;
 
 static BOX_DECORATION_BREAK: Syntax = Syntax::Keywords(&["slice", "clone"]);
+static OBJECT_FIT_SPEC: FlagSpec = FlagSpec::new(
+    &["fill", "none", "contain", "cover", "scale-down"],
+    FlagOutput::Bits(object_fit_value),
+)
+.groups(&[0b01111, 0b10011]);
 static OBJECT_FIT: Syntax = Syntax::Custom(object_fit);
+flag_parser!(object_fit, OBJECT_FIT_SPEC);
 
-pub static ROWS: &[ExtRow] = &[
-    row(
-        PropertyId::BackgroundAttachment,
-        "scroll",
-        &BACKGROUND_ATTACHMENT,
-    ),
-    row(
-        PropertyId::BackgroundBlendMode,
-        "normal",
-        &BACKGROUND_BLEND_MODE,
-    ),
-    row(PropertyId::BackgroundClip, "border-box", &BACKGROUND_CLIP),
-    row(PropertyId::BackgroundOrigin, "padding-box", &BOX_LIST),
-    row(PropertyId::BackgroundPositionX, "0%", &POSITION_X),
-    row(PropertyId::BackgroundPositionY, "0%", &POSITION_Y),
-    row(PropertyId::BackgroundRepeat, "repeat", &REPEAT),
-    row(PropertyId::BackgroundSize, "auto", &SIZE),
-    row(PropertyId::BorderImageOutset, "0", &BORDER_IMAGE_OUTSET),
-    row(
-        PropertyId::BorderImageRepeat,
-        "stretch",
-        &BORDER_IMAGE_REPEAT,
-    ),
-    row(PropertyId::BorderImageSlice, "100%", &BORDER_IMAGE_SLICE),
-    row(PropertyId::BorderImageSource, "none", &BORDER_IMAGE_SOURCE),
-    row(PropertyId::BorderImageWidth, "1", &BORDER_IMAGE_WIDTH),
-    row(
-        PropertyId::BoxDecorationBreak,
-        "slice",
-        &BOX_DECORATION_BREAK,
-    ),
-    row(PropertyId::MaskClip, "border-box", &BOX_LIST),
-    row(PropertyId::MaskComposite, "add", &MASK_COMPOSITE),
-    row(PropertyId::MaskImage, "none", &MASK_IMAGE),
-    row(PropertyId::MaskMode, "match-source", &MASK_MODE),
-    row(PropertyId::MaskOrigin, "border-box", &BOX_LIST),
-    row(PropertyId::MaskPositionX, "0%", &POSITION_X),
-    row(PropertyId::MaskPositionY, "0%", &POSITION_Y),
-    row(PropertyId::MaskRepeat, "repeat", &REPEAT),
-    row(PropertyId::MaskSize, "auto", &SIZE),
-    row(PropertyId::MaskType, "luminance", &MASK_TYPE),
-    row(PropertyId::ObjectFit, "fill", &OBJECT_FIT),
-    row(PropertyId::ObjectPosition, "50% 50%", &OBJECT_POSITION),
-];
-
-fn try_part(
-    syntax: &'static Syntax,
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-) -> Option<ExtValue> {
-    let mark = input.save();
-    match parse_part(syntax, input, pool, ctx) {
-        Some(value) => Some(value),
-        None => {
-            input.restore(mark);
-            None
-        }
-    }
-}
-
-fn keyword_part(
-    syntax: &'static Syntax,
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-) -> Option<&'static str> {
-    match try_part(syntax, input, pool, ctx)? {
-        ExtValue::Keyword(word) => Some(word),
-        _ => None,
-    }
-}
-
-fn length_pct_part(
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-) -> Option<LengthPct> {
-    match try_part(&LENGTH_PCT, input, pool, ctx)? {
-        ExtValue::LengthPct(value) => Some(value),
-        _ => None,
-    }
-}
-
-/// Two keywords, collapsed to one when equal.
-fn keyword_pair(first: &'static str, second: &'static str) -> ExtValue {
-    if first == second {
-        return ExtValue::Keyword(first);
-    }
-    space_list(vec![ExtValue::Keyword(first), ExtValue::Keyword(second)])
-}
-
-fn comma_follows(input: &mut Input<'_>) -> bool {
-    if input.peek().map(|c| c.kind()) != Some(ComponentKind::Delim(',')) {
-        return false;
-    }
-    input.next_component().is_some()
-}
-
-enum PositionPart {
-    Center,
-    Length(LengthPct),
-    Side(&'static str, Option<LengthPct>),
-}
-
-fn is_start(word: &str) -> bool {
-    matches!(word, "left" | "top")
-}
-
-fn position_part(
-    side: &'static Syntax,
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-) -> Option<PositionPart> {
-    if keyword_part(&CENTER, input, pool, ctx).is_some() {
-        return Some(PositionPart::Center);
-    }
-    if let Some(value) = length_pct_part(input, pool, ctx) {
-        return Some(PositionPart::Length(value));
-    }
-    let word = keyword_part(side, input, pool, ctx)?;
-    let offset = length_pct_part(input, pool, ctx);
-    Some(PositionPart::Side(word, offset))
-}
-
+pub static ROWS: &[ExtRow] = rows! {
+    BackgroundAttachment => "scroll", BACKGROUND_ATTACHMENT;
+    BackgroundBlendMode => "normal", BACKGROUND_BLEND_MODE;
+    BackgroundClip => "border-box", BACKGROUND_CLIP;
+    BackgroundOrigin => "padding-box", BOX_LIST;
+    BackgroundPositionX => "0%", POSITION_X;
+    BackgroundPositionY => "0%", POSITION_Y;
+    BackgroundRepeat => "repeat", REPEAT;
+    BackgroundSize => "auto", SIZE;
+    BorderImageOutset => "0", BORDER_IMAGE_OUTSET;
+    BorderImageRepeat => "stretch", BORDER_IMAGE_REPEAT;
+    BorderImageSlice => "100%", BORDER_IMAGE_SLICE;
+    BorderImageSource => "none", BORDER_IMAGE_SOURCE;
+    BorderImageWidth => "1", BORDER_IMAGE_WIDTH;
+    BoxDecorationBreak => "slice", BOX_DECORATION_BREAK;
+    MaskClip => "border-box", BOX_LIST;
+    MaskComposite => "add", MASK_COMPOSITE;
+    MaskImage => "none", MASK_IMAGE;
+    MaskMode => "match-source", MASK_MODE;
+    MaskOrigin => "border-box", BOX_LIST;
+    MaskPositionX => "0%", POSITION_X;
+    MaskPositionY => "0%", POSITION_Y;
+    MaskRepeat => "repeat", REPEAT;
+    MaskSize => "auto", SIZE;
+    MaskType => "luminance", MASK_TYPE;
+    ObjectFit => "fill", OBJECT_FIT;
+    ObjectPosition => "50% 50%", OBJECT_POSITION;
+};
 #[inline(never)]
 fn hundred_percent_minus(offset: LengthPct, pool: &mut StylePool) -> LengthPct {
     match offset {
@@ -290,48 +178,15 @@ fn hundred_percent_minus(offset: LengthPct, pool: &mut StylePool) -> LengthPct {
     }
 }
 
-fn position_value(part: PositionPart, pool: &mut StylePool) -> LengthPct {
+fn position_value(part: PosPart, pool: &mut StylePool) -> LengthPct {
     match part {
-        PositionPart::Center => LengthPct::Pct(50.0),
-        PositionPart::Length(value) => value,
-        PositionPart::Side(word, None) => {
-            let pct = if is_start(word) { 0.0 } else { 100.0 };
-            LengthPct::Pct(pct)
-        }
-        PositionPart::Side(word, Some(offset)) if is_start(word) => offset,
-        PositionPart::Side(_, Some(offset)) => hundred_percent_minus(offset, pool),
+        PosPart::Center => LengthPct::Pct(50.0),
+        PosPart::Length(value) => value,
+        PosPart::Side(Side::Start, None) => LengthPct::Pct(0.0),
+        PosPart::Side(Side::End, None) => LengthPct::Pct(100.0),
+        PosPart::Side(Side::Start, Some(offset)) => offset,
+        PosPart::Side(Side::End, Some(offset)) => hundred_percent_minus(offset, pool),
     }
-}
-
-/// Signature of one custom syntax parser.
-type Parser = fn(&mut Input<'_>, &mut StylePool, &ExtCtx<'_>) -> Option<ExtValue>;
-
-/// Comma-separated item list, optionally collapsing a single item.
-#[inline(never)]
-fn comma_items(
-    item: Parser,
-    collapse: bool,
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-) -> Option<ExtValue> {
-    let mut items = Vec::new();
-    loop {
-        if items.len() >= MAX_LAYERS {
-            return None;
-        }
-        items.push(item(input, pool, ctx)?);
-        if !comma_follows(input) {
-            break;
-        }
-    }
-    if collapse && items.len() == 1 {
-        return items.pop();
-    }
-    Some(ExtValue::List {
-        sep: Sep::Comma,
-        items: items.into_boxed_slice(),
-    })
 }
 
 fn position_x_item(
@@ -339,7 +194,7 @@ fn position_x_item(
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
-    let part = position_part(&X_SIDE, input, pool, ctx)?;
+    let part = parse_pos_part(true, true, input, pool, ctx)?;
     Some(ExtValue::LengthPct(position_value(part, pool)))
 }
 
@@ -348,16 +203,16 @@ fn position_y_item(
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
-    let part = position_part(&Y_SIDE, input, pool, ctx)?;
+    let part = parse_pos_part(false, true, input, pool, ctx)?;
     Some(ExtValue::LengthPct(position_value(part, pool)))
 }
 
 fn position_x(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
-    comma_items(position_x_item, false, input, pool, ctx)
+    parse_comma_list(position_x_item, MAX_LAYERS, false, input, pool, ctx)
 }
 
 fn position_y(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
-    comma_items(position_y_item, false, input, pool, ctx)
+    parse_comma_list(position_y_item, MAX_LAYERS, false, input, pool, ctx)
 }
 
 fn object_position(
@@ -365,118 +220,13 @@ fn object_position(
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
-    let (x, y) = position_pair(input, pool, ctx)?;
+    let (x, y) = parse_pos_pair(input, pool, ctx)?;
+    let x = position_value(x, pool);
+    let y = position_value(y, pool);
     Some(space_list(vec![
         ExtValue::LengthPct(x),
         ExtValue::LengthPct(y),
     ]))
-}
-
-fn component_count(part: &PositionPart) -> usize {
-    match part {
-        PositionPart::Side(_, Some(_)) => 2,
-        _ => 1,
-    }
-}
-
-#[inline(never)]
-fn position_pair(
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-) -> Option<(LengthPct, LengthPct)> {
-    let (x, y) = match position_part(&X_SIDE, input, pool, ctx) {
-        Some(PositionPart::Center) => center_first(input, pool, ctx),
-        Some(PositionPart::Side(word, offset)) => side_first(word, offset, input, pool, ctx),
-        Some(PositionPart::Length(value)) => length_first(value, input, pool, ctx),
-        None => y_keyword_first(input, pool, ctx)?,
-    };
-    if component_count(&x) != component_count(&y) {
-        return None;
-    }
-    Some((position_value(x, pool), position_value(y, pool)))
-}
-
-#[inline(never)]
-fn center_first(
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-) -> (PositionPart, PositionPart) {
-    if let Some(y) = position_part(&Y_SIDE, input, pool, ctx) {
-        return (PositionPart::Center, y);
-    }
-    let x = position_part(&X_SIDE, input, pool, ctx).unwrap_or(PositionPart::Center);
-    (x, PositionPart::Center)
-}
-
-#[inline(never)]
-fn side_first(
-    word: &'static str,
-    offset: Option<LengthPct>,
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-) -> (PositionPart, PositionPart) {
-    if keyword_part(&CENTER, input, pool, ctx).is_some() {
-        return (PositionPart::Side(word, offset), PositionPart::Center);
-    }
-    if let Some(y_word) = keyword_part(&Y_SIDE, input, pool, ctx) {
-        let y_offset = length_pct_part(input, pool, ctx);
-        let y = PositionPart::Side(y_word, y_offset);
-        return (PositionPart::Side(word, offset), y);
-    }
-    let y = offset.map_or(PositionPart::Center, PositionPart::Length);
-    (PositionPart::Side(word, None), y)
-}
-
-#[inline(never)]
-fn length_first(
-    value: LengthPct,
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-) -> (PositionPart, PositionPart) {
-    if let Some(y_word) = keyword_part(&Y_SIDE, input, pool, ctx) {
-        let y = PositionPart::Side(y_word, None);
-        return (PositionPart::Length(value), y);
-    }
-    if let Some(y_value) = length_pct_part(input, pool, ctx) {
-        return (PositionPart::Length(value), PositionPart::Length(y_value));
-    }
-    let _ = keyword_part(&CENTER, input, pool, ctx);
-    (PositionPart::Length(value), PositionPart::Center)
-}
-
-#[inline(never)]
-fn y_keyword_first(
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-) -> Option<(PositionPart, PositionPart)> {
-    let y_word = keyword_part(&Y_SIDE, input, pool, ctx)?;
-    let mark = input.save();
-    if let Some((y_offset, x)) = x_after_y_keyword(input, pool, ctx) {
-        return Some((x, PositionPart::Side(y_word, y_offset)));
-    }
-    input.restore(mark);
-    Some((PositionPart::Center, PositionPart::Side(y_word, None)))
-}
-
-#[inline(never)]
-fn x_after_y_keyword(
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-) -> Option<(Option<LengthPct>, PositionPart)> {
-    let y_offset = length_pct_part(input, pool, ctx);
-    if let Some(x_word) = keyword_part(&X_SIDE, input, pool, ctx) {
-        let x_offset = length_pct_part(input, pool, ctx);
-        let x = PositionPart::Side(x_word, x_offset);
-        return Some((y_offset, x));
-    }
-    keyword_part(&CENTER, input, pool, ctx)?;
-    Some((y_offset, PositionPart::Center))
 }
 
 fn size_item(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
@@ -497,7 +247,7 @@ fn background_size(
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
-    comma_items(size_item, true, input, pool, ctx)
+    parse_comma_list(size_item, MAX_LAYERS, true, input, pool, ctx)
 }
 
 fn repeat_item(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
@@ -513,7 +263,10 @@ fn repeat_item(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) ->
     match (horizontal, vertical) {
         ("repeat", "no-repeat") => Some(ExtValue::Keyword("repeat-x")),
         ("no-repeat", "repeat") => Some(ExtValue::Keyword("repeat-y")),
-        _ => Some(keyword_pair(horizontal, vertical)),
+        _ => Some(pair_dedup(
+            ExtValue::Keyword(horizontal),
+            Some(ExtValue::Keyword(vertical)),
+        )),
     }
 }
 
@@ -522,17 +275,7 @@ fn background_repeat(
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
-    comma_items(repeat_item, true, input, pool, ctx)
-}
-
-fn border_image_repeat(
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-) -> Option<ExtValue> {
-    let first = keyword_part(&BORDER_IMAGE_REPEAT_KEYWORD, input, pool, ctx)?;
-    let second = keyword_part(&BORDER_IMAGE_REPEAT_KEYWORD, input, pool, ctx).unwrap_or(first);
-    Some(keyword_pair(first, second))
+    parse_comma_list(repeat_item, MAX_LAYERS, true, input, pool, ctx)
 }
 
 /// Parse one to four rect sides and shorten the four-side expansion.
@@ -564,18 +307,16 @@ fn expand_rect(sides: Vec<ExtValue>) -> Vec<ExtValue> {
 
 fn shorten_rect(sides: Vec<ExtValue>) -> Option<Vec<ExtValue>> {
     let [a, b, c, d]: [ExtValue; 4] = sides.try_into().ok()?;
-    let same_vertical = a == c;
-    let same_horizontal = b == d;
-    if same_vertical && same_horizontal {
-        if a == b {
-            return Some(vec![a]);
-        }
-        return Some(vec![a, b]);
+    if b != d {
+        return Some(vec![a, b, c, d]);
     }
-    if same_horizontal {
+    if a != c {
         return Some(vec![a, b, c]);
     }
-    Some(vec![a, b, c, d])
+    if a == b {
+        return Some(vec![a]);
+    }
+    Some(vec![a, b])
 }
 
 /// Four-side rect value for the border-image outset and width longhands.
@@ -621,39 +362,18 @@ fn border_image_slice(
     Some(space_list(items))
 }
 
-#[inline(never)]
-fn object_fit(input: &mut Input<'_>, _pool: &mut StylePool, _ctx: &ExtCtx<'_>) -> Option<ExtValue> {
-    let mut fit: Option<&'static str> = None;
-    let mut scale_down = false;
-    while let Some(component) = input.peek() {
-        if component.kind() != ComponentKind::Ident {
-            break;
-        }
-        let component = input.next_component()?;
-        let ident = unescape_css(component.text());
-        let word = ident.as_ref();
-        if crate::ascii::eq_ci(word, "scale-down") && !scale_down {
-            scale_down = true;
-        } else if fit.is_none() && !scale_down && crate::ascii::eq_ci(word, "fill") {
-            fit = Some("fill");
-        } else if fit.is_none() && !scale_down && crate::ascii::eq_ci(word, "none") {
-            fit = Some("none");
-        } else if fit.is_none() && crate::ascii::eq_ci(word, "contain") {
-            fit = Some("contain");
-        } else if fit.is_none() && crate::ascii::eq_ci(word, "cover") {
-            fit = Some("cover");
-        } else {
-            return None;
-        }
-    }
-    match (fit, scale_down) {
-        (Some(word), false) => Some(ExtValue::Keyword(word)),
-        (Some("cover"), true) => Some(space_list(vec![
+/// Canonical object-fit text for its matched flag bits.
+fn object_fit_value(bits: u32) -> ExtValue {
+    match bits {
+        0b00001 => ExtValue::Keyword("fill"),
+        0b00010 => ExtValue::Keyword("none"),
+        0b00100 => ExtValue::Keyword("contain"),
+        0b01000 => ExtValue::Keyword("cover"),
+        0b11000 => space_list(vec![
             ExtValue::Keyword("cover"),
             ExtValue::Keyword("scale-down"),
-        ])),
-        (Some("contain") | None, true) => Some(ExtValue::Keyword("scale-down")),
-        _ => None,
+        ]),
+        _ => ExtValue::Keyword("scale-down"),
     }
 }
 

@@ -6,10 +6,9 @@
 //! Grammars and computed text follow Stylo's servo build: longhands.toml plus
 //! values/specified, values/computed and values/generics.
 
-use super::syntax::Input;
+use super::syntax::{rows, space_repeat, Input};
 use super::{parse_part, ExtCtx, ExtRow, ExtValue, Sep, Syntax};
 use crate::computed::StylePool;
-use crate::properties::PropertyId;
 
 /// Maximum items in one space-separated list value.
 const MAX_ITEMS: usize = 64;
@@ -111,144 +110,37 @@ static PAGE: Syntax = Syntax::OneOf(&[Syntax::Keywords(&["auto"]), Syntax::Ident
 static QUOTE_PAIR: Syntax = Syntax::Seq(Sep::Space, &[Syntax::Str, Syntax::Str]);
 static QUOTES: Syntax = Syntax::OneOf(&[
     Syntax::Keywords(&["auto", "none"]),
-    Syntax::Repeat {
-        item: &QUOTE_PAIR,
-        sep: Sep::Space,
-        min: 1,
-        max: MAX_ITEMS,
-    },
+    space_repeat(&QUOTE_PAIR, MAX_ITEMS),
 ]);
 
-pub static ROWS: &[ExtRow] = &[
-    ExtRow {
-        id: PropertyId::BlockStepAlign,
-        initial: "auto",
-        syntax: &Syntax::Keywords(&["auto", "center", "start", "end"]),
-    },
-    ExtRow {
-        id: PropertyId::BlockStepInsert,
-        initial: "margin-box",
-        syntax: &Syntax::Keywords(&["margin-box", "padding-box", "content-box"]),
-    },
-    ExtRow {
-        id: PropertyId::BlockStepRound,
-        initial: "up",
-        syntax: &Syntax::Keywords(&["up", "down", "nearest"]),
-    },
-    ExtRow {
-        id: PropertyId::BlockStepSize,
-        initial: "none",
-        syntax: &Syntax::OneOf(&[Syntax::Keywords(&["none"]), Syntax::Length { min: 0.0 }]),
-    },
-    ExtRow {
-        id: PropertyId::BreakAfter,
-        initial: "auto",
-        syntax: &BREAK_BETWEEN,
-    },
-    ExtRow {
-        id: PropertyId::BreakBefore,
-        initial: "auto",
-        syntax: &BREAK_BETWEEN,
-    },
-    ExtRow {
-        id: PropertyId::BreakInside,
-        initial: "auto",
-        syntax: &BREAK_WITHIN,
-    },
-    ExtRow {
-        id: PropertyId::Clip,
-        initial: "auto",
-        syntax: &CLIP,
-    },
-    ExtRow {
-        id: PropertyId::ColumnRuleColor,
-        initial: "currentcolor",
-        syntax: &Syntax::Color,
-    },
-    ExtRow {
-        id: PropertyId::ColumnRuleStyle,
-        initial: "none",
-        syntax: &Syntax::Keywords(&[
-            "hidden", "none", "inset", "groove", "outset", "ridge", "dotted", "dashed", "solid",
-            "double",
-        ]),
-    },
-    ExtRow {
-        id: PropertyId::ColumnRuleWidth,
-        initial: "3px",
-        syntax: &COLUMN_RULE_WIDTH,
-    },
-    ExtRow {
-        id: PropertyId::Contain,
-        initial: "none",
-        syntax: &CONTAIN,
-    },
-    ExtRow {
-        id: PropertyId::ContainIntrinsicHeight,
-        initial: "none",
-        syntax: &CONTAIN_INTRINSIC,
-    },
-    ExtRow {
-        id: PropertyId::ContainIntrinsicWidth,
-        initial: "none",
-        syntax: &CONTAIN_INTRINSIC,
-    },
-    ExtRow {
-        id: PropertyId::CounterIncrement,
-        initial: "none",
-        syntax: &Syntax::Custom(counter_increment),
-    },
-    ExtRow {
-        id: PropertyId::CounterReset,
-        initial: "none",
-        syntax: &Syntax::Custom(counter_reset),
-    },
-    ExtRow {
-        id: PropertyId::CounterSet,
-        initial: "none",
-        syntax: &Syntax::Custom(counter_set),
-    },
-    ExtRow {
-        id: PropertyId::FlexLineCount,
-        initial: "1",
-        syntax: &Syntax::Integer {
-            min: 1,
-            max: i32::MAX,
-        },
-    },
-    ExtRow {
-        id: PropertyId::Page,
-        initial: "auto",
-        syntax: &PAGE,
-    },
-    ExtRow {
-        id: PropertyId::Quotes,
-        initial: "auto",
-        syntax: &QUOTES,
-    },
-    ExtRow {
-        id: PropertyId::ReadingFlow,
-        initial: "normal",
-        syntax: &Syntax::Keywords(&[
-            "normal",
-            "flex-visual",
-            "flex-flow",
-            "grid-rows",
-            "grid-columns",
-            "grid-order",
-            "source-order",
-        ]),
-    },
-    ExtRow {
-        id: PropertyId::ReadingOrder,
-        initial: "0",
-        syntax: &Syntax::Integer {
-            min: i32::MIN,
-            max: i32::MAX,
-        },
-    },
-];
-
+pub static ROWS: &[ExtRow] = rows! {
+    BlockStepAlign => "auto", Syntax::Keywords(&["auto", "center", "start", "end"]);
+    BlockStepInsert => "margin-box", Syntax::Keywords(&["margin-box", "padding-box", "content-box"]);
+    BlockStepRound => "up", Syntax::Keywords(&["up", "down", "nearest"]);
+    BlockStepSize => "none", Syntax::OneOf(&[Syntax::Keywords(&["none"]), Syntax::Length { min: 0.0 }]);
+    BreakAfter => "auto", BREAK_BETWEEN;
+    BreakBefore => "auto", BREAK_BETWEEN;
+    BreakInside => "auto", BREAK_WITHIN;
+    Clip => "auto", CLIP;
+    ColumnRuleColor => "currentcolor", Syntax::Color;
+    ColumnRuleStyle => "none", Syntax::Keywords(&[
+        "hidden", "none", "inset", "groove", "outset", "ridge", "dotted", "dashed", "solid", "double",
+    ]);
+    ColumnRuleWidth => "3px", COLUMN_RULE_WIDTH;
+    Contain => "none", CONTAIN;
+    ContainIntrinsicHeight => "none", CONTAIN_INTRINSIC;
+    ContainIntrinsicWidth => "none", CONTAIN_INTRINSIC;
+    CounterIncrement => "none", Syntax::Custom(counter_increment);
+    CounterReset => "none", Syntax::Custom(counter_reset);
+    CounterSet => "none", Syntax::Custom(counter_set);
+    FlexLineCount => "1", Syntax::Integer { min: 1, max: i32::MAX };
+    Page => "auto", PAGE;
+    Quotes => "auto", QUOTES;
+    ReadingFlow => "normal", Syntax::Keywords(&[
+        "normal", "flex-visual", "flex-flow", "grid-rows", "grid-columns", "grid-order", "source-order",
+    ]);
+    ReadingOrder => "0", Syntax::Integer { min: i32::MIN, max: i32::MAX };
+};
 /// Write a space-separated rect argument list with commas, as ClipRect ToCss does.
 fn comma_list(value: ExtValue) -> Option<ExtValue> {
     match value {

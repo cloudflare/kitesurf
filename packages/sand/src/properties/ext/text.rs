@@ -4,10 +4,12 @@
 
 //! Text family: text decoration, emphasis, box edge, ruby and bidi longhands.
 
-use super::syntax::{parse_flag_set, parse_part, FlagOutput, FlagSpec, Input};
+use super::syntax::{
+    flag_parser, keyword_part, pair_dedup, parse_flag_set, parse_part, rows, FlagOutput, FlagSpec,
+    Input,
+};
 use super::{space_list, ExtCtx, ExtRow, ExtValue, Syntax};
 use crate::computed::StylePool;
-use crate::properties::PropertyId;
 
 static AUTO: Syntax = Syntax::Keywords(&["auto"]);
 static ALTERNATE: Syntax = Syntax::Keywords(&["alternate"]);
@@ -47,23 +49,6 @@ static INSET_LENGTH: Syntax = Syntax::Length {
 };
 static OVERFLOW_SIDE: Syntax =
     Syntax::OneOf(&[Syntax::Str, Syntax::Keywords(&["clip", "ellipsis"])]);
-#[inline(never)]
-fn parse_keyword(
-    syntax: &'static Syntax,
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-) -> Option<&'static str> {
-    let mark = input.save();
-    match parse_part(syntax, input, pool, ctx) {
-        Some(ExtValue::Keyword(name)) => Some(name),
-        _ => {
-            input.restore(mark);
-            None
-        }
-    }
-}
-
 // Stylo ToCss for GenericHyphenateLimitChars: drop pre and post when they
 // are auto, and drop post when it equals pre.
 fn parse_hyphenate_limit_chars(
@@ -91,16 +76,16 @@ fn parse_ruby_position(
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
-    let leading = parse_keyword(&ALTERNATE, input, pool, ctx).is_some();
+    let leading = keyword_part(&ALTERNATE, input, pool, ctx).is_some();
     if leading && input.is_empty() {
         return Some(ExtValue::Keyword("alternate"));
     }
-    let over = match parse_keyword(&OVER_UNDER, input, pool, ctx) {
+    let over = match keyword_part(&OVER_UNDER, input, pool, ctx) {
         Some("over") => true,
         Some("under") => false,
         _ => return None,
     };
-    let alternate = leading || parse_keyword(&ALTERNATE, input, pool, ctx).is_some();
+    let alternate = leading || keyword_part(&ALTERNATE, input, pool, ctx).is_some();
     Some(ExtValue::Keyword(match (over, alternate) {
         (true, true) => "alternate",
         (false, true) => "alternate under",
@@ -111,74 +96,24 @@ fn parse_ruby_position(
 
 // Stylo TextAutospace bitflags: mixed keywords in any order, serialized in
 // flag order, with insert and replace mutually exclusive.
-fn parse_text_autospace(
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-) -> Option<ExtValue> {
-    parse_flag_set(&TEXT_AUTOSPACE, input, pool, ctx)
-}
+flag_parser!(parse_text_autospace, TEXT_AUTOSPACE);
 
 // Stylo GenericTextDecorationInset ToCss: one endpoint when both are equal.
-fn parse_text_decoration_inset(
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-) -> Option<ExtValue> {
-    if let Some(name) = parse_keyword(&AUTO, input, pool, ctx) {
-        return Some(ExtValue::Keyword(name));
-    }
-    let start = parse_part(&INSET_LENGTH, input, pool, ctx)?;
-    let mark = input.save();
-    let end = match parse_part(&INSET_LENGTH, input, pool, ctx) {
-        Some(end) => end,
-        None => {
-            input.restore(mark);
-            return Some(start);
-        }
-    };
-    if end == start {
-        return Some(start);
-    }
-    Some(space_list(vec![start, end]))
-}
+static TEXT_DECORATION_INSET: Syntax = Syntax::OneOf(&[
+    Syntax::Keywords(&["auto"]),
+    Syntax::PairDedup(&INSET_LENGTH),
+]);
 
 // Stylo TextEmphasisPosition: exactly one of over or under, optional left;
 // right is removed because it is the default horizontal side.
-fn parse_text_emphasis_position(
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-) -> Option<ExtValue> {
-    parse_flag_set(&TEXT_EMPHASIS_POSITION, input, pool, ctx)
-}
+flag_parser!(parse_text_emphasis_position, TEXT_EMPHASIS_POSITION);
 
 // Stylo TextOverflow ToCss: one side is logical and prints as one keyword.
-fn parse_text_overflow(
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-) -> Option<ExtValue> {
-    let first = parse_part(&OVERFLOW_SIDE, input, pool, ctx)?;
-    let mark = input.save();
-    match parse_part(&OVERFLOW_SIDE, input, pool, ctx) {
-        Some(second) => Some(space_list(vec![first, second])),
-        None => {
-            input.restore(mark);
-            Some(first)
-        }
-    }
-}
+static TEXT_OVERFLOW: Syntax = Syntax::Pair(&OVERFLOW_SIDE);
 
 // Stylo TextUnderlinePosition bitflags: at most one of from-font or under and
 // at most one of left or right, serialized in flag order.
-fn parse_text_underline_position(
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-) -> Option<ExtValue> {
-    parse_flag_set(&TEXT_UNDERLINE_POSITION, input, pool, ctx)
-}
+flag_parser!(parse_text_underline_position, TEXT_UNDERLINE_POSITION);
 
 static TEXT_TRANSFORM: FlagSpec = FlagSpec::new(
     &[
@@ -200,7 +135,7 @@ fn parse_text_transform(
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
-    if let Some(kw) = parse_keyword(&TEXT_TRANSFORM_NONE, input, pool, ctx) {
+    if let Some(kw) = keyword_part(&TEXT_TRANSFORM_NONE, input, pool, ctx) {
         return input.is_empty().then_some(ExtValue::Keyword(kw));
     }
     let value = parse_flag_set(&TEXT_TRANSFORM, input, pool, ctx)?;
@@ -212,25 +147,22 @@ fn parse_text_box_edge(
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
-    if parse_keyword(&AUTO, input, pool, ctx).is_some() {
+    if keyword_part(&AUTO, input, pool, ctx).is_some() {
         return input.is_empty().then_some(ExtValue::Keyword("auto"));
     }
-    let over = parse_keyword(&TEXT_BOX_OVER, input, pool, ctx)?;
+    let over = keyword_part(&TEXT_BOX_OVER, input, pool, ctx)?;
     if input.is_empty() {
         return matches!(over, "text" | "ideographic" | "ideographic-ink")
             .then_some(ExtValue::Keyword(over));
     }
-    let under = parse_keyword(&TEXT_BOX_UNDER, input, pool, ctx)?;
+    let under = keyword_part(&TEXT_BOX_UNDER, input, pool, ctx)?;
     if !input.is_empty() {
         return None;
     }
-    if over == under && matches!(over, "text" | "ideographic" | "ideographic-ink") {
-        return Some(ExtValue::Keyword(over));
-    }
-    Some(space_list(vec![
+    Some(pair_dedup(
         ExtValue::Keyword(over),
-        ExtValue::Keyword(under),
-    ]))
+        Some(ExtValue::Keyword(under)),
+    ))
 }
 
 const EMPHASIS_STYLE_NAMES: &[&str] = &[
@@ -265,7 +197,7 @@ fn parse_text_emphasis_style(
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
-    if parse_keyword(&NONE, input, pool, ctx).is_some() {
+    if keyword_part(&NONE, input, pool, ctx).is_some() {
         return input.is_empty().then_some(ExtValue::Keyword("none"));
     }
     let mark = input.save();
@@ -276,221 +208,68 @@ fn parse_text_emphasis_style(
     parse_flag_set(&EMPHASIS_STYLE, input, pool, ctx)
 }
 
-pub static ROWS: &[ExtRow] = &[
-    ExtRow {
-        id: PropertyId::BaselineShift,
-        initial: "0px",
-        syntax: &Syntax::OneOf(&[
-            Syntax::Keywords(&["sub", "super", "top", "center", "bottom"]),
-            Syntax::LengthPct {
-                min: f32::NEG_INFINITY,
-            },
-        ]),
-    },
-    ExtRow {
-        id: PropertyId::TextEmphasisStyle,
-        initial: "none",
-        syntax: &Syntax::Custom(parse_text_emphasis_style),
-    },
-    ExtRow {
-        id: PropertyId::TextBoxEdge,
-        initial: "auto",
-        syntax: &Syntax::Custom(parse_text_box_edge),
-    },
-    ExtRow {
-        id: PropertyId::TextBoxTrim,
-        initial: "none",
-        syntax: &Syntax::Keywords(&["none", "trim-start", "trim-end", "trim-both"]),
-    },
-    ExtRow {
-        id: PropertyId::TextDecorationStyle,
-        initial: "solid",
-        syntax: &Syntax::Keywords(&["solid", "double", "dotted", "dashed", "wavy"]),
-    },
-    ExtRow {
-        id: PropertyId::TextSpacingTrim,
-        initial: "normal",
-        syntax: &Syntax::Keywords(&["normal", "space-all", "trim-start", "space-first"]),
-    },
-    ExtRow {
-        id: PropertyId::ContentVisibility,
-        initial: "visible",
-        syntax: &Syntax::Keywords(&["visible", "auto", "hidden"]),
-    },
-    ExtRow {
-        id: PropertyId::RubyOverhang,
-        initial: "auto",
-        syntax: &Syntax::Keywords(&["auto", "spaces", "none"]),
-    },
-    ExtRow {
-        id: PropertyId::OverscrollBehaviorBlock,
-        initial: "auto",
-        syntax: &Syntax::Keywords(&["auto", "contain", "none"]),
-    },
-    ExtRow {
-        id: PropertyId::OverscrollBehaviorInline,
-        initial: "auto",
-        syntax: &Syntax::Keywords(&["auto", "contain", "none"]),
-    },
-    ExtRow {
-        id: PropertyId::ListStylePosition,
-        initial: "outside",
-        syntax: &Syntax::Keywords(&["outside", "inside"]),
-    },
-    ExtRow {
-        id: PropertyId::TextDecorationThickness,
-        initial: "auto",
-        syntax: &Syntax::OneOf(&[
-            Syntax::Keywords(&["auto", "from-font"]),
-            Syntax::LengthPct {
-                min: f32::NEG_INFINITY,
-            },
-        ]),
-    },
-    ExtRow {
-        id: PropertyId::TextTransform,
-        initial: "none",
-        syntax: &Syntax::Custom(parse_text_transform),
-    },
-    ExtRow {
-        id: PropertyId::WebkitTextFillColor,
-        initial: "currentcolor",
-        syntax: &Syntax::Color,
-    },
-    ExtRow {
-        id: PropertyId::WebkitTextSecurity,
-        initial: "none",
-        syntax: &Syntax::Keywords(&["none", "circle", "disc", "square"]),
-    },
-    ExtRow {
-        id: PropertyId::HyphenateCharacter,
-        initial: "auto",
-        syntax: &Syntax::OneOf(&[Syntax::Keywords(&["auto"]), Syntax::Str]),
-    },
-    ExtRow {
-        id: PropertyId::HyphenateLimitChars,
-        initial: "auto",
-        syntax: &Syntax::Custom(parse_hyphenate_limit_chars),
-    },
-    ExtRow {
-        id: PropertyId::RubyAlign,
-        initial: "space-around",
-        syntax: &Syntax::Keywords(&["space-around", "start", "center", "space-between"]),
-    },
-    ExtRow {
-        id: PropertyId::RubyPosition,
-        initial: "alternate",
-        syntax: &Syntax::Custom(parse_ruby_position),
-    },
-    ExtRow {
-        id: PropertyId::TextAlignAll,
-        initial: "start",
-        syntax: &Syntax::Keywords(&[
-            "start",
-            "end",
-            "left",
-            "right",
-            "center",
-            "justify",
-            "match-parent",
-        ]),
-    },
-    ExtRow {
-        id: PropertyId::TextAutospace,
-        initial: "normal",
-        syntax: &Syntax::OneOf(&[
-            Syntax::Keywords(&["normal", "auto", "no-autospace"]),
-            Syntax::Custom(parse_text_autospace),
-        ]),
-    },
-    ExtRow {
-        id: PropertyId::TextCombineUpright,
-        initial: "none",
-        syntax: &Syntax::Keywords(&["none", "all"]),
-    },
-    ExtRow {
-        id: PropertyId::TextDecorationInset,
-        initial: "0px",
-        syntax: &Syntax::Custom(parse_text_decoration_inset),
-    },
-    ExtRow {
-        id: PropertyId::TextDecorationSkipInk,
-        initial: "auto",
-        syntax: &Syntax::Keywords(&["auto", "none", "all"]),
-    },
-    ExtRow {
-        id: PropertyId::TextEmphasisColor,
-        initial: "currentcolor",
-        syntax: &Syntax::Color,
-    },
-    ExtRow {
-        id: PropertyId::TextEmphasisPosition,
-        initial: "auto",
-        syntax: &Syntax::OneOf(&[
-            Syntax::Keywords(&["auto"]),
-            Syntax::Custom(parse_text_emphasis_position),
-        ]),
-    },
-    ExtRow {
-        id: PropertyId::TextGroupAlign,
-        initial: "none",
-        syntax: &Syntax::Keywords(&["none", "start", "end", "left", "right", "center"]),
-    },
-    ExtRow {
-        id: PropertyId::TextJustify,
-        initial: "auto",
-        syntax: &Syntax::OneOf(&[
-            Syntax::Alias(&[("distribute", "inter-character")]),
-            Syntax::Keywords(&["auto", "none", "inter-word", "inter-character"]),
-        ]),
-    },
-    ExtRow {
-        id: PropertyId::TextOverflow,
-        initial: "clip",
-        syntax: &Syntax::Custom(parse_text_overflow),
-    },
-    ExtRow {
-        id: PropertyId::TextRendering,
-        initial: "auto",
-        syntax: &Syntax::Keywords(&[
-            "auto",
-            "optimizespeed",
-            "optimizelegibility",
-            "geometricprecision",
-        ]),
-    },
-    ExtRow {
-        id: PropertyId::TextUnderlineOffset,
-        initial: "auto",
-        syntax: &Syntax::OneOf(&[
-            Syntax::Keywords(&["auto"]),
-            Syntax::LengthPct {
-                min: f32::NEG_INFINITY,
-            },
-        ]),
-    },
-    ExtRow {
-        id: PropertyId::TextUnderlinePosition,
-        initial: "auto",
-        syntax: &Syntax::OneOf(&[
-            Syntax::Keywords(&["auto"]),
-            Syntax::Custom(parse_text_underline_position),
-        ]),
-    },
-    ExtRow {
-        id: PropertyId::UnicodeBidi,
-        initial: "normal",
-        syntax: &Syntax::Keywords(&[
-            "normal",
-            "embed",
-            "isolate",
-            "bidi-override",
-            "isolate-override",
-            "plaintext",
-        ]),
-    },
-];
-
+pub static ROWS: &[ExtRow] = rows! {
+    BaselineShift => "0px", Syntax::OneOf(&[
+        Syntax::Keywords(&["sub", "super", "top", "center", "bottom"]),
+        Syntax::LengthPct { min: f32::NEG_INFINITY },
+    ]);
+    TextEmphasisStyle => "none", Syntax::Custom(parse_text_emphasis_style);
+    TextBoxEdge => "auto", Syntax::Custom(parse_text_box_edge);
+    TextBoxTrim => "none", Syntax::Keywords(&["none", "trim-start", "trim-end", "trim-both"]);
+    TextDecorationStyle => "solid", Syntax::Keywords(&["solid", "double", "dotted", "dashed", "wavy"]);
+    TextSpacingTrim => "normal", Syntax::Keywords(&["normal", "space-all", "trim-start", "space-first"]);
+    ContentVisibility => "visible", Syntax::Keywords(&["visible", "auto", "hidden"]);
+    RubyOverhang => "auto", Syntax::Keywords(&["auto", "spaces", "none"]);
+    OverscrollBehaviorBlock => "auto", Syntax::Keywords(&["auto", "contain", "none"]);
+    OverscrollBehaviorInline => "auto", Syntax::Keywords(&["auto", "contain", "none"]);
+    ListStylePosition => "outside", Syntax::Keywords(&["outside", "inside"]);
+    TextDecorationThickness => "auto", Syntax::OneOf(&[
+        Syntax::Keywords(&["auto", "from-font"]),
+        Syntax::LengthPct { min: f32::NEG_INFINITY },
+    ]);
+    TextTransform => "none", Syntax::Custom(parse_text_transform);
+    WebkitTextFillColor => "currentcolor", Syntax::Color;
+    WebkitTextSecurity => "none", Syntax::Keywords(&["none", "circle", "disc", "square"]);
+    HyphenateCharacter => "auto", Syntax::OneOf(&[Syntax::Keywords(&["auto"]), Syntax::Str]);
+    HyphenateLimitChars => "auto", Syntax::Custom(parse_hyphenate_limit_chars);
+    RubyAlign => "space-around", Syntax::Keywords(&["space-around", "start", "center", "space-between"]);
+    RubyPosition => "alternate", Syntax::Custom(parse_ruby_position);
+    TextAlignAll => "start", Syntax::Keywords(&[
+        "start", "end", "left", "right", "center", "justify", "match-parent",
+    ]);
+    TextAutospace => "normal", Syntax::OneOf(&[
+        Syntax::Keywords(&["normal", "auto", "no-autospace"]),
+        Syntax::Custom(parse_text_autospace),
+    ]);
+    TextCombineUpright => "none", Syntax::Keywords(&["none", "all"]);
+    TextDecorationInset => "0px", TEXT_DECORATION_INSET;
+    TextDecorationSkipInk => "auto", Syntax::Keywords(&["auto", "none", "all"]);
+    TextEmphasisColor => "currentcolor", Syntax::Color;
+    TextEmphasisPosition => "auto", Syntax::OneOf(&[
+        Syntax::Keywords(&["auto"]),
+        Syntax::Custom(parse_text_emphasis_position),
+    ]);
+    TextGroupAlign => "none", Syntax::Keywords(&["none", "start", "end", "left", "right", "center"]);
+    TextJustify => "auto", Syntax::OneOf(&[
+        Syntax::Alias(&[("distribute", "inter-character")]),
+        Syntax::Keywords(&["auto", "none", "inter-word", "inter-character"]),
+    ]);
+    TextOverflow => "clip", TEXT_OVERFLOW;
+    TextRendering => "auto", Syntax::Keywords(&[
+        "auto", "optimizespeed", "optimizelegibility", "geometricprecision",
+    ]);
+    TextUnderlineOffset => "auto", Syntax::OneOf(&[
+        Syntax::Keywords(&["auto"]),
+        Syntax::LengthPct { min: f32::NEG_INFINITY },
+    ]);
+    TextUnderlinePosition => "auto", Syntax::OneOf(&[
+        Syntax::Keywords(&["auto"]),
+        Syntax::Custom(parse_text_underline_position),
+    ]);
+    UnicodeBidi => "normal", Syntax::Keywords(&[
+        "normal", "embed", "isolate", "bidi-override", "isolate-override", "plaintext",
+    ]);
+};
 #[cfg(test)]
 mod tests {
     use super::ROWS;

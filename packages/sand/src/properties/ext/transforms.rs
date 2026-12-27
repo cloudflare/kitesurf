@@ -4,62 +4,37 @@
 
 //! Transform, filter and box-shadow longhands.
 
-use super::syntax::{parse_part, ComponentKind, ExtCtx, Input, Syntax};
+use super::syntax::{
+    comma_repeat, keyword_part, length_pct_part, parse_pos_pair, parse_pos_part, parse_side, rows,
+    space_repeat, try_part, ComponentKind, ExtCtx, Input, PosPart, Side, Syntax,
+};
 use super::value::{ExtValue, Sep};
 use super::ExtRow;
 use crate::computed::types::LengthPct;
 use crate::computed::StylePool;
-use crate::properties::PropertyId;
 use crate::syntax::tokenizer::unescape_css;
 use crate::values::calc::CalcNode;
 
-/// One row of this family's table.
-const fn row(id: PropertyId, initial: &'static str, syntax: &'static Syntax) -> ExtRow {
-    ExtRow {
-        id,
-        initial,
-        syntax,
-    }
-}
-
-pub static ROWS: &[ExtRow] = &[
-    row(PropertyId::Perspective, "none", &PERSPECTIVE),
-    row(PropertyId::PerspectiveOrigin, "50% 50%", &POSITION),
-    row(PropertyId::Rotate, "none", &ROTATE),
-    row(PropertyId::Scale, "none", &SCALE),
-    row(PropertyId::Translate, "none", &TRANSLATE),
-    row(
-        PropertyId::TransformOrigin,
-        "50% 50% 0px",
-        &TRANSFORM_ORIGIN,
-    ),
-    row(PropertyId::Zoom, "1", &ZOOM),
-    row(
-        PropertyId::ImageOrientation,
-        "from-image",
-        &IMAGE_ORIENTATION,
-    ),
-    row(PropertyId::BackdropFilter, "none", &BACKDROP_FILTER),
-    row(PropertyId::BoxShadowBlur, "0px", &BOX_SHADOW_BLUR),
-    row(
-        PropertyId::BoxShadowColor,
-        "currentcolor",
-        &BOX_SHADOW_COLOR,
-    ),
-    row(PropertyId::BoxShadowOffset, "none", &BOX_SHADOW_OFFSET),
-    row(
-        PropertyId::BoxShadowPosition,
-        "outset",
-        &BOX_SHADOW_POSITION,
-    ),
-    row(PropertyId::BoxShadowSpread, "0px", &BOX_SHADOW_SPREAD),
-];
+pub static ROWS: &[ExtRow] = rows! {
+    Perspective => "none", PERSPECTIVE;
+    PerspectiveOrigin => "50% 50%", POSITION;
+    Rotate => "none", ROTATE;
+    Scale => "none", SCALE;
+    Translate => "none", TRANSLATE;
+    TransformOrigin => "50% 50% 0px", TRANSFORM_ORIGIN;
+    Zoom => "1", ZOOM;
+    ImageOrientation => "from-image", IMAGE_ORIENTATION;
+    BackdropFilter => "none", BACKDROP_FILTER;
+    BoxShadowBlur => "0px", BOX_SHADOW_BLUR;
+    BoxShadowColor => "currentcolor", BOX_SHADOW_COLOR;
+    BoxShadowOffset => "none", BOX_SHADOW_OFFSET;
+    BoxShadowPosition => "outset", BOX_SHADOW_POSITION;
+    BoxShadowSpread => "0px", BOX_SHADOW_SPREAD;
+};
 
 static NONE: Syntax = Syntax::Keywords(&["none"]);
 static NORMAL: Syntax = Syntax::Keywords(&["normal"]);
 static CENTER: Syntax = Syntax::Keywords(&["center"]);
-static HORIZONTAL_SIDE: Syntax = Syntax::Keywords(&["left", "right"]);
-static VERTICAL_SIDE: Syntax = Syntax::Keywords(&["top", "bottom"]);
 static AXIS: Syntax = Syntax::Keywords(&["x", "y", "z"]);
 static IMAGE_ORIENTATION: Syntax = Syntax::Keywords(&["from-image", "none"]);
 static SHADOW_POSITION: Syntax = Syntax::Keywords(&["inset", "outset"]);
@@ -67,9 +42,6 @@ static LENGTH_ANY: Syntax = Syntax::Length {
     min: f32::NEG_INFINITY,
 };
 static LENGTH_NON_NEGATIVE: Syntax = Syntax::Length { min: 0.0 };
-static LENGTH_PCT_ANY: Syntax = Syntax::LengthPct {
-    min: f32::NEG_INFINITY,
-};
 static PERCENT_ANY: Syntax = Syntax::Percent {
     min: f32::NEG_INFINITY,
 };
@@ -86,16 +58,6 @@ static ANGLE: Syntax = Syntax::Angle;
 static COLOR: Syntax = Syntax::Color;
 static URL: Syntax = Syntax::Url;
 
-/// A comma-separated list of at least one item.
-const fn comma_list(item: &'static Syntax) -> Syntax {
-    Syntax::Repeat {
-        item,
-        sep: Sep::Comma,
-        min: 1,
-        max: usize::MAX,
-    }
-}
-
 static PERSPECTIVE: Syntax = Syntax::OneOf(&[NONE, LENGTH_NON_NEGATIVE]);
 static POSITION: Syntax = Syntax::Custom(parse_position_value);
 static ROTATE: Syntax = Syntax::Custom(parse_rotate_value);
@@ -105,36 +67,13 @@ static TRANSFORM_ORIGIN: Syntax = Syntax::Custom(parse_transform_origin_value);
 static ZOOM_INPUT: Syntax = Syntax::OneOf(&[NORMAL, PERCENT_NON_NEGATIVE, NUMBER_NON_NEGATIVE]);
 static ZOOM: Syntax = Syntax::Map(&ZOOM_INPUT, zoom_number);
 static FILTER_ITEM: Syntax = Syntax::Custom(parse_filter);
-static BACKDROP_FILTER: Syntax = Syntax::OneOf(&[
-    NONE,
-    Syntax::Repeat {
-        item: &FILTER_ITEM,
-        sep: Sep::Space,
-        min: 1,
-        max: usize::MAX,
-    },
-]);
+static BACKDROP_FILTER: Syntax = Syntax::OneOf(&[NONE, space_repeat(&FILTER_ITEM, usize::MAX)]);
 static OFFSET_ITEM: Syntax = Syntax::Custom(parse_box_shadow_offset);
-static BOX_SHADOW_OFFSET: Syntax = comma_list(&OFFSET_ITEM);
-static BOX_SHADOW_BLUR: Syntax = comma_list(&LENGTH_NON_NEGATIVE);
-static BOX_SHADOW_COLOR: Syntax = comma_list(&COLOR);
-static BOX_SHADOW_POSITION: Syntax = comma_list(&SHADOW_POSITION);
-static BOX_SHADOW_SPREAD: Syntax = comma_list(&LENGTH_ANY);
-
-/// Parse one syntax node, leaving the cursor untouched when it does not match.
-fn try_part(
-    syntax: &'static Syntax,
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-) -> Option<ExtValue> {
-    let mark = input.save();
-    let value = parse_part(syntax, input, pool, ctx);
-    if value.is_none() {
-        input.restore(mark);
-    }
-    value
-}
+static BOX_SHADOW_OFFSET: Syntax = comma_repeat(&OFFSET_ITEM, usize::MAX);
+static BOX_SHADOW_BLUR: Syntax = comma_repeat(&LENGTH_NON_NEGATIVE, usize::MAX);
+static BOX_SHADOW_COLOR: Syntax = comma_repeat(&COLOR, usize::MAX);
+static BOX_SHADOW_POSITION: Syntax = comma_repeat(&SHADOW_POSITION, usize::MAX);
+static BOX_SHADOW_SPREAD: Syntax = comma_repeat(&LENGTH_ANY, usize::MAX);
 
 /// Read one `<length>` as computed pixels.
 fn next_px(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Option<f32> {
@@ -147,18 +86,6 @@ fn next_px(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> Opt
 /// Read an optional `<length>` as computed pixels, zero when absent.
 fn next_depth(input: &mut Input<'_>, pool: &mut StylePool, ctx: &ExtCtx<'_>) -> f32 {
     next_px(input, pool, ctx).unwrap_or(0.0)
-}
-
-/// Read one `<length-percentage>` as a computed length percentage.
-fn next_length_pct(
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-) -> Option<LengthPct> {
-    match try_part(&LENGTH_PCT_ANY, input, pool, ctx)? {
-        ExtValue::LengthPct(value) => Some(value),
-        _ => None,
-    }
 }
 
 /// Read one `<number>`.
@@ -244,140 +171,16 @@ fn hundred_percent_minus(pool: &mut StylePool, value: LengthPct) -> LengthPct {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Side {
-    Start,
-    End,
-}
-
-/// The side keyword syntax of one axis.
-fn side_syntax(horizontal: bool) -> &'static Syntax {
-    if horizontal {
-        &HORIZONTAL_SIDE
-    } else {
-        &VERTICAL_SIDE
-    }
-}
-
-/// `left`/`top` are start sides, `right`/`bottom` end sides.
-fn side_of(keyword: &str) -> Side {
-    if keyword == "left" || keyword == "top" {
-        Side::Start
-    } else {
-        Side::End
-    }
-}
-
-#[derive(Clone, Copy)]
-enum PosComponent {
-    Center,
-    Length(LengthPct),
-    Side(Side, Option<LengthPct>),
-}
-
-/// One side component; `allow_offset` reads a side offset.
-fn parse_side(
-    syntax: &'static Syntax,
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-    allow_offset: bool,
-) -> Option<PosComponent> {
-    let ExtValue::Keyword(word) = try_part(syntax, input, pool, ctx)? else {
-        return None;
-    };
-    let offset = if allow_offset {
-        next_length_pct(input, pool, ctx)
-    } else {
-        None
-    };
-    Some(PosComponent::Side(side_of(word), offset))
-}
-
-/// One position or origin component; `allow_offset` reads a side offset.
-#[inline(never)]
-fn parse_component(
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-    horizontal: bool,
-    allow_offset: bool,
-) -> Option<PosComponent> {
-    if try_part(&CENTER, input, pool, ctx).is_some() {
-        return Some(PosComponent::Center);
-    }
-    if let Some(value) = next_length_pct(input, pool, ctx) {
-        return Some(PosComponent::Length(value));
-    }
-    parse_side(side_syntax(horizontal), input, pool, ctx, allow_offset)
-}
-
-/// `Position::parse_three_value_quirky` with quirks off (values/specified/position.rs).
-#[inline(never)]
-fn parse_position_pair(
-    input: &mut Input<'_>,
-    pool: &mut StylePool,
-    ctx: &ExtCtx<'_>,
-) -> Option<(PosComponent, PosComponent)> {
-    match parse_component(input, pool, ctx, true, true) {
-        Some(PosComponent::Center) => {
-            if let Some(y) = parse_component(input, pool, ctx, false, true) {
-                return Some((PosComponent::Center, y));
-            }
-            let x = parse_component(input, pool, ctx, true, true).unwrap_or(PosComponent::Center);
-            return Some((x, PosComponent::Center));
-        }
-        Some(PosComponent::Side(side, offset)) => {
-            if try_part(&CENTER, input, pool, ctx).is_some() {
-                return Some((PosComponent::Side(side, offset), PosComponent::Center));
-            }
-            if let Some(y) = parse_side(&VERTICAL_SIDE, input, pool, ctx, true) {
-                return Some((PosComponent::Side(side, offset), y));
-            }
-            let y = match offset {
-                Some(value) => PosComponent::Length(value),
-                None => PosComponent::Center,
-            };
-            return Some((PosComponent::Side(side, None), y));
-        }
-        Some(PosComponent::Length(value)) => {
-            if let Some(y) = parse_side(&VERTICAL_SIDE, input, pool, ctx, false) {
-                return Some((PosComponent::Length(value), y));
-            }
-            if let Some(y) = next_length_pct(input, pool, ctx) {
-                return Some((PosComponent::Length(value), PosComponent::Length(y)));
-            }
-            let _ = try_part(&CENTER, input, pool, ctx);
-            return Some((PosComponent::Length(value), PosComponent::Center));
-        }
-        None => {}
-    }
-    let ExtValue::Keyword(word) = try_part(&VERTICAL_SIDE, input, pool, ctx)? else {
-        return None;
-    };
-    let y_side = side_of(word);
-    let mark = input.save();
-    let y_offset = next_length_pct(input, pool, ctx);
-    if let Some(x) = parse_side(&HORIZONTAL_SIDE, input, pool, ctx, true) {
-        return Some((x, PosComponent::Side(y_side, y_offset)));
-    }
-    if try_part(&CENTER, input, pool, ctx).is_some() {
-        return Some((PosComponent::Center, PosComponent::Side(y_side, y_offset)));
-    }
-    input.restore(mark);
-    Some((PosComponent::Center, PosComponent::Side(y_side, None)))
-}
-
 /// `PositionComponent::to_computed_value` (values/specified/position.rs).
 #[inline(never)]
-fn computed_position_component(pool: &mut StylePool, component: PosComponent) -> LengthPct {
+fn computed_position_component(pool: &mut StylePool, component: PosPart) -> LengthPct {
     match component {
-        PosComponent::Center => LengthPct::Pct(50.0),
-        PosComponent::Length(value) => value,
-        PosComponent::Side(Side::Start, None) => LengthPct::Pct(0.0),
-        PosComponent::Side(Side::End, None) => LengthPct::Pct(100.0),
-        PosComponent::Side(Side::Start, Some(value)) => value,
-        PosComponent::Side(Side::End, Some(value)) => hundred_percent_minus(pool, value),
+        PosPart::Center => LengthPct::Pct(50.0),
+        PosPart::Length(value) => value,
+        PosPart::Side(Side::Start, None) => LengthPct::Pct(0.0),
+        PosPart::Side(Side::End, None) => LengthPct::Pct(100.0),
+        PosPart::Side(Side::Start, Some(value)) => value,
+        PosPart::Side(Side::End, Some(value)) => hundred_percent_minus(pool, value),
     }
 }
 
@@ -387,11 +190,7 @@ fn parse_position_value(
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
-    let (x, y) = parse_position_pair(input, pool, ctx)?;
-    let has_offset = |component: PosComponent| matches!(component, PosComponent::Side(_, Some(_)));
-    if has_offset(x) != has_offset(y) {
-        return None;
-    }
+    let (x, y) = parse_pos_pair(input, pool, ctx)?;
     let x = computed_position_component(pool, x);
     let y = computed_position_component(pool, y);
     Some(list(vec![ExtValue::LengthPct(x), ExtValue::LengthPct(y)]))
@@ -403,24 +202,24 @@ fn parse_origin_triple(
     input: &mut Input<'_>,
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
-) -> Option<(PosComponent, PosComponent, f32)> {
-    if let Some(x) = parse_component(input, pool, ctx, true, false) {
-        if let Some(y) = parse_component(input, pool, ctx, false, false) {
+) -> Option<(PosPart, PosPart, f32)> {
+    if let Some(x) = parse_pos_part(true, false, input, pool, ctx) {
+        if let Some(y) = parse_pos_part(false, false, input, pool, ctx) {
             return Some((x, y, next_depth(input, pool, ctx)));
         }
-        if matches!(x, PosComponent::Center) {
-            if let Some(x) = parse_side(&HORIZONTAL_SIDE, input, pool, ctx, false) {
+        if matches!(x, PosPart::Center) {
+            if let Some(x) = parse_side(true, false, input, pool, ctx) {
                 let depth = next_depth(input, pool, ctx);
-                return Some((x, PosComponent::Center, depth));
+                return Some((x, PosPart::Center, depth));
             }
         }
-        return Some((x, PosComponent::Center, 0.0));
+        return Some((x, PosPart::Center, 0.0));
     }
-    let y = parse_side(&VERTICAL_SIDE, input, pool, ctx, false)?;
-    let x = match parse_side(&HORIZONTAL_SIDE, input, pool, ctx, false) {
+    let y = parse_side(false, false, input, pool, ctx)?;
+    let x = match parse_side(true, false, input, pool, ctx) {
         Some(x) => x,
-        None if try_part(&CENTER, input, pool, ctx).is_some() => PosComponent::Center,
-        None => return Some((PosComponent::Center, y, 0.0)),
+        None if keyword_part(&CENTER, input, pool, ctx).is_some() => PosPart::Center,
+        None => return Some((PosPart::Center, y, 0.0)),
     };
     Some((x, y, next_depth(input, pool, ctx)))
 }
@@ -573,8 +372,8 @@ fn parse_translate_value(
     if try_part(&NONE, input, pool, ctx).is_some() {
         return Some(ExtValue::Keyword("none"));
     }
-    let tx = next_length_pct(input, pool, ctx)?;
-    let ty = next_length_pct(input, pool, ctx);
+    let tx = length_pct_part(input, pool, ctx)?;
+    let ty = length_pct_part(input, pool, ctx);
     let tz = ty.and_then(|_| next_px(input, pool, ctx)).unwrap_or(0.0);
     let ty = ty.unwrap_or(LengthPct::Px(0.0));
     let ty_is_zero = matches!(ty, LengthPct::Px(px) if px == 0.0);

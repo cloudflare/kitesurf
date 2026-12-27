@@ -11,7 +11,10 @@ use crate::properties::{lookup_property, property_meta, shorthand_longhands, Pro
 use crate::syntax::tokenizer::unescape_css;
 use crate::values::calc::eval_number;
 
-use super::syntax::{is_reserved_ident, parse_part, ComponentKind, ExtCtx, Input, Syntax};
+use super::syntax::{
+    comma_repeat, find_ci, is_reserved_ident, parse_part, rows, space_repeat, ComponentKind,
+    ExtCtx, Input, Syntax,
+};
 use super::value::{ExtValue, Sep};
 use super::ExtRow;
 
@@ -35,21 +38,11 @@ static PERCENT_ANY: Syntax = Syntax::Percent { min: f32::MIN };
 static STR: Syntax = Syntax::Str;
 
 const fn list(item: &'static Syntax) -> Syntax {
-    Syntax::Repeat {
-        item,
-        sep: Sep::Comma,
-        min: 1,
-        max: MAX_LIST,
-    }
+    comma_repeat(item, MAX_LIST)
 }
 
 const fn space_list(item: &'static Syntax) -> Syntax {
-    Syntax::Repeat {
-        item,
-        sep: Sep::Space,
-        min: 1,
-        max: MAX_LIST,
-    }
+    space_repeat(item, MAX_LIST)
 }
 
 static TIMING_FUNCTION: Syntax = Syntax::Custom(parse_timing_function);
@@ -159,117 +152,33 @@ static RANGE_END_ITEM: Syntax = Syntax::Custom(parse_range_end_item);
 static RANGE_START: Syntax = list(&RANGE_START_ITEM);
 static RANGE_END: Syntax = list(&RANGE_END_ITEM);
 
-pub static ROWS: &[ExtRow] = &[
-    ExtRow {
-        id: PropertyId::AnimationRangeEnd,
-        initial: "normal",
-        syntax: &RANGE_END,
-    },
-    ExtRow {
-        id: PropertyId::AnimationRangeStart,
-        initial: "normal",
-        syntax: &RANGE_START,
-    },
-    ExtRow {
-        id: PropertyId::AnimationComposition,
-        initial: "replace",
-        syntax: &COMPOSITION,
-    },
-    ExtRow {
-        id: PropertyId::AnimationDelay,
-        initial: "0s",
-        syntax: &DELAY,
-    },
-    ExtRow {
-        id: PropertyId::AnimationDirection,
-        initial: "normal",
-        syntax: &DIRECTION,
-    },
-    ExtRow {
-        id: PropertyId::AnimationDuration,
-        initial: "0s",
-        syntax: &DURATION,
-    },
-    ExtRow {
-        id: PropertyId::AnimationFillMode,
-        initial: "none",
-        syntax: &FILL_MODE,
-    },
-    ExtRow {
-        id: PropertyId::AnimationIterationCount,
-        initial: "1",
-        syntax: &ITERATION,
-    },
-    ExtRow {
-        id: PropertyId::AnimationName,
-        initial: "none",
-        syntax: &NAME,
-    },
-    ExtRow {
-        id: PropertyId::AnimationPlayState,
-        initial: "running",
-        syntax: &PLAY_STATE,
-    },
-    ExtRow {
-        id: PropertyId::AnimationTimingFunction,
-        initial: "ease",
-        syntax: &TIMING_FUNCTIONS,
-    },
-    ExtRow {
-        id: PropertyId::TransitionBehavior,
-        initial: "normal",
-        syntax: &BEHAVIOR,
-    },
-    ExtRow {
-        id: PropertyId::TransitionDelay,
-        initial: "0s",
-        syntax: &DELAY,
-    },
-    ExtRow {
-        id: PropertyId::TransitionDuration,
-        initial: "0s",
-        syntax: &DURATION,
-    },
-    ExtRow {
-        id: PropertyId::TransitionProperty,
-        initial: "all",
-        syntax: &PROPERTY,
-    },
-    ExtRow {
-        id: PropertyId::TransitionTimingFunction,
-        initial: "ease",
-        syntax: &TIMING_FUNCTIONS,
-    },
-    ExtRow {
-        id: PropertyId::ViewTransitionClass,
-        initial: "none",
-        syntax: &CLASS,
-    },
-    ExtRow {
-        id: PropertyId::ViewTransitionName,
-        initial: "none",
-        syntax: &VIEW_TRANSITION_NAME,
-    },
-    ExtRow {
-        id: PropertyId::WillChange,
-        initial: "auto",
-        syntax: &WILL_CHANGE,
-    },
-];
-
+pub static ROWS: &[ExtRow] = rows! {
+    AnimationRangeEnd => "normal", RANGE_END;
+    AnimationRangeStart => "normal", RANGE_START;
+    AnimationComposition => "replace", COMPOSITION;
+    AnimationDelay => "0s", DELAY;
+    AnimationDirection => "normal", DIRECTION;
+    AnimationDuration => "0s", DURATION;
+    AnimationFillMode => "none", FILL_MODE;
+    AnimationIterationCount => "1", ITERATION;
+    AnimationName => "none", NAME;
+    AnimationPlayState => "running", PLAY_STATE;
+    AnimationTimingFunction => "ease", TIMING_FUNCTIONS;
+    TransitionBehavior => "normal", BEHAVIOR;
+    TransitionDelay => "0s", DELAY;
+    TransitionDuration => "0s", DURATION;
+    TransitionProperty => "all", PROPERTY;
+    TransitionTimingFunction => "ease", TIMING_FUNCTIONS;
+    ViewTransitionClass => "none", CLASS;
+    ViewTransitionName => "none", VIEW_TRANSITION_NAME;
+    WillChange => "auto", WILL_CHANGE;
+};
 /// `auto` resolves to 0s while animation-timeline is the initial single auto.
 fn auto_duration(value: ExtValue) -> Option<ExtValue> {
     match value {
         ExtValue::Keyword("auto") => Some(ExtValue::Time(0.0)),
         _ => None,
     }
-}
-
-fn find_keyword(ident: &str, words: &[&'static str]) -> Option<&'static str> {
-    words
-        .iter()
-        .copied()
-        .find(|word| crate::ascii::eq_ci(ident, word))
 }
 
 fn ident_value(ident: String) -> ExtValue {
@@ -402,11 +311,8 @@ fn parse_view_transition_name(
     _ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
     let ident = take_ident(inp)?;
-    if crate::ascii::eq_ci(&ident, "none") {
-        return Some(ExtValue::Keyword("none"));
-    }
-    if crate::ascii::eq_ci(&ident, "match-element") {
-        return Some(ExtValue::Keyword("match-element"));
+    if let Some(keyword) = find_ci(&["none", "match-element"], &ident) {
+        return Some(ExtValue::Keyword(keyword));
     }
     if is_reserved_ident(&ident) || crate::ascii::eq_ci(&ident, "auto") {
         return None;
@@ -436,7 +342,7 @@ fn parse_timing_function(
 ) -> Option<ExtValue> {
     if inp.peek()?.kind() != ComponentKind::Function {
         let ident = take_ident(inp)?;
-        if let Some(keyword) = find_keyword(&ident, TIMING_KEYWORDS) {
+        if let Some(keyword) = find_ci(TIMING_KEYWORDS, &ident) {
             return Some(ExtValue::Keyword(keyword));
         }
         if crate::ascii::eq_ci(&ident, "step-start") {
@@ -519,7 +425,7 @@ fn parse_steps(inp: &mut Input<'_>, ctx: &ExtCtx<'_>) -> Option<ExtValue> {
     {
         inp.next_component()?;
         let ident = take_ident(inp)?;
-        position = find_keyword(&ident, STEP_POSITIONS)?;
+        position = find_ci(STEP_POSITIONS, &ident)?;
     }
     if position == "jump-none" && count <= 1 {
         return None;
