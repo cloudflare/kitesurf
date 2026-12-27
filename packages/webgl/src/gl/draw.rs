@@ -2920,14 +2920,9 @@ impl GlContext {
             vao: self.bound_vao,
             vao_layout_gen: vao.layout_gen,
         };
-        let mut inst_attr_mask = 0u64;
         if !cache_hit {
-            if self.attribute_layout_key == Some(layout_key) {
-                inst_attr_mask = self.attribute_inst_mask;
-            } else {
+            if self.attribute_layout_key != Some(layout_key) {
                 self.active_locs.clear();
-                // A `divisor > 0` attribute holds the same value for every vertex of one instance,
-                // so its slots fold once per instance instead of once per vertex lane.
                 for attrib in &compiled.attributes {
                     if attrib.builtin {
                         continue;
@@ -2939,26 +2934,9 @@ impl GlContext {
                         let slot = base_slot + (col * rows) as u32;
                         let location = attrib.location + col as u32;
                         self.active_locs.push((location, slot));
-                        let per_instance = vao
-                            .attribs
-                            .get(location as usize)
-                            .is_some_and(|attrib| attrib.enabled && attrib.divisor > 0);
-                        if per_instance {
-                            let bit = slot as usize;
-                            let count = rows.min(MAX_ATTRIB_SLOTS.saturating_sub(bit));
-                            if count > 0 {
-                                let bits = if count >= 64 {
-                                    u64::MAX
-                                } else {
-                                    (1u64 << count) - 1
-                                };
-                                inst_attr_mask |= bits << bit;
-                            }
-                        }
                     }
                 }
                 self.attribute_layout_key = Some(layout_key);
-                self.attribute_inst_mask = inst_attr_mask;
             }
             if self.vs_outputs.len() != total_slots {
                 self.vs_outputs.resize_with(total_slots, Lane16::zero);
@@ -2975,20 +2953,6 @@ impl GlContext {
                 self.last_vs_gen = (pid, program.vs_uniform_gen);
             }
             self.last_vs_draw = draw_key;
-            // Fold the vertex stage's uniforms once per draw; a repeat draw reuses the plan,
-            // and a stage the kernel declines leaves `None` so the batch runs the VM unchanged.
-            match program.vs_fast.as_ref() {
-                Some(kernel) => update_vs_plan(
-                    &mut self.vs_plan,
-                    &mut self.vs_scratch,
-                    kernel,
-                    &program.vs_uniforms,
-                    pid,
-                    program.vs_uniform_gen,
-                    inst_attr_mask,
-                ),
-                None => self.vs_plan = None,
-            }
         }
         // Triangles, Lines and Points batch whole instances into one raster pass; connected
         // primitives draw per instance so separate instances never join up.
@@ -3222,7 +3186,6 @@ impl GlContext {
                         &compiled.vs,
                         &program.vs_uniforms,
                         vs_sampler_set,
-                        self.vs_plan.as_mut().map(|cache| &mut cache.plan),
                         &self.used_verts,
                         first_instance,
                         group,
@@ -3279,7 +3242,6 @@ impl GlContext {
                         &compiled.vs,
                         &program.vs_uniforms,
                         vs_sampler_set,
-                        self.vs_plan.as_mut().map(|cache| &mut cache.plan),
                         indices,
                         first_instance,
                         group,

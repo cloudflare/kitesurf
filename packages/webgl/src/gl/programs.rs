@@ -369,7 +369,6 @@ impl GlContext {
             program.linked = false;
             program.compiled = None;
             program.fast_kernel = None;
-            program.vs_fast = None;
             program.vs_uniform_mask = Box::new([]);
             program.vs_reads_uniform_block = false;
             program.ubo_sync_generation = 0;
