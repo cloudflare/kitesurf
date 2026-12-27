@@ -58,6 +58,7 @@ impl super::ShapeTable {
             cold: Vec::new(),
             key_bloom: Vec::new(),
             names: Vec::new(),
+            symbols: hashbrown::HashSet::with_hasher(rustc_hash::FxBuildHasher),
             proto_epochs: [0; super::PROTO_EPOCH_BUCKETS],
             global_proto_epoch: 0,
             proto_write_epoch: 0,
@@ -69,6 +70,21 @@ impl super::ShapeTable {
             pending_computed: [(ShapeId::EMPTY, Atom::INVALID); super::PENDING_COMPUTED_LEN],
             pending_next: 0,
         }
+    }
+
+    /// Returns whether `atom` may create or reuse a shape without exceeding `MAX_SHAPE_SYMBOLS`.
+    /// Non-collectable keys and local symbols already rooted in `self.symbols` are always allowed.
+    #[inline(always)]
+    pub(super) fn symbol_allowed_in_shape(&self, atom: Atom) -> bool {
+        let Some(id) = super::collectable_symbol(atom) else {
+            return true;
+        };
+        self.symbols.len() < super::MAX_SHAPE_SYMBOLS || self.symbols.contains(&id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn symbol_count(&self) -> usize {
+        self.symbols.len()
     }
 
     /// Promotes a `(parent, atom)` pair past `MAX_COMPUTED_SHAPE_PROPS` only on its second miss,
@@ -89,7 +105,7 @@ impl super::ShapeTable {
     /// Extends `expects_computed` with the repeat gate so slow-path `set_element` writes match
     /// `transition_computed` and keep repeated computed records out of dictionaries.
     pub(crate) fn admit_computed(&mut self, shape: ShapeId, atom: Atom) -> bool {
-        if super::collectable_symbol(atom).is_some() {
+        if !self.symbol_allowed_in_shape(atom) {
             return false;
         }
         if self.expects_computed(shape, atom) {

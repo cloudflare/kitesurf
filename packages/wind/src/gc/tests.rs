@@ -834,6 +834,54 @@ fn a_dictionary_lets_go_of_the_symbols_it_no_longer_has() {
 }
 
 #[test]
+fn shape_symbol_survives_full_collection() {
+    let mut heap = Heap::new();
+    let (kept, unshaped) = (
+        heap.alloc_symbol(None, false),
+        heap.alloc_symbol(None, false),
+    );
+    let shape = heap.shapes.transition(
+        crate::value::ShapeId::EMPTY,
+        crate::Atom::from_symbol(kept),
+        crate::PropertyFlags::DEFAULT,
+    );
+    assert!(shape.is_dynamic());
+    assert!(heap.shapes.names_symbol(kept));
+    assert!(!heap.shapes.names_symbol(unshaped));
+    let stats = collect(&mut heap, &[], &mut NoopHostHooks);
+    assert!(stats.full);
+    assert!(heap.symbol(kept).is_some());
+    assert!(heap.symbol(unshaped).is_none());
+}
+
+#[cfg(not(feature = "gc_zeal"))]
+#[test]
+fn loop_of_many_symbol_keys_keeps_shapes_and_symbols_bounded() {
+    let mut engine = crate::Engine::new().expect("engine");
+    let shapes_before = engine.realm().vm.heap.shapes.len();
+    let symbols_before = engine.realm().vm.heap.symbols.live_len();
+    engine
+        .eval_script(
+            "const keys = [];
+            for (let k = 0; k < 16; k++) keys.push('k' + k);
+            for (let i = 0; i < 100000; i++) {
+                const o = {};
+                o[keys[i & 15]] = 1;
+                o[Symbol()] = i;
+            }",
+        )
+        .expect("eval");
+    engine
+        .realm_mut()
+        .vm
+        .collect_garbage(&mut crate::DefaultHost);
+    let heap = &engine.realm().vm.heap;
+    assert_eq!(heap.shapes.symbol_count(), crate::shape::MAX_SHAPE_SYMBOLS);
+    assert!(heap.shapes.len() <= shapes_before + crate::shape::MAX_SHAPE_SYMBOLS + 64);
+    assert!(heap.symbols.live_len() <= symbols_before + crate::shape::MAX_SHAPE_SYMBOLS + 64);
+}
+
+#[test]
 fn plain_objects_and_arrays_mark_prototypes_slots_and_elements() {
     let mut heap = Heap::new();
     let (
