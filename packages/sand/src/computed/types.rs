@@ -853,12 +853,12 @@ pub struct ExtStyle(pub Box<[(PropertyId, ExtValue)]>);
 /// Visual effects stored in the pool's effects table.
 #[derive(Clone, Debug, Default)]
 pub struct EffectsStyle {
+    pub clip_path: Option<ClipPathSpec>,
     pub box_shadows: Vec<BoxShadow>,
     pub text_shadows: Vec<TextShadow>,
     pub transforms: Vec<TransformOp>,
     pub filters: Vec<FilterOp>,
     pub background_images: Vec<BgImage>,
-    pub clip_path: Option<ClipPathSpec>,
 }
 
 // Inner effects lack Eq/Hash; compare fields and hash canonical float bits.
@@ -992,11 +992,13 @@ macro_rules! style_struct {
 
         impl Default for $name {
             fn default() -> Self {
-                Self { $($field: $default,)* }
+                Self::DEFAULT
             }
         }
 
         impl $name {
+            pub(crate) const DEFAULT: Self = Self { $($field: $default,)* };
+
             pub(crate) fn canonical(self) -> Self {
                 Self { $($field: self.$field.canon_field(),)* }
             }
@@ -1013,29 +1015,28 @@ macro_rules! style_struct {
 style_struct! {
     /// Compact computed style for one box, with cold values interned by id.
     ComputedBox {
+        width: LengthPctAuto = LengthPctAuto::Auto, height: LengthPctAuto = LengthPctAuto::Auto,
+        margin: [LengthPctAuto; 4] = [LengthPctAuto::Px(0.0); 4],
+        padding: [LengthPct; 4] = [LengthPct::Px(0.0); 4],
+        border_width: [f32; 4] = [0.0; 4],
+        flags: u32 = INITIAL_FLAGS, font_size: f32 = 16.0,
+        line_height: LineHeightValue = LineHeightValue::Normal,
+        font_family: FontFamilyId = FontFamilyId(0), font_weight: f32 = 400.0,
+        rare_layout: RareLayoutId = RareLayoutId(0), paint: PaintStyleId = PaintStyleId(0),
+        custom_props: CustomPropsId = CustomPropsId(0), ext: ExtId = ExtId(0),
+        font_style: FontStyle = FontStyle::Normal,
         display: DisplayMode = DisplayMode::Inline, position: PositionKind = PositionKind::Static,
         float: FloatSide = FloatSide::None, clear: ClearSide = ClearSide::None,
         box_sizing: BoxSizing = BoxSizing::ContentBox,
         writing_mode: WritingMode = WritingMode::HorizontalTb,
         text_orientation: TextOrientation = TextOrientation::Mixed,
         direction: Direction = Direction::Ltr,
-        width: LengthPctAuto = LengthPctAuto::Auto, height: LengthPctAuto = LengthPctAuto::Auto,
-        margin: [LengthPctAuto; 4] = [LengthPctAuto::Px(0.0); 4],
-        padding: [LengthPct; 4] = [LengthPct::Px(0.0); 4],
-        border_width: [f32; 4] = [0.0; 4],
         overflow_x: OverflowMode = OverflowMode::Visible, overflow_y: OverflowMode = OverflowMode::Visible,
-        flags: u32 = INITIAL_FLAGS, font_size: f32 = 16.0,
-        line_height: LineHeightValue = LineHeightValue::Normal,
-        font_family: FontFamilyId = FontFamilyId(0),
-        generic_family: GenericFamily = GenericFamily::Serif, font_weight: f32 = 400.0,
-        font_style: FontStyle = FontStyle::Normal, text_align: TextAlign = TextAlign::Start,
+        generic_family: GenericFamily = GenericFamily::Serif, text_align: TextAlign = TextAlign::Start,
         white_space: WhiteSpaceMode = WhiteSpaceMode::Normal,
         text_wrap: TextWrapStyle = TextWrapStyle::Auto,
         word_break: WordBreak = WordBreak::Normal, overflow_wrap: OverflowWrap = OverflowWrap::Normal,
         line_break: LineBreakMode = LineBreakMode::Auto,
-        rare_layout: RareLayoutId = RareLayoutId(0), paint: PaintStyleId = PaintStyleId(0),
-        custom_props: CustomPropsId = CustomPropsId(0),
-        ext: ExtId = ExtId(0),
     }
     hash: |self, state| {
         // Pack the small enum fields and flags into u64 words to cut hasher calls.
@@ -1093,46 +1094,45 @@ style_struct! {
     /// Cold layout properties stored in the pool's rare table.
     RareLayout {
         inset: [LengthPctAuto; 4] = [LengthPctAuto::Auto; 4],
-        min_width: LengthPctAuto = LengthPctAuto::Auto,
-        min_height: LengthPctAuto = LengthPctAuto::Auto,
-        max_width: LengthPctAuto = LengthPctAuto::Auto,
-        max_height: LengthPctAuto = LengthPctAuto::Auto,
+        min_width: LengthPctAuto = LengthPctAuto::Auto, min_height: LengthPctAuto = LengthPctAuto::Auto,
+        max_width: LengthPctAuto = LengthPctAuto::Auto, max_height: LengthPctAuto = LengthPctAuto::Auto,
         aspect_ratio: AspectRatio = AspectRatio::auto(), z_index: Option<i32> = None, order: i32 = 0,
-        flex_direction: FlexDirection = FlexDirection::Row, flex_wrap: FlexWrap = FlexWrap::NoWrap,
         flex_grow: f32 = 0.0, flex_shrink: f32 = 1.0,
         flex_basis: LengthPctAuto = LengthPctAuto::Auto,
+        row_gap: GapValue = GapValue::Normal, column_gap: GapValue = GapValue::Normal,
+        border_spacing: (f32, f32) = (0.0, 0.0),
+        letter_spacing: LengthPct = LengthPct::Px(0.0), word_spacing: LengthPct = LengthPct::Px(0.0),
+        text_indent: LengthPct = LengthPct::Px(0.0), tab_size: TabSize = TabSize::Number(8.0),
+        column_width: Option<f32> = None, grid: GridStyleId = GridStyleId(0),
+        container_name: FontFamilyId = FontFamilyId(0), line_clamp: u32 = 0,
+        content: AtomId = AtomId::EMPTY, column_count: u16 = 0,
+        flex_direction: FlexDirection = FlexDirection::Row, flex_wrap: FlexWrap = FlexWrap::NoWrap,
         align_items: AlignValue = AlignValue::Normal, align_self: AlignValue = AlignValue::Auto,
         align_content: AlignValue = AlignValue::Normal,
         justify_content: AlignValue = AlignValue::Normal,
         justify_items: AlignValue = AlignValue::Normal, justify_self: AlignValue = AlignValue::Auto,
-        row_gap: GapValue = GapValue::Normal, column_gap: GapValue = GapValue::Normal,
         table_layout: TableLayoutMode = TableLayoutMode::Auto,
         border_collapse: BorderCollapse = BorderCollapse::Separate,
-        border_spacing: (f32, f32) = (0.0, 0.0), caption_side: CaptionSide = CaptionSide::Top,
-        letter_spacing: LengthPct = LengthPct::Px(0.0), word_spacing: LengthPct = LengthPct::Px(0.0),
-        text_indent: LengthPct = LengthPct::Px(0.0), text_indent_flags: u8 = 0, tab_size: TabSize = TabSize::Number(8.0),
+        caption_side: CaptionSide = CaptionSide::Top, text_indent_flags: u8 = 0,
         list_style_type: ListStyleType = ListStyleType::Disc,
-        column_count: u16 = 0, column_width: Option<f32> = None,
-        orphans: u8 = 2, widows: u8 = 2, grid: GridStyleId = GridStyleId(0),
-        container_type: u8 = 0, container_name: FontFamilyId = FontFamilyId(0),
-        box_orient_vertical: bool = false, line_clamp: u32 = 0,
-        content: AtomId = AtomId::EMPTY,
+        orphans: u8 = 2, widows: u8 = 2, container_type: u8 = 0,
+        box_orient_vertical: bool = false,
     }
 }
 
 style_struct! {
     /// Paint properties stored in the pool's paint table.
     PaintStyle {
-        color: Rgba8 = Rgba8::BLACK, color_full: Option<Color> = None,
-        background_color: Rgba8 = Rgba8::TRANSPARENT,
+        color_full: Option<Color> = None,
+        border_radius: [CornerRadius; 4] = [CornerRadius { x: LengthPct::Px(0.0), y: LengthPct::Px(0.0) }; 4],
+        opacity: f32 = 1.0, outline_width: f32 = 3.0, outline_offset: f32 = 0.0,
+        effects: EffectsStyleId = EffectsStyleId(0),
+        color: Rgba8 = Rgba8::BLACK, background_color: Rgba8 = Rgba8::TRANSPARENT,
         border_color: [Option<Rgba8>; 4] = [None; 4],
         border_style: [BorderStyle; 4] = [BorderStyle::None; 4],
-        border_radius: [CornerRadius; 4] = [CornerRadius { x: LengthPct::Px(0.0), y: LengthPct::Px(0.0) }; 4],
-        opacity: f32 = 1.0, visibility: Visibility = Visibility::Visible,
-        mix_blend_mode: BlendMode = BlendMode::Normal,
-        outline_width: f32 = 3.0, outline_style: OutlineStyle = OutlineStyle::Style(BorderStyle::None),
+        visibility: Visibility = Visibility::Visible, mix_blend_mode: BlendMode = BlendMode::Normal,
+        outline_style: OutlineStyle = OutlineStyle::Style(BorderStyle::None),
         outline_color: Option<Rgba8> = None,
-        outline_offset: f32 = 0.0, effects: EffectsStyleId = EffectsStyleId(0),
         text_decoration_line: u8 = 0, text_decoration_color: Option<Rgba8> = None,
     }
     eq: |self, other| {
@@ -1191,8 +1191,17 @@ impl PaintStyle {
     }
 }
 
-const _: () = assert!(std::mem::size_of::<ComputedBox>() <= 200);
+// Exact compact sizes; a larger value means padding or a bloated field slipped in.
+const _: () = assert!(std::mem::size_of::<ComputedBox>() == 196);
+const _: () = assert!(std::mem::size_of::<RareLayout>() == 264);
+const _: () = assert!(std::mem::size_of::<PaintStyle>() == 180);
+const _: () = assert!(std::mem::size_of::<FontStyle>() == 2);
 const _: () = assert!(std::mem::size_of::<LengthPct>() == 12);
+const _: () = assert!(std::mem::size_of::<LengthPctAuto>() == 12);
+const _: () = assert!(std::mem::size_of::<CustomPropsEntry>() == 16);
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<EffectsStyle>() == 272);
 
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(std::mem::size_of::<ComputedBox>() <= 200);
+const _: () = assert!(std::mem::size_of::<EffectsStyle>() == 212);

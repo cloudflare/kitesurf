@@ -154,8 +154,9 @@ impl CustomPropView {
     }
 }
 
-fn custom_prop_key(name: AtomId, value: Option<AtomId>) -> u64 {
+fn custom_prop_key(parent: CustomPropsId, name: AtomId, value: Option<AtomId>) -> u64 {
     let mut hasher = FxHasher::default();
+    parent.hash(&mut hasher);
     name.hash(&mut hasher);
     value.hash(&mut hasher);
     hasher.finish()
@@ -245,17 +246,17 @@ impl HashSlots {
 }
 
 #[derive(Clone, Debug)]
-struct Interner<T, Id> {
+struct Interner<T: 'static, Id> {
     items: Vec<T>,
-    // Mirror of items[0] so get() never indexes out of bounds.
-    initial: T,
+    // Static initial value so get() never indexes out of bounds.
+    initial: &'static T,
     slots: HashSlots,
     _id: std::marker::PhantomData<Id>,
 }
 
 impl<T: Clone + Eq + Hash, Id: PoolIndex> Interner<T, Id> {
-    /// Build an interner with an initial item and no storage until first use.
-    fn with_initial_lazy(initial: T) -> Self {
+    /// Build an interner with a static initial item and no storage until first use.
+    fn with_initial_lazy(initial: &'static T) -> Self {
         Self {
             initial,
             items: Vec::new(),
@@ -266,7 +267,7 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> Interner<T, Id> {
 
     #[inline(never)]
     fn intern(&mut self, value: T) -> Id {
-        if self.slots.is_empty() && self.initial == value {
+        if self.slots.is_empty() && *self.initial == value {
             return Id::from_index(0);
         }
         self.ensure_slots();
@@ -279,7 +280,7 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> Interner<T, Id> {
 
     #[inline(never)]
     fn intern_ref(&mut self, value: &T) -> Id {
-        if self.slots.is_empty() && &self.initial == value {
+        if self.slots.is_empty() && self.initial == value {
             return Id::from_index(0);
         }
         self.ensure_slots();
@@ -291,7 +292,7 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> Interner<T, Id> {
     }
 
     fn get(&self, id: Id) -> &T {
-        self.items.get(id.index()).unwrap_or(&self.initial)
+        self.items.get(id.index()).unwrap_or(self.initial)
     }
 
     fn release_lookup(&mut self) {
@@ -302,7 +303,7 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> Interner<T, Id> {
     fn ensure_slots(&mut self) {
         if self.slots.is_empty() {
             if self.items.is_empty() {
-                self.items.push(self.initial.clone());
+                self.items.push((*self.initial).clone());
             }
             let items = &self.items;
             self.slots
@@ -335,13 +336,13 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> Interner<T, Id> {
 }
 
 #[derive(Clone, Debug)]
-struct InheritedInterner<T, Id> {
+struct InheritedInterner<T: 'static, Id> {
     inner: Interner<T, Id>,
     inherited: Vec<Id>,
 }
 
 impl<T: Clone + Eq + Hash, Id: PoolIndex> InheritedInterner<T, Id> {
-    fn with_initial_lazy(initial: T) -> Self {
+    fn with_initial_lazy(initial: &'static T) -> Self {
         Self {
             inner: Interner::with_initial_lazy(initial),
             inherited: Vec::new(),
@@ -392,11 +393,24 @@ impl<T: Clone + Eq + Hash, Id: PoolIndex> InheritedInterner<T, Id> {
     }
 }
 
+// Interner keeps only vector headers plus a static initial pointer.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<Interner<ComputedBox, StyleId>>() == 56);
+
 static INITIAL_EXT: OnceLock<ExtStyle> = OnceLock::new();
 static INITIAL_GRID: OnceLock<grid::GridStyle> = OnceLock::new();
 static INITIAL_EFFECTS: OnceLock<EffectsStyle> = OnceLock::new();
 const INITIAL_FONT_FAMILY: &[String] = &[];
+static INITIAL_FONT_FAMILY_NAMES: Vec<String> = Vec::new();
 static INITIAL_CALC: CalcNode = CalcNode::Linear { px: 0.0, pct: 0.0 };
+static INITIAL_BOX: ComputedBox = ComputedBox::DEFAULT;
+static INITIAL_RARE_LAYOUT: RareLayout = RareLayout::DEFAULT;
+static INITIAL_PAINT: PaintStyle = PaintStyle::DEFAULT;
+static INITIAL_CUSTOM_PROP: CustomPropsEntry = CustomPropsEntry {
+    parent: CustomPropsId(0),
+    name: AtomId::EMPTY,
+    value: None,
+};
 
 fn initial_ext() -> &'static ExtStyle {
     INITIAL_EXT.get_or_init(ExtStyle::default)
@@ -434,11 +448,11 @@ struct ColdPools {
 impl ColdPools {
     fn new() -> Self {
         Self {
-            exts: InheritedInterner::with_initial_lazy(initial_ext().clone()),
-            font_families: Interner::with_initial_lazy(Vec::new()),
-            grids: Interner::with_initial_lazy(initial_grid().clone()),
-            effects: Interner::with_initial_lazy(initial_effects().clone()),
-            calc_exprs: Interner::with_initial_lazy(CalcNode::Linear { px: 0.0, pct: 0.0 }),
+            exts: InheritedInterner::with_initial_lazy(initial_ext()),
+            font_families: Interner::with_initial_lazy(&INITIAL_FONT_FAMILY_NAMES),
+            grids: Interner::with_initial_lazy(initial_grid()),
+            effects: Interner::with_initial_lazy(initial_effects()),
+            calc_exprs: Interner::with_initial_lazy(&INITIAL_CALC),
         }
     }
 }
@@ -457,7 +471,7 @@ struct CustomPropIndex {
 /// Atom table built on first intern so an unused pool allocates nothing.
 /// `None` behaves exactly like a fresh table holding only the empty atom.
 #[derive(Clone, Debug, Default)]
-struct LazyAtomTable(Option<AtomTable>);
+struct LazyAtomTable(Option<Box<AtomTable>>);
 
 impl LazyAtomTable {
     fn get(&self, value: &str) -> Option<AtomId> {
@@ -469,7 +483,9 @@ impl LazyAtomTable {
     }
 
     fn intern(&mut self, value: &str) -> AtomId {
-        self.0.get_or_insert_with(AtomTable::new).intern(value)
+        self.0
+            .get_or_insert_with(|| Box::new(AtomTable::new()))
+            .intern(value)
     }
 
     fn resolve(&self, id: AtomId) -> &str {
@@ -477,12 +493,12 @@ impl LazyAtomTable {
     }
 
     fn byte_len(&self) -> usize {
-        self.0.as_ref().map_or(0, AtomTable::byte_len)
+        self.0.as_ref().map_or(0, |table| table.byte_len())
     }
 
     #[cfg(test)]
     fn len(&self) -> usize {
-        self.0.as_ref().map_or(1, AtomTable::len)
+        self.0.as_ref().map_or(1, |table| table.len())
     }
 
     fn release_lookup(&mut self) {
@@ -500,7 +516,7 @@ pub struct StylePool {
     paints: InheritedInterner<PaintStyle, PaintStyleId>,
     custom_props: Interner<CustomPropsEntry, CustomPropsId>,
     custom_prop_values: LazyAtomTable,
-    custom_prop_cache: FxHashMap<(CustomPropsId, u64), CustomPropsId>,
+    custom_prop_cache: FxHashMap<u64, CustomPropsId>,
     custom_prop_index: RefCell<CustomPropIndex>,
     custom_prop_view: CustomPropView,
     expanded_kept_bytes: usize,
@@ -509,7 +525,7 @@ pub struct StylePool {
     var_produced_limit: usize,
     pub(crate) root_line_height: f32,
     inherited_custom_cache: Vec<u32>,
-    ext_initials: RefCell<Vec<Option<ExtValue>>>,
+    ext_initials: RefCell<FxHashMap<PropertyId, ExtValue>>,
     cold: Option<Box<ColdPools>>,
     atoms: LazyAtomTable,
     transform_scratch: Vec<shadows_transforms::TransformOp>,
@@ -538,14 +554,10 @@ macro_rules! cold_getter {
 impl StylePool {
     pub fn new() -> Self {
         Self {
-            boxes: Interner::with_initial_lazy(ComputedBox::default()),
-            rares: InheritedInterner::with_initial_lazy(RareLayout::default()),
-            paints: InheritedInterner::with_initial_lazy(PaintStyle::default()),
-            custom_props: Interner::with_initial_lazy(CustomPropsEntry {
-                parent: CustomPropsId(0),
-                name: AtomId::EMPTY,
-                value: None,
-            }),
+            boxes: Interner::with_initial_lazy(&INITIAL_BOX),
+            rares: InheritedInterner::with_initial_lazy(&INITIAL_RARE_LAYOUT),
+            paints: InheritedInterner::with_initial_lazy(&INITIAL_PAINT),
+            custom_props: Interner::with_initial_lazy(&INITIAL_CUSTOM_PROP),
             custom_prop_values: LazyAtomTable::default(),
             custom_prop_cache: FxHashMap::default(),
             custom_prop_index: RefCell::new(CustomPropIndex::default()),
@@ -556,7 +568,7 @@ impl StylePool {
             var_produced_limit: MAX_VAR_PRODUCED_PER_PASS,
             root_line_height: 19.2,
             inherited_custom_cache: Vec::new(),
-            ext_initials: RefCell::new(Vec::new()),
+            ext_initials: RefCell::new(FxHashMap::default()),
             cold: None,
             atoms: LazyAtomTable::default(),
             transform_scratch: Vec::new(),
@@ -594,20 +606,11 @@ impl StylePool {
     }
 
     pub(crate) fn ext_initial_cached(&self, id: PropertyId) -> Option<ExtValue> {
-        self.ext_initials
-            .borrow()
-            .get(id as usize)
-            .cloned()
-            .flatten()
+        self.ext_initials.borrow().get(&id).cloned()
     }
 
     pub(crate) fn cache_ext_initial(&self, id: PropertyId, value: ExtValue) {
-        let mut initials = self.ext_initials.borrow_mut();
-        let at = id as usize;
-        if initials.len() <= at {
-            initials.resize(at + 1, None);
-        }
-        initials[at] = Some(value);
+        self.ext_initials.borrow_mut().insert(id, value);
     }
 
     cold_getter! {
@@ -855,7 +858,7 @@ impl StylePool {
         name: AtomId,
         value: Option<AtomId>,
     ) -> CustomPropsId {
-        let key = (parent, custom_prop_key(name, value));
+        let key = custom_prop_key(parent, name, value);
         let id = self.custom_props.intern(CustomPropsEntry {
             parent,
             name,
@@ -902,7 +905,7 @@ impl StylePool {
         name: AtomId,
         value: Option<AtomId>,
     ) -> Option<CustomPropsId> {
-        let key = (parent, custom_prop_key(name, value));
+        let key = custom_prop_key(parent, name, value);
         let id = *self.custom_prop_cache.get(&key)?;
         let entry = self.custom_props.get(id);
         let matches = entry.parent == parent && entry.name == name && entry.value == value;
