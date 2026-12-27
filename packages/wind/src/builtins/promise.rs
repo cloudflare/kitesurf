@@ -141,8 +141,8 @@ fn install_statics(vm: &mut Vm, ctor: ObjectId, promise: &mut PromiseIntrinsics)
         ("allSettled", combinators::promise_all_settled, 1),
         ("any", combinators::promise_any, 1),
         ("race", combinators::promise_race, 1),
-        ("withResolvers", statics::promise_with_resolvers, 0),
-        ("try", statics::promise_try, 1),
+        ("withResolvers", combinators::promise_with_resolvers, 0),
+        ("try", combinators::promise_try, 1),
     ];
     for (name, func, length) in methods {
         method(vm, ctor, name, func, length);
@@ -184,7 +184,7 @@ fn prelude_resolve(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) ->
 
 fn prelude_capability(vm: &mut Vm, host: Host<'_>, _this: Value, _args: &[Value]) -> R<Value> {
     let ctor = protocol::object_value(vm.intrinsics.promise.ctor);
-    statics::promise_with_resolvers(vm, host, ctor, &[])
+    combinators::promise_with_resolvers(vm, host, ctor, &[])
 }
 
 /// The async iteration that is still JavaScript works on these. They use the original
@@ -209,6 +209,8 @@ fn install_prelude_helpers(vm: &mut Vm) {
 #[inline(never)]
 pub fn install_promise_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
     let base = vm.enter_roots();
+    let mut host = crate::DefaultHost;
+    combinators::capture_combinators(vm, &mut host);
     global_fn(vm, "queueMicrotask", jobs::queue_microtask);
     install_prelude_helpers(vm);
     let prototype = vm.atom_prototype;

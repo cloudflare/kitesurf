@@ -102,22 +102,21 @@ fn promise_costs_are_records_and_jobs_not_closures() {
     }
 }
 
-/// Plain `all`/`allSettled` on plain arrays allocate only the combinator record, one function,
-/// and `race` over values that have settled allocates none.
-/// Other combinators or non-plain inputs also create the resolving pair.
+/// Plain `all` on plain arrays allocates only the combinator record and one function, and
+/// `race` over settled values allocates none. Self-hosted paths create the resolving pair.
 #[test]
 fn combinators_create_no_functions_that_nobody_can_see() {
     let setup = "const done = Promise.resolve(1), no = Promise.reject(1), \
                  own = Promise.resolve(1); own.then = own.then; no.catch(() => {});";
     for (body, expected) in [
         ("Promise.all([done, i, done]);", 1),
-        ("Promise.allSettled([done, i, done]);", 1),
-        ("Promise.allSettled([done, no, i]);", 1),
-        ("Promise.any([no, done]);", 3),
+        ("Promise.allSettled([done, i, done]);", 2),
+        ("Promise.allSettled([done, no, i]);", 2),
+        ("Promise.any([no, done]);", 2),
         ("Promise.race([done, i]);", 0),
-        ("Promise.all([own, done]);", 4),
-        ("Promise.allSettled([own, done]);", 5),
-        ("Promise.any([own, done]);", 4),
+        ("Promise.all([own, done]);", 2),
+        ("Promise.allSettled([own, done]);", 2),
+        ("Promise.any([own, done]);", 2),
         ("Promise.race([own, done]);", 2),
     ] {
         assert_eq!(cost_per_pass(setup, body).functions, expected, "{body}");

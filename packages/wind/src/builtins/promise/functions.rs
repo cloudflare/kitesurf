@@ -17,7 +17,7 @@ use crate::vm::ops::to_string_value_with_host;
 use crate::vm::{Vm, is_callable, thrown_error};
 
 use super::jobs::{Job, enqueue};
-use super::{combinators, protocol, state};
+use super::{protocol, state};
 
 /// All of these functions have the same two properties, so a shape that already has them
 /// turns creating one into a single allocation. The caller roots what `slots` refers to.
@@ -269,13 +269,9 @@ pub(crate) fn call(vm: &mut Vm, host: Host<'_>, function: ObjectId, args: &[Valu
                 }
             }
             NativeSlots::ResolveUrl { referrer } => resolve_url(vm, host, referrer, value),
-            NativeSlots::Element {
-                combinator,
-                index,
-                outcome,
-            } => {
-                combinators::settle_element(vm, host, combinator, index, outcome, value)?;
-                Ok(Value::UNDEFINED)
+            NativeSlots::Element { index, outcome, .. } => {
+                let _ = (index, outcome);
+                Err(err(ErrorKind::InternalError, "function has no state"))
             }
             NativeSlots::Combinator { .. } => {
                 Err(err(ErrorKind::InternalError, "function has no state"))
