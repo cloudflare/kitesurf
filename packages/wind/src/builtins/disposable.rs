@@ -214,9 +214,9 @@ fn resolve_ctor_proto(
         {
             return Ok(proto);
         }
-    }
-    if let Some(proto) = get_property(vm, host, callee, proto_atom)?.as_object() {
-        return Ok(proto);
+        if let Some(proto) = get_property(vm, host, callee, proto_atom)?.as_object() {
+            return Ok(proto);
+        }
     }
     fallback
         .or(vm.intrinsics.object_proto)
