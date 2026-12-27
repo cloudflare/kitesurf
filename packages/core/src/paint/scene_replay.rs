@@ -3653,10 +3653,9 @@ fn scale_rgba_bilinear(src: &[u8], sw: u32, sh: u32, dst: &mut Vec<u8>, dw: u32,
         let wx = ((fx - x0 as f32) * 256.0 + 0.5) as u32;
         x_table.push((x0, x1, wx));
     }
-    dst.clear();
+    // The loop overwrites every output byte, so skip the zero-fill when reused.
     dst.resize(dst_len, 0);
     let src_px = src.as_chunks::<4>().0;
-    let rb_bias = 32768u64 + (32768u64 << 32);
     for dy in 0..dh as usize {
         let fy = ((dy as f32 + 0.5) * sy_scale - 0.5).clamp(0.0, max_sy);
         let y0 = fy.floor() as usize;
@@ -3672,27 +3671,184 @@ fn scale_rgba_bilinear(src: &[u8], sw: u32, sh: u32, dst: &mut Vec<u8>, dw: u32,
         let Some(dst_row) = dst.get_mut(dy * dst_stride..(dy + 1) * dst_stride) else {
             return false;
         };
-        let dst_px = dst_row.as_chunks_mut::<4>().0;
-        for (px_dst, &(x0, x1, wx)) in dst_px.iter_mut().zip(x_table.iter()) {
-            let iwx = 256 - wx;
-            let p00 = row0[x0];
-            let p10 = row0[x1];
-            let p01 = row1[x0];
-            let p11 = row1[x1];
-            let iwx64 = u64::from(iwx);
-            let wx64 = u64::from(wx);
-            let top_rb = pack_rb_u64(p00) * iwx64 + pack_rb_u64(p10) * wx64;
-            let bot_rb = pack_rb_u64(p01) * iwx64 + pack_rb_u64(p11) * wx64;
-            // R and B sit in 32-bit lanes; each blend sum stays under 2^24, so
-            // `>> 16` gives R at bits 0..8 and B at bits 32..40 with no carry.
-            let rb = (top_rb * u64::from(iwy) + bot_rb * u64::from(wy) + rb_bias) >> 16;
-            let top_g = u32::from(p00[1]) * iwx + u32::from(p10[1]) * wx;
-            let bot_g = u32::from(p01[1]) * iwx + u32::from(p11[1]) * wx;
-            let g = ((top_g * iwy + bot_g * wy + 32768) >> 16) as u8;
-            *px_dst = [(rb & 0xFF) as u8, g, ((rb >> 32) & 0xFF) as u8, 255];
-        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        scale_row_simd(row0, row1, &x_table, iwy, wy, dst_row);
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+        blend_pixels_scalar(
+            row0,
+            row1,
+            &x_table,
+            iwy,
+            wy,
+            dst_row.as_chunks_mut::<4>().0,
+        );
     }
     true
+}
+
+/// Blends destination pixels with the scalar fixed-point formula.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn blend_pixels_scalar(
+    row0: &[[u8; 4]],
+    row1: &[[u8; 4]],
+    x_entries: &[(usize, usize, u32)],
+    iwy: u32,
+    wy: u32,
+    dst_px: &mut [[u8; 4]],
+) {
+    for (px_dst, &(x0, x1, wx)) in dst_px.iter_mut().zip(x_entries) {
+        *px_dst = blend_pixel(row0, row1, x0, x1, wx, iwy, wy);
+    }
+}
+
+/// Blends one opaque RGBA pixel with the scalar fixed-point formula.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+#[inline(always)]
+fn blend_pixel(
+    row0: &[[u8; 4]],
+    row1: &[[u8; 4]],
+    x0: usize,
+    x1: usize,
+    wx: u32,
+    iwy: u32,
+    wy: u32,
+) -> [u8; 4] {
+    let p00 = row0[x0];
+    let p10 = row0[x1];
+    let p01 = row1[x0];
+    let p11 = row1[x1];
+    let iwx = 256 - wx;
+    let iwx64 = u64::from(iwx);
+    let wx64 = u64::from(wx);
+    let top_rb = pack_rb_u64(p00) * iwx64 + pack_rb_u64(p10) * wx64;
+    let bot_rb = pack_rb_u64(p01) * iwx64 + pack_rb_u64(p11) * wx64;
+    // R and B sit in 32-bit lanes; each blend sum stays under 2^24, so
+    // `>> 16` gives R at bits 0..8 and B at bits 32..40 with no carry.
+    let rb_bias = 32768u64 + (32768u64 << 32);
+    let rb = (top_rb * u64::from(iwy) + bot_rb * u64::from(wy) + rb_bias) >> 16;
+    let top_g = u32::from(p00[1]) * iwx + u32::from(p10[1]) * wx;
+    let bot_g = u32::from(p01[1]) * iwx + u32::from(p11[1]) * wx;
+    let g = ((top_g * iwy + bot_g * wy + 32768) >> 16) as u8;
+    [(rb & 0xFF) as u8, g, ((rb >> 32) & 0xFF) as u8, 255]
+}
+
+/// Per-row vertical weights broadcast for the 4-channel SIMD blend lanes.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+#[derive(Clone, Copy)]
+struct RowWeights {
+    iwy: core::arch::wasm32::v128,
+    wy: core::arch::wasm32::v128,
+    bias: core::arch::wasm32::v128,
+    v256: core::arch::wasm32::v128,
+}
+
+/// Expands two RGBA pixels into a `u16x8`: lanes 0..4 for `a`, lanes 4..8 for `b`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+#[inline(always)]
+fn tap_u16x8(a: u32, b: u32) -> core::arch::wasm32::v128 {
+    use core::arch::wasm32::{u16x8_extend_low_u8x16, u32x4};
+    u16x8_extend_low_u8x16(u32x4(a, b, 0, 0))
+}
+
+/// Repeats one 0..=256 weight across all four `u16` lanes of a `u64`.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+#[inline(always)]
+fn splat_u16_x4(w: u32) -> u64 {
+    u64::from(w) * 0x0001_0001_0001_0001
+}
+
+/// Applies the vertical fixed-point blend to four 32-bit lanes.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+#[inline(always)]
+fn vertical_u32x4(
+    top: core::arch::wasm32::v128,
+    bot: core::arch::wasm32::v128,
+    weights: RowWeights,
+) -> core::arch::wasm32::v128 {
+    use core::arch::wasm32::{u32x4_add, u32x4_mul, u32x4_shr};
+    let sum = u32x4_add(
+        u32x4_add(u32x4_mul(top, weights.iwy), u32x4_mul(bot, weights.wy)),
+        weights.bias,
+    );
+    u32x4_shr(sum, 16)
+}
+
+/// Blends two adjacent destination pixels, returning their 8 RGBA bytes in lanes 0..8.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+#[inline(always)]
+fn pair_rgba_bytes(
+    row0: &[[u8; 4]],
+    row1: &[[u8; 4]],
+    a: (usize, usize, u32),
+    b: (usize, usize, u32),
+    weights: RowWeights,
+) -> core::arch::wasm32::v128 {
+    use core::arch::wasm32::{
+        i8x16_shuffle, u16x8_add, u16x8_mul, u16x8_sub, u32x4_extend_high_u16x8,
+        u32x4_extend_low_u16x8, u64x2,
+    };
+    let (x0a, x1a, wxa) = a;
+    let (x0b, x1b, wxb) = b;
+    let wx_vec = u64x2(splat_u16_x4(wxa), splat_u16_x4(wxb));
+    let iwx_vec = u16x8_sub(weights.v256, wx_vec);
+    let t00 = tap_u16x8(u32::from_le_bytes(row0[x0a]), u32::from_le_bytes(row0[x0b]));
+    let t10 = tap_u16x8(u32::from_le_bytes(row0[x1a]), u32::from_le_bytes(row0[x1b]));
+    let t01 = tap_u16x8(u32::from_le_bytes(row1[x0a]), u32::from_le_bytes(row1[x0b]));
+    let t11 = tap_u16x8(u32::from_le_bytes(row1[x1a]), u32::from_le_bytes(row1[x1b]));
+    let top = u16x8_add(u16x8_mul(t00, iwx_vec), u16x8_mul(t10, wx_vec));
+    let bot = u16x8_add(u16x8_mul(t01, iwx_vec), u16x8_mul(t11, wx_vec));
+    let ra = vertical_u32x4(
+        u32x4_extend_low_u16x8(top),
+        u32x4_extend_low_u16x8(bot),
+        weights,
+    );
+    let rb = vertical_u32x4(
+        u32x4_extend_high_u16x8(top),
+        u32x4_extend_high_u16x8(bot),
+        weights,
+    );
+    i8x16_shuffle::<0, 4, 8, 12, 16, 20, 24, 28, 0, 0, 0, 0, 0, 0, 0, 0>(ra, rb)
+}
+
+/// Resamples one destination row with SIMD, four destination pixels per step.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+fn scale_row_simd(
+    row0: &[[u8; 4]],
+    row1: &[[u8; 4]],
+    x_table: &[(usize, usize, u32)],
+    iwy: u32,
+    wy: u32,
+    dst_row: &mut [u8],
+) {
+    use core::arch::wasm32::{
+        i8x16_shuffle, u16x8_splat, u32x4_splat, u64x2_extract_lane, u8x16_splat, v128_bitselect,
+    };
+    let weights = RowWeights {
+        iwy: u32x4_splat(iwy),
+        wy: u32x4_splat(wy),
+        bias: u32x4_splat(32768),
+        v256: u16x8_splat(256),
+    };
+    let ff_bytes = u8x16_splat(0xFF);
+    let alpha_mask = u32x4_splat(0xFF00_0000);
+    let (x_quads, x_tail) = x_table.as_chunks::<4>();
+    let (dst_quads, dst_tail) = dst_row.as_chunks_mut::<16>();
+    for (quad, xs) in dst_quads.iter_mut().zip(x_quads) {
+        let s01 = pair_rgba_bytes(row0, row1, xs[0], xs[1], weights);
+        let s23 = pair_rgba_bytes(row0, row1, xs[2], xs[3], weights);
+        let raw = i8x16_shuffle::<0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23>(s01, s23);
+        let out = v128_bitselect(ff_bytes, raw, alpha_mask);
+        quad[0..8].copy_from_slice(&u64x2_extract_lane::<0>(out).to_le_bytes());
+        quad[8..16].copy_from_slice(&u64x2_extract_lane::<1>(out).to_le_bytes());
+    }
+    let dst_tail_px = dst_tail.as_chunks_mut::<4>().0;
+    blend_pixels_scalar(row0, row1, x_tail, iwy, wy, dst_tail_px);
 }
 
 /// Decodes a full-viewport image resource into `buffer`, scaling when `scaled` is set.
@@ -4390,6 +4546,7 @@ pub struct SceneRasterizer {
     last_stats: RefCell<ReplayStats>,
     retained: RefCell<Option<RetainedFrame>>,
     scratch: RefCell<Vec<u8>>,
+    patch_buf: RefCell<Vec<u8>>,
     renderer: RefCell<Option<CachedRenderer>>,
     overlay_renderer: RefCell<Option<OverlayCache>>,
 }
@@ -5055,11 +5212,14 @@ impl SceneRasterizer {
         dst_x: i32,
         dst_y: i32,
     ) -> Result<(), String> {
+        // Reuse one patch buffer so scale_rgba_bilinear skips its full-frame
+        // zero-fill and the patch allocation when the viewport size repeats.
+        let buffer = std::mem::take(&mut *self.patch_buf.borrow_mut());
         let (patch, pw, ph, stats) = replay_to_rgba_with(
             scene,
             &self.store.borrow(),
             &mut self.renderer.borrow_mut(),
-            Vec::new(),
+            buffer,
         )?;
         *self.last_stats.borrow_mut() = stats;
         blit_rgba(
@@ -5069,6 +5229,9 @@ impl SceneRasterizer {
             (pw, ph),
             (dst_x, dst_y),
         );
+        if (pw as usize) * (ph as usize) <= MAX_RETAINED_PIXELS {
+            *self.patch_buf.borrow_mut() = patch;
+        }
         frame.opaque &= stats.opaque;
         let h = frame.h as i32;
         frame.mark_dirty(
@@ -8633,6 +8796,81 @@ mod tests {
             replay_to_rgba_with(&ksq2_scene, &store, &mut ksq2_slot, Vec::new()).unwrap();
         assert!(ksq2_slot.is_none(), "KSQ2 scaled image must bypass vello");
         check_output(&ksq2_out, "scaled KSQ2 fast path");
+    }
+
+    fn scale_reference(src: &[u8], sw: u32, sh: u32, dw: u32, dh: u32) -> Vec<u8> {
+        let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
+        let sx_scale = sw as f32 / dw as f32;
+        let sy_scale = sh as f32 / dh as f32;
+        let max_sx = (sw - 1) as f32;
+        let max_sy = (sh - 1) as f32;
+        let mut out = vec![0u8; dw * dh * 4];
+        for dy in 0..dh {
+            let fy = ((dy as f32 + 0.5) * sy_scale - 0.5).clamp(0.0, max_sy);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(sh - 1);
+            let wy = ((fy - y0 as f32) * 256.0 + 0.5) as u32;
+            let iwy = 256 - wy;
+            for dx in 0..dw {
+                let fx = ((dx as f32 + 0.5) * sx_scale - 0.5).clamp(0.0, max_sx);
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(sw - 1);
+                let wx = ((fx - x0 as f32) * 256.0 + 0.5) as u32;
+                let iwx = 256 - wx;
+                let top_row = y0 * sw;
+                let bot_row = y1 * sw;
+                let top0 = (top_row + x0) * 4;
+                let top1 = (top_row + x1) * 4;
+                let bot0 = (bot_row + x0) * 4;
+                let bot1 = (bot_row + x1) * 4;
+                let dst = (dy * dw + dx) * 4;
+                for c in 0..3 {
+                    let top = u32::from(src[top0 + c]) * iwx + u32::from(src[top1 + c]) * wx;
+                    let bot = u32::from(src[bot0 + c]) * iwx + u32::from(src[bot1 + c]) * wx;
+                    out[dst + c] = ((top * iwy + bot * wy + 32768) >> 16) as u8;
+                }
+                out[dst + 3] = 255;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn scale_rgba_bilinear_matches_scalar_reference_across_sizes() {
+        let cases = [
+            (1u32, 1u32, 1u32, 1u32),
+            (1, 1, 5, 3),
+            (3, 2, 7, 5),
+            (5, 4, 5, 4),
+            (4, 4, 1, 1),
+            (2, 3, 9, 7),
+            (6, 5, 8, 4),
+        ];
+        for &(sw, sh, dw, dh) in &cases {
+            let mut src = Vec::with_capacity((sw * sh * 4) as usize);
+            for i in 0..(sw * sh) as usize {
+                let alpha = if i.is_multiple_of(3) { 128 } else { 255 };
+                src.extend_from_slice(&[
+                    (i * 37 % 251) as u8,
+                    (i * 91 % 240) as u8,
+                    (i * 13 % 255) as u8,
+                    alpha,
+                ]);
+            }
+            let expected = scale_reference(&src, sw, sh, dw, dh);
+            for start_len in [
+                expected.len(),
+                expected.len() + 5,
+                expected.len().saturating_sub(3),
+            ] {
+                let mut dst = vec![0xA5u8; start_len];
+                assert!(scale_rgba_bilinear(&src, sw, sh, &mut dst, dw, dh));
+                assert_eq!(
+                    dst, expected,
+                    "pixels {sw}x{sh}->{dw}x{dh} from {start_len}"
+                );
+            }
+        }
     }
 
     #[test]

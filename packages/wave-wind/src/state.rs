@@ -827,6 +827,10 @@ pub struct WaveWindState {
     pub session_storage_seq: u64,
     /// Text-control selection drag in progress, if any.
     pub text_drag_selection: Option<TextDragSelection>,
+    /// Element currently holding pointer lock, if any.
+    pub pointer_lock_element: Option<NodeId>,
+    /// Last mouse event position in CSS pixels, for `mousemove` movement deltas.
+    pub last_mouse_pos: Option<(f64, f64)>,
     pub history_stack: Vec<(String, Value)>,
     pub history_index: usize,
     pub history_before: usize,
@@ -1004,6 +1008,8 @@ impl WaveWindState {
             local_storage_seq: 0,
             session_storage_seq: 0,
             text_drag_selection: None,
+            pointer_lock_element: None,
+            last_mouse_pos: None,
             history_stack: vec![("about:blank".to_owned(), Value::NULL)],
             history_index: 0,
             history_before: 0,

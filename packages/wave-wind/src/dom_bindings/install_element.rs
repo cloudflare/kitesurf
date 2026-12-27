@@ -101,6 +101,7 @@ wind_interface! {
         method "releasePointerCapture" => element_release_pointer_capture;
         method "hasPointerCapture" => element_has_pointer_capture;
         method "requestFullscreen" => element_request_fullscreen;
+        method "requestPointerLock" => element_request_pointer_lock;
         method "checkVisibility" => element_check_visibility;
         method "animate" => element_animate;
         method "getAnimations" => element_get_animations;

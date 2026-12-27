@@ -354,6 +354,22 @@ pub(super) fn element_request_fullscreen(
     let _ = node;
     Ok(resolved_promise(vm, host, Value::UNDEFINED))
 }
+pub(super) fn element_request_pointer_lock(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    let node = this_node(vm, this)?;
+    let doc_root = with_state_mut(|s| {
+        s.pointer_lock_element = Some(node);
+        s.page.document_root()
+    });
+    let doc_val = wrap_node(vm, doc_root);
+    set_internal(vm, host, doc_val, "__ks_pointer_lock_element", this);
+    super::document::dispatch_pointer_lock_change(vm, host);
+    Ok(resolved_promise(vm, host, Value::UNDEFINED))
+}
 
 pub(super) fn element_check_visibility(
     vm: &mut Vm,

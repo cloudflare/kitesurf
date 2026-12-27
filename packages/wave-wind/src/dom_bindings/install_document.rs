@@ -296,6 +296,7 @@ wind_interface! {
         method "createCDATASection" => doc_create_cdata_section;
         method "getAnimations" => doc_get_animations;
         method "exitFullscreen" => doc_exit_fullscreen;
+        method "exitPointerLock" => doc_exit_pointer_lock;
         method "append" => doc_append;
         method "prepend" => doc_prepend;
         method "replaceChildren" => doc_replace_children;

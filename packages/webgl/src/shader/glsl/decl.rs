@@ -49,6 +49,25 @@ impl Compiler {
                 self.qualified_struct_declaration(&type_name, &ty, &quals)?;
                 continue;
             }
+            // GLSL ES 3.00 §4.3.8.3 global default uniform block layout: `layout(...) uniform;`.
+            if quals.uniform
+                && self.version == Version::Essl300
+                && !quals.constant
+                && !quals.input
+                && !quals.output
+                && !quals.attribute
+                && !quals.varying
+                && !quals.flat
+                && !quals.invariant
+                && quals.precision.is_none()
+                && quals.location.is_none()
+                && self.toks.eat(&Tok::Semi)
+            {
+                if let Some(row_major) = quals.row_major {
+                    self.default_uniform_row_major = row_major;
+                }
+                continue;
+            }
             if quals.uniform
                 && matches!(self.toks.peek(), Tok::Ident(s) if s != "struct")
                 && *self.toks.peek_at(1) == Tok::LBrace
@@ -456,7 +475,7 @@ impl Compiler {
             return Err(format!("uniform block '{block}' is already declared"));
         }
         self.toks.expect(&Tok::LBrace)?;
-        let block_row_major = quals.row_major.unwrap_or(false);
+        let block_row_major = quals.row_major.unwrap_or(self.default_uniform_row_major);
         let mut fields = Vec::new();
         let mut field_row_major = Vec::new();
         let mut field_names = std::collections::HashSet::new();

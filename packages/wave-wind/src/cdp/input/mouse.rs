@@ -4,7 +4,7 @@
 
 //! Mouse, pointer, hover and click dispatch.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use markup5ever::LocalName;
@@ -31,10 +31,23 @@ use super::{
 
 thread_local! {
     static MOUSE_DOWN_TARGET: RefCell<Option<NodeId>> = const { RefCell::new(None) };
+    static MOUSE_MOVE_DELTA: Cell<(f64, f64)> = const { Cell::new((0.0, 0.0)) };
 }
 
 fn set_mouse_down_target(target: Option<NodeId>) {
     MOUSE_DOWN_TARGET.with(|slot| *slot.borrow_mut() = target);
+}
+
+fn set_mouse_move_delta(dx: f64, dy: f64) {
+    MOUSE_MOVE_DELTA.with(|slot| slot.set((dx, dy)));
+}
+
+fn mouse_event_movement(event_type: &str) -> (f64, f64) {
+    if matches!(event_type, "mousemove" | "pointermove") {
+        MOUSE_MOVE_DELTA.with(|slot| slot.get())
+    } else {
+        (0.0, 0.0)
+    }
 }
 
 fn take_mouse_down_target() -> Option<NodeId> {
@@ -189,6 +202,9 @@ fn dispatch_mouse_event_custom(
     set_event_num(vm, host, event, "offsetY", data.offset_y.floor());
     set_event_num(vm, host, event, "x", cx);
     set_event_num(vm, host, event, "y", cy);
+    let (movement_x, movement_y) = mouse_event_movement(event_type);
+    set_event_num(vm, host, event, "movementX", movement_x);
+    set_event_num(vm, host, event, "movementY", movement_y);
     set_event_int(vm, host, event, "button", data.button);
     set_event_int(vm, host, event, "buttons", data.buttons);
     set_event_int(vm, host, event, "detail", data.click_count);
@@ -248,6 +264,9 @@ fn dispatch_pointer_event_on(
     set_event_num(vm, host, event, "offsetY", data.offset_y.floor());
     set_event_num(vm, host, event, "x", cx);
     set_event_num(vm, host, event, "y", cy);
+    let (movement_x, movement_y) = mouse_event_movement(pointer_type);
+    set_event_num(vm, host, event, "movementX", movement_x);
+    set_event_num(vm, host, event, "movementY", movement_y);
     let buttons = if pointer_type == "pointerup" {
         0
     } else {
@@ -918,6 +937,16 @@ pub(crate) fn cdp_input_dispatch_mouse_event(
     let buttons = resolve_mouse_buttons(event_type, button, params);
     let suppress_click = opt_bool(params, "suppressClick").unwrap_or(false);
     let (mut target, offset_x, offset_y) = resolve_mouse_target(engine, x, y);
+    let move_delta = {
+        let mut state = engine.state.borrow_mut();
+        let prev = state.last_mouse_pos.replace((x, y));
+        if event_type == "mouseMoved" {
+            prev.map_or((0.0, 0.0), |(px, py)| (x - px, y - py))
+        } else {
+            (0.0, 0.0)
+        }
+    };
+    set_mouse_move_delta(move_delta.0, move_delta.1);
     let hover_transition = update_hover_target(engine, event_type, target);
     let mut host = WaveWindHost::new(Rc::clone(&engine.state));
     let _guard = StateGuard::enter(&engine.state);
@@ -986,5 +1015,6 @@ pub(crate) fn cdp_input_dispatch_mouse_event(
         }
     }
     let _ = crate::web_apis::drain_timers_and_microtasks(vm, &mut host, 256, false, 0.0);
+    set_mouse_move_delta(0.0, 0.0);
     Ok(outcome.to_json())
 }

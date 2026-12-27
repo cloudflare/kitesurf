@@ -2905,77 +2905,80 @@ async function pushNavigateToPageScriptInner(
       }),
     );
     try {
-      const wasmScanSources: Array<{ body: string; baseUrl: string }> = [];
-      for (const d of scriptDescriptors) {
-        if (!d.src && d.body) {
-          wasmScanSources.push({ body: d.body, baseUrl: url });
-        } else if (d.src && d.prefetchedSource) {
-          wasmScanSources.push({
-            body: d.prefetchedSource,
-            baseUrl: d.resolvedSrc ?? url,
-          });
+      // wave-wind ignores wasmBake, so skip the scan and its speculative module fetches.
+      if (ctx.env.KITESURF_DROP_V8 !== "1") {
+        const wasmScanSources: Array<{ body: string; baseUrl: string }> = [];
+        for (const d of scriptDescriptors) {
+          if (!d.src && d.body) {
+            wasmScanSources.push({ body: d.body, baseUrl: url });
+          } else if (d.src && d.prefetchedSource) {
+            wasmScanSources.push({
+              body: d.prefetchedSource,
+              baseUrl: d.resolvedSrc ?? url,
+            });
+          }
         }
-      }
-      for (const [modUrl, baked] of Object.entries(walkResult.additionalModules)) {
-        if (typeof baked === "string") {
-          wasmScanSources.push({ body: baked, baseUrl: modUrl });
+        for (const [modUrl, baked] of Object.entries(walkResult.additionalModules)) {
+          if (typeof baked === "string") {
+            wasmScanSources.push({ body: baked, baseUrl: modUrl });
+          }
         }
-      }
-      const wasmUrls = traceSpan(
-        ctx.env.HOST_TRACER,
-        "navigate.scan_wasm_literals",
-        () => scanForWasmUrls(wasmScanSources),
-        { sources: wasmScanSources.length },
-      );
-      const inlineWasm = traceSpan(ctx.env.HOST_TRACER, "navigate.scan_inline_wasm", () =>
-        scanForInlineWasm(wasmScanSources),
-      );
-      const stringWasm = traceSpan(ctx.env.HOST_TRACER, "navigate.scan_wasm_strings", () =>
-        scanForWasmStringLiterals(wasmScanSources),
-      );
-      if (wasmUrls.length > 0 || inlineWasm.length > 0 || stringWasm.length > 0) {
-        const prefetchedWasmBake = await traceSpan(
+        const wasmUrls = traceSpan(
           ctx.env.HOST_TRACER,
-          "navigate.prefetch_wasm",
-          () =>
-            prefetchWasmModules({
-              urls: wasmUrls,
-              pageUrl: url,
-              connectionId: ctx.connectionId,
-              mainFrameId: target.frameId,
-              mainLoaderId: target.loaderId,
-              extraHeaders: effectiveExtraHeaders(target),
-              cookieKey: cookieKeyFor(ctx.connectionId, target.browserContextId),
-              sandboxOutbound: ctx.browser.sandboxOutbound,
-            }),
-          { count: wasmUrls.length },
+          "navigate.scan_wasm_literals",
+          () => scanForWasmUrls(wasmScanSources),
+          { sources: wasmScanSources.length },
         );
-        wasmBake = prefetchedWasmBake;
-        if (inlineWasm.length > 0) {
-          await traceSpan(
+        const inlineWasm = traceSpan(ctx.env.HOST_TRACER, "navigate.scan_inline_wasm", () =>
+          scanForInlineWasm(wasmScanSources),
+        );
+        const stringWasm = traceSpan(ctx.env.HOST_TRACER, "navigate.scan_wasm_strings", () =>
+          scanForWasmStringLiterals(wasmScanSources),
+        );
+        if (wasmUrls.length > 0 || inlineWasm.length > 0 || stringWasm.length > 0) {
+          const prefetchedWasmBake = await traceSpan(
             ctx.env.HOST_TRACER,
-            "navigate.bake_inline_wasm",
-            () => bakeInlineWasm(inlineWasm, prefetchedWasmBake),
-            { count: inlineWasm.length },
+            "navigate.prefetch_wasm",
+            () =>
+              prefetchWasmModules({
+                urls: wasmUrls,
+                pageUrl: url,
+                connectionId: ctx.connectionId,
+                mainFrameId: target.frameId,
+                mainLoaderId: target.loaderId,
+                extraHeaders: effectiveExtraHeaders(target),
+                cookieKey: cookieKeyFor(ctx.connectionId, target.browserContextId),
+                sandboxOutbound: ctx.browser.sandboxOutbound,
+              }),
+            { count: wasmUrls.length },
+          );
+          wasmBake = prefetchedWasmBake;
+          if (inlineWasm.length > 0) {
+            await traceSpan(
+              ctx.env.HOST_TRACER,
+              "navigate.bake_inline_wasm",
+              () => bakeInlineWasm(inlineWasm, prefetchedWasmBake),
+              { count: inlineWasm.length },
+            );
+          }
+          if (stringWasm.length > 0) {
+            await traceSpan(
+              ctx.env.HOST_TRACER,
+              "navigate.bake_wasm_strings",
+              () => bakeWasmStringLiterals(stringWasm, prefetchedWasmBake),
+              { count: stringWasm.length },
+            );
+          }
+          const okCount = Object.keys(prefetchedWasmBake.modules).length;
+          const errs = Object.entries(prefetchedWasmBake.errors)
+            .map(([u, e]) => `${u}: ${e.slice(0, MAX_NAVIGATION_ERROR_PREVIEW_CHARS)}`)
+            .slice(0, MAX_NAVIGATION_ERROR_SAMPLES);
+          console.log(
+            `[kitesurf-nav] wasm bake: discovered=${wasmUrls.length} ` +
+              `inline=${inlineWasm.length} strings=${stringWasm.length} baked=${okCount}` +
+              (errs.length ? ` errors=[${errs.join(" | ")}]` : ""),
           );
         }
-        if (stringWasm.length > 0) {
-          await traceSpan(
-            ctx.env.HOST_TRACER,
-            "navigate.bake_wasm_strings",
-            () => bakeWasmStringLiterals(stringWasm, prefetchedWasmBake),
-            { count: stringWasm.length },
-          );
-        }
-        const okCount = Object.keys(prefetchedWasmBake.modules).length;
-        const errs = Object.entries(prefetchedWasmBake.errors)
-          .map(([u, e]) => `${u}: ${e.slice(0, MAX_NAVIGATION_ERROR_PREVIEW_CHARS)}`)
-          .slice(0, MAX_NAVIGATION_ERROR_SAMPLES);
-        console.log(
-          `[kitesurf-nav] wasm bake: discovered=${wasmUrls.length} ` +
-            `inline=${inlineWasm.length} strings=${stringWasm.length} baked=${okCount}` +
-            (errs.length ? ` errors=[${errs.join(" | ")}]` : ""),
-        );
       }
     } catch (err) {
       console.warn(

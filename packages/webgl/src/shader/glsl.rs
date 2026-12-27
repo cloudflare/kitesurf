@@ -568,6 +568,8 @@ pub(crate) struct Compiler {
     pub uniform_blocks: Vec<(String, String)>,
     /// Declared uniform block names, which cannot repeat in one shader.
     pub uniform_block_names: Vec<String>,
+    /// Default matrix ordering for subsequent uniform blocks (`layout(row_major) uniform;`).
+    pub default_uniform_row_major: bool,
     pub varyings: Vec<VaryingDesc>,
     pub uniform_f32: u16,
     pub sampler_count: u8,
@@ -656,6 +658,7 @@ impl Compiler {
             uniform_structs: Vec::new(),
             uniform_blocks: Vec::new(),
             uniform_block_names: Vec::new(),
+            default_uniform_row_major: false,
             varyings: Vec::new(),
             uniform_f32: 0,
             sampler_count: 0,

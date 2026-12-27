@@ -17,7 +17,8 @@ use crate::traits::{WaveDocument, WaveElement, WaveNode};
 use super::collections::{collection_refresh_if_stale, make_collection_object};
 use super::helpers::{
     arg, arg_str, attr_string, element_children_of, get_internal, global_proto, make_plain_object,
-    noop_method, resolved_promise, set_attr_raw, set_internal, str_of, str_value, wrap_opt,
+    noop_method, resolved_promise, set_attr_raw, set_internal, str_of, str_value, wrap_node,
+    wrap_opt,
 };
 use super::html_elements::style_sheet_object;
 
@@ -559,12 +560,55 @@ pub(super) fn doc_fullscreen_element(
     Ok(get_internal(vm, host, this, "__ks_fullscreen_element").unwrap_or(Value::NULL))
 }
 pub(super) fn doc_pointer_lock_element(
-    _vm: &mut Vm,
-    _host: &mut dyn HostHooks<Vm>,
-    _this: Value,
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    Ok(Value::NULL)
+    if !is_main_doc_this(vm, this) {
+        return Ok(Value::NULL);
+    }
+    let doc_locked =
+        get_internal(vm, host, this, "__ks_pointer_lock_element").is_some_and(|v| v.is_object());
+    let node = with_state(|s| s.pointer_lock_element)
+        .filter(|&node| doc_locked && with_state(|s| s.page.is_connected(node)));
+    if node.is_none() {
+        with_state_mut(|s| s.pointer_lock_element = None);
+        if doc_locked {
+            set_internal(vm, host, this, "__ks_pointer_lock_element", Value::NULL);
+        }
+    }
+    Ok(wrap_opt(vm, node))
+}
+/// Fires a non-bubbling `pointerlockchange` event at the main document.
+pub(super) fn dispatch_pointer_lock_change(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
+    let doc_root = with_state(|s| s.page.document_root());
+    let target = wrap_node(vm, doc_root);
+    let event =
+        crate::web_apis::create_event_obj(vm, host, "Event", "pointerlockchange", false, false);
+    let _ = super::dispatch_event_on(
+        vm,
+        host,
+        crate::events::TargetKey::Node(doc_root),
+        target,
+        event,
+    );
+}
+pub(super) fn doc_exit_pointer_lock(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    _args: &[Value],
+) -> Result<Value, JsError> {
+    if !is_main_doc_this(vm, this) {
+        return Ok(Value::UNDEFINED);
+    }
+    let locked = with_state_mut(|s| s.pointer_lock_element.take()).is_some();
+    set_internal(vm, host, this, "__ks_pointer_lock_element", Value::NULL);
+    if locked {
+        dispatch_pointer_lock_change(vm, host);
+    }
+    Ok(Value::UNDEFINED)
 }
 
 pub(super) fn doc_implementation(

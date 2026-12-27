@@ -315,6 +315,42 @@ function sha256Hex(buf: ArrayBuffer): Promise<string> {
   });
 }
 
+const CONCAT_LOOKBEHIND_CHARS = 80;
+
+// A leading-slash literal joined at runtime to a base URL (`base + "/x.wasm"` or a `.concat`
+// argument) would resolve to a bogus page path, so the scan skips it.
+function isConcatenatedWasmSuffix(body: string, quoteIndex: number, literal: string): boolean {
+  if (!literal.startsWith("/")) return false;
+  let i = quoteIndex - 1;
+  while (i >= 0 && /\s/.test(body.charAt(i))) i--;
+  if (i < 0) return false;
+  const prev = body.charCodeAt(i);
+  if (prev === 0x2b) return true;
+  if (prev !== 0x2c) return false;
+  return isConcatArgument(body, i);
+}
+
+function isConcatArgument(body: string, commaIndex: number): boolean {
+  let depth = 0;
+  const stop = Math.max(0, commaIndex - CONCAT_LOOKBEHIND_CHARS);
+  for (let i = commaIndex - 1; i >= stop; i--) {
+    const c = body.charCodeAt(i);
+    if (c === 0x29 || c === 0x5d || c === 0x7d) {
+      depth += 1;
+    } else if (c === 0x28 || c === 0x5b || c === 0x7b) {
+      if (depth > 0) {
+        depth -= 1;
+        continue;
+      }
+      if (c !== 0x28) return false;
+      let nameEnd = i;
+      while (nameEnd > stop && /\s/.test(body.charAt(nameEnd - 1))) nameEnd--;
+      return body.slice(Math.max(stop, nameEnd - 7), nameEnd) === ".concat";
+    }
+  }
+  return false;
+}
+
 export function scanForWasmUrls(sources: Array<{ body: string; baseUrl: string }>): string[] {
   const found: string[] = [];
   const seen = new Set<string>();
@@ -327,6 +363,7 @@ export function scanForWasmUrls(sources: Array<{ body: string; baseUrl: string }
     while ((m = WASM_LITERAL_RE.exec(body)) !== null) {
       const literal = m[1];
       if (!literal || seenLiterals.has(literal)) continue;
+      if (isConcatenatedWasmSuffix(body, m.index, literal)) continue;
       if (resolutions >= MAX_WASM_LITERAL_RESOLUTIONS) {
         console.warn(
           `[kitesurf-wasm] MAX_WASM_LITERAL_RESOLUTIONS=${MAX_WASM_LITERAL_RESOLUTIONS} reached; ` +

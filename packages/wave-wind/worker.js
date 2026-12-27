@@ -3849,6 +3849,16 @@ class RetainedPageScriptSession extends RpcTarget {
         }
         await this.sendUpstreamQueue();
       }
+      let didAsync = false;
+      // Rust drains workerEvents with take, so deliver them before any async path can continue.
+      const workerEvents = Array.isArray(events.workerEvents) ? events.workerEvents : [];
+      if (workerEvents.length > 0) {
+        busy = true;
+        didAsync = true;
+        try {
+          await this.deliverWorkerEvents(workerEvents);
+        } catch {}
+      }
       const pendingScriptLoads = Array.isArray(events.pendingScriptLoads)
         ? events.pendingScriptLoads
         : [];
@@ -3858,7 +3868,6 @@ class RetainedPageScriptSession extends RpcTarget {
       const pendingImageLoads = Array.isArray(events.pendingImageLoads)
         ? events.pendingImageLoads
         : [];
-      let didAsync = false;
       if (
         pendingScriptLoads.length > 0 ||
         pendingStyleLoads.length > 0 ||
@@ -3925,12 +3934,6 @@ class RetainedPageScriptSession extends RpcTarget {
         ]);
       }
       if (didAsync) continue;
-      const workerEvents = Array.isArray(events.workerEvents) ? events.workerEvents : [];
-      if (workerEvents.length > 0) {
-        busy = true;
-        await this.deliverWorkerEvents(workerEvents);
-        continue;
-      }
       if (this.cdpDomActive) {
         const drained = this.ksCall("__ks.drainMutations", {});
         const mutations = Array.isArray(drained?.mutations) ? drained.mutations : [];

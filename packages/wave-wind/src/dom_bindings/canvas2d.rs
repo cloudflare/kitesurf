@@ -43,6 +43,8 @@ const DEFAULT_HEIGHT: u32 = 150;
 const MAX_CANVAS_DIM: u32 = 4096;
 const MAX_SUBPIXEL_STEPS: usize = 64;
 const KAPPA: f64 = 0.552_284_749_830_793_4;
+const IMAGE_DECODE_CACHE_ENTRIES: usize = 16;
+const IMAGE_DECODE_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 thread_local! {
     static CANVAS_STORE: RefCell<FxHashMap<u32, CanvasSurface>> = RefCell::new(FxHashMap::default());
@@ -52,6 +54,8 @@ thread_local! {
     static PATTERN_STORE: RefCell<FxHashMap<u32, PatternData>> = RefCell::new(FxHashMap::default());
     static PATTERN_OBJECTS: RefCell<FxHashMap<u32, Value>> = RefCell::new(FxHashMap::default());
     static IMAGE_BITMAP_STORE: RefCell<FxHashMap<u32, ImageBitmapData>> = RefCell::new(FxHashMap::default());
+    static IMAGE_DECODE_CACHE: RefCell<ImageDecodeCache> =
+        RefCell::new(ImageDecodeCache::default());
     static TEXT_METRICS_STORE: RefCell<FxHashMap<u32, TextMetricsData>> = RefCell::new(FxHashMap::default());
     static NEXT_ID: Cell<u32> = const { Cell::new(1) };
 }
@@ -77,6 +81,7 @@ pub(crate) fn clear_all_canvases() {
     PATTERN_STORE.with(|cell| cell.borrow_mut().clear());
     PATTERN_OBJECTS.with(|cell| cell.borrow_mut().clear());
     IMAGE_BITMAP_STORE.with(|cell| cell.borrow_mut().clear());
+    IMAGE_DECODE_CACHE.with(|cell| cell.borrow_mut().clear());
     TEXT_METRICS_STORE.with(|cell| cell.borrow_mut().clear());
 }
 
@@ -3725,27 +3730,55 @@ fn sample_pattern_at(
             ..
         } => {
             let pixels = snapshot.as_ref()?;
-            let x = pattern_sample_coord(ux, *width, repeat_x)?;
-            let y = pattern_sample_coord(uy, *height, repeat_y)?;
-            let index = (y * *width as usize + x) * 4;
-            let bytes = pixels.get(index..index + 4)?;
-            let alpha_byte = (f32::from(bytes[3]) * alpha.clamp(0.0, 1.0)).round() as u8;
-            Some(Rgba8::new(bytes[0], bytes[1], bytes[2], alpha_byte))
+            sample_pattern_pixels(
+                pixels.as_slice(),
+                *width,
+                *height,
+                (ux, uy),
+                (repeat_x, repeat_y),
+                alpha,
+            )
         }
         PatternSource::Bitmap {
             pixels,
             width,
             height,
-        } => {
-            let x = pattern_sample_coord(ux, *width, repeat_x)?;
-            let y = pattern_sample_coord(uy, *height, repeat_y)?;
-            let index = (y * *width as usize + x) * 4;
-            let bytes = pixels.get(index..index + 4)?;
-            let alpha_byte = (f32::from(bytes[3]) * alpha.clamp(0.0, 1.0)).round() as u8;
-            Some(Rgba8::new(bytes[0], bytes[1], bytes[2], alpha_byte))
+        } => sample_pattern_pixels(
+            pixels.as_slice(),
+            *width,
+            *height,
+            (ux, uy),
+            (repeat_x, repeat_y),
+            alpha,
+        ),
+        PatternSource::Image { hash, .. } => {
+            let (pixels, width, height) = decode_resource_image_rgba(*hash)?;
+            sample_pattern_pixels(
+                pixels.as_slice(),
+                width,
+                height,
+                (ux, uy),
+                (repeat_x, repeat_y),
+                alpha,
+            )
         }
-        PatternSource::Image { .. } => None,
     }
+}
+
+fn sample_pattern_pixels(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    point: (f64, f64),
+    repeat: (bool, bool),
+    alpha: f32,
+) -> Option<Rgba8> {
+    let x = pattern_sample_coord(point.0, width, repeat.0)?;
+    let y = pattern_sample_coord(point.1, height, repeat.1)?;
+    let index = (y * width as usize + x) * 4;
+    let bytes = pixels.get(index..index + 4)?;
+    let alpha_byte = (f32::from(bytes[3]) * alpha.clamp(0.0, 1.0)).round() as u8;
+    Some(Rgba8::new(bytes[0], bytes[1], bytes[2], alpha_byte))
 }
 
 fn sample_paint_at(
@@ -3965,7 +3998,14 @@ fn raster_draw_image(
                 (rasterize_canvas(raw, depth + 1), width, height)
             }
         }
-        ImageSource::Image { width, height, .. } => (None, width, height),
+        ImageSource::Image {
+            hash,
+            width,
+            height,
+        } => match decode_resource_image_rgba(hash) {
+            Some((pixels, decoded_w, decoded_h)) => (Some(pixels), decoded_w, decoded_h),
+            None => (None, width, height),
+        },
         ImageSource::Bitmap { id, width, height } => (
             IMAGE_BITMAP_STORE
                 .with(|cell| cell.borrow().get(&id).map(|data| Rc::clone(&data.pixels))),
@@ -8502,6 +8542,77 @@ fn image_asset_bytes(hash: u64) -> Option<Vec<u8>> {
     })
 }
 
+#[derive(Default)]
+struct ImageDecodeCache {
+    entries: Vec<DecodedImage>,
+}
+
+struct DecodedImage {
+    hash: u64,
+    width: u32,
+    height: u32,
+    pixels: Rc<Vec<u8>>,
+}
+
+impl ImageDecodeCache {
+    fn get(&mut self, hash: u64) -> Option<(Rc<Vec<u8>>, u32, u32)> {
+        let at = self.entries.iter().position(|entry| entry.hash == hash)?;
+        let entry = self.entries.remove(at);
+        let result = (Rc::clone(&entry.pixels), entry.width, entry.height);
+        self.entries.push(entry);
+        Some(result)
+    }
+
+    fn insert(&mut self, hash: u64, width: u32, height: u32, pixels: Rc<Vec<u8>>) {
+        if pixels.len() > IMAGE_DECODE_CACHE_BYTES {
+            return;
+        }
+        self.entries.retain(|entry| entry.hash != hash);
+        self.entries.push(DecodedImage {
+            hash,
+            width,
+            height,
+            pixels,
+        });
+        while self.entries.len() > IMAGE_DECODE_CACHE_ENTRIES
+            || self
+                .entries
+                .iter()
+                .map(|entry| entry.pixels.len())
+                .sum::<usize>()
+                > IMAGE_DECODE_CACHE_BYTES
+        {
+            self.entries.remove(0);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+// Decodes a resource image to straight RGBA8 pixels, cached by content hash.
+fn decode_resource_image_rgba(hash: u64) -> Option<(Rc<Vec<u8>>, u32, u32)> {
+    if hash == 0 {
+        return None;
+    }
+    if let Some(hit) = IMAGE_DECODE_CACHE.with(|cell| cell.borrow_mut().get(hash)) {
+        return Some(hit);
+    }
+    let bytes = image_asset_bytes(hash)?;
+    let rgba = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let (width, height) = (rgba.width(), rgba.height());
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let pixels = Rc::new(rgba.into_raw());
+    IMAGE_DECODE_CACHE.with(|cell| {
+        cell.borrow_mut()
+            .insert(hash, width, height, Rc::clone(&pixels))
+    });
+    Some((pixels, width, height))
+}
+
 fn context_create_pattern(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -10241,5 +10352,59 @@ pub(crate) fn install_canvas_media(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     install_matrix_protos(vm, host);
     if let Some(global) = vm.global_object {
         install_method(vm, host, global, "createImageBitmap", create_image_bitmap);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    const GREEN_PNG_DATA_URL: &str = concat!(
+        "data:image/png;base64,",
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQI12P4z8AAAAMBAQAY3Y2wAAAAAElFTkSuQmCC"
+    );
+
+    #[test]
+    fn draw_image_of_img_paints_pixels_into_get_image_data_and_pattern() {
+        let mut engine = crate::WaveWindEngine::new(64.0, 64.0).expect("engine");
+        let html = format!("<!doctype html><html><body><img id=dirt src={GREEN_PNG_DATA_URL}>");
+        let metrics = engine.load_page("https://example.test/", &html, &[], false, false);
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        let result = engine
+            .eval_js(
+                r#"(function(){
+                    var img = document.getElementById('dirt');
+                    var source = document.createElement('canvas');
+                    source.width = 2;
+                    source.height = 2;
+                    var sctx = source.getContext('2d');
+                    sctx.drawImage(img, 0, 0, 2, 2);
+                    var direct = sctx.getImageData(0, 0, 2, 2).data;
+                    for (var i = 0; i < direct.length; i += 4) {
+                        if (direct[i + 3] === 0) return 'drawImage transparent';
+                    }
+                    var fromCanvas = document.createElement('canvas');
+                    fromCanvas.width = 4;
+                    fromCanvas.height = 4;
+                    var cctx = fromCanvas.getContext('2d');
+                    cctx.fillStyle = cctx.createPattern(source, 'repeat');
+                    cctx.fillRect(0, 0, 4, 4);
+                    var viaCanvas = cctx.getImageData(0, 0, 4, 4).data;
+                    for (var j = 0; j < viaCanvas.length; j += 4) {
+                        if (viaCanvas[j + 3] === 0) return 'canvas pattern transparent';
+                    }
+                    var fromImg = document.createElement('canvas');
+                    fromImg.width = 4;
+                    fromImg.height = 4;
+                    var ictx = fromImg.getContext('2d');
+                    ictx.fillStyle = ictx.createPattern(img, 'repeat');
+                    ictx.fillRect(0, 0, 4, 4);
+                    var viaImg = ictx.getImageData(0, 0, 4, 4).data;
+                    for (var k = 0; k < viaImg.length; k += 4) {
+                        if (viaImg[k + 3] === 0) return 'image pattern transparent';
+                    }
+                    return 'ok';
+                })()"#,
+            )
+            .expect("eval");
+        assert_eq!(result, "ok");
     }
 }
