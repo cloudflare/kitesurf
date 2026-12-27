@@ -179,3 +179,33 @@ pub unsafe fn compiled_frag_shader_from_table_index(
     register_live_slot(table_index);
     Some(shader)
 }
+
+/// Builds a `CompiledFragShader` from a live Gale table slot, or `None` when dynamic Wasm is
+/// unavailable (native builds) or `table_index` is not a live `shade_batch` slot.
+pub fn frag_shader_from_table_index(
+    table_index: u32,
+    inputs: u8,
+    uniforms: u8,
+    has_discard: bool,
+    uses_aux: bool,
+) -> Option<CompiledFragShader> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        // SAFETY: the callee rejects index 0 and any slot not registered as a live
+        // `shade_batch` entry before a call through it is ever made.
+        unsafe {
+            compiled_frag_shader_from_table_index(
+                table_index,
+                inputs,
+                uniforms,
+                has_discard,
+                uses_aux,
+            )
+        }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (table_index, inputs, uniforms, has_discard, uses_aux);
+        None
+    }
+}
