@@ -8,11 +8,13 @@ use super::source_scan::{DoctypeScanner, SerifScanner, SourceDoctype, SourceScan
 use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::states::RawKind;
 use html5ever::tokenizer::{
-    BufferQueue, Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
+    BufferQueue, Tag, TagKind, Token, TokenSink, TokenSinkResult, TokenizerOpts,
 };
 use std::cell::{Cell, RefCell};
 use std::fmt::Write as _;
+use std::rc::Rc;
 use wasm_bindgen::prelude::*;
+use wave_dom::parse::{shared_tokenizer, SharedSink, SharedTokenizer, WaveHandle};
 
 mod integration_html;
 use integration_html::IntegrationHtml;
@@ -1162,7 +1164,7 @@ struct ScanSink {
     text_slow: Cell<bool>,
 }
 
-fn raw_result(disabled: bool, kind: RawKind) -> TokenSinkResult<()> {
+fn raw_result(disabled: bool, kind: RawKind) -> TokenSinkResult<WaveHandle> {
     if disabled {
         TokenSinkResult::Continue
     } else {
@@ -1171,7 +1173,7 @@ fn raw_result(disabled: bool, kind: RawKind) -> TokenSinkResult<()> {
 }
 
 impl TokenSink for ScanSink {
-    type Handle = ();
+    type Handle = WaveHandle;
 
     // The scan ignores token line numbers, so the tokenizer skips newline tracking.
     const TRACK_LINES: bool = false;
@@ -1296,7 +1298,7 @@ impl TokenSink for ScanSink {
         true
     }
 
-    fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<()> {
+    fn process_token(&self, token: Token, _line_number: u64) -> TokenSinkResult<WaveHandle> {
         let s = &mut *self.state.borrow_mut();
 
         if let Token::TagToken(tag) = &token {
@@ -1543,7 +1545,8 @@ pub(crate) fn scan_document_in_chunks(html: &str, chunk_bytes: usize) -> ScanRes
 /// never shrinks, and a whole copy kept the page's size in the engine for the session.
 #[wasm_bindgen]
 pub struct DocScanner {
-    tokenizer: Tokenizer<ScanSink>,
+    tokenizer: SharedTokenizer,
+    sink: Rc<ScanSink>,
     input: BufferQueue,
     /// The page's start, held until it settles whether the page is XHTML, which decides how
     /// its tokens are read. `None` once the tokenizer has started.
@@ -1559,6 +1562,7 @@ pub struct DocScanner {
 // wasm-bindgen requires this marker for exported receivers. A panic leaves the tokenizer
 // half-updated, but `scanDocument` frees a scanner whose push threw and never reads it again.
 impl std::panic::RefUnwindSafe for DocScanner {}
+impl std::panic::UnwindSafe for DocScanner {}
 
 impl Default for DocScanner {
     fn default() -> Self {
@@ -1575,8 +1579,10 @@ impl DocScanner {
             discard_bom: false,
             ..Default::default()
         };
+        let sink = Rc::new(ScanSink::default());
         DocScanner {
-            tokenizer: Tokenizer::new(ScanSink::default(), opts),
+            tokenizer: shared_tokenizer(SharedSink::external(sink.clone()), opts),
+            sink,
             input: BufferQueue::default(),
             pending: Some(String::new()),
             next_sniff: 0,
@@ -1649,7 +1655,7 @@ impl DocScanner {
 }
 
 #[inline(never)]
-fn end_tokenizer(tokenizer: &Tokenizer<ScanSink>) {
+fn end_tokenizer(tokenizer: &SharedTokenizer) {
     tokenizer.end();
 }
 
@@ -1703,7 +1709,7 @@ impl DocScanner {
 
     fn start(&mut self, is_xhtml: bool) {
         let pending = self.pending.take().unwrap_or_default();
-        self.tokenizer.sink.state.borrow_mut().is_xhtml = is_xhtml;
+        self.sink.state.borrow_mut().is_xhtml = is_xhtml;
         self.feed_str(&pending);
     }
 
@@ -1713,10 +1719,21 @@ impl DocScanner {
             let is_xhtml = wave_dom::is_xhtml_document(pending);
             self.start(is_xhtml);
         }
-        end_tokenizer(&self.tokenizer);
-        let serif = self.serif.finish();
-        let doctype = finish_doctype(self.doctype);
-        let s = self.tokenizer.sink.state.into_inner();
+        let DocScanner {
+            tokenizer,
+            sink,
+            mut serif,
+            doctype,
+            ..
+        } = self;
+        end_tokenizer(&tokenizer);
+        let serif = serif.finish();
+        let doctype = finish_doctype(doctype);
+        drop(tokenizer);
+        let Ok(sink) = Rc::try_unwrap(sink) else {
+            unreachable!("tokenizer still holds the scan sink");
+        };
+        let s = sink.state.into_inner();
         let source = finish_source(s.source, serif, doctype);
         ScanResult {
             title: s.title.unwrap_or_default(),

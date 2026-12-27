@@ -11,8 +11,10 @@ use std::rc::Rc;
 
 use html5ever::interface::{Attribute, ElemName, ElementFlags, NodeOrText, QuirksMode, TreeSink};
 use html5ever::tendril::{StrTendril, TendrilSink};
-use html5ever::tree_builder::{FastElementSlices, FastTreeSink};
-use html5ever::{local_name, ns, LocalName, Namespace, ParseOpts, Prefix, QualName};
+use html5ever::tokenizer::{BufferQueue, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts};
+use html5ever::tree_builder::{FastElementSlices, FastTreeSink, TreeBuilder};
+use html5ever::{local_name, ns, LocalName, Namespace, ParseOpts, Prefix, QualName, TokenizerResult};
+use smallvec::SmallVec;
 use servo_arc::Arc as ServoArc;
 use style::context::QuirksMode as StyleQuirksMode;
 use style::properties::parse_style_attribute as parse_style;
@@ -32,6 +34,300 @@ fn reserve_parse_pools(doc: &mut Document, total_bytes: usize) {
     let hint = (total_bytes / 128).min(ATTR_RESERVE_CAP);
     doc.attr_pool.attrs.reserve(hint);
     doc.attr_pool.classes.reserve(hint / 2);
+}
+
+/// Object-safe bridge to a token sink outside this crate.
+pub trait CoreTokenHandler {
+    fn process_token(&self, token: Token, line_number: u64) -> TokenSinkResult<WaveHandle>;
+    fn process_text_slice(&self, text: &str, line_number: u64, known_ascii: bool);
+    fn try_pop_end_tag(&self, name_bytes: &[u8]) -> bool;
+    fn try_process_fast_start_tag_raw(
+        &self,
+        name_bytes: &[u8],
+        tag_has_upper: bool,
+        buf: &[u8],
+        attr_spans: &[(u32, u32, u32, u32, bool, bool)],
+        all_vals_ascii: bool,
+        self_closing: bool,
+    ) -> bool;
+    fn adjusted_current_node_present_but_not_in_html_namespace(&self) -> bool;
+}
+
+impl<T: TokenSink<Handle = WaveHandle>> CoreTokenHandler for T {
+    fn process_token(&self, token: Token, line_number: u64) -> TokenSinkResult<WaveHandle> {
+        TokenSink::process_token(self, token, line_number)
+    }
+    fn process_text_slice(&self, text: &str, line_number: u64, known_ascii: bool) {
+        TokenSink::process_text_slice(self, text, line_number, known_ascii);
+    }
+    fn try_pop_end_tag(&self, name_bytes: &[u8]) -> bool {
+        TokenSink::try_pop_end_tag(self, name_bytes)
+    }
+    fn try_process_fast_start_tag_raw(
+        &self,
+        name_bytes: &[u8],
+        tag_has_upper: bool,
+        buf: &[u8],
+        attr_spans: &[(u32, u32, u32, u32, bool, bool)],
+        all_vals_ascii: bool,
+        self_closing: bool,
+    ) -> bool {
+        TokenSink::try_process_fast_start_tag_raw(
+            self,
+            name_bytes,
+            tag_has_upper,
+            buf,
+            attr_spans,
+            all_vals_ascii,
+            self_closing,
+        )
+    }
+    fn adjusted_current_node_present_but_not_in_html_namespace(&self) -> bool {
+        TokenSink::adjusted_current_node_present_but_not_in_html_namespace(self)
+    }
+}
+
+/// The one tokenizer instantiation shared by HTML parsing and document scanning.
+pub type SharedTokenizer = Tokenizer<SharedSink>;
+
+/// Sink behind `SharedTokenizer`: the tree builder or an external token handler.
+pub enum SharedSink {
+    Tree(Box<TreeBuilder<WaveHandle, WaveTreeSink>>),
+    External(Rc<dyn CoreTokenHandler>),
+}
+
+impl SharedSink {
+    /// Wraps an external sink so the shared tokenizer can drive it.
+    pub fn external(handler: Rc<dyn CoreTokenHandler>) -> Self {
+        SharedSink::External(handler)
+    }
+
+    fn parse_error(&self, desc: Cow<'static, str>) {
+        match self {
+            SharedSink::Tree(tb) => tb.sink.parse_error(desc),
+            SharedSink::External(handler) => {
+                let _ = handler.process_token(Token::ParseError(desc), 0);
+            }
+        }
+    }
+
+    fn finish_tree(self) -> Box<Document> {
+        match self {
+            SharedSink::Tree(tb) => {
+                let tb = *tb;
+                tb.sink.finish()
+            }
+            SharedSink::External(_) => unreachable!("external sink has no document"),
+        }
+    }
+}
+
+/// Creates the shared tokenizer around `sink`.
+pub fn shared_tokenizer(sink: SharedSink, opts: TokenizerOpts) -> SharedTokenizer {
+    Tokenizer::new(sink, opts)
+}
+
+fn intern_fast_name(bytes: &[u8], has_upper: bool) -> Option<LocalName> {
+    if !has_upper {
+        return std::str::from_utf8(bytes).ok().map(LocalName::from);
+    }
+    let mut buf = [0u8; 64];
+    if bytes.len() > buf.len() {
+        return None;
+    }
+    for (dst, &b) in buf[..bytes.len()].iter_mut().zip(bytes) {
+        *dst = b.to_ascii_lowercase();
+    }
+    let lower = std::str::from_utf8(&buf[..bytes.len()]).ok()?;
+    Some(LocalName::from(lower))
+}
+
+#[allow(unsafe_code)]
+fn tokenizer_buf_str(buf: &[u8]) -> &str {
+    // SAFETY: the tokenizer passes a StrTendril's bytes, which are valid UTF-8.
+    unsafe { std::str::from_utf8_unchecked(buf) }
+}
+
+impl TokenSink for SharedSink {
+    type Handle = WaveHandle;
+
+    // The scan ignores line numbers; the tree sink never reads them either.
+    const TRACK_LINES: bool = false;
+    const USE_RAW_START_TAG: bool = true;
+
+    fn process_token(&self, token: Token, line_number: u64) -> TokenSinkResult<WaveHandle> {
+        match self {
+            SharedSink::Tree(tb) => TokenSink::process_token(tb.as_ref(), token, line_number),
+            SharedSink::External(handler) => handler.process_token(token, line_number),
+        }
+    }
+
+    fn process_text_slice(&self, text: &str, line_number: u64, known_ascii: bool) {
+        match self {
+            SharedSink::Tree(tb) => {
+                TokenSink::process_text_slice(tb.as_ref(), text, line_number, known_ascii);
+            }
+            SharedSink::External(handler) => {
+                handler.process_text_slice(text, line_number, known_ascii);
+            }
+        }
+    }
+
+    fn try_pop_end_tag(&self, name_bytes: &[u8]) -> bool {
+        match self {
+            SharedSink::Tree(tb) => TokenSink::try_pop_end_tag(tb.as_ref(), name_bytes),
+            SharedSink::External(handler) => handler.try_pop_end_tag(name_bytes),
+        }
+    }
+
+    fn try_process_fast_start_tag_raw(
+        &self,
+        name_bytes: &[u8],
+        tag_has_upper: bool,
+        buf: &[u8],
+        attr_spans: &[(u32, u32, u32, u32, bool, bool)],
+        all_vals_ascii: bool,
+        self_closing: bool,
+    ) -> bool {
+        match self {
+            SharedSink::Tree(tb) => {
+                let Some(name) = intern_fast_name(name_bytes, tag_has_upper) else {
+                    return false;
+                };
+                let mut attrs = SmallVec::<[(LocalName, u32, u32); 8]>::new();
+                for &(ns, ne, vs, ve, has_upper, _) in attr_spans {
+                    let Some(bytes) = buf.get(ns as usize..ne as usize) else {
+                        return false;
+                    };
+                    let Some(local) = intern_fast_name(bytes, has_upper) else {
+                        return false;
+                    };
+                    attrs.push((local, vs, ve));
+                }
+                let buf_str = tokenizer_buf_str(buf);
+                TokenSink::try_process_fast_start_tag(
+                    tb.as_ref(),
+                    &name,
+                    buf_str,
+                    &mut attrs,
+                    self_closing,
+                )
+            }
+            SharedSink::External(handler) => handler.try_process_fast_start_tag_raw(
+                name_bytes,
+                tag_has_upper,
+                buf,
+                attr_spans,
+                all_vals_ascii,
+                self_closing,
+            ),
+        }
+    }
+
+    fn try_process_fast_start_tag(
+        &self,
+        name: &LocalName,
+        buf: &str,
+        attrs: &mut [(LocalName, u32, u32)],
+        self_closing: bool,
+    ) -> bool {
+        match self {
+            SharedSink::Tree(tb) => {
+                TokenSink::try_process_fast_start_tag(tb.as_ref(), name, buf, attrs, self_closing)
+            }
+            SharedSink::External(_) => false,
+        }
+    }
+
+    fn end(&self) {
+        if let SharedSink::Tree(tb) = self {
+            TokenSink::end(tb.as_ref());
+        }
+    }
+
+    fn adjusted_current_node_present_but_not_in_html_namespace(&self) -> bool {
+        match self {
+            SharedSink::Tree(tb) => {
+                TokenSink::adjusted_current_node_present_but_not_in_html_namespace(tb.as_ref())
+            }
+            SharedSink::External(handler) => {
+                handler.adjusted_current_node_present_but_not_in_html_namespace()
+            }
+        }
+    }
+}
+
+struct HtmlParser {
+    tokenizer: SharedTokenizer,
+    input_buffer: BufferQueue,
+}
+
+impl HtmlParser {
+    fn loop_until_done(&self) {
+        loop {
+            if matches!(
+                self.tokenizer.feed(&self.input_buffer),
+                TokenizerResult::Done
+            ) {
+                break;
+            }
+        }
+    }
+}
+
+impl TendrilSink<html5ever::tendril::fmt::UTF8> for HtmlParser {
+    fn process(&mut self, t: StrTendril) {
+        self.input_buffer.push_back(t);
+        self.loop_until_done();
+    }
+
+    fn error(&mut self, desc: Cow<'static, str>) {
+        self.tokenizer.sink.parse_error(desc);
+    }
+
+    type Output = Box<Document>;
+
+    fn finish(self) -> Self::Output {
+        self.loop_until_done();
+        assert!(
+            self.input_buffer.is_empty(),
+            "parser finished with remaining input"
+        );
+        let HtmlParser { tokenizer, .. } = self;
+        tokenizer.end();
+        tokenizer.sink.finish_tree()
+    }
+}
+
+fn parse_html_document(sink: WaveTreeSink, opts: ParseOpts) -> HtmlParser {
+    let tb: TreeBuilder<WaveHandle, WaveTreeSink> = TreeBuilder::new(sink, opts.tree_builder);
+    let tokenizer = shared_tokenizer(SharedSink::Tree(Box::new(tb)), opts.tokenizer);
+    HtmlParser {
+        tokenizer,
+        input_buffer: BufferQueue::default(),
+    }
+}
+
+fn parse_html_fragment_for_element(
+    sink: WaveTreeSink,
+    opts: ParseOpts,
+    context_element: WaveHandle,
+    context_element_allows_scripting: bool,
+    form_element: Option<WaveHandle>,
+) -> HtmlParser {
+    let tree_builder: TreeBuilder<WaveHandle, WaveTreeSink> =
+        TreeBuilder::new_for_fragment(sink, context_element, form_element, opts.tree_builder);
+    let tokenizer_options = TokenizerOpts {
+        initial_state: Some(
+            tree_builder.tokenizer_state_for_context_elem(context_element_allows_scripting),
+        ),
+        ..opts.tokenizer
+    };
+    let tokenizer = shared_tokenizer(SharedSink::Tree(Box::new(tree_builder)), tokenizer_options);
+    HtmlParser {
+        tokenizer,
+        input_buffer: BufferQueue::default(),
+    }
 }
 
 /// Explicit parsing mode for [`parse_with_options`].
@@ -118,7 +414,7 @@ fn parse_html_with_scripting_owned(
     let mut opts = ParseOpts::default();
     opts.tokenizer.discard_bom = false;
     opts.tree_builder.scripting_enabled = scripting_enabled;
-    let mut doc = *feed_owned_html(html5ever::parse_document(sink, opts), html);
+    let mut doc = *feed_owned_html(parse_html_document(sink, opts), html);
     doc.settle_style_elements();
     doc.sync_url_target();
     doc
@@ -139,7 +435,7 @@ fn parse_html_parts_with_scripting(
     let mut opts = ParseOpts::default();
     opts.tokenizer.discard_bom = false;
     opts.tree_builder.scripting_enabled = scripting_enabled;
-    let mut doc = *feed_str_parts(html5ever::parse_document(sink, opts), parts);
+    let mut doc = *feed_str_parts(parse_html_document(sink, opts), parts);
     doc.settle_style_elements();
     doc.sync_url_target();
     doc
@@ -245,7 +541,7 @@ pub struct ParseStream {
 /// The parser the sniff chose once it decided. The parsers are boxed: the XML one is much
 /// smaller than the HTML one.
 enum StreamParser {
-    Html(Box<html5ever::Parser<WaveTreeSink>>),
+    Html(Box<HtmlParser>),
     Xml(Box<xml5ever::driver::XmlParser<WaveTreeSink>>),
 }
 
@@ -405,7 +701,7 @@ fn open_parser(is_xml: bool, doc: Document, scripting: bool, prefix: &str) -> St
         let mut opts = ParseOpts::default();
         opts.tokenizer.discard_bom = false;
         opts.tree_builder.scripting_enabled = scripting;
-        let mut parser = html5ever::parse_document(sink, opts);
+        let mut parser = parse_html_document(sink, opts);
         feed_parts(&mut parser, &[prefix], &mut stripped_bom);
         StreamParser::Html(Box::new(parser))
     }
@@ -458,13 +754,7 @@ pub fn parse_fragment(
         opts.tokenizer.discard_bom = false;
         opts.tree_builder.scripting_enabled = scripting_enabled;
         let parsed = feed_str(
-            html5ever::driver::parse_fragment_for_element(
-                sink,
-                opts,
-                context_handle,
-                scripting_enabled,
-                None,
-            ),
+            parse_html_fragment_for_element(sink, opts, context_handle, scripting_enabled, None),
             html,
         );
         restore.finish(parsed);
@@ -506,13 +796,7 @@ pub fn parse_fragment_into(
         opts.tokenizer.discard_bom = false;
         opts.tree_builder.scripting_enabled = scripting_enabled;
         let parsed = feed_str(
-            html5ever::driver::parse_fragment_for_element(
-                sink,
-                opts,
-                context_handle,
-                scripting_enabled,
-                None,
-            ),
+            parse_html_fragment_for_element(sink, opts, context_handle, scripting_enabled, None),
             html,
         );
         restore.finish(parsed);
