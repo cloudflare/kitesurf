@@ -13,10 +13,10 @@ use crate::builtins::number::box_primitive;
 use crate::builtins::shared::MAX_SHARED_ELEMENTS_LEN;
 use crate::builtins::shared::{alloc_shared_array, alloc_shared_owner_empty};
 use crate::builtins::{Host, R, arg, fresh_object, make_array, make_array_owned, with_roots};
-use crate::heap::{DenseView, ElementsKind, FLAG_EXTENSIBLE, Heap, ObjectKind, SlabClass};
+use crate::heap::{ElementsKind, FLAG_EXTENSIBLE, Heap, ObjectKind, SlabClass};
 use crate::shape::{MAX_SHAPE_PROPS, PropertyFlags};
 use crate::string::StringArena;
-use crate::value::{ElementsId, ObjectId, ShapeId, StringId, Value};
+use crate::value::{ObjectId, ShapeId, StringId, Value};
 use crate::vm::name_lists::{find_own_keys, insert_own_keys, own_shape_keys, plain_assign_count};
 use crate::vm::property::{add_property, read_own_slot, write_own_slot};
 use crate::vm::{Vm, array_from_values, atom_key_value, new_array, plain_object};
@@ -124,7 +124,7 @@ fn finish_keys_array(vm: &mut Vm, out: Vec<Value>) -> Value {
         };
         let array = new_array(vm, kind);
         vm.exit_roots(base);
-        return array;
+        array
     }
     #[cfg(not(feature = "gc_zeal"))]
     {
@@ -230,11 +230,11 @@ fn entries_fast(vm: &mut Vm, id: ObjectId) -> Option<Value> {
 fn entries_fast_overflow(
     vm: &mut Vm,
     id: ObjectId,
-    key_elems: ElementsId,
+    key_elems: crate::value::ElementsId,
     len: usize,
 ) -> Option<Value> {
     let mut keys = [Value::UNDEFINED; 8];
-    let Some(DenseView::Values(slice)) = vm.heap.elements.get_dense(key_elems) else {
+    let Some(crate::heap::DenseView::Values(slice)) = vm.heap.elements.get_dense(key_elems) else {
         return None;
     };
     if slice.len() != len {

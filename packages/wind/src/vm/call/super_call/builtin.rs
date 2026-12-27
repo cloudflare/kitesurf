@@ -497,12 +497,6 @@ pub(super) fn push_construct_promise(
     let Some(exec_id) = vm.regs.get(slot + 1).copied().and_then(Value::as_object) else {
         return PackedResume::NONE;
     };
-    let Some(proto) = vm.intrinsics.promise.proto else {
-        return PackedResume::NONE;
-    };
-    let Some(fn_shape) = vm.intrinsics.promise.function_shape else {
-        return PackedResume::NONE;
-    };
     let Some(target) = super::find_plain(vm, exec_id) else {
         return PackedResume::NONE;
     };
@@ -520,10 +514,16 @@ pub(super) fn push_construct_promise(
     } else {
         2
     };
-    let fn_proto = vm.intrinsics.function_proto;
-    let fn_index = vm.intrinsics.promise.function_index;
     #[cfg(not(feature = "gc_zeal"))]
     let (promise, resolve, reject) = {
+        let Some(proto) = vm.intrinsics.promise.proto else {
+            return PackedResume::NONE;
+        };
+        let Some(fn_shape) = vm.intrinsics.promise.function_shape else {
+            return PackedResume::NONE;
+        };
+        let fn_proto = vm.intrinsics.function_proto;
+        let fn_index = vm.intrinsics.promise.function_index;
         let promise = vm.heap.alloc_inline_promise_fast(Some(proto));
         #[cfg(test)]
         for _ in 0..write_argc {

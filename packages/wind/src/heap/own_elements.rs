@@ -11,7 +11,7 @@ use crate::value::{ElementsId, Value};
 use super::{FLAG_EXTENSIBLE, ObjectKind, SlabClass};
 #[cfg(not(feature = "gc_zeal"))]
 use crate::value::{ObjectId, ShapeId};
-use super::spare_elements::{SPARE_I32_CAP, SPARE_PAIR_CAP, SPARE_QUAD_CAP, SpareElements};
+use super::spare_elements::{SPARE_I32_CAP, SPARE_PAIR_CAP, SPARE_QUAD_CAP};
 #[cfg(not(feature = "gc_zeal"))]
 #[inline(always)]
 fn packed_i32_slice(kind: Option<&ElementsKind>) -> Option<&[i32]> {
@@ -597,7 +597,7 @@ enum ConcatI32 {
 #[cfg(not(feature = "gc_zeal"))]
 #[inline(always)]
 fn build_concat_i32(
-    spares: &mut SpareElements,
+    spares: &mut super::spare_elements::SpareElements,
     left: &[i32],
     right: &[i32],
     total: usize,

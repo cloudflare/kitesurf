@@ -7,6 +7,7 @@ use super::{
     add_property, define_data_property, read_own_slot,
 };
 use crate::atom::Atom;
+#[cfg(not(feature = "gc_zeal"))]
 use crate::value::Value;
 use crate::vm::plain_object::own_properties;
 use smallvec::SmallVec;
