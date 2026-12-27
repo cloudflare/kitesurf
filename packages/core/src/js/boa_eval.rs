@@ -1423,22 +1423,6 @@ async fn bg_drain_once() -> bool {
     did
 }
 
-// The V8 error class for a Boa error name, so a bridged throw keeps its `instanceof`
-// identity (`import("<invalid>")` must reject with a TypeError). Unknown names return
-// None and stay on the caller's fallback.
-fn new_v8_error(name: &str, message: &str) -> Option<JsValue> {
-    Some(match name {
-        "TypeError" => js_sys::TypeError::new(message).into(),
-        "SyntaxError" => js_sys::SyntaxError::new(message).into(),
-        "RangeError" => js_sys::RangeError::new(message).into(),
-        "ReferenceError" => js_sys::ReferenceError::new(message).into(),
-        "URIError" => js_sys::UriError::new(message).into(),
-        "EvalError" => js_sys::EvalError::new(message).into(),
-        "Error" => js_sys::Error::new(message).into(),
-        _ => return None,
-    })
-}
-
 // Give the constructed V8 error the Boa frames, which lead with the error's own
 // "Name: message" line. Without them V8 would show the bridge call site instead.
 fn set_v8_error_stack(error: &JsValue, stack: Option<&str>) {
@@ -1461,7 +1445,7 @@ fn object_error_to_v8(obj: JsObject, ctx: &mut Context) -> Option<JsValue> {
     };
     let name = get("name", ctx)?;
     let message = get("message", ctx).unwrap_or_default();
-    let error = new_v8_error(&name, &message)?;
+    let error = crate::js::boa_bridge::new_v8_error(&name, &message)?;
     let stack = get("stack", ctx);
     set_v8_error_stack(&error, stack.as_deref());
     Some(error)
@@ -1691,7 +1675,7 @@ fn rejected_promise_error(v: &BoaValue, ctx: &mut Context) -> JsValue {
         .to_string(ctx)
         .map(|s| s.to_std_string_escaped())
         .unwrap_or_else(|_| "boa promise rejected".to_string());
-    js_sys::Error::new(&msg).into()
+    crate::js::boa_bridge::v8_error_new(&msg)
 }
 
 #[inline(never)]
@@ -1816,10 +1800,10 @@ fn cdp_throw(e: &boa_engine::JsError, ctx: &mut Context) -> JsValue {
         let mapped = thrown
             .as_object()
             .and_then(|obj| object_error_to_v8(obj, ctx));
-        return mapped.unwrap_or_else(|| js_sys::Error::new(&format!("{e}")).into());
+        return mapped.unwrap_or_else(|| crate::js::boa_bridge::v8_error_new(&format!("{e}")));
     }
     let Some(native) = e.as_native() else {
-        return js_sys::Error::new(&format!("{e}")).into();
+        return crate::js::boa_bridge::v8_error_new(&format!("{e}"));
     };
     let name = native.kind().to_string();
     let message = native.message();
@@ -1830,7 +1814,8 @@ fn cdp_throw(e: &boa_engine::JsError, ctx: &mut Context) -> JsValue {
         let stack = obj.get(js_string!("stack"), ctx).ok()?;
         stack.as_string().map(|s| s.to_std_string_escaped())
     });
-    let error = new_v8_error(&name, message).unwrap_or_else(|| js_sys::Error::new(message).into());
+    let error = crate::js::boa_bridge::new_v8_error(&name, message)
+        .unwrap_or_else(|| crate::js::boa_bridge::v8_error_new(message));
     set_v8_error_stack(&error, stack.as_deref());
     error
 }
@@ -1904,7 +1889,7 @@ fn cached_frame_realm(frame_id: &str, frame_window: &JsValue) -> Option<Realm> {
 fn create_frame_realm(ctx: &mut Context) -> Result<Realm, JsValue> {
     let realm = ctx
         .create_realm()
-        .map_err(|e| js_sys::Error::new(&format!("{e}")))?;
+        .map_err(|e| crate::js::boa_bridge::v8_error_new(&format!("{e}")))?;
     Ok(realm)
 }
 
@@ -2083,7 +2068,7 @@ fn call_cdp_setup(request: CallCdpRequest) -> Result<(*mut Context, BoaValue), J
     let fn_expr = format!("({fn_src})");
     let fn_val = match ctx.eval_bytes(fn_expr.as_bytes(), None) {
         Ok(v) => v,
-        Err(e) => return Err(js_sys::Error::new(&format!("{e}")).into()),
+        Err(e) => return Err(crate::js::boa_bridge::v8_error_new(&format!("{e}"))),
     };
     let Some(callable) = fn_val.as_object().filter(|o| o.is_callable()) else {
         return Err(JsValue::from_str(

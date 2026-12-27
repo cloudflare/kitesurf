@@ -24,7 +24,7 @@ use boa_engine::{
     property::{PropertyDescriptor, PropertyKey},
     string::{JsStr, JsStrVariant, Latin1JsStringBuilder, Utf16JsStringBuilder},
     value::JsVariant,
-    Context, JsError, JsNativeError, JsResult, JsString, JsSymbol, JsValue as BoaValue,
+    Context, JsBigInt, JsError, JsNativeError, JsResult, JsString, JsSymbol, JsValue as BoaValue,
 };
 
 use crate::js::boa_array_iter::{
@@ -37,7 +37,7 @@ use crate::js::{dom_fastpath, internals};
 fn error_to_v8(e: &JsError, ctx: &mut Context) -> JsValue {
     match e.clone().into_opaque(ctx) {
         Ok(v) => boa_to_v8(&v, ctx),
-        Err(_) => js_sys::Error::new(&format!("kitesurf boa: {e}")).into(),
+        Err(_) => v8_error_new(&format!("kitesurf boa: {e}")),
     }
 }
 use js_sys::{Array, Function, Object, Promise, Proxy, Reflect, Symbol, WeakMap};
@@ -306,6 +306,20 @@ pub(crate) fn bridge_pin_stats() -> (usize, usize, usize, u64, u64) {
     )
 }
 
+// Captured intrinsic calls go through the frozen helper's bound call when present,
+// so a page patch of Function.prototype.call cannot hijack bridge calls.
+macro_rules! call_v8_fn {
+    ($name:ident, $method:ident $(, $arg:ident)*) => {
+        fn $name(f: &Function, this_arg: &JsValue $(, $arg: &JsValue)*) -> Option<JsValue> {
+            with_bridge_helper(|h| h.$method(f, this_arg $(, $arg)*).ok())
+                .unwrap_or_else(|| f.$method(this_arg $(, $arg)*).ok())
+        }
+    };
+}
+call_v8_fn!(call_v8_fn0, call0);
+call_v8_fn!(call_v8_fn1, call1, a0);
+call_v8_fn!(call_v8_fn2, call2, a0, a1);
+
 // WeakRef and FinalizationRegistry are optional. Without them, pins remain
 // alive until the isolate is destroyed.
 struct WeakRt {
@@ -321,29 +335,18 @@ thread_local! {
 
 #[inline(never)]
 fn weak_rt_init() -> Option<WeakRt> {
-    let g: JsValue = js_sys::global().into();
-    let wr = Reflect::get(&g, &JsValue::from_str("WeakRef"))
-        .ok()?
-        .dyn_into::<Function>()
-        .ok()?;
-    let proto = Reflect::get(&wr, &JsValue::from_str("prototype")).ok()?;
-    let deref = Reflect::get(&proto, &JsValue::from_str("deref"))
-        .ok()?
-        .dyn_into::<Function>()
-        .ok()?;
-    let frc = Reflect::get(&g, &JsValue::from_str("FinalizationRegistry"))
-        .ok()?
-        .dyn_into::<Function>()
-        .ok()?;
+    let snap = v8_intrinsics();
+    let wr = snap.weakref_ctor.clone()?;
+    let deref = snap.weakref_deref.clone()?;
+    let frc = snap.finalization_registry_ctor.clone()?;
+    let register = snap.finalization_registry_register.clone()?;
+    let construct = snap.reflect_construct.clone()?;
     // One registry per isolate; its Rust callback is a deliberate,
     // bounded leak (a single Closure for the isolate's lifetime).
     let cb = Closure::<dyn FnMut(JsValue)>::new(finalize_held);
-    let registry = Reflect::construct(&frc, &Array::of1(cb.as_ref())).ok()?;
+    let args = Array::of1(cb.as_ref());
+    let registry = call_v8_fn2(&construct, &JsValue::UNDEFINED, frc.as_ref(), args.as_ref())?;
     cb.forget();
-    let register = Reflect::get(&registry, &JsValue::from_str("register"))
-        .ok()?
-        .dyn_into::<Function>()
-        .ok()?;
     Some(WeakRt {
         weakref_ctor: wr,
         weakref_deref: deref,
@@ -395,11 +398,22 @@ fn weak_available() -> bool {
 
 #[inline(never)]
 fn make_weak(v: &JsValue) -> Option<JsValue> {
-    with_weak_rt(|rt| Reflect::construct(&rt.weakref_ctor, &Array::of1(v)).ok()).flatten()
+    let construct = v8_intrinsics().reflect_construct.clone()?;
+    let args = Array::of1(v);
+    with_weak_rt(|rt| {
+        call_v8_fn2(
+            &construct,
+            &JsValue::UNDEFINED,
+            rt.weakref_ctor.as_ref(),
+            args.as_ref(),
+        )
+    })
+    .flatten()
 }
 
 fn weak_deref(w: &JsValue) -> JsValue {
-    with_weak_rt(|rt| rt.weakref_deref.call0(w).unwrap_or(JsValue::UNDEFINED))
+    with_weak_rt(|rt| call_v8_fn0(&rt.weakref_deref, w))
+        .flatten()
         .unwrap_or(JsValue::UNDEFINED)
 }
 
@@ -420,7 +434,7 @@ fn fr_register(wrapper: &JsValue, boa_pin: u64, wrapper_slot: Option<u64>) {
             &JsValue::from_f64(boa_pin as f64),
             &JsValue::from_f64(wrapper_slot.map(|h| h as f64).unwrap_or(-1.0)),
         );
-        let _ = rt.register.call2(&rt.registry, wrapper, &held);
+        let _ = call_v8_fn2(&rt.register, &rt.registry, wrapper, &held);
     });
 }
 
@@ -428,7 +442,7 @@ fn fr_register(wrapper: &JsValue, boa_pin: u64, wrapper_slot: Option<u64>) {
 fn fr_register_slot(value: &JsValue, slot: u64) {
     let _ = with_weak_rt(|rt| {
         let held = Array::of2(&JsValue::from_f64(-1.0), &JsValue::from_f64(slot as f64));
-        let _ = rt.register.call2(&rt.registry, value, &held);
+        let _ = call_v8_fn2(&rt.register, &rt.registry, value, &held);
     });
 }
 
@@ -1524,10 +1538,6 @@ fn get_boa(handle: u64) -> Option<JsObject> {
     BOA.with(|t| t.borrow().get(handle))
 }
 
-// Phase A/B identity interning. A boa->V8 proxy/trampoline answers this
-// magic key with its boa pin handle (bridged_v8_handle is the other way).
-const BOA_UNWRAP_KEY: &str = "__ks_boa_handle_unwrap_7f2a__";
-
 thread_local! {
     static OUR_V8: RefCell<Option<WeakMap>> = const { RefCell::new(None) };
 }
@@ -1563,14 +1573,8 @@ fn our_v8_lookup(v: &JsValue) -> Option<u64> {
 
 #[inline(never)]
 fn v8_builtin_prototype(name: &str) -> Option<JsValue> {
-    let global = js_sys::global();
-    let ctor = Reflect::get(&global, &JsValue::from_str(name)).ok()?;
-    let proto = Reflect::get(&ctor, &JsValue::from_str("prototype")).ok()?;
-    if proto.is_object() {
-        Some(proto)
-    } else {
-        None
-    }
+    let ctor = v8_intrinsic(name)?;
+    own_data_value(&ctor, "prototype")
 }
 
 #[inline(never)]
@@ -1593,6 +1597,16 @@ fn boa_builtin_ctor_name(o: &JsObject, ctx: &Context) -> Option<&'static str> {
         None
     }
 }
+
+const ERROR_CTOR_NAMES: [&str; 7] = [
+    "Error",
+    "TypeError",
+    "RangeError",
+    "SyntaxError",
+    "ReferenceError",
+    "URIError",
+    "EvalError",
+];
 
 const INTRINSIC_CTOR_NAMES: [&str; 24] = [
     "Object",
@@ -1749,13 +1763,15 @@ fn boa_intrinsic_ctor_name(o: &JsObject, ctx: &Context) -> Option<&'static str> 
     boa_intrinsic_ctor_name_g6(o, ctx)
 }
 
-// Snapshot constructors mapped to Boa; read other globals, including DOMException, live.
+// Snapshot constructors mapped to Boa and the pristine DOMException.
 fn v8_intrinsic(name: &str) -> Option<JsValue> {
     if let Some(i) = INTRINSIC_CTOR_NAMES.iter().position(|n| *n == name) {
         return v8_intrinsics().ctors[i].clone();
     }
-    let v = Reflect::get(&js_sys::global(), &JsValue::from_str(name)).ok()?;
-    v.is_function().then_some(v)
+    if name == "DOMException" {
+        return v8_intrinsics().dom_exception_ctor.clone();
+    }
+    None
 }
 
 fn v8_intrinsic_ctor_name_fn(v: &JsValue) -> Option<&'static str> {
@@ -2000,6 +2016,16 @@ struct V8Intrinsics {
     by_proto: WeakMap,
     // V8 Array.prototype iterable method identity -> index in ARRAY_ITER_METHOD_NAMES.
     by_array_iter_fn: js_sys::Map,
+    // Pristine Reflect methods and constructors the bridge calls after page code may run.
+    reflect_apply: Option<Function>,
+    reflect_construct: Option<Function>,
+    symbol_ctor: Option<Function>,
+    weakref_ctor: Option<Function>,
+    weakref_deref: Option<Function>,
+    finalization_registry_ctor: Option<Function>,
+    finalization_registry_register: Option<Function>,
+    dom_exception_ctor: Option<JsValue>,
+    error_ctors: Vec<Option<Function>>,
 }
 
 thread_local! {
@@ -2083,11 +2109,38 @@ fn v8_intrinsics() -> Rc<V8Intrinsics> {
             }
         }
     }
+    let global_ctor = |name: &str| -> Option<Function> {
+        own_data_value(&global, name)?.dyn_into::<Function>().ok()
+    };
+    let proto_method = |ctor: &Function, name: &str| -> Option<Function> {
+        let proto = own_data_value(ctor.as_ref(), "prototype")?;
+        own_data_value(&proto, name)?.dyn_into::<Function>().ok()
+    };
+    let reflect = own_data_value(&global, "Reflect").unwrap_or(JsValue::UNDEFINED);
+    let reflect_fn = |name: &str| -> Option<Function> {
+        own_data_value(&reflect, name)?.dyn_into::<Function>().ok()
+    };
+    let weakref_ctor = global_ctor("WeakRef");
+    let finalization_registry_ctor = global_ctor("FinalizationRegistry");
     let snapshot = Rc::new(V8Intrinsics {
         ctors,
         by_fn,
         by_proto,
         by_array_iter_fn,
+        reflect_apply: reflect_fn("apply"),
+        reflect_construct: reflect_fn("construct"),
+        symbol_ctor: global_ctor("Symbol"),
+        weakref_deref: weakref_ctor.as_ref().and_then(|c| proto_method(c, "deref")),
+        finalization_registry_register: finalization_registry_ctor
+            .as_ref()
+            .and_then(|c| proto_method(c, "register")),
+        weakref_ctor,
+        finalization_registry_ctor,
+        dom_exception_ctor: own_data_value(&global, "DOMException").filter(|v| v.is_function()),
+        error_ctors: ERROR_CTOR_NAMES
+            .iter()
+            .map(|&name| global_ctor(name))
+            .collect(),
     });
     V8_INTRINSICS.with(|c| c.borrow_mut().get_or_insert(snapshot).clone())
 }
@@ -2095,6 +2148,28 @@ fn v8_intrinsics() -> Rc<V8Intrinsics> {
 // Captures pristine V8 realm intrinsics before page scripts run without booting Boa.
 pub(crate) fn snapshot_v8_intrinsics() {
     let _ = v8_intrinsics();
+}
+
+fn v8_error_ctor(name: &str) -> Option<Function> {
+    let i = ERROR_CTOR_NAMES.iter().position(|n| *n == name)?;
+    v8_intrinsics().error_ctors.get(i).and_then(|c| c.clone())
+}
+
+// The pristine V8 error class for a Boa error name; unknown names return None.
+pub(crate) fn new_v8_error(name: &str, message: &str) -> Option<JsValue> {
+    let ctor = v8_error_ctor(name)?;
+    let construct = v8_intrinsics().reflect_construct.clone()?;
+    let args = Array::of1(&JsValue::from_str(message));
+    call_v8_fn2(
+        &construct,
+        &JsValue::UNDEFINED,
+        ctor.as_ref(),
+        args.as_ref(),
+    )
+}
+
+pub(crate) fn v8_error_new(message: &str) -> JsValue {
+    new_v8_error("Error", message).unwrap_or_else(|| js_sys::Error::new(message).into())
 }
 
 fn boa_array_iter_method_for(v: &JsValue, ctx: &mut Context) -> Option<JsObject> {
@@ -2443,13 +2518,6 @@ fn v8_boa_cache_get_obj(v: &JsValue) -> Option<u64> {
     })
 }
 
-fn v8_boa_cache_get(v: &JsValue) -> Option<u64> {
-    if !v.is_object() {
-        return None;
-    }
-    v8_boa_cache_get_obj(v)
-}
-
 fn v8_boa_cache_set(v: &JsValue, handle: u64) {
     if !v.is_object() {
         return;
@@ -2584,10 +2652,8 @@ fn boa_symbol_for(key: &str, ctx: &mut Context) -> Option<JsSymbol> {
 #[cold]
 #[inline(never)]
 fn mint_v8_unique_call(arg: &JsValue) -> Option<Symbol> {
-    let global: JsValue = js_sys::global().into();
-    let ctor = Reflect::get(&global, &JsValue::from_str("Symbol")).ok()?;
-    let f = ctor.dyn_into::<Function>().ok()?;
-    let res = f.call1(&JsValue::UNDEFINED, arg).ok()?;
+    let ctor = v8_intrinsics().symbol_ctor.clone()?;
+    let res = call_v8_fn1(&ctor, &JsValue::UNDEFINED, arg)?;
     Some(res.unchecked_into::<Symbol>())
 }
 
@@ -2915,6 +2981,7 @@ const V8_KIND_STRING: u32 = 5;
 const V8_KIND_FUNCTION: u32 = 6;
 const V8_KIND_OBJECT: u32 = 7;
 const V8_KIND_SYMBOL: u32 = 8;
+const V8_KIND_BIGINT: u32 = 9;
 
 thread_local! {
     static BRIDGE_HELPER: RefCell<Option<BridgeHelper>> = const { RefCell::new(None) };
@@ -3126,7 +3193,8 @@ fn v8_to_boa_kind(
         V8_KIND_FUNCTION => v8_function_to_boa(&v, receiver, ctx),
         V8_KIND_OBJECT => v8_plain_object_to_boa(v, true, ctx),
         V8_KIND_SYMBOL => BoaValue::from(v8_symbol_to_boa(v.unchecked_into::<Symbol>(), ctx)),
-        _ => v8_object_to_boa(v, ctx),
+        V8_KIND_BIGINT => v8_bigint_to_boa(&v),
+        _ => BoaValue::undefined(),
     }
 }
 
@@ -3148,7 +3216,7 @@ fn v8_to_boa_fallback_rest(
     if v.is_object() {
         return v8_plain_object_to_boa(v, true, ctx);
     }
-    v8_object_to_boa(v, ctx)
+    v8_bigint_to_boa(&v)
 }
 
 #[inline(never)]
@@ -3199,74 +3267,24 @@ pub(crate) fn v8_node_to_boa(v: JsValue, ctx: &mut Context) -> BoaValue {
     v8_plain_object_to_boa(v, false, ctx)
 }
 
+// V8 BigInts reach here on the `typeof` fallback; format with the pristine
+// String intrinsic and parse into a Boa BigInt instead of minting a proxy.
 #[inline(never)]
-fn v8_object_to_boa_known(v: &JsValue, ctx: &mut Context) -> Option<BoaValue> {
-    // I3: a value we previously handed to V8 (boa->V8 proxy/trampoline)
-    // round-trips back to its ORIGINAL boa object, preserving identity.
-    if let Some(h) = boa_unwrap_handle(v) {
-        if let Some(o) = get_boa(h) {
-            return Some(o.into());
-        }
+fn v8_bigint_to_boa(v: &JsValue) -> BoaValue {
+    let snap = v8_intrinsics();
+    let Some(i) = INTRINSIC_CTOR_NAMES.iter().position(|n| *n == "String") else {
+        return BoaValue::undefined();
+    };
+    let Some(ctor) = snap.ctors[i].as_ref().and_then(|c| c.dyn_ref::<Function>()) else {
+        return BoaValue::undefined();
+    };
+    let Some(text) = call_v8_fn1(ctor, &JsValue::UNDEFINED, v).and_then(|s| s.as_string()) else {
+        return BoaValue::undefined();
+    };
+    match JsBigInt::from_string(&text) {
+        Some(big) => BoaValue::new(big),
+        None => BoaValue::undefined(),
     }
-    if let Some(name) = v8_intrinsic_ctor_name(v) {
-        if let Some(o) = boa_intrinsic_ctor(name, ctx) {
-            return Some(o.into());
-        }
-    }
-    None
-}
-
-#[inline(never)]
-fn v8_object_to_boa_function(v: &JsValue, ctx: &mut Context) -> BoaValue {
-    // Function.prototype is callable, so the identity check has to precede the proxy: a
-    // proxied one hands page code a write path into the V8 realm's own intrinsics.
-    if let Some(proto) = boa_intrinsic_prototype_for(v, ctx) {
-        return proto.into();
-    }
-    if let Some(method) = boa_array_iter_method_for(v, ctx) {
-        return method.into();
-    }
-    v8_fn_to_boa_proxy(v, None, ctx).into()
-}
-
-#[inline(never)]
-fn v8_object_cache_hit(v: &JsValue, ctx: &mut Context) -> Option<BoaValue> {
-    let o = v8_boa_cache_get(v).and_then(weak_boa_get)?;
-    // Boa may keep this proxy, so its pin cannot stay weak.
-    if CC_ACTIVE.with(Cell::get) {
-        if let Some(n) = bridged_v8_handle(&o, ctx) {
-            cc_touch_v8(n);
-        }
-    }
-    Some(o.into())
-}
-
-#[inline(never)]
-fn v8_object_proto(v: &JsValue, ctx: &mut Context) -> Option<BoaValue> {
-    // A bridged object's `__proto__` answers with a V8 intrinsic prototype; map it to boa's own
-    // (the table getPrototypeOf uses) so a write through it stays in this realm. The proxy cache
-    // above never holds one, because this check runs before anything is cached.
-    if !v.is_object() {
-        return None;
-    }
-    boa_intrinsic_prototype_for(v, ctx).map(Into::into)
-}
-
-#[inline(never)]
-fn v8_object_to_boa(v: JsValue, ctx: &mut Context) -> BoaValue {
-    if let Some(o) = v8_object_to_boa_known(&v, ctx) {
-        return o;
-    }
-    if v.is_function() {
-        return v8_object_to_boa_function(&v, ctx);
-    }
-    if let Some(o) = v8_object_cache_hit(&v, ctx) {
-        return o;
-    }
-    if let Some(proto) = v8_object_proto(&v, ctx) {
-        return proto;
-    }
-    v8_plain_mint_proxy(v, ctx)
 }
 
 // Wrap a V8 Promise as a boa promise. Enqueues a NativeAsyncJob that awaits
@@ -4362,12 +4380,7 @@ fn mirrored_descriptor(
             }
         }
     }
-    let object_ctor = ctx.intrinsics().constructors().object().constructor();
-    let gopd = object_ctor.get(js_string!("getOwnPropertyDescriptor"), ctx)?;
-    let Some(gopd) = gopd.as_callable() else {
-        return Ok(None);
-    };
-    let res = gopd.call(
+    let res = OrdinaryObject::get_own_property_descriptor(
         &BoaValue::undefined(),
         &[
             target.clone().into(),
@@ -4563,14 +4576,18 @@ struct BridgeProxyHandlers {
     plain: JsObject,
     callable: JsObject,
     object_proto_shape: boa_engine::object::shape::SharedShape,
+    reflect_get: Option<JsObject>,
 }
 impl boa_engine::gc::Finalize for BridgeProxyHandlers {}
-// SAFETY: traces both handlers and the shared shape, the only GC-managed fields.
+// SAFETY: traces the handlers, shared shape and pristine Reflect.get, the GC-managed fields.
 unsafe impl boa_engine::gc::Trace for BridgeProxyHandlers {
     boa_engine::gc::custom_trace!(this, mark, {
         mark(&this.plain);
         mark(&this.callable);
         mark(&this.object_proto_shape);
+        if let Some(g) = &this.reflect_get {
+            mark(g);
+        }
     });
 }
 impl boa_engine::JsData for BridgeProxyHandlers {}
@@ -4663,10 +4680,18 @@ fn proxy_handler(
         .root_shape()
         .shape()
         .change_prototype_transition(object_proto.clone());
+    let reflect_get = {
+        let reflect = ctx.intrinsics().objects().reflect();
+        reflect
+            .get(js_string!("get"), ctx)
+            .ok()
+            .and_then(|v| v.as_callable())
+    };
     let handlers = BridgeProxyHandlers {
         plain: build_proxy_handler(false, &object_proto, ctx),
         callable: build_proxy_handler(true, &object_proto, ctx),
         object_proto_shape: object_proto_shape.clone(),
+        reflect_get,
     };
     let h = if callable {
         handlers.callable.clone()
@@ -4936,11 +4961,6 @@ fn make_boa_fn_trampoline(boa_fn: JsObject, ctx: &mut Context) -> (JsValue, u64)
         &ctor,
         &JsValue::from_f64(unwrap_handle as f64),
     );
-    let _ = Reflect::set(
-        &f,
-        &v8_key(BOA_UNWRAP_KEY),
-        &JsValue::from_f64(unwrap_handle as f64),
-    );
     stamp_fn_name(&f, &named, ctx);
     // Also the pin `target_handle_get` reads for this trampoline's proxy, so the mint needs
     // no second store in `boa_fn_to_v8_proxy`.
@@ -4958,11 +4978,6 @@ fn make_boa_method_trampoline(boa_fn: JsObject, recv_handle: u64, ctx: &mut Cont
         &method,
         &JsValue::from_f64(unwrap_handle as f64),
         &JsValue::from_f64(recv_handle as f64),
-    );
-    let _ = Reflect::set(
-        &f,
-        &v8_key(BOA_UNWRAP_KEY),
-        &JsValue::from_f64(unwrap_handle as f64),
     );
     stamp_fn_name(&f, &named, ctx);
     our_v8_register(&f, unwrap_handle);
@@ -5233,13 +5248,7 @@ fn shim_get(target: JsValue, key: JsValue, recv: JsValue) -> JsValue {
     let Some(handle) = target_handle_get(&target) else {
         return JsValue::UNDEFINED;
     };
-    // I3: answer the unwrap probe with our boa pin handle so a
-    // round-trip back into boa recovers the original object.
-    let string_pk = match key.as_string() {
-        Some(k) if k.as_str() == BOA_UNWRAP_KEY => return JsValue::from_f64(handle as f64),
-        Some(k) => Some(shim_get_string_key(&k)),
-        None => None,
-    };
+    let string_pk = key.as_string().map(|k| shim_get_string_key(&k));
     let inherited = !recv.is_undefined() && our_v8_lookup(&recv) != Some(handle);
     with_context(|ctx| shim_get_ctx(handle, &target, &key, &recv, string_pk, inherited, ctx))
         .unwrap_or(JsValue::UNDEFINED)
@@ -5259,15 +5268,24 @@ fn boa_get_with_receiver(
         PropertyKey::Symbol(s) => s.into(),
         PropertyKey::Index(i) => BoaValue::from(i.get()),
     };
-    let reflect_get = ctx
-        .intrinsics()
-        .objects()
-        .reflect()
-        .get(js_string!("get"), ctx)?;
-    let Some(reflect_get) = reflect_get.as_callable() else {
-        return Err(JsNativeError::typ()
-            .with_message("Reflect.get is not callable")
-            .into());
+    let captured = ctx
+        .realm()
+        .host_defined()
+        .get::<BridgeProxyHandlers>()
+        .and_then(|h| h.reflect_get.clone());
+    let reflect_get = match captured {
+        Some(g) => g,
+        None => ctx
+            .intrinsics()
+            .objects()
+            .reflect()
+            .get(js_string!("get"), ctx)?
+            .as_callable()
+            .ok_or_else(|| {
+                boa_engine::JsError::from(
+                    JsNativeError::typ().with_message("Reflect.get is not callable"),
+                )
+            })?,
     };
     reflect_get.call(
         &BoaValue::undefined(),
@@ -5403,22 +5421,6 @@ fn shim_has(target: JsValue, key: JsValue) -> JsValue {
 
 #[cold]
 #[inline(never)]
-fn boa_chain_setter_gopd_of(object_ctor: &JsObject, ctx: &mut Context) -> Option<JsObject> {
-    object_ctor
-        .get(js_string!("getOwnPropertyDescriptor"), ctx)
-        .ok()?
-        .as_callable()
-}
-
-#[cold]
-#[inline(never)]
-fn boa_chain_setter_gopd(ctx: &mut Context) -> Option<JsObject> {
-    let object_ctor = ctx.intrinsics().constructors().object().constructor();
-    boa_chain_setter_gopd_of(&object_ctor, ctx)
-}
-
-#[cold]
-#[inline(never)]
 fn boa_chain_setter_key(key: &PropertyKey) -> BoaValue {
     match key {
         PropertyKey::String(s) => s.clone().into(),
@@ -5431,24 +5433,6 @@ fn boa_chain_setter_key(key: &PropertyKey) -> BoaValue {
 #[inline(never)]
 fn boa_chain_setter_has(c: &JsObject, key: &PropertyKey, ctx: &mut Context) -> Option<bool> {
     c.has_own_property(key.clone(), ctx).ok()
-}
-
-#[cold]
-#[inline(never)]
-fn boa_chain_setter_call_gopd(
-    gopd: &JsObject,
-    c: &JsObject,
-    key_v: &BoaValue,
-    ctx: &mut Context,
-) -> Option<JsObject> {
-    let d = gopd
-        .call(
-            &BoaValue::undefined(),
-            &[c.clone().into(), key_v.clone()],
-            ctx,
-        )
-        .ok()?;
-    d.as_object()
 }
 
 #[cold]
@@ -5471,12 +5455,17 @@ fn boa_chain_setter_fields(d: &JsObject, ctx: &mut Context) -> Option<Option<JsO
 #[cold]
 #[inline(never)]
 fn boa_chain_setter_desc(
-    gopd: &JsObject,
     c: &JsObject,
     key_v: &BoaValue,
     ctx: &mut Context,
 ) -> Option<Option<JsObject>> {
-    let d = boa_chain_setter_call_gopd(gopd, c, key_v, ctx)?;
+    let d = OrdinaryObject::get_own_property_descriptor(
+        &BoaValue::undefined(),
+        &[c.clone().into(), key_v.clone()],
+        ctx,
+    )
+    .ok()?;
+    let d = d.as_object()?;
     boa_chain_setter_fields(&d, ctx)
 }
 
@@ -5493,13 +5482,12 @@ fn boa_chain_setter(
     key: &PropertyKey,
     ctx: &mut Context,
 ) -> Option<Option<JsObject>> {
-    let gopd = boa_chain_setter_gopd(ctx)?;
     let key_v = boa_chain_setter_key(key);
     let mut cur = Some(o.clone());
     for _ in 0..64 {
         let c = cur?;
         if boa_chain_setter_has(&c, key, ctx)? {
-            return boa_chain_setter_desc(&gopd, &c, &key_v, ctx);
+            return boa_chain_setter_desc(&c, &key_v, ctx);
         }
         cur = boa_chain_setter_proto(&c);
     }
@@ -6689,12 +6677,14 @@ fn shared_fn_handler() -> Object {
     if let Some(h) = SHARED_FN_HANDLER.with(|c| c.borrow().clone()) {
         return h;
     }
-    type J = JsValue;
     let handler: Object = Object::assign(&Object::new(), &shared_handler());
-    let reflect = Reflect::get(&js_sys::global(), &J::from_str("Reflect")).unwrap_or(J::UNDEFINED);
-    for name in ["apply", "construct"] {
-        if let Ok(f) = Reflect::get(&reflect, &J::from_str(name)) {
-            let _ = Reflect::set(&handler, &J::from_str(name), &f);
+    let snap = v8_intrinsics();
+    for (name, f) in [
+        ("apply", snap.reflect_apply.as_ref()),
+        ("construct", snap.reflect_construct.as_ref()),
+    ] {
+        if let Some(f) = f {
+            let _ = Reflect::set(&handler, &JsValue::from_str(name), f.as_ref());
         }
     }
     SHARED_FN_HANDLER.with(|c| *c.borrow_mut() = Some(handler.clone()));
