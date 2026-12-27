@@ -5,27 +5,40 @@
 //! Calls of built-in functions. Many do less than a call costs, so the frequent ones are
 //! answered right here as long as their operands are the usual ones.
 
+use crate::atom::Atom;
+use crate::builtins::array::join;
+use crate::builtins::array_ops::search_shortcut_rev;
+use crate::builtins::collections::weak;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_EXOTIC, ObjectKind};
 use crate::host::HostHooks;
-use crate::value::{ObjectId, StringId, Value};
+use crate::value::{ObjectId, ShapeId, StringId, Value};
 
+use super::super::fast_ops::push_array_many;
 use super::super::indexed_ops::Ran;
 use super::super::packed::Packed;
-use super::super::{CallOutcome, OpResult, Vm, exception, iter};
+use super::super::{CallOutcome, OpResult, Vm, exception, iter, ops, plain_object};
+use super::rounds::{self, Method};
 use super::{CallSite, ERR_NATIVE_MISSING, fail_call, fail_kind, read_call_args, settle};
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod object_string_tests;
-#[cfg(test)]
-#[path = "native/typed_array_tests.rs"]
-mod typed_array_tests;
 #[macro_use]
 mod shortcut;
 pub(super) use shortcut::Shortcut;
 pub(in crate::vm) use shortcut::{SHORTCUT_DIRECT, SHORTCUT_MAP};
+pub(crate) use shortcut::is_string_replace;
+
+macro_rules! miss {
+    ($value:expr) => {
+        match $value {
+            Some(value) => value,
+            None => return Value::EMPTY,
+        }
+    };
+}
 
 /// What a call reads from the object of a built-in function. All of it is in one half of the
 /// header, next to the kind that has to be checked anyway.
@@ -90,11 +103,7 @@ fn read_operands(vm: &Vm, window: usize, argc: u8) -> (Value, Value, Value) {
 }
 
 #[inline(always)]
-pub(super) fn read_operands_fast(
-    vm: &Vm,
-    window: usize,
-    argc: u8,
-) -> Option<(Value, Value, Value)> {
+fn read_operands_fast(vm: &Vm, window: usize, argc: u8) -> Option<(Value, Value, Value)> {
     let base = window + 1;
     match argc {
         0 => Some((*vm.regs.get(base)?, Value::UNDEFINED, Value::UNDEFINED)),
@@ -344,9 +353,200 @@ fn getter_failed(
     }
 }
 
-/// Handles `Math.clz32` for numeric values. `Value::EMPTY` leaves the call to the built-in.
+/// Handles a call whose function has a number. `Value::EMPTY` has changed nothing, and leaves
+/// the call to the function itself.
 #[inline(always)]
-pub(super) fn clz32_shortcut(first: Value) -> Value {
+pub(super) fn run_shortcut(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    shortcut: Shortcut,
+    window: usize,
+    arg_window: usize,
+    site_bits: u64,
+) -> u64 {
+    let argc = (site_bits >> 8) as u8;
+    let Some((this, first, second)) = read_operands_fast(vm, arg_window, argc) else {
+        return Value::EMPTY.to_bits();
+    };
+    if shortcut == Shortcut::NEXT {
+        let resume_pc = (site_bits >> 32) as u32;
+        return call_next_packed(vm, host, window, argc, resume_pc);
+    }
+    if Shortcut::is_map(shortcut.0) {
+        let packed_sc = u32::from(argc) | (shortcut.0 << 8);
+        let val = super::call_map_slot(vm, arg_window as u32, packed_sc);
+        if !val.is_empty() {
+            return val.to_bits();
+        }
+    }
+    if shortcut.0 >= Shortcut::BIND.0 && shortcut.0 & SHORTCUT_DIRECT == 0 {
+        if shortcut == Shortcut::OBJECT_GET_PROTOTYPE_OF {
+            return get_prototype_of_shortcut(vm, first).to_bits();
+        }
+        if (Shortcut::STRING_INDEX_OF.0..=Shortcut::STRING_TRIM.0).contains(&shortcut.0) {
+            return date_string::string_search_shortcut(vm, shortcut, argc, this, first, second)
+                .to_bits();
+        }
+        if shortcut == Shortcut::CLZ32 {
+            return clz32_shortcut(first).to_bits();
+        }
+        if let Some(method) = Method::of(shortcut.0) {
+            let a = site_bits as u8;
+            let resume_pc = (site_bits >> 32) as u32;
+            let instr_pc = resume_pc.wrapping_sub(u32::from((site_bits >> 16) as u8));
+            return rounds::start(vm, host, method, window, a, argc, instr_pc, resume_pc);
+        }
+        if shortcut.0 >= Shortcut::REGEXP_EXEC.0 && shortcut.0 <= Shortcut::REGEXP_TEST.0 {
+            let resume_pc = (site_bits >> 32) as u32;
+            let instr_pc = resume_pc.wrapping_sub(u32::from((site_bits >> 16) as u8));
+            return date_string::regexp_packed(vm, shortcut, this, first, instr_pc, resume_pc);
+        }
+        if shortcut == Shortcut::DECODE_URI_COMPONENT || shortcut == Shortcut::DECODE_URI {
+            return crate::builtins::uri::decode_uri_shortcut(
+                vm,
+                argc,
+                first,
+                shortcut == Shortcut::DECODE_URI,
+            )
+            .to_bits();
+        }
+        if shortcut == Shortcut::ENCODE_URI_COMPONENT || shortcut == Shortcut::ENCODE_URI {
+            return crate::builtins::uri::encode_uri_shortcut(
+                vm,
+                argc,
+                first,
+                shortcut == Shortcut::ENCODE_URI,
+            )
+            .to_bits();
+        }
+        if (Shortcut::STRING_SUBSTRING.0..=Shortcut::ARRAY_AT.0).contains(&shortcut.0) {
+            return text_methods::run(vm, shortcut, argc, this, first, second).to_bits();
+        }
+        if shortcut == Shortcut::REFLECT_CONSTRUCT {
+            return super::super_call::reflect_construct_packed(
+                vm, window, site_bits, first, second,
+            );
+        }
+        if shortcut == Shortcut::SYMBOL_FOR {
+            return crate::builtins::symbol::symbol_for_shortcut(vm, argc, first).to_bits();
+        }
+        if shortcut == Shortcut::IS_PROTOTYPE_OF {
+            return crate::builtins::object::is_prototype_of_shortcut(vm, argc, this, first)
+                .to_bits();
+        }
+        if shortcut == Shortcut::GET_OWN_PROPERTY_SYMBOLS {
+            return crate::builtins::object::get_own_property_symbols_shortcut(vm, argc, first)
+                .to_bits();
+        }
+        if shortcut == Shortcut::OBJECT_CREATE {
+            return crate::builtins::object::create_shortcut(vm, argc, first, second).to_bits();
+        }
+        if shortcut == Shortcut::OBJECT_DEFINE_PROPERTIES {
+            return crate::builtins::object::define_properties_shortcut(vm, argc, first, second)
+                .to_bits();
+        }
+        if shortcut.0 >= Shortcut::TA_SUBARRAY.0 && shortcut.0 <= Shortcut::DV_SET_F32.0 {
+            return match shortcut {
+                Shortcut::TA_SUBARRAY => typed_array::subarray(vm, argc, this, first, second),
+                Shortcut::TA_SET => typed_array::set(vm, argc, this, first, second),
+                Shortcut::TA_FILL => typed_array::fill(vm, arg_window, argc, this, first, second),
+                Shortcut::DV_GET_INT8 => {
+                    data_view::dv_get_small(vm, data_view::DV_I8, this, first, second, argc)
+                }
+                Shortcut::DV_GET_UINT8 => {
+                    data_view::dv_get_small(vm, data_view::DV_U8, this, first, second, argc)
+                }
+                Shortcut::DV_SET_8 => data_view::dv_set_small(
+                    vm,
+                    data_view::DV_W8,
+                    arg_window,
+                    this,
+                    first,
+                    second,
+                    argc,
+                ),
+                Shortcut::DV_GET_INT16 => {
+                    data_view::dv_get_small(vm, data_view::DV_I16, this, first, second, argc)
+                }
+                Shortcut::DV_GET_UINT16 => {
+                    data_view::dv_get_small(vm, data_view::DV_U16, this, first, second, argc)
+                }
+                Shortcut::DV_SET_16 => data_view::dv_set_small(
+                    vm,
+                    data_view::DV_W16,
+                    arg_window,
+                    this,
+                    first,
+                    second,
+                    argc,
+                ),
+                Shortcut::DV_GET_INT32 => {
+                    data_view::dv_get_small(vm, data_view::DV_I32, this, first, second, argc)
+                }
+                Shortcut::DV_GET_UINT32 => {
+                    data_view::dv_get_small(vm, data_view::DV_U32, this, first, second, argc)
+                }
+                Shortcut::DV_SET_32 => data_view::dv_set_small(
+                    vm,
+                    data_view::DV_W32,
+                    arg_window,
+                    this,
+                    first,
+                    second,
+                    argc,
+                ),
+                Shortcut::DV_GET_F32 => {
+                    data_view::dv_get_small(vm, data_view::DV_F32, this, first, second, argc)
+                }
+                Shortcut::DV_SET_F32 => data_view::dv_set_small(
+                    vm,
+                    data_view::DV_WF32,
+                    arg_window,
+                    this,
+                    first,
+                    second,
+                    argc,
+                ),
+                _ => Value::EMPTY,
+            }
+            .to_bits();
+        }
+        return date_string::extended_shortcut(
+            vm, host, shortcut, arg_window, argc, this, first, second,
+        );
+    }
+    if shortcut == Shortcut::REFLECT_GET {
+        let a = site_bits as u8;
+        let resume_pc = (site_bits >> 32) as u32;
+        return super::accessor::reflect_get_packed(vm, window, a, argc, resume_pc, first, second);
+    }
+    #[cfg(test)]
+    let before = footprint(vm);
+    let reflect = matches!(shortcut, Shortcut::REFLECT_HAS | Shortcut::REFLECT_SET);
+    let value = if reflect {
+        reflect_shortcut(vm, shortcut, arg_window, argc, first, second)
+    } else {
+        answer(
+            vm,
+            host,
+            shortcut,
+            this,
+            first,
+            second,
+            usize::from(argc),
+            arg_window,
+        )
+    };
+    if value.is_empty() {
+        return Value::EMPTY.to_bits();
+    }
+    #[cfg(test)]
+    assert_eq!(footprint(vm), before, "{shortcut:?} needs a call");
+    value.to_bits()
+}
+
+#[inline(always)]
+fn clz32_shortcut(first: Value) -> Value {
     match first.as_i32() {
         Some(int) => Value::from_u32((int as u32).leading_zeros()),
         None if first.is_f64() => Value::from_u32(
@@ -357,8 +557,26 @@ pub(super) fn clz32_shortcut(first: Value) -> Value {
     }
 }
 
+#[inline(always)]
+fn get_prototype_of_shortcut(vm: &Vm, first: Value) -> Value {
+    let Some(id) = first.as_object() else {
+        return Value::EMPTY;
+    };
+    let Some((word0, _, word3)) = vm.heap.array_header_words(id) else {
+        return Value::EMPTY;
+    };
+    let kind = (word3 >> 16) & 0xFF;
+    if kind == ObjectKind::Proxy as u64
+        || kind == ObjectKind::Host as u64
+        || word0 as u32 == ShapeId::PROXY.0
+    {
+        return Value::EMPTY;
+    }
+    ObjectId::from_raw((word0 >> 32) as u32).map_or(Value::NULL, Value::from_object)
+}
+
 #[inline(never)]
-pub(super) fn call_next_packed(
+fn call_next_packed(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     window: usize,
@@ -371,6 +589,102 @@ pub(super) fn call_next_packed(
     }
 }
 
+/// A shortcut skips the roots and copies that protect a real call. This catches one that
+/// creates objects, runs a function or moves the registers, and so needs that protection.
+#[cfg(test)]
+fn footprint(vm: &Vm) -> (u64, usize, usize, usize) {
+    let registers = vm.regs.as_ptr() as usize;
+    let objects = vm.heap.alloc_count();
+    (objects, vm.frames.len(), registers, vm.heap.roots.len())
+}
+
+/// Answers a call without making it. `Value::EMPTY` has changed nothing, and then the function
+/// itself handles the operands, with all conversions and errors.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn answer(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    shortcut: Shortcut,
+    this: Value,
+    first: Value,
+    second: Value,
+    count: usize,
+    window: usize,
+) -> Value {
+    match shortcut {
+        Shortcut::CHAR_AT => {
+            let (id, index) = (miss!(this.as_string()), miss!(first.as_i32()));
+            let out = match date_string::unit_at(vm, id, index) {
+                Some(unit) if unit < 128 => StringId(u32::from(unit) + 1),
+                Some(unit) => vm.heap.strings.unit_text(unit),
+                None => StringId::EMPTY,
+            };
+            Value::from_string(out)
+        }
+        Shortcut::FROM_CHAR_CODE if count == 1 => {
+            let unit = match first.as_i32() {
+                Some(int) => int as u16,
+                None if first.is_f64() => {
+                    crate::builtins::number_ops::to_int32(first.as_f64_unchecked()) as u16
+                }
+                None => return Value::EMPTY,
+            };
+            let id = if unit < 128 {
+                StringId(u32::from(unit) + 1)
+            } else {
+                vm.heap.strings.unit_text(unit)
+            };
+            Value::from_string(id)
+        }
+        Shortcut::CODE_POINT_AT => date_string::code_point_at(vm, this, first, count),
+        Shortcut::PUSH if count != 1 => {
+            let array = miss!(this.as_object());
+            push_array_many(vm, array, window, count)
+        }
+        Shortcut::LAST_INDEX_OF if count == 1 => search_shortcut_rev(vm, this, first),
+        Shortcut::JOIN => join::join_plain(vm, this, first),
+        Shortcut::WEAK_MAP_SET => {
+            let map = miss!(payload_of(vm, this, ObjectKind::WeakMap));
+            if first.as_object().is_none() {
+                return Value::EMPTY;
+            }
+            weak::weak_map_store(vm, map, first, second);
+            this
+        }
+        Shortcut::DATE_SET_TIME if count == 1 => date_string::date_set_time(vm, this, first),
+        Shortcut::DATE_GET_FULL_YEAR
+        | Shortcut::DATE_GET_MONTH
+        | Shortcut::DATE_GET_DATE
+        | Shortcut::DATE_GET_DAY
+        | Shortcut::DATE_GET_HOURS
+        | Shortcut::DATE_GET_MINUTES
+        | Shortcut::DATE_GET_SECONDS
+        | Shortcut::DATE_GET_MILLISECONDS => {
+            let field = match shortcut {
+                Shortcut::DATE_GET_FULL_YEAR => 0,
+                Shortcut::DATE_GET_MONTH => 1,
+                Shortcut::DATE_GET_DATE => 2,
+                Shortcut::DATE_GET_DAY => 3,
+                Shortcut::DATE_GET_HOURS => 4,
+                Shortcut::DATE_GET_MINUTES => 5,
+                Shortcut::DATE_GET_SECONDS => 6,
+                _ => 7,
+            };
+            date_string::date_part(vm, host, field, this)
+        }
+        Shortcut::STRING_CALL => string_call_shortcut(vm, count, first),
+        Shortcut::TO_FIXED => date_string::to_fixed_short(vm, this, first),
+        Shortcut::DV_GET_F64 => data_view::dv_get_f64(vm, this, first, second, count),
+        Shortcut::DV_SET_F64 => data_view::dv_set_f64(vm, window, this, first, second, count),
+        Shortcut::TO_LOWER_CASE => date_string::string_case(vm, this, false),
+        Shortcut::TO_UPPER_CASE => date_string::string_case(vm, this, true),
+        Shortcut::REPLACE => date_string::string_replace(vm, this, first, second),
+        _ => Value::EMPTY,
+    }
+}
+
+#[cold]
 #[inline(never)]
 pub(super) fn unit_at_slow(vm: &mut Vm, id: StringId, index: u32) -> i32 {
     vm.heap.string_unit_at(id, index).map_or(-1, i32::from)
@@ -381,6 +695,31 @@ pub(super) fn unit_at_fallback(vm: &mut Vm, id: StringId, index: u32) -> Option<
     (unit >= 0).then_some(unit as u16)
 }
 
+/// Converts primitive values, clean plain objects, and dense arrays for `String(x)`.
+/// Symbols, BigInts, and customized objects return `Value::EMPTY` for `string_ctor`.
+#[inline(never)]
+fn string_call_shortcut(vm: &mut Vm, count: usize, first: Value) -> Value {
+    if count == 0 {
+        return Value::from_string(StringId::EMPTY);
+    }
+    if first.is_string() {
+        return first;
+    }
+    if first.is_undefined() {
+        return vm.type_names[0].unwrap_or_else(|| {
+            let val = Value::from_string(vm.heap.strings.literal_ascii(b"undefined"));
+            vm.type_names[0] = Some(val);
+            val
+        });
+    }
+    if first.is_object() {
+        return ops::to_primitive_object_fast(vm, first, false).unwrap_or(Value::EMPTY);
+    }
+    vm.heap
+        .strings
+        .primitive_text(first)
+        .map_or(Value::EMPTY, Value::from_string)
+}
 fn bool_value(flag: bool) -> Value {
     if flag { Value::TRUE } else { Value::FALSE }
 }
@@ -397,6 +736,20 @@ fn number(value: f64) -> Value {
     }
 }
 
+mod data_view;
+mod date_string;
+mod typed_array;
+mod hot;
+mod marks;
+mod parse;
+mod text_methods;
+mod to_string;
+pub(crate) use date_string::{native_getter_magic, raise_regexp_error, run_fast_getter};
+pub(crate) use marks::mark_shortcuts;
+pub(super) use hot::{HotOutcome, run_hot, run_leaf, run_map, run_rest};
+#[cfg(test)]
+use marks::MARKS;
+
 #[inline(always)]
 fn object_payload_of(vm: &Vm, this: Value, kind: ObjectKind) -> Option<(ObjectId, u32)> {
     let id = this.as_object()?;
@@ -409,12 +762,67 @@ fn payload_of(vm: &Vm, this: Value, kind: ObjectKind) -> Option<u32> {
     object_payload_of(vm, this, kind).map(|(_, p)| p)
 }
 
-mod data_view;
-mod date_string;
-mod hot;
-mod marks;
-pub(crate) use date_string::{native_getter_magic, raise_regexp_error, run_fast_getter};
-pub(crate) use marks::mark_shortcuts;
-pub(super) use hot::{HotOutcome, run_hot, run_leaf, run_map};
-#[cfg(test)]
-use marks::MARKS;
+/// Handles `Reflect.get`, `Reflect.has`, and `Reflect.set` out-of-line so `answer` stays
+/// small for arithmetic and string shortcuts. `Value::EMPTY` leaves everything to the built-in.
+#[inline(never)]
+fn reflect_shortcut(
+    vm: &mut Vm,
+    shortcut: Shortcut,
+    window: usize,
+    argc: u8,
+    first: Value,
+    second: Value,
+) -> Value {
+    let id = miss!(first.as_object());
+    let atom = match second.as_symbol() {
+        Some(symbol) => Atom::from_symbol(symbol),
+        None => match second.as_string() {
+            Some(text) => ops::string_to_atom(vm, text),
+            None => return Value::EMPTY,
+        },
+    };
+    if shortcut == Shortcut::REFLECT_SET {
+        return reflect_set(vm, window, argc, first, id, atom).unwrap_or(Value::EMPTY);
+    }
+    plain_object::has_cached(vm, id, atom).map_or(Value::EMPTY, bool_value)
+}
+
+#[inline(always)]
+fn reflect_set(
+    vm: &mut Vm,
+    window: usize,
+    argc: u8,
+    target: Value,
+    id: ObjectId,
+    atom: Atom,
+) -> Option<Value> {
+    let count = usize::from(argc);
+    let first = window + 2;
+    let value = if count > 2 {
+        vm.regs.get(first + 2).copied().unwrap_or_default()
+    } else {
+        Value::UNDEFINED
+    };
+    let receiver = if count > 3 {
+        vm.regs.get(first + 3).copied().unwrap_or_default()
+    } else {
+        target
+    };
+    let same_target = receiver.as_object() == Some(id);
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Array && header.shape == ShapeId::DENSE_ARRAY {
+        return crate::builtins::reflect::reflect_set_dense_array(
+            vm,
+            id,
+            header,
+            atom,
+            value,
+            receiver,
+            same_target,
+        );
+    }
+    let direct = same_target
+        || (crate::builtins::reflect::defines_on(vm, receiver, id)
+            && vm.atoms.index_of(atom).is_none());
+    (direct && plain_object::assign(vm, id, atom, value)).then_some(Value::TRUE)
+}

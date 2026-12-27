@@ -391,6 +391,23 @@ pub(super) fn replace_cached_direct(
     )
 }
 
+pub(super) fn replace_cached_shortcut(
+    vm: &mut Vm,
+    head: &super::fast_exec::FastRxHead,
+    input: Sid,
+    template: Sid,
+) -> V {
+    replace_cached(
+        vm,
+        head.compiled,
+        head.source,
+        head.flags.0,
+        input,
+        template,
+        Some((head.id, head.raw_li)),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use crate::counters::{Event, total};

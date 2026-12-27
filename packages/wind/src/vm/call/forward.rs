@@ -77,7 +77,11 @@ pub(super) fn try_unwrap_shortcut(
         return None;
     }
     let sc = super::native::Shortcut((payload >> 32) as u32);
-    if sc.0 < 2 || sc == super::native::Shortcut::NEXT || super::rounds::Method::of(sc.0).is_some()
+    if sc.0 < 2
+        || sc == super::native::Shortcut::NEXT
+        || sc == super::native::Shortcut::REFLECT_GET
+        || sc == super::native::Shortcut::REFLECT_CONSTRUCT
+        || super::rounds::Method::of(sc.0).is_some()
     {
         return None;
     }

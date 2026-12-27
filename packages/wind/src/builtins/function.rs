@@ -607,6 +607,101 @@ fn alloc_bound_closure(
     Ok(Value::from_object(object))
 }
 
+/// Fast path for `bind` on an untouched plain closure whose operands stay rooted in the
+/// caller's registers at `window`. Returns `Value::EMPTY` for every unusual target.
+#[inline(never)]
+pub(crate) fn bind_plain_closure(
+    vm: &mut Vm,
+    window: usize,
+    argc: u8,
+    target: Value,
+    this_arg: Value,
+    first_bound: Value,
+) -> Value {
+    let Some(target_id) = target.as_object() else {
+        return Value::EMPTY;
+    };
+    let target_header = vm.heap.header(target_id);
+    if target_header.kind != ObjectKind::Closure
+        || target_header.proto != vm.intrinsics.function_proto
+        || target_header.shape != ShapeId::EMPTY
+        || target_header.flags & (CLOSURE_META_FLAG | FLAG_BOUND) != 0
+    {
+        return Value::EMPTY;
+    }
+    let target_chunk = crate::vm::upvalue::closure_chunk(target_header);
+    let Some(target_chunk) = target_chunk else {
+        return Value::EMPTY;
+    };
+    if vm.chunk_flags(target_chunk).is_none() {
+        return Value::EMPTY;
+    }
+    let target_len = usize::from(vm.chunk_length(target_chunk));
+    let Some((chunk, helper, undef, null)) = bound_template_parts(vm) else {
+        return Value::EMPTY;
+    };
+    let bound_count = usize::from(argc).saturating_sub(1);
+    let mut header = ObjHeader::new(ObjectKind::Closure);
+    header.proto = target_header.proto;
+    header.flags |= FLAG_CALLABLE | FLAG_BOUND;
+    if bound_count > 0 {
+        header.flags |= FLAG_BOUND_ARGS;
+    }
+    header.aux_u32 = target_len.saturating_sub(bound_count) as u32;
+    let object = vm.rooted_alloc_object(SlabClass::Class0, header);
+    let (home, this_cell) = bound_this_cell(vm, this_arg, undef, null);
+    match bound_count {
+        0 => set_bound_data(
+            vm,
+            object,
+            chunk,
+            (Some(target_id), home),
+            &[helper, this_cell],
+        ),
+        1 => {
+            let arg0 = closed_cell(vm, first_bound);
+            set_bound_data(
+                vm,
+                object,
+                chunk,
+                (Some(target_id), home),
+                &[helper, this_cell, arg0],
+            );
+        }
+        _ => bind_plain_many(
+            vm,
+            object,
+            chunk,
+            (target_id, home),
+            (helper, this_cell, first_bound),
+            (window + 4, bound_count - 1),
+        ),
+    }
+    Value::from_object(object)
+}
+
+#[cold]
+#[inline(never)]
+fn bind_plain_many(
+    vm: &mut Vm,
+    object: ObjectId,
+    chunk: ChunkId,
+    (target_id, home): (ObjectId, Option<ObjectId>),
+    (helper, this_cell, first_bound): (UpvalId, UpvalId, Value),
+    (start, count): (usize, usize),
+) {
+    let mut upvalues = SmallVec::<[UpvalId; 5]>::new();
+    upvalues.push(helper);
+    upvalues.push(this_cell);
+    upvalues.push(closed_cell(vm, first_bound));
+    let end = start + count;
+    for slot in start..end {
+        let value = vm.regs.get(slot).copied().unwrap_or_default();
+        upvalues.push(closed_cell(vm, value));
+    }
+    set_bound_data(vm, object, chunk, (Some(target_id), home), &upvalues);
+}
+
 /// Reads a plain property that a function has itself, which is where `length` and `name` are
 /// unless a page has deleted them.
 #[optimize(size)]

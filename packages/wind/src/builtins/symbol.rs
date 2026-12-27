@@ -220,6 +220,45 @@ fn symbol_for(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[V
     })
 }
 
+/// Looks up an already-registered string key in the global symbol registry without call setup.
+/// Missing keys and non-string arguments return `Value::EMPTY` so `symbol_for` handles them.
+#[inline(never)]
+#[optimize(size)]
+pub(crate) fn symbol_for_shortcut(vm: &mut Vm, argc: u8, first: Value) -> Value {
+    if argc == 0 {
+        return Value::EMPTY;
+    }
+    let Some(str_id) = first.as_string() else {
+        return Value::EMPTY;
+    };
+    let Some(registry) = vm.symbol_registry else {
+        return Value::EMPTY;
+    };
+    let Some(atom) = crate::vm::ops::find_string_atom(vm, str_id) else {
+        return Value::EMPTY;
+    };
+    let header = vm.heap.header(registry);
+    if header.shape == ShapeId::EMPTY {
+        return Value::EMPTY;
+    }
+    if header.shape == ShapeId::DICT {
+        return vm
+            .heap
+            .dicts
+            .get_raw(header.aux)
+            .and_then(|dict| dict.get(atom))
+            .map_or(Value::EMPTY, |entry| entry.value);
+    }
+    let slot = match crate::vm::probe_place(vm, header.shape, atom) {
+        Some(cached) => cached,
+        None => crate::vm::place(vm, header.shape, atom),
+    };
+    match slot {
+        Some(slot) => crate::vm::property::read_own_slot(vm, registry, header, slot.offset),
+        None => Value::EMPTY,
+    }
+}
+
 #[optimize(size)]
 fn symbol_key_for(
     vm: &mut Vm,
@@ -588,7 +627,7 @@ mod tests {
             assert_eq!(hits, "64");
             assert_eq!(
                 crate::counters::total(crate::counters::Event::BuiltinCall) - before,
-                32,
+                0,
             );
         }
     }

@@ -34,7 +34,7 @@ use super::indexed_ops::Ran;
 use super::packed::Packed;
 use super::{CallOutcome, OpResult, Vm, call_text, exception, ic, known_error, property};
 use native::Native;
-pub(super) use native::{SHORTCUT_DIRECT, SHORTCUT_MAP};
+pub(super) use native::{SHORTCUT_DIRECT, SHORTCUT_MAP, is_string_replace};
 pub(super) use native::shortcut_id_of as native_shortcut_id;
 use start::{find, push};
 const ERR_NATIVE_MISSING: &str = "native function is missing";
@@ -646,6 +646,7 @@ fn call_known_slot(
     match native::run_hot(vm, host, callee, site_bits, win_sc) {
         native::HotOutcome::Done(packed) => packed,
         native::HotOutcome::Fallback => known::call_known_fallback(vm, host, callee, site_bits),
+        native::HotOutcome::Rest => native::run_rest(vm, host, callee, site_bits, win_sc),
     }
 }
 
