@@ -34,10 +34,7 @@ use crate::shape::{DictObject, PropertyFlags};
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{NativeFnPtr, Vm, array_from_values, get_property, set_element, with_callback_dyn};
 use keyed::{canonical_key, clear, lookup, map_store_obj, next_entry, remove, set_add_obj, size};
-use set_ops::{
-    set_difference, set_intersection, set_is_disjoint_from, set_is_subset_of, set_is_superset_of,
-    set_symmetric_difference, set_union,
-};
+use set_ops::{capture_set_ops, set_op_dispatch};
 use weak::{
     ACCESSOR_FLAGS, HIDDEN_ITER_PROTO, Host, MAP_ENTRIES, MAP_KEYS, MAP_VALUES, METHOD_FLAGS,
     SET_ENTRIES, SET_VALUES, bool_value, can_be_held_weakly, create_shaped_proto, ctor_proto,
@@ -460,13 +457,13 @@ const SET_METHODS: [MethodSpec; 13] = [
     MethodSpec::direct("clear", set_clear),
     MethodSpec::direct("forEach", set_for_each),
     MethodSpec::direct("entries", set_entries),
-    MethodSpec::direct("union", set_union),
-    MethodSpec::direct("intersection", set_intersection),
-    MethodSpec::direct("difference", set_difference),
-    MethodSpec::direct("symmetricDifference", set_symmetric_difference),
-    MethodSpec::direct("isSubsetOf", set_is_subset_of),
-    MethodSpec::direct("isSupersetOf", set_is_superset_of),
-    MethodSpec::direct("isDisjointFrom", set_is_disjoint_from),
+    MethodSpec::magic_named("union", set_op_dispatch, 0, 1),
+    MethodSpec::magic_named("intersection", set_op_dispatch, 1, 1),
+    MethodSpec::magic_named("difference", set_op_dispatch, 2, 1),
+    MethodSpec::magic_named("symmetricDifference", set_op_dispatch, 3, 1),
+    MethodSpec::magic_named("isSubsetOf", set_op_dispatch, 4, 1),
+    MethodSpec::magic_named("isSupersetOf", set_op_dispatch, 5, 1),
+    MethodSpec::magic_named("isDisjointFrom", set_op_dispatch, 6, 1),
 ];
 const COLLECTION_ALIASES: [(&[&str], NativeFnPtr); 2] = [
     (&["entries"], map_entries),
@@ -568,6 +565,7 @@ fn install_iter_proto(vm: &mut Vm, proto: ObjectId, next: NativeFnPtr, tag: &str
 fn install_all(vm: &mut Vm) {
     let base = vm.enter_roots();
     let mut host = crate::DefaultHost;
+    capture_set_ops(vm, &mut host);
     let sym = SYMBOL_ITERATOR;
     let object_proto = vm.intrinsics.object_proto;
 
