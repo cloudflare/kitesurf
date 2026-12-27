@@ -212,6 +212,60 @@ impl GlContext {
         skip
     }
 
+    /// Runs `clear` on the default target or the bound FBO target, covering every MSAA slice
+    /// and resolving default MSAA.
+    fn clear_planes<F>(&mut self, draw_fbo: u32, mut clear: F)
+    where
+        F: FnMut(&mut RenderTarget),
+    {
+        if draw_fbo == 0 {
+            clear(&mut self.default_target);
+            if !self.default_msaa_slices.is_empty() {
+                for slice in &mut self.default_msaa_slices {
+                    clear(slice);
+                }
+                self.resolve_default_msaa();
+            }
+            return;
+        }
+        let Some(fbo) = self.framebuffers.get_mut(&draw_fbo) else {
+            return;
+        };
+        clear(&mut fbo.target);
+        for slice in fbo.msaa_slices.iter_mut() {
+            clear(slice);
+        }
+    }
+
+    /// Dirty bits a clear of `mask` marks on the bound FBO's target planes.
+    fn fbo_clear_dirty_mask(&self, draw_fbo: u32, mask: u32) -> u8 {
+        let Some(fbo) = self.framebuffers.get(&draw_fbo) else {
+            return 0;
+        };
+        let mut dirty = 0u8;
+        if mask & constants::COLOR_BUFFER_BIT != 0 && self.color_mask.iter().any(|&channel| channel)
+        {
+            for index in fbo.draw_buffers.iter().flatten() {
+                if *index < MAX_MRT_OUTPUTS
+                    && fbo.target.colors.get(*index).is_some_and(Option::is_some)
+                {
+                    dirty |= 1u8 << *index;
+                }
+            }
+        }
+        if mask & constants::DEPTH_BUFFER_BIT != 0 && self.depth_mask && fbo.target.depth.is_some()
+        {
+            dirty |= FBO_DEPTH_DIRTY_BIT;
+        }
+        if mask & constants::STENCIL_BUFFER_BIT != 0
+            && self.stencil_state.front.write_mask != 0
+            && fbo.target.stencil.is_some()
+        {
+            dirty |= FBO_STENCIL_DIRTY_BIT;
+        }
+        dirty
+    }
+
     #[inline(never)]
     pub fn clear(&mut self, mask: u32) {
         if self.lost() {
@@ -246,110 +300,60 @@ impl GlContext {
         };
         let skip = self.clear_skip_hydrate_mask(draw_fbo, mask);
         self.ensure_fbo_hydrated_for_clear(draw_fbo, skip);
+        let color = self.clear_color_value;
+        let color_mask = self.color_mask;
+        let depth = self.clear_depth_value;
+        let depth_mask = self.depth_mask;
+        let stencil_value = (self.clear_stencil_value & 0xFF) as u8;
+        let stencil_mask = self.stencil_state.front.write_mask;
+        let clears_color = mask & constants::COLOR_BUFFER_BIT != 0;
+        let clears_depth = mask & constants::DEPTH_BUFFER_BIT != 0;
+        let clears_stencil = mask & constants::STENCIL_BUFFER_BIT != 0;
         if draw_fbo == 0 {
             // An `alpha: false` drawing buffer has no alpha channel, so clear it opaque.
-            let mut color = self.clear_color_value;
-            if !self.alpha {
-                color[3] = 1.0;
-            }
-            let color_mask = self.color_mask;
-            let depth = self.clear_depth_value;
-            let depth_mask = self.depth_mask;
-            let stencil_value = (self.clear_stencil_value & 0xFF) as u8;
-            let stencil_mask = self.stencil_state.front.write_mask;
+            let color = if self.alpha {
+                color
+            } else {
+                [color[0], color[1], color[2], 1.0]
+            };
             let has_color_buffer = self.default_draw_buffer.is_some();
-            let target = &mut self.default_target;
-            if mask & constants::COLOR_BUFFER_BIT != 0 && has_color_buffer {
-                target.clear_color(color, color_mask, scissor);
-            }
-            if mask & constants::DEPTH_BUFFER_BIT != 0 {
-                target.clear_depth(depth, depth_mask, scissor);
-            }
-            if mask & constants::STENCIL_BUFFER_BIT != 0 {
-                target.clear_stencil(stencil_value, stencil_mask, scissor);
-            }
-            if !self.default_msaa_slices.is_empty() {
-                for slice in &mut self.default_msaa_slices {
-                    if mask & constants::COLOR_BUFFER_BIT != 0 && has_color_buffer {
-                        slice.clear_color(color, color_mask, scissor);
-                    }
-                    if mask & constants::DEPTH_BUFFER_BIT != 0 {
-                        slice.clear_depth(depth, depth_mask, scissor);
-                    }
-                    if mask & constants::STENCIL_BUFFER_BIT != 0 {
-                        slice.clear_stencil(stencil_value, stencil_mask, scissor);
-                    }
+            self.clear_planes(draw_fbo, |target| {
+                if clears_color && has_color_buffer {
+                    target.clear_color(color, color_mask, scissor);
                 }
-                self.resolve_default_msaa();
-            }
+                if clears_depth {
+                    target.clear_depth(depth, depth_mask, scissor);
+                }
+                if clears_stencil {
+                    target.clear_stencil(stencil_value, stencil_mask, scissor);
+                }
+            });
             if !self.alpha {
                 self.default_target.force_opaque_alpha();
             }
             self.dirty = true;
-        } else {
-            let color = self.clear_color_value;
-            let color_mask = self.color_mask;
-            let depth = self.clear_depth_value;
-            let depth_mask = self.depth_mask;
-            let stencil_value = (self.clear_stencil_value & 0xFF) as u8;
-            let stencil_mask = self.stencil_state.front.write_mask;
-            let writes_color = color_mask.iter().any(|&channel| channel);
-            let mut dirty_mask = 0u8;
-            if let Some(fbo) = self.framebuffers.get(&draw_fbo) {
-                if mask & constants::COLOR_BUFFER_BIT != 0 && writes_color {
-                    for index in fbo.draw_buffers.into_iter().flatten() {
-                        if index < MAX_MRT_OUTPUTS
-                            && fbo.target.colors.get(index).is_some_and(Option::is_some)
-                        {
-                            dirty_mask |= 1u8 << index;
-                        }
-                    }
-                }
-                if mask & constants::DEPTH_BUFFER_BIT != 0
-                    && depth_mask
-                    && fbo.target.depth.is_some()
-                {
-                    dirty_mask |= FBO_DEPTH_DIRTY_BIT;
-                }
-                if mask & constants::STENCIL_BUFFER_BIT != 0
-                    && stencil_mask != 0
-                    && fbo.target.stencil.is_some()
-                {
-                    dirty_mask |= FBO_STENCIL_DIRTY_BIT;
-                }
-            }
-            self.release_stale_fbo_shared_tex(draw_fbo, dirty_mask, &[]);
-            if let Some(fbo) = self.framebuffers.get_mut(&draw_fbo) {
-                let draw_buffers = fbo.draw_buffers;
-                if mask & constants::COLOR_BUFFER_BIT != 0 && writes_color {
-                    for index in draw_buffers.into_iter().flatten() {
-                        if fbo.target.colors.get(index).is_some_and(Option::is_some) {
-                            fbo.target
-                                .clear_color_attachment(index, color, color_mask, scissor);
-                        }
-                        for slice in fbo.msaa_slices.iter_mut() {
-                            if slice.colors.get(index).is_some_and(Option::is_some) {
-                                slice.clear_color_attachment(index, color, color_mask, scissor);
-                            }
-                        }
-                    }
-                }
-                if mask & constants::DEPTH_BUFFER_BIT != 0 {
-                    fbo.target.clear_depth(depth, depth_mask, scissor);
-                    for slice in fbo.msaa_slices.iter_mut() {
-                        slice.clear_depth(depth, depth_mask, scissor);
-                    }
-                }
-                if mask & constants::STENCIL_BUFFER_BIT != 0 {
-                    fbo.target
-                        .clear_stencil(stencil_value, stencil_mask, scissor);
-                    for slice in fbo.msaa_slices.iter_mut() {
-                        slice.clear_stencil(stencil_value, stencil_mask, scissor);
-                    }
-                }
-            }
-            self.mark_fbo_dirty_mask(draw_fbo, dirty_mask);
+            return;
         }
+        let dirty_mask = self.fbo_clear_dirty_mask(draw_fbo, mask);
+        self.release_stale_fbo_shared_tex(draw_fbo, dirty_mask, &[]);
+        if let Some(draw_buffers) = self.framebuffers.get(&draw_fbo).map(|fbo| fbo.draw_buffers) {
+            self.clear_planes(draw_fbo, move |target| {
+                if clears_color && color_mask.iter().any(|&channel| channel) {
+                    for index in draw_buffers.into_iter().flatten() {
+                        if target.colors.get(index).is_some_and(Option::is_some) {
+                            target.clear_color_attachment(index, color, color_mask, scissor);
+                        }
+                    }
+                }
+                if clears_depth {
+                    target.clear_depth(depth, depth_mask, scissor);
+                }
+                if clears_stencil {
+                    target.clear_stencil(stencil_value, stencil_mask, scissor);
+                }
+            });
+        }
+        self.mark_fbo_dirty_mask(draw_fbo, dirty_mask);
     }
 
     /// True when any active color draw buffer resolves to an integer attachment.
@@ -406,39 +410,29 @@ impl GlContext {
         };
         let skip = self.clear_skip_hydrate_mask(draw_fbo, constants::COLOR_BUFFER_BIT) & plane_bit;
         self.ensure_fbo_hydrated_for_clear(draw_fbo, skip);
-        if draw_fbo == 0 {
-            self.default_target
-                .clear_color_attachment(index, rgba, mask, scissor);
-            if !self.default_msaa_slices.is_empty() {
-                for slice in &mut self.default_msaa_slices {
-                    slice.clear_color_attachment(index, rgba, mask, scissor);
-                }
-                self.resolve_default_msaa();
-            }
-            self.dirty = true;
+        let dirty = if draw_fbo != 0
+            && plane_bit != 0
+            && mask.iter().any(|&channel| channel)
+            && self
+                .framebuffers
+                .get(&draw_fbo)
+                .is_some_and(|fbo| fbo.target.colors.get(index).is_some_and(Option::is_some))
+        {
+            plane_bit
         } else {
-            let dirty = if let Some(fbo) = self.framebuffers.get(&draw_fbo) {
-                if index < MAX_MRT_OUTPUTS
-                    && mask.iter().any(|&channel| channel)
-                    && fbo.target.colors.get(index).is_some_and(Option::is_some)
-                {
-                    1u8 << index
-                } else {
-                    0
-                }
-            } else {
-                0
-            };
+            0
+        };
+        if draw_fbo != 0 {
             self.release_stale_fbo_shared_tex(draw_fbo, dirty, &[]);
-            if let Some(fbo) = self.framebuffers.get_mut(&draw_fbo) {
-                fbo.target
-                    .clear_color_attachment(index, rgba, mask, scissor);
-                for slice in fbo.msaa_slices.iter_mut() {
-                    slice.clear_color_attachment(index, rgba, mask, scissor);
-                }
-            }
-            self.mark_fbo_dirty_mask(draw_fbo, dirty);
         }
+        self.clear_planes(draw_fbo, |target| {
+            target.clear_color_attachment(index, rgba, mask, scissor);
+        });
+        if draw_fbo == 0 {
+            self.dirty = true;
+            return;
+        }
+        self.mark_fbo_dirty_mask(draw_fbo, dirty);
     }
 
     /// Shared integer color clear for `clearBufferiv`/`clearBufferuiv`.
@@ -538,31 +532,24 @@ impl GlContext {
         let skip = self.clear_skip_hydrate_mask(draw_fbo, constants::STENCIL_BUFFER_BIT);
         self.ensure_fbo_hydrated_for_clear(draw_fbo, skip);
         let mask = self.stencil_state.front.write_mask;
+        self.clear_planes(draw_fbo, |target| {
+            target.clear_stencil(value, mask, scissor)
+        });
         if draw_fbo == 0 {
-            self.default_target.clear_stencil(value, mask, scissor);
-            if !self.default_msaa_slices.is_empty() {
-                for slice in &mut self.default_msaa_slices {
-                    slice.clear_stencil(value, mask, scissor);
-                }
-                self.resolve_default_msaa();
-            }
             self.dirty = true;
-        } else {
-            let dirty = if let Some(fbo) = self.framebuffers.get_mut(&draw_fbo) {
-                fbo.target.clear_stencil(value, mask, scissor);
-                for slice in fbo.msaa_slices.iter_mut() {
-                    slice.clear_stencil(value, mask, scissor);
-                }
-                if mask != 0 && fbo.target.stencil.is_some() {
-                    FBO_STENCIL_DIRTY_BIT
-                } else {
-                    0
-                }
-            } else {
-                0
-            };
-            self.mark_fbo_dirty_mask(draw_fbo, dirty);
+            return;
         }
+        let dirty = if mask != 0
+            && self
+                .framebuffers
+                .get(&draw_fbo)
+                .is_some_and(|fbo| fbo.target.stencil.is_some())
+        {
+            FBO_STENCIL_DIRTY_BIT
+        } else {
+            0
+        };
+        self.mark_fbo_dirty_mask(draw_fbo, dirty);
     }
 
     /// `glClearBufferuiv`: clears an integer color draw buffer with unsigned values.
@@ -655,31 +642,22 @@ impl GlContext {
                 let mask = self.depth_mask;
                 let skip = self.clear_skip_hydrate_mask(draw_fbo, constants::DEPTH_BUFFER_BIT);
                 self.ensure_fbo_hydrated_for_clear(draw_fbo, skip);
+                self.clear_planes(draw_fbo, |target| target.clear_depth(depth, mask, scissor));
                 if draw_fbo == 0 {
-                    self.default_target.clear_depth(depth, mask, scissor);
-                    if !self.default_msaa_slices.is_empty() {
-                        for slice in &mut self.default_msaa_slices {
-                            slice.clear_depth(depth, mask, scissor);
-                        }
-                        self.resolve_default_msaa();
-                    }
                     self.dirty = true;
-                } else {
-                    let dirty = if let Some(fbo) = self.framebuffers.get_mut(&draw_fbo) {
-                        fbo.target.clear_depth(depth, mask, scissor);
-                        for slice in fbo.msaa_slices.iter_mut() {
-                            slice.clear_depth(depth, mask, scissor);
-                        }
-                        if mask && fbo.target.depth.is_some() {
-                            FBO_DEPTH_DIRTY_BIT
-                        } else {
-                            0
-                        }
-                    } else {
-                        0
-                    };
-                    self.mark_fbo_dirty_mask(draw_fbo, dirty);
+                    return;
                 }
+                let dirty = if mask
+                    && self
+                        .framebuffers
+                        .get(&draw_fbo)
+                        .is_some_and(|fbo| fbo.target.depth.is_some())
+                {
+                    FBO_DEPTH_DIRTY_BIT
+                } else {
+                    0
+                };
+                self.mark_fbo_dirty_mask(draw_fbo, dirty);
             }
             _ => self.set_error(constants::INVALID_ENUM),
         }
@@ -719,67 +697,28 @@ impl GlContext {
         let depth_mask = self.depth_mask;
         let stencil_mask = self.stencil_state.front.write_mask;
         let stencil = (stencil & 0xFF) as u8;
+        self.clear_planes(draw_fbo, |target| {
+            target.clear_depth(depth, depth_mask, scissor);
+            target.clear_stencil(stencil, stencil_mask, scissor);
+        });
         if draw_fbo == 0 {
-            self.default_target.clear_depth(depth, depth_mask, scissor);
-            self.default_target
-                .clear_stencil(stencil, stencil_mask, scissor);
-            if !self.default_msaa_slices.is_empty() {
-                for slice in &mut self.default_msaa_slices {
-                    slice.clear_depth(depth, depth_mask, scissor);
-                    slice.clear_stencil(stencil, stencil_mask, scissor);
-                }
-                self.resolve_default_msaa();
-            }
             self.dirty = true;
-        } else {
-            let mut dirty = 0u8;
-            if let Some(fbo) = self.framebuffers.get_mut(&draw_fbo) {
-                fbo.target.clear_depth(depth, depth_mask, scissor);
-                fbo.target.clear_stencil(stencil, stencil_mask, scissor);
-                for slice in fbo.msaa_slices.iter_mut() {
-                    slice.clear_depth(depth, depth_mask, scissor);
-                    slice.clear_stencil(stencil, stencil_mask, scissor);
-                }
-                if depth_mask && fbo.target.depth.is_some() {
-                    dirty |= FBO_DEPTH_DIRTY_BIT;
-                }
-                if stencil_mask != 0 && fbo.target.stencil.is_some() {
-                    dirty |= FBO_STENCIL_DIRTY_BIT;
-                }
-            }
-            self.mark_fbo_dirty_mask(draw_fbo, dirty);
+            return;
         }
+        let mut dirty = 0u8;
+        if let Some(fbo) = self.framebuffers.get(&draw_fbo) {
+            if depth_mask && fbo.target.depth.is_some() {
+                dirty |= FBO_DEPTH_DIRTY_BIT;
+            }
+            if stencil_mask != 0 && fbo.target.stencil.is_some() {
+                dirty |= FBO_STENCIL_DIRTY_BIT;
+            }
+        }
+        self.mark_fbo_dirty_mask(draw_fbo, dirty);
     }
 
     pub fn blend_func(&mut self, sfactor: u32, dfactor: u32) {
-        let (Some(src), Some(dst)) = (
-            crate::target::BlendFactor::from_gl(sfactor),
-            crate::target::BlendFactor::from_gl(dfactor),
-        ) else {
-            self.set_error(constants::INVALID_ENUM);
-            return;
-        };
-        // WebGL 1 keeps SRC_ALPHA_SATURATE a source-only factor without the extension.
-        if self.api == GlApi::WebGl1 && dst == crate::target::BlendFactor::SrcAlphaSaturate {
-            self.set_error(constants::INVALID_ENUM);
-            return;
-        }
-        if rejects_constant_color_alpha(src, dst) {
-            self.set_error(constants::INVALID_OPERATION);
-            return;
-        }
-        let blend = &mut self.blend_state;
-        if blend.src_rgb != src
-            || blend.dst_rgb != dst
-            || blend.src_alpha != src
-            || blend.dst_alpha != dst
-        {
-            blend.src_rgb = src;
-            blend.dst_rgb = dst;
-            blend.src_alpha = src;
-            blend.dst_alpha = dst;
-            self.draw_state_dirty = true;
-        }
+        self.blend_func_separate(sfactor, dfactor, sfactor, dfactor);
     }
 
     pub fn blend_func_separate(
@@ -824,16 +763,7 @@ impl GlContext {
     }
 
     pub fn blend_equation(&mut self, mode: u32) {
-        let Some(equation) = crate::target::BlendEquation::from_gl(mode) else {
-            self.set_error(constants::INVALID_ENUM);
-            return;
-        };
-        let blend = &mut self.blend_state;
-        if blend.eq_rgb != equation || blend.eq_alpha != equation {
-            blend.eq_rgb = equation;
-            blend.eq_alpha = equation;
-            self.draw_state_dirty = true;
-        }
+        self.blend_equation_separate(mode, mode);
     }
 
     pub fn blend_equation_separate(&mut self, rgb: u32, alpha: u32) {
@@ -875,21 +805,7 @@ impl GlContext {
     }
 
     pub fn stencil_func(&mut self, func: u32, ref_val: i32, mask: u32) {
-        if crate::target::CompareFunc::from_gl(func).is_none() {
-            self.set_error(constants::INVALID_ENUM);
-            return;
-        }
-        let compare =
-            crate::target::CompareFunc::from_gl(func).unwrap_or(crate::target::CompareFunc::Always);
-        let before = self.stencil_state;
-        for face in [&mut self.stencil_state.front, &mut self.stencil_state.back] {
-            face.func = compare;
-            face.ref_val = ref_val.clamp(0, 255) as u8;
-            face.read_mask = (mask & 0xFF) as u8;
-        }
-        if self.stencil_state != before {
-            self.draw_state_dirty = true;
-        }
+        self.stencil_func_separate(constants::FRONT_AND_BACK, func, ref_val, mask);
     }
 
     pub fn stencil_func_separate(&mut self, face: u32, func: u32, ref_val: i32, mask: u32) {
@@ -920,23 +836,7 @@ impl GlContext {
     }
 
     pub fn stencil_op(&mut self, fail: u32, zfail: u32, zpass: u32) {
-        let (Some(fail_op), Some(zfail_op), Some(zpass_op)) = (
-            crate::target::StencilOp::from_gl(fail),
-            crate::target::StencilOp::from_gl(zfail),
-            crate::target::StencilOp::from_gl(zpass),
-        ) else {
-            self.set_error(constants::INVALID_ENUM);
-            return;
-        };
-        let before = self.stencil_state;
-        for face in [&mut self.stencil_state.front, &mut self.stencil_state.back] {
-            face.fail = fail_op;
-            face.zfail = zfail_op;
-            face.zpass = zpass_op;
-        }
-        if self.stencil_state != before {
-            self.draw_state_dirty = true;
-        }
+        self.stencil_op_separate(constants::FRONT_AND_BACK, fail, zfail, zpass);
     }
 
     pub fn stencil_op_separate(&mut self, face: u32, fail: u32, zfail: u32, zpass: u32) {
@@ -969,12 +869,7 @@ impl GlContext {
     }
 
     pub fn stencil_mask(&mut self, mask: u32) {
-        let before = self.stencil_state;
-        self.stencil_state.front.write_mask = (mask & 0xFF) as u8;
-        self.stencil_state.back.write_mask = (mask & 0xFF) as u8;
-        if self.stencil_state != before {
-            self.draw_state_dirty = true;
-        }
+        self.stencil_mask_separate(constants::FRONT_AND_BACK, mask);
     }
 
     pub fn stencil_mask_separate(&mut self, face: u32, mask: u32) {

@@ -103,11 +103,14 @@ impl TfObject {
     pub fn capturing(&self) -> bool {
         self.active && !self.paused
     }
+}
 
-    /// True when any indexed binding holds a non-zero buffer.
-    pub fn has_any_binding(&self) -> bool {
-        self.bindings.iter().any(|binding| binding.buffer != 0)
-    }
+/// Bytes a pending varying list accounts for, including each `String` header.
+fn varying_bytes(names: &[String]) -> usize {
+    names
+        .iter()
+        .map(|name| name.len() + size_of::<String>())
+        .sum()
 }
 
 /// True for an integer or boolean varying, which is written as a 32-bit int, not float bits.
@@ -140,32 +143,16 @@ pub fn resolve_tf_layout(
     mode: TfBufferMode,
     linked: &[LinkedVarying],
 ) -> Result<TfLayout, String> {
-    let mut info = Vec::with_capacity(varyings.len());
+    let mut info: Vec<TfVaryingInfo> = Vec::with_capacity(varyings.len());
     let mut covered: Vec<(u16, u16)> = Vec::with_capacity(varyings.len());
-    let mut seen: Vec<&str> = Vec::with_capacity(varyings.len());
     let mut interleaved_floats = 0usize;
     for name in varyings {
-        if seen.contains(&name.as_str()) {
+        if info.iter().any(|entry| entry.name == *name) {
             return Err(format!("duplicate transform feedback varying '{name}'"));
         }
-        seen.push(name.as_str());
         let entry = match name.as_str() {
-            "gl_Position" => TfVaryingInfo {
-                name: name.clone(),
-                ty: GlType::Vec4.gl_enum(),
-                size: 1,
-                clip_float: 0,
-                components: 4,
-                is_int: false,
-            },
-            "gl_PointSize" => TfVaryingInfo {
-                name: name.clone(),
-                ty: GlType::Float.gl_enum(),
-                size: 1,
-                clip_float: 4,
-                components: 1,
-                is_int: false,
-            },
+            "gl_Position" => clip_varying(name, GlType::Vec4.gl_enum(), 0, 4),
+            "gl_PointSize" => clip_varying(name, GlType::Float.gl_enum(), 4, 1),
             _ => resolve_user_varying(name, linked)?,
         };
         let start = entry.clip_float;
@@ -215,6 +202,18 @@ pub fn resolve_tf_layout(
     })
 }
 
+/// One built-in clip output (`gl_Position` or `gl_PointSize`) as a captured varying.
+fn clip_varying(name: &str, ty: u32, clip_float: u16, components: u8) -> TfVaryingInfo {
+    TfVaryingInfo {
+        name: name.to_string(),
+        ty,
+        size: 1,
+        clip_float,
+        components,
+        is_int: false,
+    }
+}
+
 /// Resolves one user varying name, supporting whole arrays and `arr[i]` elements.
 #[inline(never)]
 fn resolve_user_varying(name: &str, linked: &[LinkedVarying]) -> Result<TfVaryingInfo, String> {
@@ -233,6 +232,14 @@ fn resolve_user_varying(name: &str, linked: &[LinkedVarying]) -> Result<TfVaryin
     let ty = varying.ty.gl_enum();
     let is_int = varying_is_int(varying.ty);
     let base_slot = varying.vs_slot.saturating_add(CLIP_HEADER_FLOATS as u16);
+    let info = |size: i32, clip_float: u16, components: u8| TfVaryingInfo {
+        name: name.to_string(),
+        ty,
+        size,
+        clip_float,
+        components,
+        is_int,
+    };
     if let Some(index) = element {
         let Ok(index) = index.parse::<u32>() else {
             return Err(format!(
@@ -245,14 +252,11 @@ fn resolve_user_varying(name: &str, linked: &[LinkedVarying]) -> Result<TfVaryin
             ));
         }
         let offset = index.saturating_mul(elem_components as u32) as u16;
-        return Ok(TfVaryingInfo {
-            name: name.to_string(),
-            ty,
-            size: 1,
-            clip_float: base_slot.saturating_add(offset),
-            components: elem_components as u8,
-            is_int,
-        });
+        return Ok(info(
+            1,
+            base_slot.saturating_add(offset),
+            elem_components as u8,
+        ));
     }
     let components = elem_components.saturating_mul(array_len as usize);
     if components > u8::MAX as usize {
@@ -260,78 +264,26 @@ fn resolve_user_varying(name: &str, linked: &[LinkedVarying]) -> Result<TfVaryin
             "transform feedback varying '{name}' needs too many components"
         ));
     }
-    Ok(TfVaryingInfo {
-        name: name.to_string(),
-        ty,
-        size: array_len as i32,
-        clip_float: base_slot,
-        components: components as u8,
-        is_int,
-    })
+    Ok(info(array_len as i32, base_slot, components as u8))
 }
 
 /// Vertices one instance contributes to the capture for `primitive`.
 pub(super) fn captured_vertex_count(primitive: PrimitiveMode, vertex_count: usize) -> usize {
-    match primitive {
-        PrimitiveMode::Points => vertex_count,
-        PrimitiveMode::Lines => vertex_count / 2 * 2,
-        PrimitiveMode::LineStrip | PrimitiveMode::LineLoop => {
-            if vertex_count > 1 {
-                match primitive {
-                    PrimitiveMode::LineLoop => vertex_count.saturating_mul(2),
-                    _ => (vertex_count - 1).saturating_mul(2),
-                }
-            } else {
-                0
-            }
-        }
-        PrimitiveMode::Triangles => vertex_count / 3 * 3,
-        PrimitiveMode::TriangleStrip | PrimitiveMode::TriangleFan => {
-            if vertex_count > 2 {
-                (vertex_count - 2).saturating_mul(3)
-            } else {
-                0
-            }
-        }
-    }
+    primitive_total(primitive, vertex_count).saturating_mul(primitive_arity(primitive))
 }
 
-/// The four bindings an active layout writes, and the floats per captured vertex for each.
-fn layout_writes(layout: &TfLayout) -> [(usize, usize); MAX_TF_SEPARATE_ATTRIBS] {
-    let mut writes = [(0usize, 0usize); MAX_TF_SEPARATE_ATTRIBS];
+/// Floats per captured vertex each indexed binding of an active layout writes.
+fn layout_writes(layout: &TfLayout) -> [usize; MAX_TF_SEPARATE_ATTRIBS] {
+    let mut writes = [0usize; MAX_TF_SEPARATE_ATTRIBS];
     match layout.mode {
-        TfBufferMode::Interleaved => {
-            writes[0] = (0, layout.interleaved_floats);
-        }
+        TfBufferMode::Interleaved => writes[0] = layout.interleaved_floats,
         TfBufferMode::Separate => {
-            for (index, varying) in layout.varyings.iter().enumerate() {
-                if index < MAX_TF_SEPARATE_ATTRIBS {
-                    writes[index] = (index, varying.components as usize);
-                }
+            for (slot, varying) in writes.iter_mut().zip(&layout.varyings) {
+                *slot = varying.components as usize;
             }
         }
     }
     writes
-}
-
-/// Bytes each used binding needs for `vertices` captured vertices, `None` on overflow.
-pub(super) fn required_tf_bytes(
-    layout: &TfLayout,
-    vertices: usize,
-) -> Option<[usize; MAX_TF_SEPARATE_ATTRIBS]> {
-    let mut needed = [0usize; MAX_TF_SEPARATE_ATTRIBS];
-    for (slot, (binding, floats)) in layout_writes(layout).into_iter().enumerate() {
-        if floats == 0 {
-            continue;
-        }
-        if binding != slot || binding >= MAX_TF_SEPARATE_ATTRIBS {
-            return None;
-        }
-        needed[binding] = vertices
-            .checked_mul(floats)?
-            .checked_mul(size_of::<f32>())?;
-    }
-    Some(needed)
 }
 
 /// Effective byte range of one binding in a buffer of `buffer_len` bytes, or `None` when the
@@ -381,23 +333,18 @@ fn primitive_fits(
     vertices: usize,
     buffers: &IdMap<BufferObject>,
 ) -> bool {
-    for (slot, (binding, floats)) in layout_writes(layout).into_iter().enumerate() {
+    for (slot, floats) in layout_writes(layout).into_iter().enumerate() {
         if floats == 0 {
             continue;
         }
-        if binding != slot {
-            return false;
-        }
-        let Some(entry) = bindings.get(binding) else {
-            return false;
-        };
+        let entry = bindings[slot];
         if entry.buffer == 0 {
             return false;
         }
         let Some(buffer) = buffers.get(&entry.buffer) else {
             return false;
         };
-        let Some(range) = tf_binding_size(entry, buffer.data.len()) else {
+        let Some(range) = tf_binding_size(&entry, buffer.data.len()) else {
             return false;
         };
         let Some(need) = vertices
@@ -406,16 +353,34 @@ fn primitive_fits(
         else {
             return false;
         };
-        let Some(offset) = write_offsets
-            .get(binding)
-            .copied()
-            .and_then(|written| written.checked_add(need))
-        else {
+        let Some(offset) = write_offsets[slot].checked_add(need) else {
             return false;
         };
         if offset > range {
             return false;
         }
+    }
+    true
+}
+
+/// Writes one varying's captured components of one clip row into `buffer` at `at`.
+fn write_varying_row(
+    varying: &TfVaryingInfo,
+    clip_verts: &[f32],
+    row: usize,
+    buffer: &mut BufferObject,
+    at: &mut usize,
+) -> bool {
+    let first = row + varying.clip_float as usize;
+    for component in 0..varying.components as usize {
+        let value = clip_verts.get(first + component).copied().unwrap_or(0.0);
+        let mut bytes = [0u8; 4];
+        encode_varying_component(varying, value, &mut bytes);
+        let Some(dst) = buffer.data.get_mut(*at..*at + 4) else {
+            return false;
+        };
+        dst.copy_from_slice(&bytes);
+        *at += 4;
     }
     true
 }
@@ -440,72 +405,38 @@ fn write_primitive(
     ) {
         return false;
     }
-    match layout.mode {
-        TfBufferMode::Interleaved => {
-            let binding = tf.bindings[0];
-            let start_offset = tf.write_offsets[0];
-            let Some(buffer) = buffers.get_mut(&binding.buffer) else {
+    // Interleaved mode packs every varying into binding 0; separate mode uses one each.
+    let separate = layout.mode == TfBufferMode::Separate;
+    let slots = if separate {
+        layout.varyings.len().min(MAX_TF_SEPARATE_ATTRIBS)
+    } else {
+        1
+    };
+    for slot in 0..slots {
+        let binding = tf.bindings[slot];
+        let Some(buffer) = buffers.get_mut(&binding.buffer) else {
+            return false;
+        };
+        let mut at = binding.offset + tf.write_offsets[slot];
+        let varyings: &[TfVaryingInfo] = if separate {
+            &layout.varyings[slot..slot + 1]
+        } else {
+            &layout.varyings
+        };
+        for &position in local {
+            let Some(row) = base_row
+                .checked_add(position)
+                .and_then(|row| row.checked_mul(clip_stride))
+            else {
                 return false;
             };
-            let mut at = binding.offset + start_offset;
-            for &position in local {
-                let Some(row) = base_row
-                    .checked_add(position)
-                    .and_then(|row| row.checked_mul(clip_stride))
-                else {
+            for varying in varyings {
+                if !write_varying_row(varying, clip_verts, row, buffer, &mut at) {
                     return false;
-                };
-                for varying in &layout.varyings {
-                    let first = row + varying.clip_float as usize;
-                    for component in 0..varying.components as usize {
-                        let value = clip_verts.get(first + component).copied().unwrap_or(0.0);
-                        let mut bytes = [0u8; 4];
-                        encode_varying_component(varying, value, &mut bytes);
-                        let Some(dst) = buffer.data.get_mut(at..at + 4) else {
-                            return false;
-                        };
-                        dst.copy_from_slice(&bytes);
-                        at += 4;
-                    }
                 }
             }
-            let written = at - binding.offset;
-            tf.write_offsets[0] = written;
         }
-        TfBufferMode::Separate => {
-            for (index, varying) in layout.varyings.iter().enumerate() {
-                if index >= MAX_TF_SEPARATE_ATTRIBS {
-                    break;
-                }
-                let binding = tf.bindings[index];
-                let start_offset = tf.write_offsets[index];
-                let Some(buffer) = buffers.get_mut(&binding.buffer) else {
-                    return false;
-                };
-                let mut at = binding.offset + start_offset;
-                for &position in local {
-                    let Some(row) = base_row
-                        .checked_add(position)
-                        .and_then(|row| row.checked_mul(clip_stride))
-                    else {
-                        return false;
-                    };
-                    let first = row + varying.clip_float as usize;
-                    for component in 0..varying.components as usize {
-                        let value = clip_verts.get(first + component).copied().unwrap_or(0.0);
-                        let mut bytes = [0u8; 4];
-                        encode_varying_component(varying, value, &mut bytes);
-                        let Some(dst) = buffer.data.get_mut(at..at + 4) else {
-                            return false;
-                        };
-                        dst.copy_from_slice(&bytes);
-                        at += 4;
-                    }
-                }
-                let written = at - binding.offset;
-                tf.write_offsets[index] = written;
-            }
-        }
+        tf.write_offsets[slot] = at - binding.offset;
     }
     tf.primitives_written = tf.primitives_written.saturating_add(1);
     true
@@ -518,6 +449,52 @@ pub(super) struct TfStream<'a> {
     pub(super) instance_count: usize,
     pub(super) clip_verts: &'a [f32],
     pub(super) clip_stride: usize,
+}
+
+/// Number of whole primitives a `draw_mode` stream of `vertex_count` vertices produces.
+fn primitive_total(draw_mode: PrimitiveMode, vertex_count: usize) -> usize {
+    match draw_mode {
+        PrimitiveMode::Points => vertex_count,
+        PrimitiveMode::Lines => vertex_count / 2,
+        PrimitiveMode::LineStrip => vertex_count.saturating_sub(1),
+        PrimitiveMode::LineLoop => {
+            if vertex_count > 1 {
+                vertex_count
+            } else {
+                0
+            }
+        }
+        PrimitiveMode::Triangles => vertex_count / 3,
+        PrimitiveMode::TriangleStrip | PrimitiveMode::TriangleFan => vertex_count.saturating_sub(2),
+    }
+}
+
+/// Vertices one primitive of `draw_mode` consumes.
+fn primitive_arity(draw_mode: PrimitiveMode) -> usize {
+    match draw_mode {
+        PrimitiveMode::Points => 1,
+        PrimitiveMode::Lines | PrimitiveMode::LineStrip | PrimitiveMode::LineLoop => 2,
+        _ => 3,
+    }
+}
+
+/// The vertex offsets of primitive `index` inside a `draw_mode` stream.
+fn primitive_offsets(draw_mode: PrimitiveMode, vertex_count: usize, index: usize) -> [usize; 3] {
+    match draw_mode {
+        PrimitiveMode::Points => [index, 0, 0],
+        PrimitiveMode::Lines => [index * 2, index * 2 + 1, 0],
+        PrimitiveMode::LineStrip => [index, index + 1, 0],
+        PrimitiveMode::LineLoop => [index, (index + 1) % vertex_count.max(1), 0],
+        PrimitiveMode::Triangles => [index * 3, index * 3 + 1, index * 3 + 2],
+        PrimitiveMode::TriangleStrip => {
+            if index % 2 == 0 {
+                [index, index + 1, index + 2]
+            } else {
+                [index + 1, index, index + 2]
+            }
+        }
+        PrimitiveMode::TriangleFan => [0, index + 1, index + 2],
+    }
 }
 
 /// Captures the primitives of one shaded vertex stream into the active transform feedback
@@ -542,130 +519,26 @@ pub(super) fn capture_primitives(
     {
         return 0;
     }
+    let arity = primitive_arity(draw_mode);
+    let total = primitive_total(draw_mode, vertex_count);
     let mut written = 0u64;
     'instances: for instance in 0..instance_count {
         let base_row = instance.saturating_mul(vertex_count);
-        match draw_mode {
-            PrimitiveMode::Points => {
-                for i in 0..vertex_count {
-                    if !write_primitive(
-                        layout,
-                        tf,
-                        buffers,
-                        clip_verts,
-                        clip_stride,
-                        base_row,
-                        &[i],
-                    ) {
-                        break 'instances;
-                    }
-                    written += 1;
-                }
+        for index in 0..total {
+            let verts = primitive_offsets(draw_mode, vertex_count, index);
+            let captured = write_primitive(
+                layout,
+                tf,
+                buffers,
+                clip_verts,
+                clip_stride,
+                base_row,
+                &verts[..arity],
+            );
+            if !captured {
+                break 'instances;
             }
-            PrimitiveMode::Lines => {
-                for i in (0..vertex_count.saturating_sub(1)).step_by(2) {
-                    if !write_primitive(
-                        layout,
-                        tf,
-                        buffers,
-                        clip_verts,
-                        clip_stride,
-                        base_row,
-                        &[i, i + 1],
-                    ) {
-                        break 'instances;
-                    }
-                    written += 1;
-                }
-            }
-            PrimitiveMode::LineStrip => {
-                for i in 0..vertex_count.saturating_sub(1) {
-                    if !write_primitive(
-                        layout,
-                        tf,
-                        buffers,
-                        clip_verts,
-                        clip_stride,
-                        base_row,
-                        &[i, i + 1],
-                    ) {
-                        break 'instances;
-                    }
-                    written += 1;
-                }
-            }
-            PrimitiveMode::LineLoop => {
-                if vertex_count > 1 {
-                    for i in 0..vertex_count {
-                        let next = (i + 1) % vertex_count;
-                        if !write_primitive(
-                            layout,
-                            tf,
-                            buffers,
-                            clip_verts,
-                            clip_stride,
-                            base_row,
-                            &[i, next],
-                        ) {
-                            break 'instances;
-                        }
-                        written += 1;
-                    }
-                }
-            }
-            PrimitiveMode::Triangles => {
-                for i in (0..vertex_count.saturating_sub(2)).step_by(3) {
-                    if !write_primitive(
-                        layout,
-                        tf,
-                        buffers,
-                        clip_verts,
-                        clip_stride,
-                        base_row,
-                        &[i, i + 1, i + 2],
-                    ) {
-                        break 'instances;
-                    }
-                    written += 1;
-                }
-            }
-            PrimitiveMode::TriangleStrip => {
-                for i in 0..vertex_count.saturating_sub(2) {
-                    let verts = if i % 2 == 0 {
-                        [i, i + 1, i + 2]
-                    } else {
-                        [i + 1, i, i + 2]
-                    };
-                    if !write_primitive(
-                        layout,
-                        tf,
-                        buffers,
-                        clip_verts,
-                        clip_stride,
-                        base_row,
-                        &verts,
-                    ) {
-                        break 'instances;
-                    }
-                    written += 1;
-                }
-            }
-            PrimitiveMode::TriangleFan => {
-                for i in 0..vertex_count.saturating_sub(2) {
-                    if !write_primitive(
-                        layout,
-                        tf,
-                        buffers,
-                        clip_verts,
-                        clip_stride,
-                        base_row,
-                        &[0, i + 1, i + 2],
-                    ) {
-                        break 'instances;
-                    }
-                    written += 1;
-                }
-            }
+            written += 1;
         }
     }
     written
@@ -710,9 +583,7 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return false;
         }
-        let Some(tf) = self.transform_feedbacks.remove(&id) else {
-            return true;
-        };
+        let tf = self.transform_feedbacks.remove(&id).unwrap_or_default();
         self.adjust_memory(size_of::<TfObject>(), 0);
         if self.bound_transform_feedback == id {
             self.bound_transform_feedback = 0;
@@ -734,9 +605,10 @@ impl GlContext {
             .transform_feedbacks
             .values()
             .any(|tf| tf.bindings.iter().any(|binding| binding.buffer == id))
-            || self.vaos.values().any(|vao| {
-                vao.element_buffer == id || vao.attribs.iter().any(|attrib| attrib.buffer == id)
-            });
+            || self
+                .vaos
+                .values()
+                .any(|vao| Self::vao_references_buffer(vao, id));
         if still_referenced || self.buffer_has_other_binding(id) {
             return;
         }
@@ -786,15 +658,8 @@ impl GlContext {
             return;
         };
         let old = program_bytes(entry);
-        let added: usize = varyings
-            .iter()
-            .map(|name| name.len() + size_of::<String>())
-            .sum();
-        let replaced: usize = entry
-            .pending_tf_varyings
-            .iter()
-            .map(|name| name.len() + size_of::<String>())
-            .sum();
+        let added = varying_bytes(&varyings);
+        let replaced = varying_bytes(&entry.pending_tf_varyings);
         if self
             .memory_bytes
             .saturating_sub(old)
@@ -854,62 +719,39 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
-        let Some(pid) = self.current_program else {
+        let resolved = self.current_program.and_then(|pid| {
+            let program = self.programs.get(&pid)?;
+            let layout = program.tf_layout.as_ref()?;
+            (program.linked && !layout.varyings.is_empty()).then_some((pid, layout))
+        });
+        let Some((pid, layout)) = resolved else {
             self.set_error(constants::INVALID_OPERATION);
             return;
         };
-        let Some(layout) = self
-            .programs
-            .get(&pid)
-            .filter(|program| program.linked)
-            .and_then(|program| program.tf_layout.as_ref())
-        else {
-            self.set_error(constants::INVALID_OPERATION);
-            return;
-        };
-        if layout.varyings.is_empty() {
-            self.set_error(constants::INVALID_OPERATION);
-            return;
-        }
-        let write = layout_writes(layout);
-        let mut used_buffers = [0u32; MAX_TF_SEPARATE_ATTRIBS];
-        let mut used_count = 0;
         let Some(tf) = self.transform_feedbacks.get(&self.bound_transform_feedback) else {
             return;
         };
-        for (binding, floats) in write {
+        // Every used binding needs a live buffer, and no buffer may fill two indexed slots.
+        for (slot, floats) in layout_writes(layout).into_iter().enumerate() {
             if floats == 0 {
                 continue;
             }
-            let Some(entry) = tf.bindings.get(binding) else {
-                self.set_error(constants::INVALID_OPERATION);
-                return;
-            };
-            if entry.buffer == 0 || !self.buffers.contains_key(&entry.buffer) {
+            let buffer = tf.bindings[slot].buffer;
+            if buffer == 0 || !self.buffers.contains_key(&buffer) {
                 self.set_error(constants::INVALID_OPERATION);
                 return;
             }
-            if used_buffers[..used_count].contains(&entry.buffer) {
-                self.set_error(constants::INVALID_OPERATION);
-                return;
-            }
-            used_buffers[used_count] = entry.buffer;
-            used_count += 1;
         }
-        // A buffer bound to two indexed slots of the same object is never legal.
-        let mut seen = [0u32; MAX_TF_SEPARATE_ATTRIBS];
-        let mut seen_count = 0;
-        for binding in tf.bindings {
+        for (slot, binding) in tf.bindings.iter().enumerate() {
             if binding.buffer == 0 {
                 continue;
             }
-            if seen[..seen_count].contains(&binding.buffer) {
+            if tf.bindings[..slot]
+                .iter()
+                .any(|b| b.buffer == binding.buffer)
+            {
                 self.set_error(constants::INVALID_OPERATION);
                 return;
-            }
-            if let Some(slot) = seen.get_mut(seen_count) {
-                *slot = binding.buffer;
-                seen_count += 1;
             }
         }
         if let Some(tf) = self
@@ -927,10 +769,7 @@ impl GlContext {
 
     /// `glEndTransformFeedback()`.
     pub fn end_transform_feedback(&mut self) {
-        let Some(tf) = self
-            .transform_feedbacks
-            .get_mut(&self.bound_transform_feedback)
-        else {
+        let Some(tf) = self.bound_tf_mut() else {
             return;
         };
         if !tf.active {
@@ -943,10 +782,7 @@ impl GlContext {
 
     /// `glPauseTransformFeedback()`.
     pub fn pause_transform_feedback(&mut self) {
-        let Some(tf) = self
-            .transform_feedbacks
-            .get_mut(&self.bound_transform_feedback)
-        else {
+        let Some(tf) = self.bound_tf_mut() else {
             return;
         };
         if !tf.active || tf.paused {
@@ -958,17 +794,21 @@ impl GlContext {
 
     /// `glResumeTransformFeedback()`.
     pub fn resume_transform_feedback(&mut self) {
-        let Some(tf) = self
-            .transform_feedbacks
-            .get_mut(&self.bound_transform_feedback)
-        else {
+        let current_program = self.current_program;
+        let Some(tf) = self.bound_tf_mut() else {
             return;
         };
-        if !tf.active || !tf.paused || self.current_program != Some(tf.program) {
+        if !tf.active || !tf.paused || current_program != Some(tf.program) {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
         tf.paused = false;
+    }
+
+    /// The bound transform feedback object for mutation, `None` when it is not an object.
+    fn bound_tf_mut(&mut self) -> Option<&mut TfObject> {
+        let bound = self.bound_transform_feedback;
+        self.transform_feedbacks.get_mut(&bound)
     }
 
     /// True when the currently bound transform feedback object captures draws.
@@ -1018,19 +858,34 @@ impl GlContext {
         out
     }
 
+    /// True when any transform feedback object selected by `wanted` binds `id`.
+    fn tf_binds_buffer(&self, id: u32, wanted: impl Fn(u32, &TfObject) -> bool) -> bool {
+        self.transform_feedbacks.iter().any(|(object, tf)| {
+            wanted(*object, tf) && tf.bindings.iter().any(|binding| binding.buffer == id)
+        })
+    }
+
     /// True when `id` is attached to an active transform feedback object.
     pub(super) fn buffer_in_active_tf(&self, id: u32) -> bool {
-        self.transform_feedbacks
-            .values()
-            .any(|tf| tf.active && tf.bindings.iter().any(|binding| binding.buffer == id))
+        self.tf_binds_buffer(id, |_, tf| tf.active)
     }
 
     /// True when `id` is attached to the bound or an active transform feedback object.
     pub(super) fn buffer_is_tf_bound(&self, id: u32) -> bool {
-        self.transform_feedbacks.iter().any(|(object, tf)| {
-            (*object == self.bound_transform_feedback || tf.active)
-                && tf.bindings.iter().any(|binding| binding.buffer == id)
-        })
+        let bound = self.bound_transform_feedback;
+        self.tf_binds_buffer(id, |object, tf| object == bound || tf.active)
+    }
+
+    /// Every non-transform-feedback buffer binding point, in WebGL target order.
+    fn other_buffer_bindings(&self) -> [u32; 6] {
+        [
+            self.bound_array_buffer,
+            self.bound_uniform_buffer,
+            self.bound_copy_read_buffer,
+            self.bound_copy_write_buffer,
+            self.bound_pixel_pack_buffer,
+            self.bound_pixel_unpack_buffer,
+        ]
     }
 
     /// True when `id` is bound to any non-transform-feedback binding point.
@@ -1038,13 +893,7 @@ impl GlContext {
         if id == 0 {
             return false;
         }
-        if self.bound_array_buffer == id
-            || self.bound_uniform_buffer == id
-            || self.bound_copy_read_buffer == id
-            || self.bound_copy_write_buffer == id
-            || self.bound_pixel_pack_buffer == id
-            || self.bound_pixel_unpack_buffer == id
-        {
+        if self.other_buffer_bindings().contains(&id) {
             return true;
         }
         if self
@@ -1079,24 +928,13 @@ impl GlContext {
 
     /// True when a draw conflicts with a transform feedback buffer binding.
     fn tf_draw_conflict(&self) -> bool {
-        let any_bound = self
-            .transform_feedbacks
-            .get(&self.bound_transform_feedback)
-            .is_some_and(TfObject::has_any_binding);
-        let any_active = self
-            .transform_feedbacks
-            .values()
-            .any(|tf| tf.active && tf.has_any_binding());
-        if !any_bound && !any_active {
+        let buffers = self.tf_bound_buffers();
+        if buffers.iter().all(|&id| id == 0) {
             return false;
         }
-        let buffers = self.tf_bound_buffers();
         if let Some(vao) = self.vaos.get(&self.bound_vao) {
             for attrib in &vao.attribs {
-                if attrib.enabled
-                    && attrib.buffer != 0
-                    && buffers[..buffers.len()].contains(&attrib.buffer)
-                {
+                if attrib.enabled && attrib.buffer != 0 && buffers.contains(&attrib.buffer) {
                     return true;
                 }
             }
@@ -1106,7 +944,7 @@ impl GlContext {
                 for binding in program.block_bindings.iter() {
                     let point = *binding as usize;
                     if let Some(Some(ubo)) = self.ubo_bindings.get(point) {
-                        if buffers[..buffers.len()].contains(&ubo.id) {
+                        if buffers.contains(&ubo.id) {
                             return true;
                         }
                     }
@@ -1116,16 +954,8 @@ impl GlContext {
         if !self.tf_capture_active() {
             return false;
         }
-        let other_bindings = [
-            self.bound_array_buffer,
-            self.bound_uniform_buffer,
-            self.bound_copy_read_buffer,
-            self.bound_copy_write_buffer,
-            self.bound_pixel_pack_buffer,
-            self.bound_pixel_unpack_buffer,
-        ];
-        for id in other_bindings {
-            if id != 0 && buffers[..buffers.len()].contains(&id) {
+        for id in self.other_buffer_bindings() {
+            if id != 0 && buffers.contains(&id) {
                 return true;
             }
         }
@@ -1133,12 +963,12 @@ impl GlContext {
             .ubo_bindings
             .iter()
             .flatten()
-            .any(|binding| buffers[..buffers.len()].contains(&binding.id))
+            .any(|binding| buffers.contains(&binding.id))
         {
             return true;
         }
         if let Some(vao) = self.vaos.get(&self.bound_vao) {
-            if vao.element_buffer != 0 && buffers[..buffers.len()].contains(&vao.element_buffer) {
+            if vao.element_buffer != 0 && buffers.contains(&vao.element_buffer) {
                 return true;
             }
         }
@@ -1185,33 +1015,16 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return false;
         };
-        let Some(needed) = required_tf_bytes(layout, total_vertices) else {
+        let fits = primitive_fits(
+            layout,
+            &tf.bindings,
+            &tf.write_offsets,
+            total_vertices,
+            &self.buffers,
+        );
+        if !fits {
             self.set_error(constants::INVALID_OPERATION);
             return false;
-        };
-        let write = layout_writes(layout);
-        for (binding, floats) in write {
-            if floats == 0 {
-                continue;
-            }
-            let entry = tf.bindings[binding];
-            if entry.buffer == 0 {
-                self.set_error(constants::INVALID_OPERATION);
-                return false;
-            }
-            let Some(buffer) = self.buffers.get(&entry.buffer) else {
-                self.set_error(constants::INVALID_OPERATION);
-                return false;
-            };
-            let Some(range) = tf_binding_size(&entry, buffer.data.len()) else {
-                self.set_error(constants::INVALID_OPERATION);
-                return false;
-            };
-            let remaining = range.saturating_sub(tf.write_offsets[binding]);
-            if needed[binding] > remaining {
-                self.set_error(constants::INVALID_OPERATION);
-                return false;
-            }
         }
         true
     }
@@ -1278,8 +1091,7 @@ impl GlContext {
 
     /// `glGetIndexedParameter` for transform feedback and uniform buffer bindings.
     pub fn get_indexed_parameter(&mut self, target: u32, index: u32) -> ParameterValue {
-        let tf = self.transform_feedbacks.get(&self.bound_transform_feedback);
-        match target {
+        let (id, offset, size) = match target {
             constants::TRANSFORM_FEEDBACK_BUFFER_BINDING
             | constants::TRANSFORM_FEEDBACK_BUFFER_START
             | constants::TRANSFORM_FEEDBACK_BUFFER_SIZE => {
@@ -1287,18 +1099,16 @@ impl GlContext {
                     self.set_error(constants::INVALID_VALUE);
                     return ParameterValue::Unsupported;
                 }
-                let binding = tf
+                let binding = self
+                    .transform_feedbacks
+                    .get(&self.bound_transform_feedback)
                     .and_then(|tf| tf.bindings.get(index as usize).copied())
                     .unwrap_or_default();
-                match target {
-                    constants::TRANSFORM_FEEDBACK_BUFFER_BINDING => {
-                        ParameterValue::Int(binding.buffer as i32)
-                    }
-                    constants::TRANSFORM_FEEDBACK_BUFFER_START => {
-                        ParameterValue::Int(binding.offset as i32)
-                    }
-                    _ => ParameterValue::Int(binding.size.unwrap_or(0) as i32),
-                }
+                (
+                    binding.buffer as usize,
+                    binding.offset,
+                    binding.size.unwrap_or(0),
+                )
             }
             constants::UNIFORM_BUFFER_BINDING
             | constants::UNIFORM_BUFFER_START
@@ -1308,20 +1118,22 @@ impl GlContext {
                     return ParameterValue::Unsupported;
                 }
                 let binding = self.ubo_bindings[index as usize];
-                match target {
-                    constants::UNIFORM_BUFFER_BINDING => {
-                        ParameterValue::Int(binding.map_or(0, |b| b.id as i32))
-                    }
-                    constants::UNIFORM_BUFFER_START => {
-                        ParameterValue::Int(binding.map_or(0, |b| b.offset as i32))
-                    }
-                    _ => ParameterValue::Int(binding.and_then(|b| b.size).unwrap_or(0) as i32),
-                }
+                (
+                    binding.map_or(0, |b| b.id as usize),
+                    binding.map_or(0, |b| b.offset),
+                    binding.and_then(|b| b.size).unwrap_or(0),
+                )
             }
             _ => {
                 self.set_error(constants::INVALID_ENUM);
-                ParameterValue::Unsupported
+                return ParameterValue::Unsupported;
             }
-        }
+        };
+        let value = match target {
+            constants::TRANSFORM_FEEDBACK_BUFFER_BINDING | constants::UNIFORM_BUFFER_BINDING => id,
+            constants::TRANSFORM_FEEDBACK_BUFFER_START | constants::UNIFORM_BUFFER_START => offset,
+            _ => size,
+        };
+        ParameterValue::Int(value as i32)
     }
 }

@@ -207,6 +207,18 @@ pub(super) fn f16_to_f32_slice(src: &[u16], out: &mut [f32]) {
     }
 }
 
+/// One integer attribute component: raw lane bits for exact integer inputs, otherwise the
+/// normalized or plain float value.
+fn integer_component(value: i64, denom: f32, normalized: bool, exact_integer: bool) -> f32 {
+    if exact_integer {
+        return f32::from_bits(value as u32);
+    }
+    if normalized {
+        return (value as f32 / denom).max(-1.0);
+    }
+    value as f32
+}
+
 pub(super) fn read_attrib_component(
     data: &[u8],
     base: usize,
@@ -214,55 +226,27 @@ pub(super) fn read_attrib_component(
     normalized: bool,
     exact_integer: bool,
 ) -> f32 {
-    if exact_integer {
-        return match ty {
-            constants::BYTE => {
-                f32::from_bits(data.get(base).map_or(0, |&b| (b as i8 as i32) as u32))
-            }
-            constants::UNSIGNED_BYTE => f32::from_bits(data.get(base).map_or(0, |&b| u32::from(b))),
-            constants::SHORT => {
-                f32::from_bits(read_i16(data, base).map_or(0, |v| (v as i32) as u32))
-            }
-            constants::UNSIGNED_SHORT => f32::from_bits(read_u16(data, base).map_or(0, u32::from)),
-            constants::INT => f32::from_bits(read_i32(data, base).map_or(0, |v| v as u32)),
-            constants::UNSIGNED_INT => f32::from_bits(read_u32(data, base).unwrap_or(0)),
-            constants::HALF_FLOAT => read_u16(data, base).map_or(0.0, f16_to_f32),
-            constants::FLOAT => read_f32(data.get(base..base.saturating_add(4))),
-            _ => 0.0,
-        };
-    }
+    let integer =
+        |value: i64, denom: f32| integer_component(value, denom, normalized, exact_integer);
     match ty {
-        constants::BYTE => data.get(base).map_or(0.0, |&byte| {
-            let value = byte as i8;
-            if normalized {
-                (value as f32 / 127.0).max(-1.0)
+        constants::BYTE => integer(i64::from(data.get(base).map_or(0, |&b| b as i8)), 127.0),
+        constants::UNSIGNED_BYTE => integer(i64::from(data.get(base).map_or(0, |&b| b)), 255.0),
+        constants::SHORT => integer(i64::from(read_i16(data, base).unwrap_or(0)), 32767.0),
+        constants::UNSIGNED_SHORT => integer(i64::from(read_u16(data, base).unwrap_or(0)), 65535.0),
+        constants::INT => read_i32(data, base).map_or(0.0, |value| {
+            if exact_integer {
+                f32::from_bits(value as u32)
             } else {
                 value as f32
             }
         }),
-        constants::UNSIGNED_BYTE => data.get(base).map_or(0.0, |&byte| {
-            if normalized {
-                byte as f32 / 255.0
-            } else {
-                byte as f32
-            }
-        }),
-        constants::SHORT => read_i16(data, base).map_or(0.0, |value| {
-            if normalized {
-                (value as f32 / 32767.0).max(-1.0)
+        constants::UNSIGNED_INT => read_u32(data, base).map_or(0.0, |value| {
+            if exact_integer {
+                f32::from_bits(value)
             } else {
                 value as f32
             }
         }),
-        constants::UNSIGNED_SHORT => read_u16(data, base).map_or(0.0, |value| {
-            if normalized {
-                value as f32 / 65535.0
-            } else {
-                value as f32
-            }
-        }),
-        constants::INT => read_i32(data, base).map_or(0.0, |value| value as f32),
-        constants::UNSIGNED_INT => read_u32(data, base).map_or(0.0, |value| value as f32),
         constants::HALF_FLOAT => read_u16(data, base).map_or(0.0, f16_to_f32),
         constants::FLOAT => read_f32(data.get(base..base.saturating_add(4))),
         _ => 0.0,
@@ -280,90 +264,46 @@ pub(super) fn read_packed_attrib_component(
     let Some(word) = read_u32(data, base) else {
         return 0.0;
     };
-    if ty == constants::INT_2_10_10_10_REV {
-        let (bits, shift) = if comp == 3 {
-            (2u32, 30u32)
-        } else {
-            (10, 10 * comp as u32)
-        };
-        let mask = (1u32 << bits) - 1;
-        let raw = (word >> shift) & mask;
-        let sign_bit = 1u32 << (bits - 1);
-        let value = if raw & sign_bit != 0 {
-            raw as i32 - (1i32 << bits)
-        } else {
-            raw as i32
-        };
-        if normalized {
-            let denom = if bits == 2 { 1.0 } else { 511.0 };
-            (value as f32 / denom).clamp(-1.0, 1.0)
-        } else {
-            value as f32
-        }
+    let (bits, shift) = if comp == 3 {
+        (2u32, 30u32)
     } else {
-        let (bits, shift) = if comp == 3 {
-            (2u32, 30u32)
-        } else {
-            (10, 10 * comp as u32)
-        };
-        let raw = (word >> shift) & ((1u32 << bits) - 1);
+        (10, 10 * comp as u32)
+    };
+    let raw = (word >> shift) & ((1u32 << bits) - 1);
+    if ty != constants::INT_2_10_10_10_REV {
         if normalized {
             let denom = if bits == 2 { 3.0 } else { 1023.0 };
-            raw as f32 / denom
-        } else {
-            raw as f32
+            return raw as f32 / denom;
         }
+        return raw as f32;
     }
+    let value = if raw & (1u32 << (bits - 1)) != 0 {
+        raw as i32 - (1i32 << bits)
+    } else {
+        raw as i32
+    };
+    if normalized {
+        let denom = if bits == 2 { 1.0 } else { 511.0 };
+        return (value as f32 / denom).clamp(-1.0, 1.0);
+    }
+    value as f32
 }
 
-/// Reads one tightly packed `f32`; out-of-bounds reads are `0.0` like `read_attrib_component`.
-pub(super) fn read_float1(data: &[u8], base: usize) -> f32 {
-    read_f32(data.get(base..base.saturating_add(4)))
-}
-
-pub(super) fn read_float2(data: &[u8], base: usize) -> [f32; 2] {
-    if let Some(bytes) = data.get(base..base.saturating_add(8)) {
-        return [
-            f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-            f32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-        ];
+/// Reads `N` tightly packed `f32` values; out-of-bounds reads are `0.0` like
+/// `read_attrib_component`.
+fn read_floats_n<const N: usize>(data: &[u8], base: usize) -> [f32; N] {
+    let mut out = [0.0f32; N];
+    if let Some(bytes) = data.get(base..base.saturating_add(N * 4)) {
+        for (slot, word) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
+            *slot = f32::from_le_bytes(*word);
+        }
+        return out;
     }
-    [
-        read_f32(data.get(base..base.saturating_add(4))),
-        read_f32(data.get(base.saturating_add(4)..base.saturating_add(8))),
-    ]
-}
-
-pub(super) fn read_float3(data: &[u8], base: usize) -> [f32; 3] {
-    if let Some(bytes) = data.get(base..base.saturating_add(12)) {
-        return [
-            f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-            f32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            f32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
-        ];
+    for (index, slot) in out.iter_mut().enumerate() {
+        let at = base.saturating_add(index * 4);
+        *slot = read_f32(data.get(at..at.saturating_add(4)));
     }
-    [
-        read_f32(data.get(base..base.saturating_add(4))),
-        read_f32(data.get(base.saturating_add(4)..base.saturating_add(8))),
-        read_f32(data.get(base.saturating_add(8)..base.saturating_add(12))),
-    ]
-}
-
-pub(super) fn read_float4(data: &[u8], base: usize) -> [f32; 4] {
-    if let Some(bytes) = data.get(base..base.saturating_add(16)) {
-        return [
-            f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
-            f32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
-            f32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
-            f32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
-        ];
-    }
-    [
-        read_f32(data.get(base..base.saturating_add(4))),
-        read_f32(data.get(base.saturating_add(4)..base.saturating_add(8))),
-        read_f32(data.get(base.saturating_add(8)..base.saturating_add(12))),
-        read_f32(data.get(base.saturating_add(12)..base.saturating_add(16))),
-    ]
+    out
 }
 
 /// Mutable view of one attribute slot's four 16-lane input vectors.
@@ -386,17 +326,17 @@ pub(super) fn read_float_element(
     base: usize,
 ) -> (f32, f32, f32, f32) {
     match attrib.size {
-        1 => (read_float1(data, base), 0.0, 0.0, 1.0),
+        1 => (read_floats_n::<1>(data, base)[0], 0.0, 0.0, 1.0),
         2 => {
-            let value = read_float2(data, base);
+            let value = read_floats_n::<2>(data, base);
             (value[0], value[1], 0.0, 1.0)
         }
         3 => {
-            let value = read_float3(data, base);
+            let value = read_floats_n::<3>(data, base);
             (value[0], value[1], value[2], 1.0)
         }
         _ => {
-            let value = read_float4(data, base);
+            let value = read_floats_n::<4>(data, base);
             (value[0], value[1], value[2], value[3])
         }
     }
@@ -414,35 +354,12 @@ pub(super) fn read_float_element_aligned(
     }
     let size = attrib.size.clamp(1, 4);
     let start = base >> 2;
-    let chunk = floats.get(start..start + size)?;
-    match size {
-        1 => {
-            let &[a] = chunk.first_chunk::<1>()?;
-            Some((f32::from_le_bytes(a), 0.0, 0.0, 1.0))
-        }
-        2 => {
-            let &[a, b] = chunk.first_chunk::<2>()?;
-            Some((f32::from_le_bytes(a), f32::from_le_bytes(b), 0.0, 1.0))
-        }
-        3 => {
-            let &[a, b, c] = chunk.first_chunk::<3>()?;
-            Some((
-                f32::from_le_bytes(a),
-                f32::from_le_bytes(b),
-                f32::from_le_bytes(c),
-                1.0,
-            ))
-        }
-        _ => {
-            let &[a, b, c, d] = chunk.first_chunk::<4>()?;
-            Some((
-                f32::from_le_bytes(a),
-                f32::from_le_bytes(b),
-                f32::from_le_bytes(c),
-                f32::from_le_bytes(d),
-            ))
-        }
+    let mut value = [0.0f32; 4];
+    for (slot, word) in value.iter_mut().zip(floats.get(start..start + size)?) {
+        *slot = f32::from_le_bytes(*word);
     }
+    let w = if size < 4 { 1.0 } else { value[3] };
+    Some((value[0], value[1], value[2], w))
 }
 
 /// Reads one float element from an aligned slice, falling back to the byte-wise path.
@@ -461,6 +378,15 @@ pub(super) fn read_float_element_fast(
     read_float_element(attrib, data, base)
 }
 
+/// Splats one 4-component value into all 16 lanes of `quad`.
+#[inline(always)]
+fn splat_quad(quad: &mut [Lane16; 4], value: (f32, f32, f32, f32)) {
+    quad[0] = Lane16::splat_f32(value.0);
+    quad[1] = Lane16::splat_f32(value.1);
+    quad[2] = Lane16::splat_f32(value.2);
+    quad[3] = Lane16::splat_f32(value.3);
+}
+
 /// Byte-wise fallback of `write_float_element` for unaligned or short elements.
 #[inline(never)]
 pub(super) fn write_float_element_slow(
@@ -469,12 +395,9 @@ pub(super) fn write_float_element_slow(
     base: usize,
     inputs: &mut [Lane16; MAX_ATTRIB_SLOTS],
 ) {
-    let (a, b, c, d) = read_float_element(attrib, data, base);
+    let value = read_float_element(attrib, data, base);
     if let Some(quad) = input_quad_mut(inputs, attrib.slot) {
-        quad[0] = Lane16::splat_f32(a);
-        quad[1] = Lane16::splat_f32(b);
-        quad[2] = Lane16::splat_f32(c);
-        quad[3] = Lane16::splat_f32(d);
+        splat_quad(quad, value);
     }
 }
 
@@ -487,12 +410,9 @@ pub(super) fn write_float_element(
 ) {
     if attrib.offset & 3 == 0 && attrib.stride & 3 == 0 {
         let (floats, _) = data.as_chunks::<4>();
-        if let Some((a, b, c, d)) = read_float_element_aligned(attrib, floats, base) {
+        if let Some(value) = read_float_element_aligned(attrib, floats, base) {
             if let Some(quad) = input_quad_mut(inputs, attrib.slot) {
-                quad[0] = Lane16::splat_f32(a);
-                quad[1] = Lane16::splat_f32(b);
-                quad[2] = Lane16::splat_f32(c);
-                quad[3] = Lane16::splat_f32(d);
+                splat_quad(quad, value);
             }
             return;
         }
@@ -500,85 +420,23 @@ pub(super) fn write_float_element(
     write_float_element_slow(attrib, data, base, inputs);
 }
 
-/// Reads one 1-component element, zero-filling when the slice is short.
+/// Reads one `size`-component element from aligned words, zero-filling a short slice.
 #[inline(always)]
-pub(super) fn read_elem1(words: &[[u8; 4]], at: usize) -> (f32,) {
-    let Some(chunk) = words.get(at..at + 1) else {
-        return (0.0,);
+fn read_elem(words: &[[u8; 4]], at: usize, size: usize) -> [f32; 4] {
+    let mut out = [0.0f32; 4];
+    let Some(chunk) = words.get(at..at + size) else {
+        return out;
     };
-    let Some(&[a]) = chunk.first_chunk::<1>() else {
-        return (0.0,);
-    };
-    (f32::from_le_bytes(a),)
-}
-
-/// Reads one 2-component element, zero-filling when the slice is short.
-#[inline(always)]
-pub(super) fn read_elem2(words: &[[u8; 4]], at: usize) -> (f32, f32) {
-    let Some(chunk) = words.get(at..at + 2) else {
-        return (0.0, 0.0);
-    };
-    let Some(&[a, b]) = chunk.first_chunk::<2>() else {
-        return (0.0, 0.0);
-    };
-    (f32::from_le_bytes(a), f32::from_le_bytes(b))
-}
-
-/// Reads one 3-component element, zero-filling when the slice is short.
-#[inline(always)]
-pub(super) fn read_elem3(words: &[[u8; 4]], at: usize) -> (f32, f32, f32) {
-    let Some(chunk) = words.get(at..at + 3) else {
-        return (0.0, 0.0, 0.0);
-    };
-    let Some(&[a, b, c]) = chunk.first_chunk::<3>() else {
-        return (0.0, 0.0, 0.0);
-    };
-    (
-        f32::from_le_bytes(a),
-        f32::from_le_bytes(b),
-        f32::from_le_bytes(c),
-    )
-}
-
-/// Reads one 4-component element, zero-filling when the slice is short.
-#[inline(always)]
-pub(super) fn read_elem4(words: &[[u8; 4]], at: usize) -> (f32, f32, f32, f32) {
-    let Some(chunk) = words.get(at..at + 4) else {
-        return (0.0, 0.0, 0.0, 0.0);
-    };
-    let Some(&[a, b, c, d]) = chunk.first_chunk::<4>() else {
-        return (0.0, 0.0, 0.0, 0.0);
-    };
-    (
-        f32::from_le_bytes(a),
-        f32::from_le_bytes(b),
-        f32::from_le_bytes(c),
-        f32::from_le_bytes(d),
-    )
-}
-
-/// Fills the four 4-lane quads of a 1-component attribute from the per-lane word bases.
-#[inline(never)]
-pub(super) fn fill_lane_quads_1(words: &[[u8; 4]], bases: &[usize; 16], quad: &mut [Lane16; 4]) {
-    let mut q = 0;
-    while q < 4 {
-        let lane = q * 4;
-        let mut values = [0.0f32; 4];
-        for (offset, value) in values.iter_mut().enumerate() {
-            let Some(&at) = bases.get(lane + offset) else {
-                return;
-            };
-            let Some(&word) = words.get(at) else { return };
-            *value = f32::from_le_bytes(word);
-        }
-        quad[0].0[q] = Lane4::from_f32s(values[0], values[1], values[2], values[3]);
-        q += 1;
+    for (slot, word) in out.iter_mut().zip(chunk) {
+        *slot = f32::from_le_bytes(*word);
     }
+    out
 }
 
-/// Fills the four 4-lane quads of a 2-component attribute from the per-lane word bases.
+/// Fills the first `size` quads from the per-lane word bases; missing components keep the
+/// zero fill and the caller splats the WebGL defaults for the unwritten quads.
 #[inline(never)]
-pub(super) fn fill_lane_quads_2(words: &[[u8; 4]], bases: &[usize; 16], quad: &mut [Lane16; 4]) {
+fn fill_lane_quads(size: usize, words: &[[u8; 4]], bases: &[usize; 16], quad: &mut [Lane16; 4]) {
     let mut q = 0;
     while q < 4 {
         let lane = q * 4;
@@ -587,162 +445,41 @@ pub(super) fn fill_lane_quads_2(words: &[[u8; 4]], bases: &[usize; 16], quad: &m
             let Some(&at) = bases.get(lane + offset) else {
                 return;
             };
-            let Some(chunk) = words.get(at..at + 2) else {
+            let Some(chunk) = words.get(at..at + size) else {
                 return;
             };
-            let Some(&[a, b]) = chunk.first_chunk::<2>() else {
-                return;
-            };
-            *row = Lane4::from_f32s(
-                f32::from_le_bytes(a),
-                f32::from_le_bytes(b),
-                f32::from_le_bytes(a),
-                f32::from_le_bytes(b),
-            );
+            let mut value = [0.0f32; 4];
+            for (slot, word) in value.iter_mut().zip(chunk) {
+                *slot = f32::from_le_bytes(*word);
+            }
+            *row = Lane4::from_f32s(value[0], value[1], value[2], value[3]);
         }
         let rows = Lane4::transpose4(rows);
-        quad[0].0[q] = rows[0];
-        quad[1].0[q] = rows[1];
+        for (column, row) in quad.iter_mut().zip(rows).take(size) {
+            column.0[q] = row;
+        }
         q += 1;
     }
 }
 
-/// Fills the four 4-lane quads of a 3-component attribute from the per-lane word bases.
-#[inline(never)]
-pub(super) fn fill_lane_quads_3(words: &[[u8; 4]], bases: &[usize; 16], quad: &mut [Lane16; 4]) {
-    let mut q = 0;
-    while q < 4 {
-        let lane = q * 4;
-        let mut rows = [Lane4::zero(); 4];
-        for (offset, row) in rows.iter_mut().enumerate() {
-            let Some(&at) = bases.get(lane + offset) else {
-                return;
-            };
-            let Some(chunk) = words.get(at..at + 3) else {
-                return;
-            };
-            let Some(&[a, b, c]) = chunk.first_chunk::<3>() else {
-                return;
-            };
-            let a = f32::from_le_bytes(a);
-            *row = Lane4::from_f32s(a, f32::from_le_bytes(b), f32::from_le_bytes(c), a);
-        }
-        let rows = Lane4::transpose4(rows);
-        quad[0].0[q] = rows[0];
-        quad[1].0[q] = rows[1];
-        quad[2].0[q] = rows[2];
-        q += 1;
+/// Splats the WebGL defaults for the components `size` leaves unwritten.
+#[inline(always)]
+fn fill_quad_defaults(size: usize, quad: &mut [Lane16; 4]) {
+    if size < 4 {
+        quad[3] = Lane16::splat_f32(1.0);
     }
-}
-
-/// Fills the four 4-lane quads of a 4-component attribute from the per-lane word bases.
-#[inline(never)]
-pub(super) fn fill_lane_quads_4(words: &[[u8; 4]], bases: &[usize; 16], quad: &mut [Lane16; 4]) {
-    let mut q = 0;
-    while q < 4 {
-        let lane = q * 4;
-        let mut rows = [Lane4::zero(); 4];
-        for (offset, row) in rows.iter_mut().enumerate() {
-            let Some(&at) = bases.get(lane + offset) else {
-                return;
-            };
-            let Some(chunk) = words.get(at..at + 4) else {
-                return;
-            };
-            let Some(&[a, b, c, d]) = chunk.first_chunk::<4>() else {
-                return;
-            };
-            *row = Lane4::from_f32s(
-                f32::from_le_bytes(a),
-                f32::from_le_bytes(b),
-                f32::from_le_bytes(c),
-                f32::from_le_bytes(d),
-            );
-        }
-        let rows = Lane4::transpose4(rows);
-        quad[0].0[q] = rows[0];
-        quad[1].0[q] = rows[1];
-        quad[2].0[q] = rows[2];
-        quad[3].0[q] = rows[3];
-        q += 1;
+    if size < 3 {
+        quad[2] = Lane16::splat_f32(0.0);
     }
-}
-
-/// Reads 16 consecutive elements of a fixed stride from a validated span, with constant
-/// offsets so every access is bounds-check-free.
-#[inline(never)]
-pub(super) fn fill_sequential_const<const STEP: usize, const SIZE: usize, const LEN: usize>(
-    floats: &[[u8; 4]],
-    start: usize,
-    quad: &mut [Lane16; 4],
-) -> bool {
-    let Some(span) = floats.get(start..start + LEN) else {
-        return false;
-    };
-    let (chunks, _) = span.as_chunks::<LEN>();
-    let Some(window) = chunks.first() else {
-        return false;
-    };
-    macro_rules! lane_val {
-        ($q:literal, $j:literal, $comp:literal) => {
-            f32::from_le_bytes(window[($q * 4 + $j) * STEP + $comp])
-        };
+    if size < 2 {
+        quad[1] = Lane16::splat_f32(0.0);
     }
-    macro_rules! set_col {
-        ($q:literal, $col:literal, $comp:literal) => {
-            quad[$col].0[$q] = Lane4::from_f32s(
-                lane_val!($q, 0, $comp),
-                lane_val!($q, 1, $comp),
-                lane_val!($q, 2, $comp),
-                lane_val!($q, 3, $comp),
-            );
-        };
-    }
-    macro_rules! all_quads {
-        ($col:literal, $comp:literal) => {
-            set_col!(0, $col, $comp);
-            set_col!(1, $col, $comp);
-            set_col!(2, $col, $comp);
-            set_col!(3, $col, $comp);
-        };
-    }
-    match SIZE {
-        1 => {
-            quad[1] = Lane16::splat_f32(0.0);
-            quad[2] = Lane16::splat_f32(0.0);
-            quad[3] = Lane16::splat_f32(1.0);
-            all_quads!(0, 0);
-        }
-        2 => {
-            quad[2] = Lane16::splat_f32(0.0);
-            quad[3] = Lane16::splat_f32(1.0);
-            all_quads!(0, 0);
-            all_quads!(1, 1);
-        }
-        3 => {
-            quad[3] = Lane16::splat_f32(1.0);
-            all_quads!(0, 0);
-            all_quads!(1, 1);
-            all_quads!(2, 2);
-        }
-        _ => {
-            all_quads!(0, 0);
-            all_quads!(1, 1);
-            all_quads!(2, 2);
-            all_quads!(3, 3);
-        }
-    }
-    true
 }
 
 /// Reads two 8-lane runs of fixed stride from validated spans, filling quads 0-1 from `start0`
 /// and quads 2-3 from `start1`, with constant offsets so every access is bounds-check-free.
 #[inline(never)]
-pub(super) fn fill_sequential_halves_const<
-    const STEP: usize,
-    const SIZE: usize,
-    const LEN: usize,
->(
+fn fill_strided_halves<const STEP: usize, const SIZE: usize, const LEN: usize>(
     floats: &[[u8; 4]],
     start0: usize,
     start1: usize,
@@ -762,64 +499,42 @@ pub(super) fn fill_sequential_halves_const<
     let Some(w1) = chunks1.first() else {
         return false;
     };
-    macro_rules! lane_val {
-        ($w:ident, $q:literal, $j:literal, $comp:literal) => {
-            f32::from_le_bytes($w[($q * 4 + $j) * STEP + $comp])
+    macro_rules! lane4 {
+        ($w:ident, $q:literal, $comp:literal) => {
+            Lane4::from_f32s(
+                f32::from_le_bytes($w[($q * 4) * STEP + $comp]),
+                f32::from_le_bytes($w[($q * 4 + 1) * STEP + $comp]),
+                f32::from_le_bytes($w[($q * 4 + 2) * STEP + $comp]),
+                f32::from_le_bytes($w[($q * 4 + 3) * STEP + $comp]),
+            )
         };
     }
     macro_rules! set_col {
         ($col:literal, $comp:literal) => {
-            quad[$col].0[0] = Lane4::from_f32s(
-                lane_val!(w0, 0, 0, $comp),
-                lane_val!(w0, 0, 1, $comp),
-                lane_val!(w0, 0, 2, $comp),
-                lane_val!(w0, 0, 3, $comp),
-            );
-            quad[$col].0[1] = Lane4::from_f32s(
-                lane_val!(w0, 1, 0, $comp),
-                lane_val!(w0, 1, 1, $comp),
-                lane_val!(w0, 1, 2, $comp),
-                lane_val!(w0, 1, 3, $comp),
-            );
-            quad[$col].0[2] = Lane4::from_f32s(
-                lane_val!(w1, 0, 0, $comp),
-                lane_val!(w1, 0, 1, $comp),
-                lane_val!(w1, 0, 2, $comp),
-                lane_val!(w1, 0, 3, $comp),
-            );
-            quad[$col].0[3] = Lane4::from_f32s(
-                lane_val!(w1, 1, 0, $comp),
-                lane_val!(w1, 1, 1, $comp),
-                lane_val!(w1, 1, 2, $comp),
-                lane_val!(w1, 1, 3, $comp),
-            );
+            quad[$col].0[0] = lane4!(w0, 0, $comp);
+            quad[$col].0[1] = lane4!(w0, 1, $comp);
+            quad[$col].0[2] = lane4!(w1, 0, $comp);
+            quad[$col].0[3] = lane4!(w1, 1, $comp);
         };
     }
-    match SIZE {
-        1 => {
-            quad[1] = Lane16::splat_f32(0.0);
-            quad[2] = Lane16::splat_f32(0.0);
-            quad[3] = Lane16::splat_f32(1.0);
-            set_col!(0, 0);
-        }
-        2 => {
-            quad[2] = Lane16::splat_f32(0.0);
-            quad[3] = Lane16::splat_f32(1.0);
-            set_col!(0, 0);
-            set_col!(1, 1);
-        }
-        3 => {
-            quad[3] = Lane16::splat_f32(1.0);
-            set_col!(0, 0);
-            set_col!(1, 1);
-            set_col!(2, 2);
-        }
-        _ => {
-            set_col!(0, 0);
-            set_col!(1, 1);
-            set_col!(2, 2);
-            set_col!(3, 3);
-        }
+    if SIZE < 4 {
+        quad[3] = Lane16::splat_f32(1.0);
+    }
+    if SIZE < 3 {
+        quad[2] = Lane16::splat_f32(0.0);
+    }
+    if SIZE < 2 {
+        quad[1] = Lane16::splat_f32(0.0);
+    }
+    set_col!(0, 0);
+    if SIZE > 1 {
+        set_col!(1, 1);
+    }
+    if SIZE > 2 {
+        set_col!(2, 2);
+    }
+    if SIZE > 3 {
+        set_col!(3, 3);
     }
     true
 }
@@ -832,36 +547,92 @@ pub(super) fn write_uniform_lane(
     size: usize,
     quad: &mut [Lane16; 4],
 ) {
+    let value = read_elem(words, at, size);
+    let w = if size < 4 { 1.0 } else { value[3] };
+    splat_quad(quad, (value[0], value[1], value[2], w));
+}
+
+/// Component count of a vertex attribute pointer, clamped to 1..=4.
+#[inline(always)]
+fn attrib_size(size: usize) -> usize {
     match size {
-        1 => {
-            let (a,) = read_elem1(words, at);
-            quad[0] = Lane16::splat_f32(a);
-            quad[1] = Lane16::splat_f32(0.0);
-            quad[2] = Lane16::splat_f32(0.0);
-            quad[3] = Lane16::splat_f32(1.0);
-        }
-        2 => {
-            let (a, b) = read_elem2(words, at);
-            quad[0] = Lane16::splat_f32(a);
-            quad[1] = Lane16::splat_f32(b);
-            quad[2] = Lane16::splat_f32(0.0);
-            quad[3] = Lane16::splat_f32(1.0);
-        }
-        3 => {
-            let (a, b, c) = read_elem3(words, at);
-            quad[0] = Lane16::splat_f32(a);
-            quad[1] = Lane16::splat_f32(b);
-            quad[2] = Lane16::splat_f32(c);
-            quad[3] = Lane16::splat_f32(1.0);
-        }
-        _ => {
-            let (a, b, c, d) = read_elem4(words, at);
-            quad[0] = Lane16::splat_f32(a);
-            quad[1] = Lane16::splat_f32(b);
-            quad[2] = Lane16::splat_f32(c);
-            quad[3] = Lane16::splat_f32(d);
-        }
+        0 | 1 => 1,
+        2 => 2,
+        3 => 3,
+        _ => 4,
     }
+}
+
+/// The attribute's input quads when its pointer layout is 4-byte aligned.
+fn aligned_quad<'a>(
+    attrib: &ResolvedAttrib,
+    inputs: &'a mut [Lane16; MAX_ATTRIB_SLOTS],
+) -> Option<&'a mut [Lane16; 4]> {
+    if attrib.offset & 3 != 0 || attrib.stride & 3 != 0 {
+        return None;
+    }
+    input_quad_mut(inputs, attrib.slot)
+}
+
+/// Byte base of element `index`, `None` when the offset overflows.
+fn lane_base(attrib: &ResolvedAttrib, index: u32) -> Option<usize> {
+    (index as usize)
+        .checked_mul(attrib.stride)
+        .and_then(|value| value.checked_add(attrib.offset))
+}
+
+/// Fills 16 lanes from two 8-element runs for one of the common fixed (stride, size)
+/// layouts; `None` when the layout has no constant-offset fill.
+fn fill_strided_const(
+    step: usize,
+    size: usize,
+    floats: &[[u8; 4]],
+    start0: usize,
+    start1: usize,
+    quad: &mut [Lane16; 4],
+) -> Option<bool> {
+    macro_rules! arm {
+        ($step:literal, $size:literal) => {
+            if step == $step && size == $size {
+                return Some(fill_strided_halves::<$step, $size, { 7 * $step + $size }>(
+                    floats, start0, start1, quad,
+                ));
+            }
+        };
+    }
+    arm!(1, 1);
+    arm!(2, 2);
+    arm!(3, 3);
+    arm!(4, 4);
+    arm!(6, 3);
+    arm!(7, 3);
+    arm!(8, 3);
+    arm!(8, 2);
+    arm!(7, 1);
+    arm!(3, 2);
+    arm!(4, 3);
+    arm!(5, 3);
+    None
+}
+
+/// Fills 16 sequential lanes at `start`, `false` when the stride cannot hold the span.
+fn fill_sequential_lanes(
+    step: usize,
+    size: usize,
+    floats: &[[u8; 4]],
+    start: usize,
+    quad: &mut [Lane16; 4],
+) -> bool {
+    if let Some(ok) = fill_strided_const(step, size, floats, start, start + 8 * step, quad) {
+        return ok;
+    }
+    if floats.get(start..start + (15 * step + size)).is_none() {
+        return false;
+    }
+    let bases = core::array::from_fn(|lane| start + lane * step);
+    fill_lane_quads(size, floats, &bases, quad);
+    fill_quad_defaults(size, quad);
+    true
 }
 
 /// Reads 1-4 contiguous `f32` components per lane from a 4-byte-aligned buffer. Returns
@@ -873,18 +644,10 @@ pub(super) fn write_float_lanes_contiguous(
     bases: &[usize; 16],
     inputs: &mut [Lane16; MAX_ATTRIB_SLOTS],
 ) -> bool {
-    if attrib.offset & 3 != 0 || attrib.stride & 3 != 0 {
-        return false;
-    }
-    let Some(quad) = input_quad_mut(inputs, attrib.slot) else {
+    let Some(quad) = aligned_quad(attrib, inputs) else {
         return false;
     };
-    let size = match attrib.size {
-        0 | 1 => 1,
-        2 => 2,
-        3 => 3,
-        _ => 4,
-    };
+    let size = attrib_size(attrib.size);
     let (floats, _) = data.as_chunks::<4>();
     let first = bases[0];
     if first & 3 != 0 {
@@ -895,22 +658,13 @@ pub(super) fn write_float_lanes_contiguous(
         if base & 3 != 0 {
             return false;
         }
-        let at_end = (base >> 2) + size;
-        if at_end > end {
-            end = at_end;
-        }
+        end = end.max((base >> 2) + size);
     }
     if end > floats.len() {
         return false;
     }
     // One shared instance element splats all 16 lanes from a single read.
-    let mut uniform = bases[1] == first;
-    if uniform {
-        for &base in &bases[2..] {
-            uniform &= base == first;
-        }
-    }
-    if uniform {
+    if bases.iter().all(|&base| base == first) {
         write_uniform_lane(floats, first >> 2, size, quad);
         return true;
     }
@@ -919,79 +673,19 @@ pub(super) fn write_float_lanes_contiguous(
         .stride
         .checked_mul(15)
         .and_then(|delta| first.checked_add(delta));
-    if step >= size && sequential_end == Some(bases[15]) {
-        let mut is_sequential = true;
-        for (lane, &base) in bases.iter().enumerate().take(15).skip(1) {
-            is_sequential &= base == first + lane * attrib.stride;
-        }
-        if is_sequential {
-            let start = first >> 2;
-            macro_rules! try_const {
-                ($step:literal, $size:literal) => {
-                    if step == $step && size == $size {
-                        return fill_sequential_const::<$step, $size, { 15 * $step + $size }>(
-                            floats, start, quad,
-                        );
-                    }
-                };
-            }
-            try_const!(1, 1);
-            try_const!(2, 2);
-            try_const!(3, 3);
-            try_const!(4, 4);
-            try_const!(6, 3);
-            try_const!(7, 3);
-            try_const!(8, 3);
-            try_const!(8, 2);
-            try_const!(7, 1);
-            try_const!(3, 2);
-            try_const!(4, 3);
-            try_const!(5, 3);
-            let span_len = 15 * step + size;
-            if floats.get(start..start + span_len).is_none() {
-                return false;
-            }
-            let word_bases = core::array::from_fn(|lane| start + lane * step);
-            match size {
-                1 => {
-                    fill_lane_quads_1(floats, &word_bases, quad);
-                    quad[1] = Lane16::splat_f32(0.0);
-                    quad[2] = Lane16::splat_f32(0.0);
-                    quad[3] = Lane16::splat_f32(1.0);
-                }
-                2 => {
-                    fill_lane_quads_2(floats, &word_bases, quad);
-                    quad[2] = Lane16::splat_f32(0.0);
-                    quad[3] = Lane16::splat_f32(1.0);
-                }
-                3 => {
-                    fill_lane_quads_3(floats, &word_bases, quad);
-                    quad[3] = Lane16::splat_f32(1.0);
-                }
-                _ => fill_lane_quads_4(floats, &word_bases, quad),
-            }
-            return true;
-        }
+    let sequential = step >= size
+        && sequential_end == Some(bases[15])
+        && bases
+            .iter()
+            .enumerate()
+            .skip(1)
+            .all(|(lane, &base)| base == first + lane * attrib.stride);
+    if sequential {
+        return fill_sequential_lanes(step, size, floats, first >> 2, quad);
     }
     let word_bases = core::array::from_fn(|lane| bases[lane] >> 2);
-    match size {
-        1 => {
-            fill_lane_quads_1(floats, &word_bases, quad);
-            quad[1] = Lane16::splat_f32(0.0);
-            quad[2] = Lane16::splat_f32(0.0);
-            quad[3] = Lane16::splat_f32(1.0);
-        }
-        2 => {
-            fill_lane_quads_2(floats, &word_bases, quad);
-            quad[2] = Lane16::splat_f32(0.0);
-            quad[3] = Lane16::splat_f32(1.0);
-        }
-        3 => {
-            fill_lane_quads_3(floats, &word_bases, quad);
-            quad[3] = Lane16::splat_f32(1.0);
-        }
-        _ => fill_lane_quads_4(floats, &word_bases, quad),
-    }
+    fill_lane_quads(size, floats, &word_bases, quad);
+    fill_quad_defaults(size, quad);
     true
 }
 
@@ -1003,44 +697,28 @@ pub(super) fn write_float_lanes_sequential(
     first_index: u32,
     inputs: &mut [Lane16; MAX_ATTRIB_SLOTS],
 ) -> bool {
-    if attrib.offset & 3 != 0 || attrib.stride & 3 != 0 {
-        return false;
-    }
-    let Some(quad) = input_quad_mut(inputs, attrib.slot) else {
+    let Some(quad) = aligned_quad(attrib, inputs) else {
         return false;
     };
-    let size = match attrib.size {
-        0 | 1 => 1,
-        2 => 2,
-        3 => 3,
-        _ => 4,
-    };
+    let size = attrib_size(attrib.size);
     let Some(last_index) = first_index.checked_add(15) else {
         return false;
     };
-    let stride = attrib.stride;
-    let Some(first_base) = (first_index as usize)
-        .checked_mul(stride)
-        .and_then(|value| value.checked_add(attrib.offset))
-    else {
-        return false;
-    };
-    let Some(last_base) = (last_index as usize)
-        .checked_mul(stride)
-        .and_then(|value| value.checked_add(attrib.offset))
-    else {
+    let (Some(first_base), Some(last_base)) = (
+        lane_base(attrib, first_index),
+        lane_base(attrib, last_index),
+    ) else {
         return false;
     };
     if first_base & 3 != 0 {
         return false;
     }
     let (floats, _) = data.as_chunks::<4>();
-    let end = (last_base >> 2) + size;
-    if end > floats.len() {
+    if (last_base >> 2) + size > floats.len() {
         return false;
     }
     let start = first_base >> 2;
-    let step = stride >> 2;
+    let step = attrib.stride >> 2;
     if step == 0 {
         write_uniform_lane(floats, start, size, quad);
         return true;
@@ -1048,51 +726,7 @@ pub(super) fn write_float_lanes_sequential(
     if step < size {
         return false;
     }
-    macro_rules! try_const {
-        ($step:literal, $size:literal) => {
-            if step == $step && size == $size {
-                return fill_sequential_const::<$step, $size, { 15 * $step + $size }>(
-                    floats, start, quad,
-                );
-            }
-        };
-    }
-    try_const!(1, 1);
-    try_const!(2, 2);
-    try_const!(3, 3);
-    try_const!(4, 4);
-    try_const!(6, 3);
-    try_const!(7, 3);
-    try_const!(8, 3);
-    try_const!(8, 2);
-    try_const!(7, 1);
-    try_const!(3, 2);
-    try_const!(4, 3);
-    try_const!(5, 3);
-    let span_len = 15 * step + size;
-    if floats.get(start..start + span_len).is_none() {
-        return false;
-    }
-    let bases = core::array::from_fn(|lane| start + lane * step);
-    match size {
-        1 => {
-            fill_lane_quads_1(floats, &bases, quad);
-            quad[1] = Lane16::splat_f32(0.0);
-            quad[2] = Lane16::splat_f32(0.0);
-            quad[3] = Lane16::splat_f32(1.0);
-        }
-        2 => {
-            fill_lane_quads_2(floats, &bases, quad);
-            quad[2] = Lane16::splat_f32(0.0);
-            quad[3] = Lane16::splat_f32(1.0);
-        }
-        3 => {
-            fill_lane_quads_3(floats, &bases, quad);
-            quad[3] = Lane16::splat_f32(1.0);
-        }
-        _ => fill_lane_quads_4(floats, &bases, quad),
-    }
-    true
+    fill_sequential_lanes(step, size, floats, start, quad)
 }
 
 /// Fast path for two contiguous 8-lane runs, validating only the run endpoints.
@@ -1104,38 +738,23 @@ pub(super) fn write_float_lanes_halves(
     second_index: u32,
     inputs: &mut [Lane16; MAX_ATTRIB_SLOTS],
 ) -> bool {
-    if attrib.offset & 3 != 0 || attrib.stride & 3 != 0 {
-        return false;
-    }
-    let Some(quad) = input_quad_mut(inputs, attrib.slot) else {
+    let Some(quad) = aligned_quad(attrib, inputs) else {
         return false;
     };
-    let size = match attrib.size {
-        0 | 1 => 1,
-        2 => 2,
-        3 => 3,
-        _ => 4,
-    };
+    let size = attrib_size(attrib.size);
     if first_index.checked_add(7).is_none() || second_index.checked_add(7).is_none() {
         return false;
     }
-    let stride = attrib.stride;
-    let Some(first_base) = (first_index as usize)
-        .checked_mul(stride)
-        .and_then(|value| value.checked_add(attrib.offset))
-    else {
-        return false;
-    };
-    let Some(second_base) = (second_index as usize)
-        .checked_mul(stride)
-        .and_then(|value| value.checked_add(attrib.offset))
-    else {
+    let (Some(first_base), Some(second_base)) = (
+        lane_base(attrib, first_index),
+        lane_base(attrib, second_index),
+    ) else {
         return false;
     };
     if first_base & 3 != 0 || second_base & 3 != 0 {
         return false;
     }
-    let step = stride >> 2;
+    let step = attrib.stride >> 2;
     if step < size {
         return false;
     }
@@ -1148,37 +767,13 @@ pub(super) fn write_float_lanes_halves(
     else {
         return false;
     };
-    let Some(end0) = start0.checked_add(span) else {
-        return false;
-    };
-    let Some(end1) = start1.checked_add(span) else {
+    let (Some(end0), Some(end1)) = (start0.checked_add(span), start1.checked_add(span)) else {
         return false;
     };
     if end0 > floats.len() || end1 > floats.len() {
         return false;
     }
-    macro_rules! try_const {
-        ($step:literal, $size:literal) => {
-            if step == $step && size == $size {
-                return fill_sequential_halves_const::<$step, $size, { 7 * $step + $size }>(
-                    floats, start0, start1, quad,
-                );
-            }
-        };
-    }
-    try_const!(1, 1);
-    try_const!(2, 2);
-    try_const!(3, 3);
-    try_const!(4, 4);
-    try_const!(6, 3);
-    try_const!(7, 3);
-    try_const!(8, 3);
-    try_const!(8, 2);
-    try_const!(7, 1);
-    try_const!(3, 2);
-    try_const!(4, 3);
-    try_const!(5, 3);
-    false
+    fill_strided_const(step, size, floats, start0, start1, quad).unwrap_or(false)
 }
 
 /// Writes per-lane float components, selecting the component count once per attribute.
@@ -1213,83 +808,25 @@ pub(super) fn write_float_lanes_slow(
     let Some(quad) = input_quad_mut(inputs, attrib.slot) else {
         return;
     };
-    let read = |base: usize, comp: usize| read_float_component(data, base, comp);
-    match attrib.size {
-        1 => {
-            quad[1] = Lane16::splat_f32(0.0);
-            quad[2] = Lane16::splat_f32(0.0);
-            quad[3] = Lane16::splat_f32(1.0);
-            let mut q = 0;
-            while q < 4 {
-                let l = q * 4;
-                let (Some(&b0), Some(&b1), Some(&b2), Some(&b3)) = (
-                    bases.get(l),
-                    bases.get(l + 1),
-                    bases.get(l + 2),
-                    bases.get(l + 3),
-                ) else {
-                    break;
-                };
-                quad[0].0[q] = Lane4::from_f32s(read(b0, 0), read(b1, 0), read(b2, 0), read(b3, 0));
-                q += 1;
+    let size = attrib_size(attrib.size);
+    fill_quad_defaults(size, quad);
+    for q in 0..4 {
+        let lane = q * 4;
+        let (Some(&b0), Some(&b1), Some(&b2), Some(&b3)) = (
+            bases.get(lane),
+            bases.get(lane + 1),
+            bases.get(lane + 2),
+            bases.get(lane + 3),
+        ) else {
+            break;
+        };
+        let lane_bases = [b0, b1, b2, b3];
+        for (comp, slot) in quad.iter_mut().take(size).enumerate() {
+            let mut values = [0.0f32; 4];
+            for (value, &base) in values.iter_mut().zip(&lane_bases) {
+                *value = read_float_component(data, base, comp);
             }
-        }
-        2 => {
-            quad[2] = Lane16::splat_f32(0.0);
-            quad[3] = Lane16::splat_f32(1.0);
-            let mut q = 0;
-            while q < 4 {
-                let l = q * 4;
-                let (Some(&b0), Some(&b1), Some(&b2), Some(&b3)) = (
-                    bases.get(l),
-                    bases.get(l + 1),
-                    bases.get(l + 2),
-                    bases.get(l + 3),
-                ) else {
-                    break;
-                };
-                quad[0].0[q] = Lane4::from_f32s(read(b0, 0), read(b1, 0), read(b2, 0), read(b3, 0));
-                quad[1].0[q] = Lane4::from_f32s(read(b0, 1), read(b1, 1), read(b2, 1), read(b3, 1));
-                q += 1;
-            }
-        }
-        3 => {
-            quad[3] = Lane16::splat_f32(1.0);
-            let mut q = 0;
-            while q < 4 {
-                let l = q * 4;
-                let (Some(&b0), Some(&b1), Some(&b2), Some(&b3)) = (
-                    bases.get(l),
-                    bases.get(l + 1),
-                    bases.get(l + 2),
-                    bases.get(l + 3),
-                ) else {
-                    break;
-                };
-                quad[0].0[q] = Lane4::from_f32s(read(b0, 0), read(b1, 0), read(b2, 0), read(b3, 0));
-                quad[1].0[q] = Lane4::from_f32s(read(b0, 1), read(b1, 1), read(b2, 1), read(b3, 1));
-                quad[2].0[q] = Lane4::from_f32s(read(b0, 2), read(b1, 2), read(b2, 2), read(b3, 2));
-                q += 1;
-            }
-        }
-        _ => {
-            let mut q = 0;
-            while q < 4 {
-                let l = q * 4;
-                let (Some(&b0), Some(&b1), Some(&b2), Some(&b3)) = (
-                    bases.get(l),
-                    bases.get(l + 1),
-                    bases.get(l + 2),
-                    bases.get(l + 3),
-                ) else {
-                    break;
-                };
-                quad[0].0[q] = Lane4::from_f32s(read(b0, 0), read(b1, 0), read(b2, 0), read(b3, 0));
-                quad[1].0[q] = Lane4::from_f32s(read(b0, 1), read(b1, 1), read(b2, 1), read(b3, 1));
-                quad[2].0[q] = Lane4::from_f32s(read(b0, 2), read(b1, 2), read(b2, 2), read(b3, 2));
-                quad[3].0[q] = Lane4::from_f32s(read(b0, 3), read(b1, 3), read(b2, 3), read(b3, 3));
-                q += 1;
-            }
+            slot.0[q] = Lane4::from_f32s(values[0], values[1], values[2], values[3]);
         }
     }
 }
@@ -1320,23 +857,13 @@ pub(super) enum InstanceLanes {
 /// Classifies `instances` once so every per-instance attribute reuses the split.
 pub(super) fn classify_instance_lanes(instances: &[u32; 16]) -> InstanceLanes {
     let first = instances[0];
-    let mut same = true;
-    for &instance in &instances[1..] {
-        same &= instance == first;
-    }
-    if same {
+    if instances.iter().all(|&instance| instance == first) {
         return InstanceLanes::Same(first);
     }
     let second = instances[8];
-    let mut left_same = true;
-    for &instance in &instances[1..8] {
-        left_same &= instance == first;
-    }
-    let mut right_same = true;
-    for &instance in &instances[9..] {
-        right_same &= instance == second;
-    }
-    if left_same && right_same {
+    let left = instances[..8].iter().all(|&instance| instance == first);
+    let right = instances[8..].iter().all(|&instance| instance == second);
+    if left && right {
         InstanceLanes::Halves(first, second)
     } else {
         InstanceLanes::Mixed
@@ -1362,10 +889,13 @@ impl LaneRuns {
     /// Classifies `indices`; every test is branchless so a mixed batch costs no mispredict.
     pub(super) fn classify(indices: &[u32; 16]) -> Self {
         let first_index = indices[0];
-        let mut sequential = true;
-        for (lane, &index) in indices.iter().enumerate().skip(1) {
-            sequential &= index == first_index.wrapping_add(lane as u32);
-        }
+        let sequential = indices
+            .iter()
+            .enumerate()
+            .skip(1)
+            .fold(true, |runs, (lane, &index)| {
+                runs & (index == first_index.wrapping_add(lane as u32))
+            });
         if sequential {
             return Self {
                 sequential,
@@ -1373,18 +903,39 @@ impl LaneRuns {
             };
         }
         let second_index = indices[8];
-        let mut left = true;
-        for (lane, &index) in indices.iter().enumerate().take(8).skip(1) {
-            left &= index == first_index.wrapping_add(lane as u32);
-        }
-        let mut right = true;
-        for (lane, &index) in indices.iter().enumerate().skip(9) {
-            right &= index == second_index.wrapping_add((lane - 8) as u32);
-        }
+        let left = indices[..8]
+            .iter()
+            .enumerate()
+            .skip(1)
+            .fold(true, |runs, (lane, &index)| {
+                runs & (index == first_index.wrapping_add(lane as u32))
+            });
+        let right = indices[8..]
+            .iter()
+            .enumerate()
+            .skip(1)
+            .fold(true, |runs, (lane, &index)| {
+                runs & (index == second_index.wrapping_add(lane as u32))
+            });
         Self {
             sequential,
             halves: left && right,
         }
+    }
+}
+
+/// Splats two 8-lane instance halves into the four quads.
+#[inline(always)]
+fn write_instance_halves(quad: &mut [Lane16; 4], a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)) {
+    let left = [a.0, a.1, a.2, a.3];
+    let right = [b.0, b.1, b.2, b.3];
+    for (slot, (x, y)) in quad.iter_mut().zip(left.iter().zip(right.iter())) {
+        *slot = Lane16([
+            Lane4::splat_f32(*x),
+            Lane4::splat_f32(*x),
+            Lane4::splat_f32(*y),
+            Lane4::splat_f32(*y),
+        ]);
     }
 }
 
@@ -1400,30 +951,7 @@ pub(super) fn fetch_float_instance_halves_slow(
     let a = read_float_element(attrib, data, base_a);
     let b = read_float_element(attrib, data, base_b);
     if let Some(quad) = input_quad_mut(inputs, attrib.slot) {
-        quad[0] = Lane16([
-            Lane4::splat_f32(a.0),
-            Lane4::splat_f32(a.0),
-            Lane4::splat_f32(b.0),
-            Lane4::splat_f32(b.0),
-        ]);
-        quad[1] = Lane16([
-            Lane4::splat_f32(a.1),
-            Lane4::splat_f32(a.1),
-            Lane4::splat_f32(b.1),
-            Lane4::splat_f32(b.1),
-        ]);
-        quad[2] = Lane16([
-            Lane4::splat_f32(a.2),
-            Lane4::splat_f32(a.2),
-            Lane4::splat_f32(b.2),
-            Lane4::splat_f32(b.2),
-        ]);
-        quad[3] = Lane16([
-            Lane4::splat_f32(a.3),
-            Lane4::splat_f32(a.3),
-            Lane4::splat_f32(b.3),
-            Lane4::splat_f32(b.3),
-        ]);
+        write_instance_halves(quad, a, b);
     }
 }
 
@@ -1444,30 +972,7 @@ pub(super) fn fetch_float_instance_halves(
         let b = read_float_element_aligned(attrib, floats, base_b);
         if let (Some(a), Some(b)) = (a, b) {
             if let Some(quad) = input_quad_mut(inputs, attrib.slot) {
-                quad[0] = Lane16([
-                    Lane4::splat_f32(a.0),
-                    Lane4::splat_f32(a.0),
-                    Lane4::splat_f32(b.0),
-                    Lane4::splat_f32(b.0),
-                ]);
-                quad[1] = Lane16([
-                    Lane4::splat_f32(a.1),
-                    Lane4::splat_f32(a.1),
-                    Lane4::splat_f32(b.1),
-                    Lane4::splat_f32(b.1),
-                ]);
-                quad[2] = Lane16([
-                    Lane4::splat_f32(a.2),
-                    Lane4::splat_f32(a.2),
-                    Lane4::splat_f32(b.2),
-                    Lane4::splat_f32(b.2),
-                ]);
-                quad[3] = Lane16([
-                    Lane4::splat_f32(a.3),
-                    Lane4::splat_f32(a.3),
-                    Lane4::splat_f32(b.3),
-                    Lane4::splat_f32(b.3),
-                ]);
+                write_instance_halves(quad, a, b);
             }
             return;
         }
@@ -1570,28 +1075,23 @@ pub(super) fn fetch_generic_instance(
     let Some(&first) = instances.first() else {
         return;
     };
-    if instances.iter().all(|&instance| instance == first) {
-        let base = instance_base(attrib, first);
-        let mut values = [0.0f32; 4];
-        for (comp, value) in values.iter_mut().enumerate() {
-            read_generic_component_into(attrib, data, base, comp, value);
-        }
-        if let Some(quad) = input_quad_mut(inputs, attrib.slot) {
-            quad[0] = Lane16::splat_f32(values[0]);
-            quad[1] = Lane16::splat_f32(values[1]);
-            quad[2] = Lane16::splat_f32(values[2]);
-            quad[3] = Lane16::splat_f32(values[3]);
-        }
-        return;
-    }
     let Some(quad) = input_quad_mut(inputs, attrib.slot) else {
         return;
     };
-    let mut values = [0.0f32; 16];
+    // One shared instance reads each component once and splats it into all 16 lanes.
+    let shared = instances.iter().all(|&instance| instance == first);
+    let first_base = instance_base(attrib, first);
     for (comp, slot) in quad.iter_mut().enumerate() {
-        for (lane, value) in values.iter_mut().enumerate() {
-            let base = instance_base(attrib, instances[lane]);
-            read_generic_component_into(attrib, data, base, comp, value);
+        let mut values = [0.0f32; 16];
+        if shared {
+            read_generic_component_into(attrib, data, first_base, comp, &mut values[0]);
+            let value = values[0];
+            values.fill(value);
+        } else {
+            for (lane, value) in values.iter_mut().enumerate() {
+                let base = instance_base(attrib, instances[lane]);
+                read_generic_component_into(attrib, data, base, comp, value);
+            }
         }
         *slot = Lane16::from_array(values);
     }
