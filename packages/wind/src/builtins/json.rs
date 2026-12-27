@@ -295,6 +295,7 @@ fn internalize(
 }
 
 /// Same as `internalize`, for a value the caller already read from the holder.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn internalize_known(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -347,6 +348,7 @@ fn internalize_value(
 }
 
 /// Walks `value`'s children through the reviver, then calls the reviver on `value`.
+#[allow(clippy::too_many_arguments)]
 fn internalize_read(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -425,6 +427,7 @@ fn walk_children_generic(
 
 /// Calls the reviver on `value` with the `this` and arguments JSON.parse specifies.
 #[optimize(size)]
+#[allow(clippy::too_many_arguments)]
 fn call_reviver(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

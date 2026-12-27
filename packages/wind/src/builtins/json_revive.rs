@@ -54,6 +54,7 @@ fn is_walkable_plain(header: &ObjHeader) -> bool {
         && header.elements.is_none()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_plain_object(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
