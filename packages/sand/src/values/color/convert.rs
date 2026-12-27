@@ -49,41 +49,32 @@ use self::mats::*;
 fn mat3(m: &M, v: [f32; 3]) -> [f32; 3] {
     m.map(|r| r[0] * v[0] + r[1] * v[1] + r[2] * v[2])
 }
+// Transfer curves: each field keeps the exact op order and threshold sense of its
+// per-space formula so results stay bit-identical (incl: the linear branch takes a <= cut).
+#[rustfmt::skip]
+mod curves {
+    pub struct Lin { pub shift: f32, pub unshift: f32, pub div: f32, pub exp: f32, pub cut: f32, pub lin: f32, pub incl: bool }
+    pub struct Gam { pub scale: f32, pub offset: f32, pub exp: f32, pub cut: f32, pub lin: f32, pub incl: bool }
+    pub const SRGB_LIN: Lin = Lin { shift: 0.055, unshift: 0.0, div: 1.055, exp: 2.4, cut: 0.04045, lin: 12.92, incl: false };
+    pub const PROPHOTO_LIN: Lin = Lin { shift: 0.0, unshift: 0.0, div: 1.0, exp: 1.8, cut: 16.0 / 512.0, lin: 16.0, incl: true };
+    pub const REC_LIN: Lin = Lin { shift: 1.09929682680944, unshift: -1.0, div: 1.09929682680944, exp: 1.0 / 0.45, cut: 0.018053968510807 * 4.5, lin: 4.5, incl: false };
+    pub const SRGB_GAM: Gam = Gam { scale: 1.055, offset: -0.055, exp: 1.0 / 2.4, cut: 0.0031308, lin: 12.92, incl: false };
+    pub const PROPHOTO_GAM: Gam = Gam { scale: 1.0, offset: 0.0, exp: 1.0 / 1.8, cut: 1.0 / 512.0, lin: 16.0, incl: true };
+    pub const REC_GAM: Gam = Gam { scale: 1.09929682680944, offset: -(1.09929682680944 - 1.0), exp: 0.45, cut: 0.018053968510807, lin: 4.5, incl: false };
+}
+use self::curves::*;
 #[inline(never)]
-fn srgb_gamma(v: f32) -> f32 {
+fn lin(t: &Lin, v: f32) -> f32 {
     let a = v.abs();
-    let hi = v.signum() * (1.055 * a.powf(1.0 / 2.4) - 0.055);
-    pick(a > 0.0031308, hi, 12.92 * v)
+    let hi = v.signum() * (((a + t.shift) + t.unshift) / t.div).powf(t.exp);
+    pick(a < t.cut || (t.incl && a == t.cut), v / t.lin, hi)
 }
 #[inline(never)]
-fn srgb_linear(v: f32) -> f32 {
+fn gam(t: &Gam, v: f32) -> f32 {
     let a = v.abs();
-    let hi = v.signum() * ((a + 0.055) / 1.055).powf(2.4);
-    pick(a < 0.04045, v / 12.92, hi)
-}
-#[inline(never)]
-fn prophoto_linear(v: f32) -> f32 {
-    let a = v.abs();
-    pick(a <= 16.0 / 512.0, v / 16.0, v.signum() * a.powf(1.8))
-}
-#[inline(never)]
-fn prophoto_gamma(v: f32) -> f32 {
-    let a = v.abs();
-    pick(a >= 1.0 / 512.0, v.signum() * a.powf(1.0 / 1.8), 16.0 * v)
-}
-#[inline(never)]
-fn rec_linear(v: f32) -> f32 {
-    const A: f32 = 1.09929682680944;
-    let a = v.abs();
-    let hi = v.signum() * ((a + A - 1.0) / A).powf(1.0 / 0.45);
-    pick(a < 0.018053968510807 * 4.5, v / 4.5, hi)
-}
-#[inline(never)]
-fn rec_gamma(v: f32) -> f32 {
-    const A: f32 = 1.09929682680944;
-    let a = v.abs();
-    let hi = v.signum() * (A * a.powf(0.45) - (A - 1.0));
-    pick(a > 0.018053968510807, hi, 4.5 * v)
+    let hi = v.signum() * (t.scale * a.powf(t.exp) + t.offset);
+    let high = if t.incl { a >= t.cut } else { a > t.cut };
+    pick(high, hi, t.lin * v)
 }
 #[inline(never)]
 fn rgb_to_hue_min_max(r: f32, g: f32, b: f32) -> (f32, f32, f32) {
@@ -193,51 +184,46 @@ fn oklab_from_xyz(from: &[f32; 3]) -> [f32; 3] {
     mat3(&LMS_TO_OKLAB, mat3(&XYZ_TO_LMS, *from).map(f32::cbrt))
 }
 #[inline(never)]
-fn to_xyz(space: ColorSpace, c: [f32; 3]) -> ([f32; 3], bool) {
+fn to_xyz(space: ColorSpace, c: [f32; 3]) -> [f32; 3] {
     match space {
-        ColorSpace::Srgb => (mat3(&SRGB_TO_XYZ, c.map(srgb_linear)), false),
-        ColorSpace::Hsl => (mat3(&SRGB_TO_XYZ, hsl_to_rgb(&c).map(srgb_linear)), false),
-        ColorSpace::Hwb => (mat3(&SRGB_TO_XYZ, hwb_to_rgb(&c).map(srgb_linear)), false),
-        ColorSpace::SrgbLinear => (mat3(&SRGB_TO_XYZ, c), false),
-        ColorSpace::DisplayP3 => (mat3(&P3_TO_XYZ, c.map(srgb_linear)), false),
-        ColorSpace::DisplayP3Linear => (mat3(&P3_TO_XYZ, c), false),
+        ColorSpace::Srgb => mat3(&SRGB_TO_XYZ, c.map(|v| lin(&SRGB_LIN, v))),
+        ColorSpace::Hsl => mat3(&SRGB_TO_XYZ, hsl_to_rgb(&c).map(|v| lin(&SRGB_LIN, v))),
+        ColorSpace::Hwb => mat3(&SRGB_TO_XYZ, hwb_to_rgb(&c).map(|v| lin(&SRGB_LIN, v))),
+        ColorSpace::SrgbLinear => mat3(&SRGB_TO_XYZ, c),
+        ColorSpace::DisplayP3 => mat3(&P3_TO_XYZ, c.map(|v| lin(&SRGB_LIN, v))),
+        ColorSpace::DisplayP3Linear => mat3(&P3_TO_XYZ, c),
         ColorSpace::A98Rgb => {
             let v = c.map(|v| v.signum() * v.abs().powf(2.19921875));
-            (mat3(&A98_TO_XYZ, v), false)
+            mat3(&A98_TO_XYZ, v)
         }
-        ColorSpace::ProphotoRgb => (mat3(&PROPHOTO_TO_XYZ, c.map(prophoto_linear)), true),
-        ColorSpace::Rec2020 => (mat3(&REC2020_TO_XYZ, c.map(rec_linear)), false),
-        ColorSpace::XyzD50 => (c, true),
-        ColorSpace::XyzD65 => (c, false),
-        ColorSpace::Lab => (lab_to_xyz(&c), true),
-        ColorSpace::Lch => (lab_to_xyz(&polar_to_orth(&c)), true),
-        ColorSpace::Oklab => (oklab_to_xyz(&c), false),
-        ColorSpace::Oklch => (oklab_to_xyz(&polar_to_orth(&c)), false),
+        ColorSpace::ProphotoRgb => mat3(&PROPHOTO_TO_XYZ, c.map(|v| lin(&PROPHOTO_LIN, v))),
+        ColorSpace::Rec2020 => mat3(&REC2020_TO_XYZ, c.map(|v| lin(&REC_LIN, v))),
+        ColorSpace::XyzD50 | ColorSpace::XyzD65 => c,
+        ColorSpace::Lab => lab_to_xyz(&c),
+        ColorSpace::Lch => lab_to_xyz(&polar_to_orth(&c)),
+        ColorSpace::Oklab => oklab_to_xyz(&c),
+        ColorSpace::Oklch => oklab_to_xyz(&polar_to_orth(&c)),
     }
 }
 #[inline(never)]
 fn from_xyz(space: ColorSpace, xyz: [f32; 3], source_d50: bool) -> [f32; 3] {
-    let target_d50 = matches!(
-        space,
-        ColorSpace::Lab | ColorSpace::Lch | ColorSpace::ProphotoRgb | ColorSpace::XyzD50
-    );
-    let xyz = match (source_d50, target_d50) {
+    let xyz = match (source_d50, space.is_d50()) {
         (true, false) => mat3(&D50_TO_D65, xyz),
         (false, true) => mat3(&D65_TO_D50, xyz),
         _ => xyz,
     };
     match space {
-        ColorSpace::Srgb => mat3(&XYZ_TO_SRGB, xyz).map(srgb_gamma),
+        ColorSpace::Srgb => mat3(&XYZ_TO_SRGB, xyz).map(|v| gam(&SRGB_GAM, v)),
         ColorSpace::SrgbLinear => mat3(&XYZ_TO_SRGB, xyz),
-        ColorSpace::Hsl => rgb_to_hsl(&mat3(&XYZ_TO_SRGB, xyz).map(srgb_gamma)),
-        ColorSpace::Hwb => rgb_to_hwb(&mat3(&XYZ_TO_SRGB, xyz).map(srgb_gamma)),
-        ColorSpace::DisplayP3 => mat3(&P3_FROM_XYZ, xyz).map(srgb_gamma),
+        ColorSpace::Hsl => rgb_to_hsl(&mat3(&XYZ_TO_SRGB, xyz).map(|v| gam(&SRGB_GAM, v))),
+        ColorSpace::Hwb => rgb_to_hwb(&mat3(&XYZ_TO_SRGB, xyz).map(|v| gam(&SRGB_GAM, v))),
+        ColorSpace::DisplayP3 => mat3(&P3_FROM_XYZ, xyz).map(|v| gam(&SRGB_GAM, v)),
         ColorSpace::DisplayP3Linear => mat3(&P3_FROM_XYZ, xyz),
         ColorSpace::A98Rgb => {
             mat3(&A98_FROM_XYZ, xyz).map(|v| v.signum() * v.abs().powf(0.4547069271758437))
         }
-        ColorSpace::ProphotoRgb => mat3(&PROPHOTO_FROM_XYZ, xyz).map(prophoto_gamma),
-        ColorSpace::Rec2020 => mat3(&REC2020_FROM_XYZ, xyz).map(rec_gamma),
+        ColorSpace::ProphotoRgb => mat3(&PROPHOTO_FROM_XYZ, xyz).map(|v| gam(&PROPHOTO_GAM, v)),
+        ColorSpace::Rec2020 => mat3(&REC2020_FROM_XYZ, xyz).map(|v| gam(&REC_GAM, v)),
         ColorSpace::XyzD50 | ColorSpace::XyzD65 => xyz,
         ColorSpace::Lab => lab_from_xyz(&xyz),
         ColorSpace::Lch => orth_to_polar(&lab_from_xyz(&xyz), 0.001),
@@ -260,10 +246,7 @@ pub(crate) fn convert(color: Color, space: ColorSpace) -> Color {
         (ColorSpace::Lch, ColorSpace::Lab) | (ColorSpace::Oklch, ColorSpace::Oklab) => {
             polar_to_orth(&comps)
         }
-        _ => {
-            let (xyz, d50) = to_xyz(color.space, comps);
-            from_xyz(space, xyz, d50)
-        }
+        _ => from_xyz(space, to_xyz(color.space, comps), color.space.is_d50()),
     };
     let opt = |v: f32| (!v.is_nan()).then_some(v);
     let alpha = (color.flags & ALPHA_NONE == 0).then_some(color.alpha);

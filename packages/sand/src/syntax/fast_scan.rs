@@ -134,7 +134,7 @@ fn escape_end(bytes: &[u8], i: usize, hi: usize) -> usize {
     j.min(hi)
 }
 
-fn starts_ident(bytes: &[u8], i: usize, hi: usize) -> bool {
+pub(crate) fn starts_ident(bytes: &[u8], i: usize, hi: usize) -> bool {
     if i >= hi {
         return false;
     }
@@ -145,7 +145,7 @@ fn starts_ident(bytes: &[u8], i: usize, hi: usize) -> bool {
     }
 }
 
-fn scan_ident(bytes: &[u8], mut i: usize, hi: usize) -> usize {
+pub(crate) fn scan_ident(bytes: &[u8], mut i: usize, hi: usize) -> usize {
     while i < hi {
         let Some(&b) = bytes.get(i) else {
             break;
@@ -167,7 +167,7 @@ fn at_rule(name: Span, prelude: Span, block: Option<Span>, nested: Vec<FastRule>
 }
 
 #[inline(never)]
-fn skip_opaque(bytes: &[u8], i: usize, hi: usize) -> Option<usize> {
+pub(crate) fn skip_opaque(bytes: &[u8], i: usize, hi: usize) -> Option<usize> {
     let &b = bytes.get(i)?;
     if b == b'\\' {
         return Some(escape_end(bytes, i, hi));
@@ -267,7 +267,7 @@ fn ident_is_url(bytes: &[u8], start: usize, open: usize) -> bool {
     crate::ascii::eq_ci(&super::tokenizer::unescape_css(raw), "url")
 }
 
-fn unquoted_url_end(bytes: &[u8], open: usize, hi: usize) -> Option<usize> {
+pub(crate) fn unquoted_url_end(bytes: &[u8], open: usize, hi: usize) -> Option<usize> {
     let start = ident_start_before(bytes, open, hi);
     if start >= open || !ident_is_url(bytes, start, open) {
         return None;
@@ -339,7 +339,7 @@ fn next_special(bytes: &[u8], i: usize, hi: usize) -> Option<(usize, u8)> {
 
 /// Finds the `{` or `;` that ends a prelude. `in_block` also stops at the `}` of the parent block.
 #[inline(never)]
-fn scan_statement(bytes: &[u8], mut i: usize, hi: usize, in_block: bool) -> (usize, u8) {
+pub(crate) fn scan_statement(bytes: &[u8], mut i: usize, hi: usize, in_block: bool) -> (usize, u8) {
     while let Some((pos, byte)) = next_special(bytes, i, hi) {
         let class = SPECIAL[byte as usize];
         if matches!(class, 1 | 3) || (in_block && class == 2) {
@@ -355,7 +355,7 @@ fn scan_statement(bytes: &[u8], mut i: usize, hi: usize, in_block: bool) -> (usi
 }
 
 #[inline(never)]
-fn scan_block_has_nested_brace(bytes: &[u8], mut i: usize, hi: usize) -> (usize, bool) {
+pub(crate) fn scan_block_has_nested_brace(bytes: &[u8], mut i: usize, hi: usize) -> (usize, bool) {
     let mut depth = 1u32;
     let mut has_inner = false;
     while let Some((pos, byte)) = next_special(bytes, i, hi) {
@@ -382,7 +382,7 @@ fn scan_block_has_nested_brace(bytes: &[u8], mut i: usize, hi: usize) -> (usize,
 }
 
 #[inline(never)]
-fn skip_trivia(bytes: &[u8], mut i: usize, hi: usize) -> usize {
+pub(crate) fn skip_trivia(bytes: &[u8], mut i: usize, hi: usize) -> usize {
     while i < hi {
         let Some(&b) = bytes.get(i) else {
             break;
@@ -406,7 +406,7 @@ fn skip_trivia(bytes: &[u8], mut i: usize, hi: usize) -> usize {
 }
 
 #[inline(never)]
-fn trim_span(bytes: &[u8], lo: usize, hi: usize) -> Span {
+pub(crate) fn trim_span(bytes: &[u8], lo: usize, hi: usize) -> Span {
     let slice = bytes.get(lo..hi).unwrap_or(&[]);
     let mut start = 0;
     while let Some(&b) = slice.get(start) {
@@ -426,6 +426,176 @@ fn trim_span(bytes: &[u8], lo: usize, hi: usize) -> Span {
         end -= 1;
     }
     Span::new((lo + start) as u32, (lo + end) as u32)
+}
+
+/// One declaration scanned from bytes without token allocation.
+pub(crate) struct DeclScan {
+    pub(crate) has_block: bool,
+    pub(crate) end: usize,
+    pub(crate) name_span: Span,
+    pub(crate) value_span: Option<Span>,
+    pub(crate) important: bool,
+    pub(crate) bad_bang: bool,
+}
+
+fn span_bounds(first: Option<usize>, last: Option<usize>, default: usize) -> Span {
+    match (first, last) {
+        (Some(first), Some(last)) => Span::new(first as u32, last as u32),
+        _ => Span::new(default as u32, default as u32),
+    }
+}
+
+fn is_decl_special(byte: u8) -> bool {
+    byte.is_ascii_whitespace()
+        || matches!(
+            byte,
+            b';' | b'{'
+                | b'}'
+                | b':'
+                | b'('
+                | b')'
+                | b'['
+                | b']'
+                | b'!'
+                | b'"'
+                | b'\''
+                | b'\\'
+                | b'/'
+        )
+}
+
+/// Scans one declaration at `start`, stopping at a top-level terminator.
+pub(crate) fn scan_declaration(
+    bytes: &[u8],
+    start: usize,
+    hi: usize,
+    detect_block: bool,
+) -> DeclScan {
+    let (mut paren, mut bracket, mut brace) = (0u32, 0u32, 0u32);
+    let mut colon: Option<usize> = None;
+    let mut has_block = false;
+    let (mut name_first, mut name_last) = (None, None);
+    let mut value_first: Option<usize> = None;
+    let mut last: Option<(usize, usize)> = None;
+    let mut second: Option<(usize, usize)> = None;
+    let mut third: Option<(usize, usize)> = None;
+    let mut first_bang: Option<usize> = None;
+    let mut i = start;
+    while i < hi {
+        let b = bytes.get(i).copied().unwrap_or(0);
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i = skip_opaque(bytes, i, hi).unwrap_or(hi);
+            continue;
+        }
+        let flat = paren == 0 && bracket == 0 && brace == 0;
+        if flat && (b == b';' || b == b'}') {
+            break;
+        }
+        if flat && detect_block && b == b'{' {
+            has_block = true;
+            break;
+        }
+        if b == b':' && flat && colon.is_none() {
+            colon = Some(i);
+            i += 1;
+            continue;
+        }
+        let unit_start = i;
+        let unit_end;
+        match b {
+            b'(' => {
+                if let Some(end) = unquoted_url_end(bytes, i, hi) {
+                    unit_end = end;
+                } else {
+                    paren = paren.saturating_add(1);
+                    unit_end = i + 1;
+                }
+            }
+            b')' => {
+                paren = paren.saturating_sub(1);
+                unit_end = i + 1;
+            }
+            b'[' => {
+                bracket = bracket.saturating_add(1);
+                unit_end = i + 1;
+            }
+            b']' => {
+                bracket = bracket.saturating_sub(1);
+                unit_end = i + 1;
+            }
+            b'{' => {
+                brace = brace.saturating_add(1);
+                unit_end = i + 1;
+            }
+            b'}' => {
+                brace = brace.saturating_sub(1);
+                unit_end = i + 1;
+            }
+            b'!' => {
+                if colon.is_some() && flat && first_bang.is_none() {
+                    first_bang = Some(i);
+                }
+                unit_end = i + 1;
+            }
+            b'"' | b'\'' | b'\\' => {
+                unit_end = skip_opaque(bytes, i, hi).unwrap_or(i + 1);
+            }
+            b'/' => {
+                unit_end = i + 1;
+            }
+            _ => {
+                let mut j = i + 1;
+                while j < hi {
+                    let c = bytes.get(j).copied().unwrap_or(0);
+                    if is_decl_special(c) {
+                        break;
+                    }
+                    j += 1;
+                }
+                unit_end = j;
+            }
+        }
+        i = unit_end;
+        if colon.is_none() {
+            if name_first.is_none() {
+                name_first = Some(unit_start);
+            }
+            name_last = Some(unit_end);
+        } else {
+            if value_first.is_none() {
+                value_first = Some(unit_start);
+            }
+            third = second;
+            second = last;
+            last = Some((unit_start, unit_end));
+        }
+    }
+    let end = i;
+    let is_important = last.is_some_and(|(lo, hi)| {
+        bytes
+            .get(lo..hi)
+            .is_some_and(|unit| unit.eq_ignore_ascii_case(b"important"))
+    });
+    let bang = second.filter(|(lo, hi)| *hi == *lo + 1 && bytes.get(*lo) == Some(&b'!'));
+    let (value_end, important, value_last) = match bang {
+        Some((lo, _)) if is_important => (lo, true, third),
+        _ => (end, false, last),
+    };
+    let bad_bang = first_bang.is_some_and(|bang| bang < value_end);
+    let name_span = span_bounds(name_first, name_last, start);
+    let value_span = colon.map(|c| span_bounds(value_first, value_last.map(|(_, hi)| hi), c + 1));
+    DeclScan {
+        has_block,
+        end,
+        name_span,
+        value_span,
+        important,
+        bad_bang,
+    }
 }
 
 struct Scanner<'a> {

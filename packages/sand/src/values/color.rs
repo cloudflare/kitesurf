@@ -58,6 +58,12 @@ impl ColorSpace {
             Self::Hsl | Self::Hwb | Self::Lab | Self::Lch | Self::Oklab | Self::Oklch
         )
     }
+    pub(crate) fn is_d50(self) -> bool {
+        matches!(
+            self,
+            Self::Lab | Self::Lch | Self::ProphotoRgb | Self::XyzD50
+        )
+    }
     pub(crate) fn name(self) -> &'static str {
         SPACE_NAMES
             .split_ascii_whitespace()
@@ -86,11 +92,7 @@ impl ColorSpace {
     }
     pub(crate) fn parse_predefined(s: &str) -> Option<Self> {
         let space = Self::parse(s)?;
-        (!matches!(
-            space,
-            Self::Hsl | Self::Hwb | Self::Lab | Self::Lch | Self::Oklab | Self::Oklch
-        ))
-        .then_some(space)
+        space.is_rgb_or_xyz_like().then_some(space)
     }
 }
 #[repr(u8)]
