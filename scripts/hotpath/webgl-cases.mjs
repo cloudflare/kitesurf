@@ -22,6 +22,7 @@ import {
 import { createCorpus2dSimWebglCases } from "./webgl-corpus-2d-sim.mjs";
 import { createCorpus3dWebglCases } from "./webgl-corpus-3d.mjs";
 import { createCorpusApiWebglCases } from "./webgl-corpus-api.mjs";
+import { registerWebglCorpusModernCases } from "./webgl-corpus-modern.mjs";
 import { registerWebglExtraCases } from "./webgl-extra-cases.mjs";
 import { createRealWebglCases } from "./webgl-real-cases.mjs";
 import { registerWebglSuiteCases } from "./webgl-suite-cases.mjs";
@@ -732,6 +733,7 @@ export function registerWebglCases({ run }) {
 
   registerWebglSuiteCases({ runWebgl });
   registerWebglExtraCases({ runWebgl });
+  registerWebglCorpusModernCases({ runWebgl });
   for (const list of [
     createRealWebglCases(),
     createCorpus3dWebglCases(),
