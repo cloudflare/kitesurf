@@ -967,28 +967,19 @@ fn lex_ident(input: &str, start: usize) -> Option<(Tok, usize)> {
 
 fn lex(input: &str, limits: &StyleLimits) -> Option<SmallVec<[Tok; 8]>> {
     let bytes = input.as_bytes();
-    let len = bytes.len();
+    let max_tokens = limits.max_tokens;
     let mut toks: SmallVec<[Tok; 8]> = SmallVec::new();
     let mut i = 0;
-    while i < len {
-        let Some(&c) = bytes.get(i) else {
-            break;
-        };
+    while let Some(&c) = bytes.get(i) {
         if c.is_ascii_whitespace() {
-            i += bytes
-                .get(i..)
-                .unwrap_or(&[])
-                .iter()
-                .take_while(|b| b.is_ascii_whitespace())
-                .count();
+            i = skip_ws(bytes, i + 1);
             continue;
         }
         if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let rest = input.get(i + 2..)?;
-            i = rest.find("*/").map_or(len, |end| i + 2 + end + 2);
+            i = skip_comment(input, bytes, i)?;
             continue;
         }
-        if toks.len() > limits.max_tokens {
+        if toks.len() > max_tokens {
             return None;
         }
         if c == b'-' && bytes.get(i + 1) == Some(&b'-') {
@@ -1002,17 +993,34 @@ fn lex(input: &str, limits: &StyleLimits) -> Option<SmallVec<[Tok; 8]>> {
             i += 1;
             continue;
         }
-        let (tok, next) = if c.is_ascii_digit() || c == b'.' {
-            lex_number(input, i)?
-        } else if c.is_ascii_alphabetic() {
-            lex_ident(input, i)?
-        } else {
-            return None;
+        let (tok, next) = match c {
+            b'0'..=b'9' | b'.' => lex_number(input, i)?,
+            b'a'..=b'z' | b'A'..=b'Z' => lex_ident(input, i)?,
+            _ => return None,
         };
         toks.push(tok);
         i = next;
     }
     Some(toks)
+}
+
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while let Some(&b) = bytes.get(i) {
+        if !b.is_ascii_whitespace() {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+#[inline(never)]
+fn skip_comment(input: &str, bytes: &[u8], start: usize) -> Option<usize> {
+    let rest = input.get(start + 2..)?;
+    Some(
+        rest.find("*/")
+            .map_or(bytes.len(), |end| start + 2 + end + 2),
+    )
 }
 
 #[derive(Clone, Debug)]

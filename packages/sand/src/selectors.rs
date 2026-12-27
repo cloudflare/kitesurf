@@ -2,8 +2,6 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use std::cell::{Cell, RefCell};
-
 use crate::dom::{ElementState, NamespaceId, NodeId};
 use smallvec::SmallVec;
 
@@ -278,7 +276,8 @@ const fn swar_lower_u32(word: u32) -> u32 {
     word | (upper >> 2)
 }
 
-struct PresenceScan {
+/// Accumulates token, class and state presence while walking a document.
+pub struct PresenceScan {
     bloom: AncestorFilter,
     doc_bloom: DocBloom,
     class_freq: Box<[u16; 2048]>,
@@ -295,7 +294,7 @@ impl PresenceScan {
 
     /// Record a precomputed token hash in both bloom filters.
     #[inline]
-    fn insert_hash(&mut self, hash: u64) -> u32 {
+    pub(crate) fn insert_hash(&mut self, hash: u64) -> u32 {
         let low = hash as u32;
         set_mask_bit(&mut self.bloom.0, low);
         self.doc_bloom.insert_hash(hash);
@@ -309,7 +308,7 @@ impl PresenceScan {
     }
 
     #[inline]
-    fn insert_class_hash(&mut self, hash: u64) {
+    pub(crate) fn insert_class_hash(&mut self, hash: u64) {
         let slot = (self.insert_hash(hash) as usize) & 2047;
         self.class_freq[slot] = self.class_freq[slot].saturating_add(1);
     }
@@ -372,22 +371,10 @@ fn scan_doc_presence_strings<D: crate::dom::DomView>(
 
 #[inline(never)]
 pub fn scan_doc_presence<D: crate::dom::DomView>(dom: &D) -> DocPresence {
-    let cell = RefCell::new(PresenceScan::new());
-    let state = Cell::new(ElementState::EMPTY);
-    let hashed = dom.scan_presence_hashes(
-        &mut |hash| {
-            cell.borrow_mut().insert_hash(hash);
-        },
-        &mut |hash| {
-            cell.borrow_mut().insert_class_hash(hash);
-        },
-        &mut |value| {
-            state.set(state.get().union(value));
-        },
-    );
-    let mut scan = cell.into_inner();
-    let (state_mask, bloom_ok) = if hashed {
-        (state.get(), true)
+    let mut scan = PresenceScan::new();
+    let mut state = ElementState::EMPTY;
+    let (state_mask, bloom_ok) = if dom.scan_presence_hashes(&mut scan, &mut state) {
+        (state, true)
     } else {
         scan = PresenceScan::new();
         scan_doc_presence_strings(dom, &mut scan)
