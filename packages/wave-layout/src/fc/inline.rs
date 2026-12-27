@@ -44,8 +44,9 @@ use crate::fc::ruby::BaseContent;
 use crate::box_tree::{is_inline_level_box, BoxKind, BoxNode, BoxTree, StyleId};
 use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OofStaticPosition};
 use crate::fc::block::{align_content_shift, cell_block_sizing, clear_flags, logical_place, ratio_block_from_inline, ratio_border_box, ratio_inline_from_block, reproject_space, root_effective_mode_dir, solve_auto_margins};
+use crate::fc::align::{inline_start_side, PhysSide};
 use crate::fc::inline_block_baseline::inline_block_baseline;
-use crate::fc::LayoutCtx;
+use crate::fc::{union_rect, LayoutCtx};
 use crate::fragment::{FragmentInit, FragmentPayload, LineBox, LineItem};
 use crate::sort::sort_keyed;
 use crate::geometry::{ceil_to_layout_unit, Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges, PhysicalRect, PhysicalSize, WritingMode};
@@ -6826,24 +6827,12 @@ fn logical_rect(inline: f32, block: f32, inline_size: f32, block_size: f32, cont
     LogicalRect { origin: LogicalPoint { inline, block }, size: LogicalSize { inline: inline_size.max(0.0), block: block_size.max(0.0) } }.to_physical(container, mode, direction)
 }
 fn inline_start_is_high(mode: WritingMode, direction: Direction) -> bool {
-    match (mode, direction) {
-        (WritingMode::HorizontalTb, Direction::Ltr) => false,
-        (WritingMode::HorizontalTb, Direction::Rtl) => true,
-        (WritingMode::SidewaysLr, Direction::Ltr) => true,
-        (WritingMode::SidewaysLr, Direction::Rtl) => false,
-        (_, Direction::Ltr) => false,
-        (_, Direction::Rtl) => true,
-    }
+    matches!(inline_start_side(mode, direction), PhysSide::Right | PhysSide::Bottom)
 }
 fn physical_inline_rect(phys_inline: f32, block: f32, inline_size: f32, block_size: f32, container: PhysicalSize, mode: WritingMode, direction: Direction) -> PhysicalRect {
     let container_inline = if mode.is_vertical() { container.height } else { container.width };
     let inline = if inline_start_is_high(mode, direction) { container_inline - phys_inline - inline_size } else { phys_inline };
     logical_rect(inline, block, inline_size, block_size, container, mode, direction)
-}
-fn union_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
-    let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
-    let (x1, y1) = ((a.x + a.width).max(b.x + b.width), (a.y + a.height).max(b.y + b.height));
-    PhysicalRect { x: x0, y: y0, width: (x1 - x0).max(0.0), height: (y1 - y0).max(0.0) }
 }
 fn strut_line_height(style: &BoxStyle, fonts: &wave_text::fonts::FontRegistry) -> f32 {
     style_metrics(fonts, style).2.max(0.0)
@@ -6958,19 +6947,24 @@ fn establishes_inline_bfc(style: &BoxStyle) -> bool {
     matches!(style.display, DisplayMode::InlineBlock | DisplayMode::FlowRoot | DisplayMode::TableCell | DisplayMode::Flex | DisplayMode::InlineFlex | DisplayMode::Grid | DisplayMode::InlineGrid)
 }
 fn recompute_logical(edges: &mut Edges, mode: WritingMode, direction: Direction) {
-    let p = edges.padding.to_logical(mode, direction);
-    let b = edges.border.to_logical(mode, direction);
-    edges.border_logical = b;
-    edges.logical = LogicalEdges { inline_start: p.inline_start + b.inline_start, inline_end: p.inline_end + b.inline_end, block_start: p.block_start + b.block_start, block_end: p.block_end + b.block_end };
-    edges.margin_logical = edges.margin.to_logical(mode, direction);
+    let (logical, border_logical, margin_logical) = logical_edges(edges.padding, edges.border, edges.margin, mode, direction);
+    edges.border_logical = border_logical;
+    edges.logical = logical;
+    edges.margin_logical = margin_logical;
 }
 fn edges(style: &BoxStyle, basis: f32, mode: WritingMode, direction: Direction) -> Edges {
     let padding = padding(style, Some(basis));
     let border = phys(style.border);
     let margin = margins(style, Some(basis));
+    let (logical, border_logical, margin_logical) = logical_edges(padding, border, margin, mode, direction);
+    Edges { padding, border, margin, logical, border_logical, margin_logical }
+}
+/// The padding and border of a box on the logical axes, the border alone, and its margins.
+fn logical_edges(padding: PhysicalEdges, border: PhysicalEdges, margin: PhysicalEdges, mode: WritingMode, direction: Direction) -> (LogicalEdges, LogicalEdges, LogicalEdges) {
     let p = padding.to_logical(mode, direction);
     let b = border.to_logical(mode, direction);
-    Edges { padding, border, margin, logical: LogicalEdges { inline_start: p.inline_start + b.inline_start, inline_end: p.inline_end + b.inline_end, block_start: p.block_start + b.block_start, block_end: p.block_end + b.block_end }, border_logical: b, margin_logical: margin.to_logical(mode, direction) }
+    let combined = LogicalEdges { inline_start: p.inline_start + b.inline_start, inline_end: p.inline_end + b.inline_end, block_start: p.block_start + b.block_start, block_end: p.block_end + b.block_end };
+    (combined, b, margin.to_logical(mode, direction))
 }
 fn inline_edge(node_id: Option<NodeId>, s: &BoxStyle, basis: f32, start: bool, offset_x: f32, offset_y: f32, ascent: f32, descent: f32, central: bool) -> Edge {
     let p = padding(s, Some(basis)).to_logical(s.writing_mode, s.direction);
@@ -6996,9 +6990,7 @@ fn inline_edge(node_id: Option<NodeId>, s: &BoxStyle, basis: f32, start: bool, o
 }
 
 fn phys_extent(padding: PhysicalEdges, border: PhysicalEdges, mode: WritingMode, direction: Direction) -> LogicalEdges {
-    let p = padding.to_logical(mode, direction);
-    let b = border.to_logical(mode, direction);
-    LogicalEdges { inline_start: p.inline_start + b.inline_start, inline_end: p.inline_end + b.inline_end, block_start: p.block_start + b.block_start, block_end: p.block_end + b.block_end }
+    logical_edges(padding, border, PhysicalEdges::default(), mode, direction).0
 }
 fn extents(edges: LogicalEdges) -> (f32, f32) { (edges.inline_start + edges.inline_end, edges.block_start + edges.block_end) }
 fn padding(style: &BoxStyle, basis: Option<f32>) -> PhysicalEdges {

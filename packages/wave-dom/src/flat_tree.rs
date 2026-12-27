@@ -7,7 +7,6 @@
 use markup5ever::{local_name, LocalName};
 use rustc_hash::FxHashMap;
 
-use crate::element::NamespaceId;
 use crate::{Damage, Document, NodeId, NodeKind, TreeLinks};
 #[cfg(test)]
 use crate::serialize::{serialize_inner_html, serialize_outer_html, VOID_ELEMENTS};
@@ -48,12 +47,12 @@ pub fn assign_all_dirty_slots(doc: &mut Document) {
 fn collect_slots(doc: &Document, shadow_root: NodeId) -> Vec<NodeId> {
     let mut slots = Vec::new();
     let mut stack = Vec::new();
-    push_light_children_reversed(doc, shadow_root, &mut stack);
+    doc.push_children_reversed(shadow_root, &mut stack);
     while let Some(node) = stack.pop() {
         if is_slot_element(doc, node) {
             slots.push(node);
         }
-        push_light_children_reversed(doc, node, &mut stack);
+        doc.push_children_reversed(node, &mut stack);
     }
     slots
 }
@@ -329,14 +328,6 @@ pub(crate) fn skip_light_subtree<'a>(
         }
         let parent = links.parent.filter(|&parent| parent != root)?;
         links = doc.links(parent)?;
-    }
-}
-
-fn push_light_children_reversed(doc: &Document, node: NodeId, stack: &mut Vec<NodeId>) {
-    let mut child = doc.last_child(node);
-    while let Some(id) = child {
-        stack.push(id);
-        child = doc.prev_sibling(id);
     }
 }
 

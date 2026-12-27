@@ -9,14 +9,14 @@ use crate::context::{
     ConstraintSpace, ExclusionSpace, FloatBandSide, FloatExclusion, MarginStrut, OofCandidate,
     OofStaticPosition,
 };
-use crate::fc::align::{inline_start_side, PhysSide};
+use crate::fc::align::{inline_start_side, side_indices, PhysSide};
 use crate::fc::block_flow::{FlowEnds, FlowStart, FlowState, FEW_CHILDREN};
 use crate::fc::inline_block_baseline::{baseline_source, hides_baselines, BaselineSource};
 use crate::fc::multicol::ColumnTrial;
 use crate::fc::waiting::{Waiting, MAX_WAITING};
 use crate::fc::{
-    is_out_of_flow, overflow_establishes_bfc, physical_edges, relative_offset, union_rect,
-    LayoutCtx, LayoutMark,
+    content_box_size, is_out_of_flow, overflow_establishes_bfc, physical_edges, relative_offset,
+    union_rect, LayoutCtx, LayoutMark,
 };
 use crate::fragment::{FragmentInit, FragmentPayload};
 use crate::geometry::{
@@ -120,15 +120,6 @@ mod inner {
 
     #[derive(Clone, Copy, Debug, Default)]
     pub(crate) struct ResolvedEdges { pub(crate) padding: [f32; 4], pub(crate) border: [f32; 4], pub(crate) logical: LogicalResolved }
-
-    fn margin_side_indices(mode: WritingMode, dir: Direction) -> (usize, usize, usize, usize) {
-        let probe = PhysicalEdges { top: 0.0, right: 1.0, bottom: 2.0, left: 3.0 }.to_logical(mode, dir);
-        (probe.inline_start as usize, probe.inline_end as usize, probe.block_start as usize, probe.block_end as usize)
-    }
-
-    fn physical_edges_to_logical(edges: PhysicalEdges, mode: WritingMode, dir: Direction) -> LogicalEdges {
-        edges.to_logical(mode, dir)
-    }
 
     pub(crate) fn reproject_space(space: &ConstraintSpace, mode: WritingMode, dir: Direction) -> ConstraintSpace {
         if space.writing_mode == mode && space.direction == dir {
@@ -522,7 +513,7 @@ mod inner {
         let mut edges = resolve_edges(style, basis, mode, cb_dir);
         if let (Some(border), BoxKind::TableCell) = (space.border_override, node.kind) {
             edges.border = border;
-            edges.logical.border = physical_edges_to_logical(physical_edges(border), mode, cb_dir);
+            edges.logical.border = physical_edges(border).to_logical(mode, cb_dir);
         }
         let (padding, border) = (edges.padding, edges.border);
         let (pb_inline, pb_block) = (logical_inline_extent(&edges), logical_block_extent(&edges));
@@ -722,7 +713,7 @@ mod inner {
         }
         // Children are placed from this box's own inline start; `edges` follow the parent's
         // direction, which puts the inline-start padding on the wrong side when they differ.
-        let own_padding = physical_edges_to_logical(physical_edges(padding), mode, box_dir);
+        let own_padding = physical_edges(padding).to_logical(mode, box_dir);
         let content_block_origin = edges.logical.border.block_start + own_padding.block_start;
         let column_block = match ctx.column_trial {
             Some(trial) if trial.box_id == box_id => Some(trial.height).filter(|height| height.is_finite()),
@@ -1735,7 +1726,7 @@ mod inner {
             };
             let mut child_inline = if self.mode.is_vertical() { border_rect.height } else { border_rect.width };
             let mut child_block = if self.mode.is_vertical() { border_rect.width } else { border_rect.height };
-            let (is_idx, ie_idx, _, _) = margin_side_indices(self.mode, self.dir);
+            let (is_idx, ie_idx, _, _) = side_indices(self.mode, self.dir);
             let has_auto_inline_margin = matches!(style.margin[is_idx], LengthPctAuto::Auto) || matches!(style.margin[ie_idx], LengthPctAuto::Auto);
             let inline_style = if self.mode.is_vertical() { style.height } else { style.width };
             let container_inline = if style.spans_columns() {
@@ -2169,14 +2160,9 @@ mod inner {
     }
 
     fn body_overflow_propagates(ctx: &LayoutCtx<'_>, box_id: BoxId) -> bool {
-        let Some(node) = ctx.boxes.get(box_id) else { return false };
-        let (Some(node_id), Some(doc), Some(parent)) = (node.node_id, ctx.doc, node.parent) else { return false };
-        if !doc.element(node_id).is_some_and(|el| &*el.local_name == "body") { return false; }
-        let Some(parent_node) = ctx.boxes.get(parent) else { return false };
-        let parent_is_root = Some(parent) == ctx.boxes.root() || parent_node.node_id.and_then(|id| doc.element(id)).is_some_and(|el| &*el.local_name == "html");
-        if !parent_is_root { return false; }
-        let s = ctx.boxes.style_by_id(parent_node.style_id);
-        s.overflow_x == OverflowMode::Visible && s.overflow_y == OverflowMode::Visible
+        ctx.boxes
+            .get(box_id)
+            .is_some_and(|node| crate::fc::body_overflow_propagates(ctx, node))
     }
 
     fn establishes_bfc_ctx(ctx: &LayoutCtx<'_>, box_id: BoxId, style: &BoxStyle, multicol: bool) -> bool {
@@ -2282,8 +2268,8 @@ mod inner {
         let padding = style.padding().map(|value| value.resolve_or_zero(Some(basis)).max(0.0));
         let border = style.border.map(|value| value.max(0.0));
         let margin = style.margin.map(|value| value.resolve(Some(basis)));
-        let logical_padding = physical_edges_to_logical(physical_edges(padding), mode, dir);
-        let logical_border = physical_edges_to_logical(physical_edges(border), mode, dir);
+        let logical_padding = physical_edges(padding).to_logical(mode, dir);
+        let logical_border = physical_edges(border).to_logical(mode, dir);
         let logical_margin = logical_margins_from_physical(margin, mode, dir);
         ResolvedEdges {
             padding,
@@ -2293,12 +2279,12 @@ mod inner {
     }
 
     fn logical_margins_from_physical(values: [Option<f32>; 4], mode: WritingMode, dir: Direction) -> LogicalMargins {
-        let (is, ie, bs, be) = margin_side_indices(mode, dir);
+        let (is, ie, bs, be) = side_indices(mode, dir);
         LogicalMargins { inline_start: values[is], inline_end: values[ie], block_start: values[bs], block_end: values[be] }
     }
 
     fn logical_to_physical_margins(margins: LogicalMargins, mode: WritingMode, dir: Direction) -> PhysicalEdges {
-        let (is, ie, bs, be) = margin_side_indices(mode, dir);
+        let (is, ie, bs, be) = side_indices(mode, dir);
         let mut values = [0.0f32; 4];
         values[is] = margins.inline_start.unwrap_or(0.0);
         values[ie] = margins.inline_end.unwrap_or(0.0);
@@ -2325,7 +2311,7 @@ mod inner {
     }
 
     fn to_content_size(value: f32, extra: f32, sizing: BoxSizing) -> f32 {
-        match sizing { BoxSizing::BorderBox => (value.max(0.0) - extra).max(0.0), BoxSizing::ContentBox => value.max(0.0) }
+        content_box_size(value, extra, sizing)
     }
 
     pub(crate) fn bound_content(value: LengthPctAuto, basis: Option<f32>, extra: f32, sizing: BoxSizing) -> Option<f32> {

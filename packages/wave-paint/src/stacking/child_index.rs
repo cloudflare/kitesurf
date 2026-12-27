@@ -211,17 +211,24 @@ fn style_facts(walk: &mut Walk, id: Piece) -> Option<u16> {
     }
 }
 
+const PLAN_STYLE_CACHE_MAX_ENTRIES: usize = 16_384;
+
 fn cached(
     cache: &mut PlanStyleCache,
     id: Piece,
     key: StyleKey,
     compute: impl FnOnce() -> u16,
 ) -> u16 {
-    let slot = dense_slot(&mut cache.entries, id.index() as usize);
-    if slot.key == key && key != StyleKey::default() {
-        return slot.facts;
+    if key != StyleKey::default() {
+        if let Some(slot) = cache.entries.get(&id) {
+            if slot.key == key {
+                return slot.facts;
+            }
+        }
     }
     let facts = compute();
-    *slot = StyleCacheEntry { key, facts };
+    if cache.entries.len() < PLAN_STYLE_CACHE_MAX_ENTRIES || cache.entries.contains_key(&id) {
+        cache.entries.insert(id, StyleCacheEntry { key, facts });
+    }
     facts
 }

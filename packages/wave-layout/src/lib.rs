@@ -412,22 +412,28 @@ impl EvictedInlines {
 }
 
 /// A dense bitset by zero-based id. Empty until an id is inserted.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct DenseBits {
     words: Vec<u64>,
 }
 
+/// Words per growth block, so a run of nearby ids reallocates once.
+const BITS_BLOCK_WORDS: usize = 8;
+
 impl DenseBits {
+    /// Grow to hold `words` words, rounding the room up to a whole block.
+    fn grow(&mut self, words: usize) {
+        if self.words.len() < words {
+            let target = words.div_ceil(BITS_BLOCK_WORDS) * BITS_BLOCK_WORDS;
+            self.words.resize(target, 0);
+        }
+    }
+
     pub(crate) fn insert(&mut self, bit: u32) -> bool {
         let bit = bit as usize;
-        let word_index = bit / 64;
-        if word_index >= self.words.len() {
-            self.words.resize(word_index + 1, 0);
-        }
-        let Some(word) = self.words.get_mut(word_index) else {
-            return false;
-        };
+        self.grow(bit / 64 + 1);
         let mask = 1u64 << (bit % 64);
+        let word = &mut self.words[bit / 64];
         let is_new = *word & mask == 0;
         *word |= mask;
         is_new
@@ -458,6 +464,40 @@ impl DenseBits {
 
     pub(crate) fn shrink(&mut self) {
         self.words.shrink_to_fit();
+    }
+
+    /// One more than the highest id that was set, or zero when none was.
+    pub(crate) fn last_set(&self) -> usize {
+        for (at, &word) in self.words.iter().enumerate().rev() {
+            if word != 0 {
+                return at * 64 + 64 - word.leading_zeros() as usize;
+            }
+        }
+        0
+    }
+
+    /// Drop the trailing words when `slots` ids leave more than half the bitset unused.
+    pub(crate) fn trim_to(&mut self, slots: usize) {
+        let needed = slots.div_ceil(64);
+        if self.words.len() > needed + needed / 2 + 2 {
+            self.words.truncate(needed);
+            self.words.shrink_to_fit();
+        }
+    }
+
+    /// Every id that is set, in increasing order.
+    pub(crate) fn indices(&self) -> impl Iterator<Item = u32> + '_ {
+        self.words.iter().enumerate().flat_map(|(at, &word)| {
+            let mut bits = word;
+            std::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let bit = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                Some(u32::try_from(at * 64 + bit).ok()?)
+            })
+        })
     }
 }
 

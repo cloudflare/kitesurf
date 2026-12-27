@@ -19,6 +19,7 @@ use crate::{
     BlendModeKind, ClipShape, FilterOp, GlyphRunStyle, GradientSpace, GradientStop, PaintGlyph,
     PaintGlyphRun, PaintPartKind, PaintResourceProvider, PaintSink, Rgba8,
 };
+use crate::{intersect_rects, rect, union_rect};
 use rustc_hash::FxHashMap;
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -179,15 +180,6 @@ pub enum FormControlPaintSpec {
     },
 }
 
-fn rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
-    PhysicalRect {
-        x,
-        y,
-        width,
-        height,
-    }
-}
-
 fn positive_or(value: f32, fallback: f32) -> f32 {
     if value.is_finite() && value > 0.0 {
         value
@@ -211,14 +203,6 @@ fn clip_bounds(clip: &ClipShape) -> PhysicalRect {
             )
         }
     }
-}
-
-fn intersect_rects(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
-    let x0 = a.x.max(b.x);
-    let y0 = a.y.max(b.y);
-    let x1 = (a.x + a.width).min(b.x + b.width);
-    let y1 = (a.y + a.height).min(b.y + b.height);
-    rect(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
 }
 
 fn fill_rounded_shape<S: PaintSink>(
@@ -249,7 +233,7 @@ pub fn paint_backgrounds<S: PaintSink>(
     viewport_clip: PhysicalRect,
     layers: &[BackgroundLayer],
 ) {
-    let mut work_budget = None;
+    let mut budget = crate::Budget::with_layers(crate::DEFAULT_MAX_LAYERS as usize);
     paint_backgrounds_bounded(
         sink,
         node,
@@ -257,20 +241,20 @@ pub fn paint_backgrounds<S: PaintSink>(
         radii,
         viewport_clip,
         layers,
-        &mut work_budget,
+        &mut budget,
     );
 }
 
-/// Paint clipped background layers, charging repeated SVG tiles against `work_budget`.
+/// Paint clipped background layers, charging repeated SVG tiles against `budget`.
 #[allow(clippy::too_many_arguments)]
-pub fn paint_backgrounds_bounded<S: PaintSink>(
+pub(crate) fn paint_backgrounds_bounded<S: PaintSink>(
     sink: &mut S,
     node: Option<NodeId>,
     border_rect: PhysicalRect,
     radii: [CornerRadius; 4],
     viewport_clip: PhysicalRect,
     layers: &[BackgroundLayer],
-    work_budget: &mut Option<u64>,
+    budget: &mut crate::Budget,
 ) {
     if let Some(node) = node {
         sink.begin_part(node, PaintPartKind::Background);
@@ -288,8 +272,8 @@ pub fn paint_backgrounds_bounded<S: PaintSink>(
                         sink.fill_path(path, *color);
                         continue;
                     }
-                    if clip.is_some() {
-                        sink.push_clip(clip.clone().expect("clip checked"));
+                    if let Some(clip) = clip {
+                        sink.push_clip(clip.clone());
                     }
                     fill_rounded_shape(sink, border_rect, radii, *color);
                     if clip.is_some() {
@@ -403,16 +387,10 @@ pub fn paint_backgrounds_bounded<S: PaintSink>(
                     if visible_clip.width <= 0.0 || visible_clip.height <= 0.0 {
                         continue;
                     }
-                    let pushed = match clip {
-                        Some(clip) => {
-                            sink.push_clip(clip.clone());
-                            true
-                        }
-                        None => {
-                            sink.push_clip(ClipShape::Rect(visible_clip));
-                            true
-                        }
-                    };
+                    match clip {
+                        Some(clip) => sink.push_clip(clip.clone()),
+                        None => sink.push_clip(ClipShape::Rect(visible_clip)),
+                    }
                     paint_tiled_image(
                         sink,
                         *tile_position,
@@ -421,11 +399,9 @@ pub fn paint_backgrounds_bounded<S: PaintSink>(
                         *tile_size,
                         [*repeat_x, *repeat_y],
                         *work,
-                        work_budget,
+                        budget,
                     );
-                    if pushed {
-                        sink.pop_clip();
-                    }
+                    sink.pop_clip();
                 }
             }
         }
@@ -547,7 +523,7 @@ fn paint_tiled_image<S: PaintSink>(
     tile: PhysicalSize,
     repeat: [bool; 2],
     work: Option<u64>,
-    work_budget: &mut Option<u64>,
+    budget: &mut crate::Budget,
 ) {
     let Some(grid) = tile_grid(tile_position, tile, visible, repeat, MAX_TOTAL_TILES) else {
         return;
@@ -566,19 +542,12 @@ fn paint_tiled_image<S: PaintSink>(
         if tiles == 0 {
             return;
         }
-        let affordable = work_budget.map_or(u64::MAX, |left| left / tiles);
-        if work > affordable {
-            if let Some(left) = work_budget.as_mut() {
-                *left = left.saturating_sub(work);
-            }
+        if work > budget.per_item(tiles) {
+            budget.drain(work);
             return;
         }
-        let cost = tiles.saturating_mul(work);
-        if let Some(left) = work_budget.as_mut() {
-            if cost > *left {
-                return;
-            }
-            *left -= cost;
+        if !budget.charge(tiles.saturating_mul(work)) {
+            return;
         }
     }
     for_each_tile(grid, tile_position, tile, |tile_rect, _, _| {
@@ -693,15 +662,8 @@ pub fn paint_line_boxes<S: PaintSink>(
         inline_piece_totals: InlinePieceTotals::default(),
         selection: None,
     };
-    let mut layer_budget = crate::DEFAULT_MAX_LAYERS as usize;
-    paint_line_boxes_with_context(
-        sink,
-        view,
-        piece,
-        &ctx,
-        &mut layer_budget,
-        glyph_scratch,
-    );
+    let mut budget = crate::Budget::with_layers(crate::DEFAULT_MAX_LAYERS as usize);
+    paint_line_boxes_with_context(sink, view, piece, &ctx, &mut budget, glyph_scratch);
 }
 
 /// Paint line boxes with document-backed per-run colors, decorations, and spans.
@@ -765,14 +727,6 @@ impl LineCullCache {
         self.runs.clear();
         self.filters.clear();
     }
-}
-
-fn union_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
-    let x0 = a.x.min(b.x);
-    let y0 = a.y.min(b.y);
-    let x1 = (a.x + a.width).max(b.x + b.width);
-    let y1 = (a.y + a.height).max(b.y + b.height);
-    rect(x0, y0, x1 - x0, y1 - y0)
 }
 
 fn inflate_rect(bounds: PhysicalRect, reach: f32) -> PhysicalRect {
@@ -1147,12 +1101,12 @@ pub struct LineScratch {
 
 /// Paint line-box text using a fresh scratch; prefer the scratch variant in hot loops.
 #[allow(clippy::too_many_arguments)]
-pub fn paint_line_boxes_with_context<S: PaintSink>(
+pub(crate) fn paint_line_boxes_with_context<S: PaintSink>(
     sink: &mut S,
     view: LayoutView,
     fragment: Piece,
     ctx: &LinePaintContext<'_>,
-    layer_budget: &mut usize,
+    budget: &mut crate::Budget,
     glyph_scratch: &mut Vec<PaintGlyph>,
 ) {
     let mut scratch = LineScratch::default();
@@ -1161,7 +1115,7 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
         view,
         fragment,
         ctx,
-        layer_budget,
+        budget,
         glyph_scratch,
         &mut scratch,
     );
@@ -1169,12 +1123,12 @@ pub fn paint_line_boxes_with_context<S: PaintSink>(
 
 /// Paint line-box text reusing the painter's line scratch.
 #[allow(clippy::too_many_arguments)]
-pub fn paint_line_boxes_with_scratch<S: PaintSink>(
+pub(crate) fn paint_line_boxes_with_scratch<S: PaintSink>(
     sink: &mut S,
     view: LayoutView,
     fragment: Piece,
     ctx: &LinePaintContext<'_>,
-    layer_budget: &mut usize,
+    budget: &mut crate::Budget,
     glyph_scratch: &mut Vec<PaintGlyph>,
     scratch: &mut LineScratch,
 ) {
@@ -1260,7 +1214,7 @@ pub fn paint_line_boxes_with_scratch<S: PaintSink>(
                         &pseudo,
                         *generated_by,
                         target,
-                        layer_budget,
+                        budget,
                         piece,
                     );
                     continue;
@@ -1272,9 +1226,9 @@ pub fn paint_line_boxes_with_scratch<S: PaintSink>(
                 let ancestor_opacity =
                     inline_ancestor_opacity(ctx, parent, &mut line_cache.opacity);
                 let alpha = (*item_opacity * ancestor_opacity * opacity).clamp(0.0, 1.0);
-                paint_with_inline_effects(sink, &effects, layer_budget, &mut |sink| {
+                paint_with_inline_effects(sink, &effects, budget, &mut |sink, budget| {
                     paint_inline_decoration(
-                        sink, ctx, view, fragment, *node_id, target, alpha, piece,
+                        sink, ctx, view, fragment, *node_id, target, alpha, piece, budget,
                     );
                 });
             }
@@ -1302,7 +1256,7 @@ pub fn paint_line_boxes_with_scratch<S: PaintSink>(
                     let source = source_text(doc, selection, item, wants_text, &mut last_source);
                     let decorations = &line_cache.decorations;
                     let clip_text = &mut line_cache.clip_text;
-                    paint_with_inline_effects(sink, &effects, layer_budget, &mut |sink| {
+                    paint_with_inline_effects(sink, &effects, budget, &mut |sink, budget| {
                         if let Some(text) = inline_pseudo {
                             sink.begin_pseudo(text.origin, None);
                         }
@@ -1320,6 +1274,7 @@ pub fn paint_line_boxes_with_scratch<S: PaintSink>(
                             source,
                             glyph_scratch,
                             clip_text,
+                            budget,
                         );
                         if inline_pseudo.is_some() {
                             sink.end_pseudo();
@@ -1678,16 +1633,16 @@ fn inline_effect_specs(
 fn paint_with_inline_effects<S: PaintSink>(
     sink: &mut S,
     effects: &[EffectLayerSpec],
-    layer_budget: &mut usize,
-    paint: &mut dyn FnMut(&mut S),
+    budget: &mut crate::Budget,
+    paint: &mut dyn FnMut(&mut S, &mut crate::Budget),
 ) {
     let mut guards = Vec::with_capacity(effects.len());
     for spec in effects {
-        guards.push(push_effects(sink, spec, layer_budget));
+        guards.push(push_effects(sink, spec, budget));
     }
-    paint(sink);
+    paint(sink, budget);
     while let Some(guard) = guards.pop() {
-        pop_effects(sink, guard, layer_budget);
+        pop_effects(sink, guard, budget);
     }
 }
 
@@ -1902,6 +1857,7 @@ fn paint_inline_outer_shadows<S: PaintSink>(
     radii: [CornerRadius; 4],
     cut: PhysicalEdges,
     shadows: &[crate::BoxShadowParams],
+    budget: &mut crate::Budget,
 ) {
     if !shadows.iter().any(|shadow| !shadow.inset) {
         return;
@@ -1910,7 +1866,6 @@ fn paint_inline_outer_shadows<S: PaintSink>(
     if let Some(clip) = clip {
         sink.push_clip(ClipShape::Rect(clip));
     }
-    let mut work_budget = None;
     crate::borders_shadows::paint_box_shadows_with_budget(
         sink,
         target,
@@ -1920,7 +1875,7 @@ fn paint_inline_outer_shadows<S: PaintSink>(
         false,
         None,
         crate::borders_shadows::OutsetShadowClip::ToBorderShape,
-        &mut work_budget,
+        budget,
     );
     if clip.is_some() {
         sink.pop_clip();
@@ -1933,6 +1888,7 @@ fn paint_inline_inset_shadows<S: PaintSink>(
     target: PhysicalRect,
     edges: &InlinePieceEdges,
     shadows: &[crate::BoxShadowParams],
+    budget: &mut crate::Budget,
 ) {
     if !shadows.iter().any(|shadow| shadow.inset) {
         return;
@@ -1946,7 +1902,6 @@ fn paint_inline_inset_shadows<S: PaintSink>(
     };
     let padding_radii =
         crate::style_extract::padding_clip_elliptical_radii_from(edges.radii, border);
-    let mut work_budget = None;
     crate::borders_shadows::paint_box_shadows_with_budget(
         sink,
         padding,
@@ -1956,7 +1911,7 @@ fn paint_inline_inset_shadows<S: PaintSink>(
         true,
         Some(crate::elliptical_radii_xy(padding_radii)),
         crate::borders_shadows::OutsetShadowClip::ToBorderShape,
-        &mut work_budget,
+        budget,
     );
 }
 
@@ -1970,6 +1925,7 @@ fn paint_inline_decoration<S: PaintSink>(
     target: PhysicalRect,
     alpha: f32,
     piece: InlinePiece,
+    budget: &mut crate::Budget,
 ) {
     if let Some(doc) = ctx.doc {
         if let Some(element) = node_id.and_then(|node| resolve_element_node(doc, node)) {
@@ -1986,6 +1942,7 @@ fn paint_inline_decoration<S: PaintSink>(
                     target,
                     alpha,
                     piece,
+                    budget,
                 );
             });
         }
@@ -2017,7 +1974,7 @@ fn paint_pseudo_inline_box<S: PaintSink>(
     pseudo: &PseudoBox,
     generated_by: Option<BoxId>,
     target: PhysicalRect,
-    layer_budget: &mut usize,
+    budget: &mut crate::Budget,
     piece: InlinePiece,
 ) {
     let (origin, cv) = (pseudo.origin, &*pseudo.style);
@@ -2038,7 +1995,7 @@ fn paint_pseudo_inline_box<S: PaintSink>(
         PhysicalEdges::default(),
         ctx.provider,
     );
-    paint_with_inline_effects(sink, &effects, layer_budget, &mut |sink| {
+    paint_with_inline_effects(sink, &effects, budget, &mut |sink, budget| {
         sink.begin_pseudo(origin, mask.take());
         paint_inline_box(
             sink,
@@ -2052,6 +2009,7 @@ fn paint_pseudo_inline_box<S: PaintSink>(
             target,
             alpha.clamp(0.0, 1.0),
             piece,
+            budget,
         );
         sink.end_pseudo();
     });
@@ -2072,6 +2030,7 @@ fn paint_inline_box<S: PaintSink>(
     target: PhysicalRect,
     alpha: f32,
     piece: InlinePiece,
+    budget: &mut crate::Budget,
 ) {
     if !matches!(
         cv.get_inherited_box().visibility,
@@ -2114,7 +2073,7 @@ fn paint_inline_box<S: PaintSink>(
     } else {
         Vec::new()
     };
-    paint_inline_outer_shadows(sink, cv, target, edges.radii, edges.cut, &shadows);
+    paint_inline_outer_shadows(sink, cv, target, edges.radii, edges.cut, &shadows, budget);
     let cut = edges.cut.top > 0.0
         || edges.cut.right > 0.0
         || edges.cut.bottom > 0.0
@@ -2147,25 +2106,32 @@ fn paint_inline_box<S: PaintSink>(
         Vec::new()
     };
     if !layers.is_empty() {
-        let clip = area.map(|_| {
-            if edges.radii.iter().any(|radius| !radius.is_zero()) {
+        let pushed = area.is_some();
+        if pushed {
+            let clip = if edges.radii.iter().any(|radius| !radius.is_zero()) {
                 ClipShape::RoundedRectElliptical {
                     rect: target,
                     radii: edges.radii,
                 }
             } else {
                 ClipShape::Rect(target)
-            }
-        });
-        if let Some(clip) = clip.clone() {
+            };
             sink.push_clip(clip);
         }
-        paint_backgrounds(sink, part, target, edges.radii, ctx.viewport_clip, &layers);
-        if clip.is_some() {
+        paint_backgrounds_bounded(
+            sink,
+            part,
+            target,
+            edges.radii,
+            ctx.viewport_clip,
+            &layers,
+            budget,
+        );
+        if pushed {
             sink.pop_clip();
         }
     }
-    paint_inline_inset_shadows(sink, cv, target, &edges, &shadows);
+    paint_inline_inset_shadows(sink, cv, target, &edges, &shadows, budget);
     let border_image_painted = if has_border_image {
         if let Some(part) = part {
             sink.begin_part(part, PaintPartKind::Border);
@@ -2725,6 +2691,15 @@ fn round_half_away(v: f32) -> f32 {
     (whole + step).copysign(v)
 }
 
+/// Snap a glyph's x to a quarter pixel; a non-finite pen becomes zero instead of NaN.
+#[inline]
+fn snap_glyph_x(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    round_half_away(x * 4.0) / 4.0
+}
+
 fn element_has_text_clip(
     doc: &Document,
     element: NodeId,
@@ -2782,6 +2757,7 @@ fn paint_text_run<S: PaintSink>(
     text: Option<&SourceText<'_>>,
     glyph_scratch: &mut Vec<PaintGlyph>,
     clip_text_cache: &mut FxHashMap<NodeId, bool>,
+    budget: &mut crate::Budget,
 ) {
     let LineItem::TextRun {
         node_id,
@@ -2842,7 +2818,7 @@ fn paint_text_run<S: PaintSink>(
     // order starts, which is the one before it in a right-to-left run.
     let mut prev: Option<(u32, u32)> = None;
     // Glyphs sit at quarters of a pixel, so rounding in layout does not change how they look.
-    let snap = |x: f32| round_half_away(x * 4.0) / 4.0;
+    let snap = snap_glyph_x;
     let glyph_at = |i: usize| {
         let at = if reverse_source { count - 1 - i } else { i };
         &source[at]
@@ -2944,13 +2920,14 @@ fn paint_text_run<S: PaintSink>(
         .flatten();
     if let Some(bg) = bg {
         sink.push_layer(BlendModeKind::Normal, 1.0, Some(ClipShape::Rect(bg.bounds)));
-        paint_backgrounds(
+        paint_backgrounds_bounded(
             sink,
             None,
             bg.bounds,
             bg.radii,
             ctx.viewport_clip,
             &bg.layers,
+            budget,
         );
         sink.push_mask_layer(ClipShape::Rect(bg.bounds));
         if vert {
@@ -3018,23 +2995,15 @@ fn paint_text_run<S: PaintSink>(
         Some(text) => text.parts(glyphs),
         None => split_selected(glyphs, &(0..0)).map(|(part, _)| (part, None)),
     };
-    for (glyphs, selected_color) in parts.into_iter().filter(|(part, _)| !part.is_empty()) {
-        if let Some(text) = text_hint {
-            sink.begin_text_run_hint(text);
-        }
-        let color = selected_color.unwrap_or(style.color);
-        sink.draw_glyph_run(PaintGlyphRun {
-            font_id: *font_id,
-            font_size_px: *font_size_px,
-            color: color.with_opacity(style.opacity),
-            baseline_y: by,
-            is_vertical: vert,
-            glyphs,
-        });
-        if text_hint.is_some() {
-            sink.end_text_run_hint();
-        }
-    }
+    let run = PaintGlyphRun {
+        font_id: *font_id,
+        font_size_px: *font_size_px,
+        color: style.color,
+        baseline_y: by,
+        is_vertical: vert,
+        glyphs,
+    };
+    draw_glyph_parts(sink, run, style.opacity, parts, text_hint);
     if node_id.is_some() {
         sink.end_part();
     }
@@ -3075,6 +3044,40 @@ fn paint_text_run<S: PaintSink>(
         }
         if began && node_id.is_some() {
             sink.end_part();
+        }
+    }
+}
+
+/// Draw a run's glyphs, with a selected span as its own run; `hint` brackets each run's text.
+pub(crate) fn draw_glyph_parts<S: PaintSink>(
+    sink: &mut S,
+    run: PaintGlyphRun<'_>,
+    opacity: f32,
+    parts: [(&[PaintGlyph], Option<Rgba8>); 3],
+    hint: Option<&str>,
+) {
+    let PaintGlyphRun {
+        font_id,
+        font_size_px,
+        color,
+        baseline_y,
+        is_vertical,
+        ..
+    } = run;
+    for (glyphs, selected) in parts.into_iter().filter(|(part, _)| !part.is_empty()) {
+        if let Some(text) = hint {
+            sink.begin_text_run_hint(text);
+        }
+        sink.draw_glyph_run(PaintGlyphRun {
+            font_id,
+            font_size_px,
+            color: selected.unwrap_or(color).with_opacity(opacity),
+            baseline_y,
+            is_vertical,
+            glyphs,
+        });
+        if hint.is_some() {
+            sink.end_text_run_hint();
         }
     }
 }
@@ -3560,6 +3563,15 @@ mod tests {
     }
 
     #[test]
+    fn snap_glyph_x_never_returns_a_non_finite_position() {
+        assert_eq!(super::snap_glyph_x(f32::NAN), 0.0);
+        assert_eq!(super::snap_glyph_x(f32::INFINITY), 0.0);
+        assert_eq!(super::snap_glyph_x(f32::NEG_INFINITY), 0.0);
+        assert_close(super::snap_glyph_x(1.13), 1.25);
+        assert_close(super::snap_glyph_x(-1.13), -1.25);
+    }
+
+    #[test]
     fn culled_long_run_keeps_the_glyphs_of_the_uncut_run() {
         let shaped: Vec<ShapedGlyph> = (0..5000u32).map(|i| ShapedGlyph {
             x_advance: 8.0, x_offset: (i % 3) as f32 * 0.5, y_offset: -0.5,
@@ -3591,7 +3603,7 @@ mod tests {
             let mut scratch = Vec::new();
             let decorations: rustc_hash::FxHashMap<NodeId, PhysicalRect> = Default::default();
             super::paint_text_run(&mut sink, view, frag, None, &decorations, &line_box, &item, &ctx,
-                &style, None, None, &mut scratch, &mut Default::default());
+                &style, None, None, &mut scratch, &mut Default::default(), &mut crate::Budget::with_layers(crate::DEFAULT_MAX_LAYERS as usize));
             sink.glyph_runs.remove(0).3
         };
         let fields = |g: &PaintGlyph| (g.glyph_id, g.x.to_bits(), g.y.to_bits(), g.source_start, g.source_end);
@@ -3768,7 +3780,7 @@ mod tests {
             selection: None,
         };
         let mut sink = RecordingSink::default();
-        let mut budget = 128usize;
+        let mut budget = crate::Budget::with_layers(128);
         paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new());
         assert!(sink.fills.is_empty());
     }
@@ -3894,7 +3906,7 @@ mod tests {
             selection: None,
         };
         let mut sink = RecordingSink::default();
-        let mut budget = 128usize;
+        let mut budget = crate::Budget::with_layers(128);
         paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new());
         assert_eq!(sink.glyph_runs.len(), 2);
         assert_eq!(sink.glyph_runs[0].0, Rgba8::new(255, 0, 0, 255));
@@ -3927,7 +3939,7 @@ mod tests {
             selection: None,
         };
         let mut sink = RecordingSink::default();
-        let mut budget = 128usize;
+        let mut budget = crate::Budget::with_layers(128);
         paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new());
         assert!(sink.parts.contains(&PaintPartKind::TextDecoration));
         assert!(!sink.fills.is_empty());
@@ -3951,7 +3963,7 @@ mod tests {
             selection: None,
         };
         let mut sink = RecordingSink::default();
-        let mut budget = 128usize;
+        let mut budget = crate::Budget::with_layers(128);
         paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new());
         assert!(sink.fills.is_empty());
         assert!(!sink.parts.contains(&PaintPartKind::TextDecoration));
@@ -4005,7 +4017,7 @@ mod tests {
             selection: None,
         };
         let mut sink = RecordingSink::default();
-        let mut budget = 128usize;
+        let mut budget = crate::Budget::with_layers(128);
         paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new());
         let (_, gradient_rect) = sink.gradients.iter().find(|(kind, _)| *kind == "linear").expect("fixed gradient");
         assert_close(gradient_rect.width, 100.0);
@@ -4035,7 +4047,7 @@ mod tests {
             selection: None,
         };
         let mut sink = RecordingSink::default();
-        let mut budget = 128usize;
+        let mut budget = crate::Budget::with_layers(128);
         paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new());
         let red = Rgba8::new(255, 0, 0, 255);
         let blue = Rgba8::new(0, 0, 255, 255);
@@ -4069,7 +4081,7 @@ mod tests {
             selection: None,
         };
         let mut sink = RecordingSink::default();
-        let mut budget = 128usize;
+        let mut budget = crate::Budget::with_layers(128);
         paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new());
         assert_eq!(sink.glyph_runs.len(), 3);
         assert_eq!(sink.glyph_runs[0].0, Rgba8::new(0, 255, 0, 255), "last listed shadow paints first");
@@ -4127,7 +4139,7 @@ mod tests {
             selection: selection.as_ref(),
         };
         let mut sink = RecordingSink::default();
-        let mut budget = 128usize;
+        let mut budget = crate::Budget::with_layers(128);
         paint_line_boxes_with_context(&mut sink, view, frag, &ctx, &mut budget, &mut Vec::new());
         let color = crate::selected_text::Highlight::DEFAULT.background;
         let highlight = sink.fills.iter().find(|(_, c)| *c == color).expect("highlight rect");

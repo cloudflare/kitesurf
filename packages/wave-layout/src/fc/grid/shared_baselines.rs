@@ -5,6 +5,7 @@
 //! Baseline groups shared across subgrids and inline-axis track growth.
 
 use super::*;
+use crate::fc::align::{block_start_side, inline_start_side};
 
 /// A baseline-aligned item of a subgrid, in the coordinates of the grid that holds the record.
 #[derive(Clone, Debug)]

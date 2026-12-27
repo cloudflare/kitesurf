@@ -12,7 +12,7 @@ use smallvec::SmallVec;
 
 use crate::context::{ConstraintSpace, SharedSpaces};
 use crate::fragment::Look;
-use crate::BoxId;
+use crate::{BoxId, DenseBits};
 
 /// Boxes whose questions are kept. Each takes about 50 bytes, and a page where containers measure
 /// more boxes than this needs the memory for other things.
@@ -53,54 +53,37 @@ impl Request {
 /// cache: a dirty box, and the boxes around it, lose their marks when their validity moves.
 #[derive(Clone, Debug, Default)]
 pub(super) struct Marks {
-    words: Vec<u64>,
+    bits: DenseBits,
 }
 
 impl Marks {
     pub(super) fn set(&mut self, id: BoxId) {
-        let index = id.index() as usize;
-        let word = index / 64;
-        if self.words.len() <= word {
-            self.words.resize(word + 1, 0);
-        }
-        self.words[word] |= 1u64 << (index % 64);
+        self.bits.insert(id.index());
     }
 
     pub(super) fn clear(&mut self, id: BoxId) {
-        let index = id.index() as usize;
-        if let Some(word) = self.words.get_mut(index / 64) {
-            *word &= !(1u64 << (index % 64));
-        }
+        self.bits.remove(id.index());
     }
 
     pub(super) fn is_set(&self, id: BoxId) -> bool {
-        let index = id.index() as usize;
-        self.words
-            .get(index / 64)
-            .is_some_and(|word| word & (1u64 << (index % 64)) != 0)
+        self.bits.contains(id.index())
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.words.iter().all(|&word| word == 0)
+        self.bits.is_empty()
     }
 
     pub(super) fn keep_boxes(&mut self, new_id: impl Fn(BoxId) -> Option<BoxId>) {
-        let mut kept = Marks::default();
-        for (at, &word) in self.words.iter().enumerate() {
-            let mut bits = word;
-            while bits != 0 {
-                let bit = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                let index = at * 64 + bit;
-                let Some(id) = u32::try_from(index).ok().and_then(BoxId::from_index) else {
-                    continue;
-                };
-                if let Some(id) = new_id(id) {
-                    kept.set(id);
-                }
+        let mut kept = DenseBits::default();
+        for index in self.bits.indices() {
+            let Some(id) = BoxId::from_index(index) else {
+                continue;
+            };
+            if let Some(id) = new_id(id) {
+                kept.insert(id.index());
             }
         }
-        *self = kept;
+        self.bits = kept;
     }
 }
 

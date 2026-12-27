@@ -23,6 +23,8 @@ use style::values::generics::basic_shape::{
     GenericShapeCommand,
 };
 use kurbo::{BezPath, PathEl, Point};
+use std::cell::RefCell;
+use std::hash::{Hash, Hasher};
 use style::values::generics::image::{
     Circle, Ellipse, EndingShape, GradientFlags, GradientItem, ShapeExtent,
 };
@@ -45,7 +47,7 @@ use crate::borders_shadows::{
 use crate::effects_replaced::EffectLayerSpec;
 use crate::reference_filter::push_reference_filter;
 use crate::{
-    BlendModeKind, BoxShadowParams, ClipShape, FilterOp, GradientSpace, GradientStop,
+    union_rect, BlendModeKind, BoxShadowParams, ClipShape, FilterOp, GradientSpace, GradientStop,
     PaintResourceProvider, Rgba8,
 };
 
@@ -904,6 +906,25 @@ fn signed_area(points: &[Point]) -> f64 {
     sum * 0.5
 }
 
+fn cycle_bounds(cycle: &[Point]) -> [f64; 4] {
+    let mut bounds = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for point in cycle {
+        bounds[0] = bounds[0].min(point.x);
+        bounds[1] = bounds[1].min(point.y);
+        bounds[2] = bounds[2].max(point.x);
+        bounds[3] = bounds[3].max(point.y);
+    }
+    bounds
+}
+fn point_in_bounds(bounds: [f64; 4], point: Point) -> bool {
+    point.x >= bounds[0] && point.y >= bounds[1] && point.x <= bounds[2] && point.y <= bounds[3]
+}
+
 fn point_in_polygon(point: Point, polygon: &[Point]) -> bool {
     let mut inside = false;
     let mut previous = polygon.len().saturating_sub(1);
@@ -943,8 +964,75 @@ fn split_simple_cycles(points: Vec<Point>) -> Vec<Vec<Point>> {
 }
 
 const MAX_CLIP_PATH_POINTS: usize = 2048;
+/// Normalized even-odd paths one thread keeps for the shapes that repeat across a paint.
+const EVENODD_CACHE_ENTRIES: usize = 16;
+/// Inputs above this element count are normalized without being cached.
+const EVENODD_CACHE_MAX_ELEMENTS: usize = 512;
 
+std::thread_local! {
+    static EVENODD_CACHE: RefCell<Vec<(u64, BezPath, BezPath)>> = RefCell::new(Vec::new());
+}
+
+fn hash_point(point: Point, tag: u8, hasher: &mut impl Hasher) {
+    tag.hash(hasher);
+    point.x.to_bits().hash(hasher);
+    point.y.to_bits().hash(hasher);
+}
+
+fn hash_path(path: &BezPath) -> u64 {
+    let mut hasher = rustc_hash::FxHasher::default();
+    path.elements().len().hash(&mut hasher);
+    for element in path.elements() {
+        match *element {
+            PathEl::MoveTo(point) => hash_point(point, 0, &mut hasher),
+            PathEl::LineTo(point) => hash_point(point, 1, &mut hasher),
+            PathEl::QuadTo(control, point) => {
+                hash_point(control, 2, &mut hasher);
+                hash_point(point, 2, &mut hasher);
+            }
+            PathEl::CurveTo(control1, control2, point) => {
+                hash_point(control1, 3, &mut hasher);
+                hash_point(control2, 3, &mut hasher);
+                hash_point(point, 3, &mut hasher);
+            }
+            PathEl::ClosePath => 4u8.hash(&mut hasher),
+        }
+    }
+    hasher.finish()
+}
+
+/// Normalize an even-odd path into disjoint subpaths, reusing the result for a repeated shape.
 fn normalize_evenodd(path: &mut BezPath) {
+    if path.elements().len() > EVENODD_CACHE_MAX_ELEMENTS {
+        normalize_evenodd_uncached(path);
+        return;
+    }
+    let key = hash_path(path);
+    let current: &BezPath = path;
+    let cached = EVENODD_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        cache
+            .iter()
+            .find(|(hash, input, _)| *hash == key && input == current)
+            .map(|(_, _, normalized)| normalized.clone())
+    });
+    if let Some(normalized) = cached {
+        *path = normalized;
+        return;
+    }
+    let input = path.clone();
+    normalize_evenodd_uncached(path);
+    let normalized = path.clone();
+    EVENODD_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= EVENODD_CACHE_ENTRIES {
+            cache.remove(0);
+        }
+        cache.push((key, input, normalized));
+    });
+}
+
+fn normalize_evenodd_uncached(path: &mut BezPath) {
     let mut subpaths: Vec<Vec<Point>> = Vec::new();
     let mut current: Vec<Point> = Vec::new();
     let mut total_points = 0usize;
@@ -1004,12 +1092,18 @@ fn normalize_evenodd(path: &mut BezPath) {
         return;
     }
     let areas: Vec<f64> = cycles.iter().map(|cycle| signed_area(cycle)).collect();
+    let boxes: Vec<[f64; 4]> = cycles.iter().map(|cycle| cycle_bounds(cycle)).collect();
     let mut out = BezPath::new();
     for (index, cycle) in cycles.iter().enumerate() {
+        let point = cycle[0];
         let depth = cycles
             .iter()
             .enumerate()
-            .filter(|(other, polygon)| *other != index && point_in_polygon(cycle[0], polygon))
+            .filter(|(other, polygon)| {
+                *other != index
+                    && point_in_bounds(boxes[*other], point)
+                    && point_in_polygon(point, polygon)
+            })
             .count();
         let reverse = (areas[index] > 0.0) != (depth % 2 == 0);
         out.move_to(cycle[0]);
@@ -1431,19 +1525,6 @@ fn bake_transform_origin(matrix: [f64; 6], origin_x: f32, origin_y: f32) -> [f64
         matrix[4] + ox * (1.0 - matrix[0]) - matrix[2] * oy,
         matrix[5] + oy * (1.0 - matrix[3]) - matrix[1] * ox,
     ]
-}
-
-fn union_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
-    let x0 = a.x.min(b.x);
-    let y0 = a.y.min(b.y);
-    let x1 = (a.x + a.width).max(b.x + b.width);
-    let y1 = (a.y + a.height).max(b.y + b.height);
-    PhysicalRect {
-        x: x0,
-        y: y0,
-        width: (x1 - x0).max(0.0),
-        height: (y1 - y0).max(0.0),
-    }
 }
 
 fn filter_layer_bounds(
@@ -2304,6 +2385,100 @@ pub fn extract_marker_image_layer(
     image_layer_filling(image, Some(node), rect, current, provider)
 }
 
+/// Lower one computed gradient into a background layer that fills the layer's geometry.
+pub(crate) fn gradient_layer(
+    gradient: &style::values::computed::Gradient,
+    geometry: &LayerGeometry,
+    current: &AbsoluteColor,
+) -> BackgroundLayer {
+    let rect = geometry.paint_rect;
+    let (repeat, clip) = (geometry.repeat, Some(geometry.clip.clone()));
+    match gradient {
+        style::values::computed::Gradient::Linear {
+            direction,
+            items,
+            flags,
+            color_interpolation_method,
+            ..
+        } => {
+            let angle_deg = line_direction_degrees(*direction, rect.width, rect.height);
+            let (start, end) = crate::backgrounds_text::linear_gradient_endpoints(rect, angle_deg);
+            let length = (end[0] - start[0]).hypot(end[1] - start[1]);
+            BackgroundLayer::LinearGradient {
+                rect,
+                angle_deg,
+                stops: gradient_stops_linear(items, current, length),
+                space: gradient_space(color_interpolation_method.space),
+                repeating: flags.contains(GradientFlags::REPEATING),
+                repeat,
+                clip,
+            }
+        }
+        style::values::computed::Gradient::Radial {
+            shape,
+            position,
+            items,
+            flags,
+            color_interpolation_method,
+            ..
+        } => {
+            let center = [
+                rect.x + resolve_position_lp(&position.horizontal, rect.width),
+                rect.y + resolve_position_lp(&position.vertical, rect.height),
+            ];
+            let [rx, ry] = match shape {
+                EndingShape::Circle(Circle::Radius(radius)) => {
+                    let r = radius.0.px().max(0.0);
+                    [r, r]
+                }
+                EndingShape::Circle(Circle::Extent(extent)) => {
+                    extent_radii(*extent, center, rect, true)
+                }
+                EndingShape::Ellipse(Ellipse::Radii(rx, ry)) => [
+                    rx.0.resolve(Length::new(rect.width)).px().max(0.0),
+                    ry.0.resolve(Length::new(rect.height)).px().max(0.0),
+                ],
+                EndingShape::Ellipse(Ellipse::Extent(extent)) => {
+                    extent_radii(*extent, center, rect, false)
+                }
+            };
+            BackgroundLayer::RadialGradient {
+                rect,
+                center,
+                radii: [rx, ry],
+                stops: gradient_stops_linear(items, current, rx),
+                space: gradient_space(color_interpolation_method.space),
+                repeating: flags.contains(GradientFlags::REPEATING),
+                repeat,
+                clip,
+            }
+        }
+        style::values::computed::Gradient::Conic {
+            angle,
+            position,
+            items,
+            flags,
+            color_interpolation_method,
+            ..
+        } => {
+            let center = [
+                rect.x + resolve_position_lp(&position.horizontal, rect.width),
+                rect.y + resolve_position_lp(&position.vertical, rect.height),
+            ];
+            BackgroundLayer::ConicGradient {
+                rect,
+                center,
+                angle_deg: angle.degrees(),
+                stops: gradient_stops_conic(items, current),
+                space: gradient_space(color_interpolation_method.space),
+                repeating: flags.contains(GradientFlags::REPEATING),
+                repeat,
+                clip,
+            }
+        }
+    }
+}
+
 #[inline(never)]
 fn image_layer(
     image: &Image,
@@ -2346,97 +2521,7 @@ fn image_layer(
             if g.tile_size[0] <= 0.0 || g.tile_size[1] <= 0.0 {
                 return None;
             }
-            match gradient.as_ref() {
-                style::values::computed::Gradient::Linear {
-                    direction,
-                    items,
-                    flags,
-                    color_interpolation_method,
-                    ..
-                } => {
-                    let angle_deg =
-                        line_direction_degrees(*direction, g.paint_rect.width, g.paint_rect.height);
-                    let (start, end) =
-                        crate::backgrounds_text::linear_gradient_endpoints(g.paint_rect, angle_deg);
-                    let length = (end[0] - start[0]).hypot(end[1] - start[1]);
-                    let stops = gradient_stops_linear(items, current, length);
-                    Some(BackgroundLayer::LinearGradient {
-                        rect: g.paint_rect,
-                        angle_deg,
-                        stops,
-                        space: gradient_space(color_interpolation_method.space),
-                        repeating: flags.contains(GradientFlags::REPEATING),
-                        repeat: g.repeat,
-                        clip: Some(g.clip),
-                    })
-                }
-                style::values::computed::Gradient::Radial {
-                    shape,
-                    position,
-                    items,
-                    flags,
-                    color_interpolation_method,
-                    ..
-                } => {
-                    let center = [
-                        g.paint_rect.x
-                            + resolve_position_lp(&position.horizontal, g.paint_rect.width),
-                        g.paint_rect.y
-                            + resolve_position_lp(&position.vertical, g.paint_rect.height),
-                    ];
-                    let [rx, ry] = match shape {
-                        EndingShape::Circle(Circle::Radius(radius)) => {
-                            let r = radius.0.px().max(0.0);
-                            [r, r]
-                        }
-                        EndingShape::Circle(Circle::Extent(extent)) => {
-                            extent_radii(*extent, center, g.paint_rect, true)
-                        }
-                        EndingShape::Ellipse(Ellipse::Radii(rx, ry)) => [
-                            rx.0.resolve(Length::new(g.paint_rect.width)).px().max(0.0),
-                            ry.0.resolve(Length::new(g.paint_rect.height)).px().max(0.0),
-                        ],
-                        EndingShape::Ellipse(Ellipse::Extent(extent)) => {
-                            extent_radii(*extent, center, g.paint_rect, false)
-                        }
-                    };
-                    Some(BackgroundLayer::RadialGradient {
-                        rect: g.paint_rect,
-                        center,
-                        radii: [rx, ry],
-                        stops: gradient_stops_linear(items, current, rx),
-                        space: gradient_space(color_interpolation_method.space),
-                        repeating: flags.contains(GradientFlags::REPEATING),
-                        repeat: g.repeat,
-                        clip: Some(g.clip),
-                    })
-                }
-                style::values::computed::Gradient::Conic {
-                    angle,
-                    position,
-                    items,
-                    flags,
-                    color_interpolation_method,
-                    ..
-                } => {
-                    let center = [
-                        g.paint_rect.x
-                            + resolve_position_lp(&position.horizontal, g.paint_rect.width),
-                        g.paint_rect.y
-                            + resolve_position_lp(&position.vertical, g.paint_rect.height),
-                    ];
-                    Some(BackgroundLayer::ConicGradient {
-                        rect: g.paint_rect,
-                        center,
-                        angle_deg: angle.degrees(),
-                        stops: gradient_stops_conic(items, current),
-                        space: gradient_space(color_interpolation_method.space),
-                        repeating: flags.contains(GradientFlags::REPEATING),
-                        repeat: g.repeat,
-                        clip: Some(g.clip),
-                    })
-                }
-            }
+            Some(gradient_layer(gradient, &g, current))
         }
         Image::Image(color) => Some(BackgroundLayer::Solid {
             color: resolve_color(color, current),
@@ -3605,6 +3690,36 @@ mod tests {
             })
             .expect("computed style");
         assert_eq!(mask.expect("mask").layers.len(), cap);
+    }
+
+    #[test]
+    fn normalize_evenodd_reuses_a_repeated_shape() {
+        let polygon = || {
+            let mut path = BezPath::new();
+            path.move_to(Point::new(0.0, 0.0));
+            path.line_to(Point::new(40.0, 0.0));
+            path.line_to(Point::new(40.0, 40.0));
+            path.line_to(Point::new(0.0, 40.0));
+            path.close_path();
+            path.move_to(Point::new(10.0, 10.0));
+            path.line_to(Point::new(10.0, 20.0));
+            path.line_to(Point::new(20.0, 20.0));
+            path.line_to(Point::new(20.0, 10.0));
+            path.close_path();
+            path
+        };
+        let mut first = polygon();
+        normalize_evenodd(&mut first);
+        let mut second = polygon();
+        normalize_evenodd(&mut second);
+        assert_eq!(first, second);
+        let mut third = polygon();
+        third.move_to(Point::new(50.0, 50.0));
+        third.line_to(Point::new(60.0, 50.0));
+        third.line_to(Point::new(50.0, 60.0));
+        third.close_path();
+        normalize_evenodd(&mut third);
+        assert_ne!(first, third, "a different shape must not hit the cache");
     }
 
     #[test]

@@ -4,12 +4,11 @@
 
 //! CSS compositing effects and replaced-element painting.
 
-use crate::backgrounds_text::{linear_gradient_endpoints, BackgroundLayer};
+use crate::backgrounds_text::BackgroundLayer;
 use crate::borders_shadows::{CornerRadius, CornerShape};
 use crate::style_extract::{
-    extent_radii, gradient_space, gradient_stops_conic, gradient_stops_linear, layer_geometry,
-    line_direction_degrees, nth_layer, resolve_color, resolve_position_lp, rounded_clip_shape,
-    IntrinsicSize, LayerGeometry, LayerLists,
+    gradient_layer, layer_geometry, nth_layer, resolve_color, rounded_clip_shape, IntrinsicSize,
+    LayerGeometry, LayerLists,
 };
 use crate::{BlendModeKind, ClipShape, FilterOp, PaintPartKind, PaintResourceProvider, PaintSink};
 use style::color::AbsoluteColor;
@@ -18,7 +17,6 @@ use style::values::computed::url::ComputedUrl;
 use style::values::computed::{
     BackgroundOrigin, Image, Length, LengthPercentage, MaskComposite, MaskMode, Percentage,
 };
-use style::values::generics::image::{Circle, Ellipse, EndingShape, GradientFlags};
 use wave_dom::NodeId;
 use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 
@@ -150,10 +148,10 @@ fn expanded_filter_clip(rect: PhysicalRect, filters: &[FilterOp]) -> ClipShape {
 }
 
 /// Push an element's transform, clip, backdrop, and opacity/blend effects.
-pub fn push_effects<S: PaintSink>(
+pub(crate) fn push_effects<S: PaintSink>(
     sink: &mut S,
     spec: &EffectLayerSpec,
-    layer_budget_remaining: &mut usize,
+    budget: &mut crate::Budget,
 ) -> ActiveEffectGuard {
     let mut guard = ActiveEffectGuard::default();
     if let Some(matrix) = spec.transform {
@@ -170,8 +168,7 @@ pub fn push_effects<S: PaintSink>(
     // The outermost layer blends with the page, so a filter layer carries the blend mode. It also
     // carries the opacity, unless the filtered backdrop has to be drawn inside it first.
     let filter_alpha = if has_backdrop { 1.0 } else { alpha };
-    if has_filters && *layer_budget_remaining > 0 {
-        *layer_budget_remaining -= 1;
+    if has_filters && budget.take_layer() {
         let layer_clip = spec
             .filter_bounds
             .map(|rect| expanded_filter_clip(rect, &spec.filters));
@@ -198,8 +195,7 @@ pub fn push_effects<S: PaintSink>(
             || spec.clip_path.is_some()
             || has_backdrop
     };
-    if needs_layer && *layer_budget_remaining > 0 {
-        *layer_budget_remaining -= 1;
+    if needs_layer && budget.take_layer() {
         let blend_mode = if guard.pushed_filter {
             BlendModeKind::Normal
         } else {
@@ -217,18 +213,18 @@ pub fn push_effects<S: PaintSink>(
 }
 
 /// Pop effects pushed by [`push_effects`] in reverse order and restore budget.
-pub fn pop_effects<S: PaintSink>(
+pub(crate) fn pop_effects<S: PaintSink>(
     sink: &mut S,
     guard: ActiveEffectGuard,
-    layer_budget_remaining: &mut usize,
+    budget: &mut crate::Budget,
 ) {
     if guard.pushed_layer {
         sink.pop_layer();
-        *layer_budget_remaining = (*layer_budget_remaining).saturating_add(1);
+        budget.give_layer();
     }
     if guard.pushed_filter {
         sink.pop_layer();
-        *layer_budget_remaining = (*layer_budget_remaining).saturating_add(1);
+        budget.give_layer();
     }
     if guard.pushed_clip {
         sink.pop_clip();
@@ -724,90 +720,7 @@ fn mask_gradient_layer(
     if rect.width <= 0.0 || rect.height <= 0.0 {
         return None;
     }
-    match gradient {
-        style::values::computed::Gradient::Linear {
-            direction,
-            items,
-            flags,
-            color_interpolation_method,
-            ..
-        } => {
-            let angle_deg = line_direction_degrees(*direction, rect.width, rect.height);
-            let (start, end) = linear_gradient_endpoints(rect, angle_deg);
-            let length = (end[0] - start[0]).hypot(end[1] - start[1]);
-            Some(BackgroundLayer::LinearGradient {
-                rect,
-                angle_deg,
-                stops: gradient_stops_linear(items, current, length),
-                space: gradient_space(color_interpolation_method.space),
-                repeating: flags.contains(GradientFlags::REPEATING),
-                repeat: geometry.repeat,
-                clip: Some(geometry.clip.clone()),
-            })
-        }
-        style::values::computed::Gradient::Radial {
-            shape,
-            position,
-            items,
-            flags,
-            color_interpolation_method,
-            ..
-        } => {
-            let center = [
-                rect.x + resolve_position_lp(&position.horizontal, rect.width),
-                rect.y + resolve_position_lp(&position.vertical, rect.height),
-            ];
-            let [rx, ry] = match shape {
-                EndingShape::Circle(Circle::Radius(radius)) => {
-                    let r = radius.0.px().max(0.0);
-                    [r, r]
-                }
-                EndingShape::Circle(Circle::Extent(extent)) => {
-                    extent_radii(*extent, center, rect, true)
-                }
-                EndingShape::Ellipse(Ellipse::Radii(rx, ry)) => [
-                    rx.0.resolve(Length::new(rect.width)).px().max(0.0),
-                    ry.0.resolve(Length::new(rect.height)).px().max(0.0),
-                ],
-                EndingShape::Ellipse(Ellipse::Extent(extent)) => {
-                    extent_radii(*extent, center, rect, false)
-                }
-            };
-            Some(BackgroundLayer::RadialGradient {
-                rect,
-                center,
-                radii: [rx, ry],
-                stops: gradient_stops_linear(items, current, rx),
-                space: gradient_space(color_interpolation_method.space),
-                repeating: flags.contains(GradientFlags::REPEATING),
-                repeat: geometry.repeat,
-                clip: Some(geometry.clip.clone()),
-            })
-        }
-        style::values::computed::Gradient::Conic {
-            angle,
-            position,
-            items,
-            flags,
-            color_interpolation_method,
-            ..
-        } => {
-            let center = [
-                rect.x + resolve_position_lp(&position.horizontal, rect.width),
-                rect.y + resolve_position_lp(&position.vertical, rect.height),
-            ];
-            Some(BackgroundLayer::ConicGradient {
-                rect,
-                center,
-                angle_deg: angle.degrees(),
-                stops: gradient_stops_conic(items, current),
-                space: gradient_space(color_interpolation_method.space),
-                repeating: flags.contains(GradientFlags::REPEATING),
-                repeat: geometry.repeat,
-                clip: Some(geometry.clip.clone()),
-            })
-        }
-    }
+    Some(gradient_layer(gradient, geometry, current))
 }
 
 #[cfg(test)]
@@ -824,6 +737,11 @@ mod tests {
     use style::values::computed::{Length, LengthPercentage, Percentage};
     use wave_dom::NodeId;
     use wave_layout::geometry::PhysicalRect;
+
+    /// An effect-layer budget with `count` layers and no work meter.
+    fn layers(count: usize) -> crate::Budget {
+        crate::Budget::with_layers(count)
+    }
 
     #[derive(Default)]
     struct RecordingSink {
@@ -988,9 +906,9 @@ mod tests {
             filter_bounds: Some(border_rect),
         };
         let mut sink = RecordingSink::default();
-        let mut budget = 2;
+        let mut budget = layers(2);
         let guard = push_effects(&mut sink, &spec, &mut budget);
-        assert_eq!(budget, 0);
+        assert_eq!(budget.layers, 0);
         assert_eq!(
             sink.ops,
             [
@@ -1010,7 +928,7 @@ mod tests {
         ));
         sink.ops.clear();
         pop_effects(&mut sink, guard, &mut budget);
-        assert_eq!(budget, 2);
+        assert_eq!(budget.layers, 2);
         assert_eq!(sink.ops, ["/layer", "/layer", "/clip", "/transform"]);
     }
 
@@ -1023,7 +941,7 @@ mod tests {
             ..EffectLayerSpec::default()
         };
         let mut sink = RecordingSink::default();
-        let mut budget = 4;
+        let mut budget = layers(4);
         push_effects(&mut sink, &spec, &mut budget);
         assert_eq!(sink.ops, ["filter", "layer"]);
         assert_eq!(sink.layer, Some((BlendModeKind::Multiply, 0.5)));
@@ -1037,17 +955,17 @@ mod tests {
             ..EffectLayerSpec::default()
         };
         let mut sink = RecordingSink::default();
-        let mut budget = 1;
+        let mut budget = layers(1);
         let outer = push_effects(&mut sink, &spec, &mut budget);
-        assert_eq!(budget, 0);
+        assert_eq!(budget.layers, 0);
         assert_eq!(sink.layer, Some((BlendModeKind::Normal, 0.25)));
         let inner = push_effects(&mut sink, &spec, &mut budget);
-        assert_eq!(budget, 0);
+        assert_eq!(budget.layers, 0);
         assert_eq!(sink.ops, ["filter", "layer"]);
         pop_effects(&mut sink, inner, &mut budget);
-        assert_eq!(budget, 0);
+        assert_eq!(budget.layers, 0);
         pop_effects(&mut sink, outer, &mut budget);
-        assert_eq!(budget, 1);
+        assert_eq!(budget.layers, 1);
         assert_eq!(sink.ops, ["filter", "layer", "/layer"]);
 
         let identity_filter_spec = EffectLayerSpec {
@@ -1068,14 +986,14 @@ mod tests {
             ..EffectLayerSpec::default()
         };
         let mut sink = RecordingSink::default();
-        let mut budget = 1;
+        let mut budget = layers(1);
         let guard = push_effects(&mut sink, &spec, &mut budget);
-        assert_eq!(budget, 0);
+        assert_eq!(budget.layers, 0);
         assert_eq!(sink.ops, ["layer"]);
         assert_eq!(sink.layer, Some((BlendModeKind::Normal, 1.0)));
         assert_eq!(sink.layer_clips, vec![None]);
         pop_effects(&mut sink, guard, &mut budget);
-        assert_eq!(budget, 1);
+        assert_eq!(budget.layers, 1);
         assert_eq!(sink.ops, ["layer", "/layer"]);
     }
 
@@ -1088,7 +1006,7 @@ mod tests {
             ..EffectLayerSpec::default()
         };
         let mut sink = RecordingSink::default();
-        let mut budget = 1;
+        let mut budget = layers(1);
         let guard = push_effects(&mut sink, &spec, &mut budget);
         assert_eq!(sink.layer_clips, vec![None]);
         pop_effects(&mut sink, guard, &mut budget);
@@ -1104,7 +1022,7 @@ mod tests {
             ..EffectLayerSpec::default()
         };
         let mut sink = RecordingSink::default();
-        let mut budget = 1;
+        let mut budget = layers(1);
         let guard = push_effects(&mut sink, &spec, &mut budget);
         let Some(Some(ClipShape::Rect(clip))) = sink.layer_clips.first() else {
             panic!("expected filter layer clip, got {:?}", sink.layer_clips);
@@ -1126,7 +1044,7 @@ mod tests {
             ..EffectLayerSpec::default()
         };
         let mut sink = RecordingSink::default();
-        let mut budget = 1;
+        let mut budget = layers(1);
         let guard = push_effects(&mut sink, &spec, &mut budget);
         let Some(Some(ClipShape::Rect(clip))) = sink.layer_clips.first() else {
             panic!("expected filter layer clip, got {:?}", sink.layer_clips);
@@ -1144,7 +1062,7 @@ mod tests {
             ..EffectLayerSpec::default()
         };
         let mut sink = RecordingSink::default();
-        let mut budget = 1;
+        let mut budget = layers(1);
         let guard = push_effects(&mut sink, &spec, &mut budget);
         assert_eq!(sink.layer_clips, vec![None]);
         pop_effects(&mut sink, guard, &mut budget);

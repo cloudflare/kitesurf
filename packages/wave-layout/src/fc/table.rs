@@ -9,7 +9,9 @@ use crate::box_tree::{BoxKind, BoxNode, BoxTree};
 use crate::context::{ConstraintSpace, ExclusionSpace, KeyHasher, OuterHeights};
 use crate::fc::block::{cell_block_sizing, ratio_border_box, solve_auto_margins};
 use crate::fc::replaced_oof::{attach_in_tree_order, place_oof_candidates, PlacedOof};
-use crate::fc::{border_box_size, content_box_size, rect, relative_offset, union_rect, LayoutCtx};
+use crate::fc::{
+    border_box_size, box_border_size, content_box_size, rect, relative_offset, union_rect, LayoutCtx,
+};
 use crate::fragment::{FragmentInit, LayoutCache};
 use crate::geometry::{
     Direction, IntrinsicSizes, LogicalRect, LogicalSize, PhysicalEdges, PhysicalRect, PhysicalSize,
@@ -491,19 +493,7 @@ impl CellScratch {
 }
 
 fn logical_slot_indices(mode: WritingMode, dir: Direction) -> (usize, usize, usize, usize) {
-    let probe = PhysicalEdges {
-        top: 0.0,
-        right: 1.0,
-        bottom: 2.0,
-        left: 3.0,
-    }
-    .to_logical(mode, dir);
-    (
-        probe.inline_start as usize,
-        probe.inline_end as usize,
-        probe.block_start as usize,
-        probe.block_end as usize,
-    )
+    crate::fc::align::side_indices(mode, dir)
 }
 
 fn vertical_table_style(style: &BoxStyle, mode: WritingMode, dir: Direction) -> BoxStyle {
@@ -2964,10 +2954,6 @@ pub(crate) fn edges(values: E4) -> E4 { values.map(|v| v.max(0.0)) }
 pub(crate) fn padding_edges(style: &BoxStyle, basis: f32) -> E4 { style.padding().map(|v| v.resolve(basis).max(0.0)) }
 #[rustfmt::skip]
 pub(crate) fn margin_edges(margin: [LengthPctAuto; 4], basis: f32) -> E4 { margin.map(|v| v.resolve(Some(basis)).unwrap_or(0.0)) }
-#[rustfmt::skip]
-pub(crate) fn box_border_size(style: &BoxStyle, value: f32, inset: f32) -> f32 {
-    border_box_size(value, inset, style.box_sizing)
-}
 #[rustfmt::skip]
 pub(crate) fn cell_border(style: &BoxStyle, collapsed: Option<&Collapsed>, cell: &Cell) -> E4 {
     collapsed.map_or_else(|| edges(style.border), |grid| grid.cell_edges(cell))

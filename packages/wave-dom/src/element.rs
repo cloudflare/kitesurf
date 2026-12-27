@@ -22,6 +22,9 @@ use stylo_dom::ElementState;
 use crate::text_buf::{more_than_eighth_spare, InternedStr, StringInterner, TextSpan};
 use crate::NodeId;
 
+/// Slot returned when the attribute pool cannot grow; readers treat it as empty.
+pub(crate) const ATTR_SLOT_OVERFLOW: u32 = u32::MAX;
+
 const _: () = assert!(size_of::<NamespaceId>() == 1);
 const _: () = assert!(size_of::<AttrEntry>() <= 16);
 #[cfg(all(not(debug_assertions), target_pointer_width = "64"))]
@@ -230,7 +233,12 @@ impl AttrPool {
     /// Return the attribute slice for `el`.
     pub fn attrs(&self, el: &ElementData) -> &[AttrEntry] {
         let start = el.attr_start as usize;
-        let end = start + el.attr_len() as usize;
+        let Some(end) = start.checked_add(el.attr_len() as usize) else {
+            return &[];
+        };
+        if end > self.attrs.len() {
+            return &[];
+        }
         &self.attrs[start..end]
     }
 
@@ -242,7 +250,12 @@ impl AttrPool {
     /// Return the parsed class-token slice for `el`.
     pub fn classes(&self, el: &ElementData) -> &[AtomIdent] {
         let start = el.class_start as usize;
-        let end = start + el.class_len() as usize;
+        let Some(end) = start.checked_add(el.class_len() as usize) else {
+            return &[];
+        };
+        if end > self.classes.len() {
+            return &[];
+        }
         &self.classes[start..end]
     }
 
@@ -295,7 +308,9 @@ impl AttrPool {
 
     /// Push a freshly parsed attribute entry at the pool tail.
     pub(crate) fn push_attr(&mut self, entry: AttrEntry, prefix: Option<Prefix>) -> u32 {
-        let slot = u32::try_from(self.attrs.len()).expect("attribute pool exceeded u32");
+        let Ok(slot) = u32::try_from(self.attrs.len()) else {
+            return ATTR_SLOT_OVERFLOW;
+        };
         self.attrs.push(entry);
         self.added_bytes += size_of::<AttrEntry>();
         if let Some(p) = prefix {
@@ -305,7 +320,11 @@ impl AttrPool {
     }
 
     fn push_classes(&mut self, el: &mut ElementData, value: &str) {
-        let start = u32::try_from(self.classes.len()).expect("class pool exceeded u32");
+        let Ok(start) = u32::try_from(self.classes.len()) else {
+            el.class_start = 0;
+            el.set_class_len(0);
+            return;
+        };
         for part in value.split_ascii_whitespace() {
             self.classes.push(AtomIdent::from(part));
         }
@@ -872,7 +891,7 @@ impl ElementData {
         let sets_link = is_link_href(&local, ns) && is_link_element(&self.local_name, self.ns);
         let interned = pool.store_value(interner, value, affects_id);
         if self.attr_len() == 0 {
-            self.attr_start = u32::try_from(pool.attrs.len()).expect("attribute pool exceeded u32");
+            self.attr_start = u32::try_from(pool.attrs.len()).unwrap_or(ATTR_SLOT_OVERFLOW);
         }
         let slot = pool.push_attr(
             AttrEntry {
@@ -882,6 +901,9 @@ impl ElementData {
             },
             prefix,
         );
+        if slot == ATTR_SLOT_OVERFLOW {
+            return slot;
+        }
         self.set_attr_len(self.attr_len().saturating_add(1));
         self.flags |= flag;
         if sets_link {
@@ -906,17 +928,28 @@ impl ElementData {
         let len = self.attr_len() as usize;
         if len == 0 {
             let slot = pool.push_attr(entry, prefix);
+            if slot == ATTR_SLOT_OVERFLOW {
+                return slot;
+            }
             self.attr_start = slot;
             self.set_attr_len(1);
             return slot;
         }
         if start + len == pool.attrs.len() {
             let slot = pool.push_attr(entry, prefix);
+            if slot == ATTR_SLOT_OVERFLOW {
+                return slot;
+            }
             self.set_attr_len(self.attr_len().saturating_add(1));
             return slot;
         }
         // Relocate the small slice to the pool tail when a mutator appends later.
-        let new_start = u32::try_from(pool.attrs.len()).expect("attribute pool exceeded u32");
+        let Ok(new_start) = u32::try_from(pool.attrs.len()) else {
+            return ATTR_SLOT_OVERFLOW;
+        };
+        if pool.attrs.len().saturating_add(len + 1) > u32::MAX as usize {
+            return ATTR_SLOT_OVERFLOW;
+        }
         for offset in 0..len {
             let old_slot = (start + offset) as u32;
             let cloned = pool.attrs[start + offset].clone();
@@ -929,6 +962,9 @@ impl ElementData {
             }
         }
         let slot = pool.push_attr(entry, prefix);
+        if slot == ATTR_SLOT_OVERFLOW {
+            return slot;
+        }
         self.attr_start = new_start;
         self.set_attr_len(self.attr_len().saturating_add(1));
         slot

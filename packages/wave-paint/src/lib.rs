@@ -28,7 +28,6 @@ use wave_layout::fragment::FragmentTree;
 use wave_layout::geometry::{PhysicalEdges, PhysicalPoint, PhysicalRect, PhysicalSize};
 use wave_layout::view::{LayoutView, Piece, Rounded};
 use style::values::computed::BackgroundClip;
-use wave_text::fonts::FontRegistry;
 
 /// Premultiplied-independent 8-bit RGBA color.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -526,6 +525,63 @@ pub(crate) const DEFAULT_MAX_LAYERS: u32 = 128;
 /// Retained glyph scratch capacity above this glyph count is released after a paint.
 const PAINT_SCRATCH_KEEP: usize = 1024;
 
+/// Paint work still affordable in one pass: contour points, repeated SVG tiles and effect layers.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Budget {
+    /// Work units left, or `None` when the pass is unmetered.
+    pub work: Option<u64>,
+    /// Effect layers still allowed.
+    pub layers: usize,
+}
+
+impl Budget {
+    /// A budget that only caps effect layers.
+    pub(crate) fn with_layers(layers: usize) -> Self {
+        Self { work: None, layers }
+    }
+
+    /// Spend `n` units, or fail without spending when they do not fit.
+    pub(crate) fn charge(&mut self, n: u64) -> bool {
+        let Some(left) = self.work.as_mut() else {
+            return true;
+        };
+        if *left < n {
+            return false;
+        }
+        *left -= n;
+        true
+    }
+
+    /// Drop up to `n` units.
+    pub(crate) fn drain(&mut self, n: u64) {
+        if let Some(left) = self.work.as_mut() {
+            *left = left.saturating_sub(n);
+        }
+    }
+
+    /// Work one of `count` items may cost, or `u64::MAX` when the pass is unmetered.
+    pub(crate) fn per_item(&self, count: u64) -> u64 {
+        match self.work {
+            Some(left) => left / count.max(1),
+            None => u64::MAX,
+        }
+    }
+
+    /// Take one effect layer, or fail when the cap is reached.
+    pub(crate) fn take_layer(&mut self) -> bool {
+        let Some(left) = self.layers.checked_sub(1) else {
+            return false;
+        };
+        self.layers = left;
+        true
+    }
+
+    /// Give back one effect layer taken by `take_layer`.
+    pub(crate) fn give_layer(&mut self) {
+        self.layers = self.layers.saturating_add(1);
+    }
+}
+
 /// Top-level paint coordinator over a laid-out `LayoutView`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DisplayListBuilder {
@@ -558,6 +614,7 @@ impl DisplayListBuilder {
     }
 
     /// Paint a laid-out `FragmentTree` into `sink` in CSS Appendix E stacking order.
+    #[allow(clippy::too_many_arguments)]
     pub fn paint_document<S: PaintSink>(
         &mut self,
         doc: &Document,
@@ -566,30 +623,7 @@ impl DisplayListBuilder {
         viewport_clip: PhysicalRect,
         sink: &mut S,
     ) -> &stacking::StackingPlan {
-        self.paint_view_impl(
-            doc,
-            LayoutView::for_paint(fragments),
-            scroll,
-            viewport_clip,
-            sink,
-            None,
-            None,
-            None,
-        )
-    }
-
-    /// Paint a laid-out `LayoutView` into `sink` in CSS Appendix E stacking order.
-    #[allow(clippy::too_many_arguments)]
-    pub fn paint_view<S: PaintSink>(
-        &mut self,
-        doc: &Document,
-        view: LayoutView<'_>,
-        scroll: &wave_layout::query::ScrollState,
-        viewport_clip: PhysicalRect,
-        sink: &mut S,
-        fonts: &FontRegistry,
-    ) -> &stacking::StackingPlan {
-        self.paint_view_with_resources(doc, view, scroll, viewport_clip, sink, None, fonts)
+        self.paint_document_inner(doc, fragments, scroll, viewport_clip, sink, None, None)
     }
 
     /// Paint with host-supplied resources for replaced elements and backgrounds.
@@ -604,41 +638,7 @@ impl DisplayListBuilder {
         sink: &mut S,
         resources: Option<&dyn PaintResourceProvider>,
     ) -> &stacking::StackingPlan {
-        self.paint_view_impl(
-            doc,
-            LayoutView::for_paint(fragments),
-            scroll,
-            viewport_clip,
-            sink,
-            resources,
-            None,
-            None,
-        )
-    }
-
-    /// Paint a `LayoutView` with host-supplied resources for replaced elements and backgrounds.
-    #[allow(clippy::too_many_arguments)]
-    #[cfg_attr(hotpath_wasm, hotpath::measure)]
-    pub fn paint_view_with_resources<S: PaintSink>(
-        &mut self,
-        doc: &Document,
-        view: LayoutView<'_>,
-        scroll: &wave_layout::query::ScrollState,
-        viewport_clip: PhysicalRect,
-        sink: &mut S,
-        resources: Option<&dyn PaintResourceProvider>,
-        fonts: &FontRegistry,
-    ) -> &stacking::StackingPlan {
-        self.paint_view_impl(
-            doc,
-            view,
-            scroll,
-            viewport_clip,
-            sink,
-            resources,
-            None,
-            Some(fonts),
-        )
+        self.paint_document_inner(doc, fragments, scroll, viewport_clip, sink, resources, None)
     }
 
     /// Paint with host-supplied resources, reusing style facts kept across the pages of a print.
@@ -653,56 +653,30 @@ impl DisplayListBuilder {
         resources: Option<&dyn PaintResourceProvider>,
         cache: &mut stacking::PlanStyleCache,
     ) -> &stacking::StackingPlan {
-        self.paint_view_impl(
+        self.paint_document_inner(
             doc,
-            LayoutView::for_paint(fragments),
+            fragments,
             scroll,
             viewport_clip,
             sink,
             resources,
             Some(cache),
-            None,
-        )
-    }
-
-    /// Paint a `LayoutView` with host-supplied resources, reusing style facts across pages.
-    #[allow(clippy::too_many_arguments)]
-    pub fn paint_view_with_resources_cached<S: PaintSink>(
-        &mut self,
-        doc: &Document,
-        view: LayoutView<'_>,
-        scroll: &wave_layout::query::ScrollState,
-        viewport_clip: PhysicalRect,
-        sink: &mut S,
-        resources: Option<&dyn PaintResourceProvider>,
-        cache: &mut stacking::PlanStyleCache,
-        fonts: &FontRegistry,
-    ) -> &stacking::StackingPlan {
-        self.paint_view_impl(
-            doc,
-            view,
-            scroll,
-            viewport_clip,
-            sink,
-            resources,
-            Some(cache),
-            Some(fonts),
         )
     }
 
     #[allow(clippy::too_many_arguments)]
     #[cfg_attr(hotpath_wasm, hotpath::measure)]
-    fn paint_view_impl<S: PaintSink>(
+    fn paint_document_inner<S: PaintSink>(
         &mut self,
         doc: &Document,
-        view: LayoutView<'_>,
+        fragments: &FragmentTree,
         scroll: &wave_layout::query::ScrollState,
         viewport_clip: PhysicalRect,
         sink: &mut S,
         resources: Option<&dyn PaintResourceProvider>,
         cache: Option<&mut stacking::PlanStyleCache>,
-        _fonts: Option<&FontRegistry>,
     ) -> &stacking::StackingPlan {
+        let view = LayoutView::for_paint(fragments);
         let styles = BoxStyles::new(doc, resources);
         let clip_radii = |piece: Piece| -> [borders_shadows::CornerRadius; 4] {
             let radii = view.border_box(piece).and_then(|Rounded(border)| {
@@ -745,13 +719,16 @@ impl DisplayListBuilder {
                     _ => None,
                 })
         });
-        let mut work_budget = self
-            .work_budget
-            .map(|_| backgrounds_text::PAINT_WORK_BUDGET);
+        let mut budget = Budget {
+            work: self
+                .work_budget
+                .map(|_| backgrounds_text::PAINT_WORK_BUDGET),
+            layers: self.max_layers as usize,
+        };
         let paint_canvas =
             |sink: &mut S,
              canvas: &mut Option<(NodeId, Vec<backgrounds_text::BackgroundLayer>)>,
-             work_budget: &mut Option<u64>| {
+             budget: &mut Budget| {
                 let Some((node, layers)) = canvas.take() else {
                     return;
                 };
@@ -763,18 +740,17 @@ impl DisplayListBuilder {
                         [borders_shadows::CornerRadius::ZERO; 4],
                         viewport_clip,
                         &layers,
-                        work_budget,
+                        budget,
                     );
                 }
             };
         let mut canvas_painted = false;
         if canvas_entry.is_none() {
-            paint_canvas(sink, &mut canvas, &mut work_budget);
+            paint_canvas(sink, &mut canvas, &mut budget);
             canvas_painted = true;
         }
         self.glyph_scratch.clear();
         let selection = selected_text::SelectedTexts::of(doc);
-        let mut layer_budget = self.max_layers as usize;
         self.frames.clear();
         let frames = &mut self.frames;
         let mut suppressed_depth: u32 = 0;
@@ -788,7 +764,7 @@ impl DisplayListBuilder {
                     styles,
                     view,
                     sink,
-                    &mut layer_budget,
+                    &mut budget,
                     &mut *frames,
                     &mut suppressed_depth,
                 );
@@ -797,7 +773,7 @@ impl DisplayListBuilder {
             if !canvas_painted && canvas_entry == Some(index) {
                 canvas_painted = true;
                 if suppressed_depth == 0 {
-                    paint_canvas(sink, &mut canvas, &mut work_budget);
+                    paint_canvas(sink, &mut canvas, &mut budget);
                 }
             }
             if suppressed_depth > 0 {
@@ -853,10 +829,9 @@ impl DisplayListBuilder {
                 propagated_node,
                 resources,
                 selection.as_ref(),
-                &mut layer_budget,
+                &mut budget,
                 &mut self.glyph_scratch,
                 &mut self.line_scratch,
-                &mut work_budget,
             );
             if pseudo.is_some() {
                 sink.end_pseudo();
@@ -868,14 +843,14 @@ impl DisplayListBuilder {
                 styles,
                 view,
                 sink,
-                &mut layer_budget,
+                &mut budget,
                 &mut *frames,
                 &mut suppressed_depth,
             );
             marker_index += 1;
         }
         if !canvas_painted {
-            paint_canvas(sink, &mut canvas, &mut work_budget);
+            paint_canvas(sink, &mut canvas, &mut budget);
         }
         debug_assert!(frames.is_empty());
         self.trim_scratch();
@@ -931,7 +906,7 @@ fn apply_scope_marker<S: PaintSink>(
     styles: BoxStyles<'_>,
     view: LayoutView,
     sink: &mut S,
-    layer_budget: &mut usize,
+    budget: &mut Budget,
     frames: &mut Vec<ActiveFrame>,
     suppressed_depth: &mut u32,
 ) {
@@ -955,7 +930,7 @@ fn apply_scope_marker<S: PaintSink>(
                 node_id,
                 border_rect,
                 sink,
-                layer_budget,
+                budget,
             ) {
                 Some(guard) => frames.push(ActiveFrame::EffectApplied(guard)),
                 None => {
@@ -966,7 +941,7 @@ fn apply_scope_marker<S: PaintSink>(
         }
         stacking::ScopeMarkerKind::EndEffectScope { .. } => match frames.pop() {
             Some(ActiveFrame::EffectApplied(guard)) => {
-                effects_replaced::pop_effects(sink, guard, layer_budget);
+                effects_replaced::pop_effects(sink, guard, budget);
             }
             Some(ActiveFrame::EffectSuppressed) => {
                 *suppressed_depth = suppressed_depth.saturating_sub(1);
@@ -996,7 +971,7 @@ fn begin_effect_scope<S: PaintSink>(
     node_override: Option<NodeId>,
     border_rect_override: Option<PhysicalRect>,
     sink: &mut S,
-    layer_budget: &mut usize,
+    budget: &mut Budget,
 ) -> Option<effects_replaced::ActiveEffectGuard> {
     if !view.contains(piece) {
         return Some(effects_replaced::ActiveEffectGuard::default());
@@ -1031,7 +1006,7 @@ fn begin_effect_scope<S: PaintSink>(
         if spec.opacity <= 0.0 || singular {
             None
         } else {
-            Some(effects_replaced::push_effects(sink, &spec, layer_budget))
+            Some(effects_replaced::push_effects(sink, &spec, budget))
         }
     };
     let pushed = match node_override {
@@ -1109,7 +1084,35 @@ fn element_child(doc: &Document, parent: NodeId, name: &str) -> Option<NodeId> {
     None
 }
 
-fn shift_rect(rect: PhysicalRect, dx: f32, dy: f32) -> PhysicalRect {
+/// A rectangle from its origin and size.
+pub(crate) fn rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
+    PhysicalRect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+/// The smallest rectangle covering both inputs.
+pub(crate) fn union_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
+    let x0 = a.x.min(b.x);
+    let y0 = a.y.min(b.y);
+    let x1 = (a.x + a.width).max(b.x + b.width);
+    let y1 = (a.y + a.height).max(b.y + b.height);
+    rect(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
+/// The overlap of two rectangles, empty when they do not meet.
+pub(crate) fn intersect_rects(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = (a.x + a.width).min(b.x + b.width);
+    let y1 = (a.y + a.height).min(b.y + b.height);
+    rect(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
+pub(crate) fn shift_rect(rect: PhysicalRect, dx: f32, dy: f32) -> PhysicalRect {
     PhysicalRect {
         x: rect.x + dx,
         y: rect.y + dy,
@@ -1344,10 +1347,9 @@ fn paint_fragment_entry<S: PaintSink>(
     propagated_node: Option<NodeId>,
     resources: Option<&dyn PaintResourceProvider>,
     selection: Option<&selected_text::SelectedTexts>,
-    layer_budget: &mut usize,
+    budget: &mut Budget,
     glyph_scratch: &mut Vec<PaintGlyph>,
     line_scratch: &mut backgrounds_text::LineScratch,
-    work_budget: &mut Option<u64>,
 ) {
     let node = view.node(fragment);
     let hidden = view.visibility_hidden(fragment)
@@ -1380,7 +1382,7 @@ fn paint_fragment_entry<S: PaintSink>(
                 view,
                 fragment,
                 &ctx,
-                layer_budget,
+                budget,
                 glyph_scratch,
                 line_scratch,
             );
@@ -1506,7 +1508,7 @@ fn paint_fragment_entry<S: PaintSink>(
             false,
             None,
             outset_shadow_clip,
-            work_budget,
+            budget,
         );
     }
     if let Some(cv) = style.filter(|cv| !suppress_empty_table && style_extract::has_background(cv))
@@ -1559,7 +1561,7 @@ fn paint_fragment_entry<S: PaintSink>(
                         radii,
                         viewport_clip,
                         std::slice::from_ref(&layer),
-                        work_budget,
+                        budget,
                     );
                 }
             } else {
@@ -1589,7 +1591,7 @@ fn paint_fragment_entry<S: PaintSink>(
                             radii,
                             viewport_clip,
                             &layers,
-                            work_budget,
+                            budget,
                         );
                     } else {
                         paint_backgrounds_clipped_to_cells(
@@ -1601,7 +1603,7 @@ fn paint_fragment_entry<S: PaintSink>(
                             &layers,
                             part_cells.into_iter(),
                             paint_origin,
-                            work_budget,
+                            budget,
                         );
                     }
                 }
@@ -1627,7 +1629,7 @@ fn paint_fragment_entry<S: PaintSink>(
                     paint_origin,
                     viewport_clip,
                     resources,
-                    work_budget,
+                    budget,
                 );
             }
         }
@@ -1651,7 +1653,7 @@ fn paint_fragment_entry<S: PaintSink>(
             true,
             radii_xy,
             borders_shadows::OutsetShadowClip::ToBorderShape,
-            work_budget,
+            budget,
         );
     }
     let grid_piece = grid_child_id.unwrap_or(fragment);
@@ -1733,10 +1735,10 @@ fn paint_fragment_entry<S: PaintSink>(
                     );
                     area.extend(hole.reverse_subpaths().elements().iter().copied());
                     sink.push_clip(ClipShape::Path(area));
-                    borders_shadows::paint_borders_with_budget(sink, bounds, &spec, work_budget);
+                    borders_shadows::paint_borders_with_budget(sink, bounds, &spec, budget);
                     sink.pop_clip();
                 } else {
-                    borders_shadows::paint_borders_with_budget(sink, bounds, &spec, work_budget);
+                    borders_shadows::paint_borders_with_budget(sink, bounds, &spec, budget);
                 }
                 if node.is_some() {
                     sink.end_part();
@@ -1779,7 +1781,7 @@ fn paint_fragment_entry<S: PaintSink>(
             radii,
             viewport_clip,
             &[layer],
-            work_budget,
+            budget,
         );
     }
     let text = view.field_text(fragment);
@@ -2000,7 +2002,7 @@ fn paint_backgrounds_clipped_to_cells<S: PaintSink>(
     layers: &[backgrounds_text::BackgroundLayer],
     cells: impl Iterator<Item = PhysicalRect>,
     origin: PhysicalPoint,
-    work_budget: &mut Option<u64>,
+    budget: &mut Budget,
 ) {
     for cell in cells {
         let clip = PhysicalRect {
@@ -2021,7 +2023,7 @@ fn paint_backgrounds_clipped_to_cells<S: PaintSink>(
             radii,
             viewport_clip,
             layers,
-            work_budget,
+            budget,
         );
         sink.pop_clip();
     }
@@ -2037,7 +2039,7 @@ fn paint_table_column_backgrounds<S: PaintSink>(
     grid_origin: PhysicalPoint,
     viewport_clip: PhysicalRect,
     resources: Option<&dyn PaintResourceProvider>,
-    work_budget: &mut Option<u64>,
+    budget: &mut Budget,
 ) {
     let Some(table_cv) = doc.primary_styles(table_node) else {
         return;
@@ -2078,7 +2080,7 @@ fn paint_table_column_backgrounds<S: PaintSink>(
                         grid_end,
                         viewport_clip,
                         resources,
-                        work_budget,
+                        budget,
                     );
                 }
             }
@@ -2105,7 +2107,7 @@ fn paint_table_column_backgrounds<S: PaintSink>(
                 grid_end,
                 viewport_clip,
                 resources,
-                work_budget,
+                budget,
             );
         }
     }
@@ -2124,7 +2126,7 @@ fn paint_table_column_box<S: PaintSink>(
     end: usize,
     viewport_clip: PhysicalRect,
     resources: Option<&dyn PaintResourceProvider>,
-    work_budget: &mut Option<u64>,
+    budget: &mut Budget,
 ) {
     let Some(cv) = doc.primary_styles(node) else {
         return;
@@ -2168,7 +2170,7 @@ fn paint_table_column_box<S: PaintSink>(
             .copied()
             .filter(|cell| cell.x < right - 0.05 && cell.x + cell.width > left + 0.05),
         grid_origin,
-        work_budget,
+        budget,
     );
 }
 
@@ -3955,6 +3957,44 @@ mod tests {
             glyph_clips > 0,
             "span text must be clipped: {:?}",
             sink.events
+        );
+    }
+
+    #[test]
+    fn inline_background_tiles_charge_the_paint_work_budget() {
+        struct TileProvider(u64);
+        impl PaintResourceProvider for TileProvider {
+            fn background_image(&self, _node: NodeId, _url: &str) -> Option<(u64, f32, f32)> {
+                Some((11, 50.0, 50.0))
+            }
+            fn background_image_work(&self, _node: NodeId, _url: &str) -> Option<u64> {
+                Some(self.0)
+            }
+        }
+        let text = "a".repeat(400);
+        let html = format!(
+            "<!doctype html><html><head><style>body{{margin:0;font-size:16px}}\n             span{{background-image:url(a.svg);background-repeat:repeat;background-size:50px 50px}}\n             </style></head><body><div style='width:200px'><span>{text}</span></div></body></html>"
+        );
+        let tiles = |work: u64| -> usize {
+            let (doc, layout) = layout_html(&html);
+            let provider = TileProvider(work);
+            let mut sink = RecordingSink::default();
+            DisplayListBuilder::new().paint_document_with_resources(
+                &doc,
+                layout.fragments(),
+                layout.scroll(),
+                viewport(),
+                &mut sink,
+                Some(&provider),
+            );
+            sink.images.len()
+        };
+        let cheap = tiles(1);
+        assert!(cheap > 0, "an affordable tile cost must paint tiles");
+        assert_eq!(
+            tiles(1_000_000),
+            0,
+            "inline background tiles must stop at the paint work budget"
         );
     }
 

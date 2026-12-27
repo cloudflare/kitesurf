@@ -96,7 +96,7 @@ impl LayoutEngine {
         let around_scrolled = self.around_scrolled();
         let mut counts = [0usize; 6];
         self.visit_frames(|id, fragment, frame| {
-            if self.has_unknown_rows(id, fragment) {
+            if self.print_rows_unknown(id, fragment) {
                 return false;
             }
             counts[0] += 1;
@@ -132,18 +132,6 @@ impl LayoutEngine {
             .flat_map(|(id, _)| std::iter::successors(Some(id), parent))
             .collect()
     }
-
-    /// Whether the rows of the text in `id` depend on more than where its box is: on the text
-    /// beside it in columns, or on a transform that does not only move it.
-    fn has_unknown_rows(&self, id: FragmentId, fragment: &Fragment) -> bool {
-        let is_moved = |matrix: [f32; 6]| matrix[..4] == [1.0, 0.0, 0.0, 1.0];
-        matches!(fragment.payload(), FragmentPayload::Columns(_))
-            || self
-                .fragments
-                .transform(id)
-                .is_some_and(|matrix| !is_moved(matrix))
-            || self.fragments.perspective_transform(id).is_some()
-    }
 }
 
 /// Collects the shaped text that is far from the screen, with the frame it moves in.
@@ -161,7 +149,7 @@ impl FrameWalk for FarTextWalk<'_> {
         frame: BandFrame,
         complex: bool,
     ) -> bool {
-        if self.engine.has_unknown_rows(id, fragment) {
+        if self.engine.print_rows_unknown(id, fragment) {
             return false;
         }
         let has_lines = matches!(fragment.payload(), FragmentPayload::LineRange { .. });

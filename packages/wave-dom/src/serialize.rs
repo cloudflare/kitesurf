@@ -224,15 +224,7 @@ pub fn serialize_exact<'a>(
 /// serializes its children.
 pub fn write_node_outer_html(cx: HtmlContext<'_>, node: NodeId, out: &mut dyn HtmlSink) {
     let mut entered = Vec::new();
-    if is_tree_root(cx.doc, node) {
-        let mut cid = cx.doc.links(node).and_then(|links| links.first_child());
-        while let Some(id) = cid {
-            cid = cx.doc.links(id).and_then(|links| links.next_sibling);
-            write_outer_html(cx, id, out, &mut entered);
-        }
-    } else {
-        write_outer_html(cx, node, out, &mut entered);
-    }
+    write_outer_html(cx, node, out, &mut entered);
 }
 
 pub fn write_inner_html(cx: HtmlContext<'_>, node: NodeId, out: &mut dyn HtmlSink) {
@@ -241,37 +233,20 @@ pub fn write_inner_html(cx: HtmlContext<'_>, node: NodeId, out: &mut dyn HtmlSin
         .element(node)
         .is_some_and(|data| is_raw_text_element(cx.doc, data, cx.scripting));
     let mut entered = Vec::new();
+    let mut stack = Vec::new();
     if let Some((root, markup)) = shadow_root_to_write(cx, node) {
         for part in markup.start_tag() {
             out.push_str(part);
         }
-        let mut cid = cx.doc.links(root).and_then(|links| links.first_child());
-        while let Some(id) = cid {
-            cid = cx.doc.links(id).and_then(|links| links.next_sibling);
-            write_outer_html(cx, id, out, &mut entered);
+        if let Some(children) = serialized_children(cx.doc, cx.templates, node, &mut entered) {
+            push_stream_children(cx.doc, children, raw_text, &mut stack);
         }
-        out.push_str("</template>");
+        stack.push(StreamStep::Close(root));
+        push_stream_children(cx.doc, root, false, &mut stack);
+    } else if let Some(children) = serialized_children(cx.doc, cx.templates, node, &mut entered) {
+        push_stream_children(cx.doc, children, raw_text, &mut stack);
     }
-    let Some(children_parent) = serialized_children(cx.doc, cx.templates, node, &mut entered)
-    else {
-        return;
-    };
-    let mut cid = cx
-        .doc
-        .links(children_parent)
-        .and_then(|links| links.first_child());
-    while let Some(id) = cid {
-        cid = cx.doc.links(id).and_then(|links| links.next_sibling);
-        let is_text = cx
-            .doc
-            .links(id)
-            .is_some_and(|links| links.kind == NodeKind::Text);
-        if raw_text && is_text {
-            out.push_str(cx.doc.text(id).unwrap_or(""));
-        } else {
-            write_outer_html(cx, id, out, &mut entered);
-        }
-    }
+    write_steps(cx, &mut stack, out, &mut entered);
 }
 
 fn is_tree_root(doc: &Document, node: NodeId) -> bool {
@@ -338,154 +313,120 @@ fn is_js_whitespace(ch: char) -> bool {
     )
 }
 
-/// What one walk carries: the open template contents, and the XML namespace scope.
-struct Walk {
-    contents: Vec<(NodeId, NodeId)>,
-    // Each prefix in scope with its namespace, innermost last; "" is the default namespace.
-    scope: Vec<(String, String)>,
-    // The scope length each open element started with, to truncate back to on its end tag.
-    scope_lens: Vec<(NodeId, usize)>,
-}
-
-impl Walk {
-    fn new() -> Self {
-        Self {
-            contents: Vec::new(),
-            scope: Vec::new(),
-            scope_lens: Vec::new(),
+/// Writes the pending `StreamStep` stack in order, tracking XML namespace scopes.
+fn write_steps(
+    cx: HtmlContext<'_>,
+    stack: &mut Vec<StreamStep>,
+    out: &mut dyn HtmlSink,
+    entered: &mut Vec<NodeId>,
+) {
+    let doc = cx.doc;
+    let xml = doc.is_xml();
+    let mut scope = Vec::new();
+    let mut scope_lens = Vec::new();
+    while let Some(step) = stack.pop() {
+        match step {
+            StreamStep::Open(node) => open_serialized_node(
+                cx,
+                node,
+                out,
+                stack,
+                entered,
+                &mut scope,
+                &mut scope_lens,
+            ),
+            StreamStep::RawText(node) => out.push_str(doc.text(node).unwrap_or("")),
+            StreamStep::Close(node) => {
+                if let Some(data) = doc.element(node) {
+                    if xml {
+                        if let Some(&(open, len)) = scope_lens.last() {
+                            if open == node {
+                                scope.truncate(len);
+                                scope_lens.pop();
+                            }
+                        }
+                    }
+                    write_end_tag(doc, data, out);
+                } else {
+                    out.push_str("</template>");
+                }
+            }
         }
     }
+}
 
-    /// Drops the namespace declarations `node`'s start tag added.
-    fn close_scope(&mut self, node: NodeId) {
-        let Some(&(open, len)) = self.scope_lens.last() else {
-            return;
-        };
-        if open != node {
+/// Writes `node`'s open tag and queues its children and end tag on `stack`.
+fn open_serialized_node(
+    cx: HtmlContext<'_>,
+    node: NodeId,
+    out: &mut dyn HtmlSink,
+    stack: &mut Vec<StreamStep>,
+    entered: &mut Vec<NodeId>,
+    scope: &mut Vec<(String, String)>,
+    scope_lens: &mut Vec<(NodeId, usize)>,
+) {
+    let doc = cx.doc;
+    if is_tree_root(doc, node) {
+        push_stream_children(doc, node, false, stack);
+        return;
+    }
+    let scope_len = scope.len();
+    let Some(data) = write_node_open(cx, node, out, scope) else {
+        return;
+    };
+    let raw_text = is_raw_text_element(doc, data, cx.scripting);
+    let parent = serialized_children(doc, cx.templates, node, entered);
+    if doc.is_xml() {
+        let child =
+            parent.and_then(|parent| doc.links(parent).and_then(|links| links.first_child()));
+        if child.is_none() {
+            out.push_str("/>");
+            scope.truncate(scope_len);
             return;
         }
-        self.scope.truncate(len);
-        self.scope_lens.pop();
+        out.push('>');
+        scope_lens.push((node, scope_len));
+        stack.push(StreamStep::Close(node));
+        if let Some(parent) = parent {
+            push_stream_children(doc, parent, raw_text, stack);
+        }
+        return;
+    }
+    // A host's declarative template comes before its light children.
+    if let Some((shadow, markup)) = shadow_root_to_write(cx, node) {
+        for part in markup.start_tag() {
+            out.push_str(part);
+        }
+        let has_shadow_children = doc
+            .links(shadow)
+            .and_then(|links| links.first_child())
+            .is_some();
+        if has_shadow_children {
+            stack.push(StreamStep::Close(node));
+            if let Some(parent) = parent {
+                push_stream_children(doc, parent, raw_text, stack);
+            }
+            stack.push(StreamStep::Close(shadow));
+            push_stream_children(doc, shadow, false, stack);
+            return;
+        }
+        out.push_str("</template>");
+    }
+    stack.push(StreamStep::Close(node));
+    if let Some(parent) = parent {
+        push_stream_children(doc, parent, raw_text, stack);
     }
 }
 
-// No recursion: a deeply nested DOM overflowed the wasm call stack. The position lives in
-// the tree's own links, so a wide parent costs no list of pending children either.
+// No recursion: a deeply nested DOM overflowed the wasm call stack.
 fn write_outer_html(
     cx: HtmlContext<'_>,
     root: NodeId,
     out: &mut dyn HtmlSink,
     entered: &mut Vec<NodeId>,
 ) {
-    let mut walk = Walk::new();
-    let mut node = root;
-    loop {
-        let child = if node != root && is_raw_text(cx, node) {
-            out.push_str(cx.doc.text(node).unwrap_or(""));
-            None
-        } else {
-            enter_node(cx, &mut walk, node, out, entered)
-        };
-        match child.or_else(|| leave_node(cx, &mut walk, root, node, out)) {
-            Some(next) => node = next,
-            None => return,
-        }
-    }
-}
-
-fn is_raw_text(cx: HtmlContext<'_>, node: NodeId) -> bool {
-    if cx.doc.is_xml() {
-        return false;
-    }
-    cx.doc
-        .links(node)
-        .filter(|links| links.kind == NodeKind::Text)
-        .and_then(|links| cx.doc.element(links.parent?))
-        .is_some_and(|parent| is_raw_text_element(cx.doc, parent, cx.scripting))
-}
-
-/// Writes `node` up to the first node inside it, which it returns, or whole if it is empty.
-/// `contents` gains a (content, template) pair when that node is a moved template's content.
-fn enter_node(
-    cx: HtmlContext<'_>,
-    walk: &mut Walk,
-    node: NodeId,
-    out: &mut dyn HtmlSink,
-    entered: &mut Vec<NodeId>,
-) -> Option<NodeId> {
-    let doc = cx.doc;
-    let xml = doc.is_xml();
-    let scope_len = walk.scope.len();
-    let data = write_node_open(cx, node, out, &mut walk.scope)?;
-    let parent = serialized_children(doc, cx.templates, node, entered);
-    // A host's declarative template comes before its children, which leave_node then turns to.
-    // No template element can be a host, so those are always the host's own children.
-    if let Some((shadow, markup)) = shadow_root_to_write(cx, node) {
-        for part in markup.start_tag() {
-            out.push_str(part);
-        }
-        let child = doc.links(shadow).and_then(|links| links.first_child());
-        if child.is_some() {
-            return child;
-        }
-        out.push_str("</template>");
-    }
-    let child = parent.and_then(|parent| doc.links(parent).and_then(|links| links.first_child()));
-    if child.is_none() {
-        if xml {
-            out.push_str("/>");
-            walk.scope.truncate(scope_len);
-        } else {
-            write_end_tag(doc, data, out);
-        }
-        return None;
-    }
-    if xml {
-        out.push('>');
-        walk.scope_lens.push((node, scope_len));
-    }
-    if let Some(content) = parent.filter(|&parent| parent != node) {
-        walk.contents.push((content, node));
-    }
-    child
-}
-
-/// The node that follows `node` and its subtree within `root`, after writing the end tags
-/// in between. A moved template's content has no parent link, so `contents` leads back out.
-fn leave_node(
-    cx: HtmlContext<'_>,
-    walk: &mut Walk,
-    root: NodeId,
-    mut node: NodeId,
-    out: &mut dyn HtmlSink,
-) -> Option<NodeId> {
-    let doc = cx.doc;
-    // A template inside its own content is `root` again before the walk is done.
-    // Only the outermost one ends it, once every content entered is left.
-    while node != root || !walk.contents.is_empty() {
-        let links = doc.links(node)?;
-        if links.next_sibling.is_some() {
-            return links.next_sibling;
-        }
-        let parent = links.parent?;
-        node = walk
-            .contents
-            .pop_if(|&mut (content, _)| content == parent)
-            .map_or(parent, |(_, template)| template);
-        if let Some(shadow) = doc.shadow_root_data(node) {
-            out.push_str("</template>");
-            node = shadow.host;
-            let child = doc.links(node)?.first_child();
-            if child.is_some() {
-                return child;
-            }
-        }
-        if doc.is_xml() {
-            walk.close_scope(node);
-        }
-        write_end_tag(doc, doc.element(node)?, out);
-    }
-    None
+    let mut stack = vec![StreamStep::Open(root)];
+    write_steps(cx, &mut stack, out, entered);
 }
 
 /// The end tag of `data`, with its qualified name in an XML document.
@@ -508,20 +449,9 @@ pub fn open_stream_node(
     stack: &mut Vec<StreamStep>,
     entered: &mut Vec<NodeId>,
 ) {
-    if is_tree_root(cx.doc, node) {
-        push_stream_children(cx.doc, node, false, stack);
-        return;
-    }
-    // The stream only serves HTML documents, so it tracks no namespace declarations.
     let mut scope = Vec::new();
-    let Some(data) = write_node_open(cx, node, out, &mut scope) else {
-        return;
-    };
-    stack.push(StreamStep::Close(node));
-    let raw_text = is_raw_text_element(cx.doc, data, cx.scripting);
-    if let Some(parent) = serialized_children(cx.doc, cx.templates, node, entered) {
-        push_stream_children(cx.doc, parent, raw_text, stack);
-    }
+    let mut scope_lens = Vec::new();
+    open_serialized_node(cx, node, out, stack, entered, &mut scope, &mut scope_lens);
 }
 
 pub fn push_stream_children(

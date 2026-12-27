@@ -161,7 +161,7 @@ struct StyleCacheEntry {
 /// and the per-parent child bounds built once for the same layout.
 #[derive(Default)]
 pub struct PlanStyleCache {
-    entries: Vec<StyleCacheEntry>,
+    entries: FxHashMap<Piece, StyleCacheEntry>,
     index: Option<ChildIndex>,
 }
 
@@ -276,6 +276,8 @@ const PLAN_SCRATCH_KEEP_BYTES: usize = 512 * 1024;
 const PLAN_SCRATCH_PAGE_BYTES: usize = 1024 * 1024;
 /// Style fact cache entries kept for one plan.
 const PLAN_SCRATCH_CACHE_ENTRIES: usize = 1024;
+/// Style facts one print cache keeps, so sparse fragment ids cannot grow it without bound.
+const PLAN_STYLE_CACHE_ENTRIES: usize = 16_384;
 const CORNER_EPSILON: f32 = 1e-4;
 /// Far enough past any viewport that an unclipped axis never clips.
 const UNCLIPPED_REACH: f32 = 1.0e6;
@@ -1265,18 +1267,16 @@ impl<'a> PlanBuilder<'a> {
         compute: impl FnOnce() -> u16,
     ) -> u16 {
         if let Some(cache) = self.cache.as_deref_mut() {
-            let index = id.index() as usize;
-            if cache.entries.len() <= index {
-                cache.entries.resize(index + 1, StyleCacheEntry::default());
-            }
-            if let Some(slot) = cache.entries.get_mut(index) {
+            if let Some(slot) = cache.entries.get(&id) {
                 if slot.key == key && key != StyleKey::default() {
                     return slot.facts;
                 }
-                let facts = compute();
-                *slot = StyleCacheEntry { key, facts };
-                return facts;
             }
+            let facts = compute();
+            if cache.entries.len() < PLAN_STYLE_CACHE_ENTRIES || cache.entries.contains_key(&id) {
+                cache.entries.insert(id, StyleCacheEntry { key, facts });
+            }
+            return facts;
         }
         if let Some(facts) = state.local_style_facts(key) {
             return facts;

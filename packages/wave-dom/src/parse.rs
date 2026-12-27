@@ -944,93 +944,91 @@ fn skip_past(bytes: &[u8], from: usize, terminator: &[u8], ran_out: &RanOut) -> 
     Some(from + end + terminator.len())
 }
 
-fn find_html_root_tag<'a>(source: &'a str, start: usize, ran_out: &RanOut) -> Option<&'a str> {
+fn root_element_has_xhtml_namespace(source: &str, start: usize, ran_out: &RanOut) -> bool {
     let bytes = source.as_bytes();
-    let tag_start = skip_prolog_misc(source, start, ran_out)?;
+    let Some(tag_start) = skip_prolog_misc(source, start, ran_out) else {
+        return false;
+    };
     if bytes.get(tag_start) != Some(&b'<') {
-        return None;
+        return false;
     }
     let name_start = tag_start + 1;
-    let mut name_end = name_start;
+    let mut i = name_start;
     while bytes
-        .get(name_end)
+        .get(i)
         .is_some_and(|byte| !is_xml_whitespace(*byte) && !matches!(byte, b'/' | b'>'))
     {
-        name_end += 1;
+        i += 1;
     }
-    if name_end == bytes.len() {
+    if i == bytes.len() {
         ran_out.set(true);
     }
-    if !bytes[name_start..name_end].eq_ignore_ascii_case(b"html") {
-        return None;
+    if !bytes[name_start..i].eq_ignore_ascii_case(b"html") {
+        return false;
     }
     let mut quote = None;
-    for (i, &byte) in bytes.iter().enumerate().skip(name_end) {
+    let mut has_xhtml = false;
+    while i < bytes.len() {
+        let byte = bytes[i];
         if let Some(quote_char) = quote {
             if byte == quote_char {
                 quote = None;
             }
-        } else {
-            match byte {
-                b'"' | b'\'' => quote = Some(byte),
-                b'>' => return Some(&source[tag_start..i + 1]),
-                _ => {}
+            i += 1;
+            continue;
+        }
+        match byte {
+            b'"' | b'\'' => {
+                quote = Some(byte);
+                i += 1;
+            }
+            b'>' => return has_xhtml,
+            b'/' | b'=' => i += 1,
+            _ if is_xml_whitespace(byte) => i += 1,
+            _ => {
+                let attr_start = i;
+                while bytes.get(i).is_some_and(|byte| {
+                    !is_xml_whitespace(*byte) && !matches!(byte, b'=' | b'/' | b'>')
+                }) {
+                    i += 1;
+                }
+                let name = &bytes[attr_start..i];
+                while bytes.get(i).is_some_and(|byte| is_xml_whitespace(*byte)) {
+                    i += 1;
+                }
+                let mut value = None;
+                if bytes.get(i) == Some(&b'=') {
+                    i += 1;
+                    while bytes.get(i).is_some_and(|byte| is_xml_whitespace(*byte)) {
+                        i += 1;
+                    }
+                    let Some(&quote_char) = bytes.get(i) else {
+                        ran_out.set(true);
+                        return false;
+                    };
+                    if !matches!(quote_char, b'"' | b'\'') {
+                        return false;
+                    }
+                    i += 1;
+                    let value_start = i;
+                    while bytes.get(i).is_some_and(|byte| *byte != quote_char) {
+                        i += 1;
+                    }
+                    if bytes.get(i) != Some(&quote_char) {
+                        ran_out.set(true);
+                        return false;
+                    }
+                    value = Some(&bytes[value_start..i]);
+                    i += 1;
+                }
+                if name == b"xmlns" && value == Some(XHTML_NAMESPACE) {
+                    has_xhtml = true;
+                }
             }
         }
     }
     ran_out.set(true);
-    None
-}
-
-fn html_root_tag_has_xhtml_namespace(tag: &str) -> bool {
-    let bytes = tag.as_bytes();
-    let mut i = 5;
-    let ran_out = &RanOut::new(false);
-    while i < bytes.len() {
-        i = skip_xml_whitespace(bytes, i, ran_out);
-        if matches!(bytes.get(i), Some(b'>' | b'/')) {
-            i += 1;
-            continue;
-        }
-        let name_start = i;
-        while bytes
-            .get(i)
-            .is_some_and(|byte| !is_xml_whitespace(*byte) && !matches!(byte, b'=' | b'/' | b'>'))
-        {
-            i += 1;
-        }
-        if name_start == i {
-            return false;
-        }
-        let name = &bytes[name_start..i];
-        i = skip_xml_whitespace(bytes, i, ran_out);
-        let mut value = None;
-        if bytes.get(i) == Some(&b'=') {
-            i += 1;
-            i = skip_xml_whitespace(bytes, i, ran_out);
-            let Some(&quote @ (b'"' | b'\'')) = bytes.get(i) else {
-                return false;
-            };
-            i += 1;
-            let value_start = i;
-            while bytes.get(i).is_some_and(|byte| *byte != quote) {
-                i += 1;
-            }
-            if bytes.get(i) != Some(&quote) {
-                return false;
-            }
-            value = Some(&bytes[value_start..i]);
-            i += 1;
-        }
-        if name == b"xmlns" && value == Some(XHTML_NAMESPACE) {
-            return true;
-        }
-    }
     false
-}
-
-fn root_element_has_xhtml_namespace(source: &str, start: usize, ran_out: &RanOut) -> bool {
-    find_html_root_tag(source, start, ran_out).is_some_and(html_root_tag_has_xhtml_namespace)
 }
 
 fn skip_prolog_misc(source: &str, mut i: usize, ran_out: &RanOut) -> Option<usize> {
@@ -1891,11 +1889,7 @@ fn on_option_closed(doc: &mut Document, option: NodeId) {
 fn collect_selectedcontents(doc: &Document, select: NodeId) -> Vec<NodeId> {
     let mut targets = Vec::new();
     let mut stack = Vec::new();
-    let mut child = doc.last_child(select);
-    while let Some(id) = child {
-        stack.push(id);
-        child = doc.prev_sibling(id);
-    }
+    doc.push_children_reversed(select, &mut stack);
     while let Some(id) = stack.pop() {
         let Some(el) = doc.element(id) else {
             continue;
@@ -1908,11 +1902,7 @@ fn collect_selectedcontents(doc: &Document, select: NodeId) -> Vec<NodeId> {
         if is_html && el.local_name == local_name!("select") {
             continue;
         }
-        let mut child = doc.last_child(id);
-        while let Some(child_id) = child {
-            stack.push(child_id);
-            child = doc.prev_sibling(child_id);
-        }
+        doc.push_children_reversed(id, &mut stack);
     }
     targets
 }

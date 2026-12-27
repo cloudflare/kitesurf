@@ -11,7 +11,8 @@ use std::ops::{Deref, DerefMut};
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHasher};
+use smallvec::SmallVec;
 use thin_vec::ThinVec;
 
 pub use wave_text::bidi_segment::{LineBreakStrictnessMode, OverflowWrap, WordBreak};
@@ -338,7 +339,7 @@ impl LengthPct {
 }
 
 /// The basis of a `calc-size()` expression.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq)]
 pub enum CalcSizeBasis {
     #[default]
     Auto,
@@ -2119,29 +2120,23 @@ style_hash_via_hash! {
     DeferredTransform, DeferredSlot, RareBoxStyle,
 }
 
-impl StyleHash for WhiteSpaceMode {
-    fn style_hash<H: Hasher>(&self, state: &mut H) {
-        (*self as u8).hash(state);
-    }
+/// A fieldless style enum that hashes as its discriminant byte.
+macro_rules! style_hash_u8 {
+    ($($ty:ty),* $(,)?) => {
+        $(impl StyleHash for $ty {
+            fn style_hash<H: Hasher>(&self, state: &mut H) {
+                (*self as u8).hash(state);
+            }
+        })*
+    };
 }
 
-impl StyleHash for WordBreak {
-    fn style_hash<H: Hasher>(&self, state: &mut H) {
-        (*self as u8).hash(state);
-    }
-}
-
-impl StyleHash for OverflowWrap {
-    fn style_hash<H: Hasher>(&self, state: &mut H) {
-        (*self as u8).hash(state);
-    }
-}
-
-impl StyleHash for LineBreakStrictnessMode {
-    fn style_hash<H: Hasher>(&self, state: &mut H) {
-        (*self as u8).hash(state);
-    }
-}
+style_hash_u8!(
+    WhiteSpaceMode,
+    WordBreak,
+    OverflowWrap,
+    LineBreakStrictnessMode
+);
 
 impl StyleHash for FontStyle {
     fn style_hash<H: Hasher>(&self, state: &mut H) {
@@ -2155,212 +2150,110 @@ impl StyleHash for FontStyle {
     }
 }
 
-impl Hash for VerticalAlign {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        match *self {
-            Self::Baseline => 0u8.style_hash(state),
-            Self::Sub => 1u8.style_hash(state),
-            Self::Super => 2u8.style_hash(state),
-            Self::Top => 3u8.style_hash(state),
-            Self::TextTop => 4u8.style_hash(state),
-            Self::Middle => 5u8.style_hash(state),
-            Self::Bottom => 6u8.style_hash(state),
-            Self::TextBottom => 7u8.style_hash(state),
-            Self::Length(px) => {
-                8u8.style_hash(state);
-                px.style_hash(state);
-            }
-            Self::Percent(pct) => {
-                9u8.style_hash(state);
-                pct.style_hash(state);
-            }
-            Self::Calc { px, pct } => {
-                10u8.style_hash(state);
-                px.style_hash(state);
-                pct.style_hash(state);
+/// One `Hash` for a style enum: the variant tag, then its fields in declaration order.
+macro_rules! style_hash_enum {
+    ($name:ident { $($variant:pat => [$($field:ident),*] $tag:expr),* $(,)? }) => {
+        impl Hash for $name {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                match self {
+                    $( $variant => {
+                        $tag.style_hash(state);
+                        $( $field.style_hash(state); )*
+                    } )*
+                }
             }
         }
-    }
+    };
 }
 
-impl Hash for LengthPct {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        match *self {
-            Self::Px(px) => {
-                0u8.style_hash(state);
-                px.style_hash(state);
-            }
-            Self::Percent(pct) => {
-                1u8.style_hash(state);
-                pct.style_hash(state);
-            }
-            Self::Calc { px, pct } => {
-                2u8.style_hash(state);
-                px.style_hash(state);
-                pct.style_hash(state);
-            }
-            Self::MinConstPct { px, pct } => {
-                3u8.style_hash(state);
-                px.style_hash(state);
-                pct.style_hash(state);
-            }
-            Self::MaxConstPct { px, pct } => {
-                4u8.style_hash(state);
-                px.style_hash(state);
-                pct.style_hash(state);
-            }
-            Self::CalcExpr(index) => {
-                5u8.style_hash(state);
-                index.style_hash(state);
-            }
-        }
-    }
-}
+style_hash_enum!(VerticalAlign {
+    Self::Baseline => [] 0u8,
+    Self::Sub => [] 1u8,
+    Self::Super => [] 2u8,
+    Self::Top => [] 3u8,
+    Self::TextTop => [] 4u8,
+    Self::Middle => [] 5u8,
+    Self::Bottom => [] 6u8,
+    Self::TextBottom => [] 7u8,
+    Self::Length(px) => [px] 8u8,
+    Self::Percent(pct) => [pct] 9u8,
+    Self::Calc { px, pct } => [px, pct] 10u8,
+});
 
-impl Hash for LengthPctAuto {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        match *self {
-            Self::Auto => 0u8.style_hash(state),
-            Self::Px(px) => {
-                1u8.style_hash(state);
-                px.style_hash(state);
-            }
-            Self::Percent(pct) => {
-                2u8.style_hash(state);
-                pct.style_hash(state);
-            }
-            Self::Calc { px, pct } => {
-                3u8.style_hash(state);
-                px.style_hash(state);
-                pct.style_hash(state);
-            }
-            Self::MinConstPct { px, pct } => {
-                4u8.style_hash(state);
-                px.style_hash(state);
-                pct.style_hash(state);
-            }
-            Self::MaxConstPct { px, pct } => {
-                5u8.style_hash(state);
-                px.style_hash(state);
-                pct.style_hash(state);
-            }
-            Self::CalcExpr(index) => {
-                6u8.style_hash(state);
-                index.style_hash(state);
-            }
-            Self::MinContent => 7u8.style_hash(state),
-            Self::MaxContent => 8u8.style_hash(state),
-            Self::FitContent => 9u8.style_hash(state),
-            Self::Stretch => 10u8.style_hash(state),
-            Self::CalcSize { index } => {
-                11u8.style_hash(state);
-                index.style_hash(state);
-            }
-        }
-    }
-}
+style_hash_enum!(LengthPct {
+    Self::Px(px) => [px] 0u8,
+    Self::Percent(pct) => [pct] 1u8,
+    Self::Calc { px, pct } => [px, pct] 2u8,
+    Self::MinConstPct { px, pct } => [px, pct] 3u8,
+    Self::MaxConstPct { px, pct } => [px, pct] 4u8,
+    Self::CalcExpr(index) => [index] 5u8,
+});
 
-impl Hash for TrackSize {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        match self {
-            Self::Px(px) => {
-                0u8.style_hash(state);
-                px.style_hash(state);
-            }
-            Self::Percent(pct) => {
-                1u8.style_hash(state);
-                pct.style_hash(state);
-            }
-            Self::Calc { px, pct } => {
-                2u8.style_hash(state);
-                px.style_hash(state);
-                pct.style_hash(state);
-            }
-            Self::Math(math) => {
-                3u8.style_hash(state);
-                math.style_hash(state);
-            }
-            Self::Fr(fr) => {
-                4u8.style_hash(state);
-                fr.style_hash(state);
-            }
-            Self::Auto => 5u8.style_hash(state),
-            Self::MinContent => 6u8.style_hash(state),
-            Self::MaxContent => 7u8.style_hash(state),
-            Self::MinMax(min, max) => {
-                8u8.style_hash(state);
-                min.style_hash(state);
-                max.style_hash(state);
-            }
-            Self::FitContent(limit) => {
-                9u8.style_hash(state);
-                limit.style_hash(state);
-            }
-        }
-    }
-}
+style_hash_enum!(LengthPctAuto {
+    Self::Auto => [] 0u8,
+    Self::Px(px) => [px] 1u8,
+    Self::Percent(pct) => [pct] 2u8,
+    Self::Calc { px, pct } => [px, pct] 3u8,
+    Self::MinConstPct { px, pct } => [px, pct] 4u8,
+    Self::MaxConstPct { px, pct } => [px, pct] 5u8,
+    Self::CalcExpr(index) => [index] 6u8,
+    Self::MinContent => [] 7u8,
+    Self::MaxContent => [] 8u8,
+    Self::FitContent => [] 9u8,
+    Self::Stretch => [] 10u8,
+    Self::CalcSize { index } => [index] 11u8,
+});
 
-impl Hash for AnchorSide {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        match *self {
-            Self::Inside => 0u8.style_hash(state),
-            Self::Outside => 1u8.style_hash(state),
-            Self::Top => 2u8.style_hash(state),
-            Self::Right => 3u8.style_hash(state),
-            Self::Bottom => 4u8.style_hash(state),
-            Self::Left => 5u8.style_hash(state),
-            Self::Start => 6u8.style_hash(state),
-            Self::End => 7u8.style_hash(state),
-            Self::SelfStart => 8u8.style_hash(state),
-            Self::SelfEnd => 9u8.style_hash(state),
-            Self::Center => 10u8.style_hash(state),
-            Self::Percent(pct) => {
-                11u8.style_hash(state);
-                pct.style_hash(state);
-            }
-        }
-    }
-}
+style_hash_enum!(TrackSize {
+    Self::Px(px) => [px] 0u8,
+    Self::Percent(pct) => [pct] 1u8,
+    Self::Calc { px, pct } => [px, pct] 2u8,
+    Self::Math(math) => [math] 3u8,
+    Self::Fr(fr) => [fr] 4u8,
+    Self::Auto => [] 5u8,
+    Self::MinContent => [] 6u8,
+    Self::MaxContent => [] 7u8,
+    Self::MinMax(min, max) => [min, max] 8u8,
+    Self::FitContent(limit) => [limit] 9u8,
+});
 
-impl Hash for ContentPiece {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        match self {
-            Self::String(value) => {
-                0u8.style_hash(state);
-                value.style_hash(state);
-            }
-            Self::Image(url) => {
-                1u8.style_hash(state);
-                url.style_hash(state);
-            }
-            Self::Counter { name, style } => {
-                2u8.style_hash(state);
-                name.style_hash(state);
-                hash_counter_style(style, state);
-            }
-            Self::Counters {
-                name,
-                separator,
-                style,
-            } => {
-                3u8.style_hash(state);
-                name.style_hash(state);
-                separator.style_hash(state);
-                hash_counter_style(style, state);
-            }
-            Self::OpenQuote => 4u8.style_hash(state),
-            Self::CloseQuote => 5u8.style_hash(state),
-            Self::NoOpenQuote => 6u8.style_hash(state),
-            Self::NoCloseQuote => 7u8.style_hash(state),
-        }
-    }
-}
+style_hash_enum!(AnchorSide {
+    Self::Inside => [] 0u8,
+    Self::Outside => [] 1u8,
+    Self::Top => [] 2u8,
+    Self::Right => [] 3u8,
+    Self::Bottom => [] 4u8,
+    Self::Left => [] 5u8,
+    Self::Start => [] 6u8,
+    Self::End => [] 7u8,
+    Self::SelfStart => [] 8u8,
+    Self::SelfEnd => [] 9u8,
+    Self::Center => [] 10u8,
+    Self::Percent(pct) => [pct] 11u8,
+});
+
+style_hash_enum!(ContentPiece {
+    Self::String(value) => [value] 0u8,
+    Self::Image(url) => [url] 1u8,
+    Self::Counter { name, style } => [name, style] 2u8,
+    Self::Counters { name, separator, style } => [name, separator, style] 3u8,
+    Self::OpenQuote => [] 4u8,
+    Self::CloseQuote => [] 5u8,
+    Self::NoOpenQuote => [] 6u8,
+    Self::NoCloseQuote => [] 7u8,
+});
 
 /// Styles made by symbols() share a hash; two styles with one hash are still compared.
 fn hash_counter_style<H: Hasher>(style: &CounterStyle, state: &mut H) {
     match style {
         CounterStyle::Name(name) => name.0.hash(state),
         _ => "".hash(state),
+    }
+}
+
+impl StyleHash for CounterStyle {
+    fn style_hash<H: Hasher>(&self, state: &mut H) {
+        hash_counter_style(self, state);
     }
 }
 
@@ -3737,7 +3630,10 @@ pub(crate) struct CalcStore {
 #[derive(Debug, Default)]
 struct CalcTables {
     calcs: Vec<InternedCalc>,
+    /// Entry indices by fingerprint, so a lookup touches only equal-fingerprint entries.
+    calc_slots: FxHashMap<u64, SmallVec<[u32; 2]>>,
     sizes: Vec<CalcSizeData>,
+    size_slots: FxHashMap<u64, SmallVec<[u32; 2]>>,
 }
 
 thread_local! {
@@ -3784,16 +3680,37 @@ fn read_calcs<R>(f: impl FnOnce(&CalcTables) -> R) -> Option<R> {
 /// Tables live with each layout engine now; nothing process-global remains to clear.
 pub fn clear_interned_calcs() {}
 
+/// The bucket of an interned `calc()`: its `(px, pct)` line, which `calc_parts` derives from it.
+fn calc_fingerprint(px: f32, pct: f32) -> u64 {
+    (u64::from(hash_f32_bits(px)) << 32) | u64::from(hash_f32_bits(pct))
+}
+
+/// The bucket of interned `calc-size()` data, hashed with the equality rules of its floats.
+fn size_fingerprint(data: &CalcSizeData) -> u64 {
+    let mut hasher = rustc_hash::FxHasher::default();
+    data.basis.hash(&mut hasher);
+    hash_f32_bits(data.size_coeff).hash(&mut hasher);
+    hash_f32_bits(data.px).hash(&mut hasher);
+    hash_f32_bits(data.pct).hash(&mut hasher);
+    hasher.finish()
+}
+
 fn intern_calc_size(data: CalcSizeData) -> Option<u32> {
     with_calcs(|tables| {
-        if let Some(index) = tables.sizes.iter().position(|entry| *entry == data) {
-            return u32::try_from(index).ok();
+        let key = size_fingerprint(&data);
+        let bucket = tables.size_slots.entry(key).or_default();
+        for &index in bucket.iter() {
+            if tables.sizes.get(index as usize) == Some(&data) {
+                return Some(index);
+            }
         }
         if tables.sizes.len() >= MAX_INTERNED_CALCS {
             return None;
         }
         tables.sizes.push(data);
-        u32::try_from(tables.sizes.len() - 1).ok()
+        let index = (tables.sizes.len() - 1) as u32;
+        bucket.push(index);
+        Some(index)
     })
     .flatten()
 }
@@ -3803,17 +3720,26 @@ fn calc_size_data(index: u32) -> Option<CalcSizeData> {
 }
 
 fn intern_calc(calc: &CalcLengthPercentage, px: f32, pct: f32) -> Option<u32> {
-    with_calcs(|tables| intern_calc_in(&mut tables.calcs, calc, px, pct)).flatten()
+    with_calcs(|tables| intern_calc_slot(&mut tables.calcs, &mut tables.calc_slots, calc, px, pct))
+        .flatten()
 }
 
-fn intern_calc_in(
+/// The entry index of `calc`, adding it when the table has room.
+fn intern_calc_slot(
     entries: &mut Vec<InternedCalc>,
+    slots: &mut FxHashMap<u64, SmallVec<[u32; 2]>>,
     calc: &CalcLengthPercentage,
     px: f32,
     pct: f32,
 ) -> Option<u32> {
-    if let Some(index) = entries.iter().position(|entry| entry.calc == *calc) {
-        return Some(index as u32);
+    let bucket = slots.entry(calc_fingerprint(px, pct)).or_default();
+    for &index in bucket.iter() {
+        let same = entries
+            .get(index as usize)
+            .is_some_and(|entry| entry.calc == *calc);
+        if same {
+            return Some(index);
+        }
     }
     if entries.len() >= MAX_INTERNED_CALCS {
         return None;
@@ -3823,7 +3749,9 @@ fn intern_calc_in(
         px,
         pct,
     });
-    Some((entries.len() - 1) as u32)
+    let index = (entries.len() - 1) as u32;
+    bucket.push(index);
+    Some(index)
 }
 
 fn resolve_calc_expr(index: u32, basis: f32) -> f32 {
@@ -5083,6 +5011,7 @@ map_fn!(line_clamp(value: &LineClamp) -> Option<NonZeroU32>; _ => value.max_line
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustc_hash::FxHashMap;
     use wave_dom::element::NamespaceId;
     use wave_dom::Document;
     use markup5ever::LocalName;
@@ -5387,15 +5316,20 @@ mod tests {
             }
         };
         let mut entries = Vec::new();
+        let mut slots = FxHashMap::default();
         for px in 0..MAX_INTERNED_CALCS {
-            let index = intern_calc_in(&mut entries, &calc_for(px + 10), 0.0, 0.0);
+            let index =
+                intern_calc_slot(&mut entries, &mut slots, &calc_for(px + 10), px as f32, 0.0);
             assert_eq!(index, Some(px as u32));
         }
         assert_eq!(
-            intern_calc_in(&mut entries, &calc_for(10), 0.0, 0.0),
+            intern_calc_slot(&mut entries, &mut slots, &calc_for(10), 0.0, 0.0),
             Some(0)
         );
-        assert_eq!(intern_calc_in(&mut entries, &calc_for(5), 0.0, 0.0), None);
+        assert_eq!(
+            intern_calc_slot(&mut entries, &mut slots, &calc_for(5), 1.0, 0.0),
+            None
+        );
         assert_eq!(entries.len(), MAX_INTERNED_CALCS);
     }
 

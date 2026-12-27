@@ -269,6 +269,8 @@ fn parse_exportparts(attr: &str) -> impl Iterator<Item = (&str, &str)> {
 
 thread_local! {
     static CURRENT_DOC: Cell<Option<NonNull<Document>>> = const { Cell::new(None) };
+    static CURRENT_DOC_EPOCH: Cell<u32> = const { Cell::new(0) };
+    static NEXT_DOC_EPOCH: Cell<u32> = const { Cell::new(1) };
 }
 
 #[inline(always)]
@@ -279,20 +281,39 @@ fn current_doc_ptr() -> Option<NonNull<Document>> {
 /// Restores the previous thread-local current document on drop.
 pub struct DocGuard {
     inner: CellGuard<Option<NonNull<Document>>>,
+    epoch: CellGuard<u32>,
 }
 
 impl DocGuard {
     /// Bind `doc` as the current document for the lifetime of this guard.
     pub fn set(doc: &Document) -> Self {
+        let ptr = NonNull::from(doc);
+        let epoch = if CURRENT_DOC.with(Cell::get) == Some(ptr) {
+            CURRENT_DOC_EPOCH.with(Cell::get)
+        } else {
+            NEXT_DOC_EPOCH.with(|next| {
+                let epoch = next.get();
+                next.set(epoch.wrapping_add(1).max(1));
+                epoch
+            })
+        };
         Self {
-            inner: CellGuard::enter(&CURRENT_DOC, Some(NonNull::from(doc))),
+            inner: CellGuard::enter(&CURRENT_DOC, Some(ptr)),
+            epoch: CellGuard::enter(&CURRENT_DOC_EPOCH, epoch),
         }
+    }
+
+    /// Create a node handle stamped with this guard's document epoch.
+    #[inline]
+    pub fn node(&self, id: NodeId) -> WaveNode<'_> {
+        handle(id)
     }
 }
 
 impl Drop for DocGuard {
     fn drop(&mut self) {
         self.inner.restore();
+        self.epoch.restore();
     }
 }
 
@@ -300,9 +321,8 @@ impl Drop for DocGuard {
 #[derive(Clone, Copy)]
 pub struct WaveNode<'a> {
     id: NodeId,
-    /// Pads the handle to a pointer where those are larger than an id.
-    #[allow(dead_code)]
-    pointer_sized: [usize; 0],
+    #[cfg(target_pointer_width = "64")]
+    epoch: u32,
     marker: PhantomData<&'a Document>,
 }
 
@@ -310,7 +330,8 @@ pub struct WaveNode<'a> {
 fn handle<'a>(id: NodeId) -> WaveNode<'a> {
     WaveNode {
         id,
-        pointer_sized: [],
+        #[cfg(target_pointer_width = "64")]
+        epoch: CURRENT_DOC_EPOCH.with(Cell::get),
         marker: PhantomData,
     }
 }
@@ -479,6 +500,14 @@ impl<'a> WaveNode<'a> {
     #[allow(unsafe_code)]
     fn doc(&self) -> &'a Document {
         let ptr = current_doc_ptr().expect("WaveNode used without a DocGuard");
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(
+                self.epoch,
+                CURRENT_DOC_EPOCH.with(Cell::get),
+                "WaveNode used with a different document guard"
+            );
+        }
         // SAFETY: DocGuard pins the document for the whole call and handles never
         // escape that call, so the pointer is live for the returned lifetime.
         unsafe { ptr.as_ref() }
@@ -684,18 +713,7 @@ fn element_lang_interned(doc: &Document, start: NodeId) -> Option<crate::text_bu
                 return own;
             }
         }
-        let Some(parent) = links.parent else {
-            break;
-        };
-        if doc.has_shadow_roots() {
-            cur = match doc.links(parent).map(|links| links.kind) {
-                Some(NodeKind::ShadowRoot) => doc.shadow_root_data(parent).map(|data| data.host),
-                Some(NodeKind::Element) => Some(parent),
-                _ => None,
-            };
-        } else {
-            cur = Some(parent);
-        }
+        cur = parent_or_host_element(doc, id);
     }
     None
 }
@@ -1143,6 +1161,27 @@ fn element_namespace(el: &ElementData) -> &M5Namespace {
         }
     }
     namespace_atom(el.ns)
+}
+
+/// Clears the hint block list around an undisplayed style query so it stays bounded.
+struct InactiveHintGuard(StyleScratchRef);
+
+impl InactiveHintGuard {
+    fn enter(scratch: &StyleScratchRef) -> Self {
+        let scratch = scratch.clone();
+        if !scratch.is_active() {
+            scratch.hint_blocks.borrow_mut().clear();
+        }
+        Self(scratch)
+    }
+}
+
+impl Drop for InactiveHintGuard {
+    fn drop(&mut self) {
+        if !self.0.is_active() {
+            self.0.hint_blocks.borrow_mut().clear();
+        }
+    }
 }
 
 struct HintCacheGuard(StyleScratchRef);
@@ -2586,6 +2625,27 @@ impl FontMetricsProvider for WaveFontMetricsProvider {
     }
 }
 
+/// Build the shared Stylo context for a document with the given guards and snapshots.
+fn shared_style_context<'a>(
+    doc: &'a Document,
+    guards: StylesheetGuards<'a>,
+    snapshots: &'a SnapshotMap,
+    now: f64,
+    traversal_flags: TraversalFlags,
+) -> SharedStyleContext<'a> {
+    SharedStyleContext {
+        stylist: doc.stylist(),
+        visited_styles_enabled: false,
+        options: GLOBAL_STYLE_DATA.options.clone(),
+        guards,
+        current_time_for_animations: now,
+        traversal_flags,
+        snapshot_map: snapshots,
+        animations: doc.animations().clone(),
+        registered_speculative_painters: &NO_PAINTERS,
+    }
+}
+
 /// Resolve computed styles for the document element subtree and shadow roots.
 pub fn resolve_styles(doc: &mut Document) {
     resolve_styles_at(doc, 0.0);
@@ -2742,21 +2802,17 @@ fn resolve_styles_inner(doc: &mut Document, now: f64, advance_animations: bool) 
                     .insert(RestyleHint::restyle_subtree());
             }
         }
-        let shared = SharedStyleContext {
-            stylist: doc_ref.stylist.as_ref(),
-            visited_styles_enabled: false,
-            options: GLOBAL_STYLE_DATA.options.clone(),
+        let shared = shared_style_context(
+            doc_ref,
             guards,
-            current_time_for_animations: now,
-            traversal_flags: if full_restyle || has_new_shadow_rules {
+            shared_snapshots,
+            now,
+            if full_restyle || has_new_shadow_rules {
                 TraversalFlags::ForCSSRuleChanges
             } else {
                 TraversalFlags::empty()
             },
-            snapshot_map: shared_snapshots,
-            animations: doc_ref.animations().clone(),
-            registered_speculative_painters: &NO_PAINTERS,
-        };
+        );
         if doc_ref.has_shadow_roots() {
             handle_snapshots(&shared, doc_ref);
         }
@@ -3109,21 +3165,12 @@ pub fn style_with_parent(
     }
     let _thread_guard = ThreadStateGuard::enter_layout();
     let _doc_guard = DocGuard::set(doc);
+    let _hint_guard = InactiveHintGuard::enter(&doc.stylo_scratch);
     let guard = doc.shared_lock.read();
     let guards = StylesheetGuards::same(&guard);
     let empty_snapshots = SnapshotMap::new();
     let snapshots = doc.style_snapshots.as_deref().unwrap_or(&empty_snapshots);
-    let shared = SharedStyleContext {
-        stylist: doc.stylist(),
-        visited_styles_enabled: false,
-        options: GLOBAL_STYLE_DATA.options.clone(),
-        guards,
-        current_time_for_animations: 0.0,
-        traversal_flags: TraversalFlags::empty(),
-        snapshot_map: snapshots,
-        animations: doc.animations().clone(),
-        registered_speculative_painters: &NO_PAINTERS,
-    };
+    let shared = shared_style_context(doc, guards, snapshots, 0.0, TraversalFlags::empty());
     let mut thread_local = ThreadLocalStyleContext::new();
     let mut context = StyleContext {
         shared: &shared,
@@ -3150,21 +3197,12 @@ pub fn resolve_undisplayed_style(doc: &Document, node: NodeId) -> Option<ServoAr
     }
     let _thread_guard = ThreadStateGuard::enter_layout();
     let _doc_guard = DocGuard::set(doc);
+    let _hint_guard = InactiveHintGuard::enter(&doc.stylo_scratch);
     let guard = doc.shared_lock.read();
     let guards = StylesheetGuards::same(&guard);
     let empty_snapshots = SnapshotMap::new();
     let snapshots = doc.style_snapshots.as_deref().unwrap_or(&empty_snapshots);
-    let shared = SharedStyleContext {
-        stylist: doc.stylist(),
-        visited_styles_enabled: false,
-        options: GLOBAL_STYLE_DATA.options.clone(),
-        guards,
-        current_time_for_animations: 0.0,
-        traversal_flags: TraversalFlags::empty(),
-        snapshot_map: snapshots,
-        animations: doc.animations().clone(),
-        registered_speculative_painters: &NO_PAINTERS,
-    };
+    let shared = shared_style_context(doc, guards, snapshots, 0.0, TraversalFlags::empty());
     let mut thread_local = ThreadLocalStyleContext::new();
     let mut context = StyleContext {
         shared: &shared,
@@ -3241,21 +3279,8 @@ impl Document {
         } else {
             matches!(
                 name,
-                "p" | "h1"
-                    | "h2"
-                    | "h3"
-                    | "h4"
-                    | "h5"
-                    | "h6"
-                    | "blockquote"
-                    | "ul"
-                    | "ol"
-                    | "dl"
-                    | "menu"
-                    | "dir"
-                    | "pre"
-                    | "listing"
-                    | "xmp"
+                "p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "blockquote" | "ul"
+                    | "ol" | "dl" | "menu" | "dir" | "pre" | "listing" | "xmp"
             )
         };
         if !listed {
@@ -6100,5 +6125,48 @@ mod tests {
         }));
         assert!(result.is_err(), "missing DocGuard must fail closed");
         assert!(super::current_doc_ptr().is_none());
+    }
+
+    #[test]
+    fn repeated_style_with_parent_on_display_none_elements_keeps_hint_blocks_bounded() {
+        let mut doc = Document::from_html(
+            "<!doctype html><body><font id=base color=red>x</font></body>",
+        );
+        doc.resolve_styles();
+        let base = doc.get_element_by_id("base").expect("base");
+        let body = doc.links(base).and_then(|links| links.parent).expect("body");
+        let parent = computed_style(&doc, body).expect("body style");
+        for index in 0..64 {
+            let node = create(
+                &mut doc,
+                "font",
+                &[("color", "red"), ("style", "display:none")],
+            );
+            doc.append_child(body, node);
+            let style = super::style_with_parent(&doc, node, &parent, None).expect("style");
+            assert_eq!(
+                *style.get_color(),
+                AbsoluteColor::srgb_legacy(255, 0, 0, 1.0),
+                "hint {index}"
+            );
+        }
+        let blocks = doc.stylo_scratch.hint_blocks.borrow().len();
+        assert!(blocks <= 4, "hint blocks grew to {blocks}");
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn wave_node_from_another_document_guard_panics() {
+        let a = Document::new();
+        let b = Document::new();
+        let node = {
+            let _guard = super::DocGuard::set(&a);
+            super::handle(a.root())
+        };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = super::DocGuard::set(&b);
+            let _ = node.doc();
+        }));
+        assert!(result.is_err(), "cross-document WaveNode must fail closed");
     }
 }

@@ -4,6 +4,7 @@
 
 //! Cache of CJK font choices, advances and metrics for the quick path.
 
+use rustc_hash::FxHashMap;
 use wave_text::shape::ShapeContext;
 use wave_text::TextContext;
 
@@ -12,6 +13,8 @@ use super::spacing_trim::Punct;
 use super::*;
 
 const BMP_PAGES: usize = 0x100;
+/// Wide pages one cache keeps; a page past it shares the spill slot and is recomputed.
+const MAX_WIDE_PAGES: usize = 64;
 const NO_SLOT: usize = usize::MAX;
 
 #[derive(Clone, Copy)]
@@ -22,35 +25,73 @@ pub(super) struct Ctx<'a> {
 }
 
 struct Pages<T> {
+    /// One table per BMP page, grown as pages are first used.
     bmp: Vec<Option<Box<[T; 256]>>>,
-    wide: Vec<(u32, Box<[T; 256]>)>,
+    wide: FxHashMap<u32, Box<[T; 256]>>,
+    /// The one wide page kept past the cap, so `slot` stays total and O(1).
+    spill: Option<(u32, Box<[T; 256]>)>,
 }
 
 impl<T: Copy> Pages<T> {
     fn new() -> Self {
-        let mut bmp = Vec::with_capacity(BMP_PAGES);
-        bmp.resize_with(BMP_PAGES, || None);
         Self {
-            bmp,
-            wide: Vec::new(),
+            bmp: Vec::new(),
+            wide: FxHashMap::default(),
+            spill: None,
         }
     }
+
+    /// The page table holding `code`, allocated with `empty` on first use.
+    #[inline]
+    fn table(&mut self, code: u32, empty: T) -> &mut [T; 256] {
+        let page = code >> 8;
+        if page < BMP_PAGES as u32 {
+            let at = page as usize;
+            if self.bmp.len() <= at {
+                self.bmp.resize_with(at + 1, || None);
+            }
+            return self.bmp[at].get_or_insert_with(|| Box::new([empty; 256]));
+        }
+        if self.wide.contains_key(&page) || self.wide.len() < MAX_WIDE_PAGES {
+            return self
+                .wide
+                .entry(page)
+                .or_insert_with(|| Box::new([empty; 256]));
+        }
+        let held = self
+            .spill
+            .get_or_insert_with(|| (page, Box::new([empty; 256])));
+        if held.0 != page {
+            *held = (page, Box::new([empty; 256]));
+        }
+        &mut held.1
+    }
+
     #[inline]
     fn slot(&mut self, code: u32, empty: T) -> &mut T {
-        let page = code >> 8;
-        let table = if page < BMP_PAGES as u32 {
-            self.bmp[page as usize].get_or_insert_with(|| Box::new([empty; 256]))
-        } else {
-            let at = match self.wide.iter().position(|entry| entry.0 == page) {
-                Some(at) => at,
-                None => {
-                    self.wide.push((page, Box::new([empty; 256])));
-                    self.wide.len() - 1
-                }
-            };
-            &mut self.wide[at].1
-        };
-        &mut table[(code & 0xff) as usize]
+        &mut self.table(code, empty)[(code & 0xff) as usize]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_pages_stay_bounded() {
+        let mut pages = Pages::new();
+        assert!(pages.bmp.is_empty());
+        for page in 0..1_000u32 {
+            let code = (0x1_0000 + page * 0x100) | 7;
+            *pages.slot(code, 0u32) = page;
+            assert_eq!(*pages.slot(code, 0u32), page);
+        }
+        assert_eq!(pages.wide.len(), MAX_WIDE_PAGES);
+        assert!(pages.spill.is_some());
+        assert_eq!(*pages.slot(0x1_0507, 0u32), 5);
+        *pages.slot(0x4e2d, 0u32) = 5;
+        assert_eq!(*pages.slot(0x4e2d, 0u32), 5);
+        assert_eq!(pages.bmp.len(), 0x4e + 1);
     }
 }
 

@@ -1576,6 +1576,35 @@ pub(crate) fn content_box_size(value: f32, inset: f32, sizing: BoxSizing) -> f32
     }
 }
 
+/// A border-box size from a style's box sizing and the edges its box adds.
+#[inline]
+pub(crate) fn box_border_size(style: &BoxStyle, value: f32, inset: f32) -> f32 {
+    border_box_size(value, inset, style.box_sizing)
+}
+
+/// Whether a `body` box hands its overflow to the viewport, which then takes the root's.
+pub(crate) fn body_overflow_propagates(ctx: &LayoutCtx<'_>, node: &BoxNode) -> bool {
+    let (Some(node_id), Some(doc), Some(parent)) = (node.node_id, ctx.doc, node.parent) else {
+        return false;
+    };
+    if !doc.element(node_id).is_some_and(|el| &*el.local_name == "body") {
+        return false;
+    }
+    let Some(parent_node) = ctx.boxes.get(parent) else {
+        return false;
+    };
+    let parent_is_root = Some(parent) == ctx.boxes.root()
+        || parent_node
+            .node_id
+            .and_then(|id| doc.element(id))
+            .is_some_and(|el| &*el.local_name == "html");
+    if !parent_is_root {
+        return false;
+    }
+    let style = ctx.boxes.style_by_id(parent_node.style_id);
+    style.overflow_x == OverflowMode::Visible && style.overflow_y == OverflowMode::Visible
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ScrollEnd {
     padding_x: f32,

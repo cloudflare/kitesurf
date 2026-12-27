@@ -4,8 +4,6 @@
 
 //! CSS Text 3 whitespace, UAX #9 bidi runs, UAX #14 line breaks and UAX #29 graphemes.
 
-use std::iter::Peekable;
-use std::str::CharIndices;
 use std::sync::OnceLock;
 
 use icu_segmenter::options::{LineBreakOptions, LineBreakStrictness, LineBreakWordOption};
@@ -69,22 +67,7 @@ pub fn collapse_whitespace_into(
     out_map: Option<&mut Vec<u32>>,
 ) -> bool {
     let start_len = out_text.len();
-    if let Some(map) = out_map {
-        let mut tmp = CollapsedText {
-            text: std::mem::take(out_text),
-            source_map: std::mem::take(map),
-            is_bidi_control_only: false,
-        };
-        if mode.collapses_spaces() {
-            collapse_spaces(input, mode, trim_leading_space, &mut tmp);
-        } else {
-            preserve_whitespace(input, &mut tmp);
-        }
-        *out_text = tmp.text;
-        *map = tmp.source_map;
-        return is_bidi_control_only(&out_text[start_len..]);
-    }
-    collapse_no_map(input, mode, trim_leading_space, out_text);
+    collapse_into(input, mode, trim_leading_space, out_text, out_map);
     is_bidi_control_only(&out_text[start_len..])
 }
 
@@ -96,7 +79,7 @@ pub fn collapse_whitespace_into_ascii_flag(
     out_text: &mut String,
 ) -> (bool, bool) {
     let start_len = out_text.len();
-    collapse_no_map(input, mode, trim_leading_space, out_text);
+    collapse_into(input, mode, trim_leading_space, out_text, None);
     let slice = &out_text[start_len..];
     if is_ascii_bytes(slice.as_bytes()) {
         (false, true)
@@ -105,63 +88,98 @@ pub fn collapse_whitespace_into_ascii_flag(
     }
 }
 
-fn collapse_no_map(input: &str, mode: WhiteSpaceMode, trim_leading_space: bool, out: &mut String) {
-    out.reserve(input.len());
+/// Collapsed output plus the per-byte source offsets a mapped caller asked for.
+struct CollapseSink<'a> {
+    out: &'a mut String,
+    map: Option<&'a mut Vec<u32>>,
+}
+
+impl CollapseSink<'_> {
+    #[inline]
+    fn push_run(&mut self, text: &str, source_offset: usize) {
+        if let Some(map) = self.map.as_deref_mut() {
+            map.extend((0..text.len()).map(|byte| saturating_u32(source_offset + byte)));
+        }
+        self.out.push_str(text);
+    }
+
+    #[inline]
+    fn push_collapsed(&mut self, byte: u8, source_offset: usize) {
+        if let Some(map) = self.map.as_deref_mut() {
+            map.push(saturating_u32(source_offset));
+        }
+        self.out.push(char::from(byte));
+    }
+}
+
+/// The one white-space collapse path; `map` selects whether source offsets are recorded.
+fn collapse_into(
+    input: &str,
+    mode: WhiteSpaceMode,
+    trim_leading_space: bool,
+    out: &mut String,
+    map: Option<&mut Vec<u32>>,
+) {
+    if map.is_none() {
+        out.reserve(input.len());
+    }
+    let mut sink = CollapseSink { out, map };
     if !mode.collapses_spaces() {
-        copy_preserving_newlines(input, out);
+        copy_preserving_newlines(input, &mut sink);
         return;
     }
     if mode.preserves_newlines() {
-        collapse_preserving_newlines(input, trim_leading_space, out);
+        collapse_preserving_newlines(input, trim_leading_space, &mut sink);
         return;
     }
-    collapse_single_line(input, trim_leading_space, out);
+    collapse_single_line(input, trim_leading_space, &mut sink);
 }
 
+/// Find the first carriage return or form feed byte at or after `start`.
 #[inline]
-fn find_next_byte(bytes: &[u8], start: usize, needle: u8) -> usize {
+fn find_next_segment_break(bytes: &[u8], start: usize) -> usize {
     let len = bytes.len();
     let mut i = start;
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
         use core::arch::wasm32::{u8x16_bitmask, u8x16_eq, u8x16_splat};
-        let target = u8x16_splat(needle);
+        let cr = u8x16_splat(b'\r');
+        let form_feed = u8x16_splat(0x0c);
         while i + 16 <= len {
             let Ok(chunk) = <&[u8; 16]>::try_from(&bytes[i..i + 16]) else {
                 break;
             };
-            let bits = u32::from(u8x16_bitmask(u8x16_eq(load_v128(chunk), target)));
+            let value = load_v128(chunk);
+            let bits = u32::from(u8x16_bitmask(u8x16_eq(value, cr)))
+                | u32::from(u8x16_bitmask(u8x16_eq(value, form_feed)));
             if bits != 0 {
                 return i + bits.trailing_zeros() as usize;
             }
             i += 16;
         }
     }
-    while i < len && bytes[i] != needle {
+    while i < len && !matches!(bytes[i], b'\r' | 0x0c) {
         i += 1;
     }
     i
 }
 
-fn copy_preserving_newlines(input: &str, out: &mut String) {
+fn copy_preserving_newlines(input: &str, sink: &mut CollapseSink<'_>) {
     let bytes = input.as_bytes();
     let mut run_start = 0;
-    let mut i = find_next_byte(bytes, 0, b'\r');
+    let mut i = find_next_segment_break(bytes, 0);
     while i < bytes.len() {
-        out.push_str(&input[run_start..i]);
-        out.push('\n');
-        if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
-            i += 2;
-        } else {
-            i += 1;
-        }
+        sink.push_run(&input[run_start..i], run_start);
+        let consumed = usize::from(bytes[i] == b'\r' && bytes.get(i + 1) == Some(&b'\n')) + 1;
+        sink.push_collapsed(b'\n', i);
+        i += consumed;
         run_start = i;
-        i = find_next_byte(bytes, i, b'\r');
+        i = find_next_segment_break(bytes, i);
     }
-    out.push_str(&input[run_start..]);
+    sink.push_run(&input[run_start..], run_start);
 }
 
-fn collapse_single_line(input: &str, trim_leading_space: bool, out: &mut String) {
+fn collapse_single_line(input: &str, trim_leading_space: bool, sink: &mut CollapseSink<'_>) {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -169,75 +187,79 @@ fn collapse_single_line(input: &str, trim_leading_space: bool, out: &mut String)
         i += 1;
     }
     if i > 0 && !trim_leading_space {
-        out.push(' ');
+        sink.push_collapsed(b' ', 0);
     }
     while i < len {
         let run_start = i;
         i = find_next_collapse_point(bytes, i);
-        out.push_str(&input[run_start..i]);
+        sink.push_run(&input[run_start..i], run_start);
         if i == len {
             break;
         }
+        let space_at = i;
         while i < len && is_ascii_whitespace_byte(bytes[i]) {
             i += 1;
         }
-        out.push(' ');
+        sink.push_collapsed(b' ', space_at);
     }
 }
 
-fn collapse_preserving_newlines(input: &str, trim_leading_space: bool, out: &mut String) {
+fn collapse_preserving_newlines(
+    input: &str,
+    trim_leading_space: bool,
+    sink: &mut CollapseSink<'_>,
+) {
     let bytes = input.as_bytes();
     let len = bytes.len();
-    let start_len = out.len();
-    let mut pending = false;
+    let start_len = sink.out.len();
+    let mut pending = None;
     let mut suppress_line_start = false;
     let mut i = 0;
     while i < len {
         let b = bytes[i];
-        if b == b'\r' || b == b'\n' {
-            if b == b'\r' && i + 1 < len && bytes[i + 1] == b'\n' {
-                i += 1;
-            }
-            pending = false;
-            out.push('\n');
+        if matches!(b, b'\r' | b'\n' | 0x0c) {
+            let consumed = usize::from(b == b'\r' && bytes.get(i + 1) == Some(&b'\n')) + 1;
+            pending = None;
+            sink.push_collapsed(b'\n', i);
             suppress_line_start = true;
-            i += 1;
+            i += consumed;
             continue;
         }
         if b == b' ' || b == b'\t' {
-            if !suppress_line_start {
-                pending = true;
+            if !suppress_line_start && pending.is_none() {
+                pending = Some(i);
             }
             i += 1;
             continue;
         }
         suppress_line_start = false;
-        flush_pending_space_text(out, start_len, trim_leading_space, &mut pending);
+        flush_pending_space(sink, &mut pending, trim_leading_space, start_len);
         let run_start = i;
         i = find_next_collapse_point(bytes, i);
-        out.push_str(&input[run_start..i]);
+        sink.push_run(&input[run_start..i], run_start);
     }
-    flush_pending_space_text(out, start_len, trim_leading_space, &mut pending);
+    flush_pending_space(sink, &mut pending, trim_leading_space, start_len);
 }
 
-fn flush_pending_space_text(
-    out: &mut String,
-    start_len: usize,
+fn flush_pending_space(
+    sink: &mut CollapseSink<'_>,
+    pending: &mut Option<usize>,
     trim_leading_space: bool,
-    pending: &mut bool,
+    chunk_start: usize,
 ) {
-    if !*pending {
+    let Some(offset) = pending.take() else {
+        return;
+    };
+    if trim_leading_space && sink.out.len() == chunk_start {
         return;
     }
-    *pending = false;
-    if !(trim_leading_space && out.len() == start_len) {
-        out.push(' ');
-    }
+    sink.push_collapsed(b' ', offset);
 }
 
+/// White space a collapsing mode folds, including the U+000C form-feed segment break.
 #[inline]
 fn is_ascii_whitespace_byte(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | b'\r')
+    matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
 }
 
 /// Safe 16-byte unaligned load; LLVM lowers it to a single v128.load.
@@ -349,7 +371,7 @@ fn find_next_collapse_point(bytes: &[u8], start: usize) -> usize {
             if double_sp & (0x80u64 << (p * 8)) != 0 {
                 return at - 1;
             }
-            if matches!(bytes[at], b'\t' | b'\n' | b'\r') {
+            if matches!(bytes[at], b'\t' | b'\n' | b'\r' | 0x0c) {
                 // A space in front of it belongs to the same run of white space.
                 return at - usize::from(at > start && bytes[at - 1] == b' ');
             }
@@ -373,6 +395,7 @@ fn scan_collapse_point(bytes: &[u8], start: usize) -> usize {
         let tab = u8x16_splat(b'\t');
         let newline = u8x16_splat(b'\n');
         let cr = u8x16_splat(b'\r');
+        let form_feed = u8x16_splat(0x0c);
         let space = u8x16_splat(b' ');
         while pos + 16 <= len {
             let Ok(chunk) = <&[u8; 16]>::try_from(&bytes[pos..pos + 16]) else {
@@ -381,7 +404,8 @@ fn scan_collapse_point(bytes: &[u8], start: usize) -> usize {
             let value = load_v128(chunk);
             let ctrl_mask = u32::from(u8x16_bitmask(u8x16_eq(value, tab)))
                 | u32::from(u8x16_bitmask(u8x16_eq(value, newline)))
-                | u32::from(u8x16_bitmask(u8x16_eq(value, cr)));
+                | u32::from(u8x16_bitmask(u8x16_eq(value, cr)))
+                | u32::from(u8x16_bitmask(u8x16_eq(value, form_feed)));
             let space_mask = u32::from(u8x16_bitmask(u8x16_eq(value, space)));
             let boundary = pos + 16 == len || is_ascii_whitespace_byte(bytes[pos + 16]);
             let next_ws_mask = ((space_mask | ctrl_mask) >> 1) | (u32::from(boundary) << 15);
@@ -399,8 +423,10 @@ fn scan_collapse_point(bytes: &[u8], start: usize) -> usize {
                 break;
             };
             let word = u64::from_le_bytes(*chunk);
-            let ctrl =
-                swar_byte_eq(word, b'\t') | swar_byte_eq(word, b'\n') | swar_byte_eq(word, b'\r');
+            let ctrl = swar_byte_eq(word, b'\t')
+                | swar_byte_eq(word, b'\n')
+                | swar_byte_eq(word, b'\r')
+                | swar_byte_eq(word, 0x0c);
             let space = swar_byte_eq(word, b' ');
             let boundary = pos + 8 == len || is_ascii_whitespace_byte(bytes[pos + 8]);
             let next_ws = ((space | ctrl) >> 8) | if boundary { 0x80u64 << 56 } else { 0 };
@@ -414,7 +440,7 @@ fn scan_collapse_point(bytes: &[u8], start: usize) -> usize {
     while pos < len {
         let b = bytes[pos];
         let next = bytes.get(pos + 1).copied().unwrap_or(0);
-        let ctrl = u8::from(matches!(b, b'\t' | b'\n' | b'\r'));
+        let ctrl = u8::from(matches!(b, b'\t' | b'\n' | b'\r' | 0x0c));
         let space = u8::from(b == b' ');
         let next_ws = u8::from(pos + 1 == len) | u8::from(is_ascii_whitespace_byte(next));
         if (ctrl | (space & next_ws)) != 0 {
@@ -434,89 +460,15 @@ pub fn collapse_whitespace(
     let mut out = CollapsedText::default();
     out.text.reserve(input.len());
     out.source_map.reserve(input.len());
-    if mode.collapses_spaces() {
-        collapse_spaces(input, mode, trim_leading_space, &mut out);
-    } else {
-        preserve_whitespace(input, &mut out);
-    }
+    collapse_into(
+        input,
+        mode,
+        trim_leading_space,
+        &mut out.text,
+        Some(&mut out.source_map),
+    );
     out.is_bidi_control_only = is_bidi_control_only(&out.text);
     out
-}
-
-fn preserve_whitespace(input: &str, out: &mut CollapsedText) {
-    let mut chars = input.char_indices().peekable();
-    while let Some((offset, ch)) = next_normalized_char(&mut chars) {
-        push_mapped(out, ch, offset);
-    }
-}
-
-fn collapse_spaces(
-    input: &str,
-    mode: WhiteSpaceMode,
-    trim_leading_space: bool,
-    out: &mut CollapsedText,
-) {
-    let chunk_start = out.text.len();
-    let mut chars = input.char_indices().peekable();
-    let mut pending_space = None;
-    let mut suppress_line_start = false;
-    while let Some((offset, ch)) = next_normalized_char(&mut chars) {
-        if ch == '\n' && mode.preserves_newlines() {
-            pending_space = None;
-            push_mapped(out, '\n', offset);
-            suppress_line_start = true;
-            continue;
-        }
-        if is_collapsible_space(ch) {
-            if !suppress_line_start {
-                pending_space.get_or_insert(offset);
-            }
-            continue;
-        }
-        suppress_line_start = false;
-        flush_pending_space(out, &mut pending_space, trim_leading_space, chunk_start);
-        push_mapped(out, ch, offset);
-    }
-    flush_pending_space(out, &mut pending_space, trim_leading_space, chunk_start);
-}
-
-fn flush_pending_space(
-    out: &mut CollapsedText,
-    pending_space: &mut Option<usize>,
-    trim_leading_space: bool,
-    chunk_start: usize,
-) {
-    let Some(offset) = pending_space.take() else {
-        return;
-    };
-    if trim_leading_space && out.text.len() == chunk_start {
-        return;
-    }
-    push_mapped(out, ' ', offset);
-}
-
-fn next_normalized_char(chars: &mut Peekable<CharIndices<'_>>) -> Option<(usize, char)> {
-    let (offset, ch) = chars.next()?;
-    if ch != '\r' {
-        return Some((offset, ch));
-    }
-    if let Some(&(_, '\n')) = chars.peek() {
-        chars.next();
-    }
-    Some((offset, '\n'))
-}
-
-fn is_collapsible_space(ch: char) -> bool {
-    matches!(ch, ' ' | '\t' | '\n')
-}
-
-fn push_mapped(out: &mut CollapsedText, ch: char, source_offset: usize) {
-    let start = out.text.len();
-    out.text.push(ch);
-    let end = out.text.len();
-    out.source_map.extend(
-        (start..end).map(|byte| saturating_u32(source_offset.saturating_add(byte - start))),
-    );
 }
 
 fn is_bidi_control_only(text: &str) -> bool {
@@ -1576,6 +1528,39 @@ mod tests {
     }
 
     #[test]
+    fn form_feed_is_a_segment_break() {
+        assert_eq!(
+            collapse_whitespace("a\u{000C}b", WhiteSpaceMode::Normal, true).text,
+            "a b"
+        );
+        assert_eq!(
+            collapse_whitespace("a\u{000C}b", WhiteSpaceMode::PreLine, true).text,
+            "a\nb"
+        );
+        assert_eq!(
+            collapse_whitespace("a\u{000C}b", WhiteSpaceMode::Pre, true).text,
+            "a\nb"
+        );
+        let mapped = collapse_whitespace("a\u{000C}b", WhiteSpaceMode::Pre, false);
+        assert_eq!(mapped.source_map, vec![0, 1, 2]);
+        let mut fast = String::new();
+        let (bidi, ascii) = collapse_whitespace_into_ascii_flag(
+            "a\u{000C}b",
+            WhiteSpaceMode::PreLine,
+            true,
+            &mut fast,
+        );
+        assert_eq!(fast, "a\nb");
+        assert!(!bidi);
+        assert!(ascii);
+        assert_eq!(
+            find_next_collapse_point(b"ab\x0cde", 0),
+            2,
+            "form feed is a collapse point"
+        );
+    }
+
+    #[test]
     fn line_break_normalization_and_pre_line() {
         assert_eq!(
             collapse_whitespace("a\r\n\r\nb", WhiteSpaceMode::PreLine, false).text,
@@ -1612,6 +1597,10 @@ mod tests {
             "\r\n",
             "\n\n",
             "\r\n\r\n",
+            "\u{000C}",
+            "a\u{000C}b",
+            "a \u{000C} b",
+            "\u{000C}\u{000C}",
             "a",
             " a",
             "a ",
@@ -1907,10 +1896,12 @@ mod tests {
         let mut k = start;
         while k < len {
             let b = bytes[k];
-            if matches!(b, b'\t' | b'\n' | b'\r') {
+            if matches!(b, b'\t' | b'\n' | b'\r' | 0x0c) {
                 return k;
             }
-            if b == b' ' && (k + 1 == len || matches!(bytes[k + 1], b' ' | b'\t' | b'\n' | b'\r')) {
+            let next_is_space = k + 1 == len
+                || matches!(bytes[k + 1], b' ' | b'\t' | b'\n' | b'\r' | 0x0c);
+            if b == b' ' && next_is_space {
                 return k;
             }
             k += 1;
@@ -1931,7 +1922,7 @@ mod tests {
                 );
             }
             for pos in 0..len {
-                for &needle in b" \t\n\r" {
+                for &needle in b" \t\n\r\x0c" {
                     bytes[pos] = needle;
                     for start in 0..=len {
                         assert_eq!(
@@ -1948,7 +1939,9 @@ mod tests {
 
     #[test]
     fn scan_collapse_point_matches_scalar_at_every_offset() {
-        let pairs: &[&[u8]] = &[b" ", b"  ", b" \n", b" \t", b" \r", b"\t", b"\n", b"\r"];
+        let pairs: &[&[u8]] = &[
+            b" ", b"  ", b" \n", b" \t", b" \r", b"\t", b"\n", b"\r", b"\x0c", b" \x0c",
+        ];
         for offset in 0..34usize {
             for pair in pairs {
                 let mut bytes = vec![b'a'; 40];
@@ -2043,7 +2036,7 @@ mod tests {
 
     #[test]
     fn collapse_point_matches_scalar_across_chunk_boundaries() {
-        let pairs = ["  ", " \t", " \n", " \r", "\r\n"];
+        let pairs = ["  ", " \t", " \n", " \r", "\r\n", " \x0c", "\x0c"];
         for len in [16usize, 17, 24, 32, 33, 48] {
             for pair in pairs {
                 for pos in 0..=len {
@@ -2084,6 +2077,8 @@ mod tests {
                 if chars.peek() == Some(&'\n') {
                     chars.next();
                 }
+                '\n'
+            } else if ch == '\u{000C}' {
                 '\n'
             } else {
                 ch
@@ -2171,7 +2166,7 @@ mod tests {
             find_next_collapse_point(long_clean.as_bytes(), 0),
             long_clean.len()
         );
-        let gaps = ["  ", " \t", " \n", " \r", "\r\n", "\t\t", " \t "];
+        let gaps = ["  ", " \t", " \n", " \r", "\r\n", "\t\t", " \t ", " \x0c", "\x0c"];
         for mode in modes {
             for trim in [true, false] {
                 for &input in &fixed_inputs {

@@ -382,6 +382,12 @@ impl TextBuffer {
 pub struct InternedStr(NonZeroU32);
 
 impl InternedStr {
+    /// Identifier returned once the index space is exhausted; reads as the empty string.
+    pub const EMPTY: Self = Self(match NonZeroU32::new(u32::MAX) {
+        Some(raw) => raw,
+        None => NonZeroU32::MIN,
+    });
+
     fn new(index: u32) -> Self {
         let raw = index
             .checked_add(1)
@@ -402,6 +408,9 @@ impl InternedStr {
         self.0.get() - 1
     }
 }
+
+/// Largest number of interned strings before pushes degrade to [`InternedStr::EMPTY`].
+const MAX_INTERNED: usize = (u32::MAX - 1) as usize;
 
 /// The span of a string in `StringInterner::deferred`. Chunk `u16::MAX` is reserved by
 /// `MAX_CHUNKS`, so no real buffer span can collide with this sentinel.
@@ -586,9 +595,10 @@ impl StringInterner {
         if let Some(existing) = self.find_existing(hash, value) {
             return existing;
         }
-        let index = self.push_raw(value);
-        let interned = InternedStr::new(index);
-        self.insert_bucket(hash, interned);
+        let interned = self.push_raw(value);
+        if interned != InternedStr::EMPTY {
+            self.insert_bucket(hash, interned);
+        }
         interned
     }
 
@@ -602,14 +612,17 @@ impl StringInterner {
 
     /// Append `value` without hashing or adding it to the dedup index.
     pub fn push_unindexed(&mut self, value: &str) -> InternedStr {
-        InternedStr::new(self.push_raw(value))
+        self.push_raw(value)
     }
 
-    fn push_raw(&mut self, value: &str) -> u32 {
-        let index = u32::try_from(self.spans.len()).expect("interner index space is exhausted");
+    fn push_raw(&mut self, value: &str) -> InternedStr {
+        if self.spans.len() >= MAX_INTERNED {
+            return InternedStr::EMPTY;
+        }
+        let index = self.spans.len() as u32;
         let span = self.buffer.push(value);
         self.spans.push(span);
-        index
+        InternedStr::new(index)
     }
 
     /// Store `text` in the place of `old` if that is a deferred text too, or as a new string.
@@ -623,7 +636,10 @@ impl StringInterner {
     }
 
     fn push_deferred(&mut self, text: DeferredText) -> InternedStr {
-        let index = u32::try_from(self.spans.len()).expect("interner index space is exhausted");
+        if self.spans.len() >= MAX_INTERNED {
+            return InternedStr::EMPTY;
+        }
+        let index = self.spans.len() as u32;
         self.spans.push(DEFERRED);
         self.deferred.texts.insert(index, text);
         InternedStr::new(index)
@@ -647,6 +663,9 @@ impl StringInterner {
     /// Bytes that `id` takes in the buffer. A deferred text takes none, even after something read
     /// it.
     pub(crate) fn stored_bytes(&self, id: InternedStr) -> usize {
+        if id == InternedStr::EMPTY {
+            return 0;
+        }
         self.spans[id.index() as usize].len as usize
     }
 
@@ -658,6 +677,9 @@ impl StringInterner {
     /// Return the text for `id`.
     #[inline]
     pub fn get(&self, id: InternedStr) -> &str {
+        if id == InternedStr::EMPTY {
+            return "";
+        }
         let span = self.spans[id.index() as usize];
         if span == DEFERRED {
             return self

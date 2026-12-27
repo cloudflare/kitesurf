@@ -17,7 +17,7 @@ use wave_dom::NodeId;
 use wave_layout::geometry::{PhysicalEdges, PhysicalRect};
 
 use crate::backgrounds_text::{linear_gradient_endpoints, BackgroundLayer};
-use crate::{ClipShape, GradientSpace, GradientStop, PaintResourceProvider, PaintSink, Rgba8};
+use crate::{rect, ClipShape, GradientSpace, GradientStop, PaintResourceProvider, PaintSink, Rgba8};
 
 const MAX_BORDER_IMAGE_TILES: usize = 1024;
 
@@ -56,15 +56,6 @@ enum Source {
         repeating: bool,
     },
     Solid(Rgba8),
-}
-
-fn rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
-    PhysicalRect {
-        x,
-        y,
-        width,
-        height,
-    }
 }
 
 fn repeat_mode(keyword: BorderImageRepeatKeyword) -> RepeatMode {

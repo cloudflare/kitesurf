@@ -7,80 +7,16 @@
 use rustc_hash::FxHashMap;
 
 use crate::box_tree::{BoxKind, BoxTree};
-use crate::fragment::{FragmentPayload, FragmentTree, LineBox, LineItem};
+use crate::fragment::{shift_line_item, FragmentPayload, FragmentTree, LineBox, LineItem};
 use crate::geometry::{round_away, PhysicalEdges, PhysicalRect};
 use crate::style_extract::BorderCollapse;
-use crate::FragmentId;
+use crate::{DenseBits, FragmentId};
 
 /// The unit layout is stored in, so edges that should meet are exactly equal.
 pub(crate) const LAYOUT_UNIT: (f32, f32) = (1.0 / 64.0, 1.0 / 64.0);
 
-/// Words per growth block of the id bitset.
-const BLOCK_WORDS: usize = 8;
-
 /// Differing rects kept as a packed list; beyond this many a dense slot table pays off.
 const SPARSE_RECTS: usize = 32;
-
-/// A bit per fragment id, sized to the ids given out so far.
-#[derive(Debug, Default)]
-struct IdBits {
-    words: Vec<u64>,
-}
-
-impl IdBits {
-    fn ensure(&mut self, slots: usize) {
-        let needed = slots.div_ceil(64);
-        if self.words.len() < needed {
-            let target = needed.div_ceil(BLOCK_WORDS) * BLOCK_WORDS;
-            self.words.reserve_exact(target - self.words.len());
-            self.words.resize(target, 0);
-        }
-    }
-
-    fn contains(&self, index: u32) -> bool {
-        let word = index as usize / 64;
-        self.words
-            .get(word)
-            .is_some_and(|bits| bits & (1u64 << (index % 64)) != 0)
-    }
-
-    fn set(&mut self, index: u32) {
-        let word = index as usize / 64;
-        if self.words.len() <= word {
-            self.ensure((word + 1) * 64);
-        }
-        self.words[word] |= 1u64 << (index % 64);
-    }
-
-    fn clear_bit(&mut self, index: u32) {
-        let word = index as usize / 64;
-        if let Some(bits) = self.words.get_mut(word) {
-            *bits &= !(1u64 << (index % 64));
-        }
-    }
-
-    fn clear(&mut self) {
-        self.words.clear();
-    }
-
-    /// One more than the highest id that was rounded, or zero when none was.
-    fn last_set(&self) -> usize {
-        for (at, &word) in self.words.iter().enumerate().rev() {
-            if word != 0 {
-                return at * 64 + 64 - word.leading_zeros() as usize;
-            }
-        }
-        0
-    }
-
-    fn trim_to(&mut self, slots: usize) {
-        let needed = slots.div_ceil(64);
-        if self.words.len() > needed + needed / 2 + 2 {
-            self.words.truncate(needed);
-            self.words.shrink_to_fit();
-        }
-    }
-}
 
 fn same_bits(a: PhysicalRect, b: PhysicalRect) -> bool {
     a.x.to_bits() == b.x.to_bits()
@@ -94,7 +30,7 @@ fn same_bits(a: PhysicalRect, b: PhysicalRect) -> bool {
 #[derive(Debug, Default)]
 pub(crate) struct RoundBackup {
     /// Ids that were rounded in the last pass. A freed id has no bit, so it gives `None`.
-    present: IdBits,
+    present: DenseBits,
     /// One more than the slot in `rects` for ids whose unrounded rect differs, or zero.
     /// Empty while `ids` is short enough to search, and grown on demand.
     slots: Vec<u32>,
@@ -240,7 +176,7 @@ impl RoundBackup {
     /// the next pass would give it this one.
     pub(crate) fn forget(&mut self, id: FragmentId) {
         let index = id.index() as usize;
-        self.present.clear_bit(id.index());
+        self.present.remove(id.index());
         let slot = self.slot_of(id);
         if slot != 0 {
             if let Some(entry) = self.slots.get_mut(index) {
@@ -264,7 +200,7 @@ impl RoundBackup {
     /// Record `rect` against the `rounded` rect a caller already holds, so the tree is read once.
     fn save_rounded(&mut self, id: FragmentId, rect: PhysicalRect, rounded: PhysicalRect) {
         let index = id.index();
-        self.present.set(index);
+        self.present.insert(index);
         let slot = self.slot_of(id);
         if !same_bits(rounded, rect) {
             if slot != 0 {
@@ -387,23 +323,6 @@ fn snapped_inset(pos: f32, far: f32, start: f32, end: f32, step: f32) -> (f32, f
     let start_inset = snap(pos + start, step) - snap(pos, step);
     let end_inset = snap(far, step) - snap(far - end, step);
     (start_inset, end_inset)
-}
-
-fn shift_line_item(item: &mut LineItem, dx: f32, dy: f32) {
-    match item {
-        LineItem::TextRun { x, y, .. } => {
-            *x += dx;
-            *y += dy;
-        }
-        LineItem::InlineBoxDecoration { rect, .. } => {
-            rect.x += dx;
-            rect.y += dy;
-        }
-        LineItem::AtomicBox { x, y, .. } => {
-            *x += dx;
-            *y += dy;
-        }
-    }
 }
 
 fn shift_fragment_lines(tree: &mut FragmentTree, id: FragmentId, dx: f32, dy: f32) {
@@ -651,15 +570,15 @@ pub(crate) fn round_moved(
 
 #[cfg(test)]
 mod tests {
-    use super::IdBits;
+    use super::DenseBits;
 
     #[test]
     fn id_bits_trim_to_the_ids_that_were_set() {
-        let mut bits = IdBits::default();
-        bits.set(3);
-        bits.set(1000);
+        let mut bits = DenseBits::default();
+        bits.insert(3);
+        bits.insert(1000);
         assert_eq!(bits.last_set(), 1001);
-        bits.clear_bit(1000);
+        bits.remove(1000);
         assert_eq!(bits.last_set(), 4);
         bits.trim_to(4);
         assert!(!bits.contains(1000));

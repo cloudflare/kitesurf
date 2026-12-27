@@ -14,7 +14,7 @@ use wave_layout::fragment::{FragmentGlyph, LineItem};
 use wave_layout::geometry::{snap_to_pixel, PhysicalPoint, PhysicalRect};
 use wave_layout::view::{LayoutView, Piece, Rounded};
 
-use crate::backgrounds_text::{glyph_run_style, paint_control_box};
+use crate::backgrounds_text::{draw_glyph_parts, glyph_run_style, paint_control_box};
 use crate::selected_text::{split_selected, Highlight};
 use crate::style_extract::{accent_color, caret_color};
 use crate::{
@@ -188,19 +188,15 @@ fn paint_run<S: PaintSink>(
         });
         pen += glyph.advance;
     }
-    let parts = split_selected(glyphs, &letters.selected).into_iter();
-    for (glyphs, is_selected) in parts.filter(|(part, _)| !part.is_empty()) {
-        sink.draw_glyph_run(PaintGlyphRun {
-            font_id: *font_id,
-            font_size_px: *font_size_px,
-            color: if is_selected {
-                letters.selected_color
-            } else {
-                letters.color
-            },
-            baseline_y: start.y,
-            is_vertical: false,
-            glyphs,
-        });
-    }
+    let parts = split_selected(glyphs, &letters.selected)
+        .map(|(part, selected)| (part, selected.then_some(letters.selected_color)));
+    let run = PaintGlyphRun {
+        font_id: *font_id,
+        font_size_px: *font_size_px,
+        color: letters.color,
+        baseline_y: start.y,
+        is_vertical: false,
+        glyphs,
+    };
+    draw_glyph_parts(sink, run, 1.0, parts, None);
 }

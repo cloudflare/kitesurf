@@ -1615,7 +1615,7 @@ fn ancestor_scroll_container_box(
         let style = ctx.boxes.style_by_id(node.style_id);
         let body_scrolls =
             style.overflow_x != OverflowMode::Visible || style.overflow_y != OverflowMode::Visible;
-        if body_scrolls && body_overflow_propagates(ctx, node) {
+        if body_scrolls && crate::fc::body_overflow_propagates(ctx, node) {
             return node
                 .parent
                 .map(|parent| (parent, box_fragment(ctx, parent)));
@@ -1634,32 +1634,6 @@ fn ancestor_scroll_container_box(
         current = containing_block_parent(ctx, node.parent, style);
     }
     None
-}
-
-fn body_overflow_propagates(ctx: &LayoutCtx<'_>, node: &crate::box_tree::BoxNode) -> bool {
-    let (Some(node_id), Some(doc), Some(parent)) = (node.node_id, ctx.doc, node.parent) else {
-        return false;
-    };
-    if !doc
-        .element(node_id)
-        .is_some_and(|el| &*el.local_name == "body")
-    {
-        return false;
-    }
-    let Some(parent_node) = ctx.boxes.get(parent) else {
-        return false;
-    };
-    let parent_is_root = Some(parent) == ctx.boxes.root()
-        || parent_node
-            .node_id
-            .and_then(|id| doc.element(id))
-            .is_some_and(|el| &*el.local_name == "html");
-    if !parent_is_root {
-        return false;
-    }
-    let parent_style = ctx.boxes.style_by_id(parent_node.style_id);
-    parent_style.overflow_x == OverflowMode::Visible
-        && parent_style.overflow_y == OverflowMode::Visible
 }
 
 fn containing_block_parent(

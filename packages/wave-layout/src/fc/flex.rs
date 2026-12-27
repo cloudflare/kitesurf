@@ -11,8 +11,8 @@ use crate::fc::block::{intrinsic_block_basis, orthogonal_fit, solve_auto_margins
 use crate::fc::probe::Trial;
 use crate::fc::replaced_oof::compressed_control;
 use crate::fc::{
-    border_box_size, content_box_size, is_out_of_flow, physical_edges, rect, relative_offset,
-    union_rect, LayoutCtx,
+    border_box_size, box_border_size, content_box_size, is_out_of_flow, physical_edges, rect,
+    relative_offset, union_rect, LayoutCtx,
 };
 use crate::fragment::FragmentInit;
 use crate::geometry::{
@@ -1702,9 +1702,6 @@ pub(crate) mod helpers {
     pub(crate) fn resolve_len(value: LengthPctAuto, basis: Option<f32>) -> Option<f32> { value.resolve(basis).filter(|v| v.is_finite()) }
     pub(crate) fn resolve_box(value: LengthPctAuto, basis: Option<f32>, pb: f32, sizing: BoxSizing) -> Option<f32> {
         resolve_len(value, basis).map(|v| content_box_size(v, pb, sizing))
-    }
-    pub(crate) fn box_border_size(style: &BoxStyle, value: f32, inset: f32) -> f32 {
-        border_box_size(value, inset, style.box_sizing)
     }
     pub(crate) fn clamp_size(value: f32, min: f32, max: f32) -> f32 { value.max(min).min(max.max(min)) }
     pub(super) fn clamp_border(value: f32, min: Option<f32>, max: Option<f32>, floor: f32) -> f32 {

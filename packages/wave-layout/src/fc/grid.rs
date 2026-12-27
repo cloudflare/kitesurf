@@ -18,9 +18,7 @@ use crate::context::{
 use crate::fc::block::{
     ratio_block_from_inline, ratio_border_box, ratio_inline_from_block, solve_auto_margins,
 };
-use crate::fc::align::{
-    axis_start_side, block_start_side, effective, inline_start_side, self_start_side, PhysSide,
-};
+use crate::fc::align::{effective, AxisCtx, PhysSide};
 use crate::fc::inline_block_baseline::is_table;
 use crate::fc::probe::Trial;
 use crate::fc::{
@@ -5750,6 +5748,7 @@ pub(crate) fn effective_safe(
     (effective(a, b, replaced), safe)
 }
 
+/// The offset of an item on an axis with `free` room, before any line distribution.
 fn align_offset(
     a: AlignValue,
     free: f32,
@@ -5766,22 +5765,43 @@ fn align_offset(
     if a == AlignValue::Center {
         return free / 2.0;
     }
-    let start = axis_start_side(is_inline, mode, dir);
-    let horizontal = start.is_horizontal();
-    let side = match a {
-        AlignValue::End | AlignValue::FlexEnd | AlignValue::LastBaseline => start.opposite(),
-        AlignValue::SelfStart => self_start_side(start, child_mode, child_dir),
-        AlignValue::SelfEnd => self_start_side(start, child_mode, child_dir).opposite(),
-        AlignValue::Left if is_inline && horizontal => PhysSide::Left,
-        AlignValue::Right if is_inline && horizontal => PhysSide::Right,
-        AlignValue::Right if is_inline => start.opposite(),
-        _ => start,
+    let ctx = AxisCtx {
+        is_inline,
+        reverse: false,
+        mode,
+        dir,
+        item_mode: child_mode,
+        item_dir: child_dir,
     };
-    if side == start {
-        0.0
-    } else {
-        free
+    if let Some(offset) = physical_side_offset(a, is_inline, free, ctx.axis_start()) {
+        return offset;
     }
+    ctx.align_offset(a, free)
+}
+
+/// The offset of `left` or `right` on an axis starting at `start`, `None` for other values.
+/// Those keywords name a side only on a horizontal inline axis; elsewhere they start the axis.
+fn physical_side_offset(
+    align: AlignValue,
+    is_inline: bool,
+    free: f32,
+    start: PhysSide,
+) -> Option<f32> {
+    if !matches!(align, AlignValue::Left | AlignValue::Right) {
+        return None;
+    }
+    if !is_inline {
+        return Some(0.0);
+    }
+    if !start.is_horizontal() {
+        return Some(if align == AlignValue::Right { free } else { 0.0 });
+    }
+    let side = if align == AlignValue::Left {
+        PhysSide::Left
+    } else {
+        PhysSide::Right
+    };
+    Some(if side == start { 0.0 } else { free })
 }
 
 pub(crate) fn content_align_offset(
@@ -5796,33 +5816,24 @@ pub(crate) fn content_align_offset(
         return Some(0.0);
     }
     match align {
-        AlignValue::Center => Some(free / 2.0),
-        AlignValue::End | AlignValue::FlexEnd | AlignValue::LastBaseline | AlignValue::SelfEnd => {
-            Some(free)
+        AlignValue::Center => return Some(free / 2.0),
+        AlignValue::SpaceBetween | AlignValue::SpaceAround | AlignValue::SpaceEvenly => {
+            return None;
         }
-        AlignValue::Left | AlignValue::Right => {
-            if !is_inline {
-                return Some(0.0);
-            }
-            let start = axis_start_side(is_inline, mode, dir);
-            let horizontal = start.is_horizontal();
-            if !horizontal {
-                return Some(if align == AlignValue::Right {
-                    free
-                } else {
-                    0.0
-                });
-            }
-            let side = if align == AlignValue::Left {
-                PhysSide::Left
-            } else {
-                PhysSide::Right
-            };
-            Some(if side == start { 0.0 } else { free })
-        }
-        AlignValue::SpaceBetween | AlignValue::SpaceAround | AlignValue::SpaceEvenly => None,
-        _ => Some(0.0),
+        _ => {}
     }
+    let ctx = AxisCtx {
+        is_inline,
+        reverse: false,
+        mode,
+        dir,
+        item_mode: mode,
+        item_dir: dir,
+    };
+    if let Some(offset) = physical_side_offset(align, is_inline, free, ctx.axis_start()) {
+        return Some(offset);
+    }
+    Some(ctx.align_offset(align, free))
 }
 pub(crate) fn auto_margins(a: Option<f32>, b: Option<f32>, free: f32) -> ([f32; 2], f32) {
     let n = auto_count(a, b);

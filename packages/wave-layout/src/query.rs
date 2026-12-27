@@ -1654,14 +1654,7 @@ pub(crate) fn rect_contains(rect: PhysicalRect, point: PhysicalPoint) -> bool {
     let inside_y = point.y >= rect.y && point.y < rect.y + rect.height;
     inside_x && inside_y
 }
-pub(crate) fn rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
-    PhysicalRect {
-        x,
-        y,
-        width,
-        height,
-    }
-}
+pub(crate) use crate::fc::rect;
 pub(crate) fn point(x: f32, y: f32) -> PhysicalPoint {
     PhysicalPoint { x, y }
 }

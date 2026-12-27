@@ -32,6 +32,7 @@ impl SheetScan {
             attr_references: AttrReferences::default(),
         };
         let bytes = css.as_bytes();
+        let start;
         #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         {
             use core::arch::wasm32::{i8x16_bitmask, i8x16_eq, i8x16_splat, u64x2};
@@ -73,22 +74,13 @@ impl SheetScan {
                 prev_h = (h_mask & (1 << 15)) != 0;
                 offset += 16;
             }
-            let mut i = if prev_h { offset - 1 } else { offset };
-            while i < bytes.len() {
-                if bytes[i] == b'(' {
-                    scan.paren(css, i);
-                }
-                if bytes[i] == b'h'
-                    && bytes.get(i + 1) == Some(&b'u')
-                    && matches_thumb_at_h(bytes, i)
-                {
-                    scan.thumb_at.push(i);
-                }
-                i += 1;
-            }
+            start = if prev_h { offset - 1 } else { offset };
         }
         #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-        for i in 0..bytes.len() {
+        {
+            start = 0;
+        }
+        for i in start..bytes.len() {
             if bytes[i] == b'(' {
                 scan.paren(css, i);
             }

@@ -924,33 +924,18 @@ impl FontRegistry {
         stretch: f32,
         ch: Option<char>,
     ) -> Option<ResolvedFont> {
-        self.resolve_detailed_with_options(
-            families,
-            generic,
+        let mut ordered: SmallVec<[FontFamilyRef<'_>; 8]> =
+            SmallVec::with_capacity(families.len() + 1);
+        ordered.extend(families.iter().map(|family| FontFamilyRef::Named(*family)));
+        ordered.push(FontFamilyRef::Generic(generic));
+        self.resolve_core(
+            &ordered,
             weight,
             style,
             stretch,
             ch,
             FontResolveOptions::default(),
         )
-    }
-
-    /// Resolve a face with language and emoji-presentation context.
-    pub fn resolve_detailed_with_options(
-        &self,
-        families: &[&str],
-        generic: GenericFamily,
-        weight: f32,
-        style: FontStyle,
-        stretch: f32,
-        ch: Option<char>,
-        options: FontResolveOptions<'_>,
-    ) -> Option<ResolvedFont> {
-        let mut ordered: SmallVec<[FontFamilyRef<'_>; 8]> =
-            SmallVec::with_capacity(families.len() + 1);
-        ordered.extend(families.iter().map(|family| FontFamilyRef::Named(*family)));
-        ordered.push(FontFamilyRef::Generic(generic));
-        self.resolve_core(&ordered, weight, style, stretch, ch, options)
     }
 
     /// Resolve an ordered CSS family list mixing named families and generic families.
@@ -973,7 +958,7 @@ impl FontRegistry {
     }
 
     /// Resolve an ordered family list with language and emoji-presentation context.
-    pub fn resolve_ordered_detailed_with_options(
+    fn resolve_ordered_detailed_with_options(
         &self,
         families: &[FontFamilyRef<'_>],
         weight: f32,

@@ -2762,7 +2762,7 @@ fn u32_len(len: usize) -> u32 {
     u32::try_from(len).unwrap_or(u32::MAX)
 }
 
-fn shift_line_item(item: &mut LineItem, dx: f32, dy: f32) {
+pub(crate) fn shift_line_item(item: &mut LineItem, dx: f32, dy: f32) {
     match item {
         LineItem::TextRun { x, y, .. } => {
             *x += dx;

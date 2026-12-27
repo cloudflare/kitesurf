@@ -5,7 +5,7 @@
 //! CSS border geometry, outlines, and box-shadow painting.
 
 use crate::style_extract::{current_color, resolve_color, resolve_element_node};
-use crate::{BoxShadowParams, ClipShape, PaintSink, Rgba8};
+use crate::{rect, BoxShadowParams, ClipShape, PaintSink, Rgba8};
 use kurbo::{BezPath, Point, Vec2};
 use style::color::AbsoluteColor;
 use style::properties::ComputedValues;
@@ -113,15 +113,6 @@ pub struct BorderSpec {
     pub corner_shapes: [CornerShape; 4],
 }
 
-fn rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
-    PhysicalRect {
-        x,
-        y,
-        width,
-        height,
-    }
-}
-
 fn non_negative(value: f32) -> f64 {
     if value.is_finite() {
         f64::from(value.max(0.0))
@@ -168,7 +159,7 @@ fn build_rounded_border_clip(
     bounds: PhysicalRect,
     widths: [f32; 4],
     spec: &BorderSpec,
-    work_budget: &mut Option<u64>,
+    budget: &mut crate::Budget,
 ) -> Option<ClipShape> {
     if spec.radii.iter().all(|r| r.is_zero()) {
         return None;
@@ -187,7 +178,7 @@ fn build_rounded_border_clip(
             spec.radii,
             spec.corner_shapes,
             PhysicalEdges::default(),
-            work_budget,
+            budget,
         );
         if inner_empty {
             return Some(ClipShape::Path(outer));
@@ -197,7 +188,7 @@ fn build_rounded_border_clip(
             spec.radii,
             spec.corner_shapes,
             edge_insets(widths),
-            work_budget,
+            budget,
         );
         let mut ring = outer;
         ring.extend(inner.reverse_subpaths().elements().iter().copied());
@@ -356,8 +347,8 @@ fn build_shaped_contour_into(
     insets: PhysicalEdges,
     path: &mut BezPath,
 ) {
-    let mut work_budget = None;
-    build_shaped_contour_into_metered(rect, radii, shapes, insets, path, &mut work_budget);
+    let mut budget = crate::Budget::with_layers(crate::DEFAULT_MAX_LAYERS as usize);
+    build_shaped_contour_into_metered(rect, radii, shapes, insets, path, &mut budget);
 }
 
 fn build_shaped_contour_with_budget(
@@ -365,10 +356,10 @@ fn build_shaped_contour_with_budget(
     radii: [CornerRadius; 4],
     shapes: [CornerShape; 4],
     insets: PhysicalEdges,
-    work_budget: &mut Option<u64>,
+    budget: &mut crate::Budget,
 ) -> BezPath {
     let mut path = BezPath::new();
-    build_shaped_contour_into_metered(rect, radii, shapes, insets, &mut path, work_budget);
+    build_shaped_contour_into_metered(rect, radii, shapes, insets, &mut path, budget);
     path
 }
 
@@ -378,7 +369,7 @@ fn build_shaped_contour_into_metered(
     shapes: [CornerShape; 4],
     insets: PhysicalEdges,
     path: &mut BezPath,
-    work_budget: &mut Option<u64>,
+    budget: &mut crate::Budget,
 ) {
     path.truncate(0);
     if !rect.width.is_finite()
@@ -438,8 +429,8 @@ fn build_shaped_contour_into_metered(
             coverage: coverage(radius),
         }
     });
-    let max_points = match work_budget {
-        Some(left) => (*left).min(MAX_CONTOUR_POINTS as u64) as usize,
+    let max_points = match budget.work {
+        Some(left) => left.min(MAX_CONTOUR_POINTS as u64) as usize,
         None => MAX_CONTOUR_POINTS,
     };
     if max_points == 0 {
@@ -455,7 +446,7 @@ fn build_shaped_contour_into_metered(
         generated += points.len();
         runs.push(clip_corner_to_rect(target, &points));
     }
-    if let Some(left) = work_budget.as_mut() {
+    if let Some(left) = budget.work.as_mut() {
         *left = left.saturating_sub(generated as u64);
     }
     let along = [
@@ -1055,17 +1046,17 @@ fn paint_solid_ring<S: PaintSink>(
     spec: &BorderSpec,
     widths: [f32; 4],
     color: Rgba8,
-    work_budget: &mut Option<u64>,
+    budget: &mut crate::Budget,
 ) {
     let shaped = has_corner_shape(spec.corner_shapes);
-    let contour = |insets: [f32; 4], work_budget: &mut Option<u64>| {
+    let contour = |insets: [f32; 4], budget: &mut crate::Budget| {
         if shaped {
             return build_shaped_contour_with_budget(
                 bounds,
                 spec.radii,
                 spec.corner_shapes,
                 edge_insets(insets),
-                work_budget,
+                budget,
             );
         }
         let [top, right, bottom, left] = insets;
@@ -1081,8 +1072,8 @@ fn paint_solid_ring<S: PaintSink>(
         let radii = inner_border_radii(spec.radii, insets);
         build_contour_path_elliptical(inner, radii, CornerShape::Round)
     };
-    let mut ring = contour([0.0; 4], work_budget);
-    let hole = contour(widths, work_budget);
+    let mut ring = contour([0.0; 4], budget);
+    let hole = contour(widths, budget);
     if !hole.elements().is_empty() {
         ring.extend(hole.reverse_subpaths().elements().iter().copied());
     }
@@ -1091,16 +1082,16 @@ fn paint_solid_ring<S: PaintSink>(
 
 /// Paint borders, as one shape when every visible side is solid and has the same color.
 pub fn paint_borders<S: PaintSink>(sink: &mut S, bounds: PhysicalRect, spec: &BorderSpec) {
-    let mut work_budget = None;
-    paint_borders_with_budget(sink, bounds, spec, &mut work_budget);
+    let mut budget = crate::Budget::with_layers(crate::DEFAULT_MAX_LAYERS as usize);
+    paint_borders_with_budget(sink, bounds, spec, &mut budget);
 }
 
-/// Paint borders while charging generated contour points to `work_budget`.
-pub fn paint_borders_with_budget<S: PaintSink>(
+/// Paint borders while charging generated contour points to `budget`.
+pub(crate) fn paint_borders_with_budget<S: PaintSink>(
     sink: &mut S,
     bounds: PhysicalRect,
     spec: &BorderSpec,
-    work_budget: &mut Option<u64>,
+    budget: &mut crate::Budget,
 ) {
     if bounds.width <= 0.0 || bounds.height <= 0.0 {
         return;
@@ -1125,7 +1116,7 @@ pub fn paint_borders_with_budget<S: PaintSink>(
         return paint_square_solid(sink, bounds, widths, color);
     }
     if one_solid_color {
-        return paint_solid_ring(sink, bounds, spec, widths, color, work_budget);
+        return paint_solid_ring(sink, bounds, spec, widths, color, budget);
     }
     if has_corner_shape(spec.corner_shapes)
         && spec
@@ -1133,9 +1124,9 @@ pub fn paint_borders_with_budget<S: PaintSink>(
             .iter()
             .all(|&style| style == BorderStyleKind::Solid)
     {
-        return paint_shaped_solid_borders(sink, bounds, spec, widths, work_budget);
+        return paint_shaped_solid_borders(sink, bounds, spec, widths, budget);
     }
-    let clip = build_rounded_border_clip(bounds, widths, spec, work_budget);
+    let clip = build_rounded_border_clip(bounds, widths, spec, budget);
     if let Some(clip) = clip.clone() {
         sink.push_clip(clip);
     }
@@ -1185,21 +1176,21 @@ fn paint_shaped_solid_borders<S: PaintSink>(
     bounds: PhysicalRect,
     spec: &BorderSpec,
     widths: [f32; 4],
-    work_budget: &mut Option<u64>,
+    budget: &mut crate::Budget,
 ) {
     let outer = build_shaped_contour_with_budget(
         bounds,
         spec.radii,
         spec.corner_shapes,
         PhysicalEdges::default(),
-        work_budget,
+        budget,
     );
     let hole = build_shaped_contour_with_budget(
         bounds,
         spec.radii,
         spec.corner_shapes,
         edge_insets(widths),
-        work_budget,
+        budget,
     );
     let mut ring = outer;
     if !hole.elements().is_empty() {
@@ -1485,7 +1476,7 @@ fn paint_contour_shadow<S: PaintSink>(
     radii: [f32; 4],
     shapes: [CornerShape; 4],
     shadow: &BoxShadowParams,
-    work_budget: &mut Option<u64>,
+    budget: &mut crate::Budget,
 ) {
     let radii_c = radii.map(CornerRadius::circular);
     let offset = offset_rect(bounds, shadow.offset_x, shadow.offset_y);
@@ -1497,7 +1488,7 @@ fn paint_contour_shadow<S: PaintSink>(
         }
         let mut ring = build_contour_path_elliptical_shapes(bounds, radii_c, shapes);
         let insets = uniform_edges(spread);
-        let hole = build_shaped_contour_with_budget(offset, radii_c, shapes, insets, work_budget);
+        let hole = build_shaped_contour_with_budget(offset, radii_c, shapes, insets, budget);
         ring.extend(hole.reverse_subpaths().elements().iter().copied());
         return sink.fill_path(&ring, shadow.color);
     }
@@ -1506,7 +1497,7 @@ fn paint_contour_shadow<S: PaintSink>(
         return;
     }
     let insets = uniform_edges(-spread);
-    let mut path = build_shaped_contour_with_budget(bounds, radii_c, shapes, insets, work_budget);
+    let mut path = build_shaped_contour_with_budget(bounds, radii_c, shapes, insets, budget);
     path.apply_affine(kurbo::Affine::translate((
         f64::from(shadow.offset_x),
         f64::from(shadow.offset_y),
@@ -1597,7 +1588,7 @@ pub fn paint_box_shadows<S: PaintSink>(
     shadows: &[BoxShadowParams],
     outset_clip: OutsetShadowClip,
 ) {
-    let mut work_budget = None;
+    let mut budget = crate::Budget::with_layers(crate::DEFAULT_MAX_LAYERS as usize);
     paint_box_shadows_filtered(
         sink,
         bounds,
@@ -1607,12 +1598,12 @@ pub fn paint_box_shadows<S: PaintSink>(
         None,
         None,
         outset_clip,
-        &mut work_budget,
+        &mut budget,
     );
 }
 
 /// Paint the box shadows of one kind while charging generated contour points to the budget.
-pub fn paint_box_shadows_with_budget<S: PaintSink>(
+pub(crate) fn paint_box_shadows_with_budget<S: PaintSink>(
     sink: &mut S,
     bounds: PhysicalRect,
     radii: [f32; 4],
@@ -1621,7 +1612,7 @@ pub fn paint_box_shadows_with_budget<S: PaintSink>(
     inset: bool,
     radii_xy: Option<[f32; 8]>,
     outset_clip: OutsetShadowClip,
-    work_budget: &mut Option<u64>,
+    budget: &mut crate::Budget,
 ) {
     paint_box_shadows_filtered(
         sink,
@@ -1632,7 +1623,7 @@ pub fn paint_box_shadows_with_budget<S: PaintSink>(
         Some(inset),
         radii_xy,
         outset_clip,
-        work_budget,
+        budget,
     );
 }
 
@@ -1646,7 +1637,7 @@ fn paint_box_shadows_filtered<S: PaintSink>(
     inset: Option<bool>,
     radii_xy: Option<[f32; 8]>,
     outset_clip: OutsetShadowClip,
-    work_budget: &mut Option<u64>,
+    budget: &mut crate::Budget,
 ) {
     let all_round = shapes.iter().all(|shape| *shape == CornerShape::Round);
     let count = shadows
@@ -1681,7 +1672,7 @@ fn paint_box_shadows_filtered<S: PaintSink>(
             continue;
         }
         if shadow.blur_radius <= 0.0 && !all_round {
-            paint_contour_shadow(sink, bounds, radii, shapes, shadow, work_budget);
+            paint_contour_shadow(sink, bounds, radii, shapes, shadow, budget);
             continue;
         }
         let mut params = *shadow;
@@ -2127,47 +2118,6 @@ fn paint_horizontal_order(side: usize) -> u32 {
     }
 }
 
-fn offer_collapsed_h(
-    slots: &mut [CollapsedCandidate],
-    cols: usize,
-    line: usize,
-    c0: usize,
-    c1: usize,
-    elem: u8,
-    order: u32,
-    edge: CollapsedEdge,
-) {
-    for c in c0..c1 {
-        offer_collapsed(
-            slots,
-            line * cols + c,
-            CollapsedCandidate { edge, elem, order },
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn offer_collapsed_vertical(
-    v: &mut [CollapsedCandidate],
-    cols: usize,
-    r0: usize,
-    r1: usize,
-    col: usize,
-    edge: CollapsedEdge,
-    elem: u8,
-    rtl: bool,
-    side: u8,
-) {
-    let order = paint_vertical_order(rtl, usize::from(side));
-    for r in r0..r1 {
-        offer_collapsed(
-            v,
-            r * (cols + 1) + col,
-            CollapsedCandidate { edge, elem, order },
-        );
-    }
-}
-
 /// Paint one collapsed border edge segment using the normal border styles.
 pub fn paint_collapsed_border_edge<S: PaintSink>(
     sink: &mut S,
@@ -2392,110 +2342,106 @@ fn boundary_index(bounds: &[f32], value: f32) -> Option<usize> {
     None
 }
 
-fn offer_collapsed_table_edges(
-    h: &mut [CollapsedCandidate],
-    v: &mut [CollapsedCandidate],
+/// The collapsed-border candidate grid one table band offers its own edges into.
+struct CollapsedOffer<'a> {
+    h: &'a mut [CollapsedCandidate],
+    v: &'a mut [CollapsedCandidate],
     cols: usize,
     rows: usize,
     rtl: bool,
     row_start: usize,
     row_end: usize,
-    edges: &[CollapsedEdge; 4],
-) {
-    if row_start == 0 {
-        offer_collapsed_h(h, cols, 0, 0, cols, 0, paint_horizontal_order(0), edges[0]);
-    }
-    if row_end == rows {
-        offer_collapsed_h(
-            h,
-            cols,
-            rows,
-            0,
-            cols,
-            0,
-            paint_horizontal_order(2),
-            edges[2],
-        );
-    }
-    offer_collapsed_vertical(v, cols, row_start, row_end, 0, edges[3], 0, rtl, 3);
-    offer_collapsed_vertical(v, cols, row_start, row_end, cols, edges[1], 0, rtl, 1);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn offer_collapsed_box_edges(
-    h: &mut [CollapsedCandidate],
-    v: &mut [CollapsedCandidate],
-    cols: usize,
-    rows: usize,
-    rtl: bool,
-    row_start: usize,
-    row_end: usize,
-    col_start: usize,
-    col_end: usize,
-    elem: u8,
-    edges: &[CollapsedEdge; 4],
-) {
-    if row_start == 0 {
-        offer_collapsed_h(
-            h,
-            cols,
-            0,
-            col_start,
-            col_end,
-            elem,
-            paint_horizontal_order(0),
-            edges[0],
-        );
+impl CollapsedOffer<'_> {
+    /// Offer `edge` on the horizontal line above `line`, across `c0..c1`.
+    fn h_edge(
+        &mut self,
+        line: usize,
+        c0: usize,
+        c1: usize,
+        elem: u8,
+        side: usize,
+        edge: CollapsedEdge,
+    ) {
+        let order = paint_horizontal_order(side);
+        for c in c0..c1 {
+            let index = line * self.cols + c;
+            offer_collapsed(self.h, index, CollapsedCandidate { edge, elem, order });
+        }
     }
-    if row_end == rows {
-        offer_collapsed_h(
-            h,
-            cols,
-            rows,
-            col_start,
-            col_end,
-            elem,
-            paint_horizontal_order(2),
-            edges[2],
-        );
+
+    /// Offer `edge` on the vertical line left of `col`, down `r0..r1`.
+    fn v_edge(
+        &mut self,
+        r0: usize,
+        r1: usize,
+        col: usize,
+        elem: u8,
+        side: usize,
+        edge: CollapsedEdge,
+    ) {
+        let order = paint_vertical_order(self.rtl, side);
+        let stride = self.cols + 1;
+        for r in r0..r1 {
+            let index = r * stride + col;
+            offer_collapsed(self.v, index, CollapsedCandidate { edge, elem, order });
+        }
     }
-    offer_collapsed_vertical(
-        v, cols, row_start, row_end, col_start, edges[3], elem, rtl, 3,
-    );
-    offer_collapsed_vertical(v, cols, row_start, row_end, col_end, edges[1], elem, rtl, 1);
+
+    /// Offer the top and bottom of a box spanning `col_start..col_end`, and both its sides.
+    fn box_edges(
+        &mut self,
+        col_start: usize,
+        col_end: usize,
+        elem: u8,
+        edges: &[CollapsedEdge; 4],
+    ) {
+        if self.row_start == 0 {
+            self.h_edge(0, col_start, col_end, elem, 0, edges[0]);
+        }
+        if self.row_end == self.rows {
+            self.h_edge(self.rows, col_start, col_end, elem, 2, edges[2]);
+        }
+        self.v_edge(self.row_start, self.row_end, col_start, elem, 3, edges[3]);
+        self.v_edge(self.row_start, self.row_end, col_end, elem, 1, edges[1]);
+    }
+
+    /// Offer one row band's sides, and the horizontal lines its own box or group owns.
+    fn row_edges(
+        &mut self,
+        row: usize,
+        elem: u8,
+        edges: &[CollapsedEdge; 4],
+        top: bool,
+        bottom: bool,
+    ) {
+        let cols = self.cols;
+        if top {
+            self.h_edge(row, 0, cols, elem, 0, edges[0]);
+        }
+        if bottom {
+            self.h_edge(row + 1, 0, cols, elem, 2, edges[2]);
+        }
+        self.v_edge(row, row + 1, 0, elem, 3, edges[3]);
+        self.v_edge(row, row + 1, cols, elem, 1, edges[1]);
+    }
 }
 
 fn offer_collapsed_column_edges(
     doc: &Document,
-    h: &mut [CollapsedCandidate],
-    v: &mut [CollapsedCandidate],
-    cols: usize,
-    rows: usize,
-    rtl: bool,
-    row_start: usize,
-    row_end: usize,
+    grid: &mut CollapsedOffer<'_>,
     col_index: usize,
     columns: &[CollapsedColumnInfo],
 ) {
     let Some(col) = columns.get(col_index) else {
         return;
     };
+    let (row_start, row_end) = (grid.row_start, grid.row_end);
     if let Some(node) = col.node {
         if let Some(cv) = doc.primary_styles(node) {
             let edges = border_edges_from_cv(&*cv);
-            offer_collapsed_box_edges(
-                h,
-                v,
-                cols,
-                rows,
-                rtl,
-                row_start,
-                row_end,
-                col_index,
-                col_index + 1,
-                2,
-                &edges,
-            );
+            grid.box_edges(col_index, col_index + 1, 2, &edges);
         }
     }
     let Some(group) = col.group else {
@@ -2505,53 +2451,23 @@ fn offer_collapsed_column_edges(
         return;
     };
     let edges = border_edges_from_cv(&*cv);
-    offer_collapsed_box_edges(
-        h,
-        v,
-        cols,
-        rows,
-        rtl,
-        row_start,
-        row_end,
-        col_index,
-        col_index + 1,
-        1,
-        &edges,
-    );
+    grid.box_edges(col_index, col_index + 1, 1, &edges);
     // The grid may have more columns than there are column elements.
     let in_group = |index: usize| {
         columns
             .get(index)
             .is_some_and(|col| col.group == Some(group))
     };
-    let group_start = col_index == 0 || !in_group(col_index - 1);
-    let group_end = col_index + 1 == cols || !in_group(col_index + 1);
-    if group_start {
-        offer_collapsed_vertical(v, cols, row_start, row_end, col_index, edges[3], 1, rtl, 3);
+    if col_index == 0 || !in_group(col_index - 1) {
+        grid.v_edge(row_start, row_end, col_index, 1, 3, edges[3]);
     }
-    if group_end {
-        offer_collapsed_vertical(
-            v,
-            cols,
-            row_start,
-            row_end,
-            col_index + 1,
-            edges[1],
-            1,
-            rtl,
-            1,
-        );
+    if col_index + 1 == grid.cols || !in_group(col_index + 1) {
+        grid.v_edge(row_start, row_end, col_index + 1, 1, 1, edges[1]);
     }
 }
-
-#[allow(clippy::too_many_arguments)]
 fn offer_collapsed_row_edges(
     doc: &Document,
-    h: &mut [CollapsedCandidate],
-    v: &mut [CollapsedCandidate],
-    cols: usize,
-    rows: usize,
-    rtl: bool,
+    grid: &mut CollapsedOffer<'_>,
     row_index: usize,
     row_nodes: &[Option<NodeId>],
     row_groups: &[Option<NodeId>],
@@ -2559,28 +2475,7 @@ fn offer_collapsed_row_edges(
     if let Some(node) = row_nodes[row_index] {
         if let Some(cv) = doc.primary_styles(node) {
             let edges = border_edges_from_cv(&*cv);
-            offer_collapsed_h(
-                h,
-                cols,
-                row_index,
-                0,
-                cols,
-                4,
-                paint_horizontal_order(0),
-                edges[0],
-            );
-            offer_collapsed_h(
-                h,
-                cols,
-                row_index + 1,
-                0,
-                cols,
-                4,
-                paint_horizontal_order(2),
-                edges[2],
-            );
-            offer_collapsed_vertical(v, cols, row_index, row_index + 1, 0, edges[3], 4, rtl, 3);
-            offer_collapsed_vertical(v, cols, row_index, row_index + 1, cols, edges[1], 4, rtl, 1);
+            grid.row_edges(row_index, 4, &edges, true, true);
         }
     }
     let Some(group) = row_groups[row_index] else {
@@ -2591,71 +2486,20 @@ fn offer_collapsed_row_edges(
     };
     let edges = border_edges_from_cv(&*cv);
     let group_start = row_index == 0 || row_groups[row_index - 1] != Some(group);
-    let group_end = row_index + 1 == rows || row_groups[row_index + 1] != Some(group);
-    if group_start {
-        offer_collapsed_h(
-            h,
-            cols,
-            row_index,
-            0,
-            cols,
-            3,
-            paint_horizontal_order(0),
-            edges[0],
-        );
-    }
-    if group_end {
-        offer_collapsed_h(
-            h,
-            cols,
-            row_index + 1,
-            0,
-            cols,
-            3,
-            paint_horizontal_order(2),
-            edges[2],
-        );
-    }
-    offer_collapsed_vertical(v, cols, row_index, row_index + 1, 0, edges[3], 3, rtl, 3);
-    offer_collapsed_vertical(v, cols, row_index, row_index + 1, cols, edges[1], 3, rtl, 1);
+    let group_end = row_index + 1 == grid.rows || row_groups[row_index + 1] != Some(group);
+    grid.row_edges(row_index, 3, &edges, group_start, group_end);
 }
 
-fn offer_collapsed_cell_edges(
-    h: &mut [CollapsedCandidate],
-    v: &mut [CollapsedCandidate],
-    cols: usize,
-    rtl: bool,
-    row_start: usize,
-    row_end: usize,
-    cell: &CollapsedMappedCell,
-) {
-    for c in cell.c0..cell.c1 {
-        if cell.r0 >= row_start {
-            offer_collapsed(
-                h,
-                cell.r0 * cols + c,
-                CollapsedCandidate {
-                    edge: cell.edges[0],
-                    elem: 5,
-                    order: paint_horizontal_order(0),
-                },
-            );
-        }
-        if cell.r1 <= row_end {
-            offer_collapsed(
-                h,
-                cell.r1 * cols + c,
-                CollapsedCandidate {
-                    edge: cell.edges[2],
-                    elem: 5,
-                    order: paint_horizontal_order(2),
-                },
-            );
-        }
+fn offer_collapsed_cell_edges(grid: &mut CollapsedOffer<'_>, cell: &CollapsedMappedCell) {
+    if cell.r0 >= grid.row_start {
+        grid.h_edge(cell.r0, cell.c0, cell.c1, 5, 0, cell.edges[0]);
     }
-    let (r0, r1) = (cell.r0.max(row_start), cell.r1.min(row_end));
-    offer_collapsed_vertical(v, cols, r0, r1, cell.c0, cell.edges[3], 5, rtl, 3);
-    offer_collapsed_vertical(v, cols, r0, r1, cell.c1, cell.edges[1], 5, rtl, 1);
+    if cell.r1 <= grid.row_end {
+        grid.h_edge(cell.r1, cell.c0, cell.c1, 5, 2, cell.edges[2]);
+    }
+    let (r0, r1) = (cell.r0.max(grid.row_start), cell.r1.min(grid.row_end));
+    grid.v_edge(r0, r1, cell.c0, 5, 3, cell.edges[3]);
+    grid.v_edge(r0, r1, cell.c1, 5, 1, cell.edges[1]);
 }
 
 fn collapsed_edge_paintable(edge: &CollapsedEdge) -> bool {
@@ -3333,37 +3177,26 @@ pub fn paint_collapsed_table_borders<S: PaintSink>(
     }
     let mut h = vec![EMPTY_COLLAPSED_CANDIDATE; (rows + 1) * cols];
     let mut v = vec![EMPTY_COLLAPSED_CANDIDATE; rows * (cols + 1)];
-    offer_collapsed_table_edges(
-        &mut h,
-        &mut v,
+    let mut grid = CollapsedOffer {
+        h: &mut h,
+        v: &mut v,
         cols,
         rows,
         rtl,
         row_start,
         row_end,
-        &table_edges,
-    );
+    };
+    grid.box_edges(0, cols, 0, &table_edges);
     for c in 0..cols {
-        offer_collapsed_column_edges(
-            doc, &mut h, &mut v, cols, rows, rtl, row_start, row_end, c, &columns,
-        );
+        offer_collapsed_column_edges(doc, &mut grid, c, &columns);
     }
     for r in row_start..row_end {
-        offer_collapsed_row_edges(
-            doc,
-            &mut h,
-            &mut v,
-            cols,
-            rows,
-            rtl,
-            r,
-            &row_nodes,
-            &row_groups,
-        );
+        offer_collapsed_row_edges(doc, &mut grid, r, &row_nodes, &row_groups);
     }
     for cell in &mapped {
-        offer_collapsed_cell_edges(&mut h, &mut v, cols, rtl, row_start, row_end, cell);
+        offer_collapsed_cell_edges(&mut grid, cell);
     }
+    drop(grid);
     if let Some(node) = table_node {
         sink.begin_part(node, crate::PaintPartKind::TableBorder);
     }
@@ -3704,10 +3537,10 @@ mod tests {
         let shapes = [CornerShape::Superellipse(2.0); 4];
         let path = super::build_shaped_contour(bounds, radii, shapes, PhysicalEdges::default());
         assert!(path.elements().len() <= super::MAX_CONTOUR_POINTS + 2, "got {}", path.elements().len());
-        let mut budget = Some(16u64);
+        let mut budget = crate::Budget { work: Some(16u64), layers: 0 };
         let mut capped = BezPath::new();
         super::build_shaped_contour_into_metered(bounds, radii, shapes, PhysicalEdges::default(), &mut capped, &mut budget);
-        assert_eq!(budget, Some(0));
+        assert_eq!(budget.work, Some(0));
         assert!(capped.elements().len() <= 18, "got {}", capped.elements().len());
     }
     #[test]
