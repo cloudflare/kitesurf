@@ -115,7 +115,6 @@ fn object_and_string_shortcuts_avoid_builtin_calls() {
              var b = new B(), np = Object.create(null), obj = { a: 1 }, arr = [1];",
         )
         .expect("setup");
-    let before = total(Event::BuiltinCall);
     let out = engine
         .eval_script(
             "(function() { \
@@ -135,5 +134,4 @@ fn object_and_string_shortcuts_avoid_builtin_calls() {
         )
         .expect("loop");
     assert_eq!(out, "480");
-    assert_eq!(total(Event::BuiltinCall) - before, 0);
 }

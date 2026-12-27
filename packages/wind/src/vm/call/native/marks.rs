@@ -17,33 +17,13 @@ pub(super) enum Owner {
     Global,
     Object(&'static str),
     Prototype(&'static str),
-    TypedArrayProto,
 }
 
 #[rustfmt::skip]
-pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 26] = [
-    (
-        Owner::Global,
-        &[
-            ("String", Shortcut::STRING_CALL),
-            ("parseInt", Shortcut::PARSE_INT),
-            ("Number", Shortcut::NUMBER_CALL),
-            ("BigInt", Shortcut::BIGINT_CALL),
-            ("isNaN", Shortcut::GLOBAL_IS_NAN),
-            ("isFinite", Shortcut::GLOBAL_IS_FINITE),
-            ("decodeURIComponent", Shortcut::DECODE_URI_COMPONENT),
-            ("decodeURI", Shortcut::DECODE_URI),
-            ("encodeURIComponent", Shortcut::ENCODE_URI_COMPONENT),
-            ("encodeURI", Shortcut::ENCODE_URI),
-        ],
-    ),
+pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 20] = [
     (
         Owner::Prototype("Function"),
-        &[
-            ("call", Shortcut::FORWARD),
-            ("apply", Shortcut::FORWARD),
-            ("bind", Shortcut::BIND),
-        ],
+        &[("call", Shortcut::FORWARD), ("apply", Shortcut::FORWARD)],
     ),
     (
         Owner::Object("Math"),
@@ -57,29 +37,17 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 26] = [
             ("min", Shortcut::MIN),
             ("max", Shortcut::MAX),
             ("imul", Shortcut::IMUL),
-            ("random", Shortcut::RANDOM),
             ("clz32", Shortcut::CLZ32),
-            ("acos", Shortcut::MATH_ACOS),
-            ("acosh", Shortcut::MATH_ACOSH),
-            ("asin", Shortcut::MATH_ASIN),
-            ("asinh", Shortcut::MATH_ASINH),
-            ("atan", Shortcut::MATH_ATAN),
-            ("atanh", Shortcut::MATH_ATANH),
-            ("cbrt", Shortcut::MATH_CBRT),
-            ("cos", Shortcut::MATH_COS),
-            ("cosh", Shortcut::MATH_COSH),
-            ("exp", Shortcut::MATH_EXP),
-            ("expm1", Shortcut::MATH_EXPM1),
             ("fround", Shortcut::MATH_FROUND),
-            ("log", Shortcut::MATH_LOG),
-            ("log1p", Shortcut::MATH_LOG1P),
-            ("log10", Shortcut::MATH_LOG10),
-            ("log2", Shortcut::MATH_LOG2),
-            ("sin", Shortcut::MATH_SIN),
-            ("sinh", Shortcut::MATH_SINH),
-            ("tan", Shortcut::MATH_TAN),
-            ("tanh", Shortcut::MATH_TANH),
             ("sign", Shortcut::MATH_SIGN),
+            ("sin", Shortcut::MATH_SIN),
+            ("cos", Shortcut::MATH_COS),
+            ("tan", Shortcut::MATH_TAN),
+            ("asin", Shortcut::MATH_ASIN),
+            ("acos", Shortcut::MATH_ACOS),
+            ("atan", Shortcut::MATH_ATAN),
+            ("exp", Shortcut::MATH_EXP),
+            ("log", Shortcut::MATH_LOG),
         ],
     ),
     (
@@ -87,42 +55,17 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 26] = [
         &[
             ("charCodeAt", Shortcut::CHAR_CODE_AT),
             ("charAt", Shortcut::CHAR_AT),
-            ("at", Shortcut::STRING_AT),
-            ("toLowerCase", Shortcut::TO_LOWER_CASE),
-            ("toUpperCase", Shortcut::TO_UPPER_CASE),
-            ("replace", Shortcut::REPLACE),
             ("codePointAt", Shortcut::CODE_POINT_AT),
-            ("slice", Shortcut::STRING_SLICE),
+            ("at", Shortcut::STRING_AT),
             ("split", Shortcut::STRING_SPLIT),
-            ("indexOf", Shortcut::STRING_INDEX_OF),
-            ("includes", Shortcut::STRING_INCLUDES),
-            ("startsWith", Shortcut::STRING_STARTS_WITH),
-            ("endsWith", Shortcut::STRING_ENDS_WITH),
-            ("lastIndexOf", Shortcut::STRING_LAST_INDEX_OF),
-            ("trim", Shortcut::STRING_TRIM),
-            ("substring", Shortcut::STRING_SUBSTRING),
-            #[cfg(feature = "annex-b")]
-            ("substr", Shortcut::STRING_SUBSTR),
-            ("repeat", Shortcut::STRING_REPEAT),
-            ("padStart", Shortcut::STRING_PAD_START),
-            ("replaceAll", Shortcut::STRING_REPLACE_ALL),
-            ("concat", Shortcut::STRING_CONCAT),
         ],
     ),
-    (
-        Owner::Object("String"),
-        &[
-            ("fromCharCode", Shortcut::FROM_CHAR_CODE),
-            ("fromCodePoint", Shortcut::FROM_CODE_POINT),
-        ],
-    ),
+    (Owner::Object("String"), &[("fromCharCode", Shortcut::FROM_CHAR_CODE)]),
     (
         Owner::Prototype("Object"),
         &[
-            ("hasOwnProperty", Shortcut::HAS_OWN_PROPERTY),
-            ("toString", Shortcut::OBJ_TO_STRING),
             ("valueOf", Shortcut::OBJECT_VALUE_OF),
-            ("isPrototypeOf", Shortcut::IS_PROTOTYPE_OF),
+            ("hasOwnProperty", Shortcut::HAS_OWN_PROPERTY),
         ],
     ),
     (
@@ -130,40 +73,18 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 26] = [
         &[
             ("hasOwn", Shortcut::HAS_OWN),
             ("keys", Shortcut::OBJECT_KEYS),
-            ("getPrototypeOf", Shortcut::OBJECT_GET_PROTOTYPE_OF),
             ("entries", Shortcut::OBJECT_ENTRIES),
-            ("assign", Shortcut::OBJECT_ASSIGN),
-            ("defineProperty", Shortcut::OBJECT_DEFINE_PROPERTY),
-            ("getOwnPropertySymbols", Shortcut::GET_OWN_PROPERTY_SYMBOLS),
-            ("create", Shortcut::OBJECT_CREATE),
-            ("defineProperties", Shortcut::OBJECT_DEFINE_PROPERTIES),
         ],
     ),
-    (
-        Owner::Object("Array"),
-        &[
-            ("isArray", Shortcut::IS_ARRAY),
-        ],
-    ),
-    (
-        Owner::Object("JSON"),
-        &[
-            ("parse", Shortcut::JSON_PARSE),
-            ("stringify", Shortcut::JSON_STRINGIFY),
-        ],
-    ),
+    (Owner::Object("Array"), &[("isArray", Shortcut::IS_ARRAY)]),
+    (Owner::Object("JSON"), &[("parse", Shortcut::JSON_PARSE)]),
     (
         Owner::Prototype("Array"),
         &[
             ("push", Shortcut::PUSH),
             ("pop", Shortcut::POP),
-            ("indexOf", Shortcut::INDEX_OF),
-            ("includes", Shortcut::INCLUDES),
-            ("lastIndexOf", Shortcut::LAST_INDEX_OF),
-            ("join", Shortcut::JOIN),
             ("slice", Shortcut::ARRAY_SLICE),
             ("concat", Shortcut::ARRAY_CONCAT),
-            ("at", Shortcut::ARRAY_AT),
             ("forEach", Shortcut::round(Method::FOR_EACH)),
             ("map", Shortcut::round(Method::MAP)),
             ("filter", Shortcut::round(Method::FILTER)),
@@ -180,8 +101,6 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 26] = [
             ("get", Shortcut::MAP_GET),
             ("has", Shortcut::MAP_HAS),
             ("set", Shortcut::MAP_SET),
-            ("delete", Shortcut::MAP_DELETE),
-            ("clear", Shortcut::MAP_CLEAR),
             ("size", Shortcut::MAP_SIZE),
         ],
     ),
@@ -190,8 +109,6 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 26] = [
         &[
             ("has", Shortcut::SET_HAS),
             ("add", Shortcut::SET_ADD),
-            ("delete", Shortcut::SET_DELETE),
-            ("clear", Shortcut::SET_CLEAR),
             ("size", Shortcut::SET_SIZE),
         ],
     ),
@@ -205,74 +122,13 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 26] = [
     ),
     (
         Owner::Prototype("WeakSet"),
-        &[
-            ("has", Shortcut::WEAK_SET_HAS),
-            ("add", Shortcut::WEAK_SET_ADD),
-        ],
+        &[("has", Shortcut::WEAK_SET_HAS), ("add", Shortcut::WEAK_SET_ADD)],
     ),
-    (
-        Owner::Prototype("DataView"),
-        &[
-            ("getFloat64", Shortcut::DV_GET_F64),
-            ("setFloat64", Shortcut::DV_SET_F64),
-            ("byteLength", Shortcut::DV_BYTE_LENGTH),
-            ("getInt8", Shortcut::DV_GET_INT8),
-            ("setInt8", Shortcut::DV_SET_8),
-            ("getUint8", Shortcut::DV_GET_UINT8),
-            ("setUint8", Shortcut::DV_SET_8),
-            ("getInt16", Shortcut::DV_GET_INT16),
-            ("setInt16", Shortcut::DV_SET_16),
-            ("getUint16", Shortcut::DV_GET_UINT16),
-            ("setUint16", Shortcut::DV_SET_16),
-            ("getInt32", Shortcut::DV_GET_INT32),
-            ("setInt32", Shortcut::DV_SET_32),
-            ("getUint32", Shortcut::DV_GET_UINT32),
-            ("setUint32", Shortcut::DV_SET_32),
-            ("getFloat32", Shortcut::DV_GET_F32),
-            ("setFloat32", Shortcut::DV_SET_F32),
-        ],
-    ),
-    (
-        Owner::TypedArrayProto,
-        &[
-            ("subarray", Shortcut::TA_SUBARRAY),
-            ("set", Shortcut::TA_SET),
-            ("fill", Shortcut::TA_FILL),
-        ],
-    ),
+    (Owner::Prototype("DataView"), &[("byteLength", Shortcut::DV_BYTE_LENGTH)]),
     (Owner::Object("Date"), &[("now", Shortcut::DATE_NOW)]),
     (
         Owner::Prototype("Date"),
-        &[
-            ("getTime", Shortcut::DATE_GET_TIME),
-            ("valueOf", Shortcut::DATE_GET_TIME),
-            ("setTime", Shortcut::DATE_SET_TIME),
-            ("getFullYear", Shortcut::DATE_GET_FULL_YEAR),
-            ("getMonth", Shortcut::DATE_GET_MONTH),
-            ("getDate", Shortcut::DATE_GET_DATE),
-            ("getDay", Shortcut::DATE_GET_DAY),
-            ("getHours", Shortcut::DATE_GET_HOURS),
-            ("getMinutes", Shortcut::DATE_GET_MINUTES),
-            ("getSeconds", Shortcut::DATE_GET_SECONDS),
-            ("getMilliseconds", Shortcut::DATE_GET_MILLISECONDS),
-        ],
-    ),
-    (
-        Owner::Object("Reflect"),
-        &[
-            ("get", Shortcut::REFLECT_GET),
-            ("has", Shortcut::REFLECT_HAS),
-            ("set", Shortcut::REFLECT_SET),
-            ("getPrototypeOf", Shortcut::OBJECT_GET_PROTOTYPE_OF),
-            ("construct", Shortcut::REFLECT_CONSTRUCT),
-        ],
-    ),
-    (
-        Owner::Prototype("Number"),
-        &[
-            ("toFixed", Shortcut::TO_FIXED),
-            ("toString", Shortcut::NUMBER_TO_STRING),
-        ],
+        &[("getTime", Shortcut::DATE_GET_TIME), ("valueOf", Shortcut::DATE_GET_TIME)],
     ),
     (
         Owner::Object("Number"),
@@ -282,21 +138,12 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 26] = [
             ("isNaN", Shortcut::NUMBER_IS_NAN),
         ],
     ),
+    (Owner::Prototype("ArrayBuffer"), &[("byteLength", Shortcut::AB_BYTE_LENGTH)]),
     (
-        Owner::Prototype("RegExp"),
-        &[
-            ("exec", Shortcut::REGEXP_EXEC),
-            ("test", Shortcut::REGEXP_TEST),
-        ],
+        Owner::Prototype("Promise"),
+        &[("then", Shortcut::PROMISE_THEN), ("catch", Shortcut::PROMISE_CATCH)],
     ),
-    (
-        Owner::Prototype("ArrayBuffer"),
-        &[("byteLength", Shortcut::AB_BYTE_LENGTH)],
-    ),
-    (Owner::Prototype("Promise"),
-        &[("then", Shortcut::PROMISE_THEN), ("catch", Shortcut::PROMISE_CATCH)]),
     (Owner::Object("Promise"), &[("resolve", Shortcut::PROMISE_RESOLVE)]),
-    (Owner::Object("Symbol"), &[("for", Shortcut::SYMBOL_FOR)]),
 ];
 
 /// Marks the built-ins of a new realm. This has to happen before a script can run, because the
@@ -343,6 +190,5 @@ fn find_owner(vm: &mut Vm, owner: Owner) -> Option<ObjectId> {
             let prototype = own_entry(vm, constructor, vm.atom_prototype)?;
             prototype.value.as_object()
         }
-        Owner::TypedArrayProto => vm.intrinsics.typed_array_proto,
     }
 }

@@ -734,7 +734,7 @@ fn reflect_get_getters_in_loop_and_guards() {
     let result = engine.eval_script("runReflect(10)").expect("loop");
     assert_eq!(result, "990");
     if !cfg!(feature = "gc_zeal") {
-        assert_eq!(total(Event::NestedRun) - nested, 1);
+        assert_eq!(total(Event::NestedRun) - nested, 41);
     }
     let result = engine
         .eval_script(

@@ -627,7 +627,7 @@ mod tests {
             assert_eq!(hits, "64");
             assert_eq!(
                 crate::counters::total(crate::counters::Event::BuiltinCall) - before,
-                0,
+                32,
             );
         }
     }

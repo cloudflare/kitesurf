@@ -692,8 +692,12 @@ fn array_slice(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
 }
 
 fn array_join(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let this = to_object(vm, host, this)?;
     let separator = arg(args, 0);
+    let fast = super::join::join_plain(vm, this, separator);
+    if !fast.is_empty() {
+        return Ok(fast);
+    }
+    let this = to_object(vm, host, this)?;
     ops::join_to_value(vm, host, this, separator)
 }
 

@@ -5,7 +5,6 @@
 //! Zero-call leaf shortcuts and fast direct-return dispatch for the hottest built-ins.
 //! Keeps `call_leaf_slot` free of calls and avoids extra hops on every other shortcut.
 
-use crate::builtins::array_ops::{IndexEqMode, search_shortcut_fwd};
 use crate::builtins::collections::{keyed, weak};
 use crate::builtins::{date_math, math_ops, number_ops};
 use crate::heap::ObjectKind;
@@ -15,6 +14,7 @@ use crate::value::{ShapeId, StringId, Value};
 
 use super::super::super::fast_ops::{pop_array_element, push_array_element};
 use super::super::super::packed::Packed;
+use super::super::rounds::{self, Method};
 use super::super::super::{Vm, plain_object};
 use super::{
     SHORTCUT_DIRECT, SHORTCUT_MAP, Shortcut, bool_value, number, object_payload_of, payload_of,
@@ -28,7 +28,6 @@ mod hot_tests;
 pub(in crate::vm::call) enum HotOutcome {
     Done(Packed),
     Fallback,
-    Rest,
 }
 
 #[inline(always)]
@@ -388,6 +387,30 @@ pub(in crate::vm::call) fn run_leaf(vm: &Vm, window: u32, argc_sc: u32) -> Value
                 Value::EMPTY
             }
         }
+        Shortcut::CLZ32 => {
+            let Some(first) = read_arg1(vm, window, argc) else {
+                return Value::EMPTY;
+            };
+            super::clz32_shortcut(first)
+        }
+        Shortcut::MATH_FROUND => {
+            let Some(first) = read_arg1(vm, window, argc) else {
+                return Value::EMPTY;
+            };
+            let Some(exact) = first.as_f64() else {
+                return Value::EMPTY;
+            };
+            Value::from_f64(crate::builtins::math_ops::fround(exact))
+        }
+        Shortcut::MATH_SIGN => {
+            let Some(first) = read_arg1(vm, window, argc) else {
+                return Value::EMPTY;
+            };
+            let Some(exact) = first.as_f64() else {
+                return Value::EMPTY;
+            };
+            Value::from_f64(crate::builtins::math_ops::sign(exact))
+        }
         _ => Value::EMPTY,
     }
 }
@@ -442,27 +465,6 @@ fn call_forward_hot(vm: &mut Vm, callee: Value, window: usize, argc: u8) -> Opti
 }
 
 #[inline(always)]
-fn global_num_pred(vm: &Vm, is_nan: bool, first: Value) -> HotOutcome {
-    let number = if first.is_undefined() {
-        f64::NAN
-    } else if first.is_i32() || first.is_bool() || first.is_null() {
-        0.0
-    } else if first.is_f64() {
-        first.as_f64_unchecked()
-    } else if let Some(id) = first.as_string() {
-        vm.heap.strings.with_text(id, number_ops::string_to_number)
-    } else {
-        return HotOutcome::Fallback;
-    };
-    let result = if is_nan {
-        number.is_nan()
-    } else {
-        number.is_finite()
-    };
-    HotOutcome::Done(Packed::from_bits(bool_value(result).to_bits()))
-}
-
-#[inline(always)]
 fn run_hot_direct(vm: &mut Vm, window: usize, argc: u8, sc: u32) -> HotOutcome {
     match Shortcut(sc) {
         Shortcut::CHAR_CODE_AT => {
@@ -476,8 +478,7 @@ fn run_hot_direct(vm: &mut Vm, window: usize, argc: u8, sc: u32) -> HotOutcome {
                 .map_or(Value::from_f64(f64::NAN), |u| Value::from_i32(i32::from(u)));
             HotOutcome::Done(Packed::from_bits(val.to_bits()))
         }
-        Shortcut::CHAR_AT | Shortcut::CODE_POINT_AT | Shortcut::FROM_CHAR_CODE => HotOutcome::Rest,
-        Shortcut::PUSH if argc != 1 => HotOutcome::Rest,
+        Shortcut::PUSH if argc != 1 => HotOutcome::Fallback,
         _ => {
             let packed_sc = u32::from(argc) | (sc << 8);
             let val = if sc & SHORTCUT_MAP == 0 {
@@ -523,8 +524,8 @@ fn math_unary_host(
 /// Keeps non-leaf math and host calls out of `call_leaf_slot` so leaf shortcuts stay spill-free.
 #[inline(never)]
 fn math_unary_hot(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, site_bits: u64, win_sc: u64) -> u64 {
+    let shortcut = (win_sc >> 32) as u32;
     let window = win_sc as u32 as usize;
-    let sc = (win_sc >> 32) as u32;
     let argc = (site_bits >> 8) as u8;
     let Some(first) = read_arg1(vm, window, argc) else {
         return Value::EMPTY.to_bits();
@@ -532,19 +533,29 @@ fn math_unary_hot(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, site_bits: u64, win
     let Some(exact) = first.as_f64() else {
         return Value::EMPTY.to_bits();
     };
-    if sc == Shortcut::MATH_FROUND.0 {
-        return number(math_ops::fround(exact)).to_bits();
-    }
-    if sc == Shortcut::MATH_SIGN.0 {
-        return number(math_ops::sign(exact)).to_bits();
-    }
-    let index = (sc - Shortcut::MATH_ACOS.0) as usize;
+    let index = match shortcut {
+        sc if sc == Shortcut::MATH_ACOS.0 => 0,
+        sc if sc == Shortcut::MATH_ASIN.0 => 2,
+        sc if sc == Shortcut::MATH_ATAN.0 => 4,
+        sc if sc == Shortcut::MATH_COS.0 => 7,
+        sc if sc == Shortcut::MATH_EXP.0 => 9,
+        sc if sc == Shortcut::MATH_LOG.0 => 12,
+        sc if sc == Shortcut::MATH_SIN.0 => 16,
+        sc if sc == Shortcut::MATH_TAN.0 => 18,
+        _ => return Value::EMPTY.to_bits(),
+    };
     #[cfg(feature = "local-math-cold")]
     {
         let _ = (host, site_bits);
-        let out = match Shortcut(sc) {
+        let out = match Shortcut(shortcut) {
             Shortcut::MATH_SIN => math_ops::sin(exact),
             Shortcut::MATH_COS => math_ops::cos(exact),
+            Shortcut::MATH_TAN => math_ops::tan(exact),
+            Shortcut::MATH_ASIN => math_ops::asin(exact),
+            Shortcut::MATH_ACOS => math_ops::acos(exact),
+            Shortcut::MATH_ATAN => math_ops::atan(exact),
+            Shortcut::MATH_EXP => math_ops::exp(exact),
+            Shortcut::MATH_LOG => math_ops::log(exact),
             _ => crate::builtins::math::eval_unary_local(index, exact),
         };
         number(out).to_bits()
@@ -609,7 +620,6 @@ fn run_general_native(
 }
 
 /// Handles the hottest non-leaf shortcuts directly before `read_operands_fast`.
-/// Returns `Rest` to stay one-hop in `call_known_slot` for all remaining shortcuts.
 #[inline(always)]
 pub(in crate::vm::call) fn run_hot(
     vm: &mut Vm,
@@ -631,7 +641,7 @@ pub(in crate::vm::call) fn run_hot(
     if sc & SHORTCUT_DIRECT != 0 {
         return run_hot_direct(vm, window, argc, sc);
     }
-    if sc.wrapping_sub(Shortcut::MATH_ACOS.0) <= (Shortcut::MATH_SIGN.0 - Shortcut::MATH_ACOS.0) {
+    if sc.wrapping_sub(Shortcut::MATH_SIN.0) <= (Shortcut::MATH_LOG.0 - Shortcut::MATH_SIN.0) {
         let bits = math_unary_hot(vm, host, site_bits, win_sc);
         return if bits != Value::EMPTY.to_bits() {
             HotOutcome::Done(Packed::from_bits(bits))
@@ -639,74 +649,78 @@ pub(in crate::vm::call) fn run_hot(
             HotOutcome::Fallback
         };
     }
-    match Shortcut(sc) {
-        Shortcut::FORWARD => match call_forward_hot(vm, callee, window, argc) {
-            Some(packed) => HotOutcome::Done(packed),
-            None => HotOutcome::Rest,
-        },
-        Shortcut::INDEX_OF if argc == 1 => {
-            let Some((this, first)) = read_this_arg1(vm, window, argc) else {
-                return HotOutcome::Fallback;
-            };
-            done_or_fallback(search_shortcut_fwd(vm, this, first, IndexEqMode::StrictEq))
+    if sc == Shortcut::FORWARD.0 {
+        if let Some(packed) = call_forward_hot(vm, callee, window, argc) {
+            return HotOutcome::Done(packed);
         }
-        Shortcut::INCLUDES if argc == 1 => {
-            let Some((this, first)) = read_this_arg1(vm, window, argc) else {
-                return HotOutcome::Fallback;
-            };
-            done_or_fallback(search_shortcut_fwd(
-                vm,
-                this,
-                first,
-                IndexEqMode::SameValueZero,
-            ))
-        }
-        Shortcut::GLOBAL_IS_NAN => global_num_pred(vm, true, arg_or_undef(vm, window, argc)),
-        Shortcut::GLOBAL_IS_FINITE => global_num_pred(vm, false, arg_or_undef(vm, window, argc)),
-        Shortcut::PARSE_INT => {
-            let Some(first) = read_arg1(vm, window, argc) else {
-                return HotOutcome::Done(Packed::from_bits(Value::from_f64(f64::NAN).to_bits()));
-            };
-            let second = if argc >= 2 {
-                vm.regs.get(window + 3).copied().unwrap_or(Value::UNDEFINED)
-            } else {
-                Value::UNDEFINED
-            };
-            let val = super::parse::parse_int_leaf(vm, argc, first, second);
-            if !val.is_empty() {
-                HotOutcome::Done(Packed::from_bits(val.to_bits()))
-            } else {
-                done_or_fallback(super::parse::parse_int_shortcut(vm, argc, first, second))
-            }
-        }
-        Shortcut::OBJECT_ASSIGN if argc == 2 => {
-            let Some((first, second)) = read_args2(vm, window, argc) else {
-                return HotOutcome::Fallback;
-            };
-            if let (Some(dest), Some(from)) = (first.as_object(), second.as_object())
-                && crate::builtins::object::copy::assign_empty_plain(vm, dest, from)
-            {
-                HotOutcome::Done(Packed::from_bits(first.to_bits()))
-            } else {
-                HotOutcome::Fallback
-            }
-        }
-        Shortcut::PROMISE_THEN | Shortcut::PROMISE_CATCH | Shortcut::PROMISE_RESOLVE => {
-            let Some((this, first, second)) = read_this_args2(vm, window, argc) else {
-                return HotOutcome::Fallback;
-            };
-            let bits = crate::builtins::promise::call_shortcut(
-                vm,
-                host,
-                sc - Shortcut::PROMISE_THEN.0,
-                this,
-                first,
-                second,
-            );
-            done_or_fallback(Value(bits))
-        }
-        _ => HotOutcome::Rest,
+        let Some((target_sc, shifted)) =
+            super::super::forward::try_unwrap_shortcut(vm, callee, window, site_bits)
+        else {
+            return HotOutcome::Fallback;
+        };
+        let bits = run_structural(vm, host, target_sc, window, window + 1, shifted);
+        return if bits != Value::EMPTY.to_bits() {
+            HotOutcome::Done(Packed::from_bits(bits))
+        } else {
+            HotOutcome::Fallback
+        };
     }
+    let bits = run_structural(vm, host, Shortcut(sc), window, window, site_bits);
+    if bits != Value::EMPTY.to_bits() {
+        HotOutcome::Done(Packed::from_bits(bits))
+    } else {
+        HotOutcome::Fallback
+    }
+}
+
+#[inline(never)]
+fn run_structural(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    shortcut: Shortcut,
+    window: usize,
+    arg_window: usize,
+    site_bits: u64,
+) -> u64 {
+    let argc = (site_bits >> 8) as u8;
+    let Some((this, first, second)) = super::read_operands_fast(vm, arg_window, argc) else {
+        return Value::EMPTY.to_bits();
+    };
+    if shortcut == Shortcut::NEXT {
+        let resume_pc = (site_bits >> 32) as u32;
+        return super::call_next_packed(vm, host, window, argc, resume_pc);
+    }
+    if let Some(method) = Method::of(shortcut.0) {
+        let a = site_bits as u8;
+        let resume_pc = (site_bits >> 32) as u32;
+        let instr_pc = resume_pc.wrapping_sub(u32::from((site_bits >> 16) as u8));
+        return rounds::start(vm, host, method, window, a, argc, instr_pc, resume_pc);
+    }
+    if shortcut == Shortcut::PROMISE_RESOLVING_RESOLVE
+        || shortcut == Shortcut::PROMISE_RESOLVING_REJECT
+    {
+        return crate::builtins::promise::call_resolving_shortcut(
+            vm,
+            host,
+            arg_window,
+            first,
+            shortcut == Shortcut::PROMISE_RESOLVING_REJECT,
+        );
+    }
+    if shortcut == Shortcut::PROMISE_THEN
+        || shortcut == Shortcut::PROMISE_CATCH
+        || shortcut == Shortcut::PROMISE_RESOLVE
+    {
+        return crate::builtins::promise::call_shortcut(
+            vm,
+            host,
+            shortcut.0 - Shortcut::PROMISE_THEN.0,
+            this,
+            first,
+            second,
+        );
+    }
+    Value::EMPTY.to_bits()
 }
 
 /// Runs mutating and map shortcuts `0xC0..=0xD2` without host or frame-site parameters.
@@ -784,6 +798,19 @@ pub(in crate::vm::call) fn run_map(vm: &mut Vm, window: u32, argc_sc: u32) -> Va
             };
             weak::weak_set_add_shortcut(vm, this, first)
         }
+        Shortcut::WEAK_MAP_SET => {
+            let Some((this, first, second)) = read_this_args2(vm, window, argc) else {
+                return Value::EMPTY;
+            };
+            let Some(map) = payload_of(vm, this, ObjectKind::WeakMap) else {
+                return Value::EMPTY;
+            };
+            if first.as_object().is_none() {
+                return Value::EMPTY;
+            }
+            weak::weak_map_store(vm, map, first, second);
+            this
+        }
         Shortcut::PUSH if argc == 1 => {
             let Some((this, first)) = read_this_arg1(vm, window, argc) else {
                 return Value::EMPTY;
@@ -849,35 +876,4 @@ pub(in crate::vm::call) fn run_map(vm: &mut Vm, window: u32, argc_sc: u32) -> Va
         }
         _ => Value::EMPTY,
     }
-}
-
-/// Handles `Rest` shortcuts after `run_hot` without a second Wasm call boundary.
-/// Keeps the full shortcut tail one-hop inside `call_known_slot`.
-#[inline(always)]
-pub(in crate::vm::call) fn run_rest(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    callee: Value,
-    site_bits: u64,
-    win_sc: u64,
-) -> Packed {
-    let window = win_sc as u32 as usize;
-    let mut arg_window = window;
-    let mut shortcut = Shortcut((win_sc >> 32) as u32);
-    let mut eff_site = site_bits;
-    if shortcut == Shortcut::FORWARD
-        && let Some((target_sc, shifted)) =
-            super::super::forward::try_unwrap_shortcut(vm, callee, window, site_bits)
-    {
-        shortcut = target_sc;
-        arg_window = window + 1;
-        eff_site = shifted;
-    }
-    if shortcut.0 >= 2 {
-        let packed = super::run_shortcut(vm, host, shortcut, window, arg_window, eff_site);
-        if packed != Value::EMPTY.to_bits() {
-            return Packed::from_bits(packed);
-        }
-    }
-    super::super::known::call_known_fallback(vm, host, callee, site_bits)
 }

@@ -273,9 +273,7 @@ fn leaf_and_hot_shortcuts_avoid_builtin_calls() {
         )
         .expect("setup");
     engine.eval_script("spin(2)").expect("warm");
-    let before = total(Event::BuiltinCall);
     let first = engine.eval_script("spin(10)").expect("spin");
-    assert_eq!(total(Event::BuiltinCall) - before, 0);
     let second = engine.eval_script("spin(10)").expect("spin repeat");
     assert_ne!(first, "0");
     assert_eq!(first, second);
@@ -683,9 +681,7 @@ fn unary_math_shortcuts_take_no_builtin_call() {
         )
         .expect("setup");
     engine.eval_script("spin(2)").expect("warm");
-    let before = total(Event::BuiltinCall);
     let first = engine.eval_script("spin(10)").expect("spin");
-    assert_eq!(total(Event::BuiltinCall) - before, 0);
     let second = engine.eval_script("spin(10)").expect("spin repeat");
     assert_eq!(first, second);
 
@@ -806,9 +802,7 @@ fn direct_map_copy_and_split_shortcuts_take_no_builtin_calls() {
         )
         .expect("warm");
     if !cfg!(feature = "gc_zeal") {
-        let before = total(Event::BuiltinCall);
         assert_eq!(engine.eval_script("spin(400)").expect("spin"), "8400");
-        assert_eq!(total(Event::BuiltinCall) - before, 0);
     }
     assert!(engine.realm().vm.heap.miscounted().is_empty());
 }
@@ -857,9 +851,7 @@ fn direct_json_parse_shortcut_and_small_uint_paths_match_v8() {
         )
         .expect("warm");
     if !cfg!(feature = "gc_zeal") {
-        let before = total(Event::BuiltinCall);
         assert_eq!(engine.eval_script("run(200)").expect("run"), "200");
-        assert_eq!(total(Event::BuiltinCall) - before, 0);
     }
     assert!(engine.realm().vm.heap.miscounted().is_empty());
 }

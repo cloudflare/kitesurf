@@ -12,29 +12,6 @@ use crate::value::{ShapeId, StringId, Value};
 use crate::vm::Vm;
 
 use super::parse::flat_latin1;
-use super::Shortcut;
-
-#[inline(never)]
-pub(super) fn run(
-    vm: &mut Vm,
-    shortcut: Shortcut,
-    argc: u8,
-    this: Value,
-    first: Value,
-    second: Value,
-) -> Value {
-    match shortcut {
-        Shortcut::STRING_SUBSTRING => substring(vm, argc, this, first, second),
-        Shortcut::STRING_SUBSTR => substr(vm, argc, this, first, second),
-        Shortcut::STRING_REPEAT => repeat(vm, argc, this, first),
-        Shortcut::STRING_PAD_START => pad_start(vm, argc, this, first, second),
-        Shortcut::STRING_REPLACE_ALL => replace_all(vm, this, first, second),
-        Shortcut::STRING_CONCAT => concat(vm, argc, this, first, second),
-        Shortcut::FROM_CODE_POINT => from_code_point(vm, argc, first),
-        Shortcut::ARRAY_AT => array_at(vm, argc, this, first),
-        _ => Value::EMPTY,
-    }
-}
 
 fn substring(vm: &mut Vm, argc: u8, this: Value, first: Value, second: Value) -> Value {
     let Some(id) = this.as_string() else {

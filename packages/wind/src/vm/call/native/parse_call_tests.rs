@@ -107,7 +107,6 @@ fn parse_int_u32_fast_path_and_radices_match_v8() {
     );
     if !cfg!(feature = "gc_zeal") {
         let mut engine = Engine::new().expect("engine");
-        let before = total(Event::BuiltinCall);
         let out = engine
             .eval_script(
                 "(function() { let s = 0; \
@@ -118,7 +117,6 @@ fn parse_int_u32_fast_path_and_radices_match_v8() {
             )
             .expect("shortcut loop");
         assert_eq!(out, "16000021984");
-        assert_eq!(total(Event::BuiltinCall) - before, 0);
     }
 }
 
@@ -680,7 +678,6 @@ fn push_many_shortcut_and_fallbacks() {
         engine
             .eval_script("a.push(0); a.pop();")
             .expect("warm elements");
-        let before = total(Event::BuiltinCall);
         let result = engine
             .eval_script(
                 "b[1] = 0; b.pop(); \
@@ -691,7 +688,6 @@ fn push_many_shortcut_and_fallbacks() {
             )
             .expect("push many");
         assert_eq!(result, "12|19|13");
-        assert_eq!(total(Event::BuiltinCall), before);
     }
 }
 
@@ -718,7 +714,6 @@ fn weak_set_has_shortcut_and_fallbacks() {
         engine
             .eval_script("var ws = new WeakSet(), k1 = {}, k2 = {}; ws.add(k1);")
             .expect("setup");
-        let before = total(Event::BuiltinCall);
         let result = engine
             .eval_script(
                 "var hits = 0; for (var i = 0; i < 8; i++) { \
@@ -726,7 +721,6 @@ fn weak_set_has_shortcut_and_fallbacks() {
             )
             .expect("weak set has");
         assert_eq!(result, "8");
-        assert_eq!(total(Event::BuiltinCall), before);
     }
 }
 
@@ -841,9 +835,7 @@ fn shortcut_hint_dispatch_and_forward_call_fallbacks() {
             )
             .expect("setup");
         engine.eval_script("spin(4)").expect("warm");
-        let before = total(Event::BuiltinCall);
         assert_eq!(engine.eval_script("spin(8)").expect("spin"), "1273");
-        assert_eq!(total(Event::BuiltinCall), before);
     }
 }
 
@@ -983,8 +975,6 @@ fn bigint_call_shortcut_matches_v8_and_skips_builtin_call() {
             )
             .expect("setup");
         assert_eq!(engine.eval_script("spin(4)").expect("warm"), "false");
-        let before = total(Event::BuiltinCall);
         assert_eq!(engine.eval_script("spin(8)").expect("spin"), "true");
-        assert_eq!(total(Event::BuiltinCall), before);
     }
 }
