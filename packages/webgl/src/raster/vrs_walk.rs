@@ -210,6 +210,97 @@ pub(super) fn write_vrs_uv_grad_slot(
     batch.vrs_dv_dy.0[slot] = v_dy;
 }
 
+/// Solves one VRS slot's perspective weights and interpolated depth from its centre
+/// barycentrics; the affine fast path applies when `tri` has a positive finite reciprocal.
+#[inline(always)]
+fn vrs_stage_solve(tri: &PreparedTri, bc1: Lane4, bc2: Lane4) -> (Lane4, Lane4, Lane4, Lane4) {
+    let inv_inv_w_const = tri.inv_inv_w;
+    let fast = if inv_inv_w_const > 0.0 {
+        let inf = Lane4::splat_f32(f32::INFINITY);
+        if bc1.add(bc2).abs().lt(inf).mask_all() {
+            let inv_inv_w = Lane4::splat_f32(inv_inv_w_const);
+            Some((bc1.mul(inv_inv_w), bc2.mul(inv_inv_w), inv_inv_w))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let (pw1, pw2, inv_inv_w) = match fast {
+        Some(triple) => triple,
+        None => {
+            let iw = tri.inv_w;
+            let raw_inv_w = Lane4::splat_f32(iw[0])
+                .add(bc1.mul(Lane4::splat_f32(iw[1] - iw[0])))
+                .add(bc2.mul(Lane4::splat_f32(iw[2] - iw[0])));
+            // Non-positive reciprocals clamp, while NaN keeps its lane as the scalar check did.
+            let inv_w = Lane4::select(
+                raw_inv_w.le(Lane4::zero()),
+                Lane4::splat_f32(f32::MIN_POSITIVE),
+                raw_inv_w,
+            );
+            let inv_inv_w = Lane4::splat_f32(1.0).div(inv_w);
+            (bc1.mul(inv_inv_w), bc2.mul(inv_inv_w), inv_inv_w)
+        }
+    };
+    let zt = tri.z;
+    let depth = Lane4::splat_f32(zt[0])
+        .add(bc1.mul(Lane4::splat_f32(zt[1] - zt[0])))
+        .add(bc2.mul(Lane4::splat_f32(zt[2] - zt[0])))
+        .add(Lane4::splat_f32(tri.depth_bias));
+    (pw1, pw2, inv_inv_w, depth)
+}
+
+/// Lanes a partially staged VRS slot must keep from an earlier triangle, or `None` for a
+/// full slot that overwrites every lane.
+#[inline(always)]
+fn vrs_stage_keep(lo: usize, len: usize) -> Option<Lane4> {
+    if lo == 0 && len == 4 {
+        return None;
+    }
+    let hi = lo + len;
+    Some(Lane4::mask_from_bools([
+        lo == 0 && hi > 0,
+        lo <= 1 && hi > 1,
+        lo <= 2 && hi > 2,
+        lo <= 3 && hi > 3,
+    ]))
+}
+
+/// Writes one staged VRS slot's varying values and depth, preserving the lanes outside
+/// `keep` of a partial slot; `flat_mask` varyings keep their exact source bits.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn vrs_stage_write(
+    batch: &mut Batch,
+    src: &[f32],
+    slot: usize,
+    keep: Option<Lane4>,
+    flat_mask: u64,
+    pw1: Lane4,
+    pw2: Lane4,
+    depth: Lane4,
+) {
+    let (triples, _) = src.as_chunks::<3>();
+    for (i, (out, &[a, d1, d2])) in batch.fs_in.iter_mut().zip(triples).enumerate() {
+        let val = if (flat_mask >> i) & 1 != 0 {
+            Lane4::splat_bits(a.to_bits())
+        } else {
+            Lane4::splat_f32(a)
+                .add(Lane4::splat_f32(d1).mul(pw1))
+                .add(Lane4::splat_f32(d2).mul(pw2))
+        };
+        out.0[slot] = match keep {
+            Some(k) => Lane4::select(k, val, out.0[slot]),
+            None => val,
+        };
+    }
+    batch.depth[slot] = match keep {
+        Some(k) => Lane4::select(k, depth, batch.depth[slot]),
+        None => depth,
+    };
+}
+
 impl<'a> Raster<'a> {
     /// Covered interior super-quad with depth and SIMD early-Z: every sub-quad is inside the
     /// triangle box, so coverage is fixed and the four sub-quads share two row edge terms.
@@ -236,7 +327,7 @@ impl<'a> Raster<'a> {
         lequal: bool,
     ) -> bool {
         let Some(cache) = self.cache.as_deref() else {
-            return self.vrs_eval_superquad_no_cache(
+            return self.vrs_eval_superquad_impl(
                 tri,
                 sx,
                 sy,
@@ -370,11 +461,7 @@ impl<'a> Raster<'a> {
         let ec0 = self.consts.ec[0];
         let ec2 = self.consts.ec[2];
         let inv_area = self.consts.inv_area;
-        let Some(cache) = self.cache.as_deref() else {
-            return self.vrs_eval_superquad_no_cache(
-                tri, sx, sy, x0, y0, x1, y1, flags, lane_count, lequal,
-            );
-        };
+        let cache = self.cache.as_deref();
         let tile = *self.tile;
         let use_simd_depth = has_pixel_test && !scalar_test;
         let tile_y = tile.y;
@@ -436,7 +523,10 @@ impl<'a> Raster<'a> {
             self.batch.vrs_depth[at] = z;
             let ok_bits = if use_simd_depth && cov_bits != 0 {
                 let zl = sanitize_depth_lane(z);
-                let cur = load_depth_quad_masked(cache, tile, qx, qy);
+                let cur = match cache {
+                    Some(cached) => load_depth_quad_masked(cached, tile, qx, qy),
+                    None => self.load_depth_quad_interior(qx, qy),
+                };
                 let pass = if lequal { zl.le(cur) } else { zl.lt(cur) };
                 cov_bits & pass.bitmask()
             } else {
@@ -454,116 +544,6 @@ impl<'a> Raster<'a> {
             self.batch.vrs_c2[lane_slot] = c2c;
         }
         self.batch.vrs_rows = rows;
-        if scalar_test {
-            any_ok |= self.vrs_sub_scalar_tests(q, lane_count, front);
-        }
-        any_ok
-    }
-
-    /// Cold evaluator for a coarse VRS super-quad without a tile cache: reads depth through
-    /// the per-quad loader and dispatches the depth compare at runtime.
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn vrs_eval_superquad_no_cache(
-        &mut self,
-        tri: &PreparedTri,
-        sx: i32,
-        sy: i32,
-        x0: i32,
-        y0: i32,
-        x1: i32,
-        y1: i32,
-        flags: u32,
-        lane_count: usize,
-        lequal: bool,
-    ) -> bool {
-        let covered = flags & 1 != 0;
-        let needs_z = flags & 2 != 0;
-        let has_pixel_test = flags & 4 != 0;
-        let simd_z = flags & 8 != 0;
-        let front = flags & 32 != 0;
-        let interior = flags & 64 != 0;
-        let bias = tri.depth_bias;
-        let q = self.batch.vrs_quads;
-        let scalar_test = has_pixel_test && !simd_z;
-        let mut any_ok = false;
-        let ea0 = self.consts.ea[0];
-        let ea2 = self.consts.ea[2];
-        let eb0 = self.consts.eb[0];
-        let eb2 = self.consts.eb[2];
-        let ec0 = self.consts.ec[0];
-        let ec2 = self.consts.ec[2];
-        let inv_area = self.consts.inv_area;
-        for lane in 0..lane_count {
-            let qx = sx + ((lane as i32 & 1) << 1);
-            let qy = sy + ((lane as i32 >> 1) << 1);
-            #[cfg(test)]
-            {
-                self.vrs_sub_quads += 1;
-            }
-            let xs = quad_xs(qx, &self.zless);
-            let ys = quad_ys(qy, &self.zless);
-            let e0 = xs.mul(ea0).add(eb0.mul(ys).add(ec0));
-            let e2 = xs.mul(ea2).add(eb2.mul(ys).add(ec2));
-            let mut cov_bits = if covered {
-                0xF
-            } else {
-                let e1 = xs
-                    .mul(self.consts.ea[1])
-                    .add(self.consts.eb[1].mul(ys).add(self.consts.ec[1]));
-                e0.ge(self.consts.eth[0])
-                    .and(e1.ge(self.consts.eth[1]))
-                    .and(e2.ge(self.consts.eth[2]))
-                    .bitmask()
-            };
-            if cov_bits != 0 && !interior {
-                if qx < x0 {
-                    cov_bits &= !0b0101;
-                }
-                if qx + 1 >= x1 {
-                    cov_bits &= !0b1010;
-                }
-                if qy < y0 {
-                    cov_bits &= !0b0011;
-                }
-                if qy + 1 >= y1 {
-                    cov_bits &= !0b1100;
-                }
-            }
-            let w2 = e0.mul(inv_area);
-            let w1 = e2.mul(inv_area);
-            let (c1c, c2c) = if cov_bits == 0xF || cov_bits == 0 {
-                (Self::quad_center_lane(w1), Self::quad_center_lane(w2))
-            } else {
-                pick_cov_lane(w1, w2, cov_bits)
-            };
-            let z = if needs_z {
-                interp_depth_lane(&self.consts.zc, w1, w2, bias)
-            } else {
-                Lane4::zero()
-            };
-            let at = (q + lane) & (VRS_QUADS - 1);
-            self.batch.vrs_pos[at] = pack_vrs_origin(qx, qy);
-            self.batch.vrs_depth[at] = z;
-            let ok_bits = if !scalar_test && cov_bits != 0 && has_pixel_test {
-                let zl = sanitize_depth_lane(z);
-                let cur = self.load_depth_quad_interior(qx, qy);
-                let pass = if lequal { zl.le(cur) } else { zl.lt(cur) };
-                cov_bits & pass.bitmask()
-            } else {
-                cov_bits
-            };
-            self.batch.vrs_mask[at] = (cov_bits as u16 & 0xFF) | ((ok_bits as u16 & 0xFF) << 8);
-            if ok_bits != 0 {
-                self.batch.vrs_rows |= quad_row_mask(qy, self.tile.y, ok_bits);
-            }
-            if !scalar_test && ok_bits != 0 {
-                any_ok = true;
-            }
-            self.batch.vrs_c1[lane & 3] = c1c;
-            self.batch.vrs_c2[lane & 3] = c2c;
-        }
         if scalar_test {
             any_ok |= self.vrs_sub_scalar_tests(q, lane_count, front);
         }
@@ -933,196 +913,48 @@ impl<'a> Raster<'a> {
         if len == 0 {
             return;
         }
+        let start = self.batch.vrs_stage_start;
         if self.ctx.flat_mask != 0 {
-            let start = self.batch.vrs_stage_start;
             VRS_FLAT_STAGE[usize::from(tri.front_facing)](self, tri, start, len, src);
             return;
         }
-        let start = self.batch.vrs_stage_start;
         let slot = (start >> 2) & QUAD_MASK;
-        let lo = start & 3;
-        let hi = lo + len;
-        let c1 = self.batch.vrs_stage_c1;
-        let c2 = self.batch.vrs_stage_c2;
-        let bc1 = Lane4::from_f32s(c1[0], c1[1], c1[2], c1[3]);
-        let bc2 = Lane4::from_f32s(c2[0], c2[1], c2[2], c2[3]);
-        let inv_inv_w_const = tri.inv_inv_w;
-        let fast = if inv_inv_w_const > 0.0 {
-            let inf = Lane4::splat_f32(f32::INFINITY);
-            if bc1.add(bc2).abs().lt(inf).mask_all() {
-                let inv_inv_w = Lane4::splat_f32(inv_inv_w_const);
-                Some((bc1.mul(inv_inv_w), bc2.mul(inv_inv_w), inv_inv_w))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let (pw1, pw2, inv_inv_w) = match fast {
-            Some(triple) => triple,
-            None => {
-                let iw = tri.inv_w;
-                let raw_inv_w = Lane4::splat_f32(iw[0])
-                    .add(bc1.mul(Lane4::splat_f32(iw[1] - iw[0])))
-                    .add(bc2.mul(Lane4::splat_f32(iw[2] - iw[0])));
-                // Non-positive reciprocals clamp, while NaN keeps its lane as the scalar check
-                // did.
-                let inv_w = Lane4::select(
-                    raw_inv_w.le(Lane4::zero()),
-                    Lane4::splat_f32(f32::MIN_POSITIVE),
-                    raw_inv_w,
-                );
-                let inv_inv_w = Lane4::splat_f32(1.0).div(inv_w);
-                (bc1.mul(inv_inv_w), bc2.mul(inv_inv_w), inv_inv_w)
-            }
-        };
-        let zt = tri.z;
-        let depth = Lane4::splat_f32(zt[0])
-            .add(bc1.mul(Lane4::splat_f32(zt[1] - zt[0])))
-            .add(bc2.mul(Lane4::splat_f32(zt[2] - zt[0])))
-            .add(Lane4::splat_f32(tri.depth_bias));
+        let (pw1, pw2, inv_inv_w, depth) = self.vrs_stage_weights(tri);
         self.batch.vrs_stage_len = 0;
-        let (triples, _) = src.as_chunks::<3>();
-        if lo == 0 && len == 4 {
-            if let Some((u_slot, v_slot)) = self.vrs_uv_slots {
-                write_vrs_uv_grad_slot(
-                    self.batch, tri, src, u_slot, v_slot, slot, pw1, pw2, inv_inv_w, None,
-                );
-            }
-            for (out, &[a, d1, d2]) in self.batch.fs_in.iter_mut().zip(triples) {
-                out.0[slot] = Lane4::splat_f32(a)
-                    .add(Lane4::splat_f32(d1).mul(pw1))
-                    .add(Lane4::splat_f32(d2).mul(pw2));
-            }
-            self.batch.depth[slot] = depth;
-            return;
-        }
-        let keep = Lane4::mask_from_bools([
-            lo == 0 && hi > 0,
-            lo <= 1 && hi > 1,
-            lo <= 2 && hi > 2,
-            lo <= 3 && hi > 3,
-        ]);
+        let keep = vrs_stage_keep(start & 3, len);
         if let Some((u_slot, v_slot)) = self.vrs_uv_slots {
             write_vrs_uv_grad_slot(
-                self.batch,
-                tri,
-                src,
-                u_slot,
-                v_slot,
-                slot,
-                pw1,
-                pw2,
-                inv_inv_w,
-                Some(keep),
+                self.batch, tri, src, u_slot, v_slot, slot, pw1, pw2, inv_inv_w, keep,
             );
         }
-        for (out, &[a, d1, d2]) in self.batch.fs_in.iter_mut().zip(triples) {
-            let val = Lane4::splat_f32(a)
-                .add(Lane4::splat_f32(d1).mul(pw1))
-                .add(Lane4::splat_f32(d2).mul(pw2));
-            out.0[slot] = Lane4::select(keep, val, out.0[slot]);
-        }
-        self.batch.depth[slot] = Lane4::select(keep, depth, self.batch.depth[slot]);
+        vrs_stage_write(self.batch, src, slot, keep, 0, pw1, pw2, depth);
     }
 
     /// Flat-slot sibling of `finish_vrs_stage`: flat varyings write their constant directly
     /// instead of multiplying zero gradients by the barycentric weights.
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
     fn finish_vrs_stage_flat(&mut self, tri: &PreparedTri, start: usize, len: usize, src: &[f32]) {
         let slot = (start >> 2) & QUAD_MASK;
-        let lo = start & 3;
-        let hi = lo + len;
+        let (pw1, pw2, inv_inv_w, depth) = self.vrs_stage_weights(tri);
+        self.batch.vrs_stage_len = 0;
+        let flat_mask = self.ctx.flat_mask;
+        let keep = vrs_stage_keep(start & 3, len);
+        if let Some((u_slot, v_slot)) = self.vrs_uv_slots {
+            write_vrs_uv_grad_slot(
+                self.batch, tri, src, u_slot, v_slot, slot, pw1, pw2, inv_inv_w, keep,
+            );
+        }
+        vrs_stage_write(self.batch, src, slot, keep, flat_mask, pw1, pw2, depth);
+    }
+
+    /// Solves the staged VRS slot's weights and depth from its centre barycentrics.
+    #[inline(always)]
+    fn vrs_stage_weights(&self, tri: &PreparedTri) -> (Lane4, Lane4, Lane4, Lane4) {
         let c1 = self.batch.vrs_stage_c1;
         let c2 = self.batch.vrs_stage_c2;
         let bc1 = Lane4::from_f32s(c1[0], c1[1], c1[2], c1[3]);
         let bc2 = Lane4::from_f32s(c2[0], c2[1], c2[2], c2[3]);
-        let inv_inv_w_const = tri.inv_inv_w;
-        let fast = if inv_inv_w_const > 0.0 {
-            let inf = Lane4::splat_f32(f32::INFINITY);
-            if bc1.add(bc2).abs().lt(inf).mask_all() {
-                let inv_inv_w = Lane4::splat_f32(inv_inv_w_const);
-                Some((bc1.mul(inv_inv_w), bc2.mul(inv_inv_w), inv_inv_w))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let (pw1, pw2, inv_inv_w) = match fast {
-            Some(triple) => triple,
-            None => {
-                let iw = tri.inv_w;
-                let raw_inv_w = Lane4::splat_f32(iw[0])
-                    .add(bc1.mul(Lane4::splat_f32(iw[1] - iw[0])))
-                    .add(bc2.mul(Lane4::splat_f32(iw[2] - iw[0])));
-                let inv_w = Lane4::select(
-                    raw_inv_w.le(Lane4::zero()),
-                    Lane4::splat_f32(f32::MIN_POSITIVE),
-                    raw_inv_w,
-                );
-                let inv_inv_w = Lane4::splat_f32(1.0).div(inv_w);
-                (bc1.mul(inv_inv_w), bc2.mul(inv_inv_w), inv_inv_w)
-            }
-        };
-        let zt = tri.z;
-        let depth = Lane4::splat_f32(zt[0])
-            .add(bc1.mul(Lane4::splat_f32(zt[1] - zt[0])))
-            .add(bc2.mul(Lane4::splat_f32(zt[2] - zt[0])))
-            .add(Lane4::splat_f32(tri.depth_bias));
-        self.batch.vrs_stage_len = 0;
-        let flat_mask = self.ctx.flat_mask;
-        let (triples, _) = src.as_chunks::<3>();
-        if lo == 0 && len == 4 {
-            if let Some((u_slot, v_slot)) = self.vrs_uv_slots {
-                write_vrs_uv_grad_slot(
-                    self.batch, tri, src, u_slot, v_slot, slot, pw1, pw2, inv_inv_w, None,
-                );
-            }
-            for (i, (out, &[a, d1, d2])) in self.batch.fs_in.iter_mut().zip(triples).enumerate() {
-                out.0[slot] = if (flat_mask >> i) & 1 != 0 {
-                    Lane4::splat_bits(a.to_bits())
-                } else {
-                    Lane4::splat_f32(a)
-                        .add(Lane4::splat_f32(d1).mul(pw1))
-                        .add(Lane4::splat_f32(d2).mul(pw2))
-                };
-            }
-            self.batch.depth[slot] = depth;
-            return;
-        }
-        let keep = Lane4::mask_from_bools([
-            lo == 0 && hi > 0,
-            lo <= 1 && hi > 1,
-            lo <= 2 && hi > 2,
-            lo <= 3 && hi > 3,
-        ]);
-        if let Some((u_slot, v_slot)) = self.vrs_uv_slots {
-            write_vrs_uv_grad_slot(
-                self.batch,
-                tri,
-                src,
-                u_slot,
-                v_slot,
-                slot,
-                pw1,
-                pw2,
-                inv_inv_w,
-                Some(keep),
-            );
-        }
-        for (i, (out, &[a, d1, d2])) in self.batch.fs_in.iter_mut().zip(triples).enumerate() {
-            let val = if (flat_mask >> i) & 1 != 0 {
-                Lane4::splat_bits(a.to_bits())
-            } else {
-                Lane4::splat_f32(a)
-                    .add(Lane4::splat_f32(d1).mul(pw1))
-                    .add(Lane4::splat_f32(d2).mul(pw2))
-            };
-            out.0[slot] = Lane4::select(keep, val, out.0[slot]);
-        }
-        self.batch.depth[slot] = Lane4::select(keep, depth, self.batch.depth[slot]);
+        vrs_stage_solve(tri, bc1, bc2)
     }
 
     /// Writes a triangle's flat varying values into the staged VRS slot, preserving lanes
@@ -1130,44 +962,26 @@ impl<'a> Raster<'a> {
     #[inline(never)]
     pub(super) fn write_vrs_flat_slot(&mut self, start: usize, len: usize, src: &[f32]) {
         let slot = (start >> 2) & QUAD_MASK;
-        let lo = start & 3;
-        let hi = lo + len;
-        if lo == 0 && len == 4 {
-            if self.vrs_uv_slots.is_some() {
-                let zero = Lane4::zero();
-                self.batch.vrs_du_dx.0[slot] = zero;
-                self.batch.vrs_du_dy.0[slot] = zero;
-                self.batch.vrs_dv_dx.0[slot] = zero;
-                self.batch.vrs_dv_dy.0[slot] = zero;
-            }
-            for (v, out) in src.chunks_exact(3).zip(self.batch.fs_in.iter_mut()) {
-                let [a, _, _] = v else { continue };
-                out.0[slot] = Lane4::splat_bits(a.to_bits());
-            }
-            return;
-        }
-        let keep = Lane4::mask_from_bools([
-            lo == 0 && hi > 0,
-            lo <= 1 && hi > 1,
-            lo <= 2 && hi > 2,
-            lo <= 3 && hi > 3,
-        ]);
+        let keep = vrs_stage_keep(start & 3, len);
+        let zero = Lane4::zero();
         if self.vrs_uv_slots.is_some() {
-            let zero = Lane4::zero();
+            let clear = |v: Lane4| match keep {
+                Some(k) => Lane4::select(k, zero, v),
+                None => zero,
+            };
             let b = &mut *self.batch;
-            let du_dx = b.vrs_du_dx.0[slot];
-            let du_dy = b.vrs_du_dy.0[slot];
-            let dv_dx = b.vrs_dv_dx.0[slot];
-            let dv_dy = b.vrs_dv_dy.0[slot];
-            b.vrs_du_dx.0[slot] = Lane4::select(keep, zero, du_dx);
-            b.vrs_du_dy.0[slot] = Lane4::select(keep, zero, du_dy);
-            b.vrs_dv_dx.0[slot] = Lane4::select(keep, zero, dv_dx);
-            b.vrs_dv_dy.0[slot] = Lane4::select(keep, zero, dv_dy);
+            b.vrs_du_dx.0[slot] = clear(b.vrs_du_dx.0[slot]);
+            b.vrs_du_dy.0[slot] = clear(b.vrs_du_dy.0[slot]);
+            b.vrs_dv_dx.0[slot] = clear(b.vrs_dv_dx.0[slot]);
+            b.vrs_dv_dy.0[slot] = clear(b.vrs_dv_dy.0[slot]);
         }
         for (v, out) in src.chunks_exact(3).zip(self.batch.fs_in.iter_mut()) {
             let [a, _, _] = v else { continue };
             let val = Lane4::splat_bits(a.to_bits());
-            out.0[slot] = Lane4::select(keep, val, out.0[slot]);
+            out.0[slot] = match keep {
+                Some(k) => Lane4::select(k, val, out.0[slot]),
+                None => val,
+            };
         }
     }
 
@@ -1282,65 +1096,9 @@ impl<'a> Raster<'a> {
             self.batch.front = tri.front_facing;
         }
         let slot = (q >> 2) & QUAD_MASK;
-        let inv_inv_w_const = tri.inv_inv_w;
-        let fast = if inv_inv_w_const > 0.0 {
-            let inf = Lane4::splat_f32(f32::INFINITY);
-            if bc1.add(bc2).abs().lt(inf).mask_all() {
-                let inv_inv_w = Lane4::splat_f32(inv_inv_w_const);
-                Some((bc1.mul(inv_inv_w), bc2.mul(inv_inv_w)))
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let (pw1, pw2) = match fast {
-            Some(pair) => pair,
-            None => {
-                let iw = tri.inv_w;
-                let raw_inv_w = Lane4::splat_f32(iw[0])
-                    .add(bc1.mul(Lane4::splat_f32(iw[1] - iw[0])))
-                    .add(bc2.mul(Lane4::splat_f32(iw[2] - iw[0])));
-                // A non-positive reciprocal is clamped, while NaN keeps its own lane, as the
-                // scalar `if inv_w <= 0.0` did.
-                let inv_w = Lane4::select(
-                    raw_inv_w.le(Lane4::zero()),
-                    Lane4::splat_f32(f32::MIN_POSITIVE),
-                    raw_inv_w,
-                );
-                let inv_inv_w = Lane4::splat_f32(1.0).div(inv_w);
-                (bc1.mul(inv_inv_w), bc2.mul(inv_inv_w))
-            }
-        };
+        let (pw1, pw2, _, depth) = vrs_stage_solve(tri, bc1, bc2);
         let flat_mask = self.ctx.flat_mask;
-        if flat_mask == 0 {
-            for (v, out) in src.chunks_exact(3).zip(self.batch.fs_in.iter_mut()) {
-                let [a, d1, d2] = v else { continue };
-                out.0[slot] = Lane4::splat_f32(*a)
-                    .add(Lane4::splat_f32(*d1).mul(pw1))
-                    .add(Lane4::splat_f32(*d2).mul(pw2));
-            }
-        } else {
-            for (i, (v, out)) in src
-                .chunks_exact(3)
-                .zip(self.batch.fs_in.iter_mut())
-                .enumerate()
-            {
-                let [a, d1, d2] = v else { continue };
-                out.0[slot] = if (flat_mask >> i) & 1 != 0 {
-                    Lane4::splat_bits(a.to_bits())
-                } else {
-                    Lane4::splat_f32(*a)
-                        .add(Lane4::splat_f32(*d1).mul(pw1))
-                        .add(Lane4::splat_f32(*d2).mul(pw2))
-                };
-            }
-        }
-        let zt = tri.z;
-        self.batch.depth[slot] = Lane4::splat_f32(zt[0])
-            .add(bc1.mul(Lane4::splat_f32(zt[1] - zt[0])))
-            .add(bc2.mul(Lane4::splat_f32(zt[2] - zt[0])))
-            .add(Lane4::splat_f32(tri.depth_bias));
+        vrs_stage_write(self.batch, src, slot, None, flat_mask, pw1, pw2, depth);
         self.batch.cov |= 0xF << (slot * 4);
         self.batch.early_ok |= 0xF << (slot * 4);
         self.batch.vrs_quads = q + 4;
