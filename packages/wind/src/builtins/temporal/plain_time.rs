@@ -21,7 +21,7 @@ use super::options::{
     precision_smallest_unit, rounding_mode_option, rounding_options, shorthand_object,
     to_string_options,
 };
-use super::plain::{bool_value, getter, install_type, u16_arg, u8_arg, value_of};
+use super::plain::{bool_value, install_type, u16_arg, u8_arg, value_of};
 use super::{TAG_TIME, create_instance};
 
 fn finish(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, state: &str) -> R<Value> {
@@ -89,25 +89,6 @@ fn time_compare(
     let two = to_temporal_time(vm, host, arg(args, 1), None)?;
     Ok(Value::from_i32(one.cmp(&two) as i32))
 }
-
-getter!(get_hour, read_time, |vm, time| {
-    Ok(Value::from_i32(i32::from(time.hour())))
-});
-getter!(get_minute, read_time, |vm, time| {
-    Ok(Value::from_i32(i32::from(time.minute())))
-});
-getter!(get_second, read_time, |vm, time| {
-    Ok(Value::from_i32(i32::from(time.second())))
-});
-getter!(get_millisecond, read_time, |vm, time| {
-    Ok(Value::from_i32(i32::from(time.millisecond())))
-});
-getter!(get_microsecond, read_time, |vm, time| {
-    Ok(Value::from_i32(i32::from(time.microsecond())))
-});
-getter!(get_nanosecond, read_time, |vm, time| {
-    Ok(Value::from_i32(i32::from(time.nanosecond())))
-});
 
 #[optimize(size)]
 fn time_with(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
@@ -244,14 +225,7 @@ pub(crate) fn install(vm: &mut Vm, temporal: ObjectId) {
             ("toJSON", time_to_json, 0),
             ("valueOf", value_of, 0),
         ],
-        &[
-            ("hour", get_hour),
-            ("minute", get_minute),
-            ("second", get_second),
-            ("millisecond", get_millisecond),
-            ("microsecond", get_microsecond),
-            ("nanosecond", get_nanosecond),
-        ],
+        super::dispatch::TIME_GETTERS,
     );
     vm.exit_roots(base);
 }

@@ -21,7 +21,7 @@ use super::convert::{
 };
 use super::error::temporal_error;
 use super::options::{calendar_name_option, difference_settings, options_object, overflow_option};
-use super::plain::{bool_value, getter, i32_arg, install_type, text_value, u8_arg, value_of};
+use super::plain::{bool_value, i32_arg, install_type, text_value, u8_arg, value_of};
 use super::{TAG_YEAR_MONTH, create_instance};
 
 #[optimize(size)]
@@ -84,44 +84,6 @@ fn year_month_compare(
     let two = to_temporal_year_month(vm, host, arg(args, 1), None)?;
     Ok(Value::from_i32(one.compare_iso(&two) as i32))
 }
-
-getter!(get_year, read_year_month, |vm, ym| {
-    Ok(Value::from_i32(ym.year()))
-});
-getter!(get_month, read_year_month, |vm, ym| {
-    Ok(Value::from_i32(i32::from(ym.month())))
-});
-getter!(get_month_code, read_year_month, |vm, ym| {
-    let code = ym.month_code();
-    Ok(text_value(vm, code.as_str()))
-});
-getter!(get_days_in_month, read_year_month, |vm, ym| {
-    Ok(Value::from_i32(i32::from(ym.days_in_month())))
-});
-getter!(get_days_in_year, read_year_month, |vm, ym| {
-    Ok(Value::from_i32(i32::from(ym.days_in_year())))
-});
-getter!(get_months_in_year, read_year_month, |vm, ym| {
-    Ok(Value::from_i32(i32::from(ym.months_in_year())))
-});
-getter!(get_in_leap_year, read_year_month, |vm, ym| {
-    Ok(bool_value(ym.in_leap_year()))
-});
-getter!(get_era, read_year_month, |vm, ym| {
-    Ok(match ym.era() {
-        Some(value) => text_value(vm, value.as_str()),
-        None => Value::UNDEFINED,
-    })
-});
-getter!(get_era_year, read_year_month, |vm, ym| {
-    Ok(match ym.era_year() {
-        Some(value) => Value::from_i32(value),
-        None => Value::UNDEFINED,
-    })
-});
-getter!(get_calendar_id, read_year_month, |vm, ym| {
-    Ok(text_value(vm, ym.calendar_id()))
-});
 
 #[optimize(size)]
 fn year_month_with(
@@ -286,18 +248,7 @@ pub(crate) fn install(vm: &mut Vm, temporal: ObjectId) {
             ("toJSON", year_month_to_json, 0),
             ("valueOf", value_of, 0),
         ],
-        &[
-            ("calendarId", get_calendar_id),
-            ("era", get_era),
-            ("eraYear", get_era_year),
-            ("year", get_year),
-            ("month", get_month),
-            ("monthCode", get_month_code),
-            ("daysInMonth", get_days_in_month),
-            ("daysInYear", get_days_in_year),
-            ("monthsInYear", get_months_in_year),
-            ("inLeapYear", get_in_leap_year),
-        ],
+        super::dispatch::YEAR_MONTH_GETTERS,
     );
     vm.exit_roots(base);
 }

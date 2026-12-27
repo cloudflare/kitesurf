@@ -6,7 +6,7 @@
 
 use temporal_rs::options::RoundingOptions;
 use temporal_rs::partial::PartialDuration;
-use temporal_rs::{Duration, Sign};
+use temporal_rs::Duration;
 
 use crate::builtins::{R, arg, err, to_num};
 use crate::error::ErrorKind;
@@ -23,7 +23,7 @@ use super::options::{
     options_object, precision_option, precision_smallest_unit, rounding_increment_option,
     rounding_mode_option, shorthand_object, to_string_options, unit_option,
 };
-use super::plain::{bool_value, install_type, text_value, value_of};
+use super::plain::{install_type, text_value, value_of};
 use super::{TAG_DURATION, create_instance};
 
 #[optimize(size)]
@@ -147,40 +147,6 @@ fn duration_compare(
         core::cmp::Ordering::Equal => 0,
         core::cmp::Ordering::Greater => 1,
     }))
-}
-
-macro_rules! duration_getter {
-    ($name:ident, |$d:ident| $expr:expr) => {
-        fn $name(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-            let $d = read_duration(vm, this)?;
-            Ok(Value::from_number($expr as f64))
-        }
-    };
-}
-
-duration_getter!(get_years, |d| d.years());
-duration_getter!(get_months, |d| d.months());
-duration_getter!(get_weeks, |d| d.weeks());
-duration_getter!(get_days, |d| d.days());
-duration_getter!(get_hours, |d| d.hours());
-duration_getter!(get_minutes, |d| d.minutes());
-duration_getter!(get_seconds, |d| d.seconds());
-duration_getter!(get_milliseconds, |d| d.milliseconds());
-duration_getter!(get_microseconds, |d| d.microseconds());
-duration_getter!(get_nanoseconds, |d| d.nanoseconds());
-
-fn get_sign(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    let duration = read_duration(vm, this)?;
-    let sign = match duration.sign() {
-        Sign::Positive => 1,
-        Sign::Zero => 0,
-        Sign::Negative => -1,
-    };
-    Ok(Value::from_i32(sign))
-}
-
-fn get_blank(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-    Ok(bool_value(read_duration(vm, this)?.is_zero()))
 }
 
 #[optimize(size)]
@@ -363,20 +329,7 @@ pub(crate) fn install(vm: &mut Vm, temporal: ObjectId) {
             ("toJSON", duration_to_json, 0),
             ("valueOf", value_of, 0),
         ],
-        &[
-            ("years", get_years),
-            ("months", get_months),
-            ("weeks", get_weeks),
-            ("days", get_days),
-            ("hours", get_hours),
-            ("minutes", get_minutes),
-            ("seconds", get_seconds),
-            ("milliseconds", get_milliseconds),
-            ("microseconds", get_microseconds),
-            ("nanoseconds", get_nanoseconds),
-            ("sign", get_sign),
-            ("blank", get_blank),
-        ],
+        super::dispatch::DURATION_GETTERS,
     );
     vm.exit_roots(base);
 }

@@ -22,7 +22,7 @@ use super::options::{
     rounding_options, shorthand_object, to_string_options,
 };
 use super::options::difference_settings;
-use super::plain::{bool_value, getter, install_type, text_value, value_of};
+use super::plain::{bool_value, install_type, text_value, value_of};
 use super::{TAG_INSTANT, create_instance};
 
 pub(crate) fn create_instant_value(vm: &mut Vm, ns: i128) -> R<Value> {
@@ -96,14 +96,6 @@ fn instant_compare(
     let two = to_temporal_instant(vm, host, arg(args, 1))?;
     Ok(Value::from_i32(one.as_i128().cmp(&two.as_i128()) as i32))
 }
-
-getter!(get_epoch_milliseconds, read_instant, |vm, instant| {
-    Ok(Value::from_number(instant.epoch_milliseconds() as f64))
-});
-getter!(get_epoch_nanoseconds, read_instant, |vm, instant| {
-    let big = crate::bigint::BigInt::from(instant.as_i128());
-    Ok(Value::from_bigint(vm.heap.alloc_bigint(big)))
-});
 
 #[optimize(size)]
 fn instant_add_impl(
@@ -280,10 +272,7 @@ pub(crate) fn install(vm: &mut Vm, temporal: ObjectId) {
             ("toJSON", instant_to_json, 0),
             ("valueOf", value_of, 0),
         ],
-        &[
-            ("epochMilliseconds", get_epoch_milliseconds),
-            ("epochNanoseconds", get_epoch_nanoseconds),
-        ],
+        super::dispatch::INSTANT_GETTERS,
     );
     vm.exit_roots(base);
 }

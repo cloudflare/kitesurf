@@ -17,12 +17,13 @@ pub mod plain_date_time;
 pub mod plain_month_day;
 pub mod plain_time;
 pub mod plain_year_month;
+mod dispatch;
 pub(crate) mod state;
 pub mod zoned;
 
 use crate::atom::Atom;
 use crate::builtins::meta::{MethodImpl, define_method_native, set_flags};
-use crate::builtins::object::{add_accessor, define_data, own_entry, set_function_meta};
+use crate::builtins::object::{define_data, own_entry, set_function_meta};
 use crate::builtins::{FLAG_NON_CONSTRUCTIBLE, R, err, fresh_object, sval};
 use crate::error::ErrorKind;
 use crate::heap::{FLAG_CTOR, ObjectKind, SlabClass};
@@ -81,11 +82,6 @@ pub(crate) fn add_method_len(
         return;
     };
     let _ = define_data(vm, target, atom, Value::from_object(native), METHOD_FLAGS);
-}
-
-/// Registers and defines a prototype getter accessor.
-pub(crate) fn add_getter(vm: &mut Vm, target: ObjectId, name: &str, func: NativeFnPtr) {
-    add_accessor(vm, Value::from_object(target), name, Some(func), None);
 }
 
 fn proto_atom(vm: &mut Vm, name: &str) -> Atom {

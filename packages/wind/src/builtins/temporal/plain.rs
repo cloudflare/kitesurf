@@ -11,18 +11,7 @@ use crate::value::{ObjectId, Value};
 use crate::vm::{NativeFnPtr, Vm};
 
 use super::convert::finite_f64;
-use super::{add_constructor, add_getter, add_method_len};
-
-/// Generates a prototype getter that reads a temporal receiver.
-macro_rules! getter {
-    ($name:ident, $read:path, |$vm:ident, $value:ident| $body:block) => {
-        fn $name($vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value]) -> R<Value> {
-            let $value = $read($vm, this)?;
-            $body
-        }
-    };
-}
-pub(crate) use getter;
+use super::{add_constructor, add_method_len};
 
 /// Converts a constructor argument with `ToIntegerWithTruncation`.
 pub(crate) fn integer_arg(
@@ -152,7 +141,7 @@ pub(crate) fn install_type(
     spec: (&str, NativeFnPtr, u32),
     statics: &[(&str, NativeFnPtr, u32)],
     methods: &[(&str, NativeFnPtr, u32)],
-    getters: &[(&str, NativeFnPtr)],
+    getters: &[(&str, u16)],
 ) {
     let Ok((proto, ctor_id)) = add_constructor(vm, temporal, spec.0, spec.1, spec.2) else {
         return;
@@ -163,9 +152,12 @@ pub(crate) fn install_type(
     for &(method_name, func, len) in methods {
         add_method_len(vm, proto, method_name, func, len);
     }
-    for &(getter_name, func) in getters {
-        add_getter(vm, proto, getter_name, func);
-    }
+    let _ = crate::builtins::meta::install_magic_getters(
+        vm,
+        proto,
+        super::dispatch::temporal_getter,
+        getters,
+    );
     add_proto_metadata(vm, proto, spec.0);
 }
 
