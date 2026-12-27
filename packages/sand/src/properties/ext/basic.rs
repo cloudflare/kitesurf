@@ -327,7 +327,7 @@ mod tests {
         let mut pool = StylePool::new();
         assert_eq!(pool.intern_ext(ExtStyle::default()), ExtId(0));
         assert_eq!(std::mem::size_of::<ExtId>(), std::mem::size_of::<u32>());
-        assert!(std::mem::size_of::<ComputedBox>() <= 192);
+        assert!(std::mem::size_of::<ComputedBox>() <= 200);
         assert!(!ROWS.is_empty());
     }
 

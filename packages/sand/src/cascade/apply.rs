@@ -2392,8 +2392,6 @@ set_cold_field!(set_rare_auto, LengthPctAuto, value, rare_ref, rare_mut,
     PropertyId::FlexBasis => flex_basis);
 
 set_cold_field!(set_rare_pct, LengthPct, length, rare_ref, rare_mut,
-    PropertyId::PaddingTop => padding[0], PropertyId::PaddingRight => padding[1],
-    PropertyId::PaddingBottom => padding[2], PropertyId::PaddingLeft => padding[3],
     PropertyId::LetterSpacing => letter_spacing, PropertyId::WordSpacing => word_spacing);
 
 /// Compare-then-write one indexed paint field; clones PaintStyle only on change.
@@ -2672,9 +2670,10 @@ fn set_length_pct(
 ) -> bool {
     use PropertyId::*;
     match prop {
-        PaddingTop | PaddingRight | PaddingBottom | PaddingLeft | LetterSpacing | WordSpacing => {
-            set_rare_pct(s, pool, prop, length)
+        PaddingTop | PaddingRight | PaddingBottom | PaddingLeft => {
+            set(&mut s.box_style.padding[side_idx(prop)], length)
         }
+        LetterSpacing | WordSpacing => set_rare_pct(s, pool, prop, length),
         RowGap => set_rare!(s, pool, row_gap, GapValue::Length(length)),
         ColumnGap => set_rare!(s, pool, column_gap, GapValue::Length(length)),
         TextIndent => {
@@ -2815,6 +2814,10 @@ fn copy_property(
         MarginRight => s.box_style.margin[1] = b.margin[1],
         MarginBottom => s.box_style.margin[2] = b.margin[2],
         MarginLeft => s.box_style.margin[3] = b.margin[3],
+        PaddingTop => s.box_style.padding[0] = b.padding[0],
+        PaddingRight => s.box_style.padding[1] = b.padding[1],
+        PaddingBottom => s.box_style.padding[2] = b.padding[2],
+        PaddingLeft => s.box_style.padding[3] = b.padding[3],
         BorderTopWidth => {
             s.specified_border_w[0] = if use_parent { b.border_width[0] } else { 3.0 };
         }
@@ -2874,10 +2877,6 @@ fn copy_rare_or_paint(
 ) {
     use PropertyId::*;
     match prop {
-        PaddingTop | PaddingRight | PaddingBottom | PaddingLeft => {
-            let i = side_idx(prop);
-            s.rare_mut(pool).padding[i] = r.padding[i];
-        }
         Top | Right | Bottom | Left => {
             let i = side_idx(prop);
             s.rare_mut(pool).inset[i] = r.inset[i];
@@ -3165,7 +3164,7 @@ fn apply_rare_or_paint(
         PaddingTop | PaddingRight | PaddingBottom | PaddingLeft => {
             let i = side_idx(prop);
             assign_some!(
-                s.rare_mut(pool).padding[i],
+                s.box_style.padding[i],
                 parse::parse_length_pct(v, ctx, limits, pool, prop)
             )
         }
@@ -3903,7 +3902,7 @@ mod tests {
         assert!(matches!(b.margin[3], LengthPctAuto::Expr(_)));
         let rare = styles.pool.rare_layout(b.rare_layout);
         assert!(matches!(rare.max_height, LengthPctAuto::Expr(_)));
-        assert!(matches!(rare.padding[0], LengthPct::Expr(_)));
+        assert!(matches!(b.padding[0], LengthPct::Expr(_)));
         let css = "div { width: 50px; width: min(10px, 5); }";
         assert_eq!(style(css).2.width, LengthPctAuto::Px(50.0));
     }
@@ -4107,10 +4106,9 @@ mod tests {
     #[test]
     fn var_shorthand_resolves_and_font_family_cache_matches() {
         let css = "div { --pad: 4px 8px; padding: var(--pad); }";
-        let (styles, _, b) = style(css);
-        let rare = styles.pool.rare_layout(b.rare_layout);
+        let (_, _, b) = style(css);
         assert_eq!(
-            rare.padding,
+            b.padding,
             [
                 LengthPct::Px(4.0),
                 LengthPct::Px(8.0),
@@ -4353,16 +4351,10 @@ mod tests {
         assert_eq!(b.width, LengthPctAuto::Px(10.0));
         let (_, _, b) = style("div { width: 10px; width: max-content }");
         assert_eq!(b.width, LengthPctAuto::MaxContent);
-        let (styles, _, b) = style("div { padding-top: 7px; padding-top: -5px }");
-        assert_eq!(
-            styles.pool.rare_layout(b.rare_layout).padding[0],
-            LengthPct::Px(7.0)
-        );
-        let (styles, _, b) = style("div { padding-top: calc(4px - 10px) }");
-        assert_eq!(
-            styles.pool.rare_layout(b.rare_layout).padding[0],
-            LengthPct::Px(0.0)
-        );
+        let (_, _, b) = style("div { padding-top: 7px; padding-top: -5px }");
+        assert_eq!(b.padding[0], LengthPct::Px(7.0));
+        let (_, _, b) = style("div { padding-top: calc(4px - 10px) }");
+        assert_eq!(b.padding[0], LengthPct::Px(0.0));
         let (styles, _, b) = style("div { outline-offset: -2px }");
         assert_eq!(styles.pool.paint(b.paint).outline_offset, -2.0);
         let (_, _, b) = style("div { margin-left: calc(0 - 10px) }");
@@ -4589,7 +4581,7 @@ mod tests {
         assert_eq!(boxed.height, LengthPctAuto::Px(20.0));
         let rare = styles.pool.rare_layout(boxed.rare_layout);
         assert_eq!(
-            rare.padding,
+            boxed.padding,
             [
                 LengthPct::Px(1.0),
                 LengthPct::Px(2.0),

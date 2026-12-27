@@ -3814,8 +3814,7 @@ mod tests {
         );
         assert_eq!(boxed.height, LengthPctAuto::Px(40.0));
         assert_eq!(boxed.margin[0], LengthPctAuto::Px(32.0));
-        let rare = styles.pool.rare_layout(boxed.rare_layout);
-        assert_eq!(rare.padding[3], LengthPct::Px(128.0));
+        assert_eq!(boxed.padding[3], LengthPct::Px(128.0));
         let solid = element(&mut dom, root, "div", &[("class", "solid")]);
         let none = element(&mut dom, root, "div", &[("class", "none")]);
         let mixed = element(&mut dom, root, "div", &[("class", "mixed")]);
@@ -3871,12 +3870,12 @@ mod tests {
         let styles = resolve(&dom, "", &[logical]);
         let ltr_box = computed(&styles, ltr);
         assert_eq!(ltr_box.margin[3], LengthPctAuto::Px(10.0));
-        let ltr_pad = styles.pool.rare_layout(ltr_box.rare_layout).padding[1];
+        let ltr_pad = ltr_box.padding[1];
         assert_eq!(ltr_pad, LengthPct::Px(4.0));
         let rtl_box = computed(&styles, rtl);
         assert_eq!(rtl_box.direction, Direction::Rtl);
         assert_eq!(rtl_box.margin[1], LengthPctAuto::Px(10.0));
-        let rtl_pad = styles.pool.rare_layout(rtl_box.rare_layout).padding[3];
+        let rtl_pad = rtl_box.padding[3];
         assert_eq!(rtl_pad, LengthPct::Px(4.0));
     }
 
@@ -4606,7 +4605,7 @@ mod tests {
         let styles = resolve(&dom, "", &[css]);
         let boxed = computed(&styles, el);
         assert_eq!(boxed.margin[0], LengthPctAuto::Px(4.0));
-        let padding = styles.pool.rare_layout(boxed.rare_layout).padding;
+        let padding = boxed.padding;
         assert_eq!(padding[0], LengthPct::Px(5.0));
     }
 

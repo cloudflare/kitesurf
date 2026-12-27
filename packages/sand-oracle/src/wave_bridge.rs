@@ -220,7 +220,7 @@ fn map_flags(b: &sc::ComputedBox, rare: &sc::RareLayout, paint: &sc::PaintStyle)
         || b.margin
             .iter()
             .any(|v| map_lpa(*v).resolve(Some(1.0)).is_some_and(|x| x != 0.0))
-        || rare.padding.iter().any(|v| map_lp(*v).resolve(1.0) != 0.0);
+        || b.padding.iter().any(|v| map_lp(*v).resolve(1.0) != 0.0);
     let hidden = paint.visibility != SVis::Visible;
     let blend = paint.mix_blend_mode != SBlend::Normal;
     let row_normal = rare.row_gap == sc::GapValue::Normal;
@@ -239,7 +239,6 @@ fn map_flags(b: &sc::ComputedBox, rare: &sc::RareLayout, paint: &sc::PaintStyle)
 
 fn map_rare(rare: &sc::RareLayout, font_size: f32) -> RareBoxStyle {
     let mut out = RareBoxStyle::default();
-    out.padding = rare.padding.map(map_lp);
     out.inset = rare.inset.map(map_lpa);
     out.min_width = map_lpa(rare.min_width);
     out.min_height = map_lpa(rare.min_height);
@@ -290,10 +289,13 @@ pub fn to_wave_box_style(styles: &DocumentStyles, node_idx: usize) -> ws::BoxSty
     let paint = styles.pool.paint(b.paint);
     let margin = b.margin.map(map_lpa);
     let flags = map_flags(b, rare_layout, paint);
-    let rare = if b.rare_layout == sc::RareLayoutId(0) {
+    let has_padding = b.padding.iter().any(|v| map_lp(*v).resolve(1.0) != 0.0);
+    let rare = if b.rare_layout == sc::RareLayoutId(0) && !has_padding {
         None
     } else {
-        Some(Arc::new(map_rare(rare_layout, b.font_size)))
+        let mut rare_box = map_rare(rare_layout, b.font_size);
+        rare_box.padding = b.padding.map(map_lp);
+        Some(Arc::new(rare_box))
     };
     let (word_break, overflow_wrap) = map_word_break_wrap(b);
     with_variants(|variants| {

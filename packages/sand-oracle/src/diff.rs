@@ -179,7 +179,7 @@ fn compare_element(
             wa(w.margin[i]),
             sa(b.margin[i], pool),
         );
-        len(c, PADDING[i], p, wl(wr.padding[i]), sl(r.padding[i], pool));
+        len(c, PADDING[i], p, wl(wr.padding[i]), sl(b.padding[i], pool));
     }
     let border = computed_border_widths(cv);
     let edges = [border.top, border.right, border.bottom, border.left];

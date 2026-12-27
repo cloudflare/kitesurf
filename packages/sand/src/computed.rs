@@ -991,6 +991,7 @@ impl StylePool {
         out.width = LengthPctAuto::Auto;
         out.height = LengthPctAuto::Auto;
         out.margin = [LengthPctAuto::Px(0.0); 4];
+        out.padding = [LengthPct::Px(0.0); 4];
         out.border_width = [0.0; 4];
         out.overflow_x = OverflowMode::Visible;
         out.overflow_y = OverflowMode::Visible;
@@ -1054,7 +1055,7 @@ mod tests {
 
     #[test]
     fn computed_box_stays_compact() {
-        assert!(std::mem::size_of::<ComputedBox>() <= 192);
+        assert!(std::mem::size_of::<ComputedBox>() <= 200);
     }
 
     #[test]
@@ -1092,7 +1093,7 @@ mod tests {
         boxed.width = LengthPctAuto::Px(f32::NAN);
         assert_eq!(pool.intern_box(boxed), zero);
         let rare = RareLayout {
-            padding: [LengthPct::Px(4.0); 4],
+            inset: [LengthPctAuto::Px(4.0); 4],
             ..RareLayout::default()
         };
         let rare_id = pool.intern_rare_layout(rare);
@@ -1138,8 +1139,8 @@ mod tests {
         parent.font_size = 20.0;
         parent.font_weight = 700.0;
         parent.custom_props = pool.set_custom_prop(CustomPropsId(0), accent, "red");
+        parent.padding = [LengthPct::Px(5.0); 4];
         parent.rare_layout = pool.intern_rare_layout(RareLayout {
-            padding: [LengthPct::Px(5.0); 4],
             letter_spacing: crate::computed::LengthPct::Px(1.5),
             tab_size: crate::computed::TabSize::Number(4.0),
             ..RareLayout::default()
@@ -1155,12 +1156,12 @@ mod tests {
         assert_eq!(child.display, DisplayMode::Inline);
         assert_eq!(child.width, LengthPctAuto::Auto);
         assert_eq!(child.margin[0], LengthPctAuto::Px(0.0));
+        assert_eq!(child.padding, [LengthPct::Px(0.0); 4]);
         assert_eq!(child.border_width[1], 0.0);
         assert_eq!(child.font_size, 20.0);
         assert_eq!(child.font_weight, 700.0);
         assert_eq!(child.custom_props, pool.get(parent_id).custom_props);
         let rare = pool.rare_layout(child.rare_layout);
-        assert_eq!(rare.padding, [LengthPct::Px(0.0); 4]);
         assert_eq!(rare.letter_spacing, crate::computed::LengthPct::Px(1.5));
         assert_eq!(rare.tab_size, crate::computed::TabSize::Number(4.0));
         let paint = pool.paint(child.paint);
@@ -1469,7 +1470,7 @@ mod tests {
         let accent = pool.intern_atom("--accent");
         let custom = pool.set_custom_prop(CustomPropsId(0), accent, "red");
         let rare = RareLayout {
-            padding: [LengthPct::Px(3.0); 4],
+            inset: [LengthPctAuto::Px(3.0); 4],
             ..RareLayout::default()
         };
         let rare_id = pool.intern_rare_layout(rare);
@@ -1493,13 +1494,14 @@ mod tests {
         boxed.display = DisplayMode::Block;
         boxed.custom_props = custom;
         boxed.rare_layout = rare_id;
+        boxed.padding = [LengthPct::Px(3.0); 4];
         boxed.paint = paint_id;
         boxed.ext = ext_id;
         let box_id = pool.intern_box(boxed);
         pool.release_lookup_tables();
         assert!(pool.custom_prop_cache.is_empty());
         assert_eq!(pool.get(box_id).display, DisplayMode::Block);
-        assert_eq!(pool.rare_layout(rare_id).padding, [LengthPct::Px(3.0); 4]);
+        assert_eq!(pool.get(box_id).padding, [LengthPct::Px(3.0); 4]);
         assert_eq!(pool.paint(paint_id).color, Rgba8::rgba(1, 2, 3, 255));
         assert_eq!(pool.ext_style(ext_id), &ext);
         assert_eq!(pool.font_families(fonts_id), &fonts[..]);

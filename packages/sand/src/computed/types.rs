@@ -954,6 +954,7 @@ style_struct! {
         direction: Direction = Direction::Ltr,
         width: LengthPctAuto = LengthPctAuto::Auto, height: LengthPctAuto = LengthPctAuto::Auto,
         margin: [LengthPctAuto; 4] = [LengthPctAuto::Px(0.0); 4],
+        padding: [LengthPct; 4] = [LengthPct::Px(0.0); 4],
         border_width: [f32; 4] = [0.0; 4],
         overflow_x: OverflowMode = OverflowMode::Visible, overflow_y: OverflowMode = OverflowMode::Visible,
         flags: u32 = INITIAL_FLAGS, font_size: f32 = 16.0,
@@ -981,7 +982,6 @@ impl ComputedBox {
 style_struct! {
     /// Cold layout properties stored in the pool's rare table.
     RareLayout {
-        padding: [LengthPct; 4] = [LengthPct::Px(0.0); 4],
         inset: [LengthPctAuto; 4] = [LengthPctAuto::Auto; 4],
         min_width: LengthPctAuto = LengthPctAuto::Auto,
         min_height: LengthPctAuto = LengthPctAuto::Auto,
@@ -1060,8 +1060,8 @@ impl PaintStyle {
     }
 }
 
-const _: () = assert!(std::mem::size_of::<ComputedBox>() <= 192);
+const _: () = assert!(std::mem::size_of::<ComputedBox>() <= 200);
 const _: () = assert!(std::mem::size_of::<LengthPct>() == 12);
 
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(std::mem::size_of::<ComputedBox>() <= 168);
+const _: () = assert!(std::mem::size_of::<ComputedBox>() <= 200);

@@ -168,10 +168,10 @@ fn compare_one(
     custom_names: &[String],
 ) -> Result<(), String> {
     let (lb, rb) = (*lp.get(ls), *rp.get(rs));
-    first_diff! { lb, rb, display, position, float, clear, box_sizing, writing_mode, text_orientation, direction, width, height, margin, border_width, overflow_x, overflow_y, flags, font_size, line_height, generic_family, font_weight, font_style, text_align, white_space, text_wrap, word_break, overflow_wrap, line_break }
+    first_diff! { lb, rb, display, position, float, clear, box_sizing, writing_mode, text_orientation, direction, width, height, margin, padding, border_width, overflow_x, overflow_y, flags, font_size, line_height, generic_family, font_weight, font_style, text_align, white_space, text_wrap, word_break, overflow_wrap, line_break }
     let lr = lp.rare_layout(lb.rare_layout);
     let rr = rp.rare_layout(rb.rare_layout);
-    first_diff! { lr, rr, padding, inset, min_width, min_height, max_width, max_height, aspect_ratio, z_index, order, flex_direction, flex_wrap, flex_grow, flex_shrink, flex_basis, align_items, align_self, align_content, justify_content, justify_items, justify_self, row_gap, column_gap, table_layout, border_collapse, border_spacing, caption_side, letter_spacing, word_spacing, text_indent, tab_size, list_style_type, column_count, column_width, orphans, widows, container_type, box_orient_vertical, line_clamp }
+    first_diff! { lr, rr, inset, min_width, min_height, max_width, max_height, aspect_ratio, z_index, order, flex_direction, flex_wrap, flex_grow, flex_shrink, flex_basis, align_items, align_self, align_content, justify_content, justify_items, justify_self, row_gap, column_gap, table_layout, border_collapse, border_spacing, caption_side, letter_spacing, word_spacing, text_indent, tab_size, list_style_type, column_count, column_width, orphans, widows, container_type, box_orient_vertical, line_clamp }
     let (lg, rg) = (lp.grid(lr.grid), rp.grid(rr.grid));
     if lg != rg {
         return Err(format!("grid: {lg:?} != {rg:?}"));
