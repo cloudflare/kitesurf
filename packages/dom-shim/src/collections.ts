@@ -2246,7 +2246,9 @@ function stripCssComments(src: string, gap = ""): string {
       // `1./**/5em` are not `0.5em` and `1.5em`.
       const numberJoins =
         (isDigit(prev) && (next === "." || next === "%")) || (prev === "." && isDigit(next));
-      const joins = !gap && end >= 0 && (nameJoins || numberJoins);
+      // Removing the comment in `//**/*` would leave `/*`, a new comment opener.
+      const opensComment = prev === "/" && next === "*";
+      const joins = !gap && end >= 0 && (nameJoins || numberJoins || opensComment);
       let sep = gap;
       if (afterEscape) sep = gap ? " " + gap : "/**/";
       else if (joins) sep = afterAtKeyword(src, from, i) ? " " : "/**/";

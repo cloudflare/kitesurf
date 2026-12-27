@@ -932,12 +932,13 @@ test("a comment after a hex escape at the end of a name keeps it", async ({ brow
 // A comment is a token boundary: `all/**/and` is not `alland`, `#u1/**/span` is not `#u1span`
 // (and is invalid), `onl\79 /**/all` is `only all`, `@media/**/all` is `@media all`, and
 // `rgb/**/(` is no function. Around a number it splits values: `1/**/.5em`, `1./**/5em` and
-// `50/**/%` are invalid, and `padding:0/**/.5em` is two lengths. Checked in Chrome.
+// `50/**/%` are invalid, and `padding:0/**/.5em` is two lengths. `//**/*` opens no comment
+// that would take the rules after it. Checked in Chrome.
 test("a comment keeps the tokens on each side apart", async ({ page }) => {
   await setContent(
     page,
     `<style id=s>@media all/**/and (min-width:1px){#t{margin-left:3px}}` +
-      ` #u1/**/span{margin-left:5px} @media onl\\79 /**/all{#t{padding-left:2px}}` +
+      ` @supports (a://**/*b){} #u1/**/span{margin-left:5px} @media onl\\79 /**/all{#t{padding-left:2px}}` +
       ` #t{color:re/**/d} @media/**//**/all{#t{padding-top:1px}} #u\\@foo/**/span{margin-left:6px}` +
       ` #t{background-color:rgb/**/(0,0,255)} #t{margin-right:1/**/.5em}` +
       ` #t{padding-bottom:50/**/%} #x{margin-right:1./**/5em} #v{padding:0/**/.5em}</style>` +
