@@ -27,13 +27,6 @@ pub(crate) fn strip_suffix_ci<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
     s.get(..start)
 }
 
-macro_rules! lookup_table {
-    ($names:ident, $values:ident, $ty:ty, [$(($name:expr, $value:expr)),* $(,)?]) => {
-        const $names: &'static [&'static str] = &[$($name),*];
-        const $values: &'static [$ty] = &[$($value),*];
-    };
-}
-
 const fn pack_ci_u64(bytes: &[u8]) -> u64 {
     let len = bytes.len();
     if len == 0 || len > 8 {
@@ -183,25 +176,6 @@ pub enum AnchorSideKeyword {
 }
 
 impl AnchorSideKeyword {
-    lookup_table!(
-        NAMES,
-        VALUES,
-        Self,
-        [
-            ("inside", Self::Inside),
-            ("outside", Self::Outside),
-            ("top", Self::Top),
-            ("left", Self::Left),
-            ("right", Self::Right),
-            ("bottom", Self::Bottom),
-            ("start", Self::Start),
-            ("end", Self::End),
-            ("self-start", Self::SelfStart),
-            ("self-end", Self::SelfEnd),
-            ("center", Self::Center),
-        ]
-    );
-
     ci_lookup!(
         #[inline(never)]
         parse,
@@ -222,8 +196,19 @@ impl AnchorSideKeyword {
     );
 
     pub fn as_str(self) -> &'static str {
-        let idx = Self::VALUES.iter().position(|&v| v == self).unwrap();
-        Self::NAMES[idx]
+        match self {
+            Self::Inside => "inside",
+            Self::Outside => "outside",
+            Self::Top => "top",
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Bottom => "bottom",
+            Self::Start => "start",
+            Self::End => "end",
+            Self::SelfStart => "self-start",
+            Self::SelfEnd => "self-end",
+            Self::Center => "center",
+        }
     }
 }
 
@@ -269,20 +254,6 @@ pub enum AnchorSizeKeyword {
 }
 
 impl AnchorSizeKeyword {
-    lookup_table!(
-        NAMES,
-        VALUES,
-        Self,
-        [
-            ("width", Self::Width),
-            ("height", Self::Height),
-            ("block", Self::Block),
-            ("inline", Self::Inline),
-            ("self-block", Self::SelfBlock),
-            ("self-inline", Self::SelfInline),
-        ]
-    );
-
     ci_lookup!(
         #[inline(never)]
         parse,
@@ -301,8 +272,14 @@ impl AnchorSizeKeyword {
     );
 
     pub fn as_str(self) -> &'static str {
-        let idx = Self::VALUES.iter().position(|&v| v == self).unwrap();
-        Self::NAMES[idx]
+        match self {
+            Self::Width => "width",
+            Self::Height => "height",
+            Self::Block => "block",
+            Self::Inline => "inline",
+            Self::SelfBlock => "self-block",
+            Self::SelfInline => "self-inline",
+        }
     }
 }
 
@@ -1561,28 +1538,37 @@ fn eval_call(
     }
 }
 
+#[derive(Clone, Copy)]
+#[rustfmt::skip]
+enum MathOp {
+    Unary(fn(f64) -> f64), Angle(fn(f64) -> f64), Binary(fn(f64, f64) -> Option<f64>), Hypot, Log,
+}
+type MathFnSpec = (FuncKind, MathOp);
+#[rustfmt::skip]
+const MATH_FNS: &[MathFnSpec] = &[
+    (FuncKind::Mod, MathOp::Binary(|x, y| Some(x - y * (x / y).floor()))),
+    (FuncKind::Rem, MathOp::Binary(|x, y| Some(x % y))),
+    (FuncKind::Sin, MathOp::Angle(f64::sin)), (FuncKind::Cos, MathOp::Angle(f64::cos)), (FuncKind::Tan, MathOp::Angle(f64::tan)),
+    (FuncKind::Asin, MathOp::Unary(f64::asin)), (FuncKind::Acos, MathOp::Unary(f64::acos)), (FuncKind::Atan, MathOp::Unary(f64::atan)),
+    (FuncKind::Atan2, MathOp::Binary(|y, x| Some(y.atan2(x)))),
+    (FuncKind::Pow, MathOp::Binary(|x, y| Some(x.powf(y)))),
+    (FuncKind::Sqrt, MathOp::Unary(f64::sqrt)), (FuncKind::Exp, MathOp::Unary(f64::exp)),
+    (FuncKind::Hypot, MathOp::Hypot),
+    (FuncKind::Log, MathOp::Log),
+];
 #[cold]
 #[inline(never)]
 #[rustfmt::skip]
 fn eval_rare_call(kind: FuncKind, args: &[Quantity]) -> Option<Quantity> {
-    match kind {
-        FuncKind::Mod => binary_quantity(args, |x, y| Some(x - y * (x / y).floor())),
-        FuncKind::Rem => binary_quantity(args, |x, y| Some(x % y)),
-        FuncKind::Sin => unary_angle_num(args, f64::sin), FuncKind::Cos => unary_angle_num(args, f64::cos), FuncKind::Tan => unary_angle_num(args, f64::tan),
-        FuncKind::Asin => unary_num(args, f64::asin), FuncKind::Acos => unary_num(args, f64::acos), FuncKind::Atan => unary_num(args, f64::atan),
-        FuncKind::Atan2 => binary_quantity(args, |y, x| Some(y.atan2(x))),
-        FuncKind::Pow => binary_quantity(args, |x, y| Some(x.powf(y))),
-        FuncKind::Sqrt => unary_num(args, f64::sqrt), FuncKind::Exp => unary_num(args, f64::exp),
-        FuncKind::Hypot => {
-            let sum = args.iter().try_fold(0.0, |acc, q| Some(acc + num_arg(q)?.powi(2)))?;
-            finite_num(sum.sqrt())
-        }
-        FuncKind::Log => match args {
+    let op = MATH_FNS.iter().find(|(k, _)| *k == kind)?.1;
+    match op {
+        MathOp::Unary(f) => unary_num(args, f), MathOp::Angle(f) => unary_angle_num(args, f), MathOp::Binary(f) => binary_quantity(args, f),
+        MathOp::Hypot => { let sum = args.iter().try_fold(0.0, |acc, q| Some(acc + num_arg(q)?.powi(2)))?; finite_num(sum.sqrt()) }
+        MathOp::Log => match args {
             [Quantity::Num(x)] => finite_num(x.ln()),
             [Quantity::Num(x), Quantity::Num(b)] if *x > 0.0 && *b > 0.0 && *b != 1.0 => finite_num(x.log(*b)),
             _ => None,
         },
-        _ => None,
     }
 }
 

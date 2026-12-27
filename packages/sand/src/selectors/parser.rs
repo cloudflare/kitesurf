@@ -165,18 +165,6 @@ fn scan_simple_ident<'a>(src: &'a str, pos: &mut usize) -> Option<&'a str> {
     src.get(start..*pos)
 }
 
-const SIMPLE_PSEUDO_CLASSES: &[&str] = &[
-    "hover",
-    "focus",
-    "active",
-    "visited",
-    "first-child",
-    "last-child",
-    "disabled",
-    "checked",
-    "focus-visible",
-];
-
 #[inline(never)]
 fn parse_simple_compound(
     src: &str,
@@ -234,17 +222,27 @@ fn parse_simple_pseudo(compound: &str, local: &mut usize, out: &mut ParsedCompou
     let raw = scan_simple_ident(compound, local)?;
     let mut buffer = [0u8; PSEUDO_NAME_MAX];
     let name = lower_pseudo_name(raw, &mut buffer);
-    let element = match name {
-        "before" => Some(PseudoElement::Before),
-        "after" => Some(PseudoElement::After),
-        _ => None,
-    };
+    let element = SIMPLE_PSEUDO_ELEMENTS
+        .iter()
+        .find(|(entry, _)| crate::ascii::eq_ci(entry, name))
+        .map(|&(_, element)| element);
     if double || element.is_some() {
         out.pseudo_element = Some(element?);
         out.specificity = out.specificity.add(Specificity::new(0, 0, 1));
         return Some(());
     }
-    if !SIMPLE_PSEUDO_CLASSES.contains(&name) {
+    if !matches!(
+        name,
+        "hover"
+            | "focus"
+            | "active"
+            | "visited"
+            | "first-child"
+            | "last-child"
+            | "disabled"
+            | "checked"
+            | "focus-visible"
+    ) {
         return None;
     }
     out.ops.push(simple_pseudo(name)?);
@@ -876,7 +874,7 @@ impl<'a> Parser<'a> {
         let ident = self.parse_ident_cow()?;
         let mut buffer = [0u8; PSEUDO_NAME_MAX];
         let name = lower_pseudo_name(&ident, &mut buffer);
-        if double || matches!(name, "before" | "after" | "first-line" | "first-letter") {
+        if double || crate::ascii::eq_ci_any(name, LEGACY_PSEUDO_ELEMENTS) {
             if !self.allow_pseudo_element {
                 return Err(UnexpectedToken);
             }
@@ -890,7 +888,7 @@ impl<'a> Parser<'a> {
     #[cold]
     #[inline(never)]
     fn parse_pseudo_element(&mut self, name: &str, out: &mut ParsedCompound) -> R<()> {
-        if name == "part" {
+        if crate::ascii::eq_ci(name, "part") {
             let part = self.take_paren()?.trim().to_owned();
             if part.is_empty() {
                 return Err(UnexpectedToken);
@@ -899,28 +897,16 @@ impl<'a> Parser<'a> {
             out.pseudo_element = Some(PseudoElement::Part);
             return Ok(());
         }
-        let functional = FUNCTIONAL_PSEUDO_ELEMENTS
-            .iter()
-            .find(|(entry, _)| *entry == name)
-            .map(|(_, element)| *element);
-        let element = match functional {
-            Some(element) => {
-                if self.take_paren()?.trim().is_empty() {
-                    return Err(UnexpectedToken);
-                }
-                element
-            }
-            None => {
-                if self.peek() == Some(b'(') {
-                    return Err(UnknownPseudoElement);
-                }
-                PSEUDO_ELEMENTS
-                    .iter()
-                    .find(|(entry, _)| *entry == name)
-                    .map(|(_, element)| *element)
-                    .ok_or(UnknownPseudoElement)?
-            }
+        let Some((element, functional)) = find_pseudo_element(name) else {
+            return Err(UnknownPseudoElement);
         };
+        if functional {
+            if self.take_paren()?.trim().is_empty() {
+                return Err(UnexpectedToken);
+            }
+        } else if self.peek() == Some(b'(') {
+            return Err(UnknownPseudoElement);
+        }
         out.pseudo_element = Some(element);
         out.specificity = out.specificity.add(Specificity::new(0, 0, 1));
         Ok(())
@@ -933,36 +919,43 @@ impl<'a> Parser<'a> {
         if let Some(op) = simple_pseudo(name) {
             return Ok((op, one));
         }
-        match name {
-            "is" | "where" => {
+        let found = FUNCTIONAL_PSEUDO_CLASSES
+            .iter()
+            .find(|(entry, _)| crate::ascii::eq_ci(entry, name));
+        let Some(&(_, kind)) = found else {
+            return Err(UnknownPseudoClass);
+        };
+        match kind {
+            FunctionalPseudo::Is | FunctionalPseudo::Where => {
                 let list = self.parse_nested(true)?;
-                let spec = if name == "where" {
+                let spec = if matches!(kind, FunctionalPseudo::Where) {
                     Specificity::ZERO
                 } else {
                     max_specificity(&list)
                 };
                 Ok((SelectorOp::Is(list), spec))
             }
-            "not" => {
+            FunctionalPseudo::Not => {
                 let list = self.parse_nested(false)?;
-                let spec = max_specificity(&list);
-                Ok((SelectorOp::Not(list), spec))
+                {
+                    let spec = max_specificity(&list);
+                    Ok((SelectorOp::Not(list), spec))
+                }
             }
-            "has" => {
+            FunctionalPseudo::Has => {
                 if self.in_has {
                     return Err(UnexpectedToken);
                 }
                 let list = self.parse_relative()?;
-                let spec = max_specificity(&list);
-                Ok((SelectorOp::Has(list), spec))
+                {
+                    let spec = max_specificity(&list);
+                    Ok((SelectorOp::Has(list), spec))
+                }
             }
-            "nth-child" => self.parse_nth(NthKind::Child, true),
-            "nth-last-child" => self.parse_nth(NthKind::LastChild, true),
-            "nth-of-type" => self.parse_nth(NthKind::OfType, false),
-            "nth-last-of-type" => self.parse_nth(NthKind::LastOfType, false),
-            "lang" => {
-                let lang = self
-                    .take_paren()?
+            FunctionalPseudo::Nth(kind, allow_of) => self.parse_nth(kind, allow_of),
+            FunctionalPseudo::Lang => {
+                let raw = self.take_paren()?;
+                let lang = raw
                     .trim()
                     .trim_matches('"')
                     .trim_matches('\'')
@@ -972,20 +965,20 @@ impl<'a> Parser<'a> {
                 }
                 Ok((SelectorOp::Pseudo(PseudoClass::Lang(lang)), one))
             }
-            "host" if self.peek() != Some(b'(') => {
+            FunctionalPseudo::Host if self.peek() != Some(b'(') => {
                 Ok((SelectorOp::Pseudo(PseudoClass::Host(None)), one))
             }
-            "host" | "host-context" => {
+            FunctionalPseudo::Host | FunctionalPseudo::HostContext => {
                 let list = self.parse_nested(false)?;
                 let spec = one.add(max_specificity(&list));
-                let pseudo = if name == "host" {
+                let host = matches!(kind, FunctionalPseudo::Host);
+                let pseudo = if host {
                     PseudoClass::Host(Some(list))
                 } else {
                     PseudoClass::HostContext(list)
                 };
                 Ok((SelectorOp::Pseudo(pseudo), spec))
             }
-            _ => Err(UnknownPseudoClass),
         }
     }
 
@@ -1057,14 +1050,9 @@ impl<'a> Parser<'a> {
     }
 
     fn relative_comb(&mut self) -> Combinator {
-        let comb = match self.peek() {
-            Some(b'>') => Combinator::Child,
-            Some(b'+') => Combinator::NextSibling,
-            Some(b'~') => Combinator::SubsequentSibling,
-            _ => Combinator::Descendant,
-        };
-        self.pos += usize::from(matches!(self.peek(), Some(b'>' | b'+' | b'~')));
-        comb
+        let comb = self.peek().and_then(combinator_for);
+        self.pos += usize::from(comb.is_some());
+        comb.unwrap_or(Combinator::Descendant)
     }
 
     #[inline(never)]
@@ -1097,13 +1085,14 @@ impl<'a> Parser<'a> {
             let Some(byte) = self.peek() else {
                 break;
             };
+            let explicit = combinator_for(byte);
             let comb = match byte {
                 b',' | b')' => break,
-                b'>' => Combinator::Child,
-                b'+' => Combinator::NextSibling,
-                b'~' => Combinator::SubsequentSibling,
-                _ if had_ws => Combinator::Descendant,
-                _ => return Err(UnexpectedToken),
+                _ => match explicit {
+                    Some(comb) => comb,
+                    None if had_ws => Combinator::Descendant,
+                    None => return Err(UnexpectedToken),
+                },
             };
             if has_pseudo_element {
                 return Err(UnexpectedToken);
@@ -1112,7 +1101,7 @@ impl<'a> Parser<'a> {
                 return Err(TooManyOps);
             }
             self.ops = self.ops.saturating_add(1);
-            self.pos += usize::from(matches!(byte, b'>' | b'+' | b'~'));
+            self.pos += usize::from(explicit.is_some());
             combinators.push(comb);
             self.skip_ws();
         }
@@ -1150,20 +1139,37 @@ const ATTR_OPS: &[(u8, AttrOp)] = &[
 ];
 
 #[rustfmt::skip]
-const PSEUDO_ELEMENTS: &[(&str, PseudoElement)] = &[
-    ("before", PseudoElement::Before), ("after", PseudoElement::After), ("marker", PseudoElement::Marker),
-    ("first-line", PseudoElement::FirstLine), ("first-letter", PseudoElement::FirstLetter),
-    ("placeholder", PseudoElement::Placeholder), ("selection", PseudoElement::Selection), ("backdrop", PseudoElement::Backdrop),
-    ("file-selector-button", PseudoElement::FileSelectorButton), ("cue", PseudoElement::Cue), ("details-content", PseudoElement::DetailsContent),
-    ("target-text", PseudoElement::TargetText), ("search-text", PseudoElement::SearchText), ("grammar-error", PseudoElement::GrammarError),
-    ("spelling-error", PseudoElement::SpellingError), ("view-transition", PseudoElement::ViewTransition), ("checkmark", PseudoElement::Checkmark), ("picker-icon", PseudoElement::PickerIcon),
+const COMBINATORS: &[(u8, Combinator)] = &[
+    (b'>', Combinator::Child), (b'+', Combinator::NextSibling), (b'~', Combinator::SubsequentSibling),
 ];
 
+fn combinator_for(byte: u8) -> Option<Combinator> {
+    COMBINATORS
+        .iter()
+        .find(|(key, _)| *key == byte)
+        .map(|&(_, comb)| comb)
+}
+
 #[rustfmt::skip]
-const FUNCTIONAL_PSEUDO_ELEMENTS: &[(&str, PseudoElement)] = &[
-    ("slotted", PseudoElement::Slotted), ("highlight", PseudoElement::Highlight), ("view-transition-group", PseudoElement::ViewTransition),
-    ("view-transition-image-pair", PseudoElement::ViewTransition), ("view-transition-old", PseudoElement::ViewTransition), ("view-transition-new", PseudoElement::ViewTransition),
+const PSEUDO_ELEMENTS: &[(&str, PseudoElement, bool)] = &[
+    ("before", PseudoElement::Before, false), ("after", PseudoElement::After, false), ("marker", PseudoElement::Marker, false), ("first-line", PseudoElement::FirstLine, false),
+    ("first-letter", PseudoElement::FirstLetter, false), ("placeholder", PseudoElement::Placeholder, false), ("selection", PseudoElement::Selection, false), ("backdrop", PseudoElement::Backdrop, false),
+    ("file-selector-button", PseudoElement::FileSelectorButton, false), ("cue", PseudoElement::Cue, false), ("details-content", PseudoElement::DetailsContent, false), ("target-text", PseudoElement::TargetText, false),
+    ("search-text", PseudoElement::SearchText, false), ("grammar-error", PseudoElement::GrammarError, false), ("spelling-error", PseudoElement::SpellingError, false), ("view-transition", PseudoElement::ViewTransition, false),
+    ("checkmark", PseudoElement::Checkmark, false), ("picker-icon", PseudoElement::PickerIcon, false), ("slotted", PseudoElement::Slotted, true), ("highlight", PseudoElement::Highlight, true),
+    ("view-transition-group", PseudoElement::ViewTransition, true), ("view-transition-image-pair", PseudoElement::ViewTransition, true), ("view-transition-old", PseudoElement::ViewTransition, true), ("view-transition-new", PseudoElement::ViewTransition, true),
 ];
+
+const LEGACY_PSEUDO_ELEMENTS: &[&str] = &["before", "after", "first-line", "first-letter"];
+#[rustfmt::skip]
+const SIMPLE_PSEUDO_ELEMENTS: &[(&str, PseudoElement)] = &[("before", PseudoElement::Before), ("after", PseudoElement::After)];
+
+fn find_pseudo_element(name: &str) -> Option<(PseudoElement, bool)> {
+    PSEUDO_ELEMENTS
+        .iter()
+        .find(|(entry, _, _)| crate::ascii::eq_ci(entry, name))
+        .map(|&(_, element, functional)| (element, functional))
+}
 
 #[rustfmt::skip]
 const STATE_NAMES: &[&str] = &[
@@ -1180,6 +1186,18 @@ const STRUCTURAL: &[(&str, PseudoClass)] = &[
     ("last-child", PseudoClass::LastChild), ("only-child", PseudoClass::OnlyChild),
     ("first-of-type", PseudoClass::FirstOfType), ("last-of-type", PseudoClass::LastOfType),
     ("only-of-type", PseudoClass::OnlyOfType), ("scope", PseudoClass::Scope), ("any-link", PseudoClass::AnyLink),
+];
+
+#[rustfmt::skip]
+#[derive(Clone, Copy)]
+enum FunctionalPseudo { Is, Where, Not, Has, Lang, Host, HostContext, Nth(NthKind, bool) }
+
+#[rustfmt::skip]
+const FUNCTIONAL_PSEUDO_CLASSES: &[(&str, FunctionalPseudo)] = &[
+    ("is", FunctionalPseudo::Is), ("where", FunctionalPseudo::Where), ("not", FunctionalPseudo::Not), ("has", FunctionalPseudo::Has),
+    ("lang", FunctionalPseudo::Lang), ("host", FunctionalPseudo::Host), ("host-context", FunctionalPseudo::HostContext),
+    ("nth-child", FunctionalPseudo::Nth(NthKind::Child, true)), ("nth-last-child", FunctionalPseudo::Nth(NthKind::LastChild, true)),
+    ("nth-of-type", FunctionalPseudo::Nth(NthKind::OfType, false)), ("nth-last-of-type", FunctionalPseudo::Nth(NthKind::LastOfType, false)),
 ];
 
 fn simple_pseudo(name: &str) -> Option<SelectorOp> {

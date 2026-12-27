@@ -159,6 +159,15 @@ struct OriginCtx<'a> {
     eval: &'a EvalContext,
     limits: &'a StyleLimits,
 }
+impl OriginCtx<'_> {
+    fn calc_get(&self, ch: Channel) -> Option<Option<f32>> {
+        if self.known {
+            self.channels?.get_channel(ch).ok()
+        } else {
+            (self.allowed & ch.bit() != 0).then_some(Some(0.0))
+        }
+    }
+}
 fn allowed_mask(kind: FnKind) -> u16 {
     match kind {
         FnKind::Rgb => RGB_MASK,
@@ -418,13 +427,7 @@ fn literal_comp(stream: &mut Stream, kind: ArgKind, value: f32, val: Val) -> Opt
 }
 fn parse_calc_component(stream: &mut Stream, kind: ArgKind, oc: &OriginCtx) -> Option<Comp> {
     let (text, _) = stream.take_function()?;
-    let get = |ch: Channel| -> Option<Option<f32>> {
-        if oc.known {
-            oc.channels?.get_channel(ch).ok()
-        } else {
-            (oc.allowed & ch.bit() != 0).then_some(Some(0.0))
-        }
-    };
+    let get = |ch: Channel| oc.calc_get(ch);
     let channels = CalcChannels {
         get: &get,
         eval: oc.eval,
@@ -511,29 +514,33 @@ fn parse_rest(
     let alpha = parse_modern_alpha(stream, oc)?;
     finish_function(kind, origin, [first, c1, c2], alpha, ctx)
 }
+fn parse_legacy(
+    stream: &mut Stream,
+    ctx: &Ctx,
+    kind: FnKind,
+    first: Comp,
+    arg_kind: ArgKind,
+) -> Option<SpecifiedColor> {
+    let legacy = origin_ctx(&None, kind, ctx);
+    let second = parse_component(stream, arg_kind, false, &legacy)?;
+    if !stream.eat(|k| k == TokenKind::Comma) {
+        return None;
+    }
+    let third = parse_component(stream, arg_kind, false, &legacy)?;
+    let alpha = parse_legacy_tail(stream, ctx, kind)?;
+    finish_function(kind, None, [first, second, third], alpha, ctx)
+}
 fn parse_rgb(stream: &mut Stream, ctx: &Ctx, depth: u8) -> Option<SpecifiedColor> {
     let origin = parse_origin(stream, ctx, depth)?;
     let oc = origin_ctx(&origin, FnKind::Rgb, ctx);
     let first = parse_component(stream, ArgKind::NumberPct, true, &oc)?;
     if origin.is_none() && !matches!(first, Comp::None) && stream.eat(|k| k == TokenKind::Comma) {
-        let first_val = match &first {
-            Comp::Number(v) => Val::Number(*v),
-            Comp::Percentage(p) => Val::Percentage(*p),
+        let arg_kind = match &first {
+            Comp::Percentage(_) => ArgKind::PercentageOnly,
+            Comp::Number(_) => ArgKind::NumberOnly,
             _ => return None,
         };
-        let kind = if matches!(first_val, Val::Percentage(_)) {
-            ArgKind::PercentageOnly
-        } else {
-            ArgKind::NumberOnly
-        };
-        let legacy = origin_ctx(&None, FnKind::Rgb, ctx);
-        let green = parse_component(stream, kind, false, &legacy)?;
-        if !stream.eat(|k| k == TokenKind::Comma) {
-            return None;
-        }
-        let blue = parse_component(stream, kind, false, &legacy)?;
-        let alpha = parse_legacy_tail(stream, ctx, FnKind::Rgb)?;
-        return finish_function(FnKind::Rgb, None, [first, green, blue], alpha, ctx);
+        return parse_legacy(stream, ctx, FnKind::Rgb, first, arg_kind);
     }
     parse_rest(stream, ctx, origin, FnKind::Rgb, &oc, first)
 }
@@ -542,20 +549,7 @@ fn parse_hsl(stream: &mut Stream, ctx: &Ctx, depth: u8) -> Option<SpecifiedColor
     let oc = origin_ctx(&origin, FnKind::Hsl, ctx);
     let first = parse_component(stream, ArgKind::NumberAngle, true, &oc)?;
     if origin.is_none() && !matches!(first, Comp::None) && stream.eat(|k| k == TokenKind::Comma) {
-        let legacy = origin_ctx(&None, FnKind::Hsl, ctx);
-        let saturation = parse_component(stream, ArgKind::PercentageOnly, false, &legacy)?;
-        if !stream.eat(|k| k == TokenKind::Comma) {
-            return None;
-        }
-        let lightness = parse_component(stream, ArgKind::PercentageOnly, false, &legacy)?;
-        let alpha = parse_legacy_tail(stream, ctx, FnKind::Hsl)?;
-        return finish_function(
-            FnKind::Hsl,
-            None,
-            [first, saturation, lightness],
-            alpha,
-            ctx,
-        );
+        return parse_legacy(stream, ctx, FnKind::Hsl, first, ArgKind::PercentageOnly);
     }
     parse_rest(stream, ctx, origin, FnKind::Hsl, &oc, first)
 }
