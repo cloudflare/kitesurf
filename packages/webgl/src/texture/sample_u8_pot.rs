@@ -789,49 +789,35 @@ pub(super) fn sample_u8_linear_pot_4quads_plain_scaled<const XR: bool, const YR:
     // multiplies per quad with single-lane shifts, bit for bit.
     let x_last = i32x4_extract_lane::<0>(x_hi) as u32;
     let w_shift = x_last.wrapping_add(1).trailing_zeros();
-    // One quad of the batch. Textual so both dispatch shapes inline it with no call.
-    macro_rules! quad_step {
-        ($q:expr) => {{
-            let x = u.0[$q].mul_add(x_size, neg_half);
-            let y = v.0[$q].mul_add(y_size, neg_half);
-            let (flx, fly) = (x.floor(), y.floor());
-            if !floors_in_range(flx, fly, limit) {
-                return false;
-            }
-            let (x0, x1) = pot_axis_plain_pre::<XR>(flx, x_hi, one);
-            let (y0, y1) = pot_axis_plain_pre::<YR>(fly, y_hi, one);
-            let x_axis = (x0, x1, x.sub(flx));
-            let y_axis = (y0, y1, y.sub(fly));
-            let row0 = i32x4_shl(y_axis.0, w_shift);
-            let row1 = i32x4_shl(y_axis.1, w_shift);
-            blend_quad_masked_shifted_into(
-                out,
-                $q,
-                pix,
-                mask,
-                row0,
-                row1,
-                x_axis,
-                y_axis,
-                weight_scale,
-                weight_half,
-                scale,
-            );
-        }};
-    }
-    if qm == 0xF {
-        // Straight-line 0, 1, 2, 3: no loop back-edge, so the fast path carries no
-        // loop stack-check call and none of its spill burst.
-        quad_step!(0);
-        quad_step!(1);
-        quad_step!(2);
-        quad_step!(3);
-        return true;
-    }
     for q in 0..4 {
-        if qm & (1 << q) != 0 {
-            quad_step!(q);
+        if qm & (1 << q) == 0 {
+            continue;
         }
+        let x = u.0[q].mul_add(x_size, neg_half);
+        let y = v.0[q].mul_add(y_size, neg_half);
+        let (flx, fly) = (x.floor(), y.floor());
+        if !floors_in_range(flx, fly, limit) {
+            return false;
+        }
+        let (x0, x1) = pot_axis_plain_pre::<XR>(flx, x_hi, one);
+        let (y0, y1) = pot_axis_plain_pre::<YR>(fly, y_hi, one);
+        let x_axis = (x0, x1, x.sub(flx));
+        let y_axis = (y0, y1, y.sub(fly));
+        let row0 = i32x4_shl(y_axis.0, w_shift);
+        let row1 = i32x4_shl(y_axis.1, w_shift);
+        blend_quad_masked_shifted_into(
+            out,
+            q,
+            pix,
+            mask,
+            row0,
+            row1,
+            x_axis,
+            y_axis,
+            weight_scale,
+            weight_half,
+            scale,
+        );
     }
     true
 }
