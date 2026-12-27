@@ -867,23 +867,14 @@ fn split_number_unit(s: &str) -> Option<(f64, &str)> {
     if matches!(bytes.first().copied(), Some(b'+' | b'-')) {
         i += 1;
     }
-    let count_digits = |start: usize| {
-        bytes
-            .get(start..)
-            .unwrap_or(&[])
-            .iter()
-            .copied()
-            .take_while(u8::is_ascii_digit)
-            .count()
-    };
     let mut digits = 0;
-    let n = count_digits(i);
+    let n = count_digits(bytes, i);
     i += n;
     digits += n;
     if bytes.get(i) == Some(&b'.') {
         i += 1;
         let frac_start = i;
-        let n = count_digits(i);
+        let n = count_digits(bytes, i);
         i += n;
         digits += n;
         if i == frac_start {
@@ -900,13 +891,21 @@ fn split_number_unit(s: &str) -> Option<(f64, &str)> {
             i += 1;
         }
         let exp_start = i;
-        i += count_digits(i);
+        i += count_digits(bytes, i);
         if i == exp_start {
             i = save;
         }
     }
     let num = s.get(..i)?.parse::<f64>().ok()?;
     num.is_finite().then_some((num, s.get(i..)?))
+}
+
+fn count_digits(bytes: &[u8], mut i: usize) -> usize {
+    let start = i;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i - start
 }
 
 #[inline(never)]
@@ -975,7 +974,10 @@ fn lex(input: &str, limits: &StyleLimits) -> Option<SmallVec<[Tok; 8]>> {
     while i < bytes.len() {
         let c = bytes[i];
         if c.is_ascii_whitespace() {
-            i = skip_ws(bytes, i + 1);
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
             continue;
         }
         if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
@@ -985,36 +987,21 @@ fn lex(input: &str, limits: &StyleLimits) -> Option<SmallVec<[Tok; 8]>> {
         if toks.len() > max_tokens {
             return None;
         }
-        if c == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            let (tok, next) = lex_dashed(bytes, i)?;
-            toks.push(tok);
-            i = next;
-            continue;
-        }
-        if matches!(c, b'(' | b')' | b',' | b'+' | b'-' | b'*' | b'/') {
-            toks.push(Tok::Sym(c));
-            i += 1;
-            continue;
-        }
-        let (tok, next) = match c {
-            b'0'..=b'9' | b'.' => lex_number(input, i)?,
-            b'a'..=b'z' | b'A'..=b'Z' => lex_ident(input, i)?,
-            _ => return None,
+        let (tok, next) = if c == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            lex_dashed(bytes, i)?
+        } else if matches!(c, b'(' | b')' | b',' | b'+' | b'-' | b'*' | b'/') {
+            (Tok::Sym(c), i + 1)
+        } else {
+            match c {
+                b'0'..=b'9' | b'.' => lex_number(input, i)?,
+                b'a'..=b'z' | b'A'..=b'Z' => lex_ident(input, i)?,
+                _ => return None,
+            }
         };
         toks.push(tok);
         i = next;
     }
     Some(toks)
-}
-
-fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
-    while let Some(&b) = bytes.get(i) {
-        if !b.is_ascii_whitespace() {
-            break;
-        }
-        i += 1;
-    }
-    i
 }
 
 #[inline(never)]

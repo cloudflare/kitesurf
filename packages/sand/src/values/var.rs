@@ -275,6 +275,25 @@ where
     Ok(out.as_str())
 }
 
+/// Bytes the expand() scan must inspect: quotes, comment openers, var/env
+/// leading letters and every non-ASCII byte.
+const VAR_STOP_BYTE: [bool; 256] = {
+    let mut t = [false; 256];
+    t[b'"' as usize] = true;
+    t[b'\'' as usize] = true;
+    t[b'/' as usize] = true;
+    t[b'v' as usize] = true;
+    t[b'V' as usize] = true;
+    t[b'e' as usize] = true;
+    t[b'E' as usize] = true;
+    let mut i = 0x80;
+    while i < 256 {
+        t[i] = true;
+        i += 1;
+    }
+    t
+};
+
 struct Expander<'l, 'a, 's> {
     lookup: &'l dyn Fn(&str) -> Option<&'a str>,
     limits: &'l StyleLimits,
@@ -301,19 +320,30 @@ where
         Ok(())
     }
 
-    #[cold]
     #[inline(never)]
     fn expand(&mut self, input: &'s str, out: &mut String, budgeted: bool) -> Result<(), VarError> {
         let bytes = input.as_bytes();
+        let len = bytes.len();
         let mut i = 0;
         let mut chunk = 0;
-        while let Some(&c) = bytes.get(i) {
+        while i < len {
+            while i < len && !VAR_STOP_BYTE[bytes[i] as usize] {
+                i += 1;
+            }
+            if i >= len {
+                break;
+            }
+            let c = bytes[i];
             if c == b'"' || c == b'\'' {
                 i = skip_quoted(bytes, i);
                 continue;
             }
-            if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
-                i = skip_comment(bytes, i);
+            if c == b'/' {
+                if bytes.get(i + 1) == Some(&b'*') {
+                    i = skip_comment(bytes, i);
+                } else {
+                    i += 1;
+                }
                 continue;
             }
             if c >= 0x80 {
@@ -325,8 +355,9 @@ where
                 };
                 continue;
             }
-            let is_env = is_func_at(bytes, i, b"env(");
-            if !is_env && !is_func_at(bytes, i, b"var(") {
+            let is_env = c == b'e' || c == b'E';
+            let name = if is_env { b"env(" } else { b"var(" };
+            if !is_func_at(bytes, i, name) {
                 i += 1;
                 continue;
             }
@@ -346,6 +377,7 @@ where
         self.push_str(out, tail, budgeted)
     }
 
+    #[inline(never)]
     fn resolve_var(&mut self, inner: &'s str, out: &mut String) -> Result<(), VarError> {
         let (name, fallback) = split_var_args(inner)?;
         if let Some(position) = self.stack.iter().position(|entry| *entry == name) {
