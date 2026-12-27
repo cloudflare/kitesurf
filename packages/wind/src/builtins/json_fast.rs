@@ -58,44 +58,25 @@ macro_rules! fast_try {
     };
 }
 impl Serializer<'_> {
-    pub(crate) fn direct_protos(&self) -> (Option<ObjectId>, Option<ObjectId>, bool, bool) {
-        match &self.mode {
-            super::stringify::Mode::Direct {
-                object_proto,
-                array_proto,
-                object_proto_plain,
-                array_proto_plain,
-                ..
-            } => (
-                *object_proto,
-                *array_proto,
-                *object_proto_plain,
-                *array_proto_plain,
-            ),
-            super::stringify::Mode::Raw => (None, None, false, false),
-        }
-    }
     pub(crate) fn populate_missed_shapes(
         a: &mut [JsonLayoutEntry; JSON_LAYOUTS],
         m: &[ShapeId],
         ctx: &Ctx<'_>,
-        dr: bool,
     ) {
         for &s in m {
             let slot = NameLists::json_layout_slot(s);
             if a[slot].shape != s {
                 a[slot].shape = s;
-                a[slot].plan = build_shape_plan(s, ctx, dr);
+                a[slot].plan = build_shape_plan(s, ctx);
             }
         }
     }
     #[cold]
     #[inline(never)]
     fn check_callable_omitted(&mut self, h: &ObjHeader, ctx: &Ctx<'_>) -> Result<(), FastError> {
-        if self.mode.is_direct()
-            && (is_exotic(h)
-                || has_own(ctx.heap, h, Atom::TO_JSON)
-                || !self.is_plain_proto(ctx.heap, h.proto))
+        if is_exotic(h)
+            || has_own(ctx.heap, h, Atom::TO_JSON)
+            || !self.is_plain_proto(ctx.heap, h.proto)
         {
             return Err(FastError::Fallback);
         }
@@ -249,7 +230,12 @@ impl Serializer<'_> {
         st: &mut bool,
         ms: &mut SmallVec<[ShapeId; 16]>,
     ) -> Result<Option<(usize, ObjectId)>, FastError> {
-        let (op, ap, opp, app) = self.direct_protos();
+        let (op, ap, opp, app) = (
+            self.object_proto,
+            self.array_proto,
+            self.object_proto_plain,
+            self.array_proto_plain,
+        );
         if h.kind == ObjectKind::Array && h.shape == ShapeId::DENSE_ARRAY && h.proto == ap && app {
             check_json_depth(d + 1).map_err(FastError::Error)?;
             let kind = h.elements.and_then(|eid| ctx.heap.elements.get(eid));
@@ -362,7 +348,7 @@ impl Serializer<'_> {
         as_: bool,
         ms: &mut SmallVec<[ShapeId; 16]>,
     ) -> Result<FastStep, FastError> {
-        let (_, ap, _, app) = self.direct_protos();
+        let (ap, app) = (self.array_proto, self.array_proto_plain);
         let entries = &layout.entries;
         let cells = (usize::from(layout.max_offset) < usize::from(header.inline_cap))
             .then(|| {
@@ -597,7 +583,6 @@ impl Serializer<'_> {
         as_: bool,
         mut ms: SmallVec<[ShapeId; 16]>,
     ) -> Result<(), FastError> {
-        let direct = self.mode.is_direct();
         let mut result = Ok(());
         loop {
             let step;
@@ -636,7 +621,7 @@ impl Serializer<'_> {
             let (idx, oid) = match step {
                 Ok(FastStep::Done) => {
                     if !ms.is_empty() {
-                        Self::populate_missed_shapes(ls, &ms, ctx, direct);
+                        Self::populate_missed_shapes(ls, &ms, ctx);
                     }
                     break;
                 }
@@ -652,7 +637,7 @@ impl Serializer<'_> {
                 }
             };
             if !ms.is_empty() {
-                Self::populate_missed_shapes(ls, &ms, ctx, direct);
+                Self::populate_missed_shapes(ls, &ms, ctx);
                 ms.clear();
             }
             if !st {
@@ -716,14 +701,14 @@ impl Serializer<'_> {
             return self.write_value(v, c, 0, Some(ls));
         };
         let h = c.heap.header(id);
-        let (op, _, opp, _) = self.direct_protos();
+        let (op, opp) = (self.object_proto, self.object_proto_plain);
         if !is_plain_ordinary(&h, op, opp) {
             return self.write_object_with_header(id, &h, c, 0, Some(ls));
         }
         let slot = NameLists::json_layout_slot(h.shape);
         if ls[slot].shape != h.shape {
             ls[slot].shape = h.shape;
-            ls[slot].plan = build_shape_plan(h.shape, c, true);
+            ls[slot].plan = build_shape_plan(h.shape, c);
         }
         if !matches!(&ls[slot].plan, JsonShapePlan::Plain(l) if l.ascii) {
             if matches!(&ls[slot].plan, JsonShapePlan::Fallback) {
@@ -756,7 +741,7 @@ impl Serializer<'_> {
         match step {
             Ok(FastStep::Done) => {
                 if !ms.is_empty() {
-                    Self::populate_missed_shapes(ls, &ms, c, true);
+                    Self::populate_missed_shapes(ls, &ms, c);
                 }
                 self.out.push_ascii_byte(b'}');
                 Ok(true)
@@ -775,7 +760,7 @@ impl Serializer<'_> {
                     None
                 };
                 if !ms.is_empty() {
-                    Self::populate_missed_shapes(ls, &ms, c, true);
+                    Self::populate_missed_shapes(ls, &ms, c);
                 }
                 self.push_stack(id)?;
                 let oh = c.heap.header(oid);
@@ -814,7 +799,7 @@ impl Serializer<'_> {
         d: usize,
         arr: &mut [JsonLayoutEntry; JSON_LAYOUTS],
     ) -> Result<(), FastError> {
-        let (op, _, opp, _) = self.direct_protos();
+        let (op, opp) = (self.object_proto, self.object_proto_plain);
         for (index, &value) in items.iter().enumerate() {
             if index > 0 {
                 self.out.push_ascii_byte(b',');
@@ -838,7 +823,7 @@ impl Serializer<'_> {
             let slot = NameLists::json_layout_slot(h.shape);
             if arr[slot].shape != h.shape {
                 arr[slot].shape = h.shape;
-                arr[slot].plan = build_shape_plan(h.shape, ctx, true);
+                arr[slot].plan = build_shape_plan(h.shape, ctx);
             }
             let route = match &arr[slot].plan {
                 JsonShapePlan::Plain(l) if l.ascii => 0u8,

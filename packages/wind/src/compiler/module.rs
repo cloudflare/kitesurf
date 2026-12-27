@@ -689,11 +689,10 @@ impl<'a> Compiler<'a> {
         } else {
             let presize = (9..=0x0FFF).contains(&key_count);
             let count = if presize { key_count as u16 } else { 0 };
-            let learn = u16::from(key_count <= 2) * crate::heap::NEW_OBJECT_LEARN;
             let flag = if presize {
-                crate::heap::NEW_OBJECT_LEARN
+                crate::compiler::bytecode::NEW_OBJECT_PRESIZE
             } else {
-                learn
+                0
             };
             self.emit_abx(Opcode::NewObject, dst, (class << 13) | flag | count, span);
             entries

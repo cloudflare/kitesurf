@@ -11,11 +11,8 @@ mod buffer_arena;
 pub mod data;
 mod clone;
 mod elements;
-#[cfg(not(feature = "gc_zeal"))]
-mod entry_arrays;
 pub(crate) mod external;
 pub(crate) mod header;
-pub(crate) mod literal_sites;
 mod ordered;
 mod outside;
 mod own_elements;
@@ -24,6 +21,7 @@ mod pages;
 mod parts;
 pub mod promise;
 pub(crate) mod room;
+mod spare_elements;
 mod trace;
 mod trim;
 mod unswept;
@@ -53,7 +51,6 @@ pub use room::{
 pub(crate) use room::try_alloc_zeroed_bytes;
 pub(crate) use trace::{Edges, Trace};
 pub(crate) use trim::{trim_list, trim_map};
-pub(crate) use literal_sites::{NEW_OBJECT_LEARN, NEW_OBJECT_LOW_MASK};
 pub use header::{
     FLAG_CALLABLE, FLAG_CTOR, FLAG_DYNAMIC_CTOR, FLAG_ERROR, FLAG_EXOTIC, FLAG_EXTENSIBLE,
     FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, FLAG_TRACE, ObjHeader, ObjectKind,
@@ -209,7 +206,6 @@ pub struct Heap {
     gc_count: u64,
     gc_threshold: usize,
     pace: pace::Pace,
-    pub(crate) literal_sites: Option<Box<literal_sites::LiteralSites>>,
     pub(crate) unswept: Option<Box<unswept::Unswept>>,
 }
 
@@ -296,7 +292,6 @@ impl Heap {
             gc_count: 0,
             gc_threshold: MIN_GC_THRESHOLD,
             pace: pace::Pace::default(),
-            literal_sites: None,
             unswept: None,
         }
     }

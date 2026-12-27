@@ -417,6 +417,9 @@ impl BinaryConstOp {
 pub(crate) const YIELD_RETURN_PATH: u16 = 1 << 8;
 pub(crate) const WIDE_SLOT_BASE: u16 = 256;
 pub(crate) const DEFINE_FUNCTION_NAME: u16 = 1;
+/// High flag of Opcode::NewObject's operand: the low bits presize the property store.
+pub(crate) const NEW_OBJECT_PRESIZE: u16 = 1 << 12;
+pub(crate) const NEW_OBJECT_LOW_MASK: u16 = 0x0FFF;
 
 /// Cold/extended sub-opcodes dispatched through `Opcode::Ext`.
 #[repr(u16)]

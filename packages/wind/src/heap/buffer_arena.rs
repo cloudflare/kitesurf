@@ -5,10 +5,9 @@
 //! One-based slot arena for `ArrayBufferData` whose free entries hold empty slices.
 //! Hot TypedArray accesses borrow bytes directly without checking an `Option` discriminant.
 
-use super::arena::{ArenaMut, ArenaMutFixed, BufferBytes, UNNOTICED_BYTES};
+use super::arena::{ArenaMeta, ArenaMut, ArenaMutFixed, BufferBytes};
 use super::bits::BitSet;
 use super::data::ArrayBufferData;
-use super::trim::MIN_TRIM_BYTES;
 
 /// Non-`Option` storage for `ArrayBufferData` slots with separate occupancy tracking.
 /// Free, detached, and host slots hold empty slices so hot lookups skip tag checks.
@@ -16,10 +15,7 @@ use super::trim::MIN_TRIM_BYTES;
 pub(crate) struct BufferArena {
     slots: Vec<ArrayBufferData>,
     occupied: BitSet,
-    free: Vec<u32>,
-    bytes: usize,
-    notice_at: usize,
-    needed: usize,
+    meta: ArenaMeta,
 }
 
 impl Clone for BufferArena {
@@ -29,12 +25,10 @@ impl Clone for BufferArena {
         let mut copy = Self {
             slots: self.slots.clone(),
             occupied: self.occupied.clone(),
-            free: self.free.clone(),
-            bytes: 0,
-            notice_at: 0,
-            needed: 0,
+            meta: self.meta.clone_for_snapshot(0),
         };
-        copy.bytes = copy.recompute_bytes() + copy.live_len() * Self::SLOT_BYTES;
+        let total = copy.recompute_bytes() + copy.live_len() * Self::SLOT_BYTES;
+        copy.meta.set_bytes(total);
         copy
     }
 }
@@ -52,10 +46,7 @@ impl BufferArena {
         Self {
             slots: vec![ArrayBufferData::default()],
             occupied: BitSet::with_len(1),
-            free: Vec::new(),
-            bytes: 0,
-            notice_at: 0,
-            needed: 0,
+            meta: ArenaMeta::new(),
         }
     }
 
@@ -66,17 +57,14 @@ impl BufferArena {
         Self {
             slots: Vec::new(),
             occupied: BitSet::default(),
-            free: Vec::new(),
-            bytes: 0,
-            notice_at: 0,
-            needed: 0,
+            meta: ArenaMeta::new(),
         }
     }
 
     #[inline(always)]
     pub fn alloc_raw(&mut self, value: ArrayBufferData) -> u32 {
-        self.bytes += value.buffer_bytes() + Self::SLOT_BYTES;
-        if let Some(raw) = self.free.pop()
+        self.meta.add_bytes(value.buffer_bytes() + Self::SLOT_BYTES);
+        if let Some(raw) = self.meta.take_free()
             && let Some(slot) = self.slots.get_mut(raw as usize)
         {
             *slot = value;
@@ -182,9 +170,9 @@ impl BufferArena {
         if !self.occupied.contains(raw) {
             return None;
         }
-        let Self { slots, bytes, .. } = self;
+        let Self { slots, meta, .. } = self;
         let slot = slots.get_mut(raw as usize)?;
-        Some(ArenaMut::new(slot, bytes))
+        Some(ArenaMut::new(slot, meta.bytes_mut()))
     }
 
     #[inline(always)]
@@ -207,13 +195,12 @@ impl BufferArena {
         let value = core::mem::take(slot);
         self.occupied.remove(raw);
         let bytes = value.buffer_bytes() + Self::SLOT_BYTES;
-        self.bytes = self.bytes.saturating_sub(bytes);
-        self.free.push(raw);
+        self.meta.release_slot(raw, bytes);
         Some(value)
     }
 
     pub(crate) fn begin_collection(&mut self) {
-        self.needed = self.needed.max(self.live_len());
+        self.meta.note_needed(self.live_len());
     }
 
     #[inline]
@@ -223,7 +210,7 @@ impl BufferArena {
         if old_bytes < 128 * 1024 {
             return None;
         }
-        let free_slots = self.free.len() + (cap - self.slots.len());
+        let free_slots = self.meta.free_slots(self.slots.len(), cap);
         if free_slots.saturating_mul(Self::SLOT_BYTES) > 256 * 1024 {
             return None;
         }
@@ -235,58 +222,53 @@ impl BufferArena {
     }
 
     pub(super) fn trim(&mut self, at_once: bool) {
-        let mut needed = core::mem::take(&mut self.needed);
-        if at_once {
-            needed = self.live_len();
-        }
         let capacity = self.slots.capacity();
-        let is_small = capacity * Self::SLOT_BYTES < MIN_TRIM_BYTES;
-        if is_small || (needed + 1) * 4 > capacity {
+        if !self
+            .meta
+            .should_trim(self.slots.len(), capacity, Self::SLOT_BYTES, at_once)
+        {
             return;
         }
         let len = self.occupied.last().map_or(0, |last| last as usize) + 1;
         self.slots.truncate(len);
         self.slots.shrink_to_fit();
         self.occupied.truncate(len);
-        self.free = (1..len as u32)
+        let free: Vec<u32> = (1..len as u32)
             .rev()
             .filter(|&raw| !self.occupied.contains(raw))
             .collect();
+        self.meta.finish_trim_with_free(len, free);
     }
 
     #[cfg(test)]
     pub(crate) fn capacity_bytes(&self) -> usize {
         self.slots.capacity() * Self::SLOT_BYTES
-            + self.free.capacity() * size_of::<u32>()
+            + self.meta.free_capacity() * size_of::<u32>()
             + self.occupied.capacity_bytes()
     }
 
     #[inline]
     pub fn live_len(&self) -> usize {
-        self.slots.len().saturating_sub(1 + self.free.len())
+        self.meta.live_len(self.slots.len())
     }
 
     #[inline(always)]
     pub(crate) fn held_bytes(&self) -> usize {
-        self.bytes
+        self.meta.bytes()
     }
 
     pub fn buffer_bytes(&self) -> usize {
         let slots = self.live_len() * Self::SLOT_BYTES;
-        self.bytes.saturating_sub(slots)
+        self.meta.bytes().saturating_sub(slots)
     }
 
     #[inline(always)]
     pub(crate) fn has_grown(&mut self) -> bool {
-        if self.bytes < self.notice_at {
-            return false;
-        }
-        self.expect_growth();
-        true
+        self.meta.has_grown()
     }
 
     pub(crate) fn expect_growth(&mut self) {
-        self.notice_at = self.bytes + UNNOTICED_BYTES;
+        self.meta.expect_growth();
     }
 
     pub fn recompute_bytes(&self) -> usize {

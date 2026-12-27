@@ -13,7 +13,7 @@ use super::buf::{
     inline_value_ok, is_plain_ordinary, write_i32_to_buf, write_quoted_words_cur, write_scalar_cur,
 };
 use super::stringify::{
-    FastError, Mode, Serializer, control_escape, has_own, is_exotic, is_latin1_key, write_json_key,
+    FastError, Serializer, control_escape, has_own, is_exotic, is_latin1_key, write_json_key,
     write_string, write_utf16_json,
 };
 use super::{Ctx, is_callable};
@@ -104,7 +104,6 @@ impl Serializer<'_> {
             }
             return result;
         }
-        let direct = self.mode.is_direct();
         let slot = NameLists::json_layout_slot(header.shape);
         let mut route = 0u8;
         {
@@ -113,7 +112,7 @@ impl Serializer<'_> {
             };
             if arr[slot].shape != header.shape {
                 arr[slot].shape = header.shape;
-                arr[slot].plan = build_shape_plan(header.shape, ctx, direct);
+                arr[slot].plan = build_shape_plan(header.shape, ctx);
             }
             match &arr[slot].plan {
                 JsonShapePlan::Plain(layout) if layout.ascii && self.gap.is_empty() => {}
@@ -175,7 +174,12 @@ impl Serializer<'_> {
             return false;
         };
         let h = ctx.heap.header(obj_id);
-        let (op, ap, opp, app) = self.direct_protos();
+        let (op, ap, opp, app) = (
+            self.object_proto,
+            self.array_proto,
+            self.object_proto_plain,
+            self.array_proto_plain,
+        );
         if h.kind == ObjectKind::Array && h.shape == ShapeId::DENSE_ARRAY && h.proto == ap && app {
             return true;
         }
@@ -197,7 +201,7 @@ impl Serializer<'_> {
         shape: ShapeId,
         ctx: &Ctx<'_>,
     ) -> Result<ShapeWalk, FastError> {
-        let slots = collect_shape_slots(ctx.heap, shape, self.mode.is_direct())?;
+        let slots = collect_shape_slots(ctx.heap, shape)?;
         for &(atom, _) in &slots {
             if let Some(key) = ctx.atoms.resolve(atom)
                 && array_index(key).is_some()
@@ -255,14 +259,7 @@ impl Serializer<'_> {
                 ctx.heap.cells.get(base..base + words)
             })
             .flatten();
-        let (array_proto, array_proto_plain) = match &self.mode {
-            Mode::Direct {
-                array_proto,
-                array_proto_plain,
-                ..
-            } => (*array_proto, *array_proto_plain),
-            Mode::Raw => (None, false),
-        };
+        let (array_proto, array_proto_plain) = (self.array_proto, self.array_proto_plain);
         for (idx, &(entry_start, entry_end, offset)) in layout.entries[start..].iter().enumerate() {
             let value = match inline_cells {
                 Some(cells) => Value(cells[usize::from(offset >> 1)][usize::from(offset & 1)]),
@@ -274,10 +271,9 @@ impl Serializer<'_> {
             if let Some(obj_id) = value.as_object() {
                 let obj_header = ctx.heap.header(obj_id);
                 if is_callable(&obj_header) {
-                    if self.mode.is_direct()
-                        && (is_exotic(&obj_header)
-                            || has_own(ctx.heap, &obj_header, Atom::TO_JSON)
-                            || !self.is_plain_proto(ctx.heap, obj_header.proto))
+                    if is_exotic(&obj_header)
+                        || has_own(ctx.heap, &obj_header, Atom::TO_JSON)
+                        || !self.is_plain_proto(ctx.heap, obj_header.proto)
                     {
                         return Err(FastError::Fallback);
                     }
@@ -337,9 +333,9 @@ impl Serializer<'_> {
             if let Some(obj_id) = value.as_object() {
                 let oh = ctx.heap.header(obj_id);
                 if is_callable(&oh) {
-                    if self.mode.is_direct() && (is_exotic(&oh)
+                    if is_exotic(&oh)
                         || has_own(ctx.heap, &oh, Atom::TO_JSON)
-                        || !self.is_plain_proto(ctx.heap, oh.proto)) {
+                        || !self.is_plain_proto(ctx.heap, oh.proto) {
                         return Err(FastError::Fallback);
                     }
                     continue;
@@ -379,9 +375,9 @@ impl Serializer<'_> {
             if let Some(obj_id) = value.as_object() {
                 let oh = ctx.heap.header(obj_id);
                 if is_callable(&oh) {
-                    if self.mode.is_direct() && (is_exotic(&oh)
+                    if is_exotic(&oh)
                         || has_own(ctx.heap, &oh, Atom::TO_JSON)
-                        || !self.is_plain_proto(ctx.heap, oh.proto)) {
+                        || !self.is_plain_proto(ctx.heap, oh.proto) {
                         return Err(FastError::Fallback);
                     }
                     continue;
@@ -482,7 +478,6 @@ impl Serializer<'_> {
         header: &ObjHeader,
         ctx: &Ctx<'_>,
     ) -> Result<Vec<(Atom, Value)>, FastError> {
-        let direct = self.mode.is_direct();
         if header.shape == ShapeId::DICT {
             let dict = ctx
                 .heap
@@ -491,7 +486,7 @@ impl Serializer<'_> {
             let Some(dict) = dict else {
                 return Ok(Vec::new());
             };
-            if direct && dict.contains_key(Atom::TO_JSON) {
+            if dict.contains_key(Atom::TO_JSON) {
                 return Err(FastError::Fallback);
             }
             let mut members = Vec::new();
@@ -500,16 +495,13 @@ impl Serializer<'_> {
                     continue;
                 }
                 if entry.flags.is_accessor() {
-                    if direct {
-                        return Err(FastError::Fallback);
-                    }
-                    continue;
+                    return Err(FastError::Fallback);
                 }
                 members.push((entry.atom, entry.value));
             }
             return Ok(members);
         }
-        let slots = collect_shape_slots(ctx.heap, header.shape, direct)?;
+        let slots = collect_shape_slots(ctx.heap, header.shape)?;
         Ok(slots
             .into_iter()
             .map(|(atom, offset)| (atom, read_plain_property_fast(ctx.heap, id, header, offset)))
@@ -527,10 +519,9 @@ impl Serializer<'_> {
         if !is_callable(&header) {
             return Ok(false);
         }
-        if self.mode.is_direct()
-            && (is_exotic(&header)
-                || has_own(ctx.heap, &header, Atom::TO_JSON)
-                || !self.is_plain_proto(ctx.heap, header.proto))
+        if is_exotic(&header)
+            || has_own(ctx.heap, &header, Atom::TO_JSON)
+            || !self.is_plain_proto(ctx.heap, header.proto)
         {
             return Err(FastError::Fallback);
         }
@@ -541,7 +532,6 @@ impl Serializer<'_> {
 fn collect_shape_slots(
     heap: &Heap,
     shape: ShapeId,
-    direct: bool,
 ) -> Result<SmallVec<[(Atom, u16); 8]>, FastError> {
     let mut slots: SmallVec<[(Atom, u16); 8]> = SmallVec::new();
     let mut cursor = shape;
@@ -551,17 +541,14 @@ fn collect_shape_slots(
         let atom = data.last_atom();
         let slot = data.last_slot();
         cursor = data.parent().unwrap_or(ShapeId::EMPTY);
-        if direct && atom == Atom::TO_JSON {
+        if atom == Atom::TO_JSON {
             return Err(FastError::Fallback);
         }
         if atom.is_symbol() || !slot.flags.contains(PropertyFlags::ENUMERABLE) {
             continue;
         }
         if slot.flags.is_accessor() {
-            if direct {
-                return Err(FastError::Fallback);
-            }
-            continue;
+            return Err(FastError::Fallback);
         }
         slots.push((atom, slot.offset));
     }
@@ -569,8 +556,8 @@ fn collect_shape_slots(
     Ok(slots)
 }
 
-pub(super) fn build_shape_plan(shape: ShapeId, ctx: &Ctx<'_>, direct: bool) -> JsonShapePlan {
-    let Ok(slots) = collect_shape_slots(ctx.heap, shape, direct) else {
+pub(super) fn build_shape_plan(shape: ShapeId, ctx: &Ctx<'_>) -> JsonShapePlan {
+    let Ok(slots) = collect_shape_slots(ctx.heap, shape) else {
         return JsonShapePlan::Fallback;
     };
     let mut bytes: Vec<u8> = Vec::new();

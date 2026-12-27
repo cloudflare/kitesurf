@@ -224,8 +224,8 @@ pub(crate) fn sign_extend_24(value: u32) -> i64 {
 #[inline(never)]
 pub(crate) fn new_object(vm: &mut Vm, bx: u16) -> Value {
     let class = SlabClass::from_u8((bx >> 13) as u8).unwrap_or(SlabClass::Class0);
-    let low = bx & crate::heap::NEW_OBJECT_LOW_MASK;
-    let presized = bx & crate::heap::NEW_OBJECT_LEARN != 0;
+    let low = bx & crate::compiler::bytecode::NEW_OBJECT_LOW_MASK;
+    let presized = bx & crate::compiler::bytecode::NEW_OBJECT_PRESIZE != 0;
     let shape = if presized {
         ShapeId::EMPTY
     } else {
