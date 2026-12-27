@@ -333,6 +333,9 @@ pub struct WaveDoc {
     /// Elements with a filter that carries a change of what is under or in them to pixels around
     /// it, and how far.
     filter_reaches: FxHashMap<NodeId, f64>,
+    /// Nodes that own an entry in one of the node-keyed resource tables. Detaching a subtree
+    /// checks this set instead of probing every table for every node.
+    resource_nodes: FxHashSet<NodeId>,
     seen_scroll: ScrollState,
     /// Counts the restyles that cut or move something without a layout, as a new `clip-path` does.
     /// Together with the layouts and the scroll offsets they tell whether a rect can be another.
@@ -584,6 +587,7 @@ impl WaveDoc {
             repainted_nodes: Vec::new(),
             moved_ink: DamageArea::Nothing,
             filter_reaches: FxHashMap::default(),
+            resource_nodes: FxHashSet::default(),
             seen_scroll: ScrollState::default(),
             moves_without_layout: 0,
             field_to_reveal: None,
@@ -1145,6 +1149,7 @@ impl WaveDoc {
                 let reach = filter_reach(new_all);
                 if reach > 0.0 {
                     self.filter_reaches.insert(id, reach);
+                    self.resource_nodes.insert(id);
                 } else if !self.filter_reaches.is_empty() {
                     self.filter_reaches.remove(&id);
                 }
@@ -1549,6 +1554,7 @@ impl WaveDoc {
                 rgba: Arc::new(rgba),
             },
         );
+        self.resource_nodes.insert(node);
     }
 
     /// Store an iframe bitmap keyed by its DOM node.
@@ -1569,6 +1575,7 @@ impl WaveDoc {
                 rgba: Arc::new(rgba),
             },
         );
+        self.resource_nodes.insert(node);
     }
 
     /// Drop a cached iframe bitmap.
@@ -1595,6 +1602,7 @@ impl WaveDoc {
             self.dom.set_linked_stylesheet_url(node, &resolved);
             self.pending_link_stylesheets
                 .insert(node, (resolved.clone(), critical));
+            self.resource_nodes.insert(node);
             if critical {
                 self.pending_critical_resources += 1;
             }
@@ -1750,6 +1758,7 @@ impl WaveDoc {
             self.image_densities.remove(&node);
         } else {
             self.image_densities.insert(node, density);
+            self.resource_nodes.insert(node);
         }
         if let Some((url, cached)) = self.image_cache.get_key_value(&*resolved) {
             self.deferred_lazy_images.remove(&node);
@@ -1762,6 +1771,7 @@ impl WaveDoc {
             && !self.is_lazy_image_near_viewport(node)
         {
             self.deferred_lazy_images.insert(node);
+            self.resource_nodes.insert(node);
             if self.image_node_urls.contains_key(&node) || self.images.contains_key(&node) {
                 self.clear_image_for_node(node);
             }
@@ -1778,6 +1788,7 @@ impl WaveDoc {
             .entry(resolved.clone())
             .or_default()
             .insert(node);
+        self.resource_nodes.insert(node);
         self.set_image_placeholder(node, url);
         if !pending_exists {
             self.fetch_resource(resolved, "Image", Some(node), None);
@@ -2628,6 +2639,7 @@ impl WaveDoc {
             let index = self.dom.author_stylesheets().count().saturating_sub(1);
             self.loaded_stylesheets.insert(node, index);
             self.loaded_stylesheet_media.insert(node, media);
+            self.resource_nodes.insert(node);
         } else {
             self.dom.add_author_stylesheet(css);
         }
@@ -3084,182 +3096,58 @@ impl WaveDoc {
 
     fn cleanup_detached_resources(&mut self, root: NodeId, include_root: bool) {
         self.note_svg_change(root);
-        let total = self.pending_link_stylesheets.len()
-            + self.loaded_stylesheets.len()
-            + self.loaded_stylesheet_media.len()
-            + self.images.len()
-            + self.deferred_lazy_images.len()
-            + self.image_node_urls.len()
-            + self.image_densities.len()
-            + self.canvas_images.len()
-            + self.filter_reaches.len()
-            + self.iframe_images.len()
-            + self.svgs.len()
-            + self.svg_measurements.len()
-            + self.svg_images.len();
-        if total == 0 {
-            return;
+        let targets: Vec<NodeId> = self
+            .resource_nodes
+            .iter()
+            .copied()
+            .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
+            .collect();
+        for node in targets {
+            self.resource_nodes.remove(&node);
+            self.detach_resource_node(node);
         }
-        if total <= 32 {
-            let pending_links: Vec<NodeId> = self
-                .pending_link_stylesheets
-                .keys()
-                .copied()
-                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
-                .collect();
-            for node in pending_links {
-                self.take_pending_link(node);
-            }
-            let loaded_links: Vec<NodeId> = self
-                .loaded_stylesheets
-                .keys()
-                .copied()
-                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
-                .collect();
-            for node in loaded_links {
-                self.clear_loaded_link(node);
-            }
-            let loaded_media: Vec<NodeId> = self
-                .loaded_stylesheet_media
-                .keys()
-                .copied()
-                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
-                .collect();
-            for node in loaded_media {
-                self.clear_loaded_link(node);
-            }
-            let images: Vec<NodeId> = self
-                .images
-                .keys()
-                .copied()
-                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
-                .collect();
-            for node in images {
-                self.images.remove(&node);
-            }
-            let image_nodes: Vec<NodeId> = self
-                .image_node_urls
-                .keys()
-                .copied()
-                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
-                .collect();
-            for node in image_nodes {
-                self.remove_pending_image_node(node);
-                self.image_node_urls.remove(&node);
-                self.image_densities.remove(&node);
-            }
-            let deferred_lazy: Vec<NodeId> = self
-                .deferred_lazy_images
-                .iter()
-                .copied()
-                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
-                .collect();
-            for node in deferred_lazy {
-                self.deferred_lazy_images.remove(&node);
-            }
-            let densities: Vec<NodeId> = self
-                .image_densities
-                .keys()
-                .copied()
-                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
-                .collect();
-            for node in densities {
-                self.image_densities.remove(&node);
-            }
-            let canvases: Vec<NodeId> = self
-                .canvas_images
-                .keys()
-                .copied()
-                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
-                .collect();
-            for node in canvases {
-                self.canvas_images.remove(&node);
-            }
-            let filters: Vec<NodeId> = self
-                .filter_reaches
-                .keys()
-                .copied()
-                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
-                .collect();
-            for node in filters {
-                self.filter_reaches.remove(&node);
-            }
-            let iframes: Vec<NodeId> = self
-                .iframe_images
-                .keys()
-                .copied()
-                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
-                .collect();
-            for node in iframes {
-                self.iframe_images.remove(&node);
-            }
-            let svgs: Vec<NodeId> = self
-                .svgs
-                .keys()
-                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
-                .collect();
-            for node in svgs {
-                self.svgs.leave(node);
-            }
-            let measured: Vec<NodeId> = self
-                .svg_measurements
-                .keys()
-                .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
-                .collect();
-            for node in measured {
-                self.svg_measurements.drop_svg(node);
-            }
-            if !self.svg_images.is_empty() {
-                let dom = &self.dom;
-                for image in self.svg_images.values_mut() {
-                    image
-                        .refs
-                        .retain(|(r, _)| !dom.is_descendant_of(*r, root, include_root));
-                }
-            }
-            return;
+        let svgs: Vec<NodeId> = self
+            .svgs
+            .keys()
+            .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
+            .collect();
+        for node in svgs {
+            self.svgs.leave(node);
         }
-        let mut stack = Vec::new();
-        if include_root {
-            stack.push(root);
+        let measured: Vec<NodeId> = self
+            .svg_measurements
+            .keys()
+            .filter(|&node| self.dom.is_descendant_of(node, root, include_root))
+            .collect();
+        for node in measured {
+            self.svg_measurements.drop_svg(node);
         }
-        let mut child = self.dom.links(root).and_then(|links| links.first_child());
-        while let Some(id) = child {
-            stack.push(id);
-            child = self.dom.links(id).and_then(|links| links.next_sibling);
-        }
-        let track_svg = !self.svg_images.is_empty();
-        let mut detached = FxHashSet::default();
-        while let Some(id) = stack.pop() {
-            if track_svg {
-                detached.insert(id);
-            }
-            let mut child = self.dom.links(id).and_then(|links| links.first_child());
-            while let Some(child_id) = child {
-                child = self
-                    .dom
-                    .links(child_id)
-                    .and_then(|links| links.next_sibling);
-                stack.push(child_id);
-            }
-            self.take_pending_link(id);
-            self.clear_loaded_link(id);
-            self.deferred_lazy_images.remove(&id);
-            self.remove_pending_image_node(id);
-            self.images.remove(&id);
-            self.image_node_urls.remove(&id);
-            self.image_densities.remove(&id);
-            self.canvas_images.remove(&id);
-            self.filter_reaches.remove(&id);
-            self.iframe_images.remove(&id);
-            self.svgs.leave(id);
-            self.svg_measurements.drop_svg(id);
-        }
-        if track_svg {
+        if !self.svg_images.is_empty() {
+            let dom = &self.dom;
             for image in self.svg_images.values_mut() {
-                image.refs.retain(|(r, _)| !detached.contains(r));
+                image
+                    .refs
+                    .retain(|(r, _)| !dom.is_descendant_of(*r, root, include_root));
             }
         }
+    }
+
+    /// Drop every node-keyed resource entry of `node`, which left the document tree.
+    fn detach_resource_node(&mut self, node: NodeId) {
+        self.take_pending_link(node);
+        if self.loaded_stylesheets.contains_key(&node)
+            || self.loaded_stylesheet_media.contains_key(&node)
+        {
+            self.clear_loaded_link(node);
+        }
+        self.deferred_lazy_images.remove(&node);
+        self.remove_pending_image_node(node);
+        self.images.remove(&node);
+        self.image_node_urls.remove(&node);
+        self.image_densities.remove(&node);
+        self.canvas_images.remove(&node);
+        self.filter_reaches.remove(&node);
+        self.iframe_images.remove(&node);
     }
 
     /// Scan link, image, SVG, and text nodes in a subtree that just entered the document.
@@ -3429,6 +3317,7 @@ impl WaveDoc {
             return false;
         }
         self.loaded_stylesheet_media.insert(node, media);
+        self.resource_nodes.insert(node);
         true
     }
 
@@ -3628,6 +3517,7 @@ impl WaveDoc {
         resource_key: u64,
     ) {
         self.image_node_urls.insert(node, url.clone());
+        self.resource_nodes.insert(node);
         let density = self.image_density(node);
         let (natural_w, natural_h) = match &data {
             CoreImageData::Raster { width, height, .. } => (*width as f32, *height as f32),

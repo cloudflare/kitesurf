@@ -6,12 +6,14 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::hash::Hasher;
 
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
+use smallvec::SmallVec;
 use wasm_bindgen::prelude::*;
 use wave_dom::{Document, NodeKind};
 
@@ -538,16 +540,62 @@ impl AxNode {
         }
     }
 
-    fn ax_id(self, external: u32) -> String {
-        match self {
-            Self::Dom(_) => external.to_string(),
-            Self::InputLabel(_) => format!("input-label-{external}"),
-        }
-    }
-
     fn key(self) -> u64 {
         let tag = u64::from(matches!(self, Self::InputLabel(_)));
         (u64::from(self.owner().raw()) << 1) | tag
+    }
+}
+
+/// Whether `ax_id` is the root node id for `frame_id`, without building the string.
+fn is_root_ax_id(ax_id: &str, frame_id: &str) -> bool {
+    ax_id.strip_prefix("root-") == Some(frame_id)
+}
+
+/// Reads a node id only when written without sign or leading zero, as Chrome writes it.
+fn canonical_u32(value: &str) -> Option<u32> {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || (bytes.len() > 1 && bytes[0] == b'0') {
+        return None;
+    }
+    if !bytes.iter().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse::<u32>().ok()
+}
+
+/// Pushes `value`'s decimal digits onto `out` from a stack buffer.
+fn push_u32_digits(out: &mut dyn JsonSink, value: u32) {
+    let mut buffer = [0u8; 10];
+    let mut start = buffer.len();
+    let mut rest = value;
+    loop {
+        start -= 1;
+        buffer[start] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    if let Ok(digits) = std::str::from_utf8(&buffer[start..]) {
+        out.push_str(digits);
+    }
+}
+
+/// Writes a JSON string of `value`'s decimal digits, as `nodeId` and `parentId` want.
+fn write_u32_string(out: &mut dyn JsonSink, value: u32) {
+    out.push_str("\"");
+    push_u32_digits(out, value);
+    out.push_str("\"");
+}
+
+/// Writes the JSON string id of an accessibility node: a node id or a labelled one.
+fn write_ax_id(out: &mut dyn JsonSink, node: AxNode, external: u32) {
+    if matches!(node, AxNode::InputLabel(_)) {
+        out.push_str("\"input-label-");
+        push_u32_digits(out, external);
+        out.push_str("\"");
+    } else {
+        write_u32_string(out, external);
     }
 }
 
@@ -561,7 +609,7 @@ struct BuildFrame {
 
 struct ElementStatus<'a> {
     /// The element's tag name, not its accessible name.
-    tag_name: String,
+    tag_name: Cow<'a, str>,
     explicit: &'a str,
     role: &'a str,
     reason: Option<&'static str>,
@@ -571,15 +619,15 @@ struct ElementStatus<'a> {
 
 #[derive(Default)]
 struct AxIndex {
-    id_to_node: HashMap<String, NodeId>,
-    label_for: HashMap<String, NodeId>,
-    display_none: HashSet<u32>,
-    invisible: HashSet<u32>,
-    values: HashMap<u32, FormValue>,
-    checked: HashMap<u32, bool>,
-    selected: HashMap<u32, bool>,
-    focus_path: HashSet<u32>,
-    clickable: HashSet<u32>,
+    id_to_node: FxHashMap<String, NodeId>,
+    label_for: FxHashMap<String, NodeId>,
+    display_none: FxHashSet<u32>,
+    invisible: FxHashSet<u32>,
+    values: FxHashMap<u32, FormValue>,
+    checked: FxHashMap<u32, bool>,
+    selected: FxHashMap<u32, bool>,
+    focus_path: FxHashSet<u32>,
+    clickable: FxHashSet<u32>,
     base_url: String,
     root_ax: Option<NodeId>,
 }
@@ -594,29 +642,50 @@ struct Context<'a> {
     discarded_aria_hidden: &'a RefCell<HashSet<u32>>,
 }
 
-fn tag(doc: &Document, id: NodeId) -> String {
+fn tag(doc: &Document, id: NodeId) -> Cow<'_, str> {
     match doc.links(id).map(|links| links.kind) {
-        Some(NodeKind::Element) => doc
-            .element(id)
-            .map_or_else(String::new, |data| data.local_name.to_lowercase()),
-        Some(NodeKind::Document) => "#document".into(),
-        Some(NodeKind::ShadowRoot) => "#document-fragment".into(),
-        Some(NodeKind::Text) => "#text".into(),
-        Some(NodeKind::Comment) => "#comment".into(),
-        Some(NodeKind::DocumentType) => "#document-type".into(),
-        Some(NodeKind::ProcessingInstruction) => "#processing-instruction".into(),
-        None => String::new(),
+        Some(NodeKind::Element) => doc.element(id).map_or(Cow::Borrowed(""), |data| {
+            let name = &*data.local_name;
+            if !name.is_ascii() {
+                return Cow::Owned(name.to_lowercase());
+            }
+            if name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                Cow::Owned(name.to_ascii_lowercase())
+            } else {
+                Cow::Borrowed(name)
+            }
+        }),
+        Some(NodeKind::Document) => Cow::Borrowed("#document"),
+        Some(NodeKind::ShadowRoot) => Cow::Borrowed("#document-fragment"),
+        Some(NodeKind::Text) => Cow::Borrowed("#text"),
+        Some(NodeKind::Comment) => Cow::Borrowed("#comment"),
+        Some(NodeKind::DocumentType) => Cow::Borrowed("#document-type"),
+        Some(NodeKind::ProcessingInstruction) => Cow::Borrowed("#processing-instruction"),
+        None => Cow::Borrowed(""),
+    }
+}
+
+/// Whether `name` is `wanted`, an ASCII lowercase HTML name, without allocating.
+fn name_is(name: &str, wanted: &str) -> bool {
+    if name.is_ascii() {
+        name.eq_ignore_ascii_case(wanted)
+    } else {
+        name.to_lowercase() == wanted
     }
 }
 
 /// Whether id is an element whose lowercase tag name is wanted.
 fn tag_is(doc: &Document, id: NodeId, wanted: &str) -> bool {
-    let Some(element) = doc.element(id) else {
+    doc.element(id)
+        .is_some_and(|element| name_is(&element.local_name, wanted))
+}
+
+/// Whether `prefix:local` is `wanted`, a lowercase qualified name, without allocating.
+fn prefixed_name_is(prefix: &str, local: &str, wanted: &str) -> bool {
+    let Some((wanted_prefix, wanted_local)) = wanted.rsplit_once(':') else {
         return false;
     };
-    let name = &*element.local_name;
-    name.is_ascii() && name.eq_ignore_ascii_case(wanted)
-        || !name.is_ascii() && name.to_lowercase() == wanted
+    name_is(prefix, wanted_prefix) && name_is(local, wanted_local)
 }
 
 fn attr<'a>(doc: &'a Document, id: NodeId, wanted: &str) -> Option<&'a str> {
@@ -625,9 +694,8 @@ fn attr<'a>(doc: &'a Document, id: NodeId, wanted: &str) -> Option<&'a str> {
     for (index, attribute) in attrs.iter().enumerate().rev() {
         let local = &*attribute.local;
         let matches = match doc.attr_prefix(id, index) {
-            Some(prefix) => format!("{prefix}:{local}").to_lowercase() == wanted,
-            None if local.is_ascii() => local.eq_ignore_ascii_case(wanted),
-            None => local.to_lowercase() == wanted,
+            Some(prefix) => prefixed_name_is(&**prefix, local, wanted),
+            None => name_is(local, wanted),
         };
         if matches {
             return Some(doc.strings().get(attribute.value));
@@ -636,17 +704,25 @@ fn attr<'a>(doc: &'a Document, id: NodeId, wanted: &str) -> Option<&'a str> {
     None
 }
 
-fn is_skipped_tag(tag: &str) -> bool {
-    matches!(
-        tag,
-        "script" | "style" | "noscript" | "template" | "meta" | "link" | "base" | "head" | "title"
-    )
+fn is_skipped_name(name: &str) -> bool {
+    [
+        "script", "style", "noscript", "template", "meta", "link", "base", "head", "title",
+    ]
+    .iter()
+    .any(|wanted| name_is(name, wanted))
+}
+
+/// Whether the text has a character that collapsed text keeps.
+fn has_visible_text(text: &str) -> bool {
+    text.chars().any(|ch| !js_ws(ch))
 }
 
 fn is_buildable(doc: &Document, id: NodeId) -> bool {
     match doc.links(id).map(|links| links.kind) {
-        Some(NodeKind::Text) => doc.text(id).is_some_and(|text| !collapse(text).is_empty()),
-        Some(NodeKind::Element) => !is_skipped_tag(&tag(doc, id)),
+        Some(NodeKind::Text) => doc.text(id).is_some_and(has_visible_text),
+        Some(NodeKind::Element) => doc
+            .element(id)
+            .is_some_and(|element| !is_skipped_name(&element.local_name)),
         _ => false,
     }
 }
@@ -656,12 +732,12 @@ impl AxIndex {
     fn new(
         doc: &Document,
         req: &Request,
-        display_none: HashSet<u32>,
-        invisible: HashSet<u32>,
+        display_none: FxHashSet<u32>,
+        invisible: FxHashSet<u32>,
     ) -> Self {
         let mut index = Self {
-            id_to_node: HashMap::new(),
-            label_for: HashMap::new(),
+            id_to_node: FxHashMap::default(),
+            label_for: FxHashMap::default(),
             display_none,
             invisible,
             values: req
@@ -1533,25 +1609,28 @@ mod tests {
 }
 
 #[derive(Clone)]
-enum Scalar {
-    String(String),
-    Utf16(Vec<u16>),
+enum Scalar<'a> {
+    String(Cow<'a, str>),
+    Utf16(Cow<'a, [u16]>),
     Number(f64),
     Bool(bool),
 }
 
-struct Value {
+struct Value<'a> {
     kind: &'static str,
-    value: Scalar,
+    value: Scalar<'a>,
 }
 
-struct Property {
+struct Property<'a> {
     name: &'static str,
-    value: Value,
+    value: Value<'a>,
 }
 
-impl Property {
-    fn new(name: &'static str, value: Value) -> Self {
+/// The properties of one node; a node with more than eight spills to the heap.
+type PropertyList<'a> = SmallVec<[Property<'a>; 8]>;
+
+impl<'a> Property<'a> {
+    fn new(name: &'static str, value: Value<'a>) -> Self {
         Self { name, value }
     }
 }
@@ -1559,7 +1638,7 @@ impl Property {
 /// Chrome sends one entry per property name, and each site above pushes the winner last: the
 /// native state after `aria-*` for checked, disabled, required and readonly, `aria-level` after
 /// the tag's own level, and the ARIA value where Core-AAM keeps it (valuemin, valuemax, selected).
-fn keep_last_of_each(properties: &mut Vec<Property>) {
+fn keep_last_of_each(properties: &mut PropertyList<'_>) {
     let mut index = 0;
     while index < properties.len() {
         let name = properties[index].name;
@@ -1574,38 +1653,38 @@ fn keep_last_of_each(properties: &mut Vec<Property>) {
     }
 }
 
-fn string_value(kind: &'static str, value: impl Into<String>) -> Value {
+fn string_value<'a>(kind: &'static str, value: Cow<'a, str>) -> Value<'a> {
     Value {
         kind,
-        value: Scalar::String(value.into()),
+        value: Scalar::String(value),
     }
 }
 
-fn form_string_value(kind: &'static str, value: &FormValue) -> Value {
+fn form_string_value<'a>(kind: &'static str, value: &'a FormValue) -> Value<'a> {
     Value {
         kind,
         value: match value {
-            FormValue::String(value) => Scalar::String(value.clone()),
-            FormValue::Utf16(value) => Scalar::Utf16(value.clone()),
+            FormValue::String(value) => Scalar::String(Cow::Borrowed(value)),
+            FormValue::Utf16(value) => Scalar::Utf16(Cow::Borrowed(value)),
         },
     }
 }
 
-fn number_value(kind: &'static str, value: f64) -> Value {
+fn number_value<'a>(kind: &'static str, value: f64) -> Value<'a> {
     Value {
         kind,
         value: Scalar::Number(value),
     }
 }
 
-fn bool_value(kind: &'static str, value: bool) -> Value {
+fn bool_value<'a>(kind: &'static str, value: bool) -> Value<'a> {
     Value {
         kind,
         value: Scalar::Bool(value),
     }
 }
 
-fn write_value(out: &mut dyn JsonSink, value: &Value) {
+fn write_value(out: &mut dyn JsonSink, value: &Value<'_>) {
     out.push_str("{\"type\":");
     write_string(out, value.kind);
     out.push_str(",\"value\":");
@@ -1618,7 +1697,7 @@ fn write_value(out: &mut dyn JsonSink, value: &Value) {
     out.push_str("}");
 }
 
-fn write_property(out: &mut dyn JsonSink, property: &Property) {
+fn write_property(out: &mut dyn JsonSink, property: &Property<'_>) {
     out.push_str("{\"name\":");
     write_string(out, property.name);
     out.push_str(",\"value\":");
@@ -1764,7 +1843,7 @@ fn focusable(doc: &Document, id: NodeId, name: &str) -> bool {
     }
 }
 
-impl Context<'_> {
+impl<'a> Context<'a> {
     fn text_from_subtree(&self, node: NodeId, exclude: Option<NodeId>) -> String {
         let doc = self.doc;
         let mut parts = Vec::new();
@@ -1785,8 +1864,11 @@ impl Context<'_> {
                     }
                 }
                 NodeKind::Element => {
-                    let name = tag(doc, id);
-                    if is_skipped_tag(&name) || attr(doc, id, "aria-hidden") == Some("true") {
+                    let Some(element) = doc.element(id) else {
+                        continue;
+                    };
+                    let name = &*element.local_name;
+                    if is_skipped_name(name) || attr(doc, id, "aria-hidden") == Some("true") {
                         continue;
                     }
                     if let Some(label) = attr(doc, id, "aria-label")
@@ -1796,7 +1878,7 @@ impl Context<'_> {
                         parts.push(label);
                         continue;
                     }
-                    if name == "img" {
+                    if name_is(name, "img") {
                         if let Some(alt) = attr(doc, id, "alt").filter(|v| !v.is_empty()) {
                             parts.push(alt);
                         }
@@ -2092,7 +2174,7 @@ impl Context<'_> {
             .unwrap_or_else(|| self.text_from_subtree(option, None))
     }
 
-    fn value(&self, node: NodeId, name: &str) -> Option<Value> {
+    fn value(&self, node: NodeId, name: &str) -> Option<Value<'a>> {
         let live = self.index.values.get(&self.id(node));
         if name == "input" {
             if matches!(input_type(self.doc, node).as_str(), "range" | "number") {
@@ -2105,16 +2187,17 @@ impl Context<'_> {
             } else if let Some(value) = live {
                 return Some(form_string_value("string", value));
             } else if let Some(value) = attr(self.doc, node, "value") {
-                return Some(string_value("string", value));
+                return Some(string_value("string", Cow::Borrowed(value)));
             }
         }
         if name == "select" && attr(self.doc, node, "multiple").is_none() {
             if let Some(label) = self.selected_option(node) {
-                return Some(string_value("string", label));
+                return Some(string_value("string", Cow::Owned(label)));
             }
         }
         if attr(self.doc, node, "contenteditable").is_some_and(|v| v.to_lowercase() != "false") {
-            return Some(string_value("string", self.text_from_subtree(node, None)));
+            let text = self.text_from_subtree(node, None);
+            return Some(string_value("string", Cow::Owned(text)));
         }
         if name == "textarea" {
             if let Some(value) = live {
@@ -2122,7 +2205,7 @@ impl Context<'_> {
             }
             let text = self.text_from_subtree(node, None);
             if !text.is_empty() {
-                return Some(string_value("string", text));
+                return Some(string_value("string", Cow::Owned(text)));
             }
         }
         if let Some(value) = attr(self.doc, node, "aria-valuenow")
@@ -2133,7 +2216,7 @@ impl Context<'_> {
         }
         attr(self.doc, node, "aria-valuetext")
             .filter(|v| !v.is_empty())
-            .map(|v| string_value("string", v))
+            .map(|v| string_value("string", Cow::Borrowed(v)))
     }
 
     fn properties(
@@ -2142,8 +2225,8 @@ impl Context<'_> {
         name: &str,
         role: &str,
         inherited: Inherited,
-    ) -> Vec<Property> {
-        let mut properties = Vec::new();
+    ) -> PropertyList<'a> {
+        let mut properties = PropertyList::new();
         self.identity_properties(&mut properties, node, name, role, inherited);
         self.state_properties(&mut properties, node, name, inherited);
         self.value_properties(&mut properties, node, name);
@@ -2154,7 +2237,7 @@ impl Context<'_> {
     /// What the element is: heading level, URL, focusability and access key.
     fn identity_properties(
         &self,
-        out: &mut Vec<Property>,
+        out: &mut PropertyList<'a>,
         node: NodeId,
         name: &str,
         role: &str,
@@ -2188,9 +2271,9 @@ impl Context<'_> {
         if let Some(raw) = url_attribute.and_then(|attribute| attr(self.doc, node, attribute)) {
             let resolved = abs_url(raw, &self.index.base_url);
             let url = if resolved.is_empty() {
-                raw.to_string()
+                Cow::Borrowed(raw)
             } else {
-                resolved
+                Cow::Owned(resolved)
             };
             out.push(Property::new("url", string_value("string", url)));
         }
@@ -2217,7 +2300,7 @@ impl Context<'_> {
             if attr(self.doc, node, "aria-keyshortcuts").is_none_or(str::is_empty) {
                 out.push(Property::new(
                     "keyshortcuts",
-                    string_value("string", format!("Ctrl+Alt+{key}")),
+                    string_value("string", Cow::Owned(format!("Ctrl+Alt+{key}"))),
                 ));
             }
         }
@@ -2226,7 +2309,7 @@ impl Context<'_> {
     /// ARIA and HTML state flags, in the order the protocol serializes them.
     fn state_properties(
         &self,
-        out: &mut Vec<Property>,
+        out: &mut PropertyList<'a>,
         node: NodeId,
         name: &str,
         inherited: Inherited,
@@ -2251,7 +2334,10 @@ impl Context<'_> {
         }
         for (property, aria) in [("checked", "aria-checked"), ("pressed", "aria-pressed")] {
             if let Some(value @ ("true" | "false" | "mixed")) = attr(self.doc, node, aria) {
-                out.push(Property::new(property, string_value("tristate", value)));
+                out.push(Property::new(
+                    property,
+                    string_value("tristate", Cow::Borrowed(value)),
+                ));
             }
         }
 
@@ -2279,7 +2365,10 @@ impl Context<'_> {
             let checked = checked.unwrap_or_else(|| attr(self.doc, node, "checked").is_some());
             out.push(Property::new(
                 "checked",
-                string_value("tristate", if checked { "true" } else { "false" }),
+                string_value(
+                    "tristate",
+                    Cow::Borrowed(if checked { "true" } else { "false" }),
+                ),
             ));
         }
         if name == "option"
@@ -2296,13 +2385,16 @@ impl Context<'_> {
         {
             out.push(Property::new(
                 "hasPopup",
-                string_value("token", if value == "true" { "menu" } else { value }),
+                string_value(
+                    "token",
+                    Cow::Borrowed(if value == "true" { "menu" } else { value }),
+                ),
             ));
         }
     }
 
     /// ARIA value and position attributes, then a range input's own bounds.
-    fn value_properties(&self, out: &mut Vec<Property>, node: NodeId, name: &str) {
+    fn value_properties(&self, out: &mut PropertyList<'a>, node: NodeId, name: &str) {
         for (property, aria) in [
             ("keyshortcuts", "aria-keyshortcuts"),
             ("roledescription", "aria-roledescription"),
@@ -2314,7 +2406,10 @@ impl Context<'_> {
             ("valuetext", "aria-valuetext"),
         ] {
             if let Some(value) = attr(self.doc, node, aria).filter(|value| !value.is_empty()) {
-                out.push(Property::new(property, string_value("string", value)));
+                out.push(Property::new(
+                    property,
+                    string_value("string", Cow::Borrowed(value)),
+                ));
             }
         }
 
@@ -2412,8 +2507,9 @@ fn inline_display_none(style: Option<&str>) -> bool {
 
 /// A caption, a header cell, or a cell carrying header attributes marks a data table.
 fn marks_data_table(doc: &Document, id: NodeId, name: &str) -> bool {
-    matches!(name, "caption" | "th")
-        || (name == "td"
+    name_is(name, "caption")
+        || name_is(name, "th")
+        || (name_is(name, "td")
             && ["scope", "headers", "abbr"]
                 .iter()
                 .any(|attribute| attr(doc, id, attribute).is_some()))
@@ -2454,9 +2550,9 @@ impl<'a> Context<'a> {
             explicit
         };
 
-        let layout_table = name == "table" && explicit.is_empty() && self.is_layout_table(node);
+        let layout_table = &*name == "table" && explicit.is_empty() && self.is_layout_table(node);
         let table_part = matches!(
-            name.as_str(),
+            &*name,
             "tr" | "td" | "th" | "thead" | "tbody" | "tfoot" | "caption" | "colgroup" | "col"
         );
         let demoted = layout_table || (inherited.layout_table && table_part && explicit.is_empty());
@@ -2471,7 +2567,7 @@ impl<'a> Context<'a> {
             })
         } else if matches!(role, "presentation" | "none") || demoted {
             Some("presentationalRole")
-        } else if name == "html" {
+        } else if &*name == "html" {
             Some("uninteresting")
         } else {
             None
@@ -2481,16 +2577,16 @@ impl<'a> Context<'a> {
         next.aria_hidden = aria_hidden;
         next.hidden = subtree_hidden;
         next.text_hidden = hidden;
-        if name == "table" {
+        if &*name == "table" {
             next.layout_table = layout_table;
         }
-        next.list_depth += usize::from(name == "ul" || name == "ol");
+        next.list_depth += usize::from(&*name == "ul" || &*name == "ol");
         let self_disabled = attr(doc, node, "disabled").is_some();
-        next.disabled_fieldsets += u32::from(name == "fieldset" && self_disabled);
-        if name == "legend" && self.escapes_disabled_fieldset(node) {
+        next.disabled_fieldsets += u32::from(&*name == "fieldset" && self_disabled);
+        if &*name == "legend" && self.escapes_disabled_fieldset(node) {
             next.disabled_fieldsets = next.disabled_fieldsets.saturating_sub(1);
         }
-        next.disabled_choice |= matches!(name.as_str(), "select" | "optgroup") && self_disabled;
+        next.disabled_choice |= matches!(&*name, "select" | "optgroup") && self_disabled;
         match attr(doc, node, "aria-disabled") {
             Some("true") => next.aria_disabled = true,
             Some("false") => next.aria_disabled = false,
@@ -2556,11 +2652,14 @@ impl<'a> Context<'a> {
                 if links.kind != NodeKind::Element {
                     continue;
                 }
-                let name = tag(self.doc, child);
-                if marks_data_table(self.doc, child, &name) {
+                let Some(element) = self.doc.element(child) else {
+                    continue;
+                };
+                let name = &*element.local_name;
+                if marks_data_table(self.doc, child, name) {
                     return false;
                 }
-                if name != "table" {
+                if !name_is(name, "table") {
                     stack.push((child, depth + 1));
                 }
             }
@@ -2579,21 +2678,30 @@ impl<'a> Context<'a> {
         out.push_str(",\"ignored\":false,\"role\":{\"type\":\"internalRole\",\"value\":\"RootWebArea\"},\"chromeRole\":{\"type\":\"internalRole\",\"value\":");
         write_number(out, f64::from(ROOT_WEB_AREA_ROLE_ID));
         out.push_str("},\"name\":");
-        write_value(out, &string_value("computedString", &self.req.title));
+        write_value(
+            out,
+            &string_value("computedString", Cow::Borrowed(self.req.title.as_str())),
+        );
         out.push_str(",\"value\":");
-        write_value(out, &string_value("string", &self.req.url));
+        write_value(
+            out,
+            &string_value("string", Cow::Borrowed(self.req.url.as_str())),
+        );
         out.push_str(",\"backendDOMNodeId\":");
         write_number(out, f64::from(self.id(self.doc.root())));
         out.push_str(",\"frameId\":");
         write_string(out, &self.req.frame_id);
         out.push_str(",\"childIds\":[");
         if let Some(root) = self.index.root_ax {
-            write_string(out, &self.id(root).to_string());
+            write_u32_string(out, self.id(root));
         }
         out.push_str("],\"properties\":[");
         write_property(
             out,
-            &Property::new("url", string_value("string", &self.req.url)),
+            &Property::new(
+                "url",
+                string_value("string", Cow::Borrowed(self.req.url.as_str())),
+            ),
         );
         out.push_str(",");
         write_property(
@@ -2763,7 +2871,7 @@ impl<'a> Context<'a> {
 
     fn write_children_scope(&self, out: &mut dyn JsonSink, first: &mut bool) {
         let ax_id = self.req.ax_id.as_deref().unwrap_or("");
-        if ax_id == self.root_ax_id() {
+        if is_root_ax_id(ax_id, &self.req.frame_id) {
             let root_frame = self
                 .index
                 .root_ax
@@ -2774,10 +2882,7 @@ impl<'a> Context<'a> {
             }
             return;
         }
-        let frame = ax_id
-            .parse::<u32>()
-            .ok()
-            .filter(|id| id.to_string() == ax_id)
+        let frame = canonical_u32(ax_id)
             .and_then(|id| self.frames_for(id))
             .and_then(|path| path.last().copied());
         if let Some(frame) = frame {
@@ -2876,7 +2981,7 @@ impl<'a> Context<'a> {
         let Some(path) = frames else {
             return;
         };
-        let mut seen: HashSet<u64> = HashSet::new();
+        let mut seen: FxHashSet<u64> = FxHashSet::default();
         if let Some(frame) = path.last().copied() {
             let mut stack = vec![frame];
             while let Some(frame) = stack.pop() {
@@ -2928,7 +3033,7 @@ impl<'a> Context<'a> {
         let node = ax.owner();
         let id = self.id(node);
         out.push_str("{\"nodeId\":");
-        write_string(out, &ax.ax_id(id));
+        write_ax_id(out, ax, id);
 
         if matches!(ax, AxNode::InputLabel(_)) || self.doc.is_text_node(node) {
             self.write_text_node(out, ax, parent, inherited, id);
@@ -2981,10 +3086,13 @@ impl<'a> Context<'a> {
             self.write_ignored(out, reason);
         } else {
             out.push_str(",\"role\":");
-            write_value(out, &string_value("internalRole", "StaticText"));
+            write_value(
+                out,
+                &string_value("internalRole", Cow::Borrowed("StaticText")),
+            );
             out.push_str(",\"name\":");
             let name = self.text_name(node).unwrap_or_default();
-            write_value(out, &string_value("computedString", name));
+            write_value(out, &string_value("computedString", Cow::Owned(name)));
         }
         self.write_parent(out, node.owner(), parent);
     }
@@ -3022,17 +3130,23 @@ impl<'a> Context<'a> {
             "role"
         };
         out.push_str(",\"role\":");
-        write_value(out, &string_value(role_kind, status.role));
+        write_value(out, &string_value(role_kind, Cow::Borrowed(status.role)));
 
         let accessible_name = self.name(node, &status.tag_name);
         if !accessible_name.is_empty() {
             out.push_str(",\"name\":");
-            write_value(out, &string_value("computedString", accessible_name));
+            write_value(
+                out,
+                &string_value("computedString", Cow::Owned(accessible_name)),
+            );
         }
         let description = self.description(node);
         if !description.is_empty() {
             out.push_str(",\"description\":");
-            write_value(out, &string_value("computedString", description));
+            write_value(
+                out,
+                &string_value("computedString", Cow::Owned(description)),
+            );
         }
         if let Some(value) = self.value(node, &status.tag_name) {
             out.push_str(",\"value\":");
@@ -3064,10 +3178,10 @@ impl<'a> Context<'a> {
             return false;
         };
         out.push_str(",\"childIds\":[");
-        write_string(out, &first_child.ax_id(self.id(first_child.owner())));
+        write_ax_id(out, first_child, self.id(first_child.owner()));
         while let Some(child) = self.next_buildable_child(node, &mut walk) {
             out.push_str(",");
-            write_string(out, &child.ax_id(self.id(child.owner())));
+            write_ax_id(out, child, self.id(child.owner()));
         }
         out.push_str("]");
         true
@@ -3076,7 +3190,7 @@ impl<'a> Context<'a> {
     fn write_parent(&self, out: &mut dyn JsonSink, id: NodeId, parent: Option<NodeId>) {
         if let Some(parent) = parent {
             out.push_str(",\"parentId\":");
-            write_string(out, &self.id(parent).to_string());
+            write_u32_string(out, self.id(parent));
         } else if self.index.root_ax == Some(id) {
             out.push_str(",\"parentId\":");
             write_string(out, &self.root_ax_id());
