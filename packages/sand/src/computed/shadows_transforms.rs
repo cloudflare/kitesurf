@@ -6,14 +6,15 @@
 
 use smallvec::SmallVec;
 
-use super::serialize::{fmt_num, push_color, write_lp};
+use super::serialize::{push_color, write_lp};
 use super::shapes::{is_zero_len, parse_angle_deg, parse_px_length, parse_px_nonneg, single_arg};
-use crate::computed::types::{LengthPct, Rgba8};
+use crate::computed::types::{canon_f32, LengthPct, Rgba8};
 use crate::limits::StyleLimits;
 use crate::values::calc::{
     eval_number, parse_length_or_pct, parse_length_or_pct_tree, CalcLength, EvalContext,
     ResolvedLengthPct,
 };
+use crate::values::color::serialize::push_f32_css;
 use crate::values::color::{parse_color, ColorValue};
 
 /// One parsed box-shadow layer.
@@ -647,7 +648,6 @@ fn write_transform_op(op: &TransformOp, out: &mut String) {
         }
         out.push(')');
     };
-    let number = |value: f32| fmt_num(value);
     match *op {
         TransformOp::Translate(x, y) => {
             let y = if is_zero_len(y) && !matches!(y, LengthPct::Pct(_)) {
@@ -659,77 +659,70 @@ fn write_transform_op(op: &TransformOp, out: &mut String) {
         }
         TransformOp::TranslateX(x) => length_pair("translateX", x, None),
         TransformOp::TranslateY(y) => length_pair("translateY", y, None),
-        TransformOp::TranslateZ(z) => out.push_str(&format!("translateZ({}px)", number(z))),
+        TransformOp::TranslateZ(z) => push_fn_vals(out, "translateZ", &[z], "px"),
         TransformOp::Translate3D(x, y, z) => {
             out.push_str("translate3d(");
             write_lp(x, out);
             out.push_str(", ");
             write_lp(y, out);
-            out.push_str(&format!(", {}px)", number(z)));
+            out.push_str(", ");
+            push_num(out, z);
+            out.push_str("px)");
         }
         TransformOp::Scale(x, y) => {
-            out.push_str(&format!("scale({}", number(x)));
-            if x != y {
-                out.push_str(&format!(", {}", number(y)));
+            if x == y {
+                push_fn_vals(out, "scale", &[x], "");
+            } else {
+                push_fn_vals(out, "scale", &[x, y], "");
             }
-            out.push(')');
         }
-        TransformOp::ScaleX(x) => out.push_str(&format!("scaleX({})", number(x))),
-        TransformOp::ScaleY(y) => out.push_str(&format!("scaleY({})", number(y))),
-        TransformOp::ScaleZ(z) => out.push_str(&format!("scaleZ({})", number(z))),
-        TransformOp::Scale3D(x, y, z) => out.push_str(&format!(
-            "scale3d({}, {}, {})",
-            number(x),
-            number(y),
-            number(z)
-        )),
-        TransformOp::Rotate(deg) => out.push_str(&format!("rotate({}deg)", number(deg))),
-        TransformOp::RotateX(deg) => out.push_str(&format!("rotateX({}deg)", number(deg))),
-        TransformOp::RotateY(deg) => out.push_str(&format!("rotateY({}deg)", number(deg))),
-        TransformOp::RotateZ(deg) => out.push_str(&format!("rotateZ({}deg)", number(deg))),
-        TransformOp::Rotate3D(x, y, z, deg) => out.push_str(&format!(
-            "rotate3d({}, {}, {}, {}deg)",
-            number(x),
-            number(y),
-            number(z),
-            number(deg)
-        )),
+        TransformOp::ScaleX(x) => push_fn_vals(out, "scaleX", &[x], ""),
+        TransformOp::ScaleY(y) => push_fn_vals(out, "scaleY", &[y], ""),
+        TransformOp::ScaleZ(z) => push_fn_vals(out, "scaleZ", &[z], ""),
+        TransformOp::Scale3D(x, y, z) => push_fn_vals(out, "scale3d", &[x, y, z], ""),
+        TransformOp::Rotate(deg) => push_fn_vals(out, "rotate", &[deg], "deg"),
+        TransformOp::RotateX(deg) => push_fn_vals(out, "rotateX", &[deg], "deg"),
+        TransformOp::RotateY(deg) => push_fn_vals(out, "rotateY", &[deg], "deg"),
+        TransformOp::RotateZ(deg) => push_fn_vals(out, "rotateZ", &[deg], "deg"),
+        TransformOp::Rotate3D(x, y, z, deg) => {
+            push_fn_vals(out, "rotate3d", &[x, y, z, deg], "deg")
+        }
         TransformOp::Skew(x, y) => {
-            out.push_str(&format!("skew({}deg", number(x)));
-            if y != 0.0 {
-                out.push_str(&format!(", {}deg", number(y)));
+            if y == 0.0 {
+                push_fn_vals(out, "skew", &[x], "deg");
+            } else {
+                push_fn_vals(out, "skew", &[x, y], "deg");
             }
-            out.push(')');
         }
-        TransformOp::SkewX(deg) => out.push_str(&format!("skewX({}deg)", number(deg))),
-        TransformOp::SkewY(deg) => out.push_str(&format!("skewY({}deg)", number(deg))),
-        TransformOp::Matrix(m) => out.push_str(&format!(
-            "matrix({}, {}, {}, {}, {}, {})",
-            number(m[0]),
-            number(m[1]),
-            number(m[2]),
-            number(m[3]),
-            number(m[4]),
-            number(m[5])
-        )),
-        TransformOp::Matrix3D(m) => {
-            out.push_str("matrix3d(");
-            for (index, value) in m.iter().enumerate() {
-                if index > 0 {
-                    out.push_str(", ");
-                }
-                out.push_str(&number(*value));
-            }
-            out.push(')');
-        }
+        TransformOp::SkewX(deg) => push_fn_vals(out, "skewX", &[deg], "deg"),
+        TransformOp::SkewY(deg) => push_fn_vals(out, "skewY", &[deg], "deg"),
+        TransformOp::Matrix(m) => push_fn_vals(out, "matrix", &m, ""),
+        TransformOp::Matrix3D(m) => push_fn_vals(out, "matrix3d", &m, ""),
         TransformOp::Perspective(distance) => {
             if distance.is_finite() {
-                out.push_str(&format!("perspective({}px)", number(distance)));
+                push_fn_vals(out, "perspective", &[distance], "px");
             } else {
                 out.push_str("perspective(none)");
             }
         }
     }
+}
+
+fn push_num(out: &mut String, value: f32) {
+    push_f32_css(out, canon_f32(value));
+}
+
+fn push_fn_vals(out: &mut String, name: &str, values: &[f32], suffix: &str) {
+    out.push_str(name);
+    out.push('(');
+    for (index, value) in values.iter().enumerate() {
+        if index > 0 {
+            out.push_str(", ");
+        }
+        push_num(out, *value);
+    }
+    out.push_str(suffix);
+    out.push(')');
 }
 
 pub fn write_box_shadows(shadows: &[BoxShadow], current: Rgba8) -> String {
@@ -742,13 +735,11 @@ pub fn write_box_shadows(shadows: &[BoxShadow], current: Rgba8) -> String {
             out.push_str(", ");
         }
         push_color(shadow.color.unwrap_or(current), &mut out);
-        out.push_str(&format!(
-            " {}px {}px {}px {}px",
-            fmt_num(shadow.offset_x),
-            fmt_num(shadow.offset_y),
-            fmt_num(shadow.blur),
-            fmt_num(shadow.spread)
-        ));
+        for value in [shadow.offset_x, shadow.offset_y, shadow.blur, shadow.spread] {
+            out.push(' ');
+            push_num(&mut out, value);
+            out.push_str("px");
+        }
         if shadow.inset {
             out.push_str(" inset");
         }
@@ -766,12 +757,11 @@ pub fn write_text_shadows(shadows: &[TextShadow], current: Rgba8) -> String {
             out.push_str(", ");
         }
         push_color(shadow.color.unwrap_or(current), &mut out);
-        out.push_str(&format!(
-            " {}px {}px {}px",
-            fmt_num(shadow.offset_x),
-            fmt_num(shadow.offset_y),
-            fmt_num(shadow.blur)
-        ));
+        for value in [shadow.offset_x, shadow.offset_y, shadow.blur] {
+            out.push(' ');
+            push_num(&mut out, value);
+            out.push_str("px");
+        }
     }
     out
 }

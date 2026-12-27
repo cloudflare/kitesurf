@@ -333,7 +333,7 @@ fn is_numeric_grammar(grammar: ValueGrammar) -> bool {
 }
 
 fn compile_none(text: &str) -> CompiledValue {
-    if text.eq_ignore_ascii_case("none") {
+    if crate::ascii::eq_ci(text, "none") {
         CompiledValue::None
     } else {
         CompiledValue::Raw
@@ -395,11 +395,11 @@ fn compile_number(prop: PropertyId, text: &str) -> CompiledValue {
             .map_or(CompiledValue::Raw, CompiledValue::Num),
         FlexGrow | FlexShrink => compile_non_negative_number(text),
         TabSize => compile_tab_size(text),
-        ZIndex if text.eq_ignore_ascii_case("auto") => CompiledValue::Auto,
+        ZIndex if crate::ascii::eq_ci(text, "auto") => CompiledValue::Auto,
         ZIndex | Order => text
             .parse::<i32>()
             .map_or(CompiledValue::Raw, CompiledValue::Int),
-        ColumnCount if text.eq_ignore_ascii_case("auto") => CompiledValue::Auto,
+        ColumnCount if crate::ascii::eq_ci(text, "auto") => CompiledValue::Auto,
         ColumnCount => compile_positive_int_or_calc(text, u32::from(u16::MAX)),
         Orphans | Widows => compile_positive_int_or_calc(text, u32::from(u8::MAX)),
         _ => CompiledValue::Raw,
@@ -456,10 +456,10 @@ fn compile_positive_int_or_calc(text: &str, max: u32) -> CompiledValue {
 }
 
 fn compile_font_weight(text: &str) -> CompiledValue {
-    if text.eq_ignore_ascii_case("normal") {
+    if crate::ascii::eq_ci(text, "normal") {
         return CompiledValue::Int(400);
     }
-    if text.eq_ignore_ascii_case("bold") {
+    if crate::ascii::eq_ci(text, "bold") {
         return CompiledValue::Int(700);
     }
     parse_finite_f32(text)
@@ -587,7 +587,7 @@ fn parse_simple_length(text: &str) -> Option<CompiledValue> {
 fn lookup_keyword<T: Copy>(text: &str, table: &[(&str, T)]) -> Option<T> {
     table
         .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case(text))
+        .find(|(name, _)| crate::ascii::eq_ci(name, text))
         .map(|(_, value)| *value)
 }
 

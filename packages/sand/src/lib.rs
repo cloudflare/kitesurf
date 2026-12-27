@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub(crate) mod ascii;
 pub mod atom;
 pub mod cascade;
 pub mod computed;

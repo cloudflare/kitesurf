@@ -905,7 +905,7 @@ fn expand_radius(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
 }
 
 fn keyword_in(tok: &str, words: &[&str]) -> bool {
-    words.iter().any(|w| tok.eq_ignore_ascii_case(w))
+    crate::ascii::eq_ci_any(tok, words)
 }
 
 fn classify_border<'a>(
@@ -1051,17 +1051,17 @@ fn parse_bg_layer<'a>(
 }
 
 fn is_pos_x_kw(t: &str) -> bool {
-    t.eq_ignore_ascii_case("left") || t.eq_ignore_ascii_case("right")
+    crate::ascii::eq_ci(t, "left") || crate::ascii::eq_ci(t, "right")
 }
 
 fn is_pos_y_kw(t: &str) -> bool {
-    t.eq_ignore_ascii_case("top") || t.eq_ignore_ascii_case("bottom")
+    crate::ascii::eq_ci(t, "top") || crate::ascii::eq_ci(t, "bottom")
 }
 
 fn is_pos_token(t: &str, limits: &StyleLimits) -> bool {
     is_pos_x_kw(t)
         || is_pos_y_kw(t)
-        || t.eq_ignore_ascii_case("center")
+        || crate::ascii::eq_ci(t, "center")
         || longhand_accepts(BackgroundPositionX, t, limits)
 }
 
@@ -1085,8 +1085,8 @@ fn split_pos_layer(
         }
         2 => {
             let (a, b) = (toks[0], toks[1]);
-            if (is_pos_y_kw(a) && (is_pos_x_kw(b) || b.eq_ignore_ascii_case("center")))
-                || (a.eq_ignore_ascii_case("center") && is_pos_x_kw(b))
+            if (is_pos_y_kw(a) && (is_pos_x_kw(b) || crate::ascii::eq_ci(b, "center")))
+                || (crate::ascii::eq_ci(a, "center") && is_pos_x_kw(b))
             {
                 Some((b.to_owned(), a.to_owned()))
             } else if longhand_accepts(BackgroundPositionX, a, limits)
@@ -1117,8 +1117,8 @@ fn split_pos_layer(
 fn split_pos_three(a: &str, b: &str, c: &str) -> Option<(String, String)> {
     let plain_b = !is_pos_x_kw(b) && !is_pos_y_kw(b);
     let plain_c = !is_pos_x_kw(c) && !is_pos_y_kw(c);
-    let center_a = a.eq_ignore_ascii_case("center");
-    let center_c = c.eq_ignore_ascii_case("center");
+    let center_a = crate::ascii::eq_ci(a, "center");
+    let center_c = crate::ascii::eq_ci(c, "center");
     if is_pos_x_kw(a) && is_pos_y_kw(c) && plain_b {
         Some((join2(a, b), c.to_owned()))
     } else if is_pos_y_kw(a) && is_pos_x_kw(c) && plain_b {
@@ -1176,7 +1176,7 @@ fn expand_contain_intrinsic_size(
     let mut items: Vec<String> = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
-        if tokens[i].eq_ignore_ascii_case("auto") {
+        if crate::ascii::eq_ci(tokens[i], "auto") {
             let next = *tokens.get(i + 1)?;
             items.push(join2("auto", next));
             i += 2;
@@ -1313,7 +1313,7 @@ fn collect_bi_group<'a>(
     while *i < tokens.len()
         && tokens[*i] != "/"
         && !is_bi_repeat(tokens[*i])
-        && !tokens[*i].eq_ignore_ascii_case("none")
+        && !crate::ascii::eq_ci(tokens[*i], "none")
         && !longhand_accepts(BorderImageSource, tokens[*i], limits)
     {
         dst.push(tokens[*i]);
@@ -1382,16 +1382,16 @@ fn expand_columns(
     };
     let (mut width, mut count, mut wrap, mut autos) = (None, None, None, 0u8);
     if let Some(w) = wrap_tail {
-        if !(w.eq_ignore_ascii_case("wrap") || w.eq_ignore_ascii_case("nowrap")) {
+        if !(crate::ascii::eq_ci(w, "wrap") || crate::ascii::eq_ci(w, "nowrap")) {
             return None;
         }
         wrap = Some(w);
     }
     for &tok in head {
-        if tok.eq_ignore_ascii_case("auto") {
+        if crate::ascii::eq_ci(tok, "auto") {
             autos += 1;
         } else if wrap.is_none()
-            && (tok.eq_ignore_ascii_case("wrap") || tok.eq_ignore_ascii_case("nowrap"))
+            && (crate::ascii::eq_ci(tok, "wrap") || crate::ascii::eq_ci(tok, "nowrap"))
         {
             wrap = Some(tok);
         } else if count.is_none() && longhand_accepts(ColumnCount, tok, limits) {
@@ -1500,7 +1500,7 @@ fn expand_text_box(
     limits: &StyleLimits,
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
-    if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("normal") {
+    if tokens.len() == 1 && crate::ascii::eq_ci(tokens[0], "normal") {
         push_decls(out, &[(TextBoxTrim, "none"), (TextBoxEdge, "auto")]);
         return Some(());
     }
@@ -1590,7 +1590,7 @@ fn expand_border_image(
             continue;
         }
         if source.is_none()
-            && (tok.eq_ignore_ascii_case("none")
+            && (crate::ascii::eq_ci(tok, "none")
                 || longhand_accepts(BorderImageSource, tok, limits))
         {
             source = Some(tok);
@@ -1697,7 +1697,7 @@ fn expand_block_step(
 
 #[inline(never)]
 fn expand_font_synthesis(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> {
-    if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("none") {
+    if tokens.len() == 1 && crate::ascii::eq_ci(tokens[0], "none") {
         push_decls(
             out,
             &[
@@ -1714,15 +1714,15 @@ fn expand_font_synthesis(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option
     }
     let (mut weight, mut style, mut caps, mut pos) = (None, None, None, None);
     for &tok in tokens {
-        if tok.eq_ignore_ascii_case("weight") && weight.is_none() {
+        if crate::ascii::eq_ci(tok, "weight") && weight.is_none() {
             weight = Some("auto");
-        } else if tok.eq_ignore_ascii_case("style") && style.is_none() {
+        } else if crate::ascii::eq_ci(tok, "style") && style.is_none() {
             style = Some("auto");
-        } else if tok.eq_ignore_ascii_case("oblique-only") && style.is_none() {
+        } else if crate::ascii::eq_ci(tok, "oblique-only") && style.is_none() {
             style = Some("oblique-only");
-        } else if tok.eq_ignore_ascii_case("small-caps") && caps.is_none() {
+        } else if crate::ascii::eq_ci(tok, "small-caps") && caps.is_none() {
             caps = Some("auto");
-        } else if tok.eq_ignore_ascii_case("position") && pos.is_none() {
+        } else if crate::ascii::eq_ci(tok, "position") && pos.is_none() {
             pos = Some("auto");
         } else {
             return None;
@@ -1746,13 +1746,13 @@ fn expand_font_variant(
     limits: &StyleLimits,
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
-    if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("normal") {
+    if tokens.len() == 1 && crate::ascii::eq_ci(tokens[0], "normal") {
         for p in longhands_for(FontVariant) {
             push_decl(out, *p, "normal");
         }
         return Some(());
     }
-    if tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("none") {
+    if tokens.len() == 1 && crate::ascii::eq_ci(tokens[0], "none") {
         push_decls(
             out,
             &[
@@ -1778,7 +1778,7 @@ fn expand_font_variant(
     let mut pos: Option<&str> = None;
     let mut emoji: Option<&str> = None;
     for &tok in tokens {
-        if tok.eq_ignore_ascii_case("normal") || tok.eq_ignore_ascii_case("none") {
+        if crate::ascii::eq_ci(tok, "normal") || crate::ascii::eq_ci(tok, "none") {
             return None;
         }
         if caps.is_none() && longhand_accepts(FontVariantCaps, tok, limits) {
@@ -1927,7 +1927,7 @@ fn mask_layer_step<'a>(
         parts.boxes.push(tok);
         return Some(1);
     }
-    if tok.eq_ignore_ascii_case("no-clip") {
+    if crate::ascii::eq_ci(tok, "no-clip") {
         if parts.no_clip || parts.boxes.len() >= 2 {
             return None;
         }
@@ -1962,8 +1962,8 @@ fn mask_take_size<'a>(
     }
     parts.size.push(s1);
     if i + 2 < toks.len()
-        && !s1.eq_ignore_ascii_case("cover")
-        && !s1.eq_ignore_ascii_case("contain")
+        && !crate::ascii::eq_ci(s1, "cover")
+        && !crate::ascii::eq_ci(s1, "contain")
         && longhand_accepts(MaskSize, &join2(s1, toks[i + 2]), limits)
     {
         parts.size.push(toks[i + 2]);
@@ -1979,8 +1979,8 @@ fn mask_take_repeat<'a>(parts: &mut MaskLayer<'a>, toks: &[&'a str], i: usize) -
     let tok = toks[i];
     parts.repeat.push(tok);
     if i + 1 < toks.len()
-        && !tok.eq_ignore_ascii_case("repeat-x")
-        && !tok.eq_ignore_ascii_case("repeat-y")
+        && !crate::ascii::eq_ci(tok, "repeat-x")
+        && !crate::ascii::eq_ci(tok, "repeat-y")
         && keyword_in(toks[i + 1], &MASK_REPEAT_PAIR_KW)
     {
         parts.repeat.push(toks[i + 1]);
@@ -2001,7 +2001,7 @@ fn mask_take_pos<'a>(
     parts.pos.push(toks[i]);
     let mut j = i;
     while parts.pos.len() < 4 && j + 1 < toks.len() && is_pos_token(toks[j + 1], limits) {
-        if is_mask_box(toks[j + 1]) || toks[j + 1].eq_ignore_ascii_case("none") {
+        if is_mask_box(toks[j + 1]) || crate::ascii::eq_ci(toks[j + 1], "none") {
             break;
         }
         j += 1;
@@ -2258,7 +2258,7 @@ fn expand_container(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> 
     }
     let none = names
         .split_ascii_whitespace()
-        .any(|tok| tok.eq_ignore_ascii_case("none"));
+        .any(|tok| crate::ascii::eq_ci(tok, "none"));
     if none && names.contains(' ') {
         return None;
     }
@@ -2449,10 +2449,10 @@ fn parse_auto_flow_tokens(tokens: &[&str], is_row: bool) -> Option<(String, usiz
         let Some(&t) = tokens.get(used) else {
             break;
         };
-        if t.eq_ignore_ascii_case("auto-flow") {
+        if crate::ascii::eq_ci(t, "auto-flow") {
             track = true;
             used += 1;
-        } else if t.eq_ignore_ascii_case("dense") {
+        } else if crate::ascii::eq_ci(t, "dense") {
             dense = true;
             used += 1;
         } else {
@@ -2471,7 +2471,7 @@ fn parse_auto_flow_tokens(tokens: &[&str], is_row: bool) -> Option<(String, usiz
     Some((flow.into(), used))
 }
 fn implicit_tracks_text(tokens: &[&str], limits: &StyleLimits) -> Option<String> {
-    if tokens.is_empty() || (tokens.len() == 1 && tokens[0].eq_ignore_ascii_case("auto")) {
+    if tokens.is_empty() || (tokens.len() == 1 && crate::ascii::eq_ci(tokens[0], "auto")) {
         return Some("initial".into());
     }
     if tokens.iter().any(|t| t.starts_with('[') || *t == "/") {
@@ -2562,7 +2562,7 @@ fn track_list_text(
         return None;
     }
     let text = pieces.join(" ");
-    if !allow_none && text.eq_ignore_ascii_case("none") {
+    if !allow_none && crate::ascii::eq_ci(&text, "none") {
         return None;
     }
     let list = grid::parse_track_list(&text, &EvalContext::default(), limits)?;
@@ -2582,7 +2582,7 @@ fn parse_grid_template_pieces(pieces: &[&str], limits: &StyleLimits) -> Option<G
     if pieces.is_empty() {
         return None;
     }
-    if pieces.len() == 1 && pieces[0].eq_ignore_ascii_case("none") {
+    if pieces.len() == 1 && crate::ascii::eq_ci(pieces[0], "none") {
         return Some(GridTemplateParts {
             areas: None,
             rows: "none".into(),
@@ -2713,14 +2713,13 @@ fn expand_font(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl
         (None, None, false, None, 0u8, 0);
     loop {
         let tok = *tokens.get(i)?;
-        if tok.eq_ignore_ascii_case("normal") {
+        if crate::ascii::eq_ci(tok, "normal") {
             normals = normals.saturating_add(1);
             i += 1;
             continue;
         }
         if style.is_none() && longhand_accepts(FontStyle, tok, limits) {
-            let angle = tok
-                .eq_ignore_ascii_case("oblique")
+            let angle = crate::ascii::eq_ci(tok, "oblique")
                 .then(|| tokens.get(i + 1).copied())
                 .flatten()
                 .filter(|next| longhand_accepts(FontStyle, &join2(tok, next), limits));
@@ -2733,7 +2732,7 @@ fn expand_font(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl
             i += 1;
             continue;
         }
-        if !caps && tok.eq_ignore_ascii_case("small-caps") {
+        if !caps && crate::ascii::eq_ci(tok, "small-caps") {
             caps = true;
             i += 1;
             continue;
@@ -2813,7 +2812,7 @@ fn flex_decls(g: &str, s: &str, b: &str, out: &mut Vec<ExpandedDecl>) {
 #[inline(never)]
 fn expand_flex(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl>) -> Option<()> {
     if let [only] = tokens {
-        if only.eq_ignore_ascii_case("none") {
+        if crate::ascii::eq_ci(only, "none") {
             flex_decls("0", "0", "auto", out);
             return Some(());
         }
@@ -2850,14 +2849,14 @@ fn expand_flex(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl
 fn flex_wrap_text(tokens: &[&str]) -> String {
     let (mut wrap, mut balance) = (None, false);
     for &t in tokens {
-        if t.eq_ignore_ascii_case("balance") {
+        if crate::ascii::eq_ci(t, "balance") {
             balance = true;
         } else {
             wrap = Some(t);
         }
     }
     match (wrap, balance) {
-        (Some(k), true) if k.eq_ignore_ascii_case("wrap-reverse") => "wrap-reverse balance".into(),
+        (Some(k), true) if crate::ascii::eq_ci(k, "wrap-reverse") => "wrap-reverse balance".into(),
         (_, true) => "balance".into(),
         (Some(k), false) => k.into(),
         (None, false) => "nowrap".into(),
@@ -2939,7 +2938,7 @@ fn expand_place(
 }
 
 fn normalize_alignment(value: String) -> String {
-    if value.eq_ignore_ascii_case("first baseline") {
+    if crate::ascii::eq_ci(&value, "first baseline") {
         return "baseline".into();
     }
     let mut w = value.split_ascii_whitespace();
@@ -2977,9 +2976,9 @@ fn expand_place_align(
     let (j, end) = match prefix_value(tokens, next, 3, justify, limits) {
         Some((j, end)) => (j, end),
         None => {
-            let baseline = a.eq_ignore_ascii_case("baseline")
-                || a.eq_ignore_ascii_case("first baseline")
-                || a.eq_ignore_ascii_case("last baseline");
+            let baseline = crate::ascii::eq_ci(&a, "baseline")
+                || crate::ascii::eq_ci(&a, "first baseline")
+                || crate::ascii::eq_ci(&a, "last baseline");
             let fallback = if align == AlignContent && baseline {
                 "start".into()
             } else {
@@ -3120,7 +3119,7 @@ fn expand_list_style(
 ) -> Option<()> {
     let (mut nones, mut ty, mut pos, mut image, mut parsed) = (0u8, None, None, None, 0);
     for &tok in tokens {
-        if tok.eq_ignore_ascii_case("none") {
+        if crate::ascii::eq_ci(tok, "none") {
             nones += 1;
             if nones > 2 {
                 return None;

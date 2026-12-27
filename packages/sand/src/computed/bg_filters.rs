@@ -4,21 +4,30 @@
 
 //! Parsers and writers for CSS filter lists and background images.
 
-use super::serialize::{fmt_num, push_color};
+use super::serialize::push_color;
 use super::shapes::{
     function, parse_angle_deg, parse_px_length, parse_px_nonneg, parse_url, single_arg,
     split_tokens, Sep,
 };
-use crate::computed::types::{LengthPct, Rgba8};
+use crate::computed::types::{canon_f32, LengthPct, Rgba8};
 use crate::limits::StyleLimits;
 use crate::values::calc::{
     eval_number_or_percentage, parse_length_or_pct, strip_prefix_ci, EvalContext, ResolvedLengthPct,
 };
+use crate::values::color::serialize::push_f32_css;
 use crate::values::color::{
     parse_color, parse_specified_color, Color, ColorSpace, ColorValue, SpecifiedColor,
 };
 
 const MAX_GRADIENT_STOPS: usize = 256;
+
+fn wrapped(prefix: &str, body: &str, suffix: &str) -> String {
+    let mut out = String::with_capacity(prefix.len() + body.len() + suffix.len());
+    out.push_str(prefix);
+    out.push_str(body);
+    out.push_str(suffix);
+    out
+}
 
 struct Env<'a>(&'a EvalContext, bool, &'a StyleLimits);
 
@@ -97,7 +106,7 @@ impl LineDir {
     pub fn write(self, out: &mut String) {
         match self {
             Self::Angle(angle) => {
-                out.push_str(&fmt_num(angle));
+                push_f32_css(out, canon_f32(angle));
                 out.push_str("deg");
             }
             Self::Side(side) => out.push_str(side.name()),
@@ -396,7 +405,7 @@ fn bg_layer(layer: &str, env: &Env) -> Option<BgImage> {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
             && !first.as_bytes()[0].is_ascii_digit();
         if valid {
-            return Some(BgImage::Raw(format!("paint({})", args.trim_ascii())));
+            return Some(BgImage::Raw(wrapped("paint(", args.trim_ascii(), ")")));
         }
         return None;
     }
@@ -530,7 +539,7 @@ fn parse_image_set(args: &str, env: &Env) -> Option<BgImage> {
         }
         let mut parts_out = Vec::with_capacity(toks.len());
         if is_single_quoted_str(toks[0]) {
-            parts_out.push(format!("url({})", toks[0]));
+            parts_out.push(wrapped("url(", toks[0], ")"));
         } else {
             parts_out.push(toks[0].to_owned());
         }
@@ -548,13 +557,17 @@ fn parse_image_set(args: &str, env: &Env) -> Option<BgImage> {
         }
         out_items.push(parts_out.join(" "));
     }
-    Some(BgImage::Raw(format!("image-set({})", out_items.join(", "))))
+    Some(BgImage::Raw(wrapped(
+        "image-set(",
+        &out_items.join(", "),
+        ")",
+    )))
 }
 
 fn canon_resolution(tok: &str) -> String {
     let lower = tok.to_ascii_lowercase();
     if let Some(num) = lower.strip_suffix('x').filter(|_| !lower.ends_with("dppx")) {
-        return format!("{num}dppx");
+        return wrapped("", num, "dppx");
     }
     tok.to_owned()
 }
@@ -579,10 +592,10 @@ fn parse_image_fn(args: &str, env: &Env) -> Option<BgImage> {
     if parts.len() == 1 {
         if let Some(ColorValue::Rgba(c)) = parse_color(parts[0].trim_ascii(), env.1) {
             let color = crate::computed::serialize::fmt_color(crate::computed::Rgba8(c));
-            return Some(BgImage::Raw(format!("image({color})")));
+            return Some(BgImage::Raw(wrapped("image(", &color, ")")));
         }
     }
-    Some(BgImage::Raw(format!("image({})", args.trim_ascii())))
+    Some(BgImage::Raw(wrapped("image(", args.trim_ascii(), ")")))
 }
 
 #[derive(Clone, Copy)]
@@ -871,20 +884,49 @@ fn conic_prefix(part: &str, env: &Env) -> Option<(f32, String, Option<InterpMeth
     (idx == tokens.len()).then_some((from, pos, interp))
 }
 
+fn push_num(out: &mut String, value: f32) {
+    push_f32_css(out, canon_f32(value));
+}
+
+fn push_fn(out: &mut String, name: &str, value: f32, suffix: &str) {
+    out.push_str(name);
+    out.push('(');
+    push_num(out, value);
+    out.push_str(suffix);
+    out.push(')');
+}
+#[rustfmt::skip]
+fn push_url(out: &mut String, url: &str) {
+    out.push_str("url(\"");
+    for ch in url.chars() {
+        if ch == '\\' || ch == '"' { out.push('\\'); }
+        out.push(ch);
+    }
+    out.push_str("\")");
+}
+
 fn fmt_resolved_lp(lp: ResolvedLengthPct, clamp_nonneg: bool) -> String {
+    let mut out = String::new();
     match lp {
         ResolvedLengthPct::Px(px) => {
             let v = if clamp_nonneg { px.max(0.0) } else { px };
-            format!("{}px", fmt_num(v))
+            push_num(&mut out, v);
+            out.push_str("px");
         }
         ResolvedLengthPct::Pct(pct) => {
             let v = if clamp_nonneg { pct.max(0.0) } else { pct };
-            format!("{}%", fmt_num(v))
+            push_num(&mut out, v);
+            out.push('%');
         }
         ResolvedLengthPct::Calc { px, pct } => {
-            format!("calc({}% + {}px)", fmt_num(pct), fmt_num(px))
+            out.push_str("calc(");
+            push_num(&mut out, pct);
+            out.push_str("% + ");
+            push_num(&mut out, px);
+            out.push_str("px)");
         }
     }
+    out
 }
 
 #[cold]
@@ -914,7 +956,7 @@ fn format_ending_shape(tokens: &[&str], env: &Env) -> String {
         }
     });
     match (circle, ext) {
-        (true, Some(e)) => format!("circle {e}"),
+        (true, Some(e)) => wrapped("circle ", &e, ""),
         (true, None) => "circle".to_owned(),
         (false, Some(e)) => e,
         (false, None) => String::new(),
@@ -959,13 +1001,14 @@ fn format_at_position(tokens: &[&str], env: &Env) -> String {
         }
         _ => {
             let joined: Vec<String> = tokens.iter().map(|t| pos_kw_or_lp(t, env)).collect();
-            return format!("at {}", joined.join(" "));
+            return wrapped("at ", &joined.join(" "), "");
         }
     };
     if x == "50%" && y == "50%" {
         String::new()
     } else {
-        format!("at {x} {y}")
+        let joined = [x.as_str(), y.as_str()].join(" ");
+        wrapped("at ", &joined, "")
     }
 }
 
@@ -1179,15 +1222,15 @@ pub fn write_filter_list(filters: &[FilterOp], current: Rgba8) -> String {
             out.push(' ');
         }
         match op {
-            FilterOp::Blur(v) => out.push_str(&format!("blur({}px)", fmt_num(*v))),
-            FilterOp::Brightness(v) => out.push_str(&format!("brightness({})", fmt_num(*v))),
-            FilterOp::Contrast(v) => out.push_str(&format!("contrast({})", fmt_num(*v))),
-            FilterOp::Grayscale(v) => out.push_str(&format!("grayscale({})", fmt_num(*v))),
-            FilterOp::HueRotate(v) => out.push_str(&format!("hue-rotate({}deg)", fmt_num(*v))),
-            FilterOp::Invert(v) => out.push_str(&format!("invert({})", fmt_num(*v))),
-            FilterOp::Opacity(v) => out.push_str(&format!("opacity({})", fmt_num(*v))),
-            FilterOp::Saturate(v) => out.push_str(&format!("saturate({})", fmt_num(*v))),
-            FilterOp::Sepia(v) => out.push_str(&format!("sepia({})", fmt_num(*v))),
+            FilterOp::Blur(v) => push_fn(&mut out, "blur", *v, "px"),
+            FilterOp::Brightness(v) => push_fn(&mut out, "brightness", *v, ""),
+            FilterOp::Contrast(v) => push_fn(&mut out, "contrast", *v, ""),
+            FilterOp::Grayscale(v) => push_fn(&mut out, "grayscale", *v, ""),
+            FilterOp::HueRotate(v) => push_fn(&mut out, "hue-rotate", *v, "deg"),
+            FilterOp::Invert(v) => push_fn(&mut out, "invert", *v, ""),
+            FilterOp::Opacity(v) => push_fn(&mut out, "opacity", *v, ""),
+            FilterOp::Saturate(v) => push_fn(&mut out, "saturate", *v, ""),
+            FilterOp::Sepia(v) => push_fn(&mut out, "sepia", *v, ""),
             FilterOp::DropShadow {
                 offset_x,
                 offset_y,
@@ -1196,17 +1239,14 @@ pub fn write_filter_list(filters: &[FilterOp], current: Rgba8) -> String {
             } => {
                 out.push_str("drop-shadow(");
                 push_color(color.unwrap_or(current), &mut out);
-                out.push_str(&format!(
-                    " {}px {}px {}px)",
-                    fmt_num(*offset_x),
-                    fmt_num(*offset_y),
-                    fmt_num(*blur)
-                ));
+                for value in [*offset_x, *offset_y, *blur] {
+                    out.push(' ');
+                    push_num(&mut out, value);
+                    out.push_str("px");
+                }
+                out.push(')');
             }
-            FilterOp::Url(url) => out.push_str(&format!(
-                "url(\"{}\")",
-                url.replace('\\', "\\\\").replace('"', "\\\"")
-            )),
+            FilterOp::Url(url) => push_url(&mut out, url),
         }
     }
     out
@@ -1330,6 +1370,9 @@ mod tests {
     #[test]
     fn rejects_too_many_stops() {
         let stops = ["red"; MAX_GRADIENT_STOPS + 1].join(", ");
-        assert_eq!(images(&format!("linear-gradient({stops})")), None);
+        let mut input = String::from("linear-gradient(");
+        input.push_str(&stops);
+        input.push(')');
+        assert_eq!(images(&input), None);
     }
 }

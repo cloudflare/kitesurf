@@ -15,62 +15,100 @@ fn nonfinite(v: f32) -> &'static str {
         "-infinity"
     }
 }
-pub(crate) fn write_f32(out: &mut String, v: f32) {
-    if !v.is_finite() {
-        out.push_str(nonfinite(v));
-        return;
+#[rustfmt::skip]
+fn pow10(exp: u32) -> f64 {
+    let (mut base, mut n, mut result) = (10.0f64, exp, 1.0f64);
+    while n > 0 { if n & 1 != 0 { result *= base; } base *= base; n >>= 1; }
+    result
+}
+#[rustfmt::skip]
+fn scale(value: f64, exp: i32) -> f64 {
+    if exp >= 0 { value * pow10(exp as u32) } else { value / pow10((-exp) as u32) }
+}
+#[rustfmt::skip]
+fn shortest_digits(av: f32) -> (u32, usize, i32) {
+    let x = f64::from(av);
+    let (mut kk, mut norm) = (1i32, x);
+    while norm >= 10.0 { norm /= 10.0; kk += 1; }
+    while norm < 1.0 { norm *= 10.0; kk -= 1; }
+    let (mut pow, mut last) = (1u32, (0u32, 0i32));
+    for m in 1..=9usize {
+        let mut n = (scale(x, m as i32 - kk) + 0.5) as u32;
+        let mut k = kk;
+        let hi = pow * 10;
+        if n >= hi { n /= 10; k += 1; }
+        let ok = |d: u32| scale(f64::from(d), k - m as i32) as f32 == av;
+        if ok(n) { return (n, m, k); }
+        if n > pow && ok(n - 1) { return (n - 1, m, k); }
+        if n + 1 < hi && ok(n + 1) { return (n + 1, m, k); }
+        last = (n, k);
+        pow = hi;
     }
-    if v == 0.0 {
-        out.push('0');
-        return;
-    }
-    let (neg, av) = (v < 0.0, if v < 0.0 { -v } else { v });
-    let s = format!("{:e}", av);
-    let (mant, exp) = s.split_once('e').unwrap_or((s.as_str(), "0"));
-    let exp: i32 = exp.parse().unwrap_or(0);
-    let mut digits: String = mant.chars().filter(|c| *c != '.').collect();
-    let mut kk = exp + 1;
-    if digits.len() > 6 {
-        let up = digits.as_bytes()[6] >= b'5';
-        digits.truncate(6);
-        if up {
-            let n: u32 = digits.parse().unwrap_or(0) + 1;
-            if n == 1_000_000 {
-                digits = "1".to_string();
-                kk += 1;
-            } else {
-                digits = format!("{:06}", n);
-            }
+    (last.0, 9, last.1)
+}
+#[rustfmt::skip]
+fn push_digits(out: &mut String, digits: &[u8]) {
+    for &b in digits { out.push(b as char); }
+}
+#[inline(never)]
+#[rustfmt::skip]
+pub(crate) fn push_i32(out: &mut String, v: i32) {
+    if v == 0 { out.push('0'); return; }
+    let mut buf = [0u8; 10];
+    let (mut n, mut i) = (v.unsigned_abs(), buf.len());
+    while n > 0 { i -= 1; buf[i] = b'0' + (n % 10) as u8; n /= 10; }
+    if v < 0 { out.push('-'); }
+    for &b in &buf[i..] { out.push(b as char); }
+}
+#[inline(never)]
+#[rustfmt::skip]
+pub(crate) fn push_f32_css(out: &mut String, v: f32) {
+    if !v.is_finite() { out.push_str(nonfinite(v)); return; }
+    if v == 0.0 { out.push('0'); return; }
+    let neg = v < 0.0;
+    let av = if neg { -v } else { v };
+    let (n, len, mut kk) = shortest_digits(av);
+    let (mut value, mut digits_len) = (n, len);
+    if len > 6 {
+        let div = 10u32.pow((len - 6) as u32);
+        let (first6, digit7) = (value / div, (value / (div / 10)) % 10);
+        value = first6;
+        digits_len = 6;
+        if digit7 >= 5 {
+            value += 1;
+            if value == 1_000_000 { value = 1; digits_len = 1; kk += 1; }
         }
     }
-    let trimmed = digits.trim_end_matches('0');
-    let digits = if trimmed.is_empty() { "0" } else { trimmed };
-    if neg {
-        out.push('-');
-    }
+    let mut buf = [0u8; 9];
+    let mut t = value;
+    for i in (0..digits_len).rev() { buf[i] = b'0' + (t % 10) as u8; t /= 10; }
+    let mut len = digits_len;
+    while len > 1 && buf[len - 1] == b'0' { len -= 1; }
+    let digits = &buf[..len];
+    if neg { out.push('-'); }
     if (-5..=0).contains(&kk) {
         out.push_str("0.");
-        out.push_str(&"0".repeat((-kk) as usize));
-        out.push_str(digits);
+        for _ in 0..(-kk) { out.push('0'); }
+        push_digits(out, digits);
     } else if (1..=21).contains(&kk) {
         let k = kk as usize;
         if digits.len() <= k {
-            out.push_str(digits);
-            out.push_str(&"0".repeat(k - digits.len()));
+            push_digits(out, digits);
+            for _ in 0..(k - digits.len()) { out.push('0'); }
         } else {
-            out.push_str(&digits[..k]);
+            push_digits(out, &digits[..k]);
             out.push('.');
-            out.push_str(&digits[k..]);
+            push_digits(out, &digits[k..]);
         }
     } else {
-        out.push(digits.as_bytes()[0] as char);
-        if digits.len() > 1 {
-            out.push('.');
-            out.push_str(&digits[1..]);
-        }
+        out.push(digits[0] as char);
+        if digits.len() > 1 { out.push('.'); push_digits(out, &digits[1..]); }
         out.push('e');
-        out.push_str(&(kk - 1).to_string());
+        push_i32(out, kk - 1);
     }
+}
+pub(crate) fn write_f32(out: &mut String, v: f32) {
+    push_f32_css(out, v);
 }
 fn write_modern(out: &mut String, value: Option<f32>) {
     match value {
@@ -114,7 +152,11 @@ pub(crate) fn write_color(c: &Color, out: &mut String) {
                 clamp_unit(c.components[1]),
                 clamp_unit(c.components[2]),
             );
-            out.push_str(&format!("{}, {}, {}", r, g, b));
+            push_i32(out, i32::from(r));
+            out.push_str(", ");
+            push_i32(out, i32::from(g));
+            out.push_str(", ");
+            push_i32(out, i32::from(b));
             write_alpha(out, Some(c.alpha), true);
             out.push(')');
         }
@@ -163,6 +205,32 @@ pub(crate) fn write_color(c: &Color, out: &mut String) {
             }
             write_alpha(out, c.alpha_opt(), false);
             out.push(')');
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::push_f32_css;
+    fn css(v: f32) -> String {
+        let mut out = String::new();
+        push_f32_css(&mut out, v);
+        out
+    }
+    #[test]
+    fn css_float_matches_expected() {
+        for (value, expected) in [
+            (0.0, "0"),
+            (-0.0, "0"),
+            (0.5, "0.5"),
+            (0.29411766, "0.294118"),
+            (1.0, "1"),
+            (1e-5, "0.00001"),
+            (1e-7, "1e-7"),
+            (123456.0, "123456"),
+            (1e7, "10000000"),
+            (-42.25, "-42.25"),
+        ] {
+            assert_eq!(css(value), expected, "value: {value}");
         }
     }
 }

@@ -63,7 +63,7 @@ rust_shared_library(
     crate_name = "sand_wasm_oz",
     edition = "2021",
     platform = "//bazel/rust:wasm32_unwind",
-    rustc_flags = ["-Copt-level=z"],
+    rustc_flags = ["-Copt-level=z", "-Clto=fat"],
     tags = ["manual"],
     deps = [":sand"],
 )
@@ -72,7 +72,7 @@ genrule(
     name = "sand_wasm_opt",
     srcs = [":sand_wasm_oz"],
     outs = ["sand_wasm_opt.wasm"],
-    cmd = "$(location //bazel:wasm_opt) -Oz --strip-debug --memory-packing --one-caller-inline-max-function-size=150 --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext $< -o $@",
+    cmd = "$(location //bazel:wasm_opt) -Oz --converge --low-memory-unused --strip-debug --memory-packing --one-caller-inline-max-function-size=150 --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext $< -o $@",
     tags = ["manual"],
     tools = [
         "//bazel:wasm_opt",

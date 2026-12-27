@@ -5,8 +5,8 @@
 //! SVG path data parsing and serialization for path().
 
 use super::shapes::{ControlReference, ShapeCommand, ShapeControl};
-use crate::computed::serialize::fmt_num;
-use crate::computed::types::LengthPct;
+use crate::computed::types::{canon_f32, LengthPct};
+use crate::values::color::serialize::push_f32_css;
 
 #[rustfmt::skip] fn px(value: f32) -> LengthPct { LengthPct::Px(value) }
 #[rustfmt::skip] fn control(x: f32, y: f32, reference: ControlReference) -> ShapeControl { ShapeControl::Relative(px(x), px(y), reference) }
@@ -136,30 +136,37 @@ pub(crate) fn parse_svg_path(input: &str, limit: usize) -> Option<Vec<ShapeComma
 #[rustfmt::skip] fn control_xy(value: ShapeControl) -> (f32, f32) { match value { ShapeControl::Absolute(x, y) | ShapeControl::Relative(x, y, _) => (coord_text(x), coord_text(y)) } }
 #[rustfmt::skip] fn letter(upper: char, lower: char, abs: bool) -> char { if abs { upper } else { lower } }
 
+fn push_vals(out: &mut String, letter: char, values: &[f32]) {
+    out.push(letter);
+    for value in values {
+        out.push(' ');
+        push_f32_css(out, canon_f32(*value));
+    }
+}
+
 #[rustfmt::skip]
 pub(crate) fn write_svg_path(commands: &[ShapeCommand], out: &mut String) {
     for (index, command) in commands.iter().enumerate() {
         if index > 0 { out.push(' '); }
         match *command {
-            ShapeCommand::Move(abs, x, y) => out.push_str(&format!("{} {} {}", letter('M', 'm', abs), fmt_num(coord_text(x)), fmt_num(coord_text(y)))),
-            ShapeCommand::Line(abs, x, y) => out.push_str(&format!("{} {} {}", letter('L', 'l', abs), fmt_num(coord_text(x)), fmt_num(coord_text(y)))),
-            ShapeCommand::HLine(abs, x) => out.push_str(&format!("{} {}", letter('H', 'h', abs), fmt_num(coord_text(x)))),
-            ShapeCommand::VLine(abs, y) => out.push_str(&format!("{} {}", letter('V', 'v', abs), fmt_num(coord_text(y)))),
+            ShapeCommand::Move(abs, x, y) => push_vals(out, letter('M', 'm', abs), &[coord_text(x), coord_text(y)]),
+            ShapeCommand::Line(abs, x, y) => push_vals(out, letter('L', 'l', abs), &[coord_text(x), coord_text(y)]),
+            ShapeCommand::HLine(abs, x) => push_vals(out, letter('H', 'h', abs), &[coord_text(x)]),
+            ShapeCommand::VLine(abs, y) => push_vals(out, letter('V', 'v', abs), &[coord_text(y)]),
             ShapeCommand::CubicCurve(abs, x, y, c1, c2) => {
                 let ((ax, ay), (bx, by)) = (control_xy(c1), control_xy(c2));
-                out.push_str(&format!("{} {} {} {} {} {} {}", letter('C', 'c', abs), fmt_num(ax), fmt_num(ay), fmt_num(bx), fmt_num(by), fmt_num(coord_text(x)), fmt_num(coord_text(y))));
+                push_vals(out, letter('C', 'c', abs), &[ax, ay, bx, by, coord_text(x), coord_text(y)]);
             }
             ShapeCommand::QuadCurve(abs, x, y, c1) => {
                 let (ax, ay) = control_xy(c1);
-                out.push_str(&format!("{} {} {} {} {}", letter('Q', 'q', abs), fmt_num(ax), fmt_num(ay), fmt_num(coord_text(x)), fmt_num(coord_text(y))));
+                push_vals(out, letter('Q', 'q', abs), &[ax, ay, coord_text(x), coord_text(y)]);
             }
             ShapeCommand::SmoothCubic(abs, x, y, c2) => {
                 let (ax, ay) = control_xy(c2);
-                out.push_str(&format!("{} {} {} {} {}", letter('S', 's', abs), fmt_num(ax), fmt_num(ay), fmt_num(coord_text(x)), fmt_num(coord_text(y))));
+                push_vals(out, letter('S', 's', abs), &[ax, ay, coord_text(x), coord_text(y)]);
             }
-            ShapeCommand::SmoothQuad(abs, x, y) => out.push_str(&format!("{} {} {}", letter('T', 't', abs), fmt_num(coord_text(x)), fmt_num(coord_text(y)))),
-            ShapeCommand::Arc(abs, x, y, rx, ry, cw, large, rotate) => out.push_str(&format!(
-                "{} {} {} {} {} {} {} {}", letter('A', 'a', abs), fmt_num(coord_text(rx)), fmt_num(ry.map_or(0.0, coord_text)), fmt_num(rotate), u8::from(large), u8::from(cw), fmt_num(coord_text(x)), fmt_num(coord_text(y)))),
+            ShapeCommand::SmoothQuad(abs, x, y) => push_vals(out, letter('T', 't', abs), &[coord_text(x), coord_text(y)]),
+            ShapeCommand::Arc(abs, x, y, rx, ry, cw, large, rotate) => push_vals(out, letter('A', 'a', abs), &[coord_text(rx), ry.map_or(0.0, coord_text), rotate, f32::from(u8::from(large)), f32::from(u8::from(cw)), coord_text(x), coord_text(y)]),
             ShapeCommand::Close => out.push('Z'),
         }
     }
