@@ -159,7 +159,7 @@ pub(crate) fn fast_return(vm: &mut Vm, value: Value) -> FastReturn {
     let Some(caller) = vm.frames.last() else {
         return FastReturn::Slow;
     };
-    let resume = Resume::at_regs(regs, caller);
+    let resume = Resume::at_regs(vm, regs, caller);
     if ret_dst != NO_RESULT {
         resume.pin.set_reg(usize::from(ret_dst), value);
     }
@@ -185,7 +185,8 @@ fn finish_special_dst_packed(vm: &mut Vm, value: Value, ret_dst: u16) -> PackedR
             upvalue::close_upvalues(vm, reg_base);
         }
         vm.frames.pop();
-        return PackedResume::some(Resume::at_regs(vm.regs.as_mut_ptr(), &caller));
+        let regs = vm.regs.as_mut_ptr();
+        return PackedResume::some(Resume::at_regs(vm, regs, &caller));
     }
     let a = ret_dst as u8;
     let Some(callee_id) = value.as_object() else {
@@ -470,9 +471,9 @@ fn try_return_to_for_of(vm: &mut Vm, val_reg: u8, done_reg: u8) -> Option<Resume
     }
     vm.frames.pop();
     let regs = vm.regs.as_mut_ptr();
-    let caller = vm.frames.last_mut()?;
-    caller.set_pc(resume_pc);
-    let resume = Resume::at_regs(regs, caller);
+    vm.frames.last_mut()?.set_pc(resume_pc);
+    let caller = vm.frames.last()?;
+    let resume = Resume::at_regs(vm, regs, caller);
     if is_done {
         resume.pin.set_reg(target_iter_reg + 2, Value::TRUE);
     } else {
@@ -516,9 +517,9 @@ fn try_return_to_collect(vm: &mut Vm, val_reg: u8, done_reg: u8) -> Option<IterR
     }
     vm.handle_stack.push(value);
     let regs = vm.regs.as_mut_ptr();
-    let frame = vm.frames.last_mut()?;
-    frame.set_pc(0);
-    Some(IterReturn::Resumed(Resume::at_regs(regs, frame)))
+    vm.frames.last_mut()?.set_pc(0);
+    let frame = vm.frames.last()?;
+    Some(IterReturn::Resumed(Resume::at_regs(vm, regs, frame)))
 }
 
 /// Returns `{ value, done }` directly into a sync `for-of` loop when the caller matches its

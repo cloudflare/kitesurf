@@ -81,7 +81,8 @@ pub(super) fn sync_active_frame(vm: &mut Vm) {
     if frame.body() == 0 {
         return;
     }
-    let _ = crate::vm::dispatch_cold::Resume::at_regs(vm.regs.as_mut_ptr(), &frame);
+    let regs = vm.regs.as_mut_ptr();
+    let _ = crate::vm::dispatch_cold::Resume::at_regs(vm, regs, &frame);
 }
 
 /// The static active-frame cells a driver replaces while it runs.

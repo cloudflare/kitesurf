@@ -600,8 +600,8 @@ fn own_pic_accessor(shape_aux: u64, slot: u32) -> PicGetAccessor {
 /// Finds an `IcKind::OwnAccessor` or `IcKind::Accessor` PIC entry in one pass.
 /// Unrolls the first two slots where polymorphic getter sites almost always hit.
 #[inline(always)]
-pub(crate) fn pic_get_accessor(pic_index: u32, shape: ShapeId) -> Option<PicGetAccessor> {
-    let table = crate::vm::dispatch_cold::active_chunk_body()
+pub(crate) fn pic_get_accessor(vm: &Vm, pic_index: u32, shape: ShapeId) -> Option<PicGetAccessor> {
+    let table = crate::vm::dispatch_cold::active_chunk_body(vm)
         .pics
         .get(pic_index as usize)?;
     let want_own = u64::from(shape.0) | (u64::from(IcKind::OwnAccessor as u32) << 32);
@@ -650,8 +650,8 @@ pub(crate) enum PicSetAccessor {
 /// Finds an `IcKind::OwnAccessor` pair or `IcKind::Accessor` PIC entry in one pass.
 /// Own pair entries need the packed setter slot; proto entries use the getters index.
 #[inline(always)]
-pub(crate) fn pic_set_accessor(pic_index: u32, shape: ShapeId) -> Option<PicSetAccessor> {
-    let table = crate::vm::dispatch_cold::active_chunk_body()
+pub(crate) fn pic_set_accessor(vm: &Vm, pic_index: u32, shape: ShapeId) -> Option<PicSetAccessor> {
+    let table = crate::vm::dispatch_cold::active_chunk_body(vm)
         .pics
         .get(pic_index as usize)?;
     let want_own_pair =
@@ -702,8 +702,8 @@ pub(crate) enum Entered {
 /// Finds an `IcKind::Accessor` PIC slot in one pass using a single 64-bit shape+kind key.
 /// Unrolls the first three slots where polymorphic accessor sites almost always hit.
 #[inline(always)]
-pub(crate) fn pic_accessor_slot(pic_index: u32, shape: ShapeId) -> Option<u32> {
-    let table = crate::vm::dispatch_cold::active_chunk_body()
+pub(crate) fn pic_accessor_slot(vm: &Vm, pic_index: u32, shape: ShapeId) -> Option<u32> {
+    let table = crate::vm::dispatch_cold::active_chunk_body(vm)
         .pics
         .get(pic_index as usize)?;
     let want = u64::from(shape.0) | (u64::from(IcKind::Accessor as u32) << 32);
