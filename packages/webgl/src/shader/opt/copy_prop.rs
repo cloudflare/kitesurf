@@ -172,337 +172,50 @@ pub(super) fn alias_range(
 }
 
 impl Op {
+    /// The written range base `alias_range` must keep read rewrites clear of, for the ops whose
+    /// read ranges can collide with their own destination range.
+    fn alias_write_base(&self) -> Option<u16> {
+        match *self {
+            Op::Dot3 { dst, .. }
+            | Op::Cross3 { dst, .. }
+            | Op::ArgDot3 { dst, .. }
+            | Op::ReduceDot3 { dst, .. }
+            | Op::Norm3 { dst, .. }
+            | Op::Reflect3 { dst, .. }
+            | Op::Smoothstep { dst, .. }
+            | Op::VecMov { dst, .. }
+            | Op::VecMaskedMov { dst, .. }
+            | Op::VecUn { dst, .. }
+            | Op::VecBinS { dst, .. }
+            | Op::VecBin { dst, .. }
+            | Op::VecFmaddS { dst, .. }
+            | Op::VecMaskedFmaddS { dst, .. }
+            | Op::VecFmsubS { dst, .. }
+            | Op::VecFmadd { dst, .. }
+            | Op::VecSelect { dst, .. }
+            | Op::VecMixS { dst, .. }
+            | Op::VecClampS { dst, .. } => Some(dst),
+            _ => None,
+        }
+    }
+
     /// Rewrites this op's scalar and contiguous-range reads through `alias`, matching the two
     /// visitor passes `propagate_copies` runs in sequence without dispatching twice.
     #[inline(never)]
     pub(super) fn propagate_alias_reads(&mut self, alias: &AliasTable) -> bool {
+        let write = self.alias_write_base();
         let mut changed = false;
-        match self {
-            Op::StoreOutput { src, .. }
-            | Op::Mov { src, .. }
-            | Op::Neg { src, .. }
-            | Op::Not { src, .. }
-            | Op::Sin { src, .. }
-            | Op::Cos { src, .. }
-            | Op::SinCos { src, .. }
-            | Op::Tan { src, .. }
-            | Op::Asin { src, .. }
-            | Op::Acos { src, .. }
-            | Op::Atan { src, .. }
-            | Op::Sinh { src, .. }
-            | Op::Cosh { src, .. }
-            | Op::Tanh { src, .. }
-            | Op::Sqrt { src, .. }
-            | Op::Rsqrt { src, .. }
-            | Op::Abs { src, .. }
-            | Op::Floor { src, .. }
-            | Op::Fract { src, .. }
-            | Op::Exp { src, .. }
-            | Op::Exp2 { src, .. }
-            | Op::Log { src, .. }
-            | Op::Log2 { src, .. }
-            | Op::Sign { src, .. }
-            | Op::Trunc { src, .. }
-            | Op::Ceil { src, .. }
-            | Op::Round { src, .. }
-            | Op::DfDx { src, .. }
-            | Op::DfDy { src, .. }
-            | Op::Fwidth { src, .. }
-            | Op::MaskedMov { src, .. }
-            | Op::BitCast { src, .. }
-            | Op::IntUn { src, .. }
-            | Op::BitUn { src, .. }
-            | Op::TextureSize2D { lod: src, .. }
-            | Op::TextureSize3D { lod: src, .. }
-            | Op::LoopPush { cond: src, .. }
-            | Op::MaskPush { cond: src, .. }
-            | Op::LoadUniformIndexed { idx: src, .. }
-            | Op::LoadRegIndexed { idx: src, .. }
-            | Op::ExitIf { cond: src, .. }
-            | Op::MaskedClearIf { cond: src, .. } => {
-                changed |= alias_scalar(alias, src);
+        let mut visit = |role: RegRole, reg: &mut u16, len: u32| match role {
+            RegRole::ReadScalar => changed |= alias_scalar(alias, reg),
+            // A broadcast edge is a scalar read first, then a one-register range read.
+            RegRole::ReadBroadcast => {
+                changed |= alias_scalar(alias, reg);
+                changed |= alias_range(alias, reg, 1, write);
             }
-            Op::Add { a, b, .. }
-            | Op::Sub { a, b, .. }
-            | Op::Mul { a, b, .. }
-            | Op::Div { a, b, .. }
-            | Op::Mod { a, b, .. }
-            | Op::FloorMod { a, b, .. }
-            | Op::BitBin { a, b, .. }
-            | Op::IntBin { a, b, .. }
-            | Op::Lt { a, b, .. }
-            | Op::Le { a, b, .. }
-            | Op::Gt { a, b, .. }
-            | Op::Ge { a, b, .. }
-            | Op::Eq { a, b, .. }
-            | Op::Ne { a, b, .. }
-            | Op::And { a, b, .. }
-            | Op::Or { a, b, .. }
-            | Op::Min { a, b, .. }
-            | Op::Max { a, b, .. }
-            | Op::Pow { a, b, .. }
-            | Op::Atan2 { y: a, x: b, .. }
-            | Op::MaskedAdd { a, b, .. }
-            | Op::MaskedSub { a, b, .. }
-            | Op::MaskedMul { a, b, .. }
-            | Op::LoopLt { a, b, .. }
-            | Op::IfCmp { a, b, .. }
-            | Op::ExitIfCmp { a, b, .. }
-            | Op::Step { edge: a, x: b, .. }
-            | Op::Sample2D { u: a, v: b, .. }
-            | Op::StoreRegIndexed { idx: a, src: b, .. } => {
-                changed |= alias_scalar(alias, a);
-                changed |= alias_scalar(alias, b);
-            }
-            Op::MulAdd { a, b, c, .. }
-            | Op::MaskedMulAdd { a, b, c, .. }
-            | Op::Clamp {
-                x: a, lo: b, hi: c, ..
-            }
-            | Op::LoopLtAnd { a, b, flag: c, .. }
-            | Op::Select {
-                cond: a,
-                t: b,
-                f: c,
-                ..
-            }
-            | Op::Sample2DLod {
-                u: a, v: b, lod: c, ..
-            }
-            | Op::SampleCube {
-                x: a, y: b, z: c, ..
-            }
-            | Op::TexelFetch2D {
-                x: a, y: b, lod: c, ..
-            }
-            | Op::Sample2DShadow {
-                u: a,
-                v: b,
-                ref_z: c,
-                ..
-            }
-            | Op::Sample2DArray {
-                u: a,
-                v: b,
-                layer: c,
-                ..
-            }
-            | Op::Sample3D {
-                u: a, v: b, w: c, ..
-            }
-            | Op::BitfieldExtract {
-                val: a,
-                offset: b,
-                bits: c,
-                ..
-            } => {
-                changed |= alias_scalar(alias, a);
-                changed |= alias_scalar(alias, b);
-                changed |= alias_scalar(alias, c);
-            }
-            Op::BitfieldInsert {
-                base,
-                insert,
-                offset,
-                bits,
-                ..
-            } => {
-                changed |= alias_scalar(alias, base);
-                changed |= alias_scalar(alias, insert);
-                changed |= alias_scalar(alias, offset);
-                changed |= alias_scalar(alias, bits);
-            }
-            Op::Dot3 { dst, a, b, .. } | Op::Cross3 { dst, a, b, .. } => {
-                changed |= alias_range(alias, a, 3, Some(*dst));
-                changed |= alias_range(alias, b, 3, Some(*dst));
-            }
-            Op::ArgDot3 {
-                dst,
-                dir,
-                base,
-                count,
-                score,
-                ..
-            } => {
-                if *score != u16::MAX {
-                    changed |= alias_scalar(alias, score);
-                }
-                let write = Some(*dst);
-                changed |= alias_range(alias, dir, 3, write);
-                changed |= alias_range(alias, base, 3 * usize::from(*count), write);
-            }
-            Op::ReduceDot3 {
-                dst,
-                dir,
-                base,
-                count,
-                ..
-            } => {
-                let write = Some(*dst);
-                changed |= alias_range(alias, dir, 3, write);
-                changed |= alias_range(alias, base, 3 * usize::from(*count), write);
-            }
-            Op::Norm3 { dst, src } => {
-                changed |= alias_range(alias, src, 3, Some(*dst));
-            }
-            Op::Reflect3 { dst, i, n } => {
-                let write = Some(*dst);
-                changed |= alias_range(alias, i, 3, write);
-                changed |= alias_range(alias, n, 3, write);
-            }
-            Op::Smoothstep {
-                dst,
-                x,
-                e0,
-                e1,
-                count,
-                flags,
-                ..
-            } => {
-                let n = usize::from(*count);
-                let write = Some(*dst);
-                for (r, bit) in [(&mut *x, 0b100u8), (&mut *e0, 0b1), (&mut *e1, 0b10)] {
-                    if *flags & bit != 0 {
-                        changed |= alias_scalar(alias, r);
-                    }
-                }
-                for (base, bit) in [(&mut *x, 0b100u8), (&mut *e0, 0b1), (&mut *e1, 0b10)] {
-                    let len = if *flags & bit != 0 { 1 } else { n };
-                    changed |= alias_range(alias, base, len, write);
-                }
-            }
-            Op::VecMov {
-                count, dst, src, ..
-            }
-            | Op::VecMaskedMov {
-                count, dst, src, ..
-            }
-            | Op::VecUn {
-                count, dst, src, ..
-            } => {
-                changed |= alias_range(alias, src, usize::from(*count), Some(*dst));
-            }
-            Op::VecBinS {
-                count, dst, a, s, ..
-            } => {
-                changed |= alias_scalar(alias, s);
-                changed |= alias_range(alias, a, usize::from(*count), Some(*dst));
-            }
-            Op::VecBin {
-                count, dst, a, b, ..
-            } => {
-                let n = usize::from(*count);
-                let write = Some(*dst);
-                changed |= alias_range(alias, a, n, write);
-                changed |= alias_range(alias, b, n, write);
-            }
-            Op::VecFmaddS {
-                count,
-                dst,
-                a,
-                s,
-                c,
-                ..
-            }
-            | Op::VecMaskedFmaddS {
-                count,
-                dst,
-                a,
-                s,
-                c,
-                ..
-            }
-            | Op::VecFmsubS {
-                count,
-                dst,
-                a,
-                s,
-                c,
-                ..
-            } => {
-                changed |= alias_scalar(alias, s);
-                let n = usize::from(*count);
-                let write = Some(*dst);
-                changed |= alias_range(alias, a, n, write);
-                changed |= alias_range(alias, c, n, write);
-            }
-            Op::VecFmadd {
-                count,
-                dst,
-                a,
-                b,
-                c,
-            } => {
-                let n = usize::from(*count);
-                let write = Some(*dst);
-                changed |= alias_range(alias, a, n, write);
-                changed |= alias_range(alias, b, n, write);
-                changed |= alias_range(alias, c, n, write);
-            }
-            Op::VecSelect {
-                count,
-                dst,
-                cond,
-                t,
-                f: fv,
-                ..
-            } => {
-                changed |= alias_scalar(alias, cond);
-                let n = usize::from(*count);
-                let write = Some(*dst);
-                changed |= alias_range(alias, t, n, write);
-                changed |= alias_range(alias, fv, n, write);
-            }
-            Op::VecMixS {
-                count,
-                dst,
-                a,
-                b,
-                t,
-                ..
-            } => {
-                changed |= alias_scalar(alias, t);
-                let n = usize::from(*count);
-                let write = Some(*dst);
-                changed |= alias_range(alias, a, n, write);
-                changed |= alias_range(alias, b, n, write);
-            }
-            Op::VecClampS {
-                count,
-                dst,
-                src,
-                lo,
-                hi,
-                ..
-            } => {
-                changed |= alias_scalar(alias, lo);
-                changed |= alias_scalar(alias, hi);
-                changed |= alias_range(alias, src, usize::from(*count), Some(*dst));
-            }
-            Op::VecStoreOutput { count, src, .. } => {
-                changed |= alias_range(alias, src, usize::from(*count), None);
-            }
-            Op::ReturnVec4 { src } => {
-                changed |= alias_range(alias, src, 4, None);
-            }
-            Op::SampleCubeLod { dir, lod, .. }
-            | Op::SampleCubeShadow {
-                dir, ref_z: lod, ..
-            }
-            | Op::Sample2DArrayLod { uvl: dir, lod, .. }
-            | Op::Sample2DArrayShadow {
-                uvl: dir,
-                ref_z: lod,
-                ..
-            }
-            | Op::Sample3DLod { uvw: dir, lod, .. }
-            | Op::TexelFetch2DArray { xyl: dir, lod, .. }
-            | Op::TexelFetch3D { xyz: dir, lod, .. } => {
-                changed |= alias_scalar(alias, lod);
-                changed |= alias_range(alias, dir, 3, None);
-            }
+            RegRole::ReadRange => changed |= alias_range(alias, reg, len as usize, write),
             _ => {}
-        }
+        };
+        self.visit_regs_mut(&mut visit);
         changed
     }
 }

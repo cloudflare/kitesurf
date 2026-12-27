@@ -6,6 +6,273 @@
 
 use super::*;
 
+/// One register operand of an op, as a lane span.
+#[derive(Clone, Copy)]
+pub(super) struct RegSpan {
+    /// First register the span names.
+    pub(super) base: u16,
+    /// Lanes the span covers: 1 for `Scalar`, the lane count for `Range` and `Broadcast`.
+    pub(super) len: u32,
+    pub(super) kind: SpanKind,
+    /// Kept out of `for_each_range`: `ArgDot3`'s `dst` write when `score == u16::MAX`.
+    pub(super) hidden: bool,
+}
+
+/// How a `RegSpan` names its registers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SpanKind {
+    /// One register, named once.
+    Scalar,
+    /// The contiguous run `base..base + len`.
+    Range,
+    /// One register read once per lane of a `len`-lane operand (Smoothstep's broadcast edges).
+    Broadcast,
+}
+
+/// A span that names no lane, for initializing the inline operand lists.
+const NO_SPAN: RegSpan = RegSpan {
+    base: 0,
+    len: 0,
+    kind: SpanKind::Scalar,
+    hidden: false,
+};
+
+/// Most read operands one op has (`BitfieldInsert`, `ArgDot3`).
+const MAX_READS: usize = 4;
+/// Most write operands one op has (`SinCos` writes two registers).
+const MAX_WRITES: usize = 2;
+
+/// Lane count of an indexed array operand: `len` entries of `stride` registers.
+fn span_len(len: u16, stride: u8) -> u32 {
+    u32::from(len).saturating_mul(u32::from(stride))
+}
+
+impl RegSpan {
+    fn new(base: u16, len: u32, kind: SpanKind) -> RegSpan {
+        RegSpan {
+            base,
+            len,
+            kind,
+            hidden: false,
+        }
+    }
+
+    fn scalar(base: u16) -> RegSpan {
+        RegSpan::new(base, 1, SpanKind::Scalar)
+    }
+
+    fn range(base: u16, len: u32) -> RegSpan {
+        RegSpan::new(base, len, SpanKind::Range)
+    }
+
+    fn broadcast(base: u16, len: u32) -> RegSpan {
+        RegSpan::new(base, len, SpanKind::Broadcast)
+    }
+
+    /// Largest `register + 1` this span touches, or zero when it names no lane.
+    fn max_end(&self) -> usize {
+        match self.kind {
+            SpanKind::Range => span_max_end(self.base, self.len),
+            SpanKind::Scalar | SpanKind::Broadcast => {
+                if self.len == 0 {
+                    0
+                } else {
+                    usize::from(self.base) + 1
+                }
+            }
+        }
+    }
+
+    /// True when this span touches a register in `base..base + len`.
+    fn hits_query(&self, base: u16, len: u32) -> bool {
+        match self.kind {
+            SpanKind::Range => span_hits_query(self.base, self.len, base, len),
+            SpanKind::Scalar | SpanKind::Broadcast => {
+                self.len != 0 && in_query(self.base, base, len)
+            }
+        }
+    }
+
+    /// True when this span touches register `r`.
+    fn has_reg(&self, reg: u16) -> bool {
+        match self.kind {
+            SpanKind::Range => lane_has(reg, self.base, self.len),
+            SpanKind::Scalar | SpanKind::Broadcast => self.len != 0 && self.base == reg,
+        }
+    }
+
+    /// Marks every register this span touches in `flags`.
+    fn mark(&self, flags: &mut [bool], value: bool) {
+        match self.kind {
+            SpanKind::Range => mark_span(flags, self.base, self.len, value),
+            SpanKind::Scalar | SpanKind::Broadcast => {
+                if self.len != 0 {
+                    mark_reg(flags, self.base, value);
+                }
+            }
+        }
+    }
+
+    /// Adds one to every register this span touches in `counts`.
+    fn bump(&self, counts: &mut [u32]) {
+        match self.kind {
+            SpanKind::Range => bump_span(counts, self.base, self.len),
+            SpanKind::Scalar => bump_reg(counts, self.base),
+            SpanKind::Broadcast => {
+                for _ in 0..self.len {
+                    bump_reg(counts, self.base);
+                }
+            }
+        }
+    }
+
+    /// Appends every register this span names to `out`, in lane order.
+    fn push_lanes(&self, out: &mut Vec<u16>) {
+        match self.kind {
+            SpanKind::Range => push_span(out, self.base, self.len),
+            SpanKind::Scalar => out.push(self.base),
+            SpanKind::Broadcast => {
+                for _ in 0..self.len {
+                    out.push(self.base);
+                }
+            }
+        }
+    }
+
+    /// Calls `f` once per register this span names, in lane order.
+    fn each_lane(&self, mut f: impl FnMut(u16)) {
+        match self.kind {
+            SpanKind::Range => {
+                for k in 0..self.len {
+                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Acquire);
+                    f(self.base.wrapping_add(k as u16));
+                }
+            }
+            SpanKind::Scalar => f(self.base),
+            SpanKind::Broadcast => {
+                for _ in 0..self.len {
+                    f(self.base);
+                }
+            }
+        }
+    }
+
+    /// Reports this span to a `for_each_range` walker as `(base, lane count)`; a broadcast edge
+    /// counts as the one register it names, and a scalar span is not a range.
+    fn visit_range(&self, f: &mut dyn FnMut(u16, usize)) {
+        match self.kind {
+            SpanKind::Range => f(self.base, self.len as usize),
+            SpanKind::Broadcast => f(self.base, 1),
+            SpanKind::Scalar => {}
+        }
+    }
+}
+
+/// One op's register operands as fixed-size inline lists, so inspection never allocates.
+pub(super) struct OpOperands {
+    reads: [RegSpan; MAX_READS],
+    writes: [RegSpan; MAX_WRITES],
+    nreads: usize,
+    nwrites: usize,
+}
+
+impl OpOperands {
+    fn new() -> OpOperands {
+        OpOperands {
+            reads: [NO_SPAN; MAX_READS],
+            writes: [NO_SPAN; MAX_WRITES],
+            nreads: 0,
+            nwrites: 0,
+        }
+    }
+
+    pub(super) fn reads(&self) -> &[RegSpan] {
+        &self.reads[..self.nreads]
+    }
+
+    pub(super) fn writes(&self) -> &[RegSpan] {
+        &self.writes[..self.nwrites]
+    }
+
+    fn read_one(&mut self, base: u16) {
+        self.push_read(RegSpan::scalar(base));
+    }
+
+    fn read_range(&mut self, base: u16, len: u32) {
+        self.push_read(RegSpan::range(base, len));
+    }
+
+    fn write_one(&mut self, base: u16) {
+        self.push_write(RegSpan::scalar(base));
+    }
+
+    fn write_range(&mut self, base: u16, len: u32) {
+        self.push_write(RegSpan::range(base, len));
+    }
+
+    /// Adds the span a `visit_regs_mut` callback reported, in its read and/or write list.
+    fn push_role(&mut self, role: RegRole, base: u16, len: u32) {
+        match role {
+            RegRole::ReadScalar => self.read_one(base),
+            // An exit gate flag is read and written, and never retargeted through the read.
+            RegRole::ReadGate => {
+                self.read_one(base);
+                self.write_one(base);
+            }
+            RegRole::ReadBroadcast => self.push_read(RegSpan::broadcast(base, len)),
+            RegRole::ReadRange | RegRole::ReadIndexed => self.read_range(base, len),
+            RegRole::ReadWriteRange => {
+                self.read_range(base, len);
+                self.write_range(base, len);
+            }
+            RegRole::WriteScalar => self.write_one(base),
+            RegRole::WriteRange => self.write_range(base, len),
+            RegRole::WriteRangeHidden => {
+                let mut span = RegSpan::range(base, len);
+                span.hidden = true;
+                self.push_write(span);
+            }
+        }
+    }
+
+    /// Adds a read span. The list is sized for every op in the IR, so an overrun is a bug in
+    /// `visit_regs_mut` and panics instead of dropping an operand.
+    fn push_read(&mut self, span: RegSpan) {
+        self.reads[self.nreads] = span;
+        self.nreads += 1;
+    }
+
+    fn push_write(&mut self, span: RegSpan) {
+        self.writes[self.nwrites] = span;
+        self.nwrites += 1;
+    }
+}
+
+/// What a `visit_regs_mut` callback is looking at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum RegRole {
+    /// Single-register read the scalar-read walkers may retarget.
+    ReadScalar,
+    /// Scalar read broadcast across its lanes (Smoothstep's flagged edges): one register, still
+    /// retargeted by the scalar-read walkers.
+    ReadBroadcast,
+    /// Read-modify-write exit gate flag: read, but never retargeted, because rewriting the read
+    /// would retarget the write.
+    ReadGate,
+    /// Base of a contiguous read span of `len` registers.
+    ReadRange,
+    /// Base of an indexed array read (`LoadRegIndexed`): a read range only `operands` reports.
+    ReadIndexed,
+    /// Base of a span the op both reads and writes (`StoreRegIndexed`, seeded `ArgDot3`).
+    ReadWriteRange,
+    /// Single-register write.
+    WriteScalar,
+    /// Base of a contiguous write span of `len` registers.
+    WriteRange,
+    /// `ArgDot3`'s `dst` write when the scan self-seeds: a write hidden from `for_each_range`.
+    WriteRangeHidden,
+}
+
 impl Op {
     /// Jump target of a control-flow op, if it has one.
     pub(super) fn jump_target(&self) -> Option<u32> {
@@ -123,196 +390,99 @@ impl Op {
         )
     }
 
+    /// Register operands of this op as fixed-size inline span lists. One outlined table serves
+    /// every read and write walker below.
+    #[inline(never)]
+    pub(super) fn operands(&self) -> OpOperands {
+        let mut op = *self;
+        let mut ops = OpOperands::new();
+        {
+            let mut collect = |role: RegRole, base: &mut u16, len: u32| {
+                ops.push_role(role, *base, len);
+            };
+            op.visit_regs_mut(&mut collect);
+        }
+        ops
+    }
+
     /// True when this op reads a register in `base..base + len`.
     pub(super) fn reads_in_range(&self, base: u16, len: u32) -> bool {
-        let mut hit = false;
-        macro_rules! one {
-            ($r:expr) => {
-                hit |= in_query($r, base, len)
-            };
-        }
-        macro_rules! range {
-            ($b:expr, $n:expr) => {
-                hit |= span_hits_query($b, $n, base, len)
-            };
-        }
-        op_reads!(self, one, range);
-        hit
+        self.operands()
+            .reads()
+            .iter()
+            .any(|s| s.hits_query(base, len))
     }
 
     /// True when this op reads register `r`.
     pub(super) fn reads_reg(&self, reg: u16) -> bool {
-        let mut hit = false;
-        macro_rules! one {
-            ($r:expr) => {
-                hit |= $r == reg
-            };
-        }
-        macro_rules! range {
-            ($b:expr, $n:expr) => {
-                hit |= lane_has(reg, $b, $n)
-            };
-        }
-        op_reads!(self, one, range);
-        hit
+        self.operands().reads().iter().any(|s| s.has_reg(reg))
     }
 
     /// True when this op writes a register in `base..base + len`.
     pub(super) fn writes_in_range(&self, base: u16, len: u32) -> bool {
-        let mut hit = false;
-        macro_rules! one {
-            ($r:expr) => {
-                hit |= in_query($r, base, len)
-            };
-        }
-        macro_rules! range {
-            ($b:expr, $n:expr) => {
-                hit |= span_hits_query($b, $n, base, len)
-            };
-        }
-        op_writes!(self, one, range);
-        hit
+        self.operands()
+            .writes()
+            .iter()
+            .any(|s| s.hits_query(base, len))
     }
 
     /// True when this op writes register `r`.
     pub(super) fn writes_reg(&self, reg: u16) -> bool {
-        let mut hit = false;
-        macro_rules! one {
-            ($r:expr) => {
-                hit |= $r == reg
-            };
-        }
-        macro_rules! range {
-            ($b:expr, $n:expr) => {
-                hit |= lane_has(reg, $b, $n)
-            };
-        }
-        op_writes!(self, one, range);
-        hit
+        self.operands().writes().iter().any(|s| s.has_reg(reg))
     }
 
     /// Largest `register + 1` this op reads, or zero when it reads none.
     pub(super) fn max_read_end(&self) -> usize {
-        let mut max = 0usize;
-        macro_rules! one {
-            ($r:expr) => {
-                max = max.max(usize::from($r) + 1)
-            };
-        }
-        macro_rules! range {
-            ($b:expr, $n:expr) => {
-                max = max.max(span_max_end($b, $n))
-            };
-        }
-        op_reads!(self, one, range);
-        max
+        let ops = self.operands();
+        ops.reads().iter().map(RegSpan::max_end).max().unwrap_or(0)
     }
 
     /// Largest `register + 1` this op writes, or zero when it writes none.
     pub(super) fn max_write_end(&self) -> usize {
-        let mut max = 0usize;
-        macro_rules! one {
-            ($r:expr) => {
-                max = max.max(usize::from($r) + 1)
-            };
-        }
-        macro_rules! range {
-            ($b:expr, $n:expr) => {
-                max = max.max(span_max_end($b, $n))
-            };
-        }
-        op_writes!(self, one, range);
-        max
+        let ops = self.operands();
+        ops.writes().iter().map(RegSpan::max_end).max().unwrap_or(0)
     }
 
     /// Marks every register this op reads in `flags`.
     pub(super) fn mark_reads_into(&self, flags: &mut [bool], value: bool) {
-        macro_rules! one {
-            ($r:expr) => {
-                mark_reg(flags, $r, value)
-            };
+        for span in self.operands().reads() {
+            span.mark(flags, value);
         }
-        macro_rules! range {
-            ($b:expr, $n:expr) => {
-                mark_span(flags, $b, $n, value)
-            };
-        }
-        op_reads!(self, one, range);
     }
 
     /// Marks every register this op writes in `flags`.
     pub(super) fn mark_writes_into(&self, flags: &mut [bool], value: bool) {
-        macro_rules! one {
-            ($r:expr) => {
-                mark_reg(flags, $r, value)
-            };
+        for span in self.operands().writes() {
+            span.mark(flags, value);
         }
-        macro_rules! range {
-            ($b:expr, $n:expr) => {
-                mark_span(flags, $b, $n, value)
-            };
-        }
-        op_writes!(self, one, range);
     }
 
     /// Counts every register this op reads in `counts`.
     pub(super) fn bump_reads_into(&self, counts: &mut [u32]) {
-        macro_rules! one {
-            ($r:expr) => {
-                bump_reg(counts, $r)
-            };
+        for span in self.operands().reads() {
+            span.bump(counts);
         }
-        macro_rules! range {
-            ($b:expr, $n:expr) => {
-                bump_span(counts, $b, $n)
-            };
-        }
-        op_reads!(self, one, range);
     }
 
     /// Counts every register this op writes in `counts`.
     pub(super) fn bump_writes_into(&self, counts: &mut [u32]) {
-        macro_rules! one {
-            ($r:expr) => {
-                bump_reg(counts, $r)
-            };
+        for span in self.operands().writes() {
+            span.bump(counts);
         }
-        macro_rules! range {
-            ($b:expr, $n:expr) => {
-                bump_span(counts, $b, $n)
-            };
-        }
-        op_writes!(self, one, range);
     }
 
     /// Appends every register this op reads to `out`, in lane order.
     pub(super) fn collect_reads(&self, out: &mut Vec<u16>) {
-        macro_rules! one {
-            ($r:expr) => {
-                out.push($r)
-            };
+        for span in self.operands().reads() {
+            span.push_lanes(out);
         }
-        macro_rules! range {
-            ($b:expr, $n:expr) => {
-                push_span(out, $b, $n)
-            };
-        }
-        op_reads!(self, one, range);
     }
 
     /// Appends every register this op writes to `out`, in lane order.
     pub(super) fn collect_writes(&self, out: &mut Vec<u16>) {
-        macro_rules! one {
-            ($r:expr) => {
-                out.push($r)
-            };
+        for span in self.operands().writes() {
+            span.push_lanes(out);
         }
-        macro_rules! range {
-            ($b:expr, $n:expr) => {
-                push_span(out, $b, $n)
-            };
-        }
-        op_writes!(self, one, range);
     }
 
     /// Records every read/write site of this op in the adjacency fill pass.
@@ -322,41 +492,18 @@ impl Op {
         idx: &mut [u32],
         site: u32,
     ) {
-        macro_rules! one {
-            ($r:expr) => {
-                fill_site(cursor, idx, $r, site)
-            };
-        }
-        macro_rules! range {
-            ($b:expr, $n:expr) => {
-                for k in 0..$n {
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Acquire);
-                    fill_site(cursor, idx, $b.wrapping_add(k as u16), site);
-                }
-            };
-        }
-        if WRITES {
-            op_writes!(self, one, range);
-        } else {
-            op_reads!(self, one, range);
+        let ops = self.operands();
+        let spans = if WRITES { ops.writes() } else { ops.reads() };
+        for span in spans {
+            span.each_lane(|r| fill_site(cursor, idx, r, site));
         }
     }
 
     /// Marks every register this op reads live and queues newly live registers.
     pub(super) fn mark_live_reads(&self, live: &mut [bool], queue: &mut Vec<u16>) {
-        macro_rules! one {
-            ($r:expr) => {
-                mark_live_reg(live, queue, $r)
-            };
+        for span in self.operands().reads() {
+            span.each_lane(|r| mark_live_reg(live, queue, r));
         }
-        macro_rules! range {
-            ($b:expr, $n:expr) => {
-                for k in 0..$n {
-                    mark_live_reg(live, queue, $b.wrapping_add(k as u16));
-                }
-            };
-        }
-        op_reads!(self, one, range);
     }
 
     /// Marks every register this op writes tainted and queues newly tainted registers.
@@ -366,38 +513,17 @@ impl Op {
         queue: &mut Vec<u16>,
         count: &mut usize,
     ) {
-        macro_rules! one {
-            ($r:expr) => {
-                taint_reg(tainted, queue, count, $r)
-            };
+        for span in self.operands().writes() {
+            span.each_lane(|r| taint_reg(tainted, queue, count, r));
         }
-        macro_rules! range {
-            ($b:expr, $n:expr) => {
-                for k in 0..$n {
-                    taint_reg(tainted, queue, count, $b.wrapping_add(k as u16));
-                }
-            };
-        }
-        op_writes!(self, one, range);
     }
 
     /// True when every register this op reads is set in `flags`.
     pub(super) fn all_reads_in(&self, flags: &[bool]) -> bool {
         let mut all = true;
-        macro_rules! one {
-            ($r:expr) => {
-                all &= flags.get($r as usize).copied().unwrap_or(false)
-            };
+        for span in self.operands().reads() {
+            span.each_lane(|r| all &= flags.get(r as usize).copied().unwrap_or(false));
         }
-        macro_rules! range {
-            ($b:expr, $n:expr) => {
-                for k in 0..$n {
-                    let r = $b.wrapping_add(k as u16);
-                    all &= flags.get(r as usize).copied().unwrap_or(false);
-                }
-            };
-        }
-        op_reads!(self, one, range);
         all
     }
 
@@ -428,372 +554,8 @@ impl Op {
     }
 
     pub(super) fn visit_reads(&self, f: &mut impl FnMut(u16)) {
-        match *self {
-            Op::StoreOutput { src, .. }
-            | Op::Mov { src, .. }
-            | Op::Neg { src, .. }
-            | Op::Not { src, .. }
-            | Op::Sin { src, .. }
-            | Op::Cos { src, .. }
-            | Op::SinCos { src, .. }
-            | Op::Tan { src, .. }
-            | Op::Asin { src, .. }
-            | Op::Acos { src, .. }
-            | Op::Atan { src, .. }
-            | Op::Sinh { src, .. }
-            | Op::Cosh { src, .. }
-            | Op::Tanh { src, .. }
-            | Op::Sqrt { src, .. }
-            | Op::Rsqrt { src, .. }
-            | Op::Abs { src, .. }
-            | Op::Floor { src, .. }
-            | Op::Fract { src, .. }
-            | Op::Exp { src, .. }
-            | Op::Exp2 { src, .. }
-            | Op::Log { src, .. }
-            | Op::Log2 { src, .. }
-            | Op::Sign { src, .. }
-            | Op::Trunc { src, .. }
-            | Op::Ceil { src, .. }
-            | Op::Round { src, .. }
-            | Op::DfDx { src, .. }
-            | Op::DfDy { src, .. }
-            | Op::Fwidth { src, .. }
-            | Op::MaskedMov { src, .. }
-            | Op::BitCast { src, .. }
-            | Op::IntUn { src, .. } => f(src),
-            Op::IntBin { a, b, .. }
-            | Op::Add { a, b, .. }
-            | Op::Sub { a, b, .. }
-            | Op::Mul { a, b, .. }
-            | Op::Div { a, b, .. }
-            | Op::Mod { a, b, .. }
-            | Op::FloorMod { a, b, .. }
-            | Op::BitBin { a, b, .. }
-            | Op::Lt { a, b, .. }
-            | Op::Le { a, b, .. }
-            | Op::Gt { a, b, .. }
-            | Op::Ge { a, b, .. }
-            | Op::Eq { a, b, .. }
-            | Op::Ne { a, b, .. }
-            | Op::And { a, b, .. }
-            | Op::Or { a, b, .. }
-            | Op::Min { a, b, .. }
-            | Op::Max { a, b, .. }
-            | Op::Pow { a, b, .. }
-            | Op::Atan2 { y: a, x: b, .. }
-            | Op::MaskedAdd { a, b, .. }
-            | Op::MaskedSub { a, b, .. }
-            | Op::MaskedMul { a, b, .. }
-            | Op::LoopLt { a, b, .. }
-            | Op::IfCmp { a, b, .. } => {
-                f(a);
-                f(b);
-            }
-            Op::MulAdd { a, b, c, .. }
-            | Op::MaskedMulAdd { a, b, c, .. }
-            | Op::Clamp {
-                x: a, lo: b, hi: c, ..
-            }
-            | Op::LoopLtAnd { a, b, flag: c, .. }
-            | Op::ExitIfCmp { a, b, flag: c, .. } => {
-                f(a);
-                f(b);
-                f(c);
-            }
-            Op::ExitIf { cond, flag, .. } => {
-                f(cond);
-                f(flag);
-            }
-            Op::EndIfExit { flag, .. } => f(flag),
-            Op::Select { cond, t, f: fv, .. } => {
-                f(cond);
-                f(t);
-                f(fv);
-            }
-            Op::Dot3 { a, b, .. } | Op::Cross3 { a, b, .. } => {
-                for k in 0..3u16 {
-                    f(a.wrapping_add(k));
-                    f(b.wrapping_add(k));
-                }
-            }
-            Op::Reflect3 { i, n, .. } => {
-                for k in 0..3u16 {
-                    f(i.wrapping_add(k));
-                    f(n.wrapping_add(k));
-                }
-            }
-            Op::Smoothstep {
-                x,
-                e0,
-                e1,
-                count,
-                flags,
-                ..
-            } => {
-                for k in 0..u16::from(count) {
-                    for (base, bit) in [(x, 0b100u8), (e0, 0b1), (e1, 0b10)] {
-                        f(if flags & bit != 0 {
-                            base
-                        } else {
-                            base.wrapping_add(k)
-                        });
-                    }
-                }
-            }
-            Op::ArgDot3 {
-                dst,
-                dir,
-                base,
-                score,
-                count,
-                ..
-            } => {
-                if score != u16::MAX {
-                    f(score);
-                    for k in 0..3u16 {
-                        f(dst.wrapping_add(k));
-                    }
-                }
-                for k in 0..3u16 {
-                    f(dir.wrapping_add(k));
-                }
-                for k in 0..u16::from(count).saturating_mul(3) {
-                    f(base.wrapping_add(k));
-                }
-            }
-            Op::ReduceDot3 {
-                dir, base, count, ..
-            } => {
-                for k in 0..3u16 {
-                    f(dir.wrapping_add(k));
-                }
-                for k in 0..u16::from(count).saturating_mul(3) {
-                    f(base.wrapping_add(k));
-                }
-            }
-            Op::Step { edge, x, .. } => {
-                f(edge);
-                f(x);
-            }
-            Op::MaskedClearIf { dst, cond } => {
-                f(dst);
-                f(cond);
-            }
-            Op::Norm3 { src, .. } => {
-                for k in 0..3u16 {
-                    f(src.wrapping_add(k));
-                }
-            }
-            Op::VecMov { count, src, .. }
-            | Op::VecMaskedMov { count, src, .. }
-            | Op::VecUn { count, src, .. } => {
-                for k in 0..u16::from(count) {
-                    f(src.wrapping_add(k));
-                }
-            }
-            Op::VecFmaddS { count, a, s, c, .. }
-            | Op::VecMaskedFmaddS { count, a, s, c, .. }
-            | Op::VecFmsubS { count, a, s, c, .. } => {
-                f(s);
-                for k in 0..u16::from(count) {
-                    f(a.wrapping_add(k));
-                    f(c.wrapping_add(k));
-                }
-            }
-            Op::VecFmadd { count, a, b, c, .. } => {
-                for k in 0..u16::from(count) {
-                    f(a.wrapping_add(k));
-                    f(b.wrapping_add(k));
-                    f(c.wrapping_add(k));
-                }
-            }
-            Op::VecSelect {
-                count,
-                cond,
-                t,
-                f: fv,
-                ..
-            } => {
-                f(cond);
-                for k in 0..u16::from(count) {
-                    f(t.wrapping_add(k));
-                    f(fv.wrapping_add(k));
-                }
-            }
-            Op::VecBinS { count, a, s, .. } => {
-                f(s);
-                for k in 0..u16::from(count) {
-                    f(a.wrapping_add(k));
-                }
-            }
-            Op::VecBin { count, a, b, .. } => {
-                for k in 0..u16::from(count) {
-                    f(a.wrapping_add(k));
-                    f(b.wrapping_add(k));
-                }
-            }
-            Op::VecStoreOutput { src, count, .. } => {
-                for k in 0..u16::from(count) {
-                    f(src.wrapping_add(k));
-                }
-            }
-            Op::LoopPush { cond, .. } | Op::MaskPush { cond, .. } => f(cond),
-            Op::LoadUniformIndexed { idx, .. } => f(idx),
-            Op::StoreRegIndexed {
-                idx,
-                src,
-                base,
-                stride,
-                len,
-            } => {
-                f(idx);
-                f(src);
-                for k in 0..(len as usize).saturating_mul(stride as usize) {
-                    f(base.wrapping_add(k as u16));
-                }
-            }
-            Op::LoadRegIndexed {
-                idx,
-                base,
-                stride,
-                len,
-                ..
-            } => {
-                f(idx);
-                for k in 0..(len as usize).saturating_mul(stride as usize) {
-                    f(base.wrapping_add(k as u16));
-                }
-            }
-            Op::Sample2D { u, v, .. } => {
-                f(u);
-                f(v);
-            }
-            Op::Sample2DLod { u, v, lod, .. } => {
-                f(u);
-                f(v);
-                f(lod);
-            }
-            Op::SampleCube { x, y, z, .. } => {
-                f(x);
-                f(y);
-                f(z);
-            }
-            Op::TexelFetch2D { x, y, lod, .. } => {
-                f(x);
-                f(y);
-                f(lod);
-            }
-            Op::TextureSize2D { lod, .. } => f(lod),
-            Op::ReturnVec4 { src } => {
-                for k in 0..4u16 {
-                    f(src.wrapping_add(k));
-                }
-            }
-            Op::SampleCubeLod { dir, lod, .. } => {
-                for k in 0..3u16 {
-                    f(dir.wrapping_add(k));
-                }
-                f(lod);
-            }
-            Op::Sample2DShadow { u, v, ref_z, .. } => {
-                f(u);
-                f(v);
-                f(ref_z);
-            }
-            Op::SampleCubeShadow { dir, ref_z, .. } => {
-                for k in 0..3u16 {
-                    f(dir.wrapping_add(k));
-                }
-                f(ref_z);
-            }
-            Op::Sample2DArrayShadow { uvl, ref_z, .. } => {
-                for k in 0..3u16 {
-                    f(uvl.wrapping_add(k));
-                }
-                f(ref_z);
-            }
-            Op::Sample2DArray { u, v, layer, .. } => {
-                f(u);
-                f(v);
-                f(layer);
-            }
-            Op::Sample2DArrayLod { uvl, lod, .. } => {
-                for k in 0..3u16 {
-                    f(uvl.wrapping_add(k));
-                }
-                f(lod);
-            }
-            Op::Sample3D { u, v, w, .. } => {
-                f(u);
-                f(v);
-                f(w);
-            }
-            Op::Sample3DLod { uvw, lod, .. } => {
-                for k in 0..3u16 {
-                    f(uvw.wrapping_add(k));
-                }
-                f(lod);
-            }
-            Op::TexelFetch2DArray { xyl, lod, .. } => {
-                for k in 0..3u16 {
-                    f(xyl.wrapping_add(k));
-                }
-                f(lod);
-            }
-            Op::TexelFetch3D { xyz, lod, .. } => {
-                for k in 0..3u16 {
-                    f(xyz.wrapping_add(k));
-                }
-                f(lod);
-            }
-            Op::TextureSize3D { lod, .. } => f(lod),
-            Op::BitUn { src, .. } => f(src),
-            Op::BitfieldExtract {
-                val, offset, bits, ..
-            } => {
-                f(val);
-                f(offset);
-                f(bits);
-            }
-            Op::BitfieldInsert {
-                base,
-                insert,
-                offset,
-                bits,
-                ..
-            } => {
-                f(base);
-                f(insert);
-                f(offset);
-                f(bits);
-            }
-            Op::VecMixS { count, a, b, t, .. } => {
-                f(t);
-                for k in 0..u16::from(count) {
-                    f(a.wrapping_add(k));
-                    f(b.wrapping_add(k));
-                }
-            }
-            Op::VecClampS {
-                count, src, lo, hi, ..
-            } => {
-                f(lo);
-                f(hi);
-                for k in 0..u16::from(count) {
-                    f(src.wrapping_add(k));
-                }
-            }
-            Op::UniformSpan { .. } => {}
-            Op::LoadBuiltin { .. }
-            | Op::LoadInput { .. }
-            | Op::VecLoadInput { .. }
-            | Op::LoadConst { .. }
-            | Op::Jump { .. }
-            | Op::LoopEnd { .. }
-            | Op::MaskElse { .. }
-            | Op::MaskPop
-            | Op::Discard => {}
+        for span in self.operands().reads() {
+            span.each_lane(&mut *f);
         }
     }
 
@@ -803,179 +565,8 @@ impl Op {
     }
 
     pub(super) fn visit_writes(&self, f: &mut impl FnMut(u16)) {
-        match *self {
-            Op::LoadBuiltin { dst, .. }
-            | Op::LoadInput { dst, .. }
-            | Op::LoadUniformIndexed { dst, .. }
-            | Op::LoadRegIndexed { dst, .. }
-            | Op::LoadConst { dst, .. }
-            | Op::Mov { dst, .. }
-            | Op::MaskedMov { dst, .. }
-            | Op::Add { dst, .. }
-            | Op::Sub { dst, .. }
-            | Op::Mul { dst, .. }
-            | Op::MulAdd { dst, .. }
-            | Op::Div { dst, .. }
-            | Op::Mod { dst, .. }
-            | Op::FloorMod { dst, .. }
-            | Op::Neg { dst, .. }
-            | Op::BitBin { dst, .. }
-            | Op::IntBin { dst, .. }
-            | Op::IntUn { dst, .. }
-            | Op::BitCast { dst, .. }
-            | Op::Dot3 { dst, .. }
-            | Op::Lt { dst, .. }
-            | Op::Le { dst, .. }
-            | Op::Gt { dst, .. }
-            | Op::Ge { dst, .. }
-            | Op::Eq { dst, .. }
-            | Op::Ne { dst, .. }
-            | Op::Step { dst, .. }
-            | Op::And { dst, .. }
-            | Op::Or { dst, .. }
-            | Op::Not { dst, .. }
-            | Op::Select { dst, .. }
-            | Op::Sin { dst, .. }
-            | Op::Cos { dst, .. }
-            | Op::Tan { dst, .. }
-            | Op::Asin { dst, .. }
-            | Op::Acos { dst, .. }
-            | Op::Atan { dst, .. }
-            | Op::Sinh { dst, .. }
-            | Op::Cosh { dst, .. }
-            | Op::Tanh { dst, .. }
-            | Op::Sqrt { dst, .. }
-            | Op::Rsqrt { dst, .. }
-            | Op::Abs { dst, .. }
-            | Op::Floor { dst, .. }
-            | Op::Fract { dst, .. }
-            | Op::Exp { dst, .. }
-            | Op::Exp2 { dst, .. }
-            | Op::Log { dst, .. }
-            | Op::Log2 { dst, .. }
-            | Op::Sign { dst, .. }
-            | Op::Trunc { dst, .. }
-            | Op::Ceil { dst, .. }
-            | Op::Round { dst, .. }
-            | Op::Min { dst, .. }
-            | Op::Max { dst, .. }
-            | Op::Clamp { dst, .. }
-            | Op::Pow { dst, .. }
-            | Op::Atan2 { dst, .. }
-            | Op::DfDx { dst, .. }
-            | Op::DfDy { dst, .. }
-            | Op::Fwidth { dst, .. }
-            | Op::MaskedAdd { dst, .. }
-            | Op::MaskedSub { dst, .. }
-            | Op::MaskedMul { dst, .. }
-            | Op::MaskedMulAdd { dst, .. }
-            | Op::MaskedClearIf { dst, .. }
-            | Op::ReduceDot3 { dst, .. }
-            | Op::BitUn { dst, .. }
-            | Op::BitfieldExtract { dst, .. }
-            | Op::BitfieldInsert { dst, .. }
-            | Op::ExitIf { flag: dst, .. }
-            | Op::ExitIfCmp { flag: dst, .. }
-            | Op::EndIfExit { flag: dst, .. } => f(dst),
-            Op::SinCos {
-                dst_sin, dst_cos, ..
-            } => {
-                f(dst_sin);
-                f(dst_cos);
-            }
-            Op::Cross3 { dst, .. } | Op::Norm3 { dst, .. } => {
-                for k in 0..3u16 {
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Acquire);
-                    f(dst.wrapping_add(k));
-                }
-            }
-            Op::Reflect3 { dst, .. } => {
-                for k in 0..3u16 {
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Acquire);
-                    f(dst.wrapping_add(k));
-                }
-            }
-            Op::Smoothstep { dst, count, .. } => {
-                for k in 0..u16::from(count) {
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Acquire);
-                    f(dst.wrapping_add(k));
-                }
-            }
-            Op::ArgDot3 { dst, .. } => {
-                for k in 0..3u16 {
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Acquire);
-                    f(dst.wrapping_add(k));
-                }
-            }
-            Op::VecMov { count, dst, .. }
-            | Op::VecLoadInput { count, dst, .. }
-            | Op::VecMaskedMov { count, dst, .. }
-            | Op::VecBin { count, dst, .. }
-            | Op::VecBinS { count, dst, .. }
-            | Op::VecUn { count, dst, .. }
-            | Op::VecFmaddS { count, dst, .. }
-            | Op::VecMaskedFmaddS { count, dst, .. }
-            | Op::VecFmadd { count, dst, .. }
-            | Op::VecFmsubS { count, dst, .. }
-            | Op::VecSelect { count, dst, .. }
-            | Op::VecMixS { count, dst, .. }
-            | Op::VecClampS { count, dst, .. } => {
-                for k in 0..u16::from(count) {
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Acquire);
-                    f(dst.wrapping_add(k));
-                }
-            }
-            Op::Sample2D { dst, .. }
-            | Op::Sample2DLod { dst, .. }
-            | Op::SampleCube { dst, .. }
-            | Op::TexelFetch2D { dst, .. }
-            | Op::SampleCubeLod { dst, .. }
-            | Op::Sample2DArray { dst, .. }
-            | Op::Sample2DArrayLod { dst, .. }
-            | Op::Sample3D { dst, .. }
-            | Op::Sample3DLod { dst, .. }
-            | Op::TexelFetch2DArray { dst, .. }
-            | Op::TexelFetch3D { dst, .. } => {
-                for k in 0..4u16 {
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Acquire);
-                    f(dst.wrapping_add(k));
-                }
-            }
-            Op::Sample2DShadow { dst, .. }
-            | Op::SampleCubeShadow { dst, .. }
-            | Op::Sample2DArrayShadow { dst, .. } => f(dst),
-            Op::TextureSize2D { dst, .. } => {
-                f(dst);
-                f(dst.wrapping_add(1));
-            }
-            Op::TextureSize3D { dst, .. } => {
-                for k in 0..3u16 {
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Acquire);
-                    f(dst.wrapping_add(k));
-                }
-            }
-            Op::StoreRegIndexed {
-                base, stride, len, ..
-            } => {
-                for k in 0..(len as usize).saturating_mul(stride as usize) {
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Acquire);
-                    f(base.wrapping_add(k as u16));
-                }
-            }
-            Op::StoreOutput { .. }
-            | Op::VecStoreOutput { .. }
-            | Op::Jump { .. }
-            | Op::LoopPush { .. }
-            | Op::LoopLt { .. }
-            | Op::LoopLtAnd { .. }
-            | Op::LoopEnd { .. }
-            | Op::MaskPush { .. }
-            | Op::IfCmp { .. }
-            | Op::MaskElse { .. }
-            | Op::MaskPop
-            | Op::Discard
-            | Op::UniformSpan { .. }
-            | Op::ReturnVec4 { .. } => {}
+        for span in self.operands().writes() {
+            span.each_lane(&mut *f);
         }
     }
 
@@ -989,192 +580,12 @@ impl Op {
 
     #[inline(never)]
     pub(super) fn visit_scalar_reads_mut(&mut self, f: &mut ScalarReadState<'_>) {
-        match self {
-            Op::StoreOutput { src, .. }
-            | Op::Mov { src, .. }
-            | Op::Neg { src, .. }
-            | Op::Not { src, .. }
-            | Op::Sin { src, .. }
-            | Op::Cos { src, .. }
-            | Op::SinCos { src, .. }
-            | Op::Tan { src, .. }
-            | Op::Asin { src, .. }
-            | Op::Acos { src, .. }
-            | Op::Atan { src, .. }
-            | Op::Sinh { src, .. }
-            | Op::Cosh { src, .. }
-            | Op::Tanh { src, .. }
-            | Op::Sqrt { src, .. }
-            | Op::Rsqrt { src, .. }
-            | Op::Abs { src, .. }
-            | Op::Floor { src, .. }
-            | Op::Fract { src, .. }
-            | Op::Exp { src, .. }
-            | Op::Exp2 { src, .. }
-            | Op::Log { src, .. }
-            | Op::Log2 { src, .. }
-            | Op::Sign { src, .. }
-            | Op::Trunc { src, .. }
-            | Op::Ceil { src, .. }
-            | Op::Round { src, .. }
-            | Op::DfDx { src, .. }
-            | Op::DfDy { src, .. }
-            | Op::Fwidth { src, .. }
-            | Op::MaskedMov { src, .. }
-            | Op::BitCast { src, .. }
-            | Op::IntUn { src, .. } => f.map(src),
-            Op::IntBin { a, b, .. }
-            | Op::Add { a, b, .. }
-            | Op::Sub { a, b, .. }
-            | Op::Mul { a, b, .. }
-            | Op::Div { a, b, .. }
-            | Op::Mod { a, b, .. }
-            | Op::FloorMod { a, b, .. }
-            | Op::BitBin { a, b, .. }
-            | Op::Lt { a, b, .. }
-            | Op::Le { a, b, .. }
-            | Op::Gt { a, b, .. }
-            | Op::Ge { a, b, .. }
-            | Op::Eq { a, b, .. }
-            | Op::Ne { a, b, .. }
-            | Op::And { a, b, .. }
-            | Op::Or { a, b, .. }
-            | Op::Min { a, b, .. }
-            | Op::Max { a, b, .. }
-            | Op::Pow { a, b, .. }
-            | Op::Atan2 { y: a, x: b, .. }
-            | Op::MaskedAdd { a, b, .. }
-            | Op::MaskedSub { a, b, .. }
-            | Op::MaskedMul { a, b, .. }
-            | Op::LoopLt { a, b, .. }
-            | Op::IfCmp { a, b, .. } => {
-                f.map(a);
-                f.map(b);
+        let mut visit = |role: RegRole, reg: &mut u16, _len: u32| {
+            if matches!(role, RegRole::ReadScalar | RegRole::ReadBroadcast) {
+                f.map(reg);
             }
-            Op::MulAdd { a, b, c, .. }
-            | Op::MaskedMulAdd { a, b, c, .. }
-            | Op::Clamp {
-                x: a, lo: b, hi: c, ..
-            }
-            | Op::LoopLtAnd { a, b, flag: c, .. } => {
-                f.map(a);
-                f.map(b);
-                f.map(c);
-            }
-            // `flag` is read-modify-write on the exit gates: rewriting the read would retarget
-            // the write, turning a loop's re-arm into a write to the copied constant.
-            Op::ExitIfCmp { a, b, .. } => {
-                f.map(a);
-                f.map(b);
-            }
-            Op::ExitIf { cond, .. } => f.map(cond),
-            Op::EndIfExit { .. } => {}
-            Op::Select { cond, t, f: fv, .. } => {
-                f.map(cond);
-                f.map(t);
-                f.map(fv);
-            }
-            Op::LoopPush { cond, .. } | Op::MaskPush { cond, .. } => f.map(cond),
-            Op::LoadUniformIndexed { idx, .. } | Op::LoadRegIndexed { idx, .. } => f.map(idx),
-            Op::StoreRegIndexed { idx, src, .. } => {
-                f.map(idx);
-                f.map(src);
-            }
-            Op::Sample2D { u, v, .. } => {
-                f.map(u);
-                f.map(v);
-            }
-            Op::Sample2DLod { u, v, lod, .. } => {
-                f.map(u);
-                f.map(v);
-                f.map(lod);
-            }
-            Op::SampleCube { x, y, z, .. } => {
-                f.map(x);
-                f.map(y);
-                f.map(z);
-            }
-            Op::TexelFetch2D { x, y, lod, .. } => {
-                f.map(x);
-                f.map(y);
-                f.map(lod);
-            }
-            Op::TextureSize2D { lod, .. } => f.map(lod),
-            Op::SampleCubeLod { lod, .. } => f.map(lod),
-            Op::Sample2DShadow { u, v, ref_z, .. } => {
-                f.map(u);
-                f.map(v);
-                f.map(ref_z);
-            }
-            Op::SampleCubeShadow { ref_z, .. } | Op::Sample2DArrayShadow { ref_z, .. } => {
-                f.map(ref_z);
-            }
-            Op::Sample2DArray { u, v, layer, .. } => {
-                f.map(u);
-                f.map(v);
-                f.map(layer);
-            }
-            Op::Sample2DArrayLod { lod, .. } => f.map(lod),
-            Op::Sample3D { u, v, w, .. } => {
-                f.map(u);
-                f.map(v);
-                f.map(w);
-            }
-            Op::Sample3DLod { lod, .. } => f.map(lod),
-            Op::TexelFetch2DArray { lod, .. } => f.map(lod),
-            Op::TexelFetch3D { lod, .. } => f.map(lod),
-            Op::TextureSize3D { lod, .. } => f.map(lod),
-            Op::BitUn { src, .. } => f.map(src),
-            Op::BitfieldExtract {
-                val, offset, bits, ..
-            } => {
-                f.map(val);
-                f.map(offset);
-                f.map(bits);
-            }
-            Op::BitfieldInsert {
-                base,
-                insert,
-                offset,
-                bits,
-                ..
-            } => {
-                f.map(base);
-                f.map(insert);
-                f.map(offset);
-                f.map(bits);
-            }
-            Op::VecMixS { t, .. } => f.map(t),
-            Op::Smoothstep {
-                x, e0, e1, flags, ..
-            } => {
-                for (r, bit) in [(x, 0b100u8), (e0, 0b1), (e1, 0b10)] {
-                    if *flags & bit != 0 {
-                        f.map(r);
-                    }
-                }
-            }
-            Op::VecClampS { lo, hi, .. } => {
-                f.map(lo);
-                f.map(hi);
-            }
-            Op::VecBinS { s, .. }
-            | Op::VecFmaddS { s, .. }
-            | Op::VecMaskedFmaddS { s, .. }
-            | Op::VecFmsubS { s, .. } => f.map(s),
-            Op::VecSelect { cond, .. } => f.map(cond),
-            Op::ArgDot3 { score, .. } => {
-                if *score != u16::MAX {
-                    f.map(score);
-                }
-            }
-            Op::Step { edge, x, .. } => {
-                f.map(edge);
-                f.map(x);
-            }
-            Op::MaskedClearIf { cond, .. } => f.map(cond),
-            _ => {}
-        }
+        };
+        self.visit_regs_mut(&mut visit);
     }
 
     /// Visits each multi-register operand as `(base, len)`.
@@ -1184,179 +595,14 @@ impl Op {
 
     #[inline(never)]
     pub(super) fn visit_ranges(&self, f: &mut dyn FnMut(u16, usize)) {
-        match *self {
-            Op::Dot3 { a, b, .. } => {
-                f(a, 3);
-                f(b, 3);
+        let ops = self.operands();
+        for span in ops.writes() {
+            if !span.hidden {
+                span.visit_range(&mut *f);
             }
-            Op::ArgDot3 {
-                dst,
-                dir,
-                base,
-                count,
-                score,
-                ..
-            } => {
-                if score != u16::MAX {
-                    f(dst, 3);
-                }
-                f(dir, 3);
-                f(base, 3 * usize::from(count));
-            }
-            Op::ReduceDot3 {
-                dir, base, count, ..
-            } => {
-                f(dir, 3);
-                f(base, 3 * usize::from(count));
-            }
-            Op::Cross3 { dst, a, b } => {
-                f(dst, 3);
-                f(a, 3);
-                f(b, 3);
-            }
-            Op::Norm3 { dst, src } => {
-                f(dst, 3);
-                f(src, 3);
-            }
-            Op::Reflect3 { dst, i, n } => {
-                f(dst, 3);
-                f(i, 3);
-                f(n, 3);
-            }
-            Op::Smoothstep {
-                dst,
-                x,
-                e0,
-                e1,
-                count,
-                flags,
-            } => {
-                let n = usize::from(count);
-                f(dst, n);
-                for (base, bit) in [(x, 0b100u8), (e0, 0b1), (e1, 0b10)] {
-                    f(base, if flags & bit != 0 { 1 } else { n });
-                }
-            }
-            Op::VecMov { count, dst, src }
-            | Op::VecMaskedMov { count, dst, src }
-            | Op::VecUn {
-                count, dst, src, ..
-            } => {
-                f(dst, usize::from(count));
-                f(src, usize::from(count));
-            }
-            Op::VecFmaddS {
-                count, dst, a, c, ..
-            }
-            | Op::VecMaskedFmaddS {
-                count, dst, a, c, ..
-            }
-            | Op::VecFmsubS {
-                count, dst, a, c, ..
-            } => {
-                f(dst, usize::from(count));
-                f(a, usize::from(count));
-                f(c, usize::from(count));
-            }
-            Op::VecFmadd {
-                count,
-                dst,
-                a,
-                b,
-                c,
-            } => {
-                f(dst, usize::from(count));
-                f(a, usize::from(count));
-                f(b, usize::from(count));
-                f(c, usize::from(count));
-            }
-            Op::VecSelect {
-                count,
-                dst,
-                t,
-                f: fv,
-                ..
-            } => {
-                f(dst, usize::from(count));
-                f(t, usize::from(count));
-                f(fv, usize::from(count));
-            }
-            Op::VecBinS { count, dst, a, .. } => {
-                f(dst, usize::from(count));
-                f(a, usize::from(count));
-            }
-            Op::VecBin {
-                count, dst, a, b, ..
-            } => {
-                f(dst, usize::from(count));
-                f(a, usize::from(count));
-                f(b, usize::from(count));
-            }
-            Op::VecLoadInput { count, dst, .. } => f(dst, usize::from(count)),
-            Op::VecStoreOutput { count, src, .. } => f(src, usize::from(count)),
-            Op::Sample2D { dst, .. }
-            | Op::Sample2DLod { dst, .. }
-            | Op::SampleCube { dst, .. }
-            | Op::TexelFetch2D { dst, .. }
-            | Op::Sample2DArray { dst, .. }
-            | Op::Sample3D { dst, .. } => f(dst, 4),
-            Op::SampleCubeLod { dst, dir, .. } => {
-                f(dst, 4);
-                f(dir, 3);
-            }
-            Op::Sample2DArrayLod { dst, uvl, .. } => {
-                f(dst, 4);
-                f(uvl, 3);
-            }
-            Op::Sample3DLod { dst, uvw, .. } => {
-                f(dst, 4);
-                f(uvw, 3);
-            }
-            Op::TexelFetch2DArray { dst, xyl, .. } => {
-                f(dst, 4);
-                f(xyl, 3);
-            }
-            Op::TexelFetch3D { dst, xyz, .. } => {
-                f(dst, 4);
-                f(xyz, 3);
-            }
-            Op::Sample2DShadow { dst, .. } => f(dst, 1),
-            Op::SampleCubeShadow { dst, dir, .. } => {
-                f(dst, 1);
-                f(dir, 3);
-            }
-            Op::Sample2DArrayShadow { dst, uvl, .. } => {
-                f(dst, 1);
-                f(uvl, 3);
-            }
-            Op::TextureSize2D { dst, .. } => f(dst, 2),
-            Op::TextureSize3D { dst, .. } => f(dst, 3),
-            Op::VecMixS {
-                count, dst, a, b, ..
-            } => {
-                f(dst, usize::from(count));
-                f(a, usize::from(count));
-                f(b, usize::from(count));
-            }
-            Op::VecClampS {
-                count, dst, src, ..
-            } => {
-                f(dst, usize::from(count));
-                f(src, usize::from(count));
-            }
-            Op::ReturnVec4 { src } => f(src, 4),
-            Op::LoadRegIndexed {
-                base, stride, len, ..
-            }
-            | Op::StoreRegIndexed {
-                base, stride, len, ..
-            } => {
-                let size = (len as usize).saturating_mul(stride as usize);
-                if size > 0 {
-                    f(base, size);
-                }
-            }
-            _ => {}
+        }
+        for span in ops.reads() {
+            span.visit_range(&mut *f);
         }
     }
 
@@ -1367,118 +613,85 @@ impl Op {
 
     #[inline(never)]
     pub(super) fn visit_read_ranges_mut(&mut self, f: &mut dyn FnMut(&mut u16, usize)) {
-        match self {
-            Op::Dot3 { a, b, .. } => {
-                f(a, 3);
-                f(b, 3);
-            }
-            Op::ArgDot3 {
-                dir, base, count, ..
-            } => {
-                f(dir, 3);
-                f(base, 3 * usize::from(*count));
-            }
-            Op::ReduceDot3 {
-                dir, base, count, ..
-            } => {
-                f(dir, 3);
-                f(base, 3 * usize::from(*count));
-            }
-            Op::Cross3 { a, b, .. } => {
-                f(a, 3);
-                f(b, 3);
-            }
-            Op::Norm3 { src, .. } => f(src, 3),
-            Op::Reflect3 { i, n, .. } => {
-                f(i, 3);
-                f(n, 3);
-            }
-            Op::Smoothstep {
-                x,
-                e0,
-                e1,
-                count,
-                flags,
-                ..
-            } => {
-                let n = usize::from(*count);
-                for (base, bit) in [(x, 0b100u8), (e0, 0b1), (e1, 0b10)] {
-                    f(base, if *flags & bit != 0 { 1 } else { n });
-                }
-            }
-            Op::VecMov { count, src, .. }
-            | Op::VecMaskedMov { count, src, .. }
-            | Op::VecUn { count, src, .. } => f(src, usize::from(*count)),
-            Op::VecBinS { count, a, .. } => f(a, usize::from(*count)),
-            Op::VecBin { count, a, b, .. } => {
-                let n = usize::from(*count);
-                f(a, n);
-                f(b, n);
-            }
-            Op::VecFmaddS { count, a, c, .. }
-            | Op::VecMaskedFmaddS { count, a, c, .. }
-            | Op::VecFmsubS { count, a, c, .. } => {
-                let n = usize::from(*count);
-                f(a, n);
-                f(c, n);
-            }
-            Op::VecFmadd { count, a, b, c, .. } => {
-                let n = usize::from(*count);
-                f(a, n);
-                f(b, n);
-                f(c, n);
-            }
-            Op::VecSelect {
-                count, t, f: fv, ..
-            } => {
-                let n = usize::from(*count);
-                f(t, n);
-                f(fv, n);
-            }
-            Op::VecStoreOutput { count, src, .. } => f(src, usize::from(*count)),
-            Op::ReturnVec4 { src } => f(src, 4),
-            Op::SampleCubeLod { dir, .. } | Op::SampleCubeShadow { dir, .. } => f(dir, 3),
-            Op::Sample2DArrayLod { uvl, .. } | Op::Sample2DArrayShadow { uvl, .. } => f(uvl, 3),
-            Op::Sample3DLod { uvw, .. } => f(uvw, 3),
-            Op::TexelFetch2DArray { xyl, .. } => f(xyl, 3),
-            Op::TexelFetch3D { xyz, .. } => f(xyz, 3),
-            Op::VecMixS { count, a, b, .. } => {
-                let n = usize::from(*count);
-                f(a, n);
-                f(b, n);
-            }
-            Op::VecClampS { count, src, .. } => f(src, usize::from(*count)),
+        let mut visit = |role: RegRole, base: &mut u16, len: u32| match role {
+            RegRole::ReadRange => f(base, len as usize),
+            // A broadcast edge names one register, whatever its lane count.
+            RegRole::ReadBroadcast => f(base, 1),
             _ => {}
-        }
+        };
+        self.visit_regs_mut(&mut visit);
     }
 
     /// Replaces every register operand, including the base of a range, with `f(r)`.
     pub(super) fn map_regs(&mut self, f: impl Fn(u16) -> u16) {
+        let mut visit = |_role: RegRole, reg: &mut u16, _len: u32| *reg = f(*reg);
+        self.visit_regs_mut(&mut visit);
+    }
+
+    /// Visits every register field of this op once, with its role and lane count: the single
+    /// outlined table behind `operands` and the mutable operand walkers.
+    #[inline(never)]
+    pub(super) fn visit_regs_mut(&mut self, f: &mut dyn FnMut(RegRole, &mut u16, u32)) {
+        macro_rules! rd {
+            ($e:expr) => {
+                f(RegRole::ReadScalar, $e, 1)
+            };
+        }
+        macro_rules! rds {
+            ($($e:expr),+) => {
+                $(rd!($e);)+
+            };
+        }
+        macro_rules! rr {
+            ($e:expr, $n:expr) => {
+                f(RegRole::ReadRange, $e, $n)
+            };
+        }
+        macro_rules! wr {
+            ($e:expr) => {
+                f(RegRole::WriteScalar, $e, 1)
+            };
+        }
+        macro_rules! wrr {
+            ($e:expr, $n:expr) => {
+                f(RegRole::WriteRange, $e, $n)
+            };
+        }
         match self {
-            Op::LoadBuiltin { dst, .. } | Op::LoadInput { dst, .. } => *dst = f(*dst),
-            Op::VecLoadInput { dst, .. } => *dst = f(*dst),
-            Op::VecStoreOutput { src, .. } => *src = f(*src),
-            Op::LoadConst { dst, .. } => *dst = f(*dst),
+            Op::LoadBuiltin { dst, .. } | Op::LoadInput { dst, .. } | Op::LoadConst { dst, .. } => {
+                wr!(dst)
+            }
+            Op::StoreOutput { src, .. } => rd!(src),
+            Op::VecLoadInput { dst, count, .. } => wrr!(dst, u32::from(*count)),
+            Op::VecStoreOutput { src, count, .. } => rr!(src, u32::from(*count)),
             Op::LoadUniformIndexed { dst, idx, .. } => {
-                *dst = f(*dst);
-                *idx = f(*idx);
+                wr!(dst);
+                rd!(idx);
             }
-            Op::LoadRegIndexed { dst, idx, base, .. } => {
-                *dst = f(*dst);
-                *idx = f(*idx);
-                *base = f(*base);
+            Op::LoadRegIndexed {
+                dst,
+                idx,
+                base,
+                stride,
+                len,
+                ..
+            } => {
+                wr!(dst);
+                rd!(idx);
+                f(RegRole::ReadIndexed, base, span_len(*len, *stride));
             }
-            Op::StoreRegIndexed { base, idx, src, .. } => {
-                *base = f(*base);
-                *idx = f(*idx);
-                *src = f(*src);
+            Op::StoreRegIndexed {
+                base,
+                idx,
+                src,
+                stride,
+                len,
+            } => {
+                f(RegRole::ReadWriteRange, base, span_len(*len, *stride));
+                rds!(idx, src);
             }
-            Op::StoreOutput { src, .. } => *src = f(*src),
             Op::Mov { dst, src }
             | Op::Neg { dst, src }
-            | Op::Norm3 { dst, src }
-            | Op::VecMov { dst, src, .. }
-            | Op::VecUn { dst, src, .. }
             | Op::Not { dst, src }
             | Op::Sin { dst, src }
             | Op::Cos { dst, src }
@@ -1508,18 +721,16 @@ impl Op {
             | Op::MaskedMov { dst, src }
             | Op::BitCast { dst, src, .. }
             | Op::IntUn { dst, src, .. }
-            | Op::VecMaskedMov { dst, src, .. } => {
-                *dst = f(*dst);
-                *src = f(*src);
+            | Op::BitUn { dst, src, .. } => {
+                wr!(dst);
+                rd!(src);
             }
             Op::Add { dst, a, b }
             | Op::Sub { dst, a, b }
             | Op::Mul { dst, a, b }
             | Op::Div { dst, a, b }
             | Op::Mod { dst, a, b }
-            | Op::Dot3 { dst, a, b }
-            | Op::Cross3 { dst, a, b }
-            | Op::VecBin { dst, a, b, .. }
+            | Op::FloorMod { dst, a, b }
             | Op::BitBin { dst, a, b, .. }
             | Op::IntBin { dst, a, b, .. }
             | Op::Lt { dst, a, b }
@@ -1534,38 +745,12 @@ impl Op {
             | Op::Max { dst, a, b }
             | Op::Pow { dst, a, b }
             | Op::Atan2 { dst, y: a, x: b }
-            | Op::FloorMod { dst, a, b }
+            | Op::Step { dst, edge: a, x: b }
             | Op::MaskedAdd { dst, a, b }
             | Op::MaskedSub { dst, a, b }
-            | Op::MaskedMul { dst, a, b }
-            | Op::VecBinS { dst, a, s: b, .. }
-            | Op::Step { dst, edge: a, x: b } => {
-                *dst = f(*dst);
-                *a = f(*a);
-                *b = f(*b);
-            }
-            Op::ArgDot3 {
-                dst,
-                dir,
-                base,
-                score,
-                ..
-            } => {
-                *dst = f(*dst);
-                *dir = f(*dir);
-                *base = f(*base);
-                if *score != u16::MAX {
-                    *score = f(*score);
-                }
-            }
-            Op::ReduceDot3 { dst, dir, base, .. } => {
-                *dst = f(*dst);
-                *dir = f(*dir);
-                *base = f(*base);
-            }
-            Op::MaskedClearIf { dst, cond } => {
-                *dst = f(*dst);
-                *cond = f(*cond);
+            | Op::MaskedMul { dst, a, b } => {
+                wr!(dst);
+                rds!(a, b);
             }
             Op::MulAdd { dst, a, b, c }
             | Op::MaskedMulAdd { dst, a, b, c }
@@ -1574,144 +759,290 @@ impl Op {
                 x: a,
                 lo: b,
                 hi: c,
-            }
-            | Op::VecFmaddS {
-                dst, a, s: b, c, ..
-            }
-            | Op::VecMaskedFmaddS {
-                dst, a, s: b, c, ..
-            }
-            | Op::VecFmadd { dst, a, b, c, .. }
-            | Op::VecFmsubS {
-                dst, a, s: b, c, ..
             } => {
-                *dst = f(*dst);
-                *a = f(*a);
-                *b = f(*b);
-                *c = f(*c);
+                wr!(dst);
+                rds!(a, b, c);
             }
             Op::SinCos {
                 dst_sin,
                 dst_cos,
                 src,
             } => {
-                *dst_sin = f(*dst_sin);
-                *dst_cos = f(*dst_cos);
-                *src = f(*src);
+                wr!(dst_sin);
+                wr!(dst_cos);
+                rd!(src);
             }
             Op::Select {
                 dst,
                 cond,
                 t,
                 f: fv,
+            } => {
+                wr!(dst);
+                rds!(cond, t, fv);
             }
-            | Op::VecSelect {
+            Op::MaskedClearIf { dst, cond } => {
+                wr!(dst);
+                rd!(cond);
+            }
+            Op::Dot3 { dst, a, b } => {
+                wr!(dst);
+                rr!(a, 3);
+                rr!(b, 3);
+            }
+            Op::Cross3 { dst, a, b } => {
+                wrr!(dst, 3);
+                rr!(a, 3);
+                rr!(b, 3);
+            }
+            Op::Norm3 { dst, src } => {
+                wrr!(dst, 3);
+                rr!(src, 3);
+            }
+            Op::Reflect3 { dst, i, n } => {
+                wrr!(dst, 3);
+                rr!(i, 3);
+                rr!(n, 3);
+            }
+            Op::ArgDot3 {
+                dst,
+                dir,
+                base,
+                score,
+                count,
+                ..
+            } => {
+                if *score == u16::MAX {
+                    f(RegRole::WriteRangeHidden, dst, 3);
+                } else {
+                    f(RegRole::ReadWriteRange, dst, 3);
+                    rd!(score);
+                }
+                rr!(dir, 3);
+                rr!(base, 3 * u32::from(*count));
+            }
+            Op::ReduceDot3 {
+                dst,
+                dir,
+                base,
+                count,
+                ..
+            } => {
+                wr!(dst);
+                rr!(dir, 3);
+                rr!(base, 3 * u32::from(*count));
+            }
+            Op::Smoothstep {
+                dst,
+                x,
+                e0,
+                e1,
+                count,
+                flags,
+                ..
+            } => {
+                let n = u32::from(*count);
+                wrr!(dst, n);
+                for (r, bit) in [(x, 0b100u8), (e0, 0b1), (e1, 0b10)] {
+                    if *flags & bit != 0 {
+                        f(RegRole::ReadBroadcast, r, n);
+                    } else {
+                        f(RegRole::ReadRange, r, n);
+                    }
+                }
+            }
+            Op::VecMov {
+                count, dst, src, ..
+            }
+            | Op::VecMaskedMov {
+                count, dst, src, ..
+            }
+            | Op::VecUn {
+                count, dst, src, ..
+            } => {
+                let n = u32::from(*count);
+                wrr!(dst, n);
+                rr!(src, n);
+            }
+            Op::VecBin {
+                count, dst, a, b, ..
+            } => {
+                let n = u32::from(*count);
+                wrr!(dst, n);
+                rr!(a, n);
+                rr!(b, n);
+            }
+            Op::VecBinS {
+                count, dst, a, s, ..
+            } => {
+                let n = u32::from(*count);
+                wrr!(dst, n);
+                rr!(a, n);
+                rd!(s);
+            }
+            Op::VecFmaddS {
+                count,
+                dst,
+                a,
+                s,
+                c,
+                ..
+            }
+            | Op::VecMaskedFmaddS {
+                count,
+                dst,
+                a,
+                s,
+                c,
+                ..
+            }
+            | Op::VecFmsubS {
+                count,
+                dst,
+                a,
+                s,
+                c,
+                ..
+            } => {
+                let n = u32::from(*count);
+                wrr!(dst, n);
+                rr!(a, n);
+                rd!(s);
+                rr!(c, n);
+            }
+            Op::VecFmadd {
+                count,
+                dst,
+                a,
+                b,
+                c,
+                ..
+            } => {
+                let n = u32::from(*count);
+                wrr!(dst, n);
+                rr!(a, n);
+                rr!(b, n);
+                rr!(c, n);
+            }
+            Op::VecSelect {
+                count,
                 dst,
                 cond,
                 t,
                 f: fv,
                 ..
             } => {
-                *dst = f(*dst);
-                *cond = f(*cond);
-                *t = f(*t);
-                *fv = f(*fv);
+                let n = u32::from(*count);
+                wrr!(dst, n);
+                rd!(cond);
+                rr!(t, n);
+                rr!(fv, n);
+            }
+            Op::VecMixS {
+                count,
+                dst,
+                a,
+                b,
+                t,
+                ..
+            } => {
+                let n = u32::from(*count);
+                wrr!(dst, n);
+                rr!(a, n);
+                rr!(b, n);
+                rd!(t);
+            }
+            Op::VecClampS {
+                count,
+                dst,
+                src,
+                lo,
+                hi,
+                ..
+            } => {
+                let n = u32::from(*count);
+                wrr!(dst, n);
+                rr!(src, n);
+                rds!(lo, hi);
             }
             Op::Sample2D { dst, u, v, .. } => {
-                *dst = f(*dst);
-                *u = f(*u);
-                *v = f(*v);
+                wrr!(dst, 4);
+                rds!(u, v);
             }
             Op::Sample2DLod { dst, u, v, lod, .. } => {
-                *dst = f(*dst);
-                *u = f(*u);
-                *v = f(*v);
-                *lod = f(*lod);
+                wrr!(dst, 4);
+                rds!(u, v, lod);
             }
             Op::SampleCube { dst, x, y, z, .. } => {
-                *dst = f(*dst);
-                *x = f(*x);
-                *y = f(*y);
-                *z = f(*z);
+                wrr!(dst, 4);
+                rds!(x, y, z);
             }
             Op::TexelFetch2D { dst, x, y, lod, .. } => {
-                *dst = f(*dst);
-                *x = f(*x);
-                *y = f(*y);
-                *lod = f(*lod);
+                wrr!(dst, 4);
+                rds!(x, y, lod);
             }
             Op::TextureSize2D { dst, lod, .. } => {
-                *dst = f(*dst);
-                *lod = f(*lod);
+                wrr!(dst, 2);
+                rd!(lod);
+            }
+            Op::TextureSize3D { dst, lod, .. } => {
+                wrr!(dst, 3);
+                rd!(lod);
             }
             Op::SampleCubeLod { dst, dir, lod, .. } => {
-                *dst = f(*dst);
-                *dir = f(*dir);
-                *lod = f(*lod);
+                wrr!(dst, 4);
+                rr!(dir, 3);
+                rd!(lod);
             }
             Op::Sample2DShadow {
                 dst, u, v, ref_z, ..
             } => {
-                *dst = f(*dst);
-                *u = f(*u);
-                *v = f(*v);
-                *ref_z = f(*ref_z);
+                wrr!(dst, 1);
+                rds!(u, v, ref_z);
             }
             Op::SampleCubeShadow {
                 dst, dir, ref_z, ..
             } => {
-                *dst = f(*dst);
-                *dir = f(*dir);
-                *ref_z = f(*ref_z);
+                wrr!(dst, 1);
+                rr!(dir, 3);
+                rd!(ref_z);
             }
             Op::Sample2DArrayShadow {
                 dst, uvl, ref_z, ..
             } => {
-                *dst = f(*dst);
-                *uvl = f(*uvl);
-                *ref_z = f(*ref_z);
+                wrr!(dst, 1);
+                rr!(uvl, 3);
+                rd!(ref_z);
             }
             Op::Sample2DArray {
                 dst, u, v, layer, ..
             } => {
-                *dst = f(*dst);
-                *u = f(*u);
-                *v = f(*v);
-                *layer = f(*layer);
+                wrr!(dst, 4);
+                rds!(u, v, layer);
             }
             Op::Sample2DArrayLod { dst, uvl, lod, .. } => {
-                *dst = f(*dst);
-                *uvl = f(*uvl);
-                *lod = f(*lod);
+                wrr!(dst, 4);
+                rr!(uvl, 3);
+                rd!(lod);
             }
             Op::Sample3D { dst, u, v, w, .. } => {
-                *dst = f(*dst);
-                *u = f(*u);
-                *v = f(*v);
-                *w = f(*w);
+                wrr!(dst, 4);
+                rds!(u, v, w);
             }
             Op::Sample3DLod { dst, uvw, lod, .. } => {
-                *dst = f(*dst);
-                *uvw = f(*uvw);
-                *lod = f(*lod);
+                wrr!(dst, 4);
+                rr!(uvw, 3);
+                rd!(lod);
             }
             Op::TexelFetch2DArray { dst, xyl, lod, .. } => {
-                *dst = f(*dst);
-                *xyl = f(*xyl);
-                *lod = f(*lod);
+                wrr!(dst, 4);
+                rr!(xyl, 3);
+                rd!(lod);
             }
             Op::TexelFetch3D { dst, xyz, lod, .. } => {
-                *dst = f(*dst);
-                *xyz = f(*xyz);
-                *lod = f(*lod);
-            }
-            Op::TextureSize3D { dst, lod, .. } => {
-                *dst = f(*dst);
-                *lod = f(*lod);
-            }
-            Op::BitUn { dst, src, .. } => {
-                *dst = f(*dst);
-                *src = f(*src);
+                wrr!(dst, 4);
+                rr!(xyz, 3);
+                rd!(lod);
             }
             Op::BitfieldExtract {
                 dst,
@@ -1720,10 +1051,8 @@ impl Op {
                 bits,
                 ..
             } => {
-                *dst = f(*dst);
-                *val = f(*val);
-                *offset = f(*offset);
-                *bits = f(*bits);
+                wr!(dst);
+                rds!(val, offset, bits);
             }
             Op::BitfieldInsert {
                 dst,
@@ -1733,55 +1062,28 @@ impl Op {
                 bits,
                 ..
             } => {
-                *dst = f(*dst);
-                *base = f(*base);
-                *insert = f(*insert);
-                *offset = f(*offset);
-                *bits = f(*bits);
+                wr!(dst);
+                rds!(base, insert, offset, bits);
             }
-            Op::VecMixS { dst, a, b, t, .. } => {
-                *dst = f(*dst);
-                *a = f(*a);
-                *b = f(*b);
-                *t = f(*t);
+            Op::LoopLtAnd { a, b, flag, .. } => {
+                rds!(a, b, flag);
             }
-            Op::VecClampS {
-                dst, src, lo, hi, ..
-            } => {
-                *dst = f(*dst);
-                *src = f(*src);
-                *lo = f(*lo);
-                *hi = f(*hi);
-            }
-            Op::Smoothstep { dst, x, e0, e1, .. } => {
-                *dst = f(*dst);
-                *x = f(*x);
-                *e0 = f(*e0);
-                *e1 = f(*e1);
-            }
-            Op::Reflect3 { dst, i, n } => {
-                *dst = f(*dst);
-                *i = f(*i);
-                *n = f(*n);
-            }
-            Op::UniformSpan { .. } => {}
-            Op::LoopPush { cond, .. } | Op::MaskPush { cond, .. } => *cond = f(*cond),
-            Op::LoopLt { a, b, .. } | Op::IfCmp { a, b, .. } => {
-                *a = f(*a);
-                *b = f(*b);
-            }
-            Op::LoopLtAnd { a, b, flag, .. } | Op::ExitIfCmp { a, b, flag, .. } => {
-                *a = f(*a);
-                *b = f(*b);
-                *flag = f(*flag);
+            Op::ExitIfCmp { a, b, flag, .. } => {
+                rds!(a, b);
+                f(RegRole::ReadGate, flag, 1);
             }
             Op::ExitIf { cond, flag, .. } => {
-                *cond = f(*cond);
-                *flag = f(*flag);
+                rd!(cond);
+                f(RegRole::ReadGate, flag, 1);
             }
-            Op::EndIfExit { flag, .. } => *flag = f(*flag),
-            Op::ReturnVec4 { src } => *src = f(*src),
-            Op::Jump { .. }
+            Op::EndIfExit { flag, .. } => f(RegRole::ReadGate, flag, 1),
+            Op::LoopLt { a, b, .. } | Op::IfCmp { a, b, .. } => {
+                rds!(a, b);
+            }
+            Op::LoopPush { cond, .. } | Op::MaskPush { cond, .. } => rd!(cond),
+            Op::ReturnVec4 { src } => rr!(src, 4),
+            Op::UniformSpan { .. }
+            | Op::Jump { .. }
             | Op::LoopEnd { .. }
             | Op::MaskElse { .. }
             | Op::MaskPop
