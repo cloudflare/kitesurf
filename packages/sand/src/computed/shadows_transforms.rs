@@ -7,9 +7,7 @@
 use smallvec::SmallVec;
 
 use super::serialize::{fmt_num, push_color, write_lp};
-use super::shapes::{
-    is_zero_len, parse_angle_deg, parse_px_length, parse_px_nonneg, single_arg, split_tokens, Sep,
-};
+use super::shapes::{is_zero_len, parse_angle_deg, parse_px_length, parse_px_nonneg, single_arg};
 use crate::computed::types::{LengthPct, Rgba8};
 use crate::limits::StyleLimits;
 use crate::values::calc::{
@@ -121,9 +119,38 @@ fn parse_scale_factor(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> O
     parse_finite(number).map(|value| value * scale)
 }
 
+/// Splits `args` on depth-0 commas, keeping empty fields, inline up to 16 parts.
+fn split_args<'a>(args: &'a str, limits: &StyleLimits) -> Option<SmallVec<[&'a str; 16]>> {
+    let max_depth = usize::from(limits.max_nesting_depth);
+    let (mut depth, mut start) = (0usize, 0usize);
+    let mut out: SmallVec<[&'a str; 16]> = SmallVec::new();
+    for (i, &byte) in args.as_bytes().iter().enumerate() {
+        if byte == b'(' {
+            depth += 1;
+            if depth > max_depth {
+                return None;
+            }
+            continue;
+        }
+        if byte == b')' {
+            depth = depth.checked_sub(1)?;
+            continue;
+        }
+        if byte == b',' && depth == 0 {
+            out.push(args.get(start..i)?);
+            start = i + 1;
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    out.push(args.get(start..)?);
+    (out.len() <= limits.max_tokens).then_some(out)
+}
+
 #[inline(never)]
 fn exact_args<'a, const N: usize>(args: &'a str, limits: &StyleLimits) -> Option<[&'a str; N]> {
-    let parts = split_tokens(args, Sep::Comma, limits, true)?;
+    let parts = split_args(args, limits)?;
     if parts.len() != N {
         return None;
     }
@@ -136,7 +163,7 @@ fn exact_args<'a, const N: usize>(args: &'a str, limits: &StyleLimits) -> Option
 
 #[inline(never)]
 fn pair_args<'a>(args: &'a str, limits: &StyleLimits) -> Option<(&'a str, Option<&'a str>)> {
-    let parts = split_tokens(args, Sep::Comma, limits, true)?;
+    let parts = split_args(args, limits)?;
     match parts.as_slice() {
         [x] => Some((*x, None)),
         [x, y] => Some((*x, Some(*y))),
@@ -246,16 +273,38 @@ fn shadow_layer_tokens<'a>(
     loop {
         let (token, more) = next_shadow_segment(&mut rest, |b| b.is_ascii_whitespace(), max_depth)?;
         if !token.is_empty() {
-            tokens.push(token);
-            if tokens.len() > 8 || tokens.len() > limits.max_tokens {
+            if tokens.len() >= 8 || tokens.len() >= limits.max_tokens {
                 return None;
             }
+            tokens.push(token);
         }
         if !more {
             break;
         }
     }
     (!tokens.is_empty()).then_some(())
+}
+
+/// Caps the pre-sized capacity of a parsed shadow or transform list.
+const PRESIZE_CAP: usize = 32;
+
+/// Counts `target` bytes at paren depth zero, capped at `cap`.
+fn count_top_level(input: &str, target: u8, cap: usize) -> usize {
+    let (mut depth, mut count) = (0usize, 0usize);
+    for &byte in input.as_bytes() {
+        if byte == target && depth == 0 {
+            count += 1;
+            if count >= cap {
+                return cap;
+            }
+        }
+        depth = match byte {
+            b'(' => depth + 1,
+            b')' => depth.saturating_sub(1),
+            _ => depth,
+        };
+    }
+    count
 }
 
 fn parse_shadow_layers<T: From<BoxShadow>>(
@@ -274,8 +323,9 @@ fn parse_shadow_layers<T: From<BoxShadow>>(
         return Some(Vec::new());
     }
     let max_depth = usize::from(limits.max_nesting_depth);
+    let cap = PRESIZE_CAP.min(limits.max_tokens.max(1));
     let mut rest = s;
-    let mut out: Vec<T> = Vec::new();
+    let mut out: Vec<T> = Vec::with_capacity(count_top_level(s, b',', cap) + 1);
     let mut tokens: SmallVec<[&str; 8]> = SmallVec::new();
     loop {
         let (layer, more) = next_shadow_segment(&mut rest, |b| b == b',', max_depth)?;
@@ -462,7 +512,8 @@ pub fn parse_transform_list(
     if s.eq_ignore_ascii_case("none") {
         return Some(Vec::new());
     }
-    let mut ops = Vec::new();
+    let cap = PRESIZE_CAP.min(limits.max_tokens.max(1));
+    let mut ops = Vec::with_capacity(count_top_level(s, b'(', cap));
     let mut rest = s;
     while !rest.is_empty() {
         if ops.len() >= limits.max_tokens.max(1) {
@@ -856,6 +907,30 @@ mod tests {
         let expected = [0.0, 2.0, -2.0, 0.0, 10.0, 20.0];
         for (actual, wanted) in matrix.iter().zip(expected.iter()) {
             assert!((actual - wanted).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn splits_transform_args_with_nested_and_unbalanced_parens() {
+        let ops = parse_transform_list(
+            "matrix(1, 2, 3, 4, 5, calc(6)) rotate3d(1, 0, 0, calc(45deg))",
+            &ctx(),
+            &limits(),
+        )
+        .unwrap();
+        assert_eq!(ops[0], TransformOp::Matrix([1.0, 2.0, 3.0, 4.0, 5.0, 6.0]));
+        assert_eq!(ops[1], TransformOp::Rotate3D(1.0, 0.0, 0.0, 45.0));
+        for input in [
+            "matrix(1, 2, 3, 4, 5, 6,)",
+            "matrix(1, 2, 3, 4, 5)",
+            "matrix(1, 2, 3, 4, 5, 6))",
+            "matrix(calc(1, 2, 3, 4, 5, 6",
+            "matrix(1, 2, 3, 4, 5, 6",
+        ] {
+            assert!(
+                parse_transform_list(input, &ctx(), &limits()).is_none(),
+                "{input}"
+            );
         }
     }
 }

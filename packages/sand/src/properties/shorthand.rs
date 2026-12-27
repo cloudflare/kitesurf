@@ -25,9 +25,26 @@ pub fn expand_shorthand(
     raw_value: &str,
     limits: &StyleLimits,
 ) -> Option<Vec<ExpandedDecl>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(expansion_capacity(shorthand));
     expand_shorthand_into(shorthand, raw_value, limits, &mut out);
     (!out.is_empty()).then_some(out)
+}
+
+/// Upper bound on longhands produced by a shorthand, skipping `all` (lazy).
+fn expansion_capacity(shorthand: ShorthandId) -> usize {
+    if matches!(shorthand, All) {
+        0
+    } else {
+        longhands_for(shorthand).len()
+    }
+}
+
+/// Reserve room for a shorthand's longhands on a cleared reusable buffer.
+fn reserve_expansion(shorthand: ShorthandId, out: &mut Vec<ExpandedDecl>) {
+    let cap = expansion_capacity(shorthand);
+    if out.capacity() < cap {
+        out.reserve(cap);
+    }
 }
 
 /// Clear `out` and append the shorthand's longhand declarations into it.
@@ -38,6 +55,7 @@ fn expand_raw_into(
     out: &mut Vec<ExpandedDecl>,
 ) {
     out.clear();
+    reserve_expansion(shorthand, out);
     match shorthand {
         ShorthandId::GridTemplate => {
             let _ = expand_grid_template_into(raw_value, limits, out);
@@ -994,11 +1012,10 @@ fn expand_borrowed_border_side<'a>(
 #[cold]
 #[inline(never)]
 fn parse_bg_layer<'a>(
-    layer: &'a str,
+    ltoks: &[&'a str],
     allow_color: bool,
     limits: &StyleLimits,
 ) -> Option<(Option<&'a str>, &'a str)> {
-    let ltoks = ws_tokens(layer, limits)?;
     if ltoks.is_empty() {
         return None;
     }
@@ -2064,8 +2081,104 @@ fn expand_mask(tokens: &[&str], limits: &StyleLimits, out: &mut Vec<ExpandedDecl
     Some(())
 }
 
+struct BgLayers<'a, 'l> {
+    current: SmallVec<[&'a str; 8]>,
+    images: SmallVec<[&'a str; 4]>,
+    pending: Option<(Option<&'a str>, &'a str)>,
+    layer_count: usize,
+    has_bytes: bool,
+    limits: &'l StyleLimits,
+}
+
+impl<'a, 'l> BgLayers<'a, 'l> {
+    fn push_token(&mut self, token: &'a str) -> Option<()> {
+        if self.current.len() >= self.limits.max_tokens {
+            return None;
+        }
+        self.current.push(token);
+        Some(())
+    }
+
+    fn flush(&mut self) -> Option<()> {
+        if !self.has_bytes {
+            return Some(());
+        }
+        self.layer_count += 1;
+        if self.layer_count > self.limits.max_tokens || self.current.is_empty() {
+            return None;
+        }
+        let (color, image) = parse_bg_layer(&self.current[..], true, self.limits)?;
+        if let Some((prev_color, prev_image)) = self.pending.replace((color, image)) {
+            if prev_color.is_some() {
+                return None;
+            }
+            self.images.push(prev_image);
+        }
+        self.current.clear();
+        self.has_bytes = false;
+        Some(())
+    }
+
+    fn scan(&mut self, token: &'a str) -> Option<()> {
+        let bytes = token.as_bytes();
+        let max_depth = usize::from(self.limits.max_nesting_depth);
+        let (mut start, mut depth, mut i) = (None, 0usize, 0);
+        while i < bytes.len() {
+            let byte = bytes[i];
+            if byte == b'(' {
+                depth += 1;
+                if depth > max_depth {
+                    return None;
+                }
+                start.get_or_insert(i);
+                self.has_bytes = true;
+            } else if byte == b')' {
+                depth -= 1;
+                start.get_or_insert(i);
+                self.has_bytes = true;
+            } else if depth == 0 && byte == b',' {
+                if let Some(s) = start.take() {
+                    self.push_token(token.get(s..i)?)?;
+                }
+                self.flush()?;
+            } else if depth == 0 && byte.is_ascii_whitespace() {
+                if let Some(s) = start.take() {
+                    self.push_token(token.get(s..i)?)?;
+                }
+                self.has_bytes = true;
+            } else {
+                start.get_or_insert(i);
+                self.has_bytes = true;
+            }
+            i += 1;
+        }
+        if let Some(s) = start {
+            self.push_token(token.get(s..)?)?;
+        }
+        Some(())
+    }
+}
+
+fn token_parens_balanced(token: &str) -> bool {
+    let mut depth = 0i32;
+    for &byte in token.as_bytes() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0
+}
+
+#[cold]
 #[inline(never)]
-fn expand_background(
+fn expand_background_joined(
     tokens: &[&str],
     limits: &StyleLimits,
     out: &mut Vec<ExpandedDecl>,
@@ -2075,8 +2188,9 @@ fn expand_background(
     let mut final_color = None;
     let mut images = Vec::with_capacity(layers.len());
     for (idx, layer) in layers.iter().enumerate() {
+        let toks = ws_tokens(layer, limits)?;
         let is_last = idx + 1 == layers.len();
-        let (color, image) = parse_bg_layer(layer, is_last, limits)?;
+        let (color, image) = parse_bg_layer(&toks, is_last, limits)?;
         if is_last {
             final_color = color;
         }
@@ -2084,6 +2198,37 @@ fn expand_background(
     }
     push_decl(out, BackgroundColor, final_color.unwrap_or("initial"));
     push_joined(out, BackgroundImage, &images);
+    Some(())
+}
+
+#[inline(never)]
+fn expand_background(
+    tokens: &[&str],
+    limits: &StyleLimits,
+    out: &mut Vec<ExpandedDecl>,
+) -> Option<()> {
+    if !tokens.iter().all(|t| token_parens_balanced(t)) {
+        return expand_background_joined(tokens, limits, out);
+    }
+    let mut state = BgLayers {
+        current: SmallVec::new(),
+        images: SmallVec::new(),
+        pending: None,
+        layer_count: 0,
+        has_bytes: false,
+        limits,
+    };
+    for (idx, token) in tokens.iter().enumerate() {
+        state.scan(token)?;
+        if idx + 1 < tokens.len() {
+            state.has_bytes = true;
+        }
+    }
+    state.flush()?;
+    let (color, image) = state.pending?;
+    state.images.push(image);
+    push_decl(out, BackgroundColor, color.unwrap_or("initial"));
+    push_joined(out, BackgroundImage, &state.images);
     Some(())
 }
 
@@ -2213,7 +2358,7 @@ fn expand_grid_area(tokens: &[&str], out: &mut Vec<ExpandedDecl>) -> Option<()> 
 #[cold]
 #[inline(never)]
 pub fn expand_grid_template(raw_value: &str, limits: &StyleLimits) -> Option<Vec<ExpandedDecl>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(longhands_for(GridTemplate).len());
     expand_grid_template_into(raw_value, limits, &mut out)?;
     Some(out)
 }

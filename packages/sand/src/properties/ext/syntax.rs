@@ -15,8 +15,8 @@ use crate::computed::WritingMode;
 use crate::computed::StylePool;
 use crate::limits::StyleLimits;
 use crate::properties::parse_css_wide;
-use crate::syntax::tokenizer::{tokenize_into, unescape_css, with_tokens};
-use crate::syntax::{Token, TokenKind};
+use crate::syntax::tokenizer::{tokenize_into, unescape_css};
+use crate::syntax::{Span, Token, TokenKind};
 use crate::values::calc::{
     eval_angle, eval_number, eval_time, parse_length_or_pct_tree, CalcLength, EvalContext,
 };
@@ -110,6 +110,9 @@ pub struct Component<'a> {
     number: f32,
     is_int: bool,
     next: usize,
+    inner_start: usize,
+    inner_end: usize,
+    inner_offset: u32,
 }
 
 impl<'a> Component<'a> {
@@ -174,6 +177,20 @@ fn tokenize_buf(text: &str, limits: &StyleLimits) -> Option<Vec<Token>> {
     Some(tokens)
 }
 
+fn shift_token(token: &mut Token, base: u32) {
+    token.span.start = token.span.start.saturating_sub(base);
+    token.span.end = token.span.end.saturating_sub(base);
+    if let TokenKind::Dimension {
+        unit_start,
+        unit_end,
+        ..
+    } = &mut token.kind
+    {
+        *unit_start = unit_start.saturating_sub(base);
+        *unit_end = unit_end.saturating_sub(base);
+    }
+}
+
 /// Cursor over the component values of one value text.
 pub struct Input<'a> {
     src: &'a str,
@@ -182,6 +199,7 @@ pub struct Input<'a> {
     limits: &'a StyleLimits,
     depth: u16,
     steps: Rc<Cell<usize>>,
+    close_cache: Cell<(usize, usize)>,
 }
 
 impl Drop for Input<'_> {
@@ -193,14 +211,20 @@ impl Drop for Input<'_> {
 impl<'a> Input<'a> {
     /// Tokenize `text` into a fresh cursor; refuses truncated input.
     pub fn new(text: &'a str, limits: &'a StyleLimits) -> Option<Self> {
-        Some(Self {
+        let tokens = tokenize_buf(text, limits)?;
+        Some(Self::from_tokens(text, tokens, limits))
+    }
+
+    fn from_tokens(text: &'a str, tokens: Vec<Token>, limits: &'a StyleLimits) -> Self {
+        Self {
             src: text,
-            tokens: tokenize_buf(text, limits)?,
+            tokens,
             pos: 0,
             limits,
             depth: 0,
             steps: Rc::new(Cell::new(0)),
-        })
+            close_cache: Cell::new((usize::MAX, usize::MAX)),
+        }
     }
 
     pub fn save(&self) -> usize {
@@ -242,13 +266,33 @@ impl<'a> Input<'a> {
         if depth > self.limits.max_nesting_depth {
             return None;
         }
+        let inner = component.inner();
+        let base = component.inner_offset;
+        let mut tokens = take_token_buf();
+        let source = self
+            .tokens
+            .get(component.inner_start..component.inner_end)?;
+        tokens.reserve(source.len() + 1);
+        for token in source {
+            let mut token = *token;
+            shift_token(&mut token, base);
+            tokens.push(token);
+        }
+        if !matches!(tokens.last().map(|token| token.kind), Some(TokenKind::Eof)) {
+            let len = inner.len().min(u32::MAX as usize) as u32;
+            tokens.push(Token {
+                kind: TokenKind::Eof,
+                span: Span::new(len, len),
+            });
+        }
         Some(Input {
-            src: component.inner(),
-            tokens: tokenize_buf(component.inner(), self.limits)?,
+            src: inner,
+            tokens,
             pos: 0,
             limits: self.limits,
             depth,
             steps: Rc::clone(&self.steps),
+            close_cache: Cell::new((usize::MAX, usize::MAX)),
         })
     }
 
@@ -270,6 +314,16 @@ impl<'a> Input<'a> {
     }
 
     fn find_close(&self, index: usize) -> Option<usize> {
+        let cached = self.close_cache.get();
+        if cached.0 == index {
+            return (cached.1 != usize::MAX).then_some(cached.1);
+        }
+        let close = self.scan_close(index);
+        self.close_cache.set((index, close.unwrap_or(usize::MAX)));
+        close
+    }
+
+    fn scan_close(&self, index: usize) -> Option<usize> {
         let first = self.tokens.get(index)?;
         let mut stack = Vec::with_capacity(4);
         stack.push(match first.kind {
@@ -320,6 +374,9 @@ impl<'a> Input<'a> {
             number: 0.0,
             is_int: false,
             next: index + 1,
+            inner_start: 0,
+            inner_end: 0,
+            inner_offset: 0,
         };
         match token.kind {
             TokenKind::Whitespace | TokenKind::Eof => return None,
@@ -361,6 +418,8 @@ impl<'a> Input<'a> {
                     let raw = span.slice(self.src);
                     component.name = raw.strip_suffix('(').unwrap_or(raw);
                 }
+                component.inner_start = index + 1;
+                component.inner_offset = span.end;
                 match self.find_close(index) {
                     Some(close) => {
                         let close_span = self.tokens.get(close)?.span;
@@ -370,11 +429,13 @@ impl<'a> Input<'a> {
                             .get(span.end as usize..close_span.start as usize)
                             .unwrap_or("");
                         component.next = close + 1;
+                        component.inner_end = close;
                     }
                     None => {
                         component.text = self.src.get(start..).unwrap_or("");
                         component.inner = self.src.get(span.end as usize..).unwrap_or("");
                         component.next = self.tokens.len();
+                        component.inner_end = self.tokens.len();
                     }
                 }
             }
@@ -877,40 +938,35 @@ pub fn parse_part(
     parse_node(syntax, input, pool, ctx, 0)?
 }
 
-fn close_open_blocks<'a>(text: &'a str, limits: &StyleLimits) -> Option<Cow<'a, str>> {
-    let stack = with_tokens(text, limits, |tokens, truncated| {
-        if truncated {
-            return None;
-        }
-        let mut stack: Vec<u8> = Vec::new();
-        for token in tokens {
-            match token.kind {
-                TokenKind::Function | TokenKind::LParen => stack.push(b')'),
-                TokenKind::LBracket => stack.push(b']'),
-                TokenKind::LBrace => stack.push(b'}'),
-                TokenKind::RParen if stack.last() == Some(&b')') => {
-                    stack.pop();
-                }
-                TokenKind::RBracket if stack.last() == Some(&b']') => {
-                    stack.pop();
-                }
-                TokenKind::RBrace if stack.last() == Some(&b'}') => {
-                    stack.pop();
-                }
-                _ => {}
+fn unclosed_stack(tokens: &[Token]) -> Vec<u8> {
+    let mut stack: Vec<u8> = Vec::new();
+    for token in tokens {
+        match token.kind {
+            TokenKind::Function | TokenKind::LParen => stack.push(b')'),
+            TokenKind::LBracket => stack.push(b']'),
+            TokenKind::LBrace => stack.push(b'}'),
+            TokenKind::RParen if stack.last() == Some(&b')') => {
+                stack.pop();
             }
+            TokenKind::RBracket if stack.last() == Some(&b']') => {
+                stack.pop();
+            }
+            TokenKind::RBrace if stack.last() == Some(&b'}') => {
+                stack.pop();
+            }
+            _ => {}
         }
-        Some(stack)
-    })?;
-    if stack.is_empty() {
-        return Some(Cow::Borrowed(text));
     }
+    stack
+}
+
+fn close_text(text: &str, stack: &[u8]) -> String {
     let mut closed = String::with_capacity(text.len() + stack.len());
     closed.push_str(text);
     for closer in stack.iter().rev() {
         closed.push(*closer as char);
     }
-    Some(Cow::Owned(closed))
+    closed
 }
 
 /// Parse `text` completely against `syntax`.
@@ -920,8 +976,20 @@ pub fn parse(
     pool: &mut StylePool,
     ctx: &ExtCtx<'_>,
 ) -> Option<ExtValue> {
-    let closed = close_open_blocks(text, ctx.limits)?;
-    let mut input = Input::new(closed.as_ref(), ctx.limits)?;
+    let tokens = tokenize_buf(text, ctx.limits)?;
+    let stack = unclosed_stack(&tokens);
+    let closed = if stack.is_empty() {
+        None
+    } else {
+        Some(close_text(text, &stack))
+    };
+    let mut input = match closed.as_deref() {
+        None => Input::from_tokens(text, tokens, ctx.limits),
+        Some(closed) => {
+            recycle_token_buf(tokens);
+            Input::new(closed, ctx.limits)?
+        }
+    };
     let value = parse_node(syntax, &mut input, pool, ctx, 0)??;
     if input.peek().is_some() {
         return None;
