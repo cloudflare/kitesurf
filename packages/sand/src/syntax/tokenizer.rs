@@ -147,25 +147,15 @@ pub fn tokenize_into(src: &str, limits: &StyleLimits, out: &mut Vec<Token>) -> b
             b';' => take_byte(&mut pos, TokenKind::Semicolon),
             b',' => take_byte(&mut pos, TokenKind::Comma),
             b'+' | b'.' => {
-                if starts_number_at(bytes, pos) {
-                    let (kind, end) = consume_numeric_from(src, bytes, pos);
-                    pos = end;
-                    kind
-                } else {
-                    take_byte(&mut pos, TokenKind::Delim(b as char))
-                }
+                let (kind, end) = consume_sign_or_dot(src, bytes, pos, b);
+                pos = end;
+                kind
             }
-            b'0'..=b'9' => match simple_integer(bytes, pos) {
-                Some((kind, end)) => {
-                    pos = end;
-                    kind
-                }
-                None => {
-                    let (kind, end) = consume_numeric_from(src, bytes, pos);
-                    pos = end;
-                    kind
-                }
-            },
+            b'0'..=b'9' => {
+                let (kind, end) = consume_number_from(src, bytes, pos);
+                pos = end;
+                kind
+            }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 let (kind, end) = consume_ident_like_from(src, bytes, start, pos);
                 pos = end;
@@ -371,7 +361,7 @@ fn finish_ident_like(src: &str, bytes: &[u8], start: usize, end: usize) -> (Toke
     consume_function_from(src, bytes, start, end)
 }
 
-#[inline]
+#[inline(never)]
 fn consume_ident_like_from(
     src: &str,
     bytes: &[u8],
@@ -431,6 +421,24 @@ fn simple_integer(bytes: &[u8], start: usize) -> Option<(TokenKind, usize)> {
         is_int: true,
     };
     Some((kind, end))
+}
+
+/// Consume a digit-led token: the integer fast path, else the numeric scanner.
+#[inline(never)]
+fn consume_number_from(src: &str, bytes: &[u8], pos: usize) -> (TokenKind, usize) {
+    match simple_integer(bytes, pos) {
+        Some(found) => found,
+        None => consume_numeric_from(src, bytes, pos),
+    }
+}
+
+/// Consume `+` or `.`: a number when one starts here, else a delim.
+#[inline(never)]
+fn consume_sign_or_dot(src: &str, bytes: &[u8], pos: usize, b: u8) -> (TokenKind, usize) {
+    if starts_number_at(bytes, pos) {
+        return consume_numeric_from(src, bytes, pos);
+    }
+    (TokenKind::Delim(b as char), pos + 1)
 }
 
 #[cold]

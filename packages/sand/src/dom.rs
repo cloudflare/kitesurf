@@ -447,13 +447,15 @@ impl Default for TestDom {
 
 impl TestDom {
     pub fn new() -> Self {
+        // Small floor avoids parallel 0->4->8->16 realloc cascades per DOM.
+        const INITIAL_NODES: usize = 16;
         let mut dom = Self {
             atoms: AtomTable::new(),
-            links: Vec::new(),
-            hot: Vec::new(),
-            classes: Vec::new(),
-            attrs: Vec::new(),
-            extras: Vec::new(),
+            links: Vec::with_capacity(INITIAL_NODES),
+            hot: Vec::with_capacity(INITIAL_NODES),
+            classes: Vec::with_capacity(INITIAL_NODES),
+            attrs: Vec::with_capacity(INITIAL_NODES),
+            extras: Vec::with_capacity(INITIAL_NODES),
             cold: Vec::new(),
             container_sizes: Vec::new(),
             quirks_mode: false,

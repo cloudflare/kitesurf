@@ -1446,12 +1446,16 @@ impl BucketBuilder {
         self.by_attr.reserve(rules);
         // Reserve only this batch: adding len() again reallocates on every call.
         let hint = rules.min(64);
-        if hint >= 8 {
+        if hint >= 4 {
             self.ids.reserve(hint);
             self.classes.reserve(hint);
             self.tags.reserve(hint);
             self.attrs.reserve(hint);
         }
+        self.universal.reserve(hint / 2);
+        self.universal_unconditional.reserve(hint / 4);
+        self.universal_anc.reserve(hint / 4);
+        self.root_rules.reserve(hint / 8);
     }
 
     fn push(
@@ -1579,10 +1583,10 @@ impl Builder<'_> {
 
     /// Reserves per-sheet index storage up front, capped to avoid over-allocation.
     fn reserve_sheet(&mut self, src_len: usize) {
-        if src_len < 128 {
+        if src_len < 16 {
             return;
         }
-        let hint = (src_len / 64).min(4096);
+        let hint = (src_len / 64).clamp(4, 4096);
         self.index.rules.reserve(hint);
         self.index.rule_meta.reserve(hint);
         self.index.rule_filters.reserve(hint);

@@ -667,7 +667,7 @@ pub(crate) fn apply_declarations_with_scratch<'a>(
 
 #[allow(clippy::too_many_arguments)]
 fn apply_with_state<'a>(
-    state: &mut ApplyState,
+    state: &mut ApplyState<'_>,
     winners: &mut [WinnerEntry],
     sources: &WinnerSources<'a>,
     env: ResolveEnv,
@@ -712,55 +712,101 @@ fn apply_with_state<'a>(
         apply_early_pass(state, set, &early_indices, env, limits, pool, scratch);
     }
     let env = state.effective_env(env);
+    let entries = set.entries;
+    let mut ctx = MainCtx {
+        state,
+        pool,
+        scratch,
+        ceilings: None,
+        set,
+        env,
+        limits,
+    };
     let mut seen = [0u64; PROPERTY_ID_COUNT.div_ceil(64)];
-    let mut ceilings: Option<Box<CeilingTable<PropertyId>>> = None;
-    for entry in set.entries.iter().rev() {
-        if entry.property == PropertyId::Custom || is_early_prop(entry.property) {
+    // Writing mode and direction are settled by the early pass, so hoist them.
+    let writing_mode = ctx.state.box_style.writing_mode;
+    let direction = ctx.state.box_style.direction;
+    for entry in entries.iter().rev() {
+        let property = entry.property;
+        if property == PropertyId::Custom || is_early_prop(property) {
             continue;
         }
-        let physical = resolve_logical_property(
-            entry.property,
-            state.box_style.writing_mode,
-            state.box_style.direction,
-        );
-        let slot = (physical as usize) >> 6;
-        let bit = 1u64 << ((physical as usize) & 63);
-        let Some(mask) = seen.get_mut(slot) else {
+        let physical = resolve_logical_property(property, writing_mode, direction);
+        let index = physical as usize;
+        let slot = index >> 6;
+        let bit = 1u64 << (index & 63);
+        let Some(&word) = seen.get(slot) else {
             continue;
         };
-        if *mask & bit != 0 {
+        if word & bit != 0 {
             continue;
         }
-        if ceilings
-            .as_deref()
-            .is_some_and(|c| !c.allows(physical, entry.key.origin_band(), entry.key.layer_key()))
-        {
-            continue;
-        }
-        let applied = if let CompiledValue::Wide(wide) = entry.compiled {
-            note_wide(state, physical, entry.key, wide, &mut ceilings, pool)
-        } else if !matches!(entry.compiled, CompiledValue::Raw | CompiledValue::RawNoVar)
-            && apply_compiled(state, physical, entry.compiled, env, pool)
-        {
-            true
-        } else {
-            decide_main_raw(
-                state,
-                entry,
-                physical,
-                env,
-                limits,
-                pool,
-                scratch,
-                &mut ceilings,
-                set,
-            )
+        let allowed = match ctx.ceilings.as_deref() {
+            Some(table) => table.allows(physical, entry.key.origin_band(), entry.key.layer_key()),
+            None => true,
         };
-        if applied {
-            *mask |= bit;
+        if !allowed {
+            continue;
+        }
+        if !apply_main_entry(&mut ctx, entry, physical) {
+            continue;
+        }
+        if let Some(word) = seen.get_mut(slot) {
+            *word |= bit;
         }
     }
-    state.finish(pool)
+    ctx.state.finish(ctx.pool)
+}
+
+/// Loop-invariant borrows for the main pass, kept behind one pointer so the
+/// declaration loop holds no per-borrow locals across its calls.
+struct MainCtx<'a, 'c, 'w, 's> {
+    state: &'a mut ApplyState<'c>,
+    pool: &'a mut StylePool,
+    scratch: &'a mut ApplyScratch<'s>,
+    ceilings: Option<Box<CeilingTable<PropertyId>>>,
+    set: WinnerSet<'w, 's>,
+    env: ResolveEnv,
+    limits: &'a StyleLimits,
+}
+
+/// Apply one winner that survived the dedup and ceiling checks. Outlined so
+/// the main loop stays small enough to keep its state in registers.
+#[inline(never)]
+fn apply_main_entry(
+    ctx: &mut MainCtx<'_, '_, '_, '_>,
+    entry: &WinnerEntry,
+    physical: PropertyId,
+) -> bool {
+    let env = ctx.env;
+    let limits = ctx.limits;
+    let set = ctx.set;
+    if let CompiledValue::Wide(wide) = entry.compiled {
+        return note_wide(
+            ctx.state,
+            physical,
+            entry.key,
+            wide,
+            &mut ctx.ceilings,
+            ctx.pool,
+        );
+    }
+    if !matches!(entry.compiled, CompiledValue::Raw | CompiledValue::RawNoVar)
+        && apply_compiled(ctx.state, physical, entry.compiled, env, ctx.pool)
+    {
+        return true;
+    }
+    decide_main_raw(
+        ctx.state,
+        entry,
+        physical,
+        env,
+        limits,
+        ctx.pool,
+        ctx.scratch,
+        &mut ctx.ceilings,
+        set,
+    )
 }
 
 type EarlyIndices = SmallVec<[u32; 4]>;
