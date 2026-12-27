@@ -52,41 +52,19 @@ const UPLOAD_FLIPPED_LAYER: [UploadFlippedFn; 2] = [
 
 /// True when an attachment plane needs alpha/channel masking or format quantization.
 fn attachment_rgba8_needs_adjust(gl_ifmt: u32) -> bool {
+    use format_validation::InternalFormatClass;
     gl_ifmt != 0
         && (!format_validation::gl_internal_format_has_alpha(gl_ifmt)
+            || format_validation::gl_internal_format_class(gl_ifmt)
+                != InternalFormatClass::FloatOrNorm
             || matches!(
                 gl_ifmt,
                 constants::RGB565
                     | constants::RGBA4
                     | constants::RGB5_A1
                     | constants::RGB10_A2
-                    | constants::RGB10_A2UI
                     | constants::R11F_G11F_B10F
                     | constants::RGB9_E5
-                    | constants::R8I
-                    | constants::R8UI
-                    | constants::R16I
-                    | constants::R16UI
-                    | constants::R32I
-                    | constants::R32UI
-                    | constants::RG8I
-                    | constants::RG8UI
-                    | constants::RG16I
-                    | constants::RG16UI
-                    | constants::RG32I
-                    | constants::RG32UI
-                    | constants::RGB8I
-                    | constants::RGB8UI
-                    | constants::RGB16I
-                    | constants::RGB16UI
-                    | constants::RGB32I
-                    | constants::RGB32UI
-                    | constants::RGBA8I
-                    | constants::RGBA8UI
-                    | constants::RGBA16I
-                    | constants::RGBA16UI
-                    | constants::RGBA32I
-                    | constants::RGBA32UI
             ))
 }
 
@@ -102,57 +80,39 @@ fn quantize_expand_u8(value: u8, bits: u32) -> u8 {
     ((q << shift) | (q >> low_shift)) as u8
 }
 
+/// RGBA8 adjust table: kept channels, per-channel field widths, forced opacity.
+fn rgba8_adjust_spec(gl_ifmt: u32) -> (usize, [u32; 4], bool) {
+    let alpha = !format_validation::gl_internal_format_has_alpha(gl_ifmt);
+    match gl_ifmt {
+        constants::R8 => (1, [0; 4], true),
+        constants::RG8 => (2, [0; 4], true),
+        constants::RGB8 | constants::RGB | constants::SRGB8 | constants::SRGB_EXT => {
+            (3, [0; 4], true)
+        }
+        constants::RGB565 => (3, [5, 6, 5, 0], true),
+        constants::RGBA4 => (4, [4, 4, 4, 4], false),
+        constants::RGB5_A1 => (4, [5, 5, 5, 1], false),
+        _ => (4, [0; 4], alpha),
+    }
+}
+
 /// Applies attachment masking and packed quantization to every RGBA8 pixel in a slice.
 #[inline(never)]
 fn adjust_rgba8_slice(values: &mut [u8], gl_ifmt: u32) {
-    match gl_ifmt {
-        constants::R8 => {
-            for px in values.chunks_exact_mut(4) {
-                px[1] = 0;
-                px[2] = 0;
-                px[3] = 255;
+    let (keep, bits, opaque) = rgba8_adjust_spec(gl_ifmt);
+    if keep == 4 && bits == [0; 4] && !opaque {
+        return;
+    }
+    for px in values.chunks_exact_mut(4) {
+        for (index, slot) in px.iter_mut().enumerate() {
+            if index >= keep {
+                *slot = 0;
+            } else if bits[index] != 0 {
+                *slot = quantize_expand_u8(*slot, bits[index]);
             }
         }
-        constants::RG8 => {
-            for px in values.chunks_exact_mut(4) {
-                px[2] = 0;
-                px[3] = 255;
-            }
-        }
-        constants::RGB8 | constants::RGB | constants::SRGB8 | constants::SRGB_EXT => {
-            for px in values.chunks_exact_mut(4) {
-                px[3] = 255;
-            }
-        }
-        constants::RGB565 => {
-            for px in values.chunks_exact_mut(4) {
-                px[0] = quantize_expand_u8(px[0], 5);
-                px[1] = quantize_expand_u8(px[1], 6);
-                px[2] = quantize_expand_u8(px[2], 5);
-                px[3] = 255;
-            }
-        }
-        constants::RGBA4 => {
-            for px in values.chunks_exact_mut(4) {
-                for slot in px.iter_mut() {
-                    *slot = quantize_expand_u8(*slot, 4);
-                }
-            }
-        }
-        constants::RGB5_A1 => {
-            for px in values.chunks_exact_mut(4) {
-                px[0] = quantize_expand_u8(px[0], 5);
-                px[1] = quantize_expand_u8(px[1], 5);
-                px[2] = quantize_expand_u8(px[2], 5);
-                px[3] = quantize_expand_u8(px[3], 1);
-            }
-        }
-        _ => {
-            if !format_validation::gl_internal_format_has_alpha(gl_ifmt) {
-                for px in values.chunks_exact_mut(4) {
-                    px[3] = 255;
-                }
-            }
+        if opaque {
+            px[3] = 255;
         }
     }
 }
@@ -178,14 +138,6 @@ fn quantize_unsigned_float(value: f32, mantissa_bits: u32) -> f32 {
         2f32.powi(exponent - mantissa_bits as i32)
     };
     ((clamped / step).round() * step).min(max_value)
-}
-
-/// Quantizes R11F_G11F_B10F as unsigned 11/11/10-bit floats and forces alpha opaque.
-fn quantize_r11f_g11f_b10f(px: &mut [f32]) {
-    px[0] = quantize_unsigned_float(px[0], 6);
-    px[1] = quantize_unsigned_float(px[1], 6);
-    px[2] = quantize_unsigned_float(px[2], 5);
-    px[3] = 1.0;
 }
 
 /// Clamps each present integer lane and fills absent channels for one integer format.
@@ -221,6 +173,44 @@ fn adjust_integer_slice(values: &mut [f32], gl_ifmt: u32) {
     }
 }
 
+/// Per-channel operation of one RGBA32F attachment adjust.
+#[derive(Clone, Copy)]
+enum F32Op {
+    Keep,
+    Half,
+    Norm(u32),
+    UnsignedFloat(u32),
+    ClampNonNeg,
+}
+
+/// RGBA32F adjust table: kept channels, per-channel ops, forced opacity.
+fn rgba32f_adjust_spec(gl_ifmt: u32) -> (usize, [F32Op; 4], bool) {
+    use F32Op::*;
+    match gl_ifmt {
+        constants::R16F => (1, [Half, Keep, Keep, Keep], true),
+        constants::R32F => (1, [Keep; 4], true),
+        constants::RG16F => (2, [Half, Half, Keep, Keep], true),
+        constants::RG32F => (2, [Keep; 4], true),
+        constants::RGB16F => (3, [Half, Half, Half, Keep], true),
+        constants::RGB32F => (3, [Keep; 4], true),
+        constants::R11F_G11F_B10F => (
+            3,
+            [UnsignedFloat(6), UnsignedFloat(6), UnsignedFloat(5), Keep],
+            true,
+        ),
+        constants::RGB9_E5 => (3, [ClampNonNeg, ClampNonNeg, ClampNonNeg, Keep], true),
+        constants::RGB10_A2 => (4, [Norm(10), Norm(10), Norm(10), Norm(2)], false),
+        constants::RGB565 => (3, [Norm(5), Norm(6), Norm(5), Keep], true),
+        constants::RGBA4 => (4, [Norm(4); 4], false),
+        constants::RGB5_A1 => (4, [Norm(5), Norm(5), Norm(5), Norm(1)], false),
+        _ => (
+            4,
+            [Keep; 4],
+            !format_validation::gl_internal_format_has_alpha(gl_ifmt),
+        ),
+    }
+}
+
 /// Applies attachment masking and quantization to every RGBA32F pixel, dispatching once.
 #[inline(never)]
 fn adjust_rgba32f_slice(values: &mut [f32], gl_ifmt: u32) {
@@ -229,99 +219,29 @@ fn adjust_rgba32f_slice(values: &mut [f32], gl_ifmt: u32) {
         adjust_integer_slice(values, gl_ifmt);
         return;
     }
-    match gl_ifmt {
-        constants::R16F => {
-            for px in values.chunks_exact_mut(4) {
-                px[0] = f16_to_f32(crate::texture::f32_to_f16(px[0]));
-                px[1] = 0.0;
-                px[2] = 0.0;
-                px[3] = 1.0;
+    let (keep, ops, opaque) = rgba32f_adjust_spec(gl_ifmt);
+    for px in values.chunks_exact_mut(4) {
+        for (index, slot) in px.iter_mut().enumerate() {
+            if index >= keep {
+                *slot = 0.0;
+                continue;
             }
-        }
-        constants::R32F => {
-            for px in values.chunks_exact_mut(4) {
-                px[1] = 0.0;
-                px[2] = 0.0;
-                px[3] = 1.0;
-            }
-        }
-        constants::RG16F => {
-            for px in values.chunks_exact_mut(4) {
-                px[0] = f16_to_f32(crate::texture::f32_to_f16(px[0]));
-                px[1] = f16_to_f32(crate::texture::f32_to_f16(px[1]));
-                px[2] = 0.0;
-                px[3] = 1.0;
-            }
-        }
-        constants::RG32F => {
-            for px in values.chunks_exact_mut(4) {
-                px[2] = 0.0;
-                px[3] = 1.0;
-            }
-        }
-        constants::RGB16F => {
-            for px in values.chunks_exact_mut(4) {
-                for slot in px.iter_mut().take(3) {
-                    *slot = f16_to_f32(crate::texture::f32_to_f16(*slot));
+            *slot = match ops[index] {
+                F32Op::Keep => *slot,
+                F32Op::Half => f16_to_f32(crate::texture::f32_to_f16(*slot)),
+                F32Op::Norm(bits) => quantize_f32(*slot, bits),
+                F32Op::UnsignedFloat(bits) => quantize_unsigned_float(*slot, bits),
+                F32Op::ClampNonNeg => {
+                    if slot.is_nan() {
+                        0.0
+                    } else {
+                        slot.max(0.0)
+                    }
                 }
-                px[3] = 1.0;
-            }
+            };
         }
-        constants::RGB32F => {
-            for px in values.chunks_exact_mut(4) {
-                px[3] = 1.0;
-            }
-        }
-        constants::R11F_G11F_B10F => {
-            for px in values.chunks_exact_mut(4) {
-                quantize_r11f_g11f_b10f(px);
-            }
-        }
-        constants::RGB9_E5 => {
-            for px in values.chunks_exact_mut(4) {
-                for slot in px.iter_mut().take(3) {
-                    *slot = if slot.is_nan() { 0.0 } else { slot.max(0.0) };
-                }
-                px[3] = 1.0;
-            }
-        }
-        constants::RGB10_A2 => {
-            for px in values.chunks_exact_mut(4) {
-                for slot in px.iter_mut().take(3) {
-                    *slot = quantize_f32(*slot, 10);
-                }
-                px[3] = quantize_f32(px[3], 2);
-            }
-        }
-        constants::RGB565 => {
-            for px in values.chunks_exact_mut(4) {
-                px[0] = quantize_f32(px[0], 5);
-                px[1] = quantize_f32(px[1], 6);
-                px[2] = quantize_f32(px[2], 5);
-                px[3] = 1.0;
-            }
-        }
-        constants::RGBA4 => {
-            for px in values.chunks_exact_mut(4) {
-                for slot in px.iter_mut() {
-                    *slot = quantize_f32(*slot, 4);
-                }
-            }
-        }
-        constants::RGB5_A1 => {
-            for px in values.chunks_exact_mut(4) {
-                px[0] = quantize_f32(px[0], 5);
-                px[1] = quantize_f32(px[1], 5);
-                px[2] = quantize_f32(px[2], 5);
-                px[3] = quantize_f32(px[3], 1);
-            }
-        }
-        _ => {
-            if !format_validation::gl_internal_format_has_alpha(gl_ifmt) {
-                for px in values.chunks_exact_mut(4) {
-                    px[3] = 1.0;
-                }
-            }
+        if opaque {
+            px[3] = 1.0;
         }
     }
 }
@@ -1873,6 +1793,37 @@ impl GlContext {
 
     /// Drops the shadow target of every unbound FBO after syncing its pixels into the
     /// attachments, so an allocation that would otherwise fail can reuse the memory.
+    /// Drops one FBO's cached target after flushing live pixels; returns the bytes freed.
+    fn evict_fbo_target(&mut self, id: u32) -> usize {
+        // A stale target no longer matches its attachments, so only live pixels are flushed.
+        let stale = self
+            .framebuffers
+            .get(&id)
+            .is_some_and(|fbo| fbo.attachments_stale);
+        if !stale {
+            self.sync_framebuffer(id);
+        }
+        let old = self
+            .framebuffers
+            .get(&id)
+            .map_or(0, |fbo| fbo.target_byte_size());
+        if old == 0 {
+            return 0;
+        }
+        if let Some(fbo) = self.framebuffers.get_mut(&id) {
+            fbo.target = empty_target();
+            fbo.msaa_slices.clear();
+            fbo.target_evicted = true;
+            fbo.attachments_stale = false;
+        }
+        #[cfg(test)]
+        {
+            self.fbo_target_evictions += 1;
+        }
+        self.adjust_memory(old, 0);
+        old
+    }
+
     pub(super) fn evict_inactive_fbo_targets(&mut self, protect_fbo: Option<u32>) {
         let evictable: Vec<u32> = self
             .framebuffers
@@ -1886,32 +1837,7 @@ impl GlContext {
             .map(|(id, _)| *id)
             .collect();
         for id in evictable {
-            // A stale target no longer matches its attachments, so only live pixels are flushed.
-            let stale = self
-                .framebuffers
-                .get(&id)
-                .is_some_and(|fbo| fbo.attachments_stale);
-            if !stale {
-                self.sync_framebuffer(id);
-            }
-            let old = self
-                .framebuffers
-                .get(&id)
-                .map_or(0, |fbo| fbo.target_byte_size());
-            if old == 0 {
-                continue;
-            }
-            if let Some(fbo) = self.framebuffers.get_mut(&id) {
-                fbo.target = empty_target();
-                fbo.msaa_slices.clear();
-                fbo.target_evicted = true;
-                fbo.attachments_stale = false;
-            }
-            #[cfg(test)]
-            {
-                self.fbo_target_evictions += 1;
-            }
-            self.adjust_memory(old, 0);
+            self.evict_fbo_target(id);
         }
     }
 
@@ -1938,33 +1864,7 @@ impl GlContext {
             if total <= MAX_INACTIVE_FBO_TARGET_BYTES {
                 break;
             }
-            // A stale target no longer matches its attachments, so only live pixels are flushed.
-            let stale = self
-                .framebuffers
-                .get(&id)
-                .is_some_and(|fbo| fbo.attachments_stale);
-            if !stale {
-                self.sync_framebuffer(id);
-            }
-            let old = self
-                .framebuffers
-                .get(&id)
-                .map_or(0, |fbo| fbo.target_byte_size());
-            if old == 0 {
-                continue;
-            }
-            if let Some(fbo) = self.framebuffers.get_mut(&id) {
-                fbo.target = empty_target();
-                fbo.msaa_slices.clear();
-                fbo.target_evicted = true;
-                fbo.attachments_stale = false;
-            }
-            #[cfg(test)]
-            {
-                self.fbo_target_evictions += 1;
-            }
-            self.adjust_memory(old, 0);
-            total = total.saturating_sub(old);
+            total = total.saturating_sub(self.evict_fbo_target(id));
         }
     }
 
@@ -2819,34 +2719,36 @@ impl GlContext {
         affected
     }
 
-    pub fn renderbuffer_storage(
+    /// Validates a renderbuffer internal format, setting the GL error when rejected.
+    fn validate_renderbuffer_format(
         &mut self,
-        target_gl: u32,
         internal_fmt: u32,
-        width: i32,
-        height: i32,
-    ) {
-        if target_gl != constants::RENDERBUFFER {
-            self.set_error(constants::INVALID_ENUM);
-            return;
-        }
-        let max_side = self.max_allocatable_side();
-        if width < 0 || height < 0 || width as u32 > max_side || height as u32 > max_side {
-            self.set_error(constants::INVALID_VALUE);
-            return;
-        }
+    ) -> Option<(bool, bool, bool, usize)> {
         if let Err(code) = format_validation::validate_renderbuffer_internal_format(
             self.api,
             &self.enabled_extensions,
             internal_fmt,
         ) {
             self.set_error(code);
-            return;
+            return None;
         }
-        let Some((is_float, is_depth, is_stencil, bpp)) = renderbuffer_format(internal_fmt) else {
+        let Some(format) = renderbuffer_format(internal_fmt) else {
             self.set_error(constants::INVALID_ENUM);
-            return;
+            return None;
         };
+        Some(format)
+    }
+
+    /// Shared tail of `glRenderbufferStorage*`: prices storage, restages it, refreshes FBOs.
+    fn commit_renderbuffer_storage(
+        &mut self,
+        internal_fmt: u32,
+        format: (bool, bool, bool, usize),
+        samples: u32,
+        width: i32,
+        height: i32,
+    ) {
+        let (is_float, is_depth, is_stencil, bpp) = format;
         let id = self.bound_renderbuffer;
         if id == 0 {
             self.set_error(constants::INVALID_OPERATION);
@@ -2869,7 +2771,7 @@ impl GlContext {
             renderbuffer.is_depth = is_depth;
             renderbuffer.is_stencil = is_stencil;
             renderbuffer.zeroed = true;
-            renderbuffer.samples = 0;
+            renderbuffer.samples = samples;
             renderbuffer.internal_fmt = internal_fmt;
         }
         self.adjust_memory(old, bytes);
@@ -2877,6 +2779,28 @@ impl GlContext {
         for fbo_id in affected {
             self.refresh_framebuffer(fbo_id);
         }
+    }
+
+    pub fn renderbuffer_storage(
+        &mut self,
+        target_gl: u32,
+        internal_fmt: u32,
+        width: i32,
+        height: i32,
+    ) {
+        if target_gl != constants::RENDERBUFFER {
+            self.set_error(constants::INVALID_ENUM);
+            return;
+        }
+        let max_side = self.max_allocatable_side();
+        if width < 0 || height < 0 || width as u32 > max_side || height as u32 > max_side {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        let Some(format) = self.validate_renderbuffer_format(internal_fmt) else {
+            return;
+        };
+        self.commit_renderbuffer_storage(internal_fmt, format, 0, width, height);
     }
 
     /// `glRenderbufferStorageMultisample`: validates the sample count and re-specifies storage.
@@ -2904,16 +2828,7 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
-        if let Err(code) = format_validation::validate_renderbuffer_internal_format(
-            self.api,
-            &self.enabled_extensions,
-            internal_fmt,
-        ) {
-            self.set_error(code);
-            return;
-        }
-        let Some((is_float, is_depth, is_stencil, bpp)) = renderbuffer_format(internal_fmt) else {
-            self.set_error(constants::INVALID_ENUM);
+        let Some(format) = self.validate_renderbuffer_format(internal_fmt) else {
             return;
         };
         if internal_fmt == constants::DEPTH_STENCIL && samples > 0 {
@@ -2925,35 +2840,7 @@ impl GlContext {
             self.set_error(constants::INVALID_VALUE);
             return;
         }
-        let id = self.bound_renderbuffer;
-        if id == 0 {
-            self.set_error(constants::INVALID_OPERATION);
-            return;
-        }
-        let pixels = (width as usize).saturating_mul(height as usize);
-        let stencil_extra = usize::from(is_depth && is_stencil).saturating_mul(pixels);
-        let bytes = pixels.saturating_mul(bpp).saturating_add(stencil_extra);
-        let old = self.renderbuffers.get(&id).map_or(0, |r| r.data.len());
-        if !self.fits_after_eviction(old, bytes, None) {
-            self.set_error(constants::OUT_OF_MEMORY);
-            return;
-        }
-        let affected = self.prepare_renderbuffer_restorage(id);
-        if let Some(renderbuffer) = self.renderbuffers.get_mut(&id) {
-            renderbuffer.width = width as u32;
-            renderbuffer.height = height as u32;
-            renderbuffer.data = vec![0; bytes];
-            renderbuffer.is_float = is_float;
-            renderbuffer.is_depth = is_depth;
-            renderbuffer.is_stencil = is_stencil;
-            renderbuffer.zeroed = true;
-            renderbuffer.samples = samples as u32;
-            renderbuffer.internal_fmt = internal_fmt;
-        }
-        self.adjust_memory(old, bytes);
-        for fbo_id in affected {
-            self.refresh_framebuffer(fbo_id);
-        }
+        self.commit_renderbuffer_storage(internal_fmt, format, samples as u32, width, height);
     }
 
     /// True when the default drawing buffer is smaller than the logical canvas.
@@ -4316,59 +4203,46 @@ impl GlContext {
         } else {
             self.framebuffers.get(&dst_id).and_then(|fbo| fbo.stencil)
         };
-        let src_color_samples =
-            src_color_attachment.map_or(0, |attachment| self.attachment_samples(&attachment));
-        let src_depth_samples =
-            src_depth_attachment.map_or(0, |attachment| self.attachment_samples(&attachment));
-        let src_stencil_samples =
-            src_stencil_attachment.map_or(0, |attachment| self.attachment_samples(&attachment));
-        let dst_depth_samples =
-            dst_depth_attachment.map_or(0, |attachment| self.attachment_samples(&attachment));
-        let dst_stencil_samples =
-            dst_stencil_attachment.map_or(0, |attachment| self.attachment_samples(&attachment));
-        if wants_color && dst_color_samples > 0
-            || wants_depth && dst_depth_samples > 0
-            || wants_stencil && dst_stencil_samples > 0
-        {
-            self.set_error(constants::INVALID_OPERATION);
-            return;
-        }
-        if wants_color
-            && src_color_samples > 0
-            && (!rects_identical
-                || !self.blit_resolve_color_formats_match(
+        let samples_of =
+            |attachment: Option<Attachment>| attachment.map_or(0, |a| self.attachment_samples(&a));
+        let src_color_samples = samples_of(src_color_attachment);
+        let src_depth_samples = samples_of(src_depth_attachment);
+        let src_stencil_samples = samples_of(src_stencil_attachment);
+        let dst_depth_samples = samples_of(dst_depth_attachment);
+        let dst_stencil_samples = samples_of(dst_stencil_attachment);
+        // GLES 3.0 §4.3.2: a multisampled draw target rejects the blit, and a multisampled
+        // source resolves only an identical rectangle into a matching single-sample format.
+        let multisampled_draw = (wants_color && dst_color_samples > 0)
+            || (wants_depth && dst_depth_samples > 0)
+            || (wants_stencil && dst_stencil_samples > 0);
+        let color_resolves = !wants_color
+            || src_color_samples == 0
+            || (rects_identical
+                && self.blit_resolve_color_formats_match(
                     src_id,
                     src_color_attachment,
                     dst_id,
                     &dst_attachments,
-                ))
-        {
-            self.set_error(constants::INVALID_OPERATION);
-            return;
-        }
-        if wants_depth
-            && src_depth_samples > 0
-            && (!rects_identical
-                || !self.blit_resolve_plane_format_matches(
+                ));
+        let depth_resolves = !wants_depth
+            || src_depth_samples == 0
+            || (rects_identical
+                && self.blit_resolve_plane_format_matches(
                     src_depth_attachment,
                     dst_id,
                     dst_depth_attachment,
                     self.default_target.depth.is_some(),
-                ))
-        {
-            self.set_error(constants::INVALID_OPERATION);
-            return;
-        }
-        if wants_stencil
-            && src_stencil_samples > 0
-            && (!rects_identical
-                || !self.blit_resolve_plane_format_matches(
+                ));
+        let stencil_resolves = !wants_stencil
+            || src_stencil_samples == 0
+            || (rects_identical
+                && self.blit_resolve_plane_format_matches(
                     src_stencil_attachment,
                     dst_id,
                     dst_stencil_attachment,
                     self.default_target.stencil.is_some(),
-                ))
-        {
+                ));
+        if multisampled_draw || !color_resolves || !depth_resolves || !stencil_resolves {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
@@ -4609,15 +4483,7 @@ impl GlContext {
                 let Some(Some(plane)) = target.colors.get_mut(index) else {
                     continue;
                 };
-                match plane {
-                    ColorPlane::Rgba8(bytes) => adjust_rgba8_slice(&mut bytes.bytes, gl_ifmt),
-                    ColorPlane::Rgba16F(values) => {
-                        adjust_rgba16f_slice(Rc::make_mut(values).as_mut_slice(), gl_ifmt);
-                    }
-                    ColorPlane::Rgba32F(values) => {
-                        adjust_rgba32f_slice(Rc::make_mut(values).as_mut_slice(), gl_ifmt);
-                    }
-                }
+                Self::adjust_color_plane_for_attachment(plane, gl_ifmt);
             }
         }
     }

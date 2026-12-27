@@ -90,34 +90,18 @@ impl GlContext {
             .values()
             .any(|vao| Self::vao_references_buffer(vao, id));
         if held_by_tf || held_by_vao {
-            if !self.deferred_deleted_buffers.contains(&id) {
-                self.deferred_deleted_buffers.push(id);
-            }
+            self.deferred_deleted_buffers.push(id);
         } else {
             let removed = self.buffers.remove(&id).map_or(0, |b| buffer_bytes(&b));
             self.adjust_memory(removed, 0);
         }
-        if self.bound_array_buffer == id {
-            self.bound_array_buffer = 0;
-        }
-        if self.bound_uniform_buffer == id {
-            self.bound_uniform_buffer = 0;
-        }
-        if self.bound_copy_read_buffer == id {
-            self.bound_copy_read_buffer = 0;
-        }
-        if self.bound_copy_write_buffer == id {
-            self.bound_copy_write_buffer = 0;
-        }
-        if self.bound_pixel_pack_buffer == id {
-            self.bound_pixel_pack_buffer = 0;
-        }
-        if self.bound_pixel_unpack_buffer == id {
-            self.bound_pixel_unpack_buffer = 0;
-        }
-        if self.bound_transform_feedback_buffer == id {
-            self.bound_transform_feedback_buffer = 0;
-        }
+        Self::clear_binding(&mut self.bound_array_buffer, id);
+        Self::clear_binding(&mut self.bound_uniform_buffer, id);
+        Self::clear_binding(&mut self.bound_copy_read_buffer, id);
+        Self::clear_binding(&mut self.bound_copy_write_buffer, id);
+        Self::clear_binding(&mut self.bound_pixel_pack_buffer, id);
+        Self::clear_binding(&mut self.bound_pixel_unpack_buffer, id);
+        Self::clear_binding(&mut self.bound_transform_feedback_buffer, id);
         for binding in self.ubo_bindings.iter_mut() {
             if binding.is_some_and(|b| b.id == id) {
                 *binding = None;
@@ -126,14 +110,37 @@ impl GlContext {
         self.bump_ubo_generation();
     }
 
+    /// Clears a binding point that still names `id`.
+    fn clear_binding(binding: &mut u32, id: u32) {
+        if *binding == id {
+            *binding = 0;
+        }
+    }
+
     /// True when a vertex array stores `id` as its element buffer or any attribute buffer.
-    fn vao_references_buffer(vao: &VertexArray, id: u32) -> bool {
+    pub(super) fn vao_references_buffer(vao: &VertexArray, id: u32) -> bool {
         vao.element_buffer == id || vao.attribs.iter().any(|attrib| attrib.buffer == id)
     }
 
     /// True when `id` has been deleted but a non-bound object still keeps it alive.
     fn buffer_name_deleted(&self, id: u32) -> bool {
         self.deferred_deleted_buffers.contains(&id)
+    }
+
+    /// True when `id` names a live, non-deleted buffer, setting `INVALID_OPERATION` otherwise.
+    fn live_buffer_name(&mut self, id: u32) -> bool {
+        if self.buffers.contains_key(&id) && !self.buffer_name_deleted(id) {
+            return true;
+        }
+        self.set_error(constants::INVALID_OPERATION);
+        false
+    }
+
+    /// True when `id` was last bound to `ELEMENT_ARRAY_BUFFER`.
+    fn buffer_is_element(&self, id: u32) -> bool {
+        self.buffers
+            .get(&id)
+            .is_some_and(|b| b.bound_kind == Some(BufferTargetKind::Element))
     }
 
     /// True when `id` may bind to `target` under the WebGL target restrictions.
@@ -236,95 +243,76 @@ impl GlContext {
         true
     }
 
-    #[inline(never)]
-    pub fn buffer_data(&mut self, target: u32, data: &[u8]) {
+    /// Resolves the bound buffer of `target` for a mutation, applying every shared guard.
+    fn bound_buffer_for_mutation(&mut self, target: u32) -> Option<u32> {
         if self.lost() {
-            return;
+            return None;
         }
         if !Self::is_buffer_target(target) {
             self.set_error(constants::INVALID_ENUM);
-            return;
+            return None;
         }
         let id = self.buffer_for_target(target);
         if id == 0 {
             self.set_error(constants::INVALID_OPERATION);
-            return;
+            return None;
         }
         if self.tf_buffer_mutation_blocked(id) {
-            return;
+            return None;
         }
-        if !self.reserve_buffer_growth(id, data.len()) {
+        Some(id)
+    }
+
+    /// Replaces the whole store of `id` with `len` bytes filled through `fill`.
+    fn replace_buffer_store(
+        &mut self,
+        id: u32,
+        target: u32,
+        len: usize,
+        fill: impl FnOnce(&mut Vec<u8>),
+    ) {
+        if !self.reserve_buffer_growth(id, len) {
             return;
         }
         let old = self.buffers.get(&id).map_or(0, |b| b.data.capacity());
-        let target_cap = buffer_target_capacity(old, data.len());
+        let target_cap = buffer_target_capacity(old, len);
         if let Some(buffer) = self.buffers.get_mut(&id) {
             if buffer.data.capacity() != target_cap {
                 buffer.data = Vec::with_capacity(target_cap);
             } else {
                 buffer.data.clear();
             }
-            buffer.data.extend_from_slice(data);
+            fill(&mut buffer.data);
         }
         let new = self.buffers.get(&id).map_or(0, |b| b.data.capacity());
         self.adjust_memory(old, new);
         self.bump_buffer_version(id);
         self.note_buffer_mutation(id, target);
+    }
+
+    #[inline(never)]
+    pub fn buffer_data(&mut self, target: u32, data: &[u8]) {
+        let Some(id) = self.bound_buffer_for_mutation(target) else {
+            return;
+        };
+        self.replace_buffer_store(id, target, data.len(), |store| {
+            store.extend_from_slice(data);
+        });
     }
 
     #[inline(never)]
     pub fn buffer_data_zeroed(&mut self, target: u32, size: usize) {
-        if self.lost() {
+        let Some(id) = self.bound_buffer_for_mutation(target) else {
             return;
-        }
-        if !Self::is_buffer_target(target) {
-            self.set_error(constants::INVALID_ENUM);
-            return;
-        }
-        let id = self.buffer_for_target(target);
-        if id == 0 {
-            self.set_error(constants::INVALID_OPERATION);
-            return;
-        }
-        if self.tf_buffer_mutation_blocked(id) {
-            return;
-        }
-        if !self.reserve_buffer_growth(id, size) {
-            return;
-        }
-        let old = self.buffers.get(&id).map_or(0, |b| b.data.capacity());
-        let target_cap = buffer_target_capacity(old, size);
-        if let Some(buffer) = self.buffers.get_mut(&id) {
-            if buffer.data.capacity() != target_cap {
-                buffer.data = Vec::with_capacity(target_cap);
-            } else {
-                buffer.data.clear();
-            }
-            buffer.data.resize(size, 0);
-        }
-        let new = self.buffers.get(&id).map_or(0, |b| b.data.capacity());
-        self.adjust_memory(old, new);
-        self.bump_buffer_version(id);
-        self.note_buffer_mutation(id, target);
+        };
+        self.replace_buffer_store(id, target, size, |store| store.resize(size, 0));
     }
 
     #[inline(never)]
     pub fn buffer_sub_data(&mut self, target: u32, offset: usize, data: &[u8]) {
-        if self.lost() {
+        let Some(id) = self.bound_buffer_for_mutation(target) else {
             return;
-        }
-        if !Self::is_buffer_target(target) {
-            self.set_error(constants::INVALID_ENUM);
-            return;
-        }
-        let id = self.buffer_for_target(target);
-        if id == 0 {
-            self.set_error(constants::INVALID_OPERATION);
-            return;
-        }
-        if self.tf_buffer_mutation_blocked(id) {
-            return;
-        }
+        };
         let Some(buffer) = self.buffers.get_mut(&id) else {
             self.set_error(constants::INVALID_OPERATION);
             return;
@@ -341,21 +329,9 @@ impl GlContext {
 
     /// `glGetBufferSubData`: copies a byte range of the bound buffer into `out`.
     pub fn get_buffer_sub_data(&mut self, target: u32, offset: usize, out: &mut [u8]) {
-        if self.lost() {
+        let Some(id) = self.bound_buffer_for_mutation(target) else {
             return;
-        }
-        if !Self::is_buffer_target(target) {
-            self.set_error(constants::INVALID_ENUM);
-            return;
-        }
-        let id = self.buffer_for_target(target);
-        if id == 0 {
-            self.set_error(constants::INVALID_OPERATION);
-            return;
-        }
-        if self.tf_buffer_mutation_blocked(id) {
-            return;
-        }
+        };
         let Some(buffer) = self.buffers.get(&id) else {
             self.set_error(constants::INVALID_OPERATION);
             return;
@@ -392,15 +368,7 @@ impl GlContext {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
-        let read_element = self
-            .buffers
-            .get(&read_id)
-            .is_some_and(|b| b.bound_kind == Some(BufferTargetKind::Element));
-        let write_element = self
-            .buffers
-            .get(&write_id)
-            .is_some_and(|b| b.bound_kind == Some(BufferTargetKind::Element));
-        if read_element != write_element {
+        if self.buffer_is_element(read_id) != self.buffer_is_element(write_id) {
             self.set_error(constants::INVALID_OPERATION);
             return;
         }
@@ -454,68 +422,7 @@ impl GlContext {
     }
 
     pub fn bind_buffer_base(&mut self, target: u32, index: u32, id: u32) {
-        match target {
-            constants::UNIFORM_BUFFER => {
-                if index as usize >= MAX_UBO_BINDINGS {
-                    self.set_error(constants::INVALID_VALUE);
-                    return;
-                }
-                if id == 0 {
-                    self.bound_uniform_buffer = 0;
-                    self.ubo_bindings[index as usize] = None;
-                    self.bump_ubo_generation();
-                    return;
-                }
-                if !self.buffers.contains_key(&id) || self.buffer_name_deleted(id) {
-                    self.set_error(constants::INVALID_OPERATION);
-                    return;
-                }
-                if !self.buffer_target_kind_allowed(id, target) {
-                    return;
-                }
-                self.record_buffer_target_kind(id, target);
-                self.bound_uniform_buffer = id;
-                // Resolve live buffer length at draw time so later `bufferData` growth is seen.
-                self.ubo_bindings[index as usize] = Some(UboBinding {
-                    id,
-                    offset: 0,
-                    size: None,
-                });
-                self.bump_ubo_generation();
-            }
-            constants::TRANSFORM_FEEDBACK_BUFFER => {
-                if index as usize >= MAX_TF_SEPARATE_ATTRIBS {
-                    self.set_error(constants::INVALID_VALUE);
-                    return;
-                }
-                if self.tf_active() {
-                    self.set_error(constants::INVALID_OPERATION);
-                    return;
-                }
-                if id != 0 && (!self.buffers.contains_key(&id) || self.buffer_name_deleted(id)) {
-                    self.set_error(constants::INVALID_OPERATION);
-                    return;
-                }
-                if !self.buffer_target_kind_allowed(id, target) {
-                    return;
-                }
-                self.record_buffer_target_kind(id, target);
-                self.bound_transform_feedback_buffer = id;
-                let bound = self.bound_transform_feedback;
-                if let Some(tf) = self.transform_feedbacks.get_mut(&bound) {
-                    tf.bindings[index as usize] = if id == 0 {
-                        TfBinding::default()
-                    } else {
-                        TfBinding {
-                            buffer: id,
-                            offset: 0,
-                            size: None,
-                        }
-                    };
-                }
-            }
-            _ => self.set_error(constants::INVALID_ENUM),
-        }
+        self.bind_buffer_indexed(target, index, id, None);
     }
 
     pub fn bind_buffer_range(
@@ -526,64 +433,60 @@ impl GlContext {
         offset: usize,
         size: usize,
     ) {
-        match target {
-            constants::UNIFORM_BUFFER => {
-                if index as usize >= MAX_UBO_BINDINGS {
-                    self.set_error(constants::INVALID_VALUE);
-                    return;
-                }
-                if id == 0 {
-                    self.bound_uniform_buffer = 0;
-                    self.ubo_bindings[index as usize] = None;
-                    self.bump_ubo_generation();
-                    return;
-                }
-                if !self.buffers.contains_key(&id) {
-                    self.set_error(constants::INVALID_OPERATION);
-                    return;
-                }
-                if self.buffer_name_deleted(id) {
-                    self.set_error(constants::INVALID_OPERATION);
-                    return;
-                }
-                // The buffer size is resolved at draw time, so a small or empty store is legal.
-                if size == 0
-                    || size > i32::MAX as usize
-                    || offset > i32::MAX as usize
-                    || !offset.is_multiple_of(UNIFORM_BUFFER_OFFSET_ALIGNMENT as usize)
-                {
-                    self.set_error(constants::INVALID_VALUE);
-                    return;
-                }
-                if !self.buffer_target_kind_allowed(id, target) {
-                    return;
-                }
-                self.record_buffer_target_kind(id, target);
-                self.bound_uniform_buffer = id;
-                self.ubo_bindings[index as usize] = Some(UboBinding {
-                    id,
-                    offset,
-                    size: Some(size),
-                });
-                self.bump_ubo_generation();
+        self.bind_buffer_indexed(target, index, id, Some((offset, size)));
+    }
+
+    /// Stores one indexed uniform buffer binding and clears the plain binding for `None`.
+    fn set_ubo_binding(&mut self, index: usize, binding: Option<UboBinding>) {
+        self.bound_uniform_buffer = binding.map_or(0, |b| b.id);
+        self.ubo_bindings[index] = binding;
+        self.bump_ubo_generation();
+    }
+
+    /// Stores one indexed transform feedback binding on the bound feedback object.
+    fn set_tf_binding(&mut self, index: u32, binding: TfBinding) {
+        let bound = self.bound_transform_feedback;
+        if let Some(tf) = self.transform_feedbacks.get_mut(&bound) {
+            tf.bindings[index as usize] = binding;
+        }
+    }
+
+    /// Shared body of `glBindBufferBase` and `glBindBufferRange`; `range` carries the
+    /// `bindBufferRange` offset and size.
+    fn bind_buffer_indexed(
+        &mut self,
+        target: u32,
+        index: u32,
+        id: u32,
+        range: Option<(usize, usize)>,
+    ) {
+        let (is_tf, max_index) = match target {
+            constants::UNIFORM_BUFFER => (false, MAX_UBO_BINDINGS),
+            constants::TRANSFORM_FEEDBACK_BUFFER => (true, MAX_TF_SEPARATE_ATTRIBS),
+            _ => {
+                self.set_error(constants::INVALID_ENUM);
+                return;
             }
-            constants::TRANSFORM_FEEDBACK_BUFFER => {
-                if index as usize >= MAX_TF_SEPARATE_ATTRIBS {
-                    self.set_error(constants::INVALID_VALUE);
-                    return;
-                }
-                if self.tf_active() {
-                    self.set_error(constants::INVALID_OPERATION);
-                    return;
-                }
-                if id == 0 {
-                    self.bound_transform_feedback_buffer = 0;
-                    let bound = self.bound_transform_feedback;
-                    if let Some(tf) = self.transform_feedbacks.get_mut(&bound) {
-                        tf.bindings[index as usize] = TfBinding::default();
-                    }
-                    return;
-                }
+        };
+        if index as usize >= max_index {
+            self.set_error(constants::INVALID_VALUE);
+            return;
+        }
+        if is_tf && self.tf_active() {
+            self.set_error(constants::INVALID_OPERATION);
+            return;
+        }
+        if id == 0 {
+            if is_tf {
+                self.bound_transform_feedback_buffer = 0;
+                self.set_tf_binding(index, TfBinding::default());
+            } else {
+                self.set_ubo_binding(index as usize, None);
+            }
+            return;
+        }
+        if is_tf {
+            if let Some((offset, size)) = range {
                 if !offset.is_multiple_of(4)
                     || !size.is_multiple_of(4)
                     || size == 0
@@ -593,25 +496,42 @@ impl GlContext {
                     self.set_error(constants::INVALID_VALUE);
                     return;
                 }
-                if !self.buffers.contains_key(&id) || self.buffer_name_deleted(id) {
-                    self.set_error(constants::INVALID_OPERATION);
+            }
+        }
+        if !self.live_buffer_name(id) {
+            return;
+        }
+        if !is_tf {
+            // The buffer size is resolved at draw time, so a small or empty store is legal.
+            if let Some((offset, size)) = range {
+                if size == 0
+                    || size > i32::MAX as usize
+                    || offset > i32::MAX as usize
+                    || !offset.is_multiple_of(UNIFORM_BUFFER_OFFSET_ALIGNMENT as usize)
+                {
+                    self.set_error(constants::INVALID_VALUE);
                     return;
-                }
-                if !self.buffer_target_kind_allowed(id, target) {
-                    return;
-                }
-                self.record_buffer_target_kind(id, target);
-                self.bound_transform_feedback_buffer = id;
-                let bound = self.bound_transform_feedback;
-                if let Some(tf) = self.transform_feedbacks.get_mut(&bound) {
-                    tf.bindings[index as usize] = TfBinding {
-                        buffer: id,
-                        offset,
-                        size: Some(size),
-                    };
                 }
             }
-            _ => self.set_error(constants::INVALID_ENUM),
+        }
+        if !self.buffer_target_kind_allowed(id, target) {
+            return;
+        }
+        self.record_buffer_target_kind(id, target);
+        let (offset, size) = range.map_or((0, None), |(offset, size)| (offset, Some(size)));
+        if is_tf {
+            self.bound_transform_feedback_buffer = id;
+            self.set_tf_binding(
+                index,
+                TfBinding {
+                    buffer: id,
+                    offset,
+                    size,
+                },
+            );
+        } else {
+            // Resolve live buffer length at draw time so later `bufferData` growth is seen.
+            self.set_ubo_binding(index as usize, Some(UboBinding { id, offset, size }));
         }
     }
 

@@ -131,6 +131,51 @@ fn sampler_type_compatible(sampler: SamplerTypeClass, tex: &Texture, state: &Sam
     }
 }
 
+/// Maps a draw's indices onto the unique-vertex slots `build_dedup` assigned, so dense and
+/// high-span dedup share one expansion path.
+enum SlotMap<'a> {
+    /// Dense dedup: `remap[index - min_idx]` for every index in `indices`.
+    #[cfg(test)]
+    Dense {
+        indices: &'a [u32],
+        remap: &'a [u32],
+        min_idx: u32,
+    },
+    /// High-span dedup already resolved every index to a slot.
+    Direct(&'a [u32]),
+}
+
+impl SlotMap<'_> {
+    /// Number of draw indices the map covers.
+    fn len(&self) -> usize {
+        match self {
+            #[cfg(test)]
+            Self::Dense { indices, .. } => indices.len(),
+            Self::Direct(slots) => slots.len(),
+        }
+    }
+
+    /// Unique-vertex slot of the draw index at `position`.
+    #[inline]
+    fn slot(&self, position: usize) -> usize {
+        match self {
+            Self::Direct(slots) => slots.get(position).copied().unwrap_or(0) as usize,
+            #[cfg(test)]
+            Self::Dense {
+                indices,
+                remap,
+                min_idx,
+            } => {
+                // `min_idx` and the remap span bound every slot in `0..remap.len()`.
+                let index = indices.get(position).copied().unwrap_or(0);
+                let last_slot = remap.len().saturating_sub(1);
+                let slot = ((index.wrapping_sub(*min_idx)) as usize).min(last_slot);
+                remap.get(slot).copied().unwrap_or(0) as usize
+            }
+        }
+    }
+}
+
 impl GlContext {
     /// Resolves active `(location, slot)` pairs into the draw scratch, splitting per-instance
     /// attributes directly. `None` means an enabled attribute has a missing or deleted buffer.
@@ -1091,96 +1136,18 @@ impl GlContext {
 
     #[inline(never)]
     pub fn draw_arrays(&mut self, mode: u32, first: i32, count: i32) {
-        if !self.draw_framebuffer_ready() {
-            return;
-        }
-        if first < 0 || count < 0 {
-            self.set_error(constants::INVALID_VALUE);
-            return;
-        }
-        let Some(primitive) = PrimitiveMode::from_gl(mode) else {
-            self.set_error(constants::INVALID_ENUM);
-            return;
-        };
-        if !self.draw_program_ready() {
-            return;
-        }
-        if !self.prepare_tf_draw(primitive, count as usize, 1, false) {
-            return;
-        }
-        if !self.validate_draw_attrib_state() {
-            return;
-        }
-        if count == 0 {
-            return;
-        }
-        let range = Some((first as u64, first as u64 + count as u64 - 1));
-        if !self.validate_draw_attrib_bounds(range, 0, 1) {
-            return;
-        }
-        if !self.draw_within_budget(count as usize) {
-            return;
-        }
-        if self.tf_capture_active() && !self.draw_whole_within_budget(count as usize) {
-            return;
-        }
-        if self.raster_discard_enabled() && !self.tf_capture_active() {
-            return;
-        }
-        self.draw_sequential(primitive, first, count as usize, 1);
+        self.draw_arrays_impl(mode, first, count, 1, false);
     }
 
-    #[inline(never)]
-    pub fn draw_elements(&mut self, mode: u32, count: i32, ty: u32, offset: usize) {
-        if !self.draw_framebuffer_ready() {
-            return;
-        }
-        if count < 0 {
-            self.set_error(constants::INVALID_VALUE);
-            return;
-        }
-        let Some(primitive) = PrimitiveMode::from_gl(mode) else {
-            self.set_error(constants::INVALID_ENUM);
-            return;
-        };
-        if !self.prepare_tf_draw(primitive, count as usize, 1, true) {
-            return;
-        }
-        if self.element_draw_target(ty, offset).is_none() {
-            return;
-        }
-        if !self.draw_program_ready() {
-            return;
-        }
-        if !self.validate_draw_attrib_state() {
-            return;
-        }
-        if count == 0 {
-            return;
-        }
-        if !self.read_indices(ty, offset, count as usize) {
-            return;
-        }
-        let index_range = self.staged_index_range();
-        if !self.validate_draw_attrib_bounds(index_range, 0, 1) {
-            return;
-        }
-        if !self.draw_within_budget(count as usize) {
-            return;
-        }
-        if self.raster_discard_enabled() {
-            return;
-        }
-        self.draw_scratch_indices(primitive, 0, 1, false);
-    }
-
-    #[inline(never)]
-    pub fn draw_arrays_instanced(
+    /// Shared body of `drawArrays` and `drawArraysInstanced`; `check_divisor` gates the
+    /// WebGL 1 per-instance divisor restriction the instanced entry points enforce.
+    fn draw_arrays_impl(
         &mut self,
         mode: u32,
         first: i32,
         count: i32,
         instance_count: i32,
+        check_divisor: bool,
     ) {
         if !self.draw_framebuffer_ready() {
             return;
@@ -1196,7 +1163,8 @@ impl GlContext {
         if !self.draw_program_ready() {
             return;
         }
-        if !self.prepare_tf_draw(primitive, count as usize, instance_count as u32, false) {
+        let instances = instance_count as u32;
+        if !self.prepare_tf_draw(primitive, count as usize, instances, false) {
             return;
         }
         if !self.validate_draw_attrib_state() {
@@ -1206,10 +1174,10 @@ impl GlContext {
             return;
         }
         let range = Some((first as u64, first as u64 + count as u64 - 1));
-        if !self.validate_draw_attrib_bounds(range, 0, instance_count as u32) {
+        if !self.validate_draw_attrib_bounds(range, 0, instances) {
             return;
         }
-        if !self.webgl1_instanced_divisor_ok() {
+        if check_divisor && !self.webgl1_instanced_divisor_ok() {
             return;
         }
         let vertices = (count as usize).saturating_mul(instance_count as usize);
@@ -1222,17 +1190,35 @@ impl GlContext {
         if self.raster_discard_enabled() && !self.tf_capture_active() {
             return;
         }
-        self.draw_sequential(primitive, first, count as usize, instance_count as u32);
+        self.draw_sequential(primitive, first, count as usize, instances);
     }
 
     #[inline(never)]
-    pub fn draw_elements_instanced(
+    pub fn draw_elements(&mut self, mode: u32, count: i32, ty: u32, offset: usize) {
+        self.draw_elements_impl(mode, count, ty, offset, 1, false);
+    }
+
+    #[inline(never)]
+    pub fn draw_arrays_instanced(
+        &mut self,
+        mode: u32,
+        first: i32,
+        count: i32,
+        instance_count: i32,
+    ) {
+        self.draw_arrays_impl(mode, first, count, instance_count, true);
+    }
+
+    /// Shared body of `drawElements` and `drawElementsInstanced`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_elements_impl(
         &mut self,
         mode: u32,
         count: i32,
         ty: u32,
         offset: usize,
         instance_count: i32,
+        check_divisor: bool,
     ) {
         if !self.draw_framebuffer_ready() {
             return;
@@ -1245,7 +1231,8 @@ impl GlContext {
             self.set_error(constants::INVALID_ENUM);
             return;
         };
-        if !self.prepare_tf_draw(primitive, count as usize, instance_count as u32, true) {
+        let instances = instance_count as u32;
+        if !self.prepare_tf_draw(primitive, count as usize, instances, true) {
             return;
         }
         if self.element_draw_target(ty, offset).is_none() {
@@ -1260,14 +1247,14 @@ impl GlContext {
         if count == 0 || instance_count == 0 {
             return;
         }
-        if !self.webgl1_instanced_divisor_ok() {
+        if check_divisor && !self.webgl1_instanced_divisor_ok() {
             return;
         }
         if !self.read_indices(ty, offset, count as usize) {
             return;
         }
         let index_range = self.staged_index_range();
-        if !self.validate_draw_attrib_bounds(index_range, 0, instance_count as u32) {
+        if !self.validate_draw_attrib_bounds(index_range, 0, instances) {
             return;
         }
         let vertices = (count as usize).saturating_mul(instance_count as usize);
@@ -1277,7 +1264,19 @@ impl GlContext {
         if self.raster_discard_enabled() {
             return;
         }
-        self.draw_scratch_indices(primitive, 0, instance_count as u32, false);
+        self.draw_scratch_indices(primitive, 0, instances, false);
+    }
+
+    #[inline(never)]
+    pub fn draw_elements_instanced(
+        &mut self,
+        mode: u32,
+        count: i32,
+        ty: u32,
+        offset: usize,
+        instance_count: i32,
+    ) {
+        self.draw_elements_impl(mode, count, ty, offset, instance_count, true);
     }
 
     #[inline(never)]
@@ -1733,29 +1732,23 @@ impl GlContext {
         Some(Dedup::Sparse)
     }
 
-    /// Copies `group` instances of a dense deduped vertex list at a fixed clip stride.
-    #[cfg(test)]
-    pub(super) fn expand_dense_stride<const STRIDE: usize>(
+    /// Copies `group` instances of a deduped vertex list at a fixed clip stride.
+    fn expand_stride<const STRIDE: usize>(
         clip_verts: &mut ClipVerts,
         unique_verts: &ClipVerts,
         unique_len: usize,
         group: usize,
-        indices: &[u32],
-        remap: &[u32],
-        min_idx: u32,
+        map: &SlotMap<'_>,
     ) {
         let flat = unique_verts.flat();
         let out = clip_verts.flat_mut();
         // Draw caps bound the expanded vertex count, so this reservation is exact.
-        out.reserve(group.saturating_mul(indices.len()).saturating_mul(STRIDE));
-        let last_slot = remap.len().saturating_sub(1);
+        out.reserve(group.saturating_mul(map.len()).saturating_mul(STRIDE));
         for instance in 0..group {
             let base = instance * unique_len;
-            for &index in indices {
-                // `build_dedup` fills every slot in this draw's span before expansion.
-                let slot = ((index.wrapping_sub(min_idx)) as usize).min(last_slot);
-                let mapped = remap.get(slot).copied().unwrap_or(0) as usize;
-                let start = (base + mapped) * STRIDE;
+            for position in 0..map.len() {
+                // `build_dedup` yields slots below `unique_len` and the caps bound the sum.
+                let start = (base + map.slot(position)) * STRIDE;
                 if let Some(vertex) = flat.get(start..start + STRIDE) {
                     out.extend_from_slice(vertex);
                 }
@@ -1763,51 +1756,31 @@ impl GlContext {
         }
     }
 
-    /// Dense unique-vertex slot for one index.
-    #[cfg(test)]
-    #[inline]
-    pub(super) fn dense_vertex_slot(
-        index: u32,
-        min_idx: u32,
-        last_slot: usize,
-        remap: &[u32],
-    ) -> usize {
-        let slot = ((index.wrapping_sub(min_idx)) as usize).min(last_slot);
-        remap.get(slot).copied().unwrap_or(0) as usize
-    }
-
-    /// Copies `group` instances of the dense deduped list, dropping rejected triangles.
-    #[cfg(test)]
+    /// Copies `group` instances of the deduped list, dropping rejected triangles.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn expand_dense_stride_culled<const STRIDE: usize>(
+    fn expand_stride_culled<const STRIDE: usize>(
         clip_verts: &mut ClipVerts,
         unique_verts: &ClipVerts,
         unique_len: usize,
         group: usize,
-        indices: &[u32],
-        remap: &[u32],
-        min_idx: u32,
+        map: &SlotMap<'_>,
         state: &DrawState,
         height: f32,
         codes: &[u8],
     ) {
         let flat = unique_verts.flat();
         let out = clip_verts.flat_mut();
-        let tri_len = (indices.len() / 3) * 3;
-        let tri_indices = indices.get(..tri_len).unwrap_or(indices);
+        let tri_len = (map.len() / 3) * 3;
         out.reserve(group.saturating_mul(tri_len).saturating_mul(STRIDE));
-        let last_slot = remap.len().saturating_sub(1);
         // Whole rows, so every vertex copy is one fixed-size block move rather than a memcpy.
         let (rows, _) = flat.as_chunks::<STRIDE>();
         for instance in 0..group {
             let base = instance * unique_len;
-            for tri in tri_indices.chunks_exact(3) {
-                let Some(&[i0, i1, i2]) = tri.first_chunk::<3>() else {
-                    continue;
-                };
-                let s0 = base + Self::dense_vertex_slot(i0, min_idx, last_slot, remap);
-                let s1 = base + Self::dense_vertex_slot(i1, min_idx, last_slot, remap);
-                let s2 = base + Self::dense_vertex_slot(i2, min_idx, last_slot, remap);
+            for tri in 0..tri_len / 3 {
+                let position = tri * 3;
+                let s0 = base + map.slot(position);
+                let s1 = base + map.slot(position + 1);
+                let s2 = base + map.slot(position + 2);
                 let (Some(v0), Some(v1), Some(v2)) = (rows.get(s0), rows.get(s1), rows.get(s2))
                 else {
                     continue;
@@ -1844,7 +1817,129 @@ impl GlContext {
         }
     }
 
-    /// Copies `group` instances of the deduped vertex list into `clip_verts`, following `slots`.
+    /// Copies `group` instances of a deduped vertex list into `clip_verts`, dropping
+    /// rejected triangles when `cull` asks for it.
+    #[allow(clippy::too_many_arguments)]
+    fn expand_vertices(
+        clip_verts: &mut ClipVerts,
+        unique_verts: &ClipVerts,
+        stride: usize,
+        unique_len: usize,
+        group: usize,
+        map: &SlotMap<'_>,
+        cull: TriangleCull<'_>,
+        outcodes: Option<&[u8]>,
+    ) {
+        if stride == 0 || group == 0 || unique_len == 0 || map.len() == 0 {
+            return;
+        }
+        if matches!(cull, TriangleCull::RejectAll) {
+            return;
+        }
+        if let TriangleCull::Test { state, height } = cull {
+            let needed = group.saturating_mul(unique_len);
+            let fallback;
+            let codes: &[u8] = match outcodes {
+                Some(codes) if codes.len() >= needed => codes,
+                _ => {
+                    let mut built = vec![0u8; needed];
+                    for instance in 0..group {
+                        let base = instance * unique_len;
+                        let end = base.saturating_add(unique_len);
+                        if let Some(dst) = built.get_mut(base..end) {
+                            fill_vertex_outcodes(unique_verts.flat(), base, stride, dst);
+                        }
+                    }
+                    fallback = built;
+                    &fallback
+                }
+            };
+            macro_rules! culled {
+                ($($stride:literal),*) => {
+                    match stride {
+                        $($stride => {
+                            Self::expand_stride_culled::<$stride>(
+                                clip_verts, unique_verts, unique_len, group, map, state, height,
+                                codes,
+                            );
+                            return;
+                        })*
+                        _ => {}
+                    }
+                };
+            }
+            culled!(5, 6, 7, 8, 9, 10, 11, 12);
+            let flat = unique_verts.flat();
+            let out = clip_verts.flat_mut();
+            let tri_len = (map.len() / 3) * 3;
+            out.reserve(group.saturating_mul(tri_len).saturating_mul(stride));
+            for instance in 0..group {
+                let base = instance * unique_len;
+                for tri in 0..tri_len / 3 {
+                    let position = tri * 3;
+                    let at0 = (base + map.slot(position)) * stride;
+                    let at1 = (base + map.slot(position + 1)) * stride;
+                    let at2 = (base + map.slot(position + 2)) * stride;
+                    let Some(v0) = flat.get(at0..at0 + stride) else {
+                        continue;
+                    };
+                    let Some(v1) = flat.get(at1..at1 + stride) else {
+                        continue;
+                    };
+                    let Some(v2) = flat.get(at2..at2 + stride) else {
+                        continue;
+                    };
+                    let c0 = codes
+                        .get(at0 / stride)
+                        .copied()
+                        .unwrap_or_else(|| clip_outcode_at(flat, at0));
+                    let c1 = codes
+                        .get(at1 / stride)
+                        .copied()
+                        .unwrap_or_else(|| clip_outcode_at(flat, at1));
+                    let c2 = codes
+                        .get(at2 / stride)
+                        .copied()
+                        .unwrap_or_else(|| clip_outcode_at(flat, at2));
+                    if triangle_rejected_codes(state, height, flat, at0, at1, at2, c0, c1, c2) {
+                        continue;
+                    }
+                    out.extend_from_slice(v0);
+                    out.extend_from_slice(v1);
+                    out.extend_from_slice(v2);
+                }
+            }
+            return;
+        }
+        macro_rules! plain {
+            ($($stride:literal),*) => {
+                match stride {
+                    $($stride => {
+                        Self::expand_stride::<$stride>(
+                            clip_verts, unique_verts, unique_len, group, map,
+                        );
+                        return;
+                    })*
+                    _ => {}
+                }
+            };
+        }
+        plain!(5, 6, 7, 8, 9, 10, 11, 12);
+        let flat = unique_verts.flat();
+        let out = clip_verts.flat_mut();
+        out.reserve(group.saturating_mul(map.len()).saturating_mul(stride));
+        for instance in 0..group {
+            let base = instance * unique_len;
+            for position in 0..map.len() {
+                let start = (base + map.slot(position)) * stride;
+                if let Some(vertex) = flat.get(start..start + stride) {
+                    out.extend_from_slice(vertex);
+                }
+            }
+        }
+    }
+
+    /// Copies `group` instances of the dense deduped vertex list into `clip_verts`.
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
@@ -1860,211 +1955,21 @@ impl GlContext {
         cull: TriangleCull<'_>,
         outcodes: Option<&[u8]>,
     ) {
-        if stride == 0 || group == 0 || unique_len == 0 || indices.is_empty() || remap.is_empty() {
-            return;
-        }
-        if matches!(cull, TriangleCull::RejectAll) {
-            return;
-        }
-        if let TriangleCull::Test { state, height } = cull {
-            let needed = group.saturating_mul(unique_len);
-            let fallback;
-            let codes: &[u8] = match outcodes {
-                Some(codes) if codes.len() >= needed => codes,
-                _ => {
-                    let mut built = vec![0u8; needed];
-                    for instance in 0..group {
-                        let base = instance * unique_len;
-                        let end = base.saturating_add(unique_len);
-                        if let Some(dst) = built.get_mut(base..end) {
-                            fill_vertex_outcodes(unique_verts.flat(), base, stride, dst);
-                        }
-                    }
-                    fallback = built;
-                    &fallback
-                }
-            };
-            macro_rules! dense_culled {
-                ($($stride:literal),*) => {
-                    match stride {
-                        $($stride => {
-                            Self::expand_dense_stride_culled::<$stride>(
-                                clip_verts, unique_verts, unique_len, group, indices, remap,
-                                min_idx, state, height, codes,
-                            );
-                            return;
-                        })*
-                        _ => {}
-                    }
-                };
-            }
-            dense_culled!(5, 6, 7, 8, 9, 10, 11, 12);
-            let flat = unique_verts.flat();
-            let out = clip_verts.flat_mut();
-            let tri_len = (indices.len() / 3) * 3;
-            let tri_indices = indices.get(..tri_len).unwrap_or(indices);
-            out.reserve(group.saturating_mul(tri_len).saturating_mul(stride));
-            let last_slot = remap.len().saturating_sub(1);
-            for instance in 0..group {
-                let base = instance * unique_len;
-                for tri in tri_indices.chunks_exact(3) {
-                    let Some(&[i0, i1, i2]) = tri.first_chunk::<3>() else {
-                        continue;
-                    };
-                    let m0 = Self::dense_vertex_slot(i0, min_idx, last_slot, remap);
-                    let m1 = Self::dense_vertex_slot(i1, min_idx, last_slot, remap);
-                    let m2 = Self::dense_vertex_slot(i2, min_idx, last_slot, remap);
-                    let s0 = (base + m0) * stride;
-                    let s1 = (base + m1) * stride;
-                    let s2 = (base + m2) * stride;
-                    let Some(v0) = flat.get(s0..s0 + stride) else {
-                        continue;
-                    };
-                    let Some(v1) = flat.get(s1..s1 + stride) else {
-                        continue;
-                    };
-                    let Some(v2) = flat.get(s2..s2 + stride) else {
-                        continue;
-                    };
-                    let c0 = codes
-                        .get(base + m0)
-                        .copied()
-                        .unwrap_or_else(|| clip_outcode_at(flat, s0));
-                    let c1 = codes
-                        .get(base + m1)
-                        .copied()
-                        .unwrap_or_else(|| clip_outcode_at(flat, s1));
-                    let c2 = codes
-                        .get(base + m2)
-                        .copied()
-                        .unwrap_or_else(|| clip_outcode_at(flat, s2));
-                    if triangle_rejected_codes(state, height, flat, s0, s1, s2, c0, c1, c2) {
-                        continue;
-                    }
-                    out.extend_from_slice(v0);
-                    out.extend_from_slice(v1);
-                    out.extend_from_slice(v2);
-                }
-            }
-            return;
-        }
-        macro_rules! dense {
-            ($($stride:literal),*) => {
-                match stride {
-                    $($stride => {
-                        Self::expand_dense_stride::<$stride>(
-                            clip_verts, unique_verts, unique_len, group, indices, remap, min_idx,
-                        );
-                        return;
-                    })*
-                    _ => {}
-                }
-            };
-        }
-        dense!(5, 6, 7, 8, 9, 10, 11, 12);
-        let flat = unique_verts.flat();
-        let out = clip_verts.flat_mut();
-        out.reserve(group.saturating_mul(indices.len()).saturating_mul(stride));
-        let last_slot = remap.len().saturating_sub(1);
-        for instance in 0..group {
-            let base = instance * unique_len;
-            for &index in indices {
-                let slot = ((index.wrapping_sub(min_idx)) as usize).min(last_slot);
-                let mapped = remap.get(slot).copied().unwrap_or(0) as usize;
-                let start = (base + mapped) * stride;
-                if let Some(vertex) = flat.get(start..start + stride) {
-                    out.extend_from_slice(vertex);
-                }
-            }
-        }
-    }
-
-    /// Copies `group` instances of a high-span deduped vertex list at a fixed clip stride.
-    pub(super) fn expand_sparse_stride<const STRIDE: usize>(
-        clip_verts: &mut ClipVerts,
-        unique_verts: &ClipVerts,
-        unique_len: usize,
-        group: usize,
-        slots: &[u32],
-    ) {
-        let flat = unique_verts.flat();
-        let out = clip_verts.flat_mut();
-        // Draw caps bound the expanded vertex count, so this reservation is exact.
-        out.reserve(group.saturating_mul(slots.len()).saturating_mul(STRIDE));
-        for instance in 0..group {
-            let base = instance * unique_len;
-            for &slot in slots {
-                // `build_dedup` yields slots below `unique_len` and the caps bound the sum.
-                let start = (base + slot as usize) * STRIDE;
-                if let Some(vertex) = flat.get(start..start + STRIDE) {
-                    out.extend_from_slice(vertex);
-                }
-            }
-        }
-    }
-
-    /// Copies `group` instances of the sparse deduped list, dropping rejected triangles.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn expand_sparse_stride_culled<const STRIDE: usize>(
-        clip_verts: &mut ClipVerts,
-        unique_verts: &ClipVerts,
-        unique_len: usize,
-        group: usize,
-        slots: &[u32],
-        state: &DrawState,
-        height: f32,
-        codes: &[u8],
-    ) {
-        let flat = unique_verts.flat();
-        let out = clip_verts.flat_mut();
-        let tri_len = (slots.len() / 3) * 3;
-        let tri_slots = slots.get(..tri_len).unwrap_or(slots);
-        out.reserve(group.saturating_mul(tri_len).saturating_mul(STRIDE));
-        // Whole rows, so every vertex copy is one fixed-size block move rather than a memcpy.
-        let (rows, _) = flat.as_chunks::<STRIDE>();
-        for instance in 0..group {
-            let base = instance * unique_len;
-            for tri in tri_slots.chunks_exact(3) {
-                let Some(&[s0, s1, s2]) = tri.first_chunk::<3>() else {
-                    continue;
-                };
-                let at0 = base + s0 as usize;
-                let at1 = base + s1 as usize;
-                let at2 = base + s2 as usize;
-                let (Some(v0), Some(v1), Some(v2)) = (rows.get(at0), rows.get(at1), rows.get(at2))
-                else {
-                    continue;
-                };
-                let c0 = codes
-                    .get(at0)
-                    .copied()
-                    .unwrap_or_else(|| clip_outcode_row(v0));
-                let c1 = codes
-                    .get(at1)
-                    .copied()
-                    .unwrap_or_else(|| clip_outcode_row(v1));
-                let c2 = codes
-                    .get(at2)
-                    .copied()
-                    .unwrap_or_else(|| clip_outcode_row(v2));
-                if triangle_rejected_codes(
-                    state,
-                    height,
-                    flat,
-                    at0 * STRIDE,
-                    at1 * STRIDE,
-                    at2 * STRIDE,
-                    c0,
-                    c1,
-                    c2,
-                ) {
-                    continue;
-                }
-                out.extend_from_slice(v0);
-                out.extend_from_slice(v1);
-                out.extend_from_slice(v2);
-            }
-        }
+        let map = SlotMap::Dense {
+            indices,
+            remap,
+            min_idx,
+        };
+        Self::expand_vertices(
+            clip_verts,
+            unique_verts,
+            stride,
+            unique_len,
+            group,
+            &map,
+            cull,
+            outcodes,
+        );
     }
 
     /// Copies `group` instances of the high-span deduped vertex list into `clip_verts`.
@@ -2080,116 +1985,16 @@ impl GlContext {
         cull: TriangleCull<'_>,
         outcodes: Option<&[u8]>,
     ) {
-        if stride == 0 || group == 0 || unique_len == 0 || slots.is_empty() {
-            return;
-        }
-        if matches!(cull, TriangleCull::RejectAll) {
-            return;
-        }
-        if let TriangleCull::Test { state, height } = cull {
-            let needed = group.saturating_mul(unique_len);
-            let fallback;
-            let codes: &[u8] = match outcodes {
-                Some(codes) if codes.len() >= needed => codes,
-                _ => {
-                    let mut built = vec![0u8; needed];
-                    for instance in 0..group {
-                        let base = instance * unique_len;
-                        let end = base.saturating_add(unique_len);
-                        if let Some(dst) = built.get_mut(base..end) {
-                            fill_vertex_outcodes(unique_verts.flat(), base, stride, dst);
-                        }
-                    }
-                    fallback = built;
-                    &fallback
-                }
-            };
-            macro_rules! sparse_culled {
-                ($($stride:literal),*) => {
-                    match stride {
-                        $($stride => {
-                            Self::expand_sparse_stride_culled::<$stride>(
-                                clip_verts, unique_verts, unique_len, group, slots, state, height,
-                                codes,
-                            );
-                            return;
-                        })*
-                        _ => {}
-                    }
-                };
-            }
-            sparse_culled!(5, 6, 7, 8, 9, 10, 11, 12);
-            let flat = unique_verts.flat();
-            let out = clip_verts.flat_mut();
-            let tri_len = (slots.len() / 3) * 3;
-            let tri_slots = slots.get(..tri_len).unwrap_or(slots);
-            out.reserve(group.saturating_mul(tri_len).saturating_mul(stride));
-            for instance in 0..group {
-                let base = instance * unique_len;
-                for tri in tri_slots.chunks_exact(3) {
-                    let Some(&[s0, s1, s2]) = tri.first_chunk::<3>() else {
-                        continue;
-                    };
-                    let at0 = (base + s0 as usize) * stride;
-                    let at1 = (base + s1 as usize) * stride;
-                    let at2 = (base + s2 as usize) * stride;
-                    let Some(v0) = flat.get(at0..at0 + stride) else {
-                        continue;
-                    };
-                    let Some(v1) = flat.get(at1..at1 + stride) else {
-                        continue;
-                    };
-                    let Some(v2) = flat.get(at2..at2 + stride) else {
-                        continue;
-                    };
-                    let c0 = codes
-                        .get(base + s0 as usize)
-                        .copied()
-                        .unwrap_or_else(|| clip_outcode_at(flat, at0));
-                    let c1 = codes
-                        .get(base + s1 as usize)
-                        .copied()
-                        .unwrap_or_else(|| clip_outcode_at(flat, at1));
-                    let c2 = codes
-                        .get(base + s2 as usize)
-                        .copied()
-                        .unwrap_or_else(|| clip_outcode_at(flat, at2));
-                    if triangle_rejected_codes(state, height, flat, at0, at1, at2, c0, c1, c2) {
-                        continue;
-                    }
-                    out.extend_from_slice(v0);
-                    out.extend_from_slice(v1);
-                    out.extend_from_slice(v2);
-                }
-            }
-            return;
-        }
-        macro_rules! sparse {
-            ($($stride:literal),*) => {
-                match stride {
-                    $($stride => {
-                        Self::expand_sparse_stride::<$stride>(
-                            clip_verts, unique_verts, unique_len, group, slots,
-                        );
-                        return;
-                    })*
-                    _ => {}
-                }
-            };
-        }
-        sparse!(5, 6, 7, 8, 9, 10, 11, 12);
-        let flat = unique_verts.flat();
-        let out = clip_verts.flat_mut();
-        out.reserve(group.saturating_mul(slots.len()).saturating_mul(stride));
-        for instance in 0..group {
-            let base = instance * unique_len;
-            for &slot in slots {
-                let start = (base + slot as usize) * stride;
-                if let Some(vertex) = flat.get(start..start + stride) {
-                    out.extend_from_slice(vertex);
-                }
-            }
-        }
+        Self::expand_vertices(
+            clip_verts,
+            unique_verts,
+            stride,
+            unique_len,
+            group,
+            &SlotMap::Direct(slots),
+            cull,
+            outcodes,
+        );
     }
 
     /// Identity of a draw's vertex stream and VAO layout, cheap enough to check before
