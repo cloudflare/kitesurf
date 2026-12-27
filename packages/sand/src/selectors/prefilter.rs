@@ -6,6 +6,7 @@ use smallvec::SmallVec;
 
 use super::{parse_selector_list, DocPresence, ElementState};
 use crate::limits::StyleLimits;
+use crate::properties::{packed_find_ci, packed_names, packed_values};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FilteredSelector {
@@ -14,23 +15,42 @@ pub enum FilteredSelector {
     Filtered,
 }
 
-#[rustfmt::skip]
-const STATE_PSEUDOS: &[(&str, ElementState)] = &[
-    ("hover", ElementState::HOVER), ("active", ElementState::ACTIVE), ("focus", ElementState::FOCUS),
-    ("focus-within", ElementState::FOCUS_WITHIN), ("focus-visible", ElementState::FOCUS_VISIBLE),
-    ("checked", ElementState::CHECKED), ("indeterminate", ElementState::INDETERMINATE),
-    ("disabled", ElementState::DISABLED), ("enabled", ElementState::ENABLED),
-    ("required", ElementState::REQUIRED), ("optional", ElementState::OPTIONAL),
-    ("read-only", ElementState::READ_ONLY), ("read-write", ElementState::READ_WRITE),
-    ("valid", ElementState::VALID), ("invalid", ElementState::INVALID),
-    ("user-valid", ElementState::USER_VALID), ("user-invalid", ElementState::USER_INVALID),
-    ("in-range", ElementState::IN_RANGE), ("out-of-range", ElementState::OUT_OF_RANGE),
-    ("link", ElementState::LINK), ("visited", ElementState::VISITED), ("target", ElementState::TARGET),
-    ("default", ElementState::DEFAULT), ("defined", ElementState::DEFINED),
-    ("fullscreen", ElementState::FULLSCREEN), ("modal", ElementState::MODAL),
-    ("popover-open", ElementState::POPOVER_OPEN), ("open", ElementState::OPEN),
-    ("placeholder-shown", ElementState::PLACEHOLDER_SHOWN), ("autofill", ElementState::AUTOFILL),
-];
+packed_values!(
+    STATE_PSEUDO_NAMES,
+    STATE_PSEUDO_OFFSETS,
+    STATE_PSEUDO_LENS,
+    STATE_PSEUDO_VALUES: ElementState;
+    "hover" => ElementState::HOVER,
+    "active" => ElementState::ACTIVE,
+    "focus" => ElementState::FOCUS,
+    "focus-within" => ElementState::FOCUS_WITHIN,
+    "focus-visible" => ElementState::FOCUS_VISIBLE,
+    "checked" => ElementState::CHECKED,
+    "indeterminate" => ElementState::INDETERMINATE,
+    "disabled" => ElementState::DISABLED,
+    "enabled" => ElementState::ENABLED,
+    "required" => ElementState::REQUIRED,
+    "optional" => ElementState::OPTIONAL,
+    "read-only" => ElementState::READ_ONLY,
+    "read-write" => ElementState::READ_WRITE,
+    "valid" => ElementState::VALID,
+    "invalid" => ElementState::INVALID,
+    "user-valid" => ElementState::USER_VALID,
+    "user-invalid" => ElementState::USER_INVALID,
+    "in-range" => ElementState::IN_RANGE,
+    "out-of-range" => ElementState::OUT_OF_RANGE,
+    "link" => ElementState::LINK,
+    "visited" => ElementState::VISITED,
+    "target" => ElementState::TARGET,
+    "default" => ElementState::DEFAULT,
+    "defined" => ElementState::DEFINED,
+    "fullscreen" => ElementState::FULLSCREEN,
+    "modal" => ElementState::MODAL,
+    "popover-open" => ElementState::POPOVER_OPEN,
+    "open" => ElementState::OPEN,
+    "placeholder-shown" => ElementState::PLACEHOLDER_SHOWN,
+    "autofill" => ElementState::AUTOFILL,
+);
 
 pub fn selector_text_may_match(raw: &str, presence: &DocPresence) -> bool {
     any_branch_may_match(raw, presence, 0)
@@ -131,9 +151,13 @@ fn branch_known_valid(branch: &str) -> bool {
                 return false;
             }
             let name = branch.get(index + 1..next).unwrap_or("");
-            let known = STATE_PSEUDOS
-                .iter()
-                .any(|(entry, _)| name.eq_ignore_ascii_case(entry));
+            let known = packed_find_ci(
+                STATE_PSEUDO_NAMES,
+                &STATE_PSEUDO_OFFSETS,
+                &STATE_PSEUDO_LENS,
+                name,
+            )
+            .is_some();
             if !known {
                 return false;
             }
@@ -303,10 +327,21 @@ fn any_branch_may_match(raw: &str, presence: &DocPresence, depth: u8) -> bool {
     }
 }
 
+packed_names!(
+    SUPPORTED_PSEUDO_ELEMENT_NAMES,
+    SUPPORTED_PSEUDO_ELEMENT_OFFSETS,
+    SUPPORTED_PSEUDO_ELEMENT_LENS;
+    "before", "after", "marker",
+);
+
 fn is_supported_pseudo_element(name: &str) -> bool {
-    ["before", "after", "marker"]
-        .iter()
-        .any(|entry| name.eq_ignore_ascii_case(entry))
+    packed_find_ci(
+        SUPPORTED_PSEUDO_ELEMENT_NAMES,
+        &SUPPORTED_PSEUDO_ELEMENT_OFFSETS,
+        &SUPPORTED_PSEUDO_ELEMENT_LENS,
+        name,
+    )
+    .is_some()
 }
 
 fn check_pseudo(raw: &str, start: usize, presence: &DocPresence, depth: u8) -> (bool, usize) {
@@ -344,10 +379,14 @@ fn check_pseudo(raw: &str, start: usize, presence: &DocPresence, depth: u8) -> (
     if double || escaped || ident_end == ident_start {
         return (true, ident_end.max(start + 1));
     }
-    let ok = STATE_PSEUDOS
-        .iter()
-        .find(|(entry, _)| name.eq_ignore_ascii_case(entry))
-        .is_none_or(|(_, state)| (presence.state_mask.0 & state.0) != 0);
+    let ok = packed_find_ci(
+        STATE_PSEUDO_NAMES,
+        &STATE_PSEUDO_OFFSETS,
+        &STATE_PSEUDO_LENS,
+        name,
+    )
+    .and_then(|index| STATE_PSEUDO_VALUES.get(index).copied())
+    .is_none_or(|state| (presence.state_mask.0 & state.0) != 0);
     (ok, ident_end)
 }
 

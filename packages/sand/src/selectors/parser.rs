@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::limits::StyleLimits;
+use crate::properties::{packed_find_ci, packed_names, packed_values};
 use rustc_hash::FxHashMap;
 use SelectorParseError::*;
 use smallvec::SmallVec;
@@ -222,10 +223,13 @@ fn parse_simple_pseudo(compound: &str, local: &mut usize, out: &mut ParsedCompou
     let raw = scan_simple_ident(compound, local)?;
     let mut buffer = [0u8; PSEUDO_NAME_MAX];
     let name = lower_pseudo_name(raw, &mut buffer);
-    let element = SIMPLE_PSEUDO_ELEMENTS
-        .iter()
-        .find(|(entry, _)| crate::ascii::eq_ci(entry, name))
-        .map(|&(_, element)| element);
+    let element = packed_find_ci(
+        SIMPLE_PSEUDO_ELEMENT_NAMES,
+        &SIMPLE_PSEUDO_ELEMENT_OFFSETS,
+        &SIMPLE_PSEUDO_ELEMENT_LENS,
+        name,
+    )
+    .and_then(|index| SIMPLE_PSEUDO_ELEMENT_VALUES.get(index).copied());
     if double || element.is_some() {
         out.pseudo_element = Some(element?);
         out.specificity = out.specificity.add(Specificity::new(0, 0, 1));
@@ -874,7 +878,15 @@ impl<'a> Parser<'a> {
         let ident = self.parse_ident_cow()?;
         let mut buffer = [0u8; PSEUDO_NAME_MAX];
         let name = lower_pseudo_name(&ident, &mut buffer);
-        if double || crate::ascii::eq_ci_any(name, LEGACY_PSEUDO_ELEMENTS) {
+        if double
+            || packed_find_ci(
+                LEGACY_PSEUDO_ELEMENT_NAMES,
+                &LEGACY_PSEUDO_ELEMENT_OFFSETS,
+                &LEGACY_PSEUDO_ELEMENT_LENS,
+                name,
+            )
+            .is_some()
+        {
             if !self.allow_pseudo_element {
                 return Err(UnexpectedToken);
             }
@@ -919,10 +931,14 @@ impl<'a> Parser<'a> {
         if let Some(op) = simple_pseudo(name) {
             return Ok((op, one));
         }
-        let found = FUNCTIONAL_PSEUDO_CLASSES
-            .iter()
-            .find(|(entry, _)| crate::ascii::eq_ci(entry, name));
-        let Some(&(_, kind)) = found else {
+        let kind = packed_find_ci(
+            FUNCTIONAL_PSEUDO_NAMES,
+            &FUNCTIONAL_PSEUDO_OFFSETS,
+            &FUNCTIONAL_PSEUDO_LENS,
+            name,
+        )
+        .and_then(|index| FUNCTIONAL_PSEUDO_VALUES.get(index).copied());
+        let Some(kind) = kind else {
             return Err(UnknownPseudoClass);
         };
         match kind {
@@ -1150,69 +1166,156 @@ fn combinator_for(byte: u8) -> Option<Combinator> {
         .map(|&(_, comb)| comb)
 }
 
-#[rustfmt::skip]
-const PSEUDO_ELEMENTS: &[(&str, PseudoElement, bool)] = &[
-    ("before", PseudoElement::Before, false), ("after", PseudoElement::After, false), ("marker", PseudoElement::Marker, false), ("first-line", PseudoElement::FirstLine, false),
-    ("first-letter", PseudoElement::FirstLetter, false), ("placeholder", PseudoElement::Placeholder, false), ("selection", PseudoElement::Selection, false), ("backdrop", PseudoElement::Backdrop, false),
-    ("file-selector-button", PseudoElement::FileSelectorButton, false), ("cue", PseudoElement::Cue, false), ("details-content", PseudoElement::DetailsContent, false), ("target-text", PseudoElement::TargetText, false),
-    ("search-text", PseudoElement::SearchText, false), ("grammar-error", PseudoElement::GrammarError, false), ("spelling-error", PseudoElement::SpellingError, false), ("view-transition", PseudoElement::ViewTransition, false),
-    ("checkmark", PseudoElement::Checkmark, false), ("picker-icon", PseudoElement::PickerIcon, false), ("slotted", PseudoElement::Slotted, true), ("highlight", PseudoElement::Highlight, true),
-    ("view-transition-group", PseudoElement::ViewTransition, true), ("view-transition-image-pair", PseudoElement::ViewTransition, true), ("view-transition-old", PseudoElement::ViewTransition, true), ("view-transition-new", PseudoElement::ViewTransition, true),
+packed_names!(
+    PSEUDO_ELEMENT_NAMES, PSEUDO_ELEMENT_OFFSETS, PSEUDO_ELEMENT_LENS;
+    "before", "after", "marker", "first-line", "first-letter", "placeholder",
+    "selection", "backdrop", "file-selector-button", "cue", "details-content",
+    "target-text", "search-text", "grammar-error", "spelling-error",
+    "view-transition", "checkmark", "picker-icon", "slotted", "highlight",
+    "view-transition-group", "view-transition-image-pair", "view-transition-old",
+    "view-transition-new",
+);
+
+const PSEUDO_ELEMENT_VALUES: [PseudoElement; PSEUDO_ELEMENT_LENS.len()] = [
+    PseudoElement::Before,
+    PseudoElement::After,
+    PseudoElement::Marker,
+    PseudoElement::FirstLine,
+    PseudoElement::FirstLetter,
+    PseudoElement::Placeholder,
+    PseudoElement::Selection,
+    PseudoElement::Backdrop,
+    PseudoElement::FileSelectorButton,
+    PseudoElement::Cue,
+    PseudoElement::DetailsContent,
+    PseudoElement::TargetText,
+    PseudoElement::SearchText,
+    PseudoElement::GrammarError,
+    PseudoElement::SpellingError,
+    PseudoElement::ViewTransition,
+    PseudoElement::Checkmark,
+    PseudoElement::PickerIcon,
+    PseudoElement::Slotted,
+    PseudoElement::Highlight,
+    PseudoElement::ViewTransition,
+    PseudoElement::ViewTransition,
+    PseudoElement::ViewTransition,
+    PseudoElement::ViewTransition,
 ];
 
-const LEGACY_PSEUDO_ELEMENTS: &[&str] = &["before", "after", "first-line", "first-letter"];
-#[rustfmt::skip]
-const SIMPLE_PSEUDO_ELEMENTS: &[(&str, PseudoElement)] = &[("before", PseudoElement::Before), ("after", PseudoElement::After)];
+const PSEUDO_ELEMENT_FUNCTIONAL: [bool; PSEUDO_ELEMENT_LENS.len()] = [
+    false, false, false, false, false, false, false, false, false, false, false, false, false,
+    false, false, false, false, false, true, true, true, true, true, true,
+];
+
+packed_names!(
+    LEGACY_PSEUDO_ELEMENT_NAMES, LEGACY_PSEUDO_ELEMENT_OFFSETS, LEGACY_PSEUDO_ELEMENT_LENS;
+    "before", "after", "first-line", "first-letter",
+);
+
+packed_values!(
+    SIMPLE_PSEUDO_ELEMENT_NAMES,
+    SIMPLE_PSEUDO_ELEMENT_OFFSETS,
+    SIMPLE_PSEUDO_ELEMENT_LENS,
+    SIMPLE_PSEUDO_ELEMENT_VALUES: PseudoElement;
+    "before" => PseudoElement::Before,
+    "after" => PseudoElement::After,
+);
 
 fn find_pseudo_element(name: &str) -> Option<(PseudoElement, bool)> {
-    PSEUDO_ELEMENTS
-        .iter()
-        .find(|(entry, _, _)| crate::ascii::eq_ci(entry, name))
-        .map(|&(_, element, functional)| (element, functional))
+    let index = packed_find_ci(
+        PSEUDO_ELEMENT_NAMES,
+        &PSEUDO_ELEMENT_OFFSETS,
+        &PSEUDO_ELEMENT_LENS,
+        name,
+    )?;
+    Some((
+        *PSEUDO_ELEMENT_VALUES.get(index)?,
+        *PSEUDO_ELEMENT_FUNCTIONAL.get(index)?,
+    ))
 }
 
-#[rustfmt::skip]
-const STATE_NAMES: &[&str] = &[
+packed_names!(
+    STATE_NAME_NAMES, STATE_NAME_OFFSETS, STATE_NAME_LENS;
     "hover", "active", "focus", "focus-within", "focus-visible", "checked",
     "indeterminate", "disabled", "enabled", "required", "optional", "read-only",
     "read-write", "valid", "invalid", "user-valid", "user-invalid", "in-range",
     "out-of-range", "link", "visited", "target", "default", "defined",
     "fullscreen", "modal", "popover-open", "open", "placeholder-shown", "autofill",
-];
+);
 
-#[rustfmt::skip]
-const STRUCTURAL: &[(&str, PseudoClass)] = &[
-    ("root", PseudoClass::Root), ("empty", PseudoClass::Empty), ("first-child", PseudoClass::FirstChild),
-    ("last-child", PseudoClass::LastChild), ("only-child", PseudoClass::OnlyChild),
-    ("first-of-type", PseudoClass::FirstOfType), ("last-of-type", PseudoClass::LastOfType),
-    ("only-of-type", PseudoClass::OnlyOfType), ("scope", PseudoClass::Scope), ("any-link", PseudoClass::AnyLink),
-];
+packed_names!(
+    STRUCTURAL_NAMES, STRUCTURAL_OFFSETS, STRUCTURAL_LENS;
+    "root", "empty", "first-child", "last-child", "only-child", "first-of-type",
+    "last-of-type", "only-of-type", "scope", "any-link",
+);
 
-#[rustfmt::skip]
+const STRUCTURAL_KINDS: [u8; STRUCTURAL_LENS.len()] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
+
+fn structural_pseudo(index: usize) -> Option<PseudoClass> {
+    Some(match *STRUCTURAL_KINDS.get(index)? {
+        0 => PseudoClass::Root,
+        1 => PseudoClass::Empty,
+        2 => PseudoClass::FirstChild,
+        3 => PseudoClass::LastChild,
+        4 => PseudoClass::OnlyChild,
+        5 => PseudoClass::FirstOfType,
+        6 => PseudoClass::LastOfType,
+        7 => PseudoClass::OnlyOfType,
+        8 => PseudoClass::Scope,
+        9 => PseudoClass::AnyLink,
+        _ => return None,
+    })
+}
+
 #[derive(Clone, Copy)]
-enum FunctionalPseudo { Is, Where, Not, Has, Lang, Host, HostContext, Nth(NthKind, bool) }
+enum FunctionalPseudo {
+    Is,
+    Where,
+    Not,
+    Has,
+    Lang,
+    Host,
+    HostContext,
+    Nth(NthKind, bool),
+}
 
-#[rustfmt::skip]
-const FUNCTIONAL_PSEUDO_CLASSES: &[(&str, FunctionalPseudo)] = &[
-    ("is", FunctionalPseudo::Is), ("where", FunctionalPseudo::Where), ("not", FunctionalPseudo::Not), ("has", FunctionalPseudo::Has),
-    ("lang", FunctionalPseudo::Lang), ("host", FunctionalPseudo::Host), ("host-context", FunctionalPseudo::HostContext),
-    ("nth-child", FunctionalPseudo::Nth(NthKind::Child, true)), ("nth-last-child", FunctionalPseudo::Nth(NthKind::LastChild, true)),
-    ("nth-of-type", FunctionalPseudo::Nth(NthKind::OfType, false)), ("nth-last-of-type", FunctionalPseudo::Nth(NthKind::LastOfType, false)),
-];
+packed_values!(
+    FUNCTIONAL_PSEUDO_NAMES,
+    FUNCTIONAL_PSEUDO_OFFSETS,
+    FUNCTIONAL_PSEUDO_LENS,
+    FUNCTIONAL_PSEUDO_VALUES: FunctionalPseudo;
+    "is" => FunctionalPseudo::Is,
+    "where" => FunctionalPseudo::Where,
+    "not" => FunctionalPseudo::Not,
+    "has" => FunctionalPseudo::Has,
+    "lang" => FunctionalPseudo::Lang,
+    "host" => FunctionalPseudo::Host,
+    "host-context" => FunctionalPseudo::HostContext,
+    "nth-child" => FunctionalPseudo::Nth(NthKind::Child, true),
+    "nth-last-child" => FunctionalPseudo::Nth(NthKind::LastChild, true),
+    "nth-of-type" => FunctionalPseudo::Nth(NthKind::OfType, false),
+    "nth-last-of-type" => FunctionalPseudo::Nth(NthKind::LastOfType, false),
+);
 
 fn simple_pseudo(name: &str) -> Option<SelectorOp> {
-    if let Some(index) = STATE_NAMES
-        .iter()
-        .position(|entry| crate::ascii::eq_ci(entry, name))
-    {
+    if let Some(index) = packed_find_ci(
+        STATE_NAME_NAMES,
+        &STATE_NAME_OFFSETS,
+        &STATE_NAME_LENS,
+        name,
+    ) {
         return Some(SelectorOp::Pseudo(PseudoClass::State(ElementState(
             1 << index,
         ))));
     }
-    let (_, pseudo) = STRUCTURAL
-        .iter()
-        .find(|(entry, _)| crate::ascii::eq_ci(entry, name))?;
-    Some(SelectorOp::Pseudo((*pseudo).clone()))
+    let index = packed_find_ci(
+        STRUCTURAL_NAMES,
+        &STRUCTURAL_OFFSETS,
+        &STRUCTURAL_LENS,
+        name,
+    )?;
+    Some(SelectorOp::Pseudo(structural_pseudo(index)?))
 }
 
 fn max_specificity(list: &[CompiledSelector]) -> Specificity {

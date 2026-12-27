@@ -11,6 +11,113 @@ pub mod shorthand;
 pub use logical::resolve_logical_property;
 pub use shorthand::{expand_shorthand, expand_shorthand_into, shorthand_longhands};
 
+/// Builds a packed table of concatenated names plus parallel offset and length arrays.
+macro_rules! packed_names {
+    ($names:ident, $offsets:ident, $lens:ident; $($name:literal),* $(,)?) => {
+        const $names: &str = concat!($($name,)*);
+        const $lens: [u8; { let mut count = 0usize; $(let _ = $name; count += 1;)* count }] =
+            [$($name.len() as u8,)*];
+        const $offsets: [u16; $lens.len()] =
+            $crate::properties::packed_offsets($lens);
+    };
+}
+
+/// Builds a packed name table plus a parallel array of values.
+macro_rules! packed_values {
+    ($names:ident, $offsets:ident, $lens:ident, $values:ident: $ty:ty;
+        $($name:literal => $value:expr),* $(,)?) => {
+        $crate::properties::packed_names!($names, $offsets, $lens; $($name),*);
+        const $values: [$ty; $lens.len()] = [$($value,)*];
+    };
+}
+
+pub(crate) use packed_names;
+pub(crate) use packed_values;
+
+/// Offsets of concatenated names given their lengths.
+pub(crate) const fn packed_offsets<const N: usize>(lens: [u8; N]) -> [u16; N] {
+    let mut offsets = [0u16; N];
+    let mut offset = 0usize;
+    let mut index = 0usize;
+    while index < N {
+        offsets[index] = offset as u16;
+        offset += lens[index] as usize;
+        index += 1;
+    }
+    offsets
+}
+
+#[inline]
+fn packed_bytes<'a>(
+    names: &'a [u8],
+    offsets: &[u16],
+    lens: &[u8],
+    index: usize,
+) -> Option<&'a [u8]> {
+    let start = *offsets.get(index)? as usize;
+    let len = *lens.get(index)? as usize;
+    names.get(start..start + len)
+}
+
+/// Returns the name at `index` from a packed table.
+#[cfg(test)]
+pub(crate) fn packed_get<'a>(
+    names: &'a str,
+    offsets: &[u16],
+    lens: &[u8],
+    index: usize,
+) -> Option<&'a str> {
+    let start = *offsets.get(index)? as usize;
+    let len = *lens.get(index)? as usize;
+    names.get(start..start + len)
+}
+
+/// Case-insensitive linear search over a packed name table.
+#[inline(never)]
+pub(crate) fn packed_find_ci(
+    names: &str,
+    offsets: &[u16],
+    lens: &[u8],
+    needle: &str,
+) -> Option<usize> {
+    let bytes = names.as_bytes();
+    let needle = needle.as_bytes();
+    let mut index = 0usize;
+    while index < lens.len() {
+        let matched = packed_bytes(bytes, offsets, lens, index)
+            .is_some_and(|entry| entry.eq_ignore_ascii_case(needle));
+        if matched {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Bytewise binary search over a packed, sorted name table.
+#[inline(never)]
+pub(crate) fn packed_binary_search(
+    names: &str,
+    offsets: &[u16],
+    lens: &[u8],
+    needle: &str,
+) -> Option<usize> {
+    let bytes = names.as_bytes();
+    let needle = needle.as_bytes();
+    let mut low = 0usize;
+    let mut high = lens.len();
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let entry = packed_bytes(bytes, offsets, lens, mid).unwrap_or(&[]);
+        match entry.cmp(needle) {
+            std::cmp::Ordering::Less => low = mid + 1,
+            std::cmp::Ordering::Greater => high = mid,
+            std::cmp::Ordering::Equal => return Some(mid),
+        }
+    }
+    None
+}
+
 /// Static metadata for one longhand property.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PropertyMeta {
@@ -616,62 +723,6 @@ static CUSTOM_META: PropertyMeta = PropertyMeta {
     grammar: ValueGrammar::Raw,
 };
 
-#[cfg(test)]
-static SHORTHANDS: &[(&str, ShorthandId)] = &[
-    ("margin", ShorthandId::Margin),
-    ("padding", ShorthandId::Padding),
-    ("inset", ShorthandId::Inset),
-    ("border", ShorthandId::Border),
-    ("border-width", ShorthandId::BorderWidth),
-    ("border-style", ShorthandId::BorderStyle),
-    ("border-color", ShorthandId::BorderColor),
-    ("border-top", ShorthandId::BorderTop),
-    ("border-right", ShorthandId::BorderRight),
-    ("border-bottom", ShorthandId::BorderBottom),
-    ("border-left", ShorthandId::BorderLeft),
-    ("border-radius", ShorthandId::BorderRadius),
-    ("background", ShorthandId::Background),
-    ("font", ShorthandId::Font),
-    ("flex", ShorthandId::Flex),
-    ("flex-flow", ShorthandId::FlexFlow),
-    ("gap", ShorthandId::Gap),
-    ("overflow", ShorthandId::Overflow),
-    ("place-content", ShorthandId::PlaceContent),
-    ("place-items", ShorthandId::PlaceItems),
-    ("place-self", ShorthandId::PlaceSelf),
-    ("outline", ShorthandId::Outline),
-    ("text-decoration", ShorthandId::TextDecoration),
-    ("text-wrap", ShorthandId::TextWrap),
-    ("white-space", ShorthandId::WhiteSpace),
-    ("list-style", ShorthandId::ListStyle),
-    ("grid-gap", ShorthandId::GridGap),
-    ("margin-block", ShorthandId::MarginBlock),
-    ("margin-inline", ShorthandId::MarginInline),
-    ("padding-block", ShorthandId::PaddingBlock),
-    ("padding-inline", ShorthandId::PaddingInline),
-    ("inset-block", ShorthandId::InsetBlock),
-    ("inset-inline", ShorthandId::InsetInline),
-    ("border-block", ShorthandId::BorderBlock),
-    ("border-inline", ShorthandId::BorderInline),
-    ("border-block-width", ShorthandId::BorderBlockWidth),
-    ("border-inline-width", ShorthandId::BorderInlineWidth),
-    ("border-block-style", ShorthandId::BorderBlockStyle),
-    ("border-inline-style", ShorthandId::BorderInlineStyle),
-    ("border-block-color", ShorthandId::BorderBlockColor),
-    ("border-inline-color", ShorthandId::BorderInlineColor),
-    ("border-block-start", ShorthandId::BorderBlockStart),
-    ("border-block-end", ShorthandId::BorderBlockEnd),
-    ("border-inline-start", ShorthandId::BorderInlineStart),
-    ("border-inline-end", ShorthandId::BorderInlineEnd),
-    ("grid-column", ShorthandId::GridColumn),
-    ("grid-row", ShorthandId::GridRow),
-    ("grid-area", ShorthandId::GridArea),
-    ("grid-template", ShorthandId::GridTemplate),
-    ("grid", ShorthandId::Grid),
-    ("container", ShorthandId::Container),
-    ("all", ShorthandId::All),
-];
-
 /// Bytewise substring test, usable during const evaluation.
 const fn name_contains(bytes: &[u8], needle: &[u8]) -> bool {
     let mut i = 0;
@@ -808,107 +859,69 @@ fn property_buckets() -> &'static [(usize, usize); 26] {
     &PROPERTY_BUCKETS
 }
 
-static WEBKIT_ALIAS_BASES: &[&str] = &[
-    "align-content",
-    "align-items",
-    "align-self",
-    "animation",
-    "animation-delay",
-    "animation-direction",
-    "animation-duration",
-    "animation-fill-mode",
-    "animation-iteration-count",
-    "animation-name",
-    "animation-play-state",
-    "animation-timing-function",
-    "appearance",
-    "backface-visibility",
-    "background-clip",
-    "background-origin",
-    "background-size",
-    "border-bottom-left-radius",
-    "border-bottom-right-radius",
-    "border-image",
-    "border-radius",
-    "border-top-left-radius",
-    "border-top-right-radius",
-    "box-shadow",
-    "box-sizing",
-    "clip-path",
-    "filter",
-    "flex",
-    "flex-basis",
-    "flex-direction",
-    "flex-flow",
-    "flex-grow",
-    "flex-shrink",
-    "flex-wrap",
-    "font-feature-settings",
-    "justify-content",
-    "mask",
-    "mask-clip",
-    "mask-composite",
-    "mask-image",
-    "mask-origin",
-    "mask-position",
-    "mask-position-x",
-    "mask-position-y",
-    "mask-repeat",
-    "mask-size",
-    "order",
-    "perspective-origin",
-    "transform-origin",
-    "transform-style",
-    "transition",
-    "transition-delay",
-    "transition-duration",
-    "transition-property",
-    "transition-timing-function",
-    "user-select",
-];
+packed_names!(
+    WEBKIT_ALIAS_NAMES, WEBKIT_ALIAS_OFFSETS, WEBKIT_ALIAS_LENS;
+    "align-content", "align-items", "align-self", "animation", "animation-delay",
+    "animation-direction", "animation-duration", "animation-fill-mode",
+    "animation-iteration-count", "animation-name", "animation-play-state",
+    "animation-timing-function", "appearance", "backface-visibility",
+    "background-clip", "background-origin", "background-size",
+    "border-bottom-left-radius", "border-bottom-right-radius", "border-image",
+    "border-radius", "border-top-left-radius", "border-top-right-radius",
+    "box-shadow", "box-sizing", "clip-path", "filter", "flex", "flex-basis",
+    "flex-direction", "flex-flow", "flex-grow", "flex-shrink", "flex-wrap",
+    "font-feature-settings", "justify-content", "mask", "mask-clip",
+    "mask-composite", "mask-image", "mask-origin", "mask-position",
+    "mask-position-x", "mask-position-y", "mask-repeat", "mask-size", "order",
+    "perspective-origin", "transform-origin", "transform-style", "transition",
+    "transition-delay", "transition-duration", "transition-property",
+    "transition-timing-function", "user-select",
+);
 
-static MOZ_ALIAS_BASES: &[&str] = &[
-    "animation",
-    "animation-delay",
-    "animation-direction",
-    "animation-duration",
-    "animation-fill-mode",
-    "animation-iteration-count",
-    "animation-name",
-    "animation-play-state",
-    "animation-timing-function",
-    "backface-visibility",
-    "border-image",
-    "box-sizing",
-    "font-feature-settings",
-    "font-language-override",
-    "hyphens",
-    "perspective",
-    "perspective-origin",
-    "transform",
-    "transform-origin",
-    "transform-style",
-    "transition",
-    "transition-delay",
-    "transition-duration",
-    "transition-property",
-    "transition-timing-function",
-    "user-select",
-];
+packed_names!(
+    MOZ_ALIAS_NAMES, MOZ_ALIAS_OFFSETS, MOZ_ALIAS_LENS;
+    "animation", "animation-delay", "animation-direction", "animation-duration",
+    "animation-fill-mode", "animation-iteration-count", "animation-name",
+    "animation-play-state", "animation-timing-function", "backface-visibility",
+    "border-image", "box-sizing", "font-feature-settings",
+    "font-language-override", "hyphens", "perspective", "perspective-origin",
+    "transform", "transform-origin", "transform-style", "transition",
+    "transition-delay", "transition-duration", "transition-property",
+    "transition-timing-function", "user-select",
+);
 
 fn is_known(id: PropertyId) -> bool {
     property_meta(id).grammar != ValueGrammar::Pending
 }
 
-fn prefixed_alias_base<'a>(lower: &'a str, prefix: &str, bases: &[&str]) -> Option<&'a str> {
+fn prefixed_alias_base<'a>(
+    lower: &'a str,
+    prefix: &str,
+    names: &str,
+    offsets: &[u16],
+    lens: &[u8],
+) -> Option<&'a str> {
     let base = lower.strip_prefix(prefix)?;
-    bases.binary_search(&base).ok().map(|_| base)
+    packed_binary_search(names, offsets, lens, base).map(|_| base)
 }
 
 fn alias_property_id(lower: &str) -> Option<PropertyId> {
-    if let Some(base) = prefixed_alias_base(lower, "-webkit-", WEBKIT_ALIAS_BASES)
-        .or_else(|| prefixed_alias_base(lower, "-moz-", MOZ_ALIAS_BASES))
-    {
+    if let Some(base) = prefixed_alias_base(
+        lower,
+        "-webkit-",
+        WEBKIT_ALIAS_NAMES,
+        &WEBKIT_ALIAS_OFFSETS,
+        &WEBKIT_ALIAS_LENS,
+    )
+    .or_else(|| {
+        prefixed_alias_base(
+            lower,
+            "-moz-",
+            MOZ_ALIAS_NAMES,
+            &MOZ_ALIAS_OFFSETS,
+            &MOZ_ALIAS_LENS,
+        )
+    }) {
         return property_id_for_lower(base).filter(|id| is_known(*id));
     }
     let id = match lower {
@@ -979,10 +992,116 @@ pub fn lookup_property(name: &str) -> Option<PropertyId> {
 }
 
 fn alias_shorthand(lower: &str) -> Option<ShorthandId> {
-    let base = prefixed_alias_base(lower, "-webkit-", WEBKIT_ALIAS_BASES)
-        .or_else(|| prefixed_alias_base(lower, "-moz-", MOZ_ALIAS_BASES))?;
+    let base = prefixed_alias_base(
+        lower,
+        "-webkit-",
+        WEBKIT_ALIAS_NAMES,
+        &WEBKIT_ALIAS_OFFSETS,
+        &WEBKIT_ALIAS_LENS,
+    )
+    .or_else(|| {
+        prefixed_alias_base(
+            lower,
+            "-moz-",
+            MOZ_ALIAS_NAMES,
+            &MOZ_ALIAS_OFFSETS,
+            &MOZ_ALIAS_LENS,
+        )
+    })?;
     lookup_shorthand(base)
 }
+
+packed_values!(
+    SHORTHAND_NAMES,
+    SHORTHAND_OFFSETS,
+    SHORTHAND_LENS,
+    SHORTHAND_VALUES: ShorthandId;
+    "all" => All,
+    "animation" => Animation,
+    "background" => Background,
+    "background-position" => BackgroundPosition,
+    "block-step" => BlockStep,
+    "border" => Border,
+    "border-block" => BorderBlock,
+    "border-block-color" => BorderBlockColor,
+    "border-block-end" => BorderBlockEnd,
+    "border-block-end-radius" => BorderBlockEndRadius,
+    "border-block-start" => BorderBlockStart,
+    "border-block-start-radius" => BorderBlockStartRadius,
+    "border-block-style" => BorderBlockStyle,
+    "border-block-width" => BorderBlockWidth,
+    "border-bottom" => BorderBottom,
+    "border-bottom-radius" => BorderBottomRadius,
+    "border-color" => BorderColor,
+    "border-image" => BorderImage,
+    "border-inline" => BorderInline,
+    "border-inline-color" => BorderInlineColor,
+    "border-inline-end" => BorderInlineEnd,
+    "border-inline-end-radius" => BorderInlineEndRadius,
+    "border-inline-start" => BorderInlineStart,
+    "border-inline-start-radius" => BorderInlineStartRadius,
+    "border-inline-style" => BorderInlineStyle,
+    "border-inline-width" => BorderInlineWidth,
+    "border-left" => BorderLeft,
+    "border-left-radius" => BorderLeftRadius,
+    "border-radius" => BorderRadius,
+    "border-right" => BorderRight,
+    "border-right-radius" => BorderRightRadius,
+    "border-style" => BorderStyle,
+    "border-top" => BorderTop,
+    "border-top-radius" => BorderTopRadius,
+    "border-width" => BorderWidth,
+    "column-rule" => ColumnRule,
+    "columns" => Columns,
+    "contain-intrinsic-size" => ContainIntrinsicSize,
+    "container" => Container,
+    "corner-block-end-shape" => CornerBlockEndShape,
+    "corner-block-start-shape" => CornerBlockStartShape,
+    "corner-bottom-shape" => CornerBottomShape,
+    "corner-inline-end-shape" => CornerInlineEndShape,
+    "corner-inline-start-shape" => CornerInlineStartShape,
+    "corner-left-shape" => CornerLeftShape,
+    "corner-right-shape" => CornerRightShape,
+    "corner-shape" => CornerShape,
+    "corner-top-shape" => CornerTopShape,
+    "flex" => Flex,
+    "flex-flow" => FlexFlow,
+    "font" => Font,
+    "font-synthesis" => FontSynthesis,
+    "font-variant" => FontVariant,
+    "gap" => Gap,
+    "grid" => Grid,
+    "grid-area" => GridArea,
+    "grid-column" => GridColumn,
+    "grid-gap" => GridGap,
+    "grid-row" => GridRow,
+    "grid-template" => GridTemplate,
+    "inset" => Inset,
+    "inset-block" => InsetBlock,
+    "inset-inline" => InsetInline,
+    "list-style" => ListStyle,
+    "margin" => Margin,
+    "margin-block" => MarginBlock,
+    "margin-inline" => MarginInline,
+    "mask" => Mask,
+    "mask-position" => MaskPosition,
+    "outline" => Outline,
+    "overflow" => Overflow,
+    "overscroll-behavior" => OverscrollBehavior,
+    "padding" => Padding,
+    "padding-block" => PaddingBlock,
+    "padding-inline" => PaddingInline,
+    "place-content" => PlaceContent,
+    "place-items" => PlaceItems,
+    "place-self" => PlaceSelf,
+    "position-try" => PositionTry,
+    "text-box" => TextBox,
+    "text-decoration" => TextDecoration,
+    "text-emphasis" => TextEmphasis,
+    "text-wrap" => TextWrap,
+    "transition" => Transition,
+    "white-space" => WhiteSpace,
+);
 
 /// Look up a shorthand property name.
 pub fn lookup_shorthand(name: &str) -> Option<ShorthandId> {
@@ -996,114 +1115,14 @@ pub fn lookup_shorthand(name: &str) -> Option<ShorthandId> {
         let lower = lower_ascii(trimmed, &mut buf)?;
         return alias_shorthand(lower);
     }
-    let candidates: &[(&str, ShorthandId)] = match (bytes.len(), bytes[0].to_ascii_lowercase()) {
-        (3, b'a') => &[("all", All)],
-        (3, b'g') => &[("gap", Gap)],
-        (9, b'a') => &[("animation", Animation)],
-        (9, b'c') => &[("container", Container)],
-        (4, b'f') => &[("font", Font), ("flex", Flex)],
-        (4, b'g') => &[("grid", Grid)],
-        (4, b'm') => &[("mask", Mask)],
-        (5, b'i') => &[("inset", Inset)],
-        (6, b'b') => &[("border", Border)],
-        (6, b'm') => &[("margin", Margin)],
-        (7, b'c') => &[("columns", Columns)],
-        (7, b'o') => &[("outline", Outline)],
-        (7, b'p') => &[("padding", Padding)],
-        (8, b'g') => &[("grid-gap", GridGap), ("grid-row", GridRow)],
-        (8, b'o') => &[("overflow", Overflow)],
-        (8, b't') => &[("text-box", TextBox)],
-        (9, b'f') => &[("flex-flow", FlexFlow)],
-        (9, b'g') => &[("grid-area", GridArea)],
-        (9, b't') => &[("text-wrap", TextWrap)],
-        (10, b'b') => &[
-            ("border-top", BorderTop),
-            ("background", Background),
-            ("block-step", BlockStep),
-        ],
-        (10, b'l') => &[("list-style", ListStyle)],
-        (10, b't') => &[("transition", Transition)],
-        (10, b'p') => &[("place-self", PlaceSelf)],
-        (11, b'b') => &[("border-left", BorderLeft)],
-        (11, b'g') => &[("grid-column", GridColumn)],
-        (11, b'i') => &[("inset-block", InsetBlock)],
-        (11, b'c') => &[("column-rule", ColumnRule)],
-        (11, b'p') => &[("place-items", PlaceItems)],
-        (11, b'w') => &[("white-space", WhiteSpace)],
-        (12, b'c') => &[("corner-shape", CornerShape)],
-        (12, b'b') => &[
-            ("border-width", BorderWidth),
-            ("border-style", BorderStyle),
-            ("border-color", BorderColor),
-            ("border-right", BorderRight),
-            ("border-block", BorderBlock),
-            ("border-image", BorderImage),
-        ],
-        (12, b'f') => &[("font-variant", FontVariant)],
-        (12, b'i') => &[("inset-inline", InsetInline)],
-        (12, b'm') => &[("margin-block", MarginBlock)],
-        (12, b'p') => &[("position-try", PositionTry)],
-        (13, b'b') => &[
-            ("border-bottom", BorderBottom),
-            ("border-radius", BorderRadius),
-            ("border-inline", BorderInline),
-        ],
-        (13, b'g') => &[("grid-template", GridTemplate)],
-        (13, b't') => &[("text-emphasis", TextEmphasis)],
-        (13, b'm') => &[
-            ("margin-inline", MarginInline),
-            ("mask-position", MaskPosition),
-        ],
-        (13, b'p') => &[
-            ("place-content", PlaceContent),
-            ("padding-block", PaddingBlock),
-        ],
-        (14, b'f') => &[("font-synthesis", FontSynthesis)],
-        (14, b'p') => &[("padding-inline", PaddingInline)],
-        (15, b't') => &[("text-decoration", TextDecoration)],
-        (16, b'c') => &[("corner-top-shape", CornerTopShape)],
-        (16, b'b') => &[("border-block-end", BorderBlockEnd)],
-        (17, b'c') => &[("corner-left-shape", CornerLeftShape)],
-        (17, b'b') => &[
-            ("border-inline-end", BorderInlineEnd),
-            ("border-top-radius", BorderTopRadius),
-        ],
-        (18, b'c') => &[("corner-right-shape", CornerRightShape)],
-        (18, b'b') => &[
-            ("border-block-width", BorderBlockWidth),
-            ("border-block-style", BorderBlockStyle),
-            ("border-block-color", BorderBlockColor),
-            ("border-block-start", BorderBlockStart),
-            ("border-left-radius", BorderLeftRadius),
-        ],
-        (19, b'b') => &[
-            ("border-inline-width", BorderInlineWidth),
-            ("border-inline-style", BorderInlineStyle),
-            ("border-inline-color", BorderInlineColor),
-            ("border-inline-start", BorderInlineStart),
-            ("background-position", BackgroundPosition),
-            ("border-right-radius", BorderRightRadius),
-        ],
-        (20, b'b') => &[("border-bottom-radius", BorderBottomRadius)],
-        (23, b'b') => &[("border-block-end-radius", BorderBlockEndRadius)],
-        (24, b'b') => &[("border-inline-end-radius", BorderInlineEndRadius)],
-        (25, b'b') => &[("border-block-start-radius", BorderBlockStartRadius)],
-        (26, b'b') => &[("border-inline-start-radius", BorderInlineStartRadius)],
-        (19, b'c') => &[("corner-bottom-shape", CornerBottomShape)],
-        (19, b'o') => &[("overscroll-behavior", OverscrollBehavior)],
-        (22, b'c') => &[
-            ("contain-intrinsic-size", ContainIntrinsicSize),
-            ("corner-block-end-shape", CornerBlockEndShape),
-        ],
-        (23, b'c') => &[("corner-inline-end-shape", CornerInlineEndShape)],
-        (24, b'c') => &[("corner-block-start-shape", CornerBlockStartShape)],
-        (25, b'c') => &[("corner-inline-start-shape", CornerInlineStartShape)],
-        _ => return None,
+    let mut buf = [0u8; MAX_STACK_PROPERTY_LEN];
+    let lower = if bytes.iter().any(|byte| byte.is_ascii_uppercase()) {
+        lower_ascii(trimmed, &mut buf)?
+    } else {
+        trimmed
     };
-    candidates
-        .iter()
-        .find(|(key, _)| trimmed.eq_ignore_ascii_case(key))
-        .map(|(_, id)| *id)
+    let index = packed_binary_search(SHORTHAND_NAMES, &SHORTHAND_OFFSETS, &SHORTHAND_LENS, lower)?;
+    SHORTHAND_VALUES.get(index).copied()
 }
 
 /// All longhand metadata rows, in property id order.
@@ -1120,21 +1139,24 @@ pub fn property_meta(id: PropertyId) -> &'static PropertyMeta {
     PROPERTY_TABLE.get(id as usize).unwrap_or(&CUSTOM_META)
 }
 
+packed_values!(
+    CSS_WIDE_NAMES,
+    CSS_WIDE_OFFSETS,
+    CSS_WIDE_LENS,
+    CSS_WIDE_VALUES: CssWideKeyword;
+    "initial" => CssWideKeyword::Initial,
+    "inherit" => CssWideKeyword::Inherit,
+    "unset" => CssWideKeyword::Unset,
+    "revert" => CssWideKeyword::Revert,
+    "revert-layer" => CssWideKeyword::RevertLayer,
+    "revert-rule" => CssWideKeyword::RevertRule,
+);
+
 /// Parse a CSS-wide keyword such as initial, inherit, unset, revert, or revert-layer.
 pub fn parse_css_wide(value: &str) -> Option<CssWideKeyword> {
-    const KEYWORDS: [(&str, CssWideKeyword); 6] = [
-        ("initial", CssWideKeyword::Initial),
-        ("inherit", CssWideKeyword::Inherit),
-        ("unset", CssWideKeyword::Unset),
-        ("revert", CssWideKeyword::Revert),
-        ("revert-layer", CssWideKeyword::RevertLayer),
-        ("revert-rule", CssWideKeyword::RevertRule),
-    ];
     let trimmed = value.trim_ascii();
-    KEYWORDS
-        .iter()
-        .find(|(keyword, _)| trimmed.eq_ignore_ascii_case(keyword))
-        .map(|(_, keyword)| *keyword)
+    let index = packed_find_ci(CSS_WIDE_NAMES, &CSS_WIDE_OFFSETS, &CSS_WIDE_LENS, trimmed)?;
+    CSS_WIDE_VALUES.get(index).copied()
 }
 
 /// One longhand declaration produced by expanding a shorthand.
@@ -1222,10 +1244,12 @@ mod tests {
             assert_eq!(lookup_property(meta.name()), supported.then_some(meta.id));
             assert_eq!(lookup_property(&upper), supported.then_some(meta.id));
         }
-        for (name, id) in SHORTHANDS {
+        for (index, &id) in SHORTHAND_VALUES.iter().enumerate() {
+            let name = packed_get(SHORTHAND_NAMES, &SHORTHAND_OFFSETS, &SHORTHAND_LENS, index)
+                .unwrap_or("");
             let upper = name.to_ascii_uppercase();
-            assert_eq!(lookup_shorthand(name), Some(*id));
-            assert_eq!(lookup_shorthand(&upper), Some(*id));
+            assert_eq!(lookup_shorthand(name), Some(id));
+            assert_eq!(lookup_shorthand(&upper), Some(id));
         }
         assert_eq!(lookup_property("--BRAND"), Some(Custom));
         assert_eq!(lookup_property("--"), Some(Custom));
