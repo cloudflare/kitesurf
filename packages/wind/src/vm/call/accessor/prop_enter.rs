@@ -6,7 +6,7 @@
 //! Returning `Option<Resume>` avoids leaving the inner interpreter loop and reloading the frame.
 
 use crate::atom::Atom;
-use crate::compiler::bytecode::{IcKind, InlineCache};
+use crate::compiler::bytecode::IcKind;
 use crate::heap::ObjectKind;
 use crate::value::{ObjectId, ShapeId, Value};
 
@@ -27,7 +27,8 @@ use super::super::start::{self, Place, Target, find_plain};
 #[inline(never)]
 pub(crate) fn enter_prop_get_fast(
     vm: &mut Vm,
-    cache: &InlineCache,
+    ic_index: u8,
+    slot_aux: u64,
     obj: Value,
     dest: u16,
     resume_pc: u32,
@@ -43,14 +44,27 @@ pub(crate) fn enter_prop_get_fast(
     };
     let word0 = g0[0];
     let kind = (g1[1] >> 16) & 0xFF;
-    let slot_aux = cache.slot_aux;
     let aux = slot_aux as u32;
     if kind != ObjectKind::Ordinary as u64 {
         if kind == ObjectKind::Proxy as u64 {
             return PackedResume::NONE;
         }
         return if may_have_accessor(aux) || (aux & 0xFF) == IcKind::OwnAccessor as u32 {
-            enter_prop_other(vm, cache, id, obj, None, dest, resume_pc)
+            let (atom, cache_shape) = {
+                let ic = crate::vm::dispatch_cold::active_ic(vm, ic_index);
+                (ic.atom, ic.shape)
+            };
+            enter_prop_other(
+                vm,
+                atom,
+                cache_shape,
+                slot_aux,
+                id,
+                obj,
+                None,
+                dest,
+                resume_pc,
+            )
         } else {
             PackedResume::NONE
         };
@@ -58,7 +72,7 @@ pub(crate) fn enter_prop_get_fast(
     let shape = word0 as u32;
     let slot_or_pic = (slot_aux >> 32) as u32;
     let slot = if (aux & 0xFF) == IcKind::OwnAccessor as u32 {
-        if shape != cache.shape.0 {
+        if shape != crate::vm::dispatch_cold::active_ic(vm, ic_index).shape.0 {
             return PackedResume::NONE;
         }
         return enter_own_shape_getter(
@@ -71,12 +85,12 @@ pub(crate) fn enter_prop_get_fast(
             resume_pc,
         );
     } else if (aux & 0xFF) == IcKind::Accessor as u32 {
-        if shape != cache.shape.0 {
+        if shape != crate::vm::dispatch_cold::active_ic(vm, ic_index).shape.0 {
             return PackedResume::NONE;
         }
         slot_or_pic
     } else if aux == IcKind::Polymorphic as u32 {
-        match pic_get_accessor(slot_or_pic, ShapeId(shape)) {
+        match pic_get_accessor(vm, slot_or_pic, ShapeId(shape)) {
             Some(PicGetAccessor::OwnSlot(offset)) => {
                 return enter_own_shape_getter(vm, id, obj, offset, false, dest, resume_pc);
             }
@@ -88,7 +102,21 @@ pub(crate) fn enter_prop_get_fast(
         }
     } else {
         return if aux & 0xFF == IcKind::Megamorphic as u32 && aux > 0xFF {
-            enter_prop_other(vm, cache, id, obj, None, dest, resume_pc)
+            let (atom, cache_shape) = {
+                let ic = crate::vm::dispatch_cold::active_ic(vm, ic_index);
+                (ic.atom, ic.shape)
+            };
+            enter_prop_other(
+                vm,
+                atom,
+                cache_shape,
+                slot_aux,
+                id,
+                obj,
+                None,
+                dest,
+                resume_pc,
+            )
         } else {
             PackedResume::NONE
         };
@@ -105,7 +133,8 @@ pub(crate) fn enter_prop_get_fast(
     if slot >= GETTER_SLOTS && shape != ShapeId::DICT.0 {
         return PackedResume::NONE;
     }
-    let Some(target) = accessor_target_ordinary(vm, word0, id, cache.atom, slot, false) else {
+    let atom = crate::vm::dispatch_cold::active_ic(vm, ic_index).atom;
+    let Some(target) = accessor_target_ordinary(vm, word0, id, atom, slot, false) else {
         if slot < GETTER_SLOTS {
             note_getter_miss(vm);
         }
@@ -121,7 +150,8 @@ pub(crate) fn enter_prop_get_fast(
 #[inline(never)]
 pub(crate) fn enter_prop_set_fast(
     vm: &mut Vm,
-    cache: &InlineCache,
+    ic_index: u8,
+    slot_aux: u64,
     target_val: Value,
     value: Value,
     resume_pc: u32,
@@ -140,14 +170,27 @@ pub(crate) fn enter_prop_set_fast(
     };
     let word0 = g0[0];
     let kind = (g1[1] >> 16) & 0xFF;
-    let slot_aux = cache.slot_aux;
     let aux = slot_aux as u32;
     if kind != ObjectKind::Ordinary as u64 {
         if kind == ObjectKind::Proxy as u64 {
             return PackedResume::NONE;
         }
         return if may_have_accessor(aux) || (aux & 0xFF) == IcKind::OwnAccessor as u32 {
-            enter_prop_other(vm, cache, id, target_val, Some(value), NO_RESULT, resume_pc)
+            let (atom, cache_shape) = {
+                let ic = crate::vm::dispatch_cold::active_ic(vm, ic_index);
+                (ic.atom, ic.shape)
+            };
+            enter_prop_other(
+                vm,
+                atom,
+                cache_shape,
+                slot_aux,
+                id,
+                target_val,
+                Some(value),
+                NO_RESULT,
+                resume_pc,
+            )
         } else {
             PackedResume::NONE
         };
@@ -158,18 +201,18 @@ pub(crate) fn enter_prop_set_fast(
     let shape = word0 as u32;
     let slot_or_pic = (slot_aux >> 32) as u32;
     if aux == (IcKind::OwnAccessor as u32 | OWN_ACCESSOR_PAIR_BIT) {
-        if shape != cache.shape.0 {
+        if shape != crate::vm::dispatch_cold::active_ic(vm, ic_index).shape.0 {
             return PackedResume::NONE;
         }
         return enter_own_shape_setter(vm, id, target_val, value, slot_or_pic, resume_pc);
     }
     let slot = if (aux & 0xFF) == IcKind::Accessor as u32 {
-        if shape != cache.shape.0 {
+        if shape != crate::vm::dispatch_cold::active_ic(vm, ic_index).shape.0 {
             return PackedResume::NONE;
         }
         slot_or_pic
     } else if aux == IcKind::Polymorphic as u32 {
-        match pic_set_accessor(slot_or_pic, ShapeId(shape)) {
+        match pic_set_accessor(vm, slot_or_pic, ShapeId(shape)) {
             Some(PicSetAccessor::OwnPairSlot(slot)) => {
                 return enter_own_shape_setter(vm, id, target_val, value, slot, resume_pc);
             }
@@ -178,7 +221,21 @@ pub(crate) fn enter_prop_set_fast(
         }
     } else {
         return if aux > 0xFF {
-            enter_prop_other(vm, cache, id, target_val, Some(value), NO_RESULT, resume_pc)
+            let (atom, cache_shape) = {
+                let ic = crate::vm::dispatch_cold::active_ic(vm, ic_index);
+                (ic.atom, ic.shape)
+            };
+            enter_prop_other(
+                vm,
+                atom,
+                cache_shape,
+                slot_aux,
+                id,
+                target_val,
+                Some(value),
+                NO_RESULT,
+                resume_pc,
+            )
         } else {
             PackedResume::NONE
         };
@@ -195,7 +252,8 @@ pub(crate) fn enter_prop_set_fast(
     if slot >= GETTER_SLOTS && shape != ShapeId::DICT.0 {
         return PackedResume::NONE;
     }
-    let Some(target) = accessor_target_ordinary(vm, word0, id, cache.atom, slot, true) else {
+    let atom = crate::vm::dispatch_cold::active_ic(vm, ic_index).atom;
+    let Some(target) = accessor_target_ordinary(vm, word0, id, atom, slot, true) else {
         if slot < GETTER_SLOTS {
             note_getter_miss(vm);
         }
@@ -212,9 +270,12 @@ pub(crate) fn enter_prop_set_fast(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enter_prop_other(
     vm: &mut Vm,
-    cache: &InlineCache,
+    atom: Atom,
+    cache_shape: ShapeId,
+    slot_aux: u64,
     id: ObjectId,
     obj: Value,
     argument: Option<Value>,
@@ -240,22 +301,33 @@ fn enter_prop_other(
     let shape = ShapeId(word0 as u32);
     let kind_raw = (g1[1] >> 16) & 0xFF;
     let is_setter = argument.is_some();
-    let kind = cache.aux() & 0xFF;
+    let aux = slot_aux as u32;
+    let kind = aux & 0xFF;
     if kind != IcKind::Megamorphic as u32 {
-        return enter_non_ordinary_accessor(vm, cache, id, obj, argument, dest, base, resume_pc);
+        return enter_non_ordinary_accessor(
+            vm,
+            atom,
+            cache_shape,
+            slot_aux,
+            id,
+            obj,
+            argument,
+            dest,
+            base,
+            resume_pc,
+        );
     }
-    if cache.aux_meta() == 0 {
+    if aux >> 8 == 0 {
         return PackedResume::NONE;
     }
     if kind_raw == ObjectKind::Ordinary as u64
-        && let Some(target) =
-            probe_ordinary_accessor(vm, id, word0, shape, cache.atom, is_setter, true)
+        && let Some(target) = probe_ordinary_accessor(vm, id, word0, shape, atom, is_setter, true)
     {
         return PackedResume::some(push_accessor_known(
             vm, &target, obj, argument, dest, base, resume_pc,
         ));
     }
-    enter_megamorphic_miss(vm, id, cache.atom, obj, argument, dest, base, resume_pc)
+    enter_megamorphic_miss(vm, id, atom, obj, argument, dest, base, resume_pc)
 }
 
 #[cold]
@@ -263,7 +335,9 @@ fn enter_prop_other(
 #[allow(clippy::too_many_arguments)]
 fn enter_non_ordinary_accessor(
     vm: &mut Vm,
-    cache: &InlineCache,
+    atom: Atom,
+    cache_shape: ShapeId,
+    slot_aux: u64,
     id: ObjectId,
     obj: Value,
     argument: Option<Value>,
@@ -272,38 +346,39 @@ fn enter_non_ordinary_accessor(
     resume_pc: u32,
 ) -> PackedResume {
     let shape = vm.heap.shape_of(id);
-    let aux = cache.aux();
+    let aux = slot_aux as u32;
+    let slot_or_pic = (slot_aux >> 32) as u32;
     let kind = aux & 0xFF;
     let is_setter = argument.is_some();
     if vm.heap.kind_of(id) == ObjectKind::Closure
-        && cache.atom != Atom::LENGTH
-        && cache.atom != Atom::NAME
-        && cache.atom != vm.atom_prototype
+        && atom != Atom::LENGTH
+        && atom != Atom::NAME
+        && atom != vm.atom_prototype
     {
         if let Some(value) = argument {
-            if aux == (IcKind::OwnAccessor as u32 | OWN_ACCESSOR_PAIR_BIT) && shape == cache.shape {
-                return enter_own_shape_setter(vm, id, obj, value, cache.slot_or_pic(), resume_pc);
+            if aux == (IcKind::OwnAccessor as u32 | OWN_ACCESSOR_PAIR_BIT) && shape == cache_shape {
+                return enter_own_shape_setter(vm, id, obj, value, slot_or_pic, resume_pc);
             }
             if kind == IcKind::Polymorphic as u32
                 && let Some(PicSetAccessor::OwnPairSlot(slot)) =
-                    pic_set_accessor(cache.slot_or_pic(), shape)
+                    pic_set_accessor(vm, slot_or_pic, shape)
             {
                 return enter_own_shape_setter(vm, id, obj, value, slot, resume_pc);
             }
         } else {
-            if (aux & 0xFF) == IcKind::OwnAccessor as u32 && shape == cache.shape {
+            if (aux & 0xFF) == IcKind::OwnAccessor as u32 && shape == cache_shape {
                 return enter_own_shape_getter(
                     vm,
                     id,
                     obj,
-                    cache.slot_or_pic(),
+                    slot_or_pic,
                     aux & OWN_ACCESSOR_PAIR_BIT != 0,
                     dest,
                     resume_pc,
                 );
             }
             if kind == IcKind::Polymorphic as u32 {
-                match pic_get_accessor(cache.slot_or_pic(), shape) {
+                match pic_get_accessor(vm, slot_or_pic, shape) {
                     Some(PicGetAccessor::OwnSlot(slot)) => {
                         return enter_own_shape_getter(vm, id, obj, slot, false, dest, resume_pc);
                     }
@@ -315,16 +390,10 @@ fn enter_non_ordinary_accessor(
             }
         }
     }
-    if kind == IcKind::Accessor as u32 && cache.slot_or_pic() < GETTER_SLOTS && shape == cache.shape
-    {
-        let Some(target) = accessor_target_at(
-            vm,
-            vm.heap.header(id),
-            id,
-            cache.atom,
-            cache.slot_or_pic(),
-            is_setter,
-        ) else {
+    if kind == IcKind::Accessor as u32 && slot_or_pic < GETTER_SLOTS && shape == cache_shape {
+        let Some(target) =
+            accessor_target_at(vm, vm.heap.header(id), id, atom, slot_or_pic, is_setter)
+        else {
             note_getter_miss(vm);
             return PackedResume::NONE;
         };
@@ -333,11 +402,10 @@ fn enter_non_ordinary_accessor(
         ));
     }
     if kind == IcKind::Polymorphic as u32 {
-        let Some(slot) = pic_accessor_slot(cache.slot_or_pic(), shape) else {
+        let Some(slot) = pic_accessor_slot(vm, slot_or_pic, shape) else {
             return PackedResume::NONE;
         };
-        let Some(target) =
-            accessor_target_at(vm, vm.heap.header(id), id, cache.atom, slot, is_setter)
+        let Some(target) = accessor_target_at(vm, vm.heap.header(id), id, atom, slot, is_setter)
         else {
             if slot < GETTER_SLOTS {
                 note_getter_miss(vm);

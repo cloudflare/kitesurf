@@ -33,7 +33,7 @@ pub(in crate::vm) fn new_closure_in_loop(
     let Ok(child_index) = u16::try_from(payload) else {
         return false;
     };
-    let Some(&chunk) = pin.body().child_chunks().get(usize::from(child_index)) else {
+    let Some(&chunk) = pin.body(vm).child_chunks().get(usize::from(child_index)) else {
         return false;
     };
     create_closure_to_reg(vm, reg_base as u32, decode_bx(word) as u8, chunk)

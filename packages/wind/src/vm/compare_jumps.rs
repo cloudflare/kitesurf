@@ -41,7 +41,7 @@ pub(super) fn follow_get_prop(vm: &Vm, pin: Pin, view: RawView, pc: *const u32) 
     if next as u8 != number::GetPropIc {
         return pc;
     }
-    let cache = pin.ic_at(decode_c(next));
+    let cache = pin.ic_at(vm, decode_c(next));
     let slot_aux = cache.slot_aux;
     if !is_own(slot_aux as u32) {
         return pc;

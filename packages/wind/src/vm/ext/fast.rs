@@ -180,7 +180,10 @@ fn get_super_prop_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> Opt
     let closure = vm.frames.last()?.closure();
     let home = upvalue::closure_home(vm, closure)?;
     let start = vm.heap.header(home).proto?;
-    let atom = *pin.body().atoms().get(usize::from((payload >> 8) as u16))?;
+    let atom = *pin
+        .body(vm)
+        .atoms()
+        .get(usize::from((payload >> 8) as u16))?;
     let value = crate::vm::ic::inherited(vm, start, atom);
     if value.is_empty() {
         return None;
@@ -280,7 +283,7 @@ fn new_const_array_in_loop(
 #[cold]
 #[inline(never)]
 fn new_const_array_miss(vm: &mut Vm, pin: Pin, chunk: ChunkId, payload: u32) -> Option<Value> {
-    let entry = pin.body().const_arrays().get(payload as usize)?;
+    let entry = pin.body(vm).const_arrays().get(payload as usize)?;
     if entry.len() > crate::builtins::shared::MAX_SHARED_ELEMENTS_LEN || vm.fuel < 4 {
         return None;
     }
@@ -331,7 +334,7 @@ fn throw_in_loop(
     if value.is_undefined() {
         return None;
     }
-    let body = pin.body();
+    let body = pin.body(vm);
     let mut selected: Option<ExceptionHandler> = None;
     for handler in body.handlers() {
         if instr_pc < handler.try_start || instr_pc >= handler.try_end {
@@ -359,7 +362,10 @@ fn throw_in_loop(
 fn delete_prop_in_loop(vm: &mut Vm, pin: Pin, word: u32, payload: u32) -> Option<NonZeroI32> {
     let target = pin.reg(usize::from(payload as u8));
     let id = target.as_object()?;
-    let atom = *pin.body().atoms().get(usize::from((payload >> 8) as u16))?;
+    let atom = *pin
+        .body(vm)
+        .atoms()
+        .get(usize::from((payload >> 8) as u16))?;
     delete_inline_cached(vm, pin, word, id, atom)
 }
 

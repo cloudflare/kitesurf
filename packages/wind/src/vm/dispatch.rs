@@ -128,7 +128,7 @@ impl Vm {
                 }
                 number::LoadConst => {
                     let a = decode_a(word);
-                    let value = pin.const_at(usize::from(decode_bx(word)));
+                    let value = pin.const_at(self, usize::from(decode_bx(word)));
                     pin.set_reg(usize::from(a), value);
                 }
                 number::LoadSmi => {
@@ -333,11 +333,11 @@ impl Vm {
                     let a = decode_a(word);
                     let c = decode_c(word);
                     let obj = pin.reg(usize::from(decode_b(word)));
-                    let cache = pin.ic_at(c);
-                    let slot_aux = cache.slot_aux;
+                    let slot_aux = pin.ic_at(self, c).slot_aux;
                     if is_own(slot_aux as u32) {
+                        let shape = pin.ic_at(self, c).shape;
                         let view = pin.raw(self);
-                        let value = view_own(self, view.cells, cache.shape, slot_aux, obj);
+                        let value = view_own(self, view.cells, shape, slot_aux, obj);
                         if !value.is_empty() {
                             pin.set_reg(usize::from(a), value);
                             pc = follow_get_prop(self, pin, view, pc);
@@ -345,7 +345,7 @@ impl Vm {
                         }
                     } else {
                         let view = pin.raw(self);
-                        let value = fast_get_other(self, view, cache, slot_aux, obj);
+                        let value = fast_get_other(self, view, c, slot_aux, obj);
                         if !value.is_empty() {
                             pin.set_reg(usize::from(a), value);
                             continue;
@@ -353,7 +353,8 @@ impl Vm {
                     }
                     if let Some(callee) = super::call::enter_prop_get_fast(
                         self,
-                        cache,
+                        c,
+                        slot_aux,
                         obj,
                         u16::from(a),
                         pin.index(pc),
@@ -376,16 +377,17 @@ impl Vm {
                     let c = decode_c(word);
                     let target = pin.reg(usize::from(a));
                     let value = pin.reg(usize::from(decode_b(word)));
-                    let cache = pin.ic_at(c);
+                    let slot_aux = pin.ic_at(self, c).slot_aux;
                     let view = pin.raw(self);
                     let defines = word as u8 == number::DefinePropIc;
-                    if fast_set_prop(self, view, cache, target, value, defines) {
+                    if fast_set_prop(self, view, c, slot_aux, target, value, defines) {
                         continue;
                     }
                     if !defines
                         && let Some(callee) = super::call::enter_prop_set_fast(
                             self,
-                            cache,
+                            c,
+                            slot_aux,
                             target,
                             value,
                             pin.index(pc),
@@ -575,11 +577,11 @@ impl Vm {
                     let argc = decode_b(word);
                     let c = decode_c(word);
                     let receiver = pin.reg(usize::from(a) + 1);
-                    let cache = pin.ic_at(c);
+                    let slot_aux = pin.ic_at(self, c).slot_aux;
                     let view = pin.raw(self);
                     let next = pin.index(pc);
                     let (callee, shortcut) =
-                        match fast_method_get(self, view, cache, cache.slot_aux, receiver) {
+                        match fast_method_get(self, view, c, slot_aux, receiver) {
                             MethodHit::Direct(callee, shortcut) => {
                                 if let Some(value) = leaf_direct(self, &pin, a, argc, shortcut) {
                                     pin.set_reg(usize::from(a), value);
@@ -603,7 +605,8 @@ impl Vm {
                             MethodHit::Miss => {
                                 if let Some(callee) = super::call::enter_prop_get_fast(
                                     self,
-                                    cache,
+                                    c,
+                                    slot_aux,
                                     receiver,
                                     METHOD_GET_DST | u16::from(a),
                                     next,
@@ -757,7 +760,7 @@ impl Vm {
                     let b = decode_b(word);
                     let sub = decode_c(word);
                     let payload = second_word(ipc);
-                    let constant = pin.const_at(payload as usize);
+                    let constant = pin.const_at(self, payload as usize);
                     let operand = pin.reg(usize::from(b));
                     let (left, right) = if sub & BINARY_CONST_LEFT != 0 {
                         (constant, operand)
@@ -888,7 +891,7 @@ impl Vm {
                 }
                 number::CmpConstJmp => {
                     let left = pin.reg(usize::from(decode_a(word)));
-                    let right = pin.const_at(usize::from(decode_bx(word)));
+                    let right = pin.const_at(self, usize::from(decode_bx(word)));
                     let payload = second_word(ipc);
                     pc = ipc.wrapping_add(2);
                     let equal = left.to_bits() == right.to_bits()
@@ -912,7 +915,7 @@ impl Vm {
                         case_hash(&self.heap.strings, value) & mask
                     };
                     if first != TYPEOF_SWITCH_TABLE
-                        && pin.const_at((first + slot) as usize).to_bits() != value.to_bits()
+                        && pin.const_at(self, (first + slot) as usize).to_bits() != value.to_bits()
                     {
                         slot = find_clause(self, first, mask, value);
                         if slot == u32::MAX {

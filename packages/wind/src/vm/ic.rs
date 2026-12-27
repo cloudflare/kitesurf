@@ -232,7 +232,7 @@ fn view_cell_base(id: ObjectId) -> u32 {
 fn fast_transition_set(
     vm: &mut Vm,
     cells: *mut u64,
-    cache: &InlineCache,
+    ic_index: u8,
     slot_aux: u64,
     id: ObjectId,
     value: Value,
@@ -243,11 +243,12 @@ fn fast_transition_set(
     let offset = aux >> 8;
     let base = view_cell_base(id);
     let word_index = base + 4 + offset;
+    let shape = super::dispatch_cold::active_ic(vm, ic_index).shape;
     // SAFETY: ObjectId granules come from alloc_object cells, which never
     // shrink; the shape check and inline_cap bound the slot inside the cell.
     let (word0, word3) = unsafe {
         let word0 = *cells.add(base as usize);
-        if (word0 as u32) != cache.shape.0 {
+        if (word0 as u32) != shape.0 {
             return false;
         }
         let word3 = *cells.add((base + 3) as usize);
@@ -257,14 +258,15 @@ fn fast_transition_set(
     if flags != u64::from(FLAG_EXTENSIBLE) || offset >= ((word3 >> 24) & 0xFF) as u32 {
         return false;
     }
-    debug_assert!(super::property_cold::atom_index(vm, cache.atom).is_none());
+    let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
+    debug_assert!(super::property_cold::atom_index(vm, atom).is_none());
     if ((word3 >> 16) & 0xFF) as u8 != ObjectKind::Ordinary as u8
-        && !allows_fast_transition_raw(vm, word3, cache.atom)
+        && !allows_fast_transition_raw(vm, word3, atom)
     {
         return false;
     }
     let proto = ObjectId::from_raw((word0 >> 32) as u32);
-    if !defines && !may_add(vm, proto, cache.atom) {
+    if !defines && !may_add(vm, proto, atom) {
         return false;
     }
     if word3 & u64::from(FLAG_CLEAN) != 0 {
@@ -293,7 +295,8 @@ pub(crate) fn may_add(vm: &mut Vm, proto: Option<ObjectId>, atom: crate::atom::A
 pub(super) fn fast_set_prop(
     vm: &mut Vm,
     view: RawView,
-    cache: &InlineCache,
+    ic_index: u8,
+    slot_aux: u64,
     target: Value,
     value: Value,
     defines: bool,
@@ -301,13 +304,12 @@ pub(super) fn fast_set_prop(
     let Some(id) = target.as_object() else {
         return false;
     };
-    let slot_aux = cache.slot_aux;
     let aux = slot_aux as u32;
     let kind = aux & 0xFF;
     if is_own(aux) {
-        fast_own_set(vm, view.cells, cache, slot_aux, id, value)
+        fast_own_set(vm, view.cells, ic_index, slot_aux, id, value)
     } else if kind == IcKind::TransitionInline as u32 {
-        fast_transition_set(vm, view.cells, cache, slot_aux, id, value, defines)
+        fast_transition_set(vm, view.cells, ic_index, slot_aux, id, value, defines)
     } else if kind == IcKind::Polymorphic as u32 {
         let slot_or_pic = (slot_aux >> 32) as u32;
         // SAFETY: slot_or_pic < pics.len per verify_chunk and alloc_pic ordering.
@@ -315,10 +317,32 @@ pub(super) fn fast_set_prop(
         let table = unsafe { &*view.pics.add(slot_or_pic as usize) };
         debug_assert!(id.raw() < (1 << 31));
         let id_and_defines = id.raw() | (u32::from(defines) << 31);
-        fast_pic_set(vm, view.cells, table, cache.atom, id_and_defines, value)
+        let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
+        fast_pic_set(vm, view.cells, table, atom, id_and_defines, value)
     } else {
-        set_elsewhere(vm, cache, id, value, defines)
+        set_elsewhere_ic(vm, ic_index, slot_aux, id, value, defines)
     }
+}
+
+#[cold]
+#[inline(never)]
+fn set_elsewhere_ic(
+    vm: &mut Vm,
+    ic_index: u8,
+    slot_aux: u64,
+    id: ObjectId,
+    value: Value,
+    defines: bool,
+) -> bool {
+    let kind = (slot_aux as u32) & 0xFF;
+    if kind != IcKind::TransitionOverflow as u32
+        && kind != IcKind::Dictionary as u32
+        && kind != IcKind::Megamorphic as u32
+    {
+        return false;
+    }
+    let cache = *super::dispatch_cold::active_ic(vm, ic_index);
+    set_elsewhere(vm, &cache, id, value, defines)
 }
 
 /// Adds a property outside the cell of its object, or overwrites one by name. One call for both
@@ -431,13 +455,17 @@ fn overwrite_by_name(vm: &mut Vm, id: ObjectId, atom: crate::atom::Atom, value: 
 fn fast_own_set(
     vm: &mut Vm,
     cells: *mut u64,
-    cache: &InlineCache,
+    ic_index: u8,
     slot_aux: u64,
     id: ObjectId,
     value: Value,
 ) -> bool {
     let aux = slot_aux as u32;
-    if aux & (1 << 8) == 0 || header_word(cells, id, 0) as u32 != cache.shape.0 {
+    if aux & (1 << 8) == 0 {
+        return false;
+    }
+    let shape = super::dispatch_cold::active_ic(vm, ic_index).shape;
+    if header_word(cells, id, 0) as u32 != shape.0 {
         return false;
     }
     let (word3, slot) = (
@@ -474,13 +502,13 @@ pub(super) fn view_own(
 }
 
 #[inline(never)]
-fn view_array_length(cells: *mut u64, vm: &Vm, cache: &InlineCache, id: ObjectId) -> Value {
+fn view_array_length(cells: *mut u64, vm: &Vm, shape: ShapeId, id: ObjectId) -> Value {
     let base = view_cell_base(id);
     // SAFETY: ObjectId granules come from alloc_object cells, which never
     // shrink; header words lie inside the object's cell.
     unsafe {
         let shape_word = *cells.add(base as usize);
-        if (shape_word as u32) != cache.shape.0 || cache.shape == ShapeId::DICT {
+        if (shape_word as u32) != shape.0 || shape == ShapeId::DICT {
             return Value::EMPTY;
         }
         let word3 = *cells.add((base + 3) as usize);
@@ -531,12 +559,13 @@ fn view_dictionary(vm: &mut Vm, cells: *mut u64, atom: Atom, id: ObjectId) -> Va
 fn view_proto_get(
     cells: *mut u64,
     vm: &mut Vm,
-    cache: &InlineCache,
+    ic_index: u8,
     slot_aux: u64,
     id: ObjectId,
 ) -> Value {
+    let shape = super::dispatch_cold::active_ic(vm, ic_index).shape;
     let shape_word = header_word(cells, id, 0);
-    if (shape_word as u32) != cache.shape.0 {
+    if (shape_word as u32) != shape.0 {
         return Value::EMPTY;
     }
     let Some(start) = ObjectId::from_raw((shape_word >> 32) as u32) else {
@@ -546,19 +575,14 @@ fn view_proto_get(
         let word3 = header_word(cells, start, 3);
         return own_value(vm, cells, start, word3, (slot_aux as u32) >> 8);
     }
-    proto_cache::inherited(vm, start, cache.atom)
+    let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
+    proto_cache::inherited(vm, start, atom)
 }
 
 /// Checks the first two PIC slots for an own property without a loop or stack check.
 /// Non-own entries and slots beyond the first two fall back to `view_pic_rest`.
 #[inline(always)]
-fn view_pic_get(
-    view: RawView,
-    vm: &mut Vm,
-    cache: &InlineCache,
-    table_index: u32,
-    id: ObjectId,
-) -> Value {
+fn view_pic_get(view: RawView, vm: &mut Vm, atom: Atom, table_index: u32, id: ObjectId) -> Value {
     let shape = header_word(view.cells, id, 0) as u32;
     // SAFETY: table_index < pics.len per verify_chunk and alloc_pic ordering.
     // The active frame pins the chunk body while its PIC table stays resident.
@@ -573,7 +597,7 @@ fn view_pic_get(
         } else if e1 == PicEntry::EMPTY_SHAPE_AUX {
             return Value::EMPTY;
         } else {
-            return view_pic_rest(vm, view.cells, table, cache.atom, id, 2);
+            return view_pic_rest(vm, view.cells, table, atom, id, 2);
         }
     };
     if is_own((shape_aux >> 32) as u32) {
@@ -589,7 +613,7 @@ fn view_pic_get(
             return value;
         }
     }
-    view_pic_rest(vm, view.cells, table, cache.atom, id, slot_idx)
+    view_pic_rest(vm, view.cells, table, atom, id, slot_idx)
 }
 
 /// Scans PIC slots starting at `start_idx` for non-own cache kinds or slots beyond the first two.
@@ -695,21 +719,24 @@ fn view_pic_rest(
 fn fast_get_object_rest(
     vm: &mut Vm,
     view: RawView,
-    cache: &InlineCache,
+    ic_index: u8,
     slot_aux: u64,
     kind: u32,
     id: ObjectId,
 ) -> Value {
     if is_own(kind) {
-        return view_own_id(vm, view.cells, cache.shape, slot_aux, id);
+        let shape = super::dispatch_cold::active_ic(vm, ic_index).shape;
+        return view_own_id(vm, view.cells, shape, slot_aux, id);
     }
     if kind == IcKind::ArrayLength as u32 {
-        return view_array_length(view.cells, vm, cache, id);
+        let shape = super::dispatch_cold::active_ic(vm, ic_index).shape;
+        return view_array_length(view.cells, vm, shape, id);
     }
     if kind == IcKind::Polymorphic as u32 {
-        return view_pic_get(view, vm, cache, (slot_aux >> 32) as u32, id);
+        let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
+        return view_pic_get(view, vm, atom, (slot_aux >> 32) as u32, id);
     }
-    cold_get_object_rest(vm, view, cache, slot_aux, kind, id)
+    cold_get_object_rest(vm, view, ic_index, slot_aux, kind, id)
 }
 
 /// Dictionary, accessor and megamorphic reads stay out of `run_u32`.
@@ -718,20 +745,25 @@ fn fast_get_object_rest(
 fn cold_get_object_rest(
     vm: &mut Vm,
     view: RawView,
-    cache: &InlineCache,
+    ic_index: u8,
     slot_aux: u64,
     kind: u32,
     id: ObjectId,
 ) -> Value {
     match kind {
-        k if k == IcKind::Dictionary as u32 => view_dictionary(vm, view.cells, cache.atom, id),
+        k if k == IcKind::Dictionary as u32 => {
+            let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
+            view_dictionary(vm, view.cells, atom, id)
+        }
         k if k == IcKind::OwnAccessor as u32
             || (k == IcKind::Accessor as u32 && (slot_aux as u32) > 0xFF) =>
         {
-            eval_accessor_fast(vm, view.cells, cache, slot_aux, id)
+            let cache = *super::dispatch_cold::active_ic(vm, ic_index);
+            eval_accessor_fast(vm, view.cells, &cache, slot_aux, id)
         }
         k if k == IcKind::Megamorphic as u32 || k == IcKind::TypedLength as u32 => {
-            view_elsewhere(vm, view.cells, cache, slot_aux as u32, id)
+            let cache = *super::dispatch_cold::active_ic(vm, ic_index);
+            view_elsewhere(vm, view.cells, &cache, slot_aux as u32, id)
         }
         _ => Value::EMPTY,
     }
@@ -740,13 +772,14 @@ fn cold_get_object_rest(
 #[inline(always)]
 fn fast_get_primitive_rest(
     vm: &mut Vm,
-    cache: &InlineCache,
+    ic_index: u8,
     slot_aux: u64,
     kind: u32,
     obj: Value,
 ) -> Value {
     let member_kind = if let Some(id) = obj.as_string() {
-        if cache.atom == Atom::LENGTH && kind != IcKind::Uninitialized as u32 {
+        let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
+        if atom == Atom::LENGTH && kind != IcKind::Uninitialized as u32 {
             return Value::from_u32(vm.heap.strings.len(id));
         }
         IcKind::StringMember as u32
@@ -756,19 +789,21 @@ fn fast_get_primitive_rest(
         return Value::EMPTY;
     };
     if kind == member_kind && slot_aux as u32 > 0xFF {
-        if vm.heap.shapes.global_proto_epoch() as u32 != cache.shape.0 {
+        let shape = super::dispatch_cold::active_ic(vm, ic_index).shape;
+        if vm.heap.shapes.global_proto_epoch() as u32 != shape.0 {
             return Value::EMPTY;
         }
         return ObjectId::from_raw((slot_aux >> 32) as u32)
             .map_or(Value::EMPTY, Value::from_object);
     }
-    primitive_member_slow(vm, cache, kind, member_kind)
+    let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
+    primitive_member_slow(vm, atom, kind, member_kind)
 }
 
 /// Looks up a member of a string or number that the cached shortcut did not answer.
 #[cold]
 #[inline(never)]
-fn primitive_member_slow(vm: &mut Vm, cache: &InlineCache, kind: u32, member_kind: u32) -> Value {
+fn primitive_member_slow(vm: &mut Vm, atom: Atom, kind: u32, member_kind: u32) -> Value {
     let start = if member_kind == IcKind::StringMember as u32 {
         vm.intrinsics.string_proto
     } else {
@@ -778,9 +813,9 @@ fn primitive_member_slow(vm: &mut Vm, cache: &InlineCache, kind: u32, member_kin
         return Value::EMPTY;
     };
     let inherited = kind == member_kind
-        || (kind != IcKind::Uninitialized as u32 && !is_kind_computed_atom(vm, cache.atom));
+        || (kind != IcKind::Uninitialized as u32 && !is_kind_computed_atom(vm, atom));
     if inherited {
-        proto_cache::inherited(vm, start, cache.atom)
+        proto_cache::inherited(vm, start, atom)
     } else {
         Value::EMPTY
     }
@@ -791,18 +826,18 @@ fn primitive_member_slow(vm: &mut Vm, cache: &InlineCache, kind: u32, member_kin
 pub(crate) fn fast_get_other(
     vm: &mut Vm,
     view: RawView,
-    cache: &InlineCache,
+    ic_index: u8,
     slot_aux: u64,
     obj: Value,
 ) -> Value {
     let kind = (slot_aux as u32) & 0xFF;
     if let Some(id) = obj.as_object() {
         if kind == IcKind::ProtoConst as u32 {
-            return view_proto_get(view.cells, vm, cache, slot_aux, id);
+            return view_proto_get(view.cells, vm, ic_index, slot_aux, id);
         }
-        return fast_get_object_rest(vm, view, cache, slot_aux, kind, id);
+        return fast_get_object_rest(vm, view, ic_index, slot_aux, kind, id);
     }
-    fast_get_primitive_rest(vm, cache, slot_aux, kind, obj)
+    fast_get_primitive_rest(vm, ic_index, slot_aux, kind, obj)
 }
 
 #[derive(Clone, Copy)]
@@ -827,35 +862,37 @@ impl MethodHit {
 pub(crate) fn fast_method_get(
     vm: &mut Vm,
     view: RawView,
-    cache: &InlineCache,
+    ic_index: u8,
     slot_aux: u64,
     obj: Value,
 ) -> MethodHit {
     let kind = (slot_aux as u32) & 0xFF;
     if let Some(id) = obj.as_object() {
         if kind == IcKind::ProtoConst as u32 {
-            return MethodHit::from_value(view_proto_get(view.cells, vm, cache, slot_aux, id));
+            return MethodHit::from_value(view_proto_get(view.cells, vm, ic_index, slot_aux, id));
         }
         if kind == IcKind::ProtoShortcut as u32 {
+            let shape = super::dispatch_cold::active_ic(vm, ic_index).shape;
             let word0 = header_word(view.cells, id, 0);
-            let expected = u64::from(cache.shape.0) | (((slot_aux >> 16) & 0xFFFF) << 32);
+            let expected = u64::from(shape.0) | (((slot_aux >> 16) & 0xFFFF) << 32);
             if word0 == expected && vm.heap.shapes.proto_write_epoch() == (slot_aux >> 32) as u32 {
                 return MethodHit::Direct(Value::EMPTY, ((slot_aux >> 8) & 0xFF) as u32);
             }
             return MethodHit::Miss;
         }
         if kind == IcKind::OwnShortcut as u32 {
-            if id.raw() == cache.shape.0
-                && vm.heap.shapes.proto_write_epoch() == (slot_aux >> 32) as u32
+            let shape = super::dispatch_cold::active_ic(vm, ic_index).shape;
+            if id.raw() == shape.0 && vm.heap.shapes.proto_write_epoch() == (slot_aux >> 32) as u32
             {
                 return MethodHit::Direct(Value::EMPTY, ((slot_aux >> 8) & 0xFF) as u32);
             }
             return MethodHit::Miss;
         }
-        return MethodHit::from_value(fast_get_object_rest(vm, view, cache, slot_aux, kind, id));
+        return MethodHit::from_value(fast_get_object_rest(vm, view, ic_index, slot_aux, kind, id));
     }
     let member_kind = if let Some(id) = obj.as_string() {
-        if cache.atom == Atom::LENGTH && kind != IcKind::Uninitialized as u32 {
+        let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
+        if atom == Atom::LENGTH && kind != IcKind::Uninitialized as u32 {
             return MethodHit::Callee(Value::from_u32(vm.heap.strings.len(id)));
         }
         IcKind::StringMember as u32
@@ -865,7 +902,8 @@ pub(crate) fn fast_method_get(
         return MethodHit::Miss;
     };
     if kind == member_kind && slot_aux as u32 > 0xFF {
-        if vm.heap.shapes.global_proto_epoch() as u32 != cache.shape.0 {
+        let shape = super::dispatch_cold::active_ic(vm, ic_index).shape;
+        if vm.heap.shapes.global_proto_epoch() as u32 != shape.0 {
             return MethodHit::Miss;
         }
         let Some(id) = ObjectId::from_raw((slot_aux >> 32) as u32) else {
@@ -879,7 +917,8 @@ pub(crate) fn fast_method_get(
             MethodHit::Callee(callee)
         };
     }
-    MethodHit::from_value(primitive_member_slow(vm, cache, kind, member_kind))
+    let atom = super::dispatch_cold::active_ic(vm, ic_index).atom;
+    MethodHit::from_value(primitive_member_slow(vm, atom, kind, member_kind))
 }
 
 #[inline(always)]

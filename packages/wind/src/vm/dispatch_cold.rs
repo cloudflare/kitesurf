@@ -41,17 +41,18 @@ impl Resume {
     /// reading it back from the stack of frames would only take longer.
     #[inline(always)]
     pub(super) fn at(vm: &mut Vm, frame: &CallFrame) -> Self {
-        Self::at_regs(vm.regs.as_mut_ptr(), frame)
+        let regs = vm.regs.as_mut_ptr();
+        Self::at_regs(vm, regs, frame)
     }
     /// Builds a `Resume` from a pre-fetched register base so callers holding a frame reference
     /// inside `vm.frames` do not have to copy the 40-byte `CallFrame` first.
     #[inline(always)]
-    pub(super) fn at_regs(regs: *mut Value, frame: &CallFrame) -> Self {
+    pub(super) fn at_regs(vm: &Vm, regs: *mut Value, frame: &CallFrame) -> Self {
         let (ptrs, pc_upvals) = (frame.ptrs(), frame.pc_upvals());
         let regs = regs.wrapping_add(frame.reg_base() as usize);
         let pin = Pin { regs };
         slot::set_active_body(ptrs.body());
-        let code = pin.body().code.as_ptr();
+        let code = pin.body(vm).code.as_ptr();
         let (upvals, upvals_len) = (ptrs.upvals(), (pc_upvals >> 32) as u32);
         slot::set_active_rest(code.expose_provenance(), upvals, upvals_len);
         let pc = code.wrapping_add(pc_upvals as u32 as usize);
@@ -115,35 +116,50 @@ impl Pin {
         unsafe { *self.regs.add(index) = value }
     }
     #[inline(always)]
-    pub(super) fn body<'a>(self) -> &'a ChunkBody {
-        active_chunk_body()
+    pub(super) fn body(self, vm: &Vm) -> &ChunkBody {
+        active_chunk_body(vm)
     }
     #[inline(always)]
-    pub(super) fn const_at(self, index: usize) -> Value {
+    pub(super) fn const_at(self, vm: &Vm, index: usize) -> Value {
         // SAFETY: verify_chunk bounds every const index, and the consts slice
         // stays resident with the body.
-        unsafe { *self.body().consts.as_ptr().add(index) }
+        unsafe { *self.body(vm).consts.as_ptr().add(index) }
     }
     #[inline(always)]
     pub(super) fn raw(self, vm: &mut Vm) -> super::ic::RawView {
+        let cells = vm.heap.cells.as_mut_ptr() as *mut u64;
         super::ic::RawView {
-            cells: vm.heap.cells.as_mut_ptr() as *mut u64,
-            pics: self.body().pics.as_ptr(),
+            cells,
+            pics: self.body(vm).pics.as_ptr(),
         }
     }
     /// Refers to the cache where it is. A copy would go through memory, as some of the functions
     /// that take one are not inlined.
     #[inline(always)]
-    pub(super) fn ic_at<'a>(self, index: u8) -> &'a InlineCache {
-        // SAFETY: the active frame pins the chunk body, whose IC storage stays
-        // fixed while resident; verify_chunk bounds every IC index.
-        unsafe { &*self.body().ics.as_ptr().add(usize::from(index)) }
+    pub(super) fn ic_at(self, vm: &Vm, index: u8) -> &InlineCache {
+        active_ic(vm, index)
     }
 }
 #[inline(always)]
-pub(super) fn active_chunk_body<'a>() -> &'a ChunkBody {
-    // SAFETY: the address comes from an active frame. evict_chunk spares those, and
-    // lazy_op renews the frame of the stub it replaces, which is the only one of it.
+pub(in crate::vm) fn active_ic(vm: &Vm, index: u8) -> &InlineCache {
+    // SAFETY: `vm` is the running one, which the debug_assert in active_chunk_body checks;
+    // its active frame pins the resident body while borrowed and verify_chunk bounds `ics`.
+    unsafe { &*active_chunk_body(vm).ics.as_ptr().add(usize::from(index)) }
+}
+#[inline(always)]
+pub(in crate::vm) fn active_chunk_body(vm: &Vm) -> &ChunkBody {
+    debug_assert!(vm.frames.last().is_some_and(|frame| {
+        let addr = super::slot::active_body();
+        addr != 0
+            && frame.body() == addr
+            && vm
+                .chunks
+                .get(frame.chunk())
+                .and_then(|c| c.as_resident())
+                .is_some_and(|body| core::ptr::from_ref(body).addr() == addr)
+    }));
+    // SAFETY: `vm` must be the running one, which the debug_assert above checks; its top
+    // frame pins the boxed `ChunkBody` against eviction, sweep, and clone while borrowed.
     unsafe { &*core::ptr::with_exposed_provenance(super::slot::active_body()) }
 }
 /// The cells of all objects. The loop does not keep their address: V8 would put it on the stack,
