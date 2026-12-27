@@ -2035,6 +2035,19 @@ fn hash_f32_bits(value: f32) -> u32 {
     }
 }
 
+/// Hash an optional field: a presence byte, then the value when it is there.
+macro_rules! hash_opt {
+    ($hasher:ident, $value:expr, |$bound:ident| $write:block) => {
+        match $value {
+            Some($bound) => {
+                $hasher.u8(1);
+                $write
+            }
+            None => $hasher.u8(0),
+        }
+    };
+}
+
 struct StyleHasher {
     h: KeyHasher,
 }
@@ -2090,6 +2103,13 @@ impl StyleHasher {
     fn str(&mut self, value: &str) {
         self.u32(value.len() as u32);
         self.h.write(value.as_bytes());
+    }
+
+    #[inline(never)]
+    fn floats(&mut self, values: &[f32]) {
+        for value in values {
+            self.f32(*value);
+        }
     }
 
     fn hash<T: Hash>(&mut self, value: &T) {
@@ -2337,60 +2357,40 @@ impl StyleHasher {
     fn hash_rare(&mut self, rare: &RareBoxStyle) {
         self.u8(1);
         self.rare(rare);
-        match rare
+        let deferred = rare
             .deferred_transform
             .0
             .as_deref()
-            .map(|state| state.deferred)
-        {
-            Some(deferred) => {
-                self.u8(1);
-                for value in deferred
-                    .c
-                    .iter()
-                    .chain(deferred.w.iter())
-                    .chain(deferred.h.iter())
-                {
-                    self.f32(*value);
-                }
-                self.bool(deferred.is_3d);
-                self.f32(deferred.origin_pct[0]);
-                self.f32(deferred.origin_pct[1]);
-                self.f32(deferred.origin_px[0]);
-                self.f32(deferred.origin_px[1]);
+            .map(|state| state.deferred);
+        hash_opt!(self, deferred, |deferred| {
+            for value in deferred
+                .c
+                .iter()
+                .chain(deferred.w.iter())
+                .chain(deferred.h.iter())
+            {
+                self.f32(*value);
             }
-            None => self.u8(0),
-        }
+            self.bool(deferred.is_3d);
+            self.f32(deferred.origin_pct[0]);
+            self.f32(deferred.origin_pct[1]);
+            self.f32(deferred.origin_px[0]);
+            self.f32(deferred.origin_px[1]);
+        });
     }
 
     fn rare(&mut self, rare: &RareBoxStyle) {
-        match rare.transform {
-            Some(matrix) => {
-                self.u8(1);
-                for value in matrix {
-                    self.f32(value);
-                }
-            }
-            None => self.u8(0),
-        }
-        match &rare.transform_perspective {
-            Some(matrix) => {
-                self.u8(1);
-                for value in matrix.iter() {
-                    self.f32(*value);
-                }
-            }
-            None => self.u8(0),
-        }
+        hash_opt!(self, rare.transform, |matrix| {
+            self.floats(&matrix);
+        });
+        hash_opt!(self, rare.transform_perspective.as_deref(), |matrix| {
+            self.floats(matrix);
+        });
         self.f32(rare.transform_origin_pct[0]);
         self.f32(rare.transform_origin_pct[1]);
-        match &rare.content_text {
-            Some(text) => {
-                self.u8(1);
-                self.str(text);
-            }
-            None => self.u8(0),
-        }
+        hash_opt!(self, rare.content_text.as_deref(), |text| {
+            self.str(text);
+        });
         self.u32(rare.content_pieces.len() as u32);
         for piece in rare.content_pieces.iter() {
             self.content_piece(piece);
@@ -2462,13 +2462,9 @@ impl StyleHasher {
         self.hash(&rare.break_before);
         self.hash(&rare.break_after);
         self.hash(&rare.break_inside);
-        match &rare.grid {
-            Some(grid) => {
-                self.u8(1);
-                self.grid_rare(grid);
-            }
-            None => self.u8(0),
-        }
+        hash_opt!(self, rare.grid.as_deref(), |grid| {
+            self.grid_rare(grid);
+        });
         self.u32(u32::from(rare.column_count));
         self.opt_f32(rare.column_width);
         self.opt_f32(rare.column_height);
@@ -2482,13 +2478,9 @@ impl StyleHasher {
         self.opt_f32(rare.contain_intrinsic_height);
         self.bool(rare.contain_intrinsic_width_auto);
         self.bool(rare.contain_intrinsic_height_auto);
-        match &rare.anchor {
-            Some(anchor) => {
-                self.u8(1);
-                self.anchor_rare(anchor);
-            }
-            None => self.u8(0),
-        }
+        hash_opt!(self, rare.anchor.as_deref(), |anchor| {
+            self.anchor_rare(anchor);
+        });
     }
 
     #[inline(never)]
@@ -2499,45 +2491,33 @@ impl StyleHasher {
             .chain(anchor.margins.iter())
             .chain(anchor.sizes.iter())
         {
-            match slot {
-                Some(f) => {
-                    self.u8(1);
-                    match &f.name {
-                        Some(name) => {
-                            self.u8(1);
-                            self.str(name);
-                        }
-                        None => self.u8(0),
-                    }
-                    match f.kind {
-                        AnchorFnKind::Side(side) => {
-                            self.u8(1);
-                            match side {
-                                AnchorSide::Percent(p) => {
-                                    self.u8(1);
-                                    self.f32(p);
-                                }
-                                other => {
-                                    self.u8(0);
-                                    self.u8(anchor_side_tag(other));
-                                }
+            hash_opt!(self, slot.as_ref(), |f| {
+                hash_opt!(self, f.name.as_ref(), |name| {
+                    self.str(name);
+                });
+                match f.kind {
+                    AnchorFnKind::Side(side) => {
+                        self.u8(1);
+                        match side {
+                            AnchorSide::Percent(p) => {
+                                self.u8(1);
+                                self.f32(p);
+                            }
+                            other => {
+                                self.u8(0);
+                                self.u8(anchor_side_tag(other));
                             }
                         }
-                        AnchorFnKind::Size(kind) => {
-                            self.u8(2);
-                            self.u8(kind as u8);
-                        }
                     }
-                    match f.fallback {
-                        Some(value) => {
-                            self.u8(1);
-                            self.lpa(value);
-                        }
-                        None => self.u8(0),
+                    AnchorFnKind::Size(kind) => {
+                        self.u8(2);
+                        self.u8(kind as u8);
                     }
                 }
-                None => self.u8(0),
-            }
+                hash_opt!(self, f.fallback, |value| {
+                    self.lpa(value);
+                });
+            });
         }
         self.u32(anchor.names.len() as u32);
         for name in anchor.names.iter() {
@@ -2548,21 +2528,13 @@ impl StyleHasher {
             self.str(name);
         }
         self.bool(anchor.scope_all);
-        match &anchor.default_anchor {
-            Some(name) => {
-                self.u8(1);
-                self.str(name);
-            }
-            None => self.u8(0),
-        }
-        match anchor.area {
-            Some(area) => {
-                self.u8(1);
-                self.u8(area.inline_track as u8);
-                self.u8(area.block_track as u8);
-            }
-            None => self.u8(0),
-        }
+        hash_opt!(self, anchor.default_anchor.as_ref(), |name| {
+            self.str(name);
+        });
+        hash_opt!(self, anchor.area, |area| {
+            self.u8(area.inline_track as u8);
+            self.u8(area.block_track as u8);
+        });
         self.bool(anchor.justify_anchor_center);
         self.bool(anchor.align_anchor_center);
     }
@@ -2595,15 +2567,11 @@ impl StyleHasher {
             &grid.row_start,
             &grid.row_end,
         ] {
-            match line {
-                Some(line) => {
-                    self.u8(1);
-                    self.str(&line.name);
-                    self.u32(line.line_num as u32);
-                    self.bool(line.is_span);
-                }
-                None => self.u8(0),
-            }
+            hash_opt!(self, line.as_ref(), |line| {
+                self.str(&line.name);
+                self.u32(line.line_num as u32);
+                self.bool(line.is_span);
+            });
         }
     }
 

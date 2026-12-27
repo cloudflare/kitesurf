@@ -13,7 +13,10 @@ use crate::fc::block_flow::{FlowEnds, FlowStart, FlowState, FEW_CHILDREN};
 use crate::fc::inline_block_baseline::{baseline_source, hides_baselines, BaselineSource};
 use crate::fc::multicol::ColumnTrial;
 use crate::fc::waiting::{Waiting, MAX_WAITING};
-use crate::fc::{LayoutCtx, LayoutMark};
+use crate::fc::{
+    is_out_of_flow, overflow_establishes_bfc, physical_edges, relative_offset, union_rect,
+    LayoutCtx, LayoutMark,
+};
 use crate::fragment::{FragmentInit, FragmentPayload};
 use crate::geometry::{
     Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges,
@@ -35,10 +38,10 @@ pub(crate) use inner::style_uses_room;
 pub(crate) use inner::{
     align_content_shift, align_inline_margins, beside_floats_of, bound_content, cell_block_sizing,
     establishes_bfc, explicit_block_size, finalize_intrinsic, fits_content, intrinsic_block_basis,
-    is_oof, logical_block_extent, logical_inline_extent, resolve_edges, IntrinsicAccum,
-    ResolvedEdges, clear_flags, finished_block_init, logical_place, measure_orthogonal_block,
+    logical_block_extent, logical_inline_extent, resolve_edges, IntrinsicAccum, ResolvedEdges,
+    clear_flags, finished_block_init, logical_place, measure_orthogonal_block,
     ratio_block_from_inline, ratio_border_box, ratio_inline_from_block, record_sticky,
-    relative_offset, reproject_space, root_effective_mode_dir, solve_auto_margins,
+    reproject_space, root_effective_mode_dir, solve_auto_margins,
 };
 
 /// How long the lines of a box on the other axis are. `room` is what its container has there.
@@ -78,7 +81,7 @@ mod inner {
         while let Some(id) = child {
             let Some(node) = boxes.get(id) else { break };
             let style = boxes.style_by_id(node.style_id);
-            if !is_oof(style) && style.float == FloatSide::None && !node.is_outside_marker() {
+            if !is_out_of_flow(style) && style.float == FloatSide::None && !node.is_outside_marker() {
                 last = Some(id);
             }
             child = node.next_sibling;
@@ -212,7 +215,7 @@ mod inner {
                 FloatSide::None => None,
                 FloatSide::Left => Some(0),
                 FloatSide::Right => Some(1),
-            }.filter(|_| !is_oof(style));
+            }.filter(|_| !is_out_of_flow(style));
             if let Some(side) = side {
                 self.floats[side] += max + outer;
                 self.max = self.max.max(self.floats[0] + self.floats[1]);
@@ -352,7 +355,7 @@ mod inner {
             for child in boxes.children(box_id) {
                 let Some(child_node) = boxes.get(child) else { continue };
                 let child_style = boxes.style_by_id(child_node.style_id);
-                if is_oof(child_style) { continue; }
+                if is_out_of_flow(child_style) { continue; }
                 if matches!(child_style.float, FloatSide::Left | FloatSide::Right)
                     || child_style.writing_mode.is_vertical() != mode.is_vertical()
                     || child_style.padding().iter().any(|value| !matches!(value, LengthPct::Px(_)))
@@ -518,7 +521,7 @@ mod inner {
         let mut edges = resolve_edges(style, basis, mode, cb_dir);
         if let (Some(border), BoxKind::TableCell) = (space.border_override, node.kind) {
             edges.border = border;
-            edges.logical.border = physical_edges_to_logical(edges_to_physical(border), mode, cb_dir);
+            edges.logical.border = physical_edges_to_logical(physical_edges(border), mode, cb_dir);
         }
         let (padding, border) = (edges.padding, edges.border);
         let (pb_inline, pb_block) = (logical_inline_extent(&edges), logical_block_extent(&edges));
@@ -718,7 +721,7 @@ mod inner {
         }
         // Children are placed from this box's own inline start; `edges` follow the parent's
         // direction, which puts the inline-start padding on the wrong side when they differ.
-        let own_padding = physical_edges_to_logical(edges_to_physical(padding), mode, box_dir);
+        let own_padding = physical_edges_to_logical(physical_edges(padding), mode, box_dir);
         let content_block_origin = edges.logical.border.block_start + own_padding.block_start;
         let column_block = match ctx.column_trial {
             Some(trial) if trial.box_id == box_id => Some(trial.height).filter(|height| height.is_finite()),
@@ -892,7 +895,7 @@ mod inner {
         content_block = content_block.max(min_h).min(max_h).max(0.0);
         let border_block = content_block + pb_block;
         let intrinsic = finalize_intrinsic(style, Some(basis), pb_inline, intrinsic, mode, false);
-        let (rel_x, rel_y) = relative_offset(style, basis, height_basis(space));
+        let (rel_x, rel_y) = relative_offset(style, Some(basis), height_basis(space), style.direction);
         let border_phys = if vertical { PhysicalSize { width: border_block, height: border_inline } } else { PhysicalSize { width: border_inline, height: border_block } };
         let effective_logical_margins = LogicalMargins {
             inline_start: Some(margin_inline_start), inline_end: Some(margin_inline_end),
@@ -1122,7 +1125,7 @@ mod inner {
             let boxes = self.ctx.boxes;
             let Some(node) = boxes.get(child) else { return };
             let style = boxes.style_by_id(node.style_id);
-            if is_oof(style) {
+            if is_out_of_flow(style) {
                 if !node.is_outside_marker() { self.push_oof(child, style); }
                 return;
             }
@@ -1410,7 +1413,7 @@ mod inner {
             } else {
                 self.exclusions.add_float(FloatExclusion { rect, side });
             }
-            let (rel_x, rel_y) = relative_offset(style, self.content_inline, self.definite_content_block);
+            let (rel_x, rel_y) = relative_offset(style, Some(self.content_inline), self.definite_content_block, style.direction);
             let inline_origin = inline_pos + margins.inline_start.unwrap_or(0.0);
             let block_origin = band_y + margins.block_start.unwrap_or(0.0);
             let target = logical_place(self.content_phys, (self.content_origin_x, self.content_origin_y), self.mode, self.dir, inline_origin, block_origin, child_inline, child_block);
@@ -1906,7 +1909,7 @@ mod inner {
                     }
                 }
             }
-            let (rel_x, rel_y) = relative_offset(style, self.content_inline, self.definite_content_block);
+            let (rel_x, rel_y) = relative_offset(style, Some(self.content_inline), self.definite_content_block, style.direction);
             let inline_origin = inline_shift + margin_logical.inline_start.unwrap_or(0.0);
             let target = logical_place(self.content_phys, (self.content_origin_x, self.content_origin_y), self.mode, self.dir, inline_origin, placed_border_top, child_inline, child_block);
             let (x, y) = (target.x + rel_x, target.y + rel_y);
@@ -2153,10 +2156,6 @@ mod inner {
             && (scrolls(style.overflow_x) || scrolls(style.overflow_y))
     }
 
-    fn overflow_establishes_bfc(mode: OverflowMode) -> bool {
-        matches!(mode, OverflowMode::Hidden | OverflowMode::Scroll | OverflowMode::Auto)
-    }
-
     pub(crate) fn establishes_bfc(style: &BoxStyle, multicol: bool) -> bool {
         if overflow_establishes_bfc(style.overflow_x) || overflow_establishes_bfc(style.overflow_y) { return true; }
         if multicol { return true; }
@@ -2250,7 +2249,6 @@ mod inner {
         (mode, dir)
     }
 
-    pub(crate) fn is_oof(style: &BoxStyle) -> bool { matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) }
     fn clips_overflow(style: &BoxStyle) -> bool { style.overflow_x != OverflowMode::Visible || style.overflow_y != OverflowMode::Visible || style.clips_paint_contain() || style.has_contain_cb() }
     pub(crate) fn inline_basis(space: &ConstraintSpace) -> f32 { space.pct_inline.unwrap_or(space.available.inline).max(0.0) }
     fn height_basis(space: &ConstraintSpace) -> Option<f32> { if space.quirks_mode { space.pct_block.or(space.fixed_block) } else { space.pct_block } }
@@ -2268,13 +2266,13 @@ mod inner {
         clips_overflow: bool,
     ) -> FragmentInit {
         FragmentInit::new(box_id, node_id, border_rect)
-            .padding(edges_to_physical(padding))
-            .border(edges_to_physical(border))
+            .padding(physical_edges(padding))
+            .border(physical_edges(border))
             .margin(margin)
             .z_index(style.z_index())
             .stacking_context(stacking)
             .positioned(style.position != PositionKind::Static)
-            .float(matches!(style.float, FloatSide::Left | FloatSide::Right) && !is_oof(style))
+            .float(matches!(style.float, FloatSide::Left | FloatSide::Right) && !is_out_of_flow(style))
             .clips_overflow(clips_overflow)
     }
 
@@ -2282,8 +2280,8 @@ mod inner {
         let padding = style.padding().map(|value| value.resolve_or_zero(Some(basis)).max(0.0));
         let border = style.border.map(|value| value.max(0.0));
         let margin = style.margin.map(|value| value.resolve(Some(basis)));
-        let logical_padding = physical_edges_to_logical(edges_to_physical(padding), mode, dir);
-        let logical_border = physical_edges_to_logical(edges_to_physical(border), mode, dir);
+        let logical_padding = physical_edges_to_logical(physical_edges(padding), mode, dir);
+        let logical_border = physical_edges_to_logical(physical_edges(border), mode, dir);
         let logical_margin = logical_margins_from_physical(margin, mode, dir);
         ResolvedEdges {
             padding,
@@ -2632,16 +2630,6 @@ mod inner {
         if dir == Direction::Rtl { (right, left) } else { (left, right) }
     }
 
-    pub(crate) fn relative_offset(style: &BoxStyle, cb_inline: f32, cb_block: Option<f32>) -> (f32, f32) {
-        if style.position != PositionKind::Relative { return (0.0, 0.0); }
-        let [top, right, bottom, left] = style.inset();
-        let (left, right) = (left.resolve(Some(cb_inline)), right.resolve(Some(cb_inline)));
-        let (top, bottom) = (top.resolve(cb_block), bottom.resolve(cb_block));
-        let x = match style.direction { Direction::Ltr => left.or(right.map(|value| -value)), Direction::Rtl => right.map(|value| -value).or(left) }.unwrap_or(0.0);
-        let y = top.or(bottom.map(|value| -value)).unwrap_or(0.0);
-        (x, y)
-    }
-
     fn place_fragment(ctx: &mut LayoutCtx<'_>, fragment_id: FragmentId, x: f32, y: f32) {
         let Some(fragment) = ctx.fragments.get(fragment_id) else { return };
         let old = fragment.border_rect;
@@ -2652,14 +2640,6 @@ mod inner {
             fragment.border_rect.y = y;
         }
         ctx.fragments.set_ink_overflow(fragment_id, local_ink);
-    }
-
-    fn edges_to_physical([top, right, bottom, left]: [f32; 4]) -> PhysicalEdges { PhysicalEdges { top, right, bottom, left } }
-
-    fn union_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
-        let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
-        let (x1, y1) = ((a.x + a.width).max(b.x + b.width), (a.y + a.height).max(b.y + b.height));
-        PhysicalRect { x: x0, y: y0, width: (x1 - x0).max(0.0), height: (y1 - y0).max(0.0) }
     }
 
     #[cfg(test)]

@@ -9,7 +9,10 @@ use crate::context::{ConstraintSpace, ExclusionSpace, OofCandidate, OofStaticPos
 use crate::fc::block::{intrinsic_block_basis, orthogonal_fit, solve_auto_margins};
 use crate::fc::probe::Trial;
 use crate::fc::replaced_oof::compressed_control;
-use crate::fc::LayoutCtx;
+use crate::fc::{
+    border_box_size, content_box_size, is_out_of_flow, physical_edges, rect, relative_offset,
+    union_rect, LayoutCtx,
+};
 use crate::fragment::FragmentInit;
 use crate::geometry::{
     Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges,
@@ -127,7 +130,7 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     for child in boxes.children(box_id) {
         let Some(node) = boxes.get(child) else { continue };
         let s = boxes.style_by_id(node.style_id);
-        if is_oof(s) { continue; }
+        if is_out_of_flow(s) { continue; }
         let (pad, border) = (s.padding().map(|v| v.resolve(basis).max(0.0)), s.border.map(|v| v.max(0.0)));
         let margin = s.margin.map(|v| resolve_len(v, Some(basis)).unwrap_or(0.0));
         let (inline_pb, inline_m) = (pad[1] + pad[3] + border[1] + border[3], margin[1] + margin[3]);
@@ -468,7 +471,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
     for child in boxes.children(box_id) {
         let Some(node) = boxes.get(child) else { continue };
         let child_style = boxes.style_by_id(node.style_id);
-        if is_oof(child_style) {
+        if is_out_of_flow(child_style) {
             let index = ctx.oof_candidates.len();
             ctx.oof_candidates.push(OofCandidate::new(child, OofStaticPosition::default(), child_style.position == PositionKind::Fixed));
             oof_entries.push((index, child));
@@ -667,13 +670,13 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
     let border_rect = rect(0.0, 0.0, container_phys.width, container_phys.height);
     let container_frag = ctx.fragments.alloc_fragment(
         FragmentInit::new(box_id, container.node_id, border_rect)
-            .padding(pe(padding))
-            .border(pe(border))
-            .margin(pe(margin))
+            .padding(physical_edges(padding))
+            .border(physical_edges(border))
+            .margin(physical_edges(margin))
             .z_index(style.z_index())
             .stacking_context(ctx.creates_stacking_context(box_id))
             .positioned(style.position != PositionKind::Static)
-            .float(matches!(style.float, FloatSide::Left | FloatSide::Right) && !is_oof(style))
+            .float(matches!(style.float, FloatSide::Left | FloatSide::Right) && !is_out_of_flow(style))
             .clips_overflow(!matches!(style.overflow_x, OverflowMode::Visible) || !matches!(style.overflow_y, OverflowMode::Visible) || style.clips_paint_contain()),
     );
     let scroll_end = crate::fc::ScrollEnd::new(style, padding[1], padding[2]);
@@ -736,7 +739,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             };
             let target = logical.to_physical(container_phys, mode, dir);
             let (rel_x, rel_y) = ctx.boxes.style(item.box_id).map_or((0.0, 0.0), |s| {
-                relative_offset(s, content_inline, content_block_explicit)
+                relative_offset(s, Some(content_inline), content_block_explicit, s.direction)
             });
             let target = PhysicalRect { x: target.x + rel_x, y: target.y + rel_y, ..target };
             let main_l = if main_reverse { [main_end, main_start] } else { [main_start, main_end] };
@@ -744,7 +747,7 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
             let (inline_m, block_m) = if is_row { (main_l, cross_l) } else { (cross_l, main_l) };
             let margins = LogicalEdges { inline_start: inline_m[0], inline_end: inline_m[1], block_start: block_m[0], block_end: block_m[1] }.to_physical(mode, dir);
             let Some(frag) = item.frag else { continue };
-            place_fragment(ctx, frag, target, pe(item.pad), pe(item.border), margins);
+            place_fragment(ctx, frag, target, physical_edges(item.pad), physical_edges(item.border), margins);
             ctx.fragments.append_child(container_frag, frag);
             if ctx
                 .boxes
@@ -1573,7 +1576,6 @@ pub(crate) mod helpers {
             && item.cross_margin[0].is_some()
             && item.cross_margin[1].is_some()
     }
-    pub(crate) fn is_oof(style: &BoxStyle) -> bool { matches!(style.position, PositionKind::Absolute | PositionKind::Fixed) }
 
     pub(super) fn take_flex_oof(
         ctx: &mut Ctx<'_>, box_id: BoxId, style: &BoxStyle, oof_mark: usize,
@@ -1690,7 +1692,7 @@ pub(crate) mod helpers {
         let m_inline = [margin_log[0].unwrap_or(0.0), margin_log[1].unwrap_or(0.0)];
         let m_block = [margin_log[2].unwrap_or(0.0), margin_log[3].unwrap_or(0.0)];
         let (pb_i, pb_b) = (pb_log[0] + pb_log[1], pb_log[2] + pb_log[3]);
-        let to_content = |v: f32, inset: f32| match s.box_sizing { BoxSizing::BorderBox => (v.max(0.0) - inset).max(0.0), BoxSizing::ContentBox => v.max(0.0) };
+        let to_content = |v: f32, inset: f32| content_box_size(v, inset, s.box_sizing);
         let w_prop = s.width.resolve(Some(basis)).map(|v| to_content(v, pb_i));
         let h_prop = s.height.resolve(cfg.space.pct_block).map(|v| to_content(v, pb_b));
         let intrinsic = ctx.measure_intrinsic(child, &measure);
@@ -1759,15 +1761,6 @@ pub(crate) mod helpers {
             ..OofStaticPosition::default()
         }
     }
-    pub(crate) fn relative_offset(style: &BoxStyle, cb_inline: f32, cb_block: Option<f32>) -> (f32, f32) {
-        if style.position != PositionKind::Relative { return (0.0, 0.0); }
-        let [top, right, bottom, left] = style.inset();
-        let (left, right) = (left.resolve(Some(cb_inline)), right.resolve(Some(cb_inline)));
-        let (top, bottom) = (top.resolve(cb_block), bottom.resolve(cb_block));
-        let x = match style.direction { Direction::Ltr => left.or(right.map(|value| -value)), Direction::Rtl => right.map(|value| -value).or(left) }.unwrap_or(0.0);
-        let y = top.or(bottom.map(|value| -value)).unwrap_or(0.0);
-        (x, y)
-    }
     pub(super) fn ensure_frag(ctx: &mut Ctx<'_>, item: &mut Item, cs: &ConstraintSpace, exclusions: &mut ExclusionSpace) -> FragmentId {
         if let Some(frag) = item.frag { return frag; }
         let frag = ctx.layout_child(item.box_id, cs, exclusions);
@@ -1789,10 +1782,10 @@ pub(crate) mod helpers {
     }
     pub(crate) fn resolve_len(value: LengthPctAuto, basis: Option<f32>) -> Option<f32> { value.resolve(basis).filter(|v| v.is_finite()) }
     pub(crate) fn resolve_box(value: LengthPctAuto, basis: Option<f32>, pb: f32, sizing: BoxSizing) -> Option<f32> {
-        resolve_len(value, basis).map(|v| match sizing { BoxSizing::BorderBox => (v.max(0.0) - pb).max(0.0), BoxSizing::ContentBox => v.max(0.0) })
+        resolve_len(value, basis).map(|v| content_box_size(v, pb, sizing))
     }
     pub(crate) fn box_border_size(style: &BoxStyle, value: f32, inset: f32) -> f32 {
-        match style.box_sizing { BoxSizing::BorderBox => value.max(inset), BoxSizing::ContentBox => value + inset }
+        border_box_size(value, inset, style.box_sizing)
     }
     pub(crate) fn clamp_size(value: f32, min: f32, max: f32) -> f32 { value.max(min).min(max.max(min)) }
     pub(super) fn clamp_border(value: f32, min: Option<f32>, max: Option<f32>, floor: f32) -> f32 {
@@ -1810,13 +1803,6 @@ pub(crate) mod helpers {
     }
     pub(super) fn flag(value: Option<f32>) -> f32 { if value.is_none() { 1.0 } else { 0.0 } }
     pub(crate) fn margin_sum(margin: [Option<f32>; 2]) -> f32 { margin[0].unwrap_or(0.0) + margin[1].unwrap_or(0.0) }
-    pub(super) fn rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect { PhysicalRect { x, y, width, height } }
-    pub(super) fn pe([top, right, bottom, left]: E4) -> PhysicalEdges { PhysicalEdges { top, right, bottom, left } }
-    pub(super) fn union_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
-        let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
-        let (x1, y1) = ((a.x + a.width).max(b.x + b.width), (a.y + a.height).max(b.y + b.height));
-        rect(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
-    }
 }
 
 use helpers::*;

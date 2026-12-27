@@ -9,7 +9,7 @@ use crate::box_tree::{BoxKind, BoxNode, BoxTree};
 use crate::context::{ConstraintSpace, ExclusionSpace, KeyHasher, OuterHeights};
 use crate::fc::block::{cell_block_sizing, ratio_border_box, solve_auto_margins};
 use crate::fc::replaced_oof::{attach_in_tree_order, place_oof_candidates, PlacedOof};
-use crate::fc::LayoutCtx;
+use crate::fc::{border_box_size, content_box_size, rect, relative_offset, union_rect, LayoutCtx};
 use crate::fragment::{FragmentInit, LayoutCache};
 use crate::geometry::{
     Direction, IntrinsicSizes, LogicalRect, LogicalSize, PhysicalEdges, PhysicalRect, PhysicalSize,
@@ -750,10 +750,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         };
         // Percentages in the cell wait for its used height. Only images refer to its own one.
         let inset = p[0] + p[2] + b[0] + b[2];
-        let own = match cell_block_sizing(BoxKind::TableCell, style, self.space) {
-            BoxSizing::BorderBox => own.max(inset),
-            BoxSizing::ContentBox => own + inset,
-        };
+        let own = border_box_size(own, inset, cell_block_sizing(BoxKind::TableCell, style, self.space));
         child.set_content_sized(Some(id));
         child.set_replaced_block(Some(own - inset));
         child.empties_scrollers = true;
@@ -913,7 +910,7 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
                 None => auto_w.max(inset),
             };
             let (cb_width, cb_height) = if vertical { (table.1, Some(table.0)) } else { (Some(table.0), table.1) };
-            let offset = relative_offset_dir(style, cb_width, cb_height, style.direction);
+            let offset = relative_offset(style, cb_width, cb_height, style.direction);
             laid.push(CapPlan { id, margin: m, padding: p, border: b, width, height: 0.0, y: 0.0, offset, frag: None });
         }
         laid
@@ -950,10 +947,10 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         let (tw, dir) = (specified_px(table.width), table.direction);
         st.rows.iter().map(|&(rid, gid)| {
             let group = gid.and_then(|id| style_of(boxes, id));
-            let (gx, gy) = group.map_or((0.0, 0.0), |s| relative_offset_dir(s, tw, table_block, dir));
+            let (gx, gy) = group.map_or((0.0, 0.0), |s| relative_offset(s, tw, table_block, dir));
             let group_block = group.and_then(|s| specified_px(s.height));
             let row = rid.and_then(|id| style_of(boxes, id));
-            let (rx, ry) = row.map_or((0.0, 0.0), |s| relative_offset_dir(s, tw, group_block, dir));
+            let (rx, ry) = row.map_or((0.0, 0.0), |s| relative_offset(s, tw, group_block, dir));
             (gx + rx, gy + ry)
         }).collect()
     }
@@ -985,15 +982,6 @@ pub(crate) enum FixedColumn {
 #[rustfmt::skip]
 pub(crate) fn specified_px(value: LengthPctAuto) -> Option<f32> {
     match value { LengthPctAuto::Px(px) => Some(px), _ => None }
-}
-#[rustfmt::skip]
-pub(crate) fn relative_offset_dir(style: &BoxStyle, cb_inline: Option<f32>, cb_block: Option<f32>, dir: Direction) -> (f32, f32) {
-    if style.position != PositionKind::Relative { return (0.0, 0.0); }
-    let [top, right, bottom, left] = style.inset();
-    let (l, r) = (left.resolve(cb_inline), right.resolve(cb_inline));
-    let (t, b) = (top.resolve(cb_block), bottom.resolve(cb_block));
-    let x = match dir { Direction::Rtl => r.map(|v| -v).or(l), Direction::Ltr => l.or(r.map(|v| -v)) };
-    (x.unwrap_or(0.0), t.or(b.map(|v| -v)).unwrap_or(0.0))
 }
 #[rustfmt::skip]
 pub(crate) fn width_is_definite(value: LengthPctAuto) -> bool {
@@ -1261,10 +1249,7 @@ fn measure_table_columns(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpa
     let basis = run.basis();
     let (border, padding, _, _) = table_edges(table_style, collapsed.as_ref(), basis);
     let bp = border[1] + border[3] + padding[1] + padding[3];
-    let to_content = |v: f32| match table_style.box_sizing {
-        BoxSizing::BorderBox => (v.max(0.0) - bp).max(0.0),
-        BoxSizing::ContentBox => v.max(0.0),
-    };
+    let to_content = |v: f32| content_box_size(v, bp, table_style.box_sizing);
     let explicit = if ignore_preferred_inline || table_style.width.has_percentage() { None } else { table_style.width.resolve(Some(basis)).filter(|v| v.is_finite()) };
     let sx = if collapse { 0.0 } else { table_style.border_spacing().0 };
     let spacing = track_spacing(sx, visible_tracks(&st.collapsed_cols, st.cols));
@@ -1713,7 +1698,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         cell_heights[idx] = h;
         let row_style = st.rows.get(cell.row).and_then(|row| row.0).and_then(|id| style_of(boxes, id));
         let row_block = row_style.and_then(|s| specified_px(s.height));
-        let (rel_x, rel_y) = cs.map_or((0.0, 0.0), |s| relative_offset_table(s, Some(laid[idx].width), row_block));
+        let (rel_x, rel_y) = cs.map_or((0.0, 0.0), |s| relative_offset(s, Some(laid[idx].width), row_block, s.direction));
         let logical = LogicalRect {
             origin: crate::geometry::LogicalPoint { inline: x + rel_x, block: y + rel_y },
             size: LogicalSize { inline: laid[idx].width, block: h },
@@ -1797,10 +1782,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                         laid[idx].padding[0] + laid[idx].padding[2] + laid[idx].border[0] + laid[idx].border[2]
                     };
                     let sizing = cell_style.map_or(BoxSizing::ContentBox, |s| cell_block_sizing(BoxKind::TableCell, s, space));
-                    match sizing {
-                        BoxSizing::BorderBox => (v.max(0.0) - inset).max(0.0),
-                        BoxSizing::ContentBox => v.max(0.0),
-                    }
+                    content_box_size(v, inset, sizing)
                 });
                 let definite = has_own_block || !style.height.is_auto() && explicit_border_h.is_some();
                 let mut child = if vertical {
@@ -2309,7 +2291,7 @@ fn part_rects(boxes: &BoxTree, st: &Structure, tracks: &PartTracks<'_>) -> (Vec<
             .map_or(top, |r| block[r].1);
         let offset = gid
             .and_then(|id| style_of(boxes, id))
-            .map_or((0.0, 0.0), |s| relative_offset_dir(s, tracks.basis.0, tracks.basis.1, tracks.relative_dir));
+            .map_or((0.0, 0.0), |s| relative_offset(s, tracks.basis.0, tracks.basis.1, tracks.relative_dir));
         let group = if gid.is_some() { to_physical(top, bottom, offset) } else { rect(0.0, 0.0, 0.0, 0.0) };
         for r in start..end {
             rows.push(to_physical(block[r].0, block[r].1, tracks.offsets[r]));
@@ -2519,12 +2501,6 @@ fn accumulate_overflow(ctx: &Ctx<'_>, frag: FragmentId, origin_x: f32, origin_y:
     let scroll = fragment.scroll_overflow(ctx.fragments);
     *max_x = max_x.max(origin_x + scroll.width);
     *max_y = max_y.max(origin_y + scroll.height);
-}
-#[rustfmt::skip]
-fn union_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
-    let (x0, y0) = (a.x.min(b.x), a.y.min(b.y));
-    let (x1, y1) = ((a.x + a.width).max(b.x + b.width), (a.y + a.height).max(b.y + b.height));
-    rect(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
 }
 #[rustfmt::skip]
 fn style_of(boxes: &BoxTree, id: BoxId) -> Option<&BoxStyle> { boxes.style(id) }
@@ -2761,26 +2737,6 @@ fn copy_cell_subtree(
     new_id
 }
 
-pub(crate) fn relative_offset_table(
-    style: &BoxStyle,
-    cb_inline: Option<f32>,
-    cb_block: Option<f32>,
-) -> (f32, f32) {
-    if style.position != PositionKind::Relative {
-        return (0.0, 0.0);
-    }
-    let [top, right, bottom, left] = style.inset();
-    let (left, right) = (left.resolve(cb_inline), right.resolve(cb_inline));
-    let (top, bottom) = (top.resolve(cb_block), bottom.resolve(cb_block));
-    let x = match style.direction {
-        Direction::Ltr => left.or(right.map(|value| -value)),
-        Direction::Rtl => right.map(|value| -value).or(left),
-    }
-    .unwrap_or(0.0);
-    let y = top.or(bottom.map(|value| -value)).unwrap_or(0.0);
-    (x, y)
-}
-
 #[rustfmt::skip]
 pub(crate) fn baseline_aligned(va: VerticalAlign) -> bool {
     matches!(va, VerticalAlign::Baseline | VerticalAlign::Length(_) | VerticalAlign::Percent(_))
@@ -2999,8 +2955,6 @@ fn inline_edges(padding: E4, border: E4, vertical: bool) -> f32 {
     padding[start] + padding[end] + border[start] + border[end]
 }
 #[rustfmt::skip]
-fn rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect { PhysicalRect { x, y, width, height } }
-#[rustfmt::skip]
 fn size(width: f32, height: f32) -> PhysicalSize { PhysicalSize { width, height } }
 #[rustfmt::skip]
 fn pe([top, right, bottom, left]: E4) -> PhysicalEdges { PhysicalEdges { top, right, bottom, left } }
@@ -3012,7 +2966,7 @@ pub(crate) fn padding_edges(style: &BoxStyle, basis: f32) -> E4 { style.padding(
 pub(crate) fn margin_edges(margin: [LengthPctAuto; 4], basis: f32) -> E4 { margin.map(|v| v.resolve(Some(basis)).unwrap_or(0.0)) }
 #[rustfmt::skip]
 pub(crate) fn box_border_size(style: &BoxStyle, value: f32, inset: f32) -> f32 {
-    match style.box_sizing { BoxSizing::BorderBox => value.max(inset), BoxSizing::ContentBox => value + inset }
+    border_box_size(value, inset, style.box_sizing)
 }
 #[rustfmt::skip]
 pub(crate) fn cell_border(style: &BoxStyle, collapsed: Option<&Collapsed>, cell: &Cell) -> E4 {

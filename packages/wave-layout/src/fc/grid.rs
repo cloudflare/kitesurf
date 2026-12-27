@@ -20,7 +20,10 @@ use crate::fc::block::{
 };
 use crate::fc::inline_block_baseline::is_table;
 use crate::fc::probe::Trial;
-use crate::fc::LayoutCtx;
+use crate::fc::{
+    border_box_size, is_out_of_flow as is_oof, physical_edges, rect, relative_offset, union_rect,
+    LayoutCtx,
+};
 use crate::fragment::{DetailedGridInfo, FragmentInit, FragmentPayload};
 use crate::geometry::{
     Direction, IntrinsicSizes, LogicalEdges, LogicalPoint, LogicalRect, LogicalSize, PhysicalEdges,
@@ -1020,9 +1023,9 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     let is_placed = matches!(style.position, PositionKind::Absolute | PositionKind::Fixed);
     let root = ctx.fragments.alloc_fragment(
         FragmentInit::new(id, container.node_id, PhysicalRect::default())
-            .padding(pe(padding))
-            .border(pe(border))
-            .margin(pe(margin))
+            .padding(physical_edges(padding))
+            .border(physical_edges(border))
+            .margin(physical_edges(margin))
             .z_index(style.z_index())
             .stacking_context(ctx.creates_stacking_context(id))
             .positioned(style.position != PositionKind::Static)
@@ -1810,7 +1813,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
                 ink_overflow.width,
                 ink_overflow.height,
             );
-            ink = union(ink, ink_parent);
+            ink = union_rect(ink, ink_parent);
             // A relative offset moves the box, but not the margin and padding after it.
             let right = fragment.border_rect.x + fragment.border_rect.width;
             let bottom = fragment.border_rect.y + fragment.border_rect.height;
@@ -5585,7 +5588,7 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         }
         None => (wi + ii, hb + ib, x),
     };
-    let (rel_x, rel_y) = relative_offset(s, ai, Some(ab));
+    let (rel_x, rel_y) = relative_offset(s, Some(ai), Some(ab), s.direction);
     Some(Laid {
         id: frag,
         row: i.y,
@@ -5598,8 +5601,8 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         direction: s.direction,
         inline: laid_inline,
         block: laid_block,
-        padding: pe(p),
-        border: pe(b),
+        padding: physical_edges(p),
+        border: physical_edges(b),
         x: laid_x,
         y,
         im: mi,
@@ -5747,28 +5750,6 @@ pub(crate) fn effective_safe(
     (effective(a, b, replaced), safe)
 }
 
-pub(crate) fn relative_offset(
-    style: &BoxStyle,
-    cb_inline: f32,
-    cb_block: Option<f32>,
-) -> (f32, f32) {
-    if style.position != PositionKind::Relative {
-        return (0.0, 0.0);
-    }
-    let [top, right, bottom, left] = style.inset();
-    let (left, right) = (
-        left.resolve(Some(cb_inline)),
-        right.resolve(Some(cb_inline)),
-    );
-    let (top, bottom) = (top.resolve(cb_block), bottom.resolve(cb_block));
-    let x = match style.direction {
-        Direction::Ltr => left.or(right.map(|value| -value)),
-        Direction::Rtl => right.map(|value| -value).or(left),
-    }
-    .unwrap_or(0.0);
-    let y = top.or(bottom.map(|value| -value)).unwrap_or(0.0);
-    (x, y)
-}
 #[derive(Clone, Copy, PartialEq)]
 enum PhysSide {
     Top,
@@ -6256,7 +6237,7 @@ fn route_oof(ctx: &mut LayoutCtx<'_>, items: &[Item], grid: &OofGridContext<'_>)
         let margin = child_style
             .margin
             .map(|v| v.resolve(basis).filter(|n| n.is_finite()).unwrap_or(0.0));
-        let lm = pe(margin).to_logical(grid.mode, grid.direction);
+        let lm = physical_edges(margin).to_logical(grid.mode, grid.direction);
         let child_w = child_i.unwrap_or(0.0);
         let child_h = child_b.unwrap_or(0.0);
         let margin_i = lm.inline_start + lm.inline_end;
@@ -6538,10 +6519,7 @@ fn oof_axis_size(
     } else {
         pb.block_start + pb.block_end
     };
-    Some(match s.box_sizing {
-        BoxSizing::BorderBox => value.max(inset),
-        BoxSizing::ContentBox => value + inset,
-    })
+    Some(border_box_size(value, inset, s.box_sizing))
 }
 fn subgrid_slice(v: &[f32], start: usize, span: usize, gutter: f32) -> SubgridTracks {
     let end = start.saturating_add(span).min(v.len());
@@ -6916,7 +6894,7 @@ fn place_fragment(ctx: &mut LayoutCtx<'_>, placement: FragmentPlacement) {
     ctx.fragments.set_margin(id, margin.to_physical(mode, dir));
     let border_local = rect(0.0, 0.0, target.width, target.height);
     ctx.fragments
-        .set_ink_overflow(id, union(border_local, old_ink));
+        .set_ink_overflow(id, union_rect(border_local, old_ink));
     ctx.fragments.set_scroll_overflow(
         id,
         PhysicalSize {
@@ -6995,10 +6973,7 @@ pub(crate) fn content_size(s: &BoxStyle, v: f32, inset: f32) -> f32 {
     }
 }
 pub(crate) fn border_size(s: &BoxStyle, v: f32, inset: f32) -> f32 {
-    match s.box_sizing {
-        BoxSizing::BorderBox => v.max(inset),
-        BoxSizing::ContentBox => v + inset,
-    }
+    border_box_size(v, inset, s.box_sizing)
 }
 pub(crate) fn edges(s: &BoxStyle, basis: Option<f32>) -> (E4, E4, E4) {
     (
@@ -7024,8 +6999,8 @@ pub(crate) fn logical_margins(
 ) -> OptMargins {
     let values = v.map(|x| x.resolve(basis).filter(|n| n.is_finite()).unwrap_or(0.0));
     let flags = v.map(|x| if x.is_auto() { 1.0 } else { 0.0 });
-    let values = pe(values).to_logical(mode, dir);
-    let flags = pe(flags).to_logical(mode, dir);
+    let values = physical_edges(values).to_logical(mode, dir);
+    let flags = physical_edges(flags).to_logical(mode, dir);
     OptMargins {
         inline_start: (flags.inline_start == 0.0).then_some(values.inline_start),
         inline_end: (flags.inline_end == 0.0).then_some(values.inline_end),
@@ -7034,18 +7009,10 @@ pub(crate) fn logical_margins(
     }
 }
 pub(crate) fn logical(v: E4, mode: WritingMode, dir: Direction) -> LogicalEdges {
-    pe(v).to_logical(mode, dir)
+    physical_edges(v).to_logical(mode, dir)
 }
 pub(crate) fn add(a: E4, b: E4) -> E4 {
     std::array::from_fn(|i| a[i] + b[i])
-}
-fn pe([top, right, bottom, left]: E4) -> PhysicalEdges {
-    PhysicalEdges {
-        top,
-        right,
-        bottom,
-        left,
-    }
 }
 fn finite(v: f32) -> f32 {
     if v.is_finite() {
@@ -7064,26 +7031,6 @@ fn inline_from_block(v: f32, r: f32, m: WritingMode) -> f32 {
         v * r
     }
 }
-fn is_oof(s: &BoxStyle) -> bool {
-    matches!(s.position, PositionKind::Absolute | PositionKind::Fixed)
-}
-fn rect(x: f32, y: f32, width: f32, height: f32) -> PhysicalRect {
-    PhysicalRect {
-        x,
-        y,
-        width,
-        height,
-    }
-}
-fn union(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
-    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
-    let (r, bottom) = (
-        (a.x + a.width).max(b.x + b.width),
-        (a.y + a.height).max(b.y + b.height),
-    );
-    rect(x, y, (r - x).max(0.0), (bottom - y).max(0.0))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
