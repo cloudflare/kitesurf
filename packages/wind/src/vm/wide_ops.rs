@@ -106,7 +106,7 @@ pub(super) fn new_regexp_cold(
         }
         REGEXP_REPLACE_LIT => {
             set_reg(vm, base, dst + 2, rx);
-            Ok(super::cold_ops::dispatch_window(
+            Ok(super::ext::dispatch_window(
                 vm, host, base, dst, 2, false, instr_pc,
             ))
         }
@@ -115,7 +115,7 @@ pub(super) fn new_regexp_cold(
             let atom = vm.atoms.intern("test");
             let callee = vm.with_root(rx, |vm| super::get_property(vm, host, rx, atom))?;
             set_reg(vm, base, dst, callee);
-            Ok(super::cold_ops::dispatch_window(
+            Ok(super::ext::dispatch_window(
                 vm, host, base, dst, 1, false, instr_pc,
             ))
         }

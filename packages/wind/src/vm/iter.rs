@@ -59,6 +59,7 @@ pub(crate) use protocol::get_iterator;
 use protocol::returns_receiver;
 pub(crate) use protocol::{protocol_step, step_property};
 mod resume;
+mod seq;
 pub(crate) use resume::{
     ParkedSlot, abandon_generator, call_next, finish_generator, park_first_yield,
     resume_parked_fast, spill_parked, step_object_iter, yield_parked_running, yield_plain,

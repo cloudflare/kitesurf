@@ -394,8 +394,8 @@ pub(super) fn is_strict_frame(vm: &Vm) -> bool {
 
 #[optimize(size)]
 fn sync_global_write_if(vm: &mut Vm, target: Value, atom: Atom, value: Value) {
-    if super::cold_ops::is_global_object(vm, target) {
-        super::cold_ops::sync_global_write(vm, atom, value);
+    if super::ext::is_global_object(vm, target) {
+        super::ext::sync_global_write(vm, atom, value);
     }
 }
 

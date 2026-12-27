@@ -103,26 +103,6 @@ pub(crate) fn await_value(
     })
 }
 
-/// Executes one extended opcode from its pre-decoded header and payload words. Returns the
-/// distance to the next instruction, or one of the two numbers above.
-#[cold]
-#[inline(never)]
-#[optimize(size)]
-pub(crate) fn exec_ext(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    instr_pc: u32,
-    header: u32,
-    payload: u32,
-) -> i32 {
-    let mut pc = instr_pc + 2;
-    match step_ext(vm, host, instr_pc, &mut pc, header, payload) {
-        ExtOutcome::Continue => pc.wrapping_sub(instr_pc) as i32,
-        ExtOutcome::Pushed | ExtOutcome::Caught => MOVED,
-        ExtOutcome::Unhandled => UNHANDLED,
-    }
-}
-
 #[optimize(size)]
 pub(crate) fn set_proto(vm: &mut Vm, target: Value, proto: Value) -> Result<bool, JsError> {
     let Some(id) = target.as_object() else {

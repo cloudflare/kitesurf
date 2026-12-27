@@ -25,9 +25,9 @@ pub(crate) use call_cold::context_new_target;
 pub(crate) use call_cold::mark_new_target_prototype_read;
 pub(crate) use instance_of::constructor_prototype;
 pub(crate) use call_cold::{is_private_atom, value_is_constructor};
-pub(crate) mod cold_ops;
-pub(crate) use cold_ops::define_on_window;
-pub(crate) use cold_ops::sync_global_definition;
+pub(crate) mod ext;
+pub(crate) use ext::define_on_window;
+pub(crate) use ext::sync_global_definition;
 mod code;
 mod code_store;
 pub use code_store::SharedCodeStore;
@@ -65,7 +65,6 @@ pub(crate) use iter::{
     object_with, regexp_iter_self_intact, sets_are_intact, string_is_intact,
 };
 pub(crate) mod lazy;
-mod loop_ops;
 mod bigint_fast;
 pub(crate) mod ops;
 pub(crate) mod plain_object;

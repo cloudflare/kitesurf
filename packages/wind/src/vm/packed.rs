@@ -9,7 +9,7 @@ use crate::compiler::bytecode::{BinaryConstOp, Opcode};
 use crate::host::HostHooks;
 use crate::value::{StringId, TAG_SPECIAL, Value};
 
-use super::{CallOutcome, OpResult, Vm, arguments, cold_ops, dispatch_cold, ic, ops};
+use super::{CallOutcome, OpResult, Vm, arguments, dispatch_cold, ext, ic, ops};
 
 /// An `OpResult` in eight bytes. No value has either of the two numbers below, because the bits
 /// under this tag only tell `undefined`, `null`, booleans and `EMPTY` apart.
@@ -95,8 +95,8 @@ packed! {
     set_prop_ic(word: u32, target: Value, value: Value, pc: u32) in ic;
     get_elem_slow(object: Value, key: Value, key_slot: Option<usize>, pc: u32) in ic;
     set_elem_slow(target: Value, key: Value, value: Value, pc: u32) in ic;
-    read_global(word: u32, pc: u32) in cold_ops;
-    write_global(reg: u8, name: u16, pc: u32) in cold_ops;
+    read_global(word: u32, pc: u32) in ext;
+    write_global(reg: u8, name: u16, pc: u32) in ext;
     keep(kept: u8, pc: u32) in arguments;
 }
 

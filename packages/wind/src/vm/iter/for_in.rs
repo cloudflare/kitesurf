@@ -542,7 +542,7 @@ fn write_fast_list(
     pin.set_reg(d + 3, Value::from_i32(list_elems.raw() as i32));
 }
 
-/// Steps an unchanged dynamic-shape `for-in` loop in `loop_ops::run`, returning the word
+/// Steps an unchanged dynamic-shape `for-in` loop in `ext::fast_step`, returning the word
 /// offset from `ipc` (2 to continue, `2 + delta` on exit) or `None` to fall back.
 pub(crate) fn for_in_next_fast(
     vm: &mut Vm,

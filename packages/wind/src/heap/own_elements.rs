@@ -681,7 +681,7 @@ impl super::Heap {
         }
     }
 
-    /// Allocates a single-value `InlineValue` array out of line to keep `loop_ops::run` small.
+    /// Allocates a single-value `InlineValue` array out of line to keep `ext::fast_step` small.
     /// Caller must ensure `value` is not `Value::EMPTY` (not an array hole).
     #[cfg(not(feature = "gc_zeal"))]
     #[inline(never)]

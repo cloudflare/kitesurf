@@ -2,7 +2,10 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Cold extended opcodes executed behind `Opcode::Ext` (two-word encoding).
+//! Extended opcodes executed behind `Opcode::Ext` (two-word encoding), tier two of the
+//! dispatch: the interpreter loop takes `CheckTdz`, `IterStep` and `Yield` itself, `fast_step`
+//! runs the rest of what finishes inside the running frame, and the cold family helpers below
+//! run everything that allocates a root scope, calls the host or throws.
 
 use crate::atom::Atom;
 use crate::builtins::bigint_ops;
@@ -15,6 +18,7 @@ use crate::shape::PropertyFlags;
 use crate::value::{ChunkId, Value};
 
 use super::dispatch::bool_value;
+use super::dispatch_cold::Pin;
 use super::{
     decode_extop, exception, iter, known_error, ops, property, property_cold, sign_extend_24,
     upvalue, ExtOutcome, OpResult, Vm,
@@ -28,8 +32,8 @@ mod globals;
 mod iteration;
 pub(super) use globals::{read_global, write_global};
 use iteration::{iterator_op, unpack_array_op, yield_op};
+mod fast;
 mod helpers;
-pub(crate) use helpers::exec_ext;
 pub(super) use helpers::{await_value, holder_array_values, set_proto, template_object};
 
 #[path = "direct_eval.rs"]
@@ -172,29 +176,66 @@ fn top_frame_or_unhandled(vm: &Vm) -> Step<crate::vm::frame::CallFrame> {
         .ok_or(Flow::Outcome(ExtOutcome::Unhandled))
 }
 
-/// What `exec_ext` returns when the frames have changed, and when the loop has to end. No jump is
+/// What `exec` returns when the frames have changed, and when the loop has to end. No jump is
 /// as long as either.
 pub(super) const MOVED: i32 = i32::MIN;
 pub(super) const UNHANDLED: i32 = i32::MAX;
 
-#[inline(always)]
-fn step_ext(
+/// Runs one extended instruction the interpreter loop did not take itself. Returns the distance
+/// to the next instruction, or `MOVED`/`UNHANDLED`. `pin` is passed by value so nothing here
+/// leaves a register address in memory.
+#[inline(never)]
+pub(crate) fn exec(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
+    pin: Pin,
     instr_pc: u32,
-    pc: &mut u32,
     header: u32,
     payload: u32,
-) -> ExtOutcome {
+) -> i32 {
     let op_byte = (header >> 8) as u8;
     let args = ExtArgs {
         arg0: (header >> 16) as u16,
         payload,
     };
     let base = vm.top_reg_base();
-    // Loops and generators run these once per value, and often do less than what follows. All
-    // they call keeps its own values alive.
-    if op_byte == ExtOp::Yield as u8 {
+    let Some(op) = decode_extop(op_byte) else {
+        let error = crate::error::error(ErrorKind::InternalError, "unknown ext opcode");
+        return distance(instr_pc + 2, instr_pc, error_outcome(vm, instr_pc, error));
+    };
+    let mut pc = instr_pc + 2;
+    if let Some(step) = fast::fast_step(vm, pin, op, args, header, instr_pc, base) {
+        return step;
+    }
+    let outcome = cold_step(vm, host, op, args, instr_pc, &mut pc, base);
+    distance(pc, instr_pc, outcome)
+}
+
+#[optimize(size)]
+fn distance(pc: u32, instr_pc: u32, outcome: ExtOutcome) -> i32 {
+    match outcome {
+        ExtOutcome::Continue => pc.wrapping_sub(instr_pc) as i32,
+        ExtOutcome::Pushed | ExtOutcome::Caught => MOVED,
+        ExtOutcome::Unhandled => UNHANDLED,
+    }
+}
+
+/// Everything `fast_step` leaves to the family helpers, with the roots and the stored `pc` that
+/// they need. Loops and generators run `Yield` and `IterStep` once per value, so they stay out
+/// of the family frames.
+#[cold]
+#[inline(never)]
+#[optimize(size)]
+fn cold_step(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    op: ExtOp,
+    args: ExtArgs,
+    instr_pc: u32,
+    pc: &mut u32,
+    base: usize,
+) -> ExtOutcome {
+    if op == ExtOp::Yield {
         let source = base + usize::from(args.b0());
         if let Some(outcome) = iter::yield_plain(vm, source, args.arg0, instr_pc) {
             return outcome;
@@ -202,7 +243,7 @@ fn step_ext(
         super::call::store_pc(vm, *pc);
         return yield_op(vm, host, ExtOp::Yield, args, instr_pc, base);
     }
-    if op_byte == ExtOp::Await as u8 && iter::is_async_fn_frame(vm) {
+    if op == ExtOp::Await && iter::is_async_fn_frame(vm) {
         super::call::store_pc(vm, *pc);
         return iter::await_in_async_fn(
             vm,
@@ -215,33 +256,26 @@ fn step_ext(
         );
     }
     super::call::store_pc(vm, *pc);
-    if op_byte == ExtOp::IterStep as u8 {
+    if op == ExtOp::IterStep {
         return iterator_op(vm, host, ExtOp::IterStep, args, instr_pc, pc, base);
     }
-    if op_byte == ExtOp::AsyncIterStep as u8 {
-        return iter::async_iter_step_op(vm, host, args.arg0, payload, instr_pc);
+    if op == ExtOp::AsyncIterStep {
+        return iter::async_iter_step_op(vm, host, args.arg0, args.payload, instr_pc);
     }
     // With a payload it makes the error itself, and the register only holds what that is about.
-    if op_byte == ExtOp::Throw as u8
-        && payload == 0
+    if op == ExtOp::Throw
+        && args.payload == 0
         && exception::throw_to_own_catch(vm, instr_pc, read_reg(vm, base, args.reg0()))
     {
         return ExtOutcome::Caught;
     }
-    let Some(op) = decode_extop(op_byte) else {
-        return error_outcome(
-            vm,
-            instr_pc,
-            crate::error::error(ErrorKind::InternalError, "unknown ext opcode"),
-        );
-    };
     let base_roots = vm.enter_roots();
     let outcome = run_ext_step(vm, host, op, args, instr_pc, pc, base);
     vm.exit_roots(base_roots);
     outcome
 }
 
-/// Stays out of `exec_ext`, which would otherwise set up this large frame even for the few
+/// Stays out of `exec`, which would otherwise set up this large frame even for the few
 /// instructions that it handles itself.
 #[inline(never)]
 #[optimize(size)]

@@ -531,16 +531,16 @@ pub enum ExtOp {
 /// Producing an item jumps one word further, skipping the redundant done check in `for-of`.
 pub(crate) const ITER_STEP_SKIP_DONE: u32 = 1 << 24;
 /// High byte of `ExtOp::RestParams` when the function only reads `rest.length`.
-/// `loop_ops::run` writes `argc - leading` without reserving extra slots.
+/// `ext::fast_step` writes `argc - leading` without reserving extra slots.
 pub(crate) const REST_LENGTH_ONLY: u8 = 0xFF;
 /// High byte of `ExtOp::NewRegExp` for `x.replace(/lit/flags, y)`.
-/// `loop_ops::run` writes the result without allocating a `RegExp`.
+/// `ext::fast_step` writes the result without allocating a `RegExp`.
 pub(crate) const REGEXP_REPLACE_LIT: u8 = 1;
 /// High byte of `ExtOp::NewRegExp` for `/lit/flags.test(inert)`.
-/// `loop_ops::run` writes the result without allocating a `RegExp`.
+/// `ext::fast_step` writes the result without allocating a `RegExp`.
 pub(crate) const REGEXP_TEST_LIT: u8 = 2;
 /// High byte of `ExtOp::RestParams` to materialize a kept rest array on demand.
-/// `loop_ops::run` skips it once the destination register holds an object.
+/// `ext::fast_step` skips it once the destination register holds an object.
 pub(crate) const REST_MATERIALIZE: u8 = 0xFE;
 /// `b2` mode of `CallSpread`/`ConstructSpread` for trailing kept rest arguments.
 /// `b0..b0+b1` hold unboxed prefix args, `arg0>>8` is `obj_reg`, `b3` is `leading`.

@@ -20,7 +20,7 @@ use crate::vm::Vm;
 use crate::vm::call::closure_payload;
 use crate::vm::dispatch_cold::Pin;
 
-/// Runs `ExtOp::NewClosure` in the interpreter loop without going through `exec_ext`.
+/// Runs `ExtOp::NewClosure` in the interpreter loop without going through `ext::exec`.
 /// Returns `false` when the closure carries a dynamic scope or its chunk is not resident.
 #[inline(always)]
 pub(in crate::vm) fn new_closure_in_loop(

@@ -20,7 +20,6 @@ use crate::vm::{
 
 mod object;
 mod parked;
-pub(super) mod typed_array;
 use object::save_values;
 pub(super) use object::copy_values;
 pub(crate) use object::step_object_iter;

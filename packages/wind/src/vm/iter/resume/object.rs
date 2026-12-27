@@ -6,7 +6,7 @@ use super::super::builtin;
 use super::*;
 use super::parked;
 use super::parked::loop_consumer;
-use super::typed_array;
+use super::super::seq;
 use crate::builtins::collections;
 use crate::builtins::collections::weak;
 
@@ -82,7 +82,7 @@ fn step_array_iter_obj(
         ObjectKind::Array => {
             step_dense_array_iterator(vm, id, target_id, iter, val_slot, base_delta, payload)
         }
-        ObjectKind::TypedArray => typed_array::step(vm, base, iter, id, arg0 as u8, payload),
+        ObjectKind::TypedArray => seq::typed_array_step(vm, base, iter, id, arg0 as u8, payload),
         _ => -1,
     }
 }

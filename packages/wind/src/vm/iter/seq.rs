@@ -2,13 +2,104 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! In-loop `ArrayIterator` step for dense local fixed-length `TypedArray`s.
-//! Falls back to `exec_ext` on detach, resize, external buffers, or bad iterator state.
+//! Canonical dense sequence: one bounds-checked view over packed elements and dense
+//! `TypedArray` bytes, so iterating, unpacking and spreading share one element reader.
 
 use crate::error::JsError;
-use crate::heap::{ElementsKind, ObjHeader, ObjectKind};
+use crate::heap::{DenseView, ElementsKind, ObjHeader, ObjectKind};
 use crate::value::{ObjectId, ShapeId, Value};
 use crate::vm::{Vm, sign_extend_24};
+
+/// A dense sequence of values: packed array elements or a local fixed-length value
+/// `TypedArray`'s bytes. Holes and out-of-range slots read as `None`.
+#[derive(Clone, Copy)]
+pub(in crate::vm::iter) enum DenseSeq<'a> {
+    Dense(DenseView<'a>),
+    Typed { bytes: &'a [u8], kind: u8 },
+}
+
+impl<'a> DenseSeq<'a> {
+    /// The dense sequence of an elements buffer. Sparse storage has none, and missing storage
+    /// is an empty sequence.
+    #[inline(always)]
+    pub(in crate::vm::iter) fn of_elements(elements: Option<&'a ElementsKind>) -> Option<Self> {
+        match elements {
+            Some(ElementsKind::Sparse(_)) => None,
+            Some(kind) => kind.as_dense().map(Self::Dense),
+            None => Some(Self::Dense(DenseView::Empty)),
+        }
+    }
+
+    /// The dense bytes of a local fixed-length value `TypedArray`. Detached, resized,
+    /// external, subarray, and BigInt views have none.
+    #[inline(always)]
+    pub(in crate::vm::iter) fn of_typed_array(vm: &'a Vm, header: &ObjHeader) -> Option<Self> {
+        let fast = (header.payload >> 32) as u32;
+        let kind = (fast & 0xF) as u8;
+        if fast == 0 || kind > crate::realm::TYPED_FLOAT64 {
+            return None;
+        }
+        let bytes = vm.heap.array_buffers.bytes_raw(fast >> 4)?;
+        Some(Self::Typed { bytes, kind })
+    }
+
+    /// Reads one slot. A hole is `None`, like a slot past the end.
+    #[inline(always)]
+    pub(in crate::vm::iter) fn get(self, index: usize) -> Option<Value> {
+        match self {
+            Self::Dense(DenseView::Empty) => None,
+            Self::Dense(DenseView::I32(data)) => data.get(index).map(|&v| Value::from_i32(v)),
+            Self::Dense(DenseView::F64(data)) => data.get(index).map(|&v| Value::from_f64(v)),
+            Self::Dense(DenseView::Values(data)) => {
+                data.get(index).copied().filter(|value| !value.is_empty())
+            }
+            Self::Typed { bytes, kind } => read_dense_typed_elem(bytes, kind, index),
+        }
+    }
+
+    /// Whether any of the first `upto` slots is a hole. Only boxed storage has holes.
+    #[inline(always)]
+    pub(in crate::vm::iter) fn has_hole(self, upto: usize) -> bool {
+        match self {
+            Self::Dense(DenseView::Values(data)) => data[..upto.min(data.len())]
+                .iter()
+                .any(|value| value.is_empty()),
+            _ => false,
+        }
+    }
+
+    /// Whether one slot is a hole, which needs the prototype lookup that `get` does not do.
+    #[inline(always)]
+    pub(in crate::vm::iter) fn is_hole(self, index: usize) -> bool {
+        match self {
+            Self::Dense(DenseView::Values(data)) => {
+                data.get(index).is_some_and(|value| value.is_empty())
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Bounds-checked position in a `DenseSeq`.
+#[derive(Clone, Copy)]
+pub(in crate::vm::iter) struct SeqCursor {
+    index: usize,
+}
+
+impl SeqCursor {
+    #[inline(always)]
+    pub(in crate::vm::iter) fn new() -> Self {
+        Self { index: 0 }
+    }
+
+    /// Reads the value at the cursor and moves past it.
+    #[inline(always)]
+    pub(in crate::vm::iter) fn take(&mut self, seq: DenseSeq<'_>) -> Option<Value> {
+        let value = seq.get(self.index)?;
+        self.index += 1;
+        Some(value)
+    }
+}
 
 #[inline(always)]
 pub(in crate::vm::iter) fn read_dense_typed_elem(
@@ -60,7 +151,7 @@ pub(in crate::vm::iter) fn read_dense_typed_elem(
 /// Steps an untouched value `ArrayIterator` over a dense local fixed-length `TypedArray`.
 /// Detached, resized, external, BigInt, or non-value iterators return `-1`.
 #[inline(never)]
-pub(super) fn step(
+pub(in crate::vm::iter) fn typed_array_step(
     vm: &mut Vm,
     base: usize,
     iter: usize,
@@ -231,7 +322,7 @@ pub(in crate::vm::iter) fn clone_plain_typed(
 ) -> Result<Option<Value>, JsError> {
     let plain = header.shape == ShapeId::EMPTY
         && vm.intrinsics.typed_array_protos.contains(&header.proto)
-        && super::super::builtin::typed_array_is_intact(vm);
+        && super::builtin::typed_array_is_intact(vm);
     let fast = (header.payload >> 32) as u32;
     if !plain || fast == 0 {
         return Ok(None);
@@ -248,12 +339,12 @@ pub(in crate::vm::iter) fn clone_plain_typed(
     if len >= 16_384 {
         return Ok(None);
     }
-    super::super::charge_dense_spread(vm, len)?;
+    super::charge_dense_spread(vm, len)?;
     let Some(bytes) = vm.heap.array_buffers.bytes_raw(fast >> 4) else {
         return Ok(None);
     };
     let elem_kind = dense_typed_elements(bytes, kind, len);
-    Ok(Some(super::super::new_array(vm, elem_kind)))
+    Ok(Some(super::new_array(vm, elem_kind)))
 }
 
 fn try_flatten_dense_typed(vm: &mut Vm, fast: u32, out: &mut Vec<Value>) -> Result<bool, JsError> {
@@ -262,8 +353,8 @@ fn try_flatten_dense_typed(vm: &mut Vm, fast: u32, out: &mut Vec<Value>) -> Resu
         return Ok(false);
     };
     let len = bytes.len() / typed_elem_size(kind);
-    super::super::iter_gen::reserve_spread(out, len)?;
-    super::super::charge_dense_spread(vm, len)?;
+    super::iter_gen::reserve_spread(out, len)?;
+    super::charge_dense_spread(vm, len)?;
     let Some(bytes) = vm.heap.array_buffers.bytes_raw(fast >> 4) else {
         return Ok(false);
     };
@@ -285,7 +376,7 @@ pub(in crate::vm::iter) fn flatten_plain_typed(
     let header = vm.heap.header(id);
     let plain = header.shape == ShapeId::EMPTY
         && vm.intrinsics.typed_array_protos.contains(&header.proto)
-        && super::super::builtin::typed_array_is_intact(vm);
+        && super::builtin::typed_array_is_intact(vm);
     let fast = (header.payload >> 32) as u32;
     if plain
         && fast != 0
@@ -294,14 +385,14 @@ pub(in crate::vm::iter) fn flatten_plain_typed(
     {
         return Ok(true);
     }
-    let Some(len) = super::super::iter_gen::plain_typed_len(vm, id) else {
+    let Some(len) = super::iter_gen::plain_typed_len(vm, id) else {
         return Ok(false);
     };
-    super::super::iter_gen::reserve_spread(out, len as usize)?;
-    super::super::charge_dense_spread(vm, len as usize)?;
+    super::iter_gen::reserve_spread(out, len as usize)?;
+    super::charge_dense_spread(vm, len as usize)?;
     for i in 0..len {
         let item = crate::vm::typed_array_get(vm, id, i).unwrap_or(Value::UNDEFINED);
-        super::super::iter_gen::push_rooted(vm, out, item);
+        super::iter_gen::push_rooted(vm, out, item);
     }
     Ok(true)
 }

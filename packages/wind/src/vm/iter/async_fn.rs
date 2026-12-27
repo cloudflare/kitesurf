@@ -17,7 +17,7 @@ use crate::heap::Reaction;
 use crate::vm::call::{
     pop_frame_for_unwind, pop_top_frame_fast, push_generator_end, push_invoke_frame, push_suspended,
 };
-use crate::vm::cold_ops::error_outcome;
+use crate::vm::ext::error_outcome;
 use crate::vm::exception::raise_throw;
 use crate::vm::frame::{FRAME_IS_ASYNC, FRAME_IS_INVOKE, PendingCompletion};
 use crate::vm::{NativeCallGuard, VmRunGuard, caught_value};

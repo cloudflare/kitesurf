@@ -11,7 +11,7 @@ use crate::value::{ObjectId, Value};
 
 use super::call::enter_field_init;
 use super::call_cold::{fail, rooted_construct};
-use super::cold_ops::error_outcome;
+use super::ext::error_outcome;
 use super::frame::{FRAME_HAS_COLD, FRAME_IS_CONSTRUCT};
 use super::{ExtOutcome, Vm, property, upvalue};
 
