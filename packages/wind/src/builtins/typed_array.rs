@@ -8,6 +8,7 @@ pub mod view;
 
 mod buffer;
 mod bytes;
+mod cold_prelude;
 mod construct;
 mod external;
 mod methods;
@@ -433,9 +434,6 @@ external_guards! {
     ta_find_index_x, ta_find_index, "findIndex";
     ta_find_last_x, ta_find_last, "findLast";
     ta_find_last_index_x, ta_find_last_index, "findLastIndex";
-    ta_reversed_x, ta_reversed, "toReversed";
-    ta_to_sorted_x, ta_to_sorted, "toSorted";
-    ta_with_x, ta_with, "with";
     ta_keys_x, ta_keys, "keys";
     ta_values_x, ta_values, "values";
     ta_entries_x, ta_entries, "entries";
@@ -538,6 +536,7 @@ pub fn install_typed_array_builtins(vm: &mut Vm, intrinsics: &mut Intrinsics) {
         MethodImpl::Direct(ta_to_string_tag),
     );
     install_methods(vm, &mut host, ta_value, TA_METHODS);
+    cold_prelude::install(vm, &mut host, ta_value);
     let values_atom = vm.atoms.intern("values");
     if let Ok(values_fn) = get_property(vm, &mut host, ta_value, values_atom) {
         intrinsics.typed_array_values = values_fn.as_object();

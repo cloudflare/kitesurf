@@ -332,7 +332,7 @@ fn splice_generic(
 }
 
 #[optimize(size)]
-fn require_comparator(vm: &Vm, comparator: Value) -> R<()> {
+pub(super) fn require_comparator(vm: &Vm, comparator: Value) -> R<()> {
     if comparator.is_undefined() || is_callable(vm, comparator) {
         return Ok(());
     }
@@ -598,30 +598,6 @@ pub(super) fn includes(
 }
 
 #[optimize(size)]
-pub(super) fn reversed(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    _args: &[Value],
-) -> R<Value> {
-    let this = to_object(vm, host, this)?;
-    with_roots(vm, |vm| {
-        vm.root_temp(this);
-        let len = length_of(vm, host, this)?;
-        if len > MAX_ARRAY_MATERIALIZE_LEN {
-            return Err(err(ErrorKind::RangeError, "Invalid array length"));
-        }
-        let mut values: Vec<Value> = Vec::with_capacity(len.min(4096) as usize);
-        for offset in 0..len {
-            let value = get_at(vm, host, this, len - 1 - offset)?;
-            vm.root_temp(value);
-            values.push(value);
-        }
-        make_array_owned(vm, values)
-    })
-}
-
-#[optimize(size)]
 pub(super) fn sorted(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -641,78 +617,6 @@ pub(super) fn sorted(
         let (mut values, undefined_count) = collect_sortable(vm, host, this, len, false)?;
         sort_defined_values(vm, host, &mut values, comparator)?;
         values.resize(values.len() + undefined_count as usize, Value::UNDEFINED);
-        make_array_owned(vm, values)
-    })
-}
-
-#[optimize(size)]
-pub(super) fn spliced(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
-    let this = to_object(vm, host, this)?;
-    with_roots(vm, |vm| {
-        vm.root_temp(this);
-        root_args(vm, args);
-        let len = length_of(vm, host, this)?;
-        let (start, delete_count, items) = splice_plan(vm, host, args, len)?;
-        let new_len_u64 = spliced_length(len, delete_count, items.len() as u64)?;
-        if new_len_u64 > MAX_ARRAY_MATERIALIZE_LEN {
-            return Err(err(ErrorKind::RangeError, "Invalid array length"));
-        }
-        let new_len = new_len_u64 as u32;
-        let mut values: Vec<Value> = Vec::with_capacity(new_len.min(4096) as usize);
-        for index in 0..start {
-            let value = get_at(vm, host, this, index)?;
-            vm.root_temp(value);
-            values.push(value);
-        }
-        for &item in items {
-            vm.root_temp(item);
-            values.push(item);
-        }
-        let tail_start = start + delete_count;
-        for index in tail_start..len {
-            let value = get_at(vm, host, this, index)?;
-            vm.root_temp(value);
-            values.push(value);
-        }
-        make_array_owned(vm, values)
-    })
-}
-
-#[optimize(size)]
-pub(super) fn with_index(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
-    let this = to_object(vm, host, this)?;
-    with_roots(vm, |vm| {
-        vm.root_temp(this);
-        let len = length_of(vm, host, this)?;
-        let relative = relative_index(vm, host, arg(args, 0), len)?;
-        if relative < 0 || relative >= len as i64 {
-            return Err(err(ErrorKind::RangeError, "invalid array index"));
-        }
-        if len > MAX_ARRAY_MATERIALIZE_LEN {
-            return Err(err(ErrorKind::RangeError, "Invalid array length"));
-        }
-        let value = arg(args, 1);
-        vm.root_temp(value);
-        let mut values: Vec<Value> = Vec::with_capacity(len.min(4096) as usize);
-        for index in 0..len {
-            let element = if index == relative as u64 {
-                value
-            } else {
-                get_at(vm, host, this, index)?
-            };
-            vm.root_temp(element);
-            values.push(element);
-        }
         make_array_owned(vm, values)
     })
 }

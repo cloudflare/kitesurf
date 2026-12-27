@@ -20,7 +20,9 @@ mod tables;
 use std::rc::Rc;
 
 use crate::atom::Atom;
-use crate::builtins::meta::{MethodImpl, MethodSpec, define_method_native, install_methods, set_flags};
+use crate::builtins::meta::{
+    MethodImpl, MethodSpec, define_method_native, install_magic_getters, install_methods, set_flags,
+};
 use crate::builtins::object::{add_accessor, add_method, define_data, own_entry};
 use crate::builtins::symbol::SYMBOL_TO_STRING_TAG;
 #[rustfmt::skip] use crate::builtins::{FALSE, R, TRUE, arg, err, fresh_object, make_array_owned, sval, to_bool, to_num, to_text, with_roots};
@@ -368,9 +370,8 @@ impl ResolvedOptions {
 }
 #[rustfmt::skip] pub(super) fn option_get(vm: &mut Vm, host: Host<'_>, options: Option<Value>, name: &str) -> R<Value> { let Some(options) = options else { return Ok(Value::UNDEFINED) }; get_prop(vm, host, options, name) }
 #[rustfmt::skip] pub(super) fn get_option_string(vm: &mut Vm, host: Host<'_>, options: Option<Value>, name: &str) -> R<Option<String>> { let value = option_get(vm, host, options, name)?; if value.is_undefined() { Ok(None) } else { to_text(vm, host, value).map(Some) } }
-#[rustfmt::skip] pub(super) fn get_option_enum(vm: &mut Vm, host: Host<'_>, options: Option<Value>, name: &str, allowed: &[&str]) -> R<Option<String>> {
-    let Some(value) = get_option_string(vm, host, options, name)? else { return Ok(None) };
-    if allowed.contains(&value.as_str()) { Ok(Some(value)) } else { Err(err(ErrorKind::RangeError, "value is out of range for the given option")) }
+#[rustfmt::skip] pub(super) fn get_option_enum(vm: &mut Vm, host: Host<'_>, options: Option<Value>, name: &str, allowed: &[&'static str]) -> R<Option<String>> {
+    Ok(formatter::choice(vm, host, options, name, allowed)?.map(str::to_owned))
 }
 #[rustfmt::skip] pub(super) fn get_option_bool(vm: &mut Vm, host: Host<'_>, options: Option<Value>, name: &str) -> R<Option<bool>> { let value = option_get(vm, host, options, name)?; if value.is_undefined() { Ok(None) } else { Ok(Some(to_bool(vm, value))) } }
 #[rustfmt::skip] pub(super) fn get_option_number(vm: &mut Vm, host: Host<'_>, options: Option<Value>, name: &str, min: f64, max: f64) -> R<Option<f64>> {
@@ -881,6 +882,24 @@ keyword_getter!(locale_first_day_prop, "fw");
 #[rustfmt::skip] fn clone_locale_with(vm: &mut Vm, host: Host<'_>, loc: LocaleId) -> R<Value> {
     let proto = default_proto(vm, host, "Locale")?; alloc_intl_instance(vm, proto, BRAND_LOCALE, &loc.to_string())
 }
+#[rustfmt::skip]
+fn locale_field_getter(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value], magic: u16) -> R<Value> {
+    match magic {
+        0 => locale_base_name(vm, host, this, &[]),
+        1 => locale_lang_prop(vm, host, this, &[]),
+        2 => locale_script_prop(vm, host, this, &[]),
+        3 => locale_region_prop(vm, host, this, &[]),
+        4 => locale_variants_prop(vm, host, this, &[]),
+        5 => locale_calendar_prop(vm, host, this, &[]),
+        6 => locale_collation_prop(vm, host, this, &[]),
+        7 => locale_hour_cycle_prop(vm, host, this, &[]),
+        8 => locale_case_first_prop(vm, host, this, &[]),
+        9 => locale_numeric_prop(vm, host, this, &[]),
+        10 => locale_numbering_system_prop(vm, host, this, &[]),
+        11 => locale_first_day_prop(vm, host, this, &[]),
+        _ => Ok(Value::UNDEFINED),
+    }
+}
 #[rustfmt::skip] fn locale_maximize(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let loc = locale_parsed(vm, host, this)?; clone_locale_with(vm, host, misc::maximize_id(loc))
 }
@@ -1057,18 +1076,11 @@ const OPTION_KEYS: &[&str] = &[
         MethodSpec::named("getTimeZones", locale_get_time_zones, 0),
         MethodSpec::named("getWeekInfo", locale_get_week_info, 0),
     ]);
-    add_accessor(vm, proto_value, "baseName", Some(locale_base_name), None);
-    add_accessor(vm, proto_value, "language", Some(locale_lang_prop), None);
-    add_accessor(vm, proto_value, "script", Some(locale_script_prop), None);
-    add_accessor(vm, proto_value, "region", Some(locale_region_prop), None);
-    add_accessor(vm, proto_value, "variants", Some(locale_variants_prop), None);
-    add_accessor(vm, proto_value, "calendar", Some(locale_calendar_prop), None);
-    add_accessor(vm, proto_value, "collation", Some(locale_collation_prop), None);
-    add_accessor(vm, proto_value, "hourCycle", Some(locale_hour_cycle_prop), None);
-    add_accessor(vm, proto_value, "caseFirst", Some(locale_case_first_prop), None);
-    add_accessor(vm, proto_value, "numeric", Some(locale_numeric_prop), None);
-    add_accessor(vm, proto_value, "numberingSystem", Some(locale_numbering_system_prop), None);
-    add_accessor(vm, proto_value, "firstDayOfWeek", Some(locale_first_day_prop), None);
+    let _ = install_magic_getters(vm, locale_proto, locale_field_getter, &[
+        ("baseName", 0), ("language", 1), ("script", 2), ("region", 3), ("variants", 4),
+        ("calendar", 5), ("collation", 6), ("hourCycle", 7), ("caseFirst", 8), ("numeric", 9),
+        ("numberingSystem", 10), ("firstDayOfWeek", 11),
+    ]);
     define_to_string_tag(vm, locale_proto, "Intl.Locale");
     number_format::install(vm, intl); date_time_format::install(vm, intl); misc::install(vm, intl);
     for (name, hidden) in [

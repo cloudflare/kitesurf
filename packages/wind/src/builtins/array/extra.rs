@@ -9,6 +9,7 @@ use super::ops;
 use super::*;
 
 const ARRAY_PROTO_EXTRA_METHODS: &[MethodSpec] = &[
+    MethodSpec::named("toSorted", ops::sorted, 1),
     MethodSpec::direct("at", ops::at),
     MethodSpec::direct("indexOf", ops::index_of),
     MethodSpec::direct("lastIndexOf", ops::rindex),
@@ -31,10 +32,6 @@ const ARRAY_PROTO_EXTRA_METHODS: &[MethodSpec] = &[
     MethodSpec::direct("join", array_join),
     MethodSpec::direct("toString", array_to_string),
     MethodSpec::direct("toLocaleString", array_to_locale_string),
-    MethodSpec::direct("toReversed", ops::reversed),
-    MethodSpec::direct("toSorted", ops::sorted),
-    MethodSpec::direct("toSpliced", ops::spliced),
-    MethodSpec::direct("with", ops::with_index),
     MethodSpec::direct("keys", ops::keys),
     MethodSpec::direct("entries", ops::entries),
     MethodSpec::direct("values", ops::values),
