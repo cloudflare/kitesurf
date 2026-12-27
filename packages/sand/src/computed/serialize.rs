@@ -83,26 +83,6 @@ impl StylePool {
             "direction" => style.direction.as_str().to_owned(),
             "width" => fmt_lpa(self, style.width),
             "height" => fmt_lpa(self, style.height),
-            "margin-top" => fmt_lpa(self, style.margin[0]),
-            "margin-right" => fmt_lpa(self, style.margin[1]),
-            "margin-bottom" => fmt_lpa(self, style.margin[2]),
-            "margin-left" => fmt_lpa(self, style.margin[3]),
-            "padding-top" => fmt_lp(self, style.padding[0]),
-            "padding-right" => fmt_lp(self, style.padding[1]),
-            "padding-bottom" => fmt_lp(self, style.padding[2]),
-            "padding-left" => fmt_lp(self, style.padding[3]),
-            "border-top-width" => fmt_px(style.border_width[0]),
-            "border-right-width" => fmt_px(style.border_width[1]),
-            "border-bottom-width" => fmt_px(style.border_width[2]),
-            "border-left-width" => fmt_px(style.border_width[3]),
-            "border-top-style" => paint.border_style[0].as_str().to_owned(),
-            "border-right-style" => paint.border_style[1].as_str().to_owned(),
-            "border-bottom-style" => paint.border_style[2].as_str().to_owned(),
-            "border-left-style" => paint.border_style[3].as_str().to_owned(),
-            "border-top-color" => fmt_opt_color(paint.border_color[0]),
-            "border-right-color" => fmt_opt_color(paint.border_color[1]),
-            "border-bottom-color" => fmt_opt_color(paint.border_color[2]),
-            "border-left-color" => fmt_opt_color(paint.border_color[3]),
             "overflow-x" => style.overflow_x.as_str().to_owned(),
             "overflow-y" => style.overflow_y.as_str().to_owned(),
             "color" => paint.color_full.map_or_else(
@@ -162,11 +142,6 @@ impl StylePool {
             "background-image" => fmt_bg_images(&effects.background_images, paint.color),
             "border-collapse" => rare.border_collapse.as_str().to_owned(),
             "border-spacing" => fmt_border_spacing(rare.border_spacing),
-            "border-top-left-radius" => fmt_corner(self, paint.border_radius[0]),
-            "border-top-right-radius" => fmt_corner(self, paint.border_radius[1]),
-            "border-bottom-right-radius" => fmt_corner(self, paint.border_radius[2]),
-            "border-bottom-left-radius" => fmt_corner(self, paint.border_radius[3]),
-            "bottom" => fmt_lpa(self, rare.inset[2]),
             "box-shadow" => write_box_shadows(&effects.box_shadows, paint.color),
             "caption-side" => rare.caption_side.as_str().to_owned(),
             "clip-path" => write_clip_path(self, effects.clip_path.as_ref()),
@@ -208,7 +183,6 @@ impl StylePool {
             "grid-template-areas" => fmt_grid_areas(&grid.areas),
             "grid-template-columns" => fmt_grid_tracks(self, &grid.template_columns),
             "grid-template-rows" => fmt_grid_tracks(self, &grid.template_rows),
-            "left" => fmt_lpa(self, rare.inset[3]),
             "letter-spacing" => {
                 if is_zero_lp(rare.letter_spacing) {
                     "normal".to_owned()
@@ -232,7 +206,6 @@ impl StylePool {
             "orphans" => fmt_i32(i32::from(rare.orphans)),
             "widows" => fmt_i32(i32::from(rare.widows)),
             "overflow-wrap" => style.overflow_wrap.as_str().to_owned(),
-            "right" => fmt_lpa(self, rare.inset[1]),
             "tab-size" => fmt_tab_size(rare.tab_size),
             "table-layout" => rare.table_layout.as_str().to_owned(),
             "text-decoration-color" => fmt_opt_color(paint.text_decoration_color),
@@ -249,15 +222,53 @@ impl StylePool {
             }
             "text-orientation" => style.text_orientation.as_str().to_owned(),
             "text-shadow" => write_text_shadows(&effects.text_shadows, paint.color),
-            "top" => fmt_lpa(self, rare.inset[0]),
             "transform" => write_transform(&effects.transforms),
             "word-break" => style.word_break.as_str().to_owned(),
             "outline-color" => fmt_opt_color(paint.outline_color),
             "outline-offset" => fmt_px(paint.outline_offset),
-            _ => return None,
+            _ => serialize_side(self, prop, style, rare, paint)?,
         };
         Some(value)
     }
+}
+
+const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
+const CORNERS: [&str; 4] = ["top-left", "top-right", "bottom-right", "bottom-left"];
+
+fn index_of(table: &[&str], word: &str) -> Option<usize> {
+    table.iter().position(|&entry| entry == word)
+}
+
+/// Serialize a four-sided property from its side index.
+fn serialize_side(
+    pool: &StylePool,
+    prop: &str,
+    style: &ComputedBox,
+    rare: &RareLayout,
+    paint: &PaintStyle,
+) -> Option<String> {
+    let side = |word: &str| index_of(&SIDES, word);
+    if let Some(word) = prop.strip_prefix("margin-") {
+        return side(word).map(|index| fmt_lpa(pool, style.margin[index]));
+    }
+    if let Some(word) = prop.strip_prefix("padding-") {
+        return side(word).map(|index| fmt_lp(pool, style.padding[index]));
+    }
+    if let Some(rest) = prop.strip_prefix("border-") {
+        let (word, kind) = rest.rsplit_once('-')?;
+        if kind == "radius" {
+            return index_of(&CORNERS, word)
+                .map(|index| fmt_corner(pool, paint.border_radius[index]));
+        }
+        let index = side(word)?;
+        return match kind {
+            "width" => Some(fmt_px(style.border_width[index])),
+            "style" => Some(paint.border_style[index].as_str().to_owned()),
+            "color" => Some(fmt_opt_color(paint.border_color[index])),
+            _ => None,
+        };
+    }
+    side(prop).map(|index| fmt_lpa(pool, rare.inset[index]))
 }
 
 fn push_num(out: &mut String, value: f32) {
