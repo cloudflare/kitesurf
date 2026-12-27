@@ -87,7 +87,15 @@ fn edge_cov(ea: &[Lane4; 3], eth: &[Lane4; 3], xs: Lane4, ey: &[Lane4; 3]) -> (L
 }
 
 #[inline(always)]
-fn clip_cov_bits(mut cov_bits: u32, qx: i32, qy: i32, x0: i32, y0: i32, x1: i32, y1: i32) -> u32 {
+pub(super) fn clip_cov_bits(
+    mut cov_bits: u32,
+    qx: i32,
+    qy: i32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+) -> u32 {
     if qx < x0 || qx + 1 >= x1 || qy < y0 || qy + 1 >= y1 {
         if qx < x0 {
             cov_bits &= !0b0101;
@@ -415,18 +423,24 @@ impl<'a> Raster<'a> {
             self.batch.cov = 0;
             self.batch.early_ok = 0;
         }
-        let needs_z = self.needs_z;
         // A constant positive `inv_w` with no depth leaves every varying an affine plane in
         // screen space; when every plane depends on one axis, step it per quad with one FMA.
-        let mut plane_safe = false;
-        if !needs_z {
-            let affine = tri.affine_inv_inv_w();
-            if affine > 0.0 {
-                let scale = tri.inv_area * affine;
-                plane_safe = fill_affine_batch(self, &tri.edges(), scale, src);
-            }
-        }
+        let plane_safe = self.affine_plane_safe(tri, src);
         UNTESTED_COVERED_AFFINE[usize::from(!plane_safe)](self, tri, tile, x0, y0, x1, y1);
+    }
+
+    /// Fills `batch.affine_*` with the triangle's varying planes and reports whether every
+    /// plane depends on a single screen axis, so a covered walk steps it with one FMA.
+    #[inline(always)]
+    fn affine_plane_safe(&mut self, tri: &PreparedTri, src: &[f32]) -> bool {
+        if self.needs_z {
+            return false;
+        }
+        let affine = tri.affine_inv_inv_w();
+        if affine <= 0.0 {
+            return false;
+        }
+        fill_affine_batch(self, &tri.edges(), tri.inv_area * affine, src)
     }
 
     /// Covered affine barycentric fallback: used when the plane path declines (`needs_z`,
@@ -491,21 +505,28 @@ impl<'a> Raster<'a> {
                 affine_base,
                 affine_dx,
                 affine_dy,
+                affine_col_w2,
+                affine_col_pw2,
                 ..
             } = &mut *self.batch;
-            for (i, v) in src.chunks_exact(3).take(stride).enumerate() {
+            let planes = affine_base
+                .iter_mut()
+                .zip(affine_dx.iter_mut())
+                .zip(affine_dy.iter_mut());
+            for (v, ((b, x), y)) in src.chunks_exact(3).take(stride).zip(planes) {
                 let [a, d1, d2] = v else { continue };
-                affine_base[i] = *a;
-                affine_dx[i] = *d1;
-                affine_dy[i] = *d2;
+                *b = *a;
+                *x = *d1;
+                *y = *d2;
             }
-            let n_cols = (((x1 - x_start) + 1) / 2).clamp(0, AFFINE_COLS as i32) as usize;
             let ea0 = self.zless.ea[0];
             let ea2 = self.zless.ea[2];
-            for k in 0..n_cols {
+            let n_cols = (((x1 - x_start) + 1) / 2).clamp(0, AFFINE_COLS as i32) as usize;
+            let cols = affine_col_w2.iter_mut().zip(affine_col_pw2.iter_mut());
+            for (k, (w2, pw2)) in cols.take(n_cols).enumerate() {
                 let xs = quad_xs(x_start + 2 * k as i32, &self.zless);
-                self.batch.affine_col_w2[k] = xs.mul(ea0);
-                self.batch.affine_col_pw2[k] = xs.mul(ea2);
+                *w2 = xs.mul(ea0);
+                *pw2 = xs.mul(ea2);
             }
         }
         let mut qy = y0 & !1;
@@ -543,13 +564,20 @@ impl<'a> Raster<'a> {
                     affine_dy,
                     ..
                 } = &mut *self.batch;
-                for i in 0..stride {
-                    affine_row[i] = if flat_mask != 0 && (flat_mask >> i) & 1 != 0 {
-                        Lane4::splat_bits(affine_base[i].to_bits())
+                let rows = affine_row
+                    .iter_mut()
+                    .zip(affine_base.iter())
+                    .zip(affine_dx.iter())
+                    .zip(affine_dy.iter())
+                    .enumerate()
+                    .take(stride);
+                for (i, (((row, &base), &dx), &dy)) in rows {
+                    *row = if flat_mask != 0 && (flat_mask >> i) & 1 != 0 {
+                        Lane4::splat_bits(base.to_bits())
                     } else if row_is_w1 {
-                        Lane4::splat_f32(affine_base[i]).add(Lane4::splat_f32(affine_dx[i]).mul(pw))
+                        Lane4::splat_f32(base).add(Lane4::splat_f32(dx).mul(pw))
                     } else {
-                        Lane4::splat_f32(affine_dy[i]).mul(pw)
+                        Lane4::splat_f32(dy).mul(pw)
                     };
                 }
             }
@@ -577,13 +605,6 @@ impl<'a> Raster<'a> {
                     let n = room.min(remaining);
                     {
                         let col0 = ((qx - x_start) >> 1) as usize;
-                        let mut xs_arr = [zero; QUADS_PER_BATCH];
-                        if need_xy_builtin {
-                            for j in 0..n {
-                                let slot = (slot_base + j) & QUAD_MASK;
-                                xs_arr[slot] = quad_xs(qx + (j as i32) * 2, &self.zless);
-                            }
-                        }
                         let zless = &self.zless;
                         let Batch {
                             qx: bqx,
@@ -604,12 +625,22 @@ impl<'a> Raster<'a> {
                         for j in 0..n {
                             let slot = (slot_base + j) & QUAD_MASK;
                             let slot_qx = qx + (j as i32) * 2;
-                            bqx[slot] = slot_qx;
-                            bqy[slot] = qy;
+                            let (Some(sqx), Some(sqy), Some(sdepth)) =
+                                (bqx.get_mut(slot), bqy.get_mut(slot), depth.get_mut(slot))
+                            else {
+                                continue;
+                            };
+                            *sqx = slot_qx;
+                            *sqy = qy;
                             let (pw1, pw2) = if !simple {
                                 let col = col0 + j;
-                                let e0 = affine_col_w2[col].add(zless.ey[0]);
-                                let e2 = affine_col_pw2[col].add(zless.ey[2]);
+                                let (Some(&cw2), Some(&cpw2)) =
+                                    (affine_col_w2.get(col), affine_col_pw2.get(col))
+                                else {
+                                    continue;
+                                };
+                                let e0 = cw2.add(zless.ey[0]);
+                                let e2 = cpw2.add(zless.ey[2]);
                                 let inv_area = zless.inv_area;
                                 let w1 = e2.mul(inv_area);
                                 let w2 = e0.mul(inv_area);
@@ -618,13 +649,13 @@ impl<'a> Raster<'a> {
                                         .add(w1.mul(zless.zc[1]))
                                         .add(w2.mul(zless.zc[2]));
                                     let bias = zless.bias;
-                                    depth[slot] = if bias != 0.0 {
+                                    *sdepth = if bias != 0.0 {
                                         z.add(Lane4::splat_f32(bias))
                                     } else {
                                         z
                                     };
                                 } else {
-                                    depth[slot] = zero;
+                                    *sdepth = zero;
                                 }
                                 let pw1 = if !need_inv_w {
                                     zero
@@ -642,37 +673,51 @@ impl<'a> Raster<'a> {
                                 };
                                 (pw1, pw2)
                             } else {
-                                depth[slot] = zero;
+                                *sdepth = zero;
                                 (zero, zero)
                             };
                             if need_w_builtin {
-                                inv_w[slot] = zless.inv_w;
+                                if let Some(cell) = inv_w.get_mut(slot) {
+                                    *cell = zless.inv_w;
+                                }
                             }
                             if need_xy_builtin {
-                                frag_x[slot] = xs_arr[slot];
-                                bfy[slot] = frag_y;
+                                if let Some(cell) = frag_x.get_mut(slot) {
+                                    *cell = quad_xs(slot_qx, zless);
+                                }
+                                if let Some(cell) = bfy.get_mut(slot) {
+                                    *cell = frag_y;
+                                }
                             }
                             if stride != 0 {
-                                for i in 0..stride {
-                                    let Some(out) = fs_in.get_mut(i) else {
+                                let varys = fs_in
+                                    .iter_mut()
+                                    .zip(affine_base.iter())
+                                    .zip(affine_dx.iter())
+                                    .zip(affine_dy.iter())
+                                    .zip(affine_row.iter())
+                                    .enumerate()
+                                    .take(stride);
+                                for (i, ((((out, &base), &dx), &dy), &row)) in varys {
+                                    let Some(cell) = out.0.get_mut(slot) else {
                                         continue;
                                     };
-                                    if flat_mask != 0 && (flat_mask >> i) & 1 != 0 {
-                                        out.0[slot] = Lane4::splat_bits(affine_base[i].to_bits());
-                                        continue;
-                                    }
-                                    let t1 = if w1_y_only {
-                                        affine_row[i]
+                                    *cell = if flat_mask != 0 && (flat_mask >> i) & 1 != 0 {
+                                        Lane4::splat_bits(base.to_bits())
                                     } else {
-                                        Lane4::splat_f32(affine_base[i])
-                                            .add(Lane4::splat_f32(affine_dx[i]).mul(pw1))
+                                        let t1 = if w1_y_only {
+                                            row
+                                        } else {
+                                            Lane4::splat_f32(base)
+                                                .add(Lane4::splat_f32(dx).mul(pw1))
+                                        };
+                                        let t2 = if w2_y_only {
+                                            row
+                                        } else {
+                                            Lane4::splat_f32(dy).mul(pw2)
+                                        };
+                                        t1.add(t2)
                                     };
-                                    let t2 = if w2_y_only {
-                                        affine_row[i]
-                                    } else {
-                                        Lane4::splat_f32(affine_dy[i]).mul(pw2)
-                                    };
-                                    out.0[slot] = t1.add(t2);
                                 }
                             }
                         }
@@ -927,7 +972,6 @@ impl<'a> Raster<'a> {
             }
             return;
         }
-        let needs_z = ctx.needs_depth || ctx.builtin_mask & (1 << builtin_id::FRAG_COORD_Z) != 0;
         // The binner always appends `3 * vary_stride` interleaved varying values.
         let vary = self.vary;
         let base = tri.vary_base;
@@ -935,16 +979,7 @@ impl<'a> Raster<'a> {
         let Some(src) = vary.get(base..base + 3 * stride) else {
             return;
         };
-        // A constant positive `inv_w` with no depth makes every varying an affine screen
-        // plane; when each plane depends on one axis, step it with one FMA per quad.
-        let mut plane_safe = false;
-        if !needs_z {
-            let affine = tri.affine_inv_inv_w();
-            if affine > 0.0 {
-                let scale = tri.inv_area * affine;
-                plane_safe = fill_affine_batch(self, &tri.edges(), scale, src);
-            }
-        }
+        let plane_safe = self.affine_plane_safe(tri, src);
         UNTESTED_FULL_STRIP[usize::from(!plane_safe)](self, tri, tile);
     }
 

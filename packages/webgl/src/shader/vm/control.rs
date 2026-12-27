@@ -3,19 +3,22 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use crate::math::{Lane16, Lane4};
-use crate::shader::ir::{Op, MASK_STACK_DEPTH, MAX_OUTS};
+use crate::shader::ir::{Op, MASK_STACK_DEPTH};
 
+use super::dot3::{dot3, exec_arg_dot3_general, exec_reduce_dot3};
 use super::sample::{exec_indexed, exec_sample};
 use super::scalar::{
     bit_cast_lane, exec_binary_transcendental, exec_bit_bin, exec_bit_un, exec_bitfield,
-    exec_int_bin, exec_int_un, exec_sincos, exec_unary_transcendental, unary_parts,
+    exec_int_bin, exec_int_un, exec_masked_alu, exec_sincos, exec_unary_transcendental,
+    unary_parts,
 };
 use super::util::{
-    activate, cmp_mask, get_q4, loop_cond_mask, mask_from_nonzero, push_depth, rd_lane4, set_q4,
-    st, st_set, wr_lane4, DstSplit,
+    activate, cmp_mask, loop_cond_mask, mask_from_nonzero, push_depth, rd_lane4, st, st_set,
+    wr_lane4, DstSplit,
 };
 use super::vector::{
-    vec_load_input, vec_load_input_checked, vec_store_output, vec_store_output_checked,
+    exec_vec_op, store_output_slot, vec_load_input, vec_load_input_checked, vec_store_output,
+    vec_store_output_checked,
 };
 use super::{rd, wr, Ctx, LaneMasks, Outs, RegFile, SliceRegs};
 
@@ -32,6 +35,7 @@ fn load_lane16(regs: &mut [Lane16], dst: u16, v: Option<Lane16>) {
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
+#[rustfmt::skip]
 pub(super) fn exec_slow_op(
     regs: &mut [Lane16],
     ctx: &Ctx<'_>,
@@ -52,25 +56,8 @@ pub(super) fn exec_slow_op(
             load_lane16(regs.as_mut_slice(), dst, v);
         }
         Op::StoreOutput { slot, src } => {
-            let value = regs.rd(src);
-            if fragment {
-                let slot = slot as usize;
-                if slot < MAX_OUTS * 4 {
-                    if let Some(out) = outs.frag.as_mut().and_then(|out| out.get_mut(slot / 4)) {
-                        let old = out[slot % 4];
-                        let next = if all_active {
-                            value
-                        } else {
-                            Lane16::select(*active, value, old)
-                        };
-                        out[slot % 4] = next;
-                    }
-                }
-            } else if let Some(v_out) = outs.vert.as_mut() {
-                if let Some(slot) = v_out.get_mut(slot as usize) {
-                    *slot = value;
-                }
-            }
+            let v = regs.rd(src);
+            store_output_slot(outs, active, all_active, fragment, usize::from(slot), v);
         }
         Op::VecLoadInput { dst, slot, count } => {
             if !vec_load_input(regs.as_mut_slice(), ctx.inputs, dst, slot, count) {
@@ -79,113 +66,64 @@ pub(super) fn exec_slow_op(
         }
         Op::VecStoreOutput { src, slot, count } => {
             if !vec_store_output(
-                regs.as_mut_slice(),
-                outs,
-                active,
-                all_active,
-                fragment,
-                src,
-                slot,
-                count,
+                regs.as_mut_slice(), outs, active, all_active, fragment, src, slot, count,
             ) {
                 vec_store_output_checked(
-                    regs.as_mut_slice(),
-                    outs,
-                    active,
-                    all_active,
-                    fragment,
-                    src,
-                    slot,
-                    count,
+                    regs.as_mut_slice(), outs, active, all_active, fragment, src, slot, count,
                 );
             }
         }
-        Op::LoadUniformIndexed { .. } | Op::LoadRegIndexed { .. } | Op::StoreRegIndexed { .. } => {
-            exec_indexed(regs.as_mut_slice(), ctx, active, op);
-        }
-        Op::Mod { .. }
-        | Op::FloorMod { .. }
-        | Op::Cross3 { .. }
-        | Op::Smoothstep { .. }
-        | Op::Reflect3 { .. }
-        | Op::Sign { .. }
-        | Op::Trunc { .. }
-        | Op::Ceil { .. }
-        | Op::Round { .. }
-        | Op::DfDx { .. }
-        | Op::DfDy { .. }
-        | Op::Fwidth { .. } => exec_rare_math(regs.as_mut_slice(), op, ctx.deriv_scale),
-        Op::BitBin { op: bit, dst, a, b } => {
-            exec_bit_bin(regs.as_mut_slice(), bit as u8, dst, a, b);
-        }
-        Op::BitUn { dst, op: bit, src } => {
-            exec_bit_un(regs.as_mut_slice(), bit, dst, src);
-        }
-        Op::IntBin {
-            dst,
-            op: int_op,
-            a,
-            b,
-        } => {
-            exec_int_bin(&mut regs, int_op, dst, a, b);
-        }
-        Op::IntUn {
-            dst,
-            op: int_op,
-            src,
-        } => {
-            exec_int_un(&mut regs, int_op, dst, src);
-        }
-        Op::BitfieldExtract { .. } | Op::BitfieldInsert { .. } => {
-            exec_bitfield(regs.as_mut_slice(), op);
-        }
+        Op::LoadUniformIndexed { .. } | Op::LoadRegIndexed { .. } | Op::StoreRegIndexed { .. } =>
+            exec_indexed(regs.as_mut_slice(), ctx, active, op),
+        Op::Mod { .. } | Op::FloorMod { .. } | Op::Cross3 { .. } | Op::Smoothstep { .. }
+        | Op::Reflect3 { .. } | Op::Sign { .. } | Op::Trunc { .. } | Op::Ceil { .. }
+        | Op::Round { .. } | Op::DfDx { .. } | Op::DfDy { .. } | Op::Fwidth { .. } =>
+            exec_rare_math(regs.as_mut_slice(), op, ctx.deriv_scale),
+        Op::BitBin { op: bit, dst, a, b } =>
+            exec_bit_bin(regs.as_mut_slice(), bit as u8, dst, a, b),
+        Op::BitUn { dst, op: bit, src } => exec_bit_un(regs.as_mut_slice(), bit, dst, src),
+        Op::IntBin { dst, op: int_op, a, b } => exec_int_bin(&mut regs, int_op, dst, a, b),
+        Op::IntUn { dst, op: int_op, src } => exec_int_un(&mut regs, int_op, dst, src),
+        Op::Dot3 { dst, a, b } => dot3_slow(regs.as_mut_slice(), dst, a, b),
+        Op::Norm3 { dst, src } => norm3_slow(regs.as_mut_slice(), dst, src),
+        Op::ArgDot3 { dst, dir, base, score, count, cmp } => exec_arg_dot3_general(
+            regs.as_mut_slice(), active, dst, dir, base, score, count, cmp,
+        ),
+        Op::ReduceDot3 { dst, dir, base, count, is_min } =>
+            exec_reduce_dot3(regs.as_mut_slice(), active, dst, dir, base, count, is_min),
+        Op::VecMov { .. } | Op::VecMaskedMov { .. } | Op::VecBin { .. } | Op::VecBinS { .. }
+        | Op::VecUn { .. } | Op::VecFmaddS { .. } | Op::VecMaskedFmaddS { .. }
+        | Op::VecFmadd { .. } | Op::VecFmsubS { .. } | Op::VecSelect { .. }
+        | Op::VecMixS { .. } | Op::VecClampS { .. } =>
+            exec_vec_op(regs.as_mut_slice(), op, active, all_active),
+        Op::MaskedSub { .. } | Op::MaskedMul { .. } | Op::MaskedMulAdd { .. }
+        | Op::MaskedMov { .. } | Op::MaskedAdd { .. } | Op::MaskedClearIf { .. } =>
+            exec_masked_alu(regs.as_mut_slice(), op, active, all_active),
+        Op::BitfieldExtract { .. } | Op::BitfieldInsert { .. } =>
+            exec_bitfield(regs.as_mut_slice(), op),
         Op::BitCast { dst, src, kind } => {
             let v = regs.rd(src);
             regs.wr(dst, Lane16::map1(v, |l| bit_cast_lane(l, kind)));
         }
-        Op::Sin { .. }
-        | Op::Cos { .. }
-        | Op::Tan { .. }
-        | Op::Asin { .. }
-        | Op::Acos { .. }
-        | Op::Atan { .. }
-        | Op::Sinh { .. }
-        | Op::Cosh { .. }
-        | Op::Tanh { .. }
-        | Op::Exp { .. }
-        | Op::Exp2 { .. }
-        | Op::Log { .. }
-        | Op::Log2 { .. } => {
+        Op::Sin { .. } | Op::Cos { .. } | Op::Tan { .. } | Op::Asin { .. } | Op::Acos { .. }
+        | Op::Atan { .. } | Op::Sinh { .. } | Op::Cosh { .. } | Op::Tanh { .. }
+        | Op::Exp { .. } | Op::Exp2 { .. } | Op::Log { .. } | Op::Log2 { .. } => {
             if let Some((code, dst, src)) = unary_parts(op) {
                 exec_unary_transcendental(&mut regs, code, dst, src, active);
             }
         }
-        Op::SinCos {
-            dst_sin,
-            dst_cos,
-            src,
-        } => {
-            exec_sincos(&mut regs, dst_sin, dst_cos, src, active);
-        }
+        Op::SinCos { dst_sin, dst_cos, src } =>
+            exec_sincos(&mut regs, dst_sin, dst_cos, src, active),
         Op::Pow { dst, a, b } => exec_binary_transcendental(&mut regs, dst, a, b, true, active),
         Op::Atan2 { dst, y, x } => exec_binary_transcendental(&mut regs, dst, y, x, false, active),
-        Op::Sample2D { .. }
-        | Op::Sample2DLod { .. }
-        | Op::SampleCube { .. }
-        | Op::TexelFetch2D { .. }
-        | Op::TextureSize2D { .. }
-        | Op::SampleCubeLod { .. }
-        | Op::Sample2DShadow { .. }
-        | Op::SampleCubeShadow { .. }
-        | Op::Sample2DArrayShadow { .. }
-        | Op::Sample2DArray { .. }
-        | Op::Sample2DArrayLod { .. }
-        | Op::Sample3D { .. }
-        | Op::Sample3DLod { .. }
-        | Op::TexelFetch2DArray { .. }
-        | Op::TexelFetch3D { .. }
-        | Op::TextureSize3D { .. } => exec_sample(regs.as_mut_slice(), ctx, active, op),
-        _ => {}
+        Op::Sample2D { .. } | Op::Sample2DLod { .. } | Op::SampleCube { .. }
+        | Op::TexelFetch2D { .. } | Op::TextureSize2D { .. } | Op::SampleCubeLod { .. }
+        | Op::Sample2DShadow { .. } | Op::SampleCubeShadow { .. }
+        | Op::Sample2DArrayShadow { .. } | Op::Sample2DArray { .. } | Op::Sample2DArrayLod { .. }
+        | Op::Sample3D { .. } | Op::Sample3DLod { .. } | Op::TexelFetch2DArray { .. }
+        | Op::TexelFetch3D { .. } | Op::TextureSize3D { .. } =>
+            exec_sample(regs.as_mut_slice(), ctx, active, op),
+        _ => exec_alu_slow(regs.as_mut_slice(), &op, ctx.const_pool),
     }
 }
 
@@ -246,8 +184,8 @@ fn push_cond(
     install_mask(masks, all_active, all_alive, next, skip)
 }
 
-/// Loop entry, `else`, and early-exit control flow, outlined: each runs once per block, not
-/// per lane op. Returns the jump target, `sp` and `all_active` packed into one `u64` (`u32::MAX`
+/// Every mask-stack and loop/branch control op, outlined: each runs once per block, not per
+/// lane op. Returns the jump target, `sp` and `all_active` packed into one `u64` (`u32::MAX`
 /// target means no branch), so the caller keeps no address-taken flow locals.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -303,29 +241,6 @@ pub(super) fn exec_loop_ctl(
             st_set(&mut masks.stack, sp_val, next);
             install_mask(masks, &mut all_active, all_alive, next, skip)
         }
-        _ => None,
-    };
-    let target = target.unwrap_or(u32::MAX);
-    u64::from(target) | ((sp_val as u64 & 0xFF) << 32) | (u64::from(all_active) << 40)
-}
-
-/// `MaskPush`, `IfCmp`, `MaskPop`, `EndIfExit`, `LoopLtAnd` and `LoopEnd`: the mask-stack ops,
-/// outlined so the wide interpreter keeps no lane temporaries or address-taken flow locals.
-/// Returns the jump target, `sp` and `all_active` packed into one `u64` (`u32::MAX` target means
-/// fall through).
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn exec_mask_ctl(
-    regs: &mut [Lane16],
-    op: &Op,
-    masks: &mut LaneMasks,
-    sp: usize,
-    all_alive: bool,
-    all_active: bool,
-) -> u64 {
-    let mut sp_val = sp;
-    let mut all_active = all_active;
-    let target = match *op {
         Op::MaskPush { cond, skip } => {
             let cond = mask_from_nonzero(rd(regs, cond));
             push_cond(masks, &mut sp_val, &mut all_active, all_alive, cond, skip)
@@ -481,32 +396,14 @@ pub(super) fn reflect3_lanes(regs: &mut [Lane16], dst: u16, i: u16, n: u16) {
     });
 }
 
-enum LaneSrcIter<'a> {
-    Fixed(core::iter::RepeatN<&'a Lane16>),
-    Seq(core::slice::Iter<'a, Lane16>),
-}
-
-impl<'a> Iterator for LaneSrcIter<'a> {
-    type Item = &'a Lane16;
-
-    fn next(&mut self) -> Option<&'a Lane16> {
-        match self {
-            Self::Fixed(it) => it.next(),
-            Self::Seq(it) => it.next(),
-        }
-    }
-}
-
 /// One source window of `try_smoothstep`: a fixed register repeated per lane, or one per lane.
 #[inline(always)]
-fn lane_src(slice: &[Lane16], fixed: bool, count: usize) -> Option<LaneSrcIter<'_>> {
+fn lane_at(slice: &[Lane16], fixed: bool, k: usize) -> Option<&Lane16> {
     if fixed {
-        return Some(LaneSrcIter::Fixed(core::iter::repeat_n(
-            slice.first()?,
-            count,
-        )));
+        slice.first()
+    } else {
+        slice.get(k)
     }
-    Some(LaneSrcIter::Seq(slice.iter()))
 }
 
 /// The GLSL `smoothstep` curve for one quad; `precomputed` marks `e1` as `1 / (e1 - e0)`.
@@ -572,11 +469,12 @@ fn try_smoothstep(
     let x_slice = split.pick(usize::from(x), x_len)?;
     let e0_slice = split.pick(usize::from(e0), e0_len)?;
     let e1_slice = split.pick(usize::from(e1), e1_len)?;
-    let x_iter = lane_src(x_slice, fixed_x, count_i)?;
-    let e0_iter = lane_src(e0_slice, fixed_e0, count_i)?;
-    let e1_iter = lane_src(e1_slice, fixed_e1, count_i)?;
-    let dst_win = split.dst;
-    for (((xr, e0r), e1r), d) in x_iter.zip(e0_iter).zip(e1_iter).zip(dst_win.iter_mut()) {
+    for (k, d) in split.dst.iter_mut().enumerate() {
+        let (xr, e0r, e1r) = (
+            lane_at(x_slice, fixed_x, k)?,
+            lane_at(e0_slice, fixed_e0, k)?,
+            lane_at(e1_slice, fixed_e1, k)?,
+        );
         smoothstep_one(d, xr, e0r, e1r, precomputed);
     }
     Some(())
@@ -720,19 +618,20 @@ pub(super) struct ExitState {
 #[cold]
 #[inline(never)]
 pub(super) fn discard_slow(masks: &mut LaneMasks, sp: usize) -> ExitState {
-    let active = masks.active;
-    let retired = masks.retired.or(active);
-    let discarded = masks.discarded.or(active);
-    let top = st(&masks.stack, sp).andnot(active);
-    st_set(&mut masks.stack, sp, top);
-    let active = top.andnot(retired);
-    masks.retired = retired;
-    masks.discarded = discarded;
-    masks.active = active;
+    let (update, stop) = exec_discard(
+        &mut masks.stack,
+        sp,
+        masks.retired,
+        masks.discarded,
+        masks.active,
+    );
+    masks.retired = update.retired;
+    masks.discarded = update.discarded;
+    masks.active = update.active;
     ExitState {
-        all_alive: false,
-        all_active: active.mask_all(),
-        stop: retired.mask_all(),
+        all_alive: update.all_alive,
+        all_active: update.all_active,
+        stop,
     }
 }
 
@@ -751,48 +650,48 @@ pub(super) fn exec_return_slow(
     all_alive: bool,
     all_active: bool,
 ) -> ExitState {
-    if fragment && all_active {
-        if let Some(row) = outs.frag.as_mut().and_then(|o| o.first_mut()) {
-            row[0] = rd(regs, src);
-            row[1] = rd(regs, src.wrapping_add(1));
-            row[2] = rd(regs, src.wrapping_add(2));
-            row[3] = rd(regs, src.wrapping_add(3));
-        }
-        return ExitState {
-            all_alive,
-            all_active,
-            stop: true,
-        };
-    }
-    // At mask depth 0 the active mask is the still-live mask, so every remaining lane returns
-    // together; the packed interpreter merges that case the same way.
-    if fragment && sp == 0 && masks.retired.or(masks.active).mask_all() {
-        merge_frag_return(outs, regs, src, &masks.active);
-        return ExitState {
-            all_alive,
-            all_active,
-            stop: true,
-        };
-    }
     if fragment {
-        let active = masks.active;
-        if !active.mask_any() {
+        if all_active {
+            if let Some(row) = outs.frag.as_mut().and_then(|o| o.first_mut()) {
+                for (c, slot) in row.iter_mut().enumerate() {
+                    *slot = rd(regs, src.wrapping_add(c as u16));
+                }
+            }
             return ExitState {
                 all_alive,
                 all_active,
-                stop: false,
+                stop: true,
             };
         }
-        merge_frag_return(outs, regs, src, &active);
-        let retired = masks.retired.or(active);
-        let active = st(&masks.stack, sp).andnot(retired);
-        let all_active = active.mask_all();
-        masks.retired = retired;
-        masks.active = active;
-        return ExitState {
-            all_alive: false,
+        // At mask depth 0 the active mask is the still-live mask, so every remaining lane returns
+        // together; the packed interpreter merges that case the same way.
+        if sp == 0 && masks.retired.or(masks.active).mask_all() {
+            merge_frag_return(outs, regs, src, &masks.active);
+            return ExitState {
+                all_alive,
+                all_active,
+                stop: true,
+            };
+        }
+        let (update, stop) = exec_divergent_return(
+            regs,
+            &masks.stack,
+            sp,
+            outs,
+            src,
+            masks.retired,
+            masks.discarded,
+            masks.active,
+            all_alive,
             all_active,
-            stop: retired.mask_all(),
+        );
+        masks.retired = update.retired;
+        masks.discarded = update.discarded;
+        masks.active = update.active;
+        return ExitState {
+            all_alive: update.all_alive,
+            all_active: update.all_active,
+            stop,
         };
     }
     if let Some(v_out) = outs.vert.as_mut() {
@@ -874,35 +773,18 @@ pub(super) fn exec_alu_slow(regs: &mut [Lane16], op: &Op, const_pool: &[u32]) {
 #[inline(never)]
 pub(super) fn dot3_slow(regs: &mut [Lane16], dst: u16, a: u16, b: u16) {
     for_quads!(q, {
-        let q = q as u8;
-        let (a0, a1, a2) = (
-            get_q4(regs, a, q),
-            get_q4(regs, a + 1, q),
-            get_q4(regs, a + 2, q),
-        );
-        let (b0, b1, b2) = (
-            get_q4(regs, b, q),
-            get_q4(regs, b + 1, q),
-            get_q4(regs, b + 2, q),
-        );
-        let v = a0.mul(b0).add(a1.mul(b1)).add(a2.mul(b2));
-        set_q4(regs, dst, q, v);
+        let (a0, a1, a2) = rd3(regs, a, q);
+        let (b0, b1, b2) = rd3(regs, b, q);
+        wr_lane4(regs, dst, q, dot3(a0, b0, a1, b1, a2, b2));
     });
 }
 
 #[inline(never)]
 pub(super) fn norm3_slow(regs: &mut [Lane16], dst: u16, src: u16) {
     for_quads!(q, {
-        let q = q as u8;
-        let (x, y, z) = (
-            get_q4(regs, src, q),
-            get_q4(regs, src + 1, q),
-            get_q4(regs, src + 2, q),
-        );
+        let (x, y, z) = rd3(regs, src, q);
         let d = x.mul(x).add(y.mul(y)).add(z.mul(z));
         let inv = d.max(Lane4::splat_f32(1e-8)).rsqrt();
-        set_q4(regs, dst, q, x.mul(inv));
-        set_q4(regs, dst + 1, q, y.mul(inv));
-        set_q4(regs, dst + 2, q, z.mul(inv));
+        wr3(regs, dst, q, (x.mul(inv), y.mul(inv), z.mul(inv)));
     });
 }

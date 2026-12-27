@@ -42,11 +42,8 @@ pub(super) fn rect_fits_plane(width: u32, height: u32, rect: Rect) -> bool {
 
 /// True when a bottom-left GL rect is non-empty and lies fully inside the plane.
 pub(super) fn rect_in_bounds(width: u32, height: u32, gl_rect: [i32; 4]) -> bool {
-    let x = i64::from(gl_rect[0]);
-    let y = i64::from(gl_rect[1]);
-    let w = i64::from(gl_rect[2]);
-    let h = i64::from(gl_rect[3]);
-    w > 0 && h > 0 && x >= 0 && y >= 0 && x + w <= i64::from(width) && y + h <= i64::from(height)
+    let [x, y, w, h] = gl_rect;
+    rect_fits_plane(width, height, Rect { x, y, w, h })
 }
 
 /// Contiguous element range of one top-down plane row inside `rect`.

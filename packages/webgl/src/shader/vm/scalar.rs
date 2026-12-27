@@ -24,7 +24,7 @@ use core::arch::wasm32::{f32x4_relaxed_max, f32x4_relaxed_min};
 use core::arch::wasm32::{f32x4_pmax, f32x4_pmin};
 use crate::shader::ir::{BitCast, BitUnOp, IntBinOp, IntUnOp, Op};
 
-use super::util::{lane4_from_halves, lane4_halves, mask_from_nonzero, rd_lane4, wr_lane4};
+use super::util::{lane4_from_halves, lane4_halves, mask_from_nonzero, mask_select, rd_lane4, wr_lane4};
 use super::{rd, wr, RegFile};
 
 /// Matches `math::TRIG_FAST_LIMIT`: angles past this bound take the exact scalar path.
@@ -53,43 +53,16 @@ extern "C" fn cos_exact_lane4(lo: u64, hi: u64) -> Lane4 {
     lane4_from_halves(lo, hi).cos()
 }
 
-/// Scalar libm wrappers for the exact `tan` path; each crosses in GPRs so no vector register is
-/// live across a call.
-#[inline(never)]
-#[allow(improper_ctypes_definitions)]
-extern "C" fn sin_bits(x: u32) -> u32 {
-    f32::from_bits(x).sin().to_bits()
-}
-
-#[inline(never)]
-#[allow(improper_ctypes_definitions)]
-extern "C" fn cos_bits(x: u32) -> u32 {
-    f32::from_bits(x).cos().to_bits()
-}
-
-#[inline(never)]
-#[allow(improper_ctypes_definitions)]
-extern "C" fn div_bits(a: u32, b: u32) -> u32 {
-    (f32::from_bits(a) / f32::from_bits(b)).to_bits()
-}
-
-#[inline(never)]
-#[allow(improper_ctypes_definitions)]
-extern "C" fn tan_bits(x: u32) -> u32 {
-    div_bits(sin_bits(x), cos_bits(x))
-}
-
 /// Exact `tan` of a quad outside the fast trig range, matching `Lane4::tan`'s scalar fallback
 /// lane for lane. The four results stay in GPR slots until the final vector is built.
 #[inline(never)]
 #[allow(improper_ctypes_definitions)]
 extern "C" fn tan_exact_lane4(lo: u64, hi: u64) -> Lane4 {
-    Lane4::from_bits([
-        tan_bits(lo as u32),
-        tan_bits((lo >> 32) as u32),
-        tan_bits(hi as u32),
-        tan_bits((hi >> 32) as u32),
-    ])
+    let words = [lo as u32, (lo >> 32) as u32, hi as u32, (hi >> 32) as u32];
+    Lane4::from_bits(words.map(|w| {
+        let x = f32::from_bits(w);
+        (x.sin() / x.cos()).to_bits()
+    }))
 }
 
 /// `log` over one quad, outlined so the cold unary switch keeps no vector live across its frame.
@@ -131,20 +104,15 @@ extern "C" fn un_lane(code: u32, lo: u64, hi: u64) -> Lane4 {
 
 /// Maps a unary transcendental `Op` to its packed opcode, destination, and source.
 #[inline(always)]
+#[rustfmt::skip]
 pub(super) fn unary_parts(op: Op) -> Option<(u8, u16, u16)> {
     match op {
-        Op::Sin { dst, src } => Some((0, dst, src)),
-        Op::Cos { dst, src } => Some((1, dst, src)),
-        Op::Exp2 { dst, src } => Some((2, dst, src)),
-        Op::Log2 { dst, src } => Some((3, dst, src)),
-        Op::Asin { dst, src } => Some((4, dst, src)),
-        Op::Acos { dst, src } => Some((5, dst, src)),
-        Op::Tanh { dst, src } => Some((6, dst, src)),
-        Op::Tan { dst, src } => Some((7, dst, src)),
-        Op::Atan { dst, src } => Some((8, dst, src)),
-        Op::Sinh { dst, src } => Some((9, dst, src)),
-        Op::Cosh { dst, src } => Some((10, dst, src)),
-        Op::Exp { dst, src } => Some((11, dst, src)),
+        Op::Sin { dst, src } => Some((0, dst, src)), Op::Cos { dst, src } => Some((1, dst, src)),
+        Op::Exp2 { dst, src } => Some((2, dst, src)), Op::Log2 { dst, src } => Some((3, dst, src)),
+        Op::Asin { dst, src } => Some((4, dst, src)), Op::Acos { dst, src } => Some((5, dst, src)),
+        Op::Tanh { dst, src } => Some((6, dst, src)), Op::Tan { dst, src } => Some((7, dst, src)),
+        Op::Atan { dst, src } => Some((8, dst, src)), Op::Sinh { dst, src } => Some((9, dst, src)),
+        Op::Cosh { dst, src } => Some((10, dst, src)), Op::Exp { dst, src } => Some((11, dst, src)),
         Op::Log { dst, src } => Some((12, dst, src)),
         _ => None,
     }
@@ -318,35 +286,9 @@ pub(super) fn exec_sincos<R: RegFile>(
 }
 
 /// `log2` of positive finite input, bit-identical to `math::log2_pos_fast_v128` (wasm) and
-/// `log2_pos_fast_f32` (host), including the non-finite pass-through.
-#[cfg(all(test, target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn log2_pos_fast_lane4(x: Lane4) -> Lane4 {
-    const BIAS_BITS: i32 = 0x3f35_04f3;
-    let c = i32x4_max(x.0, i32x4_splat(f32::MIN_POSITIVE.to_bits() as i32));
-    let u = i32x4_sub(c, i32x4_splat(BIAS_BITS));
-    let e = Lane4(f32x4_convert_i32x4(i32x4_shr(u, 23)));
-    let m = Lane4(i32x4_add(
-        v128_and(u, i32x4_splat(0x007f_ffff)),
-        i32x4_splat(BIAS_BITS),
-    ));
-    let f = m.sub(Lane4::splat_f32(1.0));
-    let f2 = f.mul(f);
-    let f4 = f2.mul(f2);
-    let p01 = Lane4::splat_f32(LOG2_C[1]).mul_add(f, Lane4::splat_f32(LOG2_C[0]));
-    let p23 = Lane4::splat_f32(LOG2_C[3]).mul_add(f, Lane4::splat_f32(LOG2_C[2]));
-    let p45 = Lane4::splat_f32(LOG2_C[5]).mul_add(f, Lane4::splat_f32(LOG2_C[4]));
-    let p67 = Lane4::splat_f32(LOG2_C[7]).mul_add(f, Lane4::splat_f32(LOG2_C[6]));
-    let p47 = f2.mul_add(p67, p45);
-    let p03 = f2.mul_add(p23, p01);
-    let p = f4.mul_add(f4.mul_add(Lane4::splat_f32(LOG2_C[8]), p47), p03);
-    let y = f.mul_add(p, e);
-    let nonfinite = x.sub(x).ne(Lane4::zero());
-    Lane4::select(nonfinite, x, y)
-}
-
-/// Host `log2_pos_fast_lane4`; see the wasm form above.
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+/// `log2_pos_fast_f32` (host), including the non-finite pass-through. Only the host and test
+/// builds take the uniform `pow` kernels, so the wasm build never needs it.
+#[cfg(any(test, not(all(target_arch = "wasm32", target_feature = "simd128"))))]
 #[inline(always)]
 fn log2_pos_fast_lane4(x: Lane4) -> Lane4 {
     const BIAS_BITS: i32 = 0x3f35_04f3;
@@ -416,39 +358,12 @@ fn atan2_quad<R: RegFile>(regs: &mut R, dst: u16, q: u8, a: Lane4, b: Lane4) {
     regs.set_q4(dst, q, a.atan2(b));
 }
 
-/// Four-quad `Lane4` access for the register-file uniform `pow` stages.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-trait PowQuads {
-    fn load(&self, q: usize) -> Lane4;
-    fn store(&mut self, q: usize, v: Lane4);
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-struct RegQuads<'a, R: RegFile> {
-    regs: &'a mut R,
-    src: u16,
-    dst: u16,
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-impl<R: RegFile> PowQuads for RegQuads<'_, R> {
-    #[inline(always)]
-    fn load(&self, q: usize) -> Lane4 {
-        self.regs.get_q4(self.src, q as u8)
-    }
-
-    #[inline(always)]
-    fn store(&mut self, q: usize, v: Lane4) {
-        self.regs.set_q4(self.dst, q as u8, v);
-    }
-}
-
 /// First `pow` stage for a uniform positive exponent: `log2(x) * y` across all four quads,
 /// folding `x <= 0` to `-127` so `exp2` returns the exact `+0.0` result without a select.
 /// Uses a runtime zero from `y - y` so Binaryen shares one splat per constant across quads.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(never)]
-fn pow_log2_4quads_core<Q: PowQuads>(quads: &mut Q, y: f32) {
+pub(super) fn exec_pow_log2_4quads<R: RegFile>(regs: &mut R, dst: u16, src: u16, y: f32) {
     let z = y - y;
     let zi = (z.to_bits() & 0x7fff_ffff) as i32;
     let bias = i32x4_splat(0x3f35_04f3_i32.wrapping_add(zi));
@@ -487,20 +402,16 @@ fn pow_log2_4quads_core<Q: PowQuads>(quads: &mut Q, y: f32) {
         let raw = Lane4::select(nonfinite, x, v).mul(ys);
         Lane4::select(x.le(zero), lo, raw)
     };
-    let l0 = log2_one(quads.load(0));
-    quads.store(0, l0);
-    let l1 = log2_one(quads.load(1));
-    quads.store(1, l1);
-    let l2 = log2_one(quads.load(2));
-    quads.store(2, l2);
-    let l3 = log2_one(quads.load(3));
-    quads.store(3, l3);
+    for_quads!(q, {
+        let v = log2_one(regs.get_q4(src, q as u8));
+        regs.set_q4(dst, q as u8, v);
+    });
 }
 
 /// Second `pow` stage: `exp2` over all four quads, sharing one set of splats.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(never)]
-fn pow_exp2_4quads_core<Q: PowQuads>(quads: &mut Q, y: f32) {
+pub(super) fn exec_pow_exp2_4quads<R: RegFile>(regs: &mut R, dst: u16, y: f32) {
     let z = y - y;
     let zi = (z.to_bits() & 0x7fff_ffff) as i32;
     let lo = Lane4::splat_f32(-127.0 + z);
@@ -536,54 +447,9 @@ fn pow_exp2_4quads_core<Q: PowQuads>(quads: &mut Q, y: f32) {
         ));
         p.mul(exp_bits)
     };
-    let r0 = exp2_one(quads.load(0));
-    quads.store(0, r0);
-    let r1 = exp2_one(quads.load(1));
-    quads.store(1, r1);
-    let r2 = exp2_one(quads.load(2));
-    quads.store(2, r2);
-    let r3 = exp2_one(quads.load(3));
-    quads.store(3, r3);
-}
-
-/// First `pow` stage over the four quads of one register for a uniform positive exponent.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-pub(super) fn exec_pow_log2_4quads<R: RegFile>(regs: &mut R, dst: u16, src: u16, y: f32) {
-    pow_log2_4quads_core(&mut RegQuads { regs, src, dst }, y);
-}
-
-/// Second `pow` stage over the four quads of one register.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-pub(super) fn exec_pow_exp2_4quads<R: RegFile>(regs: &mut R, dst: u16, y: f32) {
-    pow_exp2_4quads_core(
-        &mut RegQuads {
-            regs,
-            src: dst,
-            dst,
-        },
-        y,
-    );
-}
-
-/// Host `pow` for all four quads with a uniform positive exponent, built from `Lane4::pow`'s
-/// own helpers so host parity tests stay bit-identical.
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(never)]
-pub(super) fn exec_pow_4quads_uniform_host<R: RegFile>(
-    regs: &mut R,
-    dst: u16,
-    src: u16,
-    y: f32,
-    active: &Lane16,
-) {
-    let ys = Lane4::splat_f32(y);
     for_quads!(q, {
-        if active.0[q].mask_any() {
-            let x = regs.get_q4(src, q as u8);
-            regs.set_q4(dst, q as u8, pow_positive_uniform_lane4(x, ys));
-        }
+        let v = exp2_one(regs.get_q4(dst, q as u8));
+        regs.set_q4(dst, q as u8, v);
     });
 }
 
@@ -599,8 +465,13 @@ pub(super) fn exec_pow_4quads_uniform<R: RegFile>(
 ) {
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
-        let _ = (dst, src);
-        exec_pow_4quads_uniform_host(regs, dst, src, y, active);
+        let ys = Lane4::splat_f32(y);
+        for_quads!(q, {
+            if active.0[q].mask_any() {
+                let x = regs.get_q4(src, q as u8);
+                regs.set_q4(dst, q as u8, pow_positive_uniform_lane4(x, ys));
+            }
+        });
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
@@ -796,6 +667,7 @@ pub(super) fn exec_bit_un(regs: &mut [Lane16], op: BitUnOp, dst: u16, src: u16) 
 /// Raw 32-bit integer ALU over every lane, outlined to keep the dispatch loop small. The opcode
 /// is matched once so each arm runs all four quads with one straight-line op.
 #[inline(never)]
+#[rustfmt::skip]
 pub(super) fn exec_int_bin<R: RegFile>(regs: &mut R, op: IntBinOp, dst: u16, a: u16, b: u16) {
     macro_rules! quads {
         ($method:ident) => {{
@@ -807,26 +679,16 @@ pub(super) fn exec_int_bin<R: RegFile>(regs: &mut R, op: IntBinOp, dst: u16, a: 
         }};
     }
     match op {
-        IntBinOp::Add => quads!(i32_add),
-        IntBinOp::Sub => quads!(i32_sub),
-        IntBinOp::Mul => quads!(i32_mul),
-        IntBinOp::DivS => quads!(i32_div),
-        IntBinOp::DivU => quads!(u32_div),
-        IntBinOp::RemS => quads!(i32_rem),
-        IntBinOp::RemU => quads!(u32_rem),
-        IntBinOp::MinS => quads!(i32_min),
-        IntBinOp::MaxS => quads!(i32_max),
-        IntBinOp::MinU => quads!(u32_min),
-        IntBinOp::MaxU => quads!(u32_max),
-        IntBinOp::Eq => quads!(i32_eq),
-        IntBinOp::Ne => quads!(i32_ne),
-        IntBinOp::LtS => quads!(i32_lt),
-        IntBinOp::LeS => quads!(i32_le),
-        IntBinOp::GtS => quads!(i32_gt),
-        IntBinOp::GeS => quads!(i32_ge),
-        IntBinOp::LtU => quads!(u32_lt),
-        IntBinOp::LeU => quads!(u32_le),
-        IntBinOp::GtU => quads!(u32_gt),
+        IntBinOp::Add => quads!(i32_add), IntBinOp::Sub => quads!(i32_sub),
+        IntBinOp::Mul => quads!(i32_mul), IntBinOp::DivS => quads!(i32_div),
+        IntBinOp::DivU => quads!(u32_div), IntBinOp::RemS => quads!(i32_rem),
+        IntBinOp::RemU => quads!(u32_rem), IntBinOp::MinS => quads!(i32_min),
+        IntBinOp::MaxS => quads!(i32_max), IntBinOp::MinU => quads!(u32_min),
+        IntBinOp::MaxU => quads!(u32_max), IntBinOp::Eq => quads!(i32_eq),
+        IntBinOp::Ne => quads!(i32_ne), IntBinOp::LtS => quads!(i32_lt),
+        IntBinOp::LeS => quads!(i32_le), IntBinOp::GtS => quads!(i32_gt),
+        IntBinOp::GeS => quads!(i32_ge), IntBinOp::LtU => quads!(u32_lt),
+        IntBinOp::LeU => quads!(u32_le), IntBinOp::GtU => quads!(u32_gt),
         IntBinOp::GeU => quads!(u32_ge),
     }
 }
@@ -860,50 +722,36 @@ pub(super) fn exec_int_un<R: RegFile>(regs: &mut R, op: IntUnOp, dst: u16, src: 
 /// `bitfieldExtract`/`bitfieldInsert` over every lane; offset and bits are read per lane.
 #[inline(never)]
 pub(super) fn exec_bitfield(regs: &mut [Lane16], op: Op) {
-    match op {
+    // `signed` is `Some` for extract and `None` for insert, which reads `insert` as its base.
+    let (dst, base, insert, offset, bits, signed) = match op {
         Op::BitfieldExtract {
             dst,
             val,
             offset,
             bits,
             signed,
-        } => {
-            let offset_arr = rd(regs, offset).to_u32_array();
-            let bits_arr = rd(regs, bits).to_u32_array();
-            let vals = rd(regs, val).to_u32_array();
-            let out: [u32; 16] = core::array::from_fn(|lane| {
-                bitfield_extract_word(
-                    vals[lane],
-                    offset_arr[lane] as i32,
-                    bits_arr[lane] as i32,
-                    signed,
-                )
-            });
-            wr(regs, dst, Lane16::from_array(out.map(f32::from_bits)));
-        }
+        } => (dst, val, 0, offset, bits, Some(signed)),
         Op::BitfieldInsert {
             dst,
             base,
             insert,
             offset,
             bits,
-        } => {
-            let offset_arr = rd(regs, offset).to_u32_array();
-            let bits_arr = rd(regs, bits).to_u32_array();
-            let bases = rd(regs, base).to_u32_array();
-            let inserts = rd(regs, insert).to_u32_array();
-            let out: [u32; 16] = core::array::from_fn(|lane| {
-                bitfield_insert_word(
-                    bases[lane],
-                    inserts[lane],
-                    offset_arr[lane] as i32,
-                    bits_arr[lane] as i32,
-                )
-            });
-            wr(regs, dst, Lane16::from_array(out.map(f32::from_bits)));
+        } => (dst, base, insert, offset, bits, None),
+        _ => return,
+    };
+    let offsets = rd(regs, offset).to_u32_array();
+    let counts = rd(regs, bits).to_u32_array();
+    let bases = rd(regs, base).to_u32_array();
+    let inserts = rd(regs, insert).to_u32_array();
+    let out: [u32; 16] = core::array::from_fn(|lane| {
+        let (off, n) = (offsets[lane] as i32, counts[lane] as i32);
+        match signed {
+            Some(s) => bitfield_extract_word(bases[lane], off, n, s),
+            None => bitfield_insert_word(bases[lane], inserts[lane], off, n),
         }
-        _ => {}
-    }
+    });
+    wr(regs, dst, Lane16::from_array(out.map(f32::from_bits)));
 }
 
 /// One `BitCast` lane. Raw 32-bit words preserve every bit, including NaNs, subnormals and
@@ -917,42 +765,26 @@ pub(super) fn bit_cast_lane(l: Lane4, _kind: BitCast) -> Lane4 {
 #[inline(always)]
 fn masked_write(regs: &mut [Lane16], dst: u16, v: Lane16, active: &Lane16, all_active: bool) {
     let old = rd(regs, dst);
-    wr(
-        regs,
-        dst,
-        if all_active {
-            v
-        } else {
-            Lane16::select(*active, v, old)
-        },
-    );
+    wr(regs, dst, mask_select(active, all_active, v, old));
 }
 
 /// Masked ALU writes, outlined: a lane-varying `if` is common enough to keep this on the hot
 /// path, but its extra `select` still costs more than a plain write.
 #[inline(never)]
 pub(super) fn exec_masked_alu(regs: &mut [Lane16], op: Op, active: &Lane16, all_active: bool) {
+    macro_rules! masked {
+        ($dst:expr, $v:expr) => {
+            masked_write(regs, $dst, $v, active, all_active)
+        };
+    }
     match op {
-        Op::MaskedSub { dst, a, b } => {
-            let v = rd(regs, a).sub(rd(regs, b));
-            masked_write(regs, dst, v, active, all_active);
-        }
-        Op::MaskedMul { dst, a, b } => {
-            let v = rd(regs, a).mul(rd(regs, b));
-            masked_write(regs, dst, v, active, all_active);
-        }
+        Op::MaskedSub { dst, a, b } => masked!(dst, rd(regs, a).sub(rd(regs, b))),
+        Op::MaskedMul { dst, a, b } => masked!(dst, rd(regs, a).mul(rd(regs, b))),
         Op::MaskedMulAdd { dst, a, b, c } => {
-            let v = rd(regs, a).mul_add(rd(regs, b), rd(regs, c));
-            masked_write(regs, dst, v, active, all_active);
+            masked!(dst, rd(regs, a).mul_add(rd(regs, b), rd(regs, c)))
         }
-        Op::MaskedMov { dst, src } => {
-            let v = rd(regs, src);
-            masked_write(regs, dst, v, active, all_active);
-        }
-        Op::MaskedAdd { dst, a, b } => {
-            let v = rd(regs, a).add(rd(regs, b));
-            masked_write(regs, dst, v, active, all_active);
-        }
+        Op::MaskedMov { dst, src } => masked!(dst, rd(regs, src)),
+        Op::MaskedAdd { dst, a, b } => masked!(dst, rd(regs, a).add(rd(regs, b))),
         Op::MaskedClearIf { dst, cond } => {
             let mask = active.and(mask_from_nonzero(rd(regs, cond)));
             let old = rd(regs, dst);

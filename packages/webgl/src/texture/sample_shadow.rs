@@ -29,7 +29,6 @@ pub(super) fn compare_pass(func: u32, depth: f32, ref_z: f32) -> f32 {
     }
 }
 
-/// Evaluates one shadow comparison sample on a bit-encoded depth source.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn sample_shadow_compare<F: Fn(usize, usize) -> u32>(
@@ -74,7 +73,6 @@ fn sample_shadow_compare<F: Fn(usize, usize) -> u32>(
     }
 }
 
-/// Evaluates one shadow-comparison sample on a level with an explicit filter.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn sample_shadow_level_with_linear(
@@ -117,34 +115,21 @@ fn sample_shadow_level_with_linear(
     )
 }
 
-/// Per-quad mip plan for an implicit-LOD shadow lookup.
-#[derive(Clone, Copy)]
-struct ShadowMipPlan {
-    lo: usize,
-    hi: usize,
-    frac: f32,
-    linear: bool,
+/// Per-quad mip plan for an implicit-LOD shadow lookup: `(lo, hi, frac, linear)`.
+type ShadowMipPlan = (usize, usize, f32, bool);
+
+#[inline(always)]
+fn shadow_mip_plan(state: &SamplerState, lod: f32, max: usize) -> ShadowMipPlan {
+    let mag = !lod.is_finite() || lod <= 0.0;
+    let filter = if mag {
+        state.mag_filter
+    } else {
+        state.min_filter
+    };
+    let (lo, hi, frac) = mip_levels(lod, state.mip_filter, max);
+    (lo, hi, frac, filter == FilterMode::Linear)
 }
 
-impl ShadowMipPlan {
-    fn new(state: &SamplerState, lod: f32, max: usize) -> Self {
-        let mag = !lod.is_finite() || lod <= 0.0;
-        let linear = if mag {
-            state.mag_filter == FilterMode::Linear
-        } else {
-            state.min_filter == FilterMode::Linear
-        };
-        let (lo, hi, frac) = mip_levels(lod, state.mip_filter, max);
-        Self {
-            lo,
-            hi,
-            frac,
-            linear,
-        }
-    }
-}
-
-/// True when state samples a multi-level mip chain for this shadow window.
 #[inline(always)]
 fn shadow_mip_active(state: &SamplerState, window: &[MipLevel]) -> bool {
     state.mip_filter != MipFilterMode::None && window.len() > 1
@@ -160,22 +145,16 @@ pub(super) fn sample_shadow_lane(
     v_bits: u32,
     ref_bits: u32,
 ) -> f32 {
-    let Some((window, (w, h))) = tex.level_window(0, state) else {
+    let Some((window, _)) = tex.level_window(0, state) else {
         return 0.0;
     };
-    let Some(level) = window.first() else {
-        return 0.0;
-    };
-    let linear = state.min_filter == FilterMode::Linear || state.mag_filter == FilterMode::Linear;
-    sample_shadow_level_with_linear(
-        level,
-        w,
-        h,
-        0,
+    sample_shadow_window(
+        window,
+        None,
         state,
         state.wrap_s,
         state.wrap_t,
-        linear,
+        |_| 0,
         u_bits,
         v_bits,
         ref_bits,
@@ -271,44 +250,34 @@ fn sample_shadow_window<F: Fn(&MipLevel) -> usize>(
             ref_bits,
         );
     };
-    let Some(level) = window.get(plan.lo) else {
+    let sample = |idx: usize| {
+        let level = window.get(idx)?;
+        Some(sample_shadow_level_with_linear(
+            level,
+            level.width,
+            level.height,
+            offset(level),
+            state,
+            wrap_s,
+            wrap_t,
+            plan.3,
+            u_bits,
+            v_bits,
+            ref_bits,
+        ))
+    };
+    let Some(low) = sample(plan.0) else {
         return 0.0;
     };
-    let mut value = sample_shadow_level_with_linear(
-        level,
-        level.width,
-        level.height,
-        offset(level),
-        state,
-        wrap_s,
-        wrap_t,
-        plan.linear,
-        u_bits,
-        v_bits,
-        ref_bits,
-    );
-    if plan.hi != plan.lo {
-        if let Some(high) = window.get(plan.hi) {
-            let high_value = sample_shadow_level_with_linear(
-                high,
-                high.width,
-                high.height,
-                offset(high),
-                state,
-                wrap_s,
-                wrap_t,
-                plan.linear,
-                u_bits,
-                v_bits,
-                ref_bits,
-            );
-            value += (high_value - value) * plan.frac;
-        }
+    if plan.1 == plan.0 {
+        return low;
     }
-    value
+    match sample(plan.1) {
+        Some(high) => low + (high - low) * plan.2,
+        None => low,
+    }
 }
 
-/// Runs one per-lane closure over the live lanes of a 16-lane shadow batch.
 #[inline(always)]
 fn sample_shadow_quads<F: FnMut(usize, usize) -> f32>(active: &Lane16, mut sample: F) -> Lane16 {
     let mut out = [Lane4::zero(); 4];
@@ -338,63 +307,43 @@ pub(super) fn sample_cube_shadow_16_impl(
     active: &Lane16,
 ) -> Lane16 {
     let mip = state.mip_filter != MipFilterMode::None;
-    let mut out = [Lane4::zero(); 4];
-    for (q, dst) in out.iter_mut().enumerate() {
-        let act = active.0[q].to_f32s();
+    sample_shadow_quads(active, |q, l| {
         let xs = x.0[q].to_f32s();
         let ys = y.0[q].to_f32s();
         let zs = z.0[q].to_f32s();
-        let rs = ref_z.0[q].to_f32s();
-        let mut faces = [0usize; 4];
-        let mut ss = [0.5f32; 4];
-        let mut ts = [0.5f32; 4];
-        for l in 0..4 {
-            let (face, s, t) = cube_face(xs[l], ys[l], zs[l]);
-            faces[l] = face;
-            ss[l] = s;
-            ts[l] = t;
-        }
-        let (x_dx, x_dy) = quad_direction_derivatives(xs);
-        let (y_dx, y_dy) = quad_direction_derivatives(ys);
-        let (z_dx, z_dy) = quad_direction_derivatives(zs);
-        let mut vals = [0.0f32; 4];
-        for l in 0..4 {
-            if act[l] == 0.0 {
-                continue;
-            }
-            let Some((window, (w, h))) = tex.level_window(faces[l], state) else {
-                continue;
-            };
-            let plan = (mip && window.len() > 1 && w != 0 && h != 0).then(|| {
-                let lod = cube_shadow_lane_lod(
-                    state,
-                    faces[l],
-                    [xs[l], ys[l], zs[l]],
-                    [x_dx[l], y_dx[l], z_dx[l]],
-                    [x_dy[l], y_dy[l], z_dy[l]],
-                    w,
-                    h,
-                );
-                ShadowMipPlan::new(state, lod, window.len() - 1)
-            });
-            vals[l] = sample_shadow_window(
-                window,
-                plan,
+        let (face, s, t) = cube_face(xs[l], ys[l], zs[l]);
+        let Some((window, (w, h))) = tex.level_window(face, state) else {
+            return 0.0;
+        };
+        let plan = (mip && window.len() > 1 && w != 0 && h != 0).then(|| {
+            let (x_dx, x_dy) = quad_direction_derivatives(xs);
+            let (y_dx, y_dy) = quad_direction_derivatives(ys);
+            let (z_dx, z_dy) = quad_direction_derivatives(zs);
+            let lod = cube_shadow_lane_lod(
                 state,
-                WrapMode::ClampToEdge,
-                WrapMode::ClampToEdge,
-                |_| 0,
-                ss[l].to_bits(),
-                ts[l].to_bits(),
-                rs[l].to_bits(),
+                face,
+                [xs[l], ys[l], zs[l]],
+                [x_dx[l], y_dx[l], z_dx[l]],
+                [x_dy[l], y_dy[l], z_dy[l]],
+                w,
+                h,
             );
-        }
-        *dst = Lane4::from_f32s(vals[0], vals[1], vals[2], vals[3]);
-    }
-    Lane16(out)
+            shadow_mip_plan(state, lod, window.len() - 1)
+        });
+        sample_shadow_window(
+            window,
+            plan,
+            state,
+            WrapMode::ClampToEdge,
+            WrapMode::ClampToEdge,
+            |_| 0,
+            s.to_bits(),
+            t.to_bits(),
+            lane_f32(ref_z.0[q], l).to_bits(),
+        )
+    })
 }
 
-/// Batched 2D or 2D-array shadow comparison over the sampler's reachable mip window.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn sample_shadow_2d_batch(
@@ -416,7 +365,7 @@ fn sample_shadow_2d_batch(
     let max = window.len() - 1;
     let plans: [Option<ShadowMipPlan>; 4] = core::array::from_fn(|q| {
         (mip && active.0[q].any_true())
-            .then(|| ShadowMipPlan::new(state, state.implicit_lod(u.0[q], v.0[q], w, h), max))
+            .then(|| shadow_mip_plan(state, state.implicit_lod(u.0[q], v.0[q], w, h), max))
     });
     sample_shadow_quads(active, |q, l| {
         let (u_bits, v_bits, ref_bits) = (
@@ -494,7 +443,6 @@ impl ClampNearestAxis {
         }
     }
 
-    /// Nearest taps for one `CLAMP_TO_EDGE` axis, matching `wrap_index`'s clamp bit for bit.
     #[inline(always)]
     pub(super) fn taps(self, c: Lane4) -> Tap4 {
         let x = c.mul(self.size_f);
@@ -512,13 +460,11 @@ impl ClampNearestAxis {
     }
 }
 
-/// Nearest taps for one `CLAMP_TO_EDGE` axis, matching `wrap_index`'s clamp bit for bit.
 #[inline(always)]
 pub(super) fn clamp_nearest_taps(c: Lane4, max: i32) -> Tap4 {
     ClampNearestAxis::new(max).taps(c)
 }
 
-/// Bilinear taps for one `CLAMP_TO_EDGE` axis, matching `wrap_coord`'s clamp bit for bit.
 #[inline(always)]
 pub(super) fn clamp_linear_taps(c: Lane4, max: i32) -> QuadAxis {
     let x = c
@@ -554,9 +500,7 @@ pub(super) fn clamp_linear_taps(c: Lane4, max: i32) -> QuadAxis {
     }
 }
 
-/// Resolves a bound unit to the compact depth shadow kernel a tap run can reuse.
-/// Conditions mirror the `CompareRefToTexture`, matching-filter, clamp-to-edge,
-/// base-level-zero subset; anything else keeps the general shadow path.
+/// Resolves a bound unit to the compact depth shadow kernel when it fits.
 pub(super) fn resolve_fast_shadow<'a>(
     tex: &'a Texture,
     state: &SamplerState,
@@ -605,8 +549,7 @@ pub(super) fn resolve_fast_shadow<'a>(
 }
 
 impl FastShadowUnit<'_> {
-    /// Samples each live quad of a 16-lane batch, on the kernel
-    /// sample_2d_shadow_16_impl would have reached for this resolved unit.
+    /// Samples each live quad of a 16-lane batch through the resolved depth kernel.
     #[inline(never)]
     pub fn sample_16(&self, u: &Lane16, v: &Lane16, ref_z: &Lane16, active: &Lane16) -> Lane16 {
         let (w, h) = (self.width, self.height);

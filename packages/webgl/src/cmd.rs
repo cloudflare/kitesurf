@@ -11,10 +11,29 @@ use crate::gl::GlContext;
 use crate::shader::ir::MAX_MRT_OUTPUTS;
 use std::cell::RefCell;
 
-/// Wire-format opcode for one command; values are stable.
-#[repr(u8)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CmdOp {
+/// Generates the opcode enum and its byte decoder from one stable table.
+macro_rules! cmd_ops {
+    ($($name:ident = $value:literal),* $(,)?) => {
+        /// Wire-format opcode for one command; values are stable.
+        #[repr(u8)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum CmdOp {
+            $($name = $value,)*
+        }
+
+        impl CmdOp {
+            /// Decodes an opcode byte, returning `None` for unknown values.
+            pub fn from_u8(byte: u8) -> Option<Self> {
+                Some(match byte {
+                    $($value => Self::$name,)*
+                    _ => return None,
+                })
+            }
+        }
+    };
+}
+
+cmd_ops! {
     Enable = 1,
     Disable = 2,
     Viewport = 3,
@@ -111,109 +130,6 @@ pub enum CmdOp {
     CompressedTexSubImage3D = 94,
 }
 
-impl CmdOp {
-    /// Decodes an opcode byte, returning `None` for unknown values.
-    pub fn from_u8(byte: u8) -> Option<Self> {
-        Some(match byte {
-            1 => Self::Enable,
-            2 => Self::Disable,
-            3 => Self::Viewport,
-            4 => Self::Scissor,
-            5 => Self::ColorMask,
-            6 => Self::DepthMask,
-            7 => Self::DepthFunc,
-            8 => Self::DepthRange,
-            9 => Self::ClearColor,
-            10 => Self::ClearDepth,
-            11 => Self::ClearStencil,
-            12 => Self::Clear,
-            13 => Self::BlendFunc,
-            14 => Self::BlendFuncSeparate,
-            15 => Self::BlendEquation,
-            16 => Self::BlendEquationSeparate,
-            17 => Self::BlendColor,
-            18 => Self::StencilFunc,
-            19 => Self::StencilFuncSeparate,
-            20 => Self::StencilOp,
-            21 => Self::StencilOpSeparate,
-            22 => Self::StencilMask,
-            23 => Self::StencilMaskSeparate,
-            24 => Self::CullFace,
-            25 => Self::FrontFace,
-            26 => Self::PolygonOffset,
-            27 => Self::LineWidth,
-            28 => Self::BindBuffer,
-            29 => Self::BufferData,
-            30 => Self::BufferDataZeroed,
-            31 => Self::BufferSubData,
-            32 => Self::BindBufferBase,
-            33 => Self::BindBufferRange,
-            34 => Self::BindVertexArray,
-            35 => Self::EnableVertexAttribArray,
-            36 => Self::DisableVertexAttribArray,
-            37 => Self::VertexAttribPointer,
-            38 => Self::VertexAttribIPointer,
-            39 => Self::VertexAttribDivisor,
-            40 => Self::VertexAttrib4f,
-            41 => Self::UseProgram,
-            42 => Self::UniformBlockBinding,
-            43 => Self::Uniform1fv,
-            44 => Self::Uniform2fv,
-            45 => Self::Uniform3fv,
-            46 => Self::Uniform4fv,
-            47 => Self::Uniform1iv,
-            48 => Self::Uniform2iv,
-            49 => Self::Uniform3iv,
-            50 => Self::Uniform4iv,
-            51 => Self::UniformMatrix2fv,
-            52 => Self::UniformMatrix3fv,
-            53 => Self::UniformMatrix4fv,
-            54 => Self::ActiveTexture,
-            55 => Self::BindTexture,
-            56 => Self::TexParameteri,
-            57 => Self::PixelStorei,
-            58 => Self::TexImage2D,
-            59 => Self::TexSubImage2D,
-            60 => Self::TexStorage2D,
-            61 => Self::GenerateMipmap,
-            62 => Self::BindSampler,
-            63 => Self::SamplerParameteri,
-            64 => Self::BindFramebuffer,
-            65 => Self::FramebufferTexture2D,
-            66 => Self::FramebufferRenderbuffer,
-            67 => Self::DrawBuffers,
-            68 => Self::ReadBuffer,
-            69 => Self::BindRenderbuffer,
-            70 => Self::RenderbufferStorage,
-            71 => Self::BlitFramebuffer,
-            72 => Self::DrawArrays,
-            73 => Self::DrawElements,
-            74 => Self::DrawArraysInstanced,
-            75 => Self::DrawElementsInstanced,
-            76 => Self::CopyBufferSubData,
-            77 => Self::ClearBufferfv,
-            78 => Self::CopyTexSubImage2D,
-            79 => Self::TexImage3D,
-            80 => Self::TexSubImage3D,
-            81 => Self::TexStorage3D,
-            82 => Self::FramebufferTextureLayer,
-            83 => Self::RenderbufferStorageMultisample,
-            84 => Self::InvalidateFramebuffer,
-            85 => Self::BindTransformFeedback,
-            86 => Self::BeginTransformFeedback,
-            87 => Self::EndTransformFeedback,
-            88 => Self::PauseTransformFeedback,
-            89 => Self::ResumeTransformFeedback,
-            90 => Self::SampleCoverage,
-            91 => Self::CompressedTexImage2D,
-            92 => Self::CompressedTexSubImage2D,
-            93 => Self::CompressedTexImage3D,
-            94 => Self::CompressedTexSubImage3D,
-            _ => return None,
-        })
-    }
-}
-
 /// Append-only encoder for one binary command buffer.
 #[derive(Clone, Debug, Default)]
 pub struct CmdWriter {
@@ -287,36 +203,432 @@ impl CmdWriter {
         }
     }
 
+    #[inline(always)]
+    fn push_field<T: PushArg>(&mut self, value: T) {
+        value.push_arg(self);
+    }
+}
+
+/// Pushes one command argument in its canonical little-endian wire encoding.
+trait PushArg {
+    fn push_arg(self, writer: &mut CmdWriter);
+}
+
+impl PushArg for u32 {
+    #[inline(always)]
+    fn push_arg(self, writer: &mut CmdWriter) {
+        writer.push_u32(self);
+    }
+}
+
+impl PushArg for i32 {
+    #[inline(always)]
+    fn push_arg(self, writer: &mut CmdWriter) {
+        writer.push_i32(self);
+    }
+}
+
+impl PushArg for f32 {
+    #[inline(always)]
+    fn push_arg(self, writer: &mut CmdWriter) {
+        writer.push_f32(self);
+    }
+}
+
+impl PushArg for bool {
+    #[inline(always)]
+    fn push_arg(self, writer: &mut CmdWriter) {
+        writer.push_u8(u8::from(self));
+    }
+}
+
+impl<'a> PushArg for &'a [u8] {
+    #[inline(always)]
+    fn push_arg(self, writer: &mut CmdWriter) {
+        writer.push_blob(self);
+    }
+}
+
+impl<'a> PushArg for &'a [f32] {
+    #[inline(always)]
+    fn push_arg(self, writer: &mut CmdWriter) {
+        writer.push_f32s(self);
+    }
+}
+
+impl<'a> PushArg for &'a [i32] {
+    #[inline(always)]
+    fn push_arg(self, writer: &mut CmdWriter) {
+        writer.push_i32s(self);
+    }
+}
+
+impl<'a> PushArg for &'a [u32] {
+    #[inline(always)]
+    fn push_arg(self, writer: &mut CmdWriter) {
+        writer.push_u32s(self);
+    }
+}
+
+/// A `null` pixel pointer encodes as a `0` flag with no blob, matching WebGL.
+impl<'a> PushArg for Option<&'a [u8]> {
+    #[inline(always)]
+    fn push_arg(self, writer: &mut CmdWriter) {
+        match self {
+            Some(data) => {
+                writer.push_u8(1);
+                writer.push_blob(data);
+            }
+            None => writer.push_u8(0),
+        }
+    }
+}
+
+/// Generates `CmdWriter` methods: one opcode byte, then each argument in order.
+macro_rules! writer_cmds {
+    ($(
+        $(#[$doc:meta])*
+        fn $name:ident($($arg:ident : $ty:ty),* $(,)?) => $op:ident;
+    )*) => {
+        impl CmdWriter {
+            $(
+                $(#[$doc])*
+                #[allow(clippy::too_many_arguments)]
+                pub fn $name(&mut self, $($arg: $ty),*) {
+                    self.push_op(CmdOp::$op);
+                    $(self.push_field($arg);)*
+                }
+            )*
+        }
+    };
+}
+
+writer_cmds! {
     /// Encodes `glEnable(cap)`.
-    pub fn enable(&mut self, cap: u32) {
-        self.push_op(CmdOp::Enable);
-        self.push_u32(cap);
-    }
-
+    fn enable(cap: u32) => Enable;
     /// Encodes `glDisable(cap)`.
-    pub fn disable(&mut self, cap: u32) {
-        self.push_op(CmdOp::Disable);
-        self.push_u32(cap);
-    }
-
+    fn disable(cap: u32) => Disable;
     /// Encodes `glViewport(x, y, width, height)`.
-    pub fn viewport(&mut self, x: i32, y: i32, width: i32, height: i32) {
-        self.push_op(CmdOp::Viewport);
-        self.push_i32(x);
-        self.push_i32(y);
-        self.push_i32(width);
-        self.push_i32(height);
-    }
-
+    fn viewport(
+        x: i32, y: i32, width: i32, height: i32
+    ) => Viewport;
     /// Encodes `glScissor(x, y, width, height)`.
-    pub fn scissor(&mut self, x: i32, y: i32, width: i32, height: i32) {
-        self.push_op(CmdOp::Scissor);
-        self.push_i32(x);
-        self.push_i32(y);
-        self.push_i32(width);
-        self.push_i32(height);
-    }
+    fn scissor(
+        x: i32, y: i32, width: i32, height: i32
+    ) => Scissor;
+    /// Encodes `glDepthMask(flag)`.
+    fn depth_mask(flag: bool) => DepthMask;
+    /// Encodes `glDepthFunc(func)`.
+    fn depth_func(func: u32) => DepthFunc;
+    /// Encodes `glDepthRange(near, far)`.
+    fn depth_range(near: f32, far: f32) => DepthRange;
+    /// Encodes `glClearColor(r, g, b, a)`.
+    fn clear_color(
+        red: f32, green: f32, blue: f32, alpha: f32
+    ) => ClearColor;
+    /// Encodes `glClearDepth(depth)`.
+    fn clear_depth(depth: f32) => ClearDepth;
+    /// Encodes `glClearStencil(value)`.
+    fn clear_stencil(value: i32) => ClearStencil;
+    /// Encodes `glClear(mask)`; named `clear_bits` because `clear` resets the buffer.
+    fn clear_bits(mask: u32) => Clear;
+    /// Encodes `glBlendFunc(sfactor, dfactor)`.
+    fn blend_func(sfactor: u32, dfactor: u32) => BlendFunc;
+    /// Encodes `glBlendFuncSeparate`.
+    fn blend_func_separate(
+        src_rgb: u32, dst_rgb: u32, src_alpha: u32, dst_alpha: u32
+    ) => BlendFuncSeparate;
+    /// Encodes `glBlendEquation(mode)`.
+    fn blend_equation(mode: u32) => BlendEquation;
+    /// Encodes `glBlendEquationSeparate(rgb, alpha)`.
+    fn blend_equation_separate(rgb: u32, alpha: u32) => BlendEquationSeparate;
+    /// Encodes `glBlendColor(r, g, b, a)`.
+    fn blend_color(
+        red: f32, green: f32, blue: f32, alpha: f32
+    ) => BlendColor;
+    /// Encodes `glStencilFunc(func, ref_value, mask)`.
+    fn stencil_func(func: u32, ref_value: i32, mask: u32) => StencilFunc;
+    /// Encodes `glStencilFuncSeparate`.
+    fn stencil_func_separate(
+        face: u32, func: u32, ref_value: i32, mask: u32
+    ) => StencilFuncSeparate;
+    /// Encodes `glStencilOp(fail, zfail, zpass)`.
+    fn stencil_op(fail: u32, zfail: u32, zpass: u32) => StencilOp;
+    /// Encodes `glStencilOpSeparate`.
+    fn stencil_op_separate(
+        face: u32, fail: u32, zfail: u32, zpass: u32
+    ) => StencilOpSeparate;
+    /// Encodes `glStencilMask(mask)`.
+    fn stencil_mask(mask: u32) => StencilMask;
+    /// Encodes `glStencilMaskSeparate(face, mask)`.
+    fn stencil_mask_separate(face: u32, mask: u32) => StencilMaskSeparate;
+    /// Encodes `glCullFace(mode)`.
+    fn cull_face(mode: u32) => CullFace;
+    /// Encodes `glFrontFace(mode)`.
+    fn front_face(mode: u32) => FrontFace;
+    /// Encodes `glPolygonOffset(factor, units)`.
+    fn polygon_offset(factor: f32, units: f32) => PolygonOffset;
+    /// Encodes `glLineWidth(width)`.
+    fn line_width(width: f32) => LineWidth;
+    /// Encodes `glBindBuffer(target, id)`.
+    fn bind_buffer(target: u32, id: u32) => BindBuffer;
+    /// Encodes `glBufferData(target, data)`.
+    fn buffer_data(target: u32, data: &[u8]) => BufferData;
+    /// Encodes `glBufferData(target, size, null)`, zero-filled on the context side.
+    fn buffer_data_zeroed(target: u32, size: u32) => BufferDataZeroed;
+    /// Encodes `glBufferSubData(target, offset, data)`.
+    fn buffer_sub_data(
+        target: u32, offset: u32, data: &[u8]
+    ) => BufferSubData;
+    /// Encodes `glBindBufferBase(target, index, id)`.
+    fn bind_buffer_base(target: u32, index: u32, id: u32) => BindBufferBase;
+    /// Encodes `glBindBufferRange(target, index, id, offset, size)`.
+    fn bind_buffer_range(
+        target: u32, index: u32, id: u32, offset: u32, size: u32
+    ) => BindBufferRange;
+    /// Encodes `glBindVertexArray(id)`.
+    fn bind_vertex_array(id: u32) => BindVertexArray;
+    /// Encodes `glEnableVertexAttribArray(location)`.
+    fn enable_vertex_attrib_array(location: u32) => EnableVertexAttribArray;
+    /// Encodes `glDisableVertexAttribArray(location)`.
+    fn disable_vertex_attrib_array(location: u32) => DisableVertexAttribArray;
+    /// Encodes `glVertexAttribPointer`.
+    fn vertex_attrib_pointer(
+        location: u32, size: i32, ty: u32,
+        normalized: bool, stride: i32, offset: u32
+    ) => VertexAttribPointer;
+    /// Encodes `glVertexAttribIPointer`.
+    fn vertex_attrib_i_pointer(
+        location: u32, size: i32, ty: u32, stride: i32, offset: u32
+    ) => VertexAttribIPointer;
+    /// Encodes `glVertexAttribDivisor(location, divisor)`.
+    fn vertex_attrib_divisor(location: u32, divisor: u32) => VertexAttribDivisor;
+    /// Encodes `glVertexAttrib4f(location, x, y, z, w)`.
+    fn vertex_attrib_4f(
+        location: u32, x: f32, y: f32, z: f32, w: f32
+    ) => VertexAttrib4f;
+    /// Encodes `glUseProgram(program)`.
+    fn use_program(program: u32) => UseProgram;
+    /// Encodes `glUniformBlockBinding(program, block, binding)`.
+    fn uniform_block_binding(
+        program: u32, block: u32, binding: u32
+    ) => UniformBlockBinding;
+    /// Encodes `glUniform1fv(location, values)`.
+    fn uniform1fv(location: i32, values: &[f32]) => Uniform1fv;
+    /// Encodes `glUniform2fv(location, values)`.
+    fn uniform2fv(location: i32, values: &[f32]) => Uniform2fv;
+    /// Encodes `glUniform3fv(location, values)`.
+    fn uniform3fv(location: i32, values: &[f32]) => Uniform3fv;
+    /// Encodes `glUniform4fv(location, values)`.
+    fn uniform4fv(location: i32, values: &[f32]) => Uniform4fv;
+    /// Encodes `glUniform1iv(location, values)`.
+    fn uniform1iv(location: i32, values: &[i32]) => Uniform1iv;
+    /// Encodes `glUniform2iv(location, values)`.
+    fn uniform2iv(location: i32, values: &[i32]) => Uniform2iv;
+    /// Encodes `glUniform3iv(location, values)`.
+    fn uniform3iv(location: i32, values: &[i32]) => Uniform3iv;
+    /// Encodes `glUniform4iv(location, values)`.
+    fn uniform4iv(location: i32, values: &[i32]) => Uniform4iv;
+    /// Encodes `glUniformMatrix2fv(location, transpose, values)`.
+    fn uniform_matrix2fv(
+        location: i32, transpose: bool, values: &[f32]
+    ) => UniformMatrix2fv;
+    /// Encodes `glUniformMatrix3fv(location, transpose, values)`.
+    fn uniform_matrix3fv(
+        location: i32, transpose: bool, values: &[f32]
+    ) => UniformMatrix3fv;
+    /// Encodes `glUniformMatrix4fv(location, transpose, values)`.
+    fn uniform_matrix4fv(
+        location: i32, transpose: bool, values: &[f32]
+    ) => UniformMatrix4fv;
+}
 
+writer_cmds! {
+    /// Encodes `glActiveTexture(unit)`.
+    fn active_texture(unit: u32) => ActiveTexture;
+    /// Encodes `glBindTexture(target, id)`.
+    fn bind_texture(target: u32, id: u32) => BindTexture;
+    /// Encodes `glTexParameteri(target, pname, param)`.
+    fn tex_parameteri(target: u32, pname: u32, param: i32) => TexParameteri;
+    /// Encodes `glPixelStorei(pname, param)`.
+    fn pixel_storei(pname: u32, param: i32) => PixelStorei;
+    /// Encodes `glTexImage2D`; `None` data matches a `null` pixel pointer.
+    fn tex_image_2d(
+        target: u32, level: i32, internal_format: u32,
+        width: i32, height: i32, format: u32, ty: u32, data: Option<&[u8]>
+    ) => TexImage2D;
+    /// Encodes `glTexSubImage2D`.
+    fn tex_sub_image_2d(
+        target: u32, level: i32, x: i32, y: i32,
+        width: i32, height: i32, format: u32, ty: u32, data: &[u8]
+    ) => TexSubImage2D;
+    /// Encodes `glTexStorage2D`.
+    fn tex_storage_2d(
+        target: u32, levels: i32, internal_format: u32, width: i32, height: i32
+    ) => TexStorage2D;
+    /// Encodes `glGenerateMipmap(target)`.
+    fn generate_mipmap(target: u32) => GenerateMipmap;
+    /// Encodes `glBindSampler(unit, id)`.
+    fn bind_sampler(unit: u32, id: u32) => BindSampler;
+    /// Encodes `glSamplerParameteri(sampler, pname, param)`.
+    fn sampler_parameteri(
+        sampler: u32, pname: u32, param: i32
+    ) => SamplerParameteri;
+    /// Encodes `glBindFramebuffer(target, id)`.
+    fn bind_framebuffer(target: u32, id: u32) => BindFramebuffer;
+    /// Encodes `glFramebufferTexture2D`.
+    fn framebuffer_texture_2d(
+        target: u32, attachment: u32, textarget: u32, texture: u32, level: i32
+    ) => FramebufferTexture2D;
+    /// Encodes `glFramebufferRenderbuffer`.
+    fn framebuffer_renderbuffer(
+        target: u32, attachment: u32,
+        renderbuffer_target: u32, renderbuffer: u32
+    ) => FramebufferRenderbuffer;
+    /// Encodes `glDrawBuffers(buffers)`.
+    fn draw_buffers(buffers: &[u32]) => DrawBuffers;
+    /// Encodes `glReadBuffer(src)`.
+    fn read_buffer(src: u32) => ReadBuffer;
+    /// Encodes `glBindRenderbuffer(target, id)`.
+    fn bind_renderbuffer(target: u32, id: u32) => BindRenderbuffer;
+    /// Encodes `glRenderbufferStorage(target, internal_format, width, height)`.
+    fn renderbuffer_storage(
+        target: u32, internal_format: u32, width: i32, height: i32
+    ) => RenderbufferStorage;
+    /// Encodes `glBlitFramebuffer`.
+    fn blit_framebuffer(
+        src_x0: i32, src_y0: i32, src_x1: i32, src_y1: i32,
+        dst_x0: i32, dst_y0: i32, dst_x1: i32, dst_y1: i32,
+        mask: u32, filter: u32
+    ) => BlitFramebuffer;
+    /// Encodes `glDrawArrays(mode, first, count)`.
+    fn draw_arrays(mode: u32, first: i32, count: i32) => DrawArrays;
+    /// Encodes `glDrawElements(mode, count, type, offset)`.
+    fn draw_elements(
+        mode: u32, count: i32, ty: u32, offset: u32
+    ) => DrawElements;
+    /// Encodes `glDrawArraysInstanced(mode, first, count, instance_count)`.
+    fn draw_arrays_instanced(
+        mode: u32, first: i32, count: i32, instance_count: i32
+    ) => DrawArraysInstanced;
+    /// Encodes `glDrawElementsInstanced`.
+    fn draw_elements_instanced(
+        mode: u32, count: i32, ty: u32, offset: u32, instance_count: i32
+    ) => DrawElementsInstanced;
+    /// Encodes `glCopyBufferSubData`.
+    fn copy_buffer_sub_data(
+        read_target: u32, write_target: u32,
+        read_offset: u32, write_offset: u32, size: u32
+    ) => CopyBufferSubData;
+    /// Encodes `glClearBufferfv`.
+    fn clear_bufferfv(
+        buffer: u32, drawbuffer: u32, values: &[f32]
+    ) => ClearBufferfv;
+    /// Encodes `glCopyTexSubImage2D`.
+    fn copy_tex_sub_image_2d(
+        target: u32, level: i32, xoffset: i32, yoffset: i32,
+        x: i32, y: i32, width: i32, height: i32
+    ) => CopyTexSubImage2D;
+    /// Encodes `glTexImage3D`; `None` data matches a `null` pixel pointer.
+    fn tex_image_3d(
+        target: u32, level: i32, internal_format: u32, width: i32, height: i32,
+        depth: i32, format: u32, ty: u32, data: Option<&[u8]>
+    ) => TexImage3D;
+    /// Encodes `glTexSubImage3D`.
+    fn tex_sub_image_3d(
+        target: u32, level: i32, x: i32, y: i32, z: i32, width: i32,
+        height: i32, depth: i32, format: u32, ty: u32, data: &[u8]
+    ) => TexSubImage3D;
+    /// Encodes `glTexStorage3D`.
+    fn tex_storage_3d(
+        target: u32, levels: i32, internal_format: u32,
+        width: i32, height: i32, depth: i32
+    ) => TexStorage3D;
+    /// Encodes `glFramebufferTextureLayer`.
+    fn framebuffer_texture_layer(
+        target: u32, attachment: u32, texture: u32, level: i32, layer: i32
+    ) => FramebufferTextureLayer;
+    /// Encodes `glRenderbufferStorageMultisample`.
+    fn renderbuffer_storage_multisample(
+        target: u32, samples: i32, internal_format: u32, width: i32, height: i32
+    ) => RenderbufferStorageMultisample;
+    /// Encodes `glInvalidateFramebuffer(target, attachments)`.
+    fn invalidate_framebuffer(
+        target: u32, attachments: &[u32]
+    ) => InvalidateFramebuffer;
+    /// Encodes `glBindTransformFeedback(target, id)`.
+    fn bind_transform_feedback(
+        target: u32, id: u32
+    ) => BindTransformFeedback;
+    /// Encodes `glBeginTransformFeedback(primitiveMode)`.
+    fn begin_transform_feedback(
+        primitive_mode: u32
+    ) => BeginTransformFeedback;
+    /// Encodes `glEndTransformFeedback()`.
+    fn end_transform_feedback() => EndTransformFeedback;
+    /// Encodes `glPauseTransformFeedback()`.
+    fn pause_transform_feedback() => PauseTransformFeedback;
+    /// Encodes `glResumeTransformFeedback()`.
+    fn resume_transform_feedback() => ResumeTransformFeedback;
+}
+
+/// Generates the inline-blob and PBO overload pair of one compressed-texture op.
+macro_rules! compressed_cmds {
+    ($(
+        $(#[$doc:meta])*
+        fn $blob:ident / $pbo:ident => $op:ident($($arg:ident : $ty:ty),* $(,)?);
+    )*) => {
+        impl CmdWriter {
+            $(
+                $(#[$doc])*
+                #[allow(clippy::too_many_arguments)]
+                pub fn $blob(&mut self, $($arg: $ty),*, data: &[u8]) {
+                    self.push_op(CmdOp::$op);
+                    $(self.push_field($arg);)*
+                    self.push_compressed_blob(data);
+                }
+
+                /// Encodes the WebGL 2 PBO overload of the same command.
+                #[allow(clippy::too_many_arguments)]
+                pub fn $pbo(&mut self, $($arg: $ty),*, image_size: i32, offset: u32) {
+                    self.push_op(CmdOp::$op);
+                    $(self.push_field($arg);)*
+                    self.push_compressed_pbo(image_size, offset);
+                }
+            )*
+        }
+    };
+}
+
+compressed_cmds! {
+    /// Encodes `glCompressedTexImage2D` with inline block bytes.
+    fn compressed_tex_image_2d / compressed_tex_image_2d_pbo
+        => CompressedTexImage2D(
+            target: u32, level: i32, internal_format: u32,
+            width: i32, height: i32, border: i32
+        );
+    /// Encodes `glCompressedTexSubImage2D` with inline block bytes.
+    fn compressed_tex_sub_image_2d / compressed_tex_sub_image_2d_pbo
+        => CompressedTexSubImage2D(
+            target: u32, level: i32, x: i32, y: i32,
+            width: i32, height: i32, format: u32
+        );
+    /// Encodes `glCompressedTexImage3D` with inline block bytes.
+    fn compressed_tex_image_3d / compressed_tex_image_3d_pbo
+        => CompressedTexImage3D(
+            target: u32, level: i32, internal_format: u32,
+            width: i32, height: i32, depth: i32, border: i32
+        );
+    /// Encodes `glCompressedTexSubImage3D` with inline block bytes.
+    fn compressed_tex_sub_image_3d / compressed_tex_sub_image_3d_pbo
+        => CompressedTexSubImage3D(
+            target: u32, level: i32, x: i32, y: i32, z: i32,
+            width: i32, height: i32, depth: i32, format: u32
+        );
+}
+
+/// Commands whose arguments need custom packing rather than `PushArg` order.
+impl CmdWriter {
     /// Encodes `glColorMask`, packing the four flags into one byte.
     pub fn color_mask(&mut self, red: bool, green: bool, blue: bool, alpha: bool) {
         self.push_op(CmdOp::ColorMask);
@@ -325,777 +637,11 @@ impl CmdWriter {
         self.push_u8(mask);
     }
 
-    /// Encodes `glDepthMask(flag)`.
-    pub fn depth_mask(&mut self, flag: bool) {
-        self.push_op(CmdOp::DepthMask);
-        self.push_u8(u8::from(flag));
-    }
-
-    /// Encodes `glDepthFunc(func)`.
-    pub fn depth_func(&mut self, func: u32) {
-        self.push_op(CmdOp::DepthFunc);
-        self.push_u32(func);
-    }
-
-    /// Encodes `glDepthRange(near, far)`.
-    pub fn depth_range(&mut self, near: f32, far: f32) {
-        self.push_op(CmdOp::DepthRange);
-        self.push_f32(near);
-        self.push_f32(far);
-    }
-
-    /// Encodes `glClearColor(r, g, b, a)`.
-    pub fn clear_color(&mut self, red: f32, green: f32, blue: f32, alpha: f32) {
-        self.push_op(CmdOp::ClearColor);
-        self.push_f32(red);
-        self.push_f32(green);
-        self.push_f32(blue);
-        self.push_f32(alpha);
-    }
-
-    /// Encodes `glClearDepth(depth)`.
-    pub fn clear_depth(&mut self, depth: f32) {
-        self.push_op(CmdOp::ClearDepth);
-        self.push_f32(depth);
-    }
-
-    /// Encodes `glClearStencil(value)`.
-    pub fn clear_stencil(&mut self, value: i32) {
-        self.push_op(CmdOp::ClearStencil);
-        self.push_i32(value);
-    }
-
-    /// Encodes `glClear(mask)`; named `clear_bits` because `clear` resets the buffer.
-    pub fn clear_bits(&mut self, mask: u32) {
-        self.push_op(CmdOp::Clear);
-        self.push_u32(mask);
-    }
-
-    /// Encodes `glBlendFunc(sfactor, dfactor)`.
-    pub fn blend_func(&mut self, sfactor: u32, dfactor: u32) {
-        self.push_op(CmdOp::BlendFunc);
-        self.push_u32(sfactor);
-        self.push_u32(dfactor);
-    }
-
-    /// Encodes `glBlendFuncSeparate`.
-    pub fn blend_func_separate(
-        &mut self,
-        src_rgb: u32,
-        dst_rgb: u32,
-        src_alpha: u32,
-        dst_alpha: u32,
-    ) {
-        self.push_op(CmdOp::BlendFuncSeparate);
-        self.push_u32(src_rgb);
-        self.push_u32(dst_rgb);
-        self.push_u32(src_alpha);
-        self.push_u32(dst_alpha);
-    }
-
-    /// Encodes `glBlendEquation(mode)`.
-    pub fn blend_equation(&mut self, mode: u32) {
-        self.push_op(CmdOp::BlendEquation);
-        self.push_u32(mode);
-    }
-
-    /// Encodes `glBlendEquationSeparate(rgb, alpha)`.
-    pub fn blend_equation_separate(&mut self, rgb: u32, alpha: u32) {
-        self.push_op(CmdOp::BlendEquationSeparate);
-        self.push_u32(rgb);
-        self.push_u32(alpha);
-    }
-
-    /// Encodes `glBlendColor(r, g, b, a)`.
-    pub fn blend_color(&mut self, red: f32, green: f32, blue: f32, alpha: f32) {
-        self.push_op(CmdOp::BlendColor);
-        self.push_f32(red);
-        self.push_f32(green);
-        self.push_f32(blue);
-        self.push_f32(alpha);
-    }
-
-    /// Encodes `glStencilFunc(func, ref_value, mask)`.
-    pub fn stencil_func(&mut self, func: u32, ref_value: i32, mask: u32) {
-        self.push_op(CmdOp::StencilFunc);
-        self.push_u32(func);
-        self.push_i32(ref_value);
-        self.push_u32(mask);
-    }
-
-    /// Encodes `glStencilFuncSeparate`.
-    pub fn stencil_func_separate(&mut self, face: u32, func: u32, ref_value: i32, mask: u32) {
-        self.push_op(CmdOp::StencilFuncSeparate);
-        self.push_u32(face);
-        self.push_u32(func);
-        self.push_i32(ref_value);
-        self.push_u32(mask);
-    }
-
-    /// Encodes `glStencilOp(fail, zfail, zpass)`.
-    pub fn stencil_op(&mut self, fail: u32, zfail: u32, zpass: u32) {
-        self.push_op(CmdOp::StencilOp);
-        self.push_u32(fail);
-        self.push_u32(zfail);
-        self.push_u32(zpass);
-    }
-
-    /// Encodes `glStencilOpSeparate`.
-    pub fn stencil_op_separate(&mut self, face: u32, fail: u32, zfail: u32, zpass: u32) {
-        self.push_op(CmdOp::StencilOpSeparate);
-        self.push_u32(face);
-        self.push_u32(fail);
-        self.push_u32(zfail);
-        self.push_u32(zpass);
-    }
-
-    /// Encodes `glStencilMask(mask)`.
-    pub fn stencil_mask(&mut self, mask: u32) {
-        self.push_op(CmdOp::StencilMask);
-        self.push_u32(mask);
-    }
-
-    /// Encodes `glStencilMaskSeparate(face, mask)`.
-    pub fn stencil_mask_separate(&mut self, face: u32, mask: u32) {
-        self.push_op(CmdOp::StencilMaskSeparate);
-        self.push_u32(face);
-        self.push_u32(mask);
-    }
-
-    /// Encodes `glCullFace(mode)`.
-    pub fn cull_face(&mut self, mode: u32) {
-        self.push_op(CmdOp::CullFace);
-        self.push_u32(mode);
-    }
-
-    /// Encodes `glFrontFace(mode)`.
-    pub fn front_face(&mut self, mode: u32) {
-        self.push_op(CmdOp::FrontFace);
-        self.push_u32(mode);
-    }
-
-    /// Encodes `glPolygonOffset(factor, units)`.
-    pub fn polygon_offset(&mut self, factor: f32, units: f32) {
-        self.push_op(CmdOp::PolygonOffset);
-        self.push_f32(factor);
-        self.push_f32(units);
-    }
-
-    /// Encodes `glLineWidth(width)`.
-    pub fn line_width(&mut self, width: f32) {
-        self.push_op(CmdOp::LineWidth);
-        self.push_f32(width);
-    }
-
-    /// Encodes `glBindBuffer(target, id)`.
-    pub fn bind_buffer(&mut self, target: u32, id: u32) {
-        self.push_op(CmdOp::BindBuffer);
-        self.push_u32(target);
-        self.push_u32(id);
-    }
-
-    /// Encodes `glBufferData(target, data)`.
-    pub fn buffer_data(&mut self, target: u32, data: &[u8]) {
-        self.push_op(CmdOp::BufferData);
-        self.push_u32(target);
-        self.push_blob(data);
-    }
-
-    /// Encodes `glBufferData(target, size, null)`, zero-filled on the context side.
-    pub fn buffer_data_zeroed(&mut self, target: u32, size: u32) {
-        self.push_op(CmdOp::BufferDataZeroed);
-        self.push_u32(target);
-        self.push_u32(size);
-    }
-
-    /// Encodes `glBufferSubData(target, offset, data)`.
-    pub fn buffer_sub_data(&mut self, target: u32, offset: u32, data: &[u8]) {
-        self.push_op(CmdOp::BufferSubData);
-        self.push_u32(target);
-        self.push_u32(offset);
-        self.push_blob(data);
-    }
-
-    /// Encodes `glBindBufferBase(target, index, id)`.
-    pub fn bind_buffer_base(&mut self, target: u32, index: u32, id: u32) {
-        self.push_op(CmdOp::BindBufferBase);
-        self.push_u32(target);
-        self.push_u32(index);
-        self.push_u32(id);
-    }
-
-    /// Encodes `glBindBufferRange(target, index, id, offset, size)`.
-    pub fn bind_buffer_range(&mut self, target: u32, index: u32, id: u32, offset: u32, size: u32) {
-        self.push_op(CmdOp::BindBufferRange);
-        self.push_u32(target);
-        self.push_u32(index);
-        self.push_u32(id);
-        self.push_u32(offset);
-        self.push_u32(size);
-    }
-
-    /// Encodes `glBindVertexArray(id)`.
-    pub fn bind_vertex_array(&mut self, id: u32) {
-        self.push_op(CmdOp::BindVertexArray);
-        self.push_u32(id);
-    }
-
-    /// Encodes `glEnableVertexAttribArray(location)`.
-    pub fn enable_vertex_attrib_array(&mut self, location: u32) {
-        self.push_op(CmdOp::EnableVertexAttribArray);
-        self.push_u32(location);
-    }
-
-    /// Encodes `glDisableVertexAttribArray(location)`.
-    pub fn disable_vertex_attrib_array(&mut self, location: u32) {
-        self.push_op(CmdOp::DisableVertexAttribArray);
-        self.push_u32(location);
-    }
-
-    /// Encodes `glVertexAttribPointer`.
-    pub fn vertex_attrib_pointer(
-        &mut self,
-        location: u32,
-        size: i32,
-        ty: u32,
-        normalized: bool,
-        stride: i32,
-        offset: u32,
-    ) {
-        self.push_op(CmdOp::VertexAttribPointer);
-        self.push_u32(location);
-        self.push_i32(size);
-        self.push_u32(ty);
-        self.push_u8(u8::from(normalized));
-        self.push_i32(stride);
-        self.push_u32(offset);
-    }
-
-    /// Encodes `glVertexAttribIPointer`.
-    pub fn vertex_attrib_i_pointer(
-        &mut self,
-        location: u32,
-        size: i32,
-        ty: u32,
-        stride: i32,
-        offset: u32,
-    ) {
-        self.push_op(CmdOp::VertexAttribIPointer);
-        self.push_u32(location);
-        self.push_i32(size);
-        self.push_u32(ty);
-        self.push_i32(stride);
-        self.push_u32(offset);
-    }
-
-    /// Encodes `glVertexAttribDivisor(location, divisor)`.
-    pub fn vertex_attrib_divisor(&mut self, location: u32, divisor: u32) {
-        self.push_op(CmdOp::VertexAttribDivisor);
-        self.push_u32(location);
-        self.push_u32(divisor);
-    }
-
-    /// Encodes `glVertexAttrib4f(location, x, y, z, w)`.
-    pub fn vertex_attrib_4f(&mut self, location: u32, x: f32, y: f32, z: f32, w: f32) {
-        self.push_op(CmdOp::VertexAttrib4f);
-        self.push_u32(location);
-        self.push_f32(x);
-        self.push_f32(y);
-        self.push_f32(z);
-        self.push_f32(w);
-    }
-
-    /// Encodes `glUseProgram(program)`.
-    pub fn use_program(&mut self, program: u32) {
-        self.push_op(CmdOp::UseProgram);
-        self.push_u32(program);
-    }
-
-    /// Encodes `glUniformBlockBinding(program, block, binding)`.
-    pub fn uniform_block_binding(&mut self, program: u32, block: u32, binding: u32) {
-        self.push_op(CmdOp::UniformBlockBinding);
-        self.push_u32(program);
-        self.push_u32(block);
-        self.push_u32(binding);
-    }
-
-    /// Encodes `glUniform1fv(location, values)`.
-    pub fn uniform1fv(&mut self, location: i32, values: &[f32]) {
-        self.push_op(CmdOp::Uniform1fv);
-        self.push_i32(location);
-        self.push_f32s(values);
-    }
-
-    /// Encodes `glUniform2fv(location, values)`.
-    pub fn uniform2fv(&mut self, location: i32, values: &[f32]) {
-        self.push_op(CmdOp::Uniform2fv);
-        self.push_i32(location);
-        self.push_f32s(values);
-    }
-
-    /// Encodes `glUniform3fv(location, values)`.
-    pub fn uniform3fv(&mut self, location: i32, values: &[f32]) {
-        self.push_op(CmdOp::Uniform3fv);
-        self.push_i32(location);
-        self.push_f32s(values);
-    }
-
-    /// Encodes `glUniform4fv(location, values)`.
-    pub fn uniform4fv(&mut self, location: i32, values: &[f32]) {
-        self.push_op(CmdOp::Uniform4fv);
-        self.push_i32(location);
-        self.push_f32s(values);
-    }
-
-    /// Encodes `glUniform1iv(location, values)`.
-    pub fn uniform1iv(&mut self, location: i32, values: &[i32]) {
-        self.push_op(CmdOp::Uniform1iv);
-        self.push_i32(location);
-        self.push_i32s(values);
-    }
-
-    /// Encodes `glUniform2iv(location, values)`.
-    pub fn uniform2iv(&mut self, location: i32, values: &[i32]) {
-        self.push_op(CmdOp::Uniform2iv);
-        self.push_i32(location);
-        self.push_i32s(values);
-    }
-
-    /// Encodes `glUniform3iv(location, values)`.
-    pub fn uniform3iv(&mut self, location: i32, values: &[i32]) {
-        self.push_op(CmdOp::Uniform3iv);
-        self.push_i32(location);
-        self.push_i32s(values);
-    }
-
-    /// Encodes `glUniform4iv(location, values)`.
-    pub fn uniform4iv(&mut self, location: i32, values: &[i32]) {
-        self.push_op(CmdOp::Uniform4iv);
-        self.push_i32(location);
-        self.push_i32s(values);
-    }
-
-    /// Encodes `glUniformMatrix2fv(location, transpose, values)`.
-    pub fn uniform_matrix2fv(&mut self, location: i32, transpose: bool, values: &[f32]) {
-        self.push_op(CmdOp::UniformMatrix2fv);
-        self.push_i32(location);
-        self.push_u8(u8::from(transpose));
-        self.push_f32s(values);
-    }
-
-    /// Encodes `glUniformMatrix3fv(location, transpose, values)`.
-    pub fn uniform_matrix3fv(&mut self, location: i32, transpose: bool, values: &[f32]) {
-        self.push_op(CmdOp::UniformMatrix3fv);
-        self.push_i32(location);
-        self.push_u8(u8::from(transpose));
-        self.push_f32s(values);
-    }
-
-    /// Encodes `glUniformMatrix4fv(location, transpose, values)`.
-    pub fn uniform_matrix4fv(&mut self, location: i32, transpose: bool, values: &[f32]) {
-        self.push_op(CmdOp::UniformMatrix4fv);
-        self.push_i32(location);
-        self.push_u8(u8::from(transpose));
-        self.push_f32s(values);
-    }
-
-    /// Encodes `glActiveTexture(unit)`.
-    pub fn active_texture(&mut self, unit: u32) {
-        self.push_op(CmdOp::ActiveTexture);
-        self.push_u32(unit);
-    }
-
-    /// Encodes `glBindTexture(target, id)`.
-    pub fn bind_texture(&mut self, target: u32, id: u32) {
-        self.push_op(CmdOp::BindTexture);
-        self.push_u32(target);
-        self.push_u32(id);
-    }
-
-    /// Encodes `glTexParameteri(target, pname, param)`.
-    pub fn tex_parameteri(&mut self, target: u32, pname: u32, param: i32) {
-        self.push_op(CmdOp::TexParameteri);
-        self.push_u32(target);
-        self.push_u32(pname);
-        self.push_i32(param);
-    }
-
-    /// Encodes `glPixelStorei(pname, param)`.
-    pub fn pixel_storei(&mut self, pname: u32, param: i32) {
-        self.push_op(CmdOp::PixelStorei);
-        self.push_u32(pname);
-        self.push_i32(param);
-    }
-
-    /// Encodes `glTexImage2D`; `None` data matches a `null` pixel pointer.
-    #[allow(clippy::too_many_arguments)]
-    pub fn tex_image_2d(
-        &mut self,
-        target: u32,
-        level: i32,
-        internal_format: u32,
-        width: i32,
-        height: i32,
-        format: u32,
-        ty: u32,
-        data: Option<&[u8]>,
-    ) {
-        self.push_op(CmdOp::TexImage2D);
-        self.push_u32(target);
-        self.push_i32(level);
-        self.push_u32(internal_format);
-        self.push_i32(width);
-        self.push_i32(height);
-        self.push_u32(format);
-        self.push_u32(ty);
-        match data {
-            Some(data) => {
-                self.push_u8(1);
-                self.push_blob(data);
-            }
-            None => self.push_u8(0),
-        }
-    }
-
-    /// Encodes `glTexSubImage2D`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn tex_sub_image_2d(
-        &mut self,
-        target: u32,
-        level: i32,
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-        format: u32,
-        ty: u32,
-        data: &[u8],
-    ) {
-        self.push_op(CmdOp::TexSubImage2D);
-        self.push_u32(target);
-        self.push_i32(level);
-        self.push_i32(x);
-        self.push_i32(y);
-        self.push_i32(width);
-        self.push_i32(height);
-        self.push_u32(format);
-        self.push_u32(ty);
-        self.push_blob(data);
-    }
-
-    /// Encodes `glTexStorage2D`.
-    pub fn tex_storage_2d(
-        &mut self,
-        target: u32,
-        levels: i32,
-        internal_format: u32,
-        width: i32,
-        height: i32,
-    ) {
-        self.push_op(CmdOp::TexStorage2D);
-        self.push_u32(target);
-        self.push_i32(levels);
-        self.push_u32(internal_format);
-        self.push_i32(width);
-        self.push_i32(height);
-    }
-
-    /// Encodes `glGenerateMipmap(target)`.
-    pub fn generate_mipmap(&mut self, target: u32) {
-        self.push_op(CmdOp::GenerateMipmap);
-        self.push_u32(target);
-    }
-
-    /// Encodes `glBindSampler(unit, id)`.
-    pub fn bind_sampler(&mut self, unit: u32, id: u32) {
-        self.push_op(CmdOp::BindSampler);
-        self.push_u32(unit);
-        self.push_u32(id);
-    }
-
-    /// Encodes `glSamplerParameteri(sampler, pname, param)`.
-    pub fn sampler_parameteri(&mut self, sampler: u32, pname: u32, param: i32) {
-        self.push_op(CmdOp::SamplerParameteri);
-        self.push_u32(sampler);
-        self.push_u32(pname);
-        self.push_i32(param);
-    }
-
-    /// Encodes `glBindFramebuffer(target, id)`.
-    pub fn bind_framebuffer(&mut self, target: u32, id: u32) {
-        self.push_op(CmdOp::BindFramebuffer);
-        self.push_u32(target);
-        self.push_u32(id);
-    }
-
-    /// Encodes `glFramebufferTexture2D`.
-    pub fn framebuffer_texture_2d(
-        &mut self,
-        target: u32,
-        attachment: u32,
-        textarget: u32,
-        texture: u32,
-        level: i32,
-    ) {
-        self.push_op(CmdOp::FramebufferTexture2D);
-        self.push_u32(target);
-        self.push_u32(attachment);
-        self.push_u32(textarget);
-        self.push_u32(texture);
-        self.push_i32(level);
-    }
-
-    /// Encodes `glFramebufferRenderbuffer`.
-    pub fn framebuffer_renderbuffer(
-        &mut self,
-        target: u32,
-        attachment: u32,
-        renderbuffer_target: u32,
-        renderbuffer: u32,
-    ) {
-        self.push_op(CmdOp::FramebufferRenderbuffer);
-        self.push_u32(target);
-        self.push_u32(attachment);
-        self.push_u32(renderbuffer_target);
-        self.push_u32(renderbuffer);
-    }
-
-    /// Encodes `glDrawBuffers(buffers)`.
-    pub fn draw_buffers(&mut self, buffers: &[u32]) {
-        self.push_op(CmdOp::DrawBuffers);
-        self.push_u32s(buffers);
-    }
-
-    /// Encodes `glReadBuffer(src)`.
-    pub fn read_buffer(&mut self, src: u32) {
-        self.push_op(CmdOp::ReadBuffer);
-        self.push_u32(src);
-    }
-
-    /// Encodes `glBindRenderbuffer(target, id)`.
-    pub fn bind_renderbuffer(&mut self, target: u32, id: u32) {
-        self.push_op(CmdOp::BindRenderbuffer);
-        self.push_u32(target);
-        self.push_u32(id);
-    }
-
-    /// Encodes `glRenderbufferStorage(target, internal_format, width, height)`.
-    pub fn renderbuffer_storage(
-        &mut self,
-        target: u32,
-        internal_format: u32,
-        width: i32,
-        height: i32,
-    ) {
-        self.push_op(CmdOp::RenderbufferStorage);
-        self.push_u32(target);
-        self.push_u32(internal_format);
-        self.push_i32(width);
-        self.push_i32(height);
-    }
-
-    /// Encodes `glBlitFramebuffer`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn blit_framebuffer(
-        &mut self,
-        src_x0: i32,
-        src_y0: i32,
-        src_x1: i32,
-        src_y1: i32,
-        dst_x0: i32,
-        dst_y0: i32,
-        dst_x1: i32,
-        dst_y1: i32,
-        mask: u32,
-        filter: u32,
-    ) {
-        self.push_op(CmdOp::BlitFramebuffer);
-        for value in [
-            src_x0, src_y0, src_x1, src_y1, dst_x0, dst_y0, dst_x1, dst_y1,
-        ] {
-            self.push_i32(value);
-        }
-        self.push_u32(mask);
-        self.push_u32(filter);
-    }
-
-    /// Encodes `glDrawArrays(mode, first, count)`.
-    pub fn draw_arrays(&mut self, mode: u32, first: i32, count: i32) {
-        self.push_op(CmdOp::DrawArrays);
-        self.push_u32(mode);
-        self.push_i32(first);
-        self.push_i32(count);
-    }
-
-    /// Encodes `glDrawElements(mode, count, type, offset)`.
-    pub fn draw_elements(&mut self, mode: u32, count: i32, ty: u32, offset: u32) {
-        self.push_op(CmdOp::DrawElements);
-        self.push_u32(mode);
-        self.push_i32(count);
-        self.push_u32(ty);
-        self.push_u32(offset);
-    }
-
-    /// Encodes `glDrawArraysInstanced(mode, first, count, instance_count)`.
-    pub fn draw_arrays_instanced(
-        &mut self,
-        mode: u32,
-        first: i32,
-        count: i32,
-        instance_count: i32,
-    ) {
-        self.push_op(CmdOp::DrawArraysInstanced);
-        self.push_u32(mode);
-        self.push_i32(first);
-        self.push_i32(count);
-        self.push_i32(instance_count);
-    }
-
-    /// Encodes `glDrawElementsInstanced`.
-    pub fn draw_elements_instanced(
-        &mut self,
-        mode: u32,
-        count: i32,
-        ty: u32,
-        offset: u32,
-        instance_count: i32,
-    ) {
-        self.push_op(CmdOp::DrawElementsInstanced);
-        self.push_u32(mode);
-        self.push_i32(count);
-        self.push_u32(ty);
-        self.push_u32(offset);
-        self.push_i32(instance_count);
-    }
-
-    /// Encodes `glCopyBufferSubData`.
-    pub fn copy_buffer_sub_data(
-        &mut self,
-        read_target: u32,
-        write_target: u32,
-        read_offset: u32,
-        write_offset: u32,
-        size: u32,
-    ) {
-        self.push_op(CmdOp::CopyBufferSubData);
-        self.push_u32(read_target);
-        self.push_u32(write_target);
-        self.push_u32(read_offset);
-        self.push_u32(write_offset);
-        self.push_u32(size);
-    }
-
-    /// Encodes `glClearBufferfv`.
-    pub fn clear_bufferfv(&mut self, buffer: u32, drawbuffer: u32, values: &[f32]) {
-        self.push_op(CmdOp::ClearBufferfv);
-        self.push_u32(buffer);
-        self.push_u32(drawbuffer);
-        self.push_f32s(values);
-    }
-
-    /// Encodes `glCopyTexSubImage2D`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn copy_tex_sub_image_2d(
-        &mut self,
-        target: u32,
-        level: i32,
-        xoffset: i32,
-        yoffset: i32,
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-    ) {
-        self.push_op(CmdOp::CopyTexSubImage2D);
-        self.push_u32(target);
-        self.push_i32(level);
-        self.push_i32(xoffset);
-        self.push_i32(yoffset);
-        self.push_i32(x);
-        self.push_i32(y);
-        self.push_i32(width);
-        self.push_i32(height);
-    }
-
-    /// Encodes `glTexImage3D`; `None` data matches a `null` pixel pointer.
-    #[allow(clippy::too_many_arguments)]
-    pub fn tex_image_3d(
-        &mut self,
-        target: u32,
-        level: i32,
-        internal_format: u32,
-        width: i32,
-        height: i32,
-        depth: i32,
-        format: u32,
-        ty: u32,
-        data: Option<&[u8]>,
-    ) {
-        self.push_op(CmdOp::TexImage3D);
-        self.push_u32(target);
-        self.push_i32(level);
-        self.push_u32(internal_format);
-        self.push_i32(width);
-        self.push_i32(height);
-        self.push_i32(depth);
-        self.push_u32(format);
-        self.push_u32(ty);
-        match data {
-            Some(data) => {
-                self.push_u8(1);
-                self.push_blob(data);
-            }
-            None => self.push_u8(0),
-        }
-    }
-
-    /// Encodes `glTexSubImage3D`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn tex_sub_image_3d(
-        &mut self,
-        target: u32,
-        level: i32,
-        x: i32,
-        y: i32,
-        z: i32,
-        width: i32,
-        height: i32,
-        depth: i32,
-        format: u32,
-        ty: u32,
-        data: &[u8],
-    ) {
-        self.push_op(CmdOp::TexSubImage3D);
-        self.push_u32(target);
-        self.push_i32(level);
-        self.push_i32(x);
-        self.push_i32(y);
-        self.push_i32(z);
-        self.push_i32(width);
-        self.push_i32(height);
-        self.push_i32(depth);
-        self.push_u32(format);
-        self.push_u32(ty);
-        self.push_blob(data);
-    }
-
-    /// Encodes `glTexStorage3D`.
-    pub fn tex_storage_3d(
-        &mut self,
-        target: u32,
-        levels: i32,
-        internal_format: u32,
-        width: i32,
-        height: i32,
-        depth: i32,
-    ) {
-        self.push_op(CmdOp::TexStorage3D);
-        self.push_u32(target);
-        self.push_i32(levels);
-        self.push_u32(internal_format);
-        self.push_i32(width);
-        self.push_i32(height);
-        self.push_i32(depth);
+    /// Encodes `glSampleCoverage(value, invert)`; the flag rides as a `u32`.
+    pub fn sample_coverage(&mut self, value: f32, invert: bool) {
+        self.push_op(CmdOp::SampleCoverage);
+        self.push_f32(value);
+        self.push_u32(u32::from(invert));
     }
 
     fn push_compressed_blob(&mut self, data: &[u8]) {
@@ -1107,282 +653,6 @@ impl CmdWriter {
         self.push_u8(1);
         self.push_i32(image_size);
         self.push_u32(offset);
-    }
-
-    /// Encodes `glCompressedTexImage2D` with inline block bytes.
-    #[allow(clippy::too_many_arguments)]
-    pub fn compressed_tex_image_2d(
-        &mut self,
-        target: u32,
-        level: i32,
-        internal_format: u32,
-        width: i32,
-        height: i32,
-        border: i32,
-        data: &[u8],
-    ) {
-        self.push_op(CmdOp::CompressedTexImage2D);
-        self.push_u32(target);
-        self.push_i32(level);
-        self.push_u32(internal_format);
-        self.push_i32(width);
-        self.push_i32(height);
-        self.push_i32(border);
-        self.push_compressed_blob(data);
-    }
-
-    /// Encodes the WebGL 2 PBO overload of `glCompressedTexImage2D`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn compressed_tex_image_2d_pbo(
-        &mut self,
-        target: u32,
-        level: i32,
-        internal_format: u32,
-        width: i32,
-        height: i32,
-        border: i32,
-        image_size: i32,
-        offset: u32,
-    ) {
-        self.push_op(CmdOp::CompressedTexImage2D);
-        self.push_u32(target);
-        self.push_i32(level);
-        self.push_u32(internal_format);
-        self.push_i32(width);
-        self.push_i32(height);
-        self.push_i32(border);
-        self.push_compressed_pbo(image_size, offset);
-    }
-
-    /// Encodes `glCompressedTexSubImage2D` with inline block bytes.
-    #[allow(clippy::too_many_arguments)]
-    pub fn compressed_tex_sub_image_2d(
-        &mut self,
-        target: u32,
-        level: i32,
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-        format: u32,
-        data: &[u8],
-    ) {
-        self.push_op(CmdOp::CompressedTexSubImage2D);
-        self.push_u32(target);
-        self.push_i32(level);
-        self.push_i32(x);
-        self.push_i32(y);
-        self.push_i32(width);
-        self.push_i32(height);
-        self.push_u32(format);
-        self.push_compressed_blob(data);
-    }
-
-    /// Encodes the WebGL 2 PBO overload of `glCompressedTexSubImage2D`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn compressed_tex_sub_image_2d_pbo(
-        &mut self,
-        target: u32,
-        level: i32,
-        x: i32,
-        y: i32,
-        width: i32,
-        height: i32,
-        format: u32,
-        image_size: i32,
-        offset: u32,
-    ) {
-        self.push_op(CmdOp::CompressedTexSubImage2D);
-        self.push_u32(target);
-        self.push_i32(level);
-        self.push_i32(x);
-        self.push_i32(y);
-        self.push_i32(width);
-        self.push_i32(height);
-        self.push_u32(format);
-        self.push_compressed_pbo(image_size, offset);
-    }
-
-    /// Encodes `glCompressedTexImage3D` with inline block bytes.
-    #[allow(clippy::too_many_arguments)]
-    pub fn compressed_tex_image_3d(
-        &mut self,
-        target: u32,
-        level: i32,
-        internal_format: u32,
-        width: i32,
-        height: i32,
-        depth: i32,
-        border: i32,
-        data: &[u8],
-    ) {
-        self.push_op(CmdOp::CompressedTexImage3D);
-        self.push_u32(target);
-        self.push_i32(level);
-        self.push_u32(internal_format);
-        self.push_i32(width);
-        self.push_i32(height);
-        self.push_i32(depth);
-        self.push_i32(border);
-        self.push_compressed_blob(data);
-    }
-
-    /// Encodes the WebGL 2 PBO overload of `glCompressedTexImage3D`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn compressed_tex_image_3d_pbo(
-        &mut self,
-        target: u32,
-        level: i32,
-        internal_format: u32,
-        width: i32,
-        height: i32,
-        depth: i32,
-        border: i32,
-        image_size: i32,
-        offset: u32,
-    ) {
-        self.push_op(CmdOp::CompressedTexImage3D);
-        self.push_u32(target);
-        self.push_i32(level);
-        self.push_u32(internal_format);
-        self.push_i32(width);
-        self.push_i32(height);
-        self.push_i32(depth);
-        self.push_i32(border);
-        self.push_compressed_pbo(image_size, offset);
-    }
-
-    /// Encodes `glCompressedTexSubImage3D` with inline block bytes.
-    #[allow(clippy::too_many_arguments)]
-    pub fn compressed_tex_sub_image_3d(
-        &mut self,
-        target: u32,
-        level: i32,
-        x: i32,
-        y: i32,
-        z: i32,
-        width: i32,
-        height: i32,
-        depth: i32,
-        format: u32,
-        data: &[u8],
-    ) {
-        self.push_op(CmdOp::CompressedTexSubImage3D);
-        self.push_u32(target);
-        self.push_i32(level);
-        self.push_i32(x);
-        self.push_i32(y);
-        self.push_i32(z);
-        self.push_i32(width);
-        self.push_i32(height);
-        self.push_i32(depth);
-        self.push_u32(format);
-        self.push_compressed_blob(data);
-    }
-
-    /// Encodes the WebGL 2 PBO overload of `glCompressedTexSubImage3D`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn compressed_tex_sub_image_3d_pbo(
-        &mut self,
-        target: u32,
-        level: i32,
-        x: i32,
-        y: i32,
-        z: i32,
-        width: i32,
-        height: i32,
-        depth: i32,
-        format: u32,
-        image_size: i32,
-        offset: u32,
-    ) {
-        self.push_op(CmdOp::CompressedTexSubImage3D);
-        self.push_u32(target);
-        self.push_i32(level);
-        self.push_i32(x);
-        self.push_i32(y);
-        self.push_i32(z);
-        self.push_i32(width);
-        self.push_i32(height);
-        self.push_i32(depth);
-        self.push_u32(format);
-        self.push_compressed_pbo(image_size, offset);
-    }
-
-    /// Encodes `glFramebufferTextureLayer`.
-    pub fn framebuffer_texture_layer(
-        &mut self,
-        target: u32,
-        attachment: u32,
-        texture: u32,
-        level: i32,
-        layer: i32,
-    ) {
-        self.push_op(CmdOp::FramebufferTextureLayer);
-        self.push_u32(target);
-        self.push_u32(attachment);
-        self.push_u32(texture);
-        self.push_i32(level);
-        self.push_i32(layer);
-    }
-
-    /// Encodes `glRenderbufferStorageMultisample`.
-    pub fn renderbuffer_storage_multisample(
-        &mut self,
-        target: u32,
-        samples: i32,
-        internal_format: u32,
-        width: i32,
-        height: i32,
-    ) {
-        self.push_op(CmdOp::RenderbufferStorageMultisample);
-        self.push_u32(target);
-        self.push_i32(samples);
-        self.push_u32(internal_format);
-        self.push_i32(width);
-        self.push_i32(height);
-    }
-
-    /// Encodes `glInvalidateFramebuffer(target, attachments)`.
-    pub fn invalidate_framebuffer(&mut self, target: u32, attachments: &[u32]) {
-        self.push_op(CmdOp::InvalidateFramebuffer);
-        self.push_u32(target);
-        self.push_u32s(attachments);
-    }
-
-    /// Encodes `glBindTransformFeedback(target, id)`.
-    pub fn bind_transform_feedback(&mut self, target: u32, id: u32) {
-        self.push_op(CmdOp::BindTransformFeedback);
-        self.push_u32(target);
-        self.push_u32(id);
-    }
-
-    /// Encodes `glBeginTransformFeedback(primitiveMode)`.
-    pub fn begin_transform_feedback(&mut self, primitive_mode: u32) {
-        self.push_op(CmdOp::BeginTransformFeedback);
-        self.push_u32(primitive_mode);
-    }
-
-    /// Encodes `glEndTransformFeedback()`.
-    pub fn end_transform_feedback(&mut self) {
-        self.push_op(CmdOp::EndTransformFeedback);
-    }
-
-    /// Encodes `glPauseTransformFeedback()`.
-    pub fn pause_transform_feedback(&mut self) {
-        self.push_op(CmdOp::PauseTransformFeedback);
-    }
-
-    /// Encodes `glResumeTransformFeedback()`.
-    pub fn resume_transform_feedback(&mut self) {
-        self.push_op(CmdOp::ResumeTransformFeedback);
-    }
-
-    /// Encodes `glSampleCoverage(value, invert)`.
-    pub fn sample_coverage(&mut self, value: f32, invert: bool) {
-        self.push_op(CmdOp::SampleCoverage);
-        self.push_f32(value);
-        self.push_u32(u32::from(invert));
     }
 }
 
@@ -1510,6 +780,21 @@ impl<'a> CmdReader<'a> {
     fn blob(&mut self) -> Result<&'a [u8], DecodeError> {
         let len = self.u32()? as usize;
         self.take(len, Truncated::Bytes)
+    }
+
+    /// Reads a boolean flag byte, rejecting values other than 0 and 1.
+    #[inline(always)]
+    fn flag(&mut self, kind: FlagKind) -> Result<bool, DecodeError> {
+        decode_bool(self.u8()?, kind)
+    }
+
+    /// Reads the data-present flag and then the blob when the flag is set.
+    fn opt_blob(&mut self, kind: FlagKind) -> Result<Option<&'a [u8]>, DecodeError> {
+        if self.flag(kind)? {
+            Ok(Some(self.blob()?))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Reads a `u32` count and that many `f32`s as one bounds-checked bulk slice.
@@ -1723,6 +1008,33 @@ fn run_commands(ctx: &mut GlContext, bytes: &[u8], scratch: &mut Scratch) -> Res
     Ok(executed)
 }
 
+/// Reads each named field in order, then calls the matching `GlContext` method.
+macro_rules! decode_call {
+    ($ctx:ident, $reader:ident, $($field:ident = $read:expr),+ => $method:ident) => {{
+        $(let $field = $read;)+
+        $ctx.$method($($field),+);
+    }};
+}
+
+/// Decodes `location` plus one float or int array, then calls the method.
+macro_rules! decode_slice_call {
+    ($ctx:ident, $reader:ident, $buf:ident, $read:ident, $method:ident) => {{
+        let location = $reader.i32()?;
+        $reader.$read($buf)?;
+        $ctx.$method(location, $buf.as_slice());
+    }};
+}
+
+/// Decodes `location`, the transpose flag, and one float array.
+macro_rules! decode_matrix_call {
+    ($ctx:ident, $reader:ident, $buf:ident, $method:ident) => {{
+        let location = $reader.i32()?;
+        let transpose = $reader.flag(FlagKind::Transpose)?;
+        $reader.f32s_into($buf)?;
+        $ctx.$method(location, transpose, $buf.as_slice());
+    }};
+}
+
 #[inline(never)]
 fn decode_command(
     ctx: &mut GlContext,
@@ -1735,20 +1047,12 @@ fn decode_command(
     match op {
         CmdOp::Enable => ctx.enable(reader.u32()?),
         CmdOp::Disable => ctx.disable(reader.u32()?),
-        CmdOp::Viewport => {
-            let x = reader.i32()?;
-            let y = reader.i32()?;
-            let width = reader.i32()?;
-            let height = reader.i32()?;
-            ctx.viewport(x, y, width, height);
-        }
-        CmdOp::Scissor => {
-            let x = reader.i32()?;
-            let y = reader.i32()?;
-            let width = reader.i32()?;
-            let height = reader.i32()?;
-            ctx.scissor(x, y, width, height);
-        }
+        CmdOp::Viewport => decode_call!(ctx, reader,
+            x = reader.i32()?, y = reader.i32()?,
+            width = reader.i32()?, height = reader.i32()? => viewport),
+        CmdOp::Scissor => decode_call!(ctx, reader,
+            x = reader.i32()?, y = reader.i32()?,
+            width = reader.i32()?, height = reader.i32()? => scissor),
         CmdOp::ColorMask => {
             let mask = reader.u8()?;
             if mask & !0x0F != 0 {
@@ -1756,130 +1060,55 @@ fn decode_command(
             }
             ctx.color_mask(mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0);
         }
-        CmdOp::DepthMask => {
-            let flag = decode_bool(reader.u8()?, FlagKind::DepthMask)?;
-            ctx.depth_mask(flag);
-        }
+        CmdOp::DepthMask => ctx.depth_mask(reader.flag(FlagKind::DepthMask)?),
         CmdOp::DepthFunc => ctx.depth_func(reader.u32()?),
         CmdOp::Clear => ctx.clear(reader.u32()?),
-        CmdOp::BlendFunc => {
-            let sfactor = reader.u32()?;
-            let dfactor = reader.u32()?;
-            ctx.blend_func(sfactor, dfactor);
-        }
-        CmdOp::BlendFuncSeparate => {
-            let src_rgb = reader.u32()?;
-            let dst_rgb = reader.u32()?;
-            let src_alpha = reader.u32()?;
-            let dst_alpha = reader.u32()?;
-            ctx.blend_func_separate(src_rgb, dst_rgb, src_alpha, dst_alpha);
-        }
+        CmdOp::BlendFunc => decode_call!(ctx, reader,
+            sfactor = reader.u32()?, dfactor = reader.u32()? => blend_func),
+        CmdOp::BlendFuncSeparate => decode_call!(ctx, reader,
+            src_rgb = reader.u32()?, dst_rgb = reader.u32()?,
+            src_alpha = reader.u32()?, dst_alpha = reader.u32()? => blend_func_separate),
         CmdOp::BlendEquation => ctx.blend_equation(reader.u32()?),
-        CmdOp::BlendEquationSeparate => {
-            let rgb = reader.u32()?;
-            let alpha = reader.u32()?;
-            ctx.blend_equation_separate(rgb, alpha);
-        }
+        CmdOp::BlendEquationSeparate => decode_call!(ctx, reader,
+            rgb = reader.u32()?, alpha = reader.u32()? => blend_equation_separate),
         CmdOp::CullFace => ctx.cull_face(reader.u32()?),
-        CmdOp::BindBuffer => {
-            let target = reader.u32()?;
-            let id = reader.u32()?;
-            ctx.bind_buffer(target, id);
-        }
+        CmdOp::BindBuffer => decode_call!(ctx, reader,
+            target = reader.u32()?, id = reader.u32()? => bind_buffer),
         CmdOp::BindVertexArray => ctx.bind_vertex_array(reader.u32()?),
         CmdOp::UseProgram => ctx.use_program(reader.u32()?),
-        CmdOp::Uniform1fv => {
-            let location = reader.i32()?;
-            reader.f32s_into(floats)?;
-            ctx.uniform1fv(location, floats.as_slice());
-        }
-        CmdOp::Uniform2fv => {
-            let location = reader.i32()?;
-            reader.f32s_into(floats)?;
-            ctx.uniform2fv(location, floats.as_slice());
-        }
-        CmdOp::Uniform3fv => {
-            let location = reader.i32()?;
-            reader.f32s_into(floats)?;
-            ctx.uniform3fv(location, floats.as_slice());
-        }
-        CmdOp::Uniform4fv => {
-            let location = reader.i32()?;
-            reader.f32s_into(floats)?;
-            ctx.uniform4fv(location, floats.as_slice());
-        }
-        CmdOp::Uniform1iv => {
-            let location = reader.i32()?;
-            reader.i32s_into(ints)?;
-            ctx.uniform1iv(location, ints.as_slice());
-        }
-        CmdOp::Uniform2iv => {
-            let location = reader.i32()?;
-            reader.i32s_into(ints)?;
-            ctx.uniform2iv(location, ints.as_slice());
-        }
-        CmdOp::Uniform3iv => {
-            let location = reader.i32()?;
-            reader.i32s_into(ints)?;
-            ctx.uniform3iv(location, ints.as_slice());
-        }
-        CmdOp::Uniform4iv => {
-            let location = reader.i32()?;
-            reader.i32s_into(ints)?;
-            ctx.uniform4iv(location, ints.as_slice());
-        }
+        CmdOp::Uniform1fv => decode_slice_call!(ctx, reader, floats, f32s_into, uniform1fv),
+        CmdOp::Uniform2fv => decode_slice_call!(ctx, reader, floats, f32s_into, uniform2fv),
+        CmdOp::Uniform3fv => decode_slice_call!(ctx, reader, floats, f32s_into, uniform3fv),
+        CmdOp::Uniform4fv => decode_slice_call!(ctx, reader, floats, f32s_into, uniform4fv),
+        CmdOp::Uniform1iv => decode_slice_call!(ctx, reader, ints, i32s_into, uniform1iv),
+        CmdOp::Uniform2iv => decode_slice_call!(ctx, reader, ints, i32s_into, uniform2iv),
+        CmdOp::Uniform3iv => decode_slice_call!(ctx, reader, ints, i32s_into, uniform3iv),
+        CmdOp::Uniform4iv => decode_slice_call!(ctx, reader, ints, i32s_into, uniform4iv),
         CmdOp::UniformMatrix2fv => {
-            let location = reader.i32()?;
-            let transpose = decode_bool(reader.u8()?, FlagKind::Transpose)?;
-            reader.f32s_into(floats)?;
-            ctx.uniform_matrix2fv(location, transpose, floats.as_slice());
+            decode_matrix_call!(ctx, reader, floats, uniform_matrix2fv)
         }
         CmdOp::UniformMatrix3fv => {
-            let location = reader.i32()?;
-            let transpose = decode_bool(reader.u8()?, FlagKind::Transpose)?;
-            reader.f32s_into(floats)?;
-            ctx.uniform_matrix3fv(location, transpose, floats.as_slice());
+            decode_matrix_call!(ctx, reader, floats, uniform_matrix3fv)
         }
         CmdOp::UniformMatrix4fv => {
-            let location = reader.i32()?;
-            let transpose = decode_bool(reader.u8()?, FlagKind::Transpose)?;
-            reader.f32s_into(floats)?;
-            ctx.uniform_matrix4fv(location, transpose, floats.as_slice());
+            decode_matrix_call!(ctx, reader, floats, uniform_matrix4fv)
         }
         CmdOp::ActiveTexture => ctx.active_texture(reader.u32()?),
-        CmdOp::BindTexture => {
-            let target = reader.u32()?;
-            let id = reader.u32()?;
-            ctx.bind_texture(target, id);
-        }
-        CmdOp::DrawArrays => {
-            let mode = reader.u32()?;
-            let first = reader.i32()?;
-            let count = reader.i32()?;
-            ctx.draw_arrays(mode, first, count);
-        }
-        CmdOp::DrawElements => {
-            let mode = reader.u32()?;
-            let count = reader.i32()?;
-            let ty = reader.u32()?;
-            let offset = reader.u32()?;
-            ctx.draw_elements(mode, count, ty, offset as usize);
-        }
-        CmdOp::DrawArraysInstanced => {
-            let mode = reader.u32()?;
-            let first = reader.i32()?;
-            let count = reader.i32()?;
-            let instance_count = reader.i32()?;
-            ctx.draw_arrays_instanced(mode, first, count, instance_count);
-        }
-        CmdOp::DrawElementsInstanced => {
-            let mode = reader.u32()?;
-            let count = reader.i32()?;
-            let ty = reader.u32()?;
-            let offset = reader.u32()?;
-            let instance_count = reader.i32()?;
-            ctx.draw_elements_instanced(mode, count, ty, offset as usize, instance_count);
-        }
+        CmdOp::BindTexture => decode_call!(ctx, reader,
+            target = reader.u32()?, id = reader.u32()? => bind_texture),
+        CmdOp::DrawArrays => decode_call!(ctx, reader,
+            mode = reader.u32()?, first = reader.i32()?,
+            count = reader.i32()? => draw_arrays),
+        CmdOp::DrawElements => decode_call!(ctx, reader,
+            mode = reader.u32()?, count = reader.i32()?,
+            ty = reader.u32()?, offset = reader.u32()? as usize => draw_elements),
+        CmdOp::DrawArraysInstanced => decode_call!(ctx, reader,
+            mode = reader.u32()?, first = reader.i32()?, count = reader.i32()?,
+            instance_count = reader.i32()? => draw_arrays_instanced),
+        CmdOp::DrawElementsInstanced => decode_call!(ctx, reader,
+            mode = reader.u32()?, count = reader.i32()?, ty = reader.u32()?,
+            offset = reader.u32()? as usize,
+            instance_count = reader.i32()? => draw_elements_instanced),
         CmdOp::TexParameteri
         | CmdOp::PixelStorei
         | CmdOp::TexImage2D
@@ -1913,6 +1142,21 @@ fn decode_command(
     Ok(())
 }
 
+/// Decodes a compressed-texture prefix, then the inline blob or the PBO fields.
+macro_rules! decode_compressed {
+    ($ctx:ident, $reader:ident, $blob:ident / $pbo:ident, $($field:ident = $read:expr),+) => {{
+        $(let $field = $read;)+
+        if $reader.flag(FlagKind::CompressedDataMode)? {
+            let image_size = $reader.i32()?;
+            let offset = $reader.u32()?;
+            $ctx.$pbo($($field),*, image_size, i64::from(offset));
+        } else {
+            let data = $reader.blob()?;
+            $ctx.$blob($($field),*, data);
+        }
+    }};
+}
+
 #[inline(never)]
 fn decode_texture_cmd(
     ctx: &mut GlContext,
@@ -1920,262 +1164,103 @@ fn decode_texture_cmd(
     reader: &mut CmdReader<'_>,
 ) -> Result<(), DecodeError> {
     match op {
-        CmdOp::TexParameteri => {
-            let target = reader.u32()?;
-            let pname = reader.u32()?;
-            let param = reader.i32()?;
-            ctx.tex_parameteri(target, pname, param);
-        }
-        CmdOp::PixelStorei => {
-            let pname = reader.u32()?;
-            let param = reader.i32()?;
-            ctx.pixel_storei(pname, param);
-        }
-        CmdOp::TexImage2D => {
-            let target = reader.u32()?;
-            let level = reader.i32()?;
-            let internal_format = reader.u32()?;
-            let width = reader.i32()?;
-            let height = reader.i32()?;
-            let format = reader.u32()?;
-            let ty = reader.u32()?;
-            let has_data = decode_bool(reader.u8()?, FlagKind::TexImageData)?;
-            let data = if has_data { Some(reader.blob()?) } else { None };
-            ctx.tex_image_2d(
-                target,
-                level,
-                internal_format,
-                width,
-                height,
-                format,
-                ty,
-                data,
-            );
-        }
-        CmdOp::TexSubImage2D => {
-            let target = reader.u32()?;
-            let level = reader.i32()?;
-            let x = reader.i32()?;
-            let y = reader.i32()?;
-            let width = reader.i32()?;
-            let height = reader.i32()?;
-            let format = reader.u32()?;
-            let ty = reader.u32()?;
-            let data = reader.blob()?;
-            ctx.tex_sub_image_2d(target, level, x, y, width, height, format, ty, data);
-        }
-        CmdOp::TexStorage2D => {
-            let target = reader.u32()?;
-            let levels = reader.i32()?;
-            let internal_format = reader.u32()?;
-            let width = reader.i32()?;
-            let height = reader.i32()?;
-            ctx.tex_storage_2d(target, levels, internal_format, width, height);
-        }
+        CmdOp::TexParameteri => decode_call!(ctx, reader,
+            target = reader.u32()?, pname = reader.u32()?,
+            param = reader.i32()? => tex_parameteri),
+        CmdOp::PixelStorei => decode_call!(ctx, reader,
+            pname = reader.u32()?, param = reader.i32()? => pixel_storei),
+        CmdOp::TexImage2D => decode_call!(ctx, reader,
+            target = reader.u32()?, level = reader.i32()?,
+            internal_format = reader.u32()?, width = reader.i32()?,
+            height = reader.i32()?, format = reader.u32()?,
+            ty = reader.u32()?,
+            data = reader.opt_blob(FlagKind::TexImageData)? => tex_image_2d),
+        CmdOp::TexSubImage2D => decode_call!(ctx, reader,
+            target = reader.u32()?, level = reader.i32()?,
+            x = reader.i32()?, y = reader.i32()?,
+            width = reader.i32()?, height = reader.i32()?,
+            format = reader.u32()?, ty = reader.u32()?,
+            data = reader.blob()? => tex_sub_image_2d),
+        CmdOp::TexStorage2D => decode_call!(ctx, reader,
+            target = reader.u32()?, levels = reader.i32()?,
+            internal_format = reader.u32()?, width = reader.i32()?,
+            height = reader.i32()? => tex_storage_2d),
         CmdOp::GenerateMipmap => ctx.generate_mipmap(reader.u32()?),
-        CmdOp::BindSampler => {
-            let unit = reader.u32()?;
-            let id = reader.u32()?;
-            ctx.bind_sampler(unit, id);
-        }
-        CmdOp::SamplerParameteri => {
-            let sampler = reader.u32()?;
-            let pname = reader.u32()?;
-            let param = reader.i32()?;
-            ctx.sampler_parameteri(sampler, pname, param);
-        }
-        CmdOp::CopyTexSubImage2D => {
-            let target = reader.u32()?;
-            let level = reader.i32()?;
-            let xoffset = reader.i32()?;
-            let yoffset = reader.i32()?;
-            let x = reader.i32()?;
-            let y = reader.i32()?;
-            let width = reader.i32()?;
-            let height = reader.i32()?;
-            ctx.copy_tex_sub_image_2d(target, level, xoffset, yoffset, x, y, width, height);
-        }
-        CmdOp::TexImage3D => {
-            let target = reader.u32()?;
-            let level = reader.i32()?;
-            let internal_format = reader.u32()?;
-            let width = reader.i32()?;
-            let height = reader.i32()?;
-            let depth = reader.i32()?;
-            let format = reader.u32()?;
-            let ty = reader.u32()?;
-            let has_data = decode_bool(reader.u8()?, FlagKind::TexImage3DData)?;
-            let data = if has_data { Some(reader.blob()?) } else { None };
-            ctx.tex_image_3d(
-                target,
-                level,
-                internal_format,
-                width,
-                height,
-                depth,
-                format,
-                ty,
-                data,
-            );
-        }
-        CmdOp::TexSubImage3D => {
-            let target = reader.u32()?;
-            let level = reader.i32()?;
-            let x = reader.i32()?;
-            let y = reader.i32()?;
-            let z = reader.i32()?;
-            let width = reader.i32()?;
-            let height = reader.i32()?;
-            let depth = reader.i32()?;
-            let format = reader.u32()?;
-            let ty = reader.u32()?;
-            let data = reader.blob()?;
-            ctx.tex_sub_image_3d(
-                target, level, x, y, z, width, height, depth, format, ty, data,
-            );
-        }
-        CmdOp::TexStorage3D => {
-            let target = reader.u32()?;
-            let levels = reader.i32()?;
-            let internal_format = reader.u32()?;
-            let width = reader.i32()?;
-            let height = reader.i32()?;
-            let depth = reader.i32()?;
-            ctx.tex_storage_3d(target, levels, internal_format, width, height, depth);
-        }
-        CmdOp::CompressedTexImage2D => {
-            let target = reader.u32()?;
-            let level = reader.i32()?;
-            let internal_format = reader.u32()?;
-            let width = reader.i32()?;
-            let height = reader.i32()?;
-            let border = reader.i32()?;
-            let pbo = decode_bool(reader.u8()?, FlagKind::CompressedDataMode)?;
-            if pbo {
-                let image_size = reader.i32()?;
-                let offset = reader.u32()?;
-                ctx.compressed_tex_image_2d_pbo(
-                    target,
-                    level,
-                    internal_format,
-                    width,
-                    height,
-                    border,
-                    image_size,
-                    i64::from(offset),
-                );
-            } else {
-                let data = reader.blob()?;
-                ctx.compressed_tex_image_2d(
-                    target,
-                    level,
-                    internal_format,
-                    width,
-                    height,
-                    border,
-                    data,
-                );
-            }
-        }
-        CmdOp::CompressedTexSubImage2D => {
-            let target = reader.u32()?;
-            let level = reader.i32()?;
-            let x = reader.i32()?;
-            let y = reader.i32()?;
-            let width = reader.i32()?;
-            let height = reader.i32()?;
-            let format = reader.u32()?;
-            let pbo = decode_bool(reader.u8()?, FlagKind::CompressedDataMode)?;
-            if pbo {
-                let image_size = reader.i32()?;
-                let offset = reader.u32()?;
-                ctx.compressed_tex_sub_image_2d_pbo(
-                    target,
-                    level,
-                    x,
-                    y,
-                    width,
-                    height,
-                    format,
-                    image_size,
-                    i64::from(offset),
-                );
-            } else {
-                let data = reader.blob()?;
-                ctx.compressed_tex_sub_image_2d(target, level, x, y, width, height, format, data);
-            }
-        }
-        CmdOp::CompressedTexImage3D => {
-            let target = reader.u32()?;
-            let level = reader.i32()?;
-            let internal_format = reader.u32()?;
-            let width = reader.i32()?;
-            let height = reader.i32()?;
-            let depth = reader.i32()?;
-            let border = reader.i32()?;
-            let pbo = decode_bool(reader.u8()?, FlagKind::CompressedDataMode)?;
-            if pbo {
-                let image_size = reader.i32()?;
-                let offset = reader.u32()?;
-                ctx.compressed_tex_image_3d_pbo(
-                    target,
-                    level,
-                    internal_format,
-                    width,
-                    height,
-                    depth,
-                    border,
-                    image_size,
-                    i64::from(offset),
-                );
-            } else {
-                let data = reader.blob()?;
-                ctx.compressed_tex_image_3d(
-                    target,
-                    level,
-                    internal_format,
-                    width,
-                    height,
-                    depth,
-                    border,
-                    data,
-                );
-            }
-        }
-        CmdOp::CompressedTexSubImage3D => {
-            let target = reader.u32()?;
-            let level = reader.i32()?;
-            let x = reader.i32()?;
-            let y = reader.i32()?;
-            let z = reader.i32()?;
-            let width = reader.i32()?;
-            let height = reader.i32()?;
-            let depth = reader.i32()?;
-            let format = reader.u32()?;
-            let pbo = decode_bool(reader.u8()?, FlagKind::CompressedDataMode)?;
-            if pbo {
-                let image_size = reader.i32()?;
-                let offset = reader.u32()?;
-                ctx.compressed_tex_sub_image_3d_pbo(
-                    target,
-                    level,
-                    x,
-                    y,
-                    z,
-                    width,
-                    height,
-                    depth,
-                    format,
-                    image_size,
-                    i64::from(offset),
-                );
-            } else {
-                let data = reader.blob()?;
-                ctx.compressed_tex_sub_image_3d(
-                    target, level, x, y, z, width, height, depth, format, data,
-                );
-            }
-        }
+        CmdOp::BindSampler => decode_call!(ctx, reader,
+            unit = reader.u32()?, id = reader.u32()? => bind_sampler),
+        CmdOp::SamplerParameteri => decode_call!(ctx, reader,
+            sampler = reader.u32()?, pname = reader.u32()?,
+            param = reader.i32()? => sampler_parameteri),
+        CmdOp::CopyTexSubImage2D => decode_call!(ctx, reader,
+            target = reader.u32()?, level = reader.i32()?,
+            xoffset = reader.i32()?, yoffset = reader.i32()?,
+            x = reader.i32()?, y = reader.i32()?,
+            width = reader.i32()?, height = reader.i32()? => copy_tex_sub_image_2d),
+        CmdOp::TexImage3D => decode_call!(ctx, reader,
+            target = reader.u32()?, level = reader.i32()?,
+            internal_format = reader.u32()?, width = reader.i32()?,
+            height = reader.i32()?, depth = reader.i32()?,
+            format = reader.u32()?, ty = reader.u32()?,
+            data = reader.opt_blob(FlagKind::TexImage3DData)? => tex_image_3d),
+        CmdOp::TexSubImage3D => decode_call!(ctx, reader,
+            target = reader.u32()?, level = reader.i32()?,
+            x = reader.i32()?, y = reader.i32()?, z = reader.i32()?,
+            width = reader.i32()?, height = reader.i32()?, depth = reader.i32()?,
+            format = reader.u32()?, ty = reader.u32()?,
+            data = reader.blob()? => tex_sub_image_3d),
+        CmdOp::TexStorage3D => decode_call!(ctx, reader,
+            target = reader.u32()?, levels = reader.i32()?,
+            internal_format = reader.u32()?, width = reader.i32()?,
+            height = reader.i32()?, depth = reader.i32()? => tex_storage_3d),
+        CmdOp::CompressedTexImage2D => decode_compressed!(
+            ctx,
+            reader,
+            compressed_tex_image_2d / compressed_tex_image_2d_pbo,
+            target = reader.u32()?,
+            level = reader.i32()?,
+            internal_format = reader.u32()?,
+            width = reader.i32()?,
+            height = reader.i32()?,
+            border = reader.i32()?
+        ),
+        CmdOp::CompressedTexSubImage2D => decode_compressed!(
+            ctx,
+            reader,
+            compressed_tex_sub_image_2d / compressed_tex_sub_image_2d_pbo,
+            target = reader.u32()?,
+            level = reader.i32()?,
+            x = reader.i32()?,
+            y = reader.i32()?,
+            width = reader.i32()?,
+            height = reader.i32()?,
+            format = reader.u32()?
+        ),
+        CmdOp::CompressedTexImage3D => decode_compressed!(
+            ctx,
+            reader,
+            compressed_tex_image_3d / compressed_tex_image_3d_pbo,
+            target = reader.u32()?,
+            level = reader.i32()?,
+            internal_format = reader.u32()?,
+            width = reader.i32()?,
+            height = reader.i32()?,
+            depth = reader.i32()?,
+            border = reader.i32()?
+        ),
+        CmdOp::CompressedTexSubImage3D => decode_compressed!(
+            ctx,
+            reader,
+            compressed_tex_sub_image_3d / compressed_tex_sub_image_3d_pbo,
+            target = reader.u32()?,
+            level = reader.i32()?,
+            x = reader.i32()?,
+            y = reader.i32()?,
+            z = reader.i32()?,
+            width = reader.i32()?,
+            height = reader.i32()?,
+            depth = reader.i32()?,
+            format = reader.u32()?
+        ),
         _ => {}
     }
     Ok(())
@@ -2190,81 +1275,47 @@ fn decode_fbo_cmd(
     u32s: &mut Vec<u32>,
 ) -> Result<(), DecodeError> {
     match op {
-        CmdOp::BindFramebuffer => {
-            let target = reader.u32()?;
-            let id = reader.u32()?;
-            ctx.bind_framebuffer(target, id);
-        }
-        CmdOp::FramebufferTexture2D => {
-            let target = reader.u32()?;
-            let attachment = reader.u32()?;
-            let textarget = reader.u32()?;
-            let texture = reader.u32()?;
-            let level = reader.i32()?;
-            ctx.framebuffer_texture_2d(target, attachment, textarget, texture, level);
-        }
-        CmdOp::FramebufferRenderbuffer => {
-            let target = reader.u32()?;
-            let attachment = reader.u32()?;
-            let renderbuffer_target = reader.u32()?;
-            let renderbuffer = reader.u32()?;
-            ctx.framebuffer_renderbuffer(target, attachment, renderbuffer_target, renderbuffer);
-        }
+        CmdOp::BindFramebuffer => decode_call!(ctx, reader,
+            target = reader.u32()?, id = reader.u32()? => bind_framebuffer),
+        CmdOp::FramebufferTexture2D => decode_call!(ctx, reader,
+            target = reader.u32()?, attachment = reader.u32()?,
+            textarget = reader.u32()?, texture = reader.u32()?,
+            level = reader.i32()? => framebuffer_texture_2d),
+        CmdOp::FramebufferRenderbuffer => decode_call!(ctx, reader,
+            target = reader.u32()?, attachment = reader.u32()?,
+            renderbuffer_target = reader.u32()?,
+            renderbuffer = reader.u32()? => framebuffer_renderbuffer),
         CmdOp::DrawBuffers => {
             // Keep one extra so `gl.rs` sees the over-limit length and sets INVALID_VALUE.
             reader.u32s_into(MAX_MRT_OUTPUTS + 1, u32s)?;
             ctx.draw_buffers(u32s.as_slice());
         }
         CmdOp::ReadBuffer => ctx.read_buffer(reader.u32()?),
-        CmdOp::BindRenderbuffer => {
-            let target = reader.u32()?;
-            let id = reader.u32()?;
-            ctx.bind_renderbuffer(target, id);
-        }
-        CmdOp::RenderbufferStorage => {
-            let target = reader.u32()?;
-            let internal_format = reader.u32()?;
-            let width = reader.i32()?;
-            let height = reader.i32()?;
-            ctx.renderbuffer_storage(target, internal_format, width, height);
-        }
-        CmdOp::BlitFramebuffer => {
-            let src_x0 = reader.i32()?;
-            let src_y0 = reader.i32()?;
-            let src_x1 = reader.i32()?;
-            let src_y1 = reader.i32()?;
-            let dst_x0 = reader.i32()?;
-            let dst_y0 = reader.i32()?;
-            let dst_x1 = reader.i32()?;
-            let dst_y1 = reader.i32()?;
-            let mask = reader.u32()?;
-            let filter = reader.u32()?;
-            ctx.blit_framebuffer(
-                src_x0, src_y0, src_x1, src_y1, dst_x0, dst_y0, dst_x1, dst_y1, mask, filter,
-            );
-        }
+        CmdOp::BindRenderbuffer => decode_call!(ctx, reader,
+            target = reader.u32()?, id = reader.u32()? => bind_renderbuffer),
+        CmdOp::RenderbufferStorage => decode_call!(ctx, reader,
+            target = reader.u32()?, internal_format = reader.u32()?,
+            width = reader.i32()?, height = reader.i32()? => renderbuffer_storage),
+        CmdOp::BlitFramebuffer => decode_call!(ctx, reader,
+            src_x0 = reader.i32()?, src_y0 = reader.i32()?,
+            src_x1 = reader.i32()?, src_y1 = reader.i32()?,
+            dst_x0 = reader.i32()?, dst_y0 = reader.i32()?,
+            dst_x1 = reader.i32()?, dst_y1 = reader.i32()?,
+            mask = reader.u32()?, filter = reader.u32()? => blit_framebuffer),
         CmdOp::ClearBufferfv => {
             let buffer = reader.u32()?;
             let drawbuffer = reader.u32()?;
             reader.f32s_into(floats)?;
             ctx.clear_bufferfv(buffer, drawbuffer, floats.as_slice());
         }
-        CmdOp::FramebufferTextureLayer => {
-            let target = reader.u32()?;
-            let attachment = reader.u32()?;
-            let texture = reader.u32()?;
-            let level = reader.i32()?;
-            let layer = reader.i32()?;
-            ctx.framebuffer_texture_layer(target, attachment, texture, level, layer);
-        }
-        CmdOp::RenderbufferStorageMultisample => {
-            let target = reader.u32()?;
-            let samples = reader.i32()?;
-            let internal_format = reader.u32()?;
-            let width = reader.i32()?;
-            let height = reader.i32()?;
-            ctx.renderbuffer_storage_multisample(target, samples, internal_format, width, height);
-        }
+        CmdOp::FramebufferTextureLayer => decode_call!(ctx, reader,
+            target = reader.u32()?, attachment = reader.u32()?,
+            texture = reader.u32()?, level = reader.i32()?,
+            layer = reader.i32()? => framebuffer_texture_layer),
+        CmdOp::RenderbufferStorageMultisample => decode_call!(ctx, reader,
+            target = reader.u32()?, samples = reader.i32()?,
+            internal_format = reader.u32()?, width = reader.i32()?,
+            height = reader.i32()? => renderbuffer_storage_multisample),
         CmdOp::InvalidateFramebuffer => {
             let target = reader.u32()?;
             // Keep one extra so `gl.rs` sees an over-limit list and rejects it cleanly.
@@ -2283,172 +1334,85 @@ fn decode_program_misc_cmd(
     reader: &mut CmdReader<'_>,
 ) -> Result<(), DecodeError> {
     match op {
-        CmdOp::DepthRange => {
-            let near = reader.u32()?;
-            let far = reader.u32()?;
-            ctx.depth_range(f32::from_bits(near), f32::from_bits(far));
-        }
-        CmdOp::ClearColor => {
-            let red = reader.u32()?;
-            let green = reader.u32()?;
-            let blue = reader.u32()?;
-            let alpha = reader.u32()?;
-            ctx.clear_color(
-                f32::from_bits(red),
-                f32::from_bits(green),
-                f32::from_bits(blue),
-                f32::from_bits(alpha),
-            );
-        }
+        CmdOp::DepthRange => decode_call!(ctx, reader,
+            near = reader.f32()?, far = reader.f32()? => depth_range),
+        CmdOp::ClearColor => decode_call!(ctx, reader,
+            red = reader.f32()?, green = reader.f32()?,
+            blue = reader.f32()?, alpha = reader.f32()? => clear_color),
         CmdOp::ClearDepth => ctx.clear_depth(reader.f32()?),
         CmdOp::ClearStencil => ctx.clear_stencil(reader.i32()?),
-        CmdOp::BlendColor => {
-            let red = reader.u32()?;
-            let green = reader.u32()?;
-            let blue = reader.u32()?;
-            let alpha = reader.u32()?;
-            ctx.blend_color(
-                f32::from_bits(red),
-                f32::from_bits(green),
-                f32::from_bits(blue),
-                f32::from_bits(alpha),
-            );
-        }
-        CmdOp::StencilFunc => {
-            let func = reader.u32()?;
-            let ref_value = reader.i32()?;
-            let mask = reader.u32()?;
-            ctx.stencil_func(func, ref_value, mask);
-        }
-        CmdOp::StencilFuncSeparate => {
-            let face = reader.u32()?;
-            let func = reader.u32()?;
-            let ref_value = reader.i32()?;
-            let mask = reader.u32()?;
-            ctx.stencil_func_separate(face, func, ref_value, mask);
-        }
-        CmdOp::StencilOp => {
-            let fail = reader.u32()?;
-            let zfail = reader.u32()?;
-            let zpass = reader.u32()?;
-            ctx.stencil_op(fail, zfail, zpass);
-        }
-        CmdOp::StencilOpSeparate => {
-            let face = reader.u32()?;
-            let fail = reader.u32()?;
-            let zfail = reader.u32()?;
-            let zpass = reader.u32()?;
-            ctx.stencil_op_separate(face, fail, zfail, zpass);
-        }
+        CmdOp::BlendColor => decode_call!(ctx, reader,
+            red = reader.f32()?, green = reader.f32()?,
+            blue = reader.f32()?, alpha = reader.f32()? => blend_color),
+        CmdOp::StencilFunc => decode_call!(ctx, reader,
+            func = reader.u32()?, ref_value = reader.i32()?,
+            mask = reader.u32()? => stencil_func),
+        CmdOp::StencilFuncSeparate => decode_call!(ctx, reader,
+            face = reader.u32()?, func = reader.u32()?,
+            ref_value = reader.i32()?,
+            mask = reader.u32()? => stencil_func_separate),
+        CmdOp::StencilOp => decode_call!(ctx, reader,
+            fail = reader.u32()?, zfail = reader.u32()?,
+            zpass = reader.u32()? => stencil_op),
+        CmdOp::StencilOpSeparate => decode_call!(ctx, reader,
+            face = reader.u32()?, fail = reader.u32()?, zfail = reader.u32()?,
+            zpass = reader.u32()? => stencil_op_separate),
         CmdOp::StencilMask => ctx.stencil_mask(reader.u32()?),
-        CmdOp::StencilMaskSeparate => {
-            let face = reader.u32()?;
-            let mask = reader.u32()?;
-            ctx.stencil_mask_separate(face, mask);
-        }
+        CmdOp::StencilMaskSeparate => decode_call!(ctx, reader,
+            face = reader.u32()?, mask = reader.u32()? => stencil_mask_separate),
         CmdOp::FrontFace => ctx.front_face(reader.u32()?),
-        CmdOp::PolygonOffset => {
-            let factor = reader.u32()?;
-            let units = reader.u32()?;
-            ctx.polygon_offset(f32::from_bits(factor), f32::from_bits(units));
-        }
+        CmdOp::PolygonOffset => decode_call!(ctx, reader,
+            factor = reader.f32()?, units = reader.f32()? => polygon_offset),
         CmdOp::LineWidth => ctx.line_width(reader.f32()?),
-        CmdOp::BufferData => {
-            let target = reader.u32()?;
-            let data = reader.blob()?;
-            ctx.buffer_data(target, data);
-        }
-        CmdOp::BufferDataZeroed => {
-            let target = reader.u32()?;
-            let size = reader.u32()?;
-            ctx.buffer_data_zeroed(target, size as usize);
-        }
-        CmdOp::BufferSubData => {
-            let target = reader.u32()?;
-            let offset = reader.u32()?;
-            let data = reader.blob()?;
-            ctx.buffer_sub_data(target, offset as usize, data);
-        }
-        CmdOp::BindBufferBase => {
-            let target = reader.u32()?;
-            let index = reader.u32()?;
-            let id = reader.u32()?;
-            ctx.bind_buffer_base(target, index, id);
-        }
-        CmdOp::BindBufferRange => {
-            let target = reader.u32()?;
-            let index = reader.u32()?;
-            let id = reader.u32()?;
-            let offset = reader.u32()?;
-            let size = reader.u32()?;
-            ctx.bind_buffer_range(target, index, id, offset as usize, size as usize);
-        }
+        CmdOp::BufferData => decode_call!(ctx, reader,
+            target = reader.u32()?, data = reader.blob()? => buffer_data),
+        CmdOp::BufferDataZeroed => decode_call!(ctx, reader,
+            target = reader.u32()?,
+            size = reader.u32()? as usize => buffer_data_zeroed),
+        CmdOp::BufferSubData => decode_call!(ctx, reader,
+            target = reader.u32()?, offset = reader.u32()? as usize,
+            data = reader.blob()? => buffer_sub_data),
+        CmdOp::BindBufferBase => decode_call!(ctx, reader,
+            target = reader.u32()?, index = reader.u32()?,
+            id = reader.u32()? => bind_buffer_base),
+        CmdOp::BindBufferRange => decode_call!(ctx, reader,
+            target = reader.u32()?, index = reader.u32()?, id = reader.u32()?,
+            offset = reader.u32()? as usize,
+            size = reader.u32()? as usize => bind_buffer_range),
         CmdOp::EnableVertexAttribArray => ctx.enable_vertex_attrib_array(reader.u32()?),
         CmdOp::DisableVertexAttribArray => ctx.disable_vertex_attrib_array(reader.u32()?),
-        CmdOp::VertexAttribPointer => {
-            let location = reader.u32()?;
-            let size = reader.i32()?;
-            let ty = reader.u32()?;
-            let normalized = decode_bool(reader.u8()?, FlagKind::Normalized)?;
-            let stride = reader.i32()?;
-            let offset = reader.u32()?;
-            ctx.vertex_attrib_pointer(location, size, ty, normalized, stride, offset as usize);
-        }
-        CmdOp::VertexAttribIPointer => {
-            let location = reader.u32()?;
-            let size = reader.i32()?;
-            let ty = reader.u32()?;
-            let stride = reader.i32()?;
-            let offset = reader.u32()?;
-            ctx.vertex_attrib_i_pointer(location, size, ty, stride, offset as usize);
-        }
-        CmdOp::VertexAttribDivisor => {
-            let location = reader.u32()?;
-            let divisor = reader.u32()?;
-            ctx.vertex_attrib_divisor(location, divisor);
-        }
-        CmdOp::VertexAttrib4f => {
-            let location = reader.u32()?;
-            let x = reader.u32()?;
-            let y = reader.u32()?;
-            let z = reader.u32()?;
-            let w = reader.u32()?;
-            ctx.vertex_attrib_4f(
-                location,
-                f32::from_bits(x),
-                f32::from_bits(y),
-                f32::from_bits(z),
-                f32::from_bits(w),
-            );
-        }
-        CmdOp::UniformBlockBinding => {
-            let program = reader.u32()?;
-            let block = reader.u32()?;
-            let binding = reader.u32()?;
-            ctx.uniform_block_binding(program, block, binding);
-        }
-        CmdOp::CopyBufferSubData => {
-            let read_target = reader.u32()?;
-            let write_target = reader.u32()?;
-            let read_offset = reader.u32()? as usize;
-            let write_offset = reader.u32()? as usize;
-            let size = reader.u32()? as usize;
-            ctx.copy_buffer_sub_data(read_target, write_target, read_offset, write_offset, size);
-        }
-        CmdOp::BindTransformFeedback => {
-            let target = reader.u32()?;
-            let id = reader.u32()?;
-            ctx.bind_transform_feedback(target, id);
-        }
+        CmdOp::VertexAttribPointer => decode_call!(ctx, reader,
+            location = reader.u32()?, size = reader.i32()?, ty = reader.u32()?,
+            normalized = reader.flag(FlagKind::Normalized)?,
+            stride = reader.i32()?, offset = reader.u32()? as usize
+            => vertex_attrib_pointer),
+        CmdOp::VertexAttribIPointer => decode_call!(ctx, reader,
+            location = reader.u32()?, size = reader.i32()?, ty = reader.u32()?,
+            stride = reader.i32()?,
+            offset = reader.u32()? as usize => vertex_attrib_i_pointer),
+        CmdOp::VertexAttribDivisor => decode_call!(ctx, reader,
+            location = reader.u32()?,
+            divisor = reader.u32()? => vertex_attrib_divisor),
+        CmdOp::VertexAttrib4f => decode_call!(ctx, reader,
+            location = reader.u32()?, x = reader.f32()?, y = reader.f32()?,
+            z = reader.f32()?, w = reader.f32()? => vertex_attrib_4f),
+        CmdOp::UniformBlockBinding => decode_call!(ctx, reader,
+            program = reader.u32()?, block = reader.u32()?,
+            binding = reader.u32()? => uniform_block_binding),
+        CmdOp::CopyBufferSubData => decode_call!(ctx, reader,
+            read_target = reader.u32()?, write_target = reader.u32()?,
+            read_offset = reader.u32()? as usize,
+            write_offset = reader.u32()? as usize,
+            size = reader.u32()? as usize => copy_buffer_sub_data),
+        CmdOp::BindTransformFeedback => decode_call!(ctx, reader,
+            target = reader.u32()?, id = reader.u32()? => bind_transform_feedback),
         CmdOp::BeginTransformFeedback => ctx.begin_transform_feedback(reader.u32()?),
         CmdOp::EndTransformFeedback => ctx.end_transform_feedback(),
         CmdOp::PauseTransformFeedback => ctx.pause_transform_feedback(),
         CmdOp::ResumeTransformFeedback => ctx.resume_transform_feedback(),
-        CmdOp::SampleCoverage => {
-            let value = reader.f32()?;
-            let invert = reader.u32()?;
-            ctx.sample_coverage(value, invert != 0);
-        }
+        CmdOp::SampleCoverage => decode_call!(ctx, reader,
+            value = reader.f32()?,
+            invert = reader.u32()? != 0 => sample_coverage),
         _ => {}
     }
     Ok(())

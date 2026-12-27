@@ -2,6 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
+use super::untested::clip_cov_bits;
 use super::*;
 
 /// One quad's texture sample and RGBA8 pack for the sampled opaque span. The `zless.sink`
@@ -21,7 +22,92 @@ pub(super) fn sample_2d_packed(
     pack_rgba8_quad(sampled[0], sampled[1], sampled[2], sampled[3])
 }
 
+/// Scatters `n` packed quads from `px` into the tile cache, honouring each quad's
+/// coverage mask, and returns the tile rows they write.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn scatter_sampled_quads(
+    cache: &mut TileCache,
+    tile: Rect,
+    qx_buf: &[i32; 4],
+    qy_buf: &[i32; 4],
+    cov_buf: &[u32; 4],
+    px: &[[u8; 4]; 16],
+    n: usize,
+) -> u32 {
+    let mut rows = 0u32;
+    for q in 0..n {
+        let ql = q & QUAD_MASK;
+        let base = ql * 4;
+        let (Some(&qx), Some(&qy), Some(&cov)) = (qx_buf.get(ql), qy_buf.get(ql), cov_buf.get(ql))
+        else {
+            continue;
+        };
+        let (Some(&p0), Some(&p1), Some(&p2), Some(&p3)) = (
+            px.get(base),
+            px.get(base + 1),
+            px.get(base + 2),
+            px.get(base + 3),
+        ) else {
+            continue;
+        };
+        if cov == 0xF {
+            let lane0 = ((qy - tile.y) as usize * TILE_STRIDE + (qx - tile.x) as usize) & TILE_MASK;
+            cache.color[lane0] = p0;
+            cache.color[(lane0 + 1) & TILE_MASK] = p1;
+            cache.color[(lane0 + TILE_STRIDE) & TILE_MASK] = p2;
+            cache.color[(lane0 + TILE_STRIDE + 1) & TILE_MASK] = p3;
+        } else {
+            let mut m = cov;
+            while m != 0 {
+                let i = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let p = qx + (i as i32 & 1);
+                let y = qy + (i as i32 >> 1);
+                let idx = ((y - tile.y) as usize * TILE_STRIDE + (p - tile.x) as usize) & TILE_MASK;
+                let quad = [p0, p1, p2, p3];
+                let Some(&color) = quad.get(i & 3) else {
+                    continue;
+                };
+                cache.color[idx] = color;
+            }
+        }
+        rows |= quad_row_mask(qy, tile.y, cov);
+    }
+    rows
+}
+
+/// Samples one 16-lane batch and packs it into `px`, forcing `alpha_byte` into each pixel.
+#[cold]
+#[allow(clippy::too_many_arguments)]
+fn pack_sampled_quads_into(
+    unit: &Fast2DUnit<'_>,
+    u_buf: &Lane16,
+    v_buf: &Lane16,
+    active: &Lane16,
+    px: &mut [[u8; 4]; 16],
+    n: usize,
+    alpha_byte: u8,
+) {
+    let mut rgba = [Lane16::zero(); 4];
+    unit.sample_into(u_buf, v_buf, active, &mut rgba);
+    for (q, dst) in px.chunks_exact_mut(4).take(n).enumerate() {
+        let (Some(&r), Some(&g), Some(&b), Some(&a)) = (
+            rgba[0].0.get(q),
+            rgba[1].0.get(q),
+            rgba[2].0.get(q),
+            rgba[3].0.get(q),
+        ) else {
+            continue;
+        };
+        for (d, s) in dst.iter_mut().zip(pack_rgba8_quad(r, g, b, a)) {
+            *d = [s[0], s[1], s[2], s[3] | alpha_byte];
+        }
+    }
+}
+
 /// Cold sampled-batch fallback for mirrored wraps or UVs past the packed kernel range.
+/// Packs the sampled quads into `px` and reuses the shared scatter.
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
@@ -34,6 +120,7 @@ fn write_sampled_quad_batch_fallback(
     qx_buf: &[i32; 4],
     qy_buf: &[i32; 4],
     cov_buf: &[u32; 4],
+    px: &mut [[u8; 4]; 16],
     n: usize,
     alpha_byte: u8,
 ) -> u32 {
@@ -48,41 +135,8 @@ fn write_sampled_quad_batch_fallback(
             }
         }))
     };
-    let mut rgba = [Lane16::zero(); 4];
-    unit.sample_into(u_buf, v_buf, &active, &mut rgba);
-    let mut rows = 0u32;
-    for q in 0..n {
-        let [p0, p1, p2, p3] =
-            pack_rgba8_quad(rgba[0].0[q], rgba[1].0[q], rgba[2].0[q], rgba[3].0[q]);
-        let px = [
-            [p0[0], p0[1], p0[2], p0[3] | alpha_byte],
-            [p1[0], p1[1], p1[2], p1[3] | alpha_byte],
-            [p2[0], p2[1], p2[2], p2[3] | alpha_byte],
-            [p3[0], p3[1], p3[2], p3[3] | alpha_byte],
-        ];
-        let qx = qx_buf[q];
-        let qy = qy_buf[q];
-        let cov = cov_buf[q];
-        if cov == 0xF {
-            let lane0 = ((qy - tile.y) as usize * TILE_STRIDE + (qx - tile.x) as usize) & TILE_MASK;
-            cache.color[lane0] = px[0];
-            cache.color[(lane0 + 1) & TILE_MASK] = px[1];
-            cache.color[(lane0 + TILE_STRIDE) & TILE_MASK] = px[2];
-            cache.color[(lane0 + TILE_STRIDE + 1) & TILE_MASK] = px[3];
-        } else {
-            let mut m = cov;
-            while m != 0 {
-                let i = m.trailing_zeros() as usize;
-                m &= m - 1;
-                let p = qx + (i as i32 & 1);
-                let y = qy + (i as i32 >> 1);
-                let idx = ((y - tile.y) as usize * TILE_STRIDE + (p - tile.x) as usize) & TILE_MASK;
-                cache.color[idx] = px[i & 3];
-            }
-        }
-        rows |= quad_row_mask(qy, tile.y, cov);
-    }
-    rows
+    pack_sampled_quads_into(unit, u_buf, v_buf, &active, px, n, alpha_byte);
+    scatter_sampled_quads(cache, tile, qx_buf, qy_buf, cov_buf, px, n)
 }
 
 /// Writes up to four sampled quads from one 16-lane `Fast2DUnit` batch into the tile cache.
@@ -105,37 +159,10 @@ fn write_sampled_quad_batch_into(
     let qm = ((1u16 << n.min(QUADS_PER_BATCH)) - 1) as u8;
     if !unit.sample_u8_packed_4quads(u_buf, v_buf, qm, alpha_byte, px) {
         return write_sampled_quad_batch_fallback(
-            cache, tile, unit, u_buf, v_buf, qx_buf, qy_buf, cov_buf, n, alpha_byte,
+            cache, tile, unit, u_buf, v_buf, qx_buf, qy_buf, cov_buf, px, n, alpha_byte,
         );
     }
-    let mut rows = 0u32;
-    for q in 0..n {
-        let ql = q & QUAD_MASK;
-        let base = ql * 4;
-        let (p0, p1, p2, p3) = (px[base], px[base + 1], px[base + 2], px[base + 3]);
-        let qx = qx_buf[ql];
-        let qy = qy_buf[ql];
-        let cov = cov_buf[ql];
-        if cov == 0xF {
-            let lane0 = ((qy - tile.y) as usize * TILE_STRIDE + (qx - tile.x) as usize) & TILE_MASK;
-            cache.color[lane0] = p0;
-            cache.color[(lane0 + 1) & TILE_MASK] = p1;
-            cache.color[(lane0 + TILE_STRIDE) & TILE_MASK] = p2;
-            cache.color[(lane0 + TILE_STRIDE + 1) & TILE_MASK] = p3;
-        } else {
-            let mut m = cov;
-            while m != 0 {
-                let i = m.trailing_zeros() as usize;
-                m &= m - 1;
-                let p = qx + (i as i32 & 1);
-                let y = qy + (i as i32 >> 1);
-                let idx = ((y - tile.y) as usize * TILE_STRIDE + (p - tile.x) as usize) & TILE_MASK;
-                cache.color[idx] = px[base + (i & 3)];
-            }
-        }
-        rows |= quad_row_mask(qy, tile.y, cov);
-    }
-    rows
+    scatter_sampled_quads(cache, tile, qx_buf, qy_buf, cov_buf, px, n)
 }
 
 /// Cold sampled-strip fallback for mirrored wraps or UVs past the packed kernel range.
@@ -148,32 +175,15 @@ fn write_sampled_quad_strip_fallback(
     unit: &Fast2DUnit<'_>,
     u_buf: &Lane16,
     v_buf: &Lane16,
+    px: &mut [[u8; 4]; 16],
     qx: i32,
     qy: i32,
     alpha_byte: u8,
 ) {
     let active = Lane16([Lane4::all_ones(); 4]);
-    let mut rgba = [Lane16::zero(); 4];
-    unit.sample_into(u_buf, v_buf, &active, &mut rgba);
-    let ly = (qy - tile.y) as usize;
-    let lx = (qx - tile.x) as usize;
-    let base = ly * TILE_STRIDE + lx;
-    let Some((head, tail)) = cache.color.split_at_mut_checked(base + TILE_STRIDE) else {
-        return;
-    };
-    let Some(top) = head.get_mut(base..base + 8) else {
-        return;
-    };
-    let Some(bot) = tail.get_mut(..8) else { return };
-    for q in 0..4 {
-        let [p0, p1, p2, p3] =
-            pack_rgba8_quad(rgba[0].0[q], rgba[1].0[q], rgba[2].0[q], rgba[3].0[q]);
-        let at = q * 2;
-        top[at] = [p0[0], p0[1], p0[2], p0[3] | alpha_byte];
-        top[at + 1] = [p1[0], p1[1], p1[2], p1[3] | alpha_byte];
-        bot[at] = [p2[0], p2[1], p2[2], p2[3] | alpha_byte];
-        bot[at + 1] = [p3[0], p3[1], p3[2], p3[3] | alpha_byte];
-    }
+    pack_sampled_quads_into(unit, u_buf, v_buf, &active, px, QUADS_PER_BATCH, alpha_byte);
+    let base = (qy - tile.y) as usize * TILE_STRIDE + (qx - tile.x) as usize;
+    write_sampled_strip_rows(cache, base, px);
 }
 
 /// Splits the 4 interleaved quad results into the 8-pixel top and bottom rows of the
@@ -243,7 +253,7 @@ fn write_sampled_quad_strip_into(
     alpha_byte: u8,
 ) {
     if !unit.sample_u8_packed_4quads(u_buf, v_buf, 0xF, alpha_byte, px) {
-        write_sampled_quad_strip_fallback(cache, tile, unit, u_buf, v_buf, qx, qy, alpha_byte);
+        write_sampled_quad_strip_fallback(cache, tile, unit, u_buf, v_buf, px, qx, qy, alpha_byte);
         return;
     }
     let ly = (qy - tile.y) as usize;
@@ -277,23 +287,9 @@ impl<'a> Raster<'a> {
         if t0.inv_inv_w <= 0.0 || t1.inv_inv_w <= 0.0 {
             return false;
         }
-        let mut xmin = f32::INFINITY;
-        let mut xmax = f32::NEG_INFINITY;
-        let mut ymin = f32::INFINITY;
-        let mut ymax = f32::NEG_INFINITY;
-        for p in t0.pos.iter().chain(t1.pos.iter()) {
-            if !p[0].is_finite()
-                || !p[1].is_finite()
-                || p[0].abs() > MAX_RECT_COORD
-                || p[1].abs() > MAX_RECT_COORD
-            {
-                return false;
-            }
-            xmin = xmin.min(p[0]);
-            xmax = xmax.max(p[0]);
-            ymin = ymin.min(p[1]);
-            ymax = ymax.max(p[1]);
-        }
+        let Some([xmin, ymin, xmax, ymax]) = pair_bounds(&t0, &t1, MAX_RECT_COORD) else {
+            return false;
+        };
         if xmin >= xmax
             || ymin >= ymax
             || xmin.fract() != 0.0
@@ -306,21 +302,7 @@ impl<'a> Raster<'a> {
         let corner_mask = |pts: &[[f32; 2]; 3]| -> Option<u8> {
             let mut m = 0u8;
             for p in pts {
-                let cx = if p[0] == xmax {
-                    1u8
-                } else if p[0] == xmin {
-                    0
-                } else {
-                    return None;
-                };
-                let cy = if p[1] == ymax {
-                    1u8
-                } else if p[1] == ymin {
-                    0
-                } else {
-                    return None;
-                };
-                m |= 1u8 << ((cy << 1) | cx);
+                m |= 1u8 << corner_index(*p, xmin, xmax, ymin, ymax)?;
             }
             (m.count_ones() == 3).then_some(m)
         };
@@ -532,21 +514,7 @@ impl<'a> Raster<'a> {
                 let c2 = e2.ge(self.zless.eth[2]);
                 let cov = c0.and(c1).and(c2);
                 if cov.mask_any() {
-                    let mut cov_bits = cov.bitmask();
-                    if qx < x0 || qx + 1 >= x1 || qy < y0 || qy + 1 >= y1 {
-                        if qx < x0 {
-                            cov_bits &= !0b0101;
-                        }
-                        if qx + 1 >= x1 {
-                            cov_bits &= !0b1010;
-                        }
-                        if qy < y0 {
-                            cov_bits &= !0b0011;
-                        }
-                        if qy + 1 >= y1 {
-                            cov_bits &= !0b1100;
-                        }
-                    }
+                    let cov_bits = clip_cov_bits(cov.bitmask(), qx, qy, x0, y0, x1, y1);
                     if cov_bits != 0 {
                         let (u, v) = match affine_grads {
                             Some((gux, _, _, gvx, _, _)) => {
@@ -812,25 +780,9 @@ impl<'a> Raster<'a> {
     /// replace eight scalar loads, then two shuffles split them back into `[TL, TR, BL, BR]`.
     #[inline(always)]
     pub(super) fn load_depth_pair(&self, qx: i32, qy: i32) -> Option<(Lane4, Lane4)> {
-        let Some(cache) = self.cache.as_ref() else {
-            let buf = self.target.depth.as_ref()?;
-            let width = self.target.width as usize;
-            let height = self.target.height as usize;
-            if qx < 0 || qy < 0 {
-                return None;
-            }
-            let (qxu, qyu) = (qx as usize, qy as usize);
-            if qxu + 3 >= width || qyu + 1 >= height {
-                return None;
-            }
-            let idx = qyu * width + qxu;
-            let top = buf.get(idx..idx + 4)?;
-            let bot = buf.get(idx + width..idx + width + 4)?;
-            return Some((
-                Lane4::from_f32s(top[0], top[1], bot[0], bot[1]),
-                Lane4::from_f32s(top[2], top[3], bot[2], bot[3]),
-            ));
-        };
+        // Without a tile cache the caller's `load_depth_pair_fallback` reads the same
+        // target rows through `load_depth_quad`, so this path only handles the cache.
+        let cache = self.cache.as_ref()?;
         let tile = *self.tile;
         let idx = (qy - tile.y) as usize * TILE_STRIDE + (qx - tile.x) as usize;
         let Some(&[a, b, c, d]) = cache.depth.get(idx..idx + 4) else {

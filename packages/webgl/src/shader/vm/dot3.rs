@@ -6,7 +6,7 @@ use crate::math::{Lane16, Lane4};
 use crate::shader::ir::CmpOp;
 
 use super::util::{
-    cmp_mask4, cmp_mask4_code, get_q4, lane4_from_halves, lane4_halves, pick_side, set_q4,
+    cmp_mask4, cmp_mask4_code, get_q4, lane4_from_halves, lane4_halves, set_q4, DstSplit,
 };
 
 /// `a0*b0 + a1*b1 + a2*b2` as three independent multiplies and two adds: `mul + add + add` is a
@@ -44,6 +44,8 @@ struct Dot3Windows<'a, const N: usize> {
     dst: &'a mut [Lane16; N],
 }
 
+/// Splits `regs` around the destination, requiring the direction, candidates and score to sit
+/// outside it; any overlap or out-of-range register keeps the checked path.
 fn dot3_windows<'a, const N: usize>(
     regs: &'a mut [Lane16],
     dst: u16,
@@ -52,57 +54,18 @@ fn dot3_windows<'a, const N: usize>(
     score: Option<u16>,
     blocks: usize,
 ) -> Option<Dot3Windows<'a, N>> {
-    let dst_i = usize::from(dst);
-    let dst_end = dst_i.checked_add(N)?;
-    if dst_end > regs.len() || dst_end > 0x1_0000 {
-        return None;
-    }
-    let dir_i = usize::from(dir);
-    let dir_end = dir_i.checked_add(3)?;
-    if dir_end > regs.len() || dir_end > 0x1_0000 {
-        return None;
-    }
-    let base_i = usize::from(base);
+    let split = DstSplit::new(regs, dst, N)?;
     let cand_len = blocks.checked_mul(3)?;
-    let base_end = base_i.checked_add(cand_len)?;
-    if base_end > regs.len() || base_end > 0x1_0000 {
-        return None;
-    }
-    let score_i = match score {
+    let dir = <&[Lane16; 3]>::try_from(split.pick(usize::from(dir), 3)?).ok()?;
+    let cands = split.pick(usize::from(base), cand_len)?.as_chunks::<3>().0;
+    let score = match score {
         Some(s) => {
-            let i = usize::from(s);
-            if i >= regs.len() {
-                return None;
-            }
-            Some(i)
+            let window = split.pick(usize::from(s), 1)?;
+            Some(<&[Lane16; 1]>::try_from(window).ok()?.first()?)
         }
         None => None,
     };
-    let overlaps = |start: usize, len: usize| start < dst_end && dst_i < start + len;
-    if overlaps(dir_i, 3) || overlaps(base_i, cand_len) {
-        return None;
-    }
-    if let Some(i) = score_i {
-        if dst_i <= i && i < dst_end {
-            return None;
-        }
-    }
-    let (head, rest) = regs.split_at_mut(dst_i);
-    let head: &'a [Lane16] = head;
-    let (dst_slice, tail) = rest.split_at_mut(N);
-    let tail: &'a [Lane16] = tail;
-    let dst = <&mut [Lane16; N]>::try_from(dst_slice).ok()?;
-    let dir_slice = pick_side(head, tail, dst_i, N, dir_i, 3)?;
-    let dir = <&[Lane16; 3]>::try_from(dir_slice).ok()?;
-    let cand_slice = pick_side(head, tail, dst_i, N, base_i, cand_len)?;
-    let cands = cand_slice.as_chunks::<3>().0;
-    let score = match score_i {
-        Some(i) => {
-            let s = pick_side(head, tail, dst_i, N, i, 1)?;
-            Some(<&[Lane16; 1]>::try_from(s).ok()?.first()?)
-        }
-        None => None,
-    };
+    let dst = <&mut [Lane16; N]>::try_from(split.dst).ok()?;
     Some(Dot3Windows {
         dir,
         cands,
@@ -192,6 +155,24 @@ fn arg_dot3_quad(
     }
 }
 
+/// Three consecutive quads starting at `base`: one vec3 operand of a dot product.
+#[inline(always)]
+fn q3(regs: &[Lane16], base: u16, q: u8) -> (Lane4, Lane4, Lane4) {
+    (
+        get_q4(regs, base, q),
+        get_q4(regs, base.wrapping_add(1), q),
+        get_q4(regs, base.wrapping_add(2), q),
+    )
+}
+
+/// Writes three consecutive quads starting at `base`.
+#[inline(always)]
+fn wr3(regs: &mut [Lane16], base: u16, q: u8, v: (Lane4, Lane4, Lane4)) {
+    set_q4(regs, base, q, v.0);
+    set_q4(regs, base.wrapping_add(1), q, v.1);
+    set_q4(regs, base.wrapping_add(2), q, v.2);
+}
+
 /// Outlined `Op::ArgDot3` body for the rare seed/comparison forms: one `Lane4` per live quad,
 /// so dead quads cost nothing and the loop needs no register spills. The seed and comparison are
 /// hoisted out of the quad loop. `count == 4` self-seeded `Gt` stays in `fast_op`.
@@ -246,17 +227,9 @@ fn exec_arg_dot3_checked(
     for_quads!(q, {
         let q = q as u8;
         if active.0[usize::from(q)].mask_any() {
-            let (d0, d1, d2) = (
-                get_q4(regs, dir, q),
-                get_q4(regs, dir.wrapping_add(1), q),
-                get_q4(regs, dir.wrapping_add(2), q),
-            );
+            let (d0, d1, d2) = q3(regs, dir, q);
             let (mut best, mut a0, mut a1, mut a2, mut off, steps) = if seeded {
-                let (x0, x1, x2) = (
-                    get_q4(regs, base, q),
-                    get_q4(regs, base.wrapping_add(1), q),
-                    get_q4(regs, base.wrapping_add(2), q),
-                );
+                let (x0, x1, x2) = q3(regs, base, q);
                 (
                     dot3(d0, x0, d1, x1, d2, x2),
                     x0,
@@ -266,20 +239,11 @@ fn exec_arg_dot3_checked(
                     1..count,
                 )
             } else {
-                let (s, x0, x1, x2) = (
-                    get_q4(regs, score, q),
-                    get_q4(regs, dst, q),
-                    get_q4(regs, dst.wrapping_add(1), q),
-                    get_q4(regs, dst.wrapping_add(2), q),
-                );
-                (s, x0, x1, x2, base, 0..count)
+                let (x0, x1, x2) = q3(regs, dst, q);
+                (get_q4(regs, score, q), x0, x1, x2, base, 0..count)
             };
             for _ in steps {
-                let (u, v, w) = (
-                    get_q4(regs, off, q),
-                    get_q4(regs, off.wrapping_add(1), q),
-                    get_q4(regs, off.wrapping_add(2), q),
-                );
+                let (u, v, w) = q3(regs, off, q);
                 let dot = dot3(d0, u, d1, v, d2, w);
                 let mask = cmp_mask4(cmp, dot, best);
                 best = Lane4::select(mask, dot, best);
@@ -289,9 +253,7 @@ fn exec_arg_dot3_checked(
                 off = off.wrapping_add(3);
             }
             let _ = best;
-            set_q4(regs, dst, q, a0);
-            set_q4(regs, dst.wrapping_add(1), q, a1);
-            set_q4(regs, dst.wrapping_add(2), q, a2);
+            wr3(regs, dst, q, (a0, a1, a2));
         }
     });
 }
@@ -401,30 +363,13 @@ fn exec_reduce_dot3_checked(
     for_quads!(q, {
         let q = q as u8;
         if active.0[usize::from(q)].mask_any() {
-            let (x, y, z) = (
-                get_q4(regs, dir, q),
-                get_q4(regs, dir.wrapping_add(1), q),
-                get_q4(regs, dir.wrapping_add(2), q),
-            );
-            let mut acc = dot3(
-                x,
-                get_q4(regs, base, q),
-                y,
-                get_q4(regs, base.wrapping_add(1), q),
-                z,
-                get_q4(regs, base.wrapping_add(2), q),
-            );
+            let (x, y, z) = q3(regs, dir, q);
+            let (u, v, w) = q3(regs, base, q);
+            let mut acc = dot3(x, u, y, v, z, w);
             let mut off = base.wrapping_add(3);
             for _ in 1..count {
-                let dot = dot3(
-                    x,
-                    get_q4(regs, off, q),
-                    y,
-                    get_q4(regs, off.wrapping_add(1), q),
-                    z,
-                    get_q4(regs, off.wrapping_add(2), q),
-                );
-                acc = reduce_pick(is_min, acc, dot);
+                let (u, v, w) = q3(regs, off, q);
+                acc = reduce_pick(is_min, acc, dot3(x, u, y, v, z, w));
                 off = off.wrapping_add(3);
             }
             set_q4(regs, dst, q, acc);

@@ -5,16 +5,10 @@
 use crate::math::Lane16;
 use crate::shader::ir::Op;
 
-use super::control::{
-    discard_slow, dot3_slow, exec_alu_slow, exec_loop_ctl, exec_mask_ctl, exec_return_slow,
-    exec_slow_op, norm3_slow,
-};
-use super::dot3::{exec_arg_dot3_general, exec_reduce_dot3};
+use super::control::{discard_slow, exec_loop_ctl, exec_return_slow, exec_slow_op};
 use super::fast_op::{self, FastOp};
 use super::sample::{exec_sample_lod_fast, exec_texel_fetch_fast};
-use super::scalar::{exec_int_bin, exec_int_un, exec_masked_alu};
 use super::util::st_set;
-use super::vector::exec_vec_op;
 use super::{Ctx, FastRegs, LaneMasks, Outs, RegFile, SliceRegs, FAST_REG_CAP, MAX_BACK_JUMPS};
 
 /// Dispatches to the fixed-capacity fast path when the verified register count fits it.
@@ -140,184 +134,9 @@ pub(super) fn run_impl<R: RegFile>(
                     lod,
                 );
             }
-            // Every cold op shares one out-of-line handler with the fast path, which keeps that
-            // handler on two call sites so `wasm-opt -O3` cannot fold it into `fast_op::run`.
-            Op::LoadBuiltin { .. }
-            | Op::LoadInput { .. }
-            | Op::StoreOutput { .. }
-            | Op::VecLoadInput { .. }
-            | Op::VecStoreOutput { .. }
-            | Op::LoadUniformIndexed { .. }
-            | Op::LoadRegIndexed { .. }
-            | Op::StoreRegIndexed { .. }
-            | Op::Mod { .. }
-            | Op::FloorMod { .. }
-            | Op::Cross3 { .. }
-            | Op::Smoothstep { .. }
-            | Op::Reflect3 { .. }
-            | Op::Sign { .. }
-            | Op::Trunc { .. }
-            | Op::Ceil { .. }
-            | Op::Round { .. }
-            | Op::DfDx { .. }
-            | Op::DfDy { .. }
-            | Op::Fwidth { .. }
-            | Op::BitBin { .. }
-            | Op::BitCast { .. }
-            | Op::Sin { .. }
-            | Op::Cos { .. }
-            | Op::Tan { .. }
-            | Op::Asin { .. }
-            | Op::Acos { .. }
-            | Op::Atan { .. }
-            | Op::Sinh { .. }
-            | Op::Cosh { .. }
-            | Op::Tanh { .. }
-            | Op::SinCos { .. }
-            | Op::Exp { .. }
-            | Op::Exp2 { .. }
-            | Op::Log { .. }
-            | Op::Log2 { .. }
-            | Op::Pow { .. }
-            | Op::Atan2 { .. }
-            | Op::Sample2D { .. }
-            | Op::SampleCube { .. }
-            | Op::TextureSize2D { .. }
-            | Op::SampleCubeLod { .. }
-            | Op::Sample2DShadow { .. }
-            | Op::SampleCubeShadow { .. }
-            | Op::Sample2DArrayShadow { .. }
-            | Op::Sample2DArray { .. }
-            | Op::Sample2DArrayLod { .. }
-            | Op::Sample3D { .. }
-            | Op::Sample3DLod { .. }
-            | Op::TexelFetch2DArray { .. }
-            | Op::TexelFetch3D { .. }
-            | Op::TextureSize3D { .. }
-            | Op::BitUn { .. }
-            | Op::BitfieldExtract { .. }
-            | Op::BitfieldInsert { .. } => {
-                exec_slow_op(
-                    regs.as_mut_slice(),
-                    ctx,
-                    outs,
-                    &masks.active,
-                    all_active,
-                    fragment,
-                    *op,
-                );
-            }
-            Op::IntBin {
-                dst,
-                op: int_op,
-                a,
-                b,
-            } => {
-                exec_int_bin(&mut regs, int_op, dst, a, b);
-            }
-            Op::IntUn {
-                dst,
-                op: int_op,
-                src,
-            } => {
-                exec_int_un(&mut regs, int_op, dst, src);
-            }
-            Op::Mov { .. }
-            | Op::LoadConst { .. }
-            | Op::Add { .. }
-            | Op::Sub { .. }
-            | Op::Mul { .. }
-            | Op::MulAdd { .. }
-            | Op::Div { .. }
-            | Op::Neg { .. }
-            | Op::Lt { .. }
-            | Op::Le { .. }
-            | Op::Gt { .. }
-            | Op::Ge { .. }
-            | Op::Step { .. }
-            | Op::Eq { .. }
-            | Op::Ne { .. }
-            | Op::And { .. }
-            | Op::Or { .. }
-            | Op::Not { .. }
-            | Op::Select { .. }
-            | Op::Sqrt { .. }
-            | Op::Rsqrt { .. }
-            | Op::Abs { .. }
-            | Op::Floor { .. }
-            | Op::Fract { .. }
-            | Op::Min { .. }
-            | Op::Max { .. }
-            | Op::Clamp { .. } => {
-                exec_alu_slow(regs.as_mut_slice(), op, ctx.const_pool);
-            }
-            Op::Dot3 { dst, a, b } => {
-                dot3_slow(regs.as_mut_slice(), dst, a, b);
-            }
-            Op::ArgDot3 {
-                dst,
-                dir,
-                base,
-                score,
-                count,
-                cmp,
-            } => {
-                exec_arg_dot3_general(
-                    regs.as_mut_slice(),
-                    &masks.active,
-                    dst,
-                    dir,
-                    base,
-                    score,
-                    count,
-                    cmp,
-                );
-            }
-            Op::ReduceDot3 {
-                dst,
-                dir,
-                base,
-                count,
-                is_min,
-            } => {
-                exec_reduce_dot3(
-                    regs.as_mut_slice(),
-                    &masks.active,
-                    dst,
-                    dir,
-                    base,
-                    count,
-                    is_min,
-                );
-            }
-            Op::Norm3 { dst, src } => {
-                norm3_slow(regs.as_mut_slice(), dst, src);
-            }
-            Op::VecMov { .. }
-            | Op::VecMaskedMov { .. }
-            | Op::VecBin { .. }
-            | Op::VecBinS { .. }
-            | Op::VecUn { .. }
-            | Op::VecFmaddS { .. }
-            | Op::VecMaskedFmaddS { .. }
-            | Op::VecFmadd { .. }
-            | Op::VecFmsubS { .. }
-            | Op::VecSelect { .. }
-            | Op::VecMixS { .. }
-            | Op::VecClampS { .. } => {
-                exec_vec_op(regs.as_mut_slice(), *op, &masks.active, all_active);
-            }
             // The marker only speeds up the packed interpreter; the wide path runs the span's ops
             // in order on the next iterations, which is exactly what the span computes.
             Op::UniformSpan { .. } => {}
-            Op::MaskedSub { .. }
-            | Op::MaskedMul { .. }
-            | Op::MaskedMulAdd { .. }
-            | Op::MaskedMov { .. }
-            | Op::MaskedAdd { .. }
-            | Op::MaskedClearIf { .. } => {
-                exec_masked_alu(regs.as_mut_slice(), *op, &masks.active, all_active);
-            }
             Op::Jump { target } => {
                 back_jumps += 1;
                 if back_jumps >= MAX_BACK_JUMPS {
@@ -330,25 +149,15 @@ pub(super) fn run_impl<R: RegFile>(
             | Op::LoopLt { .. }
             | Op::MaskElse { .. }
             | Op::ExitIf { .. }
-            | Op::ExitIfCmp { .. } => {
-                let packed =
-                    exec_loop_ctl(regs.as_mut_slice(), op, masks, sp, all_alive, all_active);
-                sp = ((packed >> 32) & 0xFF) as usize;
-                all_active = (packed >> 40) & 1 != 0;
-                let target = packed as u32;
-                if target != u32::MAX {
-                    pc = target as usize;
-                    continue;
-                }
-            }
-            Op::LoopLtAnd { .. }
+            | Op::ExitIfCmp { .. }
+            | Op::LoopLtAnd { .. }
             | Op::LoopEnd { .. }
             | Op::MaskPush { .. }
             | Op::IfCmp { .. }
             | Op::MaskPop
             | Op::EndIfExit { .. } => {
                 let packed =
-                    exec_mask_ctl(regs.as_mut_slice(), op, masks, sp, all_alive, all_active);
+                    exec_loop_ctl(regs.as_mut_slice(), op, masks, sp, all_alive, all_active);
                 sp = ((packed >> 32) & 0xFF) as usize;
                 all_active = (packed >> 40) & 1 != 0;
                 let target = packed as u32;
@@ -387,6 +196,19 @@ pub(super) fn run_impl<R: RegFile>(
                 if state.stop {
                     break;
                 }
+            }
+            // Every other op shares one out-of-line handler with the fast path, which keeps that
+            // handler on two call sites so `wasm-opt -O3` cannot fold it into `fast_op::run`.
+            _ => {
+                exec_slow_op(
+                    regs.as_mut_slice(),
+                    ctx,
+                    outs,
+                    &masks.active,
+                    all_active,
+                    fragment,
+                    *op,
+                );
             }
         }
         pc += 1;

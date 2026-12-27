@@ -270,12 +270,6 @@ pub(super) fn srgb_to_linear_u8(b: u8) -> f32 {
     SRGB_TO_LINEAR_256[usize::from(b)]
 }
 
-/// Decodes one sRGB byte to linear light through the shared table.
-#[inline(always)]
-pub(super) fn srgb_decode(b: u8) -> f32 {
-    srgb_to_linear_u8(b)
-}
-
 /// Number of `channels`-wide elements in a `w * h` plane, saturating on overflow.
 pub(super) fn plane_len(w: u32, h: u32, channels: usize) -> usize {
     (w as usize)
@@ -473,19 +467,10 @@ impl ColorPlane {
         }
     }
 
-    /// Shared float plane allocation, for zero-copy FBO/texture handoff.
-    #[allow(dead_code)]
-    pub(crate) fn shared_f32(&self) -> Option<&Rc<Vec<f32>>> {
-        match self {
-            Self::Rgba32F(v) => Some(v),
-            Self::Rgba8(_) | Self::Rgba16F(_) => None,
-        }
-    }
-
     /// Makes a shared float plane uniquely owned before a rasterizer draw writes it.
     pub(crate) fn ensure_f32_unique(&mut self) {
         if let Self::Rgba32F(rc) = self {
-            if rc_shared(rc) {
+            if Rc::strong_count(rc) != 1 || Rc::weak_count(rc) != 0 {
                 cow_rc(rc);
             }
         }
@@ -505,57 +490,18 @@ impl ColorPlane {
         let base = pixel_idx * 4;
         match self {
             // An sRGB plane decodes RGB to linear light; alpha is always linear.
-            Self::Rgba8(px) if px.srgb => {
-                let Some(v) = px.bytes.get(base..base + 4) else {
-                    return [0.0; 4];
-                };
-                let Some(v) = <&[u8; 4]>::try_from(v).ok() else {
-                    return [0.0; 4];
-                };
+            Self::Rgba8(px) if px.srgb => quad(px.bytes.as_slice(), base).map_or([0.0; 4], |v| {
                 [
-                    srgb_decode(v[0]),
-                    srgb_decode(v[1]),
-                    srgb_decode(v[2]),
-                    v[3] as f32 / 255.0,
+                    srgb_to_linear_u8(v[0]),
+                    srgb_to_linear_u8(v[1]),
+                    srgb_to_linear_u8(v[2]),
+                    f32::from(v[3]) / 255.0,
                 ]
-            }
-            Self::Rgba8(px) => {
-                let Some(v) = px.bytes.get(base..base + 4) else {
-                    return [0.0; 4];
-                };
-                let Some(v) = <&[u8; 4]>::try_from(v).ok() else {
-                    return [0.0; 4];
-                };
-                [
-                    v[0] as f32 / 255.0,
-                    v[1] as f32 / 255.0,
-                    v[2] as f32 / 255.0,
-                    v[3] as f32 / 255.0,
-                ]
-            }
-            Self::Rgba16F(v) => {
-                let Some(v) = v.get(base..base + 4) else {
-                    return [0.0; 4];
-                };
-                let Some(v) = <&[u16; 4]>::try_from(v).ok() else {
-                    return [0.0; 4];
-                };
-                [
-                    f16_to_f32(v[0]),
-                    f16_to_f32(v[1]),
-                    f16_to_f32(v[2]),
-                    f16_to_f32(v[3]),
-                ]
-            }
-            Self::Rgba32F(v) => {
-                let Some(v) = v.get(base..base + 4) else {
-                    return [0.0; 4];
-                };
-                let Some(v) = <&[f32; 4]>::try_from(v).ok() else {
-                    return [0.0; 4];
-                };
-                [v[0], v[1], v[2], v[3]]
-            }
+            }),
+            Self::Rgba8(px) => quad(px.bytes.as_slice(), base)
+                .map_or([0.0; 4], |v| v.map(|b| f32::from(b) / 255.0)),
+            Self::Rgba16F(v) => quad(v.as_slice(), base).map_or([0.0; 4], |v| v.map(f16_to_f32)),
+            Self::Rgba32F(v) => quad(v.as_slice(), base).unwrap_or([0.0; 4]),
         }
     }
 
@@ -563,88 +509,58 @@ impl ColorPlane {
         let base = pixel_idx * 4;
         match self {
             // Linear RGB is encoded to sRGB before it reaches an sRGB plane.
-            Self::Rgba8(px) if px.srgb => {
-                if color_mask == [true; 4] {
-                    let Some(dst) = px.bytes.get_mut(base..base + 4) else {
-                        return;
-                    };
-                    for (slot, value) in dst.iter_mut().zip(srgb_pack(rgba)) {
-                        *slot = value;
-                    }
-                    return;
-                }
-                for (ch, enabled) in color_mask.into_iter().enumerate() {
-                    if enabled {
-                        if let Some(slot) = px.bytes.get_mut(base + ch) {
-                            *slot = if ch == 3 {
-                                to_u8(rgba[3])
-                            } else {
-                                linear_to_srgb_u8(rgba[ch])
-                            };
-                        }
-                    }
-                }
-            }
             Self::Rgba8(px) => {
-                if color_mask == [true; 4] {
-                    let packed = rgba.map(to_u8);
-                    let Some(dst) = px.bytes.get_mut(base..base + 4) else {
-                        return;
-                    };
-                    for (slot, value) in dst.iter_mut().zip(packed) {
-                        *slot = value;
+                let srgb = px.srgb;
+                write_quad(px.bytes.as_mut_slice(), base, rgba, color_mask, |ch, v| {
+                    if srgb && ch != 3 {
+                        linear_to_srgb_u8(v)
+                    } else {
+                        to_u8(v)
                     }
-                    return;
-                }
-                for (ch, enabled) in color_mask.into_iter().enumerate() {
-                    if enabled {
-                        if let Some(slot) = px.bytes.get_mut(base + ch) {
-                            *slot = to_u8(rgba[ch]);
-                        }
-                    }
-                }
+                });
             }
             Self::Rgba16F(v) => {
-                let Some(v) = cow_unique(v) else {
-                    return;
-                };
-                if color_mask == [true; 4] {
-                    let Some(dst) = v.get_mut(base..base + 4) else {
-                        return;
-                    };
-                    for (slot, value) in dst.iter_mut().zip(rgba.map(f32_to_f16)) {
-                        *slot = value;
-                    }
-                    return;
-                }
-                for (ch, enabled) in color_mask.into_iter().enumerate() {
-                    if enabled {
-                        if let Some(slot) = v.get_mut(base + ch) {
-                            *slot = f32_to_f16(rgba[ch]);
-                        }
-                    }
+                if let Some(v) = cow_unique(v) {
+                    write_quad(v.as_mut_slice(), base, rgba, color_mask, |_, v| {
+                        f32_to_f16(v)
+                    });
                 }
             }
             Self::Rgba32F(v) => {
-                let Some(v) = cow_unique(v) else {
-                    return;
-                };
-                if color_mask == [true; 4] {
-                    let Some(dst) = v.get_mut(base..base + 4) else {
-                        return;
-                    };
-                    for (slot, value) in dst.iter_mut().zip(rgba) {
-                        *slot = value;
-                    }
-                    return;
+                if let Some(v) = cow_unique(v) {
+                    write_quad(v.as_mut_slice(), base, rgba, color_mask, |_, v| v);
                 }
-                for (ch, enabled) in color_mask.into_iter().enumerate() {
-                    if enabled {
-                        if let Some(slot) = v.get_mut(base + ch) {
-                            *slot = rgba[ch];
-                        }
-                    }
-                }
+            }
+        }
+    }
+}
+
+/// Four consecutive elements starting at `base`, or `None` when the slice is too short.
+fn quad<T: Copy>(slice: &[T], base: usize) -> Option<[T; 4]> {
+    slice.get(base..base + 4)?.try_into().ok()
+}
+
+/// Stores one RGBA texel through `encode`, which maps a channel index and value to the
+/// plane's stored element. Only the channels enabled in `color_mask` are written.
+fn write_quad<T: Copy>(
+    slice: &mut [T],
+    base: usize,
+    rgba: [f32; 4],
+    color_mask: [bool; 4],
+    encode: impl Fn(usize, f32) -> T,
+) {
+    if color_mask == [true; 4] {
+        if let Some(dst) = slice.get_mut(base..base + 4) {
+            for (ch, slot) in dst.iter_mut().enumerate() {
+                *slot = encode(ch, rgba[ch]);
+            }
+        }
+        return;
+    }
+    for (ch, enabled) in color_mask.into_iter().enumerate() {
+        if enabled {
+            if let Some(slot) = slice.get_mut(base + ch) {
+                *slot = encode(ch, rgba[ch]);
             }
         }
     }
@@ -657,14 +573,9 @@ fn cow_rc<T: Clone>(rc: &mut Rc<Vec<T>>) {
     let _ = Rc::make_mut(rc);
 }
 
-/// True when another owner or a weak handle still shares this buffer.
-fn rc_shared<T>(rc: &Rc<Vec<T>>) -> bool {
-    Rc::strong_count(rc) != 1 || Rc::weak_count(rc) != 0
-}
-
 /// Unique payload of `rc`, cloning the shared buffer only when another owner exists.
 fn cow_unique<T: Clone>(rc: &mut Rc<Vec<T>>) -> Option<&mut Vec<T>> {
-    if rc_shared(rc) {
+    if Rc::strong_count(rc) != 1 || Rc::weak_count(rc) != 0 {
         cow_rc(rc);
     }
     Rc::get_mut(rc)
@@ -716,7 +627,7 @@ pub const TILE_CLEAN_SIZE: usize = 32;
 pub struct TileClean {
     pub(super) tiles_x: usize,
     pub(super) tiles_y: usize,
-    color0: Vec<u64>,
+    pub(super) color0: Vec<u64>,
     pub(super) color0_val: [u8; 4],
     pub(super) color0_f32_val: [u32; 4],
     pub(super) color0_f32: bool,
@@ -739,18 +650,6 @@ impl TileClean {
 
     pub(super) fn words(tiles_x: usize, tiles_y: usize) -> usize {
         tiles_x.saturating_mul(tiles_y).div_ceil(64)
-    }
-
-    /// Rebuilds the bitset for a fresh target: each allocated plane holds its clear value.
-    pub(super) fn reset(
-        &mut self,
-        width: u32,
-        height: u32,
-        color0: bool,
-        depth: bool,
-        stencil: bool,
-    ) {
-        *self = Self::fresh(width, height, color0, depth, stencil);
     }
 
     /// The bitset for a fresh target: each allocated plane holds its clear value.
@@ -788,24 +687,28 @@ impl TileClean {
         }
     }
 
-    /// Marks every color tile clean at `val`, after a whole-plane clear.
-    pub(super) fn set_color0_all(&mut self, width: u32, height: u32, val: [u8; 4]) {
+    /// Re-fits the tile grid to `width` x `height` and returns its word count.
+    fn regrid(&mut self, width: u32, height: u32) -> usize {
         let (tiles_x, tiles_y) = Self::grid(width, height);
         self.tiles_x = tiles_x;
         self.tiles_y = tiles_y;
+        Self::words(tiles_x, tiles_y)
+    }
+
+    /// Marks every color tile clean at `val`, after a whole-plane clear.
+    pub(super) fn set_color0_all(&mut self, width: u32, height: u32, val: [u8; 4]) {
+        let words = self.regrid(width, height);
         self.color0_val = val;
         self.color0_f32 = false;
-        Self::assign(&mut self.color0, Self::words(tiles_x, tiles_y), true);
+        Self::assign(&mut self.color0, words, true);
     }
 
     /// Marks every color tile clean at the RGBA32F clear bits, after a whole-plane clear.
     pub(super) fn set_color0_all_f32(&mut self, width: u32, height: u32, bits: [u32; 4]) {
-        let (tiles_x, tiles_y) = Self::grid(width, height);
-        self.tiles_x = tiles_x;
-        self.tiles_y = tiles_y;
+        let words = self.regrid(width, height);
         self.color0_f32_val = bits;
         self.color0_f32 = true;
-        Self::assign(&mut self.color0, Self::words(tiles_x, tiles_y), true);
+        Self::assign(&mut self.color0, words, true);
     }
 
     /// True when every color tile is still clean at `val`.
@@ -821,8 +724,7 @@ impl TileClean {
     /// True when no tile of the color grid has been marked dirty.
     fn color0_all_clean(&self, width: u32, height: u32) -> bool {
         let (tiles_x, tiles_y) = Self::grid(width, height);
-        let words = Self::words(tiles_x, tiles_y);
-        self.color0.len() == words && self.color0.iter().all(|word| *word == !0u64)
+        Self::all_clean(&self.color0, tiles_x, tiles_y)
     }
 
     /// True when the bitset covers the grid and every tile is still clean.
@@ -833,44 +735,33 @@ impl TileClean {
 
     /// Marks every depth tile clean at `val` (clamped to 0..1), after a whole-plane clear.
     pub(super) fn set_depth_all(&mut self, width: u32, height: u32, val: f32) {
-        let (tiles_x, tiles_y) = Self::grid(width, height);
-        self.tiles_x = tiles_x;
-        self.tiles_y = tiles_y;
+        let words = self.regrid(width, height);
         self.depth_val = val.clamp(0.0, 1.0);
-        Self::assign(&mut self.depth, Self::words(tiles_x, tiles_y), true);
+        Self::assign(&mut self.depth, words, true);
     }
 
     /// Marks every stencil tile clean at `val`, after a whole-plane clear.
     pub(super) fn set_stencil_all(&mut self, width: u32, height: u32, val: u8) {
-        let (tiles_x, tiles_y) = Self::grid(width, height);
-        self.tiles_x = tiles_x;
-        self.tiles_y = tiles_y;
+        let words = self.regrid(width, height);
         self.stencil_val = val;
-        Self::assign(&mut self.stencil, Self::words(tiles_x, tiles_y), true);
+        Self::assign(&mut self.stencil, words, true);
     }
 
-    fn get(bits: &[u64], tiles_x: usize, tx: usize, ty: usize) -> bool {
+    /// True when the grid tile at (`tx`, `ty`) holds a set bit in `bits`.
+    pub(super) fn get(bits: &[u64], tiles_x: usize, tx: usize, ty: usize) -> bool {
         let index = ty.saturating_mul(tiles_x).saturating_add(tx);
         bits.get(index / 64)
             .is_some_and(|word| (word >> (index % 64)) & 1 != 0)
     }
 
-    /// True when the grid tile at (`tx`, `ty`) still equals the color clear value.
-    pub fn is_color0_tile_clean(&self, tx: usize, ty: usize) -> bool {
-        Self::get(&self.color0, self.tiles_x, tx, ty)
-    }
-
-    /// True when the grid tile at (`tx`, `ty`) still equals the depth clear value.
-    pub fn is_depth_tile_clean(&self, tx: usize, ty: usize) -> bool {
-        Self::get(&self.depth, self.tiles_x, tx, ty)
-    }
-
-    /// True when the grid tile at (`tx`, `ty`) still equals the stencil clear value.
-    pub fn is_stencil_tile_clean(&self, tx: usize, ty: usize) -> bool {
-        Self::get(&self.stencil, self.tiles_x, tx, ty)
-    }
-
-    fn mark(bits: &mut [u64], tiles_x: usize, tiles_y: usize, rect: Rect) {
+    /// Sets or clears the bit of every grid tile `rect` touches, clamped to the grid.
+    pub(super) fn set_rect_bits(
+        bits: &mut [u64],
+        tiles_x: usize,
+        tiles_y: usize,
+        rect: Rect,
+        set: bool,
+    ) {
         if tiles_x == 0 || tiles_y == 0 || rect.is_empty() {
             return;
         }
@@ -878,8 +769,7 @@ impl TileClean {
         let ty0 = (rect.y.max(0) as usize) / TILE_CLEAN_SIZE;
         let tx1 = (((rect.x + rect.w).max(1) as usize) - 1) / TILE_CLEAN_SIZE;
         let ty1 = (((rect.y + rect.h).max(1) as usize) - 1) / TILE_CLEAN_SIZE;
-        let tx1 = tx1.min(tiles_x - 1);
-        let ty1 = ty1.min(tiles_y - 1);
+        let (tx1, ty1) = (tx1.min(tiles_x - 1), ty1.min(tiles_y - 1));
         if tx0 > tx1 || ty0 > ty1 {
             return;
         }
@@ -887,25 +777,15 @@ impl TileClean {
             for tx in tx0..=tx1 {
                 let index = ty * tiles_x + tx;
                 if let Some(word) = bits.get_mut(index / 64) {
-                    *word &= !(1u64 << (index % 64));
+                    let mask = 1u64 << (index % 64);
+                    if set {
+                        *word |= mask;
+                    } else {
+                        *word &= !mask;
+                    }
                 }
             }
         }
-    }
-
-    /// Records that the pixel rectangle no longer holds the plane's clear value.
-    pub fn mark_color0_dirty(&mut self, rect: Rect) {
-        Self::mark(&mut self.color0, self.tiles_x, self.tiles_y, rect);
-    }
-
-    /// Records that the pixel rectangle no longer holds the plane's clear value.
-    pub fn mark_depth_dirty(&mut self, rect: Rect) {
-        Self::mark(&mut self.depth, self.tiles_x, self.tiles_y, rect);
-    }
-
-    /// Records that the pixel rectangle no longer holds the plane's clear value.
-    pub fn mark_stencil_dirty(&mut self, rect: Rect) {
-        Self::mark(&mut self.stencil, self.tiles_x, self.tiles_y, rect);
     }
 
     pub(super) fn invalidate_color0(&mut self) {

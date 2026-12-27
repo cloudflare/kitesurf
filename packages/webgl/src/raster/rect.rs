@@ -107,8 +107,29 @@ fn plane_continuation(a0: f32, b0: f32, o0: f32, a1: f32, b1: f32, o1: f32) -> b
     err.abs() <= RECT_COPLANAR_TOL * scale
 }
 
+/// Finite bounding box `[xmin, ymin, xmax, ymax]` of two triangles' projected vertices,
+/// or `None` when a coordinate is non-finite or its magnitude exceeds `limit`.
+pub(super) fn pair_bounds(t0: &PreparedTri, t1: &PreparedTri, limit: f32) -> Option<[f32; 4]> {
+    let mut b = [
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    for p in t0.pos.iter().chain(t1.pos.iter()) {
+        if !(p[0].is_finite() && p[1].is_finite()) || p[0].abs() > limit || p[1].abs() > limit {
+            return None;
+        }
+        b[0] = b[0].min(p[0]);
+        b[1] = b[1].min(p[1]);
+        b[2] = b[2].max(p[0]);
+        b[3] = b[3].max(p[1]);
+    }
+    Some(b)
+}
+
 /// Corner index `(cy << 1) | cx` of a projected vertex on the rect's four corners.
-fn corner_index(p: [f32; 2], xmin: f32, xmax: f32, ymin: f32, ymax: f32) -> Option<u8> {
+pub(super) fn corner_index(p: [f32; 2], xmin: f32, xmax: f32, ymin: f32, ymax: f32) -> Option<u8> {
     let cx = if p[0] == xmax {
         1u8
     } else if p[0] == xmin {
@@ -222,19 +243,7 @@ pub(super) fn try_collapse_rect_pair(
     if p0.front_facing != p1.front_facing {
         return None;
     }
-    let mut xmin = f32::INFINITY;
-    let mut xmax = f32::NEG_INFINITY;
-    let mut ymin = f32::INFINITY;
-    let mut ymax = f32::NEG_INFINITY;
-    for p in p0.pos.iter().chain(p1.pos.iter()) {
-        if !(p[0].is_finite() && p[1].is_finite()) {
-            return None;
-        }
-        xmin = xmin.min(p[0]);
-        xmax = xmax.max(p[0]);
-        ymin = ymin.min(p[1]);
-        ymax = ymax.max(p[1]);
-    }
+    let [xmin, ymin, xmax, ymax] = pair_bounds(p0, p1, f32::INFINITY)?;
     if !(xmin < xmax && ymin < ymax) {
         return None;
     }

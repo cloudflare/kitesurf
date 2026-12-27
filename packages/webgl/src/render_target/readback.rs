@@ -3,7 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::lifecycle::RenderTarget;
-use super::plane::{srgb_decode, to_u8, ColorPlane};
+use super::plane::{to_u8, ColorPlane};
 use crate::texture::f32_to_f16;
 
 /// Largest buffer `read_pixels_typed` will allocate: the 32 MiB isolate memory cap.
@@ -67,27 +67,26 @@ impl RenderTarget {
         h: i32,
         pack_alignment: usize,
     ) -> Vec<u8> {
-        let mut copy = |plane: &ColorPlane, at: usize, dst: &mut [u8]| {
-            let copy_w = dst.len() / 4;
-            match plane {
-                ColorPlane::Rgba8(buf) => {
-                    let src = buf.bytes.get(at * 4..(at + copy_w) * 4);
-                    if let Some(src) = src {
-                        dst.copy_from_slice(src);
-                    }
-                }
-                ColorPlane::Rgba16F(_) | ColorPlane::Rgba32F(_) => {
-                    for col in 0..copy_w {
-                        let bytes = plane.read_rgba(at + col).map(to_u8);
-                        let slot = &mut dst[col * 4..col * 4 + 4];
-                        for (dst_byte, value) in slot.iter_mut().zip(bytes) {
-                            *dst_byte = value;
-                        }
-                    }
-                }
-            }
-        };
-        self.read_rows(attachment, gl_x, gl_y, w, h, pack_alignment, &mut copy)
+        if w <= 0 || h <= 0 {
+            return Vec::new();
+        }
+        // An uncapped RGBA/UNSIGNED_BYTE read is the typed path with no PACK offsets, and it
+        // keeps the tight row-copy fast path for RGBA8 planes.
+        let read = self.read_pixels_typed_capped(
+            attachment,
+            gl_x,
+            gl_y,
+            w as u32,
+            h as u32,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            pack_alignment as u32,
+            0,
+            0,
+            0,
+            usize::MAX,
+        );
+        read.unwrap_or_default()
     }
 
     /// Reads raw RGBA f32 values, preserving values above 1.0, with pack row padding.
@@ -100,55 +99,38 @@ impl RenderTarget {
         h: i32,
         pack_alignment: usize,
     ) -> Vec<f32> {
-        let mut copy = |plane: &ColorPlane, at: usize, dst: &mut [f32]| {
-            for col in 0..dst.len() / 4 {
-                let rgba = plane.read_rgba(at + col);
-                let slot = &mut dst[col * 4..col * 4 + 4];
-                for (out, value) in slot.iter_mut().zip(rgba) {
-                    *out = value;
-                }
-            }
-        };
-        self.read_rows(attachment, gl_x, gl_y, w, h, pack_alignment, &mut copy)
-    }
-
-    /// Copies the visible rows of a bottom-up GL readback into a padded destination buffer.
-    #[allow(clippy::too_many_arguments)]
-    fn read_rows<T: Copy + Default>(
-        &self,
-        attachment: usize,
-        gl_x: i32,
-        gl_y: i32,
-        w: i32,
-        h: i32,
-        pack_alignment: usize,
-        mut copy_row: impl FnMut(&ColorPlane, usize, &mut [T]),
-    ) -> Vec<T> {
         if w <= 0 || h <= 0 {
             return Vec::new();
         }
-        let elem_bytes = core::mem::size_of::<T>();
-        let Some(row_bytes) = (w as usize).checked_mul(4 * elem_bytes) else {
+        let Some(row_bytes) = (w as usize).checked_mul(16) else {
             return Vec::new();
         };
-        let stride = align_up(row_bytes, pack_alignment) / elem_bytes;
+        let stride = align_up(row_bytes, pack_alignment) / 4;
         let Some(len) = stride.checked_mul(h as usize) else {
             return Vec::new();
         };
-        let mut out = vec![T::default(); len];
+        let mut out = vec![0.0; len];
         let Some(Some(plane)) = self.colors.get(attachment) else {
             return out;
         };
-        let row_stride = self.width as usize * 4;
         let dims = (i64::from(self.width), i64::from(self.height));
-        let mut copy = |src_at: usize, out_at: usize, bytes: usize| {
-            if let Some(dst) = out.get_mut(out_at..out_at + bytes) {
-                // `copy_row` indexes the plane by texel, so undo the 4-per-texel stride.
-                copy_row(plane, src_at / 4, dst);
-            }
-        };
         let rect = (gl_x, gl_y, w as u32, h as u32);
-        walk_rows(dims, rect, (row_stride, stride), 0, &mut copy);
+        let layout = (stride * 4, 0, 16);
+        for_each_read_row(
+            dims,
+            rect,
+            self.width as usize,
+            layout,
+            |src, dst, texels| {
+                let Some(dst) = out.get_mut(dst / 4..dst / 4 + texels * 4) else {
+                    return;
+                };
+                for col in 0..texels {
+                    let rgba = plane.read_rgba(src + col);
+                    dst[col * 4..col * 4 + 4].copy_from_slice(&rgba);
+                }
+            },
+        );
         out
     }
 
@@ -254,70 +236,35 @@ impl RenderTarget {
         let Some(Some(plane)) = self.colors.get(plane) else {
             return Ok(vec![0u8; total]);
         };
-        let plane_w = self.width as i64;
-        let plane_h = self.height as i64;
-        let stride_px = self.width as usize;
+        let dims = (i64::from(self.width), i64::from(self.height));
+        let src_stride = self.width as usize;
+        let skip = (pack_skip_pixels as usize, pack_skip_rows as usize);
+        let base = skip.1 * stride + skip.0 * pixel_bytes;
+        let rect = (x, y, w, h);
         if format == GL_RGBA && kind == ReadKind::UnitByte {
             if let ColorPlane::Rgba8(px) = plane {
-                let full_len = (self.width as usize)
+                let full = (self.width as usize)
                     .checked_mul(self.height as usize)
                     .and_then(|n| n.checked_mul(4));
-                if full_len.is_some_and(|len| len <= px.bytes.len()) {
-                    if let Some(out) = read_rgba8_tight(
-                        px.as_bytes(),
-                        plane_w,
-                        plane_h,
-                        x,
-                        y,
-                        w,
-                        h,
-                        pack_skip_pixels,
-                        pack_skip_rows,
-                        stride,
-                        total,
-                    ) {
-                        return Ok(out);
-                    }
-                    let mut out = vec![0u8; total];
-                    copy_rgba8_read_rows(
-                        px.as_bytes(),
-                        &mut out,
-                        plane_w,
-                        plane_h,
-                        x,
-                        y,
-                        w,
-                        h,
-                        pack_skip_pixels as usize,
-                        pack_skip_rows as usize,
-                        stride,
-                    );
-                    return Ok(out);
+                if full.is_some_and(|len| len <= px.bytes.len()) {
+                    let layout = (stride, base, 4);
+                    let src = px.as_bytes();
+                    return Ok(read_rgba8(src, dims, rect, src_stride, layout, total));
                 }
             }
         }
         let mut out = vec![0u8; total];
         let float_plane = plane.format().is_float();
-        for row in 0..h as usize {
-            // GL row `y + row` counts up from the bottom, while plane rows count down.
-            let ty_idx = plane_h - 1 - (i64::from(y) + row as i64);
-            if !(0..plane_h).contains(&ty_idx) {
-                continue;
-            }
-            let row_start = (pack_skip_rows as usize + row) * stride;
-            for col in 0..w as usize {
-                let gl_col = i64::from(x) + col as i64;
-                if !(0..plane_w).contains(&gl_col) {
-                    continue;
-                }
-                let idx = ty_idx as usize * stride_px + gl_col as usize;
-                let at = row_start + (pack_skip_pixels as usize + col) * pixel_bytes;
+        let layout = (stride, base, pixel_bytes);
+        for_each_read_row(dims, rect, src_stride, layout, |src, dst, texels| {
+            for col in 0..texels {
+                let at = dst + col * pixel_bytes;
                 let Some(slot) = out.get_mut(at..at + pixel_bytes) else {
                     continue;
                 };
-                write_texel(kind, plane, float_plane, idx, channels, slot);
+                write_texel(kind, plane, float_plane, src + col, channels, slot);
             }
-        }
+        });
         Ok(out)
     }
 }
@@ -325,8 +272,7 @@ impl RenderTarget {
 /// Channel count and integer class of a `glReadPixels` format enum.
 fn read_format(format: u32) -> Option<(usize, bool)> {
     Some(match format {
-        GL_ALPHA => (1, false),
-        GL_RED => (1, false),
+        GL_ALPHA | GL_RED => (1, false),
         GL_RG => (2, false),
         GL_RGB => (3, false),
         GL_RGBA => (4, false),
@@ -413,14 +359,14 @@ fn align_up_u64(value: u64, align: u64) -> u64 {
 }
 
 /// Walks the visible rows of a bottom-up GL readback. `plane` is the top-down plane size in
-/// texels, `rect` the `(x, y, w, h)` GL rectangle, `strides` the source and destination row
-/// strides, and `dst_base` the destination offset of GL row 0. `row` gets each row's source
-/// and destination offset plus its length, all counted in 4-per-texel units (RGBA elements).
-fn walk_rows(
+/// texels, `rect` the `(x, y, w, h)` GL rectangle, `src_stride` the source row stride in
+/// texels, and `dst` the `(stride, base, elem)` destination layout in bytes. `row` gets each
+/// row's first source texel, destination byte offset and visible texel count.
+fn for_each_read_row(
     plane: (i64, i64),
     rect: (i32, i32, u32, u32),
-    strides: (usize, usize),
-    dst_base: usize,
+    src_stride: usize,
+    dst: (usize, usize, usize),
     mut row: impl FnMut(usize, usize, usize),
 ) {
     let (plane_w, plane_h) = plane;
@@ -432,95 +378,59 @@ fn walk_rows(
     if copy_w == 0 || rows == 0 {
         return;
     }
-    let (src_stride, dst_stride) = strides;
-    let mut src_at = (plane_h - 1 - i64::from(y) - first) as usize * src_stride + x0 as usize * 4;
-    let mut dst_at = dst_base + first as usize * dst_stride + (x0 - i64::from(x)) as usize * 4;
+    let (dst_stride, dst_base, elem) = dst;
+    let mut src_at = (plane_h - 1 - i64::from(y) - first) as usize * src_stride + x0 as usize;
+    let mut dst_at = dst_base + first as usize * dst_stride + (x0 - i64::from(x)) as usize * elem;
     for _ in 0..rows {
-        row(src_at, dst_at, copy_w * 4);
+        row(src_at, dst_at, copy_w);
         // Top-down rows run opposite to GL rows, so the source row walks backwards.
         src_at = src_at.wrapping_sub(src_stride);
         dst_at += dst_stride;
     }
 }
 
-/// Builds a tightly packed in-bounds RGBA8 readback without pre-zeroing, or `None` if not tight.
-#[allow(clippy::too_many_arguments)]
-fn read_rgba8_tight(
+/// Copies an RGBA/UNSIGNED_BYTE readback out of a full RGBA8 plane in GL bottom-up order.
+/// A tight in-bounds layout is built without pre-zeroing; a padded one is zero-filled.
+fn read_rgba8(
     src: &[u8],
-    plane_w: i64,
-    plane_h: i64,
-    x: i32,
-    y: i32,
-    w: u32,
-    h: u32,
-    pack_skip_pixels: u32,
-    pack_skip_rows: u32,
-    stride: usize,
+    plane: (i64, i64),
+    rect: (i32, i32, u32, u32),
+    src_stride: usize,
+    dst: (usize, usize, usize),
     total: usize,
-) -> Option<Vec<u8>> {
+) -> Vec<u8> {
+    let (x, y, w, h) = rect;
     let row_bytes = w as usize * 4;
-    if row_bytes == 0
-        || h == 0
-        || pack_skip_pixels != 0
-        || pack_skip_rows != 0
-        || x < 0
-        || y < 0
-        || i64::from(x) + i64::from(w) > plane_w
-        || i64::from(y) + i64::from(h) > plane_h
-        || stride != row_bytes
-        || total != row_bytes.checked_mul(h as usize)?
-    {
-        return None;
-    }
-    let src_stride = plane_w as usize * 4;
-    let mut out = Vec::with_capacity(total);
-    let mut copy = |src_at: usize, _, bytes: usize| {
-        if let Some(src_row) = src.get(src_at..src_at + bytes) {
-            out.extend_from_slice(src_row);
+    let tight = dst.1 == 0
+        && x >= 0
+        && y >= 0
+        && i64::from(x) + i64::from(w) <= plane.0
+        && i64::from(y) + i64::from(h) <= plane.1
+        && dst.0 == row_bytes
+        && row_bytes.checked_mul(h as usize) == Some(total);
+    if tight {
+        let mut out = Vec::with_capacity(total);
+        for_each_read_row(plane, rect, src_stride, dst, |src_at, _, texels| {
+            let bytes = texels * 4;
+            if let Some(row) = src.get(src_at * 4..src_at * 4 + bytes) {
+                out.extend_from_slice(row);
+            }
+        });
+        if out.len() == total {
+            return out;
         }
-    };
-    walk_rows(
-        (plane_w, plane_h),
-        (x, y, w, h),
-        (src_stride, row_bytes),
-        0,
-        &mut copy,
-    );
-    (out.len() == total).then_some(out)
-}
-
-/// Row-copies an RGBA/UNSIGNED_BYTE readback from a full RGBA8 plane into a validated layout.
-#[allow(clippy::too_many_arguments)]
-fn copy_rgba8_read_rows(
-    src: &[u8],
-    out: &mut [u8],
-    plane_w: i64,
-    plane_h: i64,
-    x: i32,
-    y: i32,
-    w: u32,
-    h: u32,
-    pack_skip_pixels: usize,
-    pack_skip_rows: usize,
-    stride: usize,
-) {
-    let dst_base = pack_skip_rows * stride + pack_skip_pixels * 4;
-    let strides = (plane_w as usize * 4, stride);
-    let mut copy = |src_at: usize, dst_at: usize, bytes: usize| {
-        if let (Some(src_row), Some(dst_row)) = (
-            src.get(src_at..src_at + bytes),
+    }
+    let mut out = vec![0u8; total];
+    for_each_read_row(plane, rect, src_stride, dst, |src_at, dst_at, texels| {
+        let bytes = texels * 4;
+        if let (Some(row), Some(slot)) = (
+            src.get(src_at * 4..src_at * 4 + bytes),
             out.get_mut(dst_at..dst_at + bytes),
         ) {
-            dst_row.copy_from_slice(src_row);
+            slot.copy_from_slice(row);
         }
-    };
-    walk_rows(
-        (plane_w, plane_h),
-        (x, y, w, h),
-        strides,
-        dst_base,
-        &mut copy,
-    );
+    });
+    out
 }
 
 /// Writes one texel of `channels` components into `slot` in the requested read type.
@@ -539,74 +449,64 @@ fn write_texel(
         let b = (rgba[2].clamp(0.0, 1.0) * 1023.0 + 0.5) as u32;
         let a = (rgba[3].clamp(0.0, 1.0) * 3.0 + 0.5) as u32;
         let word = r.min(1023) | (g.min(1023) << 10) | (b.min(1023) << 20) | (a.min(3) << 30);
-        let bytes = word.to_le_bytes();
         if let Some(dst) = slot.get_mut(..4) {
-            dst.copy_from_slice(&bytes);
+            dst.copy_from_slice(&word.to_le_bytes());
         }
         return;
     }
     let comp = kind.component_bytes();
     // GLES 3.0 §4.3.2: an sRGB plane returns its stored bytes for integer and
     // normalized-fixed destinations, and only decodes to linear for float reads.
-    if let ColorPlane::Rgba8(px) = plane {
-        if px.srgb {
-            let base = idx * 4;
-            for ch in 0..channels.min(4) {
-                let Some(&stored) = px.bytes.get(base + ch) else {
-                    continue;
-                };
-                let linear = if ch == 3 {
-                    f32::from(stored) / 255.0
-                } else {
-                    srgb_decode(stored)
-                };
-                let bytes = encode_component(kind, linear, Some(stored), false);
-                let at = ch * comp;
-                if let Some(dst) = slot.get_mut(at..at + comp) {
-                    let src = bytes.get(..comp).unwrap_or(&[]);
-                    for (dst_byte, value) in dst.iter_mut().zip(src) {
-                        *dst_byte = *value;
-                    }
-                }
-            }
-            return;
-        }
-    }
+    let stored = match plane {
+        ColorPlane::Rgba8(px) if px.srgb => Some(px.bytes.as_slice()),
+        _ => None,
+    };
     let rgba = plane.read_rgba(idx);
-    for (ch, &v) in rgba.iter().enumerate().take(channels) {
-        let bytes = encode_component(kind, v, None, float_plane);
+    for (ch, &value) in rgba.iter().enumerate().take(channels) {
+        let stored_byte = match stored {
+            Some(bytes) => match bytes.get(idx * 4 + ch) {
+                Some(&byte) => Some(byte),
+                None => continue,
+            },
+            None => None,
+        };
         let at = ch * comp;
         if let Some(dst) = slot.get_mut(at..at + comp) {
-            let src = bytes.get(..comp).unwrap_or(&[]);
-            for (dst_byte, value) in dst.iter_mut().zip(src) {
-                *dst_byte = *value;
-            }
+            encode_component(kind, value, stored_byte, float_plane, dst);
         }
     }
 }
 
-/// Encodes one read component; `stored` is the raw byte of an sRGB plane component.
-fn encode_component(kind: ReadKind, value: f32, stored: Option<u8>, float_plane: bool) -> [u8; 4] {
-    if float_plane && matches!(kind, ReadKind::Uint | ReadKind::Int) {
-        return value.to_bits().to_le_bytes();
-    }
-    match kind {
-        ReadKind::UnitByte => [stored.unwrap_or_else(|| to_u8(value)), 0, 0, 0],
-        ReadKind::Float => value.to_le_bytes(),
-        ReadKind::HalfFloat => {
-            let half = f32_to_f16(value).to_le_bytes();
-            [half[0], half[1], 0, 0]
+/// Encodes one read component into `dst`; `stored` is the raw byte of an sRGB plane component.
+fn encode_component(
+    kind: ReadKind,
+    value: f32,
+    stored: Option<u8>,
+    float_plane: bool,
+    dst: &mut [u8],
+) {
+    let bytes = if float_plane && matches!(kind, ReadKind::Uint | ReadKind::Int) {
+        value.to_bits().to_le_bytes()
+    } else {
+        match kind {
+            ReadKind::UnitByte => [stored.unwrap_or_else(|| to_u8(value)), 0, 0, 0],
+            ReadKind::Float => value.to_le_bytes(),
+            ReadKind::HalfFloat => {
+                let half = f32_to_f16(value).to_le_bytes();
+                [half[0], half[1], 0, 0]
+            }
+            ReadKind::Uint => {
+                let int = stored.map_or_else(|| stored_int(value, float_plane), i64::from);
+                (int.clamp(0, i64::from(u32::MAX)) as u32).to_le_bytes()
+            }
+            ReadKind::Int => {
+                let int = stored.map_or_else(|| stored_int(value, float_plane), i64::from);
+                (int.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32).to_le_bytes()
+            }
+            ReadKind::Packed2_10_10_10Rev => [0, 0, 0, 0],
         }
-        ReadKind::Uint => {
-            let int = stored.map_or_else(|| stored_int(value, float_plane), i64::from);
-            (int.clamp(0, i64::from(u32::MAX)) as u32).to_le_bytes()
-        }
-        ReadKind::Int => {
-            let int = stored.map_or_else(|| stored_int(value, float_plane), i64::from);
-            (int.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32).to_le_bytes()
-        }
-        ReadKind::Packed2_10_10_10Rev => [0, 0, 0, 0],
-    }
+    };
+    dst.copy_from_slice(&bytes[..dst.len()]);
 }
 
 /// Integer value of a stored component: the raw byte for 8-bit planes, truncated for floats.

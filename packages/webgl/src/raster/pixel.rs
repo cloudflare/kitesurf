@@ -15,29 +15,35 @@ pub(super) fn test_pixel(
 ) -> bool {
     if state.stencil.enabled {
         if let Some(buf) = target.stencil.as_mut() {
-            let face = stencil_face(state, front);
-            let cur = buf[idx];
-            if !stencil_test(face, cur) {
-                buf[idx] = stencil_write(cur, face.fail.apply(cur, face.ref_val), face.write_mask);
-                return false;
+            if let Some(slot) = buf.get_mut(idx) {
+                let face = stencil_face(state, front);
+                let cur = *slot;
+                if !stencil_test(face, cur) {
+                    *slot = stencil_write(cur, face.fail.apply(cur, face.ref_val), face.write_mask);
+                    return false;
+                }
             }
         }
     }
     if state.depth.test_enabled {
         if let Some(buf) = target.depth.as_ref() {
-            if !state.depth.func.test_f32(depth, buf[idx]) {
-                if state.stencil.enabled {
-                    if let Some(st) = target.stencil.as_mut() {
-                        let face = stencil_face(state, front);
-                        let cur = st[idx];
-                        st[idx] = stencil_write(
-                            cur,
-                            face.zfail.apply(cur, face.ref_val),
-                            face.write_mask,
-                        );
+            if let Some(&cur) = buf.get(idx) {
+                if !state.depth.func.test_f32(depth, cur) {
+                    if state.stencil.enabled {
+                        if let Some(st) = target.stencil.as_mut() {
+                            if let Some(slot) = st.get_mut(idx) {
+                                let face = stencil_face(state, front);
+                                let cur = *slot;
+                                *slot = stencil_write(
+                                    cur,
+                                    face.zfail.apply(cur, face.ref_val),
+                                    face.write_mask,
+                                );
+                            }
+                        }
                     }
+                    return false;
                 }
-                return false;
             }
         }
     }
@@ -338,41 +344,7 @@ pub(super) fn blend_target_alpha<const KIND: u8>(sa: Lane4, d: Lane4, inv: Lane4
 /// `blend_linear_px` bit for bit. `KIND` is `0` opaque, else the blend order plus one.
 /// The wasm path blends quads through `dispatch::blend_target_quad_words_kind`; this
 /// variant only serves the unit test.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[cfg_attr(not(test), allow(dead_code))]
-#[inline(always)]
-pub(super) fn blend_target_quad_kind<const KIND: u8>(
-    sr: Lane4,
-    sg: Lane4,
-    sb: Lane4,
-    sa: Lane4,
-    dst: [u32; 4],
-    alpha_or: u32,
-) -> [u32; 4] {
-    if KIND == 0 {
-        return pack_rgba8_quad_or_words(sr, sg, sb, sa, alpha_or);
-    }
-    let inv = Lane4::splat_f32(1.0).sub(sa);
-    let r = blend_target_channel::<KIND>(sr, sa, div_255(dst_channel(dst, 0)), inv);
-    let mut packed = pack_u8_lanes(r);
-    let g = blend_target_channel::<KIND>(sg, sa, div_255(dst_channel(dst, 8)), inv);
-    packed = v128_or(packed, i32x4_shl(pack_u8_lanes(g), 8));
-    let b = blend_target_channel::<KIND>(sb, sa, div_255(dst_channel(dst, 16)), inv);
-    packed = v128_or(packed, i32x4_shl(pack_u8_lanes(b), 16));
-    let a = blend_target_alpha::<KIND>(sa, div_255(dst_channel(dst, 24)), inv);
-    packed = v128_or(packed, i32x4_shl(pack_u8_lanes(a), 24));
-    let packed = v128_or(packed, i32x4_splat(alpha_or as i32));
-    [
-        i32x4_extract_lane::<0>(packed) as u32,
-        i32x4_extract_lane::<1>(packed) as u32,
-        i32x4_extract_lane::<2>(packed) as u32,
-        i32x4_extract_lane::<3>(packed) as u32,
-    ]
-}
-
-/// One four-pixel quad of the untiled linear-RGBA8 flush as packed words, matching
-/// `blend_linear_px` bit for bit. `KIND` is `0` opaque, else the blend order plus one.
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
 pub(super) fn blend_target_quad_kind<const KIND: u8>(
     sr: Lane4,

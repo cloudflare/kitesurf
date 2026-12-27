@@ -129,15 +129,22 @@ pub(super) fn loop_cond_mask(parent: Lane16, root: Lane16, cond: Lane16) -> Lane
 /// Reads one 2x2 quad from a saturating register file.
 #[inline(always)]
 pub(super) fn rd_lane4(regs: &[Lane16], i: u16, q: usize) -> Lane4 {
-    regs.get(usize::from(i))
-        .map_or_else(Lane4::zero, |v| v.0[q])
+    get_q4(regs, i, (q & 3) as u8)
 }
 
 /// Writes one 2x2 quad, ignoring an out-of-range register.
 #[inline(always)]
 pub(super) fn wr_lane4(regs: &mut [Lane16], i: u16, q: usize, v: Lane4) {
-    if let Some(slot) = regs.get_mut(usize::from(i)) {
-        slot.0[q] = v;
+    set_q4(regs, i, (q & 3) as u8, v);
+}
+
+/// `value` on the live lanes, `old` elsewhere; a plain copy when every lane is live.
+#[inline(always)]
+pub(super) fn mask_select(active: &Lane16, all_active: bool, value: Lane16, old: Lane16) -> Lane16 {
+    if all_active {
+        value
+    } else {
+        Lane16::select(*active, value, old)
     }
 }
 
