@@ -693,16 +693,17 @@ fn apply_with_state<'a>(
     {
         return state.finish(pool);
     }
-    let (has_custom_winner, has_early, sorted) = scan_winners(winners);
+    let mut early_indices: EarlyIndices = SmallVec::new();
+    let (has_custom_winner, sorted) = scan_winners(winners, &mut early_indices);
+    let has_early = !early_indices.is_empty();
     if !sorted {
         sort_winners(winners);
+        if has_early {
+            collect_early(winners, &mut early_indices);
+        }
     }
     let entries: &[WinnerEntry] = winners;
     let set = WinnerSet { entries, sources };
-    let mut early_indices: EarlyIndices = SmallVec::new();
-    if has_early {
-        collect_early(set.entries, &mut early_indices);
-    }
     if !registry.is_empty() || has_custom_winner {
         let reuse = !registry.is_empty() && !has_custom_winner && parent != StyleId::INITIAL;
         let cached = if reuse {
@@ -724,9 +725,8 @@ fn apply_with_state<'a>(
     state.finish(pool)
 }
 
-// Power-of-two padding lets the seen-word index mask away slice bounds checks.
-const SEEN_WORD_COUNT: usize = PROPERTY_ID_COUNT.div_ceil(64).next_power_of_two();
-const SEEN_WORD_MASK: usize = SEEN_WORD_COUNT - 1;
+// One bit per property id: seven words hold all 385 ids in 56 bytes.
+const SEEN_WORD_COUNT: usize = 7;
 const _: () = assert!(PROPERTY_ID_COUNT <= SEEN_WORD_COUNT * 64);
 
 /// Apply winners that survived the custom and early passes, in priority order.
@@ -762,7 +762,7 @@ fn apply_main_pass<'a>(
         }
         let physical = resolve_logical_property(property, writing_mode, direction);
         let index = physical as usize;
-        let slot = (index >> 6) & SEEN_WORD_MASK;
+        let slot = (index >> 6).min(SEEN_WORD_COUNT - 1);
         let bit = 1u64 << (index & 63);
         if seen[slot] & bit != 0 {
             continue;
@@ -844,22 +844,22 @@ fn collect_early(winners: &[WinnerEntry], early: &mut EarlyIndices) {
     }
 }
 
-fn scan_winners(winners: &[WinnerEntry]) -> (bool, bool, bool) {
+fn scan_winners(winners: &[WinnerEntry], early: &mut EarlyIndices) -> (bool, bool) {
     let mut has_custom = false;
-    let mut has_early = false;
     let mut sorted = true;
-    let mut iter = winners.iter();
-    if let Some(mut prev) = iter.next() {
-        has_custom = prev.property == PropertyId::Custom;
-        has_early = is_early_prop(prev.property);
-        for entry in iter {
-            has_custom |= entry.property == PropertyId::Custom;
-            has_early |= is_early_prop(entry.property);
-            sorted &= prev.key <= entry.key;
-            prev = entry;
+    let mut prev: Option<CascadeKey> = None;
+    early.clear();
+    for (idx, entry) in winners.iter().enumerate() {
+        has_custom |= entry.property == PropertyId::Custom;
+        if is_early_prop(entry.property) {
+            early.push(idx as u32);
         }
+        if let Some(prev_key) = prev {
+            sorted &= prev_key <= entry.key;
+        }
+        prev = Some(entry.key);
     }
-    (has_custom, has_early, sorted)
+    (has_custom, sorted)
 }
 
 fn sort_winners(winners: &mut [WinnerEntry]) {
@@ -1182,16 +1182,20 @@ fn decide_early_entry<'a>(
     false
 }
 
+const fn early_bit(prop: PropertyId) -> u8 {
+    match prop {
+        PropertyId::WritingMode => 1,
+        PropertyId::Direction => 2,
+        PropertyId::FontSize => 4,
+        PropertyId::FontFamily => 8,
+        PropertyId::ColorScheme => 16,
+        PropertyId::LineHeight => 32,
+        _ => 0,
+    }
+}
+
 fn is_early_prop(prop: PropertyId) -> bool {
-    matches!(
-        prop,
-        PropertyId::WritingMode
-            | PropertyId::Direction
-            | PropertyId::FontSize
-            | PropertyId::FontFamily
-            | PropertyId::ColorScheme
-            | PropertyId::LineHeight
-    )
+    early_bit(prop) != 0
 }
 
 fn resolve_var_or_unset<'v>(
@@ -1345,27 +1349,12 @@ impl CustomAtoms {
 }
 
 #[derive(Clone, Copy)]
-enum CustomChoice<'a, 'r> {
-    Value {
-        atom: AtomId,
-        name: &'a str,
-        raw: &'a str,
-        memo: Option<u32>,
-        reg: Option<&'r PropertyRegistration>,
-    },
-    Wide {
-        atom: AtomId,
-        wide: CssWideKeyword,
-        reg: Option<&'r PropertyRegistration>,
-    },
-}
-
-impl CustomChoice<'_, '_> {
-    fn atom(&self) -> AtomId {
-        match self {
-            Self::Value { atom, .. } | Self::Wide { atom, .. } => *atom,
-        }
-    }
+struct CustomChoice<'a, 'r> {
+    atom: AtomId,
+    name: &'a str,
+    raw: &'a str,
+    memo: Option<u32>,
+    reg: Option<&'r PropertyRegistration>,
 }
 
 enum CustomValue<'a> {
@@ -1463,9 +1452,7 @@ impl NameLookup<'_, '_, '_> {
         match self {
             Self::Linear(chosen) => {
                 for (index, choice) in chosen.iter().enumerate().rev() {
-                    if matches!(*choice, CustomChoice::Value { name: candidate, .. }
-                        if candidate == name)
-                    {
+                    if choice.name == name {
                         return Some(index);
                     }
                 }
@@ -1487,9 +1474,7 @@ fn build_custom_graph<'c, 'a, 'r>(
         let mut map: FxHashMap<&'a str, usize> =
             FxHashMap::with_capacity_and_hasher(n, Default::default());
         for (index, choice) in chosen.iter().enumerate() {
-            if let CustomChoice::Value { name, .. } = *choice {
-                map.insert(name, index);
-            }
+            map.insert(choice.name, index);
         }
         NameLookup::Map(map)
     };
@@ -1497,11 +1482,8 @@ fn build_custom_graph<'c, 'a, 'r>(
     let mut last_seen = SmallVec::<[usize; 8]>::from_elem(0usize, n);
     let mut refs: Vec<&'a str> = Vec::new();
     for (index, choice) in chosen.iter().enumerate() {
-        let CustomChoice::Value { raw, .. } = *choice else {
-            continue;
-        };
         refs.clear();
-        collect_var_references(raw, &mut refs);
+        collect_var_references(choice.raw, &mut refs);
         let stamp = index + 1;
         for reference in refs.iter().copied() {
             let Some(dep) = name_to_node.node(reference) else {
@@ -1697,6 +1679,7 @@ fn apply_custom_pass<'a>(
         0
     };
     let mut chosen: SmallVec<[CustomChoice<'a, '_>; 8]> = SmallVec::new();
+    let mut seen_atoms: SmallVec<[AtomId; 8]> = SmallVec::new();
     let mut ceilings: CeilingTable<AtomId> = CeilingTable::new();
     for entry in set.entries.iter().rev() {
         if entry.property != PropertyId::Custom {
@@ -1716,7 +1699,7 @@ fn apply_custom_pass<'a>(
         let already = if many_custom {
             state.cold.custom_seen(atom, seen_epoch)
         } else {
-            chosen.iter().any(|choice| choice.atom() == atom)
+            seen_atoms.contains(&atom)
         };
         if already {
             continue;
@@ -1737,36 +1720,34 @@ fn apply_custom_pass<'a>(
             Some(map) => map.get(name).copied(),
             None => registry.get(name),
         };
-        let choice = match wide {
-            Some(wide) => CustomChoice::Wide { atom, wide, reg },
+        if many_custom {
+            state.cold.mark_custom_seen(atom, seen_epoch);
+        } else {
+            seen_atoms.push(atom);
+        }
+        match wide {
+            Some(wide) => {
+                let current = state.box_style.custom_props;
+                state.box_style.custom_props =
+                    apply_custom_wide(wide, atom, reg, current, parent_custom, pool);
+            }
             None => {
                 let kind = entry.src & !SRC_INDEX_MASK;
                 let memo = matches!(kind, SRC_EAGER | SRC_LAZY).then_some(decl.custom_id);
-                CustomChoice::Value {
+                chosen.push(CustomChoice {
                     atom,
                     name,
                     raw: decl.value,
                     memo,
                     reg,
-                }
+                });
             }
-        };
-        if many_custom {
-            state.cold.mark_custom_seen(atom, seen_epoch);
-        }
-        chosen.push(choice);
-    }
-    let mut current = state.box_style.custom_props;
-    for choice in chosen.iter().rev() {
-        if let CustomChoice::Wide { atom, wide, reg } = *choice {
-            current = apply_custom_wide(wide, atom, reg, current, parent_custom, pool);
         }
     }
-    state.box_style.custom_props = current;
-    let base_custom = current;
-    let has_substitution = chosen.iter().any(
-        |choice| matches!(*choice, CustomChoice::Value { raw, .. } if contains_substitution(raw)),
-    );
+    let base_custom = state.box_style.custom_props;
+    let has_substitution = chosen
+        .iter()
+        .any(|choice| contains_substitution(choice.raw));
     let current = if has_substitution {
         apply_custom_graph(&chosen, base_custom, limits, pool, atoms)
     } else {
@@ -1784,16 +1765,13 @@ fn apply_custom_literals<'a>(
     atoms: &mut CustomAtoms,
 ) -> CustomPropsId {
     for choice in chosen.iter().rev() {
-        let CustomChoice::Value {
+        let CustomChoice {
             atom,
             raw,
             memo,
             reg,
             ..
-        } = *choice
-        else {
-            continue;
-        };
+        } = *choice;
         current = match reg {
             Some(reg) if !PropertyRegistry::validate_value(reg.syntax, raw, limits) => {
                 restore_registered(reg, pool, current, atom)
@@ -1813,11 +1791,8 @@ fn seed_cyclic<'a>(
     resolved: &mut [Option<ResolvedCustom<'a>>],
 ) {
     for ((slot, choice), &is_cyclic) in resolved.iter_mut().zip(chosen).zip(cyclic) {
-        if !is_cyclic {
-            continue;
-        }
-        if let CustomChoice::Value { reg, .. } = *choice {
-            *slot = Some(invalid_custom(reg));
+        if is_cyclic {
+            *slot = Some(invalid_custom(choice.reg));
         }
     }
 }
@@ -1857,17 +1832,13 @@ fn apply_custom_graph<'a>(
     seed_cyclic(chosen, &cyclic, &mut resolved);
     let mut remaining = SmallVec::<[usize; 8]>::from_elem(0usize, n);
     let mut dependents: GraphEdges = SmallVec::from_elem(SmallVec::new(), n);
-    let zipped = chosen.iter().zip(cyclic.iter()).zip(edges.iter());
-    for (index, ((choice, &is_cyclic), edge)) in zipped.enumerate() {
-        if is_cyclic || !matches!(*choice, CustomChoice::Value { .. }) {
+    for (index, (&is_cyclic, edge)) in cyclic.iter().zip(edges.iter()).enumerate() {
+        if is_cyclic {
             continue;
         }
         let mut count = 0usize;
         for &dep in edge {
             if cyclic.get(dep).copied().unwrap_or(true) {
-                continue;
-            }
-            if !matches!(chosen.get(dep).copied(), Some(CustomChoice::Value { .. })) {
                 continue;
             }
             count += 1;
@@ -1878,9 +1849,8 @@ fn apply_custom_graph<'a>(
         set_slot(&mut remaining, index, count);
     }
     let mut queue: SmallVec<[usize; 8]> = SmallVec::new();
-    let zipped = chosen.iter().zip(cyclic.iter()).zip(remaining.iter());
-    for (index, ((choice, &is_cyclic), &rem)) in zipped.enumerate() {
-        if !is_cyclic && matches!(*choice, CustomChoice::Value { .. }) && rem == 0 {
+    for (index, (&is_cyclic, &rem)) in cyclic.iter().zip(remaining.iter()).enumerate() {
+        if !is_cyclic && rem == 0 {
             queue.push(index);
         }
     }
@@ -1891,9 +1861,7 @@ fn apply_custom_graph<'a>(
         let Some(&choice) = chosen.get(index) else {
             continue;
         };
-        let CustomChoice::Value { raw, reg, .. } = choice else {
-            continue;
-        };
+        let (raw, reg) = (choice.raw, choice.reg);
         let (outcome, produced_text) = {
             let lookup = |lookup_name: &str| -> Option<&str> {
                 if let Some(dep) = name_to_node.node(lookup_name) {
@@ -1901,12 +1869,7 @@ fn apply_custom_graph<'a>(
                         ResolvedCustom::Value(value) => Some(value.as_str()),
                         ResolvedCustom::Unset => None,
                         ResolvedCustom::RestoreRegistered => {
-                            let CustomChoice::Value { reg: Some(reg), .. } =
-                                chosen.get(dep).copied()?
-                            else {
-                                return None;
-                            };
-                            registered_effective(reg)
+                            registered_effective(chosen.get(dep)?.reg?)
                         }
                     };
                 }
@@ -1934,16 +1897,13 @@ fn apply_custom_graph<'a>(
     }
     let mut current = base_custom;
     for (index, choice) in chosen.iter().enumerate().rev() {
-        let CustomChoice::Value {
+        let CustomChoice {
             atom,
             raw,
             memo,
             reg,
             ..
-        } = *choice
-        else {
-            continue;
-        };
+        } = *choice;
         let outcome = match resolved.get_mut(index).and_then(|slot| slot.take()) {
             Some(outcome) => outcome,
             None => invalid_custom(reg),
@@ -2013,18 +1973,6 @@ fn apply_registered_props(
     }
 }
 
-fn early_mask(prop: PropertyId) -> u8 {
-    match prop {
-        PropertyId::WritingMode => 1,
-        PropertyId::Direction => 2,
-        PropertyId::FontSize => 4,
-        PropertyId::FontFamily => 8,
-        PropertyId::ColorScheme => 16,
-        PropertyId::LineHeight => 32,
-        _ => 0,
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn apply_early_property<'a>(
     state: &mut ApplyState,
@@ -2077,7 +2025,7 @@ fn apply_early_pass<'a>(
     let mut mask = 0u8;
     for &raw_idx in early_indices {
         if let Some(entry) = set.entries.get(raw_idx as usize) {
-            mask |= early_mask(entry.property);
+            mask |= early_bit(entry.property);
         }
     }
     let stage = [
@@ -2088,7 +2036,7 @@ fn apply_early_pass<'a>(
         PropertyId::ColorScheme,
     ];
     for prop in stage {
-        if mask & early_mask(prop) != 0 {
+        if mask & early_bit(prop) != 0 {
             apply_early_property(state, set, early_indices, prop, env, limits, pool, scratch);
         }
     }
@@ -2101,7 +2049,7 @@ fn apply_early_pass<'a>(
             state.box_style.font_size = 16.0;
         }
     }
-    if mask & early_mask(PropertyId::LineHeight) != 0 {
+    if mask & early_bit(PropertyId::LineHeight) != 0 {
         apply_early_property(
             state,
             set,
