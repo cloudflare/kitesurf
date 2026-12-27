@@ -121,7 +121,11 @@ fn flatten_iterator(
 ) -> Result<(), JsError> {
     vm.root_temp(iterator); vm.root_temp(next);
     let generator = resume::original(vm, iterator, next);
+    let start = out.len();
     if generator.is_none() && crate::vm::collect_js_iterator(vm, host, iterator, next, out)? {
+        // `collect_js_iterator` may pop its own root frame on return, so root appended values
+        // into the caller's frame before a later spread part allocates.
+        root_appended(vm, out, start, true);
         return Ok(());
     }
     loop {

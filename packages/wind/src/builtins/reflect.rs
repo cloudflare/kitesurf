@@ -489,7 +489,6 @@ const METHODS: &[MethodSpec] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::NoopHostHooks;
 
     #[test]
     fn reflect_set_negative_controls_return_false_without_mutating() {
@@ -534,7 +533,7 @@ mod tests {
     #[test]
     fn object_set_keeps_newly_allocated_string_and_object_values_under_gc_zeal() {
         let mut vm = Vm::new();
-        let mut host = NoopHostHooks;
+        let mut host = crate::DefaultHost;
         let base = vm.enter_roots();
         let target = vm.alloc_plain_object(SlabClass::Class0, ShapeId::EMPTY);
         vm.root_temp(target);
