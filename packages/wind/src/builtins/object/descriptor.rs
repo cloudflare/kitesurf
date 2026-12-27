@@ -50,7 +50,7 @@ pub(super) struct ScannedDesc {
     pub(super) has_accessor: bool,
 }
 
-#[optimize(size)]
+#[inline(always)]
 pub(super) fn scan_desc(vm: &mut Vm, desc_id: ObjectId) -> Option<ScannedDesc> {
     if vm.global_object == Some(desc_id) {
         return None;
@@ -131,7 +131,6 @@ pub(super) fn scan_desc(vm: &mut Vm, desc_id: ObjectId) -> Option<ScannedDesc> {
     Some(out)
 }
 
-#[optimize(size)]
 fn descriptor_from_object(
     vm: &mut Vm,
     host: Host<'_>,
@@ -200,7 +199,6 @@ fn descriptor_from_object(
     Ok(desc)
 }
 
-#[optimize(size)]
 fn read_plain_desc(vm: &mut Vm, id: ObjectId, detailed: bool) -> Option<R<Desc>> {
     if vm.global_object == Some(id) {
         return None;
@@ -228,7 +226,6 @@ fn read_plain_desc(vm: &mut Vm, id: ObjectId, detailed: bool) -> Option<R<Desc>>
     Some(validate_desc(vm, id, desc, detailed))
 }
 
-#[optimize(size)]
 fn apply_plain_field(
     vm: &Vm,
     id: ObjectId,
@@ -266,7 +263,6 @@ fn apply_plain_field(
     true
 }
 
-#[optimize(size)]
 fn validate_desc(vm: &Vm, id: ObjectId, desc: Desc, detailed: bool) -> R<Desc> {
     for (value, label) in [(desc.get, "Getter"), (desc.set, "Setter")] {
         let Some(found) = value else {
@@ -305,7 +301,6 @@ fn validate_desc(vm: &Vm, id: ObjectId, desc: Desc, detailed: bool) -> R<Desc> {
 
 /// Defines a new non-index property directly in a plain ordinary object's shape.
 /// Everything else falls back to `define_own` so exotic and existing properties stay exact.
-#[optimize(size)]
 pub(super) fn define_fast(
     vm: &mut Vm,
     host: Host<'_>,
@@ -319,7 +314,6 @@ pub(super) fn define_fast(
     define_own(vm, host, id, key, desc)
 }
 
-#[optimize(size)]
 fn define_plain_new(vm: &mut Vm, id: ObjectId, key: KeyKind, desc: &Desc) -> Option<R<bool>> {
     let KeyKind::Atom(atom) = key else {
         return None;
@@ -382,7 +376,6 @@ fn define_plain_new(vm: &mut Vm, id: ObjectId, key: KeyKind, desc: &Desc) -> Opt
 
 /// Stores or updates an accessor in a shape slot on an ordinary object or materialized closure.
 /// Shapes that cannot describe the result return false for the caller to use a dictionary.
-#[optimize(size)]
 pub(crate) fn store_accessor_in_shape(
     vm: &mut Vm,
     id: ObjectId,
@@ -468,7 +461,6 @@ pub(crate) fn store_accessor_in_shape(
 
 /// Updates an existing accessor or data slot in place, upgrading it to a pair when needed.
 /// Keeping the slot avoids a dictionary conversion when a getter and setter are defined apart.
-#[optimize(size)]
 #[allow(clippy::too_many_arguments)]
 fn update_existing_accessor_in_shape(
     vm: &mut Vm,
@@ -663,7 +655,6 @@ pub(crate) fn to_property_descriptor(vm: &mut Vm, host: Host<'_>, value: Value) 
     descriptor_from_object(vm, host, value, false)
 }
 
-#[optimize(size)]
 fn read_field(vm: &mut Vm, host: Host<'_>, id: ObjectId, field: Atom) -> R<Option<Value>> {
     if let Some(found) = plain_object::read(vm, id, field) {
         return Ok(found);
@@ -693,7 +684,6 @@ fn entry_to_prop(entry: OwnEntry) -> PropDesc {
         PropDesc::data(entry.value, flags.is_writable(), enumerable, configurable)
     }
 }
-#[optimize(size)]
 pub(crate) fn entry_from_desc(desc: &PropDesc) -> OwnEntry {
     let mut flags = PropertyFlags::NONE;
     if desc.enumerable == Some(true) {
@@ -718,7 +708,6 @@ pub(crate) fn entry_from_desc(desc: &PropDesc) -> OwnEntry {
         setter: Value::UNDEFINED,
     }
 }
-#[optimize(size)]
 pub(crate) fn merge_desc(vm: &Vm, cur: OwnEntry, desc: &Desc) -> Option<OwnEntry> {
     let current = entry_to_prop(cur);
     let incoming = PropDesc::from(desc);
@@ -734,7 +723,6 @@ pub(super) fn fresh_entry(desc: &Desc) -> OwnEntry {
 }
 /// Creates the object that describes `entry`. It defines its properties instead of assigning
 /// them, so a setter that a page adds to `Object.prototype` does not see them.
-#[optimize(size)]
 pub(super) fn entry_object(vm: &mut Vm, entry: OwnEntry) -> Value {
     let flag = |bit| {
         if entry.flags.contains(bit) {

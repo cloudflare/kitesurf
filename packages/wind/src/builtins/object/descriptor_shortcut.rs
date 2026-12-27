@@ -12,6 +12,7 @@ use crate::vm::Vm;
 use super::super::imp::is_callable;
 use super::{ScannedDesc, scan_desc};
 
+#[inline(always)]
 pub(super) fn read_shortcut_desc(vm: &mut Vm, desc_id: ObjectId) -> Option<ScannedDesc> {
     let out = scan_desc(vm, desc_id)?;
     if out.has_accessor

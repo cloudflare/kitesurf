@@ -680,7 +680,10 @@ pub(in crate::vm::call) fn run_hot(
                 done_or_fallback(super::parse::parse_int_shortcut(vm, argc, first, second))
             }
         }
-        Shortcut::OBJECT_ASSIGN if argc == 2 => {
+        Shortcut::OBJECT_ASSIGN => {
+            if argc != 2 {
+                return HotOutcome::Fallback;
+            }
             let Some((first, second)) = read_args2(vm, window, argc) else {
                 return HotOutcome::Fallback;
             };
