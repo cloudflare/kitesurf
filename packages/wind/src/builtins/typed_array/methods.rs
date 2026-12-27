@@ -468,7 +468,7 @@ pub(super) fn ta_subarray(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[V
     let ctor = species_constructor(vm, host, this, default, value_is_constructor)?;
     let (resizable, shared, growable, _) = buffer_meta(vm, parts.buf);
     let plain = ctor.to_bits() == default.to_bits()
-        && !detached
+        && !buffer_ref(vm, parts.buf)?.is_detached()
         && !parts.oob
         && !tracking
         && !resizable
