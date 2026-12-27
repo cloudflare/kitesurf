@@ -153,6 +153,25 @@ pub(super) fn tri_const_inv_inv_w(iw: [f32; 3]) -> Option<Lane4> {
     }
 }
 
+/// Pixel-center barycentric weights for a multisampled draw: GLES 3.0.5 section 3.6.3
+/// evaluates non-centroid varyings at the pixel center, so every covered sample of a
+/// pixel shares one fragment shader input. Outlined and cold so the sample-offset case
+/// leaves no lane temporaries in `queue_fine_quad`'s register file.
+#[cold]
+#[inline(never)]
+fn center_bary_weights(zless: &ZlessTri, qx: i32, qy: i32) -> (Lane4, Lane4) {
+    let xc = quad_xs(qx, zless);
+    let yc = quad_ys(qy, zless);
+    let e2_c = xc
+        .mul(zless.ea[2])
+        .add(zless.eb[2].mul(yc).add(zless.ec[2]));
+    let e0_c = xc
+        .mul(zless.ea[0])
+        .add(zless.eb[0].mul(yc).add(zless.ec[0]));
+    let inv_area = zless.inv_area;
+    (e2_c.mul(inv_area), e0_c.mul(inv_area))
+}
+
 /// Splats the per-triangle constants once per tile-triangle. Outlined so the splats are
 /// built after the caller's pending-batch flush instead of spilling across it.
 #[inline(never)]
@@ -1242,31 +1261,19 @@ impl<'a> Raster<'a> {
         }
         let rows = quad_row_mask(qy, self.tile.y, ok_bits);
         let (vw1, vw2) = if self.ctx.state.sample_offset != [0.0, 0.0] && !self.quad_skip_weights {
-            // GLES 3.0.5 section 3.6.3 evaluates non-centroid varyings at pixel center so
-            // all covered samples of a pixel share identical fragment shader inputs.
-            let xc = Lane4::from_f32s(
-                qx as f32 + 0.5,
-                qx as f32 + 1.5,
-                qx as f32 + 0.5,
-                qx as f32 + 1.5,
-            );
-            let yc = Lane4::from_f32s(
-                qy as f32 + 0.5,
-                qy as f32 + 0.5,
-                qy as f32 + 1.5,
-                qy as f32 + 1.5,
-            );
-            let e2_c = xc
-                .mul(self.zless.ea[2])
-                .add(self.zless.eb[2].mul(yc).add(self.zless.ec[2]));
-            let e0_c = xc
-                .mul(self.zless.ea[0])
-                .add(self.zless.eb[0].mul(yc).add(self.zless.ec[0]));
-            (e2_c.mul(self.zless.inv_area), e0_c.mul(self.zless.inv_area))
+            center_bary_weights(&self.zless, qx, qy)
         } else {
             (w1, w2)
         };
         self.queue_fine_quad_inline(tri, qx, qy, cov_bits, ok_bits, vw1, vw2, z, rows, src);
+    }
+
+    /// Full-batch flush for the inline staging path. Cold and outlined so the 4-quad slot
+    /// fill keeps its registers out of the flush call's live range.
+    #[cold]
+    #[inline(never)]
+    fn flush_full_batch(&mut self) {
+        self.flush();
     }
 
     /// Inline form of `queue_fine_quad` for walks that call it every passing quad, so the
@@ -1303,7 +1310,7 @@ impl<'a> Raster<'a> {
         let next = q + 1;
         self.batch.quads = next;
         if next == QUADS_PER_BATCH {
-            self.flush();
+            self.flush_full_batch();
         }
     }
 
