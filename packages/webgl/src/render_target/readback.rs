@@ -4,6 +4,7 @@
 
 use super::lifecycle::RenderTarget;
 use super::plane::{srgb_decode, to_u8, ColorPlane};
+use crate::texture::f32_to_f16;
 
 /// Largest buffer `read_pixels_typed` will allocate: the 32 MiB isolate memory cap.
 pub const MAX_READ_PIXELS_BYTES: usize = 32 * 1024 * 1024;
@@ -66,63 +67,27 @@ impl RenderTarget {
         h: i32,
         pack_alignment: usize,
     ) -> Vec<u8> {
-        if w <= 0 || h <= 0 {
-            return Vec::new();
-        }
-        let Some(row_bytes) = (w as usize).checked_mul(4) else {
-            return Vec::new();
-        };
-        let stride = align_up(row_bytes, pack_alignment);
-        let Some(len) = stride.checked_mul(h as usize) else {
-            return Vec::new();
-        };
-        let mut out = vec![0; len];
-        let Some(Some(plane)) = self.colors.get(attachment) else {
-            return out;
-        };
-        let tw = self.width as i64;
-        let th = self.height as i64;
-        let row_stride = self.width as usize;
-        // Clamp the column range once; out-of-range columns stay zero in `out`.
-        let x0 = (gl_x as i64).max(0);
-        let x1 = (gl_x as i64 + w as i64).min(tw);
-        let copy_w = (x1 - x0).max(0) as usize;
-        if copy_w == 0 {
-            return out;
-        }
-        let dst_x = (x0 - gl_x as i64) as usize;
-        for row in 0..h as usize {
-            let gl_row = gl_y as i64 + row as i64;
-            let ty = th - 1 - gl_row;
-            if !(0..th).contains(&ty) {
-                continue;
-            }
-            let src_start = ty as usize * row_stride + x0 as usize;
-            let out_start = row * stride + dst_x * 4;
+        let mut copy = |plane: &ColorPlane, at: usize, dst: &mut [u8]| {
+            let copy_w = dst.len() / 4;
             match plane {
                 ColorPlane::Rgba8(buf) => {
-                    let src = buf.bytes.get(src_start * 4..(src_start + copy_w) * 4);
-                    let dst = out.get_mut(out_start..out_start + copy_w * 4);
-                    let (Some(src), Some(dst)) = (src, dst) else {
-                        continue;
-                    };
-                    dst.copy_from_slice(src);
+                    let src = buf.bytes.get(at * 4..(at + copy_w) * 4);
+                    if let Some(src) = src {
+                        dst.copy_from_slice(src);
+                    }
                 }
                 ColorPlane::Rgba16F(_) | ColorPlane::Rgba32F(_) => {
                     for col in 0..copy_w {
-                        let dst = out_start + col * 4;
-                        let Some(dst) = out.get_mut(dst..dst + 4) else {
-                            continue;
-                        };
-                        let bytes = plane.read_rgba(src_start + col).map(to_u8);
-                        for (dst_byte, value) in dst.iter_mut().zip(bytes) {
+                        let bytes = plane.read_rgba(at + col).map(to_u8);
+                        let slot = &mut dst[col * 4..col * 4 + 4];
+                        for (dst_byte, value) in slot.iter_mut().zip(bytes) {
                             *dst_byte = value;
                         }
                     }
                 }
             }
-        }
-        out
+        };
+        self.read_rows(attachment, gl_x, gl_y, w, h, pack_alignment, &mut copy)
     }
 
     /// Reads raw RGBA f32 values, preserving values above 1.0, with pack row padding.
@@ -135,49 +100,68 @@ impl RenderTarget {
         h: i32,
         pack_alignment: usize,
     ) -> Vec<f32> {
+        let mut copy = |plane: &ColorPlane, at: usize, dst: &mut [f32]| {
+            for col in 0..dst.len() / 4 {
+                let rgba = plane.read_rgba(at + col);
+                let slot = &mut dst[col * 4..col * 4 + 4];
+                for (out, value) in slot.iter_mut().zip(rgba) {
+                    *out = value;
+                }
+            }
+        };
+        self.read_rows(attachment, gl_x, gl_y, w, h, pack_alignment, &mut copy)
+    }
+
+    /// Copies the visible rows of a bottom-up GL readback into a padded destination buffer.
+    #[allow(clippy::too_many_arguments)]
+    fn read_rows<T: Copy + Default>(
+        &self,
+        attachment: usize,
+        gl_x: i32,
+        gl_y: i32,
+        w: i32,
+        h: i32,
+        pack_alignment: usize,
+        mut copy_row: impl FnMut(&ColorPlane, usize, &mut [T]),
+    ) -> Vec<T> {
         if w <= 0 || h <= 0 {
             return Vec::new();
         }
-        let Some(row_bytes) = (w as usize).checked_mul(16) else {
+        let elem_bytes = core::mem::size_of::<T>();
+        let Some(row_bytes) = (w as usize).checked_mul(4 * elem_bytes) else {
             return Vec::new();
         };
-        let stride_bytes = align_up(row_bytes, pack_alignment);
-        let stride = stride_bytes / 4;
+        let stride = align_up(row_bytes, pack_alignment) / elem_bytes;
         let Some(len) = stride.checked_mul(h as usize) else {
             return Vec::new();
         };
-        let mut out = vec![0.0f32; len];
+        let mut out = vec![T::default(); len];
         let Some(Some(plane)) = self.colors.get(attachment) else {
             return out;
         };
-        let tw = self.width as i64;
-        let th = self.height as i64;
+        let tw = i64::from(self.width);
+        let th = i64::from(self.height);
         let row_stride = self.width as usize;
-        let x0 = (gl_x as i64).max(0);
-        let x1 = (gl_x as i64 + w as i64).min(tw);
+        // Clamp the column range once; out-of-range columns stay zero in `out`.
+        let x0 = i64::from(gl_x).max(0);
+        let x1 = (i64::from(gl_x) + i64::from(w)).min(tw);
         let copy_w = (x1 - x0).max(0) as usize;
         if copy_w == 0 {
             return out;
         }
-        let dst_x = (x0 - gl_x as i64) as usize;
+        let dst_x = (x0 - i64::from(gl_x)) as usize;
         for row in 0..h as usize {
-            let gl_row = gl_y as i64 + row as i64;
+            let gl_row = i64::from(gl_y) + row as i64;
             let ty = th - 1 - gl_row;
             if !(0..th).contains(&ty) {
                 continue;
             }
             let src_start = ty as usize * row_stride + x0 as usize;
             let out_start = row * stride + dst_x * 4;
-            for col in 0..copy_w {
-                let rgba = plane.read_rgba(src_start + col);
-                let dst = out_start + col * 4;
-                let Some(dst) = out.get_mut(dst..dst + 4) else {
-                    continue;
-                };
-                for (slot, value) in dst.iter_mut().zip(rgba) {
-                    *slot = value;
-                }
-            }
+            let Some(dst) = out.get_mut(out_start..out_start + copy_w * 4) else {
+                continue;
+            };
+            copy_row(plane, src_start, dst);
         }
         out
     }
@@ -473,23 +457,13 @@ fn read_rgba8_tight(
     }
     let src_stride = plane_w as usize * 4;
     let mut out = Vec::with_capacity(total);
-    if h == 1 {
-        let ty = plane_h - 1 - i64::from(y);
-        let start = ty as usize * src_stride + x as usize * 4;
-        out.extend_from_slice(src.get(start..start + row_bytes)?);
-        return Some(out);
-    }
     for row in 0..h as usize {
         let ty = plane_h - 1 - (i64::from(y) + row as i64);
         let start = ty as usize * src_stride + x as usize * 4;
         let src_row = src.get(start..start + row_bytes)?;
         out.extend_from_slice(src_row);
     }
-    if out.len() == total {
-        Some(out)
-    } else {
-        None
-    }
+    (out.len() == total).then_some(out)
 }
 
 /// Row-copies an RGBA/UNSIGNED_BYTE readback from a full RGBA8 plane into a validated layout.
@@ -634,35 +608,4 @@ fn stored_int(v: f32, float_plane: bool) -> i64 {
     } else {
         (v * 255.0).round() as i64
     }
-}
-
-/// Encodes an `f32` as an IEEE-754 binary16 bit pattern, rounding to nearest even.
-fn f32_to_f16(v: f32) -> u16 {
-    let bits = v.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xFF) as i32;
-    let mant = bits & 0x007F_FFFF;
-    if exp == 0xFF {
-        return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
-    }
-    let unbiased = exp - 127 + 15;
-    if unbiased >= 0x1F {
-        return sign | 0x7C00;
-    }
-    if unbiased <= 0 {
-        // Subnormal or zero: reinstate the implicit bit and round the shifted mantissa.
-        if unbiased < -10 {
-            return sign;
-        }
-        let mant = mant | 0x0080_0000;
-        let shift = (14 - unbiased) as u32;
-        let half = (mant >> shift) as u16;
-        let rem = mant & ((1 << shift) - 1);
-        let round = rem > (1 << (shift - 1)) || (rem == (1 << (shift - 1)) && half & 1 == 1);
-        return sign | half.wrapping_add(u16::from(round));
-    }
-    let half = ((unbiased as u32) << 10) as u16 | (mant >> 13) as u16;
-    let rem = mant & 0x1FFF;
-    let round = rem > 0x1000 || (rem == 0x1000 && half & 1 == 1);
-    sign | half.wrapping_add(u16::from(round))
 }

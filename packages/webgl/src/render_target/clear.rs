@@ -140,56 +140,38 @@ impl RenderTarget {
         y: i32,
         w: i32,
         h: i32,
-        whole: bool,
+        _whole: bool,
     ) {
         let rgba = [r, g, b, a];
         let rect = Rect { x, y, w, h };
         let width = self.width;
         let height = self.height;
-        let mut color0_clean = None;
         {
             let Some(Some(plane)) = self.colors.get_mut(attachment) else {
                 return;
             };
             match plane {
-                ColorPlane::Rgba8(px) if px.srgb => {
-                    // An sRGB plane stores encoded RGB, so a linear clear must encode too.
-                    clear_color_rgba8_srgb(&mut px.bytes, width, height, rect, rgba, mask);
-                }
                 ColorPlane::Rgba8(px) => {
-                    let packed = rgba.map(to_u8);
+                    // An sRGB plane stores encoded RGB, so a linear clear must encode too.
+                    let packed = if px.srgb {
+                        srgb_pack(rgba)
+                    } else {
+                        rgba.map(to_u8)
+                    };
                     if mask == [true; 4] {
                         fill_rgba8_rect(&mut px.bytes, width, height, rect, packed);
-                        if whole {
-                            color0_clean = Some(packed);
-                        }
                     } else {
-                        clear_color_rgba8_masked(&mut px.bytes, width, height, rect, packed, mask);
+                        clear_color_masked(&mut px.bytes, width, height, rect, packed, mask);
                     }
                 }
-                ColorPlane::Rgba16F(buf) => clear_color_rgba16f(
-                    Rc::make_mut(buf).as_mut_slice(),
-                    width,
-                    height,
-                    rect,
-                    rgba,
-                    mask,
-                ),
-                ColorPlane::Rgba32F(buf) => clear_color_rgba32f(
-                    Rc::make_mut(buf).as_mut_slice(),
-                    width,
-                    height,
-                    rect,
-                    rgba,
-                    mask,
-                ),
+                // RGBA16F and RGBA32F dispatch to their own kernels and never reach here.
+                _ => {}
             }
         }
+        // A full-plane linear RGBA8 clear never reaches this path, so no clean value can be
+        // recorded here: every clear it handles leaves color0 without a whole-plane value.
         if attachment == 0 {
-            match color0_clean {
-                Some(val) => self.clean.set_color0_all(width, height, val),
-                None => self.clean.invalidate_color0(),
-            }
+            self.clean.invalidate_color0();
         }
         // A clear writes pixels just as a draw does, so the frame rect must include it.
         self.mark_frame_dirty_xywh(x, y, w, h);
@@ -395,35 +377,11 @@ fn fill_f32_bulk(span: &mut [f32], value: f32) {
     let addr = span.as_ptr() as usize;
     let pre = (((16 - (addr & 15)) & 15) / 4).min(span.len());
     let (head, rest) = span.split_at_mut(pre);
-    match pre {
-        0 => {}
-        1 => head[0] = value,
-        2 => {
-            head[0] = value;
-            head[1] = value;
-        }
-        _ => {
-            head[0] = value;
-            head[1] = value;
-            head[2] = value;
-        }
-    }
+    head.fill(value);
     let splat = f32_splat(value);
     let (quads, tail) = rest.as_chunks_mut::<4>();
     quads.fill(splat);
-    match tail.len() {
-        0 => {}
-        1 => tail[0] = value,
-        2 => {
-            tail[0] = value;
-            tail[1] = value;
-        }
-        _ => {
-            tail[0] = value;
-            tail[1] = value;
-            tail[2] = value;
-        }
-    }
+    tail.fill(value);
 }
 
 /// Fills a float span with the aligned vector path once it is long enough.
@@ -436,29 +394,47 @@ pub(super) fn fill_f32_span(span: &mut [f32], value: f32) {
     }
 }
 
+/// Runs `fill` over the element span of every row of the scissored `rect`.
+#[inline(always)]
+pub(super) fn for_each_row_span<T>(
+    buf: &mut [T],
+    width: u32,
+    rect: Rect,
+    channels: usize,
+    mut fill: impl FnMut(&mut [T]),
+) {
+    for y in rect.y..rect.y + rect.h {
+        let (start, end) = row_span(width, rect, y, channels);
+        if let Some(row) = buf.get_mut(start..end) {
+            fill(row);
+        }
+    }
+}
+
+/// Element range of a rect that covers the whole plane or a full-width band.
+fn bulk_span(width: u32, height: u32, rect: Rect, channels: usize) -> Option<(usize, usize)> {
+    let full = is_full_rect(width, height, rect);
+    if !full && !(rect.x == 0 && rect.w == width as i32) {
+        return None;
+    }
+    let stride = width as usize * channels;
+    if full {
+        return Some((0, stride * height as usize));
+    }
+    let start = rect.y as usize * stride;
+    Some((start, start + rect.h as usize * stride))
+}
+
 /// Fills the scissored `rect` of an f32 plane.
 #[inline(never)]
 pub(super) fn fill_plane_f32(buf: &mut [f32], width: u32, height: u32, rect: Rect, value: f32) {
-    let full = is_full_rect(width, height, rect);
-    let band = rect.x == 0 && rect.w == width as i32;
-    if full || band {
-        let (start, end) = if full {
-            (0, width as usize * height as usize)
-        } else {
-            let start = rect.y as usize * width as usize;
-            (start, start + rect.h as usize * width as usize)
-        };
+    if let Some((start, end)) = bulk_span(width, height, rect, 1) {
         if let Some(span) = buf.get_mut(start..end) {
             fill_f32_span(span, value);
         }
         return;
     }
-    for py in rect.y..rect.y + rect.h {
-        let (start, end) = row_span(width, rect, py, 1);
-        if let Some(row) = buf.get_mut(start..end) {
-            fill_f32_span(row, value);
-        }
-    }
+    for_each_row_span(buf, width, rect, 1, |row| fill_f32_span(row, value));
 }
 
 /// Fills `rect` of a one-element-per-pixel plane, one `fill` per row otherwise.
@@ -479,12 +455,7 @@ fn fill_plane<T: Copy>(
         buf.fill(value);
         return;
     }
-    for py in y..y + h {
-        let (start, end) = row_span(width, rect, py, 1);
-        if let Some(row) = buf.get_mut(start..end) {
-            row.fill(value);
-        }
-    }
+    for_each_row_span(buf, width, rect, 1, |row| row.fill(value));
 }
 
 /// Applies a masked stencil clear to the scissored rect of a stencil plane.
@@ -504,15 +475,11 @@ fn clear_stencil_masked(
     let masked_val = val & write_mask;
     let keep_mask = !write_mask;
     let rect = Rect { x, y, w, h };
-    for py in y..y + h {
-        let (start, end) = row_span(width, rect, py, 1);
-        let Some(row) = buf.get_mut(start..end) else {
-            continue;
-        };
-        for s in row {
-            *s = (*s & keep_mask) | masked_val;
+    for_each_row_span(buf, width, rect, 1, |row| {
+        for slot in row {
+            *slot = (*slot & keep_mask) | masked_val;
         }
-    }
+    });
 }
 
 /// True when bit `index` of a tile-clean bitset is set.
@@ -605,32 +572,15 @@ pub(super) fn fill_rgba8_rect(
         return;
     }
     let uniform = packed[0] == packed[1] && packed[1] == packed[2] && packed[2] == packed[3];
-    let full = is_full_rect(width, height, rect);
-    let band = rect.x == 0 && rect.w == width as i32;
-    if full || band {
-        let (start, end) = if full {
-            (0, width as usize * height as usize * 4)
-        } else {
-            let start = rect.y as usize * width as usize * 4;
-            (start, start + rect.h as usize * width as usize * 4)
-        };
+    if let Some((start, end)) = bulk_span(width, height, rect, 4) {
         if let Some(span) = buf.get_mut(start..end) {
-            fill_rgba8_span(span, packed);
+            fill_rgba8_pattern(span, packed);
         }
         return;
     }
-    for y in rect.y..rect.y + rect.h {
-        let (start, end) = row_span(width, rect, y, 4);
-        if let Some(row) = buf.get_mut(start..end) {
-            fill_rgba8_row_span(row, packed, uniform);
-        }
-    }
-}
-
-/// Fills a contiguous RGBA8 span, using aligned vector stores above the threshold.
-#[inline(always)]
-fn fill_rgba8_span(buf: &mut [u8], packed: [u8; 4]) {
-    fill_rgba8_pattern(buf, packed);
+    for_each_row_span(buf, width, rect, 4, |row| {
+        fill_rgba8_row_span(row, packed, uniform)
+    });
 }
 
 /// Fills one RGBA8 row, whose byte length stays below the bulk pattern threshold.
@@ -687,52 +637,29 @@ fn fill_rgba8_pattern_small(buf: &mut [u8], packed: [u8; 4]) {
     }
 }
 
-/// Fills the scissored `rect` of an RGBA8 plane, honoring a partial channel mask.
+/// Applies a partial channel mask to every pixel of the scissored `rect`.
 #[cold]
 #[inline(never)]
-fn clear_color_rgba8_masked(
-    buf: &mut [u8],
+fn clear_color_masked<T: Copy>(
+    buf: &mut [T],
     width: u32,
     height: u32,
     rect: Rect,
-    packed: [u8; 4],
+    packed: [T; 4],
     mask: [bool; 4],
 ) {
     if !rect_fits_plane(width, height, rect) {
         return;
     }
-    for y in rect.y..rect.y + rect.h {
-        let (start, end) = row_span(width, rect, y, 4);
-        let Some(row) = buf.get_mut(start..end) else {
-            continue;
-        };
-        for px in row.chunks_exact_mut(4) {
+    for_each_row_span(buf, width, rect, 4, |row| {
+        for px in row.as_chunks_mut::<4>().0 {
             for ((slot, value), enabled) in px.iter_mut().zip(packed).zip(mask) {
                 if enabled {
                     *slot = value;
                 }
             }
         }
-    }
-}
-
-/// Clears the scissored `rect` of an sRGB RGBA8 plane, encoding linear RGB first.
-#[cold]
-#[inline(never)]
-fn clear_color_rgba8_srgb(
-    buf: &mut [u8],
-    width: u32,
-    height: u32,
-    rect: Rect,
-    rgba: [f32; 4],
-    mask: [bool; 4],
-) {
-    let packed = srgb_pack(rgba);
-    if mask == [true; 4] {
-        fill_rgba8_rect(buf, width, height, rect, packed);
-    } else {
-        clear_color_rgba8_masked(buf, width, height, rect, packed, mask);
-    }
+    });
 }
 
 /// Fills the scissored `rect` of an RGBA16F plane, honoring the per-channel mask.
@@ -750,41 +677,10 @@ fn clear_color_rgba16f(
     }
     let packed = rgba.map(f32_to_f16);
     if mask != [true; 4] {
-        clear_color_rgba16f_masked(buf, width, rect, packed, mask);
+        clear_color_masked(buf, width, height, rect, packed, mask);
         return;
     }
-    for y in rect.y..rect.y + rect.h {
-        let (start, end) = row_span(width, rect, y, 4);
-        let Some(row) = buf.get_mut(start..end) else {
-            continue;
-        };
-        fill_rgba16f_span(row, packed);
-    }
-}
-
-/// Outlined masked RGBA16F clear; cold so the unmasked fill stays small.
-#[cold]
-#[inline(never)]
-fn clear_color_rgba16f_masked(
-    buf: &mut [u16],
-    width: u32,
-    rect: Rect,
-    packed: [u16; 4],
-    mask: [bool; 4],
-) {
-    for y in rect.y..rect.y + rect.h {
-        let (start, end) = row_span(width, rect, y, 4);
-        let Some(row) = buf.get_mut(start..end) else {
-            continue;
-        };
-        for px in row.chunks_exact_mut(4) {
-            for ((slot, value), enabled) in px.iter_mut().zip(packed).zip(mask) {
-                if enabled {
-                    *slot = value;
-                }
-            }
-        }
-    }
+    for_each_row_span(buf, width, rect, 4, |row| fill_rgba16f_span(row, packed));
 }
 
 /// Fills one RGBA16F span with 8-byte pixel stores.
@@ -810,55 +706,15 @@ fn clear_color_rgba32f(
     if !rect_fits_plane(width, height, rect) {
         return;
     }
-    if mask == [true; 4] {
-        if is_full_rect(width, height, rect) {
-            fill_rgba32f_span(buf, rgba);
-            return;
-        }
-        for y in rect.y..rect.y + rect.h {
-            let (start, end) = row_span(width, rect, y, 4);
-            let Some(row) = buf.get_mut(start..end) else {
-                continue;
-            };
-            fill_rgba32f_span(row, rgba);
-        }
+    if mask != [true; 4] {
+        clear_color_masked(buf, width, height, rect, rgba, mask);
         return;
     }
-    clear_color_rgba32f_masked(buf, width, rect, rgba, mask);
-}
-
-/// Outlined masked RGBA32F clear; cold so the unmasked fill stays small.
-#[cold]
-#[inline(never)]
-fn clear_color_rgba32f_masked(
-    buf: &mut [f32],
-    width: u32,
-    rect: Rect,
-    rgba: [f32; 4],
-    mask: [bool; 4],
-) {
-    let mut mask_bits = 0u8;
-    for (bit, enabled) in mask.iter().enumerate() {
-        if *enabled {
-            mask_bits |= 1 << bit;
-        }
+    if is_full_rect(width, height, rect) {
+        fill_rgba32f_span(buf, rgba);
+        return;
     }
-    for y in rect.y..rect.y + rect.h {
-        let (start, end) = row_span(width, rect, y, 4);
-        let Some(row) = buf.get_mut(start..end) else {
-            continue;
-        };
-        for px in row.as_chunks_mut::<4>().0 {
-            let mut bits = mask_bits;
-            while bits != 0 {
-                let ch = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                if let (Some(slot), Some(&value)) = (px.get_mut(ch), rgba.get(ch)) {
-                    *slot = value;
-                }
-            }
-        }
-    }
+    for_each_row_span(buf, width, rect, 4, |row| fill_rgba32f_span(row, rgba));
 }
 
 /// Fills one RGBA32F span, using aligned vector stores for an exact +0.0 clear.
@@ -900,18 +756,8 @@ fn fill_rgba32f_pattern(span: &mut [f32], rgba: [f32; 4]) {
     }
     let addr = span.as_ptr() as usize;
     let pre = (((16 - (addr & 15)) & 15) / 4).min(full);
-    match pre {
-        0 => {}
-        1 => span[0] = rgba[0],
-        2 => {
-            span[0] = rgba[0];
-            span[1] = rgba[1];
-        }
-        _ => {
-            span[0] = rgba[0];
-            span[1] = rgba[1];
-            span[2] = rgba[2];
-        }
+    for (slot, value) in span[..pre].iter_mut().zip(rgba) {
+        *slot = value;
     }
     let rest = &mut span[pre..full];
     let rot = match pre {
@@ -926,18 +772,8 @@ fn fill_rgba32f_pattern(span: &mut [f32], rgba: [f32; 4]) {
     let splat = rot;
     let (quads, tail) = rest.as_chunks_mut::<4>();
     quads.fill(splat);
-    match tail.len() {
-        0 => {}
-        1 => tail[0] = rot[0],
-        2 => {
-            tail[0] = rot[0];
-            tail[1] = rot[1];
-        }
-        _ => {
-            tail[0] = rot[0];
-            tail[1] = rot[1];
-            tail[2] = rot[2];
-        }
+    for (slot, value) in tail.iter_mut().zip(rot) {
+        *slot = value;
     }
 }
 

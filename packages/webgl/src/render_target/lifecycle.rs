@@ -2,8 +2,10 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use super::clear::{fill_alpha_255, fill_clean_tiles, fill_clean_tiles_in_rect, fill_f32_span};
-use super::geometry::{dst_topdown_region, rect_fits_plane, row_span};
+use super::clear::{
+    fill_alpha_255, fill_clean_tiles, fill_clean_tiles_in_rect, fill_f32_span, for_each_row_span,
+};
+use super::geometry::{dst_topdown_region, rect_fits_plane};
 use super::plane::{plane_len, ColorFormat, ColorPlane, TileClean, TILE_CLEAN_SIZE};
 use super::state::Rect;
 use crate::math::Lane4;
@@ -586,56 +588,18 @@ impl RenderTarget {
         };
         match plane {
             ColorPlane::Rgba8(bytes) => {
-                for y in rect.y..rect.y + rect.h {
-                    let (start, end) = row_span(width, rect, y, 4);
-                    let Some(row) = bytes.get_mut(start..end) else {
-                        continue;
-                    };
-                    fill_alpha_255(row);
-                }
+                for_each_row_span(bytes.as_mut_slice(), width, rect, 4, fill_alpha_255);
             }
             ColorPlane::Rgba16F(halves) => {
-                Self::force_opaque_alpha_rect_f16(Rc::make_mut(halves).as_mut_slice(), width, rect);
+                fill_alpha_rect(Rc::make_mut(halves).as_mut_slice(), width, rect, F16_ONE);
             }
             ColorPlane::Rgba32F(floats) => {
-                Self::force_opaque_alpha_rect_f32(Rc::make_mut(floats).as_mut_slice(), width, rect);
+                fill_alpha_rect(Rc::make_mut(floats).as_mut_slice(), width, rect, 1.0);
             }
         }
         // Only part of the plane changed, so no whole-tile clear value survives.
         self.clean.invalidate_color0();
         self.mark_frame_dirty(rect);
-    }
-
-    /// Forces the alpha of every RGBA16F pixel inside `rect` to 1.0.
-    #[inline(never)]
-    fn force_opaque_alpha_rect_f16(halves: &mut [u16], width: u32, rect: Rect) {
-        for y in rect.y..rect.y + rect.h {
-            let (start, end) = row_span(width, rect, y, 4);
-            let Some(row) = halves.get_mut(start..end) else {
-                continue;
-            };
-            for px in row.chunks_exact_mut(4) {
-                if let Some(alpha) = px.get_mut(3) {
-                    *alpha = F16_ONE;
-                }
-            }
-        }
-    }
-
-    /// Forces the alpha of every RGBA32F pixel inside `rect` to 1.0.
-    #[inline(never)]
-    fn force_opaque_alpha_rect_f32(floats: &mut [f32], width: u32, rect: Rect) {
-        for y in rect.y..rect.y + rect.h {
-            let (start, end) = row_span(width, rect, y, 4);
-            let Some(row) = floats.get_mut(start..end) else {
-                continue;
-            };
-            for px in row.chunks_exact_mut(4) {
-                if let Some(alpha) = px.get_mut(3) {
-                    *alpha = 1.0;
-                }
-            }
-        }
     }
 
     /// Converts a WebGL bottom-left scissor rect to a clamped top-down pixel rect.
@@ -732,4 +696,14 @@ impl RenderTarget {
         let texels = (region.w as usize).saturating_mul(region.h as usize);
         Some(texels.saturating_mul(plane.format().bytes_per_pixel()))
     }
+}
+
+/// Forces the alpha lane of every four-lane pixel inside `rect` to `alpha`.
+#[inline(never)]
+fn fill_alpha_rect<T: Copy>(buf: &mut [T], width: u32, rect: Rect, alpha: T) {
+    for_each_row_span(buf, width, rect, 4, |row| {
+        for px in row.as_chunks_mut::<4>().0 {
+            px[3] = alpha;
+        }
+    });
 }
