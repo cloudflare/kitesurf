@@ -6,17 +6,16 @@
 
 use std::rc::Rc;
 
-use super::super::formatter::{self, choice, word};
+use super::super::formatter::{self, choice, locale_matcher, word};
 use super::super::number_format::NumberFormatter;
 use super::super::number_format::decimal::{Decimal, Limits, Rounded};
 use super::super::parts::TaggedParts;
 use super::super::{
-    BRAND_RELATIVE_TIME_FORMAT, DEFAULT_LOCALE, Host, NUMBERING_SYSTEMS, ResolvedOptions,
-    add_method, canonicalize_locale_list, canonicalize_tag, finish_instance, get_option_string,
-    install_intl_class, options_object, receiver_for_call, tables,
+    BRAND_RELATIVE_TIME_FORMAT, Host, ResolvedOptions, add_method, canonicalize_locale_list,
+    finish_instance, install_intl_class, numbering_system_name, options_object, receiver_for_call,
+    requested_parts, resolved_locale_with_numbering, type_value_option,
 };
 use super::plural_operands::category;
-use super::{resolved_with_numbering, valid_numbering};
 use crate::builtins::{R, arg, err, to_num, to_str, with_roots};
 use crate::error::ErrorKind;
 use crate::value::Value;
@@ -34,29 +33,14 @@ fn relative_time_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) 
     )?;
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let options = options_object(vm, arg(args, 1))?;
-    let _matcher = choice(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
-    let numbering = get_option_string(vm, host, options, "numberingSystem")?;
+    locale_matcher(vm, host, options)?;
+    let numbering = type_value_option(vm, host, options, "numberingSystem")?;
     let style = choice(vm, host, options, "style", &["long", "short", "narrow"])?;
     let numeric = choice(vm, host, options, "numeric", &["always", "auto"])?;
-    let requested = locales.first().map_or(DEFAULT_LOCALE, String::as_str);
-    let parsed = canonicalize_tag(requested).unwrap_or_default();
-    let mut numbering_system = "latn".to_owned();
-    if let Some(nu) = parsed.keyword("nu")
-        && tables::lists(NUMBERING_SYSTEMS, &nu)
-    {
-        numbering_system = nu;
-    }
-    if let Some(nu) = numbering {
-        let lower = nu.to_ascii_lowercase();
-        if !valid_numbering(&lower) {
-            return Err(err(ErrorKind::RangeError, "invalid numberingSystem"));
-        }
-        if tables::lists(NUMBERING_SYSTEMS, &lower) {
-            numbering_system = lower;
-        }
-    }
+    let parsed = requested_parts(&locales);
+    let (numbering_system, _) = numbering_system_name(parsed.keyword("nu"), numbering);
     let state = [
-        resolved_with_numbering(&parsed, &numbering_system).as_str(),
+        resolved_locale_with_numbering(&parsed, &numbering_system).as_str(),
         style.unwrap_or("long"),
         numeric.unwrap_or("always"),
         &numbering_system,

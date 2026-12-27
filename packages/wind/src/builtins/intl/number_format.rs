@@ -14,13 +14,14 @@ mod percent_style_tests;
 
 use std::rc::Rc;
 
-use super::formatter::{self, choice, word};
+use super::formatter::{self, choice, state_fields, word};
 use super::parts::{Parts, TaggedParts};
 use super::{
-    BRAND_NUMBER_FORMAT, DEFAULT_LOCALE, Host, ResolvedOptions, add_method, alloc_intl_instance,
-    canonicalize_locale_list, canonicalize_tag, default_proto, finish_instance, get_option_number,
-    get_option_string, get_prop, install_intl_class, make_bound_function, option_get,
-    options_object, receiver_for_call, tables, to_bool, to_text,
+    BRAND_NUMBER_FORMAT, Host, ResolvedOptions, add_method, alloc_intl_instance,
+    canonicalize_locale_list, default_proto, finish_instance, get_option_number, get_option_string,
+    get_prop, install_intl_class, join_fields, make_bound_function, numbering_system_name,
+    option_get, options_object, receiver_for_call, requested_parts, resolved_numbering_locale,
+    split_fields, tables, to_bool, to_text, type_value_option,
 };
 use crate::builtins::{R, arg, err, with_roots};
 use crate::error::ErrorKind;
@@ -72,86 +73,29 @@ impl Config {
             limits: Limits::DEFAULT,
         }
     }
+}
 
-    #[optimize(size)]
-    fn encode(&self) -> String {
-        let limits = &self.limits;
-        let mut state = [
-            self.locale.as_str(),
-            &self.numbering_system,
-            self.style,
-            &self.currency,
-            self.currency_display,
-            self.currency_sign,
-            &self.unit,
-            self.unit_display,
-            self.use_grouping,
-            self.notation,
-            self.compact_display,
-            self.sign_display,
-            limits.mode,
-            limits.priority,
-            limits.trailing_zero,
-        ]
-        .join("\u{1f}");
-        for number in [
-            limits.min_int,
-            limits.min_frac,
-            limits.max_frac,
-            limits.min_sig,
-            limits.max_sig,
-            limits.increment,
-        ] {
-            state.push('\u{1f}');
-            state.push_str(&number.to_string());
-        }
-        state
+state_fields!(Config {
+    locale: String = locale, numbering_system: String = numbering_system,
+    style: &'static str = style, currency: String = currency,
+    currency_display: &'static str = currency_display,
+    currency_sign: &'static str = currency_sign, unit: String = unit,
+    unit_display: &'static str = unit_display, use_grouping: &'static str = use_grouping,
+    notation: &'static str = notation, compact_display: &'static str = compact_display,
+    sign_display: &'static str = sign_display, mode: &'static str = limits.mode,
+    priority: &'static str = limits.priority,
+    trailing_zero: &'static str = limits.trailing_zero,
+    min_int: u32 = limits.min_int, min_frac: u32 = limits.min_frac,
+    max_frac: u32 = limits.max_frac, min_sig: u32 = limits.min_sig,
+    max_sig: u32 = limits.max_sig, increment: u32 = limits.increment
+} build Self {
+    locale, numbering_system, style, currency, currency_display, currency_sign, unit,
+    unit_display, use_grouping, notation, compact_display, sign_display,
+    limits: Limits {
+        min_int, min_frac, max_frac, min_sig, max_sig, increment, mode, priority, trailing_zero
     }
+});
 
-    #[optimize(size)]
-    fn decode(state: &str) -> Self {
-        let mut fields = state.split('\u{1f}');
-        let mut next = || fields.next().unwrap_or_default();
-        let mut config = Self {
-            locale: next().to_owned(),
-            numbering_system: next().to_owned(),
-            style: word(next()),
-            currency: next().to_owned(),
-            currency_display: word(next()),
-            currency_sign: word(next()),
-            unit: next().to_owned(),
-            unit_display: word(next()),
-            use_grouping: word(next()),
-            notation: word(next()),
-            compact_display: word(next()),
-            sign_display: word(next()),
-            limits: Limits {
-                mode: word(next()),
-                priority: word(next()),
-                trailing_zero: word(next()),
-                ..Limits::DEFAULT
-            },
-        };
-        let mut next = || next().parse().unwrap_or(0);
-        config.limits.min_int = next();
-        config.limits.min_frac = next();
-        config.limits.max_frac = next();
-        config.limits.min_sig = next();
-        config.limits.max_sig = next();
-        config.limits.increment = next();
-        config
-    }
-}
-
-fn is_supported_numbering_system(value: &str) -> bool {
-    tables::lists(super::NUMBERING_SYSTEMS, value)
-}
-fn valid_type_value(value: &str) -> bool {
-    !value.is_empty()
-        && value.split('-').all(|part| {
-            (3..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
-        })
-}
 fn well_formed_currency(value: &str) -> bool {
     value.len() == 3 && value.bytes().all(|b| b.is_ascii_alphabetic())
 }
@@ -182,25 +126,10 @@ fn number_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) 
 fn resolve(vm: &mut Vm, host: Host<'_>, locales: Value, options: Value) -> R<Config> {
     let locales = canonicalize_locale_list(vm, host, locales)?;
     let options = options_object(vm, options)?;
-    let _matcher = choice(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
-    let numbering_option = get_option_string(vm, host, options, "numberingSystem")?;
-    let requested = locales.first().map_or(DEFAULT_LOCALE, String::as_str);
-    let parsed = canonicalize_tag(requested).unwrap_or_default();
-    let mut numbering_system = "latn".to_owned();
-    if let Some(nu) = parsed.keyword("nu")
-        && is_supported_numbering_system(&nu)
-    {
-        numbering_system = nu;
-    }
-    if let Some(nu) = numbering_option {
-        let lower = nu.to_ascii_lowercase();
-        if !valid_type_value(&lower) {
-            return Err(err(ErrorKind::RangeError, "invalid numberingSystem"));
-        }
-        if is_supported_numbering_system(&lower) {
-            numbering_system = lower;
-        }
-    }
+    formatter::locale_matcher(vm, host, options)?;
+    let numbering_option = type_value_option(vm, host, options, "numberingSystem")?;
+    let parsed = requested_parts(&locales);
+    let (numbering_system, _) = numbering_system_name(parsed.keyword("nu"), numbering_option);
     let styles = &["decimal", "percent", "currency", "unit"];
     let style = choice(vm, host, options, "style", styles)?.unwrap_or("decimal");
     let currency_option = get_option_string(vm, host, options, "currency")?;
@@ -340,16 +269,8 @@ fn resolve(vm: &mut Vm, host: Host<'_>, locales: Value, options: Value) -> R<Con
         }
         (min_frac, max_frac, 0, 0)
     };
-    let mut resolved_locale = super::resolved_locale_id(&parsed);
-    resolved_locale.keywords.retain(|(key, _)| key == "nu");
-    if resolved_locale
-        .keyword("nu")
-        .is_some_and(|nu| !is_supported_numbering_system(&nu) || nu != numbering_system)
-    {
-        resolved_locale.remove_keyword("nu");
-    }
     Ok(Config {
-        locale: resolved_locale.to_string(),
+        locale: resolved_numbering_locale(&parsed, &numbering_system),
         numbering_system,
         style,
         currency,

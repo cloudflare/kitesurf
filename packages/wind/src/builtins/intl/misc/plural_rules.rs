@@ -6,13 +6,13 @@
 
 use std::rc::Rc;
 
-use super::super::formatter::{self, choice, word};
+use super::super::formatter::{self, choice, locale_matcher, state_fields};
 use super::super::number_format::decimal::Limits;
 use super::super::parts::constant;
 use super::super::{
-    BRAND_PLURAL_RULES, DEFAULT_LOCALE, Host, LocaleId, ResolvedOptions, add_method,
-    canonicalize_locale_list, canonicalize_tag, finish_instance, get_option_number,
-    install_intl_class, make_array_owned, options_object, parsed_locale, receiver_for_call,
+    BRAND_PLURAL_RULES, Host, LocaleId, ResolvedOptions, add_method, canonicalize_locale_list,
+    finish_instance, get_option_number, install_intl_class, join_fields, make_array_owned,
+    options_object, parsed_locale, receiver_for_call, requested_parts, split_fields,
 };
 use super::plural_data::{Rules, range_table, select_range};
 use super::plural_operands::PluralOptions;
@@ -30,61 +30,26 @@ struct Config {
     options: PluralOptions,
 }
 
-impl Config {
-    #[optimize(size)]
-    fn encode(&self) -> String {
-        let (options, limits) = (&self.options, &self.options.limits);
-        format!(
-            "{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}\u{1f}{}:{}:{}:{}:{}:{}:{}",
-            self.locale,
-            self.kind,
-            self.compact_display,
-            options.notation,
-            limits.mode,
-            limits.priority,
-            limits.trailing_zero,
-            limits.min_int,
-            limits.min_frac,
-            limits.max_frac,
-            limits.min_sig,
-            limits.max_sig,
-            limits.increment,
-            u32::from(options.compact_auto),
-        )
+state_fields!(Config {
+    locale: String = locale, kind: &'static str = kind,
+    compact_display: &'static str = compact_display,
+    notation: &'static str = options.notation, mode: &'static str = options.limits.mode,
+    priority: &'static str = options.limits.priority,
+    trailing_zero: &'static str = options.limits.trailing_zero,
+    min_int: u32 = options.limits.min_int, min_frac: u32 = options.limits.min_frac,
+    max_frac: u32 = options.limits.max_frac, min_sig: u32 = options.limits.min_sig,
+    max_sig: u32 = options.limits.max_sig, increment: u32 = options.limits.increment,
+    compact_auto: bool = options.compact_auto
+} build Self {
+    locale, kind, compact_display,
+    options: PluralOptions {
+        notation,
+        limits: Limits {
+            min_int, min_frac, max_frac, min_sig, max_sig, increment, mode, priority, trailing_zero
+        },
+        compact_auto
     }
-
-    #[optimize(size)]
-    fn decode(state: &str) -> Self {
-        let mut fields = state.split('\u{1f}');
-        let mut next = || fields.next().unwrap_or_default();
-        let locale = next().to_owned();
-        let (kind, compact_display, notation) = (word(next()), word(next()), word(next()));
-        let (mode, priority, trailing_zero) = (word(next()), word(next()), word(next()));
-        let mut numbers = next().split(':').map(|number| number.parse().unwrap_or(0));
-        let mut next = || numbers.next().unwrap_or(0);
-        let limits = Limits {
-            min_int: next(),
-            min_frac: next(),
-            max_frac: next(),
-            min_sig: next(),
-            max_sig: next(),
-            increment: next(),
-            mode,
-            priority,
-            trailing_zero,
-        };
-        Self {
-            locale,
-            kind,
-            compact_display,
-            options: PluralOptions {
-                notation,
-                limits,
-                compact_auto: next() == 1,
-            },
-        }
-    }
-}
+});
 
 /// Everything that `select` needs. The rules of a language are text, and to find and split that
 /// text takes longer than to apply the rules.
@@ -125,7 +90,7 @@ fn plural_rules_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -
     let receiver = receiver_for_call(vm, host, this, plural_rules_ctor, "PluralRules", false)?;
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let options = options_object(vm, arg(args, 1))?;
-    let _matcher = choice(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
+    locale_matcher(vm, host, options)?;
     let kind = choice(vm, host, options, "type", &["cardinal", "ordinal"])?.unwrap_or("cardinal");
     let notation = choice(vm, host, options, "notation", formatter::NOTATIONS)?;
     let notation = notation.unwrap_or("standard");
@@ -169,8 +134,7 @@ fn plural_rules_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -
     if max_sig < min_sig {
         return Err(err(ErrorKind::RangeError, "invalid significant digits"));
     }
-    let requested = locales.first().map_or(DEFAULT_LOCALE, String::as_str);
-    let parsed = canonicalize_tag(requested).unwrap_or_default();
+    let parsed = requested_parts(&locales);
     let config = Config {
         locale: super::super::resolved_locale_id(&parsed).to_string(),
         kind,

@@ -4,13 +4,13 @@
 
 //! `Intl.Collator` construction, comparison, and resolved options.
 
+use super::super::formatter::locale_matcher;
 use super::super::{
-    BRAND_COLLATOR, DEFAULT_LOCALE, Host, ResolvedOptions, add_method, alloc_intl_instance,
-    brand_state, canonicalize_locale_list, canonicalize_tag, field, get_option_bool,
-    get_option_enum, get_option_string, install_intl_class, join_fields, make_bound_function,
-    options_object, proto_for_call, to_text,
+    BRAND_COLLATOR, Field, Host, ResolvedOptions, add_method, alloc_intl_instance, brand_state,
+    canonicalize_locale_list, get_option_bool, get_option_enum, get_option_string,
+    install_intl_class, join_fields, make_bound_function, options_object, proto_for_call,
+    requested_locale, split_fields, to_text,
 };
-use super::split_state;
 use crate::builtins::string::extra::collator::{TieBreak, compare_strings_shared};
 use crate::builtins::{R, arg, with_roots};
 use crate::value::Value;
@@ -45,13 +45,9 @@ fn collator_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
         let options = options_object(vm, arg(args, 1))?;
         let usage = get_option_enum(vm, host, options, "usage", &["sort", "search"])?
             .unwrap_or_else(|| "sort".to_owned());
-        let _matcher =
-            get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
-        let requested = locales
-            .first()
-            .cloned()
-            .unwrap_or_else(|| DEFAULT_LOCALE.to_owned());
-        let parsed = canonicalize_tag(&requested).unwrap_or_default();
+        locale_matcher(vm, host, options)?;
+        let requested = requested_locale(&locales);
+        let parsed = super::super::canonicalize_tag(&requested).unwrap_or_default();
         let language = parsed.language.clone();
         let supported = collator_collations(&requested);
         let ext_co = parsed.keyword("co").filter(|value| {
@@ -81,18 +77,17 @@ fn collator_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
             _ => "default".to_owned(),
         };
         let numeric = numeric_option.or_else(|| parsed.keyword("kn").map(|value| value != "false"));
-        let case_first = case_first_option.clone().or_else(|| {
-            parsed.keyword("kf").map(|value| {
-                if value == "true" {
-                    String::new()
-                } else {
-                    value
-                }
-            })
+        let ext_kf = parsed.keyword("kf").map(|value| {
+            if value == "true" {
+                String::new()
+            } else {
+                value
+            }
         });
+        let case_first = case_first_option.clone().or(ext_kf.clone());
         let mut resolved = super::super::resolved_locale_id(&parsed);
         if parsed.keyword("co").is_some() {
-            if collation == ext_co.clone().unwrap_or_default() && ext_co.is_some() {
+            if ext_co.as_deref() == Some(collation.as_str()) {
                 resolved.set_keyword("co", collation.clone());
             } else {
                 resolved.remove_keyword("co");
@@ -100,14 +95,7 @@ fn collator_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
         }
         if parsed.keyword("kn").is_some() {
             match &numeric {
-                Some(value) => resolved.set_keyword(
-                    "kn",
-                    if *value {
-                        "true".to_owned()
-                    } else {
-                        "false".to_owned()
-                    },
-                ),
+                Some(value) => resolved.set_keyword("kn", value.to_string()),
                 None => resolved.remove_keyword("kn"),
             }
             if numeric_option.is_some() && numeric != parsed.keyword("kn").map(|v| v != "false") {
@@ -115,15 +103,8 @@ fn collator_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
             }
         }
         if parsed.keyword("kf").is_some() {
-            let ext_value = parsed.keyword("kf").map(|value| {
-                if value == "true" {
-                    String::new()
-                } else {
-                    value
-                }
-            });
             if let Some(opt) = &case_first_option
-                && ext_value.as_deref() != Some(opt.as_str())
+                && ext_kf.as_deref() != Some(opt.as_str())
             {
                 resolved.remove_keyword("kf");
             }
@@ -139,14 +120,16 @@ fn collator_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
             usage,
             numeric.map(|v| v.to_string()).unwrap_or_default(),
             language,
-            case_first.unwrap_or_default(),
+            case_first
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "false".to_owned()),
         ]);
         alloc_intl_instance(vm, proto, BRAND_COLLATOR, &state)
     })
 }
 fn collator_compare_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let (_, state) = brand_state(vm, host, this, BRAND_COLLATOR)?;
-    let config = split_state(&state);
+    let config = split_fields(&state);
     let a = to_text(vm, host, arg(args, 0))?;
     let b = to_text(vm, host, arg(args, 1))?;
     Ok(Value::from_i32(compare_strings(&a, &b, &config)))
@@ -155,25 +138,20 @@ fn collator_compare_getter(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Va
     let (id, _) = brand_state(vm, host, this, BRAND_COLLATOR)?;
     make_bound_function(vm, id, collator_compare_call, 2)
 }
+#[rustfmt::skip]
+const RESOLVED_FIELDS: &[Field] = &[
+    Field::Text("locale", 0, ""), Field::Text("usage", 4, "sort"),
+    Field::Text("sensitivity", 1, "variant"), Field::Flag("ignorePunctuation", 2),
+    Field::Text("collation", 3, "default"), Field::Flag("numeric", 5),
+    Field::Text("caseFirst", 7, "false"),
+];
 #[optimize(size)]
 fn collator_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let (_, state) = brand_state(vm, host, this, BRAND_COLLATOR)?;
-    let config = split_state(&state);
+    let config = split_fields(&state);
     with_roots(vm, |vm| {
         let out = ResolvedOptions::new(vm);
-        out.text_or(vm, "locale", &config, 0, "")?;
-        out.text_or(vm, "usage", &config, 4, "sort")?;
-        out.text_or(vm, "sensitivity", &config, 1, "variant")?;
-        out.boolean(vm, "ignorePunctuation", field(&config, 2, "") == "true")?;
-        out.text_or(vm, "collation", &config, 3, "default")?;
-        out.boolean(vm, "numeric", field(&config, 5, "") == "true")?;
-        let case_first = field(&config, 7, "");
-        let case_first = if case_first.is_empty() {
-            "false"
-        } else {
-            case_first
-        };
-        out.text(vm, "caseFirst", case_first)?;
+        out.fields(vm, &config, RESOLVED_FIELDS)?;
         Ok(out.finish())
     })
 }

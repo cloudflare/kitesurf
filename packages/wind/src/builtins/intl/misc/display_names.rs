@@ -4,13 +4,13 @@
 
 //! `Intl.DisplayNames` name resolution and resolved options.
 
-use super::super::formatter::fields;
+use super::super::formatter::{choice, fields, locale_matcher};
 use super::super::{
-    BRAND_DISPLAY_NAMES, CALENDARS, CURRENCIES, DEFAULT_LOCALE, Host, ResolvedOptions, add_method,
+    BRAND_DISPLAY_NAMES, CALENDARS, CURRENCIES, Field, Host, ResolvedOptions, add_method,
     canonicalize_locale_list, canonicalize_tag, finish_instance, get_option_enum,
-    install_intl_class, join_fields, options_object_strict, receiver_for_call, tables,
+    install_intl_class, join_fields, options_object_strict, receiver_for_call, requested_parts,
+    tables, valid_type_value,
 };
-use super::valid_numbering;
 use crate::builtins::{R, arg, err, sval, to_text, with_roots};
 use crate::error::ErrorKind;
 use crate::value::Value;
@@ -21,51 +21,74 @@ fn display_names_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) 
     let receiver = receiver_for_call(vm, host, this, display_names_ctor, "DisplayNames", false)?;
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let options = options_object_strict(vm, arg(args, 1))?;
-    let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
+    locale_matcher(vm, host, options)?;
     let style = get_option_enum(vm, host, options, "style", &["narrow", "short", "long"])?
         .unwrap_or_else(|| "long".to_owned());
-    let kind = get_option_enum(
-        vm,
-        host,
-        options,
-        "type",
-        &[
-            "language",
-            "region",
-            "script",
-            "currency",
-            "calendar",
-            "dateTimeField",
-        ],
-    )?
-    .ok_or_else(|| err(ErrorKind::TypeError, "type is required"))?;
-    let fallback = get_option_enum(vm, host, options, "fallback", &["code", "none"])?
-        .unwrap_or_else(|| "code".to_owned());
-    let language_display = get_option_enum(
+    let kind = choice(vm, host, options, "type", TYPES)?
+        .ok_or_else(|| err(ErrorKind::TypeError, "type is required"))?;
+    let fallback = choice(vm, host, options, "fallback", &["code", "none"])?.unwrap_or("code");
+    let language_display = choice(
         vm,
         host,
         options,
         "languageDisplay",
         &["dialect", "standard"],
     )?
-    .unwrap_or_else(|| "dialect".to_owned());
-    let requested = locales
-        .first()
-        .cloned()
-        .unwrap_or_else(|| DEFAULT_LOCALE.to_owned());
-    let parsed = canonicalize_tag(&requested).unwrap_or_default();
+    .unwrap_or("dialect");
+    let parsed = requested_parts(&locales);
     let state = join_fields(&[
-        super::super::resolved_locale_id(&parsed).to_string(),
-        style,
-        kind.clone(),
+        super::super::resolved_locale_id(&parsed)
+            .to_string()
+            .as_str(),
+        style.as_str(),
+        kind,
         fallback,
         if kind == "language" {
             language_display
         } else {
-            String::new()
+            ""
         },
     ]);
     finish_instance(vm, receiver, BRAND_DISPLAY_NAMES, &state)
+}
+#[rustfmt::skip]
+const LANGUAGE_NAMES: &[(&str, &str)] = &[
+    ("en", "English"), ("de", "German"), ("fr", "French"), ("es", "Spanish"), ("ja", "Japanese"),
+    ("zh", "Chinese"),
+];
+#[rustfmt::skip]
+const REGION_NAMES: &[(&str, &str)] = &[
+    ("US", "United States"), ("GB", "United Kingdom"), ("DE", "Germany"), ("FR", "France"),
+    ("JP", "Japan"), ("CN", "China"), ("IN", "India"),
+];
+#[rustfmt::skip]
+const SCRIPT_NAMES: &[(&str, &str)] = &[
+    ("Latn", "Latin"), ("Cyrl", "Cyrillic"), ("Grek", "Greek"), ("Arab", "Arabic"),
+    ("Hans", "Simplified"), ("Hant", "Traditional"),
+];
+#[rustfmt::skip]
+const CURRENCY_NAMES: &[(&str, &str)] = &[
+    ("USD", "US dollars"), ("EUR", "euros"), ("GBP", "British pounds"), ("JPY", "Japanese yen"),
+    ("CNY", "Chinese yuan"), ("INR", "Indian rupees"), ("KRW", "South Korean won"),
+];
+#[rustfmt::skip]
+const DATE_TIME_FIELDS: &[&str] = &[
+    "era", "year", "quarter", "month", "weekOfYear", "weekday", "day", "dayPeriod", "hour",
+    "minute", "second", "timeZoneName",
+];
+
+fn name_of(table: &[(&'static str, &'static str)], code: &str) -> Option<&'static str> {
+    table
+        .iter()
+        .find(|(key, _)| *key == code)
+        .map(|(_, name)| *name)
+}
+fn display_or_code(name: Option<&'static str>, fallback_none: bool, code: &str) -> Option<String> {
+    match name {
+        Some(name) => Some(name.to_owned()),
+        None if fallback_none => None,
+        None => Some(code.to_owned()),
+    }
 }
 #[optimize(size)]
 fn display_names_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
@@ -85,20 +108,8 @@ fn display_names_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) ->
             {
                 return Err(err(ErrorKind::RangeError, "invalid language code"));
             }
-            let name = match canonical.to_string().as_str() {
-                "en" => Some("English"),
-                "de" => Some("German"),
-                "fr" => Some("French"),
-                "es" => Some("Spanish"),
-                "ja" => Some("Japanese"),
-                "zh" => Some("Chinese"),
-                _ => None,
-            };
-            match name {
-                Some(name) => Some(name.to_owned()),
-                None if fallback_none => None,
-                None => Some(canonical.to_string()),
-            }
+            let name = name_of(LANGUAGE_NAMES, canonical.to_string().as_str());
+            display_or_code(name, fallback_none, &canonical.to_string())
         }
         "region" => {
             let valid = (code.len() == 2 && code.bytes().all(|b| b.is_ascii_alphabetic()))
@@ -107,21 +118,8 @@ fn display_names_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) ->
                 return Err(err(ErrorKind::RangeError, "invalid region code"));
             }
             let upper = code.to_ascii_uppercase();
-            let name = match upper.as_str() {
-                "US" => Some("United States"),
-                "GB" => Some("United Kingdom"),
-                "DE" => Some("Germany"),
-                "FR" => Some("France"),
-                "JP" => Some("Japan"),
-                "CN" => Some("China"),
-                "IN" => Some("India"),
-                _ => None,
-            };
-            match name {
-                Some(name) => Some(name.to_owned()),
-                None if fallback_none => None,
-                None => Some(upper),
-            }
+            let name = name_of(REGION_NAMES, &upper);
+            display_or_code(name, fallback_none, &upper)
         }
         "script" => {
             if code.len() != 4 || !code.bytes().all(|b| b.is_ascii_alphabetic()) {
@@ -132,20 +130,8 @@ fn display_names_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) ->
                 code[..1].to_ascii_uppercase(),
                 code[1..].to_ascii_lowercase()
             );
-            let name = match title.as_str() {
-                "Latn" => Some("Latin"),
-                "Cyrl" => Some("Cyrillic"),
-                "Grek" => Some("Greek"),
-                "Arab" => Some("Arabic"),
-                "Hans" => Some("Simplified"),
-                "Hant" => Some("Traditional"),
-                _ => None,
-            };
-            match name {
-                Some(name) => Some(name.to_owned()),
-                None if fallback_none => None,
-                None => Some(title),
-            }
+            let name = name_of(SCRIPT_NAMES, &title);
+            display_or_code(name, fallback_none, &title)
         }
         "currency" => {
             if code.len() != 3 || !code.bytes().all(|b| b.is_ascii_alphabetic()) {
@@ -153,15 +139,8 @@ fn display_names_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) ->
             }
             let upper = code.to_ascii_uppercase();
             if tables::lists(CURRENCIES, &upper) {
-                let name = match upper.as_str() {
-                    "USD" => "US dollars",
-                    "EUR" => "euros",
-                    "GBP" => "British pounds",
-                    "JPY" => "Japanese yen",
-                    "CNY" => "Chinese yuan",
-                    "INR" => "Indian rupees",
-                    "KRW" => "South Korean won",
-                    _ => return Ok(sval(vm, &upper)),
+                let Some(name) = name_of(CURRENCY_NAMES, &upper) else {
+                    return Ok(sval(vm, &upper));
                 };
                 Some(name.to_owned())
             } else if fallback_none {
@@ -171,7 +150,7 @@ fn display_names_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) ->
             }
         }
         "calendar" => {
-            if !valid_numbering(&code) {
+            if !valid_type_value(&code) {
                 return Err(err(ErrorKind::RangeError, "invalid calendar code"));
             }
             let lower = code.to_ascii_lowercase();
@@ -182,21 +161,7 @@ fn display_names_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) ->
             }
         }
         _ => {
-            let valid = [
-                "era",
-                "year",
-                "quarter",
-                "month",
-                "weekOfYear",
-                "weekday",
-                "day",
-                "dayPeriod",
-                "hour",
-                "minute",
-                "second",
-                "timeZoneName",
-            ];
-            if !valid.contains(&code.as_str()) {
+            if !DATE_TIME_FIELDS.contains(&code.as_str()) {
                 return Err(err(ErrorKind::RangeError, "invalid dateTimeField code"));
             }
             Some(code)
@@ -204,15 +169,21 @@ fn display_names_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) ->
     };
     Ok(result.map_or(Value::UNDEFINED, |text| sval(vm, &text)))
 }
+#[rustfmt::skip]
+const RESOLVED_FIELDS: &[Field] = &[
+    Field::Text("locale", 0, "en"), Field::Text("style", 1, "long"),
+    Field::Text("type", 2, "language"), Field::Text("fallback", 3, "code"),
+];
+#[rustfmt::skip]
+const TYPES: &[&str] = &[
+    "language", "region", "script", "currency", "calendar", "dateTimeField",
+];
 #[optimize(size)]
 fn display_names_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let fields = fields(vm, host, this, BRAND_DISPLAY_NAMES)?;
     with_roots(vm, |vm| {
         let out = ResolvedOptions::new(vm);
-        out.text_or(vm, "locale", &fields, 0, "en")?;
-        out.text_or(vm, "style", &fields, 1, "long")?;
-        out.text_or(vm, "type", &fields, 2, "language")?;
-        out.text_or(vm, "fallback", &fields, 3, "code")?;
+        out.fields(vm, &fields, RESOLVED_FIELDS)?;
         if let Some(display) = fields.get(4)
             && !display.is_empty()
         {

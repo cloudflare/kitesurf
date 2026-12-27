@@ -4,12 +4,11 @@
 
 //! `Intl.ListFormat` formatting, parts, and resolved options.
 
-use super::super::formatter::{choice, fields};
+use super::super::formatter::{choice, fields, locale_matcher};
 use super::super::parts::Parts;
 use super::super::{
-    BRAND_LIST_FORMAT, DEFAULT_LOCALE, Host, ResolvedOptions, add_method, canonicalize_locale_list,
-    canonicalize_tag, finish_instance, install_intl_class, options_object_strict,
-    receiver_for_call,
+    BRAND_LIST_FORMAT, Field, Host, ResolvedOptions, add_method, canonicalize_locale_list,
+    finish_instance, install_intl_class, options_object_strict, receiver_for_call, requested_parts,
 };
 use crate::atom::Atom;
 use crate::builtins::collections::array_fast_path_ok;
@@ -25,12 +24,11 @@ fn list_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) ->
     let receiver = receiver_for_call(vm, host, this, list_format_ctor, "ListFormat", false)?;
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let options = options_object_strict(vm, arg(args, 1))?;
-    let _matcher = choice(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
+    locale_matcher(vm, host, options)?;
     let kinds = &["conjunction", "disjunction", "unit"];
     let kind = choice(vm, host, options, "type", kinds)?;
     let style = choice(vm, host, options, "style", &["long", "short", "narrow"])?;
-    let requested = locales.first().map_or(DEFAULT_LOCALE, String::as_str);
-    let parsed = canonicalize_tag(requested).unwrap_or_default();
+    let parsed = requested_parts(&locales);
     let state = [
         super::super::resolved_locale_id(&parsed)
             .to_string()
@@ -190,14 +188,17 @@ fn list_format_call(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) ->
 fn list_format_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     formatted_list(vm, host, this, args)?.to_array(vm)
 }
+#[rustfmt::skip]
+const RESOLVED_FIELDS: &[Field] = &[
+    Field::Text("locale", 0, "en"), Field::Text("type", 1, "conjunction"),
+    Field::Text("style", 2, "long"),
+];
 #[optimize(size)]
 fn list_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let fields = fields(vm, host, this, BRAND_LIST_FORMAT)?;
     with_roots(vm, |vm| {
         let out = ResolvedOptions::new(vm);
-        out.text_or(vm, "locale", &fields, 0, "en")?;
-        out.text_or(vm, "type", &fields, 1, "conjunction")?;
-        out.text_or(vm, "style", &fields, 2, "long")?;
+        out.fields(vm, &fields, RESOLVED_FIELDS)?;
         Ok(out.finish())
     })
 }

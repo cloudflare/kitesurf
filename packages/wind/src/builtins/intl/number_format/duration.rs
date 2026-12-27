@@ -4,17 +4,16 @@
 
 //! `Intl.DurationFormat` constructor, formatting, and resolved options.
 
-use super::super::formatter::{fields, word};
+use super::super::formatter::{self, fields, word};
 use super::super::misc::{DURATION_UNITS, duration_fractional_text, duration_values, list_parts};
 use super::super::parts::{Parts, TaggedParts};
 use super::super::{
-    BRAND_DURATION_FORMAT, DEFAULT_LOCALE, Host, ResolvedOptions, add_method,
-    canonicalize_locale_list, canonicalize_tag, finish_instance, get_option_enum,
-    get_option_number, get_option_string, install_intl_class, join_fields, options_object_strict,
-    receiver_for_call, resolved_locale_id,
+    BRAND_DURATION_FORMAT, Host, ResolvedOptions, add_method, canonicalize_locale_list,
+    finish_instance, get_option_enum, get_option_number, install_intl_class, join_fields,
+    numbering_system_name, options_object_strict, receiver_for_call, requested_parts,
+    resolved_numbering_locale, type_value_option,
 };
 use super::format::{ParsedValue, UnitFormatSpec, format_parts_for};
-use super::{is_supported_numbering_system, valid_type_value};
 use crate::builtins::{R, arg, err, with_roots};
 use crate::error::ErrorKind;
 use crate::value::Value;
@@ -40,28 +39,10 @@ fn duration_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]
     )?;
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let options = options_object_strict(vm, arg(args, 1))?;
-    let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
-    let numbering_option = get_option_string(vm, host, options, "numberingSystem")?;
-    let requested = locales
-        .first()
-        .cloned()
-        .unwrap_or_else(|| DEFAULT_LOCALE.to_owned());
-    let parsed = canonicalize_tag(&requested).unwrap_or_default();
-    let mut numbering_system = "latn".to_owned();
-    if let Some(nu) = parsed.keyword("nu")
-        && is_supported_numbering_system(&nu)
-    {
-        numbering_system = nu;
-    }
-    if let Some(nu) = numbering_option {
-        let lower = nu.to_ascii_lowercase();
-        if !valid_type_value(&lower) {
-            return Err(err(ErrorKind::RangeError, "invalid numberingSystem"));
-        }
-        if is_supported_numbering_system(&lower) {
-            numbering_system = lower;
-        }
-    }
+    formatter::locale_matcher(vm, host, options)?;
+    let numbering_option = type_value_option(vm, host, options, "numberingSystem")?;
+    let parsed = requested_parts(&locales);
+    let (numbering_system, _) = numbering_system_name(parsed.keyword("nu"), numbering_option);
     let style = get_option_enum(
         vm,
         host,
@@ -144,16 +125,9 @@ fn duration_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]
     }
     let fractional = get_option_number(vm, host, options, "fractionalDigits", 0.0, 9.0)?
         .map(|value| value as u32);
-    let mut resolved = resolved_locale_id(&parsed);
-    resolved.keywords.retain(|(key, _)| key == "nu");
-    if resolved
-        .keyword("nu")
-        .is_some_and(|nu| !is_supported_numbering_system(&nu) || nu != numbering_system)
-    {
-        resolved.remove_keyword("nu");
-    }
+    let locale = resolved_numbering_locale(&parsed, &numbering_system);
     let mut fields = vec![
-        resolved.to_string(),
+        locale,
         numbering_system,
         style,
         fractional.map(|v| v.to_string()).unwrap_or_default(),

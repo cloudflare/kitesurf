@@ -272,7 +272,7 @@ pub(super) fn supported_locales_of(
 ) -> R<Value> {
     let requested = canonicalize_locale_list(vm, host, arg(args, 0))?;
     let options = options_object(vm, arg(args, 1))?;
-    let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
+    formatter::locale_matcher(vm, host, options)?;
     let supported: Vec<String> = requested
         .into_iter()
         .filter(|tag| tag.split('-').next() != Some("zxx"))
@@ -291,6 +291,12 @@ pub(super) fn supported_locales_of(
 /// Returns a field of a formatter state, or the default when it is missing.
 pub(super) fn field<'a>(fields: &'a [String], index: usize, default: &'a str) -> &'a str {
     fields.get(index).map(String::as_str).unwrap_or(default)
+}
+
+/// One member of the object that `resolvedOptions` returns, in property insertion order.
+pub(super) enum Field {
+    Text(&'static str, usize, &'static str),
+    Flag(&'static str, usize),
 }
 
 /// Builds the object that `resolvedOptions` returns, in property insertion order.
@@ -326,6 +332,20 @@ impl ResolvedOptions {
         default: &str,
     ) -> R<()> {
         self.text(vm, name, field(fields, index, default))
+    }
+    /// Writes the state fields a table lists, in its order.
+    pub(super) fn fields(&self, vm: &mut Vm, state: &[String], spec: &[Field]) -> R<()> {
+        for item in spec {
+            match item {
+                Field::Text(name, index, default) => {
+                    self.text(vm, *name, field(state, *index, *default))?;
+                }
+                Field::Flag(name, index) => {
+                    self.boolean(vm, *name, field(state, *index, "") == "true")?;
+                }
+            }
+        }
+        Ok(())
     }
     pub(super) fn value(&self, vm: &mut Vm, name: &str, value: Value) -> R<()> {
         set_data_prop(vm, self.object, name, value)
@@ -384,8 +404,90 @@ impl ResolvedOptions {
     let number = to_num(vm, host, value)?;
     if number.is_nan() || number <= 0.0 { Ok(0) } else if number.is_infinite() || number >= f64::from(u32::MAX) { Ok(u32::MAX) } else { Ok(number.trunc() as u32) }
 }
-#[rustfmt::skip] pub(super) fn join_fields(fields: &[String]) -> String { fields.join("\u{1f}") }
+pub(super) fn join_fields<T: AsRef<str>>(fields: &[T]) -> String {
+    let texts: Vec<&str> = fields.iter().map(AsRef::as_ref).collect();
+    texts.join("\u{1f}")
+}
 #[rustfmt::skip] pub(super) fn split_fields(text: &str) -> Vec<String> { if text.is_empty() { Vec::new() } else { text.split('\u{1f}').map(str::to_owned).collect() } }
+
+/// Whether `value` is a Unicode type value such as `gregory` or `latn`.
+pub(super) fn valid_type_value(value: &str) -> bool {
+    !value.is_empty()
+        && value.split('-').all(|part| {
+            (3..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+}
+
+/// Reads a type-value option such as `calendar`, lowercased and checked.
+pub(super) fn type_value_option(
+    vm: &mut Vm,
+    host: Host<'_>,
+    options: Option<Value>,
+    name: &str,
+) -> R<Option<String>> {
+    let Some(value) = get_option_string(vm, host, options, name)? else {
+        return Ok(None);
+    };
+    let lower = value.to_ascii_lowercase();
+    if !valid_type_value(&lower) {
+        return Err(err(ErrorKind::RangeError, &format!("invalid {name}")));
+    }
+    Ok(Some(lower))
+}
+
+/// The locale a constructor starts from: the first requested one, or the default.
+pub(super) fn requested_locale(locales: &[String]) -> String {
+    locales
+        .first()
+        .cloned()
+        .unwrap_or_else(|| DEFAULT_LOCALE.to_owned())
+}
+
+/// The canonical parts of `requested_locale`.
+pub(super) fn requested_parts(locales: &[String]) -> Rc<LocaleId> {
+    canonicalize_tag(&requested_locale(locales)).unwrap_or_default()
+}
+
+/// The numbering system of a locale keyword and an option, and whether the keyword is kept.
+pub(super) fn numbering_system_name(
+    locale_nu: Option<String>,
+    option: Option<String>,
+) -> (String, bool) {
+    if let Some(option) = option
+        && tables::lists(NUMBERING_SYSTEMS, &option)
+    {
+        let keep = locale_nu.as_deref() == Some(option.as_str());
+        return (option, keep);
+    }
+    if let Some(ext) = locale_nu
+        && tables::lists(NUMBERING_SYSTEMS, &ext)
+    {
+        return (ext, true);
+    }
+    ("latn".to_owned(), false)
+}
+
+/// The resolved locale with the `nu` keyword that does not match the chosen system removed.
+pub(super) fn resolved_locale_with_numbering(parsed: &LocaleId, numbering_system: &str) -> String {
+    let mut locale = resolved_locale_id(parsed);
+    if parsed.keyword("nu").is_some() && parsed.keyword("nu").as_deref() != Some(numbering_system) {
+        locale.remove_keyword("nu");
+    }
+    locale.to_string()
+}
+
+/// The resolved locale with only the `nu` keyword that the chosen system keeps.
+pub(super) fn resolved_numbering_locale(parsed: &LocaleId, numbering_system: &str) -> String {
+    let mut locale = resolved_locale_id(parsed);
+    locale.keywords.retain(|(key, _)| key == "nu");
+    if locale
+        .keyword("nu")
+        .is_some_and(|nu| !tables::lists(NUMBERING_SYSTEMS, &nu) || nu != numbering_system)
+    {
+        locale.remove_keyword("nu");
+    }
+    locale.to_string()
+}
 
 // Locale identifiers and BCP-47 canonicalization.
 
