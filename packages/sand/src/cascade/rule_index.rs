@@ -255,12 +255,51 @@ pub struct RuleMeta {
     pub source_order: u32,
     pub decl_start: u32,
     pub decl_len: u32,
-    pub raw_decl: Option<(u16, u32, u32)>,
-    pub scope_id: Option<u32>,
-    pub bloom_safe: bool,
-    pub has_content_decl: bool,
-    pub container_query: Option<CompiledContainerQuery>,
-    pub is_trivial_single: bool,
+    pub raw_decl_start: u32,
+    pub raw_decl_len: u32,
+    pub raw_decl_sheet: u16,
+    pub scope_id: u32,
+    pub container_query_id: u32,
+    pub flags: u8,
+}
+
+const _: () = assert!(std::mem::size_of::<RuleMeta>() <= 36);
+
+impl RuleMeta {
+    /// Sentinel for an absent `scope_id` or `container_query_id`.
+    pub const NONE: u32 = u32::MAX;
+    const BLOOM_SAFE: u8 = 1 << 0;
+    const HAS_CONTENT_DECL: u8 = 1 << 1;
+    const IS_TRIVIAL_SINGLE: u8 = 1 << 2;
+
+    /// Lazily compiled declaration span as `(sheet, start, end)`.
+    pub(crate) fn raw_decl(&self) -> Option<(u16, u32, u32)> {
+        if self.raw_decl_len == 0 {
+            return None;
+        }
+        let end = self.raw_decl_start.checked_add(self.raw_decl_len)?;
+        Some((self.raw_decl_sheet, self.raw_decl_start, end))
+    }
+
+    pub(crate) fn scope_id(&self) -> Option<u32> {
+        (self.scope_id != Self::NONE).then_some(self.scope_id)
+    }
+
+    pub(crate) fn container_query_id(&self) -> Option<u32> {
+        (self.container_query_id != Self::NONE).then_some(self.container_query_id)
+    }
+
+    pub fn bloom_safe(&self) -> bool {
+        self.flags & Self::BLOOM_SAFE != 0
+    }
+
+    pub fn has_content_decl(&self) -> bool {
+        self.flags & Self::HAS_CONTENT_DECL != 0
+    }
+
+    pub fn is_trivial_single(&self) -> bool {
+        self.flags & Self::IS_TRIVIAL_SINGLE != 0
+    }
 }
 
 /// Compact per-rule presence data tested before touching the larger rule record.
@@ -279,9 +318,22 @@ impl IndexedRule {
         range: (u32, u32),
         has_content: bool,
         raw: Option<(u16, u32, u32)>,
+        container_query_id: u32,
     ) -> (Self, RuleMeta) {
-        let bloom_safe = !selector.flags.has_attrs && ctx.scope_id.is_none();
-        let is_trivial_single = selector_is_trivial_single(&selector, ctx);
+        let mut flags = 0u8;
+        if !selector.flags.has_attrs && ctx.scope_id.is_none() {
+            flags |= RuleMeta::BLOOM_SAFE;
+        }
+        if selector_is_trivial_single(&selector, ctx) {
+            flags |= RuleMeta::IS_TRIVIAL_SINGLE;
+        }
+        if has_content {
+            flags |= RuleMeta::HAS_CONTENT_DECL;
+        }
+        let (raw_decl_start, raw_decl_len, raw_decl_sheet) = match raw {
+            Some((sheet, start, end)) => (start, end.saturating_sub(start), sheet),
+            None => (0, 0, 0),
+        };
         let requires_state = rightmost_compound_state(&selector.ops);
         let rule = Self {
             selector,
@@ -293,15 +345,12 @@ impl IndexedRule {
             source_order: order,
             decl_start: range.0,
             decl_len: range.1,
-            raw_decl: raw,
-            scope_id: ctx.scope_id,
-            bloom_safe,
-            has_content_decl: has_content,
-            container_query: ctx
-                .container_query
-                .as_ref()
-                .map(|query| query.compiled.clone()),
-            is_trivial_single,
+            raw_decl_start,
+            raw_decl_len,
+            raw_decl_sheet,
+            scope_id: ctx.scope_id.unwrap_or(RuleMeta::NONE),
+            container_query_id,
+            flags,
         };
         (rule, meta)
     }
@@ -316,16 +365,16 @@ impl RuleFilter {
     fn from_parts(rule: &IndexedRule, meta: &RuleMeta) -> Self {
         let ancestor_mask = rule.selector.ancestor_hash_mask;
         let mut flags = 0u8;
-        if meta.is_trivial_single {
+        if meta.is_trivial_single() {
             flags |= Self::TRIVIAL;
         }
-        if meta.container_query.is_some() {
+        if meta.container_query_id().is_some() {
             flags |= Self::CONTAINER;
         }
         if ancestor_mask != [0, 0] {
             flags |= Self::ANCESTOR;
         }
-        if meta.scope_id.is_some() {
+        if meta.scope_id().is_some() {
             flags |= Self::SCOPED;
         }
         Self {
@@ -558,6 +607,16 @@ impl RuleBuckets {
             && self.root_rules.is_empty()
     }
 
+    /// Releases spare capacity once the buckets are packed.
+    pub fn shrink_to_fit(&mut self) {
+        self.universal.shrink_to_fit();
+        self.universal_unconditional.shrink_to_fit();
+        self.universal_anc.shrink_to_fit();
+        self.by_attr.shrink_to_fit();
+        self.root_rules.shrink_to_fit();
+        self.bucket_rules.shrink_to_fit();
+    }
+
     fn rules_for<'a>(&'a self, atoms: &AtomTable, ranges: &BucketRanges, key: &str) -> &'a [u32] {
         ranges.lookup(atoms, key, &self.bucket_rules)
     }
@@ -638,6 +697,8 @@ pub struct RuleIndex {
     pub pseudo_buckets: [RuleBuckets; 3],
     pub lazy_decl_arena: String,
     pub scopes: Vec<ScopeDef>,
+    /// Side table of `@container` conditions referenced by `RuleMeta::container_query_id`.
+    pub(crate) container_queries: Vec<CompiledContainerQuery>,
     pub has_structural_rules: bool,
     pub has_attr_rules: bool,
     feature_set: OnceCell<RuleFeatureSet>,
@@ -685,6 +746,27 @@ pub struct RuleIndex {
 }
 
 impl RuleIndex {
+    /// Releases spare capacity once the index is built; Worker RAM is tight.
+    fn shrink_to_fit(&mut self) {
+        self.rules.shrink_to_fit();
+        self.rule_meta.shrink_to_fit();
+        self.rule_filters.shrink_to_fit();
+        self.decls.shrink_to_fit();
+        self.decl_arena.shrink_to_fit();
+        self.lazy_decl_arena.shrink_to_fit();
+        self.custom_names.shrink_to_fit();
+        self.scopes.shrink_to_fit();
+        self.container_queries.shrink_to_fit();
+        self.attr_predicates.shrink_to_fit();
+        self.referenced_attrs.shrink_to_fit();
+        self.referenced_ids.shrink_to_fit();
+        self.attr_tests.shrink_to_fit();
+        self.normal.shrink_to_fit();
+        for bucket in &mut self.pseudo_buckets {
+            bucket.shrink_to_fit();
+        }
+    }
+
     pub fn rules_for_id(&self, id: &str) -> &[u32] {
         self.normal.rules_for_id(&self.atoms, id)
     }
@@ -903,8 +985,8 @@ impl RuleIndex {
         let mut tokens = self.decl_tokens.borrow_mut();
         parse_declarations_fast(slice, limits, &mut tokens, scratch, out, custom);
         tokens.clear();
-        if tokens.capacity() > MAX_LAZY_TOKENS {
-            tokens.shrink_to(MAX_LAZY_TOKENS);
+        if tokens.capacity() > MAX_RETAINED_TOKENS {
+            tokens.shrink_to(SHRUNK_RETAINED_TOKENS);
         }
     }
 }
@@ -981,8 +1063,9 @@ fn collect_nested_broad_features(set: &mut RuleFeatureSet, ops: &[SelectorOp]) {
 }
 
 const IMPORTANT: &str = "important";
-/// Token scratch retained by a rule index between lazy declaration compiles.
-const MAX_LAZY_TOKENS: usize = 4096;
+/// Token scratch kept between compiles; one giant rule must not pin a big buffer.
+const MAX_RETAINED_TOKENS: usize = 512;
+const SHRUNK_RETAINED_TOKENS: usize = 256;
 // Declaration byte classes: 0 ordinary, 1 slow-parser fallback, 2 ';', 3 ':'.
 #[rustfmt::skip]
 const DECL_FALLBACK_BYTES: [u8; 256] = {
@@ -2031,8 +2114,8 @@ impl Builder<'_> {
             let out = &mut self.index.decls;
             parse_declarations_fast(decl_text, limits, tokens, scratch, out, &mut custom);
             tokens.clear();
-            if tokens.capacity() > MAX_LAZY_TOKENS {
-                tokens.shrink_to(MAX_LAZY_TOKENS);
+            if tokens.capacity() > MAX_RETAINED_TOKENS {
+                tokens.shrink_to(SHRUNK_RETAINED_TOKENS);
             }
         }
         let added = (self.index.decls.len() as u32).saturating_sub(start);
@@ -2248,6 +2331,21 @@ impl Builder<'_> {
         matcher
     }
 
+    /// Interns the context's `@container` condition once per rule block.
+    fn intern_container_query(&mut self, ctx: &RuleCtx<'_>) -> u32 {
+        let Some(query) = ctx.container_query.as_ref() else {
+            return RuleMeta::NONE;
+        };
+        let Ok(id) = u32::try_from(self.index.container_queries.len()) else {
+            return RuleMeta::NONE;
+        };
+        if id == RuleMeta::NONE {
+            return RuleMeta::NONE;
+        }
+        self.index.container_queries.push(query.compiled.clone());
+        id
+    }
+
     fn push_rules(
         &mut self,
         ctx: &RuleCtx<'_>,
@@ -2258,6 +2356,7 @@ impl Builder<'_> {
         if self.selector_scratch.is_empty() {
             return;
         }
+        let container_query_id = self.intern_container_query(ctx);
         let mut list = std::mem::take(&mut self.selector_scratch);
         self.index.rules.reserve(list.len());
         self.index.rule_meta.reserve(list.len());
@@ -2265,7 +2364,15 @@ impl Builder<'_> {
         let order = self.source_order;
         self.source_order = self.source_order.wrapping_add(1);
         for selector in list.drain(..) {
-            let (rule, meta) = IndexedRule::new(selector, ctx, order, range, content, raw);
+            let (rule, meta) = IndexedRule::new(
+                selector,
+                ctx,
+                order,
+                range,
+                content,
+                raw,
+                container_query_id,
+            );
             let idx = self.index.rules.len() as u32;
             self.index.rules.push(rule);
             self.index.rule_meta.push(meta);
@@ -2290,8 +2397,8 @@ impl Builder<'_> {
         let has_attrs = rule.selector.flags.has_attrs;
         self.index.has_structural_rules |=
             rule.selector.flags.uses_structural || rule.selector.flags.uses_has;
-        self.index.has_scope_rules |= meta.scope_id.is_some();
-        self.index.has_container_rules |= meta.container_query.is_some();
+        self.index.has_scope_rules |= meta.scope_id().is_some();
+        self.index.has_container_rules |= meta.container_query_id().is_some();
         self.record_referenced_names(&rule.selector);
         self.classify_structural(&rule.selector);
         self.record_ancestor_keys(&rule.selector.ops, false);
@@ -2349,7 +2456,7 @@ impl Builder<'_> {
         root_only: bool,
     ) {
         if let Some(slot) = pseudo_slot {
-            if meta.has_content_decl {
+            if meta.has_content_decl() {
                 if let Some(flag) = self.index.pseudo_has_content.get_mut(slot) {
                     *flag = true;
                 }
@@ -2806,12 +2913,14 @@ impl Builder<'_> {
         }
         let atoms = &index.atoms;
         normal_buckets.finish_into(atoms, &mut index.normal);
+        drop(normal_buckets);
         for (builder, out) in pseudo_buckets
             .iter_mut()
             .zip(index.pseudo_buckets.iter_mut())
         {
             builder.finish_into(atoms, out);
         }
+        drop(pseudo_buckets);
         index.has_pseudo_rules = index.pseudo_buckets.iter().any(|bucket| !bucket.is_empty());
         index.has_unscoped_structural = index.has_unscoped_nth_or_sib;
         let mut track_ancestor_filter = !index.ancestor_tags.is_empty()
@@ -2828,7 +2937,7 @@ impl Builder<'_> {
         let mut author_rule_count = 0u16;
         let mut rule_filters = Vec::with_capacity(index.rules.len());
         for (rule, meta) in index.rules.iter().zip(index.rule_meta.iter()) {
-            has_lazy_rules |= meta.raw_decl.is_some();
+            has_lazy_rules |= meta.raw_decl().is_some();
             if meta.origin == Origin::Author {
                 author_rule_count = author_rule_count.saturating_add(1);
             }
@@ -2845,6 +2954,7 @@ impl Builder<'_> {
         index.feature_set_enabled = presence.is_none();
         index.has_non_inherited_inherit_keyword =
             scan_non_inherited_inherit(index, limits, &mut decl_tokens, &mut scratch_shorthand);
+        index.shrink_to_fit();
     }
 }
 
@@ -2858,7 +2968,7 @@ fn scan_non_inherited_inherit(
         if meta.origin == Origin::UserAgent {
             return false;
         }
-        if let Some((_, start, end)) = meta.raw_decl {
+        if let Some((_, start, end)) = meta.raw_decl() {
             let Some(text) = index.lazy_decl_arena.get(start as usize..end as usize) else {
                 return false;
             };
@@ -3032,8 +3142,8 @@ fn pseudo_slot_for(pseudo: Option<PseudoElement>) -> Option<usize> {
 }
 
 fn is_unconditional_universal(rule: &IndexedRule, meta: &RuleMeta) -> bool {
-    meta.scope_id.is_none()
-        && meta.container_query.is_none()
+    meta.scope_id().is_none()
+        && meta.container_query_id().is_none()
         && rule.requires_state.is_empty()
         && rule.selector.ops.len() == 1
         && matches!(rule.selector.ops.first(), Some(SelectorOp::Universal))
@@ -3671,7 +3781,7 @@ mod tests {
         let raws: Vec<(u16, u32, u32)> = index
             .rule_meta
             .iter()
-            .filter_map(|meta| meta.raw_decl)
+            .filter_map(|meta| meta.raw_decl())
             .collect();
         assert_eq!(raws.len(), 2);
         let first = lazy_decls(&index, raws[0]);

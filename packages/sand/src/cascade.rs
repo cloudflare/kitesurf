@@ -1048,7 +1048,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             .index
             .rule_meta
             .get(rule_idx)
-            .and_then(|meta| meta.raw_decl)
+            .and_then(RuleMeta::raw_decl)
         else {
             return;
         };
@@ -2371,7 +2371,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         meta: &RuleMeta,
         ctx: &MatchContext,
     ) -> Option<u16> {
-        if let Some(sid) = meta.scope_id {
+        if let Some(sid) = meta.scope_id() {
             let stack = self
                 .scope_stacks
                 .get(sid as usize)
@@ -2410,8 +2410,11 @@ impl<'a, D: DomView> Resolver<'a, D> {
     #[cold]
     #[inline(never)]
     fn container_matches(&self, meta: &RuleMeta, parent_style: StyleId, pool: &StylePool) -> bool {
-        let Some(query) = meta.container_query.as_ref() else {
+        let Some(id) = meta.container_query_id() else {
             return true;
+        };
+        let Some(query) = self.index.container_queries.get(id as usize) else {
+            return false;
         };
         let selected = select_container(
             &self.container_stack,
@@ -2519,7 +2522,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             let has_content = index
                 .rule_meta
                 .get(idx as usize)
-                .is_some_and(|meta| meta.has_content_decl);
+                .is_some_and(|meta| meta.has_content_decl());
             (!require_content || has_content) && self.rule_passes_presence(rule, node_state)
         })
     }
@@ -2564,7 +2567,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             if !self.rule_passes_presence(rule, node_state) {
                 continue;
             }
-            if meta.container_query.is_some()
+            if meta.container_query_id().is_some()
                 && !self.container_matches(meta, parent_style, &styles.pool)
             {
                 continue;
@@ -2579,7 +2582,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             index
                 .rule_meta
                 .get(idx as usize)
-                .is_some_and(|meta| meta.has_content_decl)
+                .is_some_and(|meta| meta.has_content_decl())
         });
         if matched.is_empty() || (require_content && !has_content) {
             drop_pseudo_style(styles, node, pseudo, self.is_restyle);
