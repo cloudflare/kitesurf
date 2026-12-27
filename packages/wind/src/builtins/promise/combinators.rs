@@ -3,29 +3,36 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! `all`, `allSettled`, `any`, `race` and the keyed proposals. Cold paths run from a
-//! prelude; the plain-array fast paths of `all` and `race` stay in Rust.
+//! prelude; the plain-array fast paths of `all`, `allSettled` and `race` stay in Rust.
 
+use crate::atom::Atom;
 use crate::builtins::object::define_data;
 use crate::builtins::prelude::{CaptureMode, PreludeExtra, PreludeOutput, PreludeSpec};
 use crate::builtins::reflect::object_own_keys;
-use crate::builtins::{Host, R, arg, err, error, fresh_object, make_array_owned, sval, with_roots};
+use crate::builtins::{
+    Host, MAX_ARRAY_MATERIALIZE_LEN, R, arg, err, error, fresh_object, make_array_owned, sval,
+    with_roots,
+};
 use crate::error::ErrorKind;
 use crate::heap::{
-    ElementsKind, NativeSlots, ObjectKind, PromiseState, Reaction, ReactionTarget, SlabClass,
+    ElementsKind, NativeSlots, ObjHeader, ObjectKind, PromiseState, Reaction, ReactionTarget,
+    SlabClass,
 };
 use crate::shape::PropertyFlags;
 use crate::value::{ElementsId, ObjectId, ShapeId, Value};
-use crate::vm::{NATIVE_WORK_PER_STEP, Vm};
+use crate::vm::{NATIVE_WORK_PER_STEP, Vm, object_with};
 
 use super::{functions, ordinary, protocol, state, statics};
 
 const HIDDEN: PropertyFlags = PropertyFlags::WRITABLE.union(PropertyFlags::CONFIGURABLE);
 const SETTLED_BATCH_INDEX: u32 = u32::MAX;
 
-/// `all` waits for every element; `race` settles on the first outcome.
+/// `all` and `allSettled` wait for every element;
+/// `race` settles on the first outcome.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
     All,
+    AllSettled,
     Race,
 }
 
@@ -258,7 +265,14 @@ pub(super) fn promise_all_settled(
     this: Value,
     args: &[Value],
 ) -> R<Value> {
-    cold_combinator(vm, host, this, args, ALL_SETTLED_IMPL)
+    hot_combine(
+        vm,
+        host,
+        this,
+        arg(args, 0),
+        Mode::AllSettled,
+        ALL_SETTLED_IMPL,
+    )
 }
 
 #[optimize(size)]
@@ -356,6 +370,46 @@ fn settle_target_quiet(
     }
 }
 
+fn settled_entry(vm: &mut Vm, value: Value, fulfilled: bool) -> Value {
+    let (status, key) = if fulfilled {
+        ("fulfilled", Atom::VALUE)
+    } else {
+        ("rejected", vm.atoms.intern("reason"))
+    };
+    let base = vm.heap.roots.len();
+    vm.root_temp(value);
+    let status = sval(vm, status);
+    vm.root_temp(status);
+    let status_atom = vm.atoms.intern("status");
+    let mut header = ObjHeader::new(ObjectKind::Ordinary);
+    header.proto = vm.intrinsics.object_proto;
+    let id = object_with(
+        vm,
+        SlabClass::Class1,
+        header,
+        PropertyFlags::DEFAULT,
+        [(status_atom, status), (key, value)],
+    );
+    vm.heap.roots.truncate(base);
+    Value::from_object(id)
+}
+
+fn settle_entry(vm: &mut Vm, host: Host<'_>, item: Value, all_settled: bool) -> Option<Value> {
+    let Some(id) = item.as_object() else {
+        return Some(if all_settled {
+            settled_entry(vm, item, true)
+        } else {
+            item
+        });
+    };
+    match state::settled_outcome(vm, host, id)? {
+        Ok(value) if all_settled => Some(settled_entry(vm, value, true)),
+        Err(reason) if all_settled => Some(settled_entry(vm, reason, false)),
+        Ok(value) => Some(value),
+        Err(_) => None,
+    }
+}
+
 /// Does for a promise of the engine what the element functions do for any other. Page code
 /// cannot tell the difference, because it never gets to see the functions.
 #[inline(never)]
@@ -370,6 +424,7 @@ pub(super) fn finish_element(
         return;
     };
     let Some(NativeSlots::Combinator {
+        all_settled,
         values,
         remaining,
         target,
@@ -385,20 +440,38 @@ pub(super) fn finish_element(
         settle_target_quiet(vm, host, target, settled);
         return;
     }
-    let value = match outcome {
-        Ok(value) => value,
-        Err(reason) => {
-            settle_target_quiet(vm, host, target, Err(reason));
-            return;
-        }
-    };
     if remaining == 0 {
         return;
     }
+    let entry = if all_settled {
+        let Some(elements) = vm.heap.elements_of(values) else {
+            return;
+        };
+        if !vm
+            .heap
+            .elements
+            .get_elem(elements, index)
+            .is_some_and(Value::is_empty)
+        {
+            return;
+        }
+        match outcome {
+            Ok(value) => settled_entry(vm, value, true),
+            Err(reason) => settled_entry(vm, reason, false),
+        }
+    } else {
+        match outcome {
+            Ok(value) => value,
+            Err(reason) => {
+                settle_target_quiet(vm, host, target, Err(reason));
+                return;
+            }
+        }
+    };
     let Some(elements) = vm.heap.elements_of(values) else {
         return;
     };
-    if !vm.heap.elements.set_if_empty(elements, index, value) {
+    if !vm.heap.elements.set_if_empty(elements, index, entry) {
         return;
     }
     let next = remaining - 1;
@@ -419,10 +492,11 @@ fn settle_plain_array(
     host: Host<'_>,
     elements_id: ElementsId,
     len: u32,
+    all_settled: bool,
     first_rejection: Option<Value>,
     result_promise: ObjectId,
 ) -> bool {
-    let rejected = first_rejection.is_some();
+    let rejected = !all_settled && first_rejection.is_some();
     let values = new_list_with_len(vm, if rejected { 0 } else { len as usize });
     let elements = if rejected {
         None
@@ -444,18 +518,15 @@ fn settle_plain_array(
             }
             continue;
         };
-        let entry = match item.as_object() {
-            Some(id) => match state::settled_outcome(vm, host, id) {
-                Some(Ok(value)) => value,
-                _ => return false,
-            },
-            None => item,
+        let Some(entry) = settle_entry(vm, host, item, all_settled) else {
+            return false;
         };
         vm.heap.elements.set_elem(elements, index, entry);
     }
     let record = functions::alloc(
         vm,
         NativeSlots::Combinator {
+            all_settled,
             values,
             remaining: 1,
             target: ReactionTarget::Promise(result_promise),
@@ -561,6 +632,9 @@ fn try_combine_plain_array(
     let Ok(len_u32) = u32::try_from(len) else {
         return false;
     };
+    if mode != Mode::Race && u64::from(len_u32) >= MAX_ARRAY_MATERIALIZE_LEN {
+        return false;
+    }
     let work = NATIVE_WORK_PER_STEP.saturating_mul(len as u64);
     if vm.fuel != u64::MAX && vm.fuel <= work {
         return false;
@@ -607,7 +681,7 @@ fn try_combine_plain_array(
         match vm.promise_state(item) {
             Some((PromiseState::Pending, _)) => all_settled = false,
             Some((PromiseState::Rejected, reason)) => {
-                if first_rejection.is_none() {
+                if mode == Mode::All && first_rejection.is_none() {
                     first_rejection = Some(reason);
                 }
             }
@@ -645,6 +719,7 @@ fn try_combine_plain_array(
             host,
             elements_id,
             len_u32,
+            mode == Mode::AllSettled,
             first_rejection,
             result_promise,
         );
@@ -653,6 +728,7 @@ fn try_combine_plain_array(
     let record = functions::alloc(
         vm,
         NativeSlots::Combinator {
+            all_settled: mode == Mode::AllSettled,
             values,
             remaining: len_u32,
             target: ReactionTarget::Promise(result_promise),

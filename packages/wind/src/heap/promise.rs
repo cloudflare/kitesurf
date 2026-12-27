@@ -491,8 +491,10 @@ pub(crate) enum NativeSlots {
     ResolveUrl {
         referrer: Value,
     },
-    /// The record of one `Promise.all` call, never handed to a page.
+    /// The record of one plain `Promise.all` or `Promise.allSettled` call,
+    /// never handed to a page.
     Combinator {
+        all_settled: bool,
         values: ObjectId,
         remaining: u32,
         target: ReactionTarget,
