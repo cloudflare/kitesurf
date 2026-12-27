@@ -123,36 +123,6 @@ pub(super) fn type_layout(comps: usize, ty: TexDataType) -> (usize, usize, bool)
     }
 }
 
-pub(super) fn packed_rgba(ty: TexDataType, v: u16) -> [f32; 4] {
-    match ty {
-        TexDataType::UnsignedShort565 => {
-            let r = (v >> 11) & 0x1f;
-            let g = (v >> 5) & 0x3f;
-            let b = v & 0x1f;
-            [r as f32 / 31.0, g as f32 / 63.0, b as f32 / 31.0, 1.0]
-        }
-        TexDataType::UnsignedShort4444 => {
-            let r = (v >> 12) & 0xf;
-            let g = (v >> 8) & 0xf;
-            let b = (v >> 4) & 0xf;
-            let a = v & 0xf;
-            [
-                r as f32 / 15.0,
-                g as f32 / 15.0,
-                b as f32 / 15.0,
-                a as f32 / 15.0,
-            ]
-        }
-        _ => {
-            let r = (v >> 11) & 0x1f;
-            let g = (v >> 6) & 0x1f;
-            let b = (v >> 1) & 0x1f;
-            let a = v & 0x1;
-            [r as f32 / 31.0, g as f32 / 31.0, b as f32 / 31.0, a as f32]
-        }
-    }
-}
-
 /// Decodes an unsigned 11-bit float: 5 exponent bits (bias 15) and 6 mantissa bits.
 fn decode_float11(bits: u32) -> f32 {
     let e = (bits >> 6) & 0x1f;
@@ -189,109 +159,83 @@ pub(super) fn read_packed_rgba(
     match ty {
         TexDataType::UnsignedInt2101010Rev => {
             let v = read_u32(bytes, offset);
-            let r = v & 0x3ff;
-            let g = (v >> 10) & 0x3ff;
-            let b = (v >> 20) & 0x3ff;
-            let a = (v >> 30) & 0x3;
+            let f = [
+                v & 0x3ff,
+                (v >> 10) & 0x3ff,
+                (v >> 20) & 0x3ff,
+                (v >> 30) & 0x3,
+            ];
             if integer {
-                [
-                    f32::from_bits(r),
-                    f32::from_bits(g),
-                    f32::from_bits(b),
-                    f32::from_bits(a),
-                ]
-            } else {
-                [
-                    r as f32 / 1023.0,
-                    g as f32 / 1023.0,
-                    b as f32 / 1023.0,
-                    a as f32 / 3.0,
-                ]
+                return f.map(f32::from_bits);
             }
+            let d = [1023.0, 1023.0, 1023.0, 3.0];
+            [0, 1, 2, 3].map(|i| f[i] as f32 / d[i])
         }
         TexDataType::UnsignedInt10F11F11FRev => {
             let v = read_u32(bytes, offset);
-            [
-                decode_float11(v & 0x7ff),
-                decode_float11((v >> 11) & 0x7ff),
-                decode_float10((v >> 22) & 0x3ff),
-                1.0,
-            ]
+            let f11 = |s: u32| decode_float11((v >> s) & 0x7ff);
+            [f11(0), f11(11), decode_float10((v >> 22) & 0x3ff), 1.0]
         }
         TexDataType::UnsignedInt5999Rev => {
             let v = read_u32(bytes, offset);
-            let r = (v & 0x1ff) as f32;
-            let g = ((v >> 9) & 0x1ff) as f32;
-            let b = ((v >> 18) & 0x1ff) as f32;
-            let exp = (v >> 27) & 0x1f;
-            let scale = f32::from_bits((exp + 103) << 23);
-            [r * scale, g * scale, b * scale, 1.0]
+            let scale = f32::from_bits((((v >> 27) & 0x1f) + 103) << 23);
+            let field = |shift: u32| ((v >> shift) & 0x1ff) as f32 * scale;
+            [field(0), field(9), field(18), 1.0]
         }
         TexDataType::Float32UnsignedInt248Rev => {
             let d = f32::from_bits(read_u32(bytes, offset));
             [d, d, d, 1.0]
         }
-        _ => packed_rgba(ty, read_u16(bytes, offset)),
+        // 565, 4444 and 5551 pack UNORM fields into one 16-bit word.
+        _ => {
+            let v = read_u16(bytes, offset);
+            match ty {
+                TexDataType::UnsignedShort565 => {
+                    let f = [(v >> 11) & 0x1f, (v >> 5) & 0x3f, v & 0x1f];
+                    [
+                        f32::from(f[0]) / 31.0,
+                        f32::from(f[1]) / 63.0,
+                        f32::from(f[2]) / 31.0,
+                        1.0,
+                    ]
+                }
+                TexDataType::UnsignedShort4444 => {
+                    let f = [(v >> 12) & 0xf, (v >> 8) & 0xf, (v >> 4) & 0xf, v & 0xf];
+                    f.map(|c| f32::from(c) / 15.0)
+                }
+                _ => {
+                    let f = [(v >> 11) & 0x1f, (v >> 6) & 0x1f, (v >> 1) & 0x1f, v & 0x1];
+                    let s = [31.0, 31.0, 31.0, 1.0];
+                    [0, 1, 2, 3].map(|i| f32::from(f[i]) / s[i])
+                }
+            }
+        }
     }
 }
 
-/// Reads one component of a normalized source type, mapping integer ranges to `[0, 1]`.
-pub(super) fn read_component(
-    bytes: Option<&[u8]>,
-    offset: usize,
-    comp_bytes: usize,
-    ty: TexDataType,
-) -> f32 {
-    let Some(bytes) = bytes else {
-        return 0.0;
-    };
+/// Reads one source component. Integer types yield their raw 32-bit two's-complement lane
+/// when `raw` is set and the normalized `[0, 1]` value otherwise; float types yield the
+/// value itself.
+fn read_component(s: &[u8], comp_bytes: usize, ty: TexDataType, raw: bool) -> f32 {
+    let byte = || u32::from(s.first().copied().unwrap_or(0));
     match (ty, comp_bytes) {
-        (TexDataType::UnsignedByte, 1) => from_u8(bytes.get(offset).copied().unwrap_or(0)),
-        (TexDataType::Byte, 1) => {
-            (bytes.get(offset).copied().unwrap_or(0) as i8 as f32 / 127.0).clamp(-1.0, 1.0)
-        }
-        (TexDataType::UnsignedShort, 2) => read_u16(bytes, offset) as f32 / 65535.0,
-        (TexDataType::Short, 2) => {
-            (read_u16(bytes, offset) as i16 as f32 / 32767.0).clamp(-1.0, 1.0)
-        }
-        (TexDataType::UnsignedInt, 4) => read_u32(bytes, offset) as f32 / 4_294_967_295.0,
-        (TexDataType::Int, 4) => {
-            (read_u32(bytes, offset) as i32 as f32 / 2_147_483_647.0).clamp(-1.0, 1.0)
-        }
-        (TexDataType::HalfFloat, 2) => f16_to_f32(read_u16(bytes, offset)),
-        _ => f32::from_bits(read_u32(bytes, offset)),
+        (TexDataType::UnsignedByte, 1) if raw => f32::from_bits(byte()),
+        (TexDataType::UnsignedByte, 1) => from_u8(byte() as u8),
+        (TexDataType::Byte, 1) if raw => f32::from_bits(byte() as u8 as i8 as i32 as u32),
+        (TexDataType::Byte, 1) => (byte() as u8 as i8 as f32 / 127.0).clamp(-1.0, 1.0),
+        (TexDataType::UnsignedShort, 2) if raw => f32::from_bits(u32::from(read_u16(s, 0))),
+        (TexDataType::UnsignedShort, 2) => read_u16(s, 0) as f32 / 65535.0,
+        (TexDataType::Short, 2) if raw => f32::from_bits(read_u16(s, 0) as i16 as i32 as u32),
+        (TexDataType::Short, 2) => (read_u16(s, 0) as i16 as f32 / 32767.0).clamp(-1.0, 1.0),
+        (TexDataType::UnsignedInt, 4) if raw => f32::from_bits(read_u32(s, 0)),
+        (TexDataType::UnsignedInt, 4) => read_u32(s, 0) as f32 / 4_294_967_295.0,
+        (TexDataType::Int, 4) if raw => f32::from_bits(read_u32(s, 0)),
+        (TexDataType::Int, 4) => (read_u32(s, 0) as i32 as f32 / 2_147_483_647.0).clamp(-1.0, 1.0),
+        (TexDataType::HalfFloat, 2) => f16_to_f32(read_u16(s, 0)),
+        _ => f32::from_bits(read_u32(s, 0)),
     }
 }
 
-/// Reads one integer component as a raw 32-bit two's-complement lane for
-/// `isampler`/`usampler` storage.
-pub(super) fn read_component_raw(
-    bytes: Option<&[u8]>,
-    offset: usize,
-    comp_bytes: usize,
-    ty: TexDataType,
-) -> f32 {
-    let Some(bytes) = bytes else {
-        return f32::from_bits(0);
-    };
-    match (ty, comp_bytes) {
-        (TexDataType::UnsignedByte, 1) => {
-            f32::from_bits(u32::from(bytes.get(offset).copied().unwrap_or(0)))
-        }
-        (TexDataType::Byte, 1) => {
-            f32::from_bits(bytes.get(offset).copied().unwrap_or(0) as i8 as i32 as u32)
-        }
-        (TexDataType::UnsignedShort, 2) => f32::from_bits(u32::from(read_u16(bytes, offset))),
-        (TexDataType::Short, 2) => f32::from_bits(read_u16(bytes, offset) as i16 as i32 as u32),
-        (TexDataType::UnsignedInt, 4) | (TexDataType::Int, 4) => {
-            f32::from_bits(read_u32(bytes, offset))
-        }
-        (TexDataType::HalfFloat, 2) => f16_to_f32(read_u16(bytes, offset)),
-        _ => f32::from_bits(read_u32(bytes, offset)),
-    }
-}
-
-/// Decodes a client pixel array into RGBA texels, padding short buffers with zero bytes.
 pub(super) fn decode_texels(
     width: u32,
     height: u32,
@@ -578,17 +522,118 @@ impl RowWalk {
     }
 }
 
-/// Expands one packed u8 source texel to RGBA8; missing bytes read as zero.
-fn expand_u8_px(src: SrcFormat, b: [u8; 3]) -> [u8; 4] {
-    match src {
-        SrcFormat::Rgb => [b[0], b[1], b[2], 255],
-        SrcFormat::Red => [b[0], 0, 0, 255],
-        SrcFormat::Rg => [b[0], b[1], 0, 255],
-        SrcFormat::Alpha => [0, 0, 0, b[0]],
-        SrcFormat::Luminance => [b[0], b[0], b[0], 255],
-        SrcFormat::LuminanceAlpha => [b[0], b[0], b[0], b[1]],
-        _ => unreachable!(),
+/// One channel lane of a decoded texel row: the storage `T` a level holds.
+trait RowLane: Copy {
+    const ZERO: Self;
+    const ONE: Self;
+    const BYTES: usize;
+    /// Reads the lane starting at `bytes`, zero-padding a short slice.
+    fn load(bytes: &[u8]) -> Self;
+}
+
+impl RowLane for u8 {
+    const ZERO: u8 = 0;
+    const ONE: u8 = 255;
+    const BYTES: usize = 1;
+    fn load(bytes: &[u8]) -> u8 {
+        bytes.first().copied().unwrap_or(0)
     }
+}
+
+impl RowLane for u16 {
+    const ZERO: u16 = 0;
+    const ONE: u16 = 0x3c00;
+    const BYTES: usize = 2;
+    fn load(bytes: &[u8]) -> u16 {
+        read_u16(bytes, 0)
+    }
+}
+
+impl RowLane for f32 {
+    const ZERO: f32 = 0.0;
+    const ONE: f32 = 1.0;
+    const BYTES: usize = 4;
+    fn load(bytes: &[u8]) -> f32 {
+        f32::from_bits(read_u32(bytes, 0))
+    }
+}
+
+/// Expands `src`'s channels into RGBA lanes, padding missing ones like `SrcFormat::expand`.
+fn expand_lane<T: RowLane>(src: SrcFormat, c: [T; 4]) -> [T; 4] {
+    let (zero, one) = (T::ZERO, T::ONE);
+    match src {
+        SrcFormat::Rgba => c,
+        SrcFormat::Rgb => [c[0], c[1], c[2], one],
+        SrcFormat::Rg => [c[0], c[1], zero, one],
+        SrcFormat::Red => [c[0], zero, zero, one],
+        SrcFormat::Alpha => [zero, zero, zero, c[0]],
+        SrcFormat::Luminance => [c[0], c[0], c[0], one],
+        SrcFormat::LuminanceAlpha => [c[0], c[0], c[0], c[1]],
+        // Integer and depth layouts decode through the general component reader.
+        _ => [zero; 4],
+    }
+}
+
+/// Reader for a client texel laid out as `src`'s channels of `T` lanes.
+fn lane_reader<T: RowLane>(src: SrcFormat) -> impl Fn(&[u8]) -> [T; 4] {
+    let comps = src.channels();
+    move |s: &[u8]| {
+        let mut c = [T::ZERO; 4];
+        for (i, slot) in c.iter_mut().take(comps).enumerate() {
+            *slot = T::load(s.get(i * T::BYTES..).unwrap_or(&[]));
+        }
+        expand_lane(src, c)
+    }
+}
+
+/// Walks every destination row, converting each source texel through `read` into
+/// `dst_lanes` lanes of `T`. A short source row zero-pads its tail, or fails the walk
+/// when `require_full` is set.
+#[allow(clippy::too_many_arguments)]
+fn copy_rows<T: RowLane>(
+    walk: &RowWalk,
+    out: &mut [T],
+    bytes: &[u8],
+    width: usize,
+    texel_bytes: usize,
+    dst_lanes: usize,
+    require_full: bool,
+    read: impl Fn(&[u8]) -> [T; 4],
+) -> bool {
+    let row_out = width.saturating_mul(dst_lanes);
+    walk.each(out, row_out, |dst_row, row_start| {
+        if require_full && row_start + width.saturating_mul(texel_bytes) > bytes.len() {
+            return false;
+        }
+        let avail = bytes.len().saturating_sub(row_start);
+        let full = (avail / texel_bytes).min(width);
+        let src_slice = &bytes[row_start..row_start + full * texel_bytes];
+        for (d, s) in dst_row[..full * dst_lanes]
+            .chunks_exact_mut(dst_lanes)
+            .zip(src_slice.chunks_exact(texel_bytes))
+        {
+            d.copy_from_slice(&read(s)[..dst_lanes]);
+        }
+        for col in full..width {
+            let off = row_start + col * texel_bytes;
+            let px = read(bytes.get(off..).unwrap_or(&[]));
+            let at = col * dst_lanes;
+            dst_row[at..at + dst_lanes].copy_from_slice(&px[..dst_lanes]);
+        }
+        true
+    })
+}
+
+/// Copies a top-down RGBA8 row verbatim, zero-padding a short source row.
+fn copy_rgba8_rows(walk: &RowWalk, out: &mut [u8], bytes: &[u8], width: usize) -> bool {
+    let row_out = width.saturating_mul(4);
+    walk.each(out, row_out, |dst_row, row_start| {
+        let copy = row_out.min(bytes.len().saturating_sub(row_start));
+        if copy > 0 {
+            dst_row[..copy].copy_from_slice(&bytes[row_start..row_start + copy]);
+        }
+        true
+    })
 }
 
 /// Multiplies RGB by alpha with round-to-nearest, leaving alpha unchanged.
@@ -624,346 +669,215 @@ fn unpack_u16_rgba8(ty: TexDataType, v: u16) -> [u8; 4] {
     }
 }
 
+/// Decodes the client layouts whose texels map onto storage lanes one to one: RGBA8 rows,
+/// packed 565/4444/5551 words, and F16/F32 texels. Anything else falls through to
+/// [`copy_slow_rows`].
 #[allow(clippy::too_many_arguments)]
-#[inline(never)]
-fn decode_fast_rows(
+fn copy_fast_rows(
     out: &mut TexelData,
     internal: TexFormat,
     src: SrcFormat,
     ty: TexDataType,
     bytes: &[u8],
     width: usize,
-    height: usize,
-    depth: usize,
-    skip_images: usize,
-    stride: usize,
-    image_stride: usize,
     texel_bytes: usize,
-    unpack: UnpackParams,
+    premul: bool,
+    walk: &RowWalk,
 ) -> bool {
-    let skip_bytes = unpack.skip_pixels.saturating_mul(texel_bytes);
-    let src_row_bytes = width.saturating_mul(texel_bytes);
-    let walk = RowWalk {
-        height,
-        depth,
-        skip_images,
-        stride,
-        image_stride,
-        skip_bytes,
-        unpack,
-    };
-
+    let float_src = matches!(
+        src,
+        SrcFormat::Red | SrcFormat::Rg | SrcFormat::Rgb | SrcFormat::Rgba
+    );
+    let plain_src = float_src
+        || matches!(
+            src,
+            SrcFormat::Alpha | SrcFormat::Luminance | SrcFormat::LuminanceAlpha
+        );
+    let packed_u16 = matches!(
+        ty,
+        TexDataType::UnsignedShort565
+            | TexDataType::UnsignedShort4444
+            | TexDataType::UnsignedShort5551
+    );
     match out {
-        TexelData::U8(out_bytes) if !internal.is_u8_integer() => {
-            let out_bytes = Rc::make_mut(out_bytes);
-            if ty == TexDataType::UnsignedByte && !unpack.premultiply_alpha {
-                if !matches!(
-                    src,
-                    SrcFormat::Rgba
-                        | SrcFormat::Rgb
-                        | SrcFormat::Red
-                        | SrcFormat::Rg
-                        | SrcFormat::Alpha
-                        | SrcFormat::Luminance
-                        | SrcFormat::LuminanceAlpha
-                ) {
-                    return false;
+        TexelData::U8(d) if !internal.is_u8_integer() => {
+            let d = Rc::make_mut(d);
+            if ty == TexDataType::UnsignedByte {
+                if src == SrcFormat::Rgba && !premul {
+                    return copy_rgba8_rows(walk, d, bytes, width);
                 }
-                let row_out = width.saturating_mul(4);
-                return walk.each(out_bytes, row_out, |dst_row, row_start| {
-                    if src == SrcFormat::Rgba {
-                        let copy = row_out.min(bytes.len().saturating_sub(row_start));
-                        if copy > 0 {
-                            dst_row[..copy].copy_from_slice(&bytes[row_start..row_start + copy]);
-                        }
-                        return true;
-                    }
-                    let avail = bytes.len().saturating_sub(row_start);
-                    let full = (avail / texel_bytes).min(width);
-                    let src_slice = &bytes[row_start..row_start + full * texel_bytes];
-                    let (dst_chunks, _) = dst_row[..full * 4].as_chunks_mut::<4>();
-                    match src {
-                        SrcFormat::Rgb => {
-                            let (s3, _) = src_slice.as_chunks::<3>();
-                            for (d, s) in dst_chunks.iter_mut().zip(s3) {
-                                *d = [s[0], s[1], s[2], 255];
-                            }
-                        }
-                        SrcFormat::Red => {
-                            for (d, &r) in dst_chunks.iter_mut().zip(src_slice) {
-                                *d = [r, 0, 0, 255];
-                            }
-                        }
-                        SrcFormat::Rg => {
-                            let (s2, _) = src_slice.as_chunks::<2>();
-                            for (d, s) in dst_chunks.iter_mut().zip(s2) {
-                                *d = [s[0], s[1], 0, 255];
-                            }
-                        }
-                        SrcFormat::Alpha => {
-                            for (d, &a) in dst_chunks.iter_mut().zip(src_slice) {
-                                *d = [0, 0, 0, a];
-                            }
-                        }
-                        SrcFormat::Luminance => {
-                            for (d, &l) in dst_chunks.iter_mut().zip(src_slice) {
-                                *d = [l, l, l, 255];
-                            }
-                        }
-                        SrcFormat::LuminanceAlpha => {
-                            let (s2, _) = src_slice.as_chunks::<2>();
-                            for (d, s) in dst_chunks.iter_mut().zip(s2) {
-                                *d = [s[0], s[0], s[0], s[1]];
-                            }
-                        }
-                        _ => unreachable!(),
-                    }
-                    for col in full..width {
-                        let off = row_start + col * texel_bytes;
-                        let b = |i| bytes.get(off + i).copied().unwrap_or(0);
-                        let px = expand_u8_px(src, [b(0), b(1), b(2)]);
-                        dst_row[col * 4..col * 4 + 4].copy_from_slice(&px);
-                    }
-                    true
-                });
-            }
-            if ty == TexDataType::UnsignedByte && unpack.premultiply_alpha && src == SrcFormat::Rgba
-            {
-                let row_out = width.saturating_mul(4);
-                return walk.each(out_bytes, row_out, |dst_row, row_start| {
-                    let avail = bytes.len().saturating_sub(row_start);
-                    let full = (avail / 4).min(width);
-                    let (s4, _) = bytes[row_start..row_start + full * 4].as_chunks::<4>();
-                    let (d4, _) = dst_row[..full * 4].as_chunks_mut::<4>();
-                    for (d, s) in d4.iter_mut().zip(s4) {
-                        *d = premul_u8([s[0], s[1], s[2], s[3]]);
-                    }
-                    for col in full..width {
-                        let off = row_start + col * 4;
-                        let b = |i| bytes.get(off + i).copied().unwrap_or(0);
-                        dst_row[col * 4..col * 4 + 4].copy_from_slice(&premul_u8([
-                            b(0),
-                            b(1),
-                            b(2),
-                            b(3),
-                        ]));
-                    }
-                    true
-                });
-            }
-            if !unpack.premultiply_alpha
-                && matches!(
-                    ty,
-                    TexDataType::UnsignedShort565
-                        | TexDataType::UnsignedShort4444
-                        | TexDataType::UnsignedShort5551
-                )
-            {
-                let row_out = width.saturating_mul(4);
-                return walk.each(out_bytes, row_out, |dst_row, row_start| {
-                    let avail = bytes.len().saturating_sub(row_start);
-                    let full = (avail / 2).min(width);
-                    let (s2, _) = bytes[row_start..row_start + full * 2].as_chunks::<2>();
-                    let (d4, _) = dst_row[..full * 4].as_chunks_mut::<4>();
-                    match ty {
-                        TexDataType::UnsignedShort565 => {
-                            for (d, s) in d4.iter_mut().zip(s2) {
-                                let v = u16::from_le_bytes(*s) as usize;
-                                *d = [
-                                    U5_TO_U8[(v >> 11) & 0x1f],
-                                    U6_TO_U8[(v >> 5) & 0x3f],
-                                    U5_TO_U8[v & 0x1f],
-                                    255,
-                                ];
-                            }
-                        }
-                        TexDataType::UnsignedShort4444 => {
-                            for (d, s) in d4.iter_mut().zip(s2) {
-                                let v = u16::from_le_bytes(*s);
-                                *d = [
-                                    (((v >> 12) & 0xf) * 17) as u8,
-                                    (((v >> 8) & 0xf) * 17) as u8,
-                                    (((v >> 4) & 0xf) * 17) as u8,
-                                    ((v & 0xf) * 17) as u8,
-                                ];
-                            }
-                        }
-                        TexDataType::UnsignedShort5551 => {
-                            for (d, s) in d4.iter_mut().zip(s2) {
-                                let v = u16::from_le_bytes(*s) as usize;
-                                *d = [
-                                    U5_TO_U8[(v >> 11) & 0x1f],
-                                    U5_TO_U8[(v >> 6) & 0x1f],
-                                    U5_TO_U8[(v >> 1) & 0x1f],
-                                    if (v & 1) != 0 { 255 } else { 0 },
-                                ];
-                            }
-                        }
-                        _ => unreachable!(),
-                    }
-                    for col in full..width {
-                        let v = read_u16(bytes, row_start + col * 2);
-                        dst_row[col * 4..col * 4 + 4].copy_from_slice(&unpack_u16_rgba8(ty, v));
-                    }
-                    true
-                });
-            }
-            false
-        }
-        TexelData::F16(out_f16)
-            if ty == TexDataType::HalfFloat
-                && !unpack.premultiply_alpha
-                && matches!(
-                    src,
-                    SrcFormat::Red | SrcFormat::Rg | SrcFormat::Rgb | SrcFormat::Rgba
-                ) =>
-        {
-            let out_f16 = Rc::make_mut(out_f16);
-            const HALF_ONE: u16 = 0x3c00;
-            let row_out = width.saturating_mul(4);
-            walk.each(out_f16, row_out, |dst_row, row_start| {
-                let avail = bytes.len().saturating_sub(row_start);
-                let full = (avail / texel_bytes).min(width);
-                let src_slice = &bytes[row_start..row_start + full * texel_bytes];
-                let (d4, _) = dst_row[..full * 4].as_chunks_mut::<4>();
-                match src {
-                    SrcFormat::Red => {
-                        let (s2, _) = src_slice.as_chunks::<2>();
-                        for (d, s) in d4.iter_mut().zip(s2) {
-                            *d = [u16::from_le_bytes(*s), 0, 0, HALF_ONE];
-                        }
-                    }
-                    SrcFormat::Rg => {
-                        let (s4, _) = src_slice.as_chunks::<4>();
-                        for (d, s) in d4.iter_mut().zip(s4) {
-                            *d = [
-                                u16::from_le_bytes([s[0], s[1]]),
-                                u16::from_le_bytes([s[2], s[3]]),
-                                0,
-                                HALF_ONE,
-                            ];
-                        }
-                    }
-                    SrcFormat::Rgb => {
-                        let (s6, _) = src_slice.as_chunks::<6>();
-                        for (d, s) in d4.iter_mut().zip(s6) {
-                            *d = [
-                                u16::from_le_bytes([s[0], s[1]]),
-                                u16::from_le_bytes([s[2], s[3]]),
-                                u16::from_le_bytes([s[4], s[5]]),
-                                HALF_ONE,
-                            ];
-                        }
-                    }
-                    SrcFormat::Rgba => {
-                        let (s8, _) = src_slice.as_chunks::<8>();
-                        for (d, s) in d4.iter_mut().zip(s8) {
-                            *d = [
-                                u16::from_le_bytes([s[0], s[1]]),
-                                u16::from_le_bytes([s[2], s[3]]),
-                                u16::from_le_bytes([s[4], s[5]]),
-                                u16::from_le_bytes([s[6], s[7]]),
-                            ];
-                        }
-                    }
-                    _ => unreachable!(),
-                }
-                for col in full..width {
-                    let off = row_start + col * texel_bytes;
-                    let px = match src {
-                        SrcFormat::Red => [read_u16(bytes, off), 0, 0, HALF_ONE],
-                        SrcFormat::Rg => {
-                            [read_u16(bytes, off), read_u16(bytes, off + 2), 0, HALF_ONE]
-                        }
-                        SrcFormat::Rgb => [
-                            read_u16(bytes, off),
-                            read_u16(bytes, off + 2),
-                            read_u16(bytes, off + 4),
-                            HALF_ONE,
-                        ],
-                        SrcFormat::Rgba => [
-                            read_u16(bytes, off),
-                            read_u16(bytes, off + 2),
-                            read_u16(bytes, off + 4),
-                            read_u16(bytes, off + 6),
-                        ],
-                        _ => unreachable!(),
+                if src == SrcFormat::Rgba {
+                    let read = |s: &[u8]| {
+                        let b = |i: usize| s.get(i).copied().unwrap_or(0);
+                        premul_u8([b(0), b(1), b(2), b(3)])
                     };
-                    dst_row[col * 4..col * 4 + 4].copy_from_slice(&px);
+                    return copy_rows(walk, d, bytes, width, texel_bytes, 4, false, read);
                 }
-                true
-            });
-            true
-        }
-        TexelData::F32(out_f32)
-            if ty == TexDataType::Float
-                && !unpack.premultiply_alpha
-                && matches!(
-                    src,
-                    SrcFormat::Red | SrcFormat::Rg | SrcFormat::Rgb | SrcFormat::Rgba
-                ) =>
-        {
-            let out_f32 = std::rc::Rc::make_mut(out_f32);
-            let row_out = width.saturating_mul(4);
-            return walk.each(out_f32, row_out, |dst_row, row_start| {
-                if row_start + src_row_bytes > bytes.len() {
+                if premul || !plain_src {
                     return false;
                 }
-                let src_slice = &bytes[row_start..row_start + src_row_bytes];
-                let (d4, _) = dst_row.as_chunks_mut::<4>();
-                match src {
-                    SrcFormat::Red => {
-                        let (s4, _) = src_slice.as_chunks::<4>();
-                        for (d, s) in d4.iter_mut().zip(s4) {
-                            *d = [f32::from_le_bytes(*s), 0.0, 0.0, 1.0];
-                        }
-                    }
-                    SrcFormat::Rg => {
-                        let (s8, _) = src_slice.as_chunks::<8>();
-                        for (d, s) in d4.iter_mut().zip(s8) {
-                            *d = [
-                                f32::from_le_bytes([s[0], s[1], s[2], s[3]]),
-                                f32::from_le_bytes([s[4], s[5], s[6], s[7]]),
-                                0.0,
-                                1.0,
-                            ];
-                        }
-                    }
-                    SrcFormat::Rgb => {
-                        let (s12, _) = src_slice.as_chunks::<12>();
-                        for (d, s) in d4.iter_mut().zip(s12) {
-                            *d = [
-                                f32::from_le_bytes([s[0], s[1], s[2], s[3]]),
-                                f32::from_le_bytes([s[4], s[5], s[6], s[7]]),
-                                f32::from_le_bytes([s[8], s[9], s[10], s[11]]),
-                                1.0,
-                            ];
-                        }
-                    }
-                    SrcFormat::Rgba => {
-                        let (s16, _) = src_slice.as_chunks::<16>();
-                        for (d, s) in d4.iter_mut().zip(s16) {
-                            *d = [
-                                f32::from_le_bytes([s[0], s[1], s[2], s[3]]),
-                                f32::from_le_bytes([s[4], s[5], s[6], s[7]]),
-                                f32::from_le_bytes([s[8], s[9], s[10], s[11]]),
-                                f32::from_le_bytes([s[12], s[13], s[14], s[15]]),
-                            ];
-                        }
-                    }
-                    _ => unreachable!(),
-                }
-                true
-            });
+                let read = lane_reader::<u8>(src);
+                return copy_rows(walk, d, bytes, width, texel_bytes, 4, false, read);
+            }
+            if premul || !packed_u16 {
+                return false;
+            }
+            let read = |s: &[u8]| unpack_u16_rgba8(ty, read_u16(s, 0));
+            copy_rows(walk, d, bytes, width, texel_bytes, 4, false, read)
+        }
+        TexelData::F16(d) if ty == TexDataType::HalfFloat && float_src && !premul => {
+            let d = Rc::make_mut(d);
+            copy_rows(
+                walk,
+                d,
+                bytes,
+                width,
+                texel_bytes,
+                4,
+                false,
+                lane_reader::<u16>(src),
+            )
+        }
+        TexelData::F32(d) if ty == TexDataType::Float && float_src && !premul => {
+            let d = Rc::make_mut(d);
+            copy_rows(
+                walk,
+                d,
+                bytes,
+                width,
+                texel_bytes,
+                4,
+                true,
+                lane_reader::<f32>(src),
+            )
         }
         _ => false,
     }
 }
 
-/// Decodes `depth` client images into RGBA texels in the storage `internal` asks for.
-/// `is_3d` gates `UNPACK_SKIP_IMAGES`/`UNPACK_IMAGE_HEIGHT`, which ES 3.0 defines only for
-/// `texImage3D`/`texSubImage3D` transfers and ignores for 2D and cube uploads.
-#[allow(clippy::too_many_arguments)]
+fn copy_slow_rows(
+    out: &mut TexelData,
+    internal: TexFormat,
+    src: SrcFormat,
+    ty: TexDataType,
+    bytes: &[u8],
+    width: usize,
+    texel_bytes: usize,
+    comp_bytes: usize,
+    packed: bool,
+    packed_depth: bool,
+    integer: bool,
+    premul: bool,
+    walk: &RowWalk,
+) -> bool {
+    let comps = src.channels();
+    let read_f32 = |s: &[u8]| -> [f32; 4] {
+        let mut rgba = if packed_depth {
+            let d = (read_u32(s, 0) >> 8) as f32 * (1.0 / 16_777_215.0);
+            src.expand([d, 0.0, 0.0, 1.0])
+        } else if packed {
+            read_packed_rgba(ty, s, 0, integer)
+        } else {
+            let mut c = [0.0f32; 4];
+            for (i, slot) in c.iter_mut().take(comps).enumerate() {
+                let rest = s.get(i * comp_bytes..).unwrap_or(&[]);
+                *slot = read_component(rest, comp_bytes, ty, integer);
+            }
+            src.expand(c)
+        };
+        if premul {
+            rgba[0] *= rgba[3];
+            rgba[1] *= rgba[3];
+            rgba[2] *= rgba[3];
+        }
+        rgba
+    };
+    match out {
+        TexelData::U8(d) => {
+            let d = Rc::make_mut(d);
+            if internal.is_u8_integer() {
+                let signed = internal.is_signed_integer();
+                let to = |v: f32| super::convert::lane_to_u8_int(v, signed);
+                let read = |s: &[u8]| read_f32(s).map(to);
+                copy_rows(walk, d, bytes, width, texel_bytes, 4, false, read)
+            } else {
+                let read = |s: &[u8]| read_f32(s).map(to_u8);
+                copy_rows(walk, d, bytes, width, texel_bytes, 4, false, read)
+            }
+        }
+        TexelData::F16(d) => {
+            let d = Rc::make_mut(d);
+            let read = |s: &[u8]| read_f32(s).map(f32_to_f16);
+            copy_rows(walk, d, bytes, width, texel_bytes, 4, false, read)
+        }
+        TexelData::F32(d) => {
+            let d = Rc::make_mut(d);
+            copy_rows(walk, d, bytes, width, texel_bytes, 4, false, read_f32)
+        }
+        TexelData::R32F(d) => copy_rows(walk, d, bytes, width, texel_bytes, 1, false, read_f32),
+        TexelData::Rg32F(d) => copy_rows(walk, d, bytes, width, texel_bytes, 2, false, read_f32),
+        _ => false,
+    }
+}
+
+fn fill_texels(out: &mut TexelData, format: TexFormat, texels: usize, rgba: [f32; 4]) {
+    if matches!(
+        out,
+        TexelData::Rgb8(_) | TexelData::Rgb565(_) | TexelData::Compressed(_)
+    ) {
+        for index in 0..texels {
+            write_texel_fmt(out, format, index, rgba);
+        }
+        return;
+    }
+    let u8_px = if format.is_u8_integer() {
+        let signed = format.is_signed_integer();
+        rgba.map(|v| super::convert::lane_to_u8_int(v, signed))
+    } else {
+        rgba.map(to_u8)
+    };
+    let f16_px = rgba.map(f32_to_f16);
+    match out {
+        TexelData::U8(d) if u8_px != [0; 4] => fill4(Rc::make_mut(d).as_mut_slice(), u8_px),
+        TexelData::F16(d) if f16_px != [0; 4] => fill4(Rc::make_mut(d).as_mut_slice(), f16_px),
+        TexelData::F32(d) => fill4(Rc::make_mut(d).as_mut_slice(), rgba),
+        TexelData::R32F(d) => {
+            if rgba[0] != 0.0 {
+                d.fill(rgba[0]);
+            }
+        }
+        TexelData::Depth(d) => {
+            if rgba[0] != 0.0 {
+                Rc::make_mut(d).fill(rgba[0]);
+            }
+        }
+        TexelData::Rg32F(d) => {
+            if rgba[0] != 0.0 || rgba[1] != 0.0 {
+                for s in d.chunks_exact_mut(2) {
+                    s.copy_from_slice(&rgba[..2]);
+                }
+            }
+        }
+        TexelData::R8(d) if to_u8(rgba[0]) != 0 => d.fill(to_u8(rgba[0])),
+        TexelData::Rg8(d) => {
+            let px = [to_u8(rgba[0]), to_u8(rgba[1])];
+            if px != [0, 0] {
+                for s in d.chunks_exact_mut(2) {
+                    s.copy_from_slice(&px);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Writes `px` into every four-lane texel of `d`.
+fn fill4<T: Copy>(d: &mut [T], px: [T; 4]) {
+    for s in d.chunks_exact_mut(4) {
+        s.copy_from_slice(&px);
+    }
+}
+
 pub(super) fn decode_src_texels(
     width: u32,
     height: u32,
@@ -1053,183 +967,55 @@ pub(super) fn decode_src_texels(
         } else {
             src.expand([0.0; 4])
         };
-        if rgba == [0.0, 0.0, 0.0, 0.0] {
-            return Ok(out);
+        if rgba != [0.0, 0.0, 0.0, 0.0] {
+            fill_texels(&mut out, internal, texels, rgba);
         }
-        if internal.is_u8_integer() {
-            if let TexelData::U8(d) = &mut out {
-                let d = Rc::make_mut(d);
-                let signed = internal.is_signed_integer();
-                let px = [
-                    super::convert::lane_to_u8_int(rgba[0], signed),
-                    super::convert::lane_to_u8_int(rgba[1], signed),
-                    super::convert::lane_to_u8_int(rgba[2], signed),
-                    super::convert::lane_to_u8_int(rgba[3], signed),
-                ];
-                if px != [0, 0, 0, 0] {
-                    for s in d.chunks_exact_mut(4) {
-                        s.copy_from_slice(&px);
-                    }
-                }
-            }
-            return Ok(out);
-        }
-        match &mut out {
-            TexelData::U8(d) => {
-                let d = Rc::make_mut(d);
-                let px = [
-                    to_u8(rgba[0]),
-                    to_u8(rgba[1]),
-                    to_u8(rgba[2]),
-                    to_u8(rgba[3]),
-                ];
-                if px != [0, 0, 0, 0] {
-                    for s in d.chunks_exact_mut(4) {
-                        s.copy_from_slice(&px);
-                    }
-                }
-                return Ok(out);
-            }
-            TexelData::F16(d) => {
-                let px = [
-                    f32_to_f16(rgba[0]),
-                    f32_to_f16(rgba[1]),
-                    f32_to_f16(rgba[2]),
-                    f32_to_f16(rgba[3]),
-                ];
-                if px != [0, 0, 0, 0] {
-                    for s in Rc::make_mut(d).chunks_exact_mut(4) {
-                        s.copy_from_slice(&px);
-                    }
-                }
-                return Ok(out);
-            }
-            TexelData::F32(d) => {
-                for s in std::rc::Rc::make_mut(d).chunks_exact_mut(4) {
-                    s.copy_from_slice(&rgba);
-                }
-                return Ok(out);
-            }
-            TexelData::R32F(d) => {
-                if rgba[0] != 0.0 {
-                    d.fill(rgba[0]);
-                }
-                return Ok(out);
-            }
-            TexelData::Depth(d) => {
-                if rgba[0] != 0.0 {
-                    std::rc::Rc::make_mut(d).fill(rgba[0]);
-                }
-                return Ok(out);
-            }
-            TexelData::Rg32F(d) => {
-                if rgba[0] != 0.0 || rgba[1] != 0.0 {
-                    for s in d.chunks_exact_mut(2) {
-                        s[0] = rgba[0];
-                        s[1] = rgba[1];
-                    }
-                }
-                return Ok(out);
-            }
-            TexelData::R8(d) => {
-                let v = to_u8(rgba[0]);
-                if v != 0 {
-                    d.fill(v);
-                }
-                return Ok(out);
-            }
-            TexelData::Rg8(d) => {
-                let px = [to_u8(rgba[0]), to_u8(rgba[1])];
-                if px != [0, 0] {
-                    for s in d.chunks_exact_mut(2) {
-                        s.copy_from_slice(&px);
-                    }
-                }
-                return Ok(out);
-            }
-            _ => {
-                for index in 0..texels {
-                    write_texel_fmt(&mut out, internal, index, rgba);
-                }
-                return Ok(out);
-            }
-        }
+        return Ok(out);
     };
-    if !integer
+    let walk = RowWalk {
+        height: height as usize,
+        depth: depth as usize,
+        skip_images: skip_images as usize,
+        stride,
+        image_stride,
+        skip_bytes: unpack.skip_pixels.saturating_mul(texel_bytes),
+        unpack,
+    };
+    let premul = unpack.premultiply_alpha && !integer && !depth_src;
+    let w = width as usize;
+    let fast = !integer
         && !depth_src
-        && decode_fast_rows(
+        && copy_fast_rows(
             &mut out,
             internal,
             src,
             ty,
             bytes,
-            width as usize,
-            height as usize,
-            depth as usize,
-            skip_images as usize,
-            stride,
-            image_stride,
+            w,
             texel_bytes,
-            unpack,
-        )
-    {
-        return Ok(out);
-    }
-    for image in 0..depth as usize {
-        let src_image = skip_images as usize + image;
-        for row in 0..height as usize {
-            let src_row = if unpack.flip_y {
-                height as usize - 1 - row
-            } else {
-                row
-            };
-            let row_start = src_image.saturating_mul(image_stride).saturating_add(
-                unpack
-                    .skip_rows
-                    .saturating_add(src_row)
-                    .saturating_mul(stride),
-            );
-            for col in 0..width as usize {
-                let offset = row_start.saturating_add(
-                    unpack
-                        .skip_pixels
-                        .saturating_add(col)
-                        .saturating_mul(texel_bytes),
-                );
-                let rgba = if packed_depth {
-                    let v = read_u32(bytes, offset);
-                    let d = (v >> 8) as f32 * (1.0 / 16_777_215.0);
-                    src.expand([d, 0.0, 0.0, 1.0])
-                } else if packed {
-                    read_packed_rgba(ty, bytes, offset, integer)
-                } else {
-                    let mut c = [0.0f32; 4];
-                    for (i, slot) in c.iter_mut().take(comps).enumerate() {
-                        let at = offset.saturating_add(i * comp_bytes);
-                        *slot = if integer {
-                            read_component_raw(Some(bytes), at, comp_bytes, ty)
-                        } else {
-                            read_component(Some(bytes), at, comp_bytes, ty)
-                        };
-                    }
-                    src.expand(c)
-                };
-                let mut rgba = rgba;
-                if unpack.premultiply_alpha && !integer && !depth_src {
-                    rgba[0] *= rgba[3];
-                    rgba[1] *= rgba[3];
-                    rgba[2] *= rgba[3];
-                }
-                let index = (image * height as usize + row) * width as usize + col;
-                write_texel_fmt(&mut out, internal, index, rgba);
-            }
-        }
+            premul,
+            &walk,
+        );
+    if !fast {
+        copy_slow_rows(
+            &mut out,
+            internal,
+            src,
+            ty,
+            bytes,
+            w,
+            texel_bytes,
+            comp_bytes,
+            packed,
+            packed_depth,
+            integer,
+            premul,
+            &walk,
+        );
     }
     Ok(out)
 }
 
-/// Reads one texel, expanding a compact payload through `format` so the result matches the
-/// RGBA texels the equivalent `U8`/`F32` storage would have held.
 /// Default zeroed texel for deferred (unallocated) 2D levels: formats without an alpha
 /// channel expand to opaque alpha `1.0`, matching an eagerly zero-filled texture.
 #[inline]
@@ -1247,68 +1033,67 @@ fn deferred_zero_texel(format: TexFormat) -> [f32; 4] {
     }
 }
 
-pub(super) fn read_texel_fmt(data: &TexelData, format: TexFormat, index: usize) -> [f32; 4] {
+/// Reads four consecutive lanes of `d` starting at `index * 4`, mapping each through
+/// `conv`; `miss` supplies the value when the storage is short.
+#[inline(always)]
+fn lanes4<T: Copy>(
+    d: &[T],
+    index: usize,
+    conv: impl Fn(T) -> f32,
+    miss: impl FnOnce() -> Lane4,
+) -> Lane4 {
+    let base = index * 4;
+    match d.get(base..base + 4) {
+        Some(s) => Lane4::from_f32s(conv(s[0]), conv(s[1]), conv(s[2]), conv(s[3])),
+        None => miss(),
+    }
+}
+
+/// Reads one texel of `data` as register-held lanes. A short storage reads
+/// [`deferred_zero_texel`] when `deferred` is set and zero lanes otherwise.
+#[inline(always)]
+fn texel_fmt_lanes(data: &TexelData, format: TexFormat, index: usize, deferred: bool) -> Lane4 {
+    let miss = || {
+        if deferred {
+            let z = deferred_zero_texel(format);
+            Lane4::from_f32s(z[0], z[1], z[2], z[3])
+        } else {
+            Lane4::zero()
+        }
+    };
     match data {
-        TexelData::U8(d) => {
-            let base = index * 4;
-            match d.get(base..base + 4) {
-                Some(s) if format.is_u8_integer() => {
-                    let signed = format.is_signed_integer();
-                    [
-                        u8_int_to_lane(s[0], signed),
-                        u8_int_to_lane(s[1], signed),
-                        u8_int_to_lane(s[2], signed),
-                        u8_int_to_lane(s[3], signed),
-                    ]
-                }
-                Some(s) => [from_u8(s[0]), from_u8(s[1]), from_u8(s[2]), from_u8(s[3])],
-                None => deferred_zero_texel(format),
-            }
+        TexelData::U8(d) if format.is_u8_integer() => {
+            let signed = format.is_signed_integer();
+            lanes4(d, index, |b| u8_int_to_lane(b, signed), miss)
         }
-        TexelData::F32(d) => {
-            let base = index * 4;
-            match d.get(base..base + 4) {
-                Some(s) => [s[0], s[1], s[2], s[3]],
-                None => deferred_zero_texel(format),
-            }
-        }
-        TexelData::F16(d) => {
-            let base = index * 4;
-            match d.get(base..base + 4) {
-                Some(s) => [
-                    f16_to_f32(s[0]),
-                    f16_to_f32(s[1]),
-                    f16_to_f32(s[2]),
-                    f16_to_f32(s[3]),
-                ],
-                None => deferred_zero_texel(format),
-            }
-        }
+        TexelData::U8(d) => lanes4(d, index, from_u8, miss),
+        TexelData::F32(d) => lanes4(d, index, core::convert::identity, miss),
+        TexelData::F16(d) => lanes4(d, index, f16_to_f32, miss),
         TexelData::Depth(d) => match d.get(index) {
-            Some(&v) => [v, v, v, 1.0],
-            None => [0.0, 0.0, 0.0, 1.0],
+            Some(&v) => Lane4::from_f32s(v, v, v, 1.0),
+            None => miss(),
         },
         TexelData::R32F(d) => match d.get(index) {
-            Some(&v) => [v, 0.0, 0.0, 1.0],
-            None => [0.0, 0.0, 0.0, 1.0],
+            Some(&v) => Lane4::from_f32s(v, 0.0, 0.0, 1.0),
+            None => miss(),
         },
         TexelData::Rg32F(d) => {
             let base = index * 2;
             match d.get(base..base + 2) {
-                Some(s) => [s[0], s[1], 0.0, 1.0],
-                None => [0.0, 0.0, 0.0, 1.0],
+                Some(s) => Lane4::from_f32s(s[0], s[1], 0.0, 1.0),
+                None => miss(),
             }
         }
         TexelData::R8(d) => match d.get(index) {
             Some(&v) => {
                 let v = from_u8(v);
                 match format {
-                    TexFormat::Alpha8 => [0.0, 0.0, 0.0, v],
-                    TexFormat::Luminance8 => [v, v, v, 1.0],
-                    _ => [v, 0.0, 0.0, 1.0],
+                    TexFormat::Alpha8 => Lane4::from_f32s(0.0, 0.0, 0.0, v),
+                    TexFormat::Luminance8 => Lane4::from_f32s(v, v, v, 1.0),
+                    _ => Lane4::from_f32s(v, 0.0, 0.0, 1.0),
                 }
             }
-            None => deferred_zero_texel(format),
+            None => miss(),
         },
         TexelData::Rg8(d) => {
             let base = index * 2;
@@ -1316,32 +1101,41 @@ pub(super) fn read_texel_fmt(data: &TexelData, format: TexFormat, index: usize) 
                 Some(s) => {
                     let (r, g) = (from_u8(s[0]), from_u8(s[1]));
                     if format == TexFormat::LuminanceAlpha8 {
-                        [r, r, r, g]
+                        Lane4::from_f32s(r, r, r, g)
                     } else {
-                        [r, g, 0.0, 1.0]
+                        Lane4::from_f32s(r, g, 0.0, 1.0)
                     }
                 }
-                None => deferred_zero_texel(format),
+                None => miss(),
             }
         }
         TexelData::Rgb8(d) => {
             let base = index * 3;
             match d.get(base..base + 3) {
-                Some(s) => [from_u8(s[0]), from_u8(s[1]), from_u8(s[2]), 1.0],
-                None => [0.0, 0.0, 0.0, 1.0],
+                Some(s) => Lane4::from_f32s(from_u8(s[0]), from_u8(s[1]), from_u8(s[2]), 1.0),
+                None => miss(),
             }
         }
         TexelData::Rgb565(d) => match d.get(index) {
-            Some(&v) => [
+            Some(&v) => Lane4::from_f32s(
                 from_u8(expand565_r(v)),
                 from_u8(expand565_g(v)),
                 from_u8(expand565_b(v)),
                 1.0,
-            ],
-            None => [0.0, 0.0, 0.0, 1.0],
+            ),
+            None => miss(),
         },
-        TexelData::Compressed(b) => b.decode_texel(index),
+        TexelData::Compressed(b) => {
+            let c = b.decode_texel(index);
+            Lane4::from_f32s(c[0], c[1], c[2], c[3])
+        }
     }
+}
+
+/// Reads one texel, expanding a compact payload through `format` so the result matches the
+/// RGBA texels the equivalent `U8`/`F32` storage would have held.
+pub(super) fn read_texel_fmt(data: &TexelData, format: TexFormat, index: usize) -> [f32; 4] {
+    texel_fmt_lanes(data, format, index, true).to_f32s()
 }
 
 /// Reads one texel of `level`, applying the channel expansion its format needs.
@@ -1364,112 +1158,14 @@ pub(super) fn read_level_srgb_texel(level: &MipLevel, index: usize) -> [f32; 4] 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]
 pub(super) fn read_level_texel_lane_inline(level: &MipLevel, index: usize) -> Lane4 {
-    match &level.data {
-        TexelData::U8(d) => {
-            let base = index * 4;
-            match d.get(base..base + 4) {
-                Some(s) if level.format.is_u8_integer() => {
-                    let signed = level.format.is_signed_integer();
-                    Lane4::from_f32s(
-                        u8_int_to_lane(s[0], signed),
-                        u8_int_to_lane(s[1], signed),
-                        u8_int_to_lane(s[2], signed),
-                        u8_int_to_lane(s[3], signed),
-                    )
-                }
-                Some(s) => {
-                    Lane4::from_f32s(from_u8(s[0]), from_u8(s[1]), from_u8(s[2]), from_u8(s[3]))
-                }
-                None => Lane4::zero(),
-            }
-        }
-        TexelData::F32(d) => {
-            let base = index * 4;
-            match d.get(base..base + 4) {
-                Some(s) => Lane4::from_f32s(s[0], s[1], s[2], s[3]),
-                None => Lane4::zero(),
-            }
-        }
-        TexelData::F16(d) => {
-            let base = index * 4;
-            match d.get(base..base + 4) {
-                Some(s) => Lane4::from_f32s(
-                    f16_to_f32(s[0]),
-                    f16_to_f32(s[1]),
-                    f16_to_f32(s[2]),
-                    f16_to_f32(s[3]),
-                ),
-                None => Lane4::zero(),
-            }
-        }
-        TexelData::Depth(d) => match d.get(index) {
-            Some(&v) => Lane4::from_f32s(v, v, v, 1.0),
-            None => Lane4::zero(),
-        },
-        TexelData::R32F(d) => match d.get(index) {
-            Some(&v) => Lane4::from_f32s(v, 0.0, 0.0, 1.0),
-            None => Lane4::zero(),
-        },
-        TexelData::Rg32F(d) => {
-            let base = index * 2;
-            match d.get(base..base + 2) {
-                Some(s) => Lane4::from_f32s(s[0], s[1], 0.0, 1.0),
-                None => Lane4::zero(),
-            }
-        }
-        TexelData::R8(d) => match d.get(index) {
-            Some(&v) => {
-                let v = from_u8(v);
-                match level.format {
-                    TexFormat::Alpha8 => Lane4::from_f32s(0.0, 0.0, 0.0, v),
-                    TexFormat::Luminance8 => Lane4::from_f32s(v, v, v, 1.0),
-                    _ => Lane4::from_f32s(v, 0.0, 0.0, 1.0),
-                }
-            }
-            None => Lane4::zero(),
-        },
-        TexelData::Rg8(d) => {
-            let base = index * 2;
-            match d.get(base..base + 2) {
-                Some(s) => {
-                    let (r, g) = (from_u8(s[0]), from_u8(s[1]));
-                    if level.format == TexFormat::LuminanceAlpha8 {
-                        Lane4::from_f32s(r, r, r, g)
-                    } else {
-                        Lane4::from_f32s(r, g, 0.0, 1.0)
-                    }
-                }
-                None => Lane4::zero(),
-            }
-        }
-        TexelData::Rgb8(d) => {
-            let base = index * 3;
-            match d.get(base..base + 3) {
-                Some(s) => Lane4::from_f32s(from_u8(s[0]), from_u8(s[1]), from_u8(s[2]), 1.0),
-                None => Lane4::zero(),
-            }
-        }
-        TexelData::Rgb565(d) => match d.get(index) {
-            Some(&v) => Lane4::from_f32s(
-                from_u8(expand565_r(v)),
-                from_u8(expand565_g(v)),
-                from_u8(expand565_b(v)),
-                1.0,
-            ),
-            None => Lane4::zero(),
-        },
-        TexelData::Compressed(b) => {
-            let c = b.decode_texel(index);
-            Lane4::from_f32s(c[0], c[1], c[2], c[3])
-        }
-    }
+    texel_fmt_lanes(&level.data, level.format, index, false)
 }
 
 /// Host replay of [`read_level_texel_lane_inline`].
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
 pub(super) fn read_level_texel_lane_inline(level: &MipLevel, index: usize) -> Lane4 {
-    let c = read_level_texel(level, index);
+    let c = read_texel_fmt(&level.data, level.format, index);
     Lane4::from_f32s(c[0], c[1], c[2], c[3])
 }
 
@@ -1705,23 +1401,17 @@ pub(super) fn write_texel(data: &mut TexelData, index: usize, rgba: [f32; 4]) {
     match data {
         TexelData::U8(d) => {
             if let Some(s) = Rc::make_mut(d).get_mut(base..base + 4) {
-                for (slot, v) in s.iter_mut().zip(rgba) {
-                    *slot = to_u8(v);
-                }
+                s.copy_from_slice(&rgba.map(to_u8));
             }
         }
         TexelData::F32(d) => {
             if let Some(s) = Rc::make_mut(d).get_mut(base..base + 4) {
-                for (slot, v) in s.iter_mut().zip(rgba) {
-                    *slot = v;
-                }
+                s.copy_from_slice(&rgba);
             }
         }
         TexelData::F16(d) => {
             if let Some(s) = Rc::make_mut(d).get_mut(base..base + 4) {
-                for (slot, v) in s.iter_mut().zip(rgba) {
-                    *slot = f32_to_f16(v);
-                }
+                s.copy_from_slice(&rgba.map(f32_to_f16));
             }
         }
         TexelData::R32F(d) => {
