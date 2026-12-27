@@ -279,6 +279,24 @@ impl DocumentStyles {
     }
 }
 
+/// Builds the document index on the heap; its ~3 KB temp stays out of entry frames.
+#[inline(never)]
+fn boxed_rule_index<M: MediaEnv>(
+    ua_css: &str,
+    author_sheets: &[&str],
+    media: &M,
+    limits: &StyleLimits,
+    presence: Option<&DocPresence>,
+) -> Box<RuleIndex> {
+    Box::new(build_rule_index_with_presence(
+        ua_css,
+        author_sheets,
+        media,
+        limits,
+        presence,
+    ))
+}
+
 pub fn resolve_document<D: DomView, M: MediaEnv, F: FontMetrics>(
     dom: &D,
     media: &M,
@@ -287,7 +305,7 @@ pub fn resolve_document<D: DomView, M: MediaEnv, F: FontMetrics>(
     author_sheets: &[&str],
 ) -> DocumentStyles {
     let presence = scan_doc_presence(dom);
-    let index = build_rule_index_with_presence(
+    let index = boxed_rule_index(
         &config.ua_stylesheet,
         author_sheets,
         media,
@@ -334,7 +352,13 @@ pub fn restyle_subtree<D: DomView, M: MediaEnv, F: FontMetrics>(
     author_sheets: &[&str],
 ) {
     styles.pool.reset_pass_counters();
-    let index = build_rule_index(&config.ua_stylesheet, author_sheets, media, &config.limits);
+    let index = boxed_rule_index(
+        &config.ua_stylesheet,
+        author_sheets,
+        media,
+        &config.limits,
+        None,
+    );
     let mut resolver = Resolver::new_with_presence(
         dom,
         &index,
@@ -627,6 +651,17 @@ fn push_frame(
     frame.parent_structural = parent_structural;
     frame.elem_count = elem_count;
     stack.push(frame);
+}
+
+/// Ancestor context of a restyle root: parent style, filter and structural flags.
+struct RestyleRoot {
+    parent_style: StyleId,
+    parent_flex_grid: bool,
+    filter: AncestorFilter,
+    depth: u32,
+    anc_structural: bool,
+    parent_structural: bool,
+    table_has_cellpadding: bool,
 }
 
 /// A contents box passes its parent's flex/grid flag down instead of starting a new one.
@@ -1106,20 +1141,11 @@ impl<'a, D: DomView> Resolver<'a, D> {
         self.restyle_from_with(root, styles, None, false)
     }
 
-    fn restyle_from_with(
-        &mut self,
-        root: NodeId,
-        styles: &mut DocumentStyles,
-        known_siblings: Option<(u32, u32)>,
-        prune_descendants: bool,
-    ) -> usize {
-        self.is_restyle = true;
+    /// Walks a restyle root's parent chain once; cold, one call per restyle entry.
+    #[cold]
+    #[inline(never)]
+    fn prepare_restyle_root(&mut self, root: NodeId, styles: &mut DocumentStyles) -> RestyleRoot {
         let dom = self.dom;
-        let old_root = styles.node_styles.get(root.as_usize()).copied();
-        let all_old = styles.node_styles.len() >= dom.node_count();
-        styles
-            .node_styles
-            .resize(dom.node_count(), StyleId::INITIAL);
         let parent_node = dom.parent(root);
         let parent_style = parent_node.map_or(StyleId::INITIAL, |p| styles.style_for(p.as_usize()));
         let mut chain = Vec::new();
@@ -1129,9 +1155,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
             current = dom.parent(node);
         }
         if let Some(&node) = chain.iter().rev().find(|&&node| dom.is_element(node)) {
-            let boxed = *styles.pool.get(styles.style_for(node.as_usize()));
-            self.env.root_font_size = boxed.font_size;
-            styles.pool.root_line_height = line_height_or_fallback(&boxed);
+            let boxed = styles.pool.get(styles.style_for(node.as_usize()));
+            let (font_size, line_height) = (boxed.font_size, line_height_or_fallback(boxed));
+            self.env.root_font_size = font_size;
+            styles.pool.root_line_height = line_height;
         }
         let parent_flex_grid = chain
             .iter()
@@ -1167,24 +1194,50 @@ impl<'a, D: DomView> Resolver<'a, D> {
                 }
             }
         }
-        let root_depth = chain.len() as u32 + 1;
-        let root_pushed = self.has_scopes && self.enter_scopes(root, root_depth, filter);
         let anc_structural = chain_structural
             || (!self.index.structural_ancestor_masks.is_empty()
                 && self.ancestor_triggers_structural(filter));
-        let mut stack = vec![Frame {
+        RestyleRoot {
             parent_style,
-            parent_equiv: 1,
             parent_flex_grid,
             filter,
-            sibling_bloom: AncestorFilter::new(),
-            next: None,
-            depth: root_depth,
-            scope_undo_len: 0,
-            container_undo_len: 0,
+            depth: chain.len() as u32 + 1,
             anc_structural,
             parent_structural,
             table_has_cellpadding,
+        }
+    }
+
+    fn restyle_from_with(
+        &mut self,
+        root: NodeId,
+        styles: &mut DocumentStyles,
+        known_siblings: Option<(u32, u32)>,
+        prune_descendants: bool,
+    ) -> usize {
+        self.is_restyle = true;
+        let dom = self.dom;
+        let old_root = styles.node_styles.get(root.as_usize()).copied();
+        let all_old = styles.node_styles.len() >= dom.node_count();
+        styles
+            .node_styles
+            .resize(dom.node_count(), StyleId::INITIAL);
+        let prepared = self.prepare_restyle_root(root, styles);
+        let root_pushed =
+            self.has_scopes && self.enter_scopes(root, prepared.depth, prepared.filter);
+        let mut stack = vec![Frame {
+            parent_style: prepared.parent_style,
+            parent_equiv: 1,
+            parent_flex_grid: prepared.parent_flex_grid,
+            filter: prepared.filter,
+            sibling_bloom: AncestorFilter::new(),
+            next: None,
+            depth: prepared.depth,
+            scope_undo_len: 0,
+            container_undo_len: 0,
+            anc_structural: prepared.anc_structural,
+            parent_structural: prepared.parent_structural,
+            table_has_cellpadding: prepared.table_has_cellpadding,
             elem_index: 0,
             elem_count: 0,
         }];
@@ -1216,6 +1269,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         visited
     }
 
+    #[inline(never)]
     fn visit_node(
         &mut self,
         node: NodeId,
@@ -1608,6 +1662,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             .any(|&mask| filter.matches_mask(mask))
     }
 
+    #[inline(never)]
     fn scan_node_classes(
         &self,
         node: NodeId,
@@ -1703,7 +1758,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         bits
     }
 
-    #[inline]
+    #[inline(never)]
     fn lookup_share(
         &mut self,
         slot: usize,
@@ -3104,6 +3159,7 @@ fn collect_class_candidates<D: DomView>(
     });
 }
 
+#[inline(never)]
 fn gather_bucket_candidates<D: DomView>(
     query: &BucketQuery<'_, D>,
     out: &mut Candidates,
@@ -3140,14 +3196,7 @@ fn gather_bucket_candidates<D: DomView>(
         collect_class_candidates(dom, node, atoms, buckets, out, &mut seen, class_cache);
     }
     if !buckets.attr_ranges.is_empty() || !buckets.by_attr.is_empty() {
-        let used_attr_buckets = dom.for_each_attr_name(node, |attr| {
-            with_ascii_lower(attr, |lower| {
-                seen.add(out, buckets.rules_for_attr(atoms, lower));
-            });
-        });
-        if !used_attr_buckets {
-            extend_bucket(out, &buckets.by_attr);
-        }
+        extend_attr_candidates(dom, node, atoms, buckets, &mut seen, out);
     }
     extend_bucket(out, buckets.universal_rules());
     for &(idx, mask) in buckets.universal_anc_rules() {
@@ -3158,6 +3207,27 @@ fn gather_bucket_candidates<D: DomView>(
     if seen.overflow {
         shell_sort(out);
         out.dedup();
+    }
+}
+
+/// Adds attribute buckets; attribute selectors are rare, so this stays off the hot frame.
+#[cold]
+#[inline(never)]
+fn extend_attr_candidates<D: DomView>(
+    dom: &D,
+    node: NodeId,
+    atoms: &AtomTable,
+    buckets: &RuleBuckets,
+    seen: &mut SeenBuckets<'_>,
+    out: &mut Candidates,
+) {
+    let used_attr_buckets = dom.for_each_attr_name(node, |attr| {
+        with_ascii_lower(attr, |lower| {
+            seen.add(out, buckets.rules_for_attr(atoms, lower));
+        });
+    });
+    if !used_attr_buckets {
+        extend_bucket(out, &buckets.by_attr);
     }
 }
 
@@ -3550,6 +3620,20 @@ fn scan_node_attrs<'a, D: DomView>(
             has_sibling,
         };
     }
+    scan_node_attrs_slow(memo, dom, index, node, table_has_cellpadding, is_table)
+}
+
+/// Attributes with selectors or sharing tests; cold, most pages have neither.
+#[cold]
+#[inline(never)]
+fn scan_node_attrs_slow<'a, D: DomView>(
+    memo: &mut AttrMemo<'a>,
+    dom: &'a D,
+    index: &'a RuleIndex,
+    node: NodeId,
+    table_has_cellpadding: bool,
+    _is_table: bool,
+) -> NodeAttrScan {
     let is_cell = dom.tag_name(node).is_some_and(is_cell_tag);
     let mut has_hints = is_cell && table_has_cellpadding;
     let mut has_cellpadding = false;
