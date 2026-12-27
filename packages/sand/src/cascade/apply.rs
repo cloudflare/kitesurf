@@ -309,6 +309,7 @@ impl<'s> ApplyState<'s> {
         }
     }
 
+    #[inline(always)]
     fn cold_mut(&mut self) -> &mut ColdApplyState {
         self.cold.touched = true;
         self.cold
@@ -884,7 +885,49 @@ fn sort_winners(winners: &mut [WinnerEntry]) {
 #[cold]
 #[inline(never)]
 fn sort_winners_large(winners: &mut [WinnerEntry]) {
-    winners.sort_by_key(|w| w.key);
+    if winners.len() <= 24 {
+        insertion_sort_winners(winners);
+    } else {
+        merge_sort_winners(winners);
+    }
+}
+
+fn insertion_sort_winners(winners: &mut [WinnerEntry]) {
+    for i in 1..winners.len() {
+        let mut j = i;
+        while j > 0 && winners[j - 1].key > winners[j].key {
+            winners.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+}
+
+fn merge_sort_winners(winners: &mut [WinnerEntry]) {
+    let len = winners.len();
+    let mut buf = vec![winners[0]; len];
+    let mut width = 1;
+    while width < len {
+        for (chunk, out) in winners.chunks_mut(2 * width).zip(buf.chunks_mut(2 * width)) {
+            let (left, right) = chunk.split_at_mut(width.min(chunk.len()));
+            merge_runs(left, right, out);
+        }
+        winners.copy_from_slice(&buf);
+        width *= 2;
+    }
+}
+
+fn merge_runs(left: &[WinnerEntry], right: &[WinnerEntry], out: &mut [WinnerEntry]) {
+    let (mut i, mut j) = (0usize, 0usize);
+    for slot in out {
+        let take_left = j >= right.len() || (i < left.len() && left[i].key <= right[j].key);
+        if take_left {
+            *slot = left[i];
+            i += 1;
+        } else {
+            *slot = right[j];
+            j += 1;
+        }
+    }
 }
 
 fn expand_pending(
@@ -1413,7 +1456,7 @@ where
     }
 }
 
-#[inline]
+#[inline(always)]
 fn set_slot<T>(slice: &mut [T], index: usize, value: T) {
     if let Some(slot) = slice.get_mut(index) {
         *slot = value;
@@ -2231,11 +2274,13 @@ fn apply_early_resolved(
     }
 }
 
+#[inline(always)]
 fn set<T>(slot: &mut T, value: T) -> bool {
     *slot = value;
     true
 }
 
+#[inline(always)]
 fn scaled(value: f32, factor: f64) -> LengthPct {
     LengthPct::Px((f64::from(value) * factor) as f32)
 }

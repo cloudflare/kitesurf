@@ -283,6 +283,7 @@ pub fn matches_selector_list<D: DomView>(
         .max()
 }
 
+#[inline(always)]
 fn tree_parent<D: DomView>(dom: &D, node: NodeId) -> Option<NodeId> {
     if dom.has_shadow_roots() {
         dom.flat_parent(node)
@@ -345,6 +346,7 @@ fn match_ops_element<D: DomView>(
     }
 }
 
+#[inline(always)]
 fn prev_element_sibling<D: DomView>(dom: &D, node: NodeId) -> Option<NodeId> {
     element_sibling(dom, node, false)
 }
@@ -700,7 +702,7 @@ fn is_root<D: DomView>(dom: &D, node: NodeId) -> bool {
         .is_none_or(|parent| !dom.is_element(parent))
 }
 
-#[inline]
+#[inline(always)]
 fn sibling_step<D: DomView>(dom: &D, node: NodeId, forward: bool) -> Option<NodeId> {
     if forward {
         dom.next_sibling(node)
@@ -919,13 +921,13 @@ fn match_nth<D: DomView>(
 }
 
 /// Compares the leading byte inline so a mismatch does not call `memcmp`.
-#[inline]
+#[inline(always)]
 fn str_eq(actual: &str, expected: &str) -> bool {
     let (actual, expected) = (actual.as_bytes(), expected.as_bytes());
     actual.len() == expected.len() && actual.first() == expected.first() && actual == expected
 }
 
-#[inline]
+#[inline(always)]
 fn eq(actual: &str, expected: &str, ci: bool) -> bool {
     if ci {
         actual.eq_ignore_ascii_case(expected)

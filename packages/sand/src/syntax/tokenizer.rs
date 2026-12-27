@@ -10,10 +10,12 @@ use std::borrow::Cow;
 use crate::limits::StyleLimits;
 use crate::syntax::{Span, Token, TokenKind};
 
+#[inline(always)]
 fn off(pos: usize) -> u32 {
     pos.min(u32::MAX as usize) as u32
 }
 
+#[inline(always)]
 fn is_whitespace(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0c)
 }
@@ -45,20 +47,20 @@ const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
 const SPACES: u64 = 0x2020_2020_2020_2020;
 
 /// Per-byte high bit set where a byte of `w` is `>= k`; `w` must be ASCII.
-#[inline]
+#[inline(always)]
 fn byte_ge(w: u64, k: u8) -> u64 {
     (w | HIGH_BITS).wrapping_sub(u64::from_ne_bytes([k; 8])) & HIGH_BITS
 }
 
 /// Per-byte high bit set where a byte of `w` lies in `lo..=hi`.
-#[inline]
+#[inline(always)]
 fn byte_range(w: u64, lo: u8, hi: u8) -> u64 {
     byte_ge(w, lo) & !byte_ge(w, hi + 1)
 }
 
 /// True when all eight bytes of `w` are ASCII ident bytes: a letter, digit, `-`
 /// or `_`. Non-ASCII bytes and escapes fall back to the byte loop.
-#[inline]
+#[inline(always)]
 fn all_ascii_ident(w: u64) -> bool {
     if w & HIGH_BITS != 0 {
         return false;
@@ -72,6 +74,7 @@ fn all_ascii_ident(w: u64) -> bool {
     (alpha | rest) == HIGH_BITS
 }
 
+#[inline(always)]
 fn skip_digits(bytes: &[u8], mut pos: usize) -> usize {
     while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
         pos += 1;
@@ -312,7 +315,7 @@ fn starts_number_at(bytes: &[u8], pos: usize) -> bool {
     digit(p) || (bytes.get(p) == Some(&b'.') && digit(p + 1))
 }
 
-#[inline]
+#[inline(always)]
 fn take_byte(pos: &mut usize, kind: TokenKind) -> TokenKind {
     *pos += 1;
     kind

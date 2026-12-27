@@ -63,7 +63,7 @@ rust_library(
     crate_name = "sand",
     crate_root = "src/lib.rs",
     edition = "2021",
-    rustc_flags = ["-Copt-level=s"],
+    rustc_flags = ["-Copt-level=z"],
     tags = ["manual"],
     deps = _DEPS,
 )
