@@ -509,14 +509,15 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Read `node` with what is known of its SVG, and keep what the read adds to that. The second
-/// result asks for a layout, after which the caller has to read again.
-fn read_with<T>(
+/// Read `node` with what is known of its SVG, and keep what the read adds to that. The result
+/// asks for a layout, after which the caller has to read again.
+#[inline(never)]
+fn read_with(
     doc: &mut WaveDoc,
     node: NodeId,
     is_stale: bool,
-    read: impl Fn(&mut Reader<'_>, NodeId) -> T,
-) -> (T, bool) {
+    read: &mut dyn FnMut(&mut Reader<'_>, NodeId),
+) -> bool {
     if !is_stale {
         ensure_node_inline_shaped(doc, node);
     }
@@ -545,14 +546,14 @@ fn read_with<T>(
         scale,
         ..Measured::default()
     });
-    let value = read(&mut reader, node);
+    read(&mut reader, node);
     let wants_layout = reader.wants_layout.get();
     let Reader { measured, path, .. } = reader;
     if let Some(root) = root {
         svgs.insert(root, measured);
     }
     doc.svg_measurements = SvgMeasurements { svgs, path };
-    (value, wants_layout)
+    wants_layout
 }
 
 impl DomHandle {
@@ -565,8 +566,15 @@ impl DomHandle {
         let node = self.resolve_node_id(node_id)?;
         let is_stale = self.layout_dirty.boxes();
         let mut doc = self.doc.try_borrow_mut().ok()?;
-        let read = panic::AssertUnwindSafe(|| read_with(&mut doc, node, is_stale, read));
-        panic::catch_unwind(read).ok()
+        let mut slot: Option<T> = None;
+        let wants_layout = {
+            let mut fill = |reader: &mut Reader<'_>, node: NodeId| {
+                slot = Some(read(reader, node));
+            };
+            let run = || read_with(&mut doc, node, is_stale, &mut fill);
+            panic::catch_unwind(panic::AssertUnwindSafe(run)).ok()?
+        };
+        slot.map(|value| (value, wants_layout))
     }
 
     /// Most reads need new styles but no layout, and none needs the picture of the SVG, which would
