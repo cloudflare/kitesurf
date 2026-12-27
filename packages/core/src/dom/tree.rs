@@ -8,8 +8,9 @@ use std::panic;
 
 use html5ever::{local_name, LocalName, Namespace, QualName};
 use wasm_bindgen::prelude::*;
-use wave_dom::element::{ElementData, FormControlState, NamespaceId};
+use wave_dom::element::{ElementData, NamespaceId};
 use wave_dom::flat_tree::light_children;
+use wave_dom::serialize::is_attribute;
 use wave_dom::{Document, NodeKind, ShadowRootMode};
 
 use crate::NodeId;
@@ -268,598 +269,14 @@ pub(crate) fn collect_descendants_with_pseudos(
     collect_preorder(doc, start, out, node_handles, true);
 }
 
-fn is_void_element(local: &LocalName) -> bool {
-    matches!(
-        *local,
-        local_name!("area")
-            | local_name!("base")
-            | local_name!("br")
-            | local_name!("col")
-            | local_name!("embed")
-            | local_name!("hr")
-            | local_name!("img")
-            | local_name!("input")
-            | local_name!("link")
-            | local_name!("meta")
-            | local_name!("param")
-            | local_name!("source")
-            | local_name!("track")
-            | local_name!("wbr")
-    )
-}
-
-// With scripting on, the parser keeps <noscript> content as text, so it serializes unescaped
-// like the other raw-text elements; with it off, its children are real nodes.
-fn is_raw_text_element(local: &LocalName, scripting: bool) -> bool {
-    matches!(
-        *local,
-        local_name!("script")
-            | local_name!("style")
-            | local_name!("xmp")
-            | local_name!("iframe")
-            | local_name!("noembed")
-            | local_name!("noframes")
-            | local_name!("plaintext")
-    ) || (scripting && *local == local_name!("noscript"))
-}
-
-/// A step of a serialization that resumes across calls, so it holds ids rather than borrows.
-#[derive(Clone, Copy)]
-enum StreamStep {
-    Open(NodeId),
-    RawText(NodeId),
-    Close(NodeId),
-}
-
-// `Markup` is what outerHTML returns: the attributes as they are. `Snapshot` also carries the
-// checkedness a script or a click set, for a reader that parses the text into a new document.
-#[derive(Clone, Copy, PartialEq)]
-enum HtmlForm {
-    Markup,
-    Snapshot,
-}
-
-#[derive(Clone, Copy)]
-struct HtmlContext<'a> {
-    doc: &'a Document,
-    form: HtmlForm,
-    doctype: &'a str,
-    scripting: bool,
-    templates: &'a TemplateContents,
-    // getHTML's shadow roots to write as declarative `<template shadowrootmode>` children.
-    shadow_roots: Option<&'a ShadowRootsMarkup>,
-}
-
-/// A shadow root's options, written as the attributes of its declarative template.
-#[derive(Clone, Copy)]
-pub(crate) struct ShadowRootMarkup {
-    closed: bool,
-    delegates_focus: bool,
-    serializable: bool,
-    clonable: bool,
-}
-
-pub(crate) type ShadowRootsMarkup = std::collections::HashMap<NodeId, ShadowRootMarkup>;
-
-impl ShadowRootMarkup {
-    /// Flag bits from JS: closed (1), delegatesFocus (2), serializable (4), clonable (8).
-    fn from_bits(bits: u8) -> Self {
-        Self {
-            closed: bits & 1 != 0,
-            delegates_focus: bits & 2 != 0,
-            serializable: bits & 4 != 0,
-            clonable: bits & 8 != 0,
-        }
-    }
-
-    /// The template's start tag, in the attribute order of the HTML serialization algorithm.
-    fn start_tag(self) -> [&'static str; 5] {
-        let pick = |on: bool, s: &'static str| if on { s } else { "" };
-        [
-            if self.closed {
-                "<template shadowrootmode=\"closed\""
-            } else {
-                "<template shadowrootmode=\"open\""
-            },
-            pick(self.delegates_focus, " shadowrootdelegatesfocus=\"\""),
-            pick(self.serializable, " shadowrootserializable=\"\""),
-            pick(self.clonable, " shadowrootclonable=\"\""),
-            ">",
-        ]
-    }
-}
-
-/// The shadow root of `host` that this serialization writes, if any.
-fn shadow_root_to_write<'a>(
-    cx: HtmlContext<'a>,
-    host: NodeId,
-) -> Option<(NodeId, ShadowRootMarkup)> {
-    let roots = cx.shadow_roots?;
-    let id = cx.doc.attached_shadow_root_id(host)?;
-    cx.doc.links(id)?;
-    Some((id, *roots.get(&id)?))
-}
-
-pub(crate) type TemplateContents = std::collections::HashMap<NodeId, NodeId>;
-
-/// The node whose children to write: a moved template's content, or none for a template this
-/// walk already entered (in `entered`), which means the content holds its own template.
-pub(crate) fn serialized_children(
-    doc: &Document,
-    templates: &TemplateContents,
-    node: NodeId,
-    entered: &mut Vec<NodeId>,
-) -> Option<NodeId> {
-    let is_template = doc
-        .element(node)
-        .is_some_and(|data| data.local_name == local_name!("template"));
-    if !is_template {
-        return Some(node);
-    }
-    let contents = templates
-        .get(&node)
-        .copied()
-        .filter(|&id| doc.links(id).is_some())
-        .or_else(|| {
-            doc.template_contents(node)
-                .filter(|&id| doc.links(id).is_some())
-        });
-    let Some(contents) = contents else {
-        return Some(node);
-    };
-    if entered.contains(&node) {
-        return None;
-    }
-    entered.push(node);
-    Some(contents)
-}
-
-/// The node whose light children DOM reads expose: a parsed template's contents fragment while
-/// it still holds the parsed children, then the template element's own children.
-pub(crate) fn children_parent(doc: &Document, node: NodeId) -> NodeId {
-    let is_template = doc
-        .element(node)
-        .is_some_and(|data| data.ns.is_html() && &*data.local_name == "template");
-    if !is_template {
-        return node;
-    }
-    doc.template_contents(node)
-        .filter(|&id| {
-            doc.links(id)
-                .is_some_and(|links| links.first_child().is_some())
-        })
-        .unwrap_or(node)
-}
-
-/// Serializer output. A [`ByteCount`] pass sizes the `String` exactly, because growing a
-/// document-sized `String` by doubling raised the Wasm high-water mark by about twice its size.
-trait HtmlSink {
-    fn push_str(&mut self, s: &str);
-    fn push(&mut self, ch: char) {
-        self.push_str(ch.encode_utf8(&mut [0; 4]));
-    }
-}
-
-impl HtmlSink for String {
-    #[inline]
-    fn push_str(&mut self, s: &str) {
-        String::push_str(self, s);
-    }
-    #[inline]
-    fn push(&mut self, ch: char) {
-        String::push(self, ch);
-    }
-}
-
-struct ByteCount(usize);
-
-impl HtmlSink for ByteCount {
-    #[inline]
-    fn push_str(&mut self, s: &str) {
-        self.0 += s.len();
-    }
-    #[inline]
-    fn push(&mut self, ch: char) {
-        self.0 += ch.len_utf8();
-    }
-}
-
-fn is_tree_root(doc: &Document, node: NodeId) -> bool {
-    doc.links(node)
-        .is_some_and(|links| matches!(links.kind, NodeKind::Document | NodeKind::ShadowRoot))
-}
-
-/// `outerHTML` of `node`. A document or shadow root has no markup of its own, so it
-/// serializes its children.
-fn write_node_outer_html(cx: HtmlContext<'_>, node: NodeId, out: &mut dyn HtmlSink) {
-    let mut entered = Vec::new();
-    if is_tree_root(cx.doc, node) {
-        let mut cid = cx.doc.links(node).and_then(|links| links.first_child());
-        while let Some(id) = cid {
-            cid = cx.doc.links(id).and_then(|links| links.next_sibling);
-            write_outer_html(cx, id, out, &mut entered);
-        }
-    } else {
-        write_outer_html(cx, node, out, &mut entered);
-    }
-}
-
-fn write_inner_html(cx: HtmlContext<'_>, node: NodeId, out: &mut dyn HtmlSink) {
-    let raw_text = cx
-        .doc
-        .element(node)
-        .is_some_and(|data| is_raw_text_element(&data.local_name, cx.scripting));
-    let mut entered = Vec::new();
-    if let Some((root, markup)) = shadow_root_to_write(cx, node) {
-        for part in markup.start_tag() {
-            out.push_str(part);
-        }
-        let mut cid = cx.doc.links(root).and_then(|links| links.first_child());
-        while let Some(id) = cid {
-            cid = cx.doc.links(id).and_then(|links| links.next_sibling);
-            write_outer_html(cx, id, out, &mut entered);
-        }
-        out.push_str("</template>");
-    }
-    let Some(children_parent) = serialized_children(cx.doc, cx.templates, node, &mut entered)
-    else {
-        return;
-    };
-    let mut cid = cx
-        .doc
-        .links(children_parent)
-        .and_then(|links| links.first_child());
-    while let Some(id) = cid {
-        cid = cx.doc.links(id).and_then(|links| links.next_sibling);
-        let is_text = cx
-            .doc
-            .links(id)
-            .is_some_and(|links| links.kind == NodeKind::Text);
-        if raw_text && is_text {
-            out.push_str(cx.doc.text(id).unwrap_or(""));
-        } else {
-            write_outer_html(cx, id, out, &mut entered);
-        }
-    }
-}
-
-/// Runs the same writer twice: once to count bytes, then into a `String` with that capacity
-/// plus `spare` bytes.
-fn serialize_exact<'a>(
-    cx: HtmlContext<'a>,
-    node: NodeId,
-    write: fn(HtmlContext<'a>, NodeId, &mut dyn HtmlSink),
-    spare: usize,
-) -> String {
-    let mut bytes = ByteCount(0);
-    write(cx, node, &mut bytes);
-    let mut out = String::with_capacity(bytes.0 + spare);
-    write(cx, node, &mut out);
-    debug_assert_eq!(out.len(), bytes.0);
-    out
-}
-
-/// Whether `s` matches the JS regex `/^(?:\s|<!--(?:(?!-->)[\s\S])*-->)*<!doctype\b/i`, the
-/// page-script source scan: whitespace and comments, each comment ending at its first `-->`.
-pub(crate) fn matches_leading_doctype(s: &str) -> bool {
-    leading_doctype(s, true) == Some(true)
-}
-
-/// [`matches_leading_doctype`] where `s` may be only a prefix (`complete` false) of the input;
-/// `None` when that prefix is too short to decide.
-fn leading_doctype(s: &str, complete: bool) -> Option<bool> {
-    // "<!doctype" plus the byte that must not continue the word.
-    const LOOKAHEAD: usize = 10;
-    // Running out of input decides only when `s` is the whole input.
-    let undecided = if complete { Some(false) } else { None };
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    loop {
-        let rest = &bytes[i..];
-        if !complete && rest.len() < LOOKAHEAD {
-            return None;
-        }
-        if rest.len() >= 9
-            && rest[..9].eq_ignore_ascii_case(b"<!doctype")
-            && !rest
-                .get(9)
-                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        {
-            return Some(true);
-        }
-        if rest.starts_with(b"<!--") {
-            // The body starts after the opener, so `<!---->` is one empty comment.
-            let Some(end) = rest[4..].windows(3).position(|w| w == b"-->") else {
-                return undecided;
-            };
-            i += 4 + end + 3;
-            continue;
-        }
-        match s[i..].chars().next() {
-            Some(ch) if is_js_whitespace(ch) => i += ch.len_utf8(),
-            Some(_) => return Some(false),
-            None => return undecided,
-        }
-    }
-}
-
-/// JS `\s` outside Unicode mode.
-fn is_js_whitespace(ch: char) -> bool {
-    matches!(
-        ch,
-        '\t' | '\n' | '\u{000B}' | '\u{000C}' | '\r' | ' ' | '\u{00A0}' | '\u{1680}' | '\u{2000}'
-            ..='\u{200A}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202F}'
-                | '\u{205F}'
-                | '\u{3000}'
-                | '\u{FEFF}'
-    )
-}
-
-// No recursion: a deeply nested DOM overflowed the wasm call stack. The position lives in
-// the tree's own links, so a wide parent costs no list of pending children either.
-fn write_outer_html(
-    cx: HtmlContext<'_>,
-    root: NodeId,
-    out: &mut dyn HtmlSink,
-    entered: &mut Vec<NodeId>,
-) {
-    let mut contents = Vec::new();
-    let mut node = root;
-    loop {
-        let child = if node != root && is_raw_text(cx, node) {
-            out.push_str(cx.doc.text(node).unwrap_or(""));
-            None
-        } else {
-            enter_node(cx, node, out, entered, &mut contents)
-        };
-        match child.or_else(|| leave_node(cx, root, node, out, &mut contents)) {
-            Some(next) => node = next,
-            None => return,
-        }
-    }
-}
-
-fn is_raw_text(cx: HtmlContext<'_>, node: NodeId) -> bool {
-    cx.doc
-        .links(node)
-        .filter(|links| links.kind == NodeKind::Text)
-        .and_then(|links| cx.doc.element(links.parent?))
-        .is_some_and(|parent| is_raw_text_element(&parent.local_name, cx.scripting))
-}
-
-/// Writes `node` up to the first node inside it, which it returns, or whole if it is empty.
-/// `contents` gains a (content, template) pair when that node is a moved template's content.
-fn enter_node(
-    cx: HtmlContext<'_>,
-    node: NodeId,
-    out: &mut dyn HtmlSink,
-    entered: &mut Vec<NodeId>,
-    contents: &mut Vec<(NodeId, NodeId)>,
-) -> Option<NodeId> {
-    let doc = cx.doc;
-    let first_child = |id: NodeId| doc.links(id).and_then(|links| links.first_child());
-    let data = write_node_open(cx, node, out)?;
-    let parent = serialized_children(doc, cx.templates, node, entered);
-    // A host's declarative template comes before its children, which leave_node then turns to.
-    // No template element can be a host, so those are always the host's own children.
-    if let Some((shadow, markup)) = shadow_root_to_write(cx, node) {
-        for part in markup.start_tag() {
-            out.push_str(part);
-        }
-        let child = first_child(shadow);
-        if child.is_some() {
-            return child;
-        }
-        out.push_str("</template>");
-    }
-    let child = parent.and_then(first_child);
-    if child.is_none() {
-        write_end_tag(data, out);
-    } else if let Some(content) = parent.filter(|&parent| parent != node) {
-        contents.push((content, node));
-    }
-    child
-}
-
-/// The node that follows `node` and its subtree within `root`, after writing the end tags
-/// in between. A moved template's content has no parent link, so `contents` leads back out.
-fn leave_node(
-    cx: HtmlContext<'_>,
-    root: NodeId,
-    mut node: NodeId,
-    out: &mut dyn HtmlSink,
-    contents: &mut Vec<(NodeId, NodeId)>,
-) -> Option<NodeId> {
-    let doc = cx.doc;
-    // A template inside its own content is `root` again before the walk is done.
-    // Only the outermost one ends it, once every content entered is left.
-    while node != root || !contents.is_empty() {
-        let links = doc.links(node)?;
-        if links.next_sibling.is_some() {
-            return links.next_sibling;
-        }
-        let parent = links.parent?;
-        node = contents
-            .pop_if(|&mut (content, _)| content == parent)
-            .map_or(parent, |(_, template)| template);
-        if let Some(shadow) = doc.shadow_root_data(node) {
-            out.push_str("</template>");
-            node = shadow.host;
-            let child = doc.links(node)?.first_child();
-            if child.is_some() {
-                return child;
-            }
-        }
-        write_end_tag(doc.element(node)?, out);
-    }
-    None
-}
-
-fn write_end_tag(data: &ElementData, out: &mut dyn HtmlSink) {
-    out.push_str("</");
-    out.push_str(&data.local_name);
-    out.push('>');
-}
-
-/// Writes what comes before `node`'s content and queues the rest. Page JS can move nodes
-/// between pulls, so the stream keeps the ids it has yet to write rather than follow links.
-fn open_stream_node(
-    cx: HtmlContext<'_>,
-    node: NodeId,
-    out: &mut dyn HtmlSink,
-    stack: &mut Vec<StreamStep>,
-    entered: &mut Vec<NodeId>,
-) {
-    if is_tree_root(cx.doc, node) {
-        push_stream_children(cx.doc, node, false, stack);
-        return;
-    }
-    let Some(data) = write_node_open(cx, node, out) else {
-        return;
-    };
-    stack.push(StreamStep::Close(node));
-    let raw_text = is_raw_text_element(&data.local_name, cx.scripting);
-    if let Some(parent) = serialized_children(cx.doc, cx.templates, node, entered) {
-        push_stream_children(cx.doc, parent, raw_text, stack);
-    }
-}
-
-fn push_stream_children(
-    doc: &Document,
-    parent: NodeId,
-    raw_text: bool,
-    stack: &mut Vec<StreamStep>,
-) {
-    let mut cid = doc.last_child(parent);
-    while let Some(id) = cid {
-        cid = doc.prev_sibling(id);
-        let is_text = doc
-            .links(id)
-            .is_some_and(|links| links.kind == NodeKind::Text);
-        if raw_text && is_text {
-            if doc.text(id).is_some() {
-                stack.push(StreamStep::RawText(id));
-            }
-        } else if doc.links(id).is_some() {
-            stack.push(StreamStep::Open(id));
-        }
-    }
-}
-
-fn is_attribute(doc: &Document, node: NodeId) -> Option<&str> {
-    doc.attr(node, &LocalName::from("is"))
-}
-
-/// Writes `node` whole, or only the start tag of an element that can have content. Returns
-/// that element: its content and end tag are left to the caller.
-fn write_node_open<'a>(
-    cx: HtmlContext<'a>,
-    node: NodeId,
-    out: &mut dyn HtmlSink,
-) -> Option<&'a ElementData> {
-    let doc = cx.doc;
-    match doc.links(node)?.kind {
-        NodeKind::DocumentType => out.push_str(cx.doctype),
-        NodeKind::Comment => {
-            out.push_str("<!--");
-            out.push_str(doc.text(node).unwrap_or(""));
-            out.push_str("-->");
-        }
-        NodeKind::Text => write_escaped::<false>(doc.text(node).unwrap_or(""), out),
-        NodeKind::Element => {
-            let data = doc.element(node)?;
-            out.push('<');
-            out.push_str(&data.local_name);
-            // Markup has no other place for the value, so it reads as an attribute there.
-            // An attribute that the page set itself wins.
-            let is_value = data.is_value();
-            if let Some(is) = is_value.filter(|_| is_attribute(doc, node).is_none()) {
-                out.push_str(" is=\"");
-                write_escaped::<true>(is, out);
-                out.push('"');
-            }
-            // Checkedness lives outside the attributes, so a snapshot writes it as one and
-            // drops the attribute it replaces; outerHTML never reflects it, as in a browser.
-            let live_checked = match cx.form {
-                HtmlForm::Markup => None,
-                HtmlForm::Snapshot => match doc.form_control_state(node) {
-                    Some(FormControlState::Checkbox { checked, .. }) => Some(*checked),
-                    Some(FormControlState::Radio { checked }) => Some(*checked),
-                    _ => None,
-                },
-            };
-            if live_checked == Some(true) {
-                out.push_str(" checked=\"\"");
-            }
-            let pool = doc.attr_pool();
-            for (slot, attr) in (data.attr_start..).zip(pool.attrs(data)) {
-                if live_checked.is_some() && &*attr.local == "checked" {
-                    continue;
-                }
-                out.push(' ');
-                // A foreign attribute keeps its prefix: xlink:href is not href. The parser gives a
-                // bare xmlns the empty prefix, which must not become ":xmlns".
-                if let Some(prefix) = pool.prefix(slot).map(|p| &**p).filter(|p| !p.is_empty()) {
-                    out.push_str(prefix);
-                    out.push(':');
-                }
-                out.push_str(&attr.local);
-                out.push_str("=\"");
-                write_escaped::<true>(doc.strings().get(attr.value), out);
-                out.push('"');
-            }
-            out.push('>');
-
-            return (!is_void_element(&data.local_name)).then_some(data);
-        }
-        _ => {}
-    }
-    None
-}
-
-// The HTML serialization of text, or of an attribute value, which also escapes quotes. Both
-// escape `<` and `>`, as browsers do, so neither reads as markup when parsed again.
-fn write_escaped<const ATTR: bool>(s: &str, out: &mut dyn HtmlSink) {
-    // The bytes that can start an escape: & " < >, and 0xC2, which leads U+00A0 in UTF-8.
-    // A table costs one load a byte where a match on five values costs a comparison each.
-    const ESCAPES: [bool; 256] = {
-        let mut table = [false; 256];
-        let mut i = 0;
-        let bytes = *b"&\"<>\xC2";
-        while i < bytes.len() {
-            table[bytes[i] as usize] = true;
-            i += 1;
-        }
-        table
-    };
-    let bytes = s.as_bytes();
-    let (mut start, mut at) = (0, 0);
-    while at < bytes.len() {
-        if !ESCAPES[bytes[at] as usize] {
-            at += 1;
-            continue;
-        }
-        let (entity, width) = match bytes[at] {
-            b'&' => ("&amp;", 1),
-            b'"' if ATTR => ("&quot;", 1),
-            b'<' => ("&lt;", 1),
-            b'>' => ("&gt;", 1),
-            0xC2 if bytes.get(at + 1) == Some(&0xA0) => ("&nbsp;", 2),
-            _ => {
-                at += 1;
-                continue;
-            }
-        };
-        out.push_str(&s[start..at]);
-        out.push_str(entity);
-        at += width;
-        start = at;
-    }
-    out.push_str(&s[start..]);
-}
+pub(crate) use wave_dom::serialize::{
+    children_parent, matches_leading_doctype, serialized_children, TemplateContents,
+};
+use wave_dom::serialize::{
+    leading_doctype, open_stream_node, serialize_exact, write_end_tag, write_inner_html,
+    write_node_outer_html, HtmlContext, HtmlForm, HtmlSink, ShadowRootMarkup, ShadowRootsMarkup,
+    StreamStep,
+};
 
 /// Serialized bytes that JS copies out in bounded chunks. The buffer is freed on the call after
 /// the last chunk, once JS has copied that chunk.
@@ -1117,6 +534,7 @@ impl OuterHtmlStream {
                         scripting: self.scripting,
                         templates,
                         shadow_roots: None,
+                        escape_comments: false,
                     };
                     let (sink, stack) = (&mut self.sink, &mut self.stack);
                     open_stream_node(cx, id, sink, stack, &mut self.entered);
@@ -1134,7 +552,7 @@ impl OuterHtmlStream {
                     }
                 }
                 StreamStep::Close(id) => match doc.element(id) {
-                    Some(data) => write_end_tag(data, &mut self.sink),
+                    Some(data) => write_end_tag(doc, data, &mut self.sink),
                     None => {
                         self.torn = true;
                         return;
@@ -1293,6 +711,7 @@ impl DomHandle {
             scripting: self.scripting,
             templates: &templates,
             shadow_roots: None,
+            escape_comments: false,
         };
         write_node_outer_html(cx, internal_id, &mut probe);
         drop(doc);
@@ -1862,6 +1281,7 @@ impl DomHandle {
             scripting,
             templates: &templates,
             shadow_roots: None,
+            escape_comments: false,
         };
         serialize_exact(cx, internal_id, write_node_outer_html, 0)
     }
@@ -1886,6 +1306,7 @@ impl DomHandle {
             scripting: self.scripting,
             templates: &templates,
             shadow_roots: None,
+            escape_comments: false,
         };
         let mut out = serialize_exact(
             cx,
@@ -1927,6 +1348,7 @@ impl DomHandle {
             scripting,
             templates: &templates,
             shadow_roots: None,
+            escape_comments: false,
         };
         serialize_exact(cx, internal_id, write_inner_html, 0)
     }
@@ -1957,6 +1379,7 @@ impl DomHandle {
             scripting: self.scripting && !scriptless,
             templates: &templates,
             shadow_roots: Some(&shadow_roots),
+            escape_comments: false,
         };
         serialize_exact(cx, internal_id, write_inner_html, 0)
     }

@@ -10,7 +10,6 @@ mod attr_references;
 pub mod arena;
 pub mod child_changes;
 mod child_lists;
-pub mod counters;
 mod css_compat;
 pub mod element;
 pub mod flat_tree;
@@ -24,6 +23,7 @@ mod presentational_hints;
 mod restyle_reads_tests;
 mod rule_change;
 mod selector_features;
+pub mod serialize;
 mod shadow_restyle;
 mod sheet_sets;
 mod simple_query;
@@ -3812,12 +3812,6 @@ impl Document {
         self.style_depends_on_state(ElementState::HOVER)
     }
 
-    /// Return the hovered node, if any.
-    #[inline]
-    pub fn get_hover_node_id(&self) -> Option<NodeId> {
-        self.rare_doc.as_deref().and_then(|rare| rare.hover_node)
-    }
-
     /// Clear hover state from the document.
     pub fn clear_hover(&mut self) -> bool {
         self.set_hover_node(Option::<NodeId>::None)
@@ -3833,12 +3827,6 @@ impl Document {
         self.update_state_chain(old, new, ElementState::ACTIVE);
         self.rare_doc_mut().active_node = new;
         true
-    }
-
-    /// Return the active node, if any.
-    #[inline]
-    pub fn get_active_node_id(&self) -> Option<NodeId> {
-        self.rare_doc.as_deref().and_then(|rare| rare.active_node)
     }
 
     /// Set the DOM text selection range.
@@ -8164,23 +8152,6 @@ impl Document {
         }
     }
 
-    /// Set the pseudo-element node at `index` (0 after, 1 before).
-    pub fn set_pe_by_index(&mut self, node: NodeId, index: usize, value: Option<NodeId>) {
-        let Some(el) = self.element_mut(node) else {
-            return;
-        };
-        if value.is_none() && el.rare.get().is_none() {
-            return;
-        }
-        let rare = el.ensure_rare();
-        match index {
-            0 => rare.after_pseudo = value,
-            1 => rare.before_pseudo = value,
-            2 => rare.marker_pseudo = value,
-            _ => {}
-        }
-    }
-
     /// Return the `<template>` contents fragment of `node`, if any.
     #[inline]
     pub fn template_contents(&self, node: NodeId) -> Option<NodeId> {
@@ -8397,12 +8368,12 @@ impl Document {
 
     /// Serialize `node` and its descendants as HTML.
     pub fn outer_html(&self, node: NodeId) -> String {
-        flat_tree::serialize_outer_html(self, node)
+        serialize::serialize_outer_html(self, node)
     }
 
     /// Serialize `node`'s children as HTML.
     pub fn inner_html(&self, node: NodeId) -> String {
-        flat_tree::serialize_inner_html(self, node)
+        serialize::serialize_inner_html(self, node)
     }
 
     /// Collect concatenated text content under `node`.
@@ -9415,10 +9386,18 @@ impl Default for Document {
     }
 }
 
-pub(crate) fn init_style_prefs() {
+/// Install every Stylo pref the engine relies on, once per process. The canonical copy:
+/// `wave-dom`'s documents, the bridge and the host all call this one.
+pub fn init_style_prefs() {
     use std::sync::Once;
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
+        stylo_static_prefs::set_pref!("layout.css.basic-shape-shape.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.progress-function.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.text-indent-keywords.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.backdrop-filter.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.content.alt-text.enabled", true);
+        stylo_static_prefs::set_pref!("layout.css.corner-shape.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.contain.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.counters.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.nth-child-of.enabled", true);
@@ -9462,7 +9441,6 @@ pub(crate) fn init_style_prefs() {
         stylo_static_prefs::set_pref!("layout.css.masking.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.overscroll-behavior.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.scroll-behavior.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.font-size-adjust.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.text-underline-position.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.text-decoration-inset.enabled", true);
         stylo_static_prefs::set_pref!("layout.css.ruby.enabled", true);

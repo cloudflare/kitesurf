@@ -1071,32 +1071,6 @@ impl ElementData {
             .iter()
             .any(|attr| &attr.local == local && attr.ns == NamespaceId::None)
     }
-
-    /// Rebuild cached `id` and `classes` atoms from the attribute list.
-    pub fn sync_id_and_classes(&mut self, pool: &mut AttrPool, interner: &StringInterner) {
-        self.flags &= !EL_HAS_ID;
-        self.set_class_len(0);
-        let start = self.attr_start as usize;
-        let len = self.attr_len() as usize;
-        let mut class_val: Option<InternedStr> = None;
-        let mut id_val: Option<InternedStr> = None;
-        for attr in &pool.attrs[start..start + len] {
-            if is_id_attr(&attr.local, attr.ns) {
-                if interner.get(attr.value).is_empty() {
-                    self.flags &= !EL_HAS_ID;
-                } else {
-                    self.flags |= EL_HAS_ID;
-                    id_val = Some(attr.value);
-                }
-            } else if is_class_attr(&attr.local, attr.ns) {
-                class_val = Some(attr.value);
-            }
-        }
-        self.set_id_value(id_val);
-        if let Some(val) = class_val {
-            pool.push_classes(self, interner.get(val));
-        }
-    }
 }
 
 pub(crate) fn is_id_attr(local: &LocalName, ns: NamespaceId) -> bool {

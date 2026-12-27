@@ -255,6 +255,7 @@ impl Drop for DocGuard {
 pub struct WaveNode<'a> {
     id: NodeId,
     /// Pads the handle to a pointer where those are larger than an id.
+    #[allow(dead_code)]
     pointer_sized: [usize; 0],
     marker: PhantomData<&'a Document>,
 }
@@ -2452,20 +2453,6 @@ fn changed_fixed_cbs(doc: &Document, replaced: &[(NodeId, ElementStyles)]) -> Ve
         .collect()
 }
 
-/// Enable Stylo prefs Blitz set before the Wave cutover.
-pub fn init_extra_style_prefs() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        stylo_static_prefs::set_pref!("layout.css.basic-shape-shape.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.progress-function.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.text-indent-keywords.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.backdrop-filter.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.content.alt-text.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.corner-shape.enabled", true);
-    });
-}
-
 type FontMetricsHook = fn(&Font, CSSPixelLength, QueryFontMetricsFlags) -> Option<FontMetrics>;
 
 thread_local! {
@@ -2546,7 +2533,6 @@ pub fn resolve_styles(doc: &mut Document) {
 #[cfg_attr(hotpath_wasm, hotpath::measure)]
 pub fn resolve_styles_at(doc: &mut Document, now: f64) {
     crate::init_style_prefs();
-    init_extra_style_prefs();
     let _thread_guard = ThreadStateGuard::enter_layout();
     let _auto_dir_guard = AutoDirCacheGuard::enter();
     let _hint_cache_guard = HintCacheGuard::enter(&doc.stylo_scratch);
@@ -3071,7 +3057,6 @@ pub fn style_with_parent(
     layout_parent: Option<&ServoArc<ComputedValues>>,
 ) -> Option<ServoArc<ComputedValues>> {
     crate::init_style_prefs();
-    init_extra_style_prefs();
     if doc.element(node).is_none() || !doc.is_in_document(node) {
         return None;
     }
@@ -3113,7 +3098,6 @@ pub fn style_with_parent(
 /// Compute the style of an undisplayed element without storing it.
 pub fn resolve_undisplayed_style(doc: &Document, node: NodeId) -> Option<ServoArc<ComputedValues>> {
     crate::init_style_prefs();
-    init_extra_style_prefs();
     if doc.element(node).is_none() || !doc.is_in_document(node) {
         return None;
     }

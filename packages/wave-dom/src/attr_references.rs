@@ -19,6 +19,7 @@ pub struct AttrReferences {
 impl AttrReferences {
     /// Find the references in the text of a style sheet. Comments and strings are not skipped,
     /// so this can find too many, never too few.
+    #[cfg(test)]
     pub(crate) fn in_css(css: &str) -> Self {
         crate::css_compat::SheetScan::of(css).attr_references
     }

@@ -63,33 +63,9 @@ fn serialize_guarded<T: serde::Serialize>(
     serde_wasm_bindgen::to_value(&parsed).map_err(|error| JsError::new(&error.to_string()))
 }
 
+/// The Stylo prefs are `wave-dom`'s; the host only adds its font metrics source.
 pub(crate) fn init_style_prefs() {
-    use std::sync::Once;
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        stylo_static_prefs::set_pref!("layout.css.color-mix-multi-color.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.container-queries.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.font-variations.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.font-size-adjust.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.light-dark.images.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.tree-counting-functions.enabled", true);
-        // Stylo 0.24 puts these behind prefs that blitz-dom leaves off; Stylo 0.22 parsed them.
-        stylo_static_prefs::set_pref!("layout.css.anchor-positioning.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.font-synthesis.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.font-variant-caps.all-values.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.font-variant-emoji.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.hyphens.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.text-autospace.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.text-combine-upright.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.text-emphasis.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.text-wrap-style.balance.enabled", true);
-        // Stylo 0.25 gates these behind prefs; our stylo patches parsed them unconditionally.
-        stylo_static_prefs::set_pref!("layout.css.svg-properties.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.transform-box.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.display-webkit-box.enabled", true);
-        stylo_static_prefs::set_pref!("layout.css.filter-urls.enabled", true);
-        wave_dom::stylo_bridge::init_extra_style_prefs();
-    });
+    wave_dom::init_style_prefs();
     wave_dom::stylo_bridge::set_font_metrics_hook(crate::resources::fonts::stylo_font_metrics);
 }
 
