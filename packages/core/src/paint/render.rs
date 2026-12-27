@@ -668,6 +668,7 @@ fn scroll_to_clip(doc: &mut WaveDoc, x: f32, rows: (f32, f32)) {
     }
 }
 
+#[cfg(feature = "blitz")]
 pub(crate) fn has_evicted_inline(view: LayoutView<'_>) -> bool {
     let Some(root) = view.root_piece() else {
         return false;

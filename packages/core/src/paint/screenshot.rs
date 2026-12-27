@@ -62,7 +62,6 @@ const MAX_RENDER_PIXELS: u64 = 16 * 1024 * 1024;
 pub(crate) struct RenderSize {
     width: u32,
     height: u32,
-    pixels: usize,
     bytes: usize,
 }
 
@@ -84,7 +83,6 @@ impl RenderSize {
         Ok(Self {
             width,
             height,
-            pixels: pixels as usize,
             bytes,
         })
     }
@@ -97,8 +95,14 @@ impl RenderSize {
         self.height
     }
 
+    #[cfg(any(
+        feature = "blitz",
+        feature = "scene-rasterizer-wasm",
+        feature = "native-host",
+        test
+    ))]
     pub(crate) fn pixels(self) -> usize {
-        self.pixels
+        self.bytes / RGBA_BYTES_PER_PIXEL
     }
 
     pub(crate) fn bytes(self) -> usize {
@@ -110,6 +114,12 @@ impl RenderSize {
         self.width as usize * 4
     }
 
+    #[cfg(any(
+        feature = "blitz",
+        feature = "scene-rasterizer-wasm",
+        feature = "native-host",
+        test
+    ))]
     fn jpeg_dimensions(self) -> Result<(u16, u16), String> {
         let err = || {
             format!(
@@ -122,6 +132,12 @@ impl RenderSize {
         Ok((width, height))
     }
 
+    #[cfg(any(
+        feature = "blitz",
+        feature = "scene-rasterizer-wasm",
+        feature = "native-host",
+        test
+    ))]
     fn check_buffer(self, buffer: &[u8]) -> Result<(), String> {
         if buffer.len() < self.bytes {
             return Err(format!(

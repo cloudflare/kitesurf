@@ -22,19 +22,24 @@ use anyrender::{
 };
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use kurbo::{Affine, BezPath, Point, Shape, Vec2};
-use peniko::{Blob, Color, FontData, ImageAlphaType, ImageData};
+use peniko::{Blob, Color, ImageAlphaType, ImageData};
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+use peniko::FontData;
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use peniko::{BlendMode, Fill, ImageBrush};
 #[cfg(feature = "scene-rasterizer-wasm")]
 use wasm_bindgen::prelude::*;
 
-use crate::paint::scene_decode::{self, u32_le, u64_le, DecodedResources, ResourceKind};
+use crate::paint::scene_decode::{DecodedResources, ResourceKind};
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
+use crate::paint::scene_decode::{self, u32_le, u64_le};
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use crate::paint::scene_decode::{
     affine, compose_from_u8, fill_bez_path, image_sampler, mix_from_u8, DecodedBoxShadow,
     DecodedCap, DecodedFillRule, DecodedJoin, DecodedMaskMode, DecodedPaint, DecodedPathEl,
     DecodedTransform, SceneVisitor,
 };
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use crate::paint::scene_record::{
     font_data_key, FONT_DATA_REF_ASSET, FONT_DATA_REF_BLOB, IMAGE_REF_HINT_BYTES,
     RBI_RESOURCE_KIND_FONT_DATA, RBI_RESOURCE_KIND_IMAGE,
@@ -47,12 +52,18 @@ use crate::paint::screenshot::{
     JpegRowCache,
 };
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 pub(crate) const RESOURCE_COUNT_BYTES: usize = 4;
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const RESOURCE_BATCH_ENTRY_HEADER_BYTES: usize = 13;
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const IMAGE_RESOURCE_HEADER_BYTES: usize = 9;
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const FONT_DATA_REF_HEADER_BYTES: usize = 5;
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 pub(crate) const MISSING_RESOURCE_ENTRY_BYTES: usize = 9;
 pub(crate) const PDF_ENVELOPE_U32_BYTES: usize = 4;
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const MAX_BROKEN_RESOURCE_KEYS: usize = 1024;
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const MAX_CACHED_PATTERNS: usize = 64;
@@ -73,6 +84,7 @@ struct PatternCacheKey {
     pattern_depth: u8,
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 #[derive(Default)]
 pub(crate) struct ResourceStore {
     fonts: HashMap<u64, FontData>,
@@ -105,9 +117,11 @@ pub(crate) struct ResourceStore {
     pattern_cache_bytes: std::cell::Cell<usize>,
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const FONT_BYTES_BUDGET: usize = 48 * 1024 * 1024;
 const IMAGE_BYTES_BUDGET: usize = 48 * 1024 * 1024;
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn magic_hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::from("[");
@@ -121,6 +135,7 @@ fn magic_hex(bytes: &[u8]) -> String {
     out
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn mark_broken(keys: &mut std::collections::HashSet<u64>, key: u64) -> (bool, bool) {
     let mut changed = keys.len() >= MAX_BROKEN_RESOURCE_KEYS;
     if changed {
@@ -130,6 +145,7 @@ fn mark_broken(keys: &mut std::collections::HashSet<u64>, key: u64) -> (bool, bo
     (newly, changed || newly)
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 impl ResourceStore {
     #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
     fn insert_asset_font(&mut self, path: &str, blob: Blob<u8>) {
@@ -465,6 +481,7 @@ impl ResourceStore {
 }
 
 /// A refused container stays compressed, so `is_shapeable_face` marks it broken.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn normalize_font_container(bytes: &[u8]) -> Vec<u8> {
     match super::font_container::inflate_font_container(bytes) {
         super::font_container::FontContainer::Inflated(sfnt) => sfnt,
@@ -472,11 +489,13 @@ fn normalize_font_container(bytes: &[u8]) -> Vec<u8> {
     }
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn is_shapeable_face(bytes: &[u8], index: u32) -> bool {
     use skrifa::raw::TableProvider;
     skrifa::FontRef::from_index(bytes, index).is_ok_and(|f| f.head().is_ok())
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 pub(crate) fn missing_resources(store: &ResourceStore, scene_bytes: &[u8]) -> Vec<u8> {
     let mut missing: Vec<(u8, u64)> = Vec::new();
     let Ok(header) = scene_decode::parse_header(scene_bytes) else {
@@ -526,6 +545,7 @@ pub(crate) fn missing_resources(store: &ResourceStore, scene_bytes: &[u8]) -> Ve
     encode_missing(&missing)
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn decode_hint(res: &crate::paint::scene_decode::DecodedResource) -> (u32, u32) {
     if res.data.len() >= IMAGE_REF_HINT_BYTES {
         let mut w = [0u8; 4];
@@ -538,6 +558,7 @@ fn decode_hint(res: &crate::paint::scene_decode::DecodedResource) -> (u32, u32) 
     }
 }
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn encode_missing(missing: &[(u8, u64)]) -> Vec<u8> {
     let mut out =
         Vec::with_capacity(RESOURCE_COUNT_BYTES + missing.len() * MISSING_RESOURCE_ENTRY_BYTES);
@@ -551,11 +572,13 @@ fn encode_missing(missing: &[(u8, u64)]) -> Vec<u8> {
 
 const REPLAY_DECODE_CEILING: u32 = 4096;
 
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn decode_target(w: u32, h: u32, hint: (u32, u32)) -> (u32, u32) {
     mip_dims(w, h, hint.0, hint.1, REPLAY_DECODE_CEILING)
 }
 
 // `w` and `h` are the image's header dims, which the scene entry and the engine ref both carry.
+#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 fn decode_covers(img: &ImageData, w: u32, h: u32, hint: (u32, u32)) -> bool {
     let (tw, th) = decode_target(w, h, hint);
     img.width >= tw && img.height >= th
