@@ -56,9 +56,9 @@ use crate::math::Lane4;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 use core::arch::wasm32::{
     f32x4_add, f32x4_mul, f32x4_splat, i16x8_add, i16x8_mul, i16x8_narrow_i32x4, i16x8_shuffle,
-    i16x8_splat, i16x8_sub, i32x4, i32x4_extract_lane, i32x4_splat, i32x4_trunc_sat_f32x4,
-    i8x16_shuffle, u16x8_extend_high_u8x16, u16x8_extend_low_u8x16, u16x8_shr, u64x2,
-    u64x2_extract_lane, u8x16_narrow_i16x8, v128,
+    i16x8_splat, i16x8_sub, i32x4_extract_lane, i32x4_splat, i32x4_trunc_sat_f32x4, i8x16_shuffle,
+    u16x8_extend_high_u8x16, u16x8_extend_low_u8x16, u16x8_shr, u64x2, u64x2_extract_lane,
+    u8x16_narrow_i16x8, v128,
 };
 
 /// Source window and coordinate mapping for one blit, clipped to the read buffer.
@@ -1333,6 +1333,7 @@ struct LinearTap {
     x0: usize,
     x1: usize,
     wx1: u16,
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     interior: bool,
     valid: bool,
 }
@@ -1356,6 +1357,7 @@ fn blit_linear_x_taps(region_x: i32, width: i32, mapping: &BlitMapping) -> Vec<L
                 x0,
                 x1,
                 wx1,
+                #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
                 interior: raw_x0 >= col_min && raw_x0 < col_max,
                 valid,
             }

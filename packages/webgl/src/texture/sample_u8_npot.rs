@@ -82,13 +82,6 @@ pub(super) fn rgba8_words_to_f32_mask(words: [u32; 4], mask: v128, scale: Lane4)
     ]
 }
 
-/// Four RGBA8 texel words to channel-major float quads scaled by `scale`, without transposes.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-pub(super) fn rgba8_words_to_f32(words: [u32; 4], scale: Lane4) -> [Lane4; 4] {
-    rgba8_words_to_f32_mask(words, i32x4_splat(0xff), scale)
-}
-
 /// Writes one POT nearest quad, masking the index vector into the POT slice.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 #[inline(always)]

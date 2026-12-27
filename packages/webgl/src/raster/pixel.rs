@@ -262,16 +262,13 @@ pub(super) fn blend_linear_px(dst: [u8; 4], src: [f32; 4], kind: LinearBlendKind
             sa * sa + d[3],
         ],
     };
-    [
-        pack_u8(out[0]),
-        pack_u8(out[1]),
-        pack_u8(out[2]),
-        pack_u8(out[3]),
-    ]
+    out.map(pack_u8)
 }
 
 /// One destination channel of a packed RGBA8 quad as `0.0..=255.0` float lanes.
+/// Only the wasm quad test helper below calls this variant.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline(always)]
 pub(super) fn dst_channel(words: [u32; 4], shift: u32) -> Lane4 {
     let v = i32x4(
@@ -335,7 +332,10 @@ pub(super) fn blend_target_alpha<const KIND: u8>(sa: Lane4, d: Lane4, inv: Lane4
 
 /// One four-pixel quad of the untiled linear-RGBA8 flush as packed words, matching
 /// `blend_linear_px` bit for bit. `KIND` is `0` opaque, else the blend order plus one.
+/// The wasm path blends quads through `dispatch::blend_target_quad_words_kind`; this
+/// variant only serves the unit test.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[cfg_attr(not(test), allow(dead_code))]
 #[inline(always)]
 pub(super) fn blend_target_quad_kind<const KIND: u8>(
     sr: Lane4,
@@ -576,14 +576,27 @@ pub(super) fn write_pixel_att(
     write_pixel_color(state, target, idx, i, r, g, b, a);
 }
 
+/// One `Rgba32F` row pair at `top`, with one bounds check for the whole pair.
+#[inline(always)]
+fn row_pair8(floats: &mut [f32], top: usize) -> Option<&mut [f32; 8]> {
+    <&mut [f32; 8]>::try_from(floats.get_mut(top..top + 8)?).ok()
+}
+
+/// Splits a pre-sliced eight-float pair into its two four-float pixel slots.
+#[inline(always)]
+fn split_pair8(dst: &mut [f32; 8]) -> Option<(&mut [f32; 4], &mut [f32; 4])> {
+    let (lo, hi) = dst.split_at_mut(4);
+    Some((
+        <&mut [f32; 4]>::try_from(lo).ok()?,
+        <&mut [f32; 4]>::try_from(hi).ok()?,
+    ))
+}
+
 /// Writes two pixels of one `Rgba32F` row from a shared `Lane4` colour, with one bounds
 /// check per row; the split `[f32; 4]` assignments lower to two `v128.store`s.
 #[inline(always)]
 pub(super) fn store_f32_row_pair(floats: &mut [f32], top: usize, color: Lane4) {
-    let Some(dst) = floats.get_mut(top..top + 8) else {
-        return;
-    };
-    let Ok(dst) = <&mut [f32; 8]>::try_from(dst) else {
+    let Some(dst) = row_pair8(floats, top) else {
         return;
     };
     store_f32_pair8(dst, color);
@@ -592,8 +605,7 @@ pub(super) fn store_f32_row_pair(floats: &mut [f32], top: usize, color: Lane4) {
 /// Writes two pixels of one `Rgba32F` row into a pre-sliced pair, from a `Lane4` colour.
 #[inline(always)]
 pub(super) fn store_f32_pair8(dst: &mut [f32; 8], color: Lane4) {
-    let (lo, hi) = dst.split_at_mut(4);
-    let (Ok(lo), Ok(hi)) = (<&mut [f32; 4]>::try_from(lo), <&mut [f32; 4]>::try_from(hi)) else {
+    let Some((lo, hi)) = split_pair8(dst) else {
         return;
     };
     let px = color.to_f32s();
@@ -609,11 +621,10 @@ pub(super) fn store_f32_row_pair2(
     first: [f32; 4],
     second: [f32; 4],
 ) {
-    let Some(dst) = floats.get_mut(top..top + 8) else {
+    let Some(dst) = row_pair8(floats, top) else {
         return;
     };
-    let (lo, hi) = dst.split_at_mut(4);
-    let (Ok(lo), Ok(hi)) = (<&mut [f32; 4]>::try_from(lo), <&mut [f32; 4]>::try_from(hi)) else {
+    let Some((lo, hi)) = split_pair8(dst) else {
         return;
     };
     *lo = first;
@@ -630,10 +641,7 @@ pub(super) fn add_f32_row_pair(
     mask: Lane4,
     one: Lane4,
 ) {
-    let Some(dst) = floats.get_mut(top..top + 8) else {
-        return;
-    };
-    let Ok(dst) = <&mut [f32; 8]>::try_from(dst) else {
+    let Some(dst) = row_pair8(floats, top) else {
         return;
     };
     add_f32_pair8(dst, color, mask, one);
@@ -643,22 +651,13 @@ pub(super) fn add_f32_row_pair(
 /// `one` where `mask` is set. One vector add per pixel.
 #[inline(always)]
 pub(super) fn add_f32_pair8(dst: &mut [f32; 8], color: Lane4, mask: Lane4, one: Lane4) {
-    let (lo, hi) = dst.split_at_mut(4);
-    let (Ok(lo), Ok(hi)) = (<&mut [f32; 4]>::try_from(lo), <&mut [f32; 4]>::try_from(hi)) else {
+    let Some((lo, hi)) = split_pair8(dst) else {
         return;
     };
-    let p0 = Lane4::select(
-        mask,
-        one,
-        color.add(Lane4::from_f32s(lo[0], lo[1], lo[2], lo[3])),
-    );
-    let p1 = Lane4::select(
-        mask,
-        one,
-        color.add(Lane4::from_f32s(hi[0], hi[1], hi[2], hi[3])),
-    );
-    *lo = p0.to_f32s();
-    *hi = p1.to_f32s();
+    for slot in [lo, hi] {
+        let cur = Lane4::from_f32s(slot[0], slot[1], slot[2], slot[3]);
+        *slot = Lane4::select(mask, one, color.add(cur)).to_f32s();
+    }
 }
 
 /// Writes two adjacent depth values of one row, with one bounds check for the pair.
