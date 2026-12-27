@@ -949,9 +949,11 @@ fn split_number_unit(s: &str) -> Option<(f64, &str)> {
 
 #[inline(never)]
 fn lex_dashed(bytes: &[u8], start: usize) -> Option<(Tok, usize)> {
+    let len = bytes.len();
     let mut i = start + 2;
     let name_start = i;
-    while let Some(&b) = bytes.get(i) {
+    while i < len {
+        let b = bytes[i];
         if !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')) {
             break;
         }
@@ -990,15 +992,17 @@ fn lex_number(input: &str, start: usize) -> Option<(Tok, usize)> {
 #[inline(never)]
 fn lex_ident(input: &str, start: usize) -> Option<(Tok, usize)> {
     let bytes = input.as_bytes();
+    let len = bytes.len();
     let mut i = start;
-    while let Some(&b) = bytes.get(i) {
+    while i < len {
+        let b = bytes[i];
         if !(b.is_ascii_alphanumeric() || b == b'-') {
             break;
         }
         i += 1;
     }
     let name = input.get(start..i)?;
-    if bytes.get(i) != Some(&b'(') {
+    if i >= len || bytes[i] != b'(' {
         return Some((parse_keyword_tok(name)?, i));
     }
     Some((Tok::Func(parse_func_name(name)?), i + 1))
@@ -1007,26 +1011,27 @@ fn lex_ident(input: &str, start: usize) -> Option<(Tok, usize)> {
 #[inline(never)]
 fn lex(input: &str, limits: &StyleLimits) -> Option<SmallVec<[Tok; 8]>> {
     let bytes = input.as_bytes();
+    let len = bytes.len();
     let max_tokens = limits.max_tokens;
     let mut toks: SmallVec<[Tok; 8]> = SmallVec::new();
     let mut i = 0;
-    while i < bytes.len() {
+    while i < len {
         let c = bytes[i];
         if c.is_ascii_whitespace() {
             i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            while i < len && bytes[i].is_ascii_whitespace() {
                 i += 1;
             }
             continue;
         }
-        if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
+        if c == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
             i = skip_comment(input, bytes, i)?;
             continue;
         }
         if toks.len() > max_tokens {
             return None;
         }
-        let (tok, next) = if c == b'-' && bytes.get(i + 1) == Some(&b'-') {
+        let (tok, next) = if c == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
             lex_dashed(bytes, i)?
         } else if matches!(c, b'(' | b')' | b',' | b'+' | b'-' | b'*' | b'/') {
             (Tok::Sym(c), i + 1)

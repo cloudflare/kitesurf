@@ -1243,7 +1243,7 @@ fn length_needs_raw_value(property: PropertyId, compiled: CompiledValue) -> bool
     }
 }
 
-fn expand_raw_decl_into(
+pub(crate) fn expand_raw_decl_into(
     name: &str,
     value: &str,
     important: bool,

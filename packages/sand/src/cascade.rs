@@ -19,7 +19,7 @@ use crate::cascade::apply::{
 };
 pub use crate::cascade::rule_index::{build_rule_index, build_rule_index_with_presence};
 use crate::cascade::rule_index::{
-    expand_raw_decl, with_ascii_lower, AttrTests, CascadeKey, CompiledValue, CustomNameSink,
+    expand_raw_decl_into, with_ascii_lower, AttrTests, CascadeKey, CompiledValue, CustomNameSink,
     CustomNames, IndexedDecl, IndexedRule, Origin, RuleBuckets, RuleFilter, RuleIndex, RuleMeta,
     ScopeDef, TextSpan,
 };
@@ -688,11 +688,10 @@ impl<'a, D: DomView> Resolver<'a, D> {
         let Some(meta) = index.rule_meta.get(rule_idx) else {
             return;
         };
-        let lazy_range = self
-            .lazy_ranges
-            .get(rule_idx)
-            .copied()
-            .filter(|range| range.0 != u32::MAX);
+        let lazy_range = match self.lazy_ranges.get(rule_idx) {
+            Some(&range) if range.0 != u32::MAX => Some(range),
+            _ => None,
+        };
         let (decls, base) = match lazy_range {
             Some((start, len)) => {
                 let end = (start as usize).saturating_add(len as usize);
@@ -723,13 +722,17 @@ impl<'a, D: DomView> Resolver<'a, D> {
             specificity,
             meta.source_order,
         );
-        self.winners
-            .extend(decls.iter().enumerate().map(|(i, decl)| WinnerEntry {
+        self.winners.reserve(decls.len());
+        let mut src = base;
+        for decl in decls {
+            self.winners.push(WinnerEntry {
                 key: if decl.important { important } else { normal },
                 compiled: decl.compiled,
-                src: base.wrapping_add(i as u32),
+                src,
                 property: decl.property,
-            }));
+            });
+            src = src.wrapping_add(1);
+        }
     }
 
     fn ensure_rule_decls(&mut self, rule_idx: usize) {
@@ -2559,10 +2562,19 @@ fn parse_inline_decls(
 ) -> Vec<IndexedDecl> {
     let raw = parse_declaration_list(style_text, limits);
     let mut decls = Vec::new();
+    let mut scratch = Vec::new();
     for decl in &raw {
         let name = decl.name_span.slice(style_text);
         let value = decl.value_span.slice(style_text);
-        expand_raw_decl(name, value, decl.important, limits, &mut decls, custom);
+        expand_raw_decl_into(
+            name,
+            value,
+            decl.important,
+            limits,
+            &mut scratch,
+            &mut decls,
+            custom,
+        );
     }
     decls
 }
