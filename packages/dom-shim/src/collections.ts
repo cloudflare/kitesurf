@@ -1486,7 +1486,6 @@ for (const [k, v] of Object.entries(RULE_CONSTANTS)) {
 const MEDIA_LIST_TOKEN = Symbol("kitesurfMediaList");
 // One media query as MediaList stores it: comments become spaces and CSS whitespace collapses,
 // so equal queries compare equal. EOF closes an open `(`, as in Chrome.
-
 // A query unsafe for the mirror (see preludeClosers: an unbalanced or top-level brace, a bad or
 // open string, an open url or `[`, a top-level `;`) is `not all`, as in Chrome.
 function normalizeMedium(text: string): string {
