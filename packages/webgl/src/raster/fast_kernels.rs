@@ -97,14 +97,6 @@ impl NativeFragKernel {
         }
     }
 
-    /// The recognized micro tape when the kernel runs one.
-    pub(crate) fn micro_tape(&self) -> Option<&MicroTape> {
-        match self {
-            Self::Micro(tape) => Some(tape),
-            _ => None,
-        }
-    }
-
     /// Evaluates the kernel with no pre-resolved sampler table, resolving per batch.
     #[allow(dead_code)]
     pub(crate) fn eval_color(
@@ -686,36 +678,6 @@ impl MicroTape {
     /// The tape's ops, without the unused tail of the fixed-size table.
     pub(crate) fn ops(&self) -> &[MicroOp] {
         &self.ops[..usize::from(self.len)]
-    }
-
-    /// The tape's literal constant table.
-    pub(crate) fn consts(&self) -> &[f32] {
-        &self.consts
-    }
-
-    /// Highest varying slot read plus one.
-    pub(crate) fn inputs(&self) -> u8 {
-        self.inputs
-    }
-
-    /// Highest uniform index read plus one.
-    pub(crate) fn uniforms(&self) -> u8 {
-        self.uniforms
-    }
-
-    /// Highest temporary index written plus one.
-    pub(crate) fn num_temps(&self) -> u8 {
-        self.num_temps
-    }
-
-    /// The four color output operands.
-    pub(crate) fn out(&self) -> [u8; 4] {
-        self.out
-    }
-
-    /// Number of entries used in the scalar UV delta table.
-    pub(crate) fn uv_delta_count(&self) -> u8 {
-        self.uv_delta_count
     }
 }
 
