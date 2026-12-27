@@ -4214,145 +4214,157 @@ fn unfreeze_room(t: &Track) -> f32 {
         _ => f32::INFINITY,
     }
 }
-fn grow_base(ts: &mut [Track], required: f32, eligible: impl Fn(&Track) -> bool) {
-    let mut extra = required - base_total(ts);
-    for _ in 0..ts.len() {
+/// Fills tracks toward required by water-filling extra over eligible tracks.
+/// Each share is weighted per grid track and capped by room; with redistribute the leftover
+/// from capped tracks is spread over the rest. fallback gives room once none is left.
+#[allow(clippy::too_many_arguments)]
+fn waterfill(
+    ts: &mut [Track],
+    mut extra: f32,
+    passes: usize,
+    min_room: f32,
+    eligible: impl Fn(&Track) -> bool,
+    weight: impl Fn(&Track) -> f32,
+    room_of: impl Fn(&Track) -> f32,
+    fallback_of: impl Fn(&Track) -> f32,
+    mut apply: impl FnMut(&mut Track, f32),
+) -> f32 {
+    for _ in 0..passes {
         if extra <= EPSILON {
-            return;
+            return extra;
         }
-        let mut n: usize = ts
+        let mut total: f32 = ts
             .iter()
-            .filter(|t| eligible(t) && base_room(t) > EPSILON)
-            .map(|t| t.count)
+            .filter(|t| eligible(t) && room_of(t) > min_room)
+            .map(|t| t.times(weight(t)))
             .sum();
-        let unfreeze = n == 0;
-        if unfreeze {
-            n = ts
+        let mut use_fallback = false;
+        if total <= 0.0 {
+            use_fallback = true;
+            total = ts
                 .iter()
-                .filter(|t| eligible(t) && unfreeze_room(t) > EPSILON)
-                .map(|t| t.count)
+                .filter(|t| eligible(t) && fallback_of(t) > min_room)
+                .map(|t| t.times(weight(t)))
                 .sum();
         }
-        if n == 0 {
-            return;
+        if total <= 0.0 {
+            return extra;
         }
-        let share = extra / n as f32;
+        let share = extra / total;
         let mut distributed = 0.0;
         for t in ts.iter_mut() {
             if !eligible(t) {
                 continue;
             }
-            let room = if unfreeze {
-                unfreeze_room(t)
+            let room = if use_fallback {
+                fallback_of(t)
             } else {
-                base_room(t)
+                room_of(t)
             };
-            if room <= EPSILON {
+            if room <= min_room {
                 continue;
             }
-            let amount = share.min(room);
-            t.base += amount;
-            t.limit = t.limit.max(t.base);
+            let amount = (share * weight(t)).min(room);
+            if amount <= 0.0 {
+                continue;
+            }
+            apply(t, amount);
             distributed += t.times(amount);
         }
-        if distributed <= EPSILON {
-            return;
+        if distributed <= EPSILON && passes > 1 {
+            return extra;
         }
         extra -= distributed;
     }
+    extra
+}
+fn grow_base(ts: &mut [Track], required: f32, eligible: impl Fn(&Track) -> bool) {
+    let extra = required - base_total(ts);
+    if extra <= EPSILON {
+        return;
+    }
+    let passes = ts.len();
+    waterfill(
+        ts,
+        extra,
+        passes,
+        EPSILON,
+        &eligible,
+        |_| 1.0,
+        base_room,
+        unfreeze_room,
+        |t, amount| {
+            t.base += amount;
+            t.limit = t.limit.max(t.base);
+        },
+    );
 }
 fn grow_limit(ts: &mut [Track], required: f32, intrinsic: bool, eligible: impl Fn(&Track) -> bool) {
     let used = ts
         .iter()
         .map(|t| t.times(if t.open_limit { t.base } else { t.limit }))
         .sum::<f32>();
-    let mut extra = required - used;
-    if extra > EPSILON {
-        let open: usize = ts
-            .iter()
-            .filter(|t| eligible(t) && t.open_limit && growth_cap(t, intrinsic) > t.base)
-            .map(|t| t.count)
-            .sum();
-        if open > 0 {
-            let share = extra / open as f32;
-            let mut distributed = 0.0;
-            for t in ts.iter_mut() {
-                if !(eligible(t) && t.open_limit && growth_cap(t, intrinsic) > t.base) {
-                    continue;
-                }
-                let cap = growth_cap(t, intrinsic);
-                let amount = share.min((cap - t.base).max(0.0));
-                t.limit = t.base + amount;
-                t.open_limit = false;
-                distributed += t.times(amount);
-            }
-            extra = (extra - distributed).max(0.0);
-        }
+    let extra = required - used;
+    if extra <= EPSILON {
+        return;
     }
-    for _ in 0..ts.len() {
-        if extra <= EPSILON {
-            return;
-        }
-        let n: usize = ts
-            .iter()
-            .filter(|t| eligible(t) && growth_cap(t, intrinsic) > t.limit)
-            .map(|t| t.count)
-            .sum();
-        if n == 0 {
-            return;
-        }
-        let share = extra / n as f32;
-        let mut distributed = 0.0;
-        for t in ts.iter_mut() {
-            if !eligible(t) {
-                continue;
-            }
-            let cap = growth_cap(t, intrinsic);
-            if cap <= t.limit {
-                continue;
-            }
-            let amount = share.min((cap - t.limit).max(0.0));
-            t.limit += amount;
-            distributed += t.times(amount);
-        }
-        if distributed <= EPSILON {
-            return;
-        }
-        extra -= distributed;
-    }
+    let cap = |t: &Track| growth_cap(t, intrinsic);
+    let extra = waterfill(
+        ts,
+        extra,
+        1,
+        0.0,
+        |t| eligible(t) && t.open_limit,
+        |_| 1.0,
+        |t| (cap(t) - t.base).max(0.0),
+        |_| 0.0,
+        |t, amount| {
+            t.limit = t.base + amount;
+            t.open_limit = false;
+        },
+    )
+    .max(0.0);
+    let passes = ts.len();
+    waterfill(
+        ts,
+        extra,
+        passes,
+        0.0,
+        &eligible,
+        |_| 1.0,
+        |t| (cap(t) - t.limit).max(0.0),
+        |_| 0.0,
+        |t, amount| t.limit += amount,
+    );
 }
 fn grow_flex_base(ts: &mut [Track], required: f32) {
     let extra = required - base_total(ts);
     if extra <= EPSILON {
         return;
     }
-    let eligible: Vec<usize> = ts
+    let eligible = |t: &Track| matches!(t.max, Sizing::Fr(_)) && !matches!(t.min, Sizing::Fixed(_));
+    let factors: f32 = ts
         .iter()
-        .enumerate()
-        .filter(|(_, t)| matches!(t.max, Sizing::Fr(_)) && !matches!(t.min, Sizing::Fixed(_)))
-        .map(|(index, _)| index)
-        .collect();
-    if eligible.is_empty() {
-        return;
-    }
-    let factors = eligible.iter().map(|&i| ts[i].times(ts[i].fr)).sum::<f32>();
-    if factors > 0.0 {
-        for &i in &eligible {
-            let share = extra * ts[i].fr / factors;
-            ts[i].base += share;
-            if !ts[i].open_limit {
-                ts[i].limit = ts[i].limit.max(ts[i].base);
+        .filter(|t| eligible(t))
+        .map(|t| t.times(t.fr))
+        .sum();
+    let weight = |t: &Track| if factors > 0.0 { t.fr } else { 1.0 };
+    waterfill(
+        ts,
+        extra,
+        1,
+        0.0,
+        &eligible,
+        weight,
+        |_| f32::INFINITY,
+        |_| 0.0,
+        |t, amount| {
+            t.base += amount;
+            if !t.open_limit {
+                t.limit = t.limit.max(t.base);
             }
-        }
-    } else {
-        let share = extra / eligible.iter().map(|&i| ts[i].count).sum::<usize>() as f32;
-        for &i in &eligible {
-            ts[i].base += share;
-            if !ts[i].open_limit {
-                ts[i].limit = ts[i].limit.max(ts[i].base);
-            }
-        }
-    }
+        },
+    );
 }
 fn grow_flex_limit(ts: &mut [Track], required: f32) {
     let used = ts
@@ -4369,28 +4381,26 @@ fn grow_flex_limit(ts: &mut [Track], required: f32) {
     if extra <= EPSILON {
         return;
     }
-    let eligible: Vec<usize> = ts
+    let eligible = |t: &Track| matches!(t.max, Sizing::Fr(_)) && growth_cap(t, true) > t.limit;
+    let factors: f32 = ts
         .iter()
-        .enumerate()
-        .filter(|(_, t)| matches!(t.max, Sizing::Fr(_)) && growth_cap(t, true) > t.limit)
-        .map(|(index, _)| index)
-        .collect();
-    if eligible.is_empty() {
-        return;
-    }
-    let factors = eligible.iter().map(|&i| ts[i].times(ts[i].fr)).sum::<f32>();
-    let count: usize = eligible.iter().map(|&i| ts[i].count).sum();
-    for &i in &eligible {
-        let cap = growth_cap(&ts[i], true);
-        let weight = if factors > 0.0 {
-            ts[i].fr / factors
-        } else {
-            1.0 / count as f32
-        };
-        let amount = (extra * weight).min((cap - ts[i].limit).max(0.0));
-        ts[i].limit += amount;
-    }
+        .filter(|t| eligible(t))
+        .map(|t| t.times(t.fr))
+        .sum();
+    let weight = |t: &Track| if factors > 0.0 { t.fr } else { 1.0 };
+    waterfill(
+        ts,
+        extra,
+        1,
+        0.0,
+        &eligible,
+        weight,
+        |t| (growth_cap(t, true) - t.limit).max(0.0),
+        |_| 0.0,
+        |t, amount| t.limit += amount,
+    );
 }
+
 fn growth_cap(t: &Track, intrinsic: bool) -> f32 {
     match t.max {
         Sizing::Auto | Sizing::MinContent | Sizing::MaxContent => f32::INFINITY,

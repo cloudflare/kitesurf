@@ -8,7 +8,8 @@ use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroU32;
 use std::ops::{Deref, DerefMut};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::rc::Rc;
+use std::sync::{Arc, OnceLock};
 
 use rustc_hash::FxHashMap;
 use thin_vec::ThinVec;
@@ -627,7 +628,7 @@ pub enum GridLine {
 }
 
 /// Grid template track list.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum GridTrackList {
     Tracks(ThinVec<TrackSize>),
     AutoRepeat {
@@ -649,7 +650,7 @@ impl Default for GridTrackList {
 const _: () = assert!(std::mem::size_of::<GridTrackList>() == 16);
 
 /// One entry of a CSS `font-family` list in declaration order.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum FontFamilyEntry {
     Named(Arc<str>),
     Generic(GenericFamily),
@@ -752,34 +753,43 @@ impl FontStyleData {
     }
 }
 
+fn hash_font_data<H: Hasher>(
+    state: &mut H,
+    variant_caps: FontVariantCapsMode,
+    feature_settings: &[([u8; 4], u32)],
+    families: &[FontFamilyEntry],
+) {
+    (variant_caps as u8).style_hash(state);
+    feature_settings.hash(state);
+    families.hash(state);
+}
+
 fn font_data_hash(
     families: &[FontFamilyEntry],
     variant_caps: FontVariantCapsMode,
     feature_settings: &[([u8; 4], u32)],
 ) -> u64 {
-    let mut hasher = StyleHasher::new();
-    hasher.u8(variant_caps as u8);
-    hasher.u32(feature_settings.len() as u32);
-    for (tag, value) in feature_settings {
-        hasher.u32(u32::from_be_bytes(*tag));
-        hasher.u32(*value);
-    }
-    hasher.u32(families.len() as u32);
-    for entry in families {
-        match entry {
-            FontFamilyEntry::Named(name) => {
-                hasher.u8(0);
-                hasher.str(name);
-            }
-            FontFamilyEntry::Generic(generic) => {
-                hasher.u8(1);
-                hasher.u8(*generic as u8);
-            }
-        }
-    }
+    let mut hasher = KeyHasher::new();
+    hash_font_data(&mut hasher, variant_caps, feature_settings, families);
     hasher.finish()
 }
 
+impl Hash for FontFamilies {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match &self.0 {
+            None => 0u8.style_hash(state),
+            Some(data) => {
+                1u8.style_hash(state);
+                hash_font_data(
+                    state,
+                    data.variant_caps,
+                    &data.feature_settings,
+                    &data.families,
+                );
+            }
+        }
+    }
+}
 impl From<Vec<FontFamilyEntry>> for FontFamilies {
     fn from(families: Vec<FontFamilyEntry>) -> Self {
         Self::new(families, FontVariantCapsMode::Normal, Vec::new())
@@ -810,7 +820,7 @@ pub enum ContentPiece {
 }
 
 /// One named grid area, with 1-based start/end line ranges.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct GridArea {
     pub name: String,
     pub col_start: u32,
@@ -820,7 +830,7 @@ pub struct GridArea {
 }
 
 /// Line names for one grid axis, kept per repeat group until expanded.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Hash)]
 pub struct GridLineNameList {
     pub auto_repeat: bool,
     pub auto_fit: bool,
@@ -831,7 +841,7 @@ pub struct GridLineNameList {
 }
 
 /// A named grid line placement with an optional occurrence number or span.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct NamedGridLine {
     pub name: String,
     pub line_num: i16,
@@ -839,7 +849,7 @@ pub struct NamedGridLine {
 }
 
 /// Cold grid metadata kept out of line to keep [`BoxStyle`] small.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Hash)]
 pub struct GridRareStyle {
     pub template_columns: GridTrackList,
     pub template_rows: GridTrackList,
@@ -879,7 +889,7 @@ pub enum AnchorSide {
 }
 
 /// Which size of the anchor an `anchor-size()` function asks for.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum AnchorSizeKind {
     /// No keyword: the axis of the property the function is used in.
     PropertyAxis,
@@ -892,14 +902,14 @@ pub enum AnchorSizeKind {
 }
 
 /// What an `anchor()` or `anchor-size()` function reads from its anchor.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Hash)]
 pub enum AnchorFnKind {
     Side(AnchorSide),
     Size(AnchorSizeKind),
 }
 
 /// An `anchor()` or `anchor-size()` function kept for layout-time resolution.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct AnchorFn {
     /// The anchor name, or `None` for the default anchor of `position-anchor`.
     pub name: Option<Atom>,
@@ -909,7 +919,7 @@ pub struct AnchorFn {
 }
 
 /// One axis of `position-area`: which track around the anchor the box spans.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum AreaTrack {
     Start,
     Center,
@@ -920,14 +930,14 @@ pub enum AreaTrack {
 }
 
 /// `position-area` resolved to the two physical axes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct AnchorArea {
     pub inline_track: AreaTrack,
     pub block_track: AreaTrack,
 }
 
 /// Anchor properties kept for layout-time resolution, out of line on [`BoxStyle`].
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct AnchorRare {
     /// Anchor functions of top, right, bottom, and left.
     pub insets: [Option<AnchorFn>; 4],
@@ -1016,6 +1026,12 @@ macro_rules! rare_style_fields {
         impl Default for RareBoxStyle {
             fn default() -> Self {
                 Self { $($name: $default,)* deferred_transform: DeferredSlot(None) }
+            }
+        }
+        impl Hash for RareBoxStyle {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                $( self.$name.style_hash(state); )*
+                self.deferred_transform.style_hash(state);
             }
         }
         impl BoxStyle {
@@ -1139,8 +1155,8 @@ impl StyleInterner {
         if has_deferred_transform(&rare) {
             return Some(rare);
         }
-        let mut hasher = StyleHasher::new();
-        hasher.rare(&rare);
+        let mut hasher = KeyHasher::new();
+        rare.as_ref().style_hash(&mut hasher);
         let hash = hasher.finish();
         if let Some(shared) = self.rare.get(&hash) {
             if **shared == *rare {
@@ -1230,9 +1246,15 @@ struct TransformState {
 #[derive(Clone, Debug)]
 struct DeferredSlot(Option<Box<TransformState>>);
 
+impl DeferredSlot {
+    fn deferred(&self) -> Option<DeferredTransform> {
+        self.0.as_deref().map(|state| state.deferred)
+    }
+}
+
 impl PartialEq for DeferredSlot {
-    fn eq(&self, _other: &Self) -> bool {
-        true
+    fn eq(&self, other: &Self) -> bool {
+        self.deferred() == other.deferred()
     }
 }
 
@@ -1259,6 +1281,12 @@ macro_rules! box_style_fields {
                     }
                     _ => false,
                 }
+            }
+        }
+        impl Hash for BoxStyle {
+            fn hash<H: Hasher>(&self, state: &mut H) {
+                $( self.$name.style_hash(state); )*
+                self.rare.style_hash(state);
             }
         }
     };
@@ -1874,10 +1902,10 @@ impl BoxStyle {
     }
 
     /// Fast deterministic 64-bit hash of every field that affects layout. Every field that
-    /// lives in `rare` is hashed there, so the common style with no rare fields stays small.
+    /// lives in rare is hashed there, so the common style with no rare fields stays small.
     pub fn hash64(&self) -> u64 {
-        let mut h = StyleHasher::new();
-        h.u64(u64::from_le_bytes([
+        let mut h = KeyHasher::new();
+        h.write_u64(u64::from_le_bytes([
             self.display as u8,
             self.position as u8,
             self.float as u8,
@@ -1887,7 +1915,7 @@ impl BoxStyle {
             self.text_orientation as u8,
             self.direction as u8,
         ]));
-        h.u64(u64::from_le_bytes([
+        h.write_u64(u64::from_le_bytes([
             self.overflow_x as u8,
             self.overflow_y as u8,
             self.text_align as u8,
@@ -1897,35 +1925,18 @@ impl BoxStyle {
             self.overflow_wrap as u8,
             self.line_break as u8,
         ]));
-        h.u64(u64::from(self.flags) | (u64::from(self.generic_family as u8) << 32));
-        h.lpa(self.width);
-        h.lpa(self.height);
-        for value in self.margin {
-            h.lpa(value);
-        }
-        for value in self.border {
-            h.f32(value);
-        }
-        h.f32(self.font_size);
-        h.opt_f32(self.line_height);
-        h.f32(self.font_weight);
-        h.font_style(self.font_style);
-        h.u32(self.font_families.len() as u32);
-        for family in self.font_families.iter() {
-            h.font_family(family);
-        }
-        h.u8(self.font_variant_caps() as u8);
-        let features = self.font_feature_settings();
-        h.u32(features.len() as u32);
-        for (tag, value) in features {
-            h.u32(u32::from_be_bytes(*tag));
-            h.u32(*value);
-        }
-        h.vertical_align(self.vertical_align);
-        match self.rare.as_deref() {
-            Some(rare) => h.hash_rare(rare),
-            None => h.u8(0),
-        }
+        h.write_u64(u64::from(self.flags) | (u64::from(self.generic_family as u8) << 32));
+        self.width.style_hash(&mut h);
+        self.height.style_hash(&mut h);
+        self.margin.style_hash(&mut h);
+        self.border.style_hash(&mut h);
+        self.font_size.style_hash(&mut h);
+        self.line_height.style_hash(&mut h);
+        self.font_weight.style_hash(&mut h);
+        self.font_style.style_hash(&mut h);
+        self.font_families.style_hash(&mut h);
+        self.vertical_align.style_hash(&mut h);
+        self.rare.style_hash(&mut h);
         h.finish()
     }
 
@@ -2008,22 +2019,6 @@ impl BoxStyle {
     }
 }
 
-macro_rules! opt_hashers {
-    ($($name:ident($ty:ty) = $put:ident),* $(,)?) => {
-        $(
-            fn $name(&mut self, value: Option<$ty>) {
-                match value {
-                    Some(value) => {
-                        self.u8(1);
-                        self.$put(value);
-                    }
-                    None => self.u8(0),
-                }
-            }
-        )*
-    };
-}
-
 /// Canonical bits of a float for hashing: both zeros hash alike and every NaN alike.
 fn hash_f32_bits(value: f32) -> u32 {
     if value == 0.0 {
@@ -2035,568 +2030,387 @@ fn hash_f32_bits(value: f32) -> u32 {
     }
 }
 
-/// Hash an optional field: a presence byte, then the value when it is there.
-macro_rules! hash_opt {
-    ($hasher:ident, $value:expr, |$bound:ident| $write:block) => {
-        match $value {
-            Some($bound) => {
-                $hasher.u8(1);
-                $write
+/// A float that hashes equal values alike, matching the style equality rules.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HashF32(pub f32);
+
+impl Hash for HashF32 {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        hash_f32_bits(self.0).hash(state);
+    }
+}
+
+/// Hashes one style field with the same canonical bits as equality.
+trait StyleHash {
+    fn style_hash<H: Hasher>(&self, state: &mut H);
+}
+
+impl StyleHash for f32 {
+    fn style_hash<H: Hasher>(&self, state: &mut H) {
+        HashF32(*self).hash(state);
+    }
+}
+
+impl StyleHash for (f32, f32) {
+    fn style_hash<H: Hasher>(&self, state: &mut H) {
+        self.0.style_hash(state);
+        self.1.style_hash(state);
+    }
+}
+
+impl<T: StyleHash> StyleHash for Option<T> {
+    fn style_hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Some(value) => {
+                1u8.style_hash(state);
+                value.style_hash(state);
             }
-            None => $hasher.u8(0),
+            None => 0u8.style_hash(state),
         }
+    }
+}
+
+impl<T: StyleHash + ?Sized> StyleHash for Box<T> {
+    fn style_hash<H: Hasher>(&self, state: &mut H) {
+        (**self).style_hash(state);
+    }
+}
+
+impl<T: StyleHash + ?Sized> StyleHash for Arc<T> {
+    fn style_hash<H: Hasher>(&self, state: &mut H) {
+        (**self).style_hash(state);
+    }
+}
+
+impl<T: StyleHash> StyleHash for [T] {
+    fn style_hash<H: Hasher>(&self, state: &mut H) {
+        self.len().hash(state);
+        for value in self {
+            value.style_hash(state);
+        }
+    }
+}
+
+impl<T: StyleHash, const N: usize> StyleHash for [T; N] {
+    fn style_hash<H: Hasher>(&self, state: &mut H) {
+        self.as_slice().style_hash(state);
+    }
+}
+
+macro_rules! style_hash_via_hash {
+    ($($ty:ty),* $(,)?) => {
+        $(impl StyleHash for $ty {
+            fn style_hash<H: Hasher>(&self, state: &mut H) {
+                Hash::hash(self, state);
+            }
+        })*
     };
 }
 
-struct StyleHasher {
-    h: KeyHasher,
+style_hash_via_hash! {
+    bool, u8, u16, u32, i32, NonZeroU32, String,
+    DisplayMode, PositionKind, FloatSide, ClearSide, BoxSizing, OverflowMode,
+    TextAlign, AlignValue, FlexDirection, FlexWrap, TableLayoutMode, BorderCollapse,
+    CaptionSide, BreakValue, ColumnFill, ColumnWrap, ColumnSpan, ListStyleType,
+    TextOrientation, RubyAlign, RubyOverhang, TextWrapStyle, IndentedLines, TextBox,
+    WritingMode, Direction, GenericFamily, FontFamilies, LengthPct, LengthPctAuto,
+    VerticalAlign, TrackSize, GridRareStyle, AnchorRare, ColdRare, ContentPiece,
+    DeferredTransform, DeferredSlot, RareBoxStyle,
 }
 
-impl StyleHasher {
-    fn new() -> Self {
-        Self {
-            h: KeyHasher::new(),
-        }
+impl StyleHash for WhiteSpaceMode {
+    fn style_hash<H: Hasher>(&self, state: &mut H) {
+        (*self as u8).hash(state);
     }
+}
 
-    fn finish(self) -> u64 {
-        self.h.finish()
+impl StyleHash for WordBreak {
+    fn style_hash<H: Hasher>(&self, state: &mut H) {
+        (*self as u8).hash(state);
     }
+}
 
-    fn u8(&mut self, value: u8) {
-        self.h.write_u8(value);
+impl StyleHash for OverflowWrap {
+    fn style_hash<H: Hasher>(&self, state: &mut H) {
+        (*self as u8).hash(state);
     }
+}
 
-    fn bool(&mut self, value: bool) {
-        self.u8(u8::from(value));
+impl StyleHash for LineBreakStrictnessMode {
+    fn style_hash<H: Hasher>(&self, state: &mut H) {
+        (*self as u8).hash(state);
     }
+}
 
-    fn u32(&mut self, value: u32) {
-        self.h.write_u32(value);
-    }
-
-    fn i32(&mut self, value: i32) {
-        self.h.write_u32(value as u32);
-    }
-
-    fn u64(&mut self, value: u64) {
-        self.h.write_u64(value);
-    }
-
-    fn f32(&mut self, value: f32) {
-        self.h.write_u32(hash_f32_bits(value));
-    }
-
-    fn opt_f32(&mut self, value: Option<f32>) {
-        let word = match value {
-            Some(value) => 1 | (u64::from(hash_f32_bits(value)) << 8),
-            None => 0,
+impl StyleHash for FontStyle {
+    fn style_hash<H: Hasher>(&self, state: &mut H) {
+        let (tag, degrees) = match *self {
+            Self::Normal => (0u8, 0.0),
+            Self::Italic => (1u8, 0.0),
+            Self::Oblique(degrees) => (2u8, degrees),
         };
-        self.u64(word);
+        tag.hash(state);
+        HashF32(degrees).hash(state);
     }
+}
 
-    opt_hashers! {
-        opt_i32(i32) = i32,
-        opt_u32(u32) = u32,
-    }
-
-    fn str(&mut self, value: &str) {
-        self.u32(value.len() as u32);
-        self.h.write(value.as_bytes());
-    }
-
-    #[inline(never)]
-    fn floats(&mut self, values: &[f32]) {
-        for value in values {
-            self.f32(*value);
-        }
-    }
-
-    fn hash<T: Hash>(&mut self, value: &T) {
-        value.hash(&mut self.h);
-    }
-
-    #[inline(never)]
-    fn lp(&mut self, value: LengthPct) {
-        match value {
-            LengthPct::Px(px) => {
-                self.u8(0);
-                self.f32(px);
+impl Hash for VerticalAlign {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match *self {
+            Self::Baseline => 0u8.style_hash(state),
+            Self::Sub => 1u8.style_hash(state),
+            Self::Super => 2u8.style_hash(state),
+            Self::Top => 3u8.style_hash(state),
+            Self::TextTop => 4u8.style_hash(state),
+            Self::Middle => 5u8.style_hash(state),
+            Self::Bottom => 6u8.style_hash(state),
+            Self::TextBottom => 7u8.style_hash(state),
+            Self::Length(px) => {
+                8u8.style_hash(state);
+                px.style_hash(state);
             }
-            LengthPct::Percent(pct) => {
-                self.u8(1);
-                self.f32(pct);
+            Self::Percent(pct) => {
+                9u8.style_hash(state);
+                pct.style_hash(state);
             }
-            LengthPct::Calc { px, pct } => {
-                self.u8(2);
-                self.f32(px);
-                self.f32(pct);
-            }
-            LengthPct::MinConstPct { px, pct } => {
-                self.u8(3);
-                self.f32(px);
-                self.f32(pct);
-            }
-            LengthPct::MaxConstPct { px, pct } => {
-                self.u8(4);
-                self.f32(px);
-                self.f32(pct);
-            }
-            LengthPct::CalcExpr(index) => {
-                self.u8(5);
-                self.u32(index);
+            Self::Calc { px, pct } => {
+                10u8.style_hash(state);
+                px.style_hash(state);
+                pct.style_hash(state);
             }
         }
     }
+}
 
-    #[inline(never)]
-    fn lpa(&mut self, value: LengthPctAuto) {
-        match value {
-            LengthPctAuto::Auto => self.u8(0),
-            LengthPctAuto::Px(px) => {
-                self.u8(1);
-                self.f32(px);
+impl Hash for LengthPct {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match *self {
+            Self::Px(px) => {
+                0u8.style_hash(state);
+                px.style_hash(state);
             }
-            LengthPctAuto::Percent(pct) => {
-                self.u8(2);
-                self.f32(pct);
+            Self::Percent(pct) => {
+                1u8.style_hash(state);
+                pct.style_hash(state);
             }
-            LengthPctAuto::Calc { px, pct } => {
-                self.u8(3);
-                self.f32(px);
-                self.f32(pct);
+            Self::Calc { px, pct } => {
+                2u8.style_hash(state);
+                px.style_hash(state);
+                pct.style_hash(state);
             }
-            LengthPctAuto::MinConstPct { px, pct } => {
-                self.u8(7);
-                self.f32(px);
-                self.f32(pct);
+            Self::MinConstPct { px, pct } => {
+                3u8.style_hash(state);
+                px.style_hash(state);
+                pct.style_hash(state);
             }
-            LengthPctAuto::MaxConstPct { px, pct } => {
-                self.u8(8);
-                self.f32(px);
-                self.f32(pct);
+            Self::MaxConstPct { px, pct } => {
+                4u8.style_hash(state);
+                px.style_hash(state);
+                pct.style_hash(state);
             }
-            LengthPctAuto::CalcExpr(index) => {
-                self.u8(9);
-                self.u32(index);
-            }
-            LengthPctAuto::MinContent => self.u8(4),
-            LengthPctAuto::MaxContent => self.u8(5),
-            LengthPctAuto::FitContent => self.u8(6),
-            LengthPctAuto::Stretch => self.u8(10),
-            LengthPctAuto::CalcSize { index } => {
-                self.u8(11);
-                self.u32(index);
+            Self::CalcExpr(index) => {
+                5u8.style_hash(state);
+                index.style_hash(state);
             }
         }
     }
+}
 
-    #[inline(never)]
-    fn track(&mut self, value: &TrackSize) {
-        match value {
-            TrackSize::Px(px) => {
-                self.u8(0);
-                self.f32(*px);
+impl Hash for LengthPctAuto {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match *self {
+            Self::Auto => 0u8.style_hash(state),
+            Self::Px(px) => {
+                1u8.style_hash(state);
+                px.style_hash(state);
             }
-            TrackSize::Percent(pct) => {
-                self.u8(1);
-                self.f32(*pct);
+            Self::Percent(pct) => {
+                2u8.style_hash(state);
+                pct.style_hash(state);
             }
-            TrackSize::Calc { px, pct } => {
-                self.u8(2);
-                self.f32(*px);
-                self.f32(*pct);
+            Self::Calc { px, pct } => {
+                3u8.style_hash(state);
+                px.style_hash(state);
+                pct.style_hash(state);
             }
-            TrackSize::Fr(fr) => {
-                self.u8(3);
-                self.f32(*fr);
+            Self::MinConstPct { px, pct } => {
+                4u8.style_hash(state);
+                px.style_hash(state);
+                pct.style_hash(state);
             }
-            TrackSize::Auto => self.u8(4),
-            TrackSize::MinContent => self.u8(5),
-            TrackSize::MaxContent => self.u8(6),
-            TrackSize::MinMax(min, max) => {
-                self.u8(7);
-                self.track(min);
-                self.track(max);
+            Self::MaxConstPct { px, pct } => {
+                5u8.style_hash(state);
+                px.style_hash(state);
+                pct.style_hash(state);
             }
-            TrackSize::FitContent(limit) => {
-                self.u8(8);
-                self.lp(*limit);
+            Self::CalcExpr(index) => {
+                6u8.style_hash(state);
+                index.style_hash(state);
             }
-            TrackSize::Math(math) => {
-                self.u8(9);
-                self.lp(*math);
+            Self::MinContent => 7u8.style_hash(state),
+            Self::MaxContent => 8u8.style_hash(state),
+            Self::FitContent => 9u8.style_hash(state),
+            Self::Stretch => 10u8.style_hash(state),
+            Self::CalcSize { index } => {
+                11u8.style_hash(state);
+                index.style_hash(state);
             }
         }
     }
+}
 
-    #[inline(never)]
-    fn track_list(&mut self, value: &GridTrackList) {
-        match value {
-            GridTrackList::Tracks(tracks) => {
-                self.u8(0);
-                self.tracks(tracks);
+impl Hash for TrackSize {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Px(px) => {
+                0u8.style_hash(state);
+                px.style_hash(state);
             }
-            GridTrackList::AutoRepeat {
-                auto_fit,
-                before,
-                repeated,
-                after,
-            } => {
-                self.u8(1);
-                self.bool(*auto_fit);
-                self.tracks(before);
-                self.tracks(repeated);
-                self.tracks(after);
+            Self::Percent(pct) => {
+                1u8.style_hash(state);
+                pct.style_hash(state);
             }
-            GridTrackList::Subgrid => self.u8(2),
-        }
-    }
-
-    #[inline(never)]
-    fn tracks(&mut self, tracks: &[TrackSize]) {
-        self.u32(tracks.len() as u32);
-        for track in tracks {
-            self.track(track);
-        }
-    }
-
-    fn font_style(&mut self, value: FontStyle) {
-        let (tag, degrees) = match value {
-            FontStyle::Normal => (0u64, 0),
-            FontStyle::Italic => (1, 0),
-            FontStyle::Oblique(degrees) => (2, u64::from(hash_f32_bits(degrees))),
-        };
-        self.u64(tag | (degrees << 8));
-    }
-
-    fn font_family(&mut self, value: &FontFamilyEntry) {
-        match value {
-            FontFamilyEntry::Named(name) => {
-                self.u8(0);
-                self.str(name);
+            Self::Calc { px, pct } => {
+                2u8.style_hash(state);
+                px.style_hash(state);
+                pct.style_hash(state);
             }
-            FontFamilyEntry::Generic(family) => {
-                self.u8(1);
-                self.hash(family);
+            Self::Math(math) => {
+                3u8.style_hash(state);
+                math.style_hash(state);
+            }
+            Self::Fr(fr) => {
+                4u8.style_hash(state);
+                fr.style_hash(state);
+            }
+            Self::Auto => 5u8.style_hash(state),
+            Self::MinContent => 6u8.style_hash(state),
+            Self::MaxContent => 7u8.style_hash(state),
+            Self::MinMax(min, max) => {
+                8u8.style_hash(state);
+                min.style_hash(state);
+                max.style_hash(state);
+            }
+            Self::FitContent(limit) => {
+                9u8.style_hash(state);
+                limit.style_hash(state);
             }
         }
     }
+}
 
-    fn vertical_align(&mut self, value: VerticalAlign) {
-        match value {
-            VerticalAlign::Baseline => self.u8(0),
-            VerticalAlign::Sub => self.u8(1),
-            VerticalAlign::Super => self.u8(2),
-            VerticalAlign::Top => self.u8(3),
-            VerticalAlign::TextTop => self.u8(4),
-            VerticalAlign::Middle => self.u8(5),
-            VerticalAlign::Bottom => self.u8(6),
-            VerticalAlign::TextBottom => self.u8(7),
-            VerticalAlign::Length(px) => {
-                self.u8(8);
-                self.f32(px);
-            }
-            VerticalAlign::Percent(pct) => {
-                self.u8(9);
-                self.f32(pct);
-            }
-            VerticalAlign::Calc { px, pct } => {
-                self.u8(10);
-                self.f32(px);
-                self.f32(pct);
+impl Hash for AnchorSide {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match *self {
+            Self::Inside => 0u8.style_hash(state),
+            Self::Outside => 1u8.style_hash(state),
+            Self::Top => 2u8.style_hash(state),
+            Self::Right => 3u8.style_hash(state),
+            Self::Bottom => 4u8.style_hash(state),
+            Self::Left => 5u8.style_hash(state),
+            Self::Start => 6u8.style_hash(state),
+            Self::End => 7u8.style_hash(state),
+            Self::SelfStart => 8u8.style_hash(state),
+            Self::SelfEnd => 9u8.style_hash(state),
+            Self::Center => 10u8.style_hash(state),
+            Self::Percent(pct) => {
+                11u8.style_hash(state);
+                pct.style_hash(state);
             }
         }
     }
+}
 
-    /// Styles made by `symbols()` share a hash. They are rare, and whoever finds two styles with
-    /// one hash compares them.
-    fn counter_style(&mut self, style: &CounterStyle) {
-        match style {
-            CounterStyle::Name(name) => self.str(&name.0),
-            _ => self.str(""),
-        }
-    }
-
-    #[inline(never)]
-    fn content_piece(&mut self, piece: &ContentPiece) {
-        match piece {
-            ContentPiece::String(value) => {
-                self.u8(0);
-                self.str(value);
+impl Hash for ContentPiece {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::String(value) => {
+                0u8.style_hash(state);
+                value.style_hash(state);
             }
-            ContentPiece::Counter { name, style } => {
-                self.u8(2);
-                self.str(name);
-                self.counter_style(style);
+            Self::Image(url) => {
+                1u8.style_hash(state);
+                url.style_hash(state);
             }
-            ContentPiece::Counters {
+            Self::Counter { name, style } => {
+                2u8.style_hash(state);
+                name.style_hash(state);
+                hash_counter_style(style, state);
+            }
+            Self::Counters {
                 name,
                 separator,
                 style,
             } => {
-                self.u8(3);
-                self.str(name);
-                self.str(separator);
-                self.counter_style(style);
+                3u8.style_hash(state);
+                name.style_hash(state);
+                separator.style_hash(state);
+                hash_counter_style(style, state);
             }
-            ContentPiece::Image(url) => {
-                self.u8(8);
-                self.str(url);
-            }
-            ContentPiece::OpenQuote => self.u8(4),
-            ContentPiece::CloseQuote => self.u8(5),
-            ContentPiece::NoOpenQuote => self.u8(6),
-            ContentPiece::NoCloseQuote => self.u8(7),
-        }
-    }
-
-    /// Hash every field of the out-of-line style and the deferred transform it owns.
-    #[cold]
-    #[inline(never)]
-    fn hash_rare(&mut self, rare: &RareBoxStyle) {
-        self.u8(1);
-        self.rare(rare);
-        let deferred = rare
-            .deferred_transform
-            .0
-            .as_deref()
-            .map(|state| state.deferred);
-        hash_opt!(self, deferred, |deferred| {
-            for value in deferred
-                .c
-                .iter()
-                .chain(deferred.w.iter())
-                .chain(deferred.h.iter())
-            {
-                self.f32(*value);
-            }
-            self.bool(deferred.is_3d);
-            self.f32(deferred.origin_pct[0]);
-            self.f32(deferred.origin_pct[1]);
-            self.f32(deferred.origin_px[0]);
-            self.f32(deferred.origin_px[1]);
-        });
-    }
-
-    fn rare(&mut self, rare: &RareBoxStyle) {
-        hash_opt!(self, rare.transform, |matrix| {
-            self.floats(&matrix);
-        });
-        hash_opt!(self, rare.transform_perspective.as_deref(), |matrix| {
-            self.floats(matrix);
-        });
-        self.f32(rare.transform_origin_pct[0]);
-        self.f32(rare.transform_origin_pct[1]);
-        hash_opt!(self, rare.content_text.as_deref(), |text| {
-            self.str(text);
-        });
-        self.u32(rare.content_pieces.len() as u32);
-        for piece in rare.content_pieces.iter() {
-            self.content_piece(piece);
-        }
-        self.bool(rare.content_none);
-        self.bool(rare.content_image);
-        self.bool(rare.align_content_unsafe);
-        self.bool(rare.align_self_unsafe);
-        self.bool(rare.justify_self_unsafe);
-        self.bool(rare.safe_align_items);
-        self.bool(rare.safe_align_self);
-        self.bool(rare.safe_align_content);
-        self.bool(rare.safe_justify_content);
-        self.bool(rare.safe_justify_items);
-        self.bool(rare.safe_justify_self);
-        self.bool(rare.will_change_cb);
-        self.bool(rare.will_change_stacking);
-        self.bool(rare.clips_paint_contain);
-        self.bool(rare.aspect_ratio_auto);
-        self.bool(rare.keeps_auto_min[0]);
-        self.bool(rare.keeps_auto_min[1]);
-        self.bool(rare.hides_baselines);
-        for value in rare.padding {
-            self.lp(value);
-        }
-        for value in rare.inset {
-            self.lpa(value);
-        }
-        self.lpa(rare.min_width);
-        self.lpa(rare.min_height);
-        self.lpa(rare.max_width);
-        self.lpa(rare.max_height);
-        self.opt_f32(rare.aspect_ratio);
-        self.opt_i32(rare.z_index);
-        self.f32(rare.opacity);
-        self.i32(rare.order);
-        self.hash(&rare.flex_direction);
-        self.hash(&rare.flex_wrap);
-        self.f32(rare.flex_grow);
-        self.f32(rare.flex_shrink);
-        self.lpa(rare.flex_basis);
-        self.hash(&rare.align_items);
-        self.hash(&rare.align_self);
-        self.hash(&rare.align_content);
-        self.hash(&rare.justify_content);
-        self.hash(&rare.justify_items);
-        self.hash(&rare.justify_self);
-        self.lp(rare.row_gap);
-        self.lp(rare.column_gap);
-        self.hash(&rare.table_layout);
-        self.hash(&rare.border_collapse);
-        self.f32(rare.border_spacing.0);
-        self.f32(rare.border_spacing.1);
-        self.hash(&rare.caption_side);
-        self.f32(rare.font_stretch);
-        self.hash(&rare.text_align_last);
-        self.lp(rare.text_indent);
-        self.hash(&rare.indented_lines);
-        self.u8(rare.orphans);
-        self.u8(rare.widows);
-        self.f32(rare.tab_size);
-        self.f32(rare.letter_spacing);
-        self.f32(rare.word_spacing);
-        self.hash(&rare.list_style_type);
-        self.u8(rare.ruby_align as u8);
-        self.u8(rare.ruby_overhang as u8);
-        self.opt_u32(rare.line_clamp.map(NonZeroU32::get));
-        self.hash(&rare.text_box);
-        self.hash(&rare.break_before);
-        self.hash(&rare.break_after);
-        self.hash(&rare.break_inside);
-        hash_opt!(self, rare.grid.as_deref(), |grid| {
-            self.grid_rare(grid);
-        });
-        self.u32(u32::from(rare.column_count));
-        self.opt_f32(rare.column_width);
-        self.opt_f32(rare.column_height);
-        self.u8(rare.column_fill as u8);
-        self.u8(rare.column_wrap as u8);
-        self.u8(rare.column_span as u8);
-        self.bool(rare.text_overflow_ellipsis);
-        self.bool(rare.clone_decoration);
-        self.hash(&rare.block_align);
-        self.opt_f32(rare.contain_intrinsic_width);
-        self.opt_f32(rare.contain_intrinsic_height);
-        self.bool(rare.contain_intrinsic_width_auto);
-        self.bool(rare.contain_intrinsic_height_auto);
-        hash_opt!(self, rare.anchor.as_deref(), |anchor| {
-            self.anchor_rare(anchor);
-        });
-    }
-
-    #[inline(never)]
-    fn anchor_rare(&mut self, anchor: &AnchorRare) {
-        for slot in anchor
-            .insets
-            .iter()
-            .chain(anchor.margins.iter())
-            .chain(anchor.sizes.iter())
-        {
-            hash_opt!(self, slot.as_ref(), |f| {
-                hash_opt!(self, f.name.as_ref(), |name| {
-                    self.str(name);
-                });
-                match f.kind {
-                    AnchorFnKind::Side(side) => {
-                        self.u8(1);
-                        match side {
-                            AnchorSide::Percent(p) => {
-                                self.u8(1);
-                                self.f32(p);
-                            }
-                            other => {
-                                self.u8(0);
-                                self.u8(anchor_side_tag(other));
-                            }
-                        }
-                    }
-                    AnchorFnKind::Size(kind) => {
-                        self.u8(2);
-                        self.u8(kind as u8);
-                    }
-                }
-                hash_opt!(self, f.fallback, |value| {
-                    self.lpa(value);
-                });
-            });
-        }
-        self.u32(anchor.names.len() as u32);
-        for name in anchor.names.iter() {
-            self.str(name);
-        }
-        self.u32(anchor.scope.len() as u32);
-        for name in anchor.scope.iter() {
-            self.str(name);
-        }
-        self.bool(anchor.scope_all);
-        hash_opt!(self, anchor.default_anchor.as_ref(), |name| {
-            self.str(name);
-        });
-        hash_opt!(self, anchor.area, |area| {
-            self.u8(area.inline_track as u8);
-            self.u8(area.block_track as u8);
-        });
-        self.bool(anchor.justify_anchor_center);
-        self.bool(anchor.align_anchor_center);
-    }
-
-    #[inline(never)]
-    fn grid_rare(&mut self, grid: &GridRareStyle) {
-        self.track_list(&grid.template_columns);
-        self.track_list(&grid.template_rows);
-        self.track(&grid.auto_column);
-        self.track(&grid.auto_row);
-        self.hash(&grid.column_line);
-        self.hash(&grid.row_line);
-        self.line_names(&grid.col_names);
-        self.line_names(&grid.row_names);
-        self.u32(grid.areas.len() as u32);
-        for area in &grid.areas {
-            self.str(&area.name);
-            self.u32(area.col_start);
-            self.u32(area.col_end);
-            self.u32(area.row_start);
-            self.u32(area.row_end);
-        }
-        self.u32(u32::from(grid.area_extent.0));
-        self.u32(u32::from(grid.area_extent.1));
-        self.tracks(&grid.auto_columns);
-        self.tracks(&grid.auto_rows);
-        for line in [
-            &grid.col_start,
-            &grid.col_end,
-            &grid.row_start,
-            &grid.row_end,
-        ] {
-            hash_opt!(self, line.as_ref(), |line| {
-                self.str(&line.name);
-                self.u32(line.line_num as u32);
-                self.bool(line.is_span);
-            });
-        }
-    }
-
-    #[inline(never)]
-    fn line_names(&mut self, value: &GridLineNameList) {
-        self.bool(value.auto_repeat);
-        self.bool(value.auto_fit);
-        self.bool(value.subgrid);
-        self.name_groups(&value.before);
-        self.name_groups(&value.repeated);
-        self.name_groups(&value.after);
-    }
-
-    #[inline(never)]
-    fn name_groups(&mut self, groups: &[Vec<String>]) {
-        self.u32(groups.len() as u32);
-        for group in groups {
-            self.u32(group.len() as u32);
-            for name in group {
-                self.str(name);
-            }
+            Self::OpenQuote => 4u8.style_hash(state),
+            Self::CloseQuote => 5u8.style_hash(state),
+            Self::NoOpenQuote => 6u8.style_hash(state),
+            Self::NoCloseQuote => 7u8.style_hash(state),
         }
     }
 }
 
+/// Styles made by symbols() share a hash; two styles with one hash are still compared.
+fn hash_counter_style<H: Hasher>(style: &CounterStyle, state: &mut H) {
+    match style {
+        CounterStyle::Name(name) => name.0.hash(state),
+        _ => "".hash(state),
+    }
+}
+
+impl Hash for ColdRare {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.transform_perspective.style_hash(state);
+        self.content_text.style_hash(state);
+        self.content_pieces.style_hash(state);
+        self.content_none.style_hash(state);
+        self.content_image.style_hash(state);
+        self.align_self_unsafe.style_hash(state);
+        self.justify_self_unsafe.style_hash(state);
+        self.safe_align_items.style_hash(state);
+        self.safe_align_self.style_hash(state);
+        self.safe_align_content.style_hash(state);
+        self.safe_justify_content.style_hash(state);
+        self.safe_justify_items.style_hash(state);
+        self.safe_justify_self.style_hash(state);
+        self.will_change_cb.style_hash(state);
+        self.will_change_stacking.style_hash(state);
+        self.column_fill.style_hash(state);
+        self.column_wrap.style_hash(state);
+        self.column_span.style_hash(state);
+        self.text_overflow_ellipsis.style_hash(state);
+        self.clone_decoration.style_hash(state);
+        self.contain_intrinsic_width.style_hash(state);
+        self.contain_intrinsic_height.style_hash(state);
+        self.contain_intrinsic_width_auto.style_hash(state);
+        self.contain_intrinsic_height_auto.style_hash(state);
+        self.keeps_auto_min.style_hash(state);
+        self.hides_baselines.style_hash(state);
+    }
+}
+
+impl Hash for DeferredTransform {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.c.style_hash(state);
+        self.w.style_hash(state);
+        self.h.style_hash(state);
+        self.is_3d.style_hash(state);
+        self.origin_pct.style_hash(state);
+        self.origin_px.style_hash(state);
+    }
+}
+
+impl Hash for DeferredSlot {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.deferred().style_hash(state);
+    }
+}
 /// Whether an inline box paints a background, an outline or a box shadow of its own.
 pub fn paints_own_box(cv: &ComputedValues) -> bool {
     let background = cv.get_background();
@@ -3917,7 +3731,7 @@ const MAX_INTERNED_CALCS: usize = 1024;
 /// Per-layout interned calc and calc-size tables, reclaimed when the owner drops.
 #[derive(Debug, Default)]
 pub(crate) struct CalcStore {
-    tables: Arc<Mutex<CalcTables>>,
+    tables: Rc<RefCell<CalcTables>>,
 }
 
 #[derive(Debug, Default)]
@@ -3927,21 +3741,21 @@ struct CalcTables {
 }
 
 thread_local! {
-    static ACTIVE_CALCS: RefCell<Option<Arc<Mutex<CalcTables>>>> = const { RefCell::new(None) };
+    static ACTIVE_CALCS: RefCell<Option<Rc<RefCell<CalcTables>>>> = const { RefCell::new(None) };
 }
 
 pub(crate) struct CalcGuard {
-    _owner: Arc<Mutex<CalcTables>>,
-    prev: Option<Arc<Mutex<CalcTables>>>,
+    _owner: Rc<RefCell<CalcTables>>,
+    prev: Option<Rc<RefCell<CalcTables>>>,
 }
 
 impl CalcStore {
     /// Activate this store for calc interning and resolution until the guard drops.
     pub(crate) fn enter(&self) -> CalcGuard {
-        let current = Arc::clone(&self.tables);
+        let current = Rc::clone(&self.tables);
         let prev = ACTIVE_CALCS.with(|slot| slot.replace(Some(current)));
         CalcGuard {
-            _owner: Arc::clone(&self.tables),
+            _owner: Rc::clone(&self.tables),
             prev,
         }
     }
@@ -3957,13 +3771,13 @@ impl Drop for CalcGuard {
 
 fn with_calcs<R>(f: impl FnOnce(&mut CalcTables) -> R) -> Option<R> {
     let owner = ACTIVE_CALCS.with(|slot| slot.borrow().clone())?;
-    let mut tables = owner.lock().unwrap_or_else(|e| e.into_inner());
+    let mut tables = owner.borrow_mut();
     Some(f(&mut tables))
 }
 
 fn read_calcs<R>(f: impl FnOnce(&CalcTables) -> R) -> Option<R> {
     let owner = ACTIVE_CALCS.with(|slot| slot.borrow().clone())?;
-    let tables = owner.lock().unwrap_or_else(|e| e.into_inner());
+    let tables = owner.borrow();
     Some(f(&tables))
 }
 
@@ -5622,14 +5436,8 @@ mod tests {
                 };
                 assert!(intern_calc_size(data).is_some());
             }
-            assert_eq!(
-                store_a.tables.lock().unwrap().calcs.len(),
-                MAX_INTERNED_CALCS
-            );
-            assert_eq!(
-                store_a.tables.lock().unwrap().sizes.len(),
-                MAX_INTERNED_CALCS
-            );
+            assert_eq!(store_a.tables.borrow().calcs.len(), MAX_INTERNED_CALCS);
+            assert_eq!(store_a.tables.borrow().sizes.len(), MAX_INTERNED_CALCS);
             let mut extra = Document::new();
             let div = extra.create_element(LocalName::from("div"), NamespaceId::Html, None);
             extra.set_attr(
@@ -5671,8 +5479,8 @@ mod tests {
             assert_close(style.height.resolve(Some(100.0)).expect("definite"), 20.0);
             assert_close(style.height.resolve(Some(400.0)).expect("definite"), 45.0);
             assert_close(style.height.resolve(Some(2000.0)).expect("definite"), 80.0);
-            assert_eq!(store_b.tables.lock().unwrap().calcs.len(), 1);
-            assert_eq!(store_b.tables.lock().unwrap().sizes.len(), 1);
+            assert_eq!(store_b.tables.borrow().calcs.len(), 1);
+            assert_eq!(store_b.tables.borrow().sizes.len(), 1);
         }
     }
 
@@ -5879,5 +5687,16 @@ mod tests {
         assert_eq!(anonymous.text_align, TextAlign::Center);
         assert!(anonymous.visibility_hidden());
         assert!(anonymous.pointer_events_none());
+    }
+
+    #[test]
+    fn deferred_transforms_compare_and_hash_by_coefficients() {
+        let first = style_for("transform: translateX(10%);");
+        let same = style_for("transform: translateX(10%);");
+        let other = style_for("transform: translateX(20%);");
+        assert_eq!(first, same);
+        assert_eq!(first.hash64(), same.hash64());
+        assert_ne!(first, other);
+        assert_ne!(first.hash64(), other.hash64());
     }
 }
