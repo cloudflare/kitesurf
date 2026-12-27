@@ -2166,7 +2166,7 @@ fn collect_root(ctx: &mut LayoutCtx<'_>, root: BoxId, space: &ConstraintSpace, r
                 let basis = space.pct_inline.unwrap_or(space.available.inline).max(0.0);
                 let block_basis = space.pct_block.or(space.fixed_block);
                 push_dom_children_rev(doc, root_node, root_box.style_id, 0.0, 0.0, BaselineShift::default(), s);
-                collect_direct_dom(ctx, doc, basis, block_basis, space.writing_mode, quirks, &mut |_, _| false, &[], "", s);
+                collect_direct_dom(ctx, doc, basis, block_basis, space.writing_mode, quirks, false, &mut |_, _| false, &[], "", s);
                 return;
             }
         }
@@ -2601,6 +2601,7 @@ fn collect_direct_dom(
     block_basis: Option<f32>,
     mode: WritingMode,
     quirks: bool,
+    collect_oofs: bool,
     atomic: &mut dyn FnMut(NodeId, &BoxStyle) -> bool,
     pieces: &[Piece],
     buffer: &str,
@@ -2656,23 +2657,29 @@ fn collect_direct_dom(
                     continue;
                 }
                 let st = style_by_id(boxes, &s.dom_styles, sid);
+                let display = st.display;
+                if display == DisplayMode::None || doc.element(nid).is_some_and(|el| crate::box_builder::is_unused_embed(doc, nid, el)) {
+                    continue;
+                }
                 if matches!(st.position, PositionKind::Absolute | PositionKind::Fixed) {
-                    let Some(dummy) = crate::BoxId::from_index(0) else { continue; };
-                    let fixed = st.position == PositionKind::Fixed;
-                    s.dom_oof_nodes.push(nid);
-                    if st.original_inline_level() {
-                        s.raw.push(Raw::Oof(dummy, fixed, None, (off_x, off_y)));
-                    } else {
-                        s.raw.push(Raw::OofBlock(dummy, fixed, None, (off_x, off_y)));
+                    if collect_oofs {
+                        if let Some(dummy) = crate::BoxId::from_index(0) {
+                            let fixed = st.position == PositionKind::Fixed;
+                            s.dom_oof_nodes.push(nid);
+                            if st.original_inline_level() {
+                                s.raw.push(Raw::Oof(dummy, fixed, None, (off_x, off_y)));
+                            } else {
+                                s.raw.push(Raw::OofBlock(dummy, fixed, None, (off_x, off_y)));
+                            }
+                        }
                     }
                     continue;
                 }
-                let display = st.display;
-                if display != DisplayMode::None && doc.element(nid).is_some_and(|el| &*el.local_name == "wbr") {
+                if doc.element(nid).is_some_and(|el| &*el.local_name == "wbr") {
                     push_break_chance(s);
                     continue;
                 }
-                let is_atomic = display != DisplayMode::None && {
+                let is_atomic = {
                     let st = style_by_id(boxes, &s.dom_styles, sid);
                     doc.element(nid).is_some_and(|_| atomic(nid, st))
                 };
@@ -2728,7 +2735,7 @@ fn collect_direct_dom(
                     let edge = |start| Edge { extents, base, plain: inline_is_plain(ctx, Some(nid), st), counts_up: child_counts_up(&ctx.text.fonts, Some(nid), st, Some(style_by_id(boxes, &s.dom_styles, parent_style)), quirks), ..inline_edge(Some(nid), st, basis, start, cur_x, cur_y, edge_ascent, edge_descent, edge_central) };
                     (st.display, st.direction, rx, ry, base, edge(true), edge(false), skip)
                 };
-                if display == DisplayMode::None || doc.element(nid).is_some_and(|el| crate::box_builder::is_unused_embed(doc, nid, el)) { continue; }
+                let _ = display;
                 let (cur_x, cur_y) = (off_x + rx, off_y + ry);
                 let piece = |after: bool| {
                     pieces
@@ -8309,6 +8316,14 @@ mod tests {
         for sel in ["#center", "#wide", "#link", "#b"] { assert_eq!(qrect(&doc, &engine, sel), qrect(&doc, &fresh, sel), "{sel}"); }
         let p = qnode(&doc, "#link");
         assert!(qevicted(&engine, p));
+    }
+    #[test] fn closed_dialog_in_dom_direct_inline_does_not_recurse() {
+        let (doc, _t, engine) = quick_page("<style>.box{width:100px;height:100px}.hidden{content-visibility:hidden}</style><div id='c' class='box hidden'>content<dialog id='d'>dialog<div id='inner'></div></dialog></div>text", 800.0, 600.0);
+        assert!(qrect(&doc, &engine, "#c").width >= 100.0);
+        let (doc2, _t2, engine2) = quick_page("<body>\n  <dialog id='target'></dialog>\n</body>", 800.0, 600.0);
+        let _ = qrect(&doc2, &engine2, "body");
+        let (doc3, _t3, engine3) = quick_page("<dialog id='open' open>shown</dialog>", 800.0, 600.0);
+        assert!(qrect(&doc3, &engine3, "#open").height > 0.0);
     }
 }
 }

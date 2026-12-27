@@ -80,6 +80,7 @@ pub(crate) fn shape(
         block_basis,
         mode,
         false,
+        false,
         &mut is_atomic,
         pieces,
         buffer,

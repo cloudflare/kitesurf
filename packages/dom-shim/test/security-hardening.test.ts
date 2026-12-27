@@ -11,7 +11,7 @@ import {
 } from "../src/constants.js";
 import type * as Idl from "../src/idl/types.generated.js";
 import { linkLoadFired, resetRegistries } from "../src/registries.js";
-import { isValidXmlName, XML_NAME_RE } from "../src/util/validation.js";
+import { isValidXmlName, validateAndExtract } from "../src/util/validation.js";
 import { installWindow } from "../src/window.js";
 import { XMLSerializer } from "../src/xml-serializer.js";
 
@@ -27,39 +27,21 @@ function serialize(node: {
   return new XMLSerializer().serializeToString(node as unknown as Idl.Node);
 }
 
-it("rejects markup characters and invalid XML chars in names", () => {
-  for (const good of ["div", "my-element", "svg:rect", "_x", "a.b"]) {
+it("rejects disallowed local names and malformed QNames", () => {
+  for (const good of ["div", "my-element", "svg:rect", "_x", "a.b", ":", ":good:times:"]) {
     expect(isValidXmlName(good), good).toBe(true);
-    expect(XML_NAME_RE.test(good), good).toBe(true);
   }
-  for (const bad of [
-    "a<b",
-    "a>b",
-    "a/b",
-    'a"b',
-    "a'b",
-    "a=b",
-    "a b",
-    "a\u0000b",
-    "1bad",
-    "-bad",
-    "a:b:c",
-    ":a",
-    "a:",
-  ]) {
+  for (const bad of ["a>b", "a/b", "a b", "a\u0000b", "1bad", "-bad", "<bad", ".bad"]) {
     expect(isValidXmlName(bad), bad).toBe(false);
-    expect(XML_NAME_RE.test(bad), bad).toBe(false);
+  }
+  for (const badQName of ["a:b:c", ":a", "a:"]) {
+    expect(() => validateAndExtract("urn:x", badQName), badQName).toThrow();
   }
 });
 
-it("escapes comment, PI and doctype terminators in XMLSerializer", () => {
+it("serializes comment, PI and doctype per DOM Parsing and Serialization", () => {
   expect(serialize({ nodeType: COMMENT_NODE, data: " a -- b " })).toBe("<!-- a -- b -->");
-  const comment = serialize({ nodeType: COMMENT_NODE, data: "x--><b>y</b>" });
-  expect(comment).not.toContain("--><b>");
-  expect(comment).toContain("--&gt;");
-  expect(serialize({ nodeType: PROCESSING_INSTRUCTION_NODE, target: "pi", data: "a?>" })).toBe(
-    "<?pi a?&gt;?>",
-  );
+  expect(serialize({ nodeType: COMMENT_NODE, data: "-->" })).toBe("<!---->-->");
   expect(serialize({ nodeType: PROCESSING_INSTRUCTION_NODE, target: "pi", data: "ok" })).toBe(
     "<?pi ok?>",
   );
@@ -67,10 +49,10 @@ it("escapes comment, PI and doctype terminators in XMLSerializer", () => {
     serialize({
       nodeType: DOCTYPE_NODE,
       name: "html",
-      publicId: 'a" onload="x',
-      systemId: "",
+      publicId: '"',
+      systemId: '"',
     }),
-  ).toBe('<!DOCTYPE html PUBLIC "a&quot; onload=&quot;x">');
+  ).toBe('<!DOCTYPE html PUBLIC """ """>');
 });
 
 afterEach(() => {

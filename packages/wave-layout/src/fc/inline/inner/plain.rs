@@ -449,6 +449,7 @@ impl<'t> LineFinder<'t> {
             block_basis,
             mode,
             quirks,
+            true,
             &mut is_atomic,
             pieces,
             buffer,

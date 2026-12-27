@@ -48,20 +48,11 @@ function escapeText(text: string): string {
   return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
-// Close sequences must not appear inside a comment or PI, or a parser closes it early.
-function escapeMarkupData(data: string, terminator: string): string {
-  return data.replaceAll(terminator, terminator.slice(0, -1) + "&gt;");
-}
-
-function escapeDoctypeId(id: string): string {
-  return id.replace(/"/g, "&quot;");
-}
-
 function doctype(node: SerializableNode): string {
   let out = `<!DOCTYPE ${node.name ?? ""}`;
-  if (node.publicId) out += ` PUBLIC "${escapeDoctypeId(node.publicId)}"`;
+  if (node.publicId) out += ` PUBLIC "${node.publicId}"`;
   else if (node.systemId) out += " SYSTEM";
-  if (node.systemId) out += ` "${escapeDoctypeId(node.systemId)}"`;
+  if (node.systemId) out += ` "${node.systemId}"`;
   return `${out}>`;
 }
 
@@ -96,9 +87,9 @@ function serialize(node: SerializableNode, scripted: string): string {
     case CDATA_SECTION_NODE:
       return `<![CDATA[${node.data ?? ""}]]>`;
     case PROCESSING_INSTRUCTION_NODE:
-      return `<?${node.target ?? ""} ${escapeMarkupData(node.data ?? "", "?>")}?>`;
+      return `<?${node.target ?? ""} ${node.data ?? ""}?>`;
     case COMMENT_NODE:
-      return `<!--${escapeMarkupData(node.data ?? "", "-->")}-->`;
+      return `<!--${node.data ?? ""}-->`;
     case DOCTYPE_NODE:
       return doctype(node);
     case DOCUMENT_NODE:

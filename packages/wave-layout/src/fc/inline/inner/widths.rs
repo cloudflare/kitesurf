@@ -368,7 +368,7 @@ fn full_widths(
     let mode = WritingMode::HorizontalTb;
     let quirks = doc.quirks_mode() != style::context::QuirksMode::NoQuirks;
     collect_direct_dom(
-        &mut ctx, doc, 0.0, None, mode, quirks, is_atomic, pieces, buffer, &mut s,
+        &mut ctx, doc, 0.0, None, mode, quirks, false, is_atomic, pieces, buffer, &mut s,
     );
     shape_items(
         &mut ctx,

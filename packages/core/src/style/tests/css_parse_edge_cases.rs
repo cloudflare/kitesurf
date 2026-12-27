@@ -365,3 +365,17 @@ fn html_crlf_and_svg_cdata_fast_paths() {
     drop(doc);
     assert_eq!(dm, "x\ny\nz");
 }
+
+#[test]
+fn animation_range_rejects_none_keyword() {
+    let dom = DomHandle::new("<div id='t'></div>", "https://test.example/");
+    let t = query_selector_id(&dom, "#t");
+    dom.set_inline_style_property(t, "animation-range-start", "none", false);
+    dom.set_inline_style_property(t, "animation-range-end", "none", false);
+    assert_eq!(dom.inline_style_value(t, "animation-range-start"), "");
+    assert_eq!(dom.inline_style_value(t, "animation-range-end"), "");
+    dom.set_inline_style_property(t, "animation-range-start", "normal", false);
+    dom.set_inline_style_property(t, "animation-range-end", "cover 50%", false);
+    assert_eq!(dom.inline_style_value(t, "animation-range-start"), "normal");
+    assert_eq!(dom.inline_style_value(t, "animation-range-end"), "cover 50%");
+}
