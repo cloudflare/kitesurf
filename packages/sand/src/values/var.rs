@@ -16,7 +16,11 @@ pub enum VarError {
     Missing,
 }
 
-fn push_var_open<T>(bytes: &[u8], open: usize, found: &mut Vec<Option<T>>) -> Option<usize> {
+fn push_var_open<T>(
+    bytes: &[u8],
+    open: usize,
+    found: &mut SmallVec<[Option<T>; 8]>,
+) -> Option<usize> {
     if open < 3 || !is_func_at(bytes, open - 3, b"var(") {
         return None;
     }
@@ -28,7 +32,7 @@ fn push_var_open<T>(bytes: &[u8], open: usize, found: &mut Vec<Option<T>>) -> Op
 fn close_var_open<'a>(
     input: &'a str,
     close: usize,
-    stack: &mut Vec<(usize, Option<usize>)>,
+    stack: &mut SmallVec<[(usize, Option<usize>); 8]>,
     found: &mut [Option<&'a str>],
 ) {
     let Some((open, Some(slot))) = stack.pop() else {
@@ -42,12 +46,14 @@ fn close_var_open<'a>(
 /// Read the custom property name at the start of a var() argument list.
 fn var_name_of(inner: &str) -> Option<&str> {
     let bytes = inner.as_bytes();
+    let len = bytes.len();
     let mut start = 0;
-    while bytes.get(start).is_some_and(u8::is_ascii_whitespace) {
+    while start < len && bytes[start].is_ascii_whitespace() {
         start += 1;
     }
     let mut end = start;
-    while let Some(&b) = bytes.get(end) {
+    while end < len {
+        let b = bytes[end];
         if b.is_ascii_whitespace() || b == b',' {
             break;
         }
@@ -64,11 +70,16 @@ fn var_name_of(inner: &str) -> Option<&str> {
 /// calls nested inside fallbacks. One linear pass: a paren stack matches each
 /// `var(` to its closing `)` instead of rescanning the rest of the input.
 pub fn collect_var_references<'a>(input: &'a str, out: &mut Vec<&'a str>) {
+    if !contains_var_call(input) {
+        return;
+    }
     let bytes = input.as_bytes();
-    let mut stack: Vec<(usize, Option<usize>)> = Vec::new();
-    let mut found: Vec<Option<&'a str>> = Vec::new();
+    let len = bytes.len();
+    let mut stack: SmallVec<[(usize, Option<usize>); 8]> = SmallVec::new();
+    let mut found: SmallVec<[Option<&'a str>; 8]> = SmallVec::new();
     let mut i = 0;
-    while let Some(&c) = bytes.get(i) {
+    while i < len {
+        let c = bytes[i];
         if c == b'"' || c == b'\'' {
             i = skip_quoted(bytes, i);
             continue;
@@ -78,7 +89,11 @@ pub fn collect_var_references<'a>(input: &'a str, out: &mut Vec<&'a str>) {
             continue;
         }
         if c == b'(' {
-            let slot = push_var_open(bytes, i, &mut found);
+            let slot = if i >= 3 && (bytes[i - 3] | 0x20) == b'v' {
+                push_var_open(bytes, i, &mut found)
+            } else {
+                None
+            };
             stack.push((i, slot));
         } else if c == b')' {
             close_var_open(input, i, &mut stack, &mut found);

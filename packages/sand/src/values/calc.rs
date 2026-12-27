@@ -861,22 +861,55 @@ ci_lookup!(
     }
 );
 
+const POW10: [u64; 16] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+    10_000_000_000,
+    100_000_000_000,
+    1_000_000_000_000,
+    10_000_000_000_000,
+    100_000_000_000_000,
+    1_000_000_000_000_000,
+];
+
 fn split_number_unit(s: &str) -> Option<(f64, &str)> {
     let bytes = s.as_bytes();
+    let len = bytes.len();
     let mut i = 0;
-    if matches!(bytes.first().copied(), Some(b'+' | b'-')) {
+    let mut neg = false;
+    if i < len {
+        if bytes[i] == b'-' {
+            neg = true;
+            i += 1;
+        } else if bytes[i] == b'+' {
+            i += 1;
+        }
+    }
+    let mut digits = 0usize;
+    let mut frac_digits = 0usize;
+    let mut val = 0u64;
+    while i < len && bytes[i].is_ascii_digit() {
+        val = val.wrapping_mul(10).wrapping_add((bytes[i] - b'0') as u64);
+        digits += 1;
         i += 1;
     }
-    let mut digits = 0;
-    let n = count_digits(bytes, i);
-    i += n;
-    digits += n;
-    if bytes.get(i) == Some(&b'.') {
+    if i < len && bytes[i] == b'.' {
         i += 1;
         let frac_start = i;
-        let n = count_digits(bytes, i);
-        i += n;
-        digits += n;
+        while i < len && bytes[i].is_ascii_digit() {
+            val = val.wrapping_mul(10).wrapping_add((bytes[i] - b'0') as u64);
+            digits += 1;
+            frac_digits += 1;
+            i += 1;
+        }
         if i == frac_start {
             return None;
         }
@@ -884,28 +917,34 @@ fn split_number_unit(s: &str) -> Option<(f64, &str)> {
     if digits == 0 {
         return None;
     }
-    if matches!(bytes.get(i), Some(b'e' | b'E')) {
+    let mut has_exp = false;
+    if i < len && matches!(bytes[i], b'e' | b'E') {
         let save = i;
         i += 1;
-        if matches!(bytes.get(i), Some(b'+' | b'-')) {
+        if i < len && matches!(bytes[i], b'+' | b'-') {
             i += 1;
         }
         let exp_start = i;
-        i += count_digits(bytes, i);
+        while i < len && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
         if i == exp_start {
             i = save;
+        } else {
+            has_exp = true;
         }
     }
-    let num = s.get(..i)?.parse::<f64>().ok()?;
+    let num = if !has_exp && digits <= 15 {
+        let mag = (val as f64) / (POW10[frac_digits] as f64);
+        if neg {
+            -mag
+        } else {
+            mag
+        }
+    } else {
+        s.get(..i)?.parse::<f64>().ok()?
+    };
     num.is_finite().then_some((num, s.get(i..)?))
-}
-
-fn count_digits(bytes: &[u8], mut i: usize) -> usize {
-    let start = i;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    i - start
 }
 
 #[inline(never)]
