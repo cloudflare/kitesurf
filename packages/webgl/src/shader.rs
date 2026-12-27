@@ -15,7 +15,6 @@ pub mod link;
 pub mod opt;
 pub mod preprocess;
 pub mod vm;
-pub mod vs_fast;
 pub mod wasm_emit;
 
 use ir::{CompiledShader, GlApi, ShaderStage};

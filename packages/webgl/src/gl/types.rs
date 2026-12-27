@@ -855,40 +855,6 @@ pub(super) struct FsSpecVariant {
     pub(super) fast_kernel: Option<Box<NativeFragKernel>>,
 }
 
-/// One folded vertex-stage plan, keyed by the draw it was folded for.
-#[derive(Clone, Debug)]
-pub(super) struct VsPlanCache {
-    /// `(program, vs_uniform_gen, instance-attribute mask)` the plan was prepared from.
-    pub(super) key: (u32, u64, u64),
-    pub(super) plan: VsFastPlan,
-}
-
-/// Rebuilds the folded vertex plan when the draw key changes, recycling the dropped step buffer.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn update_vs_plan(
-    vs_plan: &mut Option<VsPlanCache>,
-    vs_scratch: &mut VsFastScratch,
-    kernel: &VsFastKernel,
-    uniforms: &[f32],
-    pid: u32,
-    vs_uniform_gen: u64,
-    inst_attr_mask: u64,
-) {
-    let plan_key = (pid, vs_uniform_gen, inst_attr_mask);
-    if vs_plan.as_ref().map(|cache| cache.key) == Some(plan_key) {
-        return;
-    }
-    let previous = vs_plan.take().map(|cache| cache.plan);
-    vs_scratch.recycle(previous);
-    *vs_plan = kernel
-        .prepare_with_scratch(vs_scratch, uniforms, inst_attr_mask)
-        .map(|plan| VsPlanCache {
-            key: plan_key,
-            plan,
-        });
-}
-
 #[derive(Clone, Debug)]
 pub(super) struct ProgramObject {
     pub(super) attached: Vec<u32>,
@@ -898,8 +864,6 @@ pub(super) struct ProgramObject {
     pub(super) compiled: Option<Box<CompiledProgram>>,
     /// Fragment kernel recognized once at link time, so a draw skips re-recognition.
     pub(super) fast_kernel: Option<Box<NativeFragKernel>>,
-    /// Vertex kernel recognized once at link time, so a draw skips re-recognition.
-    pub(super) vs_fast: Option<VsFastKernel>,
     pub(super) locations: Box<[UniformLocationEntry]>,
     /// Uniform location and uniform block names, packed and sorted for binary search.
     pub(super) slab: StringSlab,
@@ -986,7 +950,6 @@ impl ProgramObject {
             log: String::new(),
             compiled: None,
             fast_kernel: None,
-            vs_fast: None,
             locations: Box::new([]),
             slab: StringSlab::default(),
             vs_uniforms: Box::new([]),
@@ -1049,7 +1012,6 @@ const _: () = assert!(size_of::<Box<ProgramObject>>() <= 4);
 pub(super) struct LinkedStages {
     pub(super) compiled: Box<CompiledProgram>,
     pub(super) fast_kernel: Option<Box<NativeFragKernel>>,
-    pub(super) vs_fast: Option<VsFastKernel>,
     pub(super) vs_uniform_mask: Box<[u64]>,
     pub(super) vs_reads_uniform_block: bool,
     pub(super) fs_branch_slots: Box<[u32]>,
@@ -1106,12 +1068,6 @@ pub(super) fn take_stage_raws(
 #[inline(never)]
 pub(super) fn boxed_fast_kernel(program: &CompiledProgram) -> Option<Box<NativeFragKernel>> {
     crate::raster::recognize_fast_kernel(program, true, true).map(Box::new)
-}
-
-/// Detects the folded vertex kernel in its own frame, keeping its SIMD register use off links.
-#[inline(never)]
-pub(super) fn detect_vs_fast(vs: &CompiledShader) -> Option<VsFastKernel> {
-    VsFastKernel::detect(vs)
 }
 
 /// Links two stages and returns the result boxed so the caller keeps no large local.
@@ -1326,7 +1282,6 @@ pub(super) fn build_linked_stages(
     let vs_setup_stable = setup_state_stable(&compiled.vs);
     // Recognize before compaction empties the wide op stream this walks; discard tapes cache.
     let fast_kernel = boxed_fast_kernel(&compiled);
-    let vs_fast = detect_vs_fast(&compiled.vs);
     let vs_uniform_mask =
         collect_vs_uniform_mask(&compiled.vs, usize::from(compiled.vs_uniform_f32s));
     let vs_reads_uniform_block = compiled
@@ -1339,7 +1294,6 @@ pub(super) fn build_linked_stages(
     Ok(Box::new(LinkedStages {
         compiled,
         fast_kernel,
-        vs_fast,
         vs_uniform_mask,
         vs_reads_uniform_block,
         fs_branch_slots,
@@ -1454,7 +1408,6 @@ pub(super) fn build_and_commit_program(
     let LinkedStages {
         compiled,
         fast_kernel,
-        vs_fast,
         vs_uniform_mask,
         vs_reads_uniform_block,
         fs_branch_slots,
@@ -1497,7 +1450,6 @@ pub(super) fn build_and_commit_program(
         log: String::new(),
         compiled: Some(compiled),
         fast_kernel,
-        vs_fast,
         locations: locations.into_boxed_slice(),
         slab,
         vs_uniforms: vec![0.0; vs_uniform_f32s as usize].into_boxed_slice(),
@@ -2124,10 +2076,6 @@ pub(super) fn program_bytes(program: &ProgramObject) -> usize {
         + bound
         + tf
         + spec
-        + program
-            .vs_fast
-            .as_ref()
-            .map_or(0, |kernel| kernel.heap_bytes())
         + program.log.len()
 }
 

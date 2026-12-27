@@ -225,10 +225,8 @@ pub struct GlContext {
     pub(super) dedup_cache_key: Option<IndexSlice>,
     /// Active attribute `(location, input slot)` pairs, expanded per matrix column.
     pub(super) active_locs: Vec<(u32, u32)>,
-    /// `(program, link gen, VAO, VAO layout)` that built `active_locs` and `attribute_inst_mask`.
+    /// `(program, link gen, VAO, VAO layout)` that built `active_locs`.
     pub(super) attribute_layout_key: Option<AttributeLayoutKey>,
-    /// Per-instance attribute slot mask built with `attribute_layout_key`.
-    pub(super) attribute_inst_mask: u64,
     /// `(program, link gen, VAO, VAO layout)` that built the resolved attribute tables.
     pub(super) resolved_attribs_key: Option<AttributeLayoutKey>,
     /// Per-vertex and per-instance counts in the resolved attribute tables.
@@ -254,10 +252,6 @@ pub struct GlContext {
     pub(super) last_vs_draw: (u32, u64),
     /// `(program, vs_uniform_gen)` the VS register file was last initialized for.
     pub(super) last_vs_gen: (u32, u64),
-    /// The folded vertex plan and the `(program, vs_uniform_gen)` it was built for.
-    pub(super) vs_plan: Option<VsPlanCache>,
-    /// Reusable buffers a per-draw vertex-plan rebuild borrows instead of allocating.
-    pub(super) vs_scratch: VsFastScratch,
     /// Monotonic write generation assigned to `BufferObject::version` on every write.
     pub(super) next_buffer_version: u64,
     /// Bumped on every successful link, so a clip-cache key misses after a relink.
@@ -463,7 +457,6 @@ impl GlContext {
             dedup_cache_key: None,
             active_locs: Vec::new(),
             attribute_layout_key: None,
-            attribute_inst_mask: 0,
             resolved_attribs_key: None,
             resolved_attribs_counts: (0, 0),
             index_scratch: Vec::new(),
@@ -481,8 +474,6 @@ impl GlContext {
             last_vertex_batches: 0,
             last_vs_draw: (0, 0),
             last_vs_gen: (0, 0),
-            vs_plan: None,
-            vs_scratch: VsFastScratch::default(),
             next_buffer_version: 0,
             program_link_gen: 0,
             clip_cache: StaticClipCache::default(),

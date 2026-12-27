@@ -431,16 +431,6 @@ pub(super) fn append_clip_vertices(
     append_clip_vertices_runtime(outputs, batch_len, count, out, outcodes);
 }
 
-/// Executes a folded vertex plan, outlined so `shade_batch` keeps no inlined plan frame.
-#[inline(never)]
-pub(super) fn exec_vertex_plan(
-    plan: &VsFastPlan,
-    inputs: &[Lane16; MAX_ATTRIB_SLOTS],
-    outputs: &mut [Lane16],
-) {
-    plan.exec_16(inputs, outputs);
-}
-
 /// Builds the VM builtin table, returning zeros when the shader loads no builtin.
 #[inline(never)]
 pub(super) fn build_vertex_builtins(
@@ -503,7 +493,6 @@ pub(super) fn shade_batch(
     shader: &CompiledShader,
     uniforms: &[f32],
     samplers: &BoundSamplers<'_>,
-    plan: Option<&mut VsFastPlan>,
     lane_indices: &[u32; 16],
     lane_instances: &[u32; 16],
     runs: LaneRuns,
@@ -523,26 +512,16 @@ pub(super) fn shade_batch(
         runs,
         inputs,
     );
-    match plan {
-        Some(plan) => {
-            // A `divisor > 0` attribute is one value per instance, so its coefficients fold
-            // once per batch from the lanes already fetched above.
-            plan.bind_lanes(inputs);
-            exec_vertex_plan(plan, inputs, outputs);
-        }
-        None => {
-            exec_vertex_vm(
-                vm,
-                shader,
-                uniforms,
-                samplers,
-                lane_indices,
-                lane_instances,
-                inputs,
-                outputs,
-            );
-        }
-    }
+    exec_vertex_vm(
+        vm,
+        shader,
+        uniforms,
+        samplers,
+        lane_indices,
+        lane_instances,
+        inputs,
+        outputs,
+    );
     append_clip_vertices(outputs, batch_len, varying_slots, out, outcodes);
 }
 
@@ -1100,8 +1079,7 @@ pub(super) fn cull_triangle_batch(
 
 /// Shades `group` consecutive instances over one shared vertex list, packing up to 16
 /// `(vertex, instance)` lanes per run. Used for raw indices and for deduped unique vertices.
-/// The plan is reborrowed per batch, which is `Option::as_deref_mut` on the same type.
-#[allow(clippy::too_many_arguments, clippy::needless_option_as_deref)]
+#[allow(clippy::too_many_arguments)]
 /// Takes the next `len` outcode bytes from a rolling slice, leaving the rest for later batches.
 pub(super) fn take_outcode_slice<'a>(
     outcodes: &'a mut Option<&mut [u8]>,
@@ -1175,7 +1153,6 @@ pub(super) fn shade_packed_instances(
     shader: &CompiledShader,
     uniforms: &[f32],
     samplers: &BoundSamplers<'_>,
-    mut plan: Option<&mut VsFastPlan>,
     vertices: &[u32],
     first_instance: u32,
     group: u32,
@@ -1225,7 +1202,6 @@ pub(super) fn shade_packed_instances(
                     shader,
                     uniforms,
                     samplers,
-                    plan.as_deref_mut(),
                     &lane_indices,
                     &lane_instances,
                     runs,
@@ -1262,7 +1238,6 @@ pub(super) fn shade_packed_instances(
             shader,
             uniforms,
             samplers,
-            plan,
             &lane_indices,
             &lane_instances,
             // The padded tail is not part of the periodic stream, so classify it directly.

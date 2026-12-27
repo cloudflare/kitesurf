@@ -34,7 +34,6 @@ pub(super) use crate::shader::ir::{
 pub(super) use crate::shader::link::{self, LinkedProgram};
 pub(super) use crate::shader::opt;
 pub(super) use crate::shader::vm::{ShaderVm, VertexBuiltins};
-pub(super) use crate::shader::vs_fast::{VsFastKernel, VsFastPlan, VsFastScratch};
 pub(super) use crate::shader::CompiledProgram;
 pub(super) use crate::target::{
     BlendState, ColorFormat, ColorPlane, DepthState, Rect, RenderTarget, StencilState,

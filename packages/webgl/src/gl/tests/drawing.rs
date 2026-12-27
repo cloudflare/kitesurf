@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-//! Vertex kernels, float fetch paths, framebuffers, and budget checks.
+//! Instanced draws, float fetch paths, framebuffers, and budget checks.
 
 use super::*;
 
@@ -119,20 +119,12 @@ pub(super) fn box_instance(x: f32, y: f32, scale: f32) -> [f32; 16] {
     ]
 }
 
-/// Renders `instances` boxes from `base_instance` and returns the pixels, with the vertex
-/// kernel enabled or disabled. The caller asserts which arm actually ran.
+/// Renders `instances` boxes from `base_instance` and returns the pixels.
 pub(super) fn render_instanced_boxes(
     ctx: &mut GlContext,
-    prog: u32,
     base_instance: u32,
     instances: u32,
-    kernel: bool,
 ) -> Vec<u8> {
-    let saved = ctx.programs.get_mut(&prog).expect("program").vs_fast.take();
-    if kernel {
-        ctx.programs.get_mut(&prog).expect("program").vs_fast = saved.clone();
-    }
-    ctx.vs_plan = None;
     let (_, indices) = box_geometry();
     let indices: Vec<u32> = indices.iter().map(|&index| u32::from(index)).collect();
     ctx.clear(constants::COLOR_BUFFER_BIT | constants::DEPTH_BUFFER_BIT);
@@ -144,35 +136,8 @@ pub(super) fn render_instanced_boxes(
         false,
         None,
     );
-    // Put the kernel back so the next arm starts from the same program.
-    ctx.programs.get_mut(&prog).expect("program").vs_fast = saved;
     let (width, height) = ctx.dimensions();
     ctx.read_pixels(0, 0, width as i32, height as i32)
-}
-
-/// The instanced kernel rasterizes exactly the pixels the `ShaderVm` produces.
-#[test]
-fn instanced_kernel_matches_the_vm_pixels() {
-    let mut ctx = context(GlApi::WebGl1);
-    let instances = [
-        box_instance(-0.55, -0.55, 0.5),
-        box_instance(0.55, -0.55, 0.45),
-        box_instance(-0.55, 0.55, 0.4),
-        box_instance(0.55, 0.55, 0.6),
-    ];
-    let prog = instanced_box_program(&mut ctx, &instances, 1);
-    let want = render_instanced_boxes(&mut ctx, prog, 0, instances.len() as u32, false);
-    assert!(ctx.vs_plan.is_none(), "the VM arm must not build a plan");
-    let got = render_instanced_boxes(&mut ctx, prog, 0, instances.len() as u32, true);
-    assert!(ctx.vs_plan.is_some(), "the kernel arm must build a plan");
-    let lit = want.chunks_exact(4).filter(|pixel| pixel[0] != 0).count();
-    assert!(
-        lit > 20,
-        "the draw covered {lit} pixels, err {}",
-        ctx.get_error()
-    );
-    assert_eq!(got, want, "the instanced kernel changed a pixel");
-    assert_eq!(ctx.get_error(), constants::NO_ERROR);
 }
 
 #[test]
@@ -186,480 +151,36 @@ fn instanced_chunked_draw_binds_each_instance() {
         box_instance(0.3, 0.0, 0.45),
         box_instance(0.7, 0.0, 0.25),
     ];
-    let prog = instanced_box_program(&mut ctx, &instances, 1);
-    let want = render_instanced_boxes(&mut ctx, prog, 2, 2, false);
-    let got = render_instanced_boxes(&mut ctx, prog, 2, 2, true);
-    assert!(ctx.vs_plan.is_some(), "the kernel arm must build a plan");
-    let lit = want.chunks_exact(4).filter(|pixel| pixel[0] != 0).count();
+    instanced_box_program(&mut ctx, &instances, 1);
+    let got = render_instanced_boxes(&mut ctx, 2, 2);
+    let lit = got.chunks_exact(4).filter(|pixel| pixel[0] != 0).count();
     assert!(
         lit > 8,
         "the draw covered {lit} pixels, err {}",
         ctx.get_error()
     );
-    assert_eq!(got, want, "a chunked instanced draw changed a pixel");
     // Instances 0 and 1 sit at different places, so ignoring the base instance shows up.
-    let all = render_instanced_boxes(&mut ctx, prog, 0, 4, true);
+    let all = render_instanced_boxes(&mut ctx, 0, 4);
     assert_ne!(all, got, "the base instance was ignored");
 }
 
 #[test]
-fn shared_instance_matrix_at_divisor_two_matches_the_vm() {
+fn shared_instance_matrix_at_divisor_two_repeats_each_matrix() {
     // Negative control: `divisor = 2` gives two instances the same matrix, so both halves
-    // must read element `instance / 2` exactly as the VM does.
+    // must read element `instance / 2` and cover the same pixels.
     let mut ctx = context(GlApi::WebGl1);
     let instances = [
         box_instance(-0.45, 0.0, 0.45),
         box_instance(0.45, 0.0, 0.45),
     ];
-    let prog = instanced_box_program(&mut ctx, &instances, 2);
-    let want = render_instanced_boxes(&mut ctx, prog, 0, 4, false);
-    let got = render_instanced_boxes(&mut ctx, prog, 0, 4, true);
-    assert!(ctx.vs_plan.is_some(), "the kernel arm must build a plan");
-    let lit = want.chunks_exact(4).filter(|pixel| pixel[0] != 0).count();
+    instanced_box_program(&mut ctx, &instances, 2);
+    let got = render_instanced_boxes(&mut ctx, 0, 4);
+    let lit = got.chunks_exact(4).filter(|pixel| pixel[0] != 0).count();
     assert!(
         lit > 20,
         "the draw covered {lit} pixels, err {}",
         ctx.get_error()
     );
-    assert_eq!(got, want, "a shared instance matrix changed a pixel");
-    assert_eq!(ctx.get_error(), constants::NO_ERROR);
-}
-
-#[test]
-fn per_vertex_instance_matrix_stays_on_the_vm() {
-    // Negative control: with `divisor = 0` the matrix differs per vertex, so the stage
-    // expands past the plan's term cap and the draw stays on the VM.
-    let mut ctx = context(GlApi::WebGl1);
-    let instances = [box_instance(-0.5, 0.0, 0.3), box_instance(0.5, 0.0, 0.3)];
-    let prog = instanced_box_program(&mut ctx, &instances, 0);
-    assert!(
-        ctx.programs.get(&prog).expect("program").vs_fast.is_some(),
-        "no kernel"
-    );
-    render_instanced_boxes(&mut ctx, prog, 0, 2, true);
-    assert!(
-        ctx.vs_plan.is_none(),
-        "a per-vertex matrix must not bind per instance"
-    );
-    assert_eq!(ctx.get_error(), constants::NO_ERROR);
-}
-
-/// ABBA throughput of the vertex kernel on `three_inst`: 10,000 instanced boxes.
-#[test]
-#[ignore = "timing harness: run with --release --ignored --nocapture"]
-fn instanced_cubes_vertex_throughput() {
-    use std::time::Instant;
-
-    const VS: &str = r#"precision highp float;
-            attribute vec3 a_pos;
-            attribute vec3 a_normal;
-            attribute mat4 a_instance;
-            uniform mat4 u_proj;
-            uniform mat4 u_view;
-            varying vec3 v_normal;
-            void main() {
-                gl_Position = u_proj * u_view * a_instance * vec4(a_pos, 1.0);
-                v_normal = (a_instance * vec4(a_normal, 0.0)).xyz;
-            }"#;
-    const FS: &str = r#"precision mediump float;
-            varying vec3 v_normal;
-            uniform vec3 u_base;
-            void main() {
-                vec3 n = normalize(v_normal);
-                float d = max(dot(n, normalize(vec3(0.3, 0.55, 1.0))), 0.0);
-                gl_FragColor = vec4(u_base * (0.12 + 0.88 * d), 1.0);
-            }"#;
-    const INSTANCES: u32 = 10_000;
-    const GRID: u32 = 100;
-
-    let mut ctx = GlContext::new(ContextConfig {
-        width: 48,
-        height: 48,
-        api: GlApi::WebGl1,
-        depth: true,
-        stencil: false,
-        alpha: true,
-        premultiplied_alpha: false,
-        preserve_drawing_buffer: false,
-        max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
-    })
-    .expect("context");
-    let prog = link(&mut ctx, VS, FS);
-    ctx.use_program(prog);
-    let vao = ctx.create_vertex_array();
-    ctx.bind_vertex_array(vao);
-    let (vertices, indices) = box_geometry();
-    let vbo = ctx.create_buffer();
-    ctx.bind_buffer(constants::ARRAY_BUFFER, vbo);
-    ctx.buffer_data(constants::ARRAY_BUFFER, &as_bytes(&vertices));
-    ctx.vertex_attrib_pointer(0, 3, constants::FLOAT, false, 24, 0);
-    ctx.enable_vertex_attrib_array(0);
-    ctx.vertex_attrib_pointer(1, 3, constants::FLOAT, false, 24, 12);
-    ctx.enable_vertex_attrib_array(1);
-    let ibo = ctx.create_buffer();
-    ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, ibo);
-    let mut index_bytes = Vec::new();
-    for index in &indices {
-        index_bytes.extend_from_slice(&index.to_le_bytes());
-    }
-    ctx.buffer_data(constants::ELEMENT_ARRAY_BUFFER, &index_bytes);
-    // One small cube per grid cell, so the frame keeps every instance on screen.
-    let mut matrices = Vec::with_capacity(INSTANCES as usize * 16);
-    for index in 0..INSTANCES {
-        let (cell_x, cell_y) = ((index % GRID) as f32, (index / GRID) as f32);
-        let scale = 0.6 / GRID as f32;
-        let (tx, ty) = (
-            cell_x / GRID as f32 * 2.0 - 1.0,
-            cell_y / GRID as f32 * 2.0 - 1.0,
-        );
-        matrices.extend_from_slice(&[
-            scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, 0.0, 0.0, 0.0, scale, 0.0, tx, ty, 0.0, 1.0,
-        ]);
-    }
-    let instance_vbo = ctx.create_buffer();
-    ctx.bind_buffer(constants::ARRAY_BUFFER, instance_vbo);
-    ctx.buffer_data(constants::ARRAY_BUFFER, &as_bytes(&matrices));
-    for column in 0..4u32 {
-        let loc = 2 + column;
-        ctx.vertex_attrib_pointer(loc, 4, constants::FLOAT, false, 64, column as usize * 16);
-        ctx.enable_vertex_attrib_array(loc);
-        ctx.vertex_attrib_divisor(loc, 1);
-    }
-    ctx.uniform_matrix4fv(
-        ctx.get_uniform_location(prog, "u_proj"),
-        false,
-        &[
-            1.6, 0.0, 0.0, 0.0, 0.0, 1.6, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-        ],
-    );
-    ctx.uniform_matrix4fv(
-        ctx.get_uniform_location(prog, "u_view"),
-        false,
-        &[
-            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-        ],
-    );
-    let base = ctx.get_uniform_location(prog, "u_base");
-    ctx.uniform3f(base, 0.35, 0.45, 0.85);
-    ctx.enable(constants::DEPTH_TEST);
-    ctx.clear_color(0.04, 0.05, 0.08, 1.0);
-    // A per-frame uniform write invalidates the folded plan, as an animated scene does.
-    let frame = move |ctx: &mut GlContext, tint: f32| {
-        ctx.uniform3f(base, 0.35 * tint, 0.45, 0.85);
-        ctx.clear(constants::COLOR_BUFFER_BIT | constants::DEPTH_BUFFER_BIT);
-        ctx.draw_elements_instanced(
-            constants::TRIANGLES,
-            indices.len() as i32,
-            constants::UNSIGNED_SHORT,
-            0,
-            INSTANCES as i32,
-        );
-    };
-    // The fastest frame, so a busy host does not report its own contention as a result.
-    let time = |ctx: &mut GlContext| {
-        for index in 0..3 {
-            frame(ctx, 1.0 + index as f32 * 0.01);
-        }
-        let mut best = f64::INFINITY;
-        for index in 0..16 {
-            let start = Instant::now();
-            frame(ctx, 1.0 + index as f32 * 0.01);
-            best = best.min(start.elapsed().as_secs_f64() * 1e3);
-        }
-        best
-    };
-    let kernel = ctx.programs.get_mut(&prog).expect("program").vs_fast.take();
-    assert!(
-        kernel.is_some(),
-        "the instanced box stage must match the kernel"
-    );
-    let mut on = Vec::new();
-    let mut off = Vec::new();
-    for round in 0..2 {
-        // A B B A: the outer rounds cancel any drift between the two arms.
-        let arms = if round == 0 {
-            [true, false, false, true]
-        } else {
-            [false, true, true, false]
-        };
-        for arm in arms {
-            if let Some(program) = ctx.programs.get_mut(&prog) {
-                program.vs_fast = if arm { kernel.clone() } else { None };
-            }
-            ctx.vs_plan = None;
-            let ms = time(&mut ctx);
-            assert_eq!(
-                ctx.vs_plan.is_some(),
-                arm,
-                "the plan was not the arm under test"
-            );
-            if arm {
-                on.push(ms)
-            } else {
-                off.push(ms)
-            };
-        }
-    }
-    let best = |values: &[f64]| values.iter().copied().fold(f64::INFINITY, f64::min);
-    let (on, off) = (best(&on), best(&off));
-    let (width, height) = ctx.dimensions();
-    let covered = ctx
-        .read_pixels(0, 0, width as i32, height as i32)
-        .chunks_exact(4)
-        .filter(|pixel| pixel[0] != 10 || pixel[1] != 12)
-        .count();
-    assert!(
-        covered > 100,
-        "the timed draw covered {covered} pixels, err {}",
-        ctx.get_error()
-    );
-    assert!(on > 0.0 && off > 0.0, "timed draw was empty: {on} {off}");
-    println!(
-        "three_inst {INSTANCES} boxes x {} verts, {width}x{height}, {covered} covered, \
-             {} batches: kernel {on:.3} ms/frame vs vm {off:.3} ms/frame = {:.2}x",
-        vertices.len() / 6,
-        ctx.last_vertex_batches,
-        off / on
-    );
-}
-
-/// ABBA throughput of the vertex kernel on `lit_sphere_3d`: a 2,304-triangle lit mesh.
-#[test]
-#[ignore = "timing harness: run with --release --ignored --nocapture"]
-fn lit_mesh_vertex_throughput() {
-    use std::time::Instant;
-
-    const VS: &str = r#"precision highp float;
-            attribute vec3 a_pos;
-            attribute vec3 a_normal;
-            uniform mat4 u_mvp;
-            uniform mat3 u_model;
-            varying vec3 v_normal;
-            void main() {
-                gl_Position = u_mvp * vec4(a_pos, 1.0);
-                v_normal = normalize(u_model * a_normal);
-            }"#;
-    const FS: &str = r#"precision mediump float;
-            varying vec3 v_normal;
-            uniform vec3 u_base;
-            void main() {
-                float d = max(dot(normalize(v_normal), normalize(vec3(0.3, 0.55, 1.0))), 0.0);
-                gl_FragColor = vec4(u_base * (0.12 + 0.88 * d), 1.0);
-            }"#;
-    const SEGMENTS: u32 = 24;
-    const RINGS: u32 = 48;
-
-    let mut ctx = GlContext::new(ContextConfig {
-        width: 96,
-        height: 96,
-        api: GlApi::WebGl1,
-        depth: true,
-        stencil: false,
-        alpha: true,
-        premultiplied_alpha: false,
-        preserve_drawing_buffer: false,
-        max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
-    })
-    .expect("context");
-    let prog = link(&mut ctx, VS, FS);
-    ctx.use_program(prog);
-    let vao = ctx.create_vertex_array();
-    ctx.bind_vertex_array(vao);
-    // A UV sphere: (SEGMENTS + 1) x (RINGS + 1) vertices and SEGMENTS x RINGS x 2 tris.
-    let mut vertices = Vec::new();
-    let mut indices: Vec<u16> = Vec::new();
-    for ring in 0..=RINGS {
-        let v = ring as f32 / RINGS as f32 * core::f32::consts::PI;
-        let (sin_v, cos_v) = v.sin_cos();
-        for segment in 0..=SEGMENTS {
-            let u = segment as f32 / SEGMENTS as f32 * core::f32::consts::TAU;
-            let (sin_u, cos_u) = u.sin_cos();
-            vertices.extend_from_slice(&[sin_v * cos_u, cos_v, sin_v * sin_u]);
-            vertices.extend_from_slice(&[sin_v * cos_u, cos_v, sin_v * sin_u]);
-        }
-    }
-    for ring in 0..RINGS {
-        for segment in 0..SEGMENTS {
-            let at = (ring * (SEGMENTS + 1) + segment) as u16;
-            let next = at + (SEGMENTS + 1) as u16;
-            indices.extend_from_slice(&[at, next, at + 1, at + 1, next, next + 1]);
-        }
-    }
-    let vbo = ctx.create_buffer();
-    ctx.bind_buffer(constants::ARRAY_BUFFER, vbo);
-    ctx.buffer_data(constants::ARRAY_BUFFER, &as_bytes(&vertices));
-    ctx.vertex_attrib_pointer(0, 3, constants::FLOAT, false, 24, 0);
-    ctx.enable_vertex_attrib_array(0);
-    ctx.vertex_attrib_pointer(1, 3, constants::FLOAT, false, 24, 12);
-    ctx.enable_vertex_attrib_array(1);
-    let ibo = ctx.create_buffer();
-    ctx.bind_buffer(constants::ELEMENT_ARRAY_BUFFER, ibo);
-    let mut index_bytes = Vec::new();
-    for index in &indices {
-        index_bytes.extend_from_slice(&index.to_le_bytes());
-    }
-    ctx.buffer_data(constants::ELEMENT_ARRAY_BUFFER, &index_bytes);
-    ctx.uniform_matrix4fv(
-        ctx.get_uniform_location(prog, "u_mvp"),
-        false,
-        &[
-            0.9, 0.1, 0.0, 0.0, -0.1, 0.9, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-        ],
-    );
-    ctx.uniform_matrix3fv(
-        ctx.get_uniform_location(prog, "u_model"),
-        false,
-        &[0.9, 0.1, 0.0, -0.1, 0.9, 0.0, 0.0, 0.0, 1.0],
-    );
-    let base = ctx.get_uniform_location(prog, "u_base");
-    ctx.uniform3f(base, 0.35, 0.45, 0.85);
-    ctx.enable(constants::DEPTH_TEST);
-    ctx.clear_color(0.04, 0.05, 0.08, 1.0);
-    let count = indices.len() as i32;
-    let frame = move |ctx: &mut GlContext, tint: f32| {
-        ctx.uniform3f(base, 0.35 * tint, 0.45, 0.85);
-        ctx.clear(constants::COLOR_BUFFER_BIT | constants::DEPTH_BUFFER_BIT);
-        ctx.draw_elements(constants::TRIANGLES, count, constants::UNSIGNED_SHORT, 0);
-    };
-    // The fastest frame, so a busy host does not report its own contention as a result.
-    let time = |ctx: &mut GlContext| {
-        for index in 0..3 {
-            frame(ctx, 1.0 + index as f32 * 0.01);
-        }
-        let mut best = f64::INFINITY;
-        for index in 0..16 {
-            let start = Instant::now();
-            frame(ctx, 1.0 + index as f32 * 0.01);
-            best = best.min(start.elapsed().as_secs_f64() * 1e3);
-        }
-        best
-    };
-    let kernel = ctx.programs.get_mut(&prog).expect("program").vs_fast.take();
-    assert!(
-        kernel.is_some(),
-        "the lit sphere stage must match the kernel"
-    );
-    let op_count = kernel.as_ref().map_or(0, VsFastKernel::op_count);
-    let mut on = Vec::new();
-    let mut off = Vec::new();
-    for round in 0..2 {
-        let arms = if round == 0 {
-            [true, false, false, true]
-        } else {
-            [false, true, true, false]
-        };
-        for arm in arms {
-            if let Some(program) = ctx.programs.get_mut(&prog) {
-                program.vs_fast = if arm { kernel.clone() } else { None };
-            }
-            ctx.vs_plan = None;
-            let ms = time(&mut ctx);
-            assert_eq!(
-                ctx.vs_plan.is_some(),
-                arm,
-                "the plan was not the arm under test"
-            );
-            if arm {
-                on.push(ms)
-            } else {
-                off.push(ms)
-            };
-        }
-    }
-    let best = |values: &[f64]| values.iter().copied().fold(f64::INFINITY, f64::min);
-    let (on, off) = (best(&on), best(&off));
-    let (width, height) = ctx.dimensions();
-    let covered = ctx
-        .read_pixels(0, 0, width as i32, height as i32)
-        .chunks_exact(4)
-        .filter(|pixel| pixel[0] != 10 || pixel[1] != 12)
-        .count();
-    assert!(
-        covered > 100,
-        "the timed draw covered {covered} pixels, err {}",
-        ctx.get_error()
-    );
-    assert!(on > 0.0 && off > 0.0, "timed draw was empty: {on} {off}");
-    println!(
-        "lit_sphere_3d {SEGMENTS}x{RINGS}, {} tris, {width}x{height}, {covered} covered, \
-             {} batches ({} ops): kernel {on:.3} ms/frame vs vm {off:.3} ms/frame = {:.2}x",
-        indices.len() / 3,
-        ctx.last_vertex_batches,
-        op_count,
-        off / on
-    );
-}
-
-/// The folded plan rasterizes exactly the pixels the `ShaderVm` produces.
-#[test]
-fn vertex_kernel_matches_the_vm_pixels() {
-    let mut ctx = context(GlApi::WebGl1);
-    let prog = link(
-        &mut ctx,
-        "precision highp float;\nattribute vec3 a_pos;\nattribute vec3 a_normal;\n\
-             uniform mat4 u_proj;\nuniform mat4 u_model;\nuniform mat3 u_normal_mat;\n\
-             varying vec3 v_normal;\n\
-             void main(){v_normal=normalize(u_normal_mat*a_normal);\
-             gl_Position=u_proj*(u_model*vec4(a_pos,1.0));}",
-        "precision mediump float;\nvarying vec3 v_normal;\n\
-             void main(){gl_FragColor=vec4(normalize(v_normal)*0.5+0.5,1.0);}",
-    );
-    assert!(
-        ctx.programs.get(&prog).expect("program").vs_fast.is_some(),
-        "no vertex kernel"
-    );
-    ctx.use_program(prog);
-    let vao = ctx.create_vertex_array();
-    ctx.bind_vertex_array(vao);
-    let vbo = ctx.create_buffer();
-    ctx.bind_buffer(constants::ARRAY_BUFFER, vbo);
-    let mut vertices = Vec::new();
-    for value in [
-        -0.9f32, -0.9, 0.0, 0.0, 0.0, 1.0, 0.9, -0.9, 0.0, 0.0, 1.0, 0.0, 0.0, 0.9, 0.0, 1.0, 0.0,
-        0.0,
-    ] {
-        vertices.extend_from_slice(&value.to_le_bytes());
-    }
-    ctx.buffer_data(constants::ARRAY_BUFFER, &vertices);
-    ctx.vertex_attrib_pointer(0, 3, constants::FLOAT, false, 24, 0);
-    ctx.enable_vertex_attrib_array(0);
-    ctx.vertex_attrib_pointer(1, 3, constants::FLOAT, false, 24, 12);
-    ctx.enable_vertex_attrib_array(1);
-    ctx.uniform_matrix4fv(
-        ctx.get_uniform_location(prog, "u_proj"),
-        false,
-        &[
-            1.2, 0.0, 0.0, 0.0, 0.0, 1.2, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.1, -0.2, 0.0, 1.0,
-        ],
-    );
-    ctx.uniform_matrix4fv(
-        ctx.get_uniform_location(prog, "u_model"),
-        false,
-        &[
-            0.9, 0.1, 0.0, 0.0, -0.1, 0.9, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.05, 0.1, 0.0, 1.0,
-        ],
-    );
-    ctx.uniform_matrix3fv(
-        ctx.get_uniform_location(prog, "u_normal_mat"),
-        false,
-        &[0.9, 0.1, 0.0, -0.1, 0.9, 0.0, 0.0, 0.0, 1.0],
-    );
-    ctx.clear_color(0.0, 0.0, 0.0, 1.0);
-    ctx.clear(constants::COLOR_BUFFER_BIT);
-    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
-    let kernel = ctx.read_pixels(0, 0, 8, 8);
-    // Drop the kernel and re-draw: the VM must produce the identical frame.
-    if let Some(program) = ctx.programs.get_mut(&prog) {
-        program.vs_fast = None;
-    }
-    ctx.vs_plan = None;
-    ctx.clear(constants::COLOR_BUFFER_BIT);
-    ctx.draw_arrays(constants::TRIANGLES, 0, 3);
-    let vm = ctx.read_pixels(0, 0, 8, 8);
-    assert_eq!(kernel, vm, "the folded plan and the VM disagree");
-    assert!(kernel
-        .chunks_exact(4)
-        .any(|pixel| pixel[0] != 0 || pixel[1] != 0));
     assert_eq!(ctx.get_error(), constants::NO_ERROR);
 }
 
