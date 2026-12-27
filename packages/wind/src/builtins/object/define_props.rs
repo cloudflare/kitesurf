@@ -55,7 +55,7 @@ fn read_plain_prop_desc(vm: &mut Vm, desc_id: ObjectId) -> Option<PlainPropKind>
     }
 }
 
-fn collect_plain_props(vm: &mut Vm, props_id: ObjectId) -> Option<Vec<PlainProp>> {
+fn collect_plain_props(vm: &mut Vm, props_id: ObjectId) -> Option<SmallVec<[PlainProp; 8]>> {
     if vm.global_object == Some(props_id) {
         return None;
     }
@@ -64,13 +64,13 @@ fn collect_plain_props(vm: &mut Vm, props_id: ObjectId) -> Option<Vec<PlainProp>
         return None;
     }
     if props_hdr.shape == ShapeId::EMPTY {
-        return Some(Vec::new());
+        return Some(SmallVec::new());
     }
     let count = vm.heap.shapes.plain_spread_count(props_hdr.shape)?;
     if count > MAX_FAST_PROPS {
         return None;
     }
-    let mut pending: Vec<PlainProp> = Vec::new();
+    let mut pending: SmallVec<[PlainProp; 8]> = SmallVec::new();
     let mut cursor = props_hdr.shape;
     while cursor.is_dynamic() {
         let (atom, offset, parent) = {
