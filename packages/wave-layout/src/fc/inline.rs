@@ -1890,32 +1890,14 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
             }
         }
         if let Some(first) = first_plan {
-            let first_value = plan_baseline(
-                ctx,
-                &s,
-                style,
-                edges,
-                container,
-                first.height,
-                strut_quirks,
-                first,
-            );
+            let first_value = plan_baseline(style, edges, first);
             first_baseline = Some(first_value);
             let last = last_plan.expect("last visible plan exists with first");
             let same = last.start == first.start && last.end == first.end && last.block == first.block;
             last_baseline = Some(if same {
                 first_value
             } else {
-                plan_baseline(
-                    ctx,
-                    &s,
-                    style,
-                    edges,
-                    container,
-                    last.height,
-                    strut_quirks,
-                    last,
-                )
+                plan_baseline(style, edges, last)
             });
         }
     } else {
@@ -5209,17 +5191,7 @@ fn make_room_for_marker(ctx: &LayoutCtx<'_>, item: BoxId, s: &mut InlineScratch,
     for plan in &mut s.plans { plan.block += push; }
     0.0
 }
-#[allow(clippy::too_many_arguments)]
-fn plan_baseline(
-    ctx: &LayoutCtx<'_>,
-    s: &InlineScratch,
-    style: &BoxStyle,
-    edges: Edges,
-    _container: PhysicalSize,
-    height: f32,
-    quirks: bool,
-    plan: Plan,
-) -> f32 {
+fn plan_baseline(style: &BoxStyle, edges: Edges, plan: Plan) -> f32 {
     let (over, under) = (plan.ascent, plan.descent);
     let block_baseline = block_baseline(style.writing_mode, over, under);
     edges.logical.block_start + plan.block + block_baseline

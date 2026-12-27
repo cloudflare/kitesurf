@@ -2797,9 +2797,6 @@ impl LayoutEngine {
         };
         let layout = self.fragments.evicted_layout(layout_id);
         let shift = layout.map_or((0.0, 0.0), |layout| layout.shift);
-        let node = fragment
-            .node_id
-            .or_else(|| layout.and_then(|layout| layout.node));
         let space = layout.map(|layout| ConstraintSpace::clone(&layout.space));
         let Some(mut space) = space.or_else(|| self.space_of_cut_text(doc, old_id)) else {
             return false;

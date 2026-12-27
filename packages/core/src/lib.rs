@@ -48,6 +48,7 @@ mod test_assets;
 #[cfg(test)]
 mod test_support;
 mod text_encoding;
+#[cfg(test)]
 mod tty;
 pub(crate) mod wave_doc;
 mod zlib_text;

@@ -214,6 +214,7 @@ impl KitesurfNetProvider {
         self.sync_layout_resource_delivered.load(Ordering::Relaxed)
     }
 
+    #[cfg(test)]
     pub fn pending_request_count(&self) -> usize {
         self.pending.lock().map_or(0, |pending| pending.len())
     }
