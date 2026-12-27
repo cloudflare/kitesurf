@@ -10,13 +10,16 @@ use super::{
     R, create_json_property, delete_json_property, format_u64, internalize, internalize_known, sval,
 };
 use crate::atom::Atom;
-use crate::heap::{FLAG_CALLABLE, ObjHeader, ObjectKind};
+use crate::heap::{
+    FLAG_CALLABLE, FLAG_FROZEN, FLAG_IS_PROTO, FLAG_SEALED, FLAG_SHARED_ELEMENTS, ObjHeader,
+    ObjectKind,
+};
 use crate::host::HostHooks;
+use crate::shape::PropertyFlags;
 use crate::value::ShapeId;
 use crate::value::{ObjectId, Value};
 use crate::vm::name_lists::{ShapeKey, own_shape_keys};
-use crate::vm::plain_object::assign;
-use crate::vm::property::atom_key_value;
+use crate::vm::property::{atom_key_value, write_own_slot};
 use crate::vm::Vm;
 
 /// Walks `value`'s children through the reviver without host property hooks.
@@ -69,7 +72,10 @@ fn walk_plain_object(
         let roots = vm.heap.roots.len();
         let name = atom_key_value(vm, key.atom);
         vm.root_temp(name);
-        let current = read_slot(vm, id, key.atom, key.offset);
+        let (current, default_slot) = match read_slot(vm, id, key.atom, key.offset) {
+            Some((slot_value, default_slot)) => (Some(slot_value), default_slot),
+            None => (None, None),
+        };
         if let Some(current) = current {
             vm.root_temp(current);
         }
@@ -87,14 +93,20 @@ fn walk_plain_object(
             None => internalize(vm, host, value, name, reviver, sources, needs_context)?,
         };
         vm.root_temp(updated);
-        write_back(vm, host, value, id, key.atom, name, updated)?;
+        write_back(vm, host, value, id, default_slot, name, updated)?;
         vm.heap.roots.truncate(roots);
     }
     Ok(())
 }
 
 /// Reads an own data slot when the shape still maps `atom` to `offset`.
-fn read_slot(vm: &Vm, id: ObjectId, atom: Atom, offset: u16) -> Option<Value> {
+/// Also returns `(shape, offset)` when the slot has default data flags for direct write-back.
+fn read_slot(
+    vm: &Vm,
+    id: ObjectId,
+    atom: Atom,
+    offset: u16,
+) -> Option<(Value, Option<(ShapeId, u16)>)> {
     let header = vm.heap.header(id);
     if header.elements.is_some() || header.shape == ShapeId::DICT {
         return None;
@@ -103,8 +115,14 @@ fn read_slot(vm: &Vm, id: ObjectId, atom: Atom, offset: u16) -> Option<Value> {
     if slot.offset != offset || slot.flags.is_accessor() {
         return None;
     }
-    Some(crate::builtins::json_codec::read_plain_property_fast(
-        &vm.heap, id, &header, offset,
+    let default_slot = (slot.flags == PropertyFlags::DEFAULT
+        && header.kind == ObjectKind::Ordinary
+        && header.flags & (FLAG_FROZEN | FLAG_SEALED | FLAG_IS_PROTO) == 0
+        && vm.global_object != Some(id))
+    .then_some((header.shape, offset));
+    Some((
+        crate::builtins::json_codec::read_plain_property_fast(&vm.heap, id, &header, offset),
+        default_slot,
     ))
 }
 
@@ -113,15 +131,22 @@ fn write_back(
     host: &mut dyn HostHooks<Vm>,
     holder: Value,
     id: ObjectId,
-    atom: Atom,
+    default_slot: Option<(ShapeId, u16)>,
     name: Value,
     updated: Value,
 ) -> R<()> {
     if updated.is_undefined() {
         return delete_json_property(vm, host, holder, name);
     }
-    if assign(vm, id, atom, updated) {
-        return Ok(());
+    if let Some((shape, offset)) = default_slot {
+        let header = vm.heap.header(id);
+        if header.shape == shape
+            && header.elements.is_none()
+            && header.flags & (FLAG_FROZEN | FLAG_SEALED | FLAG_IS_PROTO) == 0
+            && write_own_slot(vm, id, offset, updated).is_ok()
+        {
+            return Ok(());
+        }
     }
     create_json_property(vm, host, holder, name, updated)
 }
@@ -192,7 +217,10 @@ fn write_element(
     if updated.is_undefined() {
         return delete_json_property(vm, host, holder, name);
     }
-    if let Some(elements) = vm.heap.header(id).elements
+    let header = vm.heap.header(id);
+    if header.shape == ShapeId::DENSE_ARRAY
+        && header.flags & (FLAG_FROZEN | FLAG_SEALED | FLAG_IS_PROTO | FLAG_SHARED_ELEMENTS) == 0
+        && let Some(elements) = header.elements
         && vm
             .heap
             .elements
