@@ -8,10 +8,31 @@
 use crate::error::JsError;
 use crate::host::HostHooks;
 use crate::value::Value;
+use crate::vm::frame::FRAME_IS_ROUND;
 use crate::vm::{RunStep, Vm, VmRunGuard};
 
 use super::super::pop_frame_for_unwind;
-use super::{Direct, LoopGuard};
+use super::super::start::rewind_known;
+use super::Direct;
+
+/// Protects all calls of a loop the way `call_value` protects a single one: a panic leaves no
+/// frame behind, and the calls count as one more level of native recursion.
+struct LoopGuard<'a> {
+    run: VmRunGuard<'a>,
+    entered: bool,
+    root_base: Option<usize>,
+}
+
+impl Drop for LoopGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(base) = self.root_base {
+            self.run.vm.exit_roots(base);
+        }
+        if self.entered {
+            self.run.vm.leave_stack_guard(1);
+        }
+    }
+}
 
 /// Which built-in's active state a driver keeps in sync with the top frame.
 #[derive(Clone, Copy)]
@@ -89,9 +110,28 @@ pub(super) fn restore_active_frame(active: ActiveFrame) {
     crate::vm::slot::set_active_frame(body, code, upvals, upvals_len);
 }
 
-/// Runs the current loop for a driver, truncating temporary roots and draining the pending
-/// completion of each returned frame. `on_return` handles a returned value and reports whether
-/// the driver is done.
+/// Runs `body` under the loop guard: the unwind guard covers every frame the body pushes, and
+/// the root frame and stack-guard entry are released on every exit path.
+#[inline(always)]
+pub(super) fn guarded_loop<T>(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    entered: bool,
+    root_base: Option<usize>,
+    body: impl FnOnce(&mut Vm, &mut dyn HostHooks<Vm>, usize) -> Result<T, JsError>,
+) -> Result<T, JsError> {
+    let callers = vm.frames.len();
+    let mut guard = LoopGuard {
+        run: VmRunGuard::new(vm, callers),
+        entered,
+        root_base,
+    };
+    let result = body(guard.run.vm, host, callers);
+    guard.run.armed = false;
+    drop(guard);
+    result
+}
+
 /// Runs a built-in's driver for a plain unbound function inside the current loop. Returns
 /// `Ok(None)` when the function needs the general `with_callback_dyn` path instead.
 #[inline(never)]
@@ -118,17 +158,52 @@ pub(super) fn with_direct_loop(
         for value in extra_roots {
             vm.root_temp(*value);
         }
-        let callers = vm.frames.len();
-        let mut loop_guard = LoopGuard {
-            run: VmRunGuard::new(vm, callers),
-            entered: true,
-            root_base: Some(base_roots),
-        };
-        let result = run(loop_guard.run.vm, host, &direct, callers);
-        loop_guard.run.armed = false;
-        drop(loop_guard);
-        result.map(Some)
+        guarded_loop(vm, host, true, Some(base_roots), |vm, host, callers| {
+            run(vm, host, &direct, callers)
+        })
+        .map(Some)
     })
+}
+
+/// Starts the next round of a driver: rewinds the live round frame when the callback returned
+/// normally, otherwise pushes a fresh round frame, and syncs the active state to that frame.
+/// Returns the frame base, where the driver seeds the round's registers.
+pub(super) fn next_round(
+    vm: &mut Vm,
+    direct: &Direct,
+    callers: usize,
+    args: &[Value],
+    kind: ActiveKind,
+    sync_active: bool,
+) -> Result<usize, JsError> {
+    if vm.frames.len() > callers {
+        rewind_known(vm, args.len(), usize::from(direct.params));
+        if sync_active {
+            sync_active_frame(vm);
+        }
+        return Ok(vm.top_reg_base());
+    }
+    direct.push(vm, args, FRAME_IS_ROUND)?;
+    sync_frame(vm, kind);
+    if sync_active {
+        sync_active_frame(vm);
+    }
+    Ok(vm.top_reg_base())
+}
+
+/// Advances the round count, yields at a safe point and charges one unit of round work.
+#[inline(always)]
+pub(super) fn step_round(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    charge: bool,
+) -> Result<(), JsError> {
+    vm.safe_point(host);
+    vm.tier_up.rounds = vm.tier_up.rounds.wrapping_add(1);
+    if charge {
+        vm.charge_work(crate::vm::NATIVE_WORK_PER_STEP)?;
+    }
+    Ok(())
 }
 
 #[inline(never)]

@@ -40,6 +40,35 @@ pub(super) fn enter_fast_round(vm: &Vm) -> Option<u32> {
     Some(rounds)
 }
 
+/// Counts one fast round and reserves one unit of work, returning the round count and the fuel
+/// left, or `None` when the round must take the slow path.
+#[inline(always)]
+pub(super) fn fast_round_fuel(vm: &Vm) -> Option<(u32, Option<u64>)> {
+    let rounds = enter_fast_round(vm)?;
+    let next_fuel = if vm.fuel == u64::MAX {
+        None
+    } else if vm.fuel <= 1 {
+        return None;
+    } else {
+        Some(vm.fuel - 1)
+    };
+    Some((rounds, next_fuel))
+}
+
+/// Records the round count and reserved fuel of a fast round.
+#[inline(always)]
+pub(super) fn commit_round(
+    tier_up: &mut crate::vm::TierUpState,
+    fuel: &mut u64,
+    rounds: u32,
+    next_fuel: Option<u64>,
+) {
+    tier_up.rounds = rounds;
+    if let Some(left) = next_fuel {
+        *fuel = left;
+    }
+}
+
 #[cfg(test)]
 #[inline]
 pub(super) fn poison_unwritten(regs: &mut [Value], from: usize, to: usize) {
@@ -179,10 +208,6 @@ fn next_pos_of(packed: u64) -> u32 {
 #[inline(always)]
 fn end_of(packed: u64) -> u32 {
     ((packed >> END_SHIFT) as u32) & POS_MASK
-}
-#[inline(always)]
-fn method_of(packed: u64) -> Method {
-    Method(Method::FOR_EACH.0 + (((packed >> METHOD_SHIFT) & 0xF) as u32))
 }
 #[inline(always)]
 fn write_argc_of(packed: u64) -> usize {
@@ -377,8 +402,9 @@ fn charge_round(fuel: &mut u64, remainder: &mut u64, packed: u64) -> bool {
     *remainder = total & (NATIVE_WORK_PER_STEP - 1);
     true
 }
+/// Writes the round callback's arguments at `args` for callbacks that take up to three.
 #[inline(always)]
-fn write_args(args: &mut [Value], write_argc: usize, elem: Value, pos: u32, source: Value) {
+fn write_args(args: &mut [Value], write_argc: usize, elem: Value, key: Value, source: Value) {
     if write_argc == 1 {
         if let Some([_, a1]) = args.first_chunk_mut::<2>() {
             *a1 = elem;
@@ -390,13 +416,13 @@ fn write_args(args: &mut [Value], write_argc: usize, elem: Value, pos: u32, sour
         2 => {
             if let Some([_, a1, a2]) = args.first_chunk_mut::<3>() {
                 *a1 = elem;
-                *a2 = Value::from_i32(pos as i32);
+                *a2 = key;
             }
         }
         _ => {
             if let Some([_, a1, a2, a3]) = args.first_chunk_mut::<4>() {
                 *a1 = elem;
-                *a2 = Value::from_i32(pos as i32);
+                *a2 = key;
                 *a3 = source;
             }
         }
@@ -506,11 +532,17 @@ fn step_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
         if packed & FLAG_NEEDS_ELEM != 0 {
             st[ELEMENT] = elem;
         }
-        write_args(args, write_argc, elem, next_pos, source);
+        write_args(
+            args,
+            write_argc,
+            elem,
+            Value::from_i32(next_pos as i32),
+            source,
+        );
         finish_step_test(vm, window, write_argc);
         return true;
     }
-    let method = method_of(packed);
+    let method = extra::method_of_round(packed);
     if method == Method::REDUCE {
         st[RESULT] = value;
         write_reduce_args(args, write_argc, value, elem, next_pos, source);
@@ -522,7 +554,13 @@ fn step_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     if packed & FLAG_NEEDS_ELEM != 0 {
         st[ELEMENT] = elem;
     }
-    write_args(args, write_argc, elem, next_pos, source);
+    write_args(
+        args,
+        write_argc,
+        elem,
+        Value::from_i32(next_pos as i32),
+        source,
+    );
     finish_step_test(vm, window, write_argc);
     if method == Method::MAP {
         store_heap(&mut vm.heap, result, next_pos - 1, value);
@@ -585,7 +623,13 @@ fn go_on(
     if method == Method::REDUCE {
         write_reduce_args(args, write_argc, value, elem, next_pos, source);
     } else {
-        write_args(args, write_argc, elem, next_pos, source);
+        write_args(
+            args,
+            write_argc,
+            elem,
+            Value::from_i32(next_pos as i32),
+            source,
+        );
     }
     rewind_known(vm, write_argc, params);
     count_round(vm, host)
@@ -893,9 +937,9 @@ fn next_element(
     source: Value,
     running: &mut bool,
 ) -> Result<Option<(Value, Value, u64)>, JsError> {
-    let Some(array) = source.as_object() else {
+    if source.as_object().is_none() {
         return Ok(None);
-    };
+    }
     loop {
         let registers = state(vm, window);
         let packed = registers[METHOD].to_bits();
@@ -904,7 +948,7 @@ fn next_element(
             return Ok(None);
         }
         registers[METHOD] = Value::from_bits(packed + 1);
-        let elem = extra::next_elem(vm, window, source, array, packed, position);
+        let elem = extra::go_on_elem(vm, window, source, packed, position);
         let (found, work) = match elem {
             Some(value) => (Some(value), method.element_work()),
             None => {

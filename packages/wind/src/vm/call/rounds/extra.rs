@@ -14,7 +14,7 @@ use crate::vm::call::callback::constant_receiver;
 use crate::vm::call::start::find_plain;
 use crate::vm::frame::MAX_CALL_DEPTH;
 use crate::vm::packed::Packed;
-use crate::vm::{CallOutcome, TIER_UP_BACK_EDGES, Vm, plain_object};
+use crate::vm::{CallOutcome, Vm, plain_object};
 
 use super::super::fail_call;
 use super::{
@@ -97,25 +97,6 @@ pub(super) fn go_on_elem(
     }
 }
 
-#[inline(always)]
-pub(super) fn next_elem(
-    vm: &mut Vm,
-    window: usize,
-    source: Value,
-    array: ObjectId,
-    packed: u64,
-    index: u32,
-) -> Option<Value> {
-    if packed & super::FLAG_ARRAY_FROM != 0 {
-        let registers = state(vm, window);
-        let shape = registers[ELEMENT].to_bits() as u32;
-        let pos = registers[POSITION].to_bits();
-        array_like_undef(&vm.heap, source, shape, pos, vm.intrinsics.object_proto)
-    } else {
-        super::dense_element(&vm.heap, array, index)
-    }
-}
-
 pub(super) fn next_entry(
     vm: &mut Vm,
     window: usize,
@@ -132,38 +113,6 @@ pub(super) fn next_entry(
     };
     state(vm, window)[POSITION] = Value::from_bits(cursor);
     Some((value, key))
-}
-
-#[inline(always)]
-pub(super) fn write_entry_args(
-    args: &mut [Value],
-    write_argc: usize,
-    val: Value,
-    key: Value,
-    source: Value,
-) {
-    if write_argc == 1 {
-        if let Some([_, a1]) = args.first_chunk_mut::<2>() {
-            *a1 = val;
-        }
-        return;
-    }
-    match write_argc {
-        0 => {}
-        2 => {
-            if let Some([_, a1, a2]) = args.first_chunk_mut::<3>() {
-                *a1 = val;
-                *a2 = key;
-            }
-        }
-        _ => {
-            if let Some([_, a1, a2, a3]) = args.first_chunk_mut::<4>() {
-                *a1 = val;
-                *a2 = key;
-                *a3 = source;
-            }
-        }
-    }
 }
 
 #[inline(always)]
@@ -205,7 +154,7 @@ fn step_special_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     let Some(window) = (reg_base as usize).checked_sub(STATE) else {
         return false;
     };
-    let Some(rounds) = super::enter_fast_round(vm) else {
+    let Some((rounds, next_fuel)) = super::fast_round_fuel(vm) else {
         return false;
     };
     let Some(tail) = vm.regs.get_mut(window..) else {
@@ -223,13 +172,6 @@ fn step_special_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
         return false;
     }
     if packed & super::FLAG_ENTRIES != 0 {
-        let next_fuel = if vm.fuel == u64::MAX {
-            None
-        } else if vm.fuel > 1 {
-            Some(vm.fuel - 1)
-        } else {
-            return false;
-        };
         let payload = st[ELEMENT].to_bits() as u32;
         let cursor = st[POSITION].to_bits();
         let (val, key, next_cursor) = if packed & super::FLAG_MAP_ENTRY != 0 {
@@ -255,11 +197,8 @@ fn step_special_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
         } else {
             Value::UNDEFINED
         };
-        write_entry_args(args, write_argc, val, key, source);
-        vm.tier_up.rounds = rounds;
-        if let Some(fuel) = next_fuel {
-            vm.fuel = fuel;
-        }
+        write_args(args, write_argc, val, key, source);
+        super::commit_round(&mut vm.tier_up, &mut vm.fuel, rounds, next_fuel);
         finish_step_test(vm, window, write_argc);
         return true;
     }
@@ -283,7 +222,13 @@ fn step_special_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     vm.tier_up.rounds = rounds;
     st[METHOD] = Value::from_bits(packed + 1);
     let result = st[RESULT];
-    write_args(args, write_argc, elem, next_pos, source);
+    write_args(
+        args,
+        write_argc,
+        elem,
+        Value::from_i32(next_pos as i32),
+        source,
+    );
     finish_step_test(vm, window, write_argc);
     let index = next_pos - 1;
     let elements = result.as_object().and_then(|id| vm.heap.elements_of(id));

@@ -13,9 +13,8 @@ use crate::host::HostHooks;
 use crate::shape::PropertyFlags;
 use crate::string::StringArena;
 use crate::value::{ElementsId, ObjectId, ShapeId, StringId, Value};
-use crate::vm::frame::FRAME_IS_ROUND;
 use crate::vm::name_lists::{NameLists, ShapeKey};
-use crate::vm::{NATIVE_WORK_PER_STEP, TIER_UP_BACK_EDGES, Vm};
+use crate::vm::Vm;
 
 use super::super::start::find_plain;
 use super::Direct;
@@ -581,15 +580,8 @@ fn step_revive_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
             return false;
         }
     }
-    let Some(rounds) = super::super::rounds::enter_fast_round(vm) else {
+    let Some((rounds, next_fuel)) = super::super::rounds::fast_round_fuel(vm) else {
         return false;
-    };
-    let next_fuel = if vm.fuel == u64::MAX {
-        None
-    } else if vm.fuel <= 1 {
-        return false;
-    } else {
-        Some(vm.fuel - 1)
     };
     let Vm {
         active_revive,
@@ -624,10 +616,7 @@ fn step_revive_fast_body(vm: &mut Vm, reg_base: u32, value: Value) -> bool {
     rev.cur_holder = next_holder;
     rev.cur_key = next_key;
     rev.pending_write = true;
-    tier_up.rounds = rounds;
-    if let Some(left) = next_fuel {
-        *fuel = left;
-    }
+    super::super::rounds::commit_round(tier_up, fuel, rounds, next_fuel);
     let write = [Value::from_object(next_holder), next_key_val, next_val];
     for (offset, slot) in write.into_iter().enumerate() {
         if let Some(reg) = regs.get_mut(base + offset) {
@@ -672,23 +661,13 @@ impl Drop for ActiveReviveGuard<'_> {
     }
 }
 
-fn push_revive_frame(
-    vm: &mut Vm,
-    direct: &Direct,
-    holder: ObjectId,
-    key_val: Value,
-    val: Value,
-) -> Result<(), JsError> {
-    direct.push(vm, &[key_val, val], FRAME_IS_ROUND)?;
-    let base = vm.top_reg_base();
+/// Seeds a revive round's frame registers with its holder, key and value.
+fn seed_revive_frame(vm: &mut Vm, base: usize, holder: ObjectId, key_val: Value, val: Value) {
     if let Some(slots) = vm.regs.get_mut(base..base + 3) {
         slots[0] = Value::from_object(holder);
         slots[1] = key_val;
         slots[2] = val;
     }
-    driver::sync_frame(vm, ActiveKind::Revive);
-    driver::sync_active_frame(vm);
-    Ok(())
 }
 
 fn seed_revive(
@@ -736,17 +715,20 @@ fn install_revive(vm: &mut Vm, prev: Option<Box<ActiveRevive>>, root_holder: Obj
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn step_driver_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     direct: &Direct,
     callers: usize,
     value: Value,
-    pending_write: bool,
-    cur_holder: ObjectId,
-    cur_key: KeySpec,
 ) -> Result<Option<Value>, JsError> {
+    let (done, pending_write, cur_holder, cur_key) = {
+        let rev = vm.active_revive.as_deref().expect("active revive");
+        (rev.done, rev.pending_write, rev.cur_holder, rev.cur_key)
+    };
+    if done {
+        return Ok(Some(value));
+    }
     if pending_write && matches!(cur_key, KeySpec::Root) {
         let rev = vm.active_revive.as_deref_mut().expect("active revive");
         rev.done = true;
@@ -772,9 +754,7 @@ fn step_driver_slow(
             rev.pending_write = false;
         }
     }
-    vm.safe_point(host);
-    vm.tier_up.rounds = vm.tier_up.rounds.wrapping_add(1);
-    vm.charge_work(NATIVE_WORK_PER_STEP)?;
+    driver::step_round(vm, host, true)?;
     let Some((next_holder, next_key, next_key_val, next_val)) = advance_slow(vm, host)? else {
         return Ok(Some(value));
     };
@@ -787,7 +767,9 @@ fn step_driver_slow(
         rev.cur_key = next_key;
         rev.pending_write = true;
     }
-    push_revive_frame(vm, direct, next_holder, next_key_val, next_val)?;
+    let args = [next_key_val, next_val];
+    let base = driver::next_round(vm, direct, callers, &args, ActiveKind::Revive, true)?;
+    seed_revive_frame(vm, base, next_holder, next_key_val, next_val);
     vm.heap.roots.truncate(temp);
     Ok(None)
 }
@@ -827,36 +809,22 @@ fn run_revive_driver(
             rev.cur_key = key;
             rev.pending_write = true;
         }
-        push_revive_frame(guard.vm, direct, holder, key_val, val)?;
+        let args = [key_val, val];
+        let base = driver::next_round(guard.vm, direct, callers, &args, ActiveKind::Revive, true)?;
+        seed_revive_frame(guard.vm, base, holder, key_val, val);
         guard.vm.heap.roots.truncate(temp);
     }
     let roots = guard.vm.heap.roots.len();
     let mut result = Value::UNDEFINED;
     let mut on_return =
         |vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value| -> Result<bool, JsError> {
-            let (done, pending_write, cur_holder, cur_key) = {
-                let rev = vm.active_revive.as_deref().expect("active revive");
-                (rev.done, rev.pending_write, rev.cur_holder, rev.cur_key)
-            };
-            if done {
-                result = value;
-                return Ok(true);
+            match step_driver_slow(vm, host, direct, callers, value)? {
+                Some(done_value) => {
+                    result = done_value;
+                    Ok(true)
+                }
+                None => Ok(false),
             }
-            let step = step_driver_slow(
-                vm,
-                host,
-                direct,
-                callers,
-                value,
-                pending_write,
-                cur_holder,
-                cur_key,
-            )?;
-            if let Some(done_value) = step {
-                result = done_value;
-                return Ok(true);
-            }
-            Ok(false)
         };
     driver::run_loop(guard.vm, host, roots, &mut on_return)?;
     Ok(result)
