@@ -155,6 +155,15 @@ fn edge_insets(widths: [f32; 4]) -> PhysicalEdges {
     }
 }
 
+fn uniform_edges(value: f32) -> PhysicalEdges {
+    PhysicalEdges {
+        top: value,
+        right: value,
+        bottom: value,
+        left: value,
+    }
+}
+
 fn build_rounded_border_clip(
     bounds: PhysicalRect,
     widths: [f32; 4],
@@ -394,46 +403,41 @@ fn build_shaped_contour_into_metered(
     let coverage = |radius: CornerRadius| {
         2.0 * (f64::from(radius.rx) / width).min(f64::from(radius.ry) / height)
     };
-    let [tl, tr, br, bl] = radii;
-    let [k_tl, k_tr, k_br, k_bl] = shapes.map(corner_k);
-    let corners = [
-        ContourCorner {
-            towards_start: Vec2::new(0.0, f64::from(tl.ry)),
-            towards_end: Vec2::new(f64::from(tl.rx), 0.0),
-            k: k_tl,
-            start_inset: f64::from(insets.left),
-            end_inset: f64::from(insets.top),
-            sharp: Point::new(x0, y0),
-            coverage: coverage(tl),
-        },
-        ContourCorner {
-            towards_start: Vec2::new(-f64::from(tr.rx), 0.0),
-            towards_end: Vec2::new(0.0, f64::from(tr.ry)),
-            k: k_tr,
-            start_inset: f64::from(insets.top),
-            end_inset: f64::from(insets.right),
-            sharp: Point::new(x1, y0),
-            coverage: coverage(tr),
-        },
-        ContourCorner {
-            towards_start: Vec2::new(0.0, -f64::from(br.ry)),
-            towards_end: Vec2::new(-f64::from(br.rx), 0.0),
-            k: k_br,
-            start_inset: f64::from(insets.right),
-            end_inset: f64::from(insets.bottom),
-            sharp: Point::new(x1, y1),
-            coverage: coverage(br),
-        },
-        ContourCorner {
-            towards_start: Vec2::new(f64::from(bl.rx), 0.0),
-            towards_end: Vec2::new(0.0, -f64::from(bl.ry)),
-            k: k_bl,
-            start_inset: f64::from(insets.bottom),
-            end_inset: f64::from(insets.left),
-            sharp: Point::new(x0, y1),
-            coverage: coverage(bl),
-        },
+    let xs = [x0, x1, x1, x0];
+    let ys = [y0, y0, y1, y1];
+    let start_insets = [
+        f64::from(insets.left),
+        f64::from(insets.top),
+        f64::from(insets.right),
+        f64::from(insets.bottom),
     ];
+    let end_insets = [
+        f64::from(insets.top),
+        f64::from(insets.right),
+        f64::from(insets.bottom),
+        f64::from(insets.left),
+    ];
+    let signs_x = [1.0, -1.0, -1.0, 1.0];
+    let signs_y = [1.0, 1.0, -1.0, -1.0];
+    let corners: [_; 4] = std::array::from_fn(|i| {
+        let radius = radii[i];
+        let horizontal = Vec2::new(f64::from(radius.rx) * signs_x[i], 0.0);
+        let vertical = Vec2::new(0.0, f64::from(radius.ry) * signs_y[i]);
+        let (towards_start, towards_end) = if i % 2 == 0 {
+            (vertical, horizontal)
+        } else {
+            (horizontal, vertical)
+        };
+        ContourCorner {
+            towards_start,
+            towards_end,
+            k: corner_k(shapes[i]),
+            start_inset: start_insets[i],
+            end_inset: end_insets[i],
+            sharp: Point::new(xs[i], ys[i]),
+            coverage: coverage(radius),
+        }
+    });
     let max_points = match work_budget {
         Some(left) => (*left).min(MAX_CONTOUR_POINTS as u64) as usize,
         None => MAX_CONTOUR_POINTS,
@@ -1001,6 +1005,26 @@ fn paint_side_style<S: PaintSink>(
     }
 }
 
+fn border_side_visible(width: f32, style: BorderStyleKind, color: Rgba8) -> bool {
+    width > 0.0 && style != BorderStyleKind::None && !color.is_transparent()
+}
+
+fn paint_border_side<S: PaintSink>(
+    sink: &mut S,
+    bounds: PhysicalRect,
+    geometry: SideGeometry,
+    side: usize,
+    width: f32,
+    style: BorderStyleKind,
+    color: Rgba8,
+) {
+    match style {
+        BorderStyleKind::Dashed => paint_dashed_side(sink, bounds, side, width, color, false),
+        BorderStyleKind::Dotted => paint_dashed_side(sink, bounds, side, width, color, true),
+        _ => paint_side_style(sink, geometry, side, style, color),
+    }
+}
+
 // Independently antialiased diagonals leave a seam at a same-color corner.
 // Give each corner to the horizontal edge, even when another side is absent.
 fn paint_square_solid<S: PaintSink>(
@@ -1087,11 +1111,8 @@ pub fn paint_borders_with_budget<S: PaintSink>(
         spec.widths.bottom,
         spec.widths.left,
     ];
-    let visible = |side: usize| {
-        widths[side] > 0.0
-            && spec.styles[side] != BorderStyleKind::None
-            && !spec.colors[side].is_transparent()
-    };
+    let visible =
+        |side: usize| border_side_visible(widths[side], spec.styles[side], spec.colors[side]);
     let Some(first) = (0..4).find(|&side| visible(side)) else {
         return;
     };
@@ -1121,13 +1142,8 @@ pub fn paint_borders_with_budget<S: PaintSink>(
     let geometries = side_geometries(bounds, widths);
     for side in 0..4 {
         let (width, color, style) = (widths[side], spec.colors[side], spec.styles[side]);
-        if width <= 0.0 || style == BorderStyleKind::None || color.is_transparent() {
-            continue;
-        }
-        match style {
-            BorderStyleKind::Dashed => paint_dashed_side(sink, bounds, side, width, color, false),
-            BorderStyleKind::Dotted => paint_dashed_side(sink, bounds, side, width, color, true),
-            _ => paint_side_style(sink, geometries[side], side, style, color),
+        if border_side_visible(width, style, color) {
+            paint_border_side(sink, bounds, geometries[side], side, width, style, color);
         }
     }
     if spec.radii.iter().all(|r| r.is_zero()) && !has_corner_shape(spec.corner_shapes) {
@@ -1423,12 +1439,7 @@ pub fn paint_outline<S: PaintSink>(
         | BorderStyleKind::Inset
         | BorderStyleKind::Outset => {
             let spec = BorderSpec {
-                widths: PhysicalEdges {
-                    top: width,
-                    right: width,
-                    bottom: width,
-                    left: width,
-                },
+                widths: uniform_edges(width),
                 colors: [color; 4],
                 styles: [style; 4],
                 radii: outer_radii,
@@ -1485,12 +1496,7 @@ fn paint_contour_shadow<S: PaintSink>(
             return;
         }
         let mut ring = build_contour_path_elliptical_shapes(bounds, radii_c, shapes);
-        let insets = PhysicalEdges {
-            top: spread,
-            right: spread,
-            bottom: spread,
-            left: spread,
-        };
+        let insets = uniform_edges(spread);
         let hole = build_shaped_contour_with_budget(offset, radii_c, shapes, insets, work_budget);
         ring.extend(hole.reverse_subpaths().elements().iter().copied());
         return sink.fill_path(&ring, shadow.color);
@@ -1499,12 +1505,7 @@ fn paint_contour_shadow<S: PaintSink>(
     if shadow_rect.width <= 0.0 || shadow_rect.height <= 0.0 {
         return;
     }
-    let insets = PhysicalEdges {
-        top: -spread,
-        right: -spread,
-        bottom: -spread,
-        left: -spread,
-    };
+    let insets = uniform_edges(-spread);
     let mut path = build_shaped_contour_with_budget(bounds, radii_c, shapes, insets, work_budget);
     path.apply_affine(kurbo::Affine::translate((
         f64::from(shadow.offset_x),
@@ -2008,11 +2009,9 @@ fn collapsed_edge_from_side(
 ) -> CollapsedEdge {
     if matches!(style, BorderStyle::Hidden) {
         return CollapsedEdge {
-            width: 0.0,
-            style: BorderStyleKind::None,
             hidden: true,
-            color: Rgba8::TRANSPARENT,
             side,
+            ..CollapsedEdge::EMPTY
         };
     }
     let kind = match style {
@@ -2029,11 +2028,8 @@ fn collapsed_edge_from_side(
     };
     if kind == BorderStyleKind::None {
         return CollapsedEdge {
-            width: 0.0,
-            style: BorderStyleKind::None,
-            hidden: false,
-            color: Rgba8::TRANSPARENT,
             side,
+            ..CollapsedEdge::EMPTY
         };
     }
     let width = width.0.to_f32_px().max(0.0);
@@ -2049,36 +2045,28 @@ fn collapsed_edge_from_side(
 fn border_edges_from_cv(cv: &ComputedValues) -> [CollapsedEdge; 4] {
     let current = current_color(cv);
     let b = cv.get_border();
-    [
-        collapsed_edge_from_side(
-            &b.border_top_width,
-            b.border_top_style,
-            &b.border_top_color,
-            &current,
-            0,
-        ),
-        collapsed_edge_from_side(
+    let sides = [
+        (&b.border_top_width, b.border_top_style, &b.border_top_color),
+        (
             &b.border_right_width,
             b.border_right_style,
             &b.border_right_color,
-            &current,
-            1,
         ),
-        collapsed_edge_from_side(
+        (
             &b.border_bottom_width,
             b.border_bottom_style,
             &b.border_bottom_color,
-            &current,
-            2,
         ),
-        collapsed_edge_from_side(
+        (
             &b.border_left_width,
             b.border_left_style,
             &b.border_left_color,
-            &current,
-            3,
         ),
-    ]
+    ];
+    std::array::from_fn(|i| {
+        let (width, style, color) = sides[i];
+        collapsed_edge_from_side(width, style, color, &current, i as u8)
+    })
 }
 
 fn collapsed_style_rank(edge: &CollapsedEdge) -> u8 {
@@ -2158,20 +2146,23 @@ fn offer_collapsed_h(
     }
 }
 
-fn offer_collapsed_v(
-    slots: &mut [CollapsedCandidate],
+#[allow(clippy::too_many_arguments)]
+fn offer_collapsed_vertical(
+    v: &mut [CollapsedCandidate],
     cols: usize,
-    line: usize,
     r0: usize,
     r1: usize,
-    elem: u8,
-    order: u32,
+    col: usize,
     edge: CollapsedEdge,
+    elem: u8,
+    rtl: bool,
+    side: u8,
 ) {
+    let order = paint_vertical_order(rtl, usize::from(side));
     for r in r0..r1 {
         offer_collapsed(
-            slots,
-            r * (cols + 1) + line,
+            v,
+            r * (cols + 1) + col,
             CollapsedCandidate { edge, elem, order },
         );
     }
@@ -2186,28 +2177,13 @@ pub fn paint_collapsed_border_edge<S: PaintSink>(
     style: BorderStyleKind,
     color: Rgba8,
 ) {
-    if width <= 0.0
-        || band.width <= 0.0
-        || band.height <= 0.0
-        || style == BorderStyleKind::None
-        || color.is_transparent()
-    {
+    if !border_side_visible(width, style, color) || band.width <= 0.0 || band.height <= 0.0 {
         return;
     }
-    match style {
-        BorderStyleKind::Dashed => paint_dashed_side(sink, band, side, width, color, false),
-        BorderStyleKind::Dotted => paint_dashed_side(sink, band, side, width, color, true),
-        _ => {
-            let widths = match side {
-                0 => [width, 0.0, 0.0, 0.0],
-                1 => [0.0, width, 0.0, 0.0],
-                2 => [0.0, 0.0, width, 0.0],
-                _ => [0.0, 0.0, 0.0, width],
-            };
-            let geometries = side_geometries(band, widths);
-            paint_side_style(sink, geometries[side], side, style, color);
-        }
-    }
+    let mut widths = [0.0; 4];
+    widths[side] = width;
+    let geometries = side_geometries(band, widths);
+    paint_border_side(sink, band, geometries[side], side, width, style, color);
 }
 
 struct CollapsedPaintCell {
@@ -2378,6 +2354,20 @@ fn sorted_unique(values: &mut Vec<f32>) {
     values.dedup_by(|a, b| (*a - *b).abs() <= 0.05);
 }
 
+fn collect_collapsed_axes(cells: &[CollapsedPaintCell]) -> (Vec<f32>, Vec<f32>) {
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    for cell in cells {
+        xs.push(cell.rect.x);
+        xs.push(cell.rect.x + cell.rect.width);
+        ys.push(cell.rect.y);
+        ys.push(cell.rect.y + cell.rect.height);
+    }
+    sorted_unique(&mut xs);
+    sorted_unique(&mut ys);
+    (xs, ys)
+}
+
 fn boundary_index(bounds: &[f32], value: f32) -> Option<usize> {
     if bounds.is_empty() {
         return None;
@@ -2427,26 +2417,52 @@ fn offer_collapsed_table_edges(
             edges[2],
         );
     }
-    for r in row_start..row_end {
-        offer_collapsed(
-            v,
-            r * (cols + 1),
-            CollapsedCandidate {
-                edge: edges[3],
-                elem: 0,
-                order: paint_vertical_order(rtl, 3),
-            },
-        );
-        offer_collapsed(
-            v,
-            r * (cols + 1) + cols,
-            CollapsedCandidate {
-                edge: edges[1],
-                elem: 0,
-                order: paint_vertical_order(rtl, 1),
-            },
+    offer_collapsed_vertical(v, cols, row_start, row_end, 0, edges[3], 0, rtl, 3);
+    offer_collapsed_vertical(v, cols, row_start, row_end, cols, edges[1], 0, rtl, 1);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn offer_collapsed_box_edges(
+    h: &mut [CollapsedCandidate],
+    v: &mut [CollapsedCandidate],
+    cols: usize,
+    rows: usize,
+    rtl: bool,
+    row_start: usize,
+    row_end: usize,
+    col_start: usize,
+    col_end: usize,
+    elem: u8,
+    edges: &[CollapsedEdge; 4],
+) {
+    if row_start == 0 {
+        offer_collapsed_h(
+            h,
+            cols,
+            0,
+            col_start,
+            col_end,
+            elem,
+            paint_horizontal_order(0),
+            edges[0],
         );
     }
+    if row_end == rows {
+        offer_collapsed_h(
+            h,
+            cols,
+            rows,
+            col_start,
+            col_end,
+            elem,
+            paint_horizontal_order(2),
+            edges[2],
+        );
+    }
+    offer_collapsed_vertical(
+        v, cols, row_start, row_end, col_start, edges[3], elem, rtl, 3,
+    );
+    offer_collapsed_vertical(v, cols, row_start, row_end, col_end, edges[1], elem, rtl, 1);
 }
 
 fn offer_collapsed_column_edges(
@@ -2467,50 +2483,19 @@ fn offer_collapsed_column_edges(
     if let Some(node) = col.node {
         if let Some(cv) = doc.primary_styles(node) {
             let edges = border_edges_from_cv(&*cv);
-            if row_start == 0 {
-                offer_collapsed_h(
-                    h,
-                    cols,
-                    0,
-                    col_index,
-                    col_index + 1,
-                    2,
-                    paint_horizontal_order(0),
-                    edges[0],
-                );
-            }
-            if row_end == rows {
-                offer_collapsed_h(
-                    h,
-                    cols,
-                    rows,
-                    col_index,
-                    col_index + 1,
-                    2,
-                    paint_horizontal_order(2),
-                    edges[2],
-                );
-            }
-            for r in row_start..row_end {
-                offer_collapsed(
-                    v,
-                    r * (cols + 1) + col_index,
-                    CollapsedCandidate {
-                        edge: edges[3],
-                        elem: 2,
-                        order: paint_vertical_order(rtl, 3),
-                    },
-                );
-                offer_collapsed(
-                    v,
-                    r * (cols + 1) + col_index + 1,
-                    CollapsedCandidate {
-                        edge: edges[1],
-                        elem: 2,
-                        order: paint_vertical_order(rtl, 1),
-                    },
-                );
-            }
+            offer_collapsed_box_edges(
+                h,
+                v,
+                cols,
+                rows,
+                rtl,
+                row_start,
+                row_end,
+                col_index,
+                col_index + 1,
+                2,
+                &edges,
+            );
         }
     }
     let Some(group) = col.group else {
@@ -2520,30 +2505,19 @@ fn offer_collapsed_column_edges(
         return;
     };
     let edges = border_edges_from_cv(&*cv);
-    if row_start == 0 {
-        offer_collapsed_h(
-            h,
-            cols,
-            0,
-            col_index,
-            col_index + 1,
-            1,
-            paint_horizontal_order(0),
-            edges[0],
-        );
-    }
-    if row_end == rows {
-        offer_collapsed_h(
-            h,
-            cols,
-            rows,
-            col_index,
-            col_index + 1,
-            1,
-            paint_horizontal_order(2),
-            edges[2],
-        );
-    }
+    offer_collapsed_box_edges(
+        h,
+        v,
+        cols,
+        rows,
+        rtl,
+        row_start,
+        row_end,
+        col_index,
+        col_index + 1,
+        1,
+        &edges,
+    );
     // The grid may have more columns than there are column elements.
     let in_group = |index: usize| {
         columns
@@ -2553,30 +2527,20 @@ fn offer_collapsed_column_edges(
     let group_start = col_index == 0 || !in_group(col_index - 1);
     let group_end = col_index + 1 == cols || !in_group(col_index + 1);
     if group_start {
-        for r in row_start..row_end {
-            offer_collapsed(
-                v,
-                r * (cols + 1) + col_index,
-                CollapsedCandidate {
-                    edge: edges[3],
-                    elem: 1,
-                    order: paint_vertical_order(rtl, 3),
-                },
-            );
-        }
+        offer_collapsed_vertical(v, cols, row_start, row_end, col_index, edges[3], 1, rtl, 3);
     }
     if group_end {
-        for r in row_start..row_end {
-            offer_collapsed(
-                v,
-                r * (cols + 1) + col_index + 1,
-                CollapsedCandidate {
-                    edge: edges[1],
-                    elem: 1,
-                    order: paint_vertical_order(rtl, 1),
-                },
-            );
-        }
+        offer_collapsed_vertical(
+            v,
+            cols,
+            row_start,
+            row_end,
+            col_index + 1,
+            edges[1],
+            1,
+            rtl,
+            1,
+        );
     }
 }
 
@@ -2615,24 +2579,8 @@ fn offer_collapsed_row_edges(
                 paint_horizontal_order(2),
                 edges[2],
             );
-            offer_collapsed(
-                v,
-                row_index * (cols + 1),
-                CollapsedCandidate {
-                    edge: edges[3],
-                    elem: 4,
-                    order: paint_vertical_order(rtl, 3),
-                },
-            );
-            offer_collapsed(
-                v,
-                row_index * (cols + 1) + cols,
-                CollapsedCandidate {
-                    edge: edges[1],
-                    elem: 4,
-                    order: paint_vertical_order(rtl, 1),
-                },
-            );
+            offer_collapsed_vertical(v, cols, row_index, row_index + 1, 0, edges[3], 4, rtl, 3);
+            offer_collapsed_vertical(v, cols, row_index, row_index + 1, cols, edges[1], 4, rtl, 1);
         }
     }
     let Some(group) = row_groups[row_index] else {
@@ -2668,24 +2616,8 @@ fn offer_collapsed_row_edges(
             edges[2],
         );
     }
-    offer_collapsed(
-        v,
-        row_index * (cols + 1),
-        CollapsedCandidate {
-            edge: edges[3],
-            elem: 3,
-            order: paint_vertical_order(rtl, 3),
-        },
-    );
-    offer_collapsed(
-        v,
-        row_index * (cols + 1) + cols,
-        CollapsedCandidate {
-            edge: edges[1],
-            elem: 3,
-            order: paint_vertical_order(rtl, 1),
-        },
-    );
+    offer_collapsed_vertical(v, cols, row_index, row_index + 1, 0, edges[3], 3, rtl, 3);
+    offer_collapsed_vertical(v, cols, row_index, row_index + 1, cols, edges[1], 3, rtl, 1);
 }
 
 fn offer_collapsed_cell_edges(
@@ -2721,26 +2653,9 @@ fn offer_collapsed_cell_edges(
             );
         }
     }
-    for r in cell.r0.max(row_start)..cell.r1.min(row_end) {
-        offer_collapsed(
-            v,
-            r * (cols + 1) + cell.c0,
-            CollapsedCandidate {
-                edge: cell.edges[3],
-                elem: 5,
-                order: paint_vertical_order(rtl, 3),
-            },
-        );
-        offer_collapsed(
-            v,
-            r * (cols + 1) + cell.c1,
-            CollapsedCandidate {
-                edge: cell.edges[1],
-                elem: 5,
-                order: paint_vertical_order(rtl, 1),
-            },
-        );
-    }
+    let (r0, r1) = (cell.r0.max(row_start), cell.r1.min(row_end));
+    offer_collapsed_vertical(v, cols, r0, r1, cell.c0, cell.edges[3], 5, rtl, 3);
+    offer_collapsed_vertical(v, cols, r0, r1, cell.c1, cell.edges[1], 5, rtl, 1);
 }
 
 fn collapsed_edge_paintable(edge: &CollapsedEdge) -> bool {
@@ -2853,80 +2768,96 @@ fn snapped_collapsed_band(x: f32, y: f32, width: f32, height: f32) -> PhysicalRe
     }
 }
 
-fn collect_collapsed_horizontal_edges(
-    out: &mut Vec<CollapsedPaintEdge>,
-    h: &[CollapsedCandidate],
-    v: &[CollapsedCandidate],
-    xs: &[f32],
-    ys: &[f32],
+#[derive(Clone, Copy)]
+enum CollapsedAxis {
+    Horizontal,
+    Vertical,
+}
+
+struct CollapsedGrid<'a> {
+    h: &'a [CollapsedCandidate],
+    v: &'a [CollapsedCandidate],
+    xs: &'a [f32],
+    ys: &'a [f32],
     origin: PhysicalPoint,
     cols: usize,
     rows: usize,
     rtl: bool,
-    row_start: usize,
-    row_end: usize,
-) {
-    for r in row_start..=row_end {
-        for c in 0..cols {
-            let edge = h[r * cols + c].edge;
-            if !collapsed_edge_paintable(&edge) {
-                continue;
-            }
-            let (x0, x1) = collapsed_h_extent(
-                c,
-                r,
-                cols,
-                rows,
-                origin.x + xs[c],
-                origin.x + xs[c + 1],
-                h,
-                v,
-                rtl,
-            );
-            let line_y = origin.y + ys[r];
-            let band = snapped_collapsed_band(x0, line_y - edge.width * 0.5, x1 - x0, edge.width);
-            out.push(CollapsedPaintEdge {
-                band,
-                side: if edge.side == 2 { 2 } else { 0 },
-                width: edge.width,
-                style: edge.style,
-                color: edge.color,
-                rank: collapsed_paint_rank(rtl, edge.side),
-            });
-        }
-    }
 }
 
-fn collect_collapsed_vertical_edges(
-    out: &mut Vec<CollapsedPaintEdge>,
-    h: &[CollapsedCandidate],
-    v: &[CollapsedCandidate],
-    xs: &[f32],
-    ys: &[f32],
-    origin: PhysicalPoint,
-    cols: usize,
-    rtl: bool,
-    row_start: usize,
-    row_end: usize,
-) {
-    for r in row_start..row_end {
-        for c in 0..=cols {
-            let edge = v[r * (cols + 1) + c].edge;
-            if !collapsed_edge_paintable(&edge) {
-                continue;
+impl CollapsedGrid<'_> {
+    fn collect(
+        &self,
+        out: &mut Vec<CollapsedPaintEdge>,
+        axis: CollapsedAxis,
+        row_start: usize,
+        row_end: usize,
+    ) {
+        let (cols, rows, rtl) = (self.cols, self.rows, self.rtl);
+        let (row_limit, col_limit) = match axis {
+            CollapsedAxis::Horizontal => (row_end + 1, cols),
+            CollapsedAxis::Vertical => (row_end, cols + 1),
+        };
+        for r in row_start..row_limit {
+            for c in 0..col_limit {
+                let edge = match axis {
+                    CollapsedAxis::Horizontal => self.h[r * cols + c].edge,
+                    CollapsedAxis::Vertical => self.v[r * (cols + 1) + c].edge,
+                };
+                if !collapsed_edge_paintable(&edge) {
+                    continue;
+                }
+                let (band, side) = match axis {
+                    CollapsedAxis::Horizontal => {
+                        let (x0, x1) = collapsed_h_extent(
+                            c,
+                            r,
+                            cols,
+                            rows,
+                            self.origin.x + self.xs[c],
+                            self.origin.x + self.xs[c + 1],
+                            self.h,
+                            self.v,
+                            rtl,
+                        );
+                        let line_y = self.origin.y + self.ys[r];
+                        let band = snapped_collapsed_band(
+                            x0,
+                            line_y - edge.width * 0.5,
+                            x1 - x0,
+                            edge.width,
+                        );
+                        (band, if edge.side == 2 { 2 } else { 0 })
+                    }
+                    CollapsedAxis::Vertical => {
+                        let (y0, y1) = collapsed_v_extent(
+                            c,
+                            r,
+                            cols,
+                            self.origin.y + self.ys[r],
+                            self.origin.y + self.ys[r + 1],
+                            self.h,
+                            self.v,
+                        );
+                        let line_x = self.origin.x + self.xs[c];
+                        let band = snapped_collapsed_band(
+                            line_x - edge.width * 0.5,
+                            y0,
+                            edge.width,
+                            y1 - y0,
+                        );
+                        (band, if edge.side == 1 { 1 } else { 3 })
+                    }
+                };
+                out.push(CollapsedPaintEdge {
+                    band,
+                    side,
+                    width: edge.width,
+                    style: edge.style,
+                    color: edge.color,
+                    rank: collapsed_paint_rank(rtl, edge.side),
+                });
             }
-            let (y0, y1) =
-                collapsed_v_extent(c, r, cols, origin.y + ys[r], origin.y + ys[r + 1], h, v);
-            let line_x = origin.x + xs[c];
-            let band = snapped_collapsed_band(line_x - edge.width * 0.5, y0, edge.width, y1 - y0);
-            out.push(CollapsedPaintEdge {
-                band,
-                side: if edge.side == 1 { 1 } else { 3 },
-                width: edge.width,
-                style: edge.style,
-                color: edge.color,
-                rank: collapsed_paint_rank(rtl, edge.side),
-            });
         }
     }
 }
@@ -2946,12 +2877,18 @@ fn paint_collapsed_edges<S: PaintSink>(
 ) {
     let capacity = (row_end - row_start + 1) * cols + (row_end - row_start) * (cols + 1);
     let mut edges: Vec<CollapsedPaintEdge> = Vec::with_capacity(capacity);
-    collect_collapsed_horizontal_edges(
-        &mut edges, h, v, xs, ys, origin, cols, rows, rtl, row_start, row_end,
-    );
-    collect_collapsed_vertical_edges(
-        &mut edges, h, v, xs, ys, origin, cols, rtl, row_start, row_end,
-    );
+    let grid = CollapsedGrid {
+        h,
+        v,
+        xs,
+        ys,
+        origin,
+        cols,
+        rows,
+        rtl,
+    };
+    grid.collect(&mut edges, CollapsedAxis::Horizontal, row_start, row_end);
+    grid.collect(&mut edges, CollapsedAxis::Vertical, row_start, row_end);
     let uniform = edges.first().is_some_and(|first| {
         edges.iter().all(|edge| {
             (edge.width - first.width).abs() <= f32::EPSILON
@@ -2980,16 +2917,7 @@ pub fn table_grid_axes(
     if cells.is_empty() {
         return None;
     }
-    let mut xs = Vec::new();
-    let mut ys = Vec::new();
-    for cell in &cells {
-        xs.push(cell.rect.x);
-        xs.push(cell.rect.x + cell.rect.width);
-        ys.push(cell.rect.y);
-        ys.push(cell.rect.y + cell.rect.height);
-    }
-    sorted_unique(&mut xs);
-    sorted_unique(&mut ys);
+    let (xs, ys) = collect_collapsed_axes(&cells);
     (xs.len() >= 2 && ys.len() >= 2).then_some((xs, ys))
 }
 
@@ -3330,16 +3258,7 @@ pub fn paint_collapsed_table_borders<S: PaintSink>(
     if cells.is_empty() {
         return;
     }
-    let mut xs = Vec::new();
-    let mut ys = Vec::new();
-    for cell in &cells {
-        xs.push(cell.rect.x);
-        xs.push(cell.rect.x + cell.rect.width);
-        ys.push(cell.rect.y);
-        ys.push(cell.rect.y + cell.rect.height);
-    }
-    sorted_unique(&mut xs);
-    sorted_unique(&mut ys);
+    let (xs, ys) = collect_collapsed_axes(&cells);
     if xs.len() < 2 || ys.len() < 2 {
         return;
     }
