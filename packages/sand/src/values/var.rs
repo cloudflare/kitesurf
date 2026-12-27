@@ -390,12 +390,13 @@ where
             }
             let prefix = input.get(chunk..i).ok_or(VarError::Malformed)?;
             self.push_str(out, prefix, budgeted)?;
-            let close = find_close(bytes, i + 4).ok_or(VarError::Malformed)?;
+            let (close, comma) = scan_call(bytes, i + 4).ok_or(VarError::Malformed)?;
             let inner = input.get(i + 4..close).ok_or(VarError::Malformed)?;
+            let comma = comma.map(|at| at - (i + 4));
             if is_env {
-                self.resolve_env(inner, out)?;
+                self.resolve_env(inner, comma, out)?;
             } else {
-                self.resolve_var(inner, out)?;
+                self.resolve_var(inner, comma, out)?;
             }
             i = close + 1;
             chunk = i;
@@ -405,8 +406,14 @@ where
     }
 
     #[inline(never)]
-    fn resolve_var(&mut self, inner: &'s str, out: &mut String) -> Result<(), VarError> {
-        let (name, fallback) = split_var_args(inner)?;
+    fn resolve_var(
+        &mut self,
+        inner: &'s str,
+        comma: Option<usize>,
+        out: &mut String,
+    ) -> Result<(), VarError> {
+        let (name, fallback) = split_at_comma(inner, comma)?;
+        validate_name(name)?;
         if let Some(position) = self.stack.iter().position(|entry| *entry == name) {
             self.cycle_entry = Some(position);
             return Err(VarError::Cycle);
@@ -469,8 +476,13 @@ where
 
     #[cold]
     #[inline(never)]
-    fn resolve_env(&mut self, inner: &'s str, out: &mut String) -> Result<(), VarError> {
-        let (name, fallback) = split_args(inner)?;
+    fn resolve_env(
+        &mut self,
+        inner: &'s str,
+        comma: Option<usize>,
+        out: &mut String,
+    ) -> Result<(), VarError> {
+        let (name, fallback) = split_at_comma(inner, comma)?;
         validate_env_name(name)?;
         let next = self.produced.saturating_add(1);
         if self.depth >= usize::from(self.limits.max_var_depth) || next > self.max_produced {
@@ -512,41 +524,14 @@ fn validate_env_name(name: &str) -> Result<(), VarError> {
     if bad { Err(VarError::Malformed) } else { Ok(()) }
 }
 
-fn split_args(inner: &str) -> Result<(&str, Option<&str>), VarError> {
-    let bytes = inner.as_bytes();
-    let len = bytes.len();
-    let mut depth = 0i32;
-    let mut i = 0;
-    while i < len {
-        let c = bytes[i];
-        if c == b'"' || c == b'\'' {
-            i = skip_quoted(bytes, i);
-            continue;
-        }
-        if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            i = skip_comment(bytes, i);
-            continue;
-        }
-        if c == b'(' {
-            depth += 1;
-        }
-        if c == b')' {
-            depth -= 1;
-        }
-        if c == b',' && depth == 0 {
-            let name = inner.get(..i).ok_or(VarError::Malformed)?.trim_ascii();
-            let fallback = inner.get(i + 1..).ok_or(VarError::Malformed)?.trim_ascii();
-            return Ok((name, Some(fallback)));
-        }
-        i += 1;
-    }
-    Ok((inner.trim_ascii(), None))
-}
-
-fn split_var_args(inner: &str) -> Result<(&str, Option<&str>), VarError> {
-    let (name, fallback) = split_args(inner)?;
-    validate_name(name)?;
-    Ok((name, fallback))
+/// Split a call body at the top-level comma already located by `scan_call`.
+fn split_at_comma(inner: &str, comma: Option<usize>) -> Result<(&str, Option<&str>), VarError> {
+    let Some(at) = comma else {
+        return Ok((inner.trim_ascii(), None));
+    };
+    let name = inner.get(..at).ok_or(VarError::Malformed)?.trim_ascii();
+    let fallback = inner.get(at + 1..).ok_or(VarError::Malformed)?.trim_ascii();
+    Ok((name, Some(fallback)))
 }
 
 fn validate_name(name: &str) -> Result<(), VarError> {
@@ -561,9 +546,12 @@ fn validate_name(name: &str) -> Result<(), VarError> {
     Ok(())
 }
 
-fn find_close(bytes: &[u8], start: usize) -> Option<usize> {
+/// Find the `)` closing the call opened at `start`, and the first top-level
+/// comma inside it, in one pass over the body.
+fn scan_call(bytes: &[u8], start: usize) -> Option<(usize, Option<usize>)> {
     let len = bytes.len();
     let mut depth = 1u32;
+    let mut comma = None;
     let mut i = start;
     while i < len {
         let c = bytes[i];
@@ -577,12 +565,13 @@ fn find_close(bytes: &[u8], start: usize) -> Option<usize> {
         }
         if c == b'(' {
             depth += 1;
-        }
-        if c == b')' {
+        } else if c == b')' {
             depth -= 1;
             if depth == 0 {
-                return Some(i);
+                return Some((i, comma));
             }
+        } else if c == b',' && depth == 1 && comma.is_none() {
+            comma = Some(i);
         }
         i += 1;
     }

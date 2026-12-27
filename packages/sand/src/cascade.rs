@@ -64,7 +64,7 @@ struct RestyleCache {
     tag_buf: String,
     hints: Vec<(PropertyId, String)>,
     equiv_cache: Box<[Option<EquivEntry>]>,
-    cold_apply: Box<ColdApplyState>,
+    cold_apply: Option<Box<ColdApplyState>>,
     share_cache: Box<[Option<ShareEntry>]>,
     post_cache: Box<[Option<PostMatchEntry>]>,
     post_arena: Vec<(u32, u16)>,
@@ -126,7 +126,9 @@ impl RestyleCache {
         self.tag_buf.clear();
         self.hints.clear();
         reset_cache_slots(&mut self.equiv_cache, caps.equiv);
-        self.cold_apply.clear();
+        if let Some(cold_apply) = self.cold_apply.as_mut() {
+            cold_apply.clear();
+        }
         reset_cache_slots(&mut self.share_cache, caps.share);
         reset_cache_slots(&mut self.post_cache, caps.post);
         self.post_arena.clear();
@@ -234,14 +236,21 @@ impl DocumentStyles {
             );
             return resolver.restyle_from(dom.root(), self);
         }
-        let cache = self.restyle_cache.0.take();
+        let cache = {
+            let slot = &mut self.restyle_cache.0;
+            let boxed = slot.get_or_insert_with(|| Box::new(RestyleCache::default()));
+            let index_id = boxed.index_id;
+            let mut cache = std::mem::take(&mut **boxed);
+            cache.index_id = index_id;
+            cache
+        };
         let mut resolver = Resolver::new_incremental_cached(
             dom,
             index,
             limits,
             env,
             dom.is_quirks_mode(),
-            cache.map(|b| *b),
+            Some(cache),
         );
         let known = sibling_index_and_count(dom, changed);
         let mut count = resolver.restyle_from_with(changed, self, Some(known));
@@ -257,7 +266,9 @@ impl DocumentStyles {
                 }
             }
         }
-        self.restyle_cache.0 = Some(Box::new(resolver.into_restyle_cache()));
+        let slot = &mut self.restyle_cache.0;
+        let boxed = slot.get_or_insert_with(|| Box::new(RestyleCache::default()));
+        **boxed = resolver.into_restyle_cache();
         count
     }
 }
@@ -763,7 +774,9 @@ impl<'a, D: DomView> Resolver<'a, D> {
             class_bucket_cache: cache.class_bucket_cache,
             hints: cache.hints,
             equiv_cache: cache.equiv_cache,
-            cold_apply: cache.cold_apply,
+            cold_apply: cache
+                .cold_apply
+                .unwrap_or_else(|| Box::new(ColdApplyState::default())),
             share_cache: cache.share_cache,
             share_mask: caps.share - 1,
             post_cache: cache.post_cache,
@@ -816,7 +829,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             tag_buf: self.tag_buf,
             hints: self.hints,
             equiv_cache: self.equiv_cache,
-            cold_apply: self.cold_apply,
+            cold_apply: Some(self.cold_apply),
             share_cache: self.share_cache,
             post_cache: self.post_cache,
             post_arena: self.post_arena,

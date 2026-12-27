@@ -1577,7 +1577,22 @@ impl Builder<'_> {
     fn add_sheet(&mut self, src: &str, origin: Origin) {
         let media = self.media;
         let limits = self.limits;
-        let mut keep_at = |name: &str, prelude: &str| keep_at_rule(name, prelude, media, limits);
+        let mut media_cache: FxHashMap<String, bool> = FxHashMap::default();
+        let mut keep_at = |name: &str, prelude: &str| {
+            if !trim_css(name)
+                .trim_start_matches('@')
+                .eq_ignore_ascii_case("media")
+            {
+                return keep_at_rule(name, prelude, media, limits);
+            }
+            let key = trim_css(prelude);
+            if let Some(&verdict) = media_cache.get(key) {
+                return verdict;
+            }
+            let verdict = keep_at_rule(name, prelude, media, limits);
+            media_cache.insert(key.to_owned(), verdict);
+            verdict
+        };
         self.namespaces = NamespaceMap::default();
         for prelude in scan_leading_namespaces(src, limits) {
             self.namespaces.declare(prelude.slice(src));
@@ -1614,6 +1629,9 @@ impl Builder<'_> {
         self.index.decls.reserve(hint.saturating_mul(4).min(4096));
         self.index.custom_names.reserve(hint / 4);
         self.index.decl_arena.reserve((src_len / 2).min(64 * 1024));
+        self.index
+            .lazy_decl_arena
+            .reserve((src_len / 2).min(64 * 1024));
         self.normal_buckets.reserve_rules(hint);
         for buckets in &mut self.pseudo_buckets {
             buckets.reserve_rules(hint / 4);

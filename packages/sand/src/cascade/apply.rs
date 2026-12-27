@@ -7,6 +7,7 @@
 pub(crate) mod parse;
 
 use std::borrow::Cow;
+use std::cell::RefCell;
 
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -219,6 +220,25 @@ impl ColdApplyState {
 
     pub(crate) fn is_touched(&self) -> bool {
         self.touched
+    }
+
+    fn reset_scratch(&mut self) {
+        self.rare = None;
+        self.paint = None;
+        self.grid = None;
+        self.effects = None;
+        self.ext = None;
+        self.touched = false;
+        self.var_buf.clear();
+        if self.var_buf.capacity() > 4096 {
+            self.var_buf.shrink_to(4096);
+        }
+        self.font_families.clear();
+        self.custom_seen_epochs.clear();
+        if self.custom_seen_epochs.capacity() > 1024 {
+            self.custom_seen_epochs.shrink_to(1024);
+        }
+        self.custom_seen_epoch = 0;
     }
 
     fn begin_custom_seen(&mut self) -> u32 {
@@ -3710,6 +3730,34 @@ fn rejects_percent(prop: PropertyId) -> bool {
             | PropertyId::OutlineOffset
     )
 }
+const LONGHAND_ACCEPT_POOL_REUSE: u32 = 32;
+const LONGHAND_ACCEPT_CUSTOM_BYTES_MAX: usize = 4096;
+
+thread_local! {
+    static LONGHAND_ACCEPT_SCRATCH: RefCell<(StylePool, ColdApplyState, u32)> =
+        RefCell::new((StylePool::new(), ColdApplyState::default(), 0));
+}
+
+fn longhand_accept_with_scratch(
+    pool: &mut StylePool,
+    cold: &mut ColdApplyState,
+    physical: PropertyId,
+    trimmed: &str,
+    limits: &StyleLimits,
+    env: ResolveEnv,
+) -> bool {
+    cold.reset_scratch();
+    pool.reset_pass_counters();
+    let mut state = ApplyState::new(StyleId::INITIAL, false, pool, cold);
+    let ctx = state.eval_ctx(state.box_style.font_size, env);
+    if is_early_prop(physical)
+        && apply_early_resolved(&mut state, physical, trimmed, &ctx, limits, pool)
+    {
+        return true;
+    }
+    apply_one(&mut state, physical, trimmed, &ctx, env, limits, pool)
+}
+
 /// Answer whether a longhand accepts a value through its real parser.
 pub(crate) fn longhand_accepts(prop: PropertyId, value: &str, limits: &StyleLimits) -> bool {
     let trimmed = value.trim_ascii();
@@ -3756,18 +3804,22 @@ pub(crate) fn longhand_accepts(prop: PropertyId, value: &str, limits: &StyleLimi
         ic_ratio: 1.0,
         cap_ratio: 0.7,
     };
-    // Scratch state is call-local: nothing is pinned across requests, and
-    // re-entrant calls cannot hit a borrowed cell.
-    let mut pool = StylePool::new();
-    let mut cold = ColdApplyState::default();
-    let mut state = ApplyState::new(StyleId::INITIAL, false, &pool, &mut cold);
-    let ctx = state.eval_ctx(state.box_style.font_size, env);
-    if is_early_prop(physical)
-        && apply_early_resolved(&mut state, physical, trimmed, &ctx, limits, &mut pool)
-    {
-        return true;
-    }
-    apply_one(&mut state, physical, trimmed, &ctx, env, limits, &mut pool)
+    LONGHAND_ACCEPT_SCRATCH.with(|cell| {
+        if let Ok(mut scratch) = cell.try_borrow_mut() {
+            let (pool, cold, uses) = &mut *scratch;
+            *uses = uses.wrapping_add(1);
+            if *uses > LONGHAND_ACCEPT_POOL_REUSE
+                || pool.custom_prop_text_bytes() > LONGHAND_ACCEPT_CUSTOM_BYTES_MAX
+            {
+                *pool = StylePool::new();
+                *uses = 0;
+            }
+            return longhand_accept_with_scratch(pool, cold, physical, trimmed, limits, env);
+        }
+        let mut pool = StylePool::new();
+        let mut cold = ColdApplyState::default();
+        longhand_accept_with_scratch(&mut pool, &mut cold, physical, trimmed, limits, env)
+    })
 }
 
 #[cfg(test)]
