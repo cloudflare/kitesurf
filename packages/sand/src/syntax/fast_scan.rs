@@ -15,7 +15,7 @@ use super::Span;
 pub enum FastRule {
     LeafStyle { selector: Span, decls: Span },
     NestedStyle { rule_span: Span },
-    At { name: Span, prelude: Span, block: Option<Span>, nested: Vec<FastRule> },
+    At { name: Span, prelude: Span, block: Option<Span>, nested: Box<[FastRule]> },
 }
 
 // Byte classification: 0 ordinary, 1 {, 2 }, 3 ;, 4 (, 5 [, 6 quote, 7 /, 8 \.
@@ -163,7 +163,12 @@ pub(crate) fn scan_ident(bytes: &[u8], mut i: usize, hi: usize) -> usize {
 }
 
 #[rustfmt::skip]
-fn at_rule(name: Span, prelude: Span, block: Option<Span>, nested: Vec<FastRule>) -> FastRule {
+fn at_rule(
+    name: Span,
+    prelude: Span,
+    block: Option<Span>,
+    nested: Box<[FastRule]>,
+) -> FastRule {
     FastRule::At { name, prelude, block, nested }
 }
 
@@ -701,7 +706,7 @@ impl Scanner<'_> {
         let prelude = trim_span(self.bytes, name_end, term);
         if kind != b'{' {
             self.emitted += 1;
-            emit(at_rule(name, prelude, None, Vec::new()));
+            emit(at_rule(name, prelude, None, Vec::new().into_boxed_slice()));
             return if kind == b';' { term + 1 } else { term };
         }
         let name_str = name.slice(self.src);
@@ -719,7 +724,7 @@ impl Scanner<'_> {
         let next = (close + 1).min(hi);
         let block = Some(Span::new((term + 1) as u32, close as u32));
         self.emitted += 1;
-        emit(at_rule(name, prelude, block, nested));
+        emit(at_rule(name, prelude, block, nested.into_boxed_slice()));
         next
     }
 }
@@ -756,7 +761,7 @@ pub fn scan_stylesheet_fast(
     limits: &StyleLimits,
     keep_at: &mut dyn FnMut(&str, &str) -> bool,
 ) -> Vec<FastRule> {
-    let mut out = Vec::with_capacity((src.len() / 64).min(4096));
+    let mut out = Vec::with_capacity((src.len() / 64).min(1024));
     scan_stylesheet_fast_streaming_filtered(src, limits, keep_at, |rule| out.push(rule));
     out
 }
@@ -808,7 +813,7 @@ mod tests {
     #[rustfmt::skip]
     fn at(rule: &FastRule) -> (Span, Span, Option<Span>, &[FastRule]) {
         match rule {
-            FastRule::At { name, prelude, block, nested } => (*name, *prelude, *block, nested),
+            FastRule::At { name, prelude, block, nested } => (*name, *prelude, *block, &nested[..]),
             _ => panic!("not an at-rule"),
         }
     }

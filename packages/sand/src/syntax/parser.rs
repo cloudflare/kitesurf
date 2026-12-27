@@ -180,7 +180,7 @@ impl<'a> Ctx<'a> {
             bytes: src.as_bytes(),
             limits,
             keep_at,
-            decls: Vec::with_capacity((src.len() / 8).min(4096)),
+            decls: Vec::with_capacity((src.len() / 12).min(1024)),
             emitted: 0,
             truncated: false,
         }
@@ -277,7 +277,8 @@ impl<'a> Ctx<'a> {
                 close
             };
         }
-        let mut own_decls = Vec::new();
+        let decl_start = self.decls.len() as u32;
+        let mut own_decls = 0u32;
         let mut nested = Vec::new();
         let close = self.parse_style_body(
             &mut nested,
@@ -291,13 +292,10 @@ impl<'a> Ctx<'a> {
         } else {
             close
         };
-        let decl_start = self.decls.len() as u32;
-        let decl_len = own_decls.len() as u32;
-        self.decls.extend_from_slice(&own_decls);
         out.push(Rule::Style(StyleRule {
             selector_span: selector,
             decl_start,
-            decl_len,
+            decl_len: own_decls,
             nested_rules: nested,
         }));
         self.emitted += 1;
@@ -307,7 +305,7 @@ impl<'a> Ctx<'a> {
     fn parse_style_body(
         &mut self,
         out: &mut Vec<Rule>,
-        mut own_decls: Option<&mut Vec<RawDecl>>,
+        mut own_decls: Option<&mut u32>,
         mut pos: usize,
         hi: usize,
         depth: u16,
@@ -348,8 +346,9 @@ impl<'a> Ctx<'a> {
             }
             if before_nested && own_decls.is_some() {
                 if let Some(decl) = decl {
-                    if let Some(target) = own_decls.as_deref_mut() {
-                        target.push(decl);
+                    self.decls.push(decl);
+                    if let Some(count) = own_decls.as_deref_mut() {
+                        *count += 1;
                     }
                     self.emitted += 1;
                 }
@@ -466,7 +465,7 @@ pub fn parse_stylesheet_filtered(
     keep_at: &mut dyn FnMut(&str, &str) -> bool,
 ) -> Stylesheet {
     let mut ctx = Ctx::new(src, limits, keep_at);
-    let mut rules = Vec::with_capacity((src.len() / 16).min(1024));
+    let mut rules = Vec::with_capacity((src.len() / 16).min(512));
     ctx.parse_rule_list(&mut rules, 0, src.len(), 0, false);
     Stylesheet {
         rules,

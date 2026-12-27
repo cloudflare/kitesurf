@@ -105,6 +105,9 @@ fn skip_ws_byte(bytes: &[u8], i: usize) -> usize {
     i + 1 + usize::from(bytes.get(i) == Some(&b'\r') && bytes.get(i + 1) == Some(&b'\n'))
 }
 
+/// Token scratch cap: keeps the thread-local buffer bounded (~196 KiB).
+const TOKEN_ARENA_CAP: usize = 8192;
+
 /// Tokenize `src` into `out`, reusing its allocation; the bool reports truncation at
 /// `limits.max_tokens` (no Eof pushed then).
 pub fn tokenize_into(src: &str, limits: &StyleLimits, out: &mut Vec<Token>) -> bool {
@@ -113,7 +116,7 @@ pub fn tokenize_into(src: &str, limits: &StyleLimits, out: &mut Vec<Token>) -> b
     let (len, max_tokens) = (bytes.len(), limits.max_tokens);
     // Dense CSS averages ~3 bytes per token; reserve() (not reserve_exact)
     // lets one allocation cover growth without realloc cascades.
-    let est = (len / 3).min(max_tokens).min(65536);
+    let est = (len / 3).min(max_tokens).min(TOKEN_ARENA_CAP);
     if out.capacity() < est {
         out.reserve(est - out.len());
     }
@@ -190,8 +193,8 @@ pub fn with_tokens<R>(src: &str, limits: &StyleLimits, f: impl FnOnce(&[Token], 
             let truncated = tokenize_into(src, limits, &mut buf);
             let res = f(&buf, truncated);
             buf.clear();
-            if buf.capacity() > 65536 {
-                buf.shrink_to(65536);
+            if buf.capacity() > TOKEN_ARENA_CAP {
+                buf.shrink_to(TOKEN_ARENA_CAP);
             }
             return res;
         }

@@ -23,8 +23,8 @@ pub struct ContainerMetrics {
 /// Pre-parsed condition tree for a container query prelude.
 #[derive(Clone, Debug)]
 pub enum ContainerCondition {
-    And(Vec<ContainerCondition>),
-    Or(Vec<ContainerCondition>),
+    And(Box<[ContainerCondition]>),
+    Or(Box<[ContainerCondition]>),
     Not(Box<ContainerCondition>),
     SizeFeature {
         axis: &'static str,
@@ -32,16 +32,16 @@ pub enum ContainerCondition {
         target: f32,
     },
     StyleQuery {
-        name: String,
-        value: Option<String>,
+        name: Box<str>,
+        value: Option<Box<str>>,
     },
 }
 
 /// A pre-parsed container query prelude.
 #[derive(Clone, Debug)]
 pub struct CompiledContainerQuery {
-    pub name: Option<String>,
-    pub condition: ContainerCondition,
+    pub name: Option<Box<str>>,
+    pub condition: Box<ContainerCondition>,
 }
 
 /// Smallest container type a query's size features need.
@@ -91,11 +91,11 @@ fn condition_has_style(condition: &ContainerCondition) -> bool {
 }
 
 fn true_condition() -> ContainerCondition {
-    ContainerCondition::And(Vec::new())
+    ContainerCondition::And(Vec::new().into_boxed_slice())
 }
 
 fn false_condition() -> ContainerCondition {
-    ContainerCondition::Or(Vec::new())
+    ContainerCondition::Or(Vec::new().into_boxed_slice())
 }
 
 /// Parse a container query prelude once for repeated evaluation.
@@ -104,7 +104,7 @@ pub fn compile_container_query(prelude: &str, limits: &StyleLimits) -> CompiledC
     if trimmed.is_empty() {
         return CompiledContainerQuery {
             name: None,
-            condition: false_condition(),
+            condition: Box::new(false_condition()),
         };
     }
     let (name, condition) = split_name(trimmed);
@@ -115,8 +115,8 @@ pub fn compile_container_query(prelude: &str, limits: &StyleLimits) -> CompiledC
         compile_condition(condition, limits, 0)
     };
     CompiledContainerQuery {
-        name: name.map(str::to_string),
-        condition: compiled,
+        name: name.map(Box::<str>::from),
+        condition: Box::new(compiled),
     }
 }
 
@@ -157,7 +157,7 @@ pub fn eval_container_query<'a>(
     eval_compiled_container_query(&query, containers, style_lookup, limits)
 }
 
-type ConditionJoinFn = fn(Vec<ContainerCondition>) -> ContainerCondition;
+type ConditionJoinFn = fn(Box<[ContainerCondition]>) -> ContainerCondition;
 
 const CONDITION_JOINS: [(&str, ConditionJoinFn); 2] = [
     ("or", ContainerCondition::Or),
@@ -199,20 +199,24 @@ fn compile_join(
     parts: Vec<&str>,
     limits: &StyleLimits,
     depth: u16,
-    join: fn(Vec<ContainerCondition>) -> ContainerCondition,
+    join: fn(Box<[ContainerCondition]>) -> ContainerCondition,
 ) -> ContainerCondition {
     let items = parts
         .iter()
         .map(|part| compile_condition(part, limits, depth + 1))
-        .collect();
+        .collect::<Vec<_>>()
+        .into_boxed_slice();
     join(items)
 }
 
 #[inline(never)]
 fn compile_style_query(args: &str) -> ContainerCondition {
     let (name, value) = match args.split_once(':') {
-        Some((name, expected)) => (name.trim().to_string(), Some(expected.trim().to_string())),
-        None => (args.trim().to_string(), None),
+        Some((name, expected)) => (
+            Box::<str>::from(name.trim()),
+            Some(Box::<str>::from(expected.trim())),
+        ),
+        None => (Box::<str>::from(args.trim()), None),
     };
     ContainerCondition::StyleQuery { name, value }
 }
@@ -306,10 +310,13 @@ fn compile_size_feature(inner: &str, limits: &StyleLimits) -> ContainerCondition
     let Some(op) = parse_range_op(op) else {
         return false_condition();
     };
-    ContainerCondition::Or(vec![
-        compile_compare(a, op, b, limits),
-        compile_compare(b, flip_op(op), a, limits),
-    ])
+    ContainerCondition::Or(
+        vec![
+            compile_compare(a, op, b, limits),
+            compile_compare(b, flip_op(op), a, limits),
+        ]
+        .into_boxed_slice(),
+    )
 }
 
 #[inline(never)]
