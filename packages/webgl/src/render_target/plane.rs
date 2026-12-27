@@ -433,12 +433,7 @@ impl ColorPlane {
     #[inline(always)]
     pub fn cow_f16_mut(&mut self) -> Option<&mut Vec<u16>> {
         match self {
-            Self::Rgba16F(v) => {
-                if Rc::strong_count(v) != 1 || Rc::weak_count(v) != 0 {
-                    cow_f16_rc(v);
-                }
-                Rc::get_mut(v)
-            }
+            Self::Rgba16F(v) => cow_unique(v),
             Self::Rgba8(_) | Self::Rgba32F(_) => None,
         }
     }
@@ -464,18 +459,7 @@ impl ColorPlane {
     #[inline(always)]
     pub fn as_f32_mut(&mut self) -> Option<&mut [f32]> {
         match self {
-            Self::Rgba32F(v) => {
-                if Rc::strong_count(v) != 1 || Rc::weak_count(v) != 0 {
-                    cow_f32_mut(v);
-                }
-                match Rc::get_mut(v) {
-                    Some(vec) => Some(vec.as_mut_slice()),
-                    None => {
-                        debug_assert!(false, "float plane must be unique after CoW");
-                        None
-                    }
-                }
-            }
+            Self::Rgba32F(v) => cow_unique(v).map(Vec::as_mut_slice),
             Self::Rgba8(_) | Self::Rgba16F(_) => None,
         }
     }
@@ -501,8 +485,8 @@ impl ColorPlane {
     /// Makes a shared float plane uniquely owned before a rasterizer draw writes it.
     pub(crate) fn ensure_f32_unique(&mut self) {
         if let Self::Rgba32F(rc) = self {
-            if Rc::strong_count(rc) != 1 || Rc::weak_count(rc) != 0 {
-                cow_f32_mut(rc);
+            if rc_shared(rc) {
+                cow_rc(rc);
             }
         }
     }
@@ -517,7 +501,6 @@ impl ColorPlane {
         }
     }
 
-    #[inline(always)]
     pub fn read_rgba(&self, pixel_idx: usize) -> [f32; 4] {
         let base = pixel_idx * 4;
         match self {
@@ -576,7 +559,6 @@ impl ColorPlane {
         }
     }
 
-    #[inline(always)]
     pub fn write_rgba(&mut self, pixel_idx: usize, rgba: [f32; 4], color_mask: [bool; 4]) {
         let base = pixel_idx * 4;
         match self {
@@ -623,10 +605,7 @@ impl ColorPlane {
                 }
             }
             Self::Rgba16F(v) => {
-                if Rc::strong_count(v) != 1 || Rc::weak_count(v) != 0 {
-                    cow_f16_rc(v);
-                }
-                let Some(v) = Rc::get_mut(v) else {
+                let Some(v) = cow_unique(v) else {
                     return;
                 };
                 if color_mask == [true; 4] {
@@ -647,10 +626,7 @@ impl ColorPlane {
                 }
             }
             Self::Rgba32F(v) => {
-                if Rc::strong_count(v) != 1 || Rc::weak_count(v) != 0 {
-                    cow_f32_mut(v);
-                }
-                let Some(v) = Rc::get_mut(v) else {
+                let Some(v) = cow_unique(v) else {
                     return;
                 };
                 if color_mask == [true; 4] {
@@ -677,15 +653,21 @@ impl ColorPlane {
 /// Copy-on-write clone for a still-shared float plane, kept out of hot flush code.
 #[cold]
 #[inline(never)]
-fn cow_f32_mut(rc: &mut Rc<Vec<f32>>) {
+fn cow_rc<T: Clone>(rc: &mut Rc<Vec<T>>) {
     let _ = Rc::make_mut(rc);
 }
 
-/// Copy-on-write clone for a still-shared half-float plane, kept out of hot flush code.
-#[cold]
-#[inline(never)]
-fn cow_f16_rc(rc: &mut Rc<Vec<u16>>) {
-    let _ = Rc::make_mut(rc);
+/// True when another owner or a weak handle still shares this buffer.
+fn rc_shared<T>(rc: &Rc<Vec<T>>) -> bool {
+    Rc::strong_count(rc) != 1 || Rc::weak_count(rc) != 0
+}
+
+/// Unique payload of `rc`, cloning the shared buffer only when another owner exists.
+fn cow_unique<T: Clone>(rc: &mut Rc<Vec<T>>) -> Option<&mut Vec<T>> {
+    if rc_shared(rc) {
+        cow_rc(rc);
+    }
+    Rc::get_mut(rc)
 }
 
 /// Storage format of one color attachment plane.
