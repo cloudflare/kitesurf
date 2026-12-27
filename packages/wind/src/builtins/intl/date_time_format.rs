@@ -13,11 +13,12 @@ pub(super) use self::methods::to_locale_string;
 use self::methods::{
     format_getter, format_range, format_range_to_parts, format_to_parts, resolved_options,
 };
+use super::formatter::{self, choice, state_fields};
 use super::{
-    BRAND_DATE_TIME_FORMAT, CALENDARS, DEFAULT_LOCALE, Host, NUMBERING_SYSTEMS, add_method,
-    canonicalize_locale_list, canonicalize_tag, canonicalize_uvalue, finish_instance,
-    get_option_bool, get_option_enum, get_option_number, get_option_string, install_intl_class,
-    join_fields, options_object, receiver_for_call, split_fields, tables,
+    BRAND_DATE_TIME_FORMAT, CALENDARS, Host, add_method, canonicalize_locale_list,
+    canonicalize_uvalue, finish_instance, get_option_bool, get_option_enum, get_option_number,
+    get_option_string, install_intl_class, join_fields, numbering_system_name, options_object,
+    receiver_for_call, requested_parts, split_fields, tables, type_value_option,
 };
 use super::parts::Digits;
 use crate::builtins::date_math;
@@ -58,68 +59,24 @@ struct Config {
     offset_minutes: i64,
 }
 
-impl Config {
-    #[optimize(size)]
-    fn encode(&self) -> String {
-        join_fields(&[
-            self.locale.clone(),
-            self.calendar.clone(),
-            self.numbering_system.clone(),
-            self.time_zone.clone(),
-            self.hour_cycle.clone(),
-            self.hour12.to_string(),
-            self.has_hour.to_string(),
-            self.weekday.clone(),
-            self.era.clone(),
-            self.year.clone(),
-            self.month.clone(),
-            self.day.clone(),
-            self.day_period.clone(),
-            self.hour.clone(),
-            self.minute.clone(),
-            self.second.clone(),
-            self.fractional.to_string(),
-            self.time_zone_name.clone(),
-            self.date_style.clone(),
-            self.time_style.clone(),
-            self.default_date.to_string(),
-            self.hour12_opt.clone(),
-            self.hour_cycle_opt.clone(),
-        ])
-    }
-    #[optimize(size)]
-    fn decode(text: &str) -> Self {
-        let fields = split_fields(text);
-        let get = |index: usize| fields.get(index).cloned().unwrap_or_default();
-        Config {
-            locale: get(0),
-            calendar: get(1),
-            numbering_system: get(2),
-            time_zone: get(3),
-            hour_cycle: get(4),
-            hour12: get(5) == "true",
-            has_hour: get(6) == "true",
-            weekday: get(7),
-            era: get(8),
-            year: get(9),
-            month: get(10),
-            day: get(11),
-            day_period: get(12),
-            hour: get(13),
-            minute: get(14),
-            second: get(15),
-            fractional: get(16).parse().unwrap_or(0),
-            time_zone_name: get(17),
-            date_style: get(18),
-            time_style: get(19),
-            default_date: get(20) == "true",
-            hour12_opt: get(21),
-            hour_cycle_opt: get(22),
-            digits: date_digits(&get(2)),
-            offset_minutes: zone_offset_minutes(&get(3)),
-        }
-    }
-}
+state_fields!(Config {
+    locale: String = locale, calendar: String = calendar,
+    numbering_system: String = numbering_system, time_zone: String = time_zone,
+    hour_cycle: String = hour_cycle, hour12: bool = hour12,
+    has_hour: bool = has_hour, weekday: String = weekday, era: String = era,
+    year: String = year, month: String = month, day: String = day,
+    day_period: String = day_period, hour: String = hour,
+    minute: String = minute, second: String = second,
+    fractional: u32 = fractional, time_zone_name: String = time_zone_name,
+    date_style: String = date_style, time_style: String = time_style,
+    default_date: bool = default_date, hour12_opt: String = hour12_opt,
+    hour_cycle_opt: String = hour_cycle_opt
+} build Self {
+    locale, calendar, numbering_system, time_zone, hour_cycle, hour12, has_hour, weekday, era,
+    year, month, day, day_period, hour, minute, second, fractional, time_zone_name, date_style,
+    time_style, default_date, hour12_opt, hour_cycle_opt,
+    digits: date_digits(&numbering_system), offset_minutes: zone_offset_minutes(&time_zone)
+});
 
 #[derive(Clone, Copy)]
 struct DateParts {
@@ -137,13 +94,6 @@ struct DateParts {
     cal_day: usize,
     cal_month_code: usize,
     cal_leap: bool,
-}
-
-fn valid_type_value(value: &str) -> bool {
-    !value.is_empty()
-        && value.split('-').all(|part| {
-            (3..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
-        })
 }
 
 const TIME_ZONE_NAMES: &[(&str, &str)] = &[
@@ -278,20 +228,6 @@ fn calendar_name(locale_ca: Option<String>, option: Option<String>) -> (String, 
     ("gregory".to_owned(), false)
 }
 #[optimize(size)]
-fn numbering_system_name(locale_nu: Option<String>, option: Option<String>) -> (String, bool) {
-    if let Some(option) = option
-        && tables::lists(NUMBERING_SYSTEMS, &option)
-    {
-        let keep = locale_nu.as_deref() == Some(option.as_str());
-        return (option, keep);
-    }
-    if let Some(ext) = locale_nu
-        && tables::lists(NUMBERING_SYSTEMS, &ext)
-    {
-        return (ext, true);
-    }
-    ("latn".to_owned(), false)
-}
 fn default_numbering_system(language: &str) -> &'static str {
     match language {
         "ar" => "arab",
@@ -315,6 +251,27 @@ fn date_time_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value
     finish_instance(vm, receiver, BRAND_DATE_TIME_FORMAT, &config.encode())
 }
 
+const COMPONENT_OPTIONS: &[(&str, &[&str])] = &[
+    ("weekday", &["narrow", "short", "long"]),
+    ("era", &["narrow", "short", "long"]),
+    ("year", &["2-digit", "numeric"]),
+    ("month", &["2-digit", "numeric", "narrow", "short", "long"]),
+    ("day", &["2-digit", "numeric"]),
+    ("dayPeriod", &["narrow", "short", "long"]),
+    ("hour", &["2-digit", "numeric"]),
+    ("minute", &["2-digit", "numeric"]),
+    ("second", &["2-digit", "numeric"]),
+];
+const DATE_STYLES: &[&str] = &["full", "long", "medium", "short"];
+const TIME_ZONE_STYLES: &[&str] = &[
+    "short",
+    "long",
+    "shortOffset",
+    "longOffset",
+    "shortGeneric",
+    "longGeneric",
+];
+
 #[optimize(size)]
 fn build_config(
     vm: &mut Vm,
@@ -324,32 +281,10 @@ fn build_config(
 ) -> R<Config> {
     let locales = canonicalize_locale_list(vm, host, locales_value)?;
     let options = options_object(vm, options_value)?;
-    let _matcher = get_option_enum(vm, host, options, "localeMatcher", &["lookup", "best fit"])?;
-    let requested = locales
-        .first()
-        .cloned()
-        .unwrap_or_else(|| DEFAULT_LOCALE.to_owned());
-    let parsed = canonicalize_tag(&requested).unwrap_or_default();
-    let calendar_option = match get_option_string(vm, host, options, "calendar")? {
-        Some(value) => {
-            let lower = value.to_ascii_lowercase();
-            if !valid_type_value(&lower) {
-                return Err(err(ErrorKind::RangeError, "invalid calendar"));
-            }
-            Some(lower)
-        }
-        None => None,
-    };
-    let numbering_option = match get_option_string(vm, host, options, "numberingSystem")? {
-        Some(value) => {
-            let lower = value.to_ascii_lowercase();
-            if !valid_type_value(&lower) {
-                return Err(err(ErrorKind::RangeError, "invalid numberingSystem"));
-            }
-            Some(lower)
-        }
-        None => None,
-    };
+    formatter::locale_matcher(vm, host, options)?;
+    let parsed = requested_parts(&locales);
+    let calendar_option = type_value_option(vm, host, options, "calendar")?;
+    let numbering_option = type_value_option(vm, host, options, "numberingSystem")?;
     let hour12_option = get_option_bool(vm, host, options, "hour12")?;
     let hour_cycle_option = get_option_enum(
         vm,
@@ -364,64 +299,18 @@ fn build_config(
             .ok_or_else(|| err(ErrorKind::RangeError, "invalid time zone"))?,
         None => "UTC".to_owned(),
     };
-    let weekday = get_option_enum(vm, host, options, "weekday", &["narrow", "short", "long"])?;
-    let era = get_option_enum(vm, host, options, "era", &["narrow", "short", "long"])?;
-    let year = get_option_enum(vm, host, options, "year", &["2-digit", "numeric"])?;
-    let month = get_option_enum(
-        vm,
-        host,
-        options,
-        "month",
-        &["2-digit", "numeric", "narrow", "short", "long"],
-    )?;
-    let day = get_option_enum(vm, host, options, "day", &["2-digit", "numeric"])?;
-    let day_period = get_option_enum(vm, host, options, "dayPeriod", &["narrow", "short", "long"])?;
-    let hour = get_option_enum(vm, host, options, "hour", &["2-digit", "numeric"])?;
-    let minute = get_option_enum(vm, host, options, "minute", &["2-digit", "numeric"])?;
-    let second = get_option_enum(vm, host, options, "second", &["2-digit", "numeric"])?;
-    let fractional = get_option_number(vm, host, options, "fractionalSecondDigits", 1.0, 3.0)?
+    let mut components = [None; 9];
+    for (slot, &(name, allowed)) in components.iter_mut().zip(COMPONENT_OPTIONS) {
+        *slot = choice(vm, host, options, name, allowed)?;
+    }
+    let mut fractional = get_option_number(vm, host, options, "fractionalSecondDigits", 1.0, 3.0)?
         .map_or(0, |value| value as u32);
-    let time_zone_name = get_option_enum(
-        vm,
-        host,
-        options,
-        "timeZoneName",
-        &[
-            "short",
-            "long",
-            "shortOffset",
-            "longOffset",
-            "shortGeneric",
-            "longGeneric",
-        ],
-    )?;
-    let _format_matcher =
-        get_option_enum(vm, host, options, "formatMatcher", &["basic", "best fit"])?;
-    let date_style = get_option_enum(
-        vm,
-        host,
-        options,
-        "dateStyle",
-        &["full", "long", "medium", "short"],
-    )?;
-    let time_style = get_option_enum(
-        vm,
-        host,
-        options,
-        "timeStyle",
-        &["full", "long", "medium", "short"],
-    )?;
-    let has_explicit = weekday.is_some()
-        || era.is_some()
-        || year.is_some()
-        || month.is_some()
-        || day.is_some()
-        || day_period.is_some()
-        || hour.is_some()
-        || minute.is_some()
-        || second.is_some()
-        || fractional > 0
-        || time_zone_name.is_some();
+    let mut time_zone_name = choice(vm, host, options, "timeZoneName", TIME_ZONE_STYLES)?;
+    let _ = choice(vm, host, options, "formatMatcher", &["basic", "best fit"])?;
+    let date_style = choice(vm, host, options, "dateStyle", DATE_STYLES)?;
+    let time_style = choice(vm, host, options, "timeStyle", DATE_STYLES)?;
+    let has_explicit =
+        components.iter().any(Option::is_some) || fractional > 0 || time_zone_name.is_some();
     if (date_style.is_some() || time_style.is_some()) && has_explicit {
         return Err(err(
             ErrorKind::TypeError,
@@ -445,39 +334,28 @@ fn build_config(
     if parsed.keyword("nu").is_some() && !keep_nu {
         resolved_locale.remove_keyword("nu");
     }
-    let use_default_date = date_style.is_none() && time_style.is_none() && !has_explicit;
-    let default_date = use_default_date;
+    let default_date = date_style.is_none() && time_style.is_none() && !has_explicit;
     let has_time_style = time_style.is_some();
-    let (weekday, era, year, month, day, hour, minute, second, fractional, time_zone_name) =
-        if use_default_date {
-            (
-                None,
-                None,
-                Some("numeric".to_owned()),
-                Some("numeric".to_owned()),
-                Some("numeric".to_owned()),
-                None,
-                None,
-                None,
-                0,
-                None,
-            )
-        } else if date_style.is_some() || time_style.is_some() {
-            (None, None, None, None, None, None, None, None, 0, None)
-        } else {
-            (
-                weekday,
-                era,
-                year,
-                month,
-                day,
-                hour,
-                minute,
-                second,
-                fractional,
-                time_zone_name,
-            )
-        };
+    if default_date {
+        components[2] = Some("numeric");
+        components[3] = Some("numeric");
+        components[4] = Some("numeric");
+    } else if date_style.is_some() || time_style.is_some() {
+        components = [None; 9];
+        fractional = 0;
+        time_zone_name = None;
+    }
+    let [
+        weekday,
+        era,
+        year,
+        month,
+        day,
+        day_period,
+        hour,
+        minute,
+        second,
+    ] = components;
     let has_hour = hour.is_some() || has_time_style;
     let locale_hour_cycle = match parsed.keyword("hc") {
         Some(value) => Some(value),
@@ -534,19 +412,19 @@ fn build_config(
         hour_cycle,
         hour12,
         has_hour,
-        weekday: weekday.unwrap_or_default(),
-        era: era.unwrap_or_default(),
-        year: year.unwrap_or_default(),
-        month: month.unwrap_or_default(),
-        day: day.unwrap_or_default(),
-        day_period: day_period.unwrap_or_default(),
-        hour: hour.unwrap_or_default(),
-        minute: minute.unwrap_or_default(),
-        second: second.unwrap_or_default(),
+        weekday: weekday.unwrap_or_default().to_owned(),
+        era: era.unwrap_or_default().to_owned(),
+        year: year.unwrap_or_default().to_owned(),
+        month: month.unwrap_or_default().to_owned(),
+        day: day.unwrap_or_default().to_owned(),
+        day_period: day_period.unwrap_or_default().to_owned(),
+        hour: hour.unwrap_or_default().to_owned(),
+        minute: minute.unwrap_or_default().to_owned(),
+        second: second.unwrap_or_default().to_owned(),
         fractional,
-        time_zone_name: time_zone_name.unwrap_or_default(),
-        date_style: date_style.unwrap_or_default(),
-        time_style: time_style.unwrap_or_default(),
+        time_zone_name: time_zone_name.unwrap_or_default().to_owned(),
+        date_style: date_style.unwrap_or_default().to_owned(),
+        time_style: time_style.unwrap_or_default().to_owned(),
         default_date,
         hour12_opt,
         hour_cycle_opt,

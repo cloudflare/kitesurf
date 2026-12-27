@@ -31,26 +31,8 @@ pub(super) use plural_rules::install_plural_rules;
 pub(super) use relative_time_format::install_relative_time_format;
 pub(super) use segmenter::install_segmenter;
 
-use super::split_fields;
 use crate::value::Value;
 use crate::vm::Vm;
-
-fn split_state(text: &str) -> Vec<String> {
-    split_fields(text)
-}
-fn valid_numbering(value: &str) -> bool {
-    !value.is_empty()
-        && value.split('-').all(|part| {
-            (3..=8).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_alphanumeric())
-        })
-}
-fn resolved_with_numbering(parsed: &super::LocaleId, numbering_system: &str) -> String {
-    let mut locale = super::resolved_locale_id(parsed);
-    if parsed.keyword("nu").is_some() && parsed.keyword("nu").as_deref() != Some(numbering_system) {
-        locale.remove_keyword("nu");
-    }
-    locale.to_string()
-}
 
 #[inline(never)]
 #[optimize(size)]
