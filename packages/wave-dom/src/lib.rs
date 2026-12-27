@@ -1906,12 +1906,8 @@ impl Document {
         let payload_idx = self
             .elements
             .alloc(ElementData::new(local_name, ns, prefix));
-<<<<<<< HEAD
-=======
-        self.attr_pool.reset_bloom(payload_idx);
         let styles_idx = self.element_styles.alloc(ElementDataWrapper::default());
         debug_assert_eq!(payload_idx, styles_idx);
->>>>>>> 97e9ba3cd (wave-dom, wave-layout, core: move ElementData::stylo_data to parallel SoA table and lazy <style media> parsing)
         let mut links = TreeLinks::new(NodeKind::Element);
         links.set_payload_idx(payload_idx);
         let id = self.alloc_node(links);

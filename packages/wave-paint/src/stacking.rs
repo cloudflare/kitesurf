@@ -15,7 +15,6 @@ use wave_dom::{Document, NodeId};
 use wave_layout::fragment::{FragmentTree, LineItem};
 use wave_layout::geometry::{snap_to_pixel, PhysicalPoint, PhysicalRect};
 use wave_layout::query::ScrollState;
-use wave_layout::sort::{ordered_i32, sort_keyed};
 use wave_layout::view::{LayoutView, Piece, PieceFacts, Rounded, ViewItem};
 use wave_layout::{BoxId, FragmentId};
 
@@ -442,13 +441,7 @@ struct PlanScratch {
     state: FragmentState,
     frames_scratch: Vec<FrameSpec>,
     outline_entries: Vec<ScheduledOutline>,
-<<<<<<< HEAD
-=======
-    dom_scope_cache: GenVec<Option<DomScope>>,
-    dom_own_cache: GenVec<Option<DomScope>>,
-    dom_path_scratch: Vec<NodeId>,
     z_sort: Vec<ContextItem>,
->>>>>>> c047fa69f (wave-layout, wave-paint: prefix-max superblock band index, branchless Shar search, Wasm f32x4 rect ops, LSD radix z-sort)
 }
 
 #[derive(Clone, Copy)]
@@ -463,13 +456,7 @@ impl PlanScratch {
         self.pending.clear();
         self.frames_scratch.clear();
         self.outline_entries.clear();
-<<<<<<< HEAD
-=======
-        self.dom_scope_cache.clear();
-        self.dom_own_cache.clear();
-        self.dom_path_scratch.clear();
         self.z_sort.clear();
->>>>>>> c047fa69f (wave-layout, wave-paint: prefix-max superblock band index, branchless Shar search, Wasm f32x4 rect ops, LSD radix z-sort)
         for buckets in &mut self.groups {
             buckets.clear();
         }
@@ -539,11 +526,7 @@ impl PlanScratch {
         trim_vec(&mut self.pending);
         trim_vec(&mut self.frames_scratch);
         trim_vec(&mut self.outline_entries);
-<<<<<<< HEAD
-=======
-        trim_vec(&mut self.dom_path_scratch);
         trim_vec(&mut self.z_sort);
->>>>>>> c047fa69f (wave-layout, wave-paint: prefix-max superblock band index, branchless Shar search, Wasm f32x4 rect ops, LSD radix z-sort)
         trim_vec(&mut self.free_groups);
         for buckets in &mut self.groups {
             buckets.trim();
@@ -2786,9 +2769,6 @@ fn union_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
     }
 }
 
-<<<<<<< HEAD
-fn intersect_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
-=======
 pub(crate) fn intersect_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     if let (Some(ea), Some(eb)) = (simd_rect_edges(a), simd_rect_edges(b)) {
@@ -2796,7 +2776,6 @@ pub(crate) fn intersect_rect(a: PhysicalRect, b: PhysicalRect) -> PhysicalRect {
             return rect;
         }
     }
->>>>>>> c047fa69f (wave-layout, wave-paint: prefix-max superblock band index, branchless Shar search, Wasm f32x4 rect ops, LSD radix z-sort)
     let x0 = a.x.max(b.x);
     let y0 = a.y.max(b.y);
     let x1 = (a.x + a.width).min(b.x + b.width);
