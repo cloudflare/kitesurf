@@ -524,6 +524,106 @@ pub(super) fn validate_unpack_bounds(
     Ok(())
 }
 
+/// Strided client image geometry the fast row decoders walk.
+#[derive(Clone, Copy)]
+struct RowWalk {
+    height: usize,
+    depth: usize,
+    skip_images: usize,
+    stride: usize,
+    image_stride: usize,
+    skip_bytes: usize,
+    unpack: UnpackParams,
+}
+
+impl RowWalk {
+    /// Walks every destination row, y-flipping source rows per `UNPACK_FLIP_Y`. `write_row`
+    /// gets the destination row and the source byte offset of its first texel; returning
+    /// `false` stops the walk, which then reports `false` too.
+    fn each<T>(
+        &self,
+        out: &mut [T],
+        row_out: usize,
+        mut write_row: impl FnMut(&mut [T], usize) -> bool,
+    ) -> bool {
+        let image_out = row_out.saturating_mul(self.height);
+        for image in 0..self.depth {
+            let src_image = self.skip_images + image;
+            let dst_image = image.saturating_mul(image_out);
+            for row_index in 0..self.height {
+                let src_row = if self.unpack.flip_y {
+                    self.height - 1 - row_index
+                } else {
+                    row_index
+                };
+                let row_start = src_image
+                    .saturating_mul(self.image_stride)
+                    .saturating_add(
+                        self.unpack
+                            .skip_rows
+                            .saturating_add(src_row)
+                            .saturating_mul(self.stride),
+                    )
+                    .saturating_add(self.skip_bytes);
+                let dst_start = dst_image.saturating_add(row_index.saturating_mul(row_out));
+                let Some(dst_row) = out.get_mut(dst_start..dst_start + row_out) else {
+                    continue;
+                };
+                if !write_row(dst_row, row_start) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Expands one packed u8 source texel to RGBA8; missing bytes read as zero.
+fn expand_u8_px(src: SrcFormat, b: [u8; 3]) -> [u8; 4] {
+    match src {
+        SrcFormat::Rgb => [b[0], b[1], b[2], 255],
+        SrcFormat::Red => [b[0], 0, 0, 255],
+        SrcFormat::Rg => [b[0], b[1], 0, 255],
+        SrcFormat::Alpha => [0, 0, 0, b[0]],
+        SrcFormat::Luminance => [b[0], b[0], b[0], 255],
+        SrcFormat::LuminanceAlpha => [b[0], b[0], b[0], b[1]],
+        _ => unreachable!(),
+    }
+}
+
+/// Multiplies RGB by alpha with round-to-nearest, leaving alpha unchanged.
+#[inline(always)]
+fn premul_u8(px: [u8; 4]) -> [u8; 4] {
+    let a = u32::from(px[3]);
+    let scale = |c: u8| ((u32::from(c) * a + 127) / 255) as u8;
+    [scale(px[0]), scale(px[1]), scale(px[2]), px[3]]
+}
+
+/// Expands one packed u16 client texel to RGBA8.
+fn unpack_u16_rgba8(ty: TexDataType, v: u16) -> [u8; 4] {
+    let v = v as usize;
+    match ty {
+        TexDataType::UnsignedShort565 => [
+            U5_TO_U8[(v >> 11) & 0x1f],
+            U6_TO_U8[(v >> 5) & 0x3f],
+            U5_TO_U8[v & 0x1f],
+            255,
+        ],
+        TexDataType::UnsignedShort4444 => [
+            (((v >> 12) & 0xf) * 17) as u8,
+            (((v >> 8) & 0xf) * 17) as u8,
+            (((v >> 4) & 0xf) * 17) as u8,
+            ((v & 0xf) * 17) as u8,
+        ],
+        _ => [
+            U5_TO_U8[(v >> 11) & 0x1f],
+            U5_TO_U8[(v >> 6) & 0x1f],
+            U5_TO_U8[(v >> 1) & 0x1f],
+            if (v & 1) != 0 { 255 } else { 0 },
+        ],
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 fn decode_fast_rows(
@@ -543,6 +643,15 @@ fn decode_fast_rows(
 ) -> bool {
     let skip_bytes = unpack.skip_pixels.saturating_mul(texel_bytes);
     let src_row_bytes = width.saturating_mul(texel_bytes);
+    let walk = RowWalk {
+        height,
+        depth,
+        skip_images,
+        stride,
+        image_stride,
+        skip_bytes,
+        unpack,
+    };
 
     match out {
         TexelData::U8(out_bytes) if !internal.is_u8_integer() => {
@@ -560,154 +669,87 @@ fn decode_fast_rows(
                 ) {
                     return false;
                 }
-                let row_out_bytes = width.saturating_mul(4);
-                let image_out_bytes = row_out_bytes.saturating_mul(height);
-                for image in 0..depth {
-                    let src_image = skip_images + image;
-                    let dst_image = image.saturating_mul(image_out_bytes);
-                    for row in 0..height {
-                        let src_row = if unpack.flip_y { height - 1 - row } else { row };
-                        let row_start = src_image
-                            .saturating_mul(image_stride)
-                            .saturating_add(
-                                unpack
-                                    .skip_rows
-                                    .saturating_add(src_row)
-                                    .saturating_mul(stride),
-                            )
-                            .saturating_add(skip_bytes);
-                        let dst_start = dst_image.saturating_add(row.saturating_mul(row_out_bytes));
-                        let Some(dst_row) = out_bytes.get_mut(dst_start..dst_start + row_out_bytes)
-                        else {
-                            continue;
-                        };
-                        if src == SrcFormat::Rgba {
-                            let copy = row_out_bytes.min(bytes.len().saturating_sub(row_start));
-                            if copy > 0 {
-                                dst_row[..copy]
-                                    .copy_from_slice(&bytes[row_start..row_start + copy]);
-                            }
-                            continue;
+                let row_out = width.saturating_mul(4);
+                return walk.each(out_bytes, row_out, |dst_row, row_start| {
+                    if src == SrcFormat::Rgba {
+                        let copy = row_out.min(bytes.len().saturating_sub(row_start));
+                        if copy > 0 {
+                            dst_row[..copy].copy_from_slice(&bytes[row_start..row_start + copy]);
                         }
-                        let avail = bytes.len().saturating_sub(row_start);
-                        let full = (avail / texel_bytes).min(width);
-                        let src_slice = &bytes[row_start..row_start + full * texel_bytes];
-                        let (dst_chunks, _) = dst_row[..full * 4].as_chunks_mut::<4>();
-                        match src {
-                            SrcFormat::Rgb => {
-                                let (s3, _) = src_slice.as_chunks::<3>();
-                                for (d, s) in dst_chunks.iter_mut().zip(s3) {
-                                    *d = [s[0], s[1], s[2], 255];
-                                }
-                            }
-                            SrcFormat::Red => {
-                                for (d, &r) in dst_chunks.iter_mut().zip(src_slice) {
-                                    *d = [r, 0, 0, 255];
-                                }
-                            }
-                            SrcFormat::Rg => {
-                                let (s2, _) = src_slice.as_chunks::<2>();
-                                for (d, s) in dst_chunks.iter_mut().zip(s2) {
-                                    *d = [s[0], s[1], 0, 255];
-                                }
-                            }
-                            SrcFormat::Alpha => {
-                                for (d, &a) in dst_chunks.iter_mut().zip(src_slice) {
-                                    *d = [0, 0, 0, a];
-                                }
-                            }
-                            SrcFormat::Luminance => {
-                                for (d, &l) in dst_chunks.iter_mut().zip(src_slice) {
-                                    *d = [l, l, l, 255];
-                                }
-                            }
-                            SrcFormat::LuminanceAlpha => {
-                                let (s2, _) = src_slice.as_chunks::<2>();
-                                for (d, s) in dst_chunks.iter_mut().zip(s2) {
-                                    *d = [s[0], s[0], s[0], s[1]];
-                                }
-                            }
-                            _ => unreachable!(),
-                        }
-                        if full < width {
-                            for col in full..width {
-                                let off = row_start + col * texel_bytes;
-                                let b = |i| bytes.get(off + i).copied().unwrap_or(0);
-                                let px = match src {
-                                    SrcFormat::Rgb => [b(0), b(1), b(2), 255],
-                                    SrcFormat::Red => [b(0), 0, 0, 255],
-                                    SrcFormat::Rg => [b(0), b(1), 0, 255],
-                                    SrcFormat::Alpha => [0, 0, 0, b(0)],
-                                    SrcFormat::Luminance => {
-                                        let l = b(0);
-                                        [l, l, l, 255]
-                                    }
-                                    SrcFormat::LuminanceAlpha => {
-                                        let l = b(0);
-                                        [l, l, l, b(1)]
-                                    }
-                                    _ => unreachable!(),
-                                };
-                                dst_row[col * 4..col * 4 + 4].copy_from_slice(&px);
-                            }
-                        }
+                        return true;
                     }
-                }
-                return true;
+                    let avail = bytes.len().saturating_sub(row_start);
+                    let full = (avail / texel_bytes).min(width);
+                    let src_slice = &bytes[row_start..row_start + full * texel_bytes];
+                    let (dst_chunks, _) = dst_row[..full * 4].as_chunks_mut::<4>();
+                    match src {
+                        SrcFormat::Rgb => {
+                            let (s3, _) = src_slice.as_chunks::<3>();
+                            for (d, s) in dst_chunks.iter_mut().zip(s3) {
+                                *d = [s[0], s[1], s[2], 255];
+                            }
+                        }
+                        SrcFormat::Red => {
+                            for (d, &r) in dst_chunks.iter_mut().zip(src_slice) {
+                                *d = [r, 0, 0, 255];
+                            }
+                        }
+                        SrcFormat::Rg => {
+                            let (s2, _) = src_slice.as_chunks::<2>();
+                            for (d, s) in dst_chunks.iter_mut().zip(s2) {
+                                *d = [s[0], s[1], 0, 255];
+                            }
+                        }
+                        SrcFormat::Alpha => {
+                            for (d, &a) in dst_chunks.iter_mut().zip(src_slice) {
+                                *d = [0, 0, 0, a];
+                            }
+                        }
+                        SrcFormat::Luminance => {
+                            for (d, &l) in dst_chunks.iter_mut().zip(src_slice) {
+                                *d = [l, l, l, 255];
+                            }
+                        }
+                        SrcFormat::LuminanceAlpha => {
+                            let (s2, _) = src_slice.as_chunks::<2>();
+                            for (d, s) in dst_chunks.iter_mut().zip(s2) {
+                                *d = [s[0], s[0], s[0], s[1]];
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                    for col in full..width {
+                        let off = row_start + col * texel_bytes;
+                        let b = |i| bytes.get(off + i).copied().unwrap_or(0);
+                        let px = expand_u8_px(src, [b(0), b(1), b(2)]);
+                        dst_row[col * 4..col * 4 + 4].copy_from_slice(&px);
+                    }
+                    true
+                });
             }
             if ty == TexDataType::UnsignedByte && unpack.premultiply_alpha && src == SrcFormat::Rgba
             {
-                let row_out_bytes = width.saturating_mul(4);
-                let image_out_bytes = row_out_bytes.saturating_mul(height);
-                for image in 0..depth {
-                    let src_image = skip_images + image;
-                    let dst_image = image.saturating_mul(image_out_bytes);
-                    for row in 0..height {
-                        let src_row = if unpack.flip_y { height - 1 - row } else { row };
-                        let row_start = src_image
-                            .saturating_mul(image_stride)
-                            .saturating_add(
-                                unpack
-                                    .skip_rows
-                                    .saturating_add(src_row)
-                                    .saturating_mul(stride),
-                            )
-                            .saturating_add(skip_bytes);
-                        let dst_start = dst_image.saturating_add(row.saturating_mul(row_out_bytes));
-                        let Some(dst_row) = out_bytes.get_mut(dst_start..dst_start + row_out_bytes)
-                        else {
-                            continue;
-                        };
-                        let avail = bytes.len().saturating_sub(row_start);
-                        let full = (avail / 4).min(width);
-                        let (s4, _) = bytes[row_start..row_start + full * 4].as_chunks::<4>();
-                        let (d4, _) = dst_row[..full * 4].as_chunks_mut::<4>();
-                        for (d, s) in d4.iter_mut().zip(s4) {
-                            let a = u32::from(s[3]);
-                            *d = [
-                                ((u32::from(s[0]) * a + 127) / 255) as u8,
-                                ((u32::from(s[1]) * a + 127) / 255) as u8,
-                                ((u32::from(s[2]) * a + 127) / 255) as u8,
-                                s[3],
-                            ];
-                        }
-                        for col in full..width {
-                            let off = row_start + col * 4;
-                            let r = bytes.get(off).copied().unwrap_or(0);
-                            let g = bytes.get(off + 1).copied().unwrap_or(0);
-                            let b = bytes.get(off + 2).copied().unwrap_or(0);
-                            let a = bytes.get(off + 3).copied().unwrap_or(0);
-                            let au = u32::from(a);
-                            dst_row[col * 4..col * 4 + 4].copy_from_slice(&[
-                                ((u32::from(r) * au + 127) / 255) as u8,
-                                ((u32::from(g) * au + 127) / 255) as u8,
-                                ((u32::from(b) * au + 127) / 255) as u8,
-                                a,
-                            ]);
-                        }
+                let row_out = width.saturating_mul(4);
+                return walk.each(out_bytes, row_out, |dst_row, row_start| {
+                    let avail = bytes.len().saturating_sub(row_start);
+                    let full = (avail / 4).min(width);
+                    let (s4, _) = bytes[row_start..row_start + full * 4].as_chunks::<4>();
+                    let (d4, _) = dst_row[..full * 4].as_chunks_mut::<4>();
+                    for (d, s) in d4.iter_mut().zip(s4) {
+                        *d = premul_u8([s[0], s[1], s[2], s[3]]);
                     }
-                }
-                return true;
+                    for col in full..width {
+                        let off = row_start + col * 4;
+                        let b = |i| bytes.get(off + i).copied().unwrap_or(0);
+                        dst_row[col * 4..col * 4 + 4].copy_from_slice(&premul_u8([
+                            b(0),
+                            b(1),
+                            b(2),
+                            b(3),
+                        ]));
+                    }
+                    true
+                });
             }
             if !unpack.premultiply_alpha
                 && matches!(
@@ -717,94 +759,54 @@ fn decode_fast_rows(
                         | TexDataType::UnsignedShort5551
                 )
             {
-                let row_out_bytes = width.saturating_mul(4);
-                let image_out_bytes = row_out_bytes.saturating_mul(height);
-                for image in 0..depth {
-                    let src_image = skip_images + image;
-                    let dst_image = image.saturating_mul(image_out_bytes);
-                    for row in 0..height {
-                        let src_row = if unpack.flip_y { height - 1 - row } else { row };
-                        let row_start = src_image
-                            .saturating_mul(image_stride)
-                            .saturating_add(
-                                unpack
-                                    .skip_rows
-                                    .saturating_add(src_row)
-                                    .saturating_mul(stride),
-                            )
-                            .saturating_add(skip_bytes);
-                        let dst_start = dst_image.saturating_add(row.saturating_mul(row_out_bytes));
-                        let Some(dst_row) = out_bytes.get_mut(dst_start..dst_start + row_out_bytes)
-                        else {
-                            continue;
-                        };
-                        let avail = bytes.len().saturating_sub(row_start);
-                        let full = (avail / 2).min(width);
-                        let (s2, _) = bytes[row_start..row_start + full * 2].as_chunks::<2>();
-                        let (d4, _) = dst_row[..full * 4].as_chunks_mut::<4>();
-                        match ty {
-                            TexDataType::UnsignedShort565 => {
-                                for (d, s) in d4.iter_mut().zip(s2) {
-                                    let v = u16::from_le_bytes(*s) as usize;
-                                    *d = [
-                                        U5_TO_U8[(v >> 11) & 0x1f],
-                                        U6_TO_U8[(v >> 5) & 0x3f],
-                                        U5_TO_U8[v & 0x1f],
-                                        255,
-                                    ];
-                                }
-                            }
-                            TexDataType::UnsignedShort4444 => {
-                                for (d, s) in d4.iter_mut().zip(s2) {
-                                    let v = u16::from_le_bytes(*s);
-                                    *d = [
-                                        (((v >> 12) & 0xf) * 17) as u8,
-                                        (((v >> 8) & 0xf) * 17) as u8,
-                                        (((v >> 4) & 0xf) * 17) as u8,
-                                        ((v & 0xf) * 17) as u8,
-                                    ];
-                                }
-                            }
-                            TexDataType::UnsignedShort5551 => {
-                                for (d, s) in d4.iter_mut().zip(s2) {
-                                    let v = u16::from_le_bytes(*s) as usize;
-                                    *d = [
-                                        U5_TO_U8[(v >> 11) & 0x1f],
-                                        U5_TO_U8[(v >> 6) & 0x1f],
-                                        U5_TO_U8[(v >> 1) & 0x1f],
-                                        if (v & 1) != 0 { 255 } else { 0 },
-                                    ];
-                                }
-                            }
-                            _ => unreachable!(),
-                        }
-                        for col in full..width {
-                            let v = read_u16(bytes, row_start + col * 2) as usize;
-                            let px = match ty {
-                                TexDataType::UnsignedShort565 => [
+                let row_out = width.saturating_mul(4);
+                return walk.each(out_bytes, row_out, |dst_row, row_start| {
+                    let avail = bytes.len().saturating_sub(row_start);
+                    let full = (avail / 2).min(width);
+                    let (s2, _) = bytes[row_start..row_start + full * 2].as_chunks::<2>();
+                    let (d4, _) = dst_row[..full * 4].as_chunks_mut::<4>();
+                    match ty {
+                        TexDataType::UnsignedShort565 => {
+                            for (d, s) in d4.iter_mut().zip(s2) {
+                                let v = u16::from_le_bytes(*s) as usize;
+                                *d = [
                                     U5_TO_U8[(v >> 11) & 0x1f],
                                     U6_TO_U8[(v >> 5) & 0x3f],
                                     U5_TO_U8[v & 0x1f],
                                     255,
-                                ],
-                                TexDataType::UnsignedShort4444 => [
+                                ];
+                            }
+                        }
+                        TexDataType::UnsignedShort4444 => {
+                            for (d, s) in d4.iter_mut().zip(s2) {
+                                let v = u16::from_le_bytes(*s);
+                                *d = [
                                     (((v >> 12) & 0xf) * 17) as u8,
                                     (((v >> 8) & 0xf) * 17) as u8,
                                     (((v >> 4) & 0xf) * 17) as u8,
                                     ((v & 0xf) * 17) as u8,
-                                ],
-                                _ => [
+                                ];
+                            }
+                        }
+                        TexDataType::UnsignedShort5551 => {
+                            for (d, s) in d4.iter_mut().zip(s2) {
+                                let v = u16::from_le_bytes(*s) as usize;
+                                *d = [
                                     U5_TO_U8[(v >> 11) & 0x1f],
                                     U5_TO_U8[(v >> 6) & 0x1f],
                                     U5_TO_U8[(v >> 1) & 0x1f],
                                     if (v & 1) != 0 { 255 } else { 0 },
-                                ],
-                            };
-                            dst_row[col * 4..col * 4 + 4].copy_from_slice(&px);
+                                ];
+                            }
                         }
+                        _ => unreachable!(),
                     }
-                }
-                return true;
+                    for col in full..width {
+                        let v = read_u16(bytes, row_start + col * 2);
+                        dst_row[col * 4..col * 4 + 4].copy_from_slice(&unpack_u16_rgba8(ty, v));
+                    }
+                    true
+                });
             }
             false
         }
@@ -819,96 +821,78 @@ fn decode_fast_rows(
             let out_f16 = Rc::make_mut(out_f16);
             const HALF_ONE: u16 = 0x3c00;
             let row_out = width.saturating_mul(4);
-            let image_out = row_out.saturating_mul(height);
-            for image in 0..depth {
-                let src_image = skip_images + image;
-                let dst_image = image.saturating_mul(image_out);
-                for row in 0..height {
-                    let src_row = if unpack.flip_y { height - 1 - row } else { row };
-                    let row_start = src_image
-                        .saturating_mul(image_stride)
-                        .saturating_add(
-                            unpack
-                                .skip_rows
-                                .saturating_add(src_row)
-                                .saturating_mul(stride),
-                        )
-                        .saturating_add(skip_bytes);
-                    let dst_start = dst_image.saturating_add(row.saturating_mul(row_out));
-                    let Some(dst_row) = out_f16.get_mut(dst_start..dst_start + row_out) else {
-                        continue;
-                    };
-                    let avail = bytes.len().saturating_sub(row_start);
-                    let full = (avail / texel_bytes).min(width);
-                    let src_slice = &bytes[row_start..row_start + full * texel_bytes];
-                    let (d4, _) = dst_row[..full * 4].as_chunks_mut::<4>();
-                    match src {
-                        SrcFormat::Red => {
-                            let (s2, _) = src_slice.as_chunks::<2>();
-                            for (d, s) in d4.iter_mut().zip(s2) {
-                                *d = [u16::from_le_bytes(*s), 0, 0, HALF_ONE];
-                            }
+            walk.each(out_f16, row_out, |dst_row, row_start| {
+                let avail = bytes.len().saturating_sub(row_start);
+                let full = (avail / texel_bytes).min(width);
+                let src_slice = &bytes[row_start..row_start + full * texel_bytes];
+                let (d4, _) = dst_row[..full * 4].as_chunks_mut::<4>();
+                match src {
+                    SrcFormat::Red => {
+                        let (s2, _) = src_slice.as_chunks::<2>();
+                        for (d, s) in d4.iter_mut().zip(s2) {
+                            *d = [u16::from_le_bytes(*s), 0, 0, HALF_ONE];
                         }
-                        SrcFormat::Rg => {
-                            let (s4, _) = src_slice.as_chunks::<4>();
-                            for (d, s) in d4.iter_mut().zip(s4) {
-                                *d = [
-                                    u16::from_le_bytes([s[0], s[1]]),
-                                    u16::from_le_bytes([s[2], s[3]]),
-                                    0,
-                                    HALF_ONE,
-                                ];
-                            }
-                        }
-                        SrcFormat::Rgb => {
-                            let (s6, _) = src_slice.as_chunks::<6>();
-                            for (d, s) in d4.iter_mut().zip(s6) {
-                                *d = [
-                                    u16::from_le_bytes([s[0], s[1]]),
-                                    u16::from_le_bytes([s[2], s[3]]),
-                                    u16::from_le_bytes([s[4], s[5]]),
-                                    HALF_ONE,
-                                ];
-                            }
-                        }
-                        SrcFormat::Rgba => {
-                            let (s8, _) = src_slice.as_chunks::<8>();
-                            for (d, s) in d4.iter_mut().zip(s8) {
-                                *d = [
-                                    u16::from_le_bytes([s[0], s[1]]),
-                                    u16::from_le_bytes([s[2], s[3]]),
-                                    u16::from_le_bytes([s[4], s[5]]),
-                                    u16::from_le_bytes([s[6], s[7]]),
-                                ];
-                            }
-                        }
-                        _ => unreachable!(),
                     }
-                    for col in full..width {
-                        let off = row_start + col * texel_bytes;
-                        let px = match src {
-                            SrcFormat::Red => [read_u16(bytes, off), 0, 0, HALF_ONE],
-                            SrcFormat::Rg => {
-                                [read_u16(bytes, off), read_u16(bytes, off + 2), 0, HALF_ONE]
-                            }
-                            SrcFormat::Rgb => [
-                                read_u16(bytes, off),
-                                read_u16(bytes, off + 2),
-                                read_u16(bytes, off + 4),
+                    SrcFormat::Rg => {
+                        let (s4, _) = src_slice.as_chunks::<4>();
+                        for (d, s) in d4.iter_mut().zip(s4) {
+                            *d = [
+                                u16::from_le_bytes([s[0], s[1]]),
+                                u16::from_le_bytes([s[2], s[3]]),
+                                0,
                                 HALF_ONE,
-                            ],
-                            SrcFormat::Rgba => [
-                                read_u16(bytes, off),
-                                read_u16(bytes, off + 2),
-                                read_u16(bytes, off + 4),
-                                read_u16(bytes, off + 6),
-                            ],
-                            _ => unreachable!(),
-                        };
-                        dst_row[col * 4..col * 4 + 4].copy_from_slice(&px);
+                            ];
+                        }
                     }
+                    SrcFormat::Rgb => {
+                        let (s6, _) = src_slice.as_chunks::<6>();
+                        for (d, s) in d4.iter_mut().zip(s6) {
+                            *d = [
+                                u16::from_le_bytes([s[0], s[1]]),
+                                u16::from_le_bytes([s[2], s[3]]),
+                                u16::from_le_bytes([s[4], s[5]]),
+                                HALF_ONE,
+                            ];
+                        }
+                    }
+                    SrcFormat::Rgba => {
+                        let (s8, _) = src_slice.as_chunks::<8>();
+                        for (d, s) in d4.iter_mut().zip(s8) {
+                            *d = [
+                                u16::from_le_bytes([s[0], s[1]]),
+                                u16::from_le_bytes([s[2], s[3]]),
+                                u16::from_le_bytes([s[4], s[5]]),
+                                u16::from_le_bytes([s[6], s[7]]),
+                            ];
+                        }
+                    }
+                    _ => unreachable!(),
                 }
-            }
+                for col in full..width {
+                    let off = row_start + col * texel_bytes;
+                    let px = match src {
+                        SrcFormat::Red => [read_u16(bytes, off), 0, 0, HALF_ONE],
+                        SrcFormat::Rg => {
+                            [read_u16(bytes, off), read_u16(bytes, off + 2), 0, HALF_ONE]
+                        }
+                        SrcFormat::Rgb => [
+                            read_u16(bytes, off),
+                            read_u16(bytes, off + 2),
+                            read_u16(bytes, off + 4),
+                            HALF_ONE,
+                        ],
+                        SrcFormat::Rgba => [
+                            read_u16(bytes, off),
+                            read_u16(bytes, off + 2),
+                            read_u16(bytes, off + 4),
+                            read_u16(bytes, off + 6),
+                        ],
+                        _ => unreachable!(),
+                    };
+                    dst_row[col * 4..col * 4 + 4].copy_from_slice(&px);
+                }
+                true
+            });
             true
         }
         TexelData::F32(out_f32)
@@ -921,75 +905,56 @@ fn decode_fast_rows(
         {
             let out_f32 = std::rc::Rc::make_mut(out_f32);
             let row_out = width.saturating_mul(4);
-            let image_out = row_out.saturating_mul(height);
-            for image in 0..depth {
-                let src_image = skip_images + image;
-                let dst_image = image.saturating_mul(image_out);
-                for row in 0..height {
-                    let src_row = if unpack.flip_y { height - 1 - row } else { row };
-                    let row_start = src_image
-                        .saturating_mul(image_stride)
-                        .saturating_add(
-                            unpack
-                                .skip_rows
-                                .saturating_add(src_row)
-                                .saturating_mul(stride),
-                        )
-                        .saturating_add(skip_bytes);
-                    let dst_start = dst_image.saturating_add(row.saturating_mul(row_out));
-                    let Some(dst_row) = out_f32.get_mut(dst_start..dst_start + row_out) else {
-                        continue;
-                    };
-                    if row_start + src_row_bytes > bytes.len() {
-                        return false;
-                    }
-                    let src_slice = &bytes[row_start..row_start + src_row_bytes];
-                    let (d4, _) = dst_row.as_chunks_mut::<4>();
-                    match src {
-                        SrcFormat::Red => {
-                            let (s4, _) = src_slice.as_chunks::<4>();
-                            for (d, s) in d4.iter_mut().zip(s4) {
-                                *d = [f32::from_le_bytes(*s), 0.0, 0.0, 1.0];
-                            }
-                        }
-                        SrcFormat::Rg => {
-                            let (s8, _) = src_slice.as_chunks::<8>();
-                            for (d, s) in d4.iter_mut().zip(s8) {
-                                *d = [
-                                    f32::from_le_bytes([s[0], s[1], s[2], s[3]]),
-                                    f32::from_le_bytes([s[4], s[5], s[6], s[7]]),
-                                    0.0,
-                                    1.0,
-                                ];
-                            }
-                        }
-                        SrcFormat::Rgb => {
-                            let (s12, _) = src_slice.as_chunks::<12>();
-                            for (d, s) in d4.iter_mut().zip(s12) {
-                                *d = [
-                                    f32::from_le_bytes([s[0], s[1], s[2], s[3]]),
-                                    f32::from_le_bytes([s[4], s[5], s[6], s[7]]),
-                                    f32::from_le_bytes([s[8], s[9], s[10], s[11]]),
-                                    1.0,
-                                ];
-                            }
-                        }
-                        SrcFormat::Rgba => {
-                            let (s16, _) = src_slice.as_chunks::<16>();
-                            for (d, s) in d4.iter_mut().zip(s16) {
-                                *d = [
-                                    f32::from_le_bytes([s[0], s[1], s[2], s[3]]),
-                                    f32::from_le_bytes([s[4], s[5], s[6], s[7]]),
-                                    f32::from_le_bytes([s[8], s[9], s[10], s[11]]),
-                                    f32::from_le_bytes([s[12], s[13], s[14], s[15]]),
-                                ];
-                            }
-                        }
-                        _ => unreachable!(),
-                    }
+            return walk.each(out_f32, row_out, |dst_row, row_start| {
+                if row_start + src_row_bytes > bytes.len() {
+                    return false;
                 }
-            }
-            true
+                let src_slice = &bytes[row_start..row_start + src_row_bytes];
+                let (d4, _) = dst_row.as_chunks_mut::<4>();
+                match src {
+                    SrcFormat::Red => {
+                        let (s4, _) = src_slice.as_chunks::<4>();
+                        for (d, s) in d4.iter_mut().zip(s4) {
+                            *d = [f32::from_le_bytes(*s), 0.0, 0.0, 1.0];
+                        }
+                    }
+                    SrcFormat::Rg => {
+                        let (s8, _) = src_slice.as_chunks::<8>();
+                        for (d, s) in d4.iter_mut().zip(s8) {
+                            *d = [
+                                f32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+                                f32::from_le_bytes([s[4], s[5], s[6], s[7]]),
+                                0.0,
+                                1.0,
+                            ];
+                        }
+                    }
+                    SrcFormat::Rgb => {
+                        let (s12, _) = src_slice.as_chunks::<12>();
+                        for (d, s) in d4.iter_mut().zip(s12) {
+                            *d = [
+                                f32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+                                f32::from_le_bytes([s[4], s[5], s[6], s[7]]),
+                                f32::from_le_bytes([s[8], s[9], s[10], s[11]]),
+                                1.0,
+                            ];
+                        }
+                    }
+                    SrcFormat::Rgba => {
+                        let (s16, _) = src_slice.as_chunks::<16>();
+                        for (d, s) in d4.iter_mut().zip(s16) {
+                            *d = [
+                                f32::from_le_bytes([s[0], s[1], s[2], s[3]]),
+                                f32::from_le_bytes([s[4], s[5], s[6], s[7]]),
+                                f32::from_le_bytes([s[8], s[9], s[10], s[11]]),
+                                f32::from_le_bytes([s[12], s[13], s[14], s[15]]),
+                            ];
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                true
+            });
         }
         _ => false,
     }
