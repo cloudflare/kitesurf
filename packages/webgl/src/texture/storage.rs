@@ -86,7 +86,7 @@ impl Texture {
         let count = out.len().min(values.len());
         out[..count].copy_from_slice(&values[..count]);
         let data = if format.is_u8_integer() {
-            TexelData::U8(pack_lanes_to_u8(&out, format.is_signed_integer()))
+            TexelData::U8(Rc::new(pack_lanes_to_u8(&out, format.is_signed_integer())))
         } else {
             TexelData::F32(Rc::new(out))
         };
@@ -133,7 +133,7 @@ impl Texture {
                 let src = (h - 1 - row) * w * 4;
                 bytes.extend(pack_lanes_to_u8(&values[src..src + w * 4], signed));
             }
-            TexelData::U8(bytes)
+            TexelData::U8(Rc::new(bytes))
         } else {
             let mut flipped = Vec::with_capacity(count);
             for row in 0..h {
@@ -187,7 +187,7 @@ impl Texture {
                 let src = (h - 1 - row) * w * 4;
                 bytes.extend(pack_lanes_to_u8(&values[src..src + w * 4], signed));
             }
-            TexelData::U8(bytes)
+            TexelData::U8(Rc::new(bytes))
         } else {
             let mut flipped = Vec::with_capacity(count);
             for row in 0..h {
@@ -761,7 +761,13 @@ impl Texture {
         self.immutable_levels = None;
         let prev_gl = self.level_gl_format(0, 0).unwrap_or((0, 0));
         if let Some(face) = self.faces.first_mut() {
-            let mut level = MipLevel::new(width, height, 1, TexFormat::Rgba8, TexelData::U8(data));
+            let mut level = MipLevel::new(
+                width,
+                height,
+                1,
+                TexFormat::Rgba8,
+                TexelData::U8(Rc::new(data)),
+            );
             level.gl_internal_format = prev_gl.0;
             level.gl_type = prev_gl.1;
             *face = vec![level];
@@ -1235,7 +1241,7 @@ impl Texture {
                             if dst.len() == count {
                                 if row_bytes != 0 {
                                     let src = &rgba[..count];
-                                    for (dst_row, src_row) in dst
+                                    for (dst_row, src_row) in Rc::make_mut(dst)
                                         .chunks_exact_mut(row_bytes)
                                         .zip(src.chunks_exact(row_bytes).rev())
                                     {
@@ -1763,6 +1769,62 @@ impl Texture {
         true
     }
 
+    /// Installs a top-down RGBA8 plane as `U8` storage, sharing `buf` with the FBO plane in
+    /// O(1) with no copy or allocation. Returns false when the level cannot hold it.
+    #[inline(never)]
+    pub(crate) fn install_rgba8_topdown_shared(
+        &mut self,
+        face: usize,
+        level: usize,
+        width: u32,
+        height: u32,
+        buf: Rc<Vec<u8>>,
+    ) -> bool {
+        let count = (width as usize)
+            .saturating_mul(height as usize)
+            .saturating_mul(4);
+        if width > MAX_TEXTURE_DIM
+            || height > MAX_TEXTURE_DIM
+            || level >= MAX_MIP_LEVELS
+            || face >= self.expected_faces()
+            || buf.len() != count
+        {
+            return false;
+        }
+        self.is_float = false;
+        self.ensure_faces();
+        let prev_gl = self.level_gl_format(face, level).unwrap_or((0, 0));
+        let prev_format = self
+            .level_format(face, level)
+            .filter(|format| *format == TexFormat::Rgba8 || format.is_srgb())
+            .unwrap_or(TexFormat::Rgba8);
+        let Some(levels) = self.faces.get_mut(face) else {
+            return false;
+        };
+        if let Some(l) = levels.get_mut(level) {
+            if l.width == width
+                && l.height == height
+                && l.depth.max(1) == 1
+                && (l.format == TexFormat::Rgba8 || l.format.is_srgb())
+            {
+                l.data = TexelData::U8(buf);
+                l.set_y_flipped(true);
+                return true;
+            }
+        }
+        ensure_levels(levels, level);
+        let mut stored = MipLevel::new(width, height, 1, prev_format, TexelData::U8(buf));
+        stored.gl_internal_format = prev_gl.0;
+        stored.gl_type = prev_gl.1;
+        stored.set_y_flipped(true);
+        if level < levels.len() {
+            levels[level] = stored;
+        } else {
+            levels.push(stored);
+        }
+        true
+    }
+
     /// Shared top-down `F32` payload of a level whose dimensions and format match an FBO plane.
     pub(crate) fn shared_topdown_f32(
         &self,
@@ -1830,6 +1892,27 @@ impl Texture {
         true
     }
 
+    /// Drops a level's shared `U8` payload when it is the same allocation as `plane`.
+    /// The caller marks the owning FBO dirty so the next texture read re-syncs it.
+    pub(crate) fn detach_shared_u8_level(
+        &mut self,
+        face: usize,
+        level: usize,
+        plane: &Rc<Vec<u8>>,
+    ) -> bool {
+        let Some(l) = self.faces.get_mut(face).and_then(|l| l.get_mut(level)) else {
+            return false;
+        };
+        let TexelData::U8(tex_rc) = &mut l.data else {
+            return false;
+        };
+        if !Rc::ptr_eq(tex_rc, plane) {
+            return false;
+        }
+        *tex_rc = Rc::new(Vec::new());
+        true
+    }
+
     /// Replaces a full RGBA8 level 0, reusing the existing `Vec<u8>` when the only level already
     /// matches `(width, height, internal)`, so repeated full uploads allocate no storage.
     pub(crate) fn upload_2d_rgba8_reuse(
@@ -1857,6 +1940,7 @@ impl Texture {
                     && l.format == internal
                 {
                     if let TexelData::U8(dst) = &mut l.data {
+                        let dst = Rc::make_mut(dst);
                         if dst.len() == count {
                             dst.copy_from_slice(&src[..count]);
                             reused = true;
@@ -1872,7 +1956,8 @@ impl Texture {
                 data.extend_from_slice(&src[..src.len().min(count)]);
                 data.resize(count, 0);
                 face.clear();
-                let mut level = MipLevel::new(width, height, 1, internal, TexelData::U8(data));
+                let mut level =
+                    MipLevel::new(width, height, 1, internal, TexelData::U8(Rc::new(data)));
                 level.gl_internal_format = prev_gl.0;
                 level.gl_type = prev_gl.1;
                 face.push(level);
@@ -1976,6 +2061,7 @@ impl Texture {
             dest.ensure_gl_orientation();
             dest.ensure_writable();
             if let TexelData::U8(dst_bytes) = &mut dest.data {
+                let dst_bytes = Rc::make_mut(dst_bytes);
                 let row_bytes = (w as usize).saturating_mul(4);
                 let dst_stride = (dst_w as usize).saturating_mul(4);
                 let skip_x = unpack.skip_pixels.saturating_mul(4);
@@ -2315,7 +2401,7 @@ impl Texture {
         }
         // An FBO writeback into an sRGB level keeps its tag, or sampling skips the decode.
         let format = self.srgb_level_tag(0, level).unwrap_or(TexFormat::Rgba8);
-        self.store_layer(level, layer, w, h, format, TexelData::U8(flipped));
+        self.store_layer(level, layer, w, h, format, TexelData::U8(Rc::new(flipped)));
     }
 
     /// The sRGB format an existing level carries, which an RGBA8 writeback must preserve.
@@ -2588,7 +2674,7 @@ impl Texture {
             let texel = read_texel_fmt(&plane, format, i);
             write_texel_fmt(&mut slot.data, dst_format, base + i, texel);
         }
-        let data = core::mem::replace(&mut slot.data, TexelData::U8(Vec::new()));
+        let data = core::mem::replace(&mut slot.data, TexelData::U8(Rc::new(Vec::new())));
         slot.data = pack_decoded(data, format, w, h, depth);
     }
 

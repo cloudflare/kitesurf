@@ -282,11 +282,46 @@ pub(super) fn plane_len(w: u32, h: u32, channels: usize) -> usize {
         .saturating_mul(channels)
 }
 
+/// Shared RGBA8 byte payload. Cloning shares the allocation, and mutable access copies on
+/// write while another owner (an FBO texture attachment) still holds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rgba8Shared(Rc<Vec<u8>>);
+
+impl Rgba8Shared {
+    fn from_vec(bytes: Vec<u8>) -> Self {
+        Self(Rc::new(bytes))
+    }
+
+    /// Mutable bytes, copying the shared buffer only when another owner exists.
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        Rc::make_mut(&mut self.0).as_mut_slice()
+    }
+
+    /// Shared byte allocation, for zero-copy FBO/texture handoff.
+    pub fn shared_rc(&self) -> &Rc<Vec<u8>> {
+        &self.0
+    }
+}
+
+impl core::ops::Deref for Rgba8Shared {
+    type Target = Vec<u8>;
+
+    fn deref(&self) -> &Vec<u8> {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for Rgba8Shared {
+    fn deref_mut(&mut self) -> &mut Vec<u8> {
+        Rc::make_mut(&mut self.0)
+    }
+}
+
 /// RGBA8 bytes of one color plane, either linear or sRGB-encoded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rgba8Bytes {
     /// Packed RGBA bytes, four per texel, in target row order.
-    pub bytes: Vec<u8>,
+    pub bytes: Rgba8Shared,
     /// True when `bytes` hold sRGB-encoded RGB; alpha stays linear in both encodings.
     pub srgb: bool,
 }
@@ -295,7 +330,7 @@ impl Rgba8Bytes {
     /// Allocates a zeroed plane with the requested encoding.
     pub fn new(width: u32, height: u32, srgb: bool) -> Self {
         Self {
-            bytes: vec![0; plane_len(width, height, 4)],
+            bytes: Rgba8Shared::from_vec(vec![0; plane_len(width, height, 4)]),
             srgb,
         }
     }
@@ -305,10 +340,21 @@ impl Rgba8Bytes {
         &self.bytes
     }
 
+    /// Mutable bytes, copying the shared buffer only when another owner exists.
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        self.bytes.as_mut_slice()
+    }
+
+    /// Shared byte allocation, for zero-copy FBO/texture handoff.
+    pub fn shared_rc(&self) -> &Rc<Vec<u8>> {
+        self.bytes.shared_rc()
+    }
+
     /// Reallocates to `width` x `height`, keeping the encoding and zeroing the contents.
     pub fn reset(&mut self, width: u32, height: u32) {
-        self.bytes.clear();
-        self.bytes.resize(plane_len(width, height, 4), 0);
+        let bytes = Rc::make_mut(&mut self.bytes.0);
+        bytes.clear();
+        bytes.resize(plane_len(width, height, 4), 0);
     }
 
     /// Encodes one normalized linear RGB channel to its sRGB byte with the table encoder.
@@ -400,6 +446,7 @@ impl ColorPlane {
     }
 
     /// Shared float plane allocation, for zero-copy FBO/texture handoff.
+    #[allow(dead_code)]
     pub(crate) fn shared_f32(&self) -> Option<&Rc<Vec<f32>>> {
         match self {
             Self::Rgba32F(v) => Some(v),

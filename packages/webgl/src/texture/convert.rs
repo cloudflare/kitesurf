@@ -336,7 +336,7 @@ pub(super) fn zeroed_u8_integer(
             px[3] = 1;
         }
     }
-    TexelData::U8(data)
+    TexelData::U8(Rc::new(data))
 }
 
 /// Zeroed payload in the compact variant `format` packs into, matching `pack_decoded`.
@@ -365,7 +365,7 @@ pub(super) fn zeroed_for_format(
         return TexelData::F16(vec![0u16; texels * 4]);
     }
     if format == TexFormat::Rgba32F {
-        return TexelData::U8(vec![0; texels * 4]);
+        return TexelData::U8(Rc::new(vec![0; texels * 4]));
     }
     if format.is_u8_integer() {
         return zeroed_u8_integer(width, height, depth, format);
@@ -417,7 +417,7 @@ pub(super) fn zeroed_for_format(
             px[3] = 255;
         }
     }
-    TexelData::U8(data)
+    TexelData::U8(Rc::new(data))
 }
 
 /// Forces the alpha channel of expanded texel storage to one.
@@ -425,6 +425,7 @@ pub(super) fn set_opaque_alpha(data: &mut TexelData, is_integer: bool) {
     let one = if is_integer { f32::from_bits(1) } else { 1.0 };
     match data {
         TexelData::U8(bytes) => {
+            let bytes = Rc::make_mut(bytes);
             let alpha = if is_integer { 1 } else { 255 };
             for px in bytes.chunks_exact_mut(4) {
                 px[3] = alpha;
@@ -616,7 +617,7 @@ pub(super) fn zeroed_texels_depth(
     if is_float {
         TexelData::F32(Rc::new(vec![0.0; count]))
     } else {
-        TexelData::U8(vec![0; count])
+        TexelData::U8(Rc::new(vec![0; count]))
     }
 }
 
@@ -793,7 +794,7 @@ pub(super) fn write_texel_fmt(
     if format.is_u8_integer() {
         if let TexelData::U8(d) = data {
             let base = index * 4;
-            if let Some(s) = d.get_mut(base..base + 4) {
+            if let Some(s) = Rc::make_mut(d).get_mut(base..base + 4) {
                 let signed = format.is_signed_integer();
                 for (slot, v) in s.iter_mut().zip(rgba) {
                     *slot = lane_to_u8_int(v, signed);

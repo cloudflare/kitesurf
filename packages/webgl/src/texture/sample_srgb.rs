@@ -21,7 +21,7 @@ pub(super) fn srgb_u8_level<'a>(
     level: &'a MipLevel,
     state: &SamplerState,
 ) -> Option<SrgbLevel<'a>> {
-    if !level.is_srgb() {
+    if !level.is_srgb() || level.y_flipped() {
         return None;
     }
     let (w, h) = (level.width, level.height);

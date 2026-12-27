@@ -1456,7 +1456,7 @@ mod tests {
             })
             .collect();
         for format in [TexFormat::Rgba8Ui, TexFormat::Rgba8I] {
-            let level = MipLevel::new(3, 2, 1, format, TexelData::U8(u8_bytes.clone()));
+            let level = MipLevel::new(3, 2, 1, format, TexelData::U8(Rc::new(u8_bytes.clone())));
             for active in [[true; 4], [true, false, true, false]] {
                 check_zero_lod_batch(level.clone(), xs, ys, active, "u8 int");
             }

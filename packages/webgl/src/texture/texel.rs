@@ -444,7 +444,7 @@ pub(super) fn direct_upload(
         return None;
     }
     Some(match texel_bytes {
-        4 => TexelData::U8(bytes.to_vec()),
+        4 => TexelData::U8(Rc::new(bytes.to_vec())),
         8 => TexelData::F16(
             bytes
                 .chunks_exact(2)
@@ -546,6 +546,7 @@ fn decode_fast_rows(
 
     match out {
         TexelData::U8(out_bytes) if !internal.is_u8_integer() => {
+            let out_bytes = Rc::make_mut(out_bytes);
             if ty == TexDataType::UnsignedByte && !unpack.premultiply_alpha {
                 if !matches!(
                     src,
@@ -1065,7 +1066,7 @@ pub(super) fn decode_src_texels(
         .saturating_mul(height as usize)
         .saturating_mul(depth as usize);
     if internal == TexFormat::Rgba32F && bytes.is_none() {
-        return Ok(TexelData::U8(vec![0; texels.saturating_mul(4)]));
+        return Ok(TexelData::U8(Rc::new(vec![0; texels.saturating_mul(4)])));
     }
     let mut out = if internal == TexFormat::R32F {
         TexelData::R32F(vec![0.0; texels])
@@ -1091,6 +1092,7 @@ pub(super) fn decode_src_texels(
         }
         if internal.is_u8_integer() {
             if let TexelData::U8(d) = &mut out {
+                let d = Rc::make_mut(d);
                 let signed = internal.is_signed_integer();
                 let px = [
                     super::convert::lane_to_u8_int(rgba[0], signed),
@@ -1108,6 +1110,7 @@ pub(super) fn decode_src_texels(
         }
         match &mut out {
             TexelData::U8(d) => {
+                let d = Rc::make_mut(d);
                 let px = [
                     to_u8(rgba[0]),
                     to_u8(rgba[1]),
@@ -1718,7 +1721,7 @@ pub(super) fn write_texel(data: &mut TexelData, index: usize, rgba: [f32; 4]) {
     let base = index * 4;
     match data {
         TexelData::U8(d) => {
-            if let Some(s) = d.get_mut(base..base + 4) {
+            if let Some(s) = Rc::make_mut(d).get_mut(base..base + 4) {
                 for (slot, v) in s.iter_mut().zip(rgba) {
                     *slot = to_u8(v);
                 }

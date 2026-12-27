@@ -46,6 +46,7 @@ pub(super) fn blit(
             if src_needed.is_some_and(|n| n <= src_bytes.len())
                 && dst_needed.is_some_and(|n| n <= dst_bytes.len())
             {
+                let dst_bytes = Rc::make_mut(dst_bytes);
                 for row in 0..h as usize {
                     let src_start = row * sw * 4;
                     let dst_start = ((y0 as usize + row) * dw + x0 as usize) * 4;
@@ -341,6 +342,7 @@ pub(super) fn downsample(src: &MipLevel, dw: u32, dh: u32, format: TexFormat) ->
             if bytes.len() >= src_len {
                 let mut out = zeroed_mip_target(dw, dh, 1, format, &src.data);
                 if let TexelData::U8(dst) = &mut out {
+                    let dst = Rc::make_mut(dst);
                     box_filter_rgba8_plane(bytes, sw, dh as usize, dst);
                     return pack_decoded(out, format, dw, dh, 1);
                 }
@@ -351,6 +353,7 @@ pub(super) fn downsample(src: &MipLevel, dw: u32, dh: u32, format: TexFormat) ->
     if format.is_srgb() {
         if let TexelData::U8(bytes) = &src.data {
             if let TexelData::U8(dst) = &mut out {
+                let dst = Rc::make_mut(dst);
                 let src_count = sw.saturating_mul(sh);
                 let dst_count = (dw as usize).saturating_mul(dh as usize);
                 let (src_chunks, _) = bytes.as_chunks::<4>();
@@ -407,6 +410,7 @@ pub(super) fn downsample_layers(src: &MipLevel, dw: u32, dh: u32, format: TexFor
                 let dst_plane = dst_layer.saturating_mul(4);
                 let mut out = zeroed_mip_target(dw, dh, depth as u32, format, &src.data);
                 if let TexelData::U8(dst) = &mut out {
+                    let dst = Rc::make_mut(dst);
                     for (z, plane) in dst.chunks_exact_mut(dst_plane).enumerate() {
                         let start = z * src_plane;
                         box_filter_rgba8_plane(
@@ -425,6 +429,7 @@ pub(super) fn downsample_layers(src: &MipLevel, dw: u32, dh: u32, format: TexFor
     if format.is_srgb() {
         if let TexelData::U8(bytes) = &src.data {
             if let TexelData::U8(dst) = &mut out {
+                let dst = Rc::make_mut(dst);
                 let src_needed = src_layer.saturating_mul(depth);
                 let dst_needed = dst_layer.saturating_mul(depth);
                 let (src_chunks, _) = bytes.as_chunks::<4>();
@@ -497,6 +502,7 @@ pub(super) fn downsample_3d(
     if format.is_srgb() {
         if let TexelData::U8(bytes) = &src.data {
             if let TexelData::U8(dst) = &mut out {
+                let dst = Rc::make_mut(dst);
                 let src_needed = src_layer.saturating_mul(sd);
                 let dst_needed = dst_layer.saturating_mul(dd as usize);
                 let (src_chunks, _) = bytes.as_chunks::<4>();
@@ -897,7 +903,7 @@ mod tests {
             height: h,
             depth: 1,
             format,
-            data: TexelData::U8(bytes),
+            data: TexelData::U8(Rc::new(bytes)),
             y_flipped: false,
             gl_internal_format: 0,
             gl_type: 0,
@@ -970,7 +976,7 @@ mod tests {
         let TexelData::U8(bytes) = got else {
             panic!("expected U8 sRGB mip");
         };
-        assert_eq!(bytes, vec![137, 0, 0, 255]);
+        assert_eq!(bytes.as_slice(), &[137, 0, 0, 255]);
         assert_ne!(bytes[0], 64, "raw sRGB-byte averaging would give 64");
         // Alpha stays linear: averaging 1.0 and three 0.0 alphas gives byte 64.
         let alpha = u8_level(
@@ -983,7 +989,7 @@ mod tests {
         let TexelData::U8(bytes) = got else {
             panic!("expected U8 sRGB mip");
         };
-        assert_eq!(bytes, vec![137, 0, 0, 64]);
+        assert_eq!(bytes.as_slice(), &[137, 0, 0, 64]);
     }
 
     #[test]

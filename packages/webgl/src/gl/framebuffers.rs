@@ -3180,8 +3180,8 @@ impl GlContext {
         self.mark_fbo_dirty_mask(id, mask);
     }
 
-    /// True when a plane in `color_mask` shares its float payload with its attached texture.
-    pub(super) fn fbo_has_shared_f32_attachment(&self, id: u32, color_mask: u8) -> bool {
+    /// True when a plane in `color_mask` shares its payload with its attached texture.
+    pub(super) fn fbo_has_shared_color_attachment(&self, id: u32, color_mask: u8) -> bool {
         let Some(fbo) = self.framebuffers.get(&id) else {
             return false;
         };
@@ -3201,13 +3201,7 @@ impl GlContext {
             if layer > 0 {
                 continue;
             }
-            let Some(plane_rc) = fbo
-                .target
-                .colors
-                .get(index)
-                .and_then(Option::as_ref)
-                .and_then(ColorPlane::shared_f32)
-            else {
+            let Some(plane) = fbo.target.colors.get(index).and_then(Option::as_ref) else {
                 continue;
             };
             let Some(tex) = self.textures.get(&tex_id) else {
@@ -3217,10 +3211,13 @@ impl GlContext {
                 continue;
             }
             let level = level.max(0) as usize;
-            if tex
-                .shared_topdown_f32(face, level, fbo.target.width, fbo.target.height)
-                .is_some_and(|shared| Rc::ptr_eq(shared, plane_rc))
-            {
+            let shared = match plane {
+                ColorPlane::Rgba32F(plane_rc) => tex
+                    .shared_topdown_f32(face, level, fbo.target.width, fbo.target.height)
+                    .is_some_and(|shared| Rc::ptr_eq(shared, plane_rc)),
+                ColorPlane::Rgba8(px) => Rc::strong_count(px.shared_rc()) > 1,
+            };
+            if shared {
                 return true;
             }
         }
@@ -3247,7 +3244,7 @@ impl GlContext {
             if color_mask & (1u8 << index) == 0 {
                 continue;
             }
-            let Some((tex_id, face, level, plane_rc)) =
+            let Some((tex_id, face, level, plane)) =
                 self.framebuffers.get(&fbo_id).and_then(|fbo| {
                     let Some(Attachment::Texture {
                         id: tex_id,
@@ -3261,13 +3258,13 @@ impl GlContext {
                     if layer > 0 {
                         return None;
                     }
-                    let plane_rc = fbo
+                    let plane = fbo
                         .target
                         .colors
                         .get(index)
                         .and_then(Option::as_ref)?
-                        .shared_f32()?;
-                    Some((tex_id, face, level.max(0) as usize, plane_rc))
+                        .clone();
+                    Some((tex_id, face, level.max(0) as usize, plane))
                 })
             else {
                 continue;
@@ -3285,7 +3282,15 @@ impl GlContext {
                 continue;
             }
             let old_bytes = texture.byte_size();
-            if texture.detach_shared_f32_level(face, level, plane_rc) {
+            let detached = match &plane {
+                ColorPlane::Rgba32F(plane_rc) => {
+                    texture.detach_shared_f32_level(face, level, plane_rc)
+                }
+                ColorPlane::Rgba8(px) => {
+                    texture.detach_shared_u8_level(face, level, px.shared_rc())
+                }
+            };
+            if detached {
                 let new_bytes = texture.byte_size();
                 replace_counter_bytes(&mut self.memory_bytes, old_bytes, new_bytes);
                 released = true;
@@ -3492,7 +3497,30 @@ impl GlContext {
                         .unwrap_or(0)
                 };
                 let reused_bytes;
-                let pixels: &[u8] = if attachment_rgba8_needs_adjust(gl_ifmt) {
+                let needs_adjust = attachment_rgba8_needs_adjust(gl_ifmt);
+                let format_matches = match format {
+                    Some(TexFormat::Rgba8) => !buf.srgb,
+                    Some(f) if f.is_srgb() => buf.srgb,
+                    _ => false,
+                };
+                if y_flip_store
+                    && !layered
+                    && !needs_adjust
+                    && format_matches
+                    && texture.target == TextureTarget::Tex2D
+                    && buf.bytes.len() == texels.saturating_mul(4)
+                {
+                    let reuse = texture.level_bytes(face, level) == texels.saturating_mul(4);
+                    let old_bytes = if reuse { 0 } else { texture.byte_size() };
+                    let shared = Rc::clone(buf.shared_rc());
+                    texture.install_rgba8_topdown_shared(face, level, width, height, shared);
+                    if !reuse {
+                        let new_bytes = texture.byte_size();
+                        replace_counter_bytes(memory_bytes, old_bytes, new_bytes);
+                    }
+                    return;
+                }
+                let pixels: &[u8] = if needs_adjust {
                     let mut copy = buf.bytes.clone();
                     adjust_rgba8_slice(&mut copy, gl_ifmt);
                     reused_bytes = copy;
@@ -5805,7 +5833,7 @@ mod tests {
             .expect("l0")
             .data
         {
-            TexelData::U8(data) => data.as_ptr() as usize,
+            TexelData::U8(data) => data.as_slice().as_ptr() as usize,
             other => panic!("expected U8 storage, got {other:?}"),
         };
         for value in [7u8, 99u8, 250u8] {
@@ -5829,7 +5857,11 @@ mod tests {
                 .expect("l0");
             match &level.data {
                 TexelData::U8(data) => {
-                    assert_eq!(data.as_ptr() as usize, ptr, "storage was reallocated");
+                    assert_eq!(
+                        data.as_slice().as_ptr() as usize,
+                        ptr,
+                        "storage was reallocated"
+                    );
                     assert!(data.iter().all(|&b| b == value));
                 }
                 other => panic!("expected U8 storage, got {other:?}"),

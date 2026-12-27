@@ -2831,12 +2831,12 @@ impl GlContext {
         if cache_hit {
             self.clip_cache_hits += 1;
         }
-        // Release stale shared float texture payloads before the draw mutates the FBO plane;
-        // marking color planes dirty now keeps any later exit safe. Sampled textures stay
+        // Release stale shared color and depth texture payloads before the draw mutates the FBO
+        // plane; marking color planes dirty now keeps any later exit safe. Sampled textures stay
         // shared so feedback loops keep copy-on-write.
         let draw_color_mask = self.draw_color_dirty_mask(draw_fbo);
         let mut early_color_dirty = false;
-        if draw_color_mask != 0 && self.fbo_has_shared_f32_attachment(draw_fbo, draw_color_mask) {
+        if draw_color_mask != 0 && self.fbo_has_shared_color_attachment(draw_fbo, draw_color_mask) {
             let mut sampled = [0u32; MAX_SAMPLERS * 2];
             let sampled_count = self.sampled_texture_ids(pid, &mut sampled);
             if self.release_stale_fbo_shared_tex(

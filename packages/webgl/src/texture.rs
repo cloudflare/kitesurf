@@ -546,7 +546,7 @@ impl SamplerState {
 /// their format keeps, so sampling expands them from `MipLevel::format` bit-exactly.
 #[derive(Clone, Debug)]
 pub enum TexelData {
-    U8(Vec<u8>),
+    U8(Rc<Vec<u8>>),
     F32(Rc<Vec<f32>>),
     /// Four IEEE-754 binary16 channels per texel, 8 bytes per texel for `Rgba16F`.
     F16(Vec<u16>),
@@ -572,7 +572,8 @@ pub enum TexelData {
 impl TexelData {
     pub fn byte_size(&self) -> usize {
         match self {
-            Self::U8(d) | Self::R8(d) | Self::Rg8(d) | Self::Rgb8(d) => d.len(),
+            Self::U8(d) => d.len(),
+            Self::R8(d) | Self::Rg8(d) | Self::Rgb8(d) => d.len(),
             Self::Rgb565(d) | Self::F16(d) => d.len() * 2,
             Self::F32(d) => d.len() * 4,
             Self::Depth(d) => d.len() * 4,
@@ -645,7 +646,13 @@ impl MipLevel {
 
     /// An allocated slot with no texels: a lower level no `texImage2D` call ever defined.
     fn empty() -> Self {
-        Self::new(0, 0, 1, TexFormat::Rgba8, TexelData::U8(Vec::new()))
+        Self::new(
+            0,
+            0,
+            1,
+            TexFormat::Rgba8,
+            TexelData::U8(Rc::new(Vec::new())),
+        )
     }
 
     /// True when this level uses a floating-point depth internal format
@@ -706,7 +713,7 @@ impl MipLevel {
         let w = self.width as usize;
         let h = self.height as usize;
         match &mut self.data {
-            TexelData::U8(d) => swap_rows(d, w * 4, h),
+            TexelData::U8(d) => swap_rows(Rc::make_mut(d).as_mut_slice(), w * 4, h),
             TexelData::F32(d) => swap_rows(Rc::make_mut(d).as_mut_slice(), w * 4, h),
             TexelData::F16(d) => swap_rows(d, w * 4, h),
             TexelData::Depth(d) => swap_rows(Rc::make_mut(d).as_mut_slice(), w, h),
@@ -741,7 +748,7 @@ impl MipLevel {
     /// lossless. The format tag is kept, so sampling still applies its channel rules.
     fn ensure_writable(&mut self) {
         let format = self.format;
-        self.data = match core::mem::replace(&mut self.data, TexelData::U8(Vec::new())) {
+        self.data = match core::mem::replace(&mut self.data, TexelData::U8(Rc::new(Vec::new()))) {
             TexelData::U8(d) => TexelData::U8(d),
             TexelData::F32(d) => TexelData::F32(d),
             TexelData::F16(d) => TexelData::F16(d),
@@ -764,7 +771,7 @@ impl MipLevel {
                     };
                     out.extend_from_slice(&px);
                 }
-                TexelData::U8(out)
+                TexelData::U8(Rc::new(out))
             }
             TexelData::Rg8(d) => {
                 let mut out = Vec::with_capacity(d.len() * 2);
@@ -776,21 +783,21 @@ impl MipLevel {
                         out.extend_from_slice(&[r, g, 0, 255]);
                     }
                 }
-                TexelData::U8(out)
+                TexelData::U8(Rc::new(out))
             }
             TexelData::Rgb8(d) => {
                 let mut out = Vec::with_capacity(d.len() / 3 * 4);
                 for px in d.chunks_exact(3) {
                     out.extend_from_slice(&[px[0], px[1], px[2], 255]);
                 }
-                TexelData::U8(out)
+                TexelData::U8(Rc::new(out))
             }
             TexelData::Rgb565(d) => {
                 let mut out = Vec::with_capacity(d.len() * 4);
                 for v in d {
                     out.extend_from_slice(&[expand565_r(v), expand565_g(v), expand565_b(v), 255]);
                 }
-                TexelData::U8(out)
+                TexelData::U8(Rc::new(out))
             }
             TexelData::Compressed(d) => TexelData::Compressed(d),
         };
