@@ -14,19 +14,18 @@ const ARRAY_PROTO_EXTRA_METHODS: &[MethodSpec] = &[
     MethodSpec::direct("indexOf", ops::index_of),
     MethodSpec::direct("lastIndexOf", ops::rindex),
     MethodSpec::direct("includes", ops::includes),
-    MethodSpec::direct("find", array_find),
-    MethodSpec::direct("findIndex", array_find_index),
-    MethodSpec::direct("findLast", array_find_last),
-    MethodSpec::direct("findLastIndex", array_find_last_index),
-    MethodSpec::direct("forEach", array_for_each),
-    MethodSpec::direct("map", array_map),
-    MethodSpec::direct("filter", array_filter),
-    MethodSpec::direct("every", array_every),
-    MethodSpec::direct("some", array_some),
-    MethodSpec::direct("reduce", array_reduce),
-    MethodSpec::direct("reduceRight", array_reduce_right),
-    MethodSpec::direct("flat", array_flat),
-    MethodSpec::direct("flatMap", array_flat_map),
+    MethodSpec::magic_named("find", callback_method, SEARCH_FIND, 1),
+    MethodSpec::magic_named("findIndex", callback_method, SEARCH_FIND_INDEX, 1),
+    MethodSpec::magic_named("findLast", callback_method, SEARCH_FIND_LAST, 1),
+    MethodSpec::magic_named("findLastIndex", callback_method, SEARCH_FIND_LAST_INDEX, 1),
+    MethodSpec::magic_named("forEach", callback_method, SEARCH_FOR_EACH, 1),
+    MethodSpec::magic_named("map", callback_method, BUILD_MAP, 1),
+    MethodSpec::magic_named("filter", callback_method, BUILD_FILTER, 1),
+    MethodSpec::magic_named("every", callback_method, SEARCH_EVERY, 1),
+    MethodSpec::magic_named("some", callback_method, SEARCH_SOME, 1),
+    MethodSpec::magic_named("reduce", callback_method, REDUCE_FORWARD, 1),
+    MethodSpec::magic_named("reduceRight", callback_method, REDUCE_BACKWARD, 1),
+    MethodSpec::magic_named("flatMap", callback_method, BUILD_FLAT_MAP, 1),
     MethodSpec::direct("concat", array_concat),
     MethodSpec::direct("slice", array_slice),
     MethodSpec::direct("join", array_join),
@@ -142,33 +141,20 @@ fn with_elements(
     })
 }
 
-#[derive(Clone, Copy)]
-enum Search {
-    ForEach,
-    Some,
-    Every,
-    Find,
-    FindIndex,
-    FindLast,
-    FindLastIndex,
-}
-
-impl Search {
-    fn runs_backwards(self) -> bool {
-        matches!(self, Self::FindLast | Self::FindLastIndex)
-    }
-
-    fn by_index(self) -> bool {
-        matches!(self, Self::FindIndex | Self::FindLastIndex)
-    }
-}
+const SEARCH_FOR_EACH: u16 = 0;
+const SEARCH_SOME: u16 = 1;
+const SEARCH_EVERY: u16 = 2;
+const SEARCH_FIND: u16 = 3;
+const SEARCH_FIND_INDEX: u16 = 4;
+const SEARCH_FIND_LAST: u16 = 5;
+const SEARCH_FIND_LAST_INDEX: u16 = 6;
 
 fn search_elements(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
-    kind: Search,
+    kind: u16,
 ) -> R<Value> {
     let this_arg = arg(args, 1);
     with_elements(
@@ -178,7 +164,7 @@ fn search_elements(
         args,
         this_arg,
         &mut |vm, host, list| match kind {
-            Search::ForEach => {
+            SEARCH_FOR_EACH => {
                 for index in 0..list.len {
                     if let Some(value) = present_at(vm, host, list.source, index)? {
                         list.call(vm, host, index, value)?;
@@ -186,8 +172,8 @@ fn search_elements(
                 }
                 Ok(Value::UNDEFINED)
             }
-            Search::Some | Search::Every => {
-                let wanted = matches!(kind, Search::Some);
+            SEARCH_SOME | SEARCH_EVERY => {
+                let wanted = kind == SEARCH_SOME;
                 for index in 0..list.len {
                     let Some(value) = present_at(vm, host, list.source, index)? else {
                         continue;
@@ -200,7 +186,8 @@ fn search_elements(
                 Ok(if wanted { FALSE } else { TRUE })
             }
             _ => {
-                let reverse = kind.runs_backwards();
+                let reverse = matches!(kind, SEARCH_FIND_LAST | SEARCH_FIND_LAST_INDEX);
+                let by_index = matches!(kind, SEARCH_FIND_INDEX | SEARCH_FIND_LAST_INDEX);
                 for step in 0..list.len {
                     let index = if reverse { list.len - 1 - step } else { step };
                     let value = value_at(vm, host, list.source, index)?;
@@ -208,15 +195,11 @@ fn search_elements(
                     vm.root_temp(value);
                     let result = list.call(vm, host, index, value)?;
                     if to_bool(vm, result) {
-                        return Ok(if kind.by_index() {
-                            index_key(index)
-                        } else {
-                            value
-                        });
+                        return Ok(if by_index { index_key(index) } else { value });
                     }
                     vm.heap.roots.truncate(roots);
                 }
-                Ok(if kind.by_index() {
+                Ok(if by_index {
                     Value::from_i32(-1)
                 } else {
                     Value::UNDEFINED
@@ -226,44 +209,18 @@ fn search_elements(
     )
 }
 
-fn array_find(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    search_elements(vm, host, this, args, Search::Find)
-}
-
-fn array_find_index(
+fn callback_method(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
+    magic: u16,
 ) -> R<Value> {
-    search_elements(vm, host, this, args, Search::FindIndex)
-}
-
-fn array_find_last(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
-    search_elements(vm, host, this, args, Search::FindLast)
-}
-
-fn array_find_last_index(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
-    search_elements(vm, host, this, args, Search::FindLastIndex)
-}
-
-fn array_for_each(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
-    search_elements(vm, host, this, args, Search::ForEach)
+    match magic {
+        SEARCH_FOR_EACH..=SEARCH_FIND_LAST_INDEX => search_elements(vm, host, this, args, magic),
+        BUILD_MAP..=BUILD_FLAT_MAP => build_elements(vm, host, this, args, magic),
+        _ => reduce_impl(vm, host, this, args, magic == REDUCE_BACKWARD),
+    }
 }
 
 // Callbacks can nest hundreds of levels deep, and each level keeps the frame of its method. The
@@ -369,7 +326,7 @@ fn flat_map_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: Elements<'
         vm.root_temp(mapped);
         if is_array_value(vm, host, mapped)? {
             let mapped_len = length_of(vm, host, mapped)?;
-            flatten_into(vm, host, mapped, mapped_len, 0, &mut out)?;
+            flatten_level(vm, host, mapped, mapped_len, &mut out)?;
         } else {
             out.push(mapped);
         }
@@ -383,19 +340,16 @@ fn flat_map_elements(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, list: Elements<'
     }
 }
 
-#[derive(Clone, Copy)]
-enum Build {
-    Map,
-    Filter,
-    FlatMap,
-}
+const BUILD_MAP: u16 = 7;
+const BUILD_FILTER: u16 = 8;
+const BUILD_FLAT_MAP: u16 = 9;
 
 fn build_elements(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     this: Value,
     args: &[Value],
-    kind: Build,
+    kind: u16,
 ) -> R<Value> {
     let this_arg = arg(args, 1);
     with_elements(
@@ -405,32 +359,11 @@ fn build_elements(
         args,
         this_arg,
         &mut |vm, host, list| match kind {
-            Build::Map => map_elements(vm, host, list),
-            Build::Filter => filter_elements(vm, host, list),
-            Build::FlatMap => flat_map_elements(vm, host, list),
+            BUILD_MAP => map_elements(vm, host, list),
+            BUILD_FILTER => filter_elements(vm, host, list),
+            _ => flat_map_elements(vm, host, list),
         },
     )
-}
-
-fn array_map(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    build_elements(vm, host, this, args, Build::Map)
-}
-
-fn array_filter(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
-    build_elements(vm, host, this, args, Build::Filter)
-}
-
-fn array_every(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    search_elements(vm, host, this, args, Search::Every)
-}
-
-fn array_some(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    search_elements(vm, host, this, args, Search::Some)
 }
 
 fn reduce_initial(
@@ -487,49 +420,8 @@ fn reduce_impl(
     })
 }
 
-fn array_reduce(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
-    reduce_impl(vm, host, this, args, false)
-}
-
-fn array_reduce_right(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
-    reduce_impl(vm, host, this, args, true)
-}
-
-#[optimize(size)]
-fn flat_depth(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<u32> {
-    if value.is_undefined() {
-        return Ok(1);
-    }
-    let number = if let Some(int) = value.as_i32() {
-        f64::from(int)
-    } else {
-        to_num(vm, host, value)?
-    };
-    if number.is_nan() || number <= 0.0 {
-        return Ok(0);
-    }
-    if number.is_infinite() {
-        return Ok(u32::MAX);
-    }
-    Ok(number.trunc().min(f64::from(u32::MAX)) as u32)
-}
-
-struct FlatFrame {
-    source: Value,
-    len: u64,
-    depth: u32,
-    next: u64,
-}
+const REDUCE_FORWARD: u16 = 10;
+const REDUCE_BACKWARD: u16 = 11;
 
 /// Appends the elements of a plain hole-free dense array of exactly `len` elements and charges
 /// the element accesses the generic path would. Returns false for anything else.
@@ -539,20 +431,8 @@ fn extend_dense(vm: &mut Vm, value: Value, len: u64, out: &mut Vec<Value>) -> R<
         return Ok(false);
     };
     let first = out.len();
-    match kind {
-        ElementsKind::PackedValues(data) => out.extend_from_slice(data),
-        ElementsKind::PackedI32(data) => {
-            out.extend(data.iter().map(|&value| Value::from_i32(value)));
-        }
-        ElementsKind::PackedF64(data) => {
-            out.extend(data.iter().map(|&value| Value::from_f64(value)));
-        }
-        ElementsKind::InlineI32 { len: count, data } => {
-            let items = ElementsKind::inline_i32_slice(*count, data);
-            out.extend(items.iter().map(|&value| Value::from_i32(value)));
-        }
-        ElementsKind::InlineValue(value) if !value.is_empty() => out.push(*value),
-        _ => return Ok(false),
+    if !append_dense_kind(kind, out) {
+        return Ok(false);
     }
     // A later callback or getter can collect, so the appended values have to be rooted.
     for &value in out[first..].iter().filter(|value| value.is_gc_managed()) {
@@ -563,57 +443,19 @@ fn extend_dense(vm: &mut Vm, value: Value, len: u64, out: &mut Vec<Value>) -> R<
 }
 
 #[optimize(size)]
-fn flatten_into(
+fn flatten_level(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
     source: Value,
     len: u64,
-    depth: u32,
     out: &mut Vec<Value>,
 ) -> R<()> {
-    if depth == 0 {
-        if extend_dense(vm, source, len, out)? {
-            return Ok(());
-        }
-        for index in 0..len {
-            if let Some(value) = present_at(vm, host, source, index)? {
-                vm.root_temp(value);
-                out.push(value);
-            }
-        }
+    if extend_dense(vm, source, len, out)? {
         return Ok(());
     }
-    let mut stack = vec![FlatFrame {
-        source,
-        len,
-        depth,
-        next: 0,
-    }];
-    while let Some(top) = stack.last_mut() {
-        if top.next >= top.len {
-            stack.pop();
-            continue;
-        }
-        let index = top.next;
-        top.next += 1;
-        let current = top.source;
-        let remaining = top.depth;
-        let Some(value) = present_at(vm, host, current, index)? else {
-            continue;
-        };
-        vm.root_temp(value);
-        if remaining > 0 && is_array_value(vm, host, value)? {
-            let nested_len = length_of(vm, host, value)?;
-            if remaining == 1 && extend_dense(vm, value, nested_len, out)? {
-                continue;
-            }
-            stack.push(FlatFrame {
-                source: value,
-                len: nested_len,
-                depth: remaining - 1,
-                next: 0,
-            });
-        } else {
+    for index in 0..len {
+        if let Some(value) = present_at(vm, host, source, index)? {
+            vm.root_temp(value);
             out.push(value);
         }
     }
@@ -621,33 +463,23 @@ fn flatten_into(
 }
 
 #[optimize(size)]
-fn array_flat(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
-    let this = to_object(vm, host, this)?;
-    with_roots(vm, |vm| {
-        vm.root_temp(this);
-        let len = length_of(vm, host, this)?;
-        let depth = flat_depth(vm, host, arg(args, 0))?;
-        let target = species_target(vm, host, this, 0)?;
-        let mut out: Vec<Value> = Vec::with_capacity(len.min(4096) as usize);
-        flatten_into(vm, host, this, len, depth, &mut out)?;
-        match target {
-            Some(result) => {
-                define_values(vm, host, result, &out, 0)?;
-                Ok(result)
-            }
-            None => make_array_owned(vm, out),
+fn append_dense_kind(kind: &ElementsKind, out: &mut Vec<Value>) -> bool {
+    match kind {
+        ElementsKind::PackedValues(data) => out.extend_from_slice(data),
+        ElementsKind::PackedI32(data) => {
+            out.extend(data.iter().map(|&value| Value::from_i32(value)));
         }
-    })
-}
-
-#[optimize(size)]
-fn array_flat_map(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
-    build_elements(vm, host, this, args, Build::FlatMap)
+        ElementsKind::PackedF64(data) => {
+            out.extend(data.iter().map(|&value| Value::from_f64(value)));
+        }
+        ElementsKind::InlineI32 { len, data } => {
+            let items = ElementsKind::inline_i32_slice(*len, data);
+            out.extend(items.iter().map(|&value| Value::from_i32(value)));
+        }
+        ElementsKind::InlineValue(value) if !value.is_empty() => out.push(*value),
+        _ => return false,
+    }
+    true
 }
 
 fn array_slice(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
@@ -671,14 +503,7 @@ fn array_slice(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
                 vm.root_temp(element);
                 create_data_property_or_throw(vm, host, result, index - start, element)?;
             }
-            set_property(
-                vm,
-                host,
-                result,
-                Atom::LENGTH,
-                Value::from_number(count as f64),
-                true,
-            )?;
+            write_length(vm, host, result, count)?;
             return Ok(result);
         }
         if count > u64::from(u32::MAX) {
@@ -763,31 +588,19 @@ fn concat_item_into(
             kind,
             ElementsKind::PackedValues(_) | ElementsKind::InlineValue(_)
         );
-        match kind {
-            ElementsKind::PackedValues(data) => values.extend_from_slice(data),
-            ElementsKind::InlineI32 { len, data } => {
-                let items = ElementsKind::inline_i32_slice(*len, data);
-                values.extend(items.iter().map(|&value| Value::from_i32(value)));
-            }
-            ElementsKind::InlineValue(value) => values.push(*value),
-            ElementsKind::PackedI32(data) => {
-                values.extend(data.iter().map(|&value| Value::from_i32(value)));
-            }
-            ElementsKind::PackedF64(data) => {
-                values.extend(data.iter().map(|&value| Value::from_f64(value)));
-            }
-            _ => {}
-        }
-        if more && holds_values {
+        let appended = append_dense_kind(kind, values);
+        if appended && more && holds_values {
             // A getter of a later argument can empty this array and collect.
             for &value in values[first..].iter().filter(|value| value.is_gc_managed()) {
                 vm.root_temp(value);
             }
         }
-        *next = next
-            .checked_add(len)
-            .ok_or_else(|| err(ErrorKind::TypeError, "Invalid array length"))?;
-        return Ok(());
+        if appended {
+            *next = next
+                .checked_add(len)
+                .ok_or_else(|| err(ErrorKind::TypeError, "Invalid array length"))?;
+            return Ok(());
+        }
     }
     for index in 0..len {
         let value = present_at(vm, host, item, index)?;

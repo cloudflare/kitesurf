@@ -8,7 +8,6 @@ pub(crate) mod concat;
 mod extra;
 mod format;
 mod from;
-mod from_async;
 mod cold_prelude;
 mod generic;
 mod iter_slots;
@@ -33,7 +32,7 @@ use super::object::{define_accessor, define_data};
 use super::{
     FALSE, Host, MAX_ARRAY_MATERIALIZE_LEN, MAX_DENSE_ARRAY_LEN, R, TRUE, alloc_dense_values,
     alloc_proto, arg, array_len, charge_dense_growth, ctor, ensure_elements, err, fresh_object,
-    grow_dense_values, make_array_owned, method, to_bool, to_num, with_roots,
+    grow_dense_values, make_array_owned, to_bool, to_num, with_roots,
 };
 use crate::atom::Atom;
 use crate::builtins::symbol::{
@@ -160,7 +159,6 @@ fn install_array(
     }
     install_species_getter(vm, host, ctor_value);
     install_methods(vm, host, ctor_value, ARRAY_CTOR_METHODS);
-    from_async::install(vm, host, ctor_value);
 
     let proto_value = Value::from_object(array_proto);
     let constructor_atom = crate::atom::Atom::CONSTRUCTOR;
