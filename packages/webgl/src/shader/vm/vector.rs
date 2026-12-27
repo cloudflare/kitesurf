@@ -84,6 +84,15 @@ pub(super) fn exec_vec_un_math<R: RegFile>(
     }
 }
 
+/// One quad of an optional source register: an absent source reads the destination in place.
+#[inline(always)]
+fn q_or(src: Option<&Lane16>, d: &Lane16, q: usize) -> Lane4 {
+    match src {
+        Some(v) => v.0[q],
+        None => d.0[q],
+    }
+}
+
 #[inline(never)]
 fn vec_mov_one(d: &mut Lane16, src: &Lane16) {
     *d = *src;
@@ -99,37 +108,21 @@ fn vec_masked_mov_one(d: &mut Lane16, src: &Lane16, active: &Lane16) {
 #[inline(never)]
 fn vec_bin_one(op: VecBinOp, d: &mut Lane16, a: Option<&Lane16>, b: Option<&Lane16>) {
     for_quads!(q, {
-        let av = match a {
-            Some(v) => v.0[q],
-            None => d.0[q],
-        };
-        let bv = match b {
-            Some(v) => v.0[q],
-            None => d.0[q],
-        };
-        d.0[q] = bin_apply4(op, av, bv);
+        d.0[q] = bin_apply4(op, q_or(a, d, q), q_or(b, d, q));
     });
 }
 
 #[inline(never)]
 fn vec_bin_s_one(op: VecBinOp, d: &mut Lane16, a: Option<&Lane16>, s: &Lane16) {
     for_quads!(q, {
-        let av = match a {
-            Some(v) => v.0[q],
-            None => d.0[q],
-        };
-        d.0[q] = bin_apply4(op, av, s.0[q]);
+        d.0[q] = bin_apply4(op, q_or(a, d, q), s.0[q]);
     });
 }
 
 #[inline(never)]
 fn vec_un_one(op: VecUnOp, d: &mut Lane16, src: Option<&Lane16>) {
     for_quads!(q, {
-        let sv = match src {
-            Some(v) => v.0[q],
-            None => d.0[q],
-        };
-        d.0[q] = un_apply4(op, sv);
+        d.0[q] = un_apply4(op, q_or(src, d, q));
     });
 }
 
@@ -137,11 +130,7 @@ fn vec_un_one(op: VecUnOp, d: &mut Lane16, src: Option<&Lane16>) {
 fn vec_un_math_one(op: VecUnOp, d: &mut Lane16, src: Option<&Lane16>, active: &Lane16) {
     for_quads!(q, {
         if active.0[q].mask_any() {
-            let sv = match src {
-                Some(v) => v.0[q],
-                None => d.0[q],
-            };
-            d.0[q] = un_apply4(op, sv);
+            d.0[q] = un_apply4(op, q_or(src, d, q));
         }
     });
 }
@@ -149,15 +138,7 @@ fn vec_un_math_one(op: VecUnOp, d: &mut Lane16, src: Option<&Lane16>, active: &L
 #[inline(never)]
 fn vec_fmadd_s_one(d: &mut Lane16, a: Option<&Lane16>, s: &Lane16, c: Option<&Lane16>) {
     for_quads!(q, {
-        let av = match a {
-            Some(v) => v.0[q],
-            None => d.0[q],
-        };
-        let cv = match c {
-            Some(v) => v.0[q],
-            None => d.0[q],
-        };
-        d.0[q] = av.mul_add(s.0[q], cv);
+        d.0[q] = q_or(a, d, q).mul_add(s.0[q], q_or(c, d, q));
     });
 }
 
@@ -172,15 +153,7 @@ fn vec_masked_fmadd_s_one(
 ) {
     for_quads!(q, {
         let old = d.0[q];
-        let av = match a {
-            Some(v) => v.0[q],
-            None => old,
-        };
-        let cv = match c {
-            Some(v) => v.0[q],
-            None => old,
-        };
-        let v = av.mul_add(s.0[q], cv);
+        let v = q_or(a, d, q).mul_add(s.0[q], q_or(c, d, q));
         d.0[q] = if all_active {
             v
         } else {
@@ -192,83 +165,195 @@ fn vec_masked_fmadd_s_one(
 #[inline(never)]
 fn vec_fmadd_one(d: &mut Lane16, a: Option<&Lane16>, b: Option<&Lane16>, c: Option<&Lane16>) {
     for_quads!(q, {
-        let av = match a {
-            Some(v) => v.0[q],
-            None => d.0[q],
-        };
-        let bv = match b {
-            Some(v) => v.0[q],
-            None => d.0[q],
-        };
-        let cv = match c {
-            Some(v) => v.0[q],
-            None => d.0[q],
-        };
-        d.0[q] = av.mul_add(bv, cv);
+        d.0[q] = q_or(a, d, q).mul_add(q_or(b, d, q), q_or(c, d, q));
     });
 }
 
 #[inline(never)]
 fn vec_fmsub_s_one(d: &mut Lane16, a: Option<&Lane16>, s: &Lane16, c: Option<&Lane16>) {
     for_quads!(q, {
-        let av = match a {
-            Some(v) => v.0[q],
-            None => d.0[q],
-        };
-        let cv = match c {
-            Some(v) => v.0[q],
-            None => d.0[q],
-        };
-        d.0[q] = av.mul_sub(s.0[q], cv);
+        d.0[q] = q_or(a, d, q).mul_sub(s.0[q], q_or(c, d, q));
     });
 }
 
 #[inline(never)]
 fn vec_select_one(d: &mut Lane16, cond: &Lane16, t: Option<&Lane16>, f: Option<&Lane16>) {
     for_quads!(q, {
-        let tv = match t {
-            Some(v) => v.0[q],
-            None => d.0[q],
-        };
-        let fv = match f {
-            Some(v) => v.0[q],
-            None => d.0[q],
-        };
-        d.0[q] = Lane4::select(cond.0[q], tv, fv);
+        d.0[q] = Lane4::select(cond.0[q], q_or(t, d, q), q_or(f, d, q));
     });
 }
 
 #[inline(never)]
 fn vec_mix_s_one(d: &mut Lane16, a: Option<&Lane16>, b: Option<&Lane16>, t: &Lane16) {
     for_quads!(q, {
-        let av = match a {
-            Some(v) => v.0[q],
-            None => d.0[q],
-        };
-        let bv = match b {
-            Some(v) => v.0[q],
-            None => d.0[q],
-        };
-        d.0[q] = bv.sub(av).mul_add(t.0[q], av);
+        let av = q_or(a, d, q);
+        d.0[q] = q_or(b, d, q).sub(av).mul_add(t.0[q], av);
     });
 }
 
 #[inline(never)]
 fn vec_clamp_s_one(d: &mut Lane16, src: Option<&Lane16>, lo: &Lane16, hi: &Lane16) {
     for_quads!(q, {
-        let sv = match src {
-            Some(v) => v.0[q],
-            None => d.0[q],
-        };
-        d.0[q] = sv.max(lo.0[q]).min(hi.0[q]);
+        d.0[q] = q_or(src, d, q).max(lo.0[q]).min(hi.0[q]);
     });
 }
 
-#[inline(never)]
-fn exec_vec_mov(regs: &mut [Lane16], dst: u16, src: u16, count: u8) {
-    if try_vec_mov(regs, dst, src, count).is_none() {
-        vec_mov_checked(regs, dst, src, count);
+/// Splits `regs` into the destination window of `count` registers and the read-only windows
+/// around it, then runs `f` for every destination register with its optional source registers.
+/// A source that starts at `dst` is `None`, so the kernel reads the destination register in
+/// place; a window that straddles the destination rejects the split and keeps the checked path.
+#[inline(always)]
+fn vec_map<'a, const N: usize>(
+    split: DstSplit<'a>,
+    srcs: [u16; N],
+    mut f: impl FnMut(&mut Lane16, [Option<&Lane16>; N]),
+) -> Option<()> {
+    let len = split.dst.len();
+    let dst_i = split.dst_start;
+    let mut iters: [Option<core::slice::Iter<'a, Lane16>>; N] = [const { None }; N];
+    for (slot, reg) in iters.iter_mut().zip(srcs) {
+        if usize::from(reg) != dst_i {
+            *slot = Some(split.pick(usize::from(reg), len)?.iter());
+        }
     }
+    for d in split.dst.iter_mut() {
+        let mut vals: [Option<&'a Lane16>; N] = [None; N];
+        for (v, it) in vals.iter_mut().zip(iters.iter_mut()) {
+            *v = it.as_mut().and_then(|it| it.next());
+        }
+        f(d, vals);
+    }
+    Some(())
+}
+
+/// Splits the destination window and runs `f` over it, returning `false` when a register window
+/// does not fit and the caller keeps the checked path.
+#[inline(always)]
+fn vec_fast<const N: usize>(
+    regs: &mut [Lane16],
+    dst: u16,
+    srcs: [u16; N],
+    count: u8,
+    f: impl FnMut(&mut Lane16, [Option<&Lane16>; N]),
+) -> bool {
+    DstSplit::new(regs, dst, usize::from(count))
+        .is_some_and(|split| vec_map(split, srcs, f).is_some())
+}
+
+/// `vec_fast` for a kernel with one scalar register operand: the scalar is picked from the same
+/// split, so a scalar inside the destination window keeps the checked path.
+#[inline(always)]
+fn vec_fast_s<const N: usize>(
+    regs: &mut [Lane16],
+    dst: u16,
+    srcs: [u16; N],
+    scalar: u16,
+    count: u8,
+    mut f: impl FnMut(&mut Lane16, [Option<&Lane16>; N], &Lane16),
+) -> bool {
+    let Some(split) = DstSplit::new(regs, dst, usize::from(count)) else {
+        return false;
+    };
+    let Some(s_ref) = split.pick(usize::from(scalar), 1).and_then(|w| w.first()) else {
+        return false;
+    };
+    vec_map(split, srcs, |d, w| f(d, w, s_ref)).is_some()
+}
+
+/// Splits a `Lane16` snapshot into the eight GPR halves a checked step call takes, so the
+/// caller's loop keeps no vector live across its stack check.
+#[inline(always)]
+fn lane16_halves(v: &Lane16) -> [u64; 8] {
+    let (a0, a1) = lane4_halves(v.0[0]);
+    let (a2, a3) = lane4_halves(v.0[1]);
+    let (a4, a5) = lane4_halves(v.0[2]);
+    let (a6, a7) = lane4_halves(v.0[3]);
+    [a0, a1, a2, a3, a4, a5, a6, a7]
+}
+
+/// Rebuilds a scalar snapshot from the eight GPR halves of a checked step call.
+#[inline(always)]
+fn lane16_from_halves(h: [u64; 8]) -> Lane16 {
+    Lane16([
+        lane4_from_halves(h[0], h[1]),
+        lane4_from_halves(h[2], h[3]),
+        lane4_from_halves(h[4], h[5]),
+        lane4_from_halves(h[6], h[7]),
+    ])
+}
+
+/// One quad from four lane bit patterns, for a checked step that carries a quad in GPRs.
+#[inline(always)]
+fn lane4_from_bits(b: [u32; 4]) -> Lane4 {
+    Lane4::from_f32s(
+        f32::from_bits(b[0]),
+        f32::from_bits(b[1]),
+        f32::from_bits(b[2]),
+        f32::from_bits(b[3]),
+    )
+}
+
+/// Operand kind of a checked scalar-op step.
+const STEP_FMADD_S: u32 = 0;
+const STEP_FMSUB_S: u32 = 1;
+const STEP_SELECT: u32 = 2;
+const STEP_MIX_S: u32 = 3;
+
+/// One register of the checked scalar-binary loop. The scalar snapshot crosses in eight GPR
+/// halves, so the caller's loop keeps no vector live across its stack check.
+#[inline(never)]
+#[allow(improper_ctypes_definitions, clippy::too_many_arguments)]
+extern "C" fn vec_bin_s_step(
+    regs: &mut [Lane16],
+    op: VecBinOp,
+    dst: u16,
+    a: u16,
+    k: u16,
+    s0l: u64,
+    s0h: u64,
+    s1l: u64,
+    s1h: u64,
+    s2l: u64,
+    s2h: u64,
+    s3l: u64,
+    s3h: u64,
+) {
+    let sv = lane16_from_halves([s0l, s0h, s1l, s1h, s2l, s2h, s3l, s3h]);
+    let v = bin_apply(op, rd(regs, a.wrapping_add(k)), sv);
+    wr(regs, dst.wrapping_add(k), v);
+}
+
+/// One register of a checked scalar-op loop. The scalar snapshot crosses in eight GPR halves,
+/// so the caller's loop keeps no vector live across its stack check.
+#[inline(never)]
+#[allow(improper_ctypes_definitions, clippy::too_many_arguments)]
+extern "C" fn vec_scalar_step(
+    regs: &mut [Lane16],
+    kind: u32,
+    dst: u16,
+    a: u16,
+    b: u16,
+    k: u16,
+    s0l: u64,
+    s0h: u64,
+    s1l: u64,
+    s1h: u64,
+    s2l: u64,
+    s2h: u64,
+    s3l: u64,
+    s3h: u64,
+) {
+    let sv = lane16_from_halves([s0l, s0h, s1l, s1h, s2l, s2h, s3l, s3h]);
+    let av = rd(regs, a.wrapping_add(k));
+    let bv = rd(regs, b.wrapping_add(k));
+    let v = match kind {
+        STEP_FMADD_S => av.mul_add(sv, bv),
+        STEP_FMSUB_S => av.mul_sub(sv, bv),
+        STEP_SELECT => Lane16::select(sv, av, bv),
+        // `STEP_MIX_S` and any future kind: `mix(a, b, t) = (b - a) * t + a`.
+        _ => bv.sub(av).mul_add(sv, av),
+    };
+    wr(regs, dst.wrapping_add(k), v);
 }
 
 #[inline(always)]
@@ -279,8 +364,7 @@ fn try_vec_mov(regs: &mut [Lane16], dst: u16, src: u16, count: u8) -> Option<()>
     }
     let split = DstSplit::new(regs, dst, count_i)?;
     let src_win = split.pick(usize::from(src), count_i)?;
-    let dst_win = split.dst;
-    for (d, v) in dst_win.iter_mut().zip(src_win) {
+    for (d, v) in split.dst.iter_mut().zip(src_win) {
         vec_mov_one(d, v);
     }
     Some(())
@@ -296,16 +380,9 @@ fn vec_mov_checked(regs: &mut [Lane16], dst: u16, src: u16, count: u8) {
 }
 
 #[inline(never)]
-fn exec_vec_masked_mov(
-    regs: &mut [Lane16],
-    dst: u16,
-    src: u16,
-    count: u8,
-    active: &Lane16,
-    all_active: bool,
-) {
-    if try_vec_masked_mov(regs, dst, src, count, active, all_active).is_none() {
-        vec_masked_mov_checked(regs, dst, src, count, active, all_active);
+fn exec_vec_mov(regs: &mut [Lane16], dst: u16, src: u16, count: u8) {
+    if try_vec_mov(regs, dst, src, count).is_none() {
+        vec_mov_checked(regs, dst, src, count);
     }
 }
 
@@ -377,48 +454,26 @@ fn vec_masked_mov_checked(
 }
 
 #[inline(never)]
-fn exec_vec_bin(regs: &mut [Lane16], op: VecBinOp, dst: u16, a: u16, b: u16, count: u8) {
-    if try_vec_bin(regs, op, dst, a, b, count).is_none() {
-        vec_bin_checked(regs, op, dst, a, b, count);
+fn exec_vec_masked_mov(
+    regs: &mut [Lane16],
+    dst: u16,
+    src: u16,
+    count: u8,
+    active: &Lane16,
+    all_active: bool,
+) {
+    if try_vec_masked_mov(regs, dst, src, count, active, all_active).is_none() {
+        vec_masked_mov_checked(regs, dst, src, count, active, all_active);
     }
 }
 
-#[inline(always)]
-fn try_vec_bin(
-    regs: &mut [Lane16],
-    op: VecBinOp,
-    dst: u16,
-    a: u16,
-    b: u16,
-    count: u8,
-) -> Option<()> {
-    let count_i = usize::from(count);
-    if count_i == 0 {
-        return Some(());
+#[inline(never)]
+fn exec_vec_bin(regs: &mut [Lane16], op: VecBinOp, dst: u16, a: u16, b: u16, count: u8) {
+    if !vec_fast(regs, dst, [a, b], count, |d, w| {
+        vec_bin_one(op, d, w[0], w[1])
+    }) {
+        vec_bin_checked(regs, op, dst, a, b, count);
     }
-    let split = DstSplit::new(regs, dst, count_i)?;
-    let dst_i = split.dst_start;
-    let a_in = usize::from(a) == dst_i;
-    let b_in = usize::from(b) == dst_i;
-    let a_win = if a_in {
-        None
-    } else {
-        Some(split.pick(usize::from(a), count_i)?)
-    };
-    let b_win = if b_in {
-        None
-    } else {
-        Some(split.pick(usize::from(b), count_i)?)
-    };
-    let dst_win = split.dst;
-    let mut a_it = a_win.map(|w| w.iter());
-    let mut b_it = b_win.map(|w| w.iter());
-    for d in dst_win {
-        let av = a_it.as_mut().and_then(|it| it.next());
-        let bv = b_it.as_mut().and_then(|it| it.next());
-        vec_bin_one(op, d, av, bv);
-    }
-    Some(())
 }
 
 /// One register of the checked binary loop; the caller's loop keeps no vector across its stack
@@ -439,110 +494,27 @@ fn vec_bin_checked(regs: &mut [Lane16], op: VecBinOp, dst: u16, a: u16, b: u16, 
 
 #[inline(never)]
 fn exec_vec_bin_s(regs: &mut [Lane16], op: VecBinOp, dst: u16, a: u16, s: u16, count: u8) {
-    if try_vec_bin_s(regs, op, dst, a, s, count).is_none() {
+    if !vec_fast_s(regs, dst, [a], s, count, |d, w, sv| {
+        vec_bin_s_one(op, d, w[0], sv)
+    }) {
         vec_bin_s_checked(regs, op, dst, a, s, count);
     }
-}
-
-#[inline(always)]
-fn try_vec_bin_s(
-    regs: &mut [Lane16],
-    op: VecBinOp,
-    dst: u16,
-    a: u16,
-    s: u16,
-    count: u8,
-) -> Option<()> {
-    let count_i = usize::from(count);
-    if count_i == 0 {
-        return Some(());
-    }
-    let split = DstSplit::new(regs, dst, count_i)?;
-    let a_in = usize::from(a) == split.dst_start;
-    let a_win = if a_in {
-        None
-    } else {
-        Some(split.pick(usize::from(a), count_i)?)
-    };
-    let s_ref = split.pick(usize::from(s), 1)?.first()?;
-    let dst_win = split.dst;
-    let mut a_it = a_win.map(|w| w.iter());
-    for d in dst_win {
-        let av = a_it.as_mut().and_then(|it| it.next());
-        vec_bin_s_one(op, d, av, s_ref);
-    }
-    Some(())
-}
-
-/// One register of the checked scalar-binary loop. The scalar snapshot crosses in eight GPR
-/// halves, so the caller's loop keeps no vector live across its stack check.
-#[inline(never)]
-#[allow(improper_ctypes_definitions, clippy::too_many_arguments)]
-extern "C" fn vec_bin_s_step(
-    regs: &mut [Lane16],
-    op: VecBinOp,
-    dst: u16,
-    a: u16,
-    k: u16,
-    s0l: u64,
-    s0h: u64,
-    s1l: u64,
-    s1h: u64,
-    s2l: u64,
-    s2h: u64,
-    s3l: u64,
-    s3h: u64,
-) {
-    let sv = Lane16([
-        lane4_from_halves(s0l, s0h),
-        lane4_from_halves(s1l, s1h),
-        lane4_from_halves(s2l, s2h),
-        lane4_from_halves(s3l, s3h),
-    ]);
-    let v = bin_apply(op, rd(regs, a.wrapping_add(k)), sv);
-    wr(regs, dst.wrapping_add(k), v);
 }
 
 #[cold]
 #[inline(never)]
 fn vec_bin_s_checked(regs: &mut [Lane16], op: VecBinOp, dst: u16, a: u16, s: u16, count: u8) {
-    let sv = rd(regs, s);
-    let (s0l, s0h) = lane4_halves(sv.0[0]);
-    let (s1l, s1h) = lane4_halves(sv.0[1]);
-    let (s2l, s2h) = lane4_halves(sv.0[2]);
-    let (s3l, s3h) = lane4_halves(sv.0[3]);
+    let [h0, h1, h2, h3, h4, h5, h6, h7] = lane16_halves(&rd(regs, s));
     for k in 0..u16::from(count) {
-        vec_bin_s_step(regs, op, dst, a, k, s0l, s0h, s1l, s1h, s2l, s2h, s3l, s3h);
+        vec_bin_s_step(regs, op, dst, a, k, h0, h1, h2, h3, h4, h5, h6, h7);
     }
 }
 
 #[inline(never)]
 fn exec_vec_un(regs: &mut [Lane16], op: VecUnOp, dst: u16, src: u16, count: u8) {
-    if try_vec_un(regs, op, dst, src, count).is_none() {
+    if !vec_fast(regs, dst, [src], count, |d, w| vec_un_one(op, d, w[0])) {
         vec_un_checked(regs, op, dst, src, count);
     }
-}
-
-#[inline(always)]
-fn try_vec_un(regs: &mut [Lane16], op: VecUnOp, dst: u16, src: u16, count: u8) -> Option<()> {
-    let count_i = usize::from(count);
-    if count_i == 0 {
-        return Some(());
-    }
-    let split = DstSplit::new(regs, dst, count_i)?;
-    let src_in = usize::from(src) == split.dst_start;
-    let src_win = if src_in {
-        None
-    } else {
-        Some(split.pick(usize::from(src), count_i)?)
-    };
-    let dst_win = split.dst;
-    let mut s_it = src_win.map(|w| w.iter());
-    for d in dst_win {
-        let sv = s_it.as_mut().and_then(|it| it.next());
-        vec_un_one(op, d, sv);
-    }
-    Some(())
 }
 
 #[cold]
@@ -563,38 +535,11 @@ fn exec_vec_un_math_slice(
     src: u16,
     active: &Lane16,
 ) {
-    if try_vec_un_math_slice(regs, op, count, dst, src, active).is_none() {
+    if !vec_fast(regs, dst, [src], count, |d, w| {
+        vec_un_math_one(op, d, w[0], active)
+    }) {
         vec_un_math_checked(regs, op, count, dst, src, active);
     }
-}
-
-#[inline(always)]
-fn try_vec_un_math_slice(
-    regs: &mut [Lane16],
-    op: VecUnOp,
-    count: u8,
-    dst: u16,
-    src: u16,
-    active: &Lane16,
-) -> Option<()> {
-    let count_i = usize::from(count);
-    if count_i == 0 {
-        return Some(());
-    }
-    let split = DstSplit::new(regs, dst, count_i)?;
-    let src_in = usize::from(src) == split.dst_start;
-    let src_win = if src_in {
-        None
-    } else {
-        Some(split.pick(usize::from(src), count_i)?)
-    };
-    let dst_win = split.dst;
-    let mut s_it = src_win.map(|w| w.iter());
-    for d in dst_win {
-        let sv = s_it.as_mut().and_then(|it| it.next());
-        vec_un_math_one(op, d, sv, active);
-    }
-    Some(())
 }
 
 #[cold]
@@ -620,81 +565,20 @@ fn vec_un_math_checked(
 
 #[inline(never)]
 fn exec_vec_fmadd_s(regs: &mut [Lane16], dst: u16, a: u16, s: u16, c: u16, count: u8) {
-    if try_vec_fmadd_s(regs, dst, a, s, c, count).is_none() {
+    if !vec_fast_s(regs, dst, [a, c], s, count, |d, w, sv| {
+        vec_fmadd_s_one(d, w[0], sv, w[1])
+    }) {
         vec_fmadd_s_checked(regs, dst, a, s, c, count);
     }
 }
 
-#[inline(always)]
-fn try_vec_fmadd_s(regs: &mut [Lane16], dst: u16, a: u16, s: u16, c: u16, count: u8) -> Option<()> {
-    let count_i = usize::from(count);
-    if count_i == 0 {
-        return Some(());
-    }
-    let split = DstSplit::new(regs, dst, count_i)?;
-    let dst_i = split.dst_start;
-    let a_in = usize::from(a) == dst_i;
-    let c_in = usize::from(c) == dst_i;
-    let a_win = if a_in {
-        None
-    } else {
-        Some(split.pick(usize::from(a), count_i)?)
-    };
-    let c_win = if c_in {
-        None
-    } else {
-        Some(split.pick(usize::from(c), count_i)?)
-    };
-    let s_ref = split.pick(usize::from(s), 1)?.first()?;
-    let dst_win = split.dst;
-    let mut a_it = a_win.map(|w| w.iter());
-    let mut c_it = c_win.map(|w| w.iter());
-    for d in dst_win {
-        let av = a_it.as_mut().and_then(|it| it.next());
-        let cv = c_it.as_mut().and_then(|it| it.next());
-        vec_fmadd_s_one(d, av, s_ref, cv);
-    }
-    Some(())
-}
-
-/// One register of the checked scalar-fmadd loop.
-#[inline(never)]
-#[allow(improper_ctypes_definitions, clippy::too_many_arguments)]
-extern "C" fn vec_fmadd_s_step(
-    regs: &mut [Lane16],
-    dst: u16,
-    a: u16,
-    c: u16,
-    k: u16,
-    s0l: u64,
-    s0h: u64,
-    s1l: u64,
-    s1h: u64,
-    s2l: u64,
-    s2h: u64,
-    s3l: u64,
-    s3h: u64,
-) {
-    let sv = Lane16([
-        lane4_from_halves(s0l, s0h),
-        lane4_from_halves(s1l, s1h),
-        lane4_from_halves(s2l, s2h),
-        lane4_from_halves(s3l, s3h),
-    ]);
-    let v = rd(regs, a.wrapping_add(k)).mul_add(sv, rd(regs, c.wrapping_add(k)));
-    wr(regs, dst.wrapping_add(k), v);
-}
-
 #[cold]
 #[inline(never)]
+#[rustfmt::skip]
 fn vec_fmadd_s_checked(regs: &mut [Lane16], dst: u16, a: u16, s: u16, c: u16, count: u8) {
-    let sv = rd(regs, s);
-    let (s0l, s0h) = lane4_halves(sv.0[0]);
-    let (s1l, s1h) = lane4_halves(sv.0[1]);
-    let (s2l, s2h) = lane4_halves(sv.0[2]);
-    let (s3l, s3h) = lane4_halves(sv.0[3]);
+    let [h0, h1, h2, h3, h4, h5, h6, h7] = lane16_halves(&rd(regs, s));
     for k in 0..u16::from(count) {
-        vec_fmadd_s_step(regs, dst, a, c, k, s0l, s0h, s1l, s1h, s2l, s2h, s3l, s3h);
+        vec_scalar_step(regs, STEP_FMADD_S, dst, a, c, k, h0, h1, h2, h3, h4, h5, h6, h7);
     }
 }
 
@@ -710,51 +594,12 @@ fn exec_vec_masked_fmadd_s(
     active: &Lane16,
     all_active: bool,
 ) {
-    if try_vec_masked_fmadd_s(regs, dst, a, s, c, count, active, all_active).is_none() {
+    let ok = vec_fast_s(regs, dst, [a, c], s, count, |d, w, sv| {
+        vec_masked_fmadd_s_one(d, w[0], sv, w[1], active, all_active)
+    });
+    if !ok {
         vec_masked_fmadd_s_checked(regs, dst, a, s, c, count, active, all_active);
     }
-}
-
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn try_vec_masked_fmadd_s(
-    regs: &mut [Lane16],
-    dst: u16,
-    a: u16,
-    s: u16,
-    c: u16,
-    count: u8,
-    active: &Lane16,
-    all_active: bool,
-) -> Option<()> {
-    let count_i = usize::from(count);
-    if count_i == 0 {
-        return Some(());
-    }
-    let split = DstSplit::new(regs, dst, count_i)?;
-    let dst_i = split.dst_start;
-    let a_in = usize::from(a) == dst_i;
-    let c_in = usize::from(c) == dst_i;
-    let a_win = if a_in {
-        None
-    } else {
-        Some(split.pick(usize::from(a), count_i)?)
-    };
-    let c_win = if c_in {
-        None
-    } else {
-        Some(split.pick(usize::from(c), count_i)?)
-    };
-    let s_ref = split.pick(usize::from(s), 1)?.first()?;
-    let dst_win = split.dst;
-    let mut a_it = a_win.map(|w| w.iter());
-    let mut c_it = c_win.map(|w| w.iter());
-    for d in dst_win {
-        let av = a_it.as_mut().and_then(|it| it.next());
-        let cv = c_it.as_mut().and_then(|it| it.next());
-        vec_masked_fmadd_s_one(d, av, s_ref, cv, active, all_active);
-    }
-    Some(())
 }
 
 /// One quad of the checked masked fmadd loop; it writes the quad directly so the caller's loop
@@ -774,12 +619,7 @@ fn masked_fmadd_s_quad(
     active: &Lane16,
     all_active: bool,
 ) {
-    let sv = Lane4::from_f32s(
-        f32::from_bits(s0),
-        f32::from_bits(s1),
-        f32::from_bits(s2),
-        f32::from_bits(s3),
-    );
+    let sv = lane4_from_bits([s0, s1, s2, s3]);
     let v = get_q4(regs, a, q).mul_add(sv, get_q4(regs, c, q));
     let old = get_q4(regs, dst, q);
     let out = if all_active {
@@ -827,48 +667,12 @@ fn vec_masked_fmadd_s_checked(
 
 #[inline(never)]
 fn exec_vec_fmadd(regs: &mut [Lane16], dst: u16, a: u16, b: u16, c: u16, count: u8) {
-    if try_vec_fmadd(regs, dst, a, b, c, count).is_none() {
+    let ok = vec_fast(regs, dst, [a, b, c], count, |d, w| {
+        vec_fmadd_one(d, w[0], w[1], w[2])
+    });
+    if !ok {
         vec_fmadd_checked(regs, dst, a, b, c, count);
     }
-}
-
-#[inline(always)]
-fn try_vec_fmadd(regs: &mut [Lane16], dst: u16, a: u16, b: u16, c: u16, count: u8) -> Option<()> {
-    let count_i = usize::from(count);
-    if count_i == 0 {
-        return Some(());
-    }
-    let split = DstSplit::new(regs, dst, count_i)?;
-    let dst_i = split.dst_start;
-    let a_in = usize::from(a) == dst_i;
-    let b_in = usize::from(b) == dst_i;
-    let c_in = usize::from(c) == dst_i;
-    let a_win = if a_in {
-        None
-    } else {
-        Some(split.pick(usize::from(a), count_i)?)
-    };
-    let b_win = if b_in {
-        None
-    } else {
-        Some(split.pick(usize::from(b), count_i)?)
-    };
-    let c_win = if c_in {
-        None
-    } else {
-        Some(split.pick(usize::from(c), count_i)?)
-    };
-    let dst_win = split.dst;
-    let mut a_it = a_win.map(|w| w.iter());
-    let mut b_it = b_win.map(|w| w.iter());
-    let mut c_it = c_win.map(|w| w.iter());
-    for d in dst_win {
-        let av = a_it.as_mut().and_then(|it| it.next());
-        let bv = b_it.as_mut().and_then(|it| it.next());
-        let cv = c_it.as_mut().and_then(|it| it.next());
-        vec_fmadd_one(d, av, bv, cv);
-    }
-    Some(())
 }
 
 /// One register of the checked fmadd loop; the caller's loop keeps no vector across its stack
@@ -890,288 +694,78 @@ fn vec_fmadd_checked(regs: &mut [Lane16], dst: u16, a: u16, b: u16, c: u16, coun
 
 #[inline(never)]
 fn exec_vec_fmsub_s(regs: &mut [Lane16], dst: u16, a: u16, s: u16, c: u16, count: u8) {
-    if try_vec_fmsub_s(regs, dst, a, s, c, count).is_none() {
+    if !vec_fast_s(regs, dst, [a, c], s, count, |d, w, sv| {
+        vec_fmsub_s_one(d, w[0], sv, w[1])
+    }) {
         vec_fmsub_s_checked(regs, dst, a, s, c, count);
     }
 }
 
-#[inline(always)]
-fn try_vec_fmsub_s(regs: &mut [Lane16], dst: u16, a: u16, s: u16, c: u16, count: u8) -> Option<()> {
-    let count_i = usize::from(count);
-    if count_i == 0 {
-        return Some(());
-    }
-    let split = DstSplit::new(regs, dst, count_i)?;
-    let dst_i = split.dst_start;
-    let a_in = usize::from(a) == dst_i;
-    let c_in = usize::from(c) == dst_i;
-    let a_win = if a_in {
-        None
-    } else {
-        Some(split.pick(usize::from(a), count_i)?)
-    };
-    let c_win = if c_in {
-        None
-    } else {
-        Some(split.pick(usize::from(c), count_i)?)
-    };
-    let s_ref = split.pick(usize::from(s), 1)?.first()?;
-    let dst_win = split.dst;
-    let mut a_it = a_win.map(|w| w.iter());
-    let mut c_it = c_win.map(|w| w.iter());
-    for d in dst_win {
-        let av = a_it.as_mut().and_then(|it| it.next());
-        let cv = c_it.as_mut().and_then(|it| it.next());
-        vec_fmsub_s_one(d, av, s_ref, cv);
-    }
-    Some(())
-}
-
-/// One register of the checked scalar-fmsub loop.
-#[inline(never)]
-#[allow(improper_ctypes_definitions, clippy::too_many_arguments)]
-extern "C" fn vec_fmsub_s_step(
-    regs: &mut [Lane16],
-    dst: u16,
-    a: u16,
-    c: u16,
-    k: u16,
-    s0l: u64,
-    s0h: u64,
-    s1l: u64,
-    s1h: u64,
-    s2l: u64,
-    s2h: u64,
-    s3l: u64,
-    s3h: u64,
-) {
-    let sv = Lane16([
-        lane4_from_halves(s0l, s0h),
-        lane4_from_halves(s1l, s1h),
-        lane4_from_halves(s2l, s2h),
-        lane4_from_halves(s3l, s3h),
-    ]);
-    let v = rd(regs, a.wrapping_add(k)).mul_sub(sv, rd(regs, c.wrapping_add(k)));
-    wr(regs, dst.wrapping_add(k), v);
-}
-
 #[cold]
 #[inline(never)]
+#[rustfmt::skip]
 fn vec_fmsub_s_checked(regs: &mut [Lane16], dst: u16, a: u16, s: u16, c: u16, count: u8) {
-    let sv = rd(regs, s);
-    let (s0l, s0h) = lane4_halves(sv.0[0]);
-    let (s1l, s1h) = lane4_halves(sv.0[1]);
-    let (s2l, s2h) = lane4_halves(sv.0[2]);
-    let (s3l, s3h) = lane4_halves(sv.0[3]);
+    let [h0, h1, h2, h3, h4, h5, h6, h7] = lane16_halves(&rd(regs, s));
     for k in 0..u16::from(count) {
-        vec_fmsub_s_step(regs, dst, a, c, k, s0l, s0h, s1l, s1h, s2l, s2h, s3l, s3h);
+        vec_scalar_step(regs, STEP_FMSUB_S, dst, a, c, k, h0, h1, h2, h3, h4, h5, h6, h7);
     }
 }
 
 #[inline(never)]
 fn exec_vec_select(regs: &mut [Lane16], dst: u16, cond: u16, t: u16, f: u16, count: u8) {
-    if try_vec_select(regs, dst, cond, t, f, count).is_none() {
+    let ok = DstSplit::new(regs, dst, usize::from(count)).and_then(|split| {
+        let cond_ref = mask_from_nonzero(*split.pick(usize::from(cond), 1)?.first()?);
+        vec_map(split, [t, f], |d, w| {
+            vec_select_one(d, &cond_ref, w[0], w[1])
+        })
+    });
+    if ok.is_none() {
         vec_select_checked(regs, dst, cond, t, f, count);
     }
 }
 
-#[inline(always)]
-fn try_vec_select(
-    regs: &mut [Lane16],
-    dst: u16,
-    cond: u16,
-    t: u16,
-    f: u16,
-    count: u8,
-) -> Option<()> {
-    let count_i = usize::from(count);
-    if count_i == 0 {
-        return Some(());
-    }
-    let split = DstSplit::new(regs, dst, count_i)?;
-    let dst_i = split.dst_start;
-    let t_in = usize::from(t) == dst_i;
-    let f_in = usize::from(f) == dst_i;
-    let t_win = if t_in {
-        None
-    } else {
-        Some(split.pick(usize::from(t), count_i)?)
-    };
-    let f_win = if f_in {
-        None
-    } else {
-        Some(split.pick(usize::from(f), count_i)?)
-    };
-    let cond_ref = mask_from_nonzero(*split.pick(usize::from(cond), 1)?.first()?);
-    let dst_win = split.dst;
-    let mut t_it = t_win.map(|w| w.iter());
-    let mut f_it = f_win.map(|w| w.iter());
-    for d in dst_win {
-        let tv = t_it.as_mut().and_then(|it| it.next());
-        let fv = f_it.as_mut().and_then(|it| it.next());
-        vec_select_one(d, &cond_ref, tv, fv);
-    }
-    Some(())
-}
-
-/// One register of the checked select loop.
-#[inline(never)]
-#[allow(improper_ctypes_definitions, clippy::too_many_arguments)]
-extern "C" fn vec_select_step(
-    regs: &mut [Lane16],
-    dst: u16,
-    t: u16,
-    f: u16,
-    k: u16,
-    c0l: u64,
-    c0h: u64,
-    c1l: u64,
-    c1h: u64,
-    c2l: u64,
-    c2h: u64,
-    c3l: u64,
-    c3h: u64,
-) {
-    let cv = Lane16([
-        lane4_from_halves(c0l, c0h),
-        lane4_from_halves(c1l, c1h),
-        lane4_from_halves(c2l, c2h),
-        lane4_from_halves(c3l, c3h),
-    ]);
-    let v = Lane16::select(cv, rd(regs, t.wrapping_add(k)), rd(regs, f.wrapping_add(k)));
-    wr(regs, dst.wrapping_add(k), v);
-}
-
 #[cold]
 #[inline(never)]
+#[rustfmt::skip]
 fn vec_select_checked(regs: &mut [Lane16], dst: u16, cond: u16, t: u16, f: u16, count: u8) {
-    let cv = mask_from_nonzero(rd(regs, cond));
-    let (c0l, c0h) = lane4_halves(cv.0[0]);
-    let (c1l, c1h) = lane4_halves(cv.0[1]);
-    let (c2l, c2h) = lane4_halves(cv.0[2]);
-    let (c3l, c3h) = lane4_halves(cv.0[3]);
+    let [h0, h1, h2, h3, h4, h5, h6, h7] = lane16_halves(&mask_from_nonzero(rd(regs, cond)));
     for k in 0..u16::from(count) {
-        vec_select_step(regs, dst, t, f, k, c0l, c0h, c1l, c1h, c2l, c2h, c3l, c3h);
+        vec_scalar_step(regs, STEP_SELECT, dst, t, f, k, h0, h1, h2, h3, h4, h5, h6, h7);
     }
 }
 
 #[inline(never)]
 fn exec_vec_mix_s(regs: &mut [Lane16], dst: u16, a: u16, b: u16, t: u16, count: u8) {
-    if try_vec_mix_s(regs, dst, a, b, t, count).is_none() {
+    let ok = vec_fast_s(regs, dst, [a, b], t, count, |d, w, sv| {
+        vec_mix_s_one(d, w[0], w[1], sv)
+    });
+    if !ok {
         vec_mix_s_checked(regs, dst, a, b, t, count);
     }
 }
 
-#[inline(always)]
-fn try_vec_mix_s(regs: &mut [Lane16], dst: u16, a: u16, b: u16, t: u16, count: u8) -> Option<()> {
-    let count_i = usize::from(count);
-    if count_i == 0 {
-        return Some(());
-    }
-    let split = DstSplit::new(regs, dst, count_i)?;
-    let dst_i = split.dst_start;
-    let a_in = usize::from(a) == dst_i;
-    let b_in = usize::from(b) == dst_i;
-    let a_win = if a_in {
-        None
-    } else {
-        Some(split.pick(usize::from(a), count_i)?)
-    };
-    let b_win = if b_in {
-        None
-    } else {
-        Some(split.pick(usize::from(b), count_i)?)
-    };
-    let t_ref = split.pick(usize::from(t), 1)?.first()?;
-    let dst_win = split.dst;
-    let mut a_it = a_win.map(|w| w.iter());
-    let mut b_it = b_win.map(|w| w.iter());
-    for d in dst_win {
-        let av = a_it.as_mut().and_then(|it| it.next());
-        let bv = b_it.as_mut().and_then(|it| it.next());
-        vec_mix_s_one(d, av, bv, t_ref);
-    }
-    Some(())
-}
-
-/// One register of the checked mix loop.
-#[inline(never)]
-#[allow(improper_ctypes_definitions, clippy::too_many_arguments)]
-extern "C" fn vec_mix_s_step(
-    regs: &mut [Lane16],
-    dst: u16,
-    a: u16,
-    b: u16,
-    k: u16,
-    t0l: u64,
-    t0h: u64,
-    t1l: u64,
-    t1h: u64,
-    t2l: u64,
-    t2h: u64,
-    t3l: u64,
-    t3h: u64,
-) {
-    let tv = Lane16([
-        lane4_from_halves(t0l, t0h),
-        lane4_from_halves(t1l, t1h),
-        lane4_from_halves(t2l, t2h),
-        lane4_from_halves(t3l, t3h),
-    ]);
-    let av = rd(regs, a.wrapping_add(k));
-    let v = rd(regs, b.wrapping_add(k)).sub(av).mul_add(tv, av);
-    wr(regs, dst.wrapping_add(k), v);
-}
-
 #[cold]
 #[inline(never)]
+#[rustfmt::skip]
 fn vec_mix_s_checked(regs: &mut [Lane16], dst: u16, a: u16, b: u16, t: u16, count: u8) {
-    let tv = rd(regs, t);
-    let (t0l, t0h) = lane4_halves(tv.0[0]);
-    let (t1l, t1h) = lane4_halves(tv.0[1]);
-    let (t2l, t2h) = lane4_halves(tv.0[2]);
-    let (t3l, t3h) = lane4_halves(tv.0[3]);
+    let [h0, h1, h2, h3, h4, h5, h6, h7] = lane16_halves(&rd(regs, t));
     for k in 0..u16::from(count) {
-        vec_mix_s_step(regs, dst, a, b, k, t0l, t0h, t1l, t1h, t2l, t2h, t3l, t3h);
+        vec_scalar_step(regs, STEP_MIX_S, dst, a, b, k, h0, h1, h2, h3, h4, h5, h6, h7);
     }
 }
 
 #[inline(never)]
 fn exec_vec_clamp_s(regs: &mut [Lane16], dst: u16, src: u16, lo: u16, hi: u16, count: u8) {
-    if try_vec_clamp_s(regs, dst, src, lo, hi, count).is_none() {
+    let ok = DstSplit::new(regs, dst, usize::from(count)).and_then(|split| {
+        let lo_ref = split.pick(usize::from(lo), 1)?.first()?;
+        let hi_ref = split.pick(usize::from(hi), 1)?.first()?;
+        vec_map(split, [src], |d, w| {
+            vec_clamp_s_one(d, w[0], lo_ref, hi_ref)
+        })
+    });
+    if ok.is_none() {
         vec_clamp_s_checked(regs, dst, src, lo, hi, count);
     }
-}
-
-#[inline(always)]
-fn try_vec_clamp_s(
-    regs: &mut [Lane16],
-    dst: u16,
-    src: u16,
-    lo: u16,
-    hi: u16,
-    count: u8,
-) -> Option<()> {
-    let count_i = usize::from(count);
-    if count_i == 0 {
-        return Some(());
-    }
-    let split = DstSplit::new(regs, dst, count_i)?;
-    let src_in = usize::from(src) == split.dst_start;
-    let src_win = if src_in {
-        None
-    } else {
-        Some(split.pick(usize::from(src), count_i)?)
-    };
-    let lo_ref = split.pick(usize::from(lo), 1)?.first()?;
-    let hi_ref = split.pick(usize::from(hi), 1)?.first()?;
-    let dst_win = split.dst;
-    let mut s_it = src_win.map(|w| w.iter());
-    for d in dst_win {
-        let sv = s_it.as_mut().and_then(|it| it.next());
-        vec_clamp_s_one(d, sv, lo_ref, hi_ref);
-    }
-    Some(())
 }
 
 /// One quad of the checked clamp loop; it writes the quad directly so the caller's loop keeps
@@ -1192,18 +786,8 @@ fn clamp_s_quad(
     hi2: u32,
     hi3: u32,
 ) {
-    let lov = Lane4::from_f32s(
-        f32::from_bits(lo0),
-        f32::from_bits(lo1),
-        f32::from_bits(lo2),
-        f32::from_bits(lo3),
-    );
-    let hiv = Lane4::from_f32s(
-        f32::from_bits(hi0),
-        f32::from_bits(hi1),
-        f32::from_bits(hi2),
-        f32::from_bits(hi3),
-    );
+    let lov = lane4_from_bits([lo0, lo1, lo2, lo3]);
+    let hiv = lane4_from_bits([hi0, hi1, hi2, hi3]);
     let v = get_q4(regs, src, q).max(lov).min(hiv);
     set_q4(regs, dst, q, v);
 }
@@ -1275,9 +859,7 @@ pub(super) fn exec_vec_op(regs: &mut [Lane16], op: Op, active: &Lane16, all_acti
             a,
             s,
             c,
-        } => {
-            exec_vec_fmadd_s(regs, dst, a, s, c, count);
-        }
+        } => exec_vec_fmadd_s(regs, dst, a, s, c, count),
         Op::VecMaskedFmaddS {
             count,
             dst,
@@ -1293,36 +875,28 @@ pub(super) fn exec_vec_op(regs: &mut [Lane16], op: Op, active: &Lane16, all_acti
             a,
             b,
             c,
-        } => {
-            exec_vec_fmadd(regs, dst, a, b, c, count);
-        }
+        } => exec_vec_fmadd(regs, dst, a, b, c, count),
         Op::VecFmsubS {
             count,
             dst,
             a,
             s,
             c,
-        } => {
-            exec_vec_fmsub_s(regs, dst, a, s, c, count);
-        }
+        } => exec_vec_fmsub_s(regs, dst, a, s, c, count),
         Op::VecSelect {
             count,
             dst,
             cond,
             t,
             f,
-        } => {
-            exec_vec_select(regs, dst, cond, t, f, count);
-        }
+        } => exec_vec_select(regs, dst, cond, t, f, count),
         Op::VecMixS {
             dst,
             a,
             b,
             t,
             count,
-        } => {
-            exec_vec_mix_s(regs, dst, a, b, t, count);
-        }
+        } => exec_vec_mix_s(regs, dst, a, b, t, count),
         Op::VecClampS {
             dst,
             src,
