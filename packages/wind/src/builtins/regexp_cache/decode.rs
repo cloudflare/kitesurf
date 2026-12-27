@@ -26,6 +26,7 @@ fn push_hex4(out: &mut Vec<u32>, value: u16) {
     }
 }
 
+#[optimize(size)]
 fn push_scalar_escape(out: &mut Vec<u32>, value: u32) {
     let mut digits = [0u32; 8];
     let mut len = 0;
@@ -54,6 +55,7 @@ fn try_hex4(units: &[u16], start: usize) -> Option<u16> {
     Some(value)
 }
 
+#[optimize(size)]
 fn decode_unicode_escape(units: &[u16], slash: usize) -> Result<(Vec<u32>, usize), JsError> {
     let mut out = Vec::new();
     let cursor = slash + 2;
@@ -104,6 +106,7 @@ fn decode_unicode_escape(units: &[u16], slash: usize) -> Result<(Vec<u32>, usize
     Ok((out, after))
 }
 
+#[optimize(size)]
 fn decode_units(units: &[u16], unicode: bool) -> Result<Vec<u32>, JsError> {
     let mut out = Vec::with_capacity(units.len());
     let mut index = 0usize;
@@ -161,6 +164,7 @@ fn decode_units(units: &[u16], unicode: bool) -> Result<Vec<u32>, JsError> {
     Ok(out)
 }
 
+#[optimize(size)]
 fn copy_escape(units: &[u16], index: usize, out: &mut Vec<u32>) -> usize {
     out.push(u32::from(b'\\'));
     match units.get(index) {
@@ -172,6 +176,7 @@ fn copy_escape(units: &[u16], index: usize, out: &mut Vec<u32>) -> usize {
     }
 }
 
+#[optimize(size)]
 fn copy_group_name(units: &[u16], mut index: usize, out: &mut Vec<u32>) -> usize {
     while index < units.len() {
         let unit = units[index];
@@ -198,6 +203,7 @@ fn copy_group_name(units: &[u16], mut index: usize, out: &mut Vec<u32>) -> usize
     index
 }
 
+#[optimize(size)]
 fn push_non_unicode_escape(units: &[u16], index: usize, out: &mut Vec<u32>) -> usize {
     let Some(value) = try_hex4(units, index + 2) else {
         out.push(u32::from(b'u'));
@@ -211,6 +217,7 @@ fn push_non_unicode_escape(units: &[u16], index: usize, out: &mut Vec<u32>) -> u
     index + 6
 }
 
+#[optimize(size)]
 fn rewrite_icase_brackets(decoded: Vec<u32>) -> Vec<u32> {
     let slash = u32::from(b'\\');
     let open = u32::from(b'[');
@@ -256,6 +263,7 @@ fn rewrite_icase_brackets(decoded: Vec<u32>) -> Vec<u32> {
 }
 
 /// Decodes ECMAScript pattern source into the code points regress parses.
+#[optimize(size)]
 pub(super) fn decode_pattern(units: &[u16], flags: RegExpFlags) -> Result<Vec<u32>, JsError> {
     let unicode = flags.0 & (RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS) != 0;
     let icase = flags.0 & RegExpFlags::IGNORE_CASE != 0;

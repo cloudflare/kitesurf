@@ -202,6 +202,7 @@ impl CompiledPattern {
 
     /// Every match of a global loop from index zero. Collecting them first is what the
     /// specification does, and it lets the whole loop share one view and one budget.
+    #[optimize(size)]
     pub(super) fn exec_all_fuel(&self, vm: &mut Vm, input: StringId) -> R<Matches> {
         const UNICODE: u16 = RegExpFlags::UNICODE | RegExpFlags::UNICODE_SETS;
         let unicode = self.regress.flags().0 & UNICODE != 0;
@@ -227,6 +228,7 @@ impl CompiledPattern {
 
     /// Collects every global match from index zero, sharing one view and fuel budget.
     /// Simple capture-free patterns use a tight ASCII loop that returns only ranges.
+    #[optimize(size)]
     pub(super) fn exec_all_global_fuel(
         &self,
         vm: &mut Vm,
@@ -417,6 +419,7 @@ struct PatternEntry {
 }
 
 impl PatternCache {
+    #[optimize(size)]
     fn hit(&mut self, handle: CompiledHandle) -> Option<usize> {
         let slot = handle.slot as usize;
         let entry = self.entries.get_mut(slot)?.as_mut()?;
@@ -428,6 +431,7 @@ impl PatternCache {
         Some(slot)
     }
 
+    #[optimize(size)]
     fn resolve_cached(
         &mut self,
         vm: &mut Vm,
@@ -449,6 +453,7 @@ impl PatternCache {
     }
 
     #[inline(never)]
+    #[optimize(size)]
     fn lookup_uncached(
         &mut self,
         heap: &mut Heap,
@@ -471,6 +476,7 @@ impl PatternCache {
             .map(|entry| Rc::clone(&entry.compiled))
     }
 
+    #[optimize(size)]
     fn by_source(
         &self,
         heap: &mut Heap,
@@ -485,6 +491,7 @@ impl PatternCache {
         })
     }
 
+    #[optimize(size)]
     fn by_id(&self, heap: &Heap, source: StringId, flags: RegExpFlags) -> Option<CompiledHandle> {
         let hits = self.id_hits.as_ref()?;
         let index = ((source.0.wrapping_mul(0x9E37_79B1)) ^ u32::from(flags.0)) as usize
@@ -511,6 +518,7 @@ impl PatternCache {
     }
 
     #[inline(never)]
+    #[optimize(size)]
     fn record_id(
         &mut self,
         heap: &Heap,
@@ -554,6 +562,7 @@ impl PatternCache {
             .map(|(slot, _)| slot)
     }
 
+    #[optimize(size)]
     fn insert(
         &mut self,
         key: PatternKey,
@@ -583,6 +592,7 @@ impl PatternCache {
         CompiledHandle { slot, stamp }
     }
 
+    #[optimize(size)]
     fn place(&mut self, entry: PatternEntry) -> u32 {
         let units = entry.pattern.len();
         if let Some(slot) = self.entries.iter().position(Option::is_none) {
@@ -603,6 +613,7 @@ impl PatternCache {
     }
 }
 
+#[optimize(size)]
 fn same_units(heap: &mut Heap, id: StringId, pattern: &PatternText) -> bool {
     match pattern {
         PatternText::Latin1(stored) => match heap.strings.as_latin1(id) {
@@ -648,6 +659,7 @@ pub fn compile(vm: &mut Vm, source: StringId, flags: RegExpFlags) -> R<Rc<Compil
     Ok(find_or_compile(vm, source, flags)?.1)
 }
 
+#[optimize(size)]
 pub(super) fn compile_handle(
     vm: &mut Vm,
     source: StringId,
@@ -942,6 +954,7 @@ pub(super) fn exec_ascii_cached(
 /// Resolves an uncached or evicted pattern handle in `PATTERN_CACHE` and remembers it on
 /// `regexp`. Returns `0` when the pattern is not yet compiled in the cache.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn resolve_handle(vm: &mut Vm, regexp: ObjectId, flags: RegExpFlags) -> u64 {
     let data = vm.heap.header(regexp).regexp_data();
     let resolved = PATTERN_CACHE.with(|cell| {

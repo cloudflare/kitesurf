@@ -223,6 +223,7 @@ fn symbol_for(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[V
 /// Looks up an already-registered string key in the global symbol registry without call setup.
 /// Missing keys and non-string arguments return `Value::EMPTY` so `symbol_for` handles them.
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn symbol_for_shortcut(vm: &mut Vm, argc: u8, first: Value) -> Value {
     if argc == 0 {
         return Value::EMPTY;
@@ -330,6 +331,7 @@ pub(crate) fn descriptive_text(vm: &Vm, id: SymbolId) -> String {
     }
 }
 
+#[optimize(size)]
 pub(crate) fn descriptive_string(vm: &mut Vm, id: SymbolId) -> R<Value> {
     if id.is_well_known() {
         let text = descriptive_text(vm, id);

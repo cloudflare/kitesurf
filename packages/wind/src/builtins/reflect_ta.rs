@@ -20,6 +20,7 @@ pub(super) fn is_typed_numeric_key(vm: &Vm, id: ObjectId, atom: Atom) -> bool {
 }
 
 /// Implements `[[DefineOwnProperty]]` for a TypedArray canonical numeric index.
+#[optimize(size)]
 pub(super) fn define_own(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -47,6 +48,7 @@ pub(super) fn define_own(
 }
 
 /// Returns the number of integer index keys, or `None` for non-indexed objects.
+#[optimize(size)]
 pub(crate) fn own_index_count(vm: &Vm, id: ObjectId) -> Option<u32> {
     let view = crate::vm::property::typed_view(vm, id)?;
     if view.kind == TYPED_DATA_VIEW {

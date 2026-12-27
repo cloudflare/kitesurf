@@ -68,6 +68,7 @@ pub(super) fn protocol(vm: &mut Vm) -> RegExpProtocol {
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 fn protocol_slow(vm: &mut Vm, proto: Oid, epoch: u32) -> RegExpProtocol {
     // The lookups behind `exec`, `flags` and the flag getters that scripts can replace or
     // observe. While all of them are built in, skipping them changes nothing a script can see.
@@ -609,6 +610,7 @@ impl Units<'_> {
 
 /// Reads the `$` reference at `dollar` and where the template goes on after it. `None` means the
 /// dollar sign stands for itself.
+#[optimize(size)]
 fn reference(t: Units<'_>, dollar: usize, groups: usize, named: bool) -> Option<(Part, usize)> {
     let unit = |at: usize| t.get(at);
     let digit = |at: usize| {
@@ -646,6 +648,7 @@ fn reference(t: Units<'_>, dollar: usize, groups: usize, named: bool) -> Option<
     }
 }
 
+#[optimize(size)]
 pub(super) fn parts_of(template: Units<'_>, groups: usize, named: bool) -> Parts {
     let mut parts = Parts::new();
     let (mut copied, mut at) = (0usize, 0usize);
@@ -727,6 +730,7 @@ impl Output {
     }
 }
 
+#[optimize(size)]
 fn replacer_args(
     vm: &mut Vm,
     host: H<'_>,
@@ -752,6 +756,7 @@ fn replacer_args(
 
 /// Calls the replacer for every match. All matches are known by then, so it does not matter what
 /// the function does to the RegExp.
+#[optimize(size)]
 fn call_replacer(vm: &mut Vm, host: H<'_>, function: V, input: Sid, found: &[RegExpMatch]) -> R<V> {
     with_roots(vm, |vm| {
         vm.root_temp(sv(input));
@@ -781,6 +786,7 @@ fn call_replacer(vm: &mut Vm, host: H<'_>, function: V, input: Sid, found: &[Reg
 
 /// Calls the replacer for capture-free ranges, trying the in-loop driver first.
 /// Falls back to the general callback path for bound, native, or exotic functions.
+#[optimize(size)]
 fn call_replacer_ranges(
     vm: &mut Vm,
     host: H<'_>,
@@ -838,6 +844,7 @@ fn call_replacer_ranges_fallback(
     })
 }
 
+#[optimize(size)]
 fn expand(vm: &mut Vm, input: Sid, template: Sid, found: &[RegExpMatch]) -> R<V> {
     let first = found.first();
     let groups = first.map_or(0, |first| first.captures.len());
@@ -865,6 +872,7 @@ const PLAIN_REPLACE_FLAT_MAX: usize = 256 * 1024;
 /// Expands a `$`-free template across matched ranges in one exact Latin-1 buffer, skipping
 /// `parts_of`, per-match `try_reserve`, and `from_utf8` on ASCII results.
 #[inline(never)]
+#[optimize(size)]
 fn expand_plain_ranges(vm: &mut Vm, input: Sid, template: Sid, ranges: &[Range<u32>]) -> R<V> {
     let both_ascii = vm.heap.strings.is_ascii(input) && vm.heap.strings.is_ascii(template);
     if let (Text::Latin1(in_bytes), Text::Latin1(tpl_bytes)) =
@@ -911,6 +919,7 @@ fn expand_plain_ranges(vm: &mut Vm, input: Sid, template: Sid, ranges: &[Range<u
 /// Expands a template for capture-free ranges without building `RegExpMatch` values.
 /// Parses template references once and appends each match range in order.
 #[inline(never)]
+#[optimize(size)]
 fn expand_ranges(vm: &mut Vm, input: Sid, template: Sid, ranges: &[Range<u32>]) -> R<V> {
     let (text, template) = vm.heap.strings.read_pair(input, template);
     let parts = match template {
@@ -952,6 +961,7 @@ pub(super) fn replace(
 }
 
 #[inline(never)]
+#[optimize(size)]
 fn replace_complex(
     vm: &mut Vm,
     host: H<'_>,

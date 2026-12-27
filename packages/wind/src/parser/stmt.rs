@@ -61,6 +61,7 @@ impl Parser<'_> {
         self.parse_statement_list_inner(stop_at_brace, true)
     }
 
+    #[optimize(size)]
     fn parse_statement_list_inner(
         &mut self,
         stop_at_brace: bool,
@@ -134,6 +135,7 @@ impl Parser<'_> {
         self.parse_statement_pos(pos)
     }
 
+    #[optimize(size)]
     fn parse_statement_pos(&mut self, pos: StmtPos) -> Result<StmtId, JsError> {
         self.push_depth(self.cur.span)?;
         let res = self.parse_statement_inner(pos);
@@ -194,6 +196,7 @@ impl Parser<'_> {
         self.parse_function_declaration(start, is_async, pos.single)
     }
 
+    #[optimize(size)]
     fn parse_statement_inner(&mut self, pos: StmtPos) -> Result<StmtId, JsError> {
         let start = self.cur.span.start;
         match self.cur.kind {

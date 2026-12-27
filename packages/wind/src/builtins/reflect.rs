@@ -53,6 +53,7 @@ pub(crate) fn desc_is_data(desc: &PropDesc) -> bool {
 pub(crate) fn desc_is_generic(desc: &PropDesc) -> bool {
     !desc_is_accessor(desc) && !desc_is_data(desc)
 }
+#[optimize(size)]
 pub(crate) fn complete_descriptor(mut desc: PropDesc) -> PropDesc {
     if desc_is_accessor(&desc) {
         desc.get.get_or_insert(Value::UNDEFINED);
@@ -71,6 +72,7 @@ fn require_object(value: Value, method: &str) -> R<Value> {
     }
     Err(type_error(&format!("{method} called on non-object")))
 }
+#[optimize(size)]
 fn keyed_target(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -91,6 +93,7 @@ pub(crate) fn is_proxy(vm: &Vm, id: ObjectId) -> bool {
     crate::vm::property_cold::is_proxy_object(vm.heap.header(id))
 }
 pub(crate) use crate::vm::property_cold::ensure_dict;
+#[optimize(size)]
 pub(crate) fn ordinary_own_descriptor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -109,6 +112,7 @@ pub(crate) fn ordinary_own_descriptor(
     }
     crate::vm::property_cold::own_descriptor_atom(vm, host, id, atom)
 }
+#[optimize(size)]
 pub(crate) fn object_get_own_descriptor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -121,6 +125,7 @@ pub(crate) fn object_get_own_descriptor(
     }
     ordinary_own_descriptor(vm, host, id, atom)
 }
+#[optimize(size)]
 pub fn object_get(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -139,6 +144,7 @@ pub fn object_get(
         crate::vm::property_cold::get_on_chain(vm, host, id, receiver, atom, false)
     })
 }
+#[optimize(size)]
 pub(crate) fn object_has(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -155,6 +161,7 @@ pub(crate) fn object_has(
         crate::vm::property_cold::has_property_full(vm, host, target, atom)
     })
 }
+#[optimize(size)]
 pub(crate) fn object_delete(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -172,6 +179,7 @@ pub(crate) fn object_delete(
         Ok(result)
     })
 }
+#[optimize(size)]
 fn ordinary_define_own(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -186,6 +194,7 @@ fn ordinary_define_own(
     };
     super::object::define_own(vm, host, id, key, &object_desc)
 }
+#[optimize(size)]
 pub(crate) fn object_define_own(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -215,6 +224,7 @@ pub(crate) fn object_define_own(
         Ok(defined)
     })
 }
+#[optimize(size)]
 fn call_setter(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -229,6 +239,7 @@ fn call_setter(
     vm.call_value_weighted(setter, receiver, &[value], host, 3)?;
     Ok(true)
 }
+#[optimize(size)]
 pub fn object_set(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -320,6 +331,7 @@ pub fn object_set(
         }
     })
 }
+#[optimize(size)]
 pub(crate) fn object_own_keys(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -347,6 +359,7 @@ pub fn object_get_proto(
     let id = object_id(target)?;
     super::object::get_proto(vm, host, id)
 }
+#[optimize(size)]
 pub fn object_set_proto(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -362,6 +375,7 @@ pub fn object_set_proto(
         super::object::set_proto(vm, host, id, proto)
     })
 }
+#[optimize(size)]
 pub(crate) fn object_is_extensible(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -376,6 +390,7 @@ pub(crate) fn object_is_extensible(
         && (header.kind != ObjectKind::Host
             || host.host_is_extensible(vm, header.host_handle())?))
 }
+#[optimize(size)]
 pub(crate) fn object_prevent_extensions(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

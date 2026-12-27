@@ -234,6 +234,7 @@ fn try_plain_ordinary(
 }
 
 /// Lists only visible symbols, scanning the shape or dictionary without touching elements.
+#[optimize(size)]
 fn symbols_into_sink(
     vm: &mut Vm,
     header: ObjHeader,
@@ -509,6 +510,7 @@ fn string_primitive_names(vm: &mut Vm, target: Value) -> R<Value> {
     })
 }
 
+#[optimize(size)]
 fn own_name_values(vm: &mut Vm, host: Host<'_>, target: Value) -> R<Value> {
     let target = nn(target)?;
     let Some(id) = target.as_object() else {
@@ -536,6 +538,7 @@ fn collect_symbol_values(vm: &mut Vm, id: ObjectId, values: &mut Vec<Value>) -> 
     symbols_into_sink(vm, header, false, true, &mut sink)
 }
 
+#[optimize(size)]
 fn own_symbol_values(vm: &mut Vm, host: Host<'_>, target: Value) -> R<Value> {
     let target = nn(target)?;
     let Some(id) = target.as_object() else {
@@ -565,6 +568,7 @@ pub(crate) fn get_names(vm: &mut Vm, host: Host<'_>, args: &[Value], symbols: bo
 /// Returns an empty array for primitives and shaped objects without visible own symbols.
 /// Nullish inputs, proxies, host objects, dictionaries, and symbol-bearing shapes fall back.
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn get_own_property_symbols_shortcut(vm: &mut Vm, argc: u8, first: Value) -> Value {
     if argc == 0 || first.is_nullish() {
         return Value::EMPTY;

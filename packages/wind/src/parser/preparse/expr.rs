@@ -97,6 +97,7 @@ impl Parser<'_> {
     /// Returns `PpArrow::NotArrow` when neither form begins here.
     #[cold]
     #[inline(never)]
+    #[optimize(size)]
     fn pp_try_arrow_or_yield(&mut self, pp: &mut PpState, allow_in: bool) -> PpArrow {
         if self.at_ident() {
             let arrow_ahead =
@@ -583,6 +584,7 @@ impl Parser<'_> {
     }
 
     #[inline(never)]
+    #[optimize(size)]
     fn pp_ident_lazy(&mut self, pp: &mut PpState, sp: Span, first: u8) -> Option<Lhs> {
         let atom = self.intern_plain_ident(sp);
         self.note_lazy_ref(atom);
@@ -595,6 +597,7 @@ impl Parser<'_> {
     }
 
     #[inline(never)]
+    #[optimize(size)]
     fn pp_check_fast_ident(&mut self, pp: &mut PpState, sp: Span) -> Option<Lhs> {
         if let Err(err) = self.check_identifier_reference(Atom::INVALID, sp, false) {
             return pp.fail_none(err);

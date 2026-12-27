@@ -91,6 +91,7 @@ fn read_omit_padding(vm: &mut Vm, host: Host<'_>, options: Value) -> R<bool> {
 }
 #[cfg(not(feature = "local-base64-hex"))]
 #[rustfmt::skip]
+#[optimize(size)]
 fn normalized_options(vm: &mut Vm, alphabet: Alphabet, omit_padding: bool) -> R<Value> {
     if alphabet == Alphabet::Base64 && !omit_padding { return Ok(Value::UNDEFINED); }
     with_roots(vm, |vm| {
@@ -146,6 +147,7 @@ fn padding_bits_ok(chunk: &[u8; 4], have: usize) -> bool {
 }
 #[cfg(feature = "local-base64-hex")]
 #[rustfmt::skip]
+#[optimize(size)]
 fn decode_base64(units: &[u16], alphabet: Alphabet, handling: LastChunkHandling, max_length: usize) -> Decoded {
     let len = units.len();
     let (mut read, mut bytes, mut last_boundary) = (0usize, Vec::new(), 0usize);
@@ -193,6 +195,7 @@ fn decode_base64(units: &[u16], alphabet: Alphabet, handling: LastChunkHandling,
 }
 #[cfg(feature = "local-base64-hex")]
 #[rustfmt::skip]
+#[optimize(size)]
 fn decode_hex(units: &[u16], max_length: usize) -> Decoded {
     let len = units.len();
     if !len.is_multiple_of(2) { return Decoded::fail(Vec::new(), 0); }

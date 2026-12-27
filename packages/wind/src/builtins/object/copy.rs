@@ -81,6 +81,7 @@ pub(crate) fn copy_cached_keys(vm: &mut Vm, id: ObjectId) -> Value {
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 fn intern_dict_key_id(
     strings: &mut StringArena,
     key_strings: &mut Vec<StringId>,
@@ -94,6 +95,7 @@ fn intern_dict_key_id(
 }
 
 #[inline(always)]
+#[optimize(size)]
 fn resolve_dict_key_id(
     strings: &mut StringArena,
     key_strings: &mut Vec<StringId>,
@@ -261,6 +263,7 @@ fn entries_fast_overflow(
 
 /// Builds `Object.fromEntries` for an intact plain `Map` or a small dense array of dense pairs.
 /// Returns `None` so exotic iterables, index keys, and side effects stay on the general path.
+#[optimize(size)]
 pub(super) fn from_entries_fast(vm: &mut Vm, host: Host<'_>, iterable: Value) -> R<Option<Value>> {
     let Some(id) = iterable.as_object() else {
         return Ok(None);
@@ -354,6 +357,7 @@ pub(super) fn from_entries_fast(vm: &mut Vm, host: Host<'_>, iterable: Value) ->
 
 /// Reads entries directly from an intact `Map` with non-index string or symbol keys so callers
 /// avoid allocating a map iterator, pair arrays, and step objects for every entry.
+#[optimize(size)]
 fn from_entries_map_fast(vm: &mut Vm, iterable: Value, id: ObjectId) -> Option<Value> {
     if !crate::vm::is_plain_map(vm, id) {
         return None;
@@ -389,6 +393,7 @@ fn from_entries_map_fast(vm: &mut Vm, iterable: Value, id: ObjectId) -> Option<V
     alloc_shaped_from_entries(vm, iterable, shape, &pairs)
 }
 
+#[optimize(size)]
 fn collect_map_atom_entries(
     vm: &mut Vm,
     payload: u32,
@@ -414,6 +419,7 @@ fn collect_map_atom_entries(
 /// Restricts the fast path to non-index string and symbol keys because `Map` deduplicates them
 /// losslessly by UTF-16 or identity, guaranteeing unique shape transitions without side effects.
 #[inline(always)]
+#[optimize(size)]
 fn map_key_atom(strings: &mut StringArena, atoms: &mut AtomTable, key: Value) -> Option<Atom> {
     if let Some(str_id) = key.as_string() {
         let atom = match strings.key_atom(str_id) {
@@ -436,6 +442,7 @@ fn map_key_atom(strings: &mut StringArena, atoms: &mut AtomTable, key: Value) ->
 
 /// Allocates the result at its final slab class and writes slots directly before setting the
 /// shape, rooting `iterable` under `gc_zeal` so every copied map value stays alive.
+#[optimize(size)]
 fn alloc_shaped_from_entries(
     vm: &mut Vm,
     iterable: Value,

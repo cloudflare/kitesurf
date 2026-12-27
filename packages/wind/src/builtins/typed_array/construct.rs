@@ -83,6 +83,7 @@ fn f64_le_bytes(value: f64) -> [u8; 8] {
     bits.to_le_bytes()
 }
 
+#[optimize(size)]
 fn encode_into<T: Copy>(kind: Kind, items: &[T], bytes: &mut [u8], to_f64: impl Fn(T) -> f64) {
     match kind {
         Kind::Float32 => {
@@ -109,6 +110,7 @@ fn encode_into<T: Copy>(kind: Kind, items: &[T], bytes: &mut [u8], to_f64: impl 
     }
 }
 
+#[optimize(size)]
 fn plain_numeric_array_bytes(vm: &mut Vm, id: ObjectId, kind: Kind) -> Option<R<Vec<u8>>> {
     if kind.is_bigint() || vm.heap.kind_of(id) != ObjectKind::Array || !array_fast_path_ok(vm, id) {
         return None;

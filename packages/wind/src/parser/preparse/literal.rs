@@ -137,6 +137,7 @@ impl Parser<'_> {
         })
     }
 
+    #[optimize(size)]
     fn pp_object_member_mods(&mut self, pp: &mut PpState) -> Option<(bool, bool, u8)> {
         let (mut is_async, mut is_gen) = (false, false);
         if self.at_async_keyword() {
@@ -183,6 +184,7 @@ impl Parser<'_> {
         Some((is_async, is_gen, acc))
     }
 
+    #[optimize(size)]
     fn pp_object_prop(
         &mut self,
         pp: &mut PpState,
@@ -230,6 +232,7 @@ impl Parser<'_> {
         Some(())
     }
 
+    #[optimize(size)]
     fn pp_object_eval_or_args(
         &mut self,
         pp: &mut PpState,

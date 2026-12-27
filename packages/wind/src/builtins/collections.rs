@@ -379,6 +379,7 @@ fn set_iter_next(vm: &mut Vm, _host: Host<'_>, this: Value, _a: &[Value]) -> R<V
     iter_next(vm, this, IterKind::Set)
 }
 
+#[optimize(size)]
 fn map_group_by(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<Value> {
     let items = arg(args, 0);
     let callback = arg(args, 1);
@@ -422,6 +423,7 @@ fn map_group_by(vm: &mut Vm, host: Host<'_>, _this: Value, args: &[Value]) -> R<
     outcome.map(|()| map_value)
 }
 
+#[optimize(size)]
 fn group_into_map(vm: &mut Vm, host: Host<'_>, map_id: ObjectId, key: Value, item: Value) -> R<()> {
     let payload = vm.heap.header(map_id).payload as u32;
     if let Some(group) = map_value(vm, payload, key)

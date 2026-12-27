@@ -119,6 +119,7 @@ pub(super) struct SourceTable {
 }
 
 impl SourceTables {
+    #[optimize(size)]
     fn index_of(&mut self, source: &SourceText) -> usize {
         // A hit moves its table to the end, so eviction drops the least recent source.
         if let Some(known) = self

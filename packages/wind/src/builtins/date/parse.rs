@@ -42,6 +42,7 @@ fn parse_ascii_u32(bytes: &[u8]) -> Option<u32> {
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn parse_digits(bytes: &[u8], pos: usize, count: usize) -> Option<(u32, usize)> {
     let digits = bytes.get(pos..pos + count)?;
     if !digits.iter().all(|byte| byte.is_ascii_digit()) {
@@ -54,6 +55,7 @@ fn parse_digits(bytes: &[u8], pos: usize, count: usize) -> Option<(u32, usize)> 
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn parse_iso_year(bytes: &[u8]) -> Option<(i64, usize)> {
     let first = *bytes.first()?;
     if first != b'+' && first != b'-' {
@@ -72,6 +74,7 @@ fn parse_iso_year(bytes: &[u8]) -> Option<(i64, usize)> {
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn parse_iso_offset(bytes: &[u8], pos: usize) -> Option<(f64, usize)> {
     let sign = if bytes[pos] == b'-' { -1.0 } else { 1.0 };
     let (hours, after_hours) = parse_digits(bytes, pos + 1, 2)?;
@@ -88,6 +91,7 @@ fn parse_iso_offset(bytes: &[u8], pos: usize) -> Option<(f64, usize)> {
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn make_time_value(
     year: i64,
     month: u32,
@@ -106,6 +110,7 @@ fn make_time_value(
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn parse_iso_time_fields(bytes: &[u8], mut pos: usize) -> Option<((u32, u32, u32, u32), usize)> {
     let (hour, next) = parse_digits(bytes, pos, 2)?;
     if hour > 24 || bytes.get(next) != Some(&b':') {
@@ -143,6 +148,7 @@ fn parse_iso_time_fields(bytes: &[u8], mut pos: usize) -> Option<((u32, u32, u32
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn fractional_millis(digits: &[u8]) -> u32 {
     let mut value = 0u32;
     for index in 0..3 {
@@ -155,6 +161,7 @@ fn fractional_millis(digits: &[u8]) -> u32 {
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn parse_iso(input: &str, local_offset_ms: i32) -> Option<f64> {
     let bytes = input.as_bytes();
     let (year, mut pos) = parse_iso_year(bytes)?;
@@ -212,6 +219,7 @@ fn all_digits(text: &str) -> bool {
 /// Borrows comment-free ASCII date text and allocates only when comments, commas, or `)` appear.
 /// Keeps the common `new Date("January ...")` path free of `String` allocation and copies.
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn strip_comments(input: &str) -> Cow<'_, str> {
     if !input
         .as_bytes()
@@ -246,6 +254,7 @@ fn strip_comments_alloc(input: &str) -> Cow<'_, str> {
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn month_index(token: &str) -> Option<u32> {
     let bytes = token.as_bytes();
     if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() {
@@ -276,6 +285,7 @@ fn month_index(token: &str) -> Option<u32> {
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn is_weekday_name(token: &str) -> bool {
     let bytes = token.as_bytes();
     if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() {
@@ -293,6 +303,7 @@ fn is_weekday_name(token: &str) -> bool {
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn named_zone(token: &str) -> Option<i32> {
     const ZONES: [(&str, i32); 9] = [
         ("Z", 0),
@@ -323,6 +334,7 @@ fn parse_two_digit_or_one(text: &str) -> Option<u32> {
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn parse_offset_token(token: &str) -> Option<i32> {
     let sign = match *token.as_bytes().first()? {
         b'+' => 1,
@@ -360,6 +372,7 @@ struct LegacyFields {
 
 #[cfg(feature = "local-date-parse")]
 impl LegacyFields {
+    #[optimize(size)]
     fn set_date(&mut self, month: i64, day: i64, year: Option<i64>) -> Option<()> {
         if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
             return None;
@@ -375,6 +388,7 @@ impl LegacyFields {
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn process_time_token(token: &str, fields: &mut LegacyFields) -> Option<()> {
     let (time_part, zone_part) = token
         .as_bytes()
@@ -433,6 +447,7 @@ fn classify_numeric_part(part: &str) -> Option<(u32, usize)> {
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn classify_date_part(part: &str, index: usize) -> Option<(i64, usize)> {
     if index == 0
         && let Some(rest) = part.strip_prefix('+').or_else(|| part.strip_prefix('-'))
@@ -536,6 +551,7 @@ fn process_zone_token(token: &str, fields: &mut LegacyFields) -> Option<()> {
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn process_token(token: &str, fields: &mut LegacyFields) -> Option<()> {
     let bytes = token.as_bytes();
     if bytes.contains(&b':') {
@@ -582,6 +598,7 @@ fn process_token(token: &str, fields: &mut LegacyFields) -> Option<()> {
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn apply_standalone_numbers(fields: &mut LegacyFields) {
     if fields.numbers.is_empty() {
         return;
@@ -610,6 +627,7 @@ fn apply_standalone_numbers(fields: &mut LegacyFields) {
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn legacy_result(fields: LegacyFields, local_offset_ms: i32) -> Option<f64> {
     let raw_hour = fields.hour.unwrap_or(0);
     let hour = match fields.ampm {
@@ -652,6 +670,7 @@ fn legacy_result(fields: LegacyFields, local_offset_ms: i32) -> Option<f64> {
 }
 
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 fn parse_legacy(input: &str, local_offset_ms: i32) -> Option<f64> {
     let stripped = strip_comments(input);
     let mut fields = LegacyFields::default();
@@ -686,6 +705,7 @@ pub fn parse_date(input: &str) -> f64 {
 
 /// Parses an ECMAScript date string, treating zone-less times as local time with `offset_ms`.
 #[cfg(feature = "local-date-parse")]
+#[optimize(size)]
 pub fn parse_date_with_offset(input: &str, local_tz_offset_ms: i32) -> f64 {
     let trimmed = input.trim_ascii();
     if trimmed.is_empty() {

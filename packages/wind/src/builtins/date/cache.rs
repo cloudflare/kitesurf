@@ -35,6 +35,7 @@ impl DateParts {
         millis: 0,
     };
 
+    #[optimize(size)]
     fn from_local_ms(local_ms: i64) -> Self {
         let days = local_ms.div_euclid(86_400_000);
         let rem = local_ms.rem_euclid(86_400_000) as u32;
@@ -76,6 +77,7 @@ thread_local! {
 /// Returns the cached calendar breakdown for `local_ms`, recomputing only on a miss.
 /// Callers pass finite clipped timestamps so integer division stays exact.
 #[inline]
+#[optimize(size)]
 pub(crate) fn parts(local_ms: i64) -> DateParts {
     LAST_PARTS.with(|cell| {
         let cached = cell.get();

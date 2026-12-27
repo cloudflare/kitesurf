@@ -131,6 +131,7 @@ impl Parser<'_> {
 
     #[cold]
     #[inline(never)]
+    #[optimize(size)]
     pub(super) fn unexpected_token(&self, token: Token) -> PError {
         let text = self.slice(token.span);
         let message = match token.kind {
@@ -161,6 +162,7 @@ impl Parser<'_> {
     /// of an async function that is its operand.
     #[cold]
     #[inline(never)]
+    #[optimize(size)]
     pub(super) fn unfinished_statement(&self) -> PError {
         let bytes = self.source.as_bytes();
         let mut end = (self.cur.span.start as usize).min(bytes.len());

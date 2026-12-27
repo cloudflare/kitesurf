@@ -62,6 +62,7 @@ fn hex_val(u: u16) -> Option<u16> {
     }
 }
 
+#[optimize(size)]
 fn is_non_ascii_single(units: &[u16]) -> bool {
     let valid = |v: u16| v >= 0x80 && !(0xD800..=0xDFFF).contains(&v);
     match units {
@@ -90,6 +91,7 @@ fn is_plain_ascii(b: u8) -> bool {
     b < 0x80 && !b"^$\\.*+?()[]{}|".contains(&b)
 }
 
+#[optimize(size)]
 fn decode_class_escape(b: u8) -> Option<u8> {
     match b {
         b't' => Some(b'\t'),
@@ -111,6 +113,7 @@ fn parse_single_ascii_atom(slice: &[u8]) -> Option<u8> {
     }
 }
 
+#[optimize(size)]
 fn parse_edge_or_leading_byte(pat: &[u8]) -> Option<FastAsciiClass> {
     if pat.first() != Some(&b'^') {
         return None;
@@ -137,6 +140,7 @@ fn parse_class_item(inner: &[u8], at: usize) -> Option<(u8, usize)> {
     (b != b']').then_some((b, at + 1))
 }
 
+#[optimize(size)]
 fn parse_ascii_class(pat: &[u8]) -> Option<FastAsciiClass> {
     let (body, plus) = match pat.split_last() {
         Some((&b'+', head)) if head.first() == Some(&b'[') => (head, true),
@@ -286,6 +290,7 @@ impl FastAsciiClass {
         )
     }
 
+    #[optimize(size)]
     pub(super) fn from_pattern(units: &[u16], flags: RegExpFlags) -> Option<Self> {
         if flags.0 & (RegExpFlags::STICKY | RegExpFlags::HAS_INDICES) != 0 {
             return None;

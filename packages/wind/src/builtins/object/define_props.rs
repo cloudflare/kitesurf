@@ -34,6 +34,7 @@ struct PlainProp {
 }
 
 #[inline(always)]
+#[optimize(size)]
 fn read_plain_prop_desc(vm: &mut Vm, desc_id: ObjectId) -> Option<PlainPropKind> {
     let out = scan_desc(vm, desc_id)?;
     if !out.set.is_undefined() {
@@ -55,6 +56,7 @@ fn read_plain_prop_desc(vm: &mut Vm, desc_id: ObjectId) -> Option<PlainPropKind>
     }
 }
 
+#[optimize(size)]
 fn collect_plain_props(vm: &mut Vm, props_id: ObjectId) -> Option<Vec<PlainProp>> {
     if vm.global_object == Some(props_id) {
         return None;
@@ -95,6 +97,7 @@ fn collect_plain_props(vm: &mut Vm, props_id: ObjectId) -> Option<Vec<PlainProp>
 
 type PlannedSlots = (ShapeId, SmallVec<[(u16, Value); 8]>, bool);
 
+#[optimize(size)]
 fn plan_plain_props(
     vm: &mut Vm,
     start_shape: ShapeId,
@@ -126,6 +129,7 @@ fn plan_plain_props(
 }
 
 #[inline(always)]
+#[optimize(size)]
 fn write_planned_slots(vm: &mut Vm, id: ObjectId, inline_cap: u16, slots: &[(u16, Value)]) -> bool {
     if slots.last().is_some_and(|&(offset, _)| offset < inline_cap) {
         for &(offset, val) in slots {
@@ -146,6 +150,7 @@ fn write_planned_slots(vm: &mut Vm, id: ObjectId, inline_cap: u16, slots: &[(u16
 /// Allocates an ordinary object for `Object.create` and defines plain shaped descriptors in
 /// one pass; non-object prototypes and non-plain descriptor bags fall back to `object_create`.
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn create_shortcut(vm: &mut Vm, argc: u8, first: Value, second: Value) -> Value {
     if argc == 0 {
         return Value::EMPTY;
@@ -191,6 +196,7 @@ pub(crate) fn create_shortcut(vm: &mut Vm, argc: u8, first: Value, second: Value
 /// Defines new non-index plain data or getter-only properties for `Object.defineProperties`.
 /// Existing keys, setters, non-plain targets, or invalid descriptors fall back unmutated.
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn define_properties_shortcut(
     vm: &mut Vm,
     argc: u8,

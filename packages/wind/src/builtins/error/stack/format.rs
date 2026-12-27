@@ -237,6 +237,7 @@ fn append_frames_fast(
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 fn load_unresident_frames(vm: &mut Vm, slot: u32) {
     let frames: Frames = match vm.heap.stack_traces.get_raw(slot) {
         Some(StackTraceData::Frames(frames, _)) => frames.clone(),

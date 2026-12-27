@@ -50,6 +50,7 @@ pub(super) struct ScannedDesc {
     pub(super) has_accessor: bool,
 }
 
+#[optimize(size)]
 pub(super) fn scan_desc(vm: &mut Vm, desc_id: ObjectId) -> Option<ScannedDesc> {
     if vm.global_object == Some(desc_id) {
         return None;
@@ -552,6 +553,7 @@ fn update_existing_accessor_in_shape(
 }
 
 #[inline(always)]
+#[optimize(size)]
 fn plain_prop_atom(vm: &mut Vm, prop: Value) -> Option<Atom> {
     if let Some(symbol) = prop.as_symbol() {
         return Some(Atom::from_symbol(symbol));
@@ -579,6 +581,7 @@ fn plain_prop_atom(vm: &mut Vm, prop: Value) -> Option<Atom> {
 /// Defines a new non-index data property on an extensible ordinary object without full
 /// builtin dispatch; non-plain targets, descriptors, existing keys, or index keys bail out.
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn define_property_shortcut(
     vm: &mut Vm,
     target: Value,
@@ -680,6 +683,7 @@ fn read_field(vm: &mut Vm, host: Host<'_>, id: ObjectId, field: Atom) -> R<Optio
     object_get(vm, host, value, field, value).map(Some)
 }
 
+#[optimize(size)]
 fn entry_to_prop(entry: OwnEntry) -> PropDesc {
     let flags = entry.flags;
     let (enumerable, configurable) = (

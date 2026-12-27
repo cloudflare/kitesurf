@@ -191,6 +191,7 @@ fn access_index(vm: &mut Vm, host: Host<'_>, target: &Target, value: Value) -> R
 }
 
 /// Revalidates the view after argument conversions, which may have resized or detached it.
+#[optimize(size)]
 fn revalidate_access(
     vm: &mut Vm,
     host: Host<'_>,

@@ -74,6 +74,7 @@ impl Parser<'_> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(super) fn pp_stmt(
         &mut self,
         pp: &mut PpState,
@@ -89,6 +90,7 @@ impl Parser<'_> {
         res
     }
 
+    #[optimize(size)]
     fn pp_paren_expr(&mut self, pp: &mut PpState) -> bool {
         if !self.pp_expect_punct(pp, Punct::LParen) {
             return false;
@@ -671,6 +673,7 @@ impl Parser<'_> {
         tail
     }
 
+    #[optimize(size)]
     fn pp_var_decls(
         &mut self,
         pp: &mut PpState,
@@ -797,6 +800,7 @@ impl Parser<'_> {
         }
     }
 
+    #[optimize(size)]
     pub(super) fn pp_prop_key(&mut self, pp: &mut PpState) -> PResult<bool> {
         match self.cur.kind {
             TokenKind::BigInt => {

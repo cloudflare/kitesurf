@@ -124,6 +124,7 @@ enum TplPart {
     After,
 }
 
+#[optimize(size)]
 fn parse_tpl_parts(tpl: &[u8], groups: usize) -> SmallVec<[TplPart; 4]> {
     let mut parts = SmallVec::new();
     let (mut copied, mut at) = (0usize, 0usize);
@@ -141,6 +142,7 @@ fn parse_tpl_parts(tpl: &[u8], groups: usize) -> SmallVec<[TplPart; 4]> {
     parts
 }
 
+#[optimize(size)]
 fn tpl_reference(tpl: &[u8], dollar: usize, groups: usize) -> Option<(TplPart, usize)> {
     let after = dollar + 2;
     let digit = |at: usize| {

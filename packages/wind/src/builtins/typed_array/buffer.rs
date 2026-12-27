@@ -96,6 +96,7 @@ pub(super) fn dv_buffer(vm: &mut Vm, _: HostRef<'_>, this: Value, _: &[Value]) -
     Ok(Value::from_object(buf))
 }
 
+#[optimize(size)]
 fn dv_refresh(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -132,6 +133,7 @@ enum DvOp {
     Set(TypedElement),
 }
 
+#[optimize(size)]
 fn dv_access(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Value], magic: u16) -> R<Value> {
     let Some(kind) = Kind::from_code((magic / 2) as u8) else {
         return Err(te("invalid DataView kind"));
@@ -261,6 +263,7 @@ pub(super) fn register_dv_methods(vm: &mut Vm, host: HostRef<'_>, p: Value) {
     install_methods(vm, host, p, DV_METHODS);
 }
 
+#[optimize(size)]
 fn buffer_receiver(vm: &Vm, this: Value, shared: bool) -> R<ObjectId> {
     let id = this
         .as_object()
@@ -277,6 +280,7 @@ fn to_index_wide(vm: &mut Vm, host: HostRef<'_>, value: Value) -> R<u64> {
     Ok(bounded_trunc(vm, host, value, MAX_INDEX, "Invalid array buffer length")? as u64)
 }
 
+#[optimize(size)]
 fn max_option(vm: &mut Vm, host: HostRef<'_>, options: Value, len: u64) -> R<Option<u64>> {
     if !options.is_object() {
         return Ok(None);
@@ -351,6 +355,7 @@ pub(super) fn sab_ctor(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Valu
     buffer_ctor(vm, host, this, args, true, TAG_SAB)
 }
 
+#[optimize(size)]
 fn buffer_info(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -366,6 +371,7 @@ fn buffer_info(
 
 /// Reads a buffer field by magic tag: 0/5 byteLength, 1/6 maxByteLength,
 /// 2 resizable, 3 detached, 4 immutable, 7 growable.
+#[optimize(size)]
 pub(super) fn buffer_field_getter(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -396,6 +402,7 @@ pub(super) fn buffer_field_getter(
     })
 }
 
+#[optimize(size)]
 fn buffer_slice(
     vm: &mut Vm,
     host: HostRef<'_>,
@@ -494,6 +501,7 @@ pub(super) fn sab_slice(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Val
     buffer_slice(vm, host, this, args, true)
 }
 
+#[optimize(size)]
 pub(super) fn ab_slice_to_immutable(
     vm: &mut Vm,
     host: HostRef<'_>,

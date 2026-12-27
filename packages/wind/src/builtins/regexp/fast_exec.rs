@@ -224,6 +224,7 @@ fn finish_exec_captures(vm: &mut Vm, input: Sid, packed: u64, intrinsic_proto: b
     })
 }
 
+#[optimize(size)]
 fn finish_slow_hit(
     vm: &mut Vm,
     input: Sid,
@@ -246,6 +247,7 @@ fn finish_slow_hit(
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
+#[optimize(size)]
 fn exec_shortcut_slow(
     vm: &mut Vm,
     id: Oid,

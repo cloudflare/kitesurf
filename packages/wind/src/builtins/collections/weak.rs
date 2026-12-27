@@ -66,6 +66,7 @@ pub(super) fn set_proto_entry(
     let _ = crate::vm::property::add_property(vm, id, atom, flags, value);
 }
 
+#[optimize(size)]
 pub(super) fn this_object_payload(
     vm: &Vm,
     this: Value,
@@ -93,6 +94,7 @@ pub(super) fn this_payload(vm: &Vm, this: Value, kind: ObjectKind, method: &'sta
     this_object_payload(vm, this, kind, method).map(|(_, p)| p)
 }
 
+#[optimize(size)]
 pub(super) fn require_new(vm: &Vm, this: Value, name: &str) -> R<()> {
     let ok = this
         .as_object()
@@ -106,6 +108,7 @@ pub(super) fn require_new(vm: &Vm, this: Value, name: &str) -> R<()> {
     ))
 }
 
+#[optimize(size)]
 pub(super) fn global_proto(vm: &mut Vm, host: Host<'_>, name: &str) -> R<ObjectId> {
     let atom = vm.atoms.intern(name);
     let ctor = vm
@@ -119,6 +122,7 @@ pub(super) fn global_proto(vm: &mut Vm, host: Host<'_>, name: &str) -> R<ObjectI
         .ok_or_else(|| err(ErrorKind::TypeError, "prototype missing"))
 }
 
+#[optimize(size)]
 pub(super) fn ctor_proto(vm: &mut Vm, host: Host<'_>, this: Value, name: &str) -> R<ObjectId> {
     if let Some(id) = this.as_object() {
         let header = vm.heap.header(id);
@@ -150,6 +154,7 @@ fn iterator_method(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
     get_property(vm, host, value, Atom::from_symbol(SYMBOL_ITERATOR))
 }
 
+#[optimize(size)]
 pub(super) fn close_iterator(vm: &mut Vm, host: Host<'_>, iterator: Value) -> R<()> {
     if iterator.as_object().is_none() {
         return Err(err(ErrorKind::TypeError, "iterator is not an object"));
@@ -171,6 +176,7 @@ pub(super) fn close_iterator(vm: &mut Vm, host: Host<'_>, iterator: Value) -> R<
     Ok(())
 }
 
+#[optimize(size)]
 fn close_on_error(vm: &mut Vm, host: Host<'_>, iterator: Value, error: JsError) -> JsError {
     let thrown = vm.take_thrown_value(&error);
     let base = vm.enter_roots();
@@ -194,6 +200,7 @@ pub(super) fn iterator_next(vm: &mut Vm, host: Host<'_>, iterator: Value) -> R<V
     Ok(next)
 }
 
+#[optimize(size)]
 pub(super) fn iterator_step_value(
     vm: &mut Vm,
     host: Host<'_>,
@@ -223,6 +230,7 @@ pub(super) fn iterator_step_value(
 }
 pub(super) type Sink<'a, 'b> = dyn FnMut(&mut Vm, Host<'_>, Value) -> R<()> + 'a;
 
+#[optimize(size)]
 pub(crate) fn for_each_iterable(
     vm: &mut Vm,
     host: Host<'_>,
@@ -307,6 +315,7 @@ impl CollectionKind {
 }
 
 /// Builds a collection from the iterable in args[0] through the target's adder method.
+#[optimize(size)]
 pub(super) fn construct_collection(
     vm: &mut Vm,
     host: Host<'_>,
@@ -366,6 +375,7 @@ pub(super) fn construct_collection(
     outcome.map(|()| target)
 }
 
+#[optimize(size)]
 pub(super) fn can_be_held_weakly(vm: &Vm, value: Value) -> bool {
     if value.as_object().is_some() {
         return true;
@@ -400,6 +410,7 @@ pub(super) fn weak_map_get_value(vm: &Vm, payload: u32, key: Value) -> Option<Va
 }
 
 #[inline(always)]
+#[optimize(size)]
 pub(crate) fn weak_map_shortcut(vm: &mut Vm, this: Value, key: Value, has_only: bool) -> Value {
     let Some(id) = this.as_object() else {
         return Value::EMPTY;
@@ -418,6 +429,7 @@ pub(crate) fn weak_map_shortcut(vm: &mut Vm, this: Value, key: Value, has_only: 
 }
 
 #[inline(never)]
+#[optimize(size)]
 fn weak_map_shortcut_miss(vm: &mut Vm, map: u32, key: Value, has_only: bool) -> Value {
     let found = vm
         .heap
@@ -437,6 +449,7 @@ fn weak_map_shortcut_miss(vm: &mut Vm, map: u32, key: Value, has_only: bool) -> 
 /// Checks `WeakSet.prototype.has` for object keys without entering `call_native_slow`.
 /// Non-WeakSet receivers and non-object keys return `Value::EMPTY` for the full built-in.
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn weak_set_shortcut(vm: &Vm, this: Value, key: Value) -> Value {
     let Some(id) = this.as_object() else {
         return Value::EMPTY;
@@ -456,6 +469,7 @@ pub(crate) fn weak_set_shortcut(vm: &Vm, this: Value, key: Value) -> Value {
 /// Adds an object key to a `WeakSet` without entering `call_native_slow`.
 /// Non-WeakSet receivers and non-object keys return `Value::EMPTY` for the full built-in.
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn weak_set_add_shortcut(vm: &mut Vm, this: Value, key: Value) -> Value {
     let Some(id) = this.as_object() else {
         return Value::EMPTY;
@@ -483,6 +497,7 @@ pub(crate) fn weak_set_add_shortcut(vm: &mut Vm, this: Value, key: Value) -> Val
 }
 
 /// Allocates a collection object whose state lives in an arena at `raw`.
+#[optimize(size)]
 pub(super) fn alloc_payload_object(
     vm: &mut Vm,
     kind: ObjectKind,
@@ -535,6 +550,7 @@ fn weak_map_has(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Val
     Ok(bool_value(found))
 }
 
+#[optimize(size)]
 fn weak_map_delete(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = this_payload(vm, this, ObjectKind::WeakMap, "WeakMap.prototype.delete")?;
     let key = arg(args, 0);
@@ -556,6 +572,7 @@ fn weak_set_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<
     construct_collection(vm, host, CollectionKind::WeakSet, this, args)
 }
 
+#[optimize(size)]
 fn weak_set_add(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = this_payload(vm, this, ObjectKind::WeakSet, "WeakSet.prototype.add")?;
     let value = arg(args, 0);
@@ -568,6 +585,7 @@ fn weak_set_add(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Val
     Ok(this)
 }
 
+#[optimize(size)]
 fn weak_set_has(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = this_payload(vm, this, ObjectKind::WeakSet, "WeakSet.prototype.has")?;
     let value = arg(args, 0);
@@ -580,6 +598,7 @@ fn weak_set_has(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Val
     ))
 }
 
+#[optimize(size)]
 fn weak_set_delete(vm: &mut Vm, _h: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = this_payload(vm, this, ObjectKind::WeakSet, "WeakSet.prototype.delete")?;
     let value = arg(args, 0);

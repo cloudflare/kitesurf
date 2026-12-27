@@ -61,6 +61,7 @@ impl GeneratorRecord {
     pub fn is_done(&self) -> bool {
         self.state == GeneratorState::Completed
     }
+    #[optimize(size)]
     pub fn next(&mut self, sent: Value) -> Result<GeneratorAction, JsError> {
         match self.state {
             GeneratorState::Completed => Ok(GeneratorAction::Done(Value::UNDEFINED)),
@@ -81,6 +82,7 @@ impl GeneratorRecord {
         self.state = GeneratorState::Completed;
         Ok(GeneratorAction::Done(value))
     }
+    #[optimize(size)]
     pub fn throw(&mut self, error: Value) -> Result<GeneratorAction, JsError> {
         match self.state {
             GeneratorState::Executing => {
@@ -111,6 +113,7 @@ impl GeneratorRecord {
     }
 }
 
+#[optimize(size)]
 fn native_set_function_source(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -134,6 +137,7 @@ pub(crate) fn mark_dynamic_ctor(vm: &mut Vm, value: Value) {
     }
 }
 
+#[optimize(size)]
 fn async_from_sync_create(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,

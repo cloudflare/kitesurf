@@ -25,6 +25,7 @@ const KELVIN: u32 = 0x212A;
 
 /// Reads one member of a class: its character, if it has another case, and its length. `None`
 /// stands for the rest outside ASCII and for escapes that nobody writes in a class.
+#[optimize(size)]
 fn member(class: &[u32]) -> Option<(Option<u32>, usize)> {
     let first = *class.first()?;
     let (value, length) = if first != u32::from(b'\\') {
@@ -52,6 +53,7 @@ fn member(class: &[u32]) -> Option<(Option<u32>, usize)> {
 
 /// The other case of every letter in a class, as ranges. They go in front of the members, where
 /// they cannot form a range with a `-` that stands at either end.
+#[optimize(size)]
 fn other_cases(mut class: &[u32]) -> Option<Vec<u32>> {
     let mut out = Vec::new();
     while !class.is_empty() {
@@ -91,6 +93,7 @@ fn class_length(class: &[u32]) -> Option<usize> {
 
 /// Whether a group such as `(?-i:` switches flags. A class inside of it can need both cases of its
 /// letters or not, and telling which would take a parser.
+#[optimize(size)]
 fn modifier_changes_i(pattern: &[u32], start: usize) -> Option<bool> {
     let mut at = start;
     let mut valid = false;
@@ -110,6 +113,7 @@ fn modifier_changes_i(pattern: &[u32], start: usize) -> Option<bool> {
     None
 }
 
+#[optimize(size)]
 fn has_modifiers(pattern: &[u32]) -> bool {
     let mut index = 0usize;
     while index + 2 < pattern.len() {
@@ -130,6 +134,7 @@ fn has_modifiers(pattern: &[u32]) -> bool {
 
 /// Turns the flag off for ASCII classes and writes both cases of their letters instead. Nothing
 /// outside ASCII equals an ASCII letter here, so such a class then has all of its members.
+#[optimize(size)]
 pub(super) fn spell_out_classes(mut pattern: &[u32]) -> Vec<u32> {
     if has_modifiers(pattern) {
         return pattern.to_vec();

@@ -14,6 +14,7 @@ use crate::vm::{NATIVE_WORK_PER_STEP, Vm};
 
 use super::weak::{Host, is_callable_value, this_payload};
 
+#[optimize(size)]
 pub(super) fn cleanup_some(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let payload = this_payload(
         vm,
@@ -32,6 +33,7 @@ pub(super) fn cleanup_some(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Val
     Ok(Value::UNDEFINED)
 }
 
+#[optimize(size)]
 fn cleanup_registry(vm: &mut Vm, host: Host<'_>, payload: u32, callback: Value) -> R<()> {
     let Some(data) = vm.heap.finalization_registries.get_raw(payload) else {
         return Ok(());
@@ -67,6 +69,7 @@ fn cleanup_registry(vm: &mut Vm, host: Host<'_>, payload: u32, callback: Value) 
     Ok(())
 }
 
+#[optimize(size)]
 fn run_cleanup_job(vm: &mut Vm, host: Host<'_>, job: Value) -> R<()> {
     let Some(registry) = job.as_object() else {
         return Ok(());
@@ -84,6 +87,7 @@ fn run_cleanup_job(vm: &mut Vm, host: Host<'_>, job: Value) -> R<()> {
 
 /// Runs the cleanup jobs queued before the call; hosts call it after a microtask checkpoint.
 /// A throw ends the run with the error to report and leaves the unfinished jobs queued.
+#[optimize(size)]
 pub fn run_finalization_cleanup_jobs(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> R<usize> {
     let jobs = core::mem::take(&mut vm.heap.pending_finalizations);
     let base = vm.enter_roots();

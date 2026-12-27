@@ -24,6 +24,7 @@ pub fn import_scripts_literals(source: &str) -> Vec<String> {
 }
 
 #[inline(never)]
+#[optimize(size)]
 fn find_import_scripts_literals(source: &str) -> Vec<String> {
     let mut atoms = AtomTable::new();
     let Ok(program) = parse_script(source, &mut atoms, false) else {
@@ -63,6 +64,7 @@ impl Finder {
         true
     }
 
+    #[optimize(size)]
     fn visit_call(&mut self, arena: &AstArena, callee: ExprId, args: Range) {
         if self.names_import_scripts(arena, callee) {
             for &arg in arena.expr_items(args) {
@@ -78,6 +80,7 @@ impl Finder {
         }
     }
 
+    #[optimize(size)]
     fn names_import_scripts(&self, arena: &AstArena, callee: ExprId) -> bool {
         let node = arena.expr(callee);
         match &node.kind {
@@ -96,6 +99,7 @@ impl Finder {
         }
     }
 
+    #[optimize(size)]
     fn literal(&self, arena: &AstArena, argument: ExprId) -> Option<String> {
         let node = arena.expr(argument);
         let id = match &node.kind {
@@ -133,6 +137,7 @@ impl AstVisitor for Finder {
         self.depth -= 1;
     }
 
+    #[optimize(size)]
     fn visit_expr(&mut self, arena: &AstArena, id: ExprId) {
         if id.is_none() || !self.enter() {
             return;

@@ -7,6 +7,7 @@
 use crate::vm::call_text::not_constructible;
 use super::*;
 
+#[optimize(size)]
 fn apply_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value]) -> R<Value> {
     let target = arg(args, 0);
     if !is_callable_value(vm, target) {
@@ -26,6 +27,7 @@ fn apply_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value]) -> R<Va
     })
 }
 
+#[optimize(size)]
 fn construct_body(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value]) -> R<Value> {
     let target = arg(args, 0);
     if !is_constructor_value(vm, target) {

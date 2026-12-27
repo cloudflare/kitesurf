@@ -27,6 +27,7 @@ const MAX_ENTRIES: usize = 1024;
 const MAX_TOTAL_UNITS: usize = 48 * 1024;
 const MAX_SINGLE_UNITS: usize = 2048;
 
+#[optimize(size)]
 pub(super) fn flag_bit(unit: u16) -> Option<u16> {
     match unit {
         0x64 => Some(RegExpFlags::HAS_INDICES),
@@ -41,6 +42,7 @@ pub(super) fn flag_bit(unit: u16) -> Option<u16> {
     }
 }
 
+#[optimize(size)]
 pub(super) fn parse_flag_units(units: impl IntoIterator<Item = u16>) -> Option<RegExpFlags> {
     let mut bits = 0u16;
     for unit in units {
@@ -72,6 +74,7 @@ pub(super) fn cannot_have_leading_loop(pattern: &str, flags: RegExpFlags) -> boo
 }
 
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn remember(
     units: Vec<u16>,
     flags: RegExpFlags,
@@ -101,6 +104,7 @@ pub(super) fn remember(
 
 /// Drops literals that survived a previous full collection without compiling, and frees
 /// the map table once empty so unused parse trees cannot pin pages across runs.
+#[optimize(size)]
 pub(crate) fn sweep_stale() {
     PARSED_LITERALS.with_borrow_mut(|cache| {
         if cache.map.is_empty() {
@@ -126,6 +130,7 @@ pub(crate) fn clear() {
     PARSED_LITERALS.with_borrow_mut(|cache| *cache = ParsedCache::default());
 }
 
+#[optimize(size)]
 pub(super) fn take(
     pattern: &[u16],
     flags: RegExpFlags,

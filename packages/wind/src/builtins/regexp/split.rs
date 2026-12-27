@@ -12,6 +12,7 @@ use crate::heap::RegExpProtocol;
 
 /// Returns `None` when a script could see the difference or when a sticky pattern or a limit
 /// needs the general way.
+#[optimize(size)]
 pub(super) fn split(vm: &mut Vm, rx: V, input: Sid, limit: V) -> R<Option<V>> {
     if !limit.is_undefined() || vm.heap.strings.len(input) == 0 {
         return Ok(None);
@@ -27,6 +28,7 @@ pub(super) fn split(vm: &mut Vm, rx: V, input: Sid, limit: V) -> R<Option<V>> {
 
 /// Runs `input.split(rx, limit)` directly when `rx` is a plain non-sticky RegExp with built-in
 /// `Symbol.split` and `Symbol.species`, and `limit` is undefined.
+#[optimize(size)]
 pub(crate) fn split_text(vm: &mut Vm, rx: V, input: V, limit: V) -> Option<R<V>> {
     let input = input.as_string()?;
     if !limit.is_undefined() || vm.heap.strings.len(input) == 0 {
@@ -39,6 +41,7 @@ pub(crate) fn split_text(vm: &mut Vm, rx: V, input: V, limit: V) -> Option<R<V>>
     ok.then(|| split_plain(vm, plain, input))
 }
 
+#[optimize(size)]
 fn split_plain(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<V> {
     let found = engine::with_compiled(vm, plain.id, &plain.data, plain.flags, |vm, compiled| {
         compiled.exec_all_fuel(vm, input)
@@ -70,6 +73,7 @@ fn split_plain(vm: &mut Vm, plain: PlainRx, input: Sid) -> R<V> {
 }
 
 /// Whether a plain RegExp makes its copy with the built-in constructor.
+#[optimize(size)]
 pub(super) fn species_is_builtin(vm: &mut Vm) -> bool {
     let constructor = vm.atoms.intern("constructor");
     let Some(proto) = vm.intrinsics.regexp_proto else {
@@ -92,6 +96,7 @@ pub(super) fn species_is_builtin(vm: &mut Vm) -> bool {
 
 /// All built-in getters with this name return `this`. The compiler can keep several copies of
 /// such a small function, so its address does not identify it.
+#[optimize(size)]
 fn is_species_getter(vm: &Vm, getter: V) -> bool {
     let Some(header) = getter.as_object().map(|id| vm.heap.header(id)) else {
         return false;

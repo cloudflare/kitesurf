@@ -12,6 +12,7 @@ use crate::vm::Vm;
 
 use super::imp::{Host, bump_proto, is_proxy_header, nn, parse_proto};
 
+#[optimize(size)]
 pub(crate) fn get_proto(vm: &mut Vm, host: Host<'_>, id: ObjectId) -> R<Option<ObjectId>> {
     let header = vm.heap.header(id);
     if is_proxy_header(header) {
@@ -23,6 +24,7 @@ pub(crate) fn get_proto(vm: &mut Vm, host: Host<'_>, id: ObjectId) -> R<Option<O
     Ok(header.proto)
 }
 
+#[optimize(size)]
 pub(super) fn object_proto_value(vm: &mut Vm, host: Host<'_>, value: Value) -> R<Value> {
     if let Some(id) = value.as_object() {
         return Ok(get_proto(vm, host, id)?.map_or(Value::NULL, Value::from_object));
@@ -38,6 +40,7 @@ pub(super) fn object_proto_value(vm: &mut Vm, host: Host<'_>, value: Value) -> R
     Ok(proto.map_or(Value::NULL, Value::from_object))
 }
 
+#[optimize(size)]
 pub(super) fn refused_proto(vm: &Vm, id: ObjectId) -> crate::error::JsError {
     let header = vm.heap.header(id);
     let text = if is_proxy_header(header) {
@@ -55,6 +58,7 @@ pub(super) fn refused_proto(vm: &Vm, id: ObjectId) -> crate::error::JsError {
 
 /// A page object keeps its prototype in the host. The wrapper notes it too, and answers for the
 /// page once it is closed, because nothing tells the page about `preventExtensions`.
+#[optimize(size)]
 pub(crate) fn set_proto(
     vm: &mut Vm,
     host: Host<'_>,
@@ -104,6 +108,7 @@ pub(crate) fn set_proto(
     Ok(true)
 }
 
+#[optimize(size)]
 pub(super) fn object_set_prototype_of(
     vm: &mut Vm,
     host: Host<'_>,
@@ -124,6 +129,7 @@ pub(super) fn object_set_prototype_of(
 /// Walks `first`'s prototype chain for `Object.prototype.isPrototypeOf` without call setup.
 /// Proxies, host objects, and non-object receivers fall back to `proto_is_prototype_of`.
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn is_prototype_of_shortcut(vm: &Vm, argc: u8, this: Value, first: Value) -> Value {
     if argc == 0 {
         return Value::FALSE;
