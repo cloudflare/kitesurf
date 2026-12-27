@@ -5,7 +5,6 @@
 //! Branchless lower bound and Eytzinger (BFS heap-order) range tables.
 
 /// Returns the first index whose key is not less than `key`.
-///
 /// Shar's branchless halving loop compiles to a conditional move or Wasm
 /// `select`, so there is no data-dependent branch to mispredict.
 #[inline]

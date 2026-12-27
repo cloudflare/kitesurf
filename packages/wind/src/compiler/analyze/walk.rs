@@ -177,17 +177,7 @@ fn walk_pattern<S: AstScan>(
                         walk_pattern(s, arena, value, ctx, pass)?;
                     }
                     PatProp::Shorthand { name, init } => {
-                        let (name, init) = (*name, *init);
-                        if pass == PatPass::Declares {
-                            s.declare_ident(name, ctx);
-                        } else {
-                            if pass == PatPass::Writes {
-                                s.write_ident(name, ctx);
-                            }
-                            if !init.is_none() {
-                                s.expr(init, ctx, false)?;
-                            }
-                        }
+                        walk_shorthand_prop(s, *name, *init, ctx, pass)?;
                     }
                     PatProp::Rest(inner) => {
                         let inner = *inner;
@@ -196,6 +186,26 @@ fn walk_pattern<S: AstScan>(
                 }
             }
         }
+    }
+    Ok(())
+}
+
+fn walk_shorthand_prop<S: AstScan>(
+    s: &mut S,
+    name: Atom,
+    init: ExprId,
+    ctx: &mut S::Ctx,
+    pass: PatPass,
+) -> Result<(), CompileError> {
+    if pass == PatPass::Declares {
+        s.declare_ident(name, ctx);
+        return Ok(());
+    }
+    if pass == PatPass::Writes {
+        s.write_ident(name, ctx);
+    }
+    if !init.is_none() {
+        s.expr(init, ctx, false)?;
     }
     Ok(())
 }

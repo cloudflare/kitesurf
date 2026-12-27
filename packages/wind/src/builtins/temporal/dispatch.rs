@@ -3,7 +3,6 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! One magic-dispatched prototype getter shared by every Temporal type.
-//!
 //! A magic value packs the instance tag in the high bits and the field id in
 //! the low six bits, so all accessors share one native and one receiver check.
 
