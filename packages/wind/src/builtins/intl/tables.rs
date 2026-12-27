@@ -9,6 +9,7 @@ use core::cmp::Ordering;
 
 /// Finds the value of `key` among entries such as `key=value`, which are separated by spaces and
 /// must be sorted by key. An entry without a separator has an empty value.
+#[optimize(size)]
 pub(super) fn find(table: &'static str, separator: char, key: &str) -> Option<&'static str> {
     let bytes = table.as_bytes();
     let (mut low, mut high) = (0, bytes.len());

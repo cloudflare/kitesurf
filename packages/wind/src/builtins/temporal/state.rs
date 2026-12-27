@@ -43,6 +43,7 @@ pub(crate) fn read_zoned(vm: &Vm, value: Value) -> R<ZonedDateTime> {
     decode_zoned(&state)
 }
 
+#[optimize(size)]
 fn decode_duration(state: &str) -> R<Duration> {
     let parts: Vec<&str> = state.split(';').collect();
     if parts.len() != 10 {
@@ -74,6 +75,7 @@ fn decode_duration(state: &str) -> R<Duration> {
 }
 
 /// Encodes a duration into the internal state string.
+#[optimize(size)]
 pub(crate) fn duration_state(duration: &Duration) -> String {
     format!(
         "{};{};{};{};{};{};{};{};{};{}",
@@ -90,6 +92,7 @@ pub(crate) fn duration_state(duration: &Duration) -> String {
     )
 }
 
+#[optimize(size)]
 fn decode_zoned(state: &str) -> R<ZonedDateTime> {
     let mut parts = state.split('\t');
     let ns = parts
@@ -119,6 +122,7 @@ pub(crate) fn zoned_state(zdt: &ZonedDateTime) -> R<String> {
 }
 
 /// Converts a JavaScript BigInt value into a Rust `BigInt`.
+#[optimize(size)]
 pub(crate) fn to_bigint(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -165,6 +169,7 @@ pub(crate) fn to_bigint(
     Err(err(ErrorKind::TypeError, message))
 }
 
+#[optimize(size)]
 fn bigint_to_i128(big: &crate::bigint::BigInt) -> Option<i128> {
     use crate::bigint::Sign;
     let (sign, digits) = big.to_u64_digits();

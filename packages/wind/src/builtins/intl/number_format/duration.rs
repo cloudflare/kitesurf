@@ -28,6 +28,7 @@ fn duration_style_values(unit: &str) -> &'static [&'static str] {
     }
 }
 
+#[optimize(size)]
 fn duration_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let receiver = receiver_for_call(
         vm,
@@ -164,6 +165,7 @@ fn duration_format_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]
     finish_instance(vm, receiver, BRAND_DURATION_FORMAT, &join_fields(&fields))
 }
 
+#[optimize(size)]
 fn format_parsed_duration(
     vm: &mut Vm,
     host: Host<'_>,
@@ -293,6 +295,7 @@ fn format_duration_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Va
     format_parsed_duration(vm, host, this, arg(args, 0))?.to_array(vm, "unit")
 }
 
+#[optimize(size)]
 fn duration_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let fields = fields(vm, host, this, BRAND_DURATION_FORMAT)?;
     with_roots(vm, |vm| {

@@ -33,6 +33,7 @@ fn finish(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, state: &str) -
     create_instance(vm, host, this, instant_ctor, "Instant", TAG_INSTANT, state)
 }
 
+#[optimize(size)]
 fn instant_ctor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -54,6 +55,7 @@ fn instant_from(
     new_instant(vm, &instant)
 }
 
+#[optimize(size)]
 fn instant_from_epoch_milliseconds(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -71,6 +73,7 @@ fn instant_from_epoch_milliseconds(
     new_instant(vm, &instant)
 }
 
+#[optimize(size)]
 fn instant_from_epoch_nanoseconds(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -82,6 +85,7 @@ fn instant_from_epoch_nanoseconds(
     new_instant(vm, &instant)
 }
 
+#[optimize(size)]
 fn instant_compare(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -101,6 +105,7 @@ getter!(get_epoch_nanoseconds, read_instant, |vm, instant| {
     Ok(Value::from_bigint(vm.heap.alloc_bigint(big)))
 });
 
+#[optimize(size)]
 fn instant_add_impl(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -132,6 +137,7 @@ fn instant_subtract(
     instant_add_impl(vm, host, this, args, true)
 }
 
+#[optimize(size)]
 fn instant_until(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -146,6 +152,7 @@ fn instant_until(
     new_duration(vm, &result)
 }
 
+#[optimize(size)]
 fn instant_since(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -160,6 +167,7 @@ fn instant_since(
     new_duration(vm, &result)
 }
 
+#[optimize(size)]
 fn instant_round(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -177,6 +185,7 @@ fn instant_round(
     new_instant(vm, &result)
 }
 
+#[optimize(size)]
 fn instant_equals(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -188,6 +197,7 @@ fn instant_equals(
     Ok(bool_value(instant.as_i128() == other.as_i128()))
 }
 
+#[optimize(size)]
 fn instant_to_zoned_date_time_iso(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -202,6 +212,7 @@ fn instant_to_zoned_date_time_iso(
     new_zoned(vm, &result)
 }
 
+#[optimize(size)]
 fn instant_to_string(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -228,6 +239,7 @@ fn instant_to_string(
     Ok(text_value(vm, &string))
 }
 
+#[optimize(size)]
 fn instant_to_json(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,

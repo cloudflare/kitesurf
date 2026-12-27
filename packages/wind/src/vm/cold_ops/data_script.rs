@@ -35,6 +35,7 @@ enum Target<'a> {
 
 /// Evaluates a top-level assignment or declaration of a JSON object/array directly into the heap.
 /// Returns `None` for syntax outside the fast path so the JS compiler runs with exact semantics.
+#[optimize(size)]
 pub(crate) fn try_eval_data_script(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -55,6 +56,7 @@ pub(crate) fn try_eval_data_script(
 
 /// Fast-paths indirect eval assignments, leaving eval-scoped declarations to the JS compiler.
 /// Returns `None` for any syntax outside the fast path so the compiler runs with exact semantics.
+#[optimize(size)]
 pub(crate) fn try_eval_indirect_data_script(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -69,6 +71,7 @@ pub(crate) fn try_eval_indirect_data_script(
 
 /// Copies the source of an indirect eval that can be a data script, and tells whether it holds
 /// lone surrogates. Flat ASCII is looked at in place, since most of it is code.
+#[optimize(size)]
 pub(crate) fn candidate_text(vm: &Vm, source: StringId) -> Option<(String, bool)> {
     let strings = &vm.heap.strings;
     if vm.installing_builtins || (strings.len(source) as usize) < MIN_DATA_SCRIPT_BYTES {
@@ -83,6 +86,7 @@ pub(crate) fn candidate_text(vm: &Vm, source: StringId) -> Option<(String, bool)
 
 /// Rejects private-use stand-in characters so `json_codec` never misinterprets literal source
 /// text as lone surrogates; all other UTF-8 and `\uXXXX` escapes match JS string literals.
+#[optimize(size)]
 fn eval_target(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -103,6 +107,7 @@ fn eval_target(
     result
 }
 
+#[optimize(size)]
 fn apply_target(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -120,6 +125,7 @@ fn apply_target(
     }
 }
 
+#[optimize(size)]
 fn assign_global(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -136,6 +142,7 @@ fn assign_global(
     Ok(value)
 }
 
+#[optimize(size)]
 fn assign_member(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -160,6 +167,7 @@ fn assign_member(
     Ok(value)
 }
 
+#[optimize(size)]
 fn bind_global(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -188,10 +196,12 @@ fn bind_global(
     Ok(())
 }
 
+#[optimize(size)]
 fn parse_assignment(source: &str) -> Option<(Target<'_>, &str)> {
     parse_header(source).filter(|(target, _)| !matches!(target, Target::Decl(..)))
 }
 
+#[optimize(size)]
 fn parse_header(source: &str) -> Option<(Target<'_>, &str)> {
     let bytes = source.as_bytes();
     let pos = skip_ws_and_comments(bytes, 0)?;
@@ -209,6 +219,7 @@ fn parse_header(source: &str) -> Option<(Target<'_>, &str)> {
     Some((target, &source[rhs_start..rhs_end]))
 }
 
+#[optimize(size)]
 fn parse_target<'a>(
     source: &'a str,
     bytes: &[u8],
@@ -245,6 +256,7 @@ fn parse_target<'a>(
     None
 }
 
+#[optimize(size)]
 fn decl_keyword(word: &str) -> Option<DeclKind> {
     match word {
         "var" => Some(DeclKind::Var),
@@ -254,6 +266,7 @@ fn decl_keyword(word: &str) -> Option<DeclKind> {
     }
 }
 
+#[optimize(size)]
 fn skip_ws_and_comments(bytes: &[u8], mut pos: usize) -> Option<usize> {
     while let Some(&byte) = bytes.get(pos) {
         if matches!(byte, b' ' | b'\t' | b'\n' | b'\r') {
@@ -273,6 +286,7 @@ fn skip_ws_and_comments(bytes: &[u8], mut pos: usize) -> Option<usize> {
     Some(pos)
 }
 
+#[optimize(size)]
 fn skip_line_comment(bytes: &[u8], mut pos: usize) -> Option<usize> {
     while let Some(&byte) = bytes.get(pos) {
         if !byte.is_ascii() {
@@ -286,6 +300,7 @@ fn skip_line_comment(bytes: &[u8], mut pos: usize) -> Option<usize> {
     Some(pos)
 }
 
+#[optimize(size)]
 fn skip_block_comment(bytes: &[u8], mut pos: usize) -> Option<usize> {
     while let Some(&byte) = bytes.get(pos) {
         if byte == b'*' && bytes.get(pos + 1) == Some(&b'/') {
@@ -296,6 +311,7 @@ fn skip_block_comment(bytes: &[u8], mut pos: usize) -> Option<usize> {
     None
 }
 
+#[optimize(size)]
 fn scan_ident(bytes: &[u8], start: usize) -> Option<usize> {
     let first = *bytes.get(start)?;
     if !(first.is_ascii_alphabetic() || first == b'_' || first == b'$') {
@@ -311,6 +327,7 @@ fn scan_ident(bytes: &[u8], start: usize) -> Option<usize> {
     Some(end)
 }
 
+#[optimize(size)]
 fn trim_trailing_semi(bytes: &[u8], min_start: usize) -> Option<usize> {
     let mut end = trim_trailing_ws(bytes, bytes.len(), min_start);
     if end > min_start && bytes[end - 1] == b';' {
@@ -319,6 +336,7 @@ fn trim_trailing_semi(bytes: &[u8], min_start: usize) -> Option<usize> {
     (end > min_start).then_some(end)
 }
 
+#[optimize(size)]
 fn trim_trailing_ws(bytes: &[u8], mut end: usize, min_start: usize) -> usize {
     while end > min_start && matches!(bytes[end - 1], b' ' | b'\t' | b'\n' | b'\r') {
         end -= 1;
@@ -326,6 +344,7 @@ fn trim_trailing_ws(bytes: &[u8], mut end: usize, min_start: usize) -> usize {
     end
 }
 
+#[optimize(size)]
 fn is_reserved_ident(ident: &str) -> bool {
     matches!(
         ident,

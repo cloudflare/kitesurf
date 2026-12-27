@@ -33,6 +33,7 @@ use super::options::{
 use super::plain::{bool_value, getter, install_type, text_value, value_of};
 use super::{TAG_ZONED, create_instance};
 
+#[optimize(size)]
 fn finish(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, zdt: &ZonedDateTime) -> R<Value> {
     let state = super::convert::zoned_state(zdt)?;
     create_instance(
@@ -59,6 +60,7 @@ fn zoned_from(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, _this: Value, args: &[V
     new_zoned(vm, &zdt)
 }
 
+#[optimize(size)]
 fn zoned_compare(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -70,6 +72,7 @@ fn zoned_compare(
     Ok(Value::from_i32(one.compare_instant(&two) as i32))
 }
 
+#[optimize(size)]
 fn get_epoch_milliseconds(
     vm: &mut Vm,
     _h: &mut dyn HostHooks<Vm>,
@@ -81,6 +84,7 @@ fn get_epoch_milliseconds(
     ))
 }
 
+#[optimize(size)]
 fn get_epoch_nanoseconds(
     vm: &mut Vm,
     _h: &mut dyn HostHooks<Vm>,
@@ -104,6 +108,7 @@ getter!(get_offset, read_zoned, |vm, zdt| {
     Ok(text_value(vm, &zdt.offset()))
 });
 
+#[optimize(size)]
 fn get_offset_nanoseconds(
     vm: &mut Vm,
     _h: &mut dyn HostHooks<Vm>,
@@ -115,6 +120,7 @@ fn get_offset_nanoseconds(
     ))
 }
 
+#[optimize(size)]
 fn get_hours_in_day(
     vm: &mut Vm,
     _h: &mut dyn HostHooks<Vm>,
@@ -185,6 +191,7 @@ getter!(get_era_year, read_zoned, |vm, zdt| {
     })
 });
 
+#[optimize(size)]
 fn zoned_with(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let zdt = read_zoned(vm, this)?;
     let fields_object = partial_temporal_object(vm, host, arg(args, 0))?;
@@ -209,6 +216,7 @@ fn zoned_with(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Va
     new_zoned(vm, &result)
 }
 
+#[optimize(size)]
 fn zoned_with_plain_time(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -225,6 +233,7 @@ fn zoned_with_plain_time(
     new_zoned(vm, &result)
 }
 
+#[optimize(size)]
 fn zoned_with_time_zone(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -237,6 +246,7 @@ fn zoned_with_time_zone(
     new_zoned(vm, &result)
 }
 
+#[optimize(size)]
 fn zoned_with_calendar(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -248,6 +258,7 @@ fn zoned_with_calendar(
     new_zoned(vm, &zdt.with_calendar(calendar))
 }
 
+#[optimize(size)]
 fn zoned_add_impl(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -298,6 +309,7 @@ fn zoned_since(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
     new_duration(vm, &result)
 }
 
+#[optimize(size)]
 fn zoned_round(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
     let zdt = read_zoned(vm, this)?;
     let argument = arg(args, 0);
@@ -310,6 +322,7 @@ fn zoned_round(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[V
     new_zoned(vm, &result)
 }
 
+#[optimize(size)]
 fn zoned_equals(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -321,6 +334,7 @@ fn zoned_equals(
     Ok(bool_value(zdt.equals(&other).map_err(temporal_error)?))
 }
 
+#[optimize(size)]
 fn zoned_start_of_day(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -332,6 +346,7 @@ fn zoned_start_of_day(
     new_zoned(vm, &result)
 }
 
+#[optimize(size)]
 fn zoned_get_time_zone_transition(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -401,6 +416,7 @@ fn zoned_to_plain_date_time(
     new_datetime(vm, &zdt.to_plain_date_time())
 }
 
+#[optimize(size)]
 fn zoned_to_string(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -428,6 +444,7 @@ fn zoned_to_string(
     Ok(text_value(vm, &string))
 }
 
+#[optimize(size)]
 fn zoned_to_json(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,

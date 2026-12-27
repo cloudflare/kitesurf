@@ -88,6 +88,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[optimize(size)]
     fn prepare_optional_lvalue(
         &mut self,
         target: ExprId,
@@ -172,6 +173,7 @@ impl<'a> Compiler<'a> {
 
     /// Looks up where a `with` scope holds the name that `pat` binds. That comes before the value,
     /// because a getter or an iterator can change it.
+    #[optimize(size)]
     fn element_scope(&mut self, pat: PatId, span: Span) -> Result<Option<(Atom, u8)>, JsError> {
         if pat.is_none() {
             return Ok(None);
@@ -206,6 +208,7 @@ impl<'a> Compiler<'a> {
         self.store_in_scope(atom, Some(scope), value_reg, span)
     }
 
+    #[optimize(size)]
     fn try_unpack_array_target(&mut self, items: &[PatId]) -> Result<Option<(u8, u8)>, JsError> {
         if items.is_empty() || items.len() > 255 {
             return Ok(None);
@@ -304,6 +307,7 @@ impl<'a> Compiler<'a> {
         Ok((catch_reg, try_start, try_end, handler))
     }
 
+    #[optimize(size)]
     fn emit_iter_guard(
         &mut self,
         iter: &IterState,
@@ -664,6 +668,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[optimize(size)]
     fn assign_target_value(
         &mut self,
         target: ExprId,

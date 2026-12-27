@@ -80,12 +80,14 @@ impl ExtArgs {
         (self.payload >> 16) as u16
     }
 }
+#[optimize(size)]
 pub(super) fn error_outcome(vm: &mut Vm, instr_pc: u32, error: JsError) -> ExtOutcome {
     match exception::raise_error(vm, instr_pc, error) {
         OpResult::Caught => ExtOutcome::Caught,
         _ => ExtOutcome::Unhandled,
     }
 }
+#[optimize(size)]
 fn from_op_result(result: OpResult) -> ExtOutcome {
     match result {
         OpResult::Value(_) => ExtOutcome::Continue,
@@ -93,30 +95,37 @@ fn from_op_result(result: OpResult) -> ExtOutcome {
         OpResult::Unhandled => ExtOutcome::Unhandled,
     }
 }
+#[optimize(size)]
 pub(super) fn set_dest(vm: &mut Vm, dest: usize, value: Value) {
     if let Some(slot) = vm.regs.get_mut(dest) {
         *slot = value;
     }
 }
+#[optimize(size)]
 pub(super) fn read_reg(vm: &Vm, base: usize, index: u8) -> Value {
     vm.regs
         .get(base + usize::from(index))
         .copied()
         .unwrap_or(Value::UNDEFINED)
 }
+#[optimize(size)]
 fn write_reg(vm: &mut Vm, base: usize, index: u8, value: Value) {
     set_dest(vm, base + usize::from(index), value);
 }
+#[optimize(size)]
 fn put(vm: &mut Vm, base: usize, reg: u8, value: Value) -> ExtOutcome {
     set_dest(vm, base + usize::from(reg), value);
     ExtOutcome::Continue
 }
+#[optimize(size)]
 fn put_bool(vm: &mut Vm, base: usize, reg: u8, value: bool) -> ExtOutcome {
     put(vm, base, reg, bool_value(value))
 }
+#[optimize(size)]
 fn top_chunk(vm: &Vm) -> Option<ChunkId> {
     vm.frames.last().map(|frame| frame.chunk())
 }
+#[optimize(size)]
 fn chunk_atom(vm: &mut Vm, chunk: ChunkId, index: u16) -> Result<Atom, JsError> {
     let body = vm.chunk_body(chunk)?;
     body.atoms()
@@ -124,6 +133,7 @@ fn chunk_atom(vm: &mut Vm, chunk: ChunkId, index: u16) -> Result<Atom, JsError> 
         .copied()
         .ok_or_else(|| crate::error::error(ErrorKind::InternalError, "atom index out of range"))
 }
+#[optimize(size)]
 fn read_pair(vm: &Vm, base: usize, args: ExtArgs) -> (Value, Value) {
     (read_reg(vm, base, args.b0()), read_reg(vm, base, args.b1()))
 }
@@ -141,15 +151,25 @@ impl From<JsError> for Flow {
 
 pub(super) type Step<T = ExtOutcome> = Result<T, Flow>;
 
+#[optimize(size)]
 fn unhandled<T>() -> Step<T> {
     Err(Flow::Outcome(ExtOutcome::Unhandled))
 }
+#[optimize(size)]
 fn chunk_or_unhandled(vm: &Vm) -> Step<ChunkId> {
     top_chunk(vm).ok_or(Flow::Outcome(ExtOutcome::Unhandled))
 }
+#[optimize(size)]
 fn atom_or_unhandled(vm: &mut Vm, index: u16) -> Step<Atom> {
     let chunk = chunk_or_unhandled(vm)?;
     Ok(chunk_atom(vm, chunk, index)?)
+}
+#[optimize(size)]
+fn top_frame_or_unhandled(vm: &Vm) -> Step<crate::vm::frame::CallFrame> {
+    vm.frames
+        .last()
+        .copied()
+        .ok_or(Flow::Outcome(ExtOutcome::Unhandled))
 }
 
 /// What `exec_ext` returns when the frames have changed, and when the loop has to end. No jump is
@@ -224,6 +244,7 @@ fn step_ext(
 /// Stays out of `exec_ext`, which would otherwise set up this large frame even for the few
 /// instructions that it handles itself.
 #[inline(never)]
+#[optimize(size)]
 fn run_ext_step(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -337,6 +358,7 @@ type Family = fn(&mut Vm, &mut dyn HostHooks<Vm>, ExtOp, ExtArgs, u32, &mut u32,
 
 /// Converts a family's `Step` so `run_ext_step` keeps no droppable locals.
 #[inline(never)]
+#[optimize(size)]
 #[allow(clippy::too_many_arguments)]
 fn run_family(
     vm: &mut Vm,
@@ -571,7 +593,7 @@ fn run_property(
         ExtOp::SetProto => {
             let target = read_reg(vm, base, args.b0());
             let proto = read_reg(vm, base, args.b1());
-            let result = set_proto(vm, target, proto, instr_pc)?;
+            let result = set_proto(vm, target, proto)?;
             Ok(put_bool(vm, base, reg, result))
         }
         ExtOp::CopyDataProps => {
@@ -701,9 +723,7 @@ fn run_class(
             Ok(put(vm, base, reg, Value::from_object(object)))
         }
         ExtOp::CloseUpvals => {
-            let Some(frame) = vm.frames.last().copied() else {
-                return unhandled();
-            };
+            let frame = top_frame_or_unhandled(vm)?;
             upvalue::close_scope_upvalues(vm, frame.reg_base(), reg, args.payload);
             Ok(ExtOutcome::Continue)
         }
@@ -730,9 +750,7 @@ fn run_class(
             super::private_ops::exec(vm, host, op, args.arg0, args.payload, instr_pc, base)
         }
         ExtOp::SuperConstruct => {
-            let Some(frame) = vm.frames.last().copied() else {
-                return unhandled();
-            };
+            let frame = top_frame_or_unhandled(vm)?;
             let values = if args.b2() == 1 {
                 let holder = read_reg(vm, base, args.b0());
                 holder_array_values(vm, holder)
@@ -891,16 +909,12 @@ fn run_args(
             Ok(put(vm, base, reg, Value::from_object(object)))
         }
         ExtOp::CreateArguments => {
-            let Some(frame) = vm.frames.last().copied() else {
-                return unhandled();
-            };
+            let frame = top_frame_or_unhandled(vm)?;
             let value = super::arguments::create(vm, host, base, frame, args.payload)?;
             Ok(put(vm, base, reg, value))
         }
         ExtOp::RestParams => {
-            let Some(frame) = vm.frames.last().copied() else {
-                return unhandled();
-            };
+            let frame = top_frame_or_unhandled(vm)?;
             let argc = usize::from(frame.argc());
             let value = if args.payload & (1 << 31) != 0 {
                 let leading = (args.payload & 0xFF) as usize;
@@ -968,6 +982,7 @@ fn run_args(
     }
 }
 
+#[optimize(size)]
 fn delete_result(
     vm: &mut Vm,
     deleted: bool,
@@ -982,6 +997,7 @@ fn delete_result(
     put_bool(vm, base, reg, deleted)
 }
 
+#[optimize(size)]
 fn apply_result(vm: &mut Vm, result: OpResult, base: usize, dest: u8) -> ExtOutcome {
     match result {
         OpResult::Value(value) => {

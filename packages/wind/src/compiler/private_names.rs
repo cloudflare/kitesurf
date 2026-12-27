@@ -149,6 +149,7 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_private_has(
         &mut self,
         dst: u8,
@@ -168,6 +169,7 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_private_define(
         &mut self,
         obj: u8,

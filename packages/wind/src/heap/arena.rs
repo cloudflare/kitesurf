@@ -205,6 +205,22 @@ impl ArenaMeta {
         self.unused = self.free.len();
     }
 
+    /// Takes a slot's bytes out of the total and returns the slot to the free list.
+    #[inline]
+    fn release_slot(&mut self, raw: u32, bytes: usize) {
+        self.bytes = self.bytes.saturating_sub(bytes);
+        self.clean.remove(raw);
+        if self.free.len() > self.unused {
+            self.free.truncate(self.unused);
+        }
+        if self.free.len() < self.free.capacity() {
+            self.free.push(raw);
+            self.unused = self.free.len();
+        } else {
+            self.push_free_cold(raw);
+        }
+    }
+
     #[inline(never)]
     fn prepare_collection(&mut self, slots_len: usize, full: bool) -> Option<Vec<u32>> {
         self.needed = self.needed.max(self.live_len(slots_len));
@@ -407,6 +423,7 @@ impl<T: BufferBytes> Arena<T> {
 
     #[cold]
     #[inline(never)]
+    #[optimize(size)]
     pub(crate) fn exact_growth_request(&self) -> Option<(usize, usize, usize)> {
         let cap = self.slots.capacity();
         let old_bytes = cap.saturating_mul(Self::SLOT_BYTES);
@@ -427,6 +444,7 @@ impl<T: BufferBytes> Arena<T> {
     /// Kept out of line so the common append path only checks `len == capacity`.
     #[cold]
     #[inline(never)]
+    #[optimize(size)]
     fn push_slot_cold(&mut self, value: T) -> u32 {
         let len = self.slots.len();
         if len.saturating_mul(Self::SLOT_BYTES) >= QUARTER_GROW_BYTES {
@@ -670,6 +688,7 @@ impl<T: BufferBytes> Arena<T> {
 
     #[cold]
     #[inline(never)]
+    #[optimize(size)]
     fn record_write_at(&mut self, raw: u32, at: usize) {
         let entries = self.get_raw(raw).map_or(0, BufferBytes::entries);
         self.meta.record_write_at(raw, at, entries);
@@ -677,6 +696,8 @@ impl<T: BufferBytes> Arena<T> {
 
     /// Passes on the parts that were written to since the last collection, and forgets them. This
     /// has to come before `begin_collection`, which counts other values as clean again.
+    #[inline(never)]
+    #[optimize(size)]
     pub(super) fn revisit_parts(&mut self, mut revisit: impl FnMut(&T, Range<usize>)) {
         for (raw, range) in self.meta.parts.take() {
             if self.meta.clean.contains(raw)
@@ -698,11 +719,7 @@ impl<T: BufferBytes> Arena<T> {
     pub fn free_raw(&mut self, raw: u32) -> Option<T> {
         let value = self.slots.get_mut(raw as usize)?.take()?;
         let bytes = value.buffer_bytes() + Self::SLOT_BYTES;
-        self.meta.bytes = self.meta.bytes.saturating_sub(bytes);
-        self.meta.clean.remove(raw);
-        self.meta.free.truncate(self.meta.unused);
-        self.meta.free.push(raw);
-        self.meta.unused = self.meta.free.len();
+        self.meta.release_slot(raw, bytes);
         Some(value)
     }
 
@@ -718,11 +735,7 @@ impl<T: BufferBytes> Arena<T> {
         };
         let bytes = value.buffer_bytes() + Self::SLOT_BYTES;
         *slot = None;
-        self.meta.bytes = self.meta.bytes.saturating_sub(bytes);
-        self.meta.clean.remove(raw);
-        self.meta.free.truncate(self.meta.unused);
-        self.meta.free.push(raw);
-        self.meta.unused = self.meta.free.len();
+        self.meta.release_slot(raw, bytes);
     }
 
     /// Borrows the raw `Option<T>` slot at `raw` for specialized in-place drop paths.
@@ -736,21 +749,13 @@ impl<T: BufferBytes> Arena<T> {
     /// Caller must have already set `self.slots[raw]` to `None` and computed its `buffer_bytes`.
     #[inline(always)]
     pub(crate) fn record_freed_raw(&mut self, raw: u32, bytes: usize) {
-        self.meta.bytes = self.meta.bytes.saturating_sub(bytes + Self::SLOT_BYTES);
-        self.meta.clean.remove(raw);
-        if self.meta.free.len() > self.meta.unused {
-            self.meta.free.truncate(self.meta.unused);
-        }
-        if self.meta.free.len() < self.meta.free.capacity() {
-            self.meta.free.push(raw);
-            self.meta.unused = self.meta.free.len();
-        } else {
-            self.meta.push_free_cold(raw);
-        }
+        self.meta.release_slot(raw, bytes + Self::SLOT_BYTES);
     }
 
     /// Prepares for a collection and passes on what was written since the last one. A slot can
     /// have a new owner by now, but then it only refers to what was alive after that write.
+    #[inline(never)]
+    #[optimize(size)]
     pub(crate) fn begin_collection(&mut self, full: bool, mut revisit: impl FnMut(u32, &T)) {
         let Some(written) = self.meta.prepare_collection(self.slots.len(), full) else {
             return;
@@ -816,6 +821,8 @@ impl<T: BufferBytes> Arena<T> {
 
     /// Frees the slots that the collection did not reach, hands their values to `freed` and
     /// returns how many there were.
+    #[inline(never)]
+    #[optimize(size)]
     pub(crate) fn sweep(&mut self, full: bool, mut freed: impl FnMut(T)) -> usize {
         let Self { slots, meta } = self;
         let len = slots.len();
@@ -845,6 +852,8 @@ impl<T: BufferBytes> Arena<T> {
 
     /// Gives back the slots behind the last live one when hardly any are in use. This also puts
     /// the free ones in order, so that the next values fill the gaps at the front.
+    #[inline(never)]
+    #[optimize(size)]
     pub(super) fn trim(&mut self, at_once: bool) {
         let capacity = self.slots.capacity();
         if !self

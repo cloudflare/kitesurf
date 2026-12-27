@@ -17,6 +17,14 @@ use crate::vm::dispatch_cold::Pin;
 
 const STEP_TWO: NonZeroI32 = NonZeroI32::new(2).unwrap();
 
+#[optimize(size)]
+fn is_exotic_slot(shape: ShapeId, kind: u8) -> bool {
+    shape == ShapeId::PROXY
+        || kind == ObjectKind::Host as u8
+        || kind == ObjectKind::Proxy as u8
+        || kind == ObjectKind::Free as u8
+}
+
 #[inline(always)]
 fn read_slot(vm: &Vm, id: ObjectId, g: usize, inline_cap: u16, offset: u16) -> Value {
     let value = if offset < inline_cap {
@@ -39,6 +47,7 @@ fn read_slot(vm: &Vm, id: ObjectId, g: usize, inline_cap: u16, offset: u16) -> V
 /// Reads `id[symbol]` for non-exotic objects through `ProtoCache`'s shape and prototype tables.
 /// Accessors, proxies, host objects, private names, and globals return `Value::EMPTY`.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn read_symbol(vm: &mut Vm, id: ObjectId, symbol: SymbolId) -> Value {
     let atom = Atom::from_symbol(symbol);
     if is_private_atom(atom) || vm.global_object == Some(id) {
@@ -51,11 +60,7 @@ pub(super) fn read_symbol(vm: &mut Vm, id: ObjectId, symbol: SymbolId) -> Value 
     let shape = ShapeId(g0[0] as u32);
     let word3 = g1[1];
     let kind = ((word3 >> 16) & 0xFF) as u8;
-    if shape == ShapeId::PROXY
-        || kind == ObjectKind::Host as u8
-        || kind == ObjectKind::Proxy as u8
-        || kind == ObjectKind::Free as u8
-    {
+    if is_exotic_slot(shape, kind) {
         return Value::EMPTY;
     }
     if shape.is_dynamic() {
@@ -86,6 +91,7 @@ pub(super) fn read_symbol(vm: &mut Vm, id: ObjectId, symbol: SymbolId) -> Value 
 /// Reads `str[symbol]` directly from `String.prototype` through `ProtoCache`.
 /// Private names, accessors, and exotic prototypes return `Value::EMPTY` for the slow path.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn read_string_symbol(vm: &mut Vm, symbol: SymbolId) -> Value {
     let atom = Atom::from_symbol(symbol);
     if is_private_atom(atom) {
@@ -113,6 +119,7 @@ fn write_slot(vm: &mut Vm, id: ObjectId, inline_cap: u16, offset: u16, value: Va
 /// Assigns `id[symbol] = value` for non-exotic objects without leaving `set_elem_by_name`.
 /// Setters, read-only slots, non-extensible adds, proxies, and hosts return `false`.
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn write_symbol(vm: &mut Vm, id: ObjectId, symbol: SymbolId, value: Value) -> bool {
     let atom = Atom::from_symbol(symbol);
     if is_private_atom(atom) {
@@ -126,11 +133,7 @@ pub(super) fn write_symbol(vm: &mut Vm, id: ObjectId, symbol: SymbolId, value: V
     let word3 = g1[1];
     let flags = word3 as u16;
     let kind = ((word3 >> 16) & 0xFF) as u8;
-    if shape == ShapeId::PROXY
-        || kind == ObjectKind::Host as u8
-        || kind == ObjectKind::Proxy as u8
-        || kind == ObjectKind::Free as u8
-    {
+    if is_exotic_slot(shape, kind) {
         return false;
     }
     if shape.is_dynamic()
@@ -167,6 +170,7 @@ pub(super) fn write_symbol(vm: &mut Vm, id: ObjectId, symbol: SymbolId, value: V
 /// Evaluates `symbol in target` inside `loop_ops::run` via `ProtoCache` without `exec_ext`.
 /// Proxies, host objects, globals, non-object targets, and private names bail to `exec_ext`.
 #[inline(never)]
+#[optimize(size)]
 pub(crate) fn in_symbol_in_loop(
     vm: &mut Vm,
     pin: Pin,
@@ -183,11 +187,7 @@ pub(crate) fn in_symbol_in_loop(
     let &[g0, g1] = vm.heap.cells.get(g..)?.first_chunk::<2>()?;
     let shape = ShapeId(g0[0] as u32);
     let kind = ((g1[1] >> 16) & 0xFF) as u8;
-    if shape == ShapeId::PROXY
-        || kind == ObjectKind::Host as u8
-        || kind == ObjectKind::Proxy as u8
-        || kind == ObjectKind::Free as u8
-    {
+    if is_exotic_slot(shape, kind) {
         return None;
     }
     let dst = usize::from(decode_bx(word) as u8);
@@ -210,7 +210,7 @@ pub(crate) fn in_symbol_in_loop(
         return Some(STEP_TWO);
     };
     let found = crate::vm::ic::probe_has_on_proto(vm, proto, atom)?;
-    pin.set_reg(dst, if found { Value::TRUE } else { Value::FALSE });
+    pin.set_reg(dst, crate::vm::dispatch_cold::bool_value(found));
     Some(STEP_TWO)
 }
 

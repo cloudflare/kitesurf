@@ -39,6 +39,7 @@ impl HostClock for ClockHost<'_> {
 }
 
 impl HostTimeZone for ClockHost<'_> {
+    #[optimize(size)]
     fn get_host_time_zone(
         &self,
         _provider: &(impl TimeZoneProvider + ?Sized),
@@ -68,6 +69,7 @@ fn now_for<'a>(host: &'a dyn HostHooks<Vm>) -> Now<ClockHost<'a>> {
     Now::new(ClockHost { host })
 }
 
+#[optimize(size)]
 fn now_instant(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -80,6 +82,7 @@ fn now_instant(
     new_instant(vm, &instant)
 }
 
+#[optimize(size)]
 fn now_time_zone_id(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -95,6 +98,7 @@ fn now_time_zone_id(
     Ok(sval(vm, &id))
 }
 
+#[optimize(size)]
 fn optional_time_zone(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -107,6 +111,7 @@ fn optional_time_zone(
     Ok(Some(to_time_zone_identifier(vm, host, value)?))
 }
 
+#[optimize(size)]
 fn now_zoned_date_time_iso(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -120,6 +125,7 @@ fn now_zoned_date_time_iso(
     new_zoned(vm, &zdt)
 }
 
+#[optimize(size)]
 fn now_plain_date_time_iso(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -133,6 +139,7 @@ fn now_plain_date_time_iso(
     new_datetime(vm, &dt)
 }
 
+#[optimize(size)]
 fn now_plain_date_iso(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -146,6 +153,7 @@ fn now_plain_date_iso(
     new_date(vm, &date)
 }
 
+#[optimize(size)]
 fn now_plain_time_iso(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

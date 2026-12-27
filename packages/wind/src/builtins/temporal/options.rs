@@ -23,6 +23,7 @@ use crate::vm::{Vm, get_property};
 use super::error::temporal_error;
 
 /// Reads a property from an options object, returning `undefined` when absent.
+#[optimize(size)]
 pub(crate) fn property(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -38,6 +39,7 @@ pub(crate) fn property(
 
 /// Implements `GetOptionsObject`: `undefined` maps to no options and anything
 /// other than an object throws a TypeError.
+#[optimize(size)]
 pub(crate) fn options_object(
     _vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -53,6 +55,7 @@ pub(crate) fn options_object(
 }
 
 /// Converts a string-valued option (shorthand) into a one-property object.
+#[optimize(size)]
 pub(crate) fn shorthand_object(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -94,6 +97,7 @@ fn parse_option<T: FromStr>(text: &str, message: &str) -> R<T> {
 }
 
 /// Reads a string-valued option and parses it as `T`, returning `None` when absent.
+#[optimize(size)]
 pub(crate) fn enum_option<T: FromStr>(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -110,6 +114,7 @@ pub(crate) fn enum_option<T: FromStr>(
 }
 
 /// Reads an `overflow` option, defaulting to `constrain`.
+#[optimize(size)]
 pub(crate) fn overflow_option(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -122,6 +127,7 @@ pub(crate) fn overflow_option(
 }
 
 /// Reads a `roundingMode` option, returning `None` when absent.
+#[optimize(size)]
 pub(crate) fn rounding_mode_option(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -137,6 +143,7 @@ pub(crate) fn rounding_mode_option(
 }
 
 /// Reads a `roundingIncrement` option.
+#[optimize(size)]
 pub(crate) fn rounding_increment_option(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -172,6 +179,7 @@ pub(crate) fn precision_smallest_unit(
 }
 
 /// Reads the `fractionalSecondDigits` option.
+#[optimize(size)]
 pub(crate) fn precision_option(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -209,6 +217,7 @@ pub(crate) fn precision_option(
 }
 
 /// Reads the `calendarName` option.
+#[optimize(size)]
 pub(crate) fn calendar_name_option(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -233,6 +242,7 @@ pub(crate) fn offset_display_option(
 }
 
 /// Reads the `timeZoneName` display option.
+#[optimize(size)]
 pub(crate) fn time_zone_name_option(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -248,6 +258,7 @@ pub(crate) fn time_zone_name_option(
 }
 
 /// Builds `ToStringRoundingOptions` once the caller has read options in order.
+#[optimize(size)]
 pub(crate) fn to_string_options(
     precision: Precision,
     smallest_unit: Option<Unit>,
@@ -261,6 +272,7 @@ pub(crate) fn to_string_options(
 }
 
 /// Reads the standard difference-settings options in alphabetical order.
+#[optimize(size)]
 pub(crate) fn difference_settings(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -279,6 +291,7 @@ pub(crate) fn difference_settings(
 }
 
 /// Reads rounding options for `round` methods in spec order.
+#[optimize(size)]
 pub(crate) fn rounding_options(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

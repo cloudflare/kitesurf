@@ -99,6 +99,7 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    #[optimize(size)]
     fn emit_super_update(
         &mut self,
         dst: u8,

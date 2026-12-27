@@ -19,6 +19,7 @@ use crate::host::HostHooks;
 use crate::value::Value;
 use crate::vm::Vm;
 
+#[optimize(size)]
 fn percent_needs_nbsp(locale: &LocaleId) -> bool {
     let region = locale.region.as_deref().unwrap_or("");
     match locale.language.as_str() {
@@ -41,6 +42,7 @@ struct Separators {
 }
 
 impl Separators {
+    #[optimize(size)]
     fn of(locale: &LocaleId) -> Self {
         let region = locale.region.as_deref().unwrap_or("");
         let (decimal, group) = match locale.language.as_str() {
@@ -75,6 +77,7 @@ pub(super) struct ParsedValue {
 }
 
 impl ParsedValue {
+    #[optimize(size)]
     pub(super) fn of(number: f64) -> Self {
         let special = if number.is_nan() {
             Some(Special::Nan)
@@ -103,6 +106,7 @@ impl ParsedValue {
 
     /// Reads text in decimal notation, which can have more digits than a Number keeps.
     /// Everything else, such as hexadecimal numbers, has to be converted to a Number.
+    #[optimize(size)]
     pub(super) fn of_text(text: &str) -> R<Option<Self>> {
         let text = text.trim();
         if text == "NaN" {
@@ -134,6 +138,7 @@ impl ParsedValue {
     }
 }
 
+#[optimize(size)]
 pub(super) fn parse_math_value(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -190,6 +195,7 @@ impl NumberFormatter {
         Self::new(Config::decode(state))
     }
 
+    #[optimize(size)]
     fn new(config: Config) -> Self {
         let locale = parsed_locale(&config.locale);
         let polish = config.locale.split('-').next() == Some("pl");
@@ -238,6 +244,7 @@ impl NumberFormatter {
             .get_or_init(|| Rules::new(&self.locale.language, self.region(), false))
     }
 
+    #[optimize(size)]
     fn prepare_currency(&mut self) {
         let config = &self.config;
         let (symbol, is_code) = currency_display_text(config, &self.locale.language);
@@ -255,6 +262,7 @@ impl NumberFormatter {
         }
     }
 
+    #[optimize(size)]
     fn prepare_unit(&mut self) {
         let config = &self.config;
         let long = config.unit_display == "long";
@@ -291,6 +299,7 @@ impl NumberFormatter {
         }
     }
 
+    #[optimize(size)]
     fn plural_category(&self, number: f64) -> &'static str {
         let (config, limits) = (&self.config, self.config.limits);
         let compact_auto = config.notation == "compact"
@@ -310,6 +319,7 @@ impl NumberFormatter {
 
     /// Finds the word for a large number in compact notation. `size` is the number to write, and
     /// `original` the one before it became a percentage.
+    #[optimize(size)]
     fn compact_scale(&self, size: f64, original: f64, magnitude: i64) -> Option<Scale> {
         let long = self.config.compact_display == "long";
         let thousands =
@@ -380,6 +390,7 @@ impl NumberFormatter {
         }
     }
 
+    #[optimize(size)]
     fn sign_of(&self, negative: bool, is_zero: bool) -> Option<&'static str> {
         let (minus, plus) = (Some("minusSign"), Some("plusSign"));
         match self.config.sign_display {
@@ -402,6 +413,7 @@ impl NumberFormatter {
         }
     }
 
+    #[optimize(size)]
     fn format_special(&self, special: Special, negative: bool) -> Parts {
         let mut out = Parts::default();
         let sign = match (special, self.config.sign_display) {
@@ -421,6 +433,7 @@ impl NumberFormatter {
         out
     }
 
+    #[optimize(size)]
     pub(super) fn format(&self, value: &ParsedValue) -> Parts {
         if let Some(special) = value.special {
             return self.format_special(special, value.negative);
@@ -500,6 +513,7 @@ impl NumberFormatter {
 
     /// Writes the digits of a number in their groups.
     /// Only the first group can be shorter than the others.
+    #[optimize(size)]
     pub(in crate::builtins::intl) fn push_digits(&self, number: &Rounded, out: &mut Parts) {
         let separators = &self.separators;
         let size = if separators.indian { 2 } else { 3 };
@@ -529,6 +543,7 @@ fn push_sign(out: &mut Parts, sign: Option<&'static str>) {
 
 /// Kilometers per hour in the languages that do not use the English form. Returns the text before
 /// the number, which can be empty, and the parts after it.
+#[optimize(size)]
 fn localized_speed(
     locale: &LocaleId,
     long: bool,
@@ -553,6 +568,7 @@ fn compact_max_frac(number: &Decimal) -> u32 {
 }
 /// The text for the currency of a formatter, and whether that is its code.
 /// Unknown currencies always use the code.
+#[optimize(size)]
 fn currency_display_text<'a>(config: &'a Config, language: &str) -> (&'a str, bool) {
     let code = config.currency.as_str();
     let text = match (config.currency_display, code) {
@@ -582,6 +598,7 @@ fn currency_display_text<'a>(config: &'a Config, language: &str) -> (&'a str, bo
     (text, false)
 }
 
+#[optimize(size)]
 fn unit_display_text(config: &Config, one: bool) -> (String, bool) {
     let plural = |name: &str| -> String {
         if one {
@@ -704,6 +721,7 @@ pub(super) struct UnitFormatSpec<'a> {
     pub(super) sign_display: &'static str,
 }
 
+#[optimize(size)]
 pub(super) fn format_parts_for(spec: &UnitFormatSpec<'_>, value: &ParsedValue) -> Parts {
     let config = Config {
         style: if spec.unit.is_some() {

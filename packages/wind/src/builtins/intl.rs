@@ -176,6 +176,7 @@ pub(super) fn hidden_value(vm: &Vm, id: ObjectId, slot: &str) -> Option<Value> {
     define_method_native(vm, atom, name, MethodImpl::Direct(func), length).map_or(Value::UNDEFINED, Value::from_object)
 }
 /// Returns the one function object for `func` that all instances share.
+#[optimize(size)]
 pub(super) fn shared_native(vm: &mut Vm, func: NativeFnPtr, name: &str, length: u32) -> Value {
     let known = vm
         .shared_natives
@@ -190,6 +191,7 @@ pub(super) fn shared_native(vm: &mut Vm, func: NativeFnPtr, name: &str, length: 
 }
 
 /// Returns the function that a getter like `format` keeps for its object, bound to that object.
+#[optimize(size)]
 pub(super) fn make_bound_function(
     vm: &mut Vm,
     id: ObjectId,
@@ -259,6 +261,7 @@ pub(super) fn install_intl_class(
     proto
 }
 
+#[optimize(size)]
 pub(super) fn supported_locales_of(
     vm: &mut Vm,
     host: Host<'_>,
@@ -311,6 +314,7 @@ impl ResolvedOptions {
         }
         self.text(vm, name, text)
     }
+    #[optimize(size)]
     pub(super) fn text_or(
         &self,
         vm: &mut Vm,
@@ -612,6 +616,7 @@ const TIME_ZONES: &str = "Africa/Cairo Africa/Johannesburg Africa/Lagos Africa/N
 }
 impl LocaleId {
     #[rustfmt::skip] #[allow(clippy::inherent_to_string)]
+    #[optimize(size)]
     fn to_string(&self) -> String {
         let mut out = self.language.clone();
         if let Some(script) = &self.script { out.push('-'); out.push_str(script); }

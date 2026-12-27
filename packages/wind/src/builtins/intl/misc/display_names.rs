@@ -16,6 +16,7 @@ use crate::error::ErrorKind;
 use crate::value::Value;
 use crate::vm::Vm;
 
+#[optimize(size)]
 fn display_names_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let receiver = receiver_for_call(vm, host, this, display_names_ctor, "DisplayNames", false)?;
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
@@ -66,6 +67,7 @@ fn display_names_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) 
     ]);
     finish_instance(vm, receiver, BRAND_DISPLAY_NAMES, &state)
 }
+#[optimize(size)]
 fn display_names_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let fields = fields(vm, host, this, BRAND_DISPLAY_NAMES)?;
     let kind = fields.get(2).map(String::as_str).unwrap_or("language");
@@ -202,6 +204,7 @@ fn display_names_of(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) ->
     };
     Ok(result.map_or(Value::UNDEFINED, |text| sval(vm, &text)))
 }
+#[optimize(size)]
 fn display_names_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let fields = fields(vm, host, this, BRAND_DISPLAY_NAMES)?;
     with_roots(vm, |vm| {

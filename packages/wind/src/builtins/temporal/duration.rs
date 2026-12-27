@@ -26,6 +26,7 @@ use super::options::{
 use super::plain::{bool_value, install_type, text_value, value_of};
 use super::{TAG_DURATION, create_instance};
 
+#[optimize(size)]
 fn duration_field_i64(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<i64> {
     let number = to_num(vm, host, value)?;
     if !number.is_finite() || number.fract() != 0.0 {
@@ -40,6 +41,7 @@ fn duration_field_i64(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -
     Ok(number as i64)
 }
 
+#[optimize(size)]
 fn duration_field_i128(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, value: Value) -> R<i128> {
     let number = to_num(vm, host, value)?;
     if !number.is_finite() || number.fract() != 0.0 {
@@ -72,6 +74,7 @@ fn ctor_i128(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, args: &[Value], index: u
     }
 }
 
+#[optimize(size)]
 fn finish(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, state: &str) -> R<Value> {
     create_instance(
         vm,
@@ -84,6 +87,7 @@ fn finish(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, state: &str) -
     )
 }
 
+#[optimize(size)]
 fn duration_ctor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -126,6 +130,7 @@ fn duration_from(
     new_duration(vm, &duration)
 }
 
+#[optimize(size)]
 fn duration_compare(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -178,6 +183,7 @@ fn get_blank(vm: &mut Vm, _h: &mut dyn HostHooks<Vm>, this: Value, _a: &[Value])
     Ok(bool_value(read_duration(vm, this)?.is_zero()))
 }
 
+#[optimize(size)]
 fn duration_with(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -228,6 +234,7 @@ fn duration_abs(
     new_duration(vm, &duration.abs())
 }
 
+#[optimize(size)]
 fn duration_add(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -240,6 +247,7 @@ fn duration_add(
     new_duration(vm, &result)
 }
 
+#[optimize(size)]
 fn duration_subtract(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -252,6 +260,7 @@ fn duration_subtract(
     new_duration(vm, &result)
 }
 
+#[optimize(size)]
 fn duration_round(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -280,6 +289,7 @@ fn duration_round(
     new_duration(vm, &result)
 }
 
+#[optimize(size)]
 fn duration_total(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -299,6 +309,7 @@ fn duration_total(
     Ok(Value::from_number(total.as_inner()))
 }
 
+#[optimize(size)]
 fn duration_to_string(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -316,6 +327,7 @@ fn duration_to_string(
     Ok(text_value(vm, &string))
 }
 
+#[optimize(size)]
 fn duration_to_json(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,

@@ -24,6 +24,7 @@ use super::options::{calendar_name_option, difference_settings, options_object, 
 use super::plain::{bool_value, getter, i32_arg, install_type, text_value, u8_arg, value_of};
 use super::{TAG_YEAR_MONTH, create_instance};
 
+#[optimize(size)]
 fn finish(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, state: &str) -> R<Value> {
     create_instance(
         vm,
@@ -36,6 +37,7 @@ fn finish(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, state: &str) -
     )
 }
 
+#[optimize(size)]
 fn year_month_ctor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -71,6 +73,7 @@ fn year_month_from(
     new_year_month(vm, &ym)
 }
 
+#[optimize(size)]
 fn year_month_compare(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -120,6 +123,7 @@ getter!(get_calendar_id, read_year_month, |vm, ym| {
     Ok(text_value(vm, ym.calendar_id()))
 });
 
+#[optimize(size)]
 fn year_month_with(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -136,6 +140,7 @@ fn year_month_with(
     new_year_month(vm, &result)
 }
 
+#[optimize(size)]
 fn year_month_add_impl(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -173,6 +178,7 @@ fn year_month_subtract(
     year_month_add_impl(vm, host, this, args, true)
 }
 
+#[optimize(size)]
 fn year_month_until(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -187,6 +193,7 @@ fn year_month_until(
     new_duration(vm, &result)
 }
 
+#[optimize(size)]
 fn year_month_since(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -201,6 +208,7 @@ fn year_month_since(
     new_duration(vm, &result)
 }
 
+#[optimize(size)]
 fn year_month_equals(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -212,6 +220,7 @@ fn year_month_equals(
     Ok(bool_value(ym == other))
 }
 
+#[optimize(size)]
 fn year_month_to_plain_date(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -229,6 +238,7 @@ fn year_month_to_plain_date(
     new_date(vm, &result)
 }
 
+#[optimize(size)]
 fn year_month_to_string(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

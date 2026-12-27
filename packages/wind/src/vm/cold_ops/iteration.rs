@@ -12,6 +12,7 @@ use crate::host::HostHooks;
 use crate::vm::Vm;
 
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn iterator_op(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -59,6 +60,7 @@ pub(super) fn iterator_op(
 }
 
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn unpack_array_op(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -89,6 +91,7 @@ pub(super) fn unpack_array_op(
 }
 
 #[inline(never)]
+#[optimize(size)]
 pub(super) fn yield_op(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

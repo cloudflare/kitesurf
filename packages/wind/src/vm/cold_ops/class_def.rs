@@ -79,10 +79,12 @@ const CTOR_FIXED: [FixedSlot; 3] = [
     },
 ];
 
+#[optimize(size)]
 fn internal_error(message: &'static str) -> JsError {
     JsError::new(ErrorKind::InternalError, message)
 }
 
+#[optimize(size)]
 fn resolve_members(
     body: &ChunkBody,
     members: &[ClassMember],
@@ -140,6 +142,7 @@ fn resolve_members(
     Ok(out)
 }
 
+#[optimize(size)]
 fn member_child(body: &ChunkBody, index: u16) -> Result<ChunkId, JsError> {
     if index == u16::MAX {
         return Err(internal_error("class member child is missing"));
@@ -150,6 +153,7 @@ fn member_child(body: &ChunkBody, index: u16) -> Result<ChunkId, JsError> {
         .ok_or_else(|| internal_error("class member child out of range"))
 }
 
+#[optimize(size)]
 fn snapshot_class(vm: &mut Vm, chunk: ChunkId, def_idx: u16) -> Result<ClassSnapshot, JsError> {
     let body = vm.chunk_body(chunk)?;
     let def = body
@@ -193,6 +197,7 @@ fn snapshot_class(vm: &mut Vm, chunk: ChunkId, def_idx: u16) -> Result<ClassSnap
     })
 }
 
+#[optimize(size)]
 fn extend_shape(vm: &mut Vm, start: ShapeId, fields: bool, members: &[ResolvedMember]) -> ShapeId {
     let mut shape = start;
     if fields {
@@ -212,6 +217,7 @@ fn extend_shape(vm: &mut Vm, start: ShapeId, fields: bool, members: &[ResolvedMe
     shape
 }
 
+#[optimize(size)]
 fn cache_class_shapes(
     vm: &mut Vm,
     chunk: ChunkId,
@@ -235,6 +241,7 @@ fn cache_class_shapes(
     }
 }
 
+#[optimize(size)]
 fn rooted_closure_with_home(
     vm: &mut Vm,
     reg_base: u32,
@@ -256,6 +263,25 @@ fn rooted_closure_with_home(
     Ok(value)
 }
 
+#[optimize(size)]
+fn member_closure(
+    vm: &mut Vm,
+    reg_base: u32,
+    parent_closure: ObjectId,
+    chunk: ChunkId,
+    needs_home: bool,
+    home_obj: ObjectId,
+) -> Result<Value, JsError> {
+    rooted_closure_with_home(
+        vm,
+        reg_base,
+        parent_closure,
+        chunk,
+        needs_home.then_some(home_obj),
+    )
+}
+
+#[optimize(size)]
 fn member_value(
     vm: &mut Vm,
     reg_base: u32,
@@ -264,39 +290,20 @@ fn member_value(
     home_obj: ObjectId,
 ) -> Result<Value, JsError> {
     match member.kind {
-        ResolvedKind::Method { chunk, needs_home } => rooted_closure_with_home(
-            vm,
-            reg_base,
-            parent_closure,
-            chunk,
-            needs_home.then_some(home_obj),
-        ),
-        ResolvedKind::Getter { chunk, needs_home } => rooted_closure_with_home(
-            vm,
-            reg_base,
-            parent_closure,
-            chunk,
-            needs_home.then_some(home_obj),
-        ),
+        ResolvedKind::Method { chunk, needs_home } | ResolvedKind::Getter { chunk, needs_home } => {
+            member_closure(vm, reg_base, parent_closure, chunk, needs_home, home_obj)
+        }
         ResolvedKind::AccessorPair { get, set } => {
             let get_val = match get {
-                Some((chunk, needs_home)) => rooted_closure_with_home(
-                    vm,
-                    reg_base,
-                    parent_closure,
-                    chunk,
-                    needs_home.then_some(home_obj),
-                )?,
+                Some((chunk, needs_home)) => {
+                    member_closure(vm, reg_base, parent_closure, chunk, needs_home, home_obj)?
+                }
                 None => Value::UNDEFINED,
             };
             let set_val = match set {
-                Some((chunk, needs_home)) => rooted_closure_with_home(
-                    vm,
-                    reg_base,
-                    parent_closure,
-                    chunk,
-                    needs_home.then_some(home_obj),
-                )?,
+                Some((chunk, needs_home)) => {
+                    member_closure(vm, reg_base, parent_closure, chunk, needs_home, home_obj)?
+                }
                 None => Value::UNDEFINED,
             };
             let pair = property::alloc_accessor_pair(vm, get_val, set_val);
@@ -308,6 +315,7 @@ fn member_value(
     }
 }
 
+#[optimize(size)]
 fn dict_insert_slot(vm: &mut Vm, raw: u32, atom: Atom, flags: PropertyFlags, value: Value) {
     let (value, setter, stored) = if flags.is_accessor() {
         let (getter, setter) = property::read_shaped_accessor(vm, flags, value);
@@ -320,6 +328,7 @@ fn dict_insert_slot(vm: &mut Vm, raw: u32, atom: Atom, flags: PropertyFlags, val
     }
 }
 
+#[optimize(size)]
 fn write_shaped_object(vm: &mut Vm, id: ObjectId, shape: ShapeId, values: &[Value]) {
     let mut header = vm.heap.header(id);
     let cap = usize::from(header.inline_cap);
@@ -336,6 +345,7 @@ fn write_shaped_object(vm: &mut Vm, id: ObjectId, shape: ShapeId, values: &[Valu
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 fn finish_dict_object(
     vm: &mut Vm,
     id: ObjectId,
@@ -359,6 +369,7 @@ fn finish_dict_object(
 
 #[cold]
 #[inline(never)]
+#[optimize(size)]
 fn finish_proto_dict(
     vm: &mut Vm,
     id: ObjectId,
@@ -381,6 +392,7 @@ fn finish_proto_dict(
     finish_dict_object(vm, id, values, &fixed, members);
 }
 
+#[optimize(size)]
 fn resolve_heritage(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -417,6 +429,7 @@ fn resolve_heritage(
     Err(property_errors::base_without_prototype(vm, value))
 }
 
+#[optimize(size)]
 fn define_class_rooted(
     vm: &mut Vm,
     base: usize,
@@ -515,6 +528,7 @@ fn define_class_rooted(
     Ok(())
 }
 
+#[optimize(size)]
 pub(crate) fn define_class(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

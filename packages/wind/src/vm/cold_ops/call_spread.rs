@@ -13,6 +13,7 @@ use crate::host::HostHooks;
 use crate::value::{ElementsId, ShapeId, Value};
 use crate::vm::Vm;
 
+#[optimize(size)]
 pub(super) fn call_spread(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -32,30 +33,16 @@ pub(super) fn call_spread(
     {
         return Ok(outcome);
     }
-    let callee = read_reg(vm, base, args.reg0());
-    let receiver = if construct {
-        Value::UNDEFINED
-    } else {
-        read_reg(vm, base, args.reg0().saturating_add(1))
-    };
     let flattened = if args.b2() == 1 {
         let holder = read_reg(vm, base, args.b0());
         holder_array_values(vm, holder)
     } else {
         iter::spread_arguments(vm, host, base, args.b0(), args.b1())?
     };
-    if let Some(outcome) = call_in_window(vm, host, base, args, construct, &flattened, instr_pc) {
-        return Ok(outcome);
-    }
-    let result = if construct {
-        super::super::call::construct_value(vm, host, callee, &flattened)
-    } else {
-        vm.call_value(callee, receiver, &flattened, host)
-    };
-    set_dest(vm, base + usize::from(args.reg0()), result?);
-    Ok(ExtOutcome::Continue)
+    call_flattened(vm, host, base, args, construct, &flattened, instr_pc)
 }
 
+#[optimize(size)]
 fn call_spread_tail(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -93,6 +80,17 @@ fn call_spread_tail(
     call_spread_tail_slow(vm, host, base, args, construct, instr_pc)
 }
 
+#[optimize(size)]
+fn dense_len(kind: &ElementsKind) -> Option<u32> {
+    let dense = match kind {
+        ElementsKind::Sparse(_) => false,
+        ElementsKind::PackedValues(data) => !data.iter().any(|item| item.is_empty()),
+        _ => true,
+    };
+    dense.then(|| kind.len())
+}
+
+#[optimize(size)]
 fn plain_dense_array(vm: &Vm, value: Value) -> Option<(Option<ElementsId>, u32)> {
     let id = value.as_object()?;
     let header = vm.heap.header(id);
@@ -106,15 +104,11 @@ fn plain_dense_array(vm: &Vm, value: Value) -> Option<(Option<ElementsId>, u32)>
         return Some((None, 0));
     };
     let kind = vm.heap.elements.get(elements)?;
-    let dense = match kind {
-        ElementsKind::Sparse(_) => false,
-        ElementsKind::PackedValues(data) => !data.iter().any(|item| item.is_empty()),
-        _ => true,
-    };
-    dense.then_some((Some(elements), kind.len()))
+    Some((Some(elements), dense_len(kind)?))
 }
 
 #[inline(never)]
+#[optimize(size)]
 fn call_spread_tail_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -127,29 +121,11 @@ fn call_spread_tail_slow(
     let prefix = usize::from(args.b1());
     let tail = read_reg(vm, base, (first + prefix) as u8);
     let spread = iter::spread_value(vm, host, tail)?;
-    let mut flattened = Vec::with_capacity(prefix + spread.len());
-    if let Some(slice) = vm.regs.get(base + first..base + first + prefix) {
-        flattened.extend_from_slice(slice);
-    }
-    flattened.extend_from_slice(&spread);
-    if let Some(outcome) = call_in_window(vm, host, base, args, construct, &flattened, instr_pc) {
-        return Ok(outcome);
-    }
-    let callee = read_reg(vm, base, args.reg0());
-    let receiver = if construct {
-        Value::UNDEFINED
-    } else {
-        read_reg(vm, base, args.reg0().saturating_add(1))
-    };
-    let result = if construct {
-        super::super::call::construct_value(vm, host, callee, &flattened)
-    } else {
-        vm.call_value(callee, receiver, &flattened, host)
-    };
-    set_dest(vm, base + usize::from(args.reg0()), result?);
-    Ok(ExtOutcome::Continue)
+    let flattened = flatten_window(vm, base, first, prefix, &spread);
+    call_flattened(vm, host, base, args, construct, &flattened, instr_pc)
 }
 
+#[optimize(size)]
 fn call_spread_rest(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -202,6 +178,7 @@ fn copy_rest_regs(vm: &mut Vm, src: usize, dst: usize, count: usize) {
 }
 
 #[inline(never)]
+#[optimize(size)]
 fn call_spread_rest_slow(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -222,12 +199,39 @@ fn call_spread_rest_slow(
     let spread = iter::spread_value(vm, host, rest_obj)?;
     let first = usize::from(args.b0());
     let prefix = usize::from(args.b1());
+    let flattened = flatten_window(vm, base, first, prefix, &spread);
+    call_flattened(vm, host, base, args, construct, &flattened, instr_pc)
+}
+
+/// Puts the arguments where a call without spread has them. The callee then runs in the current
+/// loop, not in a nested one. Returns `None` when an instruction cannot count that many.
+#[optimize(size)]
+fn flatten_window(
+    vm: &Vm,
+    base: usize,
+    first: usize,
+    prefix: usize,
+    spread: &[Value],
+) -> Vec<Value> {
     let mut flattened = Vec::with_capacity(prefix + spread.len());
     if let Some(slice) = vm.regs.get(base + first..base + first + prefix) {
         flattened.extend_from_slice(slice);
     }
-    flattened.extend_from_slice(&spread);
-    if let Some(outcome) = call_in_window(vm, host, base, args, construct, &flattened, instr_pc) {
+    flattened.extend_from_slice(spread);
+    flattened
+}
+
+#[optimize(size)]
+fn call_flattened(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    base: usize,
+    args: ExtArgs,
+    construct: bool,
+    flattened: &[Value],
+    instr_pc: u32,
+) -> Step {
+    if let Some(outcome) = call_in_window(vm, host, base, args, construct, flattened, instr_pc) {
         return Ok(outcome);
     }
     let callee = read_reg(vm, base, args.reg0());
@@ -237,16 +241,15 @@ fn call_spread_rest_slow(
         read_reg(vm, base, args.reg0().saturating_add(1))
     };
     let result = if construct {
-        super::super::call::construct_value(vm, host, callee, &flattened)
+        super::super::call::construct_value(vm, host, callee, flattened)
     } else {
-        vm.call_value(callee, receiver, &flattened, host)
+        vm.call_value(callee, receiver, flattened, host)
     };
     set_dest(vm, base + usize::from(args.reg0()), result?);
     Ok(ExtOutcome::Continue)
 }
 
-/// Puts the arguments where a call without spread has them. The callee then runs in the current
-/// loop, not in a nested one. Returns `None` when an instruction cannot count that many.
+#[optimize(size)]
 fn call_in_window(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -270,6 +273,7 @@ fn call_in_window(
     ))
 }
 
+#[optimize(size)]
 pub(in crate::vm) fn dispatch_window(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -301,6 +305,7 @@ pub(in crate::vm) fn dispatch_window(
     ran.into()
 }
 
+#[optimize(size)]
 fn try_spread_plain(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -342,15 +347,9 @@ fn try_spread_plain(
         let Some(kind) = vm.heap.elements.get(elements) else {
             return Ok(None);
         };
-        let dense = match kind {
-            ElementsKind::Sparse(_) => false,
-            ElementsKind::PackedValues(data) => !data.iter().any(|item| item.is_empty()),
-            _ => true,
-        };
-        if !dense {
+        let Some(len) = dense_len(kind) else {
             return Ok(None);
-        }
-        let len = kind.len();
+        };
         total += len as usize;
         if first + total > usize::from(u8::MAX) {
             return Ok(None);

@@ -40,6 +40,7 @@ pub(crate) fn strip_punctuation(text: &str) -> String {
         .filter(|ch| ch.is_alphanumeric() || is_mark(*ch))
         .collect()
 }
+#[optimize(size)]
 pub(crate) fn expand_umlauts(text: &str) -> String {
     let mut out = String::new();
     for ch in text.chars() {
@@ -53,6 +54,7 @@ pub(crate) fn expand_umlauts(text: &str) -> String {
     }
     out
 }
+#[optimize(size)]
 pub(crate) fn primary_key(text: &str, config: &[String]) -> String {
     let mut raw = if config.get(2).map(String::as_str) == Some("true") {
         strip_punctuation(text)
@@ -67,6 +69,7 @@ pub(crate) fn primary_key(text: &str, config: &[String]) -> String {
     }
     strip_marks(&de_normalize(&raw)).to_lowercase()
 }
+#[optimize(size)]
 pub(crate) fn compare_primary(a: &str, b: &str, numeric: bool) -> i32 {
     if !numeric {
         return match a.cmp(b) {
@@ -109,6 +112,7 @@ pub(crate) fn compare_primary(a: &str, b: &str, numeric: bool) -> i32 {
         core::cmp::Ordering::Equal => 0,
     }
 }
+#[optimize(size)]
 fn variant_compare(a: &str, b: &str) -> i32 {
     let mut ai = a.chars();
     let mut bi = b.chars();
@@ -134,6 +138,7 @@ fn variant_compare(a: &str, b: &str) -> i32 {
 }
 /// Compares ASCII text by its letters and then by case, with lower case first.
 /// The second result is the order when only case differs.
+#[optimize(size)]
 fn compare_ascii(a: &[u8], b: &[u8]) -> Option<(i32, i32)> {
     if !a.is_ascii() || !b.is_ascii() {
         return None;
@@ -159,6 +164,7 @@ fn compare_default(vm: &mut Vm, left: StringId, right: StringId) -> Option<i32> 
     let (primary, case) = compare_ascii(&left, vm.heap.strings.as_latin1(right)?)?;
     Some(if primary == 0 { case } else { primary })
 }
+#[optimize(size)]
 pub(crate) fn compare_strings_shared(
     a: &str,
     b: &str,
@@ -246,6 +252,7 @@ pub(crate) fn compare_strings_shared(
 fn compare_strings(a: &str, b: &str, config: &[String]) -> i32 {
     compare_strings_shared(a, b, config, true, TieBreak::Variant)
 }
+#[optimize(size)]
 fn collator_compare_call(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -271,6 +278,7 @@ fn intrinsic_collator(vm: &mut Vm) -> Option<Value> {
     let atom = vm.atoms.intern(COLLATOR_SLOT);
     vm.global_binding(atom).map(|binding| binding.value)
 }
+#[optimize(size)]
 fn s_locale_compare(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -317,6 +325,7 @@ enum Piece {
     Scalar(char),
     Lone(u16),
 }
+#[optimize(size)]
 fn decode_pieces(units: &[u16]) -> Vec<Piece> {
     let mut out = Vec::with_capacity(units.len());
     let mut index = 0usize;
@@ -343,6 +352,7 @@ fn push_piece(out: &mut Vec<u16>, piece: &Piece) {
         Piece::Lone(unit) => out.push(*unit),
     }
 }
+#[optimize(size)]
 fn push_mapped(out: &mut Vec<u16>, piece: &Piece, lower: bool) {
     match piece {
         Piece::Scalar(ch) => {
@@ -367,6 +377,7 @@ fn combining_class(ch: char) -> u8 {
 fn is_soft_dotted(ch: char) -> bool {
     icu_properties::CodePointSetData::new::<icu_properties::props::SoftDotted>().contains(ch)
 }
+#[optimize(size)]
 fn lower_lithuanian(pieces: &[Piece], index: usize, out: &mut Vec<u16>) -> Option<usize> {
     let Piece::Scalar(ch) = pieces.get(index).copied()? else {
         return None;
@@ -405,6 +416,7 @@ fn lower_lithuanian(pieces: &[Piece], index: usize, out: &mut Vec<u16>) -> Optio
     }
     Some(index + 1)
 }
+#[optimize(size)]
 fn lower_turkic(pieces: &[Piece], index: usize, out: &mut Vec<u16>) -> Option<usize> {
     let Piece::Scalar(ch) = pieces.get(index).copied()? else {
         return None;
@@ -435,6 +447,7 @@ fn lower_turkic(pieces: &[Piece], index: usize, out: &mut Vec<u16>) -> Option<us
         _ => None,
     }
 }
+#[optimize(size)]
 fn lower_locale(units: &[u16], language: &str) -> Option<Vec<u16>> {
     if !matches!(language, "tr" | "az" | "lt") {
         return None;
@@ -457,6 +470,7 @@ fn lower_locale(units: &[u16], language: &str) -> Option<Vec<u16>> {
     }
     Some(out)
 }
+#[optimize(size)]
 fn upper_locale(units: &[u16], language: &str) -> Option<Vec<u16>> {
     if !matches!(language, "tr" | "az" | "lt") {
         return None;
@@ -506,6 +520,7 @@ fn units_of(heap: &mut Heap, id: StringId) -> Vec<u16> {
         heap.strings.code_units(id)
     }
 }
+#[optimize(size)]
 fn locale_case(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

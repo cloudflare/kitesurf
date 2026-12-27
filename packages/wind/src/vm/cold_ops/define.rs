@@ -17,6 +17,13 @@ mod class_def;
 pub(super) use class_def::define_class;
 
 #[optimize(size)]
+fn object_target(target: Value) -> Step<ObjectId> {
+    target
+        .as_object()
+        .ok_or_else(|| Flow::Error(property::type_error("not an object")))
+}
+
+#[optimize(size)]
 pub(super) fn define_data_prop(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -26,9 +33,7 @@ pub(super) fn define_data_prop(
     let chunk = chunk_or_unhandled(vm)?;
     let value = read_reg(vm, base, args.b1());
     let atom = chunk_atom(vm, chunk, args.atom_hi16())?;
-    let Some(id) = read_reg(vm, base, args.b0()).as_object() else {
-        return Err(property::type_error("not an object").into());
-    };
+    let id = object_target(read_reg(vm, base, args.b0()))?;
     let result = if args.arg0 == DEFINE_FUNCTION_NAME {
         upvalue::name_function(vm, id, atom, value)?
     } else {
@@ -47,9 +52,7 @@ pub(super) fn define_accessor_prop(vm: &mut Vm, base: usize, args: ExtArgs, gett
     let target = read_reg(vm, base, args.b0());
     let accessor = read_reg(vm, base, args.b1());
     let atom = chunk_atom(vm, chunk, args.atom_hi16())?;
-    let Some(id) = target.as_object() else {
-        return Err(property::type_error("not an object").into());
-    };
+    let id = object_target(target)?;
     let (get, set) = if getter {
         (accessor, Value::UNDEFINED)
     } else {
@@ -77,9 +80,7 @@ pub(super) fn define_computed_prop(
         }
         return Ok(ExtOutcome::Continue);
     }
-    let Some(id) = target.as_object() else {
-        return Err(property::type_error("not an object").into());
-    };
+    let id = object_target(target)?;
     let atom = ops::value_to_atom(vm, host, key)?;
     let result = match args.b3() {
         // A class already has a `prototype` that nothing may replace.
@@ -104,6 +105,7 @@ pub(super) fn define_computed_prop(
 
 /// Defines a class accessor directly in a shape slot, merging into an existing configurable slot.
 /// Other targets, attributes, or existing slots fall back to the general descriptor path.
+#[optimize(size)]
 fn define_class_accessor_fast(
     vm: &mut Vm,
     target: Value,
@@ -157,6 +159,7 @@ fn define_class_accessor_fast(
 
 /// Adds a literal data property with one shape lookup and one transition lookup. Existing
 /// properties, dictionaries, exotic objects and non-extensible objects keep the general path.
+#[optimize(size)]
 fn define_literal_data(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -198,6 +201,7 @@ fn define_literal_data(
 
 /// Defines a closure's own metadata without building its lazy properties. A method name goes on
 /// the shared chunk instead, and a class metadata value already present is updated in place.
+#[optimize(size)]
 fn define_closure_meta_member(
     vm: &mut Vm,
     target: Value,
@@ -246,6 +250,7 @@ fn define_closure_meta_member(
 }
 
 /// Rewrites or keeps an existing closure metadata property when its flags already match.
+#[optimize(size)]
 fn update_meta_data(
     vm: &mut Vm,
     id: ObjectId,

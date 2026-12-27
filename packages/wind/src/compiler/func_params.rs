@@ -110,6 +110,7 @@ impl<'a> Compiler<'a> {
 
     /// Binds the register for the arguments object unless a parameter or declaration owns
     /// the name; the caller emits `CreateArguments` into the returned register.
+    #[optimize(size)]
     pub(super) fn bind_arguments_object(
         &mut self,
         needed: bool,
@@ -195,6 +196,7 @@ impl<'a> Compiler<'a> {
         }
     }
 
+    #[optimize(size)]
     pub(crate) fn is_arguments_length(&self, expr: ExprId) -> bool {
         let ExprKind::Member {
             object,
@@ -253,6 +255,7 @@ impl<'a> Compiler<'a> {
         Ok((mark, key_reg))
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_get_argument(
         &mut self,
         dst: u8,
@@ -275,6 +278,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(super) fn setup_virtual_rest(
         &mut self,
         fn_id: FnId,
@@ -389,6 +393,7 @@ impl<'a> Compiler<'a> {
             .is_some_and(|rest| !rest.length_only)
     }
 
+    #[optimize(size)]
     pub(crate) fn trailing_virtual_rest<'b>(
         &self,
         arg_ids: &'b [ExprId],
@@ -408,6 +413,7 @@ impl<'a> Compiler<'a> {
         Some((prefix, rest))
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_get_rest_element(
         &mut self,
         dst: u8,
@@ -436,6 +442,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_rest_spread_call(
         &mut self,
         base: u8,
@@ -473,6 +480,7 @@ impl<'a> Compiler<'a> {
         (!has_earlier).then_some((prefix, tail))
     }
 
+    #[optimize(size)]
     pub(crate) fn emit_tail_spread_call(
         &mut self,
         base: u8,
@@ -498,6 +506,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
+    #[optimize(size)]
     pub(super) fn bind_pattern_names_param(
         &mut self,
         pat: PatId,
@@ -636,6 +645,7 @@ impl<'a> Compiler<'a> {
         Ok(moved)
     }
 
+    #[optimize(size)]
     fn emit_param_default(
         &mut self,
         pat: PatId,

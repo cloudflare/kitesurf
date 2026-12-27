@@ -25,6 +25,7 @@ pub(in super::super) const DURATION_UNITS: [&str; 10] = [
     "nanoseconds",
 ];
 
+#[optimize(size)]
 fn parse_duration_string(text: &str) -> Option<(Vec<f64>, bool)> {
     let trimmed = text.trim();
     let (negative, rest) = if let Some(rest) = trimmed.strip_prefix('-') {
@@ -130,6 +131,7 @@ fn parse_duration_string(text: &str) -> Option<(Vec<f64>, bool)> {
 }
 
 #[cfg(feature = "temporal")]
+#[optimize(size)]
 fn temporal_duration_values(vm: &mut Vm, input: Value) -> Option<Vec<f64>> {
     let state = temporal::instance_state(vm, input, temporal::TAG_DURATION)?;
     let values: Vec<f64> = state
@@ -146,6 +148,7 @@ fn temporal_duration_values(vm: &mut Vm, input: Value) -> Option<Vec<f64>> {
 fn temporal_duration_values(_vm: &mut Vm, _input: Value) -> Option<Vec<f64>> {
     None
 }
+#[optimize(size)]
 pub(in super::super) fn duration_values(vm: &mut Vm, host: Host<'_>, input: Value) -> R<Vec<f64>> {
     let values = if input.is_string() {
         let text = to_text(vm, host, input)?;
@@ -253,6 +256,7 @@ pub(in super::super) fn duration_values(vm: &mut Vm, host: Host<'_>, input: Valu
     Ok(values)
 }
 
+#[optimize(size)]
 pub(in super::super) fn duration_fractional_text(values: &[f64], exponent: usize) -> String {
     let units: i128 = match exponent {
         9 => {

@@ -71,6 +71,7 @@ impl CaseFuel {
 
 /// Finds the slot of the case that is strictly equal to `value`. It runs no code of the page,
 /// and a text that has no hash yet gets one, so the next search for it is short.
+#[optimize(size)]
 pub(crate) fn find_case(
     strings: &mut StringArena,
     slots: &[Value],
@@ -164,6 +165,7 @@ fn text_key(strings: &mut StringArena, id: StringId) -> StringId {
 impl FuncCtx {
     /// Tests `reg` against constants from `strict_key`, each with the label of its clause. Other
     /// values go on at `miss`, or behind the tests if this returns true.
+    #[optimize(size)]
     pub(crate) fn emit_constant_cases(
         &mut self,
         strings: &mut StringArena,
@@ -197,6 +199,7 @@ impl FuncCtx {
 
     /// The constants of a table are in the pool, and a jump for each of them and one for a miss
     /// follow the instruction. Everything that reads code already knows both.
+    #[optimize(size)]
     fn emit_case_table(
         &mut self,
         strings: &mut StringArena,
@@ -237,6 +240,7 @@ impl FuncCtx {
 
     /// Emits a `Switch` whose eight jumps correspond to `TYPE_NAMES`, skipping both `TypeOf`
     /// string materialization and a constant-pool hash lookup at runtime.
+    #[optimize(size)]
     pub(crate) fn emit_typeof_table(&mut self, reg: u8, labels: [usize; 8], span: Span) {
         let header = encode_abx(Opcode::Switch, reg, 7);
         self.code.extend([header, TYPEOF_SWITCH_TABLE]);

@@ -19,6 +19,7 @@ use crate::vm::Vm;
 fn compare_strings(a: &str, b: &str, config: &[String]) -> i32 {
     compare_strings_shared(a, b, config, false, TieBreak::Plain)
 }
+#[optimize(size)]
 fn collator_collations(locale: &str) -> Vec<&'static str> {
     match locale.split('-').next().unwrap_or("en") {
         "ar" => vec!["compat", "emoji", "eor"],
@@ -35,6 +36,7 @@ fn collator_collations(locale: &str) -> Vec<&'static str> {
         _ => vec!["ducet", "emoji", "eor"],
     }
 }
+#[optimize(size)]
 fn collator_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let proto = proto_for_call(vm, host, this, collator_ctor, "Collator")?;
     with_roots(vm, |vm| {
@@ -153,6 +155,7 @@ fn collator_compare_getter(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Va
     let (id, _) = brand_state(vm, host, this, BRAND_COLLATOR)?;
     make_bound_function(vm, id, collator_compare_call, 2)
 }
+#[optimize(size)]
 fn collator_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let (_, state) = brand_state(vm, host, this, BRAND_COLLATOR)?;
     let config = split_state(&state);

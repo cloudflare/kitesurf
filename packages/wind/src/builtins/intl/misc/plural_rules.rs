@@ -31,6 +31,7 @@ struct Config {
 }
 
 impl Config {
+    #[optimize(size)]
     fn encode(&self) -> String {
         let (options, limits) = (&self.options, &self.options.limits);
         format!(
@@ -52,6 +53,7 @@ impl Config {
         )
     }
 
+    #[optimize(size)]
     fn decode(state: &str) -> Self {
         let mut fields = state.split('\u{1f}');
         let mut next = || fields.next().unwrap_or_default();
@@ -94,6 +96,7 @@ struct PluralRules {
 }
 
 impl PluralRules {
+    #[optimize(size)]
     fn read(state: &str) -> Self {
         let config = Config::decode(state);
         let locale = parsed_locale(&config.locale);
@@ -117,6 +120,7 @@ impl PluralRules {
     }
 }
 
+#[optimize(size)]
 fn plural_rules_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let receiver = receiver_for_call(vm, host, this, plural_rules_ctor, "PluralRules", false)?;
     let locales = canonicalize_locale_list(vm, host, arg(args, 0))?;
@@ -202,6 +206,7 @@ fn plural_select_method(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]
     let number = to_num(vm, host, arg(args, 0))?;
     Ok(constant(vm, plural.select(number)))
 }
+#[optimize(size)]
 fn plural_select_range(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let plural = PluralRules::of(vm, host, this)?;
     let start_value = arg(args, 0);
@@ -217,6 +222,7 @@ fn plural_select_range(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value])
     let category = select_range(plural.ranges, plural.select(start), plural.select(end));
     Ok(constant(vm, category))
 }
+#[optimize(size)]
 fn plural_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let plural = PluralRules::of(vm, host, this)?;
     let config = &plural.config;

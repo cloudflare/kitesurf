@@ -66,6 +66,7 @@ pub(crate) fn mark_non_ctor(vm: &mut Vm, value: Value) {
 
 /// Registers and defines a method with the given function length.
 #[rustfmt::skip]
+#[optimize(size)]
 pub(crate) fn add_method_len(
     vm: &mut Vm,
     target: ObjectId,
@@ -106,6 +107,7 @@ pub(crate) fn intrinsic_proto(vm: &mut Vm, name: &str) -> R<ObjectId> {
 }
 
 /// Creates a prototype, constructor, and `Temporal` property for one type.
+#[optimize(size)]
 pub(crate) fn add_constructor(
     vm: &mut Vm,
     temporal: ObjectId,
@@ -127,6 +129,7 @@ pub(crate) fn add_constructor(
 }
 
 #[rustfmt::skip]
+#[optimize(size)]
 fn init_constructor(
     vm: &mut Vm,
     temporal: ObjectId,
@@ -167,6 +170,7 @@ pub(crate) fn value_tag(vm: &Vm, value: Value) -> Option<u32> {
     (TAG_DATE..=TAG_ZONED).contains(&tag).then_some(tag)
 }
 
+#[optimize(size)]
 fn instantiate(vm: &mut Vm, proto: ObjectId, tag: u32, state: &str) -> R<Value> {
     let base = vm.enter_roots();
     let id = fresh_object(
@@ -197,6 +201,7 @@ pub(crate) fn instance_state(vm: &Vm, value: Value, tag: u32) -> Option<String> 
     Some(vm.heap.strings.to_rust_string_lossy(string))
 }
 
+#[optimize(size)]
 fn proto_chain_has(vm: &Vm, start: ObjectId, target: ObjectId) -> bool {
     let mut current = Some(start);
     for _ in 0..64 {
@@ -212,6 +217,7 @@ fn proto_chain_has(vm: &Vm, start: ObjectId, target: ObjectId) -> bool {
 }
 
 /// Resolves the target instance for a temporal constructor call.
+#[optimize(size)]
 pub(crate) fn resolve_construct_target(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -266,6 +272,7 @@ pub(crate) enum ConstructTarget {
 }
 
 /// Creates or fills the instance for a Temporal constructor call.
+#[optimize(size)]
 pub(crate) fn create_instance(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

@@ -35,11 +35,13 @@ pub(super) use elements::{get_elem_by_name, set_elem_by_name};
 pub(crate) use elements::{get_elem_slow, set_elem_slow};
 use elements::set_elsewhere;
 
+#[optimize(size)]
 pub(super) fn load_ic(vm: &Vm, chunk: ChunkId, index: usize) -> Option<InlineCache> {
     let body = vm.chunks.get(chunk)?.as_resident()?;
     body.ics.get(index).copied()
 }
 
+#[optimize(size)]
 pub(super) fn store_ic(vm: &mut Vm, chunk: ChunkId, index: usize, cache: InlineCache) {
     if let Some(body) = vm
         .chunks
@@ -51,9 +53,20 @@ pub(super) fn store_ic(vm: &mut Vm, chunk: ChunkId, index: usize, cache: InlineC
     }
 }
 
+#[optimize(size)]
 fn store_next(vm: &mut Vm, chunk: ChunkId, ic_index: usize, cache: InlineCache) -> InlineCache {
     store_ic(vm, chunk, ic_index, cache);
     cache
+}
+
+#[optimize(size)]
+fn missing_ic(vm: &mut Vm, instr_pc: u32) -> OpResult {
+    exception::throw(
+        vm,
+        instr_pc,
+        ErrorKind::InternalError,
+        "inline cache index out of range",
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -64,11 +77,13 @@ struct IcWrite {
 }
 
 impl IcWrite {
+    #[optimize(size)]
     fn store(self, vm: &mut Vm, cache: InlineCache) -> InlineCache {
         store_ic(vm, self.chunk, self.index, cache);
         cache
     }
 
+    #[optimize(size)]
     fn once(self, vm: &mut Vm, shape: ShapeId, slot_or_pic: u32, aux: u32) {
         if self.cache.kind() == IcKind::Uninitialized {
             let next = InlineCache::with_fields(self.cache.atom, shape, slot_or_pic, aux);
@@ -77,11 +92,13 @@ impl IcWrite {
     }
 }
 
+#[optimize(size)]
 fn load_pic(vm: &Vm, chunk: ChunkId, index: u32) -> Option<PicTable> {
     let body = vm.chunks.get(chunk)?.as_resident()?;
     body.pics.get(index as usize).cloned()
 }
 
+#[optimize(size)]
 fn store_pic(vm: &mut Vm, chunk: ChunkId, index: u32, table: &PicTable) {
     if let Some(body) = vm
         .chunks
@@ -93,6 +110,7 @@ fn store_pic(vm: &mut Vm, chunk: ChunkId, index: u32, table: &PicTable) {
     }
 }
 
+#[optimize(size)]
 fn alloc_pic(vm: &mut Vm, chunk: ChunkId, table: &PicTable) -> Option<u32> {
     let body = vm.chunks.get_mut(chunk)?.as_resident_mut()?;
     let mut pics = core::mem::take(&mut body.pics).into_vec();
@@ -102,24 +120,29 @@ fn alloc_pic(vm: &mut Vm, chunk: ChunkId, table: &PicTable) -> Option<u32> {
     Some(index)
 }
 
+#[optimize(size)]
 fn pack_kind(kind: IcKind) -> u32 {
     kind as u32
 }
 
+#[optimize(size)]
 fn entry_kind(entry: &PicEntry) -> IcKind {
     IcKind::from_raw((entry.aux() & 0xFF) as u8)
 }
 
+#[optimize(size)]
 fn make_entry(shape: ShapeId, slot_or_target: u32, aux: u32) -> PicEntry {
     PicEntry::new(shape, slot_or_target, aux)
 }
 
 /// One shape can need two entries: its objects differ in inline capacity, and a site that
 /// reads an inherited value before shadowing it needs both the read and the addition.
+#[optimize(size)]
 fn same_case(existing: &PicEntry, entry: &PicEntry) -> bool {
     existing.shape() == entry.shape() && entry_kind(existing) == entry_kind(entry)
 }
 
+#[optimize(size)]
 pub(super) fn add_pic_entry(
     vm: &mut Vm,
     chunk: ChunkId,
@@ -185,6 +208,7 @@ pub(super) fn add_pic_entry(
     next
 }
 
+#[optimize(size)]
 pub(super) fn describe_own_get(
     vm: &Vm,
     id: ObjectId,
@@ -210,6 +234,7 @@ pub(super) fn describe_own_get(
     }
 }
 
+#[optimize(size)]
 fn describe_get(
     vm: &mut Vm,
     id: ObjectId,
@@ -305,6 +330,7 @@ enum SetTry {
     Stop,
 }
 
+#[optimize(size)]
 #[allow(clippy::too_many_arguments)]
 fn try_set_entry(
     vm: &mut Vm,
@@ -359,12 +385,21 @@ fn try_set_entry(
     }
 }
 
-fn is_strict_frame(vm: &Vm) -> bool {
+#[optimize(size)]
+pub(super) fn is_strict_frame(vm: &Vm) -> bool {
     vm.frames
         .last()
         .is_some_and(|frame| frame.has_flag(super::frame::FRAME_IS_STRICT))
 }
 
+#[optimize(size)]
+fn sync_global_write_if(vm: &mut Vm, target: Value, atom: Atom, value: Value) {
+    if super::cold_ops::is_global_object(vm, target) {
+        super::cold_ops::sync_global_write(vm, atom, value);
+    }
+}
+
+#[optimize(size)]
 fn populate_set_ic(
     vm: &mut Vm,
     chunk: ChunkId,
@@ -441,6 +476,7 @@ fn populate_set_ic(
 }
 
 #[inline(never)]
+#[optimize(size)]
 #[allow(clippy::too_many_arguments)]
 fn prop_ic_common(
     vm: &mut Vm,
@@ -462,12 +498,7 @@ fn prop_ic_common(
         },
     };
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
-        return exception::throw(
-            vm,
-            instr_pc,
-            ErrorKind::InternalError,
-            "inline cache index out of range",
-        );
+        return missing_ic(vm, instr_pc);
     };
     if let Some(site) = PrivateSite::of(cache, chunk, ic_index, instr_pc) {
         let private_dest = (dest < METHOD_GET_DST).then_some(dest as u8);
@@ -532,6 +563,7 @@ pub(crate) fn read_prop_ic(
     )
 }
 
+#[optimize(size)]
 pub(crate) fn get_prop_ic(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -546,6 +578,7 @@ pub(crate) fn get_prop_ic(
 
 /// Caches own object methods on String.prototype / Number.prototype directly in the IC slot.
 /// Prototype writes and object-freeing sweeps bump the epoch and force a refill.
+#[optimize(size)]
 fn fill_primitive_member(
     vm: &mut Vm,
     cache: InlineCache,
@@ -585,6 +618,7 @@ fn fill_primitive_member(
     next
 }
 
+#[optimize(size)]
 fn primitive_member_kind(vm: &Vm, obj: Value, atom: Atom) -> Option<IcKind> {
     if answered_by_kind(vm, atom) {
         return None;
@@ -595,6 +629,7 @@ fn primitive_member_kind(vm: &Vm, obj: Value, atom: Atom) -> Option<IcKind> {
     obj.is_number().then_some(IcKind::NumberMember)
 }
 
+#[optimize(size)]
 fn demote_method_entry(fresh: InlineCache, header: ObjHeader, entry: PicEntry) -> PicEntry {
     let demote = fresh.kind() == IcKind::ProtoShortcut
         && fresh.shape == header.shape
@@ -606,6 +641,7 @@ fn demote_method_entry(fresh: InlineCache, header: ObjHeader, entry: PicEntry) -
     }
 }
 
+#[optimize(size)]
 fn cache_method_shortcut(
     vm: &mut Vm,
     fresh: InlineCache,
@@ -660,6 +696,7 @@ fn cache_method_shortcut(
     ))
 }
 
+#[optimize(size)]
 #[allow(clippy::too_many_arguments)]
 fn get_prop_ic_with(
     vm: &mut Vm,
@@ -764,12 +801,7 @@ pub(crate) fn set_prop_ic(
     let chunk = frame.chunk();
     let ic_index = usize::from(decode_c(word));
     let Some(cache) = load_ic(vm, chunk, ic_index) else {
-        return exception::throw(
-            vm,
-            instr_pc,
-            ErrorKind::InternalError,
-            "inline cache index out of range",
-        );
+        return missing_ic(vm, instr_pc);
     };
     let defines = decode_op(word) == Opcode::DefinePropIc;
     if !defines
@@ -888,9 +920,7 @@ pub(crate) fn set_prop_ic(
             false
         };
         if hit {
-            if super::cold_ops::is_global_object(vm, target) {
-                super::cold_ops::sync_global_write(vm, cache.atom, value);
-            }
+            sync_global_write_if(vm, target, cache.atom, value);
             return OpResult::Value(Value::TRUE);
         }
         let before_shape = header.shape;
@@ -906,9 +936,7 @@ pub(crate) fn set_prop_ic(
             Err(error) => return exception::raise_error(vm, instr_pc, error),
         };
         if result {
-            if super::cold_ops::is_global_object(vm, target) {
-                super::cold_ops::sync_global_write(vm, cache.atom, value);
-            }
+            sync_global_write_if(vm, target, cache.atom, value);
             let fresh = load_ic(vm, chunk, ic_index).unwrap_or(cache);
             let _ = populate_set_ic(vm, chunk, ic_index, fresh, before_shape, before_inline, id);
         }
@@ -916,9 +944,7 @@ pub(crate) fn set_prop_ic(
     }
     match property::set_property(vm, host, target, cache.atom, value, strict) {
         Ok(true) => {
-            if super::cold_ops::is_global_object(vm, target) {
-                super::cold_ops::sync_global_write(vm, cache.atom, value);
-            }
+            sync_global_write_if(vm, target, cache.atom, value);
             OpResult::Value(Value::TRUE)
         }
         Ok(false) => OpResult::Value(Value::FALSE),

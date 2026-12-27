@@ -23,6 +23,7 @@ use super::options::{calendar_name_option, options_object, overflow_option};
 use super::plain::{bool_value, getter, i32_arg, install_type, text_value, u8_arg, value_of};
 use super::{TAG_MONTH_DAY, create_instance};
 
+#[optimize(size)]
 fn finish(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, state: &str) -> R<Value> {
     create_instance(
         vm,
@@ -35,6 +36,7 @@ fn finish(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, state: &str) -
     )
 }
 
+#[optimize(size)]
 fn month_day_ctor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -76,6 +78,7 @@ getter!(get_calendar_id, read_month_day, |vm, md| {
     Ok(text_value(vm, md.calendar_id()))
 });
 
+#[optimize(size)]
 fn month_day_with(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -92,6 +95,7 @@ fn month_day_with(
     new_month_day(vm, &result)
 }
 
+#[optimize(size)]
 fn month_day_equals(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -103,6 +107,7 @@ fn month_day_equals(
     Ok(bool_value(md == other))
 }
 
+#[optimize(size)]
 fn month_day_to_plain_date(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -120,6 +125,7 @@ fn month_day_to_plain_date(
     new_date(vm, &result)
 }
 
+#[optimize(size)]
 fn month_day_to_string(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

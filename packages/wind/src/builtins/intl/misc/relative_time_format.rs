@@ -22,6 +22,7 @@ use crate::error::ErrorKind;
 use crate::value::Value;
 use crate::vm::Vm;
 
+#[optimize(size)]
 fn relative_time_ctor(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     let receiver = receiver_for_call(
         vm,
@@ -76,6 +77,7 @@ struct RelativeFormatter {
 }
 
 impl RelativeFormatter {
+    #[optimize(size)]
     fn read(state: &str) -> Self {
         let mut fields = state.split('\u{1f}');
         let mut next = || fields.next().unwrap_or_default();
@@ -95,6 +97,7 @@ impl RelativeFormatter {
     }
 }
 
+#[optimize(size)]
 fn relative_style_unit(unit: &str, plural: bool, style: &str) -> &'static str {
     if style == "short" || style == "narrow" {
         match (unit, plural) {
@@ -142,6 +145,7 @@ fn relative_style_unit(unit: &str, plural: bool, style: &str) -> &'static str {
         }
     }
 }
+#[optimize(size)]
 fn polish_relative_unit(unit: &str, category: &str, style: &str) -> &'static str {
     if style == "long" {
         match (unit, category) {
@@ -213,6 +217,7 @@ fn polish_relative_unit(unit: &str, category: &str, style: &str) -> &'static str
         }
     }
 }
+#[optimize(size)]
 fn relative_unit(name: &str) -> Option<&'static str> {
     Some(match name {
         "year" | "years" => "year",
@@ -226,6 +231,7 @@ fn relative_unit(name: &str) -> Option<&'static str> {
         _ => return None,
     })
 }
+#[optimize(size)]
 fn relative_phrase(unit: &str, is_zero: bool, negative: bool) -> Option<&'static str> {
     Some(match (unit, is_zero, negative) {
         ("year", true, _) => "this year",
@@ -249,6 +255,7 @@ fn relative_phrase(unit: &str, is_zero: bool, negative: bool) -> Option<&'static
         _ => return None,
     })
 }
+#[optimize(size)]
 fn relative_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<TaggedParts> {
     let formatter = RelativeFormatter::of(vm, host, this)?;
     let number = to_num(vm, host, arg(args, 0))?;
@@ -300,6 +307,7 @@ fn relative_format(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> 
 fn relative_format_to_parts(vm: &mut Vm, host: Host<'_>, this: Value, args: &[Value]) -> R<Value> {
     relative_parts(vm, host, this, args)?.to_array(vm, "unit")
 }
+#[optimize(size)]
 fn relative_resolved(vm: &mut Vm, host: Host<'_>, this: Value, _args: &[Value]) -> R<Value> {
     let formatter = RelativeFormatter::of(vm, host, this)?;
     with_roots(vm, |vm| {
