@@ -744,7 +744,7 @@ mod marks;
 mod parse;
 mod text_methods;
 mod to_string;
-pub(crate) use date_string::{fast_getter_kind, raise_regexp_error, run_fast_getter};
+pub(crate) use date_string::{native_getter_magic, raise_regexp_error, run_fast_getter};
 pub(crate) use marks::mark_shortcuts;
 pub(super) use hot::{HotOutcome, run_hot, run_leaf, run_map, run_rest};
 #[cfg(test)]

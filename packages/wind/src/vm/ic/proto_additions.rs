@@ -2,7 +2,7 @@
 // Licensed under the Apache 2.0 license found in the LICENSE file or at:
 // https://opensource.org/licenses/Apache-2.0
 
-use super::{Addition, ENTRIES, ROOT_ADDITIONS, index_of, subject, table, watch};
+use super::{ADDITION_ENTRIES, Addition, ROOT_ADDITIONS, index_of, subject, table, watch};
 use crate::atom::Atom;
 use crate::heap::{FLAG_IS_PROTO, ObjHeader, ObjectKind};
 use crate::value::{ObjectId, ShapeId};
@@ -12,7 +12,7 @@ use crate::vm::property::own_private;
 
 #[inline(always)]
 pub(crate) fn inherited_allows_addition(vm: &mut Vm, start: ObjectId, atom: Atom) -> bool {
-    let index = index_of(start.raw(), atom);
+    let index = index_of(start.raw(), atom) & (ADDITION_ENTRIES - 1);
     if let Some(additions) = vm.proto_cache.additions.as_deref() {
         let entry = &additions[index];
         if entry.subject == subject(start.raw(), atom)
@@ -47,7 +47,8 @@ fn check_root_addition(
             watch(vm, start, None);
         }
         let epoch = vm.heap.shapes.global_proto_epoch() as u32;
-        let additions = table::<Addition, ENTRIES>(&mut vm.proto_cache.additions, Addition::EMPTY);
+        let additions =
+            table::<Addition, ADDITION_ENTRIES>(&mut vm.proto_cache.additions, Addition::EMPTY);
         additions[main_index] = Addition {
             subject: subject(start.raw(), atom),
             epoch,
@@ -72,7 +73,8 @@ fn check_root_addition(
         epoch: root_epoch,
     };
     let epoch = vm.heap.shapes.global_proto_epoch() as u32;
-    let additions = table::<Addition, ENTRIES>(&mut vm.proto_cache.additions, Addition::EMPTY);
+    let additions =
+        table::<Addition, ADDITION_ENTRIES>(&mut vm.proto_cache.additions, Addition::EMPTY);
     additions[main_index] = Addition {
         subject: subject(start.raw(), atom),
         epoch,
@@ -120,7 +122,8 @@ fn check_addition(vm: &mut Vm, start: ObjectId, atom: Atom, index: usize) -> boo
     }
     watch(vm, start, owner);
     let epoch = vm.heap.shapes.global_proto_epoch() as u32;
-    let additions = table::<Addition, ENTRIES>(&mut vm.proto_cache.additions, Addition::EMPTY);
+    let additions =
+        table::<Addition, ADDITION_ENTRIES>(&mut vm.proto_cache.additions, Addition::EMPTY);
     additions[index] = Addition {
         subject: subject(start.raw(), atom),
         epoch,

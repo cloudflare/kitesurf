@@ -18,7 +18,6 @@ use super::property::write_own_slot;
 mod accessors;
 mod index_cache;
 mod proto_cache;
-mod typed_length;
 #[cfg(test)]
 mod addition_tests;
 #[cfg(test)]
@@ -32,16 +31,17 @@ pub(crate) use accessors::{
     pic_accessor_slot, pic_get_accessor, pic_set_accessor, probe_shape_getter, record_shape_getter,
     store_accessor_slot,
 };
+pub(super) use accessors::{fast_native_getter_tag, typed_length_fill};
+use accessors::{pic_typed_length, view_elsewhere};
 pub(crate) use index_cache::{inherits_no_index, inherits_no_index_at, inherits_no_index_push};
 pub(super) use proto_cache::NO_HOLDER;
 pub(crate) use proto_cache::{
-    Found, GETTER_SLOTS, ProtoCache, accessor as proto_accessor, accessor_target_at,
+    Found, GETTER_SLOTS, NATIVE_AB_BYTE_LENGTH, NATIVE_DV_BYTE_LENGTH, NATIVE_MAP_SIZE,
+    NATIVE_SET_SIZE, ProtoCache, accessor as proto_accessor, accessor_target_at,
     accessor_target_ordinary, describe, find, inherited, is_absent_in_shape, lookup,
     note_getter_miss, place, place_inline, probe_has_on_proto, probe_or_search,
     probe_ordinary_getter_set, probe_place, record_accessor, watch,
 };
-pub(super) use typed_length::{fast_native_getter_tag, typed_length_fill};
-use typed_length::{pic_typed_length, view_elsewhere};
 pub(super) use super::ic_cold::{get_elem_by_name, set_elem_by_name};
 pub(crate) use super::ic_cold::{get_elem_slow, get_prop_ic, read_prop_ic, set_elem_slow, set_prop_ic};
 
