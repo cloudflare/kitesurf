@@ -704,6 +704,7 @@ ci_lookup!(
     ]
 );
 
+#[inline(never)]
 fn unit_px(unit: LengthUnit, ctx: &EvalContext) -> f64 {
     let vw = f64::from(ctx.viewport_width) / 100.0;
     let vh = f64::from(ctx.viewport_height) / 100.0;
@@ -965,12 +966,14 @@ fn lex_ident(input: &str, start: usize) -> Option<(Tok, usize)> {
     Some((Tok::Func(parse_func_name(name)?), i + 1))
 }
 
+#[inline(never)]
 fn lex(input: &str, limits: &StyleLimits) -> Option<SmallVec<[Tok; 8]>> {
     let bytes = input.as_bytes();
     let max_tokens = limits.max_tokens;
     let mut toks: SmallVec<[Tok; 8]> = SmallVec::new();
     let mut i = 0;
-    while let Some(&c) = bytes.get(i) {
+    while i < bytes.len() {
+        let c = bytes[i];
         if c.is_ascii_whitespace() {
             i = skip_ws(bytes, i + 1);
             continue;
@@ -1195,6 +1198,7 @@ fn scale_node(node: CalcNode, factor: f64) -> Option<Quantity> {
     }
 }
 
+#[inline(never)]
 fn neg(q: Quantity) -> Option<Quantity> {
     match q {
         Quantity::Num(v) => finite_num(-v),
@@ -1205,6 +1209,7 @@ fn neg(q: Quantity) -> Option<Quantity> {
     }
 }
 
+#[inline(never)]
 fn apply(op: u8, a: Quantity, b: Quantity) -> Option<Quantity> {
     match (op, a, b) {
         (b'+', Quantity::Num(x), Quantity::Num(y)) => finite_num(x + y),
@@ -1272,6 +1277,7 @@ fn pick(a: f64, b: f64, want_min: bool) -> f64 {
     }
 }
 
+#[inline(never)]
 fn compare_pick(a: Quantity, b: Quantity, want_min: bool) -> Option<Quantity> {
     if a.is_nan() || b.is_nan() {
         return match (a, b) {
@@ -1798,6 +1804,7 @@ impl Parser<'_> {
         }
     }
 
+    #[inline(never)]
     fn call_clamp(&mut self, depth: usize) -> Option<Quantity> {
         let parse_optional = |p: &mut Self| -> Option<Option<Quantity>> {
             if !matches!(p.peek(), Some(Tok::Kw("none"))) {

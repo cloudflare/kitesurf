@@ -667,29 +667,54 @@ const ALL_BORDER_SIDES: [PropertyId; 12] = [
     BorderLeftColor,
 ];
 
-const SIMPLE_WS_EXCLUDED: [u8; 9] = *b"()\"'/\\,[]";
+const SIMPLE_WS_CLASS: [u8; 256] = {
+    let mut table = [0u8; 256];
+    table[b'\t' as usize] = 1;
+    table[b'\n' as usize] = 1;
+    table[0x0c] = 1;
+    table[b'\r' as usize] = 1;
+    table[b' ' as usize] = 1;
+    table[b'(' as usize] = 2;
+    table[b')' as usize] = 2;
+    table[b'"' as usize] = 2;
+    table[b'\'' as usize] = 2;
+    table[b'/' as usize] = 2;
+    table[b'\\' as usize] = 2;
+    table[b',' as usize] = 2;
+    table[b'[' as usize] = 2;
+    table[b']' as usize] = 2;
+    table
+};
 
 fn try_split_simple_ws<'a>(raw: &'a str, buf: &mut [&'a str; 8]) -> Option<usize> {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
     let mut count = 0;
-    let mut start = None;
-    for (index, &byte) in raw.as_bytes().iter().enumerate() {
-        let whitespace = byte.is_ascii_whitespace();
-        if !whitespace && SIMPLE_WS_EXCLUDED.contains(&byte) {
+    let mut i = 0;
+    while i < len {
+        let mut class = SIMPLE_WS_CLASS[bytes[i] as usize];
+        if class == 1 {
+            i += 1;
+            continue;
+        }
+        if class == 2 {
             return None;
         }
-        if !whitespace {
-            start.get_or_insert(index);
-            continue;
+        let begin = i;
+        i += 1;
+        while i < len {
+            class = SIMPLE_WS_CLASS[bytes[i] as usize];
+            if class != 0 {
+                break;
+            }
+            i += 1;
         }
-        let Some(begin) = start.take() else {
-            continue;
-        };
-        *buf.get_mut(count)? = raw.get(begin..index)?;
+        if class == 2 {
+            return None;
+        }
+        *buf.get_mut(count)? = raw.get(begin..i)?;
         count += 1;
-    }
-    if let Some(begin) = start {
-        *buf.get_mut(count)? = raw.get(begin..)?;
-        count += 1;
+        i += 1;
     }
     (count > 0).then_some(count)
 }
