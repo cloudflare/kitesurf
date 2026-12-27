@@ -284,6 +284,17 @@ fn is_ascii_bytes(bytes: &[u8]) -> bool {
     bytes[i..].iter().all(|&byte| byte < 0x80)
 }
 
+/// Byte equality mask within a 64-bit word, one high bit per matching byte.
+#[inline]
+fn swar_byte_eq(word: u64, byte: u8) -> u64 {
+    const LOW_BITS: u64 = 0x0101_0101_0101_0101;
+    const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+    const LOW7_BITS: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    let x = word ^ (u64::from(byte) * LOW_BITS);
+    let nonzero = ((x & LOW7_BITS) + LOW7_BITS) | x;
+    !nonzero & HIGH_BITS
+}
+
 /// Find the first whitespace byte that is not a lone space inside a word.
 /// Returns `bytes.len()` when the remaining slice needs no collapsing.
 #[inline]
@@ -319,12 +330,6 @@ fn find_next_collapse_point(bytes: &[u8], start: usize) -> usize {
     }
     const LOW_BITS: u64 = 0x0101_0101_0101_0101;
     const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
-    const LOW7_BITS: u64 = 0x7F7F_7F7F_7F7F_7F7F;
-    let has_byte = |word: u64, byte: u8| -> u64 {
-        let x = word ^ (u64::from(byte) * LOW_BITS);
-        let nonzero = ((x & LOW7_BITS) + LOW7_BITS) | x;
-        !nonzero & HIGH_BITS
-    };
     while offset + 8 <= rest.len() {
         let Ok(chunk) = <&[u8; 8]>::try_from(&rest[offset..offset + 8]) else {
             break;
@@ -333,7 +338,7 @@ fn find_next_collapse_point(bytes: &[u8], start: usize) -> usize {
         // Bytes below 0x21 cover tabs, newlines, carriage returns and spaces; lone
         // spaces are cleared so plain prose never leaves the word-at-a-time loop.
         let low = word.wrapping_sub(LOW_BITS * 0x21) & !word & HIGH_BITS;
-        let sp = has_byte(word, b' ');
+        let sp = swar_byte_eq(word, b' ');
         let ctrl = low & !sp;
         let carry = if prev_was_space { 0x80u64 } else { 0 };
         let double_sp = sp & ((sp << 8) | carry);
@@ -389,21 +394,14 @@ fn scan_collapse_point(bytes: &[u8], start: usize) -> usize {
     }
     #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
     {
-        const LOW_BITS: u64 = 0x0101_0101_0101_0101;
-        const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
-        const LOW7_BITS: u64 = 0x7F7F_7F7F_7F7F_7F7F;
-        let eq = |word: u64, byte: u8| -> u64 {
-            let x = word ^ (u64::from(byte) * LOW_BITS);
-            let nonzero = ((x & LOW7_BITS) + LOW7_BITS) | x;
-            !nonzero & HIGH_BITS
-        };
         while pos + 8 <= len {
             let Ok(chunk) = <&[u8; 8]>::try_from(&bytes[pos..pos + 8]) else {
                 break;
             };
             let word = u64::from_le_bytes(*chunk);
-            let ctrl = eq(word, b'\t') | eq(word, b'\n') | eq(word, b'\r');
-            let space = eq(word, b' ');
+            let ctrl =
+                swar_byte_eq(word, b'\t') | swar_byte_eq(word, b'\n') | swar_byte_eq(word, b'\r');
+            let space = swar_byte_eq(word, b' ');
             let boundary = pos + 8 == len || is_ascii_whitespace_byte(bytes[pos + 8]);
             let next_ws = ((space | ctrl) >> 8) | if boundary { 0x80u64 << 56 } else { 0 };
             let hit = ctrl | (space & next_ws);
@@ -1392,17 +1390,6 @@ fn use_ascii_breaks(bytes: &[u8], out: &mut Vec<BreakOpportunity>) {
         }
         ascii_break_at(bytes, at)
     });
-}
-
-fn push_break(out: &mut Vec<BreakOpportunity>, offset: usize, mandatory: bool) {
-    let offset = saturating_u32(offset);
-    if let Some(last) = out.last_mut() {
-        if last.byte_offset == offset {
-            last.mandatory |= mandatory;
-            return;
-        }
-    }
-    out.push(BreakOpportunity::new(offset, mandatory));
 }
 
 #[cfg(test)]

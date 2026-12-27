@@ -96,7 +96,7 @@ impl AsciiTable {
         scaled_per_glyph: bool,
         letter_spacing: f32,
         word_spacing: f32,
-        mut resolve: F,
+        resolve: F,
     ) -> Option<(f32, f32)>
     where
         F: FnMut(&AsciiTable, usize) -> Option<i16>,
@@ -109,25 +109,7 @@ impl AsciiTable {
         let trailing_active = trim_local_offset < bytes.len();
         let trim_abs =
             source_offset.saturating_add(u32::try_from(trim_local_offset).unwrap_or(u32::MAX));
-        for (index, &byte) in bytes.iter().enumerate() {
-            if !(ASCII_MIN..=ASCII_MAX).contains(&byte) || self.is_slow(byte) {
-                return None;
-            }
-            let mut units = self.advance(byte);
-            if let Some(&next) = bytes.get(index + 1) {
-                let mut value = self.pair(byte, next);
-                if value == PAIR_SLOW {
-                    return None;
-                }
-                if value == PAIR_NEW {
-                    value = resolve(&*self, index)?;
-                    self.set_pair(byte, next, value);
-                    if value == PAIR_SLOW {
-                        return None;
-                    }
-                }
-                units += i32::from(value);
-            }
+        self.scan_ascii(bytes, resolve, |_table, byte, index, units, _prev_pair| {
             let unit_advance = units as f32 * unit_scale;
             let mut x_advance = if scaled_per_glyph {
                 unit_advance * scale
@@ -155,7 +137,7 @@ impl AsciiTable {
                     }
                 }
             }
-        }
+        })?;
         if scaled_per_glyph {
             Some((advance, trailing))
         } else {
@@ -164,6 +146,47 @@ impl AsciiTable {
                 trailing * scale + spacing_trailing,
             ))
         }
+    }
+
+    /// Visit each ASCII byte once, resolving lazy pair kerning through `resolve`.
+    pub(crate) fn scan_ascii<F, S>(
+        &mut self,
+        bytes: &[u8],
+        mut resolve: F,
+        mut sink: S,
+    ) -> Option<()>
+    where
+        F: FnMut(&AsciiTable, usize) -> Option<i16>,
+        S: FnMut(&AsciiTable, u8, usize, i32, i16),
+    {
+        let mut prev_pair = 0i16;
+        for (index, &byte) in bytes.iter().enumerate() {
+            if !(ASCII_MIN..=ASCII_MAX).contains(&byte) || self.is_slow(byte) {
+                return None;
+            }
+            let mut units = self.advance(byte);
+            let next_pair = match bytes.get(index + 1) {
+                Some(&next) => {
+                    let mut value = self.pair(byte, next);
+                    if value == PAIR_SLOW {
+                        return None;
+                    }
+                    if value == PAIR_NEW {
+                        value = resolve(&*self, index)?;
+                        self.set_pair(byte, next, value);
+                        if value == PAIR_SLOW {
+                            return None;
+                        }
+                    }
+                    value
+                }
+                None => 0,
+            };
+            units += i32::from(next_pair);
+            sink(self, byte, index, units, prev_pair);
+            prev_pair = next_pair;
+        }
+        Some(())
     }
 
     #[inline]
