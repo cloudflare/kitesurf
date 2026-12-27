@@ -536,10 +536,10 @@ pub(super) fn sample_f16_linear_plain_rows_4quads(
     _qm: u8,
     out: &mut [Lane16; 4],
 ) -> bool {
-    if pixels.is_empty() {
+    // A checked last index proves `last < pixels.len()` for every gather below.
+    let Some(last) = pixels.len().checked_sub(1) else {
         return false;
-    }
-    let last = pixels.len() - 1;
+    };
     let Some((y0, y1, fy)) = f16_plain_axis_taps(v.0[0], y_bound, y_repeat) else {
         return false;
     };
@@ -649,10 +649,10 @@ pub(super) fn sample_f16_linear_plain_vrs_row_4quads(
     qm: u8,
     out: &mut [Lane16; 4],
 ) -> bool {
-    if pixels.is_empty() {
+    // A checked last index proves `last < pixels.len()` for every gather below.
+    let Some(last) = pixels.len().checked_sub(1) else {
         return false;
-    }
-    let last = pixels.len() - 1;
+    };
     let max_x = (x_bound.max(0) as usize).min(last);
     let row_len = max_x + 1;
     let max_row = last - max_x;
@@ -762,7 +762,11 @@ pub(super) fn sample_f16_linear_plain_general_4quads(
     qm: u8,
     out: &mut [Lane16; 4],
 ) -> bool {
-    let last = pixels.len() - 1;
+    // A checked last index proves `last < pixels.len()`, so the tap gathers clamp into
+    // the slice without a bounds check or a panic path.
+    let Some(last) = pixels.len().checked_sub(1) else {
+        return false;
+    };
     let wv = i32x4_splat(w as i32);
     let mut acc = i32x4_splat(0);
     for q in 0..4 {
