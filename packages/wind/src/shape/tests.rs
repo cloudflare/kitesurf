@@ -415,7 +415,6 @@ fn hot_cold_soa_keeps_shape_behavior_and_clone_parity() {
 #[test]
 fn key_bloom_has_no_false_negatives_and_rejects_absent_atoms() {
     let mut table = ShapeTable::new();
-    let flags = PropertyFlags::DEFAULT;
     let shapes = chain(&mut table, ShapeId::EMPTY, 0..24);
     let updated = table
         .with_attributes(shapes[24], |_, _| PropertyFlags::ENUMERABLE)

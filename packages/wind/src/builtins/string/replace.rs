@@ -27,7 +27,7 @@ pub(super) enum Piece {
 
 pub(super) enum Replacement {
     Function(Value),
-    Template(StringId, SmallVec<[Piece; 16]>),
+    Template(StringId, SmallVec<[Piece; 4]>),
 }
 
 impl Replacement {
@@ -43,7 +43,7 @@ impl Replacement {
     }
 }
 
-fn template_pieces<T: Copy + Into<u16>>(text: &[T]) -> SmallVec<[Piece; 16]> {
+fn template_pieces<T: Copy + Into<u16>>(text: &[T]) -> SmallVec<[Piece; 4]> {
     let mut pieces = SmallVec::new();
     let mut literal = 0;
     let mut at = 0;
@@ -71,7 +71,7 @@ fn template_pieces<T: Copy + Into<u16>>(text: &[T]) -> SmallVec<[Piece; 16]> {
     pieces
 }
 
-fn push_literal(pieces: &mut SmallVec<[Piece; 16]>, from: usize, end: usize) {
+fn push_literal(pieces: &mut SmallVec<[Piece; 4]>, from: usize, end: usize) {
     if from < end {
         pieces.push(Piece::Literal {
             from: from as u32,

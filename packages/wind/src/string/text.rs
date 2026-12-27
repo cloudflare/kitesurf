@@ -347,8 +347,7 @@ impl StringArena {
         dedup: bool,
         mut visit: impl FnMut(Text<'_>) -> ControlFlow<R>,
     ) -> ControlFlow<R> {
-        let mut iter = ChunkIter::new(self, id, 0, self.len(id), dedup);
-        while let Some(text) = iter.next() {
+        for text in ChunkIter::new(self, id, 0, self.len(id), dedup) {
             if let ControlFlow::Break(value) = visit(text) {
                 return ControlFlow::Break(value);
             }

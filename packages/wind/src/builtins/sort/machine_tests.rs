@@ -56,7 +56,7 @@ fn stable_oracle(input: &[i32]) -> Vec<i32> {
         .enumerate()
         .map(|(index, value)| (value, index))
         .collect();
-    pairs.sort_by(|left, right| left.0.cmp(&right.0));
+    pairs.sort_by_key(|left| left.0);
     pairs.into_iter().map(|(value, _)| value).collect()
 }
 
