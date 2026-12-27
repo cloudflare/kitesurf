@@ -232,102 +232,6 @@ fn emit_indexed_entry(
 /// `0` = non-indexed emits, `1` = indexed triangles.
 const BINNER_EMIT: [BinnerEmitFn; 2] = [emit_mode_entry, emit_indexed_entry];
 
-/// Runtime-indexed separable fast path, keeping its large recognizer and executor out
-/// of `draw_primitives_with`; wasm-opt single-caller inlining ignores `#[inline(never)]`.
-type SeparableTryFn = for<'a, 'b, 'c, 'd, 'e, 'f, 'g> fn(
-    &'a Rasterizer,
-    usize,
-    Option<Option<&'b NativeFragKernel>>,
-    &'c [f32],
-    &'d DrawState,
-    &'e mut RenderTarget,
-    &'f dyn TextureSampler,
-) -> bool;
-
-/// Attempts the separable blur fast path for a tiny draw; `true` when it painted.
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn try_separable_draw_with(
-    rasterizer: &Rasterizer,
-    vary_stride: usize,
-    preset_kernel: Option<Option<&NativeFragKernel>>,
-    fs_uniforms: &[f32],
-    state: &DrawState,
-    target: &mut RenderTarget,
-    samplers: &dyn TextureSampler,
-    vrs_2x2: bool,
-) -> bool {
-    let sep_kernel = match preset_kernel {
-        Some(kernel) => kernel,
-        None => rasterizer.native_kernel.as_ref(),
-    };
-    let Some(NativeFragKernel::Micro(tape)) = sep_kernel else {
-        return false;
-    };
-    let Some(plan) = fast_kernels::separable::try_extract_separable_draw(tape, fs_uniforms) else {
-        return false;
-    };
-    let Some(quad) = fast_kernels::separable::separable_quad_from_tris(
-        &rasterizer.tris,
-        &rasterizer.vary,
-        vary_stride,
-        state,
-        target,
-        plan.uv_slot,
-        vrs_2x2,
-    ) else {
-        return false;
-    };
-    fast_kernels::separable::try_run_separable_plan_bound(&plan, state, target, samplers, quad)
-}
-
-/// Entry for `vrs_2x2 = false`; the pair keeps the shared body out of the hot draw path.
-fn separable_try_native(
-    rasterizer: &Rasterizer,
-    vary_stride: usize,
-    preset_kernel: Option<Option<&NativeFragKernel>>,
-    fs_uniforms: &[f32],
-    state: &DrawState,
-    target: &mut RenderTarget,
-    samplers: &dyn TextureSampler,
-) -> bool {
-    try_separable_draw_with(
-        rasterizer,
-        vary_stride,
-        preset_kernel,
-        fs_uniforms,
-        state,
-        target,
-        samplers,
-        false,
-    )
-}
-
-/// Entry for `vrs_2x2 = true`.
-fn separable_try_2x2(
-    rasterizer: &Rasterizer,
-    vary_stride: usize,
-    preset_kernel: Option<Option<&NativeFragKernel>>,
-    fs_uniforms: &[f32],
-    state: &DrawState,
-    target: &mut RenderTarget,
-    samplers: &dyn TextureSampler,
-) -> bool {
-    try_separable_draw_with(
-        rasterizer,
-        vary_stride,
-        preset_kernel,
-        fs_uniforms,
-        state,
-        target,
-        samplers,
-        true,
-    )
-}
-
-/// `0` = per-pixel lanes (`vrs_2x2` off), `1` = 2x2 variable-rate lanes.
-const SEPARABLE_TRY: [SeparableTryFn; 2] = [separable_try_native, separable_try_2x2];
-
 /// Runtime-indexed tables retaining the large draw setup, binning, and raster passes
 /// out of `draw_primitives_with`; wasm-opt single-caller inlining ignores
 /// `#[inline(never)]`.
@@ -968,25 +872,6 @@ impl Rasterizer {
                 }
                 if !frag_depth && !stencil_on && !force_vm && !a2c && preset_kernel.is_none() {
                     self.recognize_native_kernel(program, writes_color);
-                }
-                if self.tris.len() <= 2 && caps.separable_eligible() {
-                    let sep_index = usize::from(self.vrs_2x2);
-                    if SEPARABLE_TRY[sep_index](
-                        self,
-                        vary_stride,
-                        preset_kernel,
-                        fs_uniforms,
-                        state,
-                        target,
-                        samplers,
-                    ) {
-                        #[cfg(test)]
-                        {
-                            self.native_evals += 1;
-                        }
-                        self.clear_bin_counts(tile_count);
-                        return;
-                    }
                 }
                 RASTER_BINS[usize::from(self.tris.len() >= 8)](
                     self, state, program, tile_count, tiles_x,

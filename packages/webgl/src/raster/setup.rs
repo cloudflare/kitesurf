@@ -55,11 +55,6 @@ impl DrawCaps {
         }
     }
 
-    /// Separable blur: opaque single RGBA8 with no depth test, frag depth, or VM.
-    pub(super) fn separable_eligible(&self) -> bool {
-        self.opaque_single_rgba8() && self.no_depth_test && !self.frag_depth && !self.force_vm
-    }
-
     /// Cached single-output opaque flush: one full-mask RGBA8 target, no blend or discard.
     pub(super) fn opaque_single_rgba8(&self) -> bool {
         self.single_color0_target
@@ -577,15 +572,14 @@ mod tests {
     fn draw_caps_predicates_gate_on_state() {
         let base = DrawState::default();
         let ok = DrawCaps::new(&base, true, 1, false, false, false);
-        assert!(ok.separable_eligible() && ok.opaque_single_rgba8());
+        assert!(ok.opaque_single_rgba8());
         let mut states = [base; 3];
         states[0].blend.enabled = true;
         states[1].draw_buffers[0] = Some(1);
         states[2].color_mask = [true, true, true, false];
         for state in states {
             let caps = DrawCaps::new(&state, true, 1, false, false, false);
-            assert!(!caps.separable_eligible() && !caps.opaque_single_rgba8());
+            assert!(!caps.opaque_single_rgba8());
         }
-        assert!(!DrawCaps::new(&base, true, 1, false, true, false).separable_eligible());
     }
 }

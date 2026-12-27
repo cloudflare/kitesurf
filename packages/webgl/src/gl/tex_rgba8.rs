@@ -23,55 +23,39 @@ struct Rgba8Source<'a> {
 impl Rgba8Source<'_> {
     /// Fetches one source pixel, zero-filling coordinates outside the source image.
     fn pixel(&self, col: usize, row: usize, slice: usize, height: usize, is_3d: bool) -> [u8; 4] {
-        let Some(src_x) = self.skip_pixels.checked_add(col) else {
-            return [0; 4];
+        let img_h = if self.image_height > 0 {
+            self.image_height
+        } else {
+            height
         };
         let logical_y = if is_3d {
-            let img_h = if self.image_height > 0 {
-                self.image_height
-            } else {
-                height
-            };
-            let Some(slice_index) = self.skip_images.checked_add(slice) else {
-                return [0; 4];
-            };
-            let Some(y) = slice_index
-                .checked_mul(img_h)
+            self.skip_images
+                .checked_add(slice)
+                .and_then(|i| i.checked_mul(img_h))
                 .and_then(|v| v.checked_add(self.skip_rows))
                 .and_then(|v| v.checked_add(row))
-            else {
-                return [0; 4];
-            };
-            y
         } else {
-            let Some(y) = self.skip_rows.checked_add(row) else {
-                return [0; 4];
-            };
-            y
+            self.skip_rows.checked_add(row)
         };
-        let src_y = if self.flip_y {
-            let Some(y) = self
-                .src_h
-                .checked_sub(1)
-                .and_then(|v| v.checked_sub(logical_y))
-            else {
-                return [0; 4];
-            };
-            y
-        } else {
-            logical_y
+        let src_x = self.skip_pixels.checked_add(col);
+        let src_y = logical_y.and_then(|y| {
+            if self.flip_y {
+                self.src_h.checked_sub(1)?.checked_sub(y)
+            } else {
+                Some(y)
+            }
+        });
+        let (Some(src_x), Some(src_y)) = (src_x, src_y) else {
+            return [0; 4];
         };
         if src_x >= self.src_w || src_y >= self.src_h {
             return [0; 4];
         }
-        let Some(index) = src_y
+        let index = src_y
             .checked_mul(self.src_w)
             .and_then(|v| v.checked_add(src_x))
-            .and_then(|v| v.checked_mul(4))
-        else {
-            return [0; 4];
-        };
-        match self.pixels.get(index..index + 4) {
+            .and_then(|v| v.checked_mul(4));
+        match index.and_then(|at| self.pixels.get(at..at + 4)) {
             Some(px) => [px[0], px[1], px[2], px[3]],
             None => [0; 4],
         }
@@ -135,6 +119,7 @@ fn selected_channels(format: u32, px: [u8; 4]) -> ([u8; 4], usize) {
 
 /// Client bytes one texel of `ty` occupies for a `format` channel count.
 fn client_texel_bytes(format: u32, ty: TexDataType) -> usize {
+    let count = selected_channels(format, [0; 4]).1;
     match ty {
         TexDataType::UnsignedShort565
         | TexDataType::UnsignedShort4444
@@ -143,14 +128,12 @@ fn client_texel_bytes(format: u32, ty: TexDataType) -> usize {
         | TexDataType::UnsignedInt10F11F11FRev
         | TexDataType::UnsignedInt5999Rev => 4,
         TexDataType::Float32UnsignedInt248Rev => 8,
-        TexDataType::UnsignedByte | TexDataType::Byte => selected_channels(format, [0; 4]).1,
-        TexDataType::UnsignedShort | TexDataType::Short | TexDataType::HalfFloat => {
-            selected_channels(format, [0; 4]).1 * 2
-        }
+        TexDataType::UnsignedByte | TexDataType::Byte => count,
+        TexDataType::UnsignedShort | TexDataType::Short | TexDataType::HalfFloat => count * 2,
         TexDataType::UnsignedInt
         | TexDataType::Int
         | TexDataType::Float
-        | TexDataType::UnsignedInt248 => selected_channels(format, [0; 4]).1 * 4,
+        | TexDataType::UnsignedInt248 => count * 4,
     }
 }
 
@@ -180,65 +163,43 @@ fn encode_pixel(format: u32, ty: TexDataType, px: [u8; 4], integer: bool, out: &
     }
 }
 
+/// Rounds a normalized byte into an unsigned `max`-wide field; integers clamp instead.
+fn scale_byte(value: u8, max: u32, integer: bool) -> u32 {
+    if integer {
+        (value as u32).min(max)
+    } else {
+        ((u64::from(value) * u64::from(max) + 127) / 255) as u32
+    }
+}
+
+/// A component's float value: integers keep their raw magnitude instead of normalizing.
+fn unit_float(value: u8, integer: bool) -> f32 {
+    if integer {
+        value as f32
+    } else {
+        value as f32 / 255.0
+    }
+}
+
 /// Encodes one component of a non-packed client type.
 fn encode_component(ty: TexDataType, value: u8, integer: bool, out: &mut Vec<u8>) {
+    let scaled = |max: u32| scale_byte(value, max, integer);
     match ty {
         TexDataType::UnsignedByte => out.push(value),
-        TexDataType::Byte => {
-            let byte = if integer {
-                value.min(i8::MAX as u8) as i8
-            } else {
-                ((value as u32 * 127 + 127) / 255) as i8
-            };
-            out.extend_from_slice(&byte.to_le_bytes());
-        }
+        TexDataType::Byte => out.extend_from_slice(&(scaled(127) as i8).to_le_bytes()),
         TexDataType::UnsignedShort => {
-            let short = if integer {
-                value as u16
-            } else {
-                value as u16 * 257
-            };
-            out.extend_from_slice(&short.to_le_bytes());
+            out.extend_from_slice(&(scaled(u16::MAX.into()) as u16).to_le_bytes())
         }
         TexDataType::Short => {
-            let short = if integer {
-                value.min(i16::MAX as u8) as i16
-            } else {
-                ((value as u32 * 32767 + 127) / 255) as i16
-            };
-            out.extend_from_slice(&short.to_le_bytes());
+            out.extend_from_slice(&(scaled(i16::MAX as u32) as i16).to_le_bytes())
         }
-        TexDataType::UnsignedInt => {
-            let int = if integer {
-                value as u32
-            } else {
-                value as u32 * 16_843_009
-            };
-            out.extend_from_slice(&int.to_le_bytes());
-        }
-        TexDataType::Int => {
-            let int = if integer {
-                value as i32
-            } else {
-                ((value as u64 * 2_147_483_647 + 127) / 255) as i32
-            };
-            out.extend_from_slice(&int.to_le_bytes());
-        }
+        TexDataType::UnsignedInt => out.extend_from_slice(&scaled(u32::MAX).to_le_bytes()),
+        TexDataType::Int => out.extend_from_slice(&(scaled(i32::MAX as u32) as i32).to_le_bytes()),
         TexDataType::HalfFloat => {
-            let float = if integer {
-                value as f32
-            } else {
-                value as f32 / 255.0
-            };
-            out.extend_from_slice(&f32_to_f16(float).to_le_bytes());
+            out.extend_from_slice(&f32_to_f16(unit_float(value, integer)).to_le_bytes())
         }
         TexDataType::Float | TexDataType::UnsignedInt248 => {
-            let float = if integer {
-                value as f32
-            } else {
-                value as f32 / 255.0
-            };
-            out.extend_from_slice(&float.to_le_bytes());
+            out.extend_from_slice(&unit_float(value, integer).to_le_bytes())
         }
         TexDataType::UnsignedShort565
         | TexDataType::UnsignedShort4444
@@ -252,68 +213,53 @@ fn encode_component(ty: TexDataType, value: u8, integer: bool, out: &mut Vec<u8>
     }
 }
 
-/// Rounds a normalized byte into a `bits`-wide unsigned fixed-point field.
-fn pack_bits(value: u8, bits: u32, integer: bool) -> u32 {
-    let max = (1u32 << bits) - 1;
-    if integer {
-        (value as u32).min(max)
-    } else {
-        (value as u32 * max + 127) / 255
-    }
-}
-
 /// Encodes one source pixel into a packed client texel.
 fn encode_packed(ty: TexDataType, px: [u8; 4], integer: bool, out: &mut Vec<u8>) {
     let [r, g, b, a] = px;
+    let bits = |c: u8, width: u32| scale_byte(c, (1u32 << width) - 1, integer);
+    let float = |c: u8| unit_float(c, integer);
     match ty {
         TexDataType::UnsignedShort565 => {
-            let word = ((pack_bits(r, 5, integer) << 11)
-                | (pack_bits(g, 6, integer) << 5)
-                | pack_bits(b, 5, integer)) as u16;
-            out.extend_from_slice(&word.to_le_bytes());
+            let word = (bits(r, 5) << 11) | (bits(g, 6) << 5) | bits(b, 5);
+            push_u16(out, word as u16);
         }
         TexDataType::UnsignedShort4444 => {
-            let word = ((pack_bits(r, 4, integer) << 12)
-                | (pack_bits(g, 4, integer) << 8)
-                | (pack_bits(b, 4, integer) << 4)
-                | pack_bits(a, 4, integer)) as u16;
-            out.extend_from_slice(&word.to_le_bytes());
+            let word = (bits(r, 4) << 12) | (bits(g, 4) << 8) | (bits(b, 4) << 4) | bits(a, 4);
+            push_u16(out, word as u16);
         }
         TexDataType::UnsignedShort5551 => {
-            let word = ((pack_bits(r, 5, integer) << 11)
-                | (pack_bits(g, 5, integer) << 6)
-                | (pack_bits(b, 5, integer) << 1)
-                | pack_bits(a, 1, integer)) as u16;
-            out.extend_from_slice(&word.to_le_bytes());
+            let word = (bits(r, 5) << 11) | (bits(g, 5) << 6) | (bits(b, 5) << 1) | bits(a, 1);
+            push_u16(out, word as u16);
         }
         TexDataType::UnsignedInt2101010Rev => {
-            let word = pack_bits(r, 10, integer)
-                | (pack_bits(g, 10, integer) << 10)
-                | (pack_bits(b, 10, integer) << 20)
-                | (pack_bits(a, 2, integer) << 30);
-            out.extend_from_slice(&word.to_le_bytes());
+            let word = bits(r, 10) | (bits(g, 10) << 10) | (bits(b, 10) << 20) | (bits(a, 2) << 30);
+            push_u32(out, word);
         }
         TexDataType::UnsignedInt10F11F11FRev => {
-            let convert = |c: u8| if integer { c as f32 } else { c as f32 / 255.0 };
-            let word = encode_float11(convert(r))
-                | (encode_float11(convert(g)) << 11)
-                | (encode_float10(convert(b)) << 22);
-            out.extend_from_slice(&word.to_le_bytes());
+            let word = encode_float11(float(r)) | (encode_float11(float(g)) << 11);
+            push_u32(out, word | (encode_float10(float(b)) << 22));
         }
         TexDataType::UnsignedInt5999Rev => {
-            let convert = |c: u8| if integer { c as f32 } else { c as f32 / 255.0 };
-            let word = encode_rgb9e5(convert(r), convert(g), convert(b));
-            out.extend_from_slice(&word.to_le_bytes());
+            push_u32(out, encode_rgb9e5(float(r), float(g), float(b)));
         }
         TexDataType::Float32UnsignedInt248Rev => {
-            let depth = if integer { r as f32 } else { r as f32 / 255.0 };
-            out.extend_from_slice(&depth.to_le_bytes());
+            out.extend_from_slice(&float(r).to_le_bytes());
             out.extend_from_slice(&0u32.to_le_bytes());
         }
         _ => {
             debug_assert!(false, "non-packed type encoded as a packed texel");
         }
     }
+}
+
+/// Appends a little-endian 16-bit packed word to the encoded client buffer.
+fn push_u16(out: &mut Vec<u8>, word: u16) {
+    out.extend_from_slice(&word.to_le_bytes());
+}
+
+/// Appends a little-endian 32-bit packed word to the encoded client buffer.
+fn push_u32(out: &mut Vec<u8>, word: u32) {
+    out.extend_from_slice(&word.to_le_bytes());
 }
 
 /// Encodes an unsigned 11-bit float: 5 exponent bits (bias 15) and 6 mantissa bits.
