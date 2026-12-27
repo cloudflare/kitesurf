@@ -500,6 +500,7 @@ node_test(
         "//packages/engine:startup_input_generator_source",
         "//packages/page-script:font_loader_source",
         "//packages/page-script:startup_probe_source",
+        "//packages/script-gate:pkg",
     ],
 )
 
@@ -510,6 +511,7 @@ node_test(
         "page-script-font-loader.test.mjs",
         "//:node_modules/typescript",
         "//packages/page-script:font_loader_source",
+        "//packages/script-gate:pkg",
     ],
 )
 

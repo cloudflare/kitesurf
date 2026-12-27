@@ -15,14 +15,23 @@ const compilerOptions = {
   target: ts.ScriptTarget.ES2022,
   esModuleInterop: true,
 };
-const transpile = (file) =>
+const transpile = (file, packageName = "page-script") =>
   ts.transpileModule(
-    readFileSync(new URL(`../packages/page-script/src/${file}`, import.meta.url), "utf8"),
+    readFileSync(new URL(`../packages/${packageName}/src/${file}`, import.meta.url), "utf8"),
     { compilerOptions },
   ).outputText;
 const fontLoaderCode = transpile("font-loader.ts");
+const doctype = {};
+runInContext(transpile("doctype.ts", "script-gate"), createContext({ exports: doctype }));
 const sourceScan = {};
-runInContext(transpile("source-scan.ts"), createContext({ exports: sourceScan }));
+const requireDoctype = (name) => {
+  assert.equal(name, "@kitesurf/script-gate/doctype");
+  return doctype;
+};
+runInContext(
+  transpile("source-scan.ts"),
+  createContext({ exports: sourceScan, require: requireDoctype }),
+);
 // The loader takes the engine's scan of the page source.
 const scan = (html) => sourceScan.scanSourceFonts(html);
 
