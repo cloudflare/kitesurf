@@ -222,15 +222,24 @@ impl<'a> Value<'a> {
         Some(())
     }
 
+    /// Name of the function token at `index`, without scanning its body.
+    fn function_name_at(&self, index: usize) -> Option<Cow<'a, str>> {
+        let token = self.token_at(index)?;
+        matches!(token.kind, TokenKind::Function).then_some(())?;
+        Some(unescape_css(self.text(token).strip_suffix('(')?))
+    }
+
     fn take_keyword_function(&mut self, word: &str) -> Option<Value<'a>> {
         let save = self.pos;
-        if let Some((name, _raw, inner)) = self.take_function() {
-            if name.eq_ignore_ascii_case(word) {
-                return Some(inner);
-            }
+        self.skip_ws();
+        let matched = self
+            .function_name_at(self.pos)
+            .is_some_and(|name| name.eq_ignore_ascii_case(word));
+        if !matched {
+            self.pos = save;
+            return None;
         }
-        self.pos = save;
-        None
+        Some(self.take_function()?.2)
     }
 
     fn skip_line_names(&mut self) -> Option<bool> {
@@ -249,8 +258,7 @@ impl<'a> Value<'a> {
         if !matches!(token.kind, TokenKind::Function) {
             return None;
         }
-        let raw = self.text(token);
-        let name = unescape_css(raw.strip_suffix('(')?);
+        let name = self.function_name_at(self.pos)?;
         let mut depth = 1usize;
         let mut close = self.pos + 1;
         loop {
@@ -368,22 +376,23 @@ impl<'a> Value<'a> {
 
     #[inline(never)]
     fn parse_track_size(&mut self, ctx: &EvalContext, limits: &StyleLimits) -> Option<TrackSize> {
-        let save = self.pos;
-        if let Some(breadth) = self.parse_breadth(ctx, limits) {
-            return Some(TrackSize::Single(breadth));
+        self.skip_ws();
+        if let Some(name) = self.function_name_at(self.pos) {
+            if name.eq_ignore_ascii_case("minmax") {
+                let mut inner = self.take_function()?.2;
+                let min = inner.parse_breadth(ctx, limits)?;
+                (!matches!(min, GridTrackBreadth::Fr(_))).then_some(())?;
+                inner.expect_comma()?;
+                let max = inner.parse_breadth(ctx, limits)?;
+                return inner.done().then_some(TrackSize::MinMax(min, max));
+            }
+            if name.eq_ignore_ascii_case("fit-content") {
+                let mut inner = self.take_function()?.2;
+                let value = inner.take_length_component(ctx, limits)?;
+                return inner.done().then_some(TrackSize::FitContent(value));
+            }
         }
-        self.pos = save;
-        if let Some(mut inner) = self.take_keyword_function("minmax") {
-            let min = inner.parse_breadth(ctx, limits)?;
-            (!matches!(min, GridTrackBreadth::Fr(_))).then_some(())?;
-            inner.expect_comma()?;
-            let max = inner.parse_breadth(ctx, limits)?;
-            return inner.done().then_some(TrackSize::MinMax(min, max));
-        }
-        self.pos = save;
-        let mut inner = self.take_keyword_function("fit-content")?;
-        let value = inner.take_length_component(ctx, limits)?;
-        inner.done().then_some(TrackSize::FitContent(value))
+        self.parse_breadth(ctx, limits).map(TrackSize::Single)
     }
 
     fn parse_repeat_count(
@@ -507,26 +516,26 @@ fn parse_repeat_inner(
         return None;
     }
     inner.expect_comma()?;
-    let mut tracks: Vec<TrackSize> = Vec::new();
+    let mut tracks: Vec<TrackSize> = Vec::with_capacity(4);
+    let mut intrinsic = false;
     loop {
         inner.skip_line_names()?;
         let save = inner.pos;
-        if let Some(size) = inner.parse_track_size(ctx, limits) {
-            tracks.push(size);
-            continue;
-        }
-        inner.pos = save;
-        if tracks.is_empty() {
-            return None;
-        }
-        break;
+        let Some(size) = inner.parse_track_size(ctx, limits) else {
+            inner.pos = save;
+            if tracks.is_empty() {
+                return None;
+            }
+            break;
+        };
+        intrinsic |= !track_size_is_fixed(&size);
+        tracks.push(size);
     }
     inner.done().then_some(())?;
     let auto = matches!(
         count,
         TrackRepeatCount::AutoFill | TrackRepeatCount::AutoFit
     );
-    let intrinsic = tracks.iter().any(|size| !track_size_is_fixed(size));
     let kind = match (auto, intrinsic) {
         (true, true) => return None,
         (true, false) => RepeatKind::Auto,
@@ -547,23 +556,12 @@ fn parse_track_items(
     ctx: &EvalContext,
     limits: &StyleLimits,
 ) -> Option<GridTrackList> {
-    let mut items: Vec<TrackListItem> = Vec::new();
+    let mut items: Vec<TrackListItem> = Vec::with_capacity(4);
     let mut total_tracks: usize = 0;
     let mut auto_repeat = false;
     let mut not_fixed = false;
     loop {
         value.skip_line_names()?;
-        let save = value.pos;
-        if let Some(size) = value.parse_track_size(ctx, limits) {
-            if !track_size_is_fixed(&size) {
-                (!auto_repeat).then_some(())?;
-                not_fixed = true;
-            }
-            add_tracks(&mut total_tracks, 1)?;
-            items.push(TrackListItem::Track(size));
-            continue;
-        }
-        value.pos = save;
         if let Some(inner) = value.take_keyword_function("repeat") {
             let (count, tracks, kind) = parse_repeat_inner(inner, ctx, limits)?;
             match kind {
@@ -581,10 +579,20 @@ fn parse_track_items(
             items.push(TrackListItem::Repeat(count, tracks));
             continue;
         }
-        if items.is_empty() {
-            return None;
+        let save = value.pos;
+        let Some(size) = value.parse_track_size(ctx, limits) else {
+            value.pos = save;
+            if items.is_empty() {
+                return None;
+            }
+            break;
+        };
+        if !track_size_is_fixed(&size) {
+            (!auto_repeat).then_some(())?;
+            not_fixed = true;
         }
-        break;
+        add_tracks(&mut total_tracks, 1)?;
+        items.push(TrackListItem::Track(size));
     }
     value.done().then_some(GridTrackList::Tracks(items))
 }

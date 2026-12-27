@@ -338,19 +338,30 @@ fn slot_node(slot: u32) -> Option<NodeId> {
     }
 }
 
-/// Set `id` in the seen bitset; returns true when it was not seen before.
+/// Words in the stack bitset that dedups atoms seen during one presence scan.
+const SEEN_WORDS: usize = 16;
+
+/// Set `id` in the stack seen bitset; returns true when its hash must be inserted.
 #[inline]
-fn mark_atom_seen(seen: &mut [u64], id: AtomId) -> bool {
+fn mark_atom_seen(seen: &mut [u64; SEEN_WORDS], id: AtomId) -> bool {
     let index = id.0 as usize;
-    let Some(word) = seen.get_mut(index >> 6) else {
+    if index >= SEEN_WORDS * 64 {
+        // Out of range: re-inserting a bloom hash is idempotent, skipping is not.
         return true;
-    };
+    }
     let mask = 1u64 << (index & 63);
+    let word = &mut seen[index >> 6];
     if (*word & mask) != 0 {
         return false;
     }
     *word |= mask;
     true
+}
+
+/// Precomputed hash of `id`, or 0 for an id the table never handed out.
+#[inline]
+fn ci_hash_at(hashes: &[u64], id: AtomId) -> u64 {
+    hashes.get(id.0 as usize).copied().unwrap_or(0)
 }
 
 /// Hash one element's tag, id, classes and attribute names into the scan.
@@ -359,27 +370,27 @@ fn record_element_hashes(
     hot: &NodeHot,
     classes: Option<&ClassList>,
     attrs: Option<&AttrList>,
-    atoms: &AtomTable,
-    seen: &mut [u64],
+    hashes: &[u64],
+    seen: &mut [u64; SEEN_WORDS],
     scan: &mut crate::selectors::PresenceScan,
 ) {
     if mark_atom_seen(seen, hot.tag_atom) {
-        scan.insert_hash(atoms.ci_hash(hot.tag_atom));
+        scan.insert_hash(ci_hash_at(hashes, hot.tag_atom));
     }
     if let Some(id) = hot.id_atom {
         if mark_atom_seen(seen, id) {
-            scan.insert_hash(atoms.ci_hash(id));
+            scan.insert_hash(ci_hash_at(hashes, id));
         }
     }
     if let Some(list) = classes {
         for &class in list.as_slice() {
-            scan.insert_class_hash(atoms.ci_hash(class));
+            scan.insert_class_hash(ci_hash_at(hashes, class));
         }
     }
     if let Some(list) = attrs {
         for &(name, _) in list.as_slice() {
             if mark_atom_seen(seen, name) {
-                scan.insert_hash(atoms.ci_hash(name));
+                scan.insert_hash(ci_hash_at(hashes, name));
             }
         }
     }
@@ -760,15 +771,16 @@ impl DomView for TestDom {
         scan: &mut crate::selectors::PresenceScan,
         states: &mut ElementState,
     ) -> bool {
-        // Tags, ids and attribute names are deduplicated so each atom hashes once.
-        let atoms = &self.atoms;
-        let mut seen = vec![0u64; atoms.len().div_ceil(64)];
+        // Tags, ids and attribute names dedup through a stack bitset; atoms past
+        // its 1024 slots re-insert, which is idempotent for the bloom filter.
+        let hashes = self.atoms.ci_hashes();
+        let mut seen = [0u64; SEEN_WORDS];
         let hot_all = self.hot.as_slice();
         let links_all = self.links.as_slice();
         let classes_all = self.classes.as_slice();
         let attrs_all = self.attrs.as_slice();
         // Depth-first order keeps the pending stack at tree depth, not tree width.
-        let mut stack = Vec::with_capacity(self.node_count().clamp(8, 256));
+        let mut stack: SmallVec<[NodeId; 64]> = SmallVec::new();
         stack.push(self.root());
         while let Some(node) = stack.pop() {
             let index = node.as_usize();
@@ -778,7 +790,7 @@ impl DomView for TestDom {
                     hot,
                     classes_all.get(index),
                     attrs_all.get(index),
-                    atoms,
+                    hashes,
                     &mut seen,
                     scan,
                 );

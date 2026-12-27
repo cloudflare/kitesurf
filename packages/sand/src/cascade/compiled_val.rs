@@ -125,10 +125,6 @@ keyword_props! {
     (FlexDirection) FlexDirection, FlexDirection, FLEX_DIRECTION_KEYWORDS: Row RowReverse Column
         ColumnReverse;
     (FlexWrap) FlexWrap, FlexWrap, FLEX_WRAP_KEYWORDS: NoWrap Wrap WrapReverse Balance WrapReverseBalance;
-    (AlignContent | AlignItems | AlignSelf | JustifyContent | JustifyItems | JustifySelf)
-        AlignValue, Align, ALIGN_KEYWORDS: Auto Normal Stretch Start End FlexStart FlexEnd
-        SelfStart SelfEnd Left Right Center Baseline LastBaseline SpaceBetween SpaceAround
-        SpaceEvenly;
     (TableLayout) TableLayoutMode, TableLayout, TABLE_LAYOUT_KEYWORDS: Auto Fixed;
     (BorderCollapse) BorderCollapse, BorderCollapse, BORDER_COLLAPSE_KEYWORDS: Separate Collapse;
     (CaptionSide) CaptionSide, CaptionSide, CAPTION_SIDE_KEYWORDS: Top Bottom;
@@ -139,6 +135,95 @@ keyword_props! {
         Cursive Fantasy SystemUi;
 }
 
+// Strict subsets of each property's single-keyword parser results, so compiling
+// a keyword never changes longhand_accepts or @supports. JustifyItems omits
+// "legacy" because apply.rs resolves it from the parent box.
+const ALIGN_CONTENT_KEYWORDS: &[(&str, AlignValue)] = &[
+    ("normal", AlignValue::Normal),
+    ("baseline", AlignValue::Baseline),
+    ("last-baseline", AlignValue::LastBaseline),
+    ("stretch", AlignValue::Stretch),
+    ("space-between", AlignValue::SpaceBetween),
+    ("space-around", AlignValue::SpaceAround),
+    ("space-evenly", AlignValue::SpaceEvenly),
+    ("start", AlignValue::Start),
+    ("end", AlignValue::End),
+    ("flex-start", AlignValue::FlexStart),
+    ("flex-end", AlignValue::FlexEnd),
+    ("center", AlignValue::Center),
+];
+const JUSTIFY_CONTENT_KEYWORDS: &[(&str, AlignValue)] = &[
+    ("normal", AlignValue::Normal),
+    ("stretch", AlignValue::Stretch),
+    ("space-between", AlignValue::SpaceBetween),
+    ("space-around", AlignValue::SpaceAround),
+    ("space-evenly", AlignValue::SpaceEvenly),
+    ("start", AlignValue::Start),
+    ("end", AlignValue::End),
+    ("flex-start", AlignValue::FlexStart),
+    ("flex-end", AlignValue::FlexEnd),
+    ("center", AlignValue::Center),
+    ("left", AlignValue::Left),
+    ("right", AlignValue::Right),
+];
+const ALIGN_ITEMS_KEYWORDS: &[(&str, AlignValue)] = &[
+    ("baseline", AlignValue::Baseline),
+    ("last-baseline", AlignValue::LastBaseline),
+    ("normal", AlignValue::Normal),
+    ("stretch", AlignValue::Stretch),
+    ("start", AlignValue::Start),
+    ("end", AlignValue::End),
+    ("flex-start", AlignValue::FlexStart),
+    ("flex-end", AlignValue::FlexEnd),
+    ("center", AlignValue::Center),
+    ("self-start", AlignValue::SelfStart),
+    ("self-end", AlignValue::SelfEnd),
+];
+const ALIGN_SELF_KEYWORDS: &[(&str, AlignValue)] = &[
+    ("baseline", AlignValue::Baseline),
+    ("last-baseline", AlignValue::LastBaseline),
+    ("normal", AlignValue::Normal),
+    ("stretch", AlignValue::Stretch),
+    ("auto", AlignValue::Auto),
+    ("start", AlignValue::Start),
+    ("end", AlignValue::End),
+    ("flex-start", AlignValue::FlexStart),
+    ("flex-end", AlignValue::FlexEnd),
+    ("center", AlignValue::Center),
+    ("self-start", AlignValue::SelfStart),
+    ("self-end", AlignValue::SelfEnd),
+];
+const JUSTIFY_ITEMS_KEYWORDS: &[(&str, AlignValue)] = &[
+    ("baseline", AlignValue::Baseline),
+    ("last-baseline", AlignValue::LastBaseline),
+    ("normal", AlignValue::Normal),
+    ("stretch", AlignValue::Stretch),
+    ("start", AlignValue::Start),
+    ("end", AlignValue::End),
+    ("flex-start", AlignValue::FlexStart),
+    ("flex-end", AlignValue::FlexEnd),
+    ("center", AlignValue::Center),
+    ("left", AlignValue::Left),
+    ("right", AlignValue::Right),
+    ("self-start", AlignValue::SelfStart),
+    ("self-end", AlignValue::SelfEnd),
+];
+const JUSTIFY_SELF_KEYWORDS: &[(&str, AlignValue)] = &[
+    ("baseline", AlignValue::Baseline),
+    ("last-baseline", AlignValue::LastBaseline),
+    ("normal", AlignValue::Normal),
+    ("stretch", AlignValue::Stretch),
+    ("auto", AlignValue::Auto),
+    ("start", AlignValue::Start),
+    ("end", AlignValue::End),
+    ("flex-start", AlignValue::FlexStart),
+    ("flex-end", AlignValue::FlexEnd),
+    ("center", AlignValue::Center),
+    ("left", AlignValue::Left),
+    ("right", AlignValue::Right),
+    ("self-start", AlignValue::SelfStart),
+    ("self-end", AlignValue::SelfEnd),
+];
 fn has_ascii_upper(bytes: &[u8]) -> bool {
     bytes.iter().any(u8::is_ascii_uppercase)
 }
@@ -159,11 +244,11 @@ fn trim_ascii_fast(raw: &str) -> &str {
     raw.trim_ascii()
 }
 
-/// Compile with an ASCII-lowercased view: already-lowercase values pass
-/// straight through, otherwise a 64-byte stack buffer avoids allocation and
-/// only longer inputs fall back to a heap string.
+/// Compile with an ASCII-lowercased view only for grammars that need one;
+/// already-lowercase values pass straight through, otherwise a 64-byte stack
+/// buffer avoids allocation and only longer inputs fall back to a heap string.
 fn with_lower_val(prop: PropertyId, trimmed: &str, grammar: ValueGrammar) -> CompiledValue {
-    if !has_ascii_upper(trimmed.as_bytes()) {
+    if !grammar_needs_lower(grammar) || !has_ascii_upper(trimmed.as_bytes()) {
         return compile_grammar(prop, trimmed, trimmed, grammar);
     }
     if trimmed.len() <= 64 {
@@ -180,6 +265,13 @@ fn with_lower_val(prop: PropertyId, trimmed: &str, grammar: ValueGrammar) -> Com
     compile_grammar(prop, trimmed, &lower, grammar)
 }
 
+fn grammar_needs_lower(grammar: ValueGrammar) -> bool {
+    use ValueGrammar::*;
+    matches!(
+        grammar,
+        Color | LengthPct | LengthPctAuto | BorderWidth | FontSize | LineHeight
+    )
+}
 #[inline(never)]
 fn compile_grammar(
     prop: PropertyId,
@@ -193,10 +285,10 @@ fn compile_grammar(
         LengthPct | LengthPctAuto | BorderWidth | FontSize | LineHeight => {
             compile_length(prop, lower, grammar)
         }
-        Number | Integer | FontWeight | ZIndex => compile_number(prop, lower),
-        Keyword | FontFamily => compile_keyword(prop, lower),
-        Shadow => compile_none(lower),
-        Raw => compile_raw(prop, trimmed, lower),
+        Number | Integer | FontWeight | ZIndex => compile_number(prop, trimmed),
+        Keyword | FontFamily => compile_keyword(prop, trimmed),
+        Shadow => compile_none(trimmed),
+        Raw => compile_raw(prop, trimmed),
         _ => CompiledValue::Raw,
     }
 }
@@ -240,8 +332,8 @@ fn is_numeric_grammar(grammar: ValueGrammar) -> bool {
     ) || matches!(grammar, Number | Integer | FontWeight | ZIndex)
 }
 
-fn compile_none(lower: &str) -> CompiledValue {
-    if lower == "none" {
+fn compile_none(text: &str) -> CompiledValue {
+    if text.eq_ignore_ascii_case("none") {
         CompiledValue::None
     } else {
         CompiledValue::Raw
@@ -250,20 +342,20 @@ fn compile_none(lower: &str) -> CompiledValue {
 
 #[cold]
 #[inline(never)]
-fn compile_raw(prop: PropertyId, trimmed: &str, lower: &str) -> CompiledValue {
+fn compile_raw(prop: PropertyId, trimmed: &str) -> CompiledValue {
     use PropertyId::*;
     match prop {
-        Transform | Filter | BackgroundImage | ClipPath => compile_none(lower),
-        Content => compile_content(trimmed, lower),
+        Transform | Filter | BackgroundImage | ClipPath => compile_none(trimmed),
+        Content => compile_content(trimmed),
         _ => CompiledValue::Raw,
     }
 }
 
-fn compile_content(trimmed: &str, lower: &str) -> CompiledValue {
-    if trimmed != lower {
+fn compile_content(trimmed: &str) -> CompiledValue {
+    if has_ascii_upper(trimmed.as_bytes()) {
         return CompiledValue::Raw;
     }
-    match lower {
+    match trimmed {
         "none" => CompiledValue::None,
         "normal" => CompiledValue::Normal,
         "\"\"" => CompiledValue::EmptyContent,
@@ -294,22 +386,22 @@ fn compile_color(lower: &str) -> CompiledValue {
 
 #[cold]
 #[inline(never)]
-fn compile_number(prop: PropertyId, lower: &str) -> CompiledValue {
+fn compile_number(prop: PropertyId, text: &str) -> CompiledValue {
     use PropertyId::*;
     match prop {
-        FontWeight => compile_font_weight(lower),
-        Opacity => parse_finite_f32(lower)
+        FontWeight => compile_font_weight(text),
+        Opacity => parse_finite_f32(text)
             .filter(|value| (0.0..=1.0).contains(value))
             .map_or(CompiledValue::Raw, CompiledValue::Num),
-        FlexGrow | FlexShrink => compile_non_negative_number(lower),
-        TabSize => compile_tab_size(lower),
-        ZIndex if lower == "auto" => CompiledValue::Auto,
-        ZIndex | Order => lower
+        FlexGrow | FlexShrink => compile_non_negative_number(text),
+        TabSize => compile_tab_size(text),
+        ZIndex if text.eq_ignore_ascii_case("auto") => CompiledValue::Auto,
+        ZIndex | Order => text
             .parse::<i32>()
             .map_or(CompiledValue::Raw, CompiledValue::Int),
-        ColumnCount if lower == "auto" => CompiledValue::Auto,
-        ColumnCount => compile_positive_int_or_calc(lower, u32::from(u16::MAX)),
-        Orphans | Widows => compile_positive_int_or_calc(lower, u32::from(u8::MAX)),
+        ColumnCount if text.eq_ignore_ascii_case("auto") => CompiledValue::Auto,
+        ColumnCount => compile_positive_int_or_calc(text, u32::from(u16::MAX)),
+        Orphans | Widows => compile_positive_int_or_calc(text, u32::from(u8::MAX)),
         _ => CompiledValue::Raw,
     }
 }
@@ -363,15 +455,16 @@ fn compile_positive_int_or_calc(text: &str, max: u32) -> CompiledValue {
     compile_positive_int(text, max)
 }
 
-fn compile_font_weight(lower: &str) -> CompiledValue {
-    match lower {
-        "normal" => CompiledValue::Int(400),
-        "bold" => CompiledValue::Int(700),
-        "bolder" | "lighter" => CompiledValue::Raw,
-        _ => parse_finite_f32(lower)
-            .filter(|value| (1.0..=1000.0).contains(value))
-            .map_or(CompiledValue::Raw, CompiledValue::Num),
+fn compile_font_weight(text: &str) -> CompiledValue {
+    if text.eq_ignore_ascii_case("normal") {
+        return CompiledValue::Int(400);
     }
+    if text.eq_ignore_ascii_case("bold") {
+        return CompiledValue::Int(700);
+    }
+    parse_finite_f32(text)
+        .filter(|value| (1.0..=1000.0).contains(value))
+        .map_or(CompiledValue::Raw, CompiledValue::Num)
 }
 
 fn compile_positive_int(text: &str, max: u32) -> CompiledValue {
@@ -494,28 +587,36 @@ fn parse_simple_length(text: &str) -> Option<CompiledValue> {
 fn lookup_keyword<T: Copy>(text: &str, table: &[(&str, T)]) -> Option<T> {
     table
         .iter()
-        .find(|(name, _)| *name == text)
+        .find(|(name, _)| name.eq_ignore_ascii_case(text))
         .map(|(_, value)| *value)
 }
 
+fn align_keyword_table(prop: PropertyId) -> Option<&'static [(&'static str, AlignValue)]> {
+    use PropertyId::*;
+    match prop {
+        AlignContent => Some(ALIGN_CONTENT_KEYWORDS),
+        AlignItems => Some(ALIGN_ITEMS_KEYWORDS),
+        AlignSelf => Some(ALIGN_SELF_KEYWORDS),
+        JustifyContent => Some(JUSTIFY_CONTENT_KEYWORDS),
+        JustifyItems => Some(JUSTIFY_ITEMS_KEYWORDS),
+        JustifySelf => Some(JUSTIFY_SELF_KEYWORDS),
+        _ => None,
+    }
+}
 #[cold]
 #[inline(never)]
-fn compile_keyword(prop: PropertyId, lower: &str) -> CompiledValue {
-    use PropertyId::*;
-    if matches!(
-        prop,
-        AlignContent | AlignItems | AlignSelf | JustifyContent | JustifyItems | JustifySelf
-    ) {
-        return CompiledValue::Raw;
+fn compile_keyword(prop: PropertyId, text: &str) -> CompiledValue {
+    if let Some(table) = align_keyword_table(prop) {
+        return lookup_keyword(text, table).map_or(CompiledValue::Raw, CompiledValue::Align);
     }
     if prop == PropertyId::GridAutoFlow {
-        return grid::parse_grid_auto_flow(lower)
+        return grid::parse_grid_auto_flow(text)
             .map_or(CompiledValue::Raw, CompiledValue::GridAutoFlow);
     }
     if prop == PropertyId::TextDecorationLine {
-        return compile_none(lower);
+        return compile_none(text);
     }
-    compile_keyword_table(prop, lower)
+    compile_keyword_table(prop, text)
 }
 
 #[cfg(test)]

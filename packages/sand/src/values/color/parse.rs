@@ -22,7 +22,50 @@ const LAB_MASK: u16 = Channel::L.bit() | Channel::A.bit() | Channel::B.bit() | C
 const LCH_MASK: u16 = Channel::L.bit() | Channel::C.bit() | Channel::H.bit() | Channel::Alpha.bit();
 const XYZ_MASK: u16 = Channel::X.bit() | Channel::Y.bit() | Channel::Z.bit() | Channel::Alpha.bit();
 const ALPHA_MASK: u16 = Channel::Alpha.bit();
-const SYSTEMS: &str = "accentcolor accentcolortext activeborder activecaption activetext appworkspace background buttonborder buttonface buttonhighlight buttonshadow buttontext canvas canvastext captiontext field fieldtext graytext highlight highlighttext inactiveborder inactivecaption inactivecaptiontext infobackground infotext linktext mark marktext menu menutext scrollbar selecteditem selecteditemtext threeddarkshadow threedface threedhighlight threedlightshadow threedshadow visitedtext window windowframe windowtext";
+const SYSTEM_COLORS_LOWER: [&str; 42] = [
+    "accentcolor",
+    "accentcolortext",
+    "activeborder",
+    "activecaption",
+    "activetext",
+    "appworkspace",
+    "background",
+    "buttonborder",
+    "buttonface",
+    "buttonhighlight",
+    "buttonshadow",
+    "buttontext",
+    "canvas",
+    "canvastext",
+    "captiontext",
+    "field",
+    "fieldtext",
+    "graytext",
+    "highlight",
+    "highlighttext",
+    "inactiveborder",
+    "inactivecaption",
+    "inactivecaptiontext",
+    "infobackground",
+    "infotext",
+    "linktext",
+    "mark",
+    "marktext",
+    "menu",
+    "menutext",
+    "scrollbar",
+    "selecteditem",
+    "selecteditemtext",
+    "threeddarkshadow",
+    "threedface",
+    "threedhighlight",
+    "threedlightshadow",
+    "threedshadow",
+    "visitedtext",
+    "window",
+    "windowframe",
+    "windowtext",
+];
 const ANGLE_UNITS: [(&str, f32); 4] = [
     ("deg", 1.0),
     ("grad", 0.9),
@@ -314,33 +357,34 @@ fn hex_nibble(b: u8) -> Option<u8> {
         _ => return None,
     })
 }
+fn cmp_ascii_lower(entry_lower: &str, input: &str) -> std::cmp::Ordering {
+    entry_lower
+        .bytes()
+        .cmp(input.bytes().map(|b| b.to_ascii_lowercase()))
+}
 fn parse_keyword(name: &str) -> Option<SpecifiedColor> {
-    if name.bytes().any(|b| b.is_ascii_uppercase()) {
-        return keyword_color(&name.to_ascii_lowercase());
-    }
     keyword_color(name)
 }
-fn keyword_color(lower: &str) -> Option<SpecifiedColor> {
-    if lower == "transparent" {
+fn keyword_color(name: &str) -> Option<SpecifiedColor> {
+    if name.eq_ignore_ascii_case("transparent") {
         return Some(SpecifiedColor::Absolute(
             Color::TRANSPARENT_BLACK.adjust_computed(),
         ));
     }
-    if lower == "currentcolor" {
+    if name.eq_ignore_ascii_case("currentcolor") {
         return Some(SpecifiedColor::CurrentColor);
     }
-    if let Some(system) = SYSTEMS
-        .split_ascii_whitespace()
-        .find(|s| s.eq_ignore_ascii_case(lower))
-    {
-        return Some(SpecifiedColor::System(system));
+    if let Ok(index) = NAMED_COLORS.binary_search_by(|(n, _)| cmp_ascii_lower(n, name)) {
+        let hex = NAMED_COLORS.get(index)?.1;
+        let color = Color::srgb_legacy((hex >> 16) as u8, (hex >> 8) as u8, hex as u8, 1.0);
+        return Some(SpecifiedColor::Absolute(color.adjust_computed()));
     }
-    let index = NAMED_COLORS
-        .binary_search_by(|(name, _)| (*name).cmp(lower))
-        .ok()?;
-    let hex = NAMED_COLORS.get(index)?.1;
-    let color = Color::srgb_legacy((hex >> 16) as u8, (hex >> 8) as u8, hex as u8, 1.0);
-    Some(SpecifiedColor::Absolute(color.adjust_computed()))
+    if let Ok(index) = SYSTEM_COLORS_LOWER.binary_search_by(|n| cmp_ascii_lower(n, name)) {
+        if let Some(system) = SYSTEM_COLORS_LOWER.get(index) {
+            return Some(SpecifiedColor::System(system));
+        }
+    }
+    None
 }
 fn angle_degrees(value: f32, unit: &str) -> Option<f32> {
     ANGLE_UNITS
@@ -911,5 +955,14 @@ mod fast_path_tests {
         ));
         assert!(spec("notacolor").is_none());
         assert!(spec("   ").is_none());
+    }
+
+    #[test]
+    fn system_colors_lower_sorted_and_complete() {
+        const SYSTEMS: &str = "accentcolor accentcolortext activeborder activecaption activetext appworkspace background buttonborder buttonface buttonhighlight buttonshadow buttontext canvas canvastext captiontext field fieldtext graytext highlight highlighttext inactiveborder inactivecaption inactivecaptiontext infobackground infotext linktext mark marktext menu menutext scrollbar selecteditem selecteditemtext threeddarkshadow threedface threedhighlight threedlightshadow threedshadow visitedtext window windowframe windowtext";
+        assert!(SYSTEM_COLORS_LOWER.windows(2).all(|w| w[0] < w[1]));
+        let mut expected: Vec<&str> = SYSTEMS.split_ascii_whitespace().collect();
+        expected.sort_unstable();
+        assert_eq!(&expected[..], &SYSTEM_COLORS_LOWER[..]);
     }
 }

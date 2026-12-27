@@ -210,6 +210,12 @@ impl AtomTable {
         self.ci_hashes.get(id.0 as usize).copied().unwrap_or(0)
     }
 
+    /// Whole precomputed case-insensitive hash table, indexed by `AtomId`.
+    #[inline]
+    pub(crate) fn ci_hashes(&self) -> &[u64] {
+        &self.ci_hashes
+    }
+
     /// Resolve an AtomId back to its string slice.
     #[inline]
     pub fn resolve(&self, id: AtomId) -> &str {

@@ -59,19 +59,15 @@ pub fn filter_selector_list_text_limits(
             FilteredSelector::Dead
         };
     }
-    out.clear();
     let mut total = 0usize;
-    let mut alive = 0usize;
     let mut start = 0usize;
+    // Alive branch text stays in `raw` until a dead branch forces a rewrite.
+    let mut kept: SmallVec<[&str; 8]> = SmallVec::new();
     let mut unchecked: SmallVec<[&str; 4]> = SmallVec::new();
     loop {
         total += 1;
         if branch_alive {
-            if alive > 0 {
-                out.push(',');
-            }
-            alive += 1;
-            out.push_str(raw.get(start..end).unwrap_or("").trim_ascii());
+            kept.push(raw.get(start..end).unwrap_or("").trim_ascii());
         } else {
             let branch = raw.get(start..end).unwrap_or("");
             if !branch_known_valid(branch) {
@@ -84,17 +80,25 @@ pub fn filter_selector_list_text_limits(
         start = end + 1;
         (branch_alive, end) = branch_may_match_end(raw, start, presence, 0);
     }
-    if alive == 0 {
+    if kept.is_empty() {
+        out.clear();
         return FilteredSelector::Dead;
     }
-    if alive == total {
-        out.clear();
+    if kept.len() == total {
         return FilteredSelector::AllAlive;
     }
     // One invalid branch drops the whole rule. This only matters when another branch is alive.
     let invalid = |branch: &&str| parse_selector_list(branch, limits).is_err();
     if unchecked.iter().any(invalid) {
+        out.clear();
         return FilteredSelector::Dead;
+    }
+    out.clear();
+    for (index, branch) in kept.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        out.push_str(branch);
     }
     FilteredSelector::Filtered
 }

@@ -704,27 +704,35 @@ ci_lookup!(
     ]
 );
 
-#[inline(never)]
+#[inline]
 fn unit_px(unit: LengthUnit, ctx: &EvalContext) -> f64 {
-    let vw = f64::from(ctx.viewport_width) / 100.0;
-    let vh = f64::from(ctx.viewport_height) / 100.0;
-    let cqw = f64::from(ctx.container_width) / 100.0;
-    let cqh = f64::from(ctx.container_height) / 100.0;
-    let font = f64::from(ctx.font_size);
     match unit {
         Px => 1.0,
-        Em => font,
-        Rem => f64::from(ctx.root_font_size),
-        Vw | Svw | Lvw | Dvw => vw,
-        Vh | Svh | Lvh | Dvh => vh,
-        Vmin => vw.min(vh),
-        Vmax => vw.max(vh),
         Cm => 96.0 / 2.54,
         Mm => 96.0 / 25.4,
         Q => 96.0 / 101.6,
         In => 96.0,
         Pt => 96.0 / 72.0,
         Pc => 16.0,
+        _ => unit_px_relative(unit, ctx),
+    }
+}
+
+#[inline(never)]
+fn unit_px_relative(unit: LengthUnit, ctx: &EvalContext) -> f64 {
+    let vw = f64::from(ctx.viewport_width) / 100.0;
+    let vh = f64::from(ctx.viewport_height) / 100.0;
+    let cqw = f64::from(ctx.container_width) / 100.0;
+    let cqh = f64::from(ctx.container_height) / 100.0;
+    let font = f64::from(ctx.font_size);
+    match unit {
+        Px | Cm | Mm | Q | In | Pt | Pc => unit_px(unit, ctx),
+        Em => font,
+        Rem => f64::from(ctx.root_font_size),
+        Vw | Svw | Lvw | Dvw => vw,
+        Vh | Svh | Lvh | Dvh => vh,
+        Vmin => vw.min(vh),
+        Vmax => vw.max(vh),
         Ch => font * f64::from(ctx.ch_ratio),
         Ex => font * f64::from(ctx.ex_ratio),
         Ic => font * f64::from(ctx.ic_ratio),
@@ -935,7 +943,11 @@ fn split_number_unit(s: &str) -> Option<(f64, &str)> {
         }
     }
     let num = if !has_exp && digits <= 15 {
-        let mag = (val as f64) / (POW10[frac_digits] as f64);
+        let mag = if frac_digits == 0 {
+            val as f64
+        } else {
+            (val as f64) / (POW10[frac_digits] as f64)
+        };
         if neg {
             -mag
         } else {

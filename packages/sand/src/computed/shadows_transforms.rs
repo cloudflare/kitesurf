@@ -4,6 +4,8 @@
 
 //! Parsing and 2D composition for box-shadow, text-shadow, and transform.
 
+use smallvec::SmallVec;
+
 use super::serialize::{fmt_num, push_color, write_lp};
 use super::shapes::{
     is_zero_len, parse_angle_deg, parse_px_length, parse_px_nonneg, single_arg, split_tokens, Sep,
@@ -34,6 +36,17 @@ pub struct TextShadow {
     pub offset_y: f32,
     pub blur: f32,
     pub color: Option<Rgba8>,
+}
+
+impl From<BoxShadow> for TextShadow {
+    fn from(shadow: BoxShadow) -> Self {
+        Self {
+            offset_x: shadow.offset_x,
+            offset_y: shadow.offset_y,
+            blur: shadow.blur,
+            color: shadow.color,
+        }
+    }
 }
 
 /// One transform function in a transform list.
@@ -191,14 +204,68 @@ fn color_from_value(value: ColorValue) -> Option<Rgba8> {
     }
 }
 
-fn parse_shadow_layers(
+/// Consumes the next segment of `rest` up to a depth-0 byte matching `sep`.
+fn next_shadow_segment<'a>(
+    rest: &mut &'a str,
+    sep: fn(u8) -> bool,
+    max_depth: usize,
+) -> Option<(&'a str, bool)> {
+    let bytes = rest.as_bytes();
+    let (mut depth, mut i) = (0usize, 0usize);
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if depth == 0 && sep(byte) {
+            let segment = rest.get(..i)?;
+            *rest = rest.get(i + 1..)?;
+            return Some((segment, true));
+        }
+        depth = match byte {
+            b'(' => depth.checked_add(1).filter(|d| *d <= max_depth)?,
+            b')' => depth.checked_sub(1)?,
+            _ => depth,
+        };
+        i += 1;
+    }
+    if depth != 0 {
+        return None;
+    }
+    let segment = *rest;
+    *rest = "";
+    Some((segment, false))
+}
+
+/// Splits one shadow layer on top-level whitespace into at most eight tokens.
+fn shadow_layer_tokens<'a>(
+    layer: &'a str,
+    limits: &StyleLimits,
+    tokens: &mut SmallVec<[&'a str; 8]>,
+) -> Option<()> {
+    tokens.clear();
+    let max_depth = usize::from(limits.max_nesting_depth);
+    let mut rest = layer.trim_ascii();
+    loop {
+        let (token, more) = next_shadow_segment(&mut rest, |b| b.is_ascii_whitespace(), max_depth)?;
+        if !token.is_empty() {
+            tokens.push(token);
+            if tokens.len() > 8 || tokens.len() > limits.max_tokens {
+                return None;
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    (!tokens.is_empty()).then_some(())
+}
+
+fn parse_shadow_layers<T: From<BoxShadow>>(
     input: &str,
     ctx: &EvalContext,
     dark_mode: bool,
     limits: &StyleLimits,
     allow_inset: bool,
     max_lengths: usize,
-) -> Option<Vec<BoxShadow>> {
+) -> Option<Vec<T>> {
     let s = input.trim_ascii();
     if s.is_empty() {
         return None;
@@ -206,13 +273,13 @@ fn parse_shadow_layers(
     if s.eq_ignore_ascii_case("none") {
         return Some(Vec::new());
     }
-    let parts = split_tokens(s, Sep::Comma, limits, true)?;
-    let mut out = Vec::with_capacity(parts.len());
-    for part in parts {
-        let tokens = split_tokens(part.trim_ascii(), Sep::Whitespace, limits, false)?;
-        if tokens.is_empty() || tokens.len() > 8 {
-            return None;
-        }
+    let max_depth = usize::from(limits.max_nesting_depth);
+    let mut rest = s;
+    let mut out: Vec<T> = Vec::new();
+    let mut tokens: SmallVec<[&str; 8]> = SmallVec::new();
+    loop {
+        let (layer, more) = next_shadow_segment(&mut rest, |b| b == b',', max_depth)?;
+        shadow_layer_tokens(layer, limits, &mut tokens)?;
         let (mut inset, mut color, mut color_set, mut lengths) = (false, None, false, None);
         let mut idx = 0;
         while idx < tokens.len() {
@@ -245,14 +312,23 @@ fn parse_shadow_layers(
             return None;
         }
         let (offset_x, offset_y, blur, spread) = lengths?;
-        out.push(BoxShadow {
-            offset_x,
-            offset_y,
-            blur,
-            spread,
-            color,
-            inset,
-        });
+        out.push(
+            BoxShadow {
+                offset_x,
+                offset_y,
+                blur,
+                spread,
+                color,
+                inset,
+            }
+            .into(),
+        );
+        if out.len() > limits.max_tokens {
+            return None;
+        }
+        if !more {
+            break;
+        }
     }
     Some(out)
 }
@@ -278,18 +354,7 @@ pub fn parse_text_shadows(
     dark_mode: bool,
     limits: &StyleLimits,
 ) -> Option<Vec<TextShadow>> {
-    let layers = parse_shadow_layers(input, ctx, dark_mode, limits, false, 3)?;
-    Some(
-        layers
-            .into_iter()
-            .map(|s| TextShadow {
-                offset_x: s.offset_x,
-                offset_y: s.offset_y,
-                blur: s.blur,
-                color: s.color,
-            })
-            .collect(),
-    )
+    parse_shadow_layers(input, ctx, dark_mode, limits, false, 3)
 }
 
 const TRANSFORM_NAMES: [&str; 21] = [
