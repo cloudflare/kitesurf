@@ -6,6 +6,7 @@ mod float_index;
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -575,58 +576,24 @@ pub enum OuterHeights {
     All,
 }
 
-/// Layout constraints, percentage basis, and propagation state for one box.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ConstraintSpace {
-    pub available: LogicalSize,
-    pub pct_inline: Option<f32>,
-    pub pct_block: Option<f32>,
-    pub fixed_inline: Option<f32>,
-    pub fixed_block: Option<f32>,
-    pub writing_mode: WritingMode,
-    /// The writing mode of the containing block, before this space was reprojected.
-    pub cb_writing_mode: WritingMode,
-    pub direction: Direction,
-    pub is_new_bfc: bool,
-    pub quirks_mode: bool,
+/// Rare layout constraints, allocated only when one leaves its default value.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConstraintSpaceRare {
     pub fragmentainer_block_size: Option<f32>,
     pub fragmentainer_offset: f32,
     /// Content width of the multi-column box whose columns a `column-span: all` box spans.
     pub span_inline: Option<f32>,
-    /// Margins adjoining this box's top edge, its own included. `fragmentainer_offset` counts
-    /// their sum, so a block whose first child collapses through can correct it.
-    pub top_strut: MarginStrut,
-    pub abs_block_y: f32,
-    pub bfc_inline_offset: f32,
-    pub bfc_container_inline: f32,
-    pub used_inline: Option<f32>,
-    pub used_block: Option<f32>,
     /// Collapsed-border cell border edges `[top, right, bottom, left]`, already halved.
     pub border_override: Option<[f32; 4]>,
-    pub keep_inline_band: (f32, f32),
     pub keep_inline_extent: Option<(f32, f32)>,
-    pub definite_block: bool,
-    /// Whether the parent's block-start and block-end edges collapse with this box's margins.
-    pub stretch_collapses: (bool, bool),
-    /// Whether `pct_block` reaches past an auto-height parent. Quirks mode allows that for
-    /// percentages only.
-    pub quirk_pct_block: bool,
     /// The box that `used_block` makes this high without giving percentages in it a height to
     /// refer to.
-    pub(crate) grown_box: Option<BoxId>,
-    /// `pct_block` came from a table cell's own height and stops at this box's children.
-    pub pct_block_from_cell: bool,
+    pub grown_box: Option<BoxId>,
     /// What percentage heights of images and other replaced children of a table cell refer to: the
     /// height that is set on the cell, even when the row makes it taller.
     pub replaced_block: Option<f32>,
-    /// The content of a table cell is measured that has a height to come. Its children that scroll
-    /// and have a percentage height take none until then.
-    pub(crate) empties_scrollers: bool,
-    pub orthogonal: bool,
-    /// Measure the content size without the root box's preferred inline size.
-    pub ignore_preferred_inline: bool,
     /// The box that is laid out as if its preferred block size were `auto`, to measure its content.
-    pub(crate) content_sized: Option<BoxId>,
+    pub content_sized: Option<BoxId>,
     /// Empty space above the first line of the block, for a ruby annotation that reaches up.
     pub annotation_space: f32,
     /// Whether the first line is trimmed for `text-box-trim`.
@@ -647,7 +614,188 @@ pub struct ConstraintSpace {
     pub ruby_grows: (bool, bool),
     pub subgrid_cols: Option<SubgridTracks>,
     pub subgrid_rows: Option<SubgridTracks>,
-    pub(crate) subgrid_gaps: Option<std::rc::Rc<SubgridGaps>>,
+    pub(crate) subgrid_gaps: Option<Arc<SubgridGaps>>,
+}
+
+impl ConstraintSpaceRare {
+    const DEFAULT: Self = Self {
+        fragmentainer_block_size: None,
+        fragmentainer_offset: 0.0,
+        span_inline: None,
+        border_override: None,
+        keep_inline_extent: None,
+        grown_box: None,
+        replaced_block: None,
+        content_sized: None,
+        annotation_space: 0.0,
+        trim_start: false,
+        trim_end: false,
+        tab_origin: 0.0,
+        ruby_keeps_space: false,
+        ruby_under: None,
+        ruby_ends_line: false,
+        ruby_extra: 0.0,
+        ruby_grows: (false, false),
+        subgrid_cols: None,
+        subgrid_rows: None,
+        subgrid_gaps: None,
+    };
+    fn is_default(&self) -> bool {
+        *self == Self::DEFAULT
+    }
+}
+
+impl Default for ConstraintSpaceRare {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+static DEFAULT_RARE: ConstraintSpaceRare = ConstraintSpaceRare::DEFAULT;
+
+/// Layout constraints, percentage basis, and propagation state for one box.
+#[derive(Clone, Debug, Default)]
+pub struct ConstraintSpace {
+    pub available: LogicalSize,
+    pub pct_inline: Option<f32>,
+    pub pct_block: Option<f32>,
+    pub fixed_inline: Option<f32>,
+    pub fixed_block: Option<f32>,
+    pub writing_mode: WritingMode,
+    /// The writing mode of the containing block, before this space was reprojected.
+    pub cb_writing_mode: WritingMode,
+    pub direction: Direction,
+    pub is_new_bfc: bool,
+    pub quirks_mode: bool,
+    /// Margins adjoining this box's top edge, its own included. `fragmentainer_offset` counts
+    /// their sum, so a block whose first child collapses through can correct it.
+    pub top_strut: MarginStrut,
+    pub abs_block_y: f32,
+    pub bfc_inline_offset: f32,
+    pub bfc_container_inline: f32,
+    pub used_inline: Option<f32>,
+    pub used_block: Option<f32>,
+    pub keep_inline_band: (f32, f32),
+    pub definite_block: bool,
+    /// Whether the parent's block-start and block-end edges collapse with this box's margins.
+    pub stretch_collapses: (bool, bool),
+    /// Whether `pct_block` reaches past an auto-height parent. Quirks mode allows that for
+    /// percentages only.
+    pub quirk_pct_block: bool,
+    /// `pct_block` came from a table cell's own height and stops at this box's children.
+    pub pct_block_from_cell: bool,
+    /// The content of a table cell is measured that has a height to come. Its children that scroll
+    /// and have a percentage height take none until then.
+    pub(crate) empties_scrollers: bool,
+    pub orthogonal: bool,
+    /// Measure the content size without the root box's preferred inline size.
+    pub ignore_preferred_inline: bool,
+    /// Rare constraints, allocated only when one of them leaves its default value.
+    pub(crate) rare: Option<Rc<ConstraintSpaceRare>>,
+}
+
+impl ConstraintSpace {
+    fn rare_fields(&self) -> &ConstraintSpaceRare {
+        self.rare.as_deref().unwrap_or(&DEFAULT_RARE)
+    }
+    /// Set one rare field, allocating storage only for a non-default value.
+    pub(crate) fn rare_mut(&mut self) -> &mut ConstraintSpaceRare {
+        let rare = self.rare.get_or_insert_with(|| Rc::new(ConstraintSpaceRare::default()));
+        Rc::make_mut(rare)
+    }
+    fn rare_eq(&self, other: &Self) -> bool {
+        match (&self.rare, &other.rare) {
+            (None, None) => true,
+            (Some(left), Some(right)) if Rc::ptr_eq(left, right) => true,
+            _ => self.rare_fields() == other.rare_fields(),
+        }
+    }
+}
+
+impl std::ops::Deref for ConstraintSpace {
+    type Target = ConstraintSpaceRare;
+    fn deref(&self) -> &ConstraintSpaceRare {
+        self.rare_fields()
+    }
+}
+
+impl PartialEq for ConstraintSpace {
+    fn eq(&self, other: &Self) -> bool {
+        self.available == other.available
+            && self.pct_inline == other.pct_inline
+            && self.pct_block == other.pct_block
+            && self.fixed_inline == other.fixed_inline
+            && self.fixed_block == other.fixed_block
+            && self.writing_mode == other.writing_mode
+            && self.cb_writing_mode == other.cb_writing_mode
+            && self.direction == other.direction
+            && self.is_new_bfc == other.is_new_bfc
+            && self.quirks_mode == other.quirks_mode
+            && self.top_strut == other.top_strut
+            && self.abs_block_y == other.abs_block_y
+            && self.bfc_inline_offset == other.bfc_inline_offset
+            && self.bfc_container_inline == other.bfc_container_inline
+            && self.used_inline == other.used_inline
+            && self.used_block == other.used_block
+            && self.keep_inline_band == other.keep_inline_band
+            && self.definite_block == other.definite_block
+            && self.stretch_collapses == other.stretch_collapses
+            && self.quirk_pct_block == other.quirk_pct_block
+            && self.pct_block_from_cell == other.pct_block_from_cell
+            && self.empties_scrollers == other.empties_scrollers
+            && self.orthogonal == other.orthogonal
+            && self.ignore_preferred_inline == other.ignore_preferred_inline
+            && self.rare_eq(other)
+    }
+}
+
+macro_rules! rare_setters {
+    ($($set:ident => $field:ident: $ty:ty, $default:expr;)*) => {
+        impl ConstraintSpace {
+            $(
+                /// Set this rare constraint, keeping storage absent for the default value.
+                #[inline]
+                pub(crate) fn $set(&mut self, value: $ty) {
+                    let is_default = value == $default;
+                    if self.rare.is_none() && is_default {
+                        return;
+                    }
+                    if self.rare.as_deref().is_some_and(|rare| rare.$field == value) {
+                        return;
+                    }
+                    let inner = self.rare_mut();
+                    inner.$field = value;
+                    let clear = is_default && inner.is_default();
+                    if clear {
+                        self.rare = None;
+                    }
+                }
+            )*
+        }
+    };
+}
+
+rare_setters! {
+    set_fragmentainer_block_size => fragmentainer_block_size: Option<f32>, None;
+    set_fragmentainer_offset => fragmentainer_offset: f32, 0.0;
+    set_span_inline => span_inline: Option<f32>, None;
+    set_border_override => border_override: Option<[f32; 4]>, None;
+    set_keep_inline_extent => keep_inline_extent: Option<(f32, f32)>, None;
+    set_grown_box => grown_box: Option<BoxId>, None;
+    set_replaced_block => replaced_block: Option<f32>, None;
+    set_content_sized => content_sized: Option<BoxId>, None;
+    set_annotation_space => annotation_space: f32, 0.0;
+    set_trim_start => trim_start: bool, false;
+    set_trim_end => trim_end: bool, false;
+    set_tab_origin => tab_origin: f32, 0.0;
+    set_ruby_keeps_space => ruby_keeps_space: bool, false;
+    set_ruby_under => ruby_under: Option<bool>, None;
+    set_ruby_ends_line => ruby_ends_line: bool, false;
+    set_ruby_extra => ruby_extra: f32, 0.0;
+    set_ruby_grows => ruby_grows: (bool, bool), (false, false);
+    set_subgrid_cols => subgrid_cols: Option<SubgridTracks>, None;
+    set_subgrid_rows => subgrid_rows: Option<SubgridTracks>, None;
+    set_subgrid_gaps => subgrid_gaps: Option<Arc<SubgridGaps>>, None;
 }
 
 impl ConstraintSpace {
@@ -694,34 +842,36 @@ impl ConstraintSpace {
             style.height = LengthPctAuto::Auto;
         }
         crate::fc::keyword_limits::clear_block_limits(&mut style);
-        space.content_sized = None;
+        space.set_content_sized(None);
         Some(Box::new((style, space)))
     }
     /// These constraints without those that only say where the box is. They do not change how its
     /// text is laid out, and text in many places can share the rest.
     pub(crate) fn without_position(&self) -> Self {
-        Self {
+        let mut space = Self {
             available: LogicalSize {
                 block: self.normalized_block(),
                 ..self.available
             },
-            fragmentainer_offset: self.normalized_offset(),
             top_strut: self.normalized_top_strut(false),
             abs_block_y: 0.0,
             keep_inline_band: self.normalized_band(false),
-            keep_inline_extent: self.normalized_extent(false),
             ..self.clone()
-        }
+        };
+        space.set_fragmentainer_offset(self.normalized_offset());
+        space.set_keep_inline_extent(self.normalized_extent(false));
+        space
     }
     /// These constraints as far as the size of a box can depend on them. That is what the caches of
     /// sizes and layouts have in their keys.
     pub(crate) fn without_place(&self) -> Self {
-        Self {
+        let mut space = Self {
             top_strut: self.normalized_top_strut(true),
             keep_inline_band: self.normalized_band(true),
-            keep_inline_extent: self.normalized_extent(true),
             ..self.without_position()
-        }
+        };
+        space.set_keep_inline_extent(self.normalized_extent(true));
+        space
     }
     /// The block size of `without_position`: an auto block size does not change how text is laid
     /// out, so clearing it lets paragraphs of the same width share one space.
@@ -778,7 +928,7 @@ impl ConstraintSpace {
     /// Whether `known` is these constraints as `without_position` (`place` false) or
     /// `without_place` (true) leaves them. Mirrors both; a changed field needs changing here too.
     fn matches_normalized(&self, known: &Self, place: bool) -> bool {
-        known.available
+        let hot = known.available
             == LogicalSize {
                 block: self.normalized_block(),
                 ..self.available
@@ -792,27 +942,33 @@ impl ConstraintSpace {
             && known.direction == self.direction
             && known.is_new_bfc == self.is_new_bfc
             && known.quirks_mode == self.quirks_mode
-            && known.fragmentainer_block_size == self.fragmentainer_block_size
-            && known.fragmentainer_offset == self.normalized_offset()
-            && known.span_inline == self.span_inline
             && known.top_strut == self.normalized_top_strut(place)
             && known.abs_block_y == 0.0
             && known.bfc_inline_offset == self.bfc_inline_offset
             && known.bfc_container_inline == self.bfc_container_inline
             && known.used_inline == self.used_inline
             && known.used_block == self.used_block
-            && known.border_override == self.border_override
             && known.keep_inline_band == self.normalized_band(place)
-            && known.keep_inline_extent == self.normalized_extent(place)
             && known.definite_block == self.definite_block
             && known.stretch_collapses == self.stretch_collapses
             && known.quirk_pct_block == self.quirk_pct_block
-            && known.grown_box == self.grown_box
             && known.pct_block_from_cell == self.pct_block_from_cell
-            && known.replaced_block == self.replaced_block
             && known.empties_scrollers == self.empties_scrollers
             && known.orthogonal == self.orthogonal
-            && known.ignore_preferred_inline == self.ignore_preferred_inline
+            && known.ignore_preferred_inline == self.ignore_preferred_inline;
+        if !hot {
+            return false;
+        }
+        if self.rare.is_none() && known.rare.is_none() {
+            return true;
+        }
+        known.fragmentainer_block_size == self.fragmentainer_block_size
+            && known.fragmentainer_offset == self.normalized_offset()
+            && known.span_inline == self.span_inline
+            && known.border_override == self.border_override
+            && known.keep_inline_extent == self.normalized_extent(place)
+            && known.grown_box == self.grown_box
+            && known.replaced_block == self.replaced_block
             && known.content_sized == self.content_sized
             && known.annotation_space == self.annotation_space
             && known.trim_start == self.trim_start
@@ -827,7 +983,6 @@ impl ConstraintSpace {
             && known.subgrid_rows == self.subgrid_rows
             && known.subgrid_gaps == self.subgrid_gaps
     }
-    /// A fast fingerprint of these constraints as that normalization leaves them. Equal spaces give
     /// equal fingerprints; a collision only costs a comparison.
     fn shared_hash(&self, place: bool) -> u64 {
         let mut hash = 0xcbf2_9ce4_8422_2325u64;
@@ -835,21 +990,29 @@ impl ConstraintSpace {
             hash = (hash.rotate_left(11) ^ bits).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         };
         mix(canonical_f32_bits(self.available.inline));
-        mix(canonical_f32_bits(self.normalized_block()));
+        let uses_block = self.definite_block
+            || self.quirks_mode
+            || self.writing_mode.is_vertical()
+            || self.orthogonal
+            || self.pct_block.is_some()
+            || self.fixed_block.is_some()
+            || self.replaced_block.is_some()
+            || self.content_sized.is_some();
+        let block = if uses_block { self.available.block } else { 0.0 };
+        mix(canonical_f32_bits(block));
         for value in [
             self.pct_inline,
             self.pct_block,
             self.fixed_inline,
             self.fixed_block,
-            self.span_inline,
-            self.replaced_block,
             self.used_inline,
             self.used_block,
-            self.fragmentainer_block_size,
         ] {
             mix(value.map_or(0, |value| canonical_f32_bits(value) | 1));
         }
-        mix(canonical_f32_bits(self.normalized_offset()));
+        let offset = self.normalized_offset();
+        let extent = self.normalized_extent(place);
+        mix(canonical_f32_bits(offset));
         mix(u64::from(self.writing_mode as u8)
             | (u64::from(self.cb_writing_mode as u8) << 8)
             | (u64::from(self.direction as u8) << 16));
@@ -863,15 +1026,9 @@ impl ConstraintSpace {
         let (top, bottom) = self.normalized_band(place);
         mix(canonical_f32_bits(top));
         mix(canonical_f32_bits(bottom));
-        mix(self.normalized_extent(place).map_or(0, |(top, bottom)| {
+        mix(extent.map_or(0, |(top, bottom)| {
             canonical_f32_bits(top).wrapping_add(canonical_f32_bits(bottom).rotate_left(17)) | 1
         }));
-        mix(match self.border_override {
-            Some(border) => border
-                .iter()
-                .fold(1u64, |hash, value| hash ^ canonical_f32_bits(*value)),
-            None => 0,
-        });
         mix(u64::from(self.definite_block)
             | (u64::from(self.quirks_mode) << 1)
             | (u64::from(self.is_new_bfc) << 2)
@@ -880,13 +1037,26 @@ impl ConstraintSpace {
             | (u64::from(self.pct_block_from_cell) << 5)
             | (u64::from(self.empties_scrollers) << 6)
             | (u64::from(self.ignore_preferred_inline) << 7)
-            | (u64::from(self.content_sized.is_some()) << 8)
-            | (u64::from(self.grown_box.is_some()) << 9)
             | (u64::from(self.stretch_collapses.0) << 10)
-            | (u64::from(self.stretch_collapses.1) << 11)
-            | (u64::from(self.subgrid_cols.is_some()) << 12)
-            | (u64::from(self.subgrid_rows.is_some()) << 13)
-            | (u64::from(self.subgrid_gaps.is_some()) << 14));
+            | (u64::from(self.stretch_collapses.1) << 11));
+        for value in [
+            self.span_inline,
+            self.replaced_block,
+            self.fragmentainer_block_size,
+        ] {
+            mix(value.map_or(0, |value| canonical_f32_bits(value) | 1));
+        }
+        mix(match self.border_override {
+            Some(border) => border
+                .iter()
+                .fold(1u64, |hash, value| hash ^ canonical_f32_bits(*value)),
+            None => 0,
+        });
+        mix(u64::from(self.content_sized.is_some())
+            | (u64::from(self.grown_box.is_some()) << 1)
+            | (u64::from(self.subgrid_cols.is_some()) << 2)
+            | (u64::from(self.subgrid_rows.is_some()) << 3)
+            | (u64::from(self.subgrid_gaps.is_some()) << 4));
         mix(canonical_f32_bits(self.annotation_space)
             ^ canonical_f32_bits(self.tab_origin).rotate_left(13)
             ^ canonical_f32_bits(self.ruby_extra).rotate_left(29));
@@ -912,7 +1082,6 @@ impl ConstraintSpace {
         hasher.write_option_f32(self.pct_inline);
         hasher.write_option_f32(self.fixed_inline);
         hasher.write_option_f32(self.fixed_block);
-        hasher.write_option_f32(self.span_inline);
         hasher.write_byte(self.writing_mode as u8);
         hasher.write_byte(self.cb_writing_mode as u8);
         hasher.write_byte(self.direction as u8);
@@ -921,10 +1090,13 @@ impl ConstraintSpace {
         hasher.write_bool(self.stretch_collapses.0);
         hasher.write_bool(self.stretch_collapses.1);
         hasher.write_bool(self.pct_block_from_cell);
-        hasher.write_option_f32(self.replaced_block);
         hasher.write_bool(self.empties_scrollers);
         hasher.write_bool(self.orthogonal);
         hasher.write_bool(self.ignore_preferred_inline);
+        hasher.write_f32(self.bfc_inline_offset);
+        hasher.write_f32(self.bfc_container_inline);
+        hasher.write_option_f32(self.span_inline);
+        hasher.write_option_f32(self.replaced_block);
         hasher.write_bool(self.content_sized.is_some());
         hasher.write_bool(self.grown_box.is_some());
         hasher.write_f32(self.annotation_space);
@@ -937,8 +1109,6 @@ impl ConstraintSpace {
         hasher.write_f32(self.ruby_extra);
         hasher.write_bool(self.ruby_grows.0);
         hasher.write_bool(self.ruby_grows.1);
-        hasher.write_f32(self.bfc_inline_offset);
-        hasher.write_f32(self.bfc_container_inline);
     }
     /// Whether an inline block at `abs_block_y` must keep its shaped lines.
     pub fn keeps_inline_block(&self, abs_block_y: f32, block_size: f32) -> bool {
@@ -1304,7 +1474,7 @@ impl std::hash::Hasher for KeyHasher {
 #[cfg(test)]
 mod tests {
     use super::{
-        ConstraintSpace, ExclusionSpace, FloatBandSide, FloatExclusion, KeyHasher, MarginStrut,
+        Arc, ConstraintSpace, ExclusionSpace, FloatBandSide, FloatExclusion, KeyHasher, MarginStrut,
         OofStaticPosition, OuterHeights, Rc, SharedSpaces, SubgridGaps, SubgridTracks, clamp_band,
     };
     use crate::geometry::{
@@ -1567,15 +1737,15 @@ mod tests {
         assert_ne!(base.cache_key(0), quirks.cache_key(0));
 
         let mut subgrid = base.clone();
-        subgrid.subgrid_cols = Some(SubgridTracks {
+        subgrid.set_subgrid_cols(Some(SubgridTracks {
             track_sizes: vec![100.0, 50.0],
             gutter: 10.0,
-        });
+        }));
         assert_ne!(base.cache_key(0), subgrid.cache_key(0));
 
         let mut fragmentainer = base.clone();
-        fragmentainer.fragmentainer_block_size = Some(400.0);
-        fragmentainer.fragmentainer_offset = 20.0;
+        fragmentainer.set_fragmentainer_block_size(Some(400.0));
+        fragmentainer.set_fragmentainer_offset(20.0);
         assert_ne!(base.cache_key(0), fragmentainer.cache_key(0));
         assert_ne!(base.constraint_hash(), fragmentainer.constraint_hash());
 
@@ -1591,7 +1761,7 @@ mod tests {
     fn shared_spaces_match_normalized_spaces_without_copying_them() {
         let mut base = viewport(800.0, 600.0);
         base.abs_block_y = 42.0;
-        base.fragmentainer_offset = 7.0;
+        base.set_fragmentainer_offset(7.0);
         base.top_strut = MarginStrut {
             positive: 3.0,
             negative: -2.0,
@@ -1599,26 +1769,26 @@ mod tests {
             ignores_quirky: true,
         };
         base.keep_inline_band = (10.0, 20.0);
-        base.keep_inline_extent = Some((5.0, 15.0));
+        base.set_keep_inline_extent(Some((5.0, 15.0)));
         base.used_inline = Some(300.0);
         base.used_block = Some(120.0);
         base.writing_mode = WritingMode::VerticalRl;
-        base.ruby_extra = 2.5;
-        base.subgrid_cols = Some(SubgridTracks {
+        base.set_ruby_extra(2.5);
+        base.set_subgrid_cols(Some(SubgridTracks {
             track_sizes: vec![100.0, 50.0],
             gutter: 10.0,
-        });
-        base.subgrid_gaps = Some(Rc::new(SubgridGaps {
+        }));
+        base.set_subgrid_gaps(Some(Arc::new(SubgridGaps {
             rows: vec![(1, 2, 3.0)],
             cols: Vec::new(),
-        }));
+        })));
         let positioned = base.without_position();
         let placed = base.without_place();
         assert!(base.matches_normalized(&positioned, false));
         assert!(base.matches_normalized(&placed, true));
         let mut shifted = base.clone();
         shifted.abs_block_y = 90.0;
-        shifted.fragmentainer_offset = 11.0;
+        shifted.set_fragmentainer_offset(11.0);
         assert!(shifted.matches_normalized(&positioned, false));
         assert_eq!(shifted.shared_hash(false), base.shared_hash(false));
         let mut wider = base.clone();
@@ -1794,5 +1964,45 @@ mod tests {
         for step in 0..40 {
             assert_band_matches(&space, step as f32 * 0.5, 4.0, (0.0, 300.0));
         }
+    }
+
+    #[test]
+    fn constraint_space_fits_the_hot_size_bound_without_rare_storage() {
+        assert!(std::mem::size_of::<ConstraintSpace>() <= 128);
+        let space = ConstraintSpace::default();
+        assert!(space.rare.is_none());
+        assert!(space.rare_fields().is_default());
+        assert!(viewport(800.0, 600.0).rare.is_none());
+    }
+
+    #[test]
+    fn rare_constraints_keep_hash_and_equality_and_isolate_clones() {
+        let base = viewport(800.0, 600.0);
+        let mut left = base.clone();
+        left.set_trim_start(true);
+        let mut right = base.clone();
+        right.set_trim_start(true);
+        assert_eq!(left, right);
+        assert_eq!(left.shared_hash(false), right.shared_hash(false));
+        assert_eq!(left.cache_key(7), right.cache_key(7));
+        assert_eq!(left.constraint_hash(), right.constraint_hash());
+
+        let mut other = left.clone();
+        assert!(Rc::ptr_eq(left.rare.as_ref().unwrap(), other.rare.as_ref().unwrap()));
+        other.set_trim_end(true);
+        assert!(!left.trim_end);
+        assert!(other.trim_end);
+        assert!(!Rc::ptr_eq(left.rare.as_ref().unwrap(), other.rare.as_ref().unwrap()));
+        assert_ne!(left, other);
+        assert_ne!(left.shared_hash(false), other.shared_hash(false));
+
+        assert_ne!(base, left);
+        assert_ne!(base.shared_hash(false), left.shared_hash(false));
+        assert_ne!(base.cache_key(0), left.cache_key(0));
+        left.set_trim_start(false);
+        assert!(left.rare.is_none());
+        assert_eq!(left, base);
+        assert_eq!(left.shared_hash(false), base.shared_hash(false));
+        assert_eq!(left.cache_key(0), base.cache_key(0));
     }
 }

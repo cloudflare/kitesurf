@@ -297,8 +297,8 @@ impl Sweep<'_, '_> {
         space.used_block = (!auto).then_some(height);
         space.available.block = if auto { 0.0 } else { height };
         space.definite_block = !auto;
-        space.replaced_block = None;
-        space.annotation_space = 0.0;
+        space.set_replaced_block(None);
+        space.set_annotation_space(0.0);
         self.work.roots.push(space.clone());
         let laid = if flex {
             let id = self.islands.layout.box_id(node).ok_or("missing")?;

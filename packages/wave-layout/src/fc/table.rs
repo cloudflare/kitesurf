@@ -530,9 +530,9 @@ fn table_layout_space(
     out.direction = dir;
     out.orthogonal = false;
     out.ignore_preferred_inline = false;
-    out.annotation_space = 0.0;
-    out.trim_start = false;
-    out.trim_end = false;
+    out.set_annotation_space(0.0);
+    out.set_trim_start(false);
+    out.set_trim_end(false);
     out.available = LogicalSize {
         inline: ai,
         block: ab,
@@ -678,14 +678,14 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         child.definite_block = false;
         child.used_inline = Some(content);
         child.used_block = None;
-        child.border_override = Some(b);
+        child.set_border_override(Some(b));
         child.is_new_bfc = true;
         child.orthogonal = false;
         child.ignore_preferred_inline = false;
         child.empties_scrollers = false;
-        child.annotation_space = 0.0;
-        child.trim_start = false;
-        child.trim_end = false;
+        child.set_annotation_space(0.0);
+        child.set_trim_start(false);
+        child.set_trim_end(false);
         let node = self.boxes.get(id);
         let style = style_of(self.boxes, id);
         self.refer_padding(style, &mut child, content);
@@ -716,8 +716,8 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
             BoxSizing::BorderBox => own.max(inset),
             BoxSizing::ContentBox => own + inset,
         };
-        child.content_sized = Some(id);
-        child.replaced_block = Some(own - inset);
+        child.set_content_sized(Some(id));
+        child.set_replaced_block(Some(own - inset));
         child.empties_scrollers = true;
         let probed = self.ctx.probe(id, &child);
         (probed.size.height.max(own), probed.size.height, probed.first_baseline)
@@ -830,9 +830,9 @@ impl<'a, 'b, 'c> Run<'a, 'b, 'c> {
         child.used_inline = use_inline.then_some(inline);
         child.used_block = use_block.then_some(block);
         child.is_new_bfc = true;
-        child.annotation_space = 0.0;
-        child.trim_start = false;
-        child.trim_end = false;
+        child.set_annotation_space(0.0);
+        child.set_trim_start(false);
+        child.set_trim_end(false);
         self.refer_padding(style, &mut child, inline);
         child
     }
@@ -1330,7 +1330,9 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
     let Some(table) = boxes.get(table_id) else { return ctx.layout_child(box_id, space, &mut ExclusionSpace::new()); };
     let raw_style = boxes.style_by_id(table.style_id);
     let content_sized = (space.content_sized == Some(box_id)).then_some(()).and_then(|()| {
-        ConstraintSpace { content_sized: Some(table_id), ..space.clone() }.content_sized_box(table_id, raw_style)
+        let mut sized = space.clone();
+        sized.set_content_sized(Some(table_id));
+        sized.content_sized_box(table_id, raw_style)
     });
     let (raw_style, space) = content_sized.as_deref().map_or((raw_style, space), |own| (&own.0, &own.1));
     let limited = ctx.own_limits(table_id, raw_style, space);
@@ -1520,7 +1522,7 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                 let b = laid[idx].border;
                 let content_h = (laid[idx].width - p[0] - p[2] - b[0] - b[2]).max(0.0);
                 let mut child = run.cell_space(cell.box_id, 0.0, content_h, true, false);
-                child.border_override = Some(laid[idx].border);
+                child.set_border_override(Some(laid[idx].border));
                 child.abs_block_y = abs_y;
                 let width = run.probe_cell_width(cell.box_id, &child);
                 (width, width, None)
@@ -1752,11 +1754,11 @@ pub fn layout_table(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
                 } else {
                     run.leaf_space(cell.box_id, w, laid[idx].padding, laid[idx].border)
                 };
-                child.border_override = Some(laid[idx].border);
+                child.set_border_override(Some(laid[idx].border));
                 child.abs_block_y = space.abs_block_y + cell_base_y[idx];
                 if !vertical {
                     child.pct_block = definite.then_some(cell_content_h);
-                    child.replaced_block = own_content_h;
+                    child.set_replaced_block(own_content_h);
                     child.fixed_block = None;
                     child.definite_block = definite;
                     child.pct_block_from_cell = definite;

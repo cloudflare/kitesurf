@@ -1465,7 +1465,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     child_space.writing_mode = mode;
     child_space.direction = direction;
     child_space.orthogonal = false;
-    child_space.grown_box = None;
+    child_space.set_grown_box(None);
     child_space.ignore_preferred_inline = false;
     child_space.available = LogicalSize { inline, block: definite_block.unwrap_or(space.available.block) };
     child_space.pct_inline = Some(inline);
@@ -1481,7 +1481,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     child_space.fixed_block = child_space.pct_block;
     child_space.pct_block_from_cell = false;
     if !matches!(root.kind, BoxKind::TableCell | BoxKind::AnonymousBlock) {
-        child_space.replaced_block = None;
+        child_space.set_replaced_block(None);
     }
     child_space.used_inline = None;
     child_space.used_block = None;
@@ -1489,7 +1489,7 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
     if establishes_bfc {
         child_space.bfc_inline_offset = 0.0;
         child_space.bfc_container_inline = inline;
-        child_space.fragmentainer_offset = 0.0;
+        child_space.set_fragmentainer_offset(0.0);
     }
     let mut local_exclusions = ExclusionSpace::new();
     let exclusions: &mut ExclusionSpace = if establishes_bfc { &mut local_exclusions } else { exclusions };
@@ -1576,16 +1576,16 @@ pub fn layout_inline(ctx: &mut LayoutCtx<'_>, box_id: BoxId, space: &ConstraintS
         atom_space.pct_block = child_space.pct_block;
         atom_space.definite_block = block_definite;
         if !is_replaced {
-            atom_space.replaced_block = None;
+            atom_space.set_replaced_block(None);
         }
-        atom_space.annotation_space = 0.0;
-        atom_space.trim_start = false;
-        atom_space.trim_end = false;
+        atom_space.set_annotation_space(0.0);
+        atom_space.set_trim_start(false);
+        atom_space.set_trim_end(false);
         if let Some(ruby) = &ruby {
-            atom_space.tab_origin = ruby.tab_origin;
-            atom_space.ruby_keeps_space = ruby.ruby_keeps_space;
-            atom_space.ruby_under = ruby.ruby_under;
-            atom_space.ruby_ends_line = ruby.ruby_ends_line;
+            atom_space.set_tab_origin(ruby.tab_origin);
+            atom_space.set_ruby_keeps_space(ruby.ruby_keeps_space);
+            atom_space.set_ruby_under(ruby.ruby_under);
+            atom_space.set_ruby_ends_line(ruby.ruby_ends_line);
         }
         let fragment = ctx.layout_child(id, &atom_space, exclusions);
         ctx.fragments.set_inline_level(fragment, !is_float);
@@ -3188,16 +3188,17 @@ fn ruby_mark(s: &InlineScratch, start: u32) -> Option<RubyMark> {
 fn ruby_column_space(ctx: &LayoutCtx<'_>, s: &mut InlineScratch, id: BoxId, start: u32, advance: f32, space: &ConstraintSpace) -> Option<Box<ConstraintSpace>> {
     let node = ctx.boxes.get(id).filter(|node| node.kind == BoxKind::Ruby)?;
     let mut space = Box::new(space.clone());
-    space.tab_origin += advance;
+    space.set_tab_origin(space.tab_origin + advance);
     let mark = ruby_mark(s, start);
-    space.ruby_keeps_space = mark.is_some_and(|mark| mark.keeps_space);
-    space.ruby_ends_line = mark.is_some_and(|mark| mark.ends_line);
+    space.set_ruby_keeps_space(mark.is_some_and(|mark| mark.keeps_space));
+    space.set_ruby_ends_line(mark.is_some_and(|mark| mark.ends_line));
     if let Some(mark) = mark {
         // The column has no element, so it takes the first-line style of the ruby around it.
         let element = node.parent.and_then(|parent| ctx.boxes.get(parent)?.node_id);
         let line_style = first_line_style_at(ctx, s, element, node.style_id, mark.start);
         if line_style != node.style_id {
-            space.ruby_under = Some(style_by_id(ctx.boxes, &s.dom_styles, line_style).ruby_under());
+            let under = style_by_id(ctx.boxes, &s.dom_styles, line_style).ruby_under();
+            space.set_ruby_under(Some(under));
         }
     }
     Some(space)

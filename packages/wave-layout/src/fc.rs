@@ -790,7 +790,7 @@ impl<'a> LayoutCtx<'a> {
         let mut local_exclusions = ExclusionSpace::new();
         let mut local_space = space.clone();
         local_space.bfc_inline_offset = 0.0;
-        local_space.fragmentainer_offset = 0.0;
+        local_space.set_fragmentainer_offset(0.0);
         local_space.is_new_bfc = true;
         inline::layout_inline(self, box_id, &local_space, &mut local_exclusions)
     }

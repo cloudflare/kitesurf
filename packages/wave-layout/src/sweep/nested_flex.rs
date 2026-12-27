@@ -73,14 +73,14 @@ fn write_item_space(
     space.quirk_pct_block = false;
     space.orthogonal = false;
     space.ignore_preferred_inline = false;
-    space.annotation_space = 0.0;
-    space.trim_start = false;
-    space.trim_end = false;
-    space.subgrid_cols = None;
-    space.subgrid_rows = None;
-    space.subgrid_gaps = None;
-    space.content_sized = cfg.space.content_sized;
-    space.grown_box = cfg.space.grown_box;
+    space.set_annotation_space(0.0);
+    space.set_trim_start(false);
+    space.set_trim_end(false);
+    space.set_subgrid_cols(None);
+    space.set_subgrid_rows(None);
+    space.set_subgrid_gaps(None);
+    space.set_content_sized(cfg.space.content_sized);
+    space.set_grown_box(cfg.space.grown_box);
     let s = child.style;
     let kind = child.node.kind;
     if is_oof(s) {
@@ -111,14 +111,14 @@ fn write_item_space(
         space.definite_block = known && s.height.is_auto();
     } else if !known {
         if !s.height.is_auto() || s.aspect_ratio().is_some() || table {
-            space.content_sized = Some(child.id);
+            space.set_content_sized(Some(child.id));
         }
     } else {
         let flex_basis = s.flex_basis();
         let has_basis = flex_basis.resolve(cfg.content_block).is_some()
             || s.height.resolve(cfg.content_block).is_some();
         let grown = cfg.content_block.is_none() && (!has_basis || flex_basis.has_percentage());
-        space.grown_box = grown.then_some(child.id);
+        space.set_grown_box(grown.then_some(child.id));
         space.definite_block = !grown;
     }
 }
@@ -138,8 +138,8 @@ fn write_measure_space(
     space.available.inline = inline;
     space.orthogonal = false;
     space.ignore_preferred_inline = false;
-    space.trim_start = false;
-    space.trim_end = false;
+    space.set_trim_start(false);
+    space.set_trim_end(false);
     space.pct_block = cfg.space.pct_block;
     space.fixed_block = cfg.space.fixed_block;
     space.available.block = cfg.space.available.block;

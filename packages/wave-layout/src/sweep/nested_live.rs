@@ -134,7 +134,7 @@ impl Sweep<'_, '_> {
         space.fixed_block = None;
         space.top_strut = top.into();
         let y = parent.cursor + top.sum() - parent.open.sum();
-        space.fragmentainer_offset = parent.bfc_top + y;
+        space.set_fragmentainer_offset(parent.bfc_top + y);
         let margin_start = match parent_style.direction {
             Direction::Ltr => used.margin_left,
             Direction::Rtl => width - used.margin_left - (used.width + used.edges_x),

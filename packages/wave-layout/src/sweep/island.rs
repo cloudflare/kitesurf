@@ -323,7 +323,7 @@ impl KeepBand {
     /// Put the band at `y`, the box's document block offset, so far lines can be evicted.
     pub(super) fn place(&self, space: &mut ConstraintSpace, y: f32) {
         space.keep_inline_band = self.band;
-        space.keep_inline_extent = self.extent;
+        space.set_keep_inline_extent(self.extent);
         space.abs_block_y = y;
     }
 }

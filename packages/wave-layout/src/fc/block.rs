@@ -1221,10 +1221,12 @@ mod inner {
             space.direction = self.dir;
             space.stretch_collapses = self.stretch_collapses;
             space.quirk_pct_block = self.quirk_pct_block;
-            space.grown_box = None;
+            space.set_grown_box(None);
             space.pct_block_from_cell = self.pct_block_from_cell;
             let holds_items = matches!(child_style.display, DisplayMode::Flex | DisplayMode::Grid | DisplayMode::Table);
-            space.replaced_block = space.replaced_block.filter(|_| self.pct_block_from_cell && !holds_items);
+            let replaced =
+                space.replaced_block.filter(|_| self.pct_block_from_cell && !holds_items);
+            space.set_replaced_block(replaced);
             space.orthogonal = false;
             space.ignore_preferred_inline = false;
             space.available.inline = self.content_inline;
@@ -1246,25 +1248,25 @@ mod inner {
             space.is_new_bfc = false;
             space.used_inline = None;
             space.used_block = None;
-            space.border_override = None;
+            space.set_border_override(None);
             space.empties_scrollers = false;
             if self.space.empties_scrollers && self.pct_block_from_cell && child_style.writing_mode == self.mode && is_percent_scroller(child_style) {
                 space.used_block = Some(least_content_height(child_style));
             }
-            space.subgrid_cols = None;
-            space.subgrid_rows = None;
-            space.subgrid_gaps = None;
-            space.fragmentainer_block_size = None;
-            space.annotation_space = 0.0;
-            space.trim_start = false;
-            space.trim_end = false;
+            space.set_subgrid_cols(None);
+            space.set_subgrid_rows(None);
+            space.set_subgrid_gaps(None);
+            space.set_fragmentainer_block_size(None);
+            space.set_annotation_space(0.0);
+            space.set_trim_start(false);
+            space.set_trim_end(false);
             // Columns are cut from one long strip, and vertical text runs sideways, so the block
             // position says nothing about how far down it shows. Keep all of it if the box is near.
             let is_moved = self.span_inline.is_some() || self.mode.is_vertical();
             if is_moved && self.space.abs_block_y <= self.space.keep_inline_band.1 {
                 space.keep_inline_band = (f32::NEG_INFINITY, f32::INFINITY);
             }
-            space.span_inline = self.span_inline;
+            space.set_span_inline(self.span_inline);
             space.abs_block_y = self.space.abs_block_y + self.logical_padding.block_start + self.cursor + self.pending.sum();
             if child_style.writing_mode != self.mode {
                 reproject_space(&space, child_style.writing_mode, self.dir)
@@ -1566,10 +1568,10 @@ mod inner {
                     space.used_block = Some(self.fieldset_limit.max(0.0)).filter(|&limit| block > limit);
                 }
             }
-            space.fragmentainer_offset = self.bfc_block_offset + provisional_border_top;
+            space.set_fragmentainer_offset(self.bfc_block_offset + provisional_border_top);
             if let Some(block) = self.multicol_block {
-                space.fragmentainer_offset -= self.column_start;
-                space.fragmentainer_block_size = Some(block);
+                space.set_fragmentainer_offset(space.fragmentainer_offset - self.column_start);
+                space.set_fragmentainer_block_size(Some(block));
             }
             space.top_strut = if provisional_border_top > provisional_top { MarginStrut::default() } else { top_strut };
             let start = if !child_bfc && style.writing_mode == self.mode && self.moves_child(child, style, &edges) {
@@ -1610,14 +1612,16 @@ mod inner {
                 }
             }
             if self.ctx.boxes.has_ruby() {
-                space.annotation_space = self.annotation_space_for(style, provisional_border_top, &edges, child_bfc);
+                let annotation =
+                    self.annotation_space_for(style, provisional_border_top, &edges, child_bfc);
+                space.set_annotation_space(annotation);
             }
             let mirrored = style.direction != self.dir && style.writing_mode == self.mode && !avoid_floats;
             if mirrored {
                 self.mirror_child_space(child, style, &mut space, &edges);
             }
-            space.trim_start = self.start_receiver == Some(child);
-            space.trim_end = self.end_receiver == Some(child);
+            space.set_trim_start(self.start_receiver == Some(child));
+            space.set_trim_end(self.end_receiver == Some(child));
             InFlowPlan { edges, space, top_strut, avoid_floats, child_bfc, floats_before, mirrored }
         }
 
@@ -1677,7 +1681,7 @@ mod inner {
         #[inline(never)]
         fn layout_with_annotation_space(&mut self, child: BoxId, space: &ConstraintSpace, annotation_space: f32) -> (FragmentId, IntrinsicSizes) {
             let mut space = space.clone();
-            space.annotation_space = annotation_space;
+            space.set_annotation_space(annotation_space);
             layout_box_intrinsic(self.ctx, child, &space, self.exclusions)
         }
 
@@ -2082,9 +2086,9 @@ mod inner {
         cs.is_new_bfc = true;
         cs.orthogonal = false;
         cs.ignore_preferred_inline = false;
-        cs.subgrid_cols = None;
-        cs.subgrid_rows = None;
-        cs.subgrid_gaps = None;
+        cs.set_subgrid_cols(None);
+        cs.set_subgrid_rows(None);
+        cs.set_subgrid_gaps(None);
         ctx.probe(box_id, &cs).block_size(style.writing_mode)
     }
 

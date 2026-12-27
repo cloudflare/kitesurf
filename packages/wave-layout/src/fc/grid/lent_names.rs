@@ -150,7 +150,7 @@ pub(super) fn placed_tracks<'a>(
         return Cow::Borrowed(space);
     }
     let mut space = space.clone();
-    space.subgrid_cols = cols.or(space.subgrid_cols);
-    space.subgrid_rows = rows.or(space.subgrid_rows);
+    space.set_subgrid_cols(cols.or(space.subgrid_cols.clone()));
+    space.set_subgrid_rows(rows.or(space.subgrid_rows.clone()));
     Cow::Owned(space)
 }

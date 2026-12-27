@@ -1321,11 +1321,12 @@ impl LayoutEngine {
         let mut space =
             ConstraintSpace::for_viewport(viewport.width, viewport.height, mode, dir, quirks);
         space.keep_inline_band = self.layout_keep_band(viewport.height);
-        space.keep_inline_extent = if self.inline_eviction_disabled {
+        let extent = if self.inline_eviction_disabled {
             None
         } else {
             self.inline_keep_extent
         };
+        space.set_keep_inline_extent(extent);
         let mut exclusions = ExclusionSpace::new();
         let first_line_sources =
             crate::fc::inline::first_line::collect_first_line_sources(doc, &self.boxes);

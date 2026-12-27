@@ -119,7 +119,7 @@ pub(in crate::sweep) fn intrinsic_space(
     let mut space = parent.clone();
     space.pct_inline = None;
     space.pct_block = block;
-    space.annotation_space = 0.0;
+    space.set_annotation_space(0.0);
     space.orthogonal = false;
     space.ignore_preferred_inline = false;
     space
@@ -143,11 +143,11 @@ impl Question {
         space.writing_mode = WritingMode::HorizontalTb;
         space.direction = style.direction;
         space.is_new_bfc = true;
-        space.fragmentainer_offset = 0.0;
+        space.set_fragmentainer_offset(0.0);
         space.bfc_inline_offset = 0.0;
-        space.subgrid_cols = None;
-        space.subgrid_rows = None;
-        space.subgrid_gaps = None;
+        space.set_subgrid_cols(None);
+        space.set_subgrid_rows(None);
+        space.set_subgrid_gaps(None);
         space.available = LogicalSize {
             inline: self.inline,
             block: self.block.unwrap_or(0.0),

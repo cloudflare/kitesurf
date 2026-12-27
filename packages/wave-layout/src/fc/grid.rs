@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use rustc_hash::FxHashMap;
 
@@ -258,7 +258,7 @@ struct ItemLayoutInput<'a> {
     row_definite: bool,
     subgrid_cols: Option<SubgridTracks>,
     subgrid_rows: Option<SubgridTracks>,
-    subgrid_gaps: Option<Rc<SubgridGaps>>,
+    subgrid_gaps: Option<Arc<SubgridGaps>>,
     justify_items: AlignValue,
     align_items: AlignValue,
     justify_items_safe: bool,
@@ -864,9 +864,9 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
     item_space.pct_inline = Some(content_i);
     item_space.orthogonal = false;
     item_space.ignore_preferred_inline = false;
-    item_space.annotation_space = 0.0;
-    item_space.trim_start = false;
-    item_space.trim_end = false;
+    item_space.set_annotation_space(0.0);
+    item_space.set_trim_start(false);
+    item_space.set_trim_end(false);
     let (mut items, mut oof) = collect(
         ctx,
         id,
@@ -1582,7 +1582,7 @@ pub fn layout_grid(ctx: &mut LayoutCtx<'_>, id: BoxId, space: &ConstraintSpace) 
                     (child_gap - own_gap_r) * 0.5,
                 );
             }
-            (!cols.is_empty() || !rows.is_empty()).then(|| Rc::new(SubgridGaps { rows, cols }))
+            (!cols.is_empty() || !rows.is_empty()).then(|| Arc::new(SubgridGaps { rows, cols }))
         } else {
             None
         };
@@ -2095,9 +2095,9 @@ fn probe_orthogonal_item(
     let mut cs = space.clone();
     cs.writing_mode = s.writing_mode;
     cs.direction = s.direction;
-    cs.annotation_space = 0.0;
-    cs.trim_start = false;
-    cs.trim_end = false;
+    cs.set_annotation_space(0.0);
+    cs.set_trim_start(false);
+    cs.set_trim_end(false);
     cs.available = LogicalSize {
         inline,
         block: block_available,
@@ -2110,8 +2110,8 @@ fn probe_orthogonal_item(
     cs.used_block = None;
     cs.definite_block = false;
     cs.is_new_bfc = true;
-    cs.subgrid_cols = None;
-    cs.subgrid_rows = None;
+    cs.set_subgrid_cols(None);
+    cs.set_subgrid_rows(None);
     cs.orthogonal = false;
     let probed = ctx.probe(id, &cs);
     (
@@ -2131,9 +2131,9 @@ fn probe_orthogonal_block(
     let mut cs = space.clone();
     cs.writing_mode = s.writing_mode;
     cs.direction = s.direction;
-    cs.annotation_space = 0.0;
-    cs.trim_start = false;
-    cs.trim_end = false;
+    cs.set_annotation_space(0.0);
+    cs.set_trim_start(false);
+    cs.set_trim_end(false);
     cs.available = LogicalSize {
         inline,
         block: space.available.block.max(0.0),
@@ -2215,10 +2215,10 @@ fn child_subgrid_space(
         } else {
             vec![0.0; span]
         };
-        cs.subgrid_cols = Some(SubgridTracks {
+        cs.set_subgrid_cols(Some(SubgridTracks {
             track_sizes: sizes,
             gutter: col_gutter,
-        });
+        }));
     }
     Some(cs)
 }
@@ -2243,10 +2243,10 @@ fn row_subgrid_space(
         vec![0.0; span]
     };
     let mut cs = space.clone();
-    cs.subgrid_rows = Some(SubgridTracks {
+    cs.set_subgrid_rows(Some(SubgridTracks {
         track_sizes: sizes,
         gutter,
-    });
+    }));
     Some(cs)
 }
 
@@ -2279,9 +2279,9 @@ fn contribution(
         measure_space.pct_inline = None;
         measure_space.orthogonal = false;
         measure_space.ignore_preferred_inline = false;
-        measure_space.annotation_space = 0.0;
-        measure_space.trim_start = false;
-        measure_space.trim_end = false;
+        measure_space.set_annotation_space(0.0);
+        measure_space.set_trim_start(false);
+        measure_space.set_trim_end(false);
         let meta = crate::fc::replaced_oof::metadata_in(ctx, id, &measure_space);
         let size = crate::fc::replaced_oof::natural_size_in(s, &meta, &measure_space);
         let logical_size = PhysicalSize {
@@ -2394,9 +2394,9 @@ fn contribution(
     if block_basis.is_some() {
         measure_space.pct_block = block_basis;
     }
-    measure_space.annotation_space = 0.0;
-    measure_space.trim_start = false;
-    measure_space.trim_end = false;
+    measure_space.set_annotation_space(0.0);
+    measure_space.set_trim_start(false);
+    measure_space.set_trim_end(false);
     let stretched = block_basis.filter(|_| {
         s.writing_mode.is_vertical() == mode.is_vertical()
             && auto_or_stretch(axis_value(s, mode, Axis::Rows))
@@ -4582,9 +4582,9 @@ fn trial_space(
     let mut cs = space.clone();
     cs.writing_mode = style.writing_mode;
     cs.direction = style.direction;
-    cs.annotation_space = 0.0;
-    cs.trim_start = false;
-    cs.trim_end = false;
+    cs.set_annotation_space(0.0);
+    cs.set_trim_start(false);
+    cs.set_trim_end(false);
     cs.available = LogicalSize {
         inline: wi,
         block: 0.0,
@@ -4594,13 +4594,13 @@ fn trial_space(
     cs.used_inline = Some(wi);
     leave_height_open(&mut cs);
     cs.is_new_bfc = true;
-    cs.fragmentainer_offset = 0.0;
+    cs.set_fragmentainer_offset(0.0);
     cs.bfc_inline_offset = 0.0;
     cs.orthogonal = false;
-    cs.subgrid_cols = sub_c;
+    cs.set_subgrid_cols(sub_c);
     cs.ignore_preferred_inline = false;
-    cs.subgrid_rows = None;
-    cs.subgrid_gaps = None;
+    cs.set_subgrid_rows(None);
+    cs.set_subgrid_gaps(None);
     cs
 }
 
@@ -5431,8 +5431,8 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
     let mut cs = parent.clone();
     cs.writing_mode = s.writing_mode;
     cs.direction = s.direction;
-    cs.trim_start = false;
-    cs.trim_end = false;
+    cs.set_trim_start(false);
+    cs.set_trim_end(false);
     if orthogonal {
         cs.available = LogicalSize {
             inline: hb,
@@ -5463,11 +5463,11 @@ fn layout_item(ctx: &mut LayoutCtx<'_>, input: ItemLayoutInput<'_>) -> Option<La
         cs.ignore_preferred_inline = false;
     }
     cs.is_new_bfc = true;
-    cs.fragmentainer_offset = 0.0;
+    cs.set_fragmentainer_offset(0.0);
     cs.bfc_inline_offset = 0.0;
-    cs.subgrid_cols = sub_c;
-    cs.subgrid_rows = sub_r;
-    cs.subgrid_gaps = subgrid_gaps;
+    cs.set_subgrid_cols(sub_c);
+    cs.set_subgrid_rows(sub_r);
+    cs.set_subgrid_gaps(subgrid_gaps);
     cs.abs_block_y = parent.abs_block_y + y;
     let lines = ParentLines {
         style: parent_style,
@@ -7365,10 +7365,10 @@ mod tests {
         let (f, r) = layout(&t, parent, &space(800.0, 600.0));
         let p = info(&f, r).clone();
         let mut cs = space(500.0, 300.0);
-        cs.subgrid_cols = Some(SubgridTracks {
+        cs.set_subgrid_cols(Some(SubgridTracks {
             track_sizes: p.col_sizes.clone(),
             gutter: p.col_gutter,
-        });
+        }));
         let sub = grid(
             &mut t,
             BoxStyle {

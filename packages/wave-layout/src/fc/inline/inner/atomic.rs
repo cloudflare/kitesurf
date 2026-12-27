@@ -56,8 +56,8 @@ pub(crate) fn live_atomic(
         block: if auto { 0.0 } else { height },
     };
     inner.definite_block = !auto;
-    inner.replaced_block = None;
-    inner.annotation_space = 0.0;
+    inner.set_replaced_block(None);
+    inner.set_annotation_space(0.0);
     let fragment = ctx.layout_child(id, &inner, &mut ExclusionSpace::new());
     let laid = ctx.fragments.get(fragment)?;
     let laid_block = laid.border_rect.height;

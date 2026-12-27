@@ -125,8 +125,8 @@ fn column_gaps(
     let id = ctx.fragments.get(atom.fragment?)?.box_id;
     let mark = ruby_mark(s, atom.bidi_offset)?;
     let mut space = Box::new(space.clone());
-    space.ruby_keeps_space = mark.keeps_space;
-    space.ruby_ends_line = mark.ends_line || is_trimmed;
+    space.set_ruby_keeps_space(mark.keeps_space);
+    space.set_ruby_ends_line(mark.ends_line || is_trimmed);
     crate::fc::ruby::justified_gaps(ctx, id, &space)
 }
 
@@ -147,9 +147,9 @@ fn lay_out_again(
     let mode = space.writing_mode;
     let mut column = ruby_column_space(ctx, s, id, atom.bidi_offset, start, space)?;
     column.direction = ctx.boxes.style(id)?.direction;
-    column.ruby_ends_line |= is_trimmed;
-    column.ruby_extra = extra;
-    column.ruby_grows = ends;
+    column.set_ruby_ends_line(column.ruby_ends_line || is_trimmed);
+    column.set_ruby_extra(extra);
+    column.set_ruby_grows(ends);
     let width = ctx.measure_intrinsic(id, &column).max_content + extra;
     column.available = LogicalSize {
         inline: width,
@@ -161,9 +161,9 @@ fn lay_out_again(
     column.fixed_block = None;
     column.used_block = None;
     column.definite_block = false;
-    column.annotation_space = 0.0;
-    column.trim_start = false;
-    column.trim_end = false;
+    column.set_annotation_space(0.0);
+    column.set_trim_start(false);
+    column.set_trim_end(false);
     let fragment = ctx.layout_child(id, &column, &mut ExclusionSpace::new());
     // A lookup of a box in the base would still find it where it was first.
     ctx.fragments.drop_subtree(before);

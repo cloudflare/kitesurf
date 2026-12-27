@@ -96,8 +96,8 @@ fn measure_space(
     child.available.inline = available_inline;
     child.orthogonal = false;
     child.ignore_preferred_inline = false;
-    child.trim_start = false;
-    child.trim_end = false;
+    child.set_trim_start(false);
+    child.set_trim_end(false);
     child
 }
 
@@ -135,8 +135,8 @@ pub fn measure_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) -
         child_space.pct_inline = None;
         child_space.orthogonal = false;
         child_space.ignore_preferred_inline = false;
-        child_space.trim_start = false;
-        child_space.trim_end = false;
+        child_space.set_trim_start(false);
+        child_space.set_trim_end(false);
         let stretched = if is_row {
             let cross_pb = block_sides.map(|side| pad[side] + border[side]).iter().sum();
             let cross_margin = block_sides.map(|side| resolve_len(s.margin[side], Some(basis)));
@@ -445,7 +445,8 @@ pub fn layout_flex(ctx: &mut Ctx<'_>, box_id: BoxId, space: &ConstraintSpace) ->
         let mut block = ratio.as_ref()?.block_of(content_inline);
         let shows_overflow = matches!(if vertical { style.overflow_x } else { style.overflow_y }, OverflowMode::Visible | OverflowMode::Clip);
         if shows_overflow && min_block_style.is_auto_sizing() {
-            let space = ConstraintSpace { content_sized: Some(box_id), used_inline: Some(content_inline), ..space.clone() };
+            let mut space = ConstraintSpace { used_inline: Some(content_inline), ..space.clone() };
+            space.set_content_sized(Some(box_id));
             block = block.max(ctx.probe(box_id, &space).block_size(mode) - pb_block);
         }
         Some(block.min(max_block_content).max(min_block_content))
@@ -1206,7 +1207,7 @@ pub(crate) mod helpers {
         if tried.own.is_none() {
             let mut cs = item_child_space(ctx, cfg, child, cross_pre, 0.0, false);
             cs.abs_block_y = abs_block_y;
-            if has_own_height { cs.content_sized = Some(child); }
+            if has_own_height { cs.set_content_sized(Some(child)); }
             *tried = try_item(ctx, child, &cs, may_stay && !has_own_height);
         }
         (tried.own.unwrap_or(0.0) - main_pb).max(0.0)
@@ -1306,7 +1307,7 @@ pub(crate) mod helpers {
         // A flex basis in percent has nothing to refer to there either.
         let has_basis = item.main_definite && ctx.boxes.style(item.box_id).is_some_and(|style| !style.flex_basis().has_percentage());
         let is_grown = known && !cfg.is_row && (cfg.content_block.is_none() || cfg.is_grown) && !has_basis;
-        space.grown_box = is_grown.then_some(item.box_id);
+        space.set_grown_box(is_grown.then_some(item.box_id));
         space
     }
 
@@ -1624,12 +1625,21 @@ pub(crate) mod helpers {
     pub(crate) fn child_space(cfg: &Cfg<'_>, inline: f32, block: f32, block_known: bool) -> ConstraintSpace {
         let (mode, dir) = (cfg.style.writing_mode, cfg.style.direction);
         let (inline, block) = (inline.max(0.0), block.max(0.0));
-        ConstraintSpace {
+        let mut cs = ConstraintSpace {
             writing_mode: mode, direction: dir, available: LogicalSize { inline, block }, pct_inline: Some(cfg.content_inline.max(0.0)),
             pct_block: block_known.then_some(block), fixed_inline: Some(inline), fixed_block: block_known.then_some(block),
             used_inline: Some(inline), used_block: block_known.then_some(block),
-            is_new_bfc: true, definite_block: false, stretch_collapses: (false, false), quirk_pct_block: false, orthogonal: false, ignore_preferred_inline: false, annotation_space: 0.0, trim_start: false, trim_end: false, subgrid_cols: None, subgrid_rows: None, subgrid_gaps: None, ..cfg.space.clone()
-        }
+            is_new_bfc: true, definite_block: false, stretch_collapses: (false, false),
+            quirk_pct_block: false, orthogonal: false, ignore_preferred_inline: false,
+            ..cfg.space.clone()
+        };
+        cs.set_annotation_space(0.0);
+        cs.set_trim_start(false);
+        cs.set_trim_end(false);
+        cs.set_subgrid_cols(None);
+        cs.set_subgrid_rows(None);
+        cs.set_subgrid_gaps(None);
+        cs
     }
     pub(crate) fn item_child_space(ctx: &Ctx<'_>, cfg: &Cfg<'_>, box_id: BoxId, inline: f32, block: f32, block_known: bool) -> ConstraintSpace {
         let mut cs = child_space(cfg, inline, block, block_known);
@@ -1658,8 +1668,8 @@ pub(crate) mod helpers {
         cs.is_new_bfc = true;
         cs.orthogonal = false;
         cs.ignore_preferred_inline = false;
-        cs.trim_start = false;
-        cs.trim_end = false;
+        cs.set_trim_start(false);
+        cs.set_trim_end(false);
         ctx.probe(child, &cs).size
     }
     pub(super) fn probe_border_height(ctx: &mut Ctx<'_>, child: BoxId, cs: &ConstraintSpace) -> f32 {

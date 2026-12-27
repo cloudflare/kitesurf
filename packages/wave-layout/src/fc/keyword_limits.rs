@@ -206,15 +206,15 @@ impl LayoutCtx<'_> {
         style: &BoxStyle,
         space: &ConstraintSpace,
     ) -> f32 {
-        let space = ConstraintSpace {
-            content_sized: Some(id),
+        let mut space = ConstraintSpace {
             used_block: None,
             fixed_block: None,
             definite_block: false,
-            grown_box: None,
-            fragmentainer_block_size: None,
             ..space.clone()
         };
+        space.set_content_sized(Some(id));
+        space.set_grown_box(None);
+        space.set_fragmentainer_block_size(None);
         self.probe(id, &space).block_size(style.writing_mode)
     }
 

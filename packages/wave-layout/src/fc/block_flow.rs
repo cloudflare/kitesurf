@@ -114,12 +114,13 @@ impl BlockFlow {
     /// The space of the last layout. Text far from the screen gets no lines, and only the caller
     /// knows where the block is by now.
     pub(crate) fn space_at(&self, abs_block_y: f32) -> ConstraintSpace {
-        ConstraintSpace {
-            fragmentainer_offset: self.offset,
+        let mut space = ConstraintSpace {
             top_strut: self.top_strut,
             abs_block_y,
             ..ConstraintSpace::clone(&self.space)
-        }
+        };
+        space.set_fragmentainer_offset(self.offset);
+        space
     }
 }
 
