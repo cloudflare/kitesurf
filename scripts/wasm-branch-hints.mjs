@@ -17,8 +17,7 @@ const BLOCK_KIND = new Map([
   [0x1f, "try_table"],
 ]);
 const NON_COLD_CALL_PATTERNS = [
-  "vm::loop_ops::run$",
-  "vm::cold_ops::helpers::exec_ext$",
+  "vm::ext::exec$",
   "vm::iter::builtin::fast::step_array_iter$",
   "vm::iter::resume::object::step_object_iter$",
   "vm::ic_cold::elements::get_elem_by_name$",
@@ -38,7 +37,6 @@ const NON_COLD_CALL_PATTERNS = [
   "vm::call::call_map_slot$",
   "vm::call::spread::push_apply_arguments_fast(?:_slot)?$",
   "vm::call_cold::return_value$",
-  "vm::instance_of::instance_of_function$",
 ];
 const NON_COLD_CALL_RULES = NON_COLD_CALL_PATTERNS.map((pattern) => ({
   pattern,

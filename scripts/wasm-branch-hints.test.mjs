@@ -264,8 +264,8 @@ test("non-cold dispatch calls are not deferred", () => {
       runBody,
     ],
     names: [
-      [1, "wind[deadbeef]::vm::cold_ops::helpers::exec_ext"],
-      [2, "wind[deadbeef]::vm::loop_ops::run"],
+      [1, "wind[deadbeef]::vm::ext::exec"],
+      [2, "wind[deadbeef]::vm::ext::exec"],
       [3, "wind[deadbeef]::vm::fast_ops::append_array_element"],
       [4, "wind[deadbeef]::vm::packed::set_elem_slow"],
       [5, "wind[deadbeef]::vm::dispatch_cold::typed_set_view"],
@@ -301,8 +301,7 @@ test("non-cold dispatch calls are not deferred", () => {
 });
 
 const STRICT_CALLEES = [
-  ["loopRun", "wind[deadbeef]::vm::loop_ops::run"],
-  ["execExt", "wind[deadbeef]::vm::cold_ops::helpers::exec_ext"],
+  ["extExec", "wind[deadbeef]::vm::ext::exec"],
   ["stepArrayIter", "wind[deadbeef]::vm::iter::builtin::fast::step_array_iter"],
   ["stepObjectIter", "wind[deadbeef]::vm::iter::resume::object::step_object_iter"],
   ["getElemByName", "wind[deadbeef]::vm::ic_cold::elements::get_elem_by_name"],
@@ -325,7 +324,6 @@ const STRICT_CALLEES = [
   ["callMap", "wind[deadbeef]::vm::call::call_map_slot"],
   ["pushApplyArgumentsFast", "wind[deadbeef]::vm::call::spread::push_apply_arguments_fast"],
   ["returnValue", "wind[deadbeef]::vm::call_cold::return_value"],
-  ["instanceOfFunction", "wind[deadbeef]::vm::instance_of::instance_of_function"],
 ];
 
 function makeStrictModule(overrides = {}, { omitCallKey } = {}) {

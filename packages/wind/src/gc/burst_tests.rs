@@ -70,7 +70,7 @@ fn all_kinds_of_garbage_leave_no_room_behind() {
         let vm = &mut engine.realm_mut().vm;
         run(vm, "var list, weak = new WeakMap(); 0");
         let before = room(vm);
-        let burst = format!("list = []; for (let i = 0; i < 20000; i++) list.push({make}); 0");
+        let burst = format!("list = []; for (let i = 0; i < 30000; i++) list.push({make}); 0");
         // The second burst has to find its way around in a heap that was made smaller.
         for _ in 0..2 {
             run(vm, &burst);
