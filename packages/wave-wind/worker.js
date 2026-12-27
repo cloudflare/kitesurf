@@ -2760,8 +2760,7 @@ class RetainedPageScriptSession extends RpcTarget {
     this.awaitSeq = 0;
     this.settleWaiters = 0;
     this.timerClockAt = Date.now();
-    this.smoothFrameMs = 50;
-    this.frameSamples = [];
+    this.smoothFrameMs = 80;
     this.ticksSinceClockMove = 0;
     this.cdpDomActive = false;
     this.bufferedSameDocNavs = [];
@@ -5754,30 +5753,33 @@ class RetainedPageScriptSession extends RpcTarget {
       case "pumpTasks": {
         const hostNow =
           typeof a.nowMs === "number" && Number.isFinite(a.nowMs) ? a.nowMs : Date.now();
-        this.ticksSinceClockMove += 1;
-        const rawElapsed = Math.max(0, hostNow - this.timerClockAt);
-        if (rawElapsed > 0) {
-          this.timerClockAt = hostNow;
-          const ticks = Math.max(1, this.ticksSinceClockMove);
-          this.ticksSinceClockMove = 0;
-          if (rawElapsed <= 3000) {
-            const sample = Math.max(16, Math.min(120, rawElapsed / ticks));
-            this.frameSamples.push(sample);
-            if (this.frameSamples.length > 9) this.frameSamples.shift();
-            const sorted = this.frameSamples.slice().sort((x, y) => x - y);
-            const med = sorted[sorted.length >> 1];
-            const target = this.smoothFrameMs * 0.9 + med * 0.1;
-            const delta = Math.max(-1.5, Math.min(1.5, target - this.smoothFrameMs));
-            this.smoothFrameMs += delta;
-          }
-        }
-        const elapsed = Math.round(Math.max(16, Math.min(120, this.smoothFrameMs)));
+        const elapsed = Math.round(Math.max(16, Math.min(250, this.smoothFrameMs)));
         let fired = 0;
         const advanced = this.ksCall("__ks.pumpTimers", { advanceMs: elapsed }) || {};
         if (typeof advanced.fired === "number") fired += advanced.fired;
         const flushed = await this.flushHostEvents({ pumpAsync: false });
         if (typeof flushed.fired === "number") fired += flushed.fired;
-        if (fired > 0) this.seq += 1;
+        if (fired > 0) {
+          this.seq += 1;
+          this.ticksSinceClockMove += 1;
+          // Measure real frame period over >=400 ms (>=3 rendered frames) so single-frame
+          // network/GC jitter never spikes animation speed and HUD FPS stays honest.
+          const rawElapsed = Math.max(0, hostNow - this.timerClockAt);
+          if (rawElapsed > 4000) {
+            this.timerClockAt = hostNow;
+            this.ticksSinceClockMove = 0;
+          } else if (rawElapsed >= 400 && this.ticksSinceClockMove >= 3) {
+            const sample = Math.max(16, Math.min(250, rawElapsed / this.ticksSinceClockMove));
+            const target = this.smoothFrameMs * 0.65 + sample * 0.35;
+            const step = Math.max(-5, Math.min(5, target - this.smoothFrameMs));
+            this.smoothFrameMs += step;
+            this.timerClockAt = hostNow;
+            this.ticksSinceClockMove = 0;
+          }
+        } else if (hostNow - this.timerClockAt > 4000) {
+          this.timerClockAt = hostNow;
+          this.ticksSinceClockMove = 0;
+        }
         const nextTimerMs =
           typeof advanced.nextTimerMs === "number" ? advanced.nextTimerMs : undefined;
         return {
