@@ -978,26 +978,68 @@ impl<'a> CoarseLodSampler<'a> {
     }
 }
 
+/// Expands each listed `fn` into a delegation of that method to `self.inner`.
+macro_rules! delegate_sampler_method {
+    ($($(#[$attr:meta])* fn $name:ident($($arg:ident : $ty:ty),*) $(-> $ret:ty)?;)*) => {
+        $(
+            $(#[$attr])*
+            fn $name(&self $(, $arg: $ty)*) $(-> $ret)? {
+                self.inner.$name($($arg),*)
+            }
+        )*
+    };
+}
+
+/// Forwards every [`TextureSampler`] method the LOD wrappers leave unchanged.
+macro_rules! delegate_texture_sampler_methods {
+    () => {
+        delegate_sampler_method! {
+            fn any_mip_or_dual_filter() -> bool;
+            fn has_vrs_incompatible_sampler() -> bool;
+            fn fast_2d_unit(sampler: u8) -> Option<Fast2DUnit<'_>>;
+            fn fast_shadow_unit(sampler: u8) -> Option<crate::shader::ir::FastShadowUnit<'_>>;
+            fn is_missing_2d(sampler: u8) -> bool;
+            fn sample_2d_lod_16(sampler: u8, u: &Lane16, v: &Lane16, lod: &Lane16,
+                active: &Lane16, out: &mut [Lane16; 4]);
+            fn sample_2d(sampler: u8, u: Lane4, v: Lane4) -> [Lane4; 4];
+            fn sample_2d_lod(sampler: u8, u: Lane4, v: Lane4, lod: Lane4) -> [Lane4; 4];
+            fn sample_cube(sampler: u8, x: Lane4, y: Lane4, z: Lane4) -> [Lane4; 4];
+            fn texel_fetch_2d(sampler: u8, x: Lane4, y: Lane4, lod: Lane4) -> [Lane4; 4];
+            fn texel_fetch_2d_16(sampler: u8, x: &Lane16, y: &Lane16, lod: &Lane16,
+                active: &Lane16, out: &mut [Lane16; 4]);
+            fn texture_size_2d(sampler: u8, lod: i32) -> (f32, f32);
+            #[allow(clippy::too_many_arguments)]
+            fn sample_cube_lod_16(slot: usize, x: &Lane16, y: &Lane16, z: &Lane16,
+                lod: &Lane16, active: &Lane16, out: &mut [Lane16; 4]);
+            fn sample_2d_shadow_16(slot: usize, u: &Lane16, v: &Lane16, ref_z: &Lane16,
+                active: &Lane16) -> Lane16;
+            fn sample_cube_shadow_16(slot: usize, x: &Lane16, y: &Lane16, z: &Lane16,
+                ref_z: &Lane16, active: &Lane16) -> Lane16;
+            fn sample_2d_array_shadow_16(slot: usize, u: &Lane16, v: &Lane16, layer: &Lane16,
+                ref_z: &Lane16, active: &Lane16) -> Lane16;
+            fn sample_2d_array_16(slot: usize, u: &Lane16, v: &Lane16, layer: &Lane16,
+                active: &Lane16, out: &mut [Lane16; 4]);
+            #[allow(clippy::too_many_arguments)]
+            fn sample_2d_array_lod_16(slot: usize, u: &Lane16, v: &Lane16, layer: &Lane16,
+                lod: &Lane16, active: &Lane16, out: &mut [Lane16; 4]);
+            fn sample_3d_16(slot: usize, u: &Lane16, v: &Lane16, w: &Lane16,
+                active: &Lane16, out: &mut [Lane16; 4]);
+            #[allow(clippy::too_many_arguments)]
+            fn sample_3d_lod_16(slot: usize, u: &Lane16, v: &Lane16, w: &Lane16,
+                lod: &Lane16, active: &Lane16, out: &mut [Lane16; 4]);
+            #[allow(clippy::too_many_arguments)]
+            fn texel_fetch_2d_array_16(slot: usize, x: &Lane16, y: &Lane16,
+                layer: &Lane16, lod: &Lane16, active: &Lane16, out: &mut [Lane16; 4]);
+            #[allow(clippy::too_many_arguments)]
+            fn texel_fetch_3d_16(slot: usize, x: &Lane16, y: &Lane16, z: &Lane16,
+                lod: &Lane16, active: &Lane16, out: &mut [Lane16; 4]);
+            fn texture_size_3d(slot: usize, lod: i32) -> (u32, u32, u32);
+        }
+    };
+}
+
 impl TextureSampler for CoarseLodSampler<'_> {
-    fn any_mip_or_dual_filter(&self) -> bool {
-        self.inner.any_mip_or_dual_filter()
-    }
-
-    fn has_vrs_incompatible_sampler(&self) -> bool {
-        self.inner.has_vrs_incompatible_sampler()
-    }
-
-    fn fast_2d_unit(&self, sampler: u8) -> Option<Fast2DUnit<'_>> {
-        self.inner.fast_2d_unit(sampler)
-    }
-
-    fn fast_shadow_unit(&self, sampler: u8) -> Option<crate::shader::ir::FastShadowUnit<'_>> {
-        self.inner.fast_shadow_unit(sampler)
-    }
-
-    fn is_missing_2d(&self, sampler: u8) -> bool {
-        self.inner.is_missing_2d(sampler)
-    }
+    delegate_texture_sampler_methods!();
 
     fn sample_2d_16(
         &self,
@@ -1011,18 +1053,6 @@ impl TextureSampler for CoarseLodSampler<'_> {
             .sample_2d_16_biased(sampler, u, v, active, out, SUPER_QUAD_LOD_BIAS);
     }
 
-    fn sample_2d_lod_16(
-        &self,
-        sampler: u8,
-        u: &Lane16,
-        v: &Lane16,
-        lod: &Lane16,
-        active: &Lane16,
-        out: &mut [Lane16; 4],
-    ) {
-        self.inner.sample_2d_lod_16(sampler, u, v, lod, active, out);
-    }
-
     fn sample_cube_16(
         &self,
         sampler: u8,
@@ -1034,179 +1064,6 @@ impl TextureSampler for CoarseLodSampler<'_> {
     ) {
         self.inner
             .sample_cube_16_biased(sampler, x, y, z, active, out, SUPER_QUAD_LOD_BIAS);
-    }
-
-    fn sample_2d(&self, sampler: u8, u: Lane4, v: Lane4) -> [Lane4; 4] {
-        self.inner.sample_2d(sampler, u, v)
-    }
-
-    fn sample_2d_lod(&self, sampler: u8, u: Lane4, v: Lane4, lod: Lane4) -> [Lane4; 4] {
-        self.inner.sample_2d_lod(sampler, u, v, lod)
-    }
-
-    fn sample_cube(&self, sampler: u8, x: Lane4, y: Lane4, z: Lane4) -> [Lane4; 4] {
-        self.inner.sample_cube(sampler, x, y, z)
-    }
-
-    fn texel_fetch_2d(&self, sampler: u8, x: Lane4, y: Lane4, lod: Lane4) -> [Lane4; 4] {
-        self.inner.texel_fetch_2d(sampler, x, y, lod)
-    }
-
-    fn texel_fetch_2d_16(
-        &self,
-        sampler: u8,
-        x: &Lane16,
-        y: &Lane16,
-        lod: &Lane16,
-        active: &Lane16,
-        out: &mut [Lane16; 4],
-    ) {
-        self.inner
-            .texel_fetch_2d_16(sampler, x, y, lod, active, out);
-    }
-
-    fn texture_size_2d(&self, sampler: u8, lod: i32) -> (f32, f32) {
-        self.inner.texture_size_2d(sampler, lod)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn sample_cube_lod_16(
-        &self,
-        slot: usize,
-        x: &Lane16,
-        y: &Lane16,
-        z: &Lane16,
-        lod: &Lane16,
-        active: &Lane16,
-        out: &mut [Lane16; 4],
-    ) {
-        self.inner
-            .sample_cube_lod_16(slot, x, y, z, lod, active, out);
-    }
-
-    fn sample_2d_shadow_16(
-        &self,
-        slot: usize,
-        u: &Lane16,
-        v: &Lane16,
-        ref_z: &Lane16,
-        active: &Lane16,
-    ) -> Lane16 {
-        self.inner.sample_2d_shadow_16(slot, u, v, ref_z, active)
-    }
-
-    fn sample_cube_shadow_16(
-        &self,
-        slot: usize,
-        x: &Lane16,
-        y: &Lane16,
-        z: &Lane16,
-        ref_z: &Lane16,
-        active: &Lane16,
-    ) -> Lane16 {
-        self.inner
-            .sample_cube_shadow_16(slot, x, y, z, ref_z, active)
-    }
-
-    fn sample_2d_array_shadow_16(
-        &self,
-        slot: usize,
-        u: &Lane16,
-        v: &Lane16,
-        layer: &Lane16,
-        ref_z: &Lane16,
-        active: &Lane16,
-    ) -> Lane16 {
-        self.inner
-            .sample_2d_array_shadow_16(slot, u, v, layer, ref_z, active)
-    }
-
-    fn sample_2d_array_16(
-        &self,
-        slot: usize,
-        u: &Lane16,
-        v: &Lane16,
-        layer: &Lane16,
-        active: &Lane16,
-        out: &mut [Lane16; 4],
-    ) {
-        self.inner
-            .sample_2d_array_16(slot, u, v, layer, active, out);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn sample_2d_array_lod_16(
-        &self,
-        slot: usize,
-        u: &Lane16,
-        v: &Lane16,
-        layer: &Lane16,
-        lod: &Lane16,
-        active: &Lane16,
-        out: &mut [Lane16; 4],
-    ) {
-        self.inner
-            .sample_2d_array_lod_16(slot, u, v, layer, lod, active, out);
-    }
-
-    fn sample_3d_16(
-        &self,
-        slot: usize,
-        u: &Lane16,
-        v: &Lane16,
-        w: &Lane16,
-        active: &Lane16,
-        out: &mut [Lane16; 4],
-    ) {
-        self.inner.sample_3d_16(slot, u, v, w, active, out);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn sample_3d_lod_16(
-        &self,
-        slot: usize,
-        u: &Lane16,
-        v: &Lane16,
-        w: &Lane16,
-        lod: &Lane16,
-        active: &Lane16,
-        out: &mut [Lane16; 4],
-    ) {
-        self.inner.sample_3d_lod_16(slot, u, v, w, lod, active, out);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn texel_fetch_2d_array_16(
-        &self,
-        slot: usize,
-        x: &Lane16,
-        y: &Lane16,
-        layer: &Lane16,
-        lod: &Lane16,
-        active: &Lane16,
-        out: &mut [Lane16; 4],
-    ) {
-        self.inner
-            .texel_fetch_2d_array_16(slot, x, y, layer, lod, active, out);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn texel_fetch_3d_16(
-        &self,
-        slot: usize,
-        x: &Lane16,
-        y: &Lane16,
-        z: &Lane16,
-        lod: &Lane16,
-        active: &Lane16,
-        out: &mut [Lane16; 4],
-    ) {
-        self.inner
-            .texel_fetch_3d_16(slot, x, y, z, lod, active, out);
-    }
-
-    fn texture_size_3d(&self, slot: usize, lod: i32) -> (u32, u32, u32) {
-        self.inner.texture_size_3d(slot, lod)
     }
 }
 
@@ -1239,27 +1096,8 @@ impl<'a> Grad2DLodSampler<'a> {
 }
 
 impl TextureSampler for Grad2DLodSampler<'_> {
-    fn any_mip_or_dual_filter(&self) -> bool {
-        self.inner.any_mip_or_dual_filter()
-    }
+    delegate_texture_sampler_methods!();
 
-    fn has_vrs_incompatible_sampler(&self) -> bool {
-        self.inner.has_vrs_incompatible_sampler()
-    }
-
-    fn fast_2d_unit(&self, sampler: u8) -> Option<Fast2DUnit<'_>> {
-        self.inner.fast_2d_unit(sampler)
-    }
-
-    fn fast_shadow_unit(&self, sampler: u8) -> Option<crate::shader::ir::FastShadowUnit<'_>> {
-        self.inner.fast_shadow_unit(sampler)
-    }
-
-    fn is_missing_2d(&self, sampler: u8) -> bool {
-        self.inner.is_missing_2d(sampler)
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn sample_2d_16(
         &self,
         sampler: u8,
@@ -1273,18 +1111,6 @@ impl TextureSampler for Grad2DLodSampler<'_> {
         );
     }
 
-    fn sample_2d_lod_16(
-        &self,
-        sampler: u8,
-        u: &Lane16,
-        v: &Lane16,
-        lod: &Lane16,
-        active: &Lane16,
-        out: &mut [Lane16; 4],
-    ) {
-        self.inner.sample_2d_lod_16(sampler, u, v, lod, active, out);
-    }
-
     fn sample_cube_16(
         &self,
         sampler: u8,
@@ -1295,178 +1121,5 @@ impl TextureSampler for Grad2DLodSampler<'_> {
         out: &mut [Lane16; 4],
     ) {
         self.inner.sample_cube_16(sampler, x, y, z, active, out);
-    }
-
-    fn sample_2d(&self, sampler: u8, u: Lane4, v: Lane4) -> [Lane4; 4] {
-        self.inner.sample_2d(sampler, u, v)
-    }
-
-    fn sample_2d_lod(&self, sampler: u8, u: Lane4, v: Lane4, lod: Lane4) -> [Lane4; 4] {
-        self.inner.sample_2d_lod(sampler, u, v, lod)
-    }
-
-    fn sample_cube(&self, sampler: u8, x: Lane4, y: Lane4, z: Lane4) -> [Lane4; 4] {
-        self.inner.sample_cube(sampler, x, y, z)
-    }
-
-    fn texel_fetch_2d(&self, sampler: u8, x: Lane4, y: Lane4, lod: Lane4) -> [Lane4; 4] {
-        self.inner.texel_fetch_2d(sampler, x, y, lod)
-    }
-
-    fn texel_fetch_2d_16(
-        &self,
-        sampler: u8,
-        x: &Lane16,
-        y: &Lane16,
-        lod: &Lane16,
-        active: &Lane16,
-        out: &mut [Lane16; 4],
-    ) {
-        self.inner
-            .texel_fetch_2d_16(sampler, x, y, lod, active, out);
-    }
-
-    fn texture_size_2d(&self, sampler: u8, lod: i32) -> (f32, f32) {
-        self.inner.texture_size_2d(sampler, lod)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn sample_cube_lod_16(
-        &self,
-        slot: usize,
-        x: &Lane16,
-        y: &Lane16,
-        z: &Lane16,
-        lod: &Lane16,
-        active: &Lane16,
-        out: &mut [Lane16; 4],
-    ) {
-        self.inner
-            .sample_cube_lod_16(slot, x, y, z, lod, active, out);
-    }
-
-    fn sample_2d_shadow_16(
-        &self,
-        slot: usize,
-        u: &Lane16,
-        v: &Lane16,
-        ref_z: &Lane16,
-        active: &Lane16,
-    ) -> Lane16 {
-        self.inner.sample_2d_shadow_16(slot, u, v, ref_z, active)
-    }
-
-    fn sample_cube_shadow_16(
-        &self,
-        slot: usize,
-        x: &Lane16,
-        y: &Lane16,
-        z: &Lane16,
-        ref_z: &Lane16,
-        active: &Lane16,
-    ) -> Lane16 {
-        self.inner
-            .sample_cube_shadow_16(slot, x, y, z, ref_z, active)
-    }
-
-    fn sample_2d_array_shadow_16(
-        &self,
-        slot: usize,
-        u: &Lane16,
-        v: &Lane16,
-        layer: &Lane16,
-        ref_z: &Lane16,
-        active: &Lane16,
-    ) -> Lane16 {
-        self.inner
-            .sample_2d_array_shadow_16(slot, u, v, layer, ref_z, active)
-    }
-
-    fn sample_2d_array_16(
-        &self,
-        slot: usize,
-        u: &Lane16,
-        v: &Lane16,
-        layer: &Lane16,
-        active: &Lane16,
-        out: &mut [Lane16; 4],
-    ) {
-        self.inner
-            .sample_2d_array_16(slot, u, v, layer, active, out);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn sample_2d_array_lod_16(
-        &self,
-        slot: usize,
-        u: &Lane16,
-        v: &Lane16,
-        layer: &Lane16,
-        lod: &Lane16,
-        active: &Lane16,
-        out: &mut [Lane16; 4],
-    ) {
-        self.inner
-            .sample_2d_array_lod_16(slot, u, v, layer, lod, active, out);
-    }
-
-    fn sample_3d_16(
-        &self,
-        slot: usize,
-        u: &Lane16,
-        v: &Lane16,
-        w: &Lane16,
-        active: &Lane16,
-        out: &mut [Lane16; 4],
-    ) {
-        self.inner.sample_3d_16(slot, u, v, w, active, out);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn sample_3d_lod_16(
-        &self,
-        slot: usize,
-        u: &Lane16,
-        v: &Lane16,
-        w: &Lane16,
-        lod: &Lane16,
-        active: &Lane16,
-        out: &mut [Lane16; 4],
-    ) {
-        self.inner.sample_3d_lod_16(slot, u, v, w, lod, active, out);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn texel_fetch_2d_array_16(
-        &self,
-        slot: usize,
-        x: &Lane16,
-        y: &Lane16,
-        layer: &Lane16,
-        lod: &Lane16,
-        active: &Lane16,
-        out: &mut [Lane16; 4],
-    ) {
-        self.inner
-            .texel_fetch_2d_array_16(slot, x, y, layer, lod, active, out);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn texel_fetch_3d_16(
-        &self,
-        slot: usize,
-        x: &Lane16,
-        y: &Lane16,
-        z: &Lane16,
-        lod: &Lane16,
-        active: &Lane16,
-        out: &mut [Lane16; 4],
-    ) {
-        self.inner
-            .texel_fetch_3d_16(slot, x, y, z, lod, active, out);
-    }
-
-    fn texture_size_3d(&self, slot: usize, lod: i32) -> (u32, u32, u32) {
-        self.inner.texture_size_3d(slot, lod)
     }
 }
