@@ -21,7 +21,7 @@ pub(crate) enum Folded {
     Bool(bool),
     Null,
     Undefined,
-    Str(SmallVec<[u16; 32]>),
+    Str(SmallVec<[u16; 16]>),
 }
 
 #[optimize(size)]

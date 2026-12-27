@@ -20,7 +20,7 @@ use crate::error::Span;
 
 /// The test and value of each `a ? b :` in a row. Nearly all have only one, and a vector would
 /// allocate for it.
-type ConditionalArms = smallvec::SmallVec<[(ExprId, ExprId); 8]>;
+type ConditionalArms = smallvec::SmallVec<[(ExprId, ExprId); 1]>;
 
 #[derive(Clone, Copy)]
 enum PrefixOp {
@@ -63,7 +63,7 @@ impl Parser<'_> {
             return Ok(first);
         }
         let start = self.arena.expr(first).span.start;
-        let mut items: smallvec::SmallVec<[ExprId; 8]> = smallvec::SmallVec::new();
+        let mut items: smallvec::SmallVec<[ExprId; 4]> = smallvec::SmallVec::new();
         items.push(first);
         while self.eat_punct(Punct::Comma)? {
             let next = self.parse_assignment_expression()?;
@@ -289,7 +289,7 @@ impl Parser<'_> {
         info: BinInfo,
         allow_in: bool,
     ) -> Result<ExprId, JsError> {
-        let mut operands: smallvec::SmallVec<[ExprId; 8]> = smallvec::SmallVec::new();
+        let mut operands: smallvec::SmallVec<[ExprId; 4]> = smallvec::SmallVec::new();
         operands.push(first);
         let mut links = 0u32;
         loop {

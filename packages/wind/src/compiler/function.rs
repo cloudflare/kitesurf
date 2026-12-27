@@ -501,7 +501,7 @@ impl<'a> Compiler<'a> {
             h.span,
         )?;
         drop(plans);
-        let mut func_decls: SmallVec<[(Atom, FnId); 8]> = SmallVec::new();
+        let mut func_decls: SmallVec<[(Atom, FnId); 4]> = SmallVec::new();
         if h.func_has_var {
             for &stmt in h.body_stmts {
                 if let StmtKind::FunctionDecl { func } = &arena.stmt(stmt).kind

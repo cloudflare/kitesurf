@@ -635,7 +635,7 @@ impl Parser<'_> {
             }
             tail = true;
             let refs_mark = self.lazy_refs_len();
-            let mut param: SmallVec<[BoundName; 8]> = SmallVec::new();
+            let mut param: SmallVec<[BoundName; 1]> = SmallVec::new();
             if self.at_punct(Punct::LParen) {
                 if !self.pp_bump(pp) {
                     return false;

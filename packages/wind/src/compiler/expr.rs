@@ -250,6 +250,17 @@ impl<'a> Compiler<'a> {
             && matches!(self.resolve_name(atom)?, Resolved::Global))
     }
 
+    /// Emits a folded constant out of line so `Option<Folded>` stays off
+    /// `compile_expr_to`'s recursive stack frame in both native and Wasm builds.
+    #[inline(never)]
+    fn try_emit_folded(&mut self, dst: u8, expr: ExprId, span: Span) -> Result<bool, JsError> {
+        if let Some(folded) = self.fold_expr(expr) {
+            self.emit_folded(dst, &folded, span)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     /// Compiles `expr` directly into register `dst`.
     pub(crate) fn compile_expr_to(&mut self, expr: ExprId, dst: u8) -> Result<(), JsError> {
         if expr.is_none() {
@@ -284,8 +295,8 @@ impl<'a> Compiler<'a> {
         match &node.kind {
             ExprKind::Paren { inner } => {
                 let inner = *inner;
-                if let Some(folded) = self.fold_expr(expr) {
-                    return self.emit_folded(dst, &folded, span);
+                if self.try_emit_folded(dst, expr, span)? {
+                    return Ok(());
                 }
                 self.compile_expr_to(inner, dst)
             }
@@ -310,8 +321,8 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Unary { op, arg } => {
                 let (op, arg) = (*op, *arg);
-                if let Some(folded) = self.fold_expr(expr) {
-                    return self.emit_folded(dst, &folded, span);
+                if self.try_emit_folded(dst, expr, span)? {
+                    return Ok(());
                 }
                 self.emit_unary(dst, op, arg, span)
             }
@@ -320,8 +331,8 @@ impl<'a> Compiler<'a> {
             }
             ExprKind::Binary { op, left, right } => {
                 let (op, left, right) = (*op, *left, *right);
-                if let Some(folded) = self.fold_expr(expr) {
-                    return self.emit_folded(dst, &folded, span);
+                if self.try_emit_folded(dst, expr, span)? {
+                    return Ok(());
                 }
                 if op == BinaryOp::Add && self.try_emit_add_chain(dst, expr, span)? {
                     return Ok(());
