@@ -470,6 +470,9 @@ pub fn link_raw_capturing(
     }
     program.vs_uniform_f32s = program.vs.reflection.uniform_f32_count;
     program.fs_uniform_f32s = program.fs.reflection.uniform_f32_count;
+    program.attributes.shrink_to_fit();
+    program.uniforms.shrink_to_fit();
+    program.varyings.shrink_to_fit();
     Ok(*program)
 }
 

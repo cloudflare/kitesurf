@@ -26,13 +26,12 @@ use super::sample_ops::{
 };
 use super::span_ops::exec_uniform_span;
 use super::vec_ops::{
-    exec_bitwise_fast, exec_cold_math_pair, exec_dot3_fast, exec_int_fast, exec_math_fast,
-    exec_mul_add_mul_add_fast, exec_sqrt_mul_mul_add_fast, exec_sub_mul_add_cold,
-    exec_transcendental_fast, exec_vec_bin_fast, exec_vec_bin_s_fast, exec_vec_bin_s_mul_add_fast,
-    exec_vec_bin_s_mul_mul_fast, exec_vec_bin_s_mul_sub_fast, exec_vec_clamp_s_cold,
-    exec_vec_fmadd_fast, exec_vec_fmadd_floor_fract_interleaved, exec_vec_fmadd_s_fast,
-    exec_vec_fmsub_s_cold, exec_vec_masked_fmadd_s_fast, exec_vec_op_fast, exec_vec_select_cold,
-    exec_vec_un_fast,
+    exec_bitwise_fast, exec_dot3_fast, exec_int_fast, exec_math_fast, exec_mul_add_mul_add_fast,
+    exec_sqrt_mul_mul_add_fast, exec_sub_mul_add_cold, exec_transcendental_fast, exec_vec_bin_fast,
+    exec_vec_bin_s_fast, exec_vec_bin_s_mul_add_fast, exec_vec_bin_s_mul_mul_fast,
+    exec_vec_bin_s_mul_sub_fast, exec_vec_clamp_s_cold, exec_vec_fmadd_fast,
+    exec_vec_fmadd_floor_fract_interleaved, exec_vec_fmadd_s_fast, exec_vec_fmsub_s_cold,
+    exec_vec_masked_fmadd_s_fast, exec_vec_op_fast, exec_vec_select_cold, exec_vec_un_fast,
 };
 use super::super::util::{cmp_mask4_code, loop_cond_mask};
 use super::{FastOp, Tag};
@@ -1067,12 +1066,10 @@ pub(in crate::shader::vm) fn run(
                             &mut *regs.0,
                             ctx,
                             &mut *outs,
-                            fast_ops,
                             slow_ops,
                             &mut *masks,
                             all_active,
                             op,
-                            pc,
                         );
                     }
                 }
@@ -1094,22 +1091,23 @@ pub(in crate::shader::vm) fn run(
             | Tag::Not
             | Tag::Select
             | Tag::LoadBuiltin
-            | Tag::LoadInput => {
+            | Tag::LoadInput
+            | Tag::MulMax
+            | Tag::SubMax
+            | Tag::SubMin
+            | Tag::DivLt
+            | Tag::MaxMin => {
                 exec_cold_fast(
                     &mut *regs.0,
                     ctx,
                     &mut *outs,
-                    fast_ops,
                     slow_ops,
                     &mut *masks,
                     all_active,
                     op,
-                    pc,
                 );
             }
-            Tag::MulMax | Tag::SubMax | Tag::SubMin | Tag::DivLt | Tag::MaxMin => {
-                exec_cold_math_pair(&mut *regs.0, op);
-            }
+
             Tag::MulAddMulAdd => {
                 exec_mul_add_mul_add_fast(&mut *regs.0, op);
             }
@@ -1459,12 +1457,10 @@ pub(in crate::shader::vm) fn run(
                         &mut *regs.0,
                         ctx,
                         &mut *outs,
-                        fast_ops,
                         slow_ops,
                         &mut *masks,
                         all_active,
                         op,
-                        pc,
                     );
                 }
             }
@@ -1813,12 +1809,10 @@ pub(in crate::shader::vm) fn run(
                         &mut *regs.0,
                         ctx,
                         &mut *outs,
-                        fast_ops,
                         slow_ops,
                         &mut *masks,
                         all_active,
                         op,
-                        pc,
                     );
                 }
             }
@@ -2359,11 +2353,8 @@ mod loop_escape_tests {
 
 #[cfg(test)]
 mod dispatch_arm_tests {
-    use super::super::vec_ops::{
-        FLAG_MULADD_MUL_LEFT, MARK_ADD_CMP, MARK_ADD_STEP, MARK_CHAIN_MUL, MARK_DIV_CLAMP,
-        MARK_DIV_MIX_CHAIN, MARK_MAX_DIV, MARK_MULADD_CHAIN_MUL, MARK_MULADD_DIV, MARK_MULADD_SQRT,
-        MARK_MULADD_SQRT3, MARK_MUL_MULADD, MARK_NEG_MAX, MARK_STEP_MUL,
-    };
+    use super::super::vec_ops::MARK_DIV_MIX_CHAIN;
+
     use super::super::{compile, FastOp, Tag};
     use super::*;
     use crate::math::{Lane16, Lane4};
@@ -3419,96 +3410,6 @@ mod dispatch_arm_tests {
     }
 
     #[test]
-    fn sub_abs_max_fusion_matches_wide_and_negative_controls() {
-        let sub = |dst, a, b| Op::Sub { dst, a, b };
-        let abs = |dst, src| Op::Abs { dst, src };
-        let max = |dst, a, b| Op::Max { dst, a, b };
-        let cases = vec![
-            vec![sub(4, 0, 1), abs(5, 4), max(6, 5, 2)],
-            vec![sub(4, 0, 1), abs(5, 4), max(6, 2, 5)],
-            vec![sub(4, 0, 1), abs(4, 4), max(6, 4, 2)],
-            vec![sub(4, 0, 1), abs(5, 4), max(4, 5, 2)],
-            vec![sub(4, 0, 1), abs(5, 4), max(6, 4, 5)],
-            vec![sub(4, 0, 1), abs(5, 4), max(5, 5, 2)],
-        ];
-        for ops in cases {
-            let mut compiled = Vec::new();
-            assert!(compile(&ops, &mut compiled), "{ops:?} compiles");
-            assert_eq!(compiled.len(), 1, "{ops:?} fuses");
-            assert_eq!(compiled[0].tag(), Tag::MaxMin);
-            assert_ne!(compiled[0].imm() & 0x100, 0, "{ops:?} marker");
-            check_parity(&compiled, &ops, initial_regs(), true);
-        }
-        for ops in [
-            vec![sub(4, 0, 1), abs(5, 6), max(7, 5, 2)],
-            vec![sub(4, 0, 1), abs(5, 4), max(6, 0, 2)],
-        ] {
-            let mut compiled = Vec::new();
-            assert!(compile(&ops, &mut compiled));
-            assert_eq!(compiled.len(), 3, "{ops:?} stays split");
-            check_parity(&compiled, &ops, initial_regs(), true);
-        }
-    }
-
-    #[test]
-    fn compare_or_fusion_matches_wide_and_negative_controls() {
-        let lt = |dst, a, b| Op::Lt { dst, a, b };
-        let gt = |dst, a, b| Op::Gt { dst, a, b };
-        let or = |dst, a, b| Op::Or { dst, a, b };
-        let ranges = vec![
-            vec![lt(4, 0, 1), gt(5, 0, 2), or(6, 4, 5)],
-            vec![lt(4, 0, 1), gt(5, 0, 2), or(6, 5, 4)],
-            vec![lt(4, 0, 1), gt(5, 0, 2), or(4, 4, 5)],
-            vec![lt(4, 0, 1), gt(5, 0, 2), or(5, 4, 5)],
-        ];
-        for ops in ranges {
-            let mut compiled = Vec::new();
-            assert!(compile(&ops, &mut compiled), "{ops:?} compiles");
-            assert_eq!(compiled.len(), 1, "{ops:?} fuses");
-            assert_eq!(compiled[0].tag(), Tag::DivLt);
-            assert_eq!(compiled[0].imm() >> 8, 0x01);
-            check_parity(&compiled, &ops, initial_regs(), true);
-        }
-        let pairs = vec![
-            (vec![lt(4, 0, 1), or(5, 3, 4)], 0x02),
-            (vec![gt(4, 0, 1), or(5, 3, 4)], 0x03),
-            (vec![lt(4, 0, 1), or(5, 4, 3)], 0x02),
-            (vec![gt(4, 0, 1), or(5, 4, 4)], 0x03),
-        ];
-        for (ops, marker) in pairs {
-            let mut compiled = Vec::new();
-            assert!(compile(&ops, &mut compiled), "{ops:?} compiles");
-            assert_eq!(compiled.len(), 1, "{ops:?} fuses");
-            assert_eq!(compiled[0].tag(), Tag::DivLt);
-            assert_eq!(compiled[0].imm() >> 8, marker);
-            check_parity(&compiled, &ops, initial_regs(), true);
-        }
-        // The range form rejects different operands, aliased destinations and a write to the
-        // compare's input, but the trailing `Gt`+`Or` pair may still fuse on its own.
-        for ops in [
-            vec![lt(4, 0, 1), gt(5, 1, 2), or(6, 4, 5)],
-            vec![lt(4, 0, 1), gt(5, 0, 4), or(6, 4, 5)],
-            vec![lt(4, 0, 1), gt(4, 0, 2), or(6, 4, 5)],
-        ] {
-            let mut compiled = Vec::new();
-            assert!(compile(&ops, &mut compiled));
-            assert_eq!(compiled.len(), 2, "{ops:?} keeps the range split");
-            assert_eq!(compiled[1].tag(), Tag::DivLt);
-            assert_eq!(compiled[1].imm() >> 8, 0x03);
-            check_parity(&compiled, &ops, initial_regs(), true);
-        }
-        for ops in [
-            vec![lt(4, 0, 1), gt(5, 0, 2), or(6, 4, 3)],
-            vec![lt(4, 0, 1), or(5, 3, 2)],
-        ] {
-            let mut compiled = Vec::new();
-            assert!(compile(&ops, &mut compiled));
-            assert_eq!(compiled.len(), ops.len(), "{ops:?} stays split");
-            check_parity(&compiled, &ops, initial_regs(), true);
-        }
-    }
-
-    #[test]
     fn existing_div_lt_and_max_min_markers_stay_clear() {
         let ops = vec![
             Op::Div { dst: 4, a: 0, b: 1 },
@@ -3539,324 +3440,66 @@ mod dispatch_arm_tests {
         compiled
     }
 
-    fn assert_marked(ops: &[Op], len: usize, tag: u8, imm_mask: u16, imm: u16) -> Vec<FastOp> {
-        let fast = compiled_case(ops);
-        assert_eq!(fast.len(), len, "{ops:?} lowers to {fast:?}");
-        assert_eq!(fast[0].tag(), tag, "{ops:?}");
-        assert_eq!(fast[0].imm() & imm_mask, imm, "{ops:?}");
-        check_parity(&fast, ops, initial_regs(), true);
-        fast
-    }
-
     #[test]
     #[rustfmt::skip]
-    fn marked_math_pair_fusions_match_wide_and_negative_controls() {
-        let ma_sqrt = vec![
-            Op::MulAdd { dst: 10, a: 1, b: 2, c: 3 },
-            Op::Sqrt { dst: 11, src: 10 },
+    fn unfused_marker_pairs_run_as_standard_tags() {
+        let cases = vec![
+            (
+                vec![
+                    Op::MulAdd { dst: 10, a: 1, b: 2, c: 3 },
+                    Op::Sqrt { dst: 11, src: 10 },
+                ],
+                vec![Tag::MulAdd, Tag::Sqrt],
+            ),
+            (
+                vec![
+                    Op::Step { dst: 10, edge: 1, x: 2 },
+                    Op::Mul { dst: 11, a: 10, b: 3 },
+                ],
+                vec![Tag::Step, Tag::Mul],
+            ),
+            (
+                vec![
+                    Op::Add { dst: 10, a: 1, b: 2 },
+                    Op::Gt { dst: 11, a: 10, b: 3 },
+                ],
+                vec![Tag::Add, Tag::Gt],
+            ),
+            (
+                vec![
+                    Op::Mul { dst: 10, a: 1, b: 2 },
+                    Op::Mul { dst: 11, a: 10, b: 3 },
+                ],
+                vec![Tag::Mul, Tag::Mul],
+            ),
+            (
+                vec![
+                    Op::Neg { dst: 10, src: 1 },
+                    Op::Max { dst: 11, a: 10, b: 3 },
+                ],
+                vec![Tag::Neg, Tag::Max],
+            ),
+            (
+                vec![
+                    Op::Div { dst: 10, a: 1, b: 2 },
+                    Op::Clamp { dst: 11, x: 10, lo: 3, hi: 4 },
+                ],
+                vec![Tag::Div, Tag::Clamp],
+            ),
+            (
+                vec![
+                    Op::Max { dst: 10, a: 1, b: 2 },
+                    Op::Div { dst: 11, a: 3, b: 10 },
+                ],
+                vec![Tag::Max, Tag::Div],
+            ),
         ];
-        assert_marked(&ma_sqrt, 1, Tag::SubMin, 0xFFFF, MARK_MULADD_SQRT);
-        assert_marked(
-            &[
-                Op::MulAdd { dst: 10, a: 1, b: 2, c: 3 },
-                Op::Sqrt { dst: 11, src: 4 },
-            ],
-            2,
-            Tag::MulAdd,
-            0,
-            0,
-        );
-
-        for (a, b, flag) in [(10u16, 3u16, 1u16), (3u16, 10u16, 0u16)] {
-            let ops = vec![
-                Op::Step { dst: 10, edge: 1, x: 2 },
-                Op::Mul { dst: 11, a, b },
-            ];
-            assert_marked(&ops, 1, Tag::SubMin, 0xFFFF, MARK_STEP_MUL | flag);
+        for (ops, want) in cases {
+            let fast = compiled_case(&ops);
+            let tags: Vec<u8> = fast.iter().map(|op| op.tag()).collect();
+            assert_eq!(tags, want, "{ops:?}");
+            check_parity(&fast, &ops, initial_regs(), true);
         }
-        let ops = vec![
-            Op::Step { dst: 10, edge: 1, x: 2 },
-            Op::Mul { dst: 11, a: 10, b: 10 },
-        ];
-        assert_marked(&ops, 1, Tag::SubMin, 0xFFFF, MARK_STEP_MUL | 1);
-        assert_marked(
-            &[
-                Op::Step { dst: 10, edge: 1, x: 2 },
-                Op::Mul { dst: 11, a: 3, b: 4 },
-            ],
-            2,
-            Tag::Step,
-            0,
-            0,
-        );
-
-        for (other, left, gt) in [
-            (3u16, 1u16, 1u16),
-            (3u16, 0u16, 1u16),
-            (3u16, 1u16, 0u16),
-            (3u16, 0u16, 0u16),
-        ] {
-            let (a, b) = if left != 0 { (10, other) } else { (other, 10) };
-            let cmp = if gt != 0 {
-                Op::Gt { dst: 11, a, b }
-            } else {
-                Op::Lt { dst: 11, a, b }
-            };
-            let ops = vec![Op::Add { dst: 10, a: 1, b: 2 }, cmp];
-            assert_marked(&ops, 1, Tag::SubMin, 0xFFFF, MARK_ADD_CMP | left | (gt << 1));
-        }
-        assert_marked(
-            &[
-                Op::Add { dst: 10, a: 1, b: 2 },
-                Op::Gt { dst: 11, a: 3, b: 4 },
-            ],
-            2,
-            Tag::Add,
-            0,
-            0,
-        );
-    }
-
-    #[test]
-    #[rustfmt::skip]
-    fn marked_chain_mul_neg_max_and_add_step_match_wide() {
-        for (left, flag) in [(true, 1u16), (false, 0u16)] {
-            let second = if left {
-                Op::Mul { dst: 11, a: 10, b: 3 }
-            } else {
-                Op::Mul { dst: 11, a: 3, b: 10 }
-            };
-            let ops = vec![Op::Mul { dst: 10, a: 1, b: 2 }, second];
-            assert_marked(&ops, 1, Tag::SubMax, 0xFFFF, MARK_CHAIN_MUL | flag);
-        }
-        assert_marked(
-            &[
-                Op::Mul { dst: 10, a: 1, b: 2 },
-                Op::Mul { dst: 11, a: 3, b: 4 },
-            ],
-            1,
-            Tag::Mul2,
-            0,
-            0,
-        );
-        assert_marked(
-            &[
-                Op::Mul { dst: 10, a: 1, b: 2 },
-                Op::Mul { dst: 10, a: 10, b: 3 },
-            ],
-            1,
-            Tag::SubMax,
-            0xFFFF,
-            MARK_CHAIN_MUL | 1,
-        );
-
-        for (first, flag) in [(true, 1u16), (false, 0u16)] {
-            let mx = if first {
-                Op::Max { dst: 11, a: 10, b: 3 }
-            } else {
-                Op::Max { dst: 11, a: 3, b: 10 }
-            };
-            let ops = vec![Op::Neg { dst: 10, src: 1 }, mx];
-            assert_marked(&ops, 1, Tag::SubMax, 0xFFFF, MARK_NEG_MAX | flag);
-        }
-        assert_marked(
-            &[
-                Op::Neg { dst: 10, src: 1 },
-                Op::Max { dst: 11, a: 3, b: 4 },
-            ],
-            2,
-            Tag::Neg,
-            0,
-            0,
-        );
-
-        for (edge, flag) in [(true, 1u16), (false, 0u16)] {
-            let step = if edge {
-                Op::Step { dst: 11, edge: 10, x: 3 }
-            } else {
-                Op::Step { dst: 11, edge: 3, x: 10 }
-            };
-            let ops = vec![Op::Add { dst: 10, a: 1, b: 2 }, step];
-            assert_marked(&ops, 1, Tag::SubMax, 0xFFFF, MARK_ADD_STEP | flag);
-        }
-        assert_marked(
-            &[
-                Op::Add { dst: 10, a: 1, b: 2 },
-                Op::Step { dst: 11, edge: 3, x: 4 },
-            ],
-            2,
-            Tag::Add,
-            0,
-            0,
-        );
-    }
-
-    #[test]
-    #[rustfmt::skip]
-    fn marked_div_clamp_and_muladd_div_match_wide() {
-        let div_clamp = vec![
-            Op::Div { dst: 10, a: 1, b: 2 },
-            Op::Clamp { dst: 11, x: 10, lo: 3, hi: 4 },
-        ];
-        assert_marked(&div_clamp, 1, Tag::MaxMin, 0xFF00, MARK_DIV_CLAMP);
-        let alias_lo = vec![
-            Op::Div { dst: 10, a: 1, b: 2 },
-            Op::Clamp { dst: 11, x: 10, lo: 10, hi: 4 },
-        ];
-        assert_marked(&alias_lo, 1, Tag::MaxMin, 0xFF00, MARK_DIV_CLAMP);
-        let alias_hi = vec![
-            Op::Div { dst: 10, a: 1, b: 2 },
-            Op::Clamp { dst: 11, x: 10, lo: 3, hi: 10 },
-        ];
-        assert_marked(&alias_hi, 1, Tag::MaxMin, 0xFF00, MARK_DIV_CLAMP);
-        let alias_dst = vec![
-            Op::Div { dst: 10, a: 1, b: 2 },
-            Op::Clamp { dst: 2, x: 10, lo: 3, hi: 4 },
-        ];
-        assert_marked(&alias_dst, 1, Tag::MaxMin, 0xFF00, MARK_DIV_CLAMP);
-        assert_marked(
-            &[
-                Op::Div { dst: 10, a: 1, b: 2 },
-                Op::Clamp { dst: 11, x: 3, lo: 4, hi: 5 },
-            ],
-            2,
-            Tag::Div,
-            0,
-            0,
-        );
-
-        let ma_div = vec![
-            Op::MulAdd { dst: 10, a: 1, b: 2, c: 3 },
-            Op::Div { dst: 11, a: 4, b: 10 },
-        ];
-        assert_marked(&ma_div, 1, Tag::MaxMin, 0xFF00, MARK_MULADD_DIV);
-        let ma_div_alias = vec![
-            Op::MulAdd { dst: 10, a: 1, b: 2, c: 3 },
-            Op::Div { dst: 11, a: 10, b: 10 },
-        ];
-        assert_marked(&ma_div_alias, 1, Tag::MaxMin, 0xFF00, MARK_MULADD_DIV);
-        assert_marked(
-            &[
-                Op::MulAdd { dst: 10, a: 1, b: 2, c: 3 },
-                Op::Div { dst: 11, a: 4, b: 5 },
-            ],
-            2,
-            Tag::MulAdd,
-            0,
-            0,
-        );
-    }
-
-    #[test]
-    #[rustfmt::skip]
-    fn marked_max_div_and_muladd_mul_match_wide() {
-        let max_div = vec![
-            Op::Max { dst: 10, a: 1, b: 2 },
-            Op::Div { dst: 11, a: 3, b: 10 },
-        ];
-        assert_marked(&max_div, 1, Tag::DivLt, 0xFF00, MARK_MAX_DIV);
-        assert_marked(
-            &[
-                Op::Max { dst: 10, a: 1, b: 2 },
-                Op::Div { dst: 11, a: 3, b: 4 },
-            ],
-            2,
-            Tag::Max,
-            0,
-            0,
-        );
-
-        for (second, flag) in [
-            (Op::Mul { dst: 11, a: 10, b: 4 }, FLAG_MULADD_MUL_LEFT),
-            (Op::Mul { dst: 11, a: 4, b: 10 }, 0),
-        ] {
-            let ops = vec![Op::MulAdd { dst: 10, a: 1, b: 2, c: 3 }, second];
-            assert_marked(
-                &ops,
-                1,
-                Tag::MaxMin,
-                0xFF00,
-                MARK_MULADD_CHAIN_MUL | flag,
-            );
-        }
-        let both = vec![
-            Op::MulAdd { dst: 10, a: 1, b: 10, c: 10 },
-            Op::Mul { dst: 11, a: 10, b: 4 },
-        ];
-        assert_marked(
-            &both,
-            1,
-            Tag::MaxMin,
-            0xFF00,
-            MARK_MULADD_CHAIN_MUL | FLAG_MULADD_MUL_LEFT,
-        );
-        assert_marked(
-            &[
-                Op::MulAdd { dst: 10, a: 1, b: 2, c: 3 },
-                Op::Mul { dst: 11, a: 4, b: 5 },
-            ],
-            2,
-            Tag::MulAdd,
-            0,
-            0,
-        );
-    }
-
-    #[test]
-    #[rustfmt::skip]
-    fn marked_mul_muladd_and_square_sqrt_match_wide() {
-        for (second, flag) in [
-            (Op::MulAdd { dst: 11, a: 10, b: 4, c: 5 }, FLAG_MULADD_MUL_LEFT),
-            (Op::MulAdd { dst: 11, a: 4, b: 10, c: 5 }, 0),
-        ] {
-            let ops = vec![Op::Mul { dst: 10, a: 1, b: 2 }, second];
-            assert_marked(&ops, 1, Tag::MaxMin, 0xF000, MARK_MUL_MULADD | flag);
-        }
-        let addend_alias = vec![
-            Op::Mul { dst: 10, a: 1, b: 2 },
-            Op::MulAdd { dst: 11, a: 10, b: 4, c: 10 },
-        ];
-        let fast = assert_marked(&addend_alias, 1, Tag::MulMulAdd, 0, 0);
-        assert_eq!(fast[0].tag(), Tag::MulMulAdd);
-
-        let square_sqrt = vec![
-            Op::Mul { dst: 10, a: 1, b: 1 },
-            Op::MulAdd { dst: 11, a: 10, b: 2, c: 3 },
-            Op::Sqrt { dst: 12, src: 11 },
-        ];
-        assert_marked(
-            &square_sqrt,
-            1,
-            Tag::MaxMin,
-            0xF000,
-            MARK_MULADD_SQRT3 | FLAG_MULADD_MUL_LEFT,
-        );
-        let square_sqrt_right = vec![
-            Op::Mul { dst: 10, a: 1, b: 1 },
-            Op::MulAdd { dst: 11, a: 2, b: 10, c: 10 },
-            Op::Sqrt { dst: 12, src: 11 },
-        ];
-        assert_marked(
-            &square_sqrt_right,
-            1,
-            Tag::MaxMin,
-            0xF000,
-            MARK_MULADD_SQRT3,
-        );
-        let non_square = vec![
-            Op::Mul { dst: 10, a: 1, b: 2 },
-            Op::MulAdd { dst: 11, a: 10, b: 3, c: 4 },
-            Op::Sqrt { dst: 12, src: 11 },
-        ];
-        let fast = compiled_case(&non_square);
-        assert_eq!(fast.len(), 2, "non-square keeps Sqrt separate: {fast:?}");
-        assert_eq!(fast[0].tag(), Tag::MaxMin);
-        assert_eq!(
-            fast[0].imm() & 0xF000,
-            MARK_MUL_MULADD | FLAG_MULADD_MUL_LEFT
-        );
-        assert_eq!(fast[1].tag(), Tag::Sqrt);
-        check_parity(&fast, &non_square, initial_regs(), true);
     }
 
     #[test]

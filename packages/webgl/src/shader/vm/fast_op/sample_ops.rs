@@ -658,17 +658,3 @@ pub(super) fn exec_sample_2d_shadow_cached<'a>(
         Lane16::select(*active, value, regs[dst])
     };
 }
-
-/// `Sample2DShadow` direct path: one sampler call merged into `dst` for the active lanes,
-/// matching the cold escape's active-mask handling without the wide-op indirection.
-#[inline(never)]
-pub(super) fn exec_sample_2d_shadow_fast(
-    regs: &mut [Lane16; FAST_REG_CAP],
-    ctx: &Ctx<'_>,
-    active: &Lane16,
-    all_active: bool,
-    op: FastOp,
-) {
-    let mut last_shadow = None;
-    exec_sample_2d_shadow_cached(regs, ctx, active, all_active, op, &mut last_shadow);
-}
