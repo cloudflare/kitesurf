@@ -455,44 +455,17 @@ pub(super) fn tri_row_span(ctx: &TriRowCtx, y: i32, dy: i32, x_start: i32, step:
 
 /// Runtime-indexed wide-box span dispatch, so `wasm-opt` cannot re-inline the analytic
 /// loop into the small-box walk and restore its frame and register pressure.
-type ZlessWideFn = for<'a, 'b> fn(&'a mut Raster<'b>, &PreparedTri);
+type ZlessWideFn = for<'a, 'b> fn(&'a mut Raster<'b>, &PreparedTri, bool, bool);
 
-fn zless_wide_less_fine_nocache(r: &mut Raster<'_>, t: &PreparedTri) {
-    r.zless_span_wide::<false, false, false>(t);
+fn zless_wide_fine(r: &mut Raster<'_>, t: &PreparedTri, lequal: bool, cached: bool) {
+    r.zless_span_wide::<false>(t, lequal, cached);
 }
-fn zless_wide_less_vrs_nocache(r: &mut Raster<'_>, t: &PreparedTri) {
-    r.zless_span_wide::<false, true, false>(t);
-}
-fn zless_wide_less_fine_cached(r: &mut Raster<'_>, t: &PreparedTri) {
-    r.zless_span_wide::<false, false, true>(t);
-}
-fn zless_wide_less_vrs_cached(r: &mut Raster<'_>, t: &PreparedTri) {
-    r.zless_span_wide::<false, true, true>(t);
-}
-fn zless_wide_lequal_fine_nocache(r: &mut Raster<'_>, t: &PreparedTri) {
-    r.zless_span_wide::<true, false, false>(t);
-}
-fn zless_wide_lequal_vrs_nocache(r: &mut Raster<'_>, t: &PreparedTri) {
-    r.zless_span_wide::<true, true, false>(t);
-}
-fn zless_wide_lequal_fine_cached(r: &mut Raster<'_>, t: &PreparedTri) {
-    r.zless_span_wide::<true, false, true>(t);
-}
-fn zless_wide_lequal_vrs_cached(r: &mut Raster<'_>, t: &PreparedTri) {
-    r.zless_span_wide::<true, true, true>(t);
+fn zless_wide_vrs(r: &mut Raster<'_>, t: &PreparedTri, lequal: bool, cached: bool) {
+    r.zless_span_wide::<true>(t, lequal, cached);
 }
 
-/// Index is `(lequal << 2) | (vrs << 1) | cached`.
-const ZLESS_WIDE: [ZlessWideFn; 8] = [
-    zless_wide_less_fine_nocache,
-    zless_wide_less_fine_cached,
-    zless_wide_less_vrs_nocache,
-    zless_wide_less_vrs_cached,
-    zless_wide_lequal_fine_nocache,
-    zless_wide_lequal_fine_cached,
-    zless_wide_lequal_vrs_nocache,
-    zless_wide_lequal_vrs_cached,
-];
+/// Index is `vrs`.
+const ZLESS_WIDE: [ZlessWideFn; 2] = [zless_wide_fine, zless_wide_vrs];
 
 /// Dispatches wide boxes through the table from runtime flags, so `wasm-opt` keeps the
 /// analytic loop out of the small-box callers and never folds the table index.
@@ -505,105 +478,72 @@ fn zless_span_wide_dispatch(
     vrs: bool,
     cached: bool,
 ) {
-    let idx = ((lequal as usize) << 2) | ((vrs as usize) << 1) | (cached as usize);
-    ZLESS_WIDE[idx](r, t);
+    ZLESS_WIDE[usize::from(vrs)](r, t, lequal, cached);
 }
 
-/// Runtime-indexed uncached early-Z span dispatch, so each of the eight monomorphized walks
-/// keeps its own frame and stays out of one 54 KB function.
-type ZlessNoCacheFn = for<'a, 'b> fn(&'a mut Raster<'b>, &PreparedTri, i32, i32, i32, i32);
+/// Runtime-indexed early-Z span dispatch, so each covered and VRS walk keeps its own
+/// frame and stays out of one 54 KB function.
+type ZlessSpanFn = for<'a, 'b> fn(&'a mut Raster<'b>, &PreparedTri, i32, i32, i32, i32, bool, bool);
 
-fn zless_nocache_less_fine_bounds(
+#[allow(clippy::too_many_arguments)]
+fn zless_span_fine_bounds(
     r: &mut Raster<'_>,
     t: &PreparedTri,
     x0: i32,
     y0: i32,
     x1: i32,
     y1: i32,
+    lequal: bool,
+    cached: bool,
 ) {
-    r.zless_span_impl::<false, false, false, false>(t, x0, y0, x1, y1);
+    r.zless_span_impl::<false, false>(t, x0, y0, x1, y1, lequal, cached);
 }
-fn zless_nocache_less_fine_covered(
+#[allow(clippy::too_many_arguments)]
+fn zless_span_fine_covered(
     r: &mut Raster<'_>,
     t: &PreparedTri,
     x0: i32,
     y0: i32,
     x1: i32,
     y1: i32,
+    lequal: bool,
+    cached: bool,
 ) {
-    r.zless_span_impl::<false, true, false, false>(t, x0, y0, x1, y1);
+    r.zless_span_impl::<true, false>(t, x0, y0, x1, y1, lequal, cached);
 }
-fn zless_nocache_less_vrs_bounds(
+#[allow(clippy::too_many_arguments)]
+fn zless_span_vrs_bounds(
     r: &mut Raster<'_>,
     t: &PreparedTri,
     x0: i32,
     y0: i32,
     x1: i32,
     y1: i32,
+    lequal: bool,
+    cached: bool,
 ) {
-    r.zless_span_impl::<false, false, true, false>(t, x0, y0, x1, y1);
+    r.zless_span_impl::<false, true>(t, x0, y0, x1, y1, lequal, cached);
 }
-fn zless_nocache_less_vrs_covered(
+#[allow(clippy::too_many_arguments)]
+fn zless_span_vrs_covered(
     r: &mut Raster<'_>,
     t: &PreparedTri,
     x0: i32,
     y0: i32,
     x1: i32,
     y1: i32,
+    lequal: bool,
+    cached: bool,
 ) {
-    r.zless_span_impl::<false, true, true, false>(t, x0, y0, x1, y1);
-}
-fn zless_nocache_lequal_fine_bounds(
-    r: &mut Raster<'_>,
-    t: &PreparedTri,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-) {
-    r.zless_span_impl::<true, false, false, false>(t, x0, y0, x1, y1);
-}
-fn zless_nocache_lequal_fine_covered(
-    r: &mut Raster<'_>,
-    t: &PreparedTri,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-) {
-    r.zless_span_impl::<true, true, false, false>(t, x0, y0, x1, y1);
-}
-fn zless_nocache_lequal_vrs_bounds(
-    r: &mut Raster<'_>,
-    t: &PreparedTri,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-) {
-    r.zless_span_impl::<true, false, true, false>(t, x0, y0, x1, y1);
-}
-fn zless_nocache_lequal_vrs_covered(
-    r: &mut Raster<'_>,
-    t: &PreparedTri,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-) {
-    r.zless_span_impl::<true, true, true, false>(t, x0, y0, x1, y1);
+    r.zless_span_impl::<true, true>(t, x0, y0, x1, y1, lequal, cached);
 }
 
-/// Index is `(lequal << 2) | (covered << 1) | vrs`.
-const ZLESS_NOCACHE: [ZlessNoCacheFn; 8] = [
-    zless_nocache_less_fine_bounds,
-    zless_nocache_less_vrs_bounds,
-    zless_nocache_less_fine_covered,
-    zless_nocache_less_vrs_covered,
-    zless_nocache_lequal_fine_bounds,
-    zless_nocache_lequal_vrs_bounds,
-    zless_nocache_lequal_fine_covered,
-    zless_nocache_lequal_vrs_covered,
+/// Index is `(covered << 1) | vrs`.
+const ZLESS_SPAN: [ZlessSpanFn; 4] = [
+    zless_span_fine_bounds,
+    zless_span_vrs_bounds,
+    zless_span_fine_covered,
+    zless_span_vrs_covered,
 ];
 
 impl<'a> Raster<'a> {
@@ -617,11 +557,7 @@ impl<'a> Raster<'a> {
         x1: i32,
         y1: i32,
     ) {
-        if self.cache.is_some() {
-            self.zless_span_impl::<LEQUAL, COVERED, true, true>(tri, x0, y0, x1, y1);
-        } else {
-            self.zless_span_nocache(tri, x0, y0, x1, y1, LEQUAL, COVERED, true);
-        }
+        self.zless_span_dispatch(tri, x0, y0, x1, y1, LEQUAL, COVERED, true);
     }
 
     /// Fine per-quad early-Z walk: each covered quad fills one batch slot through
@@ -635,18 +571,15 @@ impl<'a> Raster<'a> {
         x1: i32,
         y1: i32,
     ) {
-        if self.cache.is_some() {
-            self.zless_span_impl::<LEQUAL, COVERED, false, true>(tri, x0, y0, x1, y1);
-        } else {
-            self.zless_span_nocache(tri, x0, y0, x1, y1, LEQUAL, COVERED, false);
-        }
+        self.zless_span_dispatch(tri, x0, y0, x1, y1, LEQUAL, COVERED, false);
     }
 
-    /// Span entry for uncached targets (MRT early-Z), dispatched through the table so each
-    /// depth func/coverage/VRS walk keeps its own frame instead of one 54 KB function.
+    /// Span entry for cached and uncached targets, dispatched through the table from
+    /// runtime flags so each coverage/VRS walk keeps its own frame instead of one 54 KB
+    /// function.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn zless_span_nocache(
+    fn zless_span_dispatch(
         &mut self,
         tri: &PreparedTri,
         x0: i32,
@@ -657,8 +590,9 @@ impl<'a> Raster<'a> {
         covered: bool,
         vrs: bool,
     ) {
-        let idx = ((lequal as usize) << 2) | ((covered as usize) << 1) | (vrs as usize);
-        ZLESS_NOCACHE[idx](self, tri, x0, y0, x1, y1);
+        let cached = self.cache.is_some();
+        let idx = (usize::from(covered) << 1) | usize::from(vrs);
+        ZLESS_SPAN[idx](self, tri, x0, y0, x1, y1, lequal, cached);
     }
 
     /// Boundary depth-pair load for a span without a tile cache; rare screen-edge fallback.
@@ -783,10 +717,7 @@ impl<'a> Raster<'a> {
     /// `ZLESS_WIDE` so narrow boxes keep the unclipped-AABB loop and its register allocation.
     /// Uses the per-triangle state set by `zless_span_impl` before dispatch.
     #[inline(never)]
-    fn zless_span_wide<const LEQUAL: bool, const VRS: bool, const CACHED: bool>(
-        &mut self,
-        tri: &PreparedTri,
-    ) {
+    fn zless_span_wide<const VRS: bool>(&mut self, tri: &PreparedTri, lequal: bool, cached: bool) {
         let (x0, y0, x1, y1) = (self.zless.x0, self.zless.y0, self.zless.x1, self.zless.y1);
         let stride = self.ctx.vary_stride;
         let vary = self.vary;
@@ -795,7 +726,7 @@ impl<'a> Raster<'a> {
         };
         let ctx = tri_row_ctx(tri, x0, y0, x1, y1);
         let tile = *self.tile;
-        let skip_blocks = self.hiz_skip_mask::<LEQUAL>(tri);
+        let skip_blocks = self.hiz_skip_mask(tri, lequal);
         let bx0 = ((x0 - tile.x) >> 3) as u32;
         let bx1 = ((x1 - 1 - tile.x) >> 3) as u32;
         let x_blocks = ((1u16 << (bx1 - bx0 + 1)) - 1) << bx0;
@@ -864,13 +795,15 @@ impl<'a> Raster<'a> {
                         let bounds = row_y_mask | (u32::from(interior) << 4);
                         let depth_idx = (((ly as u32) & (TILE_SIZE as u32 - 1)) << 5)
                             | ((lx as u32) & (TILE_SIZE as u32 - 1));
-                        self.zless_quad_pair::<LEQUAL, false, VRS, CACHED, true>(
+                        self.zless_quad_pair::<false, VRS, true>(
                             tri,
                             qx,
                             qy,
                             depth_idx as usize,
                             bounds,
                             src,
+                            lequal,
+                            cached,
                         );
                         qx += 4;
                         continue;
@@ -879,8 +812,8 @@ impl<'a> Raster<'a> {
                 let interior = row_interior && qx >= x_int0 && qx < x_int1;
                 let depth_idx = (((ly as u32) & (TILE_SIZE as u32 - 1)) << 5)
                     | ((lx as u32) & (TILE_SIZE as u32 - 1));
-                self.zless_quad::<LEQUAL, false, VRS, CACHED>(
-                    tri, qx, qy, depth_idx, interior, src,
+                self.zless_quad::<false, VRS>(
+                    tri, qx, qy, depth_idx, interior, src, lequal, cached,
                 );
                 qx += 2;
             }
@@ -896,18 +829,15 @@ impl<'a> Raster<'a> {
     /// scalar `qx`, so no vector stays live across a flush call or a loop stack check.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn zless_span_impl<
-        const LEQUAL: bool,
-        const COVERED: bool,
-        const VRS: bool,
-        const CACHED: bool,
-    >(
+    pub(super) fn zless_span_impl<const COVERED: bool, const VRS: bool>(
         &mut self,
         tri: &PreparedTri,
         x0: i32,
         y0: i32,
         x1: i32,
         y1: i32,
+        lequal: bool,
+        cached: bool,
     ) {
         let stride = self.ctx.vary_stride;
         let vary = self.vary;
@@ -923,11 +853,11 @@ impl<'a> Raster<'a> {
         zless_tri(&mut self.zless, tri, x0, y0, x1, y1);
         // Small boxes keep the unclipped-AABB loop; wide boxes take the outlined analytic walk.
         if !COVERED && zless_use_row_spans(x0, y0, x1, y1) {
-            zless_span_wide_dispatch(self, tri, LEQUAL, VRS, CACHED);
+            zless_span_wide_dispatch(self, tri, lequal, VRS, cached);
             return;
         }
         let tile = *self.tile;
-        let skip_blocks = self.hiz_skip_mask::<LEQUAL>(tri);
+        let skip_blocks = self.hiz_skip_mask(tri, lequal);
         // Horizontal 8x8 blocks touched by the clipped box, so a rejected block row can
         // skip all four quad rows of its 8-pixel band at once.
         let bx0 = ((x0 - tile.x) >> 3) as u32;
@@ -1000,7 +930,7 @@ impl<'a> Raster<'a> {
                         let interior = row_interior && qx >= x_int0 && qx + 2 < x_int1;
                         let depth_idx = (((ly as u32) & (TILE_SIZE as u32 - 1)) << 5)
                             | ((lx as u32) & (TILE_SIZE as u32 - 1));
-                        if !COVERED && CACHED {
+                        if !COVERED && cached {
                             let xs_a = quad_xs(qx, &self.zless);
                             let xs_b = xs_a.add(two);
                             let e0a = xs_a.mul(ea0).add(ey0);
@@ -1033,7 +963,7 @@ impl<'a> Raster<'a> {
                                 cov_b &= row_y_mask;
                             }
                             if cov_a != 0 || cov_b != 0 {
-                                self.zless_commit_pair_cached::<LEQUAL, VRS>(
+                                self.zless_commit_pair_cached::<VRS>(
                                     tri,
                                     qx,
                                     qy,
@@ -1045,17 +975,20 @@ impl<'a> Raster<'a> {
                                     e2b,
                                     cov_b,
                                     src,
+                                    lequal,
                                 );
                             }
                         } else {
                             let bounds = row_y_mask | (u32::from(interior) << 4);
-                            self.zless_quad_pair::<LEQUAL, COVERED, VRS, CACHED, false>(
+                            self.zless_quad_pair::<COVERED, VRS, false>(
                                 tri,
                                 qx,
                                 qy,
                                 depth_idx as usize,
                                 bounds,
                                 src,
+                                lequal,
+                                cached,
                             );
                         }
                         qx += 4;
@@ -1065,8 +998,8 @@ impl<'a> Raster<'a> {
                 let interior = row_interior && qx >= x_int0 && qx < x_int1;
                 let depth_idx = (((ly as u32) & (TILE_SIZE as u32 - 1)) << 5)
                     | ((lx as u32) & (TILE_SIZE as u32 - 1));
-                self.zless_quad::<LEQUAL, COVERED, VRS, CACHED>(
-                    tri, qx, qy, depth_idx, interior, src,
+                self.zless_quad::<COVERED, VRS>(
+                    tri, qx, qy, depth_idx, interior, src, lequal, cached,
                 );
                 qx += 2;
             }
@@ -1078,7 +1011,7 @@ impl<'a> Raster<'a> {
 
     /// Blocks whose stored `max_z` proves every sample behind them fails the depth test.
     #[inline(always)]
-    pub(super) fn hiz_skip_mask<const LEQUAL: bool>(&self, tri: &PreparedTri) -> u16 {
+    pub(super) fn hiz_skip_mask(&self, tri: &PreparedTri, lequal: bool) -> u16 {
         let Some(cache) = self.cache.as_ref() else {
             return 0;
         };
@@ -1094,21 +1027,16 @@ impl<'a> Raster<'a> {
         let mut mask = 0u16;
         for (i, block) in cache.hiz_max.as_chunks::<4>().0.iter().enumerate() {
             let max_z = Lane4::from_f32s(block[0], block[1], block[2], block[3]);
-            let reject = if LEQUAL { zl.gt(max_z) } else { zl.ge(max_z) };
+            let reject = if lequal { zl.gt(max_z) } else { zl.ge(max_z) };
             mask |= ((reject.bitmask() & 0xF) as u16) << (i * 4);
         }
         mask
     }
 
-    /// `hiz_skip_mask` monomorphized on the draw's depth func, for callers that are not
-    /// themselves const-generic.
+    /// `hiz_skip_mask` for callers that only know the draw's depth func at runtime.
     #[inline(always)]
     pub(super) fn hiz_skip_mask_any(&self, tri: &PreparedTri) -> u16 {
-        if self.lequal {
-            self.hiz_skip_mask::<true>(tri)
-        } else {
-            self.hiz_skip_mask::<false>(tri)
-        }
+        self.hiz_skip_mask(tri, self.lequal)
     }
 
     /// Folds this triangle's writes into the tile's running per-block coverage. A block whose
@@ -1152,12 +1080,7 @@ impl<'a> Raster<'a> {
     /// the queue. The sample point is rebuilt after the flush so no vector spans the call.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn zless_quad<
-        const LEQUAL: bool,
-        const COVERED: bool,
-        const VRS: bool,
-        const CACHED: bool,
-    >(
+    pub(super) fn zless_quad<const COVERED: bool, const VRS: bool>(
         &mut self,
         tri: &PreparedTri,
         qx: i32,
@@ -1165,6 +1088,8 @@ impl<'a> Raster<'a> {
         depth_idx: u32,
         interior: bool,
         src: &[f32],
+        lequal: bool,
+        cached: bool,
     ) {
         if COVERED {
             let mut cov_bits = 0xF;
@@ -1198,7 +1123,7 @@ impl<'a> Raster<'a> {
             let inv_area = self.zless.inv_area;
             let w2 = xs.mul(self.zless.ea[0]).add(self.zless.ey[0]).mul(inv_area);
             let w1 = xs.mul(self.zless.ea[2]).add(self.zless.ey[2]).mul(inv_area);
-            let cur = if CACHED {
+            let cur = if cached {
                 let Some(cache) = self.cache.as_ref() else {
                     return;
                 };
@@ -1210,7 +1135,7 @@ impl<'a> Raster<'a> {
             } else {
                 self.zless_depth_quad_nocache(qx, qy, interior)
             };
-            self.zless_queue_quad::<LEQUAL, VRS>(tri, qx, qy, w1, w2, cov_bits, cur, src);
+            self.zless_queue_quad::<VRS>(tri, qx, qy, w1, w2, cov_bits, cur, src, lequal);
             return;
         }
         let xs = quad_xs(qx, &self.zless);
@@ -1252,7 +1177,7 @@ impl<'a> Raster<'a> {
         let inv_area = self.zless.inv_area;
         let w2 = e0.mul(inv_area);
         let w1 = e2.mul(inv_area);
-        let cur = if CACHED {
+        let cur = if cached {
             let Some(cache) = self.cache.as_ref() else {
                 return;
             };
@@ -1264,13 +1189,13 @@ impl<'a> Raster<'a> {
         } else {
             self.zless_depth_quad_nocache(qx, qy, interior)
         };
-        self.zless_queue_quad::<LEQUAL, VRS>(tri, qx, qy, w1, w2, cov_bits, cur, src);
+        self.zless_queue_quad::<VRS>(tri, qx, qy, w1, w2, cov_bits, cur, src, lequal);
     }
 
     /// Queues one covered quad whose depth quad `cur` is already loaded.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn zless_queue_quad<const LEQUAL: bool, const VRS: bool>(
+    pub(super) fn zless_queue_quad<const VRS: bool>(
         &mut self,
         tri: &PreparedTri,
         qx: i32,
@@ -1280,10 +1205,11 @@ impl<'a> Raster<'a> {
         cov_bits: u32,
         cur: Lane4,
         src: &[f32],
+        lequal: bool,
     ) {
         let z = interp_depth_lane(&self.zless.zc, w1, w2, self.zless.bias);
         let zl = z.max(Lane4::zero()).min(Lane4::splat_f32(1.0));
-        let pass = if LEQUAL { zl.le(cur) } else { zl.lt(cur) };
+        let pass = if lequal { zl.le(cur) } else { zl.lt(cur) };
         let ok_bits = cov_bits & pass.bitmask();
         if ok_bits == 0 {
             return;
@@ -1298,7 +1224,7 @@ impl<'a> Raster<'a> {
     /// Queues two adjacent early-Z quads, sharing the per-triangle depth constants.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn zless_queue_pair<const LEQUAL: bool, const VRS: bool>(
+    pub(super) fn zless_queue_pair<const VRS: bool>(
         &mut self,
         tri: &PreparedTri,
         qx: i32,
@@ -1312,6 +1238,7 @@ impl<'a> Raster<'a> {
         cov_b: u32,
         cur_b: Lane4,
         src: &[f32],
+        lequal: bool,
     ) {
         let zc = self.zless.zc;
         let bias = self.zless.bias;
@@ -1327,8 +1254,8 @@ impl<'a> Raster<'a> {
         let one = Lane4::splat_f32(1.0);
         let zla = za.max(zero).min(one);
         let zlb = zb.max(zero).min(one);
-        let ok_a = cov_a & if LEQUAL { zla.le(cur_a) } else { zla.lt(cur_a) }.bitmask();
-        let ok_b = cov_b & if LEQUAL { zlb.le(cur_b) } else { zlb.lt(cur_b) }.bitmask();
+        let ok_a = cov_a & if lequal { zla.le(cur_a) } else { zla.lt(cur_a) }.bitmask();
+        let ok_b = cov_b & if lequal { zlb.le(cur_b) } else { zlb.lt(cur_b) }.bitmask();
         if ok_a != 0 {
             if VRS {
                 self.push_vrs_quad(tri, qx, qy, cov_a, ok_a, w1a, w2a, za, src);
@@ -1350,13 +1277,7 @@ impl<'a> Raster<'a> {
     /// eligible for inlining.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn zless_quad_pair<
-        const LEQUAL: bool,
-        const COVERED: bool,
-        const VRS: bool,
-        const CACHED: bool,
-        const WIDE: bool,
-    >(
+    pub(super) fn zless_quad_pair<const COVERED: bool, const VRS: bool, const WIDE: bool>(
         &mut self,
         tri: &PreparedTri,
         qx: i32,
@@ -1364,6 +1285,8 @@ impl<'a> Raster<'a> {
         depth_idx: usize,
         bounds: u32,
         src: &[f32],
+        lequal: bool,
+        cached: bool,
     ) {
         let qxb = qx + 2;
         let row_y_mask = bounds & 0xF;
@@ -1397,7 +1320,7 @@ impl<'a> Raster<'a> {
                 self.finish_staged_vrs(tri);
                 self.flush();
             }
-            let (cur_a, cur_b) = if CACHED {
+            let (cur_a, cur_b) = if cached {
                 let Some(cache) = self.cache.as_ref() else {
                     return;
                 };
@@ -1416,8 +1339,8 @@ impl<'a> Raster<'a> {
             let w1a = xs_a.mul(ea2).add(ey2).mul(inv_area);
             let w2b = xs_b.mul(ea0).add(ey0).mul(inv_area);
             let w1b = xs_b.mul(ea2).add(ey2).mul(inv_area);
-            self.zless_queue_pair::<LEQUAL, VRS>(
-                tri, qx, qy, w1a, w2a, cov_a, cur_a, w1b, w2b, cov_b, cur_b, src,
+            self.zless_queue_pair::<VRS>(
+                tri, qx, qy, w1a, w2a, cov_a, cur_a, w1b, w2b, cov_b, cur_b, src, lequal,
             );
             return;
         }
@@ -1481,7 +1404,7 @@ impl<'a> Raster<'a> {
             self.finish_staged_vrs(tri);
             self.flush();
         }
-        let (cur_a, cur_b) = if CACHED {
+        let (cur_a, cur_b) = if cached {
             let Some(cache) = self.cache.as_ref() else {
                 return;
             };
@@ -1494,15 +1417,15 @@ impl<'a> Raster<'a> {
         let w1a = e2a.mul(inv_area);
         let w2b = e0b.mul(inv_area);
         let w1b = e2b.mul(inv_area);
-        self.zless_queue_pair::<LEQUAL, VRS>(
-            tri, qx, qy, w1a, w2a, cov_a, cur_a, w1b, w2b, cov_b, cur_b, src,
+        self.zless_queue_pair::<VRS>(
+            tri, qx, qy, w1a, w2a, cov_a, cur_a, w1b, w2b, cov_b, cur_b, src, lequal,
         );
     }
 
     /// Commits a covered cached quad pair whose edge values were already evaluated in the span loop.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn zless_commit_pair_cached<const LEQUAL: bool, const VRS: bool>(
+    fn zless_commit_pair_cached<const VRS: bool>(
         &mut self,
         tri: &PreparedTri,
         qx: i32,
@@ -1515,6 +1438,7 @@ impl<'a> Raster<'a> {
         e2b: Lane4,
         cov_b: u32,
         src: &[f32],
+        lequal: bool,
     ) {
         if self.batch.multi_tri && self.zless_pending_has_pair::<VRS>(qx, qx + 2, qy, cov_a, cov_b)
         {
@@ -1530,8 +1454,8 @@ impl<'a> Raster<'a> {
         let w1a = e2a.mul(inv_area);
         let w2b = e0b.mul(inv_area);
         let w1b = e2b.mul(inv_area);
-        self.zless_queue_pair::<LEQUAL, VRS>(
-            tri, qx, qy, w1a, w2a, cov_a, cur_a, w1b, w2b, cov_b, cur_b, src,
+        self.zless_queue_pair::<VRS>(
+            tri, qx, qy, w1a, w2a, cov_a, cur_a, w1b, w2b, cov_b, cur_b, src, lequal,
         );
     }
 }

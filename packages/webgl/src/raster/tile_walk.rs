@@ -283,17 +283,18 @@ fn quad_center_lane(w: Lane4) -> f32 {
 
 /// One quad of the read-only early-Z walk. Outlined so the span loop keeps no vectors
 /// live across the batch flush call; `covered`, `interior`, and `finite_depth` pack into
-/// `flags` bit 0, 1, and 2 so every (CMP, VRS) monomorphization is shared by both
-/// `COVERED` variants and stays out of line.
+/// `flags` bit 0, 1, and 2, and the depth func and VRS mode are runtime arguments.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn read_only_quad<const CMP: u8, const VRS: bool>(
+fn read_only_quad(
     r: &mut Raster<'_>,
     tri: &PreparedTri,
     src: &[f32],
     qx: i32,
     qy: i32,
     flags: u32,
+    cmp: u8,
+    vrs: bool,
 ) {
     let covered = flags & 1 != 0;
     let interior = flags & 2 != 0;
@@ -382,9 +383,9 @@ fn read_only_quad<const CMP: u8, const VRS: bool>(
     } else {
         sanitize_depth_lane(z)
     };
-    let pass = if CMP == READ_ONLY_EQUAL {
+    let pass = if cmp == READ_ONLY_EQUAL {
         zl.eq(cur)
-    } else if CMP == READ_ONLY_GREATER {
+    } else if cmp == READ_ONLY_GREATER {
         zl.gt(cur)
     } else {
         zl.ge(cur)
@@ -402,7 +403,7 @@ fn read_only_quad<const CMP: u8, const VRS: bool>(
     let m0 = 0u32.wrapping_sub(u32::from(ok_bits & 0b0011 != 0));
     let m1 = 0u32.wrapping_sub(u32::from(ok_bits & 0b1100 != 0));
     let row_mask = (row_bits & m0) | (next_row_bits & m1);
-    if VRS {
+    if vrs {
         let q = r.batch.vrs_quads;
         let lane = q & 3;
         let stage_len = r.batch.vrs_stage_len;
@@ -446,44 +447,8 @@ fn read_only_quad<const CMP: u8, const VRS: bool>(
     }
 }
 
-/// Runtime-indexed read-only span dispatch, so `wasm-opt` keeps each span out of the
-/// `tile_walk_*` dispatcher and gives every monomorphization its own frame.
-type ReadOnlySpanFn = for<'a, 'b> fn(&'a mut Raster<'b>, &PreparedTri, i32, i32, i32, i32, u16);
-
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn read_only_span_entry<const COVERED: bool, const CMP: u8, const VRS: bool>(
-    r: &mut Raster<'_>,
-    tri: &PreparedTri,
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-    skip_blocks: u16,
-) {
-    r.read_only_span::<COVERED, CMP, VRS>(tri, x0, y0, x1, y1, skip_blocks);
-}
-
-/// Index is `(covered << 1) | vrs`.
-const READ_ONLY_SPANS_EQUAL: [ReadOnlySpanFn; 4] = [
-    read_only_span_entry::<false, READ_ONLY_EQUAL, false>,
-    read_only_span_entry::<false, READ_ONLY_EQUAL, true>,
-    read_only_span_entry::<true, READ_ONLY_EQUAL, false>,
-    read_only_span_entry::<true, READ_ONLY_EQUAL, true>,
-];
-const READ_ONLY_SPANS_GREATER: [ReadOnlySpanFn; 4] = [
-    read_only_span_entry::<false, READ_ONLY_GREATER, false>,
-    read_only_span_entry::<false, READ_ONLY_GREATER, true>,
-    read_only_span_entry::<true, READ_ONLY_GREATER, false>,
-    read_only_span_entry::<true, READ_ONLY_GREATER, true>,
-];
-const READ_ONLY_SPANS_GEQUAL: [ReadOnlySpanFn; 4] = [
-    read_only_span_entry::<false, READ_ONLY_GEQUAL, false>,
-    read_only_span_entry::<false, READ_ONLY_GEQUAL, true>,
-    read_only_span_entry::<true, READ_ONLY_GEQUAL, false>,
-    read_only_span_entry::<true, READ_ONLY_GEQUAL, true>,
-];
-
+/// Runtime-indexed Hi-Z skip dispatch for `EQUAL`, so `wasm-opt` keeps the skip out of the
+/// read-only dispatcher.
 type EqualHizSkipFn = for<'a> fn(&Raster<'a>, &PreparedTri, i32, i32, i32, i32) -> u16;
 
 fn equal_hiz_skip_a(r: &Raster<'_>, tri: &PreparedTri, x0: i32, y0: i32, x1: i32, y1: i32) -> u16 {
@@ -522,14 +487,7 @@ impl<'a> Raster<'a> {
             0
         };
         let covered = (x1 - x0) >= 4 && (y1 - y0) >= 4 && box_interior(tri, x0, y0, x1, y1);
-        let code = (usize::from(covered) << 1) | usize::from(self.vrs);
-        if CMP == READ_ONLY_EQUAL {
-            READ_ONLY_SPANS_EQUAL[code](self, tri, x0, y0, x1, y1, skip_blocks);
-        } else if CMP == READ_ONLY_GREATER {
-            READ_ONLY_SPANS_GREATER[code](self, tri, x0, y0, x1, y1, skip_blocks);
-        } else {
-            READ_ONLY_SPANS_GEQUAL[code](self, tri, x0, y0, x1, y1, skip_blocks);
-        }
+        self.read_only_span(tri, x0, y0, x1, y1, skip_blocks, covered, CMP, self.vrs);
         self.finish_staged_vrs(tri);
     }
 
@@ -604,7 +562,7 @@ impl<'a> Raster<'a> {
     /// One clipped box of the read-only early-Z walk, row by row.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn read_only_span<const COVERED: bool, const CMP: u8, const VRS: bool>(
+    pub(super) fn read_only_span(
         &mut self,
         tri: &PreparedTri,
         x0: i32,
@@ -612,6 +570,9 @@ impl<'a> Raster<'a> {
         x1: i32,
         y1: i32,
         skip_blocks: u16,
+        covered: bool,
+        cmp: u8,
+        vrs: bool,
     ) {
         let stride = self.ctx.vary_stride;
         let vary = self.vary;
@@ -636,7 +597,7 @@ impl<'a> Raster<'a> {
         let x_start = x0 & !1;
         let x_int0 = (x0 + 1) & !1;
         let x_int1 = x1 - 1;
-        let base_flags = u32::from(COVERED) | (u32::from(finite_depth) << 2);
+        let base_flags = u32::from(covered) | (u32::from(finite_depth) << 2);
         self.batch.front = tri.front_facing;
         let mut qy = y0 & !1;
         while qy < y1 {
@@ -683,7 +644,7 @@ impl<'a> Raster<'a> {
                 }
                 let interior = row_interior && qx >= x_int0 && qx < x_int1;
                 let flags = base_flags | (u32::from(interior) << 1);
-                read_only_quad::<CMP, VRS>(self, tri, src, qx, qy, flags);
+                read_only_quad(self, tri, src, qx, qy, flags, cmp, vrs);
                 qx += 2;
             }
             qy += 2;
@@ -704,11 +665,7 @@ impl<'a> Raster<'a> {
         }
         zless_tri(&mut self.zless, tri, x0, y0, x1, y1);
         let covered = (x1 - x0) >= 4 && (y1 - y0) >= 4 && box_interior(tri, x0, y0, x1, y1);
-        if covered {
-            self.depth_only_span::<LEQUAL, true>(tri, x0, y0, x1, y1);
-        } else {
-            self.depth_only_span::<LEQUAL, false>(tri, x0, y0, x1, y1);
-        }
+        self.depth_only_span(tri, x0, y0, x1, y1, LEQUAL, covered);
         self.tighten_hiz(tri);
     }
 
@@ -716,17 +673,20 @@ impl<'a> Raster<'a> {
     /// the early-Z opaque walk. The quad body is inlined so the cache depth slice, row
     /// bits, and Hi-Z coverage stay in locals across the whole row.
     #[inline(never)]
-    pub(super) fn depth_only_span<const LEQUAL: bool, const COVERED: bool>(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn depth_only_span(
         &mut self,
         tri: &PreparedTri,
         x0: i32,
         y0: i32,
         x1: i32,
         y1: i32,
+        lequal: bool,
+        covered: bool,
     ) {
         let tile = *self.tile;
         let (tile_x, tile_y) = (tile.x, tile.y);
-        let skip_blocks = self.hiz_skip_mask::<LEQUAL>(tri);
+        let skip_blocks = self.hiz_skip_mask(tri, lequal);
         let bx0 = ((x0 - tile_x) >> 3) as u32;
         let bx1 = ((x1 - 1 - tile_x) >> 3) as u32;
         let x_blocks = ((1u16 << (bx1 - bx0 + 1)) - 1) << bx0;
@@ -801,7 +761,7 @@ impl<'a> Raster<'a> {
                     continue;
                 }
                 let interior = row_interior && qx >= x_int0 && qx < x_int1;
-                let (cov_bits, e0, e2) = if COVERED {
+                let (cov_bits, e0, e2) = if covered {
                     let mut cov = 0xF;
                     if !interior && (qx < bx0 || qx + 1 >= bx1 || qy < by0 || qy + 1 >= by1) {
                         if qx < bx0 {
@@ -870,7 +830,7 @@ impl<'a> Raster<'a> {
                     sanitize_depth_lane(z)
                 };
                 let cur = cached_depth_quad(cache, ly, row_base, lx, interior);
-                let pass = if LEQUAL { zl.le(cur) } else { zl.lt(cur) };
+                let pass = if lequal { zl.le(cur) } else { zl.lt(cur) };
                 let ok_bits = cov_bits & pass.bitmask();
                 if ok_bits == 0 {
                     qx += 2;

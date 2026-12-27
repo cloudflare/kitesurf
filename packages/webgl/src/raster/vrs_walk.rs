@@ -214,13 +214,26 @@ impl<'a> Raster<'a> {
     /// Covered interior super-quad with depth and SIMD early-Z: every sub-quad is inside the
     /// triangle box, so coverage is fixed and the four sub-quads share two row edge terms.
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn vrs_eval_superquad_covered<const LEQUAL: bool>(
         &mut self,
         tri: &PreparedTri,
         sx: i32,
         sy: i32,
         lane_count: usize,
+    ) -> bool {
+        self.vrs_eval_superquad_covered_impl(tri, sx, sy, lane_count, LEQUAL)
+    }
+
+    /// Runtime depth-func body of `vrs_eval_superquad_covered`, shared by both wrappers.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn vrs_eval_superquad_covered_impl(
+        &mut self,
+        tri: &PreparedTri,
+        sx: i32,
+        sy: i32,
+        lane_count: usize,
+        lequal: bool,
     ) -> bool {
         let Some(cache) = self.cache.as_deref() else {
             return self.vrs_eval_superquad_no_cache(
@@ -233,7 +246,7 @@ impl<'a> Raster<'a> {
                 sy,
                 1 | 2 | 4 | 8 | 64,
                 lane_count,
-                LEQUAL,
+                lequal,
             );
         };
         let tile = *self.tile;
@@ -289,7 +302,7 @@ impl<'a> Raster<'a> {
             } else {
                 d0
             };
-            let pass = if LEQUAL { zl.le(cur) } else { zl.lt(cur) };
+            let pass = if lequal { zl.le(cur) } else { zl.lt(cur) };
             let ok_bits = pass.bitmask();
             self.batch.vrs_mask[at] = 0x0F | ((ok_bits as u16 & 0xFF) << 8);
             if ok_bits != 0 {
@@ -319,6 +332,25 @@ impl<'a> Raster<'a> {
         flags: u32,
         lane_count: usize,
     ) -> bool {
+        self.vrs_eval_superquad_impl(tri, sx, sy, x0, y0, x1, y1, flags, lane_count, LEQUAL)
+    }
+
+    /// Runtime depth-func body of `vrs_eval_superquad`, shared by both wrappers.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn vrs_eval_superquad_impl(
+        &mut self,
+        tri: &PreparedTri,
+        sx: i32,
+        sy: i32,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        flags: u32,
+        lane_count: usize,
+        lequal: bool,
+    ) -> bool {
         // Bit 0 covered, bit 1 needs_z, bit 2 has_pixel_test, bit 3 simd_z, bit 5 front,
         // bit 6 interior (every sub-quad lies inside the clipped box).
         let covered = flags & 1 != 0;
@@ -340,7 +372,7 @@ impl<'a> Raster<'a> {
         let inv_area = self.consts.inv_area;
         let Some(cache) = self.cache.as_deref() else {
             return self.vrs_eval_superquad_no_cache(
-                tri, sx, sy, x0, y0, x1, y1, flags, lane_count, LEQUAL,
+                tri, sx, sy, x0, y0, x1, y1, flags, lane_count, lequal,
             );
         };
         let tile = *self.tile;
@@ -405,7 +437,7 @@ impl<'a> Raster<'a> {
             let ok_bits = if use_simd_depth && cov_bits != 0 {
                 let zl = sanitize_depth_lane(z);
                 let cur = load_depth_quad_masked(cache, tile, qx, qy);
-                let pass = if LEQUAL { zl.le(cur) } else { zl.lt(cur) };
+                let pass = if lequal { zl.le(cur) } else { zl.lt(cur) };
                 cov_bits & pass.bitmask()
             } else {
                 cov_bits

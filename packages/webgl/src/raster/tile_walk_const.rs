@@ -371,13 +371,29 @@ impl<'a> Raster<'a> {
         y1: i32,
         interior: bool,
     ) -> bool {
+        self.tile_tri_opaque_const_impl(tri, x0, y0, x1, y1, interior, LEQUAL)
+    }
+
+    /// Runtime depth-func body of `tile_tri_opaque_const`, shared by both `LEQUAL` wrappers.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn tile_tri_opaque_const_impl(
+        &mut self,
+        tri: &PreparedTri,
+        x0: i32,
+        y0: i32,
+        x1: i32,
+        y1: i32,
+        interior: bool,
+        lequal: bool,
+    ) -> bool {
         let Some(px) = self.const_color_px(tri) else {
             return false;
         };
         if !tri.inv_area.is_finite() {
             return false;
         }
-        let skip_blocks = self.hiz_skip_mask::<LEQUAL>(tri);
+        let skip_blocks = self.hiz_skip_mask(tri, lequal);
         if self.pending_len() > 0 {
             self.flush();
         }
@@ -389,7 +405,7 @@ impl<'a> Raster<'a> {
         };
         if interior && const_z.is_some() && skip_blocks == 0 {
             let z = const_z.unwrap_or(0.0);
-            self.tile_const_z_interior::<LEQUAL>(tri, x0, y0, x1, y1, px, z.to_bits());
+            self.tile_const_z_interior(tri, x0, y0, x1, y1, px, z.to_bits(), lequal);
             return true;
         }
         let const_zraw = if tri.z[0] == tri.z[1] && tri.z[1] == tri.z[2] && tri.z[0].is_finite() {
@@ -400,9 +416,9 @@ impl<'a> Raster<'a> {
         if const_span_safe(tri) {
             match const_zraw {
                 Some(_) => {
-                    self.tile_const_color_span::<LEQUAL, true>(tri, x0, y0, x1, y1, px, skip_blocks)
+                    self.tile_const_color_span::<true>(tri, x0, y0, x1, y1, px, skip_blocks, lequal)
                 }
-                None => self.tile_const_color_span::<LEQUAL, false>(
+                None => self.tile_const_color_span::<false>(
                     tri,
                     x0,
                     y0,
@@ -410,6 +426,7 @@ impl<'a> Raster<'a> {
                     y1,
                     px,
                     skip_blocks,
+                    lequal,
                 ),
             }
             return true;
@@ -475,7 +492,7 @@ impl<'a> Raster<'a> {
     /// Interior constant-depth constant-color fill: direct rows or 4-wide depth compare.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn tile_const_z_interior<const LEQUAL: bool>(
+    pub(super) fn tile_const_z_interior(
         &mut self,
         tri: &PreparedTri,
         x0: i32,
@@ -484,6 +501,7 @@ impl<'a> Raster<'a> {
         y1: i32,
         px: [u8; 4],
         z_bits: u32,
+        lequal: bool,
     ) {
         let z = f32::from_bits(z_bits);
         let tile = *self.tile;
@@ -499,9 +517,9 @@ impl<'a> Raster<'a> {
             .as_ref()
             .is_some_and(|cache| cache.depth_clean && cache.dirty_depth == 0);
         let clear = self.target.clear_depth_val();
-        let passes_clear = if LEQUAL { z <= clear } else { z < clear };
+        let passes_clear = if lequal { z <= clear } else { z < clear };
         if !(clean && passes_clear) {
-            self.tile_const_z_interior_depth::<LEQUAL>(tri, x0, y0, x1, y1, px, z_bits);
+            self.tile_const_z_interior_depth(tri, x0, y0, x1, y1, px, z_bits, lequal);
             return;
         }
         #[cfg(test)]
@@ -564,7 +582,7 @@ impl<'a> Raster<'a> {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn tile_const_z_interior_depth<const LEQUAL: bool>(
+    pub(super) fn tile_const_z_interior_depth(
         &mut self,
         tri: &PreparedTri,
         x0: i32,
@@ -573,6 +591,7 @@ impl<'a> Raster<'a> {
         y1: i32,
         px: [u8; 4],
         z_bits: u32,
+        lequal: bool,
     ) {
         let z = f32::from_bits(z_bits);
         let tile = *self.tile;
@@ -604,14 +623,14 @@ impl<'a> Raster<'a> {
                         cache.depth[(idx + 2) & TILE_MASK],
                         cache.depth[(idx + 3) & TILE_MASK],
                     );
-                    let pass = if LEQUAL { zl.le(cur) } else { zl.lt(cur) };
+                    let pass = if lequal { zl.le(cur) } else { zl.lt(cur) };
                     row_pass |= (pass.bitmask() & 0xF) << (col as u32);
                     x += 4;
                 }
                 while x < x1 {
                     let col = (x - tile.x) as usize;
                     let idx = (row * TILE_STRIDE + col) & TILE_MASK;
-                    let pass = if LEQUAL {
+                    let pass = if lequal {
                         z <= cache.depth[idx]
                     } else {
                         z < cache.depth[idx]
@@ -665,7 +684,7 @@ impl<'a> Raster<'a> {
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn tile_const_color_span<const LEQUAL: bool, const CONST_Z: bool>(
+    pub(super) fn tile_const_color_span<const CONST_Z: bool>(
         &mut self,
         tri: &PreparedTri,
         x0: i32,
@@ -674,6 +693,7 @@ impl<'a> Raster<'a> {
         y1: i32,
         px: [u8; 4],
         skip_blocks: u16,
+        lequal: bool,
     ) {
         let tile = *self.tile;
         let clean_skip = CONST_Z && {
@@ -687,7 +707,7 @@ impl<'a> Raster<'a> {
                 false
             } else {
                 let zl = zraw.clamp(0.0, 1.0);
-                if LEQUAL {
+                if lequal {
                     zl <= clear
                 } else {
                     zl < clear
@@ -773,8 +793,11 @@ impl<'a> Raster<'a> {
                 }
                 let row_pass = if CONST_Z {
                     let z_const = sanitize_depth(tri.z[0] + tri.depth_bias);
-                    let packed =
-                        const_z_row_pass::<LEQUAL>(cache, tile, lo, hi, py, z_const, skip_blocks);
+                    let packed = if lequal {
+                        const_z_row_pass::<true>(cache, tile, lo, hi, py, z_const, skip_blocks)
+                    } else {
+                        const_z_row_pass::<false>(cache, tile, lo, hi, py, z_const, skip_blocks)
+                    };
                     #[cfg(test)]
                     {
                         cache.hiz_skips += (packed >> 32) as usize;
@@ -798,7 +821,7 @@ impl<'a> Raster<'a> {
                             let lx = (px_x - tile.x) as usize;
                             let idx = (base + lx) & TILE_MASK;
                             let zl = const_sloped_z(tri, px_x, py);
-                            let pass = if LEQUAL {
+                            let pass = if lequal {
                                 zl <= cache.depth[idx]
                             } else {
                                 zl < cache.depth[idx]
