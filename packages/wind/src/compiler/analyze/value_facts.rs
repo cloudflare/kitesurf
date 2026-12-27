@@ -15,7 +15,7 @@ use crate::cold_sort::cold_sort_indices;
 use crate::compiler::emit::Compiler;
 use crate::compiler::expr::{compound_binary, unwrap_paren};
 use crate::compiler::scope::BindingKind;
-use crate::compiler::scope::analysis::{self, Facts, Visit, visit_function};
+use super::walk::{self as analysis, Facts};
 use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 use crate::tuning;
@@ -73,7 +73,7 @@ impl Fact {
 #[derive(Default)]
 pub(crate) struct LocalFacts {
     owner: Option<FnId>,
-    pub(super) open_handlers: u32,
+    pub(crate) open_handlers: u32,
     /// Set when `owner` is `None` only because the function encloses inner functions or classes.
     /// Checked lazily to tell uncaptured locals apart from captured ones.
     enclosing: Option<FnId>,
@@ -150,7 +150,7 @@ impl Compiler<'_> {
     }
 
     /// Returns the cached facts of function `id`, walking it when needed.
-    fn facts_for(&mut self, id: FnId) -> Rc<Facts> {
+    pub(crate) fn facts_for(&mut self, id: FnId) -> Rc<Facts> {
         if let Some(facts) = self.facts.get(&id) {
             return Rc::clone(facts);
         }
@@ -265,19 +265,32 @@ impl Compiler<'_> {
         }))
     }
 
+    /// Counts how often each tracked variable runs, with loops counting for more.
+    pub(crate) fn use_weights(
+        &self,
+        id: FnId,
+        variables: &[(Atom, BindingKind)],
+    ) -> FxHashMap<Atom, u64> {
+        // Only these names count, because the function can contain a whole library.
+        // A weight for each name in there would take longer than compiling it.
+        analysis::function_facts(
+            self.arena,
+            id,
+            self.atom_eval,
+            self.atom_arguments,
+            Some(variables),
+        )
+        .uses
+        .unwrap_or_default()
+    }
+
     /// Moves the variables that run most often to the front. The first ones get the registers
     /// that every instruction can name, and the others need a copy for each use.
     pub(crate) fn order_by_use(&self, id: FnId, variables: &mut [(Atom, BindingKind)]) {
-        // Only these names count, because the function can contain a whole library.
-        // A weight for each name in there would take longer than compiling it.
-        let mut uses = Uses {
-            weights: variables.iter().map(|&(atom, _)| (atom, 0)).collect(),
-            depth: 0,
-        };
-        visit_function(self.arena, id, self.atom_eval, &mut uses);
+        let weights_map = self.use_weights(id, variables);
         let weights: Vec<u64> = variables
             .iter()
-            .map(|&(atom, _)| uses.weights.get(&atom).copied().unwrap_or(0))
+            .map(|&(atom, _)| weights_map.get(&atom).copied().unwrap_or(0))
             .collect();
         let mut order: Vec<usize> = (0..variables.len()).collect();
         cold_sort_indices(&mut order, &mut |left, right| {
@@ -293,28 +306,6 @@ impl Compiler<'_> {
 
     pub(crate) fn makes_closures(&self, expr: ExprId) -> bool {
         analysis::makes_closures(self.arena, expr, self.atom_eval)
-    }
-}
-
-/// Counts the references to each tracked variable, with loops counting for more.
-struct Uses {
-    weights: FxHashMap<Atom, u64>,
-    depth: u32,
-}
-
-impl Visit for Uses {
-    fn identifier(&mut self, atom: Atom, _: u32) {
-        if let Some(weight) = self.weights.get_mut(&atom) {
-            *weight += 1 << (3 * self.depth.min(8));
-        }
-    }
-
-    fn enter_loop(&mut self) {
-        self.depth += 1;
-    }
-
-    fn leave_loop(&mut self) {
-        self.depth -= 1;
     }
 }
 

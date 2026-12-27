@@ -170,7 +170,7 @@ fn unpack_typed_array(
     {
         let kind = (fast & 0xF) as u8;
         for i in 0..count {
-            let value = super::resume::typed_array::read_dense_typed_elem(bytes, kind, i)
+            let value = crate::vm::iter::seq::read_dense_typed_elem(bytes, kind, i)
                 .unwrap_or(Value::UNDEFINED);
             vm.regs[dst + i] = value;
         }
@@ -569,7 +569,7 @@ fn read_typed_elem(vm: &Vm, target: ObjectId, pos: usize) -> Value {
     let Some(bytes) = vm.heap.array_buffers.bytes_raw(fast >> 4) else {
         return Value::UNDEFINED;
     };
-    super::resume::typed_array::read_dense_typed_elem(bytes, (fast & 0xF) as u8, pos)
+    crate::vm::iter::seq::read_dense_typed_elem(bytes, (fast & 0xF) as u8, pos)
         .unwrap_or(Value::UNDEFINED)
 }
 

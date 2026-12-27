@@ -237,7 +237,6 @@ fn empty_placeholder() -> Vm {
         stack_base: 0,
         stack_weight: 0,
         tier_up_yields: 0,
-        iterators: Vec::new(),
         proto_cache: super::ic::ProtoCache::empty(),
         name_lists: super::name_lists::NameLists::empty_placeholder(),
         constructor_shapes: super::instance_of::ConstructorShapes::default(),

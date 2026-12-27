@@ -362,7 +362,7 @@ fn is_update_instruction(vm: &Vm, pc: u32, imm: i32) -> bool {
     let target = pc as usize;
     let mut cursor = 0usize;
     while cursor < target {
-        let width = crate::compiler::instruction_words(code[cursor]);
+        let width = crate::compiler::bytecode::decode::instruction_words(code[cursor]);
         if cursor + width == target {
             return code[cursor] == want;
         }

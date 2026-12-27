@@ -9,8 +9,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 use crate::atom::Atom;
+use crate::compiler::bytecode::decode::instruction_words;
 use crate::compiler::bytecode::{ChunkBody, Opcode, encode_abx};
-use crate::compiler::instruction_words;
 use crate::heap::{FLAG_IS_PROTO, ObjectKind};
 use crate::value::{ShapeId, Value};
 

@@ -64,7 +64,7 @@ fn chunk_needs_home(chunks: &ChunkArena, chunk: ChunkId) -> bool {
         {
             return true;
         }
-        pc += crate::compiler::verify::instruction_words(word).max(1);
+        pc += crate::compiler::bytecode::decode::instruction_words(word).max(1);
     }
     for &child in body.child_chunks() {
         let Some(entry) = chunks.get(child) else {
@@ -405,6 +405,7 @@ impl<'a> Compiler<'a> {
             ctor_samples: 0,
             source_id: 0,
         };
+        #[cfg(any(debug_assertions, test, feature = "verify-bytecode"))]
         debug_assert!(crate::compiler::verify_chunk(&body).is_ok());
         Some(self.chunks.push(body))
     }

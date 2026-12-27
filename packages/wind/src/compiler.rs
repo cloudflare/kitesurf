@@ -20,7 +20,7 @@ pub mod lazy;
 pub mod lazy_store;
 pub(crate) mod lazy_table;
 mod lazy_snapshot;
-mod local_facts;
+pub(crate) mod analyze;
 mod module;
 mod operand_order;
 mod pattern;
@@ -33,13 +33,16 @@ pub(crate) mod spill;
 mod stmt;
 pub(crate) mod swap;
 mod tail_loop;
+#[cfg(any(debug_assertions, test, feature = "verify-bytecode"))]
 mod verify;
 #[cfg(test)]
 mod tests;
 
+#[cfg(any(debug_assertions, test, feature = "verify-bytecode"))]
 pub use emit::verify_chunk;
 pub use swap::{deserialize_chunk, evict_chunk, evict_chunk_round, restore_chunk, serialize_chunk};
-pub(crate) use verify::{instruction_words, jump_target};
+#[cfg(test)]
+pub(crate) use bytecode::decode::instruction_words;
 
 use crate::atom::AtomTable;
 use crate::branchless::branchless_lower_bound;

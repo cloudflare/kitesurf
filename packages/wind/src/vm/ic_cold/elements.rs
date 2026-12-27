@@ -123,7 +123,7 @@ pub(crate) fn set_elem_slow(
 ) -> OpResult {
     crate::vm::call::store_pc(vm, instr_pc + 1);
     let strict = is_strict_frame(vm);
-    if crate::vm::cold_ops::is_global_object(vm, target) {
+    if crate::vm::ext::is_global_object(vm, target) {
         let atom = match crate::vm::ops::value_to_atom(vm, host, key) {
             Ok(atom) => atom,
             Err(error) => return exception::raise_error(vm, instr_pc, error),
@@ -131,7 +131,7 @@ pub(crate) fn set_elem_slow(
         return match property::set_property(vm, host, target, atom, value, strict) {
             Ok(written) => {
                 if written {
-                    crate::vm::cold_ops::sync_global_write(vm, atom, value);
+                    crate::vm::ext::sync_global_write(vm, atom, value);
                 }
                 OpResult::Value(Value::TRUE)
             }

@@ -5,7 +5,7 @@
 //! Classifies how a function uses a simple rest parameter so the compiler can
 //! keep its elements in registers when no eager array is needed.
 
-use super::ast_scan::{AstScan, walk_class, walk_expr, walk_function, walk_stmt};
+use super::walk::{AstScan, scan_class, scan_expr, scan_function, scan_stmt};
 use crate::atom::Atom;
 use crate::compiler::emit::Compiler;
 use crate::nesting::NestingGuard;
@@ -13,14 +13,14 @@ use crate::parser::PError as JsError;
 use crate::parser::ast::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum RestUse {
+pub(crate) enum RestUse {
     Array,
     LengthOnly,
     Kept,
 }
 
 impl Compiler<'_> {
-    pub(super) fn rest_param_use(&self, fn_id: FnId, rest_atom: Atom) -> RestUse {
+    pub(crate) fn rest_param_use(&self, fn_id: FnId, rest_atom: Atom) -> RestUse {
         let Some(func) = self.arena.functions.get(fn_id.0 as usize) else {
             return RestUse::Array;
         };
@@ -56,7 +56,7 @@ struct RestScan<'a> {
 impl RestScan<'_> {
     fn run(mut self, func: &FunctionAst) -> RestUse {
         let arena = self.arena;
-        let _ = walk_function(&mut self, arena, func, ());
+        let _ = scan_function(&mut self, arena, func, ());
         if self.disqualified {
             return RestUse::Array;
         }
@@ -191,12 +191,12 @@ impl AstScan for RestScan<'_> {
 
     fn expr(&mut self, id: ExprId, ctx: (), write: bool) -> Result<(), JsError> {
         let arena = self.arena;
-        walk_expr(self, arena, id, ctx, write)
+        scan_expr(self, arena, id, ctx, write)
     }
 
     fn stmt(&mut self, id: StmtId, ctx: ()) -> Result<(), JsError> {
         let arena = self.arena;
-        walk_stmt(self, arena, id, ctx)
+        scan_stmt(self, arena, id, ctx)
     }
 
     fn nested_function(&mut self, id: FnId, ctx: ()) -> Result<(), JsError> {
@@ -205,14 +205,14 @@ impl AstScan for RestScan<'_> {
             return Ok(());
         };
         self.nested += 1;
-        walk_function(self, arena, func, ctx)?;
+        scan_function(self, arena, func, ctx)?;
         self.nested -= 1;
         Ok(())
     }
 
     fn class(&mut self, id: ClassId, ctx: ()) -> Result<(), JsError> {
         let arena = self.arena;
-        walk_class(self, arena, id, ctx)
+        scan_class(self, arena, id, ctx)
     }
 
     fn declare_ident(&mut self, atom: Atom, _ctx: ()) {

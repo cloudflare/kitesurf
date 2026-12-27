@@ -43,7 +43,7 @@ impl FuncCtx {
             return false;
         };
         let op = decode_op(word);
-        let width = crate::compiler::instruction_words(word);
+        let width = crate::compiler::bytecode::decode::instruction_words(word);
         if pc + width != end {
             return false;
         }

@@ -489,7 +489,7 @@ fn flatten_plain(
             Ok(true)
         }
         ObjectKind::Map => flatten_plain_map(vm, host, id, root_items, out),
-        ObjectKind::TypedArray => super::resume::typed_array::flatten_plain_typed(vm, id, out),
+        ObjectKind::TypedArray => crate::vm::iter::seq::flatten_plain_typed(vm, id, out),
         ObjectKind::Ordinary => {
             if let Some((target, kind, index)) = plain_array_iterator(vm, id) {
                 return flatten_array_iterator(vm, id, target, kind, index, root_items, out);
@@ -572,7 +572,7 @@ pub(crate) fn collect_plain(
                 if rx_iter.is_some() { return Ok(rx_iter); }
             }
             ObjectKind::TypedArray => {
-                if let Some(array) = super::resume::typed_array::clone_plain_typed(vm, header)? {
+                if let Some(array) = crate::vm::iter::seq::clone_plain_typed(vm, header)? {
                     return Ok(Some(array));
                 }
             }

@@ -28,7 +28,7 @@ pub(super) fn global_eval(
     let Some(string) = value.as_string() else {
         return Ok(value);
     };
-    crate::vm::cold_ops::indirect_eval(vm, host, string)
+    crate::vm::ext::indirect_eval(vm, host, string)
 }
 
 #[optimize(size)]

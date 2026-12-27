@@ -635,7 +635,7 @@ pub(crate) fn pushes_ext_frame(op: u8) -> bool {
 }
 
 /// Enters `SuperConstruct`, `InitFields`, or spread calls on the active VM slot.
-/// Returning `NONE` leaves state untouched so `cold_ops::exec_ext` takes over.
+/// Returning `NONE` leaves state untouched so `ext::cold_step` takes over.
 #[inline(always)]
 pub(crate) fn push_class_ext_resume(
     vm: &mut Vm,

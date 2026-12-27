@@ -167,7 +167,7 @@ pub(super) fn write_symbol(vm: &mut Vm, id: ObjectId, symbol: SymbolId, value: V
         && crate::vm::property::add_computed(vm, id, header, atom, value).is_ok()
 }
 
-/// Evaluates `symbol in target` inside `loop_ops::run` via `ProtoCache` without `exec_ext`.
+/// Evaluates `symbol in target` inside `ext::fast_step` via `ProtoCache` without `ext::exec`.
 /// Proxies, host objects, globals, non-object targets, and private names bail to `exec_ext`.
 #[inline(never)]
 #[optimize(size)]

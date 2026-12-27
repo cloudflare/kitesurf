@@ -5,10 +5,11 @@
 //! Module source compilation and bytecode rewriting for live bindings.
 
 use crate::atom::Atom;
+use crate::compiler::bytecode::decode::instruction_words;
 use crate::compiler::bytecode::{
     ChunkBody, ExtOp, Opcode, decode_a, decode_bx, decode_op, encode_abc, encode_abx,
 };
-use crate::compiler::{compile_linked_module, instruction_words};
+use crate::compiler::compile_linked_module;
 use crate::error::{ErrorKind, JsError, Span};
 use crate::module::graph::{BindingName, ModuleGraph, ModuleId, ModuleStaticInfo, extract_module_info};
 use crate::module::namespace::mangle_atom;

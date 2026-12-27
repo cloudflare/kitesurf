@@ -337,7 +337,7 @@ impl<'a> Compiler<'a> {
         Ok(())
     }
 
-    pub(super) fn is_direct_eval_callee(&self, mut callee: ExprId) -> bool {
+    pub(crate) fn is_direct_eval_callee(&self, mut callee: ExprId) -> bool {
         while let ExprKind::Paren { inner } = self.arena.expr(callee).kind {
             callee = inner;
         }

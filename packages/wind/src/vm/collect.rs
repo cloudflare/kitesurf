@@ -186,9 +186,6 @@ impl Vm {
         for &value in self.handle_stack.iter().chain(&self.kept_targets) {
             visit(value);
         }
-        for state in self.iterators.iter().flatten() {
-            state.visit(visit);
-        }
         for cold in &self.cold_frames {
             visit(cold.new_target);
             if let Some(id) = cold.arguments_obj {
