@@ -159,6 +159,8 @@ pub(super) const FIXED_SRC_ALPHA_ONE_KEEP: u8 = 5;
 
 /// Const-generic dispatch code for the saturating `ONE`/`ONE` cached blend, kept distinct
 /// from the fixed-point family codes `0..=5` that share the same loop template.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub(super) const BLEND_QUAD_ONE_ONE: u8 = 6;
 
 /// Maps a fast blend kind to its fixed-point family code, or `None` for the other formulas.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
