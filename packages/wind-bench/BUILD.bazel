@@ -4,25 +4,33 @@ load("//bazel:executors.bzl", "RUST", "RUST_LTO")
 load("//bazel:rust_checks.bzl", "rust_comments_test", "rust_lint_tests", "rust_nesting_test")
 load(":workloads.bzl", "PAGES", "WORKLOADS")
 
+_ALLOCATOR = [
+    "//packages/core:src/small_alloc.rs",
+    "//packages/core:src/swap_alloc.rs",
+    "//packages/core:src/talc_heap.rs",
+]
+
 [
     rust_shared_library(
         name = name,
-        srcs = ["lib.rs"],
+        srcs = ["lib.rs"] + (_ALLOCATOR if shipped_allocator else []),
         crate_name = "wind_bench",
         crate_root = "lib.rs",
         edition = "2024",
         exec_properties = exec_properties,
         platform = platform,
-        rustc_flags = rustc_flags,
+        rustc_flags = rustc_flags + ["--check-cfg=cfg(shipped_allocator)"] +
+                      (["--cfg=shipped_allocator"] if shipped_allocator else []),
         tags = ["manual"],
         deps = [
             "//packages/wind:wind_standalone",
+            "@crates//:talc",
             "@crates//:wasm-bindgen",
         ],
     )
-    for name, platform, rustc_flags, exec_properties in [
-        ("wind_bench", "//bazel/rust:wasm32_unwind", ["-Clto=fat"], RUST_LTO),
-        ("wind_bench_memory", "//bazel/rust:wasm32_memprof", [], {}),
+    for name, platform, rustc_flags, exec_properties, shipped_allocator in [
+        ("wind_bench", "//bazel/rust:wasm32_unwind", ["-Clto=fat"], RUST_LTO, True),
+        ("wind_bench_memory", "//bazel/rust:wasm32_memprof", [], {}, False),
     ]
 ]
 

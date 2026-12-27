@@ -13,6 +13,44 @@ use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::{NativeFnPtr, Vm};
 
+// The allocator of the shipped core, which decides peak memory and much of the speed.
+// The memory profile hooks the default one instead, so it builds without this cfg.
+#[cfg(shipped_allocator)]
+#[allow(dead_code, unsafe_op_in_unsafe_fn, clippy::all)] // core lints it, in edition 2021
+#[path = "../core/src/small_alloc.rs"]
+mod small_alloc;
+#[cfg(shipped_allocator)]
+#[allow(dead_code, unsafe_op_in_unsafe_fn, clippy::all)]
+#[path = "../core/src/swap_alloc.rs"]
+mod swap_alloc;
+#[cfg(shipped_allocator)]
+#[allow(dead_code, unsafe_op_in_unsafe_fn, clippy::all)]
+#[path = "../core/src/talc_heap.rs"]
+mod talc_heap;
+
+#[cfg(shipped_allocator)]
+#[global_allocator]
+static ALLOCATOR: swap_alloc::SwapAlloc = swap_alloc::SwapAlloc;
+
+// Nothing calls the setter. Core exports it too, and without it the linker would drop the
+// checks of the memory budget, which every allocation of a page pays for.
+#[cfg(shipped_allocator)]
+mod allocator_exports {
+    use super::swap_alloc;
+    use wasm_bindgen::prelude::*;
+
+    #[wasm_bindgen]
+    pub fn ks_swap_alloc_stats() -> String {
+        swap_alloc::stats_json()
+    }
+
+    #[wasm_bindgen]
+    pub fn ks_set_swap_budget(bytes: f64) {
+        swap_alloc::set_hook(Some(|| 0));
+        swap_alloc::set_budget(bytes as usize);
+    }
+}
+
 #[wasm_bindgen]
 extern "C" {
     #[wasm_bindgen(js_namespace = performance, js_name = now)]
