@@ -28,6 +28,11 @@ export {
   type CspVerdict,
 } from "./csp.ts";
 export {
+  isForbiddenRequestHeader,
+  isForbiddenRequestHeaderName,
+  isForbiddenResponseHeader,
+} from "./forbidden-headers.ts";
+export {
   committedOriginOfUrl,
   embeddingPolicyVerdict,
   sameCommittedOrigin,

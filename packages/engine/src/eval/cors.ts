@@ -4,6 +4,11 @@
 
 // Implements page-fetch CORS checks, preflight requests, and response-header filtering.
 
+import {
+  isForbiddenRequestHeaderName,
+  isForbiddenResponseHeader,
+} from "@kitesurf/script-gate/forbidden-headers";
+
 export type CredentialsMode = "omit" | "same-origin" | "include";
 
 // A script's crossorigin attribute is an HTML enumerated attribute: its keywords are ASCII
@@ -36,33 +41,7 @@ const SAFELISTED_RESPONSE_HEADERS = new Set([
   "pragma",
 ]);
 
-const FORBIDDEN_RESPONSE_HEADERS = new Set(["set-cookie", "set-cookie2"]);
-
 const PLUMBING_PREFIX = "x-kitesurf-";
-
-const UA_OWNED_REQUEST_HEADERS = new Set([
-  "accept-charset",
-  "accept-encoding",
-  "access-control-request-headers",
-  "access-control-request-method",
-  "connection",
-  "content-length",
-  "cookie",
-  "cookie2",
-  "date",
-  "dnt",
-  "expect",
-  "host",
-  "keep-alive",
-  "origin",
-  "referer",
-  "set-cookie",
-  "te",
-  "trailer",
-  "transfer-encoding",
-  "upgrade",
-  "via",
-]);
 
 const SAFELISTED_METHODS = new Set(["GET", "HEAD", "POST"]);
 
@@ -196,9 +175,8 @@ export function corsUnsafeRequestHeaderNames(headers: Headers): string[] {
   for (const [rawName, value] of headers.entries()) {
     const name = rawName.toLowerCase();
     if (name.startsWith("x-kitesurf-")) continue;
-    if (UA_OWNED_REQUEST_HEADERS.has(name)) continue;
+    if (isForbiddenRequestHeaderName(name)) continue;
     if (fromCacheMode.has(name)) continue;
-    if (name.startsWith("proxy-") || name.startsWith("sec-")) continue;
     if (!isSafelistedRequestHeader(name, value)) unsafe.add(name);
   }
   return [...unsafe].sort();
@@ -220,7 +198,7 @@ export function filterCorsResponseHeaders(headers: Headers, credentialsInclude: 
   const out = new Headers();
   for (const [name, value] of headers.entries()) {
     const lower = name.toLowerCase();
-    if (FORBIDDEN_RESPONSE_HEADERS.has(lower)) continue;
+    if (isForbiddenResponseHeader(name)) continue;
     if (lower.startsWith(PLUMBING_PREFIX)) continue;
     if (SAFELISTED_RESPONSE_HEADERS.has(lower)) {
       out.append(name, value);

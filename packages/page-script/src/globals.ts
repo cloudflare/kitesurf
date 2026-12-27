@@ -46,6 +46,10 @@ import {
 } from "./inserted-scripts.ts";
 import { startupJsonModuleUrls } from "./startup-probe.ts";
 import { trustedFetch } from "./trusted-fetch.ts";
+import {
+  isForbiddenRequestHeader,
+  isForbiddenResponseHeader,
+} from "@kitesurf/script-gate/forbidden-headers";
 import { newHeaders } from "./native-http.ts";
 import { addFontInflight, removeFontInflight } from "./resource-fetch.ts";
 import { storageBuckets } from "./storage-buckets.ts";
@@ -3902,38 +3906,6 @@ export function installGlobals(
             return true;
           }
         };
-      const isForbiddenResponseHeader = (name: string): boolean => {
-        const normalizedName = name.toLowerCase();
-        return normalizedName === "set-cookie" || normalizedName === "set-cookie2";
-      };
-      const FORBIDDEN_REQ_HEADERS = new Set([
-        "accept-charset",
-        "accept-encoding",
-        "access-control-request-headers",
-        "access-control-request-method",
-        "connection",
-        "content-length",
-        "cookie",
-        "cookie2",
-        "date",
-        "dnt",
-        "expect",
-        "host",
-        "keep-alive",
-        "origin",
-        "referer",
-        "set-cookie",
-        "te",
-        "trailer",
-        "transfer-encoding",
-        "upgrade",
-        "via",
-      ]);
-      const isForbiddenRequestHeader = (name: string): boolean => {
-        const normalizedName = name.toLowerCase();
-        if (FORBIDDEN_REQ_HEADERS.has(normalizedName)) return true;
-        return normalizedName.startsWith("proxy-") || normalizedName.startsWith("sec-");
-      };
       class XMLHttpRequestCls extends EventTargetConstructor {
         declare readyState: number;
         declare status: number;
@@ -4185,7 +4157,7 @@ export function installGlobals(
             );
           }
           // SAFETY: SandboxOutbound also blocks forged UA-owned request headers.
-          if (this._reqHeaders && !isForbiddenRequestHeader(String(name))) {
+          if (this._reqHeaders && !isForbiddenRequestHeader(String(name), String(value))) {
             this._reqHeaders.push([String(name), String(value)]);
           }
         }

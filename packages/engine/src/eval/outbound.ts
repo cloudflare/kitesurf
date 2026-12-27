@@ -56,7 +56,7 @@ import {
 import { determineReferrer, parseReferrerPolicy } from "@kitesurf/script-gate/referrer-policy";
 import { hasNosniff, mimeEssence } from "@kitesurf/script-gate/mime";
 import { takesFetchMetadata } from "../fetch-metadata.ts";
-import { isForbiddenRequestHeader } from "./forbidden-headers.ts";
+import { isForbiddenRequestHeader } from "@kitesurf/script-gate/forbidden-headers";
 import { privateNetworkRefusal } from "./private-network.ts";
 
 const RESOURCE_KEY_HEADER = "x-kitesurf-resource-key";

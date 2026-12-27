@@ -33,6 +33,7 @@ const PAGE_RENDERER_SUBREQUEST_CAP = 100;
 const PAGE_RENDERER_CPU_TIME_MS_CAP = 300_000;
 
 const RENDER_CALL_TIMEOUT_MS = 15_000;
+const FONT_ASSET_TIMEOUT_MS = 15_000;
 // How long a frame waits for an image that has to be fetched again. It can ask twice, and a slow
 // server must not run it into the timeout above.
 const IMAGE_REFETCH_WAIT_MS = 3_000;
@@ -312,9 +313,13 @@ export class PageRendererManager {
       throw new Error(`fetchFontAsset: refusing path ${path}`);
     }
     const resp = await this.env.FONT_ASSETS.fetch(
-      new Request(`https://kitesurf.invalid${path}`, { method: "GET" }),
+      new Request(`https://kitesurf.invalid${path}`, {
+        method: "GET",
+        signal: AbortSignal.timeout(FONT_ASSET_TIMEOUT_MS),
+      }),
     );
     if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
       throw new Error(`fetchFontAsset: HTTP ${resp.status} for ${path}`);
     }
     return new Uint8Array(await resp.arrayBuffer());
