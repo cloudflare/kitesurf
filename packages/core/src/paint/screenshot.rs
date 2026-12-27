@@ -381,7 +381,6 @@ impl ResolvedPaint {
                     sampler: image_sampler(),
                 })
             }),
-            DecodedPaint::Pattern { .. } => None,
         }
     }
 

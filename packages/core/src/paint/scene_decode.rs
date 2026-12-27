@@ -12,17 +12,16 @@ use std::sync::Arc;
 use kurbo::Point;
 
 use crate::paint::scene_record::{
-    fx_hash_u64, FILTER_COLOR_MATRIX, FILTER_DROP_SHADOW, FILTER_GAUSSIAN_BLUR,
-    FONT_METADATA_BYTES, FONT_METADATA_HASH_BYTES, GLYPH_TEXT_RANGE_BYTES, HEADER_MAGIC,
-    HEADER_SIZE, IMAGE_REF_HINT_BYTES, MAX_PATTERN_DEPTH, PAINT_GRADIENT, PAINT_IMAGE,
-    PAINT_PATTERN, PAINT_SAME_AS_PREV, PAINT_SOLID, PATH_CLOSE, PATH_CURVE, PATH_END_TAG,
-    PATH_LINE, PATH_MOVE, PATH_PREC_F32, PATH_PREC_Q3, PATH_PREC_RECT_F32, PATH_PREC_RECT_Q3,
-    PATH_QUAD, Q3_PIXELS_PER_UNIT, RES_KIND_FONT_METADATA, RES_KIND_GLYPH_OUTLINE, RES_KIND_IMAGE,
-    SCENE_RESOURCE_COUNT_BYTES, TAG_ALIASED, TAG_BACKDROP_FILTER, TAG_BOX_SHADOW, TAG_FILL,
-    TAG_GLYPH_RUN, TAG_GLYPH_RUN_COMPACT, TAG_GLYPH_TEXT, TAG_LAYER_FILTER, TAG_PART,
-    TAG_POP_LAYER, TAG_PUSH_CLIP_LAYER, TAG_PUSH_LAYER, TAG_PUSH_MASK_LAYER, TAG_RECT_CLIP,
-    TAG_SCENE_META, TAG_STROKE, TAG_TEXT_RUN, TXFORM_FULL, TXFORM_IDENTITY, TXFORM_SAME_AS_PREV,
-    TXFORM_TRANSLATE_F32, TXFORM_TRANSLATE_Q3, WIRE_VERSION,
+    FILTER_COLOR_MATRIX, FILTER_DROP_SHADOW, FILTER_GAUSSIAN_BLUR, FONT_METADATA_BYTES,
+    FONT_METADATA_HASH_BYTES, GLYPH_TEXT_RANGE_BYTES, HEADER_MAGIC, HEADER_SIZE,
+    IMAGE_REF_HINT_BYTES, PAINT_GRADIENT, PAINT_IMAGE, PAINT_SAME_AS_PREV, PAINT_SOLID, PATH_CLOSE,
+    PATH_CURVE, PATH_END_TAG, PATH_LINE, PATH_MOVE, PATH_PREC_F32, PATH_PREC_Q3,
+    PATH_PREC_RECT_F32, PATH_PREC_RECT_Q3, PATH_QUAD, Q3_PIXELS_PER_UNIT, RES_KIND_FONT_METADATA,
+    RES_KIND_GLYPH_OUTLINE, RES_KIND_IMAGE, SCENE_RESOURCE_COUNT_BYTES, TAG_ALIASED,
+    TAG_BACKDROP_FILTER, TAG_BOX_SHADOW, TAG_FILL, TAG_GLYPH_RUN, TAG_GLYPH_RUN_COMPACT,
+    TAG_GLYPH_TEXT, TAG_LAYER_FILTER, TAG_PART, TAG_POP_LAYER, TAG_PUSH_CLIP_LAYER, TAG_PUSH_LAYER,
+    TAG_PUSH_MASK_LAYER, TAG_RECT_CLIP, TAG_SCENE_META, TAG_STROKE, TAG_TEXT_RUN, TXFORM_FULL,
+    TXFORM_IDENTITY, TXFORM_SAME_AS_PREV, TXFORM_TRANSLATE_F32, TXFORM_TRANSLATE_Q3, WIRE_VERSION,
 };
 
 /// Error returned when a KSC0 scene stream cannot be decoded.
@@ -209,21 +208,9 @@ pub struct DecodedGradient {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum DecodedPaint {
-    Solid {
-        r: u8,
-        g: u8,
-        b: u8,
-        a: u8,
-    },
+    Solid { r: u8, g: u8, b: u8, a: u8 },
     Gradient(DecodedGradient),
-    Image {
-        content_hash: u64,
-    },
-    Pattern {
-        tile: [f32; 4],
-        ops: Arc<[u8]>,
-        ops_hash: u64,
-    },
+    Image { content_hash: u64 },
 }
 
 impl DecodedGradient {
@@ -1068,14 +1055,6 @@ pub fn decode(bytes: &[u8], visitor: &mut dyn SceneVisitor) -> Result<SceneHeade
     Ok(header)
 }
 
-/// Decodes a raw op stream slice (such as an embedded `DecodedPaint::Pattern` sub-scene).
-pub(crate) fn decode_sub_ops(
-    ops: &[u8],
-    visitor: &mut dyn SceneVisitor,
-) -> Result<(), DecodeError> {
-    decode_op_stream(ops, 0, visitor)
-}
-
 fn decode_op_stream(
     buf: &[u8],
     start_pos: usize,
@@ -1583,22 +1562,6 @@ impl<'a> Cursor<'a> {
             PAINT_IMAGE => DecodedPaint::Image {
                 content_hash: self.read_u64()?,
             },
-            PAINT_PATTERN => {
-                let s = self.take(20)?;
-                let tile = [
-                    f32_le(&s[0..4]),
-                    f32_le(&s[4..8]),
-                    f32_le(&s[8..12]),
-                    f32_le(&s[12..16]),
-                ];
-                let sub_len = u32_le(&s[16..20]) as usize;
-                let slice = self.take(sub_len)?;
-                DecodedPaint::Pattern {
-                    tile,
-                    ops: slice.into(),
-                    ops_hash: fx_hash_u64(slice),
-                }
-            }
             _ => {
                 return Err(DecodeError::UnknownPaintTag {
                     offset: self.pos - 1,
@@ -1788,12 +1751,6 @@ impl<'a> Cursor<'a> {
             }
             PAINT_IMAGE => {
                 self.skip(8)?;
-                false
-            }
-            PAINT_PATTERN => {
-                self.skip(16)?;
-                let sub_len = self.read_u32()? as usize;
-                self.skip(sub_len)?;
                 false
             }
             _ => {
@@ -2052,8 +2009,6 @@ pub(crate) fn u64_le(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(bytes.first_chunk::<8>().copied().unwrap_or_default())
 }
 
-type PatternMemo = (Arc<[u8]>, HashSet<u32>, HashSet<u64>);
-
 #[derive(Debug, Default, Clone)]
 pub struct StatsVisitor {
     pub push_layer: u32,
@@ -2074,10 +2029,8 @@ pub struct StatsVisitor {
     pub gradient_stops: u64,
     pub max_layer_depth: u32,
     layer_depth: u32,
-    pattern_depth: u8,
-    pattern_memo: Option<PatternMemo>,
-    pub bytes_by_tag: [u64; 16],
-    pub count_by_tag: [u64; 16],
+    pub bytes_by_tag: [u64; 20],
+    pub count_by_tag: [u64; 20],
 }
 
 impl StatsVisitor {
@@ -2097,31 +2050,6 @@ impl StatsVisitor {
             DecodedPaint::Image { content_hash } => {
                 self.image_paints += 1;
                 self.distinct_image_hashes.insert(*content_hash);
-            }
-            DecodedPaint::Pattern { ops, .. } => {
-                if self.pattern_depth >= MAX_PATTERN_DEPTH {
-                    return;
-                }
-                if let Some((memo_ops, fonts, images)) = &self.pattern_memo {
-                    if Arc::ptr_eq(memo_ops, ops) {
-                        self.distinct_font_ids.extend(fonts.iter().copied());
-                        self.distinct_image_hashes.extend(images.iter().copied());
-                        return;
-                    }
-                }
-                let mut nested = StatsVisitor {
-                    pattern_depth: self.pattern_depth + 1,
-                    ..StatsVisitor::default()
-                };
-                let mut fonts = HashSet::new();
-                let mut images = HashSet::new();
-                if decode_sub_ops(ops, &mut nested).is_ok() {
-                    fonts = nested.distinct_font_ids;
-                    images = nested.distinct_image_hashes;
-                }
-                self.distinct_font_ids.extend(fonts.iter().copied());
-                self.distinct_image_hashes.extend(images.iter().copied());
-                self.pattern_memo = Some((Arc::clone(ops), fonts, images));
             }
         }
     }
@@ -2234,7 +2162,10 @@ impl SceneVisitor for StatsVisitor {
         if tag == TAG_SCENE_META {
             return;
         }
-        let i = (tag as usize) & 0x0f;
+        let i = tag as usize;
+        if i >= self.bytes_by_tag.len() {
+            return;
+        }
         self.bytes_by_tag[i] = self.bytes_by_tag[i].saturating_add(bytes as u64);
         self.count_by_tag[i] = self.count_by_tag[i].saturating_add(1);
     }
@@ -2313,6 +2244,21 @@ mod tests {
                 offset: HEADER_SIZE + 1,
                 needed: 4,
             },
+        );
+    }
+
+    #[test]
+    fn decode_rejects_removed_pattern_paint_tag() {
+        let mut bytes = vec![0; HEADER_SIZE];
+        bytes[..4].copy_from_slice(&HEADER_MAGIC);
+        bytes[4..8].copy_from_slice(&WIRE_VERSION.to_le_bytes());
+        bytes.extend_from_slice(&[TAG_FILL, 0, TXFORM_IDENTITY, 0, 0x03]);
+        assert_eq!(
+            decode(&bytes, &mut StatsVisitor::default()),
+            Err(DecodeError::UnknownPaintTag {
+                offset: HEADER_SIZE + 4,
+                tag: 0x03,
+            }),
         );
     }
 

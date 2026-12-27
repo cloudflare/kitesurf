@@ -77,12 +77,11 @@ pub(crate) const FILTER_COLOR_MATRIX: u8 = 0x01;
 pub(crate) const FILTER_DROP_SHADOW: u8 = 0x02;
 
 // Paint tags: solid is RGBA8, image is a content hash u64, gradient has kind, extend, color
-// space, hue and alpha bytes, geometry, then u16 stops of 21 bytes. Pattern carries a tile rect
-// and an embedded op stream. SAME_AS_PREV reuses the previous paint decoded in this stream.
+// space, hue and alpha bytes, geometry, then u16 stops of 21 bytes. SAME_AS_PREV reuses the
+// previous paint decoded in this stream. Tag 0x03 was PAINT_PATTERN and is now rejected.
 pub(crate) const PAINT_SOLID: u8 = 0x00;
 pub(crate) const PAINT_GRADIENT: u8 = 0x01;
 pub(crate) const PAINT_IMAGE: u8 = 0x02;
-pub(crate) const PAINT_PATTERN: u8 = 0x03;
 pub(crate) const PAINT_SAME_AS_PREV: u8 = 0x04;
 
 pub(crate) const PATH_MOVE: u8 = 0x00;
@@ -219,7 +218,6 @@ const FONT_METRICS_HEADER_BYTES: usize = 8;
 const FONT_CMAP_ENTRY_BYTES: usize = 6;
 const FONT_GLYPH_ADVANCE_BYTES: usize = 2;
 
-pub(crate) const MAX_PATTERN_DEPTH: u8 = 16;
 const INITIAL_BUF_CAPACITY: usize = 8 * 1024;
 const RETAINED_BUF_CAPACITY: usize = 256 * 1024;
 const RETAINED_MAP_CAPACITY: usize = 256;
@@ -260,9 +258,6 @@ pub struct RecordingScene {
     non_source_over: bool,
     unbalanced: bool,
     opaque_bg_rects: smallvec::SmallVec<[(f64, f64); 4]>,
-    pattern_depth: u8,
-    pattern_scale: (f64, f64),
-    pattern_scratch: Vec<u8>,
     emit_text_runs: bool,
     extract_glyph_outlines: bool,
     emit_parts: bool,
@@ -316,9 +311,6 @@ impl RecordingScene {
             non_source_over: false,
             unbalanced: false,
             opaque_bg_rects: smallvec::SmallVec::new(),
-            pattern_depth: 0,
-            pattern_scale: (1.0, 1.0),
-            pattern_scratch: Vec::new(),
             emit_text_runs: true,
             extract_glyph_outlines: true,
             emit_parts: true,
@@ -516,9 +508,6 @@ impl RecordingScene {
         if self.buf.capacity() > RETAINED_BUF_CAPACITY {
             self.buf = Vec::with_capacity(INITIAL_BUF_CAPACITY);
         }
-        if self.pattern_scratch.capacity() > RETAINED_BUF_CAPACITY {
-            self.pattern_scratch = Vec::new();
-        }
         if self.paths.capacity() > RETAINED_MAP_CAPACITY {
             self.paths = FxHashMap::default();
         }
@@ -651,7 +640,7 @@ impl RecordingScene {
         let mut vis = crate::paint::scene_decode::StatsVisitor::default();
         let _ = crate::paint::scene_decode::decode(&framed, &mut vis);
         let bb = |tag: u8| -> (u64, u64) {
-            let i = (tag as usize) & 0x0f;
+            let i = tag as usize;
             (vis.count_by_tag[i], vis.bytes_by_tag[i])
         };
         let (c_push, b_push) = bb(TAG_PUSH_LAYER);
@@ -1256,115 +1245,25 @@ impl RecordingScene {
     }
 
     #[inline]
-    fn w_paint(&mut self, p: &PaintRef<'_>, transform: Affine, brush_transform: Option<Affine>) {
+    fn w_paint(&mut self, p: &PaintRef<'_>, transform: Affine) {
         if let Paint::Solid(c) = p {
             self.w_solid_paint(c.to_rgba8());
             return;
         }
-        self.w_paint_other(p, transform, brush_transform);
+        self.w_paint_other(p, transform);
     }
 
     #[inline(never)]
-    fn w_paint_other(
-        &mut self,
-        p: &PaintRef<'_>,
-        transform: Affine,
-        brush_transform: Option<Affine>,
-    ) {
+    fn w_paint_other(&mut self, p: &PaintRef<'_>, transform: Affine) {
         let scale = affine_scale(transform);
-        let pattern_scale = affine_scale(transform * brush_transform.unwrap_or(Affine::IDENTITY));
         match p {
             Paint::Gradient(g) => self.w_paint_op(PAINT_GRADIENT, |s| s.w_gradient(g)),
             Paint::Image(img_ref) => {
                 let hash = self.record_image(img_ref, scale);
                 self.w_paint_op(PAINT_IMAGE, |s| s.w_u64(hash));
             }
-            Paint::Pattern(pattern) => {
-                self.w_paint_op(PAINT_PATTERN, |s| s.w_pattern(pattern, pattern_scale))
-            }
             _ => self.w_solid_paint(peniko::Color::TRANSPARENT.to_rgba8()),
         }
-    }
-
-    fn w_pattern(&mut self, pattern: &anyrender::Pattern, outer_scale: (f64, f64)) {
-        let tile = pattern.tile();
-        let saved_buf = std::mem::replace(&mut self.buf, std::mem::take(&mut self.pattern_scratch));
-        self.buf.clear();
-        let saved_op_count = self.op_count;
-        let saved_op_counts = self.op_counts;
-        let saved_glyph_run_count = self.glyph_run_count;
-        let saved_glyph_count = self.glyph_count;
-        let saved_dropped_paths = self.dropped_paths;
-        let saved_depth = self.depth;
-        let saved_max_depth = self.max_depth;
-        let saved_last_transform = self.last_transform.take();
-        let saved_last_solid = self.last_solid.take();
-        let saved_last_paint = self.last_paint.take();
-        let saved_paths = std::mem::take(&mut self.paths);
-        let saved_next_path = self.next_path.take();
-        let saved_has_filter = self.has_filter;
-        let saved_non_source_over = self.non_source_over;
-        let saved_unbalanced = self.unbalanced;
-        let saved_opaque_bg = std::mem::take(&mut self.opaque_bg_rects);
-        let saved_emit_parts = self.emit_parts;
-        let saved_emit_text_runs = self.emit_text_runs;
-        let saved_emit_glyph_text = self.emit_glyph_text;
-        let saved_pending_text = std::mem::take(&mut self.pending_text);
-        let saved_pending_text_ranges = std::mem::take(&mut self.pending_text_ranges);
-
-        self.op_count = 0;
-        self.glyph_run_count = 0;
-        self.glyph_count = 0;
-        self.dropped_paths = 0;
-        self.depth = 0;
-        self.has_filter = false;
-        self.non_source_over = false;
-        self.unbalanced = false;
-        self.emit_parts = false;
-        self.emit_text_runs = false;
-        self.emit_glyph_text = false;
-        self.pattern_depth += 1;
-        let saved_pattern_scale = self.pattern_scale;
-        self.pattern_scale = (
-            saved_pattern_scale.0 * outer_scale.0,
-            saved_pattern_scale.1 * outer_scale.1,
-        );
-
-        pattern.scene().replay(self, Affine::IDENTITY);
-
-        self.pattern_scale = saved_pattern_scale;
-        self.pattern_depth -= 1;
-        let sub_buf = std::mem::replace(&mut self.buf, saved_buf);
-        self.op_count = saved_op_count;
-        self.op_counts = saved_op_counts;
-        self.glyph_run_count = saved_glyph_run_count;
-        self.glyph_count = saved_glyph_count;
-        self.dropped_paths = saved_dropped_paths;
-        self.depth = saved_depth;
-        self.max_depth = saved_max_depth;
-        self.last_transform = saved_last_transform;
-        self.last_solid = saved_last_solid;
-        self.last_paint = saved_last_paint;
-        self.paths = saved_paths;
-        self.next_path = saved_next_path;
-        self.has_filter = saved_has_filter;
-        self.non_source_over = saved_non_source_over;
-        self.unbalanced = saved_unbalanced;
-        self.opaque_bg_rects = saved_opaque_bg;
-        self.emit_parts = saved_emit_parts;
-        self.emit_text_runs = saved_emit_text_runs;
-        self.emit_glyph_text = saved_emit_glyph_text;
-        self.pending_text = saved_pending_text;
-        self.pending_text_ranges = saved_pending_text_ranges;
-
-        self.w_f32(tile.x0 as f32);
-        self.w_f32(tile.y0 as f32);
-        self.w_f32(tile.x1 as f32);
-        self.w_f32(tile.y1 as f32);
-        self.w_u32(sub_buf.len() as u32);
-        self.buf.extend_from_slice(&sub_buf);
-        self.pattern_scratch = sub_buf;
-        self.pattern_scratch.clear();
     }
 
     fn w_gradient(&mut self, g: &peniko::Gradient) {
@@ -1417,10 +1316,8 @@ impl RecordingScene {
         if img.width == 0 || img.height == 0 {
             return 0;
         }
-        let needed_w =
-            ((img.width as f64 * scale.0 * self.pattern_scale.0).ceil() as u32).clamp(1, img.width);
-        let needed_h = ((img.height as f64 * scale.1 * self.pattern_scale.1).ceil() as u32)
-            .clamp(1, img.height);
+        let needed_w = ((img.width as f64 * scale.0).ceil() as u32).clamp(1, img.width);
+        let needed_h = ((img.height as f64 * scale.1).ceil() as u32).clamp(1, img.height);
         match img.format {
             ImageFormat::Rgba8 => {}
             _ => return 0,
@@ -1659,7 +1556,7 @@ impl RecordingScene {
     #[cold]
     #[inline(never)]
     fn w_glyph_brush(&mut self, paint_ref: &PaintRef<'_>, transform: Affine) {
-        self.w_paint(paint_ref, transform, None);
+        self.w_paint(paint_ref, transform);
     }
 
     /// Emit the pending text for a run of `glyph_count` glyphs, then clear its ranges.
@@ -2056,8 +1953,6 @@ impl anyrender::PaintScene for RecordingScene {
         self.non_source_over = false;
         self.unbalanced = false;
         self.opaque_bg_rects.clear();
-        self.pattern_depth = 0;
-        self.pattern_scale = (1.0, 1.0);
         self.pending_text.clear();
         self.pending_text_ranges.clear();
     }
@@ -2161,9 +2056,6 @@ impl anyrender::PaintScene for RecordingScene {
         anti_aliasing: AntiAliasing,
     ) {
         let paint_ref: PaintRef<'p> = brush.into();
-        if matches!(paint_ref, Paint::Pattern(_)) && self.pattern_depth >= MAX_PATTERN_DEPTH {
-            return;
-        }
         if !anti_aliasing.is_enabled() {
             self.tag_untracked(TAG_ALIASED);
         }
@@ -2188,7 +2080,7 @@ impl anyrender::PaintScene for RecordingScene {
         }
         self.w_transform(transform);
         self.w_brush_transform(brush_transform);
-        self.w_paint(&paint_ref, transform, brush_transform);
+        self.w_paint(&paint_ref, transform);
         if !self.w_path(shape, transform) {
             self.dropped_paths += 1;
         }
@@ -2204,9 +2096,6 @@ impl anyrender::PaintScene for RecordingScene {
         anti_aliasing: AntiAliasing,
     ) {
         let paint_ref: PaintRef<'p> = brush.into();
-        if matches!(paint_ref, Paint::Pattern(_)) && self.pattern_depth >= MAX_PATTERN_DEPTH {
-            return;
-        }
         if !anti_aliasing.is_enabled() {
             self.tag_untracked(TAG_ALIASED);
         }
@@ -2217,7 +2106,7 @@ impl anyrender::PaintScene for RecordingScene {
         });
         self.w_transform(transform);
         self.w_brush_transform(brush_transform);
-        self.w_paint(&paint_ref, transform, brush_transform);
+        self.w_paint(&paint_ref, transform);
         let (has_path, maybe_rect) = self.w_path_opt_rect(shape, true, transform);
         if !has_path {
             self.dropped_paths += 1;
@@ -2244,9 +2133,6 @@ impl anyrender::PaintScene for RecordingScene {
         _anti_aliasing: AntiAliasing,
     ) {
         let paint_ref: PaintRef<'p> = brush.into();
-        if matches!(paint_ref, Paint::Pattern(_)) && self.pattern_depth >= MAX_PATTERN_DEPTH {
-            return;
-        }
         let font_id = self.record_font(font, normalized_coords);
         let mut collected = std::mem::take(&mut self.glyph_scratch);
         collected.clear();
@@ -2304,7 +2190,7 @@ impl anyrender::PaintScene for RecordingScene {
                     scene.w_solid_paint(rgba);
                 }
                 // Non-solid glyph brushes ignore `brush_alpha`: no caller passes
-                // `brush_alpha < 1.0` with a Pattern or Gradient paint.
+                // `brush_alpha < 1.0` with a non-solid paint.
                 _ => scene.w_glyph_brush(&paint_ref, transform),
             },
             &collected,
@@ -2895,83 +2781,6 @@ mod tests {
         let (named, copies) = record(true);
         assert!(plain == named);
         assert_eq!(copies, 3, "all but the first, and no rect");
-    }
-
-    #[test]
-    fn pattern_fills_tile_only_the_visible_area() {
-        let mut tile_scene = anyrender::recording::Scene::new();
-        tile_scene.fill(
-            PenikoFill::NonZero,
-            Affine::IDENTITY,
-            Color::BLACK,
-            None,
-            &Rect::new(0.0, 0.0, 5.0, 5.0),
-            AntiAliasing::Enabled,
-        );
-        let pattern = anyrender::Pattern::new(tile_scene, Rect::new(0.0, 0.0, 10.0, 10.0));
-        let fill_tall_box = |scene: &mut RecordingScene| {
-            let tall = Rect::new(0.0, 0.0, 1280.0, 20_000.0);
-            let aa = AntiAliasing::Enabled;
-            scene.fill(
-                PenikoFill::NonZero,
-                Affine::IDENTITY,
-                &pattern,
-                None,
-                &tall,
-                aa,
-            );
-            scene.op_count()
-        };
-        let mut culled = RecordingScene::new();
-        culled.set_viewport(1280, 720, 0, 0);
-        let mut unbounded = RecordingScene::new();
-        // KSC0 v19 encodes Pattern fills directly as a single PAINT_PATTERN op instead of
-        // expanding tiles into thousands of ops, regardless of viewport bounds.
-        let (culled_ops, unbounded_ops) =
-            (fill_tall_box(&mut culled), fill_tall_box(&mut unbounded));
-        assert_eq!(culled_ops, 1);
-        assert_eq!(unbounded_ops, 1);
-    }
-
-    #[test]
-    fn pattern_outer_scale_reaches_nested_image_decode_hint() {
-        let (w, h) = (4096u32, 8u32);
-        let image = peniko::ImageData {
-            data: Blob::from(vec![0u8; 16]),
-            format: peniko::ImageFormat::Rgba8,
-            alpha_type: peniko::ImageAlphaType::Alpha,
-            width: w,
-            height: h,
-        };
-        let brush = peniko::ImageBrush::new(image);
-        let mut tile_scene = anyrender::recording::Scene::new();
-        tile_scene.fill(
-            PenikoFill::NonZero,
-            Affine::scale(0.25),
-            brush.as_ref(),
-            None,
-            &Rect::new(0.0, 0.0, w as f64, h as f64),
-            AntiAliasing::Enabled,
-        );
-        let pattern = anyrender::Pattern::new(tile_scene, Rect::new(0.0, 0.0, 1024.0, 2.0));
-        let hint = |transform: Affine, brush_transform: Option<Affine>| {
-            let mut rec = RecordingScene::for_replay();
-            rec.set_viewport(64, 64, 0, 0);
-            rec.fill(
-                PenikoFill::NonZero,
-                transform,
-                &pattern,
-                brush_transform,
-                &Rect::new(0.0, 0.0, 64.0, 64.0),
-                AntiAliasing::Enabled,
-            );
-            let hints = rec.drain_image_needed();
-            assert_eq!(hints.len(), 1);
-            (hints[0].1, hints[0].2)
-        };
-        assert_eq!(hint(Affine::IDENTITY, None), (1024, 2));
-        assert_eq!(hint(Affine::scale(2.0), None), (2048, 4));
-        assert_eq!(hint(Affine::IDENTITY, Some(Affine::scale(2.0))), (2048, 4));
     }
 
     #[test]

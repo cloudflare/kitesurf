@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use anyrender::{
     AntiAliasing, BoxShadowKind, Glyph as AnyGlyph, MaskMode, NonUniformRoundedRect,
-    NormalizedCoord, Paint, PaintRef, RenderContext,
+    NormalizedCoord, PaintRef, RenderContext,
 };
 use kurbo::{Affine, PathEl, Shape, Stroke, Vec2};
 use peniko::{BlendMode, Color, Compose, Fill as PenikoFill, Mix, StyleRef};
@@ -106,16 +106,10 @@ pub struct KrillaPaintScene<'a, 'b> {
     krilla_glyph_scratch: Vec<KrillaGlyph>,
     gid_scratch: Vec<u32>,
     text_scratch: String,
-    /// The page stripe in scene space, so pattern fallbacks skip tiles the page clips away.
-    cull_rect: Option<kurbo::Rect>,
 }
 
 impl<'a, 'b> KrillaPaintScene<'a, 'b> {
-    pub fn new(
-        surface: &'a mut Surface<'b>,
-        cull_rect: Option<kurbo::Rect>,
-        images: &'a mut KrillaImageCache,
-    ) -> Self {
+    pub fn new(surface: &'a mut Surface<'b>, images: &'a mut KrillaImageCache) -> Self {
         Self {
             surface,
             images,
@@ -129,7 +123,6 @@ impl<'a, 'b> KrillaPaintScene<'a, 'b> {
             krilla_glyph_scratch: Vec::new(),
             gid_scratch: Vec::new(),
             text_scratch: String::new(),
-            cull_rect,
         }
     }
 
@@ -257,7 +250,7 @@ impl anyrender::PaintScene for KrillaPaintScene<'_, '_> {
         style: &Stroke,
         transform: Affine,
         brush: impl Into<PaintRef<'p>>,
-        brush_transform: Option<Affine>,
+        _brush_transform: Option<Affine>,
         shape: &impl Shape,
         _anti_aliasing: AntiAliasing,
     ) {
@@ -265,19 +258,6 @@ impl anyrender::PaintScene for KrillaPaintScene<'_, '_> {
             return;
         }
         let paint_ref: PaintRef<'p> = brush.into();
-        if let Paint::Pattern(pattern) = paint_ref {
-            let cull_rect = self.cull_rect;
-            anyrender::stroke_pattern_tiles(
-                self,
-                pattern,
-                style,
-                transform,
-                brush_transform,
-                shape,
-                cull_rect,
-            );
-            return;
-        }
         let color = paint_ref_to_solid_color(&paint_ref);
         let pushed_transform = push_transform_if_needed(self.surface, transform);
 
@@ -307,7 +287,7 @@ impl anyrender::PaintScene for KrillaPaintScene<'_, '_> {
         style: PenikoFill,
         transform: Affine,
         brush: impl Into<PaintRef<'p>>,
-        brush_transform: Option<Affine>,
+        _brush_transform: Option<Affine>,
         shape: &impl Shape,
         _anti_aliasing: AntiAliasing,
     ) {
@@ -315,19 +295,6 @@ impl anyrender::PaintScene for KrillaPaintScene<'_, '_> {
             return;
         }
         let paint_ref: PaintRef<'p> = brush.into();
-        if let Paint::Pattern(pattern) = paint_ref {
-            let cull_rect = self.cull_rect;
-            anyrender::fill_pattern_tiles(
-                self,
-                pattern,
-                style,
-                transform,
-                brush_transform,
-                shape,
-                cull_rect,
-            );
-            return;
-        }
 
         let pushed_transform = push_transform_if_needed(self.surface, transform);
 
@@ -370,10 +337,10 @@ impl anyrender::PaintScene for KrillaPaintScene<'_, '_> {
         &'s mut self,
         font: &'p peniko::FontData,
         font_size: f32,
-        pixel_snap: anyrender::GlyphPixelSnap,
+        _pixel_snap: anyrender::GlyphPixelSnap,
         normalized_coords: &'p [NormalizedCoord],
-        embolden: kurbo::Vec2,
-        style: impl Into<StyleRef<'p>>,
+        _embolden: kurbo::Vec2,
+        _style: impl Into<StyleRef<'p>>,
         brush: impl Into<PaintRef<'p>>,
         brush_alpha: f32,
         transform: Affine,
@@ -388,25 +355,6 @@ impl anyrender::PaintScene for KrillaPaintScene<'_, '_> {
             return;
         }
         let paint_ref: PaintRef<'p> = brush.into();
-        if let Paint::Pattern(pattern) = paint_ref {
-            let cull_rect = self.cull_rect;
-            anyrender::draw_glyphs_pattern_tiles(
-                self,
-                pattern,
-                font,
-                font_size,
-                pixel_snap,
-                normalized_coords,
-                embolden,
-                style,
-                brush_alpha,
-                transform,
-                glyph_transform,
-                glyphs,
-                cull_rect,
-            );
-            return;
-        }
         let (krilla_font, gid_to_char) =
             match get_or_register_font(&mut self.font_cache, font, normalized_coords) {
                 Some(c) => (c.font.clone(), c.gid_to_char.clone()),

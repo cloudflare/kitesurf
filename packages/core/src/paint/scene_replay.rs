@@ -45,7 +45,7 @@ use crate::paint::scene_record::{
     RBI_RESOURCE_KIND_FONT_DATA, RBI_RESOURCE_KIND_IMAGE,
 };
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-use crate::paint::scene_record::{fx_hash_u64, MAX_PATTERN_DEPTH};
+use crate::paint::scene_record::fx_hash_u64;
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 use crate::paint::screenshot::{
     encode_jpeg, encode_jpeg_retained, encode_jpeg_rgba, encode_png, encode_webp, ImageFormat,
@@ -66,25 +66,6 @@ pub(crate) const PDF_ENVELOPE_U32_BYTES: usize = 4;
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 const MAX_BROKEN_RESOURCE_KEYS: usize = 1024;
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-const MAX_CACHED_PATTERNS: usize = 64;
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-const MAX_CACHED_PATTERN_BYTES: usize = 8 * 1024 * 1024;
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-const MAX_PATTERN_RASTER_BYTES: u64 = 16 * 1024 * 1024;
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-const MAX_PATTERN_FALLBACK_TILES: usize = 64;
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct PatternCacheKey {
-    tile_bits: [u32; 4],
-    ops_hash: u64,
-    ops_len: usize,
-    resource_generation: u64,
-    resource_fingerprint: u64,
-    pattern_depth: u8,
-}
-
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 #[derive(Default)]
 pub(crate) struct ResourceStore {
     fonts: HashMap<u64, FontData>,
@@ -98,7 +79,7 @@ pub(crate) struct ResourceStore {
         not(any(feature = "scene-rasterizer-wasm", feature = "native-host", test)),
         allow(
             dead_code,
-            reason = "only the cached renderer keys its pattern cache on it"
+            reason = "only the PDF renderer reads it without the cached renderer features"
         )
     )]
     resource_generation: u64,
@@ -109,12 +90,6 @@ pub(crate) struct ResourceStore {
     pending_images: HashMap<u64, (u32, u32, (u32, u32))>,
     broken_images: std::collections::HashSet<u64>,
     broken_fonts: std::collections::HashSet<u64>,
-    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-    patterns: RefCell<HashMap<PatternCacheKey, PatternCacheValue>>,
-    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-    pattern_order: RefCell<std::collections::VecDeque<PatternCacheKey>>,
-    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-    pattern_cache_bytes: std::cell::Cell<usize>,
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -153,56 +128,6 @@ impl ResourceStore {
     }
     fn bump_generation(&mut self) {
         self.resource_generation = self.resource_generation.wrapping_add(1);
-    }
-    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-    fn cached_pattern(
-        &self,
-        key: PatternCacheKey,
-        ops: &Arc<[u8]>,
-    ) -> Option<(anyrender::Pattern, usize)> {
-        let mut cache = self.patterns.borrow_mut();
-        let (cached_ops, cached_pat, _, retained) = cache.get_mut(&key)?;
-        let same_ptr = Arc::ptr_eq(cached_ops, ops);
-        if !same_ptr && cached_ops.as_ref() != ops.as_ref() {
-            return None;
-        }
-        if !same_ptr {
-            *cached_ops = Arc::clone(ops);
-        }
-        Some((cached_pat.clone(), *retained))
-    }
-    #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-    fn cache_pattern(
-        &self,
-        key: PatternCacheKey,
-        ops: &Arc<[u8]>,
-        pattern: anyrender::Pattern,
-        retained_bytes: usize,
-    ) {
-        let cost = ops.len().saturating_mul(8).saturating_add(retained_bytes);
-        if cost > MAX_CACHED_PATTERN_BYTES {
-            return;
-        }
-        let mut cache = self.patterns.borrow_mut();
-        let mut order = self.pattern_order.borrow_mut();
-        let mut bytes = self.pattern_cache_bytes.get();
-        if let Some((_, _, old_cost, _)) = cache.remove(&key) {
-            bytes = bytes.saturating_sub(old_cost);
-            order.retain(|k| *k != key);
-        }
-        while cache.len() >= MAX_CACHED_PATTERNS
-            || bytes.saturating_add(cost) > MAX_CACHED_PATTERN_BYTES
-        {
-            let Some(oldest) = order.pop_front() else {
-                break;
-            };
-            if let Some((_, _, old_cost, _)) = cache.remove(&oldest) {
-                bytes = bytes.saturating_sub(old_cost);
-            }
-        }
-        cache.insert(key, (Arc::clone(ops), pattern, cost, retained_bytes));
-        order.push_back(key);
-        self.pattern_cache_bytes.set(bytes.saturating_add(cost));
     }
     fn insert_font(&mut self, key: u64, font: FontData) {
         let len = font.data.data().len();
@@ -988,50 +913,6 @@ struct ReplayContext<'a> {
     inline_solid: HashMap<u64, Color>,
     fonts_by_id: HashMap<u32, Option<FontData>>,
     image_scale: HashMap<u64, Affine>,
-    pattern_fallback_tiles_remaining: std::cell::Cell<usize>,
-}
-
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-fn pattern_resource_fingerprint(
-    fonts_by_id: &HashMap<u32, Option<FontData>>,
-    inline_images: &HashMap<u64, ImageData>,
-    image_scale: &HashMap<u64, Affine>,
-) -> u64 {
-    let mut bytes = Vec::new();
-    let mut font_ids: Vec<u32> = fonts_by_id.keys().copied().collect();
-    font_ids.sort_unstable();
-    bytes.extend_from_slice(&(font_ids.len() as u32).to_le_bytes());
-    for id in font_ids {
-        bytes.extend_from_slice(&id.to_le_bytes());
-        match fonts_by_id[&id].as_ref() {
-            Some(font) => {
-                bytes.push(1);
-                bytes.extend_from_slice(&font.data.id().to_le_bytes());
-                bytes.extend_from_slice(&font.index.to_le_bytes());
-            }
-            None => bytes.push(0),
-        }
-    }
-    let mut image_hashes: Vec<u64> = inline_images.keys().copied().collect();
-    image_hashes.sort_unstable();
-    bytes.extend_from_slice(&(image_hashes.len() as u32).to_le_bytes());
-    for hash in image_hashes {
-        let image = &inline_images[&hash];
-        bytes.extend_from_slice(&hash.to_le_bytes());
-        bytes.extend_from_slice(&image.data.id().to_le_bytes());
-        bytes.extend_from_slice(&image.width.to_le_bytes());
-        bytes.extend_from_slice(&image.height.to_le_bytes());
-    }
-    let mut scale_hashes: Vec<u64> = image_scale.keys().copied().collect();
-    scale_hashes.sort_unstable();
-    bytes.extend_from_slice(&(scale_hashes.len() as u32).to_le_bytes());
-    for hash in scale_hashes {
-        bytes.extend_from_slice(&hash.to_le_bytes());
-        for coeff in image_scale[&hash].as_coeffs() {
-            bytes.extend_from_slice(&coeff.to_bits().to_le_bytes());
-        }
-    }
-    fx_hash_u64(&bytes)
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -1058,7 +939,6 @@ impl<'a> ReplayContext<'a> {
             inline_solid,
             fonts_by_id,
             image_scale: HashMap::new(),
-            pattern_fallback_tiles_remaining: std::cell::Cell::new(MAX_PATTERN_FALLBACK_TILES),
         };
         for (hash, res) in &resources.by_hash {
             let dims = ctx.image(*hash).map(|img| (img.width, img.height));
@@ -1108,13 +988,6 @@ struct GradientCacheEntry {
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-struct PatternCacheEntry {
-    tile_bits: [u32; 4],
-    ops: Arc<[u8]>,
-    pattern: Option<anyrender::Pattern>,
-}
-
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 struct ReplayVisitor<'a, 'b, S: PaintScene> {
     scene: &'a mut S,
     ctx: &'a ReplayContext<'b>,
@@ -1143,32 +1016,10 @@ struct ReplayVisitor<'a, 'b, S: PaintScene> {
     pending_backdrop_filter_set: bool,
     /// Reusable `BezPath` scratch buffer so draw ops avoid per-call `Vec<PathEl>` allocations.
     path_buf: BezPath,
-    /// Current `PAINT_PATTERN` sub-scene nesting depth (capped at `MAX_PATTERN_DEPTH`).
-    pattern_depth: u8,
     /// One-entry cache for the last gradient brush rebuilt for a paint.
     gradient_cache: Option<GradientCacheEntry>,
-    /// One-entry cache for the last pattern rebuilt for a paint.
-    pattern_cache: Option<PatternCacheEntry>,
     /// Image/font bytes retained by brushes recorded in this visitor's scene.
     retained_bytes: usize,
-    /// Lazily computed resource fingerprint for pattern cache keys.
-    pattern_resource_fingerprint: Option<u64>,
-    /// Visible area in this visitor's coordinate space, for culling pattern fallbacks.
-    cull_rect: Option<kurbo::Rect>,
-}
-
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-fn pattern_raster_fits(tile: [f32; 4], transform: Affine) -> bool {
-    let rect = kurbo::Rect::new(
-        tile[0] as f64,
-        tile[1] as f64,
-        tile[2] as f64,
-        tile[3] as f64,
-    );
-    let Some((w, h)) = anyrender::pattern_raster_size(rect, transform) else {
-        return false;
-    };
-    u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4) <= MAX_PATTERN_RASTER_BYTES
 }
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
@@ -1302,123 +1153,6 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
         }
     }
 
-    fn rebuild_pattern(
-        &mut self,
-        tile: [f32; 4],
-        ops: &Arc<[u8]>,
-        ops_hash: u64,
-    ) -> Option<anyrender::Pattern> {
-        if self.pattern_depth >= MAX_PATTERN_DEPTH {
-            return None;
-        }
-        if !tile.iter().all(|v| v.is_finite()) {
-            return None;
-        }
-        let width = tile[2] as f64 - tile[0] as f64;
-        let height = tile[3] as f64 - tile[1] as f64;
-        if !(width > 0.0 && height > 0.0) {
-            return None;
-        }
-        let tile_rect = kurbo::Rect::new(
-            tile[0] as f64,
-            tile[1] as f64,
-            tile[2] as f64,
-            tile[3] as f64,
-        );
-        let tile_bits = [
-            tile[0].to_bits(),
-            tile[1].to_bits(),
-            tile[2].to_bits(),
-            tile[3].to_bits(),
-        ];
-        if let Some(cached) = &self.pattern_cache {
-            if cached.tile_bits == tile_bits && Arc::ptr_eq(&cached.ops, ops) {
-                return cached.pattern.clone();
-            }
-        }
-        let resource_fingerprint = match self.pattern_resource_fingerprint {
-            Some(value) => value,
-            None => {
-                let value = pattern_resource_fingerprint(
-                    &self.ctx.fonts_by_id,
-                    &self.ctx.inline_images,
-                    &self.ctx.image_scale,
-                );
-                self.pattern_resource_fingerprint = Some(value);
-                value
-            }
-        };
-        let cache_key = PatternCacheKey {
-            tile_bits,
-            ops_hash,
-            ops_len: ops.len(),
-            resource_generation: self.ctx.store.resource_generation,
-            resource_fingerprint,
-            pattern_depth: self.pattern_depth,
-        };
-        if let Some((pat, retained)) = self.ctx.store.cached_pattern(cache_key, ops) {
-            self.retained_bytes = self.retained_bytes.saturating_add(retained);
-            self.pattern_cache = Some(PatternCacheEntry {
-                tile_bits,
-                ops: Arc::clone(ops),
-                pattern: Some(pat.clone()),
-            });
-            return Some(pat);
-        }
-        let mut sub_scene = anyrender::Scene::new();
-        let mut sub_vis = ReplayVisitor {
-            scene: &mut sub_scene,
-            ctx: self.ctx,
-            missing_fonts: 0,
-            missing_images: 0,
-            text_runs: 0,
-            clip_needs_layer: Vec::new(),
-            default_clip_needs_layer: true,
-            next_clip: 0,
-            open_clip_paths: Vec::new(),
-            glyph_text_pending: false,
-            aliased: false,
-            rect_clip: false,
-            has_filter: false,
-            pending_filter: Vec::new(),
-            pending_filter_set: false,
-            pending_backdrop_filter: Vec::new(),
-            pending_backdrop_filter_set: false,
-            path_buf: BezPath::new(),
-            pattern_depth: self.pattern_depth + 1,
-            gradient_cache: None,
-            pattern_cache: None,
-            retained_bytes: 0,
-            pattern_resource_fingerprint: None,
-            cull_rect: Some(tile_rect),
-        };
-        if scene_decode::decode_sub_ops(ops.as_ref(), &mut sub_vis).is_err() {
-            self.pattern_cache = Some(PatternCacheEntry {
-                tile_bits,
-                ops: Arc::clone(ops),
-                pattern: None,
-            });
-            return None;
-        }
-        let cacheable = sub_vis.missing_fonts == 0 && sub_vis.missing_images == 0;
-        let retained_bytes = sub_vis.retained_bytes;
-        self.missing_fonts += sub_vis.missing_fonts;
-        self.missing_images += sub_vis.missing_images;
-        self.retained_bytes = self.retained_bytes.saturating_add(retained_bytes);
-        let pattern = anyrender::Pattern::new(sub_scene, tile_rect);
-        self.pattern_cache = Some(PatternCacheEntry {
-            tile_bits,
-            ops: Arc::clone(ops),
-            pattern: Some(pattern.clone()),
-        });
-        if cacheable {
-            self.ctx
-                .store
-                .cache_pattern(cache_key, ops, pattern.clone(), retained_bytes);
-        }
-        Some(pattern)
-    }
-
     fn fill_with_paint<Sh: kurbo::Shape>(
         &mut self,
         rule: Fill,
@@ -1457,145 +1191,7 @@ impl<'a, 'b, S: PaintScene> ReplayVisitor<'a, 'b, S> {
                     self.missing_images += 1;
                 }
             }
-            DecodedPaint::Pattern {
-                tile,
-                ops,
-                ops_hash,
-            } => {
-                if !pattern_raster_fits(*tile, t * brush_transform.unwrap_or(Affine::IDENTITY)) {
-                    self.replay_pattern_tiles(rule, t, brush_transform, *tile, ops, t, path);
-                    return;
-                }
-                if let Some(pat) = self.rebuild_pattern(*tile, ops, *ops_hash) {
-                    self.scene.fill(
-                        rule,
-                        t,
-                        anyrender::PaintRef::Pattern(&pat),
-                        brush_transform,
-                        path,
-                        aa,
-                    );
-                }
-            }
         }
-    }
-
-    /// Replay an oversized pattern tile as clipped vector content, one tile at a time.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "Tile replay mirrors the PaintScene call fields."
-    )]
-    fn replay_pattern_tiles<Sh: Shape>(
-        &mut self,
-        rule: Fill,
-        t: Affine,
-        brush_transform: Option<Affine>,
-        tile: [f32; 4],
-        ops: &Arc<[u8]>,
-        clip_transform: Affine,
-        clip_shape: &Sh,
-    ) {
-        if self.pattern_depth >= MAX_PATTERN_DEPTH {
-            return;
-        }
-        if !tile.iter().all(|v| v.is_finite()) {
-            return;
-        }
-        let tile_w = tile[2] as f64 - tile[0] as f64;
-        let tile_h = tile[3] as f64 - tile[1] as f64;
-        if !(tile_w > 0.0 && tile_h > 0.0) {
-            return;
-        }
-        let bt = brush_transform.unwrap_or(Affine::IDENTITY);
-        let pattern_to_painter = t * bt;
-        if bt.determinant() == 0.0 || pattern_to_painter.determinant() == 0.0 {
-            return;
-        }
-        let bounds = bt.inverse().transform_rect_bbox(clip_shape.bounding_box());
-        if !bounds.is_finite() || bounds.is_zero_area() {
-            return;
-        }
-        let tx0 = tile[0] as f64;
-        let ty0 = tile[1] as f64;
-        let first_x = ((bounds.x0 - tx0) / tile_w).floor();
-        let last_x = ((bounds.x1 - tx0) / tile_w).ceil();
-        let first_y = ((bounds.y0 - ty0) / tile_h).floor();
-        let last_y = ((bounds.y1 - ty0) / tile_h).ceil();
-        if !(first_x.is_finite()
-            && last_x.is_finite()
-            && first_y.is_finite()
-            && last_y.is_finite()
-            && last_x > first_x
-            && last_y > first_y)
-        {
-            return;
-        }
-        let tile_rect = kurbo::Rect::new(tx0, ty0, tx0 + tile_w, ty0 + tile_h);
-        self.scene.push_clip_layer(rule, clip_transform, clip_shape);
-        'tiles: for ty in (first_y as i64)..(last_y as i64) {
-            for tx in (first_x as i64)..(last_x as i64) {
-                let remaining = self.ctx.pattern_fallback_tiles_remaining.get();
-                if remaining == 0 {
-                    break 'tiles;
-                }
-                self.ctx.pattern_fallback_tiles_remaining.set(remaining - 1);
-                let tile_transform = pattern_to_painter
-                    * Affine::translate((tx as f64 * tile_w, ty as f64 * tile_h));
-                self.scene
-                    .push_clip_layer(Fill::NonZero, tile_transform, &tile_rect);
-                let mut tile_scene = anyrender::Scene::new();
-                let (stats, res) = {
-                    let mut child = ReplayVisitor {
-                        scene: &mut tile_scene,
-                        ctx: self.ctx,
-                        missing_fonts: 0,
-                        missing_images: 0,
-                        text_runs: 0,
-                        clip_needs_layer: Vec::new(),
-                        default_clip_needs_layer: true,
-                        next_clip: 0,
-                        open_clip_paths: Vec::new(),
-                        glyph_text_pending: false,
-                        aliased: false,
-                        rect_clip: false,
-                        has_filter: false,
-                        pending_filter: Vec::new(),
-                        pending_filter_set: false,
-                        pending_backdrop_filter: Vec::new(),
-                        pending_backdrop_filter_set: false,
-                        path_buf: BezPath::new(),
-                        pattern_depth: self.pattern_depth + 1,
-                        gradient_cache: None,
-                        pattern_cache: None,
-                        retained_bytes: 0,
-                        pattern_resource_fingerprint: None,
-                        cull_rect: Some(tile_rect),
-                    };
-                    let res = scene_decode::decode_sub_ops(ops.as_ref(), &mut child);
-                    (
-                        (
-                            child.missing_fonts,
-                            child.missing_images,
-                            child.text_runs,
-                            child.retained_bytes,
-                        ),
-                        res,
-                    )
-                };
-                if res.is_ok() {
-                    tile_scene.replay(&mut *self.scene, tile_transform);
-                }
-                self.missing_fonts += stats.0;
-                self.missing_images += stats.1;
-                self.text_runs += stats.2;
-                self.retained_bytes = self.retained_bytes.saturating_add(stats.3);
-                self.scene.pop_layer();
-                if res.is_err() {
-                    break 'tiles;
-                }
-            }
-        }
-        self.scene.pop_layer();
     }
 }
 
@@ -1835,38 +1431,6 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                     self.missing_images += 1;
                 }
             }
-            DecodedPaint::Pattern {
-                tile,
-                ops,
-                ops_hash,
-            } => {
-                let total = t * bt_wire.unwrap_or(Affine::IDENTITY);
-                if !pattern_raster_fits(*tile, total) {
-                    let [a, b, c, d, _, _] = total.as_coeffs();
-                    let scale = a.hypot(b).max(c.hypot(d));
-                    let tolerance = if scale > 0.0 { 0.1 / scale } else { 0.1 };
-                    let outline = kurbo::stroke(
-                        self.path_buf.path_elements(tolerance),
-                        &style,
-                        &kurbo::StrokeOpts::default(),
-                        tolerance,
-                    );
-                    self.replay_pattern_tiles(Fill::NonZero, t, bt_wire, *tile, ops, t, &outline);
-                    return;
-                }
-                if let Some(pat) = self.rebuild_pattern(*tile, ops, *ops_hash) {
-                    let p = std::mem::take(&mut self.path_buf);
-                    self.scene.stroke(
-                        &style,
-                        t,
-                        anyrender::PaintRef::Pattern(&pat),
-                        bt_wire,
-                        &p,
-                        aa,
-                    );
-                    self.path_buf = p;
-                }
-            }
         }
     }
 
@@ -1964,69 +1528,6 @@ impl<'a, 'b, S: PaintScene> SceneVisitor for ReplayVisitor<'a, 'b, S> {
                     self.missing_images += 1;
                 }
             }
-            DecodedPaint::Pattern {
-                tile,
-                ops,
-                ops_hash,
-            } => {
-                if !pattern_raster_fits(*tile, t) {
-                    if self.ctx.pattern_fallback_tiles_remaining.get() == 0 {
-                        if glyph_text_pending {
-                            self.scene.glyph_text("", &[]);
-                        }
-                        return;
-                    }
-                    if let Some(pat) = self.rebuild_pattern(*tile, ops, *ops_hash) {
-                        let ctx = self.ctx;
-                        let cull_rect = self.cull_rect;
-                        let scene = &mut *self.scene;
-                        anyrender::draw_glyphs_pattern_tiles_with(
-                            scene,
-                            &pat,
-                            font,
-                            font_size,
-                            GlyphPixelSnap::Hinted,
-                            normalized_coords,
-                            Vec2::ZERO,
-                            Fill::NonZero,
-                            1.0,
-                            t,
-                            None,
-                            glyph_iter,
-                            cull_rect,
-                            |painter, tile_transform| {
-                                let remaining = ctx.pattern_fallback_tiles_remaining.get();
-                                if remaining == 0 {
-                                    return;
-                                }
-                                ctx.pattern_fallback_tiles_remaining.set(remaining - 1);
-                                pat.scene().replay(painter, tile_transform);
-                            },
-                        );
-                    } else if glyph_text_pending {
-                        self.scene.glyph_text("", &[]);
-                    }
-                    return;
-                }
-                if let Some(pat) = self.rebuild_pattern(*tile, ops, *ops_hash) {
-                    self.scene.draw_glyphs(
-                        font,
-                        font_size,
-                        GlyphPixelSnap::Hinted,
-                        normalized_coords,
-                        Vec2::ZERO,
-                        Fill::NonZero,
-                        anyrender::PaintRef::Pattern(&pat),
-                        1.0,
-                        t,
-                        None,
-                        glyph_iter,
-                        AntiAliasing::Enabled,
-                    );
-                } else if glyph_text_pending {
-                    self.scene.glyph_text("", &[]);
-                }
-            }
         }
     }
 
@@ -2099,14 +1600,6 @@ pub(crate) fn replay_into_with_cache<S: PaintScene>(
     let resources =
         scene_decode::parse_resources_borrowed(scene_bytes, &header).map_err(|e| e.to_string())?;
     let ctx = ReplayContext::new(store, &resources, inline_cache);
-    let cull_rect = (header.viewport_w > 0 && header.render_h > 0).then(|| {
-        kurbo::Rect::new(
-            0.0,
-            0.0,
-            f64::from(header.viewport_w),
-            f64::from(header.render_h),
-        )
-    });
     let (mut composition, default_clip_needs_layer) =
         if let Some(flags) = scene_decode::peek_scene_meta(scene_bytes, &header) {
             use crate::paint::scene_record::{
@@ -2158,12 +1651,8 @@ pub(crate) fn replay_into_with_cache<S: PaintScene>(
         pending_backdrop_filter: Vec::new(),
         pending_backdrop_filter_set: false,
         path_buf: BezPath::with_capacity(64),
-        pattern_depth: 0,
         gradient_cache: None,
-        pattern_cache: None,
         retained_bytes: 0,
-        pattern_resource_fingerprint: None,
-        cull_rect,
     };
     scene_decode::decode(scene_bytes, &mut vis).map_err(|e| e.to_string())?;
     Ok(ReplayStats {
@@ -2283,9 +1772,6 @@ impl StoredPng {
         }
     }
 }
-
-#[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
-type PatternCacheValue = (Arc<[u8]>, anyrender::Pattern, usize, usize);
 
 #[cfg(any(feature = "scene-rasterizer-wasm", feature = "native-host", test))]
 enum PngCompressor {
@@ -2772,9 +2258,8 @@ fn replay_pdf_page(
     }
     push_page_clip(&mut surface, content_w as f32, stripe_h as f32);
     {
-        let stripe = kurbo::Rect::new(0.0, 0.0, content_w.into(), stripe_h.into());
         images.sync_generation(store.resource_generation);
-        let mut kps = KrillaPaintScene::new(&mut surface, Some(stripe), images);
+        let mut kps = KrillaPaintScene::new(&mut surface, images);
         replay_into(scene_bytes, store, &mut kps)?;
     }
     surface.pop();
@@ -6543,212 +6028,6 @@ mod tests {
         assert!(
             rotated.chunks_exact(4).any(|px| px[0] > 100),
             "rotated fallback must render"
-        );
-    }
-
-    fn oversized_pattern_with_red_corner() -> anyrender::Pattern {
-        let tile = Rect::new(0.0, 0.0, 3000.0, 3000.0);
-        let mut tile_scene = anyrender::recording::Scene::new();
-        tile_scene.fill(
-            Fill::NonZero,
-            Affine::IDENTITY,
-            Color::from_rgba8(255, 0, 0, 255),
-            None,
-            &Rect::new(0.0, 0.0, 100.0, 100.0),
-            AntiAliasing::Enabled,
-        );
-        anyrender::Pattern::new(tile_scene, tile)
-    }
-
-    #[test]
-    fn oversized_pattern_fallback_replays_each_tile_at_its_offset() {
-        let pattern = oversized_pattern_with_red_corner();
-        let mut rec = RecordingScene::for_replay();
-        rec.set_viewport(3200, 100, 0, 0);
-        rec.fill(
-            Fill::NonZero,
-            Affine::IDENTITY,
-            &pattern,
-            None,
-            &Rect::new(0.0, 0.0, 3200.0, 100.0),
-            AntiAliasing::Enabled,
-        );
-        let (buf, w, _, _) =
-            replay_to_rgba(&rec.finish_framed(), &ResourceStore::default()).unwrap();
-        let is_red = |x: usize, y: usize| {
-            let i = (y * w as usize + x) * 4;
-            buf[i..i + 4] == [255, 0, 0, 255]
-        };
-        assert!(is_red(50, 50), "first tile missing");
-        assert!(is_red(3050, 50), "second tile missing");
-        assert!(!is_red(1500, 50), "gap between tiles painted");
-    }
-
-    #[test]
-    fn oversized_pattern_fallback_replays_under_element_transform() {
-        let pattern = oversized_pattern_with_red_corner();
-        let mut rec = RecordingScene::for_replay();
-        rec.set_viewport(200, 200, 0, 0);
-        rec.fill(
-            Fill::NonZero,
-            Affine::scale(2.0),
-            &pattern,
-            None,
-            &Rect::new(0.0, 0.0, 100.0, 100.0),
-            AntiAliasing::Enabled,
-        );
-        let (buf, w, _, _) =
-            replay_to_rgba(&rec.finish_framed(), &ResourceStore::default()).unwrap();
-        let is_red = |x: usize, y: usize| {
-            let i = (y * w as usize + x) * 4;
-            buf[i..i + 4] == [255, 0, 0, 255]
-        };
-        assert!(is_red(10, 10), "top-left of scaled pattern missing");
-        assert!(is_red(190, 190), "scaled pattern content not transformed");
-    }
-
-    #[test]
-    fn nested_oversized_pattern_tiles_share_one_fallback_budget() {
-        let tile = Rect::new(0.0, 0.0, 3000.0, 3000.0);
-        let area = Rect::new(0.0, 0.0, 30_000.0, 30_000.0);
-        let aa = AntiAliasing::Enabled;
-        let mut leaf = anyrender::recording::Scene::new();
-        leaf.fill(
-            Fill::NonZero,
-            Affine::IDENTITY,
-            Color::BLACK,
-            None,
-            &area,
-            aa,
-        );
-        let inner = anyrender::Pattern::new(leaf, tile);
-        let mut middle = anyrender::recording::Scene::new();
-        middle.fill(Fill::NonZero, Affine::IDENTITY, &inner, None, &area, aa);
-        let outer = anyrender::Pattern::new(middle, tile);
-        let mut rec = RecordingScene::for_replay();
-        rec.set_viewport(64, 64, 0, 0);
-        rec.fill(Fill::NonZero, Affine::IDENTITY, &outer, None, &area, aa);
-        let scene = rec.finish_framed();
-        let mut target = RecordingScene::for_replay();
-        replay_into(&scene, &ResourceStore::default(), &mut target).unwrap();
-        let fills = target.fill_count();
-        assert!(
-            fills > 0 && fills <= MAX_PATTERN_FALLBACK_TILES as u32,
-            "nested pattern replay drew {fills} tiles, expected at most \
-             {MAX_PATTERN_FALLBACK_TILES}"
-        );
-    }
-
-    #[test]
-    fn oversized_pattern_glyph_fallback_shares_tile_budget() {
-        let font = test_font();
-        let tile = Rect::new(0.0, 0.0, 3000.0, 3000.0);
-        let aa = AntiAliasing::Enabled;
-        let mut tile_scene = anyrender::recording::Scene::new();
-        tile_scene.fill(
-            Fill::NonZero,
-            Affine::IDENTITY,
-            Color::BLACK,
-            None,
-            &tile,
-            aa,
-        );
-        let pattern = anyrender::Pattern::new(tile_scene, tile);
-        let glyphs = [
-            AnyGlyph {
-                id: 40,
-                x: 0.0,
-                y: 0.0,
-            },
-            AnyGlyph {
-                id: 40,
-                x: 30_000.0,
-                y: 30_000.0,
-            },
-        ];
-        let area = Rect::new(0.0, 0.0, 30_000.0, 30_000.0);
-        let mut rec = RecordingScene::for_replay();
-        rec.set_viewport(40_000, 40_000, 0, 0);
-        rec.draw_glyphs(
-            &font,
-            16.0,
-            GlyphPixelSnap::Hinted,
-            &[],
-            Vec2::ZERO,
-            Fill::NonZero,
-            &pattern,
-            1.0,
-            Affine::IDENTITY,
-            None,
-            glyphs.iter().copied(),
-            aa,
-        );
-        rec.fill(Fill::NonZero, Affine::IDENTITY, &pattern, None, &area, aa);
-        let fonts = rec.drain_font_bytes();
-        let scene = rec.finish_framed();
-        let mut store = ResourceStore::default();
-        store.insert_font(fonts[0].0, font);
-        let mut target = RecordingScene::for_replay();
-        replay_into(&scene, &store, &mut target).unwrap();
-        let fills = target.fill_count();
-        assert_eq!(
-            fills, MAX_PATTERN_FALLBACK_TILES as u32,
-            "glyph and fill fallbacks must share one {MAX_PATTERN_FALLBACK_TILES}-tile budget"
-        );
-    }
-
-    #[test]
-    fn oversized_pattern_glyph_fallback_culls_to_viewport() {
-        let font = test_font();
-        let tile = Rect::new(0.0, 0.0, 3000.0, 3000.0);
-        let mut tile_scene = anyrender::recording::Scene::new();
-        tile_scene.fill(
-            Fill::NonZero,
-            Affine::IDENTITY,
-            Color::BLACK,
-            None,
-            &tile,
-            AntiAliasing::Enabled,
-        );
-        let pattern = anyrender::Pattern::new(tile_scene, tile);
-        let glyphs = [
-            AnyGlyph {
-                id: 40,
-                x: 0.0,
-                y: 0.0,
-            },
-            AnyGlyph {
-                id: 40,
-                x: 30_000.0,
-                y: 30_000.0,
-            },
-        ];
-        let mut rec = RecordingScene::for_replay();
-        rec.set_viewport(64, 64, 0, 0);
-        rec.draw_glyphs(
-            &font,
-            16.0,
-            GlyphPixelSnap::Hinted,
-            &[],
-            Vec2::ZERO,
-            Fill::NonZero,
-            &pattern,
-            1.0,
-            Affine::translate((100_000.0, 100_000.0)),
-            None,
-            glyphs.iter().copied(),
-            AntiAliasing::Enabled,
-        );
-        let fonts = rec.drain_font_bytes();
-        let scene = rec.finish_framed();
-        let mut store = ResourceStore::default();
-        store.insert_font(fonts[0].0, font);
-        let mut target = RecordingScene::for_replay();
-        replay_into(&scene, &store, &mut target).unwrap();
-        assert_eq!(
-            target.fill_count(),
-            0,
-            "glyph pattern tiles outside the viewport must be culled"
         );
     }
 
