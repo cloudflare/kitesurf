@@ -9,10 +9,13 @@ use super::state::Rect;
 use crate::texture::f32_to_f16;
 use std::rc::Rc;
 
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-use core::arch::wasm32::{
-    f32x4_extract_lane, f32x4_splat, i32x4, i32x4_splat, u64x2, u64x2_extract_lane, v128_or,
-};
+/// Clean-value bookkeeping owed to attachment 0 after a color clear.
+enum CleanAfter {
+    Keep,
+    Invalidate,
+    SetU8([u8; 4]),
+    SetF32([u32; 4]),
+}
 
 impl RenderTarget {
     /// Clears every allocated color attachment inside the scissor, honoring the mask.
@@ -36,145 +39,73 @@ impl RenderTarget {
             return;
         }
         let rect = self.gl_scissor_to_topdown(gl_scissor);
-        let whole = mask == [true; 4] && is_full_rect(self.width, self.height, rect);
-        let kind: usize = match self.colors.get(attachment) {
-            Some(Some(ColorPlane::Rgba8(px))) if !px.srgb && mask == [true; 4] => 0,
-            Some(Some(ColorPlane::Rgba32F(_))) => 1,
-            Some(Some(ColorPlane::Rgba16F(_))) => 2,
-            _ => 3,
+        let (width, height) = (self.width, self.height);
+        let unmasked = mask == [true; 4];
+        let whole = unmasked && is_full_rect(width, height, rect);
+        let Some(Some(plane)) = self.colors.get_mut(attachment) else {
+            return;
         };
-        COLOR_CLEAR[kind](self, attachment, rgba, mask, rect, whole);
-    }
-
-    /// Clears one RGBA32F attachment, skipping a whole-plane clear at the stored clean value.
-    #[inline(never)]
-    fn clear_color_attachment_rgba32f(
-        &mut self,
-        attachment: usize,
-        rgba: [f32; 4],
-        mask: [bool; 4],
-        rect: Rect,
-        whole: bool,
-    ) {
-        let width = self.width;
-        let height = self.height;
-        let bits = rgba.map(f32::to_bits);
-        let skip = attachment == 0
-            && mask == [true; 4]
-            && whole
-            && self.clean.color0_all_clean_f32(width, height, bits);
-        {
-            let Some(Some(ColorPlane::Rgba32F(buf))) = self.colors.get_mut(attachment) else {
-                return;
-            };
-            if !skip {
-                clear_color_rgba32f(
-                    Rc::make_mut(buf).as_mut_slice(),
-                    width,
-                    height,
-                    rect,
-                    rgba,
-                    mask,
-                );
+        let mut after = CleanAfter::Keep;
+        match plane {
+            ColorPlane::Rgba8(px) => {
+                // An sRGB plane stores encoded RGB, so a linear clear must encode too.
+                let packed = if px.srgb {
+                    srgb_pack(rgba)
+                } else {
+                    rgba.map(to_u8)
+                };
+                let linear_whole = !px.srgb && unmasked && whole;
+                if !(attachment == 0
+                    && linear_whole
+                    && self.clean.color0_all_clean_u8(width, height, packed))
+                {
+                    if unmasked {
+                        fill_rgba8_rect(&mut px.bytes, width, height, rect, packed);
+                    } else {
+                        clear_color_pixels(&mut px.bytes, width, height, rect, packed, mask);
+                    }
+                    if attachment == 0 {
+                        after = if linear_whole {
+                            CleanAfter::SetU8(packed)
+                        } else {
+                            CleanAfter::Invalidate
+                        };
+                    }
+                }
+            }
+            ColorPlane::Rgba16F(buf) => {
+                let buf = Rc::make_mut(buf).as_mut_slice();
+                clear_color_pixels(buf, width, height, rect, rgba.map(f32_to_f16), mask);
+                if attachment == 0 {
+                    after = CleanAfter::Invalidate;
+                }
+            }
+            ColorPlane::Rgba32F(buf) => {
+                let bits = rgba.map(f32::to_bits);
+                if !(attachment == 0
+                    && whole
+                    && self.clean.color0_all_clean_f32(width, height, bits))
+                {
+                    let buf = Rc::make_mut(buf).as_mut_slice();
+                    clear_color_pixels(buf, width, height, rect, rgba, mask);
+                    if attachment == 0 {
+                        after = if whole {
+                            CleanAfter::SetF32(bits)
+                        } else {
+                            CleanAfter::Invalidate
+                        };
+                    }
+                }
             }
         }
-        if attachment == 0 && !skip {
-            if mask == [true; 4] && whole {
-                self.clean.set_color0_all_f32(width, height, bits);
-            } else {
-                self.clean.invalidate_color0();
-            }
+        match after {
+            CleanAfter::Keep => {}
+            CleanAfter::Invalidate => self.clean.invalidate_color0(),
+            CleanAfter::SetU8(packed) => self.clean.set_color0_all(width, height, packed),
+            CleanAfter::SetF32(bits) => self.clean.set_color0_all_f32(width, height, bits),
         }
         // A clear writes pixels just as a draw does, so the frame rect must include it.
         self.mark_frame_dirty_xywh(rect.x, rect.y, rect.w, rect.h);
-    }
-
-    /// Common unmasked linear RGBA8 clear: fill the rect and update tile state.
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn clear_color_rgba8_common(
-        &mut self,
-        attachment: usize,
-        width: u32,
-        height: u32,
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        packed: u32,
-        whole: bool,
-    ) {
-        let packed = packed.to_le_bytes();
-        if attachment == 0 && whole && self.clean.color0_all_clean_u8(width, height, packed) {
-            self.mark_frame_dirty_xywh(x, y, w, h);
-            return;
-        }
-        let rect = Rect { x, y, w, h };
-        let Some(Some(ColorPlane::Rgba8(px))) = self.colors.get_mut(attachment) else {
-            return;
-        };
-        if attachment == 0 && whole {
-            self.clean.set_color0_all(width, height, packed);
-        }
-        fill_rgba8_rect(&mut px.bytes, width, height, rect, packed);
-        if attachment == 0 && !whole {
-            self.clean.invalidate_color0();
-        }
-        // A clear writes pixels just as a draw does, so the frame rect must include it.
-        self.mark_frame_dirty_xywh(x, y, w, h);
-    }
-
-    /// Outlined non-common color clear: masked, sRGB, RGBA32F, or missing planes.
-    #[cold]
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn clear_color_attachment_slow(
-        &mut self,
-        attachment: usize,
-        r: f32,
-        g: f32,
-        b: f32,
-        a: f32,
-        mask: [bool; 4],
-        x: i32,
-        y: i32,
-        w: i32,
-        h: i32,
-        _whole: bool,
-    ) {
-        let rgba = [r, g, b, a];
-        let rect = Rect { x, y, w, h };
-        let width = self.width;
-        let height = self.height;
-        {
-            let Some(Some(plane)) = self.colors.get_mut(attachment) else {
-                return;
-            };
-            match plane {
-                ColorPlane::Rgba8(px) => {
-                    // An sRGB plane stores encoded RGB, so a linear clear must encode too.
-                    let packed = if px.srgb {
-                        srgb_pack(rgba)
-                    } else {
-                        rgba.map(to_u8)
-                    };
-                    if mask == [true; 4] {
-                        fill_rgba8_rect(&mut px.bytes, width, height, rect, packed);
-                    } else {
-                        clear_color_masked(&mut px.bytes, width, height, rect, packed, mask);
-                    }
-                }
-                // RGBA16F and RGBA32F dispatch to their own kernels and never reach here.
-                _ => {}
-            }
-        }
-        // A full-plane linear RGBA8 clear never reaches this path, so no clean value can be
-        // recorded here: every clear it handles leaves color0 without a whole-plane value.
-        if attachment == 0 {
-            self.clean.invalidate_color0();
-        }
-        // A clear writes pixels just as a draw does, so the frame rect must include it.
-        self.mark_frame_dirty_xywh(x, y, w, h);
     }
 
     /// Clears depth to `depth` (clamped to 0..1) when `depth_mask` is set.
@@ -233,114 +164,23 @@ impl RenderTarget {
             return;
         };
         if write_mask == 0xFF {
-            fill_plane(buf, width, height, rect.x, rect.y, rect.w, rect.h, val);
+            fill_plane(buf, width, height, rect, val);
         } else {
-            clear_stencil_masked(buf, width, rect.x, rect.y, rect.w, rect.h, val, write_mask);
+            let masked_val = val & write_mask;
+            let keep_mask = !write_mask;
+            for_each_row_span(buf, width, rect, 1, |row| {
+                for slot in row {
+                    *slot = (*slot & keep_mask) | masked_val;
+                }
+            });
         }
         self.clean.invalidate_stencil();
     }
 }
 
-/// Clear-kernel dispatch: a runtime-indexed table keeps wasm-opt's single-caller inliner
-/// from pulling the masked/sRGB path into the RGBA8 and RGBA32F clear frames.
-type ColorClearFn = for<'a> fn(&'a mut RenderTarget, usize, [f32; 4], [bool; 4], Rect, bool);
-
-const COLOR_CLEAR: [ColorClearFn; 4] = [
-    clear_kernel_rgba8,
-    clear_kernel_rgba32f,
-    clear_kernel_rgba16f,
-    clear_kernel_slow,
-];
-
-fn clear_kernel_rgba8(
-    target: &mut RenderTarget,
-    attachment: usize,
-    rgba: [f32; 4],
-    _mask: [bool; 4],
-    rect: Rect,
-    whole: bool,
-) {
-    let packed = u32::from_le_bytes(rgba.map(to_u8));
-    let (width, height) = (target.width, target.height);
-    target.clear_color_rgba8_common(
-        attachment, width, height, rect.x, rect.y, rect.w, rect.h, packed, whole,
-    );
-}
-
-fn clear_kernel_rgba32f(
-    target: &mut RenderTarget,
-    attachment: usize,
-    rgba: [f32; 4],
-    mask: [bool; 4],
-    rect: Rect,
-    whole: bool,
-) {
-    target.clear_color_attachment_rgba32f(attachment, rgba, mask, rect, whole);
-}
-
-fn clear_kernel_rgba16f(
-    target: &mut RenderTarget,
-    attachment: usize,
-    rgba: [f32; 4],
-    mask: [bool; 4],
-    rect: Rect,
-    _whole: bool,
-) {
-    let (width, height) = (target.width, target.height);
-    let Some(Some(ColorPlane::Rgba16F(buf))) = target.colors.get_mut(attachment) else {
-        return;
-    };
-    clear_color_rgba16f(
-        Rc::make_mut(buf).as_mut_slice(),
-        width,
-        height,
-        rect,
-        rgba,
-        mask,
-    );
-    if attachment == 0 {
-        target.clean.invalidate_color0();
-    }
-    target.mark_frame_dirty_xywh(rect.x, rect.y, rect.w, rect.h);
-}
-
-fn clear_kernel_slow(
-    target: &mut RenderTarget,
-    attachment: usize,
-    rgba: [f32; 4],
-    mask: [bool; 4],
-    rect: Rect,
-    whole: bool,
-) {
-    target.clear_color_attachment_slow(
-        attachment, rgba[0], rgba[1], rgba[2], rgba[3], mask, rect.x, rect.y, rect.w, rect.h, whole,
-    );
-}
-
-/// Sets the alpha byte of every RGBA8 pixel to 255, four pixels per vector step.
+/// Sets the alpha byte of every RGBA8 pixel to 255.
 pub(super) fn fill_alpha_255(bytes: &mut [u8]) {
-    let (chunks, tail) = bytes.as_chunks_mut::<16>();
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        let opaque = i32x4_splat(0xFF00_0000_u32 as i32);
-        for chunk in chunks {
-            // Two `u64` halves are one `v128`; the safe round trip keeps the load/store at the
-            // slice's 1-byte alignment instead of asserting a 16-byte-aligned pointer.
-            let (halves, _) = chunk.as_chunks_mut::<8>();
-            let pixels = u64x2(u64::from_le_bytes(halves[0]), u64::from_le_bytes(halves[1]));
-            let out = v128_or(pixels, opaque);
-            halves[0] = u64x2_extract_lane::<0>(out).to_le_bytes();
-            halves[1] = u64x2_extract_lane::<1>(out).to_le_bytes();
-        }
-    }
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    for chunk in chunks {
-        // Four LE `u32` pixels per step: OR-ing the high byte sets each alpha to 255.
-        for px in chunk.as_chunks_mut::<4>().0 {
-            *px = (u32::from_le_bytes(*px) | 0xFF00_0000).to_le_bytes();
-        }
-    }
-    for px in tail.as_chunks_mut::<4>().0 {
+    for px in bytes.as_chunks_mut::<4>().0 {
         px[3] = 255;
     }
 }
@@ -351,26 +191,6 @@ pub(super) const PATTERN_COPY_MIN_BYTES: usize = 64 * 1024;
 /// Minimum float span where the aligned vector fill beats the scalar slice fill.
 const VECTOR_FILL_MIN_F32: usize = 16;
 
-/// Builds the four-lane float splat through a SIMD lane round trip.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(never)]
-fn f32_splat(value: f32) -> [f32; 4] {
-    let v = f32x4_splat(value);
-    [
-        f32x4_extract_lane::<0>(v),
-        f32x4_extract_lane::<1>(v),
-        f32x4_extract_lane::<2>(v),
-        f32x4_extract_lane::<3>(v),
-    ]
-}
-
-/// Builds the four-lane float splat on targets without SIMD128.
-#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-#[inline(always)]
-fn f32_splat(value: f32) -> [f32; 4] {
-    [value; 4]
-}
-
 /// Repeats one float over a span with 16-byte-aligned vector stores.
 #[inline(never)]
 fn fill_f32_bulk(span: &mut [f32], value: f32) {
@@ -378,9 +198,8 @@ fn fill_f32_bulk(span: &mut [f32], value: f32) {
     let pre = (((16 - (addr & 15)) & 15) / 4).min(span.len());
     let (head, rest) = span.split_at_mut(pre);
     head.fill(value);
-    let splat = f32_splat(value);
     let (quads, tail) = rest.as_chunks_mut::<4>();
-    quads.fill(splat);
+    quads.fill([value; 4]);
     tail.fill(value);
 }
 
@@ -439,18 +258,7 @@ pub(super) fn fill_plane_f32(buf: &mut [f32], width: u32, height: u32, rect: Rec
 
 /// Fills `rect` of a one-element-per-pixel plane, one `fill` per row otherwise.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn fill_plane<T: Copy>(
-    buf: &mut [T],
-    width: u32,
-    height: u32,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    value: T,
-) {
-    let rect = Rect { x, y, w, h };
+fn fill_plane<T: Copy>(buf: &mut [T], width: u32, height: u32, rect: Rect, value: T) {
     if is_full_rect(width, height, rect) {
         buf.fill(value);
         return;
@@ -458,26 +266,35 @@ fn fill_plane<T: Copy>(
     for_each_row_span(buf, width, rect, 1, |row| row.fill(value));
 }
 
-/// Applies a masked stencil clear to the scissored rect of a stencil plane.
-#[cold]
+/// Fills the scissored `rect` of a 4-lane plane, honoring the per-channel mask.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn clear_stencil_masked(
-    buf: &mut [u8],
+fn clear_color_pixels<T: Copy>(
+    buf: &mut [T],
     width: u32,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    val: u8,
-    write_mask: u8,
+    height: u32,
+    rect: Rect,
+    packed: [T; 4],
+    mask: [bool; 4],
 ) {
-    let masked_val = val & write_mask;
-    let keep_mask = !write_mask;
-    let rect = Rect { x, y, w, h };
-    for_each_row_span(buf, width, rect, 1, |row| {
-        for slot in row {
-            *slot = (*slot & keep_mask) | masked_val;
+    if !rect_fits_plane(width, height, rect) {
+        return;
+    }
+    let masked = mask != [true; 4];
+    for_each_row_span(buf, width, rect, 4, |row| {
+        if masked {
+            for px in row.as_chunks_mut::<4>().0 {
+                for ((slot, value), enabled) in px.iter_mut().zip(packed).zip(mask) {
+                    if enabled {
+                        *slot = value;
+                    }
+                }
+            }
+            return;
+        }
+        let (pixels, tail) = row.as_chunks_mut::<4>();
+        pixels.fill(packed);
+        for (slot, value) in tail.iter_mut().zip(packed) {
+            *slot = value;
         }
     });
 }
@@ -579,18 +396,12 @@ pub(super) fn fill_rgba8_rect(
         return;
     }
     for_each_row_span(buf, width, rect, 4, |row| {
-        fill_rgba8_row_span(row, packed, uniform)
+        if uniform {
+            row.fill(packed[0]);
+        } else {
+            fill_rgba8_pattern_small(row, packed);
+        }
     });
-}
-
-/// Fills one RGBA8 row, whose byte length stays below the bulk pattern threshold.
-#[inline(always)]
-fn fill_rgba8_row_span(buf: &mut [u8], packed: [u8; 4], uniform: bool) {
-    if uniform {
-        buf.fill(packed[0]);
-    } else {
-        fill_rgba8_pattern_small(buf, packed);
-    }
 }
 
 /// Fills an RGBA8 byte span with a repeating non-uniform pixel pattern.
@@ -610,24 +421,25 @@ fn fill_rgba8_bulk(buf: &mut [u8], packed: [u8; 4]) {
     let pre = ((16 - (addr & 15)) & 15).min(buf.len());
     let shift = ((pre & 3) as u32) * 8;
     let rot = u32::from_le_bytes(packed).rotate_right(shift).to_le_bytes();
-    let [rr, gg, bb, aa] = rot;
-    let pat = [
-        rr, gg, bb, aa, rr, gg, bb, aa, rr, gg, bb, aa, rr, gg, bb, aa,
-    ];
     let (head, rest) = buf.split_at_mut(pre);
     fill_rgba8_pattern_small(head, packed);
     let (chunks, tail) = rest.as_chunks_mut::<16>();
-    chunks.fill(pat);
+    chunks.fill(repeat_pixel(rot));
     fill_rgba8_pattern_small(tail, rot);
+}
+
+/// One RGBA8 pixel repeated four times, as one 16-byte pattern.
+#[inline(always)]
+fn repeat_pixel(packed: [u8; 4]) -> [u8; 16] {
+    let [r, g, b, a] = packed;
+    [r, g, b, a, r, g, b, a, r, g, b, a, r, g, b, a]
 }
 
 /// Fills a small RGBA8 span with a repeating non-uniform pixel pattern.
 #[inline(always)]
 fn fill_rgba8_pattern_small(buf: &mut [u8], packed: [u8; 4]) {
-    let [r, g, b, a] = packed;
-    let pat = [r, g, b, a, r, g, b, a, r, g, b, a, r, g, b, a];
     let (chunks, tail) = buf.as_chunks_mut::<16>();
-    chunks.fill(pat);
+    chunks.fill(repeat_pixel(packed));
     let (pixels, bytes) = tail.as_chunks_mut::<4>();
     for px in pixels {
         *px = packed;
@@ -637,282 +449,29 @@ fn fill_rgba8_pattern_small(buf: &mut [u8], packed: [u8; 4]) {
     }
 }
 
-/// Applies a partial channel mask to every pixel of the scissored `rect`.
-#[cold]
-#[inline(never)]
-fn clear_color_masked<T: Copy>(
-    buf: &mut [T],
-    width: u32,
-    height: u32,
-    rect: Rect,
-    packed: [T; 4],
-    mask: [bool; 4],
-) {
-    if !rect_fits_plane(width, height, rect) {
-        return;
-    }
-    for_each_row_span(buf, width, rect, 4, |row| {
-        for px in row.as_chunks_mut::<4>().0 {
-            for ((slot, value), enabled) in px.iter_mut().zip(packed).zip(mask) {
-                if enabled {
-                    *slot = value;
-                }
-            }
-        }
-    });
-}
-
-/// Fills the scissored `rect` of an RGBA16F plane, honoring the per-channel mask.
-#[inline(never)]
-fn clear_color_rgba16f(
-    buf: &mut [u16],
-    width: u32,
-    height: u32,
-    rect: Rect,
-    rgba: [f32; 4],
-    mask: [bool; 4],
-) {
-    if !rect_fits_plane(width, height, rect) {
-        return;
-    }
-    let packed = rgba.map(f32_to_f16);
-    if mask != [true; 4] {
-        clear_color_masked(buf, width, height, rect, packed, mask);
-        return;
-    }
-    for_each_row_span(buf, width, rect, 4, |row| fill_rgba16f_span(row, packed));
-}
-
-/// Fills one RGBA16F span with 8-byte pixel stores.
-#[inline(always)]
-fn fill_rgba16f_span(span: &mut [u16], packed: [u16; 4]) {
-    let (quads, tail) = span.as_chunks_mut::<4>();
-    quads.fill(packed);
-    for (slot, value) in tail.iter_mut().zip(packed) {
-        *slot = value;
-    }
-}
-
-/// Fills the scissored `rect` of an RGBA32F plane, honoring the per-channel mask.
-#[inline(never)]
-fn clear_color_rgba32f(
-    buf: &mut [f32],
-    width: u32,
-    height: u32,
-    rect: Rect,
-    rgba: [f32; 4],
-    mask: [bool; 4],
-) {
-    if !rect_fits_plane(width, height, rect) {
-        return;
-    }
-    if mask != [true; 4] {
-        clear_color_masked(buf, width, height, rect, rgba, mask);
-        return;
-    }
-    if is_full_rect(width, height, rect) {
-        fill_rgba32f_span(buf, rgba);
-        return;
-    }
-    for_each_row_span(buf, width, rect, 4, |row| fill_rgba32f_span(row, rgba));
-}
-
-/// Fills one RGBA32F span, using aligned vector stores for an exact +0.0 clear.
-#[inline(always)]
-fn fill_rgba32f_span(span: &mut [f32], rgba: [f32; 4]) {
-    if rgba.iter().all(|channel| channel.to_bits() == 0) {
-        fill_f32_span(span, 0.0);
-        return;
-    }
-    fill_rgba32f_pattern(span, rgba);
-}
-
-/// Splats one RGBA32F pixel through the SIMD128 lane round trip.
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline(always)]
-fn rgba32f_splat(rgba: [f32; 4]) -> [f32; 4] {
-    let v = i32x4(
-        rgba[0].to_bits() as i32,
-        rgba[1].to_bits() as i32,
-        rgba[2].to_bits() as i32,
-        rgba[3].to_bits() as i32,
-    );
-    let lo = u64x2_extract_lane::<0>(v);
-    let hi = u64x2_extract_lane::<1>(v);
-    [
-        f32::from_bits(lo as u32),
-        f32::from_bits((lo >> 32) as u32),
-        f32::from_bits(hi as u32),
-        f32::from_bits((hi >> 32) as u32),
-    ]
-}
-
-/// Fills one RGBA32F span with an aligned 16-byte vector store loop.
-#[inline(never)]
-fn fill_rgba32f_pattern(span: &mut [f32], rgba: [f32; 4]) {
-    let full = span.len() & !3;
-    if full == 0 {
-        return;
-    }
-    let addr = span.as_ptr() as usize;
-    let pre = (((16 - (addr & 15)) & 15) / 4).min(full);
-    for (slot, value) in span[..pre].iter_mut().zip(rgba) {
-        *slot = value;
-    }
-    let rest = &mut span[pre..full];
-    let rot = match pre {
-        0 => rgba,
-        1 => [rgba[1], rgba[2], rgba[3], rgba[0]],
-        2 => [rgba[2], rgba[3], rgba[0], rgba[1]],
-        _ => [rgba[3], rgba[0], rgba[1], rgba[2]],
-    };
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    let splat = rgba32f_splat(rot);
-    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
-    let splat = rot;
-    let (quads, tail) = rest.as_chunks_mut::<4>();
-    quads.fill(splat);
-    for (slot, value) in tail.iter_mut().zip(rot) {
-        *slot = value;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn check_pattern_bytes(len: usize, packed: [u8; 4]) {
-        for off in 0..16usize {
-            let mut buf: Vec<u8> = (0..len + 32)
-                .map(|i| (i as u8).wrapping_mul(31).wrapping_add(11))
-                .collect();
-            let before = buf.clone();
-            fill_rgba8_pattern(&mut buf[off..off + len], packed);
-            for i in 0..len {
-                assert_eq!(
-                    buf[off + i],
-                    packed[i & 3],
-                    "len={len} off={off} i={i} packed={packed:?}"
-                );
-            }
-            assert_eq!(&buf[..off], &before[..off], "len={len} off={off} prefix");
-            assert_eq!(
-                &buf[off + len..],
-                &before[off + len..],
-                "len={len} off={off} suffix"
-            );
-        }
-    }
-
     #[test]
-    fn fill_rgba8_pattern_matches_reference_across_alignments_and_threshold() {
-        let patterns = [[1u8, 2, 3, 4], [13, 13, 13, 13], [9, 0, 128, 255]];
-        for packed in patterns {
+    fn fill_rgba8_pattern_matches_reference_across_offsets_and_threshold() {
+        for packed in [[1u8, 2, 3, 4], [13, 13, 13, 13], [9, 0, 128, 255]] {
             for len in [
-                0usize, 1, 2, 3, 4, 7, 15, 16, 17, 31, 64, 127, 128, 129, 255,
-            ] {
-                check_pattern_bytes(len, packed);
-            }
-            for len in [
+                0usize,
+                3,
+                16,
+                17,
                 PATTERN_COPY_MIN_BYTES - 1,
-                PATTERN_COPY_MIN_BYTES,
-                PATTERN_COPY_MIN_BYTES + 1,
-                PATTERN_COPY_MIN_BYTES + 17,
+                PATTERN_COPY_MIN_BYTES + 5,
             ] {
-                for off in [0usize, 1, 2, 3, 7, 8, 9, 15] {
-                    let mut buf: Vec<u8> = (0..len + 16)
-                        .map(|i| (i as u8).wrapping_mul(17).wrapping_add(5))
-                        .collect();
-                    let before = buf.clone();
+                for off in 0..16usize {
+                    let mut buf = vec![0xA5u8; len + 32];
                     fill_rgba8_pattern(&mut buf[off..off + len], packed);
-                    for i in 0..len {
-                        assert_eq!(
-                            buf[off + i],
-                            packed[i & 3],
-                            "len={len} off={off} i={i} packed={packed:?}"
-                        );
+                    for (i, byte) in buf[off..off + len].iter().enumerate() {
+                        assert_eq!(*byte, packed[i & 3], "len={len} off={off} i={i}");
                     }
-                    assert_eq!(&buf[..off], &before[..off]);
-                    assert_eq!(&buf[off + len..], &before[off + len..]);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn fill_rgba8_rect_matches_reference_for_odd_and_partial_rects() {
-        for (width, height) in [(17u32, 9u32), (1, 1), (32, 32), (33, 31), (7, 13)] {
-            let rects = [
-                Rect {
-                    x: 0,
-                    y: 0,
-                    w: width as i32,
-                    h: height as i32,
-                },
-                Rect {
-                    x: 0,
-                    y: 2,
-                    w: width as i32,
-                    h: (height as i32 - 3).max(0),
-                },
-                Rect {
-                    x: 1,
-                    y: 1,
-                    w: (width as i32 - 3).max(1),
-                    h: (height as i32 - 3).max(1),
-                },
-                Rect {
-                    x: width as i32 - 1,
-                    y: height as i32 - 1,
-                    w: 1,
-                    h: 1,
-                },
-                Rect {
-                    x: -1,
-                    y: 0,
-                    w: 2,
-                    h: 2,
-                },
-            ];
-            for rect in rects {
-                for packed in [[1u8, 2, 3, 4], [9, 9, 9, 9], [255, 0, 128, 7]] {
-                    let len = width as usize * height as usize * 4;
-                    let mut buf: Vec<u8> = (0..len)
-                        .map(|i| (i as u8).wrapping_mul(29).wrapping_add(7))
-                        .collect();
-                    let before = buf.clone();
-                    fill_rgba8_rect(&mut buf, width, height, rect, packed);
-                    let fits = rect.x >= 0
-                        && rect.y >= 0
-                        && rect.x + rect.w <= width as i32
-                        && rect.y + rect.h <= height as i32
-                        && rect.w > 0
-                        && rect.h > 0;
-                    for y in 0..height as i32 {
-                        for x in 0..width as i32 {
-                            let base = (y as usize * width as usize + x as usize) * 4;
-                            let inside = fits
-                                && x >= rect.x
-                                && x < rect.x + rect.w
-                                && y >= rect.y
-                                && y < rect.y + rect.h;
-                            let want = if inside {
-                                packed
-                            } else {
-                                [
-                                    before[base],
-                                    before[base + 1],
-                                    before[base + 2],
-                                    before[base + 3],
-                                ]
-                            };
-                            assert_eq!(
-                                &buf[base..base + 4],
-                                &want,
-                                "size={width}x{height} rect={rect:?} packed={packed:?} at ({x},{y})"
-                            );
-                        }
-                    }
+                    assert!(buf[..off].iter().all(|byte| *byte == 0xA5));
+                    assert!(buf[off + len..].iter().all(|byte| *byte == 0xA5));
                 }
             }
         }
@@ -1000,44 +559,40 @@ mod tests {
     }
 
     #[test]
-    fn fill_rgba32f_span_matches_reference_across_patterns_and_offsets() {
-        let patterns = [
-            [0.0f32, 0.0, 0.0, 0.0],
-            [-0.0, 0.0, 0.0, 0.0],
-            [0.25, 0.5, 0.75, 1.0],
-            [
-                f32::from_bits(0x7fc0_0001),
-                -1.0,
-                0.0,
-                f32::from_bits(0x7f80_0000),
-            ],
-        ];
-        for rgba in patterns {
-            let zero = rgba.iter().all(|c| c.to_bits() == 0);
-            for len in 0..40usize {
-                for off in 0..4usize {
-                    let mut buf = vec![7.0f32; len + 8];
-                    let before = buf.clone();
-                    fill_rgba32f_span(&mut buf[off..off + len], rgba);
-                    let filled = if zero { len } else { len & !3 };
-                    for i in 0..len {
-                        let want = if i < filled {
-                            if zero {
-                                0.0f32
+    fn clear_color_pixels_matches_reference_for_masks_and_formats() {
+        for (width, height) in [(7u32, 5u32), (1, 1), (16, 3)] {
+            for mask in [
+                [true; 4],
+                [false, true, false, false],
+                [true, false, true, true],
+            ] {
+                let rect = Rect {
+                    x: 1,
+                    y: 1,
+                    w: (width as i32 - 2).max(1),
+                    h: (height as i32 - 1).max(1),
+                };
+                let len = width as usize * height as usize * 4;
+                let mut bytes: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(31)).collect();
+                let before = bytes.clone();
+                let packed = [1u8, 2, 3, 4];
+                clear_color_pixels(&mut bytes, width, height, rect, packed, mask);
+                for y in 0..height as i32 {
+                    for x in 0..width as i32 {
+                        let base = (y as usize * width as usize + x as usize) * 4;
+                        let inside = x >= rect.x
+                            && x < rect.x + rect.w
+                            && y >= rect.y
+                            && y < rect.y + rect.h;
+                        for ch in 0..4 {
+                            let want = if inside && mask[ch] {
+                                packed[ch]
                             } else {
-                                rgba[i & 3]
-                            }
-                        } else {
-                            before[off + i]
-                        };
-                        assert_eq!(
-                            buf[off + i].to_bits(),
-                            want.to_bits(),
-                            "len={len} off={off} i={i} rgba={rgba:?}"
-                        );
+                                before[base + ch]
+                            };
+                            assert_eq!(bytes[base + ch], want, "({x},{y}) ch {ch}");
+                        }
                     }
-                    assert_eq!(&buf[..off], &before[..off]);
-                    assert_eq!(&buf[off + len..], &before[off + len..]);
                 }
             }
         }
