@@ -135,10 +135,10 @@ impl<T: BufferBytes> Drop for ArenaMutFixed<'_, T> {
 pub(super) struct ArenaMeta {
     // The free slots, up to `unused`. The ones after that have been handed out since the last
     // sweep, so a young sweep looks at those and at the slots from `swept_len` on.
-    free: Vec<u32>,
+    pub(super) free: Vec<u32>,
     // Handed-out free slots, copied here by `prepare_sweep` so a sweep does not allocate.
     scratch: Vec<u32>,
-    unused: usize,
+    pub(super) unused: usize,
     swept_len: usize,
     // Slots that the last collection reached and that nobody has written to since. They refer
     // to nothing young. While a collection runs, these are the slots that it has seen.
@@ -148,7 +148,7 @@ pub(super) struct ArenaMeta {
     parts: Parts,
     // The buffers of all live values and the slots they are in. A promise owns no buffer and its
     // slot is twice as large as its cell, so without the slots a heap would look half empty.
-    bytes: usize,
+    pub(super) bytes: usize,
     notice_at: usize, // what `bytes` has to reach for `has_grown`
     // The most values there were at the start of a collection since the last full one.
     needed: usize,
