@@ -28,6 +28,7 @@ use crate::{AuthorSheetEntry, Document, NodeId, BOX_PSEUDOS};
 
 /// What a later change of a `<style>` is compared with. The sheets of most pages never change, so
 /// the hashes of those that came with the page are only made for the first change.
+#[derive(Clone)]
 pub(crate) enum KnownRules {
     Hashed(RuleTexts),
     /// Where the text was at the parse. The buffer only adds to its chunks, so it is still there

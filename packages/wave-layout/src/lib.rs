@@ -148,6 +148,8 @@ pub struct LayoutEngine {
     cache_hits: u32,
     cache_misses: u32,
     inline_keep_extent: Option<(f32, f32)>,
+    /// Document rows that keep inline text shaped instead of the viewport band.
+    keep_band_override: Option<(f32, f32)>,
     /// Width of the printed page to lay out for, if it is not that of the viewport.
     page_width: Option<f32>,
     inline_eviction_disabled: bool,
@@ -1625,6 +1627,9 @@ impl LayoutEngine {
         if self.inline_eviction_disabled {
             return (f32::NEG_INFINITY, f32::INFINITY);
         }
+        if let Some(band) = self.keep_band_override {
+            return band;
+        }
         let vh = viewport_height.max(1.0);
         (-2.0 * vh, 3.0 * vh)
     }
@@ -1633,6 +1638,20 @@ impl LayoutEngine {
     pub fn set_round_grid(&mut self, grid: Option<(f32, f32)>) {
         let ok = |v: f32| v.is_finite() && v >= 1.0;
         self.round_grid = grid.filter(|&(w, h)| ok(w) && ok(h));
+    }
+
+    /// Pin the document rows that keep inline text shaped, or `None` for the viewport band.
+    pub fn set_keep_band_override(&mut self, band: Option<(f32, f32)>) {
+        if self.keep_band_override == band {
+            return;
+        }
+        self.keep_band_override = band;
+        self.shaped_view = None;
+    }
+
+    /// The document rows that keep inline text shaped instead of the viewport band.
+    pub fn keep_band_override(&self) -> Option<(f32, f32)> {
+        self.keep_band_override
     }
 
     /// Keep inline roots overlapping the document rows `top..bottom` shaped.
@@ -2199,7 +2218,11 @@ impl LayoutEngine {
     }
 
     fn root_frame(&self) -> BandFrame {
-        BandFrame::at_root(self.last_viewport.1)
+        let mut frame = BandFrame::at_root(self.last_viewport.1);
+        if let Some(band) = self.keep_band_override {
+            frame.band = band;
+        }
+        frame
     }
 
     /// The frame of `id` in the one that its parent has for it. What moves a box on screen and not

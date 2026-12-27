@@ -603,6 +603,7 @@ pub(crate) struct RareDocumentData {
     pub base_epoch: u32,
     pub style_text_epoch: u32,
     pub pending_style_elements: Vec<NodeId>,
+    pub inline_style_cache: Option<Rc<RefCell<InlineStyleCache>>>,
     /// `<style>` elements whose static media type does not match; they hold an empty sheet.
     pub deferred_media_style_elements: Vec<NodeId>,
     pub linked_stylesheet_urls: FxHashMap<NodeId, String>,
@@ -692,6 +693,7 @@ impl Default for RareDocumentData {
             base_epoch: 0,
             style_text_epoch: 0,
             pending_style_elements: Vec::new(),
+            inline_style_cache: None,
             deferred_media_style_elements: Vec::new(),
             linked_stylesheet_urls: FxHashMap::default(),
             linked_loads: 0,
@@ -770,6 +772,62 @@ impl Default for Viewport {
 struct SheetArrival {
     disabled: bool,
     replaced: bool,
+}
+
+/// An author stylesheet parsed before it is attached to a document.
+#[derive(Clone)]
+pub struct PreparsedStylesheet {
+    sheet: ServoArc<Stylesheet>,
+    quirks: QuirksMode,
+    media: Option<String>,
+    references: attr_references::AttrReferences,
+    rule_texts: Option<KnownRules>,
+}
+
+/// Parsed inline `<style>` sheets keyed by their text, media and base URL. A streaming parse
+/// shares one with the temporary documents that paint a prefix of its HTML.
+#[derive(Clone, Default)]
+pub struct InlineStyleCache {
+    sheets: FxHashMap<(usize, u64, u64), PreparsedStylesheet>,
+}
+
+impl InlineStyleCache {
+    const MAX_SHEETS: usize = 64;
+
+    fn key(css: &str, media: Option<&str>, base: &Url) -> (usize, u64, u64) {
+        use std::hash::{Hash, Hasher};
+        let mut fx = rustc_hash::FxHasher::default();
+        css.hash(&mut fx);
+        media.hash(&mut fx);
+        base.as_str().hash(&mut fx);
+        let mut sip = std::collections::hash_map::DefaultHasher::new();
+        1u8.hash(&mut sip);
+        css.hash(&mut sip);
+        media.hash(&mut sip);
+        base.as_str().hash(&mut sip);
+        (css.len(), fx.finish(), sip.finish())
+    }
+
+    pub fn len(&self) -> usize {
+        self.sheets.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sheets.is_empty()
+    }
+
+    fn get(&self, key: &(usize, u64, u64), quirks: QuirksMode) -> Option<PreparsedStylesheet> {
+        self.sheets
+            .get(key)
+            .filter(|sheet| sheet.quirks == quirks)
+            .cloned()
+    }
+
+    fn insert(&mut self, key: (usize, u64, u64), sheet: PreparsedStylesheet) {
+        if self.sheets.len() < Self::MAX_SHEETS {
+            self.sheets.insert(key, sheet);
+        }
+    }
 }
 
 /// An author stylesheet entry with its owning DOM node and media list.
@@ -853,6 +911,61 @@ fn establishes_fixed_cb(style: &style::properties::ComputedValues) -> bool {
         || !matches!(box_style.perspective, Perspective::None)
         || has_contain
         || will_change
+}
+
+/// Parse a media attribute list against a base, quirks mode and shared lock.
+fn parse_media_list_for(
+    media: Option<&str>,
+    url_extra_data: &UrlExtraData,
+    quirks_mode: QuirksMode,
+    shared_lock: &SharedRwLock,
+) -> ServoArc<Locked<MediaList>> {
+    let list = match media {
+        Some(css) if !css.trim().is_empty() => {
+            let mut parser = CssParser::new(css);
+            let mut context = ParserContext::new(
+                Origin::Author,
+                url_extra_data,
+                None,
+                ParsingMode::DEFAULT,
+                quirks_mode,
+                Cow::Owned(Namespaces::default()),
+                None,
+                None,
+                AttrTaint::default(),
+            );
+            MediaList::parse(&mut context, &mut parser)
+        }
+        _ => MediaList::empty(),
+    };
+    ServoArc::new(shared_lock.wrap(list))
+}
+
+/// Parse author sheet text under `shared_lock`, counting the parse in tests.
+fn parse_sheet_shared(
+    source: Arc<str>,
+    range: std::ops::Range<usize>,
+    url_extra_data: UrlExtraData,
+    media: Option<&str>,
+    shared_lock: &SharedRwLock,
+    quirks: QuirksMode,
+) -> ServoArc<Stylesheet> {
+    #[cfg(test)]
+    SHEET_PARSES.set(SHEET_PARSES.get() + 1);
+    let media_list = parse_media_list_for(media, &url_extra_data, quirks, shared_lock);
+    let sheet = Stylesheet::from_shared(
+        source,
+        range,
+        url_extra_data,
+        Origin::Author,
+        media_list,
+        shared_lock.clone(),
+        None,
+        None,
+        quirks,
+        AllowImportRules::No,
+    );
+    ServoArc::new(sheet)
 }
 
 impl Document {
@@ -5470,26 +5583,46 @@ impl Document {
         &self.strings
     }
 
-    fn parse_media_list(&self, media: Option<&str>) -> ServoArc<Locked<MediaList>> {
-        let list = match media {
-            Some(css) if !css.trim().is_empty() => {
-                let mut parser = CssParser::new(css);
-                let mut context = ParserContext::new(
-                    Origin::Author,
-                    &self.url_extra_data,
-                    None,
-                    ParsingMode::DEFAULT,
-                    self.quirks_mode,
-                    Cow::Owned(Namespaces::default()),
-                    None,
-                    None,
-                    AttrTaint::default(),
-                );
-                MediaList::parse(&mut context, &mut parser)
-            }
-            _ => MediaList::empty(),
+    /// Parse an author stylesheet for a link before a document attaches it.
+    pub fn preparse_external_stylesheet(
+        css: &str,
+        base_url: Option<&Url>,
+        media: Option<&str>,
+        quirks: QuirksMode,
+    ) -> PreparsedStylesheet {
+        let sheets = cached_ua_sheets();
+        let url_extra_data = match base_url {
+            Some(url) => UrlExtraData::from(url.clone()),
+            None => UrlExtraData::from(Url::parse("about:blank").expect("static URL must parse")),
         };
-        ServoArc::new(self.shared_lock.wrap(list))
+        let scan = css_compat::SheetScan::of(css);
+        let rewritten = css_compat::rewrite_legacy_widget_pseudo_rules(css, &scan.thumb_at);
+        let css_text = rewritten.as_deref().unwrap_or(css);
+        let sheet = parse_sheet_shared(
+            Arc::from(css_text),
+            0..css_text.len(),
+            url_extra_data,
+            media,
+            &sheets.lock,
+            quirks,
+        );
+        let rule_texts = KnownRules::hashed(css, &sheet);
+        PreparsedStylesheet {
+            sheet,
+            quirks,
+            media: media.map(str::to_owned),
+            references: scan.attr_references,
+            rule_texts,
+        }
+    }
+
+    fn parse_media_list(&self, media: Option<&str>) -> ServoArc<Locked<MediaList>> {
+        parse_media_list_for(
+            media,
+            &self.url_extra_data,
+            self.quirks_mode,
+            &self.shared_lock,
+        )
     }
 
     fn sheet_url_data(&self, base_url: Option<&Url>) -> UrlExtraData {
@@ -5519,22 +5652,16 @@ impl Document {
         media: Option<&str>,
         base_url: Option<&Url>,
     ) -> ServoArc<Stylesheet> {
-        #[cfg(test)]
-        SHEET_PARSES.set(SHEET_PARSES.get() + 1);
-        let sheet = Stylesheet::from_shared(
+        let sheet = parse_sheet_shared(
             source,
             range,
             self.sheet_url_data(base_url),
-            Origin::Author,
-            self.parse_media_list(media),
-            self.shared_lock.clone(),
-            None,
-            None,
+            media,
+            &self.shared_lock,
             self.quirks_mode,
-            AllowImportRules::No,
         );
         self.share_media_lists(&sheet);
-        ServoArc::new(sheet)
+        sheet
     }
 
     /// Replace the media list of every `@media` rule in `sheet` with the page's list for the
@@ -5959,6 +6086,55 @@ impl Document {
         }
     }
 
+    /// Attach a stylesheet parsed earlier when its quirks mode and media list still match.
+    pub fn attach_preparsed_stylesheet(
+        &mut self,
+        node: NodeId,
+        preparsed: &PreparsedStylesheet,
+        media: Option<&str>,
+    ) -> bool {
+        if self.element(node).is_none() {
+            return false;
+        }
+        if self.quirks_mode != preparsed.quirks || preparsed.media.as_deref() != media {
+            return false;
+        }
+        self.settle_style_elements();
+        let replaced = self.remove_stylesheet_for_node(node);
+        let sheet = preparsed.sheet.clone();
+        self.share_media_lists(&sheet);
+        self.note_attr_references(preparsed.references.clone());
+        let features = self.selector_features(&sheet);
+        self.note_end_reach(features);
+        let is_disabled = self.starts_disabled(node);
+        let entry = AuthorSheetEntry {
+            sheet,
+            owner: Some(node),
+            media: media.map(str::to_owned),
+            disabled: is_disabled,
+            has_has_selector: features.has_relative,
+            has_sibling_selector: features.has_sibling,
+            rule_texts: preparsed.rule_texts.clone(),
+            load: 0,
+        };
+        let is_local = !is_disabled && !replaced && media.is_none() && self.is_local_sheet(&entry);
+        let len = self.author_stylesheets.len();
+        let insert_at =
+            self.sheet_insert_index(node, len, |index| self.author_stylesheets[index].owner);
+        self.insert_parsed_stylesheet(node, entry, insert_at);
+        self.restyle_for_rules(is_local);
+        let rare = self.rare_doc_mut();
+        rare.linked_loads = rare.linked_loads.wrapping_add(1).max(1);
+        let load = rare.linked_loads;
+        let mut entries = self.author_stylesheets.iter_mut();
+        if let Some(entry) = entries.find(|entry| entry.owner == Some(node)) {
+            entry.load = load;
+            entry.disabled = is_disabled;
+            entry.sheet.set_disabled(is_disabled);
+        }
+        true
+    }
+
     /// Give the stylesheet owned by `node` another media list. The new sheet shares the parsed
     /// rules, so nobody has to keep the text for a `media` that changes after the load.
     pub fn set_linked_stylesheet_media(&mut self, node: NodeId, media: Option<&str>) -> bool {
@@ -6315,6 +6491,43 @@ impl Document {
         false
     }
 
+    /// Share a parsed inline `<style>` cache with the documents that parse the same HTML.
+    pub(crate) fn set_inline_style_cache(&mut self, cache: Rc<RefCell<InlineStyleCache>>) {
+        self.rare_doc_mut().inline_style_cache = Some(cache);
+    }
+
+    fn inline_style_cache(&self) -> Option<Rc<RefCell<InlineStyleCache>>> {
+        self.rare_doc.as_ref()?.inline_style_cache.clone()
+    }
+
+    /// Parse an inline `<style>` sheet through the shared cache when the document has one.
+    fn cached_inline_stylesheet(
+        &self,
+        css: &str,
+        media: Option<&str>,
+        base: Option<&Url>,
+    ) -> Option<PreparsedStylesheet> {
+        let cache = self.inline_style_cache()?;
+        let base_url = base.unwrap_or_else(|| self.base_url());
+        let key = InlineStyleCache::key(css, media, base_url);
+        if let Some(sheet) = cache.borrow().get(&key, self.quirks_mode) {
+            return Some(sheet);
+        }
+        let sheet =
+            Self::preparse_external_stylesheet(css, Some(base_url), media, self.quirks_mode);
+        cache.borrow_mut().insert(key, sheet.clone());
+        Some(sheet)
+    }
+
+    /// Parse a closed `<style>` element now when the document shares a stream cache, so that the
+    /// end of the stream does not parse its CSS again.
+    pub(crate) fn settle_streamed_style(&mut self, node: NodeId) {
+        if self.inline_style_cache().is_none() || self.collect_element_text(node).is_empty() {
+            return;
+        }
+        self.settle_style_elements();
+    }
+
     /// Note that the text, media, type or place of a `<style>` element changed. Its sheet waits for
     /// the next reader: scripts write thousands of rules, one by one, between two reads.
     pub fn update_style_element(&mut self, node: NodeId) {
@@ -6570,31 +6783,52 @@ impl Document {
             0 => self.containing_shadow_root_for(node),
             _ => None,
         };
-        let (sheet, references, buffered, css) = match css {
-            Cow::Borrowed(text) if text.len() >= 256 => {
-                let (sheet, references, source, range) =
-                    self.parse_buffered_sheet(node, media.as_deref(), base.as_ref());
-                (sheet, references, Some((source, range)), Cow::Borrowed(""))
+        let inline = (load == 0)
+            .then(|| self.cached_inline_stylesheet(&css, media.as_deref(), base.as_ref()))
+            .flatten();
+        let (sheet, references, hashed_rules, buffered, css) = match inline {
+            Some(preparsed) => {
+                let sheet = preparsed.sheet.clone();
+                self.share_media_lists(&sheet);
+                drop(css);
+                (
+                    sheet,
+                    preparsed.references.clone(),
+                    preparsed.rule_texts,
+                    None,
+                    Cow::Borrowed(""),
+                )
             }
-            css => {
-                let (sheet, references) =
-                    self.build_stylesheet(&css, media.as_deref(), base.as_ref());
-                (sheet, references, None, css)
-            }
+            None => match css {
+                Cow::Borrowed(text) if text.len() >= 256 => {
+                    let (sheet, references, source, range) =
+                        self.parse_buffered_sheet(node, media.as_deref(), base.as_ref());
+                    (
+                        sheet,
+                        references,
+                        None,
+                        Some((source, range)),
+                        Cow::Borrowed(""),
+                    )
+                }
+                css => {
+                    let (sheet, references) =
+                        self.build_stylesheet(&css, media.as_deref(), base.as_ref());
+                    (sheet, references, None, None, css)
+                }
+            },
         };
         sheet.set_disabled(is_disabled);
         let features = self.selector_features(&sheet);
         let is_page_text = self.full_restyle_needed && load == 0;
-        let rule_texts = {
+        let rule_texts = if shadow.is_none() && is_page_text {
+            Some(KnownRules::Written(self.style_text_spans(node)))
+        } else {
             let sheet_text = match &buffered {
                 Some((source, range)) => &source[range.clone()],
                 None => css.as_ref(),
             };
-            match shadow {
-                Some(_) => KnownRules::hashed(sheet_text, &sheet),
-                None if is_page_text => Some(KnownRules::Written(self.style_text_spans(node))),
-                None => KnownRules::hashed(sheet_text, &sheet),
-            }
+            hashed_rules.or_else(|| KnownRules::hashed(sheet_text, &sheet))
         };
         drop(css);
         self.note_end_reach(features);

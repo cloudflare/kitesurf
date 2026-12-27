@@ -23,7 +23,7 @@ use url::Url;
 use xml5ever::driver::XmlParseOpts;
 
 use crate::element::{NamespaceId, ShadowRootMode, ShadowRootOptions};
-use crate::{CloneOptions, Document, NodeId, NodeKind, Viewport};
+use crate::{CloneOptions, Document, InlineStyleCache, NodeId, NodeKind, Viewport};
 
 const XHTML_NAMESPACE: &[u8] = b"http://www.w3.org/1999/xhtml";
 const DOCTYPE: &[u8] = b"<!DOCTYPE";
@@ -510,6 +510,8 @@ pub struct ParseStream {
     /// Decoded text held while the HTML or XML sniff can still go either way.
     prefix: String,
     parser: Option<StreamParser>,
+    /// Parsed inline `<style>` sheets, shared with documents that re-parse the same HTML.
+    style_cache: Rc<RefCell<InlineStyleCache>>,
 }
 
 /// The parser the sniff chose once it decided. The parsers are boxed: the XML one is much
@@ -547,7 +549,19 @@ impl ParseStream {
             stripped_bom: false,
             prefix: String::new(),
             parser: None,
+            style_cache: Rc::new(RefCell::new(InlineStyleCache::default())),
         }
+    }
+
+    /// Reuse `cache` for the inline `<style>` sheets this stream parses.
+    pub fn with_style_cache(mut self, cache: Rc<RefCell<InlineStyleCache>>) -> Self {
+        self.style_cache = cache;
+        self
+    }
+
+    /// The inline `<style>` cache that this stream shares with the documents it opens.
+    pub fn style_cache(&self) -> Rc<RefCell<InlineStyleCache>> {
+        Rc::clone(&self.style_cache)
     }
 
     /// Feed the next bytes of the source, which may end inside a character.
@@ -602,13 +616,15 @@ impl ParseStream {
     }
 
     fn new_document(&self, is_xml: bool) -> Document {
-        parse_document_base(
+        let mut doc = parse_document_base(
             self.base_url.clone(),
             self.viewport,
             self.scripting,
             is_xml,
             0,
-        )
+        );
+        doc.set_inline_style_cache(Rc::clone(&self.style_cache));
+        doc
     }
 
     /// Drop a leading U+FEFF from the first text, as `feed_parts` does for a whole source.
@@ -1416,6 +1432,7 @@ fn finish_style(doc: &mut Document, node: NodeId) {
         return;
     }
     doc.update_style_element(node);
+    doc.settle_streamed_style(node);
 }
 
 fn declarative_shadow_mode_from_attrs(attrs: &[Attribute]) -> Option<ShadowRootMode> {
@@ -1975,7 +1992,7 @@ pub(crate) fn sync_selectedcontent(doc: &mut Document, select: NodeId, selected:
 mod tests {
     use super::{
         parse_html, parse_with_options, parse_xml, sniff_xhtml, ParseMode, ParseOptions,
-        WaveTreeSink,
+        ParseStream, WaveTreeSink,
     };
     use crate::element::{NamespaceId, ShadowRootOptions};
     use crate::{Document, NodeId, NodeKind, Viewport};
@@ -3082,5 +3099,87 @@ mod tests {
         );
         assert!(xhtml.is_xml());
         assert!(find_element(&xhtml, "body").is_some());
+    }
+
+    #[test]
+    fn streamed_inline_style_parses_once_when_its_tag_closes() {
+        use style::color::AbsoluteColor;
+        let url = base_url();
+        let mut stream = ParseStream::new(url.clone(), Viewport::default(), false);
+        let cache = stream.style_cache();
+        let before = crate::SHEET_PARSES.get();
+        stream.feed(b"<!doctype html><html><head><style>p { color: rgb(1, 2, 3); }");
+        assert_eq!(crate::SHEET_PARSES.get() - before, 0, "an open style waits");
+        assert!(cache.borrow().is_empty());
+        stream.feed(b"</style></head><body><p id=\"a\">a</p></body></html>");
+        assert_eq!(
+            crate::SHEET_PARSES.get() - before,
+            1,
+            "a closed style parses once"
+        );
+        assert_eq!(cache.borrow().len(), 1);
+        let mut doc = stream.finish();
+        assert_eq!(
+            crate::SHEET_PARSES.get() - before,
+            1,
+            "finish reuses the sheet"
+        );
+        assert_eq!(doc.author_stylesheets.len(), 1);
+        doc.resolve_styles();
+        let paragraph = find_element(&doc, "p").expect("paragraph");
+        let color = *doc.computed_style(paragraph).expect("style").get_color();
+        assert_eq!(color, AbsoluteColor::srgb_legacy(1, 2, 3, 1.0));
+
+        let mut snap = ParseStream::new(url, Viewport::default(), false).with_style_cache(cache);
+        snap.feed(
+            b"<!doctype html><html><head><style>p { color: rgb(1, 2, 3); }</style></head>\
+              <body><p>a</p></body></html>",
+        );
+        let mut snap_doc = snap.finish();
+        assert_eq!(
+            crate::SHEET_PARSES.get() - before,
+            1,
+            "a snapshot reuses the sheet"
+        );
+        assert_eq!(snap_doc.author_stylesheets.len(), 1);
+        snap_doc.resolve_styles();
+    }
+
+    #[test]
+    fn preparsed_external_stylesheet_attaches_without_a_second_parse() {
+        use style::color::AbsoluteColor;
+        let mut doc = parse_html(
+            "<!doctype html><html><head><link rel=\"stylesheet\" href=\"/a.css\"></head>\
+             <body><p>a</p></body></html>",
+            base_url(),
+            Viewport::default(),
+        );
+        let link = find_element(&doc, "link").expect("link");
+        let base = Url::parse("https://example.test/a.css").expect("static URL parses");
+        let css = "p { color: rgb(4, 5, 6); }";
+        let before = crate::SHEET_PARSES.get();
+        let preparsed =
+            Document::preparse_external_stylesheet(css, Some(&base), None, doc.quirks_mode());
+        assert_eq!(crate::SHEET_PARSES.get() - before, 1);
+        assert!(!doc.attach_preparsed_stylesheet(link, &preparsed, Some("print")));
+        assert_eq!(
+            doc.author_stylesheets.len(),
+            0,
+            "a media mismatch attaches nothing"
+        );
+        let other_quirks =
+            Document::preparse_external_stylesheet(css, Some(&base), None, StyleQuirksMode::Quirks);
+        assert!(!doc.attach_preparsed_stylesheet(link, &other_quirks, None));
+        assert!(doc.attach_preparsed_stylesheet(link, &preparsed, None));
+        assert_eq!(
+            crate::SHEET_PARSES.get() - before,
+            2,
+            "attach reuses the sheet"
+        );
+        assert_eq!(doc.author_stylesheets.len(), 1);
+        doc.resolve_styles();
+        let paragraph = find_element(&doc, "p").expect("paragraph");
+        let color = *doc.computed_style(paragraph).expect("style").get_color();
+        assert_eq!(color, AbsoluteColor::srgb_legacy(4, 5, 6, 1.0));
     }
 }
