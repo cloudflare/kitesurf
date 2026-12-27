@@ -3,6 +3,7 @@
 // https://opensource.org/licenses/Apache-2.0
 
 //! Own property key listing in specification order: indices, string names, then symbols.
+//! Shared by the fast paths and the generic enumerator.
 
 use smallvec::SmallVec;
 
@@ -15,7 +16,7 @@ use crate::shape::PropertyFlags;
 use crate::value::{ObjectId, ShapeId, SymbolId, Value};
 use crate::vm::Vm;
 
-use super::imp::{KeyKind, complete, is_proxy_header, key_value, keys_of, nn};
+use super::imp::{KeyKind, complete, is_proxy_header, key_value, keys_of, nn, parse_index_string};
 
 pub(crate) trait OwnKeyTarget {
     fn sink(&mut self) -> OwnKeySink<'_>;
@@ -36,6 +37,7 @@ impl OwnKeyTarget for Vec<KeyKind> {
 }
 
 /// Which own keys a listing keeps.
+/// `StringsOnly` and `SymbolsOnly` restrict the listing; `All` keeps both.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyFilter {
     StringsOnly,
@@ -52,7 +54,7 @@ impl OwnKeySink<'_> {
     #[inline]
     fn push_index(&mut self, vm: &mut Vm, index: u32) {
         match self {
-            Self::Values(out) => out.push(key_value(vm, KeyKind::Index(index))),
+            Self::Values(out) => out.push(decimal_key(vm, index)),
             Self::Kinds(out) => out.push(KeyKind::Index(index)),
         }
     }
@@ -63,32 +65,78 @@ impl OwnKeySink<'_> {
             Self::Kinds(out) => out.push(KeyKind::Atom(atom)),
         }
     }
+    #[inline]
+    fn push_symbol(&mut self, symbol: SymbolId) {
+        match self {
+            Self::Values(out) => out.push(Value::from_symbol(symbol)),
+            Self::Kinds(out) => out.push(KeyKind::Atom(Atom::from_symbol(symbol))),
+        }
+    }
+    #[inline]
+    fn mark(&self) -> usize {
+        match self {
+            Self::Values(out) => out.len(),
+            Self::Kinds(out) => out.len(),
+        }
+    }
+    #[inline]
+    fn truncate(&mut self, len: usize) {
+        match self {
+            Self::Values(out) => out.truncate(len),
+            Self::Kinds(out) => out.truncate(len),
+        }
+    }
+    #[inline]
+    fn reverse_from(&mut self, start: usize) {
+        match self {
+            Self::Values(out) => out[start..].reverse(),
+            Self::Kinds(out) => out[start..].reverse(),
+        }
+    }
 }
 
-/// One own-property atom, classified for listing.
-enum SlotClass {
-    Hidden,
-    Symbol(Atom),
-    Index(u32),
-    Name(Atom),
+fn element_slots(vm: &Vm, header: ObjHeader) -> u64 {
+    let Some(elements) = header.elements else {
+        return 0;
+    };
+    match vm.heap.elements.get(elements) {
+        Some(ElementsKind::Sparse(map)) => map.len() as u64,
+        Some(kind) => u64::from(kind.len()),
+        None => 0,
+    }
 }
 
-/// Classifies an own-property atom into a hidden slot, a symbol, an array index or a name.
+fn decimal_key(vm: &mut Vm, index: u32) -> Value {
+    let mut digits = [0u8; 10];
+    let mut start = digits.len();
+    let mut rest = index;
+    loop {
+        start -= 1;
+        digits[start] = b'0' + (rest % 10) as u8;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
+    }
+    Value::from_string(vm.heap.strings.intern_latin1(&digits[start..]))
+}
+
+/// Returns the array index an atom names, rejecting names that cannot be digits.
+/// Non-digit first bytes and symbols skip the index parse.
 #[inline]
-fn classify_slot(vm: &Vm, atom: Atom) -> SlotClass {
-    if crate::vm::is_private_atom(atom) {
-        return SlotClass::Hidden;
-    }
+fn atom_index(vm: &Vm, atom: Atom) -> Option<u32> {
     if atom.is_symbol() {
-        return SlotClass::Symbol(atom);
+        return None;
     }
-    if let Some(index) = vm.atoms.index_of(atom) {
-        return SlotClass::Index(index);
+    let text = vm.atoms.resolve(atom)?;
+    match text.as_bytes().first().copied() {
+        Some(byte) if byte.is_ascii_digit() => parse_index_string(text),
+        _ => None,
     }
-    SlotClass::Name(atom)
 }
 
 /// Returns the visible symbol of a symbol-keyed atom, if it names a user symbol.
+/// Private symbols are hidden from own-key listings.
 #[inline]
 fn visible_symbol(atom: Atom) -> Option<SymbolId> {
     if !atom.is_symbol() || crate::vm::is_private_atom(atom) {
@@ -101,40 +149,54 @@ fn listed_flags(flags: PropertyFlags, enumerable: bool) -> bool {
     !enumerable || flags.contains(PropertyFlags::ENUMERABLE)
 }
 
-/// Visits the own slots of a shape or dictionary that pass the enumerable filter, newest first
-/// for shapes and in insertion order for dictionaries. `visit` returns false to stop, and the
-/// result is the number of slots visited.
-fn walk_listed_slots(
+struct KeyCollector<'a> {
+    vm: &'a Vm,
+    kind: ObjectKind,
+    filter: KeyFilter,
+    enumerable: bool,
+    names: SmallVec<[Atom; 8]>,
+    symbols: SmallVec<[Atom; 8]>,
+    listed: SmallVec<[u32; 8]>,
+    scanned: u64,
+}
+
+impl KeyCollector<'_> {
+    fn push(&mut self, atom: Atom) {
+        self.scanned += 1;
+        if crate::vm::is_private_atom(atom) {
+            return;
+        }
+        if atom.is_symbol() {
+            if self.filter == KeyFilter::All && !self.enumerable {
+                self.symbols.push(atom);
+            }
+            return;
+        }
+        if let Some(index) = atom_index(self.vm, atom) {
+            self.listed.push(index);
+            return;
+        }
+        if self.kind == ObjectKind::Array && atom == Atom::LENGTH {
+            return;
+        }
+        self.names.push(atom);
+    }
+}
+
+/// Lists a plain shaped ordinary object without elements straight into the sink.
+/// Returns false when an index key forces the general sorted path.
+fn try_plain_ordinary(
     vm: &mut Vm,
     header: ObjHeader,
     enumerable: bool,
-    visit: &mut impl FnMut(&mut Vm, Atom, PropertyFlags) -> bool,
-) -> u64 {
+    charge: bool,
+    filter: KeyFilter,
+    out: &mut OwnKeySink<'_>,
+) -> R<bool> {
+    let start = out.mark();
+    let include_symbols = filter == KeyFilter::All && !enumerable;
+    let mut symbols: Option<SmallVec<[Atom; 8]>> = None;
     let mut scanned = 0u64;
-    if header.shape == ShapeId::DICT {
-        let slots = vm
-            .heap
-            .dicts
-            .get_raw(header.aux)
-            .map_or(0, |dict| dict.slots().len());
-        for index in 0..slots {
-            let Some(dict) = vm.heap.dicts.get_raw(header.aux) else {
-                break;
-            };
-            let Some(entry) = dict.slots().get(index) else {
-                break;
-            };
-            let (atom, flags) = (entry.atom, entry.flags);
-            if atom == Atom::INVALID || !listed_flags(flags, enumerable) {
-                continue;
-            }
-            scanned += 1;
-            if !visit(vm, atom, flags) {
-                break;
-            }
-        }
-        return scanned;
-    }
     let mut cursor = header.shape;
     while cursor.is_dynamic() {
         let Some(data) = vm.heap.shapes.shape(cursor) else {
@@ -147,92 +209,37 @@ fn walk_listed_slots(
             continue;
         }
         scanned += 1;
-        if !visit(vm, atom, flags) {
-            break;
+        if crate::vm::is_private_atom(atom) {
+            continue;
         }
+        if atom.is_symbol() {
+            if include_symbols {
+                symbols.get_or_insert_with(SmallVec::new).push(atom);
+            }
+            continue;
+        }
+        if atom_index(vm, atom).is_some() {
+            out.truncate(start);
+            return Ok(false);
+        }
+        out.push_atom(vm, atom);
     }
-    scanned
-}
-
-/// The own slots of a shape or dictionary that pass the enumerable filter, split by kind.
-pub(super) struct Classified {
-    pub(super) listed: SmallVec<[u32; 8]>,
-    pub(super) names: SmallVec<[Atom; 16]>,
-    symbols: SmallVec<[Atom; 16]>,
-    scanned: u64,
-}
-
-impl Classified {
-    /// Splits the own slots of a shape or dictionary that pass the enumerable filter. A shape is
-    /// read newest first, so its names and symbols come out in reverse creation order.
-    pub(super) fn collect(
-        vm: &mut Vm,
-        header: ObjHeader,
-        enumerable: bool,
-        filter: KeyFilter,
-    ) -> Self {
-        let mut found = Self {
-            listed: SmallVec::new(),
-            names: SmallVec::new(),
-            symbols: SmallVec::new(),
-            scanned: 0,
-        };
-        let scanned = walk_listed_slots(
-            vm,
-            header,
-            enumerable,
-            &mut |vm: &mut Vm, atom: Atom, _: PropertyFlags| {
-                if filter == KeyFilter::SymbolsOnly {
-                    if visible_symbol(atom).is_some() {
-                        found.symbols.push(atom);
-                    }
-                    return true;
-                }
-                match classify_slot(vm, atom) {
-                    SlotClass::Hidden => {}
-                    SlotClass::Symbol(atom) => {
-                        if filter == KeyFilter::All && !enumerable {
-                            found.symbols.push(atom);
-                        }
-                    }
-                    SlotClass::Index(index) => found.listed.push(index),
-                    SlotClass::Name(atom)
-                        if header.kind == ObjectKind::Array && atom == Atom::LENGTH => {}
-                    SlotClass::Name(atom) => found.names.push(atom),
-                }
-                true
-            },
-        );
-        found.scanned = scanned;
-        found
-    }
-}
-
-/// Lists a plain shaped ordinary object without elements straight into the sink.
-fn try_plain_ordinary(
-    vm: &mut Vm,
-    header: ObjHeader,
-    enumerable: bool,
-    charge: bool,
-    filter: KeyFilter,
-    out: &mut OwnKeySink<'_>,
-) -> R<bool> {
-    let mut found = Classified::collect(vm, header, enumerable, filter);
-    if !found.listed.is_empty() {
-        return Ok(false);
-    }
-    if charge && let Err(error) = vm.charge_work(found.scanned * crate::vm::ELEMENT_ACCESS_WORK) {
+    if charge && let Err(error) = vm.charge_work(scanned * crate::vm::ELEMENT_ACCESS_WORK) {
+        out.truncate(start);
         return Err(error);
     }
-    found.names.reverse();
-    found.symbols.reverse();
-    for atom in found.names.into_iter().chain(found.symbols) {
-        out.push_atom(vm, atom);
+    out.reverse_from(start);
+    if let Some(mut symbols) = symbols {
+        symbols.reverse();
+        for atom in symbols {
+            out.push_atom(vm, atom);
+        }
     }
     Ok(true)
 }
 
 /// Lists only visible symbols, scanning the shape or dictionary without touching elements.
+/// Work is charged after scanning and rolled back if the budget is exceeded.
 fn symbols_into_sink(
     vm: &mut Vm,
     header: ObjHeader,
@@ -243,37 +250,63 @@ fn symbols_into_sink(
     if header.shape != ShapeId::DICT && !vm.heap.shapes.has_symbol(header.shape) {
         return Ok(());
     }
-    let mut found = Classified::collect(vm, header, enumerable, KeyFilter::SymbolsOnly);
-    if header.shape != ShapeId::DICT {
-        found.symbols.reverse();
+    let start = out.mark();
+    let mut scanned = 0u64;
+    if header.shape == ShapeId::DICT {
+        if let Some(dict) = vm.heap.dicts.get_raw(header.aux) {
+            for entry in dict.iter() {
+                if !listed_flags(entry.flags, enumerable) {
+                    continue;
+                }
+                scanned += 1;
+                if let Some(symbol) = visible_symbol(entry.atom) {
+                    out.push_symbol(symbol);
+                }
+            }
+        }
+    } else {
+        let mut cursor = header.shape;
+        while cursor.is_dynamic() {
+            let Some(data) = vm.heap.shapes.shape(cursor) else {
+                break;
+            };
+            let atom = data.last_atom();
+            let flags = data.last_slot().flags;
+            cursor = data.parent().unwrap_or(ShapeId::EMPTY);
+            if !listed_flags(flags, enumerable) {
+                continue;
+            }
+            scanned += 1;
+            if let Some(symbol) = visible_symbol(atom) {
+                out.push_symbol(symbol);
+            }
+        }
+        out.reverse_from(start);
     }
-    if charge && let Err(error) = vm.charge_work(found.scanned * crate::vm::ELEMENT_ACCESS_WORK) {
+    if charge && let Err(error) = vm.charge_work(scanned * crate::vm::ELEMENT_ACCESS_WORK) {
+        out.truncate(start);
         return Err(error);
-    }
-    for atom in found.symbols {
-        out.push_atom(vm, atom);
     }
     Ok(())
 }
 
-/// Adds the present element indices to `listed`, or returns the dense length when no hole
-/// needs a list, together with the number of element slots to charge for.
-fn element_indices(vm: &Vm, header: ObjHeader, listed: &mut SmallVec<[u32; 8]>) -> (u32, u64) {
+/// Adds the present element indices to `listed`, or returns the length of storage without
+/// holes, which needs no list.
+fn element_indices(vm: &Vm, header: ObjHeader, listed: &mut SmallVec<[u32; 8]>) -> u32 {
     let Some(kind) = header
         .elements
         .and_then(|elements| vm.heap.elements.get(elements))
     else {
-        return (0, 0);
+        return 0;
     };
     if let ElementsKind::Sparse(map) = kind {
         let present = map.iter().filter(|(_, value)| !value.is_empty());
         listed.extend(present.map(|(index, _)| *index));
-        return (0, map.len() as u64);
+        return 0;
     }
     let Some(dense) = kind.as_dense() else {
-        return (0, 0);
+        return 0;
     };
-    let slots = dense.len() as u64;
     if let DenseView::Values(values) = dense
         && values.iter().any(|value| value.is_empty())
     {
@@ -282,12 +315,13 @@ fn element_indices(vm: &Vm, header: ObjHeader, listed: &mut SmallVec<[u32; 8]>) 
             .enumerate()
             .filter(|(_, value)| !value.is_empty());
         listed.extend(present.map(|(index, _)| index as u32));
-        return (0, slots);
+        return 0;
     }
-    (dense.len() as u32, slots)
+    dense.len() as u32
 }
 
 /// Writes every own key of an object that is neither a proxy nor a host object into `out`.
+/// Indices come first, then string names, then symbols in specification order.
 #[inline]
 pub(crate) fn own_keys_into<S: OwnKeyTarget>(
     vm: &mut Vm,
@@ -330,29 +364,54 @@ fn own_keys_into_sink(
         return Ok(());
     }
 
-    let mut found = Classified::collect(vm, header, enumerable, filter);
-    if header.shape != ShapeId::DICT {
-        found.names.reverse();
-        found.symbols.reverse();
+    let mut collector = KeyCollector {
+        vm,
+        kind: header.kind,
+        filter,
+        enumerable,
+        names: SmallVec::new(),
+        symbols: SmallVec::new(),
+        listed: SmallVec::new(),
+        scanned: 0,
+    };
+    if header.shape == ShapeId::DICT {
+        if let Some(dict) = vm.heap.dicts.get_raw(header.aux) {
+            for entry in dict.iter() {
+                if listed_flags(entry.flags, enumerable) {
+                    collector.push(entry.atom);
+                }
+            }
+        }
+    } else {
+        let mut cursor = header.shape;
+        while cursor.is_dynamic() {
+            let Some(data) = vm.heap.shapes.shape(cursor) else {
+                break;
+            };
+            let atom = data.last_atom();
+            let flags = data.last_slot().flags;
+            cursor = data.parent().unwrap_or(ShapeId::EMPTY);
+            if listed_flags(flags, enumerable) {
+                collector.push(atom);
+            }
+        }
+        collector.names.reverse();
+        collector.symbols.reverse();
     }
-    let Classified {
+    let KeyCollector {
         mut names,
         mut symbols,
         mut listed,
         scanned,
-    } = found;
+        ..
+    } = collector;
     let typed_count = crate::builtins::reflect::own_index_count(vm, id);
-    let mut dense = typed_count.unwrap_or(0);
-    let slots = if let Some(count) = typed_count {
-        u64::from(count)
-    } else {
-        let (dense_len, slots) = element_indices(vm, header, &mut listed);
-        dense = dense_len;
-        slots
-    };
     if charge {
+        let slots = typed_count.map_or_else(|| element_slots(vm, header), u64::from);
         vm.charge_work((slots + scanned) * crate::vm::ELEMENT_ACCESS_WORK)?;
     }
+
+    let mut dense = typed_count.unwrap_or_else(|| element_indices(vm, header, &mut listed));
     if header.kind == ObjectKind::Arguments {
         listed.extend(crate::vm::arguments::mapped_indices(vm, id));
     }
@@ -383,10 +442,11 @@ fn own_keys_into_sink(
 }
 
 /// Built-in names come first even when they were stored after the properties a script added.
+/// Only the names the object kind always lists are forced ahead.
 fn push_leading_names(
     vm: &mut Vm,
     kind: ObjectKind,
-    names: &mut SmallVec<[Atom; 16]>,
+    names: &mut SmallVec<[Atom; 8]>,
     out: &mut OwnKeySink<'_>,
 ) {
     let leading: &[&str] = match kind {
@@ -409,6 +469,7 @@ fn push_leading_names(
 }
 
 /// Returns all own keys in specification order.
+/// Proxies and host objects take their own trap path.
 pub(crate) fn own_keys(vm: &mut Vm, id: ObjectId) -> Vec<KeyKind> {
     let mut keys = Vec::new();
     let _ = own_keys_into(vm, id, false, false, KeyFilter::All, &mut keys);
@@ -454,38 +515,58 @@ fn string_primitive_names(vm: &mut Vm, target: Value) -> R<Value> {
     })
 }
 
-/// Lists the own string names or the own symbols of `target`, whichever `symbols` selects.
-#[optimize(size)]
-fn own_key_values(vm: &mut Vm, host: Host<'_>, target: Value, symbols: bool) -> R<Value> {
+fn own_name_values(vm: &mut Vm, host: Host<'_>, target: Value) -> R<Value> {
     let target = nn(target)?;
     let Some(id) = target.as_object() else {
-        if symbols {
-            return make_array_owned(vm, Vec::new());
-        }
         return string_primitive_names(vm, target);
     };
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Host || is_proxy_header(header) {
-        return values_from_keys(vm, host, target, symbols);
+        return values_from_keys(vm, host, target, false);
     }
-    if !symbols {
-        crate::builtins::typed_array::view::sync_view_buffer(vm, host, id);
-    }
-    let filter = if symbols {
-        KeyFilter::SymbolsOnly
-    } else {
-        KeyFilter::StringsOnly
-    };
+    crate::builtins::typed_array::view::sync_view_buffer(vm, host, id);
     with_roots(vm, |vm| {
         let mut values = Vec::new();
-        own_keys_into(vm, id, false, false, filter, &mut values)?;
+        own_keys_into(vm, id, false, false, KeyFilter::StringsOnly, &mut values)?;
+        make_array_owned(vm, values)
+    })
+}
+
+fn collect_symbol_values(vm: &mut Vm, id: ObjectId, values: &mut Vec<Value>) -> R<()> {
+    complete(vm, id)?;
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Host {
+        return Ok(());
+    }
+    let mut sink = OwnKeySink::Values(values);
+    symbols_into_sink(vm, header, false, true, &mut sink)
+}
+
+fn own_symbol_values(vm: &mut Vm, host: Host<'_>, target: Value) -> R<Value> {
+    let target = nn(target)?;
+    let Some(id) = target.as_object() else {
+        return make_array_owned(vm, Vec::new());
+    };
+    let header = vm.heap.header(id);
+    if header.kind == ObjectKind::Host || is_proxy_header(header) {
+        return values_from_keys(vm, host, target, true);
+    }
+    with_roots(vm, |vm| {
+        let mut values = Vec::new();
+        collect_symbol_values(vm, id, &mut values)?;
         make_array_owned(vm, values)
     })
 }
 
 /// Implements `Object.getOwnPropertyNames` and `Object.getOwnPropertySymbols`.
+/// Primitives and proxy or host objects use the general key path.
 pub(crate) fn get_names(vm: &mut Vm, host: Host<'_>, args: &[Value], symbols: bool) -> R<Value> {
-    own_key_values(vm, host, arg(args, 0), symbols)
+    let target = arg(args, 0);
+    if symbols {
+        own_symbol_values(vm, host, target)
+    } else {
+        own_name_values(vm, host, target)
+    }
 }
 
 /// Returns an empty array for primitives and shaped objects without visible own symbols.

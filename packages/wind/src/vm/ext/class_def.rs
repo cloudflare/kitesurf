@@ -256,24 +256,6 @@ fn rooted_closure_with_home(
     Ok(value)
 }
 
-#[optimize(size)]
-fn member_closure(
-    vm: &mut Vm,
-    reg_base: u32,
-    parent_closure: ObjectId,
-    chunk: ChunkId,
-    needs_home: bool,
-    home_obj: ObjectId,
-) -> Result<Value, JsError> {
-    rooted_closure_with_home(
-        vm,
-        reg_base,
-        parent_closure,
-        chunk,
-        needs_home.then_some(home_obj),
-    )
-}
-
 fn member_value(
     vm: &mut Vm,
     reg_base: u32,
@@ -282,20 +264,39 @@ fn member_value(
     home_obj: ObjectId,
 ) -> Result<Value, JsError> {
     match member.kind {
-        ResolvedKind::Method { chunk, needs_home } | ResolvedKind::Getter { chunk, needs_home } => {
-            member_closure(vm, reg_base, parent_closure, chunk, needs_home, home_obj)
-        }
+        ResolvedKind::Method { chunk, needs_home } => rooted_closure_with_home(
+            vm,
+            reg_base,
+            parent_closure,
+            chunk,
+            needs_home.then_some(home_obj),
+        ),
+        ResolvedKind::Getter { chunk, needs_home } => rooted_closure_with_home(
+            vm,
+            reg_base,
+            parent_closure,
+            chunk,
+            needs_home.then_some(home_obj),
+        ),
         ResolvedKind::AccessorPair { get, set } => {
             let get_val = match get {
-                Some((chunk, needs_home)) => {
-                    member_closure(vm, reg_base, parent_closure, chunk, needs_home, home_obj)?
-                }
+                Some((chunk, needs_home)) => rooted_closure_with_home(
+                    vm,
+                    reg_base,
+                    parent_closure,
+                    chunk,
+                    needs_home.then_some(home_obj),
+                )?,
                 None => Value::UNDEFINED,
             };
             let set_val = match set {
-                Some((chunk, needs_home)) => {
-                    member_closure(vm, reg_base, parent_closure, chunk, needs_home, home_obj)?
-                }
+                Some((chunk, needs_home)) => rooted_closure_with_home(
+                    vm,
+                    reg_base,
+                    parent_closure,
+                    chunk,
+                    needs_home.then_some(home_obj),
+                )?,
                 None => Value::UNDEFINED,
             };
             let pair = property::alloc_accessor_pair(vm, get_val, set_val);

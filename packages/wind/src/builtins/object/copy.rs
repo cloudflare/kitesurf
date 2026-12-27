@@ -25,7 +25,6 @@ use super::imp::{
     KeyKind, key_kind, key_value, keys_of, nn, own_get, own_key_list, own_lookup, own_set,
     parse_index_string,
 };
-use super::keys::{Classified, KeyFilter};
 
 #[cfg(test)]
 mod fast_tests;
@@ -50,30 +49,23 @@ fn alloc_empty_keys_array(vm: &mut Vm) -> Value {
     new_array(vm, ElementsKind::Empty)
 }
 
-/// Returns the shape and kind word of a plain ordinary object without elements, read without a
-/// heap lookup.
-#[inline(always)]
-fn plain_shape_of(vm: &Vm, id: ObjectId) -> Option<(ShapeId, u64)> {
-    let (word0, word1, word3) = vm.heap.array_header_words(id)?;
-    if ((word3 >> 16) & 0xFF) != ObjectKind::Ordinary as u64 || word1 as u32 != 0 {
-        return None;
-    }
-    Some((ShapeId(word0 as u32), word3))
-}
-
 #[inline(always)]
 pub(crate) fn copy_cached_keys(vm: &mut Vm, id: ObjectId) -> Value {
     if vm.global_object == Some(id) {
         return Value::EMPTY;
     }
-    let Some((shape, _)) = plain_shape_of(vm, id) else {
+    let Some((word0, word1, word3)) = vm.heap.array_header_words(id) else {
         return Value::EMPTY;
     };
+    if ((word3 >> 16) & 0xFF) != ObjectKind::Ordinary as u64 || word1 as u32 != 0 {
+        return Value::EMPTY;
+    }
+    let shape = ShapeId(word0 as u32);
     if shape == ShapeId::EMPTY {
         return alloc_empty_keys_array(vm);
     }
     if shape == ShapeId::DICT {
-        return collect_dict_keys_shortcut(vm, id);
+        return collect_dict_keys_shortcut(vm, (word1 >> 32) as u32);
     }
     let Some((cached, elems)) = find_own_keys(vm, shape) else {
         return Value::EMPTY;
@@ -148,26 +140,42 @@ fn finish_keys_array(vm: &mut Vm, out: Vec<Value>) -> Value {
 /// Lists own enumerable string keys of a plain `ShapeId::DICT` object in insertion order.
 /// Returns `Value::EMPTY` on index or private keys so `collect_kinds` handles sorting.
 #[inline(never)]
-fn collect_dict_keys_shortcut(vm: &mut Vm, id: ObjectId) -> Value {
-    let header = vm.heap.header(id);
-    let found = Classified::collect(vm, header, true, KeyFilter::StringsOnly);
-    if !found.listed.is_empty() {
-        return Value::EMPTY;
-    }
-    if found.names.is_empty() {
-        return alloc_empty_keys_array(vm);
-    }
-    let atoms = &vm.atoms;
+fn collect_dict_keys_shortcut(vm: &mut Vm, aux: u32) -> Value {
     let Heap {
+        dicts,
         strings,
         key_strings,
         ..
     } = &mut vm.heap;
-    let mut out = Vec::with_capacity(found.names.len());
-    for atom in found.names {
-        let text = atoms.resolve(atom).unwrap_or_default();
-        let key = resolve_dict_key_id(strings, key_strings, atom, text);
-        out.push(Value::from_string(key));
+    let Some(dict) = dicts.get_raw(aux) else {
+        return Value::EMPTY;
+    };
+    let atoms = &vm.atoms;
+    let mut out = Vec::with_capacity(dict.len());
+    for entry in dict.iter() {
+        let atom = entry.atom;
+        if atom.is_symbol() {
+            if crate::vm::is_private_atom(atom) {
+                return Value::EMPTY;
+            }
+            continue;
+        }
+        let Some(text) = atoms.resolve(atom) else {
+            return Value::EMPTY;
+        };
+        if text.as_bytes().first().is_some_and(u8::is_ascii_digit)
+            && parse_index_string(text).is_some()
+        {
+            return Value::EMPTY;
+        }
+        if !entry.flags.contains(PropertyFlags::ENUMERABLE) {
+            continue;
+        }
+        let id = resolve_dict_key_id(strings, key_strings, atom, text);
+        out.push(Value::from_string(id));
+    }
+    if out.is_empty() {
+        return alloc_empty_keys_array(vm);
     }
     finish_keys_array(vm, out)
 }
@@ -190,7 +198,11 @@ fn entries_fast(vm: &mut Vm, id: ObjectId) -> Option<Value> {
     if vm.global_object == Some(id) {
         return None;
     }
-    let (shape, word3) = plain_shape_of(vm, id)?;
+    let (word0, word1, word3) = vm.heap.array_header_words(id)?;
+    if ((word3 >> 16) & 0xFF) != ObjectKind::Ordinary as u64 || word1 as u32 != 0 {
+        return None;
+    }
+    let shape = ShapeId(word0 as u32);
     if shape == ShapeId::EMPTY {
         return Some(new_array(vm, ElementsKind::Empty));
     }
@@ -490,6 +502,7 @@ pub(super) fn collect_kinds(vm: &mut Vm, host: Host<'_>, args: &[Value], mode: u
 }
 
 /// Whether the property is still there and enumerable.
+/// Missing and non-enumerable keys both answer false.
 fn is_enumerable(vm: &mut Vm, host: Host<'_>, target: Value, key: KeyKind) -> R<bool> {
     let entry = own_lookup(vm, host, target, key)?;
     Ok(entry.is_some_and(|entry| entry.flags.contains(PropertyFlags::ENUMERABLE)))
@@ -571,55 +584,53 @@ fn collect_shaped(vm: &mut Vm, id: ObjectId, mode: u8) -> R<Option<Value>> {
         if name.as_string().is_some_and(StringId::is_gc_managed) {
             vm.root_temp(name);
         }
-        if mode != 2 {
-            out.push(name);
+        if mode == 2 {
+            if cache_keys {
+                cached_names.push(name);
+            }
+            let value = read_own_slot(vm, id, header, key.offset);
+            let pair = new_array(vm, ElementsKind::PackedValues(vec![name, value]));
+            vm.root_temp(pair);
+            out.push(pair);
             continue;
         }
-        if cache_keys {
-            cached_names.push(name);
-        }
-        let value = read_own_slot(vm, id, header, key.offset);
-        let pair = new_array(vm, ElementsKind::PackedValues(vec![name, value]));
-        vm.root_temp(pair);
-        out.push(pair);
+        out.push(name);
     }
     if mode == 2 {
         let result = new_array(vm, ElementsKind::PackedValues(out));
         if cache_keys {
             vm.root_temp(result);
-            store_shared_keys(vm, header.shape, cached_names, true);
+            let owner = alloc_shared_owner_empty(vm);
+            let kind = if cached_names.len() == 1 {
+                ElementsKind::InlineValue(cached_names[0])
+            } else {
+                ElementsKind::PackedValues(cached_names)
+            };
+            let elements = vm.heap.alloc_elements(kind);
+            vm.heap.elements.mark_shared(elements);
+            let mut owner_header = vm.heap.header(owner);
+            owner_header.elements = Some(elements);
+            vm.heap.set_header(owner, &owner_header);
+            insert_own_keys(vm, header.shape, owner, elements);
         }
         return Ok(Some(result));
     }
     if out.len() > MAX_SHARED_ELEMENTS_LEN {
         return Ok(Some(new_array(vm, ElementsKind::PackedValues(out))));
     }
-    let (owner, elements) = store_shared_keys(vm, header.shape, out, false);
-    Ok(Some(alloc_shared_array(vm, owner, elements)))
-}
-
-/// Caches `names` as the shared key list of `shape`, marking it shared when `mark` is set.
-fn store_shared_keys(
-    vm: &mut Vm,
-    shape: ShapeId,
-    names: Vec<Value>,
-    mark: bool,
-) -> (ObjectId, ElementsId) {
     let owner = alloc_shared_owner_empty(vm);
-    let kind = if names.len() == 1 {
-        ElementsKind::InlineValue(names[0])
+    let kind = if out.len() == 1 {
+        ElementsKind::InlineValue(out[0])
     } else {
-        ElementsKind::PackedValues(names)
+        ElementsKind::PackedValues(out)
     };
     let elements = vm.heap.alloc_elements(kind);
-    if mark {
-        vm.heap.elements.mark_shared(elements);
-    }
     let mut owner_header = vm.heap.header(owner);
     owner_header.elements = Some(elements);
     vm.heap.set_header(owner, &owner_header);
-    insert_own_keys(vm, shape, owner, elements);
-    (owner, elements)
+    let result = alloc_shared_array(vm, owner, elements);
+    insert_own_keys(vm, header.shape, owner, elements);
+    Ok(Some(result))
 }
 
 pub(super) fn assign(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<Value> {
@@ -660,6 +671,7 @@ pub(super) fn assign(vm: &mut Vm, host: Host<'_>, args: &[Value]) -> R<Value> {
 }
 
 /// Lists a plain source shape for assign_plain and reserves the outside slots it may need.
+/// Returns None when either side needs the general property-by-property path.
 fn plain_assign_keys(
     vm: &mut Vm,
     id: ObjectId,

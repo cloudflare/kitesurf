@@ -16,14 +16,12 @@ use crate::vm::string_key::string_to_atom;
 mod class_def;
 pub(super) use class_def::define_class;
 
-#[optimize(size)]
 fn object_target(target: Value) -> Step<ObjectId> {
     target
         .as_object()
         .ok_or_else(|| Flow::Error(property::type_error("not an object")))
 }
 
-#[optimize(size)]
 pub(super) fn define_data_prop(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -46,7 +44,6 @@ pub(super) fn define_data_prop(
     Ok(ExtOutcome::Continue)
 }
 
-#[optimize(size)]
 pub(super) fn define_accessor_prop(vm: &mut Vm, base: usize, args: ExtArgs, getter: bool) -> Step {
     let chunk = chunk_or_unhandled(vm)?;
     let target = read_reg(vm, base, args.b0());
@@ -62,7 +59,6 @@ pub(super) fn define_accessor_prop(vm: &mut Vm, base: usize, args: ExtArgs, gett
     Ok(ExtOutcome::Continue)
 }
 
-#[optimize(size)]
 pub(super) fn define_computed_prop(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -276,7 +272,6 @@ fn update_meta_data(
     true
 }
 
-#[optimize(size)]
 fn member_flags(vm: &Vm, id: crate::value::ObjectId) -> PropertyFlags {
     let header = vm.heap.header(id);
     if header.kind == ObjectKind::Closure || header.flags & FLAG_IS_PROTO != 0 {

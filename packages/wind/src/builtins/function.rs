@@ -224,7 +224,6 @@ fn alloc_dynamic_closure(vm: &mut Vm, chunk: ChunkId) -> Value {
     Value::from_object(vm.rooted_alloc_object(SlabClass::Class0, header))
 }
 
-#[optimize(size)]
 fn function_ctor(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

@@ -567,7 +567,6 @@ mod tests {
 }
 
 /// Installs the global `Reflect` object and its thirteen methods.
-#[inline(never)]
 pub fn install_reflect_builtins(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) {
     let base = vm.enter_roots();
     let id = fresh_object(

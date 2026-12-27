@@ -157,7 +157,6 @@ impl SourceTables {
         &self.tables[index]
     }
 
-    #[inline(never)]
     fn locate_in_source(
         &mut self,
         chunks: &ChunkArena,
@@ -194,7 +193,6 @@ impl SourceTables {
 
     /// Resolves `(line, column, own_url)` for a frame using the direct-mapped position cache.
     /// Falls back to `source_offset_at` and `SourceTable::locate` on cache miss or eviction.
-    #[inline(never)]
     pub(super) fn locate_frame(
         &mut self,
         chunks: &ChunkArena,
@@ -245,7 +243,6 @@ impl SourceTables {
 
     /// Returns the `"prepareStackTrace"` atom if interned, avoiding repeated string hashing.
     /// Re-checks `AtomTable::find` whenever `atoms.live_len()` or `gc_count` changes.
-    #[inline(never)]
     pub(super) fn prepare_stack_trace_atom(
         &mut self,
         atoms: &AtomTable,
