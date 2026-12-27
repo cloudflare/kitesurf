@@ -3731,8 +3731,9 @@ fn parse_positive_count(v: &str, ctx: &EvalContext, limits: &StyleLimits, max: u
         return (1..=u32::from(max)).contains(&n).then_some(n as u8);
     }
     let num = crate::values::calc::eval_number(trimmed, ctx, limits)?;
-    let clamped = num.clamp(1.0, f64::from(max));
-    Some((clamped + 0.5).floor().clamp(1.0, f64::from(max)) as u8)
+    let hi = f64::from(max);
+    let clamped = crate::ascii::clamp_f64(num, 1.0, hi);
+    Some(crate::ascii::clamp_f64((clamped + 0.5).floor(), 1.0, hi) as u8)
 }
 
 fn apply_border_spacing(

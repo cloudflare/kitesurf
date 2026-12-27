@@ -83,7 +83,7 @@ genrule(
     name = "sand_wasm_opt",
     srcs = [":sand_wasm_oz"],
     outs = ["sand_wasm_opt.wasm"],
-    cmd = "$(location //bazel:wasm_opt) -Oz --converge --low-memory-unused --strip-debug --memory-packing --one-caller-inline-max-function-size=150 --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext $< -o $@",
+    cmd = "$(location //bazel:wasm_opt) -Oz --converge --low-memory-unused --strip-debug --strip-producers --memory-packing --one-caller-inline-max-function-size=150 --enable-bulk-memory --enable-nontrapping-float-to-int --enable-sign-ext $< -o $@",
     tags = ["manual"],
     tools = [
         "//bazel:wasm_opt",

@@ -338,8 +338,9 @@ fn compile_positive_int_or_calc(text: &str, max: u32) -> CompiledValue {
         let Some(value) = crate::values::calc::eval_number_constant(text, &limits) else {
             return CompiledValue::Raw;
         };
-        let clamped = value.clamp(1.0, f64::from(max));
-        let rounded = (clamped + 0.5).floor().clamp(1.0, f64::from(max));
+        let hi = f64::from(max);
+        let clamped = crate::ascii::clamp_f64(value, 1.0, hi);
+        let rounded = crate::ascii::clamp_f64((clamped + 0.5).floor(), 1.0, hi);
         return CompiledValue::Int(rounded as i32);
     }
     compile_positive_int(text, max)

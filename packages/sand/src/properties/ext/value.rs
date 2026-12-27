@@ -342,7 +342,7 @@ impl ExtValue {
                 serialize_string(value, out);
                 out.push(')');
             }
-            Self::Integer(value) => out.push_str(&value.to_string()),
+            Self::Integer(value) => crate::values::color::serialize::push_i32(out, *value),
             Self::Number(value) => out.push_str(&fmt_num(*value)),
             Self::Percent(value) => {
                 out.push_str(&fmt_num(*value));

@@ -17,3 +17,27 @@ pub(crate) fn eq_ci(a: &str, b: &str) -> bool {
 pub(crate) fn eq_ci_any(s: &str, list: &[&str]) -> bool {
     list.iter().any(|&item| s.eq_ignore_ascii_case(item))
 }
+
+/// Clamp `v` to `[lo, hi]` without pulling in `core::fmt::float` debug panic paths.
+#[inline]
+pub(crate) fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+/// Clamp `v` to `[lo, hi]` without pulling in `core::fmt::float` debug panic paths.
+#[inline]
+pub(crate) fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}

@@ -217,7 +217,9 @@ impl Color {
             ColorSpace::Oklab | ColorSpace::Oklch => Some(1.0),
             _ => None,
         };
-        components[0] = max_l.map_or(components[0], |m| components[0].clamp(0.0, m));
+        components[0] = max_l.map_or(components[0], |m| {
+            crate::ascii::clamp_f32(components[0], 0.0, m)
+        });
         let polar = matches!(space, ColorSpace::Lch | ColorSpace::Oklch);
         components[1] = if polar {
             components[1].max(0.0)

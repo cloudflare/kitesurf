@@ -493,7 +493,7 @@ fn bounded(value: f64, min: f64, max: f64, is_math: bool) -> Option<f64> {
         if min > max {
             return None;
         }
-        Some(value.clamp(min, max))
+        Some(crate::ascii::clamp_f64(value, min, max))
     } else if value < min || value > max {
         None
     } else {
