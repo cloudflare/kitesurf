@@ -148,7 +148,7 @@ impl CompiledPattern {
         {
             vm.charge_work(scanned.max(1) as u64)?;
             if let Some(ref r) = range {
-                super::legacy::record_scratch(vm, input, &(r.start as usize..r.end as usize), &[]);
+                super::legacy::record_match_only(vm, input, r.start, r.end);
             }
             return Ok(range);
         }
@@ -157,7 +157,12 @@ impl CompiledPattern {
             let Some(matched) = matched else {
                 return Ok(None);
             };
-            super::legacy::record_plain(vm, input, matched.range.clone(), &matched.captures);
+            super::legacy::record_captures(
+                vm,
+                input,
+                (matched.range.start, matched.range.end),
+                super::legacy::CaptureSpans::U32(&matched.captures),
+            );
             return Ok(Some(matched.range));
         }
         let mut guard = ScratchGuard::take();
@@ -170,7 +175,12 @@ impl CompiledPattern {
         let Some(range) = range else {
             return Ok(None);
         };
-        super::legacy::record_scratch(vm, input, &range, guard.get_mut().captures());
+        super::legacy::record_captures(
+            vm,
+            input,
+            (range.start as u32, range.end as u32),
+            super::legacy::CaptureSpans::Usize(guard.get_mut().captures()),
+        );
         Ok(Some(range.start as u32..range.end as u32))
     }
 
@@ -244,12 +254,7 @@ impl CompiledPattern {
         {
             vm.charge_work(len.max(1) as u64)?;
             if let Some(last) = ranges.last() {
-                super::legacy::record_scratch(
-                    vm,
-                    input,
-                    &(last.start as usize..last.end as usize),
-                    &[],
-                );
+                super::legacy::record_match_only(vm, input, last.start, last.end);
                 return Ok(GlobalMatches::Ranges(ranges));
             }
             return Ok(GlobalMatches::Empty);
@@ -257,7 +262,12 @@ impl CompiledPattern {
         if self.own.is_some() || (!ranges_only && !self.simple) {
             let found = self.exec_all_fuel(vm, input)?;
             if let Some(last) = found.last() {
-                super::legacy::record_plain(vm, input, last.range.clone(), &last.captures);
+                super::legacy::record_captures(
+                    vm,
+                    input,
+                    (last.range.start, last.range.end),
+                    super::legacy::CaptureSpans::U32(&last.captures),
+                );
             }
             return Ok(if found.is_empty() {
                 GlobalMatches::Empty
@@ -309,17 +319,22 @@ impl CompiledPattern {
             GlobalMatches::Empty => {}
             GlobalMatches::Ranges(ranges) => {
                 if let Some(last) = ranges.last() {
-                    super::legacy::record_scratch(
+                    super::legacy::record_captures(
                         vm,
                         input,
-                        &(last.start as usize..last.end as usize),
-                        scratch.captures(),
+                        (last.start, last.end),
+                        super::legacy::CaptureSpans::Usize(scratch.captures()),
                     );
                 }
             }
             GlobalMatches::Full(found) => {
                 if let Some(last) = found.last() {
-                    super::legacy::record_plain(vm, input, last.range.clone(), &last.captures);
+                    super::legacy::record_captures(
+                        vm,
+                        input,
+                        (last.range.start, last.range.end),
+                        super::legacy::CaptureSpans::U32(&last.captures),
+                    );
                 }
             }
         }

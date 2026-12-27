@@ -4,7 +4,6 @@
 
 //! Builtin registration hub, shared native helpers, and core Wave-1 globals.
 
-pub mod annex_b_string;
 pub mod array;
 pub mod array_ops;
 pub mod atomics;
