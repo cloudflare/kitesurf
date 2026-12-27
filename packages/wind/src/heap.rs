@@ -40,8 +40,8 @@ pub(crate) use data::{RegExpLookups, RegExpProtocol};
 pub use elements::{DenseView, ElementsArena, ElementsKind, SparseElements};
 pub(crate) use ordered::{Entry, MapData, OrderedTable, SetData};
 pub(crate) use promise::{
-    AsyncQueue, AsyncRequest, AsyncStage, AsyncState, CombinatorKind, Completion, ElementOutcome,
-    NativeSlots, Phase, Reaction, ReactionTarget,
+    AsyncQueue, AsyncRequest, AsyncStage, AsyncState, Completion, NativeSlots, Phase, Reaction,
+    ReactionTarget,
 };
 pub use promise::{PromiseData, PromiseState};
 pub use room::{

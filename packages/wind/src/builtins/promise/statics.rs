@@ -30,15 +30,16 @@ pub(super) fn resolve_shortcut(vm: &mut Vm, this: Value, first: Value) -> Value 
         return Value::EMPTY;
     }
     if !first.is_object() {
-        return Value::from_object(super::state::new_fulfilled_promise_rooted(vm, first));
+        return Value::from_object(super::state::new_fulfilled_promise(vm, first));
     }
-    if let Some(id) = first.as_object() {
-        if protocol::is_plain(vm, id) {
-            return first;
-        }
-        if crate::vm::lookup_data(vm, id, vm.atom_then).is_some_and(|then| !then.is_object()) {
-            return Value::from_object(super::state::new_fulfilled_promise_rooted(vm, first));
-        }
+    let Some(id) = first.as_object() else {
+        return Value::EMPTY;
+    };
+    if protocol::is_plain(vm, id) {
+        return first;
+    }
+    if crate::vm::lookup_data(vm, id, vm.atom_then).is_some_and(|then| !then.is_object()) {
+        return Value::from_object(super::state::new_fulfilled_promise(vm, first));
     }
     Value::EMPTY
 }
@@ -51,22 +52,9 @@ pub(super) fn promise_resolve(
 ) -> R<Value> {
     check_receiver(this, "PromiseResolve")?;
     let value = arg(args, 0);
-    if protocol::is_intrinsic_ctor(vm, this) {
-        if !value.is_object() {
-            return Ok(Value::from_object(super::state::new_fulfilled_promise(
-                vm, value,
-            )));
-        }
-        if let Some(id) = value.as_object() {
-            if protocol::is_plain(vm, id) {
-                return Ok(value);
-            }
-            if crate::vm::lookup_data(vm, id, vm.atom_then).is_some_and(|then| !then.is_object()) {
-                return Ok(Value::from_object(super::state::new_fulfilled_promise(
-                    vm, value,
-                )));
-            }
-        }
+    let shortcut = resolve_shortcut(vm, this, value);
+    if !shortcut.is_empty() {
+        return Ok(shortcut);
     }
     with_roots(vm, |vm| {
         vm.root_temp(this);

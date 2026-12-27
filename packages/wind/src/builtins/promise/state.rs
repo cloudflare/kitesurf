@@ -189,16 +189,6 @@ pub(crate) fn new_fulfilled_promise(vm: &mut Vm, value: Value) -> ObjectId {
     vm.rooted_alloc_object(SlabClass::Class0, header)
 }
 
-/// Builds an inline-fulfilled promise for a caller that already keeps `value` rooted.
-/// Skips the root frame that `new_fulfilled_promise` opens for arbitrary values.
-pub(super) fn new_fulfilled_promise_rooted(vm: &mut Vm, value: Value) -> ObjectId {
-    let mut header = ObjHeader::new(ObjectKind::Promise);
-    header.proto = vm.intrinsics.promise.proto;
-    header.payload = value.to_bits();
-    header.aux_u32 = PROMISE_INLINE_FULFILLED;
-    vm.rooted_alloc_object(SlabClass::Class0, header)
-}
-
 pub(crate) fn new_resolved_promise(vm: &mut Vm, host: Host<'_>, value: Value) -> ObjectId {
     if !value.is_object() {
         return new_fulfilled_promise(vm, value);

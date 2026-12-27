@@ -269,10 +269,6 @@ pub(crate) fn call(vm: &mut Vm, host: Host<'_>, function: ObjectId, args: &[Valu
                 }
             }
             NativeSlots::ResolveUrl { referrer } => resolve_url(vm, host, referrer, value),
-            NativeSlots::Element { index, outcome, .. } => {
-                let _ = (index, outcome);
-                Err(err(ErrorKind::InternalError, "function has no state"))
-            }
             NativeSlots::Combinator { .. } => {
                 Err(err(ErrorKind::InternalError, "function has no state"))
             }
