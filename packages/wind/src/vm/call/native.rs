@@ -5,39 +5,27 @@
 //! Calls of built-in functions. Many do less than a call costs, so the frequent ones are
 //! answered right here as long as their operands are the usual ones.
 
-use crate::atom::Atom;
-use crate::builtins::array::join;
-use crate::builtins::array_ops::search_shortcut_rev;
-use crate::builtins::collections::weak;
 use crate::error::{ErrorKind, JsError};
 use crate::heap::{FLAG_EXOTIC, ObjectKind};
 use crate::host::HostHooks;
-use crate::value::{ObjectId, ShapeId, StringId, Value};
+use crate::value::{ObjectId, StringId, Value};
 
-use super::super::fast_ops::push_array_many;
 use super::super::indexed_ops::Ran;
 use super::super::packed::Packed;
-use super::super::{CallOutcome, OpResult, Vm, exception, iter, ops, plain_object};
-use super::rounds::{self, Method};
+use super::super::{CallOutcome, OpResult, Vm, exception, iter};
 use super::{CallSite, ERR_NATIVE_MISSING, fail_call, fail_kind, read_call_args, settle};
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod object_string_tests;
+#[cfg(test)]
+#[path = "native/typed_array_tests.rs"]
+mod typed_array_tests;
 #[macro_use]
 mod shortcut;
 pub(super) use shortcut::Shortcut;
 pub(in crate::vm) use shortcut::{SHORTCUT_DIRECT, SHORTCUT_MAP};
-
-macro_rules! miss {
-    ($value:expr) => {
-        match $value {
-            Some(value) => value,
-            None => return Value::EMPTY,
-        }
-    };
-}
 
 /// What a call reads from the object of a built-in function. All of it is in one half of the
 /// header, next to the kind that has to be checked anyway.
@@ -393,9 +381,6 @@ pub(super) fn unit_at_fallback(vm: &mut Vm, id: StringId, index: u32) -> Option<
     (unit >= 0).then_some(unit as u16)
 }
 
-/// Converts primitive values, clean plain objects, and dense arrays for `String(x)`.
-/// Symbols, BigInts, and customized objects return `Value::EMPTY` for `string_ctor`.
-
 fn bool_value(flag: bool) -> Value {
     if flag { Value::TRUE } else { Value::FALSE }
 }
@@ -426,12 +411,8 @@ fn payload_of(vm: &Vm, this: Value, kind: ObjectKind) -> Option<u32> {
 
 mod data_view;
 mod date_string;
-mod typed_array;
 mod hot;
 mod marks;
-mod parse;
-mod text_methods;
-mod to_string;
 pub(crate) use date_string::{native_getter_magic, raise_regexp_error, run_fast_getter};
 pub(crate) use marks::mark_shortcuts;
 pub(super) use hot::{HotOutcome, run_hot, run_leaf, run_map};

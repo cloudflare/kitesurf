@@ -4,17 +4,15 @@
 
 use crate::builtins::object::{get_global, own_entry};
 use crate::heap::ObjectKind;
-use crate::value::{ObjectId, Value};
+use crate::value::ObjectId;
 use crate::vm::Vm;
 
 use super::super::rounds::Method;
 use super::Shortcut;
 
-/// Where the realm keeps a built-in: on a global object, or on the prototype of a global
-/// constructor.
+/// Where the realm keeps a built-in: on a global constructor, or on its prototype.
 #[derive(Clone, Copy)]
 pub(super) enum Owner {
-    Global,
     Object(&'static str),
     Prototype(&'static str),
 }
@@ -150,24 +148,13 @@ pub(super) const MARKS: [(Owner, &[(&str, Shortcut)]); 20] = [
 /// names in `MARKS` can lead to other functions afterwards.
 pub(crate) fn mark_shortcuts(vm: &mut Vm) {
     for (owner, methods) in MARKS {
-        match owner {
-            Owner::Global => {
-                for &(name, shortcut) in methods {
-                    let method = get_global(vm, name).and_then(Value::as_object);
-                    mark(vm, method, shortcut);
-                }
-            }
-            _ => {
-                let Some(owner) = find_owner(vm, owner) else {
-                    continue;
-                };
-                for &(name, shortcut) in methods {
-                    let atom = vm.atoms.intern(name);
-                    let method =
-                        own_entry(vm, owner, atom).and_then(|entry| entry.value.as_object());
-                    mark(vm, method, shortcut);
-                }
-            }
+        let Some(owner) = find_owner(vm, owner) else {
+            continue;
+        };
+        for &(name, shortcut) in methods {
+            let atom = vm.atoms.intern(name);
+            let method = own_entry(vm, owner, atom).and_then(|entry| entry.value.as_object());
+            mark(vm, method, shortcut);
         }
     }
     mark(vm, vm.intrinsics.generator.next, Shortcut::NEXT);
@@ -183,7 +170,6 @@ fn mark(vm: &mut Vm, method: Option<ObjectId>, shortcut: Shortcut) {
 }
 fn find_owner(vm: &mut Vm, owner: Owner) -> Option<ObjectId> {
     match owner {
-        Owner::Global => None,
         Owner::Object(name) => get_global(vm, name)?.as_object(),
         Owner::Prototype(name) => {
             let constructor = get_global(vm, name)?.as_object()?;

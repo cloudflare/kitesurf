@@ -5,8 +5,6 @@
 //! Numeric tags identifying built-in functions that take a shortcut in `vm::call::native`.
 //! Stored in the function header payload so replacing a method drops its shortcut automatically.
 
-use crate::value::Value;
-use crate::vm::Vm;
 use super::super::rounds::Method;
 
 pub(in crate::vm) const SHORTCUT_DIRECT: u32 = 0x80;
@@ -111,26 +109,4 @@ impl Shortcut {
     pub(in crate::vm::call) const fn round(method: Method) -> Self {
         Self(method.number())
     }
-}
-
-/// Fast path for `BigInt(x)` calls on i32, BigInt, and boolean values without `bigint_ctor`.
-/// Non-constructible checks happen in `Construct`, never in `run_shortcut`.
-#[inline(never)]
-pub(super) fn bigint_call(vm: &mut Vm, count: usize, first: Value) -> Value {
-    if count == 0 {
-        return Value::EMPTY;
-    }
-    if let Some(int) = first.as_i32() {
-        return Value::from_bigint(vm.heap.alloc_bigint(crate::bigint::BigInt::from(int)));
-    }
-    if first.is_bigint() {
-        return first;
-    }
-    if let Some(flag) = first.as_bool() {
-        return Value::from_bigint(
-            vm.heap
-                .alloc_bigint(crate::bigint::BigInt::from(i32::from(flag))),
-        );
-    }
-    Value::EMPTY
 }

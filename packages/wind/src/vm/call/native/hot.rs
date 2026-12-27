@@ -6,7 +6,7 @@
 //! Keeps `call_leaf_slot` free of calls and avoids extra hops on every other shortcut.
 
 use crate::builtins::collections::{keyed, weak};
-use crate::builtins::{date_math, math_ops, number_ops};
+use crate::builtins::{date_math, math_ops};
 use crate::heap::ObjectKind;
 use crate::host::HostHooks;
 use crate::string::{BUFFER_PARENT, JsStringData};
@@ -562,6 +562,7 @@ fn math_unary_hot(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, site_bits: u64, win
     }
     #[cfg(not(feature = "local-math-cold"))]
     {
+        let _ = exact;
         math_unary_host(vm, host, index, first, site_bits)
     }
 }
