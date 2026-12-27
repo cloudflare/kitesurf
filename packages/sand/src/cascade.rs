@@ -117,12 +117,19 @@ impl DocumentStyles {
         if !scope.self_dirty && !scope.descendants && !scope.siblings && !scope.document {
             return 0;
         }
-        let presence = scan_doc_presence(dom);
-        let mut resolver =
-            Resolver::new_with_presence(dom, index, limits, env, dom.is_quirks_mode(), presence);
         if scope.document {
+            let presence = scan_doc_presence(dom);
+            let mut resolver = Resolver::new_with_presence(
+                dom,
+                index,
+                limits,
+                env,
+                dom.is_quirks_mode(),
+                presence,
+            );
             return resolver.restyle_from(dom.root(), self);
         }
+        let mut resolver = Resolver::new_incremental(dom, index, limits, env, dom.is_quirks_mode());
         let known = sibling_index_and_count(dom, changed);
         let mut count = resolver.restyle_from_with(changed, self, Some(known));
         if scope.siblings {
@@ -581,8 +588,36 @@ impl<'a, D: DomView> Resolver<'a, D> {
         quirks: bool,
         presence: DocPresence,
     ) -> Self {
-        let (has_lazy_rules, author_rules, track_ancestor_filter) = index_resolver_flags(index);
-        let caps = cache_caps(dom.node_count(), author_rules, index.has_pseudo_rules);
+        Self::new_inner(dom, index, limits, env, quirks, Some(presence))
+    }
+
+    fn new_incremental(
+        dom: &'a D,
+        index: &'a RuleIndex,
+        limits: &'a StyleLimits,
+        env: ResolveEnv,
+        quirks: bool,
+    ) -> Self {
+        Self::new_inner(dom, index, limits, env, quirks, None)
+    }
+
+    fn new_inner(
+        dom: &'a D,
+        index: &'a RuleIndex,
+        limits: &'a StyleLimits,
+        env: ResolveEnv,
+        quirks: bool,
+        presence: Option<DocPresence>,
+    ) -> Self {
+        let (doc_state_mask, doc_bloom, cache_node_hint) = match presence {
+            Some(p) => (p.state_mask, p.bloom, dom.node_count()),
+            None => (ElementState(u32::MAX), None, 16),
+        };
+        let caps = cache_caps(
+            cache_node_hint,
+            index.author_rule_count as usize,
+            index.has_pseudo_rules,
+        );
         Self {
             dom,
             index,
@@ -625,8 +660,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
             inline_cache: FxHashMap::default(),
             is_restyle: false,
             next_equiv: 2,
-            doc_state_mask: presence.state_mask,
-            doc_bloom: presence.bloom,
+            doc_state_mask,
+            doc_bloom,
             scope_stacks: vec![SmallVec::new(); index.scopes.len()],
             scope_undo: Vec::new(),
             container_stack: Vec::new(),
@@ -634,8 +669,8 @@ impl<'a, D: DomView> Resolver<'a, D> {
             node_path: Vec::new(),
             current_depth: 0,
             has_scopes: !index.scopes.is_empty(),
-            has_lazy_rules,
-            track_ancestor_filter,
+            has_lazy_rules: index.has_lazy_rules,
+            track_ancestor_filter: index.track_ancestor_filter,
         }
     }
 
@@ -2452,53 +2487,6 @@ fn cache_caps(node_count: usize, author_rules: usize, has_pseudo_rules: bool) ->
         post,
         pseudo,
     }
-}
-
-fn index_resolver_flags(index: &RuleIndex) -> (bool, usize, bool) {
-    let mut has_lazy_rules = false;
-    let mut author_rules = 0usize;
-    let mut track_ancestor_filter = !index.ancestor_tags.is_empty()
-        || !index.ancestor_classes.is_empty()
-        || index.has_ancestor_attr_or_state
-        || !index.structural_ancestor_masks.is_empty()
-        || !index.structural_ancestor_classes.is_empty()
-        || !index.structural_ancestor_tags.is_empty()
-        || !index.structural_ancestor_ids.is_empty()
-        || index.has_structural_ancestor_exact
-        || !index.scopes.is_empty()
-        || !index.normal.universal_anc_rules().is_empty();
-    for (rule, meta) in index.rules.iter().zip(index.rule_meta.iter()) {
-        has_lazy_rules |= meta.raw_decl.is_some();
-        if meta.origin == Origin::Author && author_rules <= SIMPLE_AUTHOR_RULES {
-            author_rules += 1;
-        }
-        if !track_ancestor_filter && selector_has_ancestor_mask(&rule.selector) {
-            track_ancestor_filter = true;
-        }
-        if has_lazy_rules && author_rules > SIMPLE_AUTHOR_RULES && track_ancestor_filter {
-            break;
-        }
-    }
-    (has_lazy_rules, author_rules, track_ancestor_filter)
-}
-
-fn selector_has_ancestor_mask(selector: &CompiledSelector) -> bool {
-    if selector.ancestor_hash_mask != [0, 0] {
-        return true;
-    }
-    selector.ops.iter().any(|op| match op {
-        SelectorOp::Is(list) | SelectorOp::Not(list) | SelectorOp::Has(list) => {
-            list.iter().any(selector_has_ancestor_mask)
-        }
-        SelectorOp::Pseudo(PseudoClass::Nth { of: Some(list), .. }) => {
-            list.iter().any(selector_has_ancestor_mask)
-        }
-        SelectorOp::Pseudo(PseudoClass::Host(Some(list)))
-        | SelectorOp::Pseudo(PseudoClass::HostContext(list)) => {
-            list.iter().any(selector_has_ancestor_mask)
-        }
-        _ => false,
-    })
 }
 
 fn matched_hash(seed: u64, matched: &[(u32, u16)]) -> u64 {

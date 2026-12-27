@@ -668,6 +668,9 @@ pub struct RuleIndex {
     pub has_container_rules: bool,
     pub has_pseudo_rules: bool,
     pub pseudo_has_content: [bool; 3],
+    pub(crate) has_lazy_rules: bool,
+    pub(crate) author_rule_count: u16,
+    pub(crate) track_ancestor_filter: bool,
 }
 
 impl RuleIndex {
@@ -2666,15 +2669,55 @@ impl Builder<'_> {
         }
         index.has_pseudo_rules = index.pseudo_buckets.iter().any(|bucket| !bucket.is_empty());
         index.has_unscoped_structural = index.has_unscoped_nth_or_sib;
-        index.rule_filters = index
-            .rules
-            .iter()
-            .zip(index.rule_meta.iter())
-            .map(|(rule, meta)| RuleFilter::from_parts(rule, meta))
-            .collect();
+        let mut track_ancestor_filter = !index.ancestor_tags.is_empty()
+            || !index.ancestor_classes.is_empty()
+            || index.has_ancestor_attr_or_state
+            || !index.structural_ancestor_masks.is_empty()
+            || !index.structural_ancestor_classes.is_empty()
+            || !index.structural_ancestor_tags.is_empty()
+            || !index.structural_ancestor_ids.is_empty()
+            || index.has_structural_ancestor_exact
+            || !index.scopes.is_empty()
+            || !index.normal.universal_anc_rules().is_empty();
+        let mut has_lazy_rules = false;
+        let mut author_rule_count = 0u16;
+        let mut rule_filters = Vec::with_capacity(index.rules.len());
+        for (rule, meta) in index.rules.iter().zip(index.rule_meta.iter()) {
+            has_lazy_rules |= meta.raw_decl.is_some();
+            if meta.origin == Origin::Author {
+                author_rule_count = author_rule_count.saturating_add(1);
+            }
+            if !track_ancestor_filter && selector_has_ancestor_mask(&rule.selector) {
+                track_ancestor_filter = true;
+            }
+            rule_filters.push(RuleFilter::from_parts(rule, meta));
+        }
+        index.rule_filters = rule_filters;
+        index.has_lazy_rules = has_lazy_rules;
+        index.author_rule_count = author_rule_count;
+        index.track_ancestor_filter = track_ancestor_filter;
         index.doc_presence_filtered = presence.is_some();
         index.feature_set_enabled = presence.is_none();
     }
+}
+
+fn selector_has_ancestor_mask(selector: &CompiledSelector) -> bool {
+    if selector.ancestor_hash_mask != [0, 0] {
+        return true;
+    }
+    selector.ops.iter().any(|op| match op {
+        SelectorOp::Is(list) | SelectorOp::Not(list) | SelectorOp::Has(list) => {
+            list.iter().any(selector_has_ancestor_mask)
+        }
+        SelectorOp::Pseudo(PseudoClass::Nth { of: Some(list), .. }) => {
+            list.iter().any(selector_has_ancestor_mask)
+        }
+        SelectorOp::Pseudo(PseudoClass::Host(Some(list)))
+        | SelectorOp::Pseudo(PseudoClass::HostContext(list)) => {
+            list.iter().any(selector_has_ancestor_mask)
+        }
+        _ => false,
+    })
 }
 
 fn assign_layer_ranks(layers: &mut [LayerNode], roots: &[u32]) {
