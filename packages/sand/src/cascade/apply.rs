@@ -54,6 +54,41 @@ macro_rules! assign_some {
     };
 }
 
+/// Write only when the value differs, avoiding a cold-struct copy on no-ops.
+macro_rules! set_rare {
+    ($s:expr, $pool:expr, $field:ident, $v:expr) => {{
+        let v = $v;
+        if $s.rare_ref($pool).$field != v {
+            $s.rare_mut($pool).$field = v;
+        }
+        true
+    }};
+    ($s:expr, $pool:expr, $field:ident[$i:expr], $v:expr) => {{
+        let v = $v;
+        if $s.rare_ref($pool).$field[$i] != v {
+            $s.rare_mut($pool).$field[$i] = v;
+        }
+        true
+    }};
+}
+
+macro_rules! set_paint {
+    ($s:expr, $pool:expr, $field:ident, $v:expr) => {{
+        let v = $v;
+        if $s.paint_ref($pool).$field != v {
+            $s.paint_mut($pool).$field = v;
+        }
+        true
+    }};
+    ($s:expr, $pool:expr, $field:ident[$i:expr], $v:expr) => {{
+        let v = $v;
+        if $s.paint_ref($pool).$field[$i] != v {
+            $s.paint_mut($pool).$field[$i] = v;
+        }
+        true
+    }};
+}
+
 /// Concrete media and font metrics extracted once per cascade pass.
 #[derive(Clone, Copy, Debug)]
 pub struct ResolveEnv {
@@ -282,6 +317,13 @@ impl<'s> ApplyState<'s> {
         match self.cold.paint.as_ref() {
             Some(paint) => paint,
             None => pool.paint(self.box_style.paint),
+        }
+    }
+
+    fn rare_ref<'a>(&'a self, pool: &'a StylePool) -> &'a RareLayout {
+        match self.cold.rare.as_ref() {
+            Some(rare) => rare,
+            None => pool.rare_layout(self.box_style.rare_layout),
         }
     }
 
@@ -562,7 +604,9 @@ impl<'s> ApplyState<'s> {
         }
         if self.bg_is_current {
             let color = self.paint_ref(pool).color;
-            self.paint_mut(pool).background_color = color;
+            if self.paint_ref(pool).background_color != color {
+                self.paint_mut(pool).background_color = color;
+            }
         }
         if self.cold.is_touched() {
             self.intern_cold_tail(pool);
@@ -2195,9 +2239,9 @@ fn apply_compiled(
 fn apply_compiled_rare(s: &mut ApplyState, value: CompiledValue, pool: &StylePool) -> bool {
     use CompiledValue::*;
     match value {
-        Visibility(x) => set(&mut s.paint_mut(pool).visibility, x),
+        Visibility(x) => set_paint!(s, pool, visibility, x),
         BlendMode(x) => set(&mut s.paint_mut(pool).mix_blend_mode, x),
-        FlexDirection(x) => set(&mut s.rare_mut(pool).flex_direction, x),
+        FlexDirection(x) => set_rare!(s, pool, flex_direction, x),
         FlexWrap(x) => set(&mut s.rare_mut(pool).flex_wrap, x),
         TableLayout(x) => set(&mut s.rare_mut(pool).table_layout, x),
         BorderCollapse(x) => set(&mut s.rare_mut(pool).border_collapse, x),
@@ -2291,6 +2335,10 @@ fn apply_compiled_color(
                 Some(c) => (c, None),
                 None => (parent.color, parent.color_full),
             };
+            let current = s.paint_ref(pool);
+            if current.color == color && current.color_full == color_full {
+                return true;
+            }
             let paint = s.paint_mut(pool);
             paint.color = color;
             paint.color_full = color_full;
@@ -2299,17 +2347,17 @@ fn apply_compiled_color(
         BackgroundColor => match rgba {
             Some(c) => {
                 s.bg_is_current = false;
-                set(&mut s.paint_mut(pool).background_color, c)
+                set_paint!(s, pool, background_color, c)
             }
             None => {
                 s.bg_is_current = true;
                 true
             }
         },
-        BorderTopColor => set(&mut s.paint_mut(pool).border_color[0], rgba),
-        BorderRightColor => set(&mut s.paint_mut(pool).border_color[1], rgba),
-        BorderBottomColor => set(&mut s.paint_mut(pool).border_color[2], rgba),
-        BorderLeftColor => set(&mut s.paint_mut(pool).border_color[3], rgba),
+        BorderTopColor => set_paint!(s, pool, border_color[0], rgba),
+        BorderRightColor => set_paint!(s, pool, border_color[1], rgba),
+        BorderBottomColor => set_paint!(s, pool, border_color[2], rgba),
+        BorderLeftColor => set_paint!(s, pool, border_color[3], rgba),
         OutlineColor => set(&mut s.paint_mut(pool).outline_color, rgba),
         TextDecorationColor => set(&mut s.paint_mut(pool).text_decoration_color, rgba),
         _ => false,
@@ -2325,10 +2373,10 @@ fn apply_compiled_border_style(
 ) -> bool {
     use PropertyId::*;
     match prop {
-        BorderTopStyle => set(&mut s.paint_mut(pool).border_style[0], style),
-        BorderRightStyle => set(&mut s.paint_mut(pool).border_style[1], style),
-        BorderBottomStyle => set(&mut s.paint_mut(pool).border_style[2], style),
-        BorderLeftStyle => set(&mut s.paint_mut(pool).border_style[3], style),
+        BorderTopStyle => set_paint!(s, pool, border_style[0], style),
+        BorderRightStyle => set_paint!(s, pool, border_style[1], style),
+        BorderBottomStyle => set_paint!(s, pool, border_style[2], style),
+        BorderLeftStyle => set_paint!(s, pool, border_style[3], style),
         OutlineStyle => {
             if style == BorderStyle::Hidden {
                 false
@@ -2367,9 +2415,9 @@ fn apply_compiled_align(
 fn apply_compiled_num(s: &mut ApplyState, prop: PropertyId, value: f32, pool: &StylePool) -> bool {
     use PropertyId::*;
     match prop {
-        Opacity => set(&mut s.paint_mut(pool).opacity, value.clamp(0.0, 1.0)),
-        FlexGrow => set(&mut s.rare_mut(pool).flex_grow, value.max(0.0)),
-        FlexShrink => set(&mut s.rare_mut(pool).flex_shrink, value.max(0.0)),
+        Opacity => set_paint!(s, pool, opacity, value.clamp(0.0, 1.0)),
+        FlexGrow => set_rare!(s, pool, flex_grow, value.max(0.0)),
+        FlexShrink => set_rare!(s, pool, flex_shrink, value.max(0.0)),
         TabSize => set(
             &mut s.rare_mut(pool).tab_size,
             TabSizeValue::Number(value.max(0.0)),
@@ -2391,7 +2439,7 @@ fn apply_compiled_int(s: &mut ApplyState, prop: PropertyId, value: i32, pool: &S
             &mut s.box_style.font_weight,
             (value as f32).clamp(1.0, 1000.0),
         ),
-        ZIndex => set(&mut s.rare_mut(pool).z_index, Some(value)),
+        ZIndex => set_rare!(s, pool, z_index, Some(value)),
         Order => set(&mut s.rare_mut(pool).order, value),
         ColumnCount => {
             let Ok(count) = u16::try_from(value) else {
@@ -2431,7 +2479,7 @@ fn apply_compiled_keyword(
             _ => false,
         },
         Auto => match prop {
-            ZIndex => set(&mut s.rare_mut(pool).z_index, Option::None),
+            ZIndex => set_rare!(s, pool, z_index, Option::None),
             ColumnCount => set(&mut s.rare_mut(pool).column_count, 0),
             ColumnWidth => set(&mut s.rare_mut(pool).column_width, Option::None),
             _ => set_length_auto(s, prop, LengthPctAuto::Auto, pool),
@@ -2511,14 +2559,14 @@ fn set_length_auto(
         MarginRight => set(&mut s.box_style.margin[1], value),
         MarginBottom => set(&mut s.box_style.margin[2], value),
         MarginLeft => set(&mut s.box_style.margin[3], value),
-        Top => set(&mut s.rare_mut(pool).inset[0], value),
-        Right => set(&mut s.rare_mut(pool).inset[1], value),
-        Bottom => set(&mut s.rare_mut(pool).inset[2], value),
-        Left => set(&mut s.rare_mut(pool).inset[3], value),
-        MinWidth => set(&mut s.rare_mut(pool).min_width, value),
-        MinHeight => set(&mut s.rare_mut(pool).min_height, value),
-        MaxWidth => set(&mut s.rare_mut(pool).max_width, value),
-        MaxHeight => set(&mut s.rare_mut(pool).max_height, value),
+        Top => set_rare!(s, pool, inset[0], value),
+        Right => set_rare!(s, pool, inset[1], value),
+        Bottom => set_rare!(s, pool, inset[2], value),
+        Left => set_rare!(s, pool, inset[3], value),
+        MinWidth => set_rare!(s, pool, min_width, value),
+        MinHeight => set_rare!(s, pool, min_height, value),
+        MaxWidth => set_rare!(s, pool, max_width, value),
+        MaxHeight => set_rare!(s, pool, max_height, value),
         FlexBasis => set(&mut s.rare_mut(pool).flex_basis, value),
         VerticalAlign | TextDecorationThickness => true,
         _ => false,
@@ -2534,46 +2582,22 @@ fn set_length_pct(
 ) -> bool {
     use PropertyId::*;
     match prop {
-        PaddingTop => set(&mut s.rare_mut(pool).padding[0], length),
-        PaddingRight => set(&mut s.rare_mut(pool).padding[1], length),
-        PaddingBottom => set(&mut s.rare_mut(pool).padding[2], length),
-        PaddingLeft => set(&mut s.rare_mut(pool).padding[3], length),
-        RowGap => set(&mut s.rare_mut(pool).row_gap, GapValue::Length(length)),
-        ColumnGap => set(&mut s.rare_mut(pool).column_gap, GapValue::Length(length)),
+        PaddingTop => set_rare!(s, pool, padding[0], length),
+        PaddingRight => set_rare!(s, pool, padding[1], length),
+        PaddingBottom => set_rare!(s, pool, padding[2], length),
+        PaddingLeft => set_rare!(s, pool, padding[3], length),
+        RowGap => set_rare!(s, pool, row_gap, GapValue::Length(length)),
+        ColumnGap => set_rare!(s, pool, column_gap, GapValue::Length(length)),
         TextIndent => {
             let r = s.rare_mut(pool);
             r.text_indent = length;
             r.text_indent_flags = 0;
             true
         }
-        BorderTopLeftRadius => set(
-            &mut s.paint_mut(pool).border_radius[0],
-            CornerRadius {
-                x: length,
-                y: length,
-            },
-        ),
-        BorderTopRightRadius => set(
-            &mut s.paint_mut(pool).border_radius[1],
-            CornerRadius {
-                x: length,
-                y: length,
-            },
-        ),
-        BorderBottomRightRadius => set(
-            &mut s.paint_mut(pool).border_radius[2],
-            CornerRadius {
-                x: length,
-                y: length,
-            },
-        ),
-        BorderBottomLeftRadius => set(
-            &mut s.paint_mut(pool).border_radius[3],
-            CornerRadius {
-                x: length,
-                y: length,
-            },
-        ),
+        BorderTopLeftRadius => set_paint!(s, pool, border_radius[0], corner(length)),
+        BorderTopRightRadius => set_paint!(s, pool, border_radius[1], corner(length)),
+        BorderBottomRightRadius => set_paint!(s, pool, border_radius[2], corner(length)),
+        BorderBottomLeftRadius => set_paint!(s, pool, border_radius[3], corner(length)),
         BorderTopWidth => set_border_width(&mut s.specified_border_w[0], length),
         BorderRightWidth => set_border_width(&mut s.specified_border_w[1], length),
         BorderBottomWidth => set_border_width(&mut s.specified_border_w[2], length),
@@ -2601,6 +2625,13 @@ fn set_length_pct(
             _ => false,
         },
         _ => false,
+    }
+}
+
+fn corner(length: LengthPct) -> CornerRadius {
+    CornerRadius {
+        x: length,
+        y: length,
     }
 }
 

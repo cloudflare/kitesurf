@@ -1310,6 +1310,7 @@ fn substitution_at(bytes: &[u8], paren: usize) -> bool {
     name.eq_ignore_ascii_case(b"var") || name.eq_ignore_ascii_case(b"env")
 }
 
+#[inline(never)]
 pub(crate) fn contains_substitution(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.len() < 4 {
@@ -1443,7 +1444,8 @@ impl BucketBuilder {
     fn reserve_rules(&mut self, rules: usize) {
         self.links.reserve(rules);
         self.by_attr.reserve(rules);
-        let hint = self.links.len().saturating_add(rules).min(64);
+        // Reserve only this batch: adding len() again reallocates on every call.
+        let hint = rules.min(64);
         if hint >= 8 {
             self.ids.reserve(hint);
             self.classes.reserve(hint);
@@ -1555,10 +1557,7 @@ impl Builder<'_> {
         for prelude in scan_leading_namespaces(src, limits) {
             self.namespaces.declare(prelude.slice(src));
         }
-        let hint = (src.len() / 64).min(4096);
-        self.index.rules.reserve(hint);
-        self.index.rule_meta.reserve(hint);
-        self.index.rule_filters.reserve(hint);
+        self.reserve_sheet(src.len());
         let ctx = RuleCtx::new(origin, u16::MAX, None, None, None);
         let ua = crate::ua_defaults::DEFAULT_HTML_UA_CSS;
         let is_default_ua = src.len() == ua.len() && src.as_ptr() == ua.as_ptr();
@@ -1576,6 +1575,24 @@ impl Builder<'_> {
         scan_stylesheet_fast_streaming_filtered(src, limits, &mut keep_at, |rule| {
             self.add_fast_rule_checked(&rule, src, &ctx);
         });
+    }
+
+    /// Reserves per-sheet index storage up front, capped to avoid over-allocation.
+    fn reserve_sheet(&mut self, src_len: usize) {
+        if src_len < 128 {
+            return;
+        }
+        let hint = (src_len / 64).min(4096);
+        self.index.rules.reserve(hint);
+        self.index.rule_meta.reserve(hint);
+        self.index.rule_filters.reserve(hint);
+        self.index.decls.reserve(hint.saturating_mul(4).min(4096));
+        self.index.custom_names.reserve(hint / 4);
+        self.index.decl_arena.reserve((src_len / 2).min(64 * 1024));
+        self.normal_buckets.reserve_rules(hint);
+        for buckets in &mut self.pseudo_buckets {
+            buckets.reserve_rules(hint / 4);
+        }
     }
 
     fn add_fast_rule_checked(&mut self, rule: &FastRule, src: &str, ctx: &RuleCtx<'_>) {

@@ -126,7 +126,35 @@ pub fn tokenize_into(src: &str, limits: &StyleLimits, out: &mut Vec<Token>) -> b
             return true;
         }
         let start = scanner.pos;
-        let kind = scanner.scan_token(start);
+        let b = scanner.bytes.get(start).copied().unwrap_or(0);
+        let kind = match b {
+            b' ' | b'\t' | b'\n' | b'\r' | 0x0c => {
+                scanner.skip_whitespace();
+                TokenKind::Whitespace
+            }
+            b'(' => scanner.take(1, TokenKind::LParen),
+            b')' => scanner.take(1, TokenKind::RParen),
+            b'[' => scanner.take(1, TokenKind::LBracket),
+            b']' => scanner.take(1, TokenKind::RBracket),
+            b'{' => scanner.take(1, TokenKind::LBrace),
+            b'}' => scanner.take(1, TokenKind::RBrace),
+            b':' => scanner.take(1, TokenKind::Colon),
+            b';' => scanner.take(1, TokenKind::Semicolon),
+            b',' => scanner.take(1, TokenKind::Comma),
+            b'+' | b'.' => {
+                if scanner.starts_number_at(start) {
+                    scanner.consume_numeric()
+                } else {
+                    scanner.take(1, TokenKind::Delim(b as char))
+                }
+            }
+            b'0'..=b'9' => scanner.consume_numeric(),
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => scanner.consume_ident_like(start),
+            _ if b < 0x80 && !matches!(b, 0 | b'"' | b'\'' | b'#' | b'-' | b'<' | b'@' | b'\\') => {
+                scanner.take(1, TokenKind::Delim(b as char))
+            }
+            _ => scanner.scan_cold(start, b),
+        };
         out.push(token(kind, start, scanner.pos));
     }
 }
@@ -262,6 +290,7 @@ impl<'a> Scanner<'a> {
         self.pos = pos;
     }
 
+    #[cold]
     #[inline(never)]
     fn skip_comments(&mut self) {
         while self.bytes.get(self.pos) == Some(&b'/') && self.starts_with(b"/*") {
@@ -295,37 +324,24 @@ impl<'a> Scanner<'a> {
         digit(p) || (self.bytes.get(p) == Some(&b'.') && digit(p + 1))
     }
 
-    fn scan_token(&mut self, start: usize) -> TokenKind {
-        let Some(b) = self.peek(0) else {
-            return TokenKind::Eof;
-        };
+    #[cold]
+    #[inline(never)]
+    fn scan_cold(&mut self, start: usize, b: u8) -> TokenKind {
         match b {
-            _ if is_whitespace(b) => {
-                self.skip_whitespace();
-                TokenKind::Whitespace
-            }
             b'"' | b'\'' => self.consume_string(b),
             b'#' => self.consume_hash(),
-            b'(' => self.take(1, TokenKind::LParen),
-            b')' => self.take(1, TokenKind::RParen),
-            b'[' => self.take(1, TokenKind::LBracket),
-            b']' => self.take(1, TokenKind::RBracket),
-            b'{' => self.take(1, TokenKind::LBrace),
-            b'}' => self.take(1, TokenKind::RBrace),
-            b':' => self.take(1, TokenKind::Colon),
-            b';' => self.take(1, TokenKind::Semicolon),
-            b',' => self.take(1, TokenKind::Comma),
-            b'+' | b'-' | b'.' if self.starts_number_at(self.pos) => self.consume_numeric(),
+            b'-' if self.starts_number_at(self.pos) => self.consume_numeric(),
             b'-' if self.starts_with(b"-->") => self.take(3, TokenKind::Cdc),
+            b'-' if self.starts_ident_at(self.pos) => self.consume_ident_like(start),
             b'<' if self.starts_with(b"<!--") => self.take(4, TokenKind::Cdo),
             b'@' if self.starts_ident_at(self.pos + 1) => {
                 self.pos += 1;
                 self.consume_ident_sequence();
                 TokenKind::AtKeyword
             }
-            b'-' | b'\\' if self.starts_ident_at(self.pos) => self.consume_ident_like(start),
-            b'0'..=b'9' => self.consume_numeric(),
-            _ if is_ident_start(b) => self.consume_ident_like(start),
+            b'\\' if self.starts_ident_at(self.pos) => self.consume_ident_like(start),
+            b if b >= 0x80 => self.consume_ident_like(start),
+            b'-' | b'<' | b'@' | b'\\' => self.take(1, TokenKind::Delim(b as char)),
             _ => {
                 let (ch, len) = char_at(self.src, start);
                 self.pos = (start + len).min(self.bytes.len());
@@ -364,6 +380,7 @@ impl<'a> Scanner<'a> {
     }
 
     /// Consume the escape after a backslash: hex digits plus whitespace, or one character.
+    #[cold]
     #[inline(never)]
     fn consume_escape(&mut self) {
         if self.peek(0).is_some_and(|b| b.is_ascii_hexdigit()) {
@@ -394,6 +411,7 @@ impl<'a> Scanner<'a> {
         self.consume_url()
     }
 
+    #[cold]
     #[inline(never)]
     fn consume_hash(&mut self) -> TokenKind {
         let name_start = self.pos + 1;
@@ -410,6 +428,7 @@ impl<'a> Scanner<'a> {
         TokenKind::Hash { is_id }
     }
 
+    #[cold]
     #[inline(never)]
     fn consume_string(&mut self, quote: u8) -> TokenKind {
         self.pos += 1;
@@ -472,6 +491,7 @@ impl<'a> Scanner<'a> {
         }
     }
 
+    #[cold]
     #[inline(never)]
     fn consume_url(&mut self) -> TokenKind {
         let mut bad = false;
