@@ -20,8 +20,8 @@ use crate::dom::{DomView, ElementState, MediaEnv, MediaType, NodeId};
 use crate::limits::StyleLimits;
 use crate::properties::shorthand::{expand_shorthand_borrowed_into, BorrowedSink};
 use crate::properties::{
-    expand_shorthand_into, lookup_property, lookup_shorthand, shorthand_longhands, ExpandedDecl,
-    PropertyId, ShorthandId,
+    expand_shorthand_into, lookup_property, lookup_shorthand, parse_css_wide, property_meta,
+    shorthand_longhands, CssWideKeyword, ExpandedDecl, PropertyId, ShorthandId,
 };
 use crate::selectors::matcher::eval_attr_matcher;
 use crate::selectors::{
@@ -674,6 +674,7 @@ pub struct RuleIndex {
     pub has_lang_rules: bool,
     pub has_namespace_rules: bool,
     pub has_container_rules: bool,
+    pub has_non_inherited_inherit_keyword: bool,
     pub has_pseudo_rules: bool,
     pub pseudo_has_content: [bool; 3],
     pub(crate) has_lazy_rules: bool,
@@ -2674,6 +2675,9 @@ impl Builder<'_> {
             presence,
             mut layers,
             layer_roots,
+            limits,
+            mut decl_tokens,
+            mut scratch_shorthand,
             ..
         } = self;
         index.id = next_rule_index_id();
@@ -2725,6 +2729,71 @@ impl Builder<'_> {
         index.track_ancestor_filter = track_ancestor_filter;
         index.doc_presence_filtered = presence.is_some();
         index.feature_set_enabled = presence.is_none();
+        index.has_non_inherited_inherit_keyword =
+            scan_non_inherited_inherit(index, limits, &mut decl_tokens, &mut scratch_shorthand);
+    }
+}
+
+fn scan_non_inherited_inherit(
+    index: &RuleIndex,
+    limits: &StyleLimits,
+    tokens: &mut Vec<Token>,
+    scratch: &mut Vec<ExpandedDecl>,
+) -> bool {
+    index.rule_meta.iter().any(|meta| {
+        if meta.origin == Origin::UserAgent {
+            return false;
+        }
+        if let Some((_, start, end)) = meta.raw_decl {
+            let Some(text) = index.lazy_decl_arena.get(start as usize..end as usize) else {
+                return false;
+            };
+            if !contains_substitution(text)
+                && !text
+                    .as_bytes()
+                    .windows(7)
+                    .any(|window| window.eq_ignore_ascii_case(b"inherit"))
+            {
+                return false;
+            }
+            let mut names = Vec::new();
+            let mut arena = String::new();
+            let mut custom = CustomNameSink::new(&mut names, 0, &mut arena);
+            let mut out = Vec::new();
+            parse_declarations_fast(text, limits, tokens, scratch, &mut out, &mut custom);
+            tokens.clear();
+            return decls_parent_dependent(&out, &arena);
+        }
+        let start = meta.decl_start as usize;
+        let end = start.saturating_add(meta.decl_len as usize);
+        index
+            .decls
+            .get(start..end)
+            .is_some_and(|decls| decls_parent_dependent(decls, &index.decl_arena))
+    })
+}
+
+fn decls_parent_dependent(decls: &[IndexedDecl], arena: &str) -> bool {
+    decls.iter().any(|decl| {
+        let value = decl.value.get(arena).unwrap_or("");
+        decl_is_parent_dependent(decl.property, decl.compiled, value)
+    })
+}
+
+pub(crate) fn decl_is_parent_dependent(
+    property: PropertyId,
+    compiled: CompiledValue,
+    value: &str,
+) -> bool {
+    if property_meta(property).inherited {
+        return false;
+    }
+    match compiled {
+        CompiledValue::Wide(CssWideKeyword::Inherit) => true,
+        CompiledValue::Raw | CompiledValue::RawNoVar => {
+            parse_css_wide(value) == Some(CssWideKeyword::Inherit) || contains_substitution(value)
+        }
+        _ => false,
     }
 }
 

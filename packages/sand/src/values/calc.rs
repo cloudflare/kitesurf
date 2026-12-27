@@ -598,11 +598,7 @@ pub(crate) fn eval_number_constant(input: &str, limits: &StyleLimits) -> Option<
     if !is_math_function(trimmed) {
         return None;
     }
-    let toks = lex(trimmed, limits)?;
-    if toks.iter().any(|tok| {
-        matches!(tok, Tok::Num(_, Some(_)) | Tok::Pct(_))
-            || matches!(tok, Tok::Kw(name) if *name == "size")
-    }) {
+    if has_unit_or_size_token(trimmed, limits.max_tokens)? {
         return None;
     }
     eval_number(trimmed, &EvalContext::default(), limits)
@@ -642,23 +638,26 @@ fn eval_quantity_with(
     if let Some(value) = parse_simple_token(trimmed, ctx, limits) {
         return Some(value);
     }
-    let toks = lex(trimmed, limits)?;
     let max_nodes = limits.max_calc_nodes;
     let max_depth = (limits.max_nesting_depth as usize).min(max_nodes).min(128);
+    let mut cursor = LexerCursor::new(trimmed, 0, limits.max_tokens);
+    let calc_size_allowed =
+        matches!(cursor.peek(), Some(Tok::Func(FuncKind::CalcSize))) && cursor.calc_size_is_whole();
     let mut parser = Parser {
         input: trimmed,
-        toks: toks.as_slice(),
-        pos: 0,
+        cursor,
         nodes: 0,
         max_nodes,
         max_depth,
         ctx,
         anchors,
         size_basis: None,
-        calc_size_allowed: single_calc_size(&toks),
+        calc_size_allowed,
     };
     let value = parser.parse_bp(0, 0)?;
-    (parser.pos == toks.len()).then_some(())?;
+    if parser.cursor.failed || parser.cursor.peek().is_some() {
+        return None;
+    }
     if let Quantity::Expr(node) = &value {
         node.fits(max_nodes, max_depth).then_some(())?;
     }
@@ -1020,44 +1019,135 @@ fn lex_ident(input: &str, start: usize) -> Option<(Tok, usize)> {
     Some((Tok::Func(parse_func_name(name)?), i + 1))
 }
 
-#[inline(never)]
-fn lex(input: &str, limits: &StyleLimits) -> Option<SmallVec<[Tok; 8]>> {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let max_tokens = limits.max_tokens;
-    let mut toks: SmallVec<[Tok; 8]> = SmallVec::new();
-    let mut i = 0;
-    while i < len {
-        let c = bytes[i];
-        if c.is_ascii_whitespace() {
-            i += 1;
-            while i < len && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            continue;
-        }
-        if c == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
-            i = skip_comment(input, bytes, i)?;
-            continue;
-        }
-        if toks.len() > max_tokens {
-            return None;
-        }
-        let (tok, next) = if c == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
-            lex_dashed(bytes, i)?
-        } else if matches!(c, b'(' | b')' | b',' | b'+' | b'-' | b'*' | b'/') {
-            (Tok::Sym(c), i + 1)
-        } else {
-            match c {
-                b'0'..=b'9' | b'.' => lex_number(input, i)?,
-                b'a'..=b'z' | b'A'..=b'Z' => lex_ident(input, i)?,
-                _ => return None,
-            }
-        };
-        toks.push(tok);
-        i = next;
+fn lex_at(input: &str, bytes: &[u8], i: usize) -> Option<(Tok, usize)> {
+    let c = bytes[i];
+    if c == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+        return lex_dashed(bytes, i);
     }
-    Some(toks)
+    if matches!(c, b'(' | b')' | b',' | b'+' | b'-' | b'*' | b'/') {
+        return Some((Tok::Sym(c), i + 1));
+    }
+    match c {
+        b'0'..=b'9' | b'.' => lex_number(input, i),
+        b'a'..=b'z' | b'A'..=b'Z' => lex_ident(input, i),
+        _ => None,
+    }
+}
+
+/// Streaming token source: lexes one token on demand instead of buffering.
+struct LexerCursor<'a> {
+    input: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    peeked: Option<Tok>,
+    tok_count: usize,
+    max_tokens: usize,
+    failed: bool,
+}
+
+impl<'a> LexerCursor<'a> {
+    fn new(input: &'a str, pos: usize, max_tokens: usize) -> Self {
+        Self {
+            input,
+            bytes: input.as_bytes(),
+            pos,
+            peeked: None,
+            tok_count: 0,
+            max_tokens,
+            failed: false,
+        }
+    }
+
+    #[inline]
+    fn peek(&mut self) -> Option<Tok> {
+        match self.peeked {
+            Some(tok) => Some(tok),
+            None => self.fill(),
+        }
+    }
+
+    #[inline]
+    fn advance(&mut self) {
+        self.peeked = None;
+    }
+
+    #[inline(never)]
+    fn fill(&mut self) -> Option<Tok> {
+        let tok = self.pull()?;
+        self.peeked = Some(tok);
+        Some(tok)
+    }
+
+    fn pull(&mut self) -> Option<Tok> {
+        let bytes = self.bytes;
+        let len = bytes.len();
+        let mut i = self.pos;
+        while i < len {
+            let c = bytes[i];
+            if c.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if c == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                let Some(next) = skip_comment(self.input, bytes, i) else {
+                    self.failed = true;
+                    return None;
+                };
+                i = next;
+                continue;
+            }
+            if self.tok_count > self.max_tokens {
+                self.failed = true;
+                return None;
+            }
+            let Some((tok, next)) = lex_at(self.input, bytes, i) else {
+                self.failed = true;
+                return None;
+            };
+            self.pos = next;
+            self.tok_count += 1;
+            return Some(tok);
+        }
+        self.pos = i;
+        None
+    }
+
+    /// True when the already-peeked calc-size( closes on the last token.
+    #[cold]
+    fn calc_size_is_whole(&self) -> bool {
+        let mut cursor = LexerCursor::new(self.input, self.pos, usize::MAX);
+        let mut depth = 0usize;
+        loop {
+            match cursor.peek() {
+                Some(Tok::Func(_)) | Some(Tok::Sym(b'(')) => depth += 1,
+                Some(Tok::Sym(b')')) if depth == 0 => {
+                    cursor.advance();
+                    return !cursor.failed && cursor.peek().is_none();
+                }
+                Some(Tok::Sym(b')')) => depth -= 1,
+                Some(_) => {}
+                None => return false,
+            }
+            cursor.advance();
+        }
+    }
+}
+
+fn has_unit_or_size_token(input: &str, max_tokens: usize) -> Option<bool> {
+    let mut cursor = LexerCursor::new(input, 0, max_tokens);
+    loop {
+        match cursor.peek() {
+            Some(tok) => {
+                if matches!(tok, Tok::Num(_, Some(_)) | Tok::Pct(_))
+                    || matches!(tok, Tok::Kw(name) if name == "size")
+                {
+                    return Some(true);
+                }
+                cursor.advance();
+            }
+            None => return (!cursor.failed).then_some(false),
+        }
+    }
 }
 
 #[inline(never)]
@@ -1526,66 +1616,77 @@ pub fn eval_angle(input: &str, ctx: &EvalContext, limits: &StyleLimits) -> Optio
     }
 }
 
-#[inline(never)]
-fn close_paren(toks: &[Tok], start: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    for (idx, tok) in toks.iter().enumerate().skip(start) {
-        match tok {
-            Tok::Func(_) | Tok::Sym(b'(') => depth += 1,
-            Tok::Sym(b')') if depth == 0 => return Some(idx),
-            Tok::Sym(b')') => depth -= 1,
-            _ => {}
-        }
-    }
-    None
-}
-
-#[inline(never)]
-fn single_calc_size(toks: &[Tok]) -> bool {
-    matches!(toks.first().copied(), Some(Tok::Func(FuncKind::CalcSize)))
-        && close_paren(toks, 1) == Some(toks.len() - 1)
-}
-
 fn is_absolute_length(unit: LengthUnit) -> bool {
     matches!(unit, Px | Cm | Mm | Q | In | Pt | Pc)
 }
 
-#[inline(never)]
-fn valid_calc_size_sum(toks: &[Tok]) -> bool {
-    let mut i = 0;
+fn calc_size_term(tok: Tok) -> bool {
+    match tok {
+        Tok::Kw(name) => name == "size",
+        Tok::Num(n, Some(unit)) => is_absolute_length(unit) && n >= 0.0 && n.is_finite(),
+        Tok::Num(n, None) => n == 0.0,
+        Tok::Pct(n) => n >= 0.0 && n.is_finite(),
+        _ => false,
+    }
+}
+
+#[inline]
+fn peek_or_end(cursor: &mut LexerCursor<'_>) -> Option<Option<Tok>> {
+    let tok = cursor.peek();
+    if tok.is_none() && cursor.failed {
+        return None;
+    }
+    Some(tok)
+}
+
+/// Streams the calc-size() sum from start up to its closing paren.
+#[cold]
+fn calc_size_sum_valid(input: &str, start: usize) -> Option<bool> {
+    let mut cursor = LexerCursor::new(input, start, usize::MAX);
     let mut first = true;
-    while i < toks.len() {
+    loop {
+        let Some(tok) = peek_or_end(&mut cursor)? else {
+            return Some(false);
+        };
+        if matches!(tok, Tok::Sym(b')')) {
+            return Some(!first);
+        }
         if !first {
-            if !matches!(toks.get(i), Some(Tok::Sym(b'+' | b'-'))) {
-                return false;
+            if !matches!(tok, Tok::Sym(b'+' | b'-')) {
+                return Some(false);
             }
-            i += 1;
+            cursor.advance();
         }
-        match toks.get(i) {
-            Some(Tok::Kw(name)) if *name == "size" => {}
-            Some(Tok::Num(n, Some(unit)))
-                if is_absolute_length(*unit) && *n >= 0.0 && n.is_finite() => {}
-            Some(Tok::Num(n, None)) if *n == 0.0 => {}
-            Some(Tok::Pct(n)) if *n >= 0.0 && n.is_finite() => {}
-            _ => return false,
+        let Some(term) = peek_or_end(&mut cursor)? else {
+            return Some(false);
+        };
+        if !calc_size_term(term) {
+            return Some(false);
         }
-        i += 1;
-        while matches!(toks.get(i), Some(Tok::Sym(b'*' | b'/'))) {
-            i += 1;
-            match toks.get(i) {
-                Some(Tok::Num(n, None)) if *n >= 0.0 && n.is_finite() => i += 1,
-                _ => return false,
+        cursor.advance();
+        loop {
+            let Some(scale) = peek_or_end(&mut cursor)? else {
+                return Some(false);
+            };
+            if !matches!(scale, Tok::Sym(b'*' | b'/')) {
+                break;
             }
+            cursor.advance();
+            let Some(num) = peek_or_end(&mut cursor)? else {
+                return Some(false);
+            };
+            if !matches!(num, Tok::Num(n, None) if n >= 0.0 && n.is_finite()) {
+                return Some(false);
+            }
+            cursor.advance();
         }
         first = false;
     }
-    !first
 }
 
 struct Parser<'a> {
     input: &'a str,
-    toks: &'a [Tok],
-    pos: usize,
+    cursor: LexerCursor<'a>,
     nodes: usize,
     max_nodes: usize,
     max_depth: usize,
@@ -1596,8 +1697,9 @@ struct Parser<'a> {
 }
 
 impl Parser<'_> {
-    fn peek(&self) -> Option<Tok> {
-        self.toks.get(self.pos).copied()
+    #[inline]
+    fn peek(&mut self) -> Option<Tok> {
+        self.cursor.peek()
     }
 
     fn count(&mut self) -> Option<()> {
@@ -1605,16 +1707,18 @@ impl Parser<'_> {
         (self.nodes <= self.max_nodes).then_some(())
     }
 
+    #[inline]
     fn eat(&mut self, sym: u8) -> Option<()> {
         if matches!(self.peek(), Some(Tok::Sym(c)) if c == sym) {
-            self.pos += 1;
+            self.cursor.advance();
             return Some(());
         }
         None
     }
 
+    #[inline]
     fn bump(&mut self) -> Option<()> {
-        self.pos += 1;
+        self.cursor.advance();
         self.count()
     }
 
@@ -1688,16 +1792,15 @@ impl Parser<'_> {
     }
 
     #[inline(never)]
-    fn parse_args(&mut self, depth: usize) -> Option<SmallVec<[Quantity; 4]>> {
-        let mut args: SmallVec<[Quantity; 4]> = SmallVec::new();
+    fn parse_args(&mut self, depth: usize, args: &mut SmallVec<[Quantity; 4]>) -> Option<()> {
         loop {
             args.push(self.parse_bp(0, depth + 1)?);
             if matches!(self.peek(), Some(Tok::Sym(b','))) {
-                self.pos += 1;
+                self.cursor.advance();
                 continue;
             }
             self.eat(b')')?;
-            return Some(args);
+            return Some(());
         }
     }
 
@@ -1833,15 +1936,13 @@ impl Parser<'_> {
             FuncKind::Clamp => self.call_clamp(depth),
             FuncKind::Round => self.call_round(depth),
             FuncKind::Calc => {
-                let mut args = self.parse_args(depth)?;
-                if args.len() == 1 {
-                    args.pop()
-                } else {
-                    None
-                }
+                let value = self.parse_bp(0, depth + 1)?;
+                self.eat(b')')?;
+                Some(value)
             }
             _ => {
-                let args = self.parse_args(depth)?;
+                let mut args: SmallVec<[Quantity; 4]> = SmallVec::new();
+                self.parse_args(depth, &mut args)?;
                 eval_call(kind, &args, &mut self.nodes, self.max_nodes)
             }
         }
@@ -1881,10 +1982,15 @@ impl Parser<'_> {
             Tok::Kw(k @ ("nearest" | "up" | "down" | "to-zero")) => { self.bump()?; self.eat(b',')?; k }
             _ => "nearest",
         };
-        let args = self.parse_args(depth)?;
-        if args.is_empty() || args.len() > 2 { return None; }
-        let step = args.get(1).cloned().unwrap_or(Quantity::Num(1.0));
-        binary_map(args.first()?, &step, |x, y| {
+        let first = self.parse_bp(0, depth + 1)?;
+        let step = if matches!(self.peek(), Some(Tok::Sym(b','))) {
+            self.cursor.advance();
+            self.parse_bp(0, depth + 1)?
+        } else {
+            Quantity::Num(1.0)
+        };
+        self.eat(b')')?;
+        binary_map(&first, &step, |x, y| {
             if y == 0.0 { return Some(f64::NAN); }
             let q = x / y;
             let r = match kw { "up" => q.ceil(), "down" => q.floor(), "to-zero" => q.trunc(), _ => q.round() };
@@ -1913,14 +2019,14 @@ impl Parser<'_> {
             return None;
         }
         self.eat(b',')?;
-        let end = close_paren(self.toks, self.pos)?;
-        if !valid_calc_size_sum(self.toks.get(self.pos..end)?) {
+        if !calc_size_sum_valid(self.input, self.cursor.pos)? {
             return None;
         }
         let previous = self.size_basis.replace(basis);
-        let args = self.parse_args(depth);
+        let mut args: SmallVec<[Quantity; 4]> = SmallVec::new();
+        let parsed = self.parse_args(depth, &mut args);
         self.size_basis = previous;
-        let mut args = args?;
+        parsed?;
         if args.len() != 1 {
             return None;
         }

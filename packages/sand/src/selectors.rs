@@ -160,20 +160,44 @@ pub struct SelectorFeatureFlags {
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct AncestorFilter([u64; 2]);
+pub struct AncestorFilter([u64; 4]);
 
 impl AncestorFilter {
     pub fn new() -> Self {
-        Self([0; 2])
+        Self([0; 4])
     }
 
     #[inline]
     pub const fn union(self, other: Self) -> Self {
-        Self([self.0[0] | other.0[0], self.0[1] | other.0[1]])
+        Self([
+            self.0[0] | other.0[0],
+            self.0[1] | other.0[1],
+            self.0[2] | other.0[2],
+            self.0[3] | other.0[3],
+        ])
+    }
+
+    /// One bit per 64-bit word, so each token marks four independent hashes.
+    #[inline]
+    fn bit_masks(hash: u32) -> [u64; 4] {
+        [
+            1u64 << (hash & 63),
+            1u64 << ((hash >> 6) & 63),
+            1u64 << ((hash >> 12) & 63),
+            1u64 << ((hash >> 18) & 63),
+        ]
+    }
+
+    #[inline]
+    pub fn insert_hash(&mut self, hash: u32) {
+        let bits = Self::bit_masks(hash);
+        for (word, bit) in self.0.iter_mut().zip(bits) {
+            *word |= bit;
+        }
     }
 
     pub fn push_str(&mut self, s: &str) {
-        set_mask_bit(&mut self.0, hash_str(s));
+        self.insert_hash(hash_str(s));
     }
 
     pub fn contains_str(&self, s: &str) -> bool {
@@ -181,8 +205,11 @@ impl AncestorFilter {
     }
 
     pub fn may_contain(&self, hash: u32) -> bool {
-        let word = ((hash >> 6) & 1) as usize;
-        (self.0[word] & (1u64 << (hash & 63))) != 0
+        let bits = Self::bit_masks(hash);
+        (self.0[0] & bits[0]) != 0
+            && (self.0[1] & bits[1]) != 0
+            && (self.0[2] & bits[2]) != 0
+            && (self.0[3] & bits[3]) != 0
     }
 
     pub fn matches_mask(&self, required: [u64; 2]) -> bool {
@@ -222,7 +249,7 @@ pub(crate) fn doc_bloom_hash(s: &str) -> u32 {
 }
 
 pub fn push_doc_bloom_str(filter: &mut AncestorFilter, s: &str) {
-    set_mask_bit(&mut filter.0, doc_bloom_hash(s));
+    filter.insert_hash(doc_bloom_hash(s));
 }
 
 #[derive(Clone, Debug)]
@@ -296,7 +323,7 @@ impl PresenceScan {
     #[inline]
     pub(crate) fn insert_hash(&mut self, hash: u64) -> u32 {
         let low = hash as u32;
-        set_mask_bit(&mut self.bloom.0, low);
+        self.bloom.insert_hash(low);
         self.doc_bloom.insert_hash(hash);
         low
     }
@@ -411,8 +438,8 @@ pub(crate) fn selector_passes_presence(sel: &CompiledSelector, presence: &DocPre
 
 #[inline]
 pub(crate) fn set_mask_bit(mask: &mut [u64; 2], hash: u32) {
-    let word = ((hash >> 6) & 1) as usize;
-    mask[word] |= 1u64 << (hash & 63);
+    mask[0] |= 1u64 << (hash & 63);
+    mask[1] |= 1u64 << ((hash >> 6) & 63);
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

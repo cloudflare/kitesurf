@@ -19,11 +19,11 @@ use crate::cascade::apply::{
 };
 pub use crate::cascade::rule_index::{build_rule_index, build_rule_index_with_presence};
 use crate::cascade::rule_index::{
-    expand_raw_decl_into, with_ascii_lower, AttrTests, CascadeKey, CompiledValue, CustomNameSink,
-    CustomNames, IndexedDecl, IndexedRule, Origin, RuleBuckets, RuleFilter, RuleIndex, RuleMeta,
-    ScopeDef, TextSpan,
+    decl_is_parent_dependent, expand_raw_decl_into, with_ascii_lower, AttrTests, CascadeKey,
+    CompiledValue, CustomNameSink, CustomNames, IndexedDecl, IndexedRule, Origin, RuleBuckets,
+    RuleFilter, RuleIndex, RuleMeta, ScopeDef, TextSpan,
 };
-use crate::computed::{ComputedBox, DisplayMode, FontFamilyId, StyleId, StylePool};
+use crate::computed::{ComputedBox, DisplayMode, ExtId, FontFamilyId, StyleId, StylePool};
 use crate::cssom::container::{
     eval_compiled_container_condition, CompiledContainerQuery, ContainerMetrics,
     ContainerRequirement,
@@ -31,7 +31,9 @@ use crate::cssom::container::{
 use crate::dom::{DomView, ElementState, FontMetrics, MediaEnv, NodeId};
 use crate::hints::{collect_presentational_hints_into, is_presentational_hint_attr};
 use crate::limits::{SandConfig, StyleLimits};
-use crate::properties::{ExpandedDecl, PropertyId, CONTAINER_TYPE_NORMAL, CONTAINER_TYPE_SIZE};
+use crate::properties::{
+    property_meta, ExpandedDecl, PropertyId, CONTAINER_TYPE_NORMAL, CONTAINER_TYPE_SIZE,
+};
 use crate::selectors::matcher::matches_selector_presence_checked;
 use crate::selectors::{matches_selector_list, MatchCache};
 use crate::selectors::{
@@ -151,6 +153,7 @@ pub struct DocumentStyles {
     pub pool: StylePool,
     pub node_styles: Vec<StyleId>,
     pub pseudo_styles: FxHashMap<(u32, PseudoElement), StyleId>,
+    parent_dependent_non_inherited: bool,
     restyle_cache: RestyleSlot,
 }
 
@@ -253,7 +256,7 @@ impl DocumentStyles {
             Some(cache),
         );
         let known = sibling_index_and_count(dom, changed);
-        let mut count = resolver.restyle_from_with(changed, self, Some(known));
+        let mut count = resolver.restyle_from_with(changed, self, Some(known), !scope.descendants);
         if scope.siblings {
             let (mut index, total) = known;
             let mut next = dom.next_sibling(changed);
@@ -262,7 +265,7 @@ impl DocumentStyles {
                 if dom.is_element(sibling) {
                     index = index.saturating_add(1);
                     let siblings = Some((index, total));
-                    count += resolver.restyle_from_with(sibling, self, siblings);
+                    count += resolver.restyle_from_with(sibling, self, siblings, false);
                 }
             }
         }
@@ -342,6 +345,49 @@ pub fn restyle_subtree<D: DomView, M: MediaEnv, F: FontMetrics>(
 
 pub(crate) fn line_height_or_fallback(boxed: &ComputedBox) -> f32 {
     boxed.line_height_px().unwrap_or(boxed.font_size * 1.2)
+}
+
+/// True when every inherited CSS property is identical between two styles.
+pub fn inherited_eq(pool: &StylePool, a: StyleId, b: StyleId) -> bool {
+    if a == b {
+        return true;
+    }
+    let left = pool.get(a);
+    let right = pool.get(b);
+    let flags = crate::computed::types::INHERITED_FLAGS;
+    left.display == right.display
+        && left.writing_mode == right.writing_mode
+        && left.text_orientation == right.text_orientation
+        && left.direction == right.direction
+        && (left.flags & flags) == (right.flags & flags)
+        && left.font_size.to_bits() == right.font_size.to_bits()
+        && left.line_height == right.line_height
+        && left.font_family == right.font_family
+        && left.generic_family == right.generic_family
+        && left.font_weight.to_bits() == right.font_weight.to_bits()
+        && left.font_style == right.font_style
+        && left.text_align == right.text_align
+        && left.white_space == right.white_space
+        && left.text_wrap == right.text_wrap
+        && left.word_break == right.word_break
+        && left.overflow_wrap == right.overflow_wrap
+        && left.line_break == right.line_break
+        && left.custom_props == right.custom_props
+        && pool.rare_layout(left.rare_layout).inherited_projection()
+            == pool.rare_layout(right.rare_layout).inherited_projection()
+        && pool.paint(left.paint).inherited_projection()
+            == pool.paint(right.paint).inherited_projection()
+        && inherited_ext_eq(pool, left.ext, right.ext)
+}
+
+fn inherited_ext_eq(pool: &StylePool, a: ExtId, b: ExtId) -> bool {
+    let inherited = |id| {
+        pool.ext_style(id)
+            .0
+            .iter()
+            .filter(|entry| property_meta(entry.0).inherited)
+    };
+    a == b || inherited(a).eq(inherited(b))
 }
 
 fn resolve_env<M: MediaEnv, F: FontMetrics>(media: &M, fonts: &F) -> ResolveEnv {
@@ -689,6 +735,7 @@ struct Resolver<'a, D: DomView> {
     match_cache: MatchCache,
     inline_cache: FxHashMap<String, Vec<IndexedDecl>>,
     is_restyle: bool,
+    parent_dependent_non_inherited: bool,
     next_equiv: u32,
     doc_state_mask: ElementState,
     doc_bloom: Option<AncestorFilter>,
@@ -790,6 +837,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
             match_cache: MatchCache::default(),
             inline_cache: cache.inline_cache,
             is_restyle: false,
+            parent_dependent_non_inherited: false,
             next_equiv: 2,
             doc_state_mask,
             doc_bloom,
@@ -990,6 +1038,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         };
         styles.pool.reset_pass_counters();
         self.walk_subtree(Frame::new(root), &mut styles);
+        styles.parent_dependent_non_inherited = self.parent_dependent_non_inherited;
         styles
     }
 
@@ -1039,7 +1088,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
     }
 
     fn restyle_from(&mut self, root: NodeId, styles: &mut DocumentStyles) -> usize {
-        self.restyle_from_with(root, styles, None)
+        self.restyle_from_with(root, styles, None, false)
     }
 
     fn restyle_from_with(
@@ -1047,9 +1096,12 @@ impl<'a, D: DomView> Resolver<'a, D> {
         root: NodeId,
         styles: &mut DocumentStyles,
         known_siblings: Option<(u32, u32)>,
+        prune_descendants: bool,
     ) -> usize {
         self.is_restyle = true;
         let dom = self.dom;
+        let old_root = styles.node_styles.get(root.as_usize()).copied();
+        let all_old = styles.node_styles.len() >= dom.node_count();
         styles
             .node_styles
             .resize(dom.node_count(), StyleId::INITIAL);
@@ -1129,7 +1181,24 @@ impl<'a, D: DomView> Resolver<'a, D> {
             AncestorFilter::new(),
             known_siblings,
         );
-        1 + self.walk_stack(&mut stack, styles)
+        let prune = prune_descendants
+            && all_old
+            && !self.index.has_non_inherited_inherit_keyword
+            && !styles.parent_dependent_non_inherited
+            && !self.parent_dependent_non_inherited
+            && old_root.is_some_and(|old| {
+                let new = styles.style_for(root.as_usize());
+                let container_safe = !self.index.has_container_rules
+                    || (container_info(&styles.pool, old).is_none()
+                        && container_info(&styles.pool, new).is_none());
+                inherited_eq(&styles.pool, old, new) && container_safe
+            });
+        if prune {
+            stack.truncate(1);
+        }
+        let visited = 1 + self.walk_stack(&mut stack, styles);
+        styles.parent_dependent_non_inherited |= self.parent_dependent_non_inherited;
+        visited
     }
 
     fn visit_node(
@@ -2142,6 +2211,13 @@ impl<'a, D: DomView> Resolver<'a, D> {
             lazy_arena: &self.decl_arena,
             inline_arena: &self.decl_arena,
         };
+        if !self.parent_dependent_non_inherited && !index.has_non_inherited_inherit_keyword {
+            let dependent = self.winners.iter().any(|&entry| {
+                let value = sources.decl(entry).map_or("", |decl| decl.value);
+                decl_is_parent_dependent(entry.property, entry.compiled, value)
+            });
+            self.parent_dependent_non_inherited = dependent;
+        }
         let resolved = apply_declarations_with_scratch(
             parent_style,
             parent_flex_grid,
@@ -4064,6 +4140,51 @@ mod tests {
         assert_eq!(count, 2);
         assert_eq!(computed(&styles, panel).display, DisplayMode::Block);
         assert_eq!(styles.style_for(leaf.as_usize()), leaf_style);
+    }
+
+    #[test]
+    fn non_inherited_class_change_prunes_descendants() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let card = element(&mut dom, root, "div", &[("class", "card")]);
+        let child = element(&mut dom, card, "div", &[("class", "child")]);
+        let css = ".card.open { background-color: rgb(30, 41, 59); }";
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let limits = StyleLimits::default();
+        let index = build_rule_index("", &[css], &media, &limits);
+        let mut styles = resolve(&dom, "", &[css]);
+        let child_style = styles.style_for(child.as_usize());
+        dom.set_attr(card, "class", "card open");
+        let env = resolve_env(&media, &fonts);
+        let count = styles.restyle_for_class_change(&dom, &index, card, "open", env, &limits);
+        assert_eq!(count, 1);
+        assert_eq!(styles.style_for(child.as_usize()), child_style);
+    }
+    #[test]
+    fn inherit_keyword_and_inline_inherit_block_pruning() {
+        let mut dom = TestDom::new();
+        let root = dom.root();
+        let card = element(&mut dom, root, "div", &[("class", "card")]);
+        let child = element(
+            &mut dom,
+            card,
+            "div",
+            &[("style", "background-color: inherit")],
+        );
+        let css = ".card.open { background-color: rgb(10, 20, 30); }";
+        let media = DefaultMediaEnv::default();
+        let fonts = DefaultFontMetrics;
+        let limits = StyleLimits::default();
+        let index = build_rule_index("", &[css], &media, &limits);
+        assert!(index_of(".child { background-color: inherit }").has_non_inherited_inherit_keyword);
+        let mut styles = resolve(&dom, "", &[css]);
+        dom.set_attr(card, "class", "card open");
+        let env = resolve_env(&media, &fonts);
+        let count = styles.restyle_for_class_change(&dom, &index, card, "open", env, &limits);
+        assert!(count > 1);
+        let paint = styles.pool.paint(computed(&styles, child).paint);
+        assert_eq!(paint.background_color, Rgba8([10, 20, 30, 255]));
     }
 
     #[test]

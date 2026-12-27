@@ -1405,13 +1405,6 @@ fn is_ident_start_byte(byte: u8) -> bool {
     is_ident_start(char::from(byte))
 }
 
-fn set_mask_bit(mask: &mut [u64; 2], hash: u32) {
-    let word = ((hash >> 6) & 1) as usize;
-    if let Some(slot) = mask.get_mut(word) {
-        *slot |= 1u64 << (hash & 63);
-    }
-}
-
 fn rightmost_op_index(ops: &[SelectorOp]) -> u32 {
     let mut best = (0u8, u32::MAX);
     for (index, op) in ops.iter().enumerate() {
@@ -1725,17 +1718,19 @@ mod tests {
     #[test]
     fn has_propagates_requirements() {
         let missing = doc_bloom_hash("missing");
-        let word = ((missing >> 6) & 1) as usize;
-        let bit = 1u64 << (missing & 63);
+        let low = 1u64 << (missing & 63);
+        let high = 1u64 << ((missing >> 6) & 63);
 
         let has_class = parse_one("body:has(.missing)");
-        assert_ne!(has_class.doc_bloom_mask[word] & bit, 0);
+        assert_ne!(has_class.doc_bloom_mask[0] & low, 0);
+        assert_ne!(has_class.doc_bloom_mask[1] & high, 0);
 
         let has_state = parse_one(".btn:has(:focus-visible)");
         assert_eq!(has_state.required_states, ElementState::FOCUS_VISIBLE);
 
         let negated = parse_one(".card:not(:has(.missing))");
-        assert_eq!(negated.doc_bloom_mask[word] & bit, 0);
+        assert_eq!(negated.doc_bloom_mask[0] & low, 0);
+        assert_eq!(negated.doc_bloom_mask[1] & high, 0);
     }
 
     #[test]
