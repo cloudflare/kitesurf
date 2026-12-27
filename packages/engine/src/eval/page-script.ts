@@ -21,6 +21,7 @@ import type {
   PageScriptSession,
   ReceivedUpstreamParams,
   SessionOutbound,
+  SessionOutboundRequest,
   SourceFontScan,
   UpstreamEventName,
 } from "@kitesurf/jsrpc-types/page-script";
@@ -809,6 +810,31 @@ export function createWaveWindHotSwapStub(args: {
   });
 }
 
+function sessionOutboundHeader(req: SessionOutboundRequest, name: string): string {
+  if (!Array.isArray(req.headers)) return "";
+  const wanted = name.toLowerCase();
+  for (const pair of req.headers) {
+    if (!Array.isArray(pair) || pair.length < 2) continue;
+    if (String(pair[0]).toLowerCase() === wanted) return String(pair[1]);
+  }
+  return "";
+}
+
+// Prefetched classic script bodies keyed by resolved URL for wave-wind's session outbound.
+function buildPrefetchedScripts(
+  descriptors: readonly ParentScriptDescriptor[] | undefined,
+): Map<string, string> {
+  const scripts = new Map<string, string>();
+  if (!Array.isArray(descriptors)) return scripts;
+  for (const d of descriptors) {
+    if (!d || typeof d.src !== "string" || !d.src) continue;
+    if (typeof d.prefetchedSource !== "string" || d.prefetchError || d.blocked) continue;
+    const resolved = typeof d.resolvedSrc === "string" && d.resolvedSrc ? d.resolvedSrc : d.src;
+    scripts.set(resolved, d.prefetchedSource);
+  }
+  return scripts;
+}
+
 // Loads the opt-in wave-wind page isolate (KITESURF_DROP_V8=1) directly with its own modules, so
 // no dom-shim, page-script or core wasm enters the isolate.
 function getOrCreateWaveWindPageScript(args: {
@@ -840,6 +866,7 @@ function getOrCreateWaveWindPageScript(args: {
   )
     .filter((d) => d.injected && typeof d.body === "string")
     .map((d) => d.body);
+  const prefetchedScripts = buildPrefetchedScripts(startupInput.scriptDescriptors);
   const outboundProps = {
     ...localTraceParentProps(),
     pageOrigin: args.pageOrigin,
@@ -928,16 +955,32 @@ function getOrCreateWaveWindPageScript(args: {
       }
     : spanWrap;
   const outboundHandle = args.sandboxOutbound.session(outboundProps);
-  const outbound: SessionOutbound = args.prefetchedStylesheets
-    ? async (req) => {
-        const hit = args.prefetchedStylesheets!.take(req);
-        if (hit) {
-          const resp = await hit;
-          if (resp) return resp;
+  const outbound: SessionOutbound =
+    args.prefetchedStylesheets || prefetchedScripts.size > 0
+      ? async (req) => {
+          if (args.prefetchedStylesheets) {
+            const hit = args.prefetchedStylesheets.take(req);
+            if (hit) {
+              const resp = await hit;
+              if (resp) return resp;
+            }
+          }
+          if (
+            prefetchedScripts.size > 0 &&
+            req.method === "GET" &&
+            sessionOutboundHeader(req, "x-kitesurf-resource-type") === "Script" &&
+            prefetchedScripts.has(req.url)
+          ) {
+            const source = prefetchedScripts.get(req.url)!;
+            prefetchedScripts.delete(req.url);
+            return new Response(source, {
+              status: 200,
+              headers: { "content-type": "application/javascript; charset=utf-8" },
+            });
+          }
+          return outboundHandle.outbound(req);
         }
-        return outboundHandle.outbound(req);
-      }
-    : outboundHandle.outbound;
+      : outboundHandle.outbound;
   const cancelOutboundBodies = args.prefetchedStylesheets
     ? (reason?: string) => {
         args.prefetchedStylesheets!.cancel();

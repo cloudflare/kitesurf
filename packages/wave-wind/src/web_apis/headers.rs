@@ -4,6 +4,8 @@
 
 //! Network byte/string helpers plus the `Headers` implementation.
 
+use wind::builtins::typed_array::view::{buffer_slice, view_parts, write_view_bytes};
+use wind::builtins::typed_array_ops::TypedArrayKind;
 use wind::error::JsError;
 use wind::heap::ObjectKind;
 use wind::host::HostHooks;
@@ -17,7 +19,7 @@ use crate::state::{make_js_array, make_proto, type_error, with_state_mut};
 use crate::wind_interface;
 
 use super::helpers::{
-    arg, arg_string, array_len, get_hidden, get_hidden_string, install_symbol_method,
+    arg, arg_string, array_len, get_hidden, get_hidden_string, global_value, install_symbol_method,
     is_array_value, make_iterator, new_object_with_proto, proto_of_global, set_hidden, str_value,
     this_obj, value_to_number, value_to_string,
 };
@@ -57,12 +59,25 @@ pub(super) fn set_hidden_string_array(
     set_hidden(vm, host, obj, key, array)
 }
 
-pub(super) fn bytes_to_js_array(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, bytes: &[u8]) -> Value {
-    let mut values = Vec::with_capacity(bytes.len());
-    for &byte in bytes {
-        values.push(Value::from_i32(i32::from(byte)));
+// Stores a byte slice in a compact Uint8Array (one byte per element, no JS array).
+pub(crate) fn bytes_to_uint8_array(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    bytes: &[u8],
+) -> Value {
+    let Ok(len) = u32::try_from(bytes.len()) else {
+        return Value::UNDEFINED;
+    };
+    let ctor = global_value(vm, "Uint8Array");
+    if !ctor.is_object() {
+        return Value::UNDEFINED;
     }
-    make_js_array(vm, host, &values, None)
+    let Ok(array) = vm.construct_value_with_target(host, ctor, &[Value::from_u32(len)], ctor)
+    else {
+        return Value::UNDEFINED;
+    };
+    write_view_bytes(vm, array, 0, bytes);
+    array
 }
 
 pub(super) fn js_array_to_bytes(
@@ -70,8 +85,19 @@ pub(super) fn js_array_to_bytes(
     host: &mut dyn HostHooks<Vm>,
     value: Value,
 ) -> Result<Vec<u8>, JsError> {
-    if !value.is_object() {
+    value_to_bytes(vm, host, value)
+}
+
+pub(crate) fn value_to_bytes(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    value: Value,
+) -> Result<Vec<u8>, JsError> {
+    let Some(id) = value.as_object() else {
         return Ok(Vec::new());
+    };
+    if let Some(bytes) = object_bytes(vm, id) {
+        return Ok(bytes);
     }
     let len = array_len(vm, host, value);
     let mut out = Vec::with_capacity(len);
@@ -81,6 +107,28 @@ pub(super) fn js_array_to_bytes(
         out.push(n as u8);
     }
     Ok(out)
+}
+
+// Copies an ArrayBuffer or one-byte TypedArray view directly, avoiding per-element reads.
+fn object_bytes(vm: &Vm, id: ObjectId) -> Option<Vec<u8>> {
+    match vm.heap.kind_of(id) {
+        ObjectKind::ArrayBuffer => buffer_slice(vm, id).map(|bytes| bytes.to_vec()),
+        ObjectKind::TypedArray => typed_array_bytes(vm, id),
+        _ => None,
+    }
+}
+
+fn typed_array_bytes(vm: &Vm, id: ObjectId) -> Option<Vec<u8>> {
+    let parts = view_parts(vm, id)?;
+    let kind = TypedArrayKind::from_code(parts.kind)?;
+    if kind.elem_size() != 1 {
+        return None;
+    }
+    let start = parts.byte_offset as usize;
+    let end = start.checked_add(parts.length as usize)?;
+    buffer_slice(vm, parts.buffer)?
+        .get(start..end)
+        .map(|b| b.to_vec())
 }
 
 pub(super) fn body_to_bytes(
@@ -99,7 +147,7 @@ pub(super) fn body_to_bytes(
         if let Ok(bytes) = get_hidden(vm, host, id, "__ks_blob_bytes")
             && bytes.is_object()
         {
-            return js_array_to_bytes(vm, host, bytes);
+            return value_to_bytes(vm, host, bytes);
         }
         if let Ok(params) = get_hidden_string(vm, host, id, "__ks_params")
             && let Some(text) = params

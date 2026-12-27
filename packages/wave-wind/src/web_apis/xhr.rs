@@ -27,7 +27,7 @@ use super::timers::timer_schedule;
 use super::dom_exception::throw_dom_exception;
 use super::encoding::make_uint8_array;
 use super::headers::{
-    bytes_to_js_array, get_hidden_string_array, js_array_to_bytes, set_hidden_string_array,
+    bytes_to_uint8_array, get_hidden_string_array, js_array_to_bytes, set_hidden_string_array,
 };
 use super::fetch::{body_value_parts, set_header_if_missing, status_text_for};
 use super::blob::{blob_url_lookup, new_blob_object};
@@ -450,7 +450,7 @@ fn xhr_apply_fields(
     );
     let content_type_val = str_value(vm, &content_type);
     set_hidden(vm, host, obj, "__ks_content_type", content_type_val)?;
-    let body_bytes = bytes_to_js_array(vm, host, reply.body);
+    let body_bytes = bytes_to_uint8_array(vm, host, reply.body);
     set_hidden(vm, host, obj, "__ks_body_bytes", body_bytes)?;
     reset_xml_cache(vm, host, obj);
     let response_type = xhr_response_type(vm, host, obj);

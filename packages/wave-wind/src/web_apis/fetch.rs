@@ -23,10 +23,9 @@ use super::helpers::{
     promise_reject, promise_resolve, proto_of_global, str_value, this_obj, to_bool,
     value_to_number, value_to_string,
 };
-use super::encoding::make_uint8_array;
 use super::headers::{
-    body_to_bytes, bytes_to_js_array, headers_entries, headers_from_init, js_array_to_bytes,
-    new_headers_object,
+    body_to_bytes, bytes_to_uint8_array, headers_entries, headers_from_init, new_headers_object,
+    value_to_bytes,
 };
 use super::blob::{blob_url_lookup, new_blob_object};
 
@@ -326,7 +325,7 @@ fn form_data_value(
         && let Ok(bytes_val) = get_hidden(vm, host, id, "__ks_blob_bytes")
         && bytes_val.is_object()
     {
-        let data = js_array_to_bytes(vm, host, bytes_val)?;
+        let data = value_to_bytes(vm, host, bytes_val)?;
         let fname = get_prop_str(vm, host, value, "name");
         let ftype = get_prop_str(vm, host, value, "type");
         let filename = if fname.is_empty() {
@@ -397,7 +396,7 @@ pub(super) fn body_value_parts(
         if let Ok(bytes_val) = get_hidden(vm, host, id, "__ks_blob_bytes")
             && bytes_val.is_object()
         {
-            let bytes = js_array_to_bytes(vm, host, bytes_val)?;
+            let bytes = value_to_bytes(vm, host, bytes_val)?;
             let blob_type = get_prop_str(vm, host, value, "type");
             let content_type = if blob_type.is_empty() {
                 None
@@ -494,7 +493,7 @@ pub(super) fn request_ctor(
                 headers = h.as_object().unwrap();
             }
             if let Ok(bytes_val) = get_hidden(vm, host, input_id, "__ks_body_bytes") {
-                body_bytes = js_array_to_bytes(vm, host, bytes_val)?;
+                body_bytes = value_to_bytes(vm, host, bytes_val)?;
             }
             body_supplied = !hidden_bool(vm, host, input_id, "__ks_body_null", true)?;
             let c = get_prop_str(vm, host, input, "credentials");
@@ -598,7 +597,7 @@ pub(super) fn request_ctor(
     define_prop(vm, host, obj, "keepalive", bool_val(keepalive));
     define_hidden(vm, host, obj, "__ks_req", Value::TRUE);
     define_hidden_str(vm, host, obj, "__ks_url", &resolved);
-    let body_arr = bytes_to_js_array(vm, host, &body_bytes);
+    let body_arr = bytes_to_uint8_array(vm, host, &body_bytes);
     define_hidden(vm, host, obj, "__ks_body_bytes", body_arr);
     define_hidden(vm, host, obj, "__ks_body_null", bool_val(!body_supplied));
     define_hidden(vm, host, obj, "__ks_body_used", Value::FALSE);
@@ -612,7 +611,7 @@ pub(super) fn request_body_bytes(
 ) -> Result<Vec<u8>, JsError> {
     let obj = this_obj(this)?;
     let value = get_hidden(vm, host, obj, "__ks_body_bytes")?;
-    js_array_to_bytes(vm, host, value)
+    value_to_bytes(vm, host, value)
 }
 
 fn request_used_error(
@@ -679,7 +678,7 @@ pub(super) fn request_array_buffer(
         return promise_reject(vm, host, reason);
     }
     let bytes = request_body_bytes(vm, host, this)?;
-    let view = make_uint8_array(vm, host, &bytes)?;
+    let view = bytes_to_uint8_array(vm, host, &bytes);
     let buffer = get_prop_named(vm, host, view, "buffer")?;
     promise_resolve(vm, host, buffer)
 }
@@ -694,7 +693,7 @@ pub(super) fn request_bytes(
         return promise_reject(vm, host, reason);
     }
     let bytes = request_body_bytes(vm, host, this)?;
-    let view = make_uint8_array(vm, host, &bytes)?;
+    let view = bytes_to_uint8_array(vm, host, &bytes);
     promise_resolve(vm, host, view)
 }
 
@@ -847,7 +846,7 @@ fn new_response_object(
     define_prop(vm, host, obj, "redirected", Value::FALSE);
     define_str_prop(vm, host, obj, "type", meta.response_type);
     define_prop(vm, host, obj, "bodyUsed", Value::FALSE);
-    let body_arr = bytes_to_js_array(vm, host, body);
+    let body_arr = bytes_to_uint8_array(vm, host, body);
     define_hidden(vm, host, obj, "__ks_body_bytes", body_arr);
     let null_body = meta.null_body
         || is_null_body_status(meta.status)
@@ -870,7 +869,7 @@ pub(super) fn drain_stream_body(
         return Err(type_error("ReadableStream body is not supported"));
     }
     let bytes = vm.call_value(drain, value, &[], host)?;
-    Ok(Some(js_array_to_bytes(vm, host, bytes)?))
+    Ok(Some(value_to_bytes(vm, host, bytes)?))
 }
 
 pub(super) fn response_ctor(
@@ -939,7 +938,7 @@ pub(super) fn response_body_bytes(
 ) -> Result<Vec<u8>, JsError> {
     let obj = this_obj(this)?;
     let value = get_hidden(vm, host, obj, "__ks_body_bytes")?;
-    js_array_to_bytes(vm, host, value)
+    value_to_bytes(vm, host, value)
 }
 
 fn body_stream_value(
@@ -953,7 +952,7 @@ fn body_stream_value(
     }
     let mut bytes = get_hidden(vm, host, obj, "__ks_body_bytes")?;
     if !bytes.is_object() {
-        bytes = bytes_to_js_array(vm, host, &[]);
+        bytes = bytes_to_uint8_array(vm, host, &[]);
     }
     let maker = get_global_prop(vm, host, "__ks_makeByteStream")?;
     if !is_callable(vm, maker) {
@@ -1026,7 +1025,7 @@ pub(super) fn response_array_buffer(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let bytes = response_body_bytes(vm, host, this)?;
-    let view = make_uint8_array(vm, host, &bytes)?;
+    let view = bytes_to_uint8_array(vm, host, &bytes);
     let buffer = get_prop_named(vm, host, view, "buffer")?;
     promise_resolve(vm, host, buffer)
 }
@@ -1082,7 +1081,7 @@ pub(super) fn response_bytes(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let bytes = response_body_bytes(vm, host, this)?;
-    let view = make_uint8_array(vm, host, &bytes)?;
+    let view = bytes_to_uint8_array(vm, host, &bytes);
     promise_resolve(vm, host, view)
 }
 
@@ -1308,7 +1307,7 @@ fn new_form_file(
     define_prop(vm, host, obj, "lastModified", Value::from_number(0.0));
     define_str_prop(vm, host, obj, "type", &content_type.to_ascii_lowercase());
     define_prop(vm, host, obj, "size", Value::from_u32(body.len() as u32));
-    let data = bytes_to_js_array(vm, host, body);
+    let data = bytes_to_uint8_array(vm, host, body);
     define_hidden(vm, host, obj, "__ks_blob_bytes", data);
     Ok(Value::from_object(obj))
 }
@@ -1507,7 +1506,7 @@ fn finalize_opaque_response(
     let headers = new_headers_object(vm, host, &[])?;
     define_prop(vm, host, obj, "headers", Value::from_object(headers));
     define_prop(vm, host, obj, "redirected", Value::FALSE);
-    let empty = bytes_to_js_array(vm, host, &[]);
+    let empty = bytes_to_uint8_array(vm, host, &[]);
     define_hidden(vm, host, obj, "__ks_body_bytes", empty);
     define_hidden(vm, host, obj, "__ks_body_null", Value::TRUE);
     Ok(Value::from_object(obj))
@@ -1544,7 +1543,7 @@ fn fetch_finalize_response(
     let null_body = method == "HEAD" || is_null_body_status(status);
     define_hidden(vm, host, obj, "__ks_body_null", bool_val(null_body));
     if null_body {
-        let empty = bytes_to_js_array(vm, host, &[]);
+        let empty = bytes_to_uint8_array(vm, host, &[]);
         define_hidden(vm, host, obj, "__ks_body_bytes", empty);
     }
     Ok(response)
@@ -1621,7 +1620,7 @@ fn fetch_request_body(
             .map(|v| to_bool(vm, v))
             .unwrap_or(false);
         if is_req && let Ok(bytes_val) = get_hidden(vm, host, input_id, "__ks_body_bytes") {
-            body = js_array_to_bytes(vm, host, bytes_val)?;
+            body = value_to_bytes(vm, host, bytes_val)?;
         }
     }
     if init.is_object()

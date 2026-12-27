@@ -24,7 +24,7 @@ use super::helpers::{
     promise_resolve, proto_of_global, set_prop_named, str_value, this_obj, value_to_string,
 };
 use super::encoding::{base64_encode, make_uint8_array, read_bytes_value};
-use super::headers::{body_to_bytes, bytes_to_js_array, js_array_to_bytes};
+use super::headers::{body_to_bytes, bytes_to_uint8_array, js_array_to_bytes};
 use super::xhr::xhr_dispatch;
 
 // Blob, File, FileReader
@@ -169,7 +169,7 @@ pub(super) fn new_blob_object(
     let type_text = sanitize_blob_type(content_type);
     let type_value = str_value(vm, &type_text);
     define_hidden(vm, host, obj, "__ks_blob_type", type_value);
-    let data = bytes_to_js_array(vm, host, bytes);
+    let data = bytes_to_uint8_array(vm, host, bytes);
     define_hidden(vm, host, obj, "__ks_blob_bytes", data);
     Ok(obj)
 }
@@ -222,7 +222,7 @@ pub(super) fn file_ctor(
     );
     let type_value = str_value(vm, &type_text);
     define_hidden(vm, host, obj, "__ks_blob_type", type_value);
-    let data = bytes_to_js_array(vm, host, &bytes);
+    let data = bytes_to_uint8_array(vm, host, &bytes);
     define_hidden(vm, host, obj, "__ks_blob_bytes", data);
     Ok(Value::from_object(obj))
 }
@@ -248,7 +248,7 @@ fn blob_stream_value(
     if !is_callable(vm, maker) {
         return Err(type_error("ReadableStream is not supported"));
     }
-    let array = bytes_to_js_array(vm, host, &bytes);
+    let array = bytes_to_uint8_array(vm, host, &bytes);
     vm.call_value(maker, Value::UNDEFINED, &[array], host)
 }
 

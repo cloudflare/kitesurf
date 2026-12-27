@@ -8,6 +8,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use wind::builtins::typed_array::view::write_view_bytes;
 use wind::error::JsError;
 use wind::heap::{ObjHeader, ObjectKind, SlabClass};
 use wind::host::HostHooks;
@@ -270,11 +271,7 @@ fn new_response_object(
     let default_val = intern_js_str(vm, "default");
     install_data(vm, host, obj, "type", default_val, true, false, true);
     install_data(vm, host, obj, "bodyUsed", Value::FALSE, true, false, true);
-    let mut values = Vec::with_capacity(body.len());
-    for &byte in body {
-        values.push(Value::from_i32(i32::from(byte)));
-    }
-    let body_array = make_js_array(vm, host, &values, None);
+    let body_array = response_body_value(vm, host, body);
     install_data(
         vm,
         host,
@@ -286,6 +283,23 @@ fn new_response_object(
         true,
     );
     Ok(obj)
+}
+
+// Stores the delivered body in a compact Uint8Array instead of a JS Array of boxed values.
+fn response_body_value(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, body: &[u8]) -> Value {
+    let Ok(len) = u32::try_from(body.len()) else {
+        return Value::UNDEFINED;
+    };
+    let ctor = global_value(vm, "Uint8Array");
+    if !ctor.is_object() {
+        return Value::UNDEFINED;
+    }
+    let Ok(array) = vm.construct_value_with_target(host, ctor, &[Value::from_u32(len)], ctor)
+    else {
+        return Value::UNDEFINED;
+    };
+    write_view_bytes(vm, array, 0, body);
+    array
 }
 
 fn make_type_error(
@@ -514,6 +528,8 @@ fn cdp_enable_async_fetch(engine: &mut crate::WaveWindEngine, params: &Json) -> 
     ok_true()
 }
 
+const FETCH_DELIVER_GC_BYTES: usize = 256 * 1024;
+
 fn cdp_deliver_fetch(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpResult {
     let id = params
         .get("id")
@@ -561,6 +577,9 @@ fn cdp_deliver_fetch(engine: &mut crate::WaveWindEngine, params: &Json) -> CdpRe
         state.borrow_mut().errors.push(format!("{err:?}"));
     }
     settle_host_jobs(vm, &mut host);
+    if body.len() >= FETCH_DELIVER_GC_BYTES {
+        let _ = vm.collect_garbage(&mut host);
+    }
     ok_true()
 }
 

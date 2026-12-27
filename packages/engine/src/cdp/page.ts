@@ -2425,6 +2425,26 @@ function navigateOwesIframeInstalls(target: TargetState): boolean {
   return false;
 }
 
+// Every external script fetched before the page parsed it has no Resource Timing entry of its
+// own, so report one for each prefetched body.
+function prefetchedResourceTimingsFor(
+  descriptors: readonly ParentScriptDescriptor[],
+): NonNullable<NavigateOptions["resourceTimings"]> {
+  const urls = new Set<string>();
+  for (const d of descriptors) {
+    const src = d.resolvedSrc ?? d.src;
+    if (src && typeof d.prefetchedSource === "string" && !d.prefetchError && !d.blocked) {
+      urls.add(src);
+    }
+  }
+  return [...urls].map((name) => ({
+    name,
+    initiatorType: "script",
+    startTime: 0,
+    duration: 0,
+  }));
+}
+
 async function pushNavigateToPageScript(
   ctx: DispatchCtx,
   target: TargetState,
@@ -2635,7 +2655,7 @@ async function pushNavigateToPageScriptInner(
       }
     }
     if (scriptExecutionDisabled) {
-      if (preNav.length > 0) {
+      if (preNav.length > 0 && ctx.env.KITESURF_DROP_V8 !== "1") {
         scriptBundle = traceSpan(ctx.env.HOST_TRACER, "navigate.build_bundle", () =>
           buildScriptBundle(preNav, { cdpDebug: ctx.browser.cdpDebug }),
         );
@@ -2738,6 +2758,7 @@ async function pushNavigateToPageScriptInner(
           ).catch((): ParentScriptDescriptor[] => []);
 
     const astroSeeds = astroIslandModuleUrls(html, scriptBaseUrl);
+    const dropV8 = ctx.env.KITESURF_DROP_V8 === "1";
     const prefetchClassic = traceSpan(ctx.env.HOST_TRACER, "navigate.prefetch_scripts", () =>
       prefetchExternalScripts({
         descriptors: gatedDescriptors,
@@ -2751,9 +2772,16 @@ async function pushNavigateToPageScriptInner(
         sandboxOutbound: ctx.browser.sandboxOutbound,
         gate: scriptGate,
         initiator: "parser",
-        onFetched: analyzeFetched,
+        ...(dropV8 ? {} : { onFetched: analyzeFetched }),
       }),
     );
+    // wave-wind fetches its scripts from these prefetched bodies and never uses the V8 bundle,
+    // so skip module walking, speculative baking, bundle building and wasm scanning.
+    if (dropV8) {
+      scriptDescriptors = await prefetchClassic;
+      prefetchedResourceTimings = prefetchedResourceTimingsFor(scriptDescriptors);
+      break scriptPrep;
+    }
     const earlySpeculativePrefetch = Promise.all([
       prefetchSpeculativeBatch(learnedUrls, learnedGate, SPECULATIVE_EARLY_CONCURRENCY),
       prefetchSpeculativeBatch(preloadScriptUrls, scriptGate, SPECULATIVE_EARLY_CONCURRENCY),
@@ -2805,21 +2833,10 @@ async function pushNavigateToPageScriptInner(
           `[kitesurf-nav] speculative scripts baked ${insertedBake.length}/${speculativeUrls.length}`,
         );
       }
-      // Every external script this navigation fetched before the page parsed it has no Resource
-      // Timing entry of its own, so report one for each baked body.
-      const prefetchedUrls = new Set<string>();
-      for (const d of [...afterClassicPrefetch, ...speculativeFetched]) {
-        const src = d.resolvedSrc ?? d.src;
-        if (src && typeof d.prefetchedSource === "string" && !d.prefetchError && !d.blocked) {
-          prefetchedUrls.add(src);
-        }
-      }
-      prefetchedResourceTimings = [...prefetchedUrls].map((name) => ({
-        name,
-        initiatorType: "script",
-        startTime: 0,
-        duration: 0,
-      }));
+      prefetchedResourceTimings = prefetchedResourceTimingsFor([
+        ...afterClassicPrefetch,
+        ...speculativeFetched,
+      ]);
       // Hash the bytes the page will fetch, before the walk rewrites them.
       const insertedDigests = await insertedSourceDigests(insertedBake);
       return {
@@ -3059,6 +3076,8 @@ async function pushNavigateToPageScriptInner(
         `[kitesurf-nav] bundle: regular=${reg}chars async=${asy}chars ` +
           `modules=${mods} (${extra} baked)`,
       );
+    } else if (ctx.env.KITESURF_DROP_V8 === "1") {
+      console.log("[kitesurf-nav] bundle: skipped (drop-v8)");
     } else {
       console.log(
         scriptExecutionDisabled

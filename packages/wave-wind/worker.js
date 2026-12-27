@@ -2832,6 +2832,7 @@ class RetainedPageScriptSession extends RpcTarget {
     this.reopenedScripts = new Set();
     this.scriptLoadUrls = new Set();
     this.pendingPreloads = [];
+    this.backgroundScriptLoadIds = new Map();
     this.initialNavigateFlush = false;
     this.imageStates = new Map();
     this.awaitSeq = 0;
@@ -4143,12 +4144,49 @@ class RetainedPageScriptSession extends RpcTarget {
     }
   }
 
-  async flushHostEvents({ pumpAsync = false, maxTimerWaitMs = 2000 } = {}) {
+  isCrossOriginRequestUrl(url) {
+    if (typeof url !== "string" || !url) return false;
+    if (/^(data|blob):/i.test(url)) return false;
+    return isCrossOriginUrl(url, this.url);
+  }
+
+  trackBackgroundPreload(promise) {
+    this.activeAsyncDeliveries += 1;
+    const tracked = Promise.resolve(promise)
+      .catch(() => {})
+      .finally(() => {
+        this.activeAsyncDeliveries = Math.max(0, this.activeAsyncDeliveries - 1);
+      });
+    this.pendingPreloads.push(tracked);
+    return tracked;
+  }
+
+  trackBackgroundScriptLoad(item) {
+    const id = item?.id;
+    const token = {};
+    if (typeof id === "number") this.backgroundScriptLoadIds.set(id, token);
+    const task = this.fetchPendingScriptLoad(item)
+      .then((payload) => {
+        if (this.closed || !payload) return;
+        this.ksCall("__ks.deliverScriptLoad", payload);
+      })
+      .finally(() => {
+        if (typeof id === "number" && this.backgroundScriptLoadIds.get(id) === token) {
+          this.backgroundScriptLoadIds.delete(id);
+        }
+      });
+    return this.trackBackgroundPreload(task);
+  }
+
+  async flushHostEvents({ pumpAsync = false, maxTimerWaitMs = 2000, deadlineMs = 0 } = {}) {
     let busy = false;
     let firedTotal = 0;
     let remainingMs = maxTimerWaitMs;
     let nextTimerMs = null;
+    const capForDeadline = (capMs) =>
+      deadlineMs > 0 ? Math.max(10, Math.min(capMs, deadlineMs - Date.now())) : capMs;
     for (let round = 0; round < 32; round++) {
+      if (deadlineMs > 0 && Date.now() >= deadlineMs) break;
       const events = this.ksCall("__ks.drainHostEvents", {});
       if (!events || typeof events !== "object") break;
       const absorbed = this.absorbHostEvents(events);
@@ -4213,76 +4251,132 @@ class RetainedPageScriptSession extends RpcTarget {
       const pendingScriptLoads = Array.isArray(events.pendingScriptLoads)
         ? events.pendingScriptLoads
         : [];
+      const freshScriptLoads = pendingScriptLoads.filter(
+        (item) => !this.backgroundScriptLoadIds.has(item?.id),
+      );
       const pendingStyleLoads = Array.isArray(events.pendingStyleLoads)
         ? events.pendingStyleLoads
         : [];
       const pendingImageLoads = Array.isArray(events.pendingImageLoads)
         ? events.pendingImageLoads
         : [];
+      let inlineScriptLoads = freshScriptLoads;
+      if (this.initialNavigateFlush && freshScriptLoads.length > 0) {
+        inlineScriptLoads = [];
+        for (const item of freshScriptLoads) {
+          if (this.isCrossOriginRequestUrl(item?.url)) {
+            this.trackBackgroundScriptLoad(item);
+            continue;
+          }
+          inlineScriptLoads.push(item);
+        }
+      }
       if (
-        pendingScriptLoads.length > 0 ||
+        freshScriptLoads.length > 0 ||
         pendingStyleLoads.length > 0 ||
         pendingImageLoads.length > 0
       ) {
         busy = true;
         didAsync = true;
-        this.activeAsyncDeliveries += 1;
-        let fetchedScripts = [];
-        try {
-          [fetchedScripts] = await Promise.all([
-            Promise.all(pendingScriptLoads.map((item) => this.fetchPendingScriptLoad(item))),
-            ...pendingStyleLoads.map((item) => this.deliverPendingStyleLoad(item)),
-            ...pendingImageLoads.map((item) => this.deliverPendingImageLoad(item)),
-          ]);
-        } finally {
-          this.activeAsyncDeliveries = Math.max(0, this.activeAsyncDeliveries - 1);
-        }
-        for (const payload of fetchedScripts) {
-          if (this.closed || !payload) break;
-          this.ksCall("__ks.deliverScriptLoad", payload);
+        if (
+          inlineScriptLoads.length > 0 ||
+          pendingStyleLoads.length > 0 ||
+          pendingImageLoads.length > 0
+        ) {
+          this.activeAsyncDeliveries += 1;
+          let fetchedScripts = [];
+          try {
+            [fetchedScripts] = await Promise.all([
+              Promise.all(inlineScriptLoads.map((item) => this.fetchPendingScriptLoad(item))),
+              ...pendingStyleLoads.map((item) => this.deliverPendingStyleLoad(item)),
+              ...pendingImageLoads.map((item) => this.deliverPendingImageLoad(item)),
+            ]);
+          } finally {
+            this.activeAsyncDeliveries = Math.max(0, this.activeAsyncDeliveries - 1);
+          }
+          for (const payload of fetchedScripts) {
+            if (this.closed || !payload) break;
+            this.ksCall("__ks.deliverScriptLoad", payload);
+          }
         }
       }
       const pending = Array.isArray(events.pendingFetches) ? events.pendingFetches : [];
       if (pending.length > 0) {
         busy = true;
         didAsync = true;
-        const capMs = this.initialNavigateFlush || pumpAsync ? 8000 : 1500;
-        const tasks = pending.map((item) => {
-          this.activeAsyncDeliveries += 1;
-          return this.deliverPendingFetch(item)
-            .catch(() => {})
-            .finally(() => {
-              this.activeAsyncDeliveries = Math.max(0, this.activeAsyncDeliveries - 1);
-            });
-        });
-        await Promise.race([
-          Promise.allSettled(tasks),
-          new Promise((resolve) => setTimeout(resolve, capMs)),
-        ]);
+        const capMs = capForDeadline(this.initialNavigateFlush || pumpAsync ? 8000 : 1500);
+        const inlineFetches = [];
+        for (const item of pending) {
+          if (this.initialNavigateFlush && this.isCrossOriginRequestUrl(item?.url)) {
+            this.trackBackgroundPreload(this.deliverPendingFetch(item));
+          } else {
+            inlineFetches.push(item);
+          }
+        }
+        if (inlineFetches.length > 0) {
+          const tasks = inlineFetches.map((item) => {
+            this.activeAsyncDeliveries += 1;
+            return this.deliverPendingFetch(item)
+              .catch(() => {})
+              .finally(() => {
+                this.activeAsyncDeliveries = Math.max(0, this.activeAsyncDeliveries - 1);
+              });
+          });
+          let timedOut = false;
+          await Promise.race([
+            Promise.allSettled(tasks),
+            new Promise((resolve) =>
+              setTimeout(() => {
+                timedOut = true;
+                resolve();
+              }, capMs),
+            ),
+          ]);
+          if (timedOut) {
+            for (const task of tasks) this.pendingPreloads.push(task);
+          }
+        }
       }
       const pendingXhrs = Array.isArray(events.pendingXhrs) ? events.pendingXhrs : [];
       if (pendingXhrs.length > 0) {
         busy = true;
         didAsync = true;
-        const capMs = this.initialNavigateFlush || pumpAsync ? 10000 : 2000;
-        this.activeAsyncDeliveries += 1;
-        const batchRun = (async () => {
-          try {
-            for (let i = 0; i < pendingXhrs.length; i += IMAGE_FETCH_CONCURRENCY) {
-              if (this.closed) break;
-              const slice = pendingXhrs.slice(i, i + IMAGE_FETCH_CONCURRENCY);
-              await Promise.allSettled(
-                slice.map((item) => this.deliverPendingXhr(item).catch(() => {})),
-              );
-            }
-          } finally {
-            this.activeAsyncDeliveries = Math.max(0, this.activeAsyncDeliveries - 1);
+        const capMs = capForDeadline(this.initialNavigateFlush || pumpAsync ? 10000 : 2000);
+        const inlineXhrs = [];
+        for (const item of pendingXhrs) {
+          if (this.initialNavigateFlush && this.isCrossOriginRequestUrl(item?.url)) {
+            this.trackBackgroundPreload(this.deliverPendingXhr(item));
+          } else {
+            inlineXhrs.push(item);
           }
-        })();
-        await Promise.race([
-          batchRun,
-          new Promise((resolve) => setTimeout(resolve, capMs)),
-        ]);
+        }
+        if (inlineXhrs.length > 0) {
+          this.activeAsyncDeliveries += 1;
+          const batchRun = (async () => {
+            try {
+              for (let i = 0; i < inlineXhrs.length; i += IMAGE_FETCH_CONCURRENCY) {
+                if (this.closed) break;
+                const slice = inlineXhrs.slice(i, i + IMAGE_FETCH_CONCURRENCY);
+                await Promise.allSettled(
+                  slice.map((item) => this.deliverPendingXhr(item).catch(() => {})),
+                );
+              }
+            } finally {
+              this.activeAsyncDeliveries = Math.max(0, this.activeAsyncDeliveries - 1);
+            }
+          })();
+          let timedOut = false;
+          await Promise.race([
+            batchRun,
+            new Promise((resolve) =>
+              setTimeout(() => {
+                timedOut = true;
+                resolve();
+              }, capMs),
+            ),
+          ]);
+          if (timedOut) this.pendingPreloads.push(batchRun.catch(() => {}));
+        }
       }
       const pendingCrypto = Array.isArray(events.pendingCrypto) ? events.pendingCrypto : [];
       if (pendingCrypto.length > 0) {
@@ -4296,7 +4390,7 @@ class RetainedPageScriptSession extends RpcTarget {
       if (pendingWsEvents.length > 0) {
         busy = true;
         didAsync = true;
-        const capMs = this.initialNavigateFlush || pumpAsync ? 8000 : 1500;
+        const capMs = capForDeadline(this.initialNavigateFlush || pumpAsync ? 8000 : 1500);
         await Promise.race([
           this.handleWsEvents(pendingWsEvents).catch(() => {}),
           new Promise((resolve) => setTimeout(resolve, capMs)),
@@ -5054,6 +5148,7 @@ class RetainedPageScriptSession extends RpcTarget {
     this.preloaded.clear();
     this.preloadTasks.clear();
     this.pendingPreloads = [];
+    this.backgroundScriptLoadIds.clear();
     this.imageStates.clear();
     this.reopenedScripts.clear();
     this.scriptLoadUrls.clear();
@@ -5123,7 +5218,8 @@ class RetainedPageScriptSession extends RpcTarget {
     this.flushDeferredDynamicScripts();
     this.initialNavigateFlush = true;
     try {
-      await this.flushHostEvents({ pumpAsync: false });
+      // DCL budget: cross-origin dynamic scripts and slow third-party requests finish in awaitLoad.
+      await this.flushHostEvents({ pumpAsync: false, deadlineMs: Date.now() + 120 });
     } finally {
       this.initialNavigateFlush = false;
     }
