@@ -266,7 +266,14 @@ fn step_plain_match_all(
                 range.end as u32,
             )?;
             let captures = guard.get_mut().captures();
-            legacy::record_scratch_id(vm, plain.id, input, &range, captures);
+            if vm.heap.proto_of(plain.id) == vm.intrinsics.regexp_proto {
+                legacy::record_captures(
+                    vm,
+                    input,
+                    (range.start as u32, range.end as u32),
+                    legacy::CaptureSpans::Usize(captures),
+                );
+            }
             let packed = (range.start as u64) | ((range.end as u64) << 32);
             Ok(Some(fast_exec::build_simple_match_array(
                 vm, input, packed, captures,
@@ -290,7 +297,14 @@ fn step_plain_match_all(
                 matched.range.is_empty(),
                 matched.range.end,
             )?;
-            legacy::record_match_id(vm, plain.id, input, &matched);
+            if vm.heap.proto_of(plain.id) == vm.intrinsics.regexp_proto {
+                legacy::record_captures(
+                    vm,
+                    input,
+                    (matched.range.start, matched.range.end),
+                    legacy::CaptureSpans::U32(&matched.captures),
+                );
+            }
             build_match_array(vm, host, input, &matched).map(Some)
         }
     }
@@ -441,7 +455,7 @@ fn try_fast_ascii_ranges(
             vm.charge_work((ranges.len() as u64).saturating_mul(crate::vm::NATIVE_WORK_PER_STEP))?;
         }
         if let Some(last) = ranges.last() {
-            legacy::record_scratch(vm, input, &(last.start as usize..last.end as usize), &[]);
+            legacy::record_match_only(vm, input, last.start, last.end);
         }
         Ok(Some(ranges))
     })

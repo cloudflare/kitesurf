@@ -100,6 +100,50 @@ impl PreludeSpec {
         })
     }
 
+    /// Compiles the prelude once and calls its result with `this` and `args`.
+    #[optimize(size)]
+    pub(crate) fn invoke(
+        &self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        this: Value,
+        args: &[Value],
+    ) -> R<Value> {
+        with_roots(vm, |vm| {
+            vm.root_temp(this);
+            for &arg in args {
+                vm.root_temp(arg);
+            }
+            let implementation = self.ensure(vm, host)?;
+            vm.root_temp(implementation);
+            vm.call_value(implementation, this, args, host)
+        })
+    }
+
+    /// Compiles the prelude once and calls its result with `magic` prepended to `args`.
+    #[optimize(size)]
+    pub(crate) fn invoke_magic(
+        &self,
+        vm: &mut Vm,
+        host: &mut dyn HostHooks<Vm>,
+        this: Value,
+        args: &[Value],
+        magic: u16,
+    ) -> R<Value> {
+        with_roots(vm, |vm| {
+            vm.root_temp(this);
+            for &arg in args {
+                vm.root_temp(arg);
+            }
+            let implementation = self.ensure(vm, host)?;
+            vm.root_temp(implementation);
+            let mut call_args = Vec::with_capacity(args.len() + 1);
+            call_args.push(Value::from_i32(i32::from(magic)));
+            call_args.extend_from_slice(args);
+            vm.call_value(implementation, this, &call_args, host)
+        })
+    }
+
     #[optimize(size)]
     fn arguments(&self, vm: &mut Vm) -> R<Vec<Value>> {
         let mut args = Vec::new();

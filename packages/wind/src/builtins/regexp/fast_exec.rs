@@ -208,7 +208,12 @@ pub(super) fn build_simple_match_array(
 fn finish_test_captures(vm: &mut Vm, input: Sid, packed: u64) -> V {
     engine::with_last_captures(|captures| {
         let range = (packed as u32 as usize)..((packed >> 32) as u32 as usize);
-        legacy::record_scratch(vm, input, &range, captures);
+        legacy::record_captures(
+            vm,
+            input,
+            (range.start as u32, range.end as u32),
+            legacy::CaptureSpans::Usize(captures),
+        );
     });
     TRUE
 }
@@ -218,7 +223,12 @@ fn finish_exec_captures(vm: &mut Vm, input: Sid, packed: u64, intrinsic_proto: b
     engine::with_last_captures(|captures| {
         let range = (packed as u32 as usize)..((packed >> 32) as u32 as usize);
         if intrinsic_proto {
-            legacy::record_scratch(vm, input, &range, captures);
+            legacy::record_captures(
+                vm,
+                input,
+                (range.start as u32, range.end as u32),
+                legacy::CaptureSpans::Usize(captures),
+            );
         }
         build_simple_match_array(vm, input, packed, captures)
     })
@@ -234,11 +244,21 @@ fn finish_slow_hit(
     intrinsic_proto: bool,
 ) -> V {
     if is_test {
-        legacy::record_scratch(vm, input, range, captures);
+        legacy::record_captures(
+            vm,
+            input,
+            (range.start as u32, range.end as u32),
+            legacy::CaptureSpans::Usize(captures),
+        );
         return TRUE;
     }
     if intrinsic_proto {
-        legacy::record_scratch(vm, input, range, captures);
+        legacy::record_captures(
+            vm,
+            input,
+            (range.start as u32, range.end as u32),
+            legacy::CaptureSpans::Usize(captures),
+        );
     }
     let packed = (range.start as u64) | ((range.end as u64) << 32);
     build_simple_match_array(vm, input, packed, captures)

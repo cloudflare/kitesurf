@@ -494,13 +494,15 @@ fn replace_cached(
         plain::store_inline_li(vm, id, raw_li, 0);
     }
     let result = buf.finish(&mut vm.heap.strings, known_ascii);
-    legacy::record_direct_captures(
+    legacy::record_captures(
         vm,
         input,
         last.whole,
-        last.last_paren,
-        last.count,
-        &last.caps[..last.count.min(9)],
+        legacy::CaptureSpans::Direct {
+            count: last.count,
+            last_paren: last.last_paren,
+            caps: &last.caps[..last.count.min(9)],
+        },
     );
     sv(result)
 }

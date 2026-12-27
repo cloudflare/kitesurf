@@ -20,7 +20,7 @@ use super::convert::{
 };
 use super::error::temporal_error;
 use super::options::{calendar_name_option, options_object, overflow_option};
-use super::plain::{bool_value, getter, i32_arg, install_type, text_value, u8_arg, value_of};
+use super::plain::{bool_value, i32_arg, install_type, text_value, u8_arg, value_of};
 use super::{TAG_MONTH_DAY, create_instance};
 
 #[optimize(size)]
@@ -66,17 +66,6 @@ fn month_day_from(
     let md = to_temporal_month_day(vm, host, arg(args, 0), Some(arg(args, 1)))?;
     new_month_day(vm, &md)
 }
-
-getter!(get_day, read_month_day, |vm, md| {
-    Ok(Value::from_i32(i32::from(md.day())))
-});
-getter!(get_month_code, read_month_day, |vm, md| {
-    let code = md.month_code();
-    Ok(text_value(vm, code.as_str()))
-});
-getter!(get_calendar_id, read_month_day, |vm, md| {
-    Ok(text_value(vm, md.calendar_id()))
-});
 
 #[optimize(size)]
 fn month_day_with(
@@ -166,11 +155,7 @@ pub(crate) fn install(vm: &mut Vm, temporal: ObjectId) {
             ("toJSON", month_day_to_json, 0),
             ("valueOf", value_of, 0),
         ],
-        &[
-            ("calendarId", get_calendar_id),
-            ("day", get_day),
-            ("monthCode", get_month_code),
-        ],
+        super::dispatch::MONTH_DAY_GETTERS,
     );
     vm.exit_roots(base);
 }

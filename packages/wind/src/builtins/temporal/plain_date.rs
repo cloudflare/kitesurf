@@ -22,7 +22,7 @@ use super::error::temporal_error;
 use super::options::{
     calendar_name_option, difference_settings, options_object, overflow_option, property,
 };
-use super::plain::{bool_value, getter, i32_arg, install_type, text_value, u8_arg, value_of};
+use super::plain::{bool_value, i32_arg, install_type, text_value, u8_arg, value_of};
 use super::{TAG_DATE, create_instance};
 
 fn finish(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, state: &str) -> R<Value> {
@@ -54,68 +54,6 @@ fn date_compare(
     let two = to_temporal_date(vm, host, arg(args, 1), None)?;
     Ok(Value::from_i32(one.compare_iso(&two) as i32))
 }
-
-getter!(date_year, read_date, |vm, date| {
-    Ok(Value::from_i32(date.year()))
-});
-getter!(date_month, read_date, |vm, date| {
-    Ok(Value::from_i32(i32::from(date.month())))
-});
-getter!(date_month_code, read_date, |vm, date| {
-    let code = date.month_code();
-    Ok(text_value(vm, code.as_str()))
-});
-getter!(date_day, read_date, |vm, date| {
-    Ok(Value::from_i32(i32::from(date.day())))
-});
-getter!(date_day_of_week, read_date, |vm, date| {
-    Ok(Value::from_i32(i32::from(date.day_of_week())))
-});
-getter!(date_day_of_year, read_date, |vm, date| {
-    Ok(Value::from_i32(i32::from(date.day_of_year())))
-});
-getter!(date_week_of_year, read_date, |vm, date| {
-    Ok(match date.week_of_year() {
-        Some(value) => Value::from_i32(i32::from(value)),
-        None => Value::UNDEFINED,
-    })
-});
-getter!(date_year_of_week, read_date, |vm, date| {
-    Ok(match date.year_of_week() {
-        Some(value) => Value::from_i32(value),
-        None => Value::UNDEFINED,
-    })
-});
-getter!(date_days_in_week, read_date, |vm, date| {
-    Ok(Value::from_i32(i32::from(date.days_in_week())))
-});
-getter!(date_days_in_month, read_date, |vm, date| {
-    Ok(Value::from_i32(i32::from(date.days_in_month())))
-});
-getter!(date_days_in_year, read_date, |vm, date| {
-    Ok(Value::from_i32(i32::from(date.days_in_year())))
-});
-getter!(date_months_in_year, read_date, |vm, date| {
-    Ok(Value::from_i32(i32::from(date.months_in_year())))
-});
-getter!(date_in_leap_year, read_date, |vm, date| {
-    Ok(bool_value(date.in_leap_year()))
-});
-getter!(date_era, read_date, |vm, date| {
-    Ok(match date.era() {
-        Some(value) => text_value(vm, value.as_str()),
-        None => Value::UNDEFINED,
-    })
-});
-getter!(date_era_year, read_date, |vm, date| {
-    Ok(match date.era_year() {
-        Some(value) => Value::from_i32(value),
-        None => Value::UNDEFINED,
-    })
-});
-getter!(date_calendar_id, read_date, |vm, date| {
-    Ok(text_value(vm, date.calendar().identifier()))
-});
 
 #[optimize(size)]
 fn date_with(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value, args: &[Value]) -> R<Value> {
@@ -320,24 +258,7 @@ pub(crate) fn install(vm: &mut Vm, temporal: ObjectId) {
             ("toJSON", date_to_json, 0),
             ("valueOf", value_of, 0),
         ],
-        &[
-            ("calendarId", date_calendar_id),
-            ("era", date_era),
-            ("eraYear", date_era_year),
-            ("year", date_year),
-            ("month", date_month),
-            ("monthCode", date_month_code),
-            ("day", date_day),
-            ("dayOfWeek", date_day_of_week),
-            ("dayOfYear", date_day_of_year),
-            ("weekOfYear", date_week_of_year),
-            ("yearOfWeek", date_year_of_week),
-            ("daysInWeek", date_days_in_week),
-            ("daysInMonth", date_days_in_month),
-            ("daysInYear", date_days_in_year),
-            ("monthsInYear", date_months_in_year),
-            ("inLeapYear", date_in_leap_year),
-        ],
+        super::dispatch::DATE_GETTERS,
     );
     vm.exit_roots(base);
 }

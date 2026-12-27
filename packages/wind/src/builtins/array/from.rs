@@ -9,26 +9,6 @@ use crate::builtins::array_with_len;
 use crate::vm::{NATIVE_WORK_PER_STEP, advance_builtin, construct_value_inner, value_is_constructor};
 
 #[optimize(size)]
-pub(super) fn array_of(
-    vm: &mut Vm,
-    host: &mut dyn HostHooks<Vm>,
-    this: Value,
-    args: &[Value],
-) -> R<Value> {
-    with_roots(vm, |vm| {
-        root_args(vm, args);
-        let len = args.len() as u64;
-        let target = construct_with_len(vm, host, this, len)?;
-        vm.root_temp(target);
-        for (index, &item) in args.iter().enumerate() {
-            create_data_property_or_throw(vm, host, target, index as u64, item)?;
-        }
-        set_length(vm, host, target, len)?;
-        Ok(target)
-    })
-}
-
-#[optimize(size)]
 pub(super) fn array_from(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,

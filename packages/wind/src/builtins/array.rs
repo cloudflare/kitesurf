@@ -9,6 +9,7 @@ mod extra;
 mod format;
 mod from;
 mod from_async;
+mod cold_prelude;
 mod generic;
 mod iter_slots;
 pub(crate) mod join;
@@ -48,7 +49,7 @@ use crate::value::{ElementsId, ObjectId, ShapeId, SymbolId, Value};
 use crate::vm::{
     Callback, ELEMENT_ACCESS_WORK, Vm, get_element, get_property, set_property, with_callback_dyn,
 };
-use from::{array_from, array_of};
+use from::array_from;
 pub(crate) use generic::{
     array_species_is_default, check_array_protocol_flags, makes_plain_arrays, present_at, value_at,
 };
@@ -68,7 +69,6 @@ const MAX_ARRAY_LENGTH: u64 = u32::MAX as u64;
 const ARRAY_CTOR_METHODS: &[MethodSpec] = &[
     MethodSpec::direct("isArray", array_is_array),
     MethodSpec::direct("from", array_from),
-    MethodSpec::direct("of", array_of),
 ];
 
 const ARRAY_PROTO_METHODS: &[MethodSpec] = &[
@@ -173,6 +173,7 @@ fn install_array(
     );
     install_unscopables(vm, host, array_proto);
     install_methods(vm, host, proto_value, ARRAY_PROTO_METHODS);
+    cold_prelude::install(vm, host, ctor_value, proto_value);
 
     let iterator_atom = Atom::from_symbol(SYMBOL_ITERATOR);
     extra::install_extra(vm, host, array_proto, object_proto, iterator_atom);
