@@ -7,7 +7,7 @@
 
 use std::sync::{Arc, Weak};
 
-use crate::small_map::{SmallMap, SmallSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::compiler::lazy_store::LazyStore;
 use crate::error::Span;
@@ -52,13 +52,13 @@ pub(super) struct ChunkSource {
 /// The table is dropped entirely once every collection in it is empty.
 #[derive(Clone, Debug, Default)]
 pub(super) struct ChunkArenaCold {
-    pub(super) prologues: SmallMap<ChunkId, Prologue>,
-    pub(super) freed_sources: SmallMap<ChunkId, u32>,
-    pub(super) text_spans: SmallMap<ChunkId, Span>,
-    pub(super) overflow_sources: SmallMap<ChunkId, u32>,
-    pub(super) late_builtins: SmallSet<ChunkId>,
-    pub(super) anonymous_sources: SmallSet<ChunkId>,
-    pub(super) spare_rounds: SmallMap<ChunkId, u8>,
+    pub(super) prologues: FxHashMap<ChunkId, Prologue>,
+    pub(super) freed_sources: FxHashMap<ChunkId, u32>,
+    pub(super) text_spans: FxHashMap<ChunkId, Span>,
+    pub(super) overflow_sources: FxHashMap<ChunkId, u32>,
+    pub(super) late_builtins: FxHashSet<ChunkId>,
+    pub(super) anonymous_sources: FxHashSet<ChunkId>,
+    pub(super) spare_rounds: FxHashMap<ChunkId, u8>,
 }
 
 impl ChunkArenaCold {
@@ -439,4 +439,31 @@ impl ChunkArena {
 
 pub(crate) fn is_function_text(span: Span) -> bool {
     span.end > span.start && span.end != u32::MAX
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sweeping_many_anonymous_functions_keeps_eval_and_frees_chunks() {
+        let mut engine = crate::Engine::new().expect("engine");
+        let sum = engine
+            .eval_script(
+                "(() => { let s = 0; \
+                 for (let i = 0; i < 200; i++) { \
+                   s += new Function('a', 'b', 'return a + b + ' + i)(1, 2); \
+                 } return s; })()",
+            )
+            .expect("loop");
+        assert_eq!(sum, "20500");
+        engine
+            .realm_mut()
+            .vm
+            .collect_garbage(&mut crate::DefaultHost);
+        assert_eq!(
+            engine
+                .eval_script("new Function('a', 'b', 'return a + b')(4, 5)")
+                .expect("after gc"),
+            "9",
+        );
+    }
 }

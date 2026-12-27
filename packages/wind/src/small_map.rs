@@ -506,13 +506,6 @@ impl<T: Eq + Hash> SmallSet<T> {
         self.map.contains_key(value)
     }
 
-    pub(crate) fn remove<Q: Hash + Eq + ?Sized>(&mut self, value: &Q) -> bool
-    where
-        T: Borrow<Q>,
-    {
-        self.map.remove(value).is_some()
-    }
-
     pub(crate) fn is_empty(&self) -> bool {
         self.map.is_empty()
     }
