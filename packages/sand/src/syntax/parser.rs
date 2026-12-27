@@ -164,6 +164,15 @@ pub fn parse_declaration_list_into(
     parse_declaration_list_slice(src, limits, tokens.as_slice())
 }
 
+struct DeclScan {
+    has_block: bool,
+    end: usize,
+    name_span: Span,
+    value_span: Option<Span>,
+    important: bool,
+    bad_bang: bool,
+}
+
 struct Parser<'a> {
     src: &'a str,
     tokens: &'a [Token],
@@ -272,9 +281,13 @@ impl<'a> Parser<'a> {
                 TokenKind::Eof => return,
                 TokenKind::RBrace if in_block => return,
                 TokenKind::AtKeyword => self.parse_at_rule(out, depth, false),
-                _ if own_decls.is_some() && !self.looks_like_nested_rule() => {
-                    if let Some(target) = own_decls.as_deref_mut() {
-                        self.parse_decl_item_into(target);
+                _ if own_decls.is_some() => {
+                    let custom = self.is_custom_property();
+                    let scan = self.scan_declaration(self.pos, !custom);
+                    if scan.has_block {
+                        self.parse_style_into(out, depth, in_block);
+                    } else if let Some(target) = own_decls.as_deref_mut() {
+                        self.parse_decl_item_into_scan(target, scan);
                     }
                 }
                 _ => self.parse_style_into(out, depth, in_block),
@@ -288,11 +301,11 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_implicit_style_decl(&mut self, out: &mut Vec<Rule>) {
+    fn parse_implicit_style_decl_scan(&mut self, out: &mut Vec<Rule>, scan: DeclScan) {
         let before = self.pos;
         let at = self.span_at(self.pos).start;
         let decl_start = self.decls.len() as u32;
-        if let Some(decl) = self.parse_declaration() {
+        if let Some(decl) = self.parse_declaration_from(scan) {
             self.decls.push(decl);
         }
         let decl_len = (self.decls.len() as u32).saturating_sub(decl_start);
@@ -328,21 +341,28 @@ impl<'a> Parser<'a> {
                     before_nested = false;
                     self.parse_at_rule(out, depth, true);
                 }
-                _ if !self.looks_like_nested_rule() => match own_decls.as_deref_mut() {
-                    Some(target) if before_nested => self.parse_decl_item_into(target),
-                    _ => self.parse_implicit_style_decl(out),
-                },
                 _ => {
-                    before_nested = false;
-                    self.parse_style_into(out, depth, true);
+                    let custom = self.is_custom_property();
+                    let scan = self.scan_declaration(self.pos, !custom);
+                    if scan.has_block {
+                        before_nested = false;
+                        self.parse_style_into(out, depth, true);
+                    } else {
+                        match own_decls.as_deref_mut() {
+                            Some(target) if before_nested => {
+                                self.parse_decl_item_into_scan(target, scan);
+                            }
+                            _ => self.parse_implicit_style_decl_scan(out, scan),
+                        }
+                    }
                 }
             }
         }
     }
 
-    fn parse_decl_item_into(&mut self, target: &mut Vec<RawDecl>) {
+    fn parse_decl_item_into_scan(&mut self, target: &mut Vec<RawDecl>, scan: DeclScan) {
         let before = self.pos;
-        if let Some(decl) = self.parse_declaration() {
+        if let Some(decl) = self.parse_declaration_from(scan) {
             target.push(decl);
         }
         if self.kind() == TokenKind::Semicolon || self.pos == before {
@@ -373,28 +393,93 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn looks_like_nested_rule(&self) -> bool {
-        let is_custom_property = matches!(self.kind(), TokenKind::Ident)
-            && self.span_at(self.pos).slice(self.src).starts_with("--");
-        if is_custom_property {
-            return false;
-        }
-        self.has_block_before_semicolon()
+    fn is_custom_property(&self) -> bool {
+        matches!(self.kind(), TokenKind::Ident)
+            && self.span_at(self.pos).slice(self.src).starts_with("--")
     }
 
-    fn has_block_before_semicolon(&self) -> bool {
-        let mut index = self.pos;
+    fn span_from_bounds(&self, first: Option<usize>, last: Option<usize>, lo: usize) -> Span {
+        match (first, last) {
+            (Some(first), Some(last)) => {
+                Span::new(self.span_at(first).start, self.span_at(last).end)
+            }
+            _ => {
+                let pos = self.span_at(lo.min(self.tokens.len())).start;
+                Span::new(pos, pos)
+            }
+        }
+    }
+
+    fn scan_declaration(&self, start: usize, detect_block: bool) -> DeclScan {
         let (mut paren, mut bracket, mut brace) = (0u32, 0u32, 0u32);
+        let mut colon: Option<usize> = None;
+        let mut has_block = false;
+        let mut name_first = None;
+        let mut name_last = None;
+        let mut value_first = None;
+        let (mut nws1, mut nws2, mut nws3): (Option<usize>, Option<usize>, Option<usize>) =
+            (None, None, None);
+        let mut first_bang = None;
+        let mut index = start;
         loop {
             let kind = self.kind_at(index);
             let flat = paren == 0 && bracket == 0 && brace == 0;
             match kind {
-                TokenKind::Eof => return false,
-                TokenKind::Semicolon | TokenKind::RBrace if flat => return false,
-                TokenKind::LBrace if flat => return true,
+                TokenKind::Eof => break,
+                TokenKind::Semicolon | TokenKind::RBrace if flat => break,
+                TokenKind::LBrace if flat && detect_block => {
+                    has_block = true;
+                    break;
+                }
+                TokenKind::Colon if flat && colon.is_none() => colon = Some(index),
                 _ => update_delims(kind, &mut paren, &mut bracket, &mut brace),
             }
-            index = index.saturating_add(1);
+            if kind != TokenKind::Whitespace {
+                if colon.is_none() {
+                    if name_first.is_none() {
+                        name_first = Some(index);
+                    }
+                    name_last = Some(index);
+                } else if colon != Some(index) {
+                    if value_first.is_none() {
+                        value_first = Some(index);
+                    }
+                    if flat && kind == TokenKind::Delim('!') && first_bang.is_none() {
+                        first_bang = Some(index);
+                    }
+                    nws3 = nws2;
+                    nws2 = nws1;
+                    nws1 = Some(index);
+                }
+            }
+            index += 1;
+        }
+        let end = index;
+        let is_important = nws1.is_some_and(|last| {
+            self.kind_at(last) == TokenKind::Ident
+                && self
+                    .span_at(last)
+                    .slice(self.src)
+                    .eq_ignore_ascii_case("important")
+        });
+        let (value_end, important, value_last) = if is_important {
+            match nws2 {
+                Some(bang) if self.kind_at(bang) == TokenKind::Delim('!') => (bang, true, nws3),
+                _ => (end, false, nws1),
+            }
+        } else {
+            (end, false, nws1)
+        };
+        let bad_bang = first_bang.is_some_and(|bang| bang < value_end);
+        let name_span = self.span_from_bounds(name_first, name_last, start);
+        let value_span = colon.map(|c| self.span_from_bounds(value_first, value_last, c + 1));
+        DeclScan {
+            has_block,
+            end,
+            name_span,
+            value_span,
+            important,
+            bad_bang,
         }
     }
 
@@ -523,61 +608,21 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_declaration(&mut self) -> Option<RawDecl> {
-        let start = self.pos;
-        let mut colon: Option<usize> = None;
-        let (mut paren, mut bracket, mut brace) = (0u32, 0u32, 0u32);
-        loop {
-            let kind = self.kind();
-            let flat = paren == 0 && bracket == 0 && brace == 0;
-            match kind {
-                TokenKind::Eof => break,
-                TokenKind::Semicolon if flat => break,
-                TokenKind::RBrace if flat => break,
-                TokenKind::Colon if flat && colon.is_none() => colon = Some(self.pos),
-                _ => update_delims(kind, &mut paren, &mut bracket, &mut brace),
-            }
-            self.pos += 1;
-        }
-        let end = self.pos;
-        let colon = colon?;
-        let name_span = self.trimmed_span(start, colon);
-        if name_span.is_empty() {
+        let scan = self.scan_declaration(self.pos, false);
+        self.parse_declaration_from(scan)
+    }
+
+    fn parse_declaration_from(&mut self, scan: DeclScan) -> Option<RawDecl> {
+        self.pos = scan.end;
+        if scan.bad_bang || scan.name_span.is_empty() {
             return None;
         }
-        let (value_end, important) = self.strip_important(colon + 1, end);
-        if self.has_top_level_bang(colon + 1, value_end) {
-            return None;
-        }
-        let value_span = self.trimmed_span(colon + 1, value_end);
+        let value_span = scan.value_span?;
         Some(RawDecl {
-            name_span,
+            name_span: scan.name_span,
             value_span,
-            important,
+            important: scan.important,
         })
-    }
-
-    fn trimmed_span(&self, lo: usize, hi: usize) -> Span {
-        let mut start = lo;
-        while start < hi && self.kind_at(start) == TokenKind::Whitespace {
-            start += 1;
-        }
-        let mut end = hi;
-        while end > start && self.kind_at(end - 1) == TokenKind::Whitespace {
-            end -= 1;
-        }
-        if start >= end {
-            let pos = self.span_at(lo.min(self.tokens.len())).start;
-            return Span::new(pos, pos);
-        }
-        Span::new(self.span_at(start).start, self.span_at(end - 1).end)
-    }
-
-    fn has_top_level_bang(&self, lo: usize, hi: usize) -> bool {
-        has_top_level_bang_in(self.tokens, lo, hi)
-    }
-
-    fn strip_important(&self, lo: usize, hi: usize) -> (usize, bool) {
-        strip_important_in(self.src, self.tokens, lo, hi)
     }
 }
 

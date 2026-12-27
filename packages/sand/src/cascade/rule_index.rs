@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -613,8 +614,15 @@ impl StructuralCond {
     }
 }
 
+static NEXT_RULE_INDEX_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_rule_index_id() -> u64 {
+    NEXT_RULE_INDEX_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct RuleIndex {
+    pub(crate) id: u64,
     pub rules: Vec<IndexedRule>,
     pub(crate) rule_meta: Vec<RuleMeta>,
     pub(crate) rule_filters: Vec<RuleFilter>,
@@ -2650,6 +2658,7 @@ impl Builder<'_> {
             layer_roots,
             ..
         } = self;
+        index.id = next_rule_index_id();
         index.atoms = atoms;
         assign_layer_ranks(&mut layers, &layer_roots);
         for meta in &mut index.rule_meta {

@@ -40,12 +40,116 @@ use crate::selectors::{
 };
 use crate::syntax::parse_declaration_list;
 
+/// Persistent lazy-declaration caches plus reusable scratch for one document's restyles.
+#[derive(Default)]
+struct RestyleCache {
+    index_id: u64,
+    lazy_decls: Vec<IndexedDecl>,
+    lazy_ranges: Vec<(u32, u32)>,
+    lazy_custom_names: Vec<TextSpan>,
+    decl_arena: String,
+    inline_cache: FxHashMap<String, Vec<IndexedDecl>>,
+    tag_bucket_cache: Vec<(u32, u32)>,
+    class_bucket_cache: Vec<(u32, u32)>,
+    class_buf_a: String,
+    class_buf_b: String,
+    candidates: Candidates,
+    pseudo_candidates: Candidates,
+    seen_epoch: Vec<u32>,
+    expanded: Vec<IndexedDecl>,
+    winners: Vec<WinnerEntry>,
+    matched: SmallVec<[(u32, u16); 16]>,
+    custom_atoms: CustomAtoms,
+    scratch_shorthand: Vec<ExpandedDecl>,
+    tag_buf: String,
+    hints: Vec<(PropertyId, String)>,
+    equiv_cache: Box<[Option<EquivEntry>]>,
+    cold_apply: Box<ColdApplyState>,
+    share_cache: Box<[Option<ShareEntry>]>,
+    post_cache: Box<[Option<PostMatchEntry>]>,
+    post_arena: Vec<(u32, u16)>,
+    pseudo_cache: Box<[Option<PseudoMatchEntry>]>,
+    pseudo_arena: Vec<(u32, u16)>,
+    scope_stacks: Vec<SmallVec<[u32; 4]>>,
+    scope_undo: Vec<usize>,
+    container_stack: Vec<ContainerEntry>,
+    node_path: Vec<NodeId>,
+}
+
+#[derive(Default)]
+struct RestyleSlot(Option<Box<RestyleCache>>);
+
+impl Clone for RestyleSlot {
+    fn clone(&self) -> Self {
+        Self(None)
+    }
+}
+
+impl std::fmt::Debug for RestyleSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RestyleSlot")
+    }
+}
+
+fn reset_cache_slots<T: Copy>(slots: &mut Box<[Option<T>]>, len: usize) {
+    if slots.len() != len {
+        *slots = vec![None; len].into_boxed_slice();
+    } else {
+        slots.fill(None);
+    }
+}
+
+impl RestyleCache {
+    /// Resets per-pass scratch and drops persistent caches compiled for another index.
+    fn prepare(&mut self, index: &RuleIndex, caps: &CacheCaps) {
+        if self.index_id != index.id || index.id == 0 {
+            self.lazy_decls.clear();
+            self.lazy_ranges.clear();
+            self.lazy_custom_names.clear();
+            self.decl_arena.clear();
+            self.inline_cache.clear();
+            self.tag_bucket_cache.clear();
+            self.class_bucket_cache.clear();
+        }
+        self.index_id = index.id;
+        self.class_buf_a.clear();
+        self.class_buf_b.clear();
+        self.candidates.clear();
+        self.pseudo_candidates.clear();
+        self.seen_epoch.clear();
+        self.expanded.clear();
+        self.winners.clear();
+        self.winners.reserve(WINNERS_INITIAL_CAP);
+        self.matched.clear();
+        self.custom_atoms = CustomAtoms::default();
+        self.scratch_shorthand.clear();
+        self.tag_buf.clear();
+        self.hints.clear();
+        reset_cache_slots(&mut self.equiv_cache, caps.equiv);
+        self.cold_apply.clear();
+        reset_cache_slots(&mut self.share_cache, caps.share);
+        reset_cache_slots(&mut self.post_cache, caps.post);
+        self.post_arena.clear();
+        reset_cache_slots(&mut self.pseudo_cache, caps.pseudo);
+        self.pseudo_arena.clear();
+        self.scope_stacks
+            .resize(index.scopes.len(), SmallVec::new());
+        for stack in &mut self.scope_stacks {
+            stack.clear();
+        }
+        self.scope_undo.clear();
+        self.container_stack.clear();
+        self.node_path.clear();
+    }
+}
+
 /// Resolved per-document styles indexed by flat node index.
 #[derive(Clone, Debug, Default)]
 pub struct DocumentStyles {
     pub pool: StylePool,
     pub node_styles: Vec<StyleId>,
     pub pseudo_styles: FxHashMap<(u32, PseudoElement), StyleId>,
+    restyle_cache: RestyleSlot,
 }
 
 impl DocumentStyles {
@@ -63,6 +167,7 @@ impl DocumentStyles {
     /// Drop interning lookup tables once the document enters read-only layout/paint.
     pub fn release_intern_tables(&mut self) {
         self.pool.release_lookup_tables();
+        self.restyle_cache.0 = None;
     }
 
     pub fn restyle_for_class_change<D: DomView>(
@@ -129,7 +234,15 @@ impl DocumentStyles {
             );
             return resolver.restyle_from(dom.root(), self);
         }
-        let mut resolver = Resolver::new_incremental(dom, index, limits, env, dom.is_quirks_mode());
+        let cache = self.restyle_cache.0.take();
+        let mut resolver = Resolver::new_incremental_cached(
+            dom,
+            index,
+            limits,
+            env,
+            dom.is_quirks_mode(),
+            cache.map(|b| *b),
+        );
         let known = sibling_index_and_count(dom, changed);
         let mut count = resolver.restyle_from_with(changed, self, Some(known));
         if scope.siblings {
@@ -144,6 +257,7 @@ impl DocumentStyles {
                 }
             }
         }
+        self.restyle_cache.0 = Some(Box::new(resolver.into_restyle_cache()));
         count
     }
 }
@@ -588,17 +702,18 @@ impl<'a, D: DomView> Resolver<'a, D> {
         quirks: bool,
         presence: DocPresence,
     ) -> Self {
-        Self::new_inner(dom, index, limits, env, quirks, Some(presence))
+        Self::new_inner(dom, index, limits, env, quirks, Some(presence), None)
     }
 
-    fn new_incremental(
+    fn new_incremental_cached(
         dom: &'a D,
         index: &'a RuleIndex,
         limits: &'a StyleLimits,
         env: ResolveEnv,
         quirks: bool,
+        cache: Option<RestyleCache>,
     ) -> Self {
-        Self::new_inner(dom, index, limits, env, quirks, None)
+        Self::new_inner(dom, index, limits, env, quirks, None, cache)
     }
 
     fn new_inner(
@@ -608,6 +723,7 @@ impl<'a, D: DomView> Resolver<'a, D> {
         env: ResolveEnv,
         quirks: bool,
         presence: Option<DocPresence>,
+        cache: Option<RestyleCache>,
     ) -> Self {
         let (doc_state_mask, doc_bloom, cache_node_hint) = match presence {
             Some(p) => (p.state_mask, p.bloom, dom.node_count()),
@@ -618,59 +734,98 @@ impl<'a, D: DomView> Resolver<'a, D> {
             index.author_rule_count as usize,
             index.has_pseudo_rules,
         );
+        let mut cache = cache.unwrap_or_default();
+        cache.prepare(index, &caps);
         Self {
             dom,
             index,
             limits,
             env,
             quirks,
-            class_buf_a: String::new(),
-            class_buf_b: String::new(),
-            candidates: Candidates::new(),
-            pseudo_candidates: Candidates::new(),
-            seen_epoch: Vec::new(),
+            class_buf_a: cache.class_buf_a,
+            class_buf_b: cache.class_buf_b,
+            candidates: cache.candidates,
+            pseudo_candidates: cache.pseudo_candidates,
+            seen_epoch: cache.seen_epoch,
             seen_gen: 0,
             attr_memo: AttrMemo::default(),
-            expanded: Vec::new(),
-            lazy_decls: Vec::new(),
-            lazy_ranges: Vec::new(),
-            lazy_custom_names: Vec::new(),
-            decl_arena: String::new(),
-            winners: Vec::with_capacity(WINNERS_INITIAL_CAP),
-            matched: SmallVec::with_capacity(16),
-            custom_atoms: CustomAtoms::default(),
-            scratch_shorthand: Vec::new(),
-            tag_buf: String::new(),
-            tag_bucket_cache: Vec::new(),
-            class_bucket_cache: Vec::new(),
-            hints: Vec::with_capacity(8),
-            equiv_cache: vec![None; caps.equiv].into_boxed_slice(),
-            cold_apply: Box::default(),
-            share_cache: vec![None; caps.share].into_boxed_slice(),
+            expanded: cache.expanded,
+            lazy_decls: cache.lazy_decls,
+            lazy_ranges: cache.lazy_ranges,
+            lazy_custom_names: cache.lazy_custom_names,
+            decl_arena: cache.decl_arena,
+            winners: cache.winners,
+            matched: cache.matched,
+            custom_atoms: cache.custom_atoms,
+            scratch_shorthand: cache.scratch_shorthand,
+            tag_buf: cache.tag_buf,
+            tag_bucket_cache: cache.tag_bucket_cache,
+            class_bucket_cache: cache.class_bucket_cache,
+            hints: cache.hints,
+            equiv_cache: cache.equiv_cache,
+            cold_apply: cache.cold_apply,
+            share_cache: cache.share_cache,
             share_mask: caps.share - 1,
-            post_cache: vec![None; caps.post].into_boxed_slice(),
+            post_cache: cache.post_cache,
             post_mask: caps.post - 1,
             post_cache_dirty: false,
-            post_arena: Vec::new(),
-            pseudo_cache: vec![None; caps.pseudo].into_boxed_slice(),
+            post_arena: cache.post_arena,
+            pseudo_cache: cache.pseudo_cache,
             pseudo_mask: caps.pseudo.saturating_sub(1),
             pseudo_cache_dirty: false,
-            pseudo_arena: Vec::new(),
+            pseudo_arena: cache.pseudo_arena,
             match_cache: MatchCache::default(),
-            inline_cache: FxHashMap::default(),
+            inline_cache: cache.inline_cache,
             is_restyle: false,
             next_equiv: 2,
             doc_state_mask,
             doc_bloom,
-            scope_stacks: vec![SmallVec::new(); index.scopes.len()],
-            scope_undo: Vec::new(),
-            container_stack: Vec::new(),
+            scope_stacks: cache.scope_stacks,
+            scope_undo: cache.scope_undo,
+            container_stack: cache.container_stack,
             container_chain_id: 0,
-            node_path: Vec::new(),
+            node_path: cache.node_path,
             current_depth: 0,
             has_scopes: !index.scopes.is_empty(),
             has_lazy_rules: index.has_lazy_rules,
             track_ancestor_filter: index.track_ancestor_filter,
+        }
+    }
+
+    fn into_restyle_cache(self) -> RestyleCache {
+        let index_id = self.index.id;
+        RestyleCache {
+            index_id,
+            lazy_decls: self.lazy_decls,
+            lazy_ranges: self.lazy_ranges,
+            lazy_custom_names: self.lazy_custom_names,
+            decl_arena: self.decl_arena,
+            inline_cache: self.inline_cache,
+            tag_bucket_cache: self.tag_bucket_cache,
+            class_bucket_cache: self.class_bucket_cache,
+            class_buf_a: self.class_buf_a,
+            class_buf_b: self.class_buf_b,
+            candidates: self.candidates,
+            pseudo_candidates: self.pseudo_candidates,
+            seen_epoch: self.seen_epoch,
+            expanded: self.expanded,
+            winners: self.winners,
+            matched: self.matched,
+            custom_atoms: self.custom_atoms,
+            scratch_shorthand: self.scratch_shorthand,
+            tag_buf: self.tag_buf,
+            hints: self.hints,
+            equiv_cache: self.equiv_cache,
+            cold_apply: self.cold_apply,
+            share_cache: self.share_cache,
+            post_cache: self.post_cache,
+            post_arena: self.post_arena,
+            pseudo_cache: self.pseudo_cache,
+            pseudo_arena: self.pseudo_arena,
+            scope_stacks: self.scope_stacks,
+            scope_undo: self.scope_undo,
+            container_stack: self.container_stack,
+            node_path: self.node_path,
         }
     }
 

@@ -114,8 +114,8 @@ pub(crate) fn is_borrowed_shorthand(shorthand: ShorthandId) -> bool {
     PLACE_SHORTHANDS.contains(&shorthand) || BORROWED_SHORTHANDS.contains(&shorthand)
 }
 
-/// Stack slots for the borrowed subset; each borrowed shorthand has <= 4 longhands.
-type BorrowedOut<'a> = ([Option<(PropertyId, &'a str)>; 4], usize);
+/// Stack slots for the borrowed subset; each borrowed shorthand has <= 12 longhands.
+type BorrowedOut<'a> = ([Option<(PropertyId, &'a str)>; 12], usize);
 
 fn push_borrowed<'a>(out: &mut BorrowedOut<'a>, property: PropertyId, value: &'a str) {
     let (items, len) = out;
@@ -140,7 +140,7 @@ fn expand_borrowed<'a>(
     if !is_borrowed_shorthand(shorthand) {
         return None;
     }
-    let mut decls: BorrowedOut<'a> = ([None; 4], 0);
+    let mut decls: BorrowedOut<'a> = ([None; 12], 0);
     let raw = raw_value.trim_ascii();
     let keyword = css_wide_candidate(raw)
         .then_some(raw)
@@ -163,7 +163,10 @@ fn expand_borrowed<'a>(
             }
         }
     }
-    let accepted = is_hot_box(shorthand, raw_value)
+    // Border shorthands validate every token in classify_border before pushing,
+    // so their borrowed entries need no second longhand_accepts pass.
+    let accepted = is_border_borrowed(shorthand)
+        || is_hot_box(shorthand, raw_value)
         || borrowed_iter(&decls).all(|(property, value)| {
             parse_css_wide(value).is_some() || longhand_accepts(property, value, limits)
         });
@@ -214,14 +217,36 @@ const PLACE_SHORTHANDS: &[ShorthandId] = &[
 #[rustfmt::skip]
 const BORROWED_SHORTHANDS: &[ShorthandId] = &[
     Margin, Padding, Inset, BorderWidth, BorderStyle, BorderColor, CornerShape, Gap, GridGap,
-    Overflow,
+    Overflow, Border, BorderTop, BorderRight, BorderBottom, BorderLeft, Outline, ColumnRule,
+    BorderBlock, BorderInline, BorderBlockStart, BorderBlockEnd, BorderInlineStart,
+    BorderInlineEnd,
 ];
+
+/// Border-style shorthands whose tokens classify_border validates up front.
+fn is_border_borrowed(shorthand: ShorthandId) -> bool {
+    matches!(
+        shorthand,
+        Border
+            | BorderBlock
+            | BorderInline
+            | BorderTop
+            | BorderRight
+            | BorderBottom
+            | BorderLeft
+            | Outline
+            | ColumnRule
+            | BorderBlockStart
+            | BorderBlockEnd
+            | BorderInlineStart
+            | BorderInlineEnd
+    )
+}
 
 /// Mirror `expand_tokens` for the borrowed shorthand subset.
 fn expand_borrowed_tokens<'a>(
     shorthand: ShorthandId,
     tokens: &[&'a str],
-    _limits: &StyleLimits,
+    limits: &StyleLimits,
     out: &mut BorrowedOut<'a>,
 ) -> Option<()> {
     match shorthand {
@@ -248,6 +273,13 @@ fn expand_borrowed_tokens<'a>(
             push_borrowed(out, OverflowY, y);
             Some(())
         }
+        BorderTop | BorderRight | BorderBottom | BorderLeft | Outline | ColumnRule
+        | BorderBlockStart | BorderBlockEnd | BorderInlineStart | BorderInlineEnd => {
+            expand_borrowed_border_side(tokens, border_side_props(shorthand), limits, out)
+        }
+        Border => expand_borrowed_border_sides(tokens, &ALL_BORDER_SIDES, limits, out),
+        BorderBlock => expand_borrowed_border_sides(tokens, &BLOCK_BORDER_SIDES, limits, out),
+        BorderInline => expand_borrowed_border_sides(tokens, &INLINE_BORDER_SIDES, limits, out),
         _ if PLACE_SHORTHANDS.contains(&shorthand) => {
             let (align, justify) = place_props(shorthand);
             let (a, j) = two_values(tokens)?;
@@ -880,6 +912,26 @@ fn classify_border<'a>(
     (!tokens.is_empty()).then_some((values[0], values[1], values[2]))
 }
 
+fn classify_border_values<'a>(
+    tokens: &[&'a str],
+    props: [PropertyId; 3],
+    limits: &StyleLimits,
+) -> Option<[&'a str; 3]> {
+    let outline = props[0] == OutlineWidth;
+    let (width, style, color) = if outline {
+        let (color, style, width) =
+            classify_border(tokens, [OutlineColor, OutlineStyle, OutlineWidth], limits)?;
+        (width, style, color)
+    } else {
+        classify_border(tokens, props, limits)?
+    };
+    Some([
+        width.unwrap_or("initial"),
+        style.unwrap_or("initial"),
+        color.unwrap_or("initial"),
+    ])
+}
+
 #[cold]
 #[inline(never)]
 fn expand_border_sides(
@@ -888,12 +940,7 @@ fn expand_border_sides(
     limits: &StyleLimits,
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
-    let (width, style, color) = classify_border(tokens, [sides[0], sides[1], sides[2]], limits)?;
-    let values = [
-        width.unwrap_or("initial"),
-        style.unwrap_or("initial"),
-        color.unwrap_or("initial"),
-    ];
+    let values = classify_border_values(tokens, [sides[0], sides[1], sides[2]], limits)?;
     out.reserve(sides.len());
     for chunk in sides.chunks_exact(3) {
         push_decl(out, chunk[0], values[0]);
@@ -911,20 +958,36 @@ fn expand_border_side(
     limits: &StyleLimits,
     out: &mut Vec<ExpandedDecl>,
 ) -> Option<()> {
-    let outline = props[0] == OutlineWidth;
-    let (width, style, color) = if outline {
-        let (color, style, width) =
-            classify_border(tokens, [OutlineColor, OutlineStyle, OutlineWidth], limits)?;
-        (width, style, color)
-    } else {
-        classify_border(tokens, props, limits)?
-    };
-    let values = [
-        width.unwrap_or("initial"),
-        style.unwrap_or("initial"),
-        color.unwrap_or("initial"),
-    ];
+    let values = classify_border_values(tokens, props, limits)?;
     out.extend(props.into_iter().zip(values).map(|(p, v)| decl(p, v)));
+    Some(())
+}
+
+fn expand_borrowed_border_sides<'a>(
+    tokens: &[&'a str],
+    sides: &[PropertyId],
+    limits: &StyleLimits,
+    out: &mut BorrowedOut<'a>,
+) -> Option<()> {
+    let values = classify_border_values(tokens, [sides[0], sides[1], sides[2]], limits)?;
+    for chunk in sides.chunks_exact(3) {
+        push_borrowed(out, chunk[0], values[0]);
+        push_borrowed(out, chunk[1], values[1]);
+        push_borrowed(out, chunk[2], values[2]);
+    }
+    Some(())
+}
+
+fn expand_borrowed_border_side<'a>(
+    tokens: &[&'a str],
+    props: [PropertyId; 3],
+    limits: &StyleLimits,
+    out: &mut BorrowedOut<'a>,
+) -> Option<()> {
+    let values = classify_border_values(tokens, props, limits)?;
+    for (prop, value) in props.into_iter().zip(values) {
+        push_borrowed(out, prop, value);
+    }
     Some(())
 }
 
@@ -3605,6 +3668,35 @@ mod tests {
         assert!(expanded(BorderRadius, "1px -2px").is_empty());
         // WPT css-text/parsing/text-wrap-valid.html.
         assert_eq!(values(TextWrap, "nowrap stable"), ["nowrap", "stable"]);
+    }
+
+    #[test]
+    fn borrowed_border_shorthands_reuse_tokens() {
+        let limits = StyleLimits::default();
+        let raw = "1px solid #ccc";
+        let decls = expand_borrowed(Border, raw, &limits).expect("borrowed border");
+        let entries: Vec<_> = borrowed_iter(&decls).collect();
+        assert_eq!(entries.len(), 12);
+        assert_eq!(entries[0], (BorderTopWidth, "1px"));
+        assert_eq!(entries[1], (BorderTopStyle, "solid"));
+        assert_eq!(entries[2], (BorderTopColor, "#ccc"));
+        assert!(std::ptr::eq(entries[0].1.as_ptr(), raw.as_ptr()));
+        let missing = expand_borrowed(Border, "1px solid", &limits).expect("borrowed border");
+        let missing: Vec<_> = borrowed_iter(&missing).collect();
+        assert_eq!(missing[2], (BorderTopColor, "initial"));
+        let invalid = expand_borrowed(Border, "bogus(1px) solid", &limits).expect("borrowed");
+        assert_eq!(borrowed_iter(&invalid).count(), 0);
+        let block = expand_borrowed(BorderBlock, "1px solid red", &limits).expect("borrowed");
+        assert_eq!(borrowed_iter(&block).count(), 6);
+        let wide = expand_borrowed(Outline, "inherit", &limits).expect("borrowed");
+        assert_eq!(
+            borrowed_iter(&wide).collect::<Vec<_>>(),
+            [
+                (OutlineWidth, "inherit"),
+                (OutlineStyle, "inherit"),
+                (OutlineColor, "inherit"),
+            ]
+        );
     }
 
     #[test]

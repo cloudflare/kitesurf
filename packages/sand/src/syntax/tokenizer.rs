@@ -110,7 +110,7 @@ pub fn tokenize_into(src: &str, limits: &StyleLimits, out: &mut Vec<Token>) -> b
     let (len, max_tokens) = (bytes.len(), limits.max_tokens);
     // Dense CSS averages ~3 bytes per token; reserve() (not reserve_exact)
     // lets one allocation cover growth without realloc cascades.
-    let est = (len / 3).min(max_tokens).min(16384);
+    let est = (len / 3).min(max_tokens).min(65536);
     if out.capacity() < est {
         out.reserve(est - out.len());
     }
@@ -187,8 +187,8 @@ pub fn with_tokens<R>(src: &str, limits: &StyleLimits, f: impl FnOnce(&[Token], 
             let truncated = tokenize_into(src, limits, &mut buf);
             let res = f(&buf, truncated);
             buf.clear();
-            if buf.capacity() > 4096 {
-                buf.shrink_to(4096);
+            if buf.capacity() > 65536 {
+                buf.shrink_to(65536);
             }
             return res;
         }
