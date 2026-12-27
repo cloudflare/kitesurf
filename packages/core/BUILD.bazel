@@ -45,6 +45,7 @@ cargo_toml_env_vars(
         rustc_env_files = [":cargo_env"],
         rustc_flags = ["--crate-type=rlib"] + (["--cfg=" + cfg] if cfg else []),
         tags = ["manual"],
+        visibility = ["//packages/core/pkg:__pkg__"],
         deps = all_crate_deps(normal = True) + (
             ["//packages/webgl:kitesurf_webgl_hotpath", "//scripts/hotpath:wasm_backend"]
             if cfg == "hotpath_wasm"
