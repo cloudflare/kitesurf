@@ -436,7 +436,7 @@ fn contiguous3(b: &mut Builder, first: u16, second: u16, third: u16) -> u16 {
 }
 
 /// A 4x4 cofactor product: `(e[a] * e[b]) - (e[c] * e[d])` over the 16 matrix entries.
-const DET4_COEF: [[u8; 4]; 12] = [
+static DET4_COEF: [[u8; 4]; 12] = [
     [0, 5, 4, 1],
     [0, 6, 4, 2],
     [0, 7, 4, 3],
@@ -3280,7 +3280,7 @@ fn fused_smoothstep_scalar(b: &mut Builder, e0: &Val, e1: &Val, x: &Val) -> Opti
 }
 
 /// Cofactor product operands as entry indices (`col * 4 + row`).
-const INV4_COEF: [[u8; 4]; 18] = [
+static INV4_COEF: [[u8; 4]; 18] = [
     [10, 15, 14, 11],
     [6, 15, 14, 7],
     [6, 11, 10, 7],
@@ -3302,7 +3302,7 @@ const INV4_COEF: [[u8; 4]; 18] = [
 ];
 
 /// Each cofactor column: the duplicated first coef plus the other three.
-const INV4_FAC: [[u8; 4]; 6] = [
+static INV4_FAC: [[u8; 4]; 6] = [
     [0, 0, 1, 2],
     [3, 3, 4, 5],
     [6, 6, 7, 8],
@@ -3312,7 +3312,7 @@ const INV4_FAC: [[u8; 4]; 6] = [
 ];
 
 /// `(vec_a, fac_a, vec_b, fac_b, vec_c, fac_c)` for each inverse column.
-const INV4_COMBINE: [[u8; 6]; 4] = [
+static INV4_COMBINE: [[u8; 6]; 4] = [
     [1, 0, 2, 1, 3, 2],
     [0, 0, 2, 3, 3, 4],
     [0, 1, 1, 3, 3, 5],

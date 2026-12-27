@@ -5,7 +5,7 @@
 use super::*;
 
 /// Per-nibble lane masks: `NIBBLE_MASKS[n][i]` is all-ones when bit `i` of `n` is set.
-pub(super) const NIBBLE_MASKS: [[u32; 4]; 16] = [
+pub(super) static NIBBLE_MASKS: [[u32; 4]; 16] = [
     [0, 0, 0, 0],
     [!0, 0, 0, 0],
     [0, !0, 0, 0],

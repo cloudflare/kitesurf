@@ -353,7 +353,7 @@ pub(super) fn zeroed_for_format(
         return TexelData::Compressed(CompressedBlocks::zeroed(cf, width, height, depth.max(1)));
     }
     if format.is_depth() {
-        return TexelData::Depth(vec![0.0; texels]);
+        return TexelData::Depth(Rc::new(vec![0.0; texels]));
     }
     if format == TexFormat::R32F {
         return TexelData::R32F(vec![0.0; texels]);
@@ -541,7 +541,7 @@ pub(super) fn pack_decoded(
         {
             return data;
         }
-        return TexelData::Depth(d.chunks_exact(4).map(|px| px[0]).collect());
+        return TexelData::Depth(Rc::new(d.chunks_exact(4).map(|px| px[0]).collect()));
     }
     if texels < PACK_MIN_TEXELS {
         return data;
@@ -642,7 +642,7 @@ pub(super) const INV_255_65536: f32 = 1.0 / (255.0 * 65536.0);
 /// Exact IEEE sRGB-to-linear decode for every 8-bit code, indexed by the raw byte.
 #[rustfmt::skip]
 #[allow(clippy::excessive_precision)]
-pub(super) const SRGB_TO_LINEAR: [f32; 256] = [
+pub(super) static SRGB_TO_LINEAR: [f32; 256] = [
     0f32, 0.000303526984f32, 0.000607053967f32, 0.000910580951f32,
     0.00121410793f32, 0.00151763492f32, 0.0018211619f32, 0.00212468888f32,
     0.00242821587f32, 0.00273174285f32, 0.00303526984f32, 0.00334653576f32,

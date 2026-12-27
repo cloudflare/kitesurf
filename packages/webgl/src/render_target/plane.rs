@@ -49,7 +49,7 @@ pub(super) fn srgb_pack(rgba: [f32; 4]) -> [u8; 4] {
 
 /// sRGB -> linear decode for every 8-bit code, matching the scalar f32 powf formula.
 #[rustfmt::skip]
-const SRGB_TO_LINEAR_256: [f32; 256] = [
+static SRGB_TO_LINEAR_256: [f32; 256] = [
     0.0, 0.000303527, 0.000607054, 0.000910581,
     0.001214108, 0.001517635, 0.001821162, 0.0021246888,
     0.002428216, 0.002731743, 0.00303527, 0.0033465356,
@@ -118,7 +118,7 @@ const SRGB_TO_LINEAR_256: [f32; 256] = [
 
 /// Linear threshold for each sRGB byte; index 256 is a sentinel for the top byte.
 #[rustfmt::skip]
-const SRGB_LINEAR_THRESHOLDS: [f32; 257] = [
+static SRGB_LINEAR_THRESHOLDS: [f32; 257] = [
     0.0, 0.00015176348, 0.0004552905, 0.0007588175,
     0.0010623444, 0.0013658715, 0.0016693984, 0.0019729254,
     0.0022764525, 0.0025799794, 0.0028835065, 0.003188301,
@@ -188,7 +188,7 @@ const SRGB_LINEAR_THRESHOLDS: [f32; 257] = [
 
 /// Encode byte at the start of each 7-mantissa-bit bucket in `(0.0031308, 1.0)`.
 #[rustfmt::skip]
-const SRGB_LINEAR_COARSE: [u8; 1152] = [
+static SRGB_LINEAR_COARSE: [u8; 1152] = [
     6, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7,
     7, 7, 7, 7, 7, 7, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
     8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9,

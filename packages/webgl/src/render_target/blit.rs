@@ -3,14 +3,14 @@
 // https://opensource.org/licenses/Apache-2.0
 
 use super::geometry::{dst_topdown_region, rect_fits_plane, rect_in_bounds};
-use super::lifecycle::RenderTarget;
+use super::lifecycle::{depth_plane_mut, RenderTarget};
 use super::plane::{linear_to_srgb_u8, srgb_to_linear_u8, to_u8, ColorPlane};
 use super::state::Rect;
 use std::rc::Rc;
 
 /// Direct linear RGBA8 byte -> sRGB RGBA8 byte LUT for the RGB channels.
 #[rustfmt::skip]
-const LINEAR8_TO_SRGB8: [u8; 256] = [
+static LINEAR8_TO_SRGB8: [u8; 256] = [
     0, 13, 22, 28, 34, 38, 42, 46, 50, 53, 56, 59, 61, 64, 66, 69,
     71, 73, 75, 77, 79, 81, 83, 85, 86, 88, 90, 92, 93, 95, 96, 98,
     99, 101, 102, 104, 105, 106, 108, 109, 110, 112, 113, 114, 115, 117, 118, 119,
@@ -31,7 +31,7 @@ const LINEAR8_TO_SRGB8: [u8; 256] = [
 
 /// Direct sRGB RGBA8 byte -> linear RGBA8 byte LUT for the RGB channels.
 #[rustfmt::skip]
-const SRGB8_TO_LINEAR8: [u8; 256] = [
+static SRGB8_TO_LINEAR8: [u8; 256] = [
     0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1,
     1, 1, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3,
     4, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7, 7,
@@ -662,7 +662,7 @@ impl RenderTarget {
         self.materialize_depth();
         self.clean.invalidate_depth();
         self.invalidate_hiz();
-        let Some(dst_depth) = self.depth.as_mut() else {
+        let Some(dst_depth) = depth_plane_mut(&mut self.depth) else {
             return;
         };
         blit_scalar_plane(

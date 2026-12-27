@@ -473,8 +473,8 @@ const fn build_unorm_lut<const N: usize>() -> [u8; N] {
     lut
 }
 
-const U5_TO_U8: [u8; 32] = build_unorm_lut::<32>();
-const U6_TO_U8: [u8; 64] = build_unorm_lut::<64>();
+static U5_TO_U8: [u8; 32] = build_unorm_lut::<32>();
+static U6_TO_U8: [u8; 64] = build_unorm_lut::<64>();
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn validate_unpack_bounds(
@@ -1141,9 +1141,15 @@ pub(super) fn decode_src_texels(
                 }
                 return Ok(out);
             }
-            TexelData::R32F(d) | TexelData::Depth(d) => {
+            TexelData::R32F(d) => {
                 if rgba[0] != 0.0 {
                     d.fill(rgba[0]);
+                }
+                return Ok(out);
+            }
+            TexelData::Depth(d) => {
+                if rgba[0] != 0.0 {
+                    std::rc::Rc::make_mut(d).fill(rgba[0]);
                 }
                 return Ok(out);
             }
