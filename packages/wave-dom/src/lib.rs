@@ -87,7 +87,7 @@ use style::values::specified::box_::WillChangeBits;
 use style_traits::{CssWriter, ParsingMode};
 use stylo_dom::ElementState;
 use rule_change::KnownRules;
-use text_buf::{StringInterner, TextBuffer, TextSpan, TEXT_CHUNK_BYTES};
+use text_buf::{InternedStr, StringInterner, TextBuffer, TextSpan, TEXT_CHUNK_BYTES};
 use url::Url;
 
 /// Selector list parsed with this crate's Stylo selector implementation.
@@ -512,6 +512,51 @@ pub struct NaturalSize {
 enum FragmentKey {
     Id,
     AnchorName,
+}
+
+/// What an attribute update does to one attribute.
+#[derive(Clone, Copy)]
+enum AttrOp<'a> {
+    Set(&'a str),
+    Remove { exact_custom: bool },
+}
+
+/// Where an inserted child lands among its parent's children.
+#[derive(Clone, Copy)]
+enum InsertPos {
+    /// The parent's last child.
+    Tail,
+    /// Immediately before this reference node.
+    Before(NodeId),
+}
+
+/// What a subtree clone keeps beyond the element's own name and attributes.
+#[derive(Clone, Copy)]
+pub(crate) struct CloneOptions {
+    skip_embedded: bool,
+    clone_shadow_roots: bool,
+}
+
+impl CloneOptions {
+    /// DOM `cloneNode(true)`: every node, and no shadow roots.
+    pub(crate) const DOM: Self = Self {
+        skip_embedded: false,
+        clone_shadow_roots: false,
+    };
+    /// `<selectedcontent>`: the option's content, without embedded elements.
+    pub(crate) const SELECTED_CONTENT: Self = Self {
+        skip_embedded: true,
+        clone_shadow_roots: true,
+    };
+}
+
+/// Whether a `<selectedcontent>` clone leaves this element out.
+fn clone_skips_element(el: &ElementData) -> bool {
+    el.ns.is_html()
+        && matches!(
+            &*el.local_name,
+            "script" | "frame" | "iframe" | "embed" | "object"
+        )
 }
 
 /// Rare per-document payloads allocated only when a document has them.
@@ -3343,11 +3388,16 @@ impl Document {
     /// Remove an attribute identified by a qualified name.
     pub fn clear_attribute_by_qname(&mut self, node: NodeId, name: &QualName) -> bool {
         let ns = NamespaceId::from_markup5ever(&name.ns);
-        if ns == NamespaceId::Custom {
-            self.remove_attr_inner(node, &name.local, ns, Some(&name.ns), true)
-        } else {
-            self.remove_attr_inner(node, &name.local, ns, None, false)
-        }
+        let exact_custom = ns == NamespaceId::Custom;
+        let custom_ns = exact_custom.then_some(&name.ns);
+        self.mutate_attr(
+            node,
+            &name.local,
+            ns,
+            None,
+            custom_ns,
+            AttrOp::Remove { exact_custom },
+        )
     }
 
     fn set_attr_inner(
@@ -3359,178 +3409,46 @@ impl Document {
         custom_ns: Option<&Namespace>,
         value: &str,
     ) -> bool {
-        let Some(idx) = self.element_payload_idx(node) else {
-            return false;
-        };
-        let fragment_key = self.fragment_key(node, &local, ns);
-        let old_name = fragment_key
-            .and_then(|_| self.attr(node, &local))
-            .map(str::to_owned);
-        // A link that gets the value it has keeps its sheet: its load handler may set rel again.
-        let changes_sheet = ns == NamespaceId::None
-            && matches!(&*local, "href" | "rel" | "disabled")
-            && self.is_html_tag(node, &local_name!("link"))
-            && self.attr(node, &local) != Some(value);
-        let is_contenteditable = ns == NamespaceId::None && local == local_name!("contenteditable");
-        let is_dir = ns == NamespaceId::None && local == local_name!("dir");
-        let is_html = self.is_html_element(node);
-        let was_contenteditable = is_contenteditable
-            && is_html
-            && self
-                .element(node)
-                .is_some_and(|el| el.has_attr(&self.attr_pool, &local));
-        let is_disabled_container = ns == NamespaceId::None
-            && local == local_name!("disabled")
-            && (self.is_html_tag(node, &local_name!("fieldset"))
-                || self.is_html_tag(node, &local_name!("optgroup")));
-        let was_disabled_container = is_disabled_container
-            && self
-                .element(node)
-                .is_some_and(|el| el.has_attr(&self.attr_pool, &local));
-        let is_base_href = ns == NamespaceId::None
-            && local == local_name!("href")
-            && self.is_html_tag(node, &local_name!("base"));
-        let is_option_selected = ns == NamespaceId::None
-            && local == local_name!("selected")
-            && self.is_html_tag(node, &local_name!("option"));
-        let had_selected = is_option_selected
-            && self
-                .element(node)
-                .is_some_and(|el| el.has_attr(&self.attr_pool, &local));
-        let affects_slots = is_slot_attr(&local, ns);
-        let affects_generated_content = self.attr_affects_generated_content(node, &local, ns);
-        let updates_style_sheet = ns == NamespaceId::None
-            && (local == local_name!("media") || local == local_name!("type"));
-        let is_shown_text = self.attr_is_shown_text(node, &local, ns);
-        let style_only = Self::attr_only_reaches_layout_through_style(&local, ns);
-        let is_only_shown = self.attr_is_only_shown(node, &local, ns);
-        let precise = is_only_shown
-            || self.snapshot_before_attribute_change(
-                node,
-                &local,
-                ns,
-                custom_ns,
-                ns == NamespaceId::Custom,
-                Some(value),
-            );
-        let is_style = ns == NamespaceId::None && local == local_name!("style");
-        if is_style {
-            self.rare_doc_mut().unparsed_styles.insert(node);
-        }
-        {
-            let Some(el) = self.elements.get_mut(idx) else {
-                return false;
-            };
-            if is_style {
-                el.set_inline_style(None);
-            }
-            el.set_attr_with_spec(
-                &mut self.attr_pool,
-                &mut self.strings,
-                AttrSpec {
-                    local: local.clone(),
-                    ns,
-                    prefix,
-                    custom_ns,
-                },
-                value,
-            );
-        }
-        self.note_form_validity_attr(node, &local, ns);
-        if is_only_shown {
-            self.follow_attributes(node);
-            self.note_field_change(node);
-            self.compact_grown_attr_pools();
-            return true;
-        }
-        if is_contenteditable && is_html && !was_contenteditable {
-            let rare = self.rare_doc_mut();
-            rare.contenteditable_attr_count = rare.contenteditable_attr_count.saturating_add(1);
-        }
-        if is_disabled_container && !was_disabled_container {
-            let rare = self.rare_doc_mut();
-            rare.disabled_container_attr_count =
-                rare.disabled_container_attr_count.saturating_add(1);
-        }
-        if is_shown_text || local == local_name!("type") {
-            self.follow_attributes(node);
-        }
-        self.refresh_element_state(node);
-        self.mark_node_dirty(node, true, !is_shown_text && !style_only);
-        if !precise {
-            self.mark_style_change_at(node);
-        }
-        if is_dir {
-            self.mark_style_subtree_dirty(node);
-        }
-        if is_option_selected {
-            if !had_selected {
-                self.select_on_option_selected_added(node);
-            }
-        } else {
-            self.handle_attr_descendant_state_refresh(node, &local, ns);
-        }
-        if affects_slots {
-            self.mark_slots_dirty_for_attr(node);
-        }
-        if is_base_href {
-            self.maybe_refresh_base_after_href_change(node);
-        }
-        if is_shown_text && !affects_generated_content {
-            self.damage.insert(Damage::STYLE);
-        } else {
-            let changes_boxes =
-                affects_generated_content || self.attr_changes_boxes(node, &local, ns);
-            let mut damage = attr_damage(affects_slots, affects_generated_content);
-            if style_only && !affects_generated_content {
-                damage.remove(Damage::CONSTRUCT_BOX | Damage::LAYOUT);
-            }
-            self.mark_attr_damage(node, damage, changes_boxes);
-            self.note_layout_attr_change(node, &local, ns);
-        }
-        if updates_style_sheet && is_style_element(self, node) {
-            self.update_style_element(node);
-        }
-        if let Some(key) = fragment_key {
-            if let Some(old) = old_name.as_deref() {
-                self.index_remove_name(key, node, old);
-            }
-            self.index_add_name(key, node, value);
-        }
-        if changes_sheet {
-            if let Some(rare) = self.rare_doc.as_mut() {
-                rare.linked_stylesheet_urls.remove(&node);
-            }
-        }
-        self.sync_url_target_if_dirty();
-        self.compact_grown_attr_pools();
-        true
+        self.mutate_attr(node, &local, ns, prefix, custom_ns, AttrOp::Set(value))
     }
 
-    /// Remove an attribute from an element and sync derived element state.
-    pub fn remove_attr(&mut self, node: NodeId, local: &LocalName, ns: NamespaceId) -> bool {
-        self.remove_attr_inner(node, local, ns, None, false)
-    }
-
-    fn remove_attr_inner(
+    /// Set or remove one attribute and sync every piece of derived element state.
+    fn mutate_attr(
         &mut self,
         node: NodeId,
         local: &LocalName,
         ns: NamespaceId,
+        prefix: Option<Prefix>,
         custom_ns: Option<&Namespace>,
-        exact_custom: bool,
+        op: AttrOp<'_>,
     ) -> bool {
         let Some(idx) = self.element_payload_idx(node) else {
             return false;
+        };
+        let added = matches!(op, AttrOp::Set(_));
+        let new_value = match op {
+            AttrOp::Set(value) => Some(value),
+            AttrOp::Remove { .. } => None,
+        };
+        let exact_custom = match op {
+            AttrOp::Set(_) => ns == NamespaceId::Custom,
+            AttrOp::Remove { exact_custom } => exact_custom,
         };
         let fragment_key = self.fragment_key(node, local, ns);
         let old_name = fragment_key
             .and_then(|_| self.attr(node, local))
             .map(str::to_owned);
-        let is_style = ns == NamespaceId::None && local == &markup5ever::local_name!("style");
-        let is_dir = ns == NamespaceId::None && local == &local_name!("dir");
+        let had_attr = self
+            .element(node)
+            .is_some_and(|el| el.has_attr(&self.attr_pool, local));
+        // A link that gets the value it has keeps its sheet: its load handler may set rel again.
+        let is_link_attr = ns == NamespaceId::None
+            && matches!(&**local, "href" | "rel" | "disabled")
+            && self.is_html_tag(node, &local_name!("link"));
+        let changes_sheet = is_link_attr && self.attr(node, local) != new_value;
         let is_contenteditable =
             ns == NamespaceId::None && local == &local_name!("contenteditable");
+        let is_dir = ns == NamespaceId::None && local == &local_name!("dir");
         let is_html = self.is_html_element(node);
         let is_disabled_container = ns == NamespaceId::None
             && local == &local_name!("disabled")
@@ -3544,6 +3462,8 @@ impl Document {
             && self.is_html_tag(node, &local_name!("option"));
         let affects_slots = is_slot_attr(local, ns);
         let affects_generated_content = self.attr_affects_generated_content(node, local, ns);
+        let updates_style_sheet = ns == NamespaceId::None
+            && (local == &local_name!("media") || local == &local_name!("type"));
         let is_shown_text = self.attr_is_shown_text(node, local, ns);
         let style_only = Self::attr_only_reaches_layout_through_style(local, ns);
         let is_only_shown = self.attr_is_only_shown(node, local, ns);
@@ -3554,43 +3474,89 @@ impl Document {
                 ns,
                 custom_ns,
                 exact_custom,
-                None,
+                new_value,
             );
-        let removed = {
+        let is_style = ns == NamespaceId::None && local == &local_name!("style");
+        if is_style {
+            if added {
+                self.rare_doc_mut().unparsed_styles.insert(node);
+            } else if let Some(rare) = self.rare_doc.as_deref_mut() {
+                rare.unparsed_styles.remove(&node);
+            }
+        }
+        let removed_value = if added {
+            None
+        } else {
+            self.attr_value_id(idx, local, ns, custom_ns, exact_custom)
+        };
+        let changed = {
             let Some(el) = self.elements.get_mut(idx) else {
                 return false;
             };
             if is_style {
                 el.set_inline_style(None);
-                for attr in el.attrs(&self.attr_pool) {
-                    self.strings.forget_deferred(attr.value);
+            }
+            match op {
+                AttrOp::Set(value) => {
+                    el.set_attr_with_spec(
+                        &mut self.attr_pool,
+                        &mut self.strings,
+                        AttrSpec {
+                            local: local.clone(),
+                            ns,
+                            prefix,
+                            custom_ns,
+                        },
+                        value,
+                    );
+                    true
+                }
+                AttrOp::Remove { exact_custom } => {
+                    if exact_custom {
+                        el.remove_attr_with_custom_ns(&mut self.attr_pool, local, ns, custom_ns)
+                    } else {
+                        el.remove_attr(&mut self.attr_pool, local, ns)
+                    }
                 }
             }
-            if exact_custom {
-                el.remove_attr_with_custom_ns(&mut self.attr_pool, local, ns, custom_ns)
-            } else {
-                el.remove_attr(&mut self.attr_pool, local, ns)
-            }
         };
-        if !removed {
+        if !changed {
             return false;
+        }
+        if let Some(value) = removed_value {
+            // Forget the removed value's deferred text once nothing else holds it.
+            let still_held = self
+                .elements
+                .get(idx)
+                .is_some_and(|el| el.attrs(&self.attr_pool).iter().any(|a| a.value == value));
+            if !still_held {
+                self.strings.forget_deferred(value);
+            }
         }
         self.note_form_validity_attr(node, local, ns);
         if is_only_shown {
             self.follow_attributes(node);
             self.note_field_change(node);
+            self.compact_grown_attr_pools();
             return true;
         }
-        if is_contenteditable && is_html {
+        if is_contenteditable && is_html && added != had_attr {
             let rare = self.rare_doc_mut();
-            rare.contenteditable_attr_count = rare.contenteditable_attr_count.saturating_sub(1);
+            rare.contenteditable_attr_count = if added {
+                rare.contenteditable_attr_count.saturating_add(1)
+            } else {
+                rare.contenteditable_attr_count.saturating_sub(1)
+            };
         }
-        if is_disabled_container {
+        if is_disabled_container && added != had_attr {
             let rare = self.rare_doc_mut();
-            rare.disabled_container_attr_count =
-                rare.disabled_container_attr_count.saturating_sub(1);
+            rare.disabled_container_attr_count = if added {
+                rare.disabled_container_attr_count.saturating_add(1)
+            } else {
+                rare.disabled_container_attr_count.saturating_sub(1)
+            };
         }
-        if is_shown_text || *local == local_name!("type") {
+        if is_shown_text || local == &local_name!("type") {
             self.follow_attributes(node);
         }
         self.refresh_element_state(node);
@@ -3602,7 +3568,13 @@ impl Document {
             self.mark_style_subtree_dirty(node);
         }
         if is_option_selected {
-            self.select_on_option_selected_removed(node);
+            if added {
+                if !had_attr {
+                    self.select_on_option_selected_added(node);
+                }
+            } else {
+                self.select_on_option_selected_removed(node);
+            }
         } else {
             self.handle_attr_descendant_state_refresh(node, local, ns);
         }
@@ -3624,25 +3596,68 @@ impl Document {
             self.mark_attr_damage(node, damage, changes_boxes);
             self.note_layout_attr_change(node, local, ns);
         }
-        if ns == NamespaceId::None
-            && (local == &local_name!("media") || local == &local_name!("type"))
-            && is_style_element(self, node)
-        {
+        if updates_style_sheet && is_style_element(self, node) {
             self.update_style_element(node);
         }
-        if let Some((key, old)) = fragment_key.zip(old_name) {
-            self.index_remove_name(key, node, &old);
+        if let Some(key) = fragment_key {
+            if let Some(old) = old_name.as_deref() {
+                self.index_remove_name(key, node, old);
+            }
+            if let Some(value) = new_value {
+                self.index_add_name(key, node, value);
+            }
         }
-        if ns == NamespaceId::None
-            && matches!(&**local, "href" | "rel" | "disabled")
-            && self.is_html_tag(node, &local_name!("link"))
-        {
+        if changes_sheet {
             if let Some(rare) = self.rare_doc.as_mut() {
                 rare.linked_stylesheet_urls.remove(&node);
             }
         }
         self.sync_url_target_if_dirty();
+        self.compact_grown_attr_pools();
         true
+    }
+
+    /// The interned value of the attribute an update is about to remove, so its
+    /// deferred text can be forgotten once no other attribute holds it.
+    fn attr_value_id(
+        &self,
+        idx: u32,
+        local: &LocalName,
+        ns: NamespaceId,
+        custom_ns: Option<&Namespace>,
+        exact_custom: bool,
+    ) -> Option<InternedStr> {
+        let el = self.elements.get(idx)?;
+        let start = el.attr_start as usize;
+        let len = el.attr_len() as usize;
+        (0..len).find_map(|rel| {
+            let slot = (start + rel) as u32;
+            let attr = &self.attr_pool.attrs[start + rel];
+            if &attr.local != local || attr.ns != ns {
+                return None;
+            }
+            if exact_custom
+                && ns == NamespaceId::Custom
+                && self.attr_pool.custom_attr_ns(slot) != custom_ns
+            {
+                return None;
+            }
+            Some(attr.value)
+        })
+    }
+
+    /// Remove an attribute from an element and sync derived element state.
+    pub fn remove_attr(&mut self, node: NodeId, local: &LocalName, ns: NamespaceId) -> bool {
+        self.mutate_attr(
+            node,
+            local,
+            ns,
+            None,
+            None,
+            AttrOp::Remove {
+                exact_custom: false,
+            },
+        )
     }
 
     /// Whether any stylesheet rule depends on the given element state bits.
@@ -6846,6 +6861,11 @@ impl Document {
 
     /// Append `child` as the last child of `parent`, detaching it from any prior parent.
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) -> bool {
+        self.insert_node(parent, child, InsertPos::Tail)
+    }
+
+    /// Insert `child` under `parent` at `pos`, detaching it from any prior parent.
+    fn insert_node(&mut self, parent: NodeId, child: NodeId, pos: InsertPos) -> bool {
         if !self.can_link_child(parent, child) {
             return false;
         }
@@ -6863,7 +6883,10 @@ impl Document {
         if old_parent.is_some() {
             self.remove_all_stylesheets_in_subtree(child);
         }
-        self.link_child_at_tail(parent, child);
+        match pos {
+            InsertPos::Tail => self.link_child_at_tail(parent, child),
+            InsertPos::Before(reference) => self.link_before(reference, child),
+        }
         self.adjust_connected_styles_on_insert(old_parent, parent, child);
         self.mark_slots_dirty(parent, child);
         if let Some(old) = old_parent {
@@ -6888,12 +6911,15 @@ impl Document {
         if let Some(old) = old_parent {
             self.update_control_after_child_remove(old, child);
         }
-        self.maybe_refresh_base_after_insert(child, true);
+        self.maybe_refresh_base_after_insert(child, matches!(pos, InsertPos::Tail));
         if let Some(old) = old_parent.filter(|_| !leaves_field) {
             self.note_child_change(old, old_place, removed_boxes);
         }
         if !self.is_text_of_field(parent, child) {
-            self.mark_append_damage(parent, child, old_parent.is_none());
+            match pos {
+                InsertPos::Tail => self.mark_append_damage(parent, child, old_parent.is_none()),
+                InsertPos::Before(_) => self.note_new_child(parent, child),
+            }
         }
         self.sync_url_target_after_move(child);
         true
@@ -7020,11 +7046,22 @@ impl Document {
 
     /// Append a freshly created `child` at `parent`'s tail without detach or damage.
     pub(crate) fn append_fresh_child(&mut self, parent: NodeId, child: NodeId) {
+        self.insert_fresh_node(parent, child, InsertPos::Tail);
+    }
+
+    /// Insert a freshly created `child` under `parent` at `pos` without detach or damage.
+    fn insert_fresh_node(&mut self, parent: NodeId, child: NodeId, pos: InsertPos) {
         if self.links(parent).is_none() || self.links(child).is_none() {
             return;
         }
         debug_assert!(self.links(child).is_some_and(|l| l.parent.is_none()));
-        self.link_child_at_tail(parent, child);
+        match pos {
+            InsertPos::Tail => self.link_child_at_tail(parent, child),
+            InsertPos::Before(reference) => {
+                self.link_before(reference, child);
+                self.forget_last_index(parent);
+            }
+        }
         self.mark_slots_dirty(parent, child);
         self.adjust_connected_styles_on_insert(None, parent, child);
         self.refresh_inserted_inherited_states(parent, child);
@@ -7034,7 +7071,7 @@ impl Document {
         }
         self.mark_control_dirty_for_parent(parent);
         self.maybe_sync_inserted_selectedcontent(parent, child);
-        self.maybe_refresh_base_after_insert(child, true);
+        self.maybe_refresh_base_after_insert(child, matches!(pos, InsertPos::Tail));
     }
 
     /// Insert `child` immediately before `reference` under `reference`'s parent.
@@ -7045,57 +7082,7 @@ impl Document {
         let Some(parent) = self.links(reference).and_then(|links| links.parent) else {
             return false;
         };
-        if !self.can_link_child(parent, child) {
-            return false;
-        }
-        let old_parent = self.links(child).and_then(|links| links.parent);
-        let old_place = self.gap_of_child(child);
-        let old_neighbors = old_parent.map(|old| self.neighbors_before_removal(old, child));
-        let leaves_field = old_parent.is_some_and(|old| self.is_text_of_field(old, child));
-        let removed_boxes = old_parent.is_some() && !leaves_field && self.node_makes_boxes(child);
-        if old_parent.is_some() {
-            self.invalidate_relative_selectors_for_removal(child);
-            self.drop_style_snapshots_in_subtree(child);
-        }
-        self.detach_links(child);
-        self.purge_slot_maps_for_subtree(child);
-        if old_parent.is_some() {
-            self.remove_all_stylesheets_in_subtree(child);
-        }
-        self.link_before(reference, child);
-        self.adjust_connected_styles_on_insert(old_parent, parent, child);
-        self.mark_slots_dirty(parent, child);
-        if let Some(old) = old_parent {
-            self.mark_slots_dirty(old, child);
-        }
-        self.refresh_inserted_inherited_states(parent, child);
-        self.note_form_validity_insert(parent, old_parent, child);
-        let skip_option_refresh = old_parent.is_none()
-            && self.is_html_tag(parent, &local_name!("select"))
-            && self.is_html_tag(child, &local_name!("option"))
-            && !self.node_in_disabled_form_context(parent);
-        if !skip_option_refresh && self.element(child).is_some() {
-            self.refresh_element_state(child);
-        }
-        self.mark_child_inserted(parent, child);
-        if let Some(old) = old_parent {
-            self.mark_child_removed(old, child, old_neighbors.unwrap_or_default());
-        }
-        self.invalidate_relative_selectors_for_insertion(child);
-        self.after_child_list_change(parent, old_parent, child);
-        self.update_control_after_child_insert(parent, child);
-        if let Some(old) = old_parent {
-            self.update_control_after_child_remove(old, child);
-        }
-        self.maybe_refresh_base_after_insert(child, false);
-        if let Some(old) = old_parent.filter(|_| !leaves_field) {
-            self.note_child_change(old, old_place, removed_boxes);
-        }
-        if !self.is_text_of_field(parent, child) {
-            self.note_new_child(parent, child);
-        }
-        self.sync_url_target_after_move(child);
-        true
+        self.insert_node(parent, child, InsertPos::Before(reference))
     }
 
     fn link_before(&mut self, reference: NodeId, child: NodeId) {
@@ -7126,37 +7113,13 @@ impl Document {
     }
 
     pub(crate) fn insert_fresh_before(&mut self, reference: NodeId, child: NodeId) {
-        if self.links(child).is_none() || self.links(reference).is_none() {
+        if reference == child {
             return;
         }
-        debug_assert!(self.links(child).is_some_and(|l| l.parent.is_none()));
-        if reference == child
-            || self
-                .links(reference)
-                .and_then(|links| links.parent)
-                .is_none()
-        {
+        let Some(parent) = self.links(reference).and_then(|links| links.parent) else {
             return;
-        }
-        self.link_before(reference, child);
-        let parent = self.links(reference).and_then(|links| links.parent);
-        if let Some(parent) = parent {
-            self.forget_last_index(parent);
-            self.mark_slots_dirty(parent, child);
-            self.adjust_connected_styles_on_insert(None, parent, child);
-            self.refresh_inserted_inherited_states(parent, child);
-        }
-        if let Some(parent) = parent {
-            self.note_form_validity_insert(parent, None, child);
-        }
-        if self.element(child).is_some() {
-            self.refresh_element_state(child);
-        }
-        if let Some(parent) = parent {
-            self.mark_control_dirty_for_parent(parent);
-            self.maybe_sync_inserted_selectedcontent(parent, child);
-        }
-        self.maybe_refresh_base_after_insert(child, false);
+        };
+        self.insert_fresh_node(parent, child, InsertPos::Before(reference));
     }
 
     /// Detach `node` from its parent without freeing it.
@@ -8185,7 +8148,7 @@ impl Document {
         id
     }
 
-    fn clone_node_shallow(&mut self, node: NodeId) -> Option<NodeId> {
+    fn clone_node_shallow(&mut self, node: NodeId, options: CloneOptions) -> Option<NodeId> {
         let kind = self.links(node)?.kind;
         match kind {
             NodeKind::Text => {
@@ -8196,7 +8159,7 @@ impl Document {
                 let text = self.text(node)?.to_owned();
                 Some(self.create_comment(&text))
             }
-            NodeKind::Element => self.clone_element_shallow(node),
+            NodeKind::Element => self.clone_element_shallow(node, options),
             NodeKind::DocumentType => {
                 let info = self.doctype_info(node)?.clone();
                 Some(self.create_document_type(&info.name, &info.public_id, &info.system_id))
@@ -8210,9 +8173,12 @@ impl Document {
         }
     }
 
-    fn clone_element_shallow(&mut self, node: NodeId) -> Option<NodeId> {
+    fn clone_element_shallow(&mut self, node: NodeId, options: CloneOptions) -> Option<NodeId> {
         let (local, ns, prefix, custom_ns, attrs, inline_style, is_value) = {
             let el = self.element(node)?;
+            if options.skip_embedded && clone_skips_element(el) {
+                return None;
+            }
             let start = el.attr_start as usize;
             let len = el.attr_len() as usize;
             let mut attrs = Vec::with_capacity(len);
@@ -8280,35 +8246,79 @@ impl Document {
 
     /// Clone `node` and its subtree with DOM `cloneNode(true)` semantics.
     pub fn deep_clone_node(&mut self, node: NodeId) -> NodeId {
-        let Some(root_clone) = self.clone_node_shallow(node) else {
-            return node;
-        };
+        self.clone_subtree(node, CloneOptions::DOM).unwrap_or(node)
+    }
+
+    /// Clone `node`'s subtree under the element and shadow-root rules of `options`.
+    pub(crate) fn clone_subtree(&mut self, node: NodeId, options: CloneOptions) -> Option<NodeId> {
+        let root_clone = self.clone_node_shallow(node, options)?;
         let mut stack = vec![(node, root_clone)];
         while let Some((source, target)) = stack.pop() {
-            let template_contents = self.element(source).and_then(|el| {
-                (el.ns.is_html() && &*el.local_name == "template")
-                    .then(|| el.template_contents())
-                    .flatten()
-            });
-            if let Some(src_contents) = template_contents {
-                let dst_contents = self.create_node(NodeKind::Document);
-                self.set_template_contents(target, Some(dst_contents));
-                stack.push((src_contents, dst_contents));
-            }
-            let mut children = Vec::new();
+            self.push_clone_containers(source, target, &mut stack, options);
             let mut child = self.links(source).and_then(|links| links.first_child());
-            while let Some(id) = child {
-                children.push(id);
-                child = self.links(id).and_then(|links| links.next_sibling);
-            }
-            for child_id in children {
-                if let Some(cloned) = self.clone_node_shallow(child_id) {
-                    self.append_fresh_child(target, cloned);
+            while let Some(child_id) = child {
+                child = self.links(child_id).and_then(|links| links.next_sibling);
+                let Some(cloned) = self.clone_node_shallow(child_id, options) else {
+                    continue;
+                };
+                self.append_fresh_child(target, cloned);
+                let has_children = self
+                    .links(child_id)
+                    .is_some_and(|links| links.first_child().is_some());
+                let has_containers = self.element(child_id).is_some_and(|el| {
+                    el.template_contents().is_some()
+                        || (options.clone_shadow_roots && el.shadow_root().is_some())
+                });
+                if has_children || has_containers {
                     stack.push((child_id, cloned));
                 }
             }
         }
-        root_clone
+        Some(root_clone)
+    }
+
+    /// Clone the template contents and the clonable shadow root of `source` onto `target`.
+    fn push_clone_containers(
+        &mut self,
+        source: NodeId,
+        target: NodeId,
+        stack: &mut Vec<(NodeId, NodeId)>,
+        options: CloneOptions,
+    ) {
+        let (template_contents, shadow) = {
+            let Some(el) = self.element(source) else {
+                return;
+            };
+            let template_contents = if el.ns.is_html() && el.local_name == local_name!("template") {
+                el.template_contents()
+            } else {
+                None
+            };
+            (template_contents, el.shadow_root())
+        };
+        if let Some(contents) = template_contents {
+            if self.links(contents).map(|links| links.kind) == Some(NodeKind::Document) {
+                let clone_contents = self.create_node(NodeKind::Document);
+                self.set_template_contents(target, Some(clone_contents));
+                stack.push((contents, clone_contents));
+            }
+        }
+        let Some(shadow) = shadow.filter(|_| options.clone_shadow_roots) else {
+            return;
+        };
+        let Some((mode, shadow_options)) = self
+            .shadow_root_data(shadow)
+            .map(|data| (data.mode, data.options))
+        else {
+            return;
+        };
+        if !shadow_options.clonable {
+            return;
+        }
+        if let Some(clone_shadow) = self.attach_shadow(target, mode) {
+            self.set_shadow_root_options(clone_shadow, shadow_options);
+            stack.push((shadow, clone_shadow));
+        }
     }
 
     /// Parse `html` into `node`, using the document's scripting flag.

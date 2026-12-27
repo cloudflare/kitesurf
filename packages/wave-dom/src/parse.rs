@@ -23,7 +23,7 @@ use url::Url;
 use xml5ever::driver::XmlParseOpts;
 
 use crate::element::{NamespaceId, ShadowRootMode, ShadowRootOptions};
-use crate::{Document, NodeId, NodeKind, Viewport};
+use crate::{CloneOptions, Document, NodeId, NodeKind, Viewport};
 
 const XHTML_NAMESPACE: &[u8] = b"http://www.w3.org/1999/xhtml";
 const DOCTYPE: &[u8] = b"<!DOCTYPE";
@@ -365,133 +365,22 @@ pub fn parse_with_options(
     viewport: Viewport,
     opts: ParseOptions,
 ) -> Document {
-    match opts.mode {
-        ParseMode::Html => {
-            parse_html_with_scripting(input, base_url, viewport, opts.scripting_enabled)
-        }
-        ParseMode::Xml => {
-            parse_xml_with_scripting(input, base_url, viewport, opts.scripting_enabled)
-        }
-        ParseMode::AutoSniff => {
-            if is_xhtml_document(input) {
-                parse_xml_with_scripting(input, base_url, viewport, opts.scripting_enabled)
-            } else {
-                parse_html_with_scripting(input, base_url, viewport, opts.scripting_enabled)
-            }
-        }
-    }
+    let xml = match opts.mode {
+        ParseMode::Html => false,
+        ParseMode::Xml => true,
+        ParseMode::AutoSniff => is_xhtml_document(input),
+    };
+    parse_parts(&[input], base_url, viewport, opts.scripting_enabled, xml)
 }
 
 /// Parse HTML5 input with the default HTML mode.
 pub fn parse_html(html: &str, base_url: Url, viewport: Viewport) -> Document {
-    parse_html_with_scripting(html, base_url, viewport, true)
-}
-
-/// Parse input as HTML5 regardless of its content.
-pub fn parse_html_only(html: &str, base_url: Url, viewport: Viewport) -> Document {
-    parse_html_with_scripting(html, base_url, viewport, true)
-}
-
-fn parse_html_with_scripting(
-    html: &str,
-    base_url: Url,
-    viewport: Viewport,
-    scripting_enabled: bool,
-) -> Document {
-    parse_html_parts_with_scripting(&[html], base_url, viewport, scripting_enabled)
-}
-
-fn parse_html_with_scripting_owned(
-    html: String,
-    base_url: Url,
-    viewport: Viewport,
-    scripting_enabled: bool,
-) -> Document {
-    let mut doc = Document::with_base_url(base_url, viewport);
-    doc.set_scripting(scripting_enabled);
-    reserve_parse_pools(&mut doc, html.len());
-    let sink = WaveTreeSink::new(Box::new(doc));
-    let mut opts = ParseOpts::default();
-    opts.tokenizer.discard_bom = false;
-    opts.tree_builder.scripting_enabled = scripting_enabled;
-    let mut doc = *feed_owned_html(parse_html_document(sink, opts), html);
-    doc.settle_style_elements();
-    doc.sync_url_target();
-    doc
-}
-
-#[cfg_attr(hotpath_wasm, hotpath::measure)]
-fn parse_html_parts_with_scripting(
-    parts: &[&str],
-    base_url: Url,
-    viewport: Viewport,
-    scripting_enabled: bool,
-) -> Document {
-    let mut doc = Document::with_base_url(base_url, viewport);
-    doc.set_scripting(scripting_enabled);
-    let total_bytes: usize = parts.iter().map(|part| part.len()).sum();
-    reserve_parse_pools(&mut doc, total_bytes);
-    let sink = WaveTreeSink::new(Box::new(doc));
-    let mut opts = ParseOpts::default();
-    opts.tokenizer.discard_bom = false;
-    opts.tree_builder.scripting_enabled = scripting_enabled;
-    let mut doc = *feed_str_parts(parse_html_document(sink, opts), parts);
-    doc.settle_style_elements();
-    doc.sync_url_target();
-    doc
+    parse_parts(&[html], base_url, viewport, true, false)
 }
 
 /// Parse input as XML/XHTML regardless of its content.
 pub fn parse_xml(xml: &str, base_url: Url, viewport: Viewport) -> Document {
-    parse_xml_with_scripting(xml, base_url, viewport, true)
-}
-
-fn parse_xml_with_scripting(
-    xml: &str,
-    base_url: Url,
-    viewport: Viewport,
-    scripting_enabled: bool,
-) -> Document {
-    parse_xml_parts_with_scripting(&[xml], base_url, viewport, scripting_enabled)
-}
-
-fn parse_xml_with_scripting_owned(
-    xml: String,
-    base_url: Url,
-    viewport: Viewport,
-    scripting_enabled: bool,
-) -> Document {
-    let mut doc = Document::with_base_url(base_url, viewport);
-    doc.set_xml(true);
-    doc.set_scripting(scripting_enabled);
-    reserve_parse_pools(&mut doc, xml.len());
-    let sink = WaveTreeSink::new(Box::new(doc));
-    let mut opts = XmlParseOpts::default();
-    opts.tokenizer.discard_bom = false;
-    let mut doc = *feed_owned_html(xml5ever::driver::parse_document(sink, opts), xml);
-    doc.settle_style_elements();
-    doc.sync_url_target();
-    doc
-}
-
-fn parse_xml_parts_with_scripting(
-    parts: &[&str],
-    base_url: Url,
-    viewport: Viewport,
-    scripting_enabled: bool,
-) -> Document {
-    let mut doc = Document::with_base_url(base_url, viewport);
-    doc.set_xml(true);
-    doc.set_scripting(scripting_enabled);
-    let total_bytes: usize = parts.iter().map(|part| part.len()).sum();
-    reserve_parse_pools(&mut doc, total_bytes);
-    let sink = WaveTreeSink::new(Box::new(doc));
-    let mut opts = XmlParseOpts::default();
-    opts.tokenizer.discard_bom = false;
-    let mut doc = *feed_str_parts(xml5ever::driver::parse_document(sink, opts), parts);
-    doc.settle_style_elements();
-    doc.sync_url_target();
-    doc
+    parse_parts(&[xml], base_url, viewport, true, true)
 }
 
 /// Parse one or more HTML/XHTML UTF-8 slices without concatenating them.
@@ -501,11 +390,8 @@ pub fn parse_html_parts_deferred(
     viewport: Viewport,
     scripting: bool,
 ) -> Document {
-    if is_xhtml_document_parts(parts) {
-        parse_xml_parts_with_scripting(parts, base_url, viewport, scripting)
-    } else {
-        parse_html_parts_with_scripting(parts, base_url, viewport, scripting)
-    }
+    let xml = is_xhtml_document_parts(parts);
+    parse_parts(parts, base_url, viewport, scripting, xml)
 }
 
 pub fn parse_html_owned_deferred(
@@ -514,11 +400,99 @@ pub fn parse_html_owned_deferred(
     viewport: Viewport,
     scripting: bool,
 ) -> Document {
-    if is_xhtml_document(&html) {
-        parse_xml_with_scripting_owned(html, base_url, viewport, scripting)
-    } else {
-        parse_html_with_scripting_owned(html, base_url, viewport, scripting)
+    let xml = is_xhtml_document(&html);
+    parse_owned(html, base_url, viewport, scripting, xml)
+}
+
+/// The empty document a parse fills, with its scripting flag and pool reservation.
+fn parse_document_base(
+    base_url: Url,
+    viewport: Viewport,
+    scripting_enabled: bool,
+    xml: bool,
+    input_bytes: usize,
+) -> Document {
+    let mut doc = Document::with_base_url(base_url, viewport);
+    if xml {
+        doc.set_xml(true);
     }
+    doc.set_scripting(scripting_enabled);
+    reserve_parse_pools(&mut doc, input_bytes);
+    doc
+}
+
+/// Settle the style elements and the URL target of a freshly parsed document.
+fn finish_parsed(parsed: Box<Document>) -> Document {
+    let mut doc = *parsed;
+    doc.settle_style_elements();
+    doc.sync_url_target();
+    doc
+}
+
+/// The HTML parser options every parse uses: keep the BOM, and the scripting flag.
+fn html_parse_opts(scripting_enabled: bool) -> ParseOpts {
+    let mut opts = ParseOpts::default();
+    opts.tokenizer.discard_bom = false;
+    opts.tree_builder.scripting_enabled = scripting_enabled;
+    opts
+}
+
+/// The XML parser options every parse uses: keep the BOM.
+fn xml_parse_opts() -> XmlParseOpts {
+    let mut opts = XmlParseOpts::default();
+    opts.tokenizer.discard_bom = false;
+    opts
+}
+
+/// Parse `parts` as HTML or XML, without concatenating them.
+#[cfg_attr(hotpath_wasm, hotpath::measure)]
+fn parse_parts(
+    parts: &[&str],
+    base_url: Url,
+    viewport: Viewport,
+    scripting_enabled: bool,
+    xml: bool,
+) -> Document {
+    let total_bytes: usize = parts.iter().map(|part| part.len()).sum();
+    let doc = parse_document_base(base_url, viewport, scripting_enabled, xml, total_bytes);
+    let sink = WaveTreeSink::new(Box::new(doc));
+    let parsed = if xml {
+        feed_str_parts(
+            xml5ever::driver::parse_document(sink, xml_parse_opts()),
+            parts,
+        )
+    } else {
+        feed_str_parts(
+            parse_html_document(sink, html_parse_opts(scripting_enabled)),
+            parts,
+        )
+    };
+    finish_parsed(parsed)
+}
+
+/// Parse an owned HTML or XML source, releasing it before the styles settle.
+fn parse_owned(
+    source: String,
+    base_url: Url,
+    viewport: Viewport,
+    scripting_enabled: bool,
+    xml: bool,
+) -> Document {
+    let input_bytes = source.len();
+    let doc = parse_document_base(base_url, viewport, scripting_enabled, xml, input_bytes);
+    let sink = WaveTreeSink::new(Box::new(doc));
+    let parsed = if xml {
+        feed_owned_html(
+            xml5ever::driver::parse_document(sink, xml_parse_opts()),
+            source,
+        )
+    } else {
+        feed_owned_html(
+            parse_html_document(sink, html_parse_opts(scripting_enabled)),
+            source,
+        )
+    };
+    finish_parsed(parsed)
 }
 
 /// A document parse fed in UTF-8 pieces, so the whole source never has to be in memory at once.
@@ -553,10 +527,10 @@ impl StreamParser {
         }
     }
 
-    fn finish(self) -> Document {
+    fn finish(self) -> Box<Document> {
         match self {
-            StreamParser::Html(parser) => *parser.finish(),
-            StreamParser::Xml(parser) => *parser.finish(),
+            StreamParser::Html(parser) => parser.finish(),
+            StreamParser::Xml(parser) => parser.finish(),
         }
     }
 }
@@ -624,17 +598,17 @@ impl ParseStream {
                 )
             }
         };
-        let mut doc = parser.finish();
-        doc.settle_style_elements();
-        doc.sync_url_target();
-        doc
+        finish_parsed(parser.finish())
     }
 
     fn new_document(&self, is_xml: bool) -> Document {
-        let mut doc = Document::with_base_url(self.base_url.clone(), self.viewport);
-        doc.set_xml(is_xml);
-        doc.set_scripting(self.scripting);
-        doc
+        parse_document_base(
+            self.base_url.clone(),
+            self.viewport,
+            self.scripting,
+            is_xml,
+            0,
+        )
     }
 
     /// Drop a leading U+FEFF from the first text, as `feed_parts` does for a whole source.
@@ -692,16 +666,11 @@ fn open_parser(is_xml: bool, doc: Document, scripting: bool, prefix: &str) -> St
     let sink = WaveTreeSink::new(Box::new(doc));
     let mut stripped_bom = true;
     if is_xml {
-        let mut opts = XmlParseOpts::default();
-        opts.tokenizer.discard_bom = false;
-        let mut parser = xml5ever::driver::parse_document(sink, opts);
+        let mut parser = xml5ever::driver::parse_document(sink, xml_parse_opts());
         feed_parts(&mut parser, &[prefix], &mut stripped_bom);
         StreamParser::Xml(Box::new(parser))
     } else {
-        let mut opts = ParseOpts::default();
-        opts.tokenizer.discard_bom = false;
-        opts.tree_builder.scripting_enabled = scripting;
-        let mut parser = parse_html_document(sink, opts);
+        let mut parser = parse_html_document(sink, html_parse_opts(scripting));
         feed_parts(&mut parser, &[prefix], &mut stripped_bom);
         StreamParser::Html(Box::new(parser))
     }
@@ -743,29 +712,13 @@ pub fn parse_fragment(
     let fragment = doc.create_node(NodeKind::Document);
     let temp_root = doc.create_node(NodeKind::Document);
     let context_id = doc.create_element(context_local.clone(), context_ns, None);
-    let context_handle = WaveHandle {
+    let context = WaveHandle {
         id: context_id,
         ns: context_ns.to_markup5ever(),
         local: context_local,
     };
-    {
-        let (sink, restore) = WaveTreeSink::with_root(doc, temp_root);
-        let mut opts = ParseOpts::default();
-        opts.tokenizer.discard_bom = false;
-        opts.tree_builder.scripting_enabled = scripting_enabled;
-        let parsed = feed_str(
-            parse_html_fragment_for_element(sink, opts, context_handle, scripting_enabled, None),
-            html,
-        );
-        restore.finish(parsed);
-    }
-    let root_html = doc.links(temp_root).and_then(|links| links.first_child());
-    if let Some(root_html) = root_html {
-        while let Some(child) = doc.links(root_html).and_then(|links| links.first_child()) {
-            doc.append_child(fragment, child);
-        }
-        doc.remove_node(root_html);
-    }
+    parse_fragment_in_root(doc, temp_root, context, html, scripting_enabled);
+    take_fragment_root(doc, temp_root, fragment);
     doc.remove_node(temp_root);
     doc.remove_node(context_id);
     doc.flush_dirty_controls();
@@ -785,33 +738,50 @@ pub fn parse_fragment_into(
     while let Some(child) = doc.links(root).and_then(|links| links.first_child()) {
         doc.remove_node(child);
     }
-    let context_handle = WaveHandle {
+    let context = WaveHandle {
         id: root,
         ns: context_ns.to_markup5ever(),
         local: context_local,
     };
-    {
-        let (sink, restore) = WaveTreeSink::with_root(doc, root);
-        let mut opts = ParseOpts::default();
-        opts.tokenizer.discard_bom = false;
-        opts.tree_builder.scripting_enabled = scripting_enabled;
-        let parsed = feed_str(
-            parse_html_fragment_for_element(sink, opts, context_handle, scripting_enabled, None),
-            html,
-        );
-        restore.finish(parsed);
-    }
-    let root_html = doc.links(root).and_then(|links| links.first_child());
-    if let Some(root_html) = root_html {
-        while let Some(child) = doc.links(root_html).and_then(|links| links.first_child()) {
-            doc.append_child(target, child);
-        }
-        doc.remove_node(root_html);
-    }
+    parse_fragment_in_root(doc, root, context, html, scripting_enabled);
+    take_fragment_root(doc, root, target);
     while let Some(child) = doc.links(root).and_then(|links| links.first_child()) {
         doc.remove_node(child);
     }
     doc.flush_dirty_controls();
+}
+
+/// Parse `html` under `root` with `context` as the fragment context element.
+fn parse_fragment_in_root(
+    doc: &mut Document,
+    root: NodeId,
+    context: WaveHandle,
+    html: &str,
+    scripting_enabled: bool,
+) {
+    let (sink, restore) = WaveTreeSink::with_root(doc, root);
+    let parsed = feed_str(
+        parse_html_fragment_for_element(
+            sink,
+            html_parse_opts(scripting_enabled),
+            context,
+            scripting_enabled,
+            None,
+        ),
+        html,
+    );
+    restore.finish(parsed);
+}
+
+/// Move the children of the fragment's root element into `target` and drop it.
+fn take_fragment_root(doc: &mut Document, root: NodeId, target: NodeId) {
+    let Some(root_html) = doc.links(root).and_then(|links| links.first_child()) else {
+        return;
+    };
+    while let Some(child) = doc.links(root_html).and_then(|links| links.first_child()) {
+        doc.append_child(target, child);
+    }
+    doc.remove_node(root_html);
 }
 
 fn feed_str<S: TendrilSink<html5ever::tendril::fmt::UTF8>>(sink: S, input: &str) -> S::Output {
@@ -1990,7 +1960,7 @@ pub(crate) fn sync_selectedcontent(doc: &mut Document, select: NodeId, selected:
                 child = doc.links(id).and_then(|links| links.next_sibling);
             }
             for child in children {
-                if let Some(cloned) = clone_node(doc, child) {
+                if let Some(cloned) = doc.clone_subtree(child, CloneOptions::SELECTED_CONTENT) {
                     doc.append_fresh_child(content, cloned);
                 }
             }
@@ -2001,145 +1971,11 @@ pub(crate) fn sync_selectedcontent(doc: &mut Document, select: NodeId, selected:
     }
 }
 
-fn clone_skips_element(el: &crate::element::ElementData) -> bool {
-    el.ns.is_html()
-        && matches!(
-            &*el.local_name,
-            "script" | "frame" | "iframe" | "embed" | "object"
-        )
-}
-
-fn clone_node(doc: &mut Document, root: NodeId) -> Option<NodeId> {
-    let root_clone = clone_shallow(doc, root)?;
-    let mut stack = vec![(root, root_clone)];
-    while let Some((source, target)) = stack.pop() {
-        push_clone_containers(doc, source, target, &mut stack);
-        let mut child = doc.links(source).and_then(|links| links.first_child());
-        while let Some(child_id) = child {
-            child = doc.links(child_id).and_then(|links| links.next_sibling);
-            let Some(cloned) = clone_shallow(doc, child_id) else {
-                continue;
-            };
-            doc.append_fresh_child(target, cloned);
-            let has_children = doc
-                .links(child_id)
-                .is_some_and(|links| links.first_child().is_some());
-            let has_containers = doc
-                .element(child_id)
-                .is_some_and(|el| el.template_contents().is_some() || el.shadow_root().is_some());
-            if has_children || has_containers {
-                stack.push((child_id, cloned));
-            }
-        }
-    }
-    Some(root_clone)
-}
-
-fn clone_shallow(doc: &mut Document, node: NodeId) -> Option<NodeId> {
-    let kind = doc.links(node)?.kind;
-    match kind {
-        NodeKind::Text => {
-            let text = doc.text(node)?.to_owned();
-            Some(doc.create_text(&text))
-        }
-        NodeKind::Comment => {
-            let text = doc.text(node)?.to_owned();
-            Some(doc.create_comment(&text))
-        }
-        NodeKind::Element => clone_element_shallow(doc, node),
-        _ => None,
-    }
-}
-
-fn clone_element_shallow(doc: &mut Document, node: NodeId) -> Option<NodeId> {
-    let (local, ns, prefix, custom_ns, attrs) = {
-        let el = doc.element(node)?;
-        if clone_skips_element(el) {
-            return None;
-        }
-        let local = el.local_name.clone();
-        let ns = el.ns;
-        let prefix = el.prefix().cloned();
-        let custom_ns = el.custom_namespace().cloned();
-        let start = el.attr_start as usize;
-        let len = el.attr_len() as usize;
-        let mut attrs = Vec::with_capacity(len);
-        for rel in 0..len {
-            let slot = (start + rel) as u32;
-            let entry = &doc.attr_pool.attrs[start + rel];
-            attrs.push((
-                entry.local.clone(),
-                entry.ns,
-                doc.attr_pool.prefix(slot).cloned(),
-                doc.attr_pool.custom_attr_ns(slot).cloned(),
-                doc.strings.get(entry.value).to_owned(),
-            ));
-        }
-        (local, ns, prefix, custom_ns, attrs)
-    };
-    let clone = doc.create_element(local, ns, prefix);
-    if ns == NamespaceId::Custom {
-        if let Some(custom_ns) = custom_ns {
-            doc.set_element_custom_namespace(clone, custom_ns);
-        }
-    }
-    for (local, attr_ns, prefix, custom_ns, value) in attrs {
-        if attr_ns == NamespaceId::Custom {
-            doc.set_attr_with_custom_ns(clone, local, attr_ns, prefix, custom_ns.as_ref(), &value);
-        } else {
-            doc.set_attr(clone, local, attr_ns, prefix, &value);
-        }
-    }
-    Some(clone)
-}
-
-fn push_clone_containers(
-    doc: &mut Document,
-    source: NodeId,
-    target: NodeId,
-    stack: &mut Vec<(NodeId, NodeId)>,
-) {
-    let (template_contents, shadow) = {
-        let Some(el) = doc.element(source) else {
-            return;
-        };
-        let template_contents = if el.ns.is_html() && el.local_name == local_name!("template") {
-            el.template_contents()
-        } else {
-            None
-        };
-        (template_contents, el.shadow_root())
-    };
-    if let Some(contents) = template_contents {
-        if doc.links(contents).map(|links| links.kind) == Some(NodeKind::Document) {
-            let clone_contents = doc.create_node(NodeKind::Document);
-            doc.set_template_contents(target, Some(clone_contents));
-            stack.push((contents, clone_contents));
-        }
-    }
-    let Some(shadow) = shadow else {
-        return;
-    };
-    let Some((mode, options)) = doc
-        .shadow_root_data(shadow)
-        .map(|data| (data.mode, data.options))
-    else {
-        return;
-    };
-    if !options.clonable {
-        return;
-    }
-    if let Some(clone_shadow) = doc.attach_shadow(target, mode) {
-        doc.set_shadow_root_options(clone_shadow, options);
-        stack.push((shadow, clone_shadow));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::{
-        parse_html, parse_html_only, parse_with_options, parse_xml, sniff_xhtml, ParseMode,
-        ParseOptions, WaveTreeSink,
+        parse_html, parse_with_options, parse_xml, sniff_xhtml, ParseMode, ParseOptions,
+        WaveTreeSink,
     };
     use crate::element::{NamespaceId, ShadowRootOptions};
     use crate::{Document, NodeId, NodeKind, Viewport};
@@ -2156,7 +1992,7 @@ mod tests {
     }
 
     fn parse(html: &str) -> Document {
-        parse_html_only(html, base_url(), Viewport::default())
+        parse_html(html, base_url(), Viewport::default())
     }
 
     fn find_element(doc: &Document, name: &str) -> Option<NodeId> {

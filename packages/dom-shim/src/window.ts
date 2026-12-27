@@ -839,9 +839,8 @@ function buildWindow(document: DocumentImpl) {
       const pseudoNorm = (() => {
         if (pseudoArg == null || pseudoArg === "") return "";
         const p = String(pseudoArg).trim().replace(/^:+/, "").toLowerCase();
-        return ["before", "after", "marker", "selection", "first-letter"].includes(p)
-          ? "::" + p
-          : "";
+        const known = ["before", "after", "marker", "selection", "first-letter", "first-line"];
+        return known.includes(p) ? "::" + p : "";
       })();
       const hasNodeId = nodeId >= 0 && !!getComputedStyleForAuthId;
       let cachedSeq = -1;

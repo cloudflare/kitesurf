@@ -25,6 +25,8 @@ pub struct PdfSceneStream {
     pages: Vec<PlannedPage>,
     next: usize,
     entry_print: bool,
+    /// The inline keep extent the document had before the stream set print media.
+    entry_keep: Option<(f32, f32)>,
     /// Pages were planned a band at a time, so each page drops rows far from the next.
     banded: bool,
     scene: std::panic::AssertUnwindSafe<RecordingScene>,
@@ -42,10 +44,12 @@ impl PdfSceneStream {
     #[wasm_bindgen(js_name = "nextPage")]
     pub fn next_page(&mut self, dom: &DomHandle) -> Result<Vec<u8>, JsError> {
         let Some(planned) = self.pages.get(self.next) else {
-            dom.release_inline_keep_extent();
-            dom.restore_print_media(self.entry_print);
+            let _restore = ScopedPrintMode::resume(dom, self.entry_print, self.entry_keep);
             return Ok(Vec::new());
         };
+        // Armed while the page records: a `?` or a panic must still restore the
+        // media type and keep extent the stream entered with.
+        let mut mode = ScopedPrintMode::resume(dom, self.entry_print, self.entry_keep);
         let page = record_stream_page(
             dom,
             planned,
@@ -61,8 +65,9 @@ impl PdfSceneStream {
             }
         }
         if self.next >= self.pages.len() {
-            dom.release_inline_keep_extent();
-            dom.restore_print_media(self.entry_print);
+            drop(mode);
+        } else {
+            mode.disarm();
         }
         Ok(page)
     }
@@ -274,6 +279,92 @@ fn apply_print_keep(doc: &mut WaveDoc, keep_all: bool, max_height: f32) {
     }
 }
 
+/// Print media and the inline keep state held for one print pass, restored when
+/// dropped so `?` returns and panic unwinds cannot leak them.
+struct ScopedPrintMode<'a> {
+    dom: &'a DomHandle,
+    entry_print: bool,
+    entry_keep: Option<(f32, f32)>,
+    armed: bool,
+}
+
+impl<'a> ScopedPrintMode<'a> {
+    /// Captures the entry state and switches to print media. `None` while the
+    /// document is already borrowed.
+    fn enter(dom: &'a DomHandle) -> Option<Self> {
+        let mut doc = dom.doc.try_borrow_mut().ok()?;
+        let entry_print = doc.dom.is_print_media();
+        let entry_keep = doc.layout.inline_keep_extent();
+        let media_layout = switch_media_type(&mut doc, true);
+        drop(doc);
+        if media_layout {
+            dom.layout_dirty.set(true);
+        }
+        Some(Self {
+            dom,
+            entry_print,
+            entry_keep,
+            armed: true,
+        })
+    }
+
+    /// Restores a stream's entry state on exit instead of capturing it.
+    fn resume(dom: &'a DomHandle, entry_print: bool, entry_keep: Option<(f32, f32)>) -> Self {
+        Self {
+            dom,
+            entry_print,
+            entry_keep,
+            armed: true,
+        }
+    }
+
+    /// Keeps inline layouts shaped down to the last printed row. Returns false
+    /// when the document is already borrowed.
+    fn hold_inline_keep(&self, content_h: u32) -> bool {
+        let Ok(mut doc) = self.dom.doc.try_borrow_mut() else {
+            return false;
+        };
+        let max_height = max_printed_height(content_h) as f32;
+        // Auto content must be kept laid out across the printed range before the pass.
+        // Other pages evict the far rows after the pass and shape them again per page.
+        let keep_all = keep_all_inline(&doc);
+        apply_print_keep(&mut doc, keep_all, max_height);
+        true
+    }
+
+    /// Drops the keep extent and page width and re-enables inline eviction.
+    fn release_keep(&self) {
+        let Ok(mut doc) = self.dom.doc.try_borrow_mut() else {
+            return;
+        };
+        let mut auto_changed = doc.layout.set_inline_keep_extent(self.entry_keep);
+        auto_changed |= doc.layout.set_inline_eviction_enabled(true);
+        auto_changed |= doc.layout.set_page_width(None);
+        if auto_changed {
+            doc.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
+        }
+        drop(doc);
+        if auto_changed {
+            self.dom.layout_dirty.set(true);
+        }
+    }
+
+    /// Leaves the document in print mode; the caller owns the restore.
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for ScopedPrintMode<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.release_keep();
+        self.dom.restore_print_media(self.entry_print);
+    }
+}
+
 #[wasm_bindgen]
 impl DomHandle {
     /// `later_pages` has the boxes of the even and of the odd pages after the first one, if they
@@ -309,10 +400,9 @@ impl DomHandle {
         // Set before the layout pass it protects: the settle below ends with an eviction scan.
         // Auto content and page widths that differ keep every row shaped and plan at once;
         // other documents stream one shaped page band at a time.
-        let (entry_print, media_layout, viewport_changed, banded) = {
+        let mut mode = ScopedPrintMode::enter(self)?;
+        let (viewport_changed, banded) = {
             let mut doc = self.doc.try_borrow_mut().ok()?;
-            let entry_print = doc.dom.is_print_media();
-            let media_layout = switch_media_type(&mut doc, true);
             let keep_all = keep_all_inline(&doc);
             let multi_width = sizes
                 .later
@@ -331,14 +421,9 @@ impl DomHandle {
                     emulated_color_scheme(),
                 );
             }
-            (
-                entry_print,
-                media_layout,
-                viewport_changed,
-                !keep_all && !multi_width,
-            )
+            (viewport_changed, !keep_all && !multi_width)
         };
-        if media_layout || viewport_changed {
+        if viewport_changed {
             self.layout_dirty.set(true);
         }
         self.resolve_until_images_settle();
@@ -356,10 +441,13 @@ impl DomHandle {
             plan_pages(&mut doc, &sizes)
         };
         drop(doc);
+        let (entry_print, entry_keep) = (mode.entry_print, mode.entry_keep);
+        mode.disarm();
         Some(PdfSceneStream {
             pages,
             next: 0,
             entry_print,
+            entry_keep,
             banded,
             scene: std::panic::AssertUnwindSafe(RecordingScene::for_pdf()),
             cache: wave_paint::stacking::PlanStyleCache::default(),
@@ -392,17 +480,16 @@ impl DomHandle {
 
         // Set before the layout passes it protects: both the resolve below and the
         // print-viewport layout end with an eviction scan.
-        let Some(entry_print) = self.set_print_media(true) else {
+        let Some(mode) = ScopedPrintMode::enter(self) else {
             return Vec::new();
         };
-        if !self.hold_inline_keep_extent(content_h) {
-            self.restore_print_media(entry_print);
+        if !mode.hold_inline_keep(content_h) {
             return Vec::new();
         }
         let scenes = self.record_pdf_scenes_at(content_w, content_h);
-        self.release_inline_keep_extent();
+        mode.release_keep();
         let released = self.release_print_only_layouts();
-        self.restore_print_media(entry_print);
+        drop(mode);
 
         match scenes {
             Some(env)
@@ -474,36 +561,6 @@ impl DomHandle {
         drop(doc);
         self.layout_dirty.set(true);
         true
-    }
-
-    /// Keeps inline layouts shaped down to the last printed row, so this print's
-    /// layout passes do not evict the text they just shaped. Returns false when
-    /// the document is already borrowed.
-    fn hold_inline_keep_extent(&self, content_h: u32) -> bool {
-        let Ok(mut doc) = self.doc.try_borrow_mut() else {
-            return false;
-        };
-        let max_height = max_printed_height(content_h) as f32;
-        // Auto content must be kept laid out across the printed range before the pass.
-        // Other pages evict the far rows after the pass and shape them again per page.
-        let keep_all = keep_all_inline(&doc);
-        apply_print_keep(&mut doc, keep_all, max_height);
-        true
-    }
-
-    fn release_inline_keep_extent(&self) {
-        if let Ok(mut doc) = self.doc.try_borrow_mut() {
-            let mut auto_changed = doc.layout.set_inline_keep_extent(None);
-            auto_changed |= doc.layout.set_inline_eviction_enabled(true);
-            auto_changed |= doc.layout.set_page_width(None);
-            if auto_changed {
-                doc.mark_damage(Damage::CONSTRUCT_BOX | Damage::LAYOUT | Damage::PAINT);
-            }
-            drop(doc);
-            if auto_changed {
-                self.layout_dirty.set(true);
-            }
-        }
     }
 
     fn set_print_media(&self, print: bool) -> Option<bool> {
