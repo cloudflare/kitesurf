@@ -116,6 +116,9 @@ enum Transitions {
         flags: PropertyFlags,
         next: ShapeId,
     },
+    // Boxing the Vec keeps `Transitions` to one pointer so `ShapeCold` stays within 40 bytes.
+    // Most shapes have zero or one transition, so an inline Vec header would bloat every entry.
+    #[allow(clippy::box_collection)]
     Small(Box<Vec<(Atom, u8, ShapeId)>>),
     Table(Box<HashMap<(Atom, u8), ShapeId, FxBuildHasher>>),
 }
@@ -376,9 +379,7 @@ impl ShapeTable {
                     flags: old_flags,
                     next: old_next,
                 } => {
-                    let mut entries = Vec::with_capacity(2);
-                    entries.push((*old_atom, old_flags.0, *old_next));
-                    entries.push((atom, flags.0, next));
+                    let entries = vec![(*old_atom, old_flags.0, *old_next), (atom, flags.0, next)];
                     extra += core::mem::size_of::<Vec<(Atom, u8, ShapeId)>>()
                         + entries.capacity() * small_entry;
                     cold.transitions = Transitions::Small(Box::new(entries));

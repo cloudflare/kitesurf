@@ -523,7 +523,7 @@ fn scan<const REV: bool, const N: usize, T>(
     let (chunks, tail) = slice.as_chunks::<N>();
     let base = chunks.len() * N;
     if REV {
-        if let Some(offset) = tail.iter().rposition(|value| matches(value)) {
+        if let Some(offset) = tail.iter().rposition(&matches) {
             return Some(base + offset);
         }
         for (index, chunk) in chunks.iter().enumerate().rev() {
@@ -540,9 +540,7 @@ fn scan<const REV: bool, const N: usize, T>(
             return Some(index * N + mask.trailing_zeros() as usize);
         }
     }
-    tail.iter()
-        .position(|value| matches(value))
-        .map(|offset| base + offset)
+    tail.iter().position(matches).map(|offset| base + offset)
 }
 
 /// Bitmask of the lanes a scalar predicate matches, mirroring the SIMD mask helpers.
