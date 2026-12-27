@@ -12,7 +12,7 @@ use crate::bigint::BigInt;
 use crate::atom::Atom;
 use crate::builtins::bigint_ops;
 use crate::builtins::convert::to_primitive;
-use crate::builtins::meta::{install_builtin_ctor, install_prop_table};
+use crate::builtins::meta::{install_builtin_ctor, install_magic_getters, install_prop_table};
 use crate::builtins::symbol::SYMBOL_SPECIES;
 use crate::builtins::typed_array_ops::{self as ops, TypedArrayKind as Kind, TypedElement};
 pub(super) use crate::builtins::typed_array_ops::{range_error as re, type_error as te};
@@ -755,7 +755,7 @@ pub(super) fn read_values(
     Ok(values)
 }
 
-use super::buffer::{dv_buffer, dv_byte_length, dv_byte_offset, dv_ctor, register_dv_methods};
+use super::buffer::{dv_buffer, dv_ctor, dv_field, register_dv_methods};
 
 /// Installs the DataView prototype, methods, and constructor.
 #[inline(never)]
@@ -767,17 +767,8 @@ pub(super) fn install_data_view(
 ) -> ObjectId {
     let proto = dict_proto(vm, object_proto);
     let proto_value = Value::from_object(proto);
-    install_prop_table(
-        vm,
-        host,
-        proto_value,
-        &[],
-        &[
-            ("buffer", dv_buffer),
-            ("byteLength", dv_byte_length),
-            ("byteOffset", dv_byte_offset),
-        ],
-    );
+    install_prop_table(vm, host, proto_value, &[], &[("buffer", dv_buffer)]);
+    install_magic_getters(vm, proto, dv_field, &[("byteLength", 0), ("byteOffset", 1)]);
     register_dv_methods(vm, host, proto_value);
     let _ = install_builtin_ctor(vm, host, "DataView", dv_ctor, proto, Some(TAG_DV), false);
     base64_hex::install(vm, host);
@@ -904,9 +895,7 @@ pub(super) fn ta_slice(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Valu
                 && src_end <= bytes.len()
                 && dst_start + byte_len <= bytes.len()
             {
-                for index in 0..byte_len {
-                    bytes[dst_start + index] = bytes[src_start + index];
-                }
+                bytes.copy_within(src_start..src_end, dst_start);
                 return Ok(result);
             }
         } else {
@@ -920,10 +909,9 @@ pub(super) fn ta_slice(vm: &mut Vm, host: HostRef<'_>, this: Value, args: &[Valu
         vm.root_temp(result);
         for offset in 0..count {
             let source_index = start + offset;
-            if !super::has_iter_index(vm, this, source_index)? {
+            let Some(value) = super::get_iter_element(vm, host, this, source_index)? else {
                 continue;
-            }
-            let value = super::get_iter_value(vm, host, this, source_index)?;
+            };
             vm.root_temp(value);
             super::set_result_element(vm, host, result, offset, value)?;
         }
