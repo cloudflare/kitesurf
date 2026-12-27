@@ -473,6 +473,9 @@ pub(super) fn extended_shortcut(
             shortcut == Shortcut::PROMISE_RESOLVING_REJECT,
         );
     }
+    if shortcut == Shortcut::JSON_STRINGIFY {
+        return crate::builtins::json::json_stringify_shortcut(vm, argc, first, second);
+    }
     if shortcut == Shortcut::BIND {
         return crate::builtins::function::bind_plain_closure(
             vm, window, argc, this, first, second,

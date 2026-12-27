@@ -857,6 +857,21 @@ pub(crate) fn json_parse_shortcut(vm: &mut Vm, id: crate::value::StringId) -> Va
     }
 }
 
+/// Fast path for 1- and 2-argument `JSON.stringify` native shortcuts.
+/// Returns `Value::EMPTY` on fallback or error so `stringify_native` handles throws.
+#[inline(never)]
+pub(crate) fn json_stringify_shortcut(vm: &mut Vm, argc: u8, first: Value, second: Value) -> u64 {
+    let plain_call = argc == 1 || (argc == 2 && !second.is_object());
+    if !plain_call {
+        return Value::EMPTY.to_bits();
+    }
+    match super::json_codec::json_stringify_direct(vm, first, "") {
+        Ok(super::json_codec::DirectResult::Value(id)) => Value::from_string(id).to_bits(),
+        Ok(super::json_codec::DirectResult::Omitted) => Value::UNDEFINED.to_bits(),
+        Ok(super::json_codec::DirectResult::Fallback) | Err(_) => Value::EMPTY.to_bits(),
+    }
+}
+
 /// Installs the `JSON` namespace and its methods into the realm.
 #[optimize(size)]
 #[inline(never)]
