@@ -550,6 +550,7 @@ fn consume_file_path_segment(url: &mut FileUrlState, seg: &str, is_sep: bool) {
 
 pub(super) fn parse_file_url_parts(pre: &str, base: &Url) -> Option<AnchorParts> {
     let chars: Vec<char> = pre.chars().collect();
+    let doc_enc = crate::web_apis::encoding::current_document_encoding().output_encoding();
     let base_file = if base.scheme() == "file" {
         Some(FileBase::from_url(base))
     } else {
@@ -654,7 +655,7 @@ pub(super) fn parse_file_url_parts(pre: &str, base: &Url) -> Option<AnchorParts>
             }
             FileState::Query => {
                 if ch.is_none() || ch == Some('#') {
-                    url.query = Some(percent_encode_url(&buffer, UrlEncodeSet::SpecialQuery));
+                    url.query = Some(encode_query_text(&buffer, doc_enc));
                     buffer.clear();
                     if ch == Some('#') {
                         url.fragment = Some(String::new());
@@ -680,6 +681,32 @@ pub(super) fn parse_file_url_parts(pre: &str, base: &Url) -> Option<AnchorParts>
     }
 }
 
+fn encode_query_text(text: &str, doc_enc: &'static encoding_rs::Encoding) -> String {
+    if doc_enc == encoding_rs::UTF_8 {
+        percent_encode_url(text, UrlEncodeSet::SpecialQuery)
+    } else {
+        crate::web_apis::encoding::encode_with_encoding_and_percent(text, doc_enc, false)
+    }
+}
+
+/// Re-encodes a raw URL query with the document encoding when it is not UTF-8.
+fn apply_document_query_encoding(url: &mut Url, pre: &str) {
+    if !matches!(url.scheme(), "http" | "https" | "ftp" | "file") {
+        return;
+    }
+    let before_fragment = pre.split('#').next().unwrap_or(pre);
+    let Some(qpos) = before_fragment.find('?') else {
+        return;
+    };
+    let doc_enc = crate::web_apis::encoding::current_document_encoding().output_encoding();
+    if doc_enc == encoding_rs::UTF_8 {
+        return;
+    }
+    let raw_query = &before_fragment[qpos + 1..];
+    let encoded = encode_query_text(raw_query, doc_enc);
+    url.set_query(Some(&encoded));
+}
+
 pub(super) fn parse_anchor_href(raw: &str) -> Option<AnchorResolved> {
     let pre = preprocess_url_input(raw);
     let base = with_state(|s| s.page.doc.base_url().clone());
@@ -689,7 +716,9 @@ pub(super) fn parse_anchor_href(raw: &str) -> Option<AnchorResolved> {
     }
     let input = normalize_special_slashes(&pre, &base);
     if let Ok(url) = base.join(&input) {
-        return Some(AnchorResolved::Url(normalize_opaque_url(url)));
+        let mut url = normalize_opaque_url(url);
+        apply_document_query_encoding(&mut url, &pre);
+        return Some(AnchorResolved::Url(url));
     }
     parse_xn_fallback(&input).map(AnchorResolved::Parts)
 }

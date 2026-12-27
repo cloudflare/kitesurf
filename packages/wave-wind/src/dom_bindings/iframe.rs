@@ -381,6 +381,125 @@ pub(super) fn iframe_location_to_string(
     iframe_location_href_get(vm, host, this, args)
 }
 
+fn iframe_location_href_string(vm: &mut Vm, host: &mut dyn HostHooks<Vm>, this: Value) -> String {
+    match get_internal(vm, host, this, "__ks_iframe_href") {
+        Some(v) => str_of(vm, host, v),
+        None => "about:blank".to_owned(),
+    }
+}
+
+fn iframe_location_part(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    this: Value,
+    part: &str,
+) -> String {
+    let href = iframe_location_href_string(vm, host, this);
+    let Ok(u) = url::Url::parse(&href) else {
+        return String::new();
+    };
+    match part {
+        "protocol" => format!("{}:", u.scheme()),
+        "hostname" => u.host_str().unwrap_or("").to_owned(),
+        "port" => u.port().map(|p| p.to_string()).unwrap_or_default(),
+        "host" => match u.port() {
+            Some(port) => format!("{}:{}", u.host_str().unwrap_or(""), port),
+            None => u.host_str().unwrap_or("").to_owned(),
+        },
+        "pathname" => u.path().to_owned(),
+        "search" => u
+            .query()
+            .filter(|q| !q.is_empty())
+            .map(|q| format!("?{q}"))
+            .unwrap_or_default(),
+        "hash" => u
+            .fragment()
+            .filter(|f| !f.is_empty())
+            .map(|f| format!("#{f}"))
+            .unwrap_or_default(),
+        "origin" => u.origin().ascii_serialization(),
+        _ => String::new(),
+    }
+}
+
+macro_rules! iframe_location_getter {
+    ($fn_name:ident, $part:literal) => {
+        pub(super) fn $fn_name(
+            vm: &mut Vm,
+            host: &mut dyn HostHooks<Vm>,
+            this: Value,
+            _args: &[Value],
+        ) -> Result<Value, JsError> {
+            let text = iframe_location_part(vm, host, this, $part);
+            Ok(str_value(vm, &text))
+        }
+    };
+}
+
+iframe_location_getter!(iframe_location_protocol_get, "protocol");
+iframe_location_getter!(iframe_location_host_get, "host");
+iframe_location_getter!(iframe_location_hostname_get, "hostname");
+iframe_location_getter!(iframe_location_port_get, "port");
+iframe_location_getter!(iframe_location_pathname_get, "pathname");
+iframe_location_getter!(iframe_location_search_get, "search");
+iframe_location_getter!(iframe_location_hash_get, "hash");
+iframe_location_getter!(iframe_location_origin_get, "origin");
+
+fn iframe_nav_callback(vm: &mut Vm) -> Value {
+    let atom = vm.intern("__ks_iframe_nav_cb");
+    if let Some(binding) = vm.global_binding(atom)
+        && binding.value.is_object()
+    {
+        return binding.value;
+    }
+    let cb = vm.register_native(atom, iframe_dispatch_load_cb);
+    vm.declare_global(atom, cb, true);
+    cb
+}
+
+pub(super) fn navigate_iframe_to_url(
+    vm: &mut Vm,
+    _host: &mut dyn HostHooks<Vm>,
+    iframe_node: wave_dom::NodeId,
+    url: &str,
+) {
+    let iframe_val = wrap_node(vm, iframe_node);
+    let url_val = str_value(vm, url);
+    let cb = iframe_nav_callback(vm);
+    let _ = with_state_mut(|s| {
+        s.timers
+            .schedule(0.0, None, cb, vec![iframe_val, url_val], false)
+    });
+}
+
+fn iframe_dispatch_load_cb(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    _this: Value,
+    args: &[Value],
+) -> Result<Value, JsError> {
+    let iframe_val = arg(args, 0);
+    let url_val = arg(args, 1);
+    let Some(iframe_node) = WaveWindState::unwrap_node(vm, iframe_val) else {
+        return Ok(Value::UNDEFINED);
+    };
+    if let Ok(window) = iframe_content_window(vm, host, iframe_val, &[])
+        && window.is_object()
+        && let Ok(loc) = iframe_window_location_get(vm, host, window, &[])
+    {
+        set_internal(vm, host, loc, "__ks_iframe_href", url_val);
+    }
+    let event = crate::web_apis::create_event_obj(vm, host, "Event", "load", false, false);
+    let _ = super::dispatch_event_on(
+        vm,
+        host,
+        crate::events::TargetKey::Node(iframe_node),
+        iframe_val,
+        event,
+    );
+    Ok(Value::UNDEFINED)
+}
+
 pub(super) fn template_content_get(
     vm: &mut Vm,
     _host: &mut dyn HostHooks<Vm>,
@@ -478,6 +597,14 @@ wind_interface! {
 wind_interface! {
     pub(super) fn install_iframe_location_proto(vm, host, proto) {
         prop "href" => (iframe_location_href_get, iframe_location_href_set);
+        readonly "protocol" => iframe_location_protocol_get;
+        readonly "host" => iframe_location_host_get;
+        readonly "hostname" => iframe_location_hostname_get;
+        readonly "port" => iframe_location_port_get;
+        readonly "pathname" => iframe_location_pathname_get;
+        readonly "search" => iframe_location_search_get;
+        readonly "hash" => iframe_location_hash_get;
+        readonly "origin" => iframe_location_origin_get;
         method "assign" => iframe_location_assign;
         method "replace" => iframe_location_assign;
         method "reload" => iframe_location_reload;

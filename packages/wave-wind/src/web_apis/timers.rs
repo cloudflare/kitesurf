@@ -201,7 +201,9 @@ pub const MAX_TIMER_ADVANCE_MS: f64 = 2000.0;
 const MAX_RAF_PER_DRAIN: usize = 2;
 
 /// Maximum times one repeating setInterval ID may fire in a single drain call.
-const MAX_INTERVAL_FIRES_PER_DRAIN: usize = 4;
+/// Eight fires let a 200 ms interval finish five cycles within a 1000 ms drain while
+/// still bounding 4 ms runaway intervals far below the clock budget.
+const MAX_INTERVAL_FIRES_PER_DRAIN: usize = 8;
 
 thread_local! {
     static IN_LOAD_PAGE: Cell<bool> = const { Cell::new(false) };
@@ -270,8 +272,8 @@ fn advance_idle_clock(base_now: f64, max_advance_ms: f64) {
     });
 }
 
-/// Pops the earliest eligible timer like `TimerQueue::pop_next`, skipping deferred rAF entries
-/// and repeating intervals that already hit their per-drain cap.
+/// Pops the earliest eligible timer like `TimerQueue::pop_next`, skipping deferred rAF entries,
+/// rAF callbacks queued after the drain snapshot, and capped repeating intervals.
 fn pop_next_drain_entry(
     timers: &mut TimerQueue,
     advance_clock: bool,
@@ -415,4 +417,90 @@ pub(super) fn make_idle_deadline(vm: &mut Vm, host: &mut dyn HostHooks<Vm>) -> V
     let obj = new_object_with_proto(vm, proto);
     define_prop(vm, host, obj, "didTimeout", Value::FALSE);
     Value::from_object(obj)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use super::*;
+    use crate::WaveWindEngine;
+    use crate::state::{StateGuard, WaveWindHost};
+
+    fn drain_interval_fires(delay_ms: u32) -> usize {
+        let mut engine = WaveWindEngine::new(200.0, 100.0).expect("engine");
+        let metrics = engine.load_page(
+            "https://example.test/",
+            "<!doctype html><html><body></body></html>",
+            &[],
+            false,
+            false,
+        );
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        let mut host = WaveWindHost::new(Rc::clone(&engine.state));
+        let _guard = StateGuard::enter(&engine.state);
+        let source = format!(
+            "globalThis.__fires = 0; \
+             setInterval(function () {{ globalThis.__fires++; }}, {delay_ms});"
+        );
+        engine
+            .realm
+            .vm
+            .eval_source(&source, &mut host)
+            .expect("schedule interval");
+        let _ = drain_timers_and_microtasks(&mut engine.realm.vm, &mut host, 2048, true, 1000.0)
+            .expect("drain timers");
+        let fires = engine
+            .realm
+            .vm
+            .eval_source("globalThis.__fires", &mut host)
+            .expect("read fires");
+        fires.as_f64().expect("fires is a number") as usize
+    }
+
+    #[test]
+    fn two_hundred_ms_interval_fires_five_times_in_1000_ms_drain() {
+        assert_eq!(drain_interval_fires(200), 5);
+    }
+
+    #[test]
+    fn runaway_interval_is_capped_per_drain() {
+        assert_eq!(drain_interval_fires(4), MAX_INTERVAL_FIRES_PER_DRAIN);
+    }
+
+    #[test]
+    fn self_rescheduling_raf_is_capped_per_drain() {
+        let mut engine = WaveWindEngine::new(200.0, 100.0).expect("engine");
+        let metrics = engine.load_page(
+            "https://example.test/",
+            "<!doctype html><html><body></body></html>",
+            &[],
+            false,
+            false,
+        );
+        assert!(metrics.errors.is_empty(), "errors: {:?}", metrics.errors);
+        let mut host = WaveWindHost::new(Rc::clone(&engine.state));
+        let _guard = StateGuard::enter(&engine.state);
+        let source = "globalThis.__rafFires = 0; \
+             function tick() { globalThis.__rafFires++; requestAnimationFrame(tick); } \
+             requestAnimationFrame(tick);";
+        engine
+            .realm
+            .vm
+            .eval_source(source, &mut host)
+            .expect("schedule raf");
+        let mut counts = Vec::new();
+        for _ in 0..2 {
+            let _ =
+                drain_timers_and_microtasks(&mut engine.realm.vm, &mut host, 2048, true, 1000.0)
+                    .expect("drain timers");
+            let fires = engine
+                .realm
+                .vm
+                .eval_source("globalThis.__rafFires", &mut host)
+                .expect("read fires");
+            counts.push(fires.as_f64().expect("fires is a number"));
+        }
+        assert_eq!(counts, vec![2.0, 4.0]);
+    }
 }

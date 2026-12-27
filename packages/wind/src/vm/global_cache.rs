@@ -64,7 +64,7 @@ pub(crate) struct GlobalCache {
 impl Vm {
     /// Creates or updates a global binding.
     pub fn declare_global(&mut self, atom: Atom, value: Value, defined: bool) {
-        if self.is_hidden_global_atom(atom) {
+        if self.is_hidden_global_atom(atom) && self.hidden_globals_allowed() {
             self.hidden_globals.insert(atom, value);
             return;
         }
@@ -114,7 +114,9 @@ impl Vm {
 
     /// Removes a temporary bootstrap global binding.
     pub(crate) fn remove_global(&mut self, atom: Atom) {
-        self.hidden_globals.remove(&atom);
+        if self.hidden_globals_allowed() {
+            self.hidden_globals.remove(&atom);
+        }
         self.remove_binding(atom);
     }
 
@@ -237,6 +239,7 @@ impl Vm {
         }
         self.global_cache.free.clear();
         self.global_cache.vacated.clear();
+        self.global_cache.shadowed.clear();
         for body in self.chunks.resident_mut() {
             name_globals(body, &self.globals);
         }
@@ -622,5 +625,26 @@ mod tests {
             eval(source),
             "30,undefined,40,22,310,40,1,99,2,TypeError,7,1"
         );
+    }
+
+    #[test]
+    fn page_declarations_do_not_overwrite_hidden_globals() {
+        let mut engine = Engine::new().expect("engine");
+        let atom = engine.realm_mut().vm.intern("__ks_slot_get");
+        let hidden = crate::value::Value::from_i32(7);
+        engine.realm_mut().vm.declare_hidden(atom, hidden);
+        assert!(!engine.realm().vm.installing_builtins);
+        assert_eq!(run(&mut engine, "let __ks_slot_get = 42; 1"), "1");
+        assert_eq!(engine.realm().vm.hidden_globals.get(&atom), Some(&hidden));
+    }
+
+    #[test]
+    fn resolving_globals_by_name_clears_shadowed_names() {
+        let mut engine = Engine::new().expect("engine");
+        let atom = engine.realm_mut().vm.intern("shadowedName");
+        engine.realm_mut().vm.shadow_global(atom);
+        assert!(engine.realm().vm.global_cache.shadowed.contains(&atom));
+        engine.realm_mut().vm.resolve_globals_by_name();
+        assert!(engine.realm().vm.global_cache.shadowed.is_empty());
     }
 }

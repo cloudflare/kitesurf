@@ -135,7 +135,7 @@ fn sync_global_object_properties(vm: &mut Vm) {
         .iter()
         .filter_map(|binding| {
             let name = vm.atoms.resolve(binding.atom)?;
-            if name.starts_with("__ks") || !binding.defined {
+            if name.starts_with("__ks") || name.starts_with("$ks") || !binding.defined {
                 return None;
             }
             let flags = if matches!(name, "undefined" | "NaN" | "Infinity") {

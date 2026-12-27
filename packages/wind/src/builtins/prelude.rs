@@ -230,7 +230,7 @@ fn cached(vm: &mut Vm, name: &str) -> Option<Value> {
 #[optimize(size)]
 fn store_output(vm: &mut Vm, name: &str, value: Value, hidden: bool) {
     let atom = vm.atoms.intern(name);
-    if hidden {
+    if hidden || vm.is_hidden_global_atom(atom) {
         vm.declare_hidden(atom, value);
     } else {
         vm.declare_global(atom, value, true);

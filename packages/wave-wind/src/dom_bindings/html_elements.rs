@@ -11,7 +11,10 @@ use wind::error::JsError;
 use wind::host::HostHooks;
 use wind::value::Value;
 use wind::vm::Vm;
-use crate::state::{HostObjData, alloc_host_with_proto, make_js_array, with_state, with_state_mut};
+use crate::state::{
+    HostObjData, PendingResourceLoad, alloc_host_with_proto, make_js_array, with_state,
+    with_state_mut,
+};
 use crate::traits::{WaveDocument, WaveElement, WaveNode};
 use crate::wind_interface;
 
@@ -300,7 +303,44 @@ pub(super) fn image_src_set(
     let node = this_node(vm, this)?;
     let value = arg_str(vm, host, args, 0);
     set_attr_raw(vm, node, "src", &value);
+    let resolved = resolve_url_attr(vm, node, "src");
+    queue_image_load(node, resolved);
     Ok(Value::UNDEFINED)
+}
+
+/// Replaces any pending load for `node` and queues a fetchable URL, so detached `<img>` elements
+/// still get loaded and fire `load` even when never inserted into the document.
+fn queue_image_load(node: NodeId, url: String) {
+    let lower = url.to_ascii_lowercase();
+    let valid = !url.trim().is_empty()
+        && (lower.starts_with("http://")
+            || lower.starts_with("https://")
+            || lower.starts_with("data:"));
+    let node_raw = node.raw();
+    with_state_mut(|s| {
+        let stale: Vec<u32> = s
+            .pending_image_loads
+            .iter()
+            .filter(|load| load.node_raw == node_raw)
+            .map(|load| load.id)
+            .collect();
+        s.pending_image_loads
+            .retain(|load| load.node_raw != node_raw);
+        for id in stale {
+            s.dispatched_image_loads.remove(&id);
+        }
+        if !valid {
+            return;
+        }
+        let id = s.next_resource_load_id;
+        s.next_resource_load_id = id.wrapping_add(1);
+        s.pending_image_loads.push(PendingResourceLoad {
+            id,
+            node_raw,
+            url,
+            is_module: false,
+        });
+    });
 }
 pub(super) fn image_width_get(
     vm: &mut Vm,

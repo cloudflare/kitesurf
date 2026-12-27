@@ -308,6 +308,12 @@ pub fn buffer_bytes(vm: &Vm, id: ObjectId) -> Option<Vec<u8>> {
     Some(data.owned()?.to_vec())
 }
 
+/// Borrows the owned byte slice of an internal ArrayBuffer without copying.
+pub fn buffer_slice(vm: &Vm, id: ObjectId) -> Option<&[u8]> {
+    let data = buffer_ref(vm, id).ok()?;
+    data.owned()
+}
+
 /// Returns whether an external view tracks buffer length changes.
 pub fn view_tracking(vm: &Vm, id: ObjectId) -> bool {
     vm.heap.kind_of(id) == ObjectKind::TypedArray && vm.heap.header(id).flags & VIEW_TRACKING != 0

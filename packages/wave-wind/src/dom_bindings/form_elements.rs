@@ -12,7 +12,7 @@ use wind::value::Value;
 use wind::vm::Vm;
 use crate::events::TargetKey;
 use crate::state::{with_state, with_state_mut};
-use crate::traits::{WaveElement, WaveNode};
+use crate::traits::{WaveDocument, WaveElement, WaveNode};
 
 use super::event_target::dispatch_event_on;
 use super::forms::{control_check_validity, form_controls, form_validate, nearest_form};
@@ -143,6 +143,8 @@ pub(super) fn form_method_set(
 }
 attr_string_getter!(form_name_get, "name");
 attr_string_setter!(form_name_set, "name");
+attr_string_getter!(form_accept_charset_get, "accept-charset");
+attr_string_setter!(form_accept_charset_set, "accept-charset");
 
 pub(super) fn form_elements_get(
     vm: &mut Vm,
@@ -166,6 +168,65 @@ pub(super) fn dispatch_form_event(
     dispatch_event_on(vm, host, TargetKey::Node(form), target_val, event).unwrap_or(true)
 }
 
+fn find_target_iframe(vm: &Vm, target: &str) -> Option<NodeId> {
+    if target.is_empty() {
+        return None;
+    }
+    let iframes: Vec<NodeId> = with_state(|s| {
+        s.page
+            .get_elements_by_tag_name(s.page.document_root(), "iframe")
+            .into_iter()
+            .filter(|&iframe| s.page.is_connected(iframe))
+            .collect()
+    });
+    for &iframe in &iframes {
+        if attr_string(vm, iframe, "name").as_deref() == Some(target) {
+            return Some(iframe);
+        }
+    }
+    iframes
+        .iter()
+        .find(|&&iframe| attr_string(vm, iframe, "id").as_deref() == Some(target))
+        .copied()
+}
+
+fn submit_form_to_iframe(
+    vm: &mut Vm,
+    host: &mut dyn HostHooks<Vm>,
+    form: NodeId,
+    iframe: NodeId,
+) -> bool {
+    let method = attr_string(vm, form, "method")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let action = attr_string(vm, form, "action").unwrap_or_default();
+    let (entries, enc, url) = with_state(|s| {
+        let entries = crate::cdp::input::collect_form_entries(&s.page, form);
+        let enc = crate::cdp::input::form_encoding(&s.page, form);
+        let base = if action.is_empty() {
+            s.url.to_string()
+        } else {
+            action
+        };
+        let url = s.resolve_url(&base);
+        (entries, enc, url)
+    });
+    let Some(mut url) = url else {
+        return false;
+    };
+    if method.is_empty() || method == "get" {
+        let query = crate::cdp::input::encode_urlencoded_with_encoding(&entries, enc);
+        if query.is_empty() {
+            url.set_query(None);
+        } else {
+            url.set_query(Some(&query));
+        }
+    }
+    super::iframe::navigate_iframe_to_url(vm, host, iframe, url.as_str());
+    true
+}
+
 pub(super) fn form_submit(
     vm: &mut Vm,
     host: &mut dyn HostHooks<Vm>,
@@ -173,6 +234,12 @@ pub(super) fn form_submit(
     _args: &[Value],
 ) -> Result<Value, JsError> {
     let node = this_node(vm, this)?;
+    let target = attr_string(vm, node, "target").unwrap_or_default();
+    if let Some(iframe) = find_target_iframe(vm, &target)
+        && submit_form_to_iframe(vm, host, node, iframe)
+    {
+        return Ok(Value::UNDEFINED);
+    }
     let _ = dispatch_form_event(vm, host, node, "submit");
     Ok(Value::UNDEFINED)
 }

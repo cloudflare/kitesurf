@@ -5,8 +5,10 @@
 //! Base64, `TextEncoder`, `TextDecoder` and `structuredClone` bindings.
 
 use std::cell::{Cell, RefCell};
+use std::fmt::Write as _;
 
-use encoding_rs::{CoderResult, Decoder, DecoderResult, Encoding, UTF_8};
+use encoding_rs::{CoderResult, Decoder, DecoderResult, EncoderResult, Encoding, UTF_8};
+use markup5ever::LocalName;
 use rustc_hash::FxHashMap;
 use wind::error::{ErrorKind, JsError};
 use wind::heap::ObjectKind;
@@ -22,7 +24,8 @@ use crate::idl::types::{
     TextDecodeOptions, TextDecoderIdl, TextDecoderOptions, TextEncoderEncodeIntoResult,
     TextEncoderIdl,
 };
-use crate::state::{make_js_array, make_proto, type_error};
+use crate::state::{WaveWindState, make_js_array, make_proto, type_error, with_state};
+use crate::traits::{WaveDocument, WaveElement};
 use crate::wind_interface;
 
 use super::dom_exception::throw_dom_exception;
@@ -31,6 +34,142 @@ use super::helpers::{
     get_hidden, get_hidden_string, get_prop_named, global_value, new_object_with_proto,
     proto_of_global, str_value, this_obj, value_to_number,
 };
+
+// ---------------------------------------------------------------------------
+// Document character encoding (WHATWG Encoding Standard)
+// ---------------------------------------------------------------------------
+
+const HEX_ALPHABET: &[u8; 16] = b"0123456789ABCDEF";
+
+/// Extracts a `charset=...` label from a Content-Type header or meta content.
+fn extract_charset_label(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let pos = lower.find("charset")?;
+    let rest = text[pos + "charset".len()..].trim_start();
+    let rest = rest.strip_prefix('=')?.trim_start();
+    let quote = match rest.as_bytes().first() {
+        Some(b'"') => Some('"'),
+        Some(b'\'') => Some('\''),
+        _ => None,
+    };
+    let body = if quote.is_some() { &rest[1..] } else { rest };
+    let end = body
+        .find(|c: char| match quote {
+            Some(q) => c == q,
+            None => c == ';' || c == '>' || c.is_ascii_whitespace(),
+        })
+        .unwrap_or(body.len());
+    let label = body[..end].trim();
+    if label.is_empty() {
+        None
+    } else {
+        Some(label.to_owned())
+    }
+}
+
+/// Resolves a `<meta>` encoding label; UTF-16 labels map to UTF-8 per spec.
+fn meta_label_encoding(label: &str) -> Option<&'static Encoding> {
+    let enc = Encoding::for_label(label.trim().as_bytes())?;
+    if enc == encoding_rs::UTF_16LE || enc == encoding_rs::UTF_16BE {
+        return Some(UTF_8);
+    }
+    Some(enc)
+}
+
+/// Prescans up to the first 64 `<meta>` elements for a character encoding.
+fn meta_document_encoding(state: &WaveWindState) -> Option<&'static Encoding> {
+    let root = state.page.document_root();
+    let nodes = state.page.get_elements_by_tag_name(root, "meta");
+    for node in nodes.into_iter().take(64) {
+        if let Some((_, value)) = state.page.get_attribute(node, &LocalName::from("charset"))
+            && let Some(enc) = meta_label_encoding(value)
+        {
+            return Some(enc);
+        }
+        let is_content_type = state
+            .page
+            .get_attribute(node, &LocalName::from("http-equiv"))
+            .is_some_and(|(_, value)| value.trim().eq_ignore_ascii_case("content-type"));
+        if is_content_type
+            && let Some((_, content)) = state.page.get_attribute(node, &LocalName::from("content"))
+            && let Some(label) = extract_charset_label(content)
+            && let Some(enc) = meta_label_encoding(&label)
+        {
+            return Some(enc);
+        }
+    }
+    None
+}
+
+/// Returns the active document's encoding from its response or `<meta>` prescan.
+pub(crate) fn current_document_encoding() -> &'static Encoding {
+    with_state(|state| {
+        if let Some(response) = state.preloaded_resources.get(state.url.as_str())
+            && let Some(label) = extract_charset_label(&response.content_type)
+            && let Some(enc) = Encoding::for_label(label.trim().as_bytes())
+        {
+            return enc;
+        }
+        meta_document_encoding(state).unwrap_or(UTF_8)
+    })
+}
+
+/// Percent-encodes `bytes` for a URL query or `application/x-www-form-urlencoded`.
+fn push_percent_encoded_bytes(out: &mut String, bytes: &[u8], form_urlencoded: bool) {
+    for &byte in bytes {
+        let safe = if form_urlencoded {
+            matches!(
+                byte,
+                b'*' | b'-' | b'.' | b'0'..=b'9' | b'A'..=b'Z' | b'_' | b'a'..=b'z'
+            )
+        } else {
+            (0x20..=0x7E).contains(&byte)
+                && !matches!(byte, b' ' | b'"' | b'#' | b'<' | b'>' | b'\'')
+        };
+        if form_urlencoded && byte == b' ' {
+            out.push('+');
+        } else if safe {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX_ALPHABET[(byte >> 4) as usize] as char);
+            out.push(HEX_ALPHABET[(byte & 0x0F) as usize] as char);
+        }
+    }
+}
+
+/// Encodes `input` with `enc` and percent-encodes the resulting bytes.
+pub(crate) fn encode_with_encoding_and_percent(
+    input: &str,
+    enc: &'static Encoding,
+    form_urlencoded: bool,
+) -> String {
+    let out_enc = enc.output_encoding();
+    let mut out = String::with_capacity(input.len());
+    if out_enc == UTF_8 {
+        push_percent_encoded_bytes(&mut out, input.as_bytes(), form_urlencoded);
+        return out;
+    }
+    let mut encoder = out_enc.new_encoder();
+    let mut buf = [0u8; 256];
+    let mut rest = input;
+    loop {
+        let (result, read, written) =
+            encoder.encode_from_utf8_without_replacement(rest, &mut buf, true);
+        if written > 0 {
+            push_percent_encoded_bytes(&mut out, &buf[..written], form_urlencoded);
+        }
+        rest = &rest[read..];
+        match result {
+            EncoderResult::InputEmpty => break,
+            EncoderResult::OutputFull => continue,
+            EncoderResult::Unmappable(ch) => {
+                let _ = write!(out, "%26%23{}%3B", ch as u32);
+            }
+        }
+    }
+    out
+}
 
 // ---------------------------------------------------------------------------
 // Base64, TextEncoder, TextDecoder, structuredClone
@@ -865,4 +1004,68 @@ pub(super) fn structured_clone_native(
 ) -> Result<Value, JsError> {
     let mut seen = FxHashMap::default();
     structured_clone_inner(vm, host, arg(args, 0), &mut seen)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn query(label: &str, input: &str) -> String {
+        let enc = Encoding::for_label(label.as_bytes()).expect("label");
+        encode_with_encoding_and_percent(input, enc, false)
+    }
+
+    fn form(label: &str, input: &str) -> String {
+        let enc = Encoding::for_label(label.as_bytes()).expect("label");
+        encode_with_encoding_and_percent(input, enc, true)
+    }
+
+    #[test]
+    fn shift_jis_query_and_form_encode_kanji_and_unmappable() {
+        assert_eq!(query("shift_jis", "\u{4E9C}"), "%88%9F");
+        assert_eq!(form("shift_jis", "\u{4E9C}"), "%88%9F");
+        assert_eq!(query("shift_jis", "\u{4E02}"), "%26%2319970%3B");
+        assert_eq!(form("shift_jis", "\u{4E02}"), "%26%2319970%3B");
+    }
+
+    #[test]
+    fn iso_2022_jp_returns_to_ascii_and_encodes_unmappable() {
+        assert_eq!(query("iso-2022-jp", "\u{3042}"), "%1B$B$%22%1B(B");
+        assert_eq!(
+            query("iso-2022-jp", "\u{3042}\u{0100}"),
+            "%1B$B$%22%1B(B%26%23256%3B"
+        );
+        assert_eq!(query("iso-2022-jp", "\u{1B}"), "%26%2365533%3B");
+    }
+
+    #[test]
+    fn legacy_cjk_encodings_encode_mappable_and_unmappable() {
+        assert_eq!(query("euc-jp", "\u{3042}"), "%A4%A2");
+        assert_eq!(query("euc-jp", "\u{1F4A9}"), "%26%23128169%3B");
+        assert_eq!(query("gb18030", "\u{20AC}"), "%A2%E3");
+        assert_eq!(query("gb18030", "\u{E5E5}"), "%26%2358853%3B");
+        assert_eq!(query("big5", "\u{4E00}"), "%A4@");
+        assert_eq!(query("big5", "\u{1F4A9}"), "%26%23128169%3B");
+        assert_eq!(query("euc-kr", "\u{AC00}"), "%B0%A1");
+        assert_eq!(query("euc-kr", "\u{0100}"), "%26%23256%3B");
+    }
+
+    #[test]
+    fn utf8_special_query_and_form_sets_differ() {
+        assert_eq!(query("utf-8", "a b&c"), "a%20b&c");
+        assert_eq!(form("utf-8", "a b&c"), "a+b%26c");
+    }
+
+    #[test]
+    fn charset_labels_are_extracted_from_headers_and_meta_content() {
+        assert_eq!(
+            extract_charset_label("text/html; charset=\"shift_jis\"").as_deref(),
+            Some("shift_jis")
+        );
+        assert_eq!(
+            extract_charset_label("text/html; CHARSET = euc-jp;").as_deref(),
+            Some("euc-jp")
+        );
+        assert_eq!(extract_charset_label("text/html"), None);
+    }
 }

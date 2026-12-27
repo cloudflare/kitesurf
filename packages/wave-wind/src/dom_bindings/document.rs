@@ -442,7 +442,8 @@ pub(super) fn doc_character_set(
     _this: Value,
     _args: &[Value],
 ) -> Result<Value, JsError> {
-    Ok(str_value(vm, "UTF-8"))
+    let name = crate::web_apis::encoding::current_document_encoding().name();
+    Ok(str_value(vm, name))
 }
 pub(super) fn doc_content_type(
     vm: &mut Vm,

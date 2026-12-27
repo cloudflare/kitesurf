@@ -947,6 +947,86 @@ pub(super) fn copy_view_bytes(vm: &mut Vm, host: HostRef<'_>, parts: &ResolvedVi
     copy_bytes(vm, host, parts.buf, parts.view.byte_offset as usize, len)
 }
 
+/// Writes `src` into a TypedArray, DataView, or owned ArrayBuffer at a byte offset.
+pub fn write_view_bytes(vm: &mut Vm, val: Value, byte_offset: usize, src: &[u8]) -> bool {
+    let Some(id) = val.as_object() else {
+        return false;
+    };
+    match vm.heap.kind_of(id) {
+        ObjectKind::ArrayBuffer => {
+            let Ok(mut data) = buffer_mut(vm, id) else {
+                return false;
+            };
+            let Some(dst) = data.owned_mut() else {
+                return false;
+            };
+            copy_buffer_slice(dst, byte_offset, src)
+        }
+        ObjectKind::TypedArray => write_view_byte_slice(vm, id, byte_offset, src),
+        _ => false,
+    }
+}
+
+fn write_view_byte_slice(vm: &mut Vm, id: ObjectId, byte_offset: usize, src: &[u8]) -> bool {
+    let header = vm.heap.header(id);
+    if header.flags & (VIEW_OOB | VIEW_TRACKING) != 0 {
+        return false;
+    }
+    let Some(view) = vm.heap.typed_arrays.get_raw(header.payload as u32).copied() else {
+        return false;
+    };
+    let Some(buf) = view.buffer else {
+        return false;
+    };
+    let Some(elem_size) = view_elem_size(view.kind) else {
+        return false;
+    };
+    let Some(view_len) = (view.length as usize).checked_mul(elem_size) else {
+        return false;
+    };
+    let Some(end) = byte_offset.checked_add(src.len()) else {
+        return false;
+    };
+    if end > view_len {
+        return false;
+    }
+    let Some(start) = (view.byte_offset as usize).checked_add(byte_offset) else {
+        return false;
+    };
+    let Ok(mut data) = buffer_mut(vm, buf) else {
+        return false;
+    };
+    let Some(dst) = data.owned_mut() else {
+        return false;
+    };
+    let Some(dst_end) = start.checked_add(src.len()) else {
+        return false;
+    };
+    if dst_end > dst.len() {
+        return false;
+    }
+    dst[start..dst_end].copy_from_slice(src);
+    true
+}
+
+fn view_elem_size(kind: u8) -> Option<usize> {
+    if kind == VIEW_KIND {
+        return Some(1);
+    }
+    Kind::from_code(kind).map(|value| value.elem_size() as usize)
+}
+
+fn copy_buffer_slice(dst: &mut [u8], byte_offset: usize, src: &[u8]) -> bool {
+    let Some(end) = byte_offset.checked_add(src.len()) else {
+        return false;
+    };
+    if end > dst.len() {
+        return false;
+    }
+    dst[byte_offset..end].copy_from_slice(src);
+    true
+}
+
 pub(super) fn ta_reversed(vm: &mut Vm, host: HostRef<'_>, this: Value, _: &[Value]) -> R<Value> {
     let parts = ta_checked(vm, this)?;
     let size = parts.kind.elem_size() as usize;
@@ -954,4 +1034,43 @@ pub(super) fn ta_reversed(vm: &mut Vm, host: HostRef<'_>, this: Value, _: &[Valu
     reverse_chunks(&mut bytes, size);
     let proto = typed_array_proto_for_kind(vm, host, parts.kind);
     alloc_ta_from_bytes(vm, parts.kind, proto, bytes)
+}
+
+#[cfg(test)]
+mod write_view_bytes_tests {
+    use super::*;
+    use crate::realm::Realm;
+
+    #[test]
+    fn write_view_bytes_writes_views_and_array_buffers() {
+        let mut realm = Realm::with_proposals().expect("realm");
+        let vm = &mut realm.vm;
+        let buf = alloc_buffer_parts(vm, vec![0u8; 16], 16, false, false, false, None);
+        let view = alloc_view(vm, buf, 2, 4, Kind::Uint16.code(), None);
+        let src = [1u8, 2, 3, 4];
+        assert!(write_view_bytes(vm, Value::from_object(view), 2, &src));
+        assert_eq!(&buffer_bytes(vm, buf).expect("bytes")[4..8], &src[..]);
+        assert!(!write_view_bytes(vm, Value::from_object(view), 5, &src));
+        let dv = alloc_view(vm, buf, 4, 8, VIEW_KIND, None);
+        assert!(write_view_bytes(vm, Value::from_object(dv), 2, &src));
+        assert_eq!(&buffer_bytes(vm, buf).expect("bytes")[6..10], &src[..]);
+        assert!(write_view_bytes(vm, Value::from_object(buf), 12, &src));
+        assert_eq!(&buffer_bytes(vm, buf).expect("bytes")[12..16], &src[..]);
+        assert!(!write_view_bytes(vm, Value::from_object(buf), 13, &src));
+        assert!(!write_view_bytes(vm, Value::NULL, 0, &src));
+    }
+
+    #[test]
+    fn write_view_bytes_rejects_immutable_and_detached_buffers() {
+        let mut realm = Realm::with_proposals().expect("realm");
+        let vm = &mut realm.vm;
+        let fixed = alloc_immutable_buffer_parts(vm, vec![0u8; 8], 8, None);
+        assert!(!write_view_bytes(vm, Value::from_object(fixed), 0, &[1, 2]));
+        let buf = alloc_buffer_parts(vm, vec![0u8; 8], 8, false, false, false, None);
+        let view = alloc_view(vm, buf, 0, 8, Kind::Uint8.code(), None);
+        if let Ok(mut data) = buffer_mut(vm, buf) {
+            data.detach();
+        }
+        assert!(!write_view_bytes(vm, Value::from_object(view), 0, &[1, 2]));
+    }
 }

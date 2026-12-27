@@ -11,6 +11,7 @@ use crate::state::{install_ctor, make_proto, with_state_mut};
 use crate::wind_interface;
 
 use super::canvas_media::*;
+use super::form_elements::{form_accept_charset_get, form_accept_charset_set};
 use super::helpers::*;
 use super::html_element::{html_hide_popover, html_show_popover, html_toggle_popover};
 use super::html_elements::*;
@@ -22,6 +23,12 @@ wind_interface! {
         method "showPopover" => html_show_popover;
         method "hidePopover" => html_hide_popover;
         method "togglePopover" => html_toggle_popover;
+    }
+}
+
+wind_interface! {
+    fn install_form_accept_charset(vm, host, proto) {
+        prop "acceptCharset" => (form_accept_charset_get, form_accept_charset_set);
     }
 }
 
@@ -65,6 +72,7 @@ pub(super) fn install_html_elements_proto(
     install_object_proto(vm, host, protos.html_object);
     install_embed_proto(vm, host, protos.html_embed);
     install_iframe_proto(vm, host, protos.html_iframe);
+    install_form_accept_charset(vm, host, protos.html_form);
 
     // Lightweight per-iframe window and location objects (for contentWindow).
     let iframe_window_proto = make_proto(vm, None);
